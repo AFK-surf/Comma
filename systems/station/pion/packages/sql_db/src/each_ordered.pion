@@ -1,0 +1,153 @@
+// Streaming ordered-column row iteration for `sql_db::Db`.
+// Streams one row at a time from SQLite without materializing a full `PAGE_SIZE`
+// `Array[Array[(String, base_codec::Json)]]` in memory.
+
+import "base_codec"
+import "sqlite_ffi"
+
+/// Stream every row directly from SQLite without allocating per-row `Json`/`Array`/`Map` containers.
+/// The callback must not re-execute the same `sql` string on `self` while iterating.
+pub fn Db::each_row(self : Db, sql : String, params : Array[base_codec::Json], on_row : (RowCursor) -> Unit) -> Result[Unit, SqlError] {
+  self.each_row_while(sql, params, fn(cur : RowCursor) -> Bool {
+    on_row(cur)
+    true
+  })
+}
+
+/// Stream until the callback declines another row. A stopped read has the same
+/// cleanup and observer accounting as a read that exhausted its result.
+pub fn Db::each_row_while(self : Db, sql : String, params : Array[base_codec::Json], on_row : (RowCursor) -> Bool) -> Result[Unit, SqlError] {
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
+  let kept = match self.prepared(sql, params) {
+    Ok(k) => k
+    Err(e) => {
+      match self.observer {
+        Some(obs) => obs(sql, params, -1, 0)
+        None => ()
+      }
+      self.meter_abort(ms0)
+      self.timing_finish("all", sql, t0, -1, Some(e.message))
+      return Err(e)
+    }
+  }
+  if !kept.reads_only {
+    self.changed = self.changed + 1
+  }
+  self.schema_note(sql, kept.reads_only)
+  let len_buf = sqlite_ffi::alloc_len_buf()
+  let cur = RowCursor::{ stmt: kept.stmt, len_buf: len_buf }
+  let mut count = 0
+  // Pin statement cache eviction while stepping so nested queries inside `on_row` cannot finalize `kept.stmt`.
+  self.iter_depth = self.iter_depth + 1
+  while true {
+    let rc = kept.stmt.step()
+    if rc == sqlite_ffi::SQLITE_ROW {
+      count = count + 1
+      if !on_row(cur) { break }
+    } else if rc == sqlite_ffi::SQLITE_DONE {
+      break
+    } else {
+      let _ = self.meter_done(kept, ms0, rc)
+      let err = self.stmt_error(rc)
+      self.iter_depth = self.iter_depth - 1
+      unsafe { sqlite_ffi::free_ptr(len_buf) }
+      reset_stmt(kept.stmt)
+      self.flush_shared_writes_with(false, err_code=err.code)
+      self.timing_finish("all", sql, t0, -1, Some(err.message))
+      return Err(err)
+    }
+  }
+  self.iter_depth = self.iter_depth - 1
+  unsafe { sqlite_ffi::free_ptr(len_buf) }
+  let obs_vm = self.meter_done(kept, ms0, sqlite_ffi::SQLITE_DONE)
+  reset_stmt(kept.stmt)
+  self.flush_shared_writes()
+  match self.observer {
+    Some(obs) => obs(sql, params, count, obs_vm)
+    None => ()
+  }
+  self.timing_finish("all", sql, t0, count, None)
+  Ok(())
+}
+
+/// Stream every row as ordered `(column_name, value)` pairs in SQL column order
+/// (matching `Db::all_ordered` semantics including duplicate column in-place updates).
+/// Returns the number of rows streamed. The callback must not re-execute the same
+/// `sql` string on `self` while iterating.
+pub fn Db::each_ordered(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  on_row : (Array[(String, base_codec::Json)]) -> Unit,
+) -> Result[Int, SqlError] {
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
+  let kept = match self.prepared(sql, params) {
+    Ok(k) => k
+    Err(e) => {
+      match self.observer {
+        Some(obs) => obs(sql, params, -1, 0)
+        None => ()
+      }
+      self.meter_abort(ms0)
+      self.timing_finish("all", sql, t0, -1, Some(e.message))
+      return Err(e)
+    }
+  }
+  if !kept.reads_only {
+    self.changed = self.changed + 1
+  }
+  self.schema_note(sql, kept.reads_only)
+  let len_buf = sqlite_ffi::alloc_len_buf()
+  let mut ncols = -1
+  let mut count = 0
+  // Pin statement cache eviction while stepping so callbacks running >KEPT_MOST queries cannot finalize `kept.stmt`.
+  self.iter_depth = self.iter_depth + 1
+  while true {
+    let rc = kept.stmt.step()
+    if rc == sqlite_ffi::SQLITE_ROW {
+      if ncols < 0 { ncols = refresh_kept_names(kept) }
+      let row : Array[(String, base_codec::Json)] = []
+      for i in 0..<ncols {
+        let name = kept.names[i]
+        let v = unsafe { read_column_value(kept.stmt, i, len_buf) }
+        let mut updated = false
+        for j in 0..<row.length() {
+          if row[j].0 == name {
+            row[j] = (name, v)
+            updated = true
+            break
+          }
+        }
+        if !updated {
+          row.push((name, v))
+        }
+      }
+      count = count + 1
+      on_row(row)
+    } else if rc == sqlite_ffi::SQLITE_DONE {
+      break
+    } else {
+      let _ = self.meter_done(kept, ms0, rc)
+      let err = self.stmt_error(rc)
+      self.iter_depth = self.iter_depth - 1
+      unsafe { sqlite_ffi::free_ptr(len_buf) }
+      reset_stmt(kept.stmt)
+      self.flush_shared_writes_with(false, err_code=err.code)
+      self.timing_finish("all", sql, t0, -1, Some(err.message))
+      return Err(err)
+    }
+  }
+  self.iter_depth = self.iter_depth - 1
+  unsafe { sqlite_ffi::free_ptr(len_buf) }
+  let obs_vm = self.meter_done(kept, ms0, sqlite_ffi::SQLITE_DONE)
+  reset_stmt(kept.stmt)
+  self.flush_shared_writes()
+  match self.observer {
+    Some(obs) => obs(sql, params, count, obs_vm)
+    None => ()
+  }
+  self.timing_finish("all", sql, t0, count, None)
+  Ok(count)
+}

@@ -451,6 +451,8 @@ export const windows: Platform = {
   hasFolderPermissions: false,
   hasComputerUse: false,
   hasWindowsComputerUse: true,
+  hasLiveControl: true,
+  liveControlTransport: "named_pipe",
   hasWindowsScreen: true,
   hasLinuxDesktop: false,
   hasHomebrew: false,

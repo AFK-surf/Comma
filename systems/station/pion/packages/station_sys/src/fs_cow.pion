@@ -1,0 +1,155 @@
+import "fs"
+import "os"
+
+pub fn flock_shared_nofollow(path : String) -> Option[FlockHandle] {
+  match take_lock(path, false, true, true) {
+    FlockTryResult::Acquired(h) => Some(h)
+    _ => None
+  }
+}
+
+pub fn same_cloneable_volume(dir_a : String, dir_b : String) -> Bool {
+  if fs::is_windows() { return false }
+  let w = require_world()
+  match (fs::stat(w, dir_a), fs::stat(w, dir_b)) {
+    (Ok(a), Ok(b)) => if a.dev != b.dev { return false }
+    _ => return false
+  }
+  let hex = match random_hex(8) { Ok(v) => v; Err(_) => return false }
+  let src = fs::join(dir_b, ".sf-cow-probe." + hex)
+  let dst = src + ".b"
+  let f = match fs::open(w, src, exclusive_opts(384)) { Ok(v) => v; Err(_) => return false }
+  let wrote = fs::write_all(w, f, "x".to_bytes()).is_ok()
+  let _ = fs::close(w, f)
+  let cloned = wrote && fs::reflink(w, src, dst).is_ok()
+  if cloned { let _ = fs::remove_file(w, dst) }
+  let _ = fs::remove_file(w, src)
+  cloned
+}
+
+fn copy_contents(w : World, input : fs::File, output : fs::File, size : Int64) -> Result[Unit, Int] {
+  let buf = Bytes::new(if size < 4096L { 4096 } else if size < 131072L { size.to_int() } else { 131072 })
+  while true {
+    let n = checked(fs::read_into(w, input, buf, 0, buf.length()))?
+    if n == 0 { break }
+    checked(fs::write_all(w, output, if n == buf.length() { buf } else { buf.slice(0, n) }))?
+  }
+  Ok(())
+}
+
+// Timespec seconds round down, including for dates before the epoch.
+fn whole_seconds(ms : Int64) -> Int64 {
+  let sec = ms / 1000L
+  if ms % 1000L < 0L { sec - 1L } else { sec }
+}
+
+fn copy_open(w : World, input : fs::File, dst : String, tree : Bool, meta : fs::Metadata) -> Result[Bool, Int] {
+  let mode = meta.raw_mode & 511
+  let output = checked(fs::open(w, dst, exclusive_opts(mode)))?
+  let cloned = os::os_name() == "linux" && fs::file_reflink(w, output, input).is_ok()
+  let result = if cloned { Ok(()) } else if tree { Err(-8) } else { copy_contents(w, input, output, meta.size) }
+  if !fs::is_windows() { let _ = fs::file_set_permissions(w, output, mode) }
+  if tree {
+    let _ = fs::file_set_times_ns(w, output, whole_seconds(meta.atime_ms), meta.atime_nsec, whole_seconds(meta.mtime_ms), meta.mtime_nsec)
+  }
+  let closed = checked(fs::close(w, output))
+  if result.is_err() || closed.is_err() { let _ = fs::remove_file(w, dst) }
+  result?
+  closed?
+  Ok(cloned)
+}
+
+fn clone_new(w : World, src : String, dst : String, tree : Bool) -> Result[Bool, Int] {
+  if os::os_name() == "macos" {
+    match checked(fs::reflink(w, src, dst)) {
+      Ok(_) => {
+        if !tree { let _ = fs::utimes_nofollow_now(w, dst) }
+        return Ok(true)
+      }
+      Err(c) => if tree || (c != -8 && c != -6) { return Err(c) }
+    }
+  }
+  if fs::is_windows() {
+    let _ = checked(fs::copy_file_exclusive(w, src, dst))?
+    return Ok(false)
+  }
+  let input = checked(fs::open(w, src, RO_OPTS))?
+  let result = match regular(w, input) {
+    Ok(fm) => copy_open(w, input, dst, tree, fm)
+    Err(c) => Err(c)
+  }
+  let _ = fs::close(w, input)
+  result
+}
+
+pub fn clone_file(src : String, dst : String, excl : Bool) -> Result[Bool, Int] {
+  let w = require_world()
+  let m = checked(fs::lstat(w, src))?
+  if m.kind is fs::FileKind::Dir { return Err(-4) }
+  if !(m.kind is fs::FileKind::File) || fs::is_name_surrogate(m) { return Err(-5) }
+  if excl { return clone_new(w, src, dst, false) }
+  match fs::lstat(w, dst) {
+    Ok(dm) => {
+      if fs::is_name_surrogate(dm) { return Err(-5) }
+      if dm.kind is fs::FileKind::Dir { return Err(-4) }
+    }
+    Err(_) => ()
+  }
+  let hex = match random_hex(8) { Ok(v) => v; Err(_) => return Err(-1) }
+  let tmp = parent_prefix(dst) + ".sf-clone." + hex
+  let cloned = clone_new(w, src, tmp, false)?
+  match checked(fs::rename(w, tmp, dst)) {
+    Ok(_) => Ok(cloned)
+    Err(c) => { let _ = fs::remove_file(w, tmp); Err(c) }
+  }
+}
+
+fn clone_children(w : World, src : String, dst : String, depth : Int) -> Result[Unit, Int] {
+  if depth > 128 { return Err(-1) }
+  let es = checked(fs::read_dir_names_unsorted(w, src))?
+  for name in es {
+    let s = fs::join(src, name)
+    let d = fs::join(dst, name)
+    if os::os_name() == "macos" {
+      checked(fs::reflink(w, s, d))?
+      continue
+    }
+    let m = checked(fs::lstat(w, s))?
+    match m.kind {
+      fs::FileKind::File => { let _ = clone_new(w, s, d, true)? }
+      fs::FileKind::Symlink => {
+        let target = checked(fs::read_link(w, s))?
+        checked(fs::symlink(w, target, d))?
+        let _ = fs::set_times_nofollow_ns(w, d, whole_seconds(m.atime_ms), m.atime_nsec, whole_seconds(m.mtime_ms), m.mtime_nsec)
+      }
+      fs::FileKind::Dir => {
+        let mode = m.raw_mode & 511
+        if !checked(fs::create_dir_mode(w, d, mode | 448))? {
+          let dm = checked(fs::lstat(w, d))?
+          if !(dm.kind is fs::FileKind::Dir) { return Err(-7) }
+          checked(fs::set_permissions(w, d, mode | 448))?
+        }
+        let result = clone_children(w, s, d, depth + 1)
+        let _ = fs::set_permissions(w, d, mode)
+        let _ = fs::set_times_ns(w, d, whole_seconds(m.atime_ms), m.atime_nsec, whole_seconds(m.mtime_ms), m.mtime_nsec)
+        result?
+      }
+      _ => return Err(-5)
+    }
+  }
+  Ok(())
+}
+
+pub fn clone_tree(src_dir : String, dst_dir : String) -> Result[Unit, Int] {
+  if fs::is_windows() || dst_dir == "" { return Err(-8) }
+  let w = require_world()
+  let mut ancestor = dst_dir
+  while fs::stat(w, ancestor).is_err() {
+    if ancestor == "/" || ancestor == "." { return Err(-8) }
+    let prefix = parent_prefix(ancestor)
+    ancestor = if prefix == "" { "." } else if prefix == "/" { "/" } else { prefix.slice(0, prefix.length() - 1) }
+  }
+  if !same_cloneable_volume(src_dir, ancestor) { return Err(-8) }
+  if !mkdir_p(dst_dir) { return Err(-1) }
+  clone_children(w, src_dir, dst_dir, 0)
+}

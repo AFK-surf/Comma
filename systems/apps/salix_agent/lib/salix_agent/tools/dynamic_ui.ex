@@ -1,9 +1,12 @@
 defmodule SalixAgent.Tools.DynamicUI do
   @moduledoc "Agent-authored, immutable Conversation UI attachments."
+  require Logger
   alias SalixAgent.HomeSpaces
   alias SalixAgent.StorageAuthorization
   alias SalixAgent.Tools.DynamicUI.Level4
   alias SalixStore.DynamicUIView
+  alias SalixStore.IntelligentUI
+  alias SalixStore.IntelligentUI.Compiler
   @limit 256 * 1024
   # The data contract of the client card templates (comma.card), generated from
   # clients/packages/chat-contract/src/dynamic-ui/cardContract.ts: a JSON Schema
@@ -15,7 +18,6 @@ defmodule SalixAgent.Tools.DynamicUI do
   @card_schemas Map.new(@card_contract["kinds"], fn {kind, schema} ->
                   {kind, ExJsonSchema.Schema.resolve(schema)}
                 end)
-  @card_manual Enum.join(@card_contract["manual"], "\n")
   @levels @card_contract["levels"]
   # The highest level a legacy html/script widget can need: its card kinds and
   # features. A level that adds only view tree features does not raise it, so a
@@ -29,13 +31,28 @@ defmodule SalixAgent.Tools.DynamicUI do
   # widget whose message passes 32 KiB; this leaves room for the call's id,
   # kind and variant.
   @card_data_limit 31 * 1024
-  # The brand keys the client card host ships logos for.
-  @card_brands ~w(apple apple-music app-store google google-play nvidia microsoft windows android linux bitcoin ethereum github linear notion slack figma jira atlassian vercel supabase framer webflow todoist npm stack-overflow product-hunt replit x reddit discord telegram wechat whatsapp tiktok instagram facebook linkedin threads bluesky pinterest snapchat medium substack youtube spotify twitch steam playstation xbox nintendo-switch chrome safari firefox duolingo openai anthropic claude gemini deepseek qwen kimi minimax mistral meta-ai grok perplexity midjourney microsoft-copilot cursor windsurf)
+
+  # When an answer takes the form of a view. Router and Worker prompts and the
+  # Worker manual share this text, so every role applies one policy.
+  @when_to_show """
+  Decide by the content, not by whether the user asks for a card. Check every answer before sending it: if the draft has a table, bullets, numbered steps, bold labels or several figures, build the view instead. Everyday knowledge questions and short answers count:
+  - "A or B", "what is the difference", recommendations, results, places, products, updates: items side by side;
+  - metrics, prices, trends, breakdowns, progress: figures and charts;
+  - "how do I", recipes, plans, schedules, forecasts, timelines: ordered steps or times;
+  - "how or why does it work", "what is it made of": a diagram (svg or chart), with controls where a variable matters;
+  - converters, calculators, simulators, checklists: working controls.
+  Do not offer a card or ask first.
+  Text only: small talk, a single fact or yes/no, opening, progress and proactive messages, open questions, code, prose to copy (drafts, translations), missing data, and users who ask for text.
+  """
 
   # The first paragraph is the summary every Worker prompt shows, so it names
   # the card kinds: a Worker that never opens help still knows they exist.
-  @intro """
-  Show a structured or interactive result as native Comma UI. Compose a declarative `view` tree with optional `state`: layout (stack, row, grid, surface, inset, divider), content (text, metric, badge, progress, gauge, kv, list, table, chart, diff, range_bar, svg, link), and controls (stepper, segmented, slider, toggle, tabs, collapse, button). The card templates (#{Enum.join(@card_kinds, ", ")}) are frozen: they stay in legacy `html`/`script`/`data` widgets (comma.card), which still render; a view has no card node. The result of a Loop, a Schedule, or a custom Home widget is always one view laid out for each tile size with `$size`; help lists the layouts.
+  @intro_cir """
+  The default form of a structured, visual or interactive answer: native Comma UI. Author restricted JSX `code` (compiled to CIR v1: `useData`, `useState`, `useClock`, and L1 components Surface, Inset, Stack, Row, Grid, Divider, Match, Text, Metric, Badge, Progress, Gauge, Kv, Table, List, Item, Chart, RangeBar, Clock, Svg, Media, LinkCard, Diff, Tabs, Collapse, Slider, Stepper, Segmented, Toggle, Input, Button) with optional `data` (<= 64 KiB), or a declarative `view` tree with optional `state`. Legacy `html`/`script` writes are frozen. The result of a Loop, a Schedule, or a custom Home widget is always one view laid out for each tile size with `$size`; help lists the layouts.
+  """
+
+  @intro_view_only """
+  The default form of a structured, visual or interactive answer: a native declarative `view` tree with optional `state` and `summary`. Legacy `html`/`script` writes are frozen. The result of a Loop, a Schedule, or a custom Home widget is always one view laid out for each tile size with `$size`; help lists the layouts.
   """
 
   @details """
@@ -48,10 +65,11 @@ defmodule SalixAgent.Tools.DynamicUI do
   @presentation """
   ## Presentation
 
-  Widgets suit structured results: forecasts, options to pick from, comparisons, metrics, trends, schedules, orders and deliveries, routes, and lists of places, items or updates. Simple answers and missing-data reports remain text. The original user's format choice governs.
-  A list of the user's own to-dos is a checklist card, not Markdown checkboxes. An item can carry actions that propose adding it to the user's calendar, reminders or Routine, such as {label: "加到日历", prompt: "把「…」加到我的日历，11/5 16:00"}; the prompt names the item, its time and its source, so the Router can do it once the user sends it.
-  The source and observation time stand in the visible widget as one short line (a card's source and observedAt fields; widget-meta or small in custom HTML) and in the fallback summary. In a widget of several cards, one card carries that line.
-  Widget data gives observation times as ISO times; the widget shows them in the viewer's time zone.
+  #{@when_to_show}\
+  The original user's format choice governs.
+  A list of the user's own to-dos is a checklist view or card, not Markdown checkboxes. An item can carry actions that propose adding it to the user's calendar, reminders or Routine, such as {label: "加到日历", prompt: "把「…」加到我的日历，11/5 16:00"}; the prompt names the item, its time and its source, so the Router can do it once the user sends it.
+  The source and observation time stand in the visible widget as one short line (source and observedAt on a view's surface or a card; widget-meta or small in custom HTML) and in the fallback summary. In a widget of several cards, one card carries that line.
+  Observation times are ISO times; the widget shows them in the viewer's time zone.
   The widget owns its detailed data and holds no other prose: how the data was queried, what a metric counts and what it leaves out, and caveats are not widget text. Accompanying text supplies a short conclusion and the necessary caveats in a sentence or two, rather than duplicate rows.
   Creation is part of the existing Task. Rejected input permits one repair attempt before a text result.
   Creation does not deliver the result. The returned content block belongs in the Task Message.
@@ -80,25 +98,34 @@ defmodule SalixAgent.Tools.DynamicUI do
   end
 
   @doc "The tool's description, for a Group with Home Spaces (`home?`) or without."
-  def description(home?), do: String.trim(opening(home?))
+  def description(home?, intelligent_ui? \\ IntelligentUI.enabled?()),
+    do: String.trim(opening(home?, intelligent_ui?))
 
-  defp opening(true), do: @intro <> @details
-  defp opening(false), do: Level4.intro(@card_kinds) <> @details
+  defp opening(true, true), do: @intro_cir <> @details
+  defp opening(true, false), do: @intro_view_only <> @details
+  defp opening(false, true), do: @intro_cir <> @details
+  defp opening(false, false), do: Level4.intro(@card_kinds) <> @details
 
   @doc "The disclosure candidate of `ui.create` as `role` reads it in this Group."
   def describe(%{"name" => "ui.create", "__source__" => :registry} = candidate, role, ctx) do
     home? = HomeSpaces.enabled?(ctx)
+    intelligent_ui? = IntelligentUI.enabled?(ctx)
 
     texts =
       if role == "router" do
         %{
-          "summary" => router_summary(),
-          "manual" => router_manual(home?),
-          "input_schema" => router_schema(home?)
+          "summary" => router_summary(intelligent_ui?),
+          "manual" => router_manual(home?, intelligent_ui?),
+          "input_schema" => router_schema(home?, intelligent_ui?)
         }
       else
-        [summary | _] = String.split(description(home?), "\n\n", parts: 2)
-        %{"summary" => summary, "manual" => manual(home?), "input_schema" => schema(home?)}
+        [summary | _] = String.split(description(home?, intelligent_ui?), "\n\n", parts: 2)
+
+        %{
+          "summary" => summary,
+          "manual" => manual(home?, intelligent_ui?),
+          "input_schema" => schema(home?, intelligent_ui?)
+        }
       end
 
     Map.merge(candidate, texts)
@@ -106,33 +133,112 @@ defmodule SalixAgent.Tools.DynamicUI do
 
   def describe(candidate, _role, _ctx), do: candidate
 
-  def router_summary do
-    "Show a structured or interactive result as native declarative Comma UI (`view` + optional `state` + `summary`)."
+  @doc "Which answers are a view and which stay text, for the Router and Worker prompts."
+  def when_to_show, do: String.trim(@when_to_show)
+
+  def router_summary(intelligent_ui? \\ IntelligentUI.enabled?())
+
+  def router_summary(true) do
+    "The default form of a structured, visual or interactive Comma answer: native Intelligent UI (`code` restricted JSX + optional `data`, or declarative `view` + `state`, plus `summary`)."
   end
 
-  def router_schema(home? \\ false) do
+  def router_summary(false) do
+    "The default form of a structured, visual or interactive Comma answer: a declarative `view` tree with optional `state` and `summary`."
+  end
+
+  def router_schema(home? \\ false, intelligent_ui? \\ IntelligentUI.enabled?()) do
+    base_props = %{
+      "view" => %{
+        "type" => "object",
+        "description" => view_description("router", home?)
+      },
+      "state" => %{
+        "type" => "object",
+        "description" =>
+          "Optional initial flat JSON object of scalar values (string, number, boolean, null; <= 128 keys, <= 32 KiB) for declarative `view` interactivity."
+      },
+      "summary" => %{
+        "type" => "string",
+        "description" => "Standalone plain-text answer, at most 4000 characters."
+      },
+      "previous_ui_ref" => %{
+        "type" => ["string", "null"],
+        "description" =>
+          "Optional prior ui_ref for provenance. It grants no access. Use message reply IDs for the visible version chain."
+      }
+    }
+
+    base_props =
+      if intelligent_ui? do
+        Map.merge(base_props, %{
+          "code" => %{
+            "type" => "string",
+            "description" =>
+              "Restricted L1 JSX source (<= 64 KiB) compiled to CIR v1 (`version: 6, format: \"cir/1\"`). Supports `const data = useData({...})`, `const [slot, setSlot] = useState(init, { persist?: true })`, `const now = useClock(\"1s\"|\"1m\")`, acyclic derived `const`, and L1 components (Surface, Inset, Stack, Row, Grid, Text, Metric, Badge, Progress, Gauge, Kv, Table, List, Item, Chart, RangeBar, Clock, Svg, Media, LinkCard, Diff, Tabs, Collapse, Slider, Stepper, Segmented, Toggle, Input, Button). Zero raw HTML/CSS."
+          },
+          "data" => %{
+            "type" => "object",
+            "description" =>
+              "Optional JSON data object (<= 64 KiB) bound to `useData(...)` when authoring restricted JSX `code`. Enables zero-LLM data-only refreshes via `home.widget.refresh`."
+          }
+        })
+      else
+        base_props
+      end
+
+    properties = if home?, do: Map.put(base_props, "pin", pin_schema()), else: base_props
+
     %{
       "type" => "object",
       "additionalProperties" => false,
-      "required" => ["view", "summary"],
+      "required" => if(intelligent_ui?, do: ["summary"], else: ["summary", "view"]),
+      "properties" => properties
+    }
+  end
+
+  defp pin_schema do
+    %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "description" =>
+        "Optional Home Widget pin configuration. Atomically registers the view and pins/fills the Home Widget in this same call (skipping a second home.widget.pin round-trip).",
       "properties" => %{
-        "view" => %{
-          "type" => "object",
-          "description" => view_description("router", home?)
-        },
-        "state" => %{
-          "type" => "object",
-          "description" =>
-            "Optional initial flat JSON object of scalar values (string, number, boolean, null; <= 128 keys, <= 32 KiB) for declarative `view` interactivity."
-        },
-        "summary" => %{
+        "widget_id" => %{
           "type" => "string",
-          "description" => "Standalone plain-text answer, at most 4000 characters."
-        },
-        "previous_ui_ref" => %{
-          "type" => ["string", "null"],
           "description" =>
-            "Optional prior ui_ref for provenance. It grants no access. Use message reply IDs for the visible version chain."
+            "Existing working placeholder HomeWidget ID to fill in place (preserves locked space_id, size, col, and sort_order)."
+        },
+        "target_widget_id" => %{
+          "type" => "string",
+          "description" =>
+            "Alias for widget_id: existing working placeholder HomeWidget ID to fill in place."
+        },
+        "space_id" => %{
+          "type" => "string",
+          "description" => "Target HomeSpace ID. Omit to use the default HomeSpace."
+        },
+        "space_name" => %{
+          "type" => "string",
+          "description" =>
+            "Optional HomeSpace name when space_id is unknown; creates the HomeSpace if it does not exist."
+        },
+        "title" => %{
+          "type" => "string",
+          "description" => "Widget title (derived from view if omitted)."
+        },
+        "icon" => %{"type" => "string", "description" => "Optional Comma icon key."},
+        "size" => %{
+          "type" => "string",
+          "enum" => ["regular", "large"],
+          "description" => "Initial card size: \"regular\" or \"large\". Default \"regular\"."
+        },
+        "loop_id" => %{
+          "type" => "string",
+          "description" => "Optional Loop ID for automatic in-place refresh."
+        },
+        "schedule_id" => %{
+          "type" => "string",
+          "description" => "Optional Schedule ID for automatic in-place refresh."
         }
       }
     }
@@ -145,7 +251,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   A `view` tree is the default for every new widget. Comma draws each node natively, with its
   own type, spacing and colour: quiet neutrals, figures in ink, and colour where it says something. Compose a
   few nodes; do not restyle them. State keys hold scalars; `{expr}` reads them in any text.
-  A view takes no `data`: write the values in the nodes or in `state`. Every gap is a word, xs, sm, md or lg, never a number.
+  Pass `view` and `summary` directly as `params` (never wrap in `{tool, params}`). A view takes no `data`: write the values in the nodes or in `state`. Every gap is a word, xs, sm, md or lg, never a number.
   A `badge` field is a short plain string; only the badge node takes a label object. Quiet text is `muted: true`, not a tone.
   Every `tone` is one of neutral, brand, info, success, warning, error, and no other word. info is under way, success
   done or healthy, warning needs care, error failed or late, brand the one thing to look at.
@@ -166,7 +272,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   - gauge {value, min?, max?, valueText?, label?, ends? [start, end], style? ring|arc, tone?}: one value on a scale, with
     its figure in the middle: a share done, a temperature between today's low and high, a score. min is 0 and max 100
     unless you set them; valueText is at most 16 characters.
-  - progress {label?, value, max?, valueText?, tone?, steps? 2..12 | segments? [{label, value, valueText?, tone?}] (2..6)}:
+  - progress {label?, value, max?, valueText?, tone?, steps? 2..12 (never >12; omit steps for >12 items) | segments? [{label, value, valueText?, tone?}] (2..6)}:
     one bar. `steps` cuts it into equal pieces for things you count, such as checks or lessons. `segments` in place of
     `value` shares one bar out with a key, such as storage or budget; what is left of `max` stays empty.
   - kv {items: [{label, value, mono?, tone?, badge?}]} (1..24): short settled facts. A value that is a sentence goes under
@@ -184,7 +290,7 @@ defmodule SalixAgent.Tools.DynamicUI do
     train, airplane, car, shopping-bag; or a service, drawn as its own logo: github, linear, slack, notion, figma,
     stripe, google, gmail, google-calendar, google-drive, google-meet, zoom, microsoft-teams, outlook, telegram, wechat,
     feishu, dropbox, hubspot. Name the service a thing comes from.
-  - chart {chart bar|line|dots, labels (1..64), values | series (1..4 {name, values, tone?}), title?, unit?, tone?,
+  - chart {chart bar|line|dots (use "bar", never "bars"), labels (1..64), values | series (1..4 {name, values, tone?}), title?, unit?, tone?,
     highlight?, max?, from?}: a line is a smooth curve with its latest point marked; bars are pills with the peak solid;
     dots are a day or an item each, filled by its value (0 is empty), for a streak or attendance. `highlight` names the
     label that matters now. `max` shows how full each bar or dot is. `from` gives each bar's start, for ranges such as
@@ -246,7 +352,12 @@ defmodule SalixAgent.Tools.DynamicUI do
   shared bar 36, a button 32, and 12 stand between parts.
   `$size=large|expanded` holds at any size it names and `$size!=regular` at any other. Without a condition a node shows
   everywhere. In a tile the title is one quiet line of small capitals and `regular` shows only it and the icon: keep it
-  to two or three words, and give a metric a `label` only when the title does not already name it. Add an `expand`
+  to two or three words, and give a metric a `label` only when the title does not already name it. When a widget tracks
+  a specific app, product, or service (such as GitHub, Linear, an iOS app, or a website), include a 16–20px rounded app
+  logo or brand icon to the left of the title (`[logo] TITLE`, matching Meetings) — prefer a built-in brand `icon`, or
+  use a real public `https://` icon URL returned by tools (e.g. App Store `artworkUrl60` or official icon, never invent
+  a URL); alternatively place the brand mark in the bottom source line. Never place icons or key badges in the top-right
+  36×36 area, which is reserved for the system hover `...` menu. Add an `expand`
   button or item when the opened view holds more.
 
   Start from what the thing is, not from a table of its fields:
@@ -264,8 +375,23 @@ defmodule SalixAgent.Tools.DynamicUI do
   A kv or a plain list of sentences is not the layout of a tile.
   """
 
+  # Generalized <=110-word visual grammar manual used when Intelligent UI (CIR v1)
+  # is enabled, replacing the 9.2 KB legacy view manual without app-specific rules.
+  @intelligent_ui_manual """
+
+  ## Intelligent UI (`code` -> CIR v1)
+
+  Author restricted JSX (`useData`, `useState`, `useClock`) with native L1 components (`Surface`, `Stack`, `Row`, `Grid`, `Inset`, `Metric`, `List`, `Item`, `Chart`, `Gauge`, `Progress`, `Table`, `Tabs`, `Match`, `Media`, `LinkCard`, `Diff`, `Svg`, controls).
+  Follow Apple HIG widget craft: one glanceable focus, quiet metadata, restrained semantic `tone` (`neutral`/`brand`/`info`/`success`/`warning`/`error`) only when color conveys meaning.
+  Reuse `<Surface>`/`<List>`/`<Item>` with `people` (`string` or `{name, src?}`), `status`, and `icon` (omit repeated row icons); adapt Home tiles via `<Match>`/`$size` and refresh data in place with `home.widget.refresh(data: {...})`.
+  Trust single-row `<Tabs>` elastic layout and automatic overflow pagination—never hand-paginate or hardcode app-specific styling.
+  """
+
   defp views_manual(true), do: @views_manual
   defp views_manual(false), do: Level4.views_manual()
+
+  @doc false
+  def intelligent_ui_manual, do: String.trim(@intelligent_ui_manual)
 
   defp view_description(role, false), do: Level4.view_description(role)
 
@@ -277,72 +403,86 @@ defmodule SalixAgent.Tools.DynamicUI do
     do:
       "The default for every new widget: a native declarative view tree (mutually exclusive with html/script). Root node with `type`: stack, row, grid, surface, inset, list, divider, text, metric, badge, progress, gauge, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports reactive `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation (arithmetic + - * / () round floor ceil abs min max over state keys), actions (set, toggle, inc, request, openUrl, expand), and `$size` conditions ($size=regular, $size=large|expanded, $size!=regular) that lay one view out for each Home widget size. Help lists each node's fields and the widget sizes."
 
-  defp data_description(false), do: Level4.data_description()
-
-  defp data_description(true),
+  defp data_description(_home?),
     do:
-      "Only with html and script; a view takes none. Already fetched data. No secrets. Include the source and the observation time, as an ISO time, for current facts."
+      "Optional JSON data object (<= 64 KiB) bound to `useData(...)` when authoring restricted JSX `code`. Already fetched data; no secrets. Include source and observedAt ISO time for current facts."
 
-  def router_manual(home? \\ false) do
+  def router_manual(home? \\ false, intelligent_ui? \\ IntelligentUI.enabled?()) do
+    pin_note =
+      if home? do
+        "\nPass `pin: {widget_id?, space_id?, space_name?, title?, icon?, size?, loop_id?, schedule_id?}` to create or fill a Home Widget in this single call (returns `widget_id`, `space_id`, `pinned: true` alongside `ui_ref` and `content`)."
+      else
+        ""
+      end
+
+    body = if intelligent_ui?, do: @intelligent_ui_manual, else: views_manual(home?)
+
     String.trim("""
-    #{router_summary()}
-    #{views_manual(home?)}
-    Returns `{"ui_ref", "content"}`. Put the returned `content` block unchanged into `im_api.internal.send_message`'s `content` array alongside a brief conclusion (do not duplicate widget rows in text). After one validation repair failure, deliver plain text instead.
+    #{router_summary(intelligent_ui?)}
+    #{body}
+    Returns `{"ui_ref", "content"}`. Put the returned `content` block unchanged into `im_api.internal.send_message`'s `content` array alongside a brief conclusion (do not duplicate widget rows in text). After one validation repair failure, deliver plain text instead.#{pin_note}
     """)
   end
 
-  def schema(home? \\ false) do
+  def schema(home? \\ false, intelligent_ui? \\ IntelligentUI.enabled?()) do
+    base_props = %{
+      "view" => %{
+        "type" => "object",
+        "description" => view_description("worker", home?)
+      },
+      "state" => %{
+        "type" => "object",
+        "description" =>
+          "Optional initial flat JSON object of scalar values (string, number, boolean, null; <= 128 keys, <= 32 KiB) for declarative `view` interactivity."
+      },
+      "summary" => %{
+        "type" => "string",
+        "description" => "Standalone plain-text answer, at most 4000 characters."
+      },
+      "previous_ui_ref" => %{
+        "type" => ["string", "null"],
+        "description" =>
+          "Optional prior ui_ref for provenance. It grants no access. Use message reply IDs for the visible version chain."
+      }
+    }
+
+    base_props =
+      if intelligent_ui? do
+        Map.merge(base_props, %{
+          "code" => %{
+            "type" => "string",
+            "description" =>
+              "Preferred: restricted L1 JSX source (<= 64 KiB) compiled to CIR v1 (`useData`, `useState`, `useClock`, L1 components). Mutually exclusive with `view`."
+          },
+          "data" => %{
+            "type" => "object",
+            "description" => data_description(home?)
+          }
+        })
+      else
+        base_props
+      end
+
+    properties = if home?, do: Map.put(base_props, "pin", pin_schema()), else: base_props
+
     %{
       "type" => "object",
       "additionalProperties" => false,
-      "required" => ["summary"],
-      "properties" => %{
-        "view" => %{
-          "type" => "object",
-          "description" => view_description("worker", home?)
-        },
-        "state" => %{
-          "type" => "object",
-          "description" =>
-            "Optional initial flat JSON object of scalar values (string, number, boolean, null; <= 128 keys, <= 32 KiB) for declarative `view` interactivity."
-        },
-        "html" => %{
-          "type" => "string",
-          "description" =>
-            "Legacy Comma HTML fragment (omit when using `view`). A card needs one empty element, such as <section id=\"card\"></section>. Elements: section, div, p, span, h2, h3, strong, small, label, button, input, select, option, ul, li, table, thead, tbody, tr, th, td, br, progress, comma-chart, comma-icon, img, link, script, a. Attributes: id, title, aria-label, for, type (button/text/number/range/checkbox), value, min, max, step, checked, disabled, selected, hidden, src (img/script, HTTPS), alt (img), href (link/a, HTTPS), rel (link, stylesheet). name (clock/check/info/sun/moon/cloud/partly-cloudy/rain/snow/train for comma-icon). class tokens: stack, row, grid, muted, metric, card, widget-grid, span-2, widget-head, widget-title, widget-meta, widget-body, widget-footer, hero, unit, sub, divider, list-item, grow, badge, primary, success, danger, icon-lg, icon-hero, tone-warm, tone-cool, feature, compact-grid, motion-enter, motion-stagger, spread, align-end, strip. External stylesheet class names are also allowed. HTTPS resource URLs only; no inline style or event handlers."
-        },
-        # A static widget passes an empty script, as the manual and the
-        # correction below advise. The shared required-param check treats ""
-        # as missing unless the string declares minLength 0.
-        "script" => %{
-          "type" => "string",
-          "minLength" => 0,
-          "description" =>
-            "Worker JS SDK: comma.card(id,kind,data,variant?) renders a Comma card template from plain data into an empty element (kinds and fields in help); comma.data and comma.state are initial JSON; comma.on(id, event, fn) handles click/input/change with {value,checked}; comma.text(id,plainText) (never HTML or table containers), comma.value(id,value), comma.visible(id,bool), comma.save(json), comma.request(text), comma.every(milliseconds,fn), comma.chart(id,{labels,values,type}) or comma.chart(id,{labels,series:[{name,values}],type}) into a comma-chart element, comma.onState(fn). A chart has at most 64 labels, at most 4 series of finite values as long as the labels, and type bar or line. Date.now() is available. No DOM or connection APIs. Declare HTTPS dependencies with script src in html. All handlers must finish within one second."
-        },
-        "data" => %{
-          "type" => "object",
-          "description" => data_description(home?)
-        },
-        "summary" => %{
-          "type" => "string",
-          "description" => "Standalone plain-text answer, at most 4000 characters."
-        },
-        "previous_ui_ref" => %{
-          "type" => ["string", "null"],
-          "description" =>
-            "Optional prior ui_ref for provenance. It grants no access. Use message reply IDs for the visible version chain."
-        }
-      }
+      "required" => if(intelligent_ui?, do: ["summary"], else: ["summary", "view"]),
+      "properties" => properties
     }
   end
 
   def create(args, ctx) do
-    opts = [declarative_only: router_role?(ctx), home: HomeSpaces.enabled?(ctx)]
+    home? = HomeSpaces.enabled?(ctx)
+    intelligent_ui? = IntelligentUI.enabled?(ctx)
+    # Freeze legacy html/script writes across both Router and Worker roles.
+    opts = [declarative_only: true, home: home?, intelligent_ui: intelligent_ui?]
+    pin_spec = if is_map(args), do: Map.get(args, "pin"), else: nil
 
     case validate(args, opts) do
       {:ok, payload} ->
-        persist(payload, ctx)
+        persist(payload, ctx, home?, pin_spec)
 
       {:error, field, reason, suggestion} ->
         Jason.encode!(%{
@@ -362,38 +502,98 @@ defmodule SalixAgent.Tools.DynamicUI do
 
   def validate(args, opts) when is_map(args) and is_list(opts) do
     home? = Keyword.get(opts, :home, false)
+    intelligent_ui? = Keyword.get(opts, :intelligent_ui, IntelligentUI.enabled?())
 
-    if Keyword.get(opts, :declarative_only, false) do
-      has_legacy_keys = Enum.any?(~w(html script data), &Map.has_key?(args, &1))
+    cond do
+      Map.has_key?(args, "code") and not is_nil(args["code"]) ->
+        if intelligent_ui? do
+          validate_cir_code(args, home?)
+        else
+          {:error, "code", "Intelligent UI (CIR v1) is not enabled for this workspace",
+           "Pass a declarative `view` and `summary` instead"}
+        end
 
-      if has_legacy_keys or not is_map(args["view"]) or map_size(args["view"]) == 0 do
-        {:error, "view",
-         "Router ui.create requires a declarative view (html, script, and data are not allowed)",
-         "Pass view, optional flat scalar state, and summary"}
-      else
+      Keyword.get(opts, :declarative_only, false) ->
+        has_legacy_keys = Enum.any?(~w(html script data), &Map.has_key?(args, &1))
+
+        if has_legacy_keys or not is_map(args["view"]) or map_size(args["view"]) == 0 do
+          if intelligent_ui? do
+            {:error, "view",
+             "ui.create requires restricted JSX `code` or a declarative view (`view`); legacy html/script is frozen",
+             "Pass restricted JSX `code` (+ optional `data`) or a declarative `view` (+ optional `state`) and `summary`"}
+          else
+            {:error, "view",
+             "ui.create requires a declarative view (`view`); legacy html/script is frozen",
+             "Pass a declarative `view` (+ optional `state`) and `summary`"}
+          end
+        else
+          validate_declarative(args, home?)
+        end
+
+      Map.has_key?(args, "view") and not is_nil(args["view"]) ->
         validate_declarative(args, home?)
-      end
-    else
-      if Map.has_key?(args, "view") and not is_nil(args["view"]) do
-        validate_declarative(args, home?)
-      else
+
+      true ->
         validate_legacy(args)
-      end
     end
   end
 
   def validate(_args, opts) when is_list(opts) do
     if Keyword.get(opts, :declarative_only, false) do
       {:error, "view",
-       "Router ui.create requires a declarative view (html, script, and data are not allowed)",
-       "Pass view, optional flat scalar state, and summary"}
+       "ui.create requires restricted JSX `code` or a declarative view (`view`); legacy html/script is frozen",
+       "Pass restricted JSX `code` (+ optional `data`) or a declarative `view` (+ optional `state`) and `summary`"}
     else
       {:error, "payload", "An object is required", "Use the ui.create schema"}
     end
   end
 
-  defp router_role?(ctx) when is_map(ctx), do: ctx[:role] == "router" or ctx["role"] == "router"
-  defp router_role?(_ctx), do: false
+  defp validate_cir_code(args, _home?) do
+    has_legacy_markup =
+      (is_binary(args["html"]) and String.trim(args["html"]) != "") or
+        (is_binary(args["script"]) and String.trim(args["script"]) != "")
+
+    cond do
+      has_legacy_markup ->
+        {:error, "code", "Provide restricted JSX `code` without legacy html/script",
+         "Omit html and script when authoring restricted JSX `code`"}
+
+      Map.has_key?(args, "view") and not is_nil(args["view"]) ->
+        {:error, "code", "Provide either `code` or `view`, not both",
+         "Omit `view` when authoring restricted JSX `code`"}
+
+      not is_binary(args["summary"]) or String.trim(args["summary"] || "") == "" or
+          String.length(args["summary"]) > 4000 ->
+        {:error, "summary", "A summary of 1 to 4000 characters is required",
+         "Supply a standalone answer"}
+
+      not is_nil(args["previous_ui_ref"]) and
+          (not is_binary(args["previous_ui_ref"]) or
+             not Regex.match?(~r/^[A-Za-z0-9_-]{1,100}$/, args["previous_ui_ref"])) ->
+        {:error, "previous_ui_ref", "Invalid UI reference",
+         "Use the ui_ref returned by ui.create"}
+
+      true ->
+        compile_opts = [
+          data: args["data"],
+          summary: args["summary"],
+          home_widget: is_map(args["pin"])
+        ]
+
+        with {:ok, cir} <- Compiler.compile(args["code"], compile_opts) do
+          payload =
+            if is_binary(args["previous_ui_ref"]),
+              do: Map.put(cir, "previous_ui_ref", args["previous_ui_ref"]),
+              else: cir
+
+          if byte_size(Jason.encode!(payload)) > @limit do
+            {:error, "payload", "The UI exceeds 256 KiB", "Reduce UI nodes, state, and data"}
+          else
+            {:ok, payload}
+          end
+        end
+    end
+  end
 
   defp validate_declarative(args, home?) do
     has_legacy_markup =
@@ -923,99 +1123,24 @@ defmodule SalixAgent.Tools.DynamicUI do
       else: {:error, "A UI supports at most eight charts"}
   end
 
-  def manual(home? \\ false) do
-    opening(home?) <>
+  def manual(home? \\ false, intelligent_ui? \\ IntelligentUI.enabled?()) do
+    guide_section =
+      if intelligent_ui? do
+        @intelligent_ui_manual
+      else
+        views_manual(home?)
+      end
+
+    opening(home?, intelligent_ui?) <>
       "\n" <>
       @presentation <>
-      views_manual(home?) <>
+      guide_section <>
       """
 
-      ## Cards (frozen)
+      ## Legacy HTML/Script (frozen)
 
-      The card templates below are frozen for compatibility: no kind is added. Prefer a
-      `view` tree for a new widget; a `view` tree has no `card` node. Use `comma.card`
-      only in legacy `html`/`script`/`data` widgets when a frozen kind already fits the result.
-
-      A card presents any result that fits a kind below. Comma renders it natively: layout,
-      type, color, icons, theme and narrow widths come from the template, the same in every
-      widget. A requested list or table describes the information; the card that fits shows it.
-      The shape of the data names the kind: a few headline numbers are a metric, a number
-      per date is a trend, a number per category is bars, parts of one total are a
-      composition, and rows of several values are a table. A report is several such cards
-      in one widget.
-      The help example is a complete call. Its core:
-        html: <section id="card"></section>
-        script: comma.card('card', 'place', comma.data.place);
-      Each card fills one empty element, and a widget can hold several cards. Comma picks a
-      layout that the data can fill and keeps it stable for this widget. A variant is passed
-      only when the user asks for that presentation; Comma ignores one the data cannot fill.
-      Other SDK calls leave a card's element alone. To replace a card, call comma.card again
-      with the same id. ui.create checks data passed as comma.data or comma.data.<key> against
-      the fields below and names each mismatch. Repair it once. Data built in the script is
-      checked only when the card renders.
-
-      Fields hold display facts:
-      - Each text field is one short fact in the reader's language, as its field describes:
-        a status is a state such as "营业中", reviews is a count, meta is a few words of
-        header context, title names the result.
-      - A value that is unknown or unverified is left out, and the card shows the facts it
-        has. Placeholder text such as "unknown", "N/A", "暂无" or "未核验" in a field reads as
-        a fact. Gaps, caveats and verification notes belong in the accompanying text.
-      - Numbers are JSON numbers without units, and show with the decimals they have.
-        Moments are ISO times in the time fields. Text is plain text. Links are real HTTPS
-        source or detail URLs.
-      - A delta's value is text: the change with its unit and no sign, such as "37.6%" or
-        "3 min". Its direction says which way the number went.
-      - A list holds the entries that answer the question, up to its limit; entries past the
-        limit are dropped. A count in the title matches the entries the card shows.
-      - feed and options filter their own rows with filters and filterKeys. An item shows
-        under the filters its filterKeys name, or under every filter when it has none. The
-        first filter starts selected, so every keyed item lists its key. A list of 6 rows or
-        fewer shows them all, without filters unless the user asks.
-      - A running countdown sets endsAt to an absolute ISO deadline and counts down by itself,
-        without comma.every. remainingSeconds is a static duration for a paused timer, with
-        paused set to true. daysLeft is a static event-day display.
-      - Checklist progress stays on this device, without comma.save.
-      The html holds at most 500 nodes. The cards rendered into it bring a widget to at
-      most 2,000 nodes: a card is 20 to 450 of them.
-
-      #{@card_manual}
-      brand draws a logo beside a card or an entry, and sourceBrand beside the source. Set
-      it wherever the subject is one of the companies, products or services below, by its
-      key. A stock takes its company's key: AAPL is apple. A name outside the list takes no
-      brand and shows its initial:
-      #{Enum.join(@card_brands, ", ")}.
-
-      ## Custom HTML
-
-      Custom HTML covers a result that no card kind fits. It is composed from the elements,
-      attributes and class tokens in the input schema on the Comma theme; inline styles are
-      unavailable.
-      - One shell: <section class="card"> with widget-head (widget-title and an optional
-        widget-meta), widget-body for the content, and widget-footer only for actions. A card
-        element stands on its own, outside any shell. Content left outside a shell gets a
-        shell of its own.
-      - hero or metric marks the one main value; unit and sub add short context. list-item
-        rows hold lists, badge holds short labels, success and danger mark status text that
-        carries its own label. progress shows a share, as <progress value="62" max="100">.
-        Icons: clock, check, info, sun, moon, cloud, partly-cloudy, rain, snow, train, each
-        with an aria-label. Images have meaningful alt text, or empty alt when decorative.
-      - An ISO time shows on the viewer's clock through the script, as
-        comma.text('at', new Date(comma.data.observedAt).toLocaleString()).
-      - Repeated items are authored in html with stable IDs. comma.text fills their leaf text
-        as plain text and comma.visible filters them. comma.value updates existing controls.
-        No dynamic HTML insertion is available.
-      - Whole-item navigation wraps the item in a href with a real HTTPS source or detail URL,
-        which opens in the App sidebar, and holds no other controls. A labeled button does
-        local UI work or proposes a follow-up through comma.request; no button reports a
-        business operation as done. Controls have keyboard focus, and a 44px hit area on
-        touch screens.
-      - Widgets have no entrance animations, expand/collapse controls or media playback.
-      - A chart uses already fetched labels and values:
-          html: <comma-chart id="trend" aria-label="Temperature trend"></comma-chart>
-          script: comma.chart('trend',{labels:comma.data.labels,values:comma.data.values,type:'line'});
-        Several series go as series: [{name, values}] in place of values, each as long as
-        labels. A chart alone in a widget is a trend or bars card.
+      Legacy `html`, `script`, and `comma.card` writes are frozen and rejected by `ui.create`.
+      Author native views instead (`code` restricted JSX when enabled, or declarative `view` + `state`).
 
       ## Facts and liveness
 
@@ -1026,18 +1151,6 @@ defmodule SalixAgent.Tools.DynamicUI do
       performs no data request; polling and streaming are unavailable. A countdown does not
       deliver notifications: it accompanies a reminder that the scheduling tool confirmed.
       Reopening a widget restores UI state. It cannot rerun a business operation.
-
-      ## SDK budgets
-
-      HTML, script and data together <= 256 KiB. One comma.card call's data <= 31 KiB.
-      State <= 32 KiB.
-      The html has <= 500 nodes and depth <= 20. The rendered widget has <= 2,000 nodes,
-      <= 8 charts and <= 60 updates per second.
-      The comma calls made in one run of the script, one handler or one tick are one update.
-      comma.every intervals must be >= 1000 ms. comma.save replaces the local JSON state.
-      comma.onState(fn) receives state changes from another open copy on this device.
-      Render received state without calling comma.save again. Save only user changes.
-      Keep IDs unique. External stylesheet classes are supported.
       """
   end
 
@@ -1182,8 +1295,15 @@ defmodule SalixAgent.Tools.DynamicUI do
 
   defp https_resource?(_), do: false
 
-  defp persist(payload, ctx) do
-    origin = SalixStore.ActingPerson.origin(ctx) || %{}
+  @pin_allowed_keys ~w(widget_id target_widget_id space_id space_name title icon size loop_id schedule_id owns_source)
+
+  defp persist(payload, ctx, home?, pin_spec) do
+    origin =
+      if is_map(pin_spec) do
+        SalixStore.ActingPerson.origin!(ctx) || %{}
+      else
+        SalixStore.ActingPerson.origin(ctx) || %{}
+      end
 
     task_id =
       if origin["conversation_kind"] == "agent_task", do: origin["conversation_id"], else: nil
@@ -1192,9 +1312,10 @@ defmodule SalixAgent.Tools.DynamicUI do
     path = "/.salix/ui/" <> id <> ".json"
 
     with {:ok, event} <-
-           StorageAuthorization.prepare_write(ctx.agent_id, path, Jason.encode!(payload), ctx) do
-      ui_ref = event["ref"]["uuid"]
-
+           StorageAuthorization.prepare_write(ctx.agent_id, path, Jason.encode!(payload), ctx),
+         ui_ref = event["ref"]["uuid"],
+         {:ok, pin_outcome} <-
+           persist_home_registration_and_pin(ctx, origin, ui_ref, payload, home?, pin_spec) do
       block = %{
         "type" => "dynamic_ui",
         "origin_task_id" => task_id,
@@ -1215,45 +1336,184 @@ defmodule SalixAgent.Tools.DynamicUI do
           t -> Map.put(block, "title", t)
         end
 
-      maybe_register_home_ui_view(ctx, ui_ref, payload)
-      maybe_refresh_bound_home_widgets(ctx, origin, ui_ref, payload, title)
+      if pin_outcome == :none do
+        maybe_refresh_bound_home_widgets(ctx, origin, ui_ref, payload, title)
+      end
 
-      {Jason.encode!(%{"ui_ref" => ui_ref, "content" => block}), [event]}
+      response =
+        %{"ui_ref" => ui_ref, "content" => block}
+        |> merge_pin_outcome(pin_outcome)
+
+      {Jason.encode!(response), [event]}
     else
       {:error, reason} -> raise "create dynamic UI: #{inspect(reason)}"
     end
   end
 
-  defp maybe_register_home_ui_view(ctx, ui_ref, payload) do
+  defp persist_home_registration_and_pin(ctx, _origin, ui_ref, payload, false, _pin_spec) do
+    with :ok <- maybe_register_home_ui_view(ctx, ui_ref, payload, false),
+         do: {:ok, :none}
+  end
+
+  defp persist_home_registration_and_pin(ctx, _origin, ui_ref, payload, true, nil) do
+    with :ok <- maybe_register_home_ui_view(ctx, ui_ref, payload, true),
+         do: {:ok, :none}
+  end
+
+  defp persist_home_registration_and_pin(ctx, origin, ui_ref, payload, true, pin_spec) do
     group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
 
-    if is_binary(group_id) and group_id != "" and is_map(payload) and is_map(payload["view"]) do
-      _ = SalixStore.HomeWidgets.register_ui_view(group_id, ui_ref, payload)
-    end
+    cond do
+      not (SalixAgent.GuestPolicy.allowed_tool?(ctx, "home.widget.pin") and
+               SalixAgent.HomeSpaces.allowed_tool?(ctx, "home.widget.pin")) ->
+        with :ok <- maybe_register_home_ui_view(ctx, ui_ref, payload, true),
+             do: {:ok, {:pin_error, "forbidden"}}
 
-    :ok
-  rescue
-    _ -> :ok
+      not is_binary(group_id) or group_id == "" ->
+        {:ok, {:pin_error, "missing_workspace_scope"}}
+
+      not is_map(pin_spec) ->
+        with :ok <- maybe_register_home_ui_view(ctx, ui_ref, payload, true),
+             do: {:ok, {:pin_error, "pin must be an object"}}
+
+      not is_map(payload["view"]) and not Compiler.cir_payload?(payload) ->
+        {:ok, {:pin_error, "pin requires a declarative view or CIR v1"}}
+
+      true ->
+        resolved_widget_id =
+          SalixAgent.Tools.HomeWidgets.resolve_pin_target_widget_id(group_id, pin_spec, ctx)
+
+        pin_attrs =
+          pin_spec
+          |> Map.take(@pin_allowed_keys)
+          |> Map.delete("target_widget_id")
+          |> then(fn map ->
+            if is_binary(resolved_widget_id),
+              do: Map.put(map, "widget_id", resolved_widget_id),
+              else: map
+          end)
+          |> Map.merge(%{
+            "source_conversation_id" => origin["conversation_id"],
+            "source_message_id" => SalixStore.ActingPerson.source_message_id(ctx)
+          })
+
+        case SalixStore.HomeWidgets.register_and_pin_view(
+               group_id,
+               ui_ref,
+               payload,
+               pin_attrs,
+               prevalidated: true
+             ) do
+          {:ok, widget, created_space} ->
+            {:ok, {:pinned, widget, created_space}}
+
+          {:error, reason} ->
+            # Single transaction rolled back: still register ui_ref so the caller
+            # keeps a valid ui_ref + content and never loses the generated card.
+            _ = maybe_register_home_ui_view(ctx, ui_ref, payload, true)
+            {:ok, {:pin_error, format_pin_error(reason)}}
+        end
+    end
+  end
+
+  defp merge_pin_outcome(response, :none), do: response
+
+  defp merge_pin_outcome(response, {:pinned, widget, created_space}) do
+    response
+    |> Map.merge(%{
+      "pinned" => true,
+      "widget_id" => widget["id"],
+      "space_id" => widget["space_id"],
+      "widget" => Map.delete(widget, "ui_payload")
+    })
+    |> then(fn map ->
+      if created_space, do: Map.put(map, "created_space", created_space), else: map
+    end)
+  end
+
+  defp merge_pin_outcome(response, {:pin_error, reason}) do
+    Map.merge(response, %{"pinned" => false, "pin_error" => reason})
+  end
+
+  defp format_pin_error({:invalid_field, field, message}), do: "#{field}: #{message}"
+  defp format_pin_error(reason) when is_binary(reason), do: reason
+  defp format_pin_error(reason), do: to_string(reason)
+
+  defp maybe_register_home_ui_view(_ctx, _ui_ref, _payload, false), do: :ok
+
+  defp maybe_register_home_ui_view(ctx, ui_ref, payload, true) do
+    group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
+
+    if is_binary(group_id) and group_id != "" and is_map(payload) and
+         (is_map(payload["view"]) or Compiler.cir_payload?(payload)) do
+      case SalixStore.HomeWidgets.register_ui_view(group_id, ui_ref, payload) do
+        :ok ->
+          :ok
+
+        {:error, :repo_unavailable} ->
+          :ok
+
+        {:error, reason} ->
+          Logger.error(
+            "DynamicUI.persist failed to register home_ui_views for ui_ref=#{ui_ref}: #{inspect(reason)}"
+          )
+
+          {:error, {:register_home_ui_view_failed, reason}}
+      end
+    else
+      :ok
+    end
   end
 
   defp maybe_refresh_bound_home_widgets(ctx, origin, ui_ref, payload, title) do
     group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
-    loop_id = origin["loop_id"] || Map.get(ctx, :loop_id) || Map.get(ctx, "loop_id")
+
+    explicit_loop_id =
+      present_source_id(origin["loop_id"] || Map.get(ctx, :loop_id) || Map.get(ctx, "loop_id")) ||
+        unique_trusted_origin_source_id(ctx, "loop_id")
 
     schedule_id =
-      origin["schedule_id"] || Map.get(ctx, :schedule_id) || Map.get(ctx, "schedule_id")
+      present_source_id(
+        origin["schedule_id"] || Map.get(ctx, :schedule_id) || Map.get(ctx, "schedule_id")
+      ) ||
+        unique_trusted_origin_source_id(ctx, "schedule_id")
 
-    if is_binary(group_id) and group_id != "" and
-         ((is_binary(loop_id) and loop_id != "") or
-            (is_binary(schedule_id) and schedule_id != "")) do
-      _ =
-        SalixStore.HomeWidgets.refresh_by_source(
-          group_id,
-          %{loop_id: loop_id, schedule_id: schedule_id},
-          ui_ref,
-          payload,
-          title
-        )
+    if is_binary(group_id) and group_id != "" do
+      loop_ids =
+        cond do
+          is_binary(explicit_loop_id) and explicit_loop_id != "" ->
+            [explicit_loop_id]
+
+          true ->
+            resolve_active_task_loop_ids(group_id, ctx, origin)
+        end
+
+      cond do
+        loop_ids != [] ->
+          Enum.each(loop_ids, fn loop_id ->
+            _ =
+              SalixStore.HomeWidgets.refresh_by_source(
+                group_id,
+                %{loop_id: loop_id, schedule_id: schedule_id},
+                ui_ref,
+                payload,
+                title
+              )
+          end)
+
+        is_binary(schedule_id) and schedule_id != "" ->
+          _ =
+            SalixStore.HomeWidgets.refresh_by_source(
+              group_id,
+              %{loop_id: nil, schedule_id: schedule_id},
+              ui_ref,
+              payload,
+              title
+            )
+
+        true ->
+          :ok
+      end
     end
 
     :ok
@@ -1261,17 +1521,86 @@ defmodule SalixAgent.Tools.DynamicUI do
     _ -> :ok
   end
 
-  defp extract_title(payload) when is_map(payload) do
-    if is_map(payload["view"]) do
-      DynamicUIView.extract_title(payload["view"])
-    else
-      script = payload["script"] || ""
-      data = payload["data"] || %{}
-      html = payload["html"] || ""
+  defp resolve_active_task_loop_ids(group_id, ctx, origin) do
+    case resolve_trusted_task_conversation_id(ctx, origin) do
+      task_conv_id when is_binary(task_conv_id) ->
+        case SalixStore.Loops.list_active_ids_by_task_conversation(group_id, task_conv_id) do
+          {:ok, ids} when is_list(ids) -> ids
+          _ -> []
+        end
 
-      card_title(script, data) ||
-        normalize_title(data["title"]) ||
-        html_title(html)
+      nil ->
+        []
+    end
+  end
+
+  defp resolve_trusted_task_conversation_id(ctx, origin) do
+    cond do
+      is_map(origin) and origin["conversation_kind"] == "agent_task" and
+          is_binary(present_source_id(origin["conversation_id"])) ->
+        present_source_id(origin["conversation_id"])
+
+      true ->
+        raw = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
+        origins = if is_map(raw), do: Map.values(raw), else: List.wrap(raw)
+
+        ids =
+          origins
+          |> Enum.filter(fn o -> is_map(o) and o["conversation_kind"] == "agent_task" end)
+          |> Enum.map(fn o -> present_source_id(o["conversation_id"]) end)
+          |> Enum.reject(&is_nil/1)
+          |> Enum.uniq()
+
+        case ids do
+          [single] -> single
+          _ -> nil
+        end
+    end
+  end
+
+  defp unique_trusted_origin_source_id(ctx, key) when is_map(ctx) and is_binary(key) do
+    atom_key = String.to_existing_atom(key)
+    raw = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
+    origins = if is_map(raw), do: Map.values(raw), else: List.wrap(raw)
+
+    ids =
+      origins
+      |> Enum.filter(&is_map/1)
+      |> Enum.map(fn o -> present_source_id(Map.get(o, key) || Map.get(o, atom_key)) end)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    case ids do
+      [single] -> single
+      _ -> nil
+    end
+  end
+
+  defp unique_trusted_origin_source_id(_ctx, _key), do: nil
+
+  defp present_source_id(val) when is_binary(val) do
+    trimmed = String.trim(val)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp present_source_id(_), do: nil
+
+  defp extract_title(payload) when is_map(payload) do
+    cond do
+      Compiler.cir_payload?(payload) ->
+        Compiler.extract_title(payload)
+
+      is_map(payload["view"]) ->
+        DynamicUIView.extract_title(payload["view"])
+
+      true ->
+        script = payload["script"] || ""
+        data = payload["data"] || %{}
+        html = payload["html"] || ""
+
+        card_title(script, data) ||
+          normalize_title(data["title"]) ||
+          html_title(html)
     end
   end
 

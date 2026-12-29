@@ -1,0 +1,170 @@
+// What a Space's theme draws the window's left with (spaceThemeMath.ts and SpaceThemeGround.tsx, packages/app
+// `home/theme`): the colours comma_app_state derives from it, the scope its parts are drawn in, and the ground under
+// them. Everything here follows the theme by paint alone: a drag through the wheel lays nothing out.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// `theme`'s chrome tokens, worked out once as the theme or the system's appearance changes, whoever reads them.
+pub fn space_tokens(theme : () -> comma_app_state::SpaceTheme) -> () -> comma_app_state::SpaceChromeTokens {
+  let made = signals::computed(fn(_was : Option[comma_app_state::SpaceChromeTokens]) {
+    comma_app_state::derive_space_chrome_tokens(theme(), ui::system_dark_now())
+  }, loc="space_theme.pion:tokens")
+  made.set_broadcast(true)
+  fn() { made.get() }
+}
+
+///|
+/// The scope of what is drawn on a Space's ground: light or dark as `theme` says, Comma's neutrals in its hue. What is
+/// drawn in it is told of a change of its hue alone: not of a strength or a grain dragged.
+pub fn space_theme_scope(theme : () -> comma_app_state::SpaceTheme) -> comma_ui::ThemeScope {
+  let hue = signals::broadcast_computed(fn(_was : Option[Option[comma_tokens::Theme]]) { theme().hue() }, loc="space_theme.pion:hue")
+  let mode = signals::broadcast_computed(fn(_was : Option[comma_app_state::SpaceThemeMode]) { theme().mode }, loc="space_theme.pion:mode")
+  let tokens = space_tokens(theme)
+  let card = signals::broadcast_computed(fn(_was : Option[Int64]) { tokens().card }, loc="space_theme.pion:card")
+  comma_ui::ThemeScope::new(fn() -> comma_ui::ScopeMode {
+    match mode.get() {
+      comma_app_state::SpaceThemeMode::ThemeAuto => comma_ui::ScopeMode::ScopeAuto
+      comma_app_state::SpaceThemeMode::ThemeLight => comma_ui::ScopeMode::ScopeLight
+      comma_app_state::SpaceThemeMode::ThemeDark => comma_ui::ScopeMode::ScopeDark
+    }
+  }, hue=fn() { hue.get() }, card=fn() { if hue.get() is None { comma_ui::window_surface() } else { card.get() } })
+}
+
+///|
+/// A card's ground in a Space of `tokens`: Plain, which has no ground of its own, takes the shell's.
+fn space_card_ground(tokens : comma_app_state::SpaceChromeTokens) -> Int64 {
+  if tokens.hue is None { comma_ui::window_surface() } else { tokens.card }
+}
+
+///|
+/// A Space's ground in `parent`, over all of it and under what is made after it, taking no press: the first colour fills
+/// it, the last comes in from the right, a middle one rises from the foot, and the grain lies over them. Plain is the
+/// shell's own window ground (translucent where the shell's is). Made in the Space's scope (`space_theme_scope`).
+/// `room`: the most it can cover, for the grain; the window unless said. The node.
+pub fn space_ground_node(parent : view::View, theme : () -> comma_app_state::SpaceTheme, room~ : () -> (Double, Double) = ui::window_size_now) -> view::View {
+  space_ground_of(parent, space_tokens(theme), room, comma_ui::window_ground)
+}
+
+// (`space_ground_node` of tokens worked out already, Plain on `plain`)
+fn space_ground_of(parent : view::View, tokens : () -> comma_app_state::SpaceChromeTokens, room : () -> (Double, Double), plain : () -> Int64) -> view::View {
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() {
+      let stops = tokens().stops
+      if stops.length() == 0 { plain() } else { stops[0] }
+    }))
+    // (always there, clear while the theme has no colour for them: a colour more is paint, not a box more)
+    ground_wash(g, 90.0, fn() {
+      let stops = tokens().stops
+      if stops.length() > 1 { Some(stops[stops.length() - 1]) } else { None }
+    })
+    ground_wash(g, 180.0, fn() {
+      let stops = tokens().stops
+      if stops.length() > 2 { Some(stops[1]) } else { None }
+    })
+    space_grain_node(g, room, fn() { tokens().grain })
+  })
+}
+
+// (`ink` coming in over all of `g` along `angle`)
+fn ground_wash(g : view::View, angle : Double, ink : () -> Option[Int64]) -> Unit {
+  let _ = g.box(fn(w : view::View) -> Unit {
+    let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).gradient(view::Live::By(fn() {
+      match ink() {
+        Some(c) => Some(paint::linear_gradient(from=comma_ui::alpha(c, 0.0), to=c, angle~))
+        None => None
+      }
+    }))
+  })
+}
+
+// ---- The grain ----
+
+let grain_key : String = "comma:space-grain"
+
+// (GRAIN_SIZE, SpaceThemeGround.tsx, over `background-size: 256px`: one speckle a device pixel at 2x)
+let grain_pixels : Int = 512
+
+let grain_tile : Double = 256.0
+
+let grain_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
+
+// (the same noise on every client, from one seed: `loadGrainTile`, SpaceThemeGround.tsx)
+fn grain_bytes() -> Bytes {
+  match grain_png.v {
+    Some(b) => b
+    None => {
+      let n = grain_pixels * grain_pixels
+      let rgba = FixedArray::make(n * 4, 0 as Byte)
+      let mut noise = 0x2F6B3A1DL
+      for i in 0..<n {
+        noise = noise ^ ((noise << 13) & 0xFFFFFFFFL)
+        noise = noise ^ (noise >> 17)
+        noise = noise ^ ((noise << 5) & 0xFFFFFFFFL)
+        let pick = noise & 0xFFL
+        if pick < 110L {
+          let v = (if pick < 40L { 255 } else { 0 }).to_byte()
+          rgba[i * 4] = v
+          rgba[i * 4 + 1] = v
+          rgba[i * 4 + 2] = v
+          rgba[i * 4 + 3] = (16L + ((((noise >> 8) & 0xFFL) * 28L) >> 8)).to_int().to_byte()
+        }
+      }
+      let png = pixels::png(grain_pixels, grain_pixels, rgba)
+      grain_png.v = Some(png)
+      png
+    }
+  }
+}
+
+// (a hand on a grain's control, which may bring it in from none: its tiles are there from the press on, so that no move
+// of the hand makes any)
+let grain_in_hand : signals::Signal[Bool] = signals::signal(false)
+
+///|
+/// The grain over all of `parent`, at `strength` (its opacity), covering `room` at least: whole tiles, clipped by
+/// `parent`. While there is none there is no tile either, and nothing is asked for a frame. The picture is made the
+/// first time any grain is asked for.
+fn space_grain_node(parent : view::View, room : () -> (Double, Double), strength : () -> Double) -> Unit {
+  let wanted = fn() -> Bool { strength() > 0.0 || grain_in_hand.get() }
+  parent.show(wanted, at_once=true, fn(g : view::View) -> Unit {
+    if !ui::has_image(grain_key) {
+      ui::add_image(grain_key, grain_bytes())
+    }
+    let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(strength))
+    g.each(fn() -> Array[(Int, Int)] {
+      let (w, h) = room()
+      let out : Array[(Int, Int)] = []
+      for row in 0..<(h / grain_tile).ceil().to_int() {
+        for col in 0..<(w / grain_tile).ceil().to_int() {
+          out.push((col, row))
+        }
+      }
+      out
+    }, fn(at : (Int, Int)) -> String { "\{at.0}:\{at.1}" }, fn(tile : view::View, at : signals::Signal[(Int, Int)]) -> Unit {
+      let (col, row) = at.untracked()
+      let _ = tile
+      .over_xy(col.to_double() * grain_tile, row.to_double() * grain_tile)
+      .width(view::Live::Is(Some(grain_tile)))
+      .height(view::Live::Is(Some(grain_tile)))
+      .image(view::Live::Is(Some((grain_key, "", 0))))
+    }, at_once=true)
+  })
+}
+
+///|
+/// The theme the Space `id` is seen in. An unset Space follows the system appearance (`ThemeAuto`), matching Web.
+pub fn home_theme_shown(m : comma_app_state::AppModel, id : String) -> comma_app_state::SpaceTheme {
+  m.home_theme(id)
+}

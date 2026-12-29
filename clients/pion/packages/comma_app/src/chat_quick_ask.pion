@@ -51,10 +51,7 @@ pub fn selection_reply_bar(frame : view::View, lane : view::View, m : comma_app_
     if thread != "" {
       thread
     } else {
-      match signals::untracked(fn() { m.route.get() }) {
-        comma_app_state::Route::Tasks(_, _, Some(tid)) => tid
-        _ => "home"
-      }
+      signals::untracked(fn() { m.route.get() }).open_task_id().unwrap_or("home")
     }
   }
   // (what the card holds once its field took the focus: the page's selection then free to go (`pinnedSelectionQuote`))

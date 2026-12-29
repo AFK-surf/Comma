@@ -83,10 +83,45 @@ pub fn perm_of(s : hostapi::PermissionStatus) -> comma_app_state::PermStatus {
 }
 
 ///|
+/// Whether `word` from `hostapi::notice_permission_state()` means the OS already grants banners.
+pub fn notice_perm_granted(word : String) -> Bool {
+  word == "granted" || word == "authorized"
+}
+
+///|
+/// Whether `word` from `hostapi::notice_permission_state()` means macOS has not prompted the user yet
+/// (`UNAuthorizationStatusNotDetermined`, `"ask"`, `"default"`, `"undetermined"`).
+pub fn notice_perm_needs_ask(word : String) -> Bool {
+  word == "ask" || word == "default" || word == "undetermined"
+}
+
+///|
+/// Whether `word` from `hostapi::notice_permission_state()` means the OS forbids or cannot post banners.
+pub fn notice_perm_blocked(word : String) -> Bool {
+  word == "denied" || word == "unsupported"
+}
+
+// Single macOS notification authorization prompt in-flight state shared between `OsSystem` (Settings › Permissions)
+// and `Shell` (background Router / task-request banners) so concurrent triggers never call `notice_ask()` twice.
+let mac_notice_auth_in_flight : signals::Ref[Bool] = signals::ref_new(false)
+
+fn mac_notice_auth_inflight() -> Bool {
+  mac_notice_auth_in_flight.v
+}
+
+fn mac_notice_auth_begin() -> Unit {
+  mac_notice_auth_in_flight.v = true
+}
+
+fn mac_notice_auth_clear() -> Unit {
+  mac_notice_auth_in_flight.v = false
+}
+
+///|
 /// Notifications' grant from the system's word (`OsPorts::notices`); on a Mac (`mac`) one it cannot say is one that
 /// could not be read (systemPermissions.ts `unknown`), elsewhere there is nothing to grant.
 pub fn notice_perm_of(word : String, mac : Bool) -> comma_app_state::PermStatus {
-  if word == "granted" || word == "authorized" {
+  if notice_perm_granted(word) {
     comma_app_state::PermStatus::PermGranted
   } else if word == "denied" {
     comma_app_state::PermStatus::PermDenied
@@ -139,6 +174,9 @@ pub fn install_os_system(
   os~ : DesktopOs = desktop_os(),
   defer_location~ : Bool = false,
 ) -> OsSystem {
+  if mac {
+    mac_notice_auth_clear()
+  }
   let effective_os = if mac { DesktopOs::MacOS } else if os == DesktopOs::MacOS { DesktopOs::Linux } else { os }
   let o = OsSystem::{ bridge, ports, mac, os: effective_os, loc_worker: None, loc_epoch: 0, dock_shown: None, front: true, microphone: comma_app_state::PermStatus::PermChecking, answers: Map::new(), waited: false, cu_read: None, cu_open: None, cu_last: None, cu_failed: false, cu_reading: false, cu_opening: [], reads: 0, asked: [] }
   if !defer_location {
@@ -282,6 +320,9 @@ fn OsSystem::end_pending(self : OsSystem) -> Unit {
 
 fn OsSystem::notice_grant(self : OsSystem) -> comma_app_state::PermStatus {
   let (reading, word) = (self.ports.notices)()
+  if self.mac && !reading && (notice_perm_granted(word) || notice_perm_blocked(word)) {
+    mac_notice_auth_clear()
+  }
   if self.mac && reading { self.unanswered() } else { notice_perm_of(word, self.mac) }
 }
 
@@ -482,12 +523,22 @@ pub fn OsSystem::request(self : OsSystem, id : String) -> Bool {
       }
     "notifications" => {
       let (_, word) = (self.ports.notices)()
-      if word == "granted" || word == "authorized" {
+      if notice_perm_granted(word) {
+        mac_notice_auth_clear()
         true
       } else if word == "denied" {
+        mac_notice_auth_clear()
         (self.ports.notices_settings)()
+      } else if mac_notice_auth_inflight() {
+        true
       } else {
-        (self.ports.notices_ask)() || (self.ports.notices_settings)()
+        mac_notice_auth_begin()
+        if (self.ports.notices_ask)() {
+          true
+        } else {
+          mac_notice_auth_clear()
+          (self.ports.notices_settings)()
+        }
       }
     }
     "location" =>
@@ -570,7 +621,11 @@ pub fn OsSystem::follow(self : OsSystem, root : view::View) -> Unit {
     return
   }
   // (notifications answer on their own: their first read, and the system's prompt, which leaves Comma in front)
-  root.reacts(self.ports.notices, fn(_now : (Bool, String)) {
+  root.reacts(self.ports.notices, fn(now : (Bool, String)) {
+    let (reading, word) = now
+    if !reading && (notice_perm_granted(word) || notice_perm_blocked(word)) {
+      mac_notice_auth_clear()
+    }
     if signals::untracked(fn() { m.pref("permissionPending", "") }) == "notifications" {
       self.set_pending_perm("")
     }

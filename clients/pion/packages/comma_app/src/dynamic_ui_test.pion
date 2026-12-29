@@ -857,3 +857,130 @@ test "generated UI stands `lg` under the bubble above it, and `lg` over the word
   t.dispose()
   set_web_views(None)
 }
+
+test "declarative UI table does not shrink from narrowest-word widths on initial mount and does not bounce when scrolled up into view" {
+  let payload =
+    "{\"version\":5,\"summary\":\"Traffic overview\",\"view\":{\"type\":\"surface\",\"title\":\"Traffic overview\",\"source\":\"Analytics\",\"children\":[" +
+    "{\"type\":\"chart\",\"chart\":\"line\",\"title\":\"Daily Active Users\",\"labels\":[\"12/22\",\"12/23\",\"12/24\",\"12/25\",\"12/26\",\"12/27\",\"12/28\"],\"series\":[{\"name\":\"DAU\",\"values\":[120,135,142,118,160,175,190]}]}," +
+    "{\"type\":\"tabs\",\"bind\":\"tab\",\"tabs\":[{\"value\":\"sources\",\"label\":\"Sources\",\"children\":[" +
+    "{\"type\":\"table\",\"columns\":[\"Source\",\"Sessions\",\"Share\",\"Conversion\",\"Notes\"],\"rows\":[" +
+    "[\"Direct / None (organic desktop)\",\"1,240\",\"42%\",\"4.8%\",\"Steady growth week over week across all regions\"]," +
+    "[\"Search Engine Referral Traffic\",\"980\",\"33%\",\"5.2%\",\"Organic landing pages converting above target\"]," +
+    "[\"Social Media Campaign Links\",\"410\",\"14%\",\"2.9%\",\"Weekend spike from product launch thread\"]," +
+    "[\"Partner Documentation Portal\",\"320\",\"11%\",\"6.1%\",\"High-intent engineering visitors\"]" +
+    "]}]}]}],\"footer\":\"Updated today\"}}"
+  let widget = comma_app_state::UiWidget::{
+    ..du_widget,
+    id: "ui:m-traffic:0",
+    message_id: "m-traffic",
+    title: "Traffic overview",
+    summary: "Traffic overview",
+    payload_json: payload,
+  }
+  // 1. Standalone height stability across initial pass vs settled pass (must not shrink from `least` word widths).
+  let heights : Array[Double] = []
+  let t1 = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(800.0)))
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.width(view::Live::Is(Some(560.0)))
+      let _ = b.reacts(fn() { b.laid_size_told() }, fn(sz) {
+        match sz {
+          Some((_, h)) => heights.push(h)
+          None => ()
+        }
+      })
+      let _ = ui_widget_node(b, comma_app_state::AppModel::new(), widget)
+    })
+  }, w=600.0, h=800.0, theme=comma_ui::ui_theme, platform=0)
+  t1.draw()
+  t1.run_for(200.0)
+  debug_assert(heights.length() >= 1, "expected layout height measurement")
+  let first_h = heights[0]
+  let final_h = heights[heights.length() - 1]
+  debug_assert(final_h >= first_h - 1.0, "declarative UI table shrank on settle: first=\{first_h}, final=\{final_h}")
+  t1.dispose()
+
+  // 2. Scroll-up across the widget entering from above a tall message: zero upward bounce.
+  let msgs : Array[comma_app_state::Message] = []
+  for i in 0..<8 {
+    msgs.push(comma_app_state::Message::{
+      id: "top-\{i}",
+      from: "Worker",
+      at_ms: comma_app_state::fixture_now_ms - 800000L + i.to_int64() * 10000L,
+      parts: [comma_app_state::Part::Markdown("## Older \{i}\n\n- item a\n- item b\n- item c")],
+    })
+  }
+  msgs.push(comma_app_state::Message::{
+    id: "m-traffic",
+    from: "Worker",
+    at_ms: comma_app_state::fixture_now_ms - 200000L,
+    parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(widget))],
+  })
+  let sb = StringBuilder()
+  sb.write_string("## Daily Report Marker\n\n")
+  for i in 0..<30 {
+    sb.write_string("- Entry \{i}: detailed update line with enough text to span a tall message block\n")
+  }
+  msgs.push(comma_app_state::Message::{
+    id: "m-report",
+    from: "Worker",
+    at_ms: comma_app_state::fixture_now_ms - 100000L,
+    parts: [comma_app_state::Part::Markdown(sb.to_string())],
+  })
+  let (m2, t2) = b4_task(msgs)
+  let _ = m2
+  t2.run_for(200.0)
+  let mut prev_y = -9999.0
+  let mut saw_marker = false
+  let mut bounces = 0
+  for _ in 0..<45 {
+    t2.wheel_with(400.0, 300.0, 0.0, -40.0, 0)
+    t2.run_for(16.0)
+    match ux_word_rect(t2, "Daily Report Marker") {
+      Some((_, y, _, _)) => {
+        if saw_marker && y < prev_y - 2.0 {
+          bounces = bounces + 1
+        }
+        saw_marker = true
+        prev_y = y
+      }
+      None => ()
+    }
+  }
+  debug_assert(saw_marker, "expected to scroll past Daily Report Marker")
+  debug_assert(bounces == 0, "expected zero upward bounces while scrolling up past declarative UI table, got \{bounces}")
+  t2.dispose()
+
+  // 3. Wide table nested inside a `row` container must stay bounded by the card width and scroll horizontally.
+  let wide_heads : Array[String] = []
+  let wide_cells : Array[String] = []
+  for i in 0..<12 {
+    wide_heads.push("\"WideColumnHead\{i}\"")
+    wide_cells.push("\"Wide multi word cell content value \{i}\"")
+  }
+  let wide_in_row = "{\"version\":5,\"summary\":\"Wide row table\",\"view\":{\"type\":\"surface\",\"title\":\"Wide row table\",\"children\":[{\"type\":\"row\",\"children\":[{\"type\":\"table\",\"columns\":[" + wide_heads.join(",") + "],\"rows\":[[" + wide_cells.join(",") + "]]}]}]}}"
+  let wide_widget = comma_app_state::UiWidget::{
+    ..du_widget,
+    id: "ui:m-wide-row:0",
+    message_id: "m-wide-row",
+    title: "Wide row table",
+    summary: "Wide row table",
+    payload_json: wide_in_row,
+  }
+  let t3 = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.width(view::Live::Is(Some(600.0))).height(view::Live::Is(Some(400.0)))
+    let _ = root.box(fn(b : view::View) {
+      let _ = b.width(view::Live::Is(Some(440.0)))
+      let _ = ui_widget_node(b, comma_app_state::AppModel::new(), wide_widget)
+    })
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t3.draw()
+  t3.run_for(200.0)
+  let (h3_from, h3_y) = match ux_word_rect(t3, "WideColumnHead3") { Some(r) => (r.0, r.1); None => (-1.0, 0.0) }
+  debug_assert(h3_from >= 0.0, "expected WideColumnHead3 to render")
+  t3.wheel_with(220.0, h3_y + 5.0, 120.0, 0.0, 0)
+  t3.run_for(300.0)
+  let h3_after = match ux_word_rect(t3, "WideColumnHead3") { Some(r) => r.0; None => -1.0 }
+  debug_assert(h3_after < h3_from - 20.0, "wide table in row failed to scroll horizontally: from=\{h3_from} after=\{h3_after}")
+  t3.dispose()
+}

@@ -30,10 +30,11 @@ function page({ at = "https://news.example/story", topFrame = true, inFrames = t
     performance: { getEntriesByType: () => [{ type: how }] },
     ...(hasNavigation ? { navigation: { addEventListener: on(heard.navigation) } } : {}),
   };
+  realm.window = realm;
   realm.self = realm;
   realm.top = topFrame ? realm : {};
   const context = createContext(realm);
-  runInContext(`(${source})(${JSON.stringify(origins)}, ${inFrames})`, context);
+  const hang = runInContext(`(${source})(${JSON.stringify(origins)}, ${inFrames}, invarHost)`, context);
   const send = (map, type, event) => {
     let prevented = event.defaultPrevented ?? false;
     const whole = Object.create(
@@ -46,6 +47,9 @@ function page({ at = "https://news.example/story", topFrame = true, inFrames = t
   return {
     said,
     opened,
+    heard,
+    context,
+    hang,
     open: (...args) => runInContext("globalThis", context).open(...args),
     click: (href, { target = "", type = "click", ...event } = {}) =>
       send(heard.window, type, {
@@ -137,4 +141,24 @@ test("a frame's links are stopped only where the host hears frames", () => {
   const unheard = page({ topFrame: false, inFrames: false });
   assert.equal(unheard.click(app), false);
   assert.equal(unheard.open(app), "a window");
+});
+
+// (the page's changes: what the part calls each time it is hung again, and as it tells an address)
+test("hung again in a document written anew, it calls what was there at first, and gives the page's nothing", () => {
+  const p = page();
+  runInContext(
+    `taken=[];
+     Function.prototype.bind=function(self){taken.push(typeof self?.post);return ()=>{}};
+     addEventListener=()=>taken.push("listener");
+     Reflect.apply=(f,self,args)=>{taken.push("apply")};
+     Object.prototype.toJSON=function(){taken.push("told");return {}};`,
+    p.context
+  );
+  for (const map of [p.heard.window, p.heard.navigation]) for (const type of Object.keys(map)) delete map[type];
+  p.hang();
+  assert.deepEqual(Object.keys(p.heard.window), ["click", "auxclick"]);
+  assert.equal(p.click(app), true);
+  assert.equal(p.move(app), true);
+  assert.deepEqual(p.said, [app, app].map((url) => ({ commaAppLink: 1, url, landed: false })));
+  assert.equal(runInContext("taken.length", p.context), 0);
 });

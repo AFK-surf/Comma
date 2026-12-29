@@ -76,15 +76,37 @@ defmodule SalixStore.Application do
     end
   end
 
+  @default_finch_pool [size: 64, count: 2]
+
   # Historical migrations can start this application after the release command
   # has started its transport. Keep that transport under its existing owner.
   defp transport_children do
     if SystemsRuntime.Proc.whereis(SalixStore.Finch) do
       []
     else
-      [{Finch, name: SalixStore.Finch, pools: %{default: [size: 50, count: 1]}}]
+      [{Finch, name: SalixStore.Finch, pools: %{default: finch_pool_opts()}}]
     end
   end
+
+  @doc false
+  @spec finch_pool_opts() :: [size: pos_integer(), count: pos_integer()]
+  def finch_pool_opts do
+    configured = SystemsRuntime.get_env(:salix_store, :finch_pool, [])
+
+    size = positive_pool_opt(configured, :size, Keyword.fetch!(@default_finch_pool, :size))
+    count = positive_pool_opt(configured, :count, Keyword.fetch!(@default_finch_pool, :count))
+
+    [size: size, count: count]
+  end
+
+  defp positive_pool_opt(configured, key, default) when is_list(configured) do
+    case Keyword.get(configured, key) do
+      value when is_integer(value) and value > 0 -> value
+      _ -> default
+    end
+  end
+
+  defp positive_pool_opt(_configured, _key, default), do: default
 
   # The node holds Agent VMM Host connections only where it is configured to
   # (config/runtime.exs, SALIX_AGENT_VMM_GATEWAY_ENABLED).

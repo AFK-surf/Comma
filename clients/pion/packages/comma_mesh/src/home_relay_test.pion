@@ -1,0 +1,129 @@
+import "iroh_endpoint"
+import "iroh_relay"
+
+fn test_seed(base : Int) -> Bytes {
+  let b = Bytes::new(32)
+  for i in 0..<32 {
+    b[i] = ((base + i) % 256).to_byte()
+  }
+  b
+}
+
+test "home relay: drain_events forwards Connected and triggers endpoint handshake retry" {
+  let seed_a = test_seed(1)
+  let seed_b = test_seed(65)
+  let (url, target) = match relay_name("https://relay.example") {
+    Ok(v) => v
+    Err(e) => panic("relay_name: " + e)
+  }
+
+  // Complete a deterministic in-memory iroh_relay handshake so ClientEvent::Connected is queued.
+  let req = iroh_relay::UpgradeRequest::{
+    host: "relay.example",
+    ws_key: "dGhlIHNhbXBsZSBub25jZQ==",
+    client_auth: None,
+    bearer_token: None,
+    want_udp: false,
+  }
+  let raw = match iroh_relay::build_upgrade_request(req) {
+    Ok(b) => b
+    Err(_) => panic("build_upgrade_request")
+  }
+  let parsed = match iroh_relay::parse_upgrade_request(raw) {
+    Ok(iroh_relay::UpgradeParse::Complete(p)) => p
+    _ => panic("parse_upgrade_request")
+  }
+  let server = iroh_relay::RelayServer::new(iroh_relay::ServerConfig::default(), 1UL)
+  let challenge = Bytes::new(16)
+  for i in 0..<16 {
+    challenge[i] = ((3 + i * 13) & 255).to_byte()
+  }
+  match server.accept(0L, 1, parsed, challenge, None, None) {
+    Ok(_) => ()
+    Err(_) => panic("server.accept")
+  }
+  let client = match iroh_relay::RelayClient::new(seed_a, parsed.version, iroh_relay::ClientConfig::default(), 0L, 2UL) {
+    Ok(c) => c
+    Err(_) => panic("RelayClient::new")
+  }
+  for _round in 0..<4 {
+    while true {
+      match server.poll_transmit(0L, 1) {
+        Some(f) => match client.handle_message(0L, f) {
+          Ok(_) => ()
+          Err(_) => panic("client.handle_message")
+        }
+        None => break
+      }
+    }
+    while true {
+      match client.poll_transmit() {
+        Some(f) => match server.handle_message(0L, 1, f) {
+          Ok(_) => ()
+          Err(_) => panic("server.handle_message")
+        }
+        None => break
+      }
+    }
+  }
+
+  let tcp = match TcpWaiter::new() {
+    Ok(t) => t
+    Err(_) => panic("TcpWaiter::new")
+  }
+  let relay = Relay::new(tcp, Roots::{ store: None }, url, target, seed_a, true, 0L)
+  if relay.up { panic("relay should start down") }
+
+  let came : Array[iroh_relay::ClientEvent] = []
+  match relay.drain_events(client, came) {
+    Ok(_) => ()
+    Err(_) => panic("drain_events failed")
+  }
+  if !relay.up { panic("relay should be marked up on Connected") }
+  let mut saw_connected = false
+  for ev in came {
+    if ev is iroh_relay::ClientEvent::Connected { saw_connected = true }
+  }
+  if !saw_connected { panic("ClientEvent::Connected must be forwarded to into") }
+
+  // Feed forwarded events into IrohEndpoint::handle_relay as Host::turn does,
+  // and verify an unconfirmed relay handshake is immediately retried.
+  let secret_a = match iroh_endpoint::SecretKey::from_seed(seed_a) {
+    Ok(k) => k
+    Err(_) => panic("secret_a")
+  }
+  let secret_b = match iroh_endpoint::SecretKey::from_seed(seed_b) {
+    Ok(k) => k
+    Err(_) => panic("secret_b")
+  }
+  let ep = match iroh_endpoint::IrohEndpoint::new(
+    mesh_endpoint_config(secret_a, Some(url), "", 64),
+    OsEntropy::{ unused: 0 },
+  ) {
+    Ok(e) => e
+    Err(_) => panic("IrohEndpoint::new")
+  }
+  let peer = iroh_endpoint::EndpointAddr::new(secret_b.public()).with_relay(url)
+  match ep.connect(1000L, peer, "comma/mesh/1") {
+    Ok(_) => ()
+    Err(_) => panic("ep.connect")
+  }
+  let mut initial_relay_pkts = 0
+  for o in ep.drain_outputs() {
+    if o is iroh_endpoint::Output::Relay(_, _, _, _) { initial_relay_pkts = initial_relay_pkts + 1 }
+  }
+  if initial_relay_pkts == 0 { panic("expected initial relay handshake packet") }
+  if ep.drain_outputs().length() != 0 { panic("expected empty output queue before wake") }
+
+  for ev in came {
+    ep.handle_relay(2000L, relay.url, ev)
+  }
+  let mut retry_relay_pkts = 0
+  for o in ep.drain_outputs() {
+    match o {
+      iroh_endpoint::Output::Relay(r_url, _, _, _) => if r_url == url { retry_relay_pkts = retry_relay_pkts + 1 }
+      _ => ()
+    }
+  }
+  if retry_relay_pkts == 0 { panic("expected handshake retry over home relay on Connected") }
+}

@@ -418,6 +418,11 @@ defmodule CommaWeb.IMessagePhotonRuntime do
         do: primary_source,
         else: messages |> Enum.reverse() |> Enum.find(&nonblank_string(&1["message_transport"]))
 
+    created_at_source =
+      if nonblank_string(primary_source["created_at"]),
+        do: primary_source,
+        else: messages |> Enum.reverse() |> Enum.find(&nonblank_string(&1["created_at"]))
+
     message =
       first["message"]
       |> Map.merge(%{
@@ -430,6 +435,15 @@ defmodule CommaWeb.IMessagePhotonRuntime do
         "reply_to_message_id" => reply_source && reply_source["reply_to_message_id"],
         "source_message_ids" => ids
       })
+      |> then(fn merged ->
+        case created_at_source && created_at_source["created_at"] do
+          created_at when is_binary(created_at) and created_at != "" ->
+            Map.put(merged, "created_at", created_at)
+
+          _other ->
+            merged
+        end
+      end)
       |> then(fn merged ->
         case transport_source && transport_source["message_transport"] do
           transport when is_binary(transport) and transport != "" ->

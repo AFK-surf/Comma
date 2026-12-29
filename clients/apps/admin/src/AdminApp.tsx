@@ -30,8 +30,7 @@ import { BillingView } from "./BillingView";
 import { CmftView } from "./CmftView";
 import { GuestModeView } from "./GuestModeView";
 import { ComputeNodesView } from "./ComputeNodesView";
-import { FreeRouterModelsView } from "./FreeRouterModelsView";
-import { HostedModelsView } from "./HostedModelsView";
+import { ModelsProvidersView } from "./ModelsProvidersView";
 import { OverviewView } from "./OverviewView";
 import { AdminSearchPalette } from "./AdminSearchPalette";
 import { OAuthClientsView } from "./OAuthClientsView";
@@ -45,9 +44,8 @@ const sectionLabels: Record<AdminSection, () => string> = {
   billing: messages.admin_section_billing,
   cmft: messages.admin_section_cmft,
   compute: messages.admin_section_compute,
-  "free-models": messages.admin_section_free_models,
   guest: messages.admin_section_guest,
-  "hosted-models": messages.admin_section_hosted_models,
+  "models-providers": () => "Models & Providers",
   oauth: messages.admin_section_oauth,
   organizations: messages.admin_section_organizations,
   overview: messages.admin_section_overview,
@@ -59,9 +57,8 @@ const sectionGroups: Record<AdminSection, (() => string) | undefined> = {
   billing: messages.admin_group_billing,
   cmft: messages.admin_group_platform,
   compute: messages.admin_group_platform,
-  "free-models": messages.admin_group_billing,
   guest: messages.admin_group_platform,
-  "hosted-models": messages.admin_group_billing,
+  "models-providers": messages.admin_group_billing,
   oauth: messages.admin_group_platform,
   organizations: messages.admin_group_people,
   overview: undefined,
@@ -86,8 +83,7 @@ const navigation: ReadonlyArray<{
     group: messages.admin_group_billing,
     items: [
       { icon: <TagLabelIcon />, section: "billing" },
-      { icon: <SparklesIcon />, section: "free-models" },
-      { icon: <CubeIcon />, section: "hosted-models" },
+      { icon: <SparklesIcon />, section: "models-providers" },
     ],
   },
   {
@@ -345,12 +341,10 @@ function AdminSectionView({ view }: { view: SectionView }) {
       return <CmftView model={view.model} />;
     case "billing":
       return <BillingView model={view.model} />;
-    case "free-models":
-      return <FreeRouterModelsView model={view.model} />;
+    case "models-providers":
+      return <ModelsProvidersView model={view.model} />;
     case "guest":
       return <GuestModeView model={view.model} />;
-    case "hosted-models":
-      return <HostedModelsView model={view.model} />;
     case "audit":
       return <AuditLogView model={view.model} />;
     case "overview":

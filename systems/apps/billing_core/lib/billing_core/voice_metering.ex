@@ -32,6 +32,14 @@ defmodule BillingCore.VoiceMetering do
     owner = stringify(attrs[:owner_snapshot] || %{})
 
     if present?(owner["billing_account_id"]) do
+      sku = attrs[:sku] || "gpt-live-1.2"
+
+      estimate =
+        BillingCore.FeeControl.estimate_list_credits(
+          Map.merge(attrs, %{provider: "openai", sku: sku, resource_kind: :voice}),
+          [%{component: :model_seconds, meter_unit: :second, quantity: 60}]
+        )
+
       case BillingCore.FeeControl.authorize(%{
              repo: attrs[:repo],
              sql_runner: attrs[:sql_runner],
@@ -39,9 +47,9 @@ defmodule BillingCore.VoiceMetering do
              resource_kind: :voice,
              action: :start,
              mode: :enforce,
-             estimated_credits: 1,
+             estimated_credits: estimate,
              provider: "openai",
-             sku: attrs[:sku] || "gpt-live-1.2",
+             sku: sku,
              source: "voice_admission",
              source_key: "voice:#{attrs[:group_id]}:admission",
              row_context:

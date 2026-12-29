@@ -6,7 +6,7 @@ defmodule SalixWeb.LLMProxy do
   @moduledoc false
 
   alias Salix.Control.Groups
-  alias SalixAgent.{AgentModel, Control, LLMMetering, ModelChoice}
+  alias SalixAgent.{AgentModel, Control, LLMMetering, LLMProvider, ModelChoice}
 
   @transport_timeout_grace_ms 1_000
 
@@ -327,7 +327,8 @@ defmodule SalixWeb.LLMProxy do
       actor_type: opts[:actor_type] || "system",
       agent_id: agent_id,
       salix_agent_id: agent_id,
-      provider: llm["provider"] || infer_provider_type(llm["base_url"]),
+      provider: LLMProvider.provider(llm) || "openai",
+      platform_route: SalixAgent.AccountPool.platform_route?(llm),
       credential_scope: llm["credential_scope"],
       protocol: llm["protocol"],
       model: llm["model"],
@@ -385,16 +386,4 @@ defmodule SalixWeb.LLMProxy do
   end
 
   defp normalize_usage(_usage), do: %{}
-
-  defp infer_provider_type(base_url) do
-    u = base_url |> to_string() |> String.trim() |> String.downcase()
-
-    cond do
-      String.contains?(u, "anthropic.com") -> "anthropic"
-      String.contains?(u, "generativelanguage.googleapis.com") -> "gemini"
-      String.contains?(u, "x.ai") -> "xai"
-      String.contains?(u, "groq.com") -> "groq"
-      true -> "openai"
-    end
-  end
 end

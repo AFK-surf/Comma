@@ -651,6 +651,171 @@ defmodule SalixStore.StationStatsIndexTest do
              )
   end
 
+  test "maintains stats_row_count without count(*) on reset, pure updates, incremental inserts, and tombstones" do
+    {:ok, _sf} = StillfailStations.ensure(@tenant, @group, "dev_sf_count")
+    on_exit(fn -> StillfailStations.remove("dev_sf_count") end)
+
+    {res, reset_queries} =
+      capture_sql(fn ->
+        apply_page(
+          1,
+          [
+            usage("self", "2026-10-28", "ann@x", "m1", 2, 1.0, 1),
+            usage("self", "2026-10-29", "bob@x", "m1", 3, 2.0, 2),
+            task("self", 1, "Initial", 10, 3)
+          ],
+          reset: true
+        )
+      end)
+
+    assert {:ok, %{"epoch" => "e1", "through" => 3}} = res
+    refute any_full_count_query?(reset_queries)
+    assert station_record(id(1)).stats_row_count == 3
+
+    # Pure DO UPDATE backfill page (no net new rows): skips count(*), keeps stats_row_count at 3.
+    {res, update_queries} =
+      capture_sql(fn ->
+        apply_page(
+          1,
+          [
+            usage("self", "2026-10-28", "ann@x", "m1", 20, 5.0, 4),
+            task("self", 1, "Updated", 20, 5)
+          ],
+          since: 3,
+          through: 5
+        )
+      end)
+
+    assert {:ok, %{"through" => 5}} = res
+    refute any_full_count_query?(update_queries)
+    assert station_record(id(1)).stats_row_count == 3
+
+    # Incremental insert page well below cap: skips count(*), increments stats_row_count to 5.
+    {res, insert_queries} =
+      capture_sql(fn ->
+        apply_page(
+          1,
+          [
+            usage("self", "2026-10-30", "cy@x", "m1", 1, 0.5, 6),
+            task("self", 2, "Second", 30, 7)
+          ],
+          since: 5,
+          through: 7
+        )
+      end)
+
+    assert {:ok, %{"through" => 7}} = res
+    refute any_full_count_query?(insert_queries)
+    assert station_record(id(1)).stats_row_count == 5
+
+    # Batched tombstones (1 valid, 1 missing key): skips count(*), decrements only by actual deletions.
+    {res, tombstone_queries} =
+      capture_sql(fn ->
+        apply_page(
+          1,
+          [
+            %{
+              "key" => "self|task|1",
+              "source" => "self",
+              "kind" => "task",
+              "rev" => 8,
+              "removed" => true
+            },
+            %{
+              "key" => "self|task|nonexistent",
+              "source" => "self",
+              "kind" => "task",
+              "rev" => 9,
+              "removed" => true
+            }
+          ],
+          since: 7,
+          through: 9
+        )
+      end)
+
+    assert {:ok, %{"through" => 9}} = res
+    refute any_full_count_query?(tombstone_queries)
+    assert station_record(id(1)).stats_row_count == 4
+    assert row_count(id(1)) == 4
+
+    # Simulated pre-migration station with stats_row_count = nil calibrates on next net insert.
+    SalixStore.Repo.update_all(import_query_station(id(1)), set: [stats_row_count: nil])
+
+    {res, calibrate_queries} =
+      capture_sql(fn ->
+        apply_page(1, [task("self", 3, "Third", 40, 10)], since: 9, through: 10)
+      end)
+
+    assert {:ok, %{"through" => 10}} = res
+    assert any_full_count_query?(calibrate_queries)
+    assert station_record(id(1)).stats_row_count == 5
+
+    # StillfailStations.Station tracks stats_row_count identically without count(*).
+    {res, sf_queries} =
+      capture_sql(fn ->
+        StationStatsIndex.apply_page(station_now("dev_sf_count"), "dev_sf_count", %{
+          "epoch" => "sf1",
+          "reset" => true,
+          "since" => 0,
+          "through" => 2,
+          "rows" => [
+            usage("stillfail", "2026-10-28", "ann@x", "m1", 2, 1.0, 1),
+            task("stillfail", 1, "SF task", 10, 2)
+          ]
+        })
+      end)
+
+    assert {:ok, %{"epoch" => "sf1", "through" => 2}} = res
+    refute any_full_count_query?(sf_queries)
+    assert station_now("dev_sf_count").stats_row_count == 2
+
+    # delete_station clears stats_row_count alongside stats_epoch/stats_through.
+    assert :ok = StationStatsIndex.delete_station(id(1))
+    assert station_record(id(1)).stats_row_count == nil
+  end
+
+  defp capture_sql(fun) do
+    owner = self()
+    handler = {__MODULE__, :sql_capture, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix_store, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config ->
+          if self() == owner and is_binary(query) do
+            send(owner, {:captured_sql, query})
+          end
+        end,
+        nil
+      )
+
+    try do
+      result = fun.()
+      {result, drain_captured_sql()}
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
+  defp drain_captured_sql(acc \\ []) do
+    receive do
+      {:captured_sql, query} -> drain_captured_sql([query | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  defp any_full_count_query?(queries) do
+    Enum.any?(queries, fn q ->
+      q =~ ~r/SELECT\s+count\(\*\)\s+FROM\s+"salix_station_stats_index"/i
+    end)
+  end
+
+  defp station_record(station_id),
+    do: SalixStore.Repo.get!(SalixStore.Stations.Station, station_id)
+
   defp row_count(station_id) do
     import Ecto.Query
 

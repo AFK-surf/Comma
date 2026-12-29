@@ -177,13 +177,13 @@ defmodule SalixAgent.ImageRefs do
 
   defp resolve_mcp_blocks(blocks, ctx) do
     if Enum.any?(blocks, &match?(%{"type" => "image"}, &1)) do
-      {items, _used} =
+      {items_rev, _used} =
         Enum.reduce(blocks, {[], 0}, fn block, {acc, used} ->
-          {item, next_used} = resolve_mcp_block(block, ctx, used)
-          {[item | acc], next_used}
+          {items, next_used} = resolve_mcp_block(block, ctx, used)
+          {Enum.reverse(items) ++ acc, next_used}
         end)
 
-      {:ok, Enum.reverse(items)}
+      {:ok, Enum.reverse(items_rev)}
     else
       :no_images
     end
@@ -191,7 +191,7 @@ defmodule SalixAgent.ImageRefs do
 
   defp resolve_mcp_block(%{"type" => type, "text" => text}, _ctx, used)
        when type in ["text", "input_text", "output_text"] and is_binary(text),
-       do: {%{"type" => "text", "text" => text}, used}
+       do: {[%{"type" => "text", "text" => text}], used}
 
   defp resolve_mcp_block(
          %{"type" => "image", "file_ref" => %{"environment_id" => "vfs", "path" => path}} = block,
@@ -216,11 +216,12 @@ defmodule SalixAgent.ImageRefs do
        )
        when is_binary(device) and device != "" and is_binary(env) and env not in ["", "vfs"] and
               is_binary(path) do
-    materialize_mcp_device_ref(block, device, env, path, ctx, used)
+    {item, next_used} = materialize_mcp_device_ref(block, device, env, path, ctx, used)
+    {[item], next_used}
   end
 
   defp resolve_mcp_block(%{"type" => "image"} = block, _ctx, used),
-    do: {mcp_image_fallback_block(block, file_path(block), :unavailable), used}
+    do: {[mcp_image_fallback_block(block, file_path(block), :unavailable)], used}
 
   defp resolve_mcp_block(other, _ctx, used) do
     text =
@@ -229,7 +230,7 @@ defmodule SalixAgent.ImageRefs do
         {:error, _} -> inspect(other)
       end
 
-    {%{"type" => "text", "text" => text}, used}
+    {[%{"type" => "text", "text" => text}], used}
   end
 
   defp materialize_mcp_device_ref(block, device, env, path, ctx, used) do
@@ -261,19 +262,65 @@ defmodule SalixAgent.ImageRefs do
   end
 
   defp materialize_mcp_ref(block, path, ctx, used) do
-    case prepare_image_bytes(block, path, ctx) do
-      {:ok, preview, preview_mime} ->
-        encoded = Base.encode64(preview)
+    case native_image_mime(block, path) do
+      {:ok, _mime} ->
+        case prepare_image_bytes(block, path, ctx) do
+          {:ok, preview, preview_mime} ->
+            encoded = Base.encode64(preview)
 
-        if used + byte_size(encoded) <= @max_mcp_inline_image_bytes do
-          {%{"type" => "image", "data" => encoded, "mimeType" => preview_mime},
-           used + byte_size(encoded)}
+            if used + byte_size(encoded) <= @max_mcp_inline_image_bytes do
+              {[%{"type" => "image", "data" => encoded, "mimeType" => preview_mime}],
+               used + byte_size(encoded)}
+            else
+              {[mcp_image_fallback_block(block, path, :oversized)], used}
+            end
+
+          {:error, reason} ->
+            {[mcp_image_fallback_block(block, path, reason)], used}
+        end
+
+      {:error, _} ->
+        case native_video_mime(block, path) do
+          {:ok, video_mime} ->
+            materialize_mcp_video_ref(block, path, video_mime, ctx, used)
+
+          {:error, reason} ->
+            {[mcp_image_fallback_block(block, path, reason)], used}
+        end
+    end
+  end
+
+  defp materialize_mcp_video_ref(block, path, video_mime, ctx, used) do
+    case prepare_video(path, video_mime, ctx) do
+      {:ok, blocks} when is_list(blocks) and blocks != [] ->
+        {items_rev, next_used} =
+          Enum.reduce(blocks, {[], used}, fn
+            %{"type" => "image_url", "image_url" => %{"url" => "data:" <> rest}}, {acc, cur} ->
+              case String.split(rest, ";base64,", parts: 2) do
+                [preview_mime, encoded]
+                when cur + byte_size(encoded) <= @max_mcp_inline_image_bytes ->
+                  item = %{"type" => "image", "data" => encoded, "mimeType" => preview_mime}
+                  {[item | acc], cur + byte_size(encoded)}
+
+                _ ->
+                  {acc, cur}
+              end
+
+            _other, acc ->
+              acc
+          end)
+
+        if items_rev == [] do
+          {[mcp_image_fallback_block(block, path, :oversized)], used}
         else
-          {mcp_image_fallback_block(block, path, :oversized), used}
+          {Enum.reverse(items_rev), next_used}
         end
 
       {:error, reason} ->
-        {mcp_image_fallback_block(block, path, reason), used}
+        {[mcp_image_fallback_block(block, path, reason)], used}
+
+      _ ->
+        {[mcp_image_fallback_block(block, path, :unavailable)], used}
     end
   end
 
@@ -282,6 +329,7 @@ defmodule SalixAgent.ImageRefs do
 
   defp mcp_image_fallback_block(block, path, reason) do
     reason_str = normalize_fallback_reason(reason)
+    noun = if video_attachment?(block, path), do: "video", else: "image"
 
     location =
       if is_binary(get_in(block, ["file_ref", "device_id"])) and
@@ -292,7 +340,7 @@ defmodule SalixAgent.ImageRefs do
     %{
       "type" => "text",
       "text" =>
-        "[Attached image could not be included as native image input: " <>
+        "[Attached #{noun} could not be included as native image input: " <>
           "#{file_name(block, path)} (#{location}: #{path}); reason=#{reason_str}. " <>
           if(location == "device screenshot",
             do: "Do not infer image contents. Capture again if you need the screen.]",
@@ -304,12 +352,27 @@ defmodule SalixAgent.ImageRefs do
   defp normalize_fallback_reason(:oversized), do: "oversized"
   defp normalize_fallback_reason(:unsupported_format), do: "unsupported_format"
   defp normalize_fallback_reason(:animated_gif), do: "animated_gif"
+  defp normalize_fallback_reason(:no_video_stream), do: "no_video_stream"
+  defp normalize_fallback_reason(:video_preview_timeout), do: "video_preview_timeout"
+  defp normalize_fallback_reason(:video_preview_unavailable), do: "video_preview_unavailable"
   defp normalize_fallback_reason(:not_found), do: "not_found"
   defp normalize_fallback_reason(:device_unreachable), do: "device_unreachable"
   defp normalize_fallback_reason(:device_timeout), do: "device_timeout"
   defp normalize_fallback_reason(:device_read_failed), do: "device_read_failed"
   defp normalize_fallback_reason(:unsupported_model), do: "model_does_not_support_images"
   defp normalize_fallback_reason(_), do: "unavailable"
+
+  @doc false
+  def prime_vfs_video(ctx, path, fingerprint, frames)
+      when is_binary(path) and not is_nil(fingerprint) and is_list(frames) and frames != [] do
+    with key when not is_nil(key) <- ScreenshotCache.vfs_video_key(ctx, path, fingerprint) do
+      ScreenshotCache.put(key, {:ok, encode_video_frame_blocks(frames)})
+    else
+      _ -> :ok
+    end
+  end
+
+  def prime_vfs_video(_ctx, _path, _fingerprint, _frames), do: :ok
 
   @doc false
   def prime_device_screenshot(
@@ -332,9 +395,100 @@ defmodule SalixAgent.ImageRefs do
   def prime_device_screenshot(_ctx, _target, _block, _body), do: :ok
 
   defp prepare_image(block, path, ctx) do
-    with {:ok, preview, preview_mime} <- prepare_image_bytes(block, path, ctx) do
-      {:ok, encode_image_blocks(preview, preview_mime)}
+    case native_image_mime(block, path) do
+      {:ok, _mime} ->
+        with {:ok, preview, preview_mime} <- prepare_image_bytes(block, path, ctx) do
+          {:ok, encode_image_blocks(preview, preview_mime)}
+        end
+
+      {:error, _} ->
+        if vfs_block?(block) do
+          case native_video_mime(block, path) do
+            {:ok, video_mime} -> prepare_video(path, video_mime, ctx)
+            {:error, reason} -> {:error, reason}
+          end
+        else
+          {:error, :unsupported_format}
+        end
     end
+  end
+
+  defp vfs_block?(%{"file_ref" => %{"environment_id" => "vfs"}}), do: true
+  defp vfs_block?(_block), do: false
+
+  defp prepare_video(path, video_mime, ctx) do
+    case FileBackend.stat(ctx, path) do
+      {:error, :not_found} ->
+        {:error, :not_found}
+
+      {:ok, meta} when is_map(meta) ->
+        stat_key = ScreenshotCache.vfs_video_key(ctx, path, video_content_hash(meta))
+
+        case ScreenshotCache.lookup(stat_key) do
+          {:ok, cached} ->
+            cached
+
+          :miss ->
+            extract_and_cache_video(ctx, path, video_mime)
+        end
+
+      _other ->
+        extract_and_cache_video(ctx, path, video_mime)
+    end
+  end
+
+  defp video_content_hash(meta) when is_map(meta) do
+    hash = meta[:hash] || meta["hash"]
+    if is_binary(hash) and byte_size(hash) == 64, do: hash, else: nil
+  end
+
+  defp extract_and_cache_video(ctx, path, video_mime) do
+    max_bytes = SalixMedia.VideoInput.max_source_bytes()
+
+    case FileBackend.stream_with_optional_size(ctx, path) do
+      {:ok, _stream, size} when is_integer(size) and size > max_bytes ->
+        {:error, :oversized}
+
+      {:ok, stream, size} ->
+        case SalixMedia.VideoInput.extract_frames({:stream, stream, size}, video_mime) do
+          {:ok, %{frames: frames, sha256: sha256}} when is_list(frames) and frames != [] ->
+            blocks = encode_video_frame_blocks(frames)
+
+            if FileBackend.normal_path?(path) do
+              cache_key = ScreenshotCache.vfs_video_key(ctx, path, sha256)
+              ScreenshotCache.put(cache_key, {:ok, blocks})
+            end
+
+            {:ok, blocks}
+
+          {:error, :empty} ->
+            {:error, :video_preview_unavailable}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+
+      {:error, :too_large} ->
+        {:error, :oversized}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp encode_video_frame_blocks(frames) do
+    Enum.map(frames, fn frame ->
+      %{
+        "type" => "image_url",
+        "image_url" => %{
+          "url" => "data:#{frame.mime};base64," <> Base.encode64(frame.data)
+        }
+      }
+    end)
+  end
+
+  defp native_video_mime(block, path) do
+    SalixMedia.VideoInput.mime_for(block["mime_type"], path)
   end
 
   defp encode_image_blocks(preview, preview_mime) do
@@ -520,18 +674,8 @@ defmodule SalixAgent.ImageRefs do
   end
 
   defp image_fallback_block(block, path, reason) do
-    reason =
-      case reason do
-        :oversized -> "oversized"
-        :unsupported_format -> "unsupported_format"
-        :animated_gif -> "animated_gif"
-        :not_found -> "not_found"
-        :device_unreachable -> "device_unreachable"
-        :device_timeout -> "device_timeout"
-        :device_read_failed -> "device_read_failed"
-        :unsupported_model -> "model_does_not_support_images"
-        _ -> "unavailable"
-      end
+    reason = normalize_fallback_reason(reason)
+    noun = if video_attachment?(block, path), do: "video", else: "image"
 
     location =
       if is_binary(get_in(block, ["file_ref", "device_id"])) and
@@ -542,7 +686,7 @@ defmodule SalixAgent.ImageRefs do
     %{
       "type" => "text",
       "text" =>
-        "[Attached image could not be included as native image input: " <>
+        "[Attached #{noun} could not be included as native image input: " <>
           "#{file_name(block, path)} (#{location}: #{path}); reason=#{reason}. " <>
           if(location == "device screenshot",
             do: "Do not infer image contents. Capture again if you need the screen.]",
@@ -555,7 +699,12 @@ defmodule SalixAgent.ImageRefs do
   # does an image the template's model cannot accept. Both say the same thing
   # to the model, because the same tool answers both.
   defp workspace_note_block(block, path) do
-    noun = if image_attachment?(block, path), do: "image", else: "file"
+    noun =
+      cond do
+        image_attachment?(block, path) -> "image"
+        video_attachment?(block, path) -> "video"
+        true -> "file"
+      end
 
     %{
       "type" => "text",
@@ -575,10 +724,16 @@ defmodule SalixAgent.ImageRefs do
       match?({:ok, _mime}, native_image_mime(Map.delete(block, "mime_type"), path))
   end
 
+  defp video_attachment?(block, path) do
+    declared = block["mime_type"] |> to_string() |> String.downcase() |> String.trim()
+    String.starts_with?(declared, "video/") or SalixMedia.VideoInput.video_path?(path)
+  end
+
   defp inspect_guidance do
-    "Read it yourself before describing it: fs.read_file for text or an image, or stage " <>
+    "Read it yourself before describing it: fs.read_file for text, images, or videos " <>
+      "(sampled keyframes), audio.transcribe for audio or video speech, or stage " <>
       "it on a connected runner with env.copy and convert it with env.exec. That read is " <>
-      "refused when the file is an image, this model takes no image input, and no vision " <>
+      "refused when the file is an image or video, this model takes no image input, and no vision " <>
       "describer is configured. Report the failure explicitly if you cannot read it; never " <>
       "guess at its contents.]"
   end

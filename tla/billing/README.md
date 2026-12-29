@@ -9,8 +9,12 @@ use the same boundary. The checked contract:
 - Subscription cycles become grantable only after a confirmed payment fact.
 - Duplicate delivery and scheduler replay cannot issue the same cycle/payment allocation twice.
 - Cancellation changes subscription state but preserves an already-paid grant.
-- Plan changes do not rewrite or revoke credits from an already-paid cycle. The
-  next paid cycle uses the new package.
+- Except for a paid monthly upgrade, plan changes do not rewrite or revoke credits
+  from an already-paid cycle. The next paid cycle uses the new package.
+- A paid Stripe monthly upgrade (`PaidCycles` `payment.supersede`) revokes the old
+  cycle's credits, ends that cycle, and issues the new cycle in full in one
+  transaction. Replay, a refund, or a won dispute of the old payment never makes
+  the old credits spendable again and never changes the new cycle's credits.
 - Partial refunds preserve credits and record only the monetary refund state.
 - Full refunds reduce only this payment's credits, without a negative balance.
 - Disputes suspend spending and issuance. Winning does not recreate spent or refunded credits.
@@ -32,7 +36,9 @@ Stripe owns webhook retry. The application journals every accepted event and
 returns non-2xx on processing failure so the provider can redeliver. The unsafe
 configuration issues before payment and must violate `NoGrantBeforePayment`.
 `StripeCredits_UnsafeReplacedIssue` issues a replaced cycle and must violate
-`ReplacedNeverIssues`. Runtime tests cover the replacement offset arithmetic.
+`ReplacedNeverIssues`. `StripeCredits_UnsafeSupersedeKeepsOld` upgrades without
+revoking the old credits and must violate `SupersededNeverSpendable`. Runtime
+tests cover the replacement offset arithmetic, cycle keys, and grant selection.
 
 Run with `make tla-billing`. `make tla-other` runs all three billing models and
 their counterexamples.

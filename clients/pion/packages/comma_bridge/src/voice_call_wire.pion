@@ -5,7 +5,8 @@
 // - Fetches voice API call readiness (`ExtraCmd::Open("voice")`) once per personal workspace on desktop so the
 //   sidebar phone entry appears automatically without requiring Settings > Voice to be opened first.
 // - Surfaces `last_end` errors (`billing_unavailable` with "Add credits" action -> Settings > Usage & Billing,
-//   `connection_lost`, `mic_denied`, `mic_unavailable`, and dialling failures) and dismisses them in core.
+//   `connection_lost`, `mic_denied`, `mic_unavailable`, and dialling failures) and dismisses them in core; while a menu
+//   bar chat panel tree is mounted, each it says is counted in `DesktopCallState.end_failed` (`FedEndFailed`).
 // - Opens delegated Tasks in the call's own workspace (`CoreCmd::OpenTaskIn` + route navigation) without ending the call.
 
 import "comma_app_state"
@@ -203,6 +204,7 @@ fn Bridge::sync_voice_call(self : Bridge) -> Unit {
       if end.id != w.last_end_seen {
         w.last_end_seen = end.id
         (self.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::DismissEnd))
+        let mut said = true
         if end.reason == "billing_unavailable" {
           let key = if end.phase == "connected" {
             "voice_call_ended_insufficient_credits"
@@ -232,6 +234,16 @@ fn Bridge::sync_voice_call(self : Bridge) -> Unit {
           )
         } else if end.phase == "calling" {
           self.model.say("", said="voice_call_failed", tone=comma_app_state::NoticeTone::NoticeFailed)
+        } else {
+          said = false
+        }
+        // (what shows no toasts hands over, by this count, to the window that does; counted only while a panel tree stands)
+        if said && self.model.tray_chat_here() {
+          self.model_do(
+            comma_app_state::AppAction::More(
+              comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedEndFailed),
+            ),
+          )
         }
       }
     None => ()

@@ -304,6 +304,40 @@ test "share: a message's menu with words picked in it offers Share; too much say
   }
   t.run_for(500.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("chat_share_image_dialog_title")) is Some(_) && t.query(view::Role::Image, label=msg("chat_share_image_preview_label")) is Some(_), "the dialog and its card: \{joined(drawn_words(t))}")
+  // Regression: stage.by_room(...) fills the stage so room.height() stays bound to the stage height instead of
+  // feeding the card's own height back into scale_of and shrinking the card by 2*space_2xl on each relayout; resizing
+  // down scales the card proportionally within bounds and resizing back restores the exact 440x560 card centered.
+  match (t.query(view::Role::Dialog, label=msg("chat_share_image_dialog_title")), t.query(view::Role::Image, label=msg("chat_share_image_preview_label"))) {
+    (Some(dlg), Some(img)) => {
+      debug_assert((img.rect.2 - 440.0).abs() < 0.5 && (img.rect.3 - 560.0).abs() < 0.5, "full 440x560 card at 1440x900: (\{img.rect.2}, \{img.rect.3})")
+      let dlg_mid_y = dlg.rect.1 + dlg.rect.3 / 2.0
+      let img_mid_y = img.rect.1 + img.rect.3 / 2.0
+      debug_assert((img_mid_y - dlg_mid_y).abs() < 12.0, "card centered vertically in dialog: dlg_mid=\{dlg_mid_y} img_mid=\{img_mid_y}")
+    }
+    _ => debug_assert(false, "expected dialog and image rects")
+  }
+  t.resize(400.0, 500.0)
+  t.run_for(200.0)
+  match (t.query(view::Role::Dialog, label=msg("chat_share_image_dialog_title")), t.query(view::Role::Image, label=msg("chat_share_image_preview_label"))) {
+    (Some(dlg), Some(img)) => {
+      debug_assert(img.rect.2 > 0.0 && img.rect.3 > 0.0 && img.rect.2 < 440.0 && img.rect.3 < 560.0, "card scales down on compact viewport: (\{img.rect.2}, \{img.rect.3})")
+      debug_assert((img.rect.2 / img.rect.3 - 440.0 / 560.0).abs() < 0.01, "card preserves aspect ratio when scaled: (\{img.rect.2}, \{img.rect.3})")
+      debug_assert(img.rect.0 >= dlg.rect.0 && img.rect.0 + img.rect.2 <= dlg.rect.0 + dlg.rect.2, "scaled card stays within dialog horizontally")
+    }
+    _ => debug_assert(false, "expected dialog and image rects at 400x500")
+  }
+  t.resize(120.0, 120.0)
+  t.run_for(100.0)
+  match t.query(view::Role::Image, label=msg("chat_share_image_preview_label")) {
+    Some(img) => debug_assert(img.rect.2 >= 440.0 * 0.05 - 0.5 && img.rect.3 >= 560.0 * 0.05 - 0.5, "tiny viewport clamps to sh_least_scale cleanly: (\{img.rect.2}, \{img.rect.3})")
+    None => debug_assert(false, "expected image rect at tiny viewport")
+  }
+  t.resize(1440.0, 900.0)
+  t.run_for(200.0)
+  match t.query(view::Role::Image, label=msg("chat_share_image_preview_label")) {
+    Some(img) => debug_assert((img.rect.2 - 440.0).abs() < 0.5 && (img.rect.3 - 560.0).abs() < 0.5, "card returns to exact 440x560 after resize storm: (\{img.rect.2}, \{img.rect.3})")
+    None => debug_assert(false, "expected image rect after resize")
+  }
   debug_assert(shows_part(t, "comma.surf") && shows_part(t, "Logs are clean") && shows_part(t, "Smoke task"), "the card's address, the words picked, the Task's title: \{joined(drawn_words(t))}")
   debug_assert(t.query(view::Role::Button, label=msg("chat_share_image_copy")) is Some(_) && t.query(view::Role::Button, label=msg("chat_share_image_save")) is Some(_), "Copy image and Save image")
   t.key(ui::key_escape)

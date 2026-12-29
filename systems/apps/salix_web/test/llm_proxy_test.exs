@@ -119,6 +119,20 @@ defmodule SalixWeb.LLMProxyTest do
     :ok
   end
 
+  test "Router metering infers Claude before catalog dispatch and respects explicit gateways" do
+    llm = %{"model" => "claude-sonnet-5-5", "base_url" => nil, "credential_scope" => "tenant"}
+
+    for entrypoint <- ~w(bft_daily_brief meeting_owner_attribution) do
+      opts = %{entrypoint: entrypoint}
+      assert LLMProxy.meter_context("test-agent", llm, opts).provider == "anthropic"
+
+      gateway = Map.put(llm, "provider", "cloudflare-ai-gateway")
+
+      assert LLMProxy.meter_context("test-agent", gateway, opts).provider ==
+               "cloudflare-ai-gateway"
+    end
+  end
+
   test "project Router resolves the platform model it follows and never falls back after loss" do
     {:ok, tenant} = Salix.Control.Tenants.create(%{"name" => "Platform Router"})
 

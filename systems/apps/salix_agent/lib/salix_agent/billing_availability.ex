@@ -2,7 +2,8 @@ defmodule SalixAgent.BillingAvailability do
   @moduledoc "Financial refusal results shared by paid runtime operations."
 
   @denials ~w(insufficient_credits account_inactive missing_account sandbox_restricted
-              keepalive_requires_metered_billing model_not_in_plan hosted_model_policy_conflict)
+              keepalive_requires_metered_billing model_not_in_plan hosted_model_policy_conflict
+              pricing_unavailable)
 
   def error(decision, opts \\ [])
 
@@ -133,6 +134,14 @@ defmodule SalixAgent.BillingAvailability do
   defp message("keepalive_requires_metered_billing", _guest?, _scope),
     do:
       "A sandbox kept running must be charged to the organization's credits. Contact your organization admin."
+
+  defp message("pricing_unavailable", true, _scope),
+    do:
+      "This model route is currently unavailable for billing. Choose another model or contact support."
+
+  defp message("pricing_unavailable", _guest?, _scope),
+    do:
+      "This model route is currently unavailable for billing. Choose another model or contact support."
 
   defp message(_, true, _scope), do: "Temporarily unavailable. Try again in a moment."
   defp message(_, _guest?, _scope), do: "Billing is temporarily unavailable. Try again later."

@@ -818,6 +818,168 @@ defmodule SalixAgent.ImageRefsTest do
     refute content =~ Base.encode64(secret)
   end
 
+  @tag skip:
+         (is_nil(System.find_executable("ffmpeg")) or is_nil(System.find_executable("ffprobe"))) &&
+           "ffmpeg and ffprobe are required"
+  test "inlines sampled video keyframes for multimodal requests and MCP runtimes, while inbound videos stay workspace notes",
+       %{agent: a} do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "image-refs-video-#{Base.url_encode64(SystemsRuntime.Proc.random_bytes(12), padding: false)}"
+      )
+
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+    mov_path = Path.join(dir, "clip.mov")
+
+    {_, 0} =
+      System.cmd(
+        "ffmpeg",
+        [
+          "-y",
+          "-loglevel",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "testsrc=duration=4:size=160x120:rate=5",
+          "-c:v",
+          "mpeg4",
+          "-an",
+          "-f",
+          "mov",
+          mov_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    video_bytes = File.read!(mov_path)
+    {:ok, ev} = AgentWorkspace.prepare_write(a, "/imessage/attachments/clip.mov", video_bytes)
+    assert {:ok, _} = AgentWorkspace.seed_operation(a, "video-inline-seed", %{}, [ev])
+
+    # Inbound user video attachment stays a workspace note, never raw bytes in the request.
+    inbound_block = %{
+      "type" => "file",
+      "path" => "/imessage/attachments/clip.mov",
+      "file_name" => "clip.mov",
+      "mime_type" => "video/quicktime"
+    }
+
+    inbound_msg = %{
+      role: "user",
+      content: Jason.encode!([inbound_block]),
+      trusted_attachment_refs: [inbound_block]
+    }
+
+    assert [inlined_user] = ImageRefs.inline([inbound_msg], %{agent_id: a})
+    assert [%{"type" => "text", "text" => note}] = Jason.decode!(inlined_user.content)
+    assert note =~ "/imessage/attachments/clip.mov"
+    assert note =~ "fs.read_file"
+    refute inlined_user.content =~ "image_url"
+
+    # Trusted fs.read_file tool output expands into multiple JPEG keyframe image_url blocks.
+    read_content =
+      Jason.encode!([
+        %{
+          "type" => "image",
+          "file_ref" => %{"environment_id" => "vfs", "path" => "/imessage/attachments/clip.mov"},
+          "file_name" => "clip.mov",
+          "mime_type" => "video/quicktime",
+          "size_bytes" => byte_size(video_bytes)
+        },
+        %{"type" => "text", "text" => "[Video: /imessage/attachments/clip.mov]"}
+      ])
+
+    tool_msg = %{
+      role: "tool",
+      tool_name: "fs.read_file",
+      tool_call_id: "read-vid",
+      content: read_content
+    }
+
+    assert [inlined_tool] = ImageRefs.inline([tool_msg], %{agent_id: a})
+    assert inlined_tool.native_content_trusted == true
+    blocks = Jason.decode!(inlined_tool.content)
+    image_blocks = Enum.filter(blocks, &(&1["type"] == "image_url"))
+    assert length(image_blocks) == 4
+
+    assert Enum.all?(
+             image_blocks,
+             &String.starts_with?(&1["image_url"]["url"], "data:image/jpeg;base64,")
+           )
+
+    # Verify ScreenshotCache was populated under the content-hashed key for the first video.
+    sha1 = :crypto.hash(:sha256, video_bytes) |> Base.encode16(case: :lower)
+
+    key1 =
+      SalixAgent.ImageRefs.ScreenshotCache.vfs_video_key(
+        %{agent_id: a},
+        "/imessage/attachments/clip.mov",
+        sha1
+      )
+
+    assert {:ok, {:ok, cached_blocks1}} = SalixAgent.ImageRefs.ScreenshotCache.lookup(key1)
+    assert cached_blocks1 == image_blocks
+
+    # External MCP content resolution expands the same video file_ref into MCP image items.
+    assert {:ok, mcp_items} =
+             ImageRefs.resolve_mcp_content("fs.read_file", read_content, %{agent_id: a})
+
+    mcp_images = Enum.filter(mcp_items, &(&1["type"] == "image"))
+    assert length(mcp_images) == 4
+    assert Enum.all?(mcp_images, &(&1["mimeType"] == "image/jpeg"))
+
+    # Overwriting the same VFS path with a new video invalidates the content-hashed frame cache.
+    mov2_path = Path.join(dir, "clip2.mov")
+
+    {_, 0} =
+      System.cmd(
+        "ffmpeg",
+        [
+          "-y",
+          "-loglevel",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=red:size=160x120:d=1:r=5",
+          "-c:v",
+          "mpeg4",
+          "-an",
+          "-f",
+          "mov",
+          mov2_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    video2_bytes = File.read!(mov2_path)
+    sha2 = :crypto.hash(:sha256, video2_bytes) |> Base.encode16(case: :lower)
+    refute sha1 == sha2
+
+    {:ok, ev2} = AgentWorkspace.prepare_write(a, "/imessage/attachments/clip.mov", video2_bytes)
+    assert {:ok, _} = AgentWorkspace.seed_operation(a, "video-inline-overwrite", %{}, [ev2])
+
+    assert [inlined_updated] = ImageRefs.inline([tool_msg], %{agent_id: a})
+
+    updated_images =
+      inlined_updated.content |> Jason.decode!() |> Enum.filter(&(&1["type"] == "image_url"))
+
+    assert length(updated_images) == 1
+    refute updated_images == image_blocks
+
+    key2 =
+      SalixAgent.ImageRefs.ScreenshotCache.vfs_video_key(
+        %{agent_id: a},
+        "/imessage/attachments/clip.mov",
+        sha2
+      )
+
+    assert {:ok, {:ok, cached_blocks2}} = SalixAgent.ImageRefs.ScreenshotCache.lookup(key2)
+    assert cached_blocks2 == updated_images
+  end
+
   test "a trusted ref cannot bless a smuggled provider-native block", %{agent: a} do
     [image_ref | _] = Jason.decode!(image_read_content("/pic.png", 8))
 

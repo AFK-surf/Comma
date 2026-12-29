@@ -1,0 +1,52 @@
+[package]
+name = "host_connects"
+version = "0.1.0"
+
+[dependencies]
+agent_supervisor = { workspace = true }
+station_sys = { workspace = true }
+host_runtime = { path = "../../host_runtime" }
+station_fs_ops = { workspace = true }
+station_store = { workspace = true }
+station_tasks_core = { workspace = true }
+base_codec = { workspace = true }
+comma_tls = { workspace = true }
+websocket = { workspace = true }
+http = { workspace = true }
+net = { workspace = true }
+dial = { workspace = true }
+udp = { workspace = true }
+json = { workspace = true }
+fs = { workspace = true }
+os = { workspace = true }
+proc = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+thread = { workspace = true }
+ioerr = { workspace = true }
+base64 = { workspace = true }
+flate = { workspace = true }
+crypto = { workspace = true }
+
+[link.linux]
+c_sources = ["native/live_control_ipc.c", "native/refresh_lock.c"]
+
+[link.macos]
+c_sources = ["native/live_control_ipc.c", "native/refresh_lock.c"]
+
+[link.windows]
+c_sources = ["native/live_control_ipc.c", "native/refresh_lock.c"]
+libs = ["kernel32"]
+
+[link.test.windows]
+c_sources = [
+  "../host_shim/native/station_host.c",
+  "../host_shim/native/host_shell_test_stub.c",
+]
+libs = ["shell32", "kernel32"]
+
+[link.test.linux]
+c_sources = ["../host_shim/native/station_host.c", "../host_shim/native/host_shell_test_stub.c"]
+
+[link.test.macos]
+c_sources = ["../host_shim/native/station_host.c", "../host_shim/native/host_shell_test_stub.c"]

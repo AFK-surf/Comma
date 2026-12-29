@@ -1626,6 +1626,50 @@ test "Home marks an away draft on return and keeps New on its committed message"
   t.dispose()
 }
 
+test "Home New divider indents its left rule past a vertical reply line without shifting New" {
+  let m = comma_app_state::AppModel::new()
+  let first = ctc_reply("first", 100L, "Working on the task card")
+  let rows = signals::signal([first])
+  let t = ui::Tester::tree(fn(root) {
+    let _ = live_thread_node(root, fn() { rows.get() }, [], model=m, thread="home", follows=true)
+  }, w=640.0, h=640.0, theme=comma_ui::ui_theme)
+  let fresh = msg("chat_timestamp_new")
+  t.run_for(200.0)
+  // Record normal timestamp centre for comparison.
+  let normal_x = match ctc_words(t, comma_app_state::message_stamp(first.at_ms, m.clock.untracked(), false)) {
+    Some(d) => d.x + d.w * 0.5
+    None => -1.0
+  }
+  debug_assert(normal_x > 0.0, "normal timestamp rendered")
+  // Away reply to `first` creates a vertical reply line crossing the New divider row.
+  t.set_window_state(0, true, false)
+  let second = ctc_reply("second", 500L, "Task cancelled, no PR yet")
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([rtg_link("second", "first", "first")]))
+  rows.set([first, second])
+  t.run_for(200.0)
+  t.set_window_state(0, true, true)
+  t.run_for(200.0)
+  debug_assert(shows(t, fresh), "return reveals New")
+  let rules = ctc_grounds(t, comma_ui::colors().border_brand)
+  let bubbles = ctc_grounds(t, comma_ui::colors().markdown_bg_message)
+  debug_assert(rules.length() == 2 && bubbles.length() >= 2, "two brand rules and two bubbles")
+  let expected_left = bubbles[0].x + reply_bubble_inset_x + comma_tokens::space_lg
+  debug_assert((rules[0].x - expected_left).abs() < 0.5 && rules[0].w > 0.0, "left rule starts space_lg past the reply line at bubble+13: got \{rules[0].x}, expected \{expected_left}, w=\{rules[0].w}")
+  match ctc_words(t, fresh) {
+    Some(d) => {
+      let new_cx = d.x + d.w * 0.5
+      debug_assert((new_cx - normal_x).abs() < 1.0, "New stays centred with normal timestamps: new=\{new_cx}, normal=\{normal_x}")
+    }
+    None => debug_assert(false, "New label rendered")
+  }
+  // When the reply link is removed, the left rule returns to the message column edge.
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([]))
+  t.run_for(200.0)
+  let rules_plain = ctc_grounds(t, comma_ui::colors().border_brand)
+  debug_assert(rules_plain.length() == 2 && (rules_plain[0].x - bubbles[0].x).abs() < 0.5, "without reply line, left rule starts at bubble edge: \{rules_plain[0].x} vs \{bubbles[0].x}")
+  t.dispose()
+}
+
 fn check_reply_retry(synchronous : Bool) -> Unit {
   let id = "t-replies"
   let messages = cas_messages(70)
@@ -1669,19 +1713,20 @@ test "missing reply loads once, accepts retry and reveals the returned message" 
   check_reply_retry(true)
 }
 
-test "reply context: station tasks cannot request missing messages" {
+test "reply context: station tasks can request missing messages" {
   let id = "station:s:t"
+  let target = "station:s:t:2"
   let m = ctc_task(id, cas_messages(4))
   rtg_older(m, id, false)
-  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([rtg_link("a-3", "old", "old")]))
+  ctc_fed(m, comma_app_state::MoreFeed::ChatReplies([rtg_link("a-3", target, target)]))
   let fx = cas_effects(m)
   let t = page(m)
   t.run_for(600.0)
-  let label = msg("chat_reply_view", args=[("message", msg("chat_reply_unavailable"))])
+  let label = msg("chat_reply_view", args=[("message", msg("chat_reply_load_earlier"))])
   let button = t.get(view::Role::Button, label~)
-  debug_assert(button.disabled, "station history cannot be fetched")
+  debug_assert(!button.disabled, "station history can be fetched")
   t.tap(button.rect.0 + button.rect.2 * 0.5, button.rect.1 + button.rect.3 * 0.5)
-  debug_assert(rtg_asked(fx, comma_app_state::MoreCmd::MessageContext(id, "old")) == 0, "no server read")
+  debug_assert(rtg_asked(fx, comma_app_state::MoreCmd::MessageContext(id, target)) == 1, "station context read asked once")
   t.dispose()
 }
 
@@ -1737,4 +1782,49 @@ test "reply context: Home replaces the pending caption with the loaded excerpt" 
   t.run_for(600.0)
   debug_assert(preview("Earlier question") && !preview(msg("chat_reply_load_earlier")), "Home preview now quotes the target")
   t.dispose()
+}
+
+test "Reply actions stay beside the first bubble when a wider task card or second bubble follows" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  // 1. Short prose bubble followed by a 292pt TaskCard.
+  let task_id = "t-actions-card"
+  let task = comma_app_state::TaskItem::{ id: task_id, title: "Draw the illustration", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let reply_with_card = ctc_msg("a-card", "Comma", 120L, [comma_app_state::Part::Markdown("On it"), comma_app_state::Part::TaskCard(task_id)])
+  let m1 = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(task_id)), tasks=[task])
+  m1.act(comma_app_state::AppAction::ChatLoaded(task_id, [ctc_said("u-card", 0L, "Please draw it"), reply_with_card]))
+  let _ = m1.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-own", name: "Lin", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+  ], "ws-own")))
+  let t1 = page(m1, w=1000.0, h=700.0)
+  t1.run_for(300.0)
+  let w1 = match ctc_words(t1, "On it") { Some(d) => d; None => { debug_assert(false, "short bubble drawn"); return } }
+  t1.move_to(w1.x + w1.w * 0.5, w1.y + w1.h * 0.5)
+  t1.run_for(200.0)
+  let b1 = ctc_grounds(t1, comma_ui::colors().markdown_bg_message)[0]
+  debug_assert(b1.w < 160.0, "first bubble stays compact: \{b1.w}")
+  let copy1 = t1.get(view::Role::Button, label=msg("chat_copy_reply")).rect
+  let fwd1 = match ctc_nearest_button(t1, msg("chat_forward_collaboration"), copy1.1 + copy1.3 * 0.5) { Some(r) => r; None => { debug_assert(false, "card reply fwd button"); return } }
+  let gap1 = copy1.0 - (b1.x + b1.w)
+  debug_assert((gap1 - comma_tokens::space_md).abs() <= 0.5, "actions sit space_md past first bubble, not task card: gap=\{gap1} bubble_w=\{b1.w}")
+  let stamp1 = comma_app_state::message_stamp(reply_with_card.at_ms, m1.clock.get(), false, compact=true)
+  let time1 = match ctc_find_time_drawn(t1, stamp1, copy1.1 + copy1.3 * 0.5) { Some(d) => d; None => { debug_assert(false, "card reply hover time drawn"); return } }
+  debug_assert(time1.x >= fwd1.0 + fwd1.2 + comma_tokens::space_xs - 0.5, "card reply time follows fwd: time=\{ctc_r(time1)} fwd=(\{fwd1.0}, \{fwd1.1}, \{fwd1.2}, \{fwd1.3})")
+  t1.dispose()
+
+  // 2. Short first prose bubble followed by a much wider second prose bubble.
+  let multi_reply = ctc_reply("a-multi", 120L, "Short\n\n---\n\nA much longer second bubble that stretches far wider than the first short bubble in the same reply.")
+  let m2 = ctc_task("t-actions-multi", [ctc_said("u-multi", 0L, "Hi"), multi_reply])
+  let t2 = page(m2, w=1000.0, h=700.0)
+  t2.run_for(300.0)
+  let w2 = match ctc_words(t2, "Short") { Some(d) => d; None => { debug_assert(false, "first multi bubble drawn"); return } }
+  t2.move_to(w2.x + w2.w * 0.5, w2.y + w2.h * 0.5)
+  t2.run_for(200.0)
+  let gs2 = ctc_grounds(t2, comma_ui::colors().markdown_bg_message)
+  debug_assert(gs2.length() >= 2 && gs2[1].w > gs2[0].w + 100.0, "second bubble wider than first: \{gs2.length()}")
+  let copy2 = t2.get(view::Role::Button, label=msg("chat_copy_reply")).rect
+  let gap2 = copy2.0 - (gs2[0].x + gs2[0].w)
+  debug_assert((gap2 - comma_tokens::space_md).abs() <= 0.5, "actions sit space_md past first multi bubble: gap=\{gap2} b0=\{gs2[0].w} b1=\{gs2[1].w}")
+  t2.dispose()
+  ui::set_pointing(None)
 }

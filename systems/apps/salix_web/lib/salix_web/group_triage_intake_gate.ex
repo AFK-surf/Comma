@@ -4,8 +4,8 @@ defmodule SalixWeb.GroupTriageIntakeGate do
 
   Classifies ambient group chat batches across Slack, Feishu, Lark, and
   Telegram via `SalixAgent.Decide.group_triage_intake_gate_call/3` (Jev
-  System-1 classifier) with `settlement: "record"` (0 host credits, full
-  archive identity and metering attribution).
+  System-1 classifier). The call is charged to the Group's billing account and
+  carries the batch's archive identity.
 
   Uses three orthogonal questions (`target_class`, `wake_assistant`, and
   `durable_memory`) for Standard CFT and `:triage` batches, and two orthogonal
@@ -19,7 +19,8 @@ defmodule SalixWeb.GroupTriageIntakeGate do
   threshold does the gate settle directly as `{:silence, reason_code}`; any
   actionable signal, durable-memory capture signal, disagreement, sub-threshold
   probability, missing configuration, timeout, or provider failure fails open to
-  `:investigate`.
+  `:investigate`. An account that cannot pay does not: `:billing_unavailable`
+  ends the batch before any dearer model.
   """
 
   @behaviour SalixIM.Ports.GroupTriageIntakeGate
@@ -121,6 +122,7 @@ defmodule SalixWeb.GroupTriageIntakeGate do
               :investigate -> {"investigate", :investigate}
             end
           else
+            {:error, "billing_unavailable"} -> {"billing_unavailable", :billing_unavailable}
             _error -> {"error", :investigate}
           end
 

@@ -1,0 +1,170 @@
+// The dots a Space's colours are picked on (spaceThemeDots.ts, packages/app `home/theme`): eleven by eleven, quiet until
+// a colour is near, which swells those round it and tints them. After MoodPad of AFK-surf/invar-ui (mobile_tokens and
+// mobile_ui `mood_pad.pion`: its dots' sizes and inks, its kernel, its soft edges), lit here by up to three colours at
+// once. All of it is worked out from where the colours are drawn now: no dot moves by itself, and none is a box.
+
+import "comma_tokens"
+import "comma_ui"
+import "dmath"
+import "paint"
+
+// (the field: its dots 24 apart across and 20 down, the middle one at its middle)
+let field_w : Double = 288.0
+
+let field_h : Double = 232.0
+
+let dots_a_side : Int = 11
+
+let dot_step_x : Double = 24.0
+
+let dot_step_y : Double = 20.0
+
+// (radii: at rest, at rest on the cross, the middle's ring to the middle of its line, and as big as one gets)
+let dot_rest : Double = 1.4
+
+let dot_axis : Double = 2.0
+
+let dot_ring : Double = 3.0
+
+let dot_ring_w : Double = 1.25
+
+let dot_most : Double = 9.6
+
+// (mood_dot_sigma_pt: as many dots across and down as 29.3 is of a pad whose dots are 30 and 21 apart)
+let dot_sigma : Double = 26.0
+
+///|
+/// A colour over the dots: where it is drawn in the field, how much it does there (0 to 1), itself, and how deep it dyes
+/// them (1: as deep as it is).
+struct DotLight {
+  x : Double
+  y : Double
+  amount : Double
+  color : Int64
+  depth : Double
+}
+
+///|
+/// A colour at `x`, `y` in a theme `strength` strong (0 to 1), `size` of itself there while it comes or goes, and `lift` in
+/// the hand (0 to 1, on a spring).
+fn dot_light(x : Double, y : Double, color : Int64, strength : Double, size~ : Double = 1.0, lift~ : Double = 0.0) -> DotLight {
+  DotLight::{
+    x,
+    y,
+    amount: pick_clamp(size * (0.5 + 0.5 * strength) * (0.8 + 0.2 * lift), 0.0, 1.0),
+    color,
+    depth: 0.7 + 0.5 * strength,
+  }
+}
+
+///|
+/// A dot as it is lit: its middle in the field, its radius, and `share` of `tint` over its own quiet ink, of which it
+/// has `rest`. The middle one is a ring.
+struct LitDot {
+  x : Double
+  y : Double
+  r : Double
+  tint : Int64
+  share : Double
+  rest : Double
+  ring : Bool
+}
+
+// (`exp(-u)`, as near as is seen where a dot is lit at all: mood_dot_influence_pt)
+fn dot_falloff(u : Double) -> Double {
+  1.0 / (1.0 + u + u * u / 2.0 + u * u * u / 6.0 + u * u * u * u / 24.0)
+}
+
+// (a colour as light on a neutral ground, OKLab: its hue, neither dark nor so pale that it is lost there. A pale one made
+// deeper is that much fuller, to 0.1 and no louder; one made paler that much fainter)
+fn dot_tint(color : Int64, depth : Double, dark : Bool) -> (Double, Double, Double) {
+  let (l, c, h) = comma_tokens::rgb_oklch(color)
+  let (low, high) = if dark { (0.72, 0.86) } else { (0.68, 0.8) }
+  let to = pick_clamp(l, low, high)
+  let fuller = c * (1.0 - to) / (1.0 - pick_clamp(l, 0.0, 0.98))
+  let most = if c > 0.1 { c } else { 0.1 }
+  let c = pick_clamp(depth * (if fuller > most { most } else { fuller }), 0.0, 0.16)
+  (to, c * dmath::cos(h * pick_degree), c * dmath::sin(h * pick_degree))
+}
+
+///|
+/// Every dot under `lights`, row by row from the top left. Lights over one another add up to no more than one, and mix
+/// by how much of each is there.
+fn lit_dots(lights : Array[DotLight], dark : Bool) -> Array[LitDot] {
+  let tints : Array[(Double, Double, Double)] = []
+  for light in lights {
+    tints.push(dot_tint(light.color, light.depth, dark))
+  }
+  let middle = dots_a_side / 2
+  let out : Array[LitDot] = []
+  for row in 0..<dots_a_side {
+    for col in 0..<dots_a_side {
+      let x = field_w / 2.0 + (col - middle).to_double() * dot_step_x
+      let y = field_h / 2.0 + (row - middle).to_double() * dot_step_y
+      let mut unlit = 1.0
+      let mut sum = 0.0
+      let mut l = 0.0
+      let mut a = 0.0
+      let mut b = 0.0
+      for i in 0..<lights.length() {
+        let (dx, dy) = (x - lights[i].x, y - lights[i].y)
+        let g = lights[i].amount * dot_falloff((dx * dx + dy * dy) / (2.0 * dot_sigma * dot_sigma))
+        unlit = unlit * (1.0 - g)
+        sum = sum + g
+        l = l + g * tints[i].0
+        a = a + g * tints[i].1
+        b = b + g * tints[i].2
+      }
+      let glow = 1.0 - unlit
+      let ring = row == middle && col == middle
+      let axis = row == middle || col == middle
+      // (too little to see: no colour is worked out for it)
+      let seen = glow > 0.004
+      let tint = if seen {
+        let (a, b) = (a / sum, b / sum)
+        comma_tokens::oklch_rgb(l / sum, dmath::sqrt(a * a + b * b), dmath::atan2(b, a) / pick_degree) | 0xFFL
+      } else {
+        0L
+      }
+      let still = if axis { dot_axis } else { dot_rest }
+      out.push(LitDot::{
+        x,
+        y,
+        r: if ring { dot_ring + 1.6 * glow } else { still + glow * (dot_most - still) },
+        tint,
+        // (the colour comes in well before the size)
+        share: if seen { 1.0 - unlit * unlit * unlit * unlit } else { 0.0 },
+        rest: if axis { 0.55 } else { 0.32 },
+        ring,
+      })
+    }
+  }
+  out
+}
+
+///|
+/// The dots as they are drawn on `ground`, in `quiet` ink at rest. The bigger one is, the softer its edge (mood_dot_feather:
+/// from radius 2.6 to 4), which goes out in three steps.
+fn dot_rects(dots : Array[LitDot], quiet : Int64, ground : Int64) -> Array[paint::Rect] {
+  let out : Array[paint::Rect] = []
+  for d in dots {
+    let ink = comma_ui::mix(d.tint, d.share, comma_ui::alpha(quiet, d.rest))
+    let round = fn(r : Double, color : Int64) -> Unit {
+      out.push(paint::rect(d.x - r, d.y - r, 2.0 * r, 2.0 * r, color~, corners=(r, r, r, r)))
+    }
+    if d.ring {
+      round(d.r + dot_ring_w / 2.0, ink)
+      round(d.r - dot_ring_w / 2.0, ground)
+    } else {
+      let t = pick_clamp((d.r - 2.6) / 1.4, 0.0, 1.0)
+      let soft = t * t * (3.0 - 2.0 * t)
+      if soft > 0.0 {
+        round(d.r * (1.0 + 0.16 * soft), comma_ui::alpha(ink, 0.16 * soft))
+        round(d.r * (1.0 + 0.08 * soft), comma_ui::alpha(ink, 0.28 * soft))
+        round(d.r, comma_ui::alpha(ink, 0.45 * soft))
+      }
+      round(d.r * (1.0 - 0.08 * soft), ink)
+    }
+  }
+  out
+}

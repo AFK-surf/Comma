@@ -241,7 +241,12 @@ export function useConversation(
         channel?.retryAttachment(id, questionMessageId),
       answerQuestion: (answer: QuestionCardAnswer) =>
         channel?.answerQuestion?.(answer) ?? Promise.resolve(undefined),
-      send: (text: string, options?: ChatSendOptions) => channel?.send(text, options),
+      send: (text: string, options?: ChatSendOptions) => {
+        // Who follows what becomes of a message hears that it went nowhere.
+        if (!channel && options?.clientRequestId)
+          throw new Error("no conversation to send to");
+        return channel?.send(text, options);
+      },
       setDraft: (draft: string) => {
         const targetChannel =
           channel ??

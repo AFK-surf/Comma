@@ -7,11 +7,19 @@ import "signals"
 import "ui"
 import "view"
 
+fn sm_opacity(d : view::Drawn) -> Double {
+  let mut opacity = d.alpha
+  if ui::view_tree() is Some(tree) {
+    tree.group_alpha_bound_each(fn(id, ga) { if id == d.id || tree.holds(id, d.id) { opacity = opacity * ga } })
+  }
+  opacity
+}
+
 // (the menu's painted surfaces, the root's first: each `min-w-44` or wider)
 fn sm_panels(t : ui::Tester) -> Array[view::Drawn] {
   let out : Array[view::Drawn] = []
   for d in t.drawn() {
-    if d.ground == colors().bg_popup_secondary && d.edge.0 > 0.0 && d.w > 120.0 && d.h > 30.0 && d.alpha > 0.004 {
+    if d.ground == colors().bg_popup_secondary && d.edge.0 > 0.0 && d.w > 120.0 && d.h > 30.0 && sm_opacity(d) > 0.004 {
       out.push(d)
     }
   }
@@ -95,7 +103,7 @@ test "submenus: gone straight down the rows, each opens as the pointer comes to 
   // (a hand's own drift toward the panel, 6 px over the way down, is not aiming at it)
   sm_go(t, x, y, x + 6.0, y4, 24, fn(i : Int, py : Double) {
     let ps = sm_panels(t)
-    debug_assert(ps.length() == 2 && ps[1].alpha > 0.99, "the surface is there, whole, at move \{i}")
+    debug_assert(ps.length() == 2 && sm_opacity(ps[1]) > 0.99, "the surface is there, whole, at move \{i}")
     for n in sm_names {
       let (_, ry, _, rh) = rect_of(t, view::Role::MenuItem, n)
       if py > ry && py < ry + rh {
@@ -107,7 +115,23 @@ test "submenus: gone straight down the rows, each opens as the pointer comes to 
   })
   t.run_for(200.0)
   let (_, ry, _, _) = rect_of(t, view::Role::MenuItem, "Four")
-  debug_assert((sm_panels(t)[1].y - (ry - comma_tokens::space_xs)).abs() < 1.0, "at rest level with its row")
+  debug_assert((sm_panels(t)[1].y - (ry - comma_tokens::space_sm)).abs() < 1.0, "at rest level with its row")
+  t.dispose()
+}
+
+test "a menu keeps one room round its rows: over the first as at their sides, in a submenu too" {
+  let (t, _cm) = sm_menu(signals::ref_new(""))
+  let (x, y) = sm_mid(t, "One")
+  t.move_to(x, y)
+  t.run_for(400.0)
+  let ps = sm_panels(t)
+  debug_assert(ps.length() == 2, "the menu and its submenu: \{ps.length()}")
+  let first = ["One", "One 1"]
+  for i in 0..<2 {
+    let (rx, ry, rw, _) = rect_of(t, view::Role::MenuItem, first[i])
+    let (over, left, right) = (ry - ps[i].y, rx - ps[i].x, ps[i].x + ps[i].w - rx - rw)
+    debug_assert((over - left).abs() < 1.0 && (over - right).abs() < 1.0, "round \{first[i]}: \{over} over, \{left} and \{right} beside")
+  }
   t.dispose()
 }
 
@@ -188,7 +212,7 @@ test "submenus: a plain row or the way out closes it once, fading, never back" {
     for frame in 0..<30 {
       t.run_for(8.0)
       let ps = sm_panels(t)
-      let a = if ps.length() > 1 { ps[1].alpha } else { 0.0 }
+      let a = if ps.length() > 1 { sm_opacity(ps[1]) } else { 0.0 }
       debug_assert(a <= last + 0.001, "it only fades (out=\{out}) at \{frame}: \{last} to \{a}")
       if a > 0.01 && a < 0.99 { faded = true }
       if a <= 0.004 && gone < 0 { gone = frame }

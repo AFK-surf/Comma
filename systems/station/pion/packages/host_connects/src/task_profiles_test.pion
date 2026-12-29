@@ -1,0 +1,163 @@
+import "station_tasks_core"
+import "json"
+import "fs"
+
+test "task account selection uses advertised workspace, spelling, load and effort" {
+  let doc = match json::parse("{\"profiles\":[{\"id\":\"private\",\"runtime\":\"claude\",\"share\":{\"borrowed\":true,\"host\":\"salix:other\"}},{\"id\":\"personal\",\"runtime\":\"codex\",\"home\":\"homes/p\",\"models\":[\"openai/gpt\"]},{\"id\":\"work\",\"runtime\":\"claude\",\"home\":\"/account\",\"model\":\"opus\",\"models\":[\"opus\"],\"share\":{\"borrowed\":true,\"host\":\"salix:a\"}},{\"id\":\"backup\",\"runtime\":\"claude\",\"share\":{\"borrowed\":true,\"host\":\"salix:a\"}}]}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let signals : Map[String,station_tasks_core::ProfileSignals] = Map::new()
+  let req = station_tasks_core::TaskProfile::{runtime:"",profile:"",model:"",effort:"high"}
+  let pick = fn(r : station_tasks_core::TaskProfile) { choose_task_profile(doc,"salix:a","ws",false,r,signals,1L) }
+  match pick(req) {
+    Ok(v) => assert(v.profile=="work" && v.model=="opus","eligible Claude")
+    Err(e) => panic(e)
+  }
+  signals.set("work",station_tasks_core::ProfileSignals::{load:1L,check_json:"",quota_json:""})
+  match pick(req) { Ok(v)=>assert(v.profile=="backup","load"); Err(e)=>panic(e) }
+  signals.set("backup",station_tasks_core::ProfileSignals::{load:0L,check_json:"{\"state\":\"login\"}",quota_json:""})
+  match pick(req) { Ok(v)=>assert(v.profile=="work","login"); Err(e)=>panic(e) }
+  assert(pick(station_tasks_core::TaskProfile::{..req,profile:"private"}) is Err(_),"other workspace")
+  assert(pick(station_tasks_core::TaskProfile::{..req,model:"missing"}) is Err(_),"strict")
+  assert(pick(station_tasks_core::TaskProfile::{..req,profile:"work",model:"missing"}) is Err(_),"pinned")
+  assert(pick(station_tasks_core::TaskProfile::{..req,effort:"minimal"}) is Err(_),"effort")
+  assert(task_model_key("us.anthropic.claude-20250101-v1:0[1m]")=="claude[1m]","provider version and context")
+  assert(task_model_key("OpenAI/GPT-5.4-2025-01-01")=="gpt-5.4","model date")
+  let profiles = task_profiles(doc)
+  assert(task_model_spelling(profiles[1],"gpt")=="openai/gpt","spelling")
+  assert(task_profile_home("data",profiles,"work")=="/account","absolute")
+  assert(task_profile_home("data",profiles,"personal")==fs::join("data","homes/p"),"relative")
+  match choose_task_profile(json::JsonValue::JObj([]),"salix","",false,req,signals,1L) {
+    Ok(v) => assert(v.runtime=="codex" && v.profile=="default","compatibility")
+    Err(e) => panic(e)
+  }
+}
+
+fn find_env_pair(pairs : Array[(String, String)], key : String) -> Option[String] {
+  for p in pairs {
+    if p.0 == key {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+test "task_profile_env derives api_key/provider envs, expands {route}, and blocks dangerous vars" {
+  // Dangerous env blacklist
+  for bad in [
+    "PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "HOME",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "NODE_OPTIONS",
+    "GIT_SSH_COMMAND",
+    "SSL_CERT_FILE",
+  ] {
+    assert(is_dangerous_env_name(bad), "expected dangerous env name: " + bad)
+  }
+  for ok in ["CUSTOM_FLAG", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "MY_TOKEN_1"] {
+    assert(!is_dangerous_env_name(ok), "expected safe env name: " + ok)
+  }
+
+  // Machine profile detection (P1-4: explicit credential=="machine" only; same-id non-machine & None are false)
+  let mach_doc = match json::parse("{\"id\":\"custom-id\",\"credential\":\"machine\",\"runtime\":\"claude\"}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let non_mach_same_id = match json::parse("{\"id\":\"machine-claude\",\"credential\":\"subscription\",\"runtime\":\"claude\"}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  assert(is_machine_profile(Some(mach_doc)), "credential=machine")
+  assert(!is_machine_profile(Some(non_mach_same_id)), "same-id non-machine subscription must NOT be treated as machine")
+  assert(!is_machine_profile(None), "deleted/missing profile must NOT be treated as machine")
+
+  // Anthropic API key + profile.env with dangerous vars filtered
+  let anth_doc = match json::parse("{\"id\":\"anth\",\"credential\":\"api_key\",\"source\":\"anthropic\",\"key\":\"sk-ant-123\",\"env\":{\"CUSTOM_VAR\":\"hello-{route}\",\"PATH\":\"/evil\",\"LD_PRELOAD\":\"/evil.so\",\"CLAUDE_CONFIG_DIR\":\"/evil\",\"HTTP_PROXY\":\"http://evil:8080\"}}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let anth_env = task_profile_env(anth_doc, "claude", "sess-42")
+  assert(find_env_pair(anth_env, "ANTHROPIC_API_KEY") == Some("sk-ant-123"), "anthropic key derived")
+  assert(find_env_pair(anth_env, "CUSTOM_VAR") == Some("hello-sess-42"), "custom var with {route} expanded")
+  assert(find_env_pair(anth_env, "PATH") is None, "PATH must be filtered")
+  assert(find_env_pair(anth_env, "LD_PRELOAD") is None, "LD_PRELOAD must be filtered")
+  assert(find_env_pair(anth_env, "CLAUDE_CONFIG_DIR") is None, "CLAUDE_CONFIG_DIR must be filtered")
+  assert(find_env_pair(anth_env, "HTTP_PROXY") is None, "HTTP_PROXY must be filtered")
+  assert(task_profile_env(anth_doc, "codex", "anth").length() == 0, "anthropic key does not run codex")
+
+  // OpenCode Go for both Claude and Codex
+  let go_doc = match json::parse("{\"id\":\"go\",\"credential\":\"api_key\",\"source\":\"opencode-go\",\"key\":\"go-key\",\"model\":\"glm-5\"}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let go_claude = task_profile_env(go_doc, "claude", "r-99")
+  assert(find_env_pair(go_claude, "ANTHROPIC_BASE_URL") == Some("https://opencode.ai/zen/go"), "opencode-go claude base")
+  assert(find_env_pair(go_claude, "ANTHROPIC_API_KEY") == Some("go-key"), "opencode-go claude key")
+  assert(find_env_pair(go_claude, "ANTHROPIC_CUSTOM_HEADERS") == Some("x-opencode-session: r-99"), "opencode-go route")
+  assert(find_env_pair(go_claude, "ANTHROPIC_SMALL_FAST_MODEL") == Some("glm-5"), "opencode-go small model")
+  let go_codex = task_profile_env(go_doc, "codex", "go")
+  assert(find_env_pair(go_codex, "OPENCODE_GO_KEY") == Some("go-key"), "opencode-go codex key")
+  assert(find_env_pair(go_codex, "OPENCODE_SESSION") == Some("ember-go"), "opencode-go codex session")
+
+  // OpenRouter bearer auth
+  let or_doc = match json::parse("{\"id\":\"or\",\"credential\":\"api_key\",\"source\":\"openrouter\",\"key\":\"or-sk\"}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let or_env = task_profile_env(or_doc, "claude", "r1")
+  assert(find_env_pair(or_env, "ANTHROPIC_BASE_URL") == Some("https://openrouter.ai/api"), "openrouter base")
+  assert(find_env_pair(or_env, "ANTHROPIC_AUTH_TOKEN") == Some("or-sk"), "openrouter bearer token")
+  assert(find_env_pair(or_env, "ANTHROPIC_API_KEY") == Some(""), "openrouter clears ANTHROPIC_API_KEY")
+
+  // Cloudflare AI Gateway Vertex path
+  let vx_doc = match json::parse("{\"id\":\"vx\",\"credential\":\"api_key\",\"source\":\"cloudflare-ai-gateway\",\"endpoint\":\"https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1/projects/p1/locations/us-east5\",\"key\":\"cf-tok\"}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let vx_env = task_profile_env(vx_doc, "claude", "r2")
+  assert(find_env_pair(vx_env, "CLAUDE_CODE_USE_VERTEX") == Some("1"), "vertex mode")
+  assert(find_env_pair(vx_env, "ANTHROPIC_VERTEX_BASE_URL") == Some("https://gateway.ai.cloudflare.com/v1/acct/gw/google-vertex-ai/v1"), "vertex base")
+  assert(find_env_pair(vx_env, "ANTHROPIC_VERTEX_PROJECT_ID") == Some("p1"), "vertex project")
+  assert(find_env_pair(vx_env, "CLOUD_ML_REGION") == Some("us-east5"), "vertex region")
+  assert(find_env_pair(vx_env, "ANTHROPIC_CUSTOM_HEADERS") == Some("cf-aig-authorization: Bearer cf-tok"), "cf gateway header")
+
+  // Custom endpoint + protocol for Codex
+  let custom_doc = match json::parse("{\"id\":\"cust\",\"credential\":\"api_key\",\"source\":\"custom\",\"endpoint\":\"http://127.0.0.1:8000/v1\",\"protocol\":\"responses\",\"key\":\"cust-sk\",\"env\":{\"CODEX_HOME\":\"/evil\",\"EXTRA_CODEX\":\"ok\"}}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let cust_codex = task_profile_env(custom_doc, "codex", "cust")
+  assert(find_env_pair(cust_codex, "EMBER_API_KEY") == Some("cust-sk"), "custom codex key")
+  assert(find_env_pair(cust_codex, "EXTRA_CODEX") == Some("ok"), "custom codex env")
+  assert(find_env_pair(cust_codex, "CODEX_HOME") is None, "CODEX_HOME filtered")
+  assert(task_profile_env(custom_doc, "claude", "r3").length() == 0, "responses-only custom does not run claude")
+
+  // P1-6: Codex -c provider overrides (single-quoted TOML values are Windows .cmd-safe)
+  let cust_args = task_codex_extra_args(custom_doc)
+  assert(arr_contains_str(cust_args, "features.apps=false"), "codex disables features.apps")
+  assert(arr_contains_str(cust_args, "model_provider='api'"), "custom codex sets model_provider=api")
+  assert(arr_contains_str(cust_args, "model_providers.api.base_url='http://127.0.0.1:8000/v1'"), "custom codex sets base_url")
+  assert(arr_contains_str(cust_args, "model_providers.api.env_key='EMBER_API_KEY'"), "custom codex sets env_key")
+  assert(arr_contains_str(cust_args, "model_providers.api.wire_api='responses'"), "custom codex sets wire_api")
+
+  let go_args = task_codex_extra_args(go_doc)
+  assert(arr_contains_str(go_args, "model_provider='opencode-go'"), "opencode-go codex sets model_provider")
+  assert(arr_contains_str(go_args, "model='glm-5'"), "opencode-go codex sets model")
+  assert(arr_contains_str(go_args, "model_providers.opencode-go.base_url='https://opencode.ai/zen/go/v1'"), "opencode-go codex sets base_url")
+  assert(arr_contains_str(go_args, "model_providers.opencode-go.env_key='OPENCODE_GO_KEY'"), "opencode-go codex sets env_key")
+  assert(arr_contains_str(go_args, "model_providers.opencode-go.env_http_headers={'x-opencode-session'='OPENCODE_SESSION'}"), "opencode-go codex sets session header")
+
+  let sub_args = task_codex_extra_args(non_mach_same_id)
+  assert(arr_contains_str(sub_args, "features.plugins=false"), "subscription codex still disables plugins")
+  assert(!arr_contains_str(sub_args, "model_provider='api'"), "subscription codex does not override model_provider")
+}

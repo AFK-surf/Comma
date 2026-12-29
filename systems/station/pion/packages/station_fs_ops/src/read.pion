@@ -1,0 +1,301 @@
+// Reading files: `fs.read`, `fs.bytes`, `fs.from`, `fs.tail`, `fs.lines`, `fs.hash` and `fs.gitblob`.
+
+import "base_codec"
+import "crypto_accel"
+import "fs"
+import "ioerr"
+
+let PIECE : Int = 1048576
+
+/// `n` bytes of `f` from `at` (fewer only at its end), or all of it from `at` when `n` is negative, and the
+/// failure that stopped it early, if one did: what was read before it is kept (Rust's `read_to_end`). An `at` no
+/// `Int64` holds (an offset of `u64` beyond it, `I64_MAX` here) is past any end and reads nothing; every other is
+/// sought and read, whatever size the file says (`/proc` files say 0).
+fn read_part(w : World, f : fs::File, at : Int64, n : Int64) -> (Bytes, Option[ioerr::IoError]) {
+  if at == I64_MAX {
+    return (Bytes::new(0), None)
+  }
+  match fs::seek(w, f, at, fs::Whence::Start) {
+    Ok(_) => ()
+    Err(e) => return (Bytes::new(0), Some(e))
+  }
+  let sb = StringBuilder::new()
+  let buf = Bytes::new(if n >= 0L && n < PIECE.to_int64() { n.to_int() } else { PIECE })
+  let mut left = n
+  let mut failed : Option[ioerr::IoError] = None
+  while n < 0L || left > 0L {
+    let want = if n < 0L || left >= buf.length().to_int64() { buf.length() } else { left.to_int() }
+    let got = match fs::read_into(w, f, buf, 0, want) {
+      Ok(k) => k
+      Err(e) => {
+        failed = Some(e)
+        break
+      }
+    }
+    if got <= 0 {
+      break
+    }
+    sb.write_bytes(if got == buf.length() { buf } else { buf.slice(0, got) })
+    left = left - got.to_int64()
+  }
+  (sb.to_string().to_bytes(), failed)
+}
+
+fn read_from(w : World, f : fs::File, at : Int64, n : Int64) -> Result[Bytes, ioerr::IoError] {
+  match read_part(w, f, at, n) {
+    (b, None) => Ok(b)
+    (_, Some(e)) => Err(e)
+  }
+}
+
+/// A file's text: `strict` as a fatal TextDecoder (BOM dropped, null when not UTF-8), else lossy; `zstd` its
+/// frames' bytes. Null when it does not read.
+pub fn op_read(w : World, z : Codec, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let mut bytes = match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(e) => return null_or_why(a, e)
+  }
+  if bool_or(a, "zstd", false) {
+    bytes = (z.unpack)(bytes)?
+  }
+  if bool_or(a, "strict", false) {
+    let from = if has_bom(bytes, 0, bytes.length()) { 3 } else { 0 }
+    if utf8_bad_at(bytes, from, bytes.length()) >= 0 {
+      return Ok(base_codec::Json::Null)
+    }
+    return Ok(jstr(if from == 0 { bytes.to_string() } else { bytes.slice(from, bytes.length()).to_string() }))
+  }
+  Ok(jstr(lossy(bytes)))
+}
+
+/// Bytes of a file as hex from `from`, `length` of them (else to its end), `exact` refusing a short read, `zstd`
+/// what its frames hold. Null when it does not open.
+pub fn op_bytes(w : World, z : Codec, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let f = match fs::open_read(w, path) {
+    Ok(f) => f
+    Err(e) => return null_or_why(a, e)
+  }
+  let from = match offset_of(a, "from") {
+    Ok(v) => v.unwrap_or(0L)
+    Err(e) => {
+      let _ = fs::close(w, f)
+      return Err(e)
+    }
+  }
+  let length = match offset_of(a, "length") {
+    Ok(v) => v
+    Err(e) => {
+      let _ = fs::close(w, f)
+      return Err(e)
+    }
+  }
+  let got = read_from(w, f, from, length.unwrap_or(-1L))
+  let _ = fs::close(w, f)
+  let mut bytes = match got {
+    Ok(b) => b
+    Err(e) => return Err(ioe(e))
+  }
+  match length {
+    Some(n) => if bool_or(a, "exact", false) && bytes.length().to_int64() < n {
+      return Err("a put-away transcript ended early")
+    }
+    None => ()
+  }
+  if bool_or(a, "zstd", false) {
+    bytes = (z.unpack)(bytes)?
+  }
+  Ok(jstr(hex(bytes)))
+}
+
+/// A file from byte `from` to its end, lossy with a byte order mark kept; null when it does not open or read.
+pub fn op_from(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let f = match fs::open_read(w, path) {
+    Ok(f) => f
+    Err(_) => return Ok(base_codec::Json::Null)
+  }
+  let from = u64_of(a, "from").unwrap_or(0L)
+  let got = read_from(w, f, from, -1L)
+  let _ = fs::close(w, f)
+  match got {
+    Ok(b) => Ok(jstr(lossy(b)))
+    Err(_) => Ok(base_codec::Json::Null)
+  }
+}
+
+/// The end of a file, at most `bytes` of it (64 KiB) up to its size when opened, BOM dropped, lossy; null when it
+/// does not open.
+pub fn op_tail(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let f = match fs::open_read(w, path) {
+    Ok(f) => f
+    Err(_) => return Ok(base_codec::Json::Null)
+  }
+  let most = u64_of(a, "bytes").unwrap_or(65536L)
+  let size = match fs::file_metadata(w, f) {
+    Ok(m) => m.size
+    Err(_) => most
+  }
+  let from = if size > most { size - most } else { 0L }
+  // (what was read before a failed read is kept, as `read_to_end` keeps it)
+  let (bytes, _) = read_part(w, f, from, size - from)
+  let _ = fs::close(w, f)
+  let start = if has_bom(bytes, 0, bytes.length()) { 3 } else { 0 }
+  Ok(jstr(lossy_range(bytes, start, bytes.length())))
+}
+
+struct Lines {
+  out : Array[base_codec::Json]
+  limit : Int64
+  max : Int64
+  mut pending : StringBuilder
+  mut pending_len : Int64
+  mut over : Bool
+}
+
+/// One line taken (its end, a "\r" before it and a leading BOM dropped); false once no more are wanted or a line is
+/// not UTF-8 (it is not taken).
+fn Lines::take(self : Lines, line : Bytes) -> Bool {
+  if self.over {
+    self.over = false
+    self.out.push(jstr(""))
+    return self.out.length().to_int64() < self.limit
+  }
+  let mut end = line.length()
+  if end > 0 && line[end - 1].to_int() == 10 {
+    end = end - 1
+  }
+  if end > 0 && line[end - 1].to_int() == 13 {
+    end = end - 1
+  }
+  let start = if has_bom(line, 0, end) { 3 } else { 0 }
+  if utf8_bad_at(line, start, end) >= 0 {
+    return false
+  }
+  self.out.push(jstr(line.slice(start, end).to_string()))
+  self.out.length().to_int64() < self.limit
+}
+
+fn Lines::keep(self : Lines, chunk : Bytes, from : Int, to : Int) -> Unit {
+  if self.over {
+    return
+  }
+  let n = (to - from).to_int64()
+  if self.pending_len + n > self.max {
+    self.over = true
+    self.pending = StringBuilder::new()
+    self.pending_len = 0L
+  } else {
+    self.pending.write_bytes(chunk.slice(from, to))
+    self.pending_len = self.pending_len + n
+  }
+}
+
+fn Lines::line(self : Lines) -> Bytes {
+  let b = self.pending.to_string().to_bytes()
+  self.pending = StringBuilder::new()
+  self.pending_len = 0L
+  b
+}
+
+/// A file's lines as Rust's `BufRead::lines().map_while(Result::ok)` reads them: at most `limit`, a line longer
+/// than `max` bytes (its "\n" counted) read as "", ending at the first not UTF-8 or a failed read; [] when it does
+/// not open.
+pub fn op_lines(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let f = match fs::open_read(w, path) {
+    Ok(f) => f
+    Err(_) => return Ok(base_codec::Json::Arr([]))
+  }
+  let ls = Lines::{
+    out: [],
+    limit: u64_of(a, "limit").unwrap_or(9223372036854775807L),
+    max: u64_of(a, "max").unwrap_or(9223372036854775807L),
+    pending: StringBuilder::new(),
+    pending_len: 0L,
+    over: false,
+  }
+  let chunk = Bytes::new(65536)
+  let mut stopped = false
+  while !stopped {
+    let n = match fs::read_into(w, f, chunk, 0, chunk.length()) {
+      Ok(n) => n
+      Err(_) => {
+        stopped = true
+        break
+      }
+    }
+    if n <= 0 {
+      break
+    }
+    let mut start = 0
+    let mut i = 0
+    while i < n {
+      if chunk[i].to_int() == 10 {
+        ls.keep(chunk, start, i + 1)
+        let line = ls.line()
+        start = i + 1
+        if !ls.take(line) {
+          stopped = true
+          break
+        }
+      }
+      i = i + 1
+    }
+    if !stopped && start < n {
+      ls.keep(chunk, start, n)
+    }
+  }
+  let _ = fs::close(w, f)
+  if !stopped && (ls.pending_len > 0L || ls.over) {
+    let _ = ls.take(ls.line())
+  }
+  Ok(base_codec::Json::Arr(ls.out))
+}
+
+/// A file's SHA-256 (hex), read a MiB at a time; null when it does not open.
+pub fn op_hash(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let f = match fs::open_read(w, path) {
+    Ok(f) => f
+    Err(_) => return Ok(base_codec::Json::Null)
+  }
+  let h = crypto_accel::Sha256Accel::new()
+  let buf = Bytes::new(PIECE)
+  while true {
+    let n = match fs::read_into(w, f, buf, 0, PIECE) {
+      Ok(n) => n
+      Err(e) => {
+        let _ = fs::close(w, f)
+        return Err(ioe(e))
+      }
+    }
+    if n <= 0 {
+      break
+    }
+    h.update_slice(buf, 0, n)
+  }
+  let _ = fs::close(w, f)
+  Ok(jstr(hex(h.finalize())))
+}
+
+/// A file's Git blob id, `size` what it is to be; null when it does not open.
+pub fn op_gitblob(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let f = match fs::open_read(w, path) {
+    Ok(f) => f
+    Err(_) => return Ok(base_codec::Json::Null)
+  }
+  let size = match u64_of(a, "size") {
+    Some(n) => n
+    None => {
+      let _ = fs::close(w, f)
+      return Err("size is required")
+    }
+  }
+  let got = git_blob_of(w, f, size, path)
+  let _ = fs::close(w, f)
+  Ok(jstr(got?))
+}

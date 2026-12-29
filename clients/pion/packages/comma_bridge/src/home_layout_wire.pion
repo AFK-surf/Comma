@@ -1,0 +1,426 @@
+// Home's Spaces and widgets between comma_core (the server's rows, one write at a time) and the model (its own layout,
+// home_spaces.pion): the rows as the model's layout, and what a change to it writes as requests.
+//
+// - Followed while a workspace is signed in to, on every page: a Task's chat may make a widget too.
+// - A widget's page keeps what is done in it under the widget's id, the same page in the chat with it, so the two are
+//   one (`Bridge::ui_state_key`).
+//   What is done there goes to the server too, and what another device did there comes back (comma_core/home_layout).
+// - What only this client says of a widget goes in its `state_json` beside what is there: `kept` (the reader placed it)
+//   and `removed_at` (a move changes `updated_at`, so that does not say it).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+struct HomeLink {
+  mut open : Bool
+  // The core's version last told (-1 none).
+  mut seen : Int
+  // What this device makes ids from.
+  mut seed : String
+  // The page (`ui_ref`) of each widget that has one -> the widget.
+  mut pages : Map[String, String]
+  // What the server keeps with each widget there is (`state_json`), and with the last it let go of, the latest last:
+  // one put back is written with all of it.
+  mut states : Map[String, String]
+  mut gone : Array[(String, String)]
+  // The version of each widget's page last read, and when that was new (0: nobody can say).
+  mut dated : Map[String, (Int64, Int64)]
+}
+
+fn HomeLink::new() -> HomeLink {
+  HomeLink::{ open: false, seen: -1, seed: "", pages: Map::new(), states: Map::new(), gone: [], dated: Map::new() }
+}
+
+fn HomeLink::forget(self : HomeLink) -> Unit {
+  self.seen = -1
+  self.pages = Map::new()
+  self.states = Map::new()
+  self.gone = []
+  self.dated = Map::new()
+}
+
+// When each page was last new. The store has a time for the row only, which moving a widget sets too: so it is the row's
+// first, or the one that came with a new version of the page, seen here. Else nobody can say.
+fn HomeLink::take_dates(self : HomeLink, rows : comma_protocol::HomeLayoutRows) -> Unit {
+  let now : Map[String, (Int64, Int64)] = Map::new()
+  for r in rows.widgets {
+    let at = if r.view_rev <= 1L {
+      r.created_at
+    } else {
+      match self.dated.get(r.id) { Some((rev, at)) => if rev == r.view_rev { at } else { r.updated_at }; None => 0L }
+    }
+    now.set(r.id, (r.view_rev, at))
+  }
+  self.dated = now
+}
+
+fn HomeLink::take_states(self : HomeLink, rows : comma_protocol::HomeLayoutRows) -> Unit {
+  let now : Map[String, String] = Map::new()
+  for r in rows.widgets {
+    now.set(r.id, r.state)
+  }
+  let gone : Array[(String, String)] = []
+  for g in self.gone {
+    if !now.contains(g.0) {
+      gone.push(g)
+    }
+  }
+  for id in self.states.keys() {
+    if !now.contains(id) {
+      gone.push((id, self.states.get(id).unwrap_or("")))
+    }
+  }
+  while gone.length() > comma_app_state::undo_kept {
+    let _ = gone.remove(0)
+  }
+  self.states = now
+  self.gone = gone
+}
+
+fn HomeLink::state_of(self : HomeLink, id : String) -> String {
+  for g in self.gone {
+    if g.0 == id {
+      return g.1
+    }
+  }
+  self.states.get(id).unwrap_or("")
+}
+
+// (the server's word for a first Space with no name of its own)
+let UNNAMED_SPACE : String = "Home"
+
+fn Bridge::home_layout_from_model(self : Bridge) -> Unit {
+  let on = self.workspace_seen != ""
+  if on != self.home_link.open {
+    self.home_link.open = on
+    (self.ports.dispatch)(comma_core::CoreCmd::HomeLayout(if on { comma_core::HomeLayoutCmd::Open } else { comma_core::HomeLayoutCmd::Close }))
+  }
+}
+
+fn Bridge::home_layout_from_core(self : Bridge) -> Unit {
+  let link = self.home_link
+  let ver = self.ports.core.version_home_layout()
+  if ver == link.seen {
+    return
+  }
+  link.seen = ver
+  let v = self.ports.core.home_layout()
+  let layout = match v.rows {
+    Some(rows) => {
+      link.take_dates(rows)
+      rows_layout(v.workspace, rows, dated=link.dated)
+    }
+    None => {
+      link.pages = Map::new()
+      self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesNone))
+      return
+    }
+  }
+  match v.rows {
+    Some(rows) => link.take_states(rows)
+    None => ()
+  }
+  if link.seed == "" {
+    link.seed = self.ports.core.uuid_v4()
+  }
+  self.ui_scope()
+  let pages : Map[String, String] = Map::new()
+  let mut same = true
+  let mut n = 0
+  for w in layout.widgets {
+    match w.page {
+      Some(p) if w.removed_ms == 0L => {
+        self.keep_ui_key(w.id)
+        if p.content_id != "" {
+          pages.set(p.content_id, w.id)
+          n += 1
+          same = same && link.pages.get(p.content_id) == Some(w.id)
+        }
+      }
+      _ => ()
+    }
+  }
+  if !same || n != link.pages.length() {
+    // (the chat's cards take up the state of the widgets they are)
+    link.pages = pages
+    self.home_projection = None
+  }
+  self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, v.settled, v.failures, link.seed)))
+  self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRefreshing(v.refreshing, v.refresh_failures)))
+  self.ui_saved_from_core()
+}
+
+fn Bridge::home_layout_effect(self : Bridge, fx : comma_app_state::SpacesFx) -> Unit {
+  match fx {
+    comma_app_state::SpacesFx::SpacesWrite(writes) => {
+      let out : Array[comma_protocol::HomeRequest] = []
+      for w in writes {
+        out.push(home_request(w, fn(id : String) { self.home_link.state_of(id) }))
+      }
+      (self.ports.dispatch)(comma_core::CoreCmd::HomeLayout(comma_core::HomeLayoutCmd::Write(out.to_imm())))
+    }
+    comma_app_state::SpacesFx::SpacesRefreshWidget(id) =>
+      (self.ports.dispatch)(comma_core::CoreCmd::HomeLayout(comma_core::HomeLayoutCmd::Refresh(id)))
+  }
+}
+
+// ---- The rows as the model's layout
+
+fn state_ms(state : json::Json, key : String, otherwise : Int64) -> Int64 {
+  match state.get(key) {
+    Some(json::Json::Int(i)) if i > 0L => i
+    _ => otherwise
+  }
+}
+
+fn part_str(part : json::Json, key : String) -> String {
+  match part.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn state_part_widget(r : comma_protocol::HomeWidgetRow, state : json::Json) -> Option[comma_app_state::UiWidget] {
+  match state.get("part") {
+    Some(part) if part is json::Json::Object(_) && part_str(part, "kind") == "dynamic-ui" => {
+      let ui_ref = if r.ui_ref != "" { r.ui_ref } else {
+        let pr = part_str(part, "uiRef")
+        if pr != "" { pr } else {
+          let cid = part_str(part, "contentId")
+          if cid != "" { cid } else { r.id }
+        }
+      }
+      let title = if r.title != "" { r.title } else { part_str(part, "title") }
+      let summary = part_str(part, "summary")
+      let message_id = if r.message_id != "" { r.message_id } else { part_str(part, "messageId") }
+      let origin_task_id = if r.conversation_id != "" { r.conversation_id } else { part_str(part, "conversationId") }
+      let payload_json = match part.get("payload") {
+        Some(p) if p is json::Json::Object(_) => comma_protocol::encode(p)
+        _ => ""
+      }
+      Some(comma_app_state::UiWidget::{
+        id: "ui:" + r.id,
+        message_id,
+        thread: "home",
+        title,
+        summary,
+        content_id: ui_ref,
+        state_key: r.id,
+        payload_json,
+        origin_task_id,
+      })
+    }
+    _ => None
+  }
+}
+
+fn row_widget(r : comma_protocol::HomeWidgetRow) -> Option[comma_app_state::HomeWidget] {
+  let state = comma_protocol::kept_json(r.state)
+  let fallback_page = if r.ui == "" && r.phase != "working" { state_part_widget(r, state) } else { None }
+  let kind = match r.kind {
+    // (one of Home's own this client does not have is another client's to show)
+    "builtin" => if comma_app_state::home_builtins.contains(r.builtin) { comma_app_state::HomeWidgetKind::HomeBuiltin(r.builtin) } else { return None }
+    "loop_ui" | "schedule_ui" if r.conversation_id != "" || r.loop_id != "" => comma_app_state::HomeWidgetKind::HomeLoop(if r.conversation_id != "" { r.conversation_id } else { r.loop_id }, r.kind == "schedule_ui")
+    // (`phase: "working"` holds a placeholder before `ui_payload` lands; `state.part` holds a Web fallback)
+    _ => if r.ui == "" && r.phase != "working" && fallback_page is None { return None } else { comma_app_state::HomeWidgetKind::HomePage }
+  }
+  let page = if r.ui != "" {
+    Some(comma_app_state::UiWidget::{
+      id: "ui:" + r.id,
+      message_id: r.message_id,
+      thread: "home",
+      title: r.title,
+      summary: "",
+      content_id: if r.ui_ref == "" { r.id } else { r.ui_ref },
+      state_key: r.id,
+      payload_json: r.ui,
+      origin_task_id: r.conversation_id,
+    })
+  } else {
+    fallback_page
+  }
+  let size = if r.size == "regular" { comma_app_state::WidgetSize::Regular } else { comma_app_state::WidgetSize::Large }
+  let has_loop = r.kind == "loop_ui" || r.kind == "schedule_ui" || r.loop_id != "" || r.schedule_id != ""
+  let loop_task = if r.source_loop_task_id != "" {
+    r.source_loop_task_id
+  } else if has_loop && r.conversation_id != "" {
+    r.conversation_id
+  } else if (r.kind == "loop_ui" || r.kind == "schedule_ui") && r.loop_id != "" {
+    r.loop_id
+  } else {
+    ""
+  }
+  Some(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(r.id, r.space_id, kind, size, title=r.title),
+    beside: r.col == 1,
+    page,
+    phase: if r.phase == "" { "pinned" } else { r.phase },
+    placement_owner: r.placement_owner,
+    kept: state.get("kept") is Some(json::Json::Bool(true)),
+    source: r.message_id,
+    loop_task,
+    loop_id: r.loop_id,
+    scheduled: r.kind == "schedule_ui" || r.schedule_id != "",
+    removed_ms: if r.phase == "archived" { state_ms(state, "removed_at", r.updated_at) } else { 0L },
+  })
+}
+
+fn rows_layout(ws : String, rows : comma_protocol::HomeLayoutRows, dated~ : Map[String, (Int64, Int64)] = Map::new()) -> comma_app_state::HomeLayout {
+  let spaces : Array[comma_app_state::HomeSpace] = []
+  for s in rows.spaces {
+    spaces.push(comma_app_state::HomeSpace::{
+      id: s.id,
+      name: if s.is_default && s.name == UNNAMED_SPACE { "" } else { s.name },
+      icon: s.icon,
+      theme: if s.theme == "" { comma_app_state::SpaceTheme::unset() } else { comma_app_state::decode_space_theme(comma_protocol::kept_json(s.theme)) },
+      is_default: s.is_default,
+    })
+  }
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  for r in rows.widgets {
+    match row_widget(r) {
+      Some(w) => widgets.push(comma_app_state::HomeWidget::{ ..w, page_ms: match dated.get(w.id) { Some((_, at)) if w.page is Some(_) => at; _ => 0L } })
+      None => ()
+    }
+  }
+  comma_app_state::HomeLayout::{ key: ws, dismissed: rows.dismissed, dismissed_loops: rows.dismissed_loops, spaces, widgets }
+}
+
+// ---- What a change writes
+
+fn space_fields(s : comma_app_state::HomeSpace) -> Array[(String, json::Json)] {
+  let out = [
+    ("name", json::Json::Str(if s.name == "" { UNNAMED_SPACE } else { s.name })),
+    ("theme", comma_app_state::encode_space_theme(s.theme)),
+  ]
+  // (the store takes no empty one)
+  if s.icon != "" {
+    out.push(("icon", json::Json::Str(s.icon)))
+  }
+  out
+}
+
+fn size_name(s : comma_app_state::WidgetSize) -> String {
+  if s == comma_app_state::WidgetSize::Regular { "regular" } else { "large" }
+}
+
+// (what the widget's state says already stays)
+fn widget_state(w : comma_app_state::HomeWidget, was : String) -> json::Json {
+  let ours = ["kept", "removed_at"]
+  let out = [("kept", json::Json::Bool(w.kept)), ("removed_at", json::Json::Int(w.removed_ms))]
+  match comma_protocol::kept_json(was) {
+    json::Json::Object(o) => {
+      for key in o.keys() {
+        if !ours.contains(key) {
+          out.push((key, o.get(key).unwrap_or(json::Json::Null)))
+        }
+      }
+    }
+    _ => ()
+  }
+  comma_protocol::jobj(out)
+}
+
+fn widget_fields(w : comma_app_state::HomeWidget, state : String) -> Array[(String, json::Json)] {
+  let phase = if w.removed_ms != 0L { "archived" } else if w.making() { "working" } else { "pinned" }
+  let out = [("phase", json::Json::Str(phase)), ("state_json", widget_state(w, state))]
+  if w.title != "" {
+    out.push(("title", json::Json::Str(w.title)))
+  }
+  out
+}
+
+fn json_body(fields : Array[(String, json::Json)]) -> String {
+  comma_protocol::encode(comma_protocol::jobj(fields))
+}
+
+fn made_widget(w : comma_app_state::HomeWidget, at : Int, state : String) -> String {
+  let out = widget_fields(w, state)
+  let text = fn(key : String, v : String) -> Unit {
+    if v != "" {
+      out.push((key, json::Json::Str(v)))
+    }
+  }
+  text("id", w.id)
+  text("space_id", w.space)
+  text("size", size_name(w.size))
+  out.push(("sort_order", json::Json::Int(at.to_int64())))
+  out.push(("col", json::Json::Int(if w.beside { 1L } else { 0L })))
+  text("source_message_id", w.source)
+  match w.kind {
+    comma_app_state::HomeWidgetKind::HomeBuiltin(name) => {
+      text("kind", "builtin")
+      text("builtin_type", name)
+    }
+    comma_app_state::HomeWidgetKind::HomeLoop(task, scheduled) => {
+      text("kind", if scheduled || w.scheduled { "schedule_ui" } else { "loop_ui" })
+      text("source_conversation_id", if w.loop_task != "" { w.loop_task } else { task })
+      text("loop_id", w.loop_id)
+    }
+    comma_app_state::HomeWidgetKind::HomePage => {
+      text("kind", "custom_ui")
+      let source_conv = if w.loop_task != "" {
+        w.loop_task
+      } else {
+        match w.page {
+          Some(p) if p.origin_task_id != "home" => p.origin_task_id
+          _ => ""
+        }
+      }
+      text("source_conversation_id", source_conv)
+      text("loop_id", w.loop_id)
+    }
+  }
+  match w.page {
+    Some(p) => {
+      text("ui_ref", p.content_id)
+      out.push(("ui_payload", comma_protocol::kept_json(p.payload_json)))
+    }
+    None => ()
+  }
+  json_body(out)
+}
+
+fn home_request(w : comma_app_state::HomeWrite, state_of : (String) -> String) -> comma_protocol::HomeRequest {
+  let ask = fn(verb : String, tail : String, body : String) { comma_protocol::HomeRequest::{ verb, tail, body } }
+  match w {
+    comma_app_state::HomeWrite::PutSpace(s, at, made) => {
+      let fields = space_fields(s)
+      if made {
+        fields.push(("id", json::Json::Str(s.id)))
+        fields.push(("sort_order", json::Json::Int(at.to_int64())))
+        ask("POST", "spaces", json_body(fields))
+      } else {
+        ask("PATCH", "spaces/" + s.id, json_body(fields))
+      }
+    }
+    comma_app_state::HomeWrite::DropSpace(id) => ask("DELETE", "spaces/" + id, "")
+    comma_app_state::HomeWrite::OrderSpaces(ids) => {
+      let list : Array[json::Json] = []
+      for id in ids {
+        list.push(json::Json::Str(id))
+      }
+      ask("POST", "spaces/reorder", json_body([("space_ids", json::Json::Array(list))]))
+    }
+    comma_app_state::HomeWrite::PutWidget(x, at, made) => {
+      let state = state_of(x.id)
+      if made { ask("POST", "widgets", made_widget(x, at, state)) } else { ask("PATCH", "widgets/" + x.id, json_body(widget_fields(x, state))) }
+    }
+    comma_app_state::HomeWrite::DropWidget(id) => ask("DELETE", "widgets/" + id, "")
+    comma_app_state::HomeWrite::PlaceWidgets(xs) => {
+      let items : Array[json::Json] = []
+      for x in xs {
+        items.push(comma_protocol::jobj([
+          ("id", json::Json::Str(x.0.id)),
+          ("space_id", json::Json::Str(x.0.space)),
+          ("sort_order", json::Json::Int(x.1.to_int64())),
+          ("col", json::Json::Int(if x.0.beside { 1L } else { 0L })),
+          ("size", json::Json::Str(size_name(x.0.size))),
+        ]))
+      }
+      ask("POST", "widgets/reorder", json_body([("items", json::Json::Array(items))]))
+    }
+  }
+}

@@ -171,7 +171,7 @@ impl Os for System {
     }
 
     fn program(&self) -> String {
-        crate::node(&self.options.app).display().to_string()
+        self.engines.program(&self.options.app).display().to_string()
     }
 }
 

@@ -1,0 +1,662 @@
+// A transcript read a part at a time (`text.open`, `text.next`, `text.close`; station/src/usage/counter.ts
+// `readFrom`, search/sources.ts `mentions`): the file as long as it was when opened, or its `.zst` (every frame, the
+// seek table passed over) when the file is not there. Each part is decoded as Buffer.toString("utf8") does: `lines`
+// whole lines of at most about 8 MiB (a last line without its end left out), else every byte in pieces cut where a
+// character ends. Readers live in one table any thread may use, each used under its lock.
+
+import "base_codec"
+import "fs"
+
+/// How much of a file a part holds at most, past a line's end (counter.ts CHUNK).
+pub let TEXT_PART : Int = 8388608
+
+let ZSTD_PIECE : Int = 262144
+
+/// Early-stop target when `lines == false` on `.zst` streams: yields decoded chunks without doubling into 8-16 MiB buffers.
+let ZSTD_RAW_YIELD : Int = 524288
+
+/// The most a reader holds (a line longer is refused): its buffer's length stays an `Int`.
+let TEXT_MOST : Int = 1610612736
+
+struct TextReader {
+  file : fs::File
+  /// Bytes still to read of a plain file (its size when opened); -1 for a `.zst`.
+  mut left : Int64
+  /// The zstd stream a `.zst` is taken apart by, -1 for a plain file.
+  zid : Int64
+  /// Read and not given yet: `buf[start..end]`.
+  mut buf : Bytes
+  mut start : Int
+  mut end : Int
+  lines : Bool
+  mut done : Bool
+  /// The stream has more of what it was last given (taken a part of `TEXT_PART` at a time).
+  mut more : Bool
+  /// A part would have held more than `most` (its buffer let go then).
+  mut too_long : Bool
+  /// A read, decompression, or premature plain-file truncation failed (`text_next` still ends cleanly with `Ok(None)`).
+  mut failed : Bool
+  /// Whether any decoded part replaced ill-formed UTF-8 bytes with U+FFFD.
+  mut had_invalid_utf8 : Bool
+  /// The most it holds (`TEXT_MOST`).
+  most : Int
+  /// Remaining `.zst` bytes hinted by initial `file_metadata` (0 when unknown or exhausted).
+  mut zst_hint : Int64
+  /// Adaptive read buffer size when probing past `zst_hint` (EOF or growing file).
+  mut zst_probe : Int
+  /// Its file closed (by `text.close` or a stop).
+  mut closed : Bool
+  /// How much the part under way wants held (0: none under way), and how far it was looked through for a line's end.
+  mut want : Int
+  mut scanned : Int
+}
+
+/// What a reader says of the part under way: the part (none at the end), or that its zstd stream must be given the
+/// next piece of the file (`true`: nothing, it has more of the last one) before it can go on.
+enum TextStep {
+  Part(Option[String])
+  Push(Bool)
+}
+
+/// A reader in the table: its own lock (`io`), held while it reads, so the table's never waits on a disk or the
+/// shell; `users` reading it now and `removed` once let go (by `text.close` or a stop), both kept under the table's
+/// lock. Whoever leaves it last once removed (the one letting it go, or the last reader) closes it, once.
+/// `clean_eof_kind` mirrors whether the last `text_next` ended cleanly at EOF without locking `io` under `TEXTS`:
+/// 0 = not clean EOF / unknown, 1 = clean plain EOF, 2 = clean `.zst` EOF.
+/// `had_invalid_utf8` mirrors whether any decoded part replaced ill-formed UTF-8 bytes with U+FFFD (0/1).
+struct TextSlot {
+  io : Mutex[TextReader]
+  mut users : Int
+  mut removed : Bool
+  clean_eof_kind : AtomicInt
+  had_invalid_utf8 : AtomicInt
+}
+
+let TEXTS : Mutex[Map[Int64, TextSlot]] = Mutex::new(Map::new())
+
+/// The most a reader opened now holds (`TEXT_MOST`; lowered only by tests).
+let TEXT_MOST_NOW : AtomicInt = AtomicInt::new(1610612736)
+
+let NEXT_TEXT : AtomicInt = AtomicInt::new(1)
+
+fn TextReader::held(self : TextReader) -> Int {
+  self.end - self.start
+}
+
+/// Room for `need` more bytes after `end`; false (the reader done, too long) where it would pass `TEXT_MOST`.
+fn TextReader::room(self : TextReader, need : Int) -> Bool {
+  let held = self.held()
+  if need < 0 || held.to_int64() + need.to_int64() > self.most.to_int64() {
+    self.too_long = true
+    self.done = true
+    self.buf = Bytes::new(0)
+    self.start = 0
+    self.end = 0
+    return false
+  }
+  if self.end.to_int64() + need.to_int64() <= self.buf.length().to_int64() {
+    return true
+  }
+  if held + need <= self.buf.length() && self.start > 0 {
+    self.buf.blit_to(self.buf, self.start, 0, held)
+  } else {
+    let mut cap64 = if self.buf.length() < 65536 { 65536L } else { self.buf.length().to_int64() }
+    while cap64 < (held + need).to_int64() {
+      cap64 = cap64 * 2L
+    }
+    let cap = if cap64 > self.most.to_int64() { self.most } else { cap64.to_int() }
+    let grown = Bytes::new(cap)
+    if held > 0 {
+      self.buf.blit_to(grown, self.start, 0, held)
+    }
+    self.buf = grown
+  }
+  self.start = 0
+  self.end = held
+  true
+}
+
+/// Reads until `want` is held or the file is done; false where the zstd stream must be given more first.
+fn TextReader::fill(self : TextReader, w : World, want : Int) -> Bool {
+  while !self.done && self.held() < want {
+    if self.zid >= 0L {
+      if !self.lines && self.held() >= ZSTD_RAW_YIELD {
+        break
+      }
+      return false
+    }
+    let more = if want - self.held() > 65536 { want - self.held() } else { 65536 }
+    if self.left <= 0L {
+      self.done = true
+      break
+    }
+    let n = if self.left < more.to_int64() { self.left.to_int() } else { more }
+    if self.held() == 0 && self.buf.length() == 0 && n > 0 {
+      if n.to_int64() > self.most.to_int64() {
+        self.too_long = true
+        self.done = true
+        self.buf = Bytes::new(0)
+        self.start = 0
+        self.end = 0
+        break
+      }
+      self.buf = Bytes::new(n)
+      self.start = 0
+      self.end = 0
+    } else if !self.room(n) {
+      break
+    }
+    match fs::read_into(w, self.file, self.buf, self.end, n) {
+      Ok(got) => if got <= 0 {
+        // `self.left > 0L` was checked above, so zero/negative read is premature truncation.
+        self.failed = true
+        self.done = true
+      } else {
+        self.end = self.end + got
+        self.left = self.left - got.to_int64()
+      }
+      Err(_) => self.fail()
+    }
+  }
+  true
+}
+
+fn TextReader::fail(self : TextReader) -> Unit {
+  self.failed = true
+  self.done = true
+}
+
+/// The next piece of a `.zst`, empty where the file is done or could not be read.
+fn TextReader::read_piece(self : TextReader, w : World) -> ImmBytes {
+  let want_in = if self.zst_hint > 0L {
+    if self.zst_hint < ZSTD_PIECE.to_int64() { self.zst_hint.to_int() } else { ZSTD_PIECE }
+  } else {
+    self.zst_probe
+  }
+  let piece = Bytes::new(want_in)
+  match fs::read_into(w, self.file, piece, 0, want_in) {
+    Ok(got) => {
+      if got <= 0 {
+        self.done = true
+        return ImmBytes::new()
+      }
+      if self.zst_hint > 0L {
+        let rem = self.zst_hint - got.to_int64()
+        self.zst_hint = if rem > 0L { rem } else { 0L }
+      } else {
+        let grown = self.zst_probe * 2
+        self.zst_probe = if grown > ZSTD_PIECE { ZSTD_PIECE } else { grown }
+      }
+      if got == want_in { piece.take_imm() } else { piece.slice(0, got).take_imm() }
+    }
+    Err(_) => {
+      self.fail()
+      ImmBytes::new()
+    }
+  }
+}
+
+/// What the zstd stream gave for the last piece; `more`: it has more of it.
+fn TextReader::pushed(self : TextReader, out : ImmBytes, more : Bool) -> Unit {
+  self.more = more
+  if out.length() > 0 {
+    if self.held() == 0 && out.length() >= self.buf.length() {
+      if out.length().to_int64() > self.most.to_int64() {
+        self.too_long = true
+        self.done = true
+        self.buf = Bytes::new(0)
+        self.start = 0
+        self.end = 0
+        return
+      }
+      let exact = Bytes::new(out.length())
+      out.blit_to(exact, 0, 0, out.length())
+      self.buf = exact
+      self.start = 0
+      self.end = out.length()
+    } else if self.room(out.length()) {
+      out.blit_to(self.buf, 0, self.end, out.length())
+      self.end = self.end + out.length()
+    }
+  }
+}
+
+fn TextReader::find_nl(self : TextReader, from : Int, to : Int) -> Int {
+  let mut i = from
+  while i < to {
+    if self.buf[i].to_int() == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn TextReader::take(self : TextReader, n : Int) -> String {
+  let (s, bad) = lossy_range_checked(self.buf, self.start, self.start + n)
+  if bad {
+    self.had_invalid_utf8 = true
+  }
+  self.start = self.start + n
+  if self.start == self.end {
+    self.start = 0
+    self.end = 0
+  }
+  s
+}
+
+/// The part under way brought on as far as it goes without its zstd stream (`TextStep`), begun where none is.
+fn TextReader::step(self : TextReader, w : World) -> TextStep {
+  if self.want == 0 {
+    self.want = TEXT_PART
+    self.scanned = 0
+  }
+  if !self.fill(w, self.want) {
+    return TextStep::Push(self.more)
+  }
+  if self.lines {
+    let mut cut = -1
+    if self.scanned == 0 {
+      // (a part ends at the last line end in its window, else at the first after it, as counter.ts `partsOf`)
+      let window = if self.held() < TEXT_PART { self.held() } else { TEXT_PART }
+      let mut i = self.start + window - 1
+      while i >= self.start {
+        if self.buf[i].to_int() == 10 {
+          cut = i - self.start
+          break
+        }
+        i = i - 1
+      }
+      self.scanned = window
+    }
+    // (bytes before `scanned` hold no line end, so a line longer than a part is looked through once)
+    while cut < 0 {
+      let at = self.find_nl(self.start + self.scanned, self.end)
+      if at >= 0 {
+        cut = at - self.start
+        break
+      }
+      self.scanned = self.held()
+      if self.done {
+        self.want = 0
+        return TextStep::Part(None)
+      }
+      self.want = self.held() + TEXT_PART
+      if !self.fill(w, self.want) {
+        return TextStep::Push(self.more)
+      }
+    }
+    self.want = 0
+    return TextStep::Part(Some(self.take(cut + 1)))
+  }
+  self.want = 0
+  let held = self.held()
+  if held == 0 {
+    return TextStep::Part(None)
+  }
+  // (a piece ends where a character does, but at the end)
+  let mut end = if held < TEXT_PART { held } else { TEXT_PART }
+  if end < held || !self.done {
+    let b = self.buf
+    let s = self.start
+    let mut back = 0
+    while back < 3 && end > back && (b[s + end - 1 - back].to_int() & 0xC0) == 0x80 {
+      back = back + 1
+    }
+    if end > back && (b[s + end - 1 - back].to_int() & 0xFF) >= 0xC0 {
+      let lead = b[s + end - 1 - back].to_int() & 0xFF
+      let len = if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else { 2 }
+      if back + 1 < len {
+        end = end - (back + 1)
+      }
+    }
+  }
+  if end == 0 {
+    end = held
+  }
+  TextStep::Part(Some(self.take(end)))
+}
+
+/// The next part (none at the end), or why there is none: a line longer than the reader may hold. `clean_eof_kind` and
+/// `had_invalid_utf8` are set as `TextSlot` says. The reader's lock is held for the whole part, and nothing of the reader
+/// is given to `z`.
+fn next_part(
+  w : World,
+  z : Codec,
+  io : Mutex[TextReader],
+  clean_eof_kind : AtomicInt,
+  had_invalid_utf8 : AtomicInt,
+) -> Result[Option[String], String] {
+  io.with_lock(fn(r : TextReader) -> Result[Option[String], String] {
+    if r.closed {
+      clean_eof_kind.store(0)
+      return Err(STOPPED)
+    }
+    let mut part : Option[String] = None
+    while true {
+      let more = match r.step(w) {
+        TextStep::Part(p) => {
+          part = p
+          break
+        }
+        TextStep::Push(more) => more
+      }
+      // (what a piece holds is taken a part at a time, never more than `TEXT_PART` at once)
+      let piece = if more { ImmBytes::new() } else { r.read_piece(w) }
+      if !more && piece.is_empty() {
+        continue
+      }
+      match (z.push)(r.zid, piece) {
+        Ok((out, more)) => r.pushed(out, more)
+        Err(_) => r.fail()
+      }
+    }
+    let kind = if r.done && !r.failed && !r.too_long && !r.closed && r.held() == 0 && (r.zid >= 0L || r.left == 0L) {
+      if r.zid >= 0L { 2 } else { 1 }
+    } else {
+      0
+    }
+    clean_eof_kind.store(kind)
+    if r.had_invalid_utf8 {
+      had_invalid_utf8.store(1)
+    }
+    if r.too_long {
+      return Err("a line of more than " + r.most.to_string() + " bytes")
+    }
+    Ok(part)
+  })
+}
+
+fn new_reader(move f : fs::File, left : Int64, zid : Int64, lines : Bool) -> TextReader {
+  TextReader::{
+    file: move f,
+    left,
+    zid,
+    buf: Bytes::new(0),
+    start: 0,
+    end: 0,
+    lines,
+    done: false,
+    more: false,
+    too_long: false,
+    failed: false,
+    had_invalid_utf8: false,
+    most: TEXT_MOST_NOW.load(),
+    zst_hint: 0L,
+    zst_probe: 4096,
+    closed: false,
+    want: 0,
+    scanned: 0,
+  }
+}
+
+/// Metadata fingerprint matching `text_open` path resolution (plain file or `.zst` fallback).
+pub struct TextFileStamp {
+  pub is_zst : Bool
+  pub size : Int64
+  pub ino : Int64
+  pub mtime_ms : Int64
+  pub mtime_nsec : Int
+  pub ctime_ms : Int64
+  pub ctime_nsec : Int
+}
+
+pub fn TextFileStamp::eq(self : TextFileStamp, other : TextFileStamp) -> Bool {
+  self.is_zst == other.is_zst &&
+  self.size == other.size &&
+  self.ino == other.ino &&
+  self.mtime_ms == other.mtime_ms &&
+  self.mtime_nsec == other.mtime_nsec &&
+  self.ctime_ms == other.ctime_ms &&
+  self.ctime_nsec == other.ctime_nsec
+}
+
+fn stamp_from_meta(m : fs::Metadata, is_zst : Bool) -> TextFileStamp {
+  TextFileStamp::{
+    is_zst,
+    size: m.size,
+    ino: m.ino,
+    mtime_ms: m.mtime_ms,
+    mtime_nsec: m.mtime_nsec,
+    ctime_ms: m.ctime_ms,
+    ctime_nsec: m.ctime_nsec,
+  }
+}
+
+/// Stat `path` (or `path + ".zst"` if `path` fails to stat), matching `text_open`'s resolution order.
+/// Returns `None` for missing paths, directories, special files, or stat errors.
+pub fn text_stat(w : World, path : String) -> Option[TextFileStamp] {
+  match fs::stat(w, path) {
+    Ok(m) => if m.kind == fs::FileKind::File { Some(stamp_from_meta(m, false)) } else { None }
+    Err(_) =>
+    match fs::stat(w, path + ".zst") {
+      Ok(m) => if m.kind == fs::FileKind::File { Some(stamp_from_meta(m, true)) } else { None }
+      Err(_) => None
+    }
+  }
+}
+
+/// What the file reader `id` holds open is now, and whether it is the `.zst`: asked of the open file itself, so it says
+/// whose text the reader gives whatever its path names meanwhile (`text_stat` before and after cannot: a link or a
+/// directory may point elsewhere for the moment of the opening alone). `None` where the reader is let go or not to be asked.
+pub fn text_handle_stamp(w : World, id : Int64) -> Option[TextFileStamp] {
+  let io = TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Option[Mutex[TextReader]] {
+    match m.get(id) {
+      Some(slot) if !slot.removed => Some(slot.io)
+      _ => None
+    }
+  })?
+  io.with_lock(fn(r : TextReader) -> Option[TextFileStamp] {
+    if r.closed {
+      return None
+    }
+    match fs::file_metadata(w, r.file) {
+      Ok(m) => Some(stamp_from_meta(m, r.zid >= 0L))
+      Err(_) => None
+    }
+  })
+}
+
+/// Open a reader of `path` (or its `.zst`); `Ok(None)` where neither opens; refused where the shell it would use stopped.
+pub fn text_open(w : World, z : Codec, path : String, lines : Bool) -> Result[Option[Int64], String] {
+  let io = match fs::open_read(w, path) {
+    Ok(f) => {
+      let io = Mutex::new(new_reader(move f, 0L, -1L, lines))
+      io.with_lock(fn(r : TextReader) -> Unit {
+        r.left = match fs::file_metadata(w, r.file) {
+          Ok(m) => m.size
+          Err(_) => 0L
+        }
+      })
+      io
+    }
+    Err(_) =>
+    match fs::open_read(w, path + ".zst") {
+      Ok(f) =>
+      match (z.open)() {
+        Ok(zid) => {
+          let io = Mutex::new(new_reader(move f, -1L, zid, lines))
+          io.with_lock(fn(r : TextReader) -> Unit {
+            r.zst_hint = match fs::file_metadata(w, r.file) {
+              Ok(m) => if m.size > 0L { m.size } else { 0L }
+              Err(_) => 0L
+            }
+          })
+          io
+        }
+        Err(_) => {
+          let _ = fs::close(w, f)
+          return Ok(None)
+        }
+      }
+      Err(_) => return Ok(None)
+    }
+  }
+  let id = NEXT_TEXT.fetch_add(1).to_int64()
+  let kept = TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Bool {
+    // (a reader of a shell that stopped meanwhile is never put in the table the next shell's run reads)
+    if !(z.alive)() {
+      return false
+    }
+    m.set(id, TextSlot::{ io, users: 0, removed: false, clean_eof_kind: AtomicInt::new(0), had_invalid_utf8: AtomicInt::new(0) })
+    true
+  })
+  if !kept {
+    close_reader(w, z, io)
+    return Err(STOPPED)
+  }
+  Ok(Some(id))
+}
+
+/// A reader of `path` (or its `.zst`): {id}; null where neither opens; refused where the shell it would use stopped.
+pub fn op_text_open(w : World, z : Codec, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let lines = bool_or(a, "lines", false)
+  match text_open(w, z, path, lines)? {
+    Some(id) => Ok(base_codec::json_obj([("id", jint(id))]))
+    None => Ok(base_codec::Json::Null)
+  }
+}
+
+fn id_of(a : base_codec::Json) -> Result[Int64, String] {
+  match u64_of(a, "id") {
+    Some(id) => Ok(id)
+    None => Err("missing id")
+  }
+}
+
+/// A reader's file closed and its zstd stream let go, once.
+fn close_reader(w : World, z : Codec, io : Mutex[TextReader]) -> Unit {
+  let zid = io.with_lock(fn(r : TextReader) -> Int64 {
+    if r.closed {
+      return -1L
+    }
+    r.closed = true
+    r.buf = Bytes::new(0)
+    let _ = fs::close(w, r.file)
+    r.zid
+  })
+  if zid >= 0L {
+    (z.close)(zid)
+  }
+}
+
+/// In-process read-only check of whether reader `id` reached clean EOF without any swallowed read,
+/// decompression, truncation, or `too_long` failure.
+/// Returns `Some(true)` for `.zst`, `Some(false)` for plain file, or `None` otherwise.
+/// Reads the atomic snapshot under `TEXTS` without ever locking `slot.io`, preventing AB-BA deadlocks
+/// and avoiding FD/zstd leaks if `text_close` races concurrently.
+pub fn text_clean_eof_kind(id : Int64) -> Option[Bool] {
+  TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Option[Bool] {
+    match m.get(id) {
+      Some(slot) if !slot.removed =>
+      match slot.clean_eof_kind.load() {
+        1 => Some(false)
+        2 => Some(true)
+        _ => None
+      }
+      _ => None
+    }
+  })
+}
+
+/// In-process read-only check of whether reader `id` ever replaced ill-formed UTF-8 bytes with U+FFFD.
+/// Returns `Some(true)` if replacement happened, `Some(false)` if decoded bytes were valid UTF-8 so far,
+/// or `None` if the reader is missing or removed. Reads only the atomic snapshot under `TEXTS`.
+pub fn text_had_invalid_utf8(id : Int64) -> Option[Bool] {
+  TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Option[Bool] {
+    match m.get(id) {
+      Some(slot) if !slot.removed => Some(slot.had_invalid_utf8.load() != 0)
+      _ => None
+    }
+  })
+}
+
+/// The next part of reader `id`, `Ok(None)` at the end; refused for a line longer than a reader holds.
+pub fn text_next(w : World, z : Codec, id : Int64) -> Result[Option[String], String] {
+  let slot_opt = TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Option[(Mutex[TextReader], AtomicInt, AtomicInt)] {
+    match m.get(id) {
+      Some(slot) => if slot.removed {
+        None
+      } else {
+        slot.users = slot.users + 1
+        Some((slot.io, slot.clean_eof_kind, slot.had_invalid_utf8))
+      }
+      None => None
+    }
+  })
+  let (reader, clean_eof_kind, had_invalid_utf8) = match slot_opt {
+    Some(triple) => triple
+    None => return Err("no reader " + id.to_string())
+  }
+  let part = next_part(w, z, reader, clean_eof_kind, had_invalid_utf8)
+  let last = TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Bool {
+    match m.get(id) {
+      Some(slot) => {
+        slot.users = slot.users - 1
+        let last = slot.removed && slot.users == 0
+        if last {
+          let _ = m.remove(id)
+        }
+        last
+      }
+      None => false
+    }
+  })
+  // (let go while it read: this reader, the last to leave it, closes it)
+  if last {
+    close_reader(w, z, reader)
+  }
+  part
+}
+
+/// The next part, null at the end; refused for a line longer than a reader holds.
+pub fn op_text_next(w : World, z : Codec, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  match text_next(w, z, id_of(a)?)? {
+    Some(s) => Ok(jstr(s))
+    None => Ok(base_codec::Json::Null)
+  }
+}
+
+/// Lets go of reader `id`: closed now if no one reads it, else by its last reader as it leaves; never waited for.
+fn let_go(w : World, z : Codec, id : Int64) -> Unit {
+  let io = TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Option[Mutex[TextReader]] {
+    match m.get(id) {
+      Some(slot) => {
+        if slot.removed {
+          return None
+        }
+        slot.removed = true
+        if slot.users == 0 {
+          let _ = m.remove(id)
+          return Some(slot.io)
+        }
+        None
+      }
+      None => None
+    }
+  })
+  match io {
+    Some(r) => close_reader(w, z, r)
+    None => ()
+  }
+}
+
+/// Let go of reader `id`: closed now if no one reads it, else by its last reader as it leaves; never waited for.
+pub fn text_close(w : World, z : Codec, id : Int64) -> Unit {
+  let_go(w, z, id)
+}
+
+/// A reader let go.
+pub fn op_text_close(w : World, z : Codec, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  text_close(w, z, id_of(a)?)
+  Ok(base_codec::Json::Null)
+}
+
+/// Every reader let go (a shell stopping), never waiting on one being read: that one is closed by its last reader.
+pub fn close_all_texts(w : World, z : Codec) -> Unit {
+  let ids = TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> ImmArray[Int64] { m.keys().to_imm() })
+  for i in 0..<ids.length() {
+    let_go(w, z, ids[i])
+  }
+}

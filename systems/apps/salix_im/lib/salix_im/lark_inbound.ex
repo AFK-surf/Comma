@@ -478,6 +478,7 @@ defmodule SalixIM.LarkInbound do
        )
        when type in ["im.chat.member.bot.deleted_v1", "im.chat.disbanded_v1"] do
     SalixIM.ChatPresence.LarkSuite.observe_event(connect, envelope)
+    SalixIM.PrivacyCftRouter.forget(connect, envelope)
     {:ignored, :bot_left_chat}
   end
 
@@ -1036,6 +1037,7 @@ defmodule SalixIM.LarkInbound do
       metadata,
       source_id,
       trusted_source_text: body,
+      sender_tenant_key: sender["tenant_key"],
       command_text: command,
       channel_mention_query:
         command && SalixIM.Provider.LarkSuite.Message.mention_query(connect, message),

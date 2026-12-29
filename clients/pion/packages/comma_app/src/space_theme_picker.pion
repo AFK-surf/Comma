@@ -1,0 +1,1087 @@
+// The panel a Space's theme is picked in (SpaceThemePicker.tsx, SpaceThemePopover.tsx and space-theme-picker.css,
+// packages/app `home/theme`): the theme's name and its appearance; a field of dots (space_theme_dots.pion) that up to three
+// colours light, on a wheel they turn round together; the presets; the colours' strength and the grain, each on a slider.
+//
+// What the panel shows is one signal, `ThemePick::shown`, and every part draws itself from it by paint and place alone:
+// no frame of a drag lays anything out. A change that comes at once (a preset, a key, a colour more) goes there at once
+// too; what is drawn catches up on a spring that starts from where it is drawn now, as fast as it goes now (`Lag`). So a
+// hand can take hold at any moment of any motion, and what it holds never leads or trails it.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "dmath"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+// ---- Sizes (space-theme-picker.css and the constants of SpaceThemePicker.tsx, in CSS pixels) ----
+
+let pick_w : Double = 304.0
+
+let pick_h : Double = 406.0
+
+// (spaceThemeMath.ts PANEL_GAP, from the sidebar, and spaceThemePanelMargin, from the window's edges)
+let pick_gap : Double = 12.0
+
+let pick_margin : Double = 8.0
+
+let head_h : Double = 32.0
+
+let wheel_radius : Double = 96.0
+
+let first_size : Double = 28.0
+
+let rest_size : Double = 20.0
+
+// (how near a press takes a colour)
+let point_reach : Double = 26.0
+
+// (the panel's words and rows stand this far in from the field's edges)
+let pick_indent : Double = comma_tokens::space_xs
+
+let count_w : Double = 26.0
+
+let count_h : Double = 24.0
+
+// (the presets: ‹, nine of them, ›)
+let swatches_a_page : Int = 9
+
+let swatch_slot_w : Double = 26.0
+
+let swatch_slot_h : Double = 32.0
+
+let swatch_size : Double = 20.0
+
+// (how far past a page's swatches it shows on either side, the last of it fading: a ring round the first or the last is whole)
+let page_past : Double = 6.0
+
+let page_fade : Double = 2.0
+
+// (from a page's start to the next one's: nothing of the one shows beside the other at rest)
+let page_pitch : Double = swatch_slot_w * swatches_a_page.to_double() - (swatch_slot_w - swatch_size) + 2.0 * page_past
+
+let turn_w : Double = 20.0
+
+// (how far the presets are pulled past the first page or the last, and how fast (points a second) a flick turns one)
+let page_most_past : Double = 16.0
+
+let page_flick : Double = 300.0
+
+// (a strength's slider, after DialKit's (joshpuckett/dialkit, slider.ts and theme.css): the whole row is its track, filled up to
+// how much there is, its name and its value over that)
+let slider_w : Double = pick_w - 2.0 * comma_tokens::space_md
+
+let slider_h : Double = 32.0
+
+let slider_radius : Double = comma_tokens::radius_md
+
+// ("100%" in the row's type, and one figure of it)
+let value_w : Double = 38.0
+
+let figure_w : Double = 8.0
+
+// (the bar in front of the fill's end, there while it is pointed at or held: this far in from that end, and no nearer the row's)
+let bar_w : Double = 3.0
+
+let bar_h : Double = 18.0
+
+let bar_in : Double = 9.0
+
+let bar_least : Double = 5.0
+
+// (a press that goes no further than this is a click)
+let click_most : Double = 3.0
+
+// (how far a row gives when it is pulled past its end)
+let slider_most_past : Double = 4.0
+
+let pick_degree : Double = 0.017453292519943295
+
+// (CSS `ease`, a transition's where none is said)
+let pick_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
+
+// (a place on the wheel, 0 to 1 either way, in the field; and back)
+fn wheel_to_field(at : (Double, Double)) -> (Double, Double) {
+  (field_w / 2.0 + (at.0 - 0.5) * 2.0 * wheel_radius, field_h / 2.0 + (at.1 - 0.5) * 2.0 * wheel_radius)
+}
+
+fn field_to_wheel(x : Double, y : Double) -> (Double, Double) {
+  comma_app_state::clamp_to_wheel(0.5 + (x - field_w / 2.0) / wheel_radius / 2.0, 0.5 + (y - field_h / 2.0) / wheel_radius / 2.0)
+}
+
+fn pick_clamp(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// (how far a control shows when it is pulled `past` its end: ever less, never `most`; `overshoot`, spaceThemeMath.ts)
+fn past_end(past : Double, most : Double) -> Double {
+  past * most / (past.abs() + most * 4.0)
+}
+
+///|
+/// Where the panel opens in a `window` for what is at `anchor` (x, y, w, h in the window): beside the sidebar, whose
+/// right edge is `beside` (the anchor's own where there is none), level with the anchor's middle; over the anchor where
+/// there is no room beside; wholly in the window either way (placeSpaceThemePanel, spaceThemeMath.ts).
+fn space_theme_picker_place(anchor : (Double, Double, Double, Double), beside : Option[Double], window : (Double, Double)) -> (Double, Double) {
+  let (ax, ay, aw, ah) = anchor
+  let last_x = window.0 - pick_margin - pick_w
+  let next_to = beside.unwrap_or(ax + aw) + pick_gap
+  let x = if next_to <= last_x { next_to } else { ax + aw / 2.0 - pick_w / 2.0 }
+  let y = ay + ah / 2.0 - pick_h / 2.0
+  (
+    if x > last_x { larger_of(last_x, pick_margin) } else { larger_of(x, pick_margin) },
+    larger_of(if y > window.1 - pick_margin - pick_h { window.1 - pick_margin - pick_h } else { y }, pick_margin),
+  )
+}
+
+fn larger_of(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+// ---- What is drawn ahead of or behind the theme ----
+
+// (`response` in seconds and `damping`: 0.28 and critical, as `settle` in SpaceThemePicker.tsx, unless said: it catches up
+// and never passes)
+struct Lag {
+  way : motion::Eased
+  // (at rest within this, in what it counts in)
+  still : Double
+  response : Double
+  damping : Double
+}
+
+fn Lag::new(still : Double, response~ : Double = 0.28, damping~ : Double = 1.0) -> Lag {
+  Lag::{ way: motion::Eased::new(0.0), still, response, damping }
+}
+
+fn Lag::shown(self : Lag, n : view::View) -> Double {
+  self.way.shown(n)
+}
+
+// (`by` more to catch up, on top of what is left and as fast as it goes, `thrown` faster; none with motion reduced)
+fn Lag::add(self : Lag, n : view::View, by : Double, thrown~ : Double = 0.0) -> Unit {
+  let (left, speed) = signals::untracked(fn() { self.way.motion(n) })
+  if signals::untracked(ui::reduced_motion) {
+    self.way.put(0.0)
+  } else if by != 0.0 {
+    self.way.put(left + by)
+    self.way.go_by(n, 0.0, motion::spring_response(response=self.response, damping_ratio=self.damping, threshold=self.still), velocity=speed + thrown)
+  }
+}
+
+// ---- The theme being picked ----
+
+// (the colour in the hand: which, and from the pointer to its middle)
+struct HeldPoint {
+  index : Int
+  grab_x : Double
+  grab_y : Double
+  alone : Bool
+  link : comma_app_state::WheelDrag
+}
+
+// (what a hand can be on: a colour by its number, or one of these)
+let on_nothing : Int = -1
+
+let on_intensity : Int = 3
+
+let on_grain : Int = 4
+
+struct ThemePick {
+  // (the panel, on whose timeline everything moves)
+  panel : view::View
+  shown : signals::Signal[comma_app_state::SpaceTheme]
+  preview : (comma_app_state::SpaceTheme) -> Unit
+  commit : (comma_app_state::SpaceTheme) -> Unit
+  cancel : (comma_app_state::SpaceTheme) -> Unit
+  // (what is kept, as last told: what a hand called off goes back to)
+  mut kept : comma_app_state::SpaceTheme
+  // (which preset the colours are, -1 for none: told only as another is, not as they move)
+  preset : () -> Int
+  // (what the hand is on)
+  held : signals::Signal[Int]
+  mut previewed : Bool
+  mut point : Option[HeldPoint]
+  // (the angles the colours are kept at from drag to drag; [] while they are told from where the colours stand)
+  mut harmony : Array[Double]
+  // (one a slot, for up to three colours: where each is drawn from its place, in pixels, and how much of it)
+  xs : Array[Lag]
+  ys : Array[Lag]
+  sizes : Array[Lag]
+  // (how far behind each its light on the dots is, in pixels, and how much stronger the lights are while one is in the hand:
+  // m_mood_field and m_mood_knob of invar-ui's mood_pad.pion)
+  trail_x : Array[Lag]
+  trail_y : Array[Lag]
+  swell : Lag
+  // (the last colour each slot had, which one taken off leaves in)
+  inks : Array[Int64]
+  // (the strength's fill and the grain's, in pixels; and how far past its end the hand has either)
+  fills : Array[Lag]
+  pasts : Array[signals::Signal[Double]]
+}
+
+fn ThemePick::new(panel : view::View, theme : comma_app_state::SpaceTheme, preview : (comma_app_state::SpaceTheme) -> Unit, commit : (comma_app_state::SpaceTheme) -> Unit, cancel : (comma_app_state::SpaceTheme) -> Unit) -> ThemePick {
+  let shown = signals::signal(theme)
+  shown.set_broadcast(true)
+  let preset = signals::computed(fn(_was : Option[Int]) { comma_app_state::preset_of(shown.get().points).unwrap_or(-1) }, loc="space_theme_picker.pion:preset")
+  let lags = fn(still : Double) -> Array[Lag] { [Lag::new(still), Lag::new(still), Lag::new(still)] }
+  let trails = fn() -> Array[Lag] { [Lag::new(0.01, response=0.26), Lag::new(0.01, response=0.26), Lag::new(0.01, response=0.26)] }
+  ThemePick::{
+    panel,
+    shown,
+    preview,
+    commit,
+    cancel,
+    kept: theme,
+    preset: fn() { preset.get() },
+    held: signals::signal(on_nothing),
+    previewed: false,
+    point: None,
+    harmony: [],
+    xs: lags(0.01),
+    ys: lags(0.01),
+    sizes: lags(0.002),
+    trail_x: trails(),
+    trail_y: trails(),
+    swell: Lag::new(0.002, response=0.24, damping=0.86),
+    inks: [0L, 0L, 0L],
+    fills: [Lag::new(0.01), Lag::new(0.01)],
+    pasts: [signals::signal(0.0), signals::signal(0.0)],
+  }
+}
+
+fn ThemePick::now(self : ThemePick) -> comma_app_state::SpaceTheme {
+  self.shown.untracked()
+}
+
+fn ThemePick::angles(self : ThemePick) -> Array[Double] {
+  if self.harmony.length() > 0 { self.harmony } else { comma_app_state::wheel_harmony(self.now().points) }
+}
+
+// (where slot `i` is drawn for `points`: one that is not there stands at the first, which it comes out of and goes
+// back into)
+fn slot_place(points : Array[(Double, Double)], i : Int) -> (Double, Double) {
+  if i < points.length() {
+    points[i]
+  } else if points.length() > 0 {
+    points[0]
+  } else {
+    (0.5, 0.5)
+  }
+}
+
+///|
+/// `next` from now on, each part springing there from where it is drawn. `harmony`: the angles its colours are kept at,
+/// where the change keeps them.
+fn ThemePick::go(self : ThemePick, next : comma_app_state::SpaceTheme, harmony~ : Array[Double] = []) -> Unit {
+  let before = self.now()
+  for i in 0..<comma_app_state::space_theme_max_points {
+    let was = i < before.points.length()
+    let will = i < next.points.length()
+    if was {
+      self.inks[i] = comma_app_state::wheel_color_at(before.points[i].0, before.points[i].1)
+    }
+    if was != will {
+      self.sizes[i].add(self.panel, if was { 1.0 } else { -1.0 })
+    }
+    let from = slot_place(if was || before.points.length() > 0 { before.points } else { next.points }, i)
+    let to = slot_place(if will || next.points.length() > 0 { next.points } else { before.points }, i)
+    let (from, to) = (wheel_to_field(from), wheel_to_field(to))
+    self.xs[i].add(self.panel, from.0 - to.0)
+    self.ys[i].add(self.panel, from.1 - to.1)
+  }
+  self.fills[0].add(self.panel, (before.intensity - next.intensity) * slider_w)
+  self.fills[1].add(self.panel, (before.grain - next.grain) * slider_w)
+  self.harmony = harmony
+  self.shown.set(next)
+}
+
+///|
+/// A change made at once and kept: a press, a key, a reader's step. None while a hand is on a control: that is what
+/// changes the theme then.
+fn ThemePick::change(self : ThemePick, next : comma_app_state::SpaceTheme, harmony~ : Array[Double] = []) -> Unit {
+  if self.held.untracked() == on_nothing && next != self.now() {
+    self.go(next, harmony~)
+    self.keep(next)
+  }
+}
+
+fn ThemePick::keep(self : ThemePick, next : comma_app_state::SpaceTheme) -> Unit {
+  self.kept = next
+  (self.commit)(next)
+}
+
+///|
+/// The theme as the window is drawn in it, told as it changes: another client's, an undo, or this panel's own preview
+/// come round. A hand on a control keeps its own, and what came meanwhile is what it goes back to if it is called off.
+fn ThemePick::told(self : ThemePick, theme : comma_app_state::SpaceTheme) -> Unit {
+  let held = self.held.untracked() != on_nothing
+  if held && theme.same(self.now()) {
+    return
+  }
+  self.kept = theme
+  if !held && !theme.same(self.now()) {
+    self.go(theme)
+  }
+}
+
+///|
+/// The theme where the hand has it now.
+fn ThemePick::follow(self : ThemePick, next : comma_app_state::SpaceTheme) -> Unit {
+  let before = self.now()
+  if next != before {
+    for i in 0..<next.points.length() {
+      let (from, to) = (wheel_to_field(slot_place(before.points, i)), wheel_to_field(next.points[i]))
+      self.trail_x[i].add(self.panel, from.0 - to.0)
+      self.trail_y[i].add(self.panel, from.1 - to.1)
+    }
+    self.shown.set(next)
+    self.show_preview()
+  }
+}
+
+fn ThemePick::show_preview(self : ThemePick) -> Unit {
+  self.previewed = true
+  (self.preview)(self.now())
+}
+
+fn ThemePick::hold(self : ThemePick, what : Int) -> Unit {
+  self.previewed = false
+  self.held.set(what)
+  if what == on_grain {
+    grain_in_hand.set(true)
+  }
+  if what < on_intensity {
+    self.swell.add(self.panel, -1.0)
+  }
+}
+
+///|
+/// The hand lets go: what a preview showed is kept, once.
+fn ThemePick::let_go(self : ThemePick) -> Unit {
+  if self.off_hand() {
+    if self.previewed {
+      self.keep(self.now())
+    } else if !self.kept.same(self.now()) {
+      self.go(self.kept)
+    }
+  }
+}
+
+///|
+/// The hand is called off (Escape, the system, or the panel closing under it): nothing is kept, and the theme is again
+/// the one that was.
+fn ThemePick::call_off(self : ThemePick) -> Unit {
+  if self.off_hand() {
+    if !self.kept.same(self.now()) {
+      self.go(self.kept)
+    }
+    if self.previewed {
+      (self.cancel)(self.kept)
+    }
+  }
+}
+
+// (no hand on a control from now on, one past its end springing back; whether there was one)
+fn ThemePick::off_hand(self : ThemePick) -> Bool {
+  let held = self.held.untracked()
+  if held == on_nothing {
+    return false
+  }
+  if held < on_intensity {
+    self.swell.add(self.panel, 1.0)
+  }
+  if held == on_grain {
+    grain_in_hand.set(false)
+  }
+  self.held.set(on_nothing)
+  self.point = None
+  for i in 0..<self.fills.length() {
+    self.fills[i].add(self.panel, self.pasts[i].untracked())
+    self.pasts[i].set(0.0)
+  }
+  true
+}
+
+// ---- The wheel ----
+
+fn only_this_one() -> Bool {
+  (ui::mods_held() & ui::mod_alt) != 0
+}
+
+// (colour `index` moved to (`x`, `y`) on the wheel, the others with it or left: the colours, and the angles they keep)
+fn ThemePick::moved_to(self : ThemePick, index : Int, x : Double, y : Double, alone : Bool) -> (Array[(Double, Double)], Array[Double]) {
+  let points = self.now().points
+  if alone {
+    let next = comma_app_state::move_alone(points, index, x, y)
+    (next, comma_app_state::wheel_harmony(next))
+  } else {
+    let angles = self.angles()
+    (comma_app_state::move_linked(points, comma_app_state::begin_wheel_drag(points, index, angles), x, y).0, angles)
+  }
+}
+
+fn ThemePick::press_wheel(self : ThemePick, d : view::Drag) -> Unit {
+  let before = self.now()
+  let alone = only_this_one()
+  let (x, y) = field_to_wheel(d.x, d.y)
+  // Plain takes its first colour where it is pressed.
+  if before.points.length() == 0 {
+    self.go(before.with_points([(x, y)]))
+  }
+  let centers : Array[(Double, Double)] = []
+  for p in self.now().points {
+    centers.push(wheel_to_field(p))
+  }
+  let under = comma_app_state::point_under(centers, d.x, d.y, first=first_size / 2.0, rest=rest_size / 2.0, reach=point_reach)
+  let index = under.unwrap_or(0)
+  self.hold(index)
+  let (grab_x, grab_y) = match under {
+    Some(i) => (centers[i].0 - d.x, centers[i].1 - d.y)
+    None => {
+      // (a press on the open wheel brings the first colour to it)
+      let (points, angles) = self.moved_to(0, x, y, alone)
+      self.go(before.with_points(points), harmony=angles)
+      (0.0, 0.0)
+    }
+  }
+  let points = self.now().points
+  self.point = Some(HeldPoint::{ index, grab_x, grab_y, alone, link: comma_app_state::begin_wheel_drag(points, index, self.angles()) })
+  if self.now() != before {
+    self.show_preview()
+  }
+}
+
+fn ThemePick::drag_wheel(self : ThemePick, d : view::Drag) -> Unit {
+  guard self.point is Some(held) else { return }
+  let points = self.now().points
+  let (x, y) = field_to_wheel(d.x + held.grab_x, d.y + held.grab_y)
+  let alone = only_this_one()
+  if alone {
+    let next = comma_app_state::move_alone(points, held.index, x, y)
+    self.harmony = comma_app_state::wheel_harmony(next)
+    self.point = Some(HeldPoint::{ ..held, alone })
+    self.follow(self.now().with_points(next))
+  } else {
+    // (the key let go: all of them again, from how they stand now)
+    let link = if held.alone { comma_app_state::begin_wheel_drag(points, held.index, self.angles()) } else { held.link }
+    self.harmony = self.angles()
+    let (next, link) = comma_app_state::move_linked(points, link, x, y)
+    self.point = Some(HeldPoint::{ ..held, alone, link })
+    self.follow(self.now().with_points(next))
+  }
+}
+
+// (a colour with the keyboard: ← → turn it, ↑ ↓ take it out and in, Shift further, Alt that one alone; Delete takes it
+// off, but the first)
+fn ThemePick::key_on_point(self : ThemePick, index : Int, k : view::Key, handles : Array[view::View]) -> Bool {
+  let t = self.now()
+  if index >= t.points.length() || self.held.untracked() != on_nothing || (k.mods & (ui::mod_ctrl | ui::mod_cmd)) != 0 {
+    return false
+  }
+  if (k.code == ui::key_code_delete || k.code == ui::key_code_backspace) && index > 0 {
+    let _ = handles[index - 1].ask_focus(visible=true)
+    self.change(comma_app_state::remove_theme_point(t, index~))
+    return true
+  }
+  let by = if (k.mods & ui::mod_shift_key) != 0 { 5.0 } else { 1.0 }
+  let (turn, reach) = if k.code == ui::key_code_right {
+    (by, 0.0)
+  } else if k.code == ui::key_code_left {
+    (-by, 0.0)
+  } else if k.code == ui::key_code_up {
+    (0.0, by)
+  } else if k.code == ui::key_code_down {
+    (0.0, -by)
+  } else {
+    return false
+  }
+  // (HUE_STEP and DEPTH_STEP; at the middle it turns the way it last faced)
+  let (_, radius) = comma_app_state::wheel_polar(t.points[index].0, t.points[index].1)
+  let facing = comma_app_state::begin_wheel_drag(t.points, index, self.angles()).angle()
+  let (x, y) = comma_app_state::wheel_place(facing + turn * 3.0 * pick_degree, pick_clamp(radius + reach * 0.03, 0.0, 1.0))
+  let (points, angles) = self.moved_to(index, x, y, (k.mods & ui::mod_alt) != 0)
+  self.change(t.with_points(points), harmony=angles)
+  true
+}
+
+// ---- Drawing ----
+
+fn everywhere(inset~ : Double = 0.0) -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+  (Some(inset), Some(inset), Some(inset), Some(inset))
+}
+
+// (the panel is a popup of Comma's, in the Space's light or dark and hue; the theme's own ground is the field's alone)
+fn pick_ink(share : Double) -> Int64 {
+  comma_ui::alpha(comma_ui::colors().text_primary, share)
+}
+
+// (`box-shadow: 0 0 0 2px var(--color-text-primary)`, `gap` out from the outline)
+fn pick_ring(n : view::View, gap~ : Double = 0.0) -> Unit {
+  let _ = n.focus_ring(view::Live::By(fn() { Some((2.0, gap, pick_ink(1.0))) }))
+}
+
+// (a line `w` thick round `n`, its outer edge `out` from `n`'s, of corner `corner` at `n`'s own, while `on`)
+fn outline_node(n : view::View, out : Double, w : Double, corner : Double, ink : () -> Int64, on : () -> Bool) -> Unit {
+  let _ = n.box(fn(o : view::View) -> Unit {
+    let _ = o
+    .over(view::Live::Is(true), edges=everywhere(inset=-out))
+    .points(view::Live::Is(false))
+    .radius(view::Live::Is(corner + out))
+    .edge(view::Live::By(fn() { (w, if on() { ink() } else { 0L }) }))
+  })
+}
+
+// (one line in a box of its own size, which other words in it do not lay out again)
+fn pick_words(parent : view::View, w : Double, text : () -> String, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular, tabular~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(n : view::View) -> Unit {
+    let _ = n
+    .width(view::Live::Is(Some(w)))
+    .height(view::Live::Is(Some(comma_tokens::type_small.line)))
+    .shrink(view::Live::Is(0.0))
+    .words(view::Live::By(text), look=comma_ui::words_in(comma_tokens::type_small, weight~, max_lines=1, tabular~))
+    .ink(view::Live::By(ink))
+  })
+}
+
+// ---- Drawing: the head ----
+
+fn mode_index(mode : comma_app_state::SpaceThemeMode) -> Int {
+  let mut at = 0
+  for i in 0..<comma_app_state::space_theme_modes.length() {
+    if comma_app_state::space_theme_modes[i] == mode {
+      at = i
+    }
+  }
+  at
+}
+
+fn preset_label(i : Int) -> String {
+  let name = comma_app_state::space_theme_presets[i].name
+  msg_or("space_theme_preset_" + name, if name == "seaglass" { "Sea glass" } else { capitalized(name) })
+}
+
+fn ThemePick::head_node(self : ThemePick, parent : view::View) -> Unit {
+  let mode = fn() -> Int { mode_index(self.shown.get().mode) }
+  let chosen = signals::signal(signals::untracked(mode))
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Between))
+    .height(view::Live::Is(Some(head_h)))
+    .padding(view::Live::Is((pick_indent, 0.0, 0.0, 0.0)))
+    pick_words(row, 96.0, fn() { let i = (self.preset)(); if i < 0 { msg_or("space_theme_custom", "Custom") } else { preset_label(i) } }, fn() { pick_ink(1.0) }, weight=comma_tokens::weight_medium)
+    // (`ButtonGroup variant="segmented" shape="pill"`)
+    let _ = comma_ui::segmented_button_group_node(row, [msg("settings_appearance_system"), msg("settings_appearance_light"), msg("settings_appearance_dark")], chosen, label=msg_or("space_theme_mode", "Appearance"), pill=true)
+    row.reacts(mode, fn(i : Int) -> Unit { chosen.set(i) }, at_start=false)
+    row.reacts(fn() { chosen.get() }, fn(i : Int) -> Unit { self.change(comma_app_state::SpaceTheme::{ ..self.now(), mode: comma_app_state::space_theme_modes[i] }, harmony=self.harmony) }, at_start=false)
+  })
+}
+
+// ---- Drawing: the field ----
+
+// (a well of dots, the colours on them, and − / +)
+fn ThemePick::field_node(self : ThemePick, parent : view::View) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .height(view::Live::Is(Some(field_h)))
+    .margin(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_xl))
+    .clips(view::Live::Is(true))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg_or("space_theme_canvas", "Colors"), description=msg_or("space_theme_canvas_hint", "Drag a color to turn all of them together. Hold Alt to move only that one."))) }))
+    .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+    self.dots_node(c)
+    self.wheel_node(c)
+    self.count_node(c)
+  })
+}
+
+// (each colour lights the dots from where it is drawn, a little behind it: more the stronger the theme is, and more yet while one is
+// in the hand)
+fn ThemePick::dots_node(self : ThemePick, canvas : view::View) -> Unit {
+  let _ = canvas.box(fn(n : view::View) -> Unit {
+    let _ = n.over(view::Live::Is(true)).points(view::Live::Is(false)).rects(view::Live::By(fn() {
+      let theme = self.shown.get()
+      let held = self.held.get()
+      let swell = (if held > on_nothing && held < on_intensity { 1.0 } else { 0.0 }) + self.swell.shown(n)
+      let strength = pick_clamp(theme.intensity + self.fills[0].shown(n) / slider_w, 0.0, 1.0)
+      let lights : Array[DotLight] = []
+      for i in 0..<comma_app_state::space_theme_max_points {
+        let there = i < theme.points.length()
+        let size = pick_clamp((if there { 1.0 } else { 0.0 }) + self.sizes[i].shown(n), 0.0, 1.0)
+        if size > 0.0 {
+          let (x, y) = wheel_to_field(slot_place(theme.points, i))
+          let x = x + self.xs[i].shown(n) + self.trail_x[i].shown(n)
+          let y = y + self.ys[i].shown(n) + self.trail_y[i].shown(n)
+          lights.push(dot_light(x, y, self.color(i, theme.points), strength, size~, lift=swell))
+        }
+      }
+      let c = comma_ui::colors()
+      dot_rects(lit_dots(lights, comma_ui::is_dark()), c.text_tertiary, c.bg_window)
+    }))
+  })
+}
+
+// (the colour of slot `i`: the last it had, while one taken off is on its way out)
+fn ThemePick::color(self : ThemePick, i : Int, points : Array[(Double, Double)]) -> Int64 {
+  if i < points.length() { comma_app_state::wheel_color_at(points[i].0, points[i].1) } else { self.inks[i] }
+}
+
+// (the field takes every press the buttons over it do not; the colours in it, the first over the others)
+fn ThemePick::wheel_node(self : ThemePick, canvas : view::View) -> Unit {
+  let _ = canvas.box(fn(field : view::View) -> Unit {
+    let handles : Array[view::View] = []
+    for i in 0..<comma_app_state::space_theme_max_points {
+      handles.push(field)
+    }
+    for back in 0..<comma_app_state::space_theme_max_points {
+      let i = comma_app_state::space_theme_max_points - 1 - back
+      handles[i] = self.point_node(field, i, handles)
+    }
+    let _ = field
+    .over(view::Live::Is(true))
+    .cursor(view::Live::By(fn() { if self.held.get() != on_nothing { Some(view::Cursor::Grabbing) } else { None } }))
+    .on_drag(fn(d : view::Drag) -> Unit {
+      match d.kind {
+        view::DragIs::Down => {
+          self.press_wheel(d)
+          if self.point is Some(held) {
+            let _ = handles[held.index].ask_focus()
+          }
+        }
+        view::DragIs::Moved => self.drag_wheel(d)
+        view::DragIs::Up => self.let_go()
+        view::DragIs::Off => self.call_off()
+      }
+    }, captures=true)
+  })
+}
+
+fn ThemePick::point_node(self : ThemePick, field : view::View, i : Int, handles : Array[view::View]) -> view::View {
+  let first = i == 0
+  let side = if first { first_size } else { rest_size }
+  let there = fn() -> Bool { i < self.shown.get().points.length() }
+  field.box(fn(h : view::View) -> Unit {
+    let size = fn() -> Double { pick_clamp((if there() { 1.0 } else { 0.0 }) + self.sizes[i].shown(h), 0.0, 1.0) }
+    let grip = comma_ui::eased_by(h, fn() { self.held.get() == i }, comma_tokens::ms_state_change, pick_ease)
+    let _ = h
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .radius(view::Live::Is(side / 2.0))
+    .cursor(view::Live::By(fn() { Some(if self.held.get() != on_nothing { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
+    .offset(view::Live::By(fn() {
+      let (x, y) = wheel_to_field(slot_place(self.shown.get().points, i))
+      (x + self.xs[i].shown(h) - side / 2.0, y + self.ys[i].shown(h) - side / 2.0)
+    }))
+    .scale(view::Live::By(fn() { size() * (1.0 + 0.12 * grip.shown(h)) }))
+    .alpha(view::Live::By(fn() { comma_ui::seen_at(size()) }))
+    .ground(view::Live::By(fn() { self.color(i, self.shown.get().points) }))
+    .edge(view::Live::Is((if first { 3.0 } else { 2.5 }, comma_tokens::palette_base_white)))
+    .shadows(view::Live::Is([paint::drop_shadow(color=0x0000002EL, dy=2.0, blur=6.0)]))
+    .shadow_outside(view::Live::Is(true))
+    .hides(view::Live::By(fn() { !there() }))
+    // (it says its own shape to the pointer, the field under it taking the press; one that is not there says none)
+    .points(view::Live::By(there))
+    .focusable(view::Live::By(there))
+    .says(view::Live::By(fn() {
+      let (x, y) = slot_place(self.shown.get().points, i)
+      let (angle, radius) = comma_app_state::wheel_polar(x, y)
+      let hue = comma_app_state::wrap_degrees(angle / pick_degree).round().to_int() % 360
+      let depth = (radius * 100.0).round().to_int()
+      Some(view::said(view::Role::Slider, label=msg_or("space_theme_color", "Color \{i + 1}", args=[("index", (i + 1).to_string())]), value=msg_or("space_theme_color_value", "Hue \{hue}°, depth \{depth}%", args=[("hue", hue.to_string()), ("depth", depth.to_string())]), range=(0.0, hue.to_double(), 359.0)))
+    }))
+    outline_node(h, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, side / 2.0, fn() { 0x0000001FL }, fn() { true })
+    pick_ring(h, gap=2.0)
+    let _ = h.on_focused_key(fn(k : view::Key) -> Bool { self.key_on_point(i, k, handles) })
+  })
+}
+
+// (an icon to press, in a round of its own size, washed under the pointer)
+fn icon_part(row : view::View, w : Double, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled : () -> Bool) -> Unit {
+  let _ = headless::button(row, label, fn(_b : view::View) { press() }, disabled~, fn(b : view::View, s : headless::Button) -> Unit {
+    let wash = comma_ui::eased_by(b, fn() { (s.hovered() || s.pressed()) && !disabled() }, comma_tokens::ms_state_change, pick_ease)
+    let gone = comma_ui::eased_by(b, disabled, comma_tokens::ms_state_change, pick_ease)
+    let _ = b
+    .width(view::Live::Is(Some(w)))
+    .height(view::Live::Is(Some(count_h)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(count_h / 2.0))
+    .center()
+    .ground(view::Live::By(fn() { pick_ink((if s.pressed() { 0.1 } else { 0.05 }) * wash.shown(b)) }))
+    .cursor(view::Live::By(fn() { comma_ui::interactive_cursor(disabled~) }))
+    pick_ring(b)
+    let _ = comma_ui::icon_node(b, icon, 14.0, fn() { comma_ui::alpha(comma_ui::colors().text_secondary, 1.0 - 0.65 * gone.shown(b)) })
+  })
+}
+
+// (− and + in one capsule at the field's foot)
+fn ThemePick::count_node(self : ThemePick, canvas : view::View) -> Unit {
+  let count = fn() -> Int { self.shown.get().points.length() }
+  let _ = canvas.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .over(view::Live::Is(true), edges=(None, None, Some(comma_tokens::space_md), Some(comma_tokens::space_md)))
+    .row(view::Live::Is(true))
+    comma_ui::face(row, fn() { count_h / 2.0 }, fn() { comma_ui::colors().bg_popup_primary }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    outline_node(row, 0.0, comma_tokens::border_width_0_5, count_h / 2.0, fn() { comma_ui::colors().border_primary }, fn() { true })
+    icon_part(row, count_w, ic("MinusIcon"), fn() { msg_or("space_theme_color_remove", "Remove a color") }, fn() { self.change(comma_app_state::remove_theme_point(self.now())) }, fn() { count() <= 1 })
+    icon_part(row, count_w, ic("PlusIcon"), fn() { msg_or("space_theme_color_add", "Add a color") }, fn() { self.change(comma_app_state::add_theme_point(self.now())) }, fn() { count() >= comma_app_state::space_theme_max_points })
+  })
+}
+
+// ---- Drawing: the presets ----
+
+// (`swatchGround`: the colours of `preset` as a light ground takes them, half as strong again so that so small a dot tells them
+// apart, the same in light and dark. They run across the swatch from its top left. Two: the first fading out over the last; three:
+// the first and the last each fading out into the middle one. Plain, of no colour, is `none`)
+fn swatch_ground(s : view::View, preset : comma_app_state::SpaceThemePreset, none : () -> Int64) -> Unit {
+  let light = comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeLight, points: preset.points, intensity: preset.intensity * 1.5, grain: 0.0 }
+  let inks = comma_app_state::derive_space_chrome_tokens(light, false).stops
+  let n = inks.length()
+  let _ = s.ground(view::Live::By(fn() { if n == 0 { none() } else { inks[if n > 1 { 1 } else { 0 }] } })).clips(view::Live::Is(true))
+  // (a band `h` deep across the swatch, its middle `along` the diagonal from the swatch's)
+  let band = fn(along : Double, h : Double, from : Int64, to : Int64) -> Unit {
+    let off = along * 0.7071067811865476
+    let _ = s.box(fn(w : view::View) -> Unit {
+      let _ = w
+      .over(view::Live::Is(true), edges=(Some(off), Some((swatch_size - h) / 2.0 + off), None, None))
+      .width(view::Live::Is(Some(swatch_size)))
+      .height(view::Live::Is(Some(h)))
+      .turn(view::Live::Is(-45.0 * pick_degree))
+      .gradient(view::Live::Is(Some(paint::linear_gradient(from~, to~, angle=180.0))))
+    })
+  }
+  let half = swatch_size / 2.0
+  if n == 2 {
+    band(0.0, swatch_size, inks[0], comma_ui::alpha(inks[0], 0.0))
+  } else if n > 2 {
+    band(-half / 2.0, half, inks[0], comma_ui::alpha(inks[0], 0.0))
+    band(half / 2.0, half, comma_ui::alpha(inks[n - 1], 0.0), inks[n - 1])
+  }
+}
+
+fn ThemePick::presets_node(self : ThemePick, parent : view::View, layer : comma_ui::Layer) -> Unit {
+  let presets = comma_app_state::space_theme_presets
+  let pages = (presets.length() + swatches_a_page - 1) / swatches_a_page
+  let last = pages - 1
+  // (the page of the preset the colours are; none's leaves it)
+  let first = signals::untracked(self.preset)
+  let page = signals::signal(if first < 0 { 0 } else { first / swatches_a_page })
+  // (how far the pages are drawn from `page`, in pixels: on their way there, and under the fingers)
+  let turn = Lag::new(0.01)
+  let swept = signals::signal(0.0)
+  let place = fn(p : Int) -> Double { p.to_double() * page_pitch }
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let drawn = fn(n : view::View) -> Double { place(page.get()) + turn.shown(n) + swept.get() }
+    let go = fn(to : Int, thrown : Double) -> Unit {
+      let to = if to < 0 { 0 } else if to > last { last } else { to }
+      let from = place(page.untracked()) + swept.untracked()
+      let left = place(to) - from
+      // (only on its way there, and no faster than the spring takes in without passing: never out past an end)
+      let most = 360.0 * pick_degree / turn.response * left
+      swept.set(0.0)
+      page.set(to)
+      turn.add(row, -left, thrown=if left > 0.0 { pick_clamp(thrown, 0.0, most) } else { pick_clamp(thrown, most, 0.0) })
+    }
+    row.reacts(self.preset, fn(i : Int) -> Unit {
+      if i >= 0 && i / swatches_a_page != page.untracked() {
+        go(i / swatches_a_page, 0.0)
+      }
+    }, at_start=false)
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Between))
+    .height(view::Live::Is(Some(swatch_slot_h)))
+    .margin(view::Live::Is((pick_indent, comma_tokens::space_md, pick_indent, 0.0)))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("settings_theme_custom_swatches"))) }))
+    icon_part(row, turn_w, ic("ChevronLeftSmallIcon"), fn() { msg_or("space_theme_presets_previous", "Previous presets") }, fn() { go(page.untracked() - 1, 0.0) }, fn() { page.get() == 0 })
+    let _ = row.box(fn(cut : view::View) -> Unit {
+      let from = signals::ref_new(0.0)
+      let went = signals::ref_new(0.0)
+      let _ = cut
+      .width(view::Live::Is(Some(page_pitch)))
+      .height(view::Live::Is(Some(swatch_slot_h)))
+      .clips(view::Live::Is(true))
+      .fades(view::Live::Is((page_fade, 0.0, page_fade, 0.0)))
+      // (two fingers across: the pages under them, held back past the first and the last, then to the nearest or on by a flick)
+      .on_wheel_sweep(fn(_by : Double) -> Bool {
+        from.v = signals::untracked(fn() { drawn(row) })
+        went.v = 0.0
+        swept.set(from.v - place(page.untracked()))
+        turn.way.put(0.0)
+        true
+      }, fn(by : Double, _at : Double) -> Unit {
+        went.v = went.v + by
+        let wanted = from.v + went.v
+        let at = pick_clamp(wanted, 0.0, place(last))
+        swept.set(at + past_end(wanted - at, page_most_past) - place(page.untracked()))
+      }, fn(speed : Double, lifted : Bool) -> Unit {
+        let at = (place(page.untracked()) + swept.untracked()) / page_pitch
+        let to = if lifted && speed > page_flick { at.ceil() } else if lifted && speed < -page_flick { at.floor() } else { at.round() }
+        go(to.to_int(), if lifted { speed } else { 0.0 })
+      })
+      let _ = cut.box(fn(strip : view::View) -> Unit {
+        let _ = strip.over(view::Live::Is(true)).offset(view::Live::By(fn() { (-drawn(row), 0.0) }))
+        for p in 0..<pages {
+          let away = fn() -> Bool { page.get() != p }
+          let _ = strip.box(fn(one : view::View) -> Unit {
+            let _ = one
+            .over(view::Live::Is(true), edges=(Some(place(p) + page_past - (swatch_slot_w - swatch_size) / 2.0), Some(0.0), None, None))
+            .row(view::Live::Is(true))
+            .hides(view::Live::By(away))
+            for i in (p * swatches_a_page)..<presets.length() {
+              if i < (p + 1) * swatches_a_page {
+                self.swatch_node(one, i, layer, away)
+              }
+            }
+          })
+        }
+      })
+    })
+    icon_part(row, turn_w, ic("ChevronRightSmallIcon"), fn() { msg_or("space_theme_presets_next", "More presets") }, fn() { go(page.untracked() + 1, 0.0) }, fn() { page.get() == last })
+  })
+}
+
+// (`away`: on a page not shown, so not to be reached)
+fn ThemePick::swatch_node(self : ThemePick, row : view::View, i : Int, layer : comma_ui::Layer, away : () -> Bool) -> Unit {
+  let preset = comma_app_state::space_theme_presets[i]
+  let chosen = fn() -> Bool { (self.preset)() == i }
+  let label = fn() -> String { preset_label(i) }
+  let made = headless::button(row, label, fn(_b : view::View) { self.change(self.now().with_preset(preset)) }, disabled=away, fn(b : view::View, s : headless::Button) -> Unit {
+    let _ = b
+    .width(view::Live::Is(Some(swatch_slot_w)))
+    .height(view::Live::Is(Some(swatch_slot_h)))
+    .shrink(view::Live::Is(0.0))
+    .center()
+    .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+    .says_over(fn(said : view::Said) -> view::Said { view::Said::{ ..said, pressed: Some(chosen()) } })
+    let press = comma_ui::eased_by(b, fn() { s.pressed() }, comma_tokens::ms_state_change, pick_ease)
+    let on = comma_ui::eased_by(b, chosen, comma_tokens::ms_state_change, pick_ease)
+    let _ = b.box(fn(dot : view::View) -> Unit {
+      let _ = dot
+      .width(view::Live::Is(Some(swatch_size)))
+      .height(view::Live::Is(Some(swatch_size)))
+      .radius(view::Live::Is(swatch_size / 2.0))
+      .scale(view::Live::By(fn() { 1.0 - 0.08 * press.shown(dot) }))
+      let _ = dot.box(fn(fill : view::View) -> Unit {
+        let _ = fill.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(swatch_size / 2.0))
+        swatch_ground(fill, preset, fn() { comma_ui::colors().bg_quaternary })
+      })
+      outline_node(dot, 0.0, comma_tokens::border_width_0_5, swatch_size / 2.0, fn() { 0x0000001AL }, fn() { true })
+      // (`outline: 1.5px solid var(--color-text-primary); outline-offset: 2px`, coming in over it; focused, `0 0 0 2px`)
+      outline_node(dot, 3.5, 1.5, swatch_size / 2.0, fn() { pick_ink(on.shown(dot)) }, fn() { true })
+      outline_node(dot, 4.0, 2.0, swatch_size / 2.0, fn() { pick_ink(1.0) }, fn() { s.focus_shown() })
+    })
+  })
+  comma_ui::tooltip_node(layer, made, label, side=view::Side::Top)
+}
+
+// ---- Drawing: the sliders ----
+
+fn percent(v : Double) -> String {
+  (v * 100.0).round().to_int().to_string() + "%"
+}
+
+// (kept to the right in a box of three figures: tabular, and U+2007 as wide as one)
+fn percent_in_column(v : Double) -> String {
+  let said = percent(v)
+  let mut before = ""
+  for _ in said.length()..<4 {
+    before = before + "\u{2007}"
+  }
+  before + said
+}
+
+// (a click close to a tenth is that tenth: `snapToDecile`)
+fn near_tenth(v : Double) -> Double {
+  let tenth = (v * 10.0).round() / 10.0
+  if (v - tenth).abs() <= 0.03125 { tenth } else { v }
+}
+
+// (`what`'s row: `label`, the slider it is, and how much of it there is; `idle` while it changes nothing)
+fn ThemePick::slider_row_node(self : ThemePick, parent : view::View, what : Int, label : () -> String, of : (comma_app_state::SpaceTheme) -> Double, with : (comma_app_state::SpaceTheme, Double) -> comma_app_state::SpaceTheme, idle~ : () -> Bool = fn() { false }) -> Unit {
+  let slot = what - on_intensity
+  let (fill, past) = (self.fills[slot], self.pasts[slot])
+  let value = fn() -> Double { of(self.shown.get()) }
+  // (where it was pressed, and whether it has gone on from there)
+  let pressed = signals::ref_new((0.0, 0.0))
+  let dragged = signals::ref_new(false)
+  // (the fill runs to `to`, out past an end by `over`, from where it is drawn)
+  let run = fn(to : Double, over : Double) -> Unit {
+    fill.add(self.panel, (of(self.now()) - to) * slider_w + past.untracked() - over)
+    past.set(over)
+    self.follow(with(self.now(), to))
+  }
+  let drag = fn(d : view::Drag) -> Unit {
+    let wanted = d.x / slider_w
+    let now = pick_clamp(wanted, 0.0, 1.0)
+    // (called off as the panel closed: the rest of it changes nothing)
+    if d.kind != view::DragIs::Down && self.held.untracked() != what {
+      return
+    }
+    match d.kind {
+      view::DragIs::Down => {
+        self.hold(what)
+        pressed.v = (d.x, d.y)
+        dragged.v = false
+      }
+      view::DragIs::Moved => {
+        let over = past_end((wanted - now) * slider_w, slider_most_past)
+        if dragged.v {
+          past.set(over)
+          self.follow(with(self.now(), now))
+        } else if (d.x - pressed.v.0).abs() > click_most || (d.y - pressed.v.1).abs() > click_most {
+          dragged.v = true
+          run(now, over)
+        }
+      }
+      view::DragIs::Up => {
+        if !dragged.v {
+          run(near_tenth(now), 0.0)
+        }
+        self.let_go()
+      }
+      view::DragIs::Off => self.call_off()
+    }
+  }
+  let _ = headless::slider(parent, label, value, min=0.0, max=1.0, step=0.02, fn(v : Double) { self.change(with(self.now(), v), harmony=self.harmony) }, value_text=percent, disabled=idle, drag~, fn(v : view::View, s : headless::Slider) -> Unit {
+    let held = fn() -> Bool { self.held.get() == what }
+    let live = fn() -> Bool { !idle() && (s.hovered() || held()) }
+    let gone = comma_ui::eased_by(v, idle, comma_tokens::ms_state_change, pick_ease)
+    let near = comma_ui::eased_by(v, live, comma_tokens::ms_state_change, pick_ease)
+    let grip = comma_ui::eased_by(v, held, comma_tokens::ms_state_change, pick_ease)
+    let at = fn() -> Double { value() * slider_w + fill.shown(v) + past.get() }
+    let end = fn() -> Double { pick_clamp(at(), 0.0, slider_w) }
+    let _ = v
+    .width(view::Live::Is(Some(slider_w)))
+    .height(view::Live::Is(Some(slider_h)))
+    .radius(view::Live::Is(slider_radius))
+    .cursor(view::Live::By(fn() { if idle() { None } else { Some(view::Cursor::ResizeX) } }))
+    .group_alpha(view::Live::By(fn() { 1.0 - 0.65 * gone.shown(v) }))
+    pick_ring(v)
+    // (pulled past an end it gives a little that way, whole; the slider itself, which the hand is told by, stays)
+    let _ = v.box(fn(face : view::View) -> Unit {
+      let _ = face
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(slider_radius))
+      .clips(view::Live::Is(true))
+      .offset(view::Live::By(fn() { (at() - end(), 0.0) }))
+      .ground(view::Live::By(fn() { pick_ink(0.055) }))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Between))
+      .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+      let _ = face.box(fn(f : view::View) -> Unit {
+        let _ = f
+        .over(view::Live::Is(true))
+        .offset(view::Live::By(fn() { (end() - slider_w, 0.0) }))
+        .ground(view::Live::By(fn() { pick_ink(0.11 + 0.04 * near.shown(f)) }))
+      })
+      let name : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      // (the bar gives way to the words it would stand in)
+      let in_words = fn() -> Bool {
+        let named = match name.v { Some(n) => n.laid_size_told().unwrap_or((0.0, 0.0)).0; None => 0.0 }
+        let figures = value_w - figure_w * (4 - percent(value()).length()).to_double()
+        let e = end()
+        e < comma_tokens::space_lg + named + comma_tokens::space_md || e > slider_w - comma_tokens::space_lg - figures - comma_tokens::space_md
+      }
+      let bar = face.box(fn(b : view::View) -> Unit { let _ = b.over(view::Live::Is(true)) })
+      name.v = Some(face.box(fn(n : view::View) -> Unit {
+        let _ = n
+        .words(view::Live::By(label), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium))
+        .ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+      }))
+      pick_words(face, value_w, fn() { percent_in_column(value()) }, fn() {
+        let c = comma_ui::colors()
+        comma_ui::mix(c.text_primary, near.shown(face), c.text_secondary)
+      }, weight=comma_tokens::weight_medium, tabular=true)
+      let covered = comma_ui::eased_by(bar, in_words, comma_tokens::ms_state_change, pick_ease)
+      let _ = bar.rects(view::Live::By(fn() {
+        let (there, hid) = (near.shown(bar), covered.shown(bar))
+        let w = bar_w * (0.25 + 0.75 * there)
+        let h = bar_h * (1.0 - 0.25 * hid)
+        let x = larger_of(end() - bar_in, bar_least) + (bar_w - w) / 2.0
+        let share = there * ((0.5 + 0.4 * grip.shown(bar)) * (1.0 - hid) + 0.1 * hid)
+        let r = w / 2.0
+        [paint::rect(x, (slider_h - h) / 2.0, w, h, color=pick_ink(share), corners=(r, r, r, r))]
+      }))
+    })
+  })
+}
+
+// ---- The panel ----
+
+///|
+/// The theme picker in `layer`, open while `open` says, for the Space whose row, menu or button is `anchor`: beside
+/// `beside` (the whole left sidebar; the anchor where none is said) and level with the anchor, out of which it grows,
+/// wholly in the window. Gone at a press outside or Escape.
+///
+/// `theme` is the Space's theme, read now and followed. While a hand is on a control each move of it that changes the
+/// theme is told to `preview`, for the window to be drawn in, and what it lets go at to `commit`, once, which ends the
+/// preview. One called off (by Escape, which leaves the panel open, by the system, or as the panel closes under it) is
+/// kept nowhere: what was kept is told to `cancel`, which ends the preview as well; where that is not said, to
+/// `preview`, as its last. Everything else (a preset, the appearance, a colour more or less, a key) is told to `commit`
+/// alone.
+pub fn space_theme_picker_node(layer : comma_ui::Layer, anchor : view::View, open : signals::Signal[Bool], theme : () -> comma_app_state::SpaceTheme, preview : (comma_app_state::SpaceTheme) -> Unit, commit : (comma_app_state::SpaceTheme) -> Unit, beside? : view::View, cancel? : (comma_app_state::SpaceTheme) -> Unit) -> Unit {
+  let label = fn() -> String { msg_or("space_theme_picker", "Space theme") }
+  let is_open = fn() -> Bool { open.get() }
+  let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
+  let h = layer.holder(anchor)
+  // (closed by the keys, what it was opened by has them back, its ring shown; a press outside leaves them where it lands)
+  comma_ui::escape_closes(h, is_open, fn() {
+    close()
+    let _ = anchor.ask_focus(visible=true)
+  })
+  h.show(is_open, fn(c : view::View) { comma_ui::closes_outside(c, close, comma_ui::close_label(label())) })
+  h.show(is_open, leave=comma_tokens::ms_hover_card_exit, fn(p : view::View) -> Unit {
+    let pick = ThemePick::new(p, signals::untracked(theme), preview, commit, cancel.unwrap_or(preview))
+    p.reacts(theme, fn(t : comma_app_state::SpaceTheme) -> Unit { pick.told(t) }, at_start=false)
+    p.reacts(is_open, fn(now : Bool) -> Unit { if !now { pick.call_off() } }, at_start=false)
+    let _ = p.owns(fn() { pick.call_off() })
+    // (what it opened by may be gone or elsewhere while it is open: where it was then)
+    let from = anchor.placed_window_now()
+    let side = match beside {
+      Some(b) => { let (x, _, w, _) = b.placed_window_now(); Some(x + w) }
+      None => None
+    }
+    let place = fn() -> (Double, Double) { space_theme_picker_place(from, side, ui::window_size_now()) }
+    let (at_x, at_y) = signals::untracked(place)
+    let e = comma_ui::opening(p, is_open, comma_tokens::ms_hover_card_enter, comma_tokens::ms_hover_card_exit)
+    let small = comma_tokens::motion_scale_tooltip_enter
+    let _ = p
+    .over_at(view::Live::By(fn() { let (x, y) = place(); (Some(x), Some(y), None, None) }))
+    .width(view::Live::Is(Some(pick_w)))
+    .height(view::Live::Is(Some(pick_h)))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+    .on_press(fn() { () })
+    // (on its way out a press goes to what is under it, and changes no theme)
+    .presses(view::Live::By(is_open))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=label())) }))
+    .focusable(view::Live::Is(true), keys=0, tab=false)
+    .focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
+    .scale(view::Live::By(fn() { small + (1.0 - small) * e.shown(p) }), about=view::Pivot::At((from.0 + from.2 / 2.0 - at_x) / pick_w, (from.1 + from.3 / 2.0 - at_y) / pick_h))
+    .group_alpha(view::Live::By(fn() { pick_clamp(e.shown(p), 0.0, 1.0) }))
+    comma_ui::theme_scope(space_theme_scope(fn() { pick.shown.get() }), fn() -> Unit {
+      comma_ui::face(p, fn() { comma_tokens::radius_3xl }, fn() { comma_ui::colors().bg_popup_primary }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+      pick.head_node(p)
+      pick.field_node(p)
+      pick.presets_node(p, layer)
+      let _ = p.box(fn(sliders : view::View) -> Unit {
+        let _ = sliders
+        .gap(view::Live::Is(comma_tokens::space_sm))
+        .margin(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+        pick.slider_row_node(sliders, on_intensity, fn() { msg_or("space_theme_intensity", "Intensity") }, fn(t : comma_app_state::SpaceTheme) { t.intensity }, fn(t : comma_app_state::SpaceTheme, intensity : Double) { comma_app_state::SpaceTheme::{ ..t, intensity } }, idle=fn() { pick.shown.get().points.length() == 0 })
+        pick.slider_row_node(sliders, on_grain, fn() { msg_or("space_theme_grain", "Grain") }, fn(t : comma_app_state::SpaceTheme) { t.grain }, fn(t : comma_app_state::SpaceTheme, grain : Double) { comma_app_state::SpaceTheme::{ ..t, grain } })
+      })
+      outline_node(p, 0.0, comma_tokens::border_width_0_5, comma_tokens::radius_3xl, fn() { comma_ui::colors().border_primary }, fn() { true })
+    })
+  })
+}

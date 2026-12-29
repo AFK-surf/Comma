@@ -227,6 +227,8 @@ defmodule SalixAgent.ProactiveHandoffGuardTest do
     # When proactive_adapter is configured, single-handoff Home blocked-with-reply is admitted
     # AND commit_before_terminal_reply! atomically commits proactive.act(notify) for outcome=blocked.
     defmodule FakeProactiveAdapter do
+      def authorize_notify(_ctx, _key, _generation), do: :ok
+
       def act(args, _ctx) do
         send(self(), {:implicit_notify_committed, args})
         {:ok, %{"ok" => true}}

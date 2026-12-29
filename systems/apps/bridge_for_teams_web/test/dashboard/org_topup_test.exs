@@ -1,6 +1,8 @@
 defmodule BridgeForTeamsWeb.Dashboard.OrgTopupTest do
   use BridgeForTeamsWeb.DashboardCase, async: false
 
+  import SystemsClock.Assertions, only: [settle_receive: 1]
+
   alias BillingCore.{Credits, TeamWorkspacePools}
   alias BillingStripe.Events
   alias BridgeForTeams.{Memberships, Observability, OrgAutoTopupWorker, OrgTopup}
@@ -488,6 +490,132 @@ defmodule BridgeForTeamsWeb.Dashboard.OrgTopupTest do
     assert [{org_id, "card_declined"}] = StripeSandbox.calls(:failure)
     assert org_id == org.id
     assert [] == grant_rows(org, "pi_declined")
+  end
+
+  test "personal auto top-up uses spendable grants and recovers a charge once" do
+    account = "ba_personal_auto_topup"
+    customer = "cus_personal_topup"
+    pi = "pi_personal_recovered"
+    now = ~U[2026-12-29 12:00:00Z]
+    :ok = SystemsClock.manual(epoch: now)
+    on_exit(&SystemsClock.reset/0)
+
+    assert {:ok, _} =
+             BillingCommerce.bind_provider_customer(%{
+               billing_account_id: account,
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: "wsp_personal_topup",
+               provider: "stripe",
+               provider_customer_id: customer
+             })
+
+    assert {:ok, _} =
+             BillingCommerce.sync_local_pricing_catalog(Comma.Billing.PricingV1.catalog())
+
+    issued_at = DateTime.add(now, -7_200)
+
+    assert {:ok, _} =
+             Credits.issue_grant(%{
+               billing_account_id: account,
+               credits: 100,
+               valid_from: issued_at,
+               expires_at: DateTime.add(now, -3_600),
+               now: issued_at,
+               source_type: "test",
+               source_id: "expired-personal-credit",
+               idempotency_key: "expired-personal-credit"
+             })
+
+    assert {:ok, held_grant} =
+             Credits.issue_grant(%{
+               billing_account_id: account,
+               credits: 100,
+               valid_from: now,
+               expires_at: DateTime.add(now, 3_600),
+               now: now,
+               source_type: "test",
+               source_id: "reserved-personal-credit",
+               idempotency_key: "reserved-personal-credit"
+             })
+
+    assert %{num_rows: 1} =
+             SQL.query!(
+               BillingCore.Repo,
+               "UPDATE credit_grants SET held_credits = 100 WHERE id = $1",
+               [held_grant.id]
+             )
+
+    assert %{num_rows: 1} =
+             SQL.query!(
+               BillingCore.Repo,
+               "UPDATE credit_balances SET balance_credits = 100 WHERE billing_account_id = $1",
+               [account]
+             )
+
+    test = SystemsRuntime.Proc.self()
+
+    StripeSandbox.set(:pay, fn _ ->
+      SystemsRuntime.Proc.send(test, {:topup_started, SystemsRuntime.Proc.self()})
+      {:error, :timeout}
+    end)
+
+    StripeSandbox.set(:default_card, "pm_org")
+
+    assert OrgAutoTopupWorker.personal_settings(account) == %{enabled: false}
+
+    assert {:ok, %{enabled: true, payment_method_id: "pm_org"}} =
+             OrgAutoTopupWorker.update_personal_settings(account, %{
+               enabled: true,
+               threshold_credits: 1,
+               pack_version: "2027-01-10",
+               monthly_cap_credits: 10_000_000
+             })
+
+    settle_receive({:topup_started, task})
+    ref = SystemsRuntime.Proc.monitor(task)
+    settle_receive({:DOWN, ^ref, :process, ^task, _reason})
+
+    assert :ok = OrgAutoTopupWorker.run_personal(account, "ledger_2")
+    assert [original] = StripeSandbox.calls(:payment)
+
+    stale = DateTime.add(now, -360)
+
+    assert %{num_rows: 1} =
+             SQL.query!(
+               BillingCore.Repo,
+               """
+               UPDATE org_auto_topup_jobs SET updated_at = $2, stripe_request_started_at = $2
+               WHERE org_id IS NULL AND pool_billing_account_id = $1 AND status = 'processing'
+               """,
+               [account, stale]
+             )
+
+    StripeSandbox.set({:intent, pi}, Map.put(paid_intent(pi, 1_000), "customer", customer))
+    StripeSandbox.set(:pay, fn _ -> {:ok, %{"id" => pi, "status" => "succeeded"}} end)
+
+    assert :ok = OrgAutoTopupWorker.recover_one()
+    assert :ok = OrgAutoTopupWorker.run_personal(account, "ledger_2")
+    assert [^original, ^original] = StripeSandbox.calls(:payment)
+
+    assert %{rows: [[10_000_000, nil, nil, policy]]} =
+             SQL.query!(
+               BillingCore.Repo,
+               """
+               SELECT g.remaining_credits, p.period_end, g.expires_at, g.policy_snapshot
+               FROM billing_one_time_purchases p JOIN credit_grants g ON g.id = p.credit_grant_id
+               WHERE p.billing_account_id = $1 AND p.provider_payment_intent_id = $2
+               """,
+               [account, pi]
+             )
+
+    assert Decimal.equal?(
+             BillingCore.Entitlements.Policy.credit_multiplier(policy, "llm", "other"),
+             1
+           )
+
+    assert {:ok, %{enabled: false}} =
+             OrgAutoTopupWorker.update_personal_settings(account, %{enabled: false})
   end
 
   test "an unknown Stripe outcome retries the same request within the provider key window",

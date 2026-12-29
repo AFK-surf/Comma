@@ -111,6 +111,7 @@ export function useSelectMenuItem(
         label: item.tokenLabel ?? item.label,
         ...(item.description === undefined ? {} : { description: item.description }),
         ...(iconMarkup ? { iconMarkup } : {}),
+        ...(item.tokenVariant === undefined ? {} : { variant: item.tokenVariant }),
         plainText: item.plainText ?? `${menu.registration.trigger}${item.id}`,
         ...(item.data === undefined ? {} : { data: item.data }),
       };

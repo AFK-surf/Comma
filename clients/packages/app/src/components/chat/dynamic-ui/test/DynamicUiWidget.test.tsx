@@ -976,6 +976,97 @@ it("keeps a Home widget's answers and last version while its next version loads"
   view.unmount();
 });
 
+it("starts from what the store has of the reader's answers, and its own goes first", async () => {
+  widgetValue = () => written("Servings");
+  const tile = (stateId: string) => (
+    <DynamicUiWidget
+      answers={{ servings: 7 }}
+      part={part}
+      live
+      groupId="group"
+      workspaceId="workspace"
+      size="large"
+      stateId={stateId}
+    />
+  );
+  const view = render(tile("widget-one"));
+  await waitFor(() => expect(screen.getByText("Servings 7")).toBeTruthy());
+  view.unmount();
+  savedNone = { state: JSON.stringify({ servings: 9 }), cards: null };
+  const again = render(tile("widget-two"));
+  await waitFor(() => expect(screen.getByText("Servings 9")).toBeTruthy());
+  again.unmount();
+});
+
+it("renders CIR v1 natively in live mode without falling back to an iframe", async () => {
+  const cirPayload = {
+    version: 6,
+    format: "cir/1",
+    summary: "CIR Live Summary",
+    consts: [],
+    data: {},
+    state: {},
+    exprs: [],
+    handlers: [],
+    nodes: [{ type: "Text", props: { text: "NATIVE CIR LIVE" } }],
+    root: 0,
+  };
+  const view = render(
+    <DynamicUiWidget
+      part={{
+        ...part,
+        version: 6,
+        summary: "CIR Live Summary",
+        contentId: "blob-cir-live",
+        messageId: "msg-cir-live",
+      }}
+      content={cirPayload}
+      live
+      groupId="group"
+      workspaceId="workspace"
+    />
+  );
+  await waitFor(() =>
+    expect(
+      view.container.querySelector('[data-testid="declarative-ui-view"]')
+    ).not.toBeNull()
+  );
+  expect(screen.getByText("NATIVE CIR LIVE")).toBeTruthy();
+  expect(view.container.querySelector("iframe")).toBeNull();
+  view.unmount();
+});
+
+it("tells Home what the reader did in it without writing device-local dynamicUiState", async () => {
+  widgetValue = () => ({
+    status: "ready",
+    ui: {
+      version: dynamicUiLevel,
+      state: { done: false },
+      view: { type: "toggle", style: "check", label: "Book the train", bind: "done" },
+      summary: "To do",
+    },
+  });
+  const onAnswers = vi.fn();
+  const view = render(
+    <DynamicUiWidget
+      onAnswers={onAnswers}
+      part={part}
+      live
+      groupId="group"
+      workspaceId="workspace"
+      size="large"
+      stateId="widget-one"
+    />
+  );
+  fireEvent.click(await screen.findByRole("checkbox"));
+  await waitFor(() =>
+    expect(onAnswers).toHaveBeenLastCalledWith(expect.objectContaining({ done: true }))
+  );
+  // Mounted Home widgets use Core widget records as SSOT, never device-local dynamicUiState.
+  expect(savedKeys()).toHaveLength(0);
+  view.unmount();
+});
+
 it("shows a widget of this client's runtime level and the summary of one above it", async () => {
   const view = render(
     <DynamicUiWidget

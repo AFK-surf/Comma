@@ -525,7 +525,7 @@ export const makeGuestModeModel = Effect.gen(function* () {
       yield* browser.copy(tenantId);
       yield* update((current) => ({ ...current, copiedTenantId: tenantId }));
     }).pipe(Effect.ignore),
-    openFreeRouterModels: links.select("free-models"),
+    openFreeRouterModels: links.openFreeRouterModels,
     reviewPolicy: Effect.gen(function* () {
       const current = yield* SubscriptionRef.get(state);
       if (!current.policy) return;

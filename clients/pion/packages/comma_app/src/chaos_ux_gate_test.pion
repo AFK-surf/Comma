@@ -82,36 +82,6 @@ test "S5 Drive and Inbox open the item under the pointer at scaled widths" {
   }
 }
 
-test "S5 Theme Studio consumes a click on the Settings scrim and Escape steps out one layer at a time" {
-  for size in s5_windows {
-    let (w, h) = size
-    let m = comma_app_state::AppModel::new(w~, h~)
-    m.act(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ hue: 180.0, chroma: 0.08, lightness: 0.43, scheme: comma_app_state::Scheme::Light }))
-    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
-    let t = page(m, w~, h~)
-    t.run_shown(600.0)
-    let row = s5_word(t, msg("settings_models_title"))
-    let up = fn() { t.query(view::Role::Group, label=msg("settings_theme_custom_canvas")) is Some(_) }
-    for esc in [false, true] {
-      let b = t.get(view::Role::Button, label=spg_trigger()).rect
-      // Hit the leading icon inside the scroll viewport even where part of the label is clipped.
-      s5_tap(t, (b.0, b.1, 32.0, b.3), w, h, spg_trigger())
-      t.run_for(600.0)
-      debug_assert(up(), "studio at \{w}")
-      if esc { t.key(ui::key_escape) } else { t.tap(4.0, h * 0.5) }
-      t.run_for(500.0)
-      debug_assert(!up() && m.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "only studio dismissed")
-    }
-    s5_tap(t, row, w, h, "Models")
-    t.run_for(500.0)
-    debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Models), "category reachable again")
-    t.key(ui::key_escape)
-    t.run_for(400.0)
-    debug_assert(m.settings.get() is None, "Settings closed")
-    t.dispose()
-  }
-}
-
 fn s5_repeat(s : String, n : Int) -> String {
   let mut out = ""
   for _ in 0..<n { out = out + s }

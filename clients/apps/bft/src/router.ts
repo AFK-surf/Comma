@@ -125,6 +125,7 @@ export type BftRoute =
     }
   | { name: "personal-link" }
   | { name: "cli-login"; code?: string }
+  | { name: "team-onboarding" }
   | { name: "onboarding"; step: BftWizardStep }
   | { name: "unknown" };
 
@@ -244,6 +245,9 @@ export function matchRoute(pathname: string): BftRoute {
           legacySection: legacy[1],
         };
       }
+    }
+    if (path === "/onboarding/team" || path.startsWith("/onboarding/team/")) {
+      return { name: "team-onboarding" };
     }
     const wizard = /^\/onboarding(?:\/(profile|integrations))?$/.exec(path);
     if (wizard) {

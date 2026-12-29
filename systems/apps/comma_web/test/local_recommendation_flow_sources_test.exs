@@ -2187,7 +2187,7 @@ defmodule CommaWeb.LocalRecommendationFlowSourcesTest do
     assert {:ok, _} =
              CommaWeb.Proactive.act(
                %{"action" => "notify", "key" => sig_key, "request_id" => "sig-notify-1"},
-               router_ctx
+               CommaWeb.ProactiveTurn.handoff(router_ctx, sig_key)
              )
 
     # Active meeting right now (back-to-back with the upcoming meeting starting in 20 min).

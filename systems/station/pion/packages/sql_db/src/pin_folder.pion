@@ -1,0 +1,26 @@
+import "base_codec"
+
+/// Missing, null and empty mean a top-level pin. None is a malformed request.
+pub fn pin_folder(value : base_codec::Json) -> Option[base_codec::Json] {
+  match value {
+    Null => Some(base_codec::json_null())
+    Str(id) => {
+      if id == "" { return Some(base_codec::json_null()) }
+      if id.length() > 64 { return None }
+      for i in 0..<id.length() {
+        let c = id.code_unit_at(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) { return None }
+      }
+      Some(value)
+    }
+    _ => None
+  }
+}
+
+pub let PUT_PIN : String = "INSERT INTO pins(viewer,session,at,folder) VALUES(?1,?2,?3,?4) ON CONFLICT(viewer,session) DO UPDATE SET folder=excluded.folder"
+
+pub fn pin_answer(key : base_codec::Json, pinned : Bool, folder : base_codec::Json) -> base_codec::Json {
+  let fields = [("session", key), ("pinned", base_codec::json_bool(pinned))]
+  if pinned { fields.push(("folder", folder)) }
+  base_codec::json_obj(fields)
+}

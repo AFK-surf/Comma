@@ -1,35 +1,10 @@
+import userEvent from "@testing-library/user-event";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
-import { fireEvent, render, screen } from "@comma/test-utils/render";
+import { render, screen } from "@comma/test-utils/render";
 import { SettingsPanel } from "@comma/ui/components/settings-panel";
 import type { BillingPlan } from "@comma/core-client";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { teamsSignupUrl, useUsageBillingCategory } from "../useUsageBillingCategory";
-
-const openExternal = vi.hoisted(() => vi.fn(async () => undefined));
-const activeChannel = vi.hoisted(() => ({
-  current: "prod" as "prod" | "staging" | "dev",
-}));
-
-vi.mock("../../../nativePlatformActions", () => ({
-  openNativePlatformExternalUrl: openExternal,
-  openNativePlatformExternalUrlFromUserAction: vi.fn(async () => undefined),
-}));
-
-vi.mock("@comma/config", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@comma/config")>();
-  return {
-    ...actual,
-    getActiveCommaConfig: () => ({
-      ...actual.getActiveCommaConfig(),
-      channel: activeChannel.current,
-    }),
-  };
-});
-
-afterEach(() => {
-  openExternal.mockClear();
-  activeChannel.current = "prod";
-});
+import { describe, expect, it, vi } from "vitest";
+import { useUsageBillingCategory } from "../useUsageBillingCategory";
 
 const hostedSubscriptionPlan: BillingPlan = {
   plan_key: "comma_pro_plus:1:month",
@@ -38,29 +13,26 @@ const hostedSubscriptionPlan: BillingPlan = {
   name: "Comma Pro Plus",
   currency: "usd",
   amount_minor: 8000,
-  grant_credits: 80_000_000,
+  grant_credits: 100_000_000,
   mode: "subscription",
   billing_period: "month",
 };
 
-const creditPackPlan: BillingPlan = {
-  plan_key: "comma_addon_4m:1:once",
-  package_code: "comma_addon_4m",
-  package_version: "1",
-  name: "Comma 4M Credit Pack",
-  currency: "usd",
-  amount_minor: 499,
-  grant_credits: 4_000_000,
-  mode: "payment",
-  billing_period: "once",
-};
-
 function BillingHarness() {
   const category = useUsageBillingCategory(true);
-  return <SettingsPanel sections={[...category.sections]} title={category.label} />;
+  return (
+    <>
+      <SettingsPanel sections={[...category.sections]} title={category.label} />
+      {category.overlay}
+    </>
+  );
 }
 
-function renderBilling(plans: BillingPlan[], summary: Record<string, unknown> = {}) {
+function renderBilling(
+  plans: BillingPlan[],
+  summary: Record<string, unknown> = {},
+  calls: (name: string, params: unknown) => unknown = () => null
+) {
   const core = createScriptedCore({
     values: (topic) => {
       if (topic.topic === "workspace") {
@@ -84,69 +56,10 @@ function renderBilling(plans: BillingPlan[], summary: Record<string, unknown> = 
       }
       return undefined;
     },
-    calls: () => null,
+    calls,
   });
   return render(core.wrap(<BillingHarness />));
 }
-
-describe("teamsSignupUrl", () => {
-  it("maps prod, staging, and dev channels with optional zh-CN locale", () => {
-    expect(teamsSignupUrl("prod", false)).toBe(
-      "https://teams.bridge.surf/signup/teams?from=personal"
-    );
-    expect(teamsSignupUrl("prod", true)).toBe(
-      "https://teams.bridge.surf/signup/teams?from=personal&locale=zh_Hans"
-    );
-    expect(teamsSignupUrl("staging", false)).toBe(
-      "https://teams-staging.bridge.surf/signup/teams?from=personal"
-    );
-    expect(teamsSignupUrl("staging", true)).toBe(
-      "https://teams-staging.bridge.surf/signup/teams?from=personal&locale=zh_Hans"
-    );
-    const devUrl = new URL(teamsSignupUrl("dev", false));
-    expect(devUrl.protocol).toBe("http:");
-    expect(devUrl.hostname).toBe("127.0.0.1");
-    expect(devUrl.port).toBe(String(4101));
-    expect(devUrl.pathname).toBe("/signup/teams");
-    expect(devUrl.searchParams.get("from")).toBe("personal");
-    expect(devUrl.searchParams.get("locale")).toBeNull();
-
-    const devZhUrl = new URL(teamsSignupUrl("dev", true));
-    expect(devZhUrl.protocol).toBe("http:");
-    expect(devZhUrl.hostname).toBe("127.0.0.1");
-    expect(devZhUrl.port).toBe(String(4101));
-    expect(devZhUrl.pathname).toBe("/signup/teams");
-    expect(devZhUrl.searchParams.get("from")).toBe("personal");
-    expect(devZhUrl.searchParams.get("locale")).toBe("zh_Hans");
-  });
-});
-
-describe("useUsageBillingCategory Comma for Teams section", () => {
-  it("shows Comma for Teams at the end when hosted subscription plans exist and opens the channel URL", async () => {
-    activeChannel.current = "staging";
-    renderBilling([hostedSubscriptionPlan, creditPackPlan]);
-
-    expect(await screen.findByText("Comma for Teams")).toBeVisible();
-    expect(screen.getByText("Buy seats for your team")).toBeVisible();
-
-    fireEvent.click(screen.getByRole("button", { name: "Buy seats" }));
-    expect(openExternal).toHaveBeenCalledWith(
-      "https://teams-staging.bridge.surf/signup/teams?from=personal"
-    );
-  });
-
-  it("hides Comma for Teams when no hosted subscription plan is present", async () => {
-    renderBilling([creditPackPlan]);
-    expect(await screen.findByText("No subscription plans available.")).toBeVisible();
-    expect(screen.queryByText("Comma for Teams")).not.toBeInTheDocument();
-  });
-
-  it("hides Comma for Teams when the catalog is empty (self-hosted)", async () => {
-    renderBilling([]);
-    expect(await screen.findByText("No subscription plans available.")).toBeVisible();
-    expect(screen.queryByText("Comma for Teams")).not.toBeInTheDocument();
-  });
-});
 
 const personalPlan: BillingPlan = {
   plan_key: "comma_personal_monthly_v1",
@@ -162,7 +75,127 @@ const personalPlan: BillingPlan = {
   apple_product_id: null,
 };
 
+const personalV2Plan: BillingPlan = {
+  ...personalPlan,
+  plan_key: "comma_personal_monthly_v2",
+  package_version: "v2",
+  grant_credits: 10_000_000,
+};
+
 describe("useUsageBillingCategory with the monthly personal catalog", () => {
+  it("opens balance details without adding a settings row", async () => {
+    const { container } = renderBilling([personalV2Plan]);
+    const details = await screen.findByRole("button", { name: "View details" });
+    const rowCount = container.querySelectorAll('[data-slot="settings-row"]').length;
+
+    await userEvent.click(details);
+
+    expect(
+      await screen.findByRole("dialog", { name: "Credit balance details" })
+    ).toBeVisible();
+    expect(container.querySelectorAll('[data-slot="settings-row"]')).toHaveLength(
+      rowCount
+    );
+  });
+
+  it("saves a decimal auto top-up threshold as whole microcredits", async () => {
+    const packVersion = "permanent-pack-v1";
+    const saved = {
+      enabled: true,
+      threshold_credits: 1_000,
+      pack_version: packVersion,
+      monthly_cap_credits: 10_000_000,
+    };
+    const calls = vi.fn((name: string, _params: unknown) =>
+      name === "billing.getAutoTopup" ? saved : { ...saved, threshold_credits: 2_010 }
+    );
+    renderBilling(
+      [
+        {
+          ...personalV2Plan,
+          name: "10,000 credits",
+          plan_key: "credits-10",
+          package_code: "comma_credits",
+          package_version: packVersion,
+          mode: "payment",
+          grant_period: "permanent",
+          amount_minor: 1_000,
+        },
+      ],
+      {},
+      calls
+    );
+
+    await userEvent.click(await screen.findByRole("button", { name: "Manage" }));
+    const threshold = await screen.findByRole("spinbutton", {
+      name: "Trigger threshold (credits)",
+    });
+    await userEvent.clear(threshold);
+    await userEvent.type(threshold, "2.01");
+    const save = screen.getByRole("button", { name: "Save" });
+    expect(save).toBeEnabled();
+    await userEvent.click(save);
+
+    expect(calls).toHaveBeenCalledWith("billing.setAutoTopup", {
+      workspace: "ws-1",
+      settings: { ...saved, threshold_credits: 2_010 },
+    });
+  });
+
+  it("shows the Personal v2 allowance and DeepSeek Flash value", async () => {
+    renderBilling([
+      personalV2Plan,
+      { ...hostedSubscriptionPlan, grant_credits: 10_000_000 },
+    ]);
+
+    expect(
+      await screen.findByText(
+        "$9.90 / month + tax · 10,000 credits / month · DeepSeek Flash at 0.125× (up to $80)"
+      )
+    ).toBeVisible();
+    expect(
+      screen.getByText("$80.00 / month + tax · 10,000 credits ($10) every month")
+    ).toBeVisible();
+  });
+
+  it("explains the new cycle and which credits stay before a paid upgrade", async () => {
+    renderBilling(
+      [personalV2Plan, hostedSubscriptionPlan],
+      {
+        active_subscription: {
+          package_code: personalV2Plan.package_code,
+          package_version: personalV2Plan.package_version,
+          status: "active",
+          source_id: "sub_personal",
+          provider: "stripe",
+          plan: personalV2Plan,
+        },
+      },
+      (name) =>
+        name === "billing.previewChange"
+          ? {
+              request: "upgrade-quote",
+              preview: {
+                effect: "upgrade",
+                amount_minor: 8000,
+                currency: "usd",
+                proration_date: 1_798_761_600,
+                current_price_id: "price_personal",
+                period_end: 1_798_761_600,
+              },
+            }
+          : null
+    );
+
+    await userEvent.click(await screen.findByRole("button", { name: "Change plan" }));
+
+    expect(
+      await screen.findByRole("dialog", { name: "Confirm plan change" })
+    ).toHaveAccessibleDescription(
+      "Pay $80.00 now to start a new monthly billing cycle today. After payment, remaining subscription credits from your current cycle are replaced with the full new plan allowance (credit packs and welcome credits stay). Any scheduled downgrade is cancelled."
+    );
+  });
+
   it("shows the plan's price before tax and its credits, with no period switch and no credit packs", async () => {
     renderBilling([personalPlan]);
 
@@ -175,6 +208,23 @@ describe("useUsageBillingCategory with the monthly personal catalog", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByText("Buy credits")).not.toBeInTheDocument();
     expect(screen.queryByText("No credit packs available.")).not.toBeInTheDocument();
+  });
+
+  it("offers a neutral plan change and omits the quarterly team-seat purchase", async () => {
+    renderBilling([personalPlan, hostedSubscriptionPlan], {
+      active_subscription: {
+        package_code: personalPlan.package_code,
+        package_version: personalPlan.package_version,
+        status: "active",
+        source_id: "sub_personal",
+        provider: "stripe",
+        plan: personalPlan,
+      },
+    });
+
+    expect(await screen.findByRole("button", { name: "Change plan" })).toBeEnabled();
+    expect(screen.queryByText("Comma for Teams")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Buy seats" })).not.toBeInTheDocument();
   });
 
   it("keeps an annual subscriber's plan, renewal and portal when only the monthly plan is sold", async () => {
@@ -243,6 +293,56 @@ describe("useUsageBillingCategory with the monthly personal catalog", () => {
     ).toBeNull();
   });
 
+  it("previews an in-place upgrade from a retired monthly plan", async () => {
+    const legacy = { ...hostedSubscriptionPlan, plan_key: "staging_pro_plus_v1" };
+    const ultra = {
+      ...hostedSubscriptionPlan,
+      plan_key: "staging_ultra_monthly_2027_01",
+      package_code: "comma_ultra",
+      package_version: "2027-01-monthly",
+      name: "Comma Ultra",
+      amount_minor: 50000,
+      grant_credits: 500_000_000,
+    };
+    const calls: string[] = [];
+    renderBilling(
+      [ultra],
+      {
+        active_subscription: {
+          package_code: legacy.package_code,
+          package_version: legacy.package_version,
+          status: "active",
+          source_id: "sub_retired",
+          provider: "stripe",
+          plan: legacy,
+        },
+      },
+      (name) => {
+        calls.push(name);
+        if (name === "billing.previewChange")
+          return {
+            request: "upgrade-quote",
+            preview: {
+              effect: "upgrade",
+              amount_minor: 50000,
+              currency: "usd",
+              proration_date: 1_798_761_600,
+              current_price_id: "price_legacy",
+              period_end: 1_798_761_600,
+            },
+          };
+        return null;
+      }
+    );
+
+    await userEvent.click(await screen.findByRole("button", { name: "Upgrade" }));
+    expect(
+      await screen.findByRole("dialog", { name: "Confirm plan change" })
+    ).toBeVisible();
+    expect(calls).toContain("billing.previewChange");
+    expect(calls).not.toContain("billing.checkout");
+  });
+
   it("keeps the expiry of packs bought before once packs are no longer sold", async () => {
     renderBilling([personalPlan], {
       active_grants: [
@@ -260,6 +360,7 @@ describe("useUsageBillingCategory with the monthly personal catalog", () => {
       ],
     });
 
+    await userEvent.click(await screen.findByRole("button", { name: "View details" }));
     expect(await screen.findByText("Purchased credits expire")).toBeVisible();
     expect(screen.getByText("2027-01-01 00:00 UTC")).toBeVisible();
     expect(screen.queryByText("Buy credits")).not.toBeInTheDocument();
@@ -414,6 +515,7 @@ describe("useUsageBillingCategory subscription credit expiry", () => {
       ],
     });
 
+    await userEvent.click(await screen.findByRole("button", { name: "View details" }));
     expect(
       await screen.findByText(/Subscription credits expire Jan 1, 2027/u)
     ).toBeVisible();
@@ -438,7 +540,8 @@ describe("useUsageBillingCategory subscription credit expiry", () => {
       ],
     });
 
-    expect(await screen.findByText("Personal · Current balance")).toBeVisible();
+    await userEvent.click(await screen.findByRole("button", { name: "View details" }));
+    expect(await screen.findByText("Subscription credits")).toBeVisible();
     expect(screen.queryByText(/Subscription credits expire/u)).not.toBeInTheDocument();
   });
 });

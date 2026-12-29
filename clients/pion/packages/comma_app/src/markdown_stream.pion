@@ -1181,7 +1181,7 @@ fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
 // headings, lists, quotes) in one bubble, ended by a rule, which is not drawn; a container in one of its own; a code
 // block, a Mermaid diagram or a table stands on its own, its own figure with no bubble round it; each slot `.node-slot + .node-slot` apart. As its words grow, what changed of it alone is made.
 // `anchor_out`: the bubbles there are. `cards`: as `md_block_one`'s, never within a container.
-fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::AppModel, anchor_out? : Array[view::View], cards? : () -> Bool) -> Unit {
+fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::AppModel, anchor_out? : Array[view::View], cards? : () -> Bool, first_bubble_over? : (view::View, () -> Bool) -> Unit) -> Unit {
   // (each bubble and each figure standing on its own (`.markdown-stream-bubble`, a code block's and a table's too), what
   // was made again let go of)
   let anchor = fn(v : view::View) {
@@ -1250,6 +1250,11 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
             }
         }
       })
+    }, over?=match first_bubble_over {
+      Some(f) => Some(fn(b : view::View) {
+        f(b, fn() { let gs = (part.groups)(); gs.length() > 0 && gs[0].id == first.id })
+      })
+      None => None
     })
     anchor(bubble)
   })
@@ -1313,7 +1318,7 @@ fn static_md_info(items : Array[(Bool, comma_protocol::ChatBlock)]) -> StaticMdI
 }
 
 // Renders immutable Markdown directly without MarkdownStream, memo_by, or nested each_batched reconcilers.
-fn markdown_static_node(parent : view::View, items : Array[(Bool, comma_protocol::ChatBlock)], model? : comma_app_state::AppModel, anchor_out? : Array[view::View], bubble_wide? : (Double) -> Unit, cards? : () -> Bool) -> Unit {
+fn markdown_static_node(parent : view::View, items : Array[(Bool, comma_protocol::ChatBlock)], model? : comma_app_state::AppModel, anchor_out? : Array[view::View], bubble_wide? : (Double) -> Unit, cards? : () -> Bool, first_bubble_out? : (view::View) -> Unit) -> Unit {
   if items.length() == 0 {
     return
   }
@@ -1368,7 +1373,7 @@ fn markdown_static_node(parent : view::View, items : Array[(Bool, comma_protocol
           prev_k = kj
           chat_block_one(b, blk, top, code_ground=bubble_code_ground, model?=model, cards?=cards)
         }
-      }, wide?=bubble_wide)
+      }, wide?=bubble_wide, over?=if group_idx == 1 { first_bubble_out } else { None })
       let _ = bubble.margin(view::Live::Is((0.0, g_top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
       push_anchor(bubble)
       i = end

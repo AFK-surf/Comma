@@ -322,7 +322,7 @@ test "R2 P0-1 & P1-8: legacy actor never empty, 15-field HLC interop, and node_m
     z_index: 7,
     asset: BoardAsset::{ ..BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-a.png" },
     video: Some(BoardVideoMeta::new(5000)),
-    pending_task: Some(PendingTask::{ task_id: "t1", action: "upscale", status: "running", prompt: None, error: None }),
+    pending_task: Some(PendingTask::{ task_id: "t1", action: "upscale", status: "running", prompt: None, error: None, source_cropped: false }),
     updated_at_ms: 2000L,
   }, format_hlc(2000L, 0, "alice"))
   let remote_n = stamp_node_field_hlcs(Some(base_n), BoardNode::{

@@ -9,8 +9,7 @@ import {
   BillingStatus,
   BillingTable,
   BillingTime,
-  formatUsd,
-  usdCredits,
+  creditAmount,
 } from "./billingView";
 import { DialogError } from "./dialogs";
 import { formatInteger, formatUtcDayRange } from "./format";
@@ -55,9 +54,6 @@ function defaultPeriodOf(data: BillingAudit): DefaultPeriod | null {
   return label ? { start, end, label } : null;
 }
 
-const money = (amount: string | null) =>
-  amount === null ? t.noValue : formatUsd(Number(amount));
-
 /** The UTC calendar day of an instant, as a date field holds it. */
 const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -73,6 +69,8 @@ export function SettingsBillingAudit({
   swarms: readonly { id: string; name: string }[];
 }) {
   const api = useApi();
+  const [view, setView] = useState<"ranking" | "audit">("ranking");
+  const viewId = useId();
   const [range, setRange] = useState("period");
   const [dates, setDates] = useState({ start: "", end: "" });
   const [model, setModel] = useState("");
@@ -82,8 +80,12 @@ export function SettingsBillingAudit({
     `billing:audit:${org}:${JSON.stringify(filters)}`,
     (signal) => api.billingAudit(org, filters, signal)
   );
+  const [ranking, setRanking] = useState<BillingAudit | null>(null);
   const [shown, setShown] = useState<BillingAudit | null>(null);
-  if (resource.state === "ready" && resource.data !== shown) setShown(resource.data);
+  if (resource.state === "ready" && resource.data !== shown) {
+    setShown(resource.data);
+    if (Object.keys(filters).length === 0) setRanking(resource.data);
+  }
   // Read off the default window's answer, and kept while another range is shown.
   const [period, setPeriod] = useState<DefaultPeriod | null>(null);
   if (
@@ -182,119 +184,157 @@ export function SettingsBillingAudit({
 
   const rows = members.state === "ready" ? members.data.members : [];
   return (
-    <FormSection
-      id="usage-audit"
-      title={t.audit}
-      action={
-        shown && resource.state !== "error" && shown.summary.total.row_count > 0 ? (
-          <div className="bft-billing-actions">
-            <a
-              className="bft-btn bft-btn-sm"
-              href={billingAuditExportHref(org, exportFilters(shown), "csv")}
-              download
-            >
-              {t.csv}
-            </a>
-            <a
-              className="bft-btn bft-btn-sm"
-              href={billingAuditExportHref(org, exportFilters(shown), "json")}
-              download
-            >
-              {t.json}
-            </a>
-          </div>
-        ) : null
-      }
-    >
-      <div className="bft-billing-fields bft-billing-filters">
-        <Dropdown
-          className="bft-form-field"
-          items={rangesFor(period)}
-          label={t.dateRange}
-          size="sm"
-          value={range}
-          onChange={chooseRange}
-        />
-        <BillingPicker
-          label={t.source}
-          empty={t.allSources}
-          value={source}
-          options={[
-            { id: "team_workspace", label: t.teamWorkspace },
-            { id: "swarm", label: t.allSwarms },
-            ...swarms.map((swarm) => ({
-              id: swarm.id,
-              label: swarm.name,
-              detail: t.swarm,
-            })),
-          ]}
-          onChange={chooseSource}
-        />
-        <BillingPicker
-          label={t.member}
-          empty={t.allMembers}
-          value={filters.member_user_id ?? ""}
-          options={rows.map((row) => ({
-            id: row.user_id,
-            label: personLabel(row.name, row.email),
-            ...(row.name && row.email ? { detail: row.email } : {}),
-          }))}
-          onChange={(member) =>
-            setFilters((current) => ({ ...current, member_user_id: member || null }))
-          }
-        />
-        <BillingPicker
-          label={t.model}
-          empty={t.allModels}
-          value={model}
-          options={knownModels
-            .filter((row) => row.model !== null)
-            .map((row) => ({
-              label: row.model ?? t.unattributed,
-              id: modelKey(row),
-              ...(row.provider ? { detail: row.provider } : {}),
-            }))}
-          allowId={/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,255}$/}
-          typedLabel={t.useModel}
-          onChange={chooseModel}
-        />
-      </div>
-      {range === "custom" ? (
-        <div className="bft-billing-fields">
-          <InputField
-            label={t.from}
-            type="date"
-            fieldSize="sm"
-            value={dates.start}
-            onChange={(event) => changeDates({ start: event.target.value })}
-            wrapperClassName="bft-form-field"
-          />
-          <InputField
-            label={t.to}
-            type="date"
-            fieldSize="sm"
-            value={dates.end}
-            onChange={(event) => changeDates({ end: event.target.value })}
-            wrapperClassName="bft-form-field"
-          />
-        </div>
-      ) : null}
-      <DialogError message={invalid ? t.datesInvalid : undefined} />
-      {resource.state === "error" ? (
-        <ErrorState onRetry={retry} />
-      ) : shown ? (
-        <div aria-busy={resource.state === "loading"} className="bft-form">
-          <AuditResults
-            data={shown}
-            org={org}
-            period={range === "period" ? period?.label : undefined}
-            key={dataKey(shown)}
-          />
-        </div>
+    <>
+      <fieldset className="bft-billing-switch" aria-label={t.usageDetails}>
+        <Button
+          aria-pressed={view === "ranking"}
+          hierarchy="tertiary-gray"
+          onPress={() => setView("ranking")}
+          size="medium"
+        >
+          {t.byMember}
+        </Button>
+        <Button
+          aria-pressed={view === "audit"}
+          hierarchy="tertiary-gray"
+          onPress={() => setView("audit")}
+          size="medium"
+        >
+          {t.audit}
+        </Button>
+      </fieldset>
+      {view === "ranking" ? (
+        <section aria-labelledby={viewId}>
+          <h2 className="sr-only" id={viewId}>
+            {t.byMember}
+          </h2>
+          {ranking ? (
+            <MemberRanking data={ranking} />
+          ) : resource.state === "error" ? (
+            <ErrorState onRetry={retry} />
+          ) : (
+            <Skeleton height={32} />
+          )}
+        </section>
       ) : (
-        <Skeleton height={32} />
+        <FormSection
+          id="usage-audit"
+          title={t.audit}
+          action={
+            shown && resource.state !== "error" && shown.summary.total.row_count > 0 ? (
+              <div className="bft-billing-actions">
+                <a
+                  className="bft-btn bft-btn-sm"
+                  href={billingAuditExportHref(org, exportFilters(shown), "csv")}
+                  download
+                >
+                  {t.csv}
+                </a>
+                <a
+                  className="bft-btn bft-btn-sm"
+                  href={billingAuditExportHref(org, exportFilters(shown), "json")}
+                  download
+                >
+                  {t.json}
+                </a>
+              </div>
+            ) : null
+          }
+        >
+          <div className="bft-billing-fields bft-billing-filters">
+            <Dropdown
+              className="bft-form-field"
+              items={rangesFor(period)}
+              label={t.dateRange}
+              size="sm"
+              value={range}
+              onChange={chooseRange}
+            />
+            <BillingPicker
+              label={t.source}
+              empty={t.allSources}
+              value={source}
+              options={[
+                { id: "team_workspace", label: t.teamWorkspace },
+                { id: "swarm", label: t.allSwarms },
+                ...swarms.map((swarm) => ({
+                  id: swarm.id,
+                  label: swarm.name,
+                  detail: t.swarm,
+                })),
+              ]}
+              onChange={chooseSource}
+            />
+            <BillingPicker
+              label={t.member}
+              empty={t.allMembers}
+              value={filters.member_user_id ?? ""}
+              options={rows.map((row) => ({
+                id: row.user_id,
+                label: personLabel(row.name, row.email),
+                ...(row.name && row.email ? { detail: row.email } : {}),
+              }))}
+              onChange={(member) =>
+                setFilters((current) => ({
+                  ...current,
+                  member_user_id: member || null,
+                }))
+              }
+            />
+            <BillingPicker
+              label={t.model}
+              empty={t.allModels}
+              value={model}
+              options={knownModels
+                .filter((row) => row.model !== null)
+                .map((row) => ({
+                  label: row.model ?? t.unattributed,
+                  id: modelKey(row),
+                  ...(row.provider ? { detail: row.provider } : {}),
+                }))}
+              allowId={/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,255}$/}
+              typedLabel={t.useModel}
+              onChange={chooseModel}
+            />
+          </div>
+          {range === "custom" ? (
+            <div className="bft-billing-fields">
+              <InputField
+                label={t.from}
+                type="date"
+                fieldSize="sm"
+                value={dates.start}
+                onChange={(event) => changeDates({ start: event.target.value })}
+                wrapperClassName="bft-form-field"
+              />
+              <InputField
+                label={t.to}
+                type="date"
+                fieldSize="sm"
+                value={dates.end}
+                onChange={(event) => changeDates({ end: event.target.value })}
+                wrapperClassName="bft-form-field"
+              />
+            </div>
+          ) : null}
+          <DialogError message={invalid ? t.datesInvalid : undefined} />
+          {resource.state === "error" ? (
+            <ErrorState onRetry={retry} />
+          ) : shown ? (
+            <div aria-busy={resource.state === "loading"} className="bft-form">
+              <AuditResults
+                data={shown}
+                org={org}
+                period={range === "period" ? period?.label : undefined}
+                key={dataKey(shown)}
+              />
+            </div>
+          ) : (
+            <Skeleton height={32} />
+          )}
+        </FormSection>
       )}
-    </FormSection>
+    </>
   );
 }
 
@@ -320,7 +360,7 @@ function AuditResults({
   const write = useWrite();
   const [page, setPage] = useState(data);
   const [positions, setPositions] = useState<string[]>([]);
-  const { total, by_member, by_swarm, by_model } = data.summary;
+  const { total, by_swarm, by_model } = data.summary;
   const applied = data.filters;
   const navigate = (next: string[]) => {
     const cursor = next.at(-1);
@@ -350,43 +390,17 @@ function AuditResults({
       <div className="bft-billing-total">
         <p className="bft-billing-balance-label">{t.charged}</p>
         <p className="bft-billing-total-line">
-          <span className="bft-billing-total-main">{money(total.usd_amount)}</span>
+          <span className="bft-billing-total-main">
+            {creditAmount(total.charged_credits)}
+          </span>
           <span>{t.entries(formatInteger(total.row_count), total.row_count)}</span>
           {period ? <span>{period}</span> : null}
           {total.grace_credits > 0 ? (
             <span data-tone="warn">
-              {t.beyondBalance(usdCredits(total.grace_credits))}
+              {t.beyondBalance(creditAmount(total.grace_credits))}
             </span>
           ) : null}
         </p>
-      </div>
-      <div className="bft-billing-fields bft-billing-breakdowns">
-        {/* A breakdown by what is already filtered repeats the total. */}
-        {applied.member_user_id ? null : (
-          <AuditBreakdown
-            title={t.byMember}
-            rows={memberBreakdown(by_member, total)}
-            all
-          />
-        )}
-        {applied.project_id || applied.source === "team_workspace" ? null : (
-          <AuditBreakdown
-            title={t.bySwarm}
-            rows={by_swarm.map((row) => ({
-              label: row.swarm_name ?? t.unattributed,
-              amount: row.usd_amount,
-            }))}
-          />
-        )}
-        {applied.model ? null : (
-          <AuditBreakdown
-            title={t.byModel}
-            rows={by_model.map((row) => ({
-              label: row.model ?? t.unattributed,
-              amount: row.usd_amount,
-            }))}
-          />
-        )}
       </div>
       <BillingTable
         label={t.audit}
@@ -426,7 +440,7 @@ function AuditResults({
               ) : null}
             </td>
             <td className="bft-billing-num">
-              {money(row.usd_amount)}
+              {creditAmount(row.charged_credits)}
               {row.status === "charged" ? null : (
                 <div>
                   <BillingStatus status={row.status} />
@@ -436,6 +450,29 @@ function AuditResults({
           </tr>
         ))}
       </BillingTable>
+      <details>
+        <summary>{t.auditBreakdown}</summary>
+        <div className="bft-billing-fields bft-billing-breakdowns">
+          {applied.project_id || applied.source === "team_workspace" ? null : (
+            <AuditBreakdown
+              title={t.bySwarm}
+              rows={by_swarm.map((row) => ({
+                label: row.swarm_name ?? t.unattributed,
+                amount: row.charged_credits,
+              }))}
+            />
+          )}
+          {applied.model ? null : (
+            <AuditBreakdown
+              title={t.byModel}
+              rows={by_model.map((row) => ({
+                label: row.model ?? t.unattributed,
+                amount: row.charged_credits,
+              }))}
+            />
+          )}
+        </div>
+      </details>
       <DialogError message={write.error} />
       {positions.length || nextCursor ? (
         <div className="bft-billing-pager">
@@ -479,14 +516,11 @@ function Email({ address }: { address: string }) {
   );
 }
 
-type BreakdownRow = { label: string; amount: string | null };
+type BreakdownRow = { label: string; amount: number };
 
 type MemberRow = BillingAudit["summary"]["by_member"][number];
 const sumCredits = (list: readonly MemberRow[]) =>
   list.reduce((sum, row) => sum + row.charged_credits, 0);
-const sumUsd = (list: readonly MemberRow[]) =>
-  list.reduce((sum, row) => sum + Number(row.usd_amount ?? 0), 0);
-
 /**
  * The top members, the org's own unassigned charges, and the rest as one row: the rows add up to the total.
  */
@@ -499,28 +533,48 @@ export function memberBreakdown(
   const listed = unassigned ? [...top, unassigned] : top;
   const out: BreakdownRow[] = top.map((row) => ({
     label: memberLabel(row),
-    amount: row.usd_amount,
+    amount: row.charged_credits,
   }));
-  if (total.charged_credits > sumCredits(listed) && total.usd_amount !== null)
+  if (total.charged_credits > sumCredits(listed))
     out.push({
       label: t.otherMembers,
-      amount: String(Math.max(0, Number(total.usd_amount) - sumUsd(listed))),
+      amount: total.charged_credits - sumCredits(listed),
     });
   if (unassigned)
-    out.push({ label: t.unassignedMember, amount: unassigned.usd_amount });
+    out.push({ label: t.unassignedMember, amount: unassigned.charged_credits });
   return out;
 }
 
-function AuditBreakdown({
-  title,
-  rows,
-  all = false,
-}: {
-  title: string;
-  rows: BreakdownRow[];
-  /** Every row, not the first five. */
-  all?: boolean;
-}) {
+function MemberRanking({ data }: { data: BillingAudit }) {
+  const { by_member, total } = data.summary;
+  const rows = memberBreakdown(by_member, total);
+  if (!rows.length) return <p className="bft-form-section-note">{t.noUsage}</p>;
+  const largest = Math.max(1, ...rows.map((row) => row.amount));
+  const percent = new Intl.NumberFormat(undefined, { style: "percent" });
+  return (
+    <>
+      <p className="bft-form-section-note">{creditAmount(total.charged_credits)}</p>
+      <ul className="bft-list bft-setting-rows">
+        {rows.map((row, index) => (
+          <li className="bft-billing-ranking-row" key={index}>
+            <span>{row.label}</span>
+            <span aria-hidden="true" className="bft-billing-ranking-track">
+              <span style={{ width: `${(row.amount * 100) / largest}%` }} />
+            </span>
+            <span className="bft-billing-num">
+              {creditAmount(row.amount)}{" "}
+              {total.charged_credits > 0
+                ? `(${percent.format(row.amount / total.charged_credits)})`
+                : null}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function AuditBreakdown({ title, rows }: { title: string; rows: BreakdownRow[] }) {
   const headingId = useId();
   if (!rows.length) return null;
   return (
@@ -529,10 +583,10 @@ function AuditBreakdown({
         {title}
       </h3>
       <ul className="bft-list bft-setting-rows">
-        {(all ? rows : rows.slice(0, 5)).map((row, index) => (
+        {rows.slice(0, 5).map((row, index) => (
           <li className="bft-setting-row bft-billing-breakdown" key={index}>
             <span>{row.label}</span>
-            <span className="bft-billing-num">{money(row.amount)}</span>
+            <span className="bft-billing-num">{creditAmount(row.amount)}</span>
           </li>
         ))}
       </ul>

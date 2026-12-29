@@ -1,0 +1,719 @@
+import "base_codec"
+import "crypto"
+import "fs"
+import "host_runtime"
+import "json"
+import "station_tasks_core"
+import "thread"
+
+/// True iff `method` is one of the 5 SP-5a core `task.*` RPC methods wired end-to-end.
+pub fn is_sp5a_task_method(method : String) -> Bool {
+  method == "task.invite" ||
+  method == "task.put" ||
+  method == "task.status" ||
+  method == "task.history" ||
+  method == "task.leave"
+}
+
+enum TasksRuntimeCmd {
+  Arrived(Int64,Result[(Option[String],String),String])
+  Dispatch(String, String, String, String, Bool, Channel[Result[String, String]])
+  ResolveCodingWorkspace(String, String, String, Channel[Result[Option[String], String]])
+  Hello(String, Channel[Result[String, String]])
+  Wake
+  CancelPeer(String)
+  Started(String, Option[String])
+  Record(String, String, Bool, Option[Int64], Channel[Result[Option[String], String]])
+  Finished(String, station_tasks_core::TurnExecOutcome)
+  Shutdown(Channel[Unit])
+}
+
+/// Process-wide per-`<data_dir>` SP-5a runtime owning ONE `TaskEngine` (`<data_dir>/station.db` v12)
+/// on a dedicated owner thread and ONE `LocalAdminServer` (`<data_dir>/run/local-admin.{sock|pipe}`)
+/// on a dedicated background serving thread.
+struct StationTasksRuntime {
+  world : World
+  data_dir : String
+  local_admin_addr : String
+  cmd_ch : Channel[TasksRuntimeCmd]
+  engine_thread : thread::Thread
+  la_stop_flag : AtomicInt
+  la_stop_handle : station_tasks_core::LocalAdminStopHandle
+  la_thread : thread::Thread
+  door : AgentsDoor
+  stopped : AtomicInt
+}
+
+struct StationTasksSlot {
+  runtime : Option[StationTasksRuntime]
+  ref_count : Int
+}
+
+fn station_tasks_slot_empty() -> StationTasksSlot {
+  StationTasksSlot::{ runtime: None, ref_count: 0 }
+}
+
+fn shutdown_engine_actor(cmd_ch : Channel[TasksRuntimeCmd], engine_thread : thread::Thread) -> Unit {
+  let ack_ch : Channel[Unit] = Channel::new(1)
+  if cmd_ch.send(TasksRuntimeCmd::Shutdown(ack_ch)) {
+    let _ = ack_ch.recv()
+  }
+  cmd_ch.close()
+  engine_thread.join()
+}
+
+fn configured_workspaces(w : World, data_dir : String) -> Array[station_tasks_core::LocalWorkspaceState] {
+  let result : Array[station_tasks_core::LocalWorkspaceState] = []
+  let seen : Map[String,Bool] = Map::new()
+  let files = scan_regular_instance_files(w,fs::join(fs::join(data_dir,"connector"),"instances")).unwrap_or([])
+  for file in files {
+    match json::parse(file.raw) {
+      Ok(doc) => {
+        let id = extract_workspace_id_from_instance_doc(doc)
+        if id != "" && seen.get(id) is None {
+          seen.set(id,true)
+          result.push(station_tasks_core::LocalWorkspaceState::{ workspace_id:id,runtimes:[] })
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  result
+}
+
+fn station_tasks_runtime_start(
+  w : World,
+  data_dir : String,
+  posts : TaskOutboundBridge,
+  coding : CodingManager,
+  logins : TaskLoginsManager,
+  test_overrides : Mutex[TaskRunnerTestOverrides],
+) -> Result[StationTasksRuntime, String] {
+  let token = station_tasks_core::ensure_local_admin_token(w, data_dir, None)?
+  match coding.begin(w) {
+    Ok(_) => ()
+    Err(e) => return Err("coding begin failed: " + e)
+  }
+
+  let cmd_ch : Channel[TasksRuntimeCmd] = Channel::new(64)
+  let door = start_agents_door(w, cmd_ch, posts, coding, logins, test_overrides)?
+  let runner = door.runner
+  let ready_ch : Channel[Result[Unit, String]] = Channel::new(1)
+  let w_e = w
+  let dir_e = data_dir
+  let ch_e = cmd_ch
+  let rdy_e = ready_ch
+  let engine_job = fn() {
+    let clock_fn = fn() -> Int64 { clock_now_ms(w_e) }
+    let engine = match station_tasks_core::TaskEngine::open(
+      w_e,
+      dir_e,
+      clock_fn,
+      station_tasks_core::noop_turn_executor(),
+    ) {
+      Ok(eng) => eng
+      Err(e) => {
+        let _ = rdy_e.send(Err(e))
+        return
+      }
+    }
+    // The launcher needs ready before it can stop the previous owner.
+    let mut recovery_pending = false
+    let mut recovery_error : Option[String] = None
+    match engine.recover_stale_turns() {
+      Err(e) if e.message == "owner_held" => recovery_pending = true
+      Err(e) => {
+        let _ = engine.close()
+        let _ = rdy_e.send(Err(e.message))
+        return
+      }
+      Ok(_) => ()
+    }
+    let transfers = Transfers::{running:Map::new(),retry:Map::new()}
+    let active : Map[String, ClaimedTask] = Map::new()
+    let notices : Map[String, thread::Thread] = Map::new()
+    let mut closing : Option[Channel[Unit]] = None
+    let _ = rdy_e.send(Ok(()))
+    let mut wake = !recovery_pending
+    while true {
+      if wake && closing is None && recovery_error is None {
+        wake = false
+        if recovery_pending {
+          match engine.recover_stale_turns() {
+            Ok(_) => recovery_pending = false
+            Err(e) if e.message == "owner_held" => ()
+            Err(e) => {
+              // Ready has already been sent. Surface the error to callers
+              // and keep serving Shutdown without starting any turns.
+              recovery_error = Some(e.message)
+              continue
+            }
+          }
+        }
+        if !recovery_pending { transfers.wake(w_e,dir_e,engine,runner.posts,ch_e); runner.wake(w_e, dir_e, ch_e, engine, active) }
+      }
+      let cmd = if recovery_pending && recovery_error is None {
+        match ch_e.recv_timeout(100L) {
+          Ok(v) => v
+          Err(_) => { wake = true; continue }
+        }
+      } else if closing is None && transfers.retry.length()>0 && transfers.running.length()<8 {
+        match ch_e.recv_timeout(transfers.next_wait()) { Ok(v) => v; Err(_) => { wake=true; continue } }
+      } else { ch_e.recv() }
+      match cmd {
+        Some(TasksRuntimeCmd::Arrived(tid,result)) => {
+          transfers.finish(engine,runner.posts,tid,result)
+          wake=true
+        }
+        Some(TasksRuntimeCmd::CancelPeer(peer)) => {
+          transfers.cancel(peer)
+          for id in active.keys() {
+            match active.get(id) {
+              Some(a) if a.binding.launch.peer == peer => a.binding.cancel.store(1)
+              _ => ()
+            }
+          }
+        }
+        None => break
+        Some(TasksRuntimeCmd::Dispatch(peer, method, params_json, account_workspace, managed, reply_ch)) => {
+          match recovery_error {
+            Some(reason) => { let _ = reply_ch.send(Err(reason)); continue }
+            None => ()
+          }
+          let params_val = match base_codec::json_parse(params_json) {
+            Ok(v) => v
+            Err(_) => base_codec::json_obj([])
+          }
+          // P1-2: validate `start.repo` up front before `task.invite` creates or updates a session,
+          // only when coding checkout is enabled by a non-empty sandbox token (mirrors Node `tasks.ts:1150-1161`).
+          let coding_enabled = coding.is_enabled()
+          let mut invite_repo : Option[CodingRepo] = None
+          if method == "task.invite" && coding_enabled {
+            match json::parse(params_json) {
+              Ok(jparams) => {
+                match json_get_field(jparams, "start") {
+                  Some(start_v) => {
+                    match parse_coding_repo_from_start(start_v) {
+                      Ok(r_opt) => invite_repo = r_opt
+                      Err(msg) => {
+                        let _ = reply_ch.send(Err(msg))
+                        continue
+                      }
+                    }
+                  }
+                  None => ()
+                }
+              }
+              Err(_) => ()
+            }
+          }
+          // Write-Once per `session_id` + Rollback Unlink hook for coding `task.invite(start.repo)`:
+          // atomically persists `coding_pending.json` ONLY when newly created (never overwrites an
+          // existing session's intent), and unlinks the freshly-created marker if SQLite rolls back.
+          let created_pending : Array[String] = []
+          let before_invite_commit : Option[(String, Bool) -> Result[Option[String], String]] = match invite_repo {
+            Some(repo) =>
+            Some(fn(skey : String, _is_new : Bool) -> Result[Option[String], String] {
+              let default_ws = fs::join(
+                fs::join(fs::join(dir_e, "sessions"), crypto::sha256_hex(skey.to_bytes())),
+                "workspace",
+              )
+              match coding.prepare_before_commit(w_e, default_ws, repo) {
+                Ok(created_opt) => {
+                  match created_opt {
+                    Some(p) => created_pending.push(p)
+                    None => ()
+                  }
+                  Ok(Some(default_ws))
+                }
+                Err(e) => Err(e)
+              }
+            })
+            None => None
+          }
+          let dispatched = if method == "task.read" {
+            engine.local_task_read(params_val)
+          } else if method == "task.say" {
+            engine.local_task_say(peer, params_val)
+          } else {
+            engine.dispatch(
+              peer,
+              method,
+              params_val,
+              resolve_profile = Some(fn(req, signals) {
+                resolve_task_profile_selection(w_e, dir_e, peer, account_workspace, managed, req, signals)
+              }),
+              before_invite_commit = before_invite_commit,
+              defer_turns = true,
+              on_empty = fn(tid) {
+                match transfers.running.get(tid) {
+                  Some(pair) => pair.0.stop.store(1)
+                  None => ()
+                }
+                let _ = transfers.retry.remove(tid)
+              },
+            )
+          }
+          match dispatched {
+            Ok(res) => {
+              // Start async serialized checkout AFTER the DB commit has succeeded with `coding_pending.json` on disk.
+              match invite_repo {
+                Some(repo) => {
+                  let skey = station_tasks_core::jget_trimmed_str(res, "session")
+                  if skey != "" {
+                    let ws = engine.session_workspace(skey)
+                    if ws != "" {
+                      coding.start_prepare(w_e, fs::join(dir_e, "repos"), skey, ws, repo, ch_e)
+                    }
+                  }
+                }
+                None => ()
+              }
+              let _ = reply_ch.send(Ok(base_codec::json_stringify(res)))
+              if method == "task.leave" || method == "task.invite" {
+                for id in active.keys() {
+                  match active.get(id) {
+                    Some(a) if !engine.hub().is_turn_active(a.begun.req.session_key, a.begun.req.generation) => a.binding.cancel.store(1)
+                    _ => ()
+                  }
+                }
+              }
+              if method == "task.put" || method == "task.invite" || method == "task.say" { wake = true }
+            }
+            Err(err) => {
+              for p in created_pending {
+                coding.rollback_created_pending(w_e, p)
+              }
+              let _ = reply_ch.send(Err(err.message))
+            }
+          }
+        }
+        Some(TasksRuntimeCmd::ResolveCodingWorkspace(peer, task, asked_slot, reply_ch)) => {
+          match recovery_error {
+            Some(reason) => { let _ = reply_ch.send(Err(reason)); continue }
+            None => ()
+          }
+          match engine.resolve_coding_workspace(peer, task, asked_slot) {
+            Ok(ws) => { let _ = reply_ch.send(Ok(ws)) }
+            Err(err) => { let _ = reply_ch.send(Err(err.message)) }
+          }
+        }
+        Some(TasksRuntimeCmd::Hello(peer, reply_ch)) => {
+          match recovery_error {
+            Some(reason) => { let _ = reply_ch.send(Err(reason)); continue }
+            None => ()
+          }
+          match engine.hello_payload(peer) {
+            Ok(res) => {
+              let _ = reply_ch.send(Ok(base_codec::json_stringify(res)))
+            }
+            Err(err) => {
+              let _ = reply_ch.send(Err(err.message))
+            }
+          }
+        }
+        Some(TasksRuntimeCmd::Wake) => wake = true
+        Some(TasksRuntimeCmd::Started(id, resume)) => {
+          match active.get(id) {
+            Some(a) => {
+              if engine.started_agent(a.begun, resume) is Err(_) { a.binding.cancel.store(1) }
+            }
+            None => ()
+          }
+        }
+        Some(TasksRuntimeCmd::Record(id, raw, is_post, seq, reply)) => {
+          let result : Result[Option[String], String] = match active.get(id) {
+            Some(a) if a.binding.cancel.load() == 0 => {
+              let args = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => base_codec::json_obj([]) }
+              let res = engine.record_tool(a.begun, args, seq, a.binding.launch.through, is_post = is_post)
+              if res is Ok(_) {
+                if is_post || seq is Some(_) { a.binding.posted.store(1) }
+                let kind = station_tasks_core::jget_trimmed_str(args, "kind")
+                if kind != "" { a.declared = station_tasks_core::parse_declared(kind, station_tasks_core::jget_int64(args, "seconds").unwrap_or(0L).to_int()) }
+              }
+              res
+            }
+            _ => Err("turn closed")
+          }
+          let _ = reply.send(result)
+        }
+        Some(TasksRuntimeCmd::Finished(id, out)) => {
+          runner.bindings.with_lock(fn(m) { let _ = m.remove(id) })
+          match active.get(id) {
+            Some(a) => {
+              let b = a.binding
+              let failed = match out {
+                station_tasks_core::TurnExecOutcome::CannotStart(_) | station_tasks_core::TurnExecOutcome::Failed(_) => true
+                _ => false
+              }
+              match notices.get(id) {
+                Some(th) => { th.join(); let _ = notices.remove(id) }
+                None => if failed && b.cancel.load() == 0 && b.posted.load() == 0 && runner.stop.load() == 0 {
+                  let posts_n = runner.posts
+                  let cmd_n = ch_e
+                  let start = out is station_tasks_core::TurnExecOutcome::CannotStart(_)
+                  let job = fn() { send_notice(posts_n, b, start, cmd_n, out) }
+                  match thread::start(move job) {
+                    Ok(th) => { notices.set(id, th); continue }
+                    Err(_) => ()
+                  }
+                }
+              }
+              let final_out = if b.cancel.load() != 0 { station_tasks_core::TurnExecOutcome::Cancelled } else {
+                match out { station_tasks_core::TurnExecOutcome::Completed(_) => station_tasks_core::TurnExecOutcome::Completed(a.declared); _ => out }
+              }
+              let _ = engine.hub().finish_turn(b.launch.session, b.launch.generation, a.begun.turn_token, final_out)
+              let _ = active.remove(id)
+              if !(out is station_tasks_core::TurnExecOutcome::CannotStart(_)) { wake = true }
+            }
+            None => ()
+          }
+        }
+        Some(TasksRuntimeCmd::Shutdown(ack_ch)) => {
+          closing = Some(ack_ch)
+          transfers.cancel("")
+          for id in active.keys() {
+            match active.get(id) { Some(a) => a.binding.cancel.store(1); None => () }
+          }
+        }
+      }
+      match closing {
+        Some(ack) if transfers.running.length()==0 && active.length() == 0 => {
+          let _ = engine.close()
+          let _ = ack.send(())
+          return
+        }
+        _ => ()
+      }
+    }
+    let _ = engine.close()
+  }
+
+  let engine_thread = match thread::start(move engine_job) {
+    Ok(th) => th
+    Err(e) => { door.close(); return Err("spawn task engine thread failed: " + e.to_string()) }
+  }
+  match ready_ch.recv() {
+    Some(Ok(())) => ()
+    Some(Err(e)) => {
+      door.close()
+      cmd_ch.close()
+      engine_thread.join()
+      return Err(e)
+    }
+    None => {
+      door.close()
+      cmd_ch.close()
+      engine_thread.join()
+      return Err("task engine thread exited before ready")
+    }
+  }
+
+  let la_stop_flag = AtomicInt::new(0)
+  let la_ready_ch : Channel[Result[(station_tasks_core::LocalAdminStopHandle, String), String]] = Channel::new(1)
+  let w_la = w
+  let dir_la = data_dir
+  let tok_la = token
+  let stop_la = la_stop_flag
+  let rdy_la = la_ready_ch
+  let la_job = fn() {
+    let la_clock = fn() -> Int64 { clock_now_ms(w_la) }
+    let la_db = match station_tasks_core::TaskDb::open(w_la, dir_la) {
+      Ok(d) => d
+      Err(e) => {
+        let _ = rdy_la.send(Err(e))
+        return
+      }
+    }
+    let admin = match station_tasks_core::LocalAdmin::new(tok_la, la_clock, configured_workspaces(w_la,dir_la), db=Some(la_db)) {
+      Ok(a) => a
+      Err(e) => {
+        let _ = la_db.close()
+        let _ = rdy_la.send(Err(e))
+        return
+      }
+    }
+    let srv = match station_tasks_core::LocalAdminServer::bind(w_la, dir_la, admin) {
+      Ok(s) => s
+      Err(e) => {
+        let _ = la_db.close()
+        let _ = rdy_la.send(Err(e))
+        return
+      }
+    }
+    let _ = rdy_la.send(Ok((srv.stop_handle(), srv.address())))
+    while stop_la.load() == 0 {
+      let _ = srv.serve_one(250)
+    }
+    let _ = la_db.close()
+  }
+
+  let la_thread = match thread::start(move la_job) {
+    Ok(th) => th
+    Err(e) => {
+      door.stop()
+      shutdown_engine_actor(cmd_ch, engine_thread)
+      release_pump()
+      return Err("spawn local-admin server thread failed: " + e.to_string())
+    }
+  }
+  let (la_stop_handle, la_addr) = match la_ready_ch.recv() {
+    Some(Ok(pair)) => pair
+    Some(Err(e)) => {
+      la_stop_flag.store(1)
+      la_thread.join()
+      door.stop()
+      shutdown_engine_actor(cmd_ch, engine_thread)
+      release_pump()
+      return Err(e)
+    }
+    None => {
+      la_stop_flag.store(1)
+      la_thread.join()
+      door.stop()
+      shutdown_engine_actor(cmd_ch, engine_thread)
+      release_pump()
+      return Err("local-admin server thread exited before ready")
+    }
+  }
+
+  Ok(StationTasksRuntime::{
+    world: w,
+    data_dir,
+    local_admin_addr: la_addr,
+    cmd_ch: cmd_ch,
+    engine_thread: engine_thread,
+    la_stop_flag: la_stop_flag,
+    la_stop_handle: la_stop_handle,
+    la_thread: la_thread,
+    door, stopped: AtomicInt::new(0),
+  })
+}
+
+fn StationTasksRuntime::dispatch_task(
+  self : StationTasksRuntime,
+  peer : String,
+  method : String,
+  params : json::JsonValue,
+  account_workspace : String = "", managed : Bool = false,
+) -> Result[json::JsonValue, String] {
+  if self.stopped.load() != 0 {
+    return Err("task engine is closed")
+  }
+  let params_json = host_runtime::stringify_ecma_json(params)
+  let reply_ch : Channel[Result[String, String]] = Channel::new(1)
+  if !self.cmd_ch.send(TasksRuntimeCmd::Dispatch(peer, method, params_json, account_workspace, managed, reply_ch)) {
+    return Err("task engine is closed")
+  }
+  match reply_ch.recv() {
+    Some(Ok(res_json)) =>
+    match json::parse(res_json) {
+      Ok(v) => Ok(v)
+      Err(e) => Err("invalid task response json: " + e.to_string())
+    }
+    Some(Err(msg)) => Err(msg)
+    None => Err("task engine closed before replying")
+  }
+}
+
+fn StationTasksRuntime::resolve_coding_workspace(
+  self : StationTasksRuntime,
+  peer : String,
+  task : String,
+  asked_slot : String,
+) -> Result[Option[String], String] {
+  if self.stopped.load() != 0 {
+    return Err("task engine is closed")
+  }
+  let reply_ch : Channel[Result[Option[String], String]] = Channel::new(1)
+  if !self.cmd_ch.send(TasksRuntimeCmd::ResolveCodingWorkspace(peer, task, asked_slot, reply_ch)) {
+    return Err("task engine is closed")
+  }
+  match reply_ch.recv() {
+    Some(res) => res
+    None => Err("task engine closed before replying")
+  }
+}
+
+fn StationTasksRuntime::hello_payload(
+  self : StationTasksRuntime,
+  peer : String,
+) -> Result[json::JsonValue, String] {
+  if self.stopped.load() != 0 {
+    return Err("task engine is closed")
+  }
+  let reply_ch : Channel[Result[String, String]] = Channel::new(1)
+  if !self.cmd_ch.send(TasksRuntimeCmd::Hello(peer, reply_ch)) {
+    return Err("task engine is closed")
+  }
+  match reply_ch.recv() {
+    Some(Ok(res_json)) =>
+    match json::parse(res_json) {
+      Ok(v) => Ok(v)
+      Err(e) => Err("invalid task.hello json: " + e.to_string())
+    }
+    Some(Err(msg)) => Err(msg)
+    None => Err("task engine closed before replying")
+  }
+}
+
+fn StationTasksRuntime::stop_and_join(self : StationTasksRuntime) -> Unit {
+  if self.stopped.fetch_add(1) != 0 {
+    return
+  }
+  // Strictly stop -> join -> close for LocalAdminServer, then close TaskEngine.
+  self.la_stop_flag.store(1)
+  self.la_stop_handle.stop()
+  self.la_thread.join()
+  self.la_stop_handle.close_after_join(self.world,self.data_dir)
+  self.door.stop()
+  shutdown_engine_actor(self.cmd_ch, self.engine_thread)
+  self.door.runner.join_all_prep_threads()
+  release_pump()
+}
+
+/// Acquire a ref-counted lease on this `<data_dir>`'s shared `TaskEngine` + `LocalAdminServer`.
+/// Returns `Ok(false)` when `data_dir` is empty.
+pub fn StationDataHub::acquire_tasks_runtime(self : StationDataHub, w : World) -> Result[Bool, String] {
+  if self.data_dir == "" {
+    return Ok(false)
+  }
+  self.tasks_runtime.replace_with(fn(slot) {
+    match slot.runtime {
+      Some(rt) => (StationTasksSlot::{ runtime: Some(rt), ref_count: slot.ref_count + 1 }, Ok(true))
+      None =>
+      match station_tasks_runtime_start(w, self.data_dir, self.posts, self.coding, self.logins, self.test_overrides) {
+        Ok(rt) => (StationTasksSlot::{ runtime: Some(rt), ref_count: 1 }, Ok(true))
+        Err(e) => (slot, Err(e))
+      }
+    }
+  })
+}
+
+/// Release one ref-counted lease on this `<data_dir>`'s shared tasks runtime.
+/// When the last lease is released, stops `LocalAdminServer` (stop -> join -> close) and closes `TaskEngine`.
+pub fn StationDataHub::release_tasks_runtime(self : StationDataHub) -> Unit {
+  let to_stop : Option[StationTasksRuntime] = self.tasks_runtime.replace_with(fn(slot) {
+    if slot.ref_count <= 1 {
+      (station_tasks_slot_empty(), slot.runtime)
+    } else {
+      (StationTasksSlot::{ runtime: slot.runtime, ref_count: slot.ref_count - 1 }, None)
+    }
+  })
+  match to_stop {
+    Some(rt) => {
+      self.logins.cancel_all(rt.world)
+      self.coding.join_all()
+      rt.stop_and_join()
+    }
+    None => ()
+  }
+}
+
+pub fn StationDataHub::has_tasks_runtime(self : StationDataHub) -> Bool {
+  self.tasks_runtime.with_lock(fn(slot) {
+    match slot.runtime {
+      Some(_) => true
+      None => false
+    }
+  })
+}
+
+pub fn StationDataHub::local_admin_address(self : StationDataHub) -> Option[String] {
+  self.tasks_runtime.with_lock(fn(slot) {
+    match slot.runtime {
+      Some(rt) => Some(rt.local_admin_addr)
+      None => None
+    }
+  })
+}
+
+pub fn StationDataHub::dispatch_task(
+  self : StationDataHub,
+  peer : String,
+  method : String,
+  params : json::JsonValue,
+  account_workspace : String = "", managed : Bool = false,
+) -> Result[json::JsonValue, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => rt.dispatch_task(peer, method, params,account_workspace=account_workspace,managed=managed)
+    None => Err("tasks engine is not ready")
+  }
+}
+
+pub fn StationDataHub::resolve_coding_workspace(
+  self : StationDataHub,
+  peer : String,
+  task : String,
+  asked_slot : String,
+) -> Result[Option[String], String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => rt.resolve_coding_workspace(peer, task, asked_slot)
+    None => Err("tasks engine is not ready")
+  }
+}
+
+pub fn StationDataHub::hello_payload(
+  self : StationDataHub,
+  peer : String,
+) -> Result[json::JsonValue, String] {
+  let rt_opt = self.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => rt.hello_payload(peer)
+    None => Err("tasks engine is not ready")
+  }
+}
+
+/// Build an outbound `task.hello` request frame aligned with `connector.ts:1389` & `tasks.ts:369`.
+pub fn build_task_hello_message(req_id : String, hello_val : json::JsonValue) -> host_runtime::ConnectorMessage {
+  let tasks_arr = match json_get_field(hello_val, "tasks") {
+    Some(v) => v
+    None => json::JsonValue::JArr([])
+  }
+  let params = json::JsonValue::JObj([
+    json::field("method", json::JsonValue::JStr("task.hello")),
+    json::field("tasks", tasks_arr),
+  ])
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(req_id)),
+      json::field("type", json::JsonValue::JStr("request")),
+      json::field("method", json::JsonValue::JStr("task.hello")),
+      json::field("params", params),
+    ],
+    Option::None,
+  )
+}
+
+/// RAII-style lifecycle guard owned by `host_main run` (or tests) for a `<data_dir>`'s shared
+/// `TaskEngine` + `LocalAdminServer`.
+pub struct StationTasksHubGuard {
+  hub : StationDataHub
+  released : AtomicInt
+}
+
+/// Start (or attach to) the single `<data_dir>` `TaskEngine` + `LocalAdminServer` owned by `StationDataHub`.
+pub fn start_station_tasks_hub(w : World, data_dir : String) -> Result[StationTasksHubGuard, String] {
+  let hub = acquire_station_data_hub(data_dir)
+  match hub.acquire_tasks_runtime(w) {
+    Ok(true) => Ok(StationTasksHubGuard::{ hub: hub, released: AtomicInt::new(0) })
+    Ok(false) => Err("data_dir is required")
+    Err(e) => Err(e)
+  }
+}
+
+pub fn StationTasksHubGuard::local_admin_address(self : StationTasksHubGuard) -> String {
+  match self.hub.local_admin_address() {
+    Some(a) => a
+    None => ""
+  }
+}
+
+pub fn StationTasksHubGuard::stop_and_join(self : StationTasksHubGuard) -> Unit {
+  if self.released.fetch_add(1) != 0 {
+    return
+  }
+  self.hub.release_tasks_runtime()
+}

@@ -33,6 +33,9 @@ fn md_role() -> comma_tokens::TypeRole {
 // (ChatTranscriptView+Rows: a bubble keeps 42 clear of the far side)
 let bubble_clear : Double = 42.0
 
+// (the row under the messages: the media being made)
+let media_tail_key : String = "__media_tail__"
+
 ///|
 /// The gap before a message from `from` after one from `prev` (ChatTranscriptView.spacing: the same sender 6, a reply
 /// under its prompt 12, a new turn 20).
@@ -208,6 +211,16 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
         comma_app_state::Part::Said(words) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { words }, md_role(), ink_primary, wrap=true) }) }
         comma_app_state::Part::Quote(q) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { q }, md_role(), ink_tertiary, wrap=true) }) }
         comma_app_state::Part::AttachedText(_src, txt) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { txt }, md_role(), ink_primary, wrap=true) }) }
+        comma_app_state::Part::WidgetReply(wid, title_snap, _, sub_snap, _) => {
+          let _ = agent_bubble(col, fn(b : view::View) {
+            let disp = b.memo_by(fn() { comma_app::widget_reply_display(model, wid, title_snap, sub_snap) }, fn(a, b) { a == b })
+            let _ = b.gap(view::Live::Is(comma_tokens::space_xxs))
+            let _ = comma_app::words_node(b, fn() { disp().0 }, md_role(), ink_primary, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
+            b.show(fn() { disp().1 != "" }, at_once=true, fn(sub : view::View) -> Unit {
+              let _ = comma_app::words_node(sub, fn() { disp().1 }, comma_tokens::type_small, ink_tertiary, max_lines=1)
+            })
+          })
+        }
         comma_app_state::Part::Card(c) => chat_card(col, model, c)
         comma_app_state::Part::Proactive(_) | comma_app_state::Part::CopyBody(_) | comma_app_state::Part::Pieces(_, _) => ()
         comma_app_state::Part::MemberChange(status, user) => comma_app::member_change_line(col, model, "", status, user)
@@ -237,9 +250,10 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
 /// who wrote it over its first bubble (ChatTranscriptView+Rows: Comma for the Router's `delegator`, else Worker;
 /// `.footnote` in textTertiary, 13 in, 6 over the bubble). `foot` the room the composer takes under it. The
 /// scroller's node.
-pub fn transcript(parent : view::View, messages : () -> Array[comma_app_state::Message], model : comma_app_state::AppModel, open : (String) -> Unit, foot~ : () -> Double = fn() { 0.0 }, task~ : Bool = false, covered~ : () -> Bool = fn() { false }) -> view::View {
+pub fn transcript(parent : view::View, messages : () -> Array[comma_app_state::Message], model : comma_app_state::AppModel, open : (String) -> Unit, foot~ : () -> Double = fn() { 0.0 }, task~ : Bool = false, thread~ : String = "home", covered~ : () -> Bool = fn() { false }) -> view::View {
   parent.box(fn(frame : view::View) -> Unit {
     let _ = frame.fill()
+    let media = comma_app::ChatMediaTracker::attach(frame, model, thread, messages)
     let scroll = view::Scroll::list()
     let place : view::ListPlace[String] = view::ListPlace::new()
     let lane = frame.box(fn(lane : view::View) -> Unit {
@@ -257,9 +271,17 @@ pub fn transcript(parent : view::View, messages : () -> Array[comma_app_state::M
           keys.push(message.id)
           by_id.set(message.id, i)
         }
+        if media.awaits() {
+          keys.push(media_tail_key)
+        }
         (ms, keys, by_id)
-      }, fn(before, after) { before.0 == after.0 })
+      }, fn(before, after) { before.0 == after.0 && before.1.length() == after.1.length() })
       let _ = lane.scrolls_window(scroll, fn() { indexed().1 }, fn(row : view::View, id : String) -> Unit {
+        if id == media_tail_key {
+          let _ = row.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).min_width(view::Live::Is(Some(0.0)))
+          comma_app::chat_media_generating_slot(row)
+          return
+        }
         row.switch_by(fn() {
           let (ms, _, by_id) = indexed()
           match by_id.get(id) {
@@ -334,6 +356,19 @@ fn transcript_row(slot : view::View, m : comma_app_state::Message, top : Double,
             })
           })
         }
+        comma_app_state::Part::WidgetReply(wid, title_snap, _, sub_snap, _) => {
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+            let _ = row.box(fn(b : view::View) -> Unit {
+              let disp = b.memo_by(fn() { comma_app::widget_reply_display(model, wid, title_snap, sub_snap) }, fn(a, b) { a == b })
+              let _ = b.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+              let _ = comma_app::words_node(b, fn() { disp().0 }, comma_tokens::type_mini, ink_primary, weight=comma_tokens::weight_medium, max_lines=1)
+              b.show(fn() { disp().1 != "" }, at_once=true, fn(sv : view::View) -> Unit {
+                let _ = comma_app::words_node(sv, fn() { disp().1 }, comma_tokens::type_mini, ink_tertiary, max_lines=1)
+              })
+            })
+          })
+        }
         comma_app_state::Part::TaskMention(before, id, after) => {
           slot.switch_by(fn() { comma_app_state::find_task(model.tasks.get(), id) }, fn(sv : view::View, found : Option[comma_app_state::TaskItem]) -> Unit {
             let label = match found { Some(t) => t.title; None => id }
@@ -343,6 +378,9 @@ fn transcript_row(slot : view::View, m : comma_app_state::Message, top : Double,
         _ => ()
       }
     }
+    slot.show(fn() { model.files_of(m.id).length() > 0 }, fn(fv : view::View) -> Unit {
+      comma_app::message_files_node(fv, model, m.id, mine=true)
+    })
   } else {
     let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End)))
     // (in a Task the agent's gutter, 32, its avatar at the foot of a run's last message: AgentAvatar 24 matching
@@ -361,6 +399,9 @@ fn transcript_row(slot : view::View, m : comma_app_state::Message, top : Double,
         let _ = comma_app::words_node(body, fn() { comma_phone::actor_name(m.from) }, type_footnote, ink_tertiary).padding(view::Live::Is((13.0, 0.0, 0.0, 0.0)))
       }
       let _ = agent_message(body, m, model, open)
+      body.show(fn() { model.files_of(m.id).length() > 0 }, fn(fv : view::View) -> Unit {
+        comma_app::message_files_node(fv, model, m.id, mine=false)
+      })
     })
   }
 }
@@ -659,7 +700,7 @@ pub fn task_sheet(parent : view::View, m : comma_app_state::AppModel, nav : Mobi
         })
         let _ = bar_button(h, comma_icons::outlined_dot_grid_1x_3_horizontal, comma_app::en_zh("Task actions", "任务操作"), fn() { comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) }) })
       })
-      let _ = transcript(sh, fn() { m.thread_messages(id) }, m, fn(other : String) { nav.open_task(other) }, task=true)
+      let _ = transcript(sh, fn() { m.thread_messages(id) }, m, fn(other : String) { nav.open_task(other) }, task=true, thread=id)
       let _ = sh.box(fn(c : view::View) -> Unit {
         let _ = c.padding(view::Live::By(fn() { (0.0, 0.0, 0.0, safe_bottom()) })).shrink(view::Live::Is(0.0))
         c.switch_by(fn() { m.ui.workspace_id.get() }, fn(slot : view::View, workspace : String) {

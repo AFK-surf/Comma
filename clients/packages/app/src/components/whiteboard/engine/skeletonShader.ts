@@ -1,7 +1,8 @@
 /**
  * GPU look of a whiteboard card while its task runs (frosted normal-map clouds
  * and a rising Comma brand-blue OKLCH light wave) and while its finished image comes in
- * (a bottom-to-top refraction wave that un-blurs into the sharp image).
+ * (a bottom-to-top refraction wave that un-blurs into the sharp image). The chat
+ * also draws its video placeholder here (`media-placeholder.glsl`).
  *
  * One shared offscreen WebGL canvas per renderer, created only when a card
  * needs it. Its size is fixed at creation; each card renders into the
@@ -16,12 +17,19 @@
  * (`whiteboard_skeleton.pion`), §3.
  */
 
+import { MEDIA_PLACEHOLDER_GLSL } from "./mediaPlaceholderShader.generated";
 import { WHITEBOARD_NORMAL_MAP_PNG_DATA_URL } from "./whiteboardNormalMap.generated";
 
 /** Long edge, in device px, of a loading card's render. */
 export const SKELETON_LOADING_MAX_PX = 192;
 /** Long edge, in device px, of a revealing card's render. */
 export const SKELETON_REVEAL_MAX_PX = 768;
+/** Width, in device px, of a video placeholder's render: twice its widest box. */
+export const SKELETON_MEDIA_MAX_PX = 768;
+/** A video placeholder's ribs are sharp across and soft along: it renders an eighth of its height. */
+const VIDEO_VERTICAL_SCALE = 0.125;
+/** The shader's clock starts over after this many seconds: a whole number of every light's and cloud's periods. */
+const SKELETON_CLOCK_WRAP_S = 14_000;
 /**
  * Side of the shared offscreen GL canvas: an atlas every card of a frame renders
  * into before any is copied. Sized once, never resized.
@@ -32,6 +40,16 @@ export const SKELETON_MIN_SHADED_PX = 4;
 
 /** Period of the loading wave, in seconds. */
 const WAVE_PERIOD_S = 2.8;
+/** Period of a video placeholder's light, in seconds (`ML_PERIOD`). */
+const MEDIA_PERIOD_S = 1.6;
+
+/**
+ * What the shader draws: an image being made, an image coming in, a video from
+ * being made to uncovered. The last leaves what it uncovers transparent, so its
+ * canvas is cleared before each copy.
+ */
+export const SKELETON_MODE = { image: 0, reveal: 1, video: 2 } as const;
+export type SkeletonMode = (typeof SKELETON_MODE)[keyof typeof SKELETON_MODE];
 
 export type SkeletonImageSource = HTMLImageElement | HTMLCanvasElement | ImageBitmap;
 
@@ -52,9 +70,8 @@ export interface SkeletonDrawParams {
   w: number;
   h: number;
   dpr: number;
-  /** 0 = running skeleton, 1 = reveal. */
-  mode: 0 | 1;
-  /** Linear reveal progress in [0, 1]; ignored in mode 0. */
+  mode: SkeletonMode;
+  /** Linear progress in [0, 1] of the reveal, or of a video's landing (0 while it is made). */
   revealP: number;
   reducedMotion: boolean;
   image: SkeletonImageSource | null;
@@ -81,6 +98,10 @@ export interface WhiteboardSkeletonShaderOptions {
   onReady?: () => void;
   /** Makes the offscreen canvas; tests pass `() => null` to force the fallback. */
   createCanvas?: () => HTMLCanvasElement | null;
+  /** A canvas the page shows: `paint` draws one card over all of it. No atlas, no copy. */
+  canvas?: HTMLCanvasElement;
+  /** Draws the Canvas2D stand-in only: WebGL did not work on this page. */
+  flat?: boolean;
 }
 
 /** Deterministic per-card phase in [0, 1) from the node id (FNV-1a). */
@@ -98,8 +119,13 @@ export function skeletonRenderSize(
   w: number,
   h: number,
   dpr: number,
-  mode: 0 | 1
+  mode: SkeletonMode
 ): { drawW: number; drawH: number } {
+  if (mode === SKELETON_MODE.video) {
+    const drawW = Math.max(1, Math.min(SKELETON_MEDIA_MAX_PX, Math.round(w * dpr)));
+    const drawH = Math.round((drawW / Math.max(w, 1)) * h * VIDEO_VERTICAL_SCALE);
+    return { drawW, drawH: Math.max(1, Math.min(SKELETON_MEDIA_MAX_PX, drawH)) };
+  }
   const cap = mode === 0 ? SKELETON_LOADING_MAX_PX : SKELETON_REVEAL_MAX_PX;
   const pw = Math.max(1, w * dpr);
   const ph = Math.max(1, h * dpr);
@@ -126,6 +152,7 @@ void main(){v_uv=vec2((a_p.x*.5+.5)*u_s.x-u_s.z,1.-((a_p.y*.5+.5)*u_s.y-u_s.w));
 // u_p[1] = bg_r, bg_g, bg_b, is_dark
 // u_p[2] = seed, reduced_motion, crop_u0, crop_v0
 // u_p[3] = crop_u1, crop_v1, checker_x, checker_y
+// Video: reveal_p is the landing, u_p[2].zw the card in CSS px.
 const FRAGMENT = `
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -196,14 +223,14 @@ vec3 over_checker(vec4 c,vec2 uv,float dark){
   vec3 b=dark<.5?vec3(.949,.949,.957):vec3(.196,.200,.220);
   return mix(a,b,odd)*(1.-c.a)+c.rgb;
 }
+vec3 frost(vec3 nrm,float hgt,vec3 bg,float dark){
+  float dif=dot(nrm,normalize(vec3(-.32,-.52,.79)));
+  return dark<.5
+    ?mix(bg,vec3(.915,.922,.942),.52)+vec3((hgt-.5)*.11+dif*.045-.035)
+    :mix(bg,vec3(.165,.173,.2),.6)+vec3((hgt-.5)*.075+dif*.035);
+}
 vec3 skeleton(vec2 uv,vec3 nrm,float hgt,float t,float seed,vec3 bg,float dark,float waveAmt){
-  vec3 L0=normalize(vec3(-.32,-.52,.79));
-  vec3 frosted;
-  if(dark<.5){
-    frosted=mix(bg,vec3(.915,.922,.942),.52)+vec3((hgt-.5)*.11+dot(nrm,L0)*.045-.035);
-  }else{
-    frosted=mix(bg,vec3(.165,.173,.2),.6)+vec3((hgt-.5)*.075+dot(nrm,L0)*.035);
-  }
+  vec3 frosted=frost(nrm,hgt,bg,dark);
   float rim=pow(1.-nrm.z,1.8);
   vec3 col=frosted;
   if(waveAmt>.001){
@@ -214,7 +241,7 @@ vec3 skeleton(vec2 uv,vec3 nrm,float hgt,float t,float seed,vec3 bg,float dark,f
     float wd=(uv.y-wy)+nrm.x*.065+(hgt-.5)*.13;
     float env=exp(-(wd*wd)/(.29*.29))*smoothstep(0.,.12,usw)*(1.-smoothstep(.84,1.,usw))*waveAmt;
     if(env>.001){
-      vec3 L=normalize(vec3(.24*sin(t*.7),clamp(wy-uv.y,-.6,.6)-.22,.78));
+      vec3 L=normalize(vec3(.24*sin(t*.7180784),clamp(wy-uv.y,-.6,.6)-.22,.78));
       vec3 Hv=normalize(L+vec3(0.,0.,1.));
       float spec=pow(max(dot(nrm,Hv),0.),8.);
       if(dark<.5){
@@ -232,6 +259,7 @@ vec3 skeleton(vec2 uv,vec3 nrm,float hgt,float t,float seed,vec3 bg,float dark,f
   col+=(dark<.5?.035:.028)*rim*wb_brand_oklch(.16+.32*hgt,.25);
   return col;
 }
+${MEDIA_PLACEHOLDER_GLSL}
 void main(){
   vec2 uv=v_uv;
   float t=u_p[0].x;
@@ -251,6 +279,10 @@ void main(){
   vec2 nxy=nh1.xy*.62+nh2.xy*.38;
   vec3 nrm=normalize(vec3(nxy,sqrt(max(.08,1.-dot(nxy,nxy)))));
   float hgt=nh1.z*.68+nh2.z*.32;
+  if(mode>1.5){
+    gl_FragColor=ml_video(uv,u_p[2].zw,t,rp,frost(nrm,hgt,bg,dark),nrm,hgt,dark,reduced);
+    return;
+  }
   if(mode<.5){
     gl_FragColor=vec4(clamp(skeleton(uv,nrm,hgt,t,seed,bg,dark,1.-reduced),0.,1.),1.);
     return;
@@ -308,7 +340,7 @@ void main(){
 
 interface AtlasSlot {
   frame: number;
-  mode: 0 | 1;
+  mode: SkeletonMode;
   x: number;
   y: number;
   drawW: number;
@@ -369,17 +401,29 @@ const BRAND_CSS = [
   "32, 91, 255",
 ];
 
+/** jsdom has a canvas element but no context implementation; skip it so tests stay quiet. */
+function canDraw(): boolean {
+  return (
+    typeof document !== "undefined" &&
+    !(typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent))
+  );
+}
+
 function defaultCreateCanvas(): HTMLCanvasElement | null {
-  if (typeof document === "undefined") return null;
-  // jsdom has a canvas element but no context implementation; skip it so tests stay quiet.
-  if (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent))
-    return null;
-  return document.createElement("canvas");
+  return canDraw() ? document.createElement("canvas") : null;
+}
+
+/** The frosted tone a card rests on, for a ground with nothing drawn on it yet. */
+export function skeletonGround(bgHex: string, isDark: boolean): string {
+  return rgbCss(frostedBaseRgb(hexToRgb01(bgHex), isDark));
 }
 
 export class WhiteboardSkeletonShader {
   private readonly onReady: (() => void) | undefined;
   private readonly createCanvas: () => HTMLCanvasElement | null;
+  private readonly shown: HTMLCanvasElement | undefined;
+  private readonly flat: boolean;
+  private gl: GL | null = null;
   private gpu: GpuState | null = null;
   private gpuTried = false;
   private normalReady = false;
@@ -408,7 +452,12 @@ export class WhiteboardSkeletonShader {
 
   constructor(options: WhiteboardSkeletonShaderOptions = {}) {
     this.onReady = options.onReady;
-    this.createCanvas = options.createCanvas ?? defaultCreateCanvas;
+    this.shown = options.canvas;
+    this.flat = options.flat === true;
+    const { canvas } = options;
+    this.createCanvas =
+      options.createCanvas ??
+      (canvas ? () => (canDraw() ? canvas : null) : defaultCreateCanvas);
   }
 
   /** True once the WebGL program and the normal map are ready. */
@@ -454,7 +503,7 @@ export class WhiteboardSkeletonShader {
   prepare(p: SkeletonDrawParams): void {
     if (this.disposed || this.atlasFull) return;
     if (p.w < SKELETON_MIN_SHADED_PX || p.h < SKELETON_MIN_SHADED_PX) return;
-    const mode: 0 | 1 = p.mode === 1 && p.image ? 1 : 0;
+    const mode = drawableMode(p);
     if (mode === 1) this.usedThisFrame.add(p.nodeId);
     const gpu = this.ensureGpu();
     if (!gpu || !this.normalReady || gpu.gl.isContextLost()) return;
@@ -469,7 +518,7 @@ export class WhiteboardSkeletonShader {
       ctx.fillRect(p.x, p.y, p.w, p.h);
       return;
     }
-    const mode: 0 | 1 = p.mode === 1 && p.image ? 1 : 0;
+    const mode = drawableMode(p);
     if (mode === 1) this.usedThisFrame.add(p.nodeId);
     const gpu = this.ensureGpu();
     if (gpu && this.normalReady && !gpu.gl.isContextLost()) {
@@ -499,19 +548,64 @@ export class WhiteboardSkeletonShader {
     this.counters.fallbackDraws += 1;
   }
 
+  /** True once the browser took the GL context back; it draws no more. */
+  get isLost(): boolean {
+    return this.gl?.isContextLost() === true;
+  }
+
+  /** True when the page has WebGL but it does not run this shader: a canvas once GL's draws nothing else. */
+  get isUnfit(): boolean {
+    return this.gl !== null && this.gpu === null && !this.disposed && !this.isLost;
+  }
+
+  /**
+   * Draws one card over the whole of the shown canvas (`options.canvas`), whose
+   * pixels are the ones rendered. False while there is nothing to draw it with.
+   */
+  paint(p: SkeletonDrawParams, bgHex: string, isDark: boolean): boolean {
+    const canvas = this.shown;
+    if (this.disposed || !canvas) return false;
+    this.beginFrame(bgHex, isDark);
+    const mode = drawableMode(p);
+    if (mode === 1) this.usedThisFrame.add(p.nodeId);
+    const gpu = this.ensureGpu();
+    if (gpu && (!this.normalReady || this.isLost)) return false;
+    const { drawW, drawH } = skeletonRenderSize(p.w, p.h, p.dpr, mode);
+    if (canvas.width !== drawW || canvas.height !== drawH) {
+      canvas.width = drawW;
+      canvas.height = drawH;
+      this.counters.canvasResizes += 1;
+    }
+    if (gpu) {
+      if (!this.render(gpu, p, mode, 0, 0, drawW, drawH, 0)) return false;
+      this.counters.gpuDraws += 1;
+    } else {
+      const ink = canDraw() ? canvas.getContext("2d") : null;
+      if (!ink) return false;
+      ink.setTransform(drawW / p.w, 0, 0, drawH / p.h, 0, 0);
+      ink.clearRect(0, 0, p.w, p.h);
+      this.drawFallback(ink, p, mode);
+      this.counters.fallbackDraws += 1;
+    }
+    this.endFrame();
+    return true;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    const gpu = this.gpu;
+    const { gl, gpu } = this;
+    this.gl = null;
     this.gpu = null;
-    if (!gpu) return;
-    const { gl } = gpu;
+    if (!gl) return;
     for (const entry of this.images.values()) gl.deleteTexture(entry.texture);
     this.images.clear();
     this.slots.clear();
-    gl.deleteTexture(gpu.normalTex);
-    gl.deleteBuffer(gpu.buffer);
-    gl.deleteProgram(gpu.program);
+    if (gpu) {
+      gl.deleteTexture(gpu.normalTex);
+      gl.deleteBuffer(gpu.buffer);
+      gl.deleteProgram(gpu.program);
+    }
     gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 
@@ -520,18 +614,21 @@ export class WhiteboardSkeletonShader {
   private ensureGpu(): GpuState | null {
     if (this.gpuTried) return this.gpu;
     this.gpuTried = true;
+    if (this.flat) return null;
     const canvas = this.createCanvas();
     if (!canvas) return null;
-    canvas.width = SKELETON_ATLAS_PX;
-    canvas.height = SKELETON_ATLAS_PX;
-    this.counters.canvasResizes += 1;
+    if (!this.shown) {
+      canvas.width = SKELETON_ATLAS_PX;
+      canvas.height = SKELETON_ATLAS_PX;
+      this.counters.canvasResizes += 1;
+    }
     const attrs: WebGLContextAttributes = {
-      alpha: false,
+      alpha: true,
       antialias: false,
       depth: false,
       stencil: false,
       premultipliedAlpha: true,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: !this.shown,
     };
     let gl: GL | null = null;
     try {
@@ -542,6 +639,7 @@ export class WhiteboardSkeletonShader {
       gl = null;
     }
     if (!gl) return null;
+    this.gl = gl;
     const program = linkProgram(gl);
     const buffer = gl.createBuffer();
     const normalTex = gl.createTexture();
@@ -633,46 +731,11 @@ export class WhiteboardSkeletonShader {
   private renderSlot(
     gpu: GpuState,
     p: SkeletonDrawParams,
-    mode: 0 | 1
+    mode: SkeletonMode
   ): AtlasSlot | null {
-    const { gl } = gpu;
     const { drawW, drawH } = skeletonRenderSize(p.w, p.h, p.dpr, mode);
     const pos = this.allocate(drawW + 2, drawH + 2);
-    if (!pos) return null;
-    if (mode === 1) {
-      const tex = this.imageTexture(gpu, p);
-      if (!tex) return null;
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-    }
-    const u = this.params;
-    u[0] = p.reducedMotion ? 0 : (p.nowMs / 1000) % 600;
-    u[1] = mode;
-    u[2] = mode === 1 ? Math.min(1, Math.max(0, p.revealP)) : 0;
-    u[3] = Math.min(4, Math.max(0.25, p.w / Math.max(p.h, 1)));
-    u[4] = this.bg[0];
-    u[5] = this.bg[1];
-    u[6] = this.bg[2];
-    u[7] = this.isDark ? 1 : 0;
-    u[8] = skeletonSeed(p.nodeId);
-    u[9] = p.reducedMotion ? 1 : 0;
-    u[10] = p.crop.u0;
-    u[11] = p.crop.v0;
-    u[12] = p.crop.u1;
-    u[13] = p.crop.v1;
-    u[14] = p.w / 8;
-    u[15] = p.h / 8;
-    gl.uniform4fv(gpu.uParams, u);
-    gl.uniform4f(
-      gpu.uScale,
-      (drawW + 2) / drawW,
-      (drawH + 2) / drawH,
-      1 / drawW,
-      1 / drawH
-    );
-    gl.viewport(pos.x, pos.y, drawW + 2, drawH + 2);
-    gl.scissor(pos.x, pos.y, drawW + 2, drawH + 2);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (!pos || !this.render(gpu, p, mode, pos.x, pos.y, drawW, drawH, 1)) return null;
     let slot = this.slots.get(p.nodeId);
     if (!slot) {
       slot = { frame: 0, mode: 0, x: 0, y: 0, drawW: 0, drawH: 0 };
@@ -686,6 +749,58 @@ export class WhiteboardSkeletonShader {
     slot.drawW = drawW;
     slot.drawH = drawH;
     return slot;
+  }
+
+  /** Draws a card at (`x`, `y`), with `guard` px more of it on each side. False without its image. */
+  private render(
+    gpu: GpuState,
+    p: SkeletonDrawParams,
+    mode: SkeletonMode,
+    x: number,
+    y: number,
+    drawW: number,
+    drawH: number,
+    guard: number
+  ): boolean {
+    const { gl } = gpu;
+    if (mode === 1) {
+      const tex = this.imageTexture(gpu, p);
+      if (!tex) return false;
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+    }
+    const u = this.params;
+    u[0] = p.reducedMotion ? 0 : (p.nowMs / 1000) % SKELETON_CLOCK_WRAP_S;
+    u[1] = mode;
+    u[2] = mode !== 0 ? Math.min(1, Math.max(0, p.revealP)) : 0;
+    u[3] = Math.min(4, Math.max(0.25, p.w / Math.max(p.h, 1)));
+    u[4] = this.bg[0];
+    u[5] = this.bg[1];
+    u[6] = this.bg[2];
+    u[7] = this.isDark ? 1 : 0;
+    u[8] = skeletonSeed(p.nodeId);
+    u[9] = p.reducedMotion ? 1 : 0;
+    u[10] = p.crop.u0;
+    u[11] = p.crop.v0;
+    u[12] = p.crop.u1;
+    u[13] = p.crop.v1;
+    u[14] = p.w / 8;
+    u[15] = p.h / 8;
+    if (mode === SKELETON_MODE.video) {
+      // The placeholder and the message that takes its place are two cards of
+      // one motion: no seed of their own.
+      u[8] = 0;
+      u[10] = p.w;
+      u[11] = p.h;
+    }
+    gl.uniform4fv(gpu.uParams, u);
+    const w = drawW + 2 * guard;
+    const h = drawH + 2 * guard;
+    gl.uniform4f(gpu.uScale, w / drawW, h / drawH, guard / drawW, guard / drawH);
+    gl.viewport(x, y, w, h);
+    gl.scissor(x, y, w, h);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    return true;
   }
 
   /** Shelf-packs a `w × h` region (GL coordinates, origin bottom-left) for this frame. */
@@ -729,9 +844,13 @@ export class WhiteboardSkeletonShader {
   private drawFallback(
     ctx: CanvasRenderingContext2D,
     p: SkeletonDrawParams,
-    mode: 0 | 1
+    mode: SkeletonMode
   ): void {
     const { x, y, w, h } = p;
+    if (mode === SKELETON_MODE.video) {
+      this.drawMediaFallback(ctx, p);
+      return;
+    }
     ctx.fillStyle = this.frostedCss;
     ctx.fillRect(x, y, w, h);
     const t = p.nowMs / 1000;
@@ -788,6 +907,33 @@ export class WhiteboardSkeletonShader {
     ctx.fillStyle = grad;
     ctx.fillRect(x, y, w, h);
   }
+
+  /** Canvas2D stand-in of a video placeholder: frosted tone, a band passing across, uncovered in the same direction. */
+  private drawMediaFallback(
+    ctx: CanvasRenderingContext2D,
+    p: SkeletonDrawParams
+  ): void {
+    const { x, y, w, h } = p;
+    // off at once, to rest at its end, as `ml_gone`
+    const land = smoothstep(0, 1, 1 - Math.pow(1 - Math.min(1, p.revealP), 1.7));
+    if (land >= 1) return;
+    const left = x + w * land;
+    ctx.fillStyle = this.frostedCss;
+    ctx.fillRect(left, y, x + w - left, h);
+    if (p.reducedMotion) return;
+    const at = (((p.nowMs / 1000) % MEDIA_PERIOD_S) / MEDIA_PERIOD_S) * 1.75 - 0.2;
+    const band = ctx.createLinearGradient(x + (at - 0.4) * w, 0, x + (at + 0.1) * w, 0);
+    band.addColorStop(0, `rgba(${BRAND_CSS[2]}, 0)`);
+    band.addColorStop(0.75, `rgba(${BRAND_CSS[2]}, ${this.isDark ? 0.3 : 0.5})`);
+    band.addColorStop(1, `rgba(${BRAND_CSS[2]}, 0)`);
+    ctx.fillStyle = band;
+    ctx.fillRect(left, y, x + w - left, h);
+  }
+}
+
+/** A reveal whose image is not there yet still shows the image being made. */
+function drawableMode(p: SkeletonDrawParams): SkeletonMode {
+  return p.mode === SKELETON_MODE.reveal && !p.image ? SKELETON_MODE.image : p.mode;
 }
 
 function smoothstep(a: number, b: number, x: number): number {

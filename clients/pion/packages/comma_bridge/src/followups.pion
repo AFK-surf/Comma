@@ -89,6 +89,7 @@ struct FollowLink {
   mut meta_seen : Array[comma_app_state::TaskMeta]
   mut mini_apps_ver : (Int, Int, Int)
   mut mini_apps_seen : Array[(String, comma_app_state::TaskMiniApp)]
+  mut media_gen_seen : Array[(comma_app_state::ChatMediaKind, String)]
   mut bans_seen : Option[Array[(String, String)]]
   mut steps_seen : Array[(String, String)]
   mut marks_seen : Array[(String, Int64, Bool)]
@@ -172,6 +173,7 @@ fn FollowLink::new() -> FollowLink {
     meta_seen: [],
     mini_apps_ver: (-1, -1, -1),
     mini_apps_seen: [],
+    media_gen_seen: [],
     bans_seen: None,
     steps_seen: [],
     marks_seen: [],
@@ -235,6 +237,7 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.meta_seen = []
   self.mini_apps_ver = (-1, -1, -1)
   self.mini_apps_seen = []
+  self.media_gen_seen = []
   self.bans_seen = None
   self.steps_seen = []
   self.marks_seen = []
@@ -534,6 +537,10 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
     let uv = s.upcoming_meetings.get()
     let uitems : Array[comma_app_state::UpcomingMeetingItem] = []
     for um in uv.meetings {
+      let attendees : Array[(String, String)] = []
+      for a in um.attendees {
+        attendees.push((a.name, a.email))
+      }
       uitems.push(comma_app_state::UpcomingMeetingItem::{
         id: um.id,
         occurrence_key: um.occurrence_key,
@@ -546,6 +553,7 @@ fn Bridge::followups_from_core(self : Bridge) -> Unit {
         source_toolkit: um.source_toolkit,
         bot_eligible: um.bot_eligible,
         attendee_count: um.attendee_count,
+        attendees,
       })
     }
     let ufeed = comma_app_state::UpcomingMeetingsFeed::{
@@ -1627,6 +1635,7 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
     f.active_workers_seen = active_workers
     self.fed(comma_app_state::MoreFeed::ActiveWorkers(active_workers))
   }
+  self.publish_task_media_gen()
   let failed = core.task_order_failures()
   if failed != f.order_failures {
     if failed > f.order_failures {

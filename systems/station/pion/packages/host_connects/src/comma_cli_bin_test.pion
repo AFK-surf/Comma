@@ -1,0 +1,169 @@
+// Unit and real-shell execution tests for `ensure_comma_on_path` and its Unix/Windows helpers.
+
+import "fs"
+import "proc"
+
+fn comma_bin_env_get(env : Array[String], key : String) -> Option[String] {
+  let prefix = key + "="
+  for item in env {
+    if item.starts_with(prefix) {
+      return Some(item.slice(prefix.length(), item.length()))
+    }
+  }
+  None
+}
+
+test "comma_cli_bin: unix wrapper quoting, permissions, PATH dedup, and real /bin/sh dispatch" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "comma-bin-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data = fs::join(tmp, "data")
+  let tricky_dir = fs::join(tmp, "dir with spaces and 'quote'")
+  assert(fs::create_dir_all(w, tricky_dir).is_ok(), "mkdir tricky_dir")
+  let fake_exe = fs::join(tricky_dir, "comma station's bin")
+  let fake_script = "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n"
+  assert(fs::write_atomic(w, fake_exe, fake_script.to_bytes()).is_ok(), "write fake exe")
+  assert(fs::set_permissions(w, fake_exe, 448).is_ok(), "chmod fake exe")
+
+  let base_env = ["HOME=/tmp/home", "PATH=/usr/bin:/bin"]
+  let env1 = ensure_comma_on_path(w, data, base_env, self_exe_override = Some(fake_exe))
+  let bin_dir = fs::join(data, "bin")
+  let wrapper = fs::join(bin_dir, "comma")
+
+  assert(
+    comma_bin_env_get(env1, "PATH") == Some(bin_dir + ":/usr/bin:/bin"),
+    "expected bin_dir prepended to PATH, got: " + comma_bin_env_get(env1, "PATH").unwrap_or("<none>"),
+  )
+  assert(
+    comma_bin_env_get(base_env, "PATH") == Some("/usr/bin:/bin"),
+    "caller env must not be mutated",
+  )
+
+  let content = match fs::read_to_string(w, wrapper) {
+    Ok(s) => s
+    Err(e) => panic("read wrapper failed: " + e.to_string())
+  }
+  let expected_script = "#!/bin/sh\nexec '" + fake_exe.replace("'", "'\\''") + "' comma-client \"$@\"\n"
+  assert(content == expected_script, "unexpected wrapper script: " + content)
+
+  let meta = match fs::stat(w, wrapper) {
+    Ok(m) => m
+    Err(e) => panic("stat wrapper failed: " + e.to_string())
+  }
+  assert((meta.mode & 511) == 448, "wrapper mode must be 0700, got: " + (meta.mode & 511).to_string())
+
+  let bin_meta = match fs::stat(w, bin_dir) {
+    Ok(m) => m
+    Err(e) => panic("stat bin_dir failed: " + e.to_string())
+  }
+  assert((bin_meta.mode & 511) == 448, "bin_dir mode must be 0700, got: " + (bin_meta.mode & 511).to_string())
+
+  // Calling again deduplicates bin_dir on PATH instead of prepending twice.
+  let env2 = ensure_comma_on_path(w, data, env1, self_exe_override = Some(fake_exe))
+  assert(
+    comma_bin_env_get(env2, "PATH") == Some(bin_dir + ":/usr/bin:/bin"),
+    "repeated ensure_comma_on_path must not duplicate bin_dir on PATH",
+  )
+
+  // Real `/bin/sh` execution of `<data>/bin/comma foo bar` forwards `["comma-client", "foo", "bar"]`.
+  let env_map : Map[String, String] = Map::new()
+  for item in env1 {
+    let mut eq = -1
+    for j in 0..<item.length() {
+      if item.code_unit_at(j) == 61 {
+        eq = j
+        break
+      }
+    }
+    if eq > 0 {
+      env_map.set(item.slice(0, eq), item.slice(eq + 1, item.length()))
+    }
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    env_set: env_map,
+    clear_env: true,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  let child = match proc::start(w, ["/bin/sh", "-c", "comma foo bar"], opts) {
+    Ok(c) => c
+    Err(e) => panic("running comma via /bin/sh failed: " + e.to_string())
+  }
+  let sb = StringBuilder::new()
+  while true {
+    match proc::child_read_stdout_timeout(w, child, 4096, 5000) {
+      Ok(proc::ReadChunk::Data(chunk)) => sb.write_string(chunk.to_string())
+      Ok(proc::ReadChunk::Eof) => break
+      Ok(proc::ReadChunk::Timeout) => panic("timed out reading comma stdout")
+      Err(e) => panic("reading comma stdout failed: " + e.to_string())
+    }
+  }
+  let wait_res = proc::child_wait_timeout(w, child, 5000)
+  proc::child_close(w, child)
+  match wait_res {
+    Ok(Some(st)) => assert(st.code() == Some(0), "comma exit code must be 0, got: " + st.code().unwrap_or(-1).to_string())
+    Ok(None) => panic("comma process did not exit in time")
+    Err(e) => panic("wait comma failed: " + e.to_string())
+  }
+  assert(
+    sb.to_string() == "comma-client\nfoo\nbar\n",
+    "expected forwarded args [comma-client, foo, bar], got: " + sb.to_string(),
+  )
+
+  // Graceful degradation on empty override or empty data dir: returns env unchanged.
+  let unchanged_exe = ensure_comma_on_path(w, data, base_env, self_exe_override = Some(""))
+  assert(
+    comma_bin_env_get(unchanged_exe, "PATH") == Some("/usr/bin:/bin"),
+    "empty self_exe_override must gracefully skip",
+  )
+  let unchanged_data = ensure_comma_on_path(w, "", base_env, self_exe_override = Some(fake_exe))
+  assert(
+    comma_bin_env_get(unchanged_data, "PATH") == Some("/usr/bin:/bin"),
+    "empty data dir must gracefully skip",
+  )
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "comma_cli_bin: windows wrapper rendering and case-insensitive Path prepending" {
+  let ok_script = match render_comma_wrapper_windows("C:\\Program Files\\Comma Station\\comma-station.exe") {
+    Ok(s) => s
+    Err(e) => panic("expected valid windows wrapper, got: " + e)
+  }
+  assert(
+    ok_script == "@echo off\r\n\"C:\\Program Files\\Comma Station\\comma-station.exe\" comma-client %*\r\n",
+    "unexpected windows wrapper: " + ok_script,
+  )
+
+  assert(render_comma_wrapper_windows("").is_err(), "empty windows path rejected")
+  assert(render_comma_wrapper_windows("C:\\bad\r\npath.exe").is_err(), "CRLF windows path rejected")
+  assert(render_comma_wrapper_windows("C:\\bad\npath.exe").is_err(), "LF windows path rejected")
+  assert(render_comma_wrapper_windows("C:\\bad\"path.exe").is_err(), "quote windows path rejected")
+  assert(render_comma_wrapper_windows("C:\\%TEMP%\\comma.exe").is_err(), "percent windows path rejected")
+
+  let win_bin = "C:\\Users\\Dev\\AppData\\Local\\Comma\\bin"
+  let win_env = [
+    "SystemRoot=C:\\Windows",
+    "Path=C:\\Windows\\System32;c:\\users\\dev\\appdata\\local\\comma\\bin;C:\\Tools",
+  ]
+  let updated = prepend_dir_on_path_env(win_env, win_bin, true)
+  assert(
+    comma_bin_env_get(updated, "Path") == Some(win_bin + ";C:\\Windows\\System32;C:\\Tools"),
+    "expected case-insensitive dedup + prepend on Windows Path, got: " + comma_bin_env_get(updated, "Path").unwrap_or("<none>"),
+  )
+  assert(
+    comma_bin_env_get(updated, "PATH") is None,
+    "must preserve original Path key without adding duplicate PATH",
+  )
+
+  // Missing PATH appends PATH=<bin_dir>.
+  let no_path_env = ["HOME=/home/user"]
+  let added_unix = prepend_dir_on_path_env(no_path_env, "/data/bin", false)
+  assert(comma_bin_env_get(added_unix, "PATH") == Some("/data/bin"), "missing PATH should be created")
+}

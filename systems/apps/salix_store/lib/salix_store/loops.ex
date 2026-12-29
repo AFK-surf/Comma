@@ -156,6 +156,55 @@ defmodule SalixStore.Loops do
     _ -> {:error, :unavailable}
   end
 
+  @doc "Finds the most recent non-ended Loop bound to `task_conversation_id` within `group_id`."
+  @spec find_by_task_conversation(String.t(), String.t()) ::
+          {:ok, loop_record()} | {:error, :not_found} | {:error, :unavailable}
+  def find_by_task_conversation(group_id, task_conversation_id)
+      when is_binary(group_id) and group_id != "" and is_binary(task_conversation_id) and
+             task_conversation_id != "" do
+    query =
+      from(r in Row,
+        where:
+          r.group_id == ^group_id and r.task_conversation_id == ^task_conversation_id and
+            r.status in ["active", "paused", "pending"],
+        order_by: [desc: r.updated_at, desc: r.created_at],
+        limit: 1
+      )
+
+    case Repo.one(query) do
+      nil -> {:error, :not_found}
+      %Row{} = row -> {:ok, to_record(row)}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  def find_by_task_conversation(_group_id, _task_conversation_id), do: {:error, :not_found}
+
+  @doc "Lists non-ended Loop IDs bound to `task_conversation_id` strictly within `group_id`."
+  @spec list_active_ids_by_task_conversation(String.t(), String.t()) ::
+          {:ok, [String.t()]} | {:error, :unavailable}
+  def list_active_ids_by_task_conversation(group_id, task_conversation_id)
+      when is_binary(group_id) and group_id != "" and is_binary(task_conversation_id) and
+             task_conversation_id != "" do
+    ids =
+      from(r in Row,
+        where:
+          r.group_id == ^group_id and r.task_conversation_id == ^task_conversation_id and
+            r.status in ["active", "paused", "pending"],
+        order_by: [desc: r.updated_at, desc: r.created_at],
+        select: r.id,
+        limit: 10
+      )
+      |> Repo.all()
+
+    {:ok, ids}
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  def list_active_ids_by_task_conversation(_group_id, _task_conversation_id), do: {:ok, []}
+
   @doc "Resolve a secret URL to its Loop with an indexed point read."
   def get_by_webhook_secret(secret) when is_binary(secret) and byte_size(secret) == 43 do
     case Repo.one(from(r in Row, where: r.webhook_secret == ^secret), log: false) do
@@ -328,29 +377,83 @@ defmodule SalixStore.Loops do
   encoded principal the row records, and `proactive` marks a product monitor
   (`CommaWeb.ProactiveWatch`).
   """
-  @spec list_for_owners([String.t()], String.t() | nil, pos_integer() | nil) ::
+  @spec list_for_owners(
+          [String.t()],
+          String.t() | nil,
+          pos_integer() | keyword() | nil
+        ) ::
           {:ok, [loop_record()]} | {:error, :unavailable}
-  def list_for_owners(agent_ids, group_id, limit \\ nil)
+  def list_for_owners(agent_ids, group_id, limit_or_opts \\ nil)
       when is_list(agent_ids) and (is_binary(group_id) or is_nil(group_id)) and
-             (is_nil(limit) or (is_integer(limit) and limit > 0 and limit <= 500)) do
-    live = owners_query(agent_ids, group_id, limit, :live) |> Repo.all()
+             (is_nil(limit_or_opts) or is_list(limit_or_opts) or
+                (is_integer(limit_or_opts) and limit_or_opts > 0 and limit_or_opts <= 500)) do
+    {limit, live_only?} = parse_owner_list_opts!(limit_or_opts)
 
-    ended =
-      cond do
-        is_nil(limit) ->
-          owners_query(agent_ids, group_id, nil, :ended) |> Repo.all()
+    try do
+      live = owners_query(agent_ids, group_id, limit, :live) |> Repo.all()
 
-        length(live) < limit ->
-          owners_query(agent_ids, group_id, limit - length(live), :ended) |> Repo.all()
+      ended =
+        cond do
+          live_only? ->
+            []
 
-        true ->
-          []
+          is_nil(limit) ->
+            owners_query(agent_ids, group_id, nil, :ended) |> Repo.all()
+
+          length(live) < limit ->
+            owners_query(agent_ids, group_id, limit - length(live), :ended) |> Repo.all()
+
+          true ->
+            []
+        end
+
+      {:ok, Enum.map(live ++ ended, &stringify_keys/1)}
+    rescue
+      _ -> {:error, :unavailable}
+    end
+  end
+
+  defp parse_owner_list_opts!(opts) when is_list(opts) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError,
+            "expected keyword list for list_for_owners/3 options, got: #{inspect(opts)}"
+    end
+
+    keys = Keyword.keys(opts)
+
+    if length(keys) != length(Enum.uniq(keys)) do
+      raise ArgumentError, "duplicate options for list_for_owners/3: #{inspect(opts)}"
+    end
+
+    Keyword.validate!(opts, [:limit, :live_only])
+
+    limit =
+      case Keyword.get(opts, :limit) do
+        nil ->
+          nil
+
+        n when is_integer(n) and n > 0 and n <= 500 ->
+          n
+
+        other ->
+          raise ArgumentError,
+                "invalid :limit option for list_for_owners/3: #{inspect(other)} (expected nil or integer 1..500)"
       end
 
-    {:ok, Enum.map(live ++ ended, &stringify_keys/1)}
-  rescue
-    _ -> {:error, :unavailable}
+    live_only? =
+      case Keyword.get(opts, :live_only, false) do
+        val when is_boolean(val) ->
+          val
+
+        other ->
+          raise ArgumentError,
+                "invalid :live_only option for list_for_owners/3: #{inspect(other)} (expected boolean)"
+      end
+
+    {limit, live_only?}
   end
+
+  defp parse_owner_list_opts!(limit), do: {limit, false}
 
   @doc false
   # Access-plan probe for the regression suite: the EXPLAIN of exactly the
@@ -476,6 +579,42 @@ defmodule SalixStore.Loops do
       from(r in Row,
         where: r.status == "active" and not is_nil(r.ends_at) and r.ends_at <= ^now_ms,
         order_by: [asc: r.ends_at, asc: r.id],
+        select: struct(r, ^@summary_fields),
+        limit: ^limit
+      )
+      |> Repo.all()
+      |> Enum.map(&to_record/1)
+
+    {:ok, rows}
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  At most `limit` Loops paused due to `widget_archived` whose pause timestamp
+  is at or before `cutoff_ms` (after the Undo grace period) and that have zero
+  active HomeWidget references.
+  """
+  @spec list_widget_archived_expired(integer(), pos_integer()) ::
+          {:ok, [loop_record()]} | {:error, :unavailable}
+  def list_widget_archived_expired(cutoff_ms, limit \\ 20)
+      when is_integer(cutoff_ms) and limit > 0 and limit <= 200 do
+    rows =
+      from(r in Row,
+        where:
+          r.status == "paused" and r.paused_by == "widget_archived" and
+            fragment(
+              "coalesce((? ->> 'paused_at')::bigint, ?) <= ?",
+              r.config,
+              r.updated_at,
+              ^cutoff_ms
+            ) and
+            fragment(
+              "NOT EXISTS (SELECT 1 FROM home_widgets w WHERE w.workspace_id = ? AND w.loop_id = ? AND w.archived_at IS NULL)",
+              r.group_id,
+              r.id
+            ),
+        order_by: [asc: r.updated_at, asc: r.id],
         select: struct(r, ^@summary_fields),
         limit: ^limit
       )
@@ -711,6 +850,169 @@ defmodule SalixStore.Loops do
   @type admitted_mutation ::
           {:create, loop_record()}
           | {:update, String.t(), (loop_record() -> {:ok, loop_record()} | {:error, term()})}
+
+  @doc """
+  Shared Loop activation state transformation used by both `SalixAgent.Loops.resume/2`
+  and in-transaction HomeWidget Undo/rebind reactivation.
+
+  Bumps `incarnation`, clears `paused_by`/`object_id`, resets notify and `im_read`
+  windows, and extends all `pending_events` deadlines by 15 minutes from `now_ms`.
+  """
+  @spec activate_record(loop_record(), integer(), map()) :: loop_record()
+  def activate_record(current, now_ms, extra \\ %{})
+      when is_map(current) and is_integer(now_ms) and is_map(extra) do
+    current
+    |> Map.merge(%{
+      "status" => "active",
+      "paused_by" => nil,
+      "object_id" => nil,
+      "incarnation" => (current["incarnation"] || 0) + 1,
+      "notify_window_start_ms" => nil,
+      "notify_window_count" => 0,
+      "notify_limited_since_ms" => nil,
+      "ifc" => Map.delete(current["ifc"] || %{}, "im_read"),
+      "updated_at" => now_ms,
+      "pending_events" =>
+        Map.new(current["pending_events"] || %{}, fn {id, event} ->
+          {id, Map.put(event, "deadline_ms", now_ms + :timer.minutes(15))}
+        end)
+    })
+    |> Map.merge(extra)
+  end
+
+  @doc """
+  Reactivate a `widget_archived`-paused Loop inside an existing caller PG transaction
+  (lock order: workspace -> group advisory lock -> Loop row FOR UPDATE).
+
+  - Preserves `pending` when `config["paused_from_status"] == "pending"`.
+  - Refuses activation if the owning Agent is archived (marks `paused_by = "archive"`).
+  - Enforces per-agent and per-group active Loop quotas; when full, marks the Loop
+    `paused(quota)` without rolling back the caller's widget transaction.
+  - Otherwise runs `activate_record/3` (bumping `incarnation`, extending `pending_events`
+    deadlines, clearing windows) and updates `owned_by_widget_id` to `widget_id`.
+  """
+  @spec resume_widget_archived_in_tx(String.t(), String.t(), String.t(), integer()) ::
+          {:unchanged, nil}
+          | {:agent_archived, loop_record()}
+          | {:quota, :agent | :group, pos_integer(), loop_record()}
+          | {:resumed_pending, loop_record()}
+          | {:resumed_active, loop_record()}
+  def resume_widget_archived_in_tx(loop_id, group_id, widget_id, now_ms)
+      when is_binary(loop_id) and is_binary(group_id) and is_binary(widget_id) and
+             is_integer(now_ms) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtext($1))", ["agent_loops:" <> group_id])
+
+    case Repo.one(
+           from(r in Row,
+             where: r.id == ^loop_id and r.group_id == ^group_id,
+             lock: "FOR UPDATE"
+           )
+         ) do
+      %Row{status: "paused", paused_by: "widget_archived"} = row ->
+        current = to_record(row)
+        cfg = current["config"] || %{}
+        paused_from = cfg["paused_from_status"]
+
+        cleaned_cfg =
+          cfg
+          |> Map.drop(["pause_reason", "paused_at", "paused_by_widget_id", "paused_from_status"])
+          |> Map.put("owned_by_widget_id", widget_id)
+          |> Map.put("owned_by_workspace_id", group_id)
+
+        cond do
+          agent_archived?(current["agent_id"]) ->
+            updated =
+              Map.merge(current, %{
+                "status" => "paused",
+                "paused_by" => "archive",
+                "config" => cleaned_cfg,
+                "updated_at" => now_ms
+              })
+
+            write_loop_in_tx!(current, updated)
+            {:agent_archived, updated}
+
+          paused_from == "pending" ->
+            updated =
+              Map.merge(current, %{
+                "status" => "pending",
+                "paused_by" => nil,
+                "object_id" => nil,
+                "incarnation" => (current["incarnation"] || 0) + 1,
+                "config" => cleaned_cfg,
+                "updated_at" => now_ms
+              })
+
+            write_loop_in_tx!(current, updated)
+            {:resumed_pending, updated}
+
+          true ->
+            max_agent = SystemsRuntime.get_env(:salix_agent, :loops_max_active_per_agent, 20)
+            max_group = SystemsRuntime.get_env(:salix_agent, :loops_max_active_per_group, 100)
+            {agent_count, group_count} = active_counts!(current["agent_id"], group_id, loop_id)
+
+            cond do
+              agent_count >= max_agent ->
+                updated =
+                  Map.merge(current, %{
+                    "status" => "paused",
+                    "paused_by" => "quota",
+                    "config" => cleaned_cfg,
+                    "updated_at" => now_ms
+                  })
+
+                write_loop_in_tx!(current, updated)
+                {:quota, :agent, max_agent, updated}
+
+              group_count >= max_group ->
+                updated =
+                  Map.merge(current, %{
+                    "status" => "paused",
+                    "paused_by" => "quota",
+                    "config" => cleaned_cfg,
+                    "updated_at" => now_ms
+                  })
+
+                write_loop_in_tx!(current, updated)
+                {:quota, :group, max_group, updated}
+
+              true ->
+                updated = activate_record(current, now_ms, %{"config" => cleaned_cfg})
+                write_loop_in_tx!(current, updated)
+                {:resumed_active, updated}
+            end
+        end
+
+      _ ->
+        {:unchanged, nil}
+    end
+  end
+
+  defp agent_archived?(agent_id) when is_binary(agent_id) do
+    case Repo.query!(
+           "SELECT 1 FROM salix_agents WHERE agent_id = $1 AND archived_at IS NOT NULL LIMIT 1",
+           [agent_id]
+         ) do
+      %{num_rows: n} when n > 0 -> true
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  defp agent_archived?(_), do: false
+
+  defp write_loop_in_tx!(current, updated) do
+    updates = updated |> row_map() |> Map.drop([:id]) |> Map.to_list()
+
+    {1, _} =
+      Repo.update_all(from(r in Row, where: r.id == ^updated["id"]), [set: updates], log: false)
+
+    if Map.take(updated, @task_feed_fields) != Map.take(current, @task_feed_fields),
+      do: maybe_sync_task_feed_loop!(updated)
+
+    :ok
+  end
 
   @doc """
   Admit one transition into `active` against the quota, atomically.

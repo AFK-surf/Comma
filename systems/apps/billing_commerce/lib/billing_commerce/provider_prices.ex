@@ -61,7 +61,7 @@ defmodule BillingCommerce.ProviderPrices do
         SELECT
           v.id, v.package_code, v.version, v.surface, v.kind, v.billing_period,
           v.grant_credits, v.grant_period, v.currency, v.amount_minor, v.usage_policy,
-          v.effective_at, v.expires_at, v.status,
+          v.effective_at, v.expires_at, v.status, v.credit_multipliers_override,
           p.name, p.metadata,
           pp.provider, pp.provider_lookup_key, pp.provider_price_id, pp.metadata
         FROM billing_package_versions v
@@ -276,6 +276,7 @@ defmodule BillingCommerce.ProviderPrices do
          effective_at,
          expires_at,
          status,
+         override,
          name,
          package_metadata,
          provider,
@@ -297,6 +298,7 @@ defmodule BillingCommerce.ProviderPrices do
       currency: currency,
       amount_minor: amount_minor,
       usage_policy: decode_json(usage_policy),
+      credit_multipliers_override: decode_json(override),
       effective_at: effective_at,
       expires_at: expires_at,
       status: status,

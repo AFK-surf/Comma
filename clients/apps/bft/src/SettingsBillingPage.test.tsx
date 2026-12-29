@@ -434,6 +434,17 @@ async function mountBilling(
       <SettingsBillingPage org={org} swarms={billingDemoSwarms} redirect={redirect} />
     </ApiContext>
   );
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  const openPayment = async () => {
+    await user.click(
+      screen.getByRole("button", { name: /Seats, auto top-up and invoices/ })
+    );
+    await settle();
+  };
+  const openCaps = () =>
+    user.click(screen.getByRole("button", { name: /Spend caps and alerts/ }));
+  const openAudit = () =>
+    user.click(screen.getByRole("button", { name: "Usage audit" }));
   const request = (path: string, method: string) =>
     fetch.mock.calls.find(
       ([input, init]) => String(input).includes(path) && init?.method === method
@@ -444,7 +455,10 @@ async function mountBilling(
     redirect,
     request,
     settle,
-    user: userEvent.setup({ advanceTimers: vi.advanceTimersByTime }),
+    user,
+    openPayment,
+    openCaps,
+    openAudit,
   };
 }
 
@@ -467,25 +481,28 @@ describe("CFT Billing & audit", () => {
       brand: null,
       last4: null,
     });
-    const balance = within(screen.getByRole("region", { name: "Available balance" }));
-    expect(balance.getByText("$642.50")).toBeVisible();
-    expect(balance.getByText("Includes $142.50 in expiring credits")).toBeVisible();
+    const balance = screen.getByRole("region", { name: "Available balance" });
+    expect(balance).toHaveTextContent("642,500 credits");
+    expect(within(balance).getByText("142,500 credits expiring")).toBeVisible();
 
     await user.click(screen.getByRole("button", { name: "Add credits" }));
     const dialog = within(screen.getByRole("dialog", { name: "Add credits" }));
-    const amount = dialog.getByRole("textbox", { name: "Amount" });
+    const amount = dialog.getByRole("textbox", { name: "Amount (credits)" });
     const checkout = dialog.getByRole("button", { name: "Pay with Stripe" });
     expect(checkout).toBeEnabled();
     await user.clear(amount);
-    await user.type(amount, "4.99");
+    await user.type(amount, "4990");
     expect(checkout).toBeDisabled();
     await user.clear(amount);
-    await user.type(amount, "50000.01");
+    await user.type(amount, "50000010");
     expect(checkout).toBeDisabled();
-    await user.click(dialog.getByRole("button", { name: "$25" }));
-    expect(amount).toHaveValue("25");
     await user.clear(amount);
-    await user.type(amount, "27.15");
+    await user.type(amount, "27001");
+    expect(checkout).toBeDisabled();
+    await user.click(dialog.getByRole("button", { name: "25,000 credits" }));
+    expect(amount).toHaveValue("25000");
+    await user.clear(amount);
+    await user.type(amount, "27150");
     await user.click(
       dialog.getByRole("checkbox", { name: "Save the card for auto top-up" })
     );
@@ -515,11 +532,15 @@ describe("CFT Billing & audit", () => {
   });
 
   it("asks for a card when an admin turns on automatic top-ups without one", async () => {
-    const { request, redirect, settle, user } = await mountBilling("no-card", {
-      has_payment_method: false,
-      brand: null,
-      last4: null,
-    });
+    const { request, redirect, settle, user, openPayment } = await mountBilling(
+      "no-card",
+      {
+        has_payment_method: false,
+        brand: null,
+        last4: null,
+      }
+    );
+    await openPayment();
     await user.click(screen.getByRole("button", { name: "Turn on" }));
     const dialog = within(screen.getByRole("dialog", { name: "Add a card first" }));
     await user.click(dialog.getByRole("button", { name: "Continue to Stripe" }));
@@ -531,7 +552,8 @@ describe("CFT Billing & audit", () => {
 
   it("turns on below the threshold in one step, charges the card, and shows the result", async () => {
     window.history.replaceState(null, "", "/?billing-state=low-balance");
-    const { request, settle, user } = await mountBilling("low-balance");
+    const { request, settle, user, openPayment } = await mountBilling("low-balance");
+    await openPayment();
     await user.click(screen.getByRole("button", { name: "Turn on" }));
     const dialog = within(screen.getByRole("dialog", { name: "Turn on auto top-up" }));
     await user.click(
@@ -547,20 +569,21 @@ describe("CFT Billing & audit", () => {
     expect(screen.getByText("Charged $100 to the card.")).toBeVisible();
     expect(
       screen.getByText(
-        "When the balance falls below $50, add $100, up to $500 a month."
+        "When the balance falls below 50,000 credits, add 100,000 credits, up to 500,000 credits a month."
       )
     ).toBeVisible();
-    const balance = within(screen.getByRole("region", { name: "Available balance" }));
-    expect(balance.getByText("$100.00")).toBeVisible();
     const history = within(screen.getByRole("table", { name: "Recent top-ups" }));
-    expect(history.getByText("$100.00")).toBeVisible();
+    expect(history.getByText("100,000 credits")).toBeVisible();
+    await user.keyboard("{Escape}");
+    const balance = screen.getByRole("region", { name: "Available balance" });
+    expect(balance).toHaveTextContent("100,000 credits");
   });
 
   it("does not promise a charge when this month's top-ups already reach the limit", async () => {
     window.history.replaceState(null, "", "/?billing-state=low-balance");
     // Every test starts at testEpoch: a top-up then is this month's.
     const charged = new Date(testEpoch).toISOString();
-    const { user } = await mountBilling("capped", undefined, [
+    const { user, openPayment } = await mountBilling("capped", undefined, [
       {
         id: "topup_month",
         inserted_at: charged,
@@ -573,6 +596,7 @@ describe("CFT Billing & audit", () => {
         triggered_balance_credits: 0,
       },
     ]);
+    await openPayment();
     await user.click(screen.getByRole("button", { name: "Turn on" }));
     const dialog = within(screen.getByRole("dialog", { name: "Turn on auto top-up" }));
     expect(dialog.getByRole("button", { name: "Turn on" })).toBeEnabled();
@@ -580,22 +604,26 @@ describe("CFT Billing & audit", () => {
   });
 
   it("shows a saved card when Stripe does not provide its brand or last four digits", async () => {
-    await mountBilling("card-on-file", {
+    const { openPayment } = await mountBilling("card-on-file", {
       has_payment_method: true,
       brand: null,
       last4: null,
     });
+    await openPayment();
     expect(screen.getByText("Saved card")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Change card" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Manage card and invoices" })
+    ).toBeEnabled();
   });
 
   it("explains a paused top-up, changes the card, turns it back on, and off", async () => {
-    const { fetch, redirect, settle, user } = await mountBilling("resume");
+    const { fetch, redirect, settle, user, openPayment } = await mountBilling("resume");
+    await openPayment();
     expect(screen.getByText("Paused. Card declined.")).toBeVisible();
     const history = within(screen.getByRole("table", { name: "Recent top-ups" }));
     expect(history.getByText("Card declined")).toBeVisible();
     expect(screen.getByText("Visa •••• 4242")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Change card" }));
+    await user.click(screen.getByRole("button", { name: "Manage card and invoices" }));
     await settle();
     expect(redirect).toHaveBeenCalledWith(portalUrl);
 
@@ -624,16 +652,16 @@ describe("CFT Billing & audit", () => {
     expect(screen.queryByText("Paused. Card declined.")).toBeNull();
     expect(
       screen.getByText(
-        "When the balance falls below $50, add $100, up to $500 a month."
+        "When the balance falls below 50,000 credits, add 100,000 credits, up to 500,000 credits a month."
       )
     ).toBeVisible();
 
     // Turning off keeps the saved amounts, not an edit that was never saved.
     await user.click(screen.getByRole("button", { name: "Edit" }));
     const edit = within(screen.getByRole("dialog", { name: "Edit auto top-up" }));
-    const amount = edit.getByRole("textbox", { name: "Top-up amount" });
+    const amount = edit.getByRole("textbox", { name: "Top-up amount (credits)" });
     await user.clear(amount);
-    await user.type(amount, "250");
+    await user.type(amount, "250000");
     await user.click(edit.getByRole("button", { name: "Turn off" }));
     await settle();
     expect(patches()).toEqual([
@@ -644,9 +672,10 @@ describe("CFT Billing & audit", () => {
   });
 
   it("clears a spend cap and saves alert targets for email, Slack, Feishu, and Lark", async () => {
-    const { request, settle, user } = await mountBilling("controls");
-    const cap = screen.getByRole("textbox", { name: "Daily cap" });
-    expect(cap).toHaveValue("150");
+    const { request, settle, user, openCaps } = await mountBilling("controls");
+    await openCaps();
+    const cap = screen.getByRole("textbox", { name: "Daily cap (credits)" });
+    expect(cap).toHaveValue("150000");
     await user.clear(cap);
     const addresses = screen.getByRole("textbox", { name: "Also send to" });
     await user.clear(addresses);
@@ -685,18 +714,21 @@ describe("CFT Billing & audit", () => {
         lark_chat_id: "oc_finance",
       },
     });
-    expect(screen.getByRole("textbox", { name: "Daily cap" })).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "Daily cap (credits)" })).toHaveValue(
+      ""
+    );
     expect(screen.getByText("Saved")).toBeVisible();
   });
 
   it("shows a bad cap on its field and leaves alert percentages alone without caps", async () => {
-    const { request, settle, user } = await mountBilling("caps");
-    const daily = screen.getByRole("textbox", { name: "Daily cap" });
+    const { request, settle, user, openCaps } = await mountBilling("caps");
+    await openCaps();
+    const daily = screen.getByRole("textbox", { name: "Daily cap (credits)" });
     await user.clear(daily);
     await user.type(daily, "0");
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(
-      screen.getByText("Enter an amount above $0, or leave it blank for no cap.")
+      screen.getByText("Enter more than 0 credits, or leave blank for no cap.")
     ).toBeVisible();
     expect(request("/controls", "PATCH")).toBeUndefined();
 
@@ -705,7 +737,7 @@ describe("CFT Billing & audit", () => {
     await user.clear(thresholds);
     await user.type(thresholds, "abc");
     await user.clear(daily);
-    await user.clear(screen.getByRole("textbox", { name: "Monthly cap" }));
+    await user.clear(screen.getByRole("textbox", { name: "Monthly cap (credits)" }));
     expect(screen.queryByRole("textbox", { name: "Alert at (% of cap)" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Save" }));
     await settle();
@@ -716,7 +748,8 @@ describe("CFT Billing & audit", () => {
   });
 
   it("pages the audit, applies its source filter at once, and downloads with the applied filters", async () => {
-    const { fetch, settle, user } = await mountBilling("audit");
+    const { fetch, settle, user, openAudit } = await mountBilling("audit");
+    await openAudit();
     expect(screen.getAllByText("lin@example.com")).not.toHaveLength(0);
     const audit = within(screen.getByRole("table", { name: "Usage audit" }));
     expect(audit.getAllByRole("row")).toHaveLength(7);
@@ -772,7 +805,18 @@ describe("CFT Billing & audit", () => {
   });
 
   it("starts the audit on the current billing period and lists the org's unassigned charges so members add up", async () => {
-    const { fetch, settle, user } = await mountBilling("audit");
+    const { fetch, settle, user, openAudit } = await mountBilling("audit");
+    const byMember = within(screen.getByRole("region", { name: "By member" }));
+    expect(
+      byMember.getAllByRole("listitem").map((row) => row.textContent?.trim())
+    ).toEqual([
+      "Lin31,500 credits (54%)",
+      "Alex13,500 credits (23%)",
+      "Organization / Swarm (unassigned)13,500 credits (23%)",
+    ]);
+    expect(screen.queryByRole("table", { name: "Usage audit" })).toBeNull();
+    await openAudit();
+    expect(screen.queryByRole("region", { name: "By member" })).toBeNull();
     const range = screen.getByRole("button", { name: /Date range/ });
     expect(range).toHaveTextContent("Current billing period");
     // The period's days sit with the total, where the select has no room for them.
@@ -787,12 +831,6 @@ describe("CFT Billing & audit", () => {
     );
     expect(first.searchParams.has("from")).toBe(false);
 
-    const byMember = within(screen.getByRole("region", { name: "By member" }));
-    expect(byMember.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
-      "Lin$31.50",
-      "Alex$13.50",
-      "Organization / Swarm (unassigned)$13.50",
-    ]);
     const audit = within(screen.getByRole("table", { name: "Usage audit" }));
     expect(audit.getAllByText("Organization / Swarm (unassigned)")).not.toHaveLength(0);
 
@@ -831,7 +869,7 @@ describe("CFT Billing & audit", () => {
       "Other members",
       "Organization / Swarm (unassigned)",
     ]);
-    expect(breakdown.reduce((sum, line) => sum + Number(line.amount), 0)).toBe(30);
+    expect(breakdown.reduce((sum, line) => sum + line.amount, 0)).toBe(30_000_000);
   });
 
   it("shows a forbidden state on a member deep link without fetching billing data", async () => {
@@ -917,7 +955,7 @@ describe("CFT Billing & audit", () => {
         sessions: [],
       },
     });
-    await mountBilling("managed-no-topup");
+    await (await mountBilling("managed-no-topup")).openPayment();
     expect(screen.getByRole("heading", { name: "Credit top-ups" })).toBeVisible();
     expect(
       screen.getByText(
@@ -1036,7 +1074,7 @@ describe("CFT Billing & audit", () => {
           sessions: [],
         },
       });
-      await mountBilling(s.org);
+      await (await mountBilling(s.org)).openPayment();
       expect(screen.getByText(s.text)).toBeVisible();
       if (s.expectSubscribedDescription) {
         expect(screen.getByText(subscribedDescription)).toBeVisible();
@@ -1052,7 +1090,9 @@ describe("CFT Billing & audit", () => {
     const { topup_available: _, ...overviewWithoutFlag } = billingDemoOverview();
     overviewByOrg.set("omitted-topup-org", overviewWithoutFlag);
     await mountBilling("omitted-topup-org");
-    expect(screen.getByText("$642.50")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Available balance" })).toHaveTextContent(
+      "642,500 credits"
+    );
     expect(screen.queryByRole("button", { name: "Add credits" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Auto top-up" })).toBeNull();
     expect(
@@ -1093,9 +1133,12 @@ describe("CFT Billing & audit", () => {
         sessions: [],
       },
     });
-    await mountBilling("self-serve-org");
-    expect(screen.getByText("$642.50")).toBeVisible();
-    expect(screen.getByText("Includes $142.50 in expiring credits")).toBeVisible();
+    const payment = await mountBilling("self-serve-org");
+    expect(screen.getByRole("region", { name: "Available balance" })).toHaveTextContent(
+      "642,500 credits"
+    );
+    expect(screen.getByText("142,500 credits expiring")).toBeVisible();
+    await payment.openPayment();
     expect(
       screen.getByRole("heading", { name: "Team Workspace subscription" })
     ).toBeVisible();

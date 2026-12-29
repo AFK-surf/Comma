@@ -26,6 +26,7 @@ fn stc_save_look() -> (comma_i18n::Locale, Option[Bool], Option[comma_tokens::Th
 }
 
 fn stc_restore_look(saved : (comma_i18n::Locale, Option[Bool], Option[comma_tokens::Theme])) -> Unit {
+  comma_app::set_tray_chat_on(false)
   comma_ui::set_theme(saved.2)
   comma_ui::set_dark(saved.1)
   comma_app::set_locale(saved.0)
@@ -546,6 +547,227 @@ test "shell tray chat N6b: follow closes panel on entering Login route and works
   stc_restore_look(saved_look)
 }
 
+test "shell tray chat H F1: first workspace_id fill keeps panel open, real switch, loss, and simultaneous Login change close it" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+  debug_assert(b.model.ui.workspace_id.untracked() == "ws_1", "H F1: fixture starts with workspace_id=ws_1, got \{b.model.ui.workspace_id.untracked()}")
+  // Clear workspace_id before follow() to model first login before WorkspacesLoaded fills workspace_id.
+  b.model.ui.workspace_id.set("")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    sh.follow(root)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+  t.frame(ms=16.0)
+  debug_assert(b.model.ui.workspace_id.untracked() == "", "H F1: starts with empty workspace_id")
+
+  // (1) First learned workspace_id ("" -> "ws_1"): keeps open panel with 0 closes and 0 port calls.
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "H F1(1): opened before first workspace_id fill")
+  let wid1 = tc.wid
+  let c0 = fp.closes.length()
+  let calls0 = fp.calls.v
+  b.model.ui.workspace_id.set("ws_1")
+  t.frame(ms=16.0)
+  debug_assert(tc.open && tc.wid == wid1 && fp.closes.length() - c0 == 0 && fp.calls.v - calls0 == 0, "H F1(1): first workspace_id fill must keep panel open with 0 closes and 0 port calls, got open=\{tc.open} wid=\{tc.wid} closes=\{fp.closes.length() - c0} calls=\{fp.calls.v - calls0}")
+
+  // (2) Real workspace switch ("ws_1" -> "ws_2"): closes panel once.
+  let c1 = fp.closes.length()
+  b.model.ui.workspace_id.set("ws_2")
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && tc.wid == 0 && fp.closes.length() - c1 == 1, "H F1(2): real workspace switch closes panel once")
+
+  // (3) Workspace lost ("ws_2" -> ""): closes panel once.
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "H F1(3): reopened before workspace loss")
+  let c2 = fp.closes.length()
+  b.model.ui.workspace_id.set("")
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && tc.wid == 0 && fp.closes.length() - c2 == 1, "H F1(3): workspace loss closes panel once")
+
+  // (4) Entering Login route simultaneously with "" -> "ws_9" in one batch: closes panel once.
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "H F1(4): reopened with empty workspace_id before Login+ws batch")
+  let c3 = fp.closes.length()
+  signals::batch(fn() {
+    b.model.route.set(comma_app_state::Route::Login)
+    b.model.ui.workspace_id.set("ws_9")
+  })
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && tc.wid == 0 && fp.closes.length() - c3 == 1, "H F1(4): simultaneous Login + workspace_id fill must close panel once")
+
+  // (5) Same batch: first fill ("" -> "ws_1") immediately followed by a real WorkspaceSwitched to "ws_2":
+  // must close panel once and invalidate old wid even though frame endpoints look like "" -> "ws_2".
+  b.model.route.set(comma_app_state::Route::Home)
+  b.model.ui.workspace_id.set("")
+  t.frame(ms=16.0)
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "H F1(5): reopened with empty workspace_id")
+  let wid5 = tc.wid
+  let c5 = fp.closes.length()
+  signals::batch(fn() {
+    b.model.ui.workspace_id.set("ws_1")
+    let _ = b.model.dispatch(comma_app_state::AppAction::WorkspaceSwitched)
+    b.model.ui.workspace_id.set("ws_2")
+  })
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && tc.wid == 0 && fp.closes.length() - c5 == 1 && fp.closes[fp.closes.length() - 1] == wid5, "H F1(5): first fill + WorkspaceSwitched in one batch must close panel once and invalidate old wid, got open=\{tc.open} wid=\{tc.wid} closes=\{fp.closes.length() - c5}")
+
+  // (6) Same batch: same start/end workspace_id ("ws_2" -> "" -> "ws_2") with a WorkspaceSwitched in between: closes once.
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && tc.wid > 0, "H F1(6): reopened on ws_2")
+  let c6 = fp.closes.length()
+  signals::batch(fn() {
+    b.model.ui.workspace_id.set("")
+    let _ = b.model.dispatch(comma_app_state::AppAction::WorkspaceSwitched)
+    b.model.ui.workspace_id.set("ws_2")
+  })
+  t.frame(ms=16.0)
+  debug_assert(!tc.open && tc.wid == 0 && fp.closes.length() - c6 == 1, "H F1(6): same-endpoint WorkspaceSwitched in one batch must close panel once, got open=\{tc.open} closes=\{fp.closes.length() - c6}")
+
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat H F2-5: tray_call_sync finishes stuck close after deadline when no tree replies" {
+  let saved_look = stc_save_look()
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new()
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  let tc = stc_unwrap_tc(sh)
+
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && !tc.closing, "H F2-5: first activate opens panel")
+  mono.v += 50L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!tc.open && tc.closing, "H F2-5: second activate begins closing")
+
+  // First sync records close_began_ms; still closing.
+  sh.tray_call_sync(mac=true)
+  debug_assert(tc.closing, "H F2-5: still closing on first sync")
+
+  // Advance past 2000ms deadline -> second sync finishes close.
+  mono.v += 2000L
+  sh.tray_call_sync(mac=true)
+  debug_assert(!tc.closing, "H F2-5: tray_call_sync after deadline must finish stuck close")
+
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat H F2-6: a close waiting when the panel's tree is first built is finished there, not by the deadline; a normal open-close is finished by the tree before the deadline" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(1000L)
+  let fp = StcFakePorts::new(use_real_windows=true)
+  let (_h, _s, _b, sh) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  comma_app::set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let tc = stc_unwrap_tc(sh)
+
+  // (1) Cold double-activate BEFORE first frame: tree mounts while closing=true; the timer set where the tree is built finishes the close without advancing mono.
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  let wid1 = tc.wid
+  mono.v += 50L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!tc.open && tc.closing && tc.wid == wid1 && wid1 > 0, "H F2-6(1): double activate before first frame leaves closing=true with same wid")
+  let vis_before = fp.vis.length()
+  // Advance tree clock 100 ms WITHOUT advancing fake mono (no deadline path).
+  t.run_for(100.0)
+  debug_assert(!tc.closing, "H F2-6(1): the timer set where the tree is built finishes cold double-activate close without waiting for deadline")
+  debug_assert(tc.wid == wid1 && tc.wid > 0, "H F2-6(1): panel window kept alive (not destroyed), got wid=\{tc.wid}")
+  debug_assert(fp.vis.length() > vis_before && !fp.vis[fp.vis.length() - 1].1, "H F2-6(1): window hidden when that timer finishes the close")
+  debug_assert(fp.tray_updates.length() > 0 && fp.tray_updates[fp.tray_updates.length() - 1].pressed == Some(false), "H F2-6(1): pressed released when that timer finishes the close")
+  debug_assert(tc.last_close_waited_ms == 0L, "H F2-6(1): did not go through close_watch deadline, got waited_ms=\{tc.last_close_waited_ms}")
+
+  // (1b) Reopened before the tree is built: no timer is set there, the panel stays open.
+  tc.close_panel()
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  mono.v += 50L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  mono.v += 50L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && !tc.closing, "H F2-6(1b): reopened before the tree is built leaves panel open")
+  t.run_for(100.0)
+  debug_assert(tc.open && !tc.closing && tc.wid > 0, "H F2-6(1b): reopened before the tree is built: stays open after advancing")
+  debug_assert(fp.vis.length() > 0 && fp.vis[fp.vis.length() - 1].1, "H F2-6(1b): reopened before the tree is built: stays visible after advancing")
+  tc.close_panel()
+
+  // (1c) Timer armed when tree is built while closing, then reopened before the 1 ms timer fires: that timer must not close the reopened panel.
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  let wid1c = tc.wid
+  mono.v += 50L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!tc.open && tc.closing && tc.wid == wid1c && wid1c > 0, "H F2-6(1c): double activate before tree build leaves closing=true")
+  // Draw the panel's first frame; reopen before the clock advances so the 1 ms timer is armed but has not yet fired.
+  t.frame(ms=0.0)
+  debug_assert(tc.closing, "H F2-6(1c): closing must still be true after drawing the panel's first frame before the clock advances")
+  mono.v += 50L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && !tc.closing && tc.wid == wid1c, "H F2-6(1c): third activate reopens panel before timer fires")
+  let vis_1c = fp.vis.length()
+  t.run_for(100.0)
+  debug_assert(tc.open && !tc.closing && tc.wid == wid1c, "H F2-6(1c): that timer must not close the reopened panel")
+  let mut saw_hide_1c = false
+  for i in vis_1c..<fp.vis.length() {
+    if !fp.vis[i].1 { saw_hide_1c = true }
+  }
+  debug_assert(!saw_hide_1c, "H F2-6(1c): no hide recorded after timer fires on reopened panel")
+  tc.close_panel()
+
+  // (1d) P2 pin (current behavior): close -> first frame arms 1 ms timer -> reopen -> close again -> old timer fires.
+  // Because the timer does not carry a generation token, it finishes the second close early (cleanly hidden, !open, !closing, pressed=false).
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  let wid1d = tc.wid
+  mono.v += 50L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  t.frame(ms=0.0)
+  debug_assert(!tc.open && tc.closing && tc.wid == wid1d, "H F2-6(1d): timer armed while closing before clock advances")
+  mono.v += 50L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && !tc.closing && tc.wid == wid1d, "H F2-6(1d): reopened before timer fires")
+  mono.v += 50L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!tc.open && tc.closing && tc.wid == wid1d, "H F2-6(1d): closed again before old timer fires")
+  let vis_1d = fp.vis.length()
+  t.run_for(10.0)
+  debug_assert(!tc.open && !tc.closing && tc.wid == wid1d, "H F2-6(1d): old 1 ms callback finishes second close cleanly (!open && !closing)")
+  debug_assert(fp.vis.length() > vis_1d && !fp.vis[fp.vis.length() - 1].1, "H F2-6(1d): window hidden when old callback finishes second close")
+  debug_assert(fp.tray_updates.length() > 0 && fp.tray_updates[fp.tray_updates.length() - 1].pressed == Some(false), "H F2-6(1d): pressed released when old callback finishes second close")
+  tc.close_panel()
+
+  // (2) Normal open -> tree built -> close -> tree calls on_close_finished well before 2000ms deadline.
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(tc.open && !tc.closing, "H F2-6(2): normal reopen")
+  t.frame(ms=16.0)
+  t.run_for(500.0)
+  mono.v += 500L
+  sh.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(!tc.open && tc.closing, "H F2-6(2): normal close begun")
+  sh.tray_call_sync(mac=true)
+  t.run_for(800.0)
+  debug_assert(!tc.closing, "H F2-6(2): tree finishes normal close well before 2000ms deadline")
+
+  tc.close_panel()
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
 test "shell tray chat N6c: Effect::MenuBarIcon(false) closes panel" {
   let saved_look = stc_save_look()
   let mono = signals::ref_new(1000L)
@@ -970,11 +1192,13 @@ test "shell tray chat N6f_guest: follow closes panel when guest flag turns on in
   debug_assert(sh.tray.open && !tc.open, "N6f_guest: next left click opens old menu")
   sh.tray.close_panel(mono.v)
 
-  // Guard: guest -> non-guest while nothing is open makes 0 calls to tray_chat ports.
+  // Guard: guest -> non-guest while nothing is open makes 0 calls to tray_chat ports, restores floating_router_on, and routes next left click to TrayChat.
   let calls_before = fp.calls.v
   let _ = b.model.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, false, false))))
   t.frame(ms=16.0)
   debug_assert(fp.calls.v - calls_before == 0, "N6f_guest guard: guest->non-guest while closed makes 0 chat port calls, got \{fp.calls.v - calls_before}")
+  debug_assert(signals::untracked(fn() { b.model.floating_router_on() }), "N6f_guest guard: guest->non-guest must restore floating_router_on")
+  debug_assert(sh.tray_route("primary", mac=true) == TrayClickRoute::TrayChat, "N6f_guest guard: next left click after leaving guest must route to TrayChat")
 
   t.dispose()
   hostapi::set_host(prev_host)
@@ -1227,6 +1451,89 @@ test "E2 H2 K-b: failed opposite menu open still clears chat blur debounce so le
   debug_assert(tc.open && tc.last_activate_reason != "debounced", "K-b: left click at t=150 must open chat, got open=\{tc.open} reason=\{tc.last_activate_reason}")
 
   tc.close_panel()
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat D2-1: tray_chat_ports_for returns Some on MacOS and None on Windows and Linux" {
+  debug_assert(tray_chat_ports_for(DesktopOs::MacOS) is Some(_), "D2-1: MacOS must return Some(TrayChatPorts)")
+  debug_assert(tray_chat_ports_for(DesktopOs::Windows) is None, "D2-1: Windows must return None")
+  debug_assert(tray_chat_ports_for(DesktopOs::Linux) is None, "D2-1: Linux must return None")
+}
+
+test "shell tray chat D2-2: install_shell enables tray_chat_is_on only when tray_chat ports are provided" {
+  let saved_look = stc_save_look()
+  let saved_tray_chat_on = comma_app::tray_chat_is_on()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(0L)
+
+  // Start explicitly false: installing without ports keeps tray_chat_is_on false and sends both clicks to old menu.
+  comma_app::set_tray_chat_on(false)
+  let (_h0, _s0, _b0, sh0) = stc_make_shell(true, mono)
+  debug_assert(!comma_app::tray_chat_is_on(), "D2-2: install_shell without tray_chat must keep tray_chat_is_on false")
+  debug_assert(sh0.tray_chat is None, "D2-2: install_shell without tray_chat must leave sh.tray_chat None")
+  mono.v = 100L
+  sh0.tray_activate(stc_ev("primary"), mac=true)
+  debug_assert(sh0.tray.open, "D2-2: primary click without ports must open old menu")
+  sh0.tray.close_panel(mono.v)
+  mono.v = 500L
+  sh0.tray_activate(stc_ev("secondary"), mac=true)
+  debug_assert(sh0.tray.open, "D2-2: secondary click without ports must open old menu")
+  sh0.tray.close_panel(mono.v)
+
+  // Installing with fake ports turns tray_chat_is_on true.
+  let fp = StcFakePorts::new()
+  let (_h1, _s1, _b1, sh1) = stc_make_shell(true, mono, tray_chat=fp.ports())
+  debug_assert(sh1.tray_chat is Some(_), "D2-2: install_shell with tray_chat must install host")
+  debug_assert(comma_app::tray_chat_is_on(), "D2-2: install_shell with tray_chat must enable tray_chat_is_on")
+
+  comma_app::set_tray_chat_on(saved_tray_chat_on)
+  t.dispose()
+  hostapi::set_host(prev_host)
+  ui::set_pointing(None)
+  stc_restore_look(saved_look)
+}
+
+test "shell tray chat D2-3: tray_activate covers all 6 macOS identity x click cells and 2 non-macOS cells with installed ports" {
+  let saved_look = stc_save_look()
+  let prev_host = hostapi::host()
+  let t = ui::Tester::tree(fn(r : view::View) { let _ = r.fill() }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let mono = signals::ref_new(0L)
+
+  // Helper: test one (mac, signed_in, guest, button) cell on a fresh shell with installed fake ports.
+  let check_cell = fn(mac : Bool, signed_in : Bool, guest : Bool, btn : String, want_chat : Bool, tag : String) {
+    let fp = StcFakePorts::new()
+    let (_h, _s, b, sh) = stc_make_shell(signed_in, mono, tray_chat=fp.ports())
+    if signed_in && guest {
+      let _ = b.model.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::GuestState(true, true, false))))
+    }
+    let tc = stc_unwrap_tc(sh)
+    mono.v += 500L
+    sh.tray_activate(stc_ev(btn), mac~)
+    if want_chat {
+      debug_assert(tc.open && fp.opens.length() == 1 && !sh.tray.open, "D2-3 (\{tag}): expected tray chat panel to open, got tc.open=\{tc.open} opens=\{fp.opens.length()} menu.open=\{sh.tray.open}")
+      tc.close_panel()
+    } else {
+      debug_assert(!tc.open && fp.calls.v == 0 && sh.tray.open, "D2-3 (\{tag}): expected old menu with 0 chat port calls, got tc.open=\{tc.open} calls=\{fp.calls.v} menu.open=\{sh.tray.open}")
+      sh.tray.close_panel(mono.v)
+    }
+  }
+
+  // 6 macOS cells: only signed-in member + primary opens chat panel.
+  check_cell(true, true, false, "primary", true, "mac member primary")
+  check_cell(true, true, false, "secondary", false, "mac member secondary")
+  check_cell(true, true, true, "primary", false, "mac guest primary")
+  check_cell(true, true, true, "secondary", false, "mac guest secondary")
+  check_cell(true, false, false, "primary", false, "mac signed-out primary")
+  check_cell(true, false, false, "secondary", false, "mac signed-out secondary")
+
+  // 2 non-macOS cells with ports installed: both clicks open old menu, 0 chat port calls.
+  check_cell(false, true, false, "primary", false, "non-mac member primary")
+  check_cell(false, true, false, "secondary", false, "non-mac member secondary")
+
   t.dispose()
   hostapi::set_host(prev_host)
   ui::set_pointing(None)

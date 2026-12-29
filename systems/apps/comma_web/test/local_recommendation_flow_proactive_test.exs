@@ -2244,6 +2244,8 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
       "request_id" => "decide-1"
     }
 
+    ctx = CommaWeb.ProactiveTurn.handoff(ctx, notify["key"])
+
     assert {:ok, %{"decision" => %{"decision" => "notify", "decided_at" => decided_at}}} =
              CommaWeb.Proactive.act(notify, ctx)
 
@@ -2262,7 +2264,7 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
                  "key" => key.("approve the launch"),
                  "request_id" => "decide-3"
                },
-               ctx
+               CommaWeb.ProactiveTurn.handoff(ctx, key.("approve the launch"))
              )
 
     # The Router withholds a matter only for evidence the screening did not
@@ -2282,7 +2284,7 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
                  "request_id" => "decide-4",
                  "reason" => "Already discussed"
                },
-               ctx
+               CommaWeb.ProactiveTurn.handoff(ctx, key.("review the notes"))
              )
 
     # Subsequent ordinary matters route immediately without a spacing window.
@@ -2564,7 +2566,7 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
     assert {:ok, _} =
              CommaWeb.Proactive.act(
                %{"action" => "quiet", "key" => key, "request_id" => "quiet-470"},
-               router_ctx
+               CommaWeb.ProactiveTurn.handoff(router_ctx, key)
              )
 
     assert {:ok, %{"content" => stored}} =
@@ -2633,6 +2635,88 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
     refute Enum.any?(messages, &String.contains?(&1.content, ~s("notebook":)))
   end
 
+  @tag :slice2_r1
+  test "a newer muted Slack mention cannot bury the urgent mention of the same pull request" do
+    f = withdrawal_fixture!()
+    group = f.workspace["default_group_id"]
+    {:ok, _, ctx, _} = CommaWeb.HomeMail.context(f.user, %{}, group)
+
+    assert {:ok, _} =
+             CommaWeb.Proactive.act(
+               %{
+                 "action" => "scope_rule",
+                 "scope_mode" => "muted",
+                 "key" => "slack_channel:C0BEVT4QPM1",
+                 "request_id" => "mute"
+               },
+               ctx
+             )
+
+    rows =
+      for {channel, ts} <- [
+            {"C0BEVT4QPM1", "1795000012000100"},
+            {"C0BEVT4QPB1", "1795000011000100"}
+          ] do
+        %{
+          "item_key" => ts,
+          "toolkit" => "slack",
+          "app" => "Slack",
+          "relationship" => "mentioned_you",
+          "title" => "Approve the launch today",
+          "excerpt" =>
+            "<@UCOMMALOCAL> can you approve the launch today? https://github.com/example/repo/pull/42",
+          "facts" => %{"channelName" => "review", "ts" => ts},
+          "url" => "https://team.slack.com/archives/#{channel}/p#{ts}"
+        }
+      end
+
+    assert {:ok, _} =
+             Comma.MemberSourceItems.record(
+               profile_id(f),
+               %{
+                 collected: %{
+                   f.account => %{"toolkit" => "slack", "app" => "Slack", "items" => rows}
+                 }
+               },
+               [f.account],
+               DateTime.add(SystemsClock.utc_now(), 1, :second)
+             )
+
+    records = Comma.MemberSourceItems.pending(profile_id(f), 24)
+    assert length(records) == 2
+
+    assert [%{"members" => [_, _]}] =
+             records
+             |> Enum.map(&CommaWeb.ProactiveCheck.view/1)
+             |> CommaWeb.ProactiveMatters.group()
+
+    a = Enum.find(records, &(&1.url == hd(rows)["url"]))
+    b = Enum.find(records, &(&1.id != a.id))
+    now = SystemsClock.system_time(:millisecond)
+    due = now + 3_600_000
+
+    Comma.Repo.update!(
+      Ecto.Changeset.change(a,
+        attention: %{
+          "outcome" => "deferred",
+          "at" => now - 1000,
+          "next_at" => now - 1,
+          "due_at" => due
+        }
+      )
+    )
+
+    assert :ok = f.check.()
+
+    assert %{"outcome" => "quiet", "due_at" => ^due, "assessment" => %{"scope_muted" => true}} =
+             Comma.Repo.reload!(a).attention
+
+    assert Comma.Repo.reload!(b).attention["outcome"] == "routed"
+    assert [%{"agent_input" => %{content: content}}] = f.router_inputs.()
+    assert content =~ b.url
+    refute content =~ a.url
+  end
+
   test "consecutive ordinary handoffs are uncapped while role/link filtering, no-auto-delegation, duplicate suppression, and continues chains stay enforced" do
     f = withdrawal_fixture!()
     group = f.workspace["default_group_id"]
@@ -2675,7 +2759,7 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
       assert {:ok, _} =
                CommaWeb.Proactive.act(
                  %{"action" => "notify", "key" => key, "request_id" => "decide-#{i}"},
-                 router_ctx
+                 CommaWeb.ProactiveTurn.handoff(router_ctx, key)
                )
     end
 
@@ -2750,7 +2834,7 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
     assert {:ok, %{"decision" => %{"decision" => "notify"}}} =
              CommaWeb.Proactive.act(
                %{"action" => "notify", "key" => key, "request_id" => "decide-urgent"},
-               router_ctx
+               CommaWeb.ProactiveTurn.handoff(router_ctx, key)
              )
 
     # Already-settled items do not re-trigger on a subsequent check.
@@ -2762,10 +2846,13 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
     # or deadline: it does not revive the matter or route again.
     SystemsClock.advance(1_000)
 
+    {:ok, latest} = SalixIM.Conversations.get_group_conversation_record(group, home)
+    url = SalixIM.MailInteraction.entries(latest)[key]["source_url"]
+
     assert {:ok, %{"state" => "handled"}} =
              CommaWeb.Proactive.act(
                %{"action" => "handled", "key" => key, "request_id" => "done-urgent"},
-               router_ctx
+               CommaWeb.ProactiveTurn.owner(ctx, owner, url <> " done")
              )
 
     reminder =
@@ -2891,7 +2978,7 @@ defmodule CommaWeb.LocalRecommendationFlowProactiveTest do
       assert {:ok, _} =
                CommaWeb.Proactive.act(
                  %{"action" => "quiet", "key" => key, "request_id" => "quiet-earlier-#{i}"},
-                 router_ctx
+                 CommaWeb.ProactiveTurn.handoff(router_ctx, key)
                )
     end
 

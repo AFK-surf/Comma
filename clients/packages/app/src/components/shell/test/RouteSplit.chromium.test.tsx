@@ -98,14 +98,22 @@ function Resizing() {
 async function renderShell(
   width: number,
   {
+    platform,
     scheme = "auto",
     trafficLights = false,
-  }: { scheme?: "auto" | "light" | "dark"; trafficLights?: boolean } = {}
+  }: {
+    platform?: "electron" | "web";
+    scheme?: "auto" | "light" | "dark";
+    trafficLights?: boolean;
+  } = {}
 ) {
   asked = {};
+  const resolvedPlatform = platform ?? (trafficLights ? "electron" : "web");
   installNativeBridgeMock({
     self: { role: "main-window", windowId: "win_main" },
-    ...(trafficLights ? { os: "macos", platform: "electron" } : {}),
+    ...(resolvedPlatform === "electron"
+      ? { os: trafficLights ? "macos" : "linux", platform: "electron" }
+      : { platform: "web" }),
   });
   const rootRoute = createRootRoute({
     component: () => (
@@ -245,24 +253,45 @@ const barPlaces = () =>
   );
 
 it.each([
-  // window-options.ts: the lights end 64px in, in a slot 70px wide.
-  { first: 78, on: "macOS", trafficLights: true },
+  // window-options.ts: the lights sit in a 72px slot (78px with leading inset) so
+  // the green light has breathing room before the sidebar toggle.
+  {
+    first: 86,
+    on: "macOS",
+    platform: "electron" as const,
+    showHistory: true,
+    trafficLights: true,
+  },
   // Without them the first button stands over the icon rail's middle.
-  { first: (RAIL - 24) / 2, on: "other systems", trafficLights: false },
+  {
+    first: (RAIL - 24) / 2,
+    on: "desktop without traffic lights",
+    platform: "electron" as const,
+    showHistory: true,
+    trafficLights: false,
+  },
+  // Web omits history arrows; the sidebar toggle stands alone over the icon rail's middle.
+  {
+    first: (RAIL - 24) / 2,
+    on: "web",
+    platform: "web" as const,
+    showHistory: false,
+    trafficLights: false,
+  },
 ])(
   "keeps the bar's controls still over the cards on $on",
-  async ({ first, trafficLights }) => {
-    const shell = await renderShell(1200, { trafficLights });
+  async ({ first, platform, showHistory, trafficLights }) => {
+    const shell = await renderShell(1200, { platform, trafficLights });
     const frame = box(screen.getByTestId("comma-window-bar"));
     const search = () => box(screen.getByTestId("comma-window-bar-search"));
     const check = (card: Element) => {
       expect(box(card).top - frame.top).toBe(42);
-      for (const control of [
-        back(),
+      const controls = [
+        ...(showHistory ? [back()] : []),
         chatToggle(),
         screen.getByTestId("comma-window-bar-search"),
-      ])
-        expect(middle(control) - frame.top).toBe(22);
+      ];
+      for (const control of controls) expect(middle(control) - frame.top).toBe(22);
       expect(frame.right - box(chatToggle()).right).toBe(12);
       // The window's own middle, though the bar ends a gutter short of its end.
       expect((search().left + search().right) / 2).toBe(
@@ -274,9 +303,14 @@ it.each([
     };
     check(canvas());
     expect(box(toggle()).left - frame.left).toBe(first);
-    expect(box(back()).left - box(toggle()).right).toBe(8);
-    const forward = box(screen.getByRole("button", { name: "Forward" }));
-    expect(forward.left - box(back()).right).toBe(4);
+    if (showHistory) {
+      expect(box(back()).left - box(toggle()).right).toBe(8);
+      const forward = box(screen.getByRole("button", { name: "Forward" }));
+      expect(forward.left - box(back()).right).toBe(4);
+    } else {
+      expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Forward" })).toBeNull();
+    }
     // The canvas's own header keeps nothing clear at either end.
     expect(title().left - box(canvas()).left).toBe(16);
 
@@ -294,10 +328,14 @@ it.each([
     expect(title().left - box(canvas()).left).toBe(16);
     check(canvas());
 
-    // A page without a sidebar has no button, and history leads.
+    // A page without a sidebar has no button; desktop history leads, web keeps leading empty.
     await shell.go("/tasks");
     expect(screen.queryByTestId("comma-page-sidebar-toggle")).toBeNull();
-    expect(box(back()).left - frame.left).toBe(first);
+    if (showHistory) {
+      expect(box(back()).left - frame.left).toBe(first);
+    } else {
+      expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    }
     check(screen.getByTestId("outlet"));
 
     // Each page keeps its own fold.
@@ -465,4 +503,16 @@ it("parts the icon rail from the sidebar with a hairline, only while the sidebar
   expect(line()).not.toBeVisible();
   await shell.go("/tasks");
   expect(screen.queryByTestId("inbox-sidebar-line")).toBeNull();
+});
+
+it("centers the sidebar resize handle on the main panel left edge and clamps when folded", async () => {
+  await renderShell(1200);
+  const h = box(screen.getByTestId("inbox-sidebar-handle"));
+  const c = box(canvas());
+  expect(h.left + h.width / 2).toBeCloseTo(c.left, 0);
+
+  await act(async () => toggle().click());
+  await frames(60);
+  const folded = box(screen.getByTestId("inbox-sidebar-handle"));
+  expect(folded.left).toBeCloseTo(RAIL, 0);
 });

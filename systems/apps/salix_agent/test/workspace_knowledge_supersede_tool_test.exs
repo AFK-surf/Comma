@@ -242,6 +242,335 @@ defmodule SalixAgent.WorkspaceKnowledgeSupersedeToolTest do
     assert id == fu2["entry_id"]
   end
 
+  test "record/2 merge_entry_ids atomically deduplicates without sources, supports appending a new source, validates bounds/mutual-exclusion, and isolates projects",
+       %{ctx_a: ctx_a, ctx_b: ctx_b} do
+    base_ms = SystemsClock.system_time(:millisecond) - 120_000
+
+    e1 =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "客户周报模板 A",
+          "value" => "周五三段结构",
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_m1", "timestamp" => base_ms}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    e2 =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "客户周报模板 B",
+          "value" => "禁贴原始日志",
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_m2", "timestamp" => base_ms + 5_000}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    e3 =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "客户周报模板 C",
+          "value" => "外发前人工确认",
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_m3", "timestamp" => base_ms + 10_000}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    # Pure dedup omitting sources preserves all 3 original sources
+    merged =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "客户周报规范",
+          "value" => "周五三段结构，禁贴原始日志，外发前人工确认",
+          "merge_entry_ids" => [e1["entry_id"], e2["entry_id"], e3["entry_id"]]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert merged["disposition"] == "superseded"
+    assert merged["state"] == "active"
+    assert merged["superseded_entry_ids"] == [e1["entry_id"], e2["entry_id"], e3["entry_id"]]
+
+    found = WorkspaceKnowledge.search(%{"limit" => 10}, ctx_a) |> Jason.decode!()
+    assert [entry] = found["entries"]
+    assert entry["entry_id"] == merged["entry_id"]
+
+    assert Enum.sort(entry["source_refs"]) == [
+             "feishu://imc1/oc_1/om_m1",
+             "feishu://imc1/oc_1/om_m2",
+             "feishu://imc1/oc_1/om_m3"
+           ]
+
+    # Mutual exclusion, <2 IDs, duplicate IDs raise
+    assert_raise RuntimeError, ~r/mutually exclusive/, fn ->
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "X",
+          "value" => "Y",
+          "supersedes_entry_id" => merged["entry_id"],
+          "merge_entry_ids" => [merged["entry_id"], e1["entry_id"]]
+        },
+        ctx_a
+      )
+    end
+
+    assert_raise RuntimeError, ~r/2\.\.10/, fn ->
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "X",
+          "value" => "Y",
+          "merge_entry_ids" => [merged["entry_id"]]
+        },
+        ctx_a
+      )
+    end
+
+    assert_raise RuntimeError, ~r/2\.\.10/, fn ->
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "X",
+          "value" => "Y",
+          "merge_entry_ids" => [merged["entry_id"], merged["entry_id"]]
+        },
+        ctx_a
+      )
+    end
+
+    # Cross-project merge_entry_ids returns stale_ignored and preserves ctx_a's entry
+    other_b =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "项目 B 规则",
+          "value" => "B",
+          "sources" => [%{"ref" => "feishu://imc1/oc_b/om_b1", "timestamp" => base_ms}]
+        },
+        ctx_b
+      )
+      |> Jason.decode!()
+
+    cross =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "跨项目尝试",
+          "value" => "不应生效",
+          "merge_entry_ids" => [other_b["entry_id"], merged["entry_id"]]
+        },
+        ctx_b
+      )
+      |> Jason.decode!()
+
+    assert cross["disposition"] == "stale_ignored"
+    assert cross["state"] == "ignored"
+    merged_id = merged["entry_id"]
+
+    assert %{"entries" => [%{"entry_id" => ^merged_id}]} =
+             WorkspaceKnowledge.search(%{"limit" => 10}, ctx_a) |> Jason.decode!()
+
+    # Cross-kind merge promotion raises
+    pf =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "project_fact",
+          "subject" => "单仓事实",
+          "value" => "事实值",
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_pf1", "timestamp" => base_ms}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert_raise RuntimeError, ~r/same kind/, fn ->
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "试图跨类型合并",
+          "value" => "不应通过",
+          "merge_entry_ids" => [merged_id, pf["entry_id"]]
+        },
+        ctx_a
+      )
+    end
+
+    # P2-3: Exact subset-collision receipt subject casing matches persisted subject ("API" vs "api")
+    api_keep =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "API",
+          "value" => "Use JSON",
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_api1", "timestamp" => base_ms}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    api_dup =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "API dup",
+          "value" => "Use JSON",
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_api1", "timestamp" => base_ms}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    exact_receipt =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "api",
+          "value" => "Use JSON",
+          "merge_entry_ids" => [api_keep["entry_id"], api_dup["entry_id"]]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert exact_receipt["entry_id"] == api_keep["entry_id"]
+    assert exact_receipt["subject"] == "API"
+
+    # P1-1: Source timestamp conflict on existing ref raises via WorkspaceKnowledge.record/2
+    assert_raise RuntimeError, ~r/timestamp conflicts/, fn ->
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "API",
+          "value" => "Use JSON v2",
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_api1", "timestamp" => base_ms + 9_000}],
+          "merge_entry_ids" => [api_keep["entry_id"], merged_id]
+        },
+        ctx_a
+      )
+    end
+  end
+
+  test "record/2 reclassifies decision -> project_fact without newer sources, removes it from WorkspaceDecisionsContext.cmft_render/1, and enforces negative gates",
+       %{ctx_a: ctx_a, proj_a: proj_a} do
+    base_ms = SystemsClock.system_time(:millisecond) - 120_000
+
+    dec =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "HarmonyOS build target",
+          "value" => "Target API 12 for Q1 milestone",
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_hm1", "timestamp" => base_ms}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert dec["disposition"] == "created"
+    assert SalixAgent.WorkspaceDecisionsContext.cmft_render(proj_a) =~ "HarmonyOS build target"
+
+    # Rewriting value while omitting sources is rejected (stale_ignored) and keeps original decision active.
+    rejected_rewrite =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "project_fact",
+          "subject" => "HarmonyOS build target",
+          "value" => "Fabricated new value without evidence",
+          "supersedes_entry_id" => dec["entry_id"]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert rejected_rewrite["disposition"] == "stale_ignored"
+    assert SalixAgent.WorkspaceDecisionsContext.cmft_render(proj_a) =~ "HarmonyOS build target"
+
+    # Changing subject (even with identical value) while omitting sources is also rejected.
+    rejected_subject_change =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "project_fact",
+          "subject" => "HarmonyOS renamed target",
+          "value" => "Target API 12 for Q1 milestone",
+          "supersedes_entry_id" => dec["entry_id"]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert rejected_subject_change["disposition"] == "stale_ignored"
+    assert SalixAgent.WorkspaceDecisionsContext.cmft_render(proj_a) =~ "HarmonyOS build target"
+
+    assert %{"entries" => []} =
+             WorkspaceKnowledge.search(
+               %{"query" => "HarmonyOS renamed target", "kinds" => ["project_fact"]},
+               ctx_a
+             )
+             |> Jason.decode!()
+
+    # Demote omitting sources: inherits original provenance and removes from always-on decisions render.
+    demoted =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "project_fact",
+          "subject" => "HarmonyOS build target",
+          "value" => "Target API 12 for Q1 milestone",
+          "supersedes_entry_id" => dec["entry_id"]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert demoted["disposition"] == "superseded"
+    assert demoted["state"] == "active"
+    assert demoted["superseded_entry_id"] == dec["entry_id"]
+    assert SalixAgent.WorkspaceDecisionsContext.cmft_render(proj_a) == nil
+
+    found =
+      WorkspaceKnowledge.search(%{"query" => "HarmonyOS", "kinds" => ["project_fact"]}, ctx_a)
+      |> Jason.decode!()
+
+    assert [%{"entry_id" => id, "source_refs" => ["feishu://imc1/oc_1/om_hm1"]}] =
+             found["entries"]
+
+    assert id == demoted["entry_id"]
+
+    # Non-decision target with omitted sources raises clear error.
+    assert_raise RuntimeError, ~r/reclassifying an active decision to project_fact/, fn ->
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "project_fact",
+          "subject" => "HarmonyOS build target",
+          "value" => "Updated without sources",
+          "supersedes_entry_id" => demoted["entry_id"]
+        },
+        ctx_a
+      )
+    end
+
+    # project_fact -> decision still requires sources.
+    assert_raise RuntimeError, ~r/'sources'/, fn ->
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "HarmonyOS build target",
+          "value" => "Re-promote without sources",
+          "supersedes_entry_id" => demoted["entry_id"]
+        },
+        ctx_a
+      )
+    end
+  end
+
   defp make_actor(tag) do
     tenant_id = Ids.new_tenant_id()
     group_id = Ids.new_group_id(tenant_id)

@@ -357,6 +357,7 @@ pub enum PaletteEntry {
   PaletteFile(String)
   PaletteMenu(MenuCommand)
   PaletteMeetingBot
+  PaletteHome(HomeCommand)
   PaletteHit(String, String, String)
   PaletteTaskFile(String, String, String, Int)
 }
@@ -371,6 +372,33 @@ pub struct PalettePreviewTarget {
 }
 
 pub let palette_preview_none : PalettePreviewTarget = PalettePreviewTarget::{ group: "", id: "", reveal: "" }
+
+///|
+/// What Home's left side does that is also asked for by name from elsewhere (homeCommands.ts).
+#derive(Eq)
+pub enum HomeCommand {
+  HomeNewSpace
+  HomeNewWidget
+  HomeEditLayout
+  HomeSpaceTheme
+}
+
+///|
+/// Home's commands in the palette's order.
+pub fn home_commands() -> Array[HomeCommand] {
+  [HomeCommand::HomeNewSpace, HomeCommand::HomeNewWidget, HomeCommand::HomeEditLayout, HomeCommand::HomeSpaceTheme]
+}
+
+///|
+/// The i18n key of its title.
+pub fn HomeCommand::title_key(self : HomeCommand) -> String {
+  match self {
+    HomeCommand::HomeNewSpace => "home_space_new"
+    HomeCommand::HomeNewWidget => "home_widget_new"
+    HomeCommand::HomeEditLayout => "home_space_edit"
+    HomeCommand::HomeSpaceTheme => "home_space_theme_open"
+  }
+}
 
 ///|
 /// A command of the desktop app's application menu the palette offers after the shortcuts' (AppCommandPalette
@@ -806,7 +834,8 @@ pub fn title_matches(query : String, titles : Array[String]) -> Bool {
 /// The palette's groups for `query` (AppCommandPalette): with nothing typed, Tasks (the latest 20, newest first) then
 /// Actions; with words typed, the Actions they name, then the Tasks and the files the server found for them (`found`,
 /// none while it is still searching those words). Actions are the app's commands, then Invite meeting bot where the
-/// workspace has it (`meeting_bot`: its title in the locale shown and in English), then the application menu's
+/// workspace has it (`meeting_bot`: its title in the locale shown and in English), then what Home's left side does
+/// (`home`: each with the same two titles), then the application menu's
 /// enabled ones (`menus`: each with its title in the locale shown and in English, both matching, and its keywords).
 /// `title` gives a command's title in the locale shown (`english` its English name, which also matches). Where no
 /// search is known at all (`found` None: a host that searches nothing), the Tasks and Drive's files whose titles hold
@@ -830,6 +859,7 @@ pub fn palette_groups(
   english~ : (Shortcut) -> String = fn(_s : Shortcut) { "" },
   menus~ : Array[(MenuCommand, String, String)] = [],
   meeting_bot~ : Option[(String, String)] = None,
+  home~ : Array[(HomeCommand, String, String)] = [],
   found~ : Option[PaletteFound] = None,
   task_groups~ : Array[(String, String)] = [],
   current_group~ : String = "",
@@ -853,6 +883,11 @@ pub fn palette_groups(
       }
     }
     None => ()
+  }
+  for hc in home {
+    if q == "" || title_matches(q, [hc.1, hc.2]) {
+      actions.push(PaletteEntry::PaletteHome(hc.0))
+    }
   }
   for mc in menus {
     let (c, t, en) = mc

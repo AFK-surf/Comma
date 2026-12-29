@@ -733,4 +733,112 @@ defmodule SalixIM.ConversationArchiveTest do
     assert {:ok, pending} = ConversationPGStore.prepare_cleanup_archive_bodies(scope, 1_000)
     assert {:ok, :more} = ConversationPGStore.execute(pending)
   end
+
+  test "bounded hydrate_many/2 enforces a shared deadline across batches of >16 segments", %{
+    scope: scope
+  } do
+    descriptors =
+      for i <- 1..17 do
+        _ = append!(scope, "batch-seg-#{i}")
+        assert {:ok, pending} = ConversationPGStore.prepare_archive(scope, 1)
+        assert {:ok, descriptor} = ConversationPGStore.execute(pending)
+        descriptor
+      end
+
+    key1 = hd(descriptors).object_key
+    key17 = List.last(descriptors).object_key
+    S3.Fake.blackhole({:delay, 40, :get, key1})
+    S3.Fake.blackhole({:delay, 40, :get, key17})
+    on_exit(fn -> S3.Fake.clear_blackhole() end)
+
+    assert {:error, :archive_timeout} =
+             ConversationPGStore.recent_messages(scope, 17, 17, timeout_ms: 60)
+  end
+
+  test "default hydrate_many/1 preserves sliding concurrency across >16 segments and deterministic input-order errors",
+       %{scope: scope} do
+    descriptors =
+      for i <- 1..17 do
+        _ = append!(scope, "slide-seg-#{i}")
+        assert {:ok, pending} = ConversationPGStore.prepare_archive(scope, 1)
+        assert {:ok, descriptor} = ConversationPGStore.execute(pending)
+        descriptor
+      end
+
+    key1 = hd(descriptors).object_key
+    key17 = List.last(descriptors).object_key
+
+    # Pause segment 1; segments 2..17 must start and complete via sliding concurrency before segment 1 releases.
+    S3.Fake.reset_read_log()
+    S3.Fake.set_fault({:pause, :get, key1})
+
+    task =
+      SystemsRuntime.Task.async(fn ->
+        ConversationPGStore.messages(scope, 1, 17, 17)
+      end)
+
+    assert :ok = S3.Fake.await_pause()
+
+    Enum.reduce_while(1..50, false, fn _, _ ->
+      if {:get, key17} in S3.Fake.read_log() do
+        {:halt, true}
+      else
+        SystemsClock.sleep(5)
+        {:cont, false}
+      end
+    end)
+
+    assert {:get, key17} in S3.Fake.read_log()
+    assert :ok = S3.Fake.release_pause()
+    assert {:ok, msgs} = SystemsRuntime.Task.await(task, :infinity)
+    assert length(msgs) == 17
+
+    # Deterministic input-order errors using :pause (no :delay) in both opposite completion orders:
+    # Direction A: key1 deleted (:archive_incomplete) is paused while key2 fails first with HTTP 503.
+    key2 = Enum.at(descriptors, 1).object_key
+    assert :ok = S3.delete(key1)
+    S3.Fake.reset_read_log()
+    S3.Fake.set_fault({:pause, :get, key1})
+    S3.Fake.blackhole({:fail, 503, :get, key2})
+    on_exit(fn -> S3.Fake.clear_blackhole() end)
+
+    task_a = SystemsRuntime.Task.async(fn -> ConversationPGStore.messages(scope, 1, 2, 2) end)
+    assert :ok = S3.Fake.await_pause()
+
+    Enum.reduce_while(1..50, false, fn _, _ ->
+      if {:get, key2} in S3.Fake.read_log() do
+        {:halt, true}
+      else
+        SystemsClock.sleep(5)
+        {:cont, false}
+      end
+    end)
+
+    assert {:get, key2} in S3.Fake.read_log()
+    assert :ok = S3.Fake.release_pause()
+    assert {:error, :archive_incomplete} = SystemsRuntime.Task.await(task_a, :infinity)
+
+    # Direction B: key1 fails with HTTP 503 (:archive_unreadable) after key2 already failed with
+    # :not_found (:archive_incomplete).
+    S3.Fake.clear_blackhole()
+    assert :ok = S3.delete(key2)
+    S3.Fake.reset_read_log()
+    S3.Fake.set_fault({:pause, :get, key1})
+
+    task_b = SystemsRuntime.Task.async(fn -> ConversationPGStore.messages(scope, 1, 2, 2) end)
+    assert :ok = S3.Fake.await_pause()
+
+    Enum.reduce_while(1..50, false, fn _, _ ->
+      if {:get, key2} in S3.Fake.read_log() do
+        {:halt, true}
+      else
+        SystemsClock.sleep(5)
+        {:cont, false}
+      end
+    end)
+
+    assert {:get, key2} in S3.Fake.read_log()
+    assert :ok = S3.Fake.fail_pause(503)
+    assert {:error, :archive_unreadable} = SystemsRuntime.Task.await(task_b, :infinity)
+  end
 end

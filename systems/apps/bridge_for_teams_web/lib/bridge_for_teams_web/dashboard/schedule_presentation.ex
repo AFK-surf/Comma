@@ -134,12 +134,19 @@ defmodule BridgeForTeamsWeb.Dashboard.SchedulePresentation do
     cron = String.trim(params["cron"] || "")
     timezone = String.trim(params["timezone"] || "")
 
-    if cron != "" and timezone != "",
+    if valid_five_field_cron?(cron) and timezone != "",
       do: {:ok, %{"cron" => cron, "timezone" => timezone}},
       else: {:error, :invalid_schedule}
   end
 
   def to_recurrence(_params), do: {:error, :invalid_schedule}
+
+  defp valid_five_field_cron?(cron) when is_binary(cron) do
+    fields = String.split(cron)
+
+    byte_size(cron) in 1..256 and length(fields) == 5 and
+      Enum.all?(fields, &Regex.match?(~r/\A[0-9A-Za-z*,\/\-?#]+\z/, &1))
+  end
 
   @doc """
   As `to_recurrence/1`, and also mode `"once"`: `run_at` (`YYYY-MM-DD HH:MM`)

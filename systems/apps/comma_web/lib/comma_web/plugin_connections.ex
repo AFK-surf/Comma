@@ -1192,6 +1192,8 @@ defmodule CommaWeb.PluginConnections do
 
     case result do
       {:ok, {finished, replaced}} ->
+        _ = Comma.HomeOnboarding.seed_for_plugin(workspace, plugin_id, nil, user: user)
+
         if is_binary(replaced),
           do:
             retire_replaced_composio_account(

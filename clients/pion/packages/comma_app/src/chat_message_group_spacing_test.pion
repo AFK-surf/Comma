@@ -1,0 +1,337 @@
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "signals"
+import "view"
+
+fn spacing_msg(id : String, from : String, text : String, at_s : Int) -> comma_app_state::Message {
+  let parts = if from == "" {
+    [comma_app_state::Part::Said(text)]
+  } else {
+    [comma_app_state::Part::Markdown(text)]
+  }
+  comma_app_state::Message::{ id, from, at_ms: comma_app_state::fixture_now_ms + at_s.to_int64() * 1000L, parts }
+}
+
+test "message_gap_kind classifies coupled vs unrelated pairs from first principles" {
+  let u1 = spacing_msg("u1", "", "重做 widget 吧", 0)
+  let a1 = spacing_msg("a1", "Comma", "我看下", 3)
+  let a2 = spacing_msg("a2", "Comma", "新卡片已换到 Home", 12)
+  let a3 = comma_app_state::Message::{
+    id: "a3",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms + 25000L,
+    parts: [
+      comma_app_state::Part::Proactive(comma_app_state::ProactiveMark::{ codes: [], receipt: true }),
+      comma_app_state::Part::Markdown("AFK ID 验证码: 089 973"),
+    ],
+  }
+  let a4 = spacing_msg("a4", "Comma", "接好了，卡片已刷新一遍", 38)
+  let a5 = spacing_msg("a5", "Comma", "另一条独立通知", 45)
+  let u2 = spacing_msg("u2", "", "再来一句", 50)
+  let u3 = spacing_msg("u3", "", "补充一句", 52)
+
+  // Parent user -> same-thread assistant reply keeps Related (space_md = 8)
+  let k_u1_a1 = message_gap_kind(u1, a1, false, prev_root="u1", now_root="u1", now_has_explicit_thread=true, same_sender=Some(false), has_thread_metadata=true)
+  debug_assert(k_u1_a1 == MessageGapKind::Related, "u1->a1 must be Related")
+  debug_assert(message_gap_tokens(k_u1_a1) == comma_tokens::space_md, "Related must use space_md")
+
+  // Same-sender consecutive bubbles in same thread keep Consecutive (space_sm = 6)
+  let k_a1_a2 = message_gap_kind(a1, a2, false, prev_root="u1", now_root="u1", now_has_explicit_thread=true, same_sender=Some(true), has_thread_metadata=true)
+  debug_assert(k_a1_a2 == MessageGapKind::Consecutive, "a1->a2 must be Consecutive")
+  debug_assert(message_gap_tokens(k_a1_a2) == comma_tokens::space_sm, "Consecutive must use space_sm")
+
+  // Reply group -> standalone proactive notification is Unrelated (space_2xl = 20)
+  let k_a2_a3 = message_gap_kind(a2, a3, false, prev_root="u1", now_root="a3", prev_has_explicit_thread=true, now_has_explicit_thread=false, same_sender=Some(true), has_thread_metadata=true)
+  debug_assert(k_a2_a3 == MessageGapKind::Unrelated, "a2->a3 must be Unrelated")
+  debug_assert(message_gap_tokens(k_a2_a3) == comma_tokens::space_2xl, "Unrelated must use space_2xl")
+  debug_assert(message_gap_tokens(k_a2_a3) > message_gap_tokens(k_a1_a2), "Unrelated gap must exceed Consecutive gap")
+  debug_assert(message_gap_tokens(k_a2_a3) > message_gap_tokens(k_u1_a1), "Unrelated gap must exceed Related gap")
+
+  // Standalone notification -> quoted reply back to earlier thread u1 is Unrelated (space_2xl = 20)
+  let k_a3_a4 = message_gap_kind(a3, a4, false, prev_root="a3", now_root="u1", now_has_explicit_thread=true, same_sender=Some(true), has_thread_metadata=true)
+  debug_assert(k_a3_a4 == MessageGapKind::Unrelated, "a3->a4 must be Unrelated")
+
+  // Two standalone proactive notifications are Unrelated (space_2xl = 20)
+  let k_a3_a5 = message_gap_kind(a3, a5, false, prev_root="a3", now_root="a5", now_has_explicit_thread=false, same_sender=Some(true), has_thread_metadata=true)
+  debug_assert(k_a3_a5 == MessageGapKind::Unrelated, "a3->a5 must be Unrelated")
+
+  // Peer workers in the same thread stay Related (space_md = 8)
+  let k_peer = message_gap_kind(a1, a2, false, prev_root="u1", now_root="u1", now_has_explicit_thread=true, same_sender=Some(false), has_thread_metadata=true)
+  debug_assert(k_peer == MessageGapKind::Related, "peer workers in same thread must be Related")
+
+  // Assistant -> user new turn is Unrelated (space_2xl = 20)
+  let k_a4_u2 = message_gap_kind(a4, u2, false, prev_root="u1", now_root="u2", now_has_explicit_thread=false, same_sender=Some(false), has_thread_metadata=true)
+  debug_assert(k_a4_u2 == MessageGapKind::Unrelated, "a4->u2 must be Unrelated")
+
+  // Consecutive unthreaded messages by the same user stay Consecutive; switching thread becomes Unrelated
+  let k_u2_u3 = message_gap_kind(u2, u3, false, prev_root="u2", now_root="u3", now_has_explicit_thread=false, same_sender=Some(true), has_thread_metadata=true)
+  debug_assert(k_u2_u3 == MessageGapKind::Consecutive, "same user consecutive unthreaded must be Consecutive")
+  let k_u2_u3_reply = message_gap_kind(u2, u3, false, prev_root="u2", now_root="u1", now_has_explicit_thread=true, same_sender=Some(true), has_thread_metadata=true)
+  debug_assert(k_u2_u3_reply == MessageGapKind::Unrelated, "user switching thread must be Unrelated")
+
+  // Explicit breaks (timestamp, history boundary, question-answer) are always Unrelated
+  debug_assert(message_gap_kind(a1, a2, true, prev_root="u1", now_root="u1", now_has_explicit_thread=true, same_sender=Some(true), has_thread_metadata=true) == MessageGapKind::Unrelated, "stamped must be Unrelated")
+  debug_assert(message_gap_kind(a1, a2, false, prev_root="u1", now_root="u1", now_has_explicit_thread=true, same_sender=Some(true), has_thread_metadata=true, now_at_history_boundary=true) == MessageGapKind::Unrelated, "history boundary must be Unrelated")
+  debug_assert(message_gap_kind(u2, u3, false, prev_root="u2", now_root="u3", now_has_explicit_thread=false, same_sender=Some(true), has_thread_metadata=true, now_is_question_answer=true) == MessageGapKind::Unrelated, "question answer must be Unrelated")
+}
+
+test "chat_thread geometry spaces unrelated groups wider than coupled bubbles and updates on deletion" {
+  let u1 = spacing_msg("u1", "", "重做 widget 吧", 0)
+  let a1 = spacing_msg("a1", "Comma", "我看下", 3)
+  let a2 = spacing_msg("a2", "Comma", "新卡片已换到 Home", 12)
+  let a3 = spacing_msg("a3", "Comma", "AFK ID 验证码: 089 973", 25)
+  let a4 = spacing_msg("a4", "Comma", "接好了，卡片已刷新一遍", 38)
+  let msgs = [u1, a1, a2, a3, a4]
+  let replies = [
+    comma_app_state::ReplyLink::{ message: "a1", reply_to: "u1", thread_root: "u1" },
+    comma_app_state::ReplyLink::{ message: "a2", reply_to: "u1", thread_root: "u1" },
+    comma_app_state::ReplyLink::{ message: "a4", reply_to: "u1", thread_root: "u1" },
+  ]
+  let senders = [
+    comma_app_state::ChatSender::{ message: "u1", role: "self", actor: "user-lin", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "a1", role: "router", actor: "ag-router", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "a2", role: "router", actor: "ag-router", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "a3", role: "router", actor: "ag-router", participant: "", name: "", platform: false, root: "a3" },
+    comma_app_state::ChatSender::{ message: "a4", role: "router", actor: "ag-router", participant: "", name: "", platform: false, root: "u1" },
+  ]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, threads=[("home", msgs)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(replies))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders(senders))))
+
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let msgs_sig = signals::signal(msgs)
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      let _ = live_thread_node(
+        root,
+        fn() { msgs_sig.get() },
+        [],
+        sender=false,
+        tails=true,
+        model=m,
+        thread="home",
+      )
+    },
+    w=780.0,
+    h=640.0,
+    scale=2.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_for(400.0)
+
+  let y_span = fn(needle : String) -> (Double, Double) {
+    let mut found = false
+    let mut top = 0.0
+    let mut bot = 0.0
+    for d in t.drawn() {
+      if d.alpha > 0.5 && d.w > 0.0 && d.h > 0.0 && d.words.contains(needle) {
+        if !found {
+          found = true
+          top = d.y
+          bot = d.y + d.h
+        }
+      }
+    }
+    debug_assert(found, "missing drawn text: \{needle}")
+    (top, bot)
+  }
+
+  let (_u1_top, u1_bot) = y_span("重做 widget 吧")
+  let (a1_top, a1_bot) = y_span("我看下")
+  let (a2_top, a2_bot) = y_span("新卡片已换到 Home")
+  let (a3_top, a3_bot) = y_span("AFK ID 验证码")
+  let (a4_top, _a4_bot) = y_span("接好了，卡片已刷新一遍")
+
+  let gap_u1_a1 = a1_top - u1_bot
+  let gap_a1_a2 = a2_top - a1_bot
+  let gap_a2_a3 = a3_top - a2_bot
+  let gap_a3_a4 = a4_top - a3_bot
+  let expected_delta = comma_tokens::space_2xl - comma_tokens::space_sm
+
+  // Unrelated a2->a3 must exceed coupled a1->a2 by exactly (space_2xl - space_sm) = 14pt (within sub-pixel tolerance)
+  debug_assert(
+    (gap_a2_a3 - gap_a1_a2 - expected_delta).abs() <= 1.0,
+    "unrelated a2->a3 (\{gap_a2_a3}) minus consecutive a1->a2 (\{gap_a1_a2}) must equal \{expected_delta}",
+  )
+  // Unrelated a3->a4 (which also carries a quote preview above a4) must exceed coupled a1->a2 by more than expected_delta
+  debug_assert(
+    gap_a3_a4 > gap_a1_a2 + expected_delta,
+    "unrelated a3->a4 (\{gap_a3_a4}) must be wider than consecutive a1->a2 (\{gap_a1_a2}) + \{expected_delta}",
+  )
+  // Coupled parent-child u1->a1 stays tighter than unrelated a2->a3
+  debug_assert(
+    gap_u1_a1 < gap_a2_a3 - 8.0,
+    "coupled u1->a1 (\{gap_u1_a1}) must stay tighter than unrelated a2->a3 (\{gap_a2_a3})",
+  )
+
+  // Deleting the intervening standalone notification a3 re-couples a2 -> a4 into Consecutive spacing.
+  msgs_sig.set([u1, a1, a2, a4])
+  t.run_for(200.0)
+  let (_, a2_bot_after) = y_span("新卡片已换到 Home")
+  let (a4_top_after, _) = y_span("接好了，卡片已刷新一遍")
+  let gap_a2_a4_after = a4_top_after - a2_bot_after
+  debug_assert(
+    (gap_a2_a4_after - gap_a1_a2).abs() <= 1.0,
+    "after deleting a3, coupled a2->a4 (\{gap_a2_a4_after}) must match consecutive a1->a2 (\{gap_a1_a2})",
+  )
+  t.dispose()
+}
+
+test "P1-1: unthreaded Task/Worker consecutive bubbles stay 6pt while proactive notices widen to 20pt" {
+  let u1 = spacing_msg("u1", "", "run build", 0)
+  let w1 = spacing_msg("w1", "Worker", "Building...", 2)
+  let w2 = spacing_msg("w2", "Worker", "Build passed", 5)
+  let notice = comma_app_state::Message::{
+    id: "n1",
+    from: "Worker",
+    at_ms: comma_app_state::fixture_now_ms + 8000L,
+    parts: [
+      comma_app_state::Part::Proactive(comma_app_state::ProactiveMark::{ codes: [], receipt: true }),
+      comma_app_state::Part::Markdown("AFK ID 验证码: 089 973"),
+    ],
+  }
+  let w3 = spacing_msg("w3", "Worker", "Next step", 10)
+  let msgs = [u1, w1, w2, notice, w3]
+  let senders : Array[comma_app_state::ChatSender] = [
+    comma_app_state::ChatSender::{ message: "u1", role: "self", actor: "u-1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "w1", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "w1" },
+    comma_app_state::ChatSender::{ message: "w2", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "w2" },
+    comma_app_state::ChatSender::{ message: "n1", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "n1" },
+    comma_app_state::ChatSender::{ message: "w3", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "w3" },
+  ]
+  let by : Map[String, comma_app_state::ChatSender] = Map::new()
+  for sd in senders { by.set(sd.message, sd) }
+  let roots = reply_chain_roots(msgs, [], senders)
+  debug_assert(row_room(u1, w1, false, roots~, by~) == comma_tokens::space_md, "u1->w1 stays 8pt")
+  debug_assert(row_room(w1, w2, false, roots~, by~) == comma_tokens::space_sm, "w1->w2 unthreaded consecutive stays 6pt")
+  debug_assert(row_room(w2, notice, false, roots~, by~) == comma_tokens::space_2xl, "w2->proactive notice widens to 20pt")
+  debug_assert(row_room(notice, w3, false, roots~, by~) == comma_tokens::space_2xl, "proactive notice->w3 widens to 20pt")
+  debug_assert(row_room(u1, notice, false, roots~, by~) == comma_tokens::space_2xl, "u1->proactive notice widens to 20pt")
+}
+
+test "P1-2 & P1-3: streaming draft parity, optimistic reply join, collaborative reply_to, and history boundary" {
+  let u1 = spacing_msg("u1", "", "check status", 0)
+  let w1 = spacing_msg("w1", "Worker", "Checking...", 2)
+  let draft = spacing_msg("draft:d1", "Worker", "Still checking...", 4)
+  let w2 = spacing_msg("w2", "Worker", "Done checking.", 5)
+
+  // Streaming draft with matching ChatSender (from bridge.pion) + join_by to u1
+  let senders_stream : Array[comma_app_state::ChatSender] = [
+    comma_app_state::ChatSender::{ message: "u1", role: "self", actor: "u-1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "w1", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "draft:d1", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "" },
+  ]
+  let joins : Array[comma_app_state::ReplyLink] = [
+    comma_app_state::ReplyLink::{ message: "draft:d1", reply_to: "u1", thread_root: "" },
+  ]
+  let by_s : Map[String, comma_app_state::ChatSender] = Map::new()
+  for sd in senders_stream { by_s.set(sd.message, sd) }
+  let join_by : Map[String, Bool] = Map::new()
+  join_by.set("draft:d1", true)
+  let roots_s = reply_chain_roots([u1, w1, draft], [], senders_stream, joins~)
+  let gap_streaming = row_room(w1, draft, false, roots=roots_s, by=by_s, join_by~)
+
+  let senders_commit : Array[comma_app_state::ChatSender] = [
+    comma_app_state::ChatSender::{ message: "u1", role: "self", actor: "u-1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "w1", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "w2", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "u1" },
+  ]
+  let by_c : Map[String, comma_app_state::ChatSender] = Map::new()
+  for sd in senders_commit { by_c.set(sd.message, sd) }
+  let roots_c = reply_chain_roots([u1, w1, w2], [], senders_commit)
+  let gap_committed = row_room(w1, w2, false, roots=roots_c, by=by_c)
+  debug_assert(gap_streaming == comma_tokens::space_sm && gap_streaming == gap_committed, "draft and committed gap match at 6pt")
+
+  // Collaborative mode: bridge sets ChatSender.root = msg.id, ReplyLink has reply_to = u1 (no thread_root)
+  let collab_senders : Array[comma_app_state::ChatSender] = [
+    comma_app_state::ChatSender::{ message: "u1", role: "self", actor: "u-1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "w1", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "w1" },
+    comma_app_state::ChatSender::{ message: "w2", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "w2" },
+  ]
+  let collab_replies : Array[comma_app_state::ReplyLink] = [
+    comma_app_state::ReplyLink::{ message: "w1", reply_to: "u1", thread_root: "" },
+    comma_app_state::ReplyLink::{ message: "w2", reply_to: "u1", thread_root: "" },
+  ]
+  let by_col : Map[String, comma_app_state::ChatSender] = Map::new()
+  for sd in collab_senders { by_col.set(sd.message, sd) }
+  let link_col : Map[String, comma_app_state::ReplyLink] = Map::new()
+  for rl in collab_replies { link_col.set(rl.message, rl) }
+  let roots_col = reply_chain_roots([u1, w1, w2], collab_replies, collab_senders, always_preview_assistant=true)
+  debug_assert(roots_col.get("w1") == Some("u1") && roots_col.get("w2") == Some("u1"), "collab reply_to resolves to u1")
+  debug_assert(row_room(u1, w1, false, roots=roots_col, by=by_col, link_by=link_col) == comma_tokens::space_md, "collab u1->w1 is 8pt")
+  debug_assert(row_room(w1, w2, false, roots=roots_col, by=by_col, link_by=link_col) == comma_tokens::space_sm, "collab w1->w2 is 6pt")
+
+  // History boundary between two consecutive same-user messages stays 20pt
+  let u2 = spacing_msg("u2", "", "later", 10)
+  debug_assert(row_room(u1, u2, false, now_at_history_boundary=true) == comma_tokens::space_2xl, "history boundary stays 20pt")
+}
+
+test "R2 P1-A & P1-B: multi-hop collab reply_to converges to u1 (6pt), non-collab user reply_to stays 20pt, unthreaded draft stays 6pt" {
+  let u1 = spacing_msg("u1", "", "start", 0)
+  let w1 = spacing_msg("w1", "Worker", "step 1", 2)
+  let w2 = spacing_msg("w2", "Worker", "step 2", 4)
+  let u2 = spacing_msg("u2", "", "follow up", 6)
+
+  // P1-A (1): Collaborative multi-hop u1 <- w1(reply_to=u1, thread_root="") <- w2(reply_to=w1, thread_root="")
+  let col_senders : Array[comma_app_state::ChatSender] = [
+    comma_app_state::ChatSender::{ message: "u1", role: "self", actor: "u-1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "w1", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "w1" },
+    comma_app_state::ChatSender::{ message: "w2", role: "worker", actor: "ag-w1", participant: "", name: "", platform: false, root: "w2" },
+  ]
+  let col_replies : Array[comma_app_state::ReplyLink] = [
+    comma_app_state::ReplyLink::{ message: "w1", reply_to: "u1", thread_root: "" },
+    comma_app_state::ReplyLink::{ message: "w2", reply_to: "w1", thread_root: "" },
+  ]
+  let by_col : Map[String, comma_app_state::ChatSender] = Map::new()
+  for sd in col_senders { by_col.set(sd.message, sd) }
+  let link_col : Map[String, comma_app_state::ReplyLink] = Map::new()
+  for rl in col_replies { link_col.set(rl.message, rl) }
+  let roots_col = reply_chain_roots([u1, w1, w2], col_replies, col_senders, always_preview_assistant=true)
+  debug_assert(roots_col.get("w1") == Some("u1") && roots_col.get("w2") == Some("u1"), "multi-hop collab converges to u1")
+  debug_assert(row_room(w1, w2, false, roots=roots_col, by=by_col, link_by=link_col) == comma_tokens::space_sm, "multi-hop collab w1->w2 is 6pt")
+
+  // P1-A (2): Non-collaborative user reply_to: "u1" with thread_root: "" keeps self-root "u2" -> 20pt
+  let non_col_senders : Array[comma_app_state::ChatSender] = [
+    comma_app_state::ChatSender::{ message: "u1", role: "self", actor: "u-1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "u2", role: "self", actor: "u-1", participant: "", name: "", platform: false, root: "u2" },
+  ]
+  let non_col_replies : Array[comma_app_state::ReplyLink] = [
+    comma_app_state::ReplyLink::{ message: "u2", reply_to: "u1", thread_root: "" },
+  ]
+  let by_nc : Map[String, comma_app_state::ChatSender] = Map::new()
+  for sd in non_col_senders { by_nc.set(sd.message, sd) }
+  let link_nc : Map[String, comma_app_state::ReplyLink] = Map::new()
+  for rl in non_col_replies { link_nc.set(rl.message, rl) }
+  let roots_nc = reply_chain_roots([u1, u2], non_col_replies, non_col_senders, always_preview_assistant=false)
+  debug_assert(roots_nc.get("u2") == Some("u2"), "non-collab user reply_to stays self-rooted")
+  debug_assert(row_room(u1, u2, false, roots=roots_nc, by=by_nc, link_by=link_nc) == comma_tokens::space_2xl, "non-collab user reply_to widens to 20pt")
+
+  // P1-B: Unthreaded main chat u1 -> a1(root=a1) -> draft(no join) -> a2(root=a2) stays 6pt continuously
+  let a1 = spacing_msg("a1", "Comma", "first", 2)
+  let draft = spacing_msg("draft:d1", "Comma", "second streaming", 4)
+  let a2 = spacing_msg("a2", "Comma", "second committed", 5)
+  let s_stream : Array[comma_app_state::ChatSender] = [
+    comma_app_state::ChatSender::{ message: "u1", role: "self", actor: "u-1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "a1", role: "router", actor: "ag-r", participant: "", name: "", platform: false, root: "a1" },
+    comma_app_state::ChatSender::{ message: "draft:d1", role: "router", actor: "ag-r", participant: "", name: "", platform: false, root: "" },
+  ]
+  let by_st : Map[String, comma_app_state::ChatSender] = Map::new()
+  for sd in s_stream { by_st.set(sd.message, sd) }
+  let roots_st = reply_chain_roots([u1, a1, draft], [], s_stream)
+  let gap_st = row_room(a1, draft, false, roots=roots_st, by=by_st)
+
+  let s_comm : Array[comma_app_state::ChatSender] = [
+    comma_app_state::ChatSender::{ message: "u1", role: "self", actor: "u-1", participant: "", name: "", platform: false, root: "u1" },
+    comma_app_state::ChatSender::{ message: "a1", role: "router", actor: "ag-r", participant: "", name: "", platform: false, root: "a1" },
+    comma_app_state::ChatSender::{ message: "a2", role: "router", actor: "ag-r", participant: "", name: "", platform: false, root: "a2" },
+  ]
+  let by_cm : Map[String, comma_app_state::ChatSender] = Map::new()
+  for sd in s_comm { by_cm.set(sd.message, sd) }
+  let roots_cm = reply_chain_roots([u1, a1, a2], [], s_comm)
+  let gap_cm = row_room(a1, a2, false, roots=roots_cm, by=by_cm)
+  debug_assert(gap_st == comma_tokens::space_sm && gap_cm == comma_tokens::space_sm, "unthreaded streaming draft and committed bubble both 6pt")
+}

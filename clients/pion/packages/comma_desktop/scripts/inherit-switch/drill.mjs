@@ -5,18 +5,20 @@
 // address is a loopback server reading that bucket. The staging cases first, then the prod ones (`prod:`). Stand-in keys
 // only: nothing here can reach a real feed.
 //
-//   node drill.mjs --endpoint http://127.0.0.1:<port> [--only <case prefix>]
+// The macOS cases sign their feed with the real pion-release and a key made here.
+//
+//   PION_RELEASE=<pion-release> node drill.mjs --endpoint http://127.0.0.1:<port> [--only <case prefix>]
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { storeObjects } from "./fixture.mjs";
-import { INHERIT_PREFIX, OLD_PREFIX, OPS_PREFIX, REPLACED, Stop, channelConfig, checkDir, inheritPublish, publish, withdraw } from "./switch.mjs";
+import { INHERIT_PREFIX, OLD_PREFIX, OPS_PREFIX, REPLACED, Stop, channelConfig, checkDir, checkInvarDir, inheritPublish, publish, withdraw } from "./switch.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = Object.fromEntries(process.argv.slice(2).reduce((a, v, i, all) => (i % 2 ? a : [...a, [v.slice(2), all[i + 1]]]), []));
@@ -32,15 +34,19 @@ Object.assign(process.env, {
   AWS_PAGER: "",
   INHERIT_S3_ENDPOINT: endpoint,
 });
+if (!process.env.PION_RELEASE) throw new Error("PION_RELEASE: the pion-release program (.github/scripts/build-pion-release.sh)");
+const signing = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
+process.env.PION_RELEASE_ED25519_SEED = Buffer.from(signing.d, "base64url").toString("base64");
+process.env.COMMA_UPDATE_PUBLIC_KEY = Buffer.from(signing.x, "base64url").toString("base64");
 const work = mkdtempSync(join(tmpdir(), "inherit-switch-drill-"));
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
 const awsRun = (argv) => spawnSync("aws", ["--endpoint-url", endpoint, ...argv], { encoding: "buffer" });
 
-async function freshBucket(channel = "staging") {
+async function freshBucket(channel = "staging", platform = "win-x64") {
   const bucket = `drill-${randomBytes(4).toString("hex")}`;
   assert.equal(awsRun(["s3api", "create-bucket", "--bucket", bucket]).status, 0, "create bucket");
   const s = { endpoint, bucket };
-  for (const [key, bytes] of storeObjects(channel)) put(s, key, bytes);
+  for (const [key, bytes] of storeObjects(channel, platform)) put(s, key, bytes);
   await publicServer(s);
   return s;
 }
@@ -54,14 +60,18 @@ function get(s, key) {
   const r = awsRun(["s3", "cp", `s3://${s.bucket}/${key}`, "-", "--only-show-errors"]);
   return r.status === 0 ? r.stdout : null;
 }
+function rm(s, key) {
+  assert.equal(awsRun(["s3", "rm", `s3://${s.bucket}/${key}`, "--only-show-errors"]).status, 0, `rm ${key}`);
+}
 const keys = (s, prefix) => {
   const r = awsRun(["s3api", "list-objects-v2", "--bucket", s.bucket, "--prefix", prefix, "--output", "json"]);
   return (JSON.parse(r.stdout.toString() || "{}").Contents ?? []).map((o) => o.Key).sort();
 };
-const feedOf = (s, prefix, channel = "staging") => JSON.parse(get(s, `${prefix}/${channelConfig(channel).feed}`).toString("utf8")).Assets;
-const snapshot = (s, channel = "staging") => {
-  const cfg = channelConfig(channel);
-  return Object.fromEntries([...cfg.replaced, cfg.setupPointer].map((n) => [n, sha256(get(s, `${cfg.oldPrefix}/${n}`) ?? Buffer.alloc(0))]));
+const feedOf = (s, prefix, channel = "staging", platform = "win-x64") => JSON.parse(get(s, `${prefix}/${channelConfig(channel, platform).feed}`).toString("utf8")).Assets;
+const snapshot = (s, channel = "staging", platform = "win-x64") => {
+  const cfg = channelConfig(channel, platform);
+  const pointer = platform === "mac-arm64" ? cfg.dmgPointer : cfg.setupPointer;
+  return Object.fromEntries([...cfg.replaced, pointer].map((n) => [n, sha256(get(s, `${cfg.oldPrefix}/${n}`) ?? Buffer.alloc(0))]));
 };
 const FEED_KEY = /releases\.(staging|prod)\.json$/;
 // (the public address: a loopback server answering GET of a key with the bucket's bytes, or 404, as the read route does)
@@ -77,6 +87,7 @@ async function publicServer(s) {
     const answer = () => {
       let bytes = req.method === "GET" ? get(s, key) : null;
       if (bytes && mode === "wrong" && key.endsWith(".nupkg")) bytes = Buffer.from("another package of another length\n");
+      if (bytes && mode === "wrongzip" && key.endsWith(".zip")) bytes = Buffer.from("corrupted zip\n");
       // (the version listed only as a Delta; or a Delta of the version beside its Full)
       if (bytes && (mode === "deltaonly" || mode === "plusdelta") && FEED_KEY.test(key)) {
         const feed = JSON.parse(bytes.toString("utf8"));
@@ -116,6 +127,28 @@ function releaseDir(version, salt = "", channel = "staging") {
   writeFileSync(join(dir, cfg.releases), `﻿${entry.SHA1} ${file} ${bytes.length}`);
   return { dir, digest: sha256(bytes), file };
 }
+function invarDir(version, versionCode, salt = "") {
+  const dir = mkdtempSync(join(work, "invar-"));
+  const file = `Comma-Staging-${versionCode}-arm64-mac.zip`;
+  const zipPath = join(dir, file);
+  const r = spawnSync(
+    "python3",
+    [
+      "-c",
+      "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_STORED); z.writestr('Comma Staging.app/Contents/Info.plist', sys.argv[2]); z.writestr('Comma Staging.app/Contents/Resources/build.json', sys.argv[3]); z.close()",
+      zipPath,
+      `stand-in macOS zip ${version} build ${versionCode}${salt}\n`,
+      JSON.stringify({ updateKeys: { active: process.env.COMMA_UPDATE_PUBLIC_KEY } }),
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(r.status, 0, `make stand-in zip: ${r.stderr}`);
+  const bytes = readFileSync(zipPath);
+  const digest = sha256(bytes);
+  writeFileSync(join(dir, "build.json"), JSON.stringify({ version, build: versionCode, file }, null, 2) + "\n");
+  return { dir, file: `macos-arm64-${versionCode}-${file}`, digest, bytes };
+}
+const MAC = channelConfig("staging", "mac-arm64");
 const V1 = "2.0.0-pion.3";
 const V2 = "2.0.0-pion.4";
 const run = () => `drill-${randomBytes(3).toString("hex")}`;
@@ -128,6 +161,12 @@ const cli = (s, argv) =>
   new Promise((done) => {
     execFile(process.execPath, [join(here, "switch.mjs"), ...argv], { env: { ...process.env, INHERIT_S3_BUCKET: s.bucket }, maxBuffer: 64 * 1024 * 1024 }, (e, stdout, stderr) => done({ status: e ? e.code : 0, stdout, stderr }));
   });
+// (a macOS publish: by the command line, as switch.mjs's own process waits for publish-release.mjs, which reads the
+// public server of this one)
+const macPublish = async (s, r, inv, version, { run: id = run(), waitS = 60 } = {}) => {
+  const res = await cli(s, ["publish", "--platform", "mac-arm64", "--dir", r.dir, "--version", version, "--sha256", r.digest, "--invar-dir", inv.dir, "--invar-sha256", inv.digest, "--run", id, "--public-base", publicBase(s), "--wait-s", String(waitS)]);
+  if (res.status !== 0) throw new Error(res.stderr);
+};
 const nothingWritten = (s, was) => {
   assert.deepEqual(keys(s, ""), was, "nothing written");
 };
@@ -381,6 +420,324 @@ const CASES = {
     assert.throws(() => checkDir(pr.dir, V1, pr.digest, "staging"), Stop);
     assert.throws(() => channelConfig("production"), Stop);
     nothingWritten(s, was);
+  },
+
+  async "mac: preflight reads only and returns the three macOS staging files as they are"() {
+    const s = await freshBucket("staging", "mac-arm64");
+    const was = keys(s, "");
+    const r = releaseDir(V1);
+    const inv = invarDir(V1, 201);
+    const out = mkdtempSync(join(work, "mac-now-"));
+    const res = await cli(s, ["preflight", "--platform", "mac-arm64", "--dir", r.dir, "--version", V1, "--sha256", r.digest, "--invar-dir", inv.dir, "--invar-sha256", inv.digest, "--out", out]);
+    assert.equal(res.status, 0, res.stderr);
+    for (const n of MAC.replaced) assert.ok(readFileSync(join(out, n)).equals(get(s, `${MAC.oldPrefix}/${n}`)), `${n} as it is`);
+    nothingWritten(s, was);
+  },
+
+  async "mac: publish writes Invar feed first, then Electron staging feed; dmg.staging.txt untouched; ops isolated"() {
+    const s = await freshBucket("staging", "mac-arm64");
+    const before = snapshot(s, "staging", "mac-arm64");
+    const r = releaseDir(V1);
+    const inv = invarDir(V1, 201);
+    const id = run();
+    const res = await cli(s, ["publish", "--platform", "mac-arm64", "--dir", r.dir, "--version", V1, "--sha256", r.digest, "--invar-dir", inv.dir, "--invar-sha256", inv.digest, "--run", id, "--public-base", publicBase(s), "--wait-s", "60"]);
+    assert.equal(res.status, 0, res.stderr);
+    const old = feedOf(s, MAC.oldPrefix, "staging", "mac-arm64");
+    assert.equal(old.filter((a) => a.Type === "Full").map((a) => a.Version).join(), V1, "the Electron macOS feed's one Full is the transition package");
+    assert.ok(old.some((a) => a.Type === "Delta"), "the Electron macOS deltas kept");
+    const pubInvar = JSON.parse(get(s, `${MAC.inheritPrefix}/release.json`).toString("utf8"));
+    assert.equal(pubInvar.versionCode, 201);
+    assert.equal(pubInvar.sha256, inv.digest);
+    assert.equal(sha256(get(s, `${MAC.inheritPrefix}/${inv.file}`)), inv.digest);
+    assert.equal(snapshot(s, "staging", "mac-arm64")["dmg.staging.txt"], before["dmg.staging.txt"], "dmg pointer untouched");
+    for (const n of MAC.replaced) assert.equal(sha256(get(s, `${MAC.opsPrefix}/${id}/before/${n}`)), before[n], `before/${n} kept`);
+    assert.deepEqual(keys(s, `${OPS_PREFIX}/`), [], "Windows ops prefix untouched");
+    assert.deepEqual(keys(s, `${OLD_PREFIX}/`), [], "Windows Electron prefix untouched");
+    return { s, id, before, inv };
+  },
+
+  async "mac: withdraw restores Electron staging files byte for byte; Invar feed stays; Windows withdraw isolated"() {
+    const { s, id, before } = await CASES["mac: publish writes Invar feed first, then Electron staging feed; dmg.staging.txt untouched; ops isolated"]();
+    const invarRaw = get(s, `${MAC.inheritPrefix}/release.json`);
+    assert.throws(() => withdraw(S(s), id, "staging", "win-x64"), (e) => e instanceof Stop && /kept no/.test(e.message));
+    const res = await cli(s, ["withdraw", "--platform", "mac-arm64", "--run", id]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before);
+    assert.ok(get(s, `${MAC.inheritPrefix}/release.json`).equals(invarRaw), "switched Macs keep their Invar feed");
+    assert.equal(withdraw(S(s), id, "staging", "mac-arm64"), "already");
+  },
+
+  async "mac: inherit-publish updates Invar feed forward-only and leaves Electron staging untouched"() {
+    const { s } = await CASES["mac: publish writes Invar feed first, then Electron staging feed; dmg.staging.txt untouched; ops isolated"]();
+    const old = snapshot(s, "staging", "mac-arm64");
+    const inv2 = invarDir(V2, 202);
+    const res = await cli(s, ["inherit-publish", "--platform", "mac-arm64", "--version", V2, "--invar-dir", inv2.dir, "--invar-sha256", inv2.digest, "--public-base", publicBase(s)]);
+    assert.equal(res.status, 0, res.stderr);
+    const pubInvar = JSON.parse(get(s, `${MAC.inheritPrefix}/release.json`).toString("utf8"));
+    assert.equal(pubInvar.versionCode, 202);
+    assert.equal(pubInvar.sha256, inv2.digest);
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), old, "Electron staging prefix untouched");
+    const inv1 = invarDir(V1, 201, " tamper");
+    const back = await cli(s, ["inherit-publish", "--platform", "mac-arm64", "--version", V1, "--invar-dir", inv1.dir, "--invar-sha256", inv1.digest]);
+    assert.equal(back.status, 2, "older build refused");
+  },
+
+  async "mac: a rerun whose signed manifest is gone publishes it again; one that does not verify stops the switch"() {
+    const s = await freshBucket("staging", "mac-arm64");
+    const inv = invarDir(V1, 201);
+    const again = () => cli(s, ["inherit-publish", "--platform", "mac-arm64", "--version", V1, "--invar-dir", inv.dir, "--invar-sha256", inv.digest, "--public-base", publicBase(s)]);
+    const [latest, legacy] = ["latest-macos-arm64.json", "release.json"].map((n) => `${MAC.inheritPrefix}/${n}`);
+    const said = (res) => JSON.parse(res.stdout.split("\n").find((l) => l.includes("inheritPublish"))).inheritPublish;
+    const first = await again();
+    assert.equal(first.status, 0, first.stderr);
+    const second = await again();
+    assert.deepEqual([second.status, said(second)], [0, "already"], second.stderr);
+    rm(s, latest);
+    const healed = await again();
+    assert.deepEqual([healed.status, said(healed)], [0, "published"], healed.stderr);
+    assert.ok(get(s, latest).equals(get(s, legacy)), "the manifest under both names");
+    const forged = JSON.parse(get(s, latest).toString("utf8"));
+    forged.signed.signature = Buffer.alloc(64, 1).toString("base64");
+    put(s, latest, Buffer.from(JSON.stringify(forged)));
+    const [was, before] = [get(s, legacy), snapshot(s, "staging", "mac-arm64")];
+    assert.notEqual((await again()).status, 0, "a rerun is refused");
+    await assert.rejects(macPublish(s, releaseDir(V1), inv, V1), /not signed by this feed's key/);
+    assert.ok(get(s, legacy).equals(was), "release.json as it was");
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before, "the Electron feed as it was");
+  },
+
+  async "mac: public address serving wrong nupkg restores Electron staging feed"() {
+    const s = await freshBucket("staging", "mac-arm64");
+    const before = snapshot(s, "staging", "mac-arm64");
+    modes.set(s.bucket, "wrong");
+    const r = releaseDir(V1);
+    const inv = invarDir(V1, 201);
+    await assert.rejects(
+      macPublish(s, r, inv, V1, { waitS: 30 }),
+      /another entry or package for this version/,
+    );
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before);
+  },
+
+  async "mac: stray files in invar dir or unsupported mac prod channel stop before any write"() {
+    const s = await freshBucket("staging", "mac-arm64");
+    const was = keys(s, "");
+    const inv = invarDir(V1, 201);
+    writeFileSync(join(inv.dir, "Comma-Staging-201-arm64-mac.dmg"), "stray dmg");
+    assert.throws(() => checkInvarDir(inv.dir, V1, inv.digest), Stop);
+    assert.throws(() => channelConfig("prod", "mac-arm64"), Stop);
+    assert.throws(() => channelConfig("staging", "linux-x64"), Stop);
+    nothingWritten(s, was);
+  },
+
+  async "mac: second publish over active Pion staging feed is refused before any write"() {
+    const { s } = await CASES["mac: publish writes Invar feed first, then Electron staging feed; dmg.staging.txt untouched; ops isolated"]();
+    const was = keys(s, "");
+    const r2 = releaseDir(V2);
+    const inv2 = invarDir(V2, 202);
+    await assert.rejects(
+      macPublish(s, r2, inv2, V2),
+      /already serves Pion/,
+    );
+    nothingWritten(s, was);
+  },
+
+  async "mac: withdraw recovers a half-written feed matching written hashes and refuses third-party bytes"() {
+    const { s, id, before } = await CASES["mac: publish writes Invar feed first, then Electron staging feed; dmg.staging.txt untouched; ops isolated"]();
+    const oldFeed = get(s, `${MAC.opsPrefix}/${id}/before/${MAC.feed}`);
+    const oldReleases = get(s, `${MAC.opsPrefix}/${id}/before/${MAC.releases}`);
+    const writtenAssets = get(s, `${MAC.opsPrefix}/${id}/written/${MAC.manifest}`);
+    const activeObj = JSON.parse(get(s, `${MAC.opsPrefix}/active.json`).toString("utf8"));
+    // Simulate a crash after secondary metadata upload (assets updated, RELEASES and activation feed still Electron).
+    put(s, `${MAC.opsPrefix}/active.json`, Buffer.from(JSON.stringify({ ...activeObj, state: "switching" })));
+    put(s, `${MAC.oldPrefix}/${MAC.feed}`, oldFeed);
+    put(s, `${MAC.oldPrefix}/${MAC.releases}`, oldReleases);
+    // Unexpected third-party bytes in secondary metadata must be refused even while active.json names this run.
+    put(s, `${MAC.oldPrefix}/${MAC.manifest}`, Buffer.from("[]\n"));
+    assert.throws(() => withdraw(S(s), id, "staging", "mac-arm64"), /matches neither written nor before/);
+    assert.equal(get(s, `${MAC.oldPrefix}/${MAC.manifest}`).toString("utf8"), "[]\n", "third-party assets preserved");
+    // Restore the half-written assets from this run; withdraw recovers all three files and clears active.json.
+    put(s, `${MAC.oldPrefix}/${MAC.manifest}`, writtenAssets);
+    assert.equal(withdraw(S(s), id, "staging", "mac-arm64"), "withdrawn");
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before);
+    assert.equal(get(s, `${MAC.opsPrefix}/active.json`), null, "active.json cleared after withdraw");
+    // Unexpected bytes after active.json is cleared must also be refused.
+    put(s, `${MAC.oldPrefix}/${MAC.manifest}`, Buffer.from("[]\n"));
+    assert.throws(() => withdraw(S(s), id, "staging", "mac-arm64"), /no active or switching run/);
+    assert.equal(get(s, `${MAC.oldPrefix}/${MAC.manifest}`).toString("utf8"), "[]\n", "third-party assets still preserved");
+  },
+
+  async "mac: stale withdraw after same-package republish is refused and preserves newer run"() {
+    const s = await freshBucket("staging", "mac-arm64");
+    const before10 = snapshot(s, "staging", "mac-arm64");
+    const r = releaseDir(V1);
+    const inv = invarDir(V1, 201);
+    const run201 = "201";
+    const run202 = "202";
+    await macPublish(s, r, inv, V1, { run: run201 });
+    assert.equal(withdraw(S(s), run201, "staging", "mac-arm64"), "withdrawn");
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before10);
+    assert.equal(get(s, `${MAC.opsPrefix}/active.json`), null);
+    // Advance Electron macOS staging feed to .11 (distinct metadata & Full package).
+    const e11Version = "1.0.27-staging.7604";
+    const e11File = `Comma-${e11Version}-full.nupkg`;
+    const e11Bytes = Buffer.from("stand-in Electron .11 package\n");
+    const e11Entry = {
+      PackageId: MAC.packageId,
+      Version: e11Version,
+      Type: "Full",
+      FileName: e11File,
+      SHA1: createHash("sha1").update(e11Bytes).digest("hex").toUpperCase(),
+      SHA256: sha256(e11Bytes).toUpperCase(),
+      Size: e11Bytes.length,
+    };
+    const prevAssets = JSON.parse(get(s, `${MAC.oldPrefix}/${MAC.feed}`).toString("utf8")).Assets.filter((a) => a.Type !== "Full");
+    put(s, `${MAC.oldPrefix}/${e11File}`, e11Bytes);
+    put(s, `${MAC.oldPrefix}/${MAC.manifest}`, Buffer.from(JSON.stringify([{ RelativeFileName: e11File, Type: "Full" }])));
+    put(s, `${MAC.oldPrefix}/${MAC.releases}`, Buffer.from(`${e11Entry.SHA1} ${e11File} ${e11Bytes.length}`));
+    put(s, `${MAC.oldPrefix}/${MAC.feed}`, Buffer.from(JSON.stringify({ Assets: [e11Entry, ...prevAssets] })));
+    const before11 = snapshot(s, "staging", "mac-arm64");
+    assert.notDeepEqual(before11, before10, "Electron feed moved from .10 to .11");
+    // Stale run 201 cannot overwrite Electron .11 when no switch is active.
+    assert.throws(() => withdraw(S(s), run201, "staging", "mac-arm64"), /no active or switching run/);
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before11, "Electron .11 untouched");
+    // Republish the exact same Pion package & Invar zip under run 202.
+    await macPublish(s, r, inv, V1, { run: run202 });
+    const with202 = snapshot(s, "staging", "mac-arm64");
+    const active202 = get(s, `${MAC.opsPrefix}/active.json`);
+    assert.equal(JSON.parse(active202.toString("utf8")).run, run202);
+    // Stale run 201 must be refused and leave run 202 completely intact.
+    assert.throws(() => withdraw(S(s), run201, "staging", "mac-arm64"), /current active run is 202/);
+    const cliRes = await cli(s, ["withdraw", "--platform", "mac-arm64", "--run", run201]);
+    assert.equal(cliRes.status, 2, `expected exit 2, got ${cliRes.status}: ${cliRes.stderr}`);
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), with202, "run 202 files intact");
+    assert.ok(get(s, `${MAC.opsPrefix}/active.json`).equals(active202), "active.json still names 202");
+    // Withdrawing run 202 restores Electron .11 (not .10).
+    assert.equal(withdraw(S(s), run202, "staging", "mac-arm64"), "withdrawn");
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before11, "restored to .11");
+    assert.equal(get(s, `${MAC.opsPrefix}/active.json`), null);
+  },
+
+  async "mac: withdraw refuses third-party secondary file over written feed and refuses missing target.json or written snapshot"() {
+    const { s, id, before } = await CASES["mac: publish writes Invar feed first, then Electron staging feed; dmg.staging.txt untouched; ops isolated"]();
+    const writtenAssets = get(s, `${MAC.opsPrefix}/${id}/written/${MAC.manifest}`);
+    const writtenReleases = get(s, `${MAC.opsPrefix}/${id}/written/${MAC.releases}`);
+    const targetRaw = get(s, `${MAC.opsPrefix}/${id}/target.json`);
+    // Main activation feed still serves written, but assets.staging.json is replaced with third-party content.
+    const thirdPartyAssets = Buffer.from('[{"RelativeFileName":"third-party.nupkg","Type":"Full"}]\n');
+    put(s, `${MAC.oldPrefix}/${MAC.manifest}`, thirdPartyAssets);
+    assert.throws(() => withdraw(S(s), id, "staging", "mac-arm64"), /assets\.staging\.json.*matches neither written nor before/);
+    assert.ok(get(s, `${MAC.oldPrefix}/${MAC.manifest}`).equals(thirdPartyAssets), "third-party assets preserved");
+    assert.ok(get(s, `${MAC.opsPrefix}/active.json`), "active.json untouched");
+    // Same check when RELEASES-staging is replaced with third-party content while main feed is still written.
+    put(s, `${MAC.oldPrefix}/${MAC.manifest}`, writtenAssets);
+    const thirdPartyReleases = Buffer.from("0".repeat(40) + " third-party.nupkg 99\n");
+    put(s, `${MAC.oldPrefix}/${MAC.releases}`, thirdPartyReleases);
+    assert.throws(() => withdraw(S(s), id, "staging", "mac-arm64"), /RELEASES-staging.*matches neither written nor before/);
+    assert.ok(get(s, `${MAC.oldPrefix}/${MAC.releases}`).equals(thirdPartyReleases), "third-party RELEASES preserved");
+    put(s, `${MAC.oldPrefix}/${MAC.releases}`, writtenReleases);
+    // Missing written/* snapshot must refuse withdraw.
+    rm(s, `${MAC.opsPrefix}/${id}/written/${MAC.manifest}`);
+    assert.throws(() => withdraw(S(s), id, "staging", "mac-arm64"), /kept no written\/assets\.staging\.json/);
+    put(s, `${MAC.opsPrefix}/${id}/written/${MAC.manifest}`, writtenAssets);
+    // Missing target.json must refuse withdraw even when before/* and written/* exist.
+    rm(s, `${MAC.opsPrefix}/${id}/target.json`);
+    assert.throws(() => withdraw(S(s), id, "staging", "mac-arm64"), /has no target\.json/);
+    put(s, `${MAC.opsPrefix}/${id}/target.json`, targetRaw);
+    // Once metadata and live files are intact again, withdraw succeeds cleanly.
+    assert.equal(withdraw(S(s), id, "staging", "mac-arm64"), "withdrawn");
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before);
+  },
+
+  async "mac: half-written switch blocks new publish naming unfinished run, withdraws with retry after interruption, then allows new publish"() {
+    const s = await freshBucket("staging", "mac-arm64");
+    const before = snapshot(s, "staging", "mac-arm64");
+    const r = releaseDir(V1);
+    const inv = invarDir(V1, 201);
+    const run203 = "203";
+    const run204 = "204";
+    await macPublish(s, r, inv, V1, { run: run203 });
+    const oldAssets = get(s, `${MAC.opsPrefix}/${run203}/before/${MAC.manifest}`);
+    const oldReleases = get(s, `${MAC.opsPrefix}/${run203}/before/${MAC.releases}`);
+    const oldFeed = get(s, `${MAC.opsPrefix}/${run203}/before/${MAC.feed}`);
+    const writtenAssets = get(s, `${MAC.opsPrefix}/${run203}/written/${MAC.manifest}`);
+    const writtenReleases = get(s, `${MAC.opsPrefix}/${run203}/written/${MAC.releases}`);
+    const activeSwitching = Buffer.from(JSON.stringify({ ...JSON.parse(get(s, `${MAC.opsPrefix}/active.json`).toString("utf8")), state: "switching" }));
+
+    // Case A: interrupted after writing only 1 secondary file (assets).
+    put(s, `${MAC.opsPrefix}/active.json`, activeSwitching);
+    put(s, `${MAC.oldPrefix}/${MAC.manifest}`, writtenAssets);
+    put(s, `${MAC.oldPrefix}/${MAC.releases}`, oldReleases);
+    put(s, `${MAC.oldPrefix}/${MAC.feed}`, oldFeed);
+    const keysA = keys(s, "");
+    await assert.rejects(
+      macPublish(s, r, inv, V1, { run: run204 }),
+      /unfinished switch run 203 \(state: switching\).*withdraw run 203 first/,
+    );
+    nothingWritten(s, keysA);
+
+    // Case B: interrupted after writing 2 secondary files (assets + RELEASES).
+    put(s, `${MAC.oldPrefix}/${MAC.releases}`, writtenReleases);
+    const keysB = keys(s, "");
+    await assert.rejects(
+      macPublish(s, r, inv, V1, { run: run204 }),
+      /unfinished switch run 203 \(state: switching\).*withdraw run 203 first/,
+    );
+    nothingWritten(s, keysB);
+
+    // Simulate interrupted withdraw (assets already put back, RELEASES still written, active.json still switching), then retry withdraw.
+    put(s, `${MAC.oldPrefix}/${MAC.manifest}`, oldAssets);
+    assert.equal(withdraw(S(s), run203, "staging", "mac-arm64"), "withdrawn");
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before);
+    assert.equal(get(s, `${MAC.opsPrefix}/active.json`), null);
+
+    // Simulate withdraw interrupted right after restoring all 3 files before clearing active.json, then retry withdraw.
+    put(s, `${MAC.opsPrefix}/active.json`, activeSwitching);
+    await assert.rejects(
+      macPublish(s, r, inv, V1, { run: run204 }),
+      /unfinished switch run 203/,
+    );
+    assert.equal(withdraw(S(s), run203, "staging", "mac-arm64"), "already");
+    assert.equal(get(s, `${MAC.opsPrefix}/active.json`), null, "retry cleared stale active.json");
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before);
+
+    // Now run 204 publishes cleanly and can be withdrawn cleanly.
+    await macPublish(s, r, inv, V1, { run: run204 });
+    assert.equal(JSON.parse(get(s, `${MAC.opsPrefix}/active.json`).toString("utf8")).run, run204);
+    assert.equal(withdraw(S(s), run204, "staging", "mac-arm64"), "withdrawn");
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before);
+  },
+
+  async "mac: CLI rejects unknown, duplicate, missing-value, and cross-platform invar flags"() {
+    const s = await freshBucket("staging", "mac-arm64");
+    const was = keys(s, "");
+    const r = releaseDir(V1);
+    const inv = invarDir(V1, 201);
+    const bad = [
+      ["preflight", "--platfrom", "mac-arm64", "--dir", r.dir, "--version", V1, "--sha256", r.digest],
+      ["preflight", "--platform", "mac-arm64", "--platform", "win-x64", "--dir", r.dir, "--version", V1, "--sha256", r.digest, "--invar-dir", inv.dir, "--invar-sha256", inv.digest],
+      ["preflight", "--platform", "mac-arm64", "--dir", r.dir, "--version", V1, "--sha256", r.digest, "--invar-dir", inv.dir, "--invar-sha256"],
+      ["preflight", "--platform", "win-x64", "--dir", r.dir, "--version", V1, "--sha256", r.digest, "--invar-dir", inv.dir],
+      ["preflight", "--platform", "mac-arm64", "--dir", r.dir, "--version", V1, "--sha256", r.digest, "--invar-dir", inv.dir],
+    ];
+    for (const argv of bad) {
+      const res = await cli(s, argv);
+      assert.equal(res.status, 2, `expected exit 2 for ${argv.join(" ")}, got ${res.status}: ${res.stderr}`);
+    }
+    nothingWritten(s, was);
+  },
+
+  async "mac: public address serving wrong invar zip restores Electron staging feed"() {
+    const s = await freshBucket("staging", "mac-arm64");
+    const before = snapshot(s, "staging", "mac-arm64");
+    modes.set(s.bucket, "wrongzip");
+    const r = releaseDir(V1);
+    const inv = invarDir(V1, 201);
+    await assert.rejects(
+      macPublish(s, r, inv, V1, { waitS: 30 }),
+      /another entry or package for this version/,
+    );
+    assert.deepEqual(snapshot(s, "staging", "mac-arm64"), before);
   },
 };
 

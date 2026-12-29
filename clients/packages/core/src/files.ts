@@ -333,7 +333,11 @@ function storeMediaUrl(account: Account, path: string, media: MediaUrlEntry): vo
   map.set(path, media);
 }
 
-function isMediaDirectCoolingDown(ctx: Ctx, account: Account, path: string): boolean {
+export function isMediaDirectCoolingDown(
+  ctx: Ctx,
+  account: Account,
+  path: string
+): boolean {
   const map = mediaDirectCooldown.get(account);
   const until = map?.get(path);
   if (until === undefined) return false;
@@ -344,7 +348,11 @@ function isMediaDirectCoolingDown(ctx: Ctx, account: Account, path: string): boo
   return true;
 }
 
-function markMediaDirectCooldown(ctx: Ctx, account: Account, path: string): void {
+export function markMediaDirectCooldown(
+  ctx: Ctx,
+  account: Account,
+  path: string
+): void {
   let map = mediaDirectCooldown.get(account);
   if (!map) {
     map = new Map();
@@ -359,7 +367,7 @@ function markMediaDirectCooldown(ctx: Ctx, account: Account, path: string): void
   map.set(path, ctx.now() + MEDIA_DIRECT_COOLDOWN_MS);
 }
 
-function cachedMediaUrl(
+export function cachedMediaUrl(
   ctx: Ctx,
   account: Account,
   path: string
@@ -426,7 +434,11 @@ function cachedMediaUrl(
   });
 }
 
-function evictMediaUrl(account: Account, path: string, expectedUrl: string): boolean {
+export function evictMediaUrl(
+  account: Account,
+  path: string,
+  expectedUrl: string
+): boolean {
   const entries = mediaUrlCache.get(account);
   const current = entries?.get(path);
   if (current && current.url !== expectedUrl) return false;
@@ -596,7 +608,11 @@ function readRange(
   return Effect.gen(function* () {
     const resolvedDeadline = deadline ?? ctx.now() + FILE_READ_TIMEOUT_MS;
     const account = yield* ctx.session.account();
-    if (request.method === "GET" && hasMediaUrl(source) && ctx.host.readMediaUrl) {
+    if (
+      request.method === "GET" &&
+      hasMediaUrl(source, ctx, activeWorkspaceId) &&
+      ctx.host.readMediaUrl
+    ) {
       const direct = yield* readRangeViaMediaUrl(
         ctx,
         account,
@@ -691,8 +707,9 @@ function save(
       return yield* Effect.fail(CoreError.invalid("not a file read with a GET"));
     const account = yield* ctx.session.account();
     // An attachment or an upload is read from its media URL, so its bytes never pass through the Comma server; any
-    // other file through the API under the session.
-    const from = hasMediaUrl(source)
+    // other file through the API under the session. Mint a fresh signed URL per save so retries never hit a stale or
+    // broken cached URL and large downloads get the full expiry window.
+    const from = hasMediaUrl(source, ctx, activeWorkspaceId)
       ? { url: (yield* mintMediaUrl(ctx, account, request.path)).url }
       : { path: request.path, lease: account.lease };
     const saved = yield* desktop
@@ -719,14 +736,34 @@ const mediaSchema = lazySchema(() =>
  * Whether `source` has a media URL (`mintMediaUrl`): a message's attachment, or a file uploaded to the group other than
  * an image preview (which the server reads only after checking it is the image it says).
  */
-export function hasMediaUrl(source: Source): boolean {
-  return (
-    source.source === "attachment" ||
-    (source.source === "group-file" &&
-      !isGroupImagePreviewPath(source.path) &&
-      // A Task together's file is read only through that Task's own route.
-      !isTaskFilePath(source.path))
-  );
+export function hasMediaUrl(
+  source: Source,
+  ctx?: Ctx,
+  activeWorkspaceId?: () => string | undefined
+): boolean {
+  if (source.source === "attachment") return true;
+  if (source.source !== "group-file") return false;
+  if (
+    isGroupImagePreviewPath(source.path) ||
+    // A Task together's file is read only through that Task's own route.
+    isTaskFilePath(source.path)
+  ) {
+    return false;
+  }
+  // Collaborator whiteboard uploads are served only via GET …/whiteboard/uploads/:name (no POST …/media route).
+  if (
+    source.task &&
+    source.path.startsWith("/uploads/") &&
+    ctx &&
+    isCollaboratorWhiteboardUpload(
+      ctx,
+      { groupId: source.group, conversationId: source.task },
+      activeWorkspaceId
+    )
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -764,11 +801,13 @@ function link(
           "A file on a machine has no link to download it from: it is read whole (`files.read`)."
         )
       );
-    if (!hasMediaUrl(source))
+    if (!hasMediaUrl(source, ctx, activeWorkspaceId))
       return yield* Effect.fail(
         new CoreError("unsupported", "Not a message's attachment or an upload.")
       );
     const account = yield* ctx.session.account();
+    // External consumers (browser download iframes, native AVURLAsset retries) cannot report HTTP errors back to the
+    // core to evict a cached URL, so `files.link` always mints a fresh signed media URL.
     const media = yield* mintMediaUrl(
       ctx,
       account,

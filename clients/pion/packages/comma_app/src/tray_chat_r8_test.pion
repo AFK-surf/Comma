@@ -476,6 +476,7 @@ test "tray chat R8-5: DirectSendSaid restores words on refused/busy/signed_out a
   t.frame(ms=16.0)
   let k1 = take_one_direct(f1, "keep me", "R8-5(1)")
   debug_assert(r8_field_value(t, wid) == Some(""), "field cleared on send")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(k1))
   m.act(comma_app_state::AppAction::DirectSendSaid(k1, 2, "refused"))
   t.frame(ms=16.0)
   debug_assert(r8_field_value(t, wid) == Some("keep me"), "refused restores words")
@@ -514,6 +515,7 @@ test "tray chat R8-5: DirectSendSaid restores words on refused/busy/signed_out a
   })
   t.frame(ms=16.0)
   let k4 = take_one_direct(f4, "busy words", "R8-5(4)")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(k4))
   m.act(comma_app_state::AppAction::DirectSendSaid(k4, 2, "busy"))
   t.frame(ms=16.0)
   debug_assert(r8_field_value(t, wid) == Some("busy words"), "busy restores words")
@@ -526,6 +528,7 @@ test "tray chat R8-5: DirectSendSaid restores words on refused/busy/signed_out a
   })
   t.frame(ms=16.0)
   let k5 = take_one_direct(f5, "busy words", "R8-5(5)")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(k5))
   m.act(comma_app_state::AppAction::DirectSendSaid(k5, 2, "signed_out"))
   t.frame(ms=16.0)
   debug_assert(r8_field_value(t, wid) == Some("busy words"), "signed_out restores words")
@@ -543,6 +546,7 @@ test "tray chat R8-5: DirectSendSaid restores words on refused/busy/signed_out a
     t.type_text("typed new")
   })
   t.frame(ms=16.0)
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(k6))
   m.act(comma_app_state::AppAction::DirectSendSaid(k6, 2, "refused"))
   t.frame(ms=16.0)
   debug_assert(r8_field_value(t, wid) == Some("typed new"), "refused must not overwrite newly typed words")
@@ -557,6 +561,7 @@ test "tray chat R8-5: DirectSendSaid restores words on refused/busy/signed_out a
   let k7 = take_one_direct(f7, "typed new", "R8-5(7)")
   m.ui.workspace_gen.set(signals::untracked(fn() { m.ui.workspace_gen.get() }) + 1)
   t.frame(ms=16.0)
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(k7))
   m.act(comma_app_state::AppAction::DirectSendSaid(k7, 2, "refused"))
   t.frame(ms=16.0)
   debug_assert(r8_field_value(t, wid) == Some(""), "late refused after workspace switch must not restore old words")
@@ -573,6 +578,7 @@ test "tray chat R8-5: DirectSendSaid restores words on refused/busy/signed_out a
   ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
   t.run_for(750.0)
   debug_assert(r8_field_value(t, wid).is_none(), "column unmounted after close")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(k8))
   m.act(comma_app_state::AppAction::DirectSendSaid(k8, 2, "refused"))
   t.frame(ms=16.0)
   ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
@@ -2012,6 +2018,311 @@ test "tray chat R8-18b: Send to collaboration asked for from panel button while 
   hostapi::set_host(host.before)
   t.dispose()
   ui::set_pointing(None)
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray chat D1-1: plus button is disabled when Home cannot take files, tracks HomeChatSaid live, and suppresses tooltip with disabled ink" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_chat_mac_model()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let fx = cas_effects(m)
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let to_main = signals::ref_new(0)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_to_main: fn() {
+      to_main.v += 1
+      comma_ui::cause(fn() { open_sig.set(false) })
+    },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("tray-d1-1")
+  t.run_for(500.0)
+
+  let count_pick = fn(from : Int) -> Int {
+    let mut n = 0
+    for i in from..<fx.length() {
+      if fx[i] == comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach)) {
+        n += 1
+      }
+    }
+    n
+  }
+  let reopen_on_drive = fn(rev : Int) {
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+    t.run_for(750.0)
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+    t.frame(ms=16.0)
+    ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(rev); open_sig.set(true) }) })
+    t.run_for(500.0)
+  }
+
+  // 1. provisioning and failed: clicking + must NOT hand off, change route, or emit PickFilesFor.
+  for st in ["provisioning", "failed"] {
+    m.act(comma_app_state::AppAction::HomeChatSaid(st))
+    t.frame(ms=16.0)
+    let tm0 = to_main.v
+    let fx0 = fx.length()
+    ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("ui_ai_add_attachment")) })
+    t.frame(ms=16.0)
+    debug_assert(to_main.v - tm0 == 0, "D1-1 (\{st}): disabled + must not call on_to_main, got \{to_main.v - tm0}")
+    debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "D1-1 (\{st}): disabled + must not change route")
+    debug_assert(count_pick(fx0) == 0, "D1-1 (\{st}): disabled + must not emit PickFilesFor")
+  }
+
+  // 2. Live transition on same tree: provisioning -> ready enables + without remount; ready -> failed disables again.
+  m.act(comma_app_state::AppAction::HomeChatSaid("provisioning"))
+  t.frame(ms=16.0)
+  let tm_live0 = to_main.v
+  let fx_live0 = fx.length()
+  m.act(comma_app_state::AppAction::HomeChatSaid("ready"))
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("ui_ai_add_attachment")) })
+  t.frame(ms=16.0)
+  debug_assert(to_main.v - tm_live0 == 1, "D1-1 (provisioning->ready): + must become clickable live, got \{to_main.v - tm_live0}")
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home, "D1-1 (ready): + must navigate to Home")
+  debug_assert(count_pick(fx_live0) == 1, "D1-1 (ready): + must emit PickFilesFor")
+
+  // Empty status ("") also enables +.
+  reopen_on_drive(2)
+  m.act(comma_app_state::AppAction::HomeChatSaid(""))
+  t.frame(ms=16.0)
+  let tm_empty = to_main.v
+  let fx_empty = fx.length()
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("ui_ai_add_attachment")) })
+  t.frame(ms=16.0)
+  debug_assert(to_main.v - tm_empty == 1 && count_pick(fx_empty) == 1 && signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home, "D1-1 (empty): + must work normally")
+
+  // ready -> failed on same tree disables + again.
+  reopen_on_drive(3)
+  m.act(comma_app_state::AppAction::HomeChatSaid("failed"))
+  t.frame(ms=16.0)
+  let tm_f = to_main.v
+  let fx_f = fx.length()
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("ui_ai_add_attachment")) })
+  t.frame(ms=16.0)
+  debug_assert(to_main.v - tm_f == 0 && count_pick(fx_f) == 0 && signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "D1-1 (ready->failed): + must disable live")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+
+  // 3. Tooltip positive control when ready vs suppressed when disabled (with a real Tip layer, since tray_chat_tree's own layer is None).
+  {
+    let m_tip = tray_chat_mac_model()
+    let (ctx_tip, _) = seam_make_ctx(m_tip)
+    let t_tip = ui::Tester::tree(fn(root : view::View) {
+      let pl = own_layer(root, None)
+      chat_tray.provide_is(root, Some(ctx_tip))
+      tray_composer_plus(root, fn() { Some(pl) })
+    }, w=300.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+    t_tip.set_a11y(true)
+    t_tip.run_for(100.0)
+    let has_tip = fn() -> Bool {
+      let mut saw = false
+      match ui::view_tree() {
+        Some(tr) => tr.each_drawn(fn(c, _x, _y, a) {
+          if a > 0.05 && c.words == msg("ui_ai_add_files_and_more") { saw = true }
+        })
+        None => ()
+      }
+      saw
+    }
+    let br = t_tip.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect
+    m_tip.act(comma_app_state::AppAction::HomeChatSaid("ready"))
+    t_tip.frame(ms=16.0)
+    t_tip.move_to(br.0 + br.2 * 0.5, br.1 + br.3 * 0.5)
+    t_tip.run_for(400.0)
+    debug_assert(has_tip(), "D1-1: enabled + must show tooltip after hover delay (positive control)")
+    // Turning disabled while still hovered must dismiss tooltip.
+    m_tip.act(comma_app_state::AppAction::HomeChatSaid("failed"))
+    t_tip.run_for(300.0)
+    debug_assert(!has_tip(), "D1-1: disabled + must dismiss/suppress tooltip")
+    t_tip.move_to(250.0, 150.0)
+    t_tip.run_for(300.0)
+    t_tip.move_to(br.0 + br.2 * 0.5, br.1 + br.3 * 0.5)
+    t_tip.run_for(400.0)
+    debug_assert(!has_tip(), "D1-1: disabled + must stay without tooltip on re-hover")
+    t_tip.dispose()
+  }
+
+  // 4. Disabled ink & hover ground across (on_glass=true/false) x (light/dark), with enabled positive control first.
+  for on_glass in [true, false] {
+    for dark in [false, true] {
+      comma_ui::set_dark(Some(dark))
+      let m_ink = tray_chat_mac_model()
+      m_ink.act(comma_app_state::AppAction::HomeChatSaid("ready"))
+      let t_ink = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+      let h_ink = TrayChatBackdropHost::install(on_glass)
+      ui::set_window_tree(fn(_wid : Int, _what : String) {
+        fn(root : view::View) {
+          tray_chat_tree(root, m_ink, fn() { true }, fn() { 1 }, fn() { tray_chat_placement_default }, fn() { true }, tray_chat_callbacks_noop)
+        }
+      })
+      let w_ink = ui::window_open_here("tray-d1-1-ink")
+      t_ink.run_for(500.0)
+      let want_ink = glass_ink_hint(on_glass, comma_ui::colors().ai_input_panel_icon_disabled)
+      let lit_bg = if on_glass { glass_film_lit() } else { comma_ui::colors().fg_senary }
+      let mut btn_rect = (0.0, 0.0, 0.0, 0.0)
+      ui::as_window(w_ink, fn() {
+        btn_rect = t_ink.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect
+        t_ink.move_to(btn_rect.0 + btn_rect.2 * 0.5, btn_rect.1 + btn_rect.3 * 0.5)
+      })
+      // Wait past css_button_state_duration (150ms) so hover ground settles to exact lit_bg.
+      t_ink.run_for(300.0)
+      let scan_btn = fn() -> (Bool, Bool) {
+        let mut saw_ink = false
+        let mut saw_lit = false
+        ui::as_window(w_ink, fn() {
+          match ui::view_tree() {
+            Some(tr) => tr.each_drawn(fn(c, x, y, a) {
+              let in_btn = x >= btn_rect.0 - 1.0 && x <= btn_rect.0 + btn_rect.2 + 1.0 && y >= btn_rect.1 - 1.0 && y <= btn_rect.1 + btn_rect.3 + 1.0
+              if in_btn && a > 0.1 {
+                if c.tint == want_ink { saw_ink = true }
+                if c.ground == lit_bg { saw_lit = true }
+              }
+            })
+            None => ()
+          }
+        })
+        (saw_ink, saw_lit)
+      }
+      let (ink_enabled, lit_enabled) = scan_btn()
+      debug_assert(!ink_enabled, "D1-1 (on_glass=\{on_glass}, dark=\{dark}): enabled + must NOT use disabled icon tint (negative control)")
+      debug_assert(lit_enabled, "D1-1 (on_glass=\{on_glass}, dark=\{dark}): enabled + must reach lit hover ground after transition (positive control)")
+
+      // H F3: while hovered and lit steady, switching to failed must level the button ground to its rest ground on the very next frame (16 ms), with no fade intermediate.
+      let want_rest_bg = if on_glass { comma_ui::alpha(comma_ui::colors().text_primary, 0.0) } else { comma_ui::colors().bg_quaternary }
+      m_ink.act(comma_app_state::AppAction::HomeChatSaid("failed"))
+      t_ink.frame(ms=16.0)
+      let mut saw_exact_rest = false
+      let mut saw_non_rest = false
+      let mut btn_cells = 0
+      ui::as_window(w_ink, fn() {
+        match ui::view_tree() {
+          Some(tr) => tr.each_drawn(fn(c, x, y, a) {
+            let in_btn = x >= btn_rect.0 - 1.0 && x <= btn_rect.0 + btn_rect.2 + 1.0 && y >= btn_rect.1 - 1.0 && y <= btn_rect.1 + btn_rect.3 + 1.0
+            if in_btn && a > 0.1 && c.w >= 20.0 && c.h >= 20.0 {
+              btn_cells += 1
+              if c.ground == want_rest_bg { saw_exact_rest = true }
+              else if c.ground != 0L { saw_non_rest = true }
+            }
+          })
+          None => ()
+        }
+      })
+      debug_assert(btn_cells >= 1, "H F3 (on_glass=\{on_glass}, dark=\{dark}): expected at least 1 + button cell >= 20x20, got \{btn_cells}")
+      let rest_ok = if on_glass { !saw_non_rest } else { saw_exact_rest && !saw_non_rest }
+      debug_assert(rest_ok, "H F3 (on_glass=\{on_glass}, dark=\{dark}): + ground must equal rest ground at next frame (16 ms) after becoming failed while hovered, got exact=\{saw_exact_rest} non_rest=\{saw_non_rest}")
+
+      // Still unavailable under provisioning: ground stays at rest and icon tint uses disabled ink.
+      m_ink.act(comma_app_state::AppAction::HomeChatSaid("provisioning"))
+      t_ink.run_for(300.0)
+      let (saw_ink, lit_disabled) = scan_btn()
+      ui::window_close_here(w_ink)
+      hostapi::set_host(h_ink.before)
+      t_ink.dispose()
+      debug_assert(saw_ink, "D1-1 (on_glass=\{on_glass}, dark=\{dark}): disabled + icon tint must equal glass_ink_hint(on_glass, ai_input_panel_icon_disabled)")
+      debug_assert(!lit_disabled, "D1-1 (on_glass=\{on_glass}, dark=\{dark}): disabled + must not show hover highlight")
+    }
+  }
+
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray chat D1-2: dropped file paths do not hand off when Home cannot take files, and hand off when ready" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_chat_mac_model()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let to_main = signals::ref_new(0)
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_to_main: fn() {
+      to_main.v += 1
+      comma_ui::cause(fn() { open_sig.set(false) })
+    },
+  }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("tray-d1-2")
+  t.run_for(500.0)
+
+  let prev_path_drop = composer_path_drop.v
+  let drop_cb_calls = signals::ref_new(0)
+  let dropped_paths : Array[String] = []
+  set_composer_path_drop(Some(fn(_th : String, paths : Array[ui::DroppedPath]) {
+    drop_cb_calls.v += 1
+    for p in paths { dropped_paths.push(p.path) }
+  }))
+
+  let mut drop_pt = (0.0, 0.0)
+  ui::as_window(wid, fn() {
+    let f = t.get(view::Role::TextField, label=msg("chat_send_message")).rect
+    drop_pt = (f.0 + f.2 * 0.5, f.1 + f.3 * 0.5)
+  })
+
+  // 1. provisioning: dropping paths must NOT hand off, change route, or invoke composer_path_drop.
+  m.act(comma_app_state::AppAction::HomeChatSaid("provisioning"))
+  t.frame(ms=16.0)
+  let tm0 = to_main.v
+  t.drop_files(drop_pt.0, drop_pt.1, [("d1-1.txt", "a".to_bytes()), ("d1-2.txt", "b".to_bytes())], paths=["/tmp/d1-1.txt", "/tmp/d1-2.txt"], wid=wid)
+  t.frame(ms=16.0)
+  debug_assert(to_main.v - tm0 == 0, "D1-2 (provisioning): path drop must not call on_to_main, got \{to_main.v - tm0}")
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive), "D1-2 (provisioning): path drop must not change route")
+  debug_assert(drop_cb_calls.v == 0, "D1-2 (provisioning): path drop callback must not fire, got \{drop_cb_calls.v}")
+
+  // 2. ready: dropping paths hands off to Home and delivers paths as before.
+  m.act(comma_app_state::AppAction::HomeChatSaid("ready"))
+  t.frame(ms=16.0)
+  let tm1 = to_main.v
+  t.drop_files(drop_pt.0, drop_pt.1, [("d1-1.txt", "a".to_bytes()), ("d1-2.txt", "b".to_bytes())], paths=["/tmp/d1-1.txt", "/tmp/d1-2.txt"], wid=wid)
+  t.frame(ms=16.0)
+  set_composer_path_drop(prev_path_drop)
+  debug_assert(to_main.v - tm1 == 1, "D1-2 (ready): path drop must call on_to_main once, got \{to_main.v - tm1}")
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home, "D1-2 (ready): path drop must navigate to Home")
+  debug_assert(drop_cb_calls.v == 1 && dropped_paths == ["/tmp/d1-1.txt", "/tmp/d1-2.txt"], "D1-2 (ready): path drop callback must receive both paths")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
   comma_ui::set_dark(prev_dark)
   set_locale(prev_locale)
 }

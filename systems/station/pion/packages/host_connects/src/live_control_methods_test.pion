@@ -1,0 +1,2894 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "proc"
+import "thread"
+
+fn lc_test_parse(raw : String) -> json::JsonValue {
+  match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "invalid test json: " + e + " raw=" + raw)
+      json::JsonValue::JNull
+    }
+  }
+}
+
+fn lc_test_str(v : json::JsonValue, key : String) -> String {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn lc_test_bool(v : json::JsonValue, key : String) -> Bool {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+}
+
+fn lc_test_int(v : json::JsonValue, key : String) -> Int64 {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JInt(n)) => n
+    _ => -999999L
+  }
+}
+
+fn lc_test_read_line(fd : Int64, buf : StringBuilder) -> Option[String] {
+  while true {
+    let cur = buf.to_string()
+    let nl = cur.index_of("\n")
+    if nl >= 0 {
+      let line = cur.slice(0, nl)
+      let rest = cur.slice(nl + 1, cur.length())
+      buf.reset()
+      if rest != "" {
+        buf.write_string(rest)
+      }
+      return Some(line)
+    }
+    match lc_ipc_read_some(fd, 8192, 5000) {
+      IpcReadResult::Data(chunk) => buf.write_bytes(chunk)
+      IpcReadResult::Timeout => return None
+      IpcReadResult::Eof => return None
+      IpcReadResult::Error => return None
+    }
+  }
+  None
+}
+
+fn lc_test_read_line_timeout(fd : Int64, buf : StringBuilder, timeout_ms : Int) -> Option[String] {
+  while true {
+    let cur = buf.to_string()
+    let nl = cur.index_of("\n")
+    if nl >= 0 {
+      let line = cur.slice(0, nl)
+      let rest = cur.slice(nl + 1, cur.length())
+      buf.reset()
+      if rest != "" {
+        buf.write_string(rest)
+      }
+      return Some(line)
+    }
+    match lc_ipc_read_some(fd, 8192, timeout_ms) {
+      IpcReadResult::Data(chunk) => buf.write_bytes(chunk)
+      IpcReadResult::Timeout => return None
+      IpcReadResult::Eof => return None
+      IpcReadResult::Error => return None
+    }
+  }
+  None
+}
+
+fn lc_test_run_exit_code(w : World, argv : Array[String]) -> Int {
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Null,
+    stderr: proc::Stdio::Null,
+  }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(_) => return -1
+  }
+  let code = match proc::child_wait_timeout(w, child, 5000) {
+    Ok(Some(proc::ExitStatus::Exited(c))) => c
+    _ => -1
+  }
+  proc::child_close(w, child)
+  code
+}
+
+test "S6: parameter validation boundaries across all 6 ops, Linux unsupported_platform, missing daemon, and scope gate" (w : World) {
+  let mgr = live_control_daemon_manager_new()
+  let cfg = default_connector_config()
+
+  // 1. Supported test handle (skip_ensure_daemon=false, fail_ensure_daemon=true) for validation before daemon start
+  let h = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config("/tmp/lc-never-used.sock"),
+      skip_ensure_daemon: false,
+      fail_ensure_daemon: true,
+    },
+  )
+
+  let bad_cases : Array[(String, String)] = [
+    ("{\"op\":\"open\"}", "invalid session_id"),
+    ("{\"op\":\"open\",\"session_id\":\"   \"}", "invalid session_id"),
+    ("{\"op\":\"open\",\"session_id\":123}", "invalid session_id"),
+    ("{\"op\":\"invalid\",\"session_id\":\"s1\"}", "invalid op"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"max_width\":\"1200\"}", "invalid max_width"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"max_width\":null}", "invalid max_width"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"max_width\":12.5}", "invalid max_width"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"max_width\":9007199254740992}", "invalid max_width"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"crop\":\"window\"}", "invalid crop"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"crop\":null}", "invalid crop"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"watchdog_ms\":0}", "invalid watchdog_ms"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"watchdog_ms\":-5}", "invalid watchdog_ms"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"watchdog_ms\":1.5}", "invalid watchdog_ms"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"watchdog_ms\":null}", "invalid watchdog_ms"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"ax_mode\":\"\"}", "invalid ax_mode"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"ax_mode\":\"full\"}", "invalid ax_mode"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"ax_mode\":1}", "invalid ax_mode"),
+    ("{\"op\":\"open\",\"session_id\":\"s1\",\"ax_mode\":null}", "invalid ax_mode"),
+    ("{\"op\":\"frame_req\",\"session_id\":\"s1\",\"ax_base_seq\":-1}", "invalid ax_base_seq"),
+    ("{\"op\":\"frame_req\",\"session_id\":\"s1\",\"ax_base_seq\":1.5}", "invalid ax_base_seq"),
+    ("{\"op\":\"frame_req\",\"session_id\":\"s1\",\"ax_base_seq\":\"1\"}", "invalid ax_base_seq"),
+    ("{\"op\":\"frame_req\",\"session_id\":\"s1\",\"ax_base_seq\":null}", "invalid ax_base_seq"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action\":{\"type\":\"click\"}}", "invalid action_id"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\" \",\"action\":{\"type\":\"click\"}}", "invalid action_id"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\"}", "invalid action.type"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\" \"}}", "invalid action.type"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"ax_base_seq\":-1}", "invalid ax_base_seq"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"key\",\"key\":\"down\",\"repeat\":0}}", "invalid action.repeat"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"key\",\"key\":\"down\",\"repeat\":21}}", "invalid action.repeat"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"key\",\"key\":\"down\",\"repeat\":1.5}}", "invalid action.repeat"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"key\",\"key\":\"down\",\"repeat\":true}}", "invalid action.repeat"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"batch\",\"steps\":[]}}", "invalid action.steps"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"batch\",\"steps\":\"bad\"}}", "invalid action.steps"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"batch\",\"steps\":[{\"type\":\"key\"},{\"type\":\"key\"},{\"type\":\"key\"},{\"type\":\"key\"},{\"type\":\"key\"},{\"type\":\"key\"},{\"type\":\"key\"}]}}", "invalid action.steps"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"batch\",\"steps\":[{\"type\":\"batch\",\"steps\":[{\"type\":\"key\"}]}]}}", "invalid action.steps"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"batch\",\"steps\":[{\"type\":\"point\",\"x\":1,\"y\":2}]}}", "invalid action.steps"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"batch\",\"steps\":[{\"type\":\"open_app\",\"name\":\"Notes\"},{\"type\":\"type\",\"text\":\"hi\"}]}}", "invalid action.steps"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"batch\",\"steps\":[{\"type\":\"open_url\",\"url\":\"https://example.com\"},{\"type\":\"key\",\"key\":\"return\"}]}}", "invalid action.steps"),
+    ("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"batch\",\"steps\":[{\"type\":\"key\",\"key\":\"down\",\"repeat\":25}]}}", "invalid action.steps"),
+    ("{\"op\":\"cancel_act\",\"session_id\":\"s1\"}", "invalid action_id"),
+    ("{\"op\":\"cancel_act\",\"session_id\":\"s1\",\"action_id\":\"  \"}", "invalid action_id"),
+  ]
+  for pair in bad_cases {
+    let rep = execute_live_control(w, cfg, h, lc_test_parse(pair.0))
+    assert(lc_test_bool(rep, "ok") == false, "expected ok=false for " + pair.0)
+    assert(lc_test_str(rep, "type") == "error", "expected type=error for " + pair.0)
+    assert(lc_test_str(rep, "code") == "invalid_params", "expected invalid_params for " + pair.0 + " got=" + host_runtime::stringify_ecma_json(rep))
+    assert(lc_test_str(rep, "message") == pair.1, "expected message=" + pair.1 + " got=" + lc_test_str(rep, "message"))
+  }
+
+  // Unopened cancel_act -> immediate ack; unopened close -> transport_error (release unconfirmed)
+  let cancel_idle = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"cancel_act\",\"session_id\":\"s1\",\"action_id\":\"a1\"}"))
+  assert(lc_test_bool(cancel_idle, "ok") && lc_test_str(cancel_idle, "type") == "ack", "idle cancel_act must ack")
+  let close_idle = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"close\",\"session_id\":\"s1\"}"))
+  assert(lc_test_str(close_idle, "code") == "transport_error", "unopened close must fail closed")
+
+  // Missing daemon startup failure -> transport_error + exact message, and occupied lease released
+  let open_fail = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s1\"}"))
+  assert(lc_test_str(open_fail, "code") == "transport_error", "missing daemon must return transport_error")
+  assert(lc_test_str(open_fail, "message") == "could not start the live-control daemon", "unexpected missing daemon message: " + lc_test_str(open_fail, "message"))
+  assert(!mgr.is_occupied("/tmp/lc-never-used.sock"), "occupied must be released after ensureDaemon failure")
+  h.close_all(w)
+
+  // 2. Unsupported platform (Linux) -> unsupported_platform
+  let h_linux = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config("/tmp/lc-linux.sock"),
+      supported: false,
+    },
+  )
+  let linux_rep = execute_live_control(w, cfg, h_linux, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s1\"}"))
+  assert(lc_test_bool(linux_rep, "ok") == false, "linux ok=false")
+  assert(lc_test_str(linux_rep, "code") == "unsupported_platform", "expected unsupported_platform")
+  assert(lc_test_str(linux_rep, "message") == "live control is not supported on this platform", "unexpected linux message")
+  h_linux.close_all(w)
+
+  // 3. Scope gate: local_file_read rejects live_control and metadata reports live_control_tool=false
+  let scoped_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+    device_mode: true,
+    device_access: AccessLevel::Read,
+  }
+  let scoped_meta = host_runtime::encode_message_json(build_metadata_message(scoped_cfg))
+  assert(scoped_meta.contains("\"live_control_tool\":false"), "scoped metadata must report live_control_tool:false")
+  let scoped_reply = host_runtime::encode_message_json(
+    dispatch_request(w, scoped_cfg, "req-lc-scoped", "live_control", lc_test_parse("{\"op\":\"open\",\"session_id\":\"s1\"}")),
+  )
+  assert(scoped_reply.contains("\"type\":\"error\""), "scoped live_control must return RPC error: " + scoped_reply)
+  assert(scoped_reply.contains("not permitted for a local_file_read station"), "unexpected scoped error: " + scoped_reply)
+}
+
+test "S6: Windows QCC pipe path, case normalization, cua-driver anti-masquerade, and readiness" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-win-probe-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+
+  // 1. Pipe path derivation and normalization
+  let empty_env : Map[String, String] = Map::new()
+  let sid1 = "S-1-5-21-111111111-222222222-333333333-1001"
+  let sid2 = "S-1-5-21-111111111-222222222-333333333-1002"
+  let p1 = windows_live_control_pipe_path_for_runtime("@comma-staging", fs::join(tmp, "rt-a"), sid1, empty_env)
+  let p1_again = windows_live_control_pipe_path_for_runtime("@comma-staging", fs::join(tmp, "rt-a"), sid1, empty_env)
+  let p2 = windows_live_control_pipe_path_for_runtime("@comma-staging", fs::join(tmp, "rt-a"), sid2, empty_env)
+  let p3 = windows_live_control_pipe_path_for_runtime("@comma-staging", fs::join(tmp, "rt-b"), sid1, empty_env)
+  assert(p1 == p1_again, "pipe path must be deterministic")
+  assert(p1 != p2, "distinct SIDs must produce distinct pipe paths")
+  assert(p1 != p3, "distinct runtimes must produce distinct pipe paths")
+  assert(is_valid_windows_pipe_path(p1), "derived pipe path must be valid: " + p1)
+  assert(!ascii_lower(p1).contains("cua-driver"), "pipe path must never reuse cua-driver")
+
+  let env_a : Map[String, String] = Map::new()
+  env_a.set("USERDOMAIN", "WORKGROUP")
+  env_a.set("USERNAME", "lin")
+  env_a.set("USERPROFILE", "C:\\Users\\lin")
+  let env_b : Map[String, String] = Map::new()
+  env_b.set("USERDOMAIN", "WORKGROUP")
+  env_b.set("USERNAME", "chen")
+  env_b.set("USERPROFILE", "C:\\Users\\chen")
+  let fb_a = windows_live_control_pipe_path_for_runtime("@comma-staging", fs::join(tmp, "rt-a"), "", env_a)
+  let fb_b = windows_live_control_pipe_path_for_runtime("@comma-staging", fs::join(tmp, "rt-a"), "", env_b)
+  assert(fb_a != fb_b && fb_a != p1, "user env fallback must differentiate users and SIDs")
+
+  assert(
+    normalize_windows_pipe_endpoint("  \\\\.\\pipe\\Comma-QCC-AbC  ") ==
+    normalize_windows_pipe_endpoint("\\\\.\\pipe\\comma-qcc-abc"),
+    "pipe endpoint normalization must be case-insensitive",
+  )
+
+  assert(is_valid_windows_pipe_path("\\\\.\\pipe\\comma-qcc-abc123"), "valid local pipe")
+  for bad in [
+    "",
+    "   ",
+    "\\\\.\\pipe\\",
+    "/tmp/comma.sock",
+    "\\\\remotehost\\pipe\\comma-qcc-1",
+    "\\\\.\\pipe\\sub\\dir",
+    "\\\\.\\pipe\\sub/dir",
+    "\\\\.\\pipe\\has space",
+    "\\\\.\\pipe\\bad?name",
+  ] {
+    assert(!is_valid_windows_pipe_path(bad), "must reject invalid pipe path: " + bad)
+  }
+
+  // 2. Anti-masquerade: cua-driver.exe NEVER accepted (default or explicit, any case)
+  let station_exe = fs::join(tmp, "station.exe")
+  let native_win = fs::join(fs::join(tmp, "native"), "windows")
+  let _ = fs::create_dir_all(w, native_win)
+  let cua_driver = fs::join(native_win, "cua-driver.exe")
+  let _ = fs::write_atomic(w, cua_driver, "stub-cua".to_bytes())
+
+  assert(is_cua_driver_path(cua_driver), "must detect cua-driver.exe")
+  assert(is_cua_driver_path("C:\\Program Files\\Comma\\CUA-DRIVER.EXE"), "case-insensitive cua-driver.exe check")
+  assert(is_cua_driver_path("C:\\Program Files\\Comma\\cua-driver-uia.exe"), "must detect cua-driver-uia.exe")
+  assert(!is_cua_driver_path(fs::join(native_win, WINDOWS_LIVE_CONTROL_DRIVER_NAME)), "comma-qcc-driver.exe is allowed")
+
+  let base_opts = WindowsLiveControlProbeOpts::{
+    ..default_windows_probe_opts(),
+    executable_path: station_exe,
+    allow_platform: true,
+    has_live_control: true,
+  }
+  assert(resolve_windows_live_control_driver(base_opts) is None, "only cua-driver.exe present -> None")
+  assert(!windows_live_control_ready(base_opts), "only cua-driver.exe present -> ready=false")
+
+  // Explicit COMMA_QCC_DRIVER=cua-driver.exe -> fail-closed None / false
+  let env_cua : Map[String, String] = Map::new()
+  env_cua.set("COMMA_QCC_DRIVER", cua_driver)
+  let cua_opts = WindowsLiveControlProbeOpts::{ ..base_opts, env: env_cua }
+  assert(resolve_windows_live_control_driver(cua_opts) is None, "explicit cua-driver.exe must fail closed")
+  assert(!windows_live_control_ready(cua_opts), "explicit cua-driver.exe must report ready=false")
+
+  // Syntax-only COMMA_QCC_PIPE with no driver and no live listener -> MUST be false!
+  let env_pipe : Map[String, String] = Map::new()
+  env_pipe.set("COMMA_QCC_PIPE", "\\\\.\\pipe\\comma-qcc-unheard-1")
+  let pipe_opts = WindowsLiveControlProbeOpts::{ ..base_opts, env: env_pipe }
+  assert(!windows_live_control_ready(pipe_opts), "syntax-only COMMA_QCC_PIPE must stay ready=false")
+  assert(!windows_live_control_ready_with_probe(pipe_opts, fn(_) { false }), "dead external pipe probe -> false")
+  assert(windows_live_control_ready_with_probe(pipe_opts, fn(_) { true }), "verified live external pipe probe -> true")
+
+  // Bundled native/windows/comma-qcc-driver.exe -> ready=true
+  let qcc_driver = fs::join(native_win, WINDOWS_LIVE_CONTROL_DRIVER_NAME)
+  let _ = fs::write_atomic(w, qcc_driver, "stub-qcc".to_bytes())
+  match resolve_windows_live_control_driver(base_opts) {
+    Some(found) => assert(found == qcc_driver, "expected bundled qcc driver, got=" + found)
+    None => assert(false, "expected bundled qcc driver to resolve")
+  }
+  assert(windows_live_control_ready(base_opts), "bundled qcc driver -> ready=true")
+  assert(!windows_live_control_ready(WindowsLiveControlProbeOpts::{ ..base_opts, has_live_control: false }), "has_live_control=false -> false")
+
+  // Remote UNC COMMA_QCC_PIPE fails closed even when bundled comma-qcc-driver.exe exists
+  let env_remote : Map[String, String] = Map::new()
+  env_remote.set("COMMA_QCC_PIPE", "\\\\evil-host\\pipe\\comma-qcc-1")
+  assert(!windows_live_control_ready(WindowsLiveControlProbeOpts::{ ..base_opts, env: env_remote }), "remote UNC pipe must fail closed")
+
+  // Explicit missing COMMA_QCC_DRIVER fails closed even when bundled comma-qcc-driver.exe exists
+  let env_missing : Map[String, String] = Map::new()
+  env_missing.set("COMMA_QCC_DRIVER", fs::join(tmp, "missing-qcc.exe"))
+  assert(resolve_windows_live_control_driver(WindowsLiveControlProbeOpts::{ ..base_opts, env: env_missing }) is None, "explicit missing driver must fail closed")
+  assert(!windows_live_control_ready(WindowsLiveControlProbeOpts::{ ..base_opts, env: env_missing }), "explicit missing driver -> ready=false")
+
+  // Fallback `<exe_dir>/comma-qcc-driver.exe` when `native/windows/` is absent
+  let alt_dir = fs::join(tmp, "alt")
+  let _ = fs::create_dir_all(w, alt_dir)
+  let alt_qcc = fs::join(alt_dir, WINDOWS_LIVE_CONTROL_DRIVER_NAME)
+  let _ = fs::write_atomic(w, alt_qcc, "stub-qcc-alt".to_bytes())
+  let alt_opts = WindowsLiveControlProbeOpts::{
+    ..default_windows_probe_opts(),
+    executable_path: fs::join(alt_dir, "station.exe"),
+    allow_platform: true,
+    has_live_control: true,
+  }
+  match resolve_windows_live_control_driver(alt_opts) {
+    Some(found) => assert(found == alt_qcc, "expected exe_dir fallback qcc driver")
+    None => assert(false, "expected exe_dir fallback qcc driver")
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: real AF_UNIX E2E full lifecycle, split/coalesced/out-of-order replies, cancel_act, and idempotent close" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-e2e-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "s.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd >= 0L, "lc_ipc_unix_listen_path failed")
+
+  let srv_err : Mutex[String] = Mutex::new("")
+  let srv_fd_copy = server_fd
+  let srv_err_copy = srv_err
+  let srv_job = fn() {
+    let cfd = lc_ipc_unix_accept_fd(srv_fd_copy, 5000)
+    if cfd < 0L {
+      srv_err_copy.set("accept failed")
+      return
+    }
+    let rbuf = StringBuilder::new()
+
+    // 1. Handshake (open)
+    let open_raw = match lc_test_read_line(cfd, rbuf) {
+      Some(l) => l
+      None => {
+        srv_err_copy.set("missing open line")
+        lc_ipc_close_handle(cfd)
+        return
+      }
+    }
+    let open_msg = lc_test_parse(open_raw)
+    if lc_test_str(open_msg, "control") != "live.control" || lc_test_str(open_msg, "auth_token") != "e2e-tok" || lc_test_str(open_msg, "session_id") != "s1" {
+      srv_err_copy.set("bad open handshake: " + open_raw)
+      lc_ipc_close_handle(cfd)
+      return
+    }
+    let opts = match json_get_field(open_msg, "options") {
+      Some(v) => v
+      None => json::JsonValue::JNull
+    }
+    if lc_test_int(opts, "max_width") != 1920L || lc_test_str(opts, "crop") != "display" || lc_test_int(opts, "watchdog_ms") != 2500L || lc_test_str(opts, "ax_mode") != "delta" {
+      srv_err_copy.set("bad open options: " + open_raw)
+      lc_ipc_close_handle(cfd)
+      return
+    }
+    let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"type\":\"ack\",\"session_id\":\"s1\",\"ax_mode\":\"delta\"}\n".to_bytes())
+
+    // 2. Concurrent frame_req + heartbeat -> reply OUT OF ORDER with coalesced + split write!
+    let req1_raw = match lc_test_read_line(cfd, rbuf) { Some(l) => l; None => "" }
+    let req2_raw = match lc_test_read_line(cfd, rbuf) { Some(l) => l; None => "" }
+    let req1 = lc_test_parse(req1_raw)
+    let req2 = lc_test_parse(req2_raw)
+    let (frame_req, hb_req) = if lc_test_str(req1, "op") == "frame_req" { (req1, req2) } else { (req2, req1) }
+    let fid = lc_test_str(frame_req, "id")
+    let hid = lc_test_str(hb_req, "id")
+    if lc_test_int(frame_req, "max_width") != 320L || !json_has_field(frame_req, "zoom_rect") || lc_test_int(frame_req, "ax_base_seq") != 0L {
+      srv_err_copy.set("bad frame_req: " + host_runtime::stringify_ecma_json(frame_req))
+      lc_ipc_close_handle(cfd)
+      return
+    }
+    let hb_line = "{\"id\":\"" + hid + "\",\"ok\":true,\"type\":\"ack\"}\n"
+    let frame_line = "{\"id\":\"" + fid + "\",\"ok\":true,\"type\":\"frame\",\"frame_seq\":7,\"jpeg_base64\":\"YWJj\"}\n"
+    let joined = hb_line + frame_line.slice(0, 12)
+    let _ = lc_ipc_write_bytes(cfd, joined.to_bytes())
+    let _ = lc_ipc_write_bytes(cfd, frame_line.slice(12, frame_line.length()).to_bytes())
+
+    // 3. Single act (return_frame_after_ms clamped 301 -> 300)
+    let act1_raw = match lc_test_read_line(cfd, rbuf) { Some(l) => l; None => "" }
+    let act1 = lc_test_parse(act1_raw)
+    let a1id = lc_test_str(act1, "id")
+    if lc_test_str(act1, "op") != "act" || lc_test_str(act1, "action_id") != "a-click" || lc_test_int(act1, "return_frame_after_ms") != 300L {
+      srv_err_copy.set("bad single act: " + act1_raw)
+      lc_ipc_close_handle(cfd)
+      return
+    }
+    let _ = lc_ipc_write_bytes(
+      cfd,
+      ("{\"id\":\"" + a1id + "\",\"ok\":true,\"type\":\"act_receipt\",\"action_id\":\"a-click\",\"outcome\":\"posted\",\"reason\":null,\"elapsed_ms\":12}\n").to_bytes(),
+    )
+
+    // 4. Batch act + concurrent cancel_act (session stays alive!)
+    let b_raw = match lc_test_read_line(cfd, rbuf) { Some(l) => l; None => "" }
+    let c_raw = match lc_test_read_line(cfd, rbuf) { Some(l) => l; None => "" }
+    let b_msg = lc_test_parse(b_raw)
+    let c_msg = lc_test_parse(c_raw)
+    let (batch_req, cancel_req) = if lc_test_str(b_msg, "op") == "act" { (b_msg, c_msg) } else { (c_msg, b_msg) }
+    let bid = lc_test_str(batch_req, "id")
+    let cid = lc_test_str(cancel_req, "id")
+    if lc_test_str(cancel_req, "op") != "cancel_act" || lc_test_str(cancel_req, "action_id") != "a-batch" {
+      srv_err_copy.set("bad cancel_act: " + c_raw)
+      lc_ipc_close_handle(cfd)
+      return
+    }
+    // Reply to cancel_act first, then resolve the in-flight batch act with completed_steps/total_steps.
+    let _ = lc_ipc_write_bytes(cfd, ("{\"id\":\"" + cid + "\",\"ok\":true,\"type\":\"ack\"}\n").to_bytes())
+    let _ = lc_ipc_write_bytes(
+      cfd,
+      ("{\"id\":\"" + bid + "\",\"ok\":true,\"type\":\"act_receipt\",\"action_id\":\"a-batch\",\"outcome\":\"posted\",\"reason\":\"cancelled\",\"elapsed_ms\":19,\"completed_steps\":1,\"total_steps\":3}\n").to_bytes(),
+    )
+
+    // 5. Close -> op: "stop" -> ack
+    let stop_raw = match lc_test_read_line(cfd, rbuf) { Some(l) => l; None => "" }
+    let stop_msg = lc_test_parse(stop_raw)
+    let sid = lc_test_str(stop_msg, "id")
+    if lc_test_str(stop_msg, "op") != "stop" {
+      srv_err_copy.set("expected stop, got: " + stop_raw)
+      lc_ipc_close_handle(cfd)
+      return
+    }
+    let _ = lc_ipc_write_bytes(cfd, ("{\"id\":\"" + sid + "\",\"ok\":true,\"type\":\"ack\"}\n").to_bytes())
+    lc_ipc_close_handle(cfd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => {
+      lc_ipc_close_handle(server_fd)
+      let _ = fs::remove_all(w, tmp)
+      assert(false, "spawn server failed: " + e.to_string())
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config(sock_path),
+      static_auth_token: "e2e-tok",
+    },
+  )
+  let cfg = default_connector_config()
+
+  // 1. Open (max_width clamped 4000 -> 1920)
+  let open_rep = execute_live_control(
+    w,
+    cfg,
+    h,
+    lc_test_parse("{\"op\":\"open\",\"session_id\":\"s1\",\"max_width\":4000,\"crop\":\"display\",\"watchdog_ms\":2500,\"ax_mode\":\"delta\"}"),
+  )
+  assert(lc_test_bool(open_rep, "ok") && lc_test_str(open_rep, "type") == "ack", "open failed: " + host_runtime::stringify_ecma_json(open_rep))
+
+  // Idempotent open on same ready session_id returns ack without extra wire traffic
+  let reopen_same = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s1\"}"))
+  assert(lc_test_bool(reopen_same, "ok") && lc_test_str(reopen_same, "type") == "ack", "same session_id open must be idempotent")
+
+  // 2. Concurrent frame_req + heartbeat matching split/coalesced/out-of-order replies
+  let frame_ch : Channel[String] = Channel::new(1)
+  let w_f = w
+  let cfg_f = cfg
+  let h_f = h
+  let fch_in = frame_ch
+  let f_job = fn() {
+    let rep = execute_live_control(
+      w_f,
+      cfg_f,
+      h_f,
+      lc_test_parse("{\"op\":\"frame_req\",\"session_id\":\"s1\",\"max_width\":1,\"zoom_rect\":null,\"ax_base_seq\":0}"),
+    )
+    let _ = fch_in.send(host_runtime::stringify_ecma_json(rep))
+  }
+  let f_th = match thread::start(move f_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn frame thread failed")
+      return
+    }
+  }
+  let hb_rep = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"heartbeat\",\"session_id\":\"s1\"}"))
+  assert(lc_test_bool(hb_rep, "ok") && lc_test_str(hb_rep, "type") == "ack", "heartbeat failed: " + host_runtime::stringify_ecma_json(hb_rep))
+  f_th.join()
+  let frame_raw = match frame_ch.recv() { Some(s) => s; None => "" }
+  let frame_rep = lc_test_parse(frame_raw)
+  assert(lc_test_str(frame_rep, "type") == "frame" && lc_test_int(frame_rep, "frame_seq") == 7L, "frame_req failed: " + frame_raw)
+
+  // Invalid return_frame_after_ms rejected before sending
+  let bad_delay = execute_live_control(
+    w,
+    cfg,
+    h,
+    lc_test_parse("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a-bad\",\"action\":{\"type\":\"click\",\"x\":1,\"y\":2},\"return_frame_after_ms\":-1}"),
+  )
+  assert(lc_test_str(bad_delay, "code") == "invalid_params", "negative return_frame_after_ms must fail")
+
+  // 3. Single act with return_frame_after_ms=301 clamped to 300
+  let act_rep = execute_live_control(
+    w,
+    cfg,
+    h,
+    lc_test_parse("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a-click\",\"expected_frame_seq\":7,\"action\":{\"type\":\"click\",\"x\":10,\"y\":20},\"return_frame_after_ms\":301}"),
+  )
+  assert(lc_test_str(act_rep, "type") == "act_receipt" && lc_test_str(act_rep, "outcome") == "posted", "single act failed")
+
+  // 4. Batch act + concurrent cancel_act
+  let batch_ch : Channel[String] = Channel::new(1)
+  let w_b = w
+  let cfg_b = cfg
+  let h_b = h
+  let bch_in = batch_ch
+  let b_job = fn() {
+    let rep = execute_live_control(
+      w_b,
+      cfg_b,
+      h_b,
+      lc_test_parse("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a-batch\",\"action\":{\"type\":\"batch\",\"steps\":[{\"type\":\"click\",\"x\":1,\"y\":2},{\"type\":\"key\",\"key\":\"return\",\"repeat\":2},{\"type\":\"open_app\",\"name\":\"Notes\"}]}}"),
+    )
+    let _ = bch_in.send(host_runtime::stringify_ecma_json(rep))
+  }
+  let b_th = match thread::start(move b_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn batch thread failed")
+      return
+    }
+  }
+  let cancel_rep = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"cancel_act\",\"session_id\":\"s1\",\"action_id\":\"a-batch\"}"))
+  assert(lc_test_bool(cancel_rep, "ok") && lc_test_str(cancel_rep, "type") == "ack", "cancel_act failed: " + host_runtime::stringify_ecma_json(cancel_rep))
+  b_th.join()
+  let batch_raw = match batch_ch.recv() { Some(s) => s; None => "" }
+  let batch_rep = lc_test_parse(batch_raw)
+  assert(lc_test_str(batch_rep, "outcome") == "posted" && lc_test_int(batch_rep, "completed_steps") == 1L && lc_test_int(batch_rep, "total_steps") == 3L, "batch receipt mismatch: " + batch_raw)
+
+  // 5. Close -> ack, then repeat close -> idempotent ack, then heartbeat -> lease_lost
+  let close_rep = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"close\",\"session_id\":\"s1\"}"))
+  assert(lc_test_bool(close_rep, "ok") && lc_test_str(close_rep, "type") == "ack", "close failed")
+  let repeat_close = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"close\",\"session_id\":\"s1\"}"))
+  assert(lc_test_bool(repeat_close, "ok") && lc_test_str(repeat_close, "type") == "ack", "repeat close must be idempotent ack")
+  let post_hb = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"heartbeat\",\"session_id\":\"s1\"}"))
+  assert(lc_test_str(post_hb, "code") == "lease_lost", "post-close heartbeat must return lease_lost")
+
+  srv_th.join()
+  let serr = srv_err.with_lock(fn(s) { s })
+  assert(serr == "", "mock daemon error: " + serr)
+  h.close_all(w)
+  lc_ipc_close_handle(server_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: disconnect during in-flight act returns unknown/transport_error without resend and releases lease" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-disc-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "s.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd >= 0L, "listen failed")
+
+  let act_count = AtomicInt::new(0)
+  let srv_fd_copy = server_fd
+  let ac_copy = act_count
+  let srv_job = fn() {
+    let cfd = lc_ipc_unix_accept_fd(srv_fd_copy, 5000)
+    if cfd < 0L {
+      return
+    }
+    let rbuf = StringBuilder::new()
+    let _ = lc_test_read_line(cfd, rbuf)
+    let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+    match lc_test_read_line(cfd, rbuf) {
+      Some(_) => {
+        let _ = ac_copy.fetch_add(1)
+      }
+      None => ()
+    }
+    // Abrupt disconnect mid-act!
+    lc_ipc_close_handle(cfd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      lc_ipc_close_handle(server_fd)
+      let _ = fs::remove_all(w, tmp)
+      assert(false, "spawn failed")
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(mgr, default_live_control_test_config(sock_path))
+  let cfg = default_connector_config()
+  let o = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s1\"}"))
+  assert(lc_test_bool(o, "ok"), "open failed")
+
+  let act_rep = execute_live_control(
+    w,
+    cfg,
+    h,
+    lc_test_parse("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a-drop\",\"action\":{\"type\":\"click\",\"x\":5,\"y\":5}}"),
+  )
+  assert(lc_test_bool(act_rep, "ok") && lc_test_str(act_rep, "type") == "act_receipt", "expected synthetic act_receipt")
+  assert(lc_test_str(act_rep, "action_id") == "a-drop", "action_id mismatch")
+  assert(lc_test_str(act_rep, "outcome") == "unknown" && lc_test_str(act_rep, "reason") == "transport_error", "expected unknown/transport_error: " + host_runtime::stringify_ecma_json(act_rep))
+  assert(lc_test_int(act_rep, "elapsed_ms") >= 0L, "elapsed_ms must be non-negative")
+  assert(act_count.load() == 1, "act must never be resent")
+  assert(!mgr.is_occupied(sock_path), "occupied lease must be released on disconnect")
+
+  // Close after prior EOF must fail closed (unconfirmed)
+  let c = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"close\",\"session_id\":\"s1\"}"))
+  assert(lc_test_str(c, "code") == "transport_error", "close after EOF must fail closed")
+
+  srv_th.join()
+  h.close_all(w)
+  lc_ipc_close_handle(server_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: dual-workspace shared endpoint lease_lost mutex, single refcounted daemon spawn & reclaim, and scope downgrade cleanup" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-dual-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let fake_sock = fs::join(tmp, "qcc.sock")
+  let log_path = fs::join(tmp, "events.ndjson")
+  let driver_path = fs::join(tmp, WINDOWS_LIVE_CONTROL_DRIVER_NAME)
+  let pipe_upper = "\\\\.\\pipe\\Comma-QCC-Dual-" + os::pid(w).to_string()
+  let pipe_lower = ascii_lower(pipe_upper)
+
+  let py_script =
+  "#!/usr/bin/env python3\n" +
+  "import json, os, signal, socket, sys, threading\n" +
+  "args = sys.argv[1:]\n" +
+  "def arg(flag):\n" +
+  "    return args[args.index(flag)+1] if flag in args else ''\n" +
+  "pipe_name = arg('--pipe')\n" +
+  "token = arg('--auth-token')\n" +
+  "sock_path = os.environ['FAKE_QCC_SOCKET']\n" +
+  "log_file = os.environ['FAKE_QCC_LOG']\n" +
+  "def rec(obj):\n" +
+  "    obj['pid'] = os.getpid()\n" +
+  "    with open(log_file, 'a', encoding='utf-8') as f:\n" +
+  "        f.write(json.dumps(obj) + '\\n')\n" +
+  "try:\n" +
+  "    os.unlink(sock_path)\n" +
+  "except FileNotFoundError:\n" +
+  "    pass\n" +
+  "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n" +
+  "srv.bind(sock_path)\n" +
+  "srv.listen(16)\n" +
+  "rec({'event': 'start', 'pipe': pipe_name, 'token': token})\n" +
+  "def on_stop(signum, frame):\n" +
+  "    rec({'event': 'stop'})\n" +
+  "    try:\n" +
+  "        srv.close()\n" +
+  "    except Exception:\n" +
+  "        pass\n" +
+  "    os._exit(0)\n" +
+  "signal.signal(signal.SIGTERM, on_stop)\n" +
+  "signal.signal(signal.SIGINT, on_stop)\n" +
+  "def handle(conn):\n" +
+  "    buf = b''\n" +
+  "    authed = False\n" +
+  "    try:\n" +
+  "        while True:\n" +
+  "            chunk = conn.recv(4096)\n" +
+  "            if not chunk:\n" +
+  "                break\n" +
+  "            buf += chunk\n" +
+  "            while b'\\n' in buf:\n" +
+  "                raw, buf = buf.split(b'\\n', 1)\n" +
+  "                msg = json.loads(raw.decode('utf-8'))\n" +
+  "                if not authed:\n" +
+  "                    ok = (msg.get('auth_token') == token)\n" +
+  "                    rec({'event': 'handshake', 'session_id': msg.get('session_id'), 'auth_token': msg.get('auth_token'), 'match': ok})\n" +
+  "                    if not ok:\n" +
+  "                        conn.sendall((json.dumps({'ok': False, 'type': 'error', 'code': 'permission_denied', 'message': 'bad token'}) + '\\n').encode())\n" +
+  "                        return\n" +
+  "                    authed = True\n" +
+  "                    conn.sendall((json.dumps({'ok': True, 'type': 'ack'}) + '\\n').encode())\n" +
+  "                elif msg.get('op') == 'stop':\n" +
+  "                    conn.sendall((json.dumps({'ok': True, 'type': 'ack', 'id': msg.get('id')}) + '\\n').encode())\n" +
+  "                    return\n" +
+  "                else:\n" +
+  "                    conn.sendall((json.dumps({'ok': True, 'type': 'ack', 'id': msg.get('id')}) + '\\n').encode())\n" +
+  "    finally:\n" +
+  "        try:\n" +
+  "            conn.close()\n" +
+  "        except Exception:\n" +
+  "            pass\n" +
+  "while True:\n" +
+  "    c, _ = srv.accept()\n" +
+  "    threading.Thread(target=handle, args=(c,), daemon=True).start()\n"
+  let _ = fs::write_atomic(w, driver_path, py_script.to_bytes())
+  let chmod_rc = lc_test_run_exit_code(w, ["/bin/chmod", "+x", driver_path])
+  if chmod_rc != 0 {
+    let _ = fs::remove_all(w, tmp)
+    assert(false, "chmod failed with rc=" + chmod_rc.to_string())
+    return
+  }
+
+  let env_list : Array[(String, String)] = [
+    ("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+    ("FAKE_QCC_SOCKET", fake_sock),
+    ("FAKE_QCC_LOG", log_path),
+  ]
+  let env_imm = env_list.to_imm()
+
+  let mgr = live_control_daemon_manager_new()
+  let make_ws = fn(pipe : String) {
+    live_control_handle_for_test(
+      mgr,
+      LiveControlTestConfig::{
+        ..default_live_control_test_config(pipe),
+        is_windows_pipe: true,
+        connect_path: fake_sock,
+        explicit_driver: driver_path,
+        env_pairs: env_imm,
+        skip_ensure_daemon: false,
+      },
+    )
+  }
+  let ws_a = make_ws(pipe_upper)
+  let ws_b = make_ws(pipe_lower)
+  let cfg = default_connector_config()
+
+  // 1. Workspace A opens -> spawns single shared daemon
+  let a_open = execute_live_control(w, cfg, ws_a, lc_test_parse("{\"op\":\"open\",\"session_id\":\"a1\"}"))
+  assert(lc_test_bool(a_open, "ok") && lc_test_str(a_open, "type") == "ack", "ws_a open failed: " + host_runtime::stringify_ecma_json(a_open))
+  assert(mgr.is_occupied(pipe_lower), "normalized pipe endpoint must be occupied")
+
+  // 2. While A holds open session, Workspace B (mixed-case pipe) gets lease_lost!
+  let b_blocked = execute_live_control(w, cfg, ws_b, lc_test_parse("{\"op\":\"open\",\"session_id\":\"b-blocked\"}"))
+  assert(lc_test_str(b_blocked, "code") == "lease_lost", "ws_b must get lease_lost while ws_a is active: " + host_runtime::stringify_ecma_json(b_blocked))
+  assert(lc_test_str(b_blocked, "message") == "another live-control session is active", "unexpected lease_lost message")
+
+  // 3. A closes session -> B opens on SAME daemon & SAME auth_token!
+  let a_close = execute_live_control(w, cfg, ws_a, lc_test_parse("{\"op\":\"close\",\"session_id\":\"a1\"}"))
+  assert(lc_test_bool(a_close, "ok"), "ws_a close failed")
+  let b_open = execute_live_control(w, cfg, ws_b, lc_test_parse("{\"op\":\"open\",\"session_id\":\"b1\"}"))
+  assert(lc_test_bool(b_open, "ok"), "ws_b open after ws_a close failed: " + host_runtime::stringify_ecma_json(b_open))
+
+  // 4. Close Workspace A completely (close_all) -> daemon MUST stay alive for B!
+  ws_a.close_all(w)
+  let b_hb = execute_live_control(w, cfg, ws_b, lc_test_parse("{\"op\":\"heartbeat\",\"session_id\":\"b1\"}"))
+  assert(lc_test_bool(b_hb, "ok"), "ws_b heartbeat must still succeed after ws_a close_all")
+
+  // Verify only 1 daemon started and both A & B presented identical 64-hex-char auth_token
+  let log_raw = match fs::read_to_string(w, log_path) { Ok(s) => s; Err(_) => "" }
+  let mut starts = 0
+  let mut first_pid = 0L
+  let mut first_tok = ""
+  let mut handshakes = 0
+  for line in log_raw.split("\n") {
+    let t = line.trim()
+    if t == "" {
+      continue
+    }
+    let ev = lc_test_parse(t)
+    let kind = lc_test_str(ev, "event")
+    if kind == "start" {
+      starts = starts + 1
+      first_pid = lc_test_int(ev, "pid")
+      first_tok = lc_test_str(ev, "token")
+    } else if kind == "handshake" {
+      handshakes = handshakes + 1
+      assert(lc_test_bool(ev, "match"), "handshake auth_token mismatch: " + t)
+      assert(lc_test_str(ev, "auth_token") == first_tok, "workspaces must share identical auth_token")
+    }
+  }
+  assert(starts == 1, "expected exactly 1 daemon start across 2 workspaces, got " + starts.to_string())
+  assert(first_tok.length() >= 32, "expected generated 32-byte random hex auth_token")
+  assert(handshakes == 2, "expected 2 handshakes, got " + handshakes.to_string())
+
+  // 5. Scope downgrade on ProcessTable calls live_control.close_all(w) and releases last holder -> daemon killed!
+  let stop = AtomicInt::new(0)
+  let ptable = ProcessTable::{ ..process_table_new(stop), live_control: ws_b }
+  ptable.kill_all_for_scope_downgrade(w)
+  assert(!mgr.is_occupied(pipe_lower), "scope downgrade must release occupied live-control lease")
+
+  // Verify spawned daemon process is completely gone (zero leftover processes!)
+  let alive_rc = lc_test_run_exit_code(w, ["/bin/kill", "-0", first_pid.to_string()])
+  assert(alive_rc != 0, "spawned daemon pid " + first_pid.to_string() + " leaked after last holder release")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: cancel_act error/timeout keep session open, close timeout fails closed, wrong action_id aborts safely" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-edge-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "s.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd >= 0L, "listen failed")
+
+  let srv_err : Mutex[String] = Mutex::new("")
+  let cancel_timed_out_ch : Channel[Int] = Channel::new(1)
+  let srv_fd_copy = server_fd
+  let srv_err_copy = srv_err
+  let cto_copy = cancel_timed_out_ch
+  let srv_job = fn() {
+    // Connection 1: cancel_act error + cancel_act timeout + close timeout
+    let cfd1 = lc_ipc_unix_accept_fd(srv_fd_copy, 5000)
+    if cfd1 < 0L {
+      srv_err_copy.set("accept1 failed")
+      return
+    }
+    let rbuf1 = StringBuilder::new()
+    let _ = lc_test_read_line(cfd1, rbuf1)
+    let _ = lc_ipc_write_bytes(cfd1, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+
+    // (a) act1 + cancel_act -> daemon replies unsupported_action error to cancel_act, then receipt to act1
+    let m1 = lc_test_parse(match lc_test_read_line(cfd1, rbuf1) { Some(l) => l; None => "{}" })
+    let m2 = lc_test_parse(match lc_test_read_line(cfd1, rbuf1) { Some(l) => l; None => "{}" })
+    let (a1, c1) = if lc_test_str(m1, "op") == "act" { (m1, m2) } else { (m2, m1) }
+    let _ = lc_ipc_write_bytes(
+      cfd1,
+      ("{\"id\":\"" + lc_test_str(c1, "id") + "\",\"ok\":false,\"type\":\"error\",\"code\":\"unsupported_action\",\"message\":\"no cancel\"}\n").to_bytes(),
+    )
+    let _ = lc_ipc_write_bytes(
+      cfd1,
+      ("{\"id\":\"" + lc_test_str(a1, "id") + "\",\"ok\":true,\"type\":\"act_receipt\",\"action_id\":\"a1\",\"outcome\":\"posted\",\"reason\":null,\"elapsed_ms\":4}\n").to_bytes(),
+    )
+
+    // (b) act2 + cancel_act -> hold cancel_act until client times out, then send late ack + act2 receipt
+    let m3 = lc_test_parse(match lc_test_read_line(cfd1, rbuf1) { Some(l) => l; None => "{}" })
+    let m4 = lc_test_parse(match lc_test_read_line(cfd1, rbuf1) { Some(l) => l; None => "{}" })
+    let (a2, c2) = if lc_test_str(m3, "op") == "act" { (m3, m4) } else { (m4, m3) }
+    let _ = cto_copy.recv()
+    // Late ack for timed-out cancel_act must be ignored without closing session
+    let _ = lc_ipc_write_bytes(cfd1, ("{\"id\":\"" + lc_test_str(c2, "id") + "\",\"ok\":true,\"type\":\"ack\"}\n").to_bytes())
+    let _ = lc_ipc_write_bytes(
+      cfd1,
+      ("{\"id\":\"" + lc_test_str(a2, "id") + "\",\"ok\":true,\"type\":\"act_receipt\",\"action_id\":\"a2\",\"outcome\":\"posted\",\"reason\":null,\"elapsed_ms\":9}\n").to_bytes(),
+    )
+
+    // (c) heartbeat proves session is STILL alive after cancel_act error + cancel_act timeout!
+    let hb = lc_test_parse(match lc_test_read_line(cfd1, rbuf1) { Some(l) => l; None => "{}" })
+    let _ = lc_ipc_write_bytes(cfd1, ("{\"id\":\"" + lc_test_str(hb, "id") + "\",\"ok\":true,\"type\":\"ack\"}\n").to_bytes())
+
+    // (d) close -> read stop, intentionally do NOT ack so close times out and fails closed!
+    let _ = lc_test_read_line(cfd1, rbuf1)
+    let _ = lc_test_read_line(cfd1, rbuf1)
+    lc_ipc_close_handle(cfd1)
+
+    // Connection 2: wrong action_id in act_receipt -> closes session and turns into unknown/transport_error
+    let cfd2 = lc_ipc_unix_accept_fd(srv_fd_copy, 5000)
+    if cfd2 < 0L {
+      srv_err_copy.set("accept2 failed")
+      return
+    }
+    let rbuf2 = StringBuilder::new()
+    let _ = lc_test_read_line(cfd2, rbuf2)
+    let _ = lc_ipc_write_bytes(cfd2, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+    let bad_a = lc_test_parse(match lc_test_read_line(cfd2, rbuf2) { Some(l) => l; None => "{}" })
+    let _ = lc_ipc_write_bytes(
+      cfd2,
+      ("{\"id\":\"" + lc_test_str(bad_a, "id") + "\",\"ok\":true,\"type\":\"act_receipt\",\"action_id\":\"WRONG\",\"outcome\":\"posted\",\"reason\":null,\"elapsed_ms\":1}\n").to_bytes(),
+    )
+    lc_ipc_close_handle(cfd2)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      lc_ipc_close_handle(server_fd)
+      let _ = fs::remove_all(w, tmp)
+      assert(false, "spawn failed")
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let fast_timeouts = LiveControlTimeouts::{
+    ..default_live_control_timeouts(),
+    cancel_ms: 80L,
+    close_ms: 80L,
+  }
+  let h = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config(sock_path),
+      timeouts: fast_timeouts,
+    },
+  )
+  let cfg = default_connector_config()
+
+  let o1 = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-edge\"}"))
+  assert(lc_test_bool(o1, "ok"), "open1 failed")
+
+  // (a) act1 + cancel_act error
+  let a1_ch : Channel[String] = Channel::new(1)
+  let w1 = w
+  let cfg1 = cfg
+  let h1 = h
+  let a1_ch_in = a1_ch
+  let a1_job = fn() {
+    let r = execute_live_control(w1, cfg1, h1, lc_test_parse("{\"op\":\"act\",\"session_id\":\"s-edge\",\"action_id\":\"a1\",\"action\":{\"type\":\"click\",\"x\":1,\"y\":2}}"))
+    let _ = a1_ch_in.send(host_runtime::stringify_ecma_json(r))
+  }
+  let t1 = match thread::start(move a1_job) { Ok(t) => t; Err(_) => { assert(false, "t1 failed"); return } }
+  let c1_rep = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"cancel_act\",\"session_id\":\"s-edge\",\"action_id\":\"a1\"}"))
+  assert(lc_test_str(c1_rep, "code") == "unsupported_action", "expected unsupported_action: " + host_runtime::stringify_ecma_json(c1_rep))
+  t1.join()
+  let a1_rep = lc_test_parse(match a1_ch.recv() { Some(s) => s; None => "{}" })
+  assert(lc_test_str(a1_rep, "outcome") == "posted", "act1 must succeed despite cancel_act error")
+
+  // (b) act2 + cancel_act timeout -> session stays open!
+  let a2_ch : Channel[String] = Channel::new(1)
+  let w2 = w
+  let cfg2 = cfg
+  let h2 = h
+  let a2_ch_in = a2_ch
+  let a2_job = fn() {
+    let r = execute_live_control(w2, cfg2, h2, lc_test_parse("{\"op\":\"act\",\"session_id\":\"s-edge\",\"action_id\":\"a2\",\"action\":{\"type\":\"click\",\"x\":3,\"y\":4}}"))
+    let _ = a2_ch_in.send(host_runtime::stringify_ecma_json(r))
+  }
+  let t2 = match thread::start(move a2_job) { Ok(t) => t; Err(_) => { assert(false, "t2 failed"); return } }
+  let c2_rep = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"cancel_act\",\"session_id\":\"s-edge\",\"action_id\":\"a2\"}"))
+  assert(lc_test_str(c2_rep, "code") == "transport_error", "timed-out cancel_act must return transport_error")
+  let _ = cancel_timed_out_ch.send(1)
+  t2.join()
+  let a2_rep = lc_test_parse(match a2_ch.recv() { Some(s) => s; None => "{}" })
+  assert(lc_test_str(a2_rep, "outcome") == "posted", "act2 must succeed despite cancel_act timeout")
+
+  // (c) heartbeat confirms session survived both cancel_act error and timeout
+  let hb_rep = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"heartbeat\",\"session_id\":\"s-edge\"}"))
+  assert(lc_test_bool(hb_rep, "ok"), "heartbeat after cancel_act must succeed")
+
+  // (d) close timeout -> transport_error, lease released, repeat close STILL transport_error (not fake ack!)
+  let close_to = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"close\",\"session_id\":\"s-edge\"}"))
+  assert(lc_test_str(close_to, "code") == "transport_error", "close timeout must fail closed")
+  assert(!mgr.is_occupied(sock_path), "close timeout must release occupied lease")
+  let repeat_after_to = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"close\",\"session_id\":\"s-edge\"}"))
+  assert(lc_test_str(repeat_after_to, "code") == "transport_error", "repeat close after timeout must remain transport_error")
+
+  // Connection 2: wrong action_id in act_receipt -> unknown/transport_error + lease released
+  let o2 = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-edge-2\"}"))
+  assert(lc_test_bool(o2, "ok"), "open2 after close timeout failed")
+  let wrong_rep = execute_live_control(
+    w,
+    cfg,
+    h,
+    lc_test_parse("{\"op\":\"act\",\"session_id\":\"s-edge-2\",\"action_id\":\"expected-id\",\"action\":{\"type\":\"click\",\"x\":1,\"y\":1}}"),
+  )
+  assert(lc_test_str(wrong_rep, "outcome") == "unknown" && lc_test_str(wrong_rep, "reason") == "transport_error", "wrong action_id must return unknown/transport_error")
+  assert(!mgr.is_occupied(sock_path), "wrong action_id must close session and release lease")
+
+  srv_th.join()
+  let serr = srv_err.with_lock(fn(s) { s })
+  assert(serr == "", "mock daemon error: " + serr)
+  h.close_all(w)
+  lc_ipc_close_handle(server_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: Windows QCC daemon early exit fails immediately without waiting 15s and releases lease" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-early-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let driver_path = fs::join(tmp, WINDOWS_LIVE_CONTROL_DRIVER_NAME)
+  let _ = fs::write_atomic(w, driver_path, "#!/bin/sh\nexit 1\n".to_bytes())
+  let rc = lc_test_run_exit_code(w, ["/bin/chmod", "+x", driver_path])
+  assert(rc == 0, "chmod failed")
+
+  let pipe_name = "\\\\.\\pipe\\comma-qcc-early-" + os::pid(w).to_string()
+  let missing_sock = fs::join(tmp, "never-created.sock")
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config(pipe_name),
+      is_windows_pipe: true,
+      connect_path: missing_sock,
+      explicit_driver: driver_path,
+      skip_ensure_daemon: false,
+    },
+  )
+  let rep = execute_live_control(w, default_connector_config(), h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-early\"}"))
+  assert(lc_test_str(rep, "code") == "transport_error", "early exit must return transport_error")
+  assert(lc_test_str(rep, "message") == "could not start the live-control daemon", "unexpected message: " + lc_test_str(rep, "message"))
+  assert(!mgr.is_occupied(ascii_lower(pipe_name)), "early exit must release occupied lease")
+  h.close_all(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: P1-1 stalled peer write timeout and non-blocking close_all under 200ms" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-p11-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "stall.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd > 0L, "listen failed")
+
+  let srv_stop = AtomicInt::new(0)
+  let srv_fd_in = server_fd
+  let srv_stop_in = srv_stop
+  let w_srv = w
+  let srv_job = fn() {
+    let mut conns = 0
+    while conns < 2 && srv_stop_in.load() == 0 {
+      let cfd = lc_ipc_unix_accept_fd(srv_fd_in, 3000)
+      if cfd <= 0L {
+        break
+      }
+      conns = conns + 1
+      let buf = StringBuilder::new()
+      let _ = lc_test_read_line_timeout(cfd, buf, 2000)
+      let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+      // Intentionally stop reading for 850ms so client writes stall on a full socket buffer.
+      let sleep_ch : Channel[Int] = Channel::new(1)
+      let start = proc::monotonic_ms(w_srv)
+      while proc::monotonic_ms(w_srv) - start < 850L && srv_stop_in.load() == 0 {
+        let _ = sleep_ch.recv_timeout(20L)
+      }
+      lc_ipc_close_handle(cfd)
+    }
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn stalled server failed")
+      return
+    }
+  }
+
+  // Build a >256 KiB payload to deterministically overflow the socket send buffer.
+  let pad = StringBuilder::new()
+  let mut k = 0
+  while k < 300000 {
+    pad.write_char('x')
+    k = k + 1
+  }
+  let big_text = pad.to_string()
+  let big_act_json = "{\"op\":\"act\",\"session_id\":\"s-stall\",\"action_id\":\"stall-1\",\"action\":{\"type\":\"type\",\"text\":\"" + big_text + "\"}}"
+
+  // Part A: act timeout (60ms) bounds stalled write without waiting 850ms.
+  let mgr = live_control_daemon_manager_new()
+  let h1 = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config(sock_path),
+      timeouts: LiveControlTimeouts::{ ..default_live_control_timeouts(), act_ms: 60L },
+    },
+  )
+  h1.set_test_sndbuf_bytes(4096)
+  let cfg = default_connector_config()
+  let o1 = execute_live_control(w, cfg, h1, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-stall\"}"))
+  assert(lc_test_bool(o1, "ok"), "open1 failed")
+  let t0 = proc::monotonic_ms(w)
+  let a1 = execute_live_control(w, cfg, h1, lc_test_parse(big_act_json))
+  let dt_act = proc::monotonic_ms(w) - t0
+  assert(lc_test_str(a1, "outcome") == "unknown" && lc_test_str(a1, "reason") == "transport_error", "stalled act must return unknown/transport_error")
+  assert(dt_act < 400L, "stalled act exceeded deadline: " + dt_act.to_string() + "ms")
+  assert(!mgr.is_occupied(sock_path), "stalled act timeout must release occupied")
+  h1.close_all(w)
+
+  // Part B: long act (5000ms) blocked in write MUST NOT block concurrent close_all (<200ms).
+  let h2 = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config(sock_path),
+      timeouts: LiveControlTimeouts::{ ..default_live_control_timeouts(), act_ms: 5000L },
+    },
+  )
+  h2.set_test_sndbuf_bytes(4096)
+  let o2 = execute_live_control(w, cfg, h2, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-stall\"}"))
+  assert(lc_test_bool(o2, "ok"), "open2 failed")
+
+  let act_done : Channel[String] = Channel::new(1)
+  let w_act = w
+  let cfg_act = cfg
+  let h2_act = h2
+  let payload_act = big_act_json
+  let act_done_in = act_done
+  let act_job = fn() {
+    let r = execute_live_control(w_act, cfg_act, h2_act, lc_test_parse(payload_act))
+    let _ = act_done_in.send(host_runtime::stringify_ecma_json(r))
+  }
+  let act_th = match thread::start(move act_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn act thread failed")
+      return
+    }
+  }
+  let wait_ch : Channel[Int] = Channel::new(1)
+  let _ = wait_ch.recv_timeout(40L)
+  let tc0 = proc::monotonic_ms(w)
+  h2.close_all(w)
+  let dt_close = proc::monotonic_ms(w) - tc0
+  assert(dt_close < 200L, "close_all blocked by stalled write: " + dt_close.to_string() + "ms")
+  act_th.join()
+  let a2 = lc_test_parse(match act_done.recv() { Some(s) => s; None => "{}" })
+  assert(lc_test_str(a2, "outcome") == "unknown" && lc_test_str(a2, "reason") == "transport_error", "cancelled stalled act must return unknown/transport_error")
+  assert(!mgr.is_occupied(sock_path), "close_all must release occupied")
+
+  srv_stop.store(1)
+  srv_th.join()
+  lc_ipc_close_handle(server_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: P1-2 hello monotonic deadline against 40ms drip and stop-responsive daemon startup" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-p12-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "drip.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd > 0L, "listen failed")
+
+  let srv_stop = AtomicInt::new(0)
+  let sfd = server_fd
+  let sst = srv_stop
+  let w_srv = w
+  let srv_job = fn() {
+    let cfd = lc_ipc_unix_accept_fd(sfd, 3000)
+    if cfd <= 0L {
+      return
+    }
+    let buf = StringBuilder::new()
+    let _ = lc_test_read_line_timeout(cfd, buf, 1000)
+    let sleep_ch : Channel[Int] = Channel::new(1)
+    // Drip 1 byte every 40ms (would bypass a timeout that only counts empty read timeouts).
+    let mut i = 0
+    while i < 12 && sst.load() == 0 {
+      let _ = lc_ipc_write_bytes(cfd, " ".to_bytes())
+      let _ = sleep_ch.recv_timeout(40L)
+      i = i + 1
+    }
+    let _ = w_srv
+    lc_ipc_close_handle(cfd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn drip server failed")
+      return
+    }
+  }
+
+  let never = AtomicInt::new(0)
+  let t0 = proc::monotonic_ms(w)
+  let ok = lc_macos_hello_probe(w, sock_path, "tok-1", 90L, never, never)
+  let dt = proc::monotonic_ms(w) - t0
+  assert(!ok, "dripping hello must time out and return false")
+  assert(dt < 260L, "hello drip exceeded 90ms deadline: " + dt.to_string() + "ms")
+  srv_stop.store(1)
+  srv_th.join()
+  lc_ipc_close_handle(server_fd)
+
+  // Part B: stop=1 aborts slow daemon startup promptly instead of waiting 10s.
+  let driver_path = fs::join(tmp, WINDOWS_LIVE_CONTROL_DRIVER_NAME)
+  let _ = fs::write_atomic(w, driver_path, "#!/bin/sh\nsleep 10\n".to_bytes())
+  let rc = lc_test_run_exit_code(w, ["/bin/chmod", "+x", driver_path])
+  assert(rc == 0, "chmod failed")
+  let pipe_name = "\\\\.\\pipe\\comma-qcc-stop-" + os::pid(w).to_string()
+  let missing_sock = fs::join(tmp, "never-bound.sock")
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config(pipe_name),
+      is_windows_pipe: true,
+      connect_path: missing_sock,
+      explicit_driver: driver_path,
+      skip_ensure_daemon: false,
+      timeouts: LiveControlTimeouts::{ ..default_live_control_timeouts(), daemon_start_ms: 10000L },
+    },
+  )
+  let stop = AtomicInt::new(0)
+  let open_ch : Channel[String] = Channel::new(1)
+  let w_op = w
+  let h_op = h
+  let stop_op = stop
+  let open_ch_in = open_ch
+  let open_job = fn() {
+    let r = execute_live_control_with_context(
+      w_op,
+      default_connector_config(),
+      h_op,
+      None,
+      stop_op,
+      0L,
+      lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-slow\"}"),
+    )
+    let _ = open_ch_in.send(host_runtime::stringify_ecma_json(r))
+  }
+  let op_th = match thread::start(move open_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn open thread failed")
+      return
+    }
+  }
+  let sleep_ch : Channel[Int] = Channel::new(1)
+  let _ = sleep_ch.recv_timeout(60L)
+  let ts0 = proc::monotonic_ms(w)
+  stop.store(1)
+  h.close_all(w)
+  op_th.join()
+  let dt_stop = proc::monotonic_ms(w) - ts0
+  assert(dt_stop < 800L, "daemon startup did not respond promptly to stop: " + dt_stop.to_string() + "ms")
+  assert(!mgr.is_occupied(ascii_lower(pipe_name)), "aborted startup must release occupied")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: P1-3 refcounted handle shutdown safety and occupied release after transport teardown" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-p13-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "refcnt.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd > 0L, "listen failed")
+
+  // Direct C handle retain/shutdown/release safety: shutdown on retained handle never closes fd early.
+  let c_probe = lc_ipc_connect_path(sock_path, 1000)
+  assert(c_probe > 0L, "connect failed")
+  let a_probe = lc_ipc_unix_accept_fd(server_fd, 1000)
+  assert(a_probe > 0L, "accept failed")
+  lc_ipc_retain_handle(c_probe)
+  lc_ipc_shutdown_handle(c_probe)
+  lc_ipc_release_handle(c_probe)
+  // Second release drops refcnt to 0 and closes fd safely without double-close.
+  lc_ipc_release_handle(c_probe)
+  lc_ipc_close_handle(a_probe)
+
+  // Rapid concurrent close_all vs active frame_req across 5 consecutive open/reopen cycles.
+  let srv_stop = AtomicInt::new(0)
+  let sfd = server_fd
+  let sst = srv_stop
+  let srv_job = fn() {
+    while sst.load() == 0 {
+      let cfd = lc_ipc_unix_accept_fd(sfd, 50)
+      if cfd <= 0L {
+        continue
+      }
+      let buf = StringBuilder::new()
+      let _ = lc_test_read_line_timeout(cfd, buf, 1000)
+      let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+      // Hold next request open so client close_all races directly with reader + in-flight request.
+      let _ = lc_test_read_line_timeout(cfd, buf, 500)
+      let _ = lc_test_read_line_timeout(cfd, buf, 500)
+      lc_ipc_close_handle(cfd)
+    }
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn p13 server failed")
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(mgr, default_live_control_test_config(sock_path))
+  let cfg = default_connector_config()
+  let mut round = 0
+  while round < 5 {
+    let sid = "s-p13-" + round.to_string()
+    let o = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"" + sid + "\"}"))
+    assert(lc_test_bool(o, "ok"), "open failed on round " + round.to_string())
+    let w_f = w
+    let cfg_f = cfg
+    let h_f = h
+    let sid_f = sid
+    let f_job = fn() {
+      let _ = execute_live_control(w_f, cfg_f, h_f, lc_test_parse("{\"op\":\"frame_req\",\"session_id\":\"" + sid_f + "\"}"))
+    }
+    let f_th = match thread::start(move f_job) {
+      Ok(t) => t
+      Err(_) => {
+        assert(false, "spawn frame thread failed")
+        return
+      }
+    }
+    let sleep_ch : Channel[Int] = Channel::new(1)
+    let _ = sleep_ch.recv_timeout(15L)
+    h.close_all(w)
+    assert(!mgr.is_occupied(sock_path), "occupied must already be released when close_all returns")
+    f_th.join()
+    round = round + 1
+  }
+
+  srv_stop.store(1)
+  srv_th.join()
+  lc_ipc_close_handle(server_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: P1-4 dispatch rejects open when stop=1, after shutdown, or on stale connection generation" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-p14-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "live.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd > 0L, "listen failed")
+  let srv_stop = AtomicInt::new(0)
+  let sfd = server_fd
+  let sst = srv_stop
+  let srv_job = fn() {
+    while sst.load() == 0 {
+      let cfd = lc_ipc_unix_accept_fd(sfd, 100)
+      if cfd <= 0L {
+        continue
+      }
+      let buf = StringBuilder::new()
+      let _ = lc_test_read_line_timeout(cfd, buf, 1000)
+      let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+      let _ = lc_test_read_line_timeout(cfd, buf, 500)
+      lc_ipc_close_handle(cfd)
+    }
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn live server failed")
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(mgr, default_live_control_test_config(sock_path))
+  let stop_zero = AtomicInt::new(0)
+  let stop_one = AtomicInt::new(1)
+  let table = ProcessTable::{ ..process_table_new(stop_one), live_control: h }
+  let cfg = ConnectorConfig::{ ..default_connector_config(), root: tmp, conn_scope: "" }
+  let scope_state = init_runtime_scope_state(w, cfg)
+
+  // (a) close_all + dispatch with stop=1 against a live Unix daemon MUST reject and NEVER occupy endpoint.
+  table.live_control.close_all(w)
+  let out_stop = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop_one,
+    "req-stop",
+    "live_control",
+    lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-after-stop\"}"),
+  )
+  let stop_json = host_runtime::encode_message_json(out_stop.reply)
+  assert(stop_json.contains("\"code\":\"lease_lost\""), "open with stop=1 must be rejected: " + stop_json)
+  assert(!mgr.is_occupied(sock_path), "rejected stop=1 open must not occupy endpoint")
+
+  // (b) Stale connection generation (origin_gen=1 after disconnect/gen=2) rejected; gen=2 succeeds.
+  table.live_control.begin_connection(1L)
+  table.live_control.end_connection(w)
+  let out_disc = dispatch_request_with_runtime_gen(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop_zero,
+    1L,
+    "req-stale-1",
+    "live_control",
+    lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-stale-1\"}"),
+  )
+  let disc_json = host_runtime::encode_message_json(out_disc.reply)
+  assert(disc_json.contains("\"code\":\"lease_lost\""), "disconnected gen=1 open must be rejected: " + disc_json)
+  assert(!mgr.is_occupied(sock_path), "disconnected open must not occupy endpoint")
+
+  table.live_control.begin_connection(2L)
+  let out_old_gen = dispatch_request_with_runtime_gen(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop_zero,
+    1L,
+    "req-stale-2",
+    "live_control",
+    lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-stale-2\"}"),
+  )
+  assert(
+    host_runtime::encode_message_json(out_old_gen.reply).contains("\"code\":\"lease_lost\""),
+    "superseded gen=1 open must be rejected",
+  )
+  let out_gen2 = dispatch_request_with_runtime_gen(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop_zero,
+    2L,
+    "req-gen-2",
+    "live_control",
+    lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-gen-2\"}"),
+  )
+  assert(
+    host_runtime::encode_message_json(out_gen2.reply).contains("\"type\":\"ack\""),
+    "live gen=2 open must succeed",
+  )
+  assert(mgr.is_occupied(sock_path), "live gen=2 open should occupy endpoint")
+
+  // (c) Permanent shutdown rejects even stop=0 open afterwards and cleans up occupied.
+  table.shutdown(w)
+  assert(!mgr.is_occupied(sock_path), "shutdown must release occupied")
+  let out_post_shut = dispatch_request_with_runtime_gen(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop_zero,
+    2L,
+    "req-post-shut",
+    "live_control",
+    lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-post-shut\"}"),
+  )
+  assert(
+    host_runtime::encode_message_json(out_post_shut.reply).contains("\"code\":\"lease_lost\""),
+    "open after permanent shutdown must be rejected",
+  )
+  assert(!mgr.is_occupied(sock_path), "post-shutdown open must not occupy endpoint")
+
+  srv_stop.store(1)
+  srv_th.join()
+  lc_ipc_close_handle(server_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: P1-5 inflight table replays ONLY live_control act across connection generations" (_w : World) {
+  let tbl = inflight_table_new(16)
+  tbl.set_active_generation(1L)
+
+  let ops : Array[(String, String, String)] = [
+    ("id-open", "{\"op\":\"open\",\"session_id\":\"s1\"}", "{\"id\":\"id-open\",\"type\":\"response\",\"result\":{\"ok\":true,\"type\":\"ack\"}}"),
+    ("id-frame", "{\"op\":\"frame_req\",\"session_id\":\"s1\"}", "{\"id\":\"id-frame\",\"type\":\"response\",\"result\":{\"ok\":true,\"type\":\"frame\"}}"),
+    ("id-hb", "{\"op\":\"heartbeat\",\"session_id\":\"s1\"}", "{\"id\":\"id-hb\",\"type\":\"response\",\"result\":{\"ok\":true,\"type\":\"ack\"}}"),
+    ("id-cancel", "{\"op\":\"cancel_act\",\"session_id\":\"s1\",\"action_id\":\"a1\"}", "{\"id\":\"id-cancel\",\"type\":\"response\",\"result\":{\"ok\":true,\"type\":\"ack\"}}"),
+    ("id-close", "{\"op\":\"close\",\"session_id\":\"s1\"}", "{\"id\":\"id-close\",\"type\":\"response\",\"result\":{\"ok\":true,\"type\":\"ack\"}}"),
+    ("id-act", "{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"a1\",\"action\":{\"type\":\"click\",\"x\":1,\"y\":2}}", "{\"id\":\"id-act\",\"type\":\"response\",\"result\":{\"ok\":true,\"type\":\"act_receipt\",\"action_id\":\"a1\",\"outcome\":\"posted\"}}"),
+  ]
+
+  // Bind and complete all 6 ops on connection generation 1.
+  for item in ops {
+    let p = lc_test_parse(item.1)
+    let op_key = match tbl.bind(1L, item.0, "live_control", p, 1000L) {
+      BindOutcome::Execute(k) => k
+      _ => {
+        assert(false, "gen1 bind must Execute for " + item.0)
+        ""
+      }
+    }
+    let c = tbl.complete(op_key, 1L, "live_control", item.2, 1010L)
+    assert(c is Some(_), "gen1 complete must deliver for " + item.0)
+  }
+
+  // Also test an in-flight non-act from gen 1 completing after reconnect to gen 2.
+  let p_inflight = lc_test_parse("{\"op\":\"frame_req\",\"session_id\":\"s1\"}")
+  let inflight_key = match tbl.bind(1L, "id-inflight-frame", "live_control", p_inflight, 1020L) {
+    BindOutcome::Execute(k) => k
+    _ => {
+      assert(false, "gen1 inflight frame bind")
+      ""
+    }
+  }
+
+  // Reconnect to generation 2.
+  tbl.set_active_generation(2L)
+  assert(tbl.complete(inflight_key, 1L, "live_control", "{\"stale\":true}", 1030L) is None, "stale gen1 inflight non-act must drop")
+  assert(tbl.bind(2L, "id-inflight-frame", "live_control", p_inflight, 1040L) is BindOutcome::Execute(_), "gen2 same id after stale inflight non-act must Execute")
+
+  // Re-bind all 6 completed ops with identical IDs & params on generation 2:
+  // ONLY `act` may replay; all 5 non-act ops MUST execute fresh!
+  for item in ops {
+    let p = lc_test_parse(item.1)
+    let b2 = tbl.bind(2L, item.0, "live_control", p, 1050L)
+    if item.0 == "id-act" {
+      match b2 {
+        BindOutcome::Reply(cached) => assert(cached == item.2, "act must replay gen1 receipt")
+        _ => assert(false, "act must replay across reconnect")
+      }
+    } else {
+      assert(b2 is BindOutcome::Execute(_), "non-act live_control must NEVER replay across reconnect: " + item.0)
+    }
+  }
+}
+
+test "S6: P1-6 atomic daemon registry prevents TOCTOU detach/delete races" (w : World) {
+  let mgr = live_control_daemon_manager_new()
+  let ep = "\\\\.\\pipe\\comma-qcc-atomic-race"
+  // Rapid concurrent acquire/release across multiple threads on same normalized endpoint.
+  let threads : Array[thread::Thread] = []
+  let mut t = 0
+  while t < 4 {
+    let m_c = mgr
+    let w_c = w
+    let ep_c = ep
+    let job = fn() {
+      let mut i = 0
+      while i < 40 {
+        let l = m_c.acquire_lease(ep_c)
+        let _ = l.auth_token(w_c)
+        assert(l.holder_count() >= 1, "active lease must have >=1 holder")
+        l.release_if_last(w_c, true, ep_c)
+        i = i + 1
+      }
+    }
+    match thread::start(move job) {
+      Ok(th) => threads.push(th)
+      Err(_) => assert(false, "spawn registry thread failed")
+    }
+    t = t + 1
+  }
+  for th in threads {
+    th.join()
+  }
+  assert(mgr.entry_count() == 0, "all released leases must leave 0 registry entries")
+}
+
+test "S6: P1-7 instance config drives both readiness and endpoints, invariant to alias changes" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-p17-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let rt_root = fs::join(tmp, "rt-shared")
+  let helper_dir = fs::join(tmp, "Comma Computer Use.app")
+  let _ = fs::create_dir_all(w, helper_dir)
+  let drv_path = fs::join(tmp, WINDOWS_LIVE_CONTROL_DRIVER_NAME)
+  let _ = fs::write_atomic(w, drv_path, "stub-qcc".to_bytes())
+
+  let mk_cfg = fn(alias_val : String) {
+    let raw = host_runtime::stringify_ecma_json(
+      json::JsonValue::JObj([
+        json::field(
+          "connector",
+          json::JsonValue::JObj([
+            json::field("server", json::JsonValue::JStr("https://salix.example.com")),
+            json::field("connector_token", json::JsonValue::JStr("tok")),
+            json::field("alias", json::JsonValue::JStr(alias_val)),
+            json::field("root", json::JsonValue::JStr(tmp)),
+          ]),
+        ),
+        json::field(
+          "electron",
+          json::JsonValue::JObj([
+            json::field("runtime_namespace", json::JsonValue::JStr("@comma-prod")),
+            json::field("runtime_root", json::JsonValue::JStr(rt_root)),
+            json::field("computer_use_helper_app", json::JsonValue::JStr(helper_dir)),
+            json::field(
+              "env",
+              json::JsonValue::JObj([
+                json::field("COMMA_QCC_USER_SID", json::JsonValue::JStr("S-1-5-21-999")),
+                json::field("COMMA_QCC_DRIVER", json::JsonValue::JStr(drv_path)),
+              ]),
+            ),
+          ]),
+        ),
+      ]),
+    )
+    match apply_config_json(default_connector_config(), raw, fs::join(tmp, alias_val + ".json"), Map::new()) {
+      Ok(c) => c
+      Err(e) => {
+        assert(false, "apply_config_json failed: " + e)
+        default_connector_config()
+      }
+    }
+  }
+
+  let cfg_a = mk_cfg("alias-alpha")
+  let cfg_b = mk_cfg("alias-beta")
+  let empty_host_env : Map[String, String] = Map::new()
+
+  // Same runtime_root/runtime_namespace/user with different alias MUST derive identical endpoints!
+  let win_a = resolve_instance_live_control(cfg_a, empty_host_env, "/opt/station.exe", "windows")
+  let win_b = resolve_instance_live_control(cfg_b, empty_host_env, "/opt/station.exe", "windows")
+  assert(win_a.endpoint_key == win_b.endpoint_key, "Windows pipe must not change with alias: " + win_a.endpoint_key + " vs " + win_b.endpoint_key)
+  assert(win_a.runtime_dir.ends_with("computer-use"), "Windows runtime_dir must include computer-use subdir: " + win_a.runtime_dir)
+
+  let mac_a = resolve_instance_live_control(cfg_a, empty_host_env, "/opt/station", "macos")
+  let mac_b = resolve_instance_live_control(cfg_b, empty_host_env, "/opt/station", "macos")
+  assert(mac_a.endpoint_key == mac_b.endpoint_key, "macOS socket must not change with alias: " + mac_a.endpoint_key + " vs " + mac_b.endpoint_key)
+  assert(mac_a.runtime_dir.ends_with("computer-use"), "macOS runtime_dir must include computer-use subdir: " + mac_a.runtime_dir)
+  assert(mac_a.helper_app == helper_dir, "macOS helper_app must come from electron.computer_use_helper_app")
+
+  // Capability probe uses exact same instance config (even with empty ambient host env).
+  assert(
+    host_live_control_ready_for_config_with_env(cfg_a, empty_host_env, "/opt/station.exe", "windows", fn(_) { false }),
+    "Windows readiness must pick up electron.env.COMMA_QCC_DRIVER",
+  )
+  assert(
+    host_live_control_ready_for_config_with_env(cfg_a, empty_host_env, "/opt/station", "macos", fn(_) { false }),
+    "macOS readiness must pick up electron.computer_use_helper_app",
+  )
+  assert(
+    !host_live_control_ready_for_config_with_env(cfg_a, empty_host_env, "/opt/station", "linux", fn(_) { true }),
+    "Linux must stay false",
+  )
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: P1-8 Windows driver strict allowlist and explicit driver/pipe fail-closed matrix" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-p18-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let fake_exe = fs::join(tmp, "station.exe")
+  let native_win = fs::join(fs::join(tmp, "native"), "windows")
+  let _ = fs::create_dir_all(w, native_win)
+  let bundled_qcc = fs::join(native_win, WINDOWS_LIVE_CONTROL_DRIVER_NAME)
+  let cua_x64 = fs::join(tmp, "CUA-DRIVER-x64.EXE")
+  let evil_exe = fs::join(tmp, "not-qcc.exe")
+  let _ = fs::write_atomic(w, bundled_qcc, "stub-qcc".to_bytes())
+  let _ = fs::write_atomic(w, cua_x64, "stub-cua-x64".to_bytes())
+  let _ = fs::write_atomic(w, evil_exe, "stub-evil".to_bytes())
+
+  // (1) CUA-DRIVER-x64.EXE and non-allowlisted exe MUST be rejected.
+  assert(is_cua_driver_path(cua_x64), "CUA-DRIVER-x64.EXE must match is_cua_driver_path")
+  assert(!is_allowed_windows_driver_path(cua_x64), "CUA-DRIVER-x64.EXE must fail allowlist")
+  assert(!is_allowed_windows_driver_path(evil_exe), "arbitrary exe must fail allowlist")
+  assert(is_allowed_windows_driver_path(bundled_qcc), "canonical comma-qcc-driver.exe must pass allowlist")
+  assert(
+    resolve_windows_live_control_driver(
+      WindowsLiveControlProbeOpts::{
+        ..default_windows_probe_opts(),
+        executable_path: fake_exe,
+        explicit_driver: cua_x64,
+        allow_platform: true,
+        has_live_control: true,
+      },
+    ) is None,
+    "explicit CUA-DRIVER-x64.EXE must return None",
+  )
+
+  // (2) Explicit driver missing or rejected + live explicit pipe MUST still fail closed (false)!
+  assert(
+    !windows_live_control_ready_with_probe(
+      WindowsLiveControlProbeOpts::{
+        ..default_windows_probe_opts(),
+        executable_path: fake_exe,
+        explicit_driver: fs::join(tmp, "missing-comma-qcc-driver.exe"),
+        explicit_pipe: "\\\\.\\pipe\\comma-qcc-live-1",
+        allow_platform: true,
+        has_live_control: true,
+      },
+      fn(_) { true },
+    ),
+    "missing explicit driver must fail closed even when explicit pipe probes live",
+  )
+  assert(
+    !windows_live_control_ready_with_probe(
+      WindowsLiveControlProbeOpts::{
+        ..default_windows_probe_opts(),
+        executable_path: fake_exe,
+        explicit_driver: cua_x64,
+        explicit_pipe: "\\\\.\\pipe\\comma-qcc-live-1",
+        allow_platform: true,
+        has_live_control: true,
+      },
+      fn(_) { true },
+    ),
+    "rejected explicit CUA-DRIVER-x64.EXE must fail closed even when explicit pipe probes live",
+  )
+
+  // (3) Explicit pipe offline + bundled driver present MUST return false!
+  assert(
+    !windows_live_control_ready_with_probe(
+      WindowsLiveControlProbeOpts::{
+        ..default_windows_probe_opts(),
+        executable_path: fake_exe,
+        explicit_pipe: "\\\\.\\pipe\\comma-qcc-offline-1",
+        allow_platform: true,
+        has_live_control: true,
+      },
+      fn(_) { false },
+    ),
+    "offline explicit pipe must return false even when bundled driver exists",
+  )
+
+  // (4) Explicit pipe live (with no invalid explicit driver) -> true; bundled driver without explicit pipe -> true.
+  assert(
+    windows_live_control_ready_with_probe(
+      WindowsLiveControlProbeOpts::{
+        ..default_windows_probe_opts(),
+        executable_path: fake_exe,
+        explicit_pipe: "\\\\.\\pipe\\comma-qcc-live-2",
+        allow_platform: true,
+        has_live_control: true,
+      },
+      fn(_) { true },
+    ),
+    "live explicit pipe must return true",
+  )
+  assert(
+    windows_live_control_ready_with_probe(
+      WindowsLiveControlProbeOpts::{
+        ..default_windows_probe_opts(),
+        executable_path: fake_exe,
+        allow_platform: true,
+        has_live_control: true,
+      },
+      fn(_) { false },
+    ),
+    "bundled driver without explicit pipe must return true",
+  )
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: P1-9 user_takeover rejects act, aborts active session via watchHold, and tracks touch/endAgent" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-p19-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "takeover.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd > 0L, "listen failed")
+
+  let frame_seen_ch : Channel[Int] = Channel::new(1)
+  let srv_stop = AtomicInt::new(0)
+  let sfd = server_fd
+  let sst = srv_stop
+  let fseen = frame_seen_ch
+  let srv_job = fn() {
+    // Conn 1: open -> ack, act -> act_receipt, wait for peer close on takeover
+    let c1 = lc_ipc_unix_accept_fd(sfd, 3000)
+    if c1 <= 0L {
+      return
+    }
+    let b1 = StringBuilder::new()
+    let _ = lc_test_read_line_timeout(c1, b1, 2000)
+    let _ = lc_ipc_write_bytes(c1, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+    let act_l = match lc_test_read_line_timeout(c1, b1, 2000) { Some(s) => s; None => "" }
+    let act_id = lc_test_str(lc_test_parse(act_l), "id")
+    let _ = lc_ipc_write_bytes(
+      c1,
+      ("{\"id\":\"" + act_id + "\",\"ok\":true,\"type\":\"act_receipt\",\"action_id\":\"ut-a1\",\"outcome\":\"posted\"}\n").to_bytes(),
+    )
+    let _ = lc_test_read_line_timeout(c1, b1, 2000)
+    lc_ipc_close_handle(c1)
+
+    // Conn 2: open -> ack, frame_req arrives -> signal test, hold reply until takeover closes socket
+    let c2 = lc_ipc_unix_accept_fd(sfd, 3000)
+    if c2 <= 0L {
+      return
+    }
+    let b2 = StringBuilder::new()
+    let _ = lc_test_read_line_timeout(c2, b2, 2000)
+    let _ = lc_ipc_write_bytes(c2, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+    let _ = lc_test_read_line_timeout(c2, b2, 2000)
+    let _ = fseen.send(1)
+    let _ = lc_test_read_line_timeout(c2, b2, 2000)
+    lc_ipc_close_handle(c2)
+    let _ = sst.load()
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn takeover server failed")
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let dc = desktop_control_handle_new()
+  let h = live_control_handle_for_test(mgr, default_live_control_test_config(sock_path))
+  h.attach_desktop_control(Some(dc))
+  let cfg = default_connector_config()
+
+  // (1) Open & act while user is NOT holding screen -> touchAgent recorded.
+  let o1 = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-ut\"}"))
+  assert(lc_test_bool(o1, "ok"), "open1 failed")
+  let a1 = execute_live_control(
+    w,
+    cfg,
+    h,
+    lc_test_parse("{\"op\":\"act\",\"session_id\":\"s-ut\",\"action_id\":\"ut-a1\",\"action\":{\"type\":\"click\",\"x\":10,\"y\":10}}"),
+  )
+  assert(lc_test_str(a1, "outcome") == "posted", "act1 failed")
+  assert(dc.touched_sessions().length() == 1 && dc.touched_sessions()[0] == "s-ut", "touchAgent must record s-ut")
+
+  // (2) User takes over screen -> watchHold immediately closes session, releases occupied, calls endAgent.
+  dc.set_held(true)
+  assert(!mgr.is_occupied(sock_path), "watchHold must immediately close session and release occupied")
+  assert(dc.ended_sessions().length() == 1 && dc.ended_sessions()[0] == "s-ut", "endAgent must record s-ut")
+
+  // (3) While held: act returns rejected/user_takeover; open/frame_req/heartbeat return error/user_takeover.
+  let a_rej = execute_live_control(
+    w,
+    cfg,
+    h,
+    lc_test_parse("{\"op\":\"act\",\"session_id\":\"s-ut\",\"action_id\":\"ut-a2\",\"action\":{\"type\":\"click\",\"x\":1,\"y\":1}}"),
+  )
+  assert(
+    lc_test_bool(a_rej, "ok") &&
+    lc_test_str(a_rej, "type") == "act_receipt" &&
+    lc_test_str(a_rej, "outcome") == "rejected" &&
+    lc_test_str(a_rej, "reason") == "user_takeover",
+    "held act must return rejected/user_takeover: " + host_runtime::stringify_ecma_json(a_rej),
+  )
+  let o_rej = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-ut-2\"}"))
+  assert(lc_test_str(o_rej, "code") == "user_takeover", "held open must return user_takeover")
+  let f_rej = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"frame_req\",\"session_id\":\"s-ut\"}"))
+  assert(lc_test_str(f_rej, "code") == "user_takeover", "held frame_req must return user_takeover")
+  let hb_rej = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"heartbeat\",\"session_id\":\"s-ut\"}"))
+  assert(lc_test_str(hb_rej, "code") == "user_takeover", "held heartbeat must return user_takeover")
+
+  // (4) Release hold, reopen, trigger takeover mid-flight during frame_req -> returns user_takeover immediately.
+  dc.set_held(false)
+  let o2 = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-ut-2\"}"))
+  assert(lc_test_bool(o2, "ok"), "open2 failed")
+  let fr_ch : Channel[String] = Channel::new(1)
+  let w_fr = w
+  let cfg_fr = cfg
+  let h_fr = h
+  let fr_ch_in = fr_ch
+  let fr_job = fn() {
+    let r = execute_live_control(w_fr, cfg_fr, h_fr, lc_test_parse("{\"op\":\"frame_req\",\"session_id\":\"s-ut-2\"}"))
+    let _ = fr_ch_in.send(host_runtime::stringify_ecma_json(r))
+  }
+  let fr_th = match thread::start(move fr_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn frame_req thread failed")
+      return
+    }
+  }
+  let _ = frame_seen_ch.recv_timeout(2000L)
+  dc.set_held(true)
+  fr_th.join()
+  let fr_rep = lc_test_parse(match fr_ch.recv() { Some(s) => s; None => "{}" })
+  assert(lc_test_str(fr_rep, "code") == "user_takeover", "mid-flight takeover must abort frame_req with user_takeover: " + host_runtime::stringify_ecma_json(fr_rep))
+  assert(!mgr.is_occupied(sock_path), "mid-flight takeover must release occupied")
+
+  srv_stop.store(1)
+  srv_th.join()
+  h.close_all(w)
+  lc_ipc_close_handle(server_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+// ---------------------------------------------------------------------------
+// R2 positive regression suite (converted from Astra R2 probes + R1 replay5
+// + Station entry-layer shared DesktopControlHandle integration).
+
+test "S6: R2-1 old open completion with reused id never hijacks new act receipt" {
+  let tbl = inflight_table_new(8)
+  let o = lc_test_parse("{\"op\":\"open\",\"session_id\":\"s\"}")
+  let a = lc_test_parse("{\"op\":\"act\",\"session_id\":\"s\",\"action_id\":\"a\",\"action\":{\"type\":\"click\"}}")
+  tbl.set_active_generation(1L)
+  let k_open = match tbl.bind(1L, "x", "live_control", o, 1L) {
+    BindOutcome::Execute(k) => k
+    _ => panic("bind open must Execute")
+  }
+  tbl.set_active_generation(2L)
+  let k_act = match tbl.bind(2L, "x", "live_control", a, 2L) {
+    BindOutcome::Execute(k) => k
+    _ => panic("bind act must Execute")
+  }
+  assert(k_open != k_act, "non-recoverable open and recoverable act must use distinct op keys")
+  assert(tbl.complete(k_open, 1L, "live_control", "old-open-ack", 3L) is None, "stale gen1 open must drop cleanly")
+  match tbl.complete(k_act, 2L, "live_control", "act-receipt", 4L) {
+    Some(r) => assert(r.deliver_gen == 2L && r.reply_json == "act-receipt", "gen2 act receipt must deliver intact")
+    None => panic("gen2 act receipt must not be dropped")
+  }
+  match tbl.bind(2L, "x", "live_control", a, 5L) {
+    BindOutcome::Reply(r) => assert(r == "act-receipt", "replayed act must return real act-receipt")
+    _ => panic("expected cached act replay")
+  }
+}
+
+test "S6: R2-2 completed act does not suppress new open completion on reconnect" {
+  let tbl = inflight_table_new(8)
+  let o = lc_test_parse("{\"op\":\"open\",\"session_id\":\"s\"}")
+  let a = lc_test_parse("{\"op\":\"act\",\"session_id\":\"s\",\"action_id\":\"a\",\"action\":{\"type\":\"click\"}}")
+  tbl.set_active_generation(1L)
+  let k_act = match tbl.bind(1L, "x", "live_control", a, 1L) {
+    BindOutcome::Execute(k) => k
+    _ => panic("bind act must Execute")
+  }
+  assert(tbl.complete(k_act, 1L, "live_control", "receipt", 2L) is Some(_), "gen1 act receipt must deliver")
+  tbl.set_active_generation(2L)
+  let k_open = match tbl.bind(2L, "x", "live_control", o, 3L) {
+    BindOutcome::Execute(k) => k
+    _ => panic("gen2 open must Execute")
+  }
+  match tbl.complete(k_open, 2L, "live_control", "open-ack", 4L) {
+    Some(r) => assert(r.deliver_gen == 2L && r.reply_json == "open-ack", "gen2 open completion must deliver")
+    None => panic("gen2 open completion must not be suppressed")
+  }
+  match tbl.bind(2L, "x", "live_control", o, 5L) {
+    BindOutcome::Reply(r) => assert(r == "open-ack", "gen2 open retry must return open-ack, not stay stranded Rebound")
+    _ => panic("expected Reply(open-ack)")
+  }
+}
+
+test "S6: R2-3 full 6-op x (live vs stale generation) matrix rejects all stale ops and executes all live ops" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-r23-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let path = fs::join(tmp, "g.sock")
+  let server = lc_ipc_unix_listen_path(path)
+  assert(server > 0L, "listen failed")
+  let srv = server
+  let leaked_stale = AtomicInt::new(0)
+  let leaked_in = leaked_stale
+  let serve = fn() {
+    let c = lc_ipc_unix_accept_fd(srv, 3000)
+    assert(c > 0L, "accept failed")
+    let buf = StringBuilder::new()
+    let _ = lc_test_read_line(c, buf)
+    let _ = lc_ipc_write_bytes(c, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+    // Serve all 5 post-open live gen2 ops (`frame_req`, `act`, `heartbeat`, `cancel_act`, `stop`).
+    let mut handled = 0
+    while handled < 5 {
+      let got = match lc_test_read_line_timeout(c, buf, 2000) {
+        Some(x) => x
+        None => break
+      }
+      if got.contains("old-act") || got.contains("old-cancel") {
+        leaked_in.store(1)
+      }
+      let msg = lc_test_parse(got)
+      let rid = lc_test_str(msg, "id")
+      let op = lc_test_str(msg, "op")
+      let reply_obj = if op == "frame_req" {
+        json::JsonValue::JObj([
+          json::field("id", json::JsonValue::JStr(rid)),
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("type", json::JsonValue::JStr("frame")),
+          json::field("frame_seq", json::JsonValue::JInt(1L)),
+        ])
+      } else if op == "act" {
+        json::JsonValue::JObj([
+          json::field("id", json::JsonValue::JStr(rid)),
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("type", json::JsonValue::JStr("act_receipt")),
+          json::field("action_id", json::JsonValue::JStr(lc_test_str(msg, "action_id"))),
+          json::field("outcome", json::JsonValue::JStr("posted")),
+        ])
+      } else {
+        json::JsonValue::JObj([
+          json::field("id", json::JsonValue::JStr(rid)),
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("type", json::JsonValue::JStr("ack")),
+        ])
+      }
+      let _ = lc_ipc_write_bytes(c, (host_runtime::stringify_ecma_json(reply_obj) + "\n").to_bytes())
+      handled = handled + 1
+      if op == "stop" {
+        break
+      }
+    }
+    lc_ipc_close_handle(c)
+  }
+  let st = match thread::start(move serve) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "start server failed")
+      return
+    }
+  }
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(mgr, default_live_control_test_config(path))
+  let cfg = default_connector_config()
+  let stop = AtomicInt::new(0)
+  let table = ProcessTable::{ ..process_table_new(stop), live_control: h }
+  let ss = init_runtime_scope_state(w, cfg)
+  let o = lc_test_parse("{\"op\":\"open\",\"session_id\":\"same\"}")
+  let stale_a = lc_test_parse("{\"op\":\"act\",\"session_id\":\"same\",\"action_id\":\"old-act\",\"action\":{\"type\":\"click\",\"x\":2,\"y\":3}}")
+  let live_a = lc_test_parse("{\"op\":\"act\",\"session_id\":\"same\",\"action_id\":\"new-act\",\"action\":{\"type\":\"click\",\"x\":2,\"y\":3}}")
+  let hb = lc_test_parse("{\"op\":\"heartbeat\",\"session_id\":\"same\"}")
+  let fr = lc_test_parse("{\"op\":\"frame_req\",\"session_id\":\"same\"}")
+  let stale_ca = lc_test_parse("{\"op\":\"cancel_act\",\"session_id\":\"same\",\"action_id\":\"old-cancel\"}")
+  let live_ca = lc_test_parse("{\"op\":\"cancel_act\",\"session_id\":\"same\",\"action_id\":\"new-cancel\"}")
+  let cl = lc_test_parse("{\"op\":\"close\",\"session_id\":\"same\"}")
+
+  h.begin_connection(1L)
+  h.end_connection(w)
+  h.begin_connection(2L)
+
+  // Live gen2 `open` (and idempotent repeat `open`) succeed.
+  let live_open = dispatch_request_with_runtime_gen(w, cfg, ss, table, stop, 2L, "new-open", "live_control", o)
+  assert(host_runtime::encode_message_json(live_open.reply).contains("\"ack\""), "gen2 open must succeed")
+  let live_open_dup = dispatch_request_with_runtime_gen(w, cfg, ss, table, stop, 2L, "new-open-dup", "live_control", o)
+  assert(host_runtime::encode_message_json(live_open_dup.reply).contains("\"ack\""), "gen2 idempotent open must succeed")
+
+  // ALL 6 stale gen1 ops MUST be rejected with lease_lost and never touch the gen2 session.
+  for item in [("open", o), ("frame_req", fr), ("act", stale_a), ("heartbeat", hb), ("cancel_act", stale_ca), ("close", cl)] {
+    let r = dispatch_request_with_runtime_gen(w, cfg, ss, table, stop, 1L, "stale-" + item.0, "live_control", item.1)
+    let j = host_runtime::encode_message_json(r.reply)
+    assert(j.contains("\"lease_lost\""), "stale gen1 " + item.0 + " must return lease_lost, got: " + j)
+  }
+
+  // ALL remaining 5 live gen2 ops (`frame_req`, `act`, `heartbeat`, `cancel_act`, `close`) MUST succeed cleanly.
+  let live_fr = dispatch_request_with_runtime_gen(w, cfg, ss, table, stop, 2L, "new-fr", "live_control", fr)
+  assert(host_runtime::encode_message_json(live_fr.reply).contains("\"frame\""), "gen2 frame_req must succeed")
+  let live_act = dispatch_request_with_runtime_gen(w, cfg, ss, table, stop, 2L, "new-act", "live_control", live_a)
+  assert(host_runtime::encode_message_json(live_act.reply).contains("\"posted\""), "gen2 act must succeed")
+  let live_hb = dispatch_request_with_runtime_gen(w, cfg, ss, table, stop, 2L, "new-hb", "live_control", hb)
+  assert(host_runtime::encode_message_json(live_hb.reply).contains("\"ack\""), "gen2 heartbeat must succeed")
+  let live_ca_r = dispatch_request_with_runtime_gen(w, cfg, ss, table, stop, 2L, "new-ca", "live_control", live_ca)
+  assert(host_runtime::encode_message_json(live_ca_r.reply).contains("\"ack\""), "gen2 cancel_act must succeed")
+  let live_cl = dispatch_request_with_runtime_gen(w, cfg, ss, table, stop, 2L, "new-cl", "live_control", cl)
+  assert(host_runtime::encode_message_json(live_cl.reply).contains("\"ack\""), "gen2 close must succeed")
+  // Even after gen2 confirmed close, stale gen1 close MUST still return lease_lost (not idempotent ack!).
+  let stale_cl_after = dispatch_request_with_runtime_gen(w, cfg, ss, table, stop, 1L, "stale-cl-after", "live_control", cl)
+  assert(host_runtime::encode_message_json(stale_cl_after.reply).contains("\"lease_lost\""), "stale gen1 close after confirmed close must return lease_lost")
+  assert(leaked_stale.load() == 0, "no stale gen1 op may reach replacement connection")
+
+  h.shutdown(w)
+  st.join()
+  lc_ipc_close_handle(server)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: R2-4 reader error shuts down and drains writer before releasing occupied" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-r24-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let path = fs::join(tmp, "d.sock")
+  let server = lc_ipc_unix_listen_path(path)
+  assert(server > 0L, "listen failed")
+  let started : Channel[Int] = Channel::new(1)
+  let resume : Channel[Int] = Channel::new(1)
+  let server_in = server
+  let signal = started
+  let go = resume
+  let got_full_old = AtomicInt::new(0)
+  let full_in = got_full_old
+  let serve = fn() {
+    let conn = lc_ipc_unix_accept_fd(server_in, 3000)
+    assert(conn > 0L, "accept open")
+    let _ = lc_test_read_line(conn, StringBuilder::new())
+    let _ = lc_ipc_write_bytes(conn, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+    let buf = StringBuilder::new()
+    match lc_ipc_read_some(conn, 1, 3000) {
+      IpcReadResult::Data(b) => buf.write_bytes(b)
+      _ => ()
+    }
+    // Trigger reader protocol error while writer is mid-write.
+    let _ = lc_ipc_write_bytes(conn, "bad-reply\n".to_bytes())
+    let _ = signal.send(1)
+    let _ = go.recv_timeout(2200L)
+    match lc_test_read_line_timeout(conn, buf, 500) {
+      Some(line) => {
+        if line.length() > 524288 && line.contains("\"action_id\":\"old\"") {
+          full_in.store(1)
+        }
+      }
+      None => ()
+    }
+    lc_ipc_close_handle(conn)
+  }
+  let st = match thread::start(move serve) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "server start failed")
+      return
+    }
+  }
+  let mgr = live_control_daemon_manager_new()
+  let timeouts = LiveControlTimeouts::{ ..default_live_control_timeouts(), act_ms: 5000L }
+  let h = live_control_handle_for_test(mgr, LiveControlTestConfig::{ ..default_live_control_test_config(path), timeouts: timeouts })
+  h.set_test_sndbuf_bytes(4096)
+  let cfg = default_connector_config()
+  let live = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s1\"}"))
+  assert(lc_test_bool(live, "ok"), "live open failed")
+
+  let w2 = w
+  let h2 = h
+  let done = AtomicInt::new(0)
+  let donecopy = done
+  let action = fn() {
+    let sb = StringBuilder::new()
+    let mut i = 0
+    while i < 16384 {
+      sb.write_string("12345678901234567890123456789012")
+      i = i + 1
+    }
+    let body = lc_test_parse("{\"op\":\"act\",\"session_id\":\"s1\",\"action_id\":\"old\",\"action\":{\"type\":\"text\",\"text\":\"" + sb.to_string() + "\"}}")
+    let r = execute_live_control(w2, default_connector_config(), h2, body)
+    assert(lc_test_str(r, "outcome") == "unknown" && lc_test_str(r, "reason") == "transport_error", "aborted act must return unknown/transport_error")
+    donecopy.store(1)
+  }
+  let at = match thread::start(move action) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "act spawn failed")
+      return
+    }
+  }
+  assert(started.recv_timeout(5000L) is Ok(Some(_)), "first byte not received")
+
+  // Wait until reader finishes tearing down transport & releasing occupied.
+  let wait_ch : Channel[Int] = Channel::new(1)
+  let t0 = proc::monotonic_ms(w)
+  let mut occupied_reacquired = false
+  while proc::monotonic_ms(w) - t0 < 2000L {
+    if mgr.try_occupy(path) {
+      occupied_reacquired = true
+      break
+    }
+    let _ = wait_ch.recv_timeout(10L)
+  }
+  assert(occupied_reacquired, "occupied must be released promptly after reader error")
+  // Release `resume` so server finishes checking for any leaked bytes; writer MUST already be aborted.
+  let _ = resume.send(1)
+  at.join()
+  st.join()
+  assert(done.load() == 1, "writer must finish aborting")
+  assert(got_full_old.load() == 0, "old writer must NOT complete act after reader failure & occupied release")
+  mgr.release_occupied(path)
+  h.close_all(w)
+  lc_ipc_close_handle(server)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: R2-5 macOS hello on full accept queue cancels end_connection under 150ms" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-r25-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let path = fs::join(tmp, "q.sock")
+  let server = lc_ipc_unix_listen_path(path)
+  assert(server > 0L, "listen failed")
+  let refs : Array[Int64] = []
+  while refs.length() < 64 {
+    let c = lc_ipc_connect_path(path, 15)
+    if c <= 0L {
+      break
+    }
+    refs.push(c)
+  }
+  assert(refs.length() < 64 && refs.length() > 0, "accept queue must saturate")
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config(path),
+      skip_ensure_daemon: false,
+      static_auth_token: "fixture",
+    },
+  )
+  h.begin_connection(1L)
+  let h2 = h
+  let w2 = w
+  let run = fn() {
+    let _ = execute_live_control_with_context(
+      w2,
+      default_connector_config(),
+      h2,
+      None,
+      AtomicInt::new(0),
+      1L,
+      lc_test_parse("{\"op\":\"open\",\"session_id\":\"s\"}"),
+    )
+  }
+  let t = match thread::start(move run) {
+    Ok(v) => v
+    Err(_) => {
+      assert(false, "open thread failed")
+      return
+    }
+  }
+  let pause : Channel[Int] = Channel::new(1)
+  let _ = pause.recv_timeout(120L)
+  let start = proc::monotonic_ms(w)
+  h.end_connection(w)
+  let dt = proc::monotonic_ms(w) - start
+  t.join()
+  for r in refs {
+    lc_ipc_release_handle(r)
+  }
+  lc_ipc_close_handle(server)
+  let _ = fs::remove_all(w, tmp)
+  assert(dt < 150L, "end_connection must cancel queued connect under 150ms, took " + dt.to_string() + "ms")
+}
+
+test "S6: R2-6 partial cancel_act write timeout closes transport and never merges next heartbeat" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-r26-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let path = fs::join(tmp, "p.sock")
+  let server = lc_ipc_unix_listen_path(path)
+  assert(server > 0L, "listen failed")
+  let srv = server
+  let proceed : Channel[Int] = Channel::new(1)
+  let p = proceed
+  let merged_invalid = AtomicInt::new(0)
+  let merged_in = merged_invalid
+  let serve = fn() {
+    let c = lc_ipc_unix_accept_fd(srv, 3000)
+    assert(c > 0L, "accept failed")
+    let buf = StringBuilder::new()
+    let _ = lc_test_read_line(c, buf)
+    let _ = lc_ipc_write_bytes(c, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+    let _ = p.recv_timeout(1500L)
+    match lc_test_read_line_timeout(c, buf, 400) {
+      Some(line) => {
+        if line.contains("\"op\":\"cancel_act\"") && line.contains("\"op\":\"heartbeat\"") {
+          merged_in.store(1)
+        }
+      }
+      None => ()
+    }
+    lc_ipc_close_handle(c)
+  }
+  let st = match thread::start(move serve) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "server start failed")
+      return
+    }
+  }
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config(path),
+      timeouts: LiveControlTimeouts::{ ..default_live_control_timeouts(), cancel_ms: 70L, frame_ms: 1900L },
+    },
+  )
+  h.set_test_sndbuf_bytes(4096)
+  let cfg = default_connector_config()
+  let live = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s\"}"))
+  assert(lc_test_bool(live, "ok"), "open failed")
+
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 8192 {
+    sb.write_string("12345678901234567890123456789012")
+    i = i + 1
+  }
+  let req = lc_test_parse("{\"op\":\"cancel_act\",\"session_id\":\"s\",\"action_id\":\"" + sb.to_string() + "\"}")
+  let reply = execute_live_control(w, cfg, h, req)
+  assert(lc_test_str(reply, "code") == "transport_error", "partial cancel write must fail with transport_error")
+  assert(!mgr.is_occupied(path), "partial cancel write timeout MUST close session and release occupied")
+  let _ = proceed.send(1)
+  let hb = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"heartbeat\",\"session_id\":\"s\"}"))
+  assert(lc_test_str(hb, "code") == "lease_lost", "heartbeat after closed partial-write session must return lease_lost")
+  st.join()
+  assert(merged_invalid.load() == 0, "server must never see cancel_act + heartbeat merged on one line")
+  h.shutdown(w)
+  lc_ipc_close_handle(server)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: R2-7 non-final holder release returns promptly without waiting on sibling hello I/O" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-r27-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let path = fs::join(tmp, "h.sock")
+  let server = lc_ipc_unix_listen_path(path)
+  assert(server > 0L, "listen failed")
+  let srv = server
+  let wait : Channel[Int] = Channel::new(1)
+  let started = wait
+  let accept_hello = fn() {
+    let c = lc_ipc_unix_accept_fd(srv, 2500)
+    assert(c > 0L, "accept failed")
+    let _ = lc_test_read_line(c, StringBuilder::new())
+    let _ = started.send(1)
+    let pause : Channel[Int] = Channel::new(1)
+    let _ = pause.recv_timeout(1150L)
+    let _ = lc_ipc_write_bytes(c, "{\"ok\":true,\"message\":\"comma-computer-use-daemon\"}\n".to_bytes())
+    lc_ipc_close_handle(c)
+  }
+  let st = match thread::start(move accept_hello) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "accept thread failed")
+      return
+    }
+  }
+  let mgr = live_control_daemon_manager_new()
+  let a = mgr.acquire_lease(path)
+  let b = mgr.acquire_lease(path)
+  let wc = w
+  let b2 = b
+  let launch = fn() {
+    let tr = resolve_test_transport(
+      LiveControlTestConfig::{
+        ..default_live_control_test_config(path),
+        skip_ensure_daemon: false,
+        static_auth_token: "fixture",
+      },
+    )
+    let r = ensure_transport_daemon(wc, tr, b2, AtomicInt::new(0), AtomicInt::new(0))
+    assert(r is Ok(_), "hello failed")
+  }
+  let t = match thread::start(move launch) {
+    Ok(v) => v
+    Err(_) => {
+      assert(false, "start thread failed")
+      return
+    }
+  }
+  assert(wait.recv_timeout(2500L) is Ok(Some(_)), "hello did not start")
+  assert(a.holder_count() == 2, "two holders expected")
+  let start = proc::monotonic_ms(w)
+  a.release_if_last(w, false, path)
+  let dt = proc::monotonic_ms(w) - start
+  assert(dt < 200L, "non-final holder A release must not wait on B hello, took " + dt.to_string() + "ms")
+  t.join()
+  st.join()
+  assert(b.holder_count() == 1 && mgr.entry_count() == 1, "should keep B alive")
+  b.release_if_last(w, false, path)
+  assert(mgr.entry_count() == 0, "final holder B release must clean registry entry")
+  lc_ipc_close_handle(server)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: R2-replay5 all 5 connection-only ops execute fresh, explicit driver/pipe matrix, and alias-invariant endpoints" (w : World) {
+  // 1. All 5 connection-only ops execute fresh across generations.
+  for op in ["open", "frame_req", "heartbeat", "cancel_act", "close"] {
+    let tbl = inflight_table_new(2)
+    let params = json::JsonValue::JObj([
+      json::field("op", json::JsonValue::JStr(op)),
+      json::field("session_id", json::JsonValue::JStr("s")),
+    ])
+    tbl.set_active_generation(1L)
+    let k1 = match tbl.bind(1L, "x", "live_control", params, 1000L) {
+      BindOutcome::Execute(k) => k
+      _ => panic("initial execute failed for " + op)
+    }
+    let _ = tbl.complete(k1, 1L, "live_control", "old-" + op, 1002L)
+    tbl.set_active_generation(2L)
+    assert(tbl.bind(2L, "x", "live_control", params, 1100L) is BindOutcome::Execute(_), "replayed " + op)
+  }
+
+  // 2. Explicit driver/pipe fail-closed matrix using cross-platform fs::temp_dir(w).
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "r2-drv-") {
+    Ok(t) => t
+    Err(_) => panic("create tmp")
+  }
+  let bad = fs::join(tmp, "CUA-DRIVER-x64.EXE")
+  let good = fs::join(tmp, "comma-qcc-driver.exe")
+  let _ = fs::write_atomic(w, bad, "fixture".to_bytes())
+  let _ = fs::write_atomic(w, good, "fixture".to_bytes())
+  let base = WindowsLiveControlProbeOpts::{
+    ..default_windows_probe_opts(),
+    allow_platform: true,
+    has_live_control: true,
+    explicit_pipe: "\\\\.\\pipe\\probe",
+  }
+  assert(resolve_windows_live_control_driver(WindowsLiveControlProbeOpts::{ ..base, explicit_driver: bad }) is None, "CUA-DRIVER-x64.EXE accepted")
+  assert(!windows_live_control_ready_with_probe(WindowsLiveControlProbeOpts::{ ..base, explicit_driver: fs::join(tmp, "missing.exe") }, fn(_) { true }), "missing driver must be false")
+  assert(!windows_live_control_ready_with_probe(WindowsLiveControlProbeOpts::{ ..base, explicit_driver: fs::join(tmp, "cua-driver.exe") }, fn(_) { true }), "cua-driver.exe must be false")
+  assert(!windows_live_control_ready_with_probe(WindowsLiveControlProbeOpts::{ ..base, explicit_driver: good }, fn(_) { false }), "dead explicit pipe must be false")
+  let _ = fs::remove_all(w, tmp)
+
+  // 3. Identical runtime and differing aliases map to one endpoint.
+  let env : Map[String, String] = Map::new()
+  env.set("COMMA_QCC_USER_SID", "same")
+  for platform in ["macos", "windows"] {
+    let a = ConnectorConfig::{ ..default_connector_config(), alias: "work-a", device_state_root: "/device", runtime_root: "/device", runtime_namespace: "station" }
+    let b = ConnectorConfig::{ ..a, alias: "work-b" }
+    let x = resolve_instance_live_control(a, env, "", platform)
+    let y = resolve_instance_live_control(b, env, "", platform)
+    let z = resolve_instance_live_control(ConnectorConfig::{ ..b, runtime_root: "/other" }, env, "", platform)
+    assert(x.endpoint_key == y.endpoint_key && y.endpoint_key != z.endpoint_key && x.endpoint_key != "", "unexpected endpoint")
+    if platform == "macos" {
+      assert(x.runtime_dir == "/device/computer-use", "mac runtime dir")
+    }
+  }
+}
+
+test "S6: P1-9 Station entry layer shares DesktopControlHandle across ProcessTables and supervisor instances" (w : World) {
+  // 1. Default process_table_new wires non-None process-wide shared DesktopControlHandle.
+  let t_a = process_table_new(AtomicInt::new(0))
+  let t_b = process_table_new(AtomicInt::new(0))
+  assert(t_a.live_control.desktop_control_handle() is Some(_), "process_table_new must wire default DesktopControlHandle")
+  assert(t_b.live_control.desktop_control_handle() is Some(_), "second process_table_new must wire default DesktopControlHandle")
+
+  // 2. Explicit shared DesktopControlHandle injected into InstanceSupervisor & multiple ProcessTables
+  //    intercepts live_control across all instances when set_held(true) is triggered.
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-sup-dc-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let shared_dc = desktop_control_handle_new()
+  let sup = match start_instance_supervisor_with_desktop_control(w, tmp, 50L, shared_dc) {
+    Ok(s) => s
+    Err(e) => {
+      let _ = fs::remove_all(w, tmp)
+      assert(false, "start_instance_supervisor_with_desktop_control failed: " + e)
+      return
+    }
+  }
+  let sup_dc = sup.desktop_control()
+  let mgr = live_control_daemon_manager_new()
+  let cfg = default_connector_config()
+  let stop1 = AtomicInt::new(0)
+  let stop2 = AtomicInt::new(0)
+  let sock_a = fs::join(tmp, "a.sock")
+  let sock_b = fs::join(tmp, "b.sock")
+  let h1 = live_control_handle_for_test(mgr, default_live_control_test_config(sock_a))
+  let h2 = live_control_handle_for_test(mgr, default_live_control_test_config(sock_b))
+  h1.attach_desktop_control(Some(sup_dc))
+  h2.attach_desktop_control(Some(sup_dc))
+  let tbl1 = ProcessTable::{ ..process_table_new_with_desktop_control(stop1, sup_dc), live_control: h1 }
+  let tbl2 = ProcessTable::{ ..process_table_new_with_desktop_control(stop2, sup_dc), live_control: h2 }
+  let ss = init_runtime_scope_state(w, cfg)
+
+  // Trigger user takeover on the supervisor's shared controller -> BOTH instances immediately reject.
+  shared_dc.set_held(true)
+  assert(sup_dc.is_held(), "supervisor desktop_control must reflect shared hold state")
+  let r_open1 = dispatch_request_with_runtime(w, cfg, ss, tbl1, stop1, "dc-1", "live_control", lc_test_parse("{\"op\":\"open\",\"session_id\":\"s1\"}"))
+  let r_act2 = dispatch_request_with_runtime(
+    w,
+    cfg,
+    ss,
+    tbl2,
+    stop2,
+    "dc-2",
+    "live_control",
+    lc_test_parse("{\"op\":\"act\",\"session_id\":\"s2\",\"action_id\":\"a1\",\"action\":{\"type\":\"click\",\"x\":1,\"y\":1}}"),
+  )
+  let j1 = host_runtime::encode_message_json(r_open1.reply)
+  let j2 = host_runtime::encode_message_json(r_act2.reply)
+  assert(j1.contains("\"user_takeover\""), "instance 1 open must be rejected with user_takeover: " + j1)
+  assert(j2.contains("\"rejected\"") && j2.contains("\"user_takeover\""), "instance 2 act must return rejected/user_takeover: " + j2)
+
+  shared_dc.set_held(false)
+  sup.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: R3-overlap queued heartbeat never concatenates onto timed-out partial cancel_act" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-r3q-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let path = fs::join(tmp, "s.sock")
+  let server = lc_ipc_unix_listen_path(path)
+  assert(server > 0L, "listen failed")
+  let srv = server
+  let started : Channel[Int] = Channel::new(1)
+  let proceed : Channel[Int] = Channel::new(1)
+  let report : Channel[(Int, Int)] = Channel::new(1)
+  let signal = started
+  let resume = proceed
+  let rep = report
+  let serve = fn() {
+    let c = lc_ipc_unix_accept_fd(srv, 3000)
+    assert(c > 0L, "accept failed")
+    let buf = StringBuilder::new()
+    let _ = lc_test_read_line(c, buf)
+    let _ = lc_ipc_write_bytes(c, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+    match lc_ipc_read_some(c, 1, 2000) {
+      IpcReadResult::Data(b) => buf.write_bytes(b)
+      _ => panic("missing cancel_act prefix byte")
+    }
+    let _ = signal.send(1)
+    let _ = resume.recv_timeout(500L)
+    // Drain all remaining bytes until EOF or timeout to verify no queued heartbeat was appended.
+    let mut polls = 0
+    while polls < 20 {
+      match lc_ipc_read_some(c, 16384, 30) {
+        IpcReadResult::Data(b) => buf.write_bytes(b)
+        IpcReadResult::Timeout => polls = polls + 1
+        IpcReadResult::Eof => break
+        IpcReadResult::Error => break
+      }
+    }
+    let received = buf.to_string()
+    let saw_cancel = if received.contains("\"op\":\"cancel_act\"") { 1 } else { 0 }
+    let saw_hb = if received.contains("\"op\":\"heartbeat\"") { 1 } else { 0 }
+    let _ = rep.send((saw_cancel, saw_hb))
+    lc_ipc_close_handle(c)
+  }
+  let st = match thread::start(move serve) {
+    Ok(t) => t
+    Err(_) => panic("server thread start failed")
+  }
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(
+    mgr,
+    LiveControlTestConfig::{
+      ..default_live_control_test_config(path),
+      timeouts: LiveControlTimeouts::{ ..default_live_control_timeouts(), cancel_ms: 220L, frame_ms: 1900L },
+    },
+  )
+  h.set_test_sndbuf_bytes(4096)
+  let live = execute_live_control(w, default_connector_config(), h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s\"}"))
+  assert(lc_test_bool(live, "ok"), "open must succeed")
+  let active = match h.state.with_lock(fn(sta) { sta.active }) {
+    Some(s) => s
+    None => panic("no active session")
+  }
+  let t0 = proc::monotonic_ms(w)
+  let wa = w
+  let ha = h
+  let cancel = fn() {
+    let sb = StringBuilder::new()
+    let mut i = 0
+    while i < 8192 {
+      sb.write_string("12345678901234567890123456789012")
+      i = i + 1
+    }
+    let req = lc_test_parse("{\"op\":\"cancel_act\",\"session_id\":\"s\",\"action_id\":\"" + sb.to_string() + "\"}")
+    let r = execute_live_control(wa, default_connector_config(), ha, req)
+    assert(!lc_test_bool(r, "ok"), "cancel_act must fail on write timeout")
+    assert(lc_test_str(r, "message").contains("timed out"), "expected cancel_act write timeout")
+  }
+  let ct = match thread::start(move cancel) {
+    Ok(t) => t
+    Err(_) => panic("cancel thread start failed")
+  }
+  assert(started.recv_timeout(3000L) is Ok(Some(_)), "expected partial cancel_act bytes on wire")
+  let wb = w
+  let hb = h
+  let hb_ok = AtomicInt::new(1)
+  let hb_ok_c = hb_ok
+  let beat = fn() {
+    let r = execute_live_control(wb, default_connector_config(), hb, lc_test_parse("{\"op\":\"heartbeat\",\"session_id\":\"s\"}"))
+    if !lc_test_bool(r, "ok") {
+      hb_ok_c.store(0)
+    }
+  }
+  let bt = match thread::start(move beat) {
+    Ok(t) => t
+    Err(_) => panic("heartbeat thread start failed")
+  }
+  let pause : Channel[Int] = Channel::new(1)
+  while active.pending.with_lock(fn(m) { m.length() }) != 2 && proc::monotonic_ms(w) - t0 < 180L {
+    let _ = pause.recv_timeout(1L)
+  }
+  // Hold `active.pending` across cancel_act's 220ms write timeout so `cancel_act` is delayed
+  // before `close_session_now`; stream poisoning inside `session_write_line_deadline` must still
+  // block the queued `heartbeat` before `write_sem` is released.
+  let (saw_cancel, saw_hb) = active.pending.with_lock(fn(m) {
+    assert(m.length() == 2, "both cancel_act and heartbeat must be registered before timeout")
+    let post_wait = 280L - (proc::monotonic_ms(w) - t0)
+    if post_wait > 0L {
+      let _ = pause.recv_timeout(post_wait)
+    }
+    let _ = proceed.send(1)
+    match report.recv_timeout(2000L) {
+      Ok(Some(res)) => res
+      _ => (0, 1)
+    }
+  })
+  ct.join()
+  bt.join()
+  st.join()
+  h.shutdown(w)
+  lc_ipc_close_handle(server)
+  let _ = fs::remove_all(w, tmp)
+  assert(saw_cancel == 1, "partial cancel_act prefix must have been transmitted before timeout")
+  assert(saw_hb == 0, "queued heartbeat must never be written onto a poisoned partial-write stream")
+  assert(hb_ok.load() == 0, "queued heartbeat must fail with transport error once stream is poisoned")
+}
+
+test "S6: repeated disconnect during in-flight act releases occupied before waking waiters and allows immediate reopen" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-disc-loop-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "s.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd >= 0L, "listen failed")
+
+  let rounds = 40
+  let srv_fd_copy = server_fd
+  let srv_job = fn() {
+    let mut r = 0
+    while r < rounds {
+      let cfd = lc_ipc_unix_accept_fd(srv_fd_copy, 5000)
+      if cfd < 0L {
+        return
+      }
+      let rbuf = StringBuilder::new()
+      let _ = lc_test_read_line(cfd, rbuf)
+      let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+      let _ = lc_test_read_line(cfd, rbuf)
+      // Abrupt disconnect mid-act!
+      lc_ipc_close_handle(cfd)
+      r = r + 1
+    }
+    // One final clean open + close session after the last abrupt disconnect.
+    let cfd = lc_ipc_unix_accept_fd(srv_fd_copy, 5000)
+    if cfd < 0L {
+      return
+    }
+    let rbuf = StringBuilder::new()
+    let _ = lc_test_read_line(cfd, rbuf)
+    let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+    match lc_test_read_line(cfd, rbuf) {
+      Some(line) => {
+        let req = lc_test_parse(line)
+        let rid = lc_test_str(req, "id")
+        let _ = lc_ipc_write_bytes(cfd, ("{\"id\":\"" + rid + "\",\"ok\":true,\"type\":\"ack\"}\n").to_bytes())
+      }
+      None => ()
+    }
+    lc_ipc_close_handle(cfd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      lc_ipc_close_handle(server_fd)
+      let _ = fs::remove_all(w, tmp)
+      assert(false, "spawn failed")
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let h1 = live_control_handle_for_test(mgr, default_live_control_test_config(sock_path))
+  let h2 = live_control_handle_for_test(mgr, default_live_control_test_config(sock_path))
+  let cfg = default_connector_config()
+
+  let mut r = 0
+  while r < rounds {
+    // Alternate same-handle and cross-handle immediate reopens across 40 rounds.
+    let h = if (r % 2) == 0 { h1 } else { h2 }
+    let sid = "s-disc-" + r.to_string()
+    let o = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"" + sid + "\"}"))
+    assert(
+      lc_test_bool(o, "ok"),
+      "round " + r.to_string() + " immediate reopen must not hit lease_lost: " + host_runtime::stringify_ecma_json(o),
+    )
+    assert(mgr.is_occupied(sock_path), "round " + r.to_string() + " must occupy endpoint after open")
+
+    let act_rep = execute_live_control(
+      w,
+      cfg,
+      h,
+      lc_test_parse(
+        "{\"op\":\"act\",\"session_id\":\"" + sid + "\",\"action_id\":\"a-" + r.to_string() + "\",\"action\":{\"type\":\"click\",\"x\":5,\"y\":5}}",
+      ),
+    )
+    assert(lc_test_bool(act_rep, "ok") && lc_test_str(act_rep, "type") == "act_receipt", "expected synthetic act_receipt")
+    assert(
+      lc_test_str(act_rep, "outcome") == "unknown" && lc_test_str(act_rep, "reason") == "transport_error",
+      "round " + r.to_string() + " expected unknown/transport_error: " + host_runtime::stringify_ecma_json(act_rep),
+    )
+    assert(!mgr.is_occupied(sock_path), "round " + r.to_string() + " occupied lease must be released before waiter wakes")
+    r = r + 1
+  }
+
+  // Verify immediate reopen + clean close on the final session.
+  let final_open = execute_live_control(w, cfg, h1, lc_test_parse("{\"op\":\"open\",\"session_id\":\"s-final\"}"))
+  assert(lc_test_bool(final_open, "ok"), "final immediate reopen failed: " + host_runtime::stringify_ecma_json(final_open))
+  let final_close = execute_live_control(w, cfg, h1, lc_test_parse("{\"op\":\"close\",\"session_id\":\"s-final\"}"))
+  assert(lc_test_bool(final_close, "ok"), "final close failed: " + host_runtime::stringify_ecma_json(final_close))
+  assert(!mgr.is_occupied(sock_path), "occupied must be released after final close")
+
+  srv_th.join()
+  h1.close_all(w)
+  h2.close_all(w)
+  lc_ipc_close_handle(server_fd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S6: close_session_now during blocked act releases occupied before waking act waiter" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "lc-close-race-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = fs::join(tmp, "s.sock")
+  let server_fd = lc_ipc_unix_listen_path(sock_path)
+  assert(server_fd >= 0L, "listen failed")
+
+  let rounds = 10
+  let act_on_wire : Channel[Int] = Channel::new(rounds)
+  let srv_fd_copy = server_fd
+  let on_wire_copy = act_on_wire
+  let srv_job = fn() {
+    let mut r = 0
+    while r < rounds {
+      let cfd = lc_ipc_unix_accept_fd(srv_fd_copy, 5000)
+      if cfd < 0L {
+        return
+      }
+      let rbuf = StringBuilder::new()
+      let _ = lc_test_read_line(cfd, rbuf)
+      let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"type\":\"ack\"}\n".to_bytes())
+      let _ = lc_test_read_line(cfd, rbuf)
+      // Signal main thread to trigger close_active_only while act is waiting for reply.
+      let _ = on_wire_copy.send(r)
+      // Wait for client transport shutdown (EOF) without sending an act_receipt.
+      let _ = lc_test_read_line(cfd, rbuf)
+      lc_ipc_close_handle(cfd)
+      r = r + 1
+    }
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      lc_ipc_close_handle(server_fd)
+      let _ = fs::remove_all(w, tmp)
+      assert(false, "spawn failed")
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let h = live_control_handle_for_test(mgr, default_live_control_test_config(sock_path))
+  let cfg = default_connector_config()
+
+  let mut r = 0
+  while r < rounds {
+    let sid = "s-close-race-" + r.to_string()
+    let o = execute_live_control(w, cfg, h, lc_test_parse("{\"op\":\"open\",\"session_id\":\"" + sid + "\"}"))
+    assert(lc_test_bool(o, "ok"), "round " + r.to_string() + " open failed: " + host_runtime::stringify_ecma_json(o))
+
+    let w_copy = w
+    let h_copy = h
+    let mgr_copy = mgr
+    let sock_copy = sock_path
+    let sid_copy = sid
+    let r_copy = r
+    let seen_occupied_after_wake = AtomicInt::new(0)
+    let seen_copy = seen_occupied_after_wake
+    let act_job = fn() {
+      let rep = execute_live_control(
+        w_copy,
+        default_connector_config(),
+        h_copy,
+        lc_test_parse(
+          "{\"op\":\"act\",\"session_id\":\"" + sid_copy + "\",\"action_id\":\"ac-" + r_copy.to_string() + "\",\"action\":{\"type\":\"click\",\"x\":3,\"y\":4}}",
+        ),
+      )
+      assert(lc_test_str(rep, "outcome") == "unknown" && lc_test_str(rep, "reason") == "transport_error", "expected unknown/transport_error on close_active_only")
+      if mgr_copy.is_occupied(sock_copy) {
+        seen_copy.store(1)
+      }
+    }
+    let act_th = match thread::start(move act_job) {
+      Ok(t) => t
+      Err(_) => panic("act thread spawn failed")
+    }
+    assert(act_on_wire.recv_timeout(5000L) is Ok(Some(_)), "expected act on wire")
+    h.close_active_only()
+    act_th.join()
+    assert(seen_occupied_after_wake.load() == 0, "round " + r.to_string() + " act waiter woke while endpoint was still occupied")
+    r = r + 1
+  }
+
+  srv_th.join()
+  h.close_all(w)
+  lc_ipc_close_handle(server_fd)
+  let _ = fs::remove_all(w, tmp)
+}

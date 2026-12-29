@@ -22,6 +22,7 @@ struct TcpWaiter {
   /// Accessed only by the driver.
   retry : Map[Int, TcpRetry]
   mut next : Int
+  mut table_full : Int
 }
 
 fn TcpWaiter::new() -> Result[TcpWaiter, tcp::TcpError] {
@@ -29,8 +30,14 @@ fn TcpWaiter::new() -> Result[TcpWaiter, tcp::TcpError] {
   Ok(TcpWaiter::{
     waker: poller.with_lock(fn(p : tcp::TcpPoller) -> tcp::TcpWaker { p.waker() }), poller,
     notices: Mutex::new(TcpNotices::{ parked: true, failed: false, ready: Map::new() }),
-    armed: Channel::new(1), retry: Map::new(), next: 0,
+    armed: Channel::new(1), retry: Map::new(), next: 0, table_full: 0,
   })
+}
+
+fn TcpWaiter::take_table_full(self : TcpWaiter) -> Int {
+  let n = self.table_full
+  self.table_full = 0
+  n
 }
 
 /// One TCP wait per arm. The driver edits only after waking an active wait, and it alone can arm again.
@@ -82,6 +89,8 @@ fn TcpWaiter::add(self : TcpWaiter, stream : tcp::TcpStream) -> Result[Int, tcp:
     // The previous driver could wait on more than the upstream poller's 64 streams.
     // Keep the extra streams usable with the same backoff as a failed interest edit.
     Err(tcp::TcpError::TableFull) => {
+      if self.table_full == 0 { the_gate.mark_stats_dirty() }
+      self.table_full = self.table_full + 1
       self.retry.set(token, TcpRetry::Unregistered)
       Ok(token)
     }

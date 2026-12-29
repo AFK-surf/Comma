@@ -21,26 +21,30 @@ defmodule SalixAgent.DraftSurface do
     {:ok, %{}}
   end
 
-  def put(agent_id, session_id, scope, text)
+  def put(agent_id, session_id, scope, text, ui \\ nil)
+
+  def put(agent_id, session_id, scope, text, ui)
       when is_binary(agent_id) and is_binary(session_id) and is_map(scope) and
-             is_binary(text) do
+             is_binary(text) and (is_nil(ui) or is_map(ui)) do
     response_key = scope["response_identity"]
 
     if SalixAgent.VisibleReplyScope.valid_activation_scope?(scope) do
       revision = next_revision(agent_id, session_id, response_key)
       now = SystemsClock.system_time(:millisecond)
 
-      draft = %{
-        "agent_group_id" => scope["agent_group_id"],
-        "conversation_id" => scope["conversation_id"],
-        "participant_id" => scope["participant_id"],
-        "response_key" => response_key,
-        "revision" => revision,
-        "status" => "streaming",
-        "text" => text,
-        "source_message_ids" => scope["source_message_ids"],
-        "updated_at" => now
-      }
+      draft =
+        %{
+          "agent_group_id" => scope["agent_group_id"],
+          "conversation_id" => scope["conversation_id"],
+          "participant_id" => scope["participant_id"],
+          "response_key" => response_key,
+          "revision" => revision,
+          "status" => "streaming",
+          "text" => text,
+          "source_message_ids" => scope["source_message_ids"],
+          "updated_at" => now
+        }
+        |> then(fn map -> if is_map(ui), do: Map.put(map, "ui", ui), else: map end)
 
       SystemsRuntime.ETS.insert(@table, {{agent_id, session_id}, draft, monotonic_ms()})
       :changed
@@ -51,7 +55,7 @@ defmodule SalixAgent.DraftSurface do
     ArgumentError -> :unchanged
   end
 
-  def put(_agent_id, _session_id, _scope, _text), do: :unchanged
+  def put(_agent_id, _session_id, _scope, _text, _ui), do: :unchanged
 
   def clear(agent_id, session_id, scope)
       when is_binary(agent_id) and is_binary(session_id) and is_map(scope) do

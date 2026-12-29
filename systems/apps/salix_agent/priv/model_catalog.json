@@ -436,7 +436,8 @@
      "model": "gpt-daybreak-blue-latest",
      "protocol": "responses"
     }
-   }
+   },
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-daybreak-red-latest",
@@ -544,7 +545,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-chat-latest",
@@ -611,7 +613,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-mini-latest",
@@ -787,7 +790,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-terra-latest",
@@ -828,7 +832,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-3.5-turbo",
@@ -1960,7 +1965,8 @@
      "model": "gpt-5.4",
      "protocol": "responses"
     }
-   }
+   },
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.4-mini",
@@ -2135,7 +2141,8 @@
      "model": "gpt-5.4-pro",
      "protocol": "responses"
     }
-   }
+   },
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.5",
@@ -2203,7 +2210,8 @@
      "model": "gpt-5.5",
      "protocol": "responses"
     }
-   }
+   },
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.5-pro",
@@ -2264,7 +2272,8 @@
      "model": "gpt-5.5-pro",
      "protocol": "responses"
     }
-   }
+   },
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.6",
@@ -2311,7 +2320,8 @@
      "model": "gpt-5.6",
      "protocol": "responses"
     }
-   }
+   },
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.6-luna",
@@ -2384,7 +2394,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.6-luna-pro",
@@ -2425,7 +2436,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.6-sol",
@@ -2494,7 +2506,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.6-sol-pro",
@@ -2535,7 +2548,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.6-terra",
@@ -2604,7 +2618,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-5.6-terra-pro",
@@ -2645,7 +2660,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6-astra",
@@ -2714,7 +2730,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6-astra-pro",
@@ -2755,7 +2772,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6-luna",
@@ -2828,7 +2846,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6-luna-pro",
@@ -2869,7 +2888,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6-sol",
@@ -2938,7 +2958,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6-sol-pro",
@@ -2979,7 +3000,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6.1-sol",
@@ -3048,7 +3070,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6.1-sol-pro",
@@ -3089,7 +3112,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6.1-terra",
@@ -3155,7 +3179,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6.1-terra-pro",
@@ -3196,7 +3221,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6.2-astra",
@@ -3265,7 +3291,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6.2-astra-pro",
@@ -3306,7 +3333,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6.2-sol",
@@ -3375,7 +3403,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6.2-sol-pro",
@@ -3416,7 +3445,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-6.3-astra",
@@ -3477,7 +3507,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "gpt-audio",
@@ -4175,7 +4206,8 @@
       "size": 100000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 100000
   },
   {
    "id": "claude-haiku-latest",
@@ -4216,7 +4248,8 @@
       "size": 100000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 100000
   },
   {
    "id": "claude-opus-4",
@@ -4720,7 +4753,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "claude-sonnet-4-5",
@@ -5164,7 +5198,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "gemini-2.5-pro-preview",
@@ -5202,7 +5237,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "gemini-3-flash",
@@ -5302,7 +5338,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "gemini-3.1-flash-lite",
@@ -5429,7 +5466,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "gemini-3.1-pro-preview-customtools",
@@ -5474,7 +5512,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "gemini-3.5-flash",
@@ -6029,7 +6068,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "gemma-3-4b-it",
@@ -6326,7 +6366,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "grok-4.5",
@@ -6384,7 +6425,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "grok-4.6",
@@ -6450,7 +6492,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "grok-4.7",
@@ -6516,7 +6559,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "grok-4.20",
@@ -6553,7 +6597,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "grok-4.20-0309-non-reasoning",
@@ -6590,7 +6635,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "grok-4.20-0309-reasoning",
@@ -6631,7 +6677,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "grok-4.20-non-reasoning-beta",
@@ -6664,7 +6711,8 @@
       "size": 200001
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200001
   },
   {
    "id": "grok-4.20-reasoning-beta",
@@ -6701,7 +6749,8 @@
       "size": 200001
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200001
   },
   {
    "id": "grok-4.20-multi-agent-beta",
@@ -6738,7 +6787,8 @@
       "size": 200001
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200001
   },
   {
    "id": "grok-4.20-multi-agent",
@@ -6775,7 +6825,8 @@
       "size": 200001
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200001
   },
   {
    "id": "grok-4.20-non-reasoning",
@@ -6812,7 +6863,8 @@
       "size": 200001
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200001
   },
   {
    "id": "grok-4.20-reasoning",
@@ -6853,7 +6905,8 @@
       "size": 200001
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200001
   },
   {
    "id": "grok-build-0.1",
@@ -6902,7 +6955,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "grok-code",
@@ -6963,7 +7017,8 @@
       "size": 200000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 200000
   },
   {
    "id": "deepseek-chat",
@@ -7879,7 +7934,8 @@
       "size": 128001
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 32001
   },
   {
    "id": "qwen3.5-flash",
@@ -8047,7 +8103,8 @@
       "size": 256000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 256000
   },
   {
    "id": "qwen-2.5-72b-instruct",
@@ -8462,7 +8519,8 @@
       "size": 128000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 32000
   },
   {
    "id": "qwen3-coder-next",
@@ -9102,7 +9160,8 @@
       "size": 256000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 256000
   },
   {
    "id": "qwen3.5-plus-20260420",
@@ -9147,7 +9206,8 @@
       "size": 256000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 256000
   },
   {
    "id": "qwen3.5-flash-02-23",
@@ -9284,7 +9344,8 @@
       "size": 256000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 256000
   },
   {
    "id": "qwen3.6-plus",
@@ -9341,7 +9402,8 @@
       "size": 256000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 256000
   },
   {
    "id": "qwen3.7-flash",
@@ -9394,7 +9456,8 @@
       "size": 256000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 32000
   },
   {
    "id": "qwen3.7-max",
@@ -9492,7 +9555,8 @@
       "size": 256000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 256000
   },
   {
    "id": "qwen3.8-2.4t-a95b",
@@ -11985,7 +12049,8 @@
       "size": 512000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 512000
   },
   {
    "id": "MiniMax-M3.1-Flash",
@@ -15281,7 +15346,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "fugu-ultra-v2",
@@ -15322,7 +15388,8 @@
       "size": 272000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 272000
   },
   {
    "id": "fusion",
@@ -16551,7 +16618,8 @@
       "size": 128001
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 128001
   },
   {
    "id": "seed-1.8",
@@ -16588,7 +16656,8 @@
       "size": 128001
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 128001
   },
   {
    "id": "seed-2.0-lite",
@@ -16624,7 +16693,8 @@
       "size": 128000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 128000
   },
   {
    "id": "seed-2.0-mini",
@@ -16660,7 +16730,8 @@
       "size": 128000
      }
     }
-   ]
+   ],
+   "context_threshold_tokens": 128000
   },
   {
    "id": "seed-2-1-turbo",

@@ -776,6 +776,116 @@ describe("release storage publication", () => {
       activeManifest
     );
   });
+  it("refuses to publish an Electron staging feed over an active Pion staging feed, while allowing newer Pion releases", async () => {
+    const harness = createHarness("comma/electron/staging");
+    const pionPackage = "surf.comma.desktop.staging-2.0.0-pion.11-staging-full.nupkg";
+    const activeFeed = `${JSON.stringify({
+      Assets: [
+        {
+          ...getReleaseAsset(pionPackage, "pion staging full"),
+          Version: "2.0.0-pion.11",
+        },
+      ],
+    })}\n`;
+    const activeManifest = JSON.stringify([
+      { RelativeFileName: pionPackage, Type: "Full" },
+    ]);
+    writeRemote(harness, "releases.staging.json", activeFeed);
+    writeRemote(harness, pionPackage, "pion staging full");
+    writeRemote(harness, "assets.staging.json", activeManifest);
+    writeRemote(harness, "dmg.staging.txt", "Comma-1.0.26-staging.7603.dmg\n");
+
+    const electronPackage = "Comma-1.0.26-staging.7604-full.nupkg";
+    writeFileSync(resolve(harness.releaseDir, electronPackage), "electron full");
+    writeFileSync(
+      resolve(harness.releaseDir, "releases.staging.json"),
+      JSON.stringify({
+        Assets: [
+          {
+            ...getReleaseAsset(electronPackage, "electron full"),
+            Version: "1.0.26-staging.7604",
+          },
+        ],
+      })
+    );
+    writeFileSync(
+      resolve(harness.releaseDir, "assets.staging.json"),
+      JSON.stringify([{ RelativeFileName: electronPackage, Type: "Full" }])
+    );
+    writeFileSync(
+      resolve(harness.releaseDir, "RELEASES-staging"),
+      `${electronPackage}\n`
+    );
+
+    const refused = await runReleaseStorageInProcess(harness, "publish-staging", {}, [
+      "--dmg",
+      "none",
+    ]);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain(
+      "Refusing to overwrite active Pion releases.staging.json feed (2.0.0-pion.11) with Electron feed (1.0.26-staging.7604)"
+    );
+    expect(readFileSync(getRemotePath(harness, "releases.staging.json"), "utf8")).toBe(
+      activeFeed
+    );
+    expect(readFileSync(getRemotePath(harness, "assets.staging.json"), "utf8")).toBe(
+      activeManifest
+    );
+    expect(existsSync(getRemotePath(harness, electronPackage))).toBe(false);
+
+    writeFileSync(
+      resolve(harness.releaseDir, "releases.staging.json"),
+      JSON.stringify({
+        Assets: [
+          {
+            ...getReleaseAsset(electronPackage, "electron full"),
+            Type: "full",
+            Version: "1.0.26-staging.7604",
+          },
+        ],
+      })
+    );
+    const refusedLower = await runReleaseStorageInProcess(
+      harness,
+      "publish-staging",
+      {},
+      ["--dmg", "none"]
+    );
+    expect(refusedLower.status).not.toBe(0);
+    expect(refusedLower.stderr).toContain(
+      "Refusing to overwrite active Pion releases.staging.json feed (2.0.0-pion.11) with Electron feed (1.0.26-staging.7604)"
+    );
+    expect(existsSync(getRemotePath(harness, electronPackage))).toBe(false);
+
+    const nextPion = "surf.comma.desktop.staging-2.0.0-pion.12-staging-full.nupkg";
+    writeFileSync(resolve(harness.releaseDir, nextPion), "pion staging next");
+    writeFileSync(
+      resolve(harness.releaseDir, "releases.staging.json"),
+      JSON.stringify({
+        Assets: [
+          {
+            ...getReleaseAsset(nextPion, "pion staging next"),
+            Version: "2.0.0-pion.12",
+          },
+        ],
+      })
+    );
+    writeFileSync(
+      resolve(harness.releaseDir, "assets.staging.json"),
+      JSON.stringify([{ RelativeFileName: nextPion, Type: "Full" }])
+    );
+    writeFileSync(resolve(harness.releaseDir, "RELEASES-staging"), `${nextPion}\n`);
+
+    const allowed = await runReleaseStorageInProcess(harness, "publish-staging", {}, [
+      "--dmg",
+      "none",
+    ]);
+    expect(allowed.status, allowed.stderr).toBe(0);
+    const updated = JSON.parse(
+      readFileSync(getRemotePath(harness, "releases.staging.json"), "utf8")
+    ) as { Assets: { Version: string }[] };
+    expect(updated.Assets.find((a) => a.Version === "2.0.0-pion.12")).toBeTruthy();
+  });
   it("publishes a Windows release straight to the active production feed, feed last and without a DMG", async () => {
     const harness = createHarness("comma/electron/prod/win32");
     const packageName = "surf.comma.desktop-2.0.0-pion.1-prod-full.nupkg";

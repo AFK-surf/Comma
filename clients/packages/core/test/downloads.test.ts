@@ -1,5 +1,6 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { NodeSql } from "@comma/core-kernel/node-sql";
+import { Effect } from "effect";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { accountDbName } from "../src/account.ts";
@@ -234,5 +235,101 @@ describe("a file downloaded to the device", () => {
     t.core.observeSession(signedOut());
     await t.time.pass(100);
     expect(t.downloads.files.size).toBe(0);
+  });
+
+  it("downloads attachments directly from a signed media URL when the host supports openUrl, falling back on failure", async () => {
+    const host = new FakeHost();
+    const downloads = new FakeDownloads(host.api);
+    const directUrls: string[] = [];
+    const directLeases: string[] = [];
+    let directStatus = 200;
+    const openDirect = new Map<
+      number,
+      { path: string; body: Uint8Array; told: boolean }
+    >();
+    let nextDirectId = 10_000;
+    const origStep = downloads.step.bind(downloads);
+    const origClose = downloads.close.bind(downloads);
+    downloads.openUrl = (url, path, lease) => {
+      directUrls.push(url);
+      directLeases.push(lease.sessionId);
+      if (directStatus !== 200) {
+        return Effect.succeed({ id: 0, status: directStatus, total: null });
+      }
+      const id = nextDirectId++;
+      openDirect.set(id, { path, body: clip, told: false });
+      return Effect.succeed({ id, status: 200, total: clip.length });
+    };
+    downloads.step = (id) => {
+      const open = openDirect.get(id);
+      if (!open) return origStep(id);
+      if (!open.told) {
+        open.told = true;
+        return Effect.succeed({ received: open.body.length });
+      }
+      openDirect.delete(id);
+      downloads.files.set(open.path, open.body);
+      return Effect.succeed({ size: open.body.length, sha256: sha256(open.body) });
+    };
+    downloads.close = (id) => {
+      openDirect.delete(id);
+      return origClose(id);
+    };
+
+    const t = setup(host, downloads);
+    const expiresAt = Math.floor(t.time.now() / 1000) + 3600;
+    t.api.on("POST", `${attachmentPath}/media`, () =>
+      json(200, {
+        url: "https://blobs.example.test/b/clip.mp4?sig=direct",
+        expires_at: expiresAt,
+      })
+    );
+    t.api.on("GET", attachmentPath, () => ({ status: 200, headers: [], body: clip }));
+
+    const shown = t.watch(attachment);
+    await t.call("downloads.start", { source: attachment, name: "clip.mp4" });
+    expect(shown().status).toBe("ready");
+    expect(directUrls).toEqual(["https://blobs.example.test/b/clip.mp4?sig=direct"]);
+    expect(directLeases).toEqual(["session-user-1"]);
+    expect(t.downloads.requests).toHaveLength(0);
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(0);
+
+    // A second attachment whose signed URL refuses falls back once to the Comma API proxy.
+    directStatus = 403;
+    const second: FileSource = { ...attachment, index: 3 };
+    const secondPath = "/v1/comma/groups/g/conversations/c/messages/m/attachments/3";
+    t.api.on("POST", `${secondPath}/media`, () =>
+      json(200, {
+        url: "https://blobs.example.test/b/clip3.mp4?sig=refused",
+        expires_at: expiresAt,
+      })
+    );
+    t.api.on("GET", secondPath, () => ({ status: 200, headers: [], body: clip }));
+    const shownSecond = t.watch(second);
+    await t.call("downloads.start", { source: second, name: "clip3.mp4" });
+    expect(shownSecond().status).toBe("ready");
+    expect(t.downloads.requests.map((r) => r.path)).toEqual([secondPath]);
+
+    // A 409 stale-lease refusal from openUrl does not poison the signed URL cache or cooldown.
+    directStatus = 409;
+    const third: FileSource = { ...attachment, index: 4 };
+    const thirdPath = "/v1/comma/groups/g/conversations/c/messages/m/attachments/4";
+    t.api.on("POST", `${thirdPath}/media`, () =>
+      json(200, {
+        url: "https://blobs.example.test/b/clip4.mp4?sig=fresh",
+        expires_at: expiresAt,
+      })
+    );
+    const empty = new Uint8Array();
+    t.api.on("GET", thirdPath, () => ({ status: 409, headers: [], body: empty }));
+    const shownThird = t.watch(third);
+    await t.call("downloads.start", { source: third, name: "clip4.mp4" });
+    expect(shownThird().status).toBe("failed");
+
+    directStatus = 200;
+    await t.call("downloads.start", { source: third, name: "clip4.mp4" });
+    expect(shownThird().status).toBe("ready");
+    expect(t.api.seen("POST", `${thirdPath}/media`)).toHaveLength(1);
+    expect(directUrls.at(-1)).toBe("https://blobs.example.test/b/clip4.mp4?sig=fresh");
   });
 });

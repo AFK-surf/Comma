@@ -387,12 +387,21 @@ struct ChatMediaImageGroupView: View {
                 imagesByID[item.id] = loaded
             } catch is CancellationError {
             } catch {
-                if !Task.isCancelled { failedIDs.insert(item.id) }
+                if !Task.isCancelled, imagesByID[item.id] == nil { failedIDs.insert(item.id) }
+            }
+        }
+        .onChange(of: context.gallery.coverVersions[item.cacheKey]) { _, _ in
+            if let cached = context.gallery.cached(item, full: false) {
+                imagesByID[item.id] = cached
+                failedIDs.remove(item.id)
             }
         }
         .contextMenu {
             if image == nil {
-                Button("Retry") { retryAttempts[item.id, default: 0] += 1 }
+                Button("Retry") {
+                    if item.isVideo { context.gallery.clearUnsupportedVideo(item) }
+                    retryAttempts[item.id, default: 0] += 1
+                }
             }
             if item.attachment.index != nil, let openAttachment {
                 Button("Open file") { openAttachment(item.attachment) }
@@ -403,7 +412,8 @@ struct ChatMediaImageGroupView: View {
     // MARK: - Actions
 
     private func resolvedImage(for item: ChatMediaItem) -> UIImage? {
-        imagesByID[item.id] ?? context.gallery.cached(item, full: false)
+        _ = context.gallery.coverVersions[item.cacheKey]
+        return imagesByID[item.id] ?? context.gallery.cached(item, full: false)
     }
 
     private func seedCachedImages() {
@@ -493,5 +503,84 @@ struct ChatMediaImageGroupView: View {
             flyingIndex = nil
             flightPhase = nil
         }
+    }
+}
+
+/// Dedicated 4:3 image-generation placeholder shown under a delegated image-generation Task card while in progress.
+/// Matches Desktop's `#9259` `ChatImageGeneratingCard` geometry: 320pt max width, 4:3 aspect ratio, 12pt continuous
+/// corner radius, 0.5pt hairline border, and a soft organic refraction wave shimmer.
+struct ChatImageGeneratingCard: View {
+    var open: (() -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let card = ZStack {
+            CommaTheme.imagePlaceholder
+            if !reduceMotion {
+                ImageGeneratingWaveSheen(isDark: colorScheme == .dark)
+            }
+        }
+        .aspectRatio(4.0 / 3.0, contentMode: .fit)
+        .frame(maxWidth: 320, alignment: .leading)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(CommaTheme.borderPrimary, lineWidth: 0.5)
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Generating image"))
+        .accessibilityIdentifier("chat-image-generating-card")
+
+        if let open {
+            Button(action: open) {
+                card
+            }
+            .buttonStyle(TactileButtonStyle())
+        } else {
+            card
+        }
+    }
+}
+
+private struct ImageGeneratingWaveSheen: View {
+    let isDark: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            let phase = (t.truncatingRemainder(dividingBy: 2.4)) / 2.4
+            let drift = CGFloat(sin(t * 1.15)) * 0.14
+            GeometryReader { proxy in
+                let w = max(proxy.size.width, 1)
+                let h = max(proxy.size.height, 1)
+                let offset = (-0.75 + phase * 2.5) * w
+                ZStack {
+                    RadialGradient(
+                        colors: [
+                            Color.white.opacity(isDark ? 0.06 : 0.42),
+                            Color.clear,
+                        ],
+                        center: UnitPoint(x: 0.5 + drift, y: 0.45 - drift * 0.6),
+                        startRadius: 4,
+                        endRadius: max(w, h) * 0.72
+                    )
+                    LinearGradient(
+                        colors: [
+                            .clear,
+                            Color.white.opacity(isDark ? 0.09 : 0.55),
+                            .clear,
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .frame(width: w * 0.65, height: h * 1.6)
+                    .rotationEffect(.degrees(14))
+                    .offset(x: offset)
+                }
+            }
+        }
+        .allowsHitTesting(false)
     }
 }

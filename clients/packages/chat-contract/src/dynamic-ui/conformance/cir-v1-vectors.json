@@ -1,0 +1,897 @@
+{
+  "version": 1,
+  "nowMs": 1798500000000,
+  "exprVectors": [
+    {
+      "id": "const-string",
+      "consts": ["hello"],
+      "expr": ["const", 0],
+      "expect": "hello"
+    },
+    {
+      "id": "const-number",
+      "consts": [42.5],
+      "expr": ["const", 0],
+      "expect": 42.5
+    },
+    {
+      "id": "const-oob",
+      "consts": ["a"],
+      "expr": ["const", 9],
+      "expect": null
+    },
+    {
+      "id": "state-read",
+      "state": {
+        "name": "Comma"
+      },
+      "expr": ["state", "name"],
+      "expect": "Comma"
+    },
+    {
+      "id": "state-missing",
+      "state": {},
+      "expr": ["state", "missing"],
+      "expect": null
+    },
+    {
+      "id": "data-nested",
+      "data": {
+        "user": {
+          "profile": {
+            "tier": "pro"
+          }
+        }
+      },
+      "expr": ["data", "user", "profile", "tier"],
+      "expect": "pro"
+    },
+    {
+      "id": "data-array-index",
+      "data": {
+        "rows": [
+          {
+            "id": 10
+          },
+          {
+            "id": 20
+          }
+        ]
+      },
+      "expr": ["data", "rows", 1, "id"],
+      "expect": 20
+    },
+    {
+      "id": "env-size-regular",
+      "size": "regular",
+      "expr": ["env", "size"],
+      "expect": "regular"
+    },
+    {
+      "id": "env-size-expanded",
+      "size": "expanded",
+      "expr": ["env", "size"],
+      "expect": "expanded"
+    },
+    {
+      "id": "env-now",
+      "expr": ["env", "now"],
+      "expect": 1798500000000
+    },
+    {
+      "id": "item-and-index",
+      "item": "alpha",
+      "index": 3,
+      "expr": ["concat", ["item"], "#", ["index"]],
+      "expect": "alpha#3"
+    },
+    {
+      "id": "ref-acyclic",
+      "exprs": [
+        ["add", 2, 3],
+        ["mul", ["ref", 0], 4]
+      ],
+      "exprId": 1,
+      "expect": 20
+    },
+    {
+      "id": "arith-add-multi",
+      "expr": ["add", 1, 2, 3, 4],
+      "expect": 10
+    },
+    {
+      "id": "arith-add-float-clean",
+      "expr": ["add", 0.1, 0.2],
+      "expect": 0.3
+    },
+    {
+      "id": "arith-sub",
+      "expr": ["sub", 10, 3.5],
+      "expect": 6.5
+    },
+    {
+      "id": "arith-mul",
+      "expr": ["mul", 3, 4, 2],
+      "expect": 24
+    },
+    {
+      "id": "arith-div",
+      "expr": ["div", 9, 4],
+      "expect": 2.25
+    },
+    {
+      "id": "arith-div-zero",
+      "expr": ["div", 9, 0],
+      "expect": 0
+    },
+    {
+      "id": "arith-mod",
+      "expr": ["mod", 17, 5],
+      "expect": 2
+    },
+    {
+      "id": "arith-mod-zero",
+      "expr": ["mod", 17, 0],
+      "expect": 0
+    },
+    {
+      "id": "arith-neg",
+      "expr": ["neg", 7],
+      "expect": -7
+    },
+    {
+      "id": "arith-abs",
+      "expr": ["abs", -12.5],
+      "expect": 12.5
+    },
+    {
+      "id": "arith-floor",
+      "expr": ["floor", 3.9],
+      "expect": 3
+    },
+    {
+      "id": "arith-ceil",
+      "expr": ["ceil", 3.1],
+      "expect": 4
+    },
+    {
+      "id": "arith-round-0",
+      "expr": ["round", 3.6],
+      "expect": 4
+    },
+    {
+      "id": "arith-round-2",
+      "expr": ["round", 3.14159, 2],
+      "expect": 3.14
+    },
+    {
+      "id": "cmp-eq-true",
+      "expr": ["eq", "abc", "abc"],
+      "expect": true
+    },
+    {
+      "id": "cmp-eq-false",
+      "expr": ["eq", 1, "1"],
+      "expect": false
+    },
+    {
+      "id": "cmp-neq",
+      "expr": ["neq", 1, 2],
+      "expect": true
+    },
+    {
+      "id": "cmp-lt",
+      "expr": ["lt", 2, 5],
+      "expect": true
+    },
+    {
+      "id": "cmp-lte",
+      "expr": ["lte", 5, 5],
+      "expect": true
+    },
+    {
+      "id": "cmp-gt",
+      "expr": ["gt", 7, 3],
+      "expect": true
+    },
+    {
+      "id": "cmp-gte",
+      "expr": ["gte", 2, 3],
+      "expect": false
+    },
+    {
+      "id": "logic-and-true",
+      "expr": ["and", true, 1, "ok"],
+      "expect": true
+    },
+    {
+      "id": "logic-and-short-circuit",
+      "expr": ["and", false, ["div", 1, 0]],
+      "expect": false
+    },
+    {
+      "id": "logic-or-true",
+      "expr": ["or", false, 0, "yes"],
+      "expect": true
+    },
+    {
+      "id": "logic-or-false",
+      "expr": ["or", false, null, ""],
+      "expect": false
+    },
+    {
+      "id": "logic-not",
+      "expr": ["not", false],
+      "expect": true
+    },
+    {
+      "id": "logic-if-then",
+      "expr": ["if", ["gt", 5, 2], "big", "small"],
+      "expect": "big"
+    },
+    {
+      "id": "logic-if-else",
+      "expr": ["if", false, "big", "small"],
+      "expect": "small"
+    },
+    {
+      "id": "logic-coalesce",
+      "expr": ["coalesce", null, ["state", "missing"], "fallback"],
+      "expect": "fallback"
+    },
+    {
+      "id": "str-concat",
+      "state": {
+        "n": 3
+      },
+      "expr": ["concat", "Items: ", ["state", "n"], "!"],
+      "expect": "Items: 3!"
+    },
+    {
+      "id": "str-lower",
+      "expr": ["lower", "Hello WORLD"],
+      "expect": "hello world"
+    },
+    {
+      "id": "str-upper",
+      "expr": ["upper", "Hello world"],
+      "expect": "HELLO WORLD"
+    },
+    {
+      "id": "str-trim",
+      "expr": ["trim", "  hello  "],
+      "expect": "hello"
+    },
+    {
+      "id": "str-includes-str",
+      "expr": ["includes", "comma-intelligent-ui", "intel"],
+      "expect": true
+    },
+    {
+      "id": "str-includes-arr",
+      "data": {
+        "tags": ["a", "b", "c"]
+      },
+      "expr": ["includes", ["data", "tags"], "b"],
+      "expect": true
+    },
+    {
+      "id": "str-len",
+      "expr": ["len", "comma"],
+      "expect": 5
+    },
+    {
+      "id": "arr-len",
+      "data": {
+        "xs": [1, 2, 3, 4]
+      },
+      "expr": ["len", ["data", "xs"]],
+      "expect": 4
+    },
+    {
+      "id": "reltime-just-now",
+      "expr": ["relTime", 1798499970000],
+      "expect": "just now"
+    },
+    {
+      "id": "reltime-mins-ago",
+      "expr": ["relTime", 1798499700000],
+      "expect": "5m ago"
+    },
+    {
+      "id": "reltime-hours-ago",
+      "expr": ["relTime", 1798489200000],
+      "expect": "3h ago"
+    },
+    {
+      "id": "reltime-days-ago",
+      "expr": ["relTime", 1798327200000],
+      "expect": "2d ago"
+    },
+    {
+      "id": "reltime-future-mins",
+      "expr": ["relTime", 1798500900000],
+      "expect": "in 15m"
+    },
+    {
+      "id": "reltime-invalid",
+      "expr": ["relTime", "not-a-date"],
+      "expect": ""
+    },
+    {
+      "id": "fmtnum-default",
+      "expr": ["fmtNum", 12.345],
+      "expect": "12.345"
+    },
+    {
+      "id": "fmtnum-fixed-2",
+      "expr": ["fmtNum", 12.3, 2],
+      "expect": "12.30"
+    },
+    {
+      "id": "slice-str",
+      "expr": ["slice", "abcdef", 1, 4],
+      "expect": "bcd"
+    },
+    {
+      "id": "slice-arr",
+      "data": {
+        "xs": [10, 20, 30, 40]
+      },
+      "expr": ["slice", ["data", "xs"], 1, 3],
+      "expect": [20, 30]
+    },
+    {
+      "id": "coll-get-obj",
+      "data": {
+        "m": {
+          "k": 99
+        }
+      },
+      "expr": ["get", ["data", "m"], "k"],
+      "expect": 99
+    },
+    {
+      "id": "coll-get-arr",
+      "data": {
+        "xs": ["x", "y", "z"]
+      },
+      "expr": ["get", ["data", "xs"], 2],
+      "expect": "z"
+    },
+    {
+      "id": "coll-count",
+      "data": {
+        "xs": [1, 2, 3]
+      },
+      "expr": ["count", ["data", "xs"]],
+      "expect": 3
+    },
+    {
+      "id": "coll-sum",
+      "data": {
+        "xs": [1.5, 2.5, 6]
+      },
+      "expr": ["sum", ["data", "xs"]],
+      "expect": 10
+    },
+    {
+      "id": "coll-min-arr",
+      "data": {
+        "xs": [8, 3, 9, 4]
+      },
+      "expr": ["min", ["data", "xs"]],
+      "expect": 3
+    },
+    {
+      "id": "coll-max-arr",
+      "data": {
+        "xs": [8, 3, 9, 4]
+      },
+      "expr": ["max", ["data", "xs"]],
+      "expect": 9
+    },
+    {
+      "id": "coll-filter",
+      "data": {
+        "items": [
+          {
+            "name": "a",
+            "ok": true
+          },
+          {
+            "name": "b",
+            "ok": false
+          },
+          {
+            "name": "c",
+            "ok": true
+          }
+        ]
+      },
+      "expr": [
+        "map",
+        ["filter", ["data", "items"], ["get", ["item"], "ok"]],
+        ["get", ["item"], "name"]
+      ],
+      "expect": ["a", "c"]
+    },
+    {
+      "id": "coll-map",
+      "data": {
+        "nums": [1, 2, 3]
+      },
+      "expr": ["map", ["data", "nums"], ["mul", ["item"], 10]],
+      "expect": [10, 20, 30]
+    },
+    {
+      "id": "coll-sortby-asc",
+      "data": {
+        "items": [
+          {
+            "k": 3,
+            "n": "c"
+          },
+          {
+            "k": 1,
+            "n": "a"
+          },
+          {
+            "k": 2,
+            "n": "b"
+          }
+        ]
+      },
+      "expr": [
+        "map",
+        ["sortBy", ["data", "items"], ["get", ["item"], "k"], "asc"],
+        ["get", ["item"], "n"]
+      ],
+      "expect": ["a", "b", "c"]
+    },
+    {
+      "id": "coll-sortby-desc",
+      "data": {
+        "items": [
+          {
+            "k": 3,
+            "n": "c"
+          },
+          {
+            "k": 1,
+            "n": "a"
+          },
+          {
+            "k": 2,
+            "n": "b"
+          }
+        ]
+      },
+      "expr": [
+        "map",
+        ["sortBy", ["data", "items"], ["get", ["item"], "k"], "desc"],
+        ["get", ["item"], "n"]
+      ],
+      "expect": ["c", "b", "a"]
+    },
+    {
+      "id": "sec-proto-state-blocked",
+      "state": {
+        "a": 1
+      },
+      "expr": ["state", "__proto__"],
+      "expect": null
+    },
+    {
+      "id": "sec-constructor-get-blocked",
+      "data": {
+        "obj": {
+          "x": 1
+        }
+      },
+      "expr": ["get", ["data", "obj"], "constructor"],
+      "expect": null
+    },
+    {
+      "id": "sec-prototype-data-blocked",
+      "data": {
+        "obj": {
+          "x": 1
+        }
+      },
+      "expr": ["data", "obj", "prototype"],
+      "expect": null
+    },
+    {
+      "id": "fuel-exhausted-safe-null",
+      "data": {
+        "xs": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+      },
+      "maxFuel": 5,
+      "expr": ["sum", ["data", "xs"]],
+      "expect": null,
+      "expectExhausted": true
+    },
+    {
+      "id": "edge-utf8-len-cjk",
+      "expr": ["len", "你好世界"],
+      "expect": 4
+    },
+    {
+      "id": "edge-utf8-len-emoji",
+      "expr": ["len", "a🚀b"],
+      "expect": 3
+    },
+    {
+      "id": "edge-utf8-slice-cjk",
+      "expr": ["slice", "你好世界", 1, 3],
+      "expect": "好世"
+    },
+    {
+      "id": "edge-utf8-slice-null-end",
+      "expr": ["slice", "你好世界", 2, null],
+      "expect": "世界"
+    },
+    {
+      "id": "edge-reltime-tz-offset",
+      "expr": ["relTime", "2026-12-28T23:55:00+08:00"],
+      "now": 1798473600000,
+      "expect": "5m ago"
+    },
+    {
+      "id": "edge-reltime-date-only",
+      "expr": ["relTime", "2026-12-28"],
+      "now": 1798502400000,
+      "expect": "1d ago"
+    },
+    {
+      "id": "edge-concat-13digit-ts",
+      "expr": ["concat", "ts=", 1798500000123],
+      "expect": "ts=1798500000123"
+    },
+    {
+      "id": "edge-round-neg-half",
+      "expr": ["round", -2.5],
+      "expect": -2
+    },
+    {
+      "id": "edge-round-pos-half",
+      "expr": ["round", 2.5],
+      "expect": 3
+    },
+    {
+      "id": "edge-tonum-plus",
+      "expr": ["add", "+5", 1],
+      "expect": 6
+    },
+    {
+      "id": "edge-tonum-leading-dot",
+      "expr": ["add", ".5", 0.5],
+      "expect": 1
+    },
+    {
+      "id": "edge-tonum-leading-zero",
+      "expr": ["add", "007", 3],
+      "expect": 10
+    },
+    {
+      "id": "edge-tonum-hex-rejected",
+      "expr": ["add", "0x10", 1],
+      "expect": 1
+    },
+    {
+      "id": "edge-fmtnum-large",
+      "expr": ["fmtNum", 1234567890123, 0],
+      "expect": "1234567890123"
+    },
+    {
+      "id": "edge-deepeq-obj-same",
+      "expr": ["eq", ["data", "meta"], ["data", "metaSame"]],
+      "data": {
+        "meta": {
+          "a": 1,
+          "b": "x"
+        },
+        "metaSame": {
+          "b": "x",
+          "a": 1
+        }
+      },
+      "expect": true
+    },
+    {
+      "id": "edge-deepeq-obj-diff",
+      "expr": ["eq", ["data", "meta"], ["data", "metaDiff"]],
+      "data": {
+        "meta": {
+          "a": 1,
+          "b": "x"
+        },
+        "metaDiff": {
+          "a": 1,
+          "b": "y"
+        }
+      },
+      "expect": false
+    },
+    {
+      "id": "edge-slice-dynamic-null-end",
+      "expr": ["slice", "abcdef", 2, ["coalesce", null, null]],
+      "expect": "cdef"
+    },
+    {
+      "id": "edge-trim-spaces",
+      "expr": ["trim", "  hello world  "],
+      "expect": "hello world"
+    },
+    {
+      "id": "edge-lower-upper-parity",
+      "expr": ["concat", ["lower", "AbC"], ":", ["upper", "xYz"]],
+      "expect": "abc:XYZ"
+    },
+    {
+      "id": "edge-div-zero-safe",
+      "expr": ["div", 42, 0],
+      "expect": 0
+    },
+    {
+      "id": "r3-lower-unicode",
+      "expr": ["lower", "ÉÀЖ"],
+      "expect": "éàж"
+    },
+    {
+      "id": "r3-lower-greek-sigma",
+      "expr": ["lower", "ΟΔΟΣ"],
+      "expect": "οδος"
+    },
+    {
+      "id": "r3-upper-unicode",
+      "expr": ["upper", "éß"],
+      "expect": "ÉSS"
+    },
+    {
+      "id": "r3-upper-sharp-s",
+      "expr": ["upper", "straße"],
+      "expect": "STRASSE"
+    },
+    {
+      "id": "r3-upper-turkish-dotless-i",
+      "expr": ["upper", "ı"],
+      "expect": "I"
+    },
+    {
+      "id": "r3-trim-es-ws",
+      "expr": ["trim", "　a ﻿"],
+      "expect": "a"
+    },
+    {
+      "id": "r3-const-str-rejected",
+      "consts": ["ok"],
+      "expr": ["const", "0"],
+      "expect": null
+    },
+    {
+      "id": "r3-ref-str-rejected",
+      "exprs": ["ok"],
+      "expr": ["ref", "0"],
+      "expect": null
+    },
+    {
+      "id": "r3-count-utf8-emoji",
+      "expr": ["count", "a🚀b"],
+      "expect": 3
+    },
+    {
+      "id": "r3-tonum-dot-exp",
+      "expr": ["add", "1.e2", 5],
+      "expect": 105
+    },
+    {
+      "id": "r3-round-big",
+      "expr": ["round", 100000000000000000000],
+      "expect": 100000000000000000000
+    },
+    {
+      "id": "r3-round-half-eps",
+      "expr": ["round", 0.49999999999999994],
+      "expect": 0
+    },
+    {
+      "id": "r3-fmtnum-big16",
+      "expr": ["fmtNum", 12345678901234568, 2],
+      "expect": "12345678901234568.00"
+    },
+    {
+      "id": "r3-concat-17digit",
+      "expr": ["concat", 1234567890123.456],
+      "expect": "1234567890123.456"
+    },
+    {
+      "id": "r3-lt-astral-codepoint",
+      "expr": ["lt", "￮", "😀"],
+      "expect": true
+    },
+    {
+      "id": "r3-reltime-notz-utc",
+      "expr": ["relTime", "2026-12-28T23:15:00"],
+      "now": 1798500000000,
+      "expect": "5m ago"
+    },
+    {
+      "id": "r3-reltime-nosec",
+      "expr": ["relTime", "2026-12-28T23:15Z"],
+      "now": 1798500000000,
+      "expect": "5m ago"
+    },
+    {
+      "id": "r3-reltime-ms-boundary",
+      "expr": ["relTime", "2026-12-29T00:00:00.900Z"],
+      "now": 1798502460000,
+      "expect": "just now"
+    },
+    {
+      "id": "r3-reltime-invalid-feb31",
+      "expr": ["relTime", "2026-02-31"],
+      "now": 1798500000000,
+      "expect": ""
+    },
+    {
+      "id": "r3-plus-str-str",
+      "expr": ["plus", "Hello ", "World"],
+      "expect": "Hello World"
+    },
+    {
+      "id": "r3-plus-str-num",
+      "expr": ["plus", "$", 42],
+      "expect": "$42"
+    },
+    {
+      "id": "r3-plus-num-str",
+      "expr": ["plus", 7, "d"],
+      "expect": "7d"
+    },
+    {
+      "id": "r3-plus-num-num",
+      "expr": ["plus", 12, 30],
+      "expect": 42
+    },
+    {
+      "id": "r3-orval-truthy",
+      "expr": ["orVal", "Alice", "anon"],
+      "expect": "Alice"
+    },
+    {
+      "id": "r3-orval-falsy",
+      "expr": ["orVal", "", "anon"],
+      "expect": "anon"
+    },
+    {
+      "id": "r3-orval-null",
+      "expr": ["orVal", null, 99],
+      "expect": 99
+    },
+    {
+      "id": "r3-andval-truthy",
+      "expr": ["andVal", true, "label"],
+      "expect": "label"
+    },
+    {
+      "id": "r3-andval-falsy",
+      "expr": ["andVal", false, "label"],
+      "expect": false
+    },
+    {
+      "id": "r3-andval-zero",
+      "expr": ["andVal", 0, "label"],
+      "expect": 0
+    }
+  ],
+  "handlerVectors": [
+    {
+      "id": "handler-set",
+      "state": {
+        "q": ""
+      },
+      "consts": ["search-term"],
+      "exprs": [["const", 0]],
+      "handler": [["set", "q", 0]],
+      "expectState": {
+        "q": "search-term"
+      },
+      "expectChanged": true
+    },
+    {
+      "id": "handler-toggle",
+      "state": {
+        "open": false
+      },
+      "handler": [["toggle", "open"]],
+      "expectState": {
+        "open": true
+      },
+      "expectChanged": true
+    },
+    {
+      "id": "handler-inc-clamped",
+      "state": {
+        "count": 9
+      },
+      "consts": [5, 0, 10],
+      "exprs": [
+        ["const", 0],
+        ["const", 1],
+        ["const", 2]
+      ],
+      "handler": [["inc", "count", 0, 1, 2]],
+      "expectState": {
+        "count": 10
+      },
+      "expectChanged": true
+    },
+    {
+      "id": "handler-copy",
+      "state": {
+        "code": "AB-123"
+      },
+      "exprs": [["state", "code"]],
+      "handler": [["copy", 0]],
+      "expectState": {
+        "code": "AB-123"
+      },
+      "expectChanged": false,
+      "expectCopied": "AB-123"
+    },
+    {
+      "id": "handler-request",
+      "state": {
+        "city": "Tokyo"
+      },
+      "exprs": [["concat", "Book flight to ", ["state", "city"]]],
+      "handler": [["request", 0]],
+      "expectState": {
+        "city": "Tokyo"
+      },
+      "expectChanged": false,
+      "expectRequest": "Book flight to Tokyo"
+    }
+  ],
+  "v5ToCirVectors": [
+    {
+      "id": "v5-template-and-size-when",
+      "v5": {
+        "version": 5,
+        "summary": "Trip budget",
+        "state": {
+          "days": 4,
+          "rate": 120
+        },
+        "view": {
+          "type": "surface",
+          "title": "Trip ({days}d)",
+          "children": [
+            {
+              "type": "text",
+              "text": "Total: {days * rate}",
+              "when": "$size=large|expanded"
+            },
+            {
+              "type": "button",
+              "label": "+1 day",
+              "action": {
+                "inc": "days",
+                "by": 1,
+                "min": 1,
+                "max": 14
+              }
+            }
+          ]
+        }
+      },
+      "size": "large",
+      "expectRootType": "Surface",
+      "expectWhenTrue": true,
+      "expectTotalText": "Total: 480",
+      "expectDaysAfterInc": 5
+    }
+  ]
+}

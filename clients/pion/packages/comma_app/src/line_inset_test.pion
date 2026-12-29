@@ -280,16 +280,6 @@ test "Drive: the selection's bar is measured with its pills' borders as the scre
   }
 }
 
-test "Home: Daily's footer is as tall as the composer beside it, its border's room with it, at 1x and at 2x" {
-  li_less("the footer", 2.0, fn(scale : Double) {
-    let t = page(comma_app_state::AppModel::new(tasks=[hd_task("t-loop", "Weekly digest", comma_app_state::TaskState::Loops)]), scale~)
-    t.run_for(600.0)
-    let h = t.get(view::Role::Button, label=msg("home_daily_sources_add")).rect.3
-    t.dispose()
-    h
-  })
-}
-
 test "Tasks: a card's compact chip and an activity's hairline are laid out with the screen's line" {
   li_less("the compact chip", 2.0, fn(scale : Double) {
     let t = li_tree(fn(root : view::View) {

@@ -1,0 +1,147 @@
+import "sqlite_ffi"
+
+// Connections of one short job each (a read asked for, a check), on a store whose schema takes tens of ms to read: one
+// closed clean is kept for the next job on the same file, on whatever thread, instead of being closed and opened anew.
+// A `Db` crosses no thread: only its idle handle does, put in and taken out under `BRIEF`'s lock.
+
+/// Kept at most, over all files: each holds a parsed schema.
+let BRIEF_MOST : Int = 2
+/// Closed once kept so long, as another is taken out or put in, or `rest_brief` looks.
+let BRIEF_KEPT_US : Int64 = 45000000L
+
+struct BriefConn {
+  raw : sqlite_ffi::Db
+  /// Pure `file_id` captured when opened (`file_stamp_key_for_path`).
+  key : String
+  /// Normalized path recorded by the closer when parked (for `drop_brief` after unlink/replace and `take_brief` matching).
+  norm_path : String
+  since_us : Int64
+}
+
+let BRIEF : Mutex[Array[BriefConn]] = Mutex::new([])
+/// How many are kept, written under `BRIEF`'s lock: a look with none takes no lock.
+let BRIEF_N : AtomicInt = AtomicInt::new(0)
+/// Above 0 as the process stops: every connection is closed as it is let go.
+let BRIEF_OFF : AtomicInt = AtomicInt::new(0)
+
+/// `Db::attach` for one short job: its connection is one an earlier such job let go of where there is one on this very
+/// file, and is kept for a later one as it is closed, known by another handle each time. One given settings of its own
+/// (`Db::set_*`), temporary tables or a statement that is no plain read or write, closed in a transaction or stopped, or
+/// whose handle was asked for (`Db::handle_id`: what was set through it the next job would find), is closed as any other.
+/// `on_taken` is a test's, run once a kept one was looked for: what may happen to the file by then.
+pub fn Db::attach_brief(path : String, wait_ms : Int = 250, on_taken~ : () -> Unit = fn() { () }) -> Result[Db, SqlError] {
+  let kept = take_brief(path, wait_ms)
+  on_taken()
+  let db = open_db(path, 0, wait_ms, kept=kept)?
+  db.brief = db.opened_file_key is Some(_)
+  Ok(db)
+}
+
+fn Db::brief_now(self : Db) -> Bool {
+  self.brief && !self.raw_handle_exposed && !self.query_only && !self.conn_has_temp &&
+  !self.armed && !self.strict_armed && !self.sticky && self.iter_depth == 0 && !self.stop_said() &&
+  self.raw.autocommit() && (self.stop_word is None || self.raw.stop_off())
+}
+
+// With the key of the file it is on: whoever opens with it asks once more whether that is the one at `path`.
+fn take_brief(path : String, wait_ms : Int) -> Option[(sqlite_ffi::Db, String)] {
+  let key = match file_stamp_key_for_path(path) { Some(k) => k; None => return None }
+  let norm = normalize_db_path(path)
+  let now = clock_monotonic_us()
+  let (found, old) = BRIEF.with_lock(fn(kept : Array[BriefConn]) -> (Option[sqlite_ffi::Db], ImmArray[(sqlite_ffi::Db, String)]) {
+    let mut found : Option[sqlite_ffi::Db] = None
+    for i in 0..<kept.length() {
+      if kept[i].key == key && kept[i].norm_path == norm {
+        found = Some(kept.remove(i).raw)
+        break
+      }
+    }
+    let old = brief_out(kept, fn(c : BriefConn) -> Bool { now - c.since_us >= BRIEF_KEPT_US })
+    (found, old)
+  })
+  for item in old { close_let_go(item.0, item.1) }
+  match found {
+    Some(raw) => if raw.take_over(wait_ms) { Some((raw, key)) } else { close_let_go(raw, key); None }
+    None => None
+  }
+}
+
+// Closes a connection let go of, held by nobody. Closed even where the taking over failed: the thread is its holder by
+// then, or its handle is a stale one, which the close refuses as it does any.
+fn close_let_go(raw : sqlite_ffi::Db, key : String) -> Unit {
+  let _ = raw.take_over(0)
+  let lost_dms = file_open_conns_begin_close(key, no_ckpt_on_close=NO_CKPT_ON_CLOSE_ALL.load() != 0)
+  let _ = raw.close()
+  file_open_conns_end_close(key, lost_dms)
+}
+
+// `raw`, idle and its statements let go, kept, or closed where there are enough: false where its closer is to close it.
+fn keep_brief(raw : sqlite_ffi::Db, key : Option[String], path : String, norm_path : String) -> Bool {
+  let k = match key { Some(k) => k; None => return false }
+  // (its file replaced since it was opened: no later job asks for it)
+  if BRIEF_OFF.load() != 0 || file_stamp_key_for_path(path) != key { return false }
+  let _ = raw.release_memory()
+  let next = match raw.let_go() { Some(d) => d; None => return false }
+  let owned_key = schema_own_str(k)
+  let owned_norm = schema_own_str(norm_path)
+  let now = clock_monotonic_us()
+  let (kept_now, old) = BRIEF.with_lock(fn(kept : Array[BriefConn]) -> (Bool, ImmArray[(sqlite_ffi::Db, String)]) {
+    let old = brief_out(kept, fn(c : BriefConn) -> Bool { now - c.since_us >= BRIEF_KEPT_US })
+    if BRIEF_OFF.load() != 0 || kept.length() >= BRIEF_MOST { return (false, old) }
+    kept.push(BriefConn::{ raw: next, key: owned_key, norm_path: owned_norm, since_us: now })
+    BRIEF_N.store(kept.length())
+    (true, old)
+  })
+  for item in old { close_let_go(item.0, item.1) }
+  if !kept_now { close_let_go(next, owned_key) }
+  true
+}
+
+// Under the lock: those `gone` taken out, for the caller to close once it let go of the lock.
+fn brief_out(kept : Array[BriefConn], gone : (BriefConn) -> Bool) -> ImmArray[(sqlite_ffi::Db, String)] {
+  let out : Array[(sqlite_ffi::Db, String)] = []
+  let mut i = 0
+  while i < kept.length() {
+    if gone(kept[i]) {
+      let c = kept.remove(i)
+      out.push((c.raw, c.key))
+    } else {
+      i += 1
+    }
+  }
+  BRIEF_N.store(kept.length())
+  out.to_imm()
+}
+
+/// Closes the connections kept for later jobs: where `path` is given, those opened by it and those on the file there
+/// now, by whatever path (a link, the same one spelled otherwise).
+pub fn drop_brief(path~ : String = "") -> Unit {
+  // (all of them, as the station stops: looked for under the lock, one being put in now too)
+  if path != "" && BRIEF_N.load() == 0 { return }
+  let norm = normalize_db_path(path)
+  let id = if path == "" { None } else { file_id_of(path) }
+  let out = BRIEF.with_lock(fn(kept : Array[BriefConn]) -> ImmArray[(sqlite_ffi::Db, String)] {
+    brief_out(kept, fn(c : BriefConn) -> Bool {
+      path == "" || (norm != "" && c.norm_path == norm) || (match id { Some(f) => c.key == f; None => false })
+    })
+  })
+  for item in out { close_let_go(item.0, item.1) }
+}
+
+/// Closes those kept `kept_us` or longer: as any connection rests (`Db::rest`), and at each look of the checkpoint
+/// worker, as threads kept busy may let none rest.
+pub fn rest_brief(kept_us~ : Int64 = BRIEF_KEPT_US) -> Unit {
+  if BRIEF_N.load() == 0 { return }
+  let now = clock_monotonic_us()
+  let out = BRIEF.with_lock(fn(kept : Array[BriefConn]) -> ImmArray[(sqlite_ffi::Db, String)] {
+    brief_out(kept, fn(c : BriefConn) -> Bool { now - c.since_us >= kept_us })
+  })
+  for item in out { close_let_go(item.0, item.1) }
+}
+
+/// As the station stops: those kept are closed, and none is kept from now on, a thread that ends later letting its own
+/// go as any other. `false` as it starts.
+pub fn set_brief_refused(refused : Bool) -> Unit {
+  BRIEF_OFF.store(if refused { 1 } else { 0 })
+  if refused { drop_brief() }
+}

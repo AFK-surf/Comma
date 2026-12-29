@@ -79,7 +79,7 @@ defmodule CommaCore.SalixAgentStorageAuthorizationTest do
 
   defmodule ProjectionSink do
     # Fee-control checks reach the sink through the nonblocking enqueue path
-    # (BillingCore.FeeControl.Server); its rescue would hide a missing clause.
+    # (BillingCore.FeeControl); its rescue would hide a missing clause.
     def enqueue(rows, _opts) do
       _ = insert(rows)
       :ok

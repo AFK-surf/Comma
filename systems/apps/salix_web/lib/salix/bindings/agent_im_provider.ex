@@ -30,4 +30,8 @@ defmodule Salix.Bindings.AgentIMProvider do
   @impl true
   def call_api(agent_id, platform, api, args),
     do: SalixIM.Provider.call_api(agent_id, platform, api, args)
+
+  @impl true
+  def mark_task_image_generation(group_id, conversation_id),
+    do: SalixIM.Provider.mark_task_image_generation(group_id, conversation_id)
 end

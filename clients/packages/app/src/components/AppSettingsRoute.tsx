@@ -24,6 +24,7 @@ import { useDeviceSettingsCategory } from "./devices/useDeviceSettingsCategory";
 import { useTaskLabelsCategory } from "./tasks/useTaskLabelsCategory";
 import { useCondensedWorkspaceCategory } from "./condensed-workspace/useCondensedWorkspaceCategory";
 import { useRouterApiKeysCategory } from "./inbound-api/useRouterApiKeysCategory";
+import { useWorkspaceApiKeysCategory } from "./inbound-api/useWorkspaceApiKeysCategory";
 import { useVoiceSettingsCategory } from "./voice/useVoiceSettingsCategory";
 import { usePersonalMeetingSettings } from "./meetings/usePersonalMeetingSettings";
 import { useMeetingRecordingRecovery } from "./meetings/useMeetingRecordingRecovery";
@@ -76,7 +77,6 @@ import {
   type CommaRecommendationEnvelope,
   type CommaRecommendationSettingsPatch,
 } from "@comma/core/api-schemas";
-import { ThemePicker } from "./commaCustomThemeStudio";
 import { WindowTransparencySetting } from "./WindowTransparencySetting";
 import {
   commaFontFamilyStack,
@@ -102,7 +102,7 @@ import {
 } from "./notifications/notificationSound";
 import { ShellIconButtonControl } from "./ShellIconButton";
 import { useCommaAuth } from "./auth-context";
-import { homeSpacesEnabledIn, useHomeSpacesEnabled } from "./homeSpacesFlag";
+import { useHomeSpacesEnabled } from "./homeSpacesFlag";
 import { useAppShortcutCopy } from "./shortcuts/appShortcutCopy";
 import { UserAvatar } from "./UserAvatar";
 import { LinkProviderIcon } from "./links/linkPreviewCards";
@@ -413,6 +413,13 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   );
   const routerApiKeysCategory = useRouterApiKeysCategory(
     activeCategoryId === "inbound-api"
+  );
+  const externalApiKeysCategory = useWorkspaceApiKeysCategory(
+    activeWorkspace?.workspace?.id,
+    !guest && activeCategoryId === "external-api-keys",
+    auth.sessionSignal,
+    isTeamWorkspace,
+    setActiveCategoryId
   );
   const voiceCategory = useVoiceSettingsCategory(activeCategoryId === "voice");
   const router = useRouter({ warn: false });
@@ -783,7 +790,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     }
   }
   const [savingFlags, setSavingFlags] = useState({
-    home_spaces: false,
     proactivity: false,
   });
   function desktopFlagSection(
@@ -2171,15 +2177,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                 id: "appearance.interface",
                 title: m.settings_appearance(),
                 items: [
-                  {
-                    id: "appearance.theme",
-                    title: m.settings_theme(),
-                    description: m.settings_theme_description(),
-                    control: {
-                      type: "custom",
-                      content: <ThemePicker />,
-                    },
-                  },
                   ...(localFonts.supported
                     ? [
                         {
@@ -2653,6 +2650,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
             ],
           },
           usageBillingCategory,
+          externalApiKeysCategory,
         ],
       },
       {
@@ -3106,13 +3104,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
               ...(auth.authenticated && !guest
                 ? [
                     desktopFlagSection(
-                      "home_spaces",
-                      homeSpacesEnabledIn(workspacesList),
-                      m.settings_debug_home_spaces_title(),
-                      m.settings_debug_home_spaces(),
-                      m.settings_debug_home_spaces_description()
-                    ),
-                    desktopFlagSection(
                       "proactivity",
                       proactivityOffered,
                       m.settings_debug_proactivity_title(),
@@ -3192,6 +3183,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
     .filter((group) => group.categories.length > 0);
   const workspaceScopedCategoryIds = new Set([
     "usage-billing",
+    "external-api-keys",
     "models",
     "channels",
     "recommendations",
@@ -3224,12 +3216,24 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
               ),
             },
             // The member's own account comes first; the organization's pages follow it.
-            ...(teamSettingsGroup ? [teamSettingsGroup] : []),
+            ...(teamSettingsGroup
+              ? [
+                  {
+                    ...teamSettingsGroup,
+                    categories: [
+                      ...teamSettingsGroup.categories,
+                      externalApiKeysCategory,
+                    ],
+                  },
+                ]
+              : []),
             {
               id: "work",
               label: m.settings_group_your_workspace(),
-              categories: all.filter((category) =>
-                workspaceScopedCategoryIds.has(category.id)
+              categories: all.filter(
+                (category) =>
+                  workspaceScopedCategoryIds.has(category.id) &&
+                  !(teamSettingsGroup && category.id === externalApiKeysCategory.id)
               ),
             },
           ],

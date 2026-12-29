@@ -264,13 +264,21 @@ export class CoreConversationChannel implements ChatChannel {
       {
         text,
         // Kept across a core restart (#survivingRestart) so a retried send deduplicates on the server.
-        clientRequestId: createClientRequestId(),
+        clientRequestId: options.clientRequestId ?? createClientRequestId(),
         ...(options.consumeDraft === false ? { consumeDraft: false } : {}),
         ...(options.replyToMessageId
           ? { replyToMessageId: options.replyToMessageId }
           : {}),
         ...(options.skills ? { skills: options.skills } : {}),
         ...(options.files?.length ? { files: options.files } : {}),
+        ...(options.attachedTexts?.length
+          ? {
+              attachedTexts: options.attachedTexts.map((item) => ({
+                ...(item.source ? { source: item.source } : {}),
+                text: item.text,
+              })),
+            }
+          : {}),
       },
       () => accept()
     );

@@ -32,12 +32,30 @@ const ANDROID_HEAD_PATH =
   "M1 18.5a11 11 0 0 1 22 0zm6.4-3a1.3 1.3 0 1 0 0-2.6 1.3 1.3 0 0 0 0 2.6zm9.2 0a1.3 1.3 0 1 0 0-2.6 1.3 1.3 0 0 0 0 2.6z";
 const ANDROID_ANTENNAE_PATH = "M6.9 11.3 4.3 6.6M17.1 11.3 19.7 6.6";
 
+const QR_MATRIX_CACHE_MAX = 16;
+const qrMatrixCache = new Map<string, ShareQrMatrix>();
+
 export function encodeShareQr(url: string): ShareQrMatrix {
+  const cached = qrMatrixCache.get(url);
+  if (cached) {
+    qrMatrixCache.delete(url);
+    qrMatrixCache.set(url, cached);
+    return cached;
+  }
   const { modules } = QRCode.create(url, {
     errorCorrectionLevel: "H",
     version: SHARE_QR_VERSION,
   });
-  return { size: modules.size, modules: Uint8Array.from(modules.data) };
+  const matrix: ShareQrMatrix = {
+    size: modules.size,
+    modules: Uint8Array.from(modules.data),
+  };
+  if (qrMatrixCache.size >= QR_MATRIX_CACHE_MAX) {
+    const oldest = qrMatrixCache.keys().next().value;
+    if (oldest !== undefined) qrMatrixCache.delete(oldest);
+  }
+  qrMatrixCache.set(url, matrix);
+  return matrix;
 }
 
 function isFinderModule(size: number, row: number, col: number): boolean {

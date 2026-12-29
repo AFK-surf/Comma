@@ -23,6 +23,7 @@ extern "C" fn comma_dir_ready(path : Ptr) -> Int
 extern "C" fn comma_expand_env(path : Ptr, out_len : Ptr) -> Ptr
 extern "C" fn comma_known_local_app_data(out_len : Ptr) -> Ptr
 extern "C" fn comma_disk_free_bytes(path : Ptr) -> Int64
+extern "C" fn comma_win_named_pipe_live(path : Ptr, timeout_ms : Int) -> Int
 
 ///|
 /// The system's reading of the disk that holds `path` (`statvfs` on macOS and Linux, `GetDiskFreeSpaceExW` on Windows:
@@ -42,6 +43,19 @@ pub fn disk_free_reading(path : String) -> Int64 {
 pub fn disk_free_bytes(path : String) -> Int64 {
   let n = disk_free_reading(path)
   if n >= 0L { n } else { -1L }
+}
+
+///|
+/// Probes whether a local Windows Named Pipe (`\\.\pipe\...`) currently has an active listener,
+/// mirroring `systems/station/pion/packages/host_connects/native/live_control_ipc.c:lc_ipc_probe`.
+/// Returns false on non-Windows hosts or when the pipe path is invalid or unreachable.
+pub fn win_named_pipe_live(path : String, timeout_ms~ : Int = 50) -> Bool {
+  if path == "" || path.contains("\u{0}") {
+    return false
+  }
+  let ok = unsafe { comma_win_named_pipe_live(path.as_cstr(), timeout_ms) }
+  let _ = path.length()
+  ok != 0
 }
 
 ///|

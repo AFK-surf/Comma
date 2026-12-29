@@ -227,7 +227,7 @@ config :comma_core,
   # it on.
   proactivity_enabled: false,
   proactivity_user_ids: [],
-  home_spaces_enabled: false,
+  home_spaces_enabled: true,
   home_spaces_user_ids: []
 
 config :comma_core, Comma.Repo,
@@ -298,7 +298,11 @@ config :bridge_for_teams_core,
   comma_team_workspace_adapter: BridgeForTeams.Comma.TeamWorkspaceAdapter
 
 config :billing_stripe, bridge_event_handler: BridgeForTeams.PaidSignup
-config :billing_core, org_auto_topup_callback: BridgeForTeams.OrgAutoTopupWorker
+
+config :billing_core,
+  org_auto_topup_callback: BridgeForTeams.OrgAutoTopupWorker,
+  pool_release_callback: BillingCommerce.TeamWorkspacePool
+
 config :salix_im, teams_access_mod: BillingCore.TeamsAccess
 
 config :salix_web,
@@ -365,7 +369,6 @@ config :billing_core,
 
 config :billing_commerce,
   repo: BillingCore.Repo,
-  vm_resume_waker: BillingCommerce.VMWake.SalixCloudVM,
   cycle_scheduler_enabled: false
 
 config :billing_stripe,
@@ -633,8 +636,6 @@ config :salix_im, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
 # Group chat triage's model call and its read-only investigation Worker (SalixIM.GroupTriage).
 config :salix_im, group_triage_evaluator: SalixWeb.GroupTriageEvaluator
 config :salix_im, group_triage_intake_gate: SalixWeb.GroupTriageIntakeGate
-config :salix_im, group_triage_fork: SalixWeb.GroupTriageFork
-config :salix_im, group_triage_fork_providers: ~w(slack)
 config :salix_im, group_triage_workers_mod: Salix.Bindings.GroupTriageWorkers
 
 config :salix_im, :team_memory_view,
@@ -655,6 +656,7 @@ config :salix_im,
   collaboration_wake_gate_enabled: true
 
 config :salix_im, task_execution_owner_mod: CommaWeb.TaskExecutionOwner
+config :salix_im, wechat_reply_window_mod: CommaWeb.WeChatReplyWindow
 config :salix_im, task_schedule_mod: Salix.Bindings.AgentConversations
 # Signal product integration (docs/messaging-voice.md): the Signal provider
 # reaches accounts through this port, and every account hands its inbound

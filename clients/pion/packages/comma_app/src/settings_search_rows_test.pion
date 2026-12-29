@@ -2,8 +2,8 @@
 // are its pages' rows): on macOS, Windows and Linux, in the desktop app and the browser, in a person's own workspace and
 // a Team's, with Model & API's catalog read, still loading or refused. Each item the search offers is pressed in the
 // search's own results, and the page it opens must have that row. States whose search offers the same items (refused
-// and loading; Windows and Linux) expose the same searchable rows, so the items are pressed in the first of them only,
-// each distinct state in a test of its own.
+// and loading) expose the same searchable rows, so the items are pressed in the first of them only, each distinct state
+// in a test of its own.
 
 import "comma_app_state"
 import "ui"
@@ -123,7 +123,7 @@ fn search_pressed_states() -> Array[(String, comma_app_state::Platform, Bool, Bo
 }
 
 // (how many distinct sets of items the tests below press: each in a test of its own, so they run side by side)
-let search_slots : Int = 8
+let search_slots : Int = 12
 
 // (the `k`th distinct state's items pressed, in a page of its own; none where there is no `k`th)
 fn search_pressed(k : Int) -> Unit {
@@ -176,6 +176,22 @@ test "Settings search: every row it finds is on the page its result opens (state
 
 test "Settings search: every row it finds is on the page its result opens (state 8)" {
   search_pressed(7)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 9)" {
+  search_pressed(8)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 10)" {
+  search_pressed(9)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 11)" {
+  search_pressed(10)
+}
+
+test "Settings search: every row it finds is on the page its result opens (state 12)" {
+  search_pressed(11)
 }
 
 // (expected values: the reviewer's search/electron-search.json, Electron's SettingsPage and createSettingsRegistry at Cue

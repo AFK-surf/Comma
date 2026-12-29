@@ -107,6 +107,7 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
         obs
         subject
         url
+        scope
         closure_text
         prior_advice
         resolution
@@ -116,6 +117,7 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
     result =
       args
       |> new(
+        meta: %{"queued_at_ms" => SystemsClock.system_time(:millisecond)},
         scheduled_at: DateTime.from_unix!(deliver_at_ms, :millisecond),
         unique: [
           period: :infinity,
@@ -143,6 +145,7 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
     result =
       args
       |> new(
+        meta: %{"queued_at_ms" => SystemsClock.system_time(:millisecond)},
         scheduled_at: DateTime.from_unix!(deliver_at_ms, :millisecond),
         unique: [
           period: :infinity,
@@ -188,90 +191,59 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
         } = args,
         opts
       ) do
-    now_ms = SystemsClock.system_time(:millisecond)
+    source = %{"scope" => args["scope"], "source_url" => args["url"]}
 
-    case ProactiveCheck.owner_quiet_hours_until_ms(
-           workspace_id,
-           owner_id,
-           %{},
-           "ordinary",
-           now_ms,
-           group_id: group_id,
-           home_id: home_id
-         ) do
-      quiet_until_ms when is_integer(quiet_until_ms) ->
-        ProactiveCheck.QuietHours.snooze_job(
-          Keyword.get(opts, :job),
-          quiet_until_ms,
-          now_ms,
-          fn ->
-            ProactiveCheck.owner_quiet_hours_until_ms(
-              workspace_id,
-              owner_id,
-              %{},
-              "ordinary",
-              now_ms,
-              group_id: group_id,
-              home_id: home_id
-            )
-          end
+    deliver(group_id, home_id, workspace_id, owner_id, key, source, opts, fn _ ->
+      history =
+        case CommaWeb.ProactiveDirectHome.snapshot_history(group_id, home_id) do
+          {:ok, messages, _tail_seq} -> messages
+          _ -> []
+        end
+
+      locale =
+        CommaWeb.ProactiveOwnerContext.resolve_home_locale(
+          group_id,
+          home_id,
+          history,
+          Comma.Accounts.locale(owner_id)
         )
 
-      nil ->
-        with {:ok, true} <- Proactive.automatic?(group_id, owner_id) do
-          history =
-            case CommaWeb.ProactiveDirectHome.snapshot_history(group_id, home_id) do
-              {:ok, messages, _tail_seq} -> messages
-              _ -> []
-            end
+      text = closure_message_text(args, locale)
+      client_request_id = "close-advice-morning:" <> obs
 
-          locale =
-            CommaWeb.ProactiveOwnerContext.resolve_home_locale(
-              group_id,
-              home_id,
-              history,
-              Comma.Accounts.locale(owner_id)
-            )
-
-          text = closure_message_text(args, locale)
-          client_request_id = "close-advice-morning:" <> obs
-
-          with {:ok, _msg} <-
-                 ConversationServer.append_group_conversation_agent_message(
-                   group_id,
-                   home_id,
-                   router_agent_id,
-                   %{
-                     "content" => [%{"type" => "text", "text" => text}],
-                     "client_request_id" => client_request_id,
-                     "metadata" => %{
-                       "message_type" => "proactive_close_advice",
-                       "proactive_key" => key,
-                       "source_url" => args["url"]
-                     }
-                   }
-                 ),
-               {:ok, _} <-
-                 RouterConversationInput.append_provider_input(
-                   group_id,
-                   "close-advice-morning-ctx:" <> obs,
-                   %{
-                     content:
-                       "Comma posted a morning closure update in Home for previously advised matter " <>
-                         "\"#{args["subject"] || ""}\" (key #{key}): #{text}. " <>
-                         "The matter is already marked handled.",
-                     name: "Comma",
-                     role: "user",
-                     no_wake: true
-                   },
-                   %{"provider" => "comma", "event_type" => "proactive_close_advice"}
-                 ) do
-            :ok
-          end
-        else
-          _ -> :ok
-        end
-    end
+      with {:ok, _msg} <-
+             ConversationServer.append_group_conversation_agent_message(
+               group_id,
+               home_id,
+               router_agent_id,
+               %{
+                 "content" => [%{"type" => "text", "text" => text}],
+                 "client_request_id" => client_request_id,
+                 "metadata" => %{
+                   "message_type" => "proactive_close_advice",
+                   "proactive_key" => key,
+                   "source_url" => args["url"]
+                 }
+               }
+             ),
+           {:ok, _} <-
+             RouterConversationInput.append_provider_input(
+               group_id,
+               "close-advice-morning-ctx:" <> obs,
+               %{
+                 content:
+                   "Comma posted a morning closure update in Home for previously advised matter " <>
+                     "\"#{args["subject"] || ""}\" (key #{key}): #{text}. " <>
+                     "The matter is already marked handled.",
+                 name: "Comma",
+                 role: "user",
+                 no_wake: true
+               },
+               %{"provider" => "comma", "event_type" => "proactive_close_advice"}
+             ) do
+        :ok
+      end
+    end)
   end
 
   def deliver_close_advice(_args, _opts), do: :ok
@@ -290,85 +262,80 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
         },
         opts
       ) do
-    now_ms = SystemsClock.system_time(:millisecond)
+    deliver(group_id, home_id, workspace_id, owner_id, key, command, opts, fn current ->
+      already_done? =
+        is_map(current) and
+          (current["state"] in ~w(handled quiet) or
+             (is_nil(current["pending"]) and
+                request in [current["request_id"] | current["loop_requests"] || []]))
 
-    case ProactiveCheck.owner_quiet_hours_until_ms(
-           workspace_id,
-           owner_id,
-           %{},
-           "ordinary",
-           now_ms,
-           group_id: group_id,
-           home_id: home_id
-         ) do
-      quiet_until_ms when is_integer(quiet_until_ms) ->
-        ProactiveCheck.QuietHours.snooze_job(
-          Keyword.get(opts, :job),
-          quiet_until_ms,
-          now_ms,
-          fn ->
-            ProactiveCheck.owner_quiet_hours_until_ms(
-              workspace_id,
-              owner_id,
-              %{},
-              "ordinary",
-              now_ms,
-              group_id: group_id,
-              home_id: home_id
-            )
+      if already_done? do
+        :ok
+      else
+        ctx = %{group_id: group_id, agent_id: router_agent_id}
+
+        fresh_cmd =
+          Map.put(command, "generation", if(is_map(current), do: current["generation"]))
+
+        with {:ok, prepared} <- HomeMail.retire_completed_task(fresh_cmd, ctx, home_id) do
+          case ConversationServer.mail_interaction(
+                 group_id,
+                 home_id,
+                 owner_id,
+                 router_agent_id,
+                 prepared
+               ) do
+            {:ok, _} ->
+              :ok
+
+            {:error, reason}
+            when reason in [
+                   :mail_source_handled,
+                   :mail_source_changed,
+                   :proactive_disabled
+                 ] ->
+              :ok
+
+            error ->
+              error
           end
-        )
-
-      nil ->
-        with {:ok, true} <- Proactive.automatic?(group_id, owner_id),
-             {:ok, conversation} <- Conversations.get_group_conversation_record(group_id, home_id) do
-          current = MailInteraction.entries(conversation)[key]
-
-          already_done? =
-            is_map(current) and
-              (current["state"] in ~w(handled quiet) or
-                 (is_nil(current["pending"]) and
-                    request in [current["request_id"] | current["loop_requests"] || []]))
-
-          if already_done? do
-            :ok
-          else
-            ctx = %{group_id: group_id, agent_id: router_agent_id}
-
-            fresh_cmd =
-              Map.put(command, "generation", if(is_map(current), do: current["generation"]))
-
-            with {:ok, prepared} <- HomeMail.retire_completed_task(fresh_cmd, ctx, home_id) do
-              case ConversationServer.mail_interaction(
-                     group_id,
-                     home_id,
-                     owner_id,
-                     router_agent_id,
-                     prepared
-                   ) do
-                {:ok, _} ->
-                  :ok
-
-                {:error, reason}
-                when reason in [
-                       :mail_source_handled,
-                       :mail_source_changed,
-                       :proactive_disabled
-                     ] ->
-                  :ok
-
-                error ->
-                  error
-              end
-            end
-          end
-        else
-          _ -> :ok
         end
-    end
+      end
+    end)
   end
 
   def deliver_implicit_watch(_args, _opts), do: :ok
+
+  defp deliver(group, home, workspace, owner, key, source, opts, send) do
+    job = opts[:job]
+
+    queued =
+      job &&
+        (job.meta["queued_at_ms"] ||
+           (job.inserted_at && DateTime.to_unix(job.inserted_at, :millisecond)))
+
+    now = SystemsClock.system_time(:millisecond)
+
+    quiet_until = fn ->
+      ProactiveCheck.owner_quiet_hours_until_ms(workspace, owner, %{}, "ordinary", now,
+        group_id: group,
+        home_id: home
+      )
+    end
+
+    with {:ok, true} <- Proactive.automatic?(group, owner),
+         {:ok, conversation} <- Conversations.get_group_conversation_record(group, home),
+         current = MailInteraction.entries(conversation)[key],
+         false <- MailInteraction.scope_suppressed?(conversation, owner, current, queued),
+         false <- MailInteraction.scope_suppressed?(conversation, owner, source, queued) do
+      case quiet_until.() do
+        nil -> send.(current)
+        until_ms -> ProactiveCheck.QuietHours.snooze_job(job, until_ms, now, quiet_until)
+      end
+    else
+      _ -> :ok
+    end
+  end
 
   @doc false
   def closure_message_text(args, locale) do

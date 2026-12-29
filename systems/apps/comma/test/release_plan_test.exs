@@ -344,6 +344,36 @@ defmodule Comma.ReleasePlanTest do
     refute id in production.pendingIDs
   end
 
+  test "the release catalog digest changes when shipped meter prices change" do
+    for {kind, unit} <- [
+          {"image", "image"},
+          {"video", "second"},
+          {"audio", "second"},
+          {"3d", "request"}
+        ] do
+      catalog = %{
+        batch_version: 1,
+        entries: [
+          %{
+            resource_kind: kind,
+            provider: "fixture",
+            sku: "generation",
+            component: "output",
+            meter_unit: unit,
+            effective_at: "2026-12-29T00:00:00Z",
+            usd_micros_per_unit: "1.50"
+          }
+        ]
+      }
+
+      digest = Comma.ReleasePlan.catalog_digest(JSON.encode!(catalog))
+      refute digest == Comma.ReleasePlan.catalog_digest()
+
+      refute digest ==
+               Comma.ReleasePlan.catalog_digest(JSON.encode!(%{catalog | batch_version: 2}))
+    end
+  end
+
   test "local seed is pending only when the catalog projection differs" do
     assert {:ok, current} = Comma.ReleasePlan.plan(facts: fn -> facts() end)
     refute "comma-local-seed" in current.pendingIDs

@@ -151,10 +151,17 @@ struct SalixCarriers {
   seed : Bytes
   mut sockets : Array[SalixSocket]
   routes : SalixRoutes
+  mut pkt_drops : Int
 }
 
 fn SalixCarriers::new(tcp : TcpWaiter, roots : Roots, seed : Bytes) -> SalixCarriers {
-  SalixCarriers::{ tcp, roots, seed, sockets: [], routes: SalixRoutes::new() }
+  SalixCarriers::{ tcp, roots, seed, sockets: [], routes: SalixRoutes::new(), pkt_drops: 0 }
+}
+
+fn SalixCarriers::take_pkt_drops(self : SalixCarriers) -> Int {
+  let n = self.pkt_drops
+  self.pkt_drops = 0
+  n
 }
 
 /// Opens a socket named `id` at `address` with `ticket` (`<id>.<secret>`), for the operation `op`.
@@ -201,9 +208,15 @@ fn SalixCarriers::close(self : SalixCarriers, now : Int64) -> Unit {
   for s in self.sockets { if s.registered { self.uncarry(s.id, now) } else { s.until = now } }
 }
 
-fn SalixSocket::put(self : SalixSocket, frame : Bytes) -> Unit {
-  if self.registered && !self.closing && self.link.unsent_bytes < salix_unsent_most {
+fn SalixSocket::put(self : SalixSocket, frame : Bytes) -> Bool {
+  if !self.registered || self.closing {
+    return false
+  }
+  if self.link.unsent_bytes < salix_unsent_most {
     let _ = self.link.send(websocket::Message::Binary(frame))
+    false
+  } else {
+    true
   }
 }
 
@@ -219,11 +232,19 @@ fn SalixCarriers::send(self : SalixCarriers, to : Bytes, data : Bytes) -> Unit {
   let on = self.routes.of_peer(to)
   for s in self.sockets {
     if s.id == on {
-      s.put(frame)
+      if s.put(frame) {
+        if self.pkt_drops == 0 { the_gate.mark_stats_dirty() }
+        self.pkt_drops = self.pkt_drops + 1
+      }
       return
     }
   }
-  for s in self.sockets { s.put(frame) }
+  for s in self.sockets {
+    if s.put(frame) {
+      if self.pkt_drops == 0 { the_gate.mark_stats_dirty() }
+      self.pkt_drops = self.pkt_drops + 1
+    }
+  }
 }
 
 /// What came on the sockets: the packets go to `into`, each with its peer's id, and what became of a socket to `said`.

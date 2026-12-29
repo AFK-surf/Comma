@@ -71,13 +71,16 @@ defmodule SalixAgent.Tools.ImRouter do
               {:ok, %{connects: [map()], manuals: map()}} | {:error, term()}
   # Trusted producer contract: no connection, tenant, role or runtime data.
   @callback builtin_provider_manual(String.t()) :: {:ok, map()} | {:error, term()}
+  @callback mark_task_image_generation(String.t(), String.t()) ::
+              :ok | {:ok, term()} | {:error, term()}
 
   @optional_callbacks builtin_provider_manual: 1,
                       provider_manual: 2,
                       provider_manual: 3,
                       group_providers: 1,
                       list_connects: 2,
-                      discovery_catalog: 2
+                      discovery_catalog: 2,
+                      mark_task_image_generation: 2
 
   @doc """
   Invoke one provider API. `args` is
@@ -1340,7 +1343,8 @@ defmodule SalixAgent.Tools.ImRouter do
   defp operation_id(provider, api),
     do: "im_api." <> provider <> "." <> String.replace_prefix(api, provider <> ".", "")
 
-  defp provider_tool_context(ctx) when is_map(ctx) do
+  @doc false
+  def provider_tool_context(ctx) when is_map(ctx) do
     activation_source_ids = correlated_source_message_ids(ctx)
     scoped_source_ids = scoped_source_message_ids(ctx)
     source_message_id = current_source_message_id(ctx, scoped_source_ids)
@@ -1386,7 +1390,10 @@ defmodule SalixAgent.Tools.ImRouter do
       "local_account_binding" => ctx[:local_account_binding],
       # Set only by `SalixAgent.WorkerTaskFailureReport`: the message says the
       # Worker stopped without a result, and is no result.
-      "worker_task_failure" => ctx[:worker_task_failure]
+      "worker_task_failure" => ctx[:worker_task_failure],
+      # Resolved once in trusted agent context so IM inline <UI> persistence
+      # uses the exact same boolean (including explicit false) as draft streaming.
+      "intelligent_ui_enabled" => SalixStore.IntelligentUI.enabled?(ctx)
     }
     |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" or value == [] end)
     |> Map.new()

@@ -40,6 +40,7 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     DashboardMembers,
     DashboardModelAccounts,
     DashboardOnboardingWizard,
+    DashboardTeamOnboarding,
     DashboardPersonalLinks,
     DashboardPlugins,
     DashboardProjects,
@@ -1004,6 +1005,19 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         &DashboardSwarmConnections.create_slack(&1, &2, &3, &4, params)
       )
 
+  def create_project_slack_connect_from_config_token(
+        conn,
+        %{"org" => slug, "id" => id} = params
+      ),
+      do:
+        swarm_action(
+          conn,
+          slug,
+          id,
+          201,
+          &DashboardSwarmConnections.create_slack_from_config_token(&1, &2, &3, &4, params)
+        )
+
   def set_project_im_connect_enablement(
         conn,
         %{"org" => slug, "id" => id, "connect_id" => connect} = params
@@ -1040,6 +1054,39 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         id,
         &DashboardSwarmConnections.run_slack_checks(&1, &2, &3, &4, connect)
       )
+
+  def run_project_slack_bot_checks(conn, %{"org" => slug, "id" => id, "connect_id" => connect}),
+    do:
+      swarm_action(
+        conn,
+        slug,
+        id,
+        &DashboardSwarmConnections.run_slack_bot_checks(&1, &2, &3, &4, connect)
+      )
+
+  def list_project_slack_public_channels(
+        conn,
+        %{"org" => slug, "id" => id, "connect_id" => connect}
+      ),
+      do:
+        swarm_action(
+          conn,
+          slug,
+          id,
+          &DashboardSwarmConnections.list_slack_public_channels(&1, &2, &3, &4, connect)
+        )
+
+  def join_project_slack_channels(
+        conn,
+        %{"org" => slug, "id" => id, "connect_id" => connect} = params
+      ),
+      do:
+        swarm_action(
+          conn,
+          slug,
+          id,
+          &DashboardSwarmConnections.join_slack_channels(&1, &2, &3, &4, connect, params)
+        )
 
   def create_project_signal_claim(conn, %{"org" => slug, "id" => id}),
     do: swarm_action(conn, slug, id, 201, &DashboardSwarmConnections.create_signal_claim/4)
@@ -1272,6 +1319,15 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
         &DashboardSwarmTasks.set_schedule_paused(&1, &2, &3, &4, schedule, false)
       )
 
+  def update_project_loop(conn, %{"org" => slug, "id" => id, "loop_id" => loop} = params),
+    do:
+      swarm_action(
+        conn,
+        slug,
+        id,
+        &DashboardSwarmLoops.update_trigger(&1, &2, &3, &4, loop, params)
+      )
+
   def pause_project_loop(conn, params), do: manage_project_loop(conn, params, :pause)
   def resume_project_loop(conn, params), do: manage_project_loop(conn, params, :resume)
   def end_project_loop(conn, params), do: manage_project_loop(conn, params, :end)
@@ -1381,9 +1437,20 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
          {:ok, data} <- action.(org, user, project, role) do
       send_ok(conn, data, status)
     else
-      :not_found -> org_not_found(conn)
-      :project_not_found -> project_not_found(conn)
-      {:error, status, code, message, details} -> send_error(conn, status, code, message, details)
+      :not_found ->
+        org_not_found(conn)
+
+      :project_not_found ->
+        project_not_found(conn)
+
+      {:error, 429, code, message, %{"retry_after" => retry_after} = details}
+      when is_integer(retry_after) and retry_after > 0 ->
+        conn
+        |> Plug.Conn.put_resp_header("retry-after", Integer.to_string(retry_after))
+        |> send_error(429, code, message, details)
+
+      {:error, status, code, message, details} ->
+        send_error(conn, status, code, message, details)
     end
   end
 
@@ -2320,6 +2387,20 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
           conn.assigns[:current_auth_session]
         )
       )
+
+  # ---- Standalone team onboarding ----
+
+  def team_onboarding(conn, %{"org" => slug}) do
+    org_action(conn, slug, 200, fn org, user, role ->
+      DashboardTeamOnboarding.show(org, user, role)
+    end)
+  end
+
+  def ensure_team_onboarding_swarm(conn, %{"org" => slug}) do
+    org_action(conn, slug, 200, fn org, user, role ->
+      DashboardTeamOnboarding.ensure_swarm(org, user, role)
+    end)
+  end
 
   # ---- First-run onboarding wizard (outside any organization) ----
 

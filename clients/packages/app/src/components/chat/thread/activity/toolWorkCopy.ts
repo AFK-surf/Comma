@@ -88,6 +88,7 @@ const workCopy = {
   automation: ["chat_tool_automation", "chat_tool_automation_failed"],
   image: ["chat_tool_image", "chat_tool_image_failed"],
   video: ["chat_tool_video", "chat_tool_video_failed"],
+  sound: ["chat_tool_sound", "chat_tool_sound_failed"],
   audio: ["chat_tool_audio", "chat_tool_audio_failed"],
   page: ["chat_tool_page", "chat_tool_page_failed"],
   devices: ["chat_tool_devices", "chat_tool_devices_failed"],

@@ -1,0 +1,213 @@
+// A real Network.framework connection through a loopback TCP relay. Stopping
+// just one direction leaves the peer free to send Close, a bad frame, or FIN.
+import "comma_tls"
+
+enum VoicePeerEnd {
+  Close
+  BadFrame
+  Fin
+  Hangup
+  Next
+}
+
+fn voice_relay(w : World, from : Int, to : Int, stop : AtomicInt) -> Unit {
+  while stop.load() != 2 {
+    if stop.load() == 1 {
+      sleep_ms(w, 2)
+    } else if comma_tls::plain_readable(from, 10) {
+      let b = tcp_read(w, from, 65536)
+      if b == "" || tcp_write(w, to, b) < 0 { break }
+    }
+  }
+}
+
+// Fill eight real 16 KiB slots. Require progress first, then a full queue
+// on consecutive polls. Every successful refill resets the observation.
+fn voice_fill_writer(w : World, q : VoiceOutboundQueue) -> Unit {
+  let block = VoiceOutMsg::Binary(Bytes::new(16384).to_imm())
+  let mut full = 0
+  let mut queued = 0
+  for _ in 0..<2500 {
+    if q.intr.fired() { break }
+    if q.mu.with_lock(fn(st : OutboundState) { st.control.length() }) < 8 {
+      debug_assert(q.push_control(block), "queue still open")
+      queued = queued + 1
+      full = 0
+    } else {
+      // This is the only producer while the relay is paused. A dequeue
+      // leaves a free slot. Confirm it stays full across 200 ms in two
+      // waits so coalesced short sleeps cannot add up to the write limit.
+      if queued > 8 && full >= 2 { return }
+      sleep_ms(w, if full == 1 { 198 } else { 2 })
+      full = full + 1
+    }
+  }
+  abort("writer never stalled, queued \{queued}")
+}
+
+fn voice_peer_end(w : World, listener : comma_tls::TestTlsListener, how : VoicePeerEnd) -> Unit {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, l)
+  let events : Channel[NetEvent] = Channel::new(8)
+  let audio : Channel[VoiceAudioCmd] = Channel::new(8)
+  let queues : Channel[VoiceOutboundQueue] = Channel::new(1)
+  let hangup : Channel[Int] = Channel::new(1)
+  let exited : Channel[Int] = Channel::new(1)
+  let stop_read = AtomicInt::new(0)
+  let stop_write = AtomicInt::new(0)
+  let mut in_time = false
+  let mut interrupted = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let mgr = VoiceSocketManager::new(override_ch=Some(audio), insecure_tls_for_test=true)
+      scope(w, fn(cs : Scope) -> Unit {
+        mgr.open(w, cs, events, 72, port, "wss://127.0.0.1:\{port}/voice", "", "open")
+        match mgr.active_q {
+          Some(q) => queues.send(q)
+          None => abort("voice socket did not start")
+        }
+        if how is VoicePeerEnd::Hangup {
+          debug_assert(hangup.recv_timeout(8000L) is Ok(Some(1)), "hangup requested")
+          mgr.send_text(72, "end")
+          mgr.close_call(true)
+        }
+      })
+      unregister_call_override(port)
+      exited.send(1)
+    })
+    let q = match queues.recv() { Some(x) => x; None => abort("no queue") }
+    debug_assert(comma_tls::plain_readable(l, 5000), "client connected")
+    let a = tcp_accept(w, l)
+    let b = tcp_connect(w, "127.0.0.1", listener.port)
+    let guard_peer = comma_tls::SockDeadline::arm(b, 12000)
+    scope(w, fn(relays : Scope) -> Unit {
+      spawn(relays, fn() -> Unit { voice_relay(w, a, b, stop_read) })
+      spawn(relays, fn() -> Unit { voice_relay(w, b, a, stop_write) })
+      let server = match comma_tls::test_tls_accept(w, listener) {
+        Ok(c) => c
+        Err(e) => abort(e)
+      }
+      let mut head = ""
+      while !head.ends_with("\r\n\r\n") {
+        let data = comma_tls::test_tls_read(w, server)
+        debug_assert(data.length() > 0 && head.length() < 16384, "HTTP upgrade")
+        head = head + data.to_string()
+      }
+      let send = fn(data : Bytes) -> Unit {
+        debug_assert(comma_tls::test_tls_write(w, server, data) == Ok(data.length()), "TLS server write")
+      }
+      send(ws_test_accept_resp(ws_test_header(head, "sec-websocket-key")).to_bytes())
+      debug_assert(events.recv_timeout(4000L) is Ok(Some(NetEvent::VoiceCallOpened(72))), "opened")
+      debug_assert(audio.recv_timeout(2000L) is Ok(Some(VoiceAudioCmd::Start(_))), "started")
+      let parser = voice_ws_server_parser(Bytes::new(0))
+      let next = fn() -> WsFrame {
+        while true {
+          match parser.next_event() {
+            Ok(Some(WsParseStep::Frame(frame))) => return frame
+            Ok(Some(_)) => ()
+            Ok(None) => {
+              let data = comma_tls::test_tls_read(w, server)
+              debug_assert(data.length() > 0, "expected a client frame")
+              parser.feed(data)
+            }
+            Err((_, why)) => abort(why)
+          }
+        }
+        abort("no client frame")
+      }
+      debug_assert(next() is WsFrame::Text("open"), "opening frame")
+      if how is VoicePeerEnd::Hangup {
+        // A quiet read must outlast the write limit.
+        debug_assert(!(exited.recv_timeout(1200L) is Ok(Some(_))), "idle WebSocket stays open")
+      }
+      if !(how is VoicePeerEnd::Next) {
+        stop_read.store(1)
+        voice_fill_writer(w, q)
+        debug_assert(comma_tls::plain_readable(a, 0), "client data still queued at the peer")
+      }
+      match how {
+        VoicePeerEnd::Close => send(ws_encode_server_frame(8, ws_close_payload(Some(4001)).concat("bye".to_bytes())))
+        VoicePeerEnd::BadFrame => send(ws_encode_server_frame_ex(true, 1, 1, Bytes::new(0)))
+        VoicePeerEnd::Fin => { let _ = tcp_shutdown_write(w, a) }
+        VoicePeerEnd::Hangup => {
+          // A short stall that clears must preserve the connection.
+          stop_read.store(0)
+          debug_assert(q.push_control(VoiceOutMsg::Text("drained")), "send after the pause")
+          while true {
+            match next() {
+              WsFrame::Binary(_) => ()
+              WsFrame::Text("drained") => break
+              _ => abort("missing frame after the pause")
+            }
+          }
+          hangup.send(1)
+          debug_assert(next() is WsFrame::Text("end"), "session end before close")
+          debug_assert(next() is WsFrame::Closed(1000, ""), "one local close")
+          send(ws_encode_server_frame(8, ws_close_payload(Some(1000))))
+        }
+        VoicePeerEnd::Next => {
+          send(ws_encode_server_frame(1, "again".to_bytes()))
+          debug_assert(events.recv_timeout(2000L) is Ok(Some(NetEvent::VoiceCallMessage(72, "again"))), "next connection reads")
+          send(ws_encode_server_frame(8, ws_close_payload(Some(1000))))
+        }
+      }
+      // Keep the peer stopped through interrupt and exit. On failure,
+      // release the relay before joining it.
+      for _ in 0..<275 {
+        if q.intr.fired() { break }
+        sleep_ms(w, 2)
+      }
+      interrupted = q.intr.fired()
+      in_time = exited.recv_timeout(1500L) is Ok(Some(1))
+      if !in_time { q.intr.fire() }
+      stop_read.store(2)
+      stop_write.store(2)
+      comma_tls::test_tls_close(w, server)
+    })
+    let _ = guard_peer.disarm()
+    tcp_close(w, a)
+    tcp_close(w, b)
+    debug_assert(in_time || (exited.recv_timeout(1500L) is Ok(Some(1))), "writer stuck even after releasing the relay")
+  })
+  tcp_close(w, l)
+  debug_assert(interrupted, "reader's watchdog fired before the write fallback")
+  debug_assert(in_time, "scope must end before the peer disconnects")
+  match how {
+    VoicePeerEnd::Close => debug_assert(events.try_recv() is Ok(Some(NetEvent::VoiceCallClosed(72, 4001, "bye"))), "peer close")
+    VoicePeerEnd::BadFrame => debug_assert(events.try_recv() is Ok(Some(NetEvent::VoiceCallClosed(72, 1002, "websocket reserved RSV bits set"))), "protocol error")
+    VoicePeerEnd::Fin => debug_assert(events.try_recv() is Ok(Some(NetEvent::VoiceCallClosed(72, 1006, ""))), "one-way EOF")
+    VoicePeerEnd::Hangup => {
+      match audio.try_recv() {
+        Ok(Some(VoiceAudioCmd::Stop(gen))) => debug_assert(gen == port, "local hangup stops the right call")
+        _ => abort("missing local stop")
+      }
+    }
+    VoicePeerEnd::Next => debug_assert(events.try_recv() is Ok(Some(NetEvent::VoiceCallClosed(72, 1000, ""))), "next connection closes")
+  }
+  debug_assert(!(events.try_recv() is Ok(Some(_))) && !(audio.try_recv() is Ok(Some(_))), "no duplicate or spurious remote close")
+}
+
+fn check_voice_peer_end(w : World, how : VoicePeerEnd) -> Unit {
+  if !comma_tls::secure_backend().starts_with("Apple ") { return }
+  debug_assert(!comma_tls::duplex_tls_supported(), "exercise run_mactls_ws")
+  with_voice_tls_listener(w, fn(listener : comma_tls::TestTlsListener) -> Unit {
+    voice_peer_end(w, listener, how)
+    voice_peer_end(w, listener, VoicePeerEnd::Next)
+  })
+}
+
+test "voice macOS TLS: peer Close during a blocked send preserves code and reason once, then reconnects" (w : World) {
+  check_voice_peer_end(w, VoicePeerEnd::Close)
+}
+
+test "voice macOS TLS: protocol error during a blocked send reports 1002 once, then reconnects" (w : World) {
+  check_voice_peer_end(w, VoicePeerEnd::BadFrame)
+}
+
+test "voice macOS TLS: one-way FIN during a blocked send reports 1006 once, then reconnects" (w : World) {
+  check_voice_peer_end(w, VoicePeerEnd::Fin)
+}
+
+test "voice macOS TLS: idle read and brief write stall survive, local hangup stops once, then reconnects" (w : World) {
+  check_voice_peer_end(w, VoicePeerEnd::Hangup)
+}

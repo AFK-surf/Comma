@@ -97,11 +97,10 @@ test "shortcut recording: another modifier starts an app chord again; its modifi
   t.dispose()
 }
 
-test "shortcut recording: a global chord goes with its last modifier; it takes no bracket" {
+test "shortcut recording: a global chord commits when its last modifier is let go; it takes no bracket" {
   set_locale(comma_i18n::Locale::En)
   let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts)
   let title = msg("settings_open_comma")
-  let first = m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)
   sr_record(m, t, title)
   t.hold_mods(ui::mod_cmd + ui::mod_alt)
   sr_key(m, "BracketLeft", "cmd+alt")
@@ -114,10 +113,35 @@ test "shortcut recording: a global chord goes with its last modifier; it takes n
   t.run_for(50.0)
   debug_assert(sr_caps(t, title).1, "a modifier still held: held still")
   t.hold_mods(0)
+  t.run_for(100.0)
+  let kept_open = m.pref(comma_app_state::open_comma_pref, "")
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "last modifier let go: recorded")
+  debug_assert(kept_open == "Alt+Cmd+J", "global chord kept: \{kept_open}")
+  t.dispose()
+}
+
+test "shortcut recording: Windows global Ctrl+Shift+Space commits when modifiers release before Space" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(tasks=[], platform=comma_app_state::Platform::Windows)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::KeyboardShortcuts))
+  let t = page(m)
+  t.run_for(300.0)
+  let title = msg("settings_debug_point_to_ask_title")
+  sr_record(m, t, title)
+  t.hold_mods(ui::mod_ctrl + ui::mod_shift_key)
+  sr_key(m, "Space", "ctrl+shift")
   t.run_for(50.0)
-  debug_assert(!sr_caps(t, title).1, "the last let go: waiting again")
-  sr_up(m, "KeyJ")
-  debug_assert(m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) == first, "nothing kept")
+  debug_assert(sr_caps(t, title).1, "Ctrl+Shift+Space preview held")
+  t.hold_mods(ui::mod_shift_key)
+  t.run_for(20.0)
+  debug_assert(sr_caps(t, title).1, "Ctrl released first: still held")
+  t.hold_mods(0)
+  t.run_for(100.0)
+  let saved_pa = m.pref(comma_app_state::point_to_ask_pref, "")
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "Shift released before Space: committed")
+  debug_assert(saved_pa == "Ctrl+Shift+Space", "Windows Point to Ask saved: \{saved_pa}")
+  sr_up(m, "Space")
+  debug_assert(m.pref(comma_app_state::point_to_ask_pref, "") == "Ctrl+Shift+Space", "late Space key-up keeps saved chord")
   t.dispose()
 }
 
@@ -143,10 +167,11 @@ test "shortcut recording: Quick Chat's double tap is one modifier alone: not two
     tap([ui::mod_alt, ui::mod_alt + ui::mod_shift_key, ui::mod_alt], false)
     debug_assert(kept() == "", "two held: no tap")
     tap([ui::mod_alt], true)
-    debug_assert(kept() == "", "a key pressed with it: no tap")
+    debug_assert(kept() == "Alt+U", "a key pressed with it commits the chord, never a tap: \{kept()}")
+    sr_record(m, t, title)
     if platform == comma_app_state::Platform::Windows {
       tap([ui::mod_cmd], false)
-      debug_assert(kept() == "", "the Windows key: the system's")
+      debug_assert(kept() == "Alt+U", "the Windows key: the system's")
     }
     tap([ui::mod_alt], false)
     debug_assert(kept() == "tap:alt", "one alone: \{kept()}")

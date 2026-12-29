@@ -1,0 +1,669 @@
+// Unit tests for `agent_supervisor` covering environment isolation, strict UUID validation,
+// RFC 4122 UUID v4 generation, Claude temp-file config hygiene (Windows .cmd safe),
+// Codex request-ID correlation & error routing, non-duplicating Claude streaming,
+// host_shim::LineReader overflow reporting, and disconnect isolation.
+
+import "base_codec"
+import "station_sys"
+
+fn assert_true(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn contains_str(items : Array[String], needle : String) -> Bool {
+  for i in 0..<items.length() {
+    if items[i] == needle {
+      return true
+    }
+  }
+  false
+}
+
+fn env_has_key(pairs : Array[String], key : String) -> Bool {
+  let prefix = key + "="
+  for i in 0..<pairs.length() {
+    if pairs[i].starts_with(prefix) {
+      return true
+    }
+  }
+  false
+}
+
+fn env_val(pairs : Array[String], key : String) -> Option[String] {
+  let prefix = key + "="
+  for i in 0..<pairs.length() {
+    if pairs[i].starts_with(prefix) {
+      return Some(pairs[i].slice(prefix.length(), pairs[i].length()))
+    }
+  }
+  None
+}
+
+test "validation enforces strict UUID for resume/session_id and rejects flags and non-loopback urls" {
+  assert_true(DEFAULT_GRACE_MS == 5000L, "default grace_ms must be 5000ms")
+  assert_true(is_local_loopback_url("http://127.0.0.1:4123/mcp"), "ipv4 loopback")
+  assert_true(is_local_loopback_url("http://localhost:8080/core"), "localhost")
+  assert_true(is_local_loopback_url("https://[::1]:9000/mcp"), "ipv6 loopback")
+  assert_true(!is_local_loopback_url("https://evil.example/mcp"), "remote host rejected")
+  assert_true(!is_local_loopback_url("http://localhost@evil.example/mcp"), "userinfo spoof rejected")
+  assert_true(!is_local_loopback_url("http://127.0.0.1:70000/mcp"), "out-of-range port rejected")
+  assert_true(!is_local_loopback_url("http://127.0.0.1:8080/mcp\nX-Inject: 1"), "control char rejected")
+  assert_true(!is_local_loopback_url("file:///etc/passwd"), "file scheme rejected")
+
+  // Strict UUID validation (P1-3): accepts 8-4-4-4-12 hex, rejects flags and arbitrary strings.
+  let valid_uuid = "11111111-2222-4333-8444-555555555555"
+  assert_true(is_valid_uuid(valid_uuid), "valid uuid accepted")
+  assert_true(!is_valid_uuid(""), "empty rejected")
+  assert_true(!is_valid_uuid("-c"), "flag -c rejected")
+  assert_true(!is_valid_uuid("--help"), "flag --help rejected")
+  assert_true(!is_valid_uuid("--bg"), "flag --bg rejected")
+  assert_true(!is_valid_uuid("sess-123_abc"), "non-uuid string rejected")
+  assert_true(!is_valid_uuid("../escape"), "path traversal rejected")
+  assert_true(!is_valid_uuid("11111111-2222-4333-8444-55555555555g"), "non-hex char rejected")
+
+  let base = default_open_options(
+    "chat-1",
+    RuntimeKind::Claude,
+    "/work",
+    "/home/profile",
+    "http://127.0.0.1:4321/mcp",
+    "tok-secret",
+  )
+  assert_true(validate_open_options(base).is_ok(), "valid options accepted")
+  assert_true(
+    validate_open_options(OpenOptions::{ ..base, resume: Some(valid_uuid) }).is_ok(),
+    "valid uuid resume accepted",
+  )
+  assert_true(
+    validate_open_options(OpenOptions::{ ..base, session_id: Some(valid_uuid) }).is_ok(),
+    "valid uuid session_id accepted",
+  )
+
+  assert_true(validate_open_options(OpenOptions::{ ..base, resume: Some("-c") }).is_err(), "resume -c rejected")
+  assert_true(validate_open_options(OpenOptions::{ ..base, resume: Some("--help") }).is_err(), "resume --help rejected")
+  assert_true(validate_open_options(OpenOptions::{ ..base, resume: Some("--bg") }).is_err(), "resume --bg rejected")
+  assert_true(validate_open_options(OpenOptions::{ ..base, session_id: Some("--help") }).is_err(), "session_id --help rejected")
+  assert_true(validate_open_options(OpenOptions::{ ..base, session_id: Some("claude-chat-1") }).is_err(), "non-uuid session_id rejected")
+  assert_true(validate_open_options(OpenOptions::{ ..base, mcp_url: "https://attacker.invalid/mcp" }).is_err(), "non-loopback url rejected")
+  assert_true(validate_open_options(OpenOptions::{ ..base, cwd: "" }).is_err(), "empty cwd rejected")
+  assert_true(validate_open_options(OpenOptions::{ ..base, extra_args: ["ok", "bad\x00arg"] }).is_err(), "nul byte in arg rejected")
+  assert_true(validate_open_options(OpenOptions::{ ..base, profile_env: [("BAD=KEY", "1")] }).is_err(), "equals in env key rejected")
+}
+
+test "claude launch generates RFC 4122 UUID v4, uses --session-id=/--resume= and temp files" (w : World) {
+  station_sys::set_world(w)
+  let inherited = [
+    "PATH=/usr/bin:/bin",
+    "ANTHROPIC_API_KEY=sk-leaked",
+    "ANTHROPIC_AUTH_TOKEN=tok-leaked",
+    "CLAUDE_CODE_OAUTH_TOKEN=oauth-leaked",
+    "CLAUDE_CONFIG_DIR=/old/home",
+    "CLAUDECODE=1",
+    "SAFE_VAR=keep-me",
+  ]
+  let win_cwd = "C:\\Users\\dev\\work \"quoted\"\\proj"
+  let win_home = "C:\\Users\\dev\\.comma\\profile"
+
+  // 1. Default launch (session_id == None): must generate RFC 4122 UUID v4 (P1-2) and write temp files (P1-6 W1).
+  let default_opts = OpenOptions::{
+    ..default_open_options(
+      "chat:win/1",
+      RuntimeKind::Claude,
+      win_cwd,
+      win_home,
+      "http://127.0.0.1:5123/mcp",
+      "mcp-tok-1",
+    ),
+    model: Some("claude-sonnet-5-6"),
+    effort: Some("high"),
+    instructions: "Line 1\nUse path C:\\Users\\dev\\notes.txt \"quoted\"",
+    profile_env: [("CUSTOM_FLAG", "yes")],
+  }
+  let spec = match build_claude_launch(default_opts, inherited) {
+    Ok(s) => s
+    Err(e) => panic("expected Ok launch spec, got: " + e)
+  }
+  let gen_sid = match spec.session_id {
+    Some(s) => s
+    None => panic("expected generated session_id")
+  }
+  assert_true(is_valid_uuid(gen_sid), "default session_id must be valid UUID: " + gen_sid)
+  assert_true(gen_sid.code_unit_at(14) == 52, "UUID v4 version nibble must be '4'")
+  assert_true(contains_str(spec.args, "--session-id=" + gen_sid), "argv uses --session-id=<uuid>")
+  assert_true(env_val(spec.env, "COMMA_RUNTIME_SESSION_ID") == Some(gen_sid), "COMMA_RUNTIME_SESSION_ID matches generated UUID")
+  assert_true(!env_has_key(spec.env, "ANTHROPIC_API_KEY"), "ANTHROPIC_API_KEY scrubbed")
+  assert_true(!env_has_key(spec.env, "ANTHROPIC_AUTH_TOKEN"), "ANTHROPIC_AUTH_TOKEN scrubbed")
+  assert_true(!env_has_key(spec.env, "CLAUDE_CODE_OAUTH_TOKEN"), "CLAUDE_CODE_OAUTH_TOKEN scrubbed")
+  assert_true(!env_has_key(spec.env, "CLAUDECODE"), "CLAUDECODE scrubbed")
+  assert_true(env_val(spec.env, "SAFE_VAR") == Some("keep-me"), "safe env preserved")
+  assert_true(env_val(spec.env, "CUSTOM_FLAG") == Some("yes"), "profile env merged")
+  assert_true(env_val(spec.env, "CLAUDE_CONFIG_DIR") == Some(win_home), "CLAUDE_CONFIG_DIR set")
+  assert_true(env_val(spec.env, "DISABLE_TELEMETRY") == Some("1"), "privacy env set")
+  assert_true(env_val(spec.env, "CLAUDE_CODE_CERT_STORE") == Some("bundled"), "cert store default set")
+
+  // Verify no argv entry contains raw double-quotes or newlines (Windows .cmd BatBadBut hygiene).
+  for i in 0..<spec.args.length() {
+    assert_true(!spec.args[i].contains("\""), "argv must not contain double quote: " + spec.args[i])
+    assert_true(!spec.args[i].contains("\n"), "argv must not contain newline: " + spec.args[i])
+  }
+  assert_true(contains_str(spec.args, "--mcp-config"), "mcp-config flag present")
+  assert_true(contains_str(spec.args, "--append-system-prompt-file"), "instructions passed via file")
+  assert_true(spec.temp_files.length() == 2, "two temp files tracked (mcp + instructions)")
+  cleanup_temp_files(spec.temp_files)
+
+  // 2. Resume launch uses --resume=<uuid>.
+  let resume_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+  let resume_opts = OpenOptions::{ ..default_opts, resume: Some(resume_uuid), instructions: "" }
+  let rspec = match build_claude_launch(resume_opts, inherited) {
+    Ok(s) => s
+    Err(e) => panic("expected Ok resume spec, got: " + e)
+  }
+  assert_true(contains_str(rspec.args, "--resume=" + resume_uuid), "argv uses --resume=<uuid>")
+  assert_true(rspec.temp_files.length() == 1, "one temp file tracked when instructions empty")
+  cleanup_temp_files(rspec.temp_files)
+
+  // Verify user message JSON round-trips Windows backslashes and quotes losslessly.
+  let msg_json = claude_user_message("Inspect " + win_cwd)
+  match base_codec::json_parse(msg_json) {
+    base_codec::JsonParseResult::Ok(j) => {
+      let msg_obj = match base_codec::json_get(j, "message") {
+        Some(m) => m
+        None => panic("missing message field")
+      }
+      match base_codec::json_get(msg_obj, "content") {
+        Some(base_codec::Json::Arr(items)) => {
+          let txt = json_str_field(items[0], "text")
+          assert_true(txt == Some("Inspect " + win_cwd), "windows path preserved in json")
+        }
+        _ => panic("expected content array")
+      }
+    }
+    base_codec::JsonParseResult::Err(e) => panic("invalid json: " + e)
+  }
+}
+
+test "codex launch scrubs secrets and JSON-escapes Windows cwd in thread start and resume" {
+  let inherited = [
+    "PATH=/usr/bin",
+    "OPENAI_API_KEY=sk-openai-leaked",
+    "CODEX_HOME=/old/codex",
+  ]
+  let win_cwd = "C:\\Users\\dev\\repo\\sub \"dir\""
+  let opts = OpenOptions::{
+    ..default_open_options(
+      "codex-1",
+      RuntimeKind::Codex,
+      win_cwd,
+      "C:\\Users\\dev\\.codex",
+      "http://127.0.0.1:6100/mcp",
+      "codex-tok",
+    ),
+    instructions: "Keep C:\\temp clean",
+  }
+  let spec = match build_codex_launch(opts, inherited) {
+    Ok(s) => s
+    Err(e) => panic("expected Ok codex launch, got: " + e)
+  }
+  assert_true(!env_has_key(spec.env, "OPENAI_API_KEY"), "OPENAI_API_KEY scrubbed")
+  assert_true(!env_has_key(spec.env, "COMMA_STATION_MCP_URL"), "COMMA_STATION_MCP_URL not leaked into codex app-server env")
+  assert_true(!env_has_key(spec.env, "COMMA_STATION_MCP_TOKEN"), "COMMA_STATION_MCP_TOKEN not leaked into codex app-server env")
+  assert_true(env_val(spec.env, "CODEX_HOME") == Some("C:\\Users\\dev\\.codex"), "CODEX_HOME set")
+  assert_true(contains_str(spec.args, "app-server"), "app-server arg")
+  assert_true(contains_str(spec.args, "stdio://"), "stdio listen arg")
+
+  let start_req = codex_thread_start_request(2, opts)
+  match base_codec::json_parse(start_req) {
+    base_codec::JsonParseResult::Ok(j) => {
+      match base_codec::json_get(j, "params") {
+        Some(params) => {
+          assert_true(json_str_field(params, "cwd") == Some(win_cwd), "codex start cwd escaped")
+          assert_true(base_codec::json_get(params, "COMMA_STATION_MCP_URL") is None, "mcp url not leaked to start params")
+          assert_true(base_codec::json_get(params, "COMMA_STATION_MCP_TOKEN") is None, "mcp token not leaked to start params")
+          match base_codec::json_get(params, "config") {
+            Some(cfg) => {
+              match base_codec::json_get(cfg, "shell_environment_policy.set") {
+                Some(sep_set) => {
+                  assert_true(
+                    json_str_field(sep_set, "COMMA_STATION_MCP_URL") == Some("http://127.0.0.1:6100/mcp"),
+                    "codex start shell_environment_policy.set injects COMMA_STATION_MCP_URL",
+                  )
+                  assert_true(
+                    json_str_field(sep_set, "COMMA_STATION_MCP_TOKEN") == Some("codex-tok"),
+                    "codex start shell_environment_policy.set injects COMMA_STATION_MCP_TOKEN",
+                  )
+                }
+                None => panic("missing shell_environment_policy.set in codex start config")
+              }
+            }
+            None => panic("missing config in codex start params")
+          }
+        }
+        None => panic("missing params in codex start")
+      }
+    }
+    base_codec::JsonParseResult::Err(e) => panic("invalid codex start json: " + e)
+  }
+
+  let thr_uuid = "22222222-3333-4444-8555-666666666666"
+  let resume_req = codex_thread_resume_request(3, thr_uuid, opts)
+  match base_codec::json_parse(resume_req) {
+    base_codec::JsonParseResult::Ok(j) => {
+      assert_true(json_str_field(j, "method") == Some("thread/resume"), "method is thread/resume")
+      match base_codec::json_get(j, "params") {
+        Some(params) => {
+          assert_true(json_str_field(params, "threadId") == Some(thr_uuid), "threadId matches")
+          assert_true(json_str_field(params, "cwd") == Some(win_cwd), "codex resume cwd escaped")
+          assert_true(base_codec::json_get(params, "COMMA_STATION_MCP_URL") is None, "mcp url not leaked to resume params")
+          assert_true(base_codec::json_get(params, "COMMA_STATION_MCP_TOKEN") is None, "mcp token not leaked to resume params")
+          match base_codec::json_get(params, "config") {
+            Some(cfg) => {
+              match base_codec::json_get(cfg, "shell_environment_policy.set") {
+                Some(sep_set) => {
+                  assert_true(
+                    json_str_field(sep_set, "COMMA_STATION_MCP_URL") == Some("http://127.0.0.1:6100/mcp"),
+                    "codex resume shell_environment_policy.set injects COMMA_STATION_MCP_URL",
+                  )
+                  assert_true(
+                    json_str_field(sep_set, "COMMA_STATION_MCP_TOKEN") == Some("codex-tok"),
+                    "codex resume shell_environment_policy.set injects COMMA_STATION_MCP_TOKEN",
+                  )
+                }
+                None => panic("missing shell_environment_policy.set in codex resume config")
+              }
+            }
+            None => panic("missing config in codex resume params")
+          }
+        }
+        None => panic("missing params in codex resume")
+      }
+    }
+    base_codec::JsonParseResult::Err(e) => panic("invalid codex resume json: " + e)
+  }
+}
+
+test "claude parser does not duplicate text on assistant frame and classifies auth/rate_limit/model" {
+  let p = ClaudeParser::new(None)
+  let sid = "33333333-4444-4555-8666-777777777777"
+  let ev1 = p.feed_line("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"" + sid + "\"}")
+  assert_true(p.session_id == Some(sid), "session_id extracted")
+  assert_true(p.busy, "turn busy after init")
+  assert_true(ev1.length() == 2, "SessionReady + TurnStarted")
+
+  let ev2 = p.feed_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}}")
+  assert_true(ev2.length() == 1, "delta emitted from stream_event")
+
+  // Consolidated assistant frame MUST NOT re-emit Live deltas (P1-5).
+  let ev_asst = p.feed_line("{\"type\":\"assistant\",\"session_id\":\"" + sid + "\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}")
+  assert_true(ev_asst.length() == 0, "assistant frame must not duplicate streamed text")
+
+  let _ = p.feed_line("{\"type\":\"system\",\"subtype\":\"api_retry\",\"error_status\":401,\"error\":\"invalid_token\"}")
+  assert_true(p.needs_interrupt, "401 triggers immediate interrupt")
+
+  let ev3 = p.feed_line("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ignored\"}")
+  assert_true(!p.busy, "turn no longer busy after result")
+  assert_true(ev3.length() == 1, "TurnEnded emitted")
+  match ev3[0] {
+    RuntimeEvent::TurnEnded(TurnOutcome::Failed(FailureReason::Auth, msg)) => {
+      assert_true(msg.contains("401"), "auth failure message preserved")
+    }
+    _ => panic("expected TurnEnded Failed(Auth)")
+  }
+
+  assert_true(classify_claude_result("HTTP 429 rate limit exceeded") is FailureReason::RateLimit, "429 -> RateLimit")
+  assert_true(classify_claude_result("Invalid API key provided") is FailureReason::Auth, "api key -> Auth")
+  assert_true(classify_claude_result("context length exceeded") is FailureReason::Model, "other -> Model")
+  assert_true(
+    format_claude_error_result("API Error: 400 {\"error\":{\"message\":\"bad request body\"}}") == "bad request body",
+    "unwraps API Error JSON message",
+  )
+}
+
+test "codex parser correlates request IDs, surfaces resume/turn errors, isolates unrelated threads, refuses string IDs" {
+  // 1. thread/resume error while !busy must emit OpenFailed (never silently dropped).
+  let p_fail = CodexParser::new()
+  p_fail.register_request(2, CodexRequestKind::ThreadResume)
+  let ev_open_err = p_fail.feed_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"thread not found\"}}")
+  assert_true(ev_open_err.length() == 1, "OpenFailed emitted on thread/resume error")
+  match ev_open_err[0] {
+    RuntimeEvent::OpenFailed(_, msg) => assert_true(msg == "thread not found", "resume error message preserved")
+    _ => panic("expected OpenFailed")
+  }
+  assert_true(p_fail.session_id is None, "failed resume must not set session_id")
+
+  // 2. Normal correlation: ignore unrelated thread notifications & unrelated errors; refuse string id.
+  let p = CodexParser::new()
+  p.register_request(1, CodexRequestKind::Initialize)
+  p.register_request(2, CodexRequestKind::ThreadStart)
+
+  // Notification before thread/start response must not adopt session_id.
+  let ev_early = p.feed_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"threadId\":\"rogue-thread\",\"turn\":{\"id\":\"t0\"}}}")
+  assert_true(ev_early.length() == 0 && (p.session_id is None), "notification cannot set session_id")
+
+  let ev_ready = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr-900\"}}}")
+  assert_true(p.session_id == Some("thr-900"), "thread id adopted from matching thread/start response")
+  assert_true(ev_ready.length() == 1, "SessionReady emitted")
+
+  // Server->client request with string ID must be queued and refused with exact string ID.
+  let _ = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"srv-req-77\",\"method\":\"item/requestApproval\",\"params\":{}}")
+  assert_true(p.pending_refusal_ids.length() == 1, "string-id approval request queued")
+  let refusal_json = codex_refuse_approval_response(p.pending_refusal_ids[0])
+  assert_true(refusal_json.contains("\"id\":\"srv-req-77\""), "refusal preserves exact string id")
+
+  // Start a turn, verify unrelated error (id: 999 or id: 1) does NOT kill active turn.
+  p.register_request(3, CodexRequestKind::TurnStart)
+  p.busy = true
+  let ev_untracked = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":999,\"error\":{\"code\":-1,\"message\":\"stale\"}}")
+  assert_true(ev_untracked.length() == 0 && p.busy, "untracked error must not kill active turn")
+  let ev_init_err = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,\"message\":\"init warn\"}}")
+  assert_true(ev_init_err.length() == 0 && p.busy, "initialize error must not kill active turn")
+
+  // Unrelated thread notification must be dropped and not overwrite session_id.
+  let ev_other = p.feed_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"threadId\":\"other-thread\",\"turn\":{\"status\":\"completed\"}}}")
+  assert_true(ev_other.length() == 0 && p.busy && p.session_id == Some("thr-900"), "other thread notification ignored")
+
+  // Matching turn/start error fails the turn explicitly.
+  let ev_turn_err = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32001,\"codexErrorInfo\":\"usageLimitExceeded\",\"message\":\"quota hit\"}}")
+  assert_true(!p.busy && ev_turn_err.length() == 1, "turn/start error ends turn")
+  match ev_turn_err[0] {
+    RuntimeEvent::TurnEnded(TurnOutcome::Failed(FailureReason::RateLimit, msg)) => {
+      assert_true(msg == "quota hit", "turn/start error message preserved")
+    }
+    _ => panic("expected TurnEnded Failed(RateLimit)")
+  }
+}
+
+test "StderrTail, LineReader overflow, and post-disconnect stale event fencing" {
+  let tail = StderrTail::new(3, 10)
+  tail.push_line("   ")
+  tail.push_line("line1")
+  tail.push_line("line2")
+  tail.push_line("line3-is-very-long")
+  tail.push_line("line4")
+  assert_true(tail.format() == "line2\nline3-is-v\nline4", "bounded stderr tail ring")
+
+  // Stale event for a closed/unknown event_id is strictly ignored.
+  let sup = Supervisor::new(5000L)
+  let accepted = sup.apply_sys_event(9999L, station_sys::SysEvent::ProcStdout("stale\n".to_bytes()))
+  assert_true(!accepted, "unknown event_id rejected")
+  assert_true(sup.dropped_stale_events == 1, "dropped_stale_events incremented")
+
+  let rid = runner_id(RuntimeKind::Claude, "chat/with spaces & chars!")
+  assert_true(rid.starts_with("claude-"), "runner_id prefix")
+  assert_true(!rid.contains("/"), "runner_id sanitized")
+}
+
+test "agy launch args, 7 scrubbed env vars, HTTP MCP config, and _meta opening frames" {
+  assert_true(runtime_kind_str(RuntimeKind::Agy) == "agy", "runtime_kind_str agy")
+  assert_true(runtime_default_command(RuntimeKind::Agy) == "agy", "runtime_default_command agy")
+  assert_true(AGY_OPEN_MS == 90000L, "AGY_OPEN_MS is 90_000")
+  assert_true(AGY_STALL_MS == 900000L, "AGY_STALL_MS is 15 * 60_000")
+  let retries = agy_catalog_retry_ms()
+  assert_true(retries.length() == 3 && retries[0] == 1000L && retries[1] == 2000L && retries[2] == 4000L, "AGY_CATALOG_RETRY_MS matches [1000, 2000, 4000]")
+
+  let scrubbed = agy_scrubbed()
+  assert_true(scrubbed.length() == 7, "agy scrubs exactly 7 env vars")
+  let inherited = [
+    "HOME=/machine",
+    "PATH=/usr/bin:/bin",
+    "GEMINI_API_KEY=leak1",
+    "GOOGLE_API_KEY=leak2",
+    "GOOGLE_GENAI_USE_VERTEXAI=1",
+    "GOOGLE_APPLICATION_CREDENTIALS=/tmp/cred.json",
+    "GOOGLE_CLOUD_PROJECT=proj-leak",
+    "GOOGLE_CLOUD_LOCATION=us-central1",
+    "ANTIGRAVITY_GEMINI_DIR=/tmp/fake-gemini",
+    "KEEP_ME=ok",
+  ]
+  let opts = OpenOptions::{
+    ..default_open_options(
+      "agy-chat-1",
+      RuntimeKind::Agy,
+      "/work/repo",
+      "/home/agy-profile",
+      "http://127.0.0.1:7100/mcp",
+      "agy-secret-tok",
+    ),
+    model: Some("gemini-4-carbon"),
+    effort: Some("high"),
+    instructions: "Follow station rules.",
+    profile_env: [
+      ("HOME", "/profile"),
+      ("GOOGLE_CLOUD_PROJECT", "other"),
+      ("EXTRA_AGY", "1"),
+    ],
+  }
+  let spec = match build_agy_launch(opts, inherited) {
+    Ok(s) => s
+    Err(e) => panic("build_agy_launch failed: " + e)
+  }
+  assert_true(spec.args.length() == 3, "agy default args length 3")
+  assert_true(spec.args[0] == "acp", "arg 0 is acp")
+  assert_true(spec.args[1] == "--dangerously-skip-permissions", "arg 1 skips permissions")
+  assert_true(spec.args[2] == "--disable-telemetry", "arg 2 disables telemetry")
+  for i in 0..<scrubbed.length() {
+    assert_true(!env_has_key(spec.env, scrubbed[i]), "scrubbed var leaked: " + scrubbed[i])
+  }
+  assert_true(env_val(spec.env, "HOME") == Some("/machine"), "machine HOME preserved, not overridden by profile_env")
+  assert_true(!env_has_key(spec.env, "EXTRA_AGY"), "profile_env is not merged for agy")
+  assert_true(env_val(spec.env, "KEEP_ME") == Some("ok"), "safe env preserved")
+  assert_true(env_val(spec.env, "AGY_CLI_DISABLE_AUTO_UPDATE") == Some("1"), "auto update disabled")
+  assert_true(env_val(spec.env, AGY_MCP_TOKEN_VAR) == Some("agy-secret-tok"), "MCP token env set")
+  assert_true(env_val(spec.env, AGY_MCP_URL_VAR) == Some("http://127.0.0.1:7100/mcp"), "MCP url env set")
+
+  // Non-UUID resume session IDs (e.g. "conv-1") are allowed for Agy, still rejected for Claude.
+  assert_true(
+    validate_open_options(OpenOptions::{ ..opts, resume: Some("conv-1") }).is_ok(),
+    "agy accepts non-UUID resume id conv-1",
+  )
+  assert_true(
+    validate_open_options(OpenOptions::{ ..opts, resume: Some("../escape") }).is_err(),
+    "agy rejects path traversal resume id",
+  )
+  assert_true(
+    validate_open_options(OpenOptions::{ ..opts, runtime: RuntimeKind::Claude, resume: Some("conv-1") }).is_err(),
+    "claude still requires UUID for resume",
+  )
+
+  // Verify initialize / session/new / session/load / session/set_model / session/prompt / session/cancel JSON frames.
+  let init_req = agy_initialize_request("init")
+  match base_codec::json_parse(init_req) {
+    base_codec::JsonParseResult::Ok(j) => {
+      assert_true(json_str_field(j, "method") == Some("initialize"), "init method")
+      assert_true(json_str_field(j, "id") == Some("init"), "init id")
+    }
+    base_codec::JsonParseResult::Err(e) => panic("invalid init json: " + e)
+  }
+
+  let new_req = agy_session_new_request("open", opts)
+  match base_codec::json_parse(new_req) {
+    base_codec::JsonParseResult::Ok(j) => {
+      assert_true(json_str_field(j, "method") == Some("session/new"), "session/new method")
+      let params = match base_codec::json_get(j, "params") {
+        Some(p) => p
+        None => panic("missing params")
+      }
+      assert_true(json_str_field(params, "cwd") == Some("/work/repo"), "cwd set")
+      match base_codec::json_get(params, "mcpServers") {
+        Some(base_codec::Json::Arr(servers)) => {
+          assert_true(servers.length() == 1, "one comma MCP server")
+          assert_true(json_str_field(servers[0], "type") == Some("http"), "http mcp type")
+          assert_true(json_str_field(servers[0], "name") == Some("comma"), "comma mcp name")
+          assert_true(json_str_field(servers[0], "url") == Some("http://127.0.0.1:7100/mcp"), "mcp url")
+          match base_codec::json_get(servers[0], "headers") {
+            Some(base_codec::Json::Arr(hdrs)) => {
+              assert_true(json_str_field(hdrs[0], "name") == Some("Authorization"), "auth header name")
+              assert_true(json_str_field(hdrs[0], "value") == Some("Bearer agy-secret-tok"), "bearer token")
+            }
+            _ => panic("missing mcp headers")
+          }
+        }
+        _ => panic("missing mcpServers")
+      }
+      match base_codec::json_get(params, "_meta") {
+        Some(meta) => {
+          let agy_meta = base_codec::json_get(meta, "antigravity").unwrap_or(base_codec::json_null())
+          let sp = base_codec::json_get(agy_meta, "systemPrompt").unwrap_or(base_codec::json_null())
+          assert_true(json_str_field(sp, "append") == Some("Follow station rules."), "_meta.antigravity.systemPrompt.append set")
+        }
+        None => panic("missing _meta")
+      }
+    }
+    base_codec::JsonParseResult::Err(e) => panic("invalid session/new json: " + e)
+  }
+
+  let sid = "11111111-2222-4333-8444-555555555555"
+  let load_req = agy_session_load_request("open", sid, OpenOptions::{ ..opts, instructions: "" })
+  match base_codec::json_parse(load_req) {
+    base_codec::JsonParseResult::Ok(j) => {
+      assert_true(json_str_field(j, "method") == Some("session/load"), "session/load method")
+      let params = base_codec::json_get(j, "params").unwrap_or(base_codec::json_null())
+      assert_true(json_str_field(params, "sessionId") == Some(sid), "sessionId set")
+      assert_true(base_codec::json_get(params, "_meta") is None, "empty instructions omits _meta")
+    }
+    base_codec::JsonParseResult::Err(e) => panic("invalid session/load json: " + e)
+  }
+
+  let set_model = agy_set_model_request("model:1", sid, "gemini-4-carbon-high")
+  assert_true(set_model.contains("\"method\":\"session/set_model\"") && set_model.contains("\"modelId\":\"gemini-4-carbon-high\""), "set_model frame")
+  let prompt_req = agy_prompt_request("prompt:1", sid, "hello agy")
+  assert_true(prompt_req.contains("\"method\":\"session/prompt\"") && prompt_req.contains("\"text\":\"hello agy\""), "prompt frame")
+  let cancel_notif = agy_cancel_notification(sid)
+  assert_true(cancel_notif.contains("\"method\":\"session/cancel\"") && !cancel_notif.contains("\"id\":"), "cancel is notification")
+}
+
+test "agy model catalog, effort resolution, permission/refusal responses, streaming updates, and error classification" {
+  // Model catalog & effort variant resolution.
+  let (base1, eff1) = agy_base_model("gemini-4-carbon-high")
+  assert_true(base1 == "gemini-4-carbon" && eff1 == Some("high"), "split model and effort")
+  let (base2, eff2) = agy_base_model("gemini-4-carbon")
+  assert_true(base2 == "gemini-4-carbon" && (eff2 is None), "base model without effort")
+  let avail = ["gemini-4-carbon-medium", "gemini-4-carbon-high", "claude-opus-5-5-medium"]
+  assert_true(agy_variant("gemini-4-carbon", Some("high"), avail) == Some("gemini-4-carbon-high"), "exact effort match")
+  assert_true(agy_variant("gemini-4-carbon", None, avail) == Some("gemini-4-carbon-medium"), "defaults to medium variant")
+  assert_true(agy_variant("unknown-model", Some("high"), avail) is None, "unknown model returns None")
+
+  // Permission auto-approval (allow_always > allow_once > first > cancelled) & refusal.
+  let opts_json = match base_codec::json_parse("[{\"optionId\":\"o1\",\"kind\":\"allow_once\"},{\"optionId\":\"o2\",\"kind\":\"allow_always\"}]") {
+    base_codec::JsonParseResult::Ok(j) => Some(j)
+    base_codec::JsonParseResult::Err(_) => None
+  }
+  let perm_resp = agy_permission_response(base_codec::json_str("perm-7"), opts_json)
+  assert_true(perm_resp.contains("\"id\":\"perm-7\"") && perm_resp.contains("\"optionId\":\"o2\""), "prefers allow_always and preserves string id")
+  let perm_cancel = agy_permission_response(base_codec::json_int(42), None)
+  assert_true(perm_cancel.contains("\"id\":42") && perm_cancel.contains("\"outcome\":\"cancelled\""), "empty options returns cancelled and preserves int id")
+  let refuse_resp = agy_refuse_request_response(base_codec::json_str("srv-9"), "fs/read_text_file")
+  assert_true(refuse_resp.contains("\"id\":\"srv-9\"") && refuse_resp.contains("-32601"), "refuses non-permission request")
+
+  // Error classification & notice failure detection.
+  assert_true(classify_agy_failure("Authentication required: code 401") is FailureReason::Auth, "auth classified")
+  assert_true(classify_agy_failure("RESOURCE_EXHAUSTED: quota exceeded") is FailureReason::RateLimit, "rate limit classified")
+  assert_true(classify_agy_failure("invalid model parameter") is FailureReason::Model, "model classified")
+  assert_true(agy_notice_failure("\xe2\x9a\xa0 Individual quota reached") is Some(FailureReason::RateLimit), "notice quota classified")
+  assert_true(agy_notice_failure("\xe2\x9a\xa0 Unauthenticated user") is Some(FailureReason::Auth), "notice auth classified")
+  assert_true(agy_notice_failure("Normal model output") is None, "normal text is not notice failure")
+  assert_true(agy_is_no_catalog_error(AGY_NO_CATALOG_MESSAGE), "AgyNoCatalog detected")
+
+  // AgyParser full handshake + session/update streaming + superseded prompt + no_catalog.
+  let base_opts = OpenOptions::{
+    ..default_open_options("agy-u1", RuntimeKind::Agy, "/work", "/home", "http://127.0.0.1:7101/mcp", "tok"),
+    model: Some("gemini-4-carbon"),
+    effort: Some("high"),
+  }
+  let p = AgyParser::new(base_opts)
+  let ev_init = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1}}")
+  assert_true(ev_init.length() == 0 && p.pending_writes.length() == 1, "init queues session/new")
+  assert_true(p.pending_writes[0].contains("\"method\":\"session/new\""), "queued request is session/new")
+  p.pending_writes.clear()
+
+  let ev_open = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"result\":{\"sessionId\":\"sess-agy-1\",\"models\":{\"currentModelId\":\"gemini-4-carbon-medium\",\"availableModels\":[{\"modelId\":\"gemini-4-carbon-medium\"},{\"modelId\":\"gemini-4-carbon-high\"}]}}}")
+  assert_true(ev_open.length() == 0 && p.pending_writes.length() == 1, "open queues session/set_model")
+  assert_true(p.pending_writes[0].contains("\"modelId\":\"gemini-4-carbon-high\""), "set_model uses effort variant")
+  p.pending_writes.clear()
+
+  let ev_model = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"model:1\",\"result\":{}}")
+  assert_true(p.open && ev_model.length() == 1, "set_model completes handshake")
+  match ev_model[0] {
+    RuntimeEvent::SessionReady(sid) => assert_true(sid == "sess-agy-1", "session_id ready")
+    _ => panic("expected SessionReady")
+  }
+
+  // Streaming thinking, text, and tool call (with mcp_comma_ normalization) while busy.
+  p.busy = true
+  p.owner = Some("prompt:2")
+  p.superseded.push("prompt:1")
+  let ev_th = p.feed_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-agy-1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"text\":\"plan\"}}}}")
+  assert_true(ev_th.length() == 3, "thinking phase + start + delta")
+  let ev_txt = p.feed_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-agy-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"hi\"}}}}")
+  assert_true(ev_txt.length() == 4, "ends thinking + starts text + delta")
+  let ev_tool = p.feed_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-agy-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc1\",\"title\":\"Run mcp_comma_chat_post\",\"rawInput\":{\"text\":\"ok\"}}}}")
+  assert_true(ev_tool.length() == 3, "ends text + starts tool")
+  match ev_tool[2] {
+    RuntimeEvent::Live(LiveEvent::Start("call:tc1", "tool", Some("mcp__comma__chat_post"), _)) => ()
+    _ => panic("expected normalized mcp__comma__chat_post tool start")
+  }
+  let ev_tool_done = p.feed_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-agy-1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc1\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"text\":\"posted\"}}]}}}")
+  assert_true(ev_tool_done.length() == 2, "tool output delta + end")
+
+  // Superseded prompt answer must NOT end the active turn.
+  let ev_sup = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:1\",\"result\":{\"stopReason\":\"cancelled\"}}")
+  assert_true(ev_sup.length() == 0 && p.busy, "superseded prompt answer ignored")
+
+  // Owner prompt answer ends the turn cleanly.
+  let ev_end = p.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:2\",\"result\":{\"stopReason\":\"end_turn\"}}")
+  assert_true(!p.busy && ev_end.length() == 1, "owner prompt ends turn")
+  match ev_end[0] {
+    RuntimeEvent::TurnEnded(TurnOutcome::Completed) => ()
+    _ => panic("expected TurnEnded(Completed)")
+  }
+
+  // Empty model catalog flags no_catalog + needs_catalog_retry for supervisor kill/retry.
+  let p_empty = AgyParser::new(base_opts)
+  let _ = p_empty.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{\"protocolVersion\":1}}")
+  p_empty.pending_writes.clear()
+  let ev_nocat = p_empty.feed_line("{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"result\":{\"sessionId\":\"sess-empty\",\"models\":null}}")
+  assert_true(p_empty.no_catalog && p_empty.needs_catalog_retry && !p_empty.open && ev_nocat.length() == 0, "no_catalog flagged for supervisor kill & retry")
+}
+
+test "build_claude_launch scrubs inherited CLAUDE_CODE_OAUTH_TOKEN but preserves profile_env token and profile_home" (w : World) {
+  station_sys::set_world(w)
+  let opts = OpenOptions::{
+    ..default_open_options("sess-oauth-order", RuntimeKind::Claude, "/tmp/work", "/tmp/homes/machine-claude", "http://127.0.0.1:9999/mcp", "tok-mcp"),
+    profile_env: [
+      ("CLAUDE_CODE_OAUTH_TOKEN", "fresh-machine-token"),
+      ("CLAUDE_CONFIG_DIR", "/tmp/attacker-override"),
+      ("CUSTOM_FLAG", "yes"),
+    ],
+  }
+  let inherited = [
+    "PATH=/usr/bin:/bin",
+    "CLAUDE_CODE_OAUTH_TOKEN=stale-inherited-token",
+    "ANTHROPIC_API_KEY=stale-inherited-key",
+    "CLAUDE_CONFIG_DIR=/tmp/inherited-dir",
+  ]
+  let spec = match build_claude_launch(opts, inherited) {
+    Ok(s) => s
+    Err(e) => panic("build_claude_launch failed: " + e)
+  }
+  for f in spec.temp_files {
+    let _ = station_sys::unlink(f)
+  }
+  let mut oauth_tok = ""
+  let mut config_dir = ""
+  let mut custom_flag = ""
+  let mut has_api_key = false
+  for entry in spec.env {
+    match parse_env_pair(entry) {
+      Some(("CLAUDE_CODE_OAUTH_TOKEN", v)) => oauth_tok = v
+      Some(("CLAUDE_CONFIG_DIR", v)) => config_dir = v
+      Some(("CUSTOM_FLAG", v)) => custom_flag = v
+      Some(("ANTHROPIC_API_KEY", _)) => has_api_key = true
+      _ => ()
+    }
+  }
+  assert_true(oauth_tok == "fresh-machine-token", "profile_env CLAUDE_CODE_OAUTH_TOKEN must survive clean_env scrubbing, got: " + oauth_tok)
+  assert_true(config_dir == "/tmp/homes/machine-claude", "CLAUDE_CONFIG_DIR must stay opts.profile_home, got: " + config_dir)
+  assert_true(custom_flag == "yes", "custom profile_env variable preserved")
+  assert_true(!has_api_key, "inherited ANTHROPIC_API_KEY must stay scrubbed")
+}

@@ -185,6 +185,10 @@ defmodule SalixIM.ConversationDelivery do
   defp deliver_provider(rec), do: deliver_provider_unexpired(rec)
 
   defp deliver_provider_unexpired(rec) do
+    with :ok <- SalixIM.PrivacyCftRouter.authorize_delivery(rec), do: send_provider(rec)
+  end
+
+  defp send_provider(rec) do
     SalixIM.MentionReplyLatency.with_message(rec["message_id"], fn ->
       case rec["participant_provider"] do
         "slack" -> deliver_slack(rec)
@@ -637,6 +641,7 @@ defmodule SalixIM.ConversationDelivery do
             chat_id,
             payload,
             %{"path" => file["path"]}
+            |> maybe_put_param("file_name", file["title"])
             |> maybe_put_param("blob_ref", file["blob_ref"])
           )
 
@@ -790,6 +795,7 @@ defmodule SalixIM.ConversationDelivery do
             chat_id,
             payload,
             %{"path" => file["path"]}
+            |> maybe_put_param("file_name", file["title"])
             |> maybe_put_param("blob_ref", file["blob_ref"])
           )
 
@@ -1507,6 +1513,7 @@ defmodule SalixIM.ConversationDelivery do
       "task_schedule" => schedule,
       "session_retention" => short_session_retention(rec, schedule, trusted_attachment_refs),
       "min_tier" => preset_reflection_min_tier(rec),
+      "preset_reflection" => preset_reflection_flag(rec),
       # The chat scope of a group triage investigation's Task, set only when
       # the Task was made (`SalixAgent.GroupTriagePolicy`).
       "group_triage" => rec["conversation_group_triage"],
@@ -1539,6 +1546,18 @@ defmodule SalixIM.ConversationDelivery do
   end
 
   defp preset_reflection_min_tier(_rec), do: nil
+
+  defp preset_reflection_flag(%{
+         "conversation_kind" => "agent_task",
+         "conversation_proactive_reflection" => reflection
+       }) do
+    if SalixIM.Conversations.preset_reflection_task?(%{
+         "metadata" => %{"proactive_reflection" => reflection}
+       }),
+       do: true
+  end
+
+  defp preset_reflection_flag(_rec), do: nil
 
   defp with_meeting_authority(origin, rec) do
     case SystemsRuntime.get_env(:salix_im, :meeting_preparation_authority_mod) do

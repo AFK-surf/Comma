@@ -309,14 +309,23 @@ defmodule SalixAgent.ModelChoice do
   def media(value, tenant_id) do
     with {:ok, record} <- record(value, tenant_id),
          {:ok, settings} <- SalixAgent.MediaSettings.get() do
+      codex_serves? = SalixAgent.AccountPool.codex_serves?(tenant_id, value)
+
       image_config =
-        if SalixAgent.AccountPool.codex_serves?(tenant_id, value),
+        if codex_serves?,
           do: codex_image_config(tenant_id),
           else: settings["image_config"] || %{}
+
+      # Platform image_ops_config never overrides a Tenant's own Codex image pool.
+      image_ops_config =
+        if codex_serves?,
+          do: %{},
+          else: platform_image_ops_config(settings["image_ops_config"])
 
       {:ok,
        %{
          "image_config" => image_config,
+         "image_ops_config" => image_ops_config,
          "video_config" => settings["video_config"] || %{},
          "supports_images" => record["supports_images"] == true,
          "vision_describer_config" => settings["vision_describer_config"] || %{},
@@ -324,6 +333,19 @@ defmodule SalixAgent.ModelChoice do
        }}
     end
   end
+
+  defp platform_image_ops_config(%{} = ops) do
+    Enum.reduce(ops, %{}, fn
+      {op, cfg}, acc when is_map(cfg) ->
+        sanitized = Map.drop(cfg, ["credential_scope", "account_pool_tenant"])
+        if map_size(sanitized) > 0, do: Map.put(acc, op, sanitized), else: acc
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp platform_image_ops_config(_), do: %{}
 
   # The Tenant's Codex subscription pool owns this route: the pool tenant
   # comes from the Agent's Tenant, never from user-supplied fields.

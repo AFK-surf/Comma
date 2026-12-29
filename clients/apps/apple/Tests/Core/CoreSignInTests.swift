@@ -19,13 +19,16 @@ final class CoreSignInTests: XCTestCase {
         directories = []
     }
 
-    private func start(_ server: FakeServer, custody: SessionCustody, google: any GoogleIdentityTokens = GoogleSignInSheet()) async throws -> (CommaStore, CoreRuntime) {
+    private func start(_ server: FakeServer, custody: SessionCustody,
+                       google: any GoogleIdentityTokens = GoogleSignInSheet(),
+                       apple: (any AppleIdentityTokens)? = nil) async throws -> (CommaStore, CoreRuntime) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let downloads = directory.appendingPathComponent("downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         directories.append(directory)
         let runtime = try CoreRuntime.make(custody: custody, dataDirectory: directory.appendingPathComponent("core"),
-                                           downloadRoot: downloads, configuration: server.configuration, google: google)
+                                           downloadRoot: downloads, configuration: server.configuration,
+                                           google: google, apple: apple)
         runtimes.append(runtime)
         let store = CommaStore(configuration: AppConfiguration(baseURL: URL(string: server.origin)!, credentialService: "CoreSignInTests"),
                                runtime: runtime, workspacePreferences: UserDefaults(suiteName: UUID().uuidString)!)
@@ -228,9 +231,178 @@ final class CoreSignInTests: XCTestCase {
         XCTAssertEqual(upload.authorization, "Bearer kept_secret")
         XCTAssertTrue(String(decoding: upload.raw, as: UTF8.self).contains("hello"))
     }
+
+    /// When the Keychain is unreadable at launch (`indeterminate`), tapping Google/Apple/Email must not misreport
+    /// `.googleLinked` / `.appleLinked` or issue network requests; once readable again, `retrySession()` recovers.
+    func testUnreadableKeychainDoesNotReportProviderLinkedAndRecoversOnRetry() async throws {
+        let server = FakeServer()
+        server.on("POST", "/v1/comma/auth/google/attempt", json: ["platform": "ios", "attempt_id": "gla_ios_rec", "client_id": "ios-client", "nonce": "server-nonce"])
+        server.on("POST", "/v1/comma/auth/google", json: session("recovered_secret"))
+        let record = FlakyRecord(readFailure: KeychainError.status(-25308))
+        let custody = try SessionCustody(record: record, apiOrigin: server.origin)
+        let google = GoogleTokenFixture { _, _ in "recovered-id-token" }
+        let (store, runtime) = try await start(server, custody: custody, google: google)
+
+        await phase(runtime.core, "indeterminate")
+        await until { store.sessionProblem == .storage }
+
+        let googleProblem = await store.signInWithGoogle()
+        XCTAssertNil(googleProblem)
+        let appleProblem = await store.signInWithApple()
+        XCTAssertNil(appleProblem)
+        let emailProblem = await store.requestEmailCode(email: "peng@example.com")
+        XCTAssertNil(emailProblem)
+
+        XCTAssertEqual(store.sessionProblem, .storage)
+        XCTAssertTrue(server.requests("POST", "/v1/comma/auth/google/attempt").isEmpty)
+        XCTAssertTrue(server.requests("POST", "/v1/comma/auth/apple/attempt").isEmpty)
+        XCTAssertTrue(server.requests("POST", "/v1/comma/auth/email/login").isEmpty)
+
+        record.setReadFailure(nil)
+        await store.retrySession()
+        await phase(runtime.core, "signed_out")
+        await until { store.sessionProblem == nil }
+
+        let signInProblem = await store.signInWithGoogle()
+        XCTAssertNil(signInProblem)
+        await until { store.session != nil }
+        XCTAssertEqual(custody.identity()?.userId, "user-1")
+    }
+
+    /// Real server 409 `provider_already_linked` on Google sign-in and Google link verification still maps to `.googleLinked`.
+    func testRealServerGoogleProviderAlreadyLinkedStillReportsGoogleLinked() async throws {
+        let server = FakeServer()
+        server.on("POST", "/v1/comma/auth/google/attempt", json: ["platform": "ios", "attempt_id": "gla_ios_409", "client_id": "ios-client", "nonce": "nonce"])
+        server.on("POST", "/v1/comma/auth/google", status: 409, json: ["error": "provider_already_linked"])
+        let custody = try SessionCustody(record: MemoryRecord(), apiOrigin: server.origin)
+        let (store, runtime) = try await start(server, custody: custody, google: GoogleTokenFixture { _, _ in "google-token" })
+
+        await phase(runtime.core, "signed_out")
+        let problem = await store.signInWithGoogle()
+        XCTAssertEqual(problem, .googleLinked)
+
+        server.on("POST", "/v1/comma/auth/google", json: ["status": "otp_required", "challenge_id": "google-link-409", "email": "peng@example.com"])
+        server.on("POST", "/v1/comma/auth/google/link/verify", status: 409, json: ["error": "provider_already_linked"])
+        let started = await store.signInWithGoogle()
+        XCTAssertNil(started)
+        await until { store.signIn?.challengeID == "google-link-409" }
+        let verifyProblem = await store.verify(code: "123456")
+        XCTAssertEqual(verifyProblem, .googleLinked)
+    }
+
+    /// Real server 409 `provider_already_linked` on Apple sign-in and Apple link verification still maps to `.appleLinked`
+    /// through the production Hermes + `CoreHost` path.
+    func testRealServerAppleProviderAlreadyLinkedStillReportsAppleLinked() async throws {
+        let server = FakeServer()
+        server.on("POST", "/v1/comma/auth/apple/attempt", json: ["attempt_id": "ala_ios_409", "client_id": "surf.comma.ios", "nonce": "apple-nonce"])
+        server.on("POST", "/v1/comma/auth/apple", status: 409, json: ["error": "provider_already_linked"])
+        let custody = try SessionCustody(record: MemoryRecord(), apiOrigin: server.origin)
+        let (store, runtime) = try await start(server, custody: custody, apple: AppleTokenFixture { _, _ in "apple-identity-token" })
+
+        await phase(runtime.core, "signed_out")
+        let problem = await store.signInWithApple()
+        XCTAssertEqual(problem, .appleLinked)
+
+        server.on("POST", "/v1/comma/auth/apple", json: ["status": "otp_required", "challenge_id": "apple-link-409", "email": "peng@example.com"])
+        server.on("POST", "/v1/comma/auth/apple/link/verify", status: 409, json: ["error": "provider_already_linked"])
+        let started = await store.signInWithApple()
+        XCTAssertNil(started)
+        await until { store.signIn?.challengeID == "apple-link-409" }
+        let verifyProblem = await store.verify(code: "123456")
+        XCTAssertEqual(verifyProblem, .appleLinked)
+    }
+
+    /// A Keychain write failure during sign-in moves the session to `indeterminate` (`sessionProblem == .storage`) and
+    /// returns `nil` from `signInWithGoogle()` so the login screen never stacks a duplicate local error.
+    func testKeychainWriteFailureEntersIndeterminateWithoutDuplicateError() async throws {
+        let server = FakeServer()
+        server.on("POST", "/v1/comma/auth/google/attempt", json: ["platform": "ios", "attempt_id": "gla_ios_write_fail", "client_id": "ios-client", "nonce": "nonce"])
+        server.on("POST", "/v1/comma/auth/google", json: session("write_fail_secret"))
+        let record = FlakyRecord(writeFailure: KeychainError.status(-25308))
+        let custody = try SessionCustody(record: record, apiOrigin: server.origin)
+        let (store, runtime) = try await start(server, custody: custody, google: GoogleTokenFixture { _, _ in "google-token" })
+
+        await phase(runtime.core, "signed_out")
+        let problem = await store.signInWithGoogle()
+        XCTAssertNil(problem)
+        await phase(runtime.core, "indeterminate")
+        await until { store.sessionProblem == .storage }
+    }
+
+    /// When `commit` fails to write, `quarantine` fails to read (caching `unreadable`), and `/auth/logout` returns 503,
+    /// `retrySession()` must still recover to `signed_out` once the Keychain becomes readable again.
+    func testCommitWriteFailureQuarantineReadFailureAndLogout503RecoversOnRetry() async throws {
+        let server = FakeServer()
+        server.on("POST", "/v1/comma/auth/google/attempt", json: ["platform": "ios", "attempt_id": "gla_ios_q_rec", "client_id": "ios-client", "nonce": "nonce"])
+        server.on("POST", "/v1/comma/auth/google", json: session("quarantine_retry_secret"))
+        server.on("POST", "/v1/comma/auth/logout", status: 503, json: ["error": "unavailable"])
+        let record = FlakyRecord(
+            writeFailure: KeychainError.status(-25308),
+            readFailureAfterWriteFailure: KeychainError.status(-25308)
+        )
+        let custody = try SessionCustody(record: record, apiOrigin: server.origin)
+        let (store, runtime) = try await start(server, custody: custody, google: GoogleTokenFixture { _, _ in "google-token" })
+
+        await phase(runtime.core, "signed_out")
+        let problem = await store.signInWithGoogle()
+        XCTAssertNil(problem)
+        await phase(runtime.core, "indeterminate")
+        await until { store.sessionProblem == .storage }
+
+        // Keychain recovers while `/auth/logout` stays 503: manual retry must quarantine and reach `signed_out`.
+        record.setReadFailure(nil)
+        record.setWriteFailure(nil)
+        await store.retrySession()
+        await phase(runtime.core, "signed_out")
+        await until { store.sessionProblem == nil }
+    }
 }
 
 private struct GoogleTokenFixture: GoogleIdentityTokens {
     let answer: @Sendable (String, String) throws -> String
     func request(clientId: String, nonce: String) async throws -> String { try answer(clientId, nonce) }
+}
+
+private struct AppleTokenFixture: AppleIdentityTokens {
+    let answer: @Sendable (String, String) throws -> String
+    func request(clientId: String, nonce: String) async throws -> String { try answer(clientId, nonce) }
+}
+
+private final class FlakyRecord: CredentialRecord, @unchecked Sendable {
+    private let lock = NSLock()
+    private var data: Data?
+    private var readFailure: (any Error)?
+    private var writeFailure: (any Error)?
+    private var readFailureAfterWriteFailure: (any Error)?
+
+    init(readFailure: (any Error)? = nil, writeFailure: (any Error)? = nil,
+         readFailureAfterWriteFailure: (any Error)? = nil) {
+        self.readFailure = readFailure
+        self.writeFailure = writeFailure
+        self.readFailureAfterWriteFailure = readFailureAfterWriteFailure
+    }
+
+    func setReadFailure(_ error: (any Error)?) { lock.withLock { readFailure = error } }
+    func setWriteFailure(_ error: (any Error)?) { lock.withLock { writeFailure = error } }
+
+    func read() throws -> Data? {
+        try lock.withLock {
+            if let readFailure { throw readFailure }
+            return data
+        }
+    }
+
+    func write(_ data: Data) throws {
+        try lock.withLock {
+            if let writeFailure {
+                if let nextReadFailure = readFailureAfterWriteFailure {
+                    readFailure = nextReadFailure
+                }
+                throw writeFailure
+            }
+            self.data = data
+        }
+    }
+
+    func delete() throws { lock.withLock { data = nil } }
 }

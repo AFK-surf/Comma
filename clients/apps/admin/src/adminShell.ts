@@ -26,12 +26,11 @@ import { makeAuditLogModel, type AuditLogModel } from "./AuditLogModel";
 import { makeBillingModel, type BillingModel } from "./BillingModel";
 import { makeCmftModel, type CmftModel } from "./CmftModel";
 import { makeComputeNodesModel, type ComputeNodesModel } from "./ComputeNodesModel";
-import {
-  makeFreeRouterModelsModel,
-  type FreeRouterModelsModel,
-} from "./FreeRouterModelsModel";
 import { makeGuestModeModel, type GuestModeModel } from "./GuestModeModel";
-import { makeHostedModelsModel, type HostedModelsModel } from "./HostedModelsModel";
+import {
+  makeModelsProvidersModel,
+  type ModelsProvidersModel,
+} from "./ModelsProvidersModel";
 import { makeOverviewModel, type OverviewModel } from "./OverviewModel";
 import { makeSearchModel, type SearchModel } from "./adminSearch";
 import { makeOAuthClientsModel, type OAuthClientsModel } from "./OAuthClientsModel";
@@ -43,9 +42,8 @@ export type SectionView =
   | { readonly model: BillingModel; readonly section: "billing" }
   | { readonly model: CmftModel; readonly section: "cmft" }
   | { readonly model: ComputeNodesModel; readonly section: "compute" }
-  | { readonly model: FreeRouterModelsModel; readonly section: "free-models" }
+  | { readonly model: ModelsProvidersModel; readonly section: "models-providers" }
   | { readonly model: GuestModeModel; readonly section: "guest" }
-  | { readonly model: HostedModelsModel; readonly section: "hosted-models" }
   | { readonly model: OAuthClientsModel; readonly section: "oauth" }
   | { readonly model: OrganizationsModel; readonly section: "organizations" }
   | { readonly model: OverviewModel; readonly section: "overview" }
@@ -96,12 +94,10 @@ const makeView = (
       return Effect.map(makeCmftModel, (model) => ({ model, section }));
     case "compute":
       return Effect.map(makeComputeNodesModel, (model) => ({ model, section }));
-    case "free-models":
-      return Effect.map(makeFreeRouterModelsModel, (model) => ({ model, section }));
+    case "models-providers":
+      return Effect.map(makeModelsProvidersModel, (model) => ({ model, section }));
     case "guest":
       return Effect.map(makeGuestModeModel, (model) => ({ model, section }));
-    case "hosted-models":
-      return Effect.map(makeHostedModelsModel, (model) => ({ model, section }));
     case "oauth":
       return Effect.map(makeOAuthClientsModel, (model) => ({ model, section }));
     case "organizations":
@@ -213,6 +209,7 @@ export const AdminShellLive = Layer.effect(
 
     const links = AdminShellLinks.of({
       openUser,
+      openFreeRouterModels: openPage("models-providers", { model_tab: "defaults" }),
       openCmftOrganization: (orgId) => openPage("cmft", { cmft_org: orgId }),
       applyRedeemCode: (target) =>
         Effect.gen(function* () {

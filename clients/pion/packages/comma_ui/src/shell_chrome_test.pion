@@ -83,30 +83,77 @@ test "window bar: the sidebar's button then back and forward stand after the lig
     debug_assert(near(r.0 + r.2 / 2.0, (800.0 + comma_tokens::space_sm - comma_tokens::space_lg) / 2.0) && near(r.1 + r.3 / 2.0, 22.0), "\{name} in the middle of the bar's insets: \{r.0},\{r.1} \{r.2},\{r.3}")
   }
   debug_assert(near(bar.3, 42.0), "as high as it was: \{bar.3}")
-  // (`pl-sm`, the 64 slot, `gap-md`, the button, `gap-md`, then the two `gap-xs` apart; `pr-lg` at the other end)
-  row("Collapse Inbox panel", 78.0)
-  row("Back", 110.0)
-  row("Forward", 138.0)
+  // (`pl-sm`, the 72 slot, `gap-md`, the button, `gap-md`, then the two `gap-xs` apart; `pr-lg` at the other end)
+  row("Collapse Inbox panel", 86.0)
+  row("Back", 118.0)
+  row("Forward", 146.0)
   row("Side", 800.0 - comma_tokens::space_lg - tw(6.0))
   centred(view::Role::Button, "Find")
   debug_assert(near(in_bar(view::Role::Button, "Find").2, window_bar_search_max_width), "up to its most: \{in_bar(view::Role::Button, "Find").2}")
   t.click(view::Role::Button, label="Collapse Inbox panel")
   t.run_shown(200.0)
-  row("Expand Inbox panel", 78.0)
-  row("Back", 110.0)
-  row("Forward", 138.0)
+  row("Expand Inbox panel", 86.0)
+  row("Back", 118.0)
+  row("Forward", 146.0)
   crowded.set(true)
   t.run_shown(50.0)
   debug_assert(t.get(view::Role::Button, label="Expand Inbox panel").disabled, "crowded out, it does nothing")
   there.set(false)
   t.run_shown(50.0)
   debug_assert(t.query(view::Role::Button, label="Expand Inbox panel") is None, "no sidebar: no button")
-  row("Back", 78.0)
+  row("Back", 86.0)
   centred(view::Role::Button, "Find")
   guest.set(true)
   t.run_shown(50.0)
   debug_assert(t.query(view::Role::Button, label="Find") is None, "a guest's prompt in its place")
   centred(view::Role::Status, "Guest")
+  t.dispose()
+}
+
+test "window bar: the sidebar toggle cross-fades between outlined and filled left sidebar icons" {
+  let shown = signals::signal(true)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(800.0)))
+      let _ = window_bar_node(row, fn() { "Find" }, fn() { () }, fn() { () }, traffic_lights=true, window_keys=fn() { false }, sidebar=bar_sidebar(
+        there=fn() { true },
+        shown=fn() { shown.get() },
+        crowded=fn() { false },
+        label=fn() { "Inbox" },
+        press=fn() { shown.set(!shown.get()) },
+      ))
+    })
+  })
+  t.run_shown(400.0)
+  let r = rect_of(t, view::Role::Button, "Collapse Inbox panel")
+  let visible_icons = fn() -> Array[(String, Double)] {
+    let out : Array[(String, Double)] = []
+    for d in t.drawn() {
+      match d.image {
+        Some(img) if d.alpha > 0.01 && d.x >= r.0 - 1.0 && d.x + d.w <= r.0 + r.2 + 1.0 && d.y >= r.1 - 1.0 && d.y + d.h <= r.1 + r.3 + 1.0 =>
+          out.push((img.0, d.alpha))
+        _ => ()
+      }
+    }
+    out
+  }
+  let open_icons = visible_icons()
+  debug_assert(open_icons.length() == 1 && open_icons[0].1 >= 0.999, "open sidebar shows one settled filled icon: \{open_icons.length()}")
+  t.click(view::Role::Button, label="Collapse Inbox panel")
+  t.run_shown(40.0)
+  let mid_collapse = visible_icons()
+  debug_assert(mid_collapse.length() == 2 && mid_collapse[0].1 > 0.01 && mid_collapse[0].1 < 0.99 && mid_collapse[1].1 > 0.01 && mid_collapse[1].1 < 0.99, "collapsing cross-fades both sidebar icons: \{mid_collapse.length()}")
+  t.run_shown(400.0)
+  let closed_icons = visible_icons()
+  debug_assert(closed_icons.length() == 1 && closed_icons[0].1 >= 0.999, "closed sidebar shows one settled outlined icon: \{closed_icons.length()}")
+  debug_assert(closed_icons[0].0 != open_icons[0].0, "closed and open sidebar icons are distinct")
+  t.click(view::Role::Button, label="Expand Inbox panel")
+  t.run_shown(40.0)
+  let mid_expand = visible_icons()
+  debug_assert(mid_expand.length() == 2 && mid_expand[0].1 > 0.01 && mid_expand[0].1 < 0.99 && mid_expand[1].1 > 0.01 && mid_expand[1].1 < 0.99, "expanding cross-fades both sidebar icons: \{mid_expand.length()}")
+  t.run_shown(400.0)
+  let reopened_icons = visible_icons()
+  debug_assert(reopened_icons.length() == 1 && reopened_icons[0].1 >= 0.999 && reopened_icons[0].0 == open_icons[0].0, "reopening returns to the filled icon")
   t.dispose()
 }
 
@@ -130,6 +177,26 @@ test "window bar: in the shell's chrome the search field keeps the panel's groun
   }
 }
 
+test "window bar: in the shell's chrome a search field given a card's ground stands on it, light and dark" {
+  set_theme(None)
+  set_dark(Some(false))
+  for dark in [false, true] {
+    let chrome = ThemeScope::new(fn() { if dark { ScopeMode::ScopeDark } else { ScopeMode::ScopeLight } }, chrome=true)
+    let t = case(fn(p : view::View) {
+      theme_scope(chrome, fn() {
+        let _ = p.box(fn(row : view::View) -> Unit {
+          let _ = row.width(view::Live::Is(Some(800.0)))
+          let _ = window_bar_node(row, fn() { "Find" }, fn() { () }, fn() { () }, window_keys=fn() { false }, search_ground=fn() { Some(window_surface()) })
+        })
+      })
+    })
+    t.run_shown(100.0)
+    let field = ground_of_width(t, window_bar_search_max_width)
+    debug_assert(field == theme_scope(chrome, window_surface) && field != colors_as(dark).bg_window, "the field on its own ground, dark \{dark}: \{field}")
+    t.dispose()
+  }
+}
+
 test "left rail: its places start at its top and its foot stands at the shared footer inset" {
   let t = case(fn(p : view::View) {
     let _ = p.box(fn(shell : view::View) {
@@ -148,5 +215,56 @@ test "left rail: its places start at its top and its foot stands at the shared f
       debug_assert(near(rail.1 + rail.3 - (d.y + d.h), comma_tokens::shell_footer_inset), "the foot stands at the footers' inset: \{d.y + d.h}")
     }
   }
+  t.dispose()
+}
+
+test "window bar: web hides back and forward and centres the sidebar toggle over the left rail" {
+  let there = signals::signal(true)
+  let shown = signals::signal(true)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(800.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="Bar"))))
+      let _ = window_bar_node(
+        row,
+        fn() { "Find" },
+        fn() { () },
+        fn() { () },
+        traffic_lights=false,
+        show_history=false,
+        window_keys=fn() { false },
+        sidebar=bar_sidebar(
+          there=fn() { there.get() },
+          shown=fn() { shown.get() },
+          crowded=fn() { false },
+          label=fn() { "Inbox" },
+          press=fn() { shown.set(!shown.get()) },
+        ),
+        trailing=fn(v : view::View) { let _ = shell_icon_button_node(v, comma_icons::outlined_settings_gear_2, fn() { "Side" }, fn() { () }) },
+      )
+    })
+  })
+  t.run_shown(100.0)
+  let bar = rect_of(t, view::Role::Group, "Bar")
+  let in_bar = fn(role : view::Role, name : String) -> (Double, Double, Double, Double) {
+    let r = rect_of(t, role, name)
+    (r.0 - bar.0, r.1 - bar.1, r.2, r.3)
+  }
+  debug_assert(t.query(view::Role::Button, label="Back") is None, "web hides Back")
+  debug_assert(t.query(view::Role::Button, label="Forward") is None, "web hides Forward")
+  let toggle = in_bar(view::Role::Button, "Collapse Inbox panel")
+  // (centred over the 44px icon rail: (44 - 24) / 2 = 10)
+  debug_assert(near(toggle.0, 10.0) && near(toggle.1, 10.0) && near(toggle.2, tw(6.0)) && near(toggle.3, tw(6.0)), "web toggle centred over rail: \{toggle.0},\{toggle.1}")
+  let find = in_bar(view::Role::Button, "Find")
+  debug_assert(near(find.0 + find.2 / 2.0, (800.0 + 10.0 - comma_tokens::space_lg) / 2.0), "search stays centred on web")
+  t.click(view::Role::Button, label="Collapse Inbox panel")
+  t.run_shown(200.0)
+  let folded_toggle = in_bar(view::Role::Button, "Expand Inbox panel")
+  debug_assert(near(folded_toggle.0, 10.0), "folded toggle stays at 10.0: \{folded_toggle.0}")
+  there.set(false)
+  t.run_shown(50.0)
+  debug_assert(t.query(view::Role::Button, label="Expand Inbox panel") is None, "no sidebar: no toggle")
+  debug_assert(t.query(view::Role::Button, label="Back") is None, "still no Back on web")
+  let find_no_side = in_bar(view::Role::Button, "Find")
+  debug_assert(near(find_no_side.0 + find_no_side.2 / 2.0, (800.0 + 10.0 - comma_tokens::space_lg) / 2.0), "search stays centred without sidebar")
   t.dispose()
 }

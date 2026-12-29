@@ -12,6 +12,7 @@ import "view"
 // are open, and each table's scroll across)
 struct DuvKept {
   mut state : Option[Array[(String, DuvVal)]]
+  mut cir_state : Option[Array[(String, json::Json)]]
   mut saved : Option[String]
   sent : signals::Ref[Array[String]]
   mut folds : Array[(String, String)]
@@ -19,7 +20,7 @@ struct DuvKept {
 }
 
 fn DuvKept::new() -> DuvKept {
-  DuvKept::{ state: None, saved: None, sent: signals::ref_new([]), folds: [], across: [] }
+  DuvKept::{ state: None, cir_state: None, saved: None, sent: signals::ref_new([]), folds: [], across: [] }
 }
 
 fn DuvKept::fold(self : DuvKept, key : String) -> Option[String] {
@@ -165,7 +166,7 @@ fn duv_remade[K : Eq](at : view::View, which : () -> K, make : (view::View, K) -
 /// version, another `size` or another say of `themed` is drawn at once, and the person keeps their answers, the control with the keyboard's
 /// focus and what they folded or scrolled in it. While a press is held in it the change waits for its end. `parent`
 /// is the host's box alone. A widget of another `state_key` starts afresh.
-pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w : () -> comma_app_state::UiWidget, size~ : () -> ViewSize = fn() { ViewSize::Chat }, themed~ : () -> Bool = fn() { false }, expand? : () -> Unit) -> Unit {
+pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w : () -> comma_app_state::UiWidget, size~ : () -> ViewSize = fn() { ViewSize::Chat }, themed~ : () -> Bool = fn() { false }, expand? : () -> Unit, widget_id~ : () -> String = fn() { "" }) -> Unit {
   let kept = signals::ref_new(("", DuvKept::new()))
   let shown = signals::signal(signals::untracked(fn() { (w(), size(), themed()) }))
   duv_remade(
@@ -177,7 +178,7 @@ pub fn ui_widget_live_node(parent : view::View, m : comma_app_state::AppModel, w
     fn(slot : view::View, k : (comma_app_state::UiWidget, ViewSize, Bool)) -> Unit {
       if kept.v.0 != k.0.state_key { kept.v = (k.0.state_key, DuvKept::new()) }
       shown.set(k)
-      let _ = ui_widget_kept_node(slot, m, k.0, k.1, k.2, expand, kept.v.1)
+      let _ = ui_widget_kept_node(slot, m, k.0, k.1, k.2, expand, kept.v.1, widget_id~)
     },
     contents=true,
   )

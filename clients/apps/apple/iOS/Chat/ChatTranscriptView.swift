@@ -193,6 +193,14 @@ struct ChatTranscriptView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.top, rows.isEmpty ? 0 : 12)
                         }
+                        if shown.upperBound == rows.count, let imageTaskID = activeImageGeneratingTaskID {
+                            ChatImageGeneratingCard(
+                                open: { openTask(imageTaskID) }
+                            )
+                            .padding(.leading, isTask ? CommaTheme.avatarGutter : 0)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, rows.isEmpty ? 0 : 12)
+                        }
                         if shown.upperBound == rows.count, replyThread == nil, !pane.suggestions.isEmpty {
                             ChatSuggestionChips(pane: pane)
                                 .padding(.top, GroupedSurface.groupSpacing)
@@ -705,6 +713,50 @@ struct ChatTranscriptView: View {
     private struct TailRows: Equatable {
         let last: String?
         let send: String?
+    }
+
+    /// Unified bottom reply-slot image-generation placeholder: returns the active delegated
+    /// image-generation Task ID for the current turn when in progress or handing off while the
+    /// Router reply is active, stopping at the latest user turn boundary or a newer assistant image.
+    private var activeImageGeneratingTaskID: String? {
+        guard !isTask, replyThread == nil else { return nil }
+        let replyActive = rows.last.map {
+            if case .draft = $0.content { return true }
+            return false
+        } ?? false
+        for row in rows.reversed() {
+            if case .pending = row.content { return nil }
+            guard let message = row.message else { continue }
+            if message.isUser {
+                // Stop scanning at ordinary user turns so prior-turn tasks never leak forward.
+                if row.taskPresentation == nil { return nil }
+            } else {
+                let hasImage = message.attachments.contains(where: {
+                    $0.blockType == "image" || ($0.mimeType?.hasPrefix("image/") ?? false)
+                })
+                if hasImage { return nil }
+            }
+            var candidateIDs: [String] = []
+            if let tasks = row.taskPresentation?.tasks {
+                for task in tasks where !task.conversationID.isEmpty {
+                    candidateIDs.append(task.conversationID)
+                }
+            }
+            for ref in message.refs where ref.kind == "agent_task" && !ref.conversationID.isEmpty {
+                if !candidateIDs.contains(ref.conversationID) {
+                    candidateIDs.append(ref.conversationID)
+                }
+            }
+            for taskID in candidateIDs {
+                if let summary = resolvedTaskSummary(id: taskID),
+                   summary.miniApp == nil,
+                   summary.imageGeneration,
+                   summary.bucket == .inProgress || (summary.bucket == .needsReview && replyActive) {
+                    return taskID
+                }
+            }
+        }
+        return nil
     }
 }
 

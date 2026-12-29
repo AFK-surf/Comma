@@ -16,8 +16,11 @@ test "host contract: single-instance window class prefix matches Invar (`mbui `)
 }
 
 test "host contract: webview bridges inject `invarHost` across browser agent, captcha, and dynamic UI" {
-  let agent = browser_agent_preload("deadbeef")
-  debug_assert(agent.contains("globalThis.invarHost||globalThis.mbuiHost"), "browser agent reads invarHost")
+  let page = browser_page_preload(0)
+  debug_assert(page.contains("window.invarHost || window.mbuiHost"), "the sidebar browser's page preload takes invarHost")
+  debug_assert(!page.contains("comma.agentHost") && !page.contains("comma.meeting") && !page.contains("comma.inspect"), "page preload has no privileged channels")
+  let iso = browser_isolated_preload(agent="deadbeef")
+  debug_assert(iso.contains("window.invarHost||window.mbuiHost") && iso.contains("Symbol.for(\"comma.agentHost\")"), "isolated preload takes invarHost and installs agent")
   let captcha = comma_app_state::captcha_frame_html("https://api.example.com/check", "ch-1")
   debug_assert(captcha.contains("window.invarHost||window.mbuiHost"), "captcha frame reads invarHost")
   let shell = comma_host::dynamic_ui_shell_html("deadbeef")

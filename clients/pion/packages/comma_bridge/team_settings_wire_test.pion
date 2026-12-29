@@ -126,15 +126,6 @@ test "Team General repeat save: concurrent Name + Slug PATCHes both send and do 
   r.b.assert_current()
 }
 
-test "Default theme pins first open to Light when unset, while Custom+System follows OS (P2-347)" {
-  comma_ui::set_dark(None)
-  let r = tsw_cold_home()
-  (r.settle)()
-  debug_assert(comma_ui::dark_override() == Some(false), "first open defaults to Light even when unset")
-  comma_ui::set_dark(None)
-  r.b.assert_current()
-}
-
 test "P-522: Team Permissions asks the models again while the workspace is set up, and no more once left, but for Model & API" {
   let path = "/v1/comma/workspaces/ws_team/agent-models"
   let setup = "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}"
@@ -162,4 +153,193 @@ test "P-522: Team Permissions asks the models again while the workspace is set u
     debug_assert(r.srv.host.has_request("GET", path) == x.1, "asked again only for a page that shows them: \{x.1}")
     r.t.dispose()
   }
+}
+
+test "Team Usage refreshes overview only when entering TeamUsage or refocusing window, coalesces trailing within 5 s, cancels on leave, and is never triggered by other org tabs" {
+  let r = tm_open("owner", [tm_member("u_lin", "Lin", "owner", "active")])
+  let ov_path = "/v1/comma/workspaces/ws_team/team-admin/overview"
+  let mem_path = "/v1/comma/workspaces/ws_team/team-admin/members"
+  let count_req = fn(part : String) {
+    let mut n = 0
+    for req in r.srv.host.sent {
+      if req.req.method == "GET" && req.req.path.contains(part) {
+        n += 1
+      }
+    }
+    n
+  }
+  let usage_json = fn(cap : Int64) {
+    let ex = if cap <= 32900000L { "member_cap_exhausted" } else { "none" }
+    "{\"workspace_id\":\"ws_team\",\"general\":{\"org_id\":\"org_1\",\"name\":\"Acme\",\"slug\":\"acme\",\"default_locale\":null,\"has_icon\":false,\"icon_hash\":null,\"my_role\":\"owner\",\"member_count\":1,\"owner_count\":1,\"admin_count\":0,\"billing_tier\":\"managed\",\"billing_available\":true,\"subscription_active\":true,\"seat_limit\":25,\"cft_dashboard_url\":null},\"seats\":{\"seat_consumption_rule\":\"org_membership\",\"purchased_seats\":null,\"directory_member_count\":1,\"occupied_seats\":1,\"remaining_seats\":null,\"over_purchased_seats\":false,\"active_bindings_count\":1,\"pending_bindings_count\":0},\"permissions\":{\"my_role\":\"owner\",\"capabilities\":{\"can_manage_seats\":false,\"can_update_org\":true,\"can_manage_members\":true,\"can_manage_models\":true,\"can_leave_org\":true,\"is_sole_owner\":false},\"model_policy\":null,\"department_count\":null,\"search_grant_count\":null},\"security\":{\"sso_enabled\":false},\"usage\":{\"seat_subscription_status\":\"active\",\"billing_tier\":\"managed\",\"upgrade_placeholder\":false,\"payer_label_kind\":\"org\",\"available\":true,\"pool\":{\"status\":\"active\",\"period_start\":\"2026-12-01T00:00:00Z\",\"period_end\":\"2027-01-01T00:00:00Z\",\"default_member_cap_credits\":5000000},\"me\":{\"cap_credits\":" + cap.to_string() + ",\"cap_is_custom\":true,\"monthly_used_credits\":32900000,\"remaining_credits\":47100000},\"exhaustion_state\":\"" + ex + "\"},\"plugins\":{\"available\":false},\"skills\":{\"available\":false},\"mcp\":{\"available\":false}}"
+  }
+  let initial_ov = count_req(ov_path)
+
+  // Advance past cooldown and switch across every non-Usage org tab: none may trigger an overview refresh.
+  r.srv.host.advance(6000L)
+  for tab in [
+    comma_app_state::SettingsTab::TeamGeneral,
+    comma_app_state::SettingsTab::TeamMembers,
+    comma_app_state::SettingsTab::TeamPermissions,
+    comma_app_state::SettingsTab::TeamSecurity,
+    comma_app_state::SettingsTab::TeamPlugins,
+    comma_app_state::SettingsTab::TeamMcp,
+  ] {
+    r.b.act(comma_app_state::AppAction::OpenSettings(tab))
+    r.settle()
+  }
+  // Blurring and refocusing the window on a non-Usage tab never triggers an overview refresh either.
+  r.t.app_state(true, false)
+  r.t.run_for(50.0)
+  r.t.app_state(true, true)
+  r.t.run_for(50.0)
+  debug_assert(count_req(ov_path) == initial_ov, "non-Usage org tabs and focus never trigger overview refresh (got \{count_req(ov_path)} vs \{initial_ov})")
+
+  // Switching to TeamUsage sends exactly one overview GET (and no members GET) and updates my_cap.
+  let before_usage_mem = count_req(mem_path)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
+  let _ = r.sig.apply(r.srv.host.core)
+  r.b.sync()
+  debug_assert(count_req(ov_path) == initial_ov + 1, "entering TeamUsage triggers one overview refresh")
+  debug_assert(count_req(mem_path) == before_usage_mem, "entering TeamUsage does not re-read members")
+  debug_assert(r.srv.host.respond("GET", ov_path, 200, usage_json(5000000L)), "answered initial $5 usage overview")
+  r.settle()
+  debug_assert(r.b.model.more.team.get().my_cap == Some(5000000L), "model reflects $5 cap")
+
+  // Re-entering TeamUsage within 5 s and staying coalesces into one trailing GET at 5 s (updating $5 -> $80 without another click).
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamGeneral))
+  r.settle()
+  r.srv.host.advance(2000L)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
+  r.settle()
+  debug_assert(count_req(ov_path) == initial_ov + 1, "re-entering TeamUsage within 5 s waits for cooldown")
+  r.srv.host.advance(2999L)
+  debug_assert(count_req(ov_path) == initial_ov + 1, "still throttled at 4999 ms")
+  r.srv.host.advance(1L)
+  debug_assert(count_req(ov_path) == initial_ov + 2, "coalesced trailing refresh fires at 5000 ms while staying on TeamUsage")
+  debug_assert(r.srv.host.respond("GET", ov_path, 200, usage_json(80000000L)), "answered raised $80 overview")
+  r.settle()
+  debug_assert(r.b.model.more.team.get().my_cap == Some(80000000L), "model reflects updated $80 cap")
+
+  // Re-entering within 5 s and leaving BEFORE 5 s cancels the trailing refresh completely.
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamGeneral))
+  r.settle()
+  r.srv.host.advance(1000L)
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
+  r.settle()
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamGeneral))
+  r.settle()
+  r.srv.host.advance(6000L)
+  debug_assert(count_req(ov_path) == initial_ov + 2, "leaving TeamUsage cancels pending trailing refresh")
+
+  // Returning window focus via follow_model while on TeamUsage (with zero model changes while blurred) refreshes overview.
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
+  let _ = r.sig.apply(r.srv.host.core)
+  r.b.sync()
+  debug_assert(count_req(ov_path) == initial_ov + 3, "re-entering TeamUsage after 5 s refreshes again")
+  debug_assert(r.srv.host.respond("GET", ov_path, 200, usage_json(80000000L)), "settled before blur")
+  r.settle()
+  r.srv.host.advance(6000L)
+  r.t.app_state(true, false)
+  r.t.run_for(50.0)
+  r.t.app_state(true, true)
+  r.t.run_for(50.0)
+  debug_assert(count_req(ov_path) == initial_ov + 4, "window focus return while on TeamUsage triggers refresh without any model change")
+  debug_assert(r.srv.host.respond("GET", ov_path, 200, usage_json(120000000L)), "answered post-focus $120 overview")
+  r.settle()
+  debug_assert(r.b.model.more.team.get().my_cap == Some(120000000L), "model reflects post-focus $120 cap")
+  debug_assert(count_req(mem_path) == before_usage_mem, "still no members re-read")
+  r.t.dispose()
+}
+
+test "Team Usage cold direct open deduplicates OpenTeam with zero trailing GET, while General -> Usage during in-flight cold read coalesces trailing refresh" {
+  let cold_team = fn() -> PcbRun {
+    let h = comma_core::FakeHost::new(test_info())
+    let s = comma_core::CoreSignals::new(h.core)
+    let opened : Array[String] = []
+    let held : Array[Bridge] = []
+    let settle = fn() {
+      let _ = s.apply(h.core)
+      for b in held {
+        b.sync()
+      }
+    }
+    let b = Bridge::new(BridgePorts::{
+      core: h.core,
+      signals: s,
+      dispatch: fn(c : comma_core::CoreCmd) {
+        h.cmd(c)
+        let _ = s.apply(h.core)
+      },
+      open_url: fn(u : String) { opened.push(u) },
+      platform: comma_app_state::Platform::Linux,
+      traffic_lights: false,
+    })
+    held.push(b)
+    h.start()
+    settle()
+    b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+    b.act(comma_app_state::AppAction::SubmitEmail)
+    let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}")
+    settle()
+    b.act(comma_app_state::AppAction::TypeCode("123456"))
+    let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+    settle()
+    let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+    let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Acme\",\"kind\":\"team\",\"status\":\"ready\"}]}")
+    let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Acme\",\"kind\":\"team\"}}")
+    settle()
+    PcbRun::{ h, b, opened, settle }
+  }
+  let usage_json = fn(cap : Int64) {
+    "{\"workspace_id\":\"ws_1\",\"general\":{\"org_id\":\"org_1\",\"name\":\"Acme\",\"slug\":\"acme\",\"default_locale\":null,\"has_icon\":false,\"icon_hash\":null,\"my_role\":\"owner\",\"member_count\":1,\"owner_count\":1,\"admin_count\":0,\"billing_tier\":\"managed\",\"billing_available\":true,\"subscription_active\":true,\"seat_limit\":25,\"cft_dashboard_url\":null},\"seats\":{\"seat_consumption_rule\":\"org_membership\",\"purchased_seats\":null,\"directory_member_count\":1,\"occupied_seats\":1,\"remaining_seats\":null,\"over_purchased_seats\":false,\"active_bindings_count\":1,\"pending_bindings_count\":0},\"permissions\":{\"my_role\":\"owner\",\"capabilities\":{\"can_manage_seats\":false,\"can_update_org\":true,\"can_manage_members\":true,\"can_manage_models\":true,\"can_leave_org\":true,\"is_sole_owner\":false},\"model_policy\":null,\"department_count\":null,\"search_grant_count\":null},\"security\":{\"sso_enabled\":false},\"usage\":{\"seat_subscription_status\":\"active\",\"billing_tier\":\"managed\",\"upgrade_placeholder\":false,\"payer_label_kind\":\"org\",\"available\":true,\"pool\":{\"status\":\"active\",\"period_start\":\"2026-12-01T00:00:00Z\",\"period_end\":\"2027-01-01T00:00:00Z\",\"default_member_cap_credits\":5000000},\"me\":{\"cap_credits\":" + cap.to_string() + ",\"cap_is_custom\":true,\"monthly_used_credits\":32900000,\"remaining_credits\":47100000},\"exhaustion_state\":\"none\"},\"plugins\":{\"available\":false},\"skills\":{\"available\":false},\"mcp\":{\"available\":false}}"
+  }
+  let ov_path = TSW_WS + "/team-admin/overview"
+
+  // Case A: direct cold open onto TeamUsage starts 1 overview GET via OpenTeam and schedules NO trailing GET at 5 s.
+  let r1 = cold_team()
+  r1.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
+  r1.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
+  r1.h.advance(10L)
+  (r1.settle)()
+  debug_assert(r1.asks("GET", ov_path) == 1, "direct cold open onto TeamUsage sends 1 overview GET")
+  r1.answer("GET", ov_path, 200, usage_json(5000000L))
+  r1.h.advance(6000L)
+  (r1.settle)()
+  debug_assert(r1.asks("GET", ov_path) == 1, "direct cold open schedules no redundant 5 s GET")
+
+  // Case B: General opens first (cold overview in flight), then user enters TeamUsage -> after $5 settles,
+  // ONE coalesced trailing GET fires at 5 s and updates my_cap to $80.
+  let r2 = cold_team()
+  r2.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamGeneral))
+  r2.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
+  (r2.settle)()
+  debug_assert(r2.asks("GET", ov_path) == 1, "TeamGeneral starts initial overview GET")
+  r2.h.advance(10L)
+  r2.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
+  (r2.settle)()
+  debug_assert(r2.asks("GET", ov_path) == 1, "switching to TeamUsage during General in-flight deduplicates")
+  r2.answer("GET", ov_path, 200, usage_json(5000000L))
+  debug_assert(r2.b.model.more.team.get().my_cap == Some(5000000L), "General in-flight $5 settles first")
+  r2.h.advance(4999L)
+  debug_assert(r2.asks("GET", ov_path) == 1, "trailing refresh waits 5 s")
+  r2.h.advance(1L)
+  (r2.settle)()
+  debug_assert(r2.asks("GET", ov_path) == 2, "trailing refresh fires once at 5 s")
+  r2.answer("GET", ov_path, 200, usage_json(80000000L))
+  debug_assert(r2.b.model.more.team.get().my_cap == Some(80000000L), "trailing refresh updates cap to $80")
+
+  // Case C: General opens first (cold overview in flight), user enters TeamUsage, then leaves BEFORE $5 settles -> 0 extra GETs.
+  let r3 = cold_team()
+  r3.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamGeneral))
+  r3.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
+  (r3.settle)()
+  r3.h.advance(10L)
+  r3.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamUsage))
+  (r3.settle)()
+  r3.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamGeneral))
+  (r3.settle)()
+  r3.answer("GET", ov_path, 200, usage_json(5000000L))
+  r3.h.advance(6000L)
+  (r3.settle)()
+  debug_assert(r3.asks("GET", ov_path) == 1, "leaving TeamUsage before General in-flight settles cancels trailing GET")
 }

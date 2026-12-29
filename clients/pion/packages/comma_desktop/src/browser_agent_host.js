@@ -7,6 +7,8 @@
 // presence off) or past its time (`budgetMs` from its start, `deadlineEpochMs` counting its time in the queue) sends
 // no input. Taken, the page refuses every command of the host's control generation (`controlGen`) or older: only one
 // sent after the tab was handed back runs.
+const APPLY = Reflect.apply;
+const HAS_OWN = Object.prototype.hasOwnProperty;
 const PT = Promise.prototype.then;
 const INPUT_VALUE = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
 const AREA_VALUE = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
@@ -93,7 +95,7 @@ const insert = (el, text, type) => {
     if (type === "deleteContentBackward" && s === e) s = Math.max(0, s - 1);
     if (type === "deleteContentForward" && s === e) e = Math.min(el.value.length, e + 1);
     const next = el.value.slice(0, s) + text + el.value.slice(e);
-    (el.localName === "textarea" ? AREA_VALUE : INPUT_VALUE).call(el, next);
+    APPLY(el.localName === "textarea" ? AREA_VALUE : INPUT_VALUE, el, [next]);
     try {
       el.setSelectionRange(s + text.length, s + text.length);
     } catch (_) {}
@@ -116,7 +118,7 @@ const insert = (el, text, type) => {
 const write = (el, text) => {
   const W = el.ownerDocument.defaultView || window;
   if (el instanceof W.HTMLInputElement || el instanceof W.HTMLTextAreaElement) {
-    (el.localName === "textarea" ? AREA_VALUE : INPUT_VALUE).call(el, text);
+    APPLY(el.localName === "textarea" ? AREA_VALUE : INPUT_VALUE, el, [text]);
     inputEvent(el, text === "" ? "deleteContentBackward" : "insertText", text === "" ? null : text);
     el.dispatchEvent(new W.Event("change", { bubbles: true }));
     return;
@@ -293,8 +295,8 @@ const run = (nonce, req, op, opts) => {
     if (expired(o)) return done({ error: "browser_operation_failed", aborted: true });
   }
   try {
-    const r = A && Object.prototype.hasOwnProperty.call(ops, op) ? ops[op](o) : { error: "invalid_input" };
-    if (r && typeof r === "object" && r instanceof Promise) PT.call(r, done, failed);
+    const r = A && APPLY(HAS_OWN, ops, [op]) ? ops[op](o) : { error: "invalid_input" };
+    if (r && typeof r === "object" && r instanceof Promise) APPLY(PT, r, [done, failed]);
     else done(r);
   } catch (e) {
     failed(e);

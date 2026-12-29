@@ -1,0 +1,11 @@
+# `invar-updater.exe`, the program that puts a new build in place of the running one on Windows (Invar's
+# packages/host/DESKTOP.md): AFK-surf/pion-native's `updater_cli`, built with the app's own compiler and lock.
+# package-win.ps1 builds it on its own and puts it beside an inheriting build's program.
+[package]
+name = "comma_update_helper"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+updater_cli = { workspace = true }
+updater_sys = { workspace = true }

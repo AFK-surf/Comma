@@ -42,7 +42,7 @@ test("a first sign-in on the web shows the intro card, not the onboarding, until
     const cardBox = (await card.boundingBox())!;
     const viewport = page.viewportSize()!;
     expect(Math.round(cardBox.x - (railBox.x + railBox.width))).toBe(20);
-    expect(Math.round(viewport.height - (cardBox.y + cardBox.height))).toBe(24);
+    expect(Math.round(viewport.height - (cardBox.y + cardBox.height))).toBe(56);
     // At a narrower width, the bottom-left intro card stays clear of the
     // Home composer and its send button remains reachable.
     await page.setViewportSize({ width: 1024, height: 768 });

@@ -1,6 +1,7 @@
 import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
+import "comma_mesh"
 import "comma_net"
 import "comma_protocol"
 import "comma_store"
@@ -143,7 +144,7 @@ test "diagnostics allow only unknown or a full lowercase build sha" {
 fn diagnostic_bridge(pref : String, sent : Array[String], captures : Array[Int]) -> comma_bridge::Bridge {
   diagnostic_bridge_to(pref, fn(r) {
     captures.push(1)
-    if r.event.name == "comma_crash_summary" || r.event.name == "comma_frame_summary" {
+    if r.event.name == "comma_crash_summary" || r.event.name == "comma_frame_summary" || r.event.name == "comma_mesh_summary" {
       sent.push(analytics_envelope(r, "phc_x", fn(_n) { "anon" }, "id", "time").unwrap_or(""))
     }
   }, fn(_g) { () })
@@ -601,4 +602,386 @@ test "crash receipt: a marker that cannot be renamed is let go, and no receipt i
     let _ = ls_fs_remove(paths[0] + ".sent")
     debug_assert(crash_state(paths[0]) == "kept", crash_state(paths[0]))
   })
+}
+
+fn sample_mesh_activity(open_fds~ : Int = 77) -> comma_mesh::MeshStatsSample {
+  let st = comma_mesh::MeshWindowStats::new()
+  st.bind_ok = 1
+  st.conn_ok = 2
+  st.record_conn_ms(80L)
+  st.record_conn_ms(400L)
+  st.ask_ok = 5
+  st.record_ask_ms(120L)
+  st.stream_open_ok = 3
+  st.stream_limit_hits = 1
+  st.via_direct_ms = 50000L
+  st.via_switches = 1
+  st.pkt_drops_udp_stuck = 2
+  st.mesh_items_max = 7
+  st.open_fds_max = open_fds
+  st.take_snapshot(60000L).to_sample()
+}
+
+test "mesh diagnostics: virtual clock 600_000 ms with 0 frame stats flushes periodic and skips all-zero windows" (w : World) {
+  let t = ui::Tester::tree(fn(_root) { () })
+  let sent : Array[String] = []
+  let b = diagnostic_bridge("true", sent, [])
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let desk = DeskHost::new(b, worker, "", script_book([], []))
+  let mut now = 1000L
+  let wakes : Array[Int64] = []
+  // observe returns a dummy id and NEVER fires on_frame_stats (simulates macOS tray-resident session with 0 frames drawn).
+  let finish = install_diagnostics(
+    b,
+    "",
+    worker,
+    now_ms=fn() { now },
+    observe=fn(_cb) { 0 },
+    wake_at=fn(at : Int64) { wakes.push(at) },
+    mesh_stats_to=fn(cb) { desk.mesh_stats_to(cb) },
+    mesh_saved_to=fn(cb) { desk.mesh_saved_to(cb) },
+  )
+  t.frame()
+  let gen = b.model.analytics_gate.generation()
+  debug_assert(wakes.length() == 1 && wakes[0] == 601000L, "armed 10m WakeHub slot")
+
+  // Deliver one active sample (carrying background-sampled open_fds_max=77) through DeskHost::analytics_done.
+  debug_assert(desk.analytics_done(comma_net::NetEvent::MeshStats(gen, sample_mesh_activity(open_fds=77))), "mesh stats intercepted")
+  now = 600999L
+  t.frame()
+  debug_assert(sent.length() == 0, "not flushed before 600_000 ms")
+
+  // Cross 600_000 ms with 0 on_frame_stats calls -> periodic flush fires.
+  now = 601000L
+  t.frame()
+  debug_assert(sent.length() == 1 && wakes.length() == 2 && wakes[1] == 1201000L, "periodic flush and re-arm")
+  let v = match json::parse(sent[0]) { Ok(v) => v; Err(_) => abort("json") }
+  debug_assert(v.get_str("event") == Some("comma_mesh_summary"), sent[0])
+  let props = v.get("properties").unwrap_or(json::Json::Null)
+  debug_assert(props.get_str("mesh_impl") == Some("pion"), "mesh_impl")
+  debug_assert(props.get_str("window_kind") == Some("periodic"), "window_kind")
+  debug_assert(props.get_i64("window_ms") == Some(600000L), "window_ms")
+  debug_assert(props.get_i64("conn_ok") == Some(2L) && props.get_i64("ask_ok") == Some(5L), "counters")
+  debug_assert(props.get_i64("open_fds_max") == Some(77L), "open_fds_max")
+  debug_assert(props.get_i64("pkt_drops_udp_stuck") == Some(2L), "drops")
+
+  // Next 600_000 ms with zero activity -> skipped.
+  now = 1201000L
+  t.frame()
+  debug_assert(sent.length() == 1, "all-zero idle window skipped")
+
+  let _ = finish()
+  worker.close()
+}
+
+test "mesh diagnostics: consent off -> activity -> re-on resets and drops late stale-generation samples" (w : World) {
+  let t = ui::Tester::tree(fn(_root) { () })
+  let sent : Array[String] = []
+  let b = diagnostic_bridge("true", sent, [])
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let desk = DeskHost::new(b, worker, "", script_book([], []))
+  let mut now = 1000L
+  let consents : Array[(Int, Bool)] = []
+  let finish = install_diagnostics(
+    b,
+    "",
+    worker,
+    now_ms=fn() { now },
+    observe=fn(_cb) { 0 },
+    mesh_stats_to=fn(cb) { desk.mesh_stats_to(cb) },
+    mesh_saved_to=fn(cb) { desk.mesh_saved_to(cb) },
+    mesh_consent=fn(g, on) { consents.push((g, on)) },
+  )
+  t.frame()
+  let gen0 = b.model.analytics_gate.generation()
+  debug_assert(consents.length() == 1 && consents[0] == (gen0, true), "initial consent on")
+
+  // Turn consent OFF, then back ON -> new generation gen2.
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+  t.frame()
+  debug_assert(consents.length() == 2 && !consents[1].1, "consent off notified")
+
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
+  t.frame()
+  let gen2 = b.model.analytics_gate.generation()
+  debug_assert(gen2 != gen0 && consents.length() == 3 && consents[2] == (gen2, true), "consent re-enabled")
+
+  // Late sample from old gen0 MUST be dropped.
+  let _ = desk.analytics_done(comma_net::NetEvent::MeshStats(gen0, sample_mesh_activity(open_fds=99)))
+  now = 601000L
+  t.frame()
+  debug_assert(sent.length() == 0, "stale-generation sample dropped; idle window skipped")
+
+  // Fresh sample from current gen2 IS accepted and flushed.
+  let _ = desk.analytics_done(comma_net::NetEvent::MeshStats(gen2, sample_mesh_activity(open_fds=51)))
+  now = 1201000L
+  t.frame()
+  debug_assert(sent.length() == 1, "current-generation sample flushed")
+  let props = match json::parse(sent[0]) { Ok(v) => v.get("properties").unwrap_or(json::Json::Null); Err(_) => abort("json") }
+  debug_assert(props.get_i64("open_fds_max") == Some(51L), "only gen2 metrics reported")
+
+  let _ = finish()
+  worker.close()
+}
+
+test "mesh diagnostics: quit FIFO barrier removes queued SaveMeshWindow and next launch emits no recovered" (w : World) {
+  let dir = join_path(comma_store::temp_dir(), "comma-mesh-fifo-" + unsafe { comma_proc_pid() }.to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "own dir")
+  let ckpt = dir + "/" + MESH_WINDOW_FILE
+
+  let (worker, ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let t = ui::Tester::tree(fn(_root) { () })
+  let sent : Array[String] = []
+  let b = diagnostic_bridge("true", sent, [])
+  let desk = DeskHost::new(b, worker, "", script_book([], []))
+  let mut now = 1000L
+  let finish = install_diagnostics(
+    b,
+    dir,
+    worker,
+    now_ms=fn() { now },
+    observe=fn(_cb) { 0 },
+    mesh_stats_to=fn(cb) { desk.mesh_stats_to(cb) },
+    mesh_saved_to=fn(cb) { desk.mesh_saved_to(cb) },
+  )
+  let save_entered : Channel[Bool] = Channel::new(1)
+  let allow_save : Channel[Bool] = Channel::new(1)
+  let reg = QuitRegistry::new()
+  // Register in exact production order: analytics before desk.
+  reg.on_quit("analytics", fn() { let _ = finish() })
+  let desk_slot = reg.register_slot("desk", fn() { worker.close() })
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      desk_slot.run(fn() {
+        desk_run(w, ctx, step=fn(cmd, emit, claims) {
+          if cmd is DeskCmd::SaveMeshWindow(_, _) {
+            let _ = save_entered.send(true)
+            let _ = allow_save.recv_timeout(20000L)
+          }
+          desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L }, claims~)
+        })
+      })
+    })
+    t.frame()
+    let gen = b.model.analytics_gate.generation()
+    now = 61000L
+    // Triggers queued SaveMeshWindow on desk_worker (held at barrier).
+    let _ = desk.analytics_done(comma_net::NetEvent::MeshStats(gen, sample_mesh_activity()))
+    debug_assert(save_entered.recv_timeout(20000L) is Ok(Some(true)), "SaveMeshWindow reached worker")
+    // Quit runs finish() (queues RemoveFile AFTER SaveMeshWindow) then closes worker.
+    reg.stop_all()
+    let _ = allow_save.send(true)
+  })
+  debug_assert(desk_slot.done.load() == 1, "desk worker drained")
+  debug_assert(!ls_fs_exists(ckpt), "FIFO RemoveFile cleaned up checkpoint after SaveMeshWindow")
+  debug_assert(sent.length() == 1 && sent[0].contains("\"window_kind\":\"quit\""), "quit summary emitted")
+
+  // Next launch must NOT emit any recovered summary.
+  let t2 = ui::Tester::tree(fn(_root) { () })
+  let sent2 : Array[String] = []
+  let b2 = diagnostic_bridge("true", sent2, [])
+  let worker2 : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let desk2 = DeskHost::new(b2, worker2, "", script_book([], []))
+  let finish2 = install_diagnostics(b2, dir, worker2, observe=fn(_cb) { 0 }, mesh_stats_to=fn(cb) { desk2.mesh_stats_to(cb) })
+  t2.frame()
+  t2.frame()
+  debug_assert(sent2.length() == 0, "no duplicate recovered on next launch")
+  let _ = finish2()
+  worker2.close()
+  let _ = remove_tree(w, dir, [])
+}
+
+test "mesh diagnostics: leftover mesh-window.txt recovers on startup and is never treated as crash report" (w : World) {
+  let dir = join_path(comma_store::temp_dir(), "comma-mesh-rec-" + unsafe { comma_proc_pid() }.to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "own dir")
+  let ckpt = dir + "/" + MESH_WINDOW_FILE
+  let _ = fs_write_atomic(ckpt, "window_ms=180000\nconn_ok=3\nask_ok=9\nstream_limit_hits=2\nopen_fds_max=55\n", mode_0600=true)
+
+  let t = ui::Tester::tree(fn(_root) { () })
+  let sent : Array[String] = []
+  let b = diagnostic_bridge("true", sent, [])
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let desk = DeskHost::new(b, worker, "", script_book([], []))
+  let mut crash_called = 0
+  desk.crashes_to(fn(_text, _tag) { crash_called = crash_called + 1; true })
+  let finish = install_diagnostics(b, dir, worker, observe=fn(_cb) { 0 }, mesh_stats_to=fn(cb) { desk.mesh_stats_to(cb) })
+  t.frame()
+  t.frame()
+
+  debug_assert(crash_called == 0, "mesh-window.txt must never be treated as a crash report")
+  debug_assert(!ls_fs_exists(ckpt), "checkpoint deleted after recovery")
+  debug_assert(!ls_fs_exists(ckpt + ".pending") && !ls_fs_exists(ckpt + ".sent"), "no crash markers for mesh-window.txt")
+  debug_assert(sent.length() == 1, "one recovered summary sent")
+  let v = match json::parse(sent[0]) { Ok(v) => v; Err(_) => abort("json") }
+  debug_assert(v.get_str("event") == Some("comma_mesh_summary"), sent[0])
+  let props = v.get("properties").unwrap_or(json::Json::Null)
+  debug_assert(props.get_str("window_kind") == Some("recovered"), "recovered kind")
+  debug_assert(props.get_str("mesh_impl") == Some("pion"), "mesh_impl")
+  debug_assert(props.get_i64("conn_ok") == Some(3L) && props.get_i64("ask_ok") == Some(9L) && props.get_i64("open_fds_max") == Some(55L), "recovered metrics")
+
+  let _ = finish()
+  worker.close()
+  let _ = remove_tree(w, dir, [])
+}
+
+test "mesh diagnostics: ConsentOff deletes checkpoint without sending and opt-in discards stale checkpoint" (w : World) {
+  let dir = join_path(comma_store::temp_dir(), "comma-mesh-off-" + unsafe { comma_proc_pid() }.to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "own dir")
+  let ckpt = dir + "/" + MESH_WINDOW_FILE
+
+  // 1) Active session writes checkpoint after 60s, then ConsentOff deletes it and sends nothing.
+  let t = ui::Tester::tree(fn(_root) { () })
+  let sent : Array[String] = []
+  let b = diagnostic_bridge("true", sent, [])
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let desk = DeskHost::new(b, worker, "", script_book([], []))
+  let mut now = 1000L
+  let mut cancels = 0
+  let finish = install_diagnostics(
+    b,
+    dir,
+    worker,
+    now_ms=fn() { now },
+    observe=fn(_cb) { 0 },
+    wake_cancel=fn() { cancels = cancels + 1 },
+    mesh_stats_to=fn(cb) { desk.mesh_stats_to(cb) },
+    mesh_saved_to=fn(cb) { desk.mesh_saved_to(cb) },
+  )
+  t.frame()
+  let gen = b.model.analytics_gate.generation()
+  now = 61000L
+  let _ = desk.analytics_done(comma_net::NetEvent::MeshStats(gen, sample_mesh_activity(open_fds=33)))
+  debug_assert(ls_fs_exists(ckpt), "checkpoint written at 60s")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(false))))
+  t.frame()
+  debug_assert(!ls_fs_exists(ckpt) && cancels >= 1 && sent.length() == 0, "ConsentOff removed checkpoint and sent nothing")
+  let _ = finish()
+  worker.close()
+
+  // 2) Starting with ConsentOff and opting in discards pre-existing checkpoint without sending.
+  let _ = fs_write_atomic(ckpt, "window_ms=60000\nconn_ok=4\n", mode_0600=true)
+  let t2 = ui::Tester::tree(fn(_root) { () })
+  let sent2 : Array[String] = []
+  let b2 = diagnostic_bridge("false", sent2, [])
+  let worker2 : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let desk2 = DeskHost::new(b2, worker2, "", script_book([], []))
+  let finish2 = install_diagnostics(b2, dir, worker2, observe=fn(_cb) { 0 }, mesh_stats_to=fn(cb) { desk2.mesh_stats_to(cb) })
+  t2.frame()
+  debug_assert(ls_fs_exists(ckpt) && sent2.length() == 0, "no disk touch before consent")
+  b2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetUsageAnalytics(true))))
+  t2.frame()
+  t2.frame()
+  debug_assert(!ls_fs_exists(ckpt) && sent2.length() == 0, "opt-in discarded stale checkpoint without sending")
+  let _ = finish2()
+  worker2.close()
+  let _ = remove_tree(w, dir, [])
+}
+
+test "mesh diagnostics: production-shape idle sample (mesh_items_max=1, via_direct_ms=60000) writes no checkpoint and sends no periodic" (w : World) {
+  let dir = join_path(comma_store::temp_dir(), "comma-mesh-idle-prod-" + unsafe { comma_proc_pid() }.to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "own dir")
+  let ckpt = dir + "/" + MESH_WINDOW_FILE
+
+  let t = ui::Tester::tree(fn(_root) { () })
+  let sent : Array[String] = []
+  let b = diagnostic_bridge("true", sent, [])
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let desk = DeskHost::new(b, worker, "", script_book([], []))
+  let mut now = 1000L
+  let finish = install_diagnostics(
+    b,
+    dir,
+    worker,
+    now_ms=fn() { now },
+    observe=fn(_cb) { 0 },
+    mesh_stats_to=fn(cb) { desk.mesh_stats_to(cb) },
+    mesh_saved_to=fn(cb) { desk.mesh_saved_to(cb) },
+  )
+  t.frame()
+  let gen = b.model.analytics_gate.generation()
+
+  // Idle sample with steady link dwell and endpoint baseline item, zero events.
+  let idle_s = comma_mesh::MeshWindowStats::new()
+  idle_s.window_ms = 60000L
+  idle_s.mesh_items_max = 1
+  idle_s.open_fds_max = 42
+  idle_s.via_direct_ms = 60000L
+  now = 61000L
+  let _ = desk.analytics_done(comma_net::NetEvent::MeshStats(gen, idle_s.to_sample()))
+  debug_assert(!ls_fs_exists(ckpt), "idle sample must not write checkpoint")
+
+  // Cross 10-minute boundary -> idle window emits zero events.
+  now = 601000L
+  t.frame()
+  debug_assert(sent.length() == 0, "idle window must not emit periodic summary")
+
+  let flushed = finish()
+  debug_assert(!flushed && sent.length() == 0, "quit skips empty summary")
+  worker.close()
+  let _ = remove_tree(w, dir, [])
+}
+
+test "mesh diagnostics: unidirectional push flushes 10m boundary without loss and rolls tail sample into next window" (w : World) {
+  let t = ui::Tester::tree(fn(_root) { () })
+  let sent : Array[String] = []
+  let b = diagnostic_bridge("true", sent, [])
+  let worker : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd, emit) {
+    desk_step_with(w, cmd, emit, read_idle=fn() { -1.0 }, now_sec=fn() { 700000L })
+  })
+  let desk = DeskHost::new(b, worker, "", script_book([], []))
+  let mut now = 1000L
+  let finish = install_diagnostics(
+    b,
+    "",
+    worker,
+    now_ms=fn() { now },
+    observe=fn(_cb) { 0 },
+    mesh_stats_to=fn(cb) { desk.mesh_stats_to(cb) },
+    mesh_saved_to=fn(cb) { desk.mesh_saved_to(cb) },
+  )
+  t.frame()
+  let gen = b.model.analytics_gate.generation()
+
+  // Sample 1 arrives in window 1 -> flushed immediately at 10m boundary.
+  let s1 = comma_mesh::MeshWindowStats::new()
+  s1.net_changes = 2
+  s1.stream_limit_hits = 1
+  now = 120000L
+  let _ = desk.analytics_done(comma_net::NetEvent::MeshStats(gen, s1.to_sample()))
+  now = 601000L
+  t.frame()
+  debug_assert(sent.length() == 1, "window 1 periodic emitted immediately")
+  let p1 = match json::parse(sent[0]) { Ok(v) => v.get("properties").unwrap_or(json::Json::Null); Err(_) => abort("json") }
+  debug_assert(p1.get_str("window_kind") == Some("periodic"), "periodic kind")
+  debug_assert(p1.get_i64("net_changes") == Some(2L) && p1.get_i64("stream_limit_hits") == Some(1L), "window 1 counters exact")
+
+  // Sample 2 arrives after 10m boundary -> rolls cleanly into window 2 and flushes on quit.
+  let s2 = comma_mesh::MeshWindowStats::new()
+  s2.bind_ok = 1
+  s2.pkt_drops_home_relay = 4
+  now = 660000L
+  let _ = desk.analytics_done(comma_net::NetEvent::MeshStats(gen, s2.to_sample()))
+  now = 900000L
+  let quit_ok = finish()
+  debug_assert(quit_ok && sent.length() == 2, "quit flushes window 2 immediately")
+  let p2 = match json::parse(sent[1]) { Ok(v) => v.get("properties").unwrap_or(json::Json::Null); Err(_) => abort("json") }
+  debug_assert(p2.get_str("window_kind") == Some("quit"), "quit kind")
+  debug_assert(p2.get_i64("bind_ok") == Some(1L) && p2.get_i64("pkt_drops_home_relay") == Some(4L), "window 2 counters exact")
+
+  worker.close()
 }

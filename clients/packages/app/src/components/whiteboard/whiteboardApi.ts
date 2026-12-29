@@ -60,6 +60,8 @@ export interface WhiteboardImageOpLayer {
   mime_type: string;
   name?: string | undefined;
   size?: number | undefined;
+  natural_w?: number | undefined;
+  natural_h?: number | undefined;
 }
 
 export interface WhiteboardImageOpResponse {
@@ -67,6 +69,8 @@ export interface WhiteboardImageOpResponse {
   mime_type: string;
   name: string;
   size?: number | undefined;
+  natural_w?: number | undefined;
+  natural_h?: number | undefined;
   action?: WhiteboardImageOpAction | undefined;
   source_node_id?: string | undefined;
   task_conversation_id?: string | undefined;

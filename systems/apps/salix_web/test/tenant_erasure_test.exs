@@ -817,4 +817,25 @@ defmodule SalixWeb.TenantErasureTest do
       assert count >= 1
     end
   end
+
+  test "collect_agent_manifest_blobs includes normalized video attachments stored via IMAgentWorkspace.write_stream" do
+    {:ok, tenant} = Tenants.create(%{"name" => "Normalized Video Tenant"})
+    tid = tenant["tenant_id"]
+    {:ok, group} = Groups.create(%{"name" => "Normalized Video Group"}, tid)
+    gid = group["group_id"]
+    {agent_id, _seed_blob} = seed_agent_with_workspace_and_history!(tid, gid)
+
+    normalized_path = "/.conversation-attachments/normalized/0123456789abcdef0123456789abcdef.mp4"
+
+    assert {:ok, %{"kind" => "blob", "uuid" => uuid, "size" => 19} = ref} =
+             Salix.Bindings.IMAgentWorkspace.write_stream(
+               agent_id,
+               normalized_path,
+               ["transcoded-h264-mp4"]
+             )
+
+    assert {:ok, ^ref} = Salix.Bindings.IMAgentWorkspace.file_ref(agent_id, normalized_path)
+    assert {:ok, blobs} = TenantErasure.collect_agent_manifest_blobs(agent_id)
+    assert Keys.blob(uuid) in blobs
+  end
 end

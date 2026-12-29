@@ -56,7 +56,7 @@ defmodule SalixAgent.Tools.Schedules do
   def defs do
     [
       {"schedule.create",
-       "Create a one-shot or recurring prompt for the calling agent and current session.\n\nUse it for a reminder: a message whose text is known now, sent at a time or on a cadence. Use run_at for one meeting/reminder time, cron for calendar recurrence, or interval_minutes for duration recurrence. For a Feishu reminder the prompt must contain the exact im_api.feishu.send_message connect_id, chat_id, text, and structured mentions/mention_all to execute when it fires. Work that repeats or keeps watching something (a recurring check, digest or monitor that looks something up or decides at each run) is a Loop Task, im_api.internal.task.create with loop, not a schedule; when its Worker or Loop fails, continue in that Task.\n\nGive title: what it reminds of, in the asker's words. The person who asked in Feishu, Lark or Slack then gets a confirmation from the platform with the title and the next fire times (receipt.status sent); it is not your answer, so still answer them. Set own_work for a follow-up of your own that nobody asked for: no confirmation is sent.",
+       "Create a one-shot or recurring prompt for the calling agent and current session.\n\nUse it for a reminder (a message whose text is known now, sent at a time or on a cadence) or a one-shot silent checkback of your own with run_at, own_work: true, and a stable dedupe_key (for example, re-checking an unanswered group question in a few minutes). Use run_at for one execution time, cron for calendar recurrence, or interval_minutes for duration recurrence. For a Feishu reminder the prompt must contain the exact im_api.feishu.send_message connect_id, chat_id, text, and structured mentions/mention_all to execute when it fires. Work that repeats or keeps watching something (a recurring check, digest or monitor that looks something up or decides at each run) is a Loop Task, im_api.internal.task.create with loop, not a schedule; when its Worker or Loop fails, continue in that Task.\n\nGive title: what it reminds of, in the asker's words. The person who asked in Feishu, Lark or Slack then gets a confirmation from the platform with the title and the next fire times (receipt.status sent); it is not your answer, so still answer them. Set own_work: true with one-shot run_at and a stable dedupe_key (for example, checkback:<channel>:<thread_ts>) for a silent follow-up or checkback of your own that nobody asked for: no confirmation is sent, no person's identity is bound, and duplicate checkbacks with the same dedupe_key are deduplicated.",
        &__MODULE__.create_schedule/2, @normal_auto_wait_seconds, @visible_write_opts},
       {"schedule.list", "List schedules owned by the current agent.",
        &__MODULE__.list_schedules/2, @normal_auto_wait_seconds},
@@ -80,20 +80,45 @@ defmodule SalixAgent.Tools.Schedules do
     prompt = arg(args, "prompt")
     if prompt == "", do: raise("'prompt' is required")
 
+    spec = timing(args)
+    own_work? = SalixAgent.Tools.TaskCard.own_work?(args)
+
+    if own_work? and not Map.has_key?(spec, :run_at) do
+      raise "'own_work: true' requires one-shot 'run_at'; use a Loop Task (im_api.internal.task.create with loop) for recurring checks"
+    end
+
+    dedupe_key = dedupe_key(args)
+
+    if own_work? and is_nil(dedupe_key) do
+      raise "'dedupe_key' is required when 'own_work: true' (for example, 'checkback:<channel>:<thread_ts>')"
+    end
+
+    session_id = session_id!(ctx)
+    target_widget_id = validate_target_widget_id!(args, ctx)
+
     params =
-      %{agent_id: ctx.agent_id, session_id: session_id!(ctx), prompt: prompt}
-      |> Map.merge(timing(args))
+      %{agent_id: ctx.agent_id, session_id: session_id, prompt: prompt}
+      |> Map.merge(spec)
       |> put_timezone(args)
       |> put_present(:name, ScheduleReceipt.title(arg(args, "title")))
       |> put_creator(ctx)
       |> put_origin_chat(ctx)
       |> put_present(:deliver_to, deliver_to(args))
+      |> put_widget_ownership(target_widget_id, ctx)
 
-    case schedules_mod().create(unique_id(), params) do
+    id =
+      if dedupe_key,
+        do: dedupe_schedule_id(ctx.agent_id, session_id, dedupe_key),
+        else: unique_id()
+
+    mod = schedules_mod()
+
+    case mod.create(id, params) do
       {:ok, sched} ->
-        sched
-        |> Map.put("receipt", ScheduleReceipt.publish(sched, ctx, args, fire_times(sched)))
-        |> Jason.encode!()
+        encode_created(sched, ctx, args)
+
+      {:error, :already_exists} when is_binary(dedupe_key) ->
+        handle_dedupe_collision(mod, id, params, ctx, args)
 
       {:error, :already_exists} ->
         raise "schedule id collision, retry"
@@ -104,6 +129,68 @@ defmodule SalixAgent.Tools.Schedules do
       {:error, reason} ->
         raise "create schedule failed: #{inspect(reason)}"
     end
+  end
+
+  defp encode_created(sched, ctx, args) do
+    sched
+    |> Map.put("receipt", ScheduleReceipt.publish(sched, ctx, args, fire_times(sched)))
+    |> Jason.encode!()
+  end
+
+  defp handle_dedupe_collision(mod, id, params, ctx, args) do
+    agent_id = ctx.agent_id
+    session_id = params.session_id
+
+    if function_exported?(mod, :get, 1) do
+      case mod.get(id) do
+        {:ok, %{"agent_id" => ^agent_id, "session_id" => ^session_id} = existing} ->
+          existing
+          |> Map.put("deduplicated", true)
+          |> Map.put("receipt", %{"status" => "not_sent", "reason" => "deduplicated"})
+          |> Jason.encode!()
+
+        {:error, :not_found} ->
+          case mod.create(id, params) do
+            {:ok, sched} -> encode_created(sched, ctx, args)
+            {:error, :already_exists} -> raise "schedule id collision, retry"
+            {:error, :invalid_schedule} -> raise "invalid schedule parameters"
+            {:error, reason} -> raise "create schedule failed: #{inspect(reason)}"
+          end
+
+        _ ->
+          raise "schedule id collision, retry"
+      end
+    else
+      Jason.encode!(%{
+        "id" => id,
+        "deduplicated" => true,
+        "receipt" => %{"status" => "not_sent", "reason" => "deduplicated"}
+      })
+    end
+  end
+
+  defp dedupe_key(args) do
+    case args["dedupe_key"] || args[:dedupe_key] do
+      value when is_binary(value) ->
+        trimmed = String.trim(value)
+        if trimmed == "", do: nil, else: String.slice(trimmed, 0, 200)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp dedupe_schedule_id(agent_id, session_id, dedupe_key) do
+    <<n::unsigned-integer-size(64), _::binary>> =
+      :crypto.hash(:sha256, "schedule_dedupe_v1\0#{agent_id}\0#{session_id}\0#{dedupe_key}")
+
+    digits =
+      n
+      |> rem(1_000_000_000_000_000_000)
+      |> Integer.to_string()
+      |> String.pad_leading(18, "0")
+
+    "sch1_0" <> digits
   end
 
   # Exactly one of `interval_minutes` / `cron` / `run_at`. Models often emit every declared
@@ -300,6 +387,38 @@ defmodule SalixAgent.Tools.Schedules do
   end
 
   # ---- helpers ----
+
+  defp validate_target_widget_id!(args, ctx) do
+    raw = arg(args, "target_widget_id") |> String.trim()
+
+    if raw == "" do
+      nil
+    else
+      group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
+
+      unless is_binary(group_id) and group_id != "" do
+        raise "'target_widget_id' requires a workspace scope"
+      end
+
+      case SalixStore.HomeWidgets.get(group_id, raw) do
+        {:ok, %{"id" => ^raw}} ->
+          raw
+
+        _ ->
+          raise "'target_widget_id' not found in this workspace"
+      end
+    end
+  end
+
+  defp put_widget_ownership(params, nil, _ctx), do: params
+
+  defp put_widget_ownership(params, target_widget_id, ctx) when is_binary(target_widget_id) do
+    group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
+
+    params
+    |> Map.put(:owned_by_widget_id, target_widget_id)
+    |> Map.put(:owned_by_workspace_id, group_id)
+  end
 
   defp schedules_mod do
     SystemsRuntime.get_env(:salix_agent, :schedules_mod) ||

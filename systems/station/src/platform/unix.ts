@@ -306,6 +306,8 @@ export const unix: Platform = {
   hasFolderPermissions: MACOS,
   hasComputerUse: MACOS,
   hasWindowsComputerUse: false,
+  hasLiveControl: MACOS,
+  liveControlTransport: MACOS ? "unix" : null,
   hasWindowsScreen: false,
   hasLinuxDesktop: process.platform === "linux",
   hasHomebrew: MACOS,

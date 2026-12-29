@@ -71,9 +71,14 @@ struct PhoneConversationView: View {
         .onChange(of: failure.onScreen, initial: true) { _, visible in pane.setSuggestionsVisible(visible) }
         .onDisappear { pane.setSuggestionsVisible(false) }
         .overlay(alignment: .top) {
-            if downloading { downloadingPill.padding(.top, 8).transition(.opacity) }
+            if downloading {
+                downloadingPill.padding(.top, 8).transition(.opacity)
+            } else if pane.isSyncStale, failure.onScreen {
+                reconnectingPill.transition(.opacity)
+            }
         }
         .animation(CommaMotion.stateChange, value: downloading)
+        .animation(CommaMotion.stateChange, value: pane.isSyncStale && failure.onScreen)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !pane.isUnavailable {
                 ConversationComposer(store: store, pane: pane, focus: focus, flight: flight, preparing: preparing,
@@ -144,10 +149,11 @@ struct PhoneConversationView: View {
         if let shown = store.toasts.current?.id, shown != toastID, shown.hasPrefix(Self.toastPrefix) {
             store.toasts.withdraw(shown)
         }
-        let retry = failure.origin == .server && !failure.inPlace ? Toast.Action(title: String(localized: "Retry")) {
+        let retry = (failure.origin == .server || failure.origin == .syncWarning) && !failure.inPlace ? Toast.Action(title: String(localized: "Retry")) {
             Task { await pane.retryRead() }
         } : nil
-        store.toasts.show(Toast(id: toastID, intent: .error, message: message, action: retry,
+        let intent: Toast.Intent = failure.origin == .syncWarning ? .warning : .error
+        store.toasts.show(Toast(id: toastID, intent: intent, message: message, action: retry,
                                 answersMember: fresh && (failure.origin == .local || failure.origin == .request || failure.origin == .attachment),
                                 // The page's own failed state stays after its toast while the read problem lasts.
                                 dismissed: { pane.dismissError() }))
@@ -163,6 +169,30 @@ struct PhoneConversationView: View {
         .padding(.horizontal, 14).frame(minHeight: 36)
         .commaGlass(in: Capsule())
         .accessibilityElement(children: .combine)
+    }
+
+    /// A quiet tappable glass status pill when live sync has been reconnecting past Core's silent recovery window.
+    private var reconnectingPill: some View {
+        Button {
+            pane.refresh()
+        } label: {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(CommaTheme.textSecondary)
+                Text("Reconnecting…").font(.subheadline.weight(.medium))
+            }
+            .foregroundStyle(CommaTheme.textSecondary)
+            .padding(.horizontal, 14).frame(minHeight: 36)
+            .commaGlass(in: Capsule(), interactive: true)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GlassButtonStyle(scale: 0.97))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text("Reconnecting…"))
+        .accessibilityHint(Text("Tap to refresh"))
+        .accessibilityIdentifier("conversationReconnectingPill")
     }
 
     private var unavailableTitle: LocalizedStringKey {

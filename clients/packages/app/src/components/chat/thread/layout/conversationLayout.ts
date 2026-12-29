@@ -43,26 +43,6 @@ export type ConversationEntry =
 
 export type ConversationLayout = ReturnType<typeof buildConversationLayout>;
 
-export function continuesTurnRole(
-  previous: ConversationTurn | undefined,
-  next: ConversationTurn
-) {
-  const last = previous?.entries.at(-1);
-  const first = next.entries[0];
-  const startsWithQuestionAnswer = Boolean(
-    first?.message?.role === "user" &&
-    first.message.parts?.some((part) => part.kind === "question-answer")
-  );
-  return Boolean(
-    last &&
-    first &&
-    !next.timestamp &&
-    !startsWithQuestionAnswer &&
-    last.message?.platformSource === first.message?.platformSource &&
-    conversationEntryRole(last) === conversationEntryRole(first)
-  );
-}
-
 /**
  * The newest timestamp, when it heads messages the agent sent on its own, the
  * user has asked nothing since, and `isNews` holds for one of the messages
@@ -88,10 +68,6 @@ export function newestAgentTimestampId(
     }
   }
   return undefined;
-}
-
-function conversationEntryRole(entry: ConversationEntry) {
-  return entry.kind === "assistant-response" ? "assistant" : entry.message.role;
 }
 
 export function partitionConversationTurns(

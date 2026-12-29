@@ -4,14 +4,19 @@
 // beside the fonts (`Comma.app/Contents/Resources`, `resources` beside the program). A program run where it was built
 // has none: a dev build, on the staging API, with no feed.
 //
-// A packed build's release feed (Invar's `updater` format, made by scripts/gen-update-feed.mjs) is
-// `<feed_base>/comma/pion/<channel>/<platform>/release.json`: one per channel and platform, apart from the Electron
-// app's `comma/electron/<channel>` feeds. The feed follows the channel the build was packed for, never `--env`: a
+// A packed build's release feed (Invar's `updater` format, signed and published by AFK-surf/pion-native's pion_release) is
+// `<feed_base>/comma/pion/<channel>/<platform>/latest-<os>-<arch>.json`: one per channel and platform, apart from the
+// Electron app's `comma/electron/<channel>` feeds. Builds before it read `release.json` in the same folder, which the
+// publisher keeps as a copy (scripts/publish-release.mjs). The feed follows the channel the build was packed for, never `--env`: a
 // staging build pointed at the production API still updates from the staging feed.
 //
 // A build is packed with one of two identities (`identity` in build.json): its own (`surf.comma.desktop.pion`, beside
 // the Electron app), or the Electron app's (`surf.comma.desktop`, `inherit`: the build that takes the Electron app's
 // place). The two never share a data directory, a secret store entry or a feed.
+//
+// Either public key in build.json's updateKeys (active or next) can verify the built-in updater's feed.
+// A build that pins neither takes no feed: an unsigned manifest is never read.
+// Windows inherit builds ask the signed feed first and Velopack's where it has no manifest (fixed_layout.pion).
 
 import "comma_app_state"
 import "comma_net"
@@ -28,19 +33,57 @@ pub enum AppIdentity {
   Inherit
 }
 
+/// Public signing keys in the packaged build configuration.
+pub struct UpdateKeys {
+  pub active : String
+  pub next : String
+}
+
+pub fn UpdateKeys::empty() -> UpdateKeys {
+  UpdateKeys::{ active: "", next: "" }
+}
+
+fn UpdateKeys::pinned(self : UpdateKeys) -> Array[String] {
+  let keys : Array[String] = []
+  if self.active != "" { keys.push(self.active) }
+  if self.next != "" { keys.push(self.next) }
+  keys
+}
+
+fn update_key(config : json::Json, name : String) -> String {
+  match config.get(name) {
+    None => ""
+    Some(json::Json::Str(key)) => key
+    // Keep malformed configured keys on the verification path.
+    _ => "invalid key"
+  }
+}
+
+fn update_keys(v : json::Json) -> UpdateKeys {
+  match v.get("updateKeys") {
+    None => UpdateKeys::empty()
+    Some(k) =>
+      match k {
+        json::Json::Object(_) => UpdateKeys::{ active: update_key(k, "active"), next: update_key(k, "next") }
+        _ => UpdateKeys::{ active: "invalid key", next: "" }
+      }
+  }
+}
+
 pub struct BuildInfo {
   pub commit : String
   pub version : String
   pub version_code : Int
   pub channel : comma_protocol::CommaChannel
   pub feed_base : String
+  pub update_keys : UpdateKeys
   pub identity : AppIdentity
 }
 
 ///|
 /// A program with no `build.json`: run where it was built.
 pub fn dev_build() -> BuildInfo {
-  BuildInfo::{ commit: "", version: "0.1.0", version_code: 0, channel: comma_protocol::CommaChannel::Staging, feed_base: "", identity: AppIdentity::Own }
+  BuildInfo::{ commit: "", version: "0.1.0", version_code: 0, channel: comma_protocol::CommaChannel::Staging, feed_base: "", update_keys: UpdateKeys::empty(), identity: AppIdentity::Own }
 }
 
 fn build_commit(v : json::Json, fallback : String) -> String {
@@ -57,7 +100,7 @@ fn build_commit(v : json::Json, fallback : String) -> String {
 
 ///|
 /// The fields of `build.json` (as the packaging scripts write it) this reads: `"version"`, `"versionCode"`, `"channel"`,
-/// `"buildSha"`, `"feedBase"` and `"identity"` (none: `own`); the others are left to their readers.
+/// `"buildSha"`, `"feedBase"`, `"updateKeys"` and `"identity"` (none: `own`); the others are left to their readers.
 pub fn parse_build_info(text : String) -> Result[BuildInfo, String] {
   let v = match json::parse(text) {
     Ok(v) => v
@@ -85,7 +128,7 @@ pub fn parse_build_info(text : String) -> Result[BuildInfo, String] {
     Some("inherit") => AppIdentity::Inherit
     _ => return Err("build.json's identity is neither own nor inherit")
   }
-  Ok(BuildInfo::{ commit: build_commit(v, ""), version, version_code, channel, feed_base, identity })
+  Ok(BuildInfo::{ commit: build_commit(v, ""), version, version_code, channel, feed_base, update_keys: update_keys(v), identity })
 }
 
 ///|
@@ -99,6 +142,22 @@ pub fn platform_slug(os : DesktopOs) -> String {
 }
 
 ///|
+/// The platform as the signed feed names it (pion_release's `<os>` and `<arch>`): its manifest's name and `kind`.
+pub fn feed_platform(os : DesktopOs) -> String {
+  match os {
+    DesktopOs::MacOS => "macos-arm64"
+    DesktopOs::Linux => "linux-x64"
+    DesktopOs::Windows => "windows-x64"
+  }
+}
+
+///|
+/// The signed payload's `kind`: one platform's manifest is never taken by another.
+pub fn feed_kind(os : DesktopOs) -> String {
+  "comma-desktop-" + feed_platform(os)
+}
+
+///|
 /// The release feed a packed build asks by default; "" for a dev build or one packed without a feed base.
 pub fn default_feed(info : BuildInfo, os : DesktopOs) -> String {
   let mut base = info.feed_base
@@ -108,11 +167,11 @@ pub fn default_feed(info : BuildInfo, os : DesktopOs) -> String {
   if base == "" || info.version_code <= 0 {
     return ""
   }
-  base + "/comma/pion/" + feed_channel(info) + "/" + platform_slug(os) + "/release.json"
+  base + "/comma/pion/" + feed_channel(info) + "/" + platform_slug(os) + "/latest-" + feed_platform(os) + ".json"
 }
 
 // (an inheriting build's feed is a folder of its own: `<channel>-inherit`)
-fn feed_channel(info : BuildInfo) -> String {
+pub fn feed_channel(info : BuildInfo) -> String {
   match info.identity {
     AppIdentity::Own => info.channel.name()
     AppIdentity::Inherit => info.channel.name() + "-inherit"
@@ -276,11 +335,19 @@ pub fn delta_json(base : String, a : updater::SelectedArtifact, feed : updater::
 }
 
 ///|
-/// A release feed read as an installed build `from` would read it (`--check-feed`): what the feed offers and what this
-/// build would download, as JSON; or why the feed would be refused.
-pub fn check_feed(text : String, from : Int) -> Result[String, String] {
-  let feed = updater::parse_release_feed(text)?
-  let picked = match updater::check_for_update(text, from)? {
+/// Read the feed with the same trust policy for the desktop worker and the command-line check: signed by a pinned key.
+fn read_update_feed(text : String, keys : UpdateKeys, channel : String, now_unix : Int64) -> Result[updater::ReleaseFeed, String] {
+  let pinned = keys.pinned()
+  if pinned.length() == 0 { return Err("this build pins no update key") }
+  match updater::verify_release_feed(text, pinned, expected_kind=feed_kind(desktop_os()), expected_channel=channel, now_unix~) {
+    Ok(verified) => Ok(verified.feed)
+    Err(e) => Err(e)
+  }
+}
+
+pub fn check_feed(text : String, from : Int, keys~ : UpdateKeys = UpdateKeys::empty(), channel~ : String = "", now_unix~ : Int64 = 0L) -> Result[String, String] {
+  let feed = read_update_feed(text, keys, channel, now_unix)?
+  let picked = match updater::select_artifact(feed, from, trusted_raw=feed.raw)? {
     None => "null"
     Some(a) => "{\"file\":" + quoted(a.file) + ",\"sha256\":" + quoted(a.sha256) + ",\"size\":" + a.size.to_string() + ",\"delta\":" + (if a.is_delta { "true" } else { "false" }) + "}"
   }

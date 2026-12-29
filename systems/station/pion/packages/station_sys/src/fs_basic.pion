@@ -1,0 +1,118 @@
+import "fs"
+import "os"
+import "rand"
+import "ioerr"
+
+pub fn unlink(path : String) -> Bool { fs::remove_file(require_world(), path).is_ok() }
+pub fn rmdir(path : String) -> Bool { fs::remove_dir(require_world(), path).is_ok() }
+pub fn readlink(path : String) -> Option[String] { maybe(fs::read_link(require_world(), path)) }
+pub fn realpath(path : String) -> Option[String] { maybe(realpath_err(path)) }
+
+// Match upkeep_real, hd_realpath and connects_drive_fs for realpath(dir) == Some(dir)
+// and root + "/..." on Windows. Keep volume, pipe and other device paths intact.
+pub fn normalize_realpath_for_os(is_win : Bool, path : String) -> String {
+  if !is_win { return path }
+  if path.starts_with("\\\\?\\") {
+    let n = path.length()
+    if n > 8 {
+      let c4 = path.code_unit_at(4)
+      let c5 = path.code_unit_at(5)
+      let c6 = path.code_unit_at(6)
+      if (c4 == 85 || c4 == 117) && (c5 == 78 || c5 == 110) && (c6 == 67 || c6 == 99) && path.code_unit_at(7) == 92 {
+        return "//" + path.slice(8, n).replace("\\", "/")
+      }
+    }
+    if n >= 6 {
+      let c = path.code_unit_at(4)
+      let is_drive = ((65 <= c && c <= 90) || (97 <= c && c <= 122)) && path.code_unit_at(5) == 58
+      if is_drive && (n == 6 || path.code_unit_at(6) == 92 || path.code_unit_at(6) == 47) {
+        return path.slice(4, n).replace("\\", "/")
+      }
+    }
+    return path
+  }
+  if path.starts_with("\\\\.\\") { return path }
+  path.replace("\\", "/")
+}
+
+pub fn is_abs_path_for(is_win : Bool, path : String) -> Bool {
+  if path.starts_with("/") { return true }
+  if !is_win { return false }
+  if path.starts_with("\\") { return true }
+  if path.length() < 3 || path.code_unit_at(1) != 58 { return false }
+  let c = path.code_unit_at(0)
+  let sep = path.code_unit_at(2)
+  ((65 <= c && c <= 90) || (97 <= c && c <= 122)) && (sep == 47 || sep == 92)
+}
+
+pub fn is_abs_path(path : String) -> Bool { is_abs_path_for(fs::is_windows(), path) }
+
+pub fn resolve_under_for(is_win : Bool, base : String, path : String) -> String {
+  if path == "" { return base }
+  if is_abs_path_for(is_win, path) || base == "" { return path }
+  base + "/" + path
+}
+
+pub fn resolve_under(base : String, path : String) -> String {
+  resolve_under_for(fs::is_windows(), base, path)
+}
+
+pub fn realpath_err(path : String) -> Result[String, Int] {
+  match fs::canonicalize_existing(require_world(), path) {
+    Err(e) => Err(if e.kind == ioerr::ErrorKind::NotADirectory { -1 } else { fs_code(e) })
+    Ok(p) => Ok(normalize_realpath_for_os(fs::is_windows(), p))
+  }
+}
+
+pub fn chmod(path : String, mode : Int) -> Bool { fs::set_permissions(require_world(), path, mode).is_ok() }
+pub fn rename(old_path : String, new_path : String) -> Bool { fs::rename(require_world(), old_path, new_path).is_ok() }
+pub fn read_dir(path : String) -> Option[Array[String]] {
+  maybe(fs::read_dir_names_unsorted(require_world(), path))
+}
+
+pub fn read_dir_strict(path : String) -> Result[Option[Array[String]], String] {
+  match fs::read_dir_names_unsorted(require_world(), path) {
+    Ok(names) => Ok(Some(names))
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => Ok(None)
+    Err(e) if e.kind == ioerr::ErrorKind::NotADirectory => Err("not a directory: " + path)
+    Err(e) if e.kind == ioerr::ErrorKind::PermissionDenied => Err("permission denied: " + path)
+    Err(e) => Err("read_dir failed (code " + fs_code(e).to_string() + "): " + path)
+  }
+}
+
+pub fn mkdir_p(path : String) -> Bool { path != "" && fs::create_dir_all(require_world(), path).is_ok() }
+pub fn mkdir_exclusive(path : String) -> Bool { mkdir_mode(path) is MkdirModeResult::Ok }
+pub enum MkdirModeResult {
+  Ok
+  AlreadyExists
+  PermissionDenied
+  NotFound
+  Error
+}
+
+pub fn mkdir_mode(path : String, mode : Int = 448) -> MkdirModeResult {
+  match checked(fs::create_dir_mode(require_world(), path, if mode > 0 { mode & 511 } else { 448 })) {
+    Ok(true) => MkdirModeResult::Ok
+    Ok(false) => MkdirModeResult::AlreadyExists
+    Err(c) => if c == -7 { MkdirModeResult::AlreadyExists } else if c == -3 { MkdirModeResult::PermissionDenied } else if c == -2 { MkdirModeResult::NotFound } else { MkdirModeResult::Error }
+  }
+}
+
+pub fn symlink(target : String, link_path : String, is_dir : Bool = false) -> Bool {
+  let w = require_world()
+  if is_dir { fs::symlink_dir(w, target, link_path).is_ok() }
+  else { fs::symlink_file(w, target, link_path).is_ok() }
+}
+
+pub fn is_dir_symlink(path : String) -> Bool {
+  if !fs::is_windows() { return false }
+  match fs::lstat(require_world(), path) { Ok(m) => m.is_dir_entry && fs::is_name_surrogate(m); Err(_) => false }
+}
+
+pub fn getcwd() -> Option[String] { maybe(os::cwd(require_world())) }
+pub fn getuid() -> Int { os::getuid(require_world()) }
+pub fn geteuid() -> Int { os::geteuid(require_world()) }
+pub fn random_bytes(len : Int) -> Result[Bytes, String] {
+  if len < 0 { return Err("negative length") }
+  match rand::random_bytes(require_world(), len) { Ok(b) => Ok(b); Err(_) => Err("random_bytes failed") }
+}

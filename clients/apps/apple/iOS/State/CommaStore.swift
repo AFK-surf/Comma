@@ -119,6 +119,10 @@ final class CommaStore {
     @ObservationIgnored let downloadedFile: @Sendable (String) -> URL?
     /// Where picked files wait to upload from disk (`chatView.attachLocalFiles`); nil when the host sends none.
     @ObservationIgnored let localFiles: HostLocalFiles?
+    /// Account-isolated persistent JPEG disk cache for extracted video covers; nil in lightweight unit tests.
+    @ObservationIgnored let videoCovers: VideoCoverCache?
+    /// Monotonic generation stamped onto `VideoCoverCache.retainAccounts(_:generation:)` so out-of-order tasks cannot regress.
+    @ObservationIgnored var videoCoverRetainGeneration = 0
     @ObservationIgnored let apple: AppleSignInSheet
     @ObservationIgnored let workspacePreferences: UserDefaults
     /// Where the share extension reads what the app shows (`publishShareSnapshot`).
@@ -156,10 +160,19 @@ final class CommaStore {
     @ObservationIgnored private var started = false
     /// The app is in the foreground: a conversation opened now follows its stream (a background launch opens none).
     @ObservationIgnored private(set) var foreground = true
+    /// Incremented on each `suspend()` so an in-flight `resume()` does not run session recovery after backgrounding.
+    @ObservationIgnored private var foregroundEpoch = 0
+    /// `resume()` arrived while `!initialized`; if the first snapshot is `indeterminate`, recover once.
+    @ObservationIgnored var needsForegroundRecovery = false
+    /// Deduplicates automatic `session.recover` to at most once per foreground entry.
+    @ObservationIgnored var foregroundRecoveryAttempted = false
+    /// Pending cold-start foreground recovery task; cancelled on `suspend()`.
+    @ObservationIgnored var foregroundRecoveryTask: Task<Void, Never>?
 
     init(configuration: AppConfiguration, core: any CoreAPI, custody: SessionCustody, apple: AppleSignInSheet,
          workspacePreferences: UserDefaults = .standard,
-         downloadedFile: @escaping @Sendable (String) -> URL? = { _ in nil }, localFiles: HostLocalFiles? = nil) {
+         downloadedFile: @escaping @Sendable (String) -> URL? = { _ in nil }, localFiles: HostLocalFiles? = nil,
+         videoCovers: VideoCoverCache? = nil) {
         self.configuration = configuration
         self.core = core
         let sharing = LocationSharing(core: core)
@@ -170,16 +183,18 @@ final class CommaStore {
         self.custody = custody
         self.downloadedFile = downloadedFile
         self.localFiles = localFiles
+        self.videoCovers = videoCovers
         self.apple = apple
         self.workspacePreferences = workspacePreferences
         router = RouterChatModel(preferences: workspacePreferences)
     }
 
     convenience init(configuration: AppConfiguration, runtime: CoreRuntime, workspacePreferences: UserDefaults = .standard) {
-        let downloads = runtime.host.downloads
+        let host = runtime.host
+        let downloads = host.downloads
         self.init(configuration: configuration, core: runtime.core, custody: runtime.custody, apple: runtime.apple,
                   workspacePreferences: workspacePreferences, downloadedFile: { downloads.file($0) },
-                  localFiles: runtime.host.localFiles)
+                  localFiles: host.localFiles, videoCovers: runtime.videoCovers)
     }
 
     /// The session boundary a pane operation captures; sign-in, sign-out and account changes advance it.
@@ -360,6 +375,11 @@ final class CommaStore {
     /// The app went to the background: the conversations let their streams go (the core keeps what it read).
     func suspend() {
         foreground = false
+        foregroundEpoch += 1
+        needsForegroundRecovery = false
+        foregroundRecoveryAttempted = false
+        foregroundRecoveryTask?.cancel()
+        foregroundRecoveryTask = nil
         locationAnswers.setForeground(false)
         locationSharing.setForeground(false)
         for session in miniAppSessions.values { session.suspend() }
@@ -369,16 +389,23 @@ final class CommaStore {
     /// The app came back: the core checks the session again, and the conversations follow their streams again.
     func resume() async {
         foreground = true
-        guard initialized else { return }
+        guard initialized else {
+            needsForegroundRecovery = true
+            return
+        }
+        let epoch = foregroundEpoch
+        needsForegroundRecovery = false
         locationAnswers.setForeground(true)
         locationSharing.setForeground(true)
         for pane in panes { pane.setForeground(true) }
         // The system may have taken the mesh's sockets while the app was away: one that only fails kept a core busy
         // (a hot phone, no station reached). The core has a bound endpoint bind them anew.
         _ = try? await core.call("stations.wake", [:])
+        guard foreground, foregroundEpoch == epoch else { return }
         if lifecycle?.phase == "signed_in" {
             _ = try? await core.call("session.reconcile", ["reason": "focus"])
-        } else if lifecycle?.phase == "indeterminate" {
+        } else if lifecycle?.phase == "indeterminate", !foregroundRecoveryAttempted {
+            foregroundRecoveryAttempted = true
             _ = try? await core.call("session.recover")
         }
     }

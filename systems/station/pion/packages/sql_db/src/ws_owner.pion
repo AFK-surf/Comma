@@ -1,0 +1,107 @@
+// Unified workspace ownership helpers for `sessions.ws` lifecycle prefixes
+// (`handed:<ws>`, `coming:<ws>`, `retired:<ws>`).
+// Keeps workspace matching consistent across search, configure, and archive paths
+// without ad-hoc string comparisons.
+
+/// Whether `ws` marks a session handed over from its original workspace to another station.
+pub fn is_handed_ws(ws : String) -> Bool {
+  ws.starts_with("handed:")
+}
+
+/// Whether `ws` marks an in-flight incoming handover not yet activated on this station.
+pub fn is_coming_ws(ws : String) -> Bool {
+  ws.starts_with("coming:")
+}
+
+/// Whether `ws` marks a session from a workspace this station has departed.
+pub fn is_retired_ws(ws : String) -> Bool {
+  ws.starts_with("retired:")
+}
+
+/// Whether `ws` carries any non-owned lifecycle prefix.
+pub fn is_prefixed_ws(ws : String) -> Bool {
+  is_handed_ws(ws) || is_coming_ws(ws) || is_retired_ws(ws)
+}
+
+/// Strip `handed:` and return the original workspace ID when non-empty and valid.
+pub fn handed_ws_owner(ws : String) -> Option[String] {
+  if !ws.starts_with("handed:") || ws.length() <= 7 {
+    return None
+  }
+  let owner = ws.slice(7, ws.length())
+  if owner == "" || owner == "*" || is_prefixed_ws(owner) {
+    None
+  } else {
+    Some(owner)
+  }
+}
+
+/// Strip `coming:` and return the target workspace ID when non-empty and valid.
+pub fn coming_ws_owner(ws : String) -> Option[String] {
+  if !ws.starts_with("coming:") || ws.length() <= 7 {
+    return None
+  }
+  let owner = ws.slice(7, ws.length())
+  if owner == "" || owner == "*" || is_prefixed_ws(owner) {
+    None
+  } else {
+    Some(owner)
+  }
+}
+
+/// Canonical `handed:<target_ws>` value for SQL lookups, or `None` for empty/wildcard/prefixed IDs.
+pub fn handed_ws_key(target_ws : String) -> Option[String] {
+  if target_ws == "" || target_ws == "*" || is_prefixed_ws(target_ws) {
+    None
+  } else {
+    Some("handed:" + target_ws)
+  }
+}
+
+/// True iff `raw_ws` is `Some("handed:<target_ws>")` for a valid real workspace `target_ws`.
+pub fn handed_ws_matches(raw_ws : Option[String], target_ws : String) -> Bool {
+  if target_ws == "" || target_ws == "*" || is_prefixed_ws(target_ws) {
+    return false
+  }
+  match raw_ws {
+    Some(w) => handed_ws_owner(w) == Some(target_ws)
+    None => false
+  }
+}
+
+/// True iff `raw_ws` is `Some("coming:<target_ws>")` for a valid real workspace `target_ws`.
+pub fn coming_ws_matches(raw_ws : Option[String], target_ws : String) -> Bool {
+  if target_ws == "" || target_ws == "*" || is_prefixed_ws(target_ws) {
+    return false
+  }
+  match raw_ws {
+    Some(w) => coming_ws_owner(w) == Some(target_ws)
+    None => false
+  }
+}
+
+/// Whether a session with `sessions.ws = raw_ws` belongs to `target_ws`
+/// (with `None`/`Some("")` falling back to `home_ws`).
+/// `coming:` and `retired:` never match; `handed:<target_ws>` matches iff `include_handed` is true.
+pub fn session_ws_belongs_to(
+  raw_ws : Option[String],
+  home_ws : String,
+  target_ws : String,
+  include_handed~ : Bool = false,
+) -> Bool {
+  if target_ws == "" || is_prefixed_ws(target_ws) {
+    return false
+  }
+  match raw_ws {
+    None => home_ws != "" && home_ws == target_ws
+    Some("") => home_ws != "" && home_ws == target_ws
+    Some(w) =>
+    if is_coming_ws(w) || is_retired_ws(w) {
+      false
+    } else if is_handed_ws(w) {
+      include_handed && handed_ws_matches(Some(w), target_ws)
+    } else {
+      w == target_ws
+    }
+  }
+}

@@ -1,0 +1,508 @@
+// Codex (`codex app-server --listen stdio://`) driver launch builder, JSON-RPC wire encoders,
+// request-ID correlation table, error classifier, and streaming notification/response parser.
+// Aligned with Cue `systems/station/src/agents/codex.ts` and `monoid` `parse_codex`.
+
+import "base_codec"
+
+pub fn codex_scrubbed() -> Array[String] {
+  ["OPENAI_API_KEY", "CODEX_HOME"]
+}
+
+pub fn build_codex_launch(opts : OpenOptions, inherited_env : Array[String]) -> Result[LaunchSpec, String] {
+  match validate_open_options(opts) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  let args : Array[String] = ["app-server", "--listen", "stdio://"]
+  for i in 0..<opts.extra_args.length() {
+    args.push(opts.extra_args[i])
+  }
+  let mut env = env_merge(clean_env(inherited_env, codex_scrubbed()), opts.profile_env)
+  env = env_set(env, "CODEX_HOME", opts.profile_home)
+
+  Ok(LaunchSpec::{
+    runtime: RuntimeKind::Codex,
+    program: opts.program,
+    args: args,
+    env: env_to_pairs(env),
+    cwd: opts.profile_home,
+    session_id: None,
+    temp_files: [],
+  })
+}
+
+pub fn codex_initialize_request(id : Int) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", base_codec::json_int(id)),
+      ("method", base_codec::json_str("initialize")),
+      (
+        "params",
+        base_codec::json_obj([
+          (
+            "clientInfo",
+            base_codec::json_obj([
+              ("name", base_codec::json_str("comma-station")),
+              ("version", base_codec::json_str("0.1.0")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+}
+
+pub fn codex_initialized_notification() -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("method", base_codec::json_str("initialized")),
+      ("params", base_codec::json_obj([])),
+    ]),
+  )
+}
+
+fn codex_thread_config(opts : OpenOptions) -> base_codec::Json {
+  let mcp = base_codec::json_obj([
+    (
+      "comma",
+      base_codec::json_obj([
+        ("url", base_codec::json_str(opts.mcp_url)),
+        (
+          "http_headers",
+          base_codec::json_obj([
+            ("Authorization", base_codec::json_str("Bearer " + opts.mcp_token)),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+  let shell_env_set = base_codec::json_obj([
+    ("COMMA_STATION_MCP_URL", base_codec::json_str(opts.mcp_url)),
+    ("COMMA_STATION_MCP_TOKEN", base_codec::json_str(opts.mcp_token)),
+  ])
+  let config = [
+    ("mcp_servers", mcp),
+    ("shell_environment_policy.set", shell_env_set),
+  ]
+  match opts.effort { Some(v) => config.push(("model_reasoning_effort",base_codec::json_str(v))); None => () }
+  base_codec::json_obj(config)
+}
+
+pub fn codex_thread_start_request(id : Int, opts : OpenOptions) -> String {
+  let params : Array[(String, base_codec::Json)] = [
+    ("cwd", base_codec::json_str(opts.cwd)),
+    ("approvalPolicy", base_codec::json_str("never")),
+    ("sandbox", base_codec::json_str("danger-full-access")),
+    ("config", codex_thread_config(opts)),
+  ]
+  match opts.model {
+    Some(m) => params.push(("model", base_codec::json_str(m)))
+    None => ()
+  }
+  if opts.instructions != "" {
+    params.push(("developerInstructions", base_codec::json_str(opts.instructions)))
+  }
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", base_codec::json_int(id)),
+      ("method", base_codec::json_str("thread/start")),
+      ("params", base_codec::json_obj(params)),
+    ]),
+  )
+}
+
+pub fn codex_thread_resume_request(id : Int, thread_id : String, opts : OpenOptions) -> String {
+  let params : Array[(String, base_codec::Json)] = [
+    ("threadId", base_codec::json_str(thread_id)),
+    ("cwd", base_codec::json_str(opts.cwd)),
+    ("approvalPolicy", base_codec::json_str("never")),
+    ("sandbox", base_codec::json_str("danger-full-access")),
+    ("config", codex_thread_config(opts)),
+  ]
+  match opts.model {
+    Some(m) => params.push(("model", base_codec::json_str(m)))
+    None => ()
+  }
+  if opts.instructions != "" {
+    params.push(("developerInstructions", base_codec::json_str(opts.instructions)))
+  }
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", base_codec::json_int(id)),
+      ("method", base_codec::json_str("thread/resume")),
+      ("params", base_codec::json_obj(params)),
+    ]),
+  )
+}
+
+pub fn codex_turn_start_request(id : Int, thread_id : String, text : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", base_codec::json_int(id)),
+      ("method", base_codec::json_str("turn/start")),
+      (
+        "params",
+        base_codec::json_obj([
+          ("threadId", base_codec::json_str(thread_id)),
+          (
+            "input",
+            base_codec::json_arr([
+              base_codec::json_obj([
+                ("type", base_codec::json_str("text")),
+                ("text", base_codec::json_str(text)),
+              ]),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+}
+
+pub fn codex_turn_interrupt_request(id : Int, thread_id : String, turn_id : Option[String]) -> String {
+  let params : Array[(String, base_codec::Json)] = [("threadId", base_codec::json_str(thread_id))]
+  match turn_id {
+    Some(tid) => params.push(("turnId", base_codec::json_str(tid)))
+    None => ()
+  }
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", base_codec::json_int(id)),
+      ("method", base_codec::json_str("turn/interrupt")),
+      ("params", base_codec::json_obj(params)),
+    ]),
+  )
+}
+
+/// Refuses any server->client approval request, preserving the exact JSON-RPC `id`
+/// whether it is an integer or a string.
+pub fn codex_refuse_approval_response(id : base_codec::Json) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", id),
+      (
+        "error",
+        base_codec::json_obj([
+          ("code", base_codec::json_int(-32601)),
+          ("message", base_codec::json_str("interactive approval requests are not supported")),
+        ]),
+      ),
+    ]),
+  )
+}
+
+/// Classifies Codex error code/message into `Auth` / `RateLimit` / `Model`.
+pub fn classify_codex_error(code : Option[String], message : String) -> FailureReason {
+  match code {
+    Some("unauthorized") => return FailureReason::Auth
+    Some("usageLimitExceeded") | Some("rateLimitExceeded") | Some("serverOverloaded") => {
+      return FailureReason::RateLimit
+    }
+    _ => ()
+  }
+  let lower = ascii_lower(message)
+  if lower.contains("unauthorized (401)") || lower.contains("unexpected status 401") {
+    return FailureReason::Auth
+  }
+  if lower.contains("rate limit") || lower.contains("overloaded") || has_ascii_word(lower, "429") {
+    return FailureReason::RateLimit
+  }
+  FailureReason::Model
+}
+
+fn codex_error_code(info : Option[base_codec::Json]) -> Option[String] {
+  match info {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    Some(base_codec::Json::Obj(fields)) if fields.length() > 0 => {
+      let (k, _) = fields[0]
+      Some(k)
+    }
+    _ => None
+  }
+}
+
+pub enum CodexRequestKind {
+  Initialize
+  ThreadStart
+  ThreadResume
+  TurnStart
+  TurnInterrupt
+}
+
+pub struct CodexParser {
+  pub mut session_id : Option[String]
+  pub mut active_turn_id : Option[String]
+  pub mut busy : Bool
+  pub mut aborting : Bool
+  pub mut open_error : Option[(FailureReason, String)]
+  pub pending_requests : Map[Int, CodexRequestKind]
+  pub pending_refusal_ids : Array[base_codec::Json]
+}
+
+pub fn CodexParser::new() -> CodexParser {
+  CodexParser::{
+    session_id: None,
+    active_turn_id: None,
+    busy: false,
+    aborting: false,
+    open_error: None,
+    pending_requests: Map::new(),
+    pending_refusal_ids: [],
+  }
+}
+
+pub fn CodexParser::register_request(self : CodexParser, id : Int, kind : CodexRequestKind) -> Unit {
+  self.pending_requests.set(id, kind)
+}
+
+fn CodexParser::record_thread_id(self : CodexParser, tid : String, out : Array[RuntimeEvent]) -> Unit {
+  if tid == "" {
+    return ()
+  }
+  let changed = match self.session_id {
+    Some(prev) => prev != tid
+    None => true
+  }
+  if changed {
+    self.session_id = Some(tid)
+    out.push(RuntimeEvent::SessionReady(tid))
+  }
+}
+
+fn is_non_null_json_id(v : Option[base_codec::Json]) -> Option[base_codec::Json] {
+  match v {
+    Some(base_codec::Json::Null) | None => None
+    Some(other) => Some(other)
+  }
+}
+
+pub fn CodexParser::feed_line(self : CodexParser, line : String) -> Array[RuntimeEvent] {
+  let out : Array[RuntimeEvent] = []
+  let trimmed = trim_ascii(line)
+  if trimmed == "" {
+    return out
+  }
+  let msg = match base_codec::json_parse(trimmed) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return out
+  }
+  let raw_id = is_non_null_json_id(base_codec::json_get(msg, "id"))
+  let method_opt = json_str_field(msg, "method")
+
+  // 1. Server -> client request (has both non-null id [int or string] and method): refuse immediately.
+  match (raw_id, method_opt) {
+    (Some(req_id_json), Some(_)) => {
+      self.pending_refusal_ids.push(req_id_json)
+      return out
+    }
+    _ => ()
+  }
+
+  // 2. JSON-RPC response (has id, no method): correlate strictly via `pending_requests`.
+  match (raw_id, method_opt) {
+    (Some(resp_id_json), None) => {
+      let resp_id = match resp_id_json {
+        base_codec::Json::Num(d, _) => d.to_int()
+        _ => return out
+      }
+      let req_kind = match self.pending_requests.get(resp_id) {
+        Some(k) => {
+          let _ = self.pending_requests.remove(resp_id)
+          k
+        }
+        None => return out
+      }
+      match base_codec::json_get(msg, "error") {
+        Some(err_val) if !(err_val is base_codec::Json::Null) => {
+          let err_msg = truncate_bytes_utf8(
+            json_str_field(err_val, "message").unwrap_or(base_codec::json_stringify(err_val)),
+            1000,
+          )
+          let code = codex_error_code(base_codec::json_get(err_val, "codexErrorInfo"))
+          let reason = classify_codex_error(code, err_msg)
+          match req_kind {
+            CodexRequestKind::ThreadStart | CodexRequestKind::ThreadResume => {
+              self.open_error = Some((reason, err_msg))
+              out.push(RuntimeEvent::OpenFailed(reason, err_msg))
+            }
+            CodexRequestKind::TurnStart => {
+              self.busy = false
+              self.aborting = false
+              self.active_turn_id = None
+              out.push(RuntimeEvent::TurnEnded(TurnOutcome::Failed(reason, err_msg)))
+            }
+            CodexRequestKind::Initialize | CodexRequestKind::TurnInterrupt => ()
+          }
+          return out
+        }
+        _ => ()
+      }
+      match base_codec::json_get(msg, "result") {
+        Some(res) => {
+          match req_kind {
+            CodexRequestKind::ThreadStart | CodexRequestKind::ThreadResume => {
+              match base_codec::json_get(res, "thread") {
+                Some(th) => {
+                  match json_str_field(th, "id") {
+                    Some(tid) => self.record_thread_id(tid, out)
+                    None => ()
+                  }
+                }
+                None => ()
+              }
+              match json_str_field(res, "threadId") {
+                Some(tid) => self.record_thread_id(tid, out)
+                None => ()
+              }
+            }
+            CodexRequestKind::TurnStart => {
+              match base_codec::json_get(res, "turn") {
+                Some(tn) => {
+                  match json_str_field(tn, "id") {
+                    Some(tid) => {
+                      self.active_turn_id = Some(tid)
+                    }
+                    None => ()
+                  }
+                }
+                None => ()
+              }
+            }
+            CodexRequestKind::Initialize | CodexRequestKind::TurnInterrupt => ()
+          }
+        }
+        None => ()
+      }
+      return out
+    }
+    _ => ()
+  }
+
+  // 3. JSON-RPC notification (method present, no id).
+  // Never adopt `session_id` from notifications, and drop notifications belonging to other threads.
+  let method = match method_opt {
+    Some(m) => m
+    None => return out
+  }
+  let params = match base_codec::json_get(msg, "params") {
+    Some(p) => p
+    None => base_codec::json_obj([])
+  }
+  match json_str_field(params, "threadId") {
+    Some(tid) if tid != "" => {
+      match self.session_id {
+        Some(cur) if cur == tid => ()
+        _ => return out
+      }
+    }
+    _ => {
+      if self.session_id is None {
+        return out
+      }
+    }
+  }
+
+  if method == "turn/started" {
+    match base_codec::json_get(params, "turn") {
+      Some(tn) => {
+        match json_str_field(tn, "id") {
+          Some(tid) => {
+            self.active_turn_id = Some(tid)
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+    let was = self.busy
+    self.busy = true
+    if !was {
+      out.push(RuntimeEvent::TurnStarted)
+    }
+    out.push(RuntimeEvent::Live(LiveEvent::Phase("requesting")))
+  } else if method == "item/started" {
+    match base_codec::json_get(params, "item") {
+      Some(item) => {
+        let item_id = json_str_field(item, "id").unwrap_or("")
+        let item_type = json_str_field(item, "type").unwrap_or("")
+        if item_id != "" {
+          if item_type == "agentMessage" {
+            out.push(RuntimeEvent::Live(LiveEvent::Start(item_id, "text", None, None)))
+          } else if item_type == "reasoning" {
+            out.push(RuntimeEvent::Live(LiveEvent::Start(item_id, "thinking", None, None)))
+          } else if item_type == "commandExecution" {
+            out.push(RuntimeEvent::Live(LiveEvent::Start(item_id, "tool", Some("shell"), json_str_field(item, "command"))))
+          } else if item_type == "mcpToolCall" {
+            let srv = json_str_field(item, "server").unwrap_or("")
+            let tl = json_str_field(item, "tool").unwrap_or("")
+            let name = if srv != "" { srv + "." + tl } else { tl }
+            out.push(RuntimeEvent::Live(LiveEvent::Start(item_id, "tool", Some(name), None)))
+          } else if item_type == "fileChange" {
+            out.push(RuntimeEvent::Live(LiveEvent::Start(item_id, "tool", Some("apply_patch"), None)))
+          }
+        }
+      }
+      None => ()
+    }
+  } else if method == "item/agentMessage/delta" || method == "item/reasoning/textDelta" || method == "item/reasoning/summaryTextDelta" {
+    let item_id = json_str_field(params, "itemId").unwrap_or("")
+    let delta = json_str_field(params, "delta").unwrap_or("")
+    if item_id != "" && delta != "" {
+      out.push(RuntimeEvent::Live(LiveEvent::Phase("responding")))
+      out.push(RuntimeEvent::Live(LiveEvent::Delta(item_id, "text", delta)))
+    }
+  } else if method == "item/commandExecution/outputDelta" {
+    let item_id = json_str_field(params, "itemId").unwrap_or("")
+    let delta = json_str_field(params, "delta").unwrap_or("")
+    if item_id != "" && delta != "" {
+      out.push(RuntimeEvent::Live(LiveEvent::Delta(item_id, "output", delta)))
+    }
+  } else if method == "item/completed" {
+    match base_codec::json_get(params, "item") {
+      Some(item) => {
+        let item_id = json_str_field(item, "id").unwrap_or("")
+        if item_id != "" {
+          out.push(RuntimeEvent::Live(LiveEvent::End(item_id)))
+        }
+      }
+      None => ()
+    }
+  } else if method == "turn/completed" {
+    let status = match base_codec::json_get(params, "turn") {
+      Some(tn) => json_str_field(tn, "status").unwrap_or("completed")
+      None => json_str_field(params, "status").unwrap_or("completed")
+    }
+    let err_obj = match base_codec::json_get(params, "turn") {
+      Some(tn) => base_codec::json_get(tn, "error")
+      None => base_codec::json_get(params, "error")
+    }
+    let outcome = if self.aborting || status == "interrupted" {
+      TurnOutcome::Aborted
+    } else if status == "failed" {
+      let (code, emsg) = match err_obj {
+        Some(eo) => {
+          (
+            codex_error_code(base_codec::json_get(eo, "codexErrorInfo")),
+            json_str_field(eo, "message").unwrap_or("codex turn failed"),
+          )
+        }
+        None => (None, "codex turn failed")
+      }
+      TurnOutcome::Failed(classify_codex_error(code, emsg), truncate_bytes_utf8(emsg, 1000))
+    } else {
+      TurnOutcome::Completed
+    }
+    self.busy = false
+    self.aborting = false
+    self.active_turn_id = None
+    out.push(RuntimeEvent::TurnEnded(outcome))
+  }
+  out
+}

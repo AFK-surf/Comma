@@ -1,0 +1,553 @@
+// Copy-on-write clones: `fs.clone` and `fs.clone_verified` (as `client/shell/src/station_fs.rs` `sts_clone_file` and
+// `sts_clone_verified` did them before this package took them over). A clone falls back to a byte copy where the
+// file system cannot share extents; a verified clone takes a donor only by its exact size and Git blob id.
+
+import "base_codec"
+import "crypto"
+import "fs"
+import "ioerr"
+import "os"
+import "rand"
+
+/// The shell's clone error numbers: -2 missing, -3 refused, -4 a directory, -5 a link, -7 there already, -1 else.
+fn rc_of(e : ioerr::IoError) -> Int {
+  if ioerr::is_not_found(e) || ioerr::is_not_a_directory(e) {
+    -2
+  } else if ioerr::is_permission_denied(e) {
+    -3
+  } else if ioerr::is_a_directory(e) {
+    -4
+  } else if ioerr::is_filesystem_loop(e) {
+    -5
+  } else if ioerr::is_already_exists(e) {
+    -7
+  } else {
+    -1
+  }
+}
+
+fn apple() -> Bool {
+  let n = os::os_name()
+  n == "macos" || n == "ios"
+}
+
+fn linux() -> Bool {
+  let n = os::os_name()
+  n == "linux" || n == "android"
+}
+
+/// A clone failing where the file system cannot clone (to copy instead).
+fn cannot_clone(e : ioerr::IoError) -> Bool {
+  ioerr::is_kind(e, ioerr::ErrorKind::CrossesDevices) || ioerr::is_kind(e, ioerr::ErrorKind::Unsupported) || ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput) || e.code == 18 || e.code == 45 || e.code == 102 || e.code == 22
+}
+
+/// A name beside `dst` for a clone to be renamed over it (`.sf-clone.<pid>.<16 hex>`).
+fn clone_tmp(w : World, dst : String) -> Result[String, Int] {
+  let hexs = match rand::random_hex(w, 8) {
+    Ok(h) => h
+    Err(_) => return Err(-1)
+  }
+  let b = dst.to_bytes()
+  let mut i = b.length() - 1
+  while i >= 0 && b[i].to_int() != 47 && !(is_win() && b[i].to_int() == 92) {
+    i = i - 1
+  }
+  let pref = if i < 0 { "" } else { b.slice(0, i + 1).to_string() }
+  Ok(pref + ".sf-clone." + os::pid(w).to_string() + "." + hexs)
+}
+
+fn copy_handles(w : World, src : fs::File, dst : fs::File) -> Result[Unit, ioerr::IoError] {
+  let buf = Bytes::new(262144)
+  let mut off = 0L
+  while true {
+    let n = fs::read_at(w, src, off, buf)?
+    if n <= 0 {
+      return Ok(())
+    }
+    let part = if n == buf.length() { buf } else { buf.slice(0, n) }
+    let mut done = 0
+    while done < n {
+      let k = fs::write_at(w, dst, off + done.to_int64(), if done == 0 { part } else { part.slice(done, n) })?
+      if k <= 0 {
+        return Err(ioerr::new(ioerr::ErrorKind::Other, "short write"))
+      }
+      done = done + k
+    }
+    off = off + n.to_int64()
+  }
+  Ok(())
+}
+
+/// 1 cloned, 2 byte-copied, < 0 the shell's error numbers (-8 when `allow_copy` is false and the file system cannot clone).
+pub fn clone_file(w : World, src : String, dst : String, excl : Bool, allow_copy : Bool = true) -> Int {
+  let sm = match fs::lstat(w, src) {
+    Ok(m) => m
+    Err(e) => return rc_of(e)
+  }
+  if sm.kind == fs::FileKind::Dir {
+    return -4
+  }
+  if sm.kind != fs::FileKind::File {
+    return -5
+  }
+  if !excl {
+    match fs::lstat(w, dst) {
+      Ok(dm) => {
+        if dm.kind == fs::FileKind::Dir || (is_win() && dm.is_dir_entry && !fs::is_name_surrogate(dm)) {
+          return -4
+        }
+        // (Windows refuses to clone over a link or junction where POSIX replaces the name)
+        if is_win() && (dm.kind == fs::FileKind::Symlink || fs::is_name_surrogate(dm)) {
+          return -5
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  let fmode = sm.mode & 511
+  if apple() {
+    if excl {
+      match fs::reflink(w, src, dst) {
+        Ok(_) => {
+          let _ = fs::utimes_nofollow_now(w, dst)
+          return 1
+        }
+        Err(e) => {
+          if ioerr::is_already_exists(e) {
+            return -7
+          }
+          if !cannot_clone(e) {
+            return rc_of(e)
+          }
+          if !allow_copy {
+            return -8
+          }
+        }
+      }
+    } else {
+      let mut tries = 0
+      let mut fall = false
+      while tries < 8 {
+        tries = tries + 1
+        let tc = match clone_tmp(w, dst) {
+          Ok(t) => t
+          Err(rc) => return rc
+        }
+        match fs::reflink(w, src, tc) {
+          Ok(_) => {
+            let _ = fs::utimes_nofollow_now(w, tc)
+            match fs::rename(w, tc, dst) {
+              Ok(_) => return 1
+              Err(e) => {
+                let _ = fs::remove_file(w, tc)
+                return rc_of(e)
+              }
+            }
+          }
+          Err(e) => {
+            if ioerr::is_already_exists(e) {
+              continue
+            }
+            if cannot_clone(e) {
+              if !allow_copy {
+                return -8
+              }
+              fall = true
+              break
+            }
+            return rc_of(e)
+          }
+        }
+      }
+      if !fall {
+        return -1
+      }
+    }
+  }
+  let sf = match fs::open(w, src, fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true }) {
+    Ok(f) => f
+    Err(e) => return rc_of(e)
+  }
+  match fs::file_metadata(w, sf) {
+    Ok(m) => if m.kind != fs::FileKind::File {
+      let _ = fs::close(w, sf)
+      return -5
+    }
+    Err(_) => {
+      let _ = fs::close(w, sf)
+      return -5
+    }
+  }
+  let wopts = fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, create_new: true, nofollow: true, mode: fmode }
+  let mut tmp = ""
+  let df = if excl {
+    match fs::open(w, dst, wopts) {
+      Ok(f) => f
+      Err(e) => {
+        let _ = fs::close(w, sf)
+        return rc_of(e)
+      }
+    }
+  } else {
+    let mut got : Option[fs::File] = None
+    let mut rc = -1
+    for _i in 0..<8 {
+      let tc = match clone_tmp(w, dst) {
+        Ok(t) => t
+        Err(r) => {
+          rc = r
+          break
+        }
+      }
+      match fs::open(w, tc, wopts) {
+        Ok(f) => {
+          tmp = tc
+          got = Some(f)
+          break
+        }
+        Err(e) => if !ioerr::is_already_exists(e) {
+          rc = rc_of(e)
+          break
+        }
+      }
+    }
+    match got {
+      Some(f) => f
+      None => {
+        let _ = fs::close(w, sf)
+        return rc
+      }
+    }
+  }
+  let written = if tmp.length() > 0 { tmp } else { dst }
+  if !is_win() {
+    let _ = fs::file_set_permissions(w, df, fmode)
+  }
+  let cloned = linux() && fs::file_reflink(w, df, sf) is Ok(_)
+  let kind = if cloned {
+    1
+  } else if !allow_copy {
+    let _ = fs::close(w, df)
+    let _ = fs::close(w, sf)
+    let _ = fs::remove_file(w, written)
+    return -8
+  } else {
+    match copy_handles(w, sf, df) {
+      Ok(_) => 2
+      Err(e) => {
+        let _ = fs::close(w, df)
+        let _ = fs::close(w, sf)
+        let _ = fs::remove_file(w, written)
+        return rc_of(e)
+      }
+    }
+  }
+  match fs::close(w, df) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::close(w, sf)
+      let _ = fs::remove_file(w, written)
+      return rc_of(e)
+    }
+  }
+  let _ = fs::close(w, sf)
+  if tmp.length() > 0 {
+    match fs::rename(w, tmp, dst) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = fs::remove_file(w, tmp)
+        return rc_of(e)
+      }
+    }
+  }
+  kind
+}
+
+/// `from` cloned to `to` (`excl`: refused where `to` is there; `allowCopy`: false refuses byte-copy fallback): {kind: "cow" | "copy"}.
+pub fn op_clone(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let from = str_of(a, "from")?
+  let to = str_of(a, "to")?
+  let excl = bool_or(a, "excl", false)
+  let allow_copy = bool_or(a, "allowCopy", true)
+  let rc = clone_file(w, from, to, excl, allow_copy)
+  if rc == 1 {
+    Ok(base_codec::json_obj([("kind", jstr("cow"))]))
+  } else if rc > 0 {
+    Ok(base_codec::json_obj([("kind", jstr("copy"))]))
+  } else {
+    Err("fs.clone failed (rc=" + rc.to_string() + ")")
+  }
+}
+
+fn is_hex40(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() != 40 {
+    return false
+  }
+  for i in 0..<40 {
+    let c = b[i].to_int()
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+fn is_single_name(s : String) -> Bool {
+  if s == "" || s == "." || s == ".." {
+    return false
+  }
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c == 47 || c == 92 || c == 0 {
+      return false
+    }
+  }
+  true
+}
+
+/// The directory holding `rel` under `root`, each part opened without following a link, and the last part's name;
+/// none where `rel` is absolute or names `.`, `..`, nothing or a part of 512 bytes or more.
+fn walk_nofollow(w : World, root : String, rel : String) -> Option[(fs::Dir, String)] {
+  let rb = rel.to_bytes()
+  if rb.length() == 0 || rb[0].to_int() == 47 || rb[0].to_int() == 92 {
+    return None
+  }
+  let mut d = match fs::open_dir(w, root) {
+    Ok(d) => d
+    Err(_) => return None
+  }
+  let mut i = 0
+  while i < rb.length() {
+    while i < rb.length() && (rb[i].to_int() == 47 || rb[i].to_int() == 92) {
+      i = i + 1
+    }
+    if i >= rb.length() {
+      let _ = fs::dir_close(w, d)
+      return None
+    }
+    let s = i
+    while i < rb.length() && rb[i].to_int() != 47 && rb[i].to_int() != 92 {
+      i = i + 1
+    }
+    let seg = rb.slice(s, i).to_string()
+    if i - s >= 512 || seg == "." || seg == ".." {
+      let _ = fs::dir_close(w, d)
+      return None
+    }
+    let mut rest = i
+    while rest < rb.length() && (rb[rest].to_int() == 47 || rb[rest].to_int() == 92) {
+      rest = rest + 1
+    }
+    if rest >= rb.length() {
+      return Some((d, seg))
+    }
+    let next = fs::open_subdir(w, d, seg)
+    let _ = fs::dir_close(w, d)
+    d = match next {
+      Ok(n) => n
+      Err(_) => return None
+    }
+    i = rest
+  }
+  let _ = fs::dir_close(w, d)
+  None
+}
+
+/// Reads `src` from its start through `blob <size>\0` SHA-1, copying into `dst` when given: false where it is not
+/// `size` bytes long or its id is not `hash`.
+fn verify_blob(w : World, src : fs::File, dst : Option[fs::File], size : Int64, hash : String) -> Result[Bool, ioerr::IoError] {
+  let h = crypto::Sha1::new()
+  h.update(("blob " + size.to_string()).to_bytes())
+  h.update(Bytes::new(1))
+  let buf = Bytes::new(262144)
+  let mut total = 0L
+  while true {
+    let n = fs::read_at(w, src, total, buf)?
+    if n <= 0 {
+      break
+    }
+    if total + n.to_int64() > size {
+      return Ok(false)
+    }
+    let part = if n == buf.length() { buf } else { buf.slice(0, n) }
+    h.update(part)
+    match dst {
+      Some(d) => {
+        let mut done = 0
+        while done < n {
+          let k = fs::write_at(w, d, total + done.to_int64(), if done == 0 { part } else { part.slice(done, n) })?
+          if k <= 0 {
+            return Err(ioerr::new(ioerr::ErrorKind::Other, "short write"))
+          }
+          done = done + k
+        }
+      }
+      None => ()
+    }
+    total = total + n.to_int64()
+  }
+  if total != size {
+    return Ok(false)
+  }
+  Ok(h.finalize_hex() == hash)
+}
+
+/// 1 cloned and verified, 2 copied clean and verified, 0 a miss (none there, another size or id, not a regular
+/// file), < 0 the shell's error numbers.
+pub fn clone_verified(w : World, root : String, rel : String, size : Int64, hash : String, blobs : String, tmp : String) -> Int {
+  if size < 0L || size > 1073741824L {
+    return -6
+  }
+  if !is_hex40(hash) || !is_single_name(tmp) {
+    return -6
+  }
+  let (parent, leaf) = match walk_nofollow(w, root, rel) {
+    Some(p) => p
+    None => return 0
+  }
+  let ropts = fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true }
+  let donor = fs::dir_open_file(w, parent, leaf, ropts)
+  let _ = fs::dir_close(w, parent)
+  let donor = match donor {
+    Ok(f) => f
+    Err(_) => return 0
+  }
+  let rc = verified_from(w, donor, size, hash, blobs, tmp)
+  let _ = fs::close(w, donor)
+  rc
+}
+
+fn verified_from(w : World, donor : fs::File, size : Int64, hash : String, blobs : String, tmp : String) -> Int {
+  match fs::file_metadata(w, donor) {
+    Ok(m) => if m.kind != fs::FileKind::File || m.size != size {
+      return 0
+    }
+    Err(_) => return 0
+  }
+  let bd = match fs::open_dir(w, blobs) {
+    Ok(d) => d
+    Err(e) => return rc_of(e)
+  }
+  let rc = verified_into(w, donor, size, hash, bd, tmp)
+  let _ = fs::dir_close(w, bd)
+  rc
+}
+
+fn clean(w : World, f : fs::File) -> Bool {
+  match fs::file_has_extra_metadata(w, f) {
+    Ok(extra) => !extra
+    Err(_) => false
+  }
+}
+
+fn verified_into(w : World, donor : fs::File, size : Int64, hash : String, bd : fs::Dir, tmp : String) -> Int {
+  if apple() && clean(w, donor) && fs::dir_reflink_file(w, donor, bd, tmp) is Ok(_) {
+    let ropts = fs::OpenOptions::{ ..fs::open_options(), nofollow: true, nonblock: true }
+    match fs::dir_open_file(w, bd, tmp, ropts) {
+      Ok(tf) => {
+        let fits = match fs::file_metadata(w, tf) {
+          Ok(m) => m.size == size && m.kind == fs::FileKind::File && clean(w, tf)
+          Err(_) => false
+        }
+        if fits {
+          let _ = fs::file_set_permissions(w, tf, 384)
+          let v = verify_blob(w, tf, None, size, hash)
+          let _ = fs::close(w, tf)
+          match v {
+            Ok(true) => return 1
+            Ok(false) => {
+              let _ = fs::dir_remove_file(w, bd, tmp)
+              return 0
+            }
+            Err(_) => {
+              let _ = fs::dir_remove_file(w, bd, tmp)
+              return -1
+            }
+          }
+        }
+        let _ = fs::close(w, tf)
+      }
+      Err(_) => ()
+    }
+    // (a clone that does not look clean again is taken away for a clean byte copy)
+    let _ = fs::dir_remove_file(w, bd, tmp)
+  }
+  let wopts = fs::OpenOptions::{ ..fs::open_options(), read: true, write: true, create_new: true, nofollow: true, mode: 384 }
+  let tf = match fs::dir_open_file(w, bd, tmp, wopts) {
+    Ok(f) => f
+    // (Windows' shell said -1 for any name it could not make, one there already included)
+    Err(e) => return if is_win() { -1 } else { rc_of(e) }
+  }
+  if !is_win() {
+    let _ = fs::file_set_permissions(w, tf, 384)
+  }
+  if linux() && fs::file_reflink(w, tf, donor) is Ok(_) {
+    match verify_blob(w, tf, None, size, hash) {
+      Ok(true) =>
+      match fs::close(w, tf) {
+        Ok(_) => return 1
+        Err(e) => {
+          let _ = fs::dir_remove_file(w, bd, tmp)
+          return rc_of(e)
+        }
+      }
+      Ok(false) => {
+        let _ = fs::close(w, tf)
+        let _ = fs::dir_remove_file(w, bd, tmp)
+        return 0
+      }
+      Err(e) => {
+        let _ = fs::close(w, tf)
+        let _ = fs::dir_remove_file(w, bd, tmp)
+        return rc_of(e)
+      }
+    }
+  }
+  let _ = fs::set_len(w, tf, 0L)
+  match verify_blob(w, donor, Some(tf), size, hash) {
+    Ok(true) =>
+    match fs::close(w, tf) {
+      Ok(_) => 2
+      Err(e) => {
+        let _ = fs::dir_remove_file(w, bd, tmp)
+        rc_of(e)
+      }
+    }
+    Ok(false) => {
+      let _ = fs::close(w, tf)
+      let _ = fs::dir_remove_file(w, bd, tmp)
+      0
+    }
+    Err(e) => {
+      let _ = fs::close(w, tf)
+      let _ = fs::dir_remove_file(w, bd, tmp)
+      rc_of(e)
+    }
+  }
+}
+
+/// A blob's bytes taken from a donor file under `donorRoot` (`donorRel`, no link followed) into `blobsDir/tmpName`
+/// (made anew) only where its size and Git blob id are what they are to be: {ok, kind: "cow" | "copy" | "miss"}.
+pub fn op_clone_verified(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let root = str_of(a, "donorRoot")?
+  let rel = str_of(a, "donorRel")?
+  let size = match i64_of(a, "size") {
+    Some(n) => n
+    None => return Err("size is required")
+  }
+  let hash = str_of(a, "hash")?
+  let blobs = str_of(a, "blobsDir")?
+  let tmp = str_of(a, "tmpName")?
+  let rc = clone_verified(w, root, rel, size, hash, blobs, tmp)
+  if rc == 1 {
+    Ok(base_codec::json_obj([("ok", base_codec::Json::Bool(true)), ("kind", jstr("cow"))]))
+  } else if rc == 2 {
+    Ok(base_codec::json_obj([("ok", base_codec::Json::Bool(true)), ("kind", jstr("copy"))]))
+  } else if rc == 0 {
+    Ok(base_codec::json_obj([("ok", base_codec::Json::Bool(false)), ("kind", jstr("miss"))]))
+  } else {
+    Err("fs.clone_verified failed (rc=" + rc.to_string() + ")")
+  }
+}

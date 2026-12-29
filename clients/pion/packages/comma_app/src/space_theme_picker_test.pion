@@ -1,0 +1,822 @@
+// A Space's theme picked as a person picks it: the panel opened from a Space's row, its colours dragged round the wheel
+// together, its strength and its grain set, its buttons pressed and its keys struck; what is kept and how often; that a
+// drag lays nothing out; and that the panel is always wholly in the window.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "dmath"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+struct StpCase {
+  t : ui::Tester
+  // (the Space's theme as the window is drawn in it: the preview while there is one, else what is kept)
+  kept : signals::Signal[comma_app_state::SpaceTheme]
+  preview : signals::Signal[Option[comma_app_state::SpaceTheme]]
+  previews : signals::Ref[Int]
+  commits : Array[comma_app_state::SpaceTheme]
+  cancels : Array[comma_app_state::SpaceTheme]
+  open : signals::Signal[Bool]
+}
+
+fn stp_theme(points : Array[(Double, Double)], intensity~ : Double = 0.5, grain~ : Double = 0.3) -> comma_app_state::SpaceTheme {
+  comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeLight, points, intensity, grain }
+}
+
+// (three colours a third of a turn apart, 0.6 from the middle)
+fn stp_three() -> comma_app_state::SpaceTheme {
+  stp_theme([comma_app_state::wheel_place(0.3, 0.6), comma_app_state::wheel_place(2.394395, 0.6), comma_app_state::wheel_place(4.48879, 0.6)])
+}
+
+// (a window whose left is a Space's, with its row `row_y` down; the panel open unless said)
+fn stp_case(first : comma_app_state::SpaceTheme, w~ : Double = 900.0, h~ : Double = 700.0, row_y~ : Double = 300.0, side~ : Double = 300.0, opened~ : Bool = true) -> StpCase {
+  let kept = signals::signal(first)
+  let preview : signals::Signal[Option[comma_app_state::SpaceTheme]] = signals::signal(None)
+  let previews = signals::ref_new(0)
+  let commits : Array[comma_app_state::SpaceTheme] = []
+  let cancels : Array[comma_app_state::SpaceTheme] = []
+  let open = signals::signal(false)
+  let theme = fn() -> comma_app_state::SpaceTheme { preview.get().unwrap_or(kept.get()) }
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(None)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let layer = comma_ui::Layer::new()
+    let row : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let left = comma_ui::theme_scope(space_theme_scope(theme), fn() -> view::View {
+      root.box(fn(s : view::View) -> Unit {
+        let _ = s.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(side)))
+        let _ = space_ground_node(s, theme)
+        row.v = Some(headless::button(s, fn() { "Design" }, fn(_v : view::View) { comma_ui::cause(fn() { open.set(true) }) }, fn(b : view::View, _s : headless::Button) -> Unit {
+          let _ = b.over(view::Live::Is(true), edges=(Some(20.0), Some(row_y), None, None)).width(view::Live::Is(Some(side - 40.0))).height(view::Live::Is(Some(32.0)))
+        }))
+      })
+    })
+    comma_ui::layer_node(root, layer)
+    space_theme_picker_node(layer, row.v.unwrap_or(left), open, theme, fn(next : comma_app_state::SpaceTheme) {
+      previews.v = previews.v + 1
+      preview.set(Some(next))
+    }, fn(next : comma_app_state::SpaceTheme) {
+      commits.push(next)
+      kept.set(next)
+      preview.set(None)
+    }, beside=left, cancel=fn(back : comma_app_state::SpaceTheme) {
+      cancels.push(back)
+      preview.set(None)
+    })
+  }, w~, h~, theme=comma_ui::ui_theme, platform=0, dark=false)
+  let c = StpCase::{ t, kept, preview, previews, commits, cancels, open }
+  if opened {
+    t.click(view::Role::Button, label="Design")
+    t.run_for(600.0)
+  }
+  c
+}
+
+fn stp_mid(r : (Double, Double, Double, Double)) -> (Double, Double) {
+  (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+}
+
+// (where a place on the wheel is in the window)
+fn stp_at(c : StpCase, x : Double, y : Double) -> (Double, Double) {
+  let (cx, cy, _, _) = c.t.get(view::Role::Group, label="Colors").rect
+  let (x, y) = wheel_to_field((x, y))
+  (cx + x, cy + y)
+}
+
+fn stp_point(c : StpCase, i : Int) -> (Double, Double) {
+  stp_mid(c.t.get(view::Role::Slider, label="Color \{i + 1}").rect)
+}
+
+// (the button of the preset called `name`)
+fn stp_preset(name : String) -> String {
+  for i in 0..<comma_app_state::space_theme_presets.length() {
+    if comma_app_state::space_theme_presets[i].name == name {
+      return preset_label(i)
+    }
+  }
+  "none"
+}
+
+// (where a control's slider is `share` full)
+fn stp_slider(c : StpCase, label : String, share : Double) -> (Double, Double) {
+  let (x, y, _, h) = c.t.get(view::Role::Slider, label=label).rect
+  (x + share * slider_w, y + h / 2.0)
+}
+
+fn stp_near(a : Double, b : Double, within : Double) -> Bool {
+  (a - b).abs() <= within
+}
+
+test "space theme picker: every frame of a drag through the wheel and along both sliders lays nothing out, at 240Hz" {
+  let c = stp_case(stp_theme([comma_app_state::wheel_place(0.3, 0.6), comma_app_state::wheel_place(2.394395, 0.6), comma_app_state::wheel_place(4.48879, 0.6)], grain=0.0))
+  c.t.set_fps(240.0)
+  let still = fn(what : String, path : (Int) -> (Double, Double)) -> Unit {
+    let (x, y) = path(0)
+    c.t.press_at(x, y)
+    let before = c.previews.v
+    for i in 1..=60 {
+      let (x, y) = path(i)
+      c.t.hold_move(x, y)
+      let laid = c.t.frame_perf().tree_laid
+      debug_assert(laid == 0, "\{what}, move \{i} lays out \{laid}")
+    }
+    debug_assert(c.previews.v - before >= 40, "\{what} moves as the hand does: \{c.previews.v - before}")
+    debug_assert(c.previews.v - before <= 61, "\{what}: a preview a move at most: \{c.previews.v - before}")
+    let (x, y) = path(60)
+    c.t.release(x, y)
+    // (letting go, and what springs back after)
+    for i in 0..<60 {
+      c.t.run_for(8.0)
+      debug_assert(c.t.frame_perf().tree_laid == 0, "\{what}, let go, frame \{i} lays out \{c.t.frame_perf().tree_laid}")
+    }
+  }
+  // (twice round and out past the rim)
+  still("the wheel", fn(i : Int) -> (Double, Double) {
+    let a = 0.3 + i.to_double() * 0.2
+    let r = 0.6 + 0.01 * i.to_double()
+    stp_at(c, 0.5 + 0.5 * r * dmath::cos(a), 0.5 + 0.5 * r * dmath::sin(a))
+  })
+  // (from end to end and past both; the grain from none, so that it comes in under the hand)
+  for label in ["Intensity", "Grain"] {
+    let first = c.t.get(view::Role::Slider, label=label).value
+    still(label, fn(i : Int) -> (Double, Double) { stp_slider(c, label, if first == "0%" { 0.55 - 0.55 * dmath::cos(i.to_double() * 0.12) } else { 0.5 + 0.6 * dmath::sin(i.to_double() * 0.12) }) })
+  }
+  debug_assert(c.commits.length() == 3, "each kept once: \{c.commits.length()}")
+  c.t.dispose()
+}
+
+test "space theme picker: whichever colour is dragged, all three turn with it, and what was shown is kept, once" {
+  for index in 0..<3 {
+    let c = stp_case(stp_three())
+    let first = c.kept.untracked().points
+    let (x0, y0) = stp_point(c, index)
+    let (angle, radius) = comma_app_state::wheel_polar(first[index].0, first[index].1)
+    c.t.press_at(x0, y0)
+    for i in 1..=30 {
+      let p = comma_app_state::wheel_place(angle + i.to_double() / 30.0, radius)
+      let (x, y) = stp_at(c, p.0, p.1)
+      c.t.hold_move(x, y)
+    }
+    let shown = c.preview.untracked().unwrap_or(c.kept.untracked())
+    for i in 0..<3 {
+      let (a, r) = comma_app_state::wheel_polar(first[i].0, first[i].1)
+      let (b, s) = comma_app_state::wheel_polar(shown.points[i].0, shown.points[i].1)
+      debug_assert(stp_near(comma_app_state::wrap_radians(b - a), 1.0, 0.02), "held \{index}: colour \{i} turned \{comma_app_state::wrap_radians(b - a)}")
+      debug_assert(stp_near(r, s, 0.02), "held \{index}: colour \{i} still \{r} out: \{s}")
+      let (hx, hy) = stp_point(c, i)
+      let (wx, wy) = stp_at(c, shown.points[i].0, shown.points[i].1)
+      debug_assert(stp_near(hx, wx, 1.0) && stp_near(hy, wy, 1.0), "held \{index}: colour \{i} drawn where it is")
+    }
+    debug_assert(c.commits.length() == 0, "nothing kept while held")
+    let end = comma_app_state::wheel_place(angle + 1.0, radius)
+    let (ex, ey) = stp_at(c, end.0, end.1)
+    c.t.release(ex, ey)
+    debug_assert(c.commits.length() == 1 && c.commits[0] == shown, "what was shown is kept, once: \{c.commits.length()}")
+    c.t.dispose()
+  }
+}
+
+test "space theme picker: a colour is taken where it is pressed, and the hand never jumps it" {
+  let c = stp_case(stp_three())
+  let (x, y) = stp_point(c, 1)
+  c.t.press_at(x + 9.0, y - 7.0)
+  c.t.run_for(60.0)
+  let (nx, ny) = stp_point(c, 1)
+  debug_assert(stp_near(nx, x, 0.6) && stp_near(ny, y, 0.6), "pressed off its middle, it stays: \{nx - x}, \{ny - y}")
+  c.t.release(x + 9.0, y - 7.0)
+  debug_assert(c.commits.length() == 0 && c.previews.v == 0, "a press that moves nothing keeps nothing")
+  c.t.dispose()
+}
+
+test "space theme picker: a press on the open wheel brings the first colour there on a spring; Plain takes its first" {
+  let c = stp_case(stp_three())
+  let (x0, y0) = stp_point(c, 0)
+  let to = comma_app_state::wheel_place(5.6, 0.9)
+  let (x, y) = stp_at(c, to.0, to.1)
+  c.t.press_at(x, y)
+  let (nx, ny) = stp_point(c, 0)
+  debug_assert(dmath::sqrt((nx - x) * (nx - x) + (ny - y) * (ny - y)) > 8.0, "it sets out from where it was: \{nx - x0}, \{ny - y0}")
+  c.t.run_for(700.0)
+  let (nx, ny) = stp_point(c, 0)
+  debug_assert(stp_near(nx, x, 0.6) && stp_near(ny, y, 0.6), "and is there: \{nx - x}, \{ny - y}")
+  c.t.release(x, y)
+  debug_assert(c.commits.length() == 1, "kept once")
+  c.t.dispose()
+
+  let c = stp_case(comma_app_state::SpaceTheme::plain())
+  debug_assert(c.t.query(view::Role::Slider, label="Color 1") is None, "Plain has no colour")
+  debug_assert(c.t.get(view::Role::Slider, label="Intensity").disabled, "and so no strength to set")
+  let (x, y) = stp_at(c, to.0, to.1)
+  c.t.press_at(x, y)
+  c.t.release(x, y)
+  c.t.run_for(600.0)
+  let points = c.kept.untracked().points
+  debug_assert(points.length() == 1 && stp_near(points[0].0, to.0, 0.01) && stp_near(points[0].1, to.1, 0.01), "its first colour is where it was pressed")
+  debug_assert(c.commits.length() == 1, "kept once: \{c.commits.length()}")
+  c.t.dispose()
+}
+
+test "space theme picker: Alt moves one colour alone, also taken up and let go in the middle of a drag" {
+  let c = stp_case(stp_three())
+  let first = c.kept.untracked().points
+  let (x, y) = stp_point(c, 0)
+  c.t.hold_mods(ui::mod_alt)
+  c.t.press_at(x, y)
+  for i in 1..=10 {
+    c.t.hold_move(x + i.to_double() * 2.0, y - i.to_double() * 3.0)
+  }
+  let alone = c.preview.untracked().unwrap_or(c.kept.untracked()).points
+  debug_assert(alone[0] != first[0] && alone[1] == first[1] && alone[2] == first[2], "with Alt only the held one moves")
+  c.t.hold_mods(0)
+  for i in 1..=10 {
+    c.t.hold_move(x + 20.0 + i.to_double(), y - 30.0 + i.to_double() * 3.0)
+  }
+  let linked = c.preview.untracked().unwrap_or(c.kept.untracked()).points
+  debug_assert(linked[1] != alone[1] && linked[2] != alone[2], "without it all of them do")
+  let apart = fn(points : Array[(Double, Double)]) -> Double {
+    comma_app_state::wrap_radians(comma_app_state::wheel_polar(points[1].0, points[1].1).0 - comma_app_state::wheel_polar(points[0].0, points[0].1).0)
+  }
+  debug_assert(stp_near(apart(linked), apart(alone), 0.02), "at the angles Alt left them at: \{apart(alone)}, \{apart(linked)}")
+  c.t.release(x + 30.0, y)
+  c.t.dispose()
+}
+
+test "space theme picker: the strength and the grain are dragged from anywhere on their rows, clicked to a tenth, and stop at their ends" {
+  let c = stp_case(stp_three())
+  let now = fn() -> comma_app_state::SpaceTheme { c.preview.untracked().unwrap_or(c.kept.untracked()) }
+  let (x, y) = stp_slider(c, "Intensity", 0.2)
+  c.t.press_at(x, y)
+  c.t.hold_move(x + 2.0, y)
+  debug_assert(now().intensity == 0.5 && c.previews.v == 0, "pressed, it stays till the hand goes on: \{now().intensity}")
+  c.t.hold_move(x + 0.1 * slider_w, y)
+  debug_assert(stp_near(now().intensity, 0.3, 0.0001), "then as full as where the hand is: \{now().intensity}")
+  c.t.hold_move(x + 600.0, y)
+  debug_assert(now().intensity == 1.0, "all the strength: \{now().intensity}")
+  c.t.release(x + 600.0, y)
+  debug_assert(c.kept.untracked().intensity == 1.0, "kept")
+  let (x, y) = stp_slider(c, "Grain", 0.78)
+  c.t.press_at(x, y)
+  c.t.release(x, y)
+  debug_assert(c.kept.untracked().grain == 0.8, "a click by a tenth is that tenth: \{c.kept.untracked().grain}")
+  let (x, y) = stp_slider(c, "Grain", 0.45)
+  c.t.press_at(x, y)
+  c.t.release(x, y)
+  debug_assert(stp_near(c.kept.untracked().grain, 0.45, 0.0001), "and between two where it is: \{c.kept.untracked().grain}")
+  c.t.press_at(x, y)
+  c.t.hold_move(x - 400.0, y)
+  debug_assert(now().grain == 0.0, "and none of it at the other end")
+  c.t.release(x - 400.0, y)
+  c.t.run_for(700.0)
+  debug_assert(c.commits.length() == 4, "each kept once: \{c.commits.length()}")
+  c.t.assert_idle()
+  c.t.dispose()
+}
+
+test "space theme picker: with no colour there is no strength to set" {
+  let c = stp_case(stp_theme([]))
+  let (x, y) = stp_slider(c, "Intensity", 0.2)
+  c.t.press_at(x, y)
+  c.t.hold_move(x + 60.0, y)
+  c.t.release(x + 60.0, y)
+  debug_assert(c.t.get(view::Role::Slider, label="Intensity").disabled && c.commits.length() == 0 && c.previews.v == 0, "off")
+  c.t.dispose()
+}
+
+test "space theme picker: a preset, the appearance and a colour more or less are each kept once, the rest left as it was" {
+  let c = stp_case(stp_theme([comma_app_state::wheel_place(0.3, 0.6)]))
+  c.t.click(view::Role::Button, label="Add a color")
+  c.t.run_for(500.0)
+  debug_assert(c.kept.untracked().points.length() == 2 && c.t.query(view::Role::Slider, label="Color 2") is Some(_), "two colours")
+  c.t.click(view::Role::Button, label="Add a color")
+  c.t.run_for(500.0)
+  debug_assert(c.t.get(view::Role::Button, label="Add a color").disabled, "three at most")
+  c.t.click(view::Role::Button, label="Remove a color")
+  c.t.run_for(500.0)
+  c.t.click(view::Role::Button, label="Remove a color")
+  c.t.run_for(500.0)
+  debug_assert(c.kept.untracked().points.length() == 1 && c.t.get(view::Role::Button, label="Remove a color").disabled, "one always stays")
+  c.t.click(view::Role::Radio, label=msg("settings_appearance_dark"))
+  c.t.run_for(500.0)
+  debug_assert(c.kept.untracked().mode == comma_app_state::SpaceThemeMode::ThemeDark, "dark")
+  debug_assert(c.commits.length() == 5 && c.previews.v == 0, "each kept once, none previewed: \{c.commits.length()}, \{c.previews.v}")
+  let before = c.kept.untracked()
+  let dusk = comma_app_state::space_theme_presets[11]
+  c.t.click(view::Role::Button, label="More presets")
+  c.t.run_for(500.0)
+  c.t.click(view::Role::Button, label=stp_preset("dusk"))
+  c.t.run_for(500.0)
+  let now = c.kept.untracked()
+  debug_assert(now == before.with_preset(dusk) && now.mode == before.mode, "a preset is its colours, strength and grain, not the appearance")
+  debug_assert(c.t.get(view::Role::Button, label=stp_preset("dusk")).pressed == Some(true), "said to be the one chosen")
+  c.t.click(view::Role::Button, label="Previous presets")
+  c.t.run_for(500.0)
+  c.t.click(view::Role::Button, label=stp_preset("plain"))
+  c.t.run_for(1000.0)
+  debug_assert(c.kept.untracked().points.length() == 0 && c.t.query(view::Role::Slider, label="Color 1") is None, "Plain takes the colours off")
+  c.t.assert_idle()
+  c.t.dispose()
+}
+
+test "space theme picker: nine presets at a time, a page turned by its buttons or two fingers across, laying nothing out, at 240Hz" {
+  let c = stp_case(stp_three())
+  c.t.set_fps(240.0)
+  // (a preset's button where it is drawn, or none where it is on the other page)
+  let at = fn(name : String) -> Option[Double] { match c.t.query(view::Role::Button, label=stp_preset(name)) { Some(n) => Some(n.rect.0); None => None } }
+  let turned = fn(what : String) -> Unit {
+    for i in 0..<200 {
+      c.t.run_for(4.0)
+      debug_assert(c.t.frame_perf().tree_laid == 0, "\{what}, frame \{i} lays out \{c.t.frame_perf().tree_laid}")
+    }
+  }
+  debug_assert(at("plain") is Some(_) && at("dusk") is None, "a theme of one's own: the first nine")
+  debug_assert(c.t.get(view::Role::Button, label="Previous presets").disabled, "none before them")
+  let start = at("plain").unwrap_or(0.0)
+  c.t.click(view::Role::Button, label="More presets")
+  turned("the next nine")
+  debug_assert(at("plain") is None && at("dusk") is Some(_), "the other nine")
+  debug_assert(c.t.get(view::Role::Button, label="More presets").disabled, "none after them")
+  let (x, y) = stp_mid(c.t.get(view::Role::Button, label=stp_preset("dusk")).rect)
+  // (back by the fingers: under them as they go, held back past the first, then at rest there)
+  for i in 0..<30 {
+    c.t.wheel_phase(x, y, 0.0, 0, dx=-10.0)
+    debug_assert(i < 2 || c.t.frame_perf().tree_laid == 0, "swept, move \{i} lays out \{c.t.frame_perf().tree_laid}")
+  }
+  c.t.run_for(1000.0)
+  debug_assert(stp_near(at("plain").unwrap_or(0.0), start, 0.01) && at("dusk") is None, "swept back to the first nine: \{at("plain").unwrap_or(-1.0)}, \{start}")
+  // (not far enough, and let go of still: back where it was)
+  for _ in 0..<6 {
+    c.t.wheel_phase(x, y, 0.0, 0, dx=10.0)
+    c.t.run_for(40.0)
+  }
+  c.t.run_for(1000.0)
+  debug_assert(stp_near(at("plain").unwrap_or(0.0), start, 0.01), "a little way is no turn: \{at("plain").unwrap_or(-1.0)}")
+  debug_assert(c.commits.length() == 0 && c.previews.v == 0, "a turn changes nothing")
+  c.t.assert_idle()
+  c.t.dispose()
+}
+
+// (two fingers set down at (x, y), moved across by `each` a time, `n` times, 8 ms apart, and lifted)
+fn stp_flick(c : StpCase, x : Double, y : Double, each : Double, n : Int) -> Unit {
+  c.t.wheel_phase(x, y, 0.0, 5)
+  for _ in 0..<n {
+    c.t.advance(8.0)
+    c.t.wheel_phase(x, y, 0.0, 1, dx=each)
+  }
+  c.t.advance(8.0)
+  c.t.wheel_phase(x, y, 0.0, 2)
+}
+
+test "space theme picker: a flick turns the presets however short; past their end they only spring back, no further out first" {
+  let c = stp_case(stp_three())
+  let at = fn() -> Double { c.t.get(view::Role::Button, label=stp_preset("plain")).rect.0 }
+  let start = at()
+  let (x, y) = stp_mid(c.t.get(view::Role::Button, label=stp_preset("sand")).rect)
+  stp_flick(c, x, y, 8.0, 5)
+  c.t.run_for(600.0)
+  debug_assert(c.t.query(view::Role::Button, label=stp_preset("dusk")) is Some(_), "40 pixels, fast: the next nine")
+  stp_flick(c, x, y, -8.0, 5)
+  c.t.run_for(600.0)
+  debug_assert(stp_near(at(), start, 0.01), "and back: \{at() - start}")
+  stp_flick(c, x, y, -10.0, 12)
+  let mut was = at()
+  debug_assert(was > start + 5.0 && was < start + 16.0, "held back: \{was - start}")
+  for i in 0..<60 {
+    c.t.run_for(8.0)
+    debug_assert(at() <= was + 0.001, "frame \{i}: out from \{was - start} to \{at() - start}")
+    was = at()
+  }
+  c.t.run_for(500.0)
+  debug_assert(stp_near(at(), start, 0.01), "back at the first: \{at() - start}")
+  c.t.dispose()
+}
+
+test "space theme picker: the last page's button keeps the keys, and Tab goes on from it" {
+  let c = stp_case(stp_three())
+  let on = fn() -> String { match c.t.focused() { Some(n) => n.label; None => "nothing" } }
+  for _ in 0..<40 {
+    if on() != "More presets" {
+      c.t.tab()
+    }
+  }
+  c.t.key(ui::key_code_enter)
+  c.t.run_for(600.0)
+  debug_assert(c.t.get(view::Role::Button, label="More presets").disabled && on() == "More presets", "no more, and not lost: \{on()}")
+  c.t.tab()
+  debug_assert(on() == "Intensity", "on to \{on()}")
+  c.t.dispose()
+}
+
+test "space theme picker: the presets open at the one chosen, and turn to one chosen elsewhere" {
+  let c = stp_case(stp_three().with_preset(comma_app_state::space_theme_presets[11]))
+  let shown = fn(name : String) -> Bool { c.t.query(view::Role::Button, label=stp_preset(name)) is Some(_) }
+  debug_assert(shown("dusk") && !shown("plain"), "open at the page of the one chosen")
+  c.kept.set(c.kept.untracked().with_preset(comma_app_state::space_theme_presets[0]))
+  c.t.run_for(600.0)
+  debug_assert(shown("plain") && !shown("dusk"), "turned to it")
+  c.t.dispose()
+}
+
+test "space theme picker: with the keyboard a colour turns and goes in and out, one alone with Alt, and is taken off" {
+  let c = stp_case(stp_three())
+  let first = c.kept.untracked().points
+  for _ in 0..<30 {
+    if !c.t.get(view::Role::Slider, label="Color 3").focused {
+      c.t.tab()
+    }
+  }
+  debug_assert(c.t.get(view::Role::Slider, label="Color 3").focused, "Tab comes to it")
+  c.t.key(ui::key_code_right)
+  let turned = c.kept.untracked().points
+  for i in 0..<3 {
+    let by = comma_app_state::wrap_radians(comma_app_state::wheel_polar(turned[i].0, turned[i].1).0 - comma_app_state::wheel_polar(first[i].0, first[i].1).0)
+    debug_assert(stp_near(by, 3.0 * 0.017453292519943295, 0.0005), "colour \{i} turned 3°: \{by}")
+  }
+  c.t.key(ui::key_code_up, mods=ui::mod_shift_key)
+  let out = c.kept.untracked().points
+  debug_assert(stp_near(comma_app_state::wheel_polar(out[2].0, out[2].1).1, 0.75, 0.001), "and five steps out")
+  c.t.key(ui::key_code_left, mods=ui::mod_alt)
+  let alone = c.kept.untracked().points
+  debug_assert(alone[0] == out[0] && alone[1] == out[1] && alone[2] != out[2], "with Alt, alone")
+  c.t.key(ui::key_code_backspace)
+  c.t.run_for(500.0)
+  debug_assert(c.kept.untracked().points.length() == 2, "taken off")
+  debug_assert(c.t.get(view::Role::Slider, label="Color 2").focused, "the one before it has the keys")
+  debug_assert(c.commits.length() == 4, "each key kept once: \{c.commits.length()}")
+  c.t.dispose()
+}
+
+test "space theme picker: a colour's hue and depth are read out, and the strength and the grain in percent" {
+  let c = stp_case(stp_three())
+  debug_assert(c.t.get(view::Role::Slider, label="Color 1").value == "Hue 17°, depth 60%", c.t.get(view::Role::Slider, label="Color 1").value)
+  debug_assert(c.t.get(view::Role::Slider, label="Intensity").value == "50%", "the strength")
+  debug_assert(c.t.get(view::Role::Slider, label="Grain").value == "30%", "the grain")
+  debug_assert(c.t.query(view::Role::Dialog, label="Space theme") is Some(_), "in a dialog")
+  let faults = c.t.a11y_faults()
+  debug_assert(faults.length() == 0, "no fault for a screen reader, the first: \{if faults.length() > 0 { faults[0] } else { "" }}")
+  c.t.dispose()
+}
+
+test "space theme picker: Escape and a press outside close it, and keep nothing" {
+  let c = stp_case(stp_three())
+  c.t.key(ui::key_escape)
+  c.t.run_for(400.0)
+  debug_assert(!c.open.untracked() && c.t.query(view::Role::Dialog, label="Space theme") is None, "Escape closes it")
+  c.t.click(view::Role::Button, label="Design")
+  c.t.run_for(400.0)
+  c.t.tap(860.0, 20.0)
+  c.t.run_for(400.0)
+  debug_assert(!c.open.untracked(), "a press outside closes it")
+  debug_assert(c.commits.length() == 0 && c.cancels.length() == 0 && c.previews.v == 0, "and nothing is told")
+  c.t.dispose()
+}
+
+test "space theme picker: a drag called off, by Escape, a close, the system or another window in front, keeps nothing and gives the theme back" {
+  let first = comma_app_state::SpaceTheme::{ ..stp_three(), intensity: 0.4, grain: 0.3 }
+  for control in ["Color 1", "Intensity", "Grain"] {
+    for way in ["escape", "close", "system", "away"] {
+      let c = stp_case(first)
+      let (x, y) = if control == "Color 1" { stp_point(c, 0) } else { stp_slider(c, control, 0.5) }
+      c.t.press_at(x, y)
+      c.t.hold_move(x - 30.0, y + 10.0)
+      c.t.hold_move(x - 60.0, y + 10.0)
+      let said = "\{control}, \{way}"
+      debug_assert(c.preview.untracked() is Some(p) && !p.same(first), "\{said}: shown as it is dragged")
+      match way {
+        "escape" => c.t.key(ui::key_escape)
+        "close" => c.open.set(false)
+        "away" => c.t.app_state(true, false)
+        _ => c.t.touch(3, x - 60.0, y + 10.0)
+      }
+      debug_assert(c.preview.untracked() is None && c.cancels.length() == 1 && c.cancels[0] == first, "\{said}: what was kept is back at once")
+      let previews = c.previews.v
+      // (the rest of the same press)
+      c.t.hold_move(x + 20.0, y)
+      c.t.release(x + 20.0, y)
+      c.t.run_for(600.0)
+      debug_assert(c.commits.length() == 0 && c.kept.untracked() == first, "\{said}: nothing is kept: \{c.commits.length()}")
+      debug_assert(c.previews.v == previews && c.cancels.length() == 1, "\{said}: and letting go after changes nothing")
+      debug_assert(c.open.untracked() == (way != "close"), "\{said}: the drag alone is called off")
+      if way != "close" {
+        c.t.app_state(true, true)
+        let of = c.t.get(view::Role::Slider, label="Intensity").value
+        debug_assert(of == "40%" && c.t.get(view::Role::Slider, label="Grain").value == "30%", "\{said}: the panel shows it too: \{of}")
+        // (and the next drag is kept)
+        let (x, y) = stp_slider(c, "Intensity", 0.5)
+        c.t.press_at(x, y)
+        c.t.hold_move(x + 30.0, y)
+        c.t.release(x + 30.0, y)
+        debug_assert(c.commits.length() == 1, "\{said}: the next one is kept")
+        c.t.key(ui::key_escape)
+        debug_assert(!c.open.untracked(), "\{said}: Escape with no hand on it closes the panel")
+      }
+      c.t.dispose()
+    }
+  }
+}
+
+test "space theme picker: what another client set during a drag is what a drag called off goes back to" {
+  let c = stp_case(stp_three())
+  let other = stp_theme([comma_app_state::wheel_place(3.0, 0.4)], intensity=0.9)
+  let (x, y) = stp_slider(c, "Intensity", 0.5)
+  c.t.press_at(x, y)
+  c.t.hold_move(x + 30.0, y)
+  c.kept.set(other)
+  c.t.hold_move(x + 40.0, y)
+  c.t.touch(3, x + 40.0, y)
+  c.t.run_for(600.0)
+  debug_assert(c.commits.length() == 0 && c.kept.untracked() == other, "theirs stands")
+  debug_assert(c.t.get(view::Role::Slider, label="Intensity").value == "90%" && c.t.query(view::Role::Slider, label="Color 2") is None, "and is shown")
+  // (set while a press has moved nothing yet: shown once it is let go)
+  let (x, y) = stp_point(c, 0)
+  c.t.press_at(x, y)
+  c.kept.set(stp_three())
+  c.t.release(x, y)
+  c.t.run_for(600.0)
+  debug_assert(c.commits.length() == 0 && c.t.query(view::Role::Slider, label="Color 3") is Some(_), "a press that moved nothing keeps nothing")
+  c.t.dispose()
+}
+
+test "space theme picker: no key changes the theme while a hand is on it" {
+  let c = stp_case(stp_three())
+  let (x, y) = stp_point(c, 0)
+  c.t.press_at(x, y)
+  c.t.hold_move(x - 20.0, y)
+  let shown = c.preview.untracked()
+  for code in [ui::key_code_right, ui::key_code_up, ui::key_code_delete] {
+    c.t.key(code)
+  }
+  debug_assert(c.commits.length() == 0 && c.preview.untracked() == shown, "as the hand has it")
+  c.t.release(x - 20.0, y)
+  debug_assert(c.commits.length() == 1 && Some(c.commits[0]) == shown, "which is what is kept")
+  c.t.dispose()
+}
+
+// (how many nodes `v` holds, all the way in)
+fn stp_nodes(v : view::View) -> Int {
+  let mut n = 0
+  for k in v.kids() {
+    n += 1 + stp_nodes(k)
+  }
+  n
+}
+
+test "space theme picker: a Space's ground holds no tile of grain while it has none, and lets them go as it has none again" {
+  let theme = signals::signal(stp_theme([], grain=0.0))
+  let ground : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    ground.v = Some(space_ground_node(root, fn() { theme.get() }))
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0, dark=false)
+  let nodes = fn() -> Int { match ground.v { Some(g) => stp_nodes(g); None => -1 } }
+  t.run_for(100.0)
+  let none = nodes()
+  // (its two washes, and what the grain would be in)
+  debug_assert(none <= 3 && !ui::has_image(grain_key), "Plain: \{none} nodes, and no picture made")
+  theme.set(comma_app_state::SpaceTheme::{ ..theme.untracked(), grain: 0.3 })
+  t.run_for(100.0)
+  debug_assert(nodes() - none >= 24 && ui::has_image(grain_key), "with grain, six tiles by four: \{nodes()}")
+  debug_assert(t.drawn_images().length() == 24, "each drawn: \{t.drawn_images().length()}")
+  theme.set(comma_app_state::SpaceTheme::{ ..theme.untracked(), grain: 0.0 })
+  t.run_for(100.0)
+  debug_assert(nodes() == none, "none again: \{nodes()}")
+  t.dispose()
+}
+
+test "space theme picker: closed by Escape, the button it was opened by has the keys again; on its way out it takes no press" {
+  let c = stp_case(stp_three())
+  let preset = stp_mid(c.t.get(view::Role::Button, label=stp_preset("glacier")).rect)
+  let strength = stp_slider(c, "Intensity", 0.9)
+  let mode = stp_mid(c.t.get(view::Role::Dialog, label="Space theme").rect)
+  let colour = stp_point(c, 0)
+  let kept = c.kept.untracked()
+  for at in [preset, strength, (mode.0 + 60.0, 0.0), colour] {
+    let at = if at.1 == 0.0 { (at.0, c.t.get(view::Role::Dialog, label="Space theme").rect.1 + 24.0) } else { at }
+    c.t.key(ui::key_escape)
+    debug_assert(c.t.get(view::Role::Button, label="Design").focused, "the button has the keys at once")
+    c.t.run_for(30.0)
+    c.t.press_at(at.0, at.1)
+    c.t.run_for(16.0)
+    c.t.hold_move(at.0 - 12.0, at.1)
+    c.t.release(at.0 - 12.0, at.1)
+    c.t.tap(at.0, at.1)
+    c.t.run_for(400.0)
+    debug_assert(!c.open.untracked() && c.commits.length() == 0 && c.previews.v == 0 && c.kept.untracked() == kept, "pressed at \{at.0}, \{at.1} as it goes: nothing changed")
+    c.t.click(view::Role::Button, label="Design")
+    c.t.run_for(600.0)
+  }
+  c.t.tap(860.0, 20.0)
+  c.t.run_for(400.0)
+  debug_assert(!c.open.untracked(), "a press outside closes it")
+  c.t.dispose()
+}
+
+test "space theme picker: opened by what had no keys (a menu now gone), Escape gives them to the row it stands beside" {
+  let c = stp_case(stp_three(), opened=false)
+  comma_ui::cause(fn() { c.open.set(true) })
+  c.t.run_for(600.0)
+  debug_assert(!c.t.get(view::Role::Button, label="Design").focused, "the row has no keys while the panel is open")
+  c.t.key(ui::key_escape)
+  c.t.run_for(400.0)
+  debug_assert(!c.open.untracked() && c.t.get(view::Role::Button, label="Design").focused, "closed, the row has them")
+  c.t.dispose()
+}
+
+// (how strong the bar on `label`'s row is drawn, 0 to 1)
+fn stp_bar(c : StpCase, label : String) -> Double {
+  let (x, y, w, h) = c.t.get(view::Role::Slider, label~).rect
+  let mut share = 0.0
+  for d in c.t.drawn() {
+    if d.rects.length() == 1 && d.x >= x - 5.0 && d.x + d.w <= x + w + 5.0 && d.y >= y - 1.0 && d.y + d.h <= y + h + 1.0 {
+      share = (d.rects[0].color & 0xFFL).to_double() / 255.0
+    }
+  }
+  share
+}
+
+test "space theme picker: the bar on a row shows while it is pointed at, and gives way to the words it would stand in, from the first" {
+  for step in [(0.1, true), (0.15, true), (0.2, false), (0.5, false), (0.97, true)] {
+    let (grain, covers) = step
+    let c = stp_case(stp_theme([comma_app_state::wheel_place(0.3, 0.6)], grain~))
+    debug_assert(stp_bar(c, "Grain") < 0.01, "\{grain}: none at rest")
+    let (x, y) = stp_slider(c, "Grain", 0.6)
+    c.t.move_to(x, y)
+    c.t.run_for(400.0)
+    let share = stp_bar(c, "Grain")
+    debug_assert(stp_near(share, if covers { 0.1 } else { 0.5 }, 0.02), "\{grain}: \{share}")
+    c.t.dispose()
+  }
+}
+
+test "space theme picker: the bar gives way by where it is drawn, not by where its strength is going" {
+  let c = stp_case(stp_theme([comma_app_state::wheel_place(0.3, 0.6)], grain=1.0))
+  let (x, y) = stp_slider(c, "Grain", 1.0)
+  c.t.tap(x - 2.0, y)
+  c.t.run_for(400.0)
+  debug_assert(stp_bar(c, "Grain") < 0.15, "in the figures at the end: \{stp_bar(c, "Grain")}")
+  // (from one end to the other, in words at both: between them it is clear of both, and shows)
+  c.t.key(ui::key_code_home)
+  let mut most = 0.0
+  for _ in 0..<100 {
+    c.t.run_for(4.0)
+    most = larger_of(most, stp_bar(c, "Grain"))
+  }
+  debug_assert(most > 0.2, "on its way over the middle: \{most}")
+  debug_assert(stp_bar(c, "Grain") < 0.15, "in the name at the other end: \{stp_bar(c, "Grain")}")
+  c.t.dispose()
+}
+
+test "space theme picker: with the keyboard a strength goes by its steps and to its ends, each key kept once" {
+  let c = stp_case(stp_theme([comma_app_state::wheel_place(0.3, 0.6)], intensity=0.5, grain=0.3))
+  for label in ["Intensity", "Grain"] {
+    let of = fn() -> Double { let k = c.kept.untracked(); if label == "Grain" { k.grain } else { k.intensity } }
+    let (x, y) = stp_slider(c, label, 0.5)
+    c.t.tap(x, y)
+    c.t.run_for(400.0)
+    let mut n = c.commits.length()
+    for step in [(ui::key_code_right, 0.52), (ui::key_code_left, 0.5), (ui::key_code_page_up, 0.7), (ui::key_code_home, 0.0), (ui::key_code_left, 0.0), (ui::key_code_end, 1.0)] {
+      let was = of()
+      c.t.key(step.0)
+      c.t.run_for(400.0)
+      if was != step.1 {
+        n += 1
+      }
+      debug_assert(stp_near(of(), step.1, 0.0001) && c.commits.length() == n, "\{label}: \{of()} for \{step.1}, kept \{c.commits.length()} for \{n}")
+      debug_assert(c.t.get(view::Role::Slider, label~).value == "\{(step.1 * 100.0).round().to_int()}%", "\{label}: read out")
+    }
+  }
+  debug_assert(c.preview.untracked() is None, "no preview is left behind")
+  c.t.dispose()
+}
+
+test "space theme picker: a colour that is not there is not under the pointer" {
+  let c = stp_case(stp_theme([]))
+  let (x, y) = stp_at(c, 0.5, 0.5)
+  c.t.move_to(x, y)
+  c.t.run_for(100.0)
+  debug_assert(c.t.cursor() != view::Cursor::Grab, "nothing to take hold of in the middle of Plain's")
+  c.t.dispose()
+  let c = stp_case(stp_three())
+  let (x, y) = stp_point(c, 1)
+  c.t.move_to(x, y)
+  c.t.run_for(100.0)
+  debug_assert(c.t.cursor() == view::Cursor::Grab, "one that is there is: \{c.t.cursor().to_string()}")
+  c.t.dispose()
+}
+
+test "space theme picker: a Plain Space and its panel never take the hue the app is given" {
+  for dark in [false, true] {
+    let plain = comma_app_state::SpaceTheme::{ ..stp_theme([], grain=0.0), mode: if dark { comma_app_state::SpaceThemeMode::ThemeDark } else { comma_app_state::SpaceThemeMode::ThemeLight } }
+    let c = stp_case(plain)
+    let look = fn() -> Array[(Int64, Int64, Int64)] {
+      let out : Array[(Int64, Int64, Int64)] = []
+      for d in c.t.drawn() {
+        out.push((d.ground, d.ink, d.edge.1))
+      }
+      out
+    }
+    c.t.run_for(300.0)
+    let was = look()
+    comma_ui::set_theme(Some(comma_tokens::Theme::{ h: 25.0, c: 0.12, l: comma_tokens::theme_lightness_neutral }))
+    c.t.run_for(300.0)
+    debug_assert(was.length() > 30 && look() == was, "dark \{dark}: the sidebar and the panel as they were")
+    comma_ui::set_theme(None)
+    c.t.dispose()
+  }
+}
+
+test "space theme picker: a strength or a grain dragged wakes nothing that takes the Space's neutrals" {
+  let theme = signals::signal(stp_three())
+  let t = ui::Tester::tree(fn(_root : view::View) -> Unit { () }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0, dark=false)
+  let neutrals = space_theme_scope(fn() { theme.get() })
+  let told = signals::ref_new(0)
+  let stop = signals::effect(fn() { ignore((neutrals.sample(), neutrals.is_dark())); told.v = told.v + 1 })
+  let was = told.v
+  for i in 0..<20 {
+    theme.set(comma_app_state::SpaceTheme::{ ..theme.untracked(), intensity: i.to_double() / 20.0, grain: 1.0 - i.to_double() / 20.0 })
+  }
+  debug_assert(told.v == was, "told \{told.v - was} times")
+  theme.set(stp_theme([comma_app_state::wheel_place(2.0, 0.8)]))
+  debug_assert(told.v == was + 1, "its first colour changed: once")
+  stop()
+  t.dispose()
+}
+
+test "space theme picker: a theme from another client is shown, but never pulls a colour out of the hand" {
+  let c = stp_case(stp_three())
+  let other = stp_theme([comma_app_state::wheel_place(3.0, 0.4)], intensity=0.9)
+  c.kept.set(other)
+  c.t.run_for(600.0)
+  debug_assert(c.t.query(view::Role::Slider, label="Color 2") is None, "one colour now")
+  debug_assert(c.t.get(view::Role::Slider, label="Intensity").value == "90%", "and its strength")
+  debug_assert(c.commits.length() == 0, "which keeps nothing")
+  let (x, y) = stp_point(c, 0)
+  c.t.press_at(x, y)
+  c.t.hold_move(x + 20.0, y)
+  let held = c.preview.untracked()
+  c.preview.set(None)
+  c.kept.set(stp_three())
+  c.t.hold_move(x + 21.0, y)
+  let now = c.preview.untracked()
+  debug_assert(now is Some(_) && now != held && c.t.query(view::Role::Slider, label="Color 2") is None, "the hand's own goes on")
+  c.t.release(x + 21.0, y)
+  debug_assert(c.kept.untracked().points.length() == 1, "and is what is kept")
+  c.t.dispose()
+}
+
+test "space theme picker: beside the sidebar and level with its row, wholly in the window at every size and row" {
+  for size in [(900.0, 700.0), (1440.0, 900.0), (500.0, 640.0), (720.0, 640.0), (3000.0, 1600.0)] {
+    for row in [0.0, 60.0, 320.0, 600.0] {
+      let c = stp_case(stp_three(), w=size.0, h=size.1, row_y=row)
+      let (x, y, w, h) = c.t.get(view::Role::Dialog, label="Space theme").rect
+      debug_assert(stp_near(w, 304.0, 0.01) && stp_near(h, 406.0, 0.01), "\{size.0} x \{size.1}, row \{row}: whole, \{w} x \{h}")
+      let last = c.t.get(view::Role::Slider, label="Grain").rect
+      debug_assert(stp_near(last.0 - x, 8.0, 0.01) && stp_near(x + w - last.0 - last.2, 8.0, 0.01) && stp_near(y + h - last.1 - last.3, 8.0, 0.01), "\{size.0} x \{size.1}, row \{row}: the last row as far from the bottom as from the sides")
+      debug_assert(x >= 7.99 && y >= 7.99 && x + w <= size.0 - 7.99 && y + h <= size.1 - 7.99, "\{size.0} x \{size.1}, row \{row}: in the window, at \{x}, \{y}")
+      if size.0 >= 720.0 {
+        debug_assert(stp_near(x, 312.0, 0.01), "\{size.0}: beside the sidebar: \{x}")
+      }
+      c.t.dispose()
+    }
+  }
+  // (and as the window is made smaller under it)
+  let c = stp_case(stp_three(), w=1440.0, h=900.0, row_y=700.0)
+  c.t.resize(700.0, 640.0)
+  c.t.run_for(100.0)
+  let (x, y, w, h) = c.t.get(view::Role::Dialog, label="Space theme").rect
+  debug_assert(x >= 7.99 && y >= 7.99 && x + w <= 692.01 && y + h <= 632.01, "still in the window: \{x}, \{y}")
+  c.t.dispose()
+}
+
+test "space theme picker: with motion reduced everything is there at once" {
+  let c = stp_case(stp_three())
+  c.t.set_reduce_motion(true)
+  let to = comma_app_state::wheel_place(5.6, 0.9)
+  let (x, y) = stp_at(c, to.0, to.1)
+  c.t.press_at(x, y)
+  c.t.run_for(20.0)
+  let (nx, ny) = stp_point(c, 0)
+  debug_assert(stp_near(nx, x, 0.6) && stp_near(ny, y, 0.6), "no way there: \{nx - x}, \{ny - y}")
+  c.t.release(x, y)
+  c.t.set_reduce_motion(false)
+  c.t.dispose()
+}
+
+test "space theme picker: taken hold of on its way, a colour goes on from where it is drawn, never back" {
+  let c = stp_case(stp_theme([comma_app_state::wheel_place(0.0, 0.8)]))
+  c.t.click(view::Role::Button, label=stp_preset("glacier"))
+  c.t.run_for(40.0)
+  let (x, _) = stp_point(c, 0)
+  c.t.run_for(8.0)
+  let (x1, _) = stp_point(c, 0)
+  debug_assert(x1 < x, "on its way: \{x} to \{x1}")
+  c.t.click(view::Role::Button, label=stp_preset("clay"))
+  let (x2, _) = stp_point(c, 0)
+  debug_assert(stp_near(x2, x1, 12.0), "turned round without a jump: \{x1} to \{x2}")
+  c.t.run_for(700.0)
+  c.t.assert_idle()
+  c.t.dispose()
+}

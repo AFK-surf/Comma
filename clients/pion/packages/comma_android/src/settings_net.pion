@@ -188,8 +188,5 @@ fn debug_category(col : view::View, phone : Phone) -> Unit {
     let key = "proactivity_enabled"
     trouble(g, fn() { if m.settings_failed(key) { comma_app::msg("settings_label_changes_failed") } else { "" } })
     told_toggle(g, said("settings_debug_proactivity"), said("settings_debug_proactivity_description"), fn() { m.settings_feed.get().proactivity_enabled }, fn(on) { set_do(m, comma_app_state::SettingsCmd::SetDesktopFlag(key, on)) }, disabled=fn() { !m.settings_feed.get().desktop_flags_ready || m.settings_busy(key) })
-    let hs_key = "home_spaces_enabled"
-    trouble(g, fn() { if m.settings_failed(hs_key) { comma_app::msg("settings_label_changes_failed") } else { "" } })
-    told_toggle(g, said("settings_debug_home_spaces"), said("settings_debug_home_spaces_description"), fn() { m.settings_feed.get().home_spaces_enabled }, fn(on) { set_do(m, comma_app_state::SettingsCmd::SetDesktopFlag(hs_key, on)) }, disabled=fn() { !m.settings_feed.get().desktop_flags_ready || m.settings_busy(hs_key) })
   }, at_once=true)
 }

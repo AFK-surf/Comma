@@ -7,16 +7,9 @@ defmodule BillingCommerce.ManualGrantsTest do
     :ok = Ecto.Adapters.SQL.Sandbox.checkout(BillingCore.Repo)
 
     start_supervised!(%{
-      id: __MODULE__.WakeLog,
-      start: {Agent, :start_link, [fn -> [] end, [name: __MODULE__.WakeLog]]}
-    })
-
-    start_supervised!(%{
       id: __MODULE__.ProjectionLog,
       start: {Agent, :start_link, [fn -> [] end, [name: __MODULE__.ProjectionLog]]}
     })
-
-    SystemsRuntime.put_env(:billing_commerce, :vm_resume_waker, {__MODULE__, :record_wake})
 
     SystemsRuntime.put_env(
       :billing_commerce,
@@ -25,7 +18,6 @@ defmodule BillingCommerce.ManualGrantsTest do
     )
 
     on_exit(fn ->
-      SystemsRuntime.delete_env(:billing_commerce, :vm_resume_waker)
       SystemsRuntime.delete_env(:billing_commerce, :billing_source_typed_sink)
     end)
 
@@ -57,14 +49,6 @@ defmodule BillingCommerce.ManualGrantsTest do
     assert duplicate.grant == nil
 
     assert grant_count("bridge-ba-org_1") == 1
-
-    assert [
-             %{
-               billing_account_id: "bridge-ba-org_1",
-               in_transaction?: false,
-               grant_count_at_wake: 1
-             }
-           ] = Agent.get(__MODULE__.WakeLog, & &1)
 
     assert [%{"resource_kind" => "billing_source", "event_kind" => "grant_issued"}] =
              Agent.get(__MODULE__.ProjectionLog, & &1)
@@ -391,14 +375,72 @@ defmodule BillingCommerce.ManualGrantsTest do
     assert grant_count("example-ba-wsp_bad_source") == 0
   end
 
-  def record_wake(payload) do
-    payload =
-      Map.merge(payload, %{
-        in_transaction?: BillingCore.Repo.in_transaction?(),
-        grant_count_at_wake: grant_count(payload.billing_account_id)
+  test "a multiplier override only changes new Grant snapshots" do
+    key = %{package_code: "comma_support", version: "override-test"}
+
+    terms =
+      Map.merge(key, %{
+        surface: "comma",
+        kind: "subscription",
+        billing_period: "month",
+        grant_credits: 500,
+        grant_period: "current_period",
+        currency: "usd",
+        amount_minor: 990,
+        effective_at: ~U[2026-06-01 00:00:00Z],
+        usage_policy: %{
+          "usage_credits" => %{"mode" => "metered", "credit_multipliers" => %{"llm:*" => "0.8"}}
+        }
       })
 
-    Agent.update(__MODULE__.WakeLog, &[payload | &1])
+    assert {:ok, _} = PackageCatalog.create_package_version(terms)
+
+    issue = fn tag ->
+      attrs =
+        manual_attrs(%{
+          billing_account_id: "example-ba-override",
+          workspace_id: "wsp_override",
+          package_code: key.package_code,
+          package_version: key.version,
+          idempotency_key: "multiplier:#{tag}",
+          source_event_id: tag
+        })
+
+      assert {:ok, %{grant: grant}} = ManualGrants.issue_comma_support_grant(attrs)
+      grant.id
+    end
+
+    before = issue.("baseline")
+
+    assert {:ok, %{override_revision: 1}} =
+             PackageCatalog.put_multiplier_override(key, %{"llm:*" => "0.5"}, 0, "test-command-1")
+
+    after_override = issue.("override")
+
+    assert {:ok, %{override_revision: 2}} =
+             PackageCatalog.put_multiplier_override(key, %{}, 1, "test-command-2")
+
+    after_reset = issue.("reset")
+    assert {:ok, %{idempotent: true}} = PackageCatalog.create_package_version(terms)
+
+    for {id, multiplier} <- [{before, "0.8"}, {after_override, "0.5"}, {after_reset, "1"}] do
+      assert %{rows: [[policy]]} =
+               Ecto.Adapters.SQL.query!(
+                 BillingCore.Repo,
+                 "SELECT policy_snapshot FROM credit_grants WHERE id = $1",
+                 [id]
+               )
+
+      assert Decimal.to_string(
+               BillingCore.Entitlements.Policy.credit_multiplier(
+                 decode_json(policy),
+                 "llm",
+                 "test"
+               ),
+               :normal
+             ) ==
+               multiplier
+    end
   end
 
   defp seed_package(code, surface, opts \\ []) do

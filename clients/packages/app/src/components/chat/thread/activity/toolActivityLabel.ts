@@ -86,6 +86,7 @@ const toolWork = new Map<string, ToolWork>([
   ["composio.get_trigger_type", "automation"],
   ["image.generate", "image"],
   ["video.generate", "video"],
+  ["audio.generate", "sound"],
   ["audio.transcribe", "audio"],
   ["preview.publish_html", "page"],
   ["cloud_vm.start", "cloudVm"],

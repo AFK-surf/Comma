@@ -403,6 +403,230 @@ defmodule SalixAgent.ToolsWebTest do
       assert body["text"] == %{"maxCharacters" => 10_000}
     end
 
+    test "single url containing commas is sent intact without splitting, and empty urls fall back to url",
+         %{ctx: ctx} do
+      comma_url = "https://example.org/items?ids=1,2"
+
+      assert :ok =
+               SalixAgent.Tools.validate_tool_params("web.read_pages", %{"url" => comma_url}, ctx)
+
+      out = Web.exa_contents(%{"url" => comma_url}, ctx)
+      decoded = Jason.decode!(out)
+      assert decoded["count"] == 1
+      assert %{body: %{"urls" => [^comma_url]}} = MockExa.last_request()
+
+      fallback_url = "https://example.org/a?ids=1,2"
+
+      for empty_urls <- [[], "   ", " , "] do
+        args = %{"urls" => empty_urls, "url" => fallback_url}
+        assert :ok = SalixAgent.Tools.validate_tool_params("web.read_pages", args, ctx)
+        out_fb = Web.exa_contents(args, ctx)
+        assert Jason.decode!(out_fb)["count"] == 1
+        assert %{body: %{"urls" => [^fallback_url]}} = MockExa.last_request()
+      end
+
+      before_count = length(MockExa.requests())
+
+      for empty_args <- [
+            %{"urls" => []},
+            %{"urls" => [" "]},
+            %{"urls" => " , "},
+            %{"urls" => [], "url" => "   "}
+          ] do
+        assert {:error, err} =
+                 SalixAgent.Tools.validate_tool_params("web.read_pages", empty_args, ctx)
+
+        assert err =~ "invalid params:"
+      end
+
+      assert length(MockExa.requests()) == before_count
+    end
+
+    test "web.read_pages schema accepts url, urls array, comma-separated urls, and rejects missing or invalid params",
+         %{ctx: ctx} do
+      schema = SalixAgent.Tools.Schemas.schema("web.read_pages")
+
+      assert :ok =
+               SalixAgent.Tools.validate_tool_params(
+                 "web.read_pages",
+                 %{"url" => "https://example.com"},
+                 ctx
+               )
+
+      assert :ok =
+               SalixAgent.Tools.validate_tool_params(
+                 "web.read_pages",
+                 %{"urls" => ["https://example.com"]},
+                 ctx
+               )
+
+      assert :ok =
+               SalixAgent.Tools.validate_tool_params(
+                 "web.read_pages",
+                 %{"urls" => "https://a.example.com, https://b.example.com"},
+                 ctx
+               )
+
+      assert :ok =
+               SalixAgent.Tools.validate_tool_params(
+                 "web.read_pages",
+                 %{"url" => "https://a.example.com", "urls" => ["https://b.example.com"]},
+                 ctx
+               )
+
+      for invalid <- [%{}, %{"url" => ""}, %{"url" => "   "}, %{"url" => nil}, %{"urls" => "   "}] do
+        assert {:error, msg} =
+                 SalixAgent.Tools.validate_tool_params("web.read_pages", invalid, ctx)
+
+        assert msg =~ "must match at least one schema alternative"
+      end
+
+      for bad_items <- [
+            %{"urls" => [123]},
+            %{"urls" => [%{}]},
+            %{"urls" => [123], "url" => "https://example.org"}
+          ] do
+        assert {:error, item_err} =
+                 SalixAgent.Tools.validate_tool_params("web.read_pages", bad_items, ctx)
+
+        assert item_err =~ "urls[0] must be string"
+      end
+
+      assert {:error, url_err} =
+               SalixAgent.Tools.validate_tool_params("web.read_pages", %{"url" => 123}, ctx)
+
+      assert url_err =~ "url must be string"
+
+      assert {:error, urls_err} =
+               SalixAgent.Tools.validate_tool_params("web.read_pages", %{"urls" => 123}, ctx)
+
+      assert urls_err =~ "urls must be array or string"
+
+      # Generic minItems validation remains strictly enforced for schemas that declare it.
+      min_items_schema = %{
+        "type" => "object",
+        "properties" => %{
+          "tags" => %{"type" => "array", "items" => %{"type" => "string"}, "minItems" => 1}
+        },
+        "required" => ["tags"]
+      }
+
+      assert {:error, min_err} =
+               SalixAgent.Tools.validate_schema(%{"tags" => []}, min_items_schema)
+
+      assert min_err =~ "tags must have at least 1 item"
+      assert :ok = SalixAgent.Tools.validate_schema(%{"tags" => ["a"]}, min_items_schema)
+
+      list_type_schema = %{
+        "type" => "object",
+        "properties" => %{"id" => %{"type" => ["string", "integer"]}},
+        "required" => ["id"]
+      }
+
+      assert :ok = SalixAgent.Tools.validate_schema(%{"id" => "abc"}, list_type_schema)
+      assert :ok = SalixAgent.Tools.validate_schema(%{"id" => 42}, list_type_schema)
+
+      assert {:error, id_err} =
+               SalixAgent.Tools.validate_schema(%{"id" => true}, list_type_schema)
+
+      assert id_err =~ "id must be string or integer"
+
+      # Nullable union types exempt explicit nil only; blank strings and missing keys are rejected.
+      nullable_root = %{
+        "type" => "object",
+        "properties" => %{"x" => %{"type" => ["integer", "null"]}},
+        "required" => ["x"]
+      }
+
+      nullable_one_of = %{
+        "type" => "object",
+        "properties" => %{"x" => %{"type" => ["integer", "null"]}},
+        "oneOf" => [%{"required" => ["x"]}]
+      }
+
+      nullable_any_of = %{
+        "type" => "object",
+        "properties" => %{"x" => %{"type" => ["integer", "null"]}},
+        "anyOf" => [%{"required" => ["x"]}]
+      }
+
+      for nullable_schema <- [nullable_root, nullable_one_of, nullable_any_of] do
+        assert :ok = SalixAgent.Tools.validate_schema(%{"x" => nil}, nullable_schema)
+        assert :ok = SalixAgent.Tools.validate_schema(%{"x" => 42}, nullable_schema)
+        assert {:error, _} = SalixAgent.Tools.validate_schema(%{}, nullable_schema)
+        assert {:error, _} = SalixAgent.Tools.validate_schema(%{"x" => ""}, nullable_schema)
+        assert {:error, _} = SalixAgent.Tools.validate_schema(%{"x" => " "}, nullable_schema)
+      end
+
+      nullable_optional = %{
+        "type" => "object",
+        "properties" => %{"x" => %{"type" => ["integer", "null"]}}
+      }
+
+      assert :ok = SalixAgent.Tools.validate_schema(%{}, nullable_optional)
+      assert :ok = SalixAgent.Tools.validate_schema(%{"x" => nil}, nullable_optional)
+      assert {:error, _} = SalixAgent.Tools.validate_schema(%{"x" => ""}, nullable_optional)
+      assert {:error, _} = SalixAgent.Tools.validate_schema(%{"x" => " "}, nullable_optional)
+
+      # Preserve XOR conflict semantics for blank conflicting keys in schedule.create & loop.build.
+      schedule_schema = SalixAgent.Tools.Schemas.schema("schedule.create")
+
+      assert {:error, _} =
+               SalixAgent.Tools.validate_schema(
+                 %{"prompt" => "p", "interval_minutes" => 5, "cron" => " "},
+                 schedule_schema
+               )
+
+      assert {:error, _} =
+               SalixAgent.Tools.validate_schema(
+                 %{"prompt" => "p", "cron" => "   "},
+                 schedule_schema
+               )
+
+      {"loop.build", _desc, loop_build_schema, _fun, _timeout, _opts} =
+        Enum.find(SalixAgent.Tools.Loops.defs(), &(elem(&1, 0) == "loop.build"))
+
+      assert {:error, _} =
+               SalixAgent.Tools.validate_schema(
+                 %{"source" => "int x;", "source_path" => " "},
+                 loop_build_schema
+               )
+
+      examples = SalixAgent.Tools.help_examples("web.read_pages", schema)
+
+      assert %{"internal_llm" => %{"arguments" => %{"params" => params}}} = examples
+      assert params == %{"urls" => ["https://example.com"]}
+      assert :ok = SalixAgent.Tools.validate_tool_params("web.read_pages", params, ctx)
+      assert Web.parse_urls(params) == ["https://example.com"]
+
+      # Null-only type list produces nil example.
+      null_only_schema = %{
+        "type" => "object",
+        "properties" => %{"x" => %{"type" => ["null"]}},
+        "required" => ["x"]
+      }
+
+      assert %{"internal_llm" => %{"arguments" => %{"params" => %{"x" => nil}}}} =
+               SalixAgent.Tools.help_examples("test.null_only", null_only_schema)
+
+      # Combined oneOf + anyOf selects a valid candidate rather than concatenating conflicting branches.
+      combined_schema = %{
+        "type" => "object",
+        "properties" => %{
+          "a" => %{"type" => "string"},
+          "b" => %{"type" => "string"}
+        },
+        "oneOf" => [%{"required" => ["a"]}, %{"required" => ["b"]}],
+        "anyOf" => [%{"required" => ["b"]}]
+      }
+
+      assert %{"internal_llm" => %{"arguments" => %{"params" => combined_params}}} =
+               SalixAgent.Tools.help_examples("test.combined", combined_schema)
+
+      assert Map.keys(combined_params) == ["b"]
+      assert :ok = SalixAgent.Tools.validate_schema(combined_params, combined_schema)
+    end
+
     test "falls back to SSRF-safe direct GET on Exa 402 for both contents/2 and web.read_pages, respecting max_characters",
          %{ctx: ctx, port: port} do
       prev_allow = SystemsRuntime.get_env(:salix_agent, :http_request_allow_private_hosts)

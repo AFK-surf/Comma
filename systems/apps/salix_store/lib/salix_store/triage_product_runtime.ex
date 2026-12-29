@@ -13,7 +13,7 @@ defmodule SalixStore.TriageProductRuntime do
       prepare_context_candidate: 3
     ]
 
-  alias SalixStore.{Repo, TriageContextCandidate, TriageContextQuery}
+  alias SalixStore.{Repo, TriageContextCandidate, TriageContextMerge, TriageContextQuery}
 
   @max_recent 100
   @max_group_triage_candidates 3
@@ -46,7 +46,16 @@ defmodule SalixStore.TriageProductRuntime do
   entries return `stale_ignored`.
   """
   @spec record_group_triage_context(String.t(), String.t(), String.t(), [map()], keyword()) ::
-          {:ok, map()} | {:error, :invalid | :unavailable}
+          {:ok, map()}
+          | {:error,
+             :invalid
+             | :unavailable
+             | :too_many_sources
+             | :kind_mismatch
+             | :source_timestamp_conflict
+             | :source_attribution_conflict
+             | :follow_up_reschedule_requires_newer_source
+             | :reclassify_requires_decision_target}
   def record_group_triage_context(project_id, agent_id, batch_id, candidates, opts \\ [])
 
   def record_group_triage_context(project_id, agent_id, batch_id, candidates, opts)
@@ -83,17 +92,23 @@ defmodule SalixStore.TriageProductRuntime do
           # READ COMMITTED.
           target_subjects = lookup_supersede_lock_subjects!(project_id, prepared)
 
-          (Enum.map(prepared, &{&1.kind, &1.subject_key}) ++ target_subjects)
-          |> Enum.uniq()
-          |> Enum.sort()
-          |> Enum.each(fn {kind, subject_key} ->
+          locked_subjects =
+            (Enum.map(prepared, &{&1.kind, &1.subject_key}) ++ target_subjects)
+            |> Enum.uniq()
+            |> Enum.sort()
+
+          Enum.each(locked_subjects, fn {kind, subject_key} ->
             lock_subject_xact!(project_id, kind, subject_key)
           end)
+
+          locked_set = MapSet.new(locked_subjects)
 
           entries =
             prepared
             |> Enum.map(fn item ->
-              res = apply_context_candidate(project_id, agent_id, obligation_id, item)
+              res =
+                apply_context_candidate(project_id, agent_id, obligation_id, item, locked_set)
+
               {item.idx, res}
             end)
             |> Enum.sort_by(&elem(&1, 0))
@@ -106,8 +121,22 @@ defmodule SalixStore.TriageProductRuntime do
           }
         end)
         |> case do
-          {:ok, summary} -> {:ok, summary}
-          {:error, _reason} -> {:error, :unavailable}
+          {:ok, summary} ->
+            {:ok, summary}
+
+          {:error, reason}
+          when reason in [
+                 :too_many_sources,
+                 :kind_mismatch,
+                 :source_timestamp_conflict,
+                 :source_attribution_conflict,
+                 :follow_up_reschedule_requires_newer_source,
+                 :reclassify_requires_decision_target
+               ] ->
+            {:error, reason}
+
+          {:error, _reason} ->
+            {:error, :unavailable}
         end
     end
   rescue
@@ -232,7 +261,8 @@ defmodule SalixStore.TriageProductRuntime do
              """
              SELECT entry_id, kind, state, payload, next_check_at, resolved_at,
                     extract(epoch FROM inserted_at) * 1000,
-                    extract(epoch FROM updated_at) * 1000
+                    extract(epoch FROM updated_at) * 1000,
+                    updated_at
              FROM triage_context_entries
              WHERE project_id = $1
                AND ($3::text IS NULL OR agent_id = $3)
@@ -270,6 +300,7 @@ defmodule SalixStore.TriageProductRuntime do
     channel = Keyword.get(opts, :channel)
     due_before = Keyword.get(opts, :due_before)
     due_after = Keyword.get(opts, :due_after)
+    after_cursor = Keyword.get(opts, :after_cursor)
 
     if Keyword.keys(opts) --
          [
@@ -280,7 +311,8 @@ defmodule SalixStore.TriageProductRuntime do
            :knowledge_scopes,
            :channel,
            :due_before,
-           :due_after
+           :due_after,
+           :after_cursor
          ] == [] and
          nonempty?(project_id) and
          valid_channel_opt?(channel) and
@@ -289,6 +321,7 @@ defmodule SalixStore.TriageProductRuntime do
          (is_nil(due_after) or
             (match?(%DateTime{}, due_after) and match?(%DateTime{}, due_before) and
                is_nil(channel) and entry_ids == [] and is_nil(query))) and
+         valid_after_cursor_opt?(after_cursor, query, channel, entry_ids, due_before, due_after) and
          is_list(entry_ids) and length(entry_ids) <= 20 and
          Enum.all?(entry_ids, &(nonempty?(&1) and byte_size(&1) <= 256)) and
          valid_context_filter?(kinds, ~w(project_fact decision follow_up)) and
@@ -325,7 +358,8 @@ defmodule SalixStore.TriageProductRuntime do
                    knowledge_scopes,
                    nil,
                    due_before,
-                   due_after
+                   due_after,
+                   after_cursor
                  ) do
             {:ok, (pinned ++ relevant) |> Enum.uniq_by(& &1.entry_id) |> Enum.take(limit)}
           end
@@ -338,6 +372,36 @@ defmodule SalixStore.TriageProductRuntime do
   end
 
   def list_active_context(_project_id, _opts), do: {:error, :invalid}
+
+  defp valid_after_cursor_opt?(nil, _query, _channel, _entry_ids, _due_before, _due_after),
+    do: true
+
+  defp valid_after_cursor_opt?(
+         {:recent, %DateTime{}, entry_id},
+         nil,
+         nil,
+         [],
+         nil,
+         nil
+       ),
+       do:
+         is_binary(entry_id) and String.valid?(entry_id) and nonempty?(entry_id) and
+           byte_size(entry_id) <= 256 and not String.contains?(entry_id, <<0>>)
+
+  defp valid_after_cursor_opt?(
+         {:due, %DateTime{}, entry_id},
+         nil,
+         nil,
+         [],
+         %DateTime{},
+         nil
+       ),
+       do:
+         is_binary(entry_id) and String.valid?(entry_id) and nonempty?(entry_id) and
+           byte_size(entry_id) <= 256 and not String.contains?(entry_id, <<0>>)
+
+  defp valid_after_cursor_opt?(_cursor, _query, _channel, _entry_ids, _due_before, _due_after),
+    do: false
 
   defp valid_channel_opt?(nil), do: true
 
@@ -402,20 +466,27 @@ defmodule SalixStore.TriageProductRuntime do
        )
        when kind in ["project_fact", "decision", "follow_up"] and
               confidence in ["explicit", "inferred"] and
-              is_binary(subject) and is_binary(value) and is_list(source_refs) and
-              source_refs != [] do
+              is_binary(subject) and is_binary(value) and is_list(source_refs) do
     trimmed_subject = String.trim(subject)
     trimmed_value = String.trim(value)
+    merge_ids = candidate["merge_entry_ids"]
+    sup_id = candidate["supersedes_entry_id"]
+
+    valid_refs_count? =
+      if is_list(merge_ids) or (kind == "project_fact" and is_binary(sup_id)),
+        do: length(source_refs) <= 10,
+        else: source_refs != [] and length(source_refs) <= 10
 
     trimmed_subject != "" and
       String.length(trimmed_subject) <= @max_context_subject_chars and
       trimmed_value != "" and
       String.length(trimmed_value) <= @max_context_value_chars and
-      length(source_refs) <= 10 and
+      valid_refs_count? and
       length(source_refs) == length(Enum.uniq(source_refs)) and
       Enum.all?(source_refs, &(is_binary(&1) and nonempty?(&1) and byte_size(&1) <= 512)) and
       valid_source_attribution?(candidate["source_attribution"], source_refs) and
-      valid_supersedes_entry_id?(candidate["supersedes_entry_id"]) and
+      valid_supersedes_entry_id?(sup_id) and
+      TriageContextMerge.valid_merge_entry_ids?(merge_ids, sup_id) and
       valid_follow_up_fields?(kind, candidate) and
       candidate["knowledge_scope"] in [nil, "project", "unattributed"]
   end
@@ -466,8 +537,17 @@ defmodule SalixStore.TriageProductRuntime do
   @doc false
   defdelegate pinned_context_query(pid, ids, k, s, ch), to: TriageContextQuery
   @doc false
-  defdelegate active_context_query(pid, lim, k, s, ch, due_before \\ nil, due_after \\ nil),
-    to: TriageContextQuery
+  defdelegate active_context_query(
+                pid,
+                lim,
+                k,
+                s,
+                ch,
+                due_before \\ nil,
+                due_after \\ nil,
+                after_cursor \\ nil
+              ),
+              to: TriageContextQuery
 
   @doc false
   defdelegate combined_active_context_query(pid, lim, ids, k, s, ch), to: TriageContextQuery
@@ -510,14 +590,34 @@ defmodule SalixStore.TriageProductRuntime do
          scopes,
          channel,
          due_before,
-         due_after
+         due_after,
+         after_cursor
        ),
        do:
          run_ctx_query(
-           active_context_query(project_id, limit, kinds, scopes, channel, due_before, due_after)
+           active_context_query(
+             project_id,
+             limit,
+             kinds,
+             scopes,
+             channel,
+             due_before,
+             due_after,
+             after_cursor
+           )
          )
 
-  defp read_active_context(project_id, limit, query, kinds, scopes, channel, due_before, nil) do
+  defp read_active_context(
+         project_id,
+         limit,
+         query,
+         kinds,
+         scopes,
+         channel,
+         due_before,
+         nil,
+         nil
+       ) do
     with {:ok, terms} <- TriageContextQuery.query_terms(query) do
       if terms == [],
         do: {:ok, []},
@@ -552,18 +652,15 @@ defmodule SalixStore.TriageProductRuntime do
     {k1, k2}
   end
 
-  defp apply_context_candidate(project_id, agent_id, obligation_id, item, retries \\ 1) do
-    %{
-      candidate: candidate,
-      kind: kind,
-      subject_key: subject_key,
-      value_key: value_key,
-      evidence_key: evidence_key,
-      entry_id: entry_id,
-      source_refs: source_refs,
-      evidence_bounds: evidence_bounds,
-      supersedes_entry_id: supersedes_entry_id
-    } = item
+  defp apply_context_candidate(
+         project_id,
+         agent_id,
+         obligation_id,
+         item,
+         locked_subjects,
+         retries \\ 1
+       ) do
+    %{candidate: candidate, evidence_bounds: evidence_bounds} = item
 
     evidence_ts =
       case evidence_bounds do
@@ -574,106 +671,431 @@ defmodule SalixStore.TriageProductRuntime do
     if candidate["confidence"] != "explicit" or candidate["knowledge_scope"] == "unattributed" do
       %{"state" => "ignored", "disposition" => "not_retained"}
     else
-      active = lock_active_context!(project_id, kind, subject_key)
-      exact = lock_exact_context!(project_id, kind, subject_key, value_key, evidence_key)
+      if is_list(item.merge_entry_ids) do
+        handle_merge_entries(project_id, agent_id, obligation_id, item, locked_subjects)
+      else
+        apply_single_context_candidate(
+          project_id,
+          agent_id,
+          obligation_id,
+          item,
+          evidence_ts,
+          locked_subjects,
+          retries
+        )
+      end
+    end
+  end
 
-      target =
-        if is_binary(supersedes_entry_id),
-          do: find_active_by_id!(project_id, supersedes_entry_id),
-          else: nil
+  defp apply_single_context_candidate(
+         project_id,
+         agent_id,
+         obligation_id,
+         item,
+         evidence_ts,
+         locked_subjects,
+         retries
+       ) do
+    %{
+      candidate: candidate,
+      kind: kind,
+      subject_key: subject_key,
+      value_key: value_key,
+      evidence_key: evidence_key,
+      entry_id: entry_id,
+      source_refs: source_refs,
+      supersedes_entry_id: supersedes_entry_id
+    } = item
 
-      retry_or = fn
-        :retry when retries > 0 ->
-          apply_context_candidate(project_id, agent_id, obligation_id, item, retries - 1)
+    active = lock_active_context!(project_id, kind, subject_key)
 
-        :retry ->
-          Repo.rollback(:unavailable)
+    target =
+      if is_binary(supersedes_entry_id),
+        do: find_active_by_id!(project_id, supersedes_entry_id),
+        else: nil
 
-        result ->
-          result
+    retry_or = fn
+      :retry when retries > 0 ->
+        apply_context_candidate(
+          project_id,
+          agent_id,
+          obligation_id,
+          item,
+          locked_subjects,
+          retries - 1
+        )
+
+      :retry ->
+        Repo.rollback(:unavailable)
+
+      result ->
+        result
+    end
+
+    demote_decision_to_fact? =
+      target != nil and target.kind == "decision" and kind == "project_fact" and
+        supersedes_entry_id == target.entry_id
+
+    cond do
+      source_refs == [] and target == nil ->
+        stale_ignored(if(active != nil, do: active.entry_id, else: supersedes_entry_id))
+
+      source_refs == [] and not demote_decision_to_fact? ->
+        Repo.rollback(:reclassify_requires_decision_target)
+
+      demote_decision_to_fact? ->
+        handle_demote_decision_to_fact(
+          target,
+          active,
+          project_id,
+          agent_id,
+          obligation_id,
+          item,
+          evidence_ts
+        )
+        |> retry_or.()
+
+      true ->
+        exact = lock_exact_context!(project_id, kind, subject_key, value_key, evidence_key)
+
+        cond do
+          exact != nil and
+              (is_nil(target) or target.entry_id == exact.entry_id or exact.state != "active") ->
+            if exact.state == "active",
+              do: %{
+                "entry_id" => exact.entry_id,
+                "state" => "active",
+                "disposition" => "duplicate"
+              },
+              else: stale_ignored(exact.entry_id)
+
+          target != nil and active == nil ->
+            case retired_slot_watermark_conflict!(project_id, kind, subject_key, evidence_ts) do
+              {:stale, ref_id} ->
+                stale_ignored(ref_id)
+
+              :ok ->
+                handle_conflicting_candidate(
+                  target,
+                  project_id,
+                  agent_id,
+                  obligation_id,
+                  item,
+                  evidence_ts
+                )
+                |> retry_or.()
+            end
+
+          target != nil and active != nil and target.entry_id != active.entry_id ->
+            handle_cross_supersede_occupied(
+              target,
+              active,
+              project_id,
+              agent_id,
+              obligation_id,
+              item,
+              evidence_ts
+            )
+            |> retry_or.()
+
+          is_binary(supersedes_entry_id) and target == nil ->
+            stale_ignored(if(active != nil, do: active.entry_id, else: supersedes_entry_id))
+
+          active != nil and active.value_key == value_key ->
+            reinforce_context(active, source_refs, obligation_id, candidate, evidence_ts)
+            |> retry_or.()
+
+          active != nil ->
+            handle_conflicting_candidate(
+              active,
+              project_id,
+              agent_id,
+              obligation_id,
+              item,
+              evidence_ts
+            )
+            |> retry_or.()
+
+          true ->
+            case retired_slot_watermark_conflict!(project_id, kind, subject_key, evidence_ts) do
+              {:stale, ref_id} ->
+                stale_ignored(ref_id)
+
+              :ok ->
+                insert_context_entry(
+                  entry_id,
+                  project_id,
+                  agent_id,
+                  kind,
+                  subject_key,
+                  value_key,
+                  evidence_key,
+                  "active",
+                  candidate,
+                  source_refs,
+                  obligation_id,
+                  evidence_ts,
+                  item.next_check_at
+                )
+            end
+        end
+    end
+  end
+
+  defp handle_demote_decision_to_fact(
+         target,
+         active,
+         project_id,
+         agent_id,
+         obligation_id,
+         item,
+         evidence_ts
+       ) do
+    locked =
+      if active == nil do
+        case lock_active_for_update!(target.entry_id) do
+          %{kind: "decision"} = fresh_target -> {:ok, fresh_target, nil}
+          _ -> :retry
+        end
+      else
+        case lock_active_pair_for_update!(target.entry_id, active.entry_id) do
+          {%{kind: "decision"} = fresh_target, fresh_active} ->
+            {:ok, fresh_target, fresh_active}
+
+          _ ->
+            :retry
+        end
       end
 
-      cond do
-        exact != nil and
-            (is_nil(target) or target.entry_id == exact.entry_id or exact.state != "active") ->
-          if exact.state == "active",
-            do: %{
-              "entry_id" => exact.entry_id,
-              "state" => "active",
-              "disposition" => "duplicate"
-            },
-            else: stale_ignored(exact.entry_id)
+    with {:ok, fresh_target, fresh_active} <- locked do
+      same_subject_and_value? =
+        same_normalized_subject?(fresh_target.payload["subject"], item.candidate["subject"]) and
+          fresh_target.value_key == item.value_key
 
-        target != nil and active == nil ->
-          case retired_slot_watermark_conflict!(project_id, kind, subject_key, evidence_ts) do
-            {:stale, ref_id} ->
-              stale_ignored(ref_id)
+      allowed_target_update? =
+        if same_subject_and_value? do
+          item.source_refs == [] or
+            (match?({:ok, _}, evidence_ts) and
+               can_demote_target?(fresh_target, evidence_ts, item.supersedes_entry_id))
+        else
+          item.source_refs != [] and
+            can_supersede?(fresh_target, evidence_ts, item.supersedes_entry_id)
+        end
 
-            :ok ->
-              handle_conflicting_candidate(
-                target,
-                project_id,
-                agent_id,
-                obligation_id,
+      if not allowed_target_update? do
+        stale_ignored(fresh_target.entry_id)
+      else
+        reinforce_occupied? = fresh_active != nil and fresh_active.value_key == item.value_key
+
+        provenance_targets =
+          if reinforce_occupied?, do: [fresh_active, fresh_target], else: [fresh_target]
+
+        merged_refs = TriageContextMerge.prepare_merged_refs!(item, provenance_targets)
+        effective_ts = demote_effective_evidence_ts(fresh_target, evidence_ts)
+
+        cond do
+          merged_refs == [] or
+              Enum.any?(merged_refs, &SalixStore.CredentialRedaction.contains_credential?/1) ->
+            stale_ignored(fresh_target.entry_id)
+
+          effective_ts == :unknown ->
+            stale_ignored(fresh_target.entry_id)
+
+          true ->
+            merged_attribution =
+              TriageContextMerge.merge_attribution!(
                 item,
-                evidence_ts
+                provenance_targets,
+                merged_refs,
+                &sanitize_attribution_item/1
               )
-              |> retry_or.()
+
+            merged_item =
+              TriageContextCandidate.rebuild_merged_identity(
+                project_id,
+                item,
+                merged_refs,
+                merged_attribution
+              )
+
+            exact =
+              lock_exact_context!(
+                project_id,
+                merged_item.kind,
+                merged_item.subject_key,
+                merged_item.value_key,
+                merged_item.evidence_key
+              )
+
+            persist_demote_decision_to_fact(
+              fresh_target,
+              fresh_active,
+              exact,
+              project_id,
+              agent_id,
+              obligation_id,
+              merged_item,
+              effective_ts
+            )
+        end
+      end
+    end
+  end
+
+  defp persist_demote_decision_to_fact(
+         fresh_target,
+         fresh_active,
+         exact,
+         project_id,
+         agent_id,
+         obligation_id,
+         merged_item,
+         effective_ts
+       ) do
+    cond do
+      exact != nil and exact.state != "active" ->
+        stale_ignored(exact.entry_id)
+
+      fresh_active == nil and exact != nil and exact.state == "active" ->
+        :retry
+
+      fresh_active == nil ->
+        case retired_slot_watermark_conflict!(
+               project_id,
+               merged_item.kind,
+               merged_item.subject_key,
+               effective_ts
+             ) do
+          {:stale, ref_id} ->
+            stale_ignored(ref_id)
+
+          :ok ->
+            supersede_context_entry(
+              fresh_target,
+              project_id,
+              agent_id,
+              obligation_id,
+              merged_item,
+              effective_ts
+            )
+        end
+
+      fresh_active.value_key == merged_item.value_key ->
+        next_payload =
+          fresh_active.payload
+          |> Map.put("source_refs", merged_item.source_refs)
+          |> then(fn payload ->
+            case merged_item.candidate["source_attribution"] do
+              attrs when is_list(attrs) and attrs != [] ->
+                Map.put(payload, "source_attribution", attrs)
+
+              _ ->
+                payload
+            end
+          end)
+          |> maybe_advance_evidence_ts(fresh_active, effective_ts)
+
+        changed? =
+          next_payload["source_refs"] != fresh_active.payload["source_refs"] or
+            next_payload["source_attribution"] != fresh_active.payload["source_attribution"] or
+            next_payload["evidence_at_ms"] != fresh_active.payload["evidence_at_ms"] or
+            next_payload["evidence_ts_explicit"] != fresh_active.payload["evidence_ts_explicit"]
+
+        disp =
+          if changed? do
+            Repo.query!(
+              "UPDATE triage_context_entries SET payload = $2 WHERE entry_id = $1 AND state = 'active'",
+              [fresh_active.entry_id, Map.put(next_payload, "last_obligation_id", obligation_id)]
+            )
+
+            "reinforced"
+          else
+            "duplicate"
           end
 
-        target != nil and active != nil and target.entry_id != active.entry_id ->
-          handle_cross_supersede_occupied(
-            target,
-            active,
-            project_id,
-            agent_id,
-            obligation_id,
-            item,
-            evidence_ts
+        Repo.query!(
+          "UPDATE triage_context_entries SET state = 'superseded', superseded_by = $2, updated_at = statement_timestamp() WHERE entry_id = $1 AND state = 'active'",
+          [fresh_target.entry_id, fresh_active.entry_id]
+        )
+
+        %{
+          "entry_id" => fresh_active.entry_id,
+          "state" => "active",
+          "disposition" => disp,
+          "superseded_entry_id" => fresh_target.entry_id,
+          "superseded_entry_ids" => [fresh_target.entry_id]
+        }
+
+      not can_supersede?(fresh_active, effective_ts, nil) ->
+        stale_ignored(fresh_active.entry_id)
+
+      true ->
+        merged_attribution =
+          TriageContextMerge.check_overlapping_provenance_conflicts!(
+            merged_item,
+            [fresh_active],
+            &sanitize_attribution_item/1
           )
-          |> retry_or.()
 
-        is_binary(supersedes_entry_id) and target == nil ->
-          stale_ignored(if(active != nil, do: active.entry_id, else: supersedes_entry_id))
+        merged_item =
+          put_in(merged_item.candidate["source_attribution"], merged_attribution)
 
-        active != nil and active.value_key == value_key ->
-          reinforce_context(active, source_refs, obligation_id, candidate, evidence_ts)
-          |> retry_or.()
+        supersede_context_entry(
+          [fresh_target, fresh_active],
+          project_id,
+          agent_id,
+          obligation_id,
+          merged_item,
+          effective_ts
+        )
+    end
+  end
 
-        active != nil ->
-          handle_conflicting_candidate(
-            active,
-            project_id,
-            agent_id,
-            obligation_id,
-            item,
-            evidence_ts
-          )
-          |> retry_or.()
+  defp same_normalized_subject?(a, b) when is_binary(a) and is_binary(b) do
+    String.downcase(String.trim(a)) == String.downcase(String.trim(b))
+  end
 
-        true ->
-          case retired_slot_watermark_conflict!(project_id, kind, subject_key, evidence_ts) do
-            {:stale, ref_id} ->
-              stale_ignored(ref_id)
+  defp same_normalized_subject?(_, _), do: false
 
-            :ok ->
-              insert_context_entry(
-                entry_id,
-                project_id,
-                agent_id,
-                kind,
-                subject_key,
-                value_key,
-                evidence_key,
-                "active",
-                candidate,
-                source_refs,
-                obligation_id,
-                evidence_ts,
-                item.next_check_at
-              )
+  defp can_demote_target?(target, evidence_ts, supersedes_entry_id) do
+    case {evidence_ts, active_evidence_watermark(target)} do
+      {{:ok, in_ms}, {:ok, act_ms}} ->
+        in_ms >= act_ms
+
+      {{:ok, in_ms}, :unknown}
+      when is_binary(supersedes_entry_id) and supersedes_entry_id == target.entry_id ->
+        case retired_evidence_watermark(target.payload) do
+          {:ok, known_ms} -> in_ms >= known_ms
+          :unknown -> true
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp demote_effective_evidence_ts(target, evidence_ts) do
+    incoming_ms =
+      case evidence_ts do
+        {:ok, ms} -> [ms]
+        _ -> []
+      end
+
+    target_ms =
+      case active_evidence_watermark(target) do
+        {:ok, ms} ->
+          [ms]
+
+        :unknown ->
+          case retired_evidence_watermark(target.payload) do
+            {:ok, ms} -> [ms]
+            :unknown -> []
           end
       end
+
+    case incoming_ms ++ target_ms do
+      [] -> :unknown
+      list -> {:ok, Enum.max(list)}
     end
   end
 
@@ -827,6 +1249,19 @@ defmodule SalixStore.TriageProductRuntime do
     replace_context_entries(targets, project_id, agent_id, item, payload)
   end
 
+  defp handle_merge_entries(project_id, agent_id, obligation_id, item, locked_subjects) do
+    TriageContextMerge.apply_merge(project_id, agent_id, obligation_id, item, locked_subjects, %{
+      lock_active: &lock_active_context!/3,
+      lock_exact: &lock_exact_context!/5,
+      retired_watermark: &retired_evidence_watermark/1,
+      retired_slot_conflict: &retired_slot_watermark_conflict!/4,
+      active_watermark: &active_evidence_watermark/1,
+      sanitize_attr: &sanitize_attribution_item/1,
+      build_payload: &build_entry_payload/6,
+      replace_entries: &replace_context_entries/5
+    })
+  end
+
   defp replace_context_entries(targets, project_id, agent_id, item, payload) do
     [primary | _] = list = List.wrap(targets)
 
@@ -899,7 +1334,12 @@ defmodule SalixStore.TriageProductRuntime do
   end
 
   defp lookup_supersede_lock_subjects!(project_id, prepared) do
-    ids = for %{supersedes_entry_id: id} <- prepared, is_binary(id), uniq: true, do: id
+    sup_ids = for %{supersedes_entry_id: id} <- prepared, is_binary(id), do: id
+
+    merge_ids =
+      for %{merge_entry_ids: ids} <- prepared, is_list(ids), id <- ids, is_binary(id), do: id
+
+    ids = Enum.uniq(sup_ids ++ merge_ids)
 
     sql =
       "SELECT kind, subject_key FROM triage_context_entries WHERE project_id = $1 AND entry_id = ANY($2::text[]) AND state = 'active' AND kind IN ('project_fact', 'decision', 'follow_up') AND payload->>'knowledge_scope' = 'project'"
@@ -916,12 +1356,17 @@ defmodule SalixStore.TriageProductRuntime do
 
   defp find_active_by_id!(project_id, entry_id) do
     sql =
-      "SELECT entry_id, value_key, payload FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND state = 'active' AND kind IN ('project_fact', 'decision', 'follow_up') AND payload->>'knowledge_scope' = 'project'"
+      "SELECT entry_id, kind, value_key, payload FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND state = 'active' AND kind IN ('project_fact', 'decision', 'follow_up') AND payload->>'knowledge_scope' = 'project'"
 
     case Repo.query(sql, [project_id, entry_id]) do
-      {:ok, %{rows: [[id, vk, payload]]}} -> %{entry_id: id, value_key: vk, payload: payload}
-      {:ok, %{rows: []}} -> nil
-      {:error, _} -> Repo.rollback(:unavailable)
+      {:ok, %{rows: [[id, kind, vk, payload]]}} ->
+        %{entry_id: id, kind: kind, value_key: vk, payload: payload}
+
+      {:ok, %{rows: []}} ->
+        nil
+
+      {:error, _} ->
+        Repo.rollback(:unavailable)
     end
   end
 
@@ -981,12 +1426,14 @@ defmodule SalixStore.TriageProductRuntime do
 
   defp lock_active_pair_for_update!(target_id, active_id) do
     sql =
-      "SELECT entry_id, value_key, payload FROM triage_context_entries WHERE entry_id = ANY($1::text[]) AND state = 'active' ORDER BY entry_id FOR UPDATE"
+      "SELECT entry_id, kind, value_key, payload FROM triage_context_entries WHERE entry_id = ANY($1::text[]) AND state = 'active' ORDER BY entry_id FOR UPDATE"
 
     case Repo.query(sql, [Enum.sort([target_id, active_id])]) do
       {:ok, %{rows: rows}} when length(rows) == 2 ->
         by_id =
-          Map.new(rows, fn [id, vk, p] -> {id, %{entry_id: id, value_key: vk, payload: p}} end)
+          Map.new(rows, fn [id, kind, vk, p] ->
+            {id, %{entry_id: id, kind: kind, value_key: vk, payload: p}}
+          end)
 
         {Map.fetch!(by_id, target_id), Map.fetch!(by_id, active_id)}
 
@@ -1001,15 +1448,15 @@ defmodule SalixStore.TriageProductRuntime do
   defp lock_active_for_update!(entry_id) do
     case Repo.query(
            """
-           SELECT entry_id, value_key, payload
+           SELECT entry_id, kind, value_key, payload
            FROM triage_context_entries
            WHERE entry_id = $1 AND state = 'active'
            FOR UPDATE
            """,
            [entry_id]
          ) do
-      {:ok, %{rows: [[id, value_key, payload]]}} ->
-        %{entry_id: id, value_key: value_key, payload: payload}
+      {:ok, %{rows: [[id, kind, value_key, payload]]}} ->
+        %{entry_id: id, kind: kind, value_key: value_key, payload: payload}
 
       {:ok, %{rows: []}} ->
         nil
@@ -1231,7 +1678,8 @@ defmodule SalixStore.TriageProductRuntime do
          next_check_at,
          resolved_at,
          inserted_at,
-         updated_at
+         updated_at,
+         updated_at_dt
        ]) do
     stopped? =
       state == "resolved" and
@@ -1246,7 +1694,8 @@ defmodule SalixStore.TriageProductRuntime do
       resolved_at: if(stopped?, do: nil, else: resolved_at),
       stopped_at: if(stopped?, do: resolved_at),
       inserted_at: decimal_millis(inserted_at),
-      updated_at: decimal_millis(updated_at)
+      updated_at: decimal_millis(updated_at),
+      updated_at_dt: updated_at_dt
     }
   end
 

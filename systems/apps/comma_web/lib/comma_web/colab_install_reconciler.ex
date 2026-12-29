@@ -21,8 +21,10 @@ defmodule CommaWeb.ColabInstallReconciler do
   alias Comma.Workspaces
   alias CommaWeb.PluginConnections
   alias SalixAgent.Colab.Account
+  alias SalixIM.PollerBackoff
 
   @sweep_interval_ms 30_000
+  @max_backoff_ms 300_000
   @batch_limit 16
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -34,7 +36,9 @@ defmodule CommaWeb.ColabInstallReconciler do
   def init(opts) do
     state = %{
       interval_ms: Keyword.get(opts, :interval_ms, @sweep_interval_ms),
-      limit: Keyword.get(opts, :limit, @batch_limit)
+      max_backoff_ms: Keyword.get(opts, :max_backoff_ms, @max_backoff_ms),
+      limit: Keyword.get(opts, :limit, @batch_limit),
+      consecutive_errors: 0
     }
 
     {:ok, state, {:continue, :startup_sweep}}
@@ -42,16 +46,25 @@ defmodule CommaWeb.ColabInstallReconciler do
 
   @impl true
   def handle_continue(:startup_sweep, state) do
-    _ = safe_sweep_once(state.limit)
-    schedule(state.interval_ms)
-    {:noreply, state}
+    {:noreply, run_and_schedule(state)}
   end
 
   @impl true
   def handle_info(:sweep, state) do
-    _ = safe_sweep_once(state.limit)
-    schedule(state.interval_ms)
-    {:noreply, state}
+    {:noreply, run_and_schedule(state)}
+  end
+
+  defp run_and_schedule(state) do
+    case safe_sweep_once(state.limit) do
+      {:ok, _outcomes} ->
+        schedule(state.interval_ms)
+        %{state | consecutive_errors: 0}
+
+      {:error, _reason} ->
+        errors = state.consecutive_errors + 1
+        schedule(PollerBackoff.delay_ms(errors, state.interval_ms, state.max_backoff_ms))
+        %{state | consecutive_errors: errors}
+    end
   end
 
   defp schedule(interval_ms) do
@@ -67,11 +80,29 @@ defmodule CommaWeb.ColabInstallReconciler do
       when is_integer(limit) and limit > 0 and is_list(opts) do
     case Account.list_unsynced_group_install_states(limit, opts) do
       {:ok, states} when is_list(states) ->
-        outcomes = Enum.map(states, &reconcile_and_defer/1)
-        {:ok, outcomes}
+        reconcile_batch(states)
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp reconcile_batch(states) do
+    Enum.reduce_while(states, {:ok, []}, fn state, {:ok, acc} ->
+      case reconcile_and_defer(state) do
+        {:error, _group_id, %DBConnection.ConnectionError{} = err} ->
+          {:halt, {:error, err}}
+
+        {:error, _group_id, {:db_unavailable, _} = err} ->
+          {:halt, {:error, err}}
+
+        outcome ->
+          {:cont, {:ok, [outcome | acc]}}
+      end
+    end)
+    |> case do
+      {:ok, outcomes} -> {:ok, Enum.reverse(outcomes)}
+      {:error, _reason} = error -> error
     end
   end
 
@@ -90,6 +121,12 @@ defmodule CommaWeb.ColabInstallReconciler do
     # is a no-op for a row that this pass (or a concurrent writer) already moved on.
     case outcome do
       {:ok, _group_id, {:reconciled, _generation, _desired_state}} ->
+        outcome
+
+      {:error, _group_id, %DBConnection.ConnectionError{}} ->
+        outcome
+
+      {:error, _group_id, {:db_unavailable, _}} ->
         outcome
 
       _skipped_failed_or_unchanged ->

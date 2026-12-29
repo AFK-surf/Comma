@@ -321,10 +321,11 @@ pub let window_bar_search_max_width : Double = 400.0
 
 ///|
 /// Comma's window bar in `parent` (WindowBar.tsx: `grid items-center gap-lg pr-lg pb-xs pt-sm`, 42 high). Its leading
-/// flank (`h-8 gap-md`, `pl-sm` with traffic lights, else `pl-[10px]`): the 64 wide traffic-light slot on macOS, the
-/// button of the page's sidebar (`sidebar`), and back and forward (`gap-xs`), all in one place whether that sidebar
-/// stands or is away. The search hint in the middle, which `search` opens (`rounded-full border-[0.5px]
-/// border-primary bg-main-panel-bg px-xs py-xs text-xs text-placeholder shadow-xs`, up to 400 wide), or `middle` in its
+/// flank (`h-8 gap-md`, `pl-sm` with traffic lights, else `pl-[10px]`): the 72 wide traffic-light slot on macOS, the
+/// button of the page's sidebar (`sidebar`), and back and forward (`gap-xs`, omitted when `show_history` is false on
+/// web), all in one place whether that sidebar stands or is away. The search hint in the middle, which `search` opens (`rounded-full border-[0.5px]
+/// border-primary bg-main-panel-bg px-xs py-xs text-xs text-placeholder shadow-xs`, up to 400 wide; on the ground of a card
+/// that `search_ground` gives, its words `text-tertiary`), or `middle` in its
 /// place while `middle_there` (a guest's prompt), between two flanks as wide as each other. `trailing` at the end; then,
 /// where the window's buttons are the app's to draw (`window_keys`: Windows and Linux with no title bar of the system's,
 /// not full screen), the window's buttons after a divider (`window_buttons_node`). The whole row moves the window. The
@@ -335,9 +336,11 @@ pub fn window_bar_node(
   back : () -> Unit,
   forward : () -> Unit,
   traffic_lights~ : Bool = true,
+  show_history~ : Bool = true,
   can_back~ : () -> Bool = fn() { true },
   can_forward~ : () -> Bool = fn() { false },
   search~ : () -> Unit = fn() { () },
+  search_ground~ : () -> Option[Int64] = fn() { None },
   sidebar? : BarSidebar,
   middle? : (view::View) -> Unit,
   middle_there~ : () -> Bool = fn() { false },
@@ -369,7 +372,7 @@ pub fn window_bar_node(
       .height(view::Live::Is(Some(tw(8.0))))
       .padding(view::Live::By(fn() { (if lights() { comma_tokens::space_sm } else { 10.0 }, 0.0, 0.0, 0.0) }))
       if traffic_lights {
-        lead.show(lights, fn(tl : view::View) -> Unit { let _ = tl.width(view::Live::Is(Some(tw(16.0)))).height(view::Live::Is(Some(tw(8.0)))).shrink(view::Live::Is(0.0)) }, at_once=true)
+        lead.show(lights, fn(tl : view::View) -> Unit { let _ = tl.width(view::Live::Is(Some(tw(18.0)))).height(view::Live::Is(Some(tw(8.0)))).shrink(view::Live::Is(0.0)) }, at_once=true)
       }
       match sidebar {
         Some(side) => {
@@ -378,7 +381,7 @@ pub fn window_bar_node(
           }
           lead.show(side.there, fn(slot : view::View) -> Unit {
             let _ = slot.shrink(view::Live::Is(0.0))
-            let btn = shell_icon_button_node(slot, comma_icons::outlined_layout_align_left, name, side.press, disabled=side.crowded)
+            let btn = shell_icon_button_node_toggle(slot, fades=comma_tokens::ms_panel_enter, comma_icons::outlined_layout_align_left, comma_icons::filled_sidebar_simple_left_square, side.shown, name, side.press, disabled=side.crowded)
             let _ = btn.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=name(), expanded=(side.shown)(), disabled=(side.crowded)())) }))
             match layer {
               Some(l) => tooltip_node(l, btn, name, side=view::Side::Bottom, shortcut_by=side.shortcut_by, disabled=side.crowded)
@@ -388,23 +391,25 @@ pub fn window_bar_node(
         }
         None => ()
       }
-      let _ = lead.box(fn(h : view::View) -> Unit {
-        let _ = h.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs))
-        let back_label = said(comma_i18n::require_key("shell_back"))
-        let fwd_label = said(comma_i18n::require_key("shell_forward"))
-        let no_back = fn() { !can_back() }
-        let no_forward = fn() { !can_forward() }
-        // (WindowBar.tsx: `comma-icon-press` with `comma-icon-press-back` and `comma-icon-press-forward`)
-        let back_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_left, back_label, back, disabled=no_back, press_toward=-1.0)
-        let fwd_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_right, fwd_label, forward, disabled=no_forward, press_toward=1.0)
-        match layer {
-          Some(l) => {
-            tooltip_node(l, back_btn, back_label, side=view::Side::Bottom, shortcut_by=back_shortcut_by, disabled=no_back)
-            tooltip_node(l, fwd_btn, fwd_label, side=view::Side::Bottom, shortcut_by=forward_shortcut_by, disabled=no_forward)
+      if show_history {
+        let _ = lead.box(fn(h : view::View) -> Unit {
+          let _ = h.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs))
+          let back_label = said(comma_i18n::require_key("shell_back"))
+          let fwd_label = said(comma_i18n::require_key("shell_forward"))
+          let no_back = fn() { !can_back() }
+          let no_forward = fn() { !can_forward() }
+          // (WindowBar.tsx: `comma-icon-press` with `comma-icon-press-back` and `comma-icon-press-forward`)
+          let back_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_left, back_label, back, disabled=no_back, press_toward=-1.0)
+          let fwd_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_right, fwd_label, forward, disabled=no_forward, press_toward=1.0)
+          match layer {
+            Some(l) => {
+              tooltip_node(l, back_btn, back_label, side=view::Side::Bottom, shortcut_by=back_shortcut_by, disabled=no_back)
+              tooltip_node(l, fwd_btn, fwd_label, side=view::Side::Bottom, shortcut_by=forward_shortcut_by, disabled=no_forward)
+            }
+            None => ()
           }
-          None => ()
-        }
-      })
+        })
+      }
     })
     let search_pill = fn(mid : view::View) -> Unit {
       let _ = mid
@@ -421,9 +426,12 @@ pub fn window_bar_node(
         .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
         .cursor(view::Live::By(fn() { interactive_cursor() }))
         // (the panel's own ground: in the shell's chrome `main_panel_bg` is the bar's, and the field would not show on it)
-        face(s, fn() { comma_tokens::radius_full }, fn() { colors_as(is_dark()).main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+        face(s, fn() { comma_tokens::radius_full }, fn() { search_ground().unwrap_or(colors_as(is_dark()).main_panel_bg) }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
         let _ = s.box(fn(w : view::View) -> Unit {
-          let _ = w.words(view::Live::By(search_hint), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { let c = colors(); mix(c.text_tertiary, hand.shown(s), c.text_placeholder) }))
+          let _ = w.words(view::Live::By(search_hint), look=words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() {
+            let c = colors()
+            if search_ground() is Some(_) { mix(c.text_secondary, hand.shown(s), c.text_tertiary) } else { mix(c.text_tertiary, hand.shown(s), c.text_placeholder) }
+          }))
         })
         ring_node(s, ink=focus_ink_gray())
       })

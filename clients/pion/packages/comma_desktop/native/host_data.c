@@ -122,6 +122,55 @@ int64_t comma_disk_free_bytes(const char *path) {
   return (int64_t)avail.QuadPart;
 }
 
+// Local Windows Named Pipe syntax guard (`\\.\pipe\<[A-Za-z0-9._-]+>`, len 10..250),
+// mirroring `systems/station/pion/packages/host_connects/native/live_control_ipc.c:lc_is_valid_win_pipe`.
+static int hd_is_valid_win_pipe(const char *path) {
+  if (!path) return 0;
+  size_t len = strlen(path);
+  if (len < 10 || len > 250) return 0;
+  if (memcmp(path, "\\\\.\\pipe\\", 9) != 0) return 0;
+  for (size_t i = 9; i < len; i++) {
+    unsigned char c = (unsigned char)path[i];
+    int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+             c == '.' || c == '_' || c == '-';
+    if (!ok) return 0;
+  }
+  return 1;
+}
+
+// Probes whether a local Windows Named Pipe currently has an active listener,
+// mirroring `systems/station/pion/packages/host_connects/native/live_control_ipc.c:lc_ipc_probe`.
+// Returns 1 if reachable within `timeout_ms` (default 50ms), 0 otherwise.
+int32_t comma_win_named_pipe_live(const char *path, int32_t timeout_ms) {
+  if (!hd_is_valid_win_pipe(path)) return 0;
+  wchar_t *w = hd_wide(path);
+  if (!w) return 0;
+  ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms > 0 ? timeout_ms : 50);
+  int32_t live = 0;
+  for (;;) {
+    HANDLE h = CreateFileW(
+        w, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+      CloseHandle(h);
+      live = 1;
+      break;
+    }
+    DWORD err = GetLastError();
+    if (err != ERROR_PIPE_BUSY) break;
+    ULONGLONG now = GetTickCount64();
+    if (now >= deadline) break;
+    ULONGLONG rem = deadline - now;
+    DWORD slice = (DWORD)(rem > 50 ? 50 : rem);
+    if (!WaitNamedPipeW(w, slice)) {
+      DWORD werr = GetLastError();
+      if (werr != ERROR_SEM_TIMEOUT) break;
+      if (GetTickCount64() >= deadline) break;
+    }
+  }
+  free(w);
+  return live;
+}
+
 #else
 
 #include <errno.h>
@@ -152,6 +201,11 @@ int32_t comma_dir_ready(const char *path) {
 uint8_t *comma_known_local_app_data(int64_t *out_len) {
   *out_len = 0;
   return NULL;
+}
+int32_t comma_win_named_pipe_live(const char *path, int32_t timeout_ms) {
+  (void)path;
+  (void)timeout_ms;
+  return 0;
 }
 
 #endif

@@ -59,8 +59,8 @@ export function useConversationTurnWindow({
   earlier?: EarlierHistory | undefined;
   getViewport: () => HTMLElement | null;
   /**
-   * Turns that hold a question for the reader. Each stays mounted like a
-   * required turn; once released, the window keeps what it held.
+   * Turns that hold a question for the reader, or something that plays. Each
+   * stays mounted like a required turn; once released, the window keeps what it held.
    */
   heldTurnKeys?: ReadonlySet<string> | undefined;
   requiredTurnKeys?: ReadonlySet<string> | undefined;
@@ -122,7 +122,7 @@ export function useConversationTurnWindow({
     return keys;
   }, [heldTurnKeys, requiredTurnKeys, revealRequest, turnKeys]);
 
-  // A held turn released (the reader decided on its card) leaves what it
+  // A held turn released (the reader decided on its card, or what played in it stopped) leaves what it
   // mounted in place: the reader may be on that turn. The start it held
   // becomes the window's own, as the reader's history load would, and a later
   // slide at the tail trims it.

@@ -1,0 +1,204 @@
+// Home's Spaces and widgets as edits change them, and what each change writes.
+
+import "json"
+
+fn hly(places : Array[(String, WidgetSize, Bool)]) -> HomeLayout {
+  let widgets : Array[HomeWidget] = []
+  for p in places {
+    widgets.push(HomeWidget::{ ..HomeWidget::new(p.0, "b", HomeWidgetKind::HomePage, p.1, title=p.0), beside: p.2 })
+  }
+  HomeLayout::{ key: "ws", dismissed: [], dismissed_loops: [], spaces: [HomeSpace::new("a", "", is_default=true), HomeSpace::new("b", "Launch"), HomeSpace::new("c", "Trip")], widgets }
+}
+
+fn hly_in(l : HomeLayout, space : String) -> String {
+  let out : Array[String] = []
+  for w in l.widgets {
+    if w.space == space && w.removed_ms == 0L {
+      out.push((if w.beside { "+" } else { "" }) + w.id)
+    }
+  }
+  out.join(" ")
+}
+
+fn hly_writes(was : HomeLayout, now : HomeLayout) -> String {
+  let out : Array[String] = []
+  for w in home_writes(was, now) {
+    out.push(match w {
+      HomeWrite::PutSpace(s, at, made) => (if made { "make " } else { "change " }) + s.id + "@" + at.to_string()
+      HomeWrite::DropSpace(id) => "drop " + id
+      HomeWrite::OrderSpaces(ids) => "order " + ids.join(",")
+      HomeWrite::PutWidget(x, at, made) => (if made { "add " } else { "set " }) + x.id + "@" + at.to_string()
+      HomeWrite::DropWidget(id) => "let go " + id
+      HomeWrite::PlaceWidgets(xs) => {
+        let ids : Array[String] = []
+        for x in xs {
+          ids.push(x.0.space + "/" + x.0.id + "@" + x.1.to_string())
+        }
+        "place " + ids.join(",")
+      }
+    })
+  }
+  out.join("; ")
+}
+
+let hly_r : WidgetSize = WidgetSize::Regular
+
+let hly_l : WidgetSize = WidgetSize::Large
+
+test "home layout: a name is one line, trimmed, at most forty characters" {
+  debug_assert(clean_space_name("  Trip \n to   Kyoto ") == "Trip to Kyoto", clean_space_name("  Trip \n to   Kyoto "))
+  let long = clean_space_name("京都旅行京都旅行京都旅行京都旅行京都旅行京都旅行京都旅行京都旅行京都旅行京都旅行京都旅行")
+  debug_assert(code_points(long) == 40, "forty characters: " + code_points(long).to_string())
+  debug_assert(clean_space_name(" \t") == "", "nothing in it")
+}
+
+test "home layout: a Space made, named, moved; one with no name or one too many is not" {
+  let l = hly([])
+  let made = l.after(HomeEdit::SpaceCreate(HomeSpace::new("d", " Books ")))
+  debug_assert(hly_writes(l, made) == "make d@3", hly_writes(l, made))
+  debug_assert(l.after(HomeEdit::SpaceCreate(HomeSpace::new("d", " "))) == l, "no name")
+  debug_assert(l.after(HomeEdit::SpaceUpdate(HomeSpace::new("b", ""))) == l, "only the first may have none")
+  let moved = l.after(HomeEdit::SpaceMove("c", 0))
+  debug_assert(hly_writes(l, moved) == "order c,a,b", hly_writes(l, moved))
+  let mut full = l
+  for i in 0..<30 {
+    full = full.after(HomeEdit::SpaceCreate(HomeSpace::new("n\{i}", "N")))
+  }
+  debug_assert(full.spaces.length() == home_space_limit, "no more than the limit")
+}
+
+test "home layout: a deleted Space's widgets go to the first Space's end, and Undo puts all back" {
+  let l = hly([("x", hly_r, false), ("y", hly_r, true), ("z", hly_l, false)])
+  let gone = l.after(HomeEdit::SpaceDelete("b"))
+  debug_assert(gone.spaces.length() == 2 && hly_in(gone, "a") == "x +y z", hly_in(gone, "a"))
+  debug_assert(hly_writes(l, gone) == "place a/x@0,a/y@1,a/z@2; drop b", hly_writes(l, gone))
+  debug_assert(l.after(HomeEdit::SpaceDelete("a")) == l, "the first stays")
+  let places = widget_places(widgets_rows(l.widgets))
+  let back = gone.after(HomeEdit::SpaceRestore(l.spaces[1], 1, places))
+  debug_assert(back.spaces == l.spaces && hly_in(back, "b") == "x +y z", hly_in(back, "b"))
+  debug_assert(hly_writes(gone, back) == "make b@1; place b/x@0,b/y@1,b/z@2; order a,b,c", hly_writes(gone, back))
+}
+
+test "home layout: what Home placed by itself is written down as seen, and only what the reader touched is theirs" {
+  let l = HomeLayout::{ key: "ws", dismissed: [], dismissed_loops: [], spaces: [HomeSpace::new("a", "", is_default=true)], widgets: [] }
+  let loops = [HomeLoopSource::{ id: "t1", title: "Prices", scheduled: true }]
+  let shown = l.standing("a", loops)
+  let m_id = home_builtin_widget("ws", "meetings", "a").id
+  let c_id = home_builtin_widget("ws", "collabs", "a").id
+  let l_id = home_loop_widget(loops[0], "a", workspace_id="ws").id
+  debug_assert(m_id.starts_with("hwg_") && m_id.length() == 40 && c_id.starts_with("hwg_") && l_id.starts_with("hwg_") && l_id.length() == 40, "valid hwg_<uuid> ids: " + m_id + " " + l_id)
+  let ids : Array[String] = []
+  for w in shown { ids.push(w.id) }
+  debug_assert(ids.join(" ") == m_id + " " + c_id + " " + l_id, ids.join(" "))
+  let sized = l.after(HomeEdit::WidgetsArrange("a", widget_places(widget_resized(widgets_rows(shown), m_id, hly_r)), shown))
+  debug_assert(hly_writes(l, sized) == "add " + m_id + "@0; add " + l_id + "@1; add " + c_id + "@2", hly_writes(l, sized))
+  debug_assert(sized.widgets[0].kept && !sized.widgets[1].kept, "the one sized alone")
+  // (a Loop that ended is not shown, and its place is kept)
+  debug_assert(sized.standing("a", []).length() == 2, "ended")
+  // (P0-5: loop_id dedup prevents duplicate auto-discovered loop cards)
+  let with_loop_id = HomeLayout::{
+    ..l,
+    widgets: [HomeWidget::{ ..HomeWidget::new("hwg_srv", "a", HomeWidgetKind::HomeLoop("", true), hly_l, title="Prices"), loop_id: "t1" }],
+  }
+  debug_assert(with_loop_id.standing("a", loops).length() == 3, "dedups by loop_id")
+}
+
+test "home layout: Home's own widget taken off stays off until it is put back; a page taken off is no more there" {
+  let l = HomeLayout::{ ..hly([("p", hly_l, false), ("q", hly_l, false)]), key: "ws" }
+  let shown = l.standing("a", [])
+  let m_id = home_builtin_widget("ws", "meetings", "a").id
+  let off = l.after(HomeEdit::WidgetRemove(m_id, 5L, shown))
+  debug_assert(off.dismissed == ["meetings"] && off.standing("a", []).length() == 1, "off")
+  let back = off.after(HomeEdit::WidgetsArrange("a", widget_places(widgets_rows(shown)), [shown[0]]))
+  debug_assert(back.dismissed.length() == 0 && back.standing("a", [])[0].id == m_id, "back in its place")
+  let gone = l.after(HomeEdit::WidgetRemove("p", 5L, []))
+  debug_assert(hly_in(gone, "b") == "q" && hly_writes(l, gone) == "let go p; place b/q@0", hly_writes(l, gone))
+  debug_assert(gone.widget("p") is None, "nothing left of it")
+}
+
+test "home layout: a widget being made stands on top, is written once its page is there, and goes without a trace" {
+  let l = hly([("p", hly_l, false)])
+  let ask = HomeWidget::{ ..HomeWidget::new("n", "b", HomeWidgetKind::HomePage, hly_l, title="Weather"), asked: Some(HomeWidgetAsk::new("Weather", "New widget", 1L)) }
+  let made = l.after(HomeEdit::WidgetAdd(ask, l.widgets, false))
+  debug_assert(hly_in(made, "b") == "n p", hly_in(made, "b"))
+  debug_assert(hly_writes(l, made) == "place b/p@1", hly_writes(l, made))
+  debug_assert(made.after(HomeEdit::WidgetRemove("n", 9L, [])).widgets == l.widgets, "nothing left of it")
+  let page = UiWidget::{ id: "ui:n", message_id: "m", thread: "home", title: "Tokyo", summary: "7", content_id: "c", state_key: "n", payload_json: "{}", origin_task_id: "" }
+  let there = made.after(HomeEdit::WidgetMade("n", page))
+  debug_assert(hly_writes(made, there) == "add n@0" && there.widgets[0].title == "Tokyo", hly_writes(made, there))
+}
+
+test "home layout: the server's layout keeps what is made here in its place" {
+  let l = hly([("p", hly_l, false), ("q", hly_l, false)])
+  let ask = HomeWidget::{ ..HomeWidget::new("n", "b", HomeWidgetKind::HomePage, hly_l), asked: Some(HomeWidgetAsk::new("W", "W", 1L)), source: "m-1" }
+  let shown = l.after(HomeEdit::WidgetAdd(ask, l.widgets, false)).after(HomeEdit::WidgetsArrange("b", [WidgetPlace::{ id: "p", size: hly_l, beside: false }, WidgetPlace::{ id: "n", size: hly_l, beside: false }, WidgetPlace::{ id: "q", size: hly_l, beside: false }], []))
+  debug_assert(hly_in(with_making(l, shown), "b") == "p n q", hly_in(with_making(l, shown), "b"))
+  let pinned = HomeLayout::{ ..l, widgets: l.widgets.copy() }
+  pinned.widgets.push(HomeWidget::{ ..HomeWidget::new("srv", "b", HomeWidgetKind::HomePage, hly_r), source: "m-1" })
+  debug_assert(hly_in(with_making(pinned, shown), "b") == "p q srv", "Comma's own takes over: " + hly_in(with_making(pinned, shown), "b"))
+}
+
+test "home layout: a page put back is one write with all of it, where it stood" {
+  let l = hly([("p", hly_l, false), ("q", hly_l, false)])
+  let gone = l.after(HomeEdit::WidgetRemove("p", 5L, []))
+  debug_assert(with_making(gone, gone) == gone, "the server lets go of it, and so does this")
+  let back = gone.after(HomeEdit::WidgetsArrange("b", widget_places(widgets_rows(l.widgets)), [l.widgets[0]]))
+  debug_assert(back.widgets == l.widgets, "as it was")
+  debug_assert(hly_writes(gone, back) == "add p@0; place b/q@1", hly_writes(gone, back))
+}
+
+test "home layout: one of Home's own taken off is told once, and a Loop's stays known as taken off" {
+  let l = HomeLayout::{ ..hly([]), key: "ws" }
+  let m_id = home_builtin_widget("ws", "meetings", "a").id
+  let c_id = home_builtin_widget("ws", "collabs", "a").id
+  let off = l.after(HomeEdit::WidgetRemove(m_id, 5L, l.standing("a", [])))
+  debug_assert(hly_writes(l, off) == "add " + c_id + "@0; add " + m_id + "@0; let go " + m_id, hly_writes(l, off))
+  let back = off.after(HomeEdit::WidgetsArrange("a", [WidgetPlace::{ id: m_id, size: hly_l, beside: false }, WidgetPlace::{ id: c_id, size: hly_l, beside: false }], [home_builtin_widget("ws", "meetings", "a")]))
+  debug_assert(hly_writes(off, back).starts_with("add " + m_id + "@0; place "), hly_writes(off, back))
+  let loops = [HomeLoopSource::{ id: "t1", title: "Prices", scheduled: false }]
+  let l_id = home_loop_widget(loops[0], "a", workspace_id="ws").id
+  let known = l.after(HomeEdit::WidgetsArrange("a", widget_places(widgets_rows(l.standing("a", loops))), l.standing("a", loops)))
+  let less = known.after(HomeEdit::WidgetRemove(l_id, 5L, []))
+  debug_assert(hly_writes(known, less) == "let go " + l_id && less.dismissed_loops == ["t1"] && less.standing("a", loops).length() == 2, hly_writes(known, less))
+}
+
+test "home layout: P1-5 deterministic SHA-256 UUID v5 matches backend and P0-3/P0-4 orthogonal loop_task + dismissed_loops prevent double/ghost cards" {
+  debug_assert(deterministic_home_widget_id("ws_123", "builtin", "meetings") == "hwg_ea1674e8-a87f-593e-ac53-d40af116327e", "builtin uuid v5: " + deterministic_home_widget_id("ws_123", "builtin", "meetings"))
+  debug_assert(deterministic_home_widget_id("ws_123", "loop", "task_42") == "hwg_c2afd8f2-7ae5-54ad-88f7-5d4180f80bc8", "loop uuid v5: " + deterministic_home_widget_id("ws_123", "loop", "task_42"))
+  // Custom UI bound to a Loop via orthogonal `loop_task` prevents auto-discovered duplicate loop_card.
+  let loops = [HomeLoopSource::{ id: "cnv_42", title: "Daily Digest", scheduled: false }]
+  let custom_bound = HomeWidget::{
+    ..HomeWidget::new("hwg_custom_1", "a", HomeWidgetKind::HomePage, hly_l, title="Digest UI"),
+    loop_task: "cnv_42",
+    loop_id: "loop_42",
+  }
+  let l = HomeLayout::{ key: "ws_123", dismissed: home_builtins.copy(), dismissed_loops: [], spaces: [HomeSpace::new("a", "", is_default=true)], widgets: [custom_bound] }
+  debug_assert(l.standing("a", loops).length() == 1 && l.standing("a", loops)[0].id == "hwg_custom_1", "no duplicate loop_card for loop-bound custom_ui")
+  // Deleting the loop-bound custom_ui emits unified DropWidget and adds cnv_42 to dismissed_loops so no ghost loop_card resurrects.
+  let removed = l.after(HomeEdit::WidgetRemove("hwg_custom_1", 10L, []))
+  debug_assert(hly_writes(l, removed) == "let go hwg_custom_1", hly_writes(l, removed))
+  debug_assert(removed.dismissed_loops == ["cnv_42"] && removed.standing("a", loops).length() == 0, "no ghost loop_card resurrection")
+}
+
+test "home layout: a widget may go under all the others" {
+  let l = hly([("p", hly_r, false), ("q", hly_r, true)])
+  let more = l.after(HomeEdit::WidgetAdd(HomeWidget::new("n", "b", HomeWidgetKind::HomePage, hly_l), l.widgets, true))
+  debug_assert(hly_in(more, "b") == "p +q n", hly_in(more, "b"))
+}
+
+test "home layout: a Space's colours are kept within the picker, each place from 0 to 1" {
+  let far = SpaceTheme::{ ..SpaceTheme::plain(), points: [(-0.4, 0.5), (0.5, 0.5), (1.7, -3.0)] }
+  let kept = decode_space_theme(encode_space_theme(far))
+  debug_assert(kept.points.length() == 3 && kept.points[1] == (0.5, 0.5), "the middle is the middle")
+  match encode_space_theme(far).get("points") {
+    Some(json::Json::Array(xs)) => {
+      for p in xs {
+        for axis in ["x", "y"] {
+          let v = match p.get(axis) { Some(json::Json::Float(d)) => d; Some(json::Json::Int(i)) => i.to_double(); _ => -1.0 }
+          debug_assert(v >= 0.0 && v <= 1.0, axis + " " + v.to_string())
+        }
+      }
+    }
+    _ => abort("no points")
+  }
+}

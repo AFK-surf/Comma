@@ -1,0 +1,355 @@
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+
+/// Mirror `systems/station/src/device/access.ts:fromAllowOperations`.
+/// `true -> Full`; `false -> Off` if currently `Off`, else `Read`.
+pub fn from_allow_operations(allow : Bool, current : AccessLevel) -> AccessLevel {
+  if allow {
+    AccessLevel::Full
+  } else if current == AccessLevel::Off {
+    AccessLevel::Off
+  } else {
+    AccessLevel::Read
+  }
+}
+
+/// Mirror `systems/station/src/device/access.ts:requestedAccess`.
+/// Accepts `{access: "off"|"read"|"full"}` or legacy `{allow_operations: bool}`.
+pub fn requested_access(params : json::JsonValue, current : AccessLevel) -> Result[AccessLevel, String] {
+  match json_get_field(params, "access") {
+    Some(v) => {
+      match v {
+        json::JsonValue::JStr(s) => {
+          if s == "off" {
+            return Ok(AccessLevel::Off)
+          } else if s == "read" {
+            return Ok(AccessLevel::Read)
+          } else if s == "full" {
+            return Ok(AccessLevel::Full)
+          } else {
+            return Err("access is one of off, read, full")
+          }
+        }
+        _ => return Err("access is one of off, read, full")
+      }
+    }
+    None => ()
+  }
+  match json_get_field(params, "allow_operations") {
+    Some(json::JsonValue::JBool(allow)) => Ok(from_allow_operations(allow, current))
+    _ => Err("access (off, read or full) or allow_operations (a boolean) is required")
+  }
+}
+
+/// Parse `tools.access` from a parsed `config.json` document; defaults to `Off` if absent or unknown.
+/// Mirrors `systems/station/src/device/access.ts:accessOf`.
+pub fn config_tools_access(doc : json::JsonValue) -> AccessLevel {
+  match json_get_field(doc, "tools") {
+    Some(tools) => {
+      match json_get_field(tools, "access") {
+        Some(json::JsonValue::JStr(s)) => {
+          if s == "off" {
+            AccessLevel::Off
+          } else if s == "read" {
+            AccessLevel::Read
+          } else if s == "full" {
+            AccessLevel::Full
+          } else {
+            AccessLevel::Off
+          }
+        }
+        _ => AccessLevel::Off
+      }
+    }
+    None => AccessLevel::Off
+  }
+}
+
+/// Whether `config.json` has `tools.computer == true` (computer's settled access value).
+pub fn config_tools_settled(doc : json::JsonValue) -> Bool {
+  match json_get_field(doc, "tools") {
+    Some(tools) => {
+      match json_get_field(tools, "computer") {
+        Some(json::JsonValue::JBool(true)) => true
+        _ => false
+      }
+    }
+    None => false
+  }
+}
+
+/// Read `tools.owner` from a parsed `config.json` document.
+pub fn config_tools_owner(doc : json::JsonValue) -> Option[String] {
+  match json_get_field(doc, "tools") {
+    Some(tools) => {
+      match json_get_field(tools, "owner") {
+        Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+        _ => None
+      }
+    }
+    None => None
+  }
+}
+
+fn read_config_doc(w : World, path : String) -> Result[json::JsonValue, String] {
+  match fs::read_to_string(w, path) {
+    Ok(raw) => {
+      match json::parse(raw) {
+        Ok(json::JsonValue::JObj(entries)) => Ok(json::JsonValue::JObj(entries))
+        Ok(_) => Err("station config.json must be a JSON object")
+        Err(e) => Err("parse station config.json: " + e)
+      }
+    }
+    Err(e) => {
+      if e.kind == ioerr::ErrorKind::NotFound {
+        Ok(json::JsonValue::JObj([]))
+      } else {
+        Err("read station config.json: " + e.to_string())
+      }
+    }
+  }
+}
+
+fn upsert_json_fields(
+  existing : Array[json::JsonField],
+  updates : Array[json::JsonField],
+) -> Array[json::JsonField] {
+  let out : Array[json::JsonField] = []
+  for f in existing {
+    let mut replaced = false
+    for u in updates {
+      if u.key == f.key {
+        replaced = true
+        break
+      }
+    }
+    if !replaced {
+      out.push(f)
+    }
+  }
+  for u in updates {
+    out.push(u)
+  }
+  out
+}
+
+fn update_station_config_tools(
+  w : World,
+  path : String,
+  tool_updates : Array[json::JsonField],
+) -> Result[Unit, String] {
+  if path == "" {
+    return Ok(())
+  }
+  let doc = read_config_doc(w, path)?
+  let top_fields = match doc {
+    json::JsonValue::JObj(entries) => entries
+    _ => []
+  }
+  let existing_tools = match json_get_field(doc, "tools") {
+    Some(json::JsonValue::JObj(entries)) => entries
+    _ => []
+  }
+  let merged_tools = upsert_json_fields(existing_tools, tool_updates)
+  let merged_top = upsert_json_fields(
+    top_fields,
+    [json::field("tools", json::JsonValue::JObj(merged_tools))],
+  )
+  let dir = dirname_for_platform(path, fs::is_windows())
+  if dir != "" && dir != "." {
+    match fs::create_dir_all(w, dir) {
+      Ok(()) => ()
+      Err(e) => return Err("create config dir: " + e.to_string())
+    }
+  }
+  let body = (host_runtime::stringify_ecma_json(json::JsonValue::JObj(merged_top)) + "\n").to_bytes()
+  match write_atomic_retry_win(w, path, body) {
+    Ok(()) => ()
+    Err(e) => return Err("write station config.json: " + e)
+  }
+  let _ = fs::set_permissions(w, path, 384)
+  Ok(())
+}
+
+/// Read the settled `tools.access` from `config.json` (`None` if missing or `tools.computer != true`).
+pub fn read_station_config_access(w : World, path : String) -> Option[AccessLevel] {
+  if path == "" {
+    return None
+  }
+  match read_config_doc(w, path) {
+    Ok(doc) => if config_tools_settled(doc) { Some(config_tools_access(doc)) } else { None }
+    Err(_) => None
+  }
+}
+
+/// Persist `tools.access` and `tools.computer = true` atomically in `config.json` (mode 0600).
+pub fn write_station_config_access(w : World, path : String, next : AccessLevel) -> Result[Unit, String] {
+  if path == "" {
+    return Ok(())
+  }
+  match read_config_doc(w, path) {
+    Ok(doc) => {
+      if config_tools_settled(doc) && config_tools_access(doc) == next {
+        return Ok(())
+      }
+    }
+    Err(_) => ()
+  }
+  update_station_config_tools(
+    w,
+    path,
+    [
+      json::field("access", json::JsonValue::JStr(access_to_string(next))),
+      json::field("computer", json::JsonValue::JBool(true)),
+    ],
+  )
+}
+
+/// Persist `tools.owner` atomically in `config.json` if non-empty and changed.
+pub fn write_station_config_owner(w : World, path : String, owner_user_id : String) -> Result[Unit, String] {
+  if path == "" || owner_user_id == "" {
+    return Ok(())
+  }
+  match read_config_doc(w, path) {
+    Ok(doc) => {
+      match config_tools_owner(doc) {
+        Some(existing) if existing == owner_user_id => return Ok(())
+        _ => ()
+      }
+    }
+    Err(_) => ()
+  }
+  update_station_config_tools(
+    w,
+    path,
+    [json::field("owner", json::JsonValue::JStr(owner_user_id))],
+  )
+}
+
+/// Legacy standalone `device-access.json` reader (`{"scope": "" | "local_file_read"}`).
+pub fn load_legacy_device_access(w : World, path : String) -> Option[String] {
+  let raw = match fs::read_to_string(w, path) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let parsed = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  match json_get_field(parsed, "scope") {
+    Some(json::JsonValue::JStr(s)) => {
+      let trimmed = s.trim()
+      if trimmed == "" || trimmed == SCOPE_LOCAL_FILE_READ {
+        Some(trimmed)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+/// Initialize live `RuntimeScopeState` for a connector instance following `connector.ts:294-308`.
+pub fn init_runtime_scope_state(w : World, cfg : ConnectorConfig) -> RuntimeScopeState {
+  let mut live_scope = cfg.conn_scope.trim()
+  let mut live_access = cfg.device_access
+  let state_root = if cfg.device_mode && cfg.device_state_root != "" {
+    cfg.device_state_root
+  } else {
+    cfg.root
+  }
+  if cfg.device_mode && cfg.config_path == "" && !cfg.has_explicit_access {
+    let legacy_path = join_for_platform(state_root, "device-access.json", fs::is_windows())
+    match load_legacy_device_access(w, legacy_path) {
+      Some(s) => {
+        live_scope = s
+        live_access = if s == SCOPE_LOCAL_FILE_READ { AccessLevel::Read } else { AccessLevel::Full }
+      }
+      None => ()
+    }
+  }
+  let data_dir = resolve_station_data_dir(cfg)
+  let data_hub = acquire_station_data_hub(data_dir)
+  if cfg.device_mode && cfg.station_config_path != "" {
+    data_hub.config_lock.with_lock(fn(_) {
+      match read_station_config_access(w, cfg.station_config_path) {
+        Some(settled_acc) => {
+          live_access = settled_acc
+          live_scope = scope_for_access(settled_acc)
+        }
+        None => {
+          // First device connector gives the computer its settled value.
+          let _ = write_station_config_access(w, cfg.station_config_path, live_access)
+          live_scope = scope_for_access(live_access)
+        }
+      }
+    })
+  } else if cfg.device_mode {
+    live_scope = scope_for_access(live_access)
+  }
+  let started_scoped = live_scope == SCOPE_LOCAL_FILE_READ && !cfg.device_mode
+  runtime_scope_state_new_with_config_lock(
+    ScopeSnapshot::{
+      device_mode: cfg.device_mode,
+      device_mesh: cfg.device_mesh,
+      device_access: live_access,
+      conn_scope: live_scope,
+      started_scoped: started_scoped,
+      dynamically_widened: false,
+      station_config_path: cfg.station_config_path,
+      owner_user_id: "",
+      version: 0L,
+    },
+    data_hub.config_lock,
+  )
+}
+
+pub struct DeviceAccessOutcome {
+  pub snapshot : ScopeSnapshot
+  pub result_json : json::JsonValue
+}
+
+/// Execute `device_access` RPC: validates device mode & requested level, persists to
+/// `config.json` (when configured), updates live `RuntimeScopeState`, and returns the
+/// updated snapshot + wire response `{access, allows_operations}`.
+/// Serialized atomically under `state.inner` so concurrent `device_access` RPCs across
+/// sibling connections never invert disk `config.json` vs in-memory `RuntimeScopeState`
+/// or collide on atomic file replacement.
+/// Mirrors `systems/station/src/connector/connector.ts:1076-1082`.
+pub fn execute_device_access(
+  w : World,
+  state : RuntimeScopeState,
+  params : json::JsonValue,
+) -> Result[DeviceAccessOutcome, String] {
+  state.inner.replace_with(fn(snap) {
+    if !snap.device_mode {
+      return (snap, Err("restart this station with --device to manage its access"))
+    }
+    let next = match requested_access(params, snap.device_access) {
+      Ok(v) => v
+      Err(e) => return (snap, Err(e))
+    }
+    if snap.station_config_path != "" {
+      match state.config_lock.with_lock(fn(_) { write_station_config_access(w, snap.station_config_path, next) }) {
+        Ok(()) => ()
+        Err(e) => return (snap, Err(e))
+      }
+    }
+    let next_scope = scope_for_access(next)
+    let widened = if next_scope == "" && snap.started_scoped { true } else { snap.dynamically_widened }
+    let updated = ScopeSnapshot::{
+      ..snap,
+      device_access: next,
+      conn_scope: next_scope,
+      dynamically_widened: widened,
+      version: snap.version + 1L,
+    }
+    let res = json::JsonValue::JObj([
+      json::field("access", json::JsonValue::JStr(access_to_string(next))),
+      json::field("allows_operations", json::JsonValue::JBool(next == AccessLevel::Full)),
+    ])
+    (updated, Ok(DeviceAccessOutcome::{ snapshot: updated, result_json: res }))
+  })
+}

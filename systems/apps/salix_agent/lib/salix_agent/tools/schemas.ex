@@ -399,8 +399,9 @@ defmodule SalixAgent.Tools.Schemas do
       "type" => "object",
       "properties" => %{
         "urls" => %{
-          "type" => "array",
+          "type" => ["array", "string"],
           "items" => %{"type" => "string"},
+          "examples" => [["https://example.com"]],
           "description" =>
             "Array of URLs to fetch contents from. Maximum 10 URLs per request. A comma-separated string is also accepted."
         },
@@ -409,7 +410,7 @@ defmodule SalixAgent.Tools.Schemas do
           "description" => "Single URL to fetch; alternative to urls."
         }
       },
-      "required" => ["urls"]
+      "anyOf" => [%{"required" => ["urls"]}, %{"required" => ["url"]}]
     },
     "script.sdk" => %{
       "type" => "object",
@@ -1309,8 +1310,21 @@ defmodule SalixAgent.Tools.Schemas do
         "own_work" => %{
           "type" => "boolean",
           "description" =>
-            "Optional. True for a follow-up of your own that nobody asked for, such as checking back " <>
-              "in 30 minutes. No confirmation is sent to the person in this activation."
+            "Optional. True for a one-shot follow-up or deferred checkback of your own that nobody asked for " <>
+              "(for example, re-checking an unanswered group question in 5-10 minutes). " <>
+              "Requires one-shot run_at and dedupe_key. No confirmation is sent and no person's identity is bound."
+        },
+        "dedupe_key" => %{
+          "type" => "string",
+          "description" =>
+            "Optional stable key for idempotent deduplication (at most 200 characters). " <>
+              "Required when own_work: true (for example, 'checkback:<channel>:<thread_ts>')."
+        },
+        "target_widget_id" => %{
+          "type" => "string",
+          "description" =>
+            "Optional HomeWidget ID in the same workspace that exclusively owns this schedule. " <>
+              "When set, the server stamps owned_by_widget_id so archiving the widget pauses and later reaps the schedule."
         },
         "interval_minutes" => %{
           "type" => "integer",

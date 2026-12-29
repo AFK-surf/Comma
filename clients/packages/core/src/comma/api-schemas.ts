@@ -21,7 +21,9 @@ const participantIssueDetailSchema = lazySchema(() =>
       reset_at: z.number().positive().optional(),
       credits: z.literal(true).optional(),
       trigger: z.enum(["background", "voice_call"]).optional(),
-      exhaustion_scope: z.enum(["team_member_cap", "team_pool_exhausted"]).optional(),
+      exhaustion_scope: z
+        .enum(["team_member_cap", "team_pool_exhausted", "org_spend_cap_exceeded"])
+        .optional(),
       workspace_id: z.string().min(1).optional(),
     })
     .optional()
@@ -478,6 +480,8 @@ export const commaConversationSchema = lazySchema(() =>
         .strip()
         .optional()
         .catch(undefined),
+      /** Set when this Task's primary deliverable is generating or editing an image. */
+      image_generation: z.boolean().optional().catch(undefined),
       /** Client platform of the requesting Comma session, when it was a Comma client. */
       client_platform: z.string().optional(),
       /** Who sent the Task Request this Task was accepted from (`origin` is `task_request`). */
@@ -561,6 +565,8 @@ export const commaConversationPreviewSchema = lazySchema(() =>
         .strip()
         .optional()
         .catch(undefined),
+      /** Set when this Task's primary deliverable is generating or editing an image. */
+      image_generation: z.boolean().optional().catch(undefined),
       /** Included only when the caller requests the Task's Worker identity. */
       bound_worker: commaBoundWorkerSchema.nullable().optional(),
       /** Comes with `bound_worker`: active worker sessions on a multi-session Task. */
@@ -678,6 +684,7 @@ export const commaConversationEventSchema = lazySchema(() =>
           source_message_ids: z.array(z.string().min(1)).min(1),
           text: z.string(),
           thread_root_message_id: z.string().min(1).optional(),
+          ui: z.unknown().optional(),
         })
         .nullish()
         .catch(undefined),
@@ -709,6 +716,7 @@ export const commaConversationEventSchema = lazySchema(() =>
       summary: z.string().optional(),
       summary_class: z.enum(["none", "generic", "public"]).optional(),
       text: z.string().optional(),
+      ui: z.unknown().optional(),
       group_id: z.string().optional(),
       title: z.string().optional(),
       status: z.string().optional(),

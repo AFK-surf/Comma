@@ -1,0 +1,21 @@
+// Layer 3: fit_image header fast-path skips full RGBA decode for in-bounds images while still resizing >4096 px.
+
+import "pixels"
+
+test "image perf L3: fit_image skips decode when header dimensions and byte size are within bounds" {
+  let px = FixedArray::make(320 * 240 * 4, 180.to_byte())
+  let raw = pixels::png(320, 240, px)
+  let (name, out) = fit_image("shot.png", raw)
+  debug_assert(name == "shot.png", "filename unchanged")
+  debug_assert(physical_equal(out, raw), "exact same Bytes returned without decode/re-encode")
+
+  // Oversized image (>4096 px) still decodes and resizes properly.
+  let wide = wide_png()
+  let (wname, wout) = fit_image("wide.png", wide)
+  debug_assert(wname == "wide.png" || wname == "wide.jpg", "resized filename valid")
+  debug_assert(!physical_equal(wout, wide), "oversized image was resized")
+  match pixels::image_size(wout) {
+    Some((w, _)) => debug_assert(w <= IMAGE_EDGE_MAX, "resized width <= 4096")
+    None => debug_assert(false, "resized output must be valid image")
+  }
+}

@@ -115,7 +115,7 @@ defmodule SalixAgent.Loops.Sdk do
   authorization of the Agent that created the Loop, unless the Loop was
   created with `read_only: true` (which permits only `agent.notify`,
   `loop.*`, `safety: read` tools excluding `env.*`, `device.*`, `ssh.*`,
-  and `live_activity.*`, `im_api.internal.read_conversation`, and
+  `live_activity.*`, and `home.widget.refresh`, `im_api.internal.read_conversation`, and
   `loop_read` reads, with no pinned dynamic tools); any other name returns
   `SF_DENIED`. Results are JSON object handles.
 
@@ -132,6 +132,8 @@ defmodule SalixAgent.Loops.Sdk do
   | any SSH tool (`ssh.*`) | that tool's arguments from `help ssh` | the same envelope. Parse `content` as JSON for the SSH result. |
   | `decide` | `{"state", "questions"}` as in `help decide` | the tool envelope; parse `content` as JSON and check `error` before reading `answers` |
   | `web.http_request` | `{"url", "method", "headers", "query", "body", "credential_env", "timeout_ms", "max_response_bytes"}` as in the tool schema | the same envelope; `content` is the JSON text `{"status", "ok", "headers", "body" or "body_text", "truncated", "duration_ms"}` |
+  | `home.widget.refresh` | `{"view": declarative UI view, "state": optional object, "title": optional string, "summary": optional string}` | `{"status": "refreshed" | "no_bound_widget", "updated": integer, "ui_ref": uuid}` (updates only active Home Widgets bound to this Loop's `loop_id` without waking the LLM) |
+  | `home.widget.read_state` | `{"widget_id": optional string}` | `{"status": "ok" | "no_bound_widget", "widget_id": string | null, "state_json": object, "records": list}` (strictly reads only active Home Widgets bound to this Loop's `loop_id` in its own workspace; cross-Loop and cross-tenant reads are rejected) |
 
   * `agent.notify` wakes this Session with a message that starts with the
     Loop's name. A wake is deduplicated by `dedup_key`: use one stable key

@@ -1,5 +1,11 @@
 defmodule BillingStripe.SubscriptionChanges do
-  @moduledoc "Same-cadence paid upgrades and one scheduled downgrade, owned by the existing Subscription."
+  @moduledoc """
+  Same-cadence paid upgrades and one scheduled downgrade, owned by the existing Subscription.
+
+  A higher price is an upgrade. A monthly upgrade charges the full new price and
+  restarts the billing cycle at once, without proration. Annual and flexible
+  billing mode subscriptions cannot upgrade.
+  """
   alias BillingCore.Metadata
 
   def change(attrs) do
@@ -28,7 +34,8 @@ defmodule BillingStripe.SubscriptionChanges do
       accepted? =
         is_map(operation) and operation["key"] == attrs.idempotency_key and
           operation["target_price_id"] == target.provider_price_id and
-          unchanged_quote(current, operation) == :ok
+          (plan.provider_price_id == target.provider_price_id or
+             unchanged_quote(current, operation) == :ok)
 
       unless accepted?, do: admit_change!(attrs, current, plan, target)
       same_period!(plan, target)
@@ -39,13 +46,15 @@ defmodule BillingStripe.SubscriptionChanges do
             get_in(operation, ["params", "proration_date"]) || SystemsClock.system_time(:second),
           else: SystemsClock.system_time(:second)
 
-      if target.grant_credits > plan.grant_credits do
+      if target.amount_minor > plan.amount_minor do
+        require_resettable!(current, plan)
+
         case api().preview_invoice(
                %{
                  subscription: attrs.subscription_id,
                  subscription_details: %{
-                   proration_date: at,
-                   proration_behavior: "always_invoice",
+                   billing_cycle_anchor: "now",
+                   proration_behavior: "none",
                    items: [%{id: item["id"], price: target.provider_price_id}]
                  }
                },
@@ -72,7 +81,10 @@ defmodule BillingStripe.SubscriptionChanges do
           current_price_id: plan.provider_price_id,
           period_end: period_end(current),
           effect:
-            if(target.grant_credits == plan.grant_credits, do: "keep_current", else: "downgrade")
+            if(target.provider_price_id == plan.provider_price_id,
+              do: "keep_current",
+              else: "downgrade"
+            )
         }
       end
     end)
@@ -127,13 +139,28 @@ defmodule BillingStripe.SubscriptionChanges do
     end)
   end
 
+  @doc """
+  Resumes an open operation and returns the current provider subscription.
+
+  A stale quote is not an error here. `resume/3` already cleared that operation,
+  and an error would roll back the caller's transaction and the clear with it.
+  """
   def reconcile(id, current) do
     case local_operation(id) do
       nil ->
         {:ok, current}
 
       operation ->
-        with {:ok, _} <- resume(id, operation, nil), do: retrieve(id)
+        case resume(id, operation, nil) do
+          {:ok, _} ->
+            retrieve(id)
+
+          {:error, :subscription_quote_changed} = error ->
+            if local_operation(id), do: error, else: retrieve(id)
+
+          {:error, _} = error ->
+            error
+        end
     end
   end
 
@@ -168,7 +195,8 @@ defmodule BillingStripe.SubscriptionChanges do
            do: repo().rollback(:subscription_quote_changed)
 
         cond do
-          target.grant_credits > plan.grant_credits ->
+          target.amount_minor > plan.amount_minor ->
+            require_resettable!(current, plan)
             require_paid_tier!(attrs.subscription_id, plan.grant_credits, attrs[:proration_date])
 
             period_start =
@@ -197,8 +225,8 @@ defmodule BillingStripe.SubscriptionChanges do
                 "metadata" => %{"comma_upgrade_key" => attrs.idempotency_key},
                 "items" => [%{"id" => item["id"], "price" => target.provider_price_id}],
                 "payment_behavior" => "pending_if_incomplete",
-                "proration_behavior" => "always_invoice",
-                "proration_date" => attrs.proration_date,
+                "proration_behavior" => "none",
+                "billing_cycle_anchor" => "now",
                 "expand" => ["latest_invoice"]
               }
             }
@@ -206,7 +234,7 @@ defmodule BillingStripe.SubscriptionChanges do
             save_operation(attrs.subscription_id, operation)
             %{operation: operation}
 
-          target.grant_credits == plan.grant_credits ->
+          target.provider_price_id == plan.provider_price_id ->
             release_downgrade(current, attrs.idempotency_key)
             %{id: attrs.subscription_id, provider: "stripe", effect: "kept_current"}
 
@@ -251,35 +279,34 @@ defmodule BillingStripe.SubscriptionChanges do
           [id]
         )
 
-        if (local_operation(id) || %{})["key"] != operation["key"],
-          do: repo().rollback(:subscription_quote_changed)
-
-        with {:ok, current} <- retrieve(id),
+        # A stale quote wrote nothing. A rollback would also abort a caller's transaction.
+        with true <- (local_operation(id) || %{})["key"] == operation["key"],
+             {:ok, current} <- retrieve(id),
              :ok <- unchanged_quote(current, operation),
              {:ok, target} <- target_plan(%{provider_price_id: operation["target_price_id"]}) do
           result = schedule_downgrade(current, target, operation["key"])
           save_operation(id, nil)
           result
         else
+          false -> :stale
+          {:error, :subscription_quote_changed} -> :stale
           {:error, reason} -> repo().rollback(reason)
         end
       end)
 
-    if result == {:error, :subscription_quote_changed},
-      do: persist_operation(id, nil, operation["key"])
-
-    result
+    if result == {:ok, :stale} do
+      persist_operation(id, nil, operation["key"])
+      {:error, :subscription_quote_changed}
+    else
+      result
+    end
   end
 
   defp resume(id, operation, return_url) do
     if operation["invoice_id"] do
       finish(id, operation, return_url)
     else
-      with {:ok, current} <- retrieve(id),
-           :ok <- release_operation_schedule(current, operation),
-           {:ok, current} <- retrieve(id),
-           :ok <- unchanged_quote(current, operation),
-           {:ok, invoice_id} <- execute_upgrade(id, current, operation) do
+      with {:ok, invoice_id} <- upgrade_invoice(id, operation) do
         operation = Map.put(operation, "invoice_id", invoice_id)
         persist_operation(id, operation, operation["key"])
         finish(id, operation, return_url)
@@ -294,32 +321,54 @@ defmodule BillingStripe.SubscriptionChanges do
     end
   end
 
-  defp execute_upgrade(id, current, operation) do
-    latest_id = object_id(current["latest_invoice"])
-    latest = if latest_id, do: api().retrieve_invoice(latest_id, %{}, opts()), else: {:ok, %{}}
+  # A repeated cycle reset charges the full price again. Look for this operation's
+  # invoice first, and update only a subscription that still has the quoted price
+  # and period. Releasing the schedule takes time, so check again after it.
+  defp upgrade_invoice(id, operation) do
+    with {:ok, current} <- retrieve(id),
+         {:ok, nil} <- find_upgrade_invoice(current, operation),
+         :ok <- upgrade_not_applied(current, operation),
+         :ok <- release_operation_schedule(current, operation),
+         {:ok, current} <- retrieve(id),
+         {:ok, nil} <- find_upgrade_invoice(current, operation),
+         :ok <- upgrade_not_applied(current, operation) do
+      execute_upgrade(id, operation)
+    end
+  end
 
-    case latest do
-      {:ok, invoice} ->
-        if BillingStripe.Events.billing_metadata(invoice)["comma_upgrade_key"] == operation["key"] and
-             invoice["billing_reason"] == "subscription_update" do
-          {:ok, invoice["id"]}
-        else
-          if SystemsClock.system_time(:second) - operation["created_at"] >= 23 * 3600 do
-            {:error, :stripe_upgrade_result_unknown}
-          else
-            with {:ok, updated} <-
-                   api().update_subscription(
-                     id,
-                     operation["params"],
-                     write_opts(operation["key"] <> ":upgrade")
-                   ) do
-              {:ok, object_id(updated["latest_invoice"])}
-            end
-          end
+  defp find_upgrade_invoice(current, operation) do
+    case object_id(current["latest_invoice"]) do
+      nil ->
+        {:ok, nil}
+
+      latest_id ->
+        with {:ok, invoice} <- api().retrieve_invoice(latest_id, %{}, opts()) do
+          if BillingStripe.Events.billing_metadata(invoice)["comma_upgrade_key"] ==
+               operation["key"] and invoice["billing_reason"] == "subscription_update",
+             do: {:ok, invoice["id"]},
+             else: {:ok, nil}
         end
+    end
+  end
 
-      {:error, reason} ->
-        {:error, reason}
+  defp upgrade_not_applied(current, operation) do
+    if current_price_id(current) == operation["current_price_id"],
+      do: unchanged_quote(current, operation),
+      else: {:error, :subscription_quote_changed}
+  end
+
+  defp execute_upgrade(id, operation) do
+    if SystemsClock.system_time(:second) - operation["created_at"] >= 23 * 3600 do
+      {:error, :stripe_upgrade_result_unknown}
+    else
+      with {:ok, updated} <-
+             api().update_subscription(
+               id,
+               operation["params"],
+               write_opts(operation["key"] <> ":upgrade")
+             ) do
+        {:ok, object_id(updated["latest_invoice"])}
+      end
     end
   end
 
@@ -538,8 +587,19 @@ defmodule BillingStripe.SubscriptionChanges do
         do: repo().rollback(:subscription_billing_period_change_unavailable)
       )
 
+  # An annual reset would discard up to 11 prepaid months. Stripe does not invoice
+  # a cycle reset automatically in flexible billing mode.
+  defp require_resettable!(current, plan) do
+    if plan.billing_period != "month",
+      do: repo().rollback(:subscription_upgrade_unavailable)
+
+    if get_in(current, ["billing_mode", "type"]) == "flexible",
+      do: repo().rollback(:subscription_upgrade_billing_mode_unsupported)
+  end
+
   defp admit_change!(attrs, subscription, current, target) do
-    keys = Map.get(attrs, :purchasable_keys, [])
+    purchasable_keys = Map.get(attrs, :purchasable_keys, [])
+    changeable_keys = Map.get(attrs, :changeable_keys, purchasable_keys)
     same_price? = current.provider_price_id == target.provider_price_id
 
     cancels_downgrade? =
@@ -553,7 +613,8 @@ defmodule BillingStripe.SubscriptionChanges do
         )
 
     if not cancels_downgrade? and
-         (current.provider_lookup_key not in keys or target.provider_lookup_key not in keys or
+         (current.provider_lookup_key not in changeable_keys or
+            target.provider_lookup_key not in purchasable_keys or
             target.provider_metadata["comma_purchasable"] != true),
        do: repo().rollback(:plan_not_purchasable)
   end

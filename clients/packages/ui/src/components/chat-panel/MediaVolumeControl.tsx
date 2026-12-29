@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { spacing } from "../../tokens";
 import { VolumeFullIcon, VolumeHalfIcon, VolumeOffIcon } from "../icons";
 import { cx } from "../utils";
 import { MediaControlTooltip, mediaControlShortcuts } from "./MediaControlTooltip";
@@ -62,8 +63,9 @@ export interface MediaVolumeControlProps {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   /**
-   * Where the slider opens: above the button, or below it. The tooltip shows
-   * on the same side; a press closes it before the slider opens.
+   * Where the slider opens: above the button, or below it, while it fits
+   * there; else on the other side. The tooltip shows on this side; a press
+   * closes it before the slider opens.
    */
   placement?: "bottom" | "top";
   tone?: "dark" | "light";
@@ -83,6 +85,29 @@ export interface MediaVolumeControlProps {
   buttonClassName?: string;
   popoverClassName?: string;
 }
+
+type Placement = NonNullable<MediaVolumeControlProps["placement"]>;
+
+/** The side where nothing cuts the popover off: `preferred`, unless only the other is. */
+const placementWithRoom = (
+  button: HTMLElement,
+  popover: HTMLElement,
+  preferred: Placement
+): Placement => {
+  let above = 0;
+  let below = button.ownerDocument.documentElement.clientHeight;
+  for (let around = button.parentElement; around; around = around.parentElement) {
+    if (getComputedStyle(around).overflowY === "visible") continue;
+    const clip = around.getBoundingClientRect();
+    above = Math.max(above, clip.top);
+    below = Math.min(below, clip.bottom);
+  }
+  const { bottom, top } = button.getBoundingClientRect();
+  const room = { bottom: below - bottom, top: top - above };
+  const other = preferred === "top" ? "bottom" : "top";
+  const needed = popover.offsetHeight + spacing.md;
+  return room[preferred] < needed && room[other] >= needed ? other : preferred;
+};
 
 const applyAtOnce = (_withoutMotion: boolean, action: () => void) => action();
 
@@ -151,10 +176,12 @@ export const MediaVolumeControl = ({
   const [ownOpen, setOwnOpen] = useState(false);
   const open = openProp ?? ownOpen;
   const [instantMotion, setInstantMotion] = useState(false);
+  const [side, setSide] = useState(placement);
   const pressFeedback = usePointerPressFeedback<HTMLButtonElement>();
   const inputWasKeyboardRef = useRef(false);
   const anchorRef = useRef<HTMLSpanElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDialogElement | null>(null);
   const popoverId = useId();
   const volumePercent = Math.round(volume * 100);
   const volumeStyle = {
@@ -223,6 +250,9 @@ export const MediaVolumeControl = ({
             const withoutMotion = event.detail === 0;
             setInstantMotion(withoutMotion);
             if (!open) {
+              setSide(
+                placementWithRoom(event.currentTarget, popoverRef.current!, placement)
+              );
               setOpen(true);
               return;
             }
@@ -243,10 +273,11 @@ export const MediaVolumeControl = ({
           popoverClassName
         )}
         data-open={open ? "true" : "false"}
-        data-placement={placement === "bottom" ? placement : undefined}
+        data-placement={side === "bottom" ? side : undefined}
         data-tone={tone}
         id={popoverId}
         open
+        ref={popoverRef}
       >
         <div className="chat-panel-media-volume-dialog">
           <input

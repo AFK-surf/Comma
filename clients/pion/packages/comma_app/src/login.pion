@@ -1029,12 +1029,10 @@ fn local_compute_login_modal(layer : comma_ui::Layer, m : comma_app_state::AppMo
   let _ = layer.node().box(fn(host : view::View) -> Unit {
     let _ = host.over(view::Live::Is(true)).points(view::Live::Is(false))
     host.show(open, leave=comma_tokens::ms_dialog_exit, fn(o : view::View) -> Unit {
-      let e = comma_ui::opening(o, open, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit)
-      let _ = o.over(view::Live::Is(true)).modal(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      let e = comma_ui::modal_opening(o, open)
+      let _ = o.over(view::Live::Is(true)).modal(view::Live::By(open)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
       let menus = comma_ui::Layer::new()
-      let _ = o.box(fn(sc : view::View) -> Unit {
-        let _ = sc.over(view::Live::Is(true)).as_ground().on_press(close).alpha(view::Live::By(fn() { e.shown(sc) })).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
-      })
+      comma_ui::modal_scrim_node(o, e, open, true, close, label=fn() { msg("common_close") })
       let card_at = o.box(fn(_c : view::View) -> Unit { () })
       comma_ui::layer_node(o, menus)
       comma_ui::provide_modal_layer(o, menus.node())
@@ -1043,17 +1041,13 @@ fn local_compute_login_modal(layer : comma_ui::Layer, m : comma_app_state::AppMo
       let card_h = fn() { fit(750.0, ui::window_size_now().1 - 2.0 * comma_tokens::space_xl) }
       let tabs = fn() { card_w() <= settings_tabs_max_width }
       let _ = card_at
-      .scale(view::Live::By(fn() { dialog_from + (1.0 - dialog_from) * e.shown(card_at) }))
-      .group_alpha(view::Live::By(fn() { settings_card_alpha(e.shown(card_at)) }))
-      .presses(view::Live::By(open))
-      .on_press(fn() { () })
       .row(view::Live::By(fn() { !tabs() }))
       .width(view::Live::By(fn() { Some(card_w()) }))
       .height(view::Live::By(fn() { Some(card_h()) }))
       .shrink(view::Live::Is(0.0))
       .clips(view::Live::Is(false))
       .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("compute_local_manage")))))
-      comma_ui::face(card_at, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+      comma_ui::modal_surface_look(card_at, e, open, comma_tokens::radius_2xl, fn() { comma_ui::colors().bg_popup_primary }, fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=dialog_from)
       let _ = card_at.on_key(fn(k : view::Key) -> Bool {
         if !signals::untracked(open) {
           false

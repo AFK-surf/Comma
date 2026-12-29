@@ -219,9 +219,9 @@ pub fn AppModel::computer_use_history(self : AppModel) -> Option[(String, String
   if !self.computer_use_on() || self.user_id.get() == "" {
     return None
   }
-  let thread = match self.route.get() {
-    Route::Chat(id) | Route::Tasks(_, _, Some(id)) | Route::InboxOpen(id) => id
-    _ => return None
+  let thread = match self.route.get().open_task_id() {
+    Some(id) => id
+    None => return None
   }
   match self.more.participant_status.get() {
     Some(p) if p.thread == thread && p.state == "active" && p.participant_id != "" => Some((thread, p.participant_id))

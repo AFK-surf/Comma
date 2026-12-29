@@ -56,6 +56,7 @@ defmodule SalixIM.ConversationParticipantActor do
             realtime_refresh: nil,
             realtime_subscribers: %{},
             session_ref: nil,
+            image_generation_marked?: false,
             deleted?: false
 
   def initial_record(participant),
@@ -2537,7 +2538,12 @@ defmodule SalixIM.ConversationParticipantActor do
         changed? =
           state.realtime_status_ref != ref or next_status != state.realtime_status
 
-        {cache_realtime_status(state, ref, next_status), changed?}
+        state =
+          state
+          |> cache_realtime_status(ref, next_status)
+          |> maybe_mark_image_generation(next_status)
+
+        {state, changed?}
 
       {:error, _reason} ->
         # SessionActivity notifications are invalidation hints. A transient
@@ -2587,6 +2593,36 @@ defmodule SalixIM.ConversationParticipantActor do
 
   defp cache_realtime_status(state, ref, status),
     do: %{state | realtime_status: status, realtime_status_ref: ref}
+
+  defp maybe_mark_image_generation(%{image_generation_marked?: true} = state, _status), do: state
+
+  defp maybe_mark_image_generation(state, status) when is_map(status) do
+    role_label = is_map(state.participant) && state.participant["role_label"]
+    # Only trust the conversation-scoped execution_activity (never unscoped activity)
+    # and never backfill from a delegator (Router) participant.
+    tool_name = get_in(status, ["execution_activity", "tool_name"])
+
+    if role_label != "delegator" and tool_name == "image.generate" and
+         is_binary(state.group_id) and is_binary(state.conversation_id) do
+      group_id = state.group_id
+      conversation_id = state.conversation_id
+
+      _ =
+        SystemsRuntime.Task.start(fn ->
+          try do
+            SalixIM.ConversationServer.mark_task_image_generation(group_id, conversation_id)
+          catch
+            _, _ -> :ok
+          end
+        end)
+
+      %{state | image_generation_marked?: true}
+    else
+      state
+    end
+  end
+
+  defp maybe_mark_image_generation(state, _status), do: state
 
   defp unsubscribe_session({agent_id, session_id}) do
     _ = SessionActivity.unsubscribe(agent_id, session_id)
@@ -3151,6 +3187,7 @@ defmodule SalixIM.ConversationParticipantActor do
          # The chat scope a group triage investigation's Worker is held to
          # (`SalixAgent.GroupTriagePolicy`), as `ConversationMessage.delivery_record/4` carries it.
          "conversation_group_triage" => get_in(conversation, ["metadata", "group_triage"]),
+         "conversation_privacy_cft" => get_in(conversation, ["metadata", "privacy_cft"]),
          "conversation_proactive_reflection" =>
            get_in(conversation, ["metadata", "proactive_reflection"]),
          "conversation_voice_device_access_denied" =>

@@ -107,9 +107,12 @@ test "P-711 queued send: a whiteboard's picture goes with a message whose file i
   let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, r.b.model) }, w=1280.0, h=800.0)
   t.run_for(400.0)
   alone.v = true
+  // Staging two attachment chips into the Home Spaces composer shifts both the composer and thread column in one frame.
+  ui::sizes_steady_known([("", 2)])
   attach_do(r, comma_app_state::MoreCmd::Attach("home", [("paste-1", "notes.txt", "NOTES".to_bytes())], true))
   r.b.model.stage_board_selection(qs_board_pick("home"))
   t.run_for(300.0)
+  ui::sizes_steady_known([("", 0)])
   let before = message_posts(r).length()
   qs_send(t)
   debug_assert(message_posts(r).length() == before, "held for the file on its way")

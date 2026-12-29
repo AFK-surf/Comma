@@ -44,14 +44,14 @@ fn rh_has_button_bg(t : ui::Tester, h : (Double, Double, Double, Double)) -> Boo
 test "home rail handle: collapsed left handle spans full height, center pill at 50%, grow 24->48 on hover, zero gray background, idle fades out" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = rh_page(m)
-  let c = comma_tokens::light
+  let c = comma_ui::colors()
 
   // Collapse left rail (Greeting)
   seam_press(t, msg("home_greet_panel"))
   t.run_shown(550.0)
 
   let lh = seam_rect(t, msg("home_greet_panel"), folded=true)
-  debug_assert((lh.2 - comma_tokens::shell_sidebar_inset_end).abs() <= 0.5, "left collapsed handle is the seam's inset wide: got \{lh.2}")
+  debug_assert((lh.2 - split_handle_hit_width).abs() <= 0.5, "left collapsed handle is the seam's hit width wide: got \{lh.2}")
   debug_assert(lh.3 >= 500.0, "left collapsed handle spans full panel height: got h=\{lh.3}")
 
   match rh_find_pill(t, lh) {
@@ -170,7 +170,7 @@ test "home rail handle: expanded left handle shows 3s region hint on rail hover,
 test "home rail handle: window-edge pointer move wakes collapsed handle, drag past the fold width collapses (Home: the usual width), and Command Palette clears region-hint" {
   let m = comma_app_state::AppModel::new(tasks=[])
   let t = rh_page(m)
-  let c = comma_tokens::light
+  let c = comma_ui::colors()
 
 
   // 1) Window-edge pointer move (5,5) -> (6,6) wakes collapsed Greet handle after 1.4s idle

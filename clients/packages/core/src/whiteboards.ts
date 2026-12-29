@@ -184,6 +184,8 @@ const imageOpLayerSchema = z
     mime_type: z.string(),
     name: z.string().optional(),
     size: z.number().optional(),
+    natural_w: z.number().int().positive().optional(),
+    natural_h: z.number().int().positive().optional(),
   })
   .strip();
 
@@ -193,6 +195,8 @@ const imageOpResponseSchema = z
     mime_type: z.string().optional(),
     name: z.string().optional(),
     size: z.number().optional(),
+    natural_w: z.number().int().positive().optional(),
+    natural_h: z.number().int().positive().optional(),
     action: z.enum(["remove_bg", "upscale", "quick_edit", "split_layers"]).optional(),
     source_node_id: z.string().optional(),
     task_conversation_id: z.string().optional(),
@@ -708,6 +712,8 @@ export function registerWhiteboards(ctx: Ctx): void {
               mime_type: data.mime_type || "image/png",
               name: data.name || "",
               ...(data.size !== undefined ? { size: data.size } : {}),
+              ...(data.natural_w !== undefined ? { natural_w: data.natural_w } : {}),
+              ...(data.natural_h !== undefined ? { natural_h: data.natural_h } : {}),
               ...(data.action !== undefined ? { action: data.action } : {}),
               ...(data.source_node_id !== undefined
                 ? { source_node_id: data.source_node_id }
@@ -723,6 +729,12 @@ export function registerWhiteboards(ctx: Ctx): void {
                       ...(layer.label !== undefined ? { label: layer.label } : {}),
                       ...(layer.name !== undefined ? { name: layer.name } : {}),
                       ...(layer.size !== undefined ? { size: layer.size } : {}),
+                      ...(layer.natural_w !== undefined
+                        ? { natural_w: layer.natural_w }
+                        : {}),
+                      ...(layer.natural_h !== undefined
+                        ? { natural_h: layer.natural_h }
+                        : {}),
                     })),
                   }
                 : {}),

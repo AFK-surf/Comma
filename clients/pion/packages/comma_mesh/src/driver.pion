@@ -359,6 +359,7 @@ struct Host {
   mut endpoints : Array[Ep]
   mut next : Int64
   waits : Map[Int64, Wait]
+  stats : MeshWindowStats
 }
 
 fn drive_mesh(s : Scope, way : Channel[Port]) -> Unit {
@@ -371,7 +372,7 @@ fn drive_mesh(s : Scope, way : Channel[Port]) -> Unit {
   }
   let port = Port::{ inbox: Mutex::new(Inbox::{ asks: [], rung: false, over: false }), waker: waiter.poller.waker() }
   let _ = way.send(port)
-  let host = Host::{ port, waiter, items: Map::new(), endpoints: [], next: 1L, waits: Map::new() }
+  let host = Host::{ port, waiter, items: Map::new(), endpoints: [], next: 1L, waits: Map::new(), stats: MeshWindowStats::new() }
   host.run()
   port.inbox.with_lock(fn(b : Inbox) -> Unit {
     b.over = true
@@ -419,7 +420,37 @@ fn Host::keep(self : Host, item : (Int64) -> Item) -> Int64 {
   let id = self.next
   self.next = id + 1L
   self.items.set(id, item(id))
+  let count = self.items.length()
+  if count > self.stats.mesh_items_max {
+    self.stats.mesh_items_max = count
+  }
   id
+}
+
+fn Host::collect_ep_drops(self : Host, e : Ep) -> Unit {
+  self.stats.pkt_drops_udp_stuck = self.stats.pkt_drops_udp_stuck + e.udp.take_pkt_drops()
+  for r in e.relays {
+    self.stats.pkt_drops_home_relay = self.stats.pkt_drops_home_relay + r.take_pkt_drops()
+  }
+  match e.carriers {
+    Some(c) => self.stats.pkt_drops_salix_unsent = self.stats.pkt_drops_salix_unsent + c.take_pkt_drops()
+    None => ()
+  }
+}
+
+fn Host::take_driver_stats(self : Host) -> MeshWindowStats {
+  for e in self.endpoints {
+    self.collect_ep_drops(e)
+  }
+  self.stats.poller_table_full = self.stats.poller_table_full + self.waiter.take_poller_table_full()
+  let cur = self.items.length()
+  if cur > self.stats.mesh_items_max {
+    self.stats.mesh_items_max = cur
+  }
+  the_gate.clear_stats_dirty()
+  let snap = self.stats.take_snapshot(0L)
+  self.stats.mesh_items_max = cur
+  snap
 }
 
 fn Host::ep_of(self : Host, handle : Int64) -> Option[Ep] {
@@ -463,6 +494,7 @@ fn Host::sweep(self : Host, e : Ep, now : Int64) -> Unit {
 
 /// Lets an endpoint go with all that was its.
 fn Host::forget(self : Host, e : Ep) -> Unit {
+  self.collect_ep_drops(e)
   e.free()
   for handle in self.items.keys() {
     let its = match self.items.get(handle) {
@@ -512,7 +544,11 @@ fn Host::hear(self : Host, asks : Array[Ask], now : Int64) -> Bool {
       Ask::Run(id, op, args, cell) => self.start(id, op, args, cell, now)
       Ask::Cancel(id) => self.cancel(id, now)
       Ask::NetworkMoves => { for e in self.endpoints { for r in e.relays { r.nudge(now) } } }
-      Ask::NetworkChanged => { for e in self.endpoints { e.network_changed(now) } }
+      Ask::NetworkChanged => {
+        self.stats.net_changes = self.stats.net_changes + 1
+        the_gate.mark_stats_dirty()
+        for e in self.endpoints { e.network_changed(now) }
+      }
       Ask::Stop => {
         self.stop(now)
         return false
@@ -543,7 +579,16 @@ fn Host::turn(self : Host, e : Ep, now : Int64) -> Int64 {
     let came : Array[iroh_relay::ClientEvent] = []
     r.step(now, came)
     for ev in came { e.ep.handle_relay(now, r.url, ev) }
-    if r.unused(now) { r.hang_up() } else { kept.push(r) }
+    if r.unused(now) {
+      let drops = r.take_pkt_drops()
+      if drops > 0 {
+        self.stats.pkt_drops_home_relay = self.stats.pkt_drops_home_relay + drops
+        the_gate.mark_stats_dirty()
+      }
+      r.hang_up()
+    } else {
+      kept.push(r)
+    }
   }
   e.relays = kept
   self.turn_salix(e, now)
@@ -685,10 +730,27 @@ fn Host::start(self : Host, id : Int64, op : String, text : String, cell : Optio
     Some(c) => c.replace([]).pop().unwrap_or(Bytes::new(0))
     None => Bytes::new(0)
   }
+  if op == "mesh.stats" {
+    self.say(id, driver_stats_fields(self.take_driver_stats()))
+    return
+  }
+  if op == "mesh.statsReset" {
+    let _ = self.take_driver_stats()
+    self.done(id)
+    return
+  }
   if op == "mesh.bind" {
     match self.bind(args, bytes, now) {
-      Ok((handle, name)) => self.say(id, [("id", json::Json::Int(handle)), ("endpoint", json::Json::Str(name))])
-      Err(why) => self.fail(id, why)
+      Ok((handle, name)) => {
+        self.stats.bind_ok = self.stats.bind_ok + 1
+        the_gate.mark_stats_dirty()
+        self.say(id, [("id", json::Json::Int(handle)), ("endpoint", json::Json::Str(name))])
+      }
+      Err(why) => {
+        // `bind_err` is accounted in `run_mesh` on `MeshJob::Open` failure so both
+        // `!loaded` and repeated `mesh.bind` failures are captured without double-counting.
+        self.fail(id, why)
+      }
     }
     return
   }
@@ -711,6 +773,8 @@ fn Host::start(self : Host, id : Int64, op : String, text : String, cell : Optio
         "mesh.connect" => self.connect(e, id, args, bytes.to_string(), now)
         "mesh.carry" => self.carry(e, id, args, now)
         _ => {
+          self.stats.net_changes = self.stats.net_changes + 1
+          the_gate.mark_stats_dirty()
           e.network_changed(now)
           self.done(id)
         }
@@ -1405,6 +1469,8 @@ fn Host::open_streams(self : Host, e : Ep, c : Conn) -> Unit {
   while c.opens.length() > 0 {
     match e.ep.open_stream(c.h, true) {
       Ok(sid) => {
+        self.stats.stream_open_ok = self.stats.stream_open_ok + 1
+        the_gate.mark_stats_dirty()
         let s = new_stream(c.handle, sid)
         s.handle = self.keep(fn(_ : Int64) -> Item { Item::S(s) })
         c.streams.set(sid, s)
@@ -1412,7 +1478,11 @@ fn Host::open_streams(self : Host, e : Ep, c : Conn) -> Unit {
         if o.data.length() > 0 || o.fin { s.sends.push(Sending::{ op: 0L, data: o.data, off: 0, fin: o.fin }) }
         self.named(o.op, s.handle)
       }
-      Err(iroh_endpoint::EndpointError::Quic("stream limit")) => return
+      Err(iroh_endpoint::EndpointError::Quic("stream limit")) => {
+        self.stats.stream_limit_hits = self.stats.stream_limit_hits + 1
+        the_gate.mark_stats_dirty()
+        return
+      }
       Err(why) => self.fail(c.opens.remove(0).op, why.to_string())
     }
   }

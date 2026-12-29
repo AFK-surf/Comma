@@ -422,17 +422,28 @@ defmodule SalixIM.Provider.Slack do
     trimmed_user = str(user_id)
     verify_internal? = Keyword.get(opts, :verify_internal_user?, false)
     ambiguous_write? = Keyword.get(opts, :ambiguous_write?, false)
+    before_write_fn = Keyword.get(opts, :before_write_fn)
+    metadata = Keyword.get(opts, :metadata)
 
     with :ok <- verify_direct_surface_user(connect, trimmed_user, verify_internal?),
          {:ok, token} <- slack_token(tenant, connect),
          {:ok, conversation} <-
-           slack_request(token, "conversations.open", %{"users" => trimmed_user}),
-         {:ok, channel_id} <- dm_channel_id(conversation) do
+           slack_request(token, "conversations.open", %{"users" => trimmed_user},
+             error_reason: &slack_non_write_error_reason/1
+           ),
+         {:ok, channel_id} <- dm_channel_id(conversation),
+         :ok <- run_before_write_hook(before_write_fn, channel_id) do
+      params =
+        %{"channel" => channel_id, "text" => text, "blocks" => blocks, "render_mode" => "blocks"}
+        |> then(fn map ->
+          if is_map(metadata), do: Map.put(map, "metadata", metadata), else: map
+        end)
+
       write_slack_message(
         tenant,
         connect,
         :post,
-        %{"channel" => channel_id, "text" => text, "blocks" => blocks, "render_mode" => "blocks"},
+        params,
         block_policy: :trusted_product,
         ambiguous_write?: ambiguous_write?
       )
@@ -447,6 +458,22 @@ defmodule SalixIM.Provider.Slack do
       _other -> {:error, :lead_not_internal}
     end
   end
+
+  defp run_before_write_hook(nil, _channel_id), do: :ok
+
+  defp run_before_write_hook(fun, channel_id) when is_function(fun, 1) do
+    case fun.(channel_id) do
+      :ok -> :ok
+      {:error, _reason} = error -> error
+      other -> {:error, other}
+    end
+  end
+
+  defp slack_non_write_error_reason(%API.Error{retry_after: seconds} = error)
+       when is_integer(seconds) and seconds > 0,
+       do: {:retry_after, seconds * 1_000, API.provider_error_message(error)}
+
+  defp slack_non_write_error_reason(error), do: API.provider_error_message(error)
 
   @doc """
   Post a runtime-owned product message into one channel. Like
@@ -1186,8 +1213,12 @@ defmodule SalixIM.Provider.Slack do
              str(params["channel"]),
              str(params["thread_ts"])
            ) do
-        :left -> {:error, "thread_left: do not send again; wait for a new human mention"}
-        _ -> :ok
+        :left ->
+          {:error,
+           "thread_left: you left this thread; do not reply in this thread until a new human mention (this only blocks replies to this thread_ts)"}
+
+        _ ->
+          :ok
       end
     end
   end
@@ -1514,7 +1545,11 @@ defmodule SalixIM.Provider.Slack do
          "event_type" => event_type,
          "event_payload" => %{"operation_ref" => operation_ref}
        })
-       when event_type in ["salix_conversation_delivery", "salix_triage_reply_delivery"],
+       when event_type in [
+              "comma_delivery",
+              "salix_conversation_delivery",
+              "salix_triage_reply_delivery"
+            ],
        do: str(operation_ref) != ""
 
   defp durable_delivery_metadata?(_metadata), do: false

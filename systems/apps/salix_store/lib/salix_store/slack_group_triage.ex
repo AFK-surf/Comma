@@ -68,24 +68,6 @@ defmodule SalixStore.SlackGroupTriage do
   def get_batch_for_reveal(tenant_id, router_agent_id, batch_id),
     do: Store.get_batch_for_reveal(tenant_id, router_agent_id, batch_id, @family)
 
-  def count_recent_operator_bot_wakes(
-        tenant_id,
-        provider,
-        connect_id,
-        chat_id,
-        since_naive,
-        opts \\ []
-      ),
-      do:
-        Store.count_recent_operator_bot_wakes(
-          tenant_id,
-          provider,
-          connect_id,
-          chat_id,
-          since_naive,
-          slack(opts)
-        )
-
   defdelegate message_order(provider, message), to: Store
   defdelegate redact(text), to: Store
   defdelegate stored_text(text), to: Store

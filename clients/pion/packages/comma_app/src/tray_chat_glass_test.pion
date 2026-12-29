@@ -842,7 +842,7 @@ test "tray chat glass G-c: where the host gives no backdrop every one of them ke
   })
 }
 
-test "tray chat glass G-d: in the call's black capsule the bare logo mark turns white and returns to text_primary when the call ends" {
+test "tray chat glass G-d: in the call's black capsule the avatar container turns solid and the logo mark stays text_primary" {
   tray_glass_open(true, tray_glass_msgs(), fn(t, wid, m) {
     let c = comma_ui::colors()
     let mark_ink_now = fn() -> Int64 {
@@ -850,8 +850,24 @@ test "tray chat glass G-d: in the call's black capsule the bare logo mark turns 
       ui::as_window(wid, fn() {
         match ui::view_tree() {
           Some(tr) => tr.each_drawn_scaled(fn(cell, _x, _y, a, _s) {
-            if a > 0.5 && cell.tint != 0L && tray_chat_approx(cell.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) {
+            if a > 0.5 && cell.tint != 0L && tray_chat_approx(cell.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(cell.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) {
               got = cell.tint
+            }
+          })
+          None => ()
+        }
+      })
+      got
+    }
+    let avatar_ground_now = fn() -> Int64 {
+      let mut got = 0L
+      let mut best_x = 1.0e9
+      ui::as_window(wid, fn() {
+        match ui::view_tree() {
+          Some(tr) => tr.each_drawn_scaled(fn(cell, x, _y, a, _s) {
+            if a > 0.5 && cell.tint == 0L && (cell.ground & 0xFFL) > 0L && tray_chat_approx(cell.w, TRAY_CHAT_AVATAR_SIZE, 0.5) && tray_chat_approx(cell.h, TRAY_CHAT_AVATAR_SIZE, 0.5) && x < best_x {
+              best_x = x
+              got = cell.ground
             }
           })
           None => ()
@@ -864,7 +880,8 @@ test "tray chat glass G-d: in the call's black capsule the bare logo mark turns 
       comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallCalling, "ws-personal", "sess-1", "", "", false, 0L, [], []),
     )))
     t.run_for(1500.0)
-    debug_assert(mark_ink_now() == c.text_white, "G-d: white in the capsule, got \{mark_ink_now()}")
+    debug_assert(avatar_ground_now() == c.bg_popup_primary, "G-d: solid avatar container in the capsule, got \{avatar_ground_now()}")
+    debug_assert(mark_ink_now() == c.text_primary, "G-d: text_primary in the capsule, got \{mark_ink_now()}")
     let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
       comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
     )))

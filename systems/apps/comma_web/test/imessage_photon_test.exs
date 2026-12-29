@@ -167,7 +167,9 @@ defmodule CommaWeb.IMessagePhotonTest do
       "att-in" => {"image/png", "../in.png", 16, "test image bytes"},
       "att-gif" => {"image/gif", "party.gif", 16, "GIF89a0123456789"},
       "att-video" => {"video/quicktime", "IMG_0001.MOV", 16, "test video bytes"},
+      "att-slow-video" => {"video/quicktime", "slow.mov", 16, "slow video bytes"},
       "att-voice" => {"audio/x-caf", nil, 16, "test voice bytes"},
+      "att-pdf" => {"application/pdf", "spec.pdf", 32, "%PDF-1.4"},
       "att-big" => {"video/mp4", "long.mp4", 100 * 1024 * 1024 + 1, nil}
     }
 
@@ -182,6 +184,16 @@ defmodule CommaWeb.IMessagePhotonTest do
             %{"contentType" => type, "filename" => name, "sizeBytes" => size}
             |> Map.reject(fn {_key, value} -> is_nil(value) end)
           )
+
+        ["att-slow-video", "content"] ->
+          conn = conn |> put_resp_content_type("video/quicktime") |> send_chunked(200)
+          {:ok, conn} = chunk(conn, "part-1-")
+          SystemsClock.sleep(2_000)
+
+          case chunk(conn, "part-2") do
+            {:ok, conn} -> conn
+            {:error, _} -> conn
+          end
 
         [id, "content"] when is_map_key(@attachments, id) ->
           {type, _name, _size, bytes} = @attachments[id]
@@ -1370,6 +1382,94 @@ defmodule CommaWeb.IMessagePhotonTest do
     end
   end
 
+  test "send_text logs imessage_photon_message_accepted with opaque metadata and no body text" do
+    test_pid = SystemsRuntime.Proc.self()
+    handler_id = :"photon_accept_obs_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :logger.add_handler(handler_id, __MODULE__.LogCollector, %{
+        parent: test_pid
+      })
+
+    on_exit(fn -> :logger.remove_handler(handler_id) end)
+
+    assert {:ok, %{"message_id" => "pho_msg_sent"}} =
+             PhotonIMessage.send_text(@bot, @space, "secret body text")
+
+    assert_received {:log_event, :info, "imessage_photon_message_accepted", meta}
+    assert meta[:message_id] == "pho_msg_sent"
+    assert meta[:space_id] == @space
+    assert meta[:content_type] == "text"
+    assert meta[:message_status] == "dispatched"
+    refute inspect(meta) =~ "secret body text"
+  end
+
+  test "ignored Photon webhooks log safe metadata at info and unmatched message.failed at warning" do
+    now = DateTime.to_unix(SystemsClock.utc_now())
+    test_pid = SystemsRuntime.Proc.self()
+    handler_id = :"photon_ignore_obs_\#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :logger.add_handler(handler_id, __MODULE__.LogCollector, %{
+        parent: test_pid
+      })
+
+    on_exit(fn -> :logger.remove_handler(handler_id) end)
+
+    delivered =
+      Jason.encode!(%{
+        "type" => "message.delivered",
+        "data" => %{
+          "object" => %{
+            "id" => "pho_msg_delivered_1",
+            "platform" => "imessage",
+            "status" => "delivered",
+            "space" => %{"id" => @space},
+            "content" => %{"type" => "text", "text" => "private delivered text"},
+            "metadata" => %{"transport" => "imessage"}
+          }
+        }
+      })
+
+    assert :ignore = PhotonIMessage.webhook_event(delivered)
+    assert webhook(delivered, now, sign(delivered, now)).status == 200
+
+    assert_received {:log_event, :info, "imessage_photon_webhook_ignored", delivered_meta}
+    assert delivered_meta[:event_type] == "message.delivered"
+    assert delivered_meta[:platform] == "imessage"
+    assert delivered_meta[:message_id] == "pho_msg_delivered_1"
+    assert delivered_meta[:space_id] == @space
+    assert delivered_meta[:content_type] == "text"
+    assert delivered_meta[:message_status] == "delivered"
+    assert delivered_meta[:message_transport] == "imessage"
+    refute inspect(delivered_meta) =~ "private delivered text"
+    settle_refute_receive({:photon_list, _})
+
+    sms_failed =
+      Jason.encode!(%{
+        "type" => "message.failed",
+        "data" => %{
+          "object" => %{
+            "id" => "pho_msg_failed_unmatched",
+            "platform" => "sms",
+            "status" => "failed",
+            "space" => "non-map-space",
+            "content" => "non-map-content"
+          }
+        }
+      })
+
+    assert :ignore = PhotonIMessage.webhook_event(sms_failed)
+    assert webhook(sms_failed, now, sign(sms_failed, now)).status == 200
+
+    assert_received {:log_event, :warning, "imessage_photon_webhook_ignored", failed_meta}
+    assert failed_meta[:event_type] == "message.failed"
+    assert failed_meta[:platform] == "sms"
+    assert failed_meta[:message_id] == "pho_msg_failed_unmatched"
+    assert is_nil(failed_meta[:space_id])
+    assert is_nil(failed_meta[:content_type])
+  end
+
   test "to_event and burst merge carry Photon metadata.transport" do
     at = DateTime.to_iso8601(SystemsClock.utc_now())
 
@@ -2312,6 +2412,114 @@ defmodule CommaWeb.IMessagePhotonTest do
     refute_received {:photon, "GET", "/attachments/att-video/content", _, _}
     refute_received {:photon, "GET", "/attachments/att-gif/content", _, _}
     refute_received {:photon, "GET", "/attachments/att-big/content", _, _}
+
+    flush_requests()
+
+    # fetch_media_for_model extracts video keyframes, keeps raw bytes for VFS staging,
+    # and reports explicit unreadable metadata without downloading oversized or non-visual files.
+    assert {:ok,
+            %{kind: :image, attachment_id: "att-in", mime: "image/png", data: "test image bytes"}} =
+             PhotonIMessage.fetch_media_for_model("att-in")
+
+    assert {:ok,
+            %{
+              kind: :video,
+              attachment_id: "att-video",
+              mime: "video/quicktime",
+              name: "IMG_0001.MOV",
+              duration_ms: 8_400,
+              has_audio?: true,
+              raw_bytes: "test video bytes",
+              frames: [%{timestamp_ms: 2_100, mime: "image/jpeg", data: "frame-1"}]
+            }} =
+             PhotonIMessage.fetch_media_for_model("att-video",
+               extract_video_frames: fn "test video bytes", "video/quicktime", [max_frames: 4] ->
+                 {:ok,
+                  %{
+                    frames: [%{timestamp_ms: 2_100, mime: "image/jpeg", data: "frame-1"}],
+                    duration_ms: 8_400,
+                    has_audio?: true,
+                    mime: "video/quicktime",
+                    size_bytes: 16
+                  }}
+               end
+             )
+
+    assert_received {:photon, "GET", "/attachments/att-video/content", "", _}
+
+    assert {:unreadable, %{kind: "video", name: "long.mp4", reason: :oversized}} =
+             PhotonIMessage.fetch_media_for_model("att-big")
+
+    assert {:unreadable, %{kind: "pdf", name: "spec.pdf", reason: :unsupported_format}} =
+             PhotonIMessage.fetch_media_for_model("att-pdf")
+
+    assert {:unreadable, %{kind: "gif", name: "party.gif", reason: :unsupported_format}} =
+             PhotonIMessage.fetch_media_for_model("att-gif")
+
+    refute_received {:photon, "GET", "/attachments/att-big/content", _, _}
+    refute_received {:photon, "GET", "/attachments/att-pdf/content", _, _}
+    refute_received {:photon, "GET", "/attachments/att-gif/content", _, _}
+
+    # Video extraction failures keep raw_bytes so priority videos can still be staged to VFS.
+    assert {:unreadable,
+            %{
+              kind: "video",
+              name: "IMG_0001.MOV",
+              reason: :video_preview_timeout,
+              raw_bytes: "test video bytes"
+            }} =
+             PhotonIMessage.fetch_media_for_model("att-video",
+               extract_video_frames: fn _, _, _ -> {:error, :video_preview_timeout} end
+             )
+
+    # Skipping frame extraction when preview budget is full still returns raw_bytes without invoking ffmpeg.
+    assert {:unreadable,
+            %{
+              kind: "video",
+              name: "IMG_0001.MOV",
+              reason: :preview_budget_exceeded,
+              raw_bytes: "test video bytes"
+            }} =
+             PhotonIMessage.fetch_media_for_model("att-video",
+               extract_frames: false,
+               extract_video_frames: fn _, _, _ -> flunk("must not extract when disabled") end
+             )
+
+    # An expired post-download deadline skips extraction while preserving raw_bytes for VFS staging.
+    expired_deadline = SystemsClock.monotonic_time(:millisecond) + 500
+
+    assert {:unreadable,
+            %{
+              kind: "video",
+              name: "IMG_0001.MOV",
+              reason: :video_preview_timeout,
+              raw_bytes: "test video bytes"
+            }} =
+             PhotonIMessage.fetch_media_for_model("att-video",
+               deadline_ms: expired_deadline,
+               extract_video_frames: fn _, _, _ ->
+                 flunk("must not extract under 1s remaining")
+               end
+             )
+
+    # A slow chunked download that outlives the overall deadline is aborted by run_bounded.
+    slow_deadline = SystemsClock.monotonic_time(:millisecond) + 500
+
+    assert {:unreadable, %{kind: "video", name: "slow.mov", reason: :timeout}} =
+             PhotonIMessage.fetch_media_for_model("att-slow-video",
+               deadline_ms: slow_deadline,
+               extract_video_frames: fn _, _, _ ->
+                 flunk("must not extract timed-out download")
+               end
+             )
+
+    # to_event carries createdAt for downstream relative history age formatting.
+    dated =
+      received("msg-dated", @alice, %{"type" => "text", "text" => "hi"}, nil)
+      |> Map.put("createdAt", "2026-12-28T06:39:54Z")
+
+    assert {:ok, %{"message" => %{"created_at" => "2026-12-28T06:39:54Z"}}} =
+             PhotonIMessage.to_event(dated)
   end
 
   defp bind(workspace, user) do
@@ -2404,5 +2612,22 @@ defmodule CommaWeb.IMessagePhotonTest do
   defp json(conn, status) do
     assert conn.status == status, conn.resp_body
     Jason.decode!(conn.resp_body)
+  end
+
+  defmodule LogCollector do
+    def log(%{level: level, msg: msg, meta: meta}, %{parent: parent}) do
+      text =
+        case msg do
+          {:string, chardata} -> IO.iodata_to_binary(chardata)
+          {:report, report} -> inspect(report)
+          {format, args} -> :io_lib.format(format, args) |> IO.iodata_to_binary()
+        end
+
+      if text in ["imessage_photon_message_accepted", "imessage_photon_webhook_ignored"] do
+        SystemsRuntime.Proc.send(parent, {:log_event, level, text, meta})
+      end
+
+      :ok
+    end
   end
 end

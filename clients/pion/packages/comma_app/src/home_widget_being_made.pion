@@ -1,0 +1,602 @@
+// A widget Comma is making (web `WidgetBeingMade.tsx`, `.comma-widget-making`): a fine grid that divides the card
+// evenly, on which lights draw the blocks of a page one layout after another, each as a pen does: along the lines to a
+// corner, round the block both ways, closed at the corner across. When its page comes the lights run together from
+// wherever they are, burst into a sheen, and the card springs back with its page on it. No words and no icon: its card
+// says aloud what it is.
+//
+// The numbers, the layouts and the landing are `motionWidgetGrid`'s and `motionWidgetCast`'s, so every client draws the
+// same; when each thing in a scene moves is said once here and once in `widgetMaking.ts`.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "dmath"
+import "paint"
+import "signals"
+import "ui"
+import "utf16"
+import "view"
+
+// (`.comma-widget-making`: a light is 4.2 across, its glow 14; a hairline stroke is 0.85 wide, a node 2.6)
+let making_light : Double = 4.2
+
+let making_glow : Double = 14.0
+
+let making_stroke : Double = 0.85
+
+let making_node : Double = 2.6
+
+// (what a gradient of the web's is made of here: pieces over each other, each `making_layer` strong)
+let making_glow_discs : Int = 2
+
+let making_glow_alpha : Double = 0.045
+
+let making_trail_pieces : Int = 3
+
+let making_layer : Double = 0.17
+
+// (how strong a block is lit)
+let making_fill : Double = 0.065
+
+// (`mask-image`: the lines go out over the last two rows of cells towards the card's edges)
+let making_fade_cells : Double = 2.0
+
+// (how far the lines round a crossing light up as a light lands there, in cells)
+let making_spark_cells : Double = 1.75
+
+// (`.comma-widget-making[data-leaving]`: one that could not be made goes out softer than its words come in)
+let making_leave_ms : Double = 2.0 * card_new_ms
+
+// (the scene still where motion is reduced: its blocks stand whole)
+let making_still_beat : Double = 5.5
+
+// (a pen of `motionWidgetGrid`'s scenes)
+struct MakingPen {
+  path : Array[(Double, Double)]
+  to : (Double, Double)
+  bars : Array[(Double, Double, Double)]
+}
+
+///|
+/// Where the card of the widget `id` stands in the scenes as it starts, in beats, and whether it is drawn the other way
+/// round: two side by side go their own ways.
+fn making_starts(id : String) -> (Double, Bool) {
+  let mut h = 0
+  for i in 0..<utf16::len(id) {
+    h = (h * 31 + utf16::code_unit_at(id, i)) % 9973
+  }
+  let h = h % 24
+  ((h % 3).to_double() * comma_tokens::motion_widget_grid_scene + (h / 3).to_double() * 0.5, h / 3 % 2 == 1)
+}
+
+fn making_scenes(made : Array[Array[(Array[(Double, Double)], (Double, Double), Array[(Double, Double, Double)])]]) -> Array[Array[MakingPen]] {
+  let out : Array[Array[MakingPen]] = []
+  for pens in made {
+    let scene : Array[MakingPen] = []
+    for p in pens {
+      scene.push(MakingPen::{ path: p.0, to: p.1, bars: p.2 })
+    }
+    out.push(scene)
+  }
+  out
+}
+
+// ---- What a scene draws
+
+// (the neutral light gray of the lights, strokes, fills and landing sheen: `fg_disabled` in light, `fg_quaternary` in dark)
+fn making_ink(ink : SpaceInk) -> Int64 {
+  let dark = (ink.tokens)().is_dark
+  let c = comma_ui::colors_as(dark)
+  if dark { c.fg_quaternary } else { c.fg_disabled }
+}
+
+// Precomputed pixel-snapped grid coordinates so each frame does zero rounding or closure allocation.
+struct MakingGridCache {
+  mut w : Double
+  mut h : Double
+  mut scale : Double
+  xs : Array[Double]
+  ys : Array[Double]
+}
+
+fn MakingGridCache::new(cols : Int, rows : Int) -> MakingGridCache {
+  let xs : Array[Double] = []
+  for _ in 0..<(cols + 1) { xs.push(0.0) }
+  let ys : Array[Double] = []
+  for _ in 0..<(rows + 1) { ys.push(0.0) }
+  MakingGridCache::{ w: -1.0, h: -1.0, scale: -1.0, xs, ys }
+}
+
+fn MakingGridCache::sync(self : MakingGridCache, w : Double, h : Double, scale : Double, cols : Double, rows : Double, turned : Bool, line : Double) -> Unit {
+  if self.w == w && self.h == h && self.scale == scale {
+    return
+  }
+  self.w = w
+  self.h = h
+  self.scale = scale
+  let cols_i = cols.to_int()
+  for c in 0..<(cols_i + 1) {
+    let at = if turned { cols - c.to_double() } else { c.to_double() }
+    self.xs[c] = ((w * at / cols - line / 2.0) * scale).round() / scale + line / 2.0
+  }
+  let rows_i = rows.to_int()
+  for r in 0..<(rows_i + 1) {
+    self.ys[r] = ((h * r.to_double() / rows - line / 2.0) * scale).round() / scale + line / 2.0
+  }
+}
+
+// Where a scene draws: cached grid crossings in points, ease, strength multiplier, and output rect buffer.
+struct MakingPage {
+  xs : Array[Double]
+  ys : Array[Double]
+  cell : (Double, Double)
+  ease : (Double) -> Double
+  ink : Int64
+  mut strength : Double
+  out : Array[paint::Rect]
+}
+
+// (how far something that goes from the beat `from` to `to` is at `t`)
+fn MakingPage::way(self : MakingPage, t : Double, from : Double, to : Double) -> Double {
+  if t <= from { 0.0 } else if t >= to { 1.0 } else { (self.ease)((t - from) / (to - from)) }
+}
+
+fn MakingPage::gx(self : MakingPage, c : Double) -> Double {
+  self.xs[c.to_int()]
+}
+
+fn MakingPage::gy(self : MakingPage, r : Double) -> Double {
+  self.ys[r.to_int()]
+}
+
+fn MakingPage::disc(self : MakingPage, x : Double, y : Double, across : Double, alpha : Double) -> Unit {
+  let a = alpha * self.strength
+  if a > 0.0 {
+    let r = across / 2.0
+    self.out.push(paint::rect(x - r, y - r, across, across, color=comma_ui::alpha(self.ink, a), corners=(r, r, r, r)))
+  }
+}
+
+// (a stroke of the grid's own line from one place on it to another)
+fn MakingPage::stroke(self : MakingPage, x0 : Double, y0 : Double, x1 : Double, y1 : Double, alpha : Double) -> Unit {
+  let a = alpha * self.strength
+  let (w, h) = ((x1 - x0).abs(), (y1 - y0).abs())
+  if a <= 0.0 || w + h < 0.05 {
+    return
+  }
+  let half = making_stroke / 2.0
+  let color = comma_ui::alpha(self.ink, a)
+  if w >= h {
+    self.out.push(paint::rect(if x0 < x1 { x0 } else { x1 }, y0 - half, w, making_stroke, color~))
+  } else {
+    self.out.push(paint::rect(x0 - half, if y0 < y1 { y0 } else { y1 }, making_stroke, h, color~))
+  }
+}
+
+// The crossing `(x, y)` as a light lands on it at the beat `lands`: the lines round it light up, strongest at the crossing.
+fn MakingPage::spark(self : MakingPage, x : Double, y : Double, t : Double, lands : Double) -> Unit {
+  let comes = self.way(t, lands - 0.25, lands + 0.75)
+  let lit = comes * (1.0 - self.way(t, lands + 0.75, lands + 2.25))
+  if lit <= 0.0 {
+    return
+  }
+  let reach = making_spark_cells * (0.3 + 0.7 * comes)
+  let a = 0.6 * making_layer * lit
+  for i in 0..<making_trail_pieces {
+    let k = reach * (making_trail_pieces - i).to_double() / making_trail_pieces.to_double()
+    let across = k * self.cell.0
+    let down = k * self.cell.1
+    self.stroke(x - across, y, x + across, y, a)
+    self.stroke(x, y - down, x, y + down, a)
+  }
+}
+
+fn MakingPage::corner_edge(
+  self : MakingPage,
+  ax : Double,
+  ay : Double,
+  bx : Double,
+  by : Double,
+  tx : Double,
+  ty : Double,
+  sinks : Double,
+  first : Double,
+  second : Double,
+  last : Double,
+  ink_a : Double,
+  turn_node_a : Double,
+) -> Unit {
+  self.stroke(ax + (tx - ax) * sinks, ay + (ty - ay) * sinks, ax + (tx - ax) * first, ay + (ty - ay) * first, ink_a)
+  self.stroke(tx + (bx - tx) * last, ty + (by - ty) * last, tx + (bx - tx) * second, ty + (by - ty) * second, ink_a)
+  self.disc(tx, ty, making_node, turn_node_a)
+}
+
+// What `pen` has drawn at `t` beats of its scene: its block with its bars, the trail to it, the block's edges and what
+// lit up on the way.
+fn MakingPage::block(self : MakingPage, pen : MakingPen, t : Double) -> Unit {
+  if t <= 0.0 || t >= comma_tokens::motion_widget_grid_scene {
+    return
+  }
+  let (path, to, bars) = (pen.path, pen.to, pen.bars)
+  let legs = path.length() - 1
+  let start = path[legs]
+  let (ax, ay, bx, by) = (self.gx(start.0), self.gy(start.1), self.gx(to.0), self.gy(to.1))
+  let sinks = self.way(t, 6.5, 7.5)
+  let lit = self.way(t, 3.5, 4.5) * (1.0 - 0.3 * self.way(t, 4.5, 5.5) + 0.3 * self.way(t, 5.5, 6.5)) * (1.0 - sinks)
+  if lit > 0.0 {
+    let (left, right) = if ax < bx { (ax, bx) } else { (bx, ax) }
+    let (top, foot) = if ay < by { (ay, by) } else { (by, ay) }
+    self.out.push(paint::rect(left, top, right - left, foot - top, color=comma_ui::alpha(self.ink, making_fill * lit * self.strength)))
+  }
+  for i, bar in bars {
+    let up = self.way(t, 4.0 + 0.15 * i.to_double(), 5.0 + 0.15 * i.to_double()) - sinks
+    if up > 0.0 {
+      let (x0, x1, y) = (self.gx(bar.0), self.gx(bar.0 + 1.0), self.gy(bar.1))
+      let tall = up * (y - self.gy(bar.1 - bar.2))
+      self.out.push(paint::rect((if x0 < x1 { x0 } else { x1 }) + 2.0, y - tall, (x1 - x0).abs() - 4.0, tall, color=comma_ui::alpha(self.ink, 1.6 * making_fill * self.strength)))
+    }
+  }
+  // (the trail, whose end follows half a beat behind)
+  for j in 0..<legs {
+    let from = (2 - legs + j).to_double()
+    let hk = self.way(t, from, from + 1.0)
+    let tk = self.way(t, from + 0.5, from + 1.5)
+    if hk <= tk {
+      continue
+    }
+    let (p_cell, q_cell) = (path[j], path[j + 1])
+    let (px, py, qx, qy) = (self.gx(p_cell.0), self.gy(p_cell.1), self.gx(q_cell.0), self.gy(q_cell.1))
+    let (hx, hy) = (px + (qx - px) * hk, py + (qy - py) * hk)
+    let (tx, ty) = (px + (qx - px) * tk, py + (qy - py) * tk)
+    for i in 0..<making_trail_pieces {
+      let k = i.to_double() / making_trail_pieces.to_double()
+      self.stroke(tx + (hx - tx) * k, ty + (hy - ty) * k, hx, hy, making_layer)
+    }
+  }
+  // (the edges, across first and down first; they go back into the light at the end the way they were drawn)
+  let ink_a = 0.48 - 0.22 * self.way(t, 4.0, 5.0)
+  let (first, second) = (self.way(t, 2.0, 3.0), self.way(t, 3.0, 4.0))
+  let last = self.way(t, 7.0, 8.0)
+  let turn_node_a = 0.55 * self.way(t, 2.5, 3.5) * (1.0 - last)
+  self.corner_edge(ax, ay, bx, by, bx, ay, sinks, first, second, last, ink_a, turn_node_a)
+  self.corner_edge(ax, ay, bx, by, ax, by, sinks, first, second, last, ink_a, turn_node_a)
+  self.disc(ax, ay, making_node, 0.55 * self.way(t, 1.5, 2.5) * (1.0 - sinks))
+  self.spark(ax, ay, t, 2.0)
+  self.spark(bx, by, t, 4.0)
+}
+
+// Draws the two lights of `pen` at `t` beats of its scene without temporary arrays.
+fn MakingPage::draw_lights(self : MakingPage, pen : MakingPen, t : Double, mid_x : Double, mid_y : Double, met : Double, out_a : Double) -> Unit {
+  let (path, to) = (pen.path, pen.to)
+  let legs = path.length() - 1
+  let from = (2 - legs).to_double()
+  let mut lit = self.way(t, from, from + 1.0) - self.way(t, 4.0, 5.0)
+  let (x0, y0, x1, y1) = if t < 2.0 {
+    let mut cx = self.gx(path[0].0)
+    let mut cy = self.gy(path[0].1)
+    for j in 0..<legs {
+      let k = self.way(t, from + j.to_double(), from + 1.0 + j.to_double())
+      if k > 0.0 {
+        let (p_cell, q_cell) = (path[j], path[j + 1])
+        let (px, py) = (self.gx(p_cell.0), self.gy(p_cell.1))
+        cx = px + (self.gx(q_cell.0) - px) * k
+        cy = py + (self.gy(q_cell.1) - py) * k
+      }
+    }
+    (cx, cy, cx, cy)
+  } else {
+    let (ax, ay, bx, by) = (self.gx(path[legs].0), self.gy(path[legs].1), self.gx(to.0), self.gy(to.1))
+    let (first, second) = (self.way(t, 2.0, 3.0), self.way(t, 3.0, 4.0))
+    (ax + (bx - ax) * first, ay + (by - ay) * second, ax + (bx - ax) * second, ay + (by - ay) * first)
+  }
+  lit = lit + (1.0 - lit) * met
+  let base_alpha = (comma_tokens::motion_widget_grid_dim + (1.0 - comma_tokens::motion_widget_grid_dim) * lit) * out_a
+  let (alpha, scale) = (0.58 * base_alpha, comma_tokens::motion_widget_grid_small + (1.0 - comma_tokens::motion_widget_grid_small) * lit)
+  let halo_a = making_glow_alpha * base_alpha * base_alpha
+  let (px0, py0) = (x0 + (mid_x - x0) * met, y0 + (mid_y - y0) * met)
+  let (px1, py1) = (x1 + (mid_x - x1) * met, y1 + (mid_y - y1) * met)
+  for n in 0..<making_glow_discs {
+    let d = scale * (making_glow + (making_light - making_glow) * n.to_double() / making_glow_discs.to_double())
+    self.disc(px0, py0, d, halo_a)
+    self.disc(px1, py1, d, halo_a)
+  }
+  self.disc(px0, py0, scale * making_light, alpha)
+  self.disc(px1, py1, scale * making_light, alpha)
+}
+
+// ---- Its page coming
+
+///|
+/// The page of a widget just made landing on its card: one clock over all of it, `motion_widget_cast_duration` long.
+/// What stands on the grid as it starts goes on from where it is.
+struct WidgetCast {
+  clock : comma_ui::Eased
+  // (whether the grid stands there: only out of it does a page land so)
+  grid : signals::Ref[Bool]
+}
+
+fn WidgetCast::new() -> WidgetCast {
+  WidgetCast::{ clock: comma_ui::Eased::new(1.0), grid: signals::ref_new(false) }
+}
+
+// The page of the widget on `card` is there. Said by whatever sees it first: no frame goes between the grid and it.
+fn WidgetCast::begin(self : WidgetCast, card : view::View) -> Unit {
+  if self.grid.v && !ui::reduced_motion() {
+    self.clock.put(0.0)
+    self.clock.go(card, 1.0, comma_tokens::motion_widget_cast_duration, comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 })
+  }
+  self.grid.v = false
+}
+
+// (how many ms into it `v` is drawn: None but while it goes on)
+fn WidgetCast::ms(self : WidgetCast, v : view::View) -> Option[Double] {
+  let k = self.clock.shown(v)
+  if k < 1.0 { Some(k * comma_tokens::motion_widget_cast_duration) } else { None }
+}
+
+fn cast_way(ms : Double, from : Double, to : Double) -> Double {
+  if ms <= from { 0.0 } else if ms >= to { 1.0 } else { comma_ui::curve(comma_tokens::ease_light_sweep)((ms - from) / (to - from)) }
+}
+
+///|
+/// How large the card `v` is drawn: it draws in with the lights and springs back from where they meet.
+fn WidgetCast::scale(self : WidgetCast, v : view::View) -> Double {
+  guard self.ms(v) is Some(ms) else { return 1.0 }
+  let gather = comma_tokens::motion_widget_cast_gather
+  let from = comma_tokens::motion_widget_cast_from
+  if ms <= gather {
+    return 1.0 - (1.0 - from) * cast_way(ms, 0.0, gather)
+  }
+  let damping = comma_tokens::motion_widget_cast_damping
+  let w = 2.0 * 3.141592653589793 / comma_tokens::motion_widget_cast_response
+  let wd = w * (1.0 - damping * damping).sqrt()
+  let t = ms - gather
+  1.0 - (1.0 - from) * (-damping * w * t).exp() * (dmath::cos(wd * t) + damping * w / wd * dmath::sin(wd * t))
+}
+
+///|
+/// How much of its page the card shows, which comes into focus as it does.
+fn WidgetCast::page(self : WidgetCast, v : view::View) -> Double {
+  match self.ms(v) { Some(ms) => cast_way(ms, 0.8 * comma_tokens::motion_widget_cast_gather, 1.7 * comma_tokens::motion_widget_cast_gather); None => 1.0 }
+}
+
+// (how far out of focus its page starts)
+let cast_page_blur : Double = comma_ui::tw(1.0)
+
+// (`.comma-widget-sheen`: how it leans, in radians, how wide it is and how strong; `.comma-widget-flash`;
+// `.comma-widget-edge`: each how wide and how strong)
+let cast_sheen_lean : Double = 0.35
+
+let cast_sheen_wide : Double = comma_ui::tw(20.0)
+
+let cast_sheen_ink : Double = 0.095
+
+let cast_flash_ink : Double = 0.22
+
+let cast_edges : Array[(Double, Double)] = [(1.0, 0.32), (2.25, 0.08), (4.5, 0.04)]
+
+// The light the lights burst into over the card `v`, where they met (`from`): a flash, a sheen going out both ways and
+// the card's edge lit for a moment.
+fn WidgetCast::burst(self : WidgetCast, v : view::View, ink : SpaceInk, from : () -> (Double, Double)) -> Unit {
+  let gather = comma_tokens::motion_widget_cast_gather
+  let end = comma_tokens::motion_widget_cast_duration
+  let tone = fn(share : Double) { comma_ui::alpha(making_ink(ink), share) }
+  // (each way a band lit along its middle: two halves, a gradient each)
+  let (across, down) = (dmath::cos(cast_sheen_lean), dmath::sin(cast_sheen_lean))
+  let wide = cast_sheen_wide / 2.0
+  // (how far it goes, and how long it is, for all of the card to be crossed)
+  let room = fn() -> (Double, Double) {
+    let (w, h) = v.laid_size_told().unwrap_or((0.0, 0.0))
+    let (x, y) = from()
+    ((w - x) * across + (h - y) * down + cast_sheen_wide, 2.0 * (w + h))
+  }
+  for way in [-1.0, 1.0] {
+    for side in [-1.0, 1.0] {
+      let _ = v.box(fn(half : view::View) -> Unit {
+        let _ = half.over_xy(0.0, 0.0).points(view::Live::Is(false)).width(view::Live::Is(Some(wide))).height(view::Live::By(fn() { Some(room().1) })).turn(view::Live::Is(cast_sheen_lean))
+        .offset(view::Live::By(fn() {
+          let k = match self.ms(half) { Some(ms) => cast_way(ms, 0.8 * gather, 0.8 * end); None => 1.0 }
+          let (x, y) = from()
+          let (reach, long) = room()
+          let far = way * k * reach + side * wide / 2.0
+          (x + far * across - wide / 2.0, y + far * down - long / 2.0)
+        }))
+        .alpha(view::Live::By(fn() { match self.ms(half) { Some(ms) => cast_way(ms, 0.7 * gather, 1.1 * gather) * (1.0 - cast_way(ms, 1.6 * gather, 0.8 * end)); None => 0.0 } }))
+        .gradient(view::Live::By(fn() {
+          let (lit, none) = (tone(cast_sheen_ink), tone(0.0))
+          Some(if side < 0.0 { paint::linear_gradient(from=none, to=lit, angle=90.0) } else { paint::linear_gradient(from=lit, to=none, angle=90.0) })
+        }))
+      })
+    }
+  }
+  let flash_reach = fn(n : view::View) -> Double {
+    from().1 * (0.4 + 0.8 * (match self.ms(n) { Some(ms) => cast_way(ms, 0.6 * gather, 2.2 * gather); None => 1.0 }))
+  }
+  let _ = v.box(fn(flash : view::View) -> Unit {
+    let _ = flash.over(view::Live::Is(true)).points(view::Live::Is(false))
+    .group_alpha(view::Live::By(fn() { match self.ms(flash) { Some(ms) => cast_way(ms, 0.6 * gather, 1.1 * gather) * (1.0 - cast_way(ms, 1.1 * gather, 2.2 * gather)); None => 0.0 } }))
+    .blur(view::Live::By(fn() { 0.3 * flash_reach(flash) })).rects(view::Live::By(fn() {
+      let (x, y) = from()
+      let r = 0.6 * flash_reach(flash)
+      [paint::rect(x - r, y - r, 2.0 * r, 2.0 * r, color=tone(cast_flash_ink), corners=(r, r, r, r))]
+    }))
+  })
+  for e in cast_edges {
+    let _ = v.box(fn(edge : view::View) -> Unit {
+      let _ = edge.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(widget_corner)).edge(view::Live::By(fn() {
+        let lit = match self.ms(edge) { Some(ms) => cast_way(ms, 0.8 * gather, 1.4 * gather) * (1.0 - cast_way(ms, 1.3 * gather, 0.9 * end)); None => 0.0 }
+        (e.0, tone(e.1 * lit))
+      }))
+    })
+  }
+}
+
+// ---- The grid
+
+///|
+/// The grid and what is drawn on it for the widget `id`, `size` across and down, over the card `v`. The lines are drawn
+/// once; the rest is one node's own drawing, at most 60 times a second and only in sight, and nothing is laid out for
+/// it. As `cast` begins all of it goes on: what is drawn fades where it is, the lights are drawn together.
+fn making_grid(v : view::View, ink : SpaceInk, id : String, large : Bool, size : () -> (Double, Double), cast : WidgetCast) -> Unit {
+  let (columns, scenes) = if large {
+    (comma_tokens::motion_widget_grid_large_columns, comma_tokens::motion_widget_grid_large_scenes)
+  } else {
+    (comma_tokens::motion_widget_grid_regular_columns, comma_tokens::motion_widget_grid_regular_scenes)
+  }
+  let scenes = making_scenes(scenes)
+  let rows = comma_tokens::motion_widget_grid_rows
+  let line = 0.75
+  let gather = comma_tokens::motion_widget_cast_gather
+  let fades = fn(n : view::View) -> Double { match cast.ms(n) { Some(ms) => 1.0 - cast_way(ms, 0.0, 1.3 * gather); None => 1.0 } }
+  // (each line on whole pixels, wherever an even share of the card falls; `at` its middle)
+  let line_at = fn(at : Double, room : Double, parts : Double) -> Double {
+    let k = v.pixel_scale()
+    ((room * at / parts - line / 2.0) * k).round() / k + line / 2.0
+  }
+  let _ = v.box(fn(soft : view::View) -> Unit {
+    let _ = soft.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(fn() { fades(soft) })).fades(view::Live::By(fn() {
+      let (w, h) = size()
+      let (across, down) = (w / columns * making_fade_cells, h / rows * making_fade_cells)
+      (across, down, across, down)
+    }))
+    let _ = soft.box(fn(lines : view::View) -> Unit {
+      let _ = lines.over(view::Live::Is(true)).points(view::Live::Is(false)).rects(view::Live::By(fn() {
+        let (w, h) = size()
+        let color = ink.well(lit=0.32)
+        let out : Array[paint::Rect] = []
+        for i in 1..<columns.to_int() {
+          out.push(paint::rect(line_at(i.to_double(), w, columns) - line / 2.0, 0.0, line, h, color~))
+        }
+        for i in 1..<rows.to_int() {
+          out.push(paint::rect(0.0, line_at(i.to_double(), h, rows) - line / 2.0, w, line, color~))
+        }
+        out
+      }))
+    })
+  })
+  let ease = comma_ui::curve(comma_tokens::ease_light_sweep)
+  let (starts, turned) = making_starts(id)
+  let long = comma_tokens::motion_widget_grid_scene
+  let beats = long * scenes.length().to_double()
+  let cache = MakingGridCache::new(columns.to_int(), rows.to_int())
+  let after = comma_tokens::motion_widget_grid_stagger
+  let _ = v.box(fn(o : view::View) -> Unit {
+    let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let turn = o.cycle_step(comma_tokens::motion_widget_grid_beat * beats)
+    let _ = o.rects(view::Live::By(fn() {
+      let (w, h) = size()
+      cache.sync(w, h, o.pixel_scale(), columns, rows, turned, line)
+      let at = if ui::reduced_motion() { (starts / long).floor() * long + making_still_beat } else { starts + turn.phase() * beats }
+      let at = at - (at / beats).floor() * beats
+      let i = (at / long).to_int() % scenes.length()
+      let t = at - i.to_double() * long
+      let p = MakingPage::{
+        xs: cache.xs,
+        ys: cache.ys,
+        cell: (w / columns, h / rows),
+        ease,
+        ink: making_ink(ink),
+        strength: fades(o),
+        out: [],
+      }
+      if p.strength > 0.0 {
+        for j, pen in scenes[(i + scenes.length() - 1) % scenes.length()] {
+          p.block(pen, t + long - after * j.to_double())
+        }
+        for j, pen in scenes[i] {
+          p.block(pen, t - after * j.to_double())
+        }
+      }
+      p.strength = 1.0
+      let (met, out_a) = match cast.ms(o) {
+        Some(ms) => (cast_way(ms, 0.0, gather), 1.0 - cast_way(ms, gather, 1.6 * gather))
+        None => (0.0, 1.0)
+      }
+      if out_a > 0.0 {
+        let (mid_x, mid_y) = (w / 2.0, h / 2.0)
+        for j, pen in scenes[i] {
+          p.draw_lights(pen, t - after * j.to_double(), mid_x, mid_y, met, out_a)
+        }
+      }
+      p.out
+    }))
+  })
+}
+
+// (how a widget being made stands)
+#derive(Eq)
+enum MakingIs {
+  MakingNow
+  MakingFailed
+}
+
+///|
+/// How `widget` stands while Comma makes it; one taken off, or whose page came, stays as it was while it leaves.
+fn making_stands(v : view::View, widget : () -> Option[comma_app_state::HomeWidget]) -> () -> MakingIs {
+  let last = signals::ref_new(MakingIs::MakingNow)
+  v.memo_by(fn() {
+    match widget() {
+      Some(w) =>
+        match w.asked {
+          Some(a) => last.v = if a.failed { MakingIs::MakingFailed } else { MakingIs::MakingNow }
+          None => ()
+        }
+      None => ()
+    }
+    last.v
+  }, fn(a, b) { a == b })
+}
+
+///|
+/// The grid over the card `v` while Comma makes its widget; it goes on under its page as that lands (`cast`), and out
+/// over what comes in its place where it could not be made.
+fn making_over(v : view::View, ink : SpaceInk, id : String, widget : () -> Option[comma_app_state::HomeWidget], cast : WidgetCast) -> Unit {
+  let stands = making_stands(v, widget)
+  let making = fn() { widget() is Some(w) && w.making() }
+  let now = v.memo_by(fn() { making() && stands() == MakingIs::MakingNow }, fn(a, b) { a == b })
+  let there = comma_ui::Eased::new(if signals::untracked(now) { 1.0 } else { 0.0 })
+  cast.grid.v = signals::untracked(now)
+  // (as it goes out it stays as it stood, while the card takes the size of its page)
+  let stood = signals::ref_new((0.0, 0.0))
+  let size = v.memo_by(fn() {
+    if now() {
+      stood.v = v.laid_size_told().unwrap_or((0.0, 0.0))
+    }
+    stood.v
+  }, fn(a, b) { a == b })
+  let was_large = signals::ref_new(false)
+  let large = v.memo_by(fn() {
+    if now() {
+      was_large.v = widget() is Some(w) && w.size == comma_app_state::WidgetSize::Large
+    }
+    was_large.v
+  }, fn(a, b) { a == b })
+  v.reacts(now, fn(on : Bool) {
+    if on {
+      cast.grid.v = true
+      there.go(v, 1.0, making_leave_ms, comma_tokens::ease_smooth_out)
+    } else if signals::untracked(making) {
+      cast.grid.v = false
+      there.go(v, 0.0, making_leave_ms, comma_tokens::ease_smooth_out)
+    } else {
+      cast.begin(v)
+      if signals::untracked(fn() { cast.ms(v) }) is None {
+        there.put(0.0)
+      }
+    }
+  }, at_start=false)
+  // (what lands its page takes the grid away)
+  let lands = v.memo_by(fn() { cast.ms(v) is Some(_) }, fn(a, b) { a == b })
+  v.reacts(lands, fn(on : Bool) { if !on && !signals::untracked(now) { there.put(0.0) } }, at_start=false)
+  v.show(fn() { now() || lands() || there.shown(v) > 0.0 }, at_once=true, fn(room : view::View) -> Unit {
+    let _ = room.over(view::Live::Is(true)).points(view::Live::Is(false)).group_alpha(view::Live::By(fn() { if lands() { 1.0 } else { there.shown(room) } }))
+    room.switch_by(large, fn(grid : view::View, large : Bool) -> Unit {
+      let _ = grid.over(view::Live::Is(true)).points(view::Live::Is(false))
+      making_grid(grid, ink, id, large, size, cast)
+    })
+    room.show(lands, at_once=true, fn(light : view::View) -> Unit {
+      let _ = light.over(view::Live::Is(true)).points(view::Live::Is(false))
+      cast.burst(light, ink, fn() { let (w, h) = size(); (w / 2.0, h / 2.0) })
+    })
+  })
+}

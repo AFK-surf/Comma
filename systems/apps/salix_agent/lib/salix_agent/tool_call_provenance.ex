@@ -8,6 +8,7 @@ defmodule SalixAgent.ToolCallProvenance do
   # Modeled in tla/salix/TriageRouterHandoff.tla. A model-authored locator
   # selects one already admitted source; it never creates source authority.
   @task_create "im_api.internal.task.create"
+  @schedule_create "schedule.create"
   @send_message "im_api.internal.send_message"
 
   def select(call, context) do
@@ -52,10 +53,14 @@ defmodule SalixAgent.ToolCallProvenance do
   end
 
   @person_bound_prefixes ~w(oauth. device. calendar.)
-  @person_bound_tools ~w(schedule.create loop.create im_api.internal.apps.create)
+  @person_bound_tools ~w(loop.create im_api.internal.apps.create)
 
   defp task_own_work?(call) do
     value(call, :name) == @task_create and value(value(call, :args) || %{}, :own_work) == true
+  end
+
+  defp schedule_own_work?(call) do
+    value(call, :name) == @schedule_create and value(value(call, :args) || %{}, :own_work) == true
   end
 
   defp person_bound?(call) do
@@ -65,6 +70,9 @@ defmodule SalixAgent.ToolCallProvenance do
     cond do
       name == @task_create ->
         not present?(value(args, :source_message_id)) and value(args, :own_work) != true
+
+      name == @schedule_create ->
+        value(args, :own_work) != true
 
       name in @person_bound_tools ->
         true
@@ -98,11 +106,11 @@ defmodule SalixAgent.ToolCallProvenance do
           _ -> {:error, "acting_source_ambiguous"}
         end
 
-      # An `own_work: true` Task belongs to no waiting person: clear person
-      # origins and bind `:none` so neither Salix internal turns (`:unnamed`)
-      # nor CMFT turns fail or leak a person's requester identity onto
-      # Router-owned work.
-      task_own_work?(call) ->
+      # An `own_work: true` Task or schedule belongs to no waiting person: clear
+      # person origins and bind `:none` so neither Salix internal turns
+      # (`:unnamed`) nor CMFT turns fail or leak a person's requester identity
+      # onto Router-owned work.
+      task_own_work?(call) or schedule_own_work?(call) ->
         {:ok, context |> nobody(people, :none) |> Map.delete(:reply_origin)}
 
       # A caller that bound the requester itself (the CMFT gateway's signed
@@ -234,7 +242,7 @@ defmodule SalixAgent.ToolCallProvenance do
   # recipient, sealed principal, grants and any unknown scope fields in the key.
   @source_scope ~w(provider agent_group_id conversation_kind conversation_id)
   @message_fields ~w(source_message_id message_id message_seq source_sent_at_ms created_at
-                     voice_turn_seq voice_active_app session_retention min_tier)
+                     voice_turn_seq voice_active_app session_retention min_tier preset_reflection)
 
   defp source_key(origin) do
     sender? =
@@ -335,6 +343,10 @@ defmodule SalixAgent.ToolCallProvenance do
         "Ambiguous source_message_id #{inspect(named)} on the call envelope (acting_source_ambiguous). " <>
           "Put one of this activation's full source_message_id values on the call envelope " <>
           "(call {tool, params, source_message_id}): #{Enum.join(ids, ", ")}."
+
+      {"acting_source_conflict", _ids} ->
+        "Do not pass both own_work: true and source_message_id on the call envelope (acting_source_conflict). " <>
+          "Omit source_message_id for your own work, or omit own_work to act for a person."
 
       {"acting_source_required", ids} ->
         acting_required_guidance(ids, call, context)
@@ -470,6 +482,24 @@ defmodule SalixAgent.ToolCallProvenance do
 
           not own_work? and mixed_unnamed_task?(call, context, origins) ->
             {:error, "acting_source_required"}
+
+          true ->
+            {:ok, context}
+        end
+
+      name == @schedule_create and no_guidance_error? and value(args, :own_work) == true ->
+        cond do
+          present?(value(call, :acting_source_message_id)) ->
+            {:error, "acting_source_conflict"}
+
+          # Nested in a call bound to a person (`script.run`), `own_work` would
+          # keep that person's identity on the Router's own schedule.
+          Map.get(context, :acting_bound) == true and
+              match?({:person, _, _}, SalixStore.ActingPerson.get(context)) ->
+            {:error, "acting_source_required"}
+
+          Enum.any?(origins, &proactive_handoff?/1) ->
+            {:error, "proactive_handoff_not_delegation"}
 
           true ->
             {:ok, context}

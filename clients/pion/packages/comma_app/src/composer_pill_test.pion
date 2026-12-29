@@ -34,6 +34,25 @@ test "composer pills: each token one inline over its label: a 16px glyph, gap-xx
   debug_assert(caret[0].runs[0].bg == 0xFFFFFF00L, "a caret alone picks nothing")
 }
 
+test "composer pills: slash commands draw as neutral soft pills with 6px corners, distinct from blue mentions" {
+  let toks = [
+    ComposerToken::{ from: 0, to: 12, label: "Computer use", wire: "/computer-use", detail: "" },
+    ComposerToken::{ from: 13, to: 16, label: "Kai", wire: "[Kai](comma:share/u1)", detail: "" },
+  ]
+  let inl = token_inlines(toks, 0x2563EBFFL, comma_tokens::weight_medium, 13.0, 20.0, (0, 0), 0x3B7CFF33L)
+  let cmd = inl[0]
+  let mention = inl[1]
+  debug_assert(cmd.runs.length() == 2 && cmd.runs[1].text == "Computer use", "command glyph and label")
+  debug_assert(cmd.runs[1].color != 0x2563EBFFL && cmd.runs[0].bg % 256L != 0L, "neutral ink and visible soft pill at rest")
+  debug_assert(mention.runs[1].color == 0x2563EBFFL && mention.runs[0].bg == 0xFFFFFF00L, "mentions stay blue and transparent at rest")
+  match cmd.runs[1].ground {
+    Some(g) => debug_assert((g.corner - comma_tokens::radius_sm / 13.0).abs() < 1.0e-9, "6px soft corner")
+    None => abort("command ground")
+  }
+  let picked = token_inlines(toks, 0x2563EBFFL, comma_tokens::weight_medium, 13.0, 20.0, (0, 12), 0x3B7CFF33L)
+  debug_assert(picked[0].runs[0].bg != cmd.runs[0].bg && picked[0].runs[0].bg != 0x3B7CFF33L, "command active uses deeper neutral wash, not blue")
+}
+
 test "composer pills: each kind's glyph" {
   debug_assert(token_glyph("[Kai](comma:share/u1)") == ic("PeopleGroupIcon").svg && token_glyph("[Mia](comma:request/g)") == ic("ArrowUpRightIcon").svg, "people")
   debug_assert(token_glyph("[Fix](comma:task/t1)") == ic("ListChecksIcon").svg && token_glyph("/new-task") == ic("ListChecksIcon").svg, "Tasks")

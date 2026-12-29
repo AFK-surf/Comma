@@ -10,6 +10,7 @@
 import "comma_app_state"
 import "comma_i18n"
 import "comma_icons"
+import "comma_protocol"
 import "comma_tokens"
 import "comma_ui"
 import "dmath"
@@ -951,8 +952,8 @@ fn keyboard_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
         _ => ("", 0)
       },
       open_comma: m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default),
-      point_to_ask_visible: m.platform == comma_app_state::Platform::MacOS,
-      point_to_ask: m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default),
+      point_to_ask_visible: comma_app_state::point_to_ask_supported(m.platform),
+      point_to_ask: m.point_to_ask_shortcut(),
       quick_cua_visible: (m.platform == comma_app_state::Platform::MacOS || m.platform == comma_app_state::Platform::Windows) && m.pref_on(comma_app_state::quick_cua_pref, false),
       quick_cua: m.pref(comma_app_state::quick_cua_shortcut_pref, comma_app_state::quick_cua_shortcut_default),
       quick_cua_refused: m.pref("quickControlComputerShortcutStatus", "") == "unavailable",
@@ -1141,10 +1142,60 @@ pub fn subscription_price(p : comma_app_state::BillingPlanRow) -> String {
 }
 
 ///|
+pub fn is_personal_v2_plan(p : comma_app_state::BillingPlanRow) -> Bool {
+  p.package_code == "comma_personal" && p.credits == 10_000_000L
+}
+
+///|
 /// "$9.90 / month + tax · 80,000 credits ($80) every month" (BillingSettings.tsx `subscriptionPlanDetail`): a plan on
 /// sale is priced before tax (Stripe adds it at checkout), its credits as display credits with their worth in dollars.
 pub fn subscription_detail(p : comma_app_state::BillingPlanRow) -> String {
-  msg("settings_billing_plan_detail_tax", args=[("price", subscription_price(p)), ("credits", format_display_credits(p.credits)), ("worth", credits_worth(p.credits))])
+  let price = subscription_price(p)
+  if is_personal_v2_plan(p) {
+    msg("settings_billing_personal_v2_detail_tax", args=[("price", price)])
+  } else if billing_flagship_multiplier(p) != "" {
+    msg("settings_billing_commercial_plan_detail", args=[("price", price), ("credits", format_display_credits(p.credits)), ("multiplier", billing_flagship_multiplier(p))])
+  } else {
+    msg("settings_billing_plan_detail_tax", args=[("price", price), ("credits", format_display_credits(p.credits)), ("worth", credits_worth(p.credits))])
+  }
+}
+
+///|
+pub fn billing_flagship_multiplier(p : comma_app_state::BillingPlanRow) -> String {
+  if p.package_version != "2027-01-monthly" { return "" }
+  match p.package_code {
+    "comma_pro" => "0.8"
+    "comma_ultra" => "0.64"
+    _ => ""
+  }
+}
+
+///|
+pub fn permanent_billing_pack(p : comma_app_state::BillingPlanRow) -> Bool {
+  p.mode == "payment" && p.package_code == "comma_credits"
+}
+
+///|
+pub fn billing_packs(plans : Array[comma_app_state::BillingPlanRow], permanent~ : Bool = false) -> Array[comma_app_state::BillingPlanRow] {
+  let packs : Array[comma_app_state::BillingPlanRow] = []
+  for p in plans {
+    if p.mode == "payment" && (!permanent || permanent_billing_pack(p)) { packs.push(p) }
+  }
+  packs
+}
+
+///|
+pub fn billing_topup_command(plans : Array[comma_app_state::BillingPlanRow], enabled : Bool, threshold : String, pack : String, cap : String) -> Option[comma_app_state::SettingsCmd] {
+  if !enabled { return Some(.SaveBillingTopup(false, 0L, "", 0L)) }
+  let threshold_raw = topup_field_credits(threshold)
+  let cap_raw = topup_field_credits(cap)
+  if threshold_raw < 0L || cap_raw <= 0L { return None }
+  for p in plans {
+    if permanent_billing_pack(p) && p.package_version == pack && p.credits <= cap_raw {
+      return Some(.SaveBillingTopup(true, threshold_raw, pack, cap_raw))
+    }
+  }
+  None
 }
 
 ///|
@@ -1169,19 +1220,12 @@ pub fn sub_status_words(s : String) -> String {
 }
 
 ///|
-/// A plan row's action (BillingSettings.tsx `subscriptionActionLabel`): Subscribe without a plan, else Upgrade to or
-/// Downgrade to by the credits each grants, else Switch billing period.
+/// The plan action before the server quotes the change.
 pub fn plan_action_words(p : comma_app_state::BillingPlanRow, active : Option[comma_app_state::BillingPlanRow]) -> String {
   match active {
     None => msg("settings_billing_subscribe")
-    Some(a) =>
-      if p.credits > a.credits {
-        msg("settings_billing_upgrade_to", args=[("plan", p.name)])
-      } else if p.credits < a.credits {
-        msg("settings_billing_downgrade_to", args=[("plan", p.name)])
-      } else {
-        msg("settings_billing_switch_period")
-      }
+    Some(a) if p.package_code == a.package_code && p.period != a.period => msg("settings_billing_switch_period")
+    Some(_) => msg("settings_billing_change_plan")
   }
 }
 
@@ -1199,6 +1243,21 @@ pub fn billing_plan_on_sale(b : comma_app_state::BillingView, plans : Array[comm
 }
 
 ///|
+pub fn billing_can_change(b : comma_app_state::BillingView, plans : Array[comma_app_state::BillingPlanRow]) -> Bool {
+  if !b.subscribed || billing_plan_on_sale(b, plans) { return true }
+  match b.active {
+    Some(p) if p.period == "month" => {
+      for suffix in ["_personal_monthly_v1", "_value_v1", "_pro_v1", "_pro_plus_v1", "_max_v1"] {
+        if p.key.ends_with(suffix) { return true }
+      }
+      false
+    }
+    Some(_) => false
+    None => false
+  }
+}
+
+///|
 pub fn billing_error_words(code : String) -> String {
   match code {
     "redeem_code_not_found" => msg("settings_redeem_not_found")
@@ -1209,19 +1268,9 @@ pub fn billing_error_words(code : String) -> String {
     "active_subscription_not_found" => msg("settings_billing_subscription_syncing")
     "subscription_change_unavailable" => msg("settings_billing_plan_change_unavailable")
     "plan_not_purchasable" => msg("settings_billing_error_plan_not_purchasable")
+    "default_payment_method_missing" | "stripe_customer_not_found" => msg("settings_billing_topup_card_required")
     _ => msg("settings_billing_failed")
   }
-}
-
-///|
-/// Where Comma for Teams seats are bought (useUsageBillingCategory.tsx `teamsSignupUrl`), by the app's channel.
-pub fn teams_signup_url(channel : String, zh : Bool) -> String {
-  let origin = match channel {
-    "staging" => "https://teams-staging.bridge.surf"
-    "development" => "http://127.0.0.1:4101"
-    _ => "https://teams.bridge.surf"
-  }
-  origin + "/signup/teams?" + (if zh { "from=personal&locale=zh_Hans" } else { "from=personal" })
 }
 
 fn is_zh() -> Bool {
@@ -1241,29 +1290,6 @@ fn error_row(card : view::View, words : String, retry? : () -> Unit) -> Unit {
       Some(f) => row_button(r, fn() { msg("tasks_archive_retry") }, f)
       None => ()
     }
-  })
-}
-
-// (BillingSettings.tsx `BillingAllowanceMeter`: a `h-1.5 w-[var(--spacing-11xl)]` meter, brand-solid on tertiary, and
-// `${percent}% left` in `min-w-[7ch] text-right text-sm text-tertiary tabular-nums`)
-fn allowance_meter(parent : view::View, percent : Int) -> Unit {
-  let part = (if percent < 0 { 0 } else if percent > 100 { 100 } else { percent }).to_double() / 100.0
-  let _ = parent.box(fn(w : view::View) -> Unit {
-    let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
-    let _ = w.box(fn(track : view::View) -> Unit {
-      let _ = track
-      .width(view::Live::Is(Some(comma_tokens::space_11xl)))
-      .height(view::Live::Is(Some(comma_ui::tw(1.5))))
-      .radius(view::Live::Is(comma_tokens::radius_full))
-      .clips(view::Live::Is(true))
-      .row(view::Live::Is(true))
-      .ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
-      .says(view::Live::Is(Some(view::said(view::Role::ProgressBar, label=msg("settings_billing_credits_remaining")))))
-      let _ = track.box(fn(fill : view::View) -> Unit {
-        let _ = fill.width_share(view::Live::Is(part)).height(view::Live::Is(Some(comma_ui::tw(1.5)))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
-      })
-    })
-    let _ = words_node(w, fn() { msg("electron_tray_usage_credits_left", args=[("credits", percent.to_string() + "%")]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, tabular=true)
   })
 }
 
@@ -1410,22 +1436,6 @@ fn billing_renewal_words(b : comma_app_state::BillingView) -> String {
   msg("settings_billing_renewal_cancelled") + (if b.period_end_ms > 0L { " · " + comma_app_state::medium_date(b.period_end_ms, is_zh()) } else { "" })
 }
 
-// (whose the balance is, what the grants began with and when the plan's credits expire)
-fn billing_balance_words(b : comma_app_state::BillingView) -> String {
-  let parts : Array[String] = []
-  if b.org != "" {
-    parts.push(b.org)
-  }
-  match b.allowance {
-    Some((_, total)) => parts.push(msg("settings_billing_original_credits", args=[("credits", format_display_credits(total))]))
-    None => parts.push(msg("settings_billing_current_balance"))
-  }
-  if b.sub_expires_ms > 0L {
-    parts.push(msg("settings_billing_subscription_expires", args=[("date", comma_app_state::medium_date(b.sub_expires_ms, is_zh()))]))
-  }
-  parts.join(" · ")
-}
-
 fn billing_non_llm_words(b : comma_app_state::BillingView) -> String {
   msg("settings_billing_non_llm_credits") + (if b.non_llm_expires_ms > 0L { " · " + msg("settings_billing_expires", args=[("date", comma_app_state::medium_date(b.non_llm_expires_ms, is_zh()))]) } else { "" })
 }
@@ -1441,7 +1451,7 @@ fn billing_periods(billing : Option[comma_app_state::BillingView], plans : Array
       }
     }
     let fits = match billing { Some(b) => match b.active { Some(a) => a.period == p; None => true }; None => true }
-    let on_sale = match billing { Some(b) => !b.subscribed || billing_plan_on_sale(b, plans); None => true }
+    let on_sale = match billing { Some(b) => billing_can_change(b, plans); None => true }
     if offered && fits && on_sale {
       available.push(p)
     }
@@ -1449,7 +1459,184 @@ fn billing_periods(billing : Option[comma_app_state::BillingView], plans : Array
   available
 }
 
+///|
+pub fn billing_balance_facts(b : comma_app_state::BillingView) -> Array[(String, String)] {
+  let rows = [
+    (msg("settings_billing_balance_subscription"), format_display_credits(b.cycle_credits) + " credits" + if b.sub_expires_ms > 0L { " · " + comma_app_state::medium_date(b.sub_expires_ms, is_zh()) } else { "" }),
+    (msg("settings_billing_permanent_packs"), format_display_credits(b.permanent_credits) + " credits"),
+  ]
+  let other = b.credits - b.cycle_credits - b.permanent_credits
+  if other > 0L {
+    rows.push((msg("settings_billing_balance_other"), format_display_credits(other) + " credits"))
+  }
+  if b.non_llm > 0L {
+    rows.push((format_display_credits(b.non_llm) + " credits", billing_non_llm_words(b)))
+  }
+  if b.pack_expiries.length() > 0 {
+    rows.push((msg("settings_billing_packs_expire"), b.pack_expiries.join(", ")))
+  }
+  rows
+}
+
+///|
+pub fn topup_field_credits(text : String) -> Int64 {
+  let s = text.trim().to_string()
+  let mut whole = 0L
+  let mut fraction = 0L
+  let mut decimals = -1
+  if s.length() == 0 || s.length() > 17 { return -1L }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 46 && decimals < 0 && i > 0 {
+      decimals = 0
+    } else if c >= 48 && c <= 57 {
+      let digit = (c - 48).to_int64()
+      if decimals < 0 {
+        whole = whole * 10L + digit
+        if whole > 9_007_199_254_740L { return -1L }
+      } else {
+        if decimals == 3 { return -1L }
+        decimals = decimals + 1
+        fraction = fraction * 10L + digit
+      }
+    } else { return -1L }
+  }
+  if decimals == 1 { fraction = fraction * 100L }
+  if decimals == 2 { fraction = fraction * 10L }
+  whole * 1000L + fraction
+}
+
+///|
+pub fn topup_field_words(n : Int64) -> String {
+  let fraction = n % 1000L
+  let whole = (n / 1000L).to_string()
+  if fraction == 0L { return whole }
+  whole + "." + (if fraction < 100L { "0" } else { "" }) + (if fraction < 10L { "0" } else { "" }) + fraction.to_string()
+}
+
 fn usage_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  c.switch_by(fn() { settings_subpage_now(.UsageBilling) }, fn(page : view::View, sub : Option[SettingsSubpage]) {
+    let back = fn() { let _ = settings_pop_subpage() }
+    match sub {
+      Some(.BillingTopup) => {
+        settings_subpage_head(page, msg("settings_usage_billing"), msg("settings_billing_auto_topup"), back~, description=msg("settings_billing_topup_charge_description"))
+        billing_topup_page(page, m)
+      }
+      Some(.BillingPacks) => {
+        settings_subpage_head(page, msg("settings_usage_billing"), msg("settings_billing_view_packs"), back~)
+        billing_packs_page(page, m)
+      }
+      Some(.BillingBalance) => {
+        settings_subpage_head(page, msg("settings_usage_billing"), msg("settings_billing_balance_details"), back~)
+        page.switch_by(fn() { m.settings_feed.get().billing }, fn(v : view::View, b : Option[comma_app_state::BillingView]) {
+          match b {
+            Some(b) if b.team is None => section(v, "", fn(card : view::View) {
+              let facts = billing_balance_facts(b)
+              for i, fact in facts {
+                row(card, fact.0, fact.1, fn(_x : view::View) { () }, last=i == facts.length() - 1)
+              }
+            })
+            _ => ()
+          }
+        })
+      }
+      _ => usage_main(page, f)
+    }
+  })
+}
+
+fn billing_packs_page(page : view::View, m : comma_app_state::AppModel) -> Unit {
+  page.switch_by(fn() { m.settings_feed.get().plans }, fn(v : view::View, plans : Array[comma_app_state::BillingPlanRow]) {
+    let packs = billing_packs(plans)
+    section(v, "", fn(card : view::View) {
+      let end = comma_app_state::month_end_utc(signals::untracked(fn() { m.clock.get() }))
+      for p in packs {
+        let price = price_words(p.currency, p.amount_minor, is_zh())
+        let credits = format_display_credits(p.credits)
+        let description = if permanent_billing_pack(p) { msg("settings_billing_permanent_pack_detail") } else {
+          msg("settings_billing_pack_detail", args=[("credits", credits), ("month", end)])
+        }
+        row(card, credits + " credits", description, fn(x : view::View) {
+          row_button(x, fn() { price }, fn() { act_do(m, .Checkout(p.key)) }, busy=fn() { m.settings_busy("billing:checkout:" + p.key) })
+        })
+      }
+      card.switch_by(fn() { m.settings_feed.get().failed }, fn(e : view::View, failure : Option[(String, String)]) {
+        match failure {
+          Some((key, code)) if key.starts_with("billing:checkout:") => error_row(e, billing_error_words(code))
+          _ => ()
+        }
+      })
+    })
+  })
+}
+
+fn billing_topup_page(page : view::View, m : comma_app_state::AppModel) -> Unit {
+  let enabled = signals::signal(false)
+  let pack = signals::signal("")
+  let threshold = ui::Field::new()
+  let cap = ui::Field::new()
+  let saved = fn() { m.settings_feed.get().billing_topup }
+  let waiting = fn() { m.settings_busy("billing:topup:read") || m.settings_busy("billing:topup:save") }
+  page.reacts(saved, fn(value : Option[comma_protocol::BillingAutoTopup]) {
+    match value {
+      Some(x) => {
+        enabled.set(x.enabled)
+        pack.set(x.pack_version)
+        threshold.set(if x.pack_version == "" { "" } else { topup_field_words(x.threshold_credits) })
+        cap.set(if x.pack_version == "" { "" } else { topup_field_words(x.monthly_cap_credits) })
+      }
+      None => ()
+    }
+  })
+  section(page, "", fn(card : view::View) {
+    card.show(fn() { saved() is Some(_) }, fn(form : view::View) {
+      let packs = fn() { billing_packs(m.settings_feed.get().plans, permanent=true) }
+      let submit = fn() { billing_topup_command(packs(), enabled.get(), threshold.text(), pack.get(), cap.text()) }
+      row(form, msg("settings_billing_topup_enable"), "", fn(x : view::View) {
+        model_toggle(x, fn() { enabled.get() }, fn(on : Bool) { enabled.set(on) }, msg("settings_billing_topup_enable"), disabled=waiting)
+      })
+      form.show(fn() { enabled.get() }, fn(fields : view::View) {
+        for entry in [("settings_billing_topup_threshold", threshold), ("settings_billing_topup_cap", cap)] {
+          let (key, field) = entry
+          let label = msg(key)
+          field_row(fields, label, "", fn(v : view::View) {
+            let _ = comma_ui::input_node(v, field, label~, disabled=waiting)
+          })
+        }
+        fields.switch_by(packs, fn(options : view::View, products : Array[comma_app_state::BillingPlanRow]) {
+          for p in products {
+            row(options, price_words(p.currency, p.amount_minor, is_zh()), format_display_credits(p.credits) + " credits", fn(x : view::View) {
+              row_button(x, fn() { msg(if pack.get() == p.package_version { "settings_billing_topup_pack_selected" } else { "settings_billing_topup_pack_select" }) },
+                fn() { pack.set(p.package_version) }, busy=waiting)
+            })
+          }
+        })
+        row(fields, msg("settings_billing_topup_default_card"), "", fn(x : view::View) {
+          row_button(x, fn() { msg("settings_manage") }, fn() { act_do(m, .OpenBillingPortal) }, busy=fn() { m.settings_busy("billing:portal") })
+        })
+      })
+      row(form, "", "", fn(x : view::View) {
+        row_button(x, fn() { msg("settings_profile_save") }, fn() {
+          match submit() {
+            Some(cmd) => act_do(m, cmd)
+            None => ()
+          }
+        }, busy=fn() { waiting() || submit() is None }, hierarchy=comma_ui::Hierarchy::Primary)
+      }, last=true)
+    })
+    card.switch_by(fn() { m.settings_feed.get().failed }, fn(e : view::View, failure : Option[(String, String)]) {
+      match failure {
+        Some(("billing:topup:read", code)) => error_row(e, billing_error_words(code), retry=fn() { act_do(m, .GetBillingTopup) })
+        Some((key, code)) if key == "billing:topup:save" || key == "billing:portal" => error_row(e, billing_error_words(code))
+        _ => ()
+      }
+    })
+    card.show(fn() { saved() is None && waiting() }, fn(v : view::View) { note_row(v, msg("settings_billing_plans_loading")) })
+  })
+}
+
+fn usage_main(c : view::View, f : Frame) -> Unit {
   let m = f.model
   let period = signals::signal("month")
   let code = ui::Field::new()
@@ -1488,8 +1675,8 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
   let busy = fn(k : String) { busy_now.get().contains(k) }
   let _ = c.box(fn(col : view::View) -> Unit {
     let _ = col.gap(view::Live::Is(comma_tokens::space_3xl))
-    col.switch_by(fn() { let x = m.settings_feed.get(); (x.billing, x.plans, x.billing_failed, x.channel, period.get()) }, fn(s : view::View, k : (Option[comma_app_state::BillingView], Array[comma_app_state::BillingPlanRow], String, String, String)) -> Unit {
-      let (billing, plans, load_failed, channel, chosen) = k
+    col.switch_by(fn() { let x = m.settings_feed.get(); (x.billing, x.plans, x.billing_failed, period.get()) }, fn(s : view::View, k : (Option[comma_app_state::BillingView], Array[comma_app_state::BillingPlanRow], String, String)) -> Unit {
+      let (billing, plans, load_failed, chosen) = k
       let _ = s.gap(view::Live::Is(comma_tokens::space_3xl))
       // (an organization pays: its own page, no plan nor credits of the person's)
       match billing {
@@ -1510,6 +1697,21 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
         match billing { Some(b) => b.subscribed && b.package_code == p.package_code && b.package_version == p.package_version; None => false }
       }
       let subscribed = match billing { Some(b) => b.subscribed; None => false }
+      section(s, msg("settings_credits_balance"), fn(card : view::View) {
+        match billing {
+          None => note_row(card, "—")
+          Some(b) => {
+            stack_row(card, msg("settings_credits_balance"), fn(x : view::View) {
+              let _ = words_node(x, fn() { format_display_credits(b.credits) + " credits" }, comma_tokens::type_title1, fn() { comma_ui::colors().text_primary }, tabular=true)
+            }, last=false)
+            row(card, msg("settings_billing_balance_details"), "", fn(x : view::View) {
+              row_button(x, fn() { msg("settings_billing_view_details") }, fn() {
+                settings_push_subpage(.UsageBilling, .BillingBalance)
+              })
+            }, last=true)
+          }
+        }
+      })
       // Your plan: what the person is on and the way to Stripe; a downgrade the renewal makes; the renewal cancelled.
       section(s, msg("settings_your_plan"), fn(card : view::View) {
         // (a plan no longer sold has no list of plans: undoing its scheduled downgrade says what went wrong here)
@@ -1539,9 +1741,7 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
               }
             }, last=!has_more && signals::untracked(plan_error) == "")
             card.show(fn() { plan_error() != "" }, fn(e : view::View) -> Unit { error_row(e, plan_error()) })
-            // (a subscription to a plan no longer sold changes to nothing: the server takes no switch from it,
-            // `plan_not_purchasable`; it keeps its plan, renewal, portal and a scheduled downgrade's undoing)
-            if b.subscribed && !billing_plan_on_sale(b, plans) {
+            if !billing_can_change(b, plans) {
               row(card, msg("settings_billing_change_plan"), msg("settings_billing_legacy_plan_note"), fn(_x : view::View) { () }, whole=true)
             }
             match b.scheduled {
@@ -1561,36 +1761,13 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
           }
         }
       })
-      // Credits balance: the balance and what is left of the grants, the non-model credits.
-      section(s, msg("settings_credits_balance"), fn(card : view::View) {
-        match billing {
-          None => note_row(card, "—")
-          Some(b) => {
-            row(card, format_display_credits(b.credits), billing_balance_words(b), fn(x : view::View) {
-              match b.allowance {
-                Some((percent, _)) => allowance_meter(x, percent)
-                None => ()
-              }
-            }, last=b.non_llm <= 0L && b.pack_expiries.length() == 0)
-            if b.non_llm > 0L {
-              row(card, format_display_credits(b.non_llm), billing_non_llm_words(b), fn(_x : view::View) { () }, last=b.pack_expiries.length() == 0)
-            }
-            // (when the credits of packs bought before expire, whether or not packs are still sold)
-            if b.pack_expiries.length() > 0 {
-              row(card, msg("settings_billing_packs_expire"), b.pack_expiries.join(", "), fn(_x : view::View) { () }, last=true)
-            }
-          }
-        }
-      })
       // Subscription plans: the period switch first, then the plans of that period.
       let available = billing_periods(billing, plans)
       let shown = if available.contains(chosen) { chosen } else if available.length() > 0 { available[0] } else { chosen }
       let sub_plans : Array[comma_app_state::BillingPlanRow] = []
       let packs : Array[comma_app_state::BillingPlanRow] = []
-      let mut hosted = false
       for p in plans {
         if p.mode == "subscription" {
-          hosted = true
           if p.period == shown {
             sub_plans.push(p)
           }
@@ -1627,7 +1804,7 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
             let plan = p
             row(card, p.name, subscription_detail(p), fn(x : view::View) {
               if is_active(plan) {
-                let _ = comma_ui::badge_node(x, fn() { msg("settings_billing_current_plan") }, tone=comma_ui::Tone::Success)
+                let _ = comma_ui::badge_node(x, fn() { msg("settings_billing_current_plan") }, tone=comma_ui::Tone::Gray)
               } else {
                 row_button(x, fn() { if pending_plan(plan.key) { opening } else { plan_action_words(plan, active) } }, fn() {
                   act_do(m, if subscribed { comma_app_state::SettingsCmd::PreviewChange(plan.key) } else { comma_app_state::SettingsCmd::Checkout(plan.key) })
@@ -1639,25 +1816,24 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
         card.show(fn() { plans_error(false) != "" }, fn(e : view::View) -> Unit { error_row(e, plans_error(false)) })
       })
       }
-      // Buy credits: one row per pack; none on sale, no card at all (the expiry of packs bought before is a balance
-      // fact, in the card above).
-      if packs.length() > 0 || (billing is None && load_failed == "") {
-      section(s, msg("settings_add_credits"), fn(card : view::View) {
-        if packs.length() == 0 {
-          let said = if billing is None && load_failed == "" { msg("settings_billing_packs_loading") } else { msg("settings_billing_packs_empty") }
-          stack_row(card, msg("settings_add_credits"), fn(x : view::View) { let _ = words_node(x, fn() { said }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true) }, last=true)
-        } else {
-          let end = comma_app_state::month_end_utc(signals::untracked(fn() { m.clock.get() }))
-          for i, p in packs {
-            let plan = p
-            let credits = format_display_credits(p.credits)
-            row(card, p.name, msg("settings_billing_pack_detail", args=[("credits", credits), ("month", end)]), fn(x : view::View) {
-              row_button(x, fn() { if pending_plan(plan.key) { opening } else { price_words(plan.currency, plan.amount_minor, is_zh()) } }, fn() { act_do(m, comma_app_state::SettingsCmd::Checkout(plan.key)) }, busy=fn() { pending_plan(plan.key) })
-            }, last=i == packs.length() - 1 && signals::untracked(fn() { plans_error(true) }) == "")
+      if packs.length() > 0 {
+        let permanent = billing_packs(packs, permanent=true).length() > 0
+        section(s, msg("settings_add_credits"), fn(card : view::View) {
+          row(card, msg(if permanent { "settings_billing_permanent_packs" } else { "settings_add_credits" }), if permanent { msg("settings_billing_permanent_pack_detail") } else { "" }, fn(x : view::View) {
+            row_button(x, fn() { msg("settings_billing_view_packs") }, fn() { settings_push_subpage(.UsageBilling, .BillingPacks) })
+          }, last=!permanent)
+          if permanent {
+            card.switch_by(fn() { match m.settings_feed.get().billing_topup { Some(t) => Some(t.enabled); None => None } }, fn(r : view::View, enabled : Option[Bool]) {
+              let status = match enabled { Some(on) => msg(if on { "settings_billing_topup_enabled" } else { "settings_billing_topup_disabled" }); None => "" }
+              row(r, msg("settings_billing_auto_topup"), status, fn(x : view::View) {
+                row_button(x, fn() { msg("settings_manage") }, fn() {
+                  settings_push_subpage(.UsageBilling, .BillingTopup)
+                  act_do(m, .GetBillingTopup)
+                })
+              }, last=true)
+            })
           }
-        }
-        card.show(fn() { plans_error(true) != "" }, fn(e : view::View) -> Unit { error_row(e, plans_error(true)) })
-      })
+        })
       }
       // Redeem credits (BillingSettings.tsx `BillingRedeemForm`): a field and Redeem (3 characters or more), the
       // outcome under them; typing again puts the outcome away.
@@ -1696,14 +1872,6 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
           })
         })
       })
-      // Comma for Teams: seats for a team, bought on its own site.
-      if hosted {
-        section(s, "Comma for Teams", fn(card : view::View) {
-          row(card, msg("settings_billing_team_seats"), msg("settings_billing_team_seats_hint"), fn(x : view::View) {
-            row_button(x, fn() { msg("settings_billing_buy_seats") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(teams_signup_url(channel, is_zh())))) })
-          }, last=true)
-        })
-      }
     })
   })
 }
@@ -4030,7 +4198,11 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
   let qcc_desktop = (m.platform == comma_app_state::Platform::MacOS || m.platform == comma_app_state::Platform::Windows) && signals::untracked(fn() { m.can("quick_chat") })
   if qcc_desktop {
     let is_win = m.platform == comma_app_state::Platform::Windows
-    let engine = fn() { m.quick_cua_engine() }
+    let win_lc_unavailable = fn() { is_win && !m.can(comma_app_state::live_control_host) }
+    let saved_engine = fn() { m.quick_cua_engine() }
+    let effective_engine = fn() {
+      if win_lc_unavailable() && saved_engine() == "live_control" { "skydive" } else { saved_engine() }
+    }
     section(c, msg("settings_debug_quick_control_computer_title"), fn(card : view::View) {
       row(card, msg("settings_debug_quick_control_computer"), msg("settings_debug_quick_control_computer_description"), fn(x : view::View) {
         pref_toggle(x, m, comma_app_state::quick_cua_pref, false, msg("settings_debug_quick_control_computer"))
@@ -4049,7 +4221,7 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
         }, error_text=if binding.2 { msg("settings_open_comma_shortcut_registration_failed") } else { "" })
       })
       row_by(card, msg("settings_debug_quick_control_computer_engine"), fn() {
-        if is_win && engine() != "skydive" {
+        if win_lc_unavailable() && saved_engine() != "skydive" {
           msg("settings_debug_quick_control_computer_engine_macos_only")
         } else {
           msg("settings_debug_quick_control_computer_engine_description")
@@ -4060,9 +4232,9 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
             ("live_control", msg("settings_debug_quick_control_computer_engine_live_control")),
             ("skydive", msg("settings_debug_quick_control_computer_engine_skydive")),
           ]
-        }, engine, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, id)) }, placeholder=msg("settings_debug_quick_control_computer_engine"), disabled_item=fn(id) { is_win && id == "live_control" })
+        }, effective_engine, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, id)) }, placeholder=msg("settings_debug_quick_control_computer_engine"), disabled_item=fn(id) { win_lc_unavailable() && id == "live_control" })
       }, last=true)
-      card.show(fn() { engine() == "skydive" }, fn(slot : view::View) -> Unit {
+      card.show(fn() { effective_engine() == "skydive" }, fn(slot : view::View) -> Unit {
         let _ = slot.box(fn(rule : view::View) -> Unit {
           let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
         })
@@ -4119,7 +4291,6 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
     let _ = slot.gap(view::Live::Is(comma_tokens::space_3xl))
     let flags = [
       ("settings_debug_proactivity_title", "settings_debug_proactivity", "settings_debug_proactivity_description", "proactivity_enabled"),
-      ("settings_debug_home_spaces_title", "settings_debug_home_spaces", "settings_debug_home_spaces_description", "home_spaces_enabled"),
     ]
     for flag in flags {
       let (head, title, about, key) = flag
@@ -4131,8 +4302,6 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
             let f = m.settings_feed.get()
             if key == "proactivity_enabled" {
               f.proactivity_enabled
-            } else if key == "home_spaces_enabled" {
-              f.home_spaces_enabled
             } else {
               f.point_to_ask_enabled
             }
@@ -6180,8 +6349,10 @@ fn avatar_crop_dialog(f : Frame) -> Unit {
 pub fn quote_words(q : comma_app_state::PlanQuote, zh : Bool) -> String {
   let due = price_words(q.currency, q.amount_minor, zh)
   match q.effect {
-    "upgrade" =>
-      if zh { "立即收取差价 " + due + "。付款成功后升档。原定降档将被取消，付款失败不自动恢复。" } else { "Pay " + due + " now. The upgrade applies after payment. This cancels any scheduled downgrade, which is not restored if payment fails." }
+    "upgrade" => {
+      let lang = if zh { comma_i18n::Locale::ZhCn } else { comma_i18n::Locale::En }
+      comma_i18n::format(lang, comma_i18n::require_key("settings_billing_upgrade_confirmation"), [("due", due)])
+    }
     "downgrade" => {
       let next = comma_app_state::medium_date(q.period_end_ms, zh)
       if zh { next + " 下次续费时降档。当前已付期间的套餐和额度保留。" } else { "The downgrade applies at your next renewal on " + next + ". Your current paid plan and credits remain available." }

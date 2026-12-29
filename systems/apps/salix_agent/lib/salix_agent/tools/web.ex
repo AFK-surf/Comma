@@ -197,7 +197,8 @@ defmodule SalixAgent.Tools.Web do
       {:ok, %{status: status}} when status in 200..299 ->
         {:error, :invalid_response}
 
-      {:ok, %{status: status}} ->
+      {:ok, %{status: status, body: body}} ->
+        report_exa_refusal(status, body)
         {:error, {:http, status}}
 
       {:error, reason} ->
@@ -459,7 +460,8 @@ defmodule SalixAgent.Tools.Web do
       {:ok, %{status: 200}} ->
         {:error, :invalid_response}
 
-      {:ok, %{status: status}} ->
+      {:ok, %{status: status, body: body}} ->
+        report_exa_refusal(status, body)
         {:error, {:http, status}}
 
       {:error, reason} ->
@@ -524,6 +526,8 @@ defmodule SalixAgent.Tools.Web do
         format_contents(resp)
 
       {:ok, %{status: 402, body: resp}} ->
+        report_exa_refusal(402, resp)
+
         safe_urls = urls |> Enum.filter(&allowed_contents_url?/1) |> Enum.uniq()
 
         case direct_fetch_contents(safe_urls, @exa_text_max_characters, []) do
@@ -532,6 +536,7 @@ defmodule SalixAgent.Tools.Web do
         end
 
       {:ok, %{status: status, body: resp}} ->
+        report_exa_refusal(status, resp)
         raise "web.read_pages: failed: http #{status}: #{error_body(resp)}"
 
       {:error, reason} ->
@@ -539,23 +544,51 @@ defmodule SalixAgent.Tools.Web do
     end
   end
 
+  # The platform pays for Exa: an exhausted or rejected account stops every
+  # member's search and page reads until an operator acts.
+  defp report_exa_refusal(status, body),
+    do: SalixAgent.PlatformServiceAccount.report("exa", status, body)
+
   defp exa_base_url do
     (SystemsRuntime.get_env(:salix_agent, :exa_base_url) || @exa_default_base_url)
     |> String.trim_trailing("/")
   end
 
   # `urls` (array or comma-separated string) or single `url`; trim + drop blanks.
-  defp parse_urls(args) do
-    raw = args["urls"] || args[:urls] || args["url"] || args[:url] || []
-
-    case raw do
-      list when is_list(list) -> Enum.map(list, &to_string/1)
-      s when is_binary(s) -> String.split(s, ",")
-      other -> [to_string(other)]
+  @doc false
+  def parse_urls(args) when is_map(args) do
+    case parse_urls_list(args["urls"] || args[:urls]) do
+      [_ | _] = urls -> urls
+      [] -> parse_single_url(args["url"] || args[:url])
     end
+  end
+
+  def parse_urls(_other), do: []
+
+  defp parse_urls_list(list) when is_list(list) do
+    list
+    |> Enum.filter(&is_binary/1)
     |> Enum.map(&String.trim/1)
     |> Enum.reject(&(&1 == ""))
   end
+
+  defp parse_urls_list(s) when is_binary(s) do
+    s
+    |> String.split(",")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+  end
+
+  defp parse_urls_list(_other), do: []
+
+  defp parse_single_url(u) when is_binary(u) do
+    case String.trim(u) do
+      "" -> []
+      trimmed -> [trimmed]
+    end
+  end
+
+  defp parse_single_url(_other), do: []
 
   # Mirror Go formatExaContentsResults: trimmed fields, omitempty semantics.
   defp format_contents(resp) when is_map(resp) do

@@ -139,3 +139,31 @@ test "point to ask: an incremental exact reply upgrades an earlier mixed_done fr
   h.shutdown()
   t.dispose()
 }
+
+test "point to ask: Home and followed thread dual delivery deduplicates and sorts canonically by (seq, message_id)" {
+  let make_seq_msg = fn(id : String, seq : Int, actor : String, text : String, root : String, sources : String) -> comma_protocol::SalixMessage {
+    let r = if root == "" { "" } else { ",\"thread_root_message_id\":\"" + root + "\"" }
+    let s = if sources == "" { "" } else { ",\"metadata\":{\"source_message_ids\":[\"" + sources + "\"]}" }
+    let raw = "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + r + s + "}"
+    match json::parse(raw) {
+      Ok(v) => match comma_protocol::decode_message(v, "$") { Ok(m) => m; Err(e) => panic(e.to_string()) }
+      Err(_) => panic("bad json")
+    }
+  }
+  let q = make_seq_msg("q-1", 10, "user", "Explain this", "", "")
+  let a1 = make_seq_msg("a-1", 11, "agent", "我看下", "q-1", "q-1")
+  let a2 = make_seq_msg("a-2", 12, "agent", "Final from thread", "q-1", "q-1")
+  let home : Array[comma_core::ChatRow] = [comma_core::ChatRow::Message(q), comma_core::ChatRow::Message(a2)]
+  let empty = comma_core::RouterThreadMessagesView::{ status: "ready", root: None, summary: None, messages: [q, a2, a1], pending: [], assistant_draft: None, has_older: false, loading_older: false, draft: "", error: None }
+  let merged = point_answer_rows(home, empty)
+  let q_before = comma_core::point_before_snapshot([comma_core::ChatRow::Message(q)])
+  let q_floor = comma_core::point_max_seq([comma_core::ChatRow::Message(q)])
+  let proj = comma_core::project_point_session(
+    q_before,
+    [comma_core::PointQuestion::{ ui_id: "ask-0", text: "Explain this", server_msg_id: Some("q-1"), before: q_before, before_max_seq: q_floor }],
+    merged,
+  )
+  debug_assert(proj.items.length() == 3, "question + 2 deduped replies: \{proj.items.length()}")
+  debug_assert(proj.items[1].id == "a-1" && proj.items[2].id == "a-2", "canonical seq order regardless of Home vs thread arrival")
+  debug_assert(proj.latest_reply_id == Some("a-2") && !proj.awaiting, "latest reply is a-2")
+}

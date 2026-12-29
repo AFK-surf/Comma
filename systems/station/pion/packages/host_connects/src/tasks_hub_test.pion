@@ -1,0 +1,561 @@
+// End-to-end loopback WS & LocalAdminServer lifecycle integration tests for SP-5a Part 2.
+
+fn sp5a_json_obj_get(v : json::JsonValue, key : String) -> Option[json::JsonValue] {
+  match v {
+    json::JsonValue::JObj(fields) => {
+      for f in fields {
+        if f.key == key {
+          return Some(f.value)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn sp5a_json_str(v : Option[json::JsonValue]) -> String {
+  match v {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn sp5a_json_int(v : Option[json::JsonValue]) -> Int64 {
+  match v {
+    Some(json::JsonValue::JInt(n)) => n
+    Some(json::JsonValue::JFloat(d)) => d.to_int64()
+    _ => -1L
+  }
+}
+
+fn sp5a_json_bool(v : Option[json::JsonValue]) -> Bool {
+  match v {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+}
+
+fn sp5a_send_rpc(
+  w : World,
+  fd : Int,
+  dec : websocket::Decoder,
+  id : String,
+  method : String,
+  params_json : String,
+) -> json::JsonValue {
+  let req = "{\"type\":\"request\",\"id\":\"" +
+  id +
+  "\",\"method\":\"" +
+  method +
+  "\",\"params\":" +
+  params_json +
+  "}"
+  assert(ws_send_server_msg(w, fd, websocket::Message::Text(req)), "send RPC " + method + " failed")
+  let raw = ws_recv_rpc_reply(w, fd, dec, 10000L)
+  match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid RPC reply JSON for " + method + ": " + e.to_string() + " raw=" + raw)
+  }
+}
+
+fn sp5a_recv_non_metadata_text(w : World, fd : Int, dec : websocket::Decoder, timeout_ms : Int64) -> String {
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  while proc::monotonic_ms(w) < deadline {
+    let rem = deadline - proc::monotonic_ms(w)
+    let txt = ws_recv_server_text(w, fd, dec, if rem > 0L { rem } else { 1L })
+    if txt.contains("\"type\":\"heartbeat\"") {
+      continue
+    }
+    return txt
+  }
+  panic("timeout waiting for non-heartbeat WS frame")
+}
+
+test "SP-5a: loopback WS handshake emits metadata (49 implemented_methods) + outbound task.hello + scoped denial" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5a-hs-") {
+    Ok(d) => d
+    Err(e) => panic("create temp dir failed: " + e.to_string())
+  }
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  // A scoped connection reports the same binary, but cannot run tasks.
+  let scoped_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+    station_config_path: fs::join(tmp, "config.json"),
+  }
+  let scoped_raw = host_runtime::encode_message_json(
+    build_metadata_message_full(scoped_cfg, false, AccessLevel::Read, SCOPE_LOCAL_FILE_READ, false, None, None),
+  )
+  let scoped_meta = match json::parse(scoped_raw) {
+    Ok(v) => v
+    Err(e) => panic("parse scoped metadata: " + e.to_string())
+  }
+  let scoped_caps = match sp5a_json_obj_get(scoped_meta, "capabilities") {
+    Some(c) => c
+    None => panic("missing scoped capabilities")
+  }
+  assert(sp5a_json_obj_get(scoped_caps, "tasks") is None, "scoped metadata must omit tasks")
+  assert(sp5a_json_obj_get(scoped_caps, "multi_session_tasks") is None, "scoped metadata must omit multi_session_tasks")
+  let scoped_methods = match sp5a_json_obj_get(scoped_caps, "implemented_methods") {
+    Some(v) => json::stringify(v)
+    None => panic("missing scoped implemented_methods")
+  }
+  for method in [
+    "task.invite",
+    "task.put",
+    "task.status",
+    "task.history",
+    "task.leave",
+    "task.posted_file",
+    "task.read",
+    "task.say",
+    "task.diff",
+    "task.pull_request",
+    "task.login_answer",
+  ] {
+    assert(scoped_methods.contains(json::stringify(json::JsonValue::JStr(method))), "missing " + method)
+    let reply = dispatch_request(w, scoped_cfg, "sc-" + method, method, json::JsonValue::JObj([]))
+    let err = msg_get_str(reply, "error")
+    assert(err.contains("is not permitted for a local_file_read station"), "scope gate for " + method + ": " + err)
+  }
+
+  let salix_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(salix_fd >= 0, "listen loopback failed")
+  let port = tcp_local_port(w, salix_fd)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:" + port.to_string(),
+    token: "sp5a-tok",
+    is_desktop_instance: true,
+    root: tmp,
+    station_config_path: fs::join(tmp, "config.json"),
+    conn_scope: "",
+    reconnect: false,
+  }
+  let conn = match start_own_connector(w, cfg) {
+    Ok(h) => h
+    Err(e) => panic("start_own_connector failed: " + e)
+  }
+
+  let (cfd, _, dec) = ws_accept_salix(w, salix_fd)
+  assert(
+    ws_send_server_msg(
+      w,
+      cfd,
+      websocket::Message::Text(
+        "{\"type\":\"connected\",\"connector_run_id\":\"run-sp5a-1\",\"binary_streams\":false}",
+      ),
+    ),
+    "send connected failed",
+  )
+
+  // Frame 1: initial metadata with task readiness and exactly 49 implemented_methods.
+  let meta_raw = sp5a_recv_non_metadata_text(w, cfd, dec, 10000L)
+  let meta_json = match json::parse(meta_raw) {
+    Ok(v) => v
+    Err(e) => panic("parse metadata failed: " + e.to_string() + " raw=" + meta_raw)
+  }
+  assert(sp5a_json_str(sp5a_json_obj_get(meta_json, "type")) == "metadata", "expected metadata first: " + meta_raw)
+  let caps = match sp5a_json_obj_get(meta_json, "capabilities") {
+    Some(c) => c
+    None => panic("missing capabilities: " + meta_raw)
+  }
+  assert(sp5a_json_obj_get(caps, "tasks") is Some(json::JsonValue::JInt(2L)), "tasks v2")
+  assert(sp5a_json_obj_get(caps, "multi_session_tasks") is Some(json::JsonValue::JBool(true)), "multi-session readiness")
+  match sp5a_json_obj_get(caps, "implemented_methods") {
+    Some(json::JsonValue::JArr(arr)) => {
+      assert(json::stringify(json::JsonValue::JArr(arr)) == scoped_methods, "implemented_methods differ by scope")
+      assert(arr.length() == 49, "expected 49 implemented_methods, got " + arr.length().to_string() + ": " + meta_raw)
+    }
+    _ => panic("missing implemented_methods array: " + meta_raw)
+  }
+  assert(meta_raw.contains("\"task.posted_file\""), "missing task.posted_file")
+  assert(meta_raw.contains("\"task.login_answer\""), "missing task.login_answer")
+  assert(meta_raw.contains("\"task.say\""), "missing task.say")
+  assert(meta_raw.contains("\"task.read\""), "missing task.read")
+  assert(meta_raw.contains("\"task.diff\""), "missing task.diff")
+  assert(meta_raw.contains("\"task.pull_request\""), "missing task.pull_request")
+
+  // Frame 2: outbound task.hello immediately after metadata.
+  let hello_raw = ws_recv_rpc_reply(w, cfd, dec, 10000L)
+  let hello_json = match json::parse(hello_raw) {
+    Ok(v) => v
+    Err(e) => panic("parse task.hello failed: " + e.to_string() + " raw=" + hello_raw)
+  }
+  assert(sp5a_json_str(sp5a_json_obj_get(hello_json, "type")) == "request", "expected request frame: " + hello_raw)
+  assert(sp5a_json_str(sp5a_json_obj_get(hello_json, "method")) == "task.hello", "expected task.hello: " + hello_raw)
+  let hparams = match sp5a_json_obj_get(hello_json, "params") {
+    Some(p) => p
+    None => panic("missing task.hello params: " + hello_raw)
+  }
+  assert(sp5a_json_str(sp5a_json_obj_get(hparams, "method")) == "task.hello", "missing params.method: " + hello_raw)
+  match sp5a_json_obj_get(hparams, "tasks") {
+    Some(json::JsonValue::JArr(tasks_arr)) => assert(tasks_arr.length() == 0, "expected empty initial tasks: " + hello_raw)
+    _ => panic("missing params.tasks array: " + hello_raw)
+  }
+
+  // Acknowledge task.hello like Salix does so connection stays clean.
+  let hello_id = sp5a_json_str(sp5a_json_obj_get(hello_json, "id"))
+  let _ = ws_send_server_msg(w, cfd, websocket::Message::Text("{\"type\":\"response\",\"id\":\"" + hello_id + "\",\"result\":{}}"))
+
+  tcp_close(w, cfd)
+  conn.stop_and_join()
+  tcp_close(w, salix_fd)
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "SP-5a: real WS RPC full round-trip (invite, put, status, history, leave, gone) and reconnect task.hello" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5a-rpc-") {
+    Ok(d) => d
+    Err(e) => panic("create temp dir failed: " + e.to_string())
+  }
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let salix_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(salix_fd >= 0, "listen loopback failed")
+  let port = tcp_local_port(w, salix_fd)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:" + port.to_string(),
+    token: "sp5a-rpc-tok",
+    root: tmp,
+    station_config_path: fs::join(tmp, "config.json"),
+    conn_scope: "",
+    reconnect: false,
+  }
+  let conn = match start_own_connector(w, cfg) {
+    Ok(h) => h
+    Err(e) => panic("start_own_connector failed: " + e)
+  }
+
+  let (cfd, _, dec) = ws_accept_salix(w, salix_fd)
+  assert(
+    ws_send_server_msg(
+      w,
+      cfd,
+      websocket::Message::Text("{\"type\":\"connected\",\"connector_run_id\":\"run-rpc-1\",\"binary_streams\":false}"),
+    ),
+    "send connected failed",
+  )
+  // Consume initial metadata and task.hello.
+  let _ = sp5a_recv_non_metadata_text(w, cfd, dec, 10000L)
+  let hello1 = ws_recv_rpc_reply(w, cfd, dec, 10000L)
+  assert(hello1.contains("\"method\":\"task.hello\""), "expected task.hello: " + hello1)
+
+  // 1. task.invite negative cases: missing task & join without primary.
+  let err_missing = sp5a_send_rpc(w, cfd, dec, "r1", "task.invite", "{}")
+  assert(sp5a_json_str(sp5a_json_obj_get(err_missing, "type")) == "error", "expected error for missing task")
+  assert(
+    sp5a_json_str(sp5a_json_obj_get(err_missing, "error")).contains("task is required"),
+    "expected 'task is required', got: " + host_runtime::stringify_ecma_json(err_missing),
+  )
+
+  let err_join = sp5a_send_rpc(w, cfd, dec, "r2", "task.invite", "{\"start\":{},\"task\":\"t-no-primary\",\"join\":true}")
+  assert(sp5a_json_str(sp5a_json_obj_get(err_join, "type")) == "error", "expected error for join without primary")
+  assert(
+    sp5a_json_str(sp5a_json_obj_get(err_join, "error")).contains("no_active_primary"),
+    "expected 'no_active_primary', got: " + host_runtime::stringify_ecma_json(err_join),
+  )
+
+  // 2. task.invite success.
+  let inv = sp5a_send_rpc(w, cfd, dec, "r3", "task.invite", "{\"start\":{},\"task\":\"t-e2e-1\"}")
+  assert(sp5a_json_str(sp5a_json_obj_get(inv, "type")) == "response", "invite failed: " + host_runtime::stringify_ecma_json(inv))
+  let inv_res = match sp5a_json_obj_get(inv, "result") {
+    Some(r) => r
+    None => panic("missing invite result")
+  }
+  assert(sp5a_json_str(sp5a_json_obj_get(inv_res, "slot")) == "lead", "expected lead slot")
+  assert(sp5a_json_str(sp5a_json_obj_get(inv_res, "session")) != "", "expected non-empty session")
+
+  // 3. task.put unknown task -> { unknown: true, gone: true }.
+  let put_unk = sp5a_send_rpc(w, cfd, dec, "r4", "task.put", "{\"task\":\"t-does-not-exist\",\"through\":1,\"messages\":[]}")
+  let unk_res = match sp5a_json_obj_get(put_unk, "result") {
+    Some(r) => r
+    None => panic("missing unknown put result")
+  }
+  assert(sp5a_json_bool(sp5a_json_obj_get(unk_res, "unknown")), "expected unknown:true")
+  assert(sp5a_json_bool(sp5a_json_obj_get(unk_res, "gone")), "expected gone:true")
+
+  // 4. Queue a manual delivery for the pre-turn status and history checks with answered watermark=1.
+  let put_ok = sp5a_send_rpc(
+    w,
+    cfd,
+    dec,
+    "r5",
+    "task.put",
+    "{\"task\":\"t-e2e-1\",\"through\":2,\"auto_run\":false,\"answered\":1,\"messages\":[{\"seq\":1,\"text\":\"old\",\"author\":{\"kind\":\"user\",\"id\":\"u1\"}},{\"seq\":2,\"text\":\"new\",\"author\":{\"kind\":\"user\",\"id\":\"u1\"}}]}",
+  )
+  assert(sp5a_json_str(sp5a_json_obj_get(put_ok, "type")) == "response", "put failed: " + host_runtime::stringify_ecma_json(put_ok))
+  let put_res = match sp5a_json_obj_get(put_ok, "result") {
+    Some(r) => r
+    None => panic("missing put result")
+  }
+  assert(sp5a_json_int(sp5a_json_obj_get(put_res, "through")) == 2L, "expected through=2")
+
+  // 5. task.status: active slot with pending=1 (seq=1 <= answered=1 skipped) and slots array.
+  let st1 = sp5a_send_rpc(w, cfd, dec, "r6", "task.status", "{\"task\":\"t-e2e-1\"}")
+  let st1_res = match sp5a_json_obj_get(st1, "result") {
+    Some(r) => r
+    None => panic("missing status result")
+  }
+  assert(sp5a_json_str(sp5a_json_obj_get(st1_res, "state")) == "idle", "expected idle state: " + host_runtime::stringify_ecma_json(st1))
+  assert(sp5a_json_int(sp5a_json_obj_get(st1_res, "pending")) == 1L, "expected pending=1: " + host_runtime::stringify_ecma_json(st1))
+  match sp5a_json_obj_get(st1_res, "slots") {
+    Some(json::JsonValue::JArr(slots)) => assert(slots.length() == 1, "expected 1 slot")
+    _ => panic("expected slots JSON array: " + host_runtime::stringify_ecma_json(st1))
+  }
+
+  // 6. task.history before any turn has run.
+  let hist = sp5a_send_rpc(w, cfd, dec, "r7", "task.history", "{\"task\":\"t-e2e-1\"}")
+  let hist_res = match sp5a_json_obj_get(hist, "result") {
+    Some(r) => r
+    None => panic("missing history result")
+  }
+  match sp5a_json_obj_get(hist_res, "entries") {
+    Some(json::JsonValue::JArr(entries)) => assert(entries.length() == 0, "input messages are not execution history")
+    _ => panic("missing history entries array")
+  }
+
+  // 7. task.leave -> task.status becomes gone, subsequent task.put returns { gone: true }.
+  let lv = sp5a_send_rpc(w, cfd, dec, "r8", "task.leave", "{\"task\":\"t-e2e-1\"}")
+  assert(sp5a_json_str(sp5a_json_obj_get(lv, "type")) == "response", "leave failed")
+
+  let st_gone = sp5a_send_rpc(w, cfd, dec, "r9", "task.status", "{\"task\":\"t-e2e-1\"}")
+  let st_gone_res = match sp5a_json_obj_get(st_gone, "result") {
+    Some(r) => r
+    None => panic("missing gone status result")
+  }
+  assert(sp5a_json_str(sp5a_json_obj_get(st_gone_res, "state")) == "gone", "expected gone after leave")
+  assert(sp5a_json_int(sp5a_json_obj_get(st_gone_res, "pending")) == 0L, "expected pending=0 after leave")
+
+  let put_gone = sp5a_send_rpc(w, cfd, dec, "r10", "task.put", "{\"task\":\"t-e2e-1\",\"through\":3,\"messages\":[]}")
+  let put_gone_res = match sp5a_json_obj_get(put_gone, "result") {
+    Some(r) => r
+    None => panic("missing gone put result")
+  }
+  assert(sp5a_json_bool(sp5a_json_obj_get(put_gone_res, "gone")), "expected gone:true after leave")
+
+  // 8. Invite & put a second task so a fresh connection's task.hello reports { task: "t-e2e-2", fetched: 3 }.
+  let inv2 = sp5a_send_rpc(w, cfd, dec, "r11", "task.invite", "{\"start\":{},\"task\":\"t-e2e-2\"}")
+  assert(sp5a_json_str(sp5a_json_obj_get(inv2, "type")) == "response", "invite2 failed")
+  let put2 = sp5a_send_rpc(w, cfd, dec, "r12", "task.put", "{\"task\":\"t-e2e-2\",\"through\":3,\"messages\":[]}")
+  assert(sp5a_json_str(sp5a_json_obj_get(put2, "type")) == "response", "put2 failed")
+
+  tcp_close(w, cfd)
+  conn.stop_and_join()
+
+  // Reconnect a fresh connector sharing the SAME data_dir & StationDataHub and check task.hello.
+  let conn2 = match start_own_connector(w, cfg) {
+    Ok(h) => h
+    Err(e) => panic("start_own_connector 2 failed: " + e)
+  }
+  let (cfd2, _, dec2) = ws_accept_salix(w, salix_fd)
+  let _ = ws_send_server_msg(
+    w,
+    cfd2,
+    websocket::Message::Text("{\"type\":\"connected\",\"connector_run_id\":\"run-rpc-2\",\"binary_streams\":false}"),
+  )
+  let _ = sp5a_recv_non_metadata_text(w, cfd2, dec2, 10000L)
+  let hello2 = ws_recv_rpc_reply(w, cfd2, dec2, 10000L)
+  assert(hello2.contains("\"method\":\"task.hello\""), "expected task.hello on reconnect: " + hello2)
+  assert(hello2.contains("\"task\":\"t-e2e-2\""), "expected t-e2e-2 in task.hello: " + hello2)
+  assert(hello2.contains("\"fetched\":3"), "expected fetched:3 in task.hello: " + hello2)
+  assert(!hello2.contains("\"t-e2e-1\""), "left task t-e2e-1 must not appear in task.hello: " + hello2)
+
+  tcp_close(w, cfd2)
+  conn2.stop_and_join()
+  tcp_close(w, salix_fd)
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "SP-5a: LocalAdminServer host lifecycle (200 Bearer, 401 unauthorized, clean stop->join->close removes address)" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5a-la-") {
+    Ok(d) => d
+    Err(e) => panic("create temp dir failed: " + e.to_string())
+  }
+  let instances = fs::join(fs::join(tmp,"connector"),"instances")
+  assert(fs::create_dir_all(w,instances) is Ok(_),"create instances")
+  assert(fs::write_file(w,fs::join(instances,"a.json"),"{\"comma\":{\"workspace_id\":\"ws-example\"}}".to_bytes()) is Ok(_),"configure workspace")
+  let hub_guard = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let addr = hub_guard.local_admin_address()
+  assert(addr != "", "expected non-empty local-admin address")
+
+  let addr_path = station_tasks_core::local_admin_address_path(tmp)
+  let tok_path = station_tasks_core::local_admin_token_path(tmp)
+  let addr_file = match fs::read_file(w, addr_path) {
+    Ok(b) => b.to_string().trim().to_string()
+    Err(e) => panic("read local-admin.address failed: " + e.to_string())
+  }
+  assert(addr_file == addr, "address file mismatch: " + addr_file + " vs " + addr)
+  let token = match fs::read_file(w, tok_path) {
+    Ok(b) => b.to_string().trim().to_string()
+    Err(e) => panic("read local-admin.token failed: " + e.to_string())
+  }
+  assert(token.length() == 64, "expected 64-char hex token, got len=" + token.length().to_string())
+
+  // 1. Missing Authorization header -> 401.
+  let no_auth = match station_tasks_core::local_admin_client_exchange(
+    addr,
+    "GET /local/accounts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  ) {
+    Ok(r) => r
+    Err(e) => panic("unauth exchange failed: " + e)
+  }
+  assert(no_auth.starts_with("HTTP/1.1 401"), "expected 401 without token: " + no_auth)
+
+  // 2. Wrong Bearer token -> 401.
+  let bad_auth = match station_tasks_core::local_admin_client_exchange(
+    addr,
+    "GET /local/accounts HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
+  ) {
+    Ok(r) => r
+    Err(e) => panic("bad-auth exchange failed: " + e)
+  }
+  assert(bad_auth.starts_with("HTTP/1.1 401"), "expected 401 with bad token: " + bad_auth)
+
+  // 3. Valid Bearer token -> 200 JSON.
+  let ok_auth = match station_tasks_core::local_admin_client_exchange(
+    addr,
+    "GET /local/accounts HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+    token +
+    "\r\nConnection: close\r\n\r\n",
+  ) {
+    Ok(r) => r
+    Err(e) => panic("auth exchange failed: " + e)
+  }
+  assert(ok_auth.starts_with("HTTP/1.1 200"), "expected 200 with valid token: " + ok_auth)
+  assert(ok_auth.contains("application/json"), "expected json content-type: " + ok_auth)
+
+  assert(ok_auth.contains("ws-example"), "configured workspace visible")
+  let change = station_tasks_core::local_admin_client_exchange(addr, "POST /local/accounts/ws-example/codex/sign-in HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + token + "\r\nContent-Length: 0\r\n\r\n").unwrap_or("")
+  assert(change.starts_with("HTTP/1.1 501") && change.contains("not_implemented"), "unsupported account change")
+
+  // 4. Clean stop -> join -> close (idempotent) removes local-admin.address and closes transport.
+  hub_guard.stop_and_join()
+  hub_guard.stop_and_join()
+  match fs::stat(w, addr_path) {
+    Ok(_) => panic("local-admin.address must be removed after stop_and_join")
+    Err(_) => ()
+  }
+  match station_tasks_core::local_admin_client_exchange(
+    addr,
+    "GET /local/accounts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  ) {
+    Ok(r) => panic("expected transport closed after stop_and_join, got: " + r)
+    Err(_) => ()
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "sp5b an old lease cannot settle or remove a request on the replacement connection" {
+  let bridge = task_bridge()
+  let q : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let old = bridge.activate("peer", q, wk, 1L)
+  let fresh = bridge.activate("peer", q, wk, 1L)
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  bridge.routes.with_lock(fn(routes) {
+    match routes.get("peer") {
+      Some(r) => r.pending.with_lock(fn(m){ m.set("id", reply) })
+      None => panic("missing route")
+    }
+  })
+  let refusal = host_runtime::connector_message([
+    json::field("id", json::JsonValue::JStr("id")),
+    json::field("type", json::JsonValue::JStr("error")),
+    json::field("error", json::JsonValue::JStr("refused")),
+  ], None)
+  bridge.complete("peer", old, refusal)
+  assert(!bridge.disconnect("peer", old), "old lease revoked a replacement")
+  assert(reply.recv_timeout(0L) is Err(_), "old lease settled request")
+  bridge.complete("peer", fresh, refusal)
+  assert(reply.recv_timeout(50L) is Ok(Some(Err("refused"))), "missing terminal refusal")
+}
+
+test "sp5b done counts Unicode letters and numbers but not punctuation" {
+  assert(valid_done("已验证任务回帖"), "Chinese evidence")
+  assert(valid_done("αβγ١٢٣"), "letters and numbers")
+  assert(!valid_done("做完了"), "generic completion")
+  assert(!valid_done("完成啦！！！😀😀😀"), "symbols do not count")
+  assert(!valid_done("ALL finished!"), "generic English completion")
+}
+
+test "sp5b failed admin startup releases the pump and permits a clean restart" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5b-admin-") {
+    Ok(dir) => dir
+    Err(e) => panic(e.to_string())
+  }
+  let invalid = fs::join(fs::join(tmp, "run"), "local-admin.address")
+  assert(fs::create_dir_all(w, invalid) is Ok(_), "create invalid address")
+  assert(start_station_tasks_hub(w, tmp) is Err(_), "must fail to publish address")
+  assert(fs::remove_all(w, invalid) is Ok(_), "clear invalid address")
+  match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g.stop_and_join()
+    Err(e) => panic(e)
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "sp5b replacement reports ready before ownership and retries without a connector event" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5b-owner-") {
+    Ok(dir) => dir
+    Err(e) => panic(e.to_string())
+  }
+  let previous = match station_tasks_core::TaskDb::open(w, tmp) {
+    Ok(db) => db
+    Err(e) => panic(e)
+  }
+  assert(previous.try_acquire_ownership() is Ok(true), "initial owner")
+  let replacement = match start_station_tasks_hub(w, tmp) {
+    Ok(g) => g
+    Err(e) => panic(e)
+  }
+  previous.release_ownership()
+  let delay : Channel[Unit] = Channel::new(1)
+  let _ = delay.recv_timeout(500L)
+  assert(previous.try_acquire_ownership() is Ok(false), "replacement did not acquire ownership")
+  replacement.stop_and_join()
+  assert(previous.try_acquire_ownership() is Ok(true), "replacement did not release ownership")
+  let _ = previous.close()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "sp5b access downgrade retires only the current peer lease and closes outstanding replies" {
+  let bridge = task_bridge()
+  let q : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let lease = bridge.activate("peer", q, wk, 1L)
+  let other = bridge.activate("other", q, wk, 1L)
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  bridge.routes.with_lock(fn(routes) {
+    match routes.get("peer") {
+      Some(r) => r.pending.with_lock(fn(m) { m.set("pending", reply) })
+      None => panic("missing route")
+    }
+  })
+  assert(bridge.disconnect("peer", lease), "missing cancellation")
+  assert(reply.recv_timeout(50L) is Ok(None), "post still waiting")
+  assert(!bridge.disconnect("peer", lease), "duplicate cancellation")
+  assert(bridge.disconnect("other", other), "unrelated peer was revoked")
+}

@@ -31,10 +31,12 @@ Neither returns replies, search, or timelines.
 ## Video
 
 Public tweet videos can be fetched in the cloud or with
-`yt-dlp -o "%(id)s.%(ext)s" <tweet url>`. Run `yt-dlp` with `env.exec` on the
-user's device (adding `--cookies-from-browser chrome` when needed) for protected
-or sensitive media, or when the user asks to save directly to their computer.
-Follow the download delivery rule in `service-access/SKILL.md`.
+`yt-dlp -S "vcodec:h264,res,acodec:m4a" --merge-output-format mp4 -o "%(id)s.%(ext)s" <tweet url>`.
+Run `yt-dlp` with `env.exec` on the user's device (adding
+`--cookies-from-browser chrome` when needed) for protected or sensitive media,
+or when the user asks to save directly to their computer. Verify H.264/AAC MP4
+(and remux/transcode with `+faststart` if needed) and follow the download
+delivery rule in `service-access/SKILL.md`.
 
 ## Replies, threads, search, and posting
 

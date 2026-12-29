@@ -4,7 +4,7 @@ defmodule Comma.Billing.HostedModelsTest do
   import ExUnit.CaptureLog
 
   alias BillingCore.HostedModels, as: Policies
-  alias Comma.Billing.HostedModels
+  alias Comma.Billing.{HostedModels, PricingV1}
 
   @restricted "ba_hosted_personal"
   @legacy "ba_hosted_legacy"
@@ -55,6 +55,51 @@ defmodule Comma.Billing.HostedModelsTest do
               ] do
         assert {:error, :model_not_in_plan} = admit(@restricted, provider, model),
                "#{provider} #{model}"
+      end
+    end)
+  end
+
+  test "catalog model resolves DeepSeek Flash failover routes" do
+    assert HostedModels.catalog_model("openrouter", "~deepseek/deepseek-flash-latest") ==
+             "deepseek-flash"
+
+    assert HostedModels.catalog_model(
+             "fireworks",
+             "accounts/fireworks/routers/deepseek-flash-latest"
+           ) == "deepseek-flash"
+
+    assert HostedModels.catalog_model("fireworks", "unknown-model") == nil
+  end
+
+  test "both Personal catalog versions use the required DeepSeek Flash allowlist" do
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(PricingV1.catalog())
+
+    for version <- ["2026-12-monthly", "2026-12-29-monthly"] do
+      account = "ba_personal_" <> version
+      account!(account, "comma_personal", version)
+      assert :ok = admit(account, "deepseek", "deepseek-flash")
+      assert {:error, :model_not_in_plan} = admit(account, "openai", "gpt-5.5")
+    end
+
+    account!("ba_personal_conflict", "comma_personal", "2026-12-29-monthly")
+    put_subscription!("ba_personal_conflict", "comma_pro", "hosted-test-v1")
+
+    capture_log(fn ->
+      assert {:error, :hosted_model_policy_conflict} =
+               admit("ba_personal_conflict", "deepseek", "deepseek-flash")
+    end)
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "DELETE FROM billing_hosted_model_policies WHERE key = 'package:comma_personal'",
+      []
+    )
+
+    capture_log(fn ->
+      for version <- ["2026-12-monthly", "2026-12-29-monthly"],
+          {provider, model} <- [{"deepseek", "deepseek-flash"}, {"openai", "gpt-5.5"}] do
+        assert {:error, :hosted_model_policy_missing} =
+                 admit("ba_personal_" <> version, provider, model)
       end
     end)
   end
@@ -195,7 +240,7 @@ defmodule Comma.Billing.HostedModelsTest do
     )
   end
 
-  defp account!(account_id, package_code) do
+  defp account!(account_id, package_code, version \\ "hosted-test-v1") do
     Ecto.Adapters.SQL.query!(
       BillingCore.Repo,
       """
@@ -205,6 +250,12 @@ defmodule Comma.Billing.HostedModelsTest do
       [account_id]
     )
 
+    put_subscription!(account_id, package_code, version)
+  end
+
+  defp put_subscription!(account_id, package_code, version) do
+    id = "sub_" <> account_id <> "_" <> package_code
+
     Ecto.Adapters.SQL.query!(
       BillingCore.Repo,
       """
@@ -212,10 +263,10 @@ defmodule Comma.Billing.HostedModelsTest do
         id, billing_account_id, surface, product_owner_type, product_owner_id,
         package_code, package_version, source_type, source_id, source_event_id,
         idempotency_key, status
-      ) VALUES ('sub_' || $1, $1, 'comma', 'workspace', $1, $2, 'hosted-test-v1',
-        'stripe_subscription', 'sub_' || $1, 'sub_' || $1, 'sub_' || $1, 'active')
+      ) VALUES ($4, $1, 'comma', 'workspace', $1, $2, $3,
+        'stripe_subscription', $4, $4, $4, 'active')
       """,
-      [account_id, package_code]
+      [account_id, package_code, version, id]
     )
   end
 end

@@ -1705,6 +1705,2728 @@ defmodule SalixStore.TriageProductRuntimeTest do
              )
   end
 
+  test "merge_entry_ids atomically deduplicates 3 entries with lossless source union, optional new source, exact subset collision, validation, isolation, retired watermark, and >20 source cap" do
+    mk = fn subject, value, ref, ts_ms ->
+      %{
+        "kind" => "decision",
+        "subject" => subject,
+        "value" => value,
+        "confidence" => "explicit",
+        "source_refs" => [ref],
+        "source_attribution" => [
+          %{
+            "source_ref" => ref,
+            "actor_id" => "router:a1",
+            "message_ts" => ts_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+            "ts_verified" => true
+          }
+        ]
+      }
+    end
+
+    t0 = 1_765_000_000_000
+
+    assert {:ok,
+            %{"entries" => [%{"entry_id" => id1}, %{"entry_id" => id2}, %{"entry_id" => id3}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-seed", [
+               mk.("周报模板 A", "三段结构", "ref://1", t0 + 1_000),
+               mk.("周报模板 B", "三段结构禁日志", "ref://2", t0 + 3_000),
+               mk.("周报模板 C", "周五三段结构", "ref://3", t0 + 2_000)
+             ])
+
+    # 1. Pure dedup (source_refs: []) preserves all 3 sources and max watermark (t0 + 3_000)
+    assert {:ok,
+            %{
+              "active_count" => 1,
+              "entries" => [
+                %{
+                  "entry_id" => merged_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^id1,
+                  "superseded_entry_ids" => [^id1, ^id2, ^id3]
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-dedup", [
+               %{
+                 "kind" => "decision",
+                 "subject" => "客户周报规范",
+                 "value" => "周五三段结构，禁贴原始日志",
+                 "confidence" => "explicit",
+                 "source_refs" => [],
+                 "source_attribution" => [],
+                 "merge_entry_ids" => [id1, id2, id3]
+               }
+             ])
+
+    assert {:ok, [active_row]} = TriageProductRuntime.list_active_context("project-1")
+    assert active_row.entry_id == merged_id
+    assert active_row.payload["source_refs"] == ["ref://1", "ref://2", "ref://3"]
+    assert length(active_row.payload["source_attribution"]) == 3
+    assert active_row.payload["evidence_at_ms"] == t0 + 3_000
+
+    # 2. Merge + 1 new Slack source preserves all 4 sources and advances watermark
+    assert {:ok, %{"entries" => [%{"entry_id" => id4}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-seed4", [
+               mk.("周报补充", "外发前需人工确认", "ref://4", t0 + 4_000)
+             ])
+
+    slack_ref = "slack://T1/C1/1765000010/1"
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => merged_id2,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_ids" => [^merged_id, ^id4]
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-dedup-plus-new",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "客户周报规范",
+                   "value" => "周五三段结构，禁贴原始日志，外发前人工确认",
+                   "confidence" => "explicit",
+                   "source_refs" => [slack_ref],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => slack_ref,
+                       "actor_id" => "U1",
+                       "message_ts" =>
+                         (t0 + 10_000)
+                         |> DateTime.from_unix!(:millisecond)
+                         |> DateTime.to_iso8601(),
+                       "ts_verified" => true
+                     }
+                   ],
+                   "merge_entry_ids" => [merged_id, id4]
+                 }
+               ]
+             )
+
+    assert {:ok, [active_row2]} = TriageProductRuntime.list_active_context("project-1")
+    assert active_row2.entry_id == merged_id2
+
+    assert active_row2.payload["source_refs"] == [
+             "ref://1",
+             "ref://2",
+             "ref://3",
+             "ref://4",
+             slack_ref
+           ]
+
+    assert active_row2.payload["evidence_at_ms"] == t0 + 10_000
+
+    # 3. Exact subset collision: target A already holds all refs of A union B -> keep A, supersede B
+    assert {:ok, %{"entries" => [%{"entry_id" => sub_b}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-sub-b", [
+               mk.("周报旧副本", "旧副本", "ref://1", t0 + 1_000)
+             ])
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^merged_id2,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^sub_b,
+                  "superseded_entry_ids" => [^sub_b]
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-exact", [
+               %{
+                 "kind" => "decision",
+                 "subject" => "客户周报规范",
+                 "value" => "周五三段结构，禁贴原始日志，外发前人工确认",
+                 "confidence" => "explicit",
+                 "source_refs" => [],
+                 "source_attribution" => [],
+                 "merge_entry_ids" => [merged_id2, sub_b]
+               }
+             ])
+
+    assert {:ok, [%{entry_id: ^merged_id2}]} =
+             TriageProductRuntime.list_active_context("project-1")
+
+    # 4. Validation: mutual exclusion, <2 IDs, duplicate IDs, empty source_refs without merge_entry_ids
+    for invalid_cand <- [
+          %{
+            "kind" => "decision",
+            "subject" => "X",
+            "value" => "Y",
+            "confidence" => "explicit",
+            "source_refs" => [],
+            "supersedes_entry_id" => merged_id2,
+            "merge_entry_ids" => [merged_id2, id1]
+          },
+          %{
+            "kind" => "decision",
+            "subject" => "X",
+            "value" => "Y",
+            "confidence" => "explicit",
+            "source_refs" => [],
+            "merge_entry_ids" => [merged_id2]
+          },
+          %{
+            "kind" => "decision",
+            "subject" => "X",
+            "value" => "Y",
+            "confidence" => "explicit",
+            "source_refs" => [],
+            "merge_entry_ids" => [merged_id2, merged_id2]
+          },
+          %{
+            "kind" => "decision",
+            "subject" => "X",
+            "value" => "Y",
+            "confidence" => "explicit",
+            "source_refs" => []
+          }
+        ] do
+      assert {:error, :invalid} =
+               TriageProductRuntime.record_group_triage_context(
+                 "project-1",
+                 "agent-1",
+                 "m-invalid",
+                 [invalid_cand]
+               )
+    end
+
+    # 5. Atomicity & isolation: missing/closed/cross-project/unlisted-slot-occupant -> stale_ignored with 0 mutation
+    assert {:ok, %{"entries" => [%{"entry_id" => other_proj_id}]}} =
+             TriageProductRuntime.record_group_triage_context("project-2", "agent-1", "m-p2", [
+               mk.("其他项目", "其他项目规则", "ref://p2", t0 + 1_000)
+             ])
+
+    assert {:ok, %{"entries" => [%{"entry_id" => occ_a}, %{"entry_id" => occ_b}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-occ", [
+               mk.("独立条目 A", "A", "ref://occ-a", t0 + 1_000),
+               mk.("独立条目 B", "B", "ref://occ-b", t0 + 2_000)
+             ])
+
+    for bad_merge <- [
+          # missing target
+          [merged_id2, "nonexistent-id"],
+          # already superseded target (id1)
+          [merged_id2, id1],
+          # cross-project target
+          [merged_id2, other_proj_id]
+        ] do
+      assert {:ok, %{"entries" => [%{"disposition" => "stale_ignored", "state" => "ignored"}]}} =
+               TriageProductRuntime.record_group_triage_context(
+                 "project-1",
+                 "agent-1",
+                 "m-bad-atomic",
+                 [
+                   %{
+                     "kind" => "decision",
+                     "subject" => "客户周报规范",
+                     "value" => "不应写入",
+                     "confidence" => "explicit",
+                     "source_refs" => [],
+                     "source_attribution" => [],
+                     "merge_entry_ids" => bad_merge
+                   }
+                 ]
+               )
+    end
+
+    # Target slot occupied by merged_id2 which is NOT in merge_entry_ids [occ_a, occ_b]
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^merged_id2,
+                  "disposition" => "stale_ignored",
+                  "state" => "ignored"
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-unlisted-slot",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "客户周报规范",
+                   "value" => "不应挤占已有槽位",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [occ_a, occ_b]
+                 }
+               ]
+             )
+
+    # All 3 active entries in project-1 remain intact
+    assert {:ok, intact} = TriageProductRuntime.list_active_context("project-1")
+    assert Enum.sort(Enum.map(intact, & &1.entry_id)) == Enum.sort([merged_id2, occ_a, occ_b])
+
+    # 6a. Retired-slot watermark protection: cannot merge older entries into a slot retired at higher ts
+    assert {:ok, %{"entries" => [%{"entry_id" => high_id}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-high", [
+               mk.("退役高水位槽", "高水位", "ref://high", t0 + 50_000)
+             ])
+
+    assert {:ok, %{"state" => "resolved"}} =
+             TriageProductRuntime.resolve_project_context("project-1", "agent-1", high_id,
+               reason: "obsolete"
+             )
+
+    assert {:ok, %{"entries" => [%{"disposition" => "stale_ignored", "state" => "ignored"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-retired-stale",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "退役高水位槽",
+                   "value" => "旧水位尝试写回",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [occ_a, occ_b]
+                 }
+               ]
+             )
+
+    # 6b. >20 sources truncation preserves max watermark even if the highest-ts ref is past index 20
+    mk_multi = fn subj, prefix, start_i, count, ts_fn ->
+      refs = for i <- start_i..(start_i + count - 1), do: "ref://#{prefix}-#{i}"
+
+      attrs =
+        for {ref, idx} <- Enum.with_index(refs) do
+          %{
+            "source_ref" => ref,
+            "actor_id" => "router:a1",
+            "message_ts" =>
+              ts_fn.(idx) |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+            "ts_verified" => true
+          }
+        end
+
+      %{
+        "kind" => "decision",
+        "subject" => subj,
+        "value" => "多出处规则",
+        "confidence" => "explicit",
+        "source_refs" => refs,
+        "source_attribution" => attrs
+      }
+    end
+
+    assert {:ok,
+            %{"entries" => [%{"entry_id" => cap1}, %{"entry_id" => cap2}, %{"entry_id" => cap3}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-cap-seed",
+               [
+                 mk_multi.("多出处 1", "a", 1, 10, fn i -> t0 + 1_000 + i end),
+                 mk_multi.("多出处 2", "b", 1, 10, fn i -> t0 + 2_000 + i end),
+                 mk_multi.("多出处 3", "c", 1, 5, fn i -> t0 + 90_000 + i * 1_000 end)
+               ]
+             )
+
+    assert {:error, :too_many_sources} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-cap-go",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "多出处汇总",
+                   "value" => "超过 20 条出处必须拒绝",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [cap1, cap2, cap3]
+                 }
+               ]
+             )
+
+    assert {:ok, cap_intact} = TriageProductRuntime.list_active_context("project-1")
+    cap_ids = Enum.map(cap_intact, & &1.entry_id)
+    assert cap1 in cap_ids and cap2 in cap_ids and cap3 in cap_ids
+
+    # 7. Cross-kind merge promotion fails closed with {:error, :kind_mismatch} and zero mutation
+    assert {:ok, %{"entries" => [%{"entry_id" => pf_id}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-pf", [
+               %{
+                 "kind" => "project_fact",
+                 "subject" => "单仓事实",
+                 "value" => "仅限模拟器",
+                 "confidence" => "explicit",
+                 "source_refs" => ["ref://pf-1"],
+                 "source_attribution" => [
+                   %{
+                     "source_ref" => "ref://pf-1",
+                     "actor_id" => "router:a1",
+                     "message_ts" =>
+                       (t0 + 1_000) |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+                     "ts_verified" => true
+                   }
+                 ]
+               }
+             ])
+
+    assert {:error, :kind_mismatch} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-kind-mismatch",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "试图提权",
+                   "value" => "不应合并",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [pf_id, occ_a]
+                 }
+               ]
+             )
+
+    assert {:ok, after_km} = TriageProductRuntime.list_active_context("project-1")
+    km_ids = Enum.map(after_km, & &1.entry_id)
+    assert pf_id in km_ids and occ_a in km_ids
+
+    # 8. follow_up merge advancing next_check_at without strictly newer source fails closed
+    mk_fu = fn subj, ref, ts_ms, check_iso ->
+      %{
+        "kind" => "follow_up",
+        "subject" => subj,
+        "value" => "等待反馈",
+        "confidence" => "explicit",
+        "next_check_at" => check_iso,
+        "follow_up_basis" => "agent_owned",
+        "source_refs" => [ref],
+        "source_attribution" => [
+          %{
+            "source_ref" => ref,
+            "actor_id" => "router:a1",
+            "message_ts" => ts_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+            "ts_verified" => true
+          }
+        ]
+      }
+    end
+
+    assert {:ok, %{"entries" => [%{"entry_id" => fu1}, %{"entry_id" => fu2}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-fu-seed",
+               [
+                 mk_fu.("跟进 A", "ref://fu-1", t0 + 1_000, "2026-12-28T10:00:00Z"),
+                 mk_fu.("跟进 B", "ref://fu-2", t0 + 2_000, "2026-12-28T12:00:00Z")
+               ]
+             )
+
+    # Pure postpone (14:00Z > 10:00Z) with no newer source is rejected
+    assert {:error, :follow_up_reschedule_requires_newer_source} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-fu-postpone-bad",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "合并跟进",
+                   "value" => "顺延到下午",
+                   "confidence" => "explicit",
+                   "next_check_at" => "2026-12-28T14:00:00Z",
+                   "follow_up_basis" => "agent_owned",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [fu1, fu2]
+                 }
+               ]
+             )
+
+    # P1-1a: Forging a newer timestamp on an existing ref ("ref://fu-1") to postpone is rejected
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-fu-forge-ts",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "合并跟进",
+                   "value" => "伪造旧出处新时间",
+                   "confidence" => "explicit",
+                   "next_check_at" => "2026-12-28T14:00:00Z",
+                   "follow_up_basis" => "agent_owned",
+                   "source_refs" => ["ref://fu-1"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "ref://fu-1",
+                       "actor_id" => "router:a1",
+                       "message_ts" =>
+                         (t0 + 9_000)
+                         |> DateTime.from_unix!(:millisecond)
+                         |> DateTime.to_iso8601(),
+                       "ts_verified" => true
+                     }
+                   ],
+                   "merge_entry_ids" => [fu1, fu2]
+                 }
+               ]
+             )
+
+    # P1-1b: Re-submitting old ref (same ts) + an earlier brand-new ref still fails postpone check
+    assert {:error, :follow_up_reschedule_requires_newer_source} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-fu-old-plus-early-new",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "合并跟进",
+                   "value" => "旧出处加较早新出处",
+                   "confidence" => "explicit",
+                   "next_check_at" => "2026-12-28T14:00:00Z",
+                   "follow_up_basis" => "agent_owned",
+                   "source_refs" => ["ref://fu-1", "ref://fu-early"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "ref://fu-1",
+                       "actor_id" => "router:a1",
+                       "message_ts" =>
+                         (t0 + 1_000)
+                         |> DateTime.from_unix!(:millisecond)
+                         |> DateTime.to_iso8601(),
+                       "ts_verified" => true
+                     },
+                     %{
+                       "source_ref" => "ref://fu-early",
+                       "actor_id" => "router:a1",
+                       "message_ts" =>
+                         (t0 + 1_500)
+                         |> DateTime.from_unix!(:millisecond)
+                         |> DateTime.to_iso8601(),
+                       "ts_verified" => true
+                     }
+                   ],
+                   "merge_entry_ids" => [fu1, fu2]
+                 }
+               ]
+             )
+
+    # P1-1c: Strictly newer independent ref succeeds in postponing and preserves all old + new refs
+    assert {:ok, %{"entries" => [%{"entry_id" => fu_postponed, "disposition" => "superseded"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-fu-postpone-ok",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "合并跟进",
+                   "value" => "收到新进展后顺延",
+                   "confidence" => "explicit",
+                   "next_check_at" => "2026-12-28T14:00:00Z",
+                   "follow_up_basis" => "agent_owned",
+                   "source_refs" => ["ref://fu-fresh"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "ref://fu-fresh",
+                       "actor_id" => "router:a1",
+                       "message_ts" =>
+                         (t0 + 10_000)
+                         |> DateTime.from_unix!(:millisecond)
+                         |> DateTime.to_iso8601(),
+                       "ts_verified" => true
+                     }
+                   ],
+                   "merge_entry_ids" => [fu1, fu2]
+                 }
+               ]
+             )
+
+    assert {:ok, [fu_row | _]} =
+             TriageProductRuntime.list_active_context("project-1", entry_ids: [fu_postponed])
+
+    assert fu_row.payload["source_refs"] == ["ref://fu-1", "ref://fu-2", "ref://fu-fresh"]
+
+    # P1-2: Original verified speaker actor_id is preserved over Router re-submission
+    # in BOTH normal merge branch AND exact subset-collision branch
+    sp_ts = (t0 + 20_000) |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+    sp2_ts = (t0 + 21_000) |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+
+    assert {:ok, %{"entries" => [%{"entry_id" => sp1}, %{"entry_id" => sp2}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-sp-seed",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "发言人归属规则 A",
+                   "value" => "值 A",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/20000/1"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/20000/1",
+                       "actor_id" => "slack:U_REAL_SPEAKER_1",
+                       "message_ts" => sp_ts,
+                       "ts_verified" => true
+                     }
+                   ]
+                 },
+                 %{
+                   "kind" => "decision",
+                   "subject" => "发言人归属规则 B",
+                   "value" => "值 B",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/21000/2"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/21000/2",
+                       "actor_id" => "slack:U_REAL_SPEAKER_2",
+                       "message_ts" => sp2_ts,
+                       "ts_verified" => true
+                     }
+                   ]
+                 }
+               ]
+             )
+
+    # Normal merge re-submitting sp1's ref with router:bot actor_id must keep U_REAL_SPEAKER_1
+    assert {:ok, %{"entries" => [%{"entry_id" => sp_merged, "disposition" => "superseded"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-sp-normal",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "发言人归属汇总",
+                   "value" => "合并值",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/20000/1"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/20000/1",
+                       "actor_id" => "router:bot",
+                       "message_ts" => sp_ts,
+                       "ts_verified" => true
+                     }
+                   ],
+                   "merge_entry_ids" => [sp1, sp2]
+                 }
+               ]
+             )
+
+    assert {:ok, [sp_row | _]} =
+             TriageProductRuntime.list_active_context("project-1", entry_ids: [sp_merged])
+
+    assert Enum.find(
+             sp_row.payload["source_attribution"],
+             &(&1["source_ref"] == "slack://T1/C1/20000/1")
+           )[
+             "actor_id"
+           ] == "slack:U_REAL_SPEAKER_1"
+
+    # Exact subset-collision merge re-submitting sp1's ref with router:bot must ALSO keep U_REAL_SPEAKER_1
+    assert {:ok, %{"entries" => [%{"entry_id" => sp_dup}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-sp-dup",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "发言人归属副本",
+                   "value" => "副本",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/20000/1"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/20000/1",
+                       "actor_id" => "router:other",
+                       "message_ts" => sp_ts,
+                       "ts_verified" => true
+                     }
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^sp_merged,
+                  "subject" => "发言人归属汇总",
+                  "disposition" => "superseded"
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-sp-exact",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "发言人归属汇总",
+                   "value" => "合并值",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/20000/1"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/20000/1",
+                       "actor_id" => "router:bot",
+                       "message_ts" => sp_ts,
+                       "ts_verified" => true
+                     }
+                   ],
+                   "merge_entry_ids" => [sp_merged, sp_dup]
+                 }
+               ]
+             )
+
+    assert {:ok, [sp_exact_row | _]} =
+             TriageProductRuntime.list_active_context("project-1", entry_ids: [sp_merged])
+
+    assert Enum.find(
+             sp_exact_row.payload["source_attribution"],
+             &(&1["source_ref"] == "slack://T1/C1/20000/1")
+           )["actor_id"] == "slack:U_REAL_SPEAKER_1"
+
+    # R2-P1-1: Reverse order [router_proxy, real_speaker] (omitting sources) ALSO preserves real speaker
+    # in BOTH normal merge branch AND exact subset-collision branch
+    assert {:ok, %{"entries" => [%{"entry_id" => rev_proxy}, %{"entry_id" => rev_real}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-rev-seed",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "反序归属代理",
+                   "value" => "合并内容",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/30000/1"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/30000/1",
+                       "actor_id" => "router:other",
+                       "message_ts" => sp_ts,
+                       "ts_verified" => true
+                     }
+                   ]
+                 },
+                 %{
+                   "kind" => "decision",
+                   "subject" => "反序归属真人",
+                   "value" => "合并内容",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/30000/1", "slack://T1/C1/30001/2"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/30000/1",
+                       "actor_id" => "slack:U_REAL_REV",
+                       "message_ts" => sp_ts,
+                       "ts_verified" => true
+                     },
+                     %{
+                       "source_ref" => "slack://T1/C1/30001/2",
+                       "actor_id" => "slack:U_REAL_REV_2",
+                       "message_ts" => sp2_ts,
+                       "ts_verified" => true
+                     }
+                   ]
+                 }
+               ]
+             )
+
+    # Reverse-order exact subset-collision ([rev_proxy, rev_real] with source_refs: [])
+    assert {:ok, %{"entries" => [%{"entry_id" => ^rev_real, "disposition" => "superseded"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-rev-exact",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "反序归属真人",
+                   "value" => "合并内容",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [rev_proxy, rev_real]
+                 }
+               ]
+             )
+
+    assert {:ok, [rev_exact_row | _]} =
+             TriageProductRuntime.list_active_context("project-1", entry_ids: [rev_real])
+
+    rev_attr =
+      Enum.find(
+        rev_exact_row.payload["source_attribution"],
+        &(&1["source_ref"] == "slack://T1/C1/30000/1")
+      )
+
+    assert rev_attr["actor_id"] == "slack:U_REAL_REV"
+    assert rev_attr["message_ts"] == sp_ts
+
+    # Reverse-order normal merge ([rev_proxy2, rev_real])
+    assert {:ok, %{"entries" => [%{"entry_id" => rev_proxy2}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-rev-proxy2",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "反序普通代理",
+                   "value" => "旧值",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/30000/1"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/30000/1",
+                       "actor_id" => "router:proxy2",
+                       "message_ts" => sp_ts,
+                       "ts_verified" => true
+                     }
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"entry_id" => rev_norm_id, "disposition" => "superseded"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-rev-normal",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "反序普通汇总",
+                   "value" => "新合并内容",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [rev_proxy2, rev_real]
+                 }
+               ]
+             )
+
+    assert {:ok, [rev_norm_row | _]} =
+             TriageProductRuntime.list_active_context("project-1", entry_ids: [rev_norm_id])
+
+    assert Enum.find(
+             rev_norm_row.payload["source_attribution"],
+             &(&1["source_ref"] == "slack://T1/C1/30000/1")
+           )["actor_id"] == "slack:U_REAL_REV"
+
+    # R2-P1-1 conflict: two distinct verified direct speakers on same ref -> :source_attribution_conflict
+    assert {:ok, %{"entries" => [%{"entry_id" => ac_a}, %{"entry_id" => ac_b}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-ac-seed",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "归属冲突 A",
+                   "value" => "A",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/40000/1"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/40000/1",
+                       "actor_id" => "slack:U_A",
+                       "message_ts" => sp_ts,
+                       "ts_verified" => true
+                     }
+                   ]
+                 },
+                 %{
+                   "kind" => "decision",
+                   "subject" => "归属冲突 B",
+                   "value" => "B",
+                   "confidence" => "explicit",
+                   "source_refs" => ["slack://T1/C1/40000/1"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "slack://T1/C1/40000/1",
+                       "actor_id" => "slack:U_B",
+                       "message_ts" => sp_ts,
+                       "ts_verified" => true
+                     }
+                   ]
+                 }
+               ]
+             )
+
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-ac-conflict",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "归属冲突合并",
+                   "value" => "不应写入",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [ac_a, ac_b]
+                 }
+               ]
+             )
+
+    assert {:ok, ac_intact} = TriageProductRuntime.list_active_context("project-1")
+    ac_ids = Enum.map(ac_intact, & &1.entry_id)
+    assert ac_a in ac_ids and ac_b in ac_ids
+
+    # R2-P1-2: Two targets with conflicting verified timestamps on the same ref -> :source_timestamp_conflict
+    # regardless of order ([ts_a, ts_b], [ts_b, ts_a]), with empty sources or with sources: [R@t1]
+    assert {:ok, %{"entries" => [%{"entry_id" => ts_a}, %{"entry_id" => ts_b}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-ts-seed",
+               [
+                 mk.("时间冲突 A", "A", "ref://shared-ts", t0 + 1_000),
+                 mk.("时间冲突 B", "B", "ref://shared-ts", t0 + 5_000)
+               ]
+             )
+
+    for {ids, refs, attrs} <- [
+          {[ts_a, ts_b], [], []},
+          {[ts_b, ts_a], [], []},
+          {[ts_a, ts_b], ["ref://shared-ts"],
+           [
+             %{
+               "source_ref" => "ref://shared-ts",
+               "actor_id" => "router:a1",
+               "message_ts" =>
+                 (t0 + 1_000) |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+               "ts_verified" => true
+             }
+           ]}
+        ] do
+      assert {:error, :source_timestamp_conflict} =
+               TriageProductRuntime.record_group_triage_context(
+                 "project-1",
+                 "agent-1",
+                 "m-ts-conflict",
+                 [
+                   %{
+                     "kind" => "decision",
+                     "subject" => "时间冲突合并",
+                     "value" => "不应写入",
+                     "confidence" => "explicit",
+                     "source_refs" => refs,
+                     "source_attribution" => attrs,
+                     "merge_entry_ids" => ids
+                   }
+                 ]
+               )
+    end
+
+    assert {:ok, ts_intact} = TriageProductRuntime.list_active_context("project-1")
+    ts_ids = Enum.map(ts_intact, & &1.entry_id)
+    assert ts_a in ts_ids and ts_b in ts_ids
+
+    # Keep next_check_at <= earliest target without new source succeeds on fresh pair
+    assert {:ok, %{"entries" => [%{"entry_id" => fu3}, %{"entry_id" => fu4}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-fu-seed-2",
+               [
+                 mk_fu.("跟进 C", "ref://fu-3", t0 + 1_000, "2026-12-28T10:00:00Z"),
+                 mk_fu.("跟进 D", "ref://fu-4", t0 + 2_000, "2026-12-28T12:00:00Z")
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"entry_id" => fu_merged, "disposition" => "superseded"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-fu-keep-ok",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "合并跟进 2",
+                   "value" => "保留最早回看时间",
+                   "confidence" => "explicit",
+                   "next_check_at" => "2026-12-28T10:00:00Z",
+                   "follow_up_basis" => "agent_owned",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [fu3, fu4]
+                 }
+               ]
+             )
+
+    assert is_binary(fu_merged)
+
+    # 9. Concurrent reverse-order merges serialize cleanly without deadlock
+    assert {:ok, %{"entries" => [%{"entry_id" => c1}, %{"entry_id" => c2}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "m-conc-seed",
+               [
+                 mk.("并发规则 1", "规则内容", "ref://c-1", t0 + 1_000),
+                 mk.("并发规则 2", "规则内容补充", "ref://c-2", t0 + 2_000)
+               ]
+             )
+
+    t_a =
+      Task.async(fn ->
+        TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-conc-a", [
+          %{
+            "kind" => "decision",
+            "subject" => "并发规则汇总",
+            "value" => "汇总 A",
+            "confidence" => "explicit",
+            "source_refs" => [],
+            "source_attribution" => [],
+            "merge_entry_ids" => [c1, c2]
+          }
+        ])
+      end)
+
+    t_b =
+      Task.async(fn ->
+        TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "m-conc-b", [
+          %{
+            "kind" => "decision",
+            "subject" => "并发规则汇总",
+            "value" => "汇总 B",
+            "confidence" => "explicit",
+            "source_refs" => [],
+            "source_attribution" => [],
+            "merge_entry_ids" => [c2, c1]
+          }
+        ])
+      end)
+
+    {:ok, %{"entries" => [res_a]}} = Task.await(t_a, :infinity)
+    {:ok, %{"entries" => [res_b]}} = Task.await(t_b, :infinity)
+
+    assert Enum.sort([res_a["disposition"], res_b["disposition"]]) == [
+             "stale_ignored",
+             "superseded"
+           ]
+  end
+
+  test "decision -> project_fact reclassification inherits provenance without newer sources and preserves all safety invariants" do
+    mk_attr = fn ref, ts_ms, actor ->
+      %{
+        "source_ref" => ref,
+        "actor_id" => actor,
+        "message_ts" => ts_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+        "ts_verified" => true
+      }
+    end
+
+    t0 = 1_766_000_000_000
+
+    assert {:ok, %{"entries" => [%{"entry_id" => dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-1", [
+               %{
+                 "kind" => "decision",
+                 "subject" => "HarmonyOS build target",
+                 "value" => "Target API 12 for Q1 milestone",
+                 "confidence" => "explicit",
+                 "source_refs" => ["ref://hm-1"],
+                 "source_attribution" => [mk_attr.("ref://hm-1", t0, "slack:u_alice")]
+               }
+             ])
+
+    # 1. Demote decision -> project_fact omitting source_refs inherits original verified provenance.
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => fact_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^dec_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-2", [
+               %{
+                 "kind" => "project_fact",
+                 "subject" => "HarmonyOS build target",
+                 "value" => "Target API 12 for Q1 milestone",
+                 "confidence" => "explicit",
+                 "source_refs" => [],
+                 "source_attribution" => [],
+                 "supersedes_entry_id" => dec_id
+               }
+             ])
+
+    assert {:ok, [%{entry_id: ^fact_id, kind: "project_fact", payload: fact_payload}]} =
+             TriageProductRuntime.list_active_context("project-1",
+               kinds: ["project_fact", "decision"],
+               knowledge_scopes: ["project"]
+             )
+
+    assert fact_payload["source_refs"] == ["ref://hm-1"]
+
+    assert [%{"source_ref" => "ref://hm-1", "actor_id" => "slack:u_alice"}] =
+             fact_payload["source_attribution"]
+
+    # 2. Repeating the same demotion after decision is already superseded returns stale_ignored (idempotent).
+    assert {:ok, %{"entries" => [%{"disposition" => "stale_ignored", "entry_id" => ^fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-3", [
+               %{
+                 "kind" => "project_fact",
+                 "subject" => "HarmonyOS build target",
+                 "value" => "Target API 12 for Q1 milestone",
+                 "confidence" => "explicit",
+                 "source_refs" => [],
+                 "source_attribution" => [],
+                 "supersedes_entry_id" => dec_id
+               }
+             ])
+
+    # 3. Replaying the old decision at original timestamp is blocked by retired decision watermark
+    #    (both exact replay AND different-value + new-ref replay at t0; strictly newer t0 + 1_000 succeeds).
+    assert {:ok, %{"entries" => [%{"disposition" => "stale_ignored"}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-4", [
+               %{
+                 "kind" => "decision",
+                 "subject" => "HarmonyOS build target",
+                 "value" => "Target API 12 for Q1 milestone",
+                 "confidence" => "explicit",
+                 "source_refs" => ["ref://hm-1"],
+                 "source_attribution" => [mk_attr.("ref://hm-1", t0, "slack:u_alice")]
+               }
+             ])
+
+    assert {:ok, %{"entries" => [%{"disposition" => "stale_ignored"}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-4b", [
+               %{
+                 "kind" => "decision",
+                 "subject" => "HarmonyOS build target",
+                 "value" => "Different stale value at same t0",
+                 "confidence" => "explicit",
+                 "source_refs" => ["ref://hm-stale-new-ref"],
+                 "source_attribution" => [
+                   mk_attr.("ref://hm-stale-new-ref", t0, "slack:u_alice")
+                 ]
+               }
+             ])
+
+    assert {:ok, []} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "HarmonyOS",
+               kinds: ["decision"],
+               knowledge_scopes: ["project"]
+             )
+
+    assert {:ok, %{"entries" => [%{"disposition" => "created", "entry_id" => new_hm_dec}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-4c", [
+               %{
+                 "kind" => "decision",
+                 "subject" => "HarmonyOS build target",
+                 "value" => "New rule at t0 + 1_000",
+                 "confidence" => "explicit",
+                 "source_refs" => ["ref://hm-newer"],
+                 "source_attribution" => [
+                   mk_attr.("ref://hm-newer", t0 + 1_000, "slack:u_alice")
+                 ]
+               }
+             ])
+
+    assert {:ok, %{}} =
+             TriageProductRuntime.resolve_project_context("project-1", "agent-1", new_hm_dec,
+               reason: "obsolete"
+             )
+
+    # 3b. Rewriting value during decision -> project_fact WITHOUT strictly newer source is rejected (stale_ignored).
+    assert {:ok, %{"entries" => [%{"entry_id" => rewrite_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-rw-1",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Rewrite guard",
+                   "value" => "Original immutable wording",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://rw-1"],
+                   "source_attribution" => [mk_attr.("ref://rw-1", t0 + 500, "slack:u_alice")]
+                 }
+               ]
+             )
+
+    assert {:ok,
+            %{"entries" => [%{"disposition" => "stale_ignored", "entry_id" => ^rewrite_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-rw-2",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Rewrite guard",
+                   "value" => "Fabricated rewrite with empty sources",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => rewrite_dec_id
+                 }
+               ]
+             )
+
+    assert {:ok,
+            %{"entries" => [%{"disposition" => "stale_ignored", "entry_id" => ^rewrite_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-rw-3",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Rewrite guard",
+                   "value" => "Fabricated rewrite at same timestamp",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://rw-1"],
+                   "source_attribution" => [mk_attr.("ref://rw-1", t0 + 500, "slack:u_alice")],
+                   "supersedes_entry_id" => rewrite_dec_id
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^rewrite_dec_id, kind: "decision"}]} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Rewrite guard",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    # 3b-cross. Changing subject (even with identical value) without strictly newer source is rejected.
+    assert {:ok, %{"entries" => [%{"entry_id" => cross_other_fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-xsub-0",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Cross subject B",
+                   "value" => "Older distinct B value",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://xsub-b0"],
+                   "source_attribution" => [mk_attr.("ref://xsub-b0", t0 - 1_000, "slack:u_bob")]
+                 }
+               ]
+             )
+
+    # (i) omit sources, (ii) same timestamp, (iii) destination B occupied by older distinct value + omit sources
+    for {batch_id, dest_subj, refs, attrs} <- [
+          {"d2f-xsub-1", "Cross subject empty", [], []},
+          {"d2f-xsub-2", "Cross subject same-ts", ["ref://rw-1"],
+           [mk_attr.("ref://rw-1", t0 + 500, "slack:u_alice")]},
+          {"d2f-xsub-3", "Cross subject B", [], []}
+        ] do
+      assert {:ok,
+              %{"entries" => [%{"disposition" => "stale_ignored", "entry_id" => ^rewrite_dec_id}]}} =
+               TriageProductRuntime.record_group_triage_context(
+                 "project-1",
+                 "agent-1",
+                 batch_id,
+                 [
+                   %{
+                     "kind" => "project_fact",
+                     "subject" => dest_subj,
+                     "value" => "Original immutable wording",
+                     "confidence" => "explicit",
+                     "source_refs" => refs,
+                     "source_attribution" => attrs,
+                     "supersedes_entry_id" => rewrite_dec_id
+                   }
+                 ]
+               )
+    end
+
+    assert {:ok, [%{entry_id: ^rewrite_dec_id, kind: "decision"}]} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Rewrite guard",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    assert {:ok,
+            [%{entry_id: ^cross_other_fact_id, payload: %{"value" => "Older distinct B value"}}]} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Cross subject B",
+               kinds: ["project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    # Strictly newer source (t0 + 1_500) allows cross-subject demotion.
+    assert {:ok,
+            %{
+              "entries" => [
+                %{"disposition" => "superseded", "superseded_entry_id" => ^rewrite_dec_id}
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-xsub-4",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Cross subject promoted",
+                   "value" => "Original immutable wording",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://rw-new"],
+                   "source_attribution" => [
+                     mk_attr.("ref://rw-new", t0 + 1_500, "slack:u_alice")
+                   ],
+                   "supersedes_entry_id" => rewrite_dec_id
+                 }
+               ]
+             )
+
+    # 3c. Empty project_fact slot with retired record at >= watermark rejects equal-timestamp same-subject demotion.
+    assert {:ok, %{"entries" => [%{"entry_id" => ret_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-ret-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Retired dest slot",
+                   "value" => "Original immutable wording",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://ret-d1"],
+                   "source_attribution" => [mk_attr.("ref://ret-d1", t0 + 500, "slack:u_alice")]
+                 }
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"entry_id" => retired_fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-ret-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Retired dest slot",
+                   "value" => "Already retired at t0+500",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://ret-f1"],
+                   "source_attribution" => [mk_attr.("ref://ret-f1", t0 + 500, "slack:u_alice")]
+                 }
+               ]
+             )
+
+    assert {:ok, %{}} =
+             TriageProductRuntime.resolve_project_context("project-1", "agent-1", retired_fact_id,
+               reason: "obsolete"
+             )
+
+    assert {:ok,
+            %{"entries" => [%{"disposition" => "stale_ignored", "entry_id" => ^retired_fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-ret-2",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Retired dest slot",
+                   "value" => "Original immutable wording",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => ret_dec_id
+                 }
+               ]
+             )
+
+    # 3d. Occupied project_fact slot with same subject+value reinforces losslessly and supersedes decision.
+    assert {:ok, %{"entries" => [%{"entry_id" => same_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occ-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Same value dest",
+                   "value" => "Original immutable wording",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://same-d1"],
+                   "source_attribution" => [mk_attr.("ref://same-d1", t0 + 600, "slack:u_alice")]
+                 }
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"entry_id" => same_fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occ-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Same value dest",
+                   "value" => "Original immutable wording",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://same-f1"],
+                   "source_attribution" => [mk_attr.("ref://same-f1", t0 + 400, "slack:u_bob")]
+                 }
+               ]
+             )
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^same_fact_id,
+                  "disposition" => "reinforced",
+                  "superseded_entry_id" => ^same_dec_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occ-2",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Same value dest",
+                   "value" => "Original immutable wording",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => same_dec_id
+                 }
+               ]
+             )
+
+    # Readback verifies lossless source_refs, source_attribution, advanced evidence_at_ms, and retired decision.
+    assert {:ok, [%{entry_id: ^same_fact_id, kind: "project_fact", payload: same_fact_payload}]} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Same value dest",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    assert same_fact_payload["source_refs"] == ["ref://same-d1", "ref://same-f1"]
+    assert same_fact_payload["evidence_at_ms"] == t0 + 600
+
+    assert Enum.map(same_fact_payload["source_attribution"], &{&1["source_ref"], &1["actor_id"]}) ==
+             [{"ref://same-d1", "slack:u_alice"}, {"ref://same-f1", "slack:u_bob"}]
+
+    assert {:ok,
+            %{"entries" => [%{"disposition" => "stale_ignored", "entry_id" => ^same_fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occ-3",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Same value dest",
+                   "value" => "Original immutable wording",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => same_dec_id
+                 }
+               ]
+             )
+
+    # 3d-dup: Same-value occupied slot with identical sources returns "duplicate" and supersedes decision.
+    assert {:ok, %{"entries" => [%{"entry_id" => dup_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-dup-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Dup occupied slot",
+                   "value" => "Identical source value",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://dup-1"],
+                   "source_attribution" => [mk_attr.("ref://dup-1", t0 + 700, "slack:u_alice")]
+                 }
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"entry_id" => dup_fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-dup-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Dup occupied slot",
+                   "value" => "Identical source value",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://dup-1"],
+                   "source_attribution" => [mk_attr.("ref://dup-1", t0 + 700, "slack:u_alice")]
+                 }
+               ]
+             )
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => ^dup_fact_id,
+                  "disposition" => "duplicate",
+                  "superseded_entry_id" => ^dup_dec_id
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-dup-2",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Dup occupied slot",
+                   "value" => "Identical source value",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => dup_dec_id
+                 }
+               ]
+             )
+
+    # 3d-conflicts: Occupied same-value slot enforces 3-way timestamp conflict, speaker conflict, and >20 cap fail-closed.
+    assert {:ok, %{"entries" => [%{"entry_id" => occ_ts_dec}, %{"entry_id" => occ_ts_fact}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occts-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Occ ts conflict",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://occ-ts"],
+                   "source_attribution" => [mk_attr.("ref://occ-ts", t0 + 800, "slack:u_alice")]
+                 },
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Occ ts conflict",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://occ-ts"],
+                   "source_attribution" => [mk_attr.("ref://occ-ts", t0 + 900, "slack:u_alice")]
+                 }
+               ]
+             )
+
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occts-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Occ ts conflict",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => occ_ts_dec
+                 }
+               ]
+             )
+
+    assert {:ok, rows_occts} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Occ ts conflict",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    rows_occts =
+      rows_occts |> Enum.filter(&(&1.payload["subject"] == "Occ ts conflict"))
+
+    assert Enum.sort(Enum.map(rows_occts, & &1.entry_id)) == Enum.sort([occ_ts_dec, occ_ts_fact])
+    assert Enum.all?(rows_occts, &(&1.payload["source_refs"] == ["ref://occ-ts"]))
+
+    assert hd(Enum.find(rows_occts, &(&1.entry_id == occ_ts_dec)).payload["source_attribution"])[
+             "message_ts"
+           ] == DateTime.to_iso8601(DateTime.from_unix!(t0 + 800, :millisecond))
+
+    assert hd(Enum.find(rows_occts, &(&1.entry_id == occ_ts_fact)).payload["source_attribution"])[
+             "message_ts"
+           ] == DateTime.to_iso8601(DateTime.from_unix!(t0 + 900, :millisecond))
+
+    assert {:ok, %{"entries" => [%{"entry_id" => occ_sp_dec}, %{"entry_id" => occ_sp_fact}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occsp-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Occ sp conflict",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://occ-sp"],
+                   "source_attribution" => [mk_attr.("ref://occ-sp", t0 + 800, "slack:u_alice")]
+                 },
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Occ sp conflict",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://occ-sp"],
+                   "source_attribution" => [mk_attr.("ref://occ-sp", t0 + 800, "slack:u_bob")]
+                 }
+               ]
+             )
+
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occsp-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Occ sp conflict",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => occ_sp_dec
+                 }
+               ]
+             )
+
+    assert {:ok, rows_occsp} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Occ sp conflict",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    rows_occsp =
+      rows_occsp |> Enum.filter(&(&1.payload["subject"] == "Occ sp conflict"))
+
+    assert Enum.sort(Enum.map(rows_occsp, & &1.entry_id)) == Enum.sort([occ_sp_dec, occ_sp_fact])
+    assert Enum.all?(rows_occsp, &(&1.payload["source_refs"] == ["ref://occ-sp"]))
+
+    assert hd(Enum.find(rows_occsp, &(&1.entry_id == occ_sp_dec)).payload["source_attribution"])[
+             "actor_id"
+           ] == "slack:u_alice"
+
+    assert hd(Enum.find(rows_occsp, &(&1.entry_id == occ_sp_fact)).payload["source_attribution"])[
+             "actor_id"
+           ] == "slack:u_bob"
+
+    # True 3-way conflict: non-empty incoming source in item conflicts with fresh_active on same ref.
+    assert {:ok, %{"entries" => [%{"entry_id" => tri_dec}, %{"entry_id" => tri_fact}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-tri-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Three way slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://tri-d"],
+                   "source_attribution" => [mk_attr.("ref://tri-d", t0 + 800, "slack:u_alice")]
+                 },
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Three way slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://tri-f"],
+                   "source_attribution" => [mk_attr.("ref://tri-f", t0 + 800, "slack:u_bob")]
+                 }
+               ]
+             )
+
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-tri-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Three way slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://tri-f"],
+                   "source_attribution" => [mk_attr.("ref://tri-f", t0 + 800, "slack:u_carol")],
+                   "supersedes_entry_id" => tri_dec
+                 }
+               ]
+             )
+
+    assert {:ok, rows_tri} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Three way slot",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    rows_tri = Enum.filter(rows_tri, &(&1.payload["subject"] == "Three way slot"))
+    assert Enum.sort(Enum.map(rows_tri, & &1.entry_id)) == Enum.sort([tri_dec, tri_fact])
+
+    # 3d-diff: Different-value occupied slot checks overlapping provenance conflicts and does not leak old-value refs.
+    # (1) Timestamp conflict on shared ref
+    assert {:ok, %{"entries" => [%{"entry_id" => diff_ts_fact}, %{"entry_id" => diff_ts_dec}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-diffts-0",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Diff ts slot",
+                   "value" => "Old fact B",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://diff-r"],
+                   "source_attribution" => [mk_attr.("ref://diff-r", t0 + 100, "slack:u_bob")]
+                 },
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Diff ts slot",
+                   "value" => "New dec A",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://diff-r"],
+                   "source_attribution" => [mk_attr.("ref://diff-r", t0 + 200, "slack:u_bob")]
+                 }
+               ]
+             )
+
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-diffts-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Diff ts slot",
+                   "value" => "New dec A",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => diff_ts_dec
+                 }
+               ]
+             )
+
+    assert {:ok, rows_diffts} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Diff ts slot",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    rows_diffts = Enum.filter(rows_diffts, &(&1.payload["subject"] == "Diff ts slot"))
+
+    assert Enum.sort(Enum.map(rows_diffts, & &1.entry_id)) ==
+             Enum.sort([diff_ts_dec, diff_ts_fact])
+
+    assert Enum.find(rows_diffts, &(&1.entry_id == diff_ts_fact)).payload["value"] == "Old fact B"
+
+    assert hd(
+             Enum.find(rows_diffts, &(&1.entry_id == diff_ts_fact)).payload["source_attribution"]
+           )["message_ts"] == DateTime.to_iso8601(DateTime.from_unix!(t0 + 100, :millisecond))
+
+    # (2) Speaker conflict on shared ref
+    assert {:ok, %{"entries" => [%{"entry_id" => diff_sp_fact}, %{"entry_id" => diff_sp_dec}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-diffsp-0",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Diff sp slot",
+                   "value" => "Old fact B",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://diff-sp-r"],
+                   "source_attribution" => [mk_attr.("ref://diff-sp-r", t0 + 100, "slack:u_bob")]
+                 },
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Diff sp slot",
+                   "value" => "New dec A",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://diff-sp-r", "ref://diff-sp-s"],
+                   "source_attribution" => [
+                     mk_attr.("ref://diff-sp-r", t0 + 100, "slack:u_alice"),
+                     mk_attr.("ref://diff-sp-s", t0 + 200, "slack:u_alice")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-diffsp-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Diff sp slot",
+                   "value" => "New dec A",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => diff_sp_dec
+                 }
+               ]
+             )
+
+    assert {:ok, rows_diffsp} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Diff sp slot",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    rows_diffsp = Enum.filter(rows_diffsp, &(&1.payload["subject"] == "Diff sp slot"))
+
+    assert Enum.sort(Enum.map(rows_diffsp, & &1.entry_id)) ==
+             Enum.sort([diff_sp_dec, diff_sp_fact])
+
+    assert hd(
+             Enum.find(rows_diffsp, &(&1.entry_id == diff_sp_fact)).payload["source_attribution"]
+           )["actor_id"] == "slack:u_bob"
+
+    # (3) Conflict-free different-value replacement supersedes both and keeps only new fact A's refs
+    assert {:ok, %{"entries" => [%{"entry_id" => diff_ok_fact}, %{"entry_id" => diff_ok_dec}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-diffok-0",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Diff clean slot",
+                   "value" => "Old fact B",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://diff-old-b"],
+                   "source_attribution" => [
+                     mk_attr.("ref://diff-old-b", t0 + 100, "slack:u_bob")
+                   ]
+                 },
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Diff clean slot",
+                   "value" => "New dec A",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://diff-new-a"],
+                   "source_attribution" => [
+                     mk_attr.("ref://diff-new-a", t0 + 200, "slack:u_alice")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => diff_new_fact_id,
+                  "disposition" => "superseded",
+                  "superseded_entry_ids" => [^diff_ok_dec, ^diff_ok_fact]
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-diffok-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Diff clean slot",
+                   "value" => "New dec A",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => diff_ok_dec
+                 }
+               ]
+             )
+
+    assert {:ok, diff_ok_rows} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Diff clean slot",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    assert [%{entry_id: ^diff_new_fact_id, kind: "project_fact", payload: diff_ok_payload}] =
+             Enum.filter(diff_ok_rows, &(&1.payload["subject"] == "Diff clean slot"))
+
+    assert diff_ok_payload["source_refs"] == ["ref://diff-new-a"]
+    assert diff_ok_payload["value"] == "New dec A"
+
+    %{rows: retired_states} =
+      Repo.query!(
+        "SELECT entry_id, state FROM triage_context_entries WHERE entry_id = ANY($1::text[])",
+        [[diff_ok_dec, diff_ok_fact]]
+      )
+
+    assert Enum.all?(retired_states, fn [_id, state] -> state == "superseded" end)
+
+    # 3d-extra: Same-batch replay, case/whitespace subject normalization, exact 20 sources, and credential-bearing inherited source.
+    assert {:ok, %{"entries" => [%{"entry_id" => norm_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-norm-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "MixedCase Target",
+                   "value" => "Exact value",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://norm-1"],
+                   "source_attribution" => [mk_attr.("ref://norm-1", t0 + 1_000, "slack:u_alice")]
+                 }
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"entry_id" => norm_fact_id, "disposition" => "superseded"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-norm-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "  mixedcase target  ",
+                   "value" => "Exact value",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => norm_dec_id
+                 }
+               ]
+             )
+
+    # Exact same batch_id replay is idempotent (stale_ignored, no duplicate created).
+    assert {:ok,
+            %{"entries" => [%{"entry_id" => ^norm_fact_id, "disposition" => "stale_ignored"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-norm-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "  mixedcase target  ",
+                   "value" => "Exact value",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => norm_dec_id
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^norm_fact_id, kind: "project_fact"}]} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "MixedCase Target",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    # Exactly 20 merged sources succeeds (15 + 5 = 20).
+    assert {:ok, %{"entries" => [%{"entry_id" => exact20_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-20-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Exact twenty slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://e20-seed"],
+                   "source_attribution" => [
+                     mk_attr.("ref://e20-seed", t0 + 1_000, "slack:u_alice")
+                   ]
+                 }
+               ]
+             )
+
+    refs_15_e20 = for i <- 1..15, do: "ref://e20-old-#{i}"
+
+    Repo.query!(
+      "UPDATE triage_context_entries SET payload = jsonb_set(payload, '{source_refs}', $2::jsonb) WHERE entry_id = $1",
+      [exact20_dec_id, refs_15_e20]
+    )
+
+    refs_5_e20 = for i <- 1..5, do: "ref://e20-new-#{i}"
+
+    assert {:ok,
+            %{"entries" => [%{"entry_id" => exact20_fact_id, "disposition" => "superseded"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-20-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Exact twenty slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => refs_5_e20,
+                   "source_attribution" =>
+                     Enum.map(refs_5_e20, &mk_attr.(&1, t0 + 2_000, "slack:u_alice")),
+                   "supersedes_entry_id" => exact20_dec_id
+                 }
+               ]
+             )
+
+    assert {:ok, [%{entry_id: ^exact20_fact_id, payload: exact20_payload}]} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Exact twenty slot",
+               kinds: ["project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    assert length(exact20_payload["source_refs"]) == 20
+
+    # Inherited source containing a credential fails closed with stale_ignored.
+    assert {:ok, %{"entries" => [%{"entry_id" => cred_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-cred-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Credential ref slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://cred-clean"],
+                   "source_attribution" => [
+                     mk_attr.("ref://cred-clean", t0 + 1_000, "slack:u_alice")
+                   ]
+                 }
+               ]
+             )
+
+    Repo.query!(
+      "UPDATE triage_context_entries SET payload = jsonb_set(payload, '{source_refs}', $2::jsonb) WHERE entry_id = $1",
+      [cred_dec_id, ["Bearer example_token_1234567890abcdef"]]
+    )
+
+    assert {:ok,
+            %{"entries" => [%{"disposition" => "stale_ignored", "entry_id" => ^cred_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-cred-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Credential ref slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => cred_dec_id
+                 }
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"entry_id" => occ_cap_dec}, %{"entry_id" => occ_cap_fact}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occcap-0",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Occ cap slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://occcap-d1"],
+                   "source_attribution" => [
+                     mk_attr.("ref://occcap-d1", t0 + 800, "slack:u_alice")
+                   ]
+                 },
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Occ cap slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://occcap-f1"],
+                   "source_attribution" => [
+                     mk_attr.("ref://occcap-f1", t0 + 800, "slack:u_alice")
+                   ]
+                 }
+               ]
+             )
+
+    Repo.query!(
+      "UPDATE triage_context_entries SET payload = jsonb_set(payload, '{source_refs}', $2::jsonb) WHERE entry_id = $1",
+      [occ_cap_dec, for(i <- 1..11, do: "ref://occcap-d-#{i}")]
+    )
+
+    Repo.query!(
+      "UPDATE triage_context_entries SET payload = jsonb_set(payload, '{source_refs}', $2::jsonb) WHERE entry_id = $1",
+      [occ_cap_fact, for(i <- 1..10, do: "ref://occcap-f-#{i}")]
+    )
+
+    assert {:error, :too_many_sources} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-occcap-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Occ cap slot",
+                   "value" => "Same val",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => occ_cap_dec
+                 }
+               ]
+             )
+
+    assert {:ok, rows_occcap} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Occ cap slot",
+               kinds: ["decision", "project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    rows_occcap =
+      rows_occcap |> Enum.filter(&(&1.payload["subject"] == "Occ cap slot"))
+
+    assert Enum.sort(Enum.map(rows_occcap, & &1.entry_id)) ==
+             Enum.sort([occ_cap_dec, occ_cap_fact])
+
+    assert Enum.find(rows_occcap, &(&1.entry_id == occ_cap_fact)).payload["source_refs"] ==
+             for(i <- 1..10, do: "ref://occcap-f-#{i}")
+
+    # 3e. Merge dual-conflict priority: follow_up postpone without newer source reports
+    #     :follow_up_reschedule_requires_newer_source even when targets share a ref with conflicting speakers.
+    fu_next_1 = "2026-12-29T10:00:00Z"
+    fu_next_2 = "2026-12-30T10:00:00Z"
+
+    assert {:ok, %{"entries" => [%{"entry_id" => fu_m1}, %{"entry_id" => fu_m2}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-mp-1",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Merge prio A",
+                   "value" => "Check A",
+                   "confidence" => "explicit",
+                   "next_check_at" => fu_next_1,
+                   "source_refs" => ["ref://shared-fu"],
+                   "source_attribution" => [mk_attr.("ref://shared-fu", t0 + 100, "slack:u_one")]
+                 },
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Merge prio B",
+                   "value" => "Check B",
+                   "confidence" => "explicit",
+                   "next_check_at" => fu_next_1,
+                   "source_refs" => ["ref://shared-fu"],
+                   "source_attribution" => [mk_attr.("ref://shared-fu", t0 + 100, "slack:u_two")]
+                 }
+               ]
+             )
+
+    assert {:error, :follow_up_reschedule_requires_newer_source} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-mp-2",
+               [
+                 %{
+                   "kind" => "follow_up",
+                   "subject" => "Merge prio unified",
+                   "value" => "Check unified",
+                   "confidence" => "explicit",
+                   "next_check_at" => fu_next_2,
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "merge_entry_ids" => [fu_m1, fu_m2]
+                 }
+               ]
+             )
+
+    # 4. Reusing the exact same source timestamp (in_ms == act_ms) or appending a newer source both succeed.
+    assert {:ok, %{"entries" => [%{"entry_id" => dec2_id}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-5", [
+               %{
+                 "kind" => "decision",
+                 "subject" => "AFK ID rollout",
+                 "value" => "Phase 1 on staging",
+                 "confidence" => "explicit",
+                 "source_refs" => ["ref://afk-1"],
+                 "source_attribution" => [mk_attr.("ref://afk-1", t0 + 1_000, "slack:u_bob")]
+               }
+             ])
+
+    assert {:ok,
+            %{"entries" => [%{"disposition" => "superseded", "superseded_entry_id" => ^dec2_id}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-6", [
+               %{
+                 "kind" => "project_fact",
+                 "subject" => "AFK ID rollout",
+                 "value" => "Phase 1 on staging",
+                 "confidence" => "explicit",
+                 "source_refs" => ["ref://afk-1"],
+                 "source_attribution" => [mk_attr.("ref://afk-1", t0 + 1_000, "slack:u_bob")],
+                 "supersedes_entry_id" => dec2_id
+               }
+             ])
+
+    assert {:ok, %{"entries" => [%{"entry_id" => dec3_id}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-7", [
+               %{
+                 "kind" => "decision",
+                 "subject" => "Desktop updater",
+                 "value" => "R2 staging channel",
+                 "confidence" => "explicit",
+                 "source_refs" => ["ref://upd-1"],
+                 "source_attribution" => [mk_attr.("ref://upd-1", t0 + 2_000, "slack:u_carol")]
+               }
+             ])
+
+    assert {:ok, %{"entries" => [%{"entry_id" => fact3_id, "disposition" => "superseded"}]}} =
+             TriageProductRuntime.record_group_triage_context("project-1", "agent-1", "d2f-8", [
+               %{
+                 "kind" => "project_fact",
+                 "subject" => "Desktop updater",
+                 "value" => "R2 staging channel verified",
+                 "confidence" => "explicit",
+                 "source_refs" => ["ref://upd-2"],
+                 "source_attribution" => [mk_attr.("ref://upd-2", t0 + 5_000, "slack:u_carol")],
+                 "supersedes_entry_id" => dec3_id
+               }
+             ])
+
+    assert {:ok, [%{payload: fact3_payload}]} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "Desktop updater",
+               kinds: ["project_fact"],
+               knowledge_scopes: ["project"]
+             )
+
+    assert Enum.sort(fact3_payload["source_refs"]) == ["ref://upd-1", "ref://upd-2"]
+
+    # 5. Negative gates:
+    # (a) Non-decision target with empty source_refs rolls back :reclassify_requires_decision_target.
+    assert {:error, :reclassify_requires_decision_target} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-1",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Desktop updater renamed",
+                   "value" => "Updated",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => fact3_id
+                 }
+               ]
+             )
+
+    # (b) project_fact -> decision still requires non-empty strictly newer source.
+    assert {:error, :invalid} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-2",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Desktop updater",
+                   "value" => "Promote to decision",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => fact3_id
+                 }
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"disposition" => "stale_ignored"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-3",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Desktop updater",
+                   "value" => "Promote with same ts",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://upd-2"],
+                   "source_attribution" => [mk_attr.("ref://upd-2", t0 + 5_000, "slack:u_carol")],
+                   "supersedes_entry_id" => fact3_id
+                 }
+               ]
+             )
+
+    # (c) Destination project_fact slot occupied by a newer different value is NOT overwritten.
+    assert {:ok, %{"entries" => [%{"entry_id" => newer_fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-4",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Occupied slot",
+                   "value" => "Newer truth",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://occ-new"],
+                   "source_attribution" => [mk_attr.("ref://occ-new", t0 + 20_000, "slack:u_dan")]
+                 }
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"entry_id" => older_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-5",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Occupied slot",
+                   "value" => "Older decision",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://occ-old"],
+                   "source_attribution" => [mk_attr.("ref://occ-old", t0 + 10_000, "slack:u_dan")]
+                 }
+               ]
+             )
+
+    assert {:ok,
+            %{"entries" => [%{"disposition" => "stale_ignored", "entry_id" => ^newer_fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-6",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Occupied slot",
+                   "value" => "Older decision",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => older_dec_id
+                 }
+               ]
+             )
+
+    # (d) Source timestamp conflict, speaker attribution conflict, and >20 sources fail closed (same-subject fixtures).
+    assert {:ok, %{"entries" => [%{"entry_id" => conflict_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-6b",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Conflict slot",
+                   "value" => "Older decision",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://conf-old"],
+                   "source_attribution" => [
+                     mk_attr.("ref://conf-old", t0 + 10_000, "slack:u_dan")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:error, :source_timestamp_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-7",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Conflict slot",
+                   "value" => "Older decision",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://conf-old"],
+                   "source_attribution" => [
+                     mk_attr.("ref://conf-old", t0 + 99_000, "slack:u_dan")
+                   ],
+                   "supersedes_entry_id" => conflict_dec_id
+                 }
+               ]
+             )
+
+    assert {:error, :source_attribution_conflict} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-8",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Conflict slot",
+                   "value" => "Older decision",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://conf-old"],
+                   "source_attribution" => [
+                     mk_attr.("ref://conf-old", t0 + 10_000, "slack:u_other")
+                   ],
+                   "supersedes_entry_id" => conflict_dec_id
+                 }
+               ]
+             )
+
+    refs_15 = for i <- 1..15, do: "ref://cap-old-#{i}"
+
+    Repo.query!(
+      "UPDATE triage_context_entries SET payload = jsonb_set(payload, '{source_refs}', $2::jsonb) WHERE entry_id = $1",
+      [conflict_dec_id, refs_15]
+    )
+
+    refs_6 = for i <- 1..6, do: "ref://cap-new-#{i}"
+
+    assert {:error, :too_many_sources} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-8b",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Conflict slot",
+                   "value" => "Too many refs",
+                   "confidence" => "explicit",
+                   "source_refs" => refs_6,
+                   "source_attribution" =>
+                     Enum.map(refs_6, &mk_attr.(&1, t0 + 30_000, "slack:u_dan")),
+                   "supersedes_entry_id" => conflict_dec_id
+                 }
+               ]
+             )
+
+    # (e) Missing/nonexistent target with empty sources returns stale_ignored.
+    assert {:ok,
+            %{"entries" => [%{"disposition" => "stale_ignored", "entry_id" => "triage-missing"}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-neg-9",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Missing target",
+                   "value" => "Nope",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => "triage-missing"
+                 }
+               ]
+             )
+
+    # (f) Demoting a decision whose overlapping source_ref lacks actor_id into an existing
+    # active project_fact with actor_id preserves the active project_fact's canonical actor_id.
+    assert {:ok, %{"entries" => [%{"entry_id" => existing_fact_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-actor-seed-fact",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Shared actor slot",
+                   "value" => "Initial fact",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://shared-actor"],
+                   "source_attribution" => [
+                     mk_attr.("ref://shared-actor", t0 + 10_000, "slack:u_alice")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok, %{"entries" => [%{"entry_id" => actorless_dec_id}]}} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-actor-seed-dec",
+               [
+                 %{
+                   "kind" => "decision",
+                   "subject" => "Shared actor slot",
+                   "value" => "Updated value from decision",
+                   "confidence" => "explicit",
+                   "source_refs" => ["ref://shared-actor", "ref://shared-actor-newer"],
+                   "source_attribution" => [
+                     %{
+                       "source_ref" => "ref://shared-actor",
+                       "message_ts" => t0 + 10_000,
+                       "ts_verified" => true
+                     },
+                     mk_attr.("ref://shared-actor-newer", t0 + 20_000, "slack:u_bob")
+                   ]
+                 }
+               ]
+             )
+
+    assert {:ok,
+            %{
+              "entries" => [
+                %{
+                  "entry_id" => demoted_fact_id,
+                  "disposition" => "superseded",
+                  "superseded_entry_ids" => superseded_ids
+                }
+              ]
+            }} =
+             TriageProductRuntime.record_group_triage_context(
+               "project-1",
+               "agent-1",
+               "d2f-actor-demote",
+               [
+                 %{
+                   "kind" => "project_fact",
+                   "subject" => "Shared actor slot",
+                   "value" => "Updated value from decision",
+                   "confidence" => "explicit",
+                   "source_refs" => [],
+                   "source_attribution" => [],
+                   "supersedes_entry_id" => actorless_dec_id
+                 }
+               ]
+             )
+
+    assert existing_fact_id in superseded_ids
+    assert actorless_dec_id in superseded_ids
+
+    assert %{rows: [[demoted_payload]]} =
+             Repo.query!(
+               "SELECT payload FROM triage_context_entries WHERE entry_id = $1 AND state = 'active'",
+               [demoted_fact_id]
+             )
+
+    shared_attr =
+      Enum.find(
+        demoted_payload["source_attribution"],
+        &(&1["source_ref"] == "ref://shared-actor")
+      )
+
+    assert shared_attr["actor_id"] == "slack:u_alice"
+  end
+
+  test "list_active_context keyset after_cursor paginates recent (with microsecond ties) and due_before deterministically and rejects invalid combinations" do
+    t_newest = ~U[2026-12-20 12:00:00.654321Z]
+    t_tie = ~U[2026-12-20 11:00:00.123456Z]
+    t_oldest = ~U[2026-12-20 10:00:00.000001Z]
+
+    insert_active_context!("dec-1", "S1", "V1", kind: "decision", updated_at: t_newest)
+    insert_active_context!("dec-c", "Sc", "Vc", kind: "decision", updated_at: t_tie)
+    insert_active_context!("dec-b", "Sb", "Vb", kind: "decision", updated_at: t_tie)
+    insert_active_context!("dec-a", "Sa", "Va", kind: "decision", updated_at: t_tie)
+    insert_active_context!("dec-0", "S0", "V0", kind: "decision", updated_at: t_oldest)
+
+    expected_recent = ["dec-1", "dec-c", "dec-b", "dec-a", "dec-0"]
+
+    {recent_ids, pages} =
+      Stream.unfold(:start, fn
+        :done ->
+          nil
+
+        cursor ->
+          opts =
+            [limit: 2, kinds: ["decision"], knowledge_scopes: ["project"]] ++
+              if(cursor == :start, do: [], else: [after_cursor: cursor])
+
+          {:ok, rows} = TriageProductRuntime.list_active_context("project-1", opts)
+
+          case rows do
+            [] ->
+              nil
+
+            _ ->
+              last = List.last(rows)
+              assert %DateTime{} = last.updated_at_dt
+
+              next =
+                if length(rows) < 2,
+                  do: :done,
+                  else: {:recent, last.updated_at_dt, last.entry_id}
+
+              {Enum.map(rows, & &1.entry_id), next}
+          end
+      end)
+      |> Enum.reduce({[], 0}, fn ids, {acc, count} -> {acc ++ ids, count + 1} end)
+
+    assert pages == 3
+    assert recent_ids == expected_recent
+
+    # Verify due_before mode with identical next_check_at ties broken by entry_id ASC
+    due_t1 = ~U[2026-12-20 08:00:00.000000Z]
+    due_t2 = ~U[2026-12-20 09:00:00.000000Z]
+    due_cut = ~U[2026-12-20 09:30:00.000000Z]
+    due_future = ~U[2026-12-20 10:30:00.000000Z]
+
+    insert_active_context!("fu-a", "FA", "VA", kind: "follow_up", next_check_at: due_t1)
+    insert_active_context!("fu-b", "FB", "VB", kind: "follow_up", next_check_at: due_t1)
+    insert_active_context!("fu-c", "FC", "VC", kind: "follow_up", next_check_at: due_t2)
+    insert_active_context!("fu-d", "FD", "VD", kind: "follow_up", next_check_at: due_t2)
+    insert_active_context!("fu-future", "FF", "VF", kind: "follow_up", next_check_at: due_future)
+
+    due_ids =
+      Stream.unfold(:start, fn
+        :done ->
+          nil
+
+        cursor ->
+          opts =
+            [limit: 1, kinds: ["follow_up"], knowledge_scopes: ["project"], due_before: due_cut] ++
+              if(cursor == :start, do: [], else: [after_cursor: cursor])
+
+          {:ok, rows} = TriageProductRuntime.list_active_context("project-1", opts)
+
+          case rows do
+            [] ->
+              nil
+
+            _ ->
+              last = List.last(rows)
+              next = {:due, last.next_check_at, last.entry_id}
+              {Enum.map(rows, & &1.entry_id), next}
+          end
+      end)
+      |> Enum.concat()
+
+    assert due_ids == ["fu-a", "fu-b", "fu-c", "fu-d"]
+
+    # Invalid after_cursor combinations return {:error, :invalid}
+    valid_recent = {:recent, t_tie, "dec-b"}
+    valid_due = {:due, due_t1, "fu-a"}
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               query: "S1",
+               after_cursor: valid_recent
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               entry_ids: ["dec-1"],
+               after_cursor: valid_recent
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               due_before: due_cut,
+               after_cursor: valid_recent
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               after_cursor: valid_due
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               due_before: due_cut,
+               due_after: due_t1,
+               after_cursor: valid_due
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               after_cursor: {:recent, t_tie, "   "}
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               after_cursor: {:recent, t_tie, "bad\0id"}
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               due_before: due_cut,
+               after_cursor: {:due, due_t1, "bad\0id"}
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               after_cursor: {:recent, t_tie, <<0xFF, 0xFE>>}
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               due_before: due_cut,
+               after_cursor: {:due, due_t1, <<0xFF, 0xFE>>}
+             )
+
+    assert {:error, :invalid} =
+             TriageProductRuntime.list_active_context("project-1",
+               after_cursor: :bogus
+             )
+  end
+
   defp insert_active_context!(entry_id, subject, value, opts \\ []) do
     kind = Keyword.get(opts, :kind, "project_fact")
     knowledge_scope = Keyword.get(opts, :knowledge_scope, "project")
@@ -1712,11 +4434,9 @@ defmodule SalixStore.TriageProductRuntimeTest do
     evidence_at_ms = Keyword.get(opts, :evidence_at_ms)
 
     next_check_at =
-      if kind == "follow_up" do
-        ~U[2026-12-15 00:00:00Z]
-      else
-        nil
-      end
+      Keyword.get_lazy(opts, :next_check_at, fn ->
+        if kind == "follow_up", do: ~U[2026-12-15 00:00:00Z], else: nil
+      end)
 
     payload =
       %{

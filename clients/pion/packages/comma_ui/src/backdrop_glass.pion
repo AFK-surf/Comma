@@ -29,7 +29,7 @@ pub fn backdrop_glass_pieces() -> Bool {
 }
 
 ///|
-/// `v`, a capsule that floats on the system's backdrop (the macOS menu bar chat panel's composer, name, and call
+/// `v`, a capsule that floats on the system's backdrop (the macOS menu bar chat panel's composer, avatar, name, and call
 /// button), over either:
 /// - the host's own system glass piece (`backdrop_glass_pieces()` true): conditionally mounts a `NativeView::system_glass`
 ///   child only while `on_backdrop()` is true, filling `v` out-of-flow with `radius()` corners and `strength()` alpha,

@@ -155,13 +155,13 @@ defmodule SalixStore.BrowserBindings do
 
     Repo.transaction(fn ->
       case Repo.update_all(
-             from(r in query(row), where: r.pending == ^row.pending),
+             from(r in query(row), where: r.pending == ^row.pending, select: r),
              [set: updates],
              log: false
            ) do
-        {1, _} ->
+        {1, [updated]} ->
           if clear, do: BrowserStorage.clear!(row)
-          get(row)
+          updated
 
         _ ->
           Repo.rollback(:browser_operation_superseded)
@@ -170,13 +170,21 @@ defmodule SalixStore.BrowserBindings do
   end
 
   def heartbeat(owner, principal) do
-    Repo.update_all(
-      from(r in query(owner), where: r.controller == ^principal),
-      [set: [controller_expires_at: DateTime.add(SystemsClock.utc_now(), 10, :second)]],
-      log: false
-    )
+    now = SystemsClock.utc_now()
+    expires_at = DateTime.add(now, 10, :second)
 
-    :ok
+    case Repo.update_all(
+           from(r in query(owner),
+             where:
+               r.controller == ^principal and not is_nil(r.controller_expires_at) and
+                 r.controller_expires_at > ^now
+           ),
+           [set: [controller_expires_at: expires_at]],
+           log: false
+         ) do
+      {1, _} -> {:ok, expires_at}
+      _ -> :expired
+    end
   end
 
   def release(owner, principal) do
@@ -239,13 +247,14 @@ defmodule SalixStore.BrowserBindings do
 
       pending = SystemsRuntime.Proc.uuid()
 
-      Repo.update_all(
-        query(owner),
-        [set: [pending: pending, updated_at: SystemsClock.timestamp(:utc_datetime_usec)]],
-        log: false
-      )
+      {1, [updated]} =
+        Repo.update_all(
+          from(r in query(owner), select: r),
+          [set: [pending: pending, updated_at: SystemsClock.timestamp(:utc_datetime_usec)]],
+          log: false
+        )
 
-      %{get(owner) | interrupted: not is_nil(row.pending)}
+      %{updated | interrupted: not is_nil(row.pending)}
     end)
   end
 end

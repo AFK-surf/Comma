@@ -530,3 +530,115 @@ test "P-423 hover indicator geometry helpers and P-422 platform modifier mapping
   debug_assert(media_full_window_mod() == ui::mod_ctrl, "Linux uses Ctrl")
   ui::set_platform(None)
 }
+
+
+test "media overlay material: image Copy and Whiteboard are hover-only on mouse, expand directly on card hover with laid == 0, and share frosted glass" {
+  let wb_opened : Array[Int] = []
+  let copied : Array[String] = []
+  let wb = WhiteboardEntry::{
+    label: fn() { "Whiteboard" },
+    tip: fn() { "Open in Whiteboard" },
+    eligible: fn(_i : Int) { true },
+    open: fn(i : Int) { wb_opened.push(i) },
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = Layer::new()
+    layer_node(root, layer)
+    let copy = image_copy(root, fn(src : String, done : (Bool) -> Unit) { copied.push(src); done(true) })
+    let _ = root.box(fn(host : view::View) -> Unit {
+      let _ = host.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(240.0)))
+      let _ = image_group_node(
+        host,
+        [group_image("mem:mat-test", "Photo", width=640.0, height=480.0)],
+        start=true,
+        copy~,
+        whiteboard=wb,
+        layer~,
+      )
+    })
+  }, w=420.0, h=320.0, theme=ui_theme, platform=0)
+  t.run_shown(50.0)
+  let glass_at = fn(r : (Double, Double, Double, Double)) -> Option[(Double, Bool, Double)] {
+    for d in t.drawn() {
+      match d.glass {
+        Some(g) if g.blur > 0.0 && (d.x - r.0).abs() <= 2.0 && (d.y - r.1).abs() <= 2.0 && (d.w - r.2).abs() <= 2.0 && (d.h - r.3).abs() <= 2.0 =>
+          return Some((g.blur, g.shares_capture, (g.tint & 0xFFL).to_double() / 255.0))
+        _ => ()
+      }
+    }
+    None
+  }
+  let drawn_alpha_at = fn(r : (Double, Double, Double, Double)) -> Double {
+    let mut best = 0.0
+    for d in t.drawn() {
+      if (d.x - r.0).abs() <= 2.0 && (d.y - r.1).abs() <= 2.0 && (d.w - r.2).abs() <= 2.0 && (d.h - r.3).abs() <= 2.0 {
+        if d.alpha > best { best = d.alpha }
+      }
+    }
+    best
+  }
+
+  let card_r = t.get(view::Role::Button, label="Photo").rect
+  let wb_r = t.get(view::Role::Button, label="Open in Whiteboard").rect
+  let mut copy_r_opt : Option[(Double, Double, Double, Double)] = None
+  for b in t.all(view::Role::Button) {
+    if b.label != "Open in Whiteboard" && b.label != "Photo" && b.rect.2 >= 24.0 && b.rect.2 <= 32.0 && b.rect.3 >= 24.0 && b.rect.3 <= 32.0 {
+      copy_r_opt = Some(b.rect)
+    }
+  }
+  let copy_r = match copy_r_opt { Some(r) => r; None => abort("Copy round button not found") }
+
+  // 1) Zero-hover rest state on desktop mouse: Copy & Whiteboard are hidden (alpha == 0) and must NOT capture clicks.
+  let rest_copy_a = drawn_alpha_at(copy_r)
+  let rest_wb_a = drawn_alpha_at(wb_r)
+  debug_assert(rest_copy_a <= 0.01 && rest_wb_a <= 0.01, "Copy & Whiteboard must be hidden at rest on mouse: copy=\{rest_copy_a} wb=\{rest_wb_a}")
+
+  // 2) Hover the image card interior (away from the buttons): both fade in, wide Whiteboard is ALREADY expanded (`w > 60`), and laid == 0!
+  t.tree_frames_from_now()
+  t.move_to(card_r.0 + 24.0, card_r.1 + card_r.3 - 24.0)
+  t.run_shown(250.0)
+  let mut hover_laid = 0
+  for tf in t.tree_frames() {
+    hover_laid += tf.laid
+  }
+  debug_assert(hover_laid == 0, "hovering image card to reveal Copy/Whiteboard must keep laid == 0, got \{hover_laid}")
+  let hovered_copy_a = drawn_alpha_at(copy_r)
+  let hovered_wb_a = drawn_alpha_at(wb_r)
+  debug_assert(hovered_copy_a >= 0.99 && hovered_wb_a >= 0.99, "Copy & Whiteboard visible on card hover: copy=\{hovered_copy_a} wb=\{hovered_wb_a}")
+  debug_assert(wb_r.2 > 60.0, "wide Whiteboard pill is directly expanded on card hover without secondary button hover, got w=\{wb_r.2}")
+  let copy_rest = match glass_at(copy_r) { Some(v) => v; None => abort("Copy button missing frosted glass") }
+  let wb_rest = match glass_at(wb_r) { Some(v) => v; None => abort("Whiteboard pill missing frosted glass") }
+  debug_assert(copy_rest.0 > 0.0 && copy_rest.1 && wb_rest.0 > 0.0 && wb_rest.1, "Copy and Whiteboard both use shared-capture frosted glass")
+  debug_assert((copy_rest.2 - wb_rest.2).abs() < 0.01 && copy_rest.2 >= 0.75, "rest tint opacity unified and >= 0.75: copy=\{copy_rest.2} wb=\{wb_rest.2}")
+
+  // 3) Hover Copy button: tint opacity MUST increase (never drop to 0x1A hollow transparent ring).
+  t.move_to(copy_r.0 + copy_r.2 * 0.5, copy_r.1 + copy_r.3 * 0.5)
+  t.run_shown(250.0)
+  let copy_hover = match glass_at(copy_r) { Some(v) => v; None => abort("Copy button missing frosted glass on hover") }
+  debug_assert(copy_hover.2 > copy_rest.2 && copy_hover.2 >= 0.85, "Copy hover opacity increases (>=0.85): \{copy_rest.2} -> \{copy_hover.2}")
+
+  // 4) Hover Whiteboard pill: tint opacity MUST also increase.
+  t.move_to(wb_r.0 + wb_r.2 * 0.5, wb_r.1 + wb_r.3 * 0.5)
+  t.run_shown(250.0)
+  let wb_hover = match glass_at(wb_r) { Some(v) => v; None => abort("Whiteboard pill missing frosted glass on hover") }
+  debug_assert(wb_hover.2 > wb_rest.2 && wb_hover.2 >= 0.85, "Whiteboard hover opacity increases (>=0.85): \{wb_rest.2} -> \{wb_hover.2}")
+
+  // 5) Move pointer away from card: both fade back out and stop capturing clicks.
+  t.move_to(card_r.0 + card_r.2 + 40.0, card_r.1 + card_r.3 + 40.0)
+  t.run_shown(250.0)
+  debug_assert(drawn_alpha_at(copy_r) <= 0.01 && drawn_alpha_at(wb_r) <= 0.01, "Copy & Whiteboard hide again when pointer leaves card")
+  debug_assert(copied.length() == 0 && wb_opened.length() == 0, "no spurious clicks")
+  t.dispose()
+}
+
+test "media overlay material: VideoOverlay frosted glass hover never drops opacity below rest" {
+  let rest_g = media_overlay_glass(MediaOverlayTone::VideoOverlay, 0.0, false)
+  let hover_g = media_overlay_glass(MediaOverlayTone::VideoOverlay, 1.0, false)
+  let press_g = media_overlay_glass(MediaOverlayTone::VideoOverlay, 1.0, true)
+  let rest_a = (rest_g.tint & 0xFFL).to_double() / 255.0
+  let hover_a = (hover_g.tint & 0xFFL).to_double() / 255.0
+  let press_a = (press_g.tint & 0xFFL).to_double() / 255.0
+  debug_assert(rest_g.blur > 0.0 && rest_g.shares_capture && hover_g.shares_capture, "VideoOverlay uses shared-capture frosted glass")
+  debug_assert(rest_a >= 0.70 && hover_a >= rest_a && hover_a >= 0.80, "VideoOverlay hover opacity strictly >= rest (no 20% white blowout): \{rest_a} -> \{hover_a}")
+  debug_assert(press_a >= rest_a, "VideoOverlay pressed opacity >= rest: \{press_a}")
+}

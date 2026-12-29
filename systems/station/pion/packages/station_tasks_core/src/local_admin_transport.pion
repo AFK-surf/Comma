@@ -1,0 +1,190 @@
+// Cross-platform OS transport wrapper for `LocalAdmin` HTTP/1.1:
+// - POSIX: Unix domain socket `<data_dir>/run/local-admin.sock` (0600)
+// - Windows: Named Pipe `\\.\pipe\comma-station-local-admin-<sha256(data_dir)[0..24]>`
+// Atomically publishes `<data_dir>/run/local-admin.address` on bind and cleans up on close.
+
+import "fs"
+import "os"
+
+extern "C" fn la_transport_listen(address : Ptr) -> Int64
+extern "C" fn la_transport_stop(handle : Int64) -> Unit
+extern "C" fn la_transport_accept(handle : Int64, timeout_ms : Int) -> Ptr
+extern "C" fn la_transport_read_request(conn : Ptr, max_body_bytes : Int, out_len : Ptr, out_err : Ptr) -> Ptr
+extern "C" fn la_transport_write_all(conn : Ptr, data : Ptr, len : Int64) -> Int
+extern "C" fn la_transport_close_conn(conn : Ptr) -> Unit
+extern "C" fn la_transport_close(handle : Int64) -> Int
+extern "C" fn la_transport_free(ptr : Ptr) -> Unit
+extern "C" fn la_transport_client_request(address : Ptr, req : Ptr, req_len : Int64, out_len : Ptr) -> Ptr
+
+/// Thread-safe (`Send`) handle that wakes a blocked `LocalAdminServer::serve_one()` on another
+/// thread without freeing the underlying listener. Call `stop()`, join the serving thread, and
+/// only then call `LocalAdminServer::close()`.
+pub struct LocalAdminStopHandle {
+  handle : Int64
+}
+
+pub fn LocalAdminStopHandle::stop(self : LocalAdminStopHandle) -> Unit {
+  if self.handle != 0L {
+    unsafe { la_transport_stop(self.handle) }
+  }
+}
+
+pub struct LocalAdminServer {
+  handle : Int64
+  data_dir : String
+  address : String
+  admin : LocalAdmin
+  mut closed : Bool
+}
+
+/// Binds the OS LocalAdmin transport (POSIX UDS or Windows Named Pipe) and atomically writes
+/// `<data_dir>/run/local-admin.address`.
+pub fn LocalAdminServer::bind(
+  w : World,
+  data_dir : String,
+  admin : LocalAdmin,
+) -> Result[LocalAdminServer, String] {
+  if data_dir.trim() == "" {
+    return Err("data_dir is required")
+  }
+  let rdir = local_admin_runtime_dir(data_dir)
+  match fs::create_dir_all(w, rdir) {
+    Ok(_) => ()
+    Err(e) => return Err("create run dir: " + e.message)
+  }
+  if !is_win() {
+    let _ = fs::set_permissions(w, rdir, 448)
+  }
+  let address = local_admin_address(data_dir, os::os_name())
+  let h = unsafe { la_transport_listen(address.as_cstr()) }
+  let _ = address.length()
+  if h == 0L {
+    return Err("failed to bind local-admin transport at " + address)
+  }
+  match write_local_admin_address(w, data_dir, address) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = unsafe { la_transport_close(h) }
+      return Err(e)
+    }
+  }
+  Ok(LocalAdminServer::{ handle: h, data_dir, address, admin, closed: false })
+}
+
+pub fn LocalAdminServer::address(self : LocalAdminServer) -> String {
+  self.address
+}
+
+pub fn LocalAdminServer::is_closed(self : LocalAdminServer) -> Bool {
+  self.closed
+}
+
+pub fn LocalAdminServer::stop_handle(self : LocalAdminServer) -> LocalAdminStopHandle {
+  LocalAdminStopHandle::{ handle: self.handle }
+}
+
+/// Signals any concurrent `serve_one()` loop to wake up and exit cleanly without freeing the
+/// underlying listener handle. Call `stop()`, join the serving thread, then call `close()`.
+pub fn LocalAdminServer::stop(self : LocalAdminServer) -> Unit {
+  if self.closed {
+    return
+  }
+  unsafe { la_transport_stop(self.handle) }
+}
+
+/// Accepts and serves at most one HTTP/1.1 connection within `timeout_ms`.
+/// Returns `Ok(true)` if a connection was handled, `Ok(false)` on timeout or shutdown.
+pub fn LocalAdminServer::serve_one(self : LocalAdminServer, timeout_ms : Int) -> Result[Bool, String] {
+  if self.closed {
+    return Ok(false)
+  }
+  let conn = unsafe { la_transport_accept(self.handle, timeout_ms) }
+  if ptr_is_null(conn) {
+    return Ok(false)
+  }
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  let out_err = unsafe { ptr_alloc(4.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), 0.to_int64()) }
+  unsafe { ptr_write_i32(out_err, 0.to_int64(), 0) }
+  let req_ptr = unsafe { la_transport_read_request(conn, LOCAL_ADMIN_MAX_BODY, out_len, out_err) }
+  let n = unsafe { ptr_read_i64(out_len, 0.to_int64()) }
+  let err_code = unsafe { ptr_read_i32(out_err, 0.to_int64()) }
+  unsafe { ptr_free(out_len) }
+  unsafe { ptr_free(out_err) }
+
+  let resp = if err_code == 1 {
+    if !ptr_is_null(req_ptr) {
+      unsafe { la_transport_free(req_ptr) }
+    }
+    error_resp(413, "payload_too_large", Some("request body too large"))
+  } else if err_code == 2 {
+    if !ptr_is_null(req_ptr) {
+      unsafe { la_transport_free(req_ptr) }
+    }
+    error_resp(400, "bad_request", Some("invalid Content-Length header"))
+  } else if ptr_is_null(req_ptr) || n <= 0L {
+    if !ptr_is_null(req_ptr) {
+      unsafe { la_transport_free(req_ptr) }
+    }
+    unsafe { la_transport_close_conn(conn) }
+    return Ok(true)
+  } else {
+    let raw = unsafe { bytes_from_ptr(req_ptr, n.to_int()) }.to_string()
+    unsafe { la_transport_free(req_ptr) }
+    match parse_http1_request(raw) {
+      Ok(req) => self.admin.handle(req)
+      Err(msg) => error_resp(400, "bad_request", Some(msg))
+    }
+  }
+
+  let wire = format_http1_response(resp).to_bytes()
+  let _ = unsafe { la_transport_write_all(conn, bytes_data_ptr(wire), wire.length().to_int64()) }
+  let _ = wire.length()
+  unsafe { la_transport_close_conn(conn) }
+  Ok(true)
+}
+
+/// Closes the listener, releases the OS socket/pipe, and, if still owner, removes `<data_dir>/run/local-admin.address`.
+/// When `serve_one()` runs on a background thread, call `stop()` and join that thread first.
+pub fn LocalAdminServer::close(self : LocalAdminServer, w : World) -> Unit {
+  if self.closed {
+    return
+  }
+  self.stop()
+  self.closed = true
+  self.stop_handle().close_after_join(w,self.data_dir)
+}
+
+/// The runtime transfers listener ownership to its joining thread. The serving
+/// thread must have exited before this releases the native listener.
+pub fn LocalAdminStopHandle::close_after_join(self : LocalAdminStopHandle, w : World, data_dir : String) -> Unit {
+  let owned = unsafe { la_transport_close(self.handle) }
+  if owned != 0 {
+    let _ = fs::remove_file(w, local_admin_address_path(data_dir))
+  }
+}
+
+/// Sends one raw HTTP/1.1 request over the real OS LocalAdmin transport (UDS on POSIX,
+/// Named Pipe on Windows) and returns the raw HTTP/1.1 response string.
+pub fn local_admin_client_exchange(address : String, raw_http_request : String) -> Result[String, String] {
+  let req_bytes = raw_http_request.to_bytes()
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), 0.to_int64()) }
+  let resp_ptr = unsafe {
+    la_transport_client_request(address.as_cstr(), bytes_data_ptr(req_bytes), req_bytes.length().to_int64(), out_len)
+  }
+  let _ = address.length()
+  let _ = req_bytes.length()
+  let n = unsafe { ptr_read_i64(out_len, 0.to_int64()) }
+  unsafe { ptr_free(out_len) }
+  if ptr_is_null(resp_ptr) {
+    return Err("connect/exchange failed for " + address)
+  }
+  let out = if n > 0L {
+    unsafe { bytes_from_ptr(resp_ptr, n.to_int()) }.to_string()
+  } else {
+    ""
+  }
+  unsafe { la_transport_free(resp_ptr) }
+  Ok(out)
+}

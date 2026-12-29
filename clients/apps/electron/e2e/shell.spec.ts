@@ -399,26 +399,19 @@ async function installHomeReturnFrameProbe(page: Page) {
         '[data-testid="home-first-principles"]'
       );
       const layout = desk?.querySelector<HTMLElement>(
-        ':scope > [data-testid="home-desk-layout"]'
+        '[data-testid="home-desk-layout"]'
       );
-      const greet = layout?.querySelector<HTMLElement>(
-        ':scope > [data-testid="home-greet-rail"]'
+      const sidebar = routeOutlet?.querySelector<HTMLElement>(
+        '[data-testid="home-sidebar"]'
       );
       const chat = layout?.querySelector<HTMLElement>(":scope > .comma-home-chat");
-      const greeting = greet?.querySelector<HTMLElement>(
-        '[data-testid="fp-greeting-column"]'
-      );
-      const deckTrigger = greeting?.querySelector<HTMLElement>(
-        '[data-testid="fp-greeting-subtitle"]'
-      );
       const homeRoute = chat?.querySelector<HTMLElement>(
         '.comma-chat-route[data-variant="home"]'
       );
       const composer = homeRoute?.querySelector<HTMLElement>(".comma-chat-composer");
       const layoutFrame = elementFrame(layout ?? null);
-      const greetingFrame = elementFrame(greeting ?? null);
+      const sidebarFrame = elementFrame(sidebar ?? null);
       const chatFrame = elementFrame(chat ?? null);
-      const deckTriggerFrame = elementFrame(deckTrigger ?? null);
       const composerInsideChat = Boolean(!composer || homeRoute?.contains(composer));
       const starter = Boolean(homeRoute?.querySelector('[data-testid="chat-empty"]'));
       const history = homeRoute?.querySelector(
@@ -432,9 +425,8 @@ async function installHomeReturnFrameProbe(page: Page) {
         Boolean(history) &&
         !starter &&
         isVisibleFrame(layoutFrame) &&
-        isVisibleFrame(greetingFrame) &&
-        isVisibleFrame(chatFrame) &&
-        isVisibleFrame(deckTriggerFrame);
+        isVisibleFrame(sidebarFrame) &&
+        isVisibleFrame(chatFrame);
 
       if (!canonicalHome && probe.badFrames.length < 20) {
         probe.badFrames.push({
@@ -442,8 +434,8 @@ async function installHomeReturnFrameProbe(page: Page) {
           chat: chatFrame,
           composerInsideChat,
           composerPresent: Boolean(composer),
-          deck: deckTriggerFrame,
-          greeting: greetingFrame,
+          deck: sidebarFrame,
+          greeting: sidebarFrame,
           hash: window.location.hash,
           layout: layoutFrame,
         });

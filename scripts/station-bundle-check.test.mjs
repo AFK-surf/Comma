@@ -38,6 +38,8 @@ function bundle(platform, { version = nodeVersion } = {}) {
 }
 
 const check = (dir, platform, ...rest) => spawnSync("sh", [script, dir, platform, ...rest], { encoding: "utf8" });
+const checkEnv = (dir, platform, env, ...rest) =>
+  spawnSync("sh", [script, dir, platform, ...rest], { encoding: "utf8", env: { ...process.env, ...env } });
 
 for (const platform of ["linux-x64", "darwin-arm64", "win32-x64"]) {
   test(`${platform}: a complete bundle passes, with and without the commit`, () => {
@@ -143,6 +145,48 @@ test("a required file that is a link does not pass", () => {
     renameSync(join(dir, "station/main.js"), join(dir, "elsewhere.js"));
     symlinkSync(join(dir, "elsewhere.js"), join(dir, "station/main.js"));
     assert.match(check(dir, "linux-x64").stderr, /no station\/main\.js/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("win32-x64 optional QCC driver and Pion station checks enforce presence, non-emptiness, and version when required", () => {
+  const { dir } = bundle("win32-x64");
+  try {
+    // Shared cache bundle without staging-only binaries still passes by default.
+    assert.equal(check(dir, "win32-x64").status, 0);
+
+    // Required QCC driver fails when absent, fails when empty, passes when non-empty.
+    const missQcc = checkEnv(dir, "win32-x64", { COMMA_QCC_DRIVER_REQUIRED: "1" });
+    assert.notEqual(missQcc.status, 0);
+    assert.match(missQcc.stderr, /no station\/comma-qcc-driver\.exe/);
+    writeFileSync(join(dir, "station/comma-qcc-driver.exe"), "");
+    assert.notEqual(check(dir, "win32-x64").status, 0);
+    writeFileSync(join(dir, "station/comma-qcc-driver.exe"), "MZ");
+    assert.equal(checkEnv(dir, "win32-x64", { COMMA_QCC_DRIVER_REQUIRED: "1" }).status, 0);
+
+    // Required Pion station fails when absent, fails when empty, passes when valid.
+    const missPion = checkEnv(dir, "win32-x64", { COMMA_STATION_PION_REQUIRED: "1" });
+    assert.notEqual(missPion.status, 0);
+    assert.match(missPion.stderr, /no station\/comma-station-pion\.exe/);
+    writeFileSync(join(dir, "station/comma-station-pion.exe"), "");
+    assert.notEqual(check(dir, "win32-x64").status, 0);
+    writeFileSync(join(dir, "station/comma-station-pion.exe"), "#!/bin/sh\necho bad-version\n");
+    chmodSync(join(dir, "station/comma-station-pion.exe"), 0o755);
+    assert.equal(checkEnv(dir, "win32-x64", { COMMA_STATION_PION_REQUIRED: "1", COMMA_STATION_PION_CHECK_VERSION: "0" }).status, 0);
+    const badVer = checkEnv(dir, "win32-x64", { COMMA_STATION_PION_REQUIRED: "1", COMMA_STATION_PION_CHECK_VERSION: "1" });
+    assert.notEqual(badVer.status, 0);
+    assert.match(badVer.stderr, /comma-station-pion\.exe --version/);
+    writeFileSync(join(dir, "station/comma-station-pion.exe"), "#!/bin/sh\necho 'comma-station-pion 0.1.0 roles:full commands:run'\n");
+    chmodSync(join(dir, "station/comma-station-pion.exe"), 0o755);
+    assert.equal(
+      checkEnv(dir, "win32-x64", {
+        COMMA_QCC_DRIVER_REQUIRED: "1",
+        COMMA_STATION_PION_REQUIRED: "1",
+        COMMA_STATION_PION_CHECK_VERSION: "1",
+      }).status,
+      0
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -296,4 +340,545 @@ test("bundle-key.sh: this repository has a key", () => {
   const r = spawnSync("sh", [keyScript, "linux-x64"], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^comma-station-bundle-v1-linux-x64-[0-9a-f]{64}\n$/);
+});
+
+// ── release-inputs.sh ──
+
+const releaseInputsScript = join(root, "systems/station/scripts/release-inputs.sh");
+
+const releaseInputs = (dir, ...args) =>
+  spawnSync("sh", [releaseInputsScript, ...(args.length ? args : ["HEAD"])], { cwd: dir, encoding: "utf8" });
+
+const commitAll = (dir, message) => {
+  git(dir, "add", "-A");
+  const r = spawnSync("git", ["-C", dir, "commit", "-q", "-m", message], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    },
+  });
+  assert.equal(r.status, 0, r.stderr);
+};
+
+function releaseInputsRepo() {
+  const dir = mkdtempSync(join(tmpdir(), "station-release-inputs-"));
+  git(dir, "init", "-b", "main", "-q");
+  const files = {
+    "systems/station/src/main.ts": "export const main = 1;\n",
+    "systems/station/src/test-helper.ts": "export const helper = 1;\n",
+    "systems/station/src/pion-helper.ts": "export const pionHelper = 1;\n",
+    "systems/station/scripts/bundle.sh": "#!/bin/sh\necho bundle\n",
+    "systems/station/scripts/release-inputs.sh": "#!/bin/sh\necho inputs\n",
+    "systems/station/native/launcher/src/main.rs": "fn main() {}\n",
+    "systems/station/pion/host.pion": "fn main() {}\n",
+    "systems/station/pion/sub/wire.pion": "fn wire() {}\n",
+    "systems/station/test/one.test.ts": "test('one', () => {});\n",
+    "systems/station/test/parity/connector_wire.py": "print('wire')\n",
+    "clients/packages/mesh/src/index.ts": "export const mesh = 1;\n",
+    ".github/actions/station-zig/action.yml": "name: zig\n",
+    ".github/workflows/station-release.yml": "name: Station release\n",
+  };
+  for (const [path, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), body);
+  }
+  commitAll(dir, "initial");
+  return dir;
+}
+
+const releaseHashOf = (dir, ...args) => {
+  const r = releaseInputs(dir, ...args);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^[0-9a-f]{64}\n$/);
+  return r.stdout.trim();
+};
+
+test("release-inputs.sh: excludes systems/station/pion/ and systems/station/test/ (including UTF-8 and quoted paths) while tracking real inputs", () => {
+  const dir = releaseInputsRepo();
+  try {
+    const baseline = releaseHashOf(dir);
+
+    // (a) Edits and additions under systems/station/pion/ and systems/station/test/
+    // (including non-ASCII UTF-8 and git-quoted special-character paths) must not change the hash.
+    for (const path of [
+      "systems/station/pion/host.pion",
+      "systems/station/pion/sub/wire.pion",
+      "systems/station/pion/new.pion",
+      "systems/station/pion/中文目录/用例.pion",
+      "systems/station/pion/quote\"name.pion",
+      "systems/station/test/one.test.ts",
+      "systems/station/test/parity/connector_wire.py",
+      "systems/station/test/new.test.ts",
+      "systems/station/test/测试-用例.test.ts",
+      "systems/station/test/tab\tname.test.ts",
+    ]) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), `changed ${path}\n`);
+      commitAll(dir, `touch ${path}`);
+      assert.equal(releaseHashOf(dir), baseline, `expected excluded path ${path} to keep hash unchanged`);
+    }
+
+    // (b) Edits to real release inputs (including paths under src/ containing test or pion) must change the hash.
+    let last = baseline;
+    for (const path of [
+      "systems/station/src/main.ts",
+      "systems/station/scripts/bundle.sh",
+      "systems/station/native/launcher/src/main.rs",
+      "systems/station/src/test-helper.ts",
+      "systems/station/src/pion-helper.ts",
+      "clients/packages/mesh/src/index.ts",
+      ".github/actions/station-zig/action.yml",
+      ".github/workflows/station-release.yml",
+    ]) {
+      writeFileSync(join(dir, path), `changed ${path}\n`);
+      commitAll(dir, `touch ${path}`);
+      const next = releaseHashOf(dir);
+      assert.notEqual(next, last, `expected release input ${path} to change hash`);
+      last = next;
+    }
+
+    // (c) Modifying release-inputs.sh itself must change the hash so merging updates inputs/<hash>.json.
+    writeFileSync(join(dir, "systems/station/scripts/release-inputs.sh"), "#!/bin/sh\necho inputs v2\n");
+    commitAll(dir, "touch release-inputs.sh");
+    const afterSelf = releaseHashOf(dir);
+    assert.notEqual(afterSelf, last, "expected release-inputs.sh edit to change hash");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("release-inputs.sh: fails when only excluded paths exist", () => {
+  const dir = mkdtempSync(join(tmpdir(), "station-release-inputs-empty-"));
+  try {
+    git(dir, "init", "-b", "main", "-q");
+    mkdirSync(join(dir, "systems/station/pion"), { recursive: true });
+    mkdirSync(join(dir, "systems/station/test"), { recursive: true });
+    writeFileSync(join(dir, "systems/station/pion/only.pion"), "fn main() {}\n");
+    writeFileSync(join(dir, "systems/station/test/only.test.ts"), "test();\n");
+    commitAll(dir, "only excluded");
+    const r = releaseInputs(dir, "HEAD");
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /no inputs/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("release-inputs.sh: this repository outputs a valid 64-hex sha256 at HEAD", () => {
+  const hash = releaseHashOf(root, "HEAD");
+  assert.equal(hash.length, 64);
+});
+
+test("release-inputs.sh --rev-script: uses revision's own script in a partial clone, handles ancient commits, and fails closed on git errors", () => {
+  const work = mkdtempSync(join(tmpdir(), "station-rev-script-"));
+  const originBare = join(work, "origin.git");
+  const seed = join(work, "seed");
+  const checkout = join(work, "checkout");
+  const checkoutOffline = join(work, "checkout-offline");
+  const checkoutBroken = join(work, "checkout-broken");
+  const fakeBin = join(work, "fake-bin");
+  try {
+    git(work, "init", "--bare", "-b", "main", "-q", originBare);
+    git(originBare, "config", "uploadpack.allowFilter", "true");
+    git(originBare, "config", "uploadpack.allowAnySHA1InWant", "true");
+
+    git(work, "init", "-b", "main", "-q", seed);
+    const oldScript = [
+      "#!/bin/sh",
+      "set -eu",
+      "rev=${1:-HEAD}",
+      'entries=$(git ls-tree -r --full-tree "$rev" -- systems/station clients/packages/mesh .github/actions/station-zig .github/workflows/station-release.yml)',
+      '[ -n "$entries" ] || { echo "release-inputs.sh: no inputs at $rev" >&2; exit 1; }',
+      "printf '%s\\n' \"$entries\" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64",
+      "",
+    ].join("\n");
+    const newScript = readFileSync(releaseInputsScript, "utf8");
+
+    // 1. Ancient commit without systems/station/scripts/release-inputs.sh.
+    const ancientFiles = {
+      "systems/station/src/main.ts": "export const main = 1;\n",
+      "systems/station/pion/host.pion": "fn main() {}\n",
+      "systems/station/test/one.test.ts": "test('one', () => {});\n",
+      "clients/packages/mesh/src/index.ts": "export const mesh = 1;\n",
+      ".github/actions/station-zig/action.yml": "name: zig\n",
+      ".github/workflows/station-release.yml": "name: Station release\n",
+    };
+    for (const [path, body] of Object.entries(ancientFiles)) {
+      mkdirSync(dirname(join(seed, path)), { recursive: true });
+      writeFileSync(join(seed, path), body);
+    }
+    commitAll(seed, "ancient revision without release-inputs.sh");
+    const ancientRev = git(seed, "rev-parse", "HEAD").trim();
+    const expectedAncientHash = releaseHashOf(seed, ancientRev);
+
+    // 2. Old commit with historical (unexcluded) release-inputs.sh.
+    mkdirSync(join(seed, "systems/station/scripts"), { recursive: true });
+    writeFileSync(join(seed, "systems/station/scripts/release-inputs.sh"), oldScript);
+    commitAll(seed, "old revision with unexcluded release-inputs.sh");
+    const oldRev = git(seed, "rev-parse", "HEAD").trim();
+    const oldRun = spawnSync("sh", [join(seed, "systems/station/scripts/release-inputs.sh"), oldRev], {
+      cwd: seed,
+      encoding: "utf8",
+    });
+    assert.equal(oldRun.status, 0, oldRun.stderr);
+    const oldHash = oldRun.stdout.trim();
+    assert.match(oldHash, /^[0-9a-f]{64}$/);
+
+    // 3. New commit with updated release-inputs.sh.
+    writeFileSync(join(seed, "systems/station/scripts/release-inputs.sh"), newScript);
+    commitAll(seed, "new revision with excluded pion/test release-inputs.sh");
+    const newRev = git(seed, "rev-parse", "HEAD").trim();
+    const newHash = releaseHashOf(seed, newRev);
+    assert.notEqual(oldHash, newHash);
+
+    // 4. Subsequent pion/test-only commit.
+    writeFileSync(join(seed, "systems/station/pion/host.pion"), "fn main() { 2 }\n");
+    writeFileSync(join(seed, "systems/station/test/one.test.ts"), "test('two', () => {});\n");
+    commitAll(seed, "pion and test only change");
+    const pionOnlyRev = git(seed, "rev-parse", "HEAD").trim();
+
+    git(seed, "remote", "add", "origin", `file://${originBare}`);
+    git(seed, "push", "-q", "origin", "HEAD:refs/heads/main");
+
+    // Shallow checkout at latest main, fetching targets with --depth=1 --filter=blob:none.
+    git(work, "clone", "-q", "--depth=1", `file://${originBare}`, checkout);
+    const runCheckout = (repoDir, rev, env = process.env) =>
+      spawnSync("sh", ["systems/station/scripts/release-inputs.sh", "--rev-script", rev], {
+        cwd: repoDir,
+        encoding: "utf8",
+        env,
+      });
+
+    for (const [rev, expectedHash, label] of [
+      [ancientRev, expectedAncientHash, "ancient revision without release-inputs.sh falls through to current script"],
+      [oldRev, oldHash, "old revision runs its historical release-inputs.sh from partial clone"],
+      [newRev, newHash, "new revision resolves new hash"],
+      [pionOnlyRev, newHash, "subsequent pion/test-only revision reuses new hash"],
+    ]) {
+      git(checkout, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", rev);
+      const r = runCheckout(checkout, rev);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), expectedHash, label);
+    }
+
+    // Matching blob optimization: when rev_blob == self_blob, newRev/pionOnlyRev succeed with zero blob fetch
+    // even after origin becomes unreachable.
+    git(work, "clone", "-q", "--depth=1", `file://${originBare}`, checkoutOffline);
+    git(checkoutOffline, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", newRev);
+    git(checkoutOffline, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", pionOnlyRev);
+    git(checkoutOffline, "remote", "set-url", "origin", `file://${join(work, "nonexistent-origin.git")}`);
+    for (const rev of [newRev, pionOnlyRev]) {
+      const r = runCheckout(checkoutOffline, rev);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), newHash, `matching blob rev ${rev} should not need blob fetch`);
+    }
+
+    // Fail-closed on git show blob fetch failure: oldRev's script differs from HEAD's, so breaking origin
+    // before fetching its blob must exit non-zero with empty stdout.
+    git(work, "clone", "-q", "--depth=1", `file://${originBare}`, checkoutBroken);
+    git(checkoutBroken, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", oldRev);
+    git(checkoutBroken, "remote", "set-url", "origin", `file://${join(work, "nonexistent-origin.git")}`);
+    const brokenShow = runCheckout(checkoutBroken, oldRev);
+    assert.notEqual(brokenShow.status, 0, "must fail closed when git show blob fetch fails");
+    assert.equal(brokenShow.stdout, "", "stdout must be empty when git show blob fetch fails");
+
+    // Fail-closed on first git ls-tree failure: one-shot git wrapper fails only the first ls-tree call.
+    // A script that swallows ls-tree inside `if` would fall through and succeed on the second ls-tree.
+    const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+    assert.ok(realGit, "real git binary path not found");
+    mkdirSync(fakeBin, { recursive: true });
+    const marker = join(work, "ls-tree-failed-once");
+    const wrapper = join(fakeBin, "git");
+    writeFileSync(
+      wrapper,
+      [
+        "#!/bin/sh",
+        'if [ "${1:-}" = "ls-tree" ] && [ ! -e "' + marker + '" ]; then',
+        '  : > "' + marker + '"',
+        '  echo "injected ls-tree failure" >&2',
+        "  exit 128",
+        "fi",
+        'exec "' + realGit + '" "$@"',
+        "",
+      ].join("\n"),
+    );
+    chmodSync(wrapper, 0o755);
+    const brokenLsTree = runCheckout(checkout, oldRev, {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+    });
+    assert.notEqual(brokenLsTree.status, 0, "must fail closed when initial git ls-tree fails");
+    assert.equal(brokenLsTree.stdout, "", "stdout must be empty when initial git ls-tree fails");
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+// ── coding-sandbox/inputs.sh ──
+
+const sandboxInputsScript = join(root, "systems/runtime-images/coding-sandbox/inputs.sh");
+
+const sandboxInputs = (dir, ...args) =>
+  spawnSync("sh", [sandboxInputsScript, ...(args.length ? args : ["HEAD"])], { cwd: dir, encoding: "utf8" });
+
+const sandboxHashOf = (dir, ...args) => {
+  const r = sandboxInputs(dir, ...args);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^[0-9a-f]{64}\n$/);
+  return r.stdout.trim();
+};
+
+function sandboxInputsRepo() {
+  const dir = mkdtempSync(join(tmpdir(), "sandbox-inputs-"));
+  git(dir, "init", "-b", "main", "-q");
+  const files = {
+    "systems/runtime-images/coding-sandbox/build.sh": "#!/bin/sh\necho build\n",
+    "systems/runtime-images/coding-sandbox/inputs.sh": "#!/bin/sh\necho inputs\n",
+    "systems/runtime-images/export-sandbox-image.sh": "#!/bin/sh\necho export\n",
+    "systems/runtime-images/station/setup.sh": "#!/bin/sh\necho setup\n",
+    "systems/runtime-images/runtime-dependencies.lock.json": "{}\n",
+    "systems/station/src/main.ts": "export const main = 1;\n",
+    "systems/station/src/test-helper.ts": "export const helper = 1;\n",
+    "systems/station/src/pion-helper.ts": "export const pionHelper = 1;\n",
+    "systems/station/scripts/bundle.sh": "#!/bin/sh\necho bundle\n",
+    "systems/station/pion/host.pion": "fn main() {}\n",
+    "systems/station/pion/sub/wire.pion": "fn wire() {}\n",
+    "systems/station/test/one.test.ts": "test('one', () => {});\n",
+    "systems/station/test/fake/index.ts": "export const fake = 1;\n",
+    "systems/station/test/parity/connector_wire.py": "print('wire')\n",
+    "systems/station/test/blackbox/run.ts": "console.log('bb')\n",
+    ".github/actions/station-zig/action.yml": "name: zig\n",
+    ".github/workflows/coding-sandbox-image.yml": "name: Coding sandbox image\n",
+  };
+  for (const [path, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), body);
+  }
+  commitAll(dir, "initial");
+  return dir;
+}
+
+test("coding-sandbox/inputs.sh: excludes systems/station/pion/ and systems/station/test/ (including UTF-8 and quoted paths) while tracking real inputs", () => {
+  const dir = sandboxInputsRepo();
+  try {
+    const baseline = sandboxHashOf(dir);
+
+    for (const path of [
+      "systems/station/pion/host.pion",
+      "systems/station/pion/sub/wire.pion",
+      "systems/station/pion/new.pion",
+      "systems/station/pion/中文目录/用例.pion",
+      "systems/station/pion/quote\"name.pion",
+      "systems/station/test/one.test.ts",
+      "systems/station/test/fake/index.ts",
+      "systems/station/test/parity/connector_wire.py",
+      "systems/station/test/blackbox/run.ts",
+      "systems/station/test/new.test.ts",
+      "systems/station/test/测试-用例.test.ts",
+      "systems/station/test/tab\tname.test.ts",
+    ]) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), `changed ${path}\n`);
+      commitAll(dir, `touch ${path}`);
+      assert.equal(sandboxHashOf(dir), baseline, `expected excluded path ${path} to keep hash unchanged`);
+    }
+
+    let last = baseline;
+    for (const path of [
+      "systems/runtime-images/coding-sandbox/build.sh",
+      "systems/runtime-images/export-sandbox-image.sh",
+      "systems/runtime-images/station/setup.sh",
+      "systems/runtime-images/runtime-dependencies.lock.json",
+      "systems/station/src/main.ts",
+      "systems/station/src/test-helper.ts",
+      "systems/station/src/pion-helper.ts",
+      "systems/station/scripts/bundle.sh",
+      ".github/actions/station-zig/action.yml",
+      ".github/workflows/coding-sandbox-image.yml",
+    ]) {
+      writeFileSync(join(dir, path), `changed ${path}\n`);
+      commitAll(dir, `touch ${path}`);
+      const next = sandboxHashOf(dir);
+      assert.notEqual(next, last, `expected sandbox input ${path} to change hash`);
+      last = next;
+    }
+
+    writeFileSync(join(dir, "systems/runtime-images/coding-sandbox/inputs.sh"), "#!/bin/sh\necho inputs v2\n");
+    commitAll(dir, "touch coding-sandbox/inputs.sh");
+    const afterSelf = sandboxHashOf(dir);
+    assert.notEqual(afterSelf, last, "expected coding-sandbox/inputs.sh edit to change hash");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("coding-sandbox/inputs.sh: fails when only excluded paths exist", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sandbox-inputs-empty-"));
+  try {
+    git(dir, "init", "-b", "main", "-q");
+    mkdirSync(join(dir, "systems/station/pion"), { recursive: true });
+    mkdirSync(join(dir, "systems/station/test"), { recursive: true });
+    writeFileSync(join(dir, "systems/station/pion/only.pion"), "fn main() {}\n");
+    writeFileSync(join(dir, "systems/station/test/only.test.ts"), "test();\n");
+    commitAll(dir, "only excluded");
+    const r = sandboxInputs(dir, "HEAD");
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /no image inputs/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("coding-sandbox/inputs.sh: this repository outputs a valid 64-hex sha256 at HEAD", () => {
+  const hash = sandboxHashOf(root, "HEAD");
+  assert.equal(hash.length, 64);
+});
+
+test("coding-sandbox/inputs.sh --rev-script: uses revision's own script in a partial clone, handles ancient commits, and fails closed on git errors", () => {
+  const work = mkdtempSync(join(tmpdir(), "sandbox-rev-script-"));
+  const originBare = join(work, "origin.git");
+  const seed = join(work, "seed");
+  const checkout = join(work, "checkout");
+  const checkoutOffline = join(work, "checkout-offline");
+  const checkoutBroken = join(work, "checkout-broken");
+  const fakeBin = join(work, "fake-bin");
+  try {
+    git(work, "init", "--bare", "-b", "main", "-q", originBare);
+    git(originBare, "config", "uploadpack.allowFilter", "true");
+    git(originBare, "config", "uploadpack.allowAnySHA1InWant", "true");
+
+    git(work, "init", "-b", "main", "-q", seed);
+    const oldScript = [
+      "#!/bin/sh",
+      "set -eu",
+      "rev=${1:-HEAD}",
+      "entries=$(git ls-tree -r --full-tree \"$rev\" -- \\",
+      "  systems/runtime-images/coding-sandbox \\",
+      "  systems/runtime-images/export-sandbox-image.sh \\",
+      "  systems/runtime-images/station \\",
+      "  systems/runtime-images/runtime-dependencies.lock.json \\",
+      "  systems/station \\",
+      "  .github/actions/station-zig \\",
+      "  .github/workflows/coding-sandbox-image.yml)",
+      '[ -n "$entries" ] || { echo "inputs.sh: no image inputs at $rev" >&2; exit 1; }',
+      "printf '%s\\n' \"$entries\" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64",
+      "",
+    ].join("\n");
+    const newScript = readFileSync(sandboxInputsScript, "utf8");
+
+    const ancientFiles = {
+      "systems/runtime-images/export-sandbox-image.sh": "#!/bin/sh\necho export\n",
+      "systems/runtime-images/station/setup.sh": "#!/bin/sh\necho setup\n",
+      "systems/runtime-images/runtime-dependencies.lock.json": "{}\n",
+      "systems/station/src/main.ts": "export const main = 1;\n",
+      "systems/station/pion/host.pion": "fn main() {}\n",
+      "systems/station/test/one.test.ts": "test('one', () => {});\n",
+      ".github/actions/station-zig/action.yml": "name: zig\n",
+      ".github/workflows/coding-sandbox-image.yml": "name: Coding sandbox image\n",
+    };
+    for (const [path, body] of Object.entries(ancientFiles)) {
+      mkdirSync(dirname(join(seed, path)), { recursive: true });
+      writeFileSync(join(seed, path), body);
+    }
+    commitAll(seed, "ancient revision without coding-sandbox/inputs.sh");
+    const ancientRev = git(seed, "rev-parse", "HEAD").trim();
+    const expectedAncientHash = sandboxHashOf(seed, ancientRev);
+
+    mkdirSync(join(seed, "systems/runtime-images/coding-sandbox"), { recursive: true });
+    writeFileSync(join(seed, "systems/runtime-images/coding-sandbox/inputs.sh"), oldScript);
+    commitAll(seed, "old revision with unexcluded coding-sandbox/inputs.sh");
+    const oldRev = git(seed, "rev-parse", "HEAD").trim();
+    const oldRun = spawnSync("sh", [join(seed, "systems/runtime-images/coding-sandbox/inputs.sh"), oldRev], {
+      cwd: seed,
+      encoding: "utf8",
+    });
+    assert.equal(oldRun.status, 0, oldRun.stderr);
+    const oldHash = oldRun.stdout.trim();
+    assert.match(oldHash, /^[0-9a-f]{64}$/);
+
+    writeFileSync(join(seed, "systems/runtime-images/coding-sandbox/inputs.sh"), newScript);
+    commitAll(seed, "new revision with excluded pion/test coding-sandbox/inputs.sh");
+    const newRev = git(seed, "rev-parse", "HEAD").trim();
+    const newHash = sandboxHashOf(seed, newRev);
+    assert.notEqual(oldHash, newHash);
+
+    writeFileSync(join(seed, "systems/station/pion/host.pion"), "fn main() { 2 }\n");
+    writeFileSync(join(seed, "systems/station/test/one.test.ts"), "test('two', () => {});\n");
+    commitAll(seed, "pion and test only change");
+    const pionOnlyRev = git(seed, "rev-parse", "HEAD").trim();
+
+    git(seed, "remote", "add", "origin", `file://${originBare}`);
+    git(seed, "push", "-q", "origin", "HEAD:refs/heads/main");
+
+    git(work, "clone", "-q", "--depth=1", `file://${originBare}`, checkout);
+    const runCheckout = (repoDir, rev, env = process.env) =>
+      spawnSync("sh", ["systems/runtime-images/coding-sandbox/inputs.sh", "--rev-script", rev], {
+        cwd: repoDir,
+        encoding: "utf8",
+        env,
+      });
+
+    for (const [rev, expectedHash, label] of [
+      [ancientRev, expectedAncientHash, "ancient revision without inputs.sh falls through to current script"],
+      [oldRev, oldHash, "old revision runs its historical inputs.sh from partial clone"],
+      [newRev, newHash, "new revision resolves new hash"],
+      [pionOnlyRev, newHash, "subsequent pion/test-only revision reuses new hash"],
+    ]) {
+      git(checkout, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", rev);
+      const r = runCheckout(checkout, rev);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), expectedHash, label);
+    }
+
+    git(work, "clone", "-q", "--depth=1", `file://${originBare}`, checkoutOffline);
+    git(checkoutOffline, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", newRev);
+    git(checkoutOffline, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", pionOnlyRev);
+    git(checkoutOffline, "remote", "set-url", "origin", `file://${join(work, "nonexistent-origin.git")}`);
+    for (const rev of [newRev, pionOnlyRev]) {
+      const r = runCheckout(checkoutOffline, rev);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), newHash, `matching blob rev ${rev} should not need blob fetch`);
+    }
+
+    git(work, "clone", "-q", "--depth=1", `file://${originBare}`, checkoutBroken);
+    git(checkoutBroken, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none", "origin", oldRev);
+    git(checkoutBroken, "remote", "set-url", "origin", `file://${join(work, "nonexistent-origin.git")}`);
+    const brokenShow = runCheckout(checkoutBroken, oldRev);
+    assert.notEqual(brokenShow.status, 0, "must fail closed when git show blob fetch fails");
+    assert.equal(brokenShow.stdout, "", "stdout must be empty when git show blob fetch fails");
+
+    const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+    assert.ok(realGit, "real git binary path not found");
+    mkdirSync(fakeBin, { recursive: true });
+    const marker = join(work, "ls-tree-failed-once");
+    const wrapper = join(fakeBin, "git");
+    writeFileSync(
+      wrapper,
+      [
+        "#!/bin/sh",
+        'if [ "${1:-}" = "ls-tree" ] && [ ! -e "' + marker + '" ]; then',
+        '  : > "' + marker + '"',
+        '  echo "injected ls-tree failure" >&2',
+        "  exit 128",
+        "fi",
+        'exec "' + realGit + '" "$@"',
+        "",
+      ].join("\n"),
+    );
+    chmodSync(wrapper, 0o755);
+    const brokenLsTree = runCheckout(checkout, oldRev, {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+    });
+    assert.notEqual(brokenLsTree.status, 0, "must fail closed when initial git ls-tree fails");
+    assert.equal(brokenLsTree.stdout, "", "stdout must be empty when initial git ls-tree fails");
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });

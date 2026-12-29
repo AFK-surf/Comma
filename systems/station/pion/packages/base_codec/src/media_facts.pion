@@ -1,0 +1,824 @@
+// Media dimensions and duration/frame facts parsed from container headers without decoding:
+// PNG, GIF, WebP (VP8/VP8L/VP8X), JPEG (SOF + EXIF orientation 5-8), and ISO-BMFF / QuickTime
+// (MP4/MOV: moov -> trak with video handler check, tkhd rotation matrix, stsd fallback, mdhd/mvhd
+// duration in milliseconds, and stsz/stz2 frame count).
+
+/// Header facts parsed from an image or video container.
+pub struct MediaFacts {
+  pub width : Int
+  pub height : Int
+  pub duration : Option[Int64]
+  pub frames : Option[Int64]
+}
+
+let MEDIA_CHUNK : Int64 = 65536L
+let MEDIA_STEPS : Int = 256
+
+struct ChunkReader {
+  size : Int64
+  read : (Int64, Int64) -> Option[Bytes]
+  mut kept_at : Int64
+  mut kept : Bytes
+}
+
+fn ChunkReader::new(size : Int64, read : (Int64, Int64) -> Option[Bytes]) -> ChunkReader {
+  ChunkReader::{ size, read, kept_at: 0L, kept: Bytes::new(0) }
+}
+
+fn ChunkReader::get(self : ChunkReader, at : Int64, n : Int) -> Option[(Bytes, Int)] {
+  if at < 0L || n < 0 || at > self.size || n.to_int64() > self.size - at {
+    return None
+  }
+  if n == 0 {
+    return Some((Bytes::new(0), 0))
+  }
+  let klen = self.kept.length().to_int64()
+  if klen > 0L && at >= self.kept_at && at - self.kept_at + n.to_int64() <= klen {
+    return Some((self.kept, (at - self.kept_at).to_int()))
+  }
+  let rem = self.size - at
+  let want = if n.to_int64() > MEDIA_CHUNK { n.to_int64() } else { MEDIA_CHUNK }
+  let ask = if want < rem { want } else { rem }
+  let got = match (self.read)(at, ask) {
+    Some(b) => b
+    None => return None
+  }
+  self.kept_at = at
+  self.kept = got
+  if got.length() < n {
+    return None
+  }
+  Some((got, 0))
+}
+
+fn ChunkReader::rest(self : ChunkReader, at : Int64) -> (Bytes, Int, Int) {
+  if at < 0L || at >= self.size {
+    return (Bytes::new(0), 0, 0)
+  }
+  let rem = self.size - at
+  let want = if rem < MEDIA_CHUNK { rem } else { MEDIA_CHUNK }
+  let need_end = at + want
+  let klen = self.kept.length().to_int64()
+  if klen > 0L && at >= self.kept_at && self.kept_at + klen >= need_end {
+    let off = (at - self.kept_at).to_int()
+    return (self.kept, off, self.kept.length() - off)
+  }
+  let got = match (self.read)(at, want) {
+    Some(b) => b
+    None => Bytes::new(0)
+  }
+  self.kept_at = at
+  self.kept = got
+  (got, 0, got.length())
+}
+
+fn mf_u8(b : Bytes, i : Int) -> Int {
+  b[i].to_int() & 0xff
+}
+
+fn mf_be16(b : Bytes, i : Int) -> Int {
+  (mf_u8(b, i) << 8) | mf_u8(b, i + 1)
+}
+
+fn mf_le16(b : Bytes, i : Int) -> Int {
+  mf_u8(b, i) | (mf_u8(b, i + 1) << 8)
+}
+
+fn mf_be32(b : Bytes, i : Int) -> Int64 {
+  (mf_u8(b, i).to_int64() << 24) |
+  (mf_u8(b, i + 1).to_int64() << 16) |
+  (mf_u8(b, i + 2).to_int64() << 8) |
+  mf_u8(b, i + 3).to_int64()
+}
+
+fn mf_be32_signed(b : Bytes, i : Int) -> Int64 {
+  let u = mf_be32(b, i)
+  if u >= 2147483648L { u - 4294967296L } else { u }
+}
+
+fn mf_le32(b : Bytes, i : Int) -> Int64 {
+  mf_u8(b, i).to_int64() |
+  (mf_u8(b, i + 1).to_int64() << 8) |
+  (mf_u8(b, i + 2).to_int64() << 16) |
+  (mf_u8(b, i + 3).to_int64() << 24)
+}
+
+fn mf_abs64(v : Int64) -> Int64 {
+  if v < 0L { -v } else { v }
+}
+
+fn mf_is_at(b : Bytes, at : Int, limit : Int, s : String) -> Bool {
+  let cs = s.to_bytes()
+  if at < 0 || limit < at || limit > b.length() || cs.length() > limit - at {
+    return false
+  }
+  for i in 0..<cs.length() {
+    if b[at + i] != cs[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn mf_fourcc(b : Bytes, at : Int) -> Int64 {
+  mf_be32(b, at)
+}
+
+fn mf_tag(a : Int, b : Int, c : Int, d : Int) -> Int64 {
+  (a.to_int64() << 24) | (b.to_int64() << 16) | (c.to_int64() << 8) | d.to_int64()
+}
+
+let TAG_MOOV : Int64 = mf_tag(109, 111, 111, 118)
+let TAG_MVHD : Int64 = mf_tag(109, 118, 104, 100)
+let TAG_TRAK : Int64 = mf_tag(116, 114, 97, 107)
+let TAG_TKHD : Int64 = mf_tag(116, 107, 104, 100)
+let TAG_MDIA : Int64 = mf_tag(109, 100, 105, 97)
+let TAG_HDLR : Int64 = mf_tag(104, 100, 108, 114)
+let TAG_MDHD : Int64 = mf_tag(109, 100, 104, 100)
+let TAG_MINF : Int64 = mf_tag(109, 105, 110, 102)
+let TAG_STBL : Int64 = mf_tag(115, 116, 98, 108)
+let TAG_STSD : Int64 = mf_tag(115, 116, 115, 100)
+let TAG_STSZ : Int64 = mf_tag(115, 116, 115, 122)
+let TAG_STZ2 : Int64 = mf_tag(115, 116, 122, 50)
+let TAG_VIDE : Int64 = mf_tag(118, 105, 100, 101)
+let TAG_META : Int64 = mf_tag(109, 101, 116, 97)
+let TAG_PITM : Int64 = mf_tag(112, 105, 116, 109)
+let TAG_IPRP : Int64 = mf_tag(105, 112, 114, 112)
+let TAG_IPCO : Int64 = mf_tag(105, 112, 99, 111)
+let TAG_IPMA : Int64 = mf_tag(105, 112, 109, 97)
+let TAG_ISPE : Int64 = mf_tag(105, 115, 112, 101)
+let TAG_IROT : Int64 = mf_tag(105, 114, 111, 116)
+let TAG_CLAP : Int64 = mf_tag(99, 108, 97, 112)
+
+fn mf_size_ok(width : Int64, height : Int64) -> Option[(Int, Int)] {
+  if width > 0L && height > 0L && width <= 2147483647L && height <= 2147483647L {
+    Some((width.to_int(), height.to_int()))
+  } else {
+    None
+  }
+}
+
+/// Dimensions of a PNG, GIF, or WebP from its leading header bytes.
+pub fn media_header_size(b : Bytes) -> Option[(Int, Int)] {
+  media_header_size_at(b, 0, b.length())
+}
+
+fn media_header_size_at(b : Bytes, off : Int, len : Int) -> Option[(Int, Int)] {
+  let limit = off + len
+  if len >= 24 && mf_u8(b, off) == 0x89 && mf_is_at(b, off + 1, limit, "PNG") && mf_is_at(b, off + 12, limit, "IHDR") {
+    return mf_size_ok(mf_be32(b, off + 16), mf_be32(b, off + 20))
+  }
+  if len >= 10 && (mf_is_at(b, off, limit, "GIF87a") || mf_is_at(b, off, limit, "GIF89a")) {
+    return mf_size_ok(mf_le16(b, off + 6).to_int64(), mf_le16(b, off + 8).to_int64())
+  }
+  if len >= 30 && mf_is_at(b, off, limit, "RIFF") && mf_is_at(b, off + 8, limit, "WEBP") {
+    if mf_is_at(b, off + 12, limit, "VP8 ") && mf_u8(b, off + 23) == 0x9d && mf_u8(b, off + 24) == 0x01 && mf_u8(b, off + 25) == 0x2a {
+      return mf_size_ok((mf_le16(b, off + 26) & 0x3fff).to_int64(), (mf_le16(b, off + 28) & 0x3fff).to_int64())
+    }
+    if mf_is_at(b, off + 12, limit, "VP8L") && mf_u8(b, off + 20) == 0x2f {
+      let bits = mf_le32(b, off + 21)
+      return mf_size_ok((bits & 0x3fffL) + 1L, ((bits >> 14) & 0x3fffL) + 1L)
+    }
+    if mf_is_at(b, off + 12, limit, "VP8X") {
+      let w = (mf_u8(b, off + 24) | (mf_u8(b, off + 25) << 8) | (mf_u8(b, off + 26) << 16)).to_int64() + 1L
+      let h = (mf_u8(b, off + 27) | (mf_u8(b, off + 28) << 8) | (mf_u8(b, off + 29) << 16)).to_int64() + 1L
+      return mf_size_ok(w, h)
+    }
+  }
+  None
+}
+
+/// Whether an EXIF APP1 payload (`Exif\0\0` + TIFF) at `b[at..at+len]` specifies a quarter-turn orientation (5-8).
+pub fn media_exif_turned(b : Bytes, at : Int, len : Int) -> Option[Bool] {
+  let blen = b.length().to_int64()
+  let at64 = at.to_int64()
+  let len64 = len.to_int64()
+  if len64 < 14L || at64 < 0L || len64 > blen - at64 {
+    return None
+  }
+  let end = at + len
+  if !mf_is_at(b, at, end, "Exif") || mf_u8(b, at + 4) != 0 || mf_u8(b, at + 5) != 0 {
+    return None
+  }
+  let t = at + 6
+  let avail = (end - t).to_int64()
+  let le = mf_is_at(b, t, end, "II")
+  if !le && !mf_is_at(b, t, end, "MM") {
+    return None
+  }
+  let u16 = fn(i : Int64) -> Int {
+    if i < 0L || i > avail - 2L { -1 } else if le { mf_le16(b, t + i.to_int()) } else { mf_be16(b, t + i.to_int()) }
+  }
+  let u32 = fn(i : Int64) -> Int64 {
+    if i < 0L || i > avail - 4L { -1L } else if le { mf_le32(b, t + i.to_int()) } else { mf_be32(b, t + i.to_int()) }
+  }
+  if u16(2L) != 42 {
+    return None
+  }
+  let ifd = u32(4L)
+  if ifd < 0L || ifd > avail - 2L {
+    return None
+  }
+  let count = u16(ifd)
+  if count < 0 {
+    return None
+  }
+  for i in 0..<count {
+    let e = ifd + 2L + i.to_int64() * 12L
+    if e > avail - 12L {
+      break
+    }
+    if u16(e) == 0x0112 {
+      let o = u16(e + 8L)
+      return if o < 0 { None } else { Some(o >= 5 && o <= 8) }
+    }
+  }
+  None
+}
+
+fn jpeg_facts(r : ChunkReader) -> Option[MediaFacts] {
+  let mut at = 2L
+  let mut turned = false
+  for _step in 0..<MEDIA_STEPS {
+    let (h, ho) = match r.get(at, 4) {
+      Some(p) => p
+      None => return None
+    }
+    if mf_u8(h, ho) != 0xff {
+      return None
+    }
+    let kind = mf_u8(h, ho + 1)
+    if kind == 0xff {
+      at += 1L
+      continue
+    }
+    if kind == 0x01 || (kind >= 0xd0 && kind <= 0xd8) {
+      at += 2L
+      continue
+    }
+    if kind == 0xd9 || kind == 0xda {
+      return None
+    }
+    let seg_len = mf_be16(h, ho + 2)
+    if seg_len < 2 {
+      return None
+    }
+    if kind == 0xe1 {
+      match r.get(at + 4L, seg_len - 2) {
+        Some((exif, eo)) => match media_exif_turned(exif, eo, seg_len - 2) {
+          Some(x) => turned = x
+          None => ()
+        }
+        None => ()
+      }
+    } else if kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc {
+      if seg_len < 7 {
+        return None
+      }
+      let (sof, so) = match r.get(at + 4L, 5) {
+        Some(p) => p
+        None => return None
+      }
+      let height = mf_be16(sof, so + 1).to_int64()
+      let width = mf_be16(sof, so + 3).to_int64()
+      let dims = if turned { mf_size_ok(height, width) } else { mf_size_ok(width, height) }
+      return match dims {
+        Some((w, h2)) => Some(MediaFacts::{ width: w, height: h2, duration: None, frames: None })
+        None => None
+      }
+    }
+    at += 2L + seg_len.to_int64()
+  }
+  None
+}
+
+struct IsoBox {
+  kind : Int64
+  start : Int64
+  end : Int64
+}
+
+fn box_at(r : ChunkReader, at : Int64, end : Int64) -> Option[IsoBox] {
+  let (h, ho, hlen) = match r.get(at, 16) {
+    Some((b, o)) => (b, o, 16)
+    None => r.rest(at)
+  }
+  if hlen < 8 {
+    return None
+  }
+  let kind = mf_fourcc(h, ho + 4)
+  let mut size = mf_be32(h, ho)
+  let mut start = at + 8L
+  if size == 1L {
+    if hlen < 16 {
+      return None
+    }
+    let hi = mf_be32(h, ho + 8)
+    let lo = mf_be32(h, ho + 12)
+    if hi < 0L || hi >= 2097152L {
+      return None
+    }
+    size = (hi << 32) | lo
+    start = at + 16L
+  } else if size == 0L {
+    size = end - at
+  }
+  let hdr = start - at
+  if size < hdr || size > end - at {
+    return None
+  }
+  Some(IsoBox::{ kind, start, end: at + size })
+}
+
+fn box_child(r : ChunkReader, start : Int64, end : Int64, target : Int64) -> Option[IsoBox] {
+  let mut at = start
+  for _step in 0..<MEDIA_STEPS {
+    if at >= end {
+      return None
+    }
+    let b = match box_at(r, at, end) {
+      Some(x) => x
+      None => return None
+    }
+    if b.kind == target {
+      return Some(b)
+    }
+    at = b.end
+  }
+  None
+}
+
+fn track_handler(r : ChunkReader, mdia : IsoBox) -> Option[Int64] {
+  let hdlr = match box_child(r, mdia.start, mdia.end, TAG_HDLR) {
+    Some(x) => x
+    None => return None
+  }
+  if hdlr.start + 12L > hdlr.end {
+    return None
+  }
+  let (b, o) = match r.get(hdlr.start + 8L, 4) {
+    Some(p) => p
+    None => return None
+  }
+  Some(mf_fourcc(b, o))
+}
+
+fn sample_size(r : ChunkReader, mdia : IsoBox) -> Option[(Int, Int)] {
+  let minf = match box_child(r, mdia.start, mdia.end, TAG_MINF) { Some(x) => x; None => return None }
+  let stbl = match box_child(r, minf.start, minf.end, TAG_STBL) { Some(x) => x; None => return None }
+  let stsd = match box_child(r, stbl.start, stbl.end, TAG_STSD) { Some(x) => x; None => return None }
+  if stsd.start + 8L >= stsd.end {
+    return None
+  }
+  let entry = match box_at(r, stsd.start + 8L, stsd.end) { Some(x) => x; None => return None }
+  if entry.start + 28L > entry.end {
+    return None
+  }
+  let (b, o) = match r.get(entry.start + 24L, 4) { Some(p) => p; None => return None }
+  mf_size_ok(mf_be16(b, o).to_int64(), mf_be16(b, o + 2).to_int64())
+}
+
+fn header_version(r : ChunkReader, header : IsoBox) -> Option[Int] {
+  if header.start >= header.end {
+    return None
+  }
+  let (b, o) = match r.get(header.start, 1) { Some(p) => p; None => return None }
+  let version = mf_u8(b, o)
+  if version == 0 || version == 1 { Some(version) } else { None }
+}
+
+fn time_of(r : ChunkReader, header : IsoBox) -> Option[Int64] {
+  let version = match header_version(r, header) { Some(v) => v; None => return None }
+  let wide = version == 1
+  let off = header.start + (if wide { 20L } else { 12L })
+  let need = if wide { 12 } else { 8 }
+  if off + need.to_int64() > header.end {
+    return None
+  }
+  let (b, o) = match r.get(off, need) { Some(p) => p; None => return None }
+  let scale = mf_be32(b, o)
+  if scale <= 0L {
+    return None
+  }
+  let (length_f, unknown) = if wide {
+    let hi = mf_be32(b, o + 4)
+    let lo = mf_be32(b, o + 8)
+    (hi.to_double() * 4294967296.0 + lo.to_double(), hi == 4294967295L && lo == 4294967295L)
+  } else {
+    let lo = mf_be32(b, o + 4)
+    (lo.to_double(), lo == 4294967295L)
+  }
+  if length_f == 0.0 || unknown {
+    return None
+  }
+  let ms_f = (length_f * 1000.0) / scale.to_double() + 0.5
+  if ms_f >= 1.0 && ms_f <= 9007199254740991.0 {
+    Some(ms_f.to_int64())
+  } else {
+    None
+  }
+}
+
+struct TrackHeader {
+  width : Int64
+  height : Int64
+  turned : Bool
+}
+
+fn track_header(r : ChunkReader, tkhd : IsoBox) -> Option[TrackHeader] {
+  let version = match header_version(r, tkhd) { Some(v) => v; None => return None }
+  let matrix = tkhd.start + (if version == 1 { 52L } else { 40L })
+  if matrix + 44L > tkhd.end {
+    return None
+  }
+  let (b, o) = match r.get(matrix, 44) { Some(p) => p; None => return None }
+  let a = mf_be32_signed(b, o)
+  let bm = mf_be32_signed(b, o + 4)
+  let c = mf_be32_signed(b, o + 12)
+  let d = mf_be32_signed(b, o + 16)
+  let width = (mf_be32(b, o + 36) + 32768L) >> 16
+  let height = (mf_be32(b, o + 40) + 32768L) >> 16
+  let turned = mf_abs64(bm) + mf_abs64(c) > mf_abs64(a) + mf_abs64(d)
+  Some(TrackHeader::{ width, height, turned })
+}
+
+fn film_time(r : ChunkReader, moov : IsoBox, mdia : Option[IsoBox]) -> (Option[Int64], Option[Int64]) {
+  let mdhd_ms = match mdia {
+    Some(m) => match box_child(r, m.start, m.end, TAG_MDHD) {
+      Some(hd) => time_of(r, hd)
+      None => None
+    }
+    None => None
+  }
+  let duration = match mdhd_ms {
+    Some(_) => mdhd_ms
+    None => match box_child(r, moov.start, moov.end, TAG_MVHD) {
+      Some(hd) => time_of(r, hd)
+      None => None
+    }
+  }
+  let frames = match mdia {
+    Some(m) => match box_child(r, m.start, m.end, TAG_MINF) {
+      Some(minf) => match box_child(r, minf.start, minf.end, TAG_STBL) {
+        Some(stbl) => {
+          let sizes = match box_child(r, stbl.start, stbl.end, TAG_STSZ) {
+            Some(x) => Some(x)
+            None => box_child(r, stbl.start, stbl.end, TAG_STZ2)
+          }
+          match sizes {
+            Some(sz) if sz.start + 12L <= sz.end => match r.get(sz.start + 8L, 4) {
+              Some((cb, co)) => {
+                let n = mf_be32(cb, co)
+                if n > 0L { Some(n) } else { None }
+              }
+              None => None
+            }
+            _ => None
+          }
+        }
+        None => None
+      }
+      None => None
+    }
+    None => None
+  }
+  (duration, frames)
+}
+
+fn film_facts(r : ChunkReader) -> Option[MediaFacts] {
+  let moov = match box_child(r, 0L, r.size, TAG_MOOV) {
+    Some(m) => m
+    None => return None
+  }
+  let mut at = moov.start
+  for _step in 0..<MEDIA_STEPS {
+    if at >= moov.end {
+      return None
+    }
+    let b = match box_at(r, at, moov.end) {
+      Some(x) => x
+      None => return None
+    }
+    if b.kind == TAG_TRAK {
+      let mdia = box_child(r, b.start, b.end, TAG_MDIA)
+      let kind = match mdia {
+        Some(m) => track_handler(r, m)
+        None => None
+      }
+      let is_video = match kind {
+        None => true
+        Some(k) => k == TAG_VIDE
+      }
+      if is_video {
+        let header = match box_child(r, b.start, b.end, TAG_TKHD) {
+          Some(tkhd) => track_header(r, tkhd)
+          None => None
+        }
+        let mut size : Option[(Int, Int)] = match header {
+          Some(h) => if h.turned { mf_size_ok(h.height, h.width) } else { mf_size_ok(h.width, h.height) }
+          None => None
+        }
+        if size is None && kind == Some(TAG_VIDE) {
+          match mdia {
+            Some(m) => match sample_size(r, m) {
+              Some((sw, sh)) => {
+                let turned = match header { Some(h) => h.turned; None => false }
+                size = if turned { Some((sh, sw)) } else { Some((sw, sh)) }
+              }
+              None => ()
+            }
+            None => ()
+          }
+        }
+        match size {
+          Some((w, h)) => {
+            let (duration, frames) = film_time(r, moov, mdia)
+            return Some(MediaFacts::{ width: w, height: h, duration, frames })
+          }
+          None => ()
+        }
+      }
+    }
+    at = b.end
+  }
+  None
+}
+
+enum HeifProp {
+  NoneProp
+  Ispe(Int, Int)
+  Irot(Bool)
+  Clap(Int, Int)
+  ClapBad
+}
+
+enum IpmaMatch {
+  NotFound
+  Invalid
+  Found(MediaFacts)
+}
+
+fn match_ipma(raw : Bytes, o : Int, len : Int, primary_id : Int64, props : Array[HeifProp]) -> IpmaMatch {
+  if len < 8 {
+    return IpmaMatch::NotFound
+  }
+  let version = mf_u8(raw, o)
+  let flags = (mf_u8(raw, o + 1) << 16) | (mf_u8(raw, o + 2) << 8) | mf_u8(raw, o + 3)
+  let id_bytes = if version < 1 { 2 } else { 4 }
+  let wide_prop = (flags & 1) != 0
+  let prop_bytes = if wide_prop { 2 } else { 1 }
+  let count = mf_be32(raw, o + 4)
+  let mut off = 8
+  let mut i = 0L
+  while i < count && i < MEDIA_STEPS.to_int64() {
+    if id_bytes + 1 > len - off {
+      break
+    }
+    let item_id = if id_bytes == 2 { mf_be16(raw, o + off).to_int64() } else { mf_be32(raw, o + off) }
+    off += id_bytes
+    let assoc_count = mf_u8(raw, o + off)
+    off += 1
+    if assoc_count * prop_bytes > len - off {
+      break
+    }
+    if item_id == primary_id {
+      let mut w = 0
+      let mut h = 0
+      for j in 0..<assoc_count {
+        let idx = if wide_prop { mf_be16(raw, o + off + j * 2) & 0x7fff } else { mf_u8(raw, o + off + j) & 0x7f }
+        if idx < 1 || idx > props.length() {
+          return IpmaMatch::Invalid
+        }
+        match props[idx - 1] {
+          HeifProp::Ispe(pw, ph) => { w = pw; h = ph }
+          HeifProp::Clap(cw, ch) => {
+            if w <= 0 || h <= 0 || cw > w || ch > h {
+              return IpmaMatch::Invalid
+            }
+            w = cw
+            h = ch
+          }
+          HeifProp::ClapBad => return IpmaMatch::Invalid
+          HeifProp::Irot(t) => if t {
+            if w <= 0 || h <= 0 {
+              return IpmaMatch::Invalid
+            }
+            let tmp = w
+            w = h
+            h = tmp
+          }
+          HeifProp::NoneProp => ()
+        }
+      }
+      return if w > 0 && h > 0 {
+        IpmaMatch::Found(MediaFacts::{ width: w, height: h, duration: None, frames: None })
+      } else {
+        IpmaMatch::Invalid
+      }
+    }
+    off += assoc_count * prop_bytes
+    i += 1L
+  }
+  IpmaMatch::NotFound
+}
+
+fn heif_facts(r : ChunkReader) -> Option[MediaFacts] {
+  let meta = match box_child(r, 0L, r.size, TAG_META) {
+    Some(m) => m
+    None => return None
+  }
+  if meta.start + 4L > meta.end {
+    return None
+  }
+  let body = meta.start + 4L
+  let mut primary_id : Option[Int64] = None
+  match box_child(r, body, meta.end, TAG_PITM) {
+    Some(pitm) if pitm.start + 6L <= pitm.end => {
+      let want = if pitm.end - pitm.start < 8L { (pitm.end - pitm.start).to_int() } else { 8 }
+      match r.get(pitm.start, want) {
+        Some((pb, po)) => {
+          let ver = mf_u8(pb, po)
+          if ver == 0 && want >= 6 {
+            primary_id = Some(mf_be16(pb, po + 4).to_int64())
+          } else if ver >= 1 && want >= 8 {
+            primary_id = Some(mf_be32(pb, po + 4))
+          }
+        }
+        None => ()
+      }
+    }
+    _ => ()
+  }
+  let iprp = match box_child(r, body, meta.end, TAG_IPRP) {
+    Some(x) => x
+    None => return None
+  }
+  let ipco = match box_child(r, iprp.start, iprp.end, TAG_IPCO) {
+    Some(x) => x
+    None => return None
+  }
+  let props : Array[HeifProp] = []
+  let mut at = ipco.start
+  for _step in 0..<MEDIA_STEPS {
+    if at >= ipco.end {
+      break
+    }
+    let b = match box_at(r, at, ipco.end) {
+      Some(x) => x
+      None => break
+    }
+    if b.kind == TAG_ISPE && b.start + 12L <= b.end {
+      match r.get(b.start + 4L, 8) {
+        Some((raw, ro)) => match mf_size_ok(mf_be32(raw, ro), mf_be32(raw, ro + 4)) {
+          Some((w, h)) => props.push(HeifProp::Ispe(w, h))
+          None => props.push(HeifProp::NoneProp)
+        }
+        None => props.push(HeifProp::NoneProp)
+      }
+    } else if b.kind == TAG_IROT && b.start + 1L <= b.end {
+      match r.get(b.start, 1) {
+        Some((raw, ro)) => {
+          let angle = mf_u8(raw, ro) & 3
+          props.push(HeifProp::Irot(angle == 1 || angle == 3))
+        }
+        None => props.push(HeifProp::NoneProp)
+      }
+    } else if b.kind == TAG_CLAP {
+      if b.start + 32L <= b.end {
+        match r.get(b.start, 32) {
+          Some((raw, ro)) => {
+            let wn = mf_be32(raw, ro)
+            let wd = mf_be32(raw, ro + 4)
+            let hn = mf_be32(raw, ro + 8)
+            let hd = mf_be32(raw, ro + 12)
+            let hod = mf_be32(raw, ro + 20)
+            let vod = mf_be32(raw, ro + 28)
+            if wd > 0L && hd > 0L && hod > 0L && vod > 0L && wn > 0L && hn > 0L && wn % wd == 0L && hn % hd == 0L {
+              match mf_size_ok(wn / wd, hn / hd) {
+                Some((cw, ch)) => props.push(HeifProp::Clap(cw, ch))
+                None => props.push(HeifProp::ClapBad)
+              }
+            } else {
+              props.push(HeifProp::ClapBad)
+            }
+          }
+          None => props.push(HeifProp::ClapBad)
+        }
+      } else {
+        props.push(HeifProp::ClapBad)
+      }
+    } else {
+      props.push(HeifProp::NoneProp)
+    }
+    at = b.end
+  }
+  let mut has_ipma = false
+  let mut ipma_at = iprp.start
+  for _step in 0..<MEDIA_STEPS {
+    if ipma_at >= iprp.end {
+      break
+    }
+    let b = match box_at(r, ipma_at, iprp.end) {
+      Some(x) => x
+      None => break
+    }
+    if b.kind == TAG_IPMA {
+      has_ipma = true
+      match primary_id {
+        Some(pid) if b.start + 8L <= b.end => {
+          let blen = b.end - b.start
+          let want = if blen < MEDIA_CHUNK { blen.to_int() } else { MEDIA_CHUNK.to_int() }
+          match r.get(b.start, want) {
+            Some((raw, ro)) => match match_ipma(raw, ro, want, pid, props) {
+              IpmaMatch::Found(f) => return Some(f)
+              IpmaMatch::Invalid => return None
+              IpmaMatch::NotFound => ()
+            }
+            None => ()
+          }
+        }
+        _ => ()
+      }
+    }
+    ipma_at = b.end
+  }
+  if primary_id is Some(_) || has_ipma {
+    return None
+  }
+  let mut w = 0
+  let mut h = 0
+  let mut ispe_count = 0
+  let mut turned = false
+  for p in props {
+    match p {
+      HeifProp::Clap(_, _) | HeifProp::ClapBad => return None
+      HeifProp::Ispe(pw, ph) => {
+        ispe_count += 1
+        if ispe_count > 1 {
+          return None
+        }
+        w = pw
+        h = ph
+      }
+      HeifProp::Irot(t) => if t { turned = !turned }
+      HeifProp::NoneProp => ()
+    }
+  }
+  if turned {
+    let tmp = w
+    w = h
+    h = tmp
+  }
+  if w > 0 && h > 0 {
+    Some(MediaFacts::{ width: w, height: h, duration: None, frames: None })
+  } else {
+    None
+  }
+}
+
+/// Parse media facts from a random-access byte source of `size` bytes.
+/// `read(offset, length)` returns up to `length` bytes starting at `offset`, or `None` on failure.
+pub fn media_facts_read(size : Int64, read : (Int64, Int64) -> Option[Bytes]) -> Option[MediaFacts] {
+  if size <= 0L {
+    return None
+  }
+  let r = ChunkReader::new(size, read)
+  let (head, ho, hlen) = match r.get(0L, 32) {
+    Some((b, o)) => (b, o, 32)
+    None => r.rest(0L)
+  }
+  if hlen >= 8 && mf_is_at(head, ho + 4, ho + hlen, "ftyp") {
+    match film_facts(r) {
+      Some(f) => return Some(f)
+      None => return heif_facts(r)
+    }
+  }
+  if hlen >= 4 && mf_u8(head, ho) == 0xff && mf_u8(head, ho + 1) == 0xd8 {
+    return jpeg_facts(r)
+  }
+  match media_header_size_at(head, ho, hlen) {
+    Some((width, height)) => Some(MediaFacts::{ width, height, duration: None, frames: None })
+    None => None
+  }
+}
+
+/// Parse media facts from an in-memory byte buffer.
+pub fn media_facts_bytes(b : Bytes) -> Option[MediaFacts] {
+  let total = b.length().to_int64()
+  media_facts_read(total, fn(at : Int64, n : Int64) -> Option[Bytes] {
+    if at < 0L || at >= total || n <= 0L {
+      return None
+    }
+    let start = at.to_int()
+    let avail = b.length() - start
+    let take = if n.to_int() < avail { n.to_int() } else { avail }
+    if start == 0 && take == b.length() {
+      return Some(b)
+    }
+    let out = Bytes::new(take)
+    for i in 0..<take {
+      out[i] = b[start + i]
+    }
+    Some(out)
+  })
+}

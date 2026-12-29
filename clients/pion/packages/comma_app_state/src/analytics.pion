@@ -441,5 +441,5 @@ pub fn analytics_launch_record(app_version : String) -> String {
 ///|
 /// Events with a separate, restricted property schema and no person profile.
 pub fn analytics_is_summary(name : String) -> Bool {
-  name == "comma_crash_summary" || name == "comma_frame_summary"
+  name == "comma_crash_summary" || name == "comma_frame_summary" || name == "comma_mesh_summary"
 }

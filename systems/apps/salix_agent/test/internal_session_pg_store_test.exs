@@ -616,7 +616,8 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
 
       assert committed.revision == initial.revision + 1
       assert InternalSession.get(committed.state, :name) == "recovered"
-      assert_received {:checkout_retry, 1, 50}
+      assert_received {:checkout_retry, 1, delay_1}
+      assert delay_1 in 100..200
       refute_received {:checkout_retry, 2, _}
 
       scrape = TelemetryMetricsPrometheus.Core.scrape(reporter)
@@ -685,16 +686,93 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
                  %{"type" => "session_update", "name" => "blocked"}
                ])
 
-      assert_received {:checkout_retry, 1, 50}
-      assert_received {:checkout_retry, 2, 150}
-      assert_received {:checkout_retry, 3, 300}
-      refute_received {:checkout_retry, 4, _}
+      assert_received {:checkout_retry, 1, delay_1}
+      assert delay_1 in 100..200
+      assert_received {:checkout_retry, 2, delay_2}
+      assert delay_2 in 300..600
+      refute_received {:checkout_retry, 3, _}
     after
       :telemetry.detach(handler)
       send(holder, :release_connection)
       settle_receive(:connection_released)
       Repo.put_dynamic_repo(original_repo)
       Supervisor.stop(isolated_repo)
+    end
+  end
+
+  test "pre-encoded delta skips empty batch inserts and preserves empty and non-empty control updates",
+       %{agent: agent} do
+    assert {:ok, initial} = PG.create(agent, @session, 1)
+
+    assert {:ok, with_control} =
+             PG.commit_revision(initial, 1, [
+               %{"type" => "session_update", "name" => "before"},
+               %{
+                 "type" => "async_tool_call_started",
+                 "tool_call_id" => "call",
+                 "tool_name" => "lookup",
+                 "completion_mode" => "external_callback",
+                 "capability_request_id" => "request"
+               }
+             ])
+
+    %{rows: [[control_before]]} =
+      Repo.query!(
+        "SELECT control_payload FROM salix_sessions WHERE agent_id = $1 AND session_id = $2",
+        [agent, @session]
+      )
+
+    assert PGCodec.decode(control_before)["async_tool_calls"]["call"]["tool_name"] == "lookup"
+
+    handler = {__MODULE__, :empty_batch_sql, make_ref()}
+    owner = self()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:salix_store, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config ->
+          if self() == owner and is_binary(query) do
+            send(owner, {:sql_query, query})
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    # A session_update-only revision has empty records/inputs/dedupe/sources and empty control_put.
+    assert {:ok, updated} =
+             PG.commit_revision(with_control, 1, [
+               %{"type" => "session_update", "name" => "after"}
+             ])
+
+    queries = drain_sql_queries()
+
+    refute Enum.any?(queries, &(&1 =~ "INSERT INTO \"salix_session_records\""))
+    refute Enum.any?(queries, &(&1 =~ "INSERT INTO \"salix_session_inputs\""))
+    refute Enum.any?(queries, &(&1 =~ "INSERT INTO \"salix_session_input_dedupe\""))
+    refute Enum.any?(queries, &(&1 =~ "INSERT INTO \"salix_session_sources\""))
+
+    %{rows: [[control_after]]} =
+      Repo.query!(
+        "SELECT control_payload FROM salix_sessions WHERE agent_id = $1 AND session_id = $2",
+        [agent, @session]
+      )
+
+    assert control_after == control_before
+
+    assert {:ok, reloaded} = PG.read(agent, @session)
+    assert reloaded.revision == updated.revision
+    assert InternalSession.get(reloaded.state, :name) == "after"
+    assert InternalSession.get(reloaded.state, :async_tool_calls)["call"]["tool_name"] == "lookup"
+  end
+
+  defp drain_sql_queries(acc \\ []) do
+    receive do
+      {:sql_query, query} -> drain_sql_queries([query | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 

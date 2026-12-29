@@ -1,0 +1,114 @@
+// A program run to its end, as Node's execFileSync runs one (station/src/read/sessions.ts `inRepositories`:
+// `git ls-files`): `command` with `args` (and `env` besides the station's), nothing on its stdin, its stderr let
+// go, its stdout decoded lossily (`hex`: as hex). Null where it did not end well: not started, ended by a signal
+// or with a code not 0 (`code`: {code, out} for any code it ended with), still running after `timeoutMs` (5000;
+// its whole tree killed then) or once `stopped` (its tree killed too), or writing more than `maxBytes` (1 MiB).
+
+import "base_codec"
+import "proc"
+
+/// How long a program is waited on before `stopped` is asked again.
+let STOP_LOOK_MS : Int64 = 100L
+
+pub fn op_proc_run(w : World, a : base_codec::Json, stopped : () -> Bool = fn() -> Bool { false }) -> Result[base_codec::Json, String] {
+  let command = str_of(a, "command")?
+  let args = strs_of(a, "args")
+  let timeout = u64_of(a, "timeoutMs").unwrap_or(5000L)
+  let most = u64_of(a, "maxBytes").unwrap_or(1048576L)
+  let env : Map[String, String] = Map::new()
+  match get(a, "env") {
+    Some(base_codec::Json::Obj(fields)) => {
+      for i in 0..<fields.length() {
+        let (k, v) = fields[i]
+        match v {
+          base_codec::Json::Str(s) => env.set(k, s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let argv : Array[String] = [command]
+  for i in 0..<args.length() {
+    argv.push(args[i])
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    env_set: env,
+    new_process_group: true,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Null,
+  }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(_) => return Ok(base_codec::Json::Null)
+  }
+  let deadline = proc::deadline_after(w, if timeout > 2147483647L { 2147483647 } else { timeout.to_int() })
+  let out = StringBuilder::new()
+  let mut got = 0L
+  let mut over = false
+  let mut late = false
+  while true {
+    let left = deadline - proc::monotonic_ms(w)
+    if left <= 0L || stopped() {
+      late = true
+      break
+    }
+    // (another program's output, read as it comes: `stopped` looked at between two waits)
+    match proc::child_read_stdout_timeout(w, child, 65536, (if left > STOP_LOOK_MS { STOP_LOOK_MS } else { left }).to_int()) {
+      Ok(proc::ReadChunk::Data(b)) => {
+        got = got + b.length().to_int64()
+        if got > most {
+          over = true
+          break
+        }
+        out.write_bytes(b)
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => break
+      Err(_) => {
+        over = true
+        break
+      }
+    }
+  }
+  // (one that wrote too much is ended at once, not waited for)
+  let mut status : Option[proc::ExitStatus] = None
+  while !late && !over && !stopped() {
+    let now = proc::monotonic_ms(w)
+    match proc::child_wait_until(w, child, if deadline - now > STOP_LOOK_MS { now + STOP_LOOK_MS } else { deadline }) {
+      Ok(Some(s)) => {
+        status = Some(s)
+        break
+      }
+      Ok(None) => if now >= deadline { break }
+      Err(_) => break
+    }
+  }
+  if status.is_none() || over {
+    let _ = proc::child_kill_tree(w, child)
+    let _ = proc::child_wait(w, child)
+  }
+  proc::child_close(w, child)
+  let bytes = out.to_string().to_bytes()
+  let said = if bool_or(a, "hex", false) { jstr(hex(bytes)) } else { jstr(lossy(bytes)) }
+  if bool_or(a, "code", false) {
+    return Ok(
+      match status {
+        Some(s) =>
+        match s.code() {
+          Some(c) => if over { base_codec::Json::Null } else { base_codec::json_obj([("code", base_codec::json_int(c)), ("out", said)]) }
+          None => base_codec::Json::Null
+        }
+        None => base_codec::Json::Null
+      },
+    )
+  }
+  Ok(
+    match status {
+      Some(s) => if s.success() && !over { said } else { base_codec::Json::Null }
+      None => base_codec::Json::Null
+    },
+  )
+}

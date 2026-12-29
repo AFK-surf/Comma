@@ -30,6 +30,8 @@ defmodule SalixStore.Postmark do
   content, recipient addresses, or the provider's free-text SMTP details.
   """
 
+  require Logger
+
   @default_base_url "https://api.postmarkapp.com"
   # Postmark caps recipients per message at 50; larger recipient lists are split.
   @max_recipients_per_message 50
@@ -235,16 +237,53 @@ defmodule SalixStore.Postmark do
          ) do
       {:ok, %{status: status, body: resp}} when status in 200..299 ->
         case error_code(resp) do
-          code when code in [nil, 0] -> {:ok, message_id(resp)}
-          code -> {:error, {:postmark, status, code}}
+          code when code in [nil, 0] ->
+            {:ok, message_id(resp)}
+
+          code ->
+            report_account_refusal(status, code)
+            {:error, {:postmark, status, code}}
         end
 
       {:ok, %{status: status, body: resp}} ->
+        report_account_refusal(status, error_code(resp))
         {:error, {:postmark, status, error_code(resp)}}
 
       {:error, reason} ->
         {:error, {:transport, reason}}
     end
+  end
+
+  # The platform's Postmark account out of credits (ErrorCode 405) or its
+  # token rejected (ErrorCode 10) stops every system email, login codes
+  # included. It is the `platform_service_account_failed` event and count
+  # that `SalixAgent.PlatformServiceAccount` reports for the other services;
+  # this app does not depend on salix_agent, so it reports them itself.
+  defp report_account_refusal(status, code) do
+    reason =
+      case code do
+        405 -> "quota_exhausted"
+        10 -> "credentials_rejected"
+        _ -> nil
+      end
+
+    if reason do
+      Logger.error(
+        "platform service account refused: service=postmark reason=#{reason} http_status=#{status}",
+        event: "platform_service_account_failed",
+        component: "salix_store",
+        service: "postmark",
+        reason: reason,
+        http_status: status
+      )
+
+      SystemsRuntime.Telemetry.execute([:salix, :platform_service, :failure], %{}, %{
+        service: "postmark",
+        reason: reason
+      })
+    end
+  rescue
+    _ -> :ok
   end
 
   defp error_code(%{"ErrorCode" => code}) when is_integer(code), do: code

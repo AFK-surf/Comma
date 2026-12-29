@@ -1723,7 +1723,12 @@ defmodule SalixAgent.PersonalIMSendTest do
       end)
 
       SalixAgent.Tools.Schedules.create_schedule(
-        %{"interval_minutes" => 60, "prompt" => "ping", "own_work" => true},
+        %{
+          "run_at" => "2026-12-28T10:10:00Z",
+          "prompt" => "ping",
+          "own_work" => true,
+          "dedupe_key" => "checkback:wechat:1"
+        },
         wechat_ctx
       )
 
@@ -1731,7 +1736,12 @@ defmodule SalixAgent.PersonalIMSendTest do
                owner_principal
 
       SalixAgent.Tools.Schedules.create_schedule(
-        %{"interval_minutes" => 60, "prompt" => "ping", "own_work" => true},
+        %{
+          "run_at" => "2026-12-28T10:10:00Z",
+          "prompt" => "ping",
+          "own_work" => true,
+          "dedupe_key" => "checkback:tg:1"
+        },
         stranger_dm_ctx
       )
 

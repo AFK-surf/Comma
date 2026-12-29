@@ -45,17 +45,28 @@ defmodule SalixWeb.VMAuthorization do
       entrypoint = attrs[:entrypoint] || "cloud_vm_reconcile"
       actor_type = attrs[:actor_type] || "system"
 
+      provider = attrs[:provider] || "cloudflare"
+      sku = attrs[:sku] || "runtime-minimum"
+      fee_control = Module.concat([:BillingCore, :FeeControl])
+
+      # Keepalive meters ready time in 15-minute segments.
+      estimate =
+        apply(fee_control, :estimate_list_credits, [
+          %{provider: provider, sku: sku, resource_kind: :vm},
+          [%{component: :runtime, meter_unit: :second, quantity: 900}]
+        ])
+
       request =
         Module.concat([:BillingCore, :FeeControl, :Request])
         |> struct(%{
-          billing_account_id: owner["billing_account_id"] || owner[:billing_account_id],
+          billing_account_id: account_id,
           resource_kind: :vm,
           action: attrs[:action] || :resume,
           mode: :enforce,
-          estimated_credits: 1,
+          estimated_credits: estimate,
           balance_snapshot: attrs[:balance_snapshot] || owner["balance_snapshot"] || 0,
-          provider: attrs[:provider] || "cloudflare",
-          sku: attrs[:sku] || "runtime-minimum",
+          provider: provider,
+          sku: sku,
           typed_sink: attrs[:typed_sink],
           source: "vm_authorization",
           source_key: attrs[:source_key] || "vm:#{account_id}:#{entrypoint}",
@@ -72,8 +83,6 @@ defmodule SalixWeb.VMAuthorization do
             "actor_type" => actor_type
           }
         })
-
-      fee_control = Module.concat([:BillingCore, :FeeControl])
 
       case apply(fee_control, :authorize, [request]) do
         {:ok, %{allowed?: true, reason: "allowed_unlimited"} = decision} ->

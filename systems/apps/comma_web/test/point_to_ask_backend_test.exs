@@ -73,10 +73,12 @@ defmodule CommaWeb.PointToAskBackendTest do
   setup do
     owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
     billing = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: true)
+    Comma.DesktopFeatureFlags.invalidate()
 
     on_exit(fn ->
       CommaWeb.TestRepoSandbox.stop_owner(owner)
       Ecto.Adapters.SQL.Sandbox.stop_owner(billing)
+      Comma.DesktopFeatureFlags.invalidate()
     end)
 
     prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
@@ -258,7 +260,7 @@ defmodule CommaWeb.PointToAskBackendTest do
              "ok" => true,
              "point_to_ask_enabled" => true,
              "proactivity_enabled" => false,
-             "home_spaces_enabled" => false
+             "home_spaces_enabled" => true
            }
 
     assert workspace_flags(f) == {true, false}
@@ -280,7 +282,8 @@ defmodule CommaWeb.PointToAskBackendTest do
   end
 
   @tag :personal_flags
-  test "home_spaces_enabled gates /home/* endpoints with 403 until enabled", f do
+  test "home_spaces_enabled is GA: /v1/comma/workspaces always returns true and /home/* is open by default",
+       f do
     alias Comma.DesktopFeatureFlags, as: Flags
     on_exit(&Flags.invalidate/0)
     SystemsRuntime.Test.put_env(:comma_core, :home_spaces_enabled, false)
@@ -289,16 +292,15 @@ defmodule CommaWeb.PointToAskBackendTest do
     headers = [{"authorization", "Bearer " <> f.session["token"]}]
     layout_path = "/v1/comma/workspaces/#{f.workspace.id}/home/layout"
 
-    # Default off -> /v1/comma/workspaces reports false and /home/layout returns 403
-    assert %{status: 200, body: %{"home_spaces_enabled" => false}} =
+    assert %{status: 200, body: %{"home_spaces_enabled" => true}} =
              RouterClient.request!(:get, "/v1/comma/workspaces", headers: headers)
 
-    assert %{status: 403, body: %{"error" => "home_spaces_unavailable"}} =
+    assert %{status: 200, body: %{"spaces" => [_ | _]}} =
              RouterClient.request!(:get, layout_path, headers: headers)
 
-    # Personal opt-in via PUT /v1/comma/me/desktop-flags unlocks /home/layout
+    # Old clients toggling home_spaces_enabled via PUT /v1/comma/me/desktop-flags stay compatible and still receive true
     assert %{status: 200, body: %{"ok" => true, "home_spaces_enabled" => true}} =
-             put_flags(f, %{"home_spaces_enabled" => true})
+             put_flags(f, %{"home_spaces_enabled" => false})
 
     assert %{status: 200, body: %{"home_spaces_enabled" => true}} =
              RouterClient.request!(:get, "/v1/comma/workspaces", headers: headers)

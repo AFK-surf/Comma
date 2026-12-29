@@ -1,0 +1,374 @@
+import "fs"
+import "json"
+import "regex"
+import "station_fs_ops"
+
+pub let SEARCH_MAX_MATCHES : Int = 1000
+
+/// Decode a UTF-8 string into Unicode code points so character classes and `?`
+/// operate on whole characters rather than individual UTF-8 bytes.
+fn decode_codepoints(s : String) -> Array[Int] {
+  let b = s.to_bytes()
+  let n = b.length()
+  let out : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    let b0 = b[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      out.push(b0)
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n {
+      let b1 = b[i + 1].to_int() & 0xFF
+      out.push(((b0 & 0x1F) << 6) | (b1 & 0x3F))
+      i = i + 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n {
+      let b1 = b[i + 1].to_int() & 0xFF
+      let b2 = b[i + 2].to_int() & 0xFF
+      out.push(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
+      i = i + 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n {
+      let b1 = b[i + 1].to_int() & 0xFF
+      let b2 = b[i + 2].to_int() & 0xFF
+      let b3 = b[i + 3].to_int() & 0xFF
+      out.push(((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F))
+      i = i + 4
+    } else {
+      out.push(b0)
+      i = i + 1
+    }
+  }
+  out
+}
+
+enum GlobTok {
+  Star
+  QMark
+  Lit(Int)
+  Class(Bool, Array[(Int, Int)])
+}
+
+/// Compile a glob pattern matching `systems/station/src/connector/fs-methods.ts:globMatch`
+/// (Go `filepath.Match` semantics: `*` -> `[^/]*`, `?` -> `[^/]`, `[...]` with `^` negation,
+/// `\` escapes; invalid `[` or inverted range `[z-a]` fails cleanly).
+fn compile_glob_tokens(pattern : String) -> Option[Array[GlobTok]] {
+  let cps = decode_codepoints(pattern)
+  let n = cps.length()
+  let toks : Array[GlobTok] = []
+  let mut i = 0
+  while i < n {
+    let ch = cps[i]
+    if ch == 42 {
+      // '*'
+      toks.push(GlobTok::Star)
+      i = i + 1
+    } else if ch == 63 {
+      // '?'
+      toks.push(GlobTok::QMark)
+      i = i + 1
+    } else if ch == 91 {
+      // '['
+      let mut end = i + 1
+      while end < n && cps[end] != 93 {
+        end = end + 1
+      }
+      if end >= n {
+        return None
+      }
+      let mut pos = i + 1
+      let mut negated = false
+      if pos < end && cps[pos] == 94 {
+        negated = true
+        pos = pos + 1
+      }
+      let ranges : Array[(Int, Int)] = []
+      while pos < end {
+        let lo = cps[pos]
+        if pos + 2 < end && cps[pos + 1] == 45 {
+          let hi = cps[pos + 2]
+          if hi < lo {
+            return None
+          }
+          ranges.push((lo, hi))
+          pos = pos + 3
+        } else {
+          ranges.push((lo, lo))
+          pos = pos + 1
+        }
+      }
+      toks.push(GlobTok::Class(negated, ranges))
+      i = end + 1
+    } else if ch == 92 && i + 1 < n {
+      // '\' escape
+      toks.push(GlobTok::Lit(cps[i + 1]))
+      i = i + 2
+    } else {
+      toks.push(GlobTok::Lit(ch))
+      i = i + 1
+    }
+  }
+  Some(toks)
+}
+
+fn match_char_class(negated : Bool, ranges : Array[(Int, Int)], c : Int) -> Bool {
+  let mut hit = false
+  for r in ranges {
+    if c >= r.0 && c <= r.1 {
+      hit = true
+      break
+    }
+  }
+  if negated { !hit } else { hit }
+}
+
+/// Linear-space DP glob matcher (zero catastrophic backtracking), mirroring `fs-methods.ts:globMatch`.
+pub fn glob_match(pattern : String, name : String) -> Bool {
+  let toks = match compile_glob_tokens(pattern) {
+    Some(t) => t
+    None => return false
+  }
+  let text = decode_codepoints(name)
+  let tlen = toks.length()
+  let slen = text.length()
+  let mut dp : Array[Bool] = []
+  let mut k = 0
+  while k <= slen {
+    dp.push(false)
+    k = k + 1
+  }
+  dp[0] = true
+  for tok in toks {
+    let next : Array[Bool] = []
+    let mut j = 0
+    while j <= slen {
+      next.push(false)
+      j = j + 1
+    }
+    match tok {
+      GlobTok::Star => {
+        let mut idx = 0
+        while idx <= slen {
+          if dp[idx] {
+            next[idx] = true
+          }
+          if idx > 0 && next[idx - 1] && text[idx - 1] != 47 {
+            next[idx] = true
+          }
+          idx = idx + 1
+        }
+      }
+      GlobTok::QMark => {
+        let mut idx = 0
+        while idx < slen {
+          if dp[idx] && text[idx] != 47 {
+            next[idx + 1] = true
+          }
+          idx = idx + 1
+        }
+      }
+      GlobTok::Lit(expected) => {
+        let mut idx = 0
+        while idx < slen {
+          if dp[idx] && text[idx] == expected {
+            next[idx + 1] = true
+          }
+          idx = idx + 1
+        }
+      }
+      GlobTok::Class(negated, ranges) => {
+        let mut idx = 0
+        while idx < slen {
+          if dp[idx] && match_char_class(negated, ranges, text[idx]) {
+            next[idx + 1] = true
+          }
+          idx = idx + 1
+        }
+      }
+    }
+    dp = next
+  }
+  let _ = tlen
+  dp[slen]
+}
+
+/// Depth-first walk of `base` mirroring `fs-methods.ts:walkFiles`:
+/// - Unreadable or missing directories silently yield nothing.
+/// - Entries are sorted lexicographically by name at each directory level.
+/// - Only real directories (`entry.kind == Dir`, NOT symlinks) are recursed into.
+pub fn walk_files(w : World, base : String) -> Array[String] {
+  let out : Array[String] = []
+  if base.contains("\u{0}") {
+    return out
+  }
+  walk_files_rec(w, base, fs::is_windows(), out)
+  out
+}
+
+fn walk_files_rec(w : World, dir : String, is_win : Bool, out : Array[String]) -> Unit {
+  let entries = match fs::read_dir(w, dir) {
+    Ok(es) => es
+    Err(_) => return
+  }
+  for entry in entries {
+    let full = join_for_platform(dir, entry.name, is_win)
+    if entry.kind == fs::FileKind::Dir {
+      walk_files_rec(w, full, is_win, out)
+    } else {
+      out.push(full)
+    }
+  }
+}
+
+/// Execute `glob`, mirroring `systems/station/src/connector/fs-methods.ts:191-202`.
+pub fn execute_glob(w : World, root : String, params : json::JsonValue) -> Result[json::JsonValue, String] {
+  let raw_path = extract_default_string_param(params, "path", ".")
+  let base = resolve_path_raw(w, root, raw_path)
+  wide_search_opened(w, base)
+  let pattern = extract_default_string_param(params, "pattern", "*")
+  let is_win = fs::is_windows()
+  let norm_root = resolve_path_raw(w, root, "")
+  let files = walk_files(w, base)
+  let matches : Array[String] = []
+  for path in files {
+    let display = display_path_for_platform(norm_root, path, is_win)
+    let stripped = if display.starts_with("/") { display.slice(1, display.length()) } else { display }
+    let base_name = basename_for_platform(path, is_win)
+    if glob_match(pattern, base_name) || glob_match(pattern, stripped) {
+      matches.push(display)
+    }
+  }
+  matches.sort()
+  let truncated = matches.length() > SEARCH_MAX_MATCHES
+  let count = if truncated { SEARCH_MAX_MATCHES } else { matches.length() }
+  let out : Array[json::JsonValue] = []
+  let mut i = 0
+  while i < count {
+    out.push(json::JsonValue::JStr(matches[i]))
+    i = i + 1
+  }
+  Ok(
+    json::JsonValue::JObj([
+      json::field("matches", json::JsonValue::JArr(out)),
+      json::field("truncated", json::JsonValue::JBool(truncated)),
+    ]),
+  )
+}
+
+fn read_regular_file_for_grep(w : World, path : String, is_win : Bool) -> Option[String] {
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: true,
+    write: false,
+    nonblock: !is_win,
+  }
+  let f = match fs::open(w, path, opts) {
+    Ok(h) => h
+    Err(_) => return None
+  }
+  let meta = match fs::file_metadata(w, f) {
+    Ok(m) => m
+    Err(_) => {
+      let _ = fs::close(w, f)
+      return None
+    }
+  }
+  if meta.kind != fs::FileKind::File {
+    let _ = fs::close(w, f)
+    return None
+  }
+  let buf = Bytes::new(65536)
+  let sb = StringBuilder::new()
+  let mut failed = false
+  while true {
+    match fs::read_into(w, f, buf, 0, 65536) {
+      Ok(n) => {
+        if n <= 0 {
+          break
+        }
+        sb.write_bytes(if n == 65536 { buf } else { buf.slice(0, n) })
+      }
+      Err(_) => {
+        failed = true
+        break
+      }
+    }
+  }
+  let _ = fs::close(w, f)
+  if failed {
+    return None
+  }
+  Some(station_fs_ops::lossy(sb.to_string().to_bytes()))
+}
+
+fn split_lines_for_grep(text : String) -> Array[String] {
+  let lines = text.split("\n")
+  if lines.length() > 0 && lines[lines.length() - 1] == "" {
+    let _ = lines.pop()
+  }
+  lines
+}
+
+fn strip_trailing_cr(line : String) -> String {
+  let n = line.length()
+  if n > 0 && line.code_unit_at(n - 1) == 13 {
+    line.slice(0, n - 1)
+  } else {
+    line
+  }
+}
+
+/// Execute `grep`, mirroring `systems/station/src/connector/fs-methods.ts:203-233`.
+pub fn execute_grep(w : World, root : String, params : json::JsonValue) -> Result[json::JsonValue, String] {
+  let raw_path = extract_default_string_param(params, "path", ".")
+  let base = resolve_path_raw(w, root, raw_path)
+  wide_search_opened(w, base)
+  let pattern = extract_string_param(params, "pattern")
+  let re = match regex::compile(pattern) {
+    Ok(r) => r
+    Err(e) => return Err("Invalid regular expression: /" + pattern + "/: " + e)
+  }
+  let matcher = regex::new_matcher(re)
+  let glob_filter = extract_string_param(params, "glob")
+  let is_win = fs::is_windows()
+  let norm_root = resolve_path_raw(w, root, "")
+  let files = walk_files(w, base)
+  let matches : Array[json::JsonValue] = []
+  for path in files {
+    if glob_filter != "" && !glob_match(glob_filter, basename_for_platform(path, is_win)) {
+      continue
+    }
+    let text = match read_regular_file_for_grep(w, path, is_win) {
+      Some(t) => t
+      None => continue
+    }
+    let lines = split_lines_for_grep(text)
+    let display = display_path_for_platform(norm_root, path, is_win)
+    let mut i = 0
+    while i < lines.length() {
+      let line = strip_trailing_cr(lines[i])
+      if matcher.is_match(line) {
+        matches.push(
+          json::JsonValue::JObj([
+            json::field("path", json::JsonValue::JStr(display)),
+            json::field("line", json::JsonValue::JInt((i + 1).to_int64())),
+            json::field("text", json::JsonValue::JStr(line)),
+          ]),
+        )
+        if matches.length() >= SEARCH_MAX_MATCHES {
+          return Ok(
+            json::JsonValue::JObj([
+              json::field("matches", json::JsonValue::JArr(matches)),
+              json::field("truncated", json::JsonValue::JBool(true)),
+            ]),
+          )
+        }
+      }
+      i = i + 1
+    }
+  }
+  Ok(
+    json::JsonValue::JObj([
+      json::field("matches", json::JsonValue::JArr(matches)),
+      json::field("truncated", json::JsonValue::JBool(false)),
+    ]),
+  )
+}

@@ -105,6 +105,12 @@ pub fn set_tray_chat_on(on : Bool) -> Unit {
 }
 
 ///|
+/// Whether the process-level Home reveal handoff for the menu bar chat panel is enabled.
+pub fn tray_chat_is_on() -> Bool {
+  tray_chat_on.v
+}
+
+///|
 /// Set only inside the macOS menu bar chat panel; `None` everywhere else (layout and behavior unchanged).
 pub let chat_tray : ui::Context[Option[ChatTrayContext]] = ui::Context::new(fn() { None }, physical=true)
 
@@ -430,6 +436,31 @@ fn tray_tail(v : view::View, ground : () -> Int64) -> () -> Int64 {
   }
 }
 
+// (what the menu bar chat panel shows as a one-line doorway: a card but a Mac app's item, and a task card)
+fn tray_part_is_doorway(p : comma_app_state::Part) -> Bool {
+  match p {
+    comma_app_state::Part::Card(c) => !(c is comma_app_state::Card::MacAppItem(_))
+    comma_app_state::Part::TaskCard(_) => true
+    _ => false
+  }
+}
+
+// Top margin of a doorway row inside the menu bar chat panel:
+// - directly below a visible doorway row -> `space_sm`
+// - first visible part of its message (`before < 0`) -> 0
+// - otherwise after another part: user message `space_xs` after a WidgetReply or `space_md`; Router `gap_before(before, 0)`.
+fn tray_doorway_top_margin(before : Int, above_door : Bool, agent : Bool, prev_widget_reply : Bool) -> Double {
+  if above_door {
+    comma_tokens::space_sm
+  } else if before < 0 {
+    0.0
+  } else if !agent {
+    if prev_widget_reply { comma_tokens::space_xs } else { comma_tokens::space_md }
+  } else {
+    gap_before(before, 0)
+  }
+}
+
 fn tray_part_doorway(
   msg_box : view::View,
   p : comma_app_state::Part,
@@ -438,13 +469,21 @@ fn tray_part_doorway(
   msg_id : String,
   anchor : (view::View) -> Unit,
 ) -> Bool {
+  if !tray_part_is_doorway(p) {
+    return false
+  }
   match chat_tray.untracked(msg_box) {
     None => false
     Some(_) =>
       match p {
         comma_app_state::Part::Card(c) =>
-          match c {
-            comma_app_state::Card::MacAppItem(_) => false
+          match (c, model) {
+            (comma_app_state::Card::UiWidget(w), Some(mdl)) => {
+              msg_box.show(fn() { !ui_widget_hidden_in_chat(mdl, w) }, fn(sv : view::View) -> Unit {
+                anchor(tray_doorway(sv, tray_card_title(c), tray_card_icon(c), model, msg_id))
+              }, contents=true)
+              true
+            }
             _ => {
               anchor(tray_doorway(msg_box, tray_card_title(c), tray_card_icon(c), model, msg_id))
               true
@@ -823,6 +862,9 @@ fn tray_composer_wires(
         shell,
         field,
         fn(paths : Array[ui::DroppedPath]) {
+          if !signals::untracked(fn() { tc.model.takes_files("home") }) {
+            return
+          }
           tc.model.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
           (tc.to_main)()
           match composer_path_drop.v {
@@ -884,6 +926,8 @@ fn tray_inks(v : view::View, f : () -> (Int64, Int64, Int64)) -> () -> (Int64, I
 
 fn tray_composer_plus(lead : view::View, layer : () -> Option[comma_ui::Layer]) -> Unit {
   let on_glass = fn() { chat_on_glass.get(lead) }
+  let no_add = fn() { match chat_tray.untracked(lead) { Some(tc) => !tc.model.takes_files("home"); None => true } }
+  let ground = fn() { if on_glass() { comma_ui::alpha(comma_ui::colors().text_primary, 0.0) } else { comma_ui::colors().bg_quaternary } }
   let _ = round_button(
     lead,
     ic("PlusIcon"),
@@ -898,12 +942,20 @@ fn tray_composer_plus(lead : view::View, layer : () -> Option[comma_ui::Layer]) 
         None => ()
       }
     },
-    fn() { if on_glass() { comma_ui::alpha(comma_ui::colors().text_primary, 0.0) } else { comma_ui::colors().bg_quaternary } },
-    fn() { if on_glass() { glass_film_lit() } else { comma_ui::colors().fg_senary } },
-    fn() { glass_ink_lead(on_glass(), comma_ui::colors().ai_input_panel_icon_primary) },
+    ground,
+    fn() { if no_add() { ground() } else if on_glass() { glass_film_lit() } else { comma_ui::colors().fg_senary } },
+    fn() {
+      if no_add() {
+        glass_ink_hint(on_glass(), comma_ui::colors().ai_input_panel_icon_disabled)
+      } else {
+        glass_ink_lead(on_glass(), comma_ui::colors().ai_input_panel_icon_primary)
+      }
+    },
     layer~,
     tip=fn() { msg("ui_ai_add_files_and_more") },
     keys=["@"],
+    tip_off=no_add,
+    disabled=no_add,
   )
 }
 
@@ -1001,6 +1053,16 @@ fn tray_dock_card(v : view::View, m : comma_app_state::AppModel, c : AttentionCa
     Some(tc) => {
       let threaded = signals::untracked(fn() { m.rt_enabled() }) && c.in_folded_thread && m.rt_reveal_card(c.message)
       if threaded {
+        if tray_chat_on.v {
+          match tray_home_ask.v {
+            Some(sig) =>
+              match signals::untracked(fn() { sig.get() }) {
+                Some(a) if physical_equal(a.model, m) => sig.set(None)
+                _ => ()
+              }
+            None => ()
+          }
+        }
         (tc.to_main)()
       } else if c.message != "" {
         if tc.reveal_takers.v > 0 {

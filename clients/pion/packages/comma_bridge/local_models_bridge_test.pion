@@ -409,3 +409,104 @@ test "mixed send partial failure late callbacks never post partial message and r
   t.dispose()
   r.b.assert_current()
 }
+
+
+test "local file preview: Bridge loads local:lfi1_ via hook, falls back without hook, and fences stale callbacks" {
+  let r = signed_in()
+  let lref = "lfi1_096VZ8JYQxvfeSTEtQdwHNqSRFTQr3W60vNringWGLw"
+  let key = comma_app_state::local_file_media_key(lref)
+
+  // 1. Without a desktop preview hook, LoadMedia refuses immediately (never hangs on MediaAsked).
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+  r.b.sync()
+  debug_assert(
+    signals::untracked(fn() { r.b.model.media_of(key) }) == Some(comma_app_state::MediaState::MediaRefused("unavailable")),
+    "missing preview hook fails closed as unavailable",
+  )
+
+  // 2. With a desktop preview hook, ReadMediaAgain loads bytes and feeds MediaHere.
+  let pending : Array[(String, (Result[(Bytes, String), String]) -> Unit)] = []
+  r.b.on_local_file_preview(fn(ref_id : String, done : (Result[(Bytes, String), String]) -> Unit) {
+    pending.push((ref_id, done))
+  })
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadMediaAgain(key))))
+  r.b.sync()
+  debug_assert(pending.length() == 1 && pending[0].0 == lref, "hook invoked with exact lfi1_ ref")
+  let png = "\u{89}PNG\r\n\u{1a}\nok".to_bytes()
+  (pending[0].1)(Ok((png, "image/png")))
+  r.b.sync()
+  debug_assert(
+    signals::untracked(fn() { r.b.model.media_of(key) }) == Some(comma_app_state::MediaState::MediaHere(png, "image/png")),
+    "hook result feeds MediaHere into AppModel",
+  )
+
+  // 3. Stale callback arriving after keep_epoch bump (sign-out / account switch) is dropped.
+  let lref2 = "lfi1_1111111111111111111111111111111111111111111"
+  let key2 = comma_app_state::local_file_media_key(lref2)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key2))))
+  r.b.sync()
+  debug_assert(pending.length() == 2 && pending[1].0 == lref2, "second hook invoked")
+  debug_assert(
+    signals::untracked(fn() { r.b.model.media_of(key2) }) == Some(comma_app_state::MediaState::MediaAsked),
+    "LoadMedia immediately feeds MediaAsked so chat tiles show loading instead of broken state",
+  )
+  // Duplicate LoadMedia while in flight is deduplicated.
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key2))))
+  r.b.sync()
+  debug_assert(pending.length() == 2, "in-flight LoadMedia deduplicated")
+  r.b.wire.keep_epoch += 1
+  (pending[1].1)(Ok((png, "image/png")))
+  r.b.sync()
+  debug_assert(
+    signals::untracked(fn() { r.b.model.media_of(key2) }) != Some(comma_app_state::MediaState::MediaHere(png, "image/png")),
+    "stale callback after epoch change must not populate media",
+  )
+
+  // 4. DownloadChatFile on an uncached local:lfi1_ queues the download, reads via hook, and saves once bytes arrive.
+  let kept : Array[(String, Bytes)] = []
+  r.b.on_keep(fn(name : String, data : Bytes, done : (Result[String, String]) -> Unit) {
+    kept.push((name, data))
+    done(Ok("/tmp/" + name))
+  })
+  let lref3 = "lfi1_2222222222222222222222222222222222222222222"
+  let key3 = comma_app_state::local_file_media_key(lref3)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(key3, "Selection.png"))))
+  r.b.sync()
+  debug_assert(pending.length() == 3 && pending[2].0 == lref3, "DownloadChatFile triggers local preview read")
+  (pending[2].1)(Ok((png, "image/png")))
+  r.b.sync()
+  debug_assert(kept.length() == 1 && kept[0].0 == "Selection.png" && kept[0].1 == png, "DownloadChatFile saves bytes once preview read completes")
+
+  // 5. End-to-end wire_reads + chat_more_from_core: a local_file ChatFile in wire.files auto-loads via hook,
+  // never resolves to a remote FileSource::Attachment, and survives subsequent chat_more_from_core syncs.
+  let lref4 = "lfi1_3333333333333333333333333333333333333333333"
+  let key4 = comma_app_state::local_file_media_key(lref4)
+  r.b.wire.files = [
+    comma_app_state::ChatFile::{
+      message: "msg-point-ask-1",
+      index: 0,
+      name: "Selection.png",
+      mime: "image/png",
+      kind: "file",
+      path: lref4,
+      size: 42700L,
+      local: true,
+      hosted: false,
+    },
+  ]
+  debug_assert(r.b.media_source(key4) is None, "local:lfi1_ never resolves to a remote FileSource")
+  let sent_before = r.app.host.sent.length()
+  r.b.wire_reads()
+  debug_assert(r.app.host.sent.length() == sent_before, "wire_reads sends zero remote HTTP requests for local:lfi1_")
+  debug_assert(pending.length() == 4 && pending[3].0 == lref4, "wire_reads auto-prefetches local:lfi1_ via hook")
+  debug_assert(
+    signals::untracked(fn() { r.b.model.media_of(key4) }) == Some(comma_app_state::MediaState::MediaAsked),
+    "wire_reads immediately sets MediaAsked",
+  )
+  (pending[3].1)(Ok((png, "image/png")))
+  r.b.chat_more_from_core()
+  debug_assert(
+    signals::untracked(fn() { r.b.model.media_of(key4) }) == Some(comma_app_state::MediaState::MediaHere(png, "image/png")),
+    "chat_more_from_core preserves MediaHere for local:lfi1_",
+  )
+}

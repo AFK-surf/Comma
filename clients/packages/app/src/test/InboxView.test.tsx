@@ -117,10 +117,7 @@ describe("InboxView", () => {
 
     const rows = screen.getAllByTestId("inbox-item");
     expect(rows).toHaveLength(2);
-    expect(screen.getByTestId("inbox-conversation-rail")).toHaveStyle({
-      flexBasis: "320px",
-      width: "320px",
-    });
+    expect(screen.getByTestId("inbox-conversation-rail")).toBeVisible();
     expect(within(rows[0]!).getByText("Kickoff sync")).toBeInTheDocument();
     expect(rows[0]).toHaveAccessibleName("Kickoff sync");
     expect(within(rows[1]!).getByText("Ship it")).toBeInTheDocument();

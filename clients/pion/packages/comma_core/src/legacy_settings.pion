@@ -43,7 +43,7 @@ let legacy_switches : Array[String] = [
   "systemNotifications", "routerNotifications", "notificationSound", "quickChatEnabled", "showInDock", "pointerCursors",
   "reducedMotion", "windowTranslucency", "usageAnalyticsEnabled", "requestSound", "meetingHideRecorder",
   "meetingSmartSummary", "sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible",
-  "peopleEnabled", "whiteboardEnabled", "personalMeetingBotEnabled", "slashNewTaskRemember", "quickControlComputerEnabled",
+  "peopleEnabled", "whiteboardEnabled", "personalMeetingBotEnabled", "slashNewTaskRemember", "spaceIconsFilled", "quickControlComputerEnabled",
   "proactivitySensorEnabled", "proactivityFileLocalMatchEnabled", "proactivityFileCloudRankEnabled",
   "quickControlComputerDryRun", "quickControlComputerUnrestricted", "voiceLabsEnabled", "routerProfileNoticeSeen", "routerThreadsEnabled", "showThreadRepliesInMain",
 ]

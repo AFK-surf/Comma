@@ -685,12 +685,13 @@ describe("message inline elements", () => {
       Array.from(bubble.querySelectorAll(".comma-chat-user-mention")).map((chip) => [
         chip.querySelector(".comma-chat-user-mention-label")?.textContent,
         Boolean(chip.querySelector(".comma-chat-user-mention-icon")?.firstElementChild),
+        (chip as HTMLElement).dataset.variant ?? "default",
       ])
     ).toEqual([
-      ["Google", true],
-      ["GPT 5.5", true],
-      ["Computer use", true],
-      ["Browser use", true],
+      ["Google", true, "default"],
+      ["GPT 5.5", true, "default"],
+      ["Computer use", true, "command"],
+      ["Browser use", true, "command"],
     ]);
   });
 

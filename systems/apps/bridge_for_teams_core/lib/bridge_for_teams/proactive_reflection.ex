@@ -1,25 +1,13 @@
 defmodule BridgeForTeams.ProactiveReflection do
   @moduledoc """
-  Two-tier system-level proactive reflection for active `"standard"` Agent Swarms:
+  System-level proactive reflection for active `"standard"` Agent Swarms.
 
-    * **2-hour reflection** (`"2h"`): checks due `follow_up` items, recent group
-      activity, alerts/PRs, dropped threads, and (when running on a bound Monoid
-      workspace) active or stalled workspace chats; pushes worthwhile issues to
-      root cause, a 90%-ready draft, or a targeted internal ask, and exits quietly
-      when nothing needs action.
-    * **Daily reflection** (`"daily"`): starts from UTC 01:00 once per day to
-      review short/long-term goals, recurring pitfalls, and cross-project blind
-      spots; encourages workspace-native `chat_create(for: "me")` critique when a
-      Monoid workspace is active, and distills proven procedures into slim Swarm
-      skills (`skill.create` + `/.runtime/skills/<id>/SKILL.md`) while keeping
-      volatile owners/rules in unified memory (`knowledge.*`).
-
-  In preset mode, the Worker installs two persistent Task Loops. Each wake
-  checks billing and activity again. A quiet run leaves its Task active.
-
-  Legacy mode reserves one Task per UTC slot through the existing Group and
-  request identity key (12 two-hour slots and one daily slot). The watches
-  settle quiet one-shot Tasks without waking the Router.
+  `BridgeForTeams.PresetReflectionLoops` installs one persistent 2-hour Task
+  Loop (`"2h"`) per eligible Swarm. Each wake re-checks enabled state, billing,
+  recent non-reflection activity, due `follow_up` items, and prior wake
+  settlement before delivering a bounded digest prompt; the first wake after
+  01:00 UTC each day includes the daily step-back reflection block. Quiet runs
+  leave the Task active.
   """
 
   require Logger
@@ -31,22 +19,20 @@ defmodule BridgeForTeams.ProactiveReflection do
   alias BridgeForTeams.Schema.{Organization, Project}
 
   @default_batch 10
-  @recent_conversations_limit 15
+  @recent_conversations_limit 25
+  @ten_minutes_ms 600_000
   @two_hours_seconds 7_200
   @two_hours_ms @two_hours_seconds * 1_000
-  @one_day_ms 86_400 * 1_000
+  @one_day_seconds 86_400
+  @one_day_ms @one_day_seconds * 1_000
   @seven_days_ms 7 * @one_day_ms
   @daily_start_hour_utc 1
-  @terminal_statuses ~w(completed failed cancelled archived)
-
-  @doc """
-  Evaluates at most `batch_size` (default `10`) eligible active `"standard"`
-  Swarms after `after_project_id` and creates due proactive reflection Tasks.
-  """
-  @spec run_due(keyword()) :: {:ok, map()}
-  def run_due(opts \\ []) when is_list(opts) do
-    batch(opts, &evaluate_swarm/4)
-  end
+  @wake_digest_max_bytes 2_048
+  @wake_digest_follow_ups_max_bytes 950
+  @wake_digest_moved_max_bytes 750
+  @wake_digest_max_conversations 8
+  @wake_digest_max_follow_ups 8
+  @wake_follow_ups_limit 12
 
   @doc false
   def batch(opts, evaluate) do
@@ -133,42 +119,59 @@ defmodule BridgeForTeams.ProactiveReflection do
   end
 
   @doc false
-  def preset_prompt(group_id, cadence, now) when cadence in ["2h", "daily"] do
+  def preset_prompt(group_id, cadence, now, wake_ctx \\ %{})
+
+  def preset_prompt(group_id, "2h", %DateTime{} = now, wake_ctx) when is_map(wake_ctx) do
     with {project, org} <-
            Repo.one(from([p, _] in eligible_projects(1), where: p.salix_group_id == ^group_id)),
          :ok <- check_billing(org),
          {:ok, conversations} <- fetch_recent_conversations(group_id) do
       ms = DateTime.to_unix(now, :millisecond)
-      since = ms - if(cadence == "2h", do: @two_hours_ms, else: @seven_days_ms)
+      last_wake_ms = wake_ctx_ms(wake_ctx, :last_wake_at_ms)
+      since = clamp_since_ms(last_wake_ms, ms)
+      first_of_day? = first_of_day_wake?(now, last_wake_ms)
+      context_store = default_context_store()
 
       ctx = %{
         project: project,
         conversations: conversations,
         loop_cache: %{},
-        context_store: default_context_store()
+        context_store: context_store
       }
 
-      {active, _} = eligible_activity(ctx, cadence, since, ms, now)
+      {has_activity?, _ctx} = has_non_reflection_activity?(ctx, since, ms)
 
-      cond do
-        not active ->
+      trigger_result =
+        fetch_trigger_follow_ups(project.id, now, since, first_of_day?, context_store)
+
+      case trigger_result do
+        {:error, _reason} when not has_activity? ->
+          {:skip, :context_store_error}
+
+        {:ok, []} when not has_activity? ->
           {:skip, :idle}
 
-        running_reflection?(conversations, ms) ->
-          {:skip, :pending_wake}
+        other ->
+          due_follow_ups =
+            case other do
+              {:ok, entries} -> entries
+              {:error, _reason} -> []
+            end
 
-        true ->
+          follow_ups =
+            merge_digest_follow_ups(due_follow_ups, project.id, now, context_store)
+
           start = iso_second(DateTime.from_unix!(since, :millisecond))
           bound = has_monoid_workspace?(project)
 
-          prompt =
-            if cadence == "2h",
-              do: build_2h_prompt(start, bound),
-              else: build_daily_prompt(Date.to_iso8601(DateTime.to_date(now)), start, bound)
+          digest =
+            render_wake_digest(conversations, follow_ups, wake_ctx, %{
+              now: now,
+              now_ms: ms,
+              since_ms: since
+            })
 
-          {:deliver,
-           prompt <>
-             "\nFor a quiet run use end_turn(outcome: \"done\", no_reply: true) in Cloud or loop.quiet in CMFT when available. On a station, Cloud VM or sandbox without these tools, finish silently without a Task message. Only use im_api.internal.send_message for one verified handoff."}
+          {:deliver, build_unified_prompt(start, digest, first_of_day?, bound)}
       end
     else
       nil -> {:skip, :inactive}
@@ -177,72 +180,389 @@ defmodule BridgeForTeams.ProactiveReflection do
     end
   end
 
-  defp eligible_activity(ctx, cadence, since, ms, now) do
-    {active, ctx} = has_non_reflection_activity?(ctx, since, ms)
+  def preset_prompt(_group_id, _cadence, _now, _wake_ctx), do: {:skip, :unsupported_cadence}
 
-    due =
-      cond do
-        active ->
-          true
-
-        cadence == "daily" ->
-          fetch_due_follow_ups(ctx.project.id, now, ctx.context_store) != []
-
-        true ->
-          fetch_due_follow_ups(
-            ctx.project.id,
-            now,
-            ctx.context_store,
-            DateTime.add(now, -@two_hours_seconds, :second)
-          )
-          |> has_newly_due_follow_up?(since, ms)
-      end
-
-    {due, ctx}
-  end
-
-  defp evaluate_swarm(
-         %Project{} = project,
-         %Organization{} = org,
-         %DateTime{} = now,
-         context_store
-       ) do
-    with :ok <- check_billing(org),
-         {:ok, router_id} <- fetch_router_agent_id(project.salix_group_id),
-         {:ok, conversations} <- fetch_recent_conversations(project.salix_group_id) do
-      now_ms = DateTime.to_unix(now, :millisecond)
-
-      if running_reflection?(conversations, now_ms) do
-        [{:skipped, :reflection_in_progress}]
-      else
-        eval_ctx = %{
-          project: project,
-          router_id: router_id,
-          conversations: conversations,
-          now: now,
-          now_ms: now_ms,
-          context_store: context_store,
-          loop_cache: %{}
-        }
-
-        {outcome_2h, eval_ctx} = maybe_start_2h(eval_ctx)
-
-        case outcome_2h do
-          {:started, "2h", _slot_key} ->
-            [outcome_2h, {:skipped, :daily_deferred_after_2h}]
-
-          {:skipped, :reflection_in_progress} ->
-            [{:skipped, :reflection_in_progress}]
-
-          _other ->
-            {outcome_daily, _eval_ctx} = maybe_start_daily(eval_ctx)
-            [outcome_2h, outcome_daily]
-        end
-      end
-    else
-      {:skip, reason} -> [{:skipped, reason}]
+  defp wake_ctx_ms(wake_ctx, key) do
+    case Map.get(wake_ctx, key, Map.get(wake_ctx, Atom.to_string(key))) do
+      ms when is_integer(ms) -> ms
+      _ -> nil
     end
   end
+
+  defp clamp_since_ms(ms, now_ms) when is_integer(ms) do
+    ms
+    |> max(now_ms - @seven_days_ms)
+    |> min(now_ms - @ten_minutes_ms)
+  end
+
+  defp clamp_since_ms(_nil, now_ms), do: now_ms - @two_hours_ms
+
+  @doc false
+  def first_of_day_wake?(%DateTime{hour: hour}, _last_wake_ms)
+      when hour < @daily_start_hour_utc,
+      do: false
+
+  def first_of_day_wake?(%DateTime{} = now, last_wake_ms) do
+    day_start_ms =
+      now
+      |> DateTime.to_date()
+      |> DateTime.new!(Time.new!(@daily_start_hour_utc, 0, 0), "Etc/UTC")
+      |> DateTime.to_unix(:millisecond)
+
+    not is_integer(last_wake_ms) or last_wake_ms < day_start_ms
+  end
+
+  defp fetch_trigger_follow_ups(project_id, %DateTime{} = now, since_ms, first_of_day?, store) do
+    base = [
+      kinds: ["follow_up"],
+      knowledge_scopes: ~w(project),
+      due_before: now,
+      limit: @wake_digest_max_follow_ups
+    ]
+
+    opts =
+      if first_of_day?,
+        do: base,
+        else: Keyword.put(base, :due_after, DateTime.from_unix!(since_ms, :millisecond))
+
+    query_active_context(project_id, opts, store)
+  end
+
+  defp merge_digest_follow_ups(due_follow_ups, project_id, %DateTime{} = now, context_store) do
+    if length(due_follow_ups) >= @wake_digest_max_follow_ups do
+      Enum.take(due_follow_ups, @wake_digest_max_follow_ups)
+    else
+      upcoming_opts = [
+        kinds: ["follow_up"],
+        knowledge_scopes: ~w(project),
+        due_after: now,
+        due_before: DateTime.add(now, @one_day_seconds, :second),
+        limit: @wake_follow_ups_limit
+      ]
+
+      upcoming =
+        case query_active_context(project_id, upcoming_opts, context_store) do
+          {:ok, entries} -> entries
+          {:error, _reason} -> []
+        end
+
+      seen_ids =
+        due_follow_ups
+        |> Enum.map(&follow_up_entry_id/1)
+        |> Enum.reject(&(&1 == ""))
+        |> MapSet.new()
+
+      extras =
+        Enum.reject(upcoming, fn entry ->
+          id = follow_up_entry_id(entry)
+          id != "" and MapSet.member?(seen_ids, id)
+        end)
+
+      (due_follow_ups ++ extras)
+      |> Enum.take(@wake_digest_max_follow_ups)
+    end
+  end
+
+  defp query_active_context(project_id, opts, context_store) do
+    case context_store.list_active_context(project_id, opts) do
+      {:ok, entries} when is_list(entries) ->
+        valid =
+          Enum.filter(entries, fn
+            entry when is_map(entry) ->
+              true
+
+            other ->
+              Logger.debug(
+                "bridge_for_teams.proactive_reflection.invalid_follow_up #{inspect(other)}"
+              )
+
+              false
+          end)
+
+        if entries != [] and valid == [] do
+          Logger.warning(
+            "bridge_for_teams.proactive_reflection.follow_ups_failed :invalid_entries"
+          )
+
+          {:error, :invalid_entries}
+        else
+          {:ok, valid}
+        end
+
+      {:error, reason} ->
+        Logger.warning(
+          "bridge_for_teams.proactive_reflection.follow_ups_failed #{inspect(reason)}"
+        )
+
+        {:error, reason}
+
+      other ->
+        Logger.warning(
+          "bridge_for_teams.proactive_reflection.follow_ups_failed #{inspect(other)}"
+        )
+
+        {:error, {:unexpected_result, other}}
+    end
+  rescue
+    exception ->
+      Logger.warning(
+        "bridge_for_teams.proactive_reflection.follow_ups_failed #{Exception.message(exception)}"
+      )
+
+      {:error, {:exception, exception}}
+  catch
+    :exit, reason ->
+      Logger.warning(
+        "bridge_for_teams.proactive_reflection.follow_ups_failed exit=#{inspect(reason)}"
+      )
+
+      {:error, {:exit, reason}}
+  end
+
+  defp follow_up_entry_id(entry) when is_map(entry) do
+    scalar_text(Map.get(entry, :entry_id) || Map.get(entry, "entry_id"))
+  end
+
+  defp follow_up_entry_id(_), do: ""
+
+  @doc false
+  def render_wake_digest(conversations, follow_ups, wake_ctx, %{
+        now_ms: now_ms,
+        since_ms: since_ms
+      }) do
+    since_iso = iso_second(DateTime.from_unix!(since_ms, :millisecond))
+
+    router_lines =
+      case find_router_conversation(conversations) do
+        nil ->
+          []
+
+        conv ->
+          id = conv["conversation_id"] || ""
+          updated = format_opt_iso(conversation_updated_ms(conv))
+          safe_digest_lines(["Router conversation: #{id} (updated #{updated})"])
+      end
+
+    moved_all =
+      conversations
+      |> Enum.filter(fn conv ->
+        in_window?(conv, since_ms, now_ms) and
+          not reflection_conversation?(conv) and
+          not scheduled_conversation?(conv)
+      end)
+      |> Enum.sort_by(&(conversation_updated_ms(&1) || 0), :desc)
+
+    moved_entries =
+      moved_all
+      |> Enum.take(@wake_digest_max_conversations)
+      |> Enum.flat_map(fn conv ->
+        id = conv["conversation_id"] || ""
+        kind = conv["kind"] || "unknown"
+        status = conv["status"] || "active"
+        updated = format_opt_iso(conversation_updated_ms(conv))
+        title = conv["title"] |> to_string() |> single_line(60)
+        safe_digest_lines(["- #{id} | #{kind} | #{status} | #{updated} | #{title}"])
+      end)
+
+    extra_moved = max(length(moved_all) - @wake_digest_max_conversations, 0)
+
+    moved_lines =
+      if moved_entries == [] do
+        []
+      else
+        tail = if extra_moved > 0, do: ["(+#{extra_moved} more)"], else: []
+
+        ["Moved conversations since #{since_iso} (up to #{@wake_digest_max_conversations}):"] ++
+          moved_entries ++ tail
+      end
+
+    follow_up_entries =
+      follow_ups
+      |> Enum.filter(fn
+        entry when is_map(entry) ->
+          true
+
+        other ->
+          Logger.debug(
+            "bridge_for_teams.proactive_reflection.invalid_follow_up #{inspect(other)}"
+          )
+
+          false
+      end)
+      |> Enum.take(@wake_digest_max_follow_ups)
+      |> Enum.flat_map(fn entry ->
+        id = follow_up_entry_id(entry)
+        next_ms = to_ms(Map.get(entry, :next_check_at) || Map.get(entry, "next_check_at"))
+        tag = if is_integer(next_ms) and next_ms <= now_ms, do: "DUE", else: "UPCOMING"
+        next_iso = format_opt_iso(next_ms)
+
+        payload =
+          case Map.get(entry, :payload) || Map.get(entry, "payload") do
+            %{} = map -> map
+            _ -> %{}
+          end
+
+        basis = scalar_text(Map.get(payload, "follow_up_basis"), "agent_owned")
+        subject = payload |> Map.get("subject") |> scalar_text() |> single_line(80)
+        safe_digest_lines(["- [#{tag}] #{id} | next=#{next_iso} | basis=#{basis} | #{subject}"])
+      end)
+
+    follow_up_lines =
+      if follow_up_entries == [] do
+        []
+      else
+        ["Follow-ups due or upcoming within 24h (up to #{@wake_digest_max_follow_ups}):"] ++
+          follow_up_entries
+      end
+
+    handoff_lines =
+      case Map.get(wake_ctx, :last_handoff, Map.get(wake_ctx, "last_handoff")) do
+        %{} = handoff ->
+          preview =
+            (Map.get(handoff, :preview) || Map.get(handoff, "preview") || "")
+            |> to_string()
+            |> single_line(200)
+
+          if preview == "" do
+            []
+          else
+            at_iso = format_opt_iso(Map.get(handoff, :at_ms) || Map.get(handoff, "at_ms"))
+            safe_digest_lines(["Last reflection handoff: #{at_iso} | #{preview}"])
+          end
+
+        _ ->
+          []
+      end
+
+    header_lines = router_lines ++ handoff_lines
+    full_lines = header_lines ++ follow_up_lines ++ moved_lines
+
+    if digest_lines_bytes(full_lines) <= @wake_digest_max_bytes do
+      fit_digest_bytes(full_lines, @wake_digest_max_bytes)
+    else
+      header_bytes = digest_lines_bytes(header_lines)
+
+      # Reserve 2 bytes for up to two section-joining newlines so sections fit within @wake_digest_max_bytes.
+      remaining = max(@wake_digest_max_bytes - header_bytes - 2, 0)
+
+      {follow_up_cap, moved_cap} =
+        case {follow_up_lines, moved_lines} do
+          {[], _} ->
+            {0, remaining}
+
+          {_, []} ->
+            {remaining, 0}
+
+          _ ->
+            fu = min(@wake_digest_follow_ups_max_bytes, div(remaining * 55, 100))
+            {fu, min(@wake_digest_moved_max_bytes, max(remaining - fu, 0))}
+        end
+
+      bounded_follow_ups = fit_section_lines(follow_up_lines, follow_up_cap)
+      bounded_moved = fit_section_lines(moved_lines, moved_cap)
+
+      (header_lines ++ bounded_follow_ups ++ bounded_moved)
+      |> fit_digest_bytes(@wake_digest_max_bytes)
+    end
+  end
+
+  defp find_router_conversation(conversations) do
+    conversations
+    |> Enum.filter(&(&1["kind"] == "user_chat" and is_binary(&1["conversation_id"])))
+    |> Enum.max_by(&(conversation_updated_ms(&1) || 0), fn -> nil end)
+  end
+
+  defp safe_digest_lines(lines) do
+    Enum.flat_map(lines, fn line ->
+      redacted = SalixStore.CredentialRedaction.withhold_bearer_credentials(line)
+
+      if redacted != line or SalixStore.CredentialRedaction.contains_credential?(line) do
+        []
+      else
+        [line]
+      end
+    end)
+  end
+
+  defp digest_lines_bytes([]), do: 0
+  defp digest_lines_bytes(lines), do: lines |> Enum.join("\n") |> byte_size()
+
+  defp fit_section_lines([], _max_bytes), do: []
+  defp fit_section_lines(_lines, max_bytes) when max_bytes <= 0, do: []
+
+  defp fit_section_lines(lines, max_bytes) do
+    case fit_digest_bytes(lines, max_bytes) do
+      "" -> []
+      text -> String.split(text, "\n")
+    end
+  end
+
+  defp fit_digest_bytes([], _max_bytes), do: "(no pointers)"
+
+  defp fit_digest_bytes(lines, max_bytes) do
+    suffix = "\n...(truncated)"
+    suffix_bytes = byte_size(suffix)
+
+    {kept, truncated?} =
+      Enum.reduce_while(lines, {[], false}, fn line, {acc, _trunc?} ->
+        candidate = Enum.reverse([line | acc]) |> Enum.join("\n")
+
+        if byte_size(candidate) <= max_bytes do
+          {:cont, {[line | acc], false}}
+        else
+          {:halt, {acc, true}}
+        end
+      end)
+
+    if not truncated? do
+      kept |> Enum.reverse() |> Enum.join("\n")
+    else
+      trimmed = drop_until_fits(kept, max_bytes - suffix_bytes)
+      body = trimmed |> Enum.reverse() |> Enum.join("\n")
+      marker = "...(truncated)"
+
+      cond do
+        body != "" -> body <> suffix
+        max_bytes >= byte_size(marker) -> marker
+        true -> ""
+      end
+    end
+  end
+
+  defp drop_until_fits([], _limit), do: []
+
+  defp drop_until_fits(rev_lines, limit) do
+    text = rev_lines |> Enum.reverse() |> Enum.join("\n")
+    if byte_size(text) <= limit, do: rev_lines, else: drop_until_fits(tl(rev_lines), limit)
+  end
+
+  defp single_line(str, max_chars) do
+    str
+    |> String.replace(~r/\s+/, " ")
+    |> String.trim()
+    |> String.slice(0, max_chars)
+  end
+
+  defp scalar_text(value, default \\ "")
+  defp scalar_text(value, _default) when is_binary(value), do: value
+
+  defp scalar_text(value, _default) when is_integer(value) or is_float(value),
+    do: to_string(value)
+
+  defp scalar_text(value, _default) when is_atom(value) and value not in [nil, false, true],
+    do: Atom.to_string(value)
+
+  defp scalar_text(value, _default) when is_boolean(value), do: to_string(value)
+  defp scalar_text(_other, default), do: default
+
+  defp format_opt_iso(ms) when is_integer(ms) do
+    case DateTime.from_unix(ms, :millisecond) do
+      {:ok, dt} -> iso_second(dt)
+      {:error, _} -> "unknown"
+    end
+  end
+
+  defp format_opt_iso(_), do: "unknown"
 
   def check_billing(%Organization{billing_account_id: account_id}) do
     case BillingCore.TeamsAccess.check(account_id) do
@@ -269,201 +589,6 @@ defmodule BridgeForTeams.ProactiveReflection do
 
       _other ->
         {:skip, :conversations_unavailable}
-    end
-  end
-
-  defp fetch_due_follow_ups(project_id, %DateTime{} = now, context_store, due_after \\ nil) do
-    opts =
-      [
-        kinds: ["follow_up"],
-        knowledge_scopes: ~w(project),
-        due_before: now,
-        limit: 1
-      ]
-      |> then(fn base ->
-        if match?(%DateTime{}, due_after),
-          do: Keyword.put(base, :due_after, due_after),
-          else: base
-      end)
-
-    case context_store.list_active_context(project_id, opts) do
-      {:ok, entries} when is_list(entries) -> entries
-      _other -> []
-    end
-  rescue
-    exception ->
-      Logger.warning(
-        "bridge_for_teams.proactive_reflection.follow_ups_failed #{Exception.message(exception)}"
-      )
-
-      []
-  catch
-    :exit, _reason -> []
-  end
-
-  defp maybe_start_2h(
-         %{project: project, conversations: conversations, now: now, now_ms: now_ms} = ctx
-       ) do
-    group_id = project.salix_group_id
-    slot = div(DateTime.to_unix(now), @two_hours_seconds)
-    slot_key = "cft-proactive-2h:#{group_id}:#{slot}"
-    since_ms = now_ms - @two_hours_ms
-
-    case slot_state(group_id, conversations, slot_key, "2h", now_ms) do
-      :running ->
-        {{:skipped, :reflection_in_progress}, ctx}
-
-      :exists ->
-        {{:skipped, :slot_exists}, ctx}
-
-      :unavailable ->
-        {{:skipped, :slot_lookup_unavailable}, ctx}
-
-      :missing ->
-        {eligible?, ctx} = eligible_activity(ctx, "2h", since_ms, now_ms, now)
-
-        if not eligible? do
-          {{:skipped, :idle_2h}, ctx}
-        else
-          slot_start_dt = DateTime.from_unix!(slot * @two_hours_seconds)
-          slot_start_iso = iso_second(slot_start_dt)
-          window_label = format_window_label(slot_start_dt)
-          has_monoid? = has_monoid_workspace?(project)
-
-          attrs = %{
-            "title" => "Proactive reflection 2h #{window_label}",
-            "content" => build_2h_prompt(slot_start_iso, has_monoid?),
-            "client_request_id" => slot_key,
-            "conversation_metadata" => %{
-              "proactive_reflection" => %{
-                "cadence" => "2h",
-                "slot_key" => slot_key,
-                "window_since" => slot_start_iso,
-                "has_monoid_workspace" => has_monoid?
-              }
-            }
-          }
-
-          {create_reflection_task(group_id, ctx.router_id, attrs, "2h", slot_key), ctx}
-        end
-    end
-  end
-
-  defp maybe_start_daily(%{now: %DateTime{hour: hour}} = ctx) when hour < @daily_start_hour_utc,
-    do: {{:skipped, :before_daily_hour}, ctx}
-
-  defp maybe_start_daily(
-         %{project: project, conversations: conversations, now: now, now_ms: now_ms} = ctx
-       ) do
-    group_id = project.salix_group_id
-    today = DateTime.to_date(now)
-    date = Date.to_iso8601(today)
-    slot_key = "cft-proactive-daily:#{group_id}:#{date}"
-    since_ms = now_ms - @seven_days_ms
-
-    case slot_state(group_id, conversations, slot_key, "daily", now_ms) do
-      :exists ->
-        {{:skipped, :slot_exists}, ctx}
-
-      :unavailable ->
-        {{:skipped, :slot_lookup_unavailable}, ctx}
-
-      :missing ->
-        {eligible?, ctx} = eligible_activity(ctx, "daily", since_ms, now_ms, now)
-
-        if not eligible? do
-          {{:skipped, :idle_daily}, ctx}
-        else
-          lookback_since = Date.to_iso8601(Date.add(today, -7)) <> "T00:00:00Z"
-          has_monoid? = has_monoid_workspace?(project)
-
-          attrs = %{
-            "title" => "Daily reflection #{date}",
-            "content" => build_daily_prompt(date, lookback_since, has_monoid?),
-            "client_request_id" => slot_key,
-            "conversation_metadata" => %{
-              "proactive_reflection" => %{
-                "cadence" => "daily",
-                "slot_key" => slot_key,
-                "window_since" => lookback_since,
-                "has_monoid_workspace" => has_monoid?
-              }
-            }
-          }
-
-          {create_reflection_task(group_id, ctx.router_id, attrs, "daily", slot_key), ctx}
-        end
-    end
-  end
-
-  defp create_reflection_task(group_id, router_id, attrs, cadence, slot_key) do
-    case Client.call_optional(:create_placed_task_conversation, [group_id, router_id, attrs]) do
-      {:ok, %{"inserted" => false}} ->
-        {:already_started, cadence, slot_key}
-
-      {:ok, _conversation} ->
-        {:started, cadence, slot_key}
-
-      {:error, {:conflict, _reason}} ->
-        {:already_started, cadence, slot_key}
-
-      {:error, reason} ->
-        Logger.warning(
-          "bridge_for_teams.proactive_reflection.create_failed cadence=#{cadence} reason=#{inspect(reason)}"
-        )
-
-        {:error, cadence, reason}
-    end
-  end
-
-  defp running_reflection?(conversations, now_ms) do
-    Enum.any?(conversations, &running_reflection_conversation?(&1, now_ms))
-  end
-
-  defp running_reflection_conversation?(conv, now_ms) do
-    cutoff_ms = now_ms - @two_hours_ms
-
-    get_in(conv, ["metadata", "proactive_reflection", "preset"]) != true and
-      reflection_conversation?(conv) and
-      not terminal_or_archived?(conv) and
-      case conversation_updated_ms(conv) do
-        ms when is_integer(ms) -> ms >= cutoff_ms
-        _ -> false
-      end
-  end
-
-  defp slot_state(group_id, conversations, slot_key, cadence, now_ms) do
-    if Enum.any?(conversations, fn conv ->
-         get_in(conv, ["metadata", "proactive_reflection", "slot_key"]) == slot_key
-       end) do
-      :exists
-    else
-      case Client.call_optional(:lookup_task_create_request, [group_id, slot_key]) do
-        {:ok, %{"disposition" => "not_created"}} ->
-          :missing
-
-        {:ok, %{"disposition" => "created", "conversation_id" => conv_id}}
-        when cadence == "2h" and is_binary(conv_id) and conv_id != "" ->
-          case Client.impl().get_group_conversation(group_id, conv_id) do
-            {:ok, conv} when is_map(conv) ->
-              if running_reflection_conversation?(conv, now_ms), do: :running, else: :exists
-
-            _other ->
-              :unavailable
-          end
-
-        {:ok, %{"disposition" => "created"}} ->
-          :exists
-
-        {:ok, %{"disposition" => "reserved_task_unavailable"}} ->
-          :exists
-
-        {:error, :unsupported} ->
-          :missing
-
-        {:error, _reason} ->
-          :unavailable
-      end
     end
   end
 
@@ -540,24 +665,11 @@ defmodule BridgeForTeams.ProactiveReflection do
 
   defp scheduled_conversation?(_conv), do: false
 
-  defp has_newly_due_follow_up?(due_follow_ups, since_ms, now_ms) do
-    Enum.any?(due_follow_ups, fn entry ->
-      case to_ms(Map.get(entry, :next_check_at) || Map.get(entry, "next_check_at")) do
-        ms when is_integer(ms) -> ms >= since_ms and ms <= now_ms
-        _ -> false
-      end
-    end)
-  end
-
   defp reflection_conversation?(%{"metadata" => %{"proactive_reflection" => meta}})
        when is_map(meta) and map_size(meta) > 0,
        do: true
 
   defp reflection_conversation?(_conv), do: false
-
-  defp terminal_or_archived?(conv) do
-    conv["status"] in @terminal_statuses or not is_nil(conv["archived_at"])
-  end
 
   defp conversation_updated_ms(conv) do
     to_ms(conv["updated_at"] || conv["created_at"])
@@ -572,53 +684,38 @@ defmodule BridgeForTeams.ProactiveReflection do
 
   defp has_monoid_workspace?(_project), do: false
 
-  defp build_2h_prompt(slot_start_iso, has_monoid?) do
-    workspace_hint =
-      if has_monoid? do
-        "- Check active or stalled sessions in the bound Monoid workspace for stuck work or missing follow-through.\n"
+  defp quiet_exit_sentence(true) do
+    "If nothing genuinely needs attention, call `loop.quiet` (or finish silently without calling `im_api.internal.send_message`) so the Router stays undisturbed."
+  end
+
+  defp quiet_exit_sentence(false) do
+    "If nothing genuinely needs attention, call `end_turn(outcome: \"done\", no_reply: true)` without posting a Task message so the Router stays undisturbed."
+  end
+
+  defp build_unified_prompt(slot_start_iso, digest, first_of_day?, has_monoid?) do
+    daily_block =
+      if first_of_day? do
+        "\n\nFirst reflection of the day: step back across the past week for places where the team went in circles or where outcomes overturned earlier assumptions. Distill repeatable, proven procedures into slim Swarm skills (`skill.create`), keeping changing owners, rules, and follow-ups in unified memory (`knowledge.*`)."
       else
         ""
       end
 
     """
-    Background 2-hour proactive reflection (slot starting #{slot_start_iso}).
+    Quiet reflection window (since #{slot_start_iso}). Nobody is waiting on you; the whole team's work is your mission.
 
-    Inspect what happened in this Swarm and decide on your own whether anything deserves deeper action:
-    - Check due follow-ups via `knowledge.search`, plus recent group threads, alerts, open PRs, and dropped or half-finished threads.
-    #{workspace_hint}- When you find a real issue or opportunity, push it boldly to root cause, a 90%-ready draft, or a targeted internal ask to the right teammate.
-    - If nothing warrants action, finish quietly without posting any task message (use `no_reply: true` in Cloud; do not call `im_api.internal.send_message` in CMFT) so the Router stays undisturbed.
-    - Only when you have verified high-value findings, a 90%-ready draft, a targeted ask, or a `knowledge.*` update for the Router to record, post one concise handoff message in this Task for the Router.
+    The pointers below are starting clues, not a checklist—follow any thread that looks incomplete or inconsistent (`im_api.internal.read_conversation`, `im_api.internal.search_conversations`, `knowledge.search`):
+    #{digest}
+
+    Look for gaps between two things nobody has looked at together: a promise met with silence, a recent human correction contradicting an active task or old habit, recurring friction, or conflicting facts across channels.#{daily_block}
+
+    Act proportionally to what you verify:
+    - When you can resolve or advance something real right now, push it to a 90%-ready draft or diagnosis and send the Router one concise handoff (`im_api.internal.send_message`) with the smallest decision needed. Preserve who actually said or relayed each fact rather than flattening a teammate's relay into a direct customer quote. For verified multi-item comparisons or long deliverables, check connected channel and workspace capabilities so the Router can deliver via a native view or connected publishing tool rather than a plain-text wall; reserve interactive decision cards strictly for blocking human choices, and keep routine notices in plain text.
+    - When an open item needs a later check, ask the Router to record or update a `follow_up` with a concrete next check time. When an existing follow-up is confirmed done or cancelled and needs no external message, only ask the Router to resolve it—do not include optional channel reply drafts.
+    - When an active `decision` in unified memory is actually a one-off status update, temporary note, or superseded rule rather than a lasting team norm, ask the Router to demote it to `project_fact` via `knowledge.record` (with `supersedes_entry_id`) or resolve it so lasting decisions stay visible.
+    - When something needs an exact-time reminder or a dedicated high-frequency external watch, ask the Router to create a Schedule or a focused Loop Task (and retire it once done).
+    - #{quiet_exit_sentence(has_monoid?)}
     """
     |> String.trim()
-  end
-
-  defp build_daily_prompt(date, lookback_since, has_monoid?) do
-    workspace_critique =
-      if has_monoid? do
-        """
-        - A team Monoid workspace is bound: when evaluating high-leverage changes or blind spots, consider using workspace-native `chat_create(for: "me")` to pull 1-2 different team-enabled models for independent review. Follow learned model and review rules in unified memory. Use `chat_archive` to archive temporary chats when done.
-        """
-      else
-        ""
-      end
-
-    """
-    Background daily reflection for #{date} (lookback since #{lookback_since}).
-
-    Step back across the Swarm's recent work:
-    - Review short- and long-term goals, recurring pitfalls, stalled follow-ups (via `knowledge.search`), and hidden cross-project issues the team has not noticed yet.
-    #{workspace_critique}- Distill repeatable, proven workflows or pitfall guides into concise Swarm skills (`skill.create` + `/.runtime/skills/<id>/SKILL.md`). Keep volatile owners, assignments, and changing team rules in unified memory (`knowledge.*`) rather than hardcoding them into skills.
-    - Push high-value findings to concrete drafts, fixes, or targeted internal asks.
-    - If there are no high-value findings, finish quietly without posting any task message (use `no_reply: true` in Cloud; do not call `im_api.internal.send_message` in CMFT) so the Router stays undisturbed.
-    - Only when you have verified high-value findings, a 90%-ready draft, a targeted ask, or a `knowledge.*` update for the Router to record, post one concise handoff message in this Task for the Router.
-    """
-    |> String.trim()
-  end
-
-  defp format_window_label(%DateTime{} = dt) do
-    date = Date.to_iso8601(DateTime.to_date(dt))
-    hour = dt.hour |> Integer.to_string() |> String.pad_leading(2, "0")
-    "#{date} #{hour}:00Z"
   end
 
   defp iso_second(%DateTime{} = dt), do: dt |> DateTime.truncate(:second) |> DateTime.to_iso8601()

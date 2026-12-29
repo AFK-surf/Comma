@@ -1,0 +1,164 @@
+import "host_runtime"
+import "json"
+import "agent_supervisor"
+
+// Like Monoid's comma_worker, scope pending requests to one authenticated
+// connection. Generations are local to a connector, so use a unique lease as
+// well when a different connector takes over the same peer.
+struct TaskRoute {
+  lease : Int
+  outbound : Mutex[Array[OutboundFrame]]
+  waker : Mutex[Option[WsWaker]]
+  gen : Int64
+  posting : Mutex[Map[String,Posting]]
+  keys : Mutex[Map[String,String]]
+  pending : Mutex[Map[String, Channel[Result[String, String]]]]
+}
+
+struct TaskOutboundBridge {
+  routes : Mutex[Map[String, TaskRoute]]
+  serial : AtomicInt
+}
+
+fn task_bridge() -> TaskOutboundBridge {
+  TaskOutboundBridge::{ routes: Mutex::new(Map::new()), serial: AtomicInt::new(1) }
+}
+
+fn TaskRoute::fail_pending(self : TaskRoute) -> Unit {
+  self.pending.with_lock(fn(pending) {
+    for id in pending.keys() {
+      match pending.get(id) {
+        Some(ch) => ch.close()
+        None => ()
+      }
+    }
+    pending.clear()
+  })
+}
+
+fn TaskOutboundBridge::activate(self : TaskOutboundBridge, peer : String, outbound : Mutex[Array[OutboundFrame]], waker : Mutex[Option[WsWaker]], gen : Int64) -> Int {
+  let lease = self.serial.fetch_add(1)
+  self.routes.with_lock(fn(routes) {
+    match routes.get(peer) {
+      Some(old) => old.fail_pending()
+      None => ()
+    }
+    routes.set(peer, TaskRoute::{ lease, outbound, waker, gen, posting: Mutex::new(Map::new()), keys: Mutex::new(Map::new()), pending: Mutex::new(Map::new()) })
+  })
+  lease
+}
+
+fn TaskOutboundBridge::disconnect(self : TaskOutboundBridge, peer : String, lease : Int) -> Bool {
+  self.routes.with_lock(fn(routes) {
+    match routes.get(peer) {
+      Some(r) if r.lease == lease => {
+        r.fail_pending()
+        let _ = routes.remove(peer)
+        true
+      }
+      _ => false
+    }
+  })
+}
+
+fn TaskRoute::forget(self : TaskRoute,id : String) -> Unit {
+  self.pending.with_lock(fn(m) { let _ = m.remove(id) })
+  self.keys.with_lock(fn(m) {
+    match m.get(id) {
+      Some(k) => { self.posting.with_lock(fn(p){ let _ = p.remove(k) }); let _ = m.remove(id) }
+      None => ()
+    }
+  })
+}
+
+fn TaskOutboundBridge::complete(self : TaskOutboundBridge, peer : String, lease : Int, msg : host_runtime::ConnectorMessage) -> Unit {
+  let id = msg_get_str(msg, "id")
+  self.routes.with_lock(fn(routes) {
+    match routes.get(peer) {
+      Some(r) if r.lease == lease => {
+        match r.pending.with_lock(fn(m) { m.get(id) }) {
+          Some(ch) => {
+            r.forget(id)
+            if msg_get_str(msg, "type") == "error" {
+              let _ = ch.send(Err(msg_get_str(msg, "error")))
+              return
+            }
+            match msg_get_field(msg,"result") {
+              Some(v) => { let _ = ch.send(Ok(host_runtime::stringify_ecma_json(v))) }
+              None => { let _ = ch.send(Err("missing result")) }
+            }
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  })
+}
+
+// Build the request once. Only the transport id changes on a lost ACK.
+// An explicit refusal (including an invalid success payload) is terminal.
+fn TaskOutboundBridge::post_task(self : TaskOutboundBridge, peer : String, fields : Array[json::JsonField], stop : AtomicInt, task : String, session : String, files : Array[TaskFile]) -> Result[Int64, String] {
+  let key = agent_supervisor::generate_uuid_v4()?
+  fields.push(json::field("key", json::JsonValue::JStr(key)))
+  fields.push(json::field("method", json::JsonValue::JStr("task.post")))
+  let params = json::JsonValue::JObj(fields)
+  let delay : Channel[Unit] = Channel::new(1)
+  for attempt in 0..<2 {
+    let id = "st-task-"+self.serial.fetch_add(1).to_string()
+    let frame = host_runtime::encode_message_json(host_runtime::connector_message([
+      json::field("type", json::JsonValue::JStr("request")),
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("method", json::JsonValue::JStr("task.post")),
+      json::field("params", params),
+    ], None))
+    let ch : Channel[Result[String, String]] = Channel::new(1)
+    let until = clock_monotonic_us()+10000000L
+    while true {
+      if stop.load() != 0 { return Err("turn stopped") }
+      let sent = self.routes.with_lock(fn(routes) {
+        match routes.get(peer) {
+          Some(r) => {
+            if files.length()>0 {
+              r.posting.with_lock(fn(m){ m.set(key,Posting::{task,session,files: files.to_imm()}) })
+              r.keys.with_lock(fn(m){ m.set(id,key) })
+            }
+            r.pending.with_lock(fn(m) { m.set(id, ch) })
+            enqueue_text_frame(r.outbound, r.waker, r.gen, frame, task_lease=r.lease)
+            true
+          }
+          None => false
+        }
+      })
+      if sent { break }
+      if clock_monotonic_us() >= until { return Err("task host is offline") }
+      let _ = delay.recv_timeout(50L)
+    }
+    let deadline = clock_monotonic_us() + (if files.length()>0 { 1800000000L } else { 15000000L })
+    while stop.load() == 0 && clock_monotonic_us()<deadline {
+      match ch.recv_timeout(100L) {
+        Ok(Some(reply)) => {
+          let raw = reply?
+          match json::parse(raw) {
+            Ok(v) => match json_get_field(v,"seq") {
+              Some(json::JsonValue::JInt(n)) if n>=0L => return Ok(n)
+              _ => ()
+            }
+            Err(_) => ()
+          }
+          return Err("station answered without the Message's seq")
+        }
+        Ok(None) => break
+        Err(_) => ()
+      }
+    }
+    self.routes.with_lock(fn(routes) {
+      match routes.get(peer) {
+        Some(r) => { r.forget(id) }
+        None => ()
+      }
+    })
+    if attempt == 0 { let _ = delay.recv_timeout(100L) }
+  }
+  Err("task.post disconnected or timed out")
+}

@@ -31,6 +31,8 @@ Human mode:
   bft compute-node stop --confirm-mutating
   bft compute-node remove --confirm-mutating
   bft orgs list --limit 20 --filter acme
+  bft orgs invite create --name "Acme Corp" [--slug acme] [--ttl-days 30] [--note "FDE pilot"] --confirm-mutating
+  bft orgs onboarding-status [--org acme] [--limit 25]
   bft projects list --org acme --limit 20
   bft agents list --org acme --project bridge --role worker
   bft agents create --org acme --project bridge --name codex-worker --role worker --confirm-mutating
@@ -246,6 +248,8 @@ func baseCommandSchema() map[string]any {
 			{"name": "compute-node remove", "example": "bft compute-node remove --confirm-mutating --json", "mutates": true, "requires_confirm": true},
 			{"name": "context", "example": "bft context --org acme --project support --json", "mutates": false},
 			{"name": "orgs list", "example": "bft orgs list --limit 20 --filter acme --json", "mutates": false, "bounded": true},
+			{"name": "orgs invite create", "example": "bft orgs invite create --name \"Acme Corp\" --slug acme --ttl-days 30 --confirm-mutating --json", "mutates": true, "requires_confirm": true},
+			{"name": "orgs onboarding-status", "example": "bft orgs onboarding-status --org acme --json", "mutates": false, "bounded": true},
 			{"name": "projects list", "example": "bft projects list --org acme --limit 20 --json", "mutates": false, "bounded": true},
 			{"name": "agents list", "example": "bft agents list --org acme --project support --role worker --json", "mutates": false, "bounded": true},
 			{"name": "agents create", "example": "bft agents create --org acme --project support --name codex-worker --role worker --confirm-mutating --json", "mutates": true},
@@ -424,6 +428,7 @@ func agentHelp(topic string) (map[string]any, bool) {
 				"bft auth login --output text",
 				"bft auth status --json",
 				"bft orgs list --limit 20 --json",
+				"bft orgs onboarding-status --org acme --json",
 			},
 			"next_action": "If auth status is missing, run bft auth login and approve the device login in the dashboard.",
 		},
@@ -1577,4 +1582,48 @@ func sortedKeys(m map[string]any) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func orgInviteText(data map[string]any) string {
+	invite, _ := data["invite"].(map[string]any)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Organization: %s (%s)\n", stringField(invite, "org_name"), stringField(invite, "org_slug"))
+	fmt.Fprintf(&b, "Invite code:  %s\n", stringField(data, "code"))
+	fmt.Fprintf(&b, "Signup URL:   %s\n", stringField(data, "signup_url"))
+	if exp := stringField(invite, "expires_at"); exp != "" {
+		fmt.Fprintf(&b, "Expires at:   %s\n", exp)
+	}
+	if note := stringField(invite, "note"); note != "" {
+		fmt.Fprintf(&b, "Note:         %s\n", note)
+	}
+	return b.String()
+}
+
+func orgsOnboardingStatusText(data map[string]any) string {
+	raw, _ := data["orgs"].([]any)
+	if len(raw) == 0 {
+		return "No organizations found.\n"
+	}
+	var b strings.Builder
+	for _, item := range raw {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		org, _ := entry["org"].(map[string]any)
+		blocked := stringField(entry, "blocked_stage")
+		if blocked == "" {
+			blocked = "ready"
+		}
+		fmt.Fprintf(&b, "%s (%s)  waiting_on=%s  blocked=%s\n",
+			stringField(org, "slug"),
+			stringField(org, "name"),
+			stringField(entry, "waiting_on"),
+			blocked,
+		)
+		if next := stringField(entry, "next_action"); next != "" {
+			fmt.Fprintf(&b, "  next: %s\n", next)
+		}
+	}
+	return b.String()
 }

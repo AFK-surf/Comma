@@ -1,7 +1,7 @@
 ---
 name: service-access
 description: "Shared access procedure for third-party consumer services such as ride-hailing, maps, food delivery, shopping, travel, reservations, media, and payments. Covers official MCP, Composio, web.http_request, the cloud browser (browser.*), the Comma in-app browser, and purchase safety."
-prompt_summary: "Route external site/service access across MCP, Composio, web.http_request, cloud browser (browser.*), and Comma in-app browser; confirm before purchases."
+prompt_summary: "Route external site/service access across MCP, Composio, web.http_request, cloud browser (browser.*), Comma in-app browser, and video downloads (H.264/AAC MP4); confirm before purchases."
 ---
 
 # Service Access
@@ -122,19 +122,30 @@ VFS or Drive.
   returns, and call `oauth.request_authorization` with `custom.<key>`. With a
   `device_authorization_url`, `flow: "device"` needs no redirect.
 
-A video the user will watch must play on any device. Download H.264 video with
-AAC audio in MP4: `yt-dlp -S "vcodec:h264,res,acodec:m4a" --merge-output-format mp4`.
-AV1, VP9, HEVC and Opus, which sites serve at their best qualities, can show no
-picture on older iPhones and in Safari. Take the best available quality only
-when the user asks for it: keep the source streams, and say that it may not
-play everywhere.
+A video the user will watch must play on any device. Always download and verify
+H.264 video with AAC audio in an MP4 container in one step (for Instagram Reels,
+YouTube, X, Bilibili, Douyin, TikTok, or any `yt-dlp` site), because AV1, VP9,
+HEVC and Opus fail to open or show no picture on iPhones and Safari (for
+example, VP9 in MP4 cannot be decoded by iOS AVFoundation). Take the raw
+best-available stream only when the user explicitly asks for it, and say it may
+not play everywhere.
 
-For the default download, `-S` only sets an order, and a single-file format
-ignores `--merge-output-format`. Check the result with `ffprobe`:
-- Container is not MP4, but video is H.264 and audio is AAC: remux it with
-  `ffmpeg -i <in> -c copy -movflags +faststart <out>.mp4`.
-- Video is not H.264 or audio is not AAC: convert it with
-  `ffmpeg -i <in> -c:v libx264 -crf 20 -pix_fmt yuv420p -c:a aac -movflags +faststart <out>.mp4`.
+`-S` only sets a preference order (for example, Instagram Reels HD DASH streams
+often have only VP9 video with no 1080p H.264), and a single-file format ignores
+`--merge-output-format`. Run download + `ffprobe` codec verification + remux or
+transcode in one shell command:
+```bash
+f=$(yt-dlp -S "vcodec:h264,res,acodec:m4a" --merge-output-format mp4 \
+  --print after_move:filepath -o "%(title).120B.%(ext)s" "<url>" | tail -n 1)
+vc=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$f")
+ac=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$f")
+out="${f%.*}.mp4"; tmp="${out}.tmp.mp4"
+if [ "$vc" != "h264" ] || { [ -n "$ac" ] && [ "$ac" != "aac" ]; }; then
+  ffmpeg -y -i "$f" -c:v libx264 -crf 20 -pix_fmt yuv420p -c:a aac -movflags +faststart "$tmp" && mv "$tmp" "$out"
+elif [ "${f##*.}" != "mp4" ]; then
+  ffmpeg -y -i "$f" -c copy -movflags +faststart "$tmp" && mv "$tmp" "$out"
+fi
+```
 
 Choose how to deliver a downloaded file based on where the user is messaging
 (`Inbound message source:` or the Task brief):

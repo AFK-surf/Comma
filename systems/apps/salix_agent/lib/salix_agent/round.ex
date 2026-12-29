@@ -512,6 +512,7 @@ defmodule SalixAgent.Round do
       # fields, not `context`: its tool catalog would be copied into the job.
       agent_id = context.agent_id
       gate = persistence_gate(context)
+      intelligent_ui_enabled? = SalixStore.IntelligentUI.enabled?(context)
 
       # Token deltas fan out via the Notifier while the round runs.
       # Best-effort: Notifier.notify rescues, so a bad consumer never breaks a round.
@@ -533,7 +534,10 @@ defmodule SalixAgent.Round do
                  inspector_withholds_draft? do
           if persistence_ready?(gate) do
             stream =
-              Process.get(@send_message_draft_stream_key, SendMessageDraftStream.new())
+              Process.get(
+                @send_message_draft_stream_key,
+                SendMessageDraftStream.new(intelligent_ui_enabled: intelligent_ui_enabled?)
+              )
 
             {stream, action} =
               SendMessageDraftStream.consume(
@@ -550,7 +554,17 @@ defmodule SalixAgent.Round do
                   agent_id,
                   session_id,
                   visible_reply_scope,
-                  cumulative_text
+                  cumulative_text,
+                  nil
+                )
+
+              {:publish, cumulative_text, ui_cir} ->
+                publish_visible_reply_text(
+                  agent_id,
+                  session_id,
+                  visible_reply_scope,
+                  cumulative_text,
+                  ui_cir
                 )
 
               :noop ->
@@ -1773,7 +1787,8 @@ defmodule SalixAgent.Round do
 
   defp text_opt(_value), do: nil
 
-  defp tool_context(host, session, terminal_decision_outcome) do
+  @doc false
+  def tool_context(host, session, terminal_decision_outcome) do
     config = host.guard_tool_config
     source_message_ids = host.source_message_ids
     activation_origins = current_turn_trusted_origins(session, source_message_ids)
@@ -1834,7 +1849,8 @@ defmodule SalixAgent.Round do
       billing_context: session_billing_context(session),
       defer_tool_observations: true,
       visible_reply_phase: visible_phase(host),
-      visible_reply_scope: visible_scope(host)
+      visible_reply_scope: visible_scope(host),
+      intelligent_ui_enabled: SalixStore.IntelligentUI.enabled?(host.context)
     }
   end
 
@@ -2485,16 +2501,23 @@ defmodule SalixAgent.Round do
   defp put_opt(opts, key, value) when is_list(opts), do: Keyword.put(opts, key, value)
   defp put_opt(opts, key, value) when is_map(opts), do: Map.put(opts, key, value)
 
-  defp publish_visible_reply_text(agent_id, session_id, scope, cumulative)
+  defp publish_visible_reply_text(agent_id, session_id, scope, cumulative, ui)
        when is_binary(cumulative) do
     previous = Process.get(@visible_reply_draft_key, "")
 
-    if previous == "" and cumulative != "" do
+    if previous == "" and (cumulative != "" or is_map(ui)) do
       ActivityEvent.typing(agent_id, session_id, scope)
     end
 
-    Process.put(@visible_reply_draft_key, cumulative)
-    VisibleReply.publish_delta(agent_id, session_id, scope, cumulative, nil)
+    next_marker =
+      cond do
+        cumulative != "" -> cumulative
+        is_map(ui) -> :ui_published
+        true -> ""
+      end
+
+    Process.put(@visible_reply_draft_key, next_marker)
+    VisibleReply.publish_delta(agent_id, session_id, scope, cumulative, nil, ui)
   end
 
   defp retain_visible_reply_until_async_terminal(pending, tool_calls, context)
@@ -3040,9 +3063,12 @@ defmodule SalixAgent.Round do
       request_id: trace_ctx.request_id,
       trace_id: trace_ctx.trace_id,
       model: llm_opt(llm_opts, :model),
+      catalog_model: llm_opt(llm_opts, :catalog_model),
+      channel: llm_opt(llm_opts, :channel),
       protocol: llm_opt(llm_opts, :protocol),
       provider: LLMProvider.provider(llm_opts),
       tenant_account_pool: SalixAgent.AccountPool.owns_route?(llm_opts),
+      platform_route: SalixAgent.AccountPool.platform_route?(llm_opts),
       credential_scope: llm_opt(llm_opts, :credential_scope),
       app_revision: SalixAgent.AppRevision.value(),
       started_at_ms: SystemsClock.system_time(:millisecond),

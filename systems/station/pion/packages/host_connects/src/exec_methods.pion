@@ -1,0 +1,660 @@
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "station_fs_ops"
+import "thread"
+import "websocket"
+
+/// Coerce any JSON value to a string matching JavaScript `String(v)`
+/// (used by Node `execEnv`, `processStartEnv`, `args.map(String)`, `root_grants.map(String)`).
+pub fn js_string_coerce(v : json::JsonValue) -> String {
+  match v {
+    json::JsonValue::JNull => "null"
+    json::JsonValue::JStr(s) => s
+    json::JsonValue::JBool(b) => if b { "true" } else { "false" }
+    json::JsonValue::JInt(n) => n.to_string()
+    json::JsonValue::JFloat(_) => host_runtime::stringify_ecma_json(v)
+    json::JsonValue::JArr(_) => host_runtime::stringify_ecma_json(v)
+    json::JsonValue::JObj(_) => host_runtime::stringify_ecma_json(v)
+  }
+}
+
+pub fn ascii_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 97 && c <= 122 {
+      sb.write_byte((c - 32).to_byte())
+    } else {
+      sb.write_byte((c & 0xFF).to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+pub fn extract_js_string_array_param(params : json::JsonValue, key : String) -> Array[String] {
+  let out : Array[String] = []
+  match json_get_field(params, key) {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        out.push(js_string_coerce(item))
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn env_is_valid_key(k : String) -> Bool {
+  k != "" && !k.contains("=") && !k.contains("\u{0}")
+}
+
+fn env_get_ci(env : Map[String, String], target_upper : String) -> Option[String] {
+  for k in env.keys() {
+    if ascii_upper(k) == target_upper {
+      return env.get(k)
+    }
+  }
+  None
+}
+
+fn env_set_with_platform_case(
+  env : Map[String, String],
+  upper_to_key : Map[String, String],
+  key : String,
+  value : String,
+  is_win : Bool,
+) -> Unit {
+  if !env_is_valid_key(key) || value.contains("\u{0}") {
+    return
+  }
+  if is_win {
+    let uk = ascii_upper(key)
+    match upper_to_key.get(uk) {
+      Some(prev) if prev != key => {
+        let _ = env.remove(prev)
+      }
+      _ => ()
+    }
+    upper_to_key.set(uk, key)
+  }
+  env.set(key, value)
+}
+
+/// Build an `exec` environment: the whole host environment, then caller's `params.env`.
+/// Mirrors `systems/station/src/connector/processes.ts:execEnv`.
+pub fn build_exec_env(w : World, extra : Option[json::JsonValue]) -> Map[String, String] {
+  let is_win = fs::is_windows()
+  let env : Map[String, String] = Map::new()
+  let upper_to_key : Map[String, String] = Map::new()
+  for pair in os::environ(w) {
+    env_set_with_platform_case(env, upper_to_key, pair.0, pair.1, is_win)
+  }
+  match extra {
+    Some(json::JsonValue::JObj(entries)) => {
+      for entry in entries {
+        env_set_with_platform_case(env, upper_to_key, entry.key, js_string_coerce(entry.value), is_win)
+      }
+    }
+    _ => ()
+  }
+  env
+}
+
+/// Encode UTF-8 string to UTF-16LE bytes for Windows PowerShell `-EncodedCommand`.
+pub fn utf8_to_utf16le(s : String) -> Bytes {
+  let b = s.to_bytes()
+  let n = b.length()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    let c0 = b[i].to_int() & 0xFF
+    let (cp, step) = if c0 < 0x80 {
+      (c0, 1)
+    } else if c0 >= 0xC2 && c0 <= 0xDF && i + 1 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      if (c1 & 0xC0) == 0x80 {
+        (((c0 & 0x1F) << 6) | (c1 & 0x3F), 2)
+      } else {
+        (0xFFFD, 1)
+      }
+    } else if c0 >= 0xE0 && c0 <= 0xEF && i + 2 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      let valid_cont = (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80
+      let valid_range = !(c0 == 0xE0 && c1 < 0xA0) && !(c0 == 0xED && c1 >= 0xA0)
+      if valid_cont && valid_range {
+        (((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F), 3)
+      } else {
+        (0xFFFD, 1)
+      }
+    } else if c0 >= 0xF0 && c0 <= 0xF4 && i + 3 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      let c3 = b[i + 3].to_int() & 0xFF
+      let valid_cont = (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80
+      let valid_range = !(c0 == 0xF0 && c1 < 0x90) && !(c0 == 0xF4 && c1 >= 0x90)
+      if valid_cont && valid_range {
+        (((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F), 4)
+      } else {
+        (0xFFFD, 1)
+      }
+    } else {
+      (0xFFFD, 1)
+    }
+    if cp <= 0xFFFF {
+      sb.write_byte((cp & 0xFF).to_byte())
+      sb.write_byte(((cp >> 8) & 0xFF).to_byte())
+    } else {
+      let u = cp - 0x10000
+      let hi = 0xD800 + (u >> 10)
+      let lo = 0xDC00 + (u & 0x3FF)
+      sb.write_byte((hi & 0xFF).to_byte())
+      sb.write_byte(((hi >> 8) & 0xFF).to_byte())
+      sb.write_byte((lo & 0xFF).to_byte())
+      sb.write_byte(((lo >> 8) & 0xFF).to_byte())
+    }
+    i = i + step
+  }
+  sb.to_string().to_bytes()
+}
+
+fn is_file_existing(w : World, path : String) -> Bool {
+  match fs::stat(w, path) {
+    Ok(info) => info.kind != fs::FileKind::Dir
+    Err(_) => false
+  }
+}
+
+fn is_posix_executable(w : World, path : String) -> Bool {
+  match fs::stat(w, path) {
+    Ok(info) => info.kind != fs::FileKind::Dir && (info.mode & 73) != 0
+    Err(_) => false
+  }
+}
+
+fn split_env_path_list(raw : String, delim : Int) -> Array[String] {
+  let out : Array[String] = []
+  let n = raw.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    if i == n || raw.code_unit_at(i) == delim {
+      out.push(raw.slice(start, i))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn ends_with_system32_ci(dir : String) -> Bool {
+  let low = ascii_lower(dir)
+  low.ends_with("\\system32") || low.ends_with("\\system32\\") || low.ends_with("/system32") || low.ends_with("/system32/")
+}
+
+fn find_git_shell_in_env(w : World, env : Map[String, String]) -> Option[String] {
+  let cands : Array[String] = []
+  match env_get_ci(env, "CLAUDE_CODE_GIT_BASH_PATH") {
+    Some(p) if p != "" => cands.push(p)
+    _ => ()
+  }
+  match env_get_ci(env, "PATH") {
+    Some(path_val) => {
+      for dir in split_env_path_list(path_val, 59) {
+        if dir == "" || ends_with_system32_ci(dir) {
+          continue
+        }
+        let git_exe = join_for_platform(dir, "git.exe", true)
+        if is_file_existing(w, git_exe) {
+          let parent = dirname_for_platform(dir, true)
+          cands.push(join_for_platform(join_for_platform(parent, "bin", true), "sh.exe", true))
+        }
+        cands.push(join_for_platform(dir, "sh.exe", true))
+      }
+    }
+    None => ()
+  }
+  match env_get_ci(env, "PROGRAMFILES") {
+    Some(r) if r != "" => cands.push(join_for_platform(join_for_platform(join_for_platform(r, "Git", true), "bin", true), "sh.exe", true))
+    _ => ()
+  }
+  match env_get_ci(env, "PROGRAMFILES(X86)") {
+    Some(r) if r != "" => cands.push(join_for_platform(join_for_platform(join_for_platform(r, "Git", true), "bin", true), "sh.exe", true))
+    _ => ()
+  }
+  match env_get_ci(env, "LOCALAPPDATA") {
+    Some(r) if r != "" => {
+      let prog = join_for_platform(r, "Programs", true)
+      cands.push(join_for_platform(join_for_platform(join_for_platform(prog, "Git", true), "bin", true), "sh.exe", true))
+    }
+    _ => ()
+  }
+  for cand in cands {
+    if is_file_existing(w, cand) {
+      return Some(cand)
+    }
+  }
+  None
+}
+
+fn find_win_command(w : World, name : String, env : Map[String, String]) -> Option[String] {
+  let path_val = match env_get_ci(env, "PATH") {
+    Some(p) => p
+    None => return None
+  }
+  let pathext_val = match env_get_ci(env, "PATHEXT") {
+    Some(pe) if pe != "" => pe
+    _ => ".COM;.EXE;.BAT;.CMD"
+  }
+  let exts : Array[String] = []
+  for e in split_env_path_list(pathext_val, 59) {
+    if e != "" {
+      exts.push(ascii_lower(e))
+    }
+  }
+  for dir in split_env_path_list(path_val, 59) {
+    let base_dir = if dir == "" { "." } else { dir }
+    for ext in exts {
+      let cand = join_for_platform(base_dir, name + ext, true)
+      if is_file_existing(w, cand) {
+        return Some(cand)
+      }
+    }
+  }
+  None
+}
+
+fn find_posix_command(w : World, name : String, env : Map[String, String]) -> Option[String] {
+  let path_val = match env.get("PATH") {
+    Some(p) => p
+    None => return None
+  }
+  for dir in split_env_path_list(path_val, 58) {
+    let base_dir = if dir == "" { "." } else { dir }
+    let cand = join_for_platform(base_dir, name, false)
+    if is_posix_executable(w, cand) {
+      return Some(cand)
+    }
+  }
+  None
+}
+
+/// Resolve shell command argv matching Node `platform.posixShell` / `platform.powerShell`.
+pub fn resolve_exec_shell_argv(
+  w : World,
+  shell : String,
+  command : String,
+  merged_env : Map[String, String],
+) -> Result[Array[String], String] {
+  if shell != "sh" && shell != "powershell" {
+    return Err("'shell' is sh or powershell")
+  }
+  let is_win = fs::is_windows()
+  if shell == "sh" {
+    if !is_win {
+      return Ok(["/bin/sh", "-c", command])
+    }
+    match find_git_shell_in_env(w, merged_env) {
+      Some(sh) => return Ok([sh, "-c", command])
+      None => ()
+    }
+    let host_env = build_exec_env(w, None)
+    match find_git_shell_in_env(w, host_env) {
+      Some(sh) => return Ok([sh, "-c", command])
+      None => {
+        return Err(
+          "jobs and commands on Windows run under Git Bash: install Git for Windows (git-scm.com), or set CLAUDE_CODE_GIT_BASH_PATH",
+        )
+      }
+    }
+  }
+  // shell == "powershell"
+  if !is_win {
+    match find_posix_command(w, "pwsh", merged_env) {
+      Some(pwsh) => return Ok([pwsh, "-NoProfile", "-NonInteractive", "-Command", command])
+      None => return Err("PowerShell is not on this device")
+    }
+  }
+  let program = match find_win_command(w, "pwsh", merged_env) {
+    Some(p) => p
+    None => {
+      let sysroot = match env_get_ci(merged_env, "SYSTEMROOT") {
+        Some(sr) if sr != "" => sr
+        _ => "C:\\Windows"
+      }
+      join_for_platform(
+        join_for_platform(join_for_platform(join_for_platform(sysroot, "System32", true), "WindowsPowerShell", true), "v1.0", true),
+        "powershell.exe",
+        true,
+      )
+    }
+  }
+  let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8\n" + command
+  let encoded = websocket::base64_encode(utf8_to_utf16le(script))
+  Ok([program, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded])
+}
+
+/// Map `std/proc` spawn `IoError` to Node-aligned error text preserving standard POSIX codes.
+pub fn spawn_io_error_message(e : ioerr::IoError, program : String) -> String {
+  if e.kind == ioerr::ErrorKind::NotFound {
+    "spawn " + program + " ENOENT: " + e.message
+  } else if e.kind == ioerr::ErrorKind::PermissionDenied {
+    "spawn " + program + " EACCES: " + e.message
+  } else if e.kind == ioerr::ErrorKind::NotADirectory {
+    "spawn " + program + " ENOTDIR: " + e.message
+  } else if e.kind == ioerr::ErrorKind::IsADirectory {
+    "spawn " + program + " EISDIR: " + e.message
+  } else if e.kind == ioerr::ErrorKind::InvalidInput {
+    "spawn " + program + " EINVAL: " + e.message
+  } else {
+    "spawn " + program + ": " + e.message
+  }
+}
+
+fn format_timeout_seconds_label(timeout_d : Double) -> String {
+  if timeout_d >= 9007199254740991.0 {
+    host_runtime::stringify_ecma_json(json::JsonValue::JFloat(timeout_d))
+  } else {
+    timeout_d.to_int64().to_string()
+  }
+}
+
+fn clamp_timeout_ms(timeout_d : Double) -> Int64 {
+  // Cap at 365 days in ms to avoid Int64 overflow on deadline arithmetic.
+  if timeout_d >= 31536000.0 {
+    31536000000L
+  } else if timeout_d <= 0.0 {
+    120000L
+  } else {
+    timeout_d.to_int64() * 1000L
+  }
+}
+
+struct CapturedStream {
+  text : String
+  byte_len : Int
+}
+
+fn drain_exec_stream(
+  w : World,
+  child : proc::Child,
+  is_stderr : Bool,
+  cancel : AtomicInt,
+  limit : Int,
+) -> CapturedStream {
+  let sb = StringBuilder::new()
+  let mut kept = 0
+  while cancel.load() == 0 {
+    let step = if is_stderr {
+      proc::child_read_stderr_timeout(w, child, 65536, 50)
+    } else {
+      proc::child_read_stdout_timeout(w, child, 65536, 50)
+    }
+    match step {
+      Ok(proc::ReadChunk::Data(chunk)) => {
+        let rem = limit - kept
+        if rem > 0 {
+          if chunk.length() <= rem {
+            sb.write_bytes(chunk)
+            kept = kept + chunk.length()
+          } else {
+            sb.write_bytes(chunk.slice(0, rem))
+            kept = limit
+          }
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => break
+      Err(_) => break
+    }
+  }
+  let raw = sb.to_string().to_bytes()
+  CapturedStream::{ text: station_fs_ops::lossy(raw), byte_len: raw.length() }
+}
+
+/// Resolve `%SYSTEMROOT%\System32\taskkill.exe` for Windows process-tree force termination.
+pub fn windows_taskkill_path_from_sysroot(sysroot : String) -> String {
+  let root = if sysroot != "" { sysroot } else { "C:\\Windows" }
+  join_for_platform(join_for_platform(root, "System32", true), "taskkill.exe", true)
+}
+
+fn windows_taskkill_path(w : World) -> String {
+  let mut sysroot = ""
+  for pair in os::environ(w) {
+    if ascii_upper(pair.0) == "SYSTEMROOT" && pair.1 != "" {
+      sysroot = pair.1
+      break
+    }
+  }
+  windows_taskkill_path_from_sysroot(sysroot)
+}
+
+/// Force-terminate a child and its entire process tree across POSIX and Windows.
+/// On Windows, Git Bash (`Git\bin\sh.exe` -> `usr\bin\sh.exe` -> grandchild) can outlive
+/// `proc::child_kill_tree` if nested Job Object binding fell back or broke away; run
+/// `taskkill.exe /F /T /PID <pid>` first while the parent PID tree is still intact, then
+/// call `proc::child_kill_tree` as fallback for any Job Object descendants.
+/// Only invoked on force-kill paths (never on normal exit).
+pub fn kill_child_tree_force(w : World, child : proc::Child) -> Unit {
+  if fs::is_windows() && child.pid > 0 {
+    let tk = windows_taskkill_path(w)
+    let tk_opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      clear_env: false,
+      new_process_group: true,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Null,
+      stderr: proc::Stdio::Null,
+    }
+    match proc::start(w, [tk, "/F", "/T", "/PID", child.pid.to_string()], tk_opts) {
+      Ok(tk_child) => {
+        match proc::child_wait_timeout(w, tk_child, 3000) {
+          Ok(Some(_)) => ()
+          _ => {
+            let _ = proc::child_kill_tree(w, tk_child)
+            let _ = proc::child_wait_timeout(w, tk_child, 1000)
+          }
+        }
+        proc::child_close(w, tk_child)
+      }
+      Err(_) => ()
+    }
+  }
+  let _ = proc::child_kill_tree(w, child)
+}
+
+/// Execute `exec` RPC mirroring `systems/station/src/connector/connector.ts:357-402`.
+pub fn execute_exec_with_stop(
+  w : World,
+  root : String,
+  params : json::JsonValue,
+  stop : AtomicInt,
+) -> Result[json::JsonValue, String] {
+  let command = extract_string_param(params, "command")
+  if command == "" {
+    return Err("'command' is required")
+  }
+  if command.contains("\u{0}") {
+    return Err("The argument 'command' must not contain null bytes")
+  }
+  let raw_cwd = extract_default_string_param(params, "working_dir", ".")
+  let cwd = resolve_path_in_root(w, root, raw_cwd)?
+  let mut timeout_d = extract_js_int_param(params, "timeout", 120.0)
+  if timeout_d <= 0.0 {
+    timeout_d = 120.0
+  }
+  let timeout_label = format_timeout_seconds_label(timeout_d)
+  let timeout_ms = clamp_timeout_ms(timeout_d)
+  let shell = extract_default_string_param(params, "shell", "sh")
+  if shell != "sh" && shell != "powershell" {
+    return Err("'shell' is sh or powershell")
+  }
+  let merged_env = build_exec_env(w, json_get_field(params, "env"))
+  let argv = resolve_exec_shell_argv(w, shell, command, merged_env)?
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    cwd: cwd,
+    env_set: merged_env,
+    clear_env: true,
+    new_process_group: true,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => return Err(spawn_io_error_message(e, argv[0]))
+  }
+
+  let cancel = AtomicInt::new(0)
+  let out_ch : Channel[CapturedStream] = Channel::new(1)
+  let err_ch : Channel[CapturedStream] = Channel::new(1)
+
+  let w_out = w
+  let c_out = child
+  let cancel_out = cancel
+  let ch_out = out_ch
+  let out_job = fn() {
+    let data = drain_exec_stream(w_out, c_out, false, cancel_out, MAX_OUTPUT_BYTES)
+    let _ = ch_out.send(data)
+  }
+  let out_th = match thread::start(move out_job) {
+    Ok(th) => th
+    Err(e) => {
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      proc::child_close(w, child)
+      return Err("exec: spawn stdout reader failed: " + e.to_string())
+    }
+  }
+
+  let w_err = w
+  let c_err = child
+  let cancel_err = cancel
+  let ch_err = err_ch
+  let err_job = fn() {
+    let data = drain_exec_stream(w_err, c_err, true, cancel_err, MAX_OUTPUT_BYTES)
+    let _ = ch_err.send(data)
+  }
+  let err_th = match thread::start(move err_job) {
+    Ok(th) => th
+    Err(e) => {
+      cancel.store(1)
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      out_th.join()
+      proc::child_close(w, child)
+      return Err("exec: spawn stderr reader failed: " + e.to_string())
+    }
+  }
+
+  let deadline_ms = proc::monotonic_ms(w) + timeout_ms
+  let mut exit_status : Option[proc::ExitStatus] = None
+  let mut stdout_cap : Option[CapturedStream] = None
+  let mut stderr_cap : Option[CapturedStream] = None
+  let mut timed_out = false
+
+  while exit_status.is_none() || stdout_cap.is_none() || stderr_cap.is_none() {
+    if stdout_cap.is_none() {
+      match out_ch.recv_timeout(0L) {
+        Ok(Some(b)) => stdout_cap = Some(b)
+        Ok(None) => stdout_cap = Some(CapturedStream::{ text: "", byte_len: 0 })
+        Err(_) => ()
+      }
+    }
+    if stderr_cap.is_none() {
+      match err_ch.recv_timeout(0L) {
+        Ok(Some(b)) => stderr_cap = Some(b)
+        Ok(None) => stderr_cap = Some(CapturedStream::{ text: "", byte_len: 0 })
+        Err(_) => ()
+      }
+    }
+    if exit_status.is_some() && stdout_cap.is_some() && stderr_cap.is_some() {
+      break
+    }
+    let now = proc::monotonic_ms(w)
+    if stop.load() != 0 || now >= deadline_ms {
+      timed_out = true
+      break
+    }
+    let left = deadline_ms - now
+    let slice_ms = if left > 25L { 25 } else { left.to_int() }
+    if exit_status.is_none() {
+      match proc::child_wait_timeout(w, child, slice_ms) {
+        Ok(Some(st)) => exit_status = Some(st)
+        Ok(None) => ()
+        Err(_) => {
+          exit_status = Some(proc::ExitStatus::Exited(-1))
+        }
+      }
+    } else if stdout_cap.is_none() {
+      match out_ch.recv_timeout(slice_ms.to_int64()) {
+        Ok(Some(b)) => stdout_cap = Some(b)
+        Ok(None) => stdout_cap = Some(CapturedStream::{ text: "", byte_len: 0 })
+        Err(_) => ()
+      }
+    } else if stderr_cap.is_none() {
+      match err_ch.recv_timeout(slice_ms.to_int64()) {
+        Ok(Some(b)) => stderr_cap = Some(b)
+        Ok(None) => stderr_cap = Some(CapturedStream::{ text: "", byte_len: 0 })
+        Err(_) => ()
+      }
+    }
+  }
+
+  if timed_out {
+    cancel.store(1)
+    kill_child_tree_force(w, child)
+    let _ = proc::child_wait_timeout(w, child, 2000)
+    out_th.join()
+    err_th.join()
+    proc::child_close(w, child)
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("exit_code", json::JsonValue::JInt(-1L)),
+        json::field("stdout", json::JsonValue::JStr("")),
+        json::field("stderr", json::JsonValue::JStr("timed out after " + timeout_label + "s")),
+        json::field("truncated", json::JsonValue::JBool(false)),
+        json::field("status", json::JsonValue::JStr("timeout")),
+      ]),
+    )
+  }
+
+  out_th.join()
+  err_th.join()
+  proc::child_close(w, child)
+
+  let out_c = match stdout_cap {
+    Some(b) => b
+    None => CapturedStream::{ text: "", byte_len: 0 }
+  }
+  let err_c = match stderr_cap {
+    Some(b) => b
+    None => CapturedStream::{ text: "", byte_len: 0 }
+  }
+  let exit_code = match exit_status {
+    Some(proc::ExitStatus::Exited(c)) => c
+    Some(proc::ExitStatus::Signaled(_)) => -1
+    None => -1
+  }
+  let truncated = out_c.byte_len >= MAX_OUTPUT_BYTES || err_c.byte_len >= MAX_OUTPUT_BYTES
+  Ok(
+    json::JsonValue::JObj([
+      json::field("exit_code", json::JsonValue::JInt(exit_code.to_int64())),
+      json::field("stdout", json::JsonValue::JStr(out_c.text)),
+      json::field("stderr", json::JsonValue::JStr(err_c.text)),
+      json::field("truncated", json::JsonValue::JBool(truncated)),
+      json::field("status", json::JsonValue::JStr("completed")),
+    ]),
+  )
+}
+
+pub fn execute_exec(w : World, root : String, params : json::JsonValue) -> Result[json::JsonValue, String] {
+  execute_exec_with_stop(w, root, params, AtomicInt::new(0))
+}

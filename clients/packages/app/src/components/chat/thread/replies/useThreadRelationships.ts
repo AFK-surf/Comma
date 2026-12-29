@@ -95,6 +95,7 @@ export function useThreadRelationships({
   // their geometry observers do not restart for every chunk.
   const draftId = assistantDraft?.draftId;
   const draftParentId = assistantDraft?.sourceMessageIds.at(-1);
+  const draftThreadRootId = assistantDraft?.threadRootMessageId;
   const draftHasText = Boolean(assistantDraft?.text);
   const draftBindingKey = assistantDraft
     ? visibleReplyIdentityKey(
@@ -103,12 +104,56 @@ export function useThreadRelationships({
       )
     : undefined;
   const draftRelationship = useMemo<ChatMessage | undefined>(() => {
-    if (!draftId || !draftParentId || !draftHasText || !draftBindingKey)
-      return undefined;
-    const parent = messages.find((item) => item.messageId === draftParentId);
+    if (!draftId || !draftHasText || !draftBindingKey) return undefined;
+    const parent = draftParentId
+      ? messages.find((item) => item.messageId === draftParentId)
+      : undefined;
+    let lastMatchingAssistant: ChatMessage | undefined;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const candidate = messages[index]!;
+      if (candidate.role !== "assistant" || candidate.memberChange) continue;
+      if (
+        defaultAssistantActorRole === undefined ||
+        candidate.actorRole === undefined ||
+        candidate.actorRole === defaultAssistantActorRole
+      ) {
+        lastMatchingAssistant = candidate;
+        break;
+      }
+    }
+    let lastVisibleMessage: ChatMessage | undefined;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const candidate = messages[index]!;
+      if (candidate.memberChange) continue;
+      lastVisibleMessage = candidate;
+      break;
+    }
+    const hasExplicitThread =
+      draftThreadRootId !== undefined ||
+      (parent?.threadRootMessageId !== undefined &&
+        parent.threadRootMessageId !== parent.messageId) ||
+      collaborative;
+    const continuesUnthreadedAssistantRun =
+      !hasExplicitThread &&
+      lastVisibleMessage !== undefined &&
+      lastVisibleMessage.role === "assistant" &&
+      !lastVisibleMessage.replyToMessageId &&
+      !lastVisibleMessage.threadRootMessageId &&
+      !lastVisibleMessage.proactiveReceiptEligible &&
+      !lastVisibleMessage.parts?.some((part) => part.kind === "verification-code") &&
+      (defaultAssistantActorRole === undefined ||
+        lastVisibleMessage.actorRole === undefined ||
+        lastVisibleMessage.actorRole === defaultAssistantActorRole);
+    const shouldLinkReply = Boolean(draftParentId) && !continuesUnthreadedAssistantRun;
+    const resolvedThreadRootId = shouldLinkReply
+      ? (draftThreadRootId ?? parent?.threadRootMessageId ?? draftParentId)
+      : draftThreadRootId;
     return {
       messageId: draftId,
       role: "assistant",
+      actorRole: defaultAssistantActorRole ?? lastMatchingAssistant?.actorRole,
+      actorId: lastMatchingAssistant?.actorId,
+      participantId: lastMatchingAssistant?.participantId,
       text: "",
       parts: [],
       attachments: [],
@@ -117,10 +162,19 @@ export function useThreadRelationships({
       delivery: "sent",
       source: "server",
       status: "streaming",
-      replyToMessageId: draftParentId,
-      threadRootMessageId: parent?.threadRootMessageId ?? draftParentId,
+      ...(shouldLinkReply && draftParentId ? { replyToMessageId: draftParentId } : {}),
+      ...(resolvedThreadRootId ? { threadRootMessageId: resolvedThreadRootId } : {}),
     };
-  }, [draftId, draftParentId, draftHasText, draftBindingKey, messages]);
+  }, [
+    collaborative,
+    defaultAssistantActorRole,
+    draftBindingKey,
+    draftHasText,
+    draftId,
+    draftParentId,
+    draftThreadRootId,
+    messages,
+  ]);
   const relationships = useMemo(() => {
     const visibleMessages = visibleCanonicalTurns.flatMap((turn) =>
       turn.entries.flatMap((entry) => (entry.message ? [entry.message] : []))
@@ -228,6 +282,7 @@ export function useThreadRelationships({
               groupLast: relationships.tailMessageIds.has(relationshipId),
             }
           : { groupFirst: position?.first, groupLast: position?.last }),
+        messageGap: relationships.gaps.get(relationshipId),
         replyPreview,
         replyPreviewTarget,
         replyPreviewTargetId,

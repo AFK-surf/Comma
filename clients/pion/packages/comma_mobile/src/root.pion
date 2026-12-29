@@ -113,6 +113,31 @@ fn signed_in(v : view::View, m : comma_app_state::AppModel, nav : MobileNav, pla
   // leaves the dimmed page peeking above its 38pt top corners, so `tabs` stays visible while non-interactive)
   let app_up = signals::signal(false)
   let covered = fn() { nav.router_open.get() || (app_up.get() && app_sheet_open(m)) }
+  // (a category shown while on the Settings tab is the model's Settings category, so the bridge reads its area from the
+  // core; leaving Settings — even back to the original bottom tab whose route matches `m.route` — closes `m.settings`
+  // while keeping `nav.settings_path`, and returning to Settings restores it cleanly)
+  v.reacts(fn() {
+    if nav.tab.get() != Tab::Settings || nav.router_open.get() || nav.task.get() != None {
+      None
+    } else {
+      let p = nav.settings_path.get()
+      if p.length() == 0 {
+        None
+      } else {
+        match p[p.length() - 1] {
+          SettingsPage::Category(t) => Some(t)
+          _ => None
+        }
+      }
+    }
+  }, fn(want : Option[comma_app_state::SettingsTab]) {
+    if signals::untracked(fn() { m.settings.get() }) != want {
+      match want {
+        Some(t) => m.act(comma_app_state::AppAction::OpenSettings(t))
+        None => m.act(comma_app_state::AppAction::CloseSettings)
+      }
+    }
+  })
   // (an archive the server refused: said, as the row comes back)
   v.reacts(fn() { match m.settings_feed.get().failed { Some((k, _)) => if k.starts_with("archive:") { k } else { "" }; None => "" } }, fn(k : String) {
     if k != "" {

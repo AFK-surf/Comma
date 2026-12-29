@@ -238,30 +238,26 @@ defmodule SalixAgent.Decide do
   end
 
   @doc """
-  Lightweight Stage-1 ambient Slack Triage classification. Recorded with
-  `settlement: "record"` so the gate stays attributed in metering without
-  charging host credits, and bounded by `deadline` (monotonic ms).
+  Lightweight Stage-1 ambient Slack Triage classification. Charged to the
+  Group's billing account, and bounded by `deadline` (monotonic ms).
   """
   def triage_intake_gate_call(args, ctx, deadline) when is_integer(deadline) do
     run(args, ctx, deadline,
       entrypoint: "slack_triage_gate",
       actor_type: "system",
-      settlement: "record",
       deadline: deadline
     )
   end
 
   @doc """
   Lightweight Stage-1 ambient group chat triage classification across all IM
-  platforms. Recorded with `settlement: "record"` so the gate stays attributed
-  in metering without charging host credits, and bounded by `deadline`
+  platforms. Charged to the Group's billing account, and bounded by `deadline`
   (monotonic ms).
   """
   def group_triage_intake_gate_call(args, ctx, deadline) when is_integer(deadline) do
     run(args, ctx, deadline,
       entrypoint: "group_triage_gate",
       actor_type: "system",
-      settlement: "record",
       deadline: deadline
     )
   end

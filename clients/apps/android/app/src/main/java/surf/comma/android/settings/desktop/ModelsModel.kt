@@ -34,6 +34,30 @@ internal data class ModelSelection(
     /** Another model; its effort and account start over. */
     fun withModel(id: String?) = copy(kind = if (id == null) "builtin" else "catalog", model = id, effort = null, profile = null)
 
+    /**
+     * Another model: effort starts over, a profile that also serves [id] stays, and when Automatic would be served
+     * only by API keys [allowPaid] turns on automatically (returned as the second element) and turns back off when
+     * switching to a model with a subscription account or back to the default.
+     */
+    fun pickModel(
+        id: String?,
+        accountsFor: (String) -> List<JSONObject>,
+        paidOnly: (String) -> Boolean,
+        wasAutoPaid: Boolean,
+    ): Pair<ModelSelection, Boolean> {
+        val nextProfile = if (id != null && profile != null && accountsFor(id).any { it.string("id") == profile }) profile else null
+        val allowed = allowPaid && !wasAutoPaid
+        val auto = !allowed && id != null && nextProfile == null && paidOnly(id)
+        val next = copy(
+            kind = if (id == null) "builtin" else "catalog",
+            model = id,
+            effort = null,
+            profile = nextProfile,
+            allowPaid = allowed || auto,
+        )
+        return next to auto
+    }
+
     companion object {
         fun parse(json: JSONObject?) = ModelSelection(json?.string("kind") ?: "builtin", json?.string("model"),
             json?.string("reasoning_effort"), json?.string("profile_id"), json?.optBoolean("allow_paid") == true)
@@ -94,6 +118,16 @@ internal class ModelsModel(val scope: WorkspaceScope) {
 
     fun profileName(profile: JSONObject): String =
         profile.string("name") ?: profile.string("email") ?: profile.string("source") ?: profile.string("id").orEmpty()
+
+    fun accountsFor(modelId: String?): List<JSONObject> {
+        val option = modelId?.let { id -> models.firstOrNull { it.id == id } } ?: return emptyList()
+        return profiles.filter { option.serving.contains(it.string("id")) }
+    }
+
+    fun isPaidOnly(modelId: String?): Boolean {
+        val serving = accountsFor(modelId).filter { !it.optBoolean("disabled") }
+        return serving.isNotEmpty() && serving.none { it.optBoolean("subscription") }
+    }
 
     suspend fun saveSelection(selection: ModelSelection, task: Boolean): Boolean {
         val params = json("selection" to selection.params)

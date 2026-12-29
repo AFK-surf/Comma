@@ -115,7 +115,7 @@ pub fn duv_figure_words(node : json::Json, st : Array[(String, DuvVal)]) -> (Str
     None => ""
   }
   let sign = duv_currency_sign(unit)
-  let value = match node.get("value") {
+  let value = match cir_slot_number(node.get("value"), st) {
     Some(json::Json::Str(s)) => duv_interpolate(s, st)
     v => {
       let d = duv_json_to_num(v)

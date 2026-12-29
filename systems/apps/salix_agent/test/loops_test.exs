@@ -2391,6 +2391,502 @@ defmodule SalixAgent.LoopsTest do
     end
   end
 
+  test "update_trigger updates active and paused timed Loops safely, fences old incarnation, and refuses invalid states",
+       %{ctx: ctx, sha: sha} do
+    now = SystemsClock.system_time(:millisecond)
+
+    {active_sha, active_path} =
+      if SalixAgent.SpinfoamFixture.available?() do
+        elf = SalixAgent.SpinfoamFixture.compile!(SalixAgent.Loops.Reflection.program())
+        path = "/loops/update-trigger-test.elf"
+        :ok = put_file!(ctx.agent_id, path, elf)
+        {:crypto.hash(:sha256, elf) |> Base.encode16(case: :lower), path}
+      else
+        {sha, "/loops/main.elf"}
+      end
+
+    {:ok, active} =
+      Loops.create(ctx, %{
+        "path" => active_path,
+        "name" => "timed loop",
+        "every_minutes" => 120
+      })
+
+    assert active["artifact_sha256"] == active_sha
+    id = active["loop_id"]
+    {:ok, before_row} = Store.get(id)
+    old_inc = before_row["incarnation"] || 0
+
+    # Active Loop: 120 -> 30 minutes bumps incarnation and sets strictly future next_run_at.
+    assert {:ok, updated} = Loops.update_trigger(ctx.agent_id, id, %{"every_minutes" => 30})
+    assert updated["trigger"] == %{"every_minutes" => 30}
+    {:ok, after_row} = Store.get(id)
+    assert after_row["incarnation"] > old_inc
+    assert is_integer(after_row["next_run_at"]) and after_row["next_run_at"] > now
+
+    # Old incarnation is fenced on both next_run and record_run.
+    assert {:error, :stale_incarnation} = Loops.next_run(id, old_inc, nil)
+    assert {:error, :stale_incarnation} = Loops.record_run(id, old_inc, "due:#{old_inc}")
+
+    # Stop any background owner-wake adoption before exercising durable next_run directly.
+    SalixAgent.TestSupport.stop_all_agents()
+    :sys.get_state(Reconciler)
+
+    # New incarnation receives the exact recomputed future next_run_at without catch-up.
+    {:ok, %{"incarnation" => fresh_inc, "next_run_at" => expected_next}} =
+      Loops.begin_incarnation(id, "test@node", "s1")
+
+    assert {:ok, ^expected_next} = Loops.next_run(id, fresh_inc, nil)
+
+    # Active Loop -> daily cron with timezone also bumps incarnation and computes future window.
+    assert {:ok, cron_updated} =
+             Loops.update_trigger(ctx.agent_id, id, %{
+               "cron" => "0 9 * * *",
+               "timezone" => "Asia/Shanghai"
+             })
+
+    assert cron_updated["trigger"] == %{"cron" => "0 9 * * *", "timezone" => "Asia/Shanghai"}
+    {:ok, cron_row} = Store.get(id)
+    assert cron_row["incarnation"] > fresh_inc
+    assert cron_row["next_run_at"] > now
+
+    # Out-of-range every_minutes and missing/invalid triggers are refused.
+    assert {:error, {:invalid, "every_minutes"}} =
+             Loops.update_trigger(ctx.agent_id, id, %{"every_minutes" => 4})
+
+    assert {:error, {:invalid, "every_minutes"}} =
+             Loops.update_trigger(ctx.agent_id, id, %{"every_minutes" => 1441})
+
+    assert {:error, {:invalid, "trigger"}} = Loops.update_trigger(ctx.agent_id, id, %{})
+
+    assert {:error, {:invalid, "cron"}} =
+             Loops.update_trigger(ctx.agent_id, id, %{"cron" => "not a cron", "timezone" => "UTC"})
+
+    # Paused Loop with old started_at & last_run_at: edit trigger clears next_run_at;
+    # resuming schedules a strictly future window > now (no historical catch-up!).
+    assert {:ok, _} = Loops.pause(ctx.agent_id, id)
+    three_days_ago = now - 3 * 86_400_000
+    one_day_ago = now - 86_400_000
+
+    {:ok, _} =
+      Store.update(id, fn row ->
+        {:ok,
+         Map.merge(row, %{
+           "started_at" => three_days_ago,
+           "created_at" => three_days_ago,
+           "last_run_at" => one_day_ago
+         })}
+      end)
+
+    assert {:ok, paused_updated} =
+             Loops.update_trigger(ctx.agent_id, id, %{"every_minutes" => 15})
+
+    assert paused_updated["trigger"] == %{"every_minutes" => 15}
+    {:ok, paused_row} = Store.get(id)
+    assert is_nil(paused_row["next_run_at"])
+
+    assert {:ok, _resumed} = Loops.resume(ctx.agent_id, id)
+    SalixAgent.TestSupport.stop_all_agents()
+    :sys.get_state(Reconciler)
+    {:ok, resumed_row} = Store.get(id)
+    assert is_integer(resumed_row["next_run_at"]) and resumed_row["next_run_at"] > now
+
+    {:ok, %{"incarnation" => resumed_inc, "next_run_at" => resumed_expected}} =
+      Loops.begin_incarnation(id, "test@node", "s2")
+
+    assert {:ok, ^resumed_expected} = Loops.next_run(id, resumed_inc, nil)
+
+    # Archived, ended, pending, and event-driven Loops are refused.
+    assert {:ok, _} = Loops.pause(ctx.agent_id, id, "archive")
+
+    assert {:error, :agent_archived} =
+             Loops.update_trigger(ctx.agent_id, id, %{"every_minutes" => 30})
+
+    assert {:ok, _} = Loops.end_owned(ctx.agent_id, id)
+
+    assert {:error, {:not_active, "ended"}} =
+             Loops.update_trigger(ctx.agent_id, id, %{"every_minutes" => 30})
+
+    {:ok, agent} = SalixAgent.Control.get(ctx.agent_id)
+
+    assert {:ok, %{"loop_id" => pending_id}} =
+             Loops.request_task_loop(%{
+               "agent_id" => ctx.agent_id,
+               "group_id" => agent["group_id"],
+               "tenant_id" => agent["tenant_id"],
+               "task_conversation_id" => "cnv_pending_trigger_test",
+               "trigger" => %{"every_minutes" => 60}
+             })
+
+    assert {:error, {:not_active, "pending"}} =
+             Loops.update_trigger(ctx.agent_id, pending_id, %{"every_minutes" => 30})
+
+    event_loop = create!(ctx, sha, %{})
+
+    assert {:error, :no_timed_trigger} =
+             Loops.update_trigger(ctx.agent_id, event_loop["loop_id"], %{"every_minutes" => 30})
+  end
+
+  defmodule EndsAtRaceStore do
+    @key {__MODULE__, :hook}
+
+    def arm(loop_id, hook) do
+      SystemsRuntime.PersistentTerm.put(@key, {loop_id, hook})
+    end
+
+    def disarm do
+      SystemsRuntime.PersistentTerm.erase(@key)
+    end
+
+    def get(loop_id) do
+      result = Store.get(loop_id)
+
+      case SystemsRuntime.PersistentTerm.get(@key, nil) do
+        {^loop_id, hook} ->
+          disarm()
+          hook.()
+
+        _ ->
+          :ok
+      end
+
+      result
+    end
+
+    def update(loop_id, fun), do: Store.update(loop_id, fun)
+  end
+
+  test "next_run ends_at race fences stale incarnation when update_trigger shortens cadence", %{
+    ctx: ctx,
+    sha: sha
+  } do
+    now = SystemsClock.system_time(:millisecond)
+    ends_at = now + 60 * 60_000
+
+    {:ok, loop} =
+      Loops.create(ctx, %{
+        "path" => "/loops/main.elf",
+        "name" => "ends_at race loop",
+        "every_minutes" => 120,
+        "ends_at" => ends_at
+      })
+
+    assert loop["artifact_sha256"] == sha
+    id = loop["loop_id"]
+    {:ok, %{"incarnation" => old_inc}} = Store.get(id)
+
+    prev_store = SystemsRuntime.get_env(:salix_agent, :loops_store_mod)
+    SystemsRuntime.put_env(:salix_agent, :loops_store_mod, EndsAtRaceStore)
+
+    on_exit(fn ->
+      EndsAtRaceStore.disarm()
+
+      if prev_store,
+        do: SystemsRuntime.put_env(:salix_agent, :loops_store_mod, prev_store),
+        else: SystemsRuntime.delete_env(:salix_agent, :loops_store_mod)
+    end)
+
+    # Between next_run reading the row (where 120m next >= ends_at) and
+    # attempting to end it, update_trigger shortens the cadence to 15m (well
+    # before ends_at) and bumps incarnation.
+    EndsAtRaceStore.arm(id, fn ->
+      assert {:ok, %{"trigger" => %{"every_minutes" => 15}}} =
+               Loops.update_trigger(ctx.agent_id, id, %{"every_minutes" => 15})
+    end)
+
+    assert {:error, :stale_incarnation} = Loops.next_run(id, old_inc, now)
+
+    {:ok, after_row} = Store.get(id)
+    assert after_row["status"] == "active"
+    assert after_row["trigger"] == %{"every_minutes" => 15}
+    assert after_row["incarnation"] > old_inc
+    assert after_row["next_run_at"] < ends_at
+  end
+
+  test "update_trigger fences stale incarnation host calls and records lock-accurate previous_trigger",
+       %{ctx: ctx} do
+    {:ok, loop} =
+      Loops.create(ctx, %{
+        "path" => "/loops/main.elf",
+        "name" => "incarnation fence loop",
+        "every_minutes" => 60
+      })
+
+    id = loop["loop_id"]
+    {:ok, %{"incarnation" => old_inc}} = Store.get(id)
+
+    assert {:ok, updated} = Loops.update_trigger(ctx.agent_id, id, %{"every_minutes" => 15})
+    assert updated["previous_trigger"] == %{"every_minutes" => 60}
+    SalixAgent.TestSupport.stop_all_agents()
+    :sys.get_state(Reconciler)
+    {:ok, %{"incarnation" => new_inc}} = Store.get(id)
+    assert new_inc > old_inc
+
+    # Old-incarnation next_run, admit_notification, and record_run are all fenced.
+    assert {:error, :stale_incarnation} = Loops.next_run(id, old_inc, nil)
+    assert {:error, :stale_incarnation} = Loops.admit_notification(id, old_inc)
+
+    assert {:error, :stale_incarnation} =
+             Loops.record_run(id, old_inc, "loop:#{id}:stale_old")
+
+    # New incarnation admits and records cleanly once.
+    new_source = "loop:#{id}:new_inc_1"
+    assert :ok = Loops.admit_notification(id, new_inc)
+    assert :ok = Loops.record_run(id, new_inc, new_source)
+    {:ok, final_row} = Store.get(id)
+    assert final_row["run_count"] == 1
+    assert final_row["last_run_source"] == new_source
+  end
+
+  test "reschedule_on_resume applies on readmit without skipping first window of unedited paused Loops",
+       %{ctx: ctx} do
+    now = SystemsClock.system_time(:millisecond)
+
+    # 1. A paused Loop whose trigger was edited gets rescheduled on readmit (e.g. device reconnect).
+    {:ok, edited} =
+      Loops.create(ctx, %{
+        "path" => "/loops/main.elf",
+        "name" => "readmit edited loop",
+        "every_minutes" => 60
+      })
+
+    edited_id = edited["loop_id"]
+    device_id = "dev_readmit_test"
+    {:ok, _} = Loops.pause(ctx.agent_id, edited_id, "device:" <> device_id)
+
+    {:ok, _} =
+      Store.update(edited_id, fn row ->
+        {:ok,
+         Map.merge(row, %{
+           "started_at" => now - 3 * 86_400_000,
+           "created_at" => now - 3 * 86_400_000,
+           "last_run_at" => now - 86_400_000
+         })}
+      end)
+
+    assert {:ok, _} = Loops.update_trigger(ctx.agent_id, edited_id, %{"every_minutes" => 20})
+    {:ok, edited_paused} = Store.get(edited_id)
+    assert get_in(edited_paused, ["ifc", "reschedule_on_resume"]) == true
+    assert is_nil(edited_paused["next_run_at"])
+
+    {:ok, agent} = SalixAgent.Control.get(ctx.agent_id)
+
+    assert :ok =
+             Loops.device_connected(%{"group_id" => agent["group_id"], "device_id" => device_id})
+
+    {:ok, edited_resumed} = Store.get(edited_id)
+    assert edited_resumed["status"] == "active"
+    assert is_integer(edited_resumed["next_run_at"]) and edited_resumed["next_run_at"] > now
+    refute Map.has_key?(edited_resumed["ifc"] || %{}, "reschedule_on_resume")
+
+    # 2. A freshly-created Loop paused before its first next_run (without trigger edit)
+    # keeps next_run_at == nil on resume so its initial window is not skipped.
+    {:ok, fresh} =
+      Loops.create(ctx, %{
+        "path" => "/loops/main.elf",
+        "name" => "unedited fresh loop",
+        "every_minutes" => 60
+      })
+
+    fresh_id = fresh["loop_id"]
+    assert {:ok, _} = Loops.pause(ctx.agent_id, fresh_id)
+
+    {:ok, _} =
+      Store.update(fresh_id, fn row ->
+        {:ok, Map.put(row, "next_run_at", nil)}
+      end)
+
+    assert {:ok, _} = Loops.resume(ctx.agent_id, fresh_id)
+    {:ok, fresh_resumed} = Store.get(fresh_id)
+    assert fresh_resumed["status"] == "active"
+    assert is_nil(fresh_resumed["next_run_at"])
+  end
+
+  test "update_trigger rejects non-5-field and unmatchable crons in both active and paused states, and handles DST fall-back strictly in the future",
+       %{ctx: ctx} do
+    {:ok, loop} =
+      Loops.create(ctx, %{
+        "path" => "/loops/main.elf",
+        "name" => "cron validation & DST loop",
+        "every_minutes" => 60
+      })
+
+    id = loop["loop_id"]
+
+    # Active state: reject @reboot, 6-field cron, and impossible date (Feb 30).
+    for bad_cron <- ["@reboot", "@daily", "0 0 30 2 *", "0 0 1 1 * 2030"] do
+      assert {:error, {:invalid, "cron"}} =
+               Loops.update_trigger(ctx.agent_id, id, %{"cron" => bad_cron, "timezone" => "UTC"})
+    end
+
+    assert {:ok, %{"trigger" => %{"every_minutes" => 60}}} = Store.get(id)
+
+    # Paused state: reject the exact same invalid crons without mutating stored trigger.
+    assert {:ok, _} = Loops.pause(ctx.agent_id, id)
+
+    for bad_cron <- ["@reboot", "0 0 30 2 *"] do
+      assert {:error, {:invalid, "cron"}} =
+               Loops.update_trigger(ctx.agent_id, id, %{"cron" => bad_cron, "timezone" => "UTC"})
+    end
+
+    assert {:ok, %{"trigger" => %{"every_minutes" => 60}, "status" => "paused"}} = Store.get(id)
+    assert {:ok, _} = Loops.resume(ctx.agent_id, id)
+
+    # DST fall-back in America/New_York:
+    # 1. Exact 2026-11-01 06:15:00Z (SECOND 01:15 EST): cron "30 1 * * *" resolves
+    #    ambiguously to 05:30:00Z (<= 06:15:00Z); next_strictly_after advances to 2026-11-02T06:30:00Z.
+    dst_2026_ms = DateTime.to_unix(~U[2026-11-01 06:15:00Z], :millisecond)
+
+    assert {:ok, dst_2026_next} =
+             Loops.next_strictly_after(
+               %{"cron" => "30 1 * * *", "timezone" => "America/New_York"},
+               dst_2026_ms
+             )
+
+    assert dst_2026_next > dst_2026_ms
+    assert dst_2026_next == DateTime.to_unix(~U[2026-11-02 06:30:00Z], :millisecond)
+
+    # 2. End-to-end update_trigger across the next future America/New_York DST
+    #    fall-back (first Sunday of November, 06:15:00Z = SECOND 01:15 EST via
+    #    last_run_at anchor) produces a strictly future next_run_at (next day 06:30:00Z).
+    now_dt = SystemsClock.utc_now()
+
+    first_sunday_of_nov = fn year ->
+      nov1 = Date.new!(year, 11, 1)
+      Date.add(nov1, rem(7 - Date.day_of_week(nov1), 7))
+    end
+
+    this_year_sunday = first_sunday_of_nov.(now_dt.year)
+    this_year_candidate = DateTime.new!(this_year_sunday, ~T[06:15:00], "Etc/UTC")
+
+    dst_sunday =
+      if DateTime.compare(this_year_candidate, now_dt) == :gt,
+        do: this_year_sunday,
+        else: first_sunday_of_nov.(now_dt.year + 1)
+
+    dst_fallback_ms =
+      dst_sunday |> DateTime.new!(~T[06:15:00], "Etc/UTC") |> DateTime.to_unix(:millisecond)
+
+    expected_dst_next_ms =
+      dst_sunday
+      |> Date.add(1)
+      |> DateTime.new!(~T[06:30:00], "Etc/UTC")
+      |> DateTime.to_unix(:millisecond)
+
+    {:ok, _} = Store.update(id, fn row -> {:ok, Map.put(row, "last_run_at", dst_fallback_ms)} end)
+
+    assert {:ok, dst_updated} =
+             Loops.update_trigger(ctx.agent_id, id, %{
+               "cron" => "30 1 * * *",
+               "timezone" => "America/New_York"
+             })
+
+    assert is_integer(dst_updated["next_run_at"])
+    assert dst_updated["next_run_at"] > dst_fallback_ms
+    assert dst_updated["next_run_at"] == expected_dst_next_ms
+  end
+
+  test "record_run settles max_runs atomically for active and paused Loops and keeps last_run_at monotonic",
+       %{ctx: ctx} do
+    now = SystemsClock.system_time(:millisecond)
+
+    # 1. Active Loop reaching max_runs ends in the same transaction; subsequent record_run returns :ended.
+    {:ok, loop_a} =
+      Loops.create(ctx, %{
+        "path" => "/loops/main.elf",
+        "name" => "max_runs active",
+        "every_minutes" => 60
+      })
+
+    id_a = loop_a["loop_id"]
+    future_last_run = now + 60_000
+
+    {:ok, _} =
+      Store.update(id_a, fn row ->
+        {:ok, Map.merge(row, %{"max_runs" => 1, "last_run_at" => future_last_run})}
+      end)
+
+    {:ok, %{"incarnation" => inc_a}} = Store.get(id_a)
+    assert :ok = Loops.record_run(id_a, inc_a, "loop:#{id_a}:src_1")
+
+    {:ok, ended_a} = Store.get(id_a)
+    assert ended_a["run_count"] == 1
+    assert ended_a["last_run_at"] == future_last_run
+    assert ended_a["status"] == "ended"
+    assert ended_a["ended_reason"] == "max_runs"
+    assert {:error, :ended} = Loops.record_run(id_a, inc_a, "loop:#{id_a}:src_2")
+
+    # 2. Paused Loop with matching incarnation reaching max_runs also settles atomically to ended.
+    {:ok, loop_b} =
+      Loops.create(ctx, %{
+        "path" => "/loops/main.elf",
+        "name" => "max_runs paused",
+        "every_minutes" => 60
+      })
+
+    id_b = loop_b["loop_id"]
+    {:ok, _} = Store.update(id_b, fn row -> {:ok, Map.put(row, "max_runs", 1)} end)
+    assert {:ok, _} = Loops.pause(ctx.agent_id, id_b)
+    {:ok, %{"incarnation" => inc_b, "status" => "paused"}} = Store.get(id_b)
+
+    assert :ok = Loops.record_run(id_b, inc_b, "loop:#{id_b}:src_1")
+    {:ok, ended_b} = Store.get(id_b)
+    assert ended_b["run_count"] == 1
+    assert ended_b["status"] == "ended"
+    assert ended_b["ended_reason"] == "max_runs"
+  end
+
+  test "next_run consumes reschedule_on_resume after direct activate_record even with a stale integer cursor",
+       %{ctx: ctx} do
+    now = SystemsClock.system_time(:millisecond)
+
+    {:ok, loop} =
+      Loops.create(ctx, %{
+        "path" => "/loops/main.elf",
+        "name" => "widget archived rebind loop",
+        "every_minutes" => 60
+      })
+
+    id = loop["loop_id"]
+    assert {:ok, _} = Loops.pause(ctx.agent_id, id, "widget_archived")
+
+    {:ok, _} =
+      Store.update(id, fn row ->
+        {:ok,
+         Map.merge(row, %{
+           "started_at" => now - 3 * 86_400_000,
+           "created_at" => now - 3 * 86_400_000,
+           "last_run_at" => nil
+         })}
+      end)
+
+    assert {:ok, _} = Loops.update_trigger(ctx.agent_id, id, %{"every_minutes" => 25})
+    {:ok, paused} = Store.get(id)
+    assert get_in(paused, ["ifc", "reschedule_on_resume"]) == true
+    assert is_nil(paused["next_run_at"])
+
+    # Simulate SalixStore.Loops.reactivate_for_widget calling activate_record directly
+    # (bypassing SalixAgent.Loops.activate/3).
+    {:ok, reactivated} =
+      Store.update(id, fn current ->
+        {:ok, Store.activate_record(current, now)}
+      end)
+
+    assert reactivated["status"] == "active"
+    assert is_nil(reactivated["next_run_at"])
+    assert get_in(reactivated, ["ifc", "reschedule_on_resume"]) == true
+
+    # Even when the guest passes a stale integer after_ms cursor (1 hour ago),
+    # next_run ignores it while reschedule_on_resume is set, computes a strictly
+    # future window, and atomically clears reschedule_on_resume.
+    assert {:ok, next} = Loops.next_run(id, reactivated["incarnation"], now - 3_600_000)
+    assert next > now
+
+    {:ok, after_next} = Store.get(id)
+    assert after_next["next_run_at"] == next
+    refute Map.has_key?(after_next["ifc"] || %{}, "reschedule_on_resume")
+  end
+
   # Exercises window open/rollover on the first call, advances the in-window
   # counter to `target - 1`, and crosses the exact `target` boundary via
   # `admit_im_read/2` without hundreds of identical row-update roundtrips.

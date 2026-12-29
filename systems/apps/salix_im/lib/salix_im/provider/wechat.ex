@@ -161,12 +161,14 @@ defmodule SalixIM.Provider.WeChat do
           )
 
       wechat_context_expired_error?(reason) ->
-        _ =
-          ProviderConnects.clear_wechat_im_context(
-            connect["group_id"],
-            connect["connect_id"],
-            context_token
-          )
+        # Only the send that closed the window says so, once.
+        with :ok <-
+               ProviderConnects.clear_wechat_im_context(
+                 connect["group_id"],
+                 connect["connect_id"],
+                 context_token
+               ),
+             do: SalixIM.Ports.WeChatReplyWindow.closed(connect)
 
       true ->
         :ok

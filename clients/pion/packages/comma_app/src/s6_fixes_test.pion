@@ -12,7 +12,7 @@ test "S6 Settings Custom and category actions stay inside the visible column" {
       m.act(comma_app_state::AppAction::OpenSettings(tab))
       t.run_shown(600.0)
       let label = match tab {
-        comma_app_state::SettingsTab::Appearance => spg_trigger()
+        comma_app_state::SettingsTab::Appearance => msg("settings_font_size") + ": " + msg("settings_default")
         comma_app_state::SettingsTab::General => msg("settings_language") + ": " + msg("settings_language_english")
         comma_app_state::SettingsTab::InboundApi => msg("settings_inbound_api_new")
         _ => msg("settings_providers_add_profile")

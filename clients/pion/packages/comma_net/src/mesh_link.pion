@@ -5,6 +5,7 @@
 // fails `unavailable`, and the core says so.
 
 import "comma_mesh"
+import "json"
 
 ///|
 /// What the net worker hands the mesh's thread.
@@ -30,7 +31,76 @@ pub enum MeshJob {
   Drop(String)
   // The account changed: every link let go, the n-th time (`MeshReset`).
   Reset(Int)
+  // Analytics consent state changed: (generation, enabled). Clears in-flight/buffered stats on toggle.
+  StatsConsent(Int, Bool)
   Stop
+}
+
+let MESH_STATS_PERIOD_MS : Int64 = 60000L
+let MESH_STATS_RETRY_MS : Int64 = 5000L
+
+///|
+/// Retains unsent mesh stats across full-channel backpressure so congestion windows are never silently dropped.
+pub struct MeshStatsBuffer {
+  pub mut pending : Option[(Int, comma_mesh::MeshWindowStats)]
+}
+
+pub fn MeshStatsBuffer::new() -> MeshStatsBuffer {
+  MeshStatsBuffer::{ pending: None }
+}
+
+pub fn MeshStatsBuffer::clear(self : MeshStatsBuffer) -> Unit {
+  self.pending = None
+}
+
+pub fn MeshStatsBuffer::next_wait_ms(self : MeshStatsBuffer, now : Int64, retry_at : Int64) -> Int {
+  if self.pending is None {
+    -1
+  } else if retry_at > now {
+    (retry_at - now).to_int()
+  } else {
+    MESH_STATS_RETRY_MS.to_int()
+  }
+}
+
+pub fn MeshStatsBuffer::push_and_flush(
+  self : MeshStatsBuffer,
+  generation : Int,
+  snap : Option[comma_mesh::MeshWindowStats],
+  events : Channel[NetEvent],
+  open_handles : () -> Int,
+  force~ : Bool = false,
+) -> Bool {
+  match snap {
+    Some(s) =>
+      match self.pending {
+        Some((g, acc)) if g == generation => acc.merge(s)
+        _ => self.pending = Some((generation, s))
+      }
+    None => ()
+  }
+  match self.pending {
+    Some((g, acc)) if g == generation => {
+      if !force && !acc.has_activity() {
+        self.pending = None
+        return true
+      }
+      let fds = open_handles()
+      if fds > acc.open_fds_max {
+        acc.open_fds_max = fds
+      }
+      if events.try_send(NetEvent::MeshStats(g, acc.to_sample())) == Ok(true) {
+        self.pending = None
+        true
+      } else {
+        false
+      }
+    }
+    _ => {
+      self.pending = None
+      true
+    }
+  }
 }
 
 ///|
@@ -112,7 +182,7 @@ fn mesh_said(id : Int, o : comma_mesh::MeshOutcome) -> NetEvent {
 /// answer of the mesh's, or a request's deadline; never on a fixed tick. It takes one job, then the mesh's answers and
 /// deadlines, in turn, so steady jobs do not hold back an answer or a timeout. `wakes` counts its waits that ended,
 /// `answers` those that ended with an answer of the mesh's. The mesh's own threads are `s`'s, and end before this does.
-pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events : Channel[NetEvent], peers~ : ImmArray[(String, ImmArray[String])] = ImmArray::new(), wakes~ : AtomicInt = AtomicInt::new(0), answers~ : AtomicInt = AtomicInt::new(0)) -> Unit {
+pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events : Channel[NetEvent], peers~ : ImmArray[(String, ImmArray[String])] = ImmArray::new(), wakes~ : AtomicInt = AtomicInt::new(0), answers~ : AtomicInt = AtomicInt::new(0), open_handles~ : () -> Int = fn() { 0 }, stats_period_ms~ : Int64 = MESH_STATS_PERIOD_MS) -> Unit {
   let loaded = on && comma_mesh::mesh_open(w, s)
   let c = comma_mesh::MeshCaller::new()
   let mut hub : Option[comma_mesh::MeshHub] = None
@@ -121,6 +191,22 @@ pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events
   let mut running = true
   // The last reset's number (`MeshReset`): what the links say is said with it.
   let mut epoch = 0
+  let mut stats_on = false
+  let mut stats_gen = -1
+  let mut next_stats_at = 0L
+  let mut retry_stats_at = 0L
+  let stats_buf = MeshStatsBuffer::new()
+  let record_bind_err = fn() {
+    if stats_on {
+      let s = comma_mesh::MeshWindowStats::new()
+      s.bind_err = 1
+      if !stats_buf.push_and_flush(stats_gen, Some(s), events, open_handles) {
+        retry_stats_at = clock_monotonic_us() / 1000L + MESH_STATS_RETRY_MS
+      } else {
+        retry_stats_at = 0L
+      }
+    }
+  }
   // The sockets through Salix open or opening: each one's URL and ticket, kept only to take them out of what is said.
   let carrying : Map[Int, (String, String)] = Map::new()
   while running {
@@ -148,6 +234,7 @@ pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events
         MeshJob::Stop => running = false
         MeshJob::Open(id, key, relays, policy) =>
         if !loaded {
+          record_bind_err()
           events.send(NetEvent::MeshOpened(id, false, "", "", "unavailable: this device's mesh is not running"))
         } else if endpoint != "" {
           events.send(NetEvent::MeshOpened(id, true, endpoint, key_hex, ""))
@@ -164,7 +251,10 @@ pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events
               hub = Some(comma_mesh::MeshHub::new(c, e))
               events.send(NetEvent::MeshOpened(id, true, endpoint, key_hex, ""))
             }
-            Err(e) => events.send(NetEvent::MeshOpened(id, false, "", "", e.code + ": " + e.message))
+            Err(e) => {
+              record_bind_err()
+              events.send(NetEvent::MeshOpened(id, false, "", "", e.code + ": " + e.message))
+            }
           }
         }
         MeshJob::Ask(id, link, station, relays, ips, credential, method, path, headers, body, timeout, stream) =>
@@ -264,6 +354,20 @@ pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events
             None => ()
           }
         }
+        MeshJob::StatsConsent(gen, enabled) => {
+          stats_gen = gen
+          stats_on = enabled
+          stats_buf.clear()
+          next_stats_at = 0L
+          retry_stats_at = 0L
+          comma_mesh::mesh_set_stats_watch(enabled)
+          match hub {
+            Some(h) => h.reset_stats()
+            None => if loaded {
+              c.forget(c.start("mesh.statsReset", json::Json::obj([]), None))
+            }
+          }
+        }
       }
       None => ()
     }
@@ -272,7 +376,35 @@ pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events
       Some(h) =>
       if running {
         let before = h.taken()
-        let done = h.step(if took { 0 } else { h.wait_ms() })
+        // Never cap idle sleep on a fixed tick: arm `next_stats_at` only on event activity and `retry_stats_at` with backoff on full-channel pending.
+        let now_pre = clock_monotonic_us() / 1000L
+        let hub_dirty = stats_on && h.has_pending_stats()
+        let buf_dirty = stats_on && stats_buf.pending is Some(_)
+        if hub_dirty && next_stats_at == 0L {
+          next_stats_at = now_pre + stats_period_ms
+        } else if !hub_dirty {
+          next_stats_at = 0L
+        }
+        if buf_dirty && retry_stats_at == 0L {
+          retry_stats_at = now_pre + MESH_STATS_RETRY_MS
+        } else if !buf_dirty {
+          retry_stats_at = 0L
+        }
+        let wait = if took {
+          0
+        } else {
+          let mut w_ms = h.wait_ms()
+          if hub_dirty && next_stats_at > 0L {
+            let rem = if next_stats_at > now_pre { (next_stats_at - now_pre).to_int() } else { 0 }
+            if w_ms < 0 || rem < w_ms { w_ms = rem }
+          }
+          if buf_dirty && retry_stats_at > 0L {
+            let rem = stats_buf.next_wait_ms(now_pre, retry_stats_at)
+            if rem >= 0 && (w_ms < 0 || rem < w_ms) { w_ms = rem }
+          }
+          w_ms
+        }
+        let done = h.step(wait)
         if !took {
           let _ = wakes.fetch_add(1)
         }
@@ -301,6 +433,35 @@ pub fn run_mesh(w : World, s : Scope, on : Bool, jobs : Channel[MeshJob], events
         }
         for ev in h.take_hold_events() {
           events.send(NetEvent::MeshHoldFailed(ev.0, ev.1, ev.2, ev.3, epoch))
+        }
+        for ready in h.take_ready_stats() {
+          if stats_on && ready.0 == stats_gen {
+            if !stats_buf.push_and_flush(stats_gen, Some(ready.1), events, open_handles) {
+              retry_stats_at = clock_monotonic_us() / 1000L + MESH_STATS_RETRY_MS
+            } else {
+              retry_stats_at = 0L
+            }
+          }
+        }
+        if stats_on {
+          let now = clock_monotonic_us() / 1000L
+          if stats_buf.pending is Some(_) && now >= retry_stats_at {
+            if !stats_buf.push_and_flush(stats_gen, None, events, open_handles) {
+              retry_stats_at = now + MESH_STATS_RETRY_MS
+            } else {
+              retry_stats_at = 0L
+            }
+          }
+          if h.has_pending_stats() {
+            if next_stats_at == 0L {
+              next_stats_at = now + stats_period_ms
+            } else if now >= next_stats_at {
+              h.request_stats(stats_gen)
+              next_stats_at = 0L
+            }
+          } else {
+            next_stats_at = 0L
+          }
         }
       }
       None => ()

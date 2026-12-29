@@ -146,6 +146,18 @@ test "cold snapshot p2: restart restores drive_tasks, app_detail, and upcoming_m
   debug_assert(!uv2.loading && !uv2.error && uv2.calendar_connected && cs2_meeting_ids(b) == "ev_2:Retro", "live upcoming meetings updated")
 }
 
+test "cold snapshot p2: who is invited to a meeting is named after a restart, and no address of theirs is kept on the device" {
+  let h = cs_host()
+  h.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let body = cs2_meetings_json(true, "ev_1", "Standup", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z", "").replace("\"attendee_count\":2,", "\"attendee_count\":2,\"attendees\":[{\"name\":\"Mei\",\"email\":\"mei@example.com\"},{\"name\":\"\",\"email\":\"kai@example.com\"}],")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/upcoming-meetings", 200, body), "seed")
+  debug_assert(h.core.upcoming_meetings().meetings[0].attendees.length() == 2, "both while it runs")
+  let b = cs_restart(h)
+  b.cmd(CoreCmd::OpenUpcomingMeetings(""))
+  let m = b.core.upcoming_meetings().meetings[0]
+  debug_assert(m.attendee_count == 2 && m.attendees.length() == 1 && m.attendees[0].name == "Mei" && m.attendees[0].email == "", "the names alone")
+}
+
 test "cold snapshot p2: guest 0 read 0 write, cross-workspace isolation, and late GET 200 fencing" {
   // 1) Guest never reads pre-seeded snapshots.
   let g = cs2_guest_host()

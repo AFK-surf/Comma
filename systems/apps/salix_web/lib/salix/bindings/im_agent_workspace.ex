@@ -72,6 +72,23 @@ defmodule Salix.Bindings.IMAgentWorkspace do
   end
 
   @impl true
+  def write_stream(agent_id, path, stream) do
+    cond do
+      trim(agent_id) == "" ->
+        {:error, "agent VFS is not available"}
+
+      trim(path) == "" ->
+        {:error, "path is required"}
+
+      true ->
+        with {:ok, _file} <- SalixAgent.Workspace.write_stream(agent_id, path, stream),
+             {:ok, %{"ref" => ref}} <- AgentWorkspace.entry(agent_id, path) do
+          {:ok, ref}
+        end
+    end
+  end
+
+  @impl true
   def put_ref(agent_id, path, ref) do
     cond do
       trim(agent_id) == "" ->

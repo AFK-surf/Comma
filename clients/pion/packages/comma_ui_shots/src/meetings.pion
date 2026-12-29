@@ -250,15 +250,15 @@ fn dock_meeting_shot_page(root : view::View, which : Int, w : Double, h : Double
   }
   chat.push(comma_app_state::Message::{ id: "tail", from: "Comma", at_ms: now - 30000L, parts: [comma_app_state::Part::Markdown("Google flagged a new sign-in on lin@example.com, and two account alerts are still open. Did you just sign in from a new machine?"), comma_app_state::Part::TaskCard("t-run")] })
   let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("home", chat))
-  let meet = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Cue Team's Stand-up Meeting", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 6 }
+  let meet = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Cue Team's Stand-up Meeting", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 6, attendees: [] }
   let meetings = if which == 224 {
     [meet]
   } else {
     let first = if which == 226 { comma_app_state::UpcomingMeetingItem::{ ..meet, start_ms: now - 3L * 60000L } } else { meet }
     [
       first,
-      comma_app_state::UpcomingMeetingItem::{ id: "design", occurrence_key: "design:1", title: "Design review", start_ms: now + 14L * 60000L, end_ms: now + 44L * 60000L, meeting_url: "https://zoom.us/j/123", meeting_platform: "zoom", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 },
-      comma_app_state::UpcomingMeetingItem::{ id: "plan", occurrence_key: "plan:1", title: "Q4 planning", start_ms: now + 15L * 60000L, end_ms: now + 45L * 60000L, meeting_url: "", meeting_platform: "", html_link: "https://calendar.google.com/calendar/event?eid=p1", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0 },
+      comma_app_state::UpcomingMeetingItem::{ id: "design", occurrence_key: "design:1", title: "Design review", start_ms: now + 14L * 60000L, end_ms: now + 44L * 60000L, meeting_url: "https://zoom.us/j/123", meeting_platform: "zoom", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] },
+      comma_app_state::UpcomingMeetingItem::{ id: "plan", occurrence_key: "plan:1", title: "Q4 planning", start_ms: now + 15L * 60000L, end_ms: now + 45L * 60000L, meeting_url: "", meeting_platform: "", html_link: "https://calendar.google.com/calendar/event?eid=p1", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0, attendees: [] },
     ]
   }
   let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: meetings, loading: false, error: false }))

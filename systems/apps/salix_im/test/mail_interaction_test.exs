@@ -2169,4 +2169,142 @@ defmodule SalixIM.MailInteractionTest do
 
     assert MailInteraction.entries(conv6)[dismissed_key]["resolution"] == %{"dismissed" => true}
   end
+
+  test "human moment entries never qualify for reserve, retain metadata across compaction, and recently_ended_quiet_window detects multi-day returns" do
+    now = 1_750_000_000_000
+    day = 24 * 60 * 60 * 1000
+    key = MailInteraction.key("ca_cal", "cal:birthday-1")
+    flight_key = MailInteraction.key("ca_cal", "cal:flight-1")
+    flight_at_ms = now - 9 * day
+
+    refute MailInteraction.reserve_eligible?(
+             Map.put(due_in(now, @minute), "moment", "celebration"),
+             now
+           )
+
+    refute MailInteraction.reserve_eligible?(
+             Map.put(due_in(now, @minute), "moment", "transition"),
+             now
+           )
+
+    presented =
+      run(%{"metadata" => %{}}, now - 10 * day, %{
+        "action" => "present",
+        "automatic" => true,
+        "urgency" => "high",
+        "pool" => "ordinary",
+        "assessment" => %{
+          "role" => "calendar",
+          "link" => "named",
+          "moment" => "celebration",
+          "moment_key" => "birthday",
+          "event_date" => "2026-12-28",
+          "reversible" => true
+        },
+        "key" => key,
+        "request_id" => "check:bday-1",
+        "account_id" => "ca_cal",
+        "thread_id" => "cal:birthday-1",
+        "message_id" => "m-bday-1",
+        "text" => "Happy birthday"
+      })
+      |> run(now - 10 * day + 1_000, %{
+        "action" => "present",
+        "automatic" => true,
+        "urgency" => "high",
+        "pool" => "ordinary",
+        "assessment" => %{
+          "role" => "calendar",
+          "link" => "account",
+          "moment" => "transition",
+          "moment_key" => "flight_nrt",
+          "event_date" => "2026-12-29",
+          "event_at_ms" => flight_at_ms,
+          "reversible" => true
+        },
+        "key" => flight_key,
+        "request_id" => "check:flight-1",
+        "account_id" => "ca_cal",
+        "thread_id" => "cal:flight-1",
+        "message_id" => "m-flight-1",
+        "text" => "Flight tomorrow"
+      })
+
+    handled =
+      presented
+      |> run(now - 10 * day + @minute, %{
+        "action" => "handled",
+        "key" => key,
+        "generation" => 1,
+        "request_id" => "req-bday-handled",
+        "resolution" => "thanked"
+      })
+      |> run(now - 10 * day + 2 * @minute, %{
+        "action" => "handled",
+        "key" => flight_key,
+        "generation" => 1,
+        "request_id" => "req-flight-handled",
+        "resolution" => "acknowledged"
+      })
+
+    handled_entry = MailInteraction.entries(handled)[key]
+    assert handled_entry["assessment"]["moment"] == "celebration"
+    assert handled_entry["assessment"]["moment_key"] == "birthday"
+    assert handled_entry["assessment"]["event_date"] == "2026-12-28"
+
+    # Trigger >7d stale compaction via a subsequent entry update.
+    compacted =
+      run(handled, now, %{
+        "action" => "present",
+        "automatic" => false,
+        "key" => MailInteraction.key("ca_cal", "trigger-stale-compact"),
+        "request_id" => "req-stale-compact",
+        "account_id" => "ca_cal",
+        "thread_id" => "trigger-stale-compact",
+        "message_id" => "m-trigger",
+        "text" => "Trigger"
+      })
+
+    stale_entry = MailInteraction.entries(compacted)[key]
+    assert stale_entry["assessment"]["moment"] == "celebration"
+    assert stale_entry["assessment"]["moment_key"] == "birthday"
+    assert stale_entry["assessment"]["event_date"] == "2026-12-28"
+
+    stale_flight = MailInteraction.entries(compacted)[flight_key]
+    assert stale_flight["assessment"]["moment"] == "transition"
+    assert stale_flight["assessment"]["moment_key"] == "flight_nrt"
+    assert stale_flight["assessment"]["event_at_ms"] == flight_at_ms
+
+    # recently_ended_quiet_window returns a >=36h window that ended within 24h
+    # (covering e.g. Sunday noon end -> Monday 09:00 brief), and ignores active or older windows.
+    ended_from = now - 3 * day
+    ended_until = now - 21 * 3_600_000
+
+    conv_with_qw =
+      MailInteraction.configure_quiet_window(
+        %{"metadata" => %{}},
+        @owner,
+        %{"from_ms" => ended_from, "until_ms" => ended_until, "reason" => "Vacation"},
+        ended_from - 1_000
+      )
+
+    assert %{"reason" => "Vacation", "duration_hours" => 51} =
+             MailInteraction.recently_ended_quiet_window(conv_with_qw, @owner, now)
+
+    assert is_nil(
+             MailInteraction.recently_ended_quiet_window(
+               conv_with_qw,
+               @owner,
+               ended_until - 60_000
+             )
+           )
+
+    assert is_nil(
+             MailInteraction.recently_ended_quiet_window(
+               conv_with_qw,
+               @owner,
+               ended_until + 25 * 3_600_000
+             )
+           )
+  end
 end

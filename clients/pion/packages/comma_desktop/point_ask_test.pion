@@ -57,10 +57,19 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   h.sync_from_core()
   debug_assert(shells[0].tray_extras_now().point_to_ask_enabled,"tray enabled by default")
   debug_assert(keys.length() == 1 && keys[0] == comma_app_state::point_to_ask_default,"register once by default")
-  // Missing permissions prompt the system and prevent opening the overlay for user-initiated picks.
+  // Missing permissions prompt the system, open the matching System Settings pane, and prevent opening the overlay for user-initiated picks.
+  let native_urls : Array[String] = []
+  let prior_open_url = hostapi::host().open_url
+  hostapi::host().open_url = fn(u) { native_urls.push(u); true }
   h.request_permissions = fn() { 1 }
   h.enter_selection()
-  debug_assert(h.overlay == 0, "missing permissions prevents opening overlay")
+  debug_assert(h.overlay == 0, "missing accessibility permission prevents opening overlay")
+  debug_assert(native_urls.length() == 1 && native_urls[0] == ACCESSIBILITY_SETTINGS_URL, "missing accessibility opens Accessibility Settings: " + native_urls.join(", "))
+  h.request_permissions = fn() { 2 }
+  h.enter_selection()
+  debug_assert(h.overlay == 0, "missing screen recording permission prevents opening overlay")
+  debug_assert(native_urls.length() == 2 && native_urls[1] == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture", "missing screen recording opens Screen Recording Settings: " + native_urls.join(", "))
+  hostapi::host().open_url = prior_open_url
   h.request_permissions = fn() { 0 }
   shells[0].tray_action(.PointAsk)
   debug_assert(h.overlay > 0 && queue.length() == 1,"custom tray opens selection")
@@ -970,9 +979,361 @@ test "B10 bridge selection coexists with Quick CUA while a user selection exclud
   t.dispose()
 }
 
-test "point_ask: the system's screenshots and recordings show its windows" {
+test "point_ask: the system's screenshots and recordings show its windows on macOS and exclude them on Windows" {
   let r = (0.0, 0.0, 400.0, 300.0)
-  for spec in [point_ask_overlay_spec(r), point_ask_panel_spec(r), pa_win_spec(point_ask_panel_what, "point-ask-panel", r, hidden=true)] {
+  for spec in [point_ask_overlay_spec(r, mac=true), point_ask_panel_spec(r, mac=true), pa_win_spec(point_ask_panel_what, "point-ask-panel", r, hidden=true, mac=true)] {
     qc_assert_capture(spec, true)
+    debug_assert(spec.contains("\"level\":\"floating\"") && !spec.contains("\"level\":\"status\""), "mac spec uses floating level below IME: \{spec}")
+    debug_assert(spec.contains("\"minW\":1,\"minH\":1"), "mac spec sets minW/minH=1: \{spec}")
   }
+  for spec in [point_ask_overlay_spec(r, mac=false), point_ask_panel_spec(r, mac=false), pa_win_spec(point_ask_panel_what, "point-ask-panel", r, hidden=true, mac=false)] {
+    qc_assert_capture(spec, false)
+    debug_assert(spec.contains("\"level\":\"floating\"") && !spec.contains("\"level\":\"status\""), "windows spec uses floating level: \{spec}")
+    debug_assert(spec.contains("\"minW\":1,\"minH\":1"), "windows spec sets minW/minH=1: \{spec}")
+  }
+}
+
+test "point_ask: Windows shortcut, monitor alignment, top inset, focus refusal, text pick, and OS app icon" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::Windows, false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, _) { queue.push(cmd) })
+  let keys : Array[String] = []
+  let events : Array[String] = []
+  let allow_focus = signals::ref_new(true)
+  let aligned_full = signals::ref_new((1280.0, 0.0, 1280.0, 720.0))
+  let aligned_work = signals::ref_new((1280.0, 0.0, 1280.0, 688.0))
+  let shells : Array[Shell] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let native = hostapi::host()
+    native.hotkey_set = fn(id, key) { if id == point_ask_hotkey { keys.push(key) }; true }
+    native.hotkey_clear = fn(id) { if id == point_ask_hotkey { keys.push("clear") } }
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default_for(comma_app_state::Platform::Windows))
+    h.request_permissions = fn() { 0 }
+    h.locked = fn() { false }; h.revoked = fn() { false }
+    h.cursor = fn() { Some((1400.0, 120.0)) }
+    h.full = fn() { (0.0, 0.0, 1920.0, 1080.0) }
+    h.move_to_cursor = fn(wid) { events.push("move:" + wid.to_string()); true }
+    h.full_of = fn(_) { aligned_full.v }
+    h.work_of = fn(_) { aligned_work.v }
+    h.front_no_activate = fn(wid) { events.push("front:" + wid.to_string()); allow_focus.v }
+    let (updates, _) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+    let sh = install_shell(b, .Staging, "", updates, comma_host::install_mini_app_host(b, windows=false))
+    sh.point_ask = Some(h); shells.push(sh)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let sh = shells[0]
+  let h = match sh.point_ask { Some(host) => host; None => panic("windows point host") }
+  let native_ext = hostapi::host_ext()
+  let prev_set_frame = native_ext.window_set_frame
+  native_ext.window_set_frame = fn(wid, x, y, w, height) {
+    events.push("frame:" + wid.to_string() + ":" + x.round().to_int().to_string() + "," + y.round().to_int().to_string() + "," + w.round().to_int().to_string() + "," + height.round().to_int().to_string())
+    prev_set_frame(wid, x, y, w, height)
+  }
+
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT", "/v1/comma/me/desktop-flags", 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "enable flag on Windows")
+  app.settle(); h.sync_from_core(); sh.follow_hotkeys()
+  debug_assert(h.enabled(), "Point to Ask enabled on Windows")
+  debug_assert(keys.length() == 1 && keys[0] == "Ctrl+Alt+Space", "Windows registers Ctrl+Alt+Space by default: " + keys.join(", "))
+  let extras = sh.tray_extras_now()
+  debug_assert(extras.point_to_ask_enabled && extras.point_to_ask_hint == "Ctrl+Alt+Space", "Windows tray exposes Point to Ask with Ctrl+Alt+Space: " + extras.point_to_ask_hint)
+
+  // 1. Focus refusal on Windows keeps overlay open and emits zero-PII diagnostic log.
+  let pa_logs : Array[String] = []
+  let prev_log = h.on_diag_log
+  h.on_diag_log = fn(msg) { pa_logs.push(msg); prev_log(msg) }
+  allow_focus.v = false
+  h.enter_selection()
+  debug_assert(h.overlay > 0 && h.account != "", "refused overlay focus keeps session alive on Windows")
+  let mut saw_ov_log = false
+  for l in pa_logs { if l.contains("enter_selection front_no_activate=false") && l.contains("created=true") { saw_ov_log = true } }
+  debug_assert(saw_ov_log, "refused overlay focus logs created=true diagnostic: " + pa_logs.join(" | "))
+  h.cancel()
+  pa_logs.clear()
+  h.enter_selection()
+  debug_assert(h.overlay > 0, "reused overlay stays open when front_no_activate returns false")
+  let mut saw_ov_reuse_log = false
+  for l in pa_logs { if l.contains("enter_selection front_no_activate=false") && l.contains("created=false") { saw_ov_reuse_log = true } }
+  debug_assert(saw_ov_reuse_log, "refused reused overlay logs created=false diagnostic: " + pa_logs.join(" | "))
+  h.cancel()
+  allow_focus.v = true
+
+  // 2. Mixed-DPI Windows overlay aligns via move_to_cursor before set_frame and applies 2 DIP top inset.
+  events.clear()
+  h.enter_selection()
+  debug_assert(h.overlay > 0, "overlay opened on Windows")
+  let ov_id = h.overlay.to_string()
+  let mut move_idx = -1
+  let mut frame_idx = -1
+  for i, ev in events {
+    if ev == "move:" + ov_id && move_idx < 0 { move_idx = i }
+    if ev == "frame:" + ov_id + ":1280,2,1280,718" && frame_idx < 0 { frame_idx = i }
+  }
+  debug_assert(move_idx >= 0 && frame_idx > move_idx, "overlay moves to cursor monitor before framing with 2 DIP top inset: " + events.join(" | "))
+  debug_assert(h.state.untracked().ox == 1280.0 && h.state.untracked().oy == 2.0 && h.room == (1280.0, 718.0), "aligned room and top inset recorded")
+  let mut ov_spec = ""
+  for w in t.windows_beside() { if w.0 == h.overlay { ov_spec = w.1 } }
+  qc_assert_capture(ov_spec, false)
+  debug_assert(ov_spec.contains("\"minW\":1,\"minH\":1"), "Windows overlay spec sets minW/minH=1")
+
+  // 3. Hover + pick on Windows opens aligned panel and accepts win.chrome context.
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":99,\"window_id\":4096,\"bundle_id\":\"win.chrome\",\"app_name\":\"Google Chrome\",\"summary\":\"Submit\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}}" })
+  events.clear()
+  h.read(true)
+  debug_assert(h.panel > 0, "panel opened on Windows pick")
+  let pn_id = h.panel.to_string()
+  let mut p_move = -1
+  let mut p_frame = -1
+  for i, ev in events {
+    if ev == "move:" + pn_id && p_move < 0 { p_move = i }
+    if ev.starts_with("frame:" + pn_id + ":") && p_frame < 0 { p_frame = i }
+  }
+  debug_assert(p_move >= 0 && p_frame > p_move, "panel aligns monitor before framing on Windows: " + events.join(" | "))
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"app\":{\"bundle_id\":\"win.chrome\",\"name\":\"Google Chrome\"},\"window\":{\"title\":\"Docs\"},\"target\":{\"role\":\"AXButton\",\"title\":\"Submit\",\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}},\"siblings\":[\"Cancel\"],\"editable\":false,\"has_selection\":false}" })
+  debug_assert(h.context.is_some() && h.state.untracked().editable_mode == "", "Windows text-pointing context accepted")
+
+  // 4. Panel focus refusal on Windows keeps panel open and emits zero-PII diagnostic log.
+  h.cancel()
+  h.enter_selection()
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":99,\"window_id\":4096,\"bundle_id\":\"win.chrome\",\"app_name\":\"Google Chrome\",\"summary\":\"Submit\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}}" })
+  pa_logs.clear()
+  allow_focus.v = false
+  h.read(true)
+  debug_assert(h.panel > 0 && h.overlay > 0, "refused panel focus keeps session alive on Windows")
+  let mut saw_pn_log = false
+  for l in pa_logs { if l.contains("open_panel_for front_no_activate=false") && l.contains("created=") { saw_pn_log = true } }
+  debug_assert(saw_pn_log, "refused panel focus logs diagnostic: " + pa_logs.join(" | "))
+  h.cancel()
+  h.on_diag_log = prev_log
+  allow_focus.v = true
+
+  // 5. Async OS app icon read (mode 4) runs on Windows too.
+  let q_before = queue.length()
+  b.act(.More(.Fed(.ChatSources([
+    comma_app_state::ChatSource::{ message: "m_win_1", platform: "", screen_app_bundle_id: "win.code", screen_app_name: "VS Code", client_source: "" },
+  ]))))
+  h.sync_from_core()
+  debug_assert(queue.length() == q_before + 1 && queue[queue.length() - 1].mode == 4 && queue[queue.length() - 1].bundle_id == "win.code", "Windows enqueues OS app icon read")
+
+  // 6. Blur-before-state-refresh race and closing-slot (0) on Windows use live hostapi::window_state_id focus bit.
+  let native_host = hostapi::host()
+  let prev_win_state_id = native_host.window_state_id
+  let focused_wid = signals::ref_new(0)
+  let slot_closing = signals::ref_new(false)
+  let release_calls = signals::ref_new(0)
+  h.release_key = fn() { release_calls.v += 1 }
+  native_host.window_state_id = Some(fn(wid : Int) -> Int {
+    if slot_closing.v { return 0 }
+    if wid > 0 && wid == focused_wid.v { 8 | 1 | 2 } else { 8 | 1 }
+  })
+  h.enter_selection()
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":99,\"window_id\":4096,\"bundle_id\":\"win.chrome\",\"app_name\":\"Google Chrome\",\"summary\":\"Submit\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}}" })
+  h.read(true)
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"app\":{\"bundle_id\":\"win.chrome\",\"name\":\"Google Chrome\"},\"window\":{\"title\":\"Docs\"},\"target\":{\"role\":\"AXButton\",\"title\":\"Submit\",\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}},\"siblings\":[],\"editable\":false,\"has_selection\":false}" })
+  // Prime cached ui::window_focused_of(panel) to true, then drop live focus without refreshing signals.
+  focused_wid.v = h.panel
+  debug_assert(ui::window_focused_of(h.panel), "cached focus signal primed true")
+  focused_wid.v = 0
+  debug_assert(ui::window_focused_of(h.panel), "cached focus signal still stale true before state refresh")
+  h.on_blur(h.panel)
+  debug_assert(release_calls.v == 0, "stale focus cache does not call release_key when live foreground already moved: \{release_calls.v}")
+  // Closing slot (state bit 8 == 0) must return false directly without falling back to stale focus cache.
+  h.enter_selection()
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":99,\"window_id\":4096,\"bundle_id\":\"win.chrome\",\"app_name\":\"Google Chrome\",\"summary\":\"Submit\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}}" })
+  h.read(true)
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"app\":{\"bundle_id\":\"win.chrome\",\"name\":\"Google Chrome\"},\"window\":{\"title\":\"Docs\"},\"target\":{\"role\":\"AXButton\",\"title\":\"Submit\",\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}},\"siblings\":[],\"editable\":false,\"has_selection\":false}" })
+  focused_wid.v = h.panel
+  debug_assert(ui::window_focused_of(h.panel), "cached focus signal primed true before close")
+  slot_closing.v = true
+  h.cancel()
+  debug_assert(release_calls.v == 0, "closing window slot (0) does not fall back to stale cache: \{release_calls.v}")
+  slot_closing.v = false
+  // When live foreground IS still held by panel (e.g. Escape), cancel calls release_key once.
+  h.enter_selection()
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":99,\"window_id\":4096,\"bundle_id\":\"win.chrome\",\"app_name\":\"Google Chrome\",\"summary\":\"Submit\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}}" })
+  h.read(true)
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"app\":{\"bundle_id\":\"win.chrome\",\"name\":\"Google Chrome\"},\"window\":{\"title\":\"Docs\"},\"target\":{\"role\":\"AXButton\",\"title\":\"Submit\",\"bounds\":{\"x\":1360,\"y\":100,\"w\":180,\"h\":36}},\"siblings\":[],\"editable\":false,\"has_selection\":false}" })
+  focused_wid.v = h.panel
+  h.cancel()
+  debug_assert(release_calls.v == 1, "active panel holding live focus calls release_key once on cancel: \{release_calls.v}")
+  native_host.window_state_id = prev_win_state_id
+
+  // 7. Windows drag-to-select region emits mode=3 and prepares Selection.png via Station host.
+  let prepared_pngs : Array[Bytes] = []
+  h.prepare_screenshot = fn(_ws, png, done) {
+    prepared_pngs.push(png)
+    done(Ok(comma_protocol::LocalFileBlock::{ local_file_ref: "lf_win_1", display_name: "Selection.png", media_type: "image/png", size: png.length().to_int64() }))
+  }
+  h.enter_selection()
+  h.select_region((1320.0, 80.0, 240.0, 160.0))
+  debug_assert(queue[queue.length() - 1].mode == 3, "Windows region select dispatches mode 3")
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: true, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"aborted\":false,\"protected\":false,\"window_id\":4096,\"screen_context\":{\"app\":{\"bundle_id\":\"win.chrome\",\"name\":\"Google Chrome\"},\"window\":{\"title\":\"Docs\"},\"target\":{\"role\":\"AXRegion\",\"bounds\":{\"x\":1320,\"y\":80,\"w\":240,\"h\":160}},\"siblings\":[]},\"screenshot_png_base64\":\"iVBORw0KGgo=\"}" })
+  debug_assert(h.panel > 0 && prepared_pngs.length() == 1 && h.region_file is Some(_), "Windows region snapshot opens panel and prepares PNG")
+
+  // 8. Windows editable pick wires replace/insert fill-back (mode=5), error surface, and 1200ms auto-close.
+  h.cancel()
+  let now_ms = signals::ref_new(5000L)
+  h.now_ms = fn() { now_ms.v }
+  h.enter_selection()
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":99,\"window_id\":4096,\"bundle_id\":\"win.notepad\",\"app_name\":\"Notepad\",\"summary\":\"Editor\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":1360,\"y\":100,\"w\":320,\"h\":120}}" })
+  h.read(true)
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"app\":{\"bundle_id\":\"win.notepad\",\"name\":\"Notepad\"},\"window\":{\"title\":\"Notes.txt\"},\"target\":{\"role\":\"AXTextArea\",\"selected_text\":\"draft\",\"bounds\":{\"x\":1360,\"y\":100,\"w\":320,\"h\":120}},\"siblings\":[],\"editable\":true,\"has_selection\":true}" })
+  debug_assert(h.state.untracked().editable_mode == "replace" && h.fill_target is Some(_), "Windows editable pick with selection sets replace mode")
+  let st_ans = h.state.untracked().asks("Rewrite").answered("msg_win_fill", "Polished text")
+  h.state.set(st_ans)
+  h.fill_back("msg_win_fill")
+  debug_assert(queue[queue.length() - 1].mode == 5 && queue[queue.length() - 1].text == "Polished text" && h.state.untracked().fill_back_status == "filling", "Windows fill_back enqueues mode=5")
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: true, fill_msg_id: "msg_win_fill", icon_bundle_id: "",
+    raw: "{\"ok\":false,\"clipboard_restored\":true,\"error\":\"clipboard_sensitive\"}" })
+  debug_assert(h.state.untracked().fill_back_status == "failed" && h.state.untracked().fill_back_error == "clipboard_sensitive", "Windows fill_back failure surfaces structured error")
+  h.fill_back("msg_win_fill")
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: true, fill_msg_id: "msg_win_fill", icon_bundle_id: "",
+    raw: "{\"ok\":true,\"clipboard_restored\":true}" })
+  debug_assert(h.state.untracked().fill_back_status == "filled" && h.panel > 0, "Windows fill_back success marks filled and stays open briefly")
+  now_ms.v = 6201L
+  h.sync_from_core()
+  debug_assert(h.panel == 0, "Windows fill_back auto-closes panel after 1200ms")
+
+  // Windows editable insert mode (has_selection=false -> editable_mode=="insert" -> fill_back mode=5).
+  h.enter_selection()
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"pid\":99,\"window_id\":4096,\"bundle_id\":\"win.notepad\",\"app_name\":\"Notepad\",\"summary\":\"Editor\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":1360,\"y\":100,\"w\":320,\"h\":120}}" })
+  h.read(true)
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: true, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+    raw: "{\"app\":{\"bundle_id\":\"win.notepad\",\"name\":\"Notepad\"},\"window\":{\"title\":\"Notes.txt\"},\"target\":{\"role\":\"AXTextArea\",\"bounds\":{\"x\":1360,\"y\":100,\"w\":320,\"h\":120}},\"siblings\":[],\"editable\":true,\"has_selection\":false}" })
+  debug_assert(h.state.untracked().editable_mode == "insert" && h.fill_target is Some(_), "Windows editable pick without selection sets insert mode")
+  let st_ins = h.state.untracked().asks("Draft reply").answered("msg_win_ins", "Inserted text")
+  h.state.set(st_ins)
+  h.fill_back("msg_win_ins")
+  debug_assert(queue[queue.length() - 1].mode == 5 && queue[queue.length() - 1].text == "Inserted text" && h.state.untracked().fill_back_status == "filling", "Windows insert fill_back enqueues mode=5")
+  h.accept(PointEv::{ gen: queue[queue.length() - 1].gen, picking: false, region: false, fill_back: true, fill_msg_id: "msg_win_ins", icon_bundle_id: "",
+    raw: "{\"ok\":true,\"clipboard_restored\":true}" })
+  debug_assert(h.state.untracked().fill_back_status == "filled", "Windows insert fill_back marks filled")
+  h.cancel()
+
+  native_ext.window_set_frame = prev_set_frame
+  h.shutdown()
+  t.dispose()
+}
+
+test "point_ask: shortcut rebind keeps previous key atomically, syncs held conflict and tray hint, startup failure requests frame, and tray enters selection before hiding" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::Windows, false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(cmd, _) { queue.push(cmd) })
+  let hotkey_ops : Array[String] = []
+  let occupied = signals::ref_new("Ctrl+Alt+Space")
+  let frames_requested = signals::ref_new(0)
+  let shells : Array[Shell] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let native = hostapi::host()
+    native.hotkey_set = fn(id, key) {
+      if id == point_ask_hotkey {
+        let ok = key != occupied.v
+        hotkey_ops.push("set:" + key + ":" + ok.to_string())
+        ok
+      } else { true }
+    }
+    native.hotkey_clear = fn(id) { if id == point_ask_hotkey { hotkey_ops.push("clear") } }
+    let prev_req = native.request_frame
+    native.request_frame = fn() { frames_requested.v += 1; prev_req() }
+    let h = install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default_for(comma_app_state::Platform::Windows))
+    h.request_permissions = fn() { 0 }
+    h.locked = fn() { false }; h.revoked = fn() { false }
+    h.cursor = fn() { Some((120.0, 80.0)) }; h.full = fn() { (0.0, 0.0, 800.0, 600.0) }
+    let (updates, _) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+    let sh = install_shell(b, .Staging, "", updates, comma_host::install_mini_app_host(b, windows=false))
+    sh.point_ask = Some(h); shells.push(sh)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let sh = shells[0]
+  let h = match sh.point_ask { Some(host) => host; None => panic("point host") }
+
+  // 1. Startup hotkey registration failure requests a frame immediately so Settings shows unavailable.
+  let before_frames = frames_requested.v
+  h.sync_from_core()
+  debug_assert(!h.hotkey && h.shortcut_status() == "unavailable" && h.held_shortcut() == "", "startup conflict marks unavailable with empty held")
+  debug_assert(frames_requested.v > before_frames, "startup failure requests frame immediately")
+  sh.follow_hotkeys()
+  debug_assert(b.model.pref("pointToAskShortcutStatus", "") == "unavailable", "Settings pref updated to unavailable")
+  debug_assert(sh.tray_extras_now().point_to_ask_hint == "", "tray shows empty when nothing held")
+
+  // 2. Rebind to an available shortcut via Settings; then rebinding to an occupied shortcut calls same-ID hotkey_set
+  // directly (no clear->set gap), keeps Ctrl+Alt+P held, shows Ctrl+Alt+P in tray, marks Settings unavailable, and
+  // refuses assigning Ctrl+Alt+P to app:new-task.
+  occupied.v = "Ctrl+Shift+P"
+  b.act(.Settings(.Do(.SetPref(comma_app_state::point_to_ask_pref, "Ctrl+Alt+P"))))
+  sh.follow_hotkeys()
+  debug_assert(h.hotkey && h.held_shortcut() == "Ctrl+Alt+P" && h.shortcut_status() == "registered", "free key held and registered")
+  debug_assert(b.model.pref("pointToAskShortcutStatus", "") == "registered", "Settings pref reflects registered")
+  debug_assert(b.model.pref(comma_app_state::point_to_ask_held_pref, "") == "Ctrl+Alt+P", "held pref synced")
+
+  hotkey_ops.clear()
+  b.act(.Settings(.Do(.SetPref(comma_app_state::point_to_ask_pref, "Ctrl+Shift+P"))))
+  sh.follow_hotkeys()
+  debug_assert(h.hotkey && h.held_shortcut() == "Ctrl+Alt+P", "previous valid key stays active without clear gap")
+  debug_assert(h.shortcut_status() == "unavailable", "status reports unavailable for requested key")
+  debug_assert(hotkey_ops == ["set:Ctrl+Shift+P:false"], "direct same-ID hotkey_set with no clear gap: " + hotkey_ops.join(", "))
+  debug_assert(b.model.pref("pointToAskShortcutStatus", "") == "unavailable", "Settings pref shows unavailable")
+  debug_assert(b.model.pref(comma_app_state::point_to_ask_held_pref, "") == "Ctrl+Alt+P", "held pref preserves active key")
+  debug_assert(sh.tray_extras_now().point_to_ask_hint == "Ctrl+Alt+P", "tray displays actual held shortcut: " + sh.tray_extras_now().point_to_ask_hint)
+
+  // Recording Ctrl+Alt+P for app:new-task must be refused as a conflict while Ctrl+Alt+P is still held.
+  b.act(.OpenSettings(.KeyboardShortcuts))
+  b.act(.Settings(.Dialog(.Recording("app:new-task"))))
+  b.act(.Key(comma_app_state::key("KeyP", mods="ctrl+alt"), 0.0, false))
+  b.act(.Settings(.ShortcutKeyUp("KeyP")))
+  debug_assert(signals::untracked(fn() { b.model.settings_dialog.get() }) == comma_app_state::SettingsDialog::ShortcutError("app:new-task", "conflict"),
+    "held Point to Ask shortcut refused for app:new-task")
+
+  // P2-2: Once external occupation of Ctrl+Shift+P is released, explicitly re-recording Ctrl+Shift+P retries hotkey_set.
+  occupied.v = ""
+  hotkey_ops.clear()
+  b.act(.Settings(.Dialog(.Recording("point_to_ask"))))
+  b.act(.Key(comma_app_state::key("KeyP", mods="ctrl+shift"), 0.0, false))
+  b.act(.Settings(.ShortcutKeyUp("KeyP")))
+  sh.follow_hotkeys()
+  debug_assert(hotkey_ops == ["set:Ctrl+Shift+P:true"], "explicit re-record retries hotkey_set: " + hotkey_ops.join(", "))
+  debug_assert(h.held_shortcut() == "Ctrl+Shift+P" && h.shortcut_status() == "registered", "re-recorded shortcut now registered")
+  debug_assert(b.model.pref("pointToAskShortcutStatus", "") == "registered" && b.model.pref(comma_app_state::point_to_ask_held_pref, "") == "Ctrl+Shift+P", "Settings prefs synced after retry")
+
+  // 3. Tray PointAsk enters selection before hiding the tray popover (prevents Windows focus handoff race).
+  let order : Array[String] = []
+  let native_ext = hostapi::host_ext()
+  let prev_vis = native_ext.window_set_visible
+  native_ext.window_set_visible = fn(wid : Int, vis : Bool) {
+    if wid == sh.tray.wid && !vis { order.push("tray_hide") }
+    prev_vis(wid, vis)
+  }
+  let orig_front = h.front_no_activate
+  h.front_no_activate = fn(wid) { order.push("pa_front"); orig_front(wid) }
+  let tray_wid = ui::window_open_here(tray_menu_spec(0.0, 0.0, 200.0, 200.0))
+  sh.tray.open = true
+  sh.tray.wid = tray_wid
+  sh.tray_action(.PointAsk)
+  native_ext.window_set_visible = prev_vis
+  debug_assert(h.overlay > 0 && !sh.tray.open, "tray action opened overlay and hid tray")
+  debug_assert(order == ["pa_front", "tray_hide"], "enter_selection runs before tray.hide: " + order.join(", "))
+
+  h.shutdown()
+  t.dispose()
 }

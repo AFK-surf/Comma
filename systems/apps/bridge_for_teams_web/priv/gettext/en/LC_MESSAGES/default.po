@@ -3104,3 +3104,30 @@ msgstr ""
 
 msgid "Reload the skill and try again."
 msgstr ""
+
+msgid "Could not run Slack bot checks."
+msgstr ""
+
+msgid "Complete the Slack OAuth install before listing public channels."
+msgstr ""
+
+msgid "Slack channel listing is not available on this Salix runtime."
+msgstr ""
+
+msgid "Select at most 10 Slack channels per batch."
+msgstr ""
+
+msgid "Provide between 1 and 10 valid Slack channel IDs."
+msgstr ""
+
+msgid "Complete the Slack OAuth install before joining channels."
+msgstr ""
+
+msgid "Slack channel join is not available on this Salix runtime."
+msgstr ""
+
+msgid "Slack channel listing is temporarily unavailable. Retry shortly."
+msgstr ""
+
+msgid "Slack channel join is temporarily unavailable. Retry shortly."
+msgstr ""

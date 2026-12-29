@@ -102,13 +102,44 @@ pub enum PointAnswer {
 // Read it on revision changes. A previous turn cannot finish this one.
 pub struct PointTurn {
   before : Map[String, Bool]
+  before_seq : Int64
   pub mut current_turn_msg_id : String
 }
 
-pub fn PointTurn::new(rows : Array[ChatRow]) -> PointTurn {
+pub fn point_before_snapshot(rows : Array[ChatRow]) -> Map[String, Bool] {
   let before : Map[String, Bool] = Map::new()
   for row in rows { match row { ChatRow::Message(m) => before.set(m.message_id, true); _ => () } }
-  PointTurn::{ before, current_turn_msg_id: "" }
+  before
+}
+
+pub fn point_max_seq(rows : Array[ChatRow]) -> Int64 {
+  let mut max_seq = 0L
+  for row in rows {
+    match row {
+      ChatRow::Message(m) => {
+        let s = m.seq.unwrap_or(0L)
+        if s > max_seq { max_seq = s }
+      }
+      _ => ()
+    }
+  }
+  max_seq
+}
+
+pub fn PointTurn::new(rows : Array[ChatRow]) -> PointTurn {
+  PointTurn::{ before: point_before_snapshot(rows), before_seq: point_max_seq(rows), current_turn_msg_id: "" }
+}
+
+pub fn PointTurn::from_before(before : Map[String, Bool], before_seq~ : Int64 = 0L) -> PointTurn {
+  PointTurn::{ before, before_seq, current_turn_msg_id: "" }
+}
+
+pub fn PointTurn::before_ids(self : PointTurn) -> Map[String, Bool] {
+  self.before
+}
+
+pub fn PointTurn::before_max_seq(self : PointTurn) -> Int64 {
+  self.before_seq
 }
 
 pub fn PointTurn::answer(self : PointTurn, rows : Array[ChatRow], session : Array[String],
@@ -163,6 +194,294 @@ pub fn PointTurn::answer(self : PointTurn, rows : Array[ChatRow], session : Arra
 }
 
 ///|
+/// One question asked in a Point-to-Ask panel session (monotonic UI id, prompt text, optional server-confirmed id,
+/// and the message snapshot + max seq floor captured when this question was first sent).
+pub struct PointQuestion {
+  pub ui_id : String
+  pub text : String
+  pub server_msg_id : Option[String]
+  pub before : Map[String, Bool]
+  pub before_max_seq : Int64
+}
+
+///|
+/// One item in the projected Point-to-Ask transcript: either a user question or an immutable assistant reply.
+#derive(Eq)
+pub struct PointProjectedItem {
+  pub id : String
+  pub mine : Bool
+  pub text : String
+}
+
+///|
+/// Pure deterministic projection of a Point-to-Ask panel session over immutable Home + followed thread rows and activity.
+#derive(Eq)
+pub struct PointSessionProjection {
+  pub items : Array[PointProjectedItem]
+  pub awaiting : Bool
+  pub mixed_pending : Bool
+  pub draft_text : String
+  pub activity_summary : Option[String]
+  pub notice : Option[Bool]
+  pub latest_reply_id : Option[String]
+}
+
+fn point_msg_order_gt(a_seq : Int64, a_id : String, b_seq : Int64, b_id : String) -> Bool {
+  a_seq > b_seq || (a_seq == b_seq && a_id > b_id)
+}
+
+fn point_sort_replies(list : Array[comma_protocol::SalixMessage]) -> Unit {
+  let n = list.length()
+  let mut i = 1
+  while i < n {
+    let cur = list[i]
+    let cur_seq = cur.seq.unwrap_or(0L)
+    let mut j = i
+    while j > 0 {
+      let prev = list[j - 1]
+      let prev_seq = prev.seq.unwrap_or(0L)
+      if point_msg_order_gt(prev_seq, prev.message_id, cur_seq, cur.message_id) {
+        list[j] = prev
+        j -= 1
+      } else {
+        break
+      }
+    }
+    list[j] = cur
+    i += 1
+  }
+}
+
+///|
+/// Project all confirmed questions and their immutable assistant replies (ordered by `(seq, message_id)` per question,
+/// deduplicated by `message_id`), plus live streaming draft/activity/mixed attribution for the latest confirmed question.
+pub fn project_point_session(
+  before : Map[String, Bool],
+  questions : Array[PointQuestion],
+  rows : Array[ChatRow],
+  activity~ : Option[comma_protocol::ChatActivity] = None,
+  failed~ : Bool = false,
+) -> PointSessionProjection {
+  let q_count = questions.length()
+  if q_count == 0 {
+    return PointSessionProjection::{
+      items: [],
+      awaiting: false,
+      mixed_pending: false,
+      draft_text: "",
+      activity_summary: None,
+      notice: None,
+      latest_reply_id: None,
+    }
+  }
+  let q_index_by_id : Map[String, Int] = Map::new()
+  let replies_by_q : Array[Array[comma_protocol::SalixMessage]] = []
+  for i in 0..<q_count {
+    replies_by_q.push([])
+    match questions[i].server_msg_id {
+      Some(sid) if sid != "" => q_index_by_id.set(sid, i)
+      _ => ()
+    }
+  }
+  let latest_idx = q_count - 1
+  let latest_id = match questions[latest_idx].server_msg_id {
+    Some(id) if id != "" => id
+    _ => ""
+  }
+  let latest_before = questions[latest_idx].before
+  let mut latest_q_row_seq = 0L
+  if latest_id != "" {
+    for row in rows {
+      match row {
+        ChatRow::Message(m) if m.message_id == latest_id => {
+          let s = m.seq.unwrap_or(0L)
+          if s > latest_q_row_seq { latest_q_row_seq = s }
+        }
+        _ => ()
+      }
+    }
+  }
+  let latest_floor_seq = if questions[latest_idx].before_max_seq > latest_q_row_seq {
+    questions[latest_idx].before_max_seq
+  } else {
+    latest_q_row_seq
+  }
+  let seen_msg : Map[String, Bool] = Map::new()
+  let mut max_exact_latest : Option[(Int64, String)] = None
+  let mut max_mixed_latest : Option[(Int64, String)] = None
+  let mut max_unknown_latest : Option[(Int64, String)] = None
+  let update_max = fn(cur : Option[(Int64, String)], seq : Int64, id : String) -> Option[(Int64, String)] {
+    match cur {
+      None => Some((seq, id))
+      Some((cs, cid)) => if point_msg_order_gt(seq, id, cs, cid) { Some((seq, id)) } else { cur }
+    }
+  }
+  for row in rows {
+    match row {
+      ChatRow::Message(m) if !m.is_user() && m.shown_in_transcript() && before.get(m.message_id).is_none() => {
+        if seen_msg.get(m.message_id).is_some() { continue }
+        seen_msg.set(m.message_id, true)
+        let seq = m.seq.unwrap_or(0L)
+        let ids = m.source_message_ids()
+        if ids.length() == 0 {
+          let older_than_floor = match m.seq {
+            Some(ms) if latest_floor_seq > 0L && ms <= latest_floor_seq => true
+            _ => false
+          }
+          if !older_than_floor && latest_before.get(m.message_id).is_none() {
+            max_unknown_latest = update_max(max_unknown_latest, seq, m.message_id)
+          }
+          continue
+        }
+        let mut best_q = -1
+        let mut has_outside = false
+        for src in ids {
+          match q_index_by_id.get(src) {
+            Some(idx) => if idx > best_q { best_q = idx }
+            None => has_outside = true
+          }
+        }
+        if best_q < 0 { continue }
+        if has_outside {
+          if latest_id != "" && ids.contains(latest_id) {
+            max_mixed_latest = update_max(max_mixed_latest, seq, m.message_id)
+          }
+          continue
+        }
+        replies_by_q[best_q].push(m)
+        if best_q == latest_idx {
+          max_exact_latest = update_max(max_exact_latest, seq, m.message_id)
+        }
+      }
+      _ => ()
+    }
+  }
+  let items : Array[PointProjectedItem] = []
+  for i in 0..<q_count {
+    let q = questions[i]
+    items.push(PointProjectedItem::{ id: q.ui_id, mine: true, text: q.text })
+    point_sort_replies(replies_by_q[i])
+    for m in replies_by_q[i] {
+      items.push(PointProjectedItem::{ id: m.message_id, mine: false, text: m.visible_text() })
+    }
+  }
+  let latest_replies = replies_by_q[latest_idx]
+  let latest_reply_id = if latest_replies.length() > 0 {
+    Some(latest_replies[latest_replies.length() - 1].message_id)
+  } else {
+    None
+  }
+  if failed {
+    return PointSessionProjection::{
+      items,
+      awaiting: false,
+      mixed_pending: false,
+      draft_text: "",
+      activity_summary: None,
+      notice: None,
+      latest_reply_id,
+    }
+  }
+  if latest_id == "" {
+    return PointSessionProjection::{
+      items,
+      awaiting: true,
+      mixed_pending: false,
+      draft_text: "",
+      activity_summary: None,
+      notice: None,
+      latest_reply_id: None,
+    }
+  }
+  let newer_than_exact_latest = fn(cand : Option[(Int64, String)]) -> Bool {
+    match cand {
+      None => false
+      Some((cs, cid)) =>
+        match max_exact_latest {
+          None => true
+          Some((es, eid)) => point_msg_order_gt(cs, cid, es, eid)
+        }
+    }
+  }
+  let notice : Option[Bool] = if newer_than_exact_latest(max_mixed_latest) {
+    Some(true)
+  } else if newer_than_exact_latest(max_unknown_latest) {
+    Some(false)
+  } else {
+    None
+  }
+  if notice.is_some() {
+    return PointSessionProjection::{
+      items,
+      awaiting: false,
+      mixed_pending: false,
+      draft_text: "",
+      activity_summary: None,
+      notice,
+      latest_reply_id,
+    }
+  }
+  let mut draft : Option[comma_protocol::AssistantDraft] = None
+  for row in rows {
+    match row {
+      ChatRow::Draft(d) if d.source_message_ids.contains(latest_id) && draft.is_none() => {
+        draft = Some(d)
+      }
+      _ => ()
+    }
+  }
+  let act = match activity {
+    Some(a) if a.source_message_ids.contains(latest_id) => Some(a)
+    _ => None
+  }
+  let mut is_mixed_pending = false
+  match draft {
+    Some(d) => {
+      for src in d.source_message_ids {
+        if q_index_by_id.get(src).is_none() { is_mixed_pending = true; break }
+      }
+    }
+    None => ()
+  }
+  if !is_mixed_pending {
+    match act {
+      Some(a) => {
+        for src in a.source_message_ids {
+          if q_index_by_id.get(src).is_none() { is_mixed_pending = true; break }
+        }
+      }
+      None => ()
+    }
+  }
+  let awaiting = latest_replies.length() == 0
+  if is_mixed_pending {
+    return PointSessionProjection::{
+      items,
+      awaiting,
+      mixed_pending: true,
+      draft_text: "",
+      activity_summary: None,
+      notice: None,
+      latest_reply_id,
+    }
+  }
+  let draft_text = match draft { Some(d) => d.text; None => "" }
+  let activity_summary = match act {
+    Some(a) if a.summary_class == "public" && a.summary != "" => Some(a.summary)
+    _ => None
+  }
+  PointSessionProjection::{
+    items,
+    awaiting,
+    mixed_pending: false,
+    draft_text,
+    activity_summary,
+    notice: None,
+    latest_reply_id,
+  }
+}
+
+///|
 /// Anchored editable target mode for Point-to-Ask one-click fill-back (1:1 with Electron `editableTarget.mode`).
 #derive(Eq)
 pub enum PointEditableMode {
@@ -188,10 +507,11 @@ pub struct PointFillState {
   pub mut status : PointFillStatus
   pub mut auto_close_at_ms : Option[Int64]
   pub mut auto_close_msg_id : String
+  pub mut suppress_auto_close : Bool
 }
 
 pub fn PointFillState::new() -> PointFillState {
-  PointFillState::{ mode: None, status: PointFillStatus::Idle, auto_close_at_ms: None, auto_close_msg_id: "" }
+  PointFillState::{ mode: None, status: PointFillStatus::Idle, auto_close_at_ms: None, auto_close_msg_id: "", suppress_auto_close: false }
 }
 
 pub fn PointFillState::mode_str(self : PointFillState) -> String {
@@ -215,12 +535,20 @@ pub fn PointFillState::clear(self : PointFillState) -> Unit {
   self.status = PointFillStatus::Idle
   self.auto_close_at_ms = None
   self.auto_close_msg_id = ""
+  self.suppress_auto_close = false
 }
 
 pub fn PointFillState::on_new_question(self : PointFillState) -> Unit {
   self.status = PointFillStatus::Idle
   self.auto_close_at_ms = None
   self.auto_close_msg_id = ""
+  self.suppress_auto_close = false
+}
+
+pub fn PointFillState::cancel_auto_close(self : PointFillState) -> Unit {
+  self.auto_close_at_ms = None
+  self.auto_close_msg_id = ""
+  self.suppress_auto_close = true
 }
 
 pub fn PointFillState::can_start(self : PointFillState, msg_id : String, text : String, busy : Bool) -> Bool {
@@ -239,6 +567,7 @@ pub fn PointFillState::begin(self : PointFillState, msg_id : String, text : Stri
   }
   self.auto_close_at_ms = None
   self.auto_close_msg_id = ""
+  self.suppress_auto_close = false
   self.status = PointFillStatus::Filling(msg_id)
   true
 }
@@ -254,8 +583,13 @@ pub fn PointFillState::finish(self : PointFillState, msg_id : String, ok : Bool,
   }
   if ok {
     self.status = PointFillStatus::Filled(msg_id)
-    self.auto_close_at_ms = Some(now_ms + 1200L)
-    self.auto_close_msg_id = msg_id
+    if !self.suppress_auto_close {
+      self.auto_close_at_ms = Some(now_ms + 1200L)
+      self.auto_close_msg_id = msg_id
+    } else {
+      self.auto_close_at_ms = None
+      self.auto_close_msg_id = ""
+    }
   } else {
     let err = if error == "" { "paste_failed" } else { error }
     self.status = PointFillStatus::Failed(msg_id, err)

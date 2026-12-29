@@ -4,3 +4,4 @@
 # release's owner approves, after checking the commit's ancestry from the released commit and its whole diff (workflows,
 # packaging scripts and dependencies included).
 2.0.0-pion.3 00165cfc92eaf0a06309efaf6069abe752effd8d
+2.0.0-pion.8 3e580a84ad4d9dd39f08f724f80a816a5ad0b776

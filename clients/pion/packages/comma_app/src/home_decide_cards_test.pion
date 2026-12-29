@@ -1,0 +1,1354 @@
+// To decide in Home's left column (home_decide.pion, home_decide_cards.pion), its cards as the reader sees and works them. What
+// they share with the reel's is held by the reel's own tests.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn look_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() <= 1.0
+}
+
+fn drive_menu_names(t : ui::Tester) -> String {
+  let menus : Array[String] = []
+  for n in t.all(view::Role::Menu) { menus.push(n.label) }
+  menus.join(",")
+}
+
+fn decide_with(items : Array[comma_app_state::RoutineItem]) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", items)])))
+  t.run_shown(400.0)
+  open_decide_pane(t, m)
+  (m, fx, t)
+}
+
+// (the real Home's decisions, opened from the greeting's count)
+fn open_decide_pane(t : ui::Tester, m : comma_app_state::AppModel) -> Unit {
+  hd_press(t, decide_words(m))
+  t.run_shown(400.0)
+  debug_assert(decides(t), "the decisions open: " + hd_words(t).join(" | "))
+}
+
+// (Home's Spaces read, nothing of the reader's own on them yet)
+fn hr_spaces_read(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::first(), true, 0, "0f3c9a77")))
+}
+
+// (the column's right edge)
+fn look_edge(t : ui::Tester) -> Double {
+  let r = t.get(view::Role::Button, label=msg("home_review_refresh_briefing")).rect
+  r.0 + r.2 + comma_tokens::space_xl
+}
+
+// (the real Home, its left column open on `items`)
+fn look_decide(m : comma_app_state::AppModel, items : Array[comma_app_state::RoutineItem], dark~ : Bool = false) -> ui::Tester {
+  let t = hd_page(m)
+  comma_ui::set_dark(Some(dark))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed(items)))
+  t.run_for(400.0)
+  open_decide_pane(t, m)
+  t.move_to(5.0, 5.0)
+  t.run_for(400.0)
+  t
+}
+
+// (the smallest ground round the middle of `d` that `fits`; None there is none)
+fn look_round(t : ui::Tester, d : view::Drawn, fits : (view::Drawn) -> Bool) -> Option[view::Drawn] {
+  let (cx, cy) = (d.x + d.w / 2.0, d.y + d.h / 2.0)
+  let mut best : Option[view::Drawn] = None
+  for g in t.drawn() {
+    if g.ground != 0L && g.alpha > 0.9 && g.x <= cx && cx <= g.x + g.w && g.y <= cy && cy <= g.y + g.h && fits(g) {
+      match best {
+        Some(b) if b.w * b.h <= g.w * g.h => ()
+        _ => best = Some(g)
+      }
+    }
+  }
+  best
+}
+
+// (the card `d` is on; the widgets are a little to the left under it, unseen)
+fn look_sheet(t : ui::Tester, d : view::Drawn) -> view::Drawn {
+  match look_round(t, d, fn(g) { g.radius == decide_corner && g.w > 320.0 }) {
+    Some(s) => s
+    None => { debug_assert(false, "no card round " + d.words); d }
+  }
+}
+
+// (the part that says `words` in the column)
+fn look_decide_words(t : ui::Tester, words : String) -> view::Drawn {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.9 && d.x + d.w <= look_edge(t) {
+      return d
+    }
+  }
+  debug_assert(false, "not on the card: " + words + " in " + hd_words(t).join(" | "))
+  t.drawn()[0]
+}
+
+// (the button whose words hold `words`)
+fn menu_button_with(t : ui::Tester, words : String) -> String {
+  for b in t.all(view::Role::Button) {
+    if b.label.contains(words) { return b.label }
+  }
+  abort("no button says " + words)
+}
+
+// (the cards the decisions draw, side by side for the tests that read several at once: the briefing's rows as
+// `deck_routine_card_live` from x 0, 560 wide, and the Tasks waiting for review as `deck_task_card` in a column of
+// their own from x 800, the first eight reading their result at once)
+fn decide_task_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0, dark~ : Bool = false, card_h~ : Double = 420.0) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(dark))
+  ui::set_pointing(None)
+  let open_task = fn(id : String) {
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(id))))
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    follow_device_prefs(root, m)
+    let layer = own_layer(root, None)
+    let f = Frame::{ layer, model: m }
+    let local = DeckLocal::new()
+    let _ = root.box(fn(row : view::View) -> Unit {
+      let _ = row.fill().row(view::Live::Is(true))
+      let _ = row.box(fn(left : view::View) -> Unit {
+        let _ = left.width(view::Live::Is(Some(560.0))).shrink(view::Live::Is(0.0))
+        let _ = comma_ui::scroll_area_node(left, fn(col : view::View) {
+          let _ = col.gap(view::Live::Is(comma_tokens::space_2xl))
+          col.each(fn() { deck_routines(m) }, fn(r : (String, comma_app_state::RoutineItem)) { r.1.id }, fn(c : view::View, item : signals::Signal[(String, comma_app_state::RoutineItem)]) {
+            // (a card fills its holder: a box of its own size here)
+            let _ = c.height(view::Live::Is(Some(card_h))).shrink(view::Live::Is(0.0))
+            let _ = decide_routine_card(c, f, fn() { item.get() }, local~)
+          })
+        })
+      })
+      let _ = row.box(fn(g : view::View) -> Unit { let _ = g.width(view::Live::Is(Some(240.0))).shrink(view::Live::Is(0.0)) })
+      let _ = row.box(fn(side : view::View) -> Unit {
+        let _ = side.width(view::Live::Is(Some(560.0))).shrink(view::Live::Is(0.0))
+        let _ = comma_ui::scroll_area_node(side, fn(col : view::View) {
+          let _ = col.gap(view::Live::Is(comma_tokens::space_2xl))
+          col.each(fn() { m.review_tasks() }, fn(tk : comma_app_state::TaskItem) { tk.id }, fn(r : view::View, item : signals::Signal[comma_app_state::TaskItem]) {
+            let _ = r.height(view::Live::Is(Some(card_h))).shrink(view::Live::Is(0.0))
+            r.switch_by(fn() { item.get() }, fn(c : view::View, tk : comma_app_state::TaskItem) -> Unit {
+              let mut idx = 0
+              for rt in signals::untracked(fn() { m.review_tasks() }) {
+                if rt.id == tk.id {
+                  break
+                }
+                idx += 1
+              }
+              let _ = decide_task_card(c, f, tk, open_task~, eager=idx < 8)
+            })
+          })
+        })
+      })
+    })
+  }, w~, h~, dark~, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(600.0)
+  t
+}
+
+// (the first Space with a theme its reader chose: without one it is as light or dark as the app)
+fn themed_home(m : comma_app_state::AppModel) -> Unit {
+  let first = comma_app_state::HomeLayout::first()
+  let spaces = [comma_app_state::HomeSpace::{ ..first.home(), theme: comma_app_state::SpaceTheme::plain() }]
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..first, spaces }, true, 0, "dev")))
+}
+
+test "Home Spaces: Home: the briefing's rows in the decisions; an action handles its row, Leave it dismisses one, Refresh asks once" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(!decides(t), "no briefing: no decisions")
+  let reply = comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "Draft a reply", prompt: "Draft a reply to the release thread", href: "" }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(briefing([routine("r1", "Reply to the release thread", Some(reply)), routine("r2", "Review the roadmap", None)])))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=decide_words(m))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Reply to the release thread") && shows(t, "Draft a reply"), "rows: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label="Draft a reply")
+  t.run_for(400.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "Help me with: Draft a reply to the release thread (Today)")), "its prompt sent to the Router")
+  debug_assert(fx.contains(comma_app_state::Effect::HandleRecommendation("src-r1", "https://example.com/r1")) && !shows(t, "Reply to the release thread"), "handled: gone")
+  // (Leave it dismisses the remaining row)
+  t.click(view::Role::Button, label=msg("home_deck_action_done"))
+  t.run_for(400.0)
+  debug_assert(!shows(t, "Review the roadmap") && !fx.contains(comma_app_state::Effect::DismissRecommendation("src-r2", "https://example.com/r2")), "gone, held for Undo")
+  t.run_for(5300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::DismissRecommendation("src-r2", "https://example.com/r2")), "dismissed")
+  m.act(comma_app_state::AppAction::RecommendationDismissSettled)
+  debug_assert(m.recommendations.get().cards.length() == 0, "every row gone: nothing left of it")
+  t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
+  t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
+  t.run_for(200.0)
+  let mut asked = 0
+  for e in fx {
+    if e == comma_app_state::Effect::RefreshRecommendations {
+      asked += 1
+    }
+  }
+  debug_assert(asked == 1 && m.recommendations.get().refreshing, "one refresh while one runs: \{asked}")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), refreshing: false, failure: "rate_limited" }))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("recommendations_rate_limited")), "the hourly budget said")
+  t.dispose()
+}
+
+test "Home Spaces: auditR2Desk team shows the NeedsReview card in the decisions with no personal routine" {
+  let tasks = comma_app_state::fixture_tasks()
+  let m = comma_app_state::AppModel::new(tasks=tasks)
+  spaces_on(m)
+  m.workspace_team.set(true)
+  let t = fr_page(m)
+  fr_press(t, decide_words(m))
+  t.run_for(400.0)
+  let title = "冒烟任务"
+  let mut has_fixture = false
+  for row in m.tasks.get() {
+    if row.state == comma_app_state::TaskState::NeedsReview && row.title == title { has_fixture = true }
+  }
+  debug_assert(has_fixture, "Team review fixture present in model")
+  debug_assert(fr_shows(t, title), "TEAM_REVIEW_CARD_ABSENT")
+  t.dispose()
+}
+
+test "Home Spaces: auditR3Delta Team initially requests no more than eight previews" {
+  let base = comma_app_state::fixture_tasks()[0]
+  let ts : Array[comma_app_state::TaskItem] = []
+  for i in 0..<12 {
+    let name = "review-" + i.to_string()
+    ts.push(comma_app_state::TaskItem::{ ..base, id: name, title: name, state: comma_app_state::TaskState::NeedsReview, report: "" })
+  }
+  let m = comma_app_state::AppModel::new(tasks=ts)
+  spaces_on(m)
+  m.workspace_team.set(true)
+  let ids : Array[String] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { match e {
+    comma_app_state::Effect::More(comma_app_state::MoreCmd::LoadTaskPreview(id)) => if !ids.contains(id) { ids.push(id) }
+    _ => ()
+  } })
+  let t = fr_page(m)
+  fr_press(t, decide_words(m))
+  t.run_for(400.0)
+  debug_assert(ids.length() > 0 && ids.length() <= 8, "INITIAL_PREVIEW_COUNT=" + ids.length().to_string())
+  t.dispose()
+}
+
+test "Home Spaces: focused context menu: Home cards leave the footer and the deck controls alone" {
+  for by_f10 in [true, false] {
+    let (_m, _fx, t) = decide_with([hd_row("a", "Design", "https://example.com/a")])
+    home_menu_url(t, msg("home_deck_action_done"), by_f10, "")
+    home_menu_url(t, msg("home_review_refresh_briefing"), by_f10, "")
+    t.dispose()
+  }
+}
+
+test "Home Spaces: focused context menu: the focused card source wins even with the pointer over its footer" {
+  for by_f10 in [true, false] {
+    let a = hd_row("a", "Design", "https://example.com/a")
+    let b = td_brief_row()
+    let (_m, _fx, t) = decide_with([a, b])
+    // (the first card's)
+    let done = t.all(view::Role::Button, label=msg("home_deck_action_done"))[0].rect
+    t.move_to(done.0 + done.2 / 2.0, done.1 + done.3 / 2.0)
+    let source = msg("mail_preview_open_in", args=[("provider", "Gmail")])
+    home_menu_url(t, source, by_f10, a.source_url)
+    home_menu_url(t, menu_button_with(t, "Slack"), by_f10, b.source_url)
+    t.dispose()
+  }
+}
+
+test "Home Spaces: Home greeting: with nothing to decide its line is still a button that opens the decisions, the left rail expanded or folded" {
+  for folded in [false, true] {
+    for made in [false, true] {
+      let m = comma_app_state::AppModel::new(tasks=[])
+      spaces_on(m)
+      let t = hd_page(m)
+      if made {
+        m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([])))
+      }
+      if folded {
+        m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::home_greet_collapsed_pref, "true"))))
+      }
+      t.run_for(600.0)
+      if folded {
+        // (its column folded away: the pill over the chat)
+        t.run_for(600.0)
+        hd_press(t, msg("home_deck_title"))
+        t.run_for(400.0)
+        debug_assert(decides(t), "the window opens from the pill, briefed \{made}")
+        t.dispose()
+        continue
+      }
+      let label = msg("home_decide_none")
+      debug_assert(decide_words(m) == label, "its words: " + decide_words(m))
+      debug_assert(hd_shows(t, label), "drawn, briefed \{made}: " + hd_words(t).join(" | "))
+      hd_press(t, label)
+      t.run_for(400.0)
+      debug_assert(decides(t), "the window opens, briefed \{made}")
+      t.dispose()
+    }
+  }
+}
+
+test "decision card: its surface and its source button open the source beside Home, never the system's browser" {
+  let url = "https://mail.google.com/mail/u/0/#inbox/m1"
+  for way in ["surface", "source"] {
+    let row = hd_row("r", "Contract for Dana", url)
+    let (m, fx, t) = decide_with([comma_app_state::RoutineItem::{ ..row, detail: comma_app_state::RoutineDetail::{ ..row.detail, connection_id: "conn_2" } }])
+    if way == "surface" {
+      let (x, y) = td_at(t, "Dana: can you take a look?")
+      t.tap(x, y)
+    } else {
+      t.click(view::Role::Button, label=msg("mail_preview_open_in", args=[("provider", "Gmail")]))
+    }
+    t.run_for(500.0)
+    debug_assert(m.right_sidebar_open.get() && m.sidebar.tabs.get().contains(comma_app_state::SideTab::Link(comma_app_state::LinkTab::{ kind: "mail", href: url, source: "conn_2", title: "" })), "the email in the sidebar by the " + way)
+    debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadLink(url, "conn_2", false)))), "read through the card's own connection by the " + way)
+    debug_assert(!hb_opened_outside(fx) && m.route.get() == comma_app_state::Route::Home, "Home stays, nothing handed to the system by the " + way)
+    t.dispose()
+  }
+}
+
+test "Home Spaces: decision window's keys: Shift leaves them their act; Ctrl, Alt and Meta give them to their shortcuts" {
+  let (m, _fx, t) = decide_with([hd_row("r-1", "First", "https://example.com/1"), hd_row("r-2", "Second", "https://example.com/2")])
+  for mods in [ui::mod_ctrl, ui::mod_alt, ui::mod_cmd] {
+    t.key(1101, mods~)
+    t.run_shown(400.0)
+    debug_assert(deck_count(m) == 2, "not the decisions' with mods \{mods}")
+  }
+  t.key(1101, mods=ui::mod_shift_key)
+  t.run_shown(400.0)
+  debug_assert(deck_count(m) == 1, "Shift and E leave the card")
+  t.dispose()
+}
+
+test "Home Spaces: View › Routines and the palette's: Home and its decisions, from another page once Home shows, on Home at once; Home alone never opens them" {
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  more_fed(m, comma_app_state::MoreFeed::Abilities([comma_app_state::app_menu]))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [hd_row("r-1", "Reply to Lin", "https://mail.example.com/1")])])))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let t = hd_page(m)
+  let shown = fn() { decides(t) }
+  let shut = fn() {
+    t.key(ui::key_escape)
+    t.run_for(500.0)
+    debug_assert(!shown(), "closed")
+  }
+  debug_assert(!shown() && m.route.get() != comma_app_state::Route::Home, "on Drive")
+  m.act(comma_app_state::AppAction::AppMenu("go-routines"))
+  t.run_for(700.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Home && shown() && hd_shows(t, "Reply to Lin"), "from Drive: " + hd_words(t).join(" | "))
+  shut()
+  m.act(comma_app_state::AppAction::AppMenu("go-routines"))
+  t.run_for(700.0)
+  debug_assert(shown(), "on Home already")
+  shut()
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_for(700.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(700.0)
+  debug_assert(!shown(), "Home by itself opens nothing")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  t.run_for(700.0)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteMenu(comma_app_state::MenuCommand::GoRoutines)))
+  t.run_for(700.0)
+  debug_assert(shown() && m.palette.get() is None, "from the palette")
+  t.dispose()
+}
+
+test "a decision card fills the column; its head says glyph, source and channel on one line, its title under them" {
+  for dark in [false, true] {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    spaces_on(m)
+    let t = look_decide(m, [td_brief_row()], dark~)
+    let name = look_decide_words(t, "Slack")
+    let channel = look_decide_words(t, "#launch")
+    let title = look_decide_words(t, "Answer Kai about the launch")
+    let sheet = look_sheet(t, title)
+    debug_assert(sheet.x + sheet.w <= look_edge(t) && sheet.h <= 900.0 * 0.72 + 1.0, "the card in the column: \{sheet.w} \{sheet.h}")
+    // (its mark, 16, before the name at the card's edge)
+    debug_assert(look_near(name.x, sheet.x + decide_pad + comma_tokens::space_xl + comma_tokens::space_md), "the name after its mark: \{name.x - sheet.x}")
+    debug_assert(look_near(title.x, sheet.x + decide_pad) && title.y >= name.y + name.h && title.y <= sheet.y + decide_pad + 40.0, "the title close under them, from the card's edge: \{title.y - sheet.y}")
+    debug_assert(channel.x > name.x + name.w && channel.ink != name.ink, "the channel after the name, quieter")
+    debug_assert(name.words_look.size == comma_tokens::type_scale_text_sm.size && name.words_look.weight == comma_tokens::weight_medium && name.ink != title.ink, "the name text-sm medium, quieter than the title")
+    debug_assert(title.words_look.size == name.words_look.size && title.words_look.weight == comma_tokens::weight_medium && title.words_look.max_lines == 4, "the title no larger than the name, medium, four lines")
+    t.move_to(name.x + name.w / 2.0, name.y + name.h / 2.0)
+    t.run_for(900.0)
+    debug_assert(hd_shows(t, msg("mail_preview_open_in", args=[("provider", "Slack (#launch)")])), "where it opens, under the pointer: " + hd_words(t).join(" | "))
+    t.dispose()
+  }
+  comma_ui::set_dark(Some(false))
+}
+
+test "a Task's card says Task and when it last changed in its head, under them its result, Details and Mark as done in its foot" {
+  let m = comma_app_state::AppModel::new(tasks=[td_task("t-1", "Ship the release notes", "All notes are drafted.")])
+  spaces_on(m)
+  m.workspace_team.set(true)
+  let t = hd_page(m)
+  open_decide_pane(t, m)
+  t.run_for(400.0)
+  let source = look_decide_words(t, msg("home_review_task_source"))
+  let title = look_decide_words(t, "Ship the release notes")
+  let body = look_decide_words(t, "All notes are drafted.")
+  debug_assert(source.y < title.y && title.y < body.y && look_near(body.y - title.y - title.h, comma_tokens::space_lg), "head, title, result: \{body.y - title.y - title.h}")
+  let mut time : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.words != "" && d.words != "·" && d.x > source.x + source.w && d.x < look_edge(t) && look_near(d.y + d.h / 2.0, source.y + source.h / 2.0) {
+      time = Some(d)
+    }
+  }
+  debug_assert(time is Some(_), "its time after the name: " + hd_words(t).join(" | "))
+  let details = t.get(view::Role::Button, label=msg("home_review_task_details")).rect
+  let done = t.get(view::Role::Button, label=msg("home_review_action_approve_task")).rect
+  debug_assert(details.0 < done.0 && look_near(done.0 + done.2, look_sheet(t, title).x + look_sheet(t, title).w - decide_pad) && look_near(done.3, deck_control) && look_near(details.3, deck_control), "Details first, Mark as done at the end, 32 high: \{done.0 + done.2}")
+  t.dispose()
+}
+
+test "Home Spaces: a decision's options stand on one track, the chosen one raised; the words that go out keep one height under them" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = look_decide(m, [td_brief_row()])
+  let friday = look_decide_words(t, "Friday")
+  let team = look_decide_words(t, "Ask the team")
+  let track = match look_round(t, team, fn(g) { g.x <= friday.x && g.h < 60.0 }) { Some(d) => d; None => { debug_assert(false, "a track round both"); team } }
+  debug_assert(track.x <= friday.x && team.x + team.w <= track.x + track.w && look_near(track.h, deck_control) && track.w < 400.0, "round both, as wide as they need: \{track.w} \{track.h}")
+  let raised = fn(w : String) -> Bool {
+    match look_round(t, look_decide_words(t, w), fn(g) { look_near(g.h, deck_control - 4.0) }) { Some(d) => d.w < 200.0; None => false }
+  }
+  debug_assert(raised("Friday") && !raised("Ask the team"), "Friday raised")
+  let at = track.y
+  t.tap_text("Ask the team")
+  t.run_for(400.0)
+  debug_assert(raised("Ask the team") && !raised("Friday"), "then the other")
+  debug_assert(look_near(look_decide_words(t, "Ask the team").y, team.y) && at <= team.y, "the options where they were, though it has no words of its own")
+  t.dispose()
+}
+
+test "a decision's header holds Leave it on the provenance row and its foot is one unified row" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = look_decide(m, [td_brief_row()])
+  let sheet = look_sheet(t, look_decide_words(t, "Answer Kai about the launch"))
+  let title = look_decide_words(t, "Answer Kai about the launch")
+  let leave = t.get(view::Role::Button, label=msg("home_deck_action_done")).rect
+  let reply = msg("home_review_brief_reply_in_channel", args=[("channel", "#launch")])
+  let main = t.get(view::Role::Button, label=reply).rect
+  // Leave it sits in the top-right of the header, above the title and flush with the card's right padding.
+  debug_assert(leave.1 + leave.3 <= title.y && look_near(leave.0 + leave.2, sheet.x + sheet.w - decide_pad), "Leave it at header top-right: \{leave.1} \{title.y} \{sheet.x + sheet.w - leave.0 - leave.2}")
+  debug_assert(look_near(leave.3, comma_tokens::space_3xl), "Leave it is 24 high: \{leave.3}")
+  // Footer is a single unified row: Tell Comma… pill on the left, primary CTA on the right.
+  let line = t.get(view::Role::TextField, label=msg("home_reel_tell_comma")).rect
+  let mut well = sheet
+  for d in t.drawn() {
+    if d.ground != 0L && look_near(d.h, deck_control) && d.x < line.0 && d.x + d.w > line.0 + line.2 && look_near(d.y + d.h / 2.0, line.1 + line.3 / 2.0) {
+      well = d
+    }
+  }
+  debug_assert(look_near(well.x, sheet.x + decide_pad) && look_near(main.0 + main.2, sheet.x + sheet.w - decide_pad), "Tell Comma at left, primary CTA at right: \{well.x - sheet.x} \{sheet.x + sheet.w - main.0 - main.2}")
+  debug_assert(look_near(well.h, deck_control) && look_near(main.3, deck_control) && look_near(well.y, main.1), "both 32 high on one row: \{well.y} \{main.1}")
+  debug_assert(look_near(main.0 - well.x - well.w, comma_tokens::space_md), "8px gap between Tell Comma and primary CTA: \{main.0 - well.x - well.w}")
+  debug_assert(look_near(well.y + well.h, sheet.y + sheet.h - decide_pad), "unified row sits at card bottom")
+  // No disabled send button in idle state.
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_send_to_comma")) is None, "no send button in idle state")
+  t.move_to(leave.0 + leave.2 / 2.0, leave.1 + leave.3 / 2.0)
+  t.run_for(900.0)
+  debug_assert(hd_shows(t, msg("home_deck_action_done_hint")), "what Leave it does: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+test "focusing Tell Comma hides the primary CTA, expands the pill with ↑, and restores idle on blur" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = look_decide(m, [td_brief_row()])
+  let sheet = look_sheet(t, look_decide_words(t, "Answer Kai about the launch"))
+  let reply = msg("home_review_brief_reply_in_channel", args=[("channel", "#launch")])
+  let send = fn() { t.get(view::Role::Button, label=msg("home_review_send_to_comma")) }
+  let lit = fn() -> Bool {
+    let (x, y, w, h) = send().rect
+    let brand = comma_ui::colors().bg_brand_solid
+    for d in t.drawn() {
+      if d.ground == brand && look_near(d.x, x) && look_near(d.y, y) && look_near(d.w, w) && look_near(d.h, h) {
+        return true
+      }
+    }
+    false
+  }
+  // Idle: primary CTA visible, ↑ absent.
+  debug_assert(t.query(view::Role::Button, label=reply) is Some(_), "primary visible while idle")
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_send_to_comma")) is None, "send hidden while idle")
+  // Focus Tell Comma…: primary CTA hides, ↑ appears disabled, pill spans full footer width.
+  t.click(view::Role::TextField, label=msg("home_reel_tell_comma"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=reply) is None, "primary hidden while Tell Comma is focused")
+  debug_assert(send().disabled && !lit(), "send visible and disabled while empty")
+  let at = send().rect
+  debug_assert(look_near(at.0 + at.2 + comma_tokens::space_xs, sheet.x + sheet.w - decide_pad), "expanded pill spans full footer width: send_right=\{at.0 + at.2} expected=\{sheet.x + sheet.w - decide_pad}")
+  // Type text: ↑ lights up in brand color.
+  t.type_text("Ask Kai which review")
+  t.run_for(400.0)
+  debug_assert(!send().disabled && lit(), "lit once there is something to send")
+  let sent = fn() { hsp_sent(fx, ["Ask Kai which review"]) }
+  t.click(view::Role::Button, label=msg("home_review_send_to_comma"))
+  t.run_for(400.0)
+  debug_assert(sent() == 1 && t.query(view::Role::Button, label=msg("home_deck_action_done")) is Some(_), "sent once, the card still there: \{sent()}")
+  // Moving focus to another text field blurs empty Tell Comma and restores the idle single-row footer.
+  t.click(view::Role::TextField, label=msg("home_review_brief_draft_label"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=reply) is Some(_), "primary restored after blur when empty")
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_send_to_comma")) is None, "send hidden again after blur")
+  // Pressing Escape while Tell Comma is focused blurs it and restores the primary CTA without closing the deck.
+  t.click(view::Role::TextField, label=msg("home_reel_tell_comma"))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=reply) is None, "primary hidden again on re-focus")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label=reply) is Some(_), "primary restored after Escape in Tell Comma")
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_send_to_comma")) is None, "send hidden after Escape in Tell Comma")
+  debug_assert(t.query(view::Role::Button, label=msg("home_deck_action_done")) is Some(_), "Escape in Tell Comma does not close the To decide deck")
+  t.dispose()
+}
+
+test "Home Spaces: a decision with one option says it in a well where it says more than the title, and nothing where it does not" {
+  let of = fn(label : String) -> comma_app_state::RoutineItem {
+    let r = td_brief_row()
+    comma_app_state::RoutineItem::{ ..r, detail: comma_app_state::RoutineDetail::{ ..r.detail, brief: Some(comma_app_state::RoutineBrief::{ delivery_mode: "task", understanding: "Kai wants a date.", options: [comma_app_state::RoutineBriefOption::{ label, draft: "", effect: "task" }] }) } }
+  }
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = look_decide(m, [of("Collect the open launch blockers")])
+  let words = look_decide_words(t, "Collect the open launch blockers")
+  debug_assert(look_round(t, words, fn(g) { g.radius == comma_tokens::radius_lg && g.w > 300.0 }) is Some(_), "in a well as wide as the card's words")
+  t.dispose()
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m2)
+  let t2 = look_decide(m2, [of("Answer Kai about the launch")])
+  let title = look_decide_words(t2, "Answer Kai about the launch")
+  let mut said = 0
+  for d in t2.drawn() {
+    if d.words == title.words && d.x < look_edge(t2) && d.y >= title.y {
+      said += 1
+    }
+  }
+  debug_assert(said == 1 && hd_shows(t2, "Kai wants a date."), "the title says it: " + hd_words(t2).join(" | "))
+  t2.dispose()
+}
+
+test "a suggestion whose request is its title again shows the title alone over its foot; one that asks for more says it" {
+  let of = fn(asks : String) -> comma_app_state::RoutineItem {
+    td_row("r-icons", "Pick a lighter stroke", asks, "https://linear.example.com/issue/GLASS-412", comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "linear", source_name: "Linear" })
+  }
+  for asks in ["Pick a lighter stroke", "Help me with: Pick a lighter stroke (Linear)\n\nhttps://linear.example.com/issue/GLASS-412"] {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    spaces_on(m)
+    let t = look_decide(m, [of(asks)])
+    let title = look_decide_words(t, "Pick a lighter stroke")
+    let foot = t.get(view::Role::Button, label="Reply").rect
+    debug_assert(foot.1 - title.y - title.h < 20.0, "nothing between them: \{foot.1 - title.y - title.h}, " + hd_words(t).join(" | "))
+    t.dispose()
+  }
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = look_decide(m, [of("Compare three strokes on the dark ground and show me the lightest that reads.")])
+  let more = look_decide_words(t, "Compare three strokes on the dark ground and show me the lightest that reads.")
+  let title = look_decide_words(t, "Pick a lighter stroke")
+  // (its box's own edge is `well_side` over its words, as far under the title as the foot alone would be)
+  debug_assert(more.y > title.y && more.y - title.y - title.h < 40.0, "what else it asks, right under the title: \{more.y - title.y - title.h}")
+  t.dispose()
+}
+
+test "Home Spaces: a card Home brings the reader to is washed once; opened another way it is not" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_brief_row(), td_mail_row()])))
+  t.run_for(400.0)
+  // (the strongest the wash is over `ms`)
+  let washed = fn(ms : Double) -> Double {
+    let mut most = 0.0
+    let mut left = ms
+    while left > 0.0 {
+      t.run_shown(20.0)
+      left -= 20.0
+      for d in t.drawn() {
+        if d.edge.1 == comma_ui::alpha(comma_tokens::palette_brand_500, 0.45) && d.w > 300.0 && d.alpha > most {
+          most = d.alpha
+        }
+      }
+    }
+    most
+  }
+  hd_press(t, decide_words(m))
+  // (the pointer goes with its press: resting there, it would lie over the first card and hold a tooltip on it)
+  t.leave()
+  debug_assert(washed(1200.0) == 0.0, "opened from the greeting: none")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem("r-mail")))
+  debug_assert(washed(1400.0) > 0.5, "brought to it: washed")
+  debug_assert(washed(1200.0) == 0.0, "once")
+  t.key(ui::key_code_up)
+  let _ = washed(500.0)
+  t.key(ui::key_code_down)
+  debug_assert(washed(1400.0) == 0.0, "never again on coming back to it")
+  // (motion reduced: still washed, and sooner gone)
+  ui::set_reduced_motion(Some(true))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem("r-mail")))
+  debug_assert(washed(300.0) > 0.5, "motion reduced: washed too")
+  let _ = washed(340.0)
+  debug_assert(washed(400.0) == 0.0, "and gone in 600 ms")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "a card's reading of several lines reads as one paragraph" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let r = td_brief_row()
+  let read = comma_app_state::RoutineBrief::{ delivery_mode: "send", understanding: "Kai wants a date.\nThe review is Friday.", options: [comma_app_state::RoutineBriefOption::{ label: "Friday", draft: "Friday.", effect: "reply" }] }
+  let t = look_decide(m, [
+    comma_app_state::RoutineItem::{ ..r, detail: comma_app_state::RoutineDetail::{ ..r.detail, brief: Some(read) } },
+  ])
+  let says = fn(w : String) -> Bool {
+    for d in t.drawn() {
+      if d.words == w && d.alpha > 0.1 {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(says("Kai wants a date. The review is Friday."), "its reading: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+test "what was settled is said at the column's foot, coming in, with its Undo" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = look_decide(m, [td_brief_row(), td_mail_row()])
+  hd_leave(t)
+  let mut faint = false
+  for _i in 0..<10 {
+    t.run_shown(16.0)
+    for d in t.drawn() {
+      if d.words == msg("home_review_undo") && dof_seen(d) > 0.0 && dof_seen(d) < 0.95 {
+        faint = true
+      }
+    }
+  }
+  debug_assert(faint, "fades in")
+  t.run_shown(600.0)
+  let undo = t.get(view::Role::Button, label=msg("home_review_undo")).rect
+  debug_assert(undo.1 > 800.0 && undo.0 + undo.2 <= look_edge(t), "at the column's foot: \{undo.1}")
+  // (put back by its Undo, it fades out a little lower and is gone; its words, not its button, which says it takes no press)
+  let note = match m.ui.settled.get() { Some(r) => settled_summary(r); None => "" }
+  let mut stood = 0.0
+  for d in t.drawn() {
+    if d.words == note { stood = d.y }
+  }
+  debug_assert(stood > 0.0, "said: " + note)
+  t.tap(undo.0 + undo.2 / 2.0, undo.1 + undo.3 / 2.0)
+  let mut lower = false
+  let mut fading = false
+  for _i in 0..<10 {
+    t.run_shown(16.0)
+    for d in t.drawn() {
+      if d.words == note && dof_seen(d) > 0.0 && dof_seen(d) < 0.95 {
+        fading = true
+      }
+      if d.words == note && d.y > stood + 1.0 {
+        lower = true
+      }
+    }
+  }
+  debug_assert(fading, "fades out")
+  debug_assert(lower, "going down")
+  t.run_shown(300.0)
+  debug_assert(!hd_shows(t, note), "then gone")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+// --- P2-200: only text-list cards decide -----------------------------------------------------------------------------
+
+test "Home Spaces: to decide: a media-list card, or one of a template the app does not draw, makes no card in the decisions; a text-list's rows do" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = hd_page(m)
+  let media = comma_app_state::RoutineItem::{ ..hd_row("p-1", "Poster one", "https://example.com/p1"), image_url: "https://cdn.example.com/p1.png" }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([
+    hd_card("c-m", "media-list@1", [media]),
+    hd_card("c-x", "chart@2", [], fallback="3 launches shipped this week."),
+    hd_card("c-t", "text-list@1", [hd_row("r-t", "Reply to Dana", "https://mail.google.com/mail/u/0/#inbox/m1")]),
+  ])))
+  t.run_for(400.0)
+  debug_assert(deck_routines(m).length() == 1 && t.query(view::Role::Button, label=decide_words(m)) is Some(_), "one to decide: " + hd_words(t).join(" | "))
+  open_decide_pane(t, m)
+  debug_assert(hd_shows(t, "Reply to Dana"), "the text-list row: " + hd_words(t).join(" | "))
+  debug_assert(!hd_shows(t, "Poster one") && !hd_shows(t, "3 launches shipped this week.") && t.query(view::Role::Image, label="Poster one") is None, "nothing of the others: " + hd_words(t).join(" | "))
+  // (only those: the column is cleared, never an empty card)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c-m", "media-list@1", [media])])))
+  t.run_shown(400.0)
+  debug_assert(deck_routines(m).length() == 0 && hd_shows(t, msg("home_deck_cleared_title")), "cleared: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+test "Home Spaces: to decide: in the decisions, switching to an empty workspace or losing a snapshot never has All caught up fade in; clearing the last card still celebrates once" {
+  ui::set_reduced_motion(Some(false))
+  let one = hd_feed([hd_card("c1", "text-list@1", [hd_row("r-1", "Card one", "https://mail.google.com/mail/u/0/#inbox/1")])])
+  // (each case on a Home of its own, its decisions open on its card)
+  let case = fn(then : (comma_app_state::AppModel, ui::Tester) -> Unit) {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    spaces_on(m)
+    let t = hd_page(m)
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(one))
+    t.run_shown(400.0)
+    open_decide_pane(t, m)
+    debug_assert(deck_count(m) == 1, "the card shown")
+    then(m, t)
+    t.dispose()
+  }
+  // (the same workspace revoked to no snapshot: never forced to All caught up, nothing fading in)
+  case(fn(m, t) {
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "" }))
+    debug_assert(!hd_rises(t, 300.0) && !hd_shows(t, msg("home_deck_cleared_title")), "no envelope never forces All caught up")
+    debug_assert(deck_count(m) == 0 && !hd_shows(t, "Card one"), "no envelope: the old card gone: " + hd_words(t).join(" | "))
+  })
+  // (a background refresh of the same workspace bringing a fresh snapshot of 0 cards: cleared calmly)
+  case(fn(m, t) {
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", has_snapshot: true, cards: [] }))
+    debug_assert(!hd_rises(t, 350.0) && deck_count(m) == 0 && hd_shows(t, msg("home_deck_cleared_title")), "background 0-card fresh snapshot shows cleared calmly with nothing fading in")
+  })
+  // (revoked to an empty envelope without a snapshot: nothing fading in, never All caught up)
+  case(fn(m, t) {
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "empty", has_snapshot: false }))
+    debug_assert(!hd_rises(t, 350.0) && !hd_shows(t, msg("home_deck_cleared_title")), "revoked to no briefing: nothing fading in, never All caught up")
+    debug_assert(deck_count(m) == 0 && !hd_shows(t, "Card one") && hd_shows(t, msg("recommendations_empty")), "revoked to no briefing: the old card gone, the empty state said: " + hd_words(t).join(" | "))
+  })
+  // (a workspace switch from a card to an empty workspace: the old cards gone, nothing fading in; the last card of the new one
+  // left by hand: one celebration)
+  case(fn(m, t) {
+    m.act(comma_app_state::AppAction::WorkspaceSwitched)
+    debug_assert(!hd_rises(t, 300.0) && deck_count(m) == 0 && !hd_shows(t, msg("home_deck_cleared_title")), "workspace switch clears cards with nothing fading in")
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w2", state: "fresh", has_snapshot: true, cards: [] }))
+    debug_assert(!hd_rises(t, 300.0) && deck_count(m) == 0, "empty workspace B: nothing fading in")
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed_in("w2", [hd_card("c2", "text-list@1", [hd_row("r-only", "Last card", "https://mail.google.com/mail/u/0/#inbox/last")])])))
+    debug_assert(!hd_rises(t, 400.0) && deck_count(m) == 1, "workspace B's card arrives with nothing fading in")
+    if !decides(t) {
+      open_decide_pane(t, m)
+    }
+    hd_leave(t)
+    debug_assert(hd_rises(t, 300.0) && deck_count(m) == 0 && hd_shows(t, msg("home_deck_cleared_title")), "workspace B's last card left by hand celebrates once")
+  })
+  case(fn(m, t) {
+    hd_leave(t)
+    debug_assert(hd_rises(t, 300.0) && deck_count(m) == 0 && hd_shows(t, msg("home_deck_cleared_title")), "user clearing the last card celebrates once")
+    debug_assert(!hd_rises(t, 3200.0), "it settles")
+  })
+  ui::set_reduced_motion(None)
+}
+
+test "Home Spaces: to-decide card header shows task last-changed relative time beside its source with full-time tooltip and none on routine cards" {
+  // 2026-12-01T14:00:00Z
+  let fixed_now : Int64 = 1796133600000L
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  let task_item = comma_app_state::TaskItem::{
+    id: "t-poster",
+    title: "Refine the launch poster across every desktop and mobile surface before the release in the second week of December",
+    state: comma_app_state::TaskState::NeedsReview,
+    assignee: "Lin",
+    priority: 1,
+    updated_ms: fixed_now - 3L * 3600000L,
+    report: "Ready for review.",
+  }
+  let m = comma_app_state::AppModel::new(tasks=[task_item], clock=fixed_now)
+  spaces_on(m)
+  let t = decide_task_page(m)
+  let routine = hd_row("r-plain", "Triage the launch issues", "")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c-plain", "text-list@1", [routine])])))
+  t.run_for(200.0)
+  // Task card shows "3h ago" after its source, on the line over its title
+  let mut time_rect : Option[(Double, Double, Double, Double)] = None
+  let mut title_rect : Option[(Double, Double, Double, Double)] = None
+  let mut routine_rect : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if d.alpha <= 0.5 {
+      continue
+    }
+    if d.words == "3h ago" && d.x > 800.0 {
+      time_rect = Some((d.x, d.y, d.w, d.h))
+    }
+    if d.words.starts_with("Refine the launch poster") && d.x > 800.0 {
+      title_rect = Some((d.x, d.y, d.w, d.h))
+    }
+    if d.words == "Triage the launch issues" && d.x < 800.0 {
+      routine_rect = Some((d.x, d.y, d.w, d.h))
+    }
+  }
+  let tr = match time_rect {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected '3h ago' in task card header")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  let title_r = match title_rect {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected wrapped task card title to be drawn")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  let source = match hd_drawn(t, msg("home_review_task_source"), deck=true) { Some(d) => d; None => { debug_assert(false, "its source"); t.drawn()[0] } }
+  debug_assert(tr.0 >= source.x + source.w && tr.0 - source.x - source.w < 40.0, "the time right after the source")
+  debug_assert((tr.1 + tr.3 / 2.0 - source.y - source.h / 2.0).abs() <= 1.0, "on its line")
+  debug_assert(title_r.3 > 25.0, "task card title must wrap to two lines, got h=\{title_r.3}")
+  debug_assert(tr.1 + tr.3 <= title_r.1, "the title under both: time_y=\{tr.1} title_y=\{title_r.1}")
+  // Hovering the time shows the full timestamp tooltip
+  t.move_to(tr.0 + tr.2 / 2.0, tr.1 + tr.3 / 2.0)
+  t.run_for(800.0)
+  debug_assert(hd_shows(t, "Dec 1, 2026, 11:00 AM"), "hovering task time shows full timestamp tooltip")
+  // Routine card must be rendered on the deck and its header carries no timestamp
+  let rr = match routine_rect {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected routine card 'Triage the launch issues' to be drawn on deck")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.x < 800.0 && d.y >= rr.1 - 60.0 && d.y <= rr.1 + 16.0 && d.words != "" && d.words != "Triage the launch issues" {
+      let w = d.words
+      debug_assert(
+        !w.contains("ago") && w != "now" && w != "yesterday" && w != "tomorrow" && !w.starts_with("in ") && !w.contains("前") && w != "昨天" && w != "现在",
+        "routine card header must not show any relative time, found: \{w}",
+      )
+    }
+  }
+  t.dispose()
+}
+
+test "Home Spaces: daily row scrolls offscreen briefing card into view, countdown updates with clock, and overlapping meetings show one Join" {
+  // 1. Offscreen briefing card scrolls into view on click
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  let t = fr_page(m)
+  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "googlecalendar",
+    source_name: "Google Calendar",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+  })
+  let rows : Array[comma_app_state::RoutineItem] = []
+  for i in 0..<12 {
+    rows.push(fr_row("row-" + i.to_string(), "Earlier " + i.to_string(), "https://example.com/" + i.to_string(), comma_app_state::routine_detail_none))
+  }
+  rows.push(meeting)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(rows)))
+  t.run_shown(400.0)
+  debug_assert(!decides(t), "the widgets before the press")
+  t.tap_text("Design review at 3pm")
+  t.run_shown(600.0)
+  let (_, top, _, tall) = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  let mut seen = false
+  for d in t.drawn() {
+    if d.words == "Design review at 3pm" && d.alpha > 0.5 && d.y > top && d.y + d.h < top + tall {
+      seen = true
+    }
+  }
+  debug_assert(decides(t) && seen, "a press on the meeting opens the decisions at its card: " + fr_words(t).join(" | "))
+  t.dispose()
+
+  // 2. Countdown updates reactively with clock & overlapping meetings show 1 actionable Join card
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  spaces_on(m2)
+  let now = m2.clock.get()
+  let u1 = comma_app_state::UpcomingMeetingItem::{ id: "meeting1", occurrence_key: "meeting1:a", title: "Review meeting", start_ms: now + 600000L, end_ms: now + 3600000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] }
+  let u2 = comma_app_state::UpcomingMeetingItem::{ ..u1, id: "two", occurrence_key: "two:a", title: "Second meeting" }
+  let _ = m2.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [u1, u2], loading: false, error: false }))
+  let t2 = page(m2)
+  t2.run_shown(300.0)
+  debug_assert(shows(t2, msg("upcoming_meeting_in_minutes", args=[("minutes", "10")])), "initial 10 min countdown")
+  debug_assert(t2.all(view::Role::Button, label=msg("upcoming_meeting_join_google_meet")).length() == 1, "overlapping meetings show only 1 actionable Join button")
+  m2.act(comma_app_state::AppAction::Clock(now + 540000L))
+  t2.run_shown(300.0)
+  debug_assert(shows(t2, msg("upcoming_meeting_in_minutes", args=[("minutes", "1")])) && !shows(t2, msg("upcoming_meeting_in_minutes", args=[("minutes", "10")])), "countdown updates reactively to 1 min")
+  t2.dispose()
+}
+
+test "Home Spaces: to decide: a long source is cut short with its arrow inside the card; brief original shows directly in full" {
+  for w in [1440.0, 960.0] {
+    hf_reset()
+    let m = comma_app_state::AppModel::new(tasks=[])
+    spaces_on(m)
+    let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h=900.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(400.0)
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+      ..comma_app_state::routines_none,
+      workspace: "w",
+      state: "fresh",
+      has_snapshot: true,
+      cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [hf_long_brief()] }],
+    }))
+    t.run_for(500.0)
+    t.click(view::Role::Button, label=decide_words(m))
+    t.run_for(400.0)
+    let open = t.get(view::Role::Button, has="Open in Gmail").rect
+    let title = hf_drawn_rect(t, "Investigate the production L4ES control plane /readyz multi-region probe failure")
+    // (the card: the smallest ground that holds both)
+    let mut card = (0.0, 0.0, 0.0, 0.0)
+    for d in t.drawn() {
+      if d.ground != 0L && d.x <= title.0 && title.0 + title.2 <= d.x + d.w && d.y <= open.1 && title.1 + title.3 <= d.y + d.h && (card.2 == 0.0 || d.w * d.h < card.2 * card.3) {
+        card = (d.x, d.y, d.w, d.h)
+      }
+    }
+    debug_assert(card.2 > 0.0, "the card is drawn at \{w}")
+    debug_assert(hf_right(open) <= hf_right(card) - comma_tokens::space_2xl + 0.5, "the source and its arrow end inside the card's padding at \{w}: \{hf_r(open)} in \{hf_r(card)}")
+    debug_assert(open.2 <= card.2 * 0.7 + 0.5 && open.1 + open.3 <= title.1, "the source takes at most 70% of its line, over the title at \{w}: \{hf_r(open)}")
+    debug_assert(hf_apart(title, open), "the title and the source do not overlap at \{w}: \{hf_r(title)} \{hf_r(open)}")
+    // Brief shows original message directly without an "Original" toggle (#7112).
+    debug_assert(t.query(view::Role::Button, label=msg("home_review_brief_original_toggle")) is None, "no Original toggle at \{w}")
+    t.dispose()
+  }
+}
+
+test "Home Spaces: parity gate: a briefing card in the decisions has its source, its quote, Ask Comma, Leave it, and Tell Comma (HomeFirstPrinciples #7112)" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = gate_page(m)
+  let row = fn(id : String, title : String, text : String, url : String) -> comma_app_state::RoutineItem {
+    comma_app_state::RoutineItem::{ id, title, text, action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "", prompt: "Look into " + title, href: "" }), source_id: if url == "" { "" } else { "s-" + id }, source_url: url, image_url: "", detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, quote: text, link_href: url } }
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    state: "fresh",
+    has_snapshot: true,
+    cards: [
+      comma_app_state::RoutineCard::{ id: "c-lin", title: "Linear", template: "text-list@1", fallback_text: "", items: [row("r1", "Review the next mock issue", "Review COMMA-NEXT", "https://linear.app/acme/issue/COMMA-2")] },
+      comma_app_state::RoutineCard::{ id: "c-crm", title: "Custom CRM", template: "text-list@1", fallback_text: "", items: [row("r2", "Team follow-ups", "", "")] },
+    ],
+  }))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=decide_words(m))
+  t.run_for(400.0)
+  debug_assert(gate_shows(t, "Review the next mock issue") && gate_shows(t, "Review COMMA-NEXT"), "first card in the decisions: \{gate_words(t).join(" | ")}")
+  debug_assert(t.query(view::Role::Button, label="Open in Linear") is Some(_), "a source with its link opens it")
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_action_start_task")) is Some(_), "Ask Comma on card")
+  debug_assert(t.query(view::Role::Button, label=msg("home_deck_action_done")) is Some(_), "Leave it on card")
+  debug_assert(t.query(view::Role::TextField, label=en_zh("Tell Comma…", "对 Comma 说点什么…")) is Some(_), "inline Tell Comma field on card")
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_snooze")) is None, "no Snooze button (#7112)")
+  t.dispose()
+}
+
+test "Home Spaces: to decide: a briefed card's chips change its draft and main button; the edited draft is what is sent; Reset" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = td_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_brief_row()])))
+  t.run_for(400.0)
+  td_press(t, decide_words(m))
+  t.run_for(400.0)
+  debug_assert(td_shows(t, "Kai wants a ship date for the launch.") && td_shows(t, "Friday") && td_shows(t, "Ask the team"), "understanding and chips: " + td_words(t).join(" | "))
+  let draft_label = msg("home_review_brief_draft_label")
+  debug_assert(td_field(t, draft_label) == Some("We ship Friday."), "Friday's draft to edit: " + td_field(t, draft_label).unwrap_or("(none)"))
+  debug_assert(td_shows(t, "#launch"), "the head names the channel")
+  let reply = msg("home_review_brief_reply_in_channel", args=[("channel", "#launch")])
+  debug_assert(t.query(view::Role::Button, label=reply) is Some(_), "the main button by delivery: " + reply)
+  // (Per #7112, Brief cards show the original message in full directly without an Original toggle)
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_brief_original_toggle")) is None, "no Original toggle")
+  debug_assert(td_shows(t, "The launch is close."), "original shown directly")
+  // (the other chip: no draft, Ask Comma)
+  t.tap_text("Ask the team")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_brief_ask_comma")) is Some(_) && td_field(t, draft_label) == None, "Ask the team: no draft, Ask Comma")
+  t.tap_text("Friday")
+  t.run_for(300.0)
+  debug_assert(td_field(t, draft_label) == Some("We ship Friday."), "back to Friday's draft")
+  // (edited: Reset shows; the main button sends the edited words)
+  t.click(view::Role::TextField, label=draft_label)
+  t.key(ui::key_code_text_end)
+  t.type_text(" Promise.")
+  t.run_for(200.0)
+  debug_assert(td_field(t, draft_label) == Some("We ship Friday. Promise.") && t.query(view::Role::Button, label=msg("home_review_edit_reset")) is Some(_), "Reset once reworded: " + td_field(t, draft_label).unwrap_or("(none)"))
+  td_press(t, reply)
+  let mut sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(thread, words) => if thread == "home" { sent = words }
+      _ => ()
+    }
+  }
+  debug_assert(sent == "Send reply on Slack #launch: Answer Kai about the launch\n\nDecision: Friday\n\nWe ship Friday. Promise.\n\n" + TD_SLACK_URL, "the edited draft is sent: [" + sent + "]")
+  debug_assert(fx.contains(comma_app_state::Effect::HandleRecommendation("src-r-brief", TD_SLACK_URL)), "marked handled")
+  debug_assert(td_shows(t, msg("home_review_done_handed", args=[("title", "Answer Kai about the launch")])), "settled: " + td_words(t).join(" | "))
+  t.dispose()
+}
+
+test "Home Spaces: to decide: a drafted reply, a Task's field changes, and a long excerpt's structure" {
+  let m = comma_app_state::AppModel::new(tasks=[td_task("t-diff", "Update the Pro plan", "Pricing update\nPlan: Pro -> Team\nSeats: 5 -> 10")])
+  spaces_on(m)
+  let t = decide_task_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row(), td_long_row()])))
+  t.run_for(400.0)
+  // (the drafted reply: its Subject, the words it answers (not the title, not "Dana:" again), and its draft)
+  debug_assert(td_shows(t, "Subject") && td_shows(t, "Contract"), "the reply's facts: " + td_words(t).join(" | "))
+  debug_assert(td_shows(t, "Can you send the contract?") && td_count(t, "Reply to Dana about the contract") == 1, "the quote without the title or the author")
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_action_send_reply")) is Some(_), "Send reply")
+  // (the Task's result: the lead as a note over the struck-through table)
+  debug_assert(td_shows(t, "Plan") && td_shows(t, "Seats") && td_shows(t, "Team") && td_shows(t, "10") && td_shows(t, "Pricing update"), "diff rows")
+  let mut struck = false
+  for d in t.drawn() {
+    for r in d.runs {
+      if r.text == "Pro" && r.strike {
+        struck = true
+      }
+    }
+  }
+  debug_assert(struck, "the value now struck through")
+  // (the long excerpt: its facts as rows)
+  debug_assert(td_shows(t, "Case Number") && td_shows(t, "10482") && td_shows(t, "Outage review"), "structured excerpt")
+  t.dispose()
+}
+
+test "Home Spaces: to decide: a long excerpt is shown whole, nothing to unfold: its card's body scrolls" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = td_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_long_row()])))
+  t.run_for(400.0)
+  td_press(t, decide_words(m))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label="Show more") is None, "nothing folded: " + td_words(t).join(" | "))
+  let (_x, y) = td_at(t, "Tune the alert threshold")
+  let (_dx, dy, _dw, dh) = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  debug_assert(y > dy && y < dy + dh, "its last line there to read")
+  t.dispose()
+}
+
+test "Home Spaces: to decide: an automation proposal's spec and prompt" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let review = comma_app_state::RoutineReview::{
+    id: "auto-1",
+    title: "Send the weekly digest",
+    source_label: "Comma",
+    source_url: "",
+    connection_id: "",
+    action_connection_id: "",
+    app_id: "",
+    origin: comma_app_state::routine_origin_none,
+    brief: None,
+    body: comma_app_state::ReviewBody::BodyAutomation(comma_app_state::AutomationSpec::{ name: "Weekly digest", reach: "#team", schedule: "Mondays 09:00", prompt: "Summarize last week's launches." }),
+    primary: comma_app_state::ReviewPrimary::PrimaryCreateAutomation,
+    own_label: "",
+    discuss_prompt: "Send the weekly digest",
+    snooze_key: "auto-1",
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.fill().padding(view::Live::Is((20.0, 20.0, 20.0, 20.0)))
+      let _ = decide_review_card(b, Frame::{ layer, model: m }, fn() { review }, source_fn=fn() { "" })
+    })
+  }, w=520.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  for w in [msg("home_review_spec_name"), "Weekly digest", msg("home_review_spec_scope"), "#team", msg("home_review_spec_schedule"), "Mondays 09:00", "Summarize last week's launches."] {
+    debug_assert(td_shows(t, w), "spec shows " + w + ": " + td_words(t).join(" | "))
+  }
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_action_create_automation")) is Some(_), "Create automation")
+  t.dispose()
+}
+
+test "Home Spaces: to decide: a briefing row's Leave it waits 5 s with Undo; Undo keeps it; the window's end or leaving Home sends it" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = td_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_mail_row(), td_long_row()])))
+  t.run_for(400.0)
+  td_press(t, decide_words(m))
+  t.run_for(400.0)
+  let dismissed = fn(id : String, url : String) { fx.contains(comma_app_state::Effect::DismissRecommendation("src-" + id, url)) }
+  let done_lbl = msg("home_deck_action_done")
+  let marks = t.all(view::Role::Button, label=done_lbl)
+  debug_assert(marks.length() >= 1, "Leave it on active card")
+  let (x, y, w, h) = marks[0].rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_for(900.0)
+  debug_assert(!td_shows(t, "Reply to Dana about the contract") && td_shows(t, msg("home_review_marked_done", args=[("title", "Reply to Dana about the contract")])), "off the column, said: " + td_words(t).join(" | "))
+  debug_assert(!dismissed("r-mail", TD_GMAIL_URL), "not sent within the window")
+  td_press(t, msg("home_review_undo"))
+  debug_assert(td_shows(t, "Reply to Dana about the contract") && m.ui.settled.get() == None, "Undo keeps it")
+  t.run_for(6000.0)
+  debug_assert(!dismissed("r-mail", TD_GMAIL_URL), "undone: never sent")
+  let again = t.all(view::Role::Button, label=done_lbl)
+  let (x2, y2, w2, h2) = again[0].rect
+  t.tap(x2 + w2 / 2.0, y2 + h2 / 2.0)
+  t.run_for(5300.0)
+  debug_assert(dismissed("r-mail", TD_GMAIL_URL) && m.ui.settled.get() == None, "sent when the window ends")
+  // (another, then Home left: the bridge's FlushDeck sends it at once)
+  let last = t.all(view::Role::Button, label=done_lbl)
+  let (x3, y3, w3, h3) = last[0].rect
+  t.tap(x3 + w3 / 2.0, y3 + h3 / 2.0)
+  t.run_for(200.0)
+  debug_assert(!dismissed("r-long", TD_LINEAR_URL), "waiting")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FlushDeck))
+  debug_assert(dismissed("r-long", TD_LINEAR_URL), "sent when Home is left")
+  t.dispose()
+}
+
+test "Home Spaces: review R3: a workspace must send only its own briefing card draft even when item IDs repeat" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = td_page(m)
+  let a = comma_app_state::RoutineItem::{ ..td_brief_row(), id: "item-1" }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([a])))
+  t.run_for(400.0)
+  td_press(t, decide_words(m))
+  t.run_for(400.0)
+  let label = msg("home_review_brief_draft_label")
+  t.click(view::Role::TextField, label~)
+  t.key(ui::key_code_text_end)
+  t.type_text(" A-private.")
+  t.run_for(200.0)
+  debug_assert(td_field(t, label) == Some("We ship Friday. A-private."), "edited A")
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_for(16.0)
+  let b = comma_app_state::RoutineItem::{ ..a, title: "B agenda", detail: comma_app_state::RoutineDetail::{ ..a.detail, link_href: "https://example.com/team-b/2", brief: Some(comma_app_state::RoutineBrief::{ delivery_mode: "send", understanding: "B discussion", options: [comma_app_state::RoutineBriefOption::{ label: "Tuesday", draft: "Team B meets Tuesday.", effect: "reply" }] }) } }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..td_feed([b]), workspace: "B" }))
+  t.run_for(400.0)
+  if !decides(t) {
+    td_press(t, decide_words(m))
+    t.run_for(400.0)
+  }
+  debug_assert(td_shows(t, "B discussion"), "B card mounted")
+  let shown = td_field(t, label).unwrap_or("")
+  td_press(t, msg("home_review_brief_reply_in_channel", args=[("channel", "#launch")]))
+  let mut sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(thread, words) => if thread == "home" { sent = words }
+      _ => ()
+    }
+  }
+  debug_assert(sent.contains("B agenda"), "B card action ran")
+  debug_assert(shown == "Team B meets Tuesday." && sent.contains("Team B meets Tuesday.") && !sent.contains("A-private"), "B editor=[" + shown + "] B SendMessage=[" + sent + "]")
+  t.dispose()
+}
+
+test "Home Spaces: to decide: right-clicking a card or its source button offers Open in External Browser, Open in Comma, and Copy link" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = td_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_brief_row()])))
+  t.run_for(400.0)
+  td_press(t, decide_words(m))
+  t.run_for(400.0)
+  // Right-click on the source button (#launch) -> Open in External Browser
+  let (sx, sy) = td_at(t, "#launch")
+  t.right_click(sx, sy)
+  t.run_for(200.0)
+  let open_ext = msg("chat_open_in_external_browser")
+  let open_comma = msg("chat_open_in_comma")
+  let copy_link = msg("chat_copy_link")
+  debug_assert(td_shows(t, open_ext) && td_shows(t, open_comma) && td_shows(t, copy_link), "link context menu items: " + td_words(t).join(" | "))
+  t.tap_text(open_ext)
+  t.run_for(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(TD_SLACK_URL))), "opened in external browser")
+  // Right-click on the card surface -> Copy link
+  ui::clipboard_set("")
+  let (ux, uy) = td_at(t, "Kai wants a ship date for the launch.")
+  t.right_click(ux, uy)
+  t.run_for(200.0)
+  debug_assert(td_shows(t, copy_link), "surface right-click opens link menu")
+  t.tap_text(copy_link)
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == TD_SLACK_URL, "copied link: " + t.clipboard())
+  // Right-click on the card surface -> Open in Comma
+  t.right_click(ux, uy)
+  t.run_for(200.0)
+  t.tap_text(open_comma)
+  t.run_for(200.0)
+  debug_assert(m.ui.browser_tabs.get().length() > 0, "opened in Comma browser tab")
+  debug_assert(decides(t), "beside the decisions, which stay")
+  // Right-click on the editable draft field does not open the link context menu
+  let draft_label = msg("home_review_brief_draft_label")
+  match t.query(view::Role::TextField, label=draft_label) {
+    Some(n) => {
+      let (dx, dy, dw, dh) = n.rect
+      t.right_click(dx + dw / 2.0, dy + dh / 2.0)
+      t.run_for(200.0)
+      debug_assert(!td_shows(t, open_ext), "draft editor does not open card link menu")
+    }
+    None => debug_assert(false, "no draft field")
+  }
+  t.dispose()
+}
+
+test "Home Spaces: alignment gate 5: Home briefing, the decisions expanded cards, Tasks detail top bar, and chat cards first-line alignment" {
+  // 5a. Home + the decisions expanded @ 1440x900
+  let m5a = comma_app_state::AppModel::new()
+  spaces_on(m5a)
+  let tasks5a = m5a.tasks.get().copy()
+  tasks5a.push(comma_app_state::TaskItem::{
+    id: "t-ag-loop",
+    title: "Daily 8am: PR status briefing",
+    state: comma_app_state::TaskState::Loops,
+    assignee: "Lin",
+    priority: 1,
+    updated_ms: comma_app_state::fixture_now_ms,
+    report: "Every day at 8:00 AM",
+  })
+  m5a.act(comma_app_state::AppAction::TasksLoaded(tasks5a))
+  ag_setup_home_desk(m5a)
+  let t5a = decide_page(m5a)
+  t5a.run_for(600.0)
+  t5a.assert_audit_with(ag_policy(), label="5a-home-1440")
+  // The left column's own head on one edge.
+  ag_assert_left_aligned("home-left-col", [
+    ("Wed, Jul 3", ag_word(t5a, "Wed, Jul 3")),
+    ("Good morning, Lin.", ag_word(t5a, "Good morning, Lin.")),
+  ])
+  // Open the decisions from greeting subtitle and audit open decisions (`first_line` / `line_start` / `words_over` all green).
+  t5a.click(view::Role::Button, label=decide_words(m5a))
+  t5a.run_for(600.0)
+  t5a.assert_audit_with(ag_policy(), label="5a-home-decide-card1-1440")
+  // Card 1 (Brief): the glyph, the source and its channel share one middle, the title under them from the glyph's edge.
+  // (the one drawn last: Home's own marks are drawn under the cards, in the level these stand over)
+  let head_glyph = fn(source : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
+    let mut glyph : Option[(Double, Double, Double, Double)] = None
+    for d in t5a.drawn() {
+      if d.w == comma_tokens::space_xl && d.h == comma_tokens::space_xl && d.x < source.0 && source.0 - d.x < 60.0 && (d.y + d.h / 2.0 - source.1 - source.3 / 2.0).abs() < 8.0 {
+        glyph = Some((d.x, d.y, d.w, d.h))
+      }
+    }
+    debug_assert(glyph is Some(_), "the head's glyph beside its source")
+    glyph.unwrap_or(source)
+  }
+  let kai_title = ag_word(t5a, "Answer Kai about the launch")
+  let kai_src = ag_word(t5a, "Slack")
+  ag_assert_mid_y_aligned("home-decide-brief-head", [("glyph", head_glyph(kai_src)), ("Slack", kai_src), ("#launch", ag_word(t5a, "#launch"))])
+  ag_assert_left_aligned("home-decide-brief-head-left", [("glyph", head_glyph(kai_src)), ("title", kai_title)])
+  // Step to Card 2 (Gmail): audit + the same head.
+  ui::set_reduced_motion(Some(true))
+  t5a.key(ui::key_code_right)
+  t5a.run_for(200.0)
+  t5a.assert_audit_with(ag_policy(), label="5a-home-decide-card2-1440")
+  let dana_title = ag_word(t5a, "Reply to Dana about the contract")
+  let dana_src = ag_word(t5a, "Gmail")
+  ag_assert_mid_y_aligned("home-decide-mail-head", [("glyph", head_glyph(dana_src)), ("Gmail", dana_src)])
+  ag_assert_left_aligned("home-decide-mail-head-left", [("glyph", head_glyph(dana_src)), ("title", dana_title)])
+  // Step to Card 3 (Linear): audit + the same head.
+  t5a.key(ui::key_code_right)
+  t5a.run_for(200.0)
+  ui::set_reduced_motion(None)
+  t5a.assert_audit_with(ag_policy(), label="5a-home-decide-card3-1440")
+  let linear_title = ag_word(t5a, "Review the outage report")
+  let linear_src = ag_word(t5a, "Linear")
+  ag_assert_mid_y_aligned("home-decide-linear-head", [("glyph", head_glyph(linear_src)), ("Linear", linear_src)])
+  ag_assert_left_aligned("home-decide-linear-head-left", [("glyph", head_glyph(linear_src)), ("title", linear_title)])
+  t5a.dispose()
+
+  // 5a-empty. The calendar connected and a day with nothing in it.
+  let m5a_empty = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m5a_empty)
+  m5a_empty.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    workspace: "w",
+    state: "fresh",
+    has_snapshot: true,
+    sources: [comma_app_state::RoutineSource::named("Google Calendar")],
+  }))
+  let t5a_empty = decide_page(m5a_empty)
+  t5a_empty.run_for(600.0)
+  t5a_empty.assert_audit_with(ag_policy(), label="5a-home-empty-day-1440")
+  debug_assert(!fr_shows(t5a_empty, msg("home_daily_meetings")), "nothing said of a day with none: " + fr_words(t5a_empty).join(" | "))
+  t5a_empty.dispose()
+
+  // 5b. Home + the decisions expanded @ 1024x700
+  let m5b = comma_app_state::AppModel::new()
+  spaces_on(m5b)
+  ag_setup_home_desk(m5b)
+  let t5b = page(m5b, w=1024.0, h=700.0)
+  t5b.run_for(600.0)
+  t5b.assert_audit_with(ag_policy(), label="5b-home-1024x700")
+  t5b.click(view::Role::Button, label=decide_words(m5b))
+  t5b.run_for(600.0)
+  t5b.assert_audit_with(ag_policy(), label="5b-home-decide-1024x700")
+  t5b.dispose()
+
+  // 5c. Tasks detail top bar
+  let m5c = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  spaces_on(m5c)
+  m5c.act(comma_app_state::AppAction::OpenListedTask("t-smoke", ["t-smoke", "t-q4"]))
+  let t5c = page(m5c)
+  t5c.run_for(600.0)
+  t5c.assert_audit_with(ag_policy(), label="5c-tasks-detail")
+  ag_assert_mid_y_aligned("tasks-detail-topbar", [
+    ("title", ag_word(t5c, "冒烟任务")),
+    ("Share", ag_role(t5c, view::Role::Button, "Share")),
+    ("Next task", ag_role(t5c, view::Role::Button, "Next task")),
+    ("Previous task", ag_role(t5c, view::Role::Button, "Previous task")),
+    ("Show task details", ag_role(t5c, view::Role::Button, "Show task details")),
+  ])
+  t5c.dispose()
+
+  // 5d. Chat cards (`cards.pion`): `choice_row` radio + `mac_app_item` reminders circle aligned to first line via `lines_up_first_line`.
+  let q_part = comma_app_state::Part::Card(comma_app_state::Card::Question("q1", "Which release train?", [
+    comma_app_state::Choice::{ id: "o1", label: "Canary channel with automatic nightly builds", detail: "Ships first to internal team workspaces.", recommended: true },
+    comma_app_state::Choice::{ id: "o2", label: "Stable channel", detail: "Waits for next Monday's window.", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: false }))
+  let rem_part = comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(comma_app_state::MacAppItemCard::{
+    id: "mac:2", app: "reminders", item_id: "550e8400-e29b-41d4-a716-446655440000",
+    title: "Follow up with design team about alignment audit",
+    start: "", end: "", all_day: false, calendar: "", color: "#007AFF", location: "",
+    due: "2026-12-14T10:00:00Z", completed: false, list: "Work",
+    folder: "", detail: "", address: "", latitude: None, longitude: None, category: "",
+  }))
+  let m5d = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-cards")),
+    tasks=[comma_app_state::TaskItem::{ id: "t-cards", title: "Cards check", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms, report: "" }],
+    threads=[("t-cards", [comma_app_state::Message::{ id: "m-cards", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [q_part, rem_part] }])],
+  )
+  let t5d = page(m5d)
+  t5d.run_for(600.0)
+  // Verify the 16x16 reminders circle aligns with the 24pt `type_regular` title first-line midpoint (0.0 DIP drift).
+  let rem_title = ag_word(t5d, "Follow up with design team about alignment audit")
+  let rem_first_line_mid = rem_title.1 + comma_tokens::type_regular.line / 2.0
+  let mut rem_circle : Option[(Double, Double, Double, Double)] = None
+  for d in t5d.drawn() {
+    if (d.w - comma_tokens::space_xl).abs() < 0.5 && (d.h - comma_tokens::space_xl).abs() < 0.5 && d.x < rem_title.0 && (d.y - rem_title.1).abs() < 12.0 && d.edge.0 > 0.0 {
+      rem_circle = Some((d.x, d.y, d.w, d.h))
+      break
+    }
+  }
+  match rem_circle {
+    Some(c) => {
+      let c_mid = c.1 + c.3 / 2.0
+      let diff = (c_mid - rem_first_line_mid).abs()
+      debug_assert(diff <= 1.0, "reminders circle mid-y \{ag_r1(c_mid)} off first line mid-y \{ag_r1(rem_first_line_mid)} by \{ag_r1(diff)} DIP")
+    }
+    None => debug_assert(false, "16x16 reminders circle not found beside title")
+  }
+  t5d.dispose()
+}

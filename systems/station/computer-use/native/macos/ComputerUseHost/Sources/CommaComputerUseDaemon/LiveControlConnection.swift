@@ -145,6 +145,13 @@ final class LiveControlConnection: @unchecked Sendable {
                 let id = obj["id"]; let op = (obj["op"] as? String ?? "").lowercased()
                 switch op {
                 case "heartbeat": sendJSON(Self.withID(id, ["ok": true, "type": "ack"]))
+                case "cancel_act":
+                    if let actionID = obj["action_id"] as? String, !actionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        executor.cancelAction(id: actionID)
+                        sendJSON(Self.withID(id, ["ok": true, "type": "ack"]))
+                    } else {
+                        sendJSON(Self.errorEnvelope(id: id, code: "unsupported_action", message: "Missing action_id"))
+                    }
                 case "stop":
                     executor.stop()
                     if cancelWork(waitMs: stopDrainTimeoutMs) {
@@ -172,6 +179,12 @@ final class LiveControlConnection: @unchecked Sendable {
         let id = obj["id"]; let op = (obj["op"] as? String ?? "").lowercased()
         switch op {
         case "heartbeat": return (withID(id, ["ok": true, "type": "ack"]), false)
+        case "cancel_act":
+            guard let actionID = obj["action_id"] as? String, !actionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return (errorEnvelope(id: id, code: "unsupported_action", message: "Missing action_id"), false)
+            }
+            executor.cancelAction(id: actionID)
+            return (withID(id, ["ok": true, "type": "ack"]), false)
         case "stop": executor.stop(); return (withID(id, ["ok": true, "type": "ack"]), true)
         case "frame_req":
             let req = LiveControlFrameRequest(

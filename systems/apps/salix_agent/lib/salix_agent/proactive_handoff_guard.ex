@@ -202,10 +202,10 @@ defmodule SalixAgent.ProactiveHandoffGuard do
       "request_id" => request_id
     }
 
-    case apply(module, :act, [act_args, ctx]) do
-      {:ok, _result} ->
-        :ok
-
+    with {:ok, _result} <- apply(module, :act, [act_args, ctx]),
+         :ok <- module.authorize_notify(ctx, key, generation) do
+      :ok
+    else
       {:error, :mail_source_changed} ->
         raise(
           "Proactive notify failed before sending to Home (nothing was sent): " <>

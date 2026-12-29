@@ -42,22 +42,117 @@ defmodule CommaWeb.ProactiveAttentionSource do
 
   def confirmed_calendar_matter?(_matter), do: false
 
-  @doc "Whether a confirmed (non-prep) calendar event matter has already started at `now`."
+  @doc "Whether a calendar matter is an all-day event (Google `start.date` / `allDay` or Outlook `isAllDay`)."
+  def all_day_calendar_event?(%{"facts" => %{} = facts} = matter) do
+    confirmed_calendar_matter?(matter) and
+      (facts["allDay"] == true or
+         facts["isAllDay"] == true or
+         all_day_start?(facts["start"]))
+  end
+
+  def all_day_calendar_event?(_matter), do: false
+
+  defp all_day_start?(%{"date" => date} = start) when is_binary(date),
+    do: String.trim(date) != "" and is_nil(start["dateTime"])
+
+  defp all_day_start?(str) when is_binary(str),
+    do: match?({:ok, _}, Date.from_iso8601(String.trim(str)))
+
+  defp all_day_start?(_start), do: false
+
+  @doc "Whether a calendar matter is a native Google Calendar birthday/anniversary event."
+  def native_birthday_calendar_event?(%{"toolkit" => "googlecalendar", "facts" => %{} = facts}) do
+    facts["eventType"] == "birthday"
+  end
+
+  def native_birthday_calendar_event?(_matter), do: false
+
+  @doc "Whether a calendar matter is a native Google Calendar moment event (`birthday` or `outOfOffice`)."
+  def native_moment_calendar_event?(%{"toolkit" => "googlecalendar", "facts" => %{} = facts}) do
+    facts["eventType"] in ~w(birthday outOfOffice)
+  end
+
+  def native_moment_calendar_event?(_matter), do: false
+
+  @doc """
+  Extracts the authoritative local calendar date (`Date.t()`) for a calendar
+  event matter in `timezone`.
+
+  All-day events (Google `start.date` and Microsoft Graph `isAllDay: true`
+  whose `start.dateTime` carries the literal calendar date at `00:00:00`) keep
+  their literal `YYYY-MM-DD` date without UTC-to-local shifting; timed events
+  shift their start instant into `timezone`.
+  """
+  def calendar_event_date(matter, timezone \\ "Etc/UTC")
+
+  def calendar_event_date(%{"facts" => %{} = facts} = matter, timezone) do
+    if confirmed_calendar_matter?(matter) do
+      if all_day_calendar_event?(matter) do
+        extract_literal_date(facts["start"])
+      else
+        case SalixStore.ProactiveKernel.calendar_start_ms(facts) do
+          {:ok, start_ms} ->
+            tz = if is_binary(timezone) and timezone != "", do: timezone, else: "Etc/UTC"
+
+            with {:ok, utc} <- DateTime.from_unix(start_ms, :millisecond) do
+              case DateTime.shift_zone(utc, tz) do
+                {:ok, local} -> {:ok, DateTime.to_date(local)}
+                _ -> {:ok, DateTime.to_date(utc)}
+              end
+            end
+
+          _ ->
+            extract_literal_date(facts["start"])
+        end
+      end
+    else
+      :error
+    end
+  end
+
+  def calendar_event_date(_matter, _timezone), do: :error
+
+  defp extract_literal_date(%{"date" => date}) when is_binary(date),
+    do: parse_date_prefix(date)
+
+  defp extract_literal_date(%{"dateTime" => dt}) when is_binary(dt),
+    do: parse_date_prefix(dt)
+
+  defp extract_literal_date(str) when is_binary(str),
+    do: parse_date_prefix(str)
+
+  defp extract_literal_date(_start), do: :error
+
+  defp parse_date_prefix(str) when is_binary(str) do
+    trimmed = String.trim(str)
+
+    if byte_size(trimmed) >= 10 do
+      Date.from_iso8601(binary_part(trimmed, 0, 10))
+    else
+      :error
+    end
+  end
+
+  @doc "Whether a confirmed (non-prep, non-all-day) calendar event matter has already started at `now`."
   def started_calendar_event?(matter, %DateTime{} = now),
     do: started_calendar_event?(matter, DateTime.to_unix(now, :millisecond))
 
   def started_calendar_event?(matter, now_ms) when is_map(matter) and is_integer(now_ms) do
+    facts = matter["facts"] || %{}
+
     not (matter["meeting_prep"] == true) and confirmed_calendar_matter?(matter) and
-      case SalixStore.ProactiveKernel.calendar_start_ms(matter["facts"] || %{}) do
+      not all_day_calendar_event?(matter) and
+      facts["eventType"] != "outOfOffice" and
+      case SalixStore.ProactiveKernel.calendar_start_ms(facts) do
         {:ok, start_ms} -> now_ms >= start_ms
         _ -> false
       end
   end
 
+  def started_calendar_event?(_matter, _now), do: false
+
   @calendar_reminder_senders MapSet.new(["calendar-notification@google.com"])
   @calendar_reminder_subject_re ~r/\A\s*(?:notification|reminder|通知|提醒)\s*[:：]/iu
-
-  def started_calendar_event?(_matter, _now), do: false
 
   @doc """
   Whether a mail matter is an automated routine start-time reminder email

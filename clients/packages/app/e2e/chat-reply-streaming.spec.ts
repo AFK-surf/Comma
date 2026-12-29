@@ -90,7 +90,7 @@ test("reply previews load an older message only on demand and allow retry after 
   }
 });
 
-test("chat bubbles group blocks, keep actions beside messages, and tighten consecutive speakers", async ({
+test("chat bubbles group blocks, keep actions beside messages, and separate unrelated speakers", async ({
   page,
 }, testInfo) => {
   const stub = await startChatSmokeStub({
@@ -174,7 +174,8 @@ test("chat bubbles group blocks, keep actions beside messages, and tighten conse
     expect(userGap).toBeGreaterThanOrEqual(0);
     expect(assistantGap).toBeGreaterThanOrEqual(0);
     expect(userGap).toBeLessThan(speakerGap);
-    expect(assistantGap).toBeLessThan(speakerGap);
+    // Unthreaded replies from distinct speakers (router -> worker) are unrelated.
+    expect(assistantGap).toBeGreaterThan(speakerGap);
 
     // Every surface uses one content edge even as the details panel folds.
     const inputWidths = new Map<number, number>();

@@ -66,12 +66,12 @@ defmodule SalixAgent.Tools.Proactive do
       ),
       tool(
         "act",
-        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, link_task, resume, source, scope_rule or quiet_window. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. After a background handoff, record your decision on its key before replying: notify records that you alerted the user about the matter, quiet records why you stay quiet (when evidence screening did not have shows the matter is already resolved or answered), and snooze with a reason rechecks the matter at run_at. Apply the user's reply to the same canonical reminder across App/Telegram/WeChat: draft starts the offered work in a Task, snooze reminds later, handled ends it, and link_task or resume repair state. Supply its key from state, handoff evidence, or watch key; snooze takes future Unix milliseconds run_at. Use source to inspect its fresh source. Use scope_rule with key (`slack_channel:<id>`, `feishu_chat:<oc_...>`, `lark_chat:<oc_...>`, `github_repo:<owner/repo>`, `mail_sender:<email>`, or `site_host:<host>`) and scope_mode (`muted`, `brief_only`, or `clear`) when the owner asks to mute, downgrade to daily brief, or unmute a channel, group chat, repository, sender, or site (inspect active keys via reminder context `scope` or proactive.state `sources`/`scope_rules`). Use quiet_window with quiet_until_at (ISO-8601 or Unix ms, max 7 days), optional quiet_from_at (ISO-8601 or Unix ms, for future windows), optional reason, or clear: true when the owner announces leave, travel, or focus time. A new window replaces the ones it overlaps and keeps the others. To end or move one of several, read quiet_windows from proactive.state and clear exactly that one with its quiet_from_at and quiet_until_at; clear without them removes every window. If an unquoted reply has several possible subjects, ask which one: omitting key only resolves a single active reminder. Handled does not close an external issue or complete a Task. Confirm only after success.",
+        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, dismiss, link_task, resume, source, scope_rule or quiet_window. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. Record notify or quiet (give evidence of resolution) on the handoff key. Card writes require an owner reply, selection or unique link. Use handled only for explicit completion or action. A scope preference changes future delivery only. If they also ask to put away the quoted card, use dismiss after scope_rule. Supply key and generation. Draft starts a Task, snooze needs future run_at in Unix milliseconds, and link_task or resume repair state. Use source to inspect its fresh source. Use scope_rule with key (`slack_channel:<id>`, `feishu_chat:<oc_...>`, `lark_chat:<oc_...>`, `github_repo:<owner/repo>`, `mail_sender:<email>`, or `site_host:<host>`) and scope_mode (`muted`, `brief_only`, or `clear`) when the owner asks to mute, downgrade to daily brief, or unmute a channel, group chat, repository, sender, or site (inspect active keys via reminder context `scope` or proactive.state `sources`/`scope_rules`). Use quiet_window with quiet_until_at (ISO-8601 or Unix ms, max 7 days), optional quiet_from_at (ISO-8601 or Unix ms, for future windows), optional reason, or clear: true when the owner announces leave, travel, or focus time. A new window replaces the ones it overlaps and keeps the others. To end or move one of several, read quiet_windows from proactive.state and clear exactly that one with its quiet_from_at and quiet_until_at; clear without them removes every window. Ask which reminder only if completion is ambiguous. Handled does not close an external issue or complete a Task. Confirm only after success.",
         %{
           "action" => %{
             "type" => "string",
             "enum" =>
-              ~w(track remind notify quiet handled snooze draft link_task resume source scope_rule quiet_window)
+              ~w(track remind notify quiet handled dismiss snooze draft link_task resume source scope_rule quiet_window)
           },
           "scope_mode" => %{
             "type" => "string",
@@ -115,7 +115,7 @@ defmodule SalixAgent.Tools.Proactive do
       ),
       tool(
         "thread",
-        "Correct one thread the user may have left open, as proactive.state lists it in open_threads and the notebook shows it: resolved when the user says it is done, dismissed when it is not theirs or not worth following (it does not come back), open to list it again. Use its exact id. Confirm only after success.",
+        "Correct one thread identified by the owner’s reply to a brief or reminder, or by exact URL or id. Use its id and status resolved, dismissed or open.",
         %{
           "id" => string(),
           "status" => %{"type" => "string", "enum" => ~w(open resolved dismissed)}
@@ -196,6 +196,10 @@ defmodule SalixAgent.Tools.Proactive do
   defp hint(:station_task_use_send_message),
     do:
       ". This matter is already a station chat (Monoid / still.fail). Do not create a Draft Task; send the user's answer into its conversation_id with im_api.internal.send_message and mark the matter handled with proactive.act."
+
+  defp hint(:proactive_target_required),
+    do:
+      ". A scope preference permits only scope_rule. For completion, ask the owner to reply to the reminder or include its exact URL."
 
   defp hint(:invalid_proactive_scope),
     do:

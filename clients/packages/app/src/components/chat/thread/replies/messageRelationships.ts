@@ -25,10 +25,14 @@ export type ReplyLinePlace = "bubble" | "gutter";
 export type ReplyChainState = "active" | "muted" | undefined;
 
 /** One row's place among its neighbours, as values that memo can compare. */
+/** Vertical spacing tier between two adjacent visible messages in a transcript. */
+export type MessageGapKind = "consecutive" | "related" | "unrelated";
+
 export type RowRelationshipProps = {
   bubbleTail: boolean;
   groupFirst?: boolean | undefined;
   groupLast?: boolean | undefined;
+  messageGap?: MessageGapKind | undefined;
   replyPreview?: ChatReplyPreview | undefined;
   replyPreviewTarget?: ChatMessage | undefined;
   replyPreviewTargetId?: string | undefined;
@@ -82,6 +86,68 @@ export function sameMessageSender(a: ChatMessage, b: ChatMessage) {
     a.actorId === b.actorId &&
     a.createdBy === b.createdBy
   );
+}
+
+function isProactiveMessage(message: ChatMessage) {
+  return Boolean(
+    message.proactiveReceiptEligible ||
+    message.parts?.some((part) => part.kind === "verification-code")
+  );
+}
+
+/**
+ * Classifies the vertical spacing between two adjacent visible messages from
+ * first principles (shared semantics with Pion `chat.pion::message_gap_kind`):
+ * - `consecutive`: same sender continuing the same thread/group, or same sender
+ *   continuing linear unthreaded messages (e.g. Task / Worker multi-bubble replies
+ *   or consecutive user messages) without crossing a proactive-notice boundary.
+ * - `related`: different senders coupled by the same thread (e.g. a user prompt
+ *   followed by its reply, or peer workers in one thread), or a linear
+ *   unthreaded user -> assistant reply (excluding standalone proactive notices).
+ * - `unrelated`: explicit break (timestamp / history boundary / question-answer),
+ *   assistant -> user turn boundary, distinct explicit threads, different senders,
+ *   or standalone proactive notification boundaries.
+ */
+export function messageGapKind(
+  previous: ChatMessage,
+  next: ChatMessage,
+  options: {
+    breaks?: ReadonlySet<string>;
+    previousRoot: string;
+    nextRoot: string;
+    previousHasExplicitThread?: boolean;
+    nextHasExplicitThread: boolean;
+  }
+): MessageGapKind {
+  if (options.breaks?.has(next.messageId)) {
+    return "unrelated";
+  }
+  const prevIsUser = previous.role === "user";
+  const nextIsUser = next.role === "user";
+  if (nextIsUser && !prevIsUser) {
+    return "unrelated";
+  }
+  const sameSender = sameMessageSender(previous, next);
+  if (options.previousRoot === options.nextRoot) {
+    return sameSender ? "consecutive" : "related";
+  }
+  const prevExplicit = Boolean(options.previousHasExplicitThread);
+  const nextExplicit = options.nextHasExplicitThread;
+  if (prevIsUser && nextIsUser) {
+    return sameSender && !prevExplicit && !nextExplicit ? "consecutive" : "unrelated";
+  }
+  const prevProactive = isProactiveMessage(previous);
+  const nextProactive = isProactiveMessage(next);
+  if (prevIsUser && !nextIsUser) {
+    return !nextExplicit && !nextProactive ? "related" : "unrelated";
+  }
+  return sameSender &&
+    !prevExplicit &&
+    !nextExplicit &&
+    !prevProactive &&
+    !nextProactive
+    ? "consecutive"
+    : "unrelated";
 }
 
 /** One pass over the mounted transcript; no history reads or per-message work queues. */
@@ -250,5 +316,26 @@ export function messageRelationships(
     for (let index = indexes.get(reply.targetAnchorId)! + 1; index <= end; index += 1)
       crossedByLine.set(messages[index]!.messageId, placedBy);
   }
-  return { crossedByLine, positions, replies };
+  const gaps = new Map<string, MessageGapKind>();
+  for (let index = 1; index < messages.length; index += 1) {
+    const previous = messages[index - 1]!;
+    const next = messages[index]!;
+    const previousRoot = roots.get(previous.messageId) ?? previous.messageId;
+    const nextRoot = roots.get(next.messageId) ?? next.messageId;
+    const previousHasExplicitThread =
+      previousRoot !== previous.messageId || Boolean(previous.replyToMessageId);
+    const nextHasExplicitThread =
+      nextRoot !== next.messageId || Boolean(next.replyToMessageId);
+    gaps.set(
+      next.messageId,
+      messageGapKind(previous, next, {
+        breaks,
+        previousRoot,
+        nextRoot,
+        previousHasExplicitThread,
+        nextHasExplicitThread,
+      })
+    );
+  }
+  return { crossedByLine, gaps, positions, replies };
 }

@@ -1,42 +1,21 @@
 import { useEffect, useRef, type ComponentPropsWithRef } from "react";
 
-import { SpaceChromeGround, spaceChromeStyle } from "../../shell/SpaceChrome";
-import { resolveThemeScope } from "../../themeScope";
+import { SpaceChromeGround, spaceChromeVars } from "../../shell/SpaceChrome";
 import { spaceChromeOf, type SpaceChromeTokens } from "./spaceThemeMath";
 
-/** All that a theme may set on the chrome: what one does not set is the style sheet's. */
-const chromeVars = [
-  "--comma-chrome-bg",
-  "--comma-chrome-image",
-  "--comma-chrome-surface",
-  "--comma-chrome-grain",
-  "--comma-chrome-ink-primary",
-  "--comma-chrome-ink-secondary",
-  "--comma-chrome-ink-tertiary",
-  "--comma-theme-h",
-  "--comma-theme-c",
-  "--comma-theme-l",
-] as const;
-
 /**
- * Paints a theme on the chrome in `root` as `SpaceChromeProvider` draws it, but
- * outside React: for the frames of a drag (`onPreview`), which never change its
- * mode. Colors only, so no frame of it lays anything out, and what has not
- * changed restyles nothing.
+ * Paints a theme where a look is written (`SpaceChromeFrame`, or a `SpaceChrome`
+ * under a provider of its own) as React writes it there, but outside React: for
+ * the frames of a drag (`onPreview`), which never change its mode. The chrome in
+ * it inherits it, so none is looked for. Colors only, so no frame of it lays
+ * anything out, and what has not changed restyles nothing.
  */
-export const paintSpaceChrome = (root: ParentNode, tokens: SpaceChromeTokens) => {
-  const look = spaceChromeOf(tokens);
-  const style = {
-    // Its mode is never `auto`, so the system's appearance has no say.
-    ...resolveThemeScope(look, "Light mode").style,
-    ...spaceChromeStyle(look),
-  } as Partial<Record<(typeof chromeVars)[number], string>>;
-  for (const chrome of root.querySelectorAll<HTMLElement>(".comma-chrome"))
-    for (const name of chromeVars) {
-      const value = style[name] ?? "";
-      if (chrome.style.getPropertyValue(name) !== value)
-        chrome.style.setProperty(name, value);
-    }
+export const paintSpaceChrome = (root: HTMLElement, tokens: SpaceChromeTokens) => {
+  // Its mode is never `auto`, so the system's appearance has no say.
+  const vars = spaceChromeVars(spaceChromeOf(tokens), "Light mode");
+  for (const [name, value] of Object.entries(vars))
+    if (root.style.getPropertyValue(name) !== value)
+      root.style.setProperty(name, value);
 };
 
 const GRAIN_SIZE = 512;
@@ -78,7 +57,7 @@ const loadGrainTile = () =>
   }));
 
 /** The grain on a layer of its own, so that changing its strength repaints nothing. */
-function SpaceGrain() {
+export function SpaceGrain() {
   const ref = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     let shown = true;
@@ -93,11 +72,12 @@ function SpaceGrain() {
   return <span aria-hidden="true" className="comma-space-grain" ref={ref} />;
 }
 
-/** The window's ground (`SpaceChromeGround`) with a Space's grain over it. */
-export function SpaceThemeGround(props: ComponentPropsWithRef<"div">) {
+/** The window's ground (`SpaceChromeGround`) with a Space's grain over it, and `children` over both. */
+export function SpaceThemeGround({ children, ...props }: ComponentPropsWithRef<"div">) {
   return (
     <SpaceChromeGround {...props}>
       <SpaceGrain />
+      {children}
     </SpaceChromeGround>
   );
 }

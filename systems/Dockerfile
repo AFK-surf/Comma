@@ -177,6 +177,45 @@ WORKDIR /app
 
 RUN mix local.hex --force && mix local.rebar --force
 
+# Pre-install standalone tailwind and esbuild binaries via curl with pinned
+# SHA-256 checksums instead of letting `mix assets.setup` download them over
+# OTP :ssl (which can fail on GitHub release certificate chains). Keeping them
+# in an independent layer under /opt/comma-mix-assets also avoids cold-cache
+# downloads when BuildKit evicts cache mounts.
+ARG TAILWIND_VERSION=3.4.13
+ARG ESBUILD_VERSION=0.23.0
+RUN set -eu; \
+    case "$(uname -m)" in \
+      x86_64|amd64) \
+        arch=x64; \
+        tw_sha256="c91ccc8642f79d7db5538e8d686a4dc18e00a93180f5377208a9a93c7efb9b6a"; \
+        es_sha256="67b5fe9a9913237e215d99c87295b47493c48ef160fa87c4b17c83e89650e440"; \
+        ;; \
+      aarch64|arm64) \
+        arch=arm64; \
+        tw_sha256="d878afd75b6a792945c7f234543f0c389b7e026001e72505aa7cb76d3e1e47ec"; \
+        es_sha256="846a92e5a4196a59f7f6572dd6b3f75056af73e1230e8598ecaef2395c3a65fc"; \
+        ;; \
+      *) \
+        echo "Unsupported architecture for tailwind/esbuild: $(uname -m)" >&2; \
+        exit 1; \
+        ;; \
+    esac; \
+    mkdir -p /opt/comma-mix-assets; \
+    tmp="$(mktemp -d)"; \
+    trap 'rm -rf "$tmp"' EXIT; \
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+      "https://github.com/tailwindlabs/tailwindcss/releases/download/v${TAILWIND_VERSION}/tailwindcss-linux-${arch}" \
+      -o "$tmp/tailwind"; \
+    printf '%s  %s\n' "$tw_sha256" "$tmp/tailwind" | sha256sum -c -; \
+    install -m 0755 "$tmp/tailwind" "/opt/comma-mix-assets/tailwind-linux-${arch}-${TAILWIND_VERSION}"; \
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+      "https://registry.npmjs.org/@esbuild/linux-${arch}/-/linux-${arch}-${ESBUILD_VERSION}.tgz" \
+      -o "$tmp/esbuild.tgz"; \
+    printf '%s  %s\n' "$es_sha256" "$tmp/esbuild.tgz" | sha256sum -c -; \
+    tar -xzf "$tmp/esbuild.tgz" -C "$tmp" package/bin/esbuild; \
+    install -m 0755 "$tmp/package/bin/esbuild" "/opt/comma-mix-assets/esbuild-linux-${arch}"
+
 # Delay the capability input until after the OS/toolchain layer so toggling a
 # local-only compile feature does not invalidate package installation.
 ENV COMMA_LOCAL_RECOMMENDATION_MOCK=${COMMA_LOCAL_RECOMMENDATION_MOCK}
@@ -273,29 +312,35 @@ COPY --from=bft-dashboard-builder /src/systems/apps/bridge_for_teams_web/priv/st
 COPY clients/apps/bft/src apps/bridge_for_teams_core/priv/dashboard_source
 COPY systems/rel rel
 COPY scripts/mix-build-cache.mjs /usr/local/lib/mix-build-cache.mjs
-# Build the bridge_for_teams dashboard assets (standalone tailwind+esbuild Hex
-# installers download their binaries here) into priv/static before the release,
-# which bundles each app's priv/. Harmless when the subsystem isn't run.
-# The builder's cache keeps the binaries, named by version, so a rebuild does
-# not depend on GitHub release downloads.
+# Build the dashboard assets into priv/static before the release, which bundles
+# each app's priv/. Harmless when the subsystem isn't run.
+# Pre-installed tailwind/esbuild binaries come from /opt/comma-mix-assets (pinned
+# in an earlier layer above), verified against config/config.exs before copying
+# into _build/ so `mix assets.setup` sees them present and makes no OTP :ssl
+# network calls.
 # The Mix build cache keeps _build of the last successful build on the same
 # dependency layer, and the sources it compiled, so `mix compile` recompiles
 # only what changed (scripts/mix-build-cache.mjs). The release is always
 # written again from the compiled build.
-RUN --mount=type=cache,target=/root/.cache/comma-mix-assets,sharing=locked \
-    --mount=type=cache,id=comma-mix-build-prod,target=/root/.cache/comma-mix-build,sharing=locked \
-    key="$(cat .deps-layer-id)" \
-    && node /usr/local/lib/mix-build-cache.mjs prune /root/.cache/comma-mix-build "$key" 2 \
-    && node /usr/local/lib/mix-build-cache.mjs restore --apps /app/apps "/root/.cache/comma-mix-build/$key" _build \
-      /app/config /app/apps /app/rel /resources \
-    && mkdir -p _build \
-    && find /root/.cache/comma-mix-assets -maxdepth 1 -type f -exec cp -p {} _build/ \; \
-    && mix assets.setup \
-    && cp -p _build/tailwind-* _build/esbuild-* /root/.cache/comma-mix-assets/ \
-    && mix assets.deploy \
-    && mix compile \
-    && mix release comma \
-    && node /usr/local/lib/mix-build-cache.mjs save --apps /app/apps "/root/.cache/comma-mix-build/$key" _build
+RUN --mount=type=cache,id=comma-mix-build-prod,target=/root/.cache/comma-mix-build,sharing=locked \
+    set -eu; \
+    key="$(cat .deps-layer-id)"; \
+    node /usr/local/lib/mix-build-cache.mjs prune /root/.cache/comma-mix-build "$key" 2; \
+    node /usr/local/lib/mix-build-cache.mjs restore --apps /app/apps "/root/.cache/comma-mix-build/$key" _build \
+      /app/config /app/apps /app/rel /resources; \
+    cfg_tw="$(awk '/^config :tailwind,/{f=1} f && /version:/{if (match($0, /"[^"]+"/)) {print substr($0, RSTART+1, RLENGTH-2); exit}} f && /^config :/ && !/^config :tailwind,/{f=0}' config/config.exs)"; \
+    cfg_es="$(awk '/^config :esbuild,/{f=1} f && /version:/{if (match($0, /"[^"]+"/)) {print substr($0, RSTART+1, RLENGTH-2); exit}} f && /^config :/ && !/^config :esbuild,/{f=0}' config/config.exs)"; \
+    if [ "$cfg_tw" != "$TAILWIND_VERSION" ] || [ "$cfg_es" != "$ESBUILD_VERSION" ]; then \
+      echo "ERROR: systems/Dockerfile pinned asset versions (tailwind=${TAILWIND_VERSION}, esbuild=${ESBUILD_VERSION}) do not match config/config.exs (tailwind=${cfg_tw:-missing}, esbuild=${cfg_es:-missing}). Update TAILWIND_VERSION/ESBUILD_VERSION and their SHA-256 checksums in systems/Dockerfile." >&2; \
+      exit 1; \
+    fi; \
+    mkdir -p _build; \
+    cp -p /opt/comma-mix-assets/* _build/; \
+    mix assets.setup; \
+    mix assets.deploy; \
+    mix compile; \
+    mix release comma; \
+    node /usr/local/lib/mix-build-cache.mjs save --apps /app/apps "/root/.cache/comma-mix-build/$key" _build
 
 # ---- Stage 2: runtime ------------------------------------------------------
 # MUST track the builder's Debian release. mdex_native ships a precompiled NIF

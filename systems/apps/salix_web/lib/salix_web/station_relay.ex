@@ -142,23 +142,38 @@ defmodule SalixWeb.StationRelay do
 
     size = byte_size(packet) + @frame_bytes
 
-    if relay.window_bytes + size > @max_bytes_per_second or
-         relay.window_packets >= @max_packets_per_second or
-         SystemsRuntime.get_env(:salix_web, :station_relay_stopped, false) or
-         not spend(0, 1) do
-      relay
-    else
-      message = {:station_relay_packet, relay.endpoint, relay.scope, packet}
+    # The first limit a packet meets is the reason it counts by: the connection's
+    # rate, then a halt (which counts nothing), then the node's budget.
+    cond do
+      relay.window_bytes + size > @max_bytes_per_second or
+          relay.window_packets >= @max_packets_per_second ->
+        dropped("rate_limit")
+        relay
 
-      :pg.get_members(@pg, {:endpoint, relay.scope, to})
-      |> Enum.with_index()
-      |> Enum.each(fn {carrier, nth} ->
-        # The one before the lookup paid for the first.
-        if spend(size, if(nth == 0, do: 0, else: 1)),
-          do: forward(carrier, message)
-      end)
+      SystemsRuntime.get_env(:salix_web, :station_relay_stopped, false) ->
+        relay
 
-      %{relay | window_bytes: relay.window_bytes + size, window_packets: relay.window_packets + 1}
+      not spend(0, 1) ->
+        dropped("node_budget")
+        relay
+
+      true ->
+        message = {:station_relay_packet, relay.endpoint, relay.scope, packet}
+
+        :pg.get_members(@pg, {:endpoint, relay.scope, to})
+        |> Enum.with_index()
+        |> Enum.each(fn {carrier, nth} ->
+          # The one before the lookup paid for the first.
+          if spend(size, if(nth == 0, do: 0, else: 1)),
+            do: forward(carrier, message),
+            else: dropped("node_budget")
+        end)
+
+        %{
+          relay
+          | window_bytes: relay.window_bytes + size,
+            window_packets: relay.window_packets + 1
+        }
     end
   end
 
@@ -193,9 +208,23 @@ defmodule SalixWeb.StationRelay do
         SystemsRuntime.Proc.send(carrier, message)
         :ok
 
-      _full_or_gone ->
+      {:message_queue_len, _full} ->
+        dropped("mailbox_full")
+        :dropped
+
+      _gone ->
         :dropped
     end
+  end
+
+  # Counted in memory where the packet is lost (`comma.product.client_relay.drops.total`).
+  # A packet lost before the lookup counts once; one lost on its way to a carrier counts once for
+  # each such carrier. A halted relay, a carrier that is gone and a busy channel to a node are not
+  # limits: not counted.
+  defp dropped(reason) do
+    SystemsRuntime.Telemetry.execute([:comma_product, :client_relay, :drop], %{count: 1}, %{
+      reason: reason
+    })
   end
 
   @doc "A packet for this socket's station: the frame to push, or nil when it may not pass."

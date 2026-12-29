@@ -1535,6 +1535,7 @@ pub struct TaskWorker {
   pub conversation : String
   pub participant : String
   pub active : Bool
+  pub tool_name : String
 }
 
 pub fn decode_task_worker(v : json::Json, path : String) -> Result[TaskWorker, DecodeError] {
@@ -1554,7 +1555,20 @@ pub fn decode_task_worker(v : json::Json, path : String) -> Result[TaskWorker, D
       active = true
     }
   }
-  Ok(TaskWorker::{ group, conversation: conv, participant, active })
+  let mut tool_name = ""
+  if active && participant != "" {
+    match v.get("participants") {
+      Some(json::Json::Array(raw_ps)) => {
+        for raw_p in raw_ps {
+          if raw_p.get_str("participant_id") == Some(participant) {
+            tool_name = raw_p.get_str("tool_name").unwrap_or("")
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  Ok(TaskWorker::{ group, conversation: conv, participant, active, tool_name })
 }
 
 ///|

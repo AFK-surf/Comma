@@ -438,9 +438,9 @@ fn QuickCuaHost::fit_window(self : QuickCuaHost) -> Unit {
 
 fn quick_cua_window_spec(work : (Double, Double, Double, Double)) -> String {
   let (x, y, w, h) = quick_cua_frame(work, comma_app::quick_cua_height(0.0, 0.0))
-  // (above the Dock, centred on the display under the pointer: QuickCuaController.swift `present`)
+  // (floating panel so macOS IME candidate windows render above it while keeping it above normal/full-screen windows)
   let n = fn(d : Double) { d.to_string() }
-  "{\"what\":\"" + quick_cua_what + "\",\"role\":\"quick-cua\",\"title\":\"Quick Control Computer\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false,\"excludeFromOwnCapture\":true,\"x\":" +
+  "{\"what\":\"" + quick_cua_what + "\",\"role\":\"quick-cua\",\"title\":\"Quick Control Computer\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"floating\",\"ignoresMouseEvents\":false,\"excludeFromOwnCapture\":true,\"x\":" +
     n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
 }
 
@@ -488,9 +488,17 @@ fn QuickCuaHost::stop_listening(self : QuickCuaHost) -> Unit {
   }
 }
 
+///|
+/// Whether Quick CUA runs Skydive: always when `"skydive"` is chosen, and also on Windows when a stale
+/// `"live_control"` preference is present while Live Control is unavailable on this host (e.g. Prod, missing/rejected
+/// QCC driver, or offline explicit QCC pipe), preventing both engines from stopping and preserving the global shortcut.
+pub fn quick_cua_use_skydive(os : DesktopOs, engine : String, live_control_ready : Bool) -> Bool {
+  engine == "skydive" || (os == DesktopOs::Windows && !live_control_ready)
+}
+
 fn QuickCuaHost::use_skydive(self : QuickCuaHost) -> Bool {
   let m = self.bridge.model
-  signals::untracked(fn() { m.quick_cua_engine() == "skydive" })
+  quick_cua_use_skydive(desktop_os(), signals::untracked(fn() { m.quick_cua_engine() }), self.cua.is_live_control())
 }
 
 pub fn QuickCuaHost::stop_active(self : QuickCuaHost) -> Unit {
@@ -551,7 +559,9 @@ pub fn QuickCuaHost::summon(self : QuickCuaHost) -> Bool {
       None => ()
     }
   }
-  if desktop_os() != DesktopOs::MacOS {
+  let os = desktop_os()
+  let win_lc = os == DesktopOs::Windows && self.cua.is_live_control()
+  if os != DesktopOs::MacOS && !win_lc {
     return false
   }
   self.cua.summon()
@@ -559,11 +569,19 @@ pub fn QuickCuaHost::summon(self : QuickCuaHost) -> Bool {
 
 ///|
 /// Whether Quick CUA runs: on macOS with Quick Chat and its setting on (either engine), or on Windows with its setting on
-/// and Skydive its engine and there.
-pub fn quick_cua_runs(os : DesktopOs, quick_on : Bool, pref_on : Bool, skydive_engine : Bool, skydive_ready : Bool) -> Bool {
+/// and either Skydive its engine and there or Live Control explicitly selected and enabled.
+pub fn quick_cua_runs(
+  os : DesktopOs,
+  quick_on : Bool,
+  pref_on : Bool,
+  skydive_engine : Bool,
+  skydive_ready : Bool,
+  live_control_ready~ : Bool = false,
+) -> Bool {
   let mac_on = quick_on && os == DesktopOs::MacOS && pref_on
   let win_skydive_on = os == DesktopOs::Windows && pref_on && skydive_engine && skydive_ready
-  mac_on || win_skydive_on
+  let win_lc_on = os == DesktopOs::Windows && pref_on && !skydive_engine && live_control_ready
+  mac_on || win_skydive_on || win_lc_on
 }
 
 ///|
@@ -590,11 +608,14 @@ pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
   let qcc_pref_on = signals::untracked(fn() {
     m.route.get() != comma_app_state::Route::Login && m.pref_on(comma_app_state::quick_cua_pref, false)
   })
-  let mac_on = quick_on && desktop_os() == DesktopOs::MacOS && qcc_pref_on
+  let os = desktop_os()
+  let mac_on = quick_on && os == DesktopOs::MacOS && qcc_pref_on
+  let lc_ready = self.cua.is_live_control()
+  let win_lc_on = os == DesktopOs::Windows && qcc_pref_on && lc_ready
   let skydive_ready = match self.skydive { Some(sh) => sh.available; None => false }
-  let on = quick_cua_runs(desktop_os(), quick_on, qcc_pref_on, skydive_engine, skydive_ready)
+  let on = quick_cua_runs(os, quick_on, qcc_pref_on, skydive_engine, skydive_ready, live_control_ready=lc_ready)
   self.enabled = on
-  self.cua.set_enabled(mac_on && !skydive_engine)
+  self.cua.set_enabled((mac_on || win_lc_on) && !skydive_engine)
   if should_stop_skydive(on, skydive_engine) {
     match self.skydive {
       Some(sh) if sh.active => {

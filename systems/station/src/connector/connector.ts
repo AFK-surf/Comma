@@ -11,7 +11,9 @@ import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Queue, S
 import { type ConnectorClock, liveClock, testClock } from "./clock.ts";
 import { type ArchiveState, archiveStateDir, makeDurableArchive, signedStorageUrl } from "./durable-archive.ts";
 import { type ComputerUseDaemons, type DaemonResponse, makeComputerUse } from "./computer-use.ts";
-import { makeLiveControl } from "./live-control.ts";
+import type { Socket } from "node:net";
+import { type LiveControlTransport, makeLiveControl, makeUnixLiveControlTransport } from "./live-control.ts";
+import { type WindowsLiveControlDaemons, makeWindowsLiveControlTransport } from "./live-control-windows.ts";
 import type { DesktopScreenControl, ScreenHelpers } from "../screens/helper.ts";
 import { screenLinksOf } from "../screens/links.ts";
 import { windowsScreenBinary } from "../screens/win-desktop.ts";
@@ -144,7 +146,7 @@ export type ConnectionIdentity = { runId: string; deviceId: string; connectorId:
  */
 export type StationAndroid = { call(params: Record<string, unknown>, images: ((png: Buffer) => Promise<Record<string, unknown>>) | null): Promise<Record<string, unknown>> };
 
-export type StationParts = { data?: string; android?: StationAndroid; simulators?: StationSimulators; tasks?: StationTasks; agentsIdle?: () => boolean; archive?: ArchiveState; relay?: StationRelay; profiles?: StationProfiles; place?: StationPlace; access?: AccessStore; index?: StationTaskIndex; stats?: StationStats; screens?: Pick<ScreenHelpers, "attach"> & Partial<Pick<ScreenHelpers, "catalog" | "held" | "watchHold" | "touchAgent" | "endAgent">>; computerUseDaemons?: ComputerUseDaemons; accounts?: StationAccounts };
+export type StationParts = { data?: string; android?: StationAndroid; simulators?: StationSimulators; tasks?: StationTasks; agentsIdle?: () => boolean; archive?: ArchiveState; relay?: StationRelay; profiles?: StationProfiles; place?: StationPlace; access?: AccessStore; index?: StationTaskIndex; stats?: StationStats; screens?: Pick<ScreenHelpers, "attach"> & Partial<Pick<ScreenHelpers, "catalog" | "held" | "watchHold" | "touchAgent" | "endAgent">>; computerUseDaemons?: ComputerUseDaemons; windowsLiveControlDaemons?: WindowsLiveControlDaemons; liveControlWindowsForTest?: { hasLiveControl?: boolean; connectPipe?: (pipePath: string) => Socket; probeExternalPipe?: (pipePath: string) => boolean }; accounts?: StationAccounts };
 
 /**
  * A desktop Workspace's connection: Salix sets its Workspace's account source of a runtime to this machine's own login
@@ -443,11 +445,41 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
         }
       : undefined;
   const computerUse = makeComputerUse(cfg, (effect) => void fork(effect), station.computerUseDaemons, desktopControl);
+  const liveControlWindowsOverride = station.liveControlWindowsForTest;
+  const liveControlTransportKind = liveControlWindowsOverride ? "named_pipe" : platform.liveControlTransport;
+  const liveControlEnabled = liveControlWindowsOverride
+    ? (liveControlWindowsOverride.hasLiveControl ?? true)
+    : platform.hasLiveControl;
+  const windowsLiveControl =
+    liveControlTransportKind === "named_pipe"
+      ? makeWindowsLiveControlTransport({
+          pipePath: cfg.liveControlPipePath,
+          runtimeNamespace: cfg.runtimeNamespace,
+          runtimeRoot: cfg.runtimeRoot,
+          userSid: cfg.env.COMMA_QCC_USER_SID,
+          executablePath: cfg.executablePath,
+          explicitDriver: cfg.liveControlDriverPath,
+          explicitPipe: cfg.env.COMMA_QCC_PIPE,
+          runtimePath: cfg.computerUseRuntimePath,
+          env: cfg.env,
+          daemons: station.windowsLiveControlDaemons,
+          allowPlatform: liveControlWindowsOverride ? true : undefined,
+          hasLiveControl: liveControlEnabled,
+          connectPipe: liveControlWindowsOverride?.connectPipe,
+          probeExternalPipe: liveControlWindowsOverride?.probeExternalPipe,
+        })
+      : null;
+  const liveControlTransport: LiveControlTransport | null =
+    liveControlTransportKind === "unix"
+      ? makeUnixLiveControlTransport({
+          socketPath: cfg.computerUseSocketPath,
+          ensureDaemon: computerUse.ensureDaemon,
+          authToken: computerUse.authToken,
+        })
+      : windowsLiveControl?.transport ?? null;
   const liveControl = makeLiveControl({
-    socketPath: cfg.computerUseSocketPath,
-    macOS: platform.hasComputerUse,
-    ensureDaemon: computerUse.ensureDaemon,
-    authToken: computerUse.authToken,
+    transport: liveControlTransport,
+    hasLiveControl: liveControlEnabled,
     desktopControl,
   });
   // The mesh's views of the screen, on the helper; a device's only.
@@ -874,6 +906,12 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     onScopeRestricted: (): Effect.Effect<void> => Effect.void,
     onScopeWidened: (): Effect.Effect<void> => Effect.void,
     computerUseAvailable: () => computerUse.available(),
+    liveControlAvailable: () =>
+      liveControlTransportKind === "unix"
+        ? computerUse.available()
+        : windowsLiveControl
+          ? windowsLiveControl.available()
+          : false,
     meetingRuntimeConfigured: () => meeting.configured(),
   };
 
@@ -933,7 +971,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
       scope,
       persistent_processes: true,
       computer_use_tool: computerUseAvailable,
-      live_control_tool: platform.hasComputerUse && computerUseAvailable,
+      live_control_tool: liveControlEnabled && extensions.liveControlAvailable(),
       // A desktop's own emulators and the phones its owner chose (`device` mode: Salix names the device, no profile).
       android_device_tool: cfg.deviceMode && station.android !== undefined,
       ...(cfg.deviceMode && station.android !== undefined ? { android: { protocol_version: 3, mode: "device" } } : {}),
@@ -1640,10 +1678,14 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     deviceAccess: (params: Record<string, unknown>) => provide(deviceAccess(params)),
     clientMcp: (params: Record<string, unknown>) => provide(clientMcp(params)),
     computerUse: (params: Record<string, unknown>) => provide(computerUse.call(params)),
+    liveControl: (params: Record<string, unknown>) => provide(liveControl.call(params)),
     shutdownComputerUseDaemon: provide(Effect.sync(() => {
       liveControl.closeAll();
       detachScreens?.();
-    }).pipe(Effect.andThen(computerUse.shutdown))),
+    }).pipe(
+      Effect.andThen(computerUse.shutdown),
+      Effect.andThen(windowsLiveControl ? windowsLiveControl.shutdown : Effect.void),
+    )),
     computerUseHelperCommand: (token: string) => provide(computerUse.helperCommand(token)),
     storeComputerUseImage: (response: DaemonResponse) => provide(computerUse.storeImage(response)),
     readComputerUseImage: (name: string) => provide(computerUse.readImage(name)),
@@ -1671,6 +1713,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
           // Ended on purpose (signed out, the setting turned off): nothing outlives it, as it does a blip to Salix.
           meshStep(meshEnded(meshTurn));
           liveControl.closeAll();
+          if (windowsLiveControl) yield* windowsLiveControl.shutdown;
           stopTaskModels();
           stopAccess();
           yield* processes.killAll();

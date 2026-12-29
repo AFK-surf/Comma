@@ -6,16 +6,32 @@ import "comma_app"
 import "json"
 import "ui"
 
+let browser_page_once_source : String = include_str("browser_page_once.js")
+
 let browser_inspector_source : String = include_str("browser_page_inspector.js")
 
 ///|
-/// The preload a sidebar web view on `platform` (`hostapi::platform`) runs: what stops a Mini App's address
-/// (browser_app_links.pion), the agent's page side under tab nonce `agent` (browser_agent.pion; none for ""), what a
-/// Google Meet page is asked through (`meeting`, browser_meeting.pion), the picker, then the WebAuthn guard
-/// (`browser_passkey_preload`). The picker keeps the bridge for its top frame; where the guard is no broker
-/// (`browser_passkey_bridged` false) it takes the bridge from the page, so that the guard sees none as before.
-pub fn browser_page_preload(platform : Int, agent~ : String = "", meeting~ : String = "") -> String {
-  "\"use strict\";" + browser_app_links_preload(platform) + (if agent == "" { "" } else { browser_agent_preload(agent) }) + meeting + "(" + browser_inspector_source + "\n)(" + (if browser_passkey_bridged(platform) { "true" } else { "false" }) + ");\n" + browser_passkey_preload(platform)
+/// The page-world preload a sidebar web view on `platform` (`hostapi::platform`) runs: what stops a Mini App's address
+/// (browser_app_links.pion) and the WebAuthn guard (`browser_passkey_preload`). Zero nonces and zero privileged
+/// channels: the agent, Google Meet presence and the element picker run exclusively in the `invar-app` isolated script
+/// world (`browser_isolated_preload`). The app's bridge is taken from the window first and given to each by hand
+/// (browser_page_once.js); run again in the same window, only what stops a Mini App's address is hung again.
+pub fn browser_page_preload(platform : Int) -> String {
+  "\"use strict\";(" + browser_page_once_source + "\n)((bridge)=>" + browser_app_links_preload(platform) + ",(bridge)=>{\n" + browser_passkey_preload(platform) + "});\n"
+}
+
+///|
+/// The isolated-world (`invar-app`, main frame only) preload a sidebar tab's web view runs: the agent's page side under
+/// tab nonce `agent` (browser_agent.pion; none for ""), what a Google Meet page is asked through (`meeting`,
+/// browser_meeting.pion), and the element picker (`browser_page_inspector.js`). Wrapped in a strict IIFE so Windows'
+/// `if (window === top) { ... }` wrapper preserves strict mode, and guarded once per window so a WebKit
+/// `document.open()` re-run does not re-install or throw on non-configurable globals.
+pub fn browser_isolated_preload(agent~ : String = "", meeting~ : String = "") -> String {
+  "(()=>{\"use strict\";const bridge=window.invarHost||window.mbuiHost;try{delete window.invarHost;}catch{}try{delete window.mbuiHost;}catch{}const K_ISO=Symbol.for(\"comma.isolatedPreloaded\");if(Object.prototype.hasOwnProperty.call(window,K_ISO)&&window[K_ISO]===true)return;Object.defineProperty(window,K_ISO,{value:true});\n" +
+  (if agent == "" { "" } else { browser_agent_preload(agent) }) +
+  meeting +
+  "(" + browser_inspector_source + "\n)(bridge);\n" +
+  "})();\n"
 }
 
 let browser_inspector_word : String = "{\"commaInspector\":1,"
@@ -50,19 +66,19 @@ fn BrowserInspections::start(self : BrowserInspections, tab : Int, told : (comma
   self.gen = self.gen + 1
   let _ = self.placed.remove(tab)
   self.live.set(tab, BrowserInspecting::{ gen: self.gen, told })
-  "globalThis.__commaElementInspector&&globalThis.__commaElementInspector.start(\"" + self.nonce + "\"," + self.gen.to_string() + ");"
+  "(()=>{try{const h=window[Symbol.for(\"comma.inspect\")],f=h&&h.start;if(typeof f===\"function\"){const a=[\"" + self.nonce + "\"," + self.gen.to_string() + "];f(a[0],a[1]);}}catch(_){}})();"
 }
 
 fn BrowserInspections::cancel(self : BrowserInspections, tab : Int) -> String {
   self.gen = self.gen + 1
   let _ = self.live.remove(tab)
   let _ = self.placed.remove(tab)
-  "globalThis.__commaElementInspector&&globalThis.__commaElementInspector.cancel();"
+  "(()=>{try{const h=window[Symbol.for(\"comma.inspect\")],f=h&&h.cancel;if(typeof f===\"function\")f();}catch(_){}})();"
 }
 
-let browser_inspector_highlight : String = "globalThis.__commaElementInspector&&globalThis.__commaElementInspector.highlight();"
+let browser_inspector_highlight : String = "(()=>{try{const h=window[Symbol.for(\"comma.inspect\")],f=h&&h.highlight;if(typeof f===\"function\")f();}catch(_){}})();"
 
-let browser_inspector_rect : String = "globalThis.__commaElementInspector&&globalThis.__commaElementInspector.rect();"
+let browser_inspector_rect : String = "(()=>{try{const h=window[Symbol.for(\"comma.inspect\")],f=h&&h.rect;if(typeof f===\"function\")f();}catch(_){}})();"
 
 // (how far, in CSS pixels, an edge of the element may have gone between the pick and the grab for its picture to stand)
 let browser_pick_moved_most : Double = 2.0
@@ -246,7 +262,7 @@ fn browser_pick_told(g : BrowserPickGrab, png : Option[Bytes]) -> Unit {
     return
   }
   g.told(comma_app::BrowserPicked::Picked(comma_app::BrowserPick::{ ..g.pick, png }))
-  g.view.script(browser_inspector_highlight)
+  g.view.isolated_script(browser_inspector_highlight)
 }
 
 fn browser_inspect_heard(tab : Int, words : String, main_frame : Bool) -> Unit {
@@ -309,7 +325,7 @@ fn browser_pick_grabs_take() -> Unit {
           browser_pick_told(g, None)
         } else {
           g.shot = Some(png)
-          g.view.script(browser_inspector_rect)
+          g.view.isolated_script(browser_inspector_rect)
           waiting.push(g)
         }
       }
@@ -318,6 +334,14 @@ fn browser_pick_grabs_take() -> Unit {
   }
   browser_pick_grabs.clear()
   browser_pick_grabs.extend(waiting)
+}
+
+fn browser_inspect_start(tab : Int, told : (comma_app::BrowserPicked) -> Unit) -> Unit {
+  browser_pick_grabs_drop(tab)
+  match (browser_inspections.length() > 0, browser_view_of(tab)) {
+    (true, Some(v)) if v.view.here() && v.isolated => v.view.isolated_script(browser_inspections[0].start(tab, told))
+    _ => told(comma_app::BrowserPicked::PickUnavailable("Element selection is not available on this page."))
+  }
 }
 
 fn install_browser_inspect() -> Unit {
@@ -331,19 +355,13 @@ fn install_browser_inspect() -> Unit {
   browser_inspections.push(ins)
   browser_pick_hook.push(ui::on_before_frame(browser_pick_grabs_take))
   comma_app::set_browser_inspect(Some(comma_app::BrowserInspectPort::{
-    start: fn(tab : Int, told : (comma_app::BrowserPicked) -> Unit) {
-      browser_pick_grabs_drop(tab)
-      match browser_view_of(tab) {
-        Some(v) if v.view.here() => v.view.script(ins.start(tab, told))
-        _ => told(comma_app::BrowserPicked::PickUnavailable("Element selection is not available on this page."))
-      }
-    },
+    start: fn(tab : Int, told : (comma_app::BrowserPicked) -> Unit) { browser_inspect_start(tab, told) },
     cancel: fn(tab : Int) {
       browser_pick_grabs_drop(tab)
       let js = ins.cancel(tab)
       match browser_view_of(tab) {
-        Some(v) => v.view.script(js)
-        None => ()
+        Some(v) if v.isolated => v.view.isolated_script(js)
+        _ => ()
       }
     },
   }))

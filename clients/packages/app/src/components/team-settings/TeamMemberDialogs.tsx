@@ -11,14 +11,15 @@ import { toast } from "@comma/ui/components/toast";
 import { useState, type ReactNode } from "react";
 import { MemberAvatar } from "./MemberAvatar";
 import {
-  dollarsToCredits,
-  formatUsd,
+  creditAmountInput,
+  parseCreditAmount,
   memberName,
   memberWriteError,
   pendingSync,
   validEmail,
 } from "./teamMembers";
 import {
+  formatCredits,
   codeOf,
   roleLabel,
   type Messages,
@@ -120,7 +121,7 @@ export function TeamInviteDialog({
   const write = useWrite(m);
 
   const emailOk = validEmail(email);
-  const capCredits = cap.trim() === "" ? null : dollarsToCredits(cap);
+  const capCredits = cap.trim() === "" ? null : parseCreditAmount(cap);
   const capOk = cap.trim() === "" || capCredits !== null;
   const commaOk = !otherAccount || commaEmail.trim() === "" || validEmail(commaEmail);
   const ready = emailOk && capOk && commaOk;
@@ -217,13 +218,12 @@ export function TeamInviteDialog({
             defaultCap === null
               ? m.team_settings_invite_cap_hint_plain()
               : m.team_settings_invite_cap_hint({
-                  cap: formatUsd(locale, defaultCap),
+                  cap: formatCredits(locale, defaultCap),
                 })
           }
           className="w-full"
           inputMode="decimal"
           label={m.team_settings_invite_cap()}
-          leadingIcon={<span className="text-sm text-quaternary">$</span>}
           maxLength={16}
           onChange={(event) => setCap(event.target.value)}
           placeholder={m.team_settings_invite_cap_placeholder()}
@@ -297,11 +297,11 @@ export function TeamCapDialog({
   const usage = member.usage;
   const custom = usage?.cap_is_custom === true && usage.cap_credits !== null;
   const [amount, setAmount] = useState(
-    custom ? String((usage.cap_credits ?? 0) / 1_000_000) : ""
+    custom ? creditAmountInput(usage.cap_credits ?? 0) : ""
   );
   const [touched, setTouched] = useState(false);
   const write = useWrite(m);
-  const credits = dollarsToCredits(amount);
+  const credits = parseCreditAmount(amount);
   const target = { workspace: ctx.workspace, bftUserId: member.bft_user_id };
 
   const save = () => {
@@ -326,11 +326,11 @@ export function TeamCapDialog({
 
   const now = custom
     ? m.team_settings_cap_now_custom({
-        cap: formatUsd(locale, usage.cap_credits ?? 0),
+        cap: formatCredits(locale, usage.cap_credits ?? 0),
       })
     : defaultCap === null
       ? m.team_settings_cap_now_default_plain()
-      : m.team_settings_cap_now_default({ cap: formatUsd(locale, defaultCap) });
+      : m.team_settings_cap_now_default({ cap: formatCredits(locale, defaultCap) });
 
   return (
     <Dialog
@@ -373,7 +373,6 @@ export function TeamCapDialog({
           hint={now}
           inputMode="decimal"
           label={m.team_settings_cap_amount()}
-          leadingIcon={<span className="text-sm text-quaternary">$</span>}
           maxLength={16}
           onChange={(event) => {
             setAmount(event.target.value);

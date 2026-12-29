@@ -118,12 +118,16 @@ defmodule SalixIM.ProviderThreadTaskBinding do
   `"source_message_id"` (the same source ID the Router input would carry, so a
   redelivery is one message), `"content"`, `"metadata"`, `"user_id"`,
   `"attachments"` and `"created_at"`.
+
+  A thread of a chat that has outside members now, or whose members cannot be
+  read, no longer reaches the Task: `{:error, {:ignored, :external_chat}}`.
   """
   def append_message(provider, connect, binding, attrs) do
     group_id = binding["group_id"]
     conversation_id = binding["conversation_id"]
 
     with :ok <- require_value(str(attrs["source_message_id"]), "source_message_id"),
+         :ok <- shared_chat(connect, binding["chat_id"]),
          {:ok, conversation} <-
            Conversations.get_group_conversation_record(group_id, conversation_id),
          true <-
@@ -160,6 +164,16 @@ defmodule SalixIM.ProviderThreadTaskBinding do
              message
            ) do
       {:ok, Map.put(result, "conversation_id", conversation_id)}
+    end
+  end
+
+  defp shared_chat(connect, chat_id) do
+    case SalixIM.PrivacyCftRouter.shared_chat(connect, chat_id) do
+      {:error, reason} when reason in [:external_chat, :audience_unknown] ->
+        {:error, {:ignored, :external_chat}}
+
+      result ->
+        result
     end
   end
 

@@ -21,6 +21,9 @@ int station_send(const char *s, int len) {
     DWORD n;
     return WriteFile(control, s, len, &n, NULL) && n == (DWORD)len;
 }
+int station_ignore_sigpipe(void) {
+    return 1;
+}
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +32,10 @@ int station_send(const char *s, int len) {
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+int station_ignore_sigpipe(void) {
+    signal(SIGPIPE, SIG_IGN);
+    return 1;
+}
 int station_open(const char *name) {
     if (*name) return 0;
     for (int fd = 3; fd <= 5; fd++) {

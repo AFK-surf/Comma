@@ -1,0 +1,206 @@
+// Pure unit tests for rollback SQL classification, WAL mode stamp detection,
+// `outflow_chat_progress` column scoping, table audit membership, and
+// invalidation sub-bucket counter conservation.
+
+test "is_rollback_sql and is_rollback_to_sql match strict single statements and reject disguised SQL" {
+  let full_yes = [
+    "ROLLBACK",
+    "rollback",
+    "  Rollback  ",
+    "ROLLBACK;",
+    "ROLLBACK ; ",
+    "ROLLBACK TRANSACTION",
+    "rollback transaction;",
+    "  ROLLBACK\tTRANSACTION  ;  ",
+  ]
+  for sql in full_yes {
+    expect(is_rollback_sql(sql), "expected rollback: " + sql)
+    expect(!is_rollback_to_sql(sql), "not rollback-to: " + sql)
+  }
+
+  let to_yes = [
+    "ROLLBACK TO sp1",
+    "rollback to sp_2;",
+    "ROLLBACK TO SAVEPOINT sp3",
+    "rollback to savepoint sp_4 ;",
+    "ROLLBACK TRANSACTION TO sp5",
+    "ROLLBACK TRANSACTION TO SAVEPOINT sp6;",
+    "ROLLBACK TO SAVEPOINT savepoint",
+  ]
+  for sql in to_yes {
+    expect(is_rollback_to_sql(sql), "expected rollback-to: " + sql)
+    expect(!is_rollback_sql(sql), "not full rollback: " + sql)
+  }
+
+  let reject = [
+    "",
+    ";",
+    "ROLLBACK;;",
+    "ROLLBACK; INSERT INTO t VALUES (1)",
+    "ROLLBACK TO sp1; INSERT INTO t VALUES (1)",
+    "ROLLBACK -- comment",
+    "ROLLBACK /* comment */",
+    "ROLLBACK TO sp1 -- comment",
+    "ROLLBACK TO sp1 /* comment */",
+    "ROLLBACK TO",
+    "ROLLBACK TO SAVEPOINT",
+    "ROLLBACK TO sp1 extra",
+    "ROLLBACK TO SAVEPOINT sp1 extra",
+    "ROLLBACK TRANSACTION extra",
+    "ROLLBACK TO \"sp1\"",
+    "ROLLBACK TO 'sp1'",
+    "ROLLBACK TO main.sp1",
+    "COMMIT",
+    "BEGIN IMMEDIATE",
+  ]
+  for sql in reject {
+    expect(!is_rollback_sql(sql), "must reject full rollback: " + sql)
+    expect(!is_rollback_to_sql(sql), "must reject rollback-to: " + sql)
+  }
+
+  // `is_tx_control_sql` keeps existing behavior for `db.note_table_write("ROLLBACK", true)`.
+  expect(!is_tx_control_sql("ROLLBACK"), "is_tx_control_sql leaves ROLLBACK unchanged")
+}
+
+test "file_stamp_is_wal checks WAL mode 2 only" {
+  let mk = fn(mode : Int64) -> FileStamp {
+    FileStamp::{ w0: (mode << 32L) | 7L, w1: 0L, w2: 0L, w3: 0L }
+  }
+  expect(!file_stamp_is_wal(mk(0L)), "mode 0 is not WAL")
+  expect(!file_stamp_is_wal(mk(1L)), "mode 1 (DELETE) is not WAL")
+  expect(file_stamp_is_wal(mk(2L)), "mode 2 is WAL")
+  expect(!file_stamp_is_wal(mk(3L)), "mode 3 is not WAL")
+}
+
+test "outflow_chat_progress allows cursor-only updates and still invalidates on done or key changes" {
+  expect(
+    !outflow_chats_write_touches("outflow_chat_progress", "UPDATE outflow_chat_progress SET cursor = ?1 WHERE id = 1"),
+    "cursor-only update skips outflow invalidation",
+  )
+  expect(
+    outflow_chats_write_touches("outflow_chat_progress", "UPDATE outflow_chat_progress SET done = 1 WHERE id = 1"),
+    "done update invalidates outflow",
+  )
+  expect(
+    outflow_chats_write_touches("outflow_chat_progress", "UPDATE outflow_chat_progress SET cursor = ?1, done = 1 WHERE id = 1"),
+    "cursor+done update invalidates outflow",
+  )
+  expect(
+    outflow_chats_write_touches("outflow_chat_progress", "UPDATE outflow_chat_progress SET id = 2 WHERE id = 1"),
+    "id update invalidates outflow",
+  )
+  expect(
+    outflow_chats_write_touches("outflow_chat_progress", "INSERT INTO outflow_chat_progress(id, cursor, last, done) VALUES(1, 0, 0, 0)"),
+    "insert invalidates outflow",
+  )
+  expect(
+    outflow_chats_write_touches("outflow_chat_progress", "DELETE FROM outflow_chat_progress WHERE id = 1"),
+    "delete invalidates outflow",
+  )
+  expect(
+    outflow_chats_write_touches("outflow_chat_progress", "UPDATE outflow_chat_progress SET cursor = cursor IS DISTINCT FROM 0, done = 0 WHERE id = 1"),
+    "IS DISTINCT FROM fails closed and invalidates outflow",
+  )
+  expect(
+    outflow_chats_write_touches("outflow_chat_progress", "UPDATE outflow_chat_progress SET cursor = #where, done = 0 WHERE id = 1"),
+    "#where fails closed and invalidates outflow",
+  )
+  expect(
+    outflow_chats_write_touches("outflow_chat_progress", "UPDATE outflow_chat_progress SET cursor = :éwhere, done = 0 WHERE id = 1"),
+    "non-ASCII param fails closed and invalidates outflow",
+  )
+  expect(
+    !outflow_chats_write_touches("outflow_chat_progress", "UPDATE outflow_chat_progress SET cursor = (SELECT COUNT(DISTINCT x) FROM t) WHERE id = 1"),
+    "parenthesized DISTINCT subquery keeps cursor-only update scoped",
+  )
+}
+
+test "sql_has_internal_semicolon is conservatively lexical-free" {
+  expect(!sql_has_internal_semicolon("BEGIN"), "bare BEGIN")
+  expect(!sql_has_internal_semicolon("BEGIN;"), "trailing semicolon")
+  expect(!sql_has_internal_semicolon("  BEGIN ; ; "), "spaced trailing semicolons")
+  expect(sql_has_internal_semicolon("SELECT $v(--); COMMIT; BEGIN"), "comment-like param prefix")
+  expect(sql_has_internal_semicolon("SELECT $v('); COMMIT; BEGIN"), "quote-like param prefix")
+  expect(sql_has_internal_semicolon("ROLLBACK; SELECT 1"), "rollback batch")
+  expect(sql_has_internal_semicolon("BEGIN; UPDATE t SET a=1; COMMIT; BEGIN"), "multi-stmt batch")
+}
+
+test "non-outflow table list includes audited tables and keeps legacy edit lookup tables tracked" {
+  for tbl in [
+    "written_ids",
+    "crash_waits",
+    "plugin_chats",
+    "replica_restore_files",
+    "replica_restore_meta",
+    "replica_restore_thumbs",
+    "replica_restore_transcripts",
+    "replica_restored",
+  ] {
+    expect(outflow_chats_excludes(tbl), "excluded: " + tbl)
+  }
+  for tbl in [
+    "legacy_edit_meta",
+    "legacy_edit_dirty",
+    "legacy_edit_build",
+    "legacy_edit_targets",
+  ] {
+    expect(!outflow_chats_excludes(tbl), "must remain tracked: " + tbl)
+  }
+}
+
+test "clear_pending_shared_writes discards queued shared invalidations" {
+  let db = Db::mock_for_test(91L)
+  db.note_all_shared_writes(src=OUTFLOW_SHARED_EXEC)
+  db.pending_outflow_threads.push(7L)
+  db.pending_outflow_sessions.push("s1")
+  db.pending_usage_15m_sessions.push("s1")
+  db.pending_usage_sessions.push("s1")
+  db.pending_usage_range = 1
+  db.pending_usage_lo = 10L
+  db.pending_usage_hi = 20L
+  db.clear_pending_shared_writes()
+  expect(!db.pending_outflow_chats_write && !db.pending_outflow_all, "outflow cleared")
+  expect(db.pending_outflow_all_reason == OUTFLOW_ALL_REASON_NONE, "outflow reason cleared")
+  expect(db.pending_outflow_all_shared_src == OUTFLOW_SHARED_NONE, "outflow shared src cleared")
+  expect(db.pending_outflow_threads.length() == 0 && db.pending_outflow_sessions.length() == 0, "outflow targets cleared")
+  expect(!db.pending_mesh_announcements_write && !db.pending_thread_ws_write && !db.pending_job_ws_write, "ws flags cleared")
+  expect(!db.pending_jobs_schedule_write && !db.pending_projects_live_write && !db.pending_opened_view_write, "project/view flags cleared")
+  expect(!db.pending_answers_all && db.pending_answers_threads.length() == 0, "answers cleared")
+  expect(!db.pending_thread_project_write && !db.pending_thread_project_all && db.pending_thread_project_threads.length() == 0, "thread_project cleared")
+  expect(!db.pending_rig_adds_write && !db.pending_identities_write && !db.pending_account_emails_write && !db.pending_chat_shares_write, "misc flags cleared")
+  expect(!db.pending_session_paths_write && !db.pending_sessions_conv_write && !db.pending_profile_status_write && !db.pending_pending_cards_write, "session flags cleared")
+  expect(!db.pending_search_threads_write && !db.pending_search_jobs_write && !db.pending_search_entries_write, "search flags cleared")
+  expect(!db.pending_jobs_added_write && !db.pending_jobs_added_all && db.pending_jobs_added_ids.length() == 0, "jobs_added cleared")
+  expect(!db.pending_usage_15m_hist_write && db.pending_usage_15m_sessions.length() == 0, "usage_15m cleared")
+  expect(db.pending_usage_range == 0 && db.pending_usage_lo == 0L && db.pending_usage_hi == 0L && db.pending_usage_sessions.length() == 0, "usage range cleared")
+}
+
+test "outflowAll shared and extGen mismatch sub-buckets conserve totals" {
+  let o0 = outflow_all_counts()
+  record_outflow_all_reason(OUTFLOW_ALL_REASON_SHARED, shared_src=OUTFLOW_SHARED_CREATE)
+  record_outflow_all_reason(OUTFLOW_ALL_REASON_SHARED, shared_src=OUTFLOW_SHARED_EXEC)
+  record_outflow_all_reason(OUTFLOW_ALL_REASON_SHARED, shared_src=OUTFLOW_SHARED_STMT)
+  record_outflow_all_reason(OUTFLOW_ALL_REASON_SHARED, shared_src=OUTFLOW_SHARED_OTHER)
+  let o1 = outflow_all_counts()
+  let dc = o1.shared_create - o0.shared_create
+  let de = o1.shared_exec - o0.shared_exec
+  let ds = o1.shared_stmt - o0.shared_stmt
+  let d_other = o1.shared_other - o0.shared_other
+  expect(dc == 1 && de == 1 && ds == 1 && d_other == 1, "each shared bucket incremented once")
+  expect(o1.shared - o0.shared == dc + de + ds + d_other, "shared sum conserved")
+
+  let e0 = ext_gen_bump_counts()
+  record_ext_gen_mismatch(EXT_MISMATCH_TOKEN)
+  record_ext_gen_mismatch(EXT_MISMATCH_CHECK)
+  record_ext_gen_bump(EXT_REASON_NONE, mismatch_src=EXT_MISMATCH_WAVE)
+  record_ext_gen_bump(EXT_REASON_NONE, mismatch_src=EXT_MISMATCH_TRUNC)
+  record_ext_gen_mismatch(EXT_MISMATCH_VERIFY)
+  let e1 = ext_gen_bump_counts()
+  let mt = e1.mismatch_token - e0.mismatch_token
+  let mc = e1.mismatch_check - e0.mismatch_check
+  let mw = e1.mismatch_wave - e0.mismatch_wave
+  let mr = e1.mismatch_trunc - e0.mismatch_trunc
+  let mv = e1.mismatch_verify - e0.mismatch_verify
+  expect(mt == 1 && mc == 1 && mw == 1 && mr == 1 && mv == 1, "each mismatch bucket incremented once")
+  expect(e1.mismatch - e0.mismatch == mt + mc + mw + mr + mv, "mismatch sum conserved")
+}

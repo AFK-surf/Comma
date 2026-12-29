@@ -14,6 +14,8 @@ struct GateState {
   mut answers : Array[Said]
   mut woken : Bool
   mut open : Bool
+  mut stats_watch : Bool
+  mut stats_dirty : Bool
 }
 
 struct Gate {
@@ -22,7 +24,7 @@ struct Gate {
 }
 
 fn Gate::new() -> Gate {
-  Gate::{ state: Mutex::new(GateState::{ answers: [], woken: false, open: false }), bell: Channel::new(1) }
+  Gate::{ state: Mutex::new(GateState::{ answers: [], woken: false, open: false, stats_watch: false, stats_dirty: false }), bell: Channel::new(1) }
 }
 
 /// Opens it for a mesh that starts, or shuts it: a wait ends, and what was not taken goes.
@@ -30,8 +32,49 @@ fn Gate::set_open(self : Gate, open : Bool) -> Unit {
   self.state.with_lock(fn(s : GateState) -> Unit {
     s.open = open
     s.answers = []
+    if !open {
+      s.stats_watch = false
+      s.stats_dirty = false
+    }
   })
   let _ = self.bell.try_send(true)
+}
+
+/// Enables or disables driver-side dirty notifications (enabled only while analytics consent is on).
+fn Gate::set_stats_watch(self : Gate, on : Bool) -> Unit {
+  self.state.with_lock(fn(s : GateState) -> Unit {
+    s.stats_watch = on
+    if !on {
+      s.stats_dirty = false
+    }
+  })
+}
+
+/// Marks driver-side event counters dirty; wakes the mesh thread once on the false -> true edge when watched.
+fn Gate::mark_stats_dirty(self : Gate) -> Unit {
+  let mut should_wake = false
+  self.state.with_lock(fn(s : GateState) -> Unit {
+    if !s.stats_dirty {
+      s.stats_dirty = true
+      if s.open && s.stats_watch {
+        s.woken = true
+        should_wake = true
+      }
+    }
+  })
+  if should_wake {
+    let _ = self.bell.try_send(true)
+  }
+}
+
+fn Gate::clear_stats_dirty(self : Gate) -> Unit {
+  self.state.with_lock(fn(s : GateState) -> Unit { s.stats_dirty = false })
+}
+
+fn Gate::is_stats_dirty(self : Gate) -> Bool {
+  let mut dirty = false
+  self.state.with_lock(fn(s : GateState) -> Unit { dirty = s.stats_dirty })
+  dirty
 }
 
 /// Leaves an answer: dropped once the mesh is closed.

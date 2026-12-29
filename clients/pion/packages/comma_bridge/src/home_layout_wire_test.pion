@@ -1,0 +1,517 @@
+// Home's Spaces and widgets across the wire: what the model shows after an edit is what the server has once its writes
+// are in, and what comes from the server reaches the model.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+let hlw_layout : String = "{\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"sort_order\":0,\"revision\":1},{\"id\":\"b\",\"name\":\"Launch\",\"icon\":\"globe\",\"sort_order\":1,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"size\":\"large\",\"sort_order\":0,\"title\":\"Prices\",\"phase\":\"pinned\",\"ui_ref\":\"ui_1\",\"ui_payload\":{\"version\":1},\"source_message_id\":\"m_1\",\"state_json\":{\"budget\":3},\"revision\":1,\"updated_at\":5},{\"id\":\"w2\",\"space_id\":\"b\",\"kind\":\"builtin\",\"builtin_type\":\"from_later\",\"size\":\"large\",\"sort_order\":1,\"revision\":1}],\"dismissed_builtin_types\":[\"collabs\"]}"
+
+fn hlw_rows() -> comma_protocol::HomeLayoutRows {
+  match comma_protocol::decode_home_layout(comma_protocol::kept_json(hlw_layout)) { Some(r) => r; None => abort("rows") }
+}
+
+fn hlw_object(fields : Array[(String, json::Json)], over : json::Json) -> json::Json {
+  let out : Array[(String, json::Json)] = []
+  for f in fields {
+    match over.get(f.0) {
+      Some(v) => out.push((f.0, v))
+      None => out.push(f)
+    }
+  }
+  match over {
+    json::Json::Object(o) => {
+      for key in o.keys() {
+        let mut known = false
+        for f in fields {
+          known = known || f.0 == key
+        }
+        if !known {
+          out.push((key, o.get(key).unwrap_or(json::Json::Null)))
+        }
+      }
+    }
+    _ => ()
+  }
+  comma_protocol::jobj(out)
+}
+
+fn hlw_fields(v : json::Json) -> Array[(String, json::Json)] {
+  let out : Array[(String, json::Json)] = []
+  match v {
+    json::Json::Object(o) => {
+      for key in o.keys() {
+        out.push((key, o.get(key).unwrap_or(json::Json::Null)))
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+// (the server's answer to one write: the row changed, its revision one more)
+fn hlw_write(rows : comma_protocol::HomeLayoutRows, r : comma_protocol::HomeRequest) -> comma_protocol::HomeLayoutRows {
+  let body = comma_protocol::kept_json(r.body)
+  let held = comma_protocol::encode_home_layout(rows)
+  let of = fn(list : String, id : String) -> json::Json {
+    match held.get(list) {
+      Some(json::Json::Array(xs)) => {
+        for x in xs {
+          if x.get("id") is Some(json::Json::Str(s)) && s == id {
+            return x
+          }
+        }
+        json::Json::Null
+      }
+      _ => json::Json::Null
+    }
+  }
+  let next = fn(was : json::Json, over : json::Json) -> json::Json {
+    let rev = match was.get("revision") { Some(json::Json::Int(i)) => i + 1L; _ => 1L }
+    hlw_object(hlw_fields(hlw_object(hlw_fields(was), over)), comma_protocol::jobj([("revision", json::Json::Int(rev)), ("updated_at", json::Json::Int(999L))]))
+  }
+  let parts = r.tail.split("/")
+  let (list, one) = if parts[0].to_string() == "spaces" { ("spaces", "space") } else { ("widgets", "widget") }
+  let id = if parts.length() > 1 { parts[1].to_string() } else { "" }
+  if id == "reorder" {
+    let items : Array[json::Json] = []
+    match (body.get("items"), body.get("space_ids")) {
+      (Some(json::Json::Array(xs)), _) => {
+        for x in xs {
+          let wid = match x.get("id") { Some(json::Json::Str(s)) => s; _ => "" }
+          items.push(next(of(list, wid), x))
+        }
+      }
+      (_, Some(json::Json::Array(ids))) => {
+        for i, x in ids {
+          let sid = match x { json::Json::Str(s) => s; _ => "" }
+          items.push(next(of(list, sid), comma_protocol::jobj([("sort_order", json::Json::Int(i.to_int64()))])))
+        }
+      }
+      _ => ()
+    }
+    return rows.after(comma_protocol::jobj([(list, json::Json::Array(items))]))
+  }
+  match r.verb {
+    "POST" => rows.after(comma_protocol::jobj([(one, next(json::Json::Null, body))]))
+    "PATCH" => rows.after(comma_protocol::jobj([(one, next(of(list, id), body))]))
+    _ => if list == "widgets" { rows.after(comma_protocol::jobj([("deleted", json::Json::Bool(true)), ("widget_id", json::Json::Str(id))])) } else { rows.after(comma_protocol::jobj([("space_id", json::Json::Str(id)), ("moved_to_space_id", json::Json::Str("a")), ("moved_widget_ids", json::Json::Array([]))])) }
+  }
+}
+
+fn hlw_kept(rows : comma_protocol::HomeLayoutRows, now : comma_app_state::HomeLayout) -> comma_protocol::HomeLayoutRows {
+  let mut out = rows
+  let states : Map[String, String] = Map::new()
+  for r in rows.widgets {
+    states.set(r.id, r.state)
+  }
+  for w in comma_app_state::home_writes(rows_layout("ws", rows), now) {
+    out = hlw_write(out, home_request(w, fn(id : String) { states.get(id).unwrap_or("") }))
+  }
+  out
+}
+
+test "home layout: after each edit, the server's rows read back as the layout shown" {
+  let mut rows = hlw_rows()
+  let first = rows_layout("ws", rows)
+  debug_assert(first.spaces[0].name == "" && first.widgets.length() == 1 && first.dismissed == ["collabs"], "read")
+  // (as it is kept: its colours' places rounded)
+  let theme = comma_app_state::decode_space_theme(comma_app_state::encode_space_theme(comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), points: comma_app_state::space_theme_presets[5].points, grain: 0.25 }))
+  let page = comma_app_state::UiWidget::{ id: "ui:w3", message_id: "m_9", thread: "home", title: "Tokyo", summary: "", content_id: "ui_9", state_key: "w3", payload_json: "{\"version\":1}", origin_task_id: "" }
+  let made = comma_app_state::HomeWidget::{ ..comma_app_state::HomeWidget::new("w3", "b", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Tokyo"), page: Some(page), source: "m_9" }
+  let place = fn(id : String, size : comma_app_state::WidgetSize, beside : Bool) { comma_app_state::WidgetPlace::{ id, size, beside } }
+  let (small, large) = (comma_app_state::WidgetSize::Regular, comma_app_state::WidgetSize::Large)
+    let collabs_id = comma_app_state::home_builtin_widget("ws", "collabs", "a").id
+    let steps : Array[(String, comma_app_state::HomeEdit)] = [
+    ("a Space made", comma_app_state::HomeEdit::SpaceCreate(comma_app_state::HomeSpace::{ id: "c", name: "Trip", icon: "airplane", theme, is_default: false })),
+    ("Spaces in a new order", comma_app_state::HomeEdit::SpaceMove("c", 0)),
+    ("the first Space named", comma_app_state::HomeEdit::SpaceUpdate(comma_app_state::HomeSpace::{ id: "a", name: "Today", icon: "sun", theme, is_default: true })),
+    ("a widget made", comma_app_state::HomeEdit::WidgetAdd(made, [], false)),
+    ("two side by side", comma_app_state::HomeEdit::WidgetsArrange("b", [place("w1", small, false), place("w3", small, true)], [])),
+    ("one elsewhere", comma_app_state::HomeEdit::WidgetsArrange("c", [place("w3", large, false)], [])),
+    ("one of Home's own back", comma_app_state::HomeEdit::WidgetsArrange("a", [place(collabs_id, small, false)], [comma_app_state::home_builtin_widget("ws", "collabs", "a")])),
+    ("one of Home's own off", comma_app_state::HomeEdit::WidgetRemove(collabs_id, 40L, [])),
+    ("a page to another Space", comma_app_state::HomeEdit::WidgetsArrange("a", [place("w1", large, false)], [])),
+    ("a page off Home", comma_app_state::HomeEdit::WidgetRemove("w3", 60L, [])),
+    ("a Space deleted", comma_app_state::HomeEdit::SpaceDelete("c")),
+  ]
+  for step in steps {
+    let now = rows_layout("ws", rows).after(step.1)
+    debug_assert(now != rows_layout("ws", rows), step.0 + ": changes nothing")
+    rows = hlw_kept(rows, now)
+    let back = rows_layout("ws", rows)
+    debug_assert(back.spaces == now.spaces, step.0 + ": Spaces")
+    debug_assert(back.dismissed == now.dismissed, step.0 + ": taken off")
+    for s in now.spaces {
+      let (x, y) = (hlw_of(back, s.id), hlw_of(now, s.id))
+      debug_assert(x == y, step.0 + ": widgets of " + s.id)
+    }
+  }
+  // (what others keep with a widget is still there)
+  debug_assert(rows.widgets[0].id != "w1" || comma_protocol::kept_json(rows.widgets[0].state).get("budget") is Some(json::Json::Int(3L)), "its state")
+}
+
+fn hlw_of(l : comma_app_state::HomeLayout, space : String) -> Array[comma_app_state::HomeWidget] {
+  let out : Array[comma_app_state::HomeWidget] = []
+  for w in l.widgets {
+    if w.space == space && w.removed_ms == 0L {
+      out.push(w)
+    }
+  }
+  out
+}
+
+test "home layout: signed in, the server's layout is the model's; an edit is written; signed out, nothing is left" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = ntd_rig(sent)
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"name\":\"Lin\",\"group_id\":\"g_1\",\"kind\":\"personal\"}],\"home_spaces_enabled\":true}"), "workspaces")
+  ntd_sync(h, sigs, b)
+  let events = "/v1/comma/workspaces/ws_1/home/events"
+  debug_assert(h.stream_accept(events, 200, ""), "followed")
+  let _ = h.stream_push(events, "event: snapshot\ndata: " + hlw_layout + "\n\n")
+  ntd_sync(h, sigs, b)
+  let m = b.model
+  debug_assert(m.spaces_home.ready.get() && m.spaces_home.layout.get().spaces.length() == 2, "shown")
+  // (the chat's card and Home's keep one state)
+  debug_assert(b.ui_state_key("ui_1") == "w1" && b.ui_keys.contains("w1"), "one page")
+  b.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesResize("w1", comma_app_state::WidgetSize::Regular)))
+  debug_assert(m.home_widgets("b")[0].size == comma_app_state::WidgetSize::Regular, "at once")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/reorder", 422, "{\"error\":\"widget_limit_reached\"}"), "written")
+  debug_assert(h.stream_open(events), "SSE stays open on 4xx")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, hlw_layout), "reconcile snapshot")
+  ntd_sync(h, sigs, b)
+  debug_assert(m.home_widgets("b")[0].size == comma_app_state::WidgetSize::Large && m.ui.notice.get() is Some(_), "refused: as it was, and said")
+  b.act(comma_app_state::AppAction::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/sign-out", 200, "{}")
+  ntd_sync(h, sigs, b)
+  debug_assert(!m.spaces_home.ready.get() && m.home_widgets("b").length() == 0, "nothing left")
+}
+
+test "home layout: a theme the store gave a Space by itself is none its reader chose; Plain they chose is" {
+  let of = fn(theme : String) -> comma_app_state::SpaceTheme {
+    let rows = comma_protocol::HomeLayoutRows::{ ..hlw_rows() }
+    rows_layout("ws", comma_protocol::HomeLayoutRows::{ ..rows, spaces: [comma_protocol::HomeSpaceRow::{ ..rows.spaces[0], theme }] }).spaces[0].theme
+  }
+  let unset = comma_app_state::SpaceTheme::unset()
+  debug_assert(of("") == unset && of("{\"mode\":\"auto\",\"points\":[],\"intensity\":0,\"grain\":0}") == unset, "none")
+  let plain = comma_app_state::SpaceTheme::plain()
+  debug_assert(plain != unset && of(comma_protocol::encode(comma_app_state::encode_space_theme(plain))) == plain, "Plain")
+}
+
+test "home layout: a Space with no icon is written without one, which the store refuses empty" {
+  let icon = fn(name : String) -> Option[String] {
+    let s = comma_app_state::HomeSpace::new("b", "Launch", icon=name)
+    match comma_protocol::kept_json(home_request(comma_app_state::HomeWrite::PutSpace(s, 1, false), fn(_id : String) { "" }).body).get("icon") {
+      Some(json::Json::Str(x)) => Some(x)
+      _ => None
+    }
+  }
+  debug_assert(icon("") is None && icon("globe") == Some("globe"), "only one there is")
+}
+
+test "home layout: working placeholder row survives wire decode and encodes phase=working" {
+  let working_json = "{\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"sort_order\":0,\"revision\":1}],\"widgets\":[{\"id\":\"hwg_00000000-0000-4000-8000-000000000001\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"size\":\"large\",\"sort_order\":0,\"title\":\"Weather\",\"phase\":\"working\",\"placement_owner\":\"user\",\"revision\":1}]}"
+  let rows = match comma_protocol::decode_home_layout(comma_protocol::kept_json(working_json)) { Some(r) => r; None => abort("rows") }
+  let layout = rows_layout("ws", rows)
+  debug_assert(layout.widgets.length() == 1 && layout.widgets[0].phase == "working" && layout.widgets[0].placement_owner == "user" && layout.widgets[0].making(), "working row kept")
+  let req = home_request(comma_app_state::HomeWrite::PutWidget(layout.widgets[0], 0, true), fn(_id : String) { "" })
+  let body = comma_protocol::kept_json(req.body)
+  debug_assert(body.get_str("phase") == Some("working") && body.get_str("id") == Some("hwg_00000000-0000-4000-8000-000000000001"), "encodes phase=working: " + req.body)
+}
+
+test "home layout: SpacesAdd serializes POST /home/widgets matching backend PR 1 whitelist" {
+  let rows = hlw_rows()
+  let layout = rows_layout("ws", rows)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[])
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "dev")))
+  let page = comma_app_state::UiWidget::{
+    id: "ui:m_42:0",
+    message_id: "m_42",
+    thread: "home",
+    title: "Weather",
+    summary: "Sunny",
+    content_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    state_key: "k",
+    payload_json: "{\"version\":5,\"view\":{\"type\":\"surface\",\"title\":\"Weather\"}}",
+    origin_task_id: "",
+  }
+  let fx = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesAdd(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("", "b", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title="Weather"),
+    page: Some(page),
+    source: "m_42",
+  }, "Launch")))
+  let mut post_body = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Spaces(comma_app_state::SpacesFx::SpacesWrite(ws)) => {
+        for w in ws {
+          let req = home_request(w, fn(_id : String) { "" })
+          if req.verb == "POST" && req.tail == "widgets" {
+            post_body = req.body
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(post_body != "", "emits POST widgets")
+  let j = comma_protocol::kept_json(post_body)
+  debug_assert(j.get_str("id").unwrap_or("").starts_with("hwg_"), "deterministic hwg_<uuid>: " + post_body)
+  debug_assert(j.get_str("space_id") == Some("b"), "real space_id: " + post_body)
+  debug_assert(j.get_str("kind") == Some("custom_ui") && j.get_str("phase") == Some("pinned"), "kind and phase: " + post_body)
+  debug_assert(j.get_str("ui_ref") == Some("a1b2c3d4e5f60718293a4b5c6d7e8f90"), "ui_ref is content_id: " + post_body)
+  let payload_has_view = match j.get("ui_payload") {
+    Some(json::Json::Object(o)) => o.get("view") is Some(json::Json::Object(_))
+    _ => false
+  }
+  debug_assert(payload_has_view, "ui_payload is parsed JSON object with view: " + post_body)
+}
+
+let hlw_page : String = "{\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"sort_order\":0,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"size\":\"large\",\"sort_order\":0,\"title\":\"Water\",\"phase\":\"pinned\",\"ui_ref\":\"ui_1\",\"ui_payload\":{\"version\":1,\"state\":{\"cups\":0,\"goal\":8}},\"revision\":1}]}"
+
+test "home layout: what is done in a widget's page shows at once, goes to the server a moment later, and another device's comes back" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = ntd_rig(sent)
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"name\":\"Lin\",\"group_id\":\"g_1\",\"kind\":\"personal\"}],\"home_spaces_enabled\":true}"), "workspaces")
+  ntd_sync(h, sigs, b)
+  let events = "/v1/comma/workspaces/ws_1/home/events"
+  debug_assert(h.stream_accept(events, 200, ""), "followed")
+  let _ = h.stream_push(events, "event: snapshot\ndata: " + hlw_page + "\n\n")
+  ntd_sync(h, sigs, b)
+  let m = b.model
+  b.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSave("w1", "state", "{\"cups\":1,\"goal\":8}")))
+  ntd_sync(h, sigs, b)
+  debug_assert(m.ui_saved_for("w1").0 == "{\"cups\":1,\"goal\":8}", "at once")
+  let records = "/v1/comma/workspaces/ws_1/home/widgets/w1/records"
+  debug_assert(!h.respond("PUT", records, 200, "{}"), "not yet sent")
+  h.advance(300L)
+  debug_assert(h.respond("PUT", records, 200, "{\"widget\":{\"id\":\"w1\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"ui_ref\":\"ui_1\",\"ui_payload\":{\"version\":1},\"revision\":2,\"records\":[{\"key\":\"cups\",\"value\":1,\"updated_at\":10}]}}"), "sent")
+  let _ = h.stream_push(events, "event: layout_changed\ndata: {\"type\":\"widget.updated\",\"widget\":{\"id\":\"w1\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"ui_ref\":\"ui_1\",\"ui_payload\":{\"version\":1},\"revision\":3,\"records\":[{\"key\":\"cups\",\"value\":4,\"updated_at\":20}]}}\n\n")
+  ntd_sync(h, sigs, b)
+  let now = comma_protocol::kept_json(m.ui_saved_for("w1").0)
+  debug_assert(now.get("cups") is Some(json::Json::Int(4L)) && now.get("goal") is Some(json::Json::Int(8L)), "another device's: " + m.ui_saved_for("w1").0)
+}
+
+test "home layout: what the server keeps with a widget is held while it is there, and for the last taken off alone" {
+  let link = HomeLink::new()
+  let rows = hlw_rows()
+  let with = fn(ids : Array[String]) -> comma_protocol::HomeLayoutRows {
+    let widgets : Array[comma_protocol::HomeWidgetRow] = []
+    for id in ids {
+      widgets.push(comma_protocol::HomeWidgetRow::{ ..rows.widgets[0], id, state: "{\"of\":\"\{id}\"}" })
+    }
+    comma_protocol::HomeLayoutRows::{ ..rows, widgets }
+  }
+  for i in 0..<40 {
+    link.take_states(with(["stays", "w\{i}"]))
+  }
+  link.take_states(with(["stays"]))
+  debug_assert(link.states.length() == 1 && link.gone.length() == comma_app_state::undo_kept, "\{link.states.length()} and \{link.gone.length()}")
+  debug_assert(link.state_of("w39") == "{\"of\":\"w39\"}" && link.state_of("stays") == "{\"of\":\"stays\"}" && link.state_of("w3") == "", "the last can be put back whole")
+  link.take_states(with(["stays", "w39"]))
+  debug_assert(link.gone.length() == comma_app_state::undo_kept - 1 && link.state_of("w39") == "{\"of\":\"w39\"}", "back among those there")
+}
+
+test "home layout: a page is as new as its version, not as the last time its widget was moved" {
+  let link = HomeLink::new()
+  let at = fn(created : Int64, updated : Int64, rev : Int64) -> Int64 {
+    let rows = hlw_rows()
+    let page = comma_protocol::HomeWidgetRow::{ ..rows.widgets[0], created_at: created, updated_at: updated, view_rev: rev }
+    let now = comma_protocol::HomeLayoutRows::{ ..rows, widgets: [page] }
+    link.take_dates(now)
+    rows_layout("ws", now, dated=link.dated).widgets[0].page_ms
+  }
+  debug_assert(at(5L, 5L, 1L) == 5L, "as it was made")
+  debug_assert(at(5L, 9L, 1L) == 5L, "moved: no newer")
+  debug_assert(at(5L, 20L, 2L) == 20L, "a new version")
+  debug_assert(at(5L, 30L, 2L) == 20L, "moved again")
+  link.forget()
+  debug_assert(at(5L, 30L, 2L) == 0L, "opened anew: nobody can say when that version came")
+}
+
+test "home layout: a page the store has no other name for goes by its widget's, so the same page is found again" {
+  let rows = hlw_rows()
+  let of = fn(ui_ref : String) -> String {
+    let now = comma_protocol::HomeLayoutRows::{ ..rows, widgets: [comma_protocol::HomeWidgetRow::{ ..rows.widgets[0], ui_ref }] }
+    match rows_layout("ws", now).widgets[0].page { Some(p) => p.content_id; None => "no page" }
+  }
+  debug_assert(of("") == "w1" && of("ui_1") == "ui_1", of("") + " and " + of("ui_1"))
+}
+
+test "home layout: custom_ui row with empty ui_payload falls back to state.part without dropping card" {
+  let rows = hlw_rows()
+  let row = comma_protocol::HomeWidgetRow::{
+    ..rows.widgets[0],
+    ui: "",
+    ui_ref: "",
+    message_id: "",
+    phase: "pinned",
+    title: "Weather",
+    state: "{\"kept\":true,\"part\":{\"kind\":\"dynamic-ui\",\"uiRef\":\"ui_part_1\",\"contentId\":\"c_1\",\"title\":\"Weather\",\"summary\":\"22C Sunny\",\"messageId\":\"m_42\",\"conversationId\":\"cnv_9\"}}",
+  }
+  let layout = rows_layout("ws", comma_protocol::HomeLayoutRows::{ ..rows, widgets: [row] })
+  debug_assert(layout.widgets.length() == 1, "card preserved via state.part fallback")
+  match layout.widgets[0].page {
+    Some(p) => debug_assert(p.content_id == "ui_part_1" && p.summary == "22C Sunny" && p.message_id == "m_42", "fallback page fields decoded")
+    None => abort("expected fallback page")
+  }
+}
+
+test "home layout: P0-3/P0-4/P0-5 loop_task, loop_id, schedule_id, dismissed_loop_conversation_ids round-trip across wire and P0-2 strips home_widget attached text" {
+  let lp = comma_app_state::HomeWidget::{ ..comma_app_state::home_loop_widget(comma_app_state::HomeLoopSource::{ id: "cnv_9", title: "Daily news", scheduled: true }, "a", workspace_id="ws_123"), loop_id: "loop_abc" }
+  debug_assert(lp.id.starts_with("hwg_") && lp.id.length() == 40, "loop widget uses hwg_<uuid>: " + lp.id)
+  let req = home_request(comma_app_state::HomeWrite::PutWidget(lp, 0, true), fn(_id : String) { "" })
+  let body = comma_protocol::kept_json(req.body)
+  debug_assert(body.get_str("loop_id") == Some("loop_abc") && body.get_str("source_conversation_id") == Some("cnv_9"), "encodes loop_id & source_conversation_id: " + req.body)
+  // P2-4: HomePage with empty loop_task falls back to page.origin_task_id unless it is "home".
+  let base_page_widget = rows_layout("ws", hlw_rows()).widgets[0]
+  let base_ui = match base_page_widget.page { Some(p) => p; None => abort("base page") }
+  let page_from_task = comma_app_state::HomeWidget::{
+    ..base_page_widget,
+    loop_task: "",
+    page: Some(comma_app_state::UiWidget::{ ..base_ui, origin_task_id: "cnv_task_7" }),
+  }
+  let page_req = home_request(comma_app_state::HomeWrite::PutWidget(page_from_task, 0, true), fn(_id : String) { "" })
+  debug_assert(comma_protocol::kept_json(page_req.body).get_str("source_conversation_id") == Some("cnv_task_7"), "HomePage falls back to origin_task_id: " + page_req.body)
+  let page_from_home = comma_app_state::HomeWidget::{
+    ..page_from_task,
+    page: Some(comma_app_state::UiWidget::{ ..base_ui, origin_task_id: "home" }),
+  }
+  let home_req = home_request(comma_app_state::HomeWrite::PutWidget(page_from_home, 0, true), fn(_id : String) { "" })
+  debug_assert(comma_protocol::kept_json(home_req.body).get_str("source_conversation_id") == None, "HomePage omits home origin_task_id: " + home_req.body)
+  let loop_json = "{\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"sort_order\":0,\"revision\":1}],\"widgets\":[{\"id\":\"hwg_00000000-0000-4000-8000-000000000002\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"size\":\"large\",\"sort_order\":0,\"title\":\"Daily news\",\"loop_id\":\"loop_abc\",\"schedule_id\":\"sch_1\",\"source_conversation_id\":\"cnv_9\",\"ui_payload\":{\"type\":\"card\"},\"revision\":1}],\"dismissed_loop_conversation_ids\":[\"cnv_gone\"]}"
+  let rows = match comma_protocol::decode_home_layout(comma_protocol::kept_json(loop_json)) { Some(r) => r; None => abort("loop rows") }
+  let layout = rows_layout("ws", rows)
+  debug_assert(layout.dismissed_loops == ["cnv_gone"], "decodes dismissed_loop_conversation_ids")
+  debug_assert(layout.widgets.length() == 1 && layout.widgets[0].kind == comma_app_state::HomeWidgetKind::HomePage && layout.widgets[0].loop_task == "cnv_9" && layout.widgets[0].loop_id == "loop_abc" && layout.widgets[0].scheduled, "decodes orthogonal loop_task/loop_id/scheduled on custom_ui")
+  // P0-2: user_parts_of_decoded strips non-reply source == "home_widget" so target_widget_id never appears in visible bubbles.
+  let raw = comma_app_state::ask_sent_with_target("Refresh Prices", "hwg_123")
+  let parts = user_parts_of_decoded(comma_protocol::decode_user_message(raw))
+  debug_assert(parts.length() == 1, "only clean body part kept: \{parts.length()}")
+  match parts[0] {
+    comma_app_state::Part::Said(s) => debug_assert(s == "Refresh Prices" && !s.contains("target_widget_id"), "clean bubble text: " + s)
+    _ => abort("expected Said part")
+  }
+  // Widget reply emits Part::WidgetReply for thumbnail preview while keeping bubble text clean.
+  let reply_raw = comma_app_state::ask_sent_with_widget_reply("Add humidity", "hwg_123", "Prices", "custom_ui", "Home")
+  let reply_parts = user_parts_of_decoded(comma_protocol::decode_user_message(reply_raw))
+  debug_assert(reply_parts.length() == 2, "widget reply + body: \{reply_parts.length()}")
+  debug_assert(reply_parts[0] == comma_app_state::Part::WidgetReply("hwg_123", "Prices", "custom_ui", "Home", comma_app_state::WidgetSize::Regular), "widget reply part decoded")
+  let large_raw = comma_app_state::ask_sent_with_widget_reply("Move earlier", "home-meet", "Meetings", "meetings", "Home", size=comma_app_state::WidgetSize::Large)
+  let large_parts = user_parts_of_decoded(comma_protocol::decode_user_message(large_raw))
+  debug_assert(large_parts.length() == 2, "large widget reply + body: \{large_parts.length()}")
+  debug_assert(large_parts[0] == comma_app_state::Part::WidgetReply("home-meet", "Meetings", "meetings", "Home", comma_app_state::WidgetSize::Large), "large widget reply size decoded")
+  match reply_parts[1] {
+    comma_app_state::Part::Said(s) => debug_assert(s == "Add humidity" && !s.contains("target_widget_id"), "clean reply bubble text: " + s)
+    _ => abort("expected Said part for widget reply")
+  }
+  // Legacy widget target without widget_action stays hidden (no fragile body-prefix regex).
+  let legacy_raw = comma_app_state::ask_sent_with_target("About the widget “Prices” in Home: Add humidity", "hwg_123")
+  let legacy_parts = user_parts_of_decoded(comma_protocol::decode_user_message(legacy_raw))
+  debug_assert(legacy_parts.length() == 1, "legacy target_widget_id without widget_action stays hidden")
+}
+
+test "home layout: P2-9 same-revision snapshot missing a dismissed builtin does not resurrect it" {
+  let sent : Array[comma_core::CoreCmd] = []
+  let (h, sigs, b) = ntd_rig(sent)
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"name\":\"Lin\",\"group_id\":\"g_1\",\"kind\":\"personal\"}],\"home_spaces_enabled\":true}"), "workspaces")
+  ntd_sync(h, sigs, b)
+  let events = "/v1/comma/workspaces/ws_1/home/events"
+  debug_assert(h.stream_accept(events, 200, ""), "followed")
+  let snap_dismissed = "{\"revision\":5,\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"sort_order\":0,\"revision\":5}],\"widgets\":[],\"dismissed_builtin_types\":[\"meetings\"]}"
+  let _ = h.stream_push(events, "event: snapshot\ndata: " + snap_dismissed + "\n\n")
+  ntd_sync(h, sigs, b)
+  debug_assert(b.model.spaces_home.layout.get().dismissed.contains("meetings"), "meetings dismissed at rev 5")
+  // Same-revision snapshot arrives with empty dismissed_builtin_types: tombstone must hold.
+  let snap_same_rev = "{\"revision\":5,\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"sort_order\":0,\"revision\":5}],\"widgets\":[],\"dismissed_builtin_types\":[]}"
+  let _ = h.stream_push(events, "event: snapshot\ndata: " + snap_same_rev + "\n\n")
+  ntd_sync(h, sigs, b)
+  debug_assert(b.model.spaces_home.layout.get().dismissed.contains("meetings"), "meetings stays dismissed on same-rev snapshot")
+}
+
+test "home layout: source_loop_task_id preferred over source_conversation_id for loop_task" {
+  let rows = hlw_rows()
+  let row = comma_protocol::HomeWidgetRow::{
+    ..rows.widgets[0],
+    kind: "custom_ui",
+    loop_id: "loop_99",
+    conversation_id: "home",
+    source_loop_task_id: "conv_loop_99",
+  }
+  let layout = rows_layout("ws", comma_protocol::HomeLayoutRows::{ ..rows, widgets: [row] })
+  debug_assert(layout.widgets.length() == 1 && layout.widgets[0].loop_task == "conv_loop_99", "loop_task prefers source_loop_task_id: " + layout.widgets[0].loop_task)
+}
+
+
+test "home layout: P0-4 user_parts_of_decoded normalizes legacy New widget prefixes to /new-widget with Part::CopyBody" {
+  let en_colon = comma_protocol::DecodedUserMessage::{
+    body: "New widget for Comma: 盯一下 cue 仓库的 pr",
+    command: None,
+    quotes: [],
+    texts: [],
+    files: [],
+  }
+  let mut saw_en_copy = false
+  for p in user_parts_of_decoded(en_colon) {
+    if p is comma_app_state::Part::CopyBody(raw) && raw == "/new-widget 盯一下 cue 仓库的 pr" {
+      saw_en_copy = true
+    }
+  }
+  debug_assert(saw_en_copy, "legacy English colon prefix must emit Part::CopyBody(/new-widget ...)")
+
+  let en_attached = comma_protocol::DecodedUserMessage::{
+    body: "New widget for Comma 盯一下 cue 仓库的 pr",
+    command: None,
+    quotes: [],
+    texts: [comma_protocol::AttachedText::{ source: "home_widget", text: "target_widget_id: w1" }],
+    files: [],
+  }
+  let mut saw_attached_copy = false
+  for p in user_parts_of_decoded(en_attached) {
+    if p is comma_app_state::Part::CopyBody(raw) && raw == "/new-widget 盯一下 cue 仓库的 pr" {
+      saw_attached_copy = true
+    }
+  }
+  debug_assert(saw_attached_copy, "legacy English colonless prefix with home_widget attached must emit Part::CopyBody")
+
+  let zh = comma_protocol::DecodedUserMessage::{
+    body: "新建小组件，放在「首页」：盯一下 cue 仓库的 pr",
+    command: None,
+    quotes: [],
+    texts: [],
+    files: [],
+  }
+  let mut saw_zh_copy = false
+  for p in user_parts_of_decoded(zh) {
+    if p is comma_app_state::Part::CopyBody(raw) && raw == "/new-widget 盯一下 cue 仓库的 pr" {
+      saw_zh_copy = true
+    }
+  }
+  debug_assert(saw_zh_copy, "legacy Chinese prefix must emit Part::CopyBody(/new-widget ...)")
+
+  // Multiline body with colon only on line 2 must NOT be misclassified
+  let multi = comma_protocol::DecodedUserMessage::{
+    body: "New widget for Comma\nsecond line: hello",
+    command: None,
+    quotes: [],
+    texts: [],
+    files: [],
+  }
+  let mut saw_multi_copy = false
+  for p in user_parts_of_decoded(multi) {
+    if p is comma_app_state::Part::CopyBody(_) {
+      saw_multi_copy = true
+    }
+  }
+  debug_assert(!saw_multi_copy, "colon on line 2 must not trigger first-line New widget normalization")
+}

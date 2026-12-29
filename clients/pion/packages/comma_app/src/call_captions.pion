@@ -280,7 +280,7 @@ fn caption_turn_node(
       .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
       // (it comes in whole with the first words)
       .alpha(view::Live::By(fn() { come.shown() }))
-      .shift(view::Live::By(fn() { (0.0, comma_tokens::space_xs * (1.0 - come.shown())) }))
+      .offset(view::Live::By(fn() { (0.0, comma_tokens::space_xs * (1.0 - come.shown())) }))
       words_in(bubble, caption_ink(bubble, fn() { if current() && !turn.get().is_final { 1 } else { 0 } }, fn(k : Int) {
         let white = comma_ui::colors().text_white
         if k == 1 { comma_ui::alpha(white, 0.72) } else { white }

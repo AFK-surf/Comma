@@ -39,7 +39,6 @@ pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_stat
       comma_app_state::SettingsTab::Profile => profile_items(l, m)
       comma_app_state::SettingsTab::Appearance => {
         let a = msg("settings_appearance")
-        l.add(a, msg("settings_theme"), msg("settings_theme_description"))
         if ui::can_list_local_fonts() {
           l.add(a, msg("settings_font_family"), msg("settings_font_family_description"), keywords=["font", "typeface", "字体"])
         }
@@ -221,7 +220,7 @@ fn shortcut_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
   let c = msg("settings_commands")
   let mac = m.platform == comma_app_state::Platform::MacOS
   l.add(c, msg("settings_open_comma"), msg("settings_open_comma_description"), keywords=["hotkey", "shortcut", "快捷键"])
-  if mac {
+  if comma_app_state::point_to_ask_supported(m.platform) {
     l.add(c, msg("settings_debug_point_to_ask_title"), msg("settings_open_comma_description"), keywords=["hotkey", "shortcut", "点选", "快捷键"])
   }
   if m.pref_on("quickChatEnabled", true) {
@@ -254,7 +253,7 @@ fn billing_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
         None => ()
       }
       l.add(your_plan, if b.plan == "" { msg("settings_billing_no_subscription") } else { b.plan }, billing_plan_words(b), keywords=plan_words)
-      if b.subscribed && !billing_plan_on_sale(b, f.plans) {
+      if !billing_can_change(b, f.plans) {
         l.add(your_plan, msg("settings_billing_change_plan"), msg("settings_billing_legacy_plan_note"), keywords=["plan", "switch", "套餐", "切换"])
       }
       match b.scheduled {
@@ -264,13 +263,8 @@ fn billing_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
       if b.subscribed {
         l.add(your_plan, msg("settings_billing_cancel_renewal"), billing_renewal_words(b))
       }
-      l.add(balance, format_display_credits(b.credits), billing_balance_words(b), keywords=balance_words)
-      if b.non_llm > 0L {
-        l.add(balance, format_display_credits(b.non_llm), billing_non_llm_words(b), keywords=["credits", "sandbox", "storage", "沙箱", "存储"])
-      }
-      if b.pack_expiries.length() > 0 {
-        l.add(balance, msg("settings_billing_packs_expire"), b.pack_expiries.join(", "))
-      }
+      l.add(balance, balance, "", keywords=balance_words)
+      l.add(balance, msg("settings_billing_balance_details"), "", keywords=["credits", "balance", "sandbox", "storage", "expiry", "余额", "沙箱", "存储", "到期"])
     }
   }
   let periods = billing_periods(f.billing, f.plans)
@@ -281,30 +275,26 @@ fn billing_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
     // (none on sale, or none read yet)
     l.add(plans, plans, "")
   }
-  let mut hosted = false
   for p in f.plans {
     if p.mode == "subscription" {
-      hosted = true
       if periods.length() > 0 && p.period == periods[0] {
         l.add(plans, p.name, subscription_detail(p), keywords=["subscription", "upgrade", "订阅", "升级"])
       }
     }
   }
-  let end = comma_app_state::month_end_utc(signals::untracked(fn() { m.clock.get() }))
-  let mut packs = false
-  for p in f.plans {
-    if p.mode == "payment" {
-      packs = true
-      l.add(msg("settings_add_credits"), p.name, msg("settings_billing_pack_detail", args=[("credits", format_display_credits(p.credits)), ("month", end)]), keywords=["buy", "credits", "充值"])
+  if billing_packs(f.plans).length() > 0 {
+    let permanent = billing_packs(f.plans, permanent=true).length() > 0
+    let add_credits = msg("settings_add_credits")
+    l.add(add_credits, msg(if permanent { "settings_billing_permanent_packs" } else { "settings_add_credits" }), if permanent { msg("settings_billing_permanent_pack_detail") } else { "" }, keywords=["buy", "credits", "packs", "充值"])
+    if permanent {
+      let status = match f.billing_topup {
+        Some(t) => msg(if t.enabled { "settings_billing_topup_enabled" } else { "settings_billing_topup_disabled" })
+        None => ""
+      }
+      l.add(add_credits, msg("settings_billing_auto_topup"), status)
     }
   }
-  if !packs && f.billing is None && f.billing_failed == "" {
-    l.add(msg("settings_add_credits"), msg("settings_add_credits"), "")
-  }
   l.add(msg("settings_redeem_credits"), msg("settings_redeem_code"), msg("settings_redeem_credits_description"), keywords=["code", "coupon", "兑换码"])
-  if hosted {
-    l.add("Comma for Teams", msg("settings_billing_team_seats"), msg("settings_billing_team_seats_hint"), keywords=["teams", "seats", "organization", "enterprise", "团队", "席位", "组织"])
-  }
 }
 
 fn team_billing_items(l : SettingsItemList, t : comma_app_state::TeamBillingView) -> Unit {
@@ -685,7 +675,6 @@ fn debug_items(l : SettingsItemList, m : comma_app_state::AppModel) -> Unit {
   }
   if m.user_id.get() != "" && !m.more.guest_session.get() {
     l.add(msg("settings_debug_proactivity_title"), msg("settings_debug_proactivity"), msg("settings_debug_proactivity_description"))
-    l.add(msg("settings_debug_home_spaces_title"), msg("settings_debug_home_spaces"), msg("settings_debug_home_spaces_description"))
   }
   if m.can(comma_app_state::app_menu) {
     l.add(msg("settings_debug_computer_mesh_title"), msg("settings_debug_computer_mesh"), msg("settings_debug_computer_mesh_description"))

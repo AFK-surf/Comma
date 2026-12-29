@@ -1,5 +1,6 @@
 import { useContext, useRef, useSyncExternalStore } from "react";
 import type { ChatMessage } from "@comma/core/chat";
+import { useHiddenDynamicUiIndices } from "../../../../home/spaces/AddToHome";
 import { useScreenDevicesEnabled } from "../../../../remote-screen/useScreenListing";
 import { ChatTaskCardsContext } from "../../../tasks/chatTaskCards";
 import {
@@ -24,6 +25,11 @@ export function useCompiledMessageMarkdown(
   workspaceId: string
 ) {
   const screenCards = useScreenDevicesEnabled();
+  const hiddenDynamicUiIndices = useHiddenDynamicUiIndices(message, live, workspaceId);
+  const hiddenDynamicUiKey =
+    hiddenDynamicUiIndices && hiddenDynamicUiIndices.size > 0
+      ? [...hiddenDynamicUiIndices].toSorted((a, b) => a - b).join(",")
+      : "";
   const taskCards = useContext(ChatTaskCardsContext);
   const taskPresentation = useSyncExternalStore(
     taskCards?.subscribe ?? noSubscription,
@@ -35,6 +41,7 @@ export function useCompiledMessageMarkdown(
       : "";
   const cacheRef = useRef<{
     compiled: CompiledMessageMarkdown | undefined;
+    hiddenDynamicUiKey: string;
     listedTaskKey: string;
     screenCards: boolean;
     live: boolean;
@@ -48,6 +55,7 @@ export function useCompiledMessageMarkdown(
   const cache = cacheRef.current;
   if (
     cache &&
+    cache.hiddenDynamicUiKey === hiddenDynamicUiKey &&
     cache.listedTaskKey === listedTaskKey &&
     cache.screenCards === screenCards &&
     cache.live === live &&
@@ -74,11 +82,13 @@ export function useCompiledMessageMarkdown(
     groupId,
     workspaceId,
     screenCards,
+    ...(hiddenDynamicUiIndices ? { hiddenDynamicUiIndices } : {}),
     ...(listedTaskIds ? { listedTaskIds } : {}),
   });
   cacheRef.current = {
     compiled,
     groupId,
+    hiddenDynamicUiKey,
     listedTaskKey,
     live,
     screenCards,

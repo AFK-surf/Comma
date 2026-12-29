@@ -25,6 +25,7 @@ public final class VirtualDesktopClickRipple {
     }
 
     private var activePanels: [NSPanel] = []
+    internal private(set) var lastAppliedSharingType: NSWindow.SharingType = .readOnly
     private var badgePanel: NSPanel?
     private var badgeLabel: String?
     private var appliedBadgeOrdering: EffectWindowOrdering?
@@ -402,11 +403,14 @@ public final class VirtualDesktopClickRipple {
     }
 
     func updateSharingType(_ sharingType: NSWindow.SharingType) {
+        lastAppliedSharingType = sharingType
         for panel in activePanels { panel.sharingType = sharingType }
     }
 
     private func show(_ panel: NSPanel) {
-        panel.sharingType = DaemonCursor.shared.overlaySharingType
+        let sharingType = DaemonCursor.shared.overlaySharingType
+        lastAppliedSharingType = sharingType
+        panel.sharingType = sharingType
         applyOrdering(
             Self.resolvedRippleOrdering(
                 confinementAppKitBounds: confinementAppKitBounds,

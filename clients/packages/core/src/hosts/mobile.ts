@@ -55,6 +55,7 @@ import type {
   ClientIdentity,
   DownloadPorts,
   Host,
+  MediaReadRequest,
   Pull,
   SessionLease,
   ScreenFramePorts,
@@ -253,6 +254,8 @@ export interface MobileStart {
   uploadsLocalFiles?: boolean;
   /** The app reads a part of a file it holds (`localFiles.read`): its picks go up to a station a part at a time. */
   readsLocalFiles?: boolean;
+  /** The app reads and downloads blob-store signed media URLs directly (`media.fetch`, `download.openUrl`). */
+  readsMediaUrls?: boolean;
   /** The app's version, as the core's requests report it (`Host.client`). */
   version?: string;
   /** The app sells plans and credit packs through its platform's store (`store.*`). */
@@ -270,6 +273,7 @@ class MobileHost implements Host {
   readonly stationMesh?: StationMeshPorts;
   readonly screenFrames?: ScreenFramePorts;
   readonly readLocalFile?: NonNullable<Host["readLocalFile"]>;
+  readonly readMediaUrl?: NonNullable<Host["readMediaUrl"]>;
   readonly #bridge: Bridge;
   readonly #device: Sql;
 
@@ -310,6 +314,20 @@ class MobileHost implements Host {
           bridge.call("localFiles.read", { ref, offset, length }),
           (answer) => answer.bytes ?? new Uint8Array()
         );
+    if (start.readsMediaUrls === true)
+      this.readMediaUrl = (request: MediaReadRequest) =>
+        Effect.map(
+          bridge.call("media.fetch", {
+            url: request.url,
+            headers: request.headers,
+            maxBytes: request.maxBytes,
+          }),
+          (answer) => ({
+            status: (answer.json as Head).status,
+            headers: (answer.json as Head).headers,
+            body: answer.bytes ?? new Uint8Array(0),
+          })
+        );
     if (start.sellsInStore === true) this.store = mobileStore(bridge, start.platform);
     this.#device = new MobileSql(bridge, "device");
     this.#device.exec(
@@ -325,6 +343,15 @@ class MobileHost implements Host {
           ),
           (a) => a.json as { id: number; status: number; total: number | null }
         ),
+      ...(start.readsMediaUrls === true
+        ? {
+            openUrl: (url: string, path: string, lease: SessionLease) =>
+              Effect.map(
+                bridge.call("download.openUrl", { url, target: path, lease }),
+                (a) => a.json as { id: number; status: number; total: number | null }
+              ),
+          }
+        : {}),
       step: (id) =>
         Effect.map(
           bridge.call("download.step", { id }),

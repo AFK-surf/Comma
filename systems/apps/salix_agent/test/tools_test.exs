@@ -521,6 +521,129 @@ defmodule SalixAgent.ToolsTest do
       assert text == %{"type" => "text", "text" => "[Image: /src/cat.png, 4 bytes]"}
     end
 
+    @tag skip:
+           (is_nil(System.find_executable("ffmpeg")) or is_nil(System.find_executable("ffprobe"))) &&
+             "ffmpeg and ffprobe are required"
+    test "read_file on a video returns sampled keyframe ref for multimodal models and vision summary for non-vision models",
+         %{ctx: ctx, agent: agent} do
+      video_bytes = generate_test_mov!()
+
+      {:ok, ev} =
+        AgentWorkspace.prepare_write(agent, "/imessage/attachments/clip.mov", video_bytes)
+
+      commit_workspace!(agent, "video-seed", [ev])
+
+      # 1. Multimodal worker: returns trusted VFS file_ref + summary and primes keyframe cache.
+      SystemsRuntime.put_env(:salix_agent, :tools_test_media, %{
+        agent => %{"supports_images" => true}
+      })
+
+      [mm_result] =
+        Tools.execute(
+          [call("fs.read_file", %{"path" => "/imessage/attachments/clip.mov"})],
+          ctx
+        )
+
+      assert mm_result.error == false
+      assert [ref_block, summary_block] = Jason.decode!(mm_result.content)
+
+      assert %{
+               "type" => "image",
+               "file_ref" => %{
+                 "environment_id" => "vfs",
+                 "path" => "/imessage/attachments/clip.mov"
+               },
+               "mime_type" => "video/quicktime",
+               "size_bytes" => size
+             } = ref_block
+
+      assert size == byte_size(video_bytes)
+      assert summary_block["text"] =~ "sampled keyframes"
+      assert summary_block["text"] =~ "audio.transcribe"
+
+      # Paged text params are refused on videos.
+      [paged] =
+        Tools.execute(
+          [
+            call("fs.read_file", %{"path" => "/imessage/attachments/clip.mov", "start_line" => 1})
+          ],
+          ctx
+        )
+
+      assert paged.error == true
+      assert paged.content =~ "only be used with text files"
+
+      # 2. Text-only router with vision_describer_config: summarizes all sampled keyframes in one call.
+      start_supervised!(SalixMedia.MockMedia)
+
+      bandit =
+        start_supervised!(
+          {Bandit,
+           plug: SalixMedia.MockMedia,
+           ip: {127, 0, 0, 1},
+           port: 0,
+           startup_log: false,
+           thousand_island_options: [num_acceptors: 2]}
+        )
+
+      {:ok, {_address, port}} = ThousandIsland.listener_info(bandit)
+
+      SalixMedia.MockMedia.set("/chat/completions", %{
+        "choices" => [%{"message" => %{"content" => "Color test bars across 4 frames."}}]
+      })
+
+      SystemsRuntime.put_env(:salix_agent, :tools_test_media, %{
+        agent => %{
+          "supports_images" => false,
+          "vision_describer_config" => %{
+            "endpoint" => "http://127.0.0.1:#{port}",
+            "model" => "gpt-5.6-luna"
+          }
+        }
+      })
+
+      [described] =
+        Tools.execute(
+          [
+            call("fs.read_file", %{
+              "path" => "/imessage/attachments/clip.mov",
+              "vision_query" => "What is shown in this video?"
+            })
+          ],
+          ctx
+        )
+
+      assert described.error == false
+      payload = Jason.decode!(described.content)
+      assert payload["path"] == "/imessage/attachments/clip.mov"
+      assert payload["mime_type"] == "video/quicktime"
+      assert payload["frame_count"] == 4
+      assert payload["has_audio"] == true
+      assert payload["audio_note"] =~ "audio.transcribe"
+      assert payload["answer"] == "Color test bars across 4 frames."
+
+      [_, %{"role" => "user", "content" => content_parts}] =
+        SalixMedia.MockMedia.last_request()["messages"]
+
+      assert Enum.count(content_parts, &(&1["type"] == "image_url")) == 4
+
+      # 3. Without image support or vision describer, video read fails clearly.
+      SystemsRuntime.put_env(:salix_agent, :tools_test_media, %{
+        agent => %{"supports_images" => false}
+      })
+
+      [unsupported] =
+        Tools.execute(
+          [call("fs.read_file", %{"path" => "/imessage/attachments/clip.mov"})],
+          ctx
+        )
+
+      assert unsupported.error == true
+
+      assert unsupported.content =~
+               "requires an image-capable model or configured vision_describer_config"
+    end
+
     test "batches with meeting.summary_requested or meeting_preparation scope do not block other tools",
          %{agent: agent} do
       summary_origin = %{
@@ -598,28 +721,15 @@ defmodule SalixAgent.ToolsTest do
         )
 
       {:ok, {_addr, port}} = ThousandIsland.listener_info(bandit)
-      prev_base_url = SystemsRuntime.get_env(:salix_media, :base_url)
-      prev_api_key = SystemsRuntime.get_env(:salix_media, :api_key)
-      SystemsRuntime.put_env(:salix_media, :base_url, "http://127.0.0.1:#{port}")
-      SystemsRuntime.put_env(:salix_media, :api_key, "test-key")
-
-      on_exit(fn ->
-        if is_nil(prev_base_url),
-          do: SystemsRuntime.delete_env(:salix_media, :base_url),
-          else: SystemsRuntime.put_env(:salix_media, :base_url, prev_base_url)
-
-        if is_nil(prev_api_key),
-          do: SystemsRuntime.delete_env(:salix_media, :api_key),
-          else: SystemsRuntime.put_env(:salix_media, :api_key, prev_api_key)
-      end)
 
       SystemsRuntime.put_env(:salix_agent, :tools_test_media, %{
         agent => %{
           "image_config" => %{
-            "provider" => "legacy",
+            "provider" => "openai",
             "model" => "mock-image",
+            "credential_scope" => "tenant",
             "provider_config" => %{
-              "base_url" => "http://127.0.0.1:#{port}",
+              "base_url" => "http://127.0.0.1:#{port}/v1",
               "api_key" => "test-key"
             }
           }
@@ -677,6 +787,50 @@ defmodule SalixAgent.ToolsTest do
 
   defp stdcopy_frame(stream, payload) do
     <<stream, 0, 0, 0, byte_size(payload)::unsigned-big-32, payload::binary>>
+  end
+
+  defp generate_test_mov! do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "tools-video-test-#{Base.url_encode64(SystemsRuntime.Proc.random_bytes(12), padding: false)}"
+      )
+
+    File.mkdir_p!(dir)
+
+    try do
+      mov_path = Path.join(dir, "clip.mov")
+
+      {_, 0} =
+        System.cmd(
+          "ffmpeg",
+          [
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=160x120:rate=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-f",
+            "mov",
+            mov_path
+          ],
+          stderr_to_stdout: true
+        )
+
+      File.read!(mov_path)
+    after
+      File.rm_rf(dir)
+    end
   end
 
   defp tool_ctx(agent_id) do

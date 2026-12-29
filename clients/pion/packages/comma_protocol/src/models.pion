@@ -508,6 +508,8 @@ pub struct TaskConversation {
   pub runs_on : Option[String]
   // The Comma Mini App this Task builds (`mini_app: { app_id, name?, latest_version? }`), when present.
   pub mini_app : Option[TaskMiniApp]
+  // Set when this Task's primary deliverable is generating or editing an image.
+  pub image_generation : Bool
   // Station-hosted Task metadata (`station-tasks.ts:270-276`): present only for rows from `/station-tasks`
   // whose conversation lives on a user computer Station rather than in Salix.
   pub station_host : Option[StationTaskHost]
@@ -781,6 +783,7 @@ pub fn decode_task(v : json::Json, path : String) -> Result[TaskConversation, De
     pull_request,
     runs_on,
     mini_app,
+    image_generation: v.get_bool("image_generation").unwrap_or(false),
     station_host: None,
     archive_availability: match v.get("archive_availability") {
       Some(a) => match a.get_bool("allowed") { Some(ok) => Some((ok, a.get_str("reason").unwrap_or(""))); None => None }
@@ -956,6 +959,66 @@ pub fn is_station_hosted_task_id(id : String) -> Bool {
   sep > 0 && sep + 1 < rest.length()
 }
 
+/// JS `Number.MAX_SAFE_INTEGER` (stations/conversation.ts:751 `Number.isSafeInteger(seq)`).
+pub let STATION_MAX_SAFE_SEQ : Int64 = 9007199254740991L
+
+/// Parses a station-hosted Task message id: accepts Pion's canonical `<conv>:<seq>` (`station:<id>:<thread>:<seq>`)
+/// and Electron's short `<thread>:<seq>`, validating a positive JS safe integer (`1 <= seq <= 2^53 - 1`, no leading
+/// zero). Rejects other threads, other stations, and `:ts:` placeholders.
+pub fn station_message_seq(conv : String, message : String) -> Option[Int64] {
+  if !is_station_hosted_task_id(conv) {
+    return None
+  }
+  let rest = conv.slice(8, conv.length())
+  let mut sep = -1
+  let mut k = 0
+  while k < rest.length() {
+    if rest.code_unit_at(k) == 58 {
+      sep = k
+      break
+    }
+    k += 1
+  }
+  if sep <= 0 || sep + 1 >= rest.length() {
+    return None
+  }
+  let thread = rest.slice(sep + 1, rest.length())
+  let conv_prefix = conv + ":"
+  let thread_prefix = thread + ":"
+  let tail = if message.starts_with(conv_prefix) {
+    message.slice(conv_prefix.length(), message.length())
+  } else if message.starts_with(thread_prefix) {
+    message.slice(thread_prefix.length(), message.length())
+  } else {
+    return None
+  }
+  if tail.length() == 0 || tail.code_unit_at(0) == 0x30 {
+    return None
+  }
+  let mut n = 0L
+  for i in 0..<tail.length() {
+    let c = tail.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return None
+    }
+    let d = (c - 0x30).to_int64()
+    if n > (STATION_MAX_SAFE_SEQ - d) / 10L {
+      return None
+    }
+    n = n * 10L + d
+  }
+  if n > 0L { Some(n) } else { None }
+}
+
+/// Normalizes a valid station-hosted Task message id (`<thread>:<seq>` or `<conv>:<seq>`) to its canonical
+/// `<conv>:<seq>` form so lookup, bridge state, list index, and highlight share one identity.
+pub fn canonical_station_message_id(conv : String, message : String) -> String {
+  match station_message_seq(conv, message) {
+    Some(seq) => conv + ":" + seq.to_string()
+    None => message
+  }
+}
+
 // Station task status mapped to Comma Task status (`station-tasks.ts:53-65` `taskStatusOf`):
 // `needs_review` with `asking == Some(false)` maps to `ready_for_review`; otherwise `escalated`.
 pub fn station_task_status(status : String, asking : Option[Bool]) -> String {
@@ -1050,6 +1113,7 @@ pub fn station_task_to_conversation(group_id : String, row : StationTaskRow) -> 
     pull_request: None,
     runs_on: Some(row.station_id),
     mini_app: None,
+    image_generation: false,
     station_host: Some(StationTaskHost::{
       station_id: row.station_id,
       device_id: row.device_id,
@@ -1128,6 +1192,7 @@ pub struct ConversationEvent {
   pub revision : Option[Int64]
   pub delta : Option[String]
   pub text : Option[String]
+  pub ui_json : Option[String]
   pub status : Option[String]
   pub role : Option[String]
   pub title : Option[String]
@@ -1201,6 +1266,7 @@ pub fn decode_conversation_event(v : json::Json, path : String) -> Result[Conver
     revision,
     delta: opt_str(v, "delta", path)?,
     text: opt_str(v, "text", path)?,
+    ui_json: decode_draft_ui_json(v.get("ui")),
     status: opt_str(v, "status", path)?,
     role: opt_str(v, "role", path)?,
     title: opt_str(v, "title", path)?,
@@ -1474,6 +1540,19 @@ fn decode_participant_status(d : json::Json) -> Option[ParticipantStatus] {
   })
 }
 
+fn decode_draft_ui_json(raw : Option[json::Json]) -> Option[String] {
+  match raw {
+    Some(json::Json::Null) => Some("null")
+    Some(json::Json::Str(s)) if s != "" => Some(s)
+    Some(json::Json::Object(_)) | Some(json::Json::Array(_)) =>
+      match raw {
+        Some(v) => match json::stringify(v) { Ok(s) => Some(s); Err(_) => None }
+        None => None
+      }
+    _ => None
+  }
+}
+
 fn decode_participant_draft(d : json::Json) -> Option[DraftFrame] {
   let conversation_id = d.get_str("conversation_id")?
   let draft_id = d.get_str("draft_id")?
@@ -1506,5 +1585,6 @@ fn decode_participant_draft(d : json::Json) -> Option[DraftFrame] {
     source_message_ids: ids,
     text,
     thread_root_message_id,
+    ui_json: decode_draft_ui_json(d.get("ui")),
   })
 }

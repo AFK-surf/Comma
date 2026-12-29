@@ -1,0 +1,166 @@
+// What a CIR view draws (cir_render.pion): an older card just as it is drawn itself, and what only a CIR view has.
+
+import "comma_app_state"
+import "comma_ui"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+fn cr_json(s : String) -> json::Json {
+  match json::parse(s) { Ok(j) => j; Err(_) => json::Json::Null }
+}
+
+fn cr_open(m : comma_app_state::AppModel, payload : String, size : ViewSize, w : Double, h : Double) -> ui::Tester {
+  let widget = comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, state_key: "" }
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      root.box(fn(box : view::View) -> Unit {
+        let _ = box.width(view::Live::Is(Some(w)))
+        if h > 0.0 { let _ = box.height(view::Live::Is(Some(h))) }
+        ui_widget_live_node(box, m, fn() { widget }, size=fn() { size }, expand=fn() { () })
+      })
+    },
+    w=600.0, h=4000.0, theme=comma_ui::ui_theme, platform=0,
+  )
+  t.run_for(200.0)
+  t
+}
+
+fn cr_model() -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(tasks=[], threads=[])
+}
+
+// (every template of an older card, in every part of one)
+let cr_older : String = "{\"version\":5,\"summary\":\"Every part\",\"state\":{\"n\":7,\"who\":\"Lin\",\"pick\":\"a\",\"on\":true,\"open\":false},\"view\":{\"type\":\"surface\",\"icon\":\"github\",\"title\":\"Launch {who}\",\"subtitle\":\"Week {n}\",\"meta\":\"{n} left\",\"status\":\"active\",\"people\":[\"{who}\",\"Mei\"],\"source\":\"Notes by {who}\",\"observedAt\":\"2024-07-03T00:46:00Z\",\"children\":[{\"type\":\"grid\",\"cols\":2,\"when\":\"$size!=regular\",\"children\":[{\"type\":\"metric\",\"label\":\"Orders\",\"value\":\"${n * 1000}\",\"delta\":{\"value\":\"12%\",\"direction\":\"up\",\"good\":true},\"caption\":\"vs {n} days\"},{\"type\":\"metric\",\"label\":\"Now\",\"value\":\"{n}\",\"unit\":\"of {n + 2}\"}]},{\"type\":\"progress\",\"label\":\"Done {n}\",\"value\":\"{n}\",\"max\":9,\"steps\":9,\"valueText\":\"{n}/9\"},{\"type\":\"progress\",\"when\":\"$size=large|expanded|chat\",\"segments\":[{\"label\":\"Site {n}\",\"value\":62,\"valueText\":\"{n * 2}%\"},{\"label\":\"Shop\",\"value\":38,\"tone\":\"warning\"}]},{\"type\":\"list\",\"marker\":\"number\",\"items\":[{\"title\":\"Row {n}\",\"subtitle\":\"By {who}\",\"people\":[\"{who}\"],\"status\":\"done\",\"meta\":\"{n}m\"},{\"title\":\"At\",\"at\":\"2024-07-02T22:00:00Z\",\"badge\":\"New {n}\",\"icon\":\"star\",\"tone\":\"success\"},{\"title\":\"Hidden\",\"when\":\"n>20\"}]},{\"type\":\"stack\",\"when\":\"$size=expanded|chat\",\"children\":[{\"type\":\"table\",\"columns\":[\"Name {n}\",\"Cost\"],\"rows\":[[\"{who}\",1200],[{\"text\":\"Sum {n}\",\"badge\":\"ok {n}\",\"tone\":\"success\"},\"{n * 3}\"]]},{\"type\":\"kv\",\"items\":[{\"label\":\"Flour\",\"value\":\"{round(n * 62.5)} g\"},{\"label\":\"Rate\",\"value\":1234.5,\"badge\":\"b{n}\"}]},{\"type\":\"range_bar\",\"label\":\"Hours\",\"min\":0,\"max\":24,\"ticks\":[\"0\",\"12\",\"24\"],\"ranges\":[{\"label\":\"{who}\",\"start\":9,\"end\":17,\"tone\":\"brand\"}]},{\"type\":\"gauge\",\"value\":\"{n * 10}\",\"label\":\"Load\",\"ends\":[\"0\",\"{n}k\"],\"valueText\":\"{n * 10}%\"},{\"type\":\"chart\",\"chart\":\"bar\",\"title\":\"Week\",\"labels\":[\"M\",\"T\",\"W\"],\"values\":[3,9,6]},{\"type\":\"svg\",\"viewBox\":\"0 0 200 30\",\"shapes\":[{\"type\":\"rect\",\"x\":10,\"y\":2,\"width\":80,\"height\":26,\"rx\":8,\"fill\":true,\"tone\":\"success\"},{\"type\":\"text\",\"x\":50,\"y\":19,\"text\":\"Inside\",\"anchor\":\"middle\",\"size\":11},{\"type\":\"line\",\"x1\":100,\"y1\":15,\"x2\":180,\"y2\":15}]},{\"type\":\"diff\",\"title\":\"Edit {n}\",\"segments\":[{\"kind\":\"same\",\"text\":\"We \"},{\"kind\":\"del\",\"text\":\"may\"},{\"kind\":\"add\",\"text\":\"will\"}]},{\"type\":\"tabs\",\"id\":\"t\",\"items\":[{\"id\":\"x\",\"label\":\"One {n}\",\"badge\":\"{n}\",\"body\":[{\"type\":\"text\",\"text\":\"First {{raw}} {n}\"}]},{\"id\":\"y\",\"label\":\"Two\",\"body\":[{\"type\":\"text\",\"text\":\"Second\"}]}]},{\"type\":\"collapse\",\"title\":\"More {n}\",\"body\":[{\"type\":\"text\",\"text\":\"Inner\"}]},{\"type\":\"toggle\",\"bind\":\"on\",\"label\":\"Remind {who}\"},{\"type\":\"segmented\",\"bind\":\"pick\",\"label\":\"Pick\",\"options\":[{\"value\":\"a\",\"label\":\"A{n}\"},{\"value\":\"b\",\"label\":\"B\"}]},{\"type\":\"slider\",\"bind\":\"n\",\"label\":\"Size {n}\",\"min\":1,\"max\":20},{\"type\":\"link\",\"label\":\"Docs {n}\",\"href\":\"https://example.com/a\",\"detail\":\"By {who}\"}]},{\"type\":\"row\",\"children\":[{\"type\":\"button\",\"label\":\"One more\",\"action\":{\"inc\":\"n\"}},{\"type\":\"button\",\"label\":\"Plain {n}\",\"variant\":\"primary\",\"action\":{\"request\":\"Add {n}\"}}]}]}}"
+
+test "CIR view: an older card lowered through v5_to_cir is drawn just as it is itself, in every place and as it changes" {
+  let made = v5_to_cir(cr_json(cr_older))
+  debug_assert(cir_validate(made) is Ok(_), "a valid view")
+  let lowered = json::stringify(made).unwrap_or("")
+  let drive = fn(payload : String, place : (ViewSize, Double, Double)) -> (String, String, String) {
+    let t = cr_open(cr_model(), payload, place.0, place.1, place.2)
+    let words = joined(drawn_words(t))
+    let drawn = t.drawn_text()
+    let mut then = ""
+    if place.2 == 0.0 {
+      debug_assert(du_press(t, "One more"), "it can be pressed")
+      t.run_for(1000.0)
+      then = joined(drawn_words(t))
+    }
+    t.dispose()
+    (words, drawn, then)
+  }
+  for place in [(ViewSize::Regular, 154.0, 154.0), (ViewSize::Large, 320.0, 320.0), (ViewSize::Expanded, 440.0, 0.0), (ViewSize::Chat, 440.0, 0.0)] {
+    let own = drive(cr_older, place)
+    let cir = drive(lowered, place)
+    debug_assert(cir.0 == own.0, "\{place.0.name()}, its words:\n\{cir.0}\n\{own.0}")
+    debug_assert(cir.1 == own.1, "\{place.0.name()}, each thing where it is and in its colour")
+    debug_assert(cir.2 == own.2 && (place.2 != 0.0 || cir.2.contains("8/9") && cir.2.contains("First {raw} 8")), "\{place.0.name()}, changed:\n\{cir.2}\n\{own.2}")
+  }
+}
+
+test "CIR view: a figure too long for its column is set smaller, never cut" {
+  for w in [440.0, 380.0, 340.0] {
+    let t = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"热泵\"},\"children\":[1]},{\"type\":\"Grid\",\"props\":{\"cols\":2},\"children\":[2,3]},{\"type\":\"Metric\",\"props\":{\"label\":\"电暖气\",\"value\":\"1 度电 → 1 度热\",\"caption\":\"电直接变热，到顶了\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"热泵\",\"value\":\"1 度电 → 3~4 度热\",\"caption\":\"多出来的是从外面搬来的\"}}],\"root\":0}", ViewSize::Chat, w, 0.0)
+    let mut said = ""
+    for d in t.words() { said = said + d.0.replace(" ", "") + " " }
+    debug_assert(said.contains("3~4") && said.contains("度热") && !said.contains("…"), "at \{w}: \{said}")
+    t.dispose()
+  }
+}
+
+test "CIR view: rows, marks and tones follow the state, a row's press knows its item, and a control with no key keeps its own" {
+  let t = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{\"few\":[{\"t\":\"Alpha\",\"s\":\"done\"}],\"many\":[{\"t\":\"Alpha\",\"s\":\"done\"},{\"t\":\"Beta\",\"s\":\"failed\"},{\"t\":\"Gamma\",\"s\":\"todo\"}]},\"state\":{\"k\":{\"type\":\"number\",\"init\":0,\"persist\":true},\"heard\":{\"type\":\"any\",\"init\":\"none\",\"persist\":true},\"q\":{\"type\":\"string\",\"init\":\"\",\"persist\":true}},\"exprs\":[[\"if\",[\"eq\",[\"state\",\"k\"],0],[\"data\",\"few\"],[\"data\",\"many\"]],[\"state\",\"k\"],[\"get\",[\"item\"],\"t\"],[\"get\",[\"item\"],\"s\"],[\"if\",[\"eq\",[\"state\",\"k\"],0],\"error\",\"success\"],[\"concat\",\"Heard \",[\"state\",\"heard\"],\" {k}\"],[\"get\",[\"item\"],\"t\"],[\"concat\",\"k\",[\"state\",\"k\"]],[\"concat\",\"Q=\",[\"state\",\"q\"]],[\"const\",0],[\"env\",\"event\"]],\"handlers\":[[[\"inc\",\"k\",9]],[[\"set\",\"heard\",10]],[[\"set\",\"heard\",2]]],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Live\"},\"children\":[1,2,3,4,5,10,11,12]},{\"type\":\"List\",\"props\":{},\"each\":{\"listExpr\":0,\"templateNode\":6}},{\"type\":\"Badge\",\"props\":{\"label\":\"Level\",\"tone\":{\"$expr\":4}}},{\"type\":\"Button\",\"props\":{\"label\":\"More\"},\"onPress\":0},{\"type\":\"Toggle\",\"props\":{\"label\":\"Loose\"},\"onChange\":1},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":5}}},{\"type\":\"Item\",\"props\":{\"title\":{\"$expr\":2},\"status\":{\"$expr\":3},\"meta\":{\"$expr\":7}},\"onPress\":2},{\"type\":\"Divider\",\"props\":{}},{\"type\":\"Divider\",\"props\":{}},{\"type\":\"Divider\",\"props\":{}},{\"type\":\"Stepper\",\"props\":{\"label\":\"Free\",\"min\":2,\"max\":9}},{\"type\":\"Input\",\"props\":{\"label\":\"Name\",\"bind\":\"q\"}},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":8}}}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  debug_assert(shows(t, "Alpha") && !shows(t, "Beta") && shows(t, "k0") && shows(t, "Heard none {k}"), "first: \{joined(drawn_words(t))}")
+  debug_assert(du_press(t, "More"), "a press")
+  debug_assert(shows(t, "Beta") && shows(t, "Gamma") && shows(t, "k1") && !shows(t, "k0"), "then: \{joined(drawn_words(t))}")
+  debug_assert(du_press(t, "Beta") && shows(t, "Heard Beta {k}"), "its item: \{joined(drawn_words(t))}")
+  match t.query(view::Role::Switch, label="Loose") {
+    Some(s) => {
+      t.tap(s.rect.0 + s.rect.2 * 0.5, s.rect.1 + s.rect.3 * 0.5)
+      t.run_for(300.0)
+      debug_assert(shows(t, "Heard true {k}"), "what it was turned to: \{joined(drawn_words(t))}")
+    }
+    None => debug_assert(false, "no switch")
+  }
+  match t.query(view::Role::Button, has="+") {
+    _ => debug_assert(shows(t, "2"), "from its least: \{joined(drawn_words(t))}")
+  }
+  match t.query(view::Role::TextField, label="Name") {
+    Some(f) => {
+      t.tap(f.rect.0 + 20.0, f.rect.1 + f.rect.3 * 0.5)
+      t.type_text("ab")
+      t.run_for(100.0)
+      debug_assert(shows(t, "Q=ab"), "typed: \{joined(drawn_words(t))}")
+      debug_assert(du_press(t, msg("file_preview_document_table_clear")) && shows(t, "Q="), "cleared: \{joined(drawn_words(t))}")
+    }
+    None => debug_assert(false, "no field")
+  }
+  t.dispose()
+}
+
+test "CIR view: a hundred rows that all read the state change at once" {
+  let t = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{\"xs\":[\"Line 0\",\"Line 1\",\"Line 2\",\"Line 3\",\"Line 4\",\"Line 5\",\"Line 6\",\"Line 7\",\"Line 8\",\"Line 9\",\"Line 10\",\"Line 11\",\"Line 12\",\"Line 13\",\"Line 14\",\"Line 15\",\"Line 16\",\"Line 17\",\"Line 18\",\"Line 19\",\"Line 20\",\"Line 21\",\"Line 22\",\"Line 23\",\"Line 24\",\"Line 25\",\"Line 26\",\"Line 27\",\"Line 28\",\"Line 29\",\"Line 30\",\"Line 31\",\"Line 32\",\"Line 33\",\"Line 34\",\"Line 35\",\"Line 36\",\"Line 37\",\"Line 38\",\"Line 39\",\"Line 40\",\"Line 41\",\"Line 42\",\"Line 43\",\"Line 44\",\"Line 45\",\"Line 46\",\"Line 47\",\"Line 48\",\"Line 49\",\"Line 50\",\"Line 51\",\"Line 52\",\"Line 53\",\"Line 54\",\"Line 55\",\"Line 56\",\"Line 57\",\"Line 58\",\"Line 59\",\"Line 60\",\"Line 61\",\"Line 62\",\"Line 63\",\"Line 64\",\"Line 65\",\"Line 66\",\"Line 67\",\"Line 68\",\"Line 69\",\"Line 70\",\"Line 71\",\"Line 72\",\"Line 73\",\"Line 74\",\"Line 75\",\"Line 76\",\"Line 77\",\"Line 78\",\"Line 79\",\"Line 80\",\"Line 81\",\"Line 82\",\"Line 83\",\"Line 84\",\"Line 85\",\"Line 86\",\"Line 87\",\"Line 88\",\"Line 89\",\"Line 90\",\"Line 91\",\"Line 92\",\"Line 93\",\"Line 94\",\"Line 95\",\"Line 96\",\"Line 97\",\"Line 98\",\"Line 99\"]},\"state\":{\"k\":{\"type\":\"number\",\"init\":0,\"persist\":true}},\"exprs\":[[\"data\",\"xs\"],[\"concat\",[\"item\"],\" \",[\"state\",\"k\"]],[\"const\",0]],\"handlers\":[[[\"inc\",\"k\",2]]],\"nodes\":[{\"type\":\"Stack\",\"props\":{},\"children\":[1,2]},{\"type\":\"Button\",\"props\":{\"label\":\"Turn\"},\"onPress\":0},{\"type\":\"Stack\",\"props\":{},\"each\":{\"listExpr\":0,\"templateNode\":3}},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":1}}}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  debug_assert(shows(t, "Line 0 0") && shows(t, "Line 90 0"), "first")
+  debug_assert(du_press(t, "Turn"), "a press")
+  debug_assert(shows(t, "Line 0 1") && shows(t, "Line 90 1") && !shows(t, "Line 0 0"), "then")
+  t.dispose()
+}
+
+test "CIR view: a drawing's toned fill under words is a wash, one with none stays whole, and a group moves its words" {
+  let inks = fn(xml : String) -> Bool { xml.contains("fill-opacity=\"0.1") }
+  let under = cr_json("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Svg\",\"props\":{\"viewBox\":\"0 0 200 60\",\"ariaLabel\":\"Flow\",\"shapes\":[{\"type\":\"Rect\",\"x\":10,\"y\":10,\"width\":80,\"height\":40,\"fill\":\"success\",\"tone\":\"success\"},{\"type\":\"Text\",\"x\":50,\"y\":34,\"text\":\"In\"},{\"type\":\"G\",\"transform\":\"translate(10 4) scale(2)\",\"children\":[{\"type\":\"Text\",\"x\":10,\"y\":10,\"text\":\"Out\"}]}]}}],\"root\":0}")
+  let clear = cr_json("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Svg\",\"props\":{\"viewBox\":\"0 0 200 60\",\"ariaLabel\":\"Flow\",\"shapes\":[{\"type\":\"Rect\",\"x\":10,\"y\":10,\"width\":80,\"height\":40,\"fill\":\"success\",\"tone\":\"success\"}]}}],\"root\":0}")
+  let node = fn(doc : json::Json) { cir_props(cir_root(doc)) }
+  debug_assert(inks(cir_svg_xml(node(under))), "under words: \{cir_svg_xml(node(under))}")
+  debug_assert(!inks(cir_svg_xml(node(clear))), "alone: \{cir_svg_xml(node(clear))}")
+  let words = cir_svg_words(node(under))
+  debug_assert(words.length() == 2 && words[1].get_f64("x") == Some(30.0) && words[1].get_f64("y") == Some(24.0), "in its group: \{json::stringify(json::Json::Array(words)).unwrap_or("")}")
+}
+
+test "CIR view: what asks whether the state has a key follows it, in words, in a `when` and through another expression" {
+  let t = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[null],\"data\":{},\"state\":{},\"exprs\":[[\"hasState\",\"k\"],[\"concat\",\"has=\",[\"hasState\",\"k\"]],[\"ref\",0],[\"const\",0]],\"handlers\":[[[\"set\",\"k\",3]]],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Has\"},\"children\":[1,2,3,4]},{\"type\":\"Button\",\"props\":{\"label\":\"Keep\"},\"onPress\":0},{\"type\":\"Text\",\"props\":{\"text\":\"Here\"},\"when\":0},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":1}}},{\"type\":\"Text\",\"props\":{\"text\":\"Again\"},\"when\":2}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  debug_assert(shows(t, "has=false") && !shows(t, "Here") && !shows(t, "Again"), "first: \{joined(drawn_words(t))}")
+  debug_assert(du_press(t, "Keep"), "a press")
+  debug_assert(shows(t, "has=true") && shows(t, "Here") && shows(t, "Again"), "then: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "CIR view: a slider dragged past where its own surface and list change shape goes on to where it is let go" {
+  let t = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{\"one\":[\"First\"],\"two\":[\"First\",\"Second\"]},\"state\":{\"v\":{\"type\":\"number\",\"init\":10,\"persist\":true}},\"exprs\":[[\"if\",[\"gt\",[\"state\",\"v\"],50],\"warning\",\"success\"],[\"if\",[\"gt\",[\"state\",\"v\"],50],[\"data\",\"two\"],[\"data\",\"one\"]],[\"concat\",[\"item\"],\" at \",[\"state\",\"v\"]]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Drag\",\"tone\":{\"$expr\":0}},\"children\":[1]},{\"type\":\"Stack\",\"props\":{},\"each\":{\"listExpr\":1,\"templateNode\":2}},{\"type\":\"Stack\",\"props\":{},\"children\":[3,4]},{\"type\":\"Slider\",\"props\":{\"label\":\"Load\",\"bind\":\"v\",\"min\":0,\"max\":100}},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":2}}}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  debug_assert(shows(t, "First at 10") && !shows(t, "Second at 10"), "first: \{joined(drawn_words(t))}")
+  match t.query(view::Role::Slider, label="Load") {
+    Some(s) => {
+      let (x, y, w, h) = s.rect
+      t.drag(x + w * 0.1, y + h * 0.5, x + w * 0.9, y + h * 0.5, steps=20)
+      t.run_for(300.0)
+    }
+    None => debug_assert(false, "no slider")
+  }
+  let mut at = 0.0
+  for said in drawn_words(t) { if said.starts_with("First at ") { at = cir_parse_strict_dec_str(said.slice(9, said.length()).to_string()) } }
+  debug_assert(at >= 85.0 && at <= 95.0, "where it was let go: \{joined(drawn_words(t))}")
+  debug_assert(t.all(view::Role::Slider, label="Load").length() == 2, "and its list then has its other row: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "CIR view: only the tab shown takes of a view's nodes, and gives them back as it goes" {
+  let t = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{\"xs\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99]},\"state\":{},\"exprs\":[[\"data\",\"xs\"],[\"concat\",\"A\",[\"item\"]],[\"concat\",\"B\",[\"item\"]],[\"concat\",\"C\",[\"item\"]]],\"handlers\":[],\"nodes\":[{\"type\":\"Tabs\",\"props\":{\"id\":\"t\",\"active\":\"c\"},\"children\":[1,2,3]},{\"type\":\"Tab\",\"props\":{\"id\":\"a\",\"label\":\"Tab A\"},\"each\":{\"listExpr\":0,\"templateNode\":4}},{\"type\":\"Tab\",\"props\":{\"id\":\"b\",\"label\":\"Tab B\"},\"each\":{\"listExpr\":0,\"templateNode\":5}},{\"type\":\"Tab\",\"props\":{\"id\":\"c\",\"label\":\"Tab C\"},\"each\":{\"listExpr\":0,\"templateNode\":6}},{\"type\":\"Row\",\"props\":{},\"children\":[7,10,10,10,10,10,10,10,10,10]},{\"type\":\"Row\",\"props\":{},\"children\":[8,10,10,10,10,10,10,10,10,10]},{\"type\":\"Row\",\"props\":{},\"children\":[9,10,10,10,10,10,10,10,10,10]},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":1}}},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":2}}},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":3}}},{\"type\":\"Text\",\"props\":{\"text\":\".\"}}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  debug_assert(shows(t, "C0") && shows(t, "C99") && !shows(t, "A0"), "the one it opens on: \{drawn_words(t).length()}")
+  for tab in ["A", "B", "C", "A"] {
+    for d in t.words() { if d.0 == "Tab " + tab { t.tap(d.1 + d.3 * 0.5, d.2 + d.4 * 0.5); break } }
+    t.run_for(500.0)
+    debug_assert(shows(t, tab + "0") && shows(t, tab + "99"), "all of \{tab}: \{drawn_words(t).length()}")
+  }
+  t.dispose()
+}
+
+test "CIR view: eighty rows whose tone follows the state change at once" {
+  let t = cr_open(cr_model(), "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"clock\":\"none\",\"consts\":[1],\"data\":{\"xs\":[\"Mark 0\",\"Mark 1\",\"Mark 2\",\"Mark 3\",\"Mark 4\",\"Mark 5\",\"Mark 6\",\"Mark 7\",\"Mark 8\",\"Mark 9\",\"Mark 10\",\"Mark 11\",\"Mark 12\",\"Mark 13\",\"Mark 14\",\"Mark 15\",\"Mark 16\",\"Mark 17\",\"Mark 18\",\"Mark 19\",\"Mark 20\",\"Mark 21\",\"Mark 22\",\"Mark 23\",\"Mark 24\",\"Mark 25\",\"Mark 26\",\"Mark 27\",\"Mark 28\",\"Mark 29\",\"Mark 30\",\"Mark 31\",\"Mark 32\",\"Mark 33\",\"Mark 34\",\"Mark 35\",\"Mark 36\",\"Mark 37\",\"Mark 38\",\"Mark 39\",\"Mark 40\",\"Mark 41\",\"Mark 42\",\"Mark 43\",\"Mark 44\",\"Mark 45\",\"Mark 46\",\"Mark 47\",\"Mark 48\",\"Mark 49\",\"Mark 50\",\"Mark 51\",\"Mark 52\",\"Mark 53\",\"Mark 54\",\"Mark 55\",\"Mark 56\",\"Mark 57\",\"Mark 58\",\"Mark 59\",\"Mark 60\",\"Mark 61\",\"Mark 62\",\"Mark 63\",\"Mark 64\",\"Mark 65\",\"Mark 66\",\"Mark 67\",\"Mark 68\",\"Mark 69\",\"Mark 70\",\"Mark 71\",\"Mark 72\",\"Mark 73\",\"Mark 74\",\"Mark 75\",\"Mark 76\",\"Mark 77\",\"Mark 78\",\"Mark 79\"]},\"state\":{\"k\":{\"type\":\"number\",\"init\":0,\"persist\":true}},\"exprs\":[[\"data\",\"xs\"],[\"concat\",[\"item\"],\" \",[\"state\",\"k\"]],[\"if\",[\"eq\",[\"state\",\"k\"],0],\"error\",\"success\"],[\"const\",0]],\"handlers\":[[[\"inc\",\"k\",3]]],\"nodes\":[{\"type\":\"Stack\",\"props\":{},\"children\":[1,2]},{\"type\":\"Button\",\"props\":{\"label\":\"Turn\"},\"onPress\":0},{\"type\":\"Stack\",\"props\":{},\"each\":{\"listExpr\":0,\"templateNode\":3}},{\"type\":\"Badge\",\"props\":{\"label\":{\"$expr\":1},\"tone\":{\"$expr\":2}}}],\"root\":0}", ViewSize::Chat, 440.0, 0.0)
+  debug_assert(shows(t, "Mark 0 0") && shows(t, "Mark 79 0"), "first")
+  let was = t.drawn_text()
+  debug_assert(du_press(t, "Turn"), "a press")
+  debug_assert(shows(t, "Mark 0 1") && shows(t, "Mark 79 1") && t.drawn_text() != was, "then")
+  t.dispose()
+}

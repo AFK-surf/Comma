@@ -17,8 +17,10 @@ export const shellLayout = {
   /** Up to this width (an 820px window) a page shows its sidebar or its canvas, not both. */
   singlePageWidth: 772,
   /** The row at the foot of the chrome: a sidebar's footer and the rail's avatar share its middle, the composer's. */
-  footerHeight: 38,
-  footerInset: 16,
+  footerHeight: 34,
+  footerInset: 2,
+  /** Home's Space bar stands this much under the middle of that row so its 16px icons (14px optical glyph) bottom-align with the 24px rail avatar. */
+  spaceBarDrop: 5,
 } as const;
 
 export type ShellLayoutKey = keyof typeof shellLayout;

@@ -1949,6 +1949,7 @@ defmodule SalixIM.ProviderHTTP do
            metadata,
            "im_provider:telegram:#{connect["connect_id"]}:#{event_id}",
            trusted_source_text: telegram_message_text(message),
+           thread_context: SalixIM.GroupTriage.Telegram.thread_context(message),
            attachments: SalixIM.TelegramFiles.attachments(connect, message)
          ) do
       {:ok, :triaged} ->
@@ -2318,6 +2319,7 @@ defmodule SalixIM.ProviderHTTP do
         cond do
           trim(get_in(envelope, ["header", "event_type"])) in SalixIM.ChatPresence.LarkSuite.leave_events() ->
             SalixIM.ChatPresence.LarkSuite.observe_event(connect, envelope)
+            SalixIM.PrivacyCftRouter.forget(connect, envelope)
             {:ok, %{ok: true, status: "bot_left_chat"}}
 
           not feishu_from_owner?(connect, envelope) ->
@@ -2834,6 +2836,11 @@ defmodule SalixIM.ProviderHTTP do
 
           {:ok, :queued}
 
+        # The chat has outside members now: taken and dropped, so Feishu does
+        # not send it again.
+        {:error, {:ignored, _reason}} = ignored ->
+          ignored
+
         {:error, reason} = error ->
           emit_feishu_diagnostic(
             connect,
@@ -2871,6 +2878,7 @@ defmodule SalixIM.ProviderHTTP do
                  ),
              trusted_source_text:
                feishu_message_text(connect, get_in(envelope, ["event", "message"]) || %{}),
+             sender_tenant_key: get_in(envelope, ["event", "sender", "tenant_key"]),
              assigned:
                LarkMessageAck.assigned?(:feishu, connect, envelope, metadata["bot_mentioned"])
            ) do
@@ -3447,6 +3455,31 @@ defmodule SalixIM.ProviderHTTP do
   end
 
   defp process_slack_bot_channel_join(connect, envelope) do
+    event = envelope["event"] || %{}
+    channel_id = InboundEvent.channel_id(event)
+    inviter = trim(event["inviter"])
+    bot_user_id = trim(connect["bot_user_id"])
+    human_invite? = inviter != "" and inviter != bot_user_id
+
+    if human_invite? do
+      enqueue_slack_bot_channel_join_for_router(connect, envelope)
+    else
+      case ProviderConnects.consume_slack_onboarding_join_suppression(connect, channel_id) do
+        {:ok, :suppressed} ->
+          # Return `{:ok, {:ignored, ...}}` so `with_event_receipt` retains the
+          # event receipt and Slack retries of the same `event_id` hit `:duplicate`.
+          {:ok, {:ignored, :batch_join_onboarding_suppressed}}
+
+        {:ok, :not_suppressed} ->
+          enqueue_slack_bot_channel_join_for_router(connect, envelope)
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  defp enqueue_slack_bot_channel_join_for_router(connect, envelope) do
     with {:ok, agent} <- ProviderConnects.resolve_im_connect_inbound_agent(connect) do
       case trim(agent["role"]) do
         "router" -> enqueue_slack_bot_channel_join(connect, envelope)

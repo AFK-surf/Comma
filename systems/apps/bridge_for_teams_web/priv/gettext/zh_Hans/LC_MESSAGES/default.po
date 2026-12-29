@@ -3223,3 +3223,30 @@ msgstr "请写出做法。"
 
 msgid "Reload the skill and try again."
 msgstr "请重新打开这项技能后再试。"
+
+msgid "Could not run Slack bot checks."
+msgstr "无法运行 Slack 机器人自检。"
+
+msgid "Complete the Slack OAuth install before listing public channels."
+msgstr "请先完成 Slack OAuth 安装，再拉取公开频道列表。"
+
+msgid "Slack channel listing is not available on this Salix runtime."
+msgstr "当前 Salix 运行时暂不支持拉取 Slack 频道列表。"
+
+msgid "Select at most 10 Slack channels per batch."
+msgstr "单次最多只能选择 10 个 Slack 频道。"
+
+msgid "Provide between 1 and 10 valid Slack channel IDs."
+msgstr "请提供 1 到 10 个有效的 Slack 频道 ID。"
+
+msgid "Complete the Slack OAuth install before joining channels."
+msgstr "请先完成 Slack OAuth 安装，再加入频道。"
+
+msgid "Slack channel join is not available on this Salix runtime."
+msgstr "当前 Salix 运行时暂不支持批量加入 Slack 频道。"
+
+msgid "Slack channel listing is temporarily unavailable. Retry shortly."
+msgstr "拉取 Slack 频道列表暂时不可用，请稍后重试。"
+
+msgid "Slack channel join is temporarily unavailable. Retry shortly."
+msgstr "批量加入 Slack 频道暂时不可用，请稍后重试。"

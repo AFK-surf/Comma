@@ -3,11 +3,13 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
 
   require Logger
 
+  alias BillingCommerce.{PackageCatalog, Subscriptions}
   alias BillingCore.{TeamsAccess, TeamWorkspacePools}
   alias BillingStripe.Payments
   alias BridgeForTeams.{Orgs, OrgTopup}
   alias Ecto.Adapters.SQL
 
+  @task_supervisor BillingCommerce.AutoTopupTaskSupervisor
   @credits_per_cent 10_000
   @retry_after_seconds 300
   # Stripe can delete v1 idempotency keys after 24 hours.
@@ -15,11 +17,11 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
   @job_fields """
   id, org_id, idempotency_key, pool_billing_account_id, amount_credits, amount_cents,
   currency, stripe_customer_id, stripe_payment_method_id, stripe_payment_intent_id, status,
-  stripe_request_started_at
+  stripe_request_started_at, pack_version
   """
 
   def notify(org_id, ledger_id) do
-    SystemsRuntime.TaskSupervisor.start_child(BridgeForTeams.TaskSupervisor, fn ->
+    SystemsRuntime.TaskSupervisor.start_child(@task_supervisor, fn ->
       case run(org_id, ledger_id) do
         {:error, _} -> Logger.warning("Organization auto top-up could not complete")
         _ -> :ok
@@ -47,6 +49,177 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
     job_by_key(org_id, key)
   end
 
+  def personal_settings(account_id) do
+    case SQL.query!(
+           repo(),
+           """
+           SELECT enabled, threshold_credits, pack_version, monthly_cap_credits, payment_method_id
+           FROM billing_auto_topup_settings WHERE billing_account_id = $1
+           """,
+           [account_id]
+         ).rows do
+      [[enabled, threshold, pack, cap, method]] ->
+        %{
+          enabled: enabled,
+          threshold_credits: threshold,
+          pack_version: pack,
+          monthly_cap_credits: cap,
+          payment_method_id: method
+        }
+
+      [] ->
+        %{enabled: false}
+    end
+  end
+
+  def update_personal_settings(account_id, %{enabled: false}) do
+    SQL.query!(
+      repo(),
+      "UPDATE billing_auto_topup_settings SET enabled = false WHERE billing_account_id = $1",
+      [account_id]
+    )
+
+    {:ok, personal_settings(account_id)}
+  end
+
+  def update_personal_settings(account_id, %{
+        enabled: true,
+        threshold_credits: threshold,
+        pack_version: pack,
+        monthly_cap_credits: cap
+      })
+      when is_integer(threshold) and threshold >= 0 and threshold <= 9_223_372_036_854_775_807 and
+             is_integer(cap) and cap > 0 and cap <= 9_223_372_036_854_775_807 and is_binary(pack) do
+    with {:ok, version} <-
+           PackageCatalog.get_package_version(%{package_code: "comma_credits", version: pack}),
+         %{kind: "one_time", grant_period: "permanent", grant_credits: credits}
+         when credits <= cap <- version,
+         :ok <- PackageCatalog.ensure_issuable(version, SystemsClock.utc_now()),
+         {:ok, customer} <- personal_customer(account_id),
+         {:ok, %{method: method}} when is_binary(method) <-
+           OrgTopup.current_default_card(customer) do
+      token = SystemsRuntime.Proc.uuid()
+
+      SQL.query!(
+        repo(),
+        """
+        INSERT INTO billing_auto_topup_settings
+          (billing_account_id, enabled, threshold_credits, pack_version,
+           monthly_cap_credits, payment_method_id, version_token)
+        VALUES ($1, true, $2, $3, $4, $5, $6)
+        ON CONFLICT (billing_account_id) DO UPDATE
+        SET enabled = true, threshold_credits = EXCLUDED.threshold_credits,
+            pack_version = EXCLUDED.pack_version, monthly_cap_credits = EXCLUDED.monthly_cap_credits,
+            payment_method_id = EXCLUDED.payment_method_id, version_token = EXCLUDED.version_token
+        """,
+        [account_id, threshold, pack, cap, method, token]
+      )
+
+      if threshold > 0, do: notify_after_personal_settings(account_id, token)
+      {:ok, personal_settings(account_id)}
+    else
+      {:ok, %{method: nil}} -> {:error, :default_payment_method_missing}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_auto_topup_settings}
+    end
+  end
+
+  def update_personal_settings(_, _), do: {:error, :invalid_auto_topup_settings}
+
+  defp notify_after_personal_settings(account_id, token) do
+    case notify_personal(account_id, "settings:" <> token) do
+      {:error, _} -> Logger.warning("Personal auto top-up could not start after saving settings")
+      _ -> :ok
+    end
+  rescue
+    _ -> Logger.warning("Personal auto top-up could not start after saving settings")
+  catch
+    :exit, _ -> Logger.warning("Personal auto top-up could not start after saving settings")
+  end
+
+  def notify_personal(account_id, trigger_id) do
+    enabled =
+      SQL.query!(
+        repo(),
+        "SELECT 1 FROM billing_auto_topup_settings WHERE billing_account_id = $1 AND enabled",
+        [account_id]
+      ).num_rows == 1
+
+    if enabled do
+      SystemsRuntime.TaskSupervisor.start_child(@task_supervisor, fn ->
+        case run_personal(account_id, trigger_id) do
+          {:error, _} -> Logger.warning("Personal auto top-up could not complete")
+          _ -> :ok
+        end
+      end)
+    end
+  end
+
+  def run_personal(account_id, trigger_id) do
+    key = "comma:auto-topup:" <> account_id <> ":" <> trigger_id
+
+    with {:ok, job} <- claim_personal(account_id, key) do
+      resume_unsettled(nil, job)
+    else
+      :not_claimed -> :ok
+    end
+  end
+
+  defp personal_customer(account_id) do
+    case SQL.query!(
+           repo(),
+           """
+           SELECT c.provider_customer_id FROM billing_accounts a
+           JOIN billing_provider_customers c ON c.billing_account_id = a.id
+           WHERE a.id = $1 AND a.surface = 'comma' AND a.product_owner_type = 'workspace'
+             AND a.status = 'active' AND c.provider = 'stripe' AND c.provider_context = 'default'
+             AND c.status = 'active'
+           """,
+           [account_id]
+         ).rows do
+      [[customer]] -> {:ok, customer}
+      [] -> {:error, :stripe_customer_not_found}
+    end
+  end
+
+  defp claim_personal(account_id, key) do
+    id = "pat_" <> SystemsRuntime.Proc.uuid()
+    now = SystemsClock.utc_now()
+
+    case SQL.query!(
+           repo(),
+           """
+           INSERT INTO org_auto_topup_jobs
+             (id, pool_billing_account_id, idempotency_key, pack_version, amount_credits, amount_cents,
+              status, stripe_customer_id, stripe_payment_method_id, inserted_at, updated_at)
+           SELECT $2, s.billing_account_id, $3, s.pack_version, v.grant_credits, v.amount_minor,
+                  'processing', c.provider_customer_id, s.payment_method_id, $4, $4
+           FROM billing_auto_topup_settings s
+           JOIN billing_package_versions v ON v.package_code = 'comma_credits' AND v.version = s.pack_version
+           JOIN billing_accounts a ON a.id = s.billing_account_id
+           JOIN billing_provider_customers c ON c.billing_account_id = a.id
+             AND c.provider = 'stripe' AND c.provider_context = 'default' AND c.status = 'active'
+           WHERE a.id = $1 AND a.surface = 'comma' AND a.product_owner_type = 'workspace'
+             AND a.status = 'active' AND s.enabled
+             AND (
+               SELECT COALESCE(SUM(GREATEST(g.remaining_credits - g.held_credits, 0)), 0)
+               FROM credit_grants g
+               WHERE g.billing_account_id = a.id AND g.status = 'active' AND g.valid_from <= $4
+                 AND (g.expires_at IS NULL OR g.expires_at > $4)
+             ) < s.threshold_credits
+             AND v.kind = 'one_time' AND v.grant_period = 'permanent' AND v.currency = 'usd'
+             AND v.status = 'active' AND v.effective_at <= $4
+             AND (v.expires_at IS NULL OR v.expires_at > $4)
+           ON CONFLICT DO NOTHING
+           RETURNING
+           """ <> @job_fields,
+           [account_id, id, key, now]
+         ).rows do
+      [row] -> {:ok, job(row)}
+      [] -> :not_claimed
+    end
+  end
+
   defp check(org_id, key) do
     with {:ok, job} <- claim(org_id, key),
          {:ok, org} <- Orgs.get_org(org_id),
@@ -61,7 +234,7 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
 
   @doc "Reconcile one aged processing job per cycle scheduler tick."
   def recover do
-    supervisor = BridgeForTeams.TaskSupervisor
+    supervisor = @task_supervisor
 
     if SystemsRuntime.Proc.whereis(supervisor) do
       SystemsRuntime.TaskSupervisor.start_child(supervisor, &recover_one/0)
@@ -70,13 +243,17 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
 
   @doc false
   def recover_one do
-    with {:ok, job} <- claim_recovery(),
-         {:ok, org} <- Orgs.get_org(job.org_id) do
-      resume(org, job)
+    with {:ok, job} <- claim_recovery() do
+      recover_job(job)
     else
       :not_claimed -> :ok
-      {:error, _} = error -> error
     end
+  end
+
+  defp recover_job(%{org_id: nil} = job), do: resume(nil, job)
+
+  defp recover_job(job) do
+    with {:ok, org} <- Orgs.get_org(job.org_id), do: resume(org, job)
   end
 
   defp claim_recovery do
@@ -90,13 +267,14 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
            UPDATE org_auto_topup_jobs SET updated_at = $1
            WHERE id = (
              SELECT j.id FROM org_auto_topup_jobs j
-             JOIN team_workspace_pools p ON p.org_id = j.org_id
-             JOIN billing_accounts a ON a.id = p.org_billing_account_id
+             LEFT JOIN team_workspace_pools p ON p.org_id = j.org_id
+             LEFT JOIN billing_accounts a ON a.id = p.org_billing_account_id
              WHERE j.status = 'processing' AND j.updated_at <= $2
                AND (j.stripe_payment_intent_id IS NOT NULL OR j.stripe_request_started_at IS NULL
                     OR j.stripe_request_started_at >= $3)
+               AND (j.org_id IS NULL OR a.id IS NOT NULL)
                AND NOT (
-                 a.teams_self_serve AND #{TeamsAccess.self_serve_seat_price_sql()}
+                 COALESCE(a.teams_self_serve, false) AND #{TeamsAccess.self_serve_seat_price_sql()}
                  AND j.stripe_request_started_at IS NOT NULL
                  AND j.stripe_payment_intent_id IS NULL
                  AND j.failure_code IS NOT DISTINCT FROM 'stripe_outcome_unknown'
@@ -117,6 +295,8 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
       apply_intent_result(org, job, intent)
     end
   end
+
+  defp resume(nil, job), do: resume_unsettled(nil, job)
 
   defp resume(org, job) do
     case TeamsAccess.self_serve_seat_price_synced?(org.billing_account_id) do
@@ -206,6 +386,52 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
     end
   end
 
+  defp check_live_settings(nil, job) do
+    now = SystemsClock.utc_now()
+    start = DateTime.new!(Date.new!(now.year, now.month, 1), ~T[00:00:00])
+    next = DateTime.shift(start, month: 1)
+
+    case SQL.query!(
+           repo(),
+           """
+           SELECT s.enabled, s.payment_method_id, s.pack_version, s.threshold_credits,
+                  s.monthly_cap_credits,
+                  (SELECT COALESCE(SUM(amount_credits), 0)::bigint FROM org_auto_topup_jobs
+                   WHERE org_id IS NULL AND pool_billing_account_id = s.billing_account_id
+                     AND status = 'succeeded' AND updated_at >= $2 AND updated_at < $3)
+           FROM billing_auto_topup_settings s WHERE s.billing_account_id = $1
+           """,
+           [job.pool_id, start, next]
+         ).rows do
+      [[true, method, pack, threshold, cap, spent]]
+      when method == job.method and pack == job.pack_version ->
+        balance = TeamWorkspacePools.pool_balance_at(repo(), SQL, job.pool_id, now)
+
+        SQL.query!(
+          repo(),
+          "UPDATE org_auto_topup_jobs SET triggered_balance_credits = $2 WHERE id = $1",
+          [job.id, balance]
+        )
+
+        cond do
+          balance >= threshold ->
+            {:skip, job, "balance_above_threshold"}
+
+          spent + job.credits > cap ->
+            {:skip, job, "monthly_cap_reached"}
+
+          personal_customer(job.pool_id) != {:ok, job.customer} ->
+            {:skip, job, "settings_changed"}
+
+          true ->
+            :ok
+        end
+
+      _ ->
+        {:skip, job, "settings_changed"}
+    end
+  end
+
   defp check_live_settings(org, job) do
     now = SystemsClock.utc_now()
     balance = TeamWorkspacePools.pool_balance_at(repo(), SQL, job.pool_id, now)
@@ -251,6 +477,8 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
     end
   end
 
+  defp pay(nil, job), do: check_card_and_pay(nil, job)
+
   defp pay(org, job) do
     case TeamsAccess.self_serve_seat_price_synced?(org.billing_account_id) do
       {:ok, true} when is_nil(job.started_at) -> skip_unsent_self_serve(job)
@@ -276,6 +504,30 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
     end
   end
 
+  defp start_request(%{org_id: nil} = job) do
+    now = SystemsClock.utc_now()
+    earliest_retry = DateTime.add(now, -@max_retry_age_seconds, :second)
+
+    SQL.query!(
+      repo(),
+      """
+      UPDATE org_auto_topup_jobs j
+      SET stripe_request_started_at = COALESCE(j.stripe_request_started_at, $2), updated_at = $2
+      FROM billing_auto_topup_settings s
+      JOIN billing_accounts a ON a.id = s.billing_account_id AND a.status = 'active'
+      JOIN billing_provider_customers c ON c.billing_account_id = a.id
+        AND c.provider = 'stripe' AND c.provider_context = 'default' AND c.status = 'active'
+      WHERE j.id = $1 AND j.org_id IS NULL AND j.status = 'processing'
+        AND j.stripe_payment_intent_id IS NULL
+        AND (j.stripe_request_started_at IS NULL OR j.stripe_request_started_at >= $3)
+        AND s.billing_account_id = j.pool_billing_account_id AND s.enabled
+        AND s.payment_method_id = j.stripe_payment_method_id AND s.pack_version = j.pack_version
+        AND c.provider_customer_id = j.stripe_customer_id
+      """,
+      [job.id, now, earliest_retry]
+    ).num_rows == 1
+  end
+
   defp start_request(job) do
     now = SystemsClock.utc_now()
     earliest_retry = DateTime.add(now, -@max_retry_age_seconds, :second)
@@ -298,10 +550,7 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
   end
 
   defp request_payment(org, job) do
-    metadata =
-      org
-      |> OrgTopup.metadata("org_auto_topup")
-      |> Map.put("auto_topup_job_id", job.id)
+    metadata = org |> payment_metadata(job) |> Map.put("auto_topup_job_id", job.id)
 
     params = %{
       amount: job.cents,
@@ -331,6 +580,12 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
         unknown_outcome(job)
     end
   end
+
+  defp payment_metadata(nil, job) do
+    %{"surface" => "comma", "kind" => "personal_auto_topup", "billing_account_id" => job.pool_id}
+  end
+
+  defp payment_metadata(org, _job), do: OrgTopup.metadata(org, "org_auto_topup")
 
   defp apply_intent_result(org, job, %{"id" => pi, "status" => "succeeded"}) do
     record_intent(job, pi)
@@ -375,6 +630,23 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
     end
   end
 
+  def prepare_personal_event(type, intent, event_id) do
+    with %{"auto_topup_job_id" => id, "billing_account_id" => account_id}
+         when is_binary(id) and is_binary(account_id) <- intent["metadata"],
+         [row] <-
+           SQL.query!(
+             repo(),
+             "SELECT " <>
+               @job_fields <>
+               " FROM org_auto_topup_jobs WHERE id = $1 AND pool_billing_account_id = $2 AND org_id IS NULL",
+             [id, account_id]
+           ).rows do
+      prepare_job_event(nil, job(row), type, intent, event_id)
+    else
+      _ -> {:error, :personal_auto_topup_job_missing}
+    end
+  end
+
   defp prepare_job_event(org, job, type, intent, event_id) do
     case intent do
       %{"id" => pi, "customer" => customer, "amount" => cents, "currency" => currency}
@@ -416,7 +688,7 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
 
         true ->
           with {:ok, grant} <-
-                 OrgTopup.issue(org, "automatic", pi, job.credits, payment, event_id) do
+                 issue(org, job, payment, event_id) do
             finish(job, "succeeded", pi, nil)
             {:ok, grant}
           end
@@ -425,6 +697,43 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
   end
 
   defp succeed(_org, _job, _payment, _event_id), do: {:error, :org_auto_topup_payment_mismatch}
+
+  defp issue(nil, job, payment, event_id) do
+    case SQL.query!(
+           repo(),
+           "SELECT product_owner_id FROM billing_accounts WHERE id = $1 AND surface = 'comma' AND product_owner_type = 'workspace'",
+           [job.pool_id]
+         ).rows do
+      [[owner_id]] ->
+        pi = payment.payment_intent_id
+
+        with {:ok, result} <-
+               Subscriptions.issue_one_time_purchase(%{
+                 billing_account_id: job.pool_id,
+                 surface: "comma",
+                 product_owner_type: "workspace",
+                 product_owner_id: owner_id,
+                 package_code: "comma_credits",
+                 package_version: job.pack_version,
+                 source_type: "top_up",
+                 source_id: job.id,
+                 source_event_id: event_id || pi,
+                 idempotency_key: job.key,
+                 provider_payment_intent_id: pi,
+                 valid_from: payment.paid_at
+               }),
+             :ok <- Payments.compensate_initial(payment, event_id || pi) do
+          {:ok, result}
+        end
+
+      [] ->
+        {:error, :personal_auto_topup_account_missing}
+    end
+  end
+
+  defp issue(org, job, payment, event_id),
+    do:
+      OrgTopup.issue(org, "automatic", payment.payment_intent_id, job.credits, payment, event_id)
 
   defp fail_and_notify(org, job, pi, code) do
     case fail(org, job, pi, code) do
@@ -441,22 +750,38 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
       if current.status in ["pending", "processing"] and (is_nil(current.pi) or current.pi == pi) do
         finish(job, "failed", pi, code)
 
-        SQL.query!(
-          repo(),
-          """
-          UPDATE team_workspace_pools SET auto_topup_enabled = false,
-            auto_topup_paused_reason = $2, auto_topup_paused_at = $3, updated_at = $3
-          WHERE org_id = $1
-          """,
-          [org.id, code, SystemsClock.utc_now()]
-        )
-
-        {:ok,
-         %{after_commit_dispatch: %{kind: :org_auto_topup_failed, org_id: org.id, code: code}}}
+        pause_after_failure(org, job, code)
       else
         {:ok, %{ignored: true}}
       end
     end)
+  end
+
+  defp pause_after_failure(nil, job, _code) do
+    SQL.query!(
+      repo(),
+      """
+      UPDATE billing_auto_topup_settings SET enabled = false
+      WHERE billing_account_id = $1 AND payment_method_id = $2 AND pack_version = $3
+      """,
+      [job.pool_id, job.method, job.pack_version]
+    )
+
+    {:ok, %{}}
+  end
+
+  defp pause_after_failure(org, _job, code) do
+    SQL.query!(
+      repo(),
+      """
+      UPDATE team_workspace_pools SET auto_topup_enabled = false,
+        auto_topup_paused_reason = $2, auto_topup_paused_at = $3, updated_at = $3
+      WHERE org_id = $1
+      """,
+      [org.id, code, SystemsClock.utc_now()]
+    )
+
+    {:ok, %{after_commit_dispatch: %{kind: :org_auto_topup_failed, org_id: org.id, code: code}}}
   end
 
   def after_commit(dispatch) do
@@ -540,7 +865,8 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
          method,
          pi,
          status,
-         started_at
+         started_at,
+         pack_version
        ]) do
     %{
       id: id,
@@ -554,7 +880,8 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
       method: method,
       pi: pi,
       status: status,
-      started_at: started_at
+      started_at: started_at,
+      pack_version: pack_version
     }
   end
 

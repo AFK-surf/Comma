@@ -434,7 +434,7 @@ defmodule SalixIM.Provider.IMessage do
         name
         |> Path.basename()
         |> String.replace(~r/[^a-zA-Z0-9._-]/, "_")
-        |> String.slice(0, 160)
+        |> truncate_preserving_ext(160)
 
       locator = [connect["connect_id"], message["message_id"], file["attachment_id"]]
       # This digest is only a collision-resistant file locator, not authorization.
@@ -455,6 +455,20 @@ defmodule SalixIM.Provider.IMessage do
   end
 
   defp accepted_type?(_connect, _type), do: false
+
+  defp truncate_preserving_ext(name, max_chars) do
+    if String.length(name) <= max_chars do
+      name
+    else
+      ext = Path.extname(name)
+
+      if ext != "" and String.length(ext) <= 16 and String.length(ext) < max_chars do
+        String.slice(name, 0, max_chars - String.length(ext)) <> ext
+      else
+        String.slice(name, 0, max_chars)
+      end
+    end
+  end
 
   defp default_name(type) do
     case PhotonIMessage.extension(type) do

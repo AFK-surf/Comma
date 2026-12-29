@@ -17,6 +17,7 @@ export function useThreadNavigation({
   earlier,
   historyReveal,
   historyScope,
+  keptMessageIds,
   layout: {
     canonicalLayout,
     conversationTurns,
@@ -37,6 +38,7 @@ export function useThreadNavigation({
   earlier: EarlierHistory;
   historyReveal: RefObject<PendingHistoryReveal | null>;
   historyScope: string;
+  keptMessageIds: readonly string[];
   layout: TranscriptLayout;
   resolveNewestTurn: () => HTMLElement | null;
   revealTurnHandle: RevealTurnHandle | undefined;
@@ -68,6 +70,7 @@ export function useThreadNavigation({
     draftTimestamp,
     earlier,
     follow,
+    keptMessageIds,
     outgoing,
     pendingUserMessage,
   });

@@ -1,0 +1,117 @@
+// Home's left column at the most it holds: 24 Spaces, 64 widgets in one. What a person does there tells every card and
+// every icon at once, which is no fault (the Tester fails one signal telling 64 readers unless it is said to); and what
+// of the bar does not fit is reached by nothing.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (64 widgets on the first Space, small ones two to a row but each fourth across it; 23 Spaces after it)
+fn hsm_model(w~ : Double = 1440.0, h~ : Double = 900.0) -> comma_app_state::AppModel {
+  let m = hsp_model(w~, h~)
+  let spaces : Array[comma_app_state::HomeSpace] = [comma_app_state::HomeSpace::new("home", "", is_default=true)]
+  for i in 1..<comma_app_state::home_space_limit {
+    spaces.push(comma_app_state::HomeSpace::new("s\{i}", "Space \{i}", icon="airplane"))
+  }
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  for i in 0..<comma_app_state::home_space_widget_limit {
+    widgets.push(hsp_page("p\{i}", i % 4 == 0, i % 4 == 2, "Page \{i}"))
+  }
+  let layout = comma_app_state::HomeLayout::{ key: "w", dismissed: comma_app_state::home_builtins.copy(), dismissed_loops: [], spaces, widgets }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  m
+}
+
+fn hsm_act(m : comma_app_state::AppModel, a : comma_app_state::SpacesAct) -> Unit {
+  m.act(comma_app_state::AppAction::Spaces(a))
+}
+
+test "home spaces at the most: 64 widgets arranged, carried, sized and taken off, and 24 Spaces turned, at once and with no fault" {
+  let m = hsm_model()
+  let t = hsp_app(m)
+  debug_assert(m.home_widgets("home").length() == comma_app_state::home_space_widget_limit && m.spaces_home.layout.get().spaces.length() == comma_app_state::home_space_limit, "all there")
+  let still = fn(what : String) {
+    t.run_for(900.0)
+    debug_assert(t.fanout_faults().length() == 0, what + ": " + t.fanout_faults().join(" | "))
+    debug_assert(t.unseen_press_faults().length() == 0, what + ": " + t.unseen_press_faults().join(" | "))
+  }
+  still("as it opens")
+  for on in [true, false] {
+    hsm_act(m, comma_app_state::SpacesAct::SpacesEditing(on))
+    still("arranging: \{on}")
+  }
+  // (one in the hand, over another, and let go)
+  let (x, y) = hsp_middle(hsp_rect(t, "Page 1"))
+  let (tx, ty) = hsp_middle(hsp_rect(t, "Page 2"))
+  t.press_at(x, y)
+  for i in 1..<13 {
+    t.hold_move(x + (tx - x) * i.to_double() / 12.0 + 6.0, y + (ty - y) * i.to_double() / 12.0)
+    t.frame()
+  }
+  t.release(tx, ty)
+  still("carried")
+  hsm_act(m, comma_app_state::SpacesAct::SpacesResize("p1", comma_app_state::WidgetSize::Large))
+  still("sized")
+  hsm_act(m, comma_app_state::SpacesAct::SpacesRemove("p1", "Page 1"))
+  still("taken off")
+  // (every Space in turn, then to the far end and back)
+  for i in 1..<comma_app_state::home_space_limit {
+    hsm_act(m, comma_app_state::SpacesAct::SpacesStep(1))
+    t.run_for(120.0)
+    debug_assert(m.spaces_home.active.get() == "s\{i}", "the next one")
+  }
+  still("at the last")
+  hsm_act(m, comma_app_state::SpacesAct::SpacesOpen("home"))
+  still("and back")
+  // (a theme tried is every Space's to read)
+  hsm_act(m, comma_app_state::SpacesAct::SpacesTry(Some(("home", comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), points: [(0.3, 0.4)] }))))
+  still("a theme tried")
+  hsm_act(m, comma_app_state::SpacesAct::SpacesTry(None))
+  for pane in [comma_app_state::SpacesPane::PaneDecide, comma_app_state::SpacesPane::PaneNewSpace, comma_app_state::SpacesPane::PaneWidgets] {
+    hsm_act(m, comma_app_state::SpacesAct::SpacesPaneAct(pane))
+    still("what is pushed over it")
+  }
+  t.dispose()
+}
+
+test "home spaces at the most: a new widget with nowhere to stand is not asked for, says why, and keeps its words" {
+  let m = hsm_model()
+  let t = hsp_app(m)
+  t.click(view::Role::Button, label=msg("home_space_add"))
+  t.run_for(400.0)
+  hsp_pick(t, "home_widget_new")
+  t.run_for(700.0)
+  t.type_text("Rain?")
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  debug_assert(m.home_widgets("home").length() == comma_app_state::home_space_widget_limit && m.writes_about("home") == Some("") && t.field_words() == "Rain?", "not asked for: " + t.field_words())
+  debug_assert(fr_shows(t, msg("home_widget_space_full", args=[("space", msg("nav_home"))])), "why is said")
+  t.dispose()
+}
+
+test "home spaces at the most: a card's menu opens and closes over 64 cards with no fault, by its card alone" {
+  let m = hsm_model()
+  let t = hsp_app(m)
+  t.run_for(900.0)
+  let none = t.drawn_glass().length()
+  for name in ["Page 1", "Page 2", "Page 1"] {
+    hsp_menu(t, name)
+    debug_assert(t.query(view::Role::MenuItem, label=msg("home_widget_reply")) is Some(_) && t.drawn_glass().length() == none + 1, "open: " + name)
+    debug_assert(t.fanout_faults().length() == 0, "opened: " + t.fanout_faults().join(" | "))
+    t.key(ui::key_escape)
+    t.run_for(900.0)
+    debug_assert(t.query(view::Role::MenuItem, label=msg("home_widget_reply")) is None && t.drawn_glass().length() == none, "closed: " + name)
+    debug_assert(t.fanout_faults().length() == 0, "closed: " + t.fanout_faults().join(" | "))
+  }
+  t.dispose()
+}
+
+test "home spaces at the most: trailing New widget card hidden at 64 widgets" {
+  let m = hsm_model()
+  let t = hsp_app(m)
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_widget_new")) is None, "trailing New widget button must be hidden at 64 widgets")
+  t.dispose()
+}

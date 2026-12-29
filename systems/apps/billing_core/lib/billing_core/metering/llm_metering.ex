@@ -2,10 +2,14 @@ defmodule BillingCore.LLMMetering do
   @moduledoc """
   Production LLM metering adapter used by SalixAgent.LLMMetering.
 
-  Production calls hand off usage to a bounded ETS buffer without waiting for
-  ClickHouse or charging. Graceful shutdown drains within the worker budget.
-  Crashes can lose buffered usage. Retries retain the same billing source key.
+  Production calls hand off analytics and authoritative Postgres charging to
+  separate bounded ETS buffers without waiting for ClickHouse or charging.
+  ClickHouse analytics writes are best-effort and never block Postgres debits.
+  Graceful shutdown drains within the worker budget. Crashes can lose buffered
+  usage. Retries retain the same billing source key.
   """
+
+  require Logger
 
   def before_llm_call(fact) when is_map(fact) do
     account_id = billing_account_id(fact)
@@ -21,30 +25,35 @@ defmodule BillingCore.LLMMetering do
                action: :start,
                provider: provider(fact),
                sku: sku(fact),
+               catalog_model: catalog_model(fact),
+               channel: get_nested(fact, :channel),
                mode: :enforce,
                repo: fact[:repo] || fact["repo"],
                sql_runner: fact[:sql_runner] || fact["sql_runner"],
                estimated_credits:
                  if(free?,
                    do: 0,
-                   else: max(fact[:estimated_credits] || fact["estimated_credits"] || 1, 1)
+                   else: estimated_credits(fact, account_id)
                  ),
                typed_sink: fact[:fee_control_typed_sink] || fact["fee_control_typed_sink"],
                row_context: fee_context(fact),
                source: "llm_metering",
                source_key: "fee:llm:#{source_key(fact)}",
-               settlement: settlement(fact),
-               force_refresh:
-                 fact[:force_refresh] || fact["force_refresh"] || fee_env(:force_refresh),
-               probe: fact[:probe] || fact["probe"],
-               probe_rate: fact[:probe_rate] || fact["probe_rate"] || fee_env(:probe_rate)
+               settlement: settlement(fact)
              }) do
         case result do
           {:ok, %{allowed?: true} = decision} when free? ->
             {:ok, Map.put(decision, :billing_exemption, "free_router_model")}
 
           {:ok, %{allowed?: true} = decision} ->
-            {:ok, decision}
+            if skip_pricing_check?(fact, decision) do
+              {:ok, decision}
+            else
+              case check_route_pricing(fact) do
+                :ok -> {:ok, decision}
+                {:error, {:billing_unavailable, _denial}} = refused -> refused
+              end
+            end
 
           {:ok, decision} ->
             {:error, {:billing_unavailable, decision}}
@@ -60,6 +69,45 @@ defmodule BillingCore.LLMMetering do
     exception -> {:error, {exception.__struct__, Exception.message(exception)}}
   catch
     kind, reason -> {:error, {kind, reason}}
+  end
+
+  defp estimated_credits(fact, account_id) do
+    case fact[:estimated_credits] || fact["estimated_credits"] do
+      nil ->
+        estimate_tokens(fact, account_id)
+
+      explicit ->
+        max(explicit, 1)
+    end
+  end
+
+  defp estimate_tokens(fact, account_id) do
+    input = int_field(fact, :input_tokens) || int_field(fact, :estimated_input_tokens)
+    output = int_field(fact, :max_output_tokens) || int_field(fact, :max_tokens)
+
+    if is_integer(input) and input >= 0 and is_integer(output) and output >= 0 do
+      {pricing_provider, pricing_sku, _vendor} =
+        BillingCore.Pricing.llm_identity(catalog_id(fact), provider(fact), sku(fact))
+
+      BillingCore.FeeControl.estimate_list_credits(
+        %{
+          billing_account_id: account_id,
+          provider: pricing_provider,
+          sku: pricing_sku,
+          resource_kind: :llm,
+          repo: fact[:repo] || fact["repo"],
+          sql_runner: fact[:sql_runner] || fact["sql_runner"],
+          catalog: fact[:catalog] || fact["catalog"],
+          at: fact[:at] || fact["at"]
+        },
+        [
+          %{component: :input, meter_unit: :token, quantity: input},
+          %{component: :output, meter_unit: :token, quantity: output}
+        ]
+      )
+    else
+      1
+    end
   end
 
   @doc """
@@ -81,16 +129,104 @@ defmodule BillingCore.LLMMetering do
     kind, reason -> {:error, {kind, reason}}
   end
 
+  @doc """
+  Verifies that an LLM route `(provider, sku)` has complete active token
+  pricing coverage before dispatch. Fails closed on missing pricing
+  (`"pricing_unavailable"`) or lookup failure (`"pricing_lookup_unavailable"`).
+  """
+  @spec check_route_pricing(map()) :: :ok | {:error, {:billing_unavailable, map()}}
+  def check_route_pricing(route) when is_map(route) do
+    {route_provider, route_sku, _vendor} =
+      BillingCore.Pricing.llm_identity(catalog_id(route), provider(route), sku(route))
+
+    opts =
+      []
+      |> maybe_put_route_opt(:repo, route)
+      |> maybe_put_route_opt(:sql_runner, route)
+      |> maybe_put_route_opt(:catalog, route)
+      |> maybe_put_route_opt(:at, route)
+      |> maybe_put_route_opt(:model_meta, route)
+      |> maybe_put_route_opt(:cache, route)
+      |> maybe_put_route_opt(:cache_ttl_ms, route)
+
+    case BillingCore.PricingCoverage.check_llm_route(route_provider, route_sku, opts) do
+      {:ok, %{complete?: true}} ->
+        :ok
+
+      {:ok, %{complete?: false, missing_components: missing}} ->
+        {:error, {:billing_unavailable, pricing_denial(route, "pricing_unavailable", missing)}}
+
+      {:error, :pricing_lookup_unavailable} ->
+        {:error, {:billing_unavailable, pricing_denial(route, "pricing_lookup_unavailable", nil)}}
+    end
+  rescue
+    _exception ->
+      {:error, {:billing_unavailable, pricing_denial(route, "pricing_lookup_unavailable", nil)}}
+  catch
+    _kind, _reason ->
+      {:error, {:billing_unavailable, pricing_denial(route, "pricing_lookup_unavailable", nil)}}
+  end
+
+  defp skip_pricing_check?(fact, decision) do
+    settlement(fact) == "record" or
+      Map.get(decision, :reason) == "allowed_unlimited" or
+      fact[:platform_route] == true or
+      fact["platform_route"] == true or
+      (fact[:model_purpose] || fact["model_purpose"]) in [
+        :decision,
+        "decision",
+        :billing_probe,
+        "billing_probe"
+      ] or
+      sku(fact) in ["llm-call", "runtime-minimum"] or
+      (provider(fact) == "runtime" and sku(fact) == "llm")
+  end
+
+  defp pricing_denial(route, reason, missing) do
+    base = %{
+      allowed?: false,
+      reason: reason,
+      billing_account_id: billing_account_id(route),
+      resource_kind: :llm,
+      provider: provider(route),
+      sku: sku(route),
+      settlement: settlement(route)
+    }
+
+    if is_list(missing) and missing != [] do
+      Map.put(base, :missing_components, missing)
+    else
+      base
+    end
+  end
+
+  defp maybe_put_route_opt(opts, key, route) do
+    case Map.fetch(route, key) do
+      {:ok, value} when not is_nil(value) ->
+        Keyword.put(opts, key, value)
+
+      _ ->
+        case Map.fetch(route, Atom.to_string(key)) do
+          {:ok, value} when not is_nil(value) -> Keyword.put(opts, key, value)
+          _ -> opts
+        end
+    end
+  end
+
   def after_llm_call(fact) when is_map(fact) do
     row = usage_row(fact)
 
-    if match?(%BillingCore.State{}, fact[:state] || fact["state"]) do
-      deliver(row, fact)
-    else
-      SalixAnalytics.TypedSinkWorker.enqueue([%{row: row, fact: delivery_fact(fact)}],
-        server: BillingCore.Metering.LLMUsageWorker
-      )
-    end
+    entry =
+      if sink(fact) == SalixAnalytics.TypedSinkWorker do
+        _ = enqueue_analytics(row, fact)
+        %{row: row, fact: delivery_fact(fact), analytics_dispatched: true}
+      else
+        %{row: row, fact: delivery_fact(fact)}
+      end
+
+    SalixAnalytics.TypedSinkWorker.enqueue([entry],
+      server: BillingCore.Metering.LLMUsageWorker
+    )
   rescue
     exception -> {:error, {exception.__struct__, Exception.message(exception)}}
   catch
@@ -102,12 +238,122 @@ defmodule BillingCore.LLMMetering do
 
   @doc false
   def deliver(row, fact) do
-    with {:ok, _} <- sink(fact).insert([row]), do: charge(fact)
+    result = charge(fact)
+    _ = emit_analytics(row, fact)
+    result
   rescue
     exception -> {:error, {exception.__struct__, Exception.message(exception)}}
   catch
     kind, reason -> {:error, {kind, reason}}
   end
+
+  @doc false
+  def deliver_charge(fact) do
+    charge(fact)
+  rescue
+    exception -> {:error, {exception.__struct__, Exception.message(exception)}}
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
+  defp enqueue_analytics(row, fact) do
+    case SalixAnalytics.TypedSinkWorker.enqueue([row]) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "llm metering analytics enqueue failed source_key=#{inspect(source_key(fact))} reason=#{inspect(reason)}"
+        )
+
+        emit_analytics_failure_telemetry(fact)
+        :ok
+    end
+  rescue
+    exception ->
+      Logger.warning(
+        "llm metering analytics enqueue raised source_key=#{inspect(source_key(fact))} error=#{inspect(exception.__struct__)}"
+      )
+
+      emit_analytics_failure_telemetry(fact)
+      :ok
+  catch
+    kind, reason ->
+      Logger.warning(
+        "llm metering analytics enqueue exited source_key=#{inspect(source_key(fact))} kind=#{inspect(kind)} reason=#{inspect(reason)}"
+      )
+
+      emit_analytics_failure_telemetry(fact)
+      :ok
+  end
+
+  defp emit_analytics(row, fact) do
+    case sink(fact) do
+      false ->
+        :ok
+
+      nil ->
+        :ok
+
+      SalixAnalytics.TypedSinkWorker ->
+        enqueue_analytics(row, fact)
+
+      sink_mod ->
+        case sink_mod.insert([row]) do
+          {:ok, _} ->
+            :ok
+
+          other ->
+            Logger.warning(
+              "llm metering analytics write failed source_key=#{inspect(source_key(fact))} reason=#{inspect(other)}"
+            )
+
+            emit_analytics_failure_telemetry(fact)
+            :ok
+        end
+    end
+  rescue
+    exception ->
+      Logger.warning(
+        "llm metering analytics write raised source_key=#{inspect(source_key(fact))} error=#{inspect(exception.__struct__)}"
+      )
+
+      emit_analytics_failure_telemetry(fact)
+      :ok
+  catch
+    kind, reason ->
+      Logger.warning(
+        "llm metering analytics write exited source_key=#{inspect(source_key(fact))} kind=#{inspect(kind)} reason=#{inspect(reason)}"
+      )
+
+      emit_analytics_failure_telemetry(fact)
+      :ok
+  end
+
+  defp emit_analytics_failure_telemetry(fact) do
+    SystemsRuntime.Telemetry.execute(
+      [:billing, :operation, :stop],
+      %{duration: 0},
+      %{
+        surface: normalize_telemetry_surface(surface(fact)),
+        operation: "analytics_write",
+        provider: "clickhouse",
+        outcome: "error"
+      }
+    )
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp normalize_telemetry_surface(value) when value in ["bridge", "bft", :bridge, :bft],
+    do: "bft"
+
+  defp normalize_telemetry_surface(value) when value in ["comma", :comma], do: "comma"
+  defp normalize_telemetry_surface(value) when value in ["salix", :salix], do: "salix"
+  defp normalize_telemetry_surface(value) when value in ["system", :system], do: "system"
+  defp normalize_telemetry_surface(_value), do: "other"
 
   # Only billing facts enter the queue. Never buffer credentials,
   # provider options, content, runtime modules, or caller process state.
@@ -117,6 +363,9 @@ defmodule BillingCore.LLMMetering do
       source_key: source_key(fact),
       provider: provider(fact),
       sku: sku(fact),
+      catalog_model: catalog_model(fact),
+      catalog_id: catalog_id(fact),
+      channel: get_nested(fact, :channel),
       metered_at: metered_at(fact),
       usage:
         Map.new(usage_components(fact), fn component ->
@@ -152,7 +401,6 @@ defmodule BillingCore.LLMMetering do
 
   defp charge(fact) do
     account_id = billing_account_id(fact)
-    state = fact[:state] || fact["state"]
 
     cond do
       fact[:billing_exemption] == "free_router_model" or tenant_funded?(fact) ->
@@ -161,40 +409,24 @@ defmodule BillingCore.LLMMetering do
       not present?(account_id) ->
         :ok
 
-      match?(%BillingCore.State{}, state) ->
-        BillingCore.Charges.charge_meter_event(%{
-          state: state,
-          resource_kind: :llm,
-          billing_account_id: account_id,
-          source_key: source_key(fact),
-          provider: provider(fact),
-          sku: sku(fact),
-          metered_at: metered_at(fact),
-          meter_components: usage_components(fact),
-          typed_sink: fact[:charge_typed_sink] || fact["charge_typed_sink"],
-          owner_snapshot: owner_snapshot(fact),
-          surface: surface(fact),
-          product_owner_type: product_owner_type(fact),
-          product_owner_id: product_owner_id(fact),
-          tenant_id: tenant_id(fact),
-          group_id: group_id(fact),
-          entrypoint: entrypoint(fact),
-          actor_type: actor_type(fact),
-          settlement: settlement(fact)
-        })
-
       usage_components(fact) == [] ->
         :ok
 
       true ->
+        {pricing_provider, pricing_sku, ledger_provider} =
+          BillingCore.Pricing.llm_identity(catalog_id(fact), provider(fact), sku(fact))
+
         BillingCore.RepoCharges.charge_meter_event(%{
           repo: fact[:repo] || fact["repo"],
           sql_runner: fact[:sql_runner] || fact["sql_runner"],
           resource_kind: "llm",
           billing_account_id: account_id,
           source_key: source_key(fact),
-          provider: provider(fact),
-          sku: sku(fact),
+          provider: pricing_provider,
+          sku: pricing_sku,
+          ledger_provider: ledger_provider,
+          catalog_model: catalog_model(fact),
+          channel: get_nested(fact, :channel),
           metered_at: metered_at(fact),
           meter_components: usage_components(fact),
           owner_snapshot: owner_snapshot(fact),
@@ -231,6 +463,7 @@ defmodule BillingCore.LLMMetering do
           billing_account_id: billing_account_id(fact),
           tenant_id: tenant_id(fact),
           salix_agent_id: fact[:salix_agent_id],
+          catalog_id: catalog_id(fact),
           provider: provider(fact),
           sku: sku(fact)
         })
@@ -239,20 +472,19 @@ defmodule BillingCore.LLMMetering do
 
   # The hosted model allowance (docs/billing-models.md#hosted-model-allowance)
   # runs before the fee check, through the same policy port. A policy module
-  # without `admit_model/1` admits every model. The in-memory `State` engine
-  # has no policy store. A refused model is a denial; a policy that cannot be
-  # read refuses the call and may be retried.
+  # without `admit_model/1` admits every model. A refused model is a denial; a
+  # policy that cannot be read refuses the call and may be retried.
   defp admit_hosted_model(fact, account_id) do
     policy = SystemsRuntime.get_env(:billing_core, :llm_billing_policy)
 
     if is_atom(policy) and not is_nil(policy) and Code.ensure_loaded?(policy) and
-         function_exported?(policy, :admit_model, 1) and
-         not match?(%BillingCore.State{}, fact[:state] || fact["state"]) do
+         function_exported?(policy, :admit_model, 1) do
       case policy.admit_model(%{
              billing_account_id: account_id,
              model_purpose: fact[:model_purpose] || fact["model_purpose"],
              provider: provider(fact),
              model: request_model(fact),
+             catalog_id: catalog_id(fact),
              settlement: settlement(fact),
              repo: fact[:repo] || fact["repo"],
              sql_runner: fact[:sql_runner] || fact["sql_runner"]
@@ -273,6 +505,30 @@ defmodule BillingCore.LLMMetering do
       end
     else
       :ok
+    end
+  end
+
+  defp catalog_id(fact), do: fact[:catalog_id] || fact["catalog_id"]
+
+  # The catalog model that the route serves, for the grant's credit multiplier
+  # (`BillingCore.Entitlements.Policy.credit_multiplier/4`). It is nil when the
+  # policy port does not map routes or the route has no catalog model.
+  defp catalog_model(fact) do
+    policy = SystemsRuntime.get_env(:billing_core, :llm_billing_policy)
+
+    cond do
+      is_binary(catalog_id(fact)) ->
+        catalog_id(fact)
+
+      is_binary(fact[:catalog_model]) ->
+        fact[:catalog_model]
+
+      is_atom(policy) and not is_nil(policy) and Code.ensure_loaded?(policy) and
+          function_exported?(policy, :catalog_model, 2) ->
+        policy.catalog_model(provider(fact), request_model(fact))
+
+      true ->
+        nil
     end
   end
 
@@ -645,13 +901,13 @@ defmodule BillingCore.LLMMetering do
 
   defp ms_to_datetime(_), do: nil
 
+  defp sink(%{typed_sink: false}), do: nil
+  defp sink(%{"typed_sink" => false}), do: nil
+
   defp sink(fact) do
     fact[:typed_sink] || fact["typed_sink"] ||
       SystemsRuntime.get_env(:billing_core, :llm_typed_sink, SalixAnalytics.TypedSinkWorker)
   end
-
-  defp fee_env(key),
-    do: SystemsRuntime.get_env(:billing_core, :fee_control, []) |> Keyword.get(key)
 
   defp present?(value), do: is_binary(value) and String.trim(value) != ""
   defp present_text?(value), do: is_binary(value) and String.trim(value) != ""

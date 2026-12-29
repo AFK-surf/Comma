@@ -96,6 +96,66 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
              ~r/secret-token-xyz|tenant-secret|secret-client|secret-kind|evil-os|privateprivate|1\.0-pion/
   end
 
+  @tag :client_sessions
+  test "station mesh and client relay counters start at zero and keep hostile labels finite" do
+    initial = TelemetryMetricsPrometheus.Core.scrape(@reporter)
+
+    for kind <- ~w(credential relay_ticket stations_me),
+        outcome <- ~w(ok rate_limited unavailable error),
+        {variant, platform} <- [{"pion", "macos"}, {"other", "web"}, {"unknown", "unknown"}] do
+      assert initial =~
+               ~s(comma_product_station_mesh_requests_total{kind="#{kind}",outcome="#{outcome}",platform="#{platform}",variant="#{variant}"} 0)
+    end
+
+    for outcome <- ~w(registered registration_refused closed_silent closed_renew
+                      closed_not_member closed_peer other) do
+      assert initial =~
+               ~s(comma_product_client_relay_sessions_total{outcome="#{outcome}",platform="macos",variant="pion"} 0)
+    end
+
+    for outcome <- ~w(invalid_ticket unavailable) do
+      assert initial =~
+               ~s(comma_product_client_relay_sessions_total{outcome="#{outcome}",platform="unknown",variant="unknown"} 0)
+    end
+
+    for reason <- ~w(rate_limit node_budget mailbox_full) do
+      assert initial =~ ~s(comma_product_client_relay_drops_total{reason="#{reason}"} 0)
+    end
+
+    for {header, variant, platform} <- [
+          {"electron/macos/2.0.0-pion.9", "pion", "macos"},
+          {"electron/windows/1.0.8", "electron", "windows"},
+          {"electron/evil-os/1.0.8", "electron", "other"},
+          {"ios/ios/1.0", "other", "ios"},
+          {"web/macos/1.0", "other", "web"},
+          {"web", "other", "web"},
+          {"tenant-secret/evil-os/1.0-pion", "other", "other"},
+          {"", "unknown", "unknown"},
+          {nil, "unknown", "unknown"}
+        ] do
+      assert CommaProduct.Telemetry.mesh_client(header) == %{variant: variant, platform: platform}
+    end
+
+    hostile = %{variant: "secret-client", platform: "evil-os"}
+    CommaProduct.Telemetry.emit_station_mesh_request("secret-kind", hostile, "secret-outcome")
+    CommaProduct.Telemetry.emit_client_relay_session(hostile, "secret-outcome")
+
+    SystemsRuntime.Telemetry.execute([:comma_product, :client_relay, :drop], %{count: 1}, %{
+      reason: "secret-reason"
+    })
+
+    scrape = TelemetryMetricsPrometheus.Core.scrape(@reporter)
+
+    assert scrape =~
+             ~s(comma_product_station_mesh_requests_total{kind="other",outcome="other",platform="other",variant="other"} 1)
+
+    assert scrape =~
+             ~s(comma_product_client_relay_sessions_total{outcome="other",platform="other",variant="other"} 1)
+
+    assert scrape =~ ~s(comma_product_client_relay_drops_total{reason="other"} 1)
+    refute scrape =~ ~r/secret-|evil-os/
+  end
+
   test "miniskill metrics expose counts without instruction content or source identities" do
     for outcome <- ["selected", "private-error"] do
       Salix.Telemetry.emit_miniskill(

@@ -13,6 +13,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
 
   alias CommaWeb.{
     ProactiveAttentionSource,
+    ProactiveMoment,
     ProactiveNotebook,
     ProactiveOtpFastPath,
     ProactiveTrust,
@@ -159,7 +160,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
   def matched_scope_rule(_matter, _scope_rules, _now_ms), do: :none
 
   defp scope_rule_exempt?(item, now_ms) do
-    item["pool"] == "code" or
+    item["pool"] in ~w(code prep) or
       item["meeting_prep"] == true or
       item["relationship"] == "upcoming_meeting_prep" or
       (is_integer(now_ms) and
@@ -234,6 +235,9 @@ defmodule CommaWeb.ProactiveCheck.Screening do
   def bypass_jev_pregate?(matter) do
     cond do
       matter["meeting_prep"] == true ->
+        true
+
+      ProactiveAttentionSource.native_moment_calendar_event?(matter) ->
         true
 
       prior_wakeup?(matter) ->
@@ -562,7 +566,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
             "resolved" =>
               "The asked matter itself was already answered, resolved, recovered, or closed in thread context (not merely an unrelated merge or update)",
             "unclear" =>
-              "Complex cross-source reasoning, date arithmetic, or uncertainty requiring full LLM screening"
+              "Complex cross-source reasoning, date arithmetic, a verified human moment for the owner (personal celebration, high-stakes good-news relief, upcoming flight/OOO transition, owner-trusted loved-one milestone, or portrait-matched rare delight), or uncertainty requiring full LLM screening"
           }
         }
       }
@@ -1043,11 +1047,30 @@ defmodule CommaWeb.ProactiveCheck.Screening do
         opts
       )
       when is_binary(decision) do
+    timezone = Keyword.get(opts, :timezone)
+    signal_only? = QuietHours.signal_only?(matter)
+
+    moment_kind =
+      case ProactiveMoment.resolve_eligible(answer, matter, opts) do
+        {:ok, kind} -> kind
+        :none -> nil
+      end
+
     # An answer without a role keeps the earlier behavior: the owner must act.
+    # Valid human moments are never actionable obligations (`act`).
     role =
-      if answer["role"] in RecommendationRenderer.attention_roles(),
-        do: answer["role"],
-        else: "act"
+      cond do
+        is_binary(moment_kind) ->
+          if ProactiveAttentionSource.confirmed_calendar_matter?(matter),
+            do: "calendar",
+            else: "reference"
+
+        answer["role"] in RecommendationRenderer.attention_roles() ->
+          answer["role"]
+
+        true ->
+          "act"
+      end
 
     reason =
       if is_binary(answer["reason"]), do: String.slice(String.trim(answer["reason"]), 0, 400)
@@ -1058,12 +1081,18 @@ defmodule CommaWeb.ProactiveCheck.Screening do
          do: answer["quietReason"],
          else: nil
 
-    signal_only? = QuietHours.signal_only?(matter)
     code_cleared_on_signal? = (signal_only? or decision == "signal") and answer["code"] == true
+
+    moment_timing =
+      if is_binary(moment_kind) do
+        ProactiveMoment.classify_timing(moment_kind, matter, answer, now, timezone)
+      else
+        :none
+      end
 
     assessment =
       answer
-      |> assessment(matters, matter, now, Keyword.get(opts, :timezone))
+      |> assessment(matters, matter, now, timezone)
       |> Map.put("role", role)
       |> then(&if(signal_only? or decision == "signal", do: Map.put(&1, "code", false), else: &1))
       |> then(&if(code_cleared_on_signal?, do: Map.put(&1, "code_expiry_guard", true), else: &1))
@@ -1081,10 +1110,44 @@ defmodule CommaWeb.ProactiveCheck.Screening do
           else: &1
         )
       )
+      |> ProactiveMoment.apply_assessment(moment_kind, moment_timing, answer)
       |> then(&if(quiet_reason, do: Map.put(&1, "quiet_reason", quiet_reason), else: &1))
       |> then(&if(reason, do: Map.put(&1, "reason", reason), else: &1))
 
     message = String.trim(if is_binary(answer["message"]), do: answer["message"], else: "")
+
+    # Server owns human-moment timing windows end-to-end: when an unmuted,
+    # non-repeat human moment is inside its active window (`{:now, ...}`),
+    # promote `briefing` -> `interrupt` so the model never has to guess server
+    # lead windows (such as evening-before pull for early-morning flights or
+    # 2-day loved-one heads-ups). Every moment routes to Home Router, so
+    # falling back to `reason`/`title` when `message` was omitted only feeds
+    # the internal handoff summary, never raw user-facing copy.
+    promoted_fallback_message =
+      cond do
+        message != "" ->
+          message
+
+        is_binary(reason) and reason != "" ->
+          reason
+
+        is_binary(matter["title"]) and String.trim(matter["title"]) != "" ->
+          String.trim(matter["title"])
+
+        true ->
+          ""
+      end
+
+    moment_promoted? =
+      match?({:now, _, _}, moment_timing) and
+        decision == "briefing" and
+        answer["repeats"] != true and
+        is_nil(quiet_reason) and
+        promoted_fallback_message != ""
+
+    model_decision = decision
+    decision = if(moment_promoted?, do: "interrupt", else: decision)
+    handoff_message = if(moment_promoted?, do: promoted_fallback_message, else: message)
 
     item =
       matter
@@ -1101,13 +1164,14 @@ defmodule CommaWeb.ProactiveCheck.Screening do
       decision not in RecommendationRenderer.attention_decisions() ->
         {:error, :invalid_attention_decision}
 
-      # Synthetic triggers (`meeting_prep`) and Gmail Promotions
-      # rescues (`mentions_your_work`) may never spend ordinary, reserve, or
-      # code pools: only `signal` is routable.
-      signal_only? and decision in ~w(interrupt ask) ->
+      # Synthetic triggers (`meeting_prep`) and Gmail Promotions rescues
+      # (`mentions_your_work`) may never spend obligation or reserve pools:
+      # only `signal` is routable (except verified portrait-matched `delight`
+      # human moments, which stay non-act and non-reserve).
+      signal_only? and decision in ~w(interrupt ask) and moment_kind != "delight" ->
         vetoed =
           assessment
-          |> Map.put("model_decision", decision)
+          |> Map.put("model_decision", model_decision)
           |> Map.put("veto", "signal_only")
 
         {:ok, {:settle, "briefing", vetoed}}
@@ -1121,7 +1185,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
           assessment
           |> Map.put("role", "calendar")
           |> Map.put("reason", @started_calendar_veto_reason)
-          |> Map.put("model_decision", decision)
+          |> Map.put("model_decision", model_decision)
           |> Map.put("veto", "started_calendar")
 
         {:ok, {:settle, "briefing", vetoed}}
@@ -1136,10 +1200,37 @@ defmodule CommaWeb.ProactiveCheck.Screening do
           assessment
           |> Map.put("role", "calendar")
           |> Map.put("reason", @routine_calendar_reminder_veto_reason)
-          |> Map.put("model_decision", decision)
+          |> Map.put("model_decision", model_decision)
           |> Map.put("veto", "routine_calendar_reminder_mail")
 
         {:ok, {:settle, "briefing", vetoed}}
+
+      # Future human moments stay quiet until their scheduled lead/morning
+      # wakeup (`ProactiveMoment.due_wake_for/3`). Even if the model emitted
+      # `interrupt`, never fire early.
+      match?({:future, _date, _at_ms}, moment_timing) ->
+        future_assessment =
+          assessment
+          |> Map.put("quiet_reason", "tracked_future_due")
+          |> then(fn map ->
+            if model_decision in ~w(interrupt ask signal),
+              do:
+                map
+                |> Map.put("model_decision", model_decision)
+                |> Map.put("veto", "future_moment"),
+              else: map
+          end)
+
+        {:ok, {:settle, "briefing", future_assessment}}
+
+      # Past or stale human moments never interrupt or schedule a wakeup.
+      moment_timing == :stale and decision in ~w(interrupt ask signal) ->
+        stale_assessment =
+          assessment
+          |> Map.put("model_decision", model_decision)
+          |> Map.put("veto", "stale_moment")
+
+        {:ok, {:settle, "briefing", stale_assessment}}
 
       # Expired verification codes (> 10 minutes past known receipt time, e.g.
       # delayed behind a provider outage or slow multi-pass screening) settle
@@ -1151,7 +1242,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
           assessment
           |> Map.put("code", true)
           |> Map.put("reason", @expired_code_veto_reason)
-          |> Map.put("model_decision", decision)
+          |> Map.put("model_decision", model_decision)
           |> Map.put("veto", "expired_code")
 
         {:ok, {:settle, "briefing", vetoed}}
@@ -1164,7 +1255,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
       (decision == "signal" and QuietHours.grounded_signal?(item)) or
           (decision in ~w(interrupt ask) and QuietHours.routable?(item)) ->
         cleaned =
-          message
+          handoff_message
           |> sanitize_message_links(matter, matters, opts)
           |> Comma.ProviderDisplay.replace_raw_ids(matter)
 
@@ -1184,7 +1275,7 @@ defmodule CommaWeb.ProactiveCheck.Screening do
       decision in ~w(interrupt ask signal) ->
         vetoed =
           assessment
-          |> Map.put("model_decision", decision)
+          |> Map.put("model_decision", model_decision)
           |> Map.put("veto", "unroutable")
 
         {:ok, {:settle, "briefing", vetoed}}

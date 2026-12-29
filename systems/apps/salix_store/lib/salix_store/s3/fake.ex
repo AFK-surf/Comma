@@ -72,7 +72,12 @@ defmodule SalixStore.S3.Fake do
 
   # An operation waits as long as the fake takes, as a paused or delayed
   # request on a test clock can: the caller's own budget bounds it.
-  defp op_call(message), do: SystemsRuntime.Server.call(__MODULE__, message, :infinity)
+  defp op_call(message) do
+    case SystemsRuntime.Server.call(__MODULE__, message, :infinity) do
+      {:__fake_raise__, reason} -> raise RuntimeError, message: to_string(reason)
+      other -> other
+    end
+  end
 
   @doc "Wipe all objects and pending faults (test setup)."
   def reset, do: SystemsRuntime.Server.call(__MODULE__, :reset)
@@ -263,7 +268,8 @@ defmodule SalixStore.S3.Fake do
     {:reply, :ok, state}
   end
 
-  def handle_call({:fail_pause, status}, _from, %{paused: %{op: :put} = paused} = state) do
+  def handle_call({:fail_pause, status}, _from, %{paused: %{op: op} = paused} = state)
+      when op in [:put, :get] do
     SystemsRuntime.Server.reply(paused.from, {:error, {:http, status}})
     {:reply, :ok, %{state | paused: nil}}
   end
@@ -323,6 +329,9 @@ defmodule SalixStore.S3.Fake do
       {{:fail, status, _, _}, state} ->
         {:reply, {:error, {:http, status}}, state}
 
+      {{:raise, reason, _, _}, state} ->
+        {:reply, {:__fake_raise__, reason}, state}
+
       {{:ambiguous_before, _, _}, state} ->
         {:reply, {:error, {:ambiguous, :injected}}, state}
 
@@ -355,6 +364,9 @@ defmodule SalixStore.S3.Fake do
       {{:fail, status, _, _}, state} ->
         {:reply, {:error, {:http, status}}, state}
 
+      {{:raise, reason, _, _}, state} ->
+        {:reply, {:__fake_raise__, reason}, state}
+
       # Slow read: the response arrives, late. (The GenServer sleeping also
       # serializes the delay, which is fine for cadence tests.)
       {{:delay, ms, _, _}, state} ->
@@ -379,6 +391,9 @@ defmodule SalixStore.S3.Fake do
       {{:fail, status, _, _}, state} ->
         {:reply, {:error, {:http, status}}, state}
 
+      {{:raise, reason, _, _}, state} ->
+        {:reply, {:__fake_raise__, reason}, state}
+
       {_, state} ->
         case state.objects[key] do
           nil ->
@@ -401,6 +416,9 @@ defmodule SalixStore.S3.Fake do
     case take_fault(state, :delete, key, from) do
       {{:fail, status, _, _}, state} ->
         {:reply, {:error, {:http, status}}, state}
+
+      {{:raise, reason, _, _}, state} ->
+        {:reply, {:__fake_raise__, reason}, state}
 
       {{:ambiguous_before, _, _}, state} ->
         {:reply, {:error, {:ambiguous, :injected}}, state}
@@ -442,6 +460,9 @@ defmodule SalixStore.S3.Fake do
       {{:fail, status, _, _}, state} ->
         {:reply, {:error, {:http, status}}, state}
 
+      {{:raise, reason, _, _}, state} ->
+        {:reply, {:__fake_raise__, reason}, state}
+
       {_fault, state} ->
         start_after = opts[:start_after]
 
@@ -473,6 +494,9 @@ defmodule SalixStore.S3.Fake do
     case take_fault(state, :put, key, from) do
       {{:fail, status, _, _}, state} ->
         {:reply, {:error, {:http, status}}, state}
+
+      {{:raise, reason, _, _}, state} ->
+        {:reply, {:__fake_raise__, reason}, state}
 
       {{:ambiguous_before, _, _}, state} ->
         {:reply, {:error, {:ambiguous, :injected}}, state}
@@ -611,6 +635,9 @@ defmodule SalixStore.S3.Fake do
     do: fault_target_matches?(target, key)
 
   defp fault_matches?({:delay, _ms, op, target}, op, key),
+    do: fault_target_matches?(target, key)
+
+  defp fault_matches?({:raise, _reason, op, target}, op, key),
     do: fault_target_matches?(target, key)
 
   defp fault_matches?({_kind, op, target}, op, key), do: fault_target_matches?(target, key)

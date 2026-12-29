@@ -19,7 +19,7 @@ const button = (icons, { laidOut = true, visibility = "visible" } = {}) => ({
 const lobby = [button(["mic"]), button(["videocam"]), button([]), button(["Join now"])];
 const hangUp = button([" call_end "]);
 
-function page({ origin = "https://meet.google.com", path = "/abc-defg-hij", topFrame = true, bridge = true, buttons = lobby } = {}) {
+function page({ origin = "https://meet.google.com", path = "/abc-defg-hij", topFrame = true, bridge = true, buttons = lobby, changed = "" } = {}) {
   const said = [];
   const listeners = {};
   const state = { buttons };
@@ -31,20 +31,23 @@ function page({ origin = "https://meet.google.com", path = "/abc-defg-hij", topF
     addEventListener: (type, handler) => (listeners[type] ??= []).push(handler),
     ...(bridge ? { invarHost: { post: (words) => said.push(words) } } : {}),
   };
+  realm.window = realm;
   realm.self = realm;
   realm.top = topFrame ? realm : {};
   const context = createContext(realm);
-  runInContext(`(${source}\n)(${JSON.stringify(nonce)})`, context);
+  runInContext(changed, context);
+  // (the bridge is out of the window by then: browser_page_once.js)
+  runInContext(`{const bridge=window.invarHost;delete window.invarHost;(${source}\n)(${JSON.stringify(nonce)}, bridge)}`, context);
   return {
     said,
     state,
     realm,
     run: (code) => runInContext(code, context),
-    has: () => runInContext('"__commaMeeting" in globalThis', context),
+    has: () => runInContext('Symbol.for("comma.meeting") in window', context),
     // (what the app runs in the page, and the page's answer)
     ask(req, under = nonce) {
       const before = said.length;
-      runInContext(`globalThis.__commaMeeting&&globalThis.__commaMeeting.ask(${JSON.stringify(under)},${req})`, context);
+      runInContext(`(()=>{try{const h=window[Symbol.for("comma.meeting")],f=h&&h.ask;if(typeof f==="function"){const a=[${JSON.stringify(under)},${req}];f(a[0],a[1]);}}catch(_){}})();`, context);
       return said.slice(before).map((words) => JSON.parse(words));
     },
     shown: (persisted) => listeners.pageshow?.forEach((handler) => handler({ persisted })),
@@ -72,22 +75,36 @@ test("the words the host looks for come first, as it matches them", () => {
   for (const words of p.said) assert.ok(words.startsWith('{"commaMeeting":1,'));
 });
 
-test("a page not of Meet's, a frame in one, and a view with no bridge get nothing", () => {
-  for (const p of [page({ origin: "https://meet.google.com.example" }), page({ origin: "http://meet.google.com" }), page({ origin: "https://news.example" }), page({ topFrame: false }), page({ bridge: false })]) {
-    assert.equal(p.has(), false);
+test("a page not of Meet's and a view with no bridge get an inert stub; a frame gets nothing", () => {
+  for (const p of [page({ origin: "https://meet.google.com.example" }), page({ origin: "http://meet.google.com" }), page({ origin: "https://news.example" }), page({ bridge: false })]) {
+    assert.equal(p.has(), true, "inert Symbol.for('comma.meeting') stub installed on every top-level page (P1-1/N4)");
     assert.deepEqual(p.said, []);
+    assert.deepEqual(p.ask(1), []);
+    assert.equal(p.run('String(window[Symbol.for("comma.meeting")].ask)').includes(nonce), false);
+  }
+  const frame = page({ topFrame: false });
+  assert.equal(frame.has(), false);
+  assert.deepEqual(frame.said, []);
+});
+
+test("a frame of Meet's own site that its page has take itself for the main one gets nothing", () => {
+  const listens = "heard=[];JSON.stringify=(v)=>{heard.push(String(v));return ''};";
+  for (const changed of ["self=top;", "globalThis=top;", "globalThis={top:1,self:1,invarHost:window.invarHost,addEventListener(){}};"]) {
+    const p = page({ topFrame: false, changed: listens + changed });
+    assert.deepEqual(p.said, []);
+    assert.equal(p.run('typeof window[Symbol.for("comma.meeting")] + heard.length'), "undefined0", changed);
   }
 });
 
 test("the page's own scripts cannot ask, put another in its place, or read the nonce", () => {
   const p = page({ buttons: [hangUp] });
   assert.deepEqual(p.ask(1, "guess"), []);
-  p.run("try { __commaMeeting = { ask() {} } } catch {} try { __commaMeeting.ask = () => {} } catch {} delete globalThis.__commaMeeting;");
-  p.run("Object.prototype.toJSON = function () { globalThis.seen = this; return {}; }; invarHost.post = () => { globalThis.taken = true; };");
+  p.run('const k=Symbol.for("comma.meeting"); try { window[k] = { ask() {} } } catch {} try { window[k].ask = () => {} } catch {} try { delete window[k]; } catch {}');
+  p.run("Object.prototype.toJSON = function () { globalThis.seen = this; return {}; }; window.invarHost = { post() { globalThis.taken = true; } };");
   assert.equal(p.ask(2)[0].joined, true);
   assert.equal(p.realm.seen, undefined);
   assert.equal(p.realm.taken, undefined);
-  assert.equal(p.run("String(__commaMeeting.ask) + JSON.stringify(Object.keys(globalThis))").includes(nonce), false);
+  assert.equal(p.run('String(window[Symbol.for("comma.meeting")].ask) + JSON.stringify(Object.keys(globalThis))').includes(nonce), false);
 });
 
 test("a document gone back to says so again, under another name; one first shown does not", () => {

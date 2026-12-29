@@ -927,8 +927,12 @@ defmodule SalixIM.ConversationServer do
   A wake or lifecycle notice of the Task's Background Loop
   (`SalixIM.TaskLoop`), appended as private input to its Worker.
   """
-  def task_loop_wake(group_id, conversation_id, loop, payload, source_id),
-    do: call(group_id, conversation_id, {:task_loop_wake, loop, payload, source_id})
+  def task_loop_wake(group_id, conversation_id, loop, payload, source_id) do
+    budget_ms = SystemsRuntime.get_env(:salix_im, :reflection_wake_budget_ms, 25_000)
+    deadline_ms = SystemsClock.system_time(:millisecond) + budget_ms
+    loop = if is_map(loop), do: Map.put_new(loop, "wake_deadline_ms", deadline_ms), else: loop
+    call(group_id, conversation_id, {:task_loop_wake, loop, payload, source_id})
+  end
 
   @doc """
   The Task's Worker `agent_id` in `session_id` settled the Loop wakes
@@ -1095,6 +1099,13 @@ defmodule SalixIM.ConversationServer do
   def update_group_conversation_metadata_key(group_id, conversation_id, key, value)
       when is_binary(key) and key != "",
       do: call(group_id, conversation_id, {:update_conversation_metadata_key, key, value})
+
+  def mark_task_image_generation(group_id, conversation_id)
+      when is_binary(group_id) and group_id != "" and is_binary(conversation_id) and
+             conversation_id != "",
+      do: call(group_id, conversation_id, :mark_task_image_generation)
+
+  def mark_task_image_generation(_group_id, _conversation_id), do: {:ok, :unchanged}
 
   # Whether the Agent is the Task's station Worker; nothing else of it.
   def group_conversation_station_worker?(group_id, conversation_id, agent_id),

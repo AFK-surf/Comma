@@ -51,6 +51,9 @@ export function useCore(): CoreClient {
   return client;
 }
 
+/** The same where a part of the UI also shows without a core. */
+export const useCoreIfAny = (): CoreClient | null => useContext(CoreContext);
+
 export interface TopicState<T> {
   value: T | undefined;
   error: CoreError | null;
@@ -167,6 +170,17 @@ export function useTopic<N extends TopicName>(
   return useSyncExternalStore(subscribe, snapshot, snapshot) as TopicState<
     TopicValues[N]
   >;
+}
+
+/**
+ * Whether this client already holds an active or lingering subscription for `topic`
+ * (including one started by `useWarmTopic` before its first snapshot arrives).
+ */
+export function isTopicSubscribed<N extends TopicName>(
+  client: CoreClient | null,
+  topic: TopicOf<N>
+): boolean {
+  return client !== null && Boolean(entries(client).get(topicKey(topic))?.unsubscribe);
 }
 
 /**

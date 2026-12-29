@@ -257,6 +257,177 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmLoopsTest do
     assert {:ok, %{"status" => "paused"}} = SalixStore.Loops.get(last_id)
   end
 
+  test "a swarm admin updates a timed Loop cadence (interval and daily cron), audited, without altering preset identity; members and invalid inputs are refused",
+       %{conn: conn, org: org, project: project, user: user, ids: ids} do
+    # Timed Loop includes `form`; event-driven Loop returns `form: nil`.
+    initial = seen(conn, org, project)
+    own_row = Enum.find(initial, &(&1["id"] == ids.own))
+    task_row = Enum.find(initial, &(&1["id"] == ids.task))
+
+    assert own_row["form"] == %{
+             "mode" => "interval",
+             "interval_value" => "1",
+             "interval_unit" => "hours",
+             "cron" => "",
+             "timezone" => "UTC"
+           }
+
+    assert task_row["form"] == nil
+
+    # Admin updates timed Loop to 30-minute interval.
+    conn
+    |> put(swarm_path(org, project, "/loops/#{ids.own}"), %{
+      "mode" => "interval",
+      "interval_value" => "30",
+      "interval_unit" => "minutes"
+    })
+    |> json_response(200)
+
+    assert {:ok, %{"trigger" => %{"every_minutes" => 30}}} = SalixStore.Loops.get(ids.own)
+
+    assert [audit] = Observability.list_audit_logs(org.id, action: "project_loop.trigger_updated")
+    assert audit.actor_user_id == user.id
+    assert audit.resource_id == ids.own
+    assert audit.metadata["previous_trigger"] == %{"every_minutes" => 60}
+    assert audit.metadata["trigger"] == %{"every_minutes" => 30}
+
+    # Updating a system preset reflection Loop to daily cron preserves its preset config/cadence ("2h").
+    {:ok, _} =
+      SalixStore.Loops.update(ids.task, fn row ->
+        {:ok,
+         Map.merge(row, %{
+           "status" => "active",
+           "trigger" => %{"every_minutes" => 120},
+           "ifc" => %{"creator" => "system", "read_only" => true},
+           "config" => %{"preset" => true, "cadence" => "2h"}
+         })}
+      end)
+
+    conn
+    |> put(swarm_path(org, project, "/loops/#{ids.task}"), %{
+      "mode" => "cron",
+      "cron" => "0 9 * * *",
+      "timezone" => "Asia/Shanghai"
+    })
+    |> json_response(200)
+
+    assert {:ok,
+            %{
+              "trigger" => %{"cron" => "0 9 * * *", "timezone" => "Asia/Shanghai"},
+              "config" => %{"preset" => true, "cadence" => "2h"}
+            }} = SalixStore.Loops.get(ids.task)
+
+    # Validation refusals: "once", out-of-range interval (<5m or >24h), invalid timezone -> 422.
+    for bad <- [
+          %{"mode" => "once", "run_at" => "2027-01-01 09:00", "timezone" => "UTC"},
+          %{"mode" => "interval", "interval_value" => "4", "interval_unit" => "minutes"},
+          %{"mode" => "interval", "interval_value" => "2", "interval_unit" => "days"},
+          %{"mode" => "cron", "cron" => "0 9 * * *", "timezone" => "Mars/Olympus"}
+        ] do
+      assert %{"error" => %{"code" => "invalid_schedule"}} =
+               conn
+               |> put(swarm_path(org, project, "/loops/#{ids.own}"), bad)
+               |> json_response(422)
+    end
+
+    # Non-5-field and impossible crons are rejected with 422 in both active and paused states,
+    # keeping the previous trigger intact; preview also rejects @reboot.
+    for bad_cron <- ["@reboot", "0 0 30 2 *"] do
+      assert %{"error" => %{"code" => "invalid_schedule"}} =
+               conn
+               |> put(swarm_path(org, project, "/loops/#{ids.own}"), %{
+                 "mode" => "cron",
+                 "cron" => bad_cron,
+                 "timezone" => "UTC"
+               })
+               |> json_response(422)
+    end
+
+    for bad_cron <- ["@reboot", "0 0 30 2 *"] do
+      assert %{"recurrence" => nil} =
+               conn
+               |> get(swarm_path(org, project, "/schedules/preview"), %{
+                 "mode" => "cron",
+                 "cron" => bad_cron,
+                 "timezone" => "UTC"
+               })
+               |> json_response(200)
+               |> data()
+    end
+
+    conn |> post(swarm_path(org, project, "/loops/#{ids.own}/pause")) |> json_response(200)
+
+    for bad_cron <- ["@reboot", "0 0 30 2 *"] do
+      assert %{"error" => %{"code" => "invalid_schedule"}} =
+               conn
+               |> put(swarm_path(org, project, "/loops/#{ids.own}"), %{
+                 "mode" => "cron",
+                 "cron" => bad_cron,
+                 "timezone" => "UTC"
+               })
+               |> json_response(422)
+    end
+
+    assert {:ok, %{"trigger" => %{"every_minutes" => 30}, "status" => "paused"}} =
+             SalixStore.Loops.get(ids.own)
+
+    # Failed Loop: valid update succeeds (with reschedule_on_resume); invalid cron returns 422 and preserves old trigger.
+    {:ok, _} =
+      SalixStore.Loops.update(ids.own, fn row ->
+        {:ok, Map.put(row, "status", "failed")}
+      end)
+
+    assert %{"status" => "ok"} =
+             conn
+             |> put(swarm_path(org, project, "/loops/#{ids.own}"), %{
+               "mode" => "interval",
+               "interval_value" => "45",
+               "interval_unit" => "minutes"
+             })
+             |> json_response(200)
+             |> data()
+
+    assert {:ok,
+            %{
+              "trigger" => %{"every_minutes" => 45},
+              "status" => "failed",
+              "next_run_at" => nil,
+              "ifc" => %{"reschedule_on_resume" => true}
+            }} = SalixStore.Loops.get(ids.own)
+
+    assert %{"error" => %{"code" => "invalid_schedule"}} =
+             conn
+             |> put(swarm_path(org, project, "/loops/#{ids.own}"), %{
+               "mode" => "cron",
+               "cron" => "0 0 30 2 *",
+               "timezone" => "UTC"
+             })
+             |> json_response(422)
+
+    assert {:ok, %{"trigger" => %{"every_minutes" => 45}, "status" => "failed"}} =
+             SalixStore.Loops.get(ids.own)
+
+    # Non-admin member is refused with 403 and a denied audit entry.
+    member = member_conn(org, project)
+
+    assert %{"error" => %{"code" => "forbidden"}} =
+             member
+             |> put(swarm_path(org, project, "/loops/#{ids.own}"), %{
+               "mode" => "interval",
+               "interval_value" => "15",
+               "interval_unit" => "minutes"
+             })
+             |> json_response(403)
+
+    assert [denied] =
+             Observability.list_audit_logs(org.id,
+               action: "project_loop.trigger_updated",
+               result: "denied"
+             )
+
+    assert denied.reason_class == "forbidden"
+  end
+
   test "says so when the Loops cannot be read, and keeps the schedules", %{
     conn: conn,
     org: org,

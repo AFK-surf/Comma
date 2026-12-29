@@ -3,7 +3,6 @@ import { useCommaMessages } from "@comma/i18n/react";
 import { cx } from "@comma/ui/components/utils";
 import { Fragment, useCallback, useContext, type ReactNode } from "react";
 import {
-  continuesTurnRole,
   emptyThreadTurnKey,
   type ConversationEntry,
   type ConversationTurn,
@@ -182,6 +181,12 @@ export function DefaultTurns({
     <>
       {visibleTurns.map((turn, turnIndex) => {
         const isCurrent = turn.key === lastTurnKey;
+        const firstEntry = turn.entries[0];
+        const firstRelationshipId =
+          firstEntry?.message?.messageId ??
+          (firstEntry?.kind === "assistant-response"
+            ? firstEntry.draft?.draftId
+            : undefined);
         return (
           <div
             className={cx(
@@ -196,7 +201,10 @@ export function DefaultTurns({
             data-testid={isCurrent ? "chat-latest-turn" : undefined}
             data-turn-key={turn.key}
             data-continues-role={
-              continuesTurnRole(visibleTurns[turnIndex - 1], turn) ? "true" : undefined
+              turnIndex > 0 &&
+              rowRelationshipProps(firstRelationshipId).messageGap === "consecutive"
+                ? "true"
+                : undefined
             }
             key={turn.key}
             ref={isCurrent ? registerLatestTurnShell : null}

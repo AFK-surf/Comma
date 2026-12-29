@@ -1,0 +1,2217 @@
+import "base64"
+import "crypto"
+import "fs"
+import "host_runtime"
+import "json"
+import "net"
+import "thread"
+
+// ---------------------------------------------------------------------------
+// Deterministic test helpers (zero real-clock/sleep/os_random calls).
+
+fn mt_jobj(fields : Array[(String, json::JsonValue)]) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  for pair in fields {
+    out.push(json::field(pair.0, pair.1))
+  }
+  json::JsonValue::JObj(out)
+}
+
+fn mt_jstr(s : String) -> json::JsonValue {
+  json::JsonValue::JStr(s)
+}
+
+fn mt_jint(n : Int64) -> json::JsonValue {
+  json::JsonValue::JInt(n)
+}
+
+fn mt_jbool(b : Bool) -> json::JsonValue {
+  json::JsonValue::JBool(b)
+}
+
+fn mt_str_field(v : json::JsonValue, key : String) -> String {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn mt_bool_field(v : json::JsonValue, key : String) -> Bool {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+}
+
+fn mt_int_field(v : json::JsonValue, key : String) -> Int64 {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JInt(n)) => n
+    _ => -1L
+  }
+}
+
+fn mt_read_http_req_blocking(w : World, cfd : Int) -> (String, String, String) {
+  let sb = StringBuilder::new()
+  let mut head_end = -1
+  let mut content_len = 0
+  while true {
+    let chunk = tcp_read(w, cfd, 8192)
+    if chunk.length() == 0 {
+      break
+    }
+    sb.write_string(chunk)
+    let cur = sb.to_string()
+    if head_end < 0 {
+      let idx = cur.index_of("\r\n\r\n")
+      if idx >= 0 {
+        head_end = idx + 4
+        let lines = cur.slice(0, idx).split("\r\n")
+        for ln in lines {
+          if ascii_lower(ln).starts_with("content-length:") {
+            let v = js_trim(ln.slice(15, ln.length()))
+            match cb_parse_nonneg_decimal(v) {
+              Some(n) => content_len = n.to_int()
+              None => ()
+            }
+          }
+        }
+      }
+    }
+    if head_end >= 0 && cur.length() - head_end >= content_len {
+      let req_line = cur.slice(0, cur.index_of("\r\n"))
+      let parts = req_line.split(" ")
+      let method = if parts.length() >= 1 { parts[0] } else { "" }
+      let target = if parts.length() >= 2 { parts[1] } else { "" }
+      let body = cur.slice(head_end, head_end + content_len)
+      return (method, target, body)
+    }
+  }
+  ("", "", "")
+}
+
+fn mt_write_http_json(w : World, cfd : Int, status : Int, body : String) -> Unit {
+  let resp = "HTTP/1.1 " +
+  status.to_string() +
+  " OK\r\nContent-Type: application/json\r\nContent-Length: " +
+  body.length().to_string() +
+  "\r\nConnection: close\r\n\r\n" +
+  body
+  let _ = tcp_write(w, cfd, resp)
+}
+
+fn mt_drain_outbound(outbound : Mutex[Array[OutboundFrame]]) -> Array[OutboundFrame] {
+  outbound.replace_with(fn(q) { ([], q) })
+}
+
+// ---------------------------------------------------------------------------
+// 1. Pure helpers, JS trim, session ID validation, timeouts, deterministic event ID.
+
+test "S8: js_trim, meeting_runtime_configured, base URL, and session ID validation" {
+  assert(js_trim("  \t\r\nhello \u{00A0}\u{3000}\u{FEFF}") == "hello", "js_trim unicode whitespace")
+  assert(js_trim("\u{00A0}\u{2003}\u{FEFF}") == "", "js_trim all unicode whitespace")
+  assert(!meeting_runtime_configured(""), "empty meet_url")
+  assert(!meeting_runtime_configured("   \t\u{00A0}\u{FEFF} "), "whitespace-only meet_url")
+  assert(meeting_runtime_configured("http://127.0.0.1:9000"), "valid meet_url")
+  assert(meeting_base_url("  http://127.0.0.1:9000///  ") == "http://127.0.0.1:9000", "strip trailing slashes")
+
+  assert(is_valid_meeting_session_id("msess_bb-1"), "normal session id")
+  assert(is_valid_meeting_session_id("session-1.a"), "dotted session id")
+  assert(!is_valid_meeting_session_id(""), "empty session id")
+  assert(!is_valid_meeting_session_id("../etc"), "dotdot traversal")
+  assert(!is_valid_meeting_session_id("a/b"), "slash in session id")
+  assert(!is_valid_meeting_session_id("a\\b"), "backslash in session id")
+  assert(!is_valid_meeting_session_id("sess?x=1"), "query injection")
+  assert(!is_valid_meeting_session_id("sess#frag"), "fragment injection")
+  assert(!is_valid_meeting_session_id("sess%2f1"), "percent encoding injection")
+  assert(!is_valid_meeting_session_id("sess\r\nHost: evil"), "CRLF smuggling")
+
+  assert(constant_time_eq("abc", "abc"), "ct eq match")
+  assert(!constant_time_eq("abc", "abd"), "ct eq diff")
+  assert(!constant_time_eq("abc", "ab"), "ct eq len diff")
+}
+
+test "S8: meeting_event_timeout_ms and meeting_artifact_request_timeout_ms match Node budgets" {
+  let mib = 1048576L
+  assert(meeting_event_timeout_ms(mt_jobj([])) == 150000L, "no artifacts = 150s")
+  assert(
+    meeting_event_timeout_ms(
+      mt_jobj([
+        (
+          "artifacts",
+          json::JsonValue::JArr([
+            mt_jobj([("source_ref", mt_jstr("mart_small")), ("source_size", mt_jint(65536L))]),
+          ]),
+        ),
+      ]),
+    ) ==
+    210000L,
+    "small artifact = 210s",
+  )
+  assert(
+    meeting_event_timeout_ms(
+      mt_jobj([
+        (
+          "artifacts",
+          json::JsonValue::JArr([
+            mt_jobj([("source_ref", mt_jstr("mart_audio")), ("source_size", mt_jint(30L * mib))]),
+          ]),
+        ),
+      ]),
+    ) ==
+    270000L,
+    "30 MiB single artifact = 270s",
+  )
+  let two_art = mt_jobj([
+    (
+      "artifacts",
+      json::JsonValue::JArr([
+        mt_jobj([("source_ref", mt_jstr("mart_audio")), ("source_size", mt_jint(30L * mib))]),
+        mt_jobj([("source_ref", mt_jstr("mart_transcript")), ("source_size", mt_jint(2L * mib))]),
+      ]),
+    ),
+  ])
+  assert(meeting_event_timeout_ms(two_art) == 390000L, "30 + 2 MiB aggregate = 390s")
+  let two_plus_err = mt_jobj([
+    (
+      "artifacts",
+      json::JsonValue::JArr([
+        mt_jobj([("source_ref", mt_jstr("mart_audio")), ("source_size", mt_jint(30L * mib))]),
+        mt_jobj([("source_ref", mt_jstr("mart_transcript")), ("source_size", mt_jint(2L * mib))]),
+        mt_jobj([("kind", mt_jstr("audio")), ("source_error", mt_jstr("artifact_count_limit"))]),
+      ]),
+    ),
+  ])
+  assert(meeting_event_timeout_ms(two_plus_err) == 390000L, "non-stream artifact does not collapse budget")
+  assert(
+    meeting_event_timeout_ms(
+      mt_jobj([
+        (
+          "artifacts",
+          json::JsonValue::JArr([
+            mt_jobj([("source_ref", mt_jstr("mart_bad")), ("source_size", mt_jstr("huge"))]),
+          ]),
+        ),
+      ]),
+    ) ==
+    150000L,
+    "malformed size falls back to 150s",
+  )
+  let children = meeting_artifact_request_timeout_ms(
+    mt_jobj([("expected_size", mt_jint(30L * mib))]),
+    MEETING_DEFAULT_REQUEST_TIMEOUT_MS,
+  ) +
+  meeting_artifact_request_timeout_ms(
+    mt_jobj([("expected_size", mt_jint(2L * mib))]),
+    MEETING_DEFAULT_REQUEST_TIMEOUT_MS,
+  )
+  let parent = meeting_event_timeout_ms(two_art) - MEETING_OUTER_SLOP_MS
+  assert(children + MEETING_EVENT_FINALIZE_BUDGET_MS < parent, "children + finalize < parent")
+  assert(parent < meeting_event_timeout_ms(two_art), "parent < callback timeout")
+  assert(
+    meeting_artifact_request_timeout_ms(mt_jobj([]), 120000L) == 120000L,
+    "undeclared expected_size uses general timeout",
+  )
+}
+
+test "S8: ensure_meeting_event_id is deterministic regardless of JSON key order" {
+  let ev1 = mt_jobj([("b", mt_jint(2L)), ("a", mt_jstr("x")), ("type", mt_jstr("caption"))])
+  let ev2 = mt_jobj([("type", mt_jstr("caption")), ("a", mt_jstr("x")), ("b", mt_jint(2L))])
+  let out1 = ensure_meeting_event_id("m1", ev1)
+  let out2 = ensure_meeting_event_id("m1", ev2)
+  let id1 = mt_str_field(out1, "event_id")
+  let id2 = mt_str_field(out2, "event_id")
+  assert(id1.starts_with("connector-") && id1.length() == 74, "expected connector-<64hex>: " + id1)
+  assert(id1 == id2, "key order changed fallback event_id")
+
+  let explicit = ensure_meeting_event_id("m1", mt_jobj([("event_id", mt_jstr("custom-42"))]))
+  assert(mt_str_field(explicit, "event_id") == "custom-42", "must preserve explicit event_id")
+}
+
+test "S8: config parses --meet-url, --meet-callback-host, --meet-callback-port flags" (w : World) {
+  let args = [
+    "comma-station",
+    "connect",
+    "--server",
+    "http://127.0.0.1:9000",
+    "--connector-token",
+    "tok-1",
+    "--meet-url",
+    "http://127.0.0.1:4123",
+    "--meet-callback-host",
+    "host.internal",
+    "--meet-callback-port",
+    "4567",
+  ]
+  match parse_connect_args(w, args, 2) {
+    Ok(p) =>
+    match p.config {
+      Some(cfg) => {
+        assert(cfg.meet_url == "http://127.0.0.1:4123", "meet_url mismatch")
+        assert(cfg.meet_callback_host == "host.internal", "meet_callback_host mismatch")
+        assert(cfg.meet_callback_port == 4567, "meet_callback_port mismatch")
+      }
+      None => assert(false, "expected config")
+    }
+    Err(e) => assert(false, "parse_connect_args failed: " + e)
+  }
+  let bad = [
+    "comma-station",
+    "connect",
+    "--server",
+    "http://127.0.0.1:9000",
+    "--connector-token",
+    "tok-1",
+    "--meet-callback-port",
+    "99999",
+  ]
+  match parse_connect_args(w, bad, 2) {
+    Err(_) => ()
+    Ok(_) => assert(false, "invalid callback port must fail")
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. meeting_session_status three-valued contract & join/chat/leave lifecycle.
+
+test "S8: meeting_session_status three-valued responses and error handling" (w : World) {
+  let stop = AtomicInt::new(0)
+  let mgr = meeting_manager_new(stop)
+  let unconf = default_connector_config()
+
+  // Missing meeting_id
+  match execute_meeting_session_status(w, unconf, mgr, mt_jobj([])) {
+    Err(e) => assert(e == "meeting_id is required", "missing id err: " + e)
+    Ok(_) => assert(false, "expected error")
+  }
+  // Unconfigured: unavailable without join_idempotent
+  match execute_meeting_session_status(w, unconf, mgr, mt_jobj([("meeting_id", mt_jstr("m1"))])) {
+    Ok(v) => {
+      assert(mt_str_field(v, "status") == "unavailable", "unconf status")
+      assert(mt_str_field(v, "reason") == "not_configured", "unconf reason")
+      assert(!json_has_field(v, "join_idempotent"), "unconf must not attest join_idempotent")
+    }
+    Err(e) => assert(false, "unconf failed: " + e)
+  }
+
+  // Loopback fake meetnative answering 6 scripted responses
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  assert(lfd >= 0, "listen failed")
+  let port = tcp_local_port(w, lfd)
+  let w_srv = w
+  let srv_job = fn() {
+    let cases = [
+      (200, "{\"meeting_id\":\"m1\",\"active\":true,\"session\":\"sess-1\"}"),
+      (200, "{\"meeting_id\":\"m1\",\"active\":false}"),
+      (404, "not found"),
+      (200, "{\"session\":\"x\"}"),
+      (200, "{\"meeting_id\":\"other\",\"active\":true}"),
+    ]
+    for item in cases {
+      let cfd = tcp_accept(w_srv, lfd)
+      if cfd < 0 {
+        break
+      }
+      let _ = mt_read_http_req_blocking(w_srv, cfd)
+      mt_write_http_json(w_srv, cfd, item.0, item.1)
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, lfd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => {
+      tcp_close(w, lfd)
+      assert(false, "spawn srv: " + e.to_string())
+      return
+    }
+  }
+  let cfg = ConnectorConfig::{ ..default_connector_config(), meet_url: "http://127.0.0.1:" + port.to_string() }
+  let params = mt_jobj([("meeting_id", mt_jstr("m1"))])
+
+  // 1. live
+  match execute_meeting_session_status(w, cfg, mgr, params) {
+    Ok(v) => {
+      assert(mt_str_field(v, "status") == "live", "want live")
+      assert(mt_str_field(v, "session") == "sess-1", "want sess-1")
+      assert(mt_bool_field(v, "join_idempotent"), "want join_idempotent")
+    }
+    Err(e) => assert(false, "live err: " + e)
+  }
+  // 2. none
+  match execute_meeting_session_status(w, cfg, mgr, params) {
+    Ok(v) => {
+      assert(mt_str_field(v, "status") == "none", "want none")
+      assert(mt_bool_field(v, "join_idempotent"), "want join_idempotent")
+    }
+    Err(e) => assert(false, "none err: " + e)
+  }
+  // 3. HTTP 404 -> unavailable + join_idempotent
+  match execute_meeting_session_status(w, cfg, mgr, params) {
+    Ok(v) => {
+      assert(mt_str_field(v, "status") == "unavailable", "want unavailable on 404")
+      assert(mt_str_field(v, "reason") == "http_404", "want http_404")
+      assert(mt_bool_field(v, "join_idempotent"), "want join_idempotent")
+    }
+    Err(e) => assert(false, "404 err: " + e)
+  }
+  // 4. malformed body -> unavailable
+  match execute_meeting_session_status(w, cfg, mgr, params) {
+    Ok(v) => {
+      assert(mt_str_field(v, "status") == "unavailable", "want unavailable on malformed")
+      assert(mt_str_field(v, "reason") == "malformed_runtime_answer", "want malformed")
+      assert(mt_bool_field(v, "join_idempotent"), "want join_idempotent")
+    }
+    Err(e) => assert(false, "malformed err: " + e)
+  }
+  // 5. meeting_id mismatch -> unavailable
+  match execute_meeting_session_status(w, cfg, mgr, params) {
+    Ok(v) => {
+      assert(mt_str_field(v, "status") == "unavailable", "want unavailable on mismatch")
+      assert(mt_str_field(v, "reason") == "meeting_id_mismatch", "want mismatch")
+      assert(mt_bool_field(v, "join_idempotent"), "want join_idempotent")
+    }
+    Err(e) => assert(false, "mismatch err: " + e)
+  }
+  srv_th.join()
+
+  // 6. Unreachable (listener now closed) -> runtime_unreachable + join_idempotent
+  match execute_meeting_session_status(w, cfg, mgr, params) {
+    Ok(v) => {
+      assert(mt_str_field(v, "status") == "unavailable", "want unavailable on unreachable")
+      assert(mt_str_field(v, "reason") == "runtime_unreachable", "want runtime_unreachable")
+      assert(mt_bool_field(v, "join_idempotent"), "want join_idempotent")
+    }
+    Err(e) => assert(false, "unreachable err: " + e)
+  }
+  mgr.shutdown()
+}
+
+test "S8: meeting_join adopt, fresh dispatch, reused refusal, chat, and leave lifecycle" (w : World) {
+  let stop = AtomicInt::new(0)
+  let mgr = meeting_manager_new(stop)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  assert(lfd >= 0, "listen failed")
+  let port = tcp_local_port(w, lfd)
+  let log_ch : Channel[String] = Channel::new(16)
+  let w_srv = w
+  let log_srv = log_ch
+  let srv_job = fn() {
+    // 1. status(m-fresh) -> none
+    // 2. join(m-fresh) -> session msess_fresh
+    // 3. chat(msess_fresh) -> ok
+    // 4. leave(msess_fresh) -> 204
+    // 5. status(m-live) -> live sess-live (adopt, 0 join POST!)
+    // 6. status(m-reused) -> none
+    // 7. join(m-reused) -> reused:true session:mtg-other
+    let mut step = 0
+    while step < 7 {
+      let cfd = tcp_accept(w_srv, lfd)
+      if cfd < 0 {
+        break
+      }
+      let (method, target, body) = mt_read_http_req_blocking(w_srv, cfd)
+      let _ = log_srv.send(method + " " + target + " " + body)
+      if step == 0 {
+        mt_write_http_json(w_srv, cfd, 200, "{\"meeting_id\":\"m-fresh\",\"active\":false}")
+      } else if step == 1 {
+        mt_write_http_json(w_srv, cfd, 200, "{\"session\":\"msess_fresh\",\"status\":\"joined\"}")
+      } else if step == 2 {
+        mt_write_http_json(w_srv, cfd, 200, "{\"ok\":true}")
+      } else if step == 3 {
+        let _ = tcp_write(w_srv, cfd, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+      } else if step == 4 {
+        mt_write_http_json(w_srv, cfd, 200, "{\"meeting_id\":\"m-live\",\"active\":true,\"session\":\"sess-live\"}")
+      } else if step == 5 {
+        mt_write_http_json(w_srv, cfd, 200, "{\"meeting_id\":\"m-reused\",\"active\":false}")
+      } else {
+        mt_write_http_json(w_srv, cfd, 200, "{\"accepted\":true,\"session\":\"mtg-other\",\"reused\":true}")
+      }
+      tcp_close(w_srv, cfd)
+      step = step + 1
+    }
+    tcp_close(w_srv, lfd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => {
+      tcp_close(w, lfd)
+      assert(false, "spawn srv: " + e.to_string())
+      return
+    }
+  }
+  let cfg = ConnectorConfig::{ ..default_connector_config(), meet_url: "http://127.0.0.1:" + port.to_string() }
+
+  // Parameter validation
+  match execute_meeting_join(w, cfg, mgr, mt_jobj([("meeting_id", mt_jstr("m1"))])) {
+    Err(e) => assert(e == "meet_url is required", "missing meet_url: " + e)
+    Ok(_) => assert(false, "expected meet_url error")
+  }
+  match execute_meeting_join(w, default_connector_config(), mgr, mt_jobj([("meeting_id", mt_jstr("m1")), ("meet_url", mt_jstr("https://meet.example/a"))])) {
+    Err(e) => assert(e == "meeting runtime not configured", "unconf join: " + e)
+    Ok(_) => assert(false, "expected unconf error")
+  }
+
+  // Fresh join with llm_capability_token -> callback_url and llm_url injected
+  let join_res = match execute_meeting_join(
+    w,
+    cfg,
+    mgr,
+    mt_jobj([
+      ("meeting_id", mt_jstr("m-fresh")),
+      ("meet_url", mt_jstr("https://meet.example/room")),
+      ("runtime_token", mt_jstr("tok-fresh")),
+      ("llm_capability_token", mt_jstr("llm-cap-1")),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "fresh join failed: " + e)
+      mt_jobj([])
+    }
+  }
+  assert(mt_bool_field(join_res, "accepted"), "join accepted")
+  assert(mt_str_field(join_res, "session") == "msess_fresh", "join session")
+  assert(mgr.session_for("m-fresh") == "msess_fresh", "tracked session")
+
+  // Send chat forwards stable message_id + text
+  let chat_res = match execute_meeting_send_chat(
+    w,
+    cfg,
+    mgr,
+    mt_jobj([
+      ("meeting_id", mt_jstr("m-fresh")),
+      ("message_id", mt_jstr("msg-stable-1")),
+      ("text", mt_jstr("hello room")),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "chat failed: " + e)
+      mt_jobj([])
+    }
+  }
+  assert(mt_bool_field(chat_res, "sent"), "chat sent=true")
+
+  // Leave clears session & second leave refused
+  match execute_meeting_leave(w, cfg, mgr, mt_jobj([("meeting_id", mt_jstr("m-fresh"))])) {
+    Ok(_) => ()
+    Err(e) => assert(false, "leave failed: " + e)
+  }
+  assert(mgr.session_for("m-fresh") == "", "session cleared after leave")
+  match execute_meeting_leave(w, cfg, mgr, mt_jobj([("meeting_id", mt_jstr("m-fresh"))])) {
+    Err(e) => assert(e.contains("no active meetnative session"), "second leave error: " + e)
+    Ok(_) => assert(false, "second leave must fail")
+  }
+
+  // Adopt live session without POST /join
+  let adopt_res = match execute_meeting_join(
+    w,
+    cfg,
+    mgr,
+    mt_jobj([
+      ("meeting_id", mt_jstr("m-live")),
+      ("meet_url", mt_jstr("https://meet.example/live")),
+      ("runtime_token", mt_jstr("tok-live")),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "adopt failed: " + e)
+      mt_jobj([])
+    }
+  }
+  assert(mt_bool_field(adopt_res, "accepted") && mt_bool_field(adopt_res, "already"), "adopt flags")
+  assert(mt_str_field(adopt_res, "session") == "sess-live", "adopted session")
+  assert(mgr.session_for("m-live") == "sess-live", "adopted session tracked")
+
+  // Refuse reused session belonging to another meeting
+  let reused_res = match execute_meeting_join(
+    w,
+    cfg,
+    mgr,
+    mt_jobj([
+      ("meeting_id", mt_jstr("m-reused")),
+      ("meet_url", mt_jstr("https://meet.example/other")),
+      ("runtime_token", mt_jstr("tok-r")),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "reused join failed: " + e)
+      mt_jobj([])
+    }
+  }
+  assert(!mt_bool_field(reused_res, "accepted"), "reused other meeting must not be accepted")
+  assert(mt_str_field(reused_res, "reason_code") == "already_in_meeting", "reason_code")
+  assert(mt_str_field(reused_res, "existing_meeting_id") == "mtg-other", "existing_meeting_id")
+  assert(mgr.session_for("m-reused") == "", "other session must not bind to m-reused")
+
+  // Reject path traversal session id in send_chat/leave
+  mgr.track_session("m-evil", "../admin")
+  match execute_meeting_send_chat(w, cfg, mgr, mt_jobj([("meeting_id", mt_jstr("m-evil")), ("message_id", mt_jstr("1")), ("text", mt_jstr("x"))])) {
+    Err(e) => assert(e == "invalid meetnative session id", "path traversal session rejected: " + e)
+    Ok(_) => assert(false, "traversal session must be rejected")
+  }
+
+  srv_th.join()
+  // Verify exact HTTP payloads received by fake meetnative
+  let _ = log_ch.recv() // step 0 status
+  let join_log = match log_ch.recv() {
+    Some(s) => s
+    None => ""
+  }
+  assert(join_log.contains("POST /v1/meetings/join "), "join path")
+  assert(join_log.contains("/meeting-events"), "callback_url injected: " + join_log)
+  assert(join_log.contains("/llm/chat"), "llm_url injected: " + join_log)
+  let chat_log = match log_ch.recv() {
+    Some(s) => s
+    None => ""
+  }
+  assert(chat_log.contains("POST /v1/meetings/msess_fresh/chat "), "chat path")
+  assert(chat_log.contains("\"message_id\":\"msg-stable-1\""), "stable message_id")
+  assert(chat_log.contains("\"text\":\"hello room\""), "chat text")
+  let leave_log = match log_ch.recv() {
+    Some(s) => s
+    None => ""
+  }
+  assert(leave_log.contains("POST /v1/meetings/msess_fresh/leave "), "leave path")
+  mgr.shutdown()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Callbacks: auth, cache-miss, live reconnect switch, bounded admission, /llm/chat.
+
+test "S8: callback auth, cache-miss forwarding, reconnect switch, and /llm/chat proxy" (w : World) {
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let mgr = meeting_manager_new(stop)
+  mgr.configure_for_test("http://unused", "", 0, outbound, waker, 2)
+  mgr.track_token("m1", "tok-1")
+
+  let body_ok = "{\"event\":{\"meeting_id\":\"m1\",\"type\":\"caption\",\"text\":\"hi\"}}".to_bytes()
+  let hdr_empty : Map[String, String] = Map::new()
+  let hdr_wrong : Map[String, String] = Map::new()
+  hdr_wrong.set("authorization", "Bearer wrong")
+  let hdr_ok : Map[String, String] = Map::new()
+  hdr_ok.set("authorization", "Bearer tok-1")
+
+  // 400/401/404/405/413 checks
+  assert(mgr.handle_callback_request(w, "POST", "/unknown", hdr_ok, body_ok).status == 404, "unknown route 404")
+  assert(mgr.handle_callback_request(w, "POST", "/meeting-events", hdr_ok, "not-json".to_bytes()).status == 400, "bad json 400")
+  assert(mgr.handle_callback_request(w, "POST", "/meeting-events", hdr_ok, "{\"event\":{\"type\":\"caption\"}}".to_bytes()).status == 400, "missing meeting_id 400")
+  assert(mgr.handle_callback_request(w, "POST", "/meeting-events", hdr_empty, body_ok).status == 401, "missing bearer 401")
+  assert(mgr.handle_callback_request(w, "POST", "/meeting-events", hdr_wrong, body_ok).status == 401, "wrong bearer 401")
+  assert(mgr.handle_callback_request(w, "GET", "/llm/chat", hdr_ok, Bytes::new(0)).status == 405, "llm GET 405")
+  assert(mgr.handle_callback_request(w, "POST", "/llm/chat", hdr_empty, Bytes::new(0)).status == 401, "llm no auth 401")
+
+  // Disconnected carrier -> 503
+  assert(mgr.handle_callback_request(w, "POST", "/meeting-events", hdr_ok, body_ok).status == 503, "disconnected 503")
+
+  // Saturated admission rejects immediately with 503 without touching carrier
+  let taken = mgr.saturate_proxy_slots_for_test()
+  assert(taken == 2, "saturated 2 slots")
+  let sat_resp = mgr.handle_callback_request(w, "POST", "/meeting-events", hdr_ok, body_ok)
+  assert(sat_resp.status == 503 && sat_resp.body.to_string().contains("capacity exhausted"), "saturated 503")
+  mgr.release_proxy_slots_for_test(taken)
+
+  // Activate gen 1 and test cache-miss token forwarding + gen 2 switch + /llm/chat
+  mgr.activate_connection(1L)
+  let done_ch : Channel[Int] = Channel::new(4)
+  let w_cb = w
+  let mgr_cb = mgr
+  let done_cb = done_ch
+  let cb_job = fn() {
+    let hdr_miss : Map[String, String] = Map::new()
+    hdr_miss.set("authorization", "Bearer join-time-tok")
+    let b = "{\"event\":{\"meeting_id\":\"m-cache-miss\",\"type\":\"caption\"}}".to_bytes()
+    let resp = mgr_cb.handle_callback_request(w_cb, "POST", "/meeting-events", hdr_miss, b)
+    let _ = done_cb.send(resp.status)
+  }
+  let cb_th = match thread::start(move cb_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn cb: " + e.to_string())
+      return
+    }
+  }
+  // Wait for outbound meeting_runtime_event on gen 1
+  let mut req_frame : Option[OutboundFrame] = None
+  let mut early_status : Option[Int] = None
+  while req_frame is None && early_status is None {
+    let batch = mt_drain_outbound(outbound)
+    if batch.length() > 0 {
+      req_frame = Some(batch[0])
+    } else {
+      match done_ch.recv_timeout(5L) {
+        Ok(Some(st)) => early_status = Some(st)
+        _ => ()
+      }
+    }
+  }
+  assert(early_status is None, "callback exited early before sending outbound event")
+  match req_frame {
+    Some(f) => {
+      assert(f.conn_gen == 1L, "expected gen 1")
+      assert(f.text.contains("\"method\":\"meeting_runtime_event\""), "method")
+      assert(f.text.contains("\"runtime_token\":\"join-time-tok\""), "cache-miss token forwarded")
+      match host_runtime::decode_text(f.text) {
+        Ok(m) => {
+          let rid = msg_get_str(m, "id")
+          let ack = host_runtime::response_message(rid, mt_jobj([("ok", mt_jbool(true))]))
+          assert(mgr.complete_outbound_reply(ack), "reply matched pending")
+        }
+        Err(e) => assert(false, "decode outbound: " + e)
+      }
+    }
+    None => assert(false, "missing frame")
+  }
+  cb_th.join()
+  assert(done_ch.recv() == Some(202), "callback returned 202")
+
+  // Switch to gen 2 -> /llm/chat goes over gen 2
+  mgr.activate_connection(2L)
+  let llm_done : Channel[(Int, String)] = Channel::new(2)
+  let w_llm = w
+  let mgr_llm = mgr
+  let llm_done_t = llm_done
+  let llm_job = fn() {
+    let h : Map[String, String] = Map::new()
+    h.set("authorization", "Bearer llm-cap-tok")
+    let r = mgr_llm.handle_callback_request(w_llm, "POST", "/llm/chat", h, "{\"prompt\":\"hi\"}".to_bytes())
+    let _ = llm_done_t.send((r.status, r.body.to_string()))
+  }
+  let llm_th = match thread::start(move llm_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn llm: " + e.to_string())
+      return
+    }
+  }
+  let mut llm_frame : Option[OutboundFrame] = None
+  let mut llm_early : Option[(Int, String)] = None
+  while llm_frame is None && llm_early is None {
+    let batch = mt_drain_outbound(outbound)
+    if batch.length() > 0 {
+      llm_frame = Some(batch[0])
+    } else {
+      match llm_done.recv_timeout(5L) {
+        Ok(Some(res)) => llm_early = Some(res)
+        _ => ()
+      }
+    }
+  }
+  assert(llm_early is None, "llm callback exited early before sending runtime_proxy")
+  match llm_frame {
+    Some(f) => {
+      assert(f.conn_gen == 2L, "expected gen 2 after reconnect")
+      assert(f.text.contains("\"method\":\"runtime_proxy\""), "runtime_proxy method")
+      assert(f.text.contains("\"route_path\":\"/llm/chat\""), "route_path")
+      match host_runtime::decode_text(f.text) {
+        Ok(m) => {
+          let rid = msg_get_str(m, "id")
+          let reply = host_runtime::response_message(
+            rid,
+            mt_jobj([
+              ("status", mt_jint(201L)),
+              ("headers", mt_jobj([("x-llm", mt_jstr("yes"))])),
+              ("body_base64", mt_jstr(base64::encode("{\"reply\":\"ok\"}".to_bytes()))),
+            ]),
+          )
+          assert(mgr.complete_outbound_reply(reply), "llm reply matched")
+        }
+        Err(e) => assert(false, "decode llm: " + e)
+      }
+    }
+    None => assert(false, "missing llm frame")
+  }
+  llm_th.join()
+  match llm_done.recv() {
+    Some((st, txt)) => {
+      assert(st == 201, "expected proxy status 201")
+      assert(txt == "{\"reply\":\"ok\"}", "expected decoded base64 body: " + txt)
+    }
+    None => assert(false, "missing llm result")
+  }
+  mgr.shutdown()
+}
+
+// ---------------------------------------------------------------------------
+// 4. Artifact authorization bounds, immutable 0x02 binary streaming, mutation rejection.
+
+test "S8: authorize_artifacts enforces bounds, strips src_path, and handles terminal errors" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "meet-auth-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "temp dir: " + e.to_string())
+      return
+    }
+  }
+  let p1 = fs::join(tmp, "one.txt")
+  let p2 = fs::join(tmp, "two.ogg")
+  let p3 = fs::join(tmp, "three.ogg")
+  let sub = fs::join(tmp, "adir")
+  let _ = fs::write_file(w, p1, "bounded-one".to_bytes())
+  let _ = fs::write_file(w, p2, "bounded-two".to_bytes())
+  let _ = fs::write_file(w, p3, "bounded-three".to_bytes())
+  let _ = fs::create_dir_all(w, sub)
+
+  let stop = AtomicInt::new(0)
+  let mgr = meeting_manager_new(stop)
+  let ev = mt_jobj([
+    (
+      "artifacts",
+      json::JsonValue::JArr([
+        mt_jobj([("kind", mt_jstr("transcript")), ("src_path", mt_jstr(p1))]),
+        mt_jobj([("kind", mt_jstr("audio")), ("src_path", mt_jstr(p2))]),
+        mt_jobj([("kind", mt_jstr("audio")), ("src_path", mt_jstr(p3))]),
+      ]),
+    ),
+  ])
+  match mgr.authorize_artifacts(w, "m1", ev) {
+    Ok((out_ev, refs)) => {
+      assert(refs.length() == MAX_ARTIFACTS_PER_EVENT, "expected 2 authorized refs")
+      assert(mgr.artifact_count() == MAX_ARTIFACTS_PER_EVENT, "table holds 2 refs")
+      let out_s = host_runtime::stringify_ecma_json(out_ev)
+      assert(!out_s.contains("src_path"), "src_path must be stripped: " + out_s)
+      assert(out_s.contains("\"source_error\":\"artifact_count_limit\""), "3rd artifact error")
+      mgr.release_artifacts(refs)
+      assert(mgr.artifact_count() == 0, "refs released cleanly")
+    }
+    Err(e) => assert(false, "authorize_artifacts failed: " + e)
+  }
+
+  // Non-regular file (directory) is terminal -> source_error: unavailable
+  let dir_ev = mt_jobj([
+    (
+      "artifacts",
+      json::JsonValue::JArr([
+        mt_jobj([("kind", mt_jstr("audio")), ("src_path", mt_jstr(sub))]),
+      ]),
+    ),
+  ])
+  match mgr.authorize_artifacts(w, "m1", dir_ev) {
+    Ok((out_ev, refs)) => {
+      assert(refs.length() == 0, "directory must not register")
+      let out_s = host_runtime::stringify_ecma_json(out_ev)
+      assert(out_s.contains("\"source_error\":\"unavailable\""), "dir source_error: " + out_s)
+    }
+    Err(e) => assert(false, "dir authorize unexpected err: " + e)
+  }
+
+  mgr.shutdown()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S8: meeting_artifact_read streams 140KiB via 0x02 binary frames and rejects mutations & traversal" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "meet-art-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "temp dir: " + e.to_string())
+      return
+    }
+  }
+  let path = fs::join(tmp, "transcript.bin")
+  let total_len = 140 * 1024
+  let payload = Bytes::new(total_len)
+  let mut i = 0
+  while i < total_len {
+    payload[i] = ((i * 13 + 7) & 0xFF).to_byte()
+    i = i + 1
+  }
+  match fs::write_file(w, path, payload) {
+    Ok(()) => ()
+    Err(e) => {
+      assert(false, "write payload: " + e.to_string())
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let stream_session = stream_session_new(stop, outbound, waker)
+  stream_session.open_generation(1L)
+  stream_session.set_connected(1L, true, empty_status_identity())
+
+  let mgr = meeting_manager_new(stop)
+  let (ref_id, size) = match mgr.register_artifact(w, "m-stream", path) {
+    Ok(pair) => pair
+    Err(_) => {
+      assert(false, "register_artifact failed")
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+  assert(ref_id.starts_with("mart_"), "mart_ prefix")
+  assert(size == total_len.to_int64(), "exact registered size")
+
+  // Security rejections before streaming
+  match execute_meeting_artifact_read(
+    w,
+    mgr,
+    stream_session,
+    1L,
+    "r-trav",
+    mt_jobj([
+      ("meeting_id", mt_jstr("m-stream")),
+      ("source_ref", mt_jstr("../../../etc/passwd")),
+      ("expected_size", mt_jint(size)),
+      ("max_bytes", mt_jint(size)),
+    ]),
+  ) {
+    Err(e) => assert(e == "unknown or expired meeting artifact reference", "traversal ref: " + e)
+    Ok(_) => assert(false, "traversal ref must fail")
+  }
+  match execute_meeting_artifact_read(
+    w,
+    mgr,
+    stream_session,
+    1L,
+    "r-cross",
+    mt_jobj([
+      ("meeting_id", mt_jstr("other-meeting")),
+      ("source_ref", mt_jstr(ref_id)),
+      ("expected_size", mt_jint(size)),
+      ("max_bytes", mt_jint(size)),
+    ]),
+  ) {
+    Err(e) => assert(e == "meeting artifact reference does not belong to this meeting", "cross meeting: " + e)
+    Ok(_) => assert(false, "cross-meeting read must fail")
+  }
+  match execute_meeting_artifact_read(
+    w,
+    mgr,
+    stream_session,
+    1L,
+    "r-size",
+    mt_jobj([
+      ("meeting_id", mt_jstr("m-stream")),
+      ("source_ref", mt_jstr(ref_id)),
+      ("expected_size", mt_jint(size - 1L)),
+      ("max_bytes", mt_jint(size)),
+    ]),
+  ) {
+    Err(e) => assert(e == "meeting artifact declared size mismatch", "size mismatch: " + e)
+    Ok(_) => assert(false, "size mismatch must fail")
+  }
+  match execute_meeting_artifact_read(
+    w,
+    mgr,
+    stream_session,
+    1L,
+    "r-budget",
+    mt_jobj([
+      ("meeting_id", mt_jstr("m-stream")),
+      ("source_ref", mt_jstr(ref_id)),
+      ("expected_size", mt_jint(size)),
+      ("max_bytes", mt_jint(size - 1L)),
+    ]),
+  ) {
+    Err(e) => assert(e == "meeting artifact exceeds server byte budget", "budget mismatch: " + e)
+    Ok(_) => assert(false, "budget mismatch must fail")
+  }
+
+  // Happy path: stream 140 KiB -> 3 binary 0x02 chunks (64K + 64K + 12K) + EOF frame
+  let read_done : Channel[Result[Int64, String]] = Channel::new(1)
+  let w_r = w
+  let mgr_r = mgr
+  let ss_r = stream_session
+  let ref_r = ref_id
+  let done_r = read_done
+  let reader_job = fn() {
+    let res = execute_meeting_artifact_read(
+      w_r,
+      mgr_r,
+      ss_r,
+      1L,
+      "art-req-1",
+      mt_jobj([
+        ("meeting_id", mt_jstr("m-stream")),
+        ("source_ref", mt_jstr(ref_r)),
+        ("expected_size", mt_jint(size)),
+        ("max_bytes", mt_jint(size)),
+      ]),
+    )
+    match res {
+      Ok(v) => {
+        let _ = done_r.send(Ok(mt_int_field(v, "size")))
+      }
+      Err(e) => {
+        let _ = done_r.send(Err(e))
+      }
+    }
+  }
+  let r_th = match thread::start(move reader_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn reader: " + e.to_string())
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+  let recv_hash = crypto::Sha256::new()
+  let mut bin_chunks = 0
+  let mut saw_eof = false
+  let mut total_rx = 0
+  let mut read_res : Option[Result[Int64, String]] = None
+  while !saw_eof || read_res is None {
+    let batch = mt_drain_outbound(outbound)
+    for f in batch {
+      match f.binary {
+        Some(imm) => {
+          let bin = imm.to_bytes()
+          match host_runtime::decode_binary(bin) {
+            host_runtime::BinaryDecodeResult::Stream(msg) => {
+              match msg.stream {
+                Some(sp) => {
+                  match sp.data {
+                    host_runtime::StreamData::RawBytes(chunk) => {
+                      bin_chunks = bin_chunks + 1
+                      total_rx = total_rx + chunk.length()
+                      recv_hash.update(chunk)
+                    }
+                    _ => ()
+                  }
+                  match sp.seq {
+                    host_runtime::StreamSeq::Int(seq) => stream_session.complete_pending_ack("art-req-1", seq, "")
+                    _ => ()
+                  }
+                }
+                None => ()
+              }
+            }
+            _ => assert(false, "expected binary stream frame")
+          }
+        }
+        None => {
+          if f.text.contains("\"eof\":true") {
+            saw_eof = true
+          }
+        }
+      }
+    }
+    if read_res is None {
+      match read_done.recv_timeout(5L) {
+        Ok(Some(r)) => {
+          read_res = Some(r)
+          if r is Err(_) {
+            break
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  r_th.join()
+  match read_res {
+    Some(Ok(n)) => assert(n == size, "returned size mismatch")
+    Some(Err(e)) => assert(false, "artifact read failed: " + e)
+    None => assert(false, "missing read result")
+  }
+  assert(bin_chunks == 3, "expected 3 binary 64KiB chunks, got " + bin_chunks.to_string())
+  assert(total_rx == total_len, "received byte count mismatch")
+  assert(recv_hash.finalize_hex() == crypto::sha256_hex(payload), "SHA-256 mismatch")
+
+  // Same-size mutation mid-stream must fail WITHOUT emitting EOF!
+  let mut_done : Channel[String] = Channel::new(1)
+  let w_m = w
+  let mgr_m = mgr
+  let ss_m = stream_session
+  let ref_m = ref_id
+  let done_m = mut_done
+  let mut_job = fn() {
+    let res = execute_meeting_artifact_read(
+      w_m,
+      mgr_m,
+      ss_m,
+      1L,
+      "art-req-mut",
+      mt_jobj([
+        ("meeting_id", mt_jstr("m-stream")),
+        ("source_ref", mt_jstr(ref_m)),
+        ("expected_size", mt_jint(size)),
+        ("max_bytes", mt_jint(size)),
+      ]),
+    )
+    match res {
+      Ok(_) => {
+        let _ = done_m.send("UNEXPECTED_OK")
+      }
+      Err(e) => {
+        let _ = done_m.send(e)
+      }
+    }
+  }
+  let m_th = match thread::start(move mut_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn mut reader: " + e.to_string())
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+  let mut mutated = false
+  let mut mut_eof = false
+  let mut mut_res = ""
+  while mut_res == "" {
+    let batch = mt_drain_outbound(outbound)
+    for f in batch {
+      match f.binary {
+        Some(imm) => {
+          if !mutated {
+            mutated = true
+            let altered = Bytes::new(total_len)
+            let mut k = 0
+            while k < total_len {
+              altered[k] = 0x7A.to_byte()
+              k = k + 1
+            }
+            let _ = fs::write_file(w, path, altered)
+          }
+          match host_runtime::decode_binary(imm.to_bytes()) {
+            host_runtime::BinaryDecodeResult::Stream(msg) =>
+            match msg.stream {
+              Some(sp) =>
+              match sp.seq {
+                host_runtime::StreamSeq::Int(seq) => stream_session.complete_pending_ack("art-req-mut", seq, "")
+                _ => ()
+              }
+              None => ()
+            }
+            _ => ()
+          }
+        }
+        None => {
+          if f.text.contains("\"eof\":true") {
+            mut_eof = true
+          }
+        }
+      }
+    }
+    match mut_done.recv_timeout(5L) {
+      Ok(Some(s)) => mut_res = s
+      _ => ()
+    }
+  }
+  m_th.join()
+  assert(mut_res.contains("meeting artifact changed"), "expected changed error, got: " + mut_res)
+  assert(!mut_eof, "mutated stream must NOT emit EOF")
+
+  mgr.release_artifacts([ref_id])
+  mgr.shutdown()
+  let _ = fs::remove_all(w, tmp)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pinned callback port, multi-instance isolation, scope gate, downgrade & teardown cleanup.
+
+test "S8: pinned callback port accepts pre-join TCP callback and rejects busy port" (w : World) {
+  let holder = tcp_listen(w, "127.0.0.1", 0)
+  assert(holder >= 0, "holder listen")
+  let busy_port = tcp_local_port(w, holder)
+
+  let stop = AtomicInt::new(0)
+  let mgr_busy = meeting_manager_new(stop)
+  let cfg_busy = ConnectorConfig::{
+    ..default_connector_config(),
+    meet_url: "http://127.0.0.1:1",
+    meet_callback_port: busy_port,
+  }
+  match mgr_busy.start_if_pinned(w, cfg_busy, false) {
+    Err(e) => assert(e.contains("bind pinned meeting callback port"), "busy port err: " + e)
+    Ok(()) => assert(false, "busy pinned port must fail at startup")
+  }
+  mgr_busy.shutdown()
+  tcp_close(w, holder)
+
+  // Now bind an ephemeral callback server over real TCP and POST /meeting-events to it!
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let mgr = meeting_manager_new(stop)
+  mgr.configure_for_test("http://127.0.0.1:1", "", 0, outbound, waker, 4)
+  mgr.activate_connection(1L)
+  let cb_url = match mgr.ensure_callback_with_config(w, ConnectorConfig::{ ..default_connector_config(), meet_url: "http://127.0.0.1:1" }) {
+    Ok(u) => u
+    Err(e) => {
+      assert(false, "ensure_callback failed: " + e)
+      return
+    }
+  }
+  assert(cb_url.ends_with("/meeting-events"), "callback URL suffix: " + cb_url)
+
+  // Spawn an HTTP client posting a cache-miss callback over real TCP while test acts as Salix.
+  let cli_done : Channel[Int] = Channel::new(1)
+  let w_c = w
+  let url_c = cb_url
+  let stop_c = stop
+  let done_c = cli_done
+  let cli_job = fn() {
+    let req = mt_jobj([
+      ("method", mt_jstr("POST")),
+      ("url", mt_jstr(url_c)),
+      ("headers", mt_jobj([("authorization", mt_jstr("Bearer tcp-tok")), ("content-type", mt_jstr("application/json"))])),
+      ("body", mt_jstr("{\"event\":{\"meeting_id\":\"m-tcp\",\"type\":\"meeting_runtime_update\",\"status\":\"done\"}}")),
+      ("timeout_seconds", mt_jint(5L)),
+    ])
+    match execute_http_request_with_stop(w_c, req, stop_c) {
+      Ok(v) => {
+        let _ = done_c.send(mt_int_field(v, "status").to_int())
+      }
+      Err(_) => {
+        let _ = done_c.send(-1)
+      }
+    }
+  }
+  let cli_th = match thread::start(move cli_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn cli: " + e.to_string())
+      mgr.shutdown()
+      return
+    }
+  }
+  let mut answered = false
+  let mut cli_early : Option[Int] = None
+  while !answered && cli_early is None {
+    let batch = mt_drain_outbound(outbound)
+    for f in batch {
+      match host_runtime::decode_text(f.text) {
+        Ok(m) => {
+          let rid = msg_get_str(m, "id")
+          let _ = mgr.complete_outbound_reply(host_runtime::response_message(rid, mt_jobj([("ok", mt_jbool(true))])))
+          answered = true
+        }
+        Err(_) => ()
+      }
+    }
+    if !answered {
+      match cli_done.recv_timeout(5L) {
+        Ok(Some(st)) => cli_early = Some(st)
+        _ => ()
+      }
+    }
+  }
+  cli_th.join()
+  let cli_st = match cli_early {
+    Some(st) => Some(st)
+    None => cli_done.recv()
+  }
+  assert(cli_st == Some(202), "real TCP callback returned 202")
+  mgr.shutdown()
+}
+
+test "S8: scope gate blocks meeting methods, multi-instance isolation, and downgrade cleanup" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "meet-iso-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "temp dir: " + e.to_string())
+      return
+    }
+  }
+  let art_file = fs::join(tmp, "a.txt")
+  let _ = fs::write_file(w, art_file, "secret-meeting-data".to_bytes())
+
+  // 1. Scope gate rejects all 5 meeting methods in local_file_read
+  let scoped_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+    device_mode: true,
+    device_access: AccessLevel::Read,
+    meet_url: "http://127.0.0.1:1",
+  }
+  for m in ["meeting_join", "meeting_leave", "meeting_send_chat", "meeting_session_status", "meeting_artifact_read"] {
+    let rep = dispatch_request(w, scoped_cfg, "sc-1", m, mt_jobj([("meeting_id", mt_jstr("m1"))]))
+    let err = msg_get_str(rep, "error")
+    assert(err.contains("is not permitted for a local_file_read station"), "scope gate for " + m + ": " + err)
+  }
+
+  // 2. Multi-instance isolation: two ProcessTables own completely independent MeetingManagers
+  let stop_a = AtomicInt::new(0)
+  let stop_b = AtomicInt::new(0)
+  let pt_a = process_table_new(stop_a)
+  let pt_b = process_table_new(stop_b)
+  pt_a.meeting.track_session("m1", "sess-A")
+  pt_a.meeting.track_token("m1", "tok-A")
+  let (ref_a, _) = match pt_a.meeting.register_artifact(w, "m1", art_file) {
+    Ok(p) => p
+    Err(_) => {
+      assert(false, "register A")
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+  assert(pt_b.meeting.session_for("m1") == "", "instance B must not see A's session")
+  assert(pt_b.meeting.artifact_count() == 0, "instance B must not see A's artifacts")
+  assert(pt_b.meeting.artifact_for_read(w, "m1", ref_a) is None, "instance B must not read A's ref")
+
+  // 3. Scope downgrade on instance A clears A's callback server, sessions, tokens, artifacts
+  //    and immediately fails in-flight outbound callbacks without affecting instance B!
+  let outbound_a : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker_a : Mutex[Option[WsWaker]] = Mutex::new(None)
+  pt_a.meeting.configure_for_test("http://127.0.0.1:1", "", 0, outbound_a, waker_a, 4)
+  pt_a.meeting.activate_connection(1L)
+  let cb_a = match pt_a.meeting.ensure_callback_with_config(w, ConnectorConfig::{ ..default_connector_config(), meet_url: "http://127.0.0.1:1" }) {
+    Ok(u) => u
+    Err(e) => {
+      assert(false, "ensure cb A: " + e)
+      return
+    }
+  }
+  assert(cb_a != "", "cb A bound")
+  pt_b.meeting.track_session("m1", "sess-B")
+
+  let held_done : Channel[Int] = Channel::new(1)
+  let w_h = w
+  let mgr_h = pt_a.meeting
+  let done_h = held_done
+  let held_job = fn() {
+    let h : Map[String, String] = Map::new()
+    h.set("authorization", "Bearer tok-A")
+    let r = mgr_h.handle_callback_request(w_h, "POST", "/meeting-events", h, "{\"event\":{\"meeting_id\":\"m1\",\"type\":\"caption\"}}".to_bytes())
+    let _ = done_h.send(r.status)
+  }
+  let held_th = match thread::start(move held_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn held: " + e.to_string())
+      return
+    }
+  }
+  let mut held_early : Option[Int] = None
+  while pt_a.meeting.pending_outbound_count() == 0 && held_early is None {
+    match held_done.recv_timeout(5L) {
+      Ok(Some(st)) => held_early = Some(st)
+      _ => ()
+    }
+  }
+  // Downgrade A!
+  pt_a.kill_all_for_scope_downgrade(w)
+  held_th.join()
+  let held_st = match held_early {
+    Some(st) => Some(st)
+    None => held_done.recv()
+  }
+  assert(held_st == Some(503), "in-flight callback must fail 503 immediately on downgrade")
+  assert(pt_a.meeting.is_scope_restricted(), "A must be scope-restricted after downgrade")
+  assert(pt_a.meeting.session_for("m1") == "", "A session cleared on downgrade")
+  assert(pt_a.meeting.artifact_count() == 0, "A artifacts cleared on downgrade")
+  assert(pt_a.meeting.callback_base_url() != "", "A callback listener port preserved across downgrade")
+  assert(pt_b.meeting.session_for("m1") == "sess-B", "B must remain untouched by A's downgrade")
+
+  // While downgraded, both /meeting-events and /llm/chat must be refused with 503 and send 0 outbound frames.
+  let _ = mt_drain_outbound(outbound_a)
+  let restricted_hdrs : Map[String, String] = Map::new()
+  restricted_hdrs.set("authorization", "Bearer tok-A")
+  let ev_downgraded = pt_a.meeting.handle_callback_request(
+    w,
+    "POST",
+    "/meeting-events",
+    restricted_hdrs,
+    "{\"event\":{\"meeting_id\":\"m1\",\"type\":\"caption\"}}".to_bytes(),
+  )
+  assert(ev_downgraded.status == 503, "event callback while downgraded must return 503")
+  let llm_downgraded = pt_a.meeting.handle_callback_request(w, "POST", "/llm/chat", restricted_hdrs, "{}".to_bytes())
+  assert(llm_downgraded.status == 503, "llm callback while downgraded must return 503")
+  assert(mt_drain_outbound(outbound_a).length() == 0, "downgraded callbacks must send 0 outbound frames")
+
+  // 4. Widening access back to full on the SAME still-open WebSocket connection (no reconnect)
+  //    reopens callbacks on the preserved port and keeps the carrier active!
+  let cfg_a_full = ConnectorConfig::{ ..default_connector_config(), meet_url: "http://127.0.0.1:1" }
+  assert(pt_a.meeting.reopen_after_widen(w, cfg_a_full) is Ok(()), "reopen_after_widen must succeed")
+  assert(!pt_a.meeting.is_scope_restricted(), "A must not be scope-restricted after widen")
+  let _ = mt_drain_outbound(outbound_a)
+  let widen_done : Channel[Int] = Channel::new(1)
+  let ww = w
+  let mw = pt_a.meeting
+  let dw = widen_done
+  let widen_job = fn() {
+    let h : Map[String, String] = Map::new()
+    h.set("authorization", "Bearer tok-widened")
+    let r = mw.handle_callback_request(ww, "POST", "/meeting-events", h, "{\"event\":{\"meeting_id\":\"m2\",\"type\":\"caption\"}}".to_bytes())
+    let _ = dw.send(r.status)
+  }
+  let widen_th = match thread::start(move widen_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn widen: " + e.to_string())
+      return
+    }
+  }
+  let mut widen_early : Option[Int] = None
+  let mut widen_answered = false
+  while !widen_answered && widen_early is None {
+    for f in mt_drain_outbound(outbound_a) {
+      match host_runtime::decode_text(f.text) {
+        Ok(m) => {
+          let rid = msg_get_str(m, "id")
+          let _ = pt_a.meeting.complete_outbound_reply(host_runtime::response_message(rid, mt_jobj([("ok", mt_jbool(true))])))
+          widen_answered = true
+        }
+        Err(_) => ()
+      }
+    }
+    if !widen_answered {
+      match widen_done.recv_timeout(5L) {
+        Ok(Some(st)) => widen_early = Some(st)
+        _ => ()
+      }
+    }
+  }
+  widen_th.join()
+  let widen_st = match widen_early {
+    Some(st) => Some(st)
+    None => widen_done.recv()
+  }
+  assert(widen_st == Some(202), "callback after downgrade->widen on same WS must return 202")
+
+  pt_a.shutdown(w)
+  assert(pt_a.meeting.callback_base_url() == "", "A callback listener must close on shutdown")
+  pt_b.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S8: callback retry keeps stable event_id with fresh refs and fails closed without capability" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "meet-retry-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "temp dir: " + e.to_string())
+      return
+    }
+  }
+  let art_path = fs::join(tmp, "transcript.txt")
+  let _ = fs::write_file(w, art_path, "stable retry body".to_bytes())
+  let ev_body = ("{\"event\":{\"meeting_id\":\"m1\",\"type\":\"meeting_runtime_update\",\"status\":\"done\",\"artifacts\":[{\"kind\":\"transcript\",\"src_path\":" +
+    host_runtime::stringify_ecma_json(mt_jstr(art_path)) +
+    "}]}}").to_bytes()
+
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let mgr = meeting_manager_new(stop)
+  mgr.configure_for_test("http://unused", "", 0, outbound, waker, 4)
+  mgr.track_token("m1", "tok-r")
+  mgr.activate_connection(1L)
+
+  // Case 1: Salix rejects meeting_runtime_capabilities -> 503 fail-closed with 0 refs registered
+  let rej_done : Channel[Int] = Channel::new(1)
+  let w1 = w
+  let m1 = mgr
+  let b1 = ev_body.to_imm()
+  let d1 = rej_done
+  let job1 = fn() {
+    let h : Map[String, String] = Map::new()
+    h.set("authorization", "Bearer tok-r")
+    let r = m1.handle_callback_request(w1, "POST", "/meeting-events", h, b1.to_bytes())
+    let _ = d1.send(r.status)
+  }
+  let t1 = match thread::start(move job1) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn t1: " + e.to_string())
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+  let mut rej_st : Option[Int] = None
+  while rej_st is None {
+    for f in mt_drain_outbound(outbound) {
+      match host_runtime::decode_text(f.text) {
+        Ok(msg) => {
+          let rid = msg_get_str(msg, "id")
+          assert(msg_get_str(msg, "method") == "meeting_runtime_capabilities", "expected capability probe")
+          let _ = mgr.complete_outbound_reply(host_runtime::error_message(rid, "unknown method"))
+        }
+        Err(_) => ()
+      }
+    }
+    match rej_done.recv_timeout(5L) {
+      Ok(Some(st)) => rej_st = Some(st)
+      _ => ()
+    }
+  }
+  t1.join()
+  assert(rej_st == Some(503), "capability rejection must return 503")
+  assert(mgr.artifact_count() == 0, "capability rejection must register 0 refs")
+
+  // Case 2: Retry after Salix event error keeps identical event_id and issues fresh source_ref
+  let seen_eids : Array[String] = []
+  let seen_refs : Array[String] = []
+  let mut attempt = 0
+  while attempt < 2 {
+    let cb_done : Channel[Int] = Channel::new(1)
+    let wa = w
+    let ma = mgr
+    let ba = ev_body.to_imm()
+    let da = cb_done
+    let joba = fn() {
+      let h : Map[String, String] = Map::new()
+      h.set("authorization", "Bearer tok-r")
+      let r = ma.handle_callback_request(wa, "POST", "/meeting-events", h, ba.to_bytes())
+      let _ = da.send(r.status)
+    }
+    let ta = match thread::start(move joba) {
+      Ok(t) => t
+      Err(e) => {
+        assert(false, "spawn retry: " + e.to_string())
+        let _ = fs::remove_all(w, tmp)
+        return
+      }
+    }
+    let mut got_st : Option[Int] = None
+    while got_st is None {
+      for f in mt_drain_outbound(outbound) {
+        match host_runtime::decode_text(f.text) {
+          Ok(msg) => {
+            let rid = msg_get_str(msg, "id")
+            let meth = msg_get_str(msg, "method")
+            if meth == "meeting_runtime_capabilities" {
+              let _ = mgr.complete_outbound_reply(
+                host_runtime::response_message(
+                  rid,
+                  mt_jobj([("artifact_transport_versions", json::JsonValue::JArr([mt_jstr(MEETING_ARTIFACT_TRANSPORT)]))]),
+                ),
+              )
+            } else if meth == "meeting_runtime_event" {
+              match msg_get_field(msg, "params") {
+                Some(p) =>
+                match json_get_field(p, "event") {
+                  Some(ev) => {
+                    seen_eids.push(mt_str_field(ev, "event_id"))
+                    match json_get_field(ev, "artifacts") {
+                      Some(json::JsonValue::JArr(items)) if items.length() == 1 => {
+                        seen_refs.push(mt_str_field(items[0], "source_ref"))
+                      }
+                      _ => ()
+                    }
+                  }
+                  None => ()
+                }
+                None => ()
+              }
+              if attempt == 0 {
+                let _ = mgr.complete_outbound_reply(host_runtime::error_message(rid, "retry me"))
+              } else {
+                let _ = mgr.complete_outbound_reply(host_runtime::response_message(rid, mt_jobj([("ok", mt_jbool(true))])))
+              }
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      match cb_done.recv_timeout(5L) {
+        Ok(Some(st)) => got_st = Some(st)
+        _ => ()
+      }
+    }
+    ta.join()
+    if attempt == 0 {
+      assert(got_st == Some(503), "first attempt rejected by Salix must return 503")
+    } else {
+      assert(got_st == Some(202), "second attempt accepted by Salix must return 202")
+    }
+    attempt = attempt + 1
+  }
+  assert(seen_eids.length() == 2 && seen_eids[0] != "" && seen_eids[0] == seen_eids[1], "retry must keep stable event_id")
+  assert(seen_refs.length() == 2 && seen_refs[0] != "" && seen_refs[0] != seen_refs[1], "retry must mint fresh callback-scoped refs")
+  assert(mgr.artifact_count() == 0, "callback refs must not leak after retries")
+  mgr.shutdown()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S8: meeting_artifact_read rejects file growth mid-stream and oversized max_bytes" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "meet-grow-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "temp dir: " + e.to_string())
+      return
+    }
+  }
+  let path = fs::join(tmp, "audio.ogg")
+  let orig_len = 131072
+  let orig = Bytes::new(orig_len)
+  let mut i = 0
+  while i < orig_len {
+    orig[i] = 0x61.to_byte()
+    i = i + 1
+  }
+  let _ = fs::write_file(w, path, orig)
+
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let ss = stream_session_new(stop, outbound, waker)
+  ss.open_generation(1L)
+  ss.set_connected(1L, true, empty_status_identity())
+  let mgr = meeting_manager_new(stop)
+  let (ref_id, size) = match mgr.register_artifact(w, "m-grow", path) {
+    Ok(p) => p
+    Err(_) => {
+      assert(false, "register failed")
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+
+  // max_bytes > MAX_MEETING_ARTIFACT_SIZE rejected
+  match execute_meeting_artifact_read(
+    w,
+    mgr,
+    ss,
+    1L,
+    "r-over",
+    mt_jobj([
+      ("meeting_id", mt_jstr("m-grow")),
+      ("source_ref", mt_jstr(ref_id)),
+      ("expected_size", mt_jint(size)),
+      ("max_bytes", mt_jint((MAX_MEETING_ARTIFACT_SIZE + 1).to_int64())),
+    ]),
+  ) {
+    Err(e) => assert(e == "meeting artifact exceeds server byte budget", "over max_bytes: " + e)
+    Ok(_) => assert(false, "max_bytes > 30MiB must fail")
+  }
+
+  // Append growth during streaming -> rejected without EOF
+  let done_ch : Channel[String] = Channel::new(1)
+  let wg = w
+  let mg = mgr
+  let sg = ss
+  let rg = ref_id
+  let dg = done_ch
+  let jobg = fn() {
+    match execute_meeting_artifact_read(
+      wg,
+      mg,
+      sg,
+      1L,
+      "r-grow",
+      mt_jobj([
+        ("meeting_id", mt_jstr("m-grow")),
+        ("source_ref", mt_jstr(rg)),
+        ("expected_size", mt_jint(size)),
+        ("max_bytes", mt_jint(MAX_MEETING_ARTIFACT_SIZE.to_int64())),
+      ]),
+    ) {
+      Ok(_) => {
+        let _ = dg.send("UNEXPECTED_OK")
+      }
+      Err(e) => {
+        let _ = dg.send(e)
+      }
+    }
+  }
+  let th = match thread::start(move jobg) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn grow: " + e.to_string())
+      let _ = fs::remove_all(w, tmp)
+      return
+    }
+  }
+  let mut appended = false
+  let mut saw_eof = false
+  let mut err_res = ""
+  while err_res == "" {
+    for f in mt_drain_outbound(outbound) {
+      match f.binary {
+        Some(imm) => {
+          if !appended {
+            appended = true
+            let grown = Bytes::new(orig_len + 6)
+            let mut k = 0
+            while k < orig_len {
+              grown[k] = 0x61.to_byte()
+              k = k + 1
+            }
+            grown[orig_len] = 0x67.to_byte()
+            let _ = fs::write_file(w, path, grown)
+          }
+          match host_runtime::decode_binary(imm.to_bytes()) {
+            host_runtime::BinaryDecodeResult::Stream(msg) =>
+            match msg.stream {
+              Some(sp) =>
+              match sp.seq {
+                host_runtime::StreamSeq::Int(seq) => ss.complete_pending_ack("r-grow", seq, "")
+                _ => ()
+              }
+              None => ()
+            }
+            _ => ()
+          }
+        }
+        None =>
+        if f.text.contains("\"eof\":true") {
+          saw_eof = true
+        }
+      }
+    }
+    match done_ch.recv_timeout(5L) {
+      Ok(Some(s)) => err_res = s
+      _ => ()
+    }
+  }
+  th.join()
+  assert(err_res.contains("changed while streaming"), "expected growth rejection: " + err_res)
+  assert(!saw_eof, "growth rejection must NOT emit EOF")
+  mgr.release_artifacts([ref_id])
+  mgr.shutdown()
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn mt_post_over_tcp_with_salix(
+  w : World,
+  url : String,
+  auth_bearer : String,
+  body : String,
+  mgr : MeetingManager,
+  outbound : Mutex[Array[OutboundFrame]],
+  stop : AtomicInt,
+  answer_outbound : Bool,
+) -> (Int, String, Int) {
+  let done_ch : Channel[(Int, String)] = Channel::new(1)
+  let w_c = w
+  let url_c = url
+  let auth_c = auth_bearer
+  let body_c = body
+  let stop_c = stop
+  let d_c = done_ch
+  let job = fn() {
+    let req = mt_jobj([
+      ("method", mt_jstr("POST")),
+      ("url", mt_jstr(url_c)),
+      (
+        "headers",
+        mt_jobj([
+          ("authorization", mt_jstr("Bearer " + auth_c)),
+          ("content-type", mt_jstr("application/json")),
+        ]),
+      ),
+      ("body", mt_jstr(body_c)),
+      ("timeout_seconds", mt_jint(5L)),
+    ])
+    match execute_http_request_with_stop(w_c, req, stop_c) {
+      Ok(v) => {
+        let _ = d_c.send((mt_int_field(v, "status").to_int(), mt_str_field(v, "body")))
+      }
+      Err(e) => {
+        let _ = d_c.send((-1, e))
+      }
+    }
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => return (-1, e.to_string(), 0)
+  }
+  let mut fwd = 0
+  let mut res : Option[(Int, String)] = None
+  while res is None {
+    for f in mt_drain_outbound(outbound) {
+      match host_runtime::decode_text(f.text) {
+        Ok(m) => {
+          let rid = msg_get_str(m, "id")
+          let meth = msg_get_str(m, "method")
+          if meth == "meeting_runtime_event" {
+            fwd = fwd + 1
+            if answer_outbound {
+              let _ = mgr.complete_outbound_reply(host_runtime::response_message(rid, mt_jobj([("ok", mt_jbool(true))])))
+            }
+          } else if meth == "runtime_proxy" {
+            fwd = fwd + 1
+            if answer_outbound {
+              let _ = mgr.complete_outbound_reply(
+                host_runtime::response_message(rid, mt_jobj([("status", mt_jint(200L)), ("body", mt_jstr("ok"))])),
+              )
+            }
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    match done_ch.recv_timeout(5L) {
+      Ok(Some(pair)) => res = Some(pair)
+      _ => ()
+    }
+  }
+  th.join()
+  match res {
+    Some((st, b)) => (st, b, fwd)
+    None => (-1, "no response", fwd)
+  }
+}
+
+fn mt_extract_port_from_http_url(url : String) -> Int {
+  // Parse `http://<host>:<port>/...`
+  let after_scheme = if url.starts_with("http://") { url.slice(7, url.length()) } else { url }
+  let slash = after_scheme.index_of("/")
+  let host_port = if slash >= 0 { after_scheme.slice(0, slash) } else { after_scheme }
+  let colon = host_port.index_of(":")
+  if colon < 0 {
+    return 0
+  }
+  let port_s = host_port.slice(colon + 1, host_port.length())
+  match parse_listen_port(port_s) {
+    Ok(p) => p
+    Err(_) => 0
+  }
+}
+
+test "S8: real TCP callback and llm/chat survive read/off downgrade and full widen on pinned and dynamic ports" (w : World) {
+  let combos : Array[(String, Bool)] = [
+    ("read", true),
+    ("off", false),
+    ("off", true),
+    ("read", false),
+  ]
+  for combo in combos {
+    let (mode, pinned) = combo
+    let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "meet-resume-") {
+      Ok(d) => d
+      Err(e) => {
+        assert(false, "temp dir: " + e.to_string())
+        return
+      }
+    }
+    let cfg_path = fs::join(tmp, "station.json")
+    let _ = fs::write_file(w, cfg_path, "{}".to_bytes())
+
+    let mut pinned_port = 0
+    if pinned {
+      let probe = tcp_listen(w, "127.0.0.1", 0)
+      assert(probe >= 0, "probe listen for pinned port")
+      pinned_port = tcp_local_port(w, probe)
+      tcp_close(w, probe)
+    }
+
+    // Fake meetnative handling:
+    // 0: status -> none
+    // 1: join -> session msess_s8-resume (captures callback_url & llm_url)
+    // 2: status -> live msess_s8-resume (after widen)
+    // 3: status -> live msess_s8-resume (inside adopt meeting_join; 0 second POST /join!)
+    // 4: chat -> ok
+    // 5: leave -> 204
+    let lfd = tcp_listen(w, "127.0.0.1", 0)
+    assert(lfd >= 0, "fake meetnative listen")
+    let meet_port = tcp_local_port(w, lfd)
+    let join_body_ch : Channel[String] = Channel::new(2)
+    let w_srv = w
+    let jch = join_body_ch
+    let srv_job = fn() {
+      let mut step = 0
+      while step < 6 {
+        let cfd = tcp_accept(w_srv, lfd)
+        if cfd < 0 {
+          break
+        }
+        let (_, _, body) = mt_read_http_req_blocking(w_srv, cfd)
+        if step == 0 {
+          mt_write_http_json(w_srv, cfd, 200, "{\"meeting_id\":\"s8-resume\",\"active\":false}")
+        } else if step == 1 {
+          let _ = jch.send(body)
+          mt_write_http_json(w_srv, cfd, 200, "{\"session\":\"msess_s8-resume\",\"status\":\"joined\"}")
+        } else if step == 2 || step == 3 {
+          mt_write_http_json(w_srv, cfd, 200, "{\"meeting_id\":\"s8-resume\",\"active\":true,\"session\":\"msess_s8-resume\"}")
+        } else if step == 4 {
+          mt_write_http_json(w_srv, cfd, 200, "{\"ok\":true}")
+        } else {
+          let _ = tcp_write(w_srv, cfd, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+        tcp_close(w_srv, cfd)
+        step = step + 1
+      }
+      tcp_close(w_srv, lfd)
+    }
+    let srv_th = match thread::start(move srv_job) {
+      Ok(t) => t
+      Err(e) => {
+        tcp_close(w, lfd)
+        assert(false, "spawn fake meetnative: " + e.to_string())
+        let _ = fs::remove_all(w, tmp)
+        return
+      }
+    }
+
+    let stop = AtomicInt::new(0)
+    let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+    let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+    let pt = process_table_new(stop)
+    let meet_url = "http://127.0.0.1:" + meet_port.to_string()
+    let cfg = ConnectorConfig::{
+      ..default_connector_config(),
+      root: tmp,
+      device_mode: true,
+      device_access: AccessLevel::Full,
+      station_config_path: cfg_path,
+      meet_url: meet_url,
+      meet_callback_port: pinned_port,
+    }
+    pt.meeting.configure_for_test(meet_url, "", pinned_port, outbound, waker, 4)
+    assert(pt.meeting.start_if_pinned(w, cfg, false) is Ok(()), "start_if_pinned " + mode)
+    pt.meeting.activate_connection(1L)
+
+    let scope_state = runtime_scope_state_new(
+      ScopeSnapshot::{
+        device_mode: true,
+        device_mesh: false,
+        device_access: AccessLevel::Full,
+        conn_scope: "",
+        started_scoped: false,
+        dynamically_widened: false,
+        station_config_path: cfg_path,
+        owner_user_id: "",
+        version: 1L,
+      },
+    )
+    let stream_sess = stream_session_new(stop, outbound, waker)
+    let join_params = mt_jobj([
+      ("meeting_id", mt_jstr("s8-resume")),
+      ("meet_url", mt_jstr("https://example.test/room")),
+      ("runtime_token", mt_jstr("fixture-token")),
+      ("llm_capability_token", mt_jstr("fixture-llm")),
+    ])
+
+    // 1. Initial join
+    let r_join = dispatch_request_with_stream(w, cfg, scope_state, pt, stream_sess, 1L, stop, "j1", "meeting_join", join_params)
+    assert(msg_get_str(r_join.reply, "error") == "", "initial join ok: " + msg_get_str(r_join.reply, "error"))
+    let join_body_raw = match join_body_ch.recv() {
+      Some(s) => s
+      None => ""
+    }
+    let join_body_json = match json::parse(join_body_raw) {
+      Ok(v) => v
+      Err(_) => mt_jobj([])
+    }
+    let cb_url = mt_str_field(join_body_json, "callback_url")
+    let llm_url = mt_str_field(join_body_json, "llm_url")
+    let cb_port = mt_extract_port_from_http_url(cb_url)
+    assert(cb_url.ends_with("/meeting-events") && cb_port > 0, "valid callback_url: " + cb_url)
+    assert(llm_url.ends_with("/llm/chat") && mt_extract_port_from_http_url(llm_url) == cb_port, "valid llm_url: " + llm_url)
+    if pinned {
+      assert(cb_port == pinned_port, "pinned callback port must match")
+    }
+
+    // 2. Initial real TCP event + LLM callbacks -> 202 / 200
+    let (st_ev0, _, fwd0) = mt_post_over_tcp_with_salix(
+      w,
+      cb_url,
+      "fixture-token",
+      "{\"event\":{\"meeting_id\":\"s8-resume\",\"type\":\"joiner_event\",\"event_id\":\"initial\"}}",
+      pt.meeting,
+      outbound,
+      stop,
+      true,
+    )
+    assert(st_ev0 == 202 && fwd0 == 1, "initial event 202/fwd=1 (" + mode + ")")
+    let (st_llm0, body_llm0, fwd_llm0) = mt_post_over_tcp_with_salix(w, llm_url, "fixture-llm", "{}", pt.meeting, outbound, stop, true)
+    assert(st_llm0 == 200 && body_llm0 == "ok" && fwd_llm0 == 1, "initial llm 200/ok (" + mode + ")")
+
+    // 3. Downgrade via device_access -> read or off; callbacks while downgraded must be rejected 503 with 0 forwards
+    let r_down = dispatch_request_with_stream(w, cfg, scope_state, pt, stream_sess, 1L, stop, "da1", "device_access", mt_jobj([("access", mt_jstr(mode))]))
+    assert(msg_get_str(r_down.reply, "error") == "", "downgrade ok")
+    let (st_ev_down, _, fwd_down) = mt_post_over_tcp_with_salix(
+      w,
+      cb_url,
+      "fixture-token",
+      "{\"event\":{\"meeting_id\":\"s8-resume\",\"type\":\"joiner_event\",\"event_id\":\"during-down\"}}",
+      pt.meeting,
+      outbound,
+      stop,
+      true,
+    )
+    assert(st_ev_down == 503 && fwd_down == 0, "downgraded event must be refused 503/fwd=0 (" + mode + ")")
+    let (st_llm_down, _, fwd_llm_down) = mt_post_over_tcp_with_salix(w, llm_url, "fixture-llm", "{}", pt.meeting, outbound, stop, true)
+    assert(st_llm_down == 503 && fwd_llm_down == 0, "downgraded llm must be refused 503/fwd=0 (" + mode + ")")
+
+    // 4. Widen back to full on the SAME WS connection -> status live, adopt meeting_join (already=true), send_chat ok
+    let r_up = dispatch_request_with_stream(w, cfg, scope_state, pt, stream_sess, 1L, stop, "da2", "device_access", mt_jobj([("access", mt_jstr("full"))]))
+    assert(msg_get_str(r_up.reply, "error") == "", "widen full ok")
+    let r_st = dispatch_request_with_stream(w, cfg, scope_state, pt, stream_sess, 1L, stop, "st1", "meeting_session_status", mt_jobj([("meeting_id", mt_jstr("s8-resume"))]))
+    assert(msg_get_str(r_st.reply, "error") == "", "status after widen ok")
+    let r_adopt = dispatch_request_with_stream(w, cfg, scope_state, pt, stream_sess, 1L, stop, "j2", "meeting_join", join_params)
+    assert(msg_get_str(r_adopt.reply, "error") == "", "adopt join ok")
+    let adopt_res = match msg_get_field(r_adopt.reply, "result") {
+      Some(v) => v
+      None => mt_jobj([])
+    }
+    assert(mt_bool_field(adopt_res, "accepted") && mt_bool_field(adopt_res, "already"), "adopt accepted+already (" + mode + ")")
+    let r_chat = dispatch_request_with_stream(
+      w,
+      cfg,
+      scope_state,
+      pt,
+      stream_sess,
+      1L,
+      stop,
+      "c1",
+      "meeting_send_chat",
+      mt_jobj([("meeting_id", mt_jstr("s8-resume")), ("message_id", mt_jstr("one")), ("text", mt_jstr("fixture"))]),
+    )
+    assert(msg_get_str(r_chat.reply, "error") == "", "send_chat after adopt ok")
+
+    // 5. Restored real TCP callbacks to the EXACT ORIGINAL cb_url & llm_url must succeed 202 / 200!
+    let (st_ev1, _, fwd1) = mt_post_over_tcp_with_salix(
+      w,
+      cb_url,
+      "fixture-token",
+      "{\"event\":{\"meeting_id\":\"s8-resume\",\"type\":\"joiner_event\",\"event_id\":\"restored\"}}",
+      pt.meeting,
+      outbound,
+      stop,
+      true,
+    )
+    assert(st_ev1 == 202 && fwd1 == 1, "restored event must return 202/fwd=1 (" + mode + ", pinned=" + pinned.to_string() + "), got " + st_ev1.to_string())
+    let (st_llm1, body_llm1, fwd_llm1) = mt_post_over_tcp_with_salix(w, llm_url, "fixture-llm", "{}", pt.meeting, outbound, stop, true)
+    assert(st_llm1 == 200 && body_llm1 == "ok" && fwd_llm1 == 1, "restored llm must return 200/ok (" + mode + ", pinned=" + pinned.to_string() + "), got " + st_llm1.to_string())
+
+    // 6. Leave + shutdown -> port MUST be cleanly released and immediately rebindable
+    let r_leave = dispatch_request_with_stream(w, cfg, scope_state, pt, stream_sess, 1L, stop, "l1", "meeting_leave", mt_jobj([("meeting_id", mt_jstr("s8-resume"))]))
+    assert(msg_get_str(r_leave.reply, "error") == "", "leave ok")
+    srv_th.join()
+    pt.shutdown(w)
+    let rebind = tcp_listen(w, "127.0.0.1", cb_port)
+    assert(rebind >= 0 && tcp_local_port(w, rebind) == cb_port, "callback port must be released after shutdown")
+    tcp_close(w, rebind)
+    let _ = fs::remove_all(w, tmp)
+  }
+}
+
+test "S8 R2: sibling shared-device widen and config hot-reload widen restore real TCP callbacks before any explicit meeting_join" (w : World) {
+  // Test both non-direct widen paths (sibling device_access RPC + config file hot-reload)
+  // across read/off and pinned/dynamic ports, verifying callbacks succeed 202/200 IMMEDIATELY
+  // after widen BEFORE any explicit meeting_join!
+  let cases : Array[(String, String, Bool)] = [
+    ("sibling", "off", false),
+    ("sibling", "read", true),
+    ("config", "read", true),
+    ("config", "read", false),
+  ]
+  for tc in cases {
+    let (source, down_mode, pinned) = tc
+    let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "meet-r2-widen-") {
+      Ok(d) => d
+      Err(e) => {
+        assert(false, "temp dir: " + e.to_string())
+        return
+      }
+    }
+    let cfg_path = fs::join(tmp, "station.json")
+    let _ = fs::write_file(w, cfg_path, "{}".to_bytes())
+
+    let mut pinned_port = 0
+    if pinned {
+      let probe = tcp_listen(w, "127.0.0.1", 0)
+      assert(probe >= 0, "probe listen for pinned port")
+      pinned_port = tcp_local_port(w, probe)
+      tcp_close(w, probe)
+    }
+
+    let hub = shared_device_scope_hub_new()
+    let cfg_a = ConnectorConfig::{
+      ..default_connector_config(),
+      server: "http://127.0.0.1:9001",
+      token: "tok-a",
+      root: tmp,
+      device_mode: true,
+      device_access: AccessLevel::Full,
+      conn_scope: "",
+      station_config_path: cfg_path,
+      meet_url: "http://127.0.0.1:1",
+      meet_callback_port: pinned_port,
+    }
+    let scope_shared = hub.acquire_device_scope(w, cfg_a)
+    let ctl_a = instance_live_control_new()
+    let lid_a = hub.register(ctl_a)
+    let outbound_a : Mutex[Array[OutboundFrame]] = Mutex::new([])
+    let waker_a : Mutex[Option[WsWaker]] = Mutex::new(None)
+    let pt_a = process_table_new(ctl_a.stop)
+    let ss_a = stream_session_new(ctl_a.stop, outbound_a, waker_a)
+    pt_a.meeting.configure_for_test("http://127.0.0.1:1", "", pinned_port, outbound_a, waker_a, 4)
+    assert(pt_a.meeting.start_if_pinned(w, cfg_a, false) is Ok(()), "start_if_pinned " + source)
+    pt_a.meeting.activate_connection(1L)
+
+    // Bind instance A's callback listener (pinned or dynamic) and track initial meeting token.
+    let cb_url = match pt_a.meeting.ensure_callback_with_config(w, cfg_a) {
+      Ok(u) => u
+      Err(e) => {
+        assert(false, "ensure_callback A: " + e)
+        return
+      }
+    }
+    let cb_port = mt_extract_port_from_http_url(cb_url)
+    let llm_url = pt_a.meeting.callback_base_url() + "/llm/chat"
+    assert(cb_port > 0, "valid cb_port")
+    if pinned {
+      assert(cb_port == pinned_port, "pinned port match")
+    }
+    pt_a.meeting.track_token("s8-r2", "fixture-token")
+    pt_a.meeting.track_session("s8-r2", "msess_s8-r2")
+
+    // 1. Initial real TCP callbacks succeed 202 / 200
+    let (st0, _, fwd0) = mt_post_over_tcp_with_salix(
+      w,
+      cb_url,
+      "fixture-token",
+      "{\"event\":{\"meeting_id\":\"s8-r2\",\"type\":\"joiner_event\",\"event_id\":\"init\"}}",
+      pt_a.meeting,
+      outbound_a,
+      ctl_a.stop,
+      true,
+    )
+    assert(st0 == 202 && fwd0 == 1, "initial event 202 (" + source + ")")
+    let (llm0, llm_b0, llm_f0) = mt_post_over_tcp_with_salix(w, llm_url, "fixture-llm", "{}", pt_a.meeting, outbound_a, ctl_a.stop, true)
+    assert(llm0 == 200 && llm_b0 == "ok" && llm_f0 == 1, "initial llm 200 (" + source + ")")
+
+    let mut live_cfg_a = cfg_a
+    if source == "sibling" {
+      // Sibling B downgrades shared device scope via its own device_access RPC
+      let stop_b = AtomicInt::new(0)
+      let pt_b = process_table_new(stop_b)
+      let ss_b = stream_session_new(stop_b, Mutex::new([]), Mutex::new(None))
+      let r_b_down = dispatch_request_with_stream(
+        w,
+        cfg_a,
+        scope_shared,
+        pt_b,
+        ss_b,
+        1L,
+        stop_b,
+        "b-down",
+        "device_access",
+        mt_jobj([("access", mt_jstr(down_mode))]),
+      )
+      assert(msg_get_str(r_b_down.reply, "error") == "", "sibling B downgrade ok")
+      // Instance A's connection loop syncs to shared snapshot before publishing downgraded metadata
+      let snap_down = scope_shared.snapshot()
+      sync_runtime_for_scope(w, live_cfg_a, pt_a, ss_a, snap_down.device_mode, snap_down.conn_scope, snap_down.device_access)
+
+      // While downgraded, real TCP callbacks on A MUST be refused 503 with 0 forwards
+      let (sd_ev, _, fd_ev) = mt_post_over_tcp_with_salix(
+        w,
+        cb_url,
+        "fixture-token",
+        "{\"event\":{\"meeting_id\":\"s8-r2\",\"type\":\"joiner_event\",\"event_id\":\"down\"}}",
+        pt_a.meeting,
+        outbound_a,
+        ctl_a.stop,
+        true,
+      )
+      assert(sd_ev == 503 && fd_ev == 0, "sibling downgrade refuses event 503")
+      let (sd_llm, _, fd_llm) = mt_post_over_tcp_with_salix(w, llm_url, "fixture-llm", "{}", pt_a.meeting, outbound_a, ctl_a.stop, true)
+      assert(sd_llm == 503 && fd_llm == 0, "sibling downgrade refuses llm 503")
+
+      // Sibling B widens shared device scope back to full
+      let r_b_up = dispatch_request_with_stream(
+        w,
+        cfg_a,
+        scope_shared,
+        pt_b,
+        ss_b,
+        1L,
+        stop_b,
+        "b-up",
+        "device_access",
+        mt_jobj([("access", mt_jstr("full"))]),
+      )
+      assert(msg_get_str(r_b_up.reply, "error") == "", "sibling B widen ok")
+      // Instance A's connection loop syncs to shared snapshot BEFORE publishing full metadata
+      let snap_up = scope_shared.snapshot()
+      sync_runtime_for_scope(w, live_cfg_a, pt_a, ss_a, snap_up.device_mode, snap_up.conn_scope, snap_up.device_access)
+      pt_b.shutdown(w)
+    } else {
+      // Config hot-reload downgrades A's scope to local_file_read via apply_pending_in_place_target
+      ctl_a.publish_in_place_target(LiveInPlaceTarget::{ proxy: "", token: "tok-a", scope_override: Some(SCOPE_LOCAL_FILE_READ) }, false)
+      let (cfg_down, tr_down, _) = apply_pending_in_place_target(w, live_cfg_a, scope_shared, pt_a, ss_a, ctl_a, hub, lid_a, true, true)
+      assert(tr_down is Some(_), "config downgrade transition")
+      live_cfg_a = cfg_down
+
+      // While downgraded, real TCP callbacks on A MUST be refused 503 with 0 forwards
+      let (cd_ev, _, cfd_ev) = mt_post_over_tcp_with_salix(
+        w,
+        cb_url,
+        "fixture-token",
+        "{\"event\":{\"meeting_id\":\"s8-r2\",\"type\":\"joiner_event\",\"event_id\":\"cfg-down\"}}",
+        pt_a.meeting,
+        outbound_a,
+        ctl_a.stop,
+        true,
+      )
+      assert(cd_ev == 503 && cfd_ev == 0, "config downgrade refuses event 503")
+      let (cd_llm, _, cfd_llm) = mt_post_over_tcp_with_salix(w, llm_url, "fixture-llm", "{}", pt_a.meeting, outbound_a, ctl_a.stop, true)
+      assert(cd_llm == 503 && cfd_llm == 0, "config downgrade refuses llm 503")
+
+      // Config hot-reload widens A's scope back to "" (full) via apply_pending_in_place_target
+      ctl_a.publish_in_place_target(LiveInPlaceTarget::{ proxy: "", token: "tok-a", scope_override: Some("") }, false)
+      let (cfg_up, tr_up, _) = apply_pending_in_place_target(w, live_cfg_a, scope_shared, pt_a, ss_a, ctl_a, hub, lid_a, true, true)
+      assert(tr_up is Some(_), "config widen transition")
+      live_cfg_a = cfg_up
+    }
+
+    // 2. WITHOUT ANY EXPLICIT meeting_join, original real TCP event & LLM callbacks MUST succeed 202 / 200!
+    assert(!pt_a.meeting.is_scope_restricted(), "scope_restricted must be cleared before publishing full (" + source + ")")
+    let (st1, _, fwd1) = mt_post_over_tcp_with_salix(
+      w,
+      cb_url,
+      "fixture-token",
+      "{\"event\":{\"meeting_id\":\"s8-r2\",\"type\":\"joiner_event\",\"event_id\":\"after-widen-no-join\"}}",
+      pt_a.meeting,
+      outbound_a,
+      ctl_a.stop,
+      true,
+    )
+    assert(st1 == 202 && fwd1 == 1, "post-widen event before join must return 202/fwd=1 (" + source + "), got " + st1.to_string())
+    let (llm1, llm_b1, llm_f1) = mt_post_over_tcp_with_salix(w, llm_url, "fixture-llm", "{}", pt_a.meeting, outbound_a, ctl_a.stop, true)
+    assert(llm1 == 200 && llm_b1 == "ok" && llm_f1 == 1, "post-widen llm before join must return 200/ok (" + source + "), got " + llm1.to_string())
+
+    // 3. Shutdown releases callback port cleanly
+    pt_a.shutdown(w)
+    hub.unregister(lid_a)
+    let rebind = tcp_listen(w, "127.0.0.1", cb_port)
+    assert(rebind >= 0 && tcp_local_port(w, rebind) == cb_port, "callback port must release on shutdown (" + source + ")")
+    tcp_close(w, rebind)
+    let _ = fs::remove_all(w, tmp)
+  }
+
+  // Also verify: instance starting scoped with a pinned port binds that pinned port upon widening!
+  let probe = tcp_listen(w, "127.0.0.1", 0)
+  assert(probe >= 0, "probe listen for started-scoped pinned port")
+  let p_port = tcp_local_port(w, probe)
+  tcp_close(w, probe)
+  let stop_s = AtomicInt::new(0)
+  let outbound_s : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker_s : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let pt_s = process_table_new(stop_s)
+  let ss_s = stream_session_new(stop_s, outbound_s, waker_s)
+  let cfg_s = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+    meet_url: "http://127.0.0.1:1",
+    meet_callback_port: p_port,
+  }
+  pt_s.meeting.configure_for_test("http://127.0.0.1:1", "", p_port, outbound_s, waker_s, 4)
+  assert(pt_s.meeting.start_if_pinned(w, cfg_s, true) is Ok(()), "started scoped skips bind")
+  assert(pt_s.meeting.is_scope_restricted(), "started scoped sets scope_restricted")
+  assert(pt_s.meeting.callback_base_url() == "", "started scoped has not bound port yet")
+  pt_s.meeting.activate_connection(1L)
+
+  // Widen to full via sync_runtime_for_scope -> binds pinned port and serves callbacks immediately!
+  sync_runtime_for_scope(w, cfg_s, pt_s, ss_s, true, "", AccessLevel::Full)
+  assert(!pt_s.meeting.is_scope_restricted(), "widened clears scope_restricted")
+  assert(pt_s.meeting.callback_base_url() == "http://127.0.0.1:" + p_port.to_string(), "widened binds pinned port")
+  let (st_p, _, fwd_p) = mt_post_over_tcp_with_salix(
+    w,
+    "http://127.0.0.1:" + p_port.to_string() + "/meeting-events",
+    "fixture-token",
+    "{\"event\":{\"meeting_id\":\"s8-pinned-start\",\"type\":\"joiner_event\",\"event_id\":\"ev1\"}}",
+    pt_s.meeting,
+    outbound_s,
+    stop_s,
+    true,
+  )
+  assert(st_p == 202 && fwd_p == 1, "started-scoped pinned port accepts callbacks after widen")
+  pt_s.shutdown(w)
+  let rebind_p = tcp_listen(w, "127.0.0.1", p_port)
+  assert(rebind_p >= 0 && tcp_local_port(w, rebind_p) == p_port, "pinned port released after shutdown")
+  tcp_close(w, rebind_p)
+}

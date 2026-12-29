@@ -1,0 +1,319 @@
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+test "SQLite open flags and result constants match C ABI" {
+  expect(SQLITE_OK == 0, "SQLITE_OK")
+  expect(SQLITE_MISUSE == 21, "SQLITE_MISUSE")
+  expect(SQLITE_ROW == 100, "SQLITE_ROW")
+  expect(SQLITE_DONE == 101, "SQLITE_DONE")
+  let rw = default_rw_flags()
+  expect((rw & OPEN_READWRITE) != 0, "OPEN_READWRITE")
+  expect((rw & OPEN_CREATE) != 0, "OPEN_CREATE")
+  expect((rw & OPEN_FULLMUTEX) != 0, "OPEN_FULLMUTEX")
+  expect(OPEN_NO_MUTEX == 32768, "OPEN_NO_MUTEX == 0x8000")
+}
+
+test "WAL checkpoint modes are validated" {
+  expect(is_valid_checkpoint_mode(CKPT_PASSIVE), "PASSIVE")
+  expect(is_valid_checkpoint_mode(CKPT_FULL), "FULL")
+  expect(is_valid_checkpoint_mode(CKPT_RESTART), "RESTART")
+  expect(is_valid_checkpoint_mode(CKPT_TRUNCATE), "TRUNCATE")
+  expect(!is_valid_checkpoint_mode(-1), "negative mode")
+  expect(!is_valid_checkpoint_mode(4), "out-of-range mode")
+}
+
+test "SQLite text conversion preserves every byte including NUL and non-UTF-8" {
+  let raw = Bytes::new(256)
+  for i in 0..<256 { raw[i] = i as Byte }
+  for b in [Bytes::new(0), "café😀".to_bytes(), raw] {
+    let old = StringBuilder::new()
+    for i in 0..<b.length() { old.write_byte(b[i]) }
+    expect(bytes_to_str(b) == old.to_string(), "text bytes")
+  }
+}
+
+test "normalize_sql collapses savepoint names without touching non-savepoint statements" {
+  let cases : Array[(String, String)] = [
+    ("SAVEPOINT burst_39461", "SAVEPOINT ?"),
+    ("SAVEPOINT \"my sp\"", "SAVEPOINT ?"),
+    ("SAVEPOINT [sp 1]", "SAVEPOINT ?"),
+    ("SAVEPOINT `sp 1`", "SAVEPOINT ?"),
+    ("SAVEPOINT 'sp'", "SAVEPOINT ?"),
+    ("savepoint sp_mixed", "savepoint ?"),
+    ("RELEASE SAVEPOINT burst_39461", "RELEASE SAVEPOINT ?"),
+    ("RELEASE \"my sp\"", "RELEASE ?"),
+    ("RELEASE [sp 1]", "RELEASE ?"),
+    ("RELEASE `sp 1`", "RELEASE ?"),
+    ("RELEASE 'sp'", "RELEASE ?"),
+    ("release savepoint burst_2", "release savepoint ?"),
+    ("ROLLBACK TO SAVEPOINT burst_39461", "ROLLBACK TO SAVEPOINT ?"),
+    ("ROLLBACK TO sp_1", "ROLLBACK TO ?"),
+    ("ROLLBACK TRANSACTION TO SAVEPOINT sp_1", "ROLLBACK TRANSACTION TO SAVEPOINT ?"),
+    ("rollback transaction to [sp 1]", "rollback transaction to ?"),
+    ("SAVEPOINT a; UPDATE t SET x = 1; RELEASE SAVEPOINT a", "SAVEPOINT ?; UPDATE t SET x = ?; RELEASE SAVEPOINT ?"),
+    (";SAVEPOINT a;;RELEASE a;", ";SAVEPOINT ?;;RELEASE ?;"),
+    ("ROLLBACK TO SAVEPOINT; SELECT 1", "ROLLBACK TO SAVEPOINT; SELECT ?"),
+    ("ROLLBACK", "ROLLBACK"),
+    ("ROLLBACK TRANSACTION", "ROLLBACK TRANSACTION"),
+    ("SELECT release FROM t WHERE savepoint = 1", "SELECT release FROM t WHERE savepoint = ?"),
+    ("UPDATE t SET release = 'a', savepoint = 'b'", "UPDATE t SET release = ?, savepoint = ?"),
+    ("RELEASE SAVEPOINT", "RELEASE SAVEPOINT"),
+    ("SAVEPOINT;", "SAVEPOINT;"),
+    ("RELEASE;", "RELEASE;"),
+    ("select $a(x;release+foo)", "select $a(x;release+foo)"),
+    ("SELECT $a(x;SAVEPOINT foo); RELEASE SAVEPOINT bar", "SELECT $a(x;SAVEPOINT foo); RELEASE SAVEPOINT ?"),
+    ("select $a(x(y); SAVEPOINT burst_39461", "select $a(x(y); SAVEPOINT ?"),
+    ("SELECT $a::b(x(y); SAVEPOINT burst_1", "SELECT $a::b(x(y); SAVEPOINT ?"),
+    ("SELECT $a::b::c(x(y); SAVEPOINT burst_1", "SELECT $a::b::c(x(y); SAVEPOINT ?"),
+    ("SELECT $a(x(y)", "SELECT $a(x(y)"),
+  ]
+  for pair in cases {
+    let got = normalize_sql(pair.0)
+    expect(got == pair.1, "normalize " + pair.0 + " -> got " + got + " want " + pair.1)
+  }
+  let p1 = print_of("SAVEPOINT burst_1")
+  let p2 = print_of("SAVEPOINT burst_39461")
+  expect(p1.fp == p2.fp && p1.text == "SAVEPOINT ?" && !p1.select && !p1.multi, "savepoint print_of equality")
+  let pm = print_of("SAVEPOINT a; UPDATE t SET x = 1; RELEASE SAVEPOINT a")
+  expect(pm.multi && !pm.select, "multi-statement savepoint print_of flags")
+}
+
+test "shared sql_fingerprints.json vectors match normalize_sql and fnv1a_hex" {
+  let vectors : Array[(String, String, String)] = [
+    ("SELECT 1", "SELECT ?", "199e7dca63ea8858"),
+    ("  select  k, n\n FROM t\tWHERE k = ?  ", "select k, n FROM t WHERE k = ?", "711c5f6f306f856e"),
+    ("SELECT * FROM chat WHERE id = 'abc''d' AND n > 42 LIMIT 50", "SELECT * FROM chat WHERE id = ? AND n > ? LIMIT ?", "da66ce033d4fcb67"),
+    ("SELECT x FROM t WHERE id IN (?, ?, ?, ?)", "SELECT x FROM t WHERE id IN (?+)", "61341f0086bd1fc5"),
+    ("SELECT x FROM t WHERE id IN (?,?)", "SELECT x FROM t WHERE id IN (?+)", "61341f0086bd1fc5"),
+    ("INSERT INTO t (a, b) VALUES (?, ?), (?, ?), (?, ?)", "INSERT INTO t (a, b) VALUES (?+)+", "9ce3e909b878e570"),
+    ("INSERT INTO t VALUES (?1, ?2, ?3)", "INSERT INTO t VALUES (?+)", "d7c21f8aa009ab91"),
+    ("SELECT 1.5e+10, 0x1F, -3, x'ABCD' FROM t", "SELECT ?+, -?, x? FROM t", "2bcc2d378a420128"),
+    ("SELECT \"weird col\", [br k], `bt` FROM t_2 -- trailing comment\n WHERE a=:name AND b=@at AND c=$d", "SELECT \"weird col\", [br k], `bt` FROM t_2 WHERE a=:name AND b=@at AND c=$d", "d69ea3d4586761ac"),
+    ("/* lead */ WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r) SELECT count(*) FROM r", "WITH RECURSIVE r(x) AS (SELECT ? UNION ALL SELECT x+? FROM r) SELECT count(*) FROM r", "ee9db06fa4a6f404"),
+    ("SELECT * FROM log_7 INDEXED BY log_7_by_k WHERE k >= ? ORDER BY k LIMIT 200", "SELECT * FROM log_7 INDEXED BY log_7_by_k WHERE k >= ? ORDER BY k LIMIT ?", "aba99382759be52d"),
+    ("CREATE INDEX IF NOT EXISTS i_1 ON t(a, b)", "CREATE INDEX IF NOT EXISTS i_1 ON t(a, b)", "32b3c0d8995a308f"),
+    ("UPDATE t SET n = n + 1 WHERE k IN (SELECT k FROM u WHERE s = 'x' AND v IN ('a','b','c'))", "UPDATE t SET n = n + ? WHERE k IN (SELECT k FROM u WHERE s = ? AND v IN (?+))", "dce6e11de14be052"),
+    ("SELECT '中文', count(?) FROM 表 WHERE 名 = '名'", "SELECT ?, count(?) FROM 表 WHERE 名 = ?", "e642e1709035a11b"),
+    ("PRAGMA user_version = 7", "PRAGMA user_version = ?", "943774ebb1d48231"),
+    ("SELECT a FROM t WHERE b IN (1, 2, 3) AND c IN ((?), (?))", "SELECT a FROM t WHERE b IN (?+) AND c IN ((?)+)", "36b8ce7a2cc5d32a"),
+    ("SAVEPOINT burst_39461", "SAVEPOINT ?", "3c9926b60e7d61ff"),
+    ("RELEASE SAVEPOINT burst_39461", "RELEASE SAVEPOINT ?", "0f361abb29a76956"),
+    ("RELEASE \"my sp\"", "RELEASE ?", "e518235975e3ab5f"),
+    ("ROLLBACK TO SAVEPOINT burst_39461", "ROLLBACK TO SAVEPOINT ?", "fb880aa2d07b35da"),
+    ("rollback transaction to [sp 1]", "rollback transaction to ?", "2ca6b98a0aea9347"),
+    ("SAVEPOINT a; UPDATE t SET x = 1; RELEASE SAVEPOINT a", "SAVEPOINT ?; UPDATE t SET x = ?; RELEASE SAVEPOINT ?", "d40c2ad4aa434861"),
+    ("SELECT release FROM t WHERE savepoint = 1", "SELECT release FROM t WHERE savepoint = ?", "e4bb9099ad65db3c"),
+    ("ROLLBACK TRANSACTION", "ROLLBACK TRANSACTION", "21125cf5ea352539"),
+    ("select $a(x;release+foo)", "select $a(x;release+foo)", "7fcdae65f9b7a3ac"),
+    ("select $a(x(y); SAVEPOINT burst_39461", "select $a(x(y); SAVEPOINT ?", "f48cd28b83e5e0df"),
+  ]
+  for v in vectors {
+    let text = normalize_sql(v.0)
+    let fp = fnv1a_hex(text)
+    expect(text == v.1, "vector text " + v.0 + " -> " + text + " want " + v.1)
+    expect(fp == v.2, "vector fp " + v.0 + " -> " + fp + " want " + v.2)
+  }
+}
+
+test "bundled SQLite 3.51.3 version, compile options, and security hardening" {
+  expect(libversion_number() == 3051003, "expected bundled SQLite 3.51.3 (3051003)")
+  expect(has_search_match(), "stq_search_match must be enabled on bundled SQLite")
+
+  let db = match Db::open(":memory:", default_rw_flags()) {
+    Ok(d) => d
+    Err(e) => panic("open :memory: failed: " + e.code.to_string() + " " + e.message)
+  }
+
+  let opts : Array[String] = []
+  let st = match db.prepare("PRAGMA compile_options") {
+    Ok(s) => s
+    Err(e) => panic("prepare PRAGMA compile_options failed: " + e.message)
+  }
+  while true {
+    let rc = st.step()
+    if rc == SQLITE_ROW {
+      opts.push(st.column_text(0))
+    } else if rc == SQLITE_DONE {
+      break
+    } else {
+      panic("PRAGMA compile_options step rc=" + rc.to_string())
+    }
+  }
+  expect(st.finalize() == SQLITE_OK, "finalize compile_options")
+
+  let has_opt = fn(want : String) -> Bool {
+    for opt in opts {
+      if opt == want {
+        return true
+      }
+    }
+    false
+  }
+  expect(has_opt("THREADSAFE=1"), "THREADSAFE=1")
+  expect(has_opt("ENABLE_FTS5"), "ENABLE_FTS5")
+  expect(has_opt("DEFAULT_WAL_SYNCHRONOUS=1"), "DEFAULT_WAL_SYNCHRONOUS=1")
+  expect(has_opt("DQS=0"), "DQS=0")
+  expect(has_opt("OMIT_LOAD_EXTENSION"), "OMIT_LOAD_EXTENSION")
+  expect(has_opt("ENABLE_API_ARMOR"), "ENABLE_API_ARMOR")
+  expect(has_opt("ENABLE_COLUMN_METADATA"), "ENABLE_COLUMN_METADATA")
+  expect(has_opt("ENABLE_DBSTAT_VTAB"), "ENABLE_DBSTAT_VTAB")
+  expect(has_opt("ENABLE_RTREE"), "ENABLE_RTREE")
+  expect(has_opt("ENABLE_STAT4"), "ENABLE_STAT4")
+
+  // Foreign keys are enabled by default via SQLITE_DEFAULT_FOREIGN_KEYS=1.
+  let fk = match db.prepare("PRAGMA foreign_keys") {
+    Ok(s) => s
+    Err(e) => panic("prepare PRAGMA foreign_keys failed: " + e.message)
+  }
+  expect(fk.step() == SQLITE_ROW, "PRAGMA foreign_keys row")
+  expect(fk.column_int64(0) == 1L, "foreign_keys == 1")
+  expect(fk.finalize() == SQLITE_OK, "finalize foreign_keys")
+
+  // SQLITE_DQS=0 rejects double-quoted string literals in DML.
+  expect(
+    match db.prepare("SELECT \"not_a_column\"") {
+      Ok(s) => {
+        let _ = s.finalize()
+        false
+      }
+      Err(_) => true
+    },
+    "DQS=0 must reject double-quoted string literal",
+  )
+
+  // SQLITE_OMIT_LOAD_EXTENSION omits the SQL load_extension() function.
+  expect(
+    match db.prepare("SELECT load_extension('nonexistent')") {
+      Ok(s) => {
+        let _ = s.finalize()
+        false
+      }
+      Err(_) => true
+    },
+    "OMIT_LOAD_EXTENSION must omit load_extension()",
+  )
+
+  expect(db.close() == SQLITE_OK, "close :memory: db")
+  let use_now = table_use()
+  expect(use_now.0 == 0L && use_now.2 == 0L, "no leaked db/stmt handles")
+}
+
+test "bundled SQLite executes CRUD, FTS5, JSON, stq_search_match, transactions, and backup" {
+  let src = match Db::open(":memory:", default_rw_flags()) {
+    Ok(d) => d
+    Err(e) => panic("open src failed: " + e.message)
+  }
+  expect(src.autocommit(), "starts in autocommit")
+  match src.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, score REAL, label TEXT, raw BLOB, note TEXT)") {
+    Ok(_) => ()
+    Err(e) => panic("create table failed: " + e.message)
+  }
+
+  let ins = match src.prepare("INSERT INTO items (id, score, label, raw, note) VALUES (?, ?, ?, ?, ?)") {
+    Ok(s) => s
+    Err(e) => panic("prepare insert failed: " + e.message)
+  }
+  expect(ins.bind_parameter_count() == 5, "5 bind params")
+  let blob = Bytes::new(4)
+  blob[0] = 0xDE as Byte
+  blob[1] = 0xAD as Byte
+  blob[2] = 0xBE as Byte
+  blob[3] = 0xEF as Byte
+  expect(ins.bind_int64(1, 7L) == SQLITE_OK, "bind int64")
+  expect(ins.bind_double(2, 3.25) == SQLITE_OK, "bind double")
+  expect(ins.bind_text(3, "alpha") == SQLITE_OK, "bind text")
+  expect(ins.bind_blob(4, blob) == SQLITE_OK, "bind blob")
+  expect(ins.bind_null(5) == SQLITE_OK, "bind null")
+  expect(ins.step() == SQLITE_DONE, "insert step")
+  expect(src.changes() == 1, "changes == 1")
+  expect(src.total_changes() >= 1L, "total_changes >= 1")
+  expect(ins.finalize() == SQLITE_OK, "finalize insert")
+
+  // Transaction rollback must discard uncommitted writes.
+  match src.exec("BEGIN; INSERT INTO items (id, score, label, raw, note) VALUES (8, 1.0, 'rolled', x'01', 'x');") {
+    Ok(_) => ()
+    Err(e) => panic("begin+insert failed: " + e.message)
+  }
+  expect(!src.autocommit(), "inside transaction")
+  match src.exec("ROLLBACK;") {
+    Ok(_) => ()
+    Err(e) => panic("rollback failed: " + e.message)
+  }
+  expect(src.autocommit(), "back in autocommit")
+
+  // Read back and verify every column type and value.
+  let sel = match src.prepare("SELECT id, score, label, raw, note FROM items") {
+    Ok(s) => s
+    Err(e) => panic("prepare select failed: " + e.message)
+  }
+  expect(sel.readonly(), "SELECT is readonly")
+  expect(sel.step() == SQLITE_ROW, "row 1")
+  expect(sel.column_count() == 5, "5 columns")
+  expect(sel.column_type(0) == COL_INTEGER && sel.column_int64(0) == 7L, "col 0 int64")
+  expect(sel.column_type(1) == COL_FLOAT && sel.column_double(1) == 3.25, "col 1 double")
+  expect(sel.column_type(2) == COL_TEXT && sel.column_text(2) == "alpha", "col 2 text")
+  let got_blob = sel.column_blob(3)
+  expect(
+    sel.column_type(3) == COL_BLOB && got_blob.length() == 4 && got_blob[0] == (0xDE as Byte) && got_blob[3] == (0xEF as Byte),
+    "col 3 blob",
+  )
+  expect(sel.column_type(4) == COL_NULL, "col 4 null")
+  expect(sel.step() == SQLITE_DONE, "only 1 committed row")
+  expect(sel.finalize() == SQLITE_OK, "finalize select")
+
+  // FTS5 virtual table + bm25() (also exercises libm log()).
+  match src.exec("CREATE VIRTUAL TABLE docs USING fts5(title, body); INSERT INTO docs VALUES ('station', 'bundled static sqlite engine'); INSERT INTO docs VALUES ('other', 'unrelated row');") {
+    Ok(_) => ()
+    Err(e) => panic("fts5 setup failed: " + e.message)
+  }
+  let fts = match src.prepare("SELECT title, bm25(docs) FROM docs WHERE docs MATCH 'sqlite'") {
+    Ok(s) => s
+    Err(e) => panic("prepare fts5 failed: " + e.message)
+  }
+  expect(fts.step() == SQLITE_ROW, "fts5 matched 1 row")
+  expect(fts.column_text(0) == "station", "fts5 title")
+  expect(fts.column_type(1) == COL_FLOAT, "bm25 returns float")
+  expect(fts.step() == SQLITE_DONE, "fts5 done")
+  expect(fts.finalize() == SQLITE_OK, "finalize fts5")
+
+  // JSON1 built-in functions.
+  let js = match src.prepare("SELECT json_extract('{\"a\":[10,20]}', '$.a[1]')") {
+    Ok(s) => s
+    Err(e) => panic("prepare json_extract failed: " + e.message)
+  }
+  expect(js.step() == SQLITE_ROW && js.column_int64(0) == 20L, "json_extract == 20")
+  expect(js.finalize() == SQLITE_OK, "finalize json")
+
+  // Custom scalar stq_search_match registered by station_sqlite.c on open.
+  let sm = match src.prepare("SELECT stq_search_match('A5:hello', 0, 'Say Hello World'), stq_search_match('A5:hello', 0, 'goodbye')") {
+    Ok(s) => s
+    Err(e) => panic("prepare stq_search_match failed: " + e.message)
+  }
+  expect(sm.step() == SQLITE_ROW, "stq_search_match row")
+  expect(sm.column_int64(0) == 1L && sm.column_int64(1) == 0L, "stq_search_match match/miss")
+  expect(sm.finalize() == SQLITE_OK, "finalize stq_search_match")
+
+  // Backup from src into dst (:memory: -> :memory:).
+  let dst = match Db::open(":memory:", default_rw_flags()) {
+    Ok(d) => d
+    Err(e) => panic("open dst failed: " + e.message)
+  }
+  match dst.backup_from(src) {
+    Ok(_) => ()
+    Err(e) => panic("backup_from failed: " + e.message)
+  }
+  let chk = match dst.prepare("SELECT label FROM items WHERE id = 7") {
+    Ok(s) => s
+    Err(e) => panic("prepare dst check failed: " + e.message)
+  }
+  expect(chk.step() == SQLITE_ROW && chk.column_text(0) == "alpha", "backup copied items row")
+  expect(chk.finalize() == SQLITE_OK, "finalize dst check")
+
+  expect(dst.close() == SQLITE_OK, "close dst")
+  expect(src.close() == SQLITE_OK, "close src")
+  let use_now = table_use()
+  expect(use_now.0 == 0L && use_now.2 == 0L, "all handles closed")
+}

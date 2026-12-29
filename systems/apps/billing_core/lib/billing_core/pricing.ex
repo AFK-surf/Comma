@@ -19,6 +19,14 @@ defmodule BillingCore.Pricing do
 
   @pass_through_gateways ~w(openrouter cloudflare-ai-gateway vercel-ai-gateway)
 
+  @doc "The public price identity for a catalog model, or the legacy route identity."
+  def llm_identity(catalog_id, provider, sku) do
+    case BillingCore.PriceCatalog.llm_model(catalog_id) do
+      %{"vendor" => vendor} -> {"catalog", catalog_id, vendor}
+      nil -> {provider, sku, provider}
+    end
+  end
+
   @doc """
   Ordered `{provider, sku}` lookup candidates for a usage identity.
 
@@ -144,9 +152,13 @@ defmodule BillingCore.Pricing do
           |> Enum.filter(
             &(to_string(&1[:component] || &1[:name]) in ~w(input cache_read cache_write cache_write_1h))
           )
-          |> Enum.reduce(0, &(&1.quantity + &2))
+          |> Enum.reduce(0, &add_quantities(&1.quantity, &2))
 
-        tier = if prompt_tokens > threshold, do: "long_context", else: "short_context"
+        tier =
+          if greater_quantity?(prompt_tokens, threshold),
+            do: "long_context",
+            else: "short_context"
+
         Map.put(component, :component, name <> ":" <> tier)
 
       kind == "voice" and name == "carrier_seconds" ->
@@ -156,6 +168,68 @@ defmodule BillingCore.Pricing do
         component
     end
   end
+
+  defp add_quantities(%Decimal{} = left, right), do: add_decimal(left, decimal_quantity(right))
+  defp add_quantities(left, %Decimal{} = right), do: add_decimal(decimal_quantity(left), right)
+  defp add_quantities(left, right), do: left + right
+
+  defp decimal_quantity(value) when is_float(value), do: Decimal.from_float(value)
+  defp decimal_quantity(value), do: Decimal.new(value)
+
+  defp greater_quantity?(%Decimal{} = left, right), do: Decimal.compare(left, right) == :gt
+  defp greater_quantity?(left, right), do: left > right
+
+  @doc false
+  def add_decimal(%Decimal{} = left, %Decimal{} = right) do
+    exponent = min(left.exp, right.exp)
+
+    precision =
+      max(
+        byte_size(Integer.to_string(left.coef)) + left.exp - exponent,
+        byte_size(Integer.to_string(right.coef)) + right.exp - exponent
+      ) + 1
+
+    Decimal.Context.with(
+      %Decimal.Context{precision: precision, emax: :infinity, emin: :infinity},
+      fn -> Decimal.add(left, right) end
+    )
+  end
+
+  @doc false
+  def multiply_decimal(%Decimal{} = left, %Decimal{} = right) do
+    precision = byte_size(Integer.to_string(left.coef)) + byte_size(Integer.to_string(right.coef))
+
+    Decimal.Context.with(
+      %Decimal.Context{precision: precision, emax: :infinity, emin: :infinity},
+      fn -> Decimal.mult(left, right) end
+    )
+  end
+
+  @doc false
+  def ratio_decimal(numerator, 1), do: numerator
+
+  def ratio_decimal(%Decimal{coef: coefficient, exp: exponent}, denominator) do
+    gcd = Integer.gcd(coefficient, denominator)
+    coefficient = div(coefficient, gcd)
+    denominator = div(denominator, gcd)
+    {denominator_without_twos, twos} = factor_out(denominator, 2, 0)
+    {other_factors, fives} = factor_out(denominator_without_twos, 5, 0)
+
+    # Keep terminating results exact. Persist repeating results with a fixed
+    # 40 decimal places so the stored scale does not grow with each event.
+    places = if other_factors == 1, do: max(twos, fives), else: exponent + 40
+
+    if places >= 0 do
+      Decimal.new(1, div(coefficient * Integer.pow(10, places), denominator), exponent - places)
+    else
+      Decimal.new(1, div(coefficient, denominator * Integer.pow(10, -places)), -40)
+    end
+  end
+
+  defp factor_out(value, factor, count) when rem(value, factor) == 0,
+    do: factor_out(div(value, factor), factor, count + 1)
+
+  defp factor_out(value, _factor, count), do: {value, count}
 
   @doc """
   Whether metering prices the LLM token components of `(provider, sku)` by
@@ -167,7 +241,7 @@ defmodule BillingCore.Pricing do
     do: is_integer(context_threshold(%{provider: provider, sku: sku}))
 
   @openai_long_context_skus for base <-
-                                  ~w(gpt-6-sol gpt-6-astra gpt-6-luna gpt-6.1-sol gpt-6.1-terra),
+                                  ~w(gpt-6-sol gpt-6-astra gpt-6-luna gpt-6.1-sol gpt-6.1-terra gpt-6.2-sol gpt-6.2-astra gpt-6.3-astra),
                                 name <- [base, "openai/" <> base],
                                 do: name
 
@@ -177,6 +251,13 @@ defmodule BillingCore.Pricing do
 
   @anthropic_long_context_skus ~w(claude-haiku-5-5 claude-haiku-5.5 anthropic/claude-haiku-5.5)
 
+  defp context_threshold(%{provider: "catalog", sku: sku}) do
+    case BillingCore.PriceCatalog.llm_model(sku) do
+      %{"context_threshold_tokens" => threshold} -> threshold
+      _ -> nil
+    end
+  end
+
   defp context_threshold(%{provider: provider, sku: sku}) do
     Enum.find_value(catalog_identities(provider, sku), fn {cand_provider, cand_sku} ->
       canonical_context_threshold(cand_provider, cand_sku)
@@ -185,8 +266,10 @@ defmodule BillingCore.Pricing do
 
   defp context_threshold(_), do: nil
 
-  defp canonical_context_threshold("openai", sku) when sku in @openai_long_context_skus,
-    do: 272_000
+  defp canonical_context_threshold(provider, sku)
+       when provider in ["openai", "opencode", "azure-openai"] and
+              sku in @openai_long_context_skus,
+       do: 272_000
 
   defp canonical_context_threshold("x-ai", sku) when sku in @xai_long_context_skus,
     do: 200_000
@@ -198,7 +281,8 @@ defmodule BillingCore.Pricing do
 
   # Providers whose usage is charged only from a component's first price
   # (`billable/5`): the coding sandboxes' L4ES time, free until then. Usage of
-  # other providers with no price stays pending, for a later backdated price.
+  # other providers with no price is waived at ingest as `waived_missing_pricing`
+  # with zero credits and is never retroactively charged.
   @fenced_providers ["l4es"]
 
   @doc "Whether the usage's provider is charged only from its first price."
@@ -220,7 +304,7 @@ defmodule BillingCore.Pricing do
   The part of a usage fact's quantity that is charged.
 
   For a fenced provider (`fenced?/1`), a component's charging start is the
-  earliest `:effective_at` of its catalog prices (`charging_start/3`). Usage
+  earliest `:effective_at` of its catalog prices (`charging_start`). Usage
   that ends (`usage_end/1`) at or before it is `:before_pricing`: never
   charged (an instant fact at the start itself is charged). A fact whose
   interval starts before it (`interval_start_ms`, `interval_start`,
@@ -228,14 +312,26 @@ defmodule BillingCore.Pricing do
   its part after it: whole seconds of that part for a `second` meter (the
   fact's unit, else its price's), else the quantity pro rata. A part with
   nothing left to charge is `:before_pricing` too. Otherwise a fact keeps its
-  whole quantity, or stays `:missing_pricing` without a price.
+  whole quantity, or returns `:missing_pricing` without a price (waived at
+  ingest as `waived_missing_pricing`, never queued for retroactive charging).
 
   `resolved` is the price at `priced_at/1` (`{:ok, price}`) or none.
   `charging_start` is asked only when the fact can reach before it.
   """
-  @spec billable(term(), map(), number() | nil, term(), (-> DateTime.t() | nil)) ::
-          {:ok, number() | nil} | :before_pricing | :missing_pricing
+  @spec billable(term(), map(), number() | Decimal.t() | nil, term(), (-> DateTime.t() | nil)) ::
+          {:ok, number() | Decimal.t() | nil} | :before_pricing | :missing_pricing
   def billable(resolved, event, quantity, meter_unit, charging_start) do
+    case billable_ratio(resolved, event, quantity, meter_unit, charging_start) do
+      {:ok, {%Decimal{} = numerator, denominator}} ->
+        {:ok, ratio_decimal(numerator, denominator)}
+
+      result ->
+        result
+    end
+  end
+
+  @doc false
+  def billable_ratio(resolved, event, quantity, meter_unit, charging_start) do
     if fenced?(event) do
       fenced_billable(resolved, event, quantity, meter_unit, charging_start)
     else
@@ -268,40 +364,15 @@ defmodule BillingCore.Pricing do
     end
   end
 
-  @doc """
-  The earliest `:effective_at` of the catalog prices of a component, or nil
-  when it has none or one that is always effective.
-  """
-  def charging_start(catalog, billing_account_id, component) do
-    resource_kind = Map.get(component, :resource_kind)
-    meter_unit = Map.get(component, :meter_unit)
-
-    starts =
-      component_candidates(component)
-      |> Enum.flat_map(fn {cand_provider, cand_sku, cand_name} ->
-        catalog
-        |> Enum.filter(
-          &identity_matches?(
-            &1,
-            billing_account_id,
-            cand_provider,
-            cand_sku,
-            resource_kind,
-            cand_name,
-            meter_unit
-          )
-        )
-        |> Enum.map(&datetime(&1[:effective_at]))
-      end)
-
-    if starts == [] or nil in starts, do: nil, else: Enum.min(starts, DateTime)
-  end
-
   defp clip(nil, _started, _ended, quantity, _meter_unit), do: {:ok, quantity}
+
+  defp clip(start, started, ended, quantity, meter_unit) when is_float(quantity),
+    do: clip(start, started, ended, Decimal.from_float(quantity), meter_unit)
 
   defp clip(start, started, ended, quantity, meter_unit) do
     cond do
-      not Time.after?(start, started) or not is_number(quantity) ->
+      not Time.after?(start, started) or
+          not (is_number(quantity) or is_struct(quantity, Decimal)) ->
         {:ok, quantity}
 
       true ->
@@ -313,17 +384,19 @@ defmodule BillingCore.Pricing do
             to_string(meter_unit) == "second" and is_integer(quantity) ->
               min(quantity, div(after_us, 1_000_000))
 
-            to_string(meter_unit) == "second" ->
-              min(quantity, after_us / 1_000_000)
+            to_string(meter_unit) == "second" and is_struct(quantity, Decimal) ->
+              seconds = Decimal.new(1, max(after_us, 0), -6)
+              if greater_quantity?(quantity, seconds), do: seconds, else: quantity
 
             is_integer(quantity) ->
               div(quantity * after_us, span_us)
 
             true ->
-              quantity * after_us / span_us
+              {multiply_decimal(quantity, Decimal.new(max(after_us, 0))), span_us}
           end
 
-        if billed > 0, do: {:ok, billed}, else: :before_pricing
+        comparable = if is_tuple(billed), do: elem(billed, 0), else: billed
+        if greater_quantity?(comparable, 0), do: {:ok, billed}, else: :before_pricing
     end
   end
 
@@ -369,16 +442,28 @@ defmodule BillingCore.Pricing do
 
   defp identity_matches?(price, account_id, provider, sku, resource_kind, component, meter_unit) do
     account_matches? = Map.get(price, :billing_account_id) in [nil, account_id]
-
-    resource_matches? =
-      is_nil(resource_kind) or Map.get(price, :resource_kind) in [nil, resource_kind]
-
-    component_matches? = is_nil(component) or Map.get(price, :component) in [nil, component]
-    unit_matches? = is_nil(meter_unit) or Map.get(price, :meter_unit) in [nil, meter_unit]
+    resource_matches? = optional_field_matches?(Map.get(price, :resource_kind), resource_kind)
+    component_matches? = optional_field_matches?(Map.get(price, :component), component)
+    unit_matches? = optional_field_matches?(Map.get(price, :meter_unit), meter_unit)
 
     account_matches? and resource_matches? and component_matches? and unit_matches? and
-      Map.fetch!(price, :provider) == provider and Map.fetch!(price, :sku) == sku
+      field_matches?(Map.fetch!(price, :provider), provider) and
+      field_matches?(Map.fetch!(price, :sku), sku)
   end
+
+  defp optional_field_matches?(_price_val, nil), do: true
+  defp optional_field_matches?(nil, _query_val), do: true
+  defp optional_field_matches?(price_val, query_val), do: field_matches?(price_val, query_val)
+
+  defp field_matches?(a, b) when is_binary(a) and is_binary(b), do: a == b
+  defp field_matches?(a, b) when is_atom(a) and is_atom(b), do: a == b
+
+  defp field_matches?(a, b)
+       when (is_binary(a) or is_atom(a)) and (is_binary(b) or is_atom(b)) and
+              not is_nil(a) and not is_nil(b),
+       do: to_string(a) == to_string(b)
+
+  defp field_matches?(a, b), do: a == b
 
   defp sort_key(price, account_id) do
     account_rank = if Map.get(price, :billing_account_id) == account_id, do: 1, else: 0

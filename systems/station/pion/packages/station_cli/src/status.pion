@@ -1,0 +1,170 @@
+// `status` subcommand.
+// Ported 1:1 from `AFK-surf/monoid` `station_cli/src/status_lock.pion:389,400`
+// and Cue `systems/station/src/cli.ts:100-150`.
+
+import "base_codec"
+import "fs"
+
+pub fn read_json_silent(w : World, path : String) -> Option[base_codec::Json] {
+  match fs::read_to_string(w, path) {
+    Ok(t) => match base_codec::json_parse(t) {
+      base_codec::JsonParseResult::Ok(j) => Some(j)
+      _ => None
+    }
+    Err(_) => None
+  }
+}
+
+/// `comma-station status [--data DIR] [--json]`
+pub fn run_status(w : World, data_dir : String, args : Array[String]) -> CliResult {
+  let env : Map[String, String] = Map::new()
+  let (_, as_json) = strip_bool_flag(args, "--json")
+  run_status_with_ports(w, data_dir, env, as_json, default_cli_ports(w))
+}
+
+pub fn run_status_with_ports(
+  w : World,
+  data_dir : String,
+  env : Map[String, String],
+  as_json : Bool,
+  ports : CliPorts,
+) -> CliResult {
+  let lang = resolve_lang(w, data_dir, env)
+  let station_json = read_json_silent(w, fs::join(fs::join(data_dir, "run"), "station.json"))
+  let running_pid : Option[Int] = match station_json {
+    Some(j) => match cli_json_int(base_codec::json_get(j, "pid")) {
+      Some(p) if p > 0 && (ports.pid_alive)(p) => Some(p)
+      _ => None
+    }
+    None => None
+  }
+  let running_version = match station_json {
+    Some(j) => cli_json_str(base_codec::json_get(j, "version"), "?")
+    None => "?"
+  }
+  let is_running = running_pid.is_some()
+
+  let state_opt = match read_cloud_state(w, data_dir) {
+    Ok(s) => s
+    Err(e) => return CliResult::err(1, "Error: " + e + "\n")
+  }
+  let presence_json = if is_running {
+    read_json_silent(w, fs::join(fs::join(data_dir, "run"), "presence.json"))
+  } else {
+    None
+  }
+  let presence_online = match presence_json {
+    Some(j) => cli_json_bool(base_codec::json_get(j, "online"), false)
+    None => false
+  }
+  let cfg_json = read_json_silent(w, config_path_of(data_dir, env)).unwrap_or(base_codec::json_obj([]))
+  let effective_channel = channel_of(w, cfg_json, fs::join(data_dir, "app"))
+
+  if as_json {
+    let fields : Array[(String, base_codec::Json)] = [
+      ("data", base_codec::json_str(data_dir)),
+      ("running", base_codec::json_bool(is_running)),
+      ("channel", base_codec::json_str(effective_channel)),
+    ]
+    match running_pid {
+      Some(p) => {
+        fields.push(("pid", base_codec::json_int(p)))
+        fields.push(("version", base_codec::json_str(running_version)))
+      }
+      None => ()
+    }
+    match state_opt {
+      Some(st) => {
+        fields.push(("enrolled", base_codec::json_bool(true)))
+        fields.push(("station", base_codec::json_str(st.station)))
+        fields.push(("workspace", base_codec::json_str(st.workspace)))
+        fields.push(("workspaceName", base_codec::json_str(st.workspace_name)))
+        fields.push(("name", base_codec::json_str(st.name)))
+        fields.push(("origin", base_codec::json_str(st.origin)))
+        fields.push(("online", base_codec::json_bool(presence_online)))
+        match st.removed_at {
+          Some(at) => fields.push(("removedAt", base_codec::json_int64(at)))
+          None => ()
+        }
+        match st.removed_code {
+          Some(code) => fields.push(("removedCode", base_codec::json_int(code)))
+          None => ()
+        }
+      }
+      None => fields.push(("enrolled", base_codec::json_bool(false)))
+    }
+    return CliResult::ok(base_codec::json_stringify(base_codec::json_obj(fields)) + "\n")
+  }
+
+  let out : Array[String] = []
+  out.push(tr(lang, "station.cli.status.data", [("path", data_dir)]))
+  match running_pid {
+    Some(p) => out.push(tr(lang, "station.cli.status.running", [("pid", p.to_string()), ("version", running_version)]))
+    None => out.push(tr(lang, "station.cli.status.notRunning"))
+  }
+  let join_hint = tr(lang, "station.cli.status.join")
+  let state = match state_opt {
+    Some(s) => s
+    None => {
+      out.push(tr(lang, "station.cli.status.noWorkspace"))
+      out.push(tr(lang, "station.cli.status.idleUnjoined", [("join", join_hint)]))
+      return CliResult::ok(join_lines(out) + "\n")
+    }
+  }
+
+  out.push(tr(lang, "station.cli.status.workspace", [("name", state.workspace_name), ("id", state.workspace)]))
+  let short_id = if state.station.length() >= 12 { state.station.slice(0, 12) } else { state.station }
+  out.push(tr(lang, "station.cli.status.name", [("name", state.name), ("id", short_id)]))
+  out.push(tr(lang, "station.cli.status.cloud", [("origin", state.origin)]))
+  match state.removed_at {
+    Some(at) => {
+      let how = match state.removed_code {
+        Some(4004) => tr(lang, "station.cli.status.removedOnClose")
+        Some(404) => tr(lang, "station.cli.status.removedOn404")
+        Some(code) => tr(lang, "station.cli.status.removedCode", [("code", code.to_string())])
+        None => ""
+      }
+      out.push(tr(lang, "station.cli.status.removed", [("workspace", state.workspace_name), ("at", format_iso_utc(at)), ("how", how)]))
+      out.push(tr(lang, "station.cli.status.idleRemoved", [("join", join_hint)]))
+    }
+    None => ()
+  }
+  match presence_json {
+    Some(pj) if presence_online => {
+      let at_str = match cli_json_i64(base_codec::json_get(pj, "at")) {
+        Some(at) => format_iso_utc(at)
+        None => ""
+      }
+      out.push(tr(lang, "station.cli.status.onlineSince", [("at", at_str)]))
+    }
+    Some(pj) => {
+      let why = match base_codec::json_get(pj, "error") {
+        Some(base_codec::Json::Str(e)) => e
+        _ => tr(lang, "station.cli.status.notConnectedYet")
+      }
+      out.push(tr(lang, "station.cli.status.offlineWhy", [("why", why)]))
+    }
+    None => {
+      if !is_running {
+        out.push(tr(lang, "station.cli.status.offlineNotRunning"))
+      } else {
+        out.push(tr(lang, "station.cli.status.offline"))
+      }
+    }
+  }
+  if state.removed_at.is_none() {
+    out.push(tr(lang, "station.cli.status.working"))
+  }
+  CliResult::ok(join_lines(out) + "\n")
+}
+
+fn join_lines(lines : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<lines.length() {
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    sb.write_string(lines[i])
+  }
+  sb.to_string()
+}

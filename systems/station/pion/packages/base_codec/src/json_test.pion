@@ -1,0 +1,521 @@
+// JSON string escaping tests: the run-copying `json_write_string_to` against fixed vectors and against
+// the previous byte-at-a-time writer kept here as the reference.
+
+fn ref_json_string(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_byte(34 as Byte)
+  let raw = s.to_bytes()
+  for i in 0..<raw.length() {
+    let b = raw[i].to_int()
+    if b == 34 {
+      sb.write_string("\\\"")
+    } else if b == 92 {
+      sb.write_string("\\\\")
+    } else if b == 8 {
+      sb.write_string("\\b")
+    } else if b == 12 {
+      sb.write_string("\\f")
+    } else if b == 10 {
+      sb.write_string("\\n")
+    } else if b == 13 {
+      sb.write_string("\\r")
+    } else if b == 9 {
+      sb.write_string("\\t")
+    } else if b < 0x20 {
+      sb.write_string("\\u00")
+      sb.write_byte(json_hex_lower((b >> 4) & 0xF))
+      sb.write_byte(json_hex_lower(b & 0xF))
+    } else {
+      sb.write_byte(b as Byte)
+    }
+  }
+  sb.write_byte(34 as Byte)
+  sb.to_string()
+}
+
+fn js_bytes_eq(a : String, b : String) -> Bool {
+  let x = a.to_bytes()
+  let y = b.to_bytes()
+  if x.length() != y.length() {
+    return false
+  }
+  for i in 0..<x.length() {
+    if x[i] != y[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn js_of_bytes(arr : Array[Int]) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<arr.length() {
+    sb.write_byte(arr[i] as Byte)
+  }
+  sb.to_string()
+}
+
+fn js_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+fn js_check(s : String, want : String) -> Unit {
+  let got = json_stringify(json_str(s))
+  debug_assert(js_bytes_eq(got, want), "fixed vector")
+  debug_assert(js_bytes_eq(got, ref_json_string(s)), "reference writer")
+}
+
+fn js_check_ref(s : String) -> Unit {
+  debug_assert(js_bytes_eq(json_stringify(json_str(s)), ref_json_string(s)), "reference writer")
+}
+
+test "json string: empty, plain ASCII, and every escape at the edges" {
+  js_check("", "\"\"")
+  js_check("hello world", "\"hello world\"")
+  js_check("\"", "\"\\\"\"")
+  js_check("\"a", "\"\\\"a\"")
+  js_check("a\"", "\"a\\\"\"")
+  js_check("\"a\"", "\"\\\"a\\\"\"")
+  js_check("\\", "\"\\\\\"")
+  js_check("a\\b\\", "\"a\\\\b\\\\\"")
+  js_check("\\\\\"\"", "\"\\\\\\\\\\\"\\\"\"")
+  js_check("/<>'~\x7f", "\"/<>'~\x7f\"")
+  js_check("line1\nline2\r\n\ttab", "\"line1\\nline2\\r\\n\\ttab\"")
+}
+
+test "json string: every control byte 0x00..0x1f alone, consecutive, and between text" {
+  let want = [
+    "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007",
+    "\\b", "\\t", "\\n", "\\u000b", "\\f", "\\r", "\\u000e", "\\u000f",
+    "\\u0010", "\\u0011", "\\u0012", "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017",
+    "\\u0018", "\\u0019", "\\u001a", "\\u001b", "\\u001c", "\\u001d", "\\u001e", "\\u001f",
+  ]
+  let all = StringBuilder::new()
+  let all_want = StringBuilder::new()
+  let mixed = StringBuilder::new()
+  let mixed_want = StringBuilder::new()
+  for c in 0..<32 {
+    js_check(js_of_bytes([c]), "\"" + want[c] + "\"")
+    js_check(js_of_bytes([65, c, 66]), "\"A" + want[c] + "B\"")
+    all.write_byte(c as Byte)
+    all_want.write_string(want[c])
+    mixed.write_string("x")
+    mixed.write_byte(c as Byte)
+    mixed_want.write_string("x")
+    mixed_want.write_string(want[c])
+  }
+  js_check(all.to_string(), "\"" + all_want.to_string() + "\"")
+  js_check(mixed.to_string(), "\"" + mixed_want.to_string() + "\"")
+  js_check(js_of_bytes([32, 33, 35, 91, 93, 127]), "\" !#[]\x7f\"")
+}
+
+test "json string: ASCII, CJK, and 4-byte emoji pass through byte for byte between escapes" {
+  js_check("中文", "\"中文\"")
+  js_check("😀", "\"😀\"")
+  js_check("a中\"😀\\b\n文\u{1F600}", "\"a中\\\"😀\\\\b\\n文😀\"")
+  js_check("\"中\"", "\"\\\"中\\\"\"")
+  js_check("😀\t😀", "\"😀\\t😀\"")
+  js_check("é\u{0}ü", "\"é\\u0000ü\"")
+  // Every byte value once: >= 0x80 bytes (here not valid UTF-8) are still copied unchanged.
+  let every : Array[Int] = []
+  for b in 0..<256 {
+    every.push(b)
+  }
+  js_check_ref(js_of_bytes(every))
+  let s = js_of_bytes([0xE4, 0xB8, 0xAD, 0x22, 0xF0, 0x9F, 0x98, 0x80, 0x0A, 0xFF, 0x80])
+  let got = json_stringify(json_str(s)).to_bytes()
+  let want = [34, 0xE4, 0xB8, 0xAD, 92, 34, 0xF0, 0x9F, 0x98, 0x80, 92, 110, 0xFF, 0x80, 34]
+  debug_assert(got.length() == want.length(), "raw bytes length")
+  for i in 0..<want.length() {
+    debug_assert(got[i].to_int() == want[i], "raw byte")
+  }
+}
+
+test "json string: strings past 4 KiB grow the builder and keep every byte" {
+  let plain = js_repeat("abcdefghijklmnop", 4096) // 64 KiB with no escapes
+  js_check(plain, "\"" + plain + "\"")
+  let cjk = js_repeat("中文😀", 1000) // 10 KB of multi-byte UTF-8
+  js_check(cjk, "\"" + cjk + "\"")
+  let unit = "0123456789中\"😀\\\n\u{1}"
+  let mixed = js_repeat(unit, 600)
+  js_check(mixed, "\"" + js_repeat("0123456789中\\\"😀\\\\\\n\\u0001", 600) + "\"")
+  // A run that crosses the initial capacity, then an escape right after it.
+  for len in [4095, 4096, 4097, 8191, 8192, 8193] {
+    let head = js_repeat("x", len)
+    js_check(head + "\"", "\"" + head + "\\\"\"")
+    js_check("\n" + head, "\"\\n" + head + "\"")
+  }
+  // Runs just below, at, and above the length copied in one call, between escapes.
+  for len in [1, 2, 3, 4, 5, 15, 16, 17, 32] {
+    let run = js_repeat("r", len)
+    js_check("\"" + run + "\n" + run, "\"\\\"" + run + "\\n" + run + "\"")
+    js_check(run + "\\", "\"" + run + "\\\\\"")
+  }
+  // A deterministic pseudo-random mix of every byte class, compared with the reference writer.
+  let mut seed = 12345
+  let sb = StringBuilder::new()
+  for _ in 0..<20000 {
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    let pick = (seed >> 16) % 10
+    if pick == 0 {
+      sb.write_byte(((seed >> 8) & 0x1F) as Byte)
+    } else if pick == 1 {
+      sb.write_string("\"")
+    } else if pick == 2 {
+      sb.write_string("\\")
+    } else if pick == 3 {
+      sb.write_string("中")
+    } else if pick == 4 {
+      sb.write_string("😀")
+    } else {
+      sb.write_byte((0x20 + ((seed >> 8) % 95)) as Byte)
+    }
+  }
+  js_check_ref(sb.to_string())
+}
+
+test "json stringify: object keys and nested values escape the same way" {
+  let j = json_obj([
+    ("a\"b\n", json_str("x")),
+    ("\\k\u{1}", json_arr([json_str("\t"), json_str("中\"")])),
+    ("", json_obj([("😀\"", json_str(""))])),
+  ])
+  let want = "{\"a\\\"b\\n\":\"x\",\"\\\\k\\u0001\":[\"\\t\",\"中\\\"\"],\"\":{\"😀\\\"\":\"\"}}"
+  debug_assert(js_bytes_eq(json_stringify(j), want), "object keys")
+  match json_parse(json_stringify(j)) {
+    JsonParseResult::Ok(back) => debug_assert(json_eq(back, j), "round trip")
+    JsonParseResult::Err(_) => debug_assert(false, "parse back")
+  }
+}
+
+test "json parse: an object of many keys keeps each key's first place and its last value, in linear time" {
+  let sb = StringBuilder::new()
+  sb.write_string("{")
+  for i in 0..<20000 {
+    sb.write_string("\"k" + i.to_string() + "\":" + i.to_string() + ",")
+  }
+  sb.write_string("\"k3\":\"again\",\"k19999\":\"last\",\"z\":1}")
+  match json_parse(sb.to_string()) {
+    JsonParseResult::Ok(Json::Obj(fs)) => {
+      if fs.length() != 20001 {
+        panic("count " + fs.length().to_string())
+      }
+      if fs[3].0 != "k3" || json_stringify(fs[3].1) != "\"again\"" {
+        panic("a key again keeps its place and takes the last value")
+      }
+      if fs[19999].0 != "k19999" || json_stringify(fs[19999].1) != "\"last\"" || fs[20000].0 != "z" {
+        panic("order and last values")
+      }
+    }
+    _ => panic("not an object")
+  }
+  // (below the scan's limit too)
+  match json_parse("{\"a\":1,\"b\":2,\"a\":3}") {
+    JsonParseResult::Ok(Json::Obj(fs)) =>
+    if fs.length() != 2 || fs[0].0 != "a" || json_stringify(fs[0].1) != "3" || fs[1].0 != "b" {
+      panic("small object")
+    }
+    _ => panic("not an object")
+  }
+}
+
+test "json parse: a long first key among 20,000 short fields is read in linear time and kept in place" {
+  let kb = StringBuilder::new()
+  for _ in 0..<200000 {
+    kb.write_string("k")
+  }
+  let long_key = kb.to_string()
+  let sb = StringBuilder::new()
+  sb.write_string("{\"" + long_key + "\":0")
+  for i in 0..<20000 {
+    sb.write_string(",\"f" + i.to_string() + "\":" + i.to_string())
+  }
+  sb.write_string(",\"" + long_key + "\":\"last\"}")
+  match json_parse(sb.to_string()) {
+    JsonParseResult::Ok(Json::Obj(fs)) => {
+      if fs.length() != 20001 {
+        panic("count " + fs.length().to_string())
+      }
+      if fs[0].0 != long_key || json_stringify(fs[0].1) != "\"last\"" {
+        panic("the long key keeps its first place and takes its last value")
+      }
+      if fs[20000].0 != "f19999" {
+        panic("order")
+      }
+    }
+    _ => panic("not an object")
+  }
+}
+
+fn nested(open : String, close : String, depth : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<depth {
+    sb.write_string(open)
+  }
+  sb.write_string("1")
+  for _ in 0..<depth {
+    sb.write_string(close)
+  }
+  sb.to_string()
+}
+
+fn refused_deep(r : JsonParseResult) -> Bool {
+  match r {
+    JsonParseResult::Err(e) => e == "JSON nesting depth limit exceeded"
+    _ => false
+  }
+}
+
+test "json parse: nesting up to JSON_PARSE_MAX_DEPTH is read, one more is refused" {
+  for open in ["[", "{\"a\":"] {
+    let close = if open == "[" { "]" } else { "}" }
+    match json_parse(nested(open, close, JSON_PARSE_MAX_DEPTH)) {
+      JsonParseResult::Ok(_) => ()
+      JsonParseResult::Err(e) => panic("at the limit: " + e)
+    }
+    if !refused_deep(json_parse(nested(open, close, JSON_PARSE_MAX_DEPTH + 1))) {
+      panic("one past the limit must be refused")
+    }
+  }
+  // (siblings do not add up: many arrays side by side at the limit are read)
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<64 {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(nested("[", "]", JSON_PARSE_MAX_DEPTH - 1))
+  }
+  sb.write_string("]")
+  match json_parse(sb.to_string()) {
+    JsonParseResult::Ok(Json::Arr(xs)) => if xs.length() != 64 { panic("siblings") }
+    _ => panic("siblings at the limit must be read")
+  }
+}
+
+test "json parse: 50,000 levels of [ or { are refused without running out of stack" {
+  let sb = StringBuilder::new()
+  for _ in 0..<50000 {
+    sb.write_string("[")
+  }
+  if !refused_deep(json_parse(sb.to_string())) {
+    panic("unclosed [ x 50000")
+  }
+  if !refused_deep(json_parse(nested("[", "]", 50000))) {
+    panic("closed [ x 50000")
+  }
+  if !refused_deep(json_parse(nested("{\"k\":", "}", 50000))) {
+    panic("{ x 50000")
+  }
+  let mixed = StringBuilder::new()
+  for i in 0..<50000 {
+    mixed.write_string(if i % 2 == 0 { "[" } else { "{\"x\":" })
+  }
+  if !refused_deep(json_parse(mixed.to_string())) {
+    panic("mixed x 50000")
+  }
+}
+
+fn jn_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn jn_must_parse(raw : String) -> Json {
+  match json_parse(raw) {
+    JsonParseResult::Ok(v) => v
+    JsonParseResult::Err(e) => panic("expected parse ok for " + raw + ", got err: " + e)
+  }
+}
+
+fn jn_must_fail(raw : String) -> Unit {
+  match json_parse(raw) {
+    JsonParseResult::Err(_) => ()
+    JsonParseResult::Ok(v) => panic("expected parse err for " + raw + ", got: " + json_stringify(v))
+  }
+}
+
+test "json number fast path: safe integers, boundaries, -0, big int64, and invalid syntax" {
+  let safe_ints = [
+    ("0", 0.0, "0"),
+    ("1", 1.0, "1"),
+    ("-1", -1.0, "-1"),
+    ("42", 42.0, "42"),
+    ("2147483647", 2147483647.0, "2147483647"),
+    ("-2147483648", -2147483648.0, "-2147483648"),
+    ("9007199254740991", 9007199254740991.0, "9007199254740991"),
+    ("-9007199254740991", -9007199254740991.0, "-9007199254740991"),
+  ]
+  for i in 0..<safe_ints.length() {
+    let (raw, want_d, want_s) = safe_ints[i]
+    match jn_must_parse(raw) {
+      Json::Num(d, r) => {
+        jn_assert(d == want_d, "safe int value: " + raw)
+        jn_assert(r == "", "safe int empty repr: " + raw + " got " + r)
+        jn_assert(json_num_repr(d, r) == want_s, "safe int repr: " + raw)
+        jn_assert(json_stringify(Json::Num(d, r)) == want_s, "safe int stringify: " + raw)
+      }
+      _ => panic("expected Num for " + raw)
+    }
+  }
+
+  // Beyond 2^53-1 and -0 / -0.0 / 1.0 / trailing-zero decimals keep exact raw repr on the slow path.
+  let kept_raw = [
+    "-0",
+    "-0.0",
+    "1.0",
+    "1.50",
+    "2.50",
+    "9007199254740992",
+    "-9007199254740992",
+    "9007199254740993",
+    "9223372036854775807",
+    "-9223372036854775808",
+    "1e10",
+    "1e-10",
+  ]
+  for i in 0..<kept_raw.length() {
+    let raw = kept_raw[i]
+    match jn_must_parse(raw) {
+      Json::Num(d, r) => {
+        jn_assert(r == raw, "slow path keeps raw repr for " + raw + ", got: " + r)
+        jn_assert(json_num_repr(d, r) == raw, "json_num_repr preserves raw for " + raw)
+        jn_assert(json_stringify(Json::Num(d, r)) == raw, "stringify preserves raw for " + raw)
+        match raw.to_double() {
+          Some(ref_d) => jn_assert(d == ref_d, "slow path double parity for " + raw)
+          None => panic("expected to_double for " + raw)
+        }
+      }
+      _ => panic("expected Num for " + raw)
+    }
+  }
+
+  // Overflow literal 1e309 follows raw.to_double() semantics (slow path, never crashes or mis-parses).
+  match json_parse("1e309") {
+    JsonParseResult::Err(_) => ()
+    JsonParseResult::Ok(Json::Num(d, r)) => jn_assert(is_nan_or_inf(d) && r == "1e309", "1e309 slow path")
+    JsonParseResult::Ok(_) => panic("unexpected 1e309 non-num")
+  }
+
+  // Invalid number syntax must be refused.
+  let bad = ["01", "-01", "00", "1.", "-1.", ".5", "1e", "1E+", "1e-", "-", "+1", "1.2.3"]
+  for i in 0..<bad.length() {
+    jn_must_fail(bad[i])
+  }
+}
+
+test "json number: a fraction or an exponent keeps its text, read as strtod reads it and written back as it came" {
+  let decimals = [
+    "0.5", "-0.5", "0.005", "-0.005", "0.1", "0.2", "0.3", "123456.789012345", "-123456.789012345", "0.000000000000001",
+    "99999999999999.9", "3.14159265358979", "42.25", "123456789012345.6", "0.0000000000000001", "0.1234567890123456",
+    "1.50", "1E5", "2.5e-3",
+  ]
+  for raw in decimals {
+    let ref_d = match raw.to_double() {
+      Some(v) => v
+      None => panic("ref to_double failed for " + raw)
+    }
+    match jn_must_parse(raw) {
+      Json::Num(d, r) => {
+        jn_assert(r == raw, "decimal keeps repr: " + raw + ", got: " + r)
+        jn_assert(d == ref_d, "decimal double parity: " + raw)
+        jn_assert(json_stringify(Json::Num(d, r)) == raw, "decimal written back as it came: " + raw)
+      }
+      _ => panic("expected Num for " + raw)
+    }
+  }
+}
+
+test "json_int, json_int64, json_num_repr, and json_eq boundary precision" {
+  // json_int / json_int64 fast path vs >2^53-1 slow path.
+  match json_int(42) {
+    Json::Num(d, r) => jn_assert(d == 42.0 && r == "", "json_int empty repr")
+    _ => panic("json_int")
+  }
+  match json_int64(9007199254740991L) {
+    Json::Num(d, r) => jn_assert(d == 9007199254740991.0 && r == "", "json_int64 safe max empty repr")
+    _ => panic("json_int64 safe max")
+  }
+  match json_int64(-9007199254740991L) {
+    Json::Num(d, r) => jn_assert(d == -9007199254740991.0 && r == "", "json_int64 safe min empty repr")
+    _ => panic("json_int64 safe min")
+  }
+  match json_int64(9007199254740992L) {
+    Json::Num(_, r) => jn_assert(r == "9007199254740992", "json_int64 2^53 keeps repr")
+    _ => panic("json_int64 2^53")
+  }
+  match json_int64(9007199254740993L) {
+    Json::Num(_, r) => jn_assert(r == "9007199254740993", "json_int64 2^53+1 keeps repr")
+    _ => panic("json_int64 2^53+1")
+  }
+
+  // json_num_repr covers non-finite, -0.0, safe ints, and floats.
+  jn_assert(json_num_repr(0.0 / 0.0, "") == "null", "NaN repr")
+  jn_assert(json_num_repr(1.0 / 0.0, "") == "null", "+Inf repr")
+  jn_assert(json_num_repr(-1.0 / 0.0, "") == "null", "-Inf repr")
+  jn_assert(json_num_repr(-0.0, "") == "0", "-0.0 repr")
+  jn_assert(json_stringify(json_num(-0.0)) == "0", "-0.0 stringify")
+  jn_assert(json_num_repr(42.0, "") == "42", "42.0 repr")
+  jn_assert(json_num_repr(-9007199254740991.0, "") == "-9007199254740991", "safe min repr")
+  jn_assert(json_num_repr(1.5, "") == "1.5", "1.5 repr")
+  jn_assert(json_num_repr(1.0, "1.0") == "1.0", "explicit repr kept")
+
+  // json_eq exactness at 2^53 boundary and mixed repr/empty-repr comparisons.
+  jn_assert(!json_eq(jn_must_parse("9007199254740992"), jn_must_parse("9007199254740993")), "2^53 != 2^53+1 parsed")
+  jn_assert(!json_eq(json_num(9007199254740992.0), jn_must_parse("9007199254740993")), "empty-repr 2^53 != repr 2^53+1")
+  jn_assert(!json_eq(jn_must_parse("9007199254740993"), json_num(9007199254740992.0)), "repr 2^53+1 != empty-repr 2^53")
+  jn_assert(!json_eq(json_int64(9007199254740992L), json_int64(9007199254740993L)), "json_int64 2^53 != 2^53+1")
+  jn_assert(json_eq(json_int(42), jn_must_parse("42")), "json_int(42) == json_parse(42)")
+  jn_assert(json_eq(json_int(42), Json::Num(42.0, "42")), "empty-repr 42 == explicit 42")
+  jn_assert(json_eq(json_int64(9007199254740991L), jn_must_parse("9007199254740991")), "safe max eq")
+  jn_assert(json_eq(json_int64(9007199254740992L), json_num(9007199254740992.0)), "2^53 text == its double")
+  jn_assert(json_eq(jn_must_parse("1.0"), json_int(1)) && json_eq(jn_must_parse("1e5"), json_num(100000.0)), "a fraction or exponent == its double")
+  jn_assert(json_eq(jn_must_parse("0.5"), json_num(0.5)) && !json_eq(jn_must_parse("0.5"), json_num(0.25)), "decimal text == its double alone")
+  // One number however it is written, each pair both ways: `1`, `1.0`, `1e0`; `-0`, `0`, `0.0`.
+  for group in [["1", "1.0", "1e0", "10e-1"], ["-0", "0", "0.0", "-0.0"]] {
+    for a in group {
+      for b in group {
+        jn_assert(json_eq(jn_must_parse(a), jn_must_parse(b)), "one number: " + a + " == " + b)
+      }
+    }
+  }
+  jn_assert(json_eq(jn_must_parse("1e0"), json_int(1)) && json_eq(json_num(-0.0), json_int(0)), "kept text == built number")
+  // Past Int64: -2^63 and 2^63 are exact doubles; Int64::MAX reads as 2^63 and is another number; a longer literal is none.
+  let min63 = jn_must_parse("-9223372036854775808")
+  let max64 = jn_must_parse("9223372036854775807")
+  let two63 = jn_must_parse("9223372036854775808")
+  jn_assert(json_eq(min63, json_num(-9223372036854775808.0)) && json_eq(json_num(-9223372036854775808.0), min63), "-2^63 == its double")
+  jn_assert(json_eq(two63, json_num(9223372036854775808.0)) && json_eq(json_num(9223372036854775808.0), two63), "2^63 == its double")
+  jn_assert(!json_eq(max64, json_num(9223372036854775808.0)) && !json_eq(json_num(9223372036854775808.0), max64), "Int64::MAX != 2^63")
+  jn_assert(!json_eq(max64, two63) && !json_eq(two63, max64), "Int64::MAX != 2^63, both texts")
+  jn_assert(json_eq(json_int64(9223372036854775807L), max64), "Int64::MAX built == read")
+  let huge = jn_must_parse("18446744073709551617")
+  jn_assert(!json_eq(huge, json_num(18446744073709551616.0)) && !json_eq(json_num(18446744073709551616.0), huge), "past u64 says no double")
+  jn_assert(json_eq(huge, jn_must_parse("18446744073709551617")), "past u64 == its own text")
+  jn_assert(json_eq(json_int64(9007199254740993L), jn_must_parse("9007199254740993")), "2^53+1 eq")
+}
+
+test "JSON numbers append the same bytes as json_num_repr" {
+  let mut power = 1L
+  for _ in 0..<19 {
+    for v in [power, -power, power - 1L, 1L - power, -9223372036854775807L - 1L, 9223372036854775807L] {
+      let b = StringBuilder::new()
+      write_json_int64(b, v)
+      jn_assert(b.to_string() == v.to_string(), "signed decimal")
+    }
+    if power < 1000000000000000000L { power = power * 10L }
+  }
+  for n in [0.0, -0.0, 1.0, -1.0, 9007199254740991.0, -9007199254740991.0, 0.125, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0] {
+    for repr in ["", "1.00e+2"] {
+      let b = StringBuilder::new()
+      let j = Json::Num(n, repr)
+      json_write_to(b, j)
+      jn_assert(b.to_string() == json_num_repr(n, repr) && json_stringify(j) == b.to_string(), "append")
+    }
+  }
+}

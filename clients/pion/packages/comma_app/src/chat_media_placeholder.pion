@@ -1,0 +1,316 @@
+// How an image, a video and a sound look in a chat while they are being made, and as each comes in
+// (`ChatMediaGeneratingCard.tsx`; when they do is `chat_media_generation.pion`'s, their look on the GPU
+// `whiteboard_skeleton.pion`'s).
+//
+// - Being made, a picture or a video is an empty card where it will be, of the size it comes in: a picture's 4:3, the
+//   player's first 16:9 frame. A sound is its player with nothing to play yet, Play open into the loading ring. Nothing
+//   on them is said or pressed, and those made at once stand under one another.
+// - As it comes in, what a picture's or a video's card showed goes on over it until it can be seen, then uncovers it,
+//   once. A sound's player stands in the same place, and its ring closes into Play once it can be played.
+// - What was there before shows plainly. Under reduced motion a card is one still frame, and nothing is uncovered.
+
+import "comma_app_state"
+import "comma_board"
+import "comma_tokens"
+import "comma_ui"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// How long a card takes to fade in.
+let chat_media_fade_in_ms : Double = 220.0
+
+///|
+/// How long a video takes to be uncovered (`MEDIA_LANDING_MS`); a picture, as long as the whiteboard's.
+let chat_media_landing_ms : Double = 480.0
+
+///|
+/// How long a player may take to be ready. Some show no frame before Play, and Play must not stay covered.
+let chat_media_frame_wait_ms : Double = 4000.0
+
+// (a picture's card: 4:3, as wide as a single picture may be, narrower in a narrower column)
+fn chat_image_skeleton_size(room_w : Double) -> (Double, Double) {
+  let w = if room_w > 0.0 && room_w < comma_ui::image_single_most {
+    room_w
+  } else {
+    comma_ui::image_single_most
+  }
+  (w, w * 3.0 / 4.0)
+}
+
+// (a picture's or a video's card, the medium's own size: `media_player_node`'s before it knows better)
+fn chat_media_card_size(kind : comma_app_state::ChatMediaKind, room_w : Double) -> (Double, Double) {
+  if kind == comma_app_state::ChatMediaKind::Video {
+    comma_ui::inline_video_frame_size(0.0, 0.0, room_w)
+  } else {
+    chat_image_skeleton_size(room_w)
+  }
+}
+
+// (`v` as wide as a message's player (`.comma-chat-inline-video-frame`, `.comma-chat-inline-audio`): `container-sm`,
+// narrower in a narrower column)
+fn chat_media_column(v : view::View) -> Unit {
+  let _ = v.width(view::Live::Is(Some(comma_tokens::width_sm))).max_width(view::Live::Is(Some(10000.0)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+}
+
+// (whether `v` is in sight, in a window that is)
+fn chat_in_sight(v : view::View) -> () -> Bool {
+  let seen = signals::signal(true)
+  let _ = v.on_visibility(fn(on : Bool, _part : Option[(Double, Double, Double, Double)]) { seen.set(on) })
+  let window = ui::current_window_id()
+  fn() { seen.get() && ui::window_visible_of(window) }
+}
+
+// (what is drawn over `parent` while its medium is not there; nothing where the host draws no shaders)
+fn chat_media_gpu_layer(
+  parent : view::View,
+  tracker : ChatMediaTracker,
+  kind : comma_app_state::ChatMediaKind,
+  seed : String,
+  size : () -> (Double, Double),
+  land~ : () -> Option[Double] = fn() { None },
+) -> Unit {
+  let able = signals::signal(true)
+  let stands = chat_in_sight(parent)
+  parent.show(fn() { wb_skel_gpu_able() && able.get() }, at_once=true, fn(gl : view::View) -> Unit {
+    let _ = gl.over(view::Live::Is(true)).points(view::Live::Is(false))
+    wb_skeleton_gpu_layer(gl, tracker.kit, seed, size, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::is_dark() }, fn() { true }, able, mode=if kind == comma_app_state::ChatMediaKind::Video { wb_skel_video } else { wb_skel_image }, stands~, land~)
+  })
+}
+
+fn chat_media_fades_in(card : view::View) -> Unit {
+  if signals::untracked(fn() { ui::reduced_motion() }) {
+    return
+  }
+  let fade = comma_ui::Eased::new(0.0)
+  fade.go(card, 1.0, chat_media_fade_in_ms, comma_tokens::ease_smooth_out)
+  let _ = card.alpha(view::Live::By(fn() { fade.shown(card) }))
+}
+
+// (a sound being made: the player it comes in, with nothing to play yet. Its Play opens into the loading ring. Nothing
+// where no player stands in place (`inline_media_node`))
+fn chat_sound_generating_card(parent : view::View) -> Unit {
+  let layer = match tray_layer(parent, chat_layer(), TrayLayerUse::Video) {
+    Some(l) => l
+    None => return
+  }
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    chat_media_column(card)
+    chat_media_fades_in(card)
+    let _ = card.points(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Status, label="chat-audio-generating"))))
+    let pending = signals::signal(signals::untracked(fn() { ui::reduced_motion() }))
+    let _ = ui::after(card, 1.0, fn() { pending.set(true) })
+    let _ = comma_ui::media_player_node(card, layer, player::Media::new(key="chat-audio-generating"), kind=comma_ui::MediaKind::Audio, download?=Some(fn() { () }), pending=fn() { pending.get() })
+  })
+}
+
+fn chat_media_generating_card(parent : view::View, tracker : ChatMediaTracker, kind : comma_app_state::ChatMediaKind) -> Unit {
+  let word = comma_app_state::chat_media_word(kind)
+  let radius = if kind == comma_app_state::ChatMediaKind::Video { comma_tokens::radius_md } else { comma_tokens::radius_xl }
+  let _ = parent.by_room(fn(host : view::View, room : view::Room) -> Unit {
+    let size = fn() -> (Double, Double) { chat_media_card_size(kind, room.width()) }
+    let _ = host.box(fn(card : view::View) -> Unit {
+      chat_media_fades_in(card)
+      let _ = card
+      .points(view::Live::Is(false))
+      .width(view::Live::By(fn() { Some(size().0) }))
+      .height(view::Live::By(fn() { Some(size().1) }))
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(radius))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+      .says(view::Live::Is(Some(view::said(view::Role::Status, label="chat-\{word}-generating"))))
+      chat_media_gpu_layer(card, tracker, kind, "chat-" + word, size)
+      let _ = card.box(fn(e : view::View) -> Unit {
+        let _ = e.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(radius)).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+      })
+    })
+  })
+}
+
+///|
+/// The cards of what the conversation is waiting for, in the order image, video, audio, one of each kind at most. Under
+/// a working line that shows (`activity_visible`) they stand `space_2xl` below it, clear of its bubble's tail, a
+/// video and a sound `space_xl`, as under a reply's one line: what comes in takes the place without a hop. Where it is
+/// empty and gives up its height, `space_xs`; where the page has none, `space_lg`. `end_room`: what the page's
+/// replies leave free at their end, so a card is as wide in a narrow column as what comes in its place.
+pub fn chat_media_generating_slot(parent : view::View, activity_visible~ : Option[() -> Bool] = None, end_room~ : Double = 0.0) -> Unit {
+  let tracker = match chat_media_ctx.untracked(parent) {
+    Some(t) => t
+    None => return
+  }
+  let above = fn(kind : comma_app_state::ChatMediaKind) -> Double {
+    match activity_visible {
+      Some(vis) => if !vis() {
+        comma_tokens::space_xs
+      } else if kind == comma_app_state::ChatMediaKind::Image {
+        comma_tokens::space_2xl
+      } else {
+        comma_tokens::space_xl
+      }
+      None => comma_tokens::space_lg
+    }
+  }
+  for kind in comma_app_state::chat_media_kinds {
+    parent.show(fn() { tracker.awaited.get().contains(kind) }, at_once=true, fn(wrap : view::View) -> Unit {
+      let _ = wrap
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .min_width(view::Live::Is(Some(0.0)))
+      .max_width(view::Live::Is(None), within=true)
+      .padding(view::Live::By(fn() {
+        let first = tracker.awaited.get()
+        (0.0, if first.is_empty() || first[0] == kind { above(kind) } else { comma_tokens::space_lg }, end_room, 0.0)
+      }))
+      if kind == comma_app_state::ChatMediaKind::Audio {
+        chat_sound_generating_card(wrap)
+      } else {
+        chat_media_generating_card(wrap, tracker, kind)
+      }
+    })
+  }
+}
+
+// (what covers `key`'s medium over all of `parent`, made while it is still to be uncovered)
+fn chat_media_cover(parent : view::View, tracker : ChatMediaTracker, key : String, role : view::Role, label : () -> String, make : (view::View) -> Unit) -> Unit {
+  parent.show(fn() { tracker.lands(key) }, at_once=true, fn(cover : view::View) -> Unit {
+    let _ = cover
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .says(view::Live::By(fn() { Some(view::said(role, label=label())) }))
+    make(cover)
+  })
+}
+
+// (`key`'s medium shows plainly in `v`: come in live, now or in a moment, it is not to be uncovered)
+fn chat_media_plain(v : view::View, tracker : ChatMediaTracker, key : String) -> Unit {
+  v.reacts(fn() { tracker.lands(key) }, fn(lands : Bool) { if lands { tracker.landed(key) } }, at_start=true)
+}
+
+// (begins to uncover `key`'s medium under `cover`, or goes on with it, and ends it in its time: how far it is)
+fn chat_media_uncover(cover : view::View, tracker : ChatMediaTracker, key : String, over~ : Double = chat_media_landing_ms) -> () -> Double {
+  let from = tracker.lands_from(key, cover.cause_at())
+  let _ = ui::after(cover, (from + over - cover.cause_at()).max(0.0), fn() { tracker.landed(key) })
+  fn() { ((cover.cause_at() - from) / over).max(0.0).min(1.0) }
+}
+
+///|
+/// Over a message's video that came in live (`slot`: its file's key) and fills `parent`: goes on as its card did until
+/// `ready`, then uncovers it and is gone. Nothing over any other.
+pub fn chat_video_landing_overlay(parent : view::View, slot : String, ready~ : () -> Bool = fn() { true }) -> Unit {
+  let tracker = match chat_media_ctx.untracked(parent) {
+    Some(t) => t
+    None => return
+  }
+  let kind = comma_app_state::ChatMediaKind::Video
+  let key = media_landing_key(kind, slot)
+  if signals::untracked(fn() { ui::reduced_motion() }) {
+    chat_media_plain(parent, tracker, key)
+    return
+  }
+  let begun = signals::signal(false)
+  let part : signals::Ref[() -> Double] = signals::ref_new(fn() { 0.0 })
+  // (the stage clips it: rounded twice, its corners would let the video through)
+  chat_media_cover(parent, tracker, key, view::Role::Group, fn() { "chat-video-\{if begun.get() { "reveal" } else { "loading" }}:\{slot}" }, fn(cover : view::View) -> Unit {
+    let begin = fn() {
+      if !begun.untracked() {
+        part.v = chat_media_uncover(cover, tracker, key)
+        begun.set(true)
+      }
+    }
+    cover.reacts(ready, fn(on : Bool) { if on { begin() } }, at_start=true)
+    let _ = ui::after(cover, chat_media_frame_wait_ms, begin)
+    let size = fn() -> (Double, Double) { cover.laid_size_told().unwrap_or((0.0, 0.0)) }
+    chat_media_gpu_layer(cover, tracker, kind, key, size, land=fn() { if begun.get() { Some((part.v)()) } else { None } })
+  })
+}
+
+// (whether a message's sound that came in live (`slot`: its file's key), shown in `v`, still stands as its placeholder:
+// until `ready`, once. A player that does not say so is not held longer than a video is)
+fn chat_sound_coming(v : view::View, slot : String, ready : () -> Bool) -> () -> Bool {
+  let tracker = match chat_media_ctx.untracked(v) {
+    Some(t) => t
+    None => return fn() { false }
+  }
+  let key = media_landing_key(comma_app_state::ChatMediaKind::Audio, slot)
+  let give_up : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  v.reacts(fn() { if tracker.lands(key) { Some(ready()) } else { None } }, fn(coming : Option[Bool]) {
+    (give_up.v)()
+    match coming {
+      Some(false) => give_up.v = ui::after(v, chat_media_frame_wait_ms, fn() { tracker.landed(key) })
+      Some(true) => tracker.landed(key)
+      None => ()
+    }
+  }, at_start=true)
+  fn() { tracker.lands(key) }
+}
+
+///|
+/// The file at `slot` shows as another thing than the medium that came in: it is not to be uncovered any more.
+pub fn chat_media_shown_otherwise(v : view::View, kind : comma_app_state::ChatMediaKind, slot : String) -> Unit {
+  match chat_media_ctx.untracked(v) {
+    Some(t) => chat_media_plain(v, t, media_landing_key(kind, slot))
+    None => ()
+  }
+}
+
+///|
+/// Over the picture at `index` of a message (`im`, filling `card`), where it came in live: its bytes still coming, it
+/// goes on as its card did; there, the wave of the whiteboard's reveal refracts it into place, once. A picture that
+/// failed has nothing to uncover.
+pub fn chat_image_reveal_overlay(
+  card : view::View,
+  message : String,
+  index : Int,
+  im : comma_ui::GroupImage,
+  cover : Bool,
+) -> Unit {
+  if message == "" || im.uploading {
+    return
+  }
+  let tracker = match chat_media_ctx.untracked(card) {
+    Some(t) => t
+    None => return
+  }
+  let slot = chat_image_slot(message, index)
+  let key = media_landing_key(comma_app_state::ChatMediaKind::Image, slot)
+  let coming = !im.failed && im.src == ""
+  if im.failed || (!coming && signals::untracked(fn() { ui::reduced_motion() })) {
+    chat_media_plain(card, tracker, key)
+    return
+  }
+  let size = fn() -> (Double, Double) {
+    if cover {
+      (comma_ui::image_card_width, comma_ui::image_card_width * 4.0 / 3.0)
+    } else {
+      let (iw, ih) = im.sides().unwrap_or((0.0, 0.0))
+      let laid = card.laid_size_told().unwrap_or((comma_ui::image_single_most, 0.0))
+      comma_ui::single_image_size(iw, ih, if laid.0 > 0.0 { laid.0 } else { comma_ui::image_single_most })
+    }
+  }
+  if coming {
+    chat_media_cover(card, tracker, key, view::Role::Status, fn() { "chat-image-loading:" + slot }, fn(v : view::View) -> Unit {
+      chat_media_gpu_layer(v, tracker, comma_app_state::ChatMediaKind::Image, key, size)
+    })
+    return
+  }
+  chat_media_cover(card, tracker, key, view::Role::Group, fn() { "chat-image-reveal:" + slot }, fn(v : view::View) -> Unit {
+    let part = chat_media_uncover(v, tracker, key, over=comma_board::reveal_anim_duration_ms)
+    if !wb_skel_gpu_able() {
+      return
+    }
+    let (w, h) = size()
+    let in_sight = chat_in_sight(v)
+    let face = fn(b : view::View) -> Unit {
+      let _ = b.box(fn(iv : view::View) -> Unit {
+        let _ = iv
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .image(view::Live::Is(Some((im.src, "", 0))))
+        .image_fades(view::Live::Is(false))
+        let _ = if cover { iv.image_covers(view::Live::Is(true)) } else { iv.image_contains(view::Live::Is(true)) }
+      })
+    }
+    wb_reveal_gpu_layer(v, tracker.kit, key, w, h, 1.0, face, fn() { Some(part()) }, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::is_dark() }, in_sight, signals::signal(false))
+  })
+}

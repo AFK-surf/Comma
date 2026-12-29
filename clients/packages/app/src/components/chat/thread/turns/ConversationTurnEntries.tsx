@@ -33,16 +33,15 @@ export const ConversationTurnEntries = memo(function ConversationTurnEntries({
   const rows: ReactNode[] = [];
   let hasResponse = false;
   for (const entry of entries) {
-    if (
-      entry.kind === "assistant-response" &&
-      !entry.message &&
-      !entry.draft?.text.trim()
-    ) {
-      continue;
+    if (entry.kind === "assistant-response") {
+      const hasDraftContent = Boolean(
+        entry.draft?.text.trim() || entry.draft?.ui !== undefined
+      );
+      if (!entry.message && !hasDraftContent) {
+        continue;
+      }
+      hasResponse ||= Boolean(entry.message || hasDraftContent);
     }
-    hasResponse ||=
-      entry.kind === "assistant-response" &&
-      Boolean(entry.message || entry.draft?.text.trim());
     const visualKey =
       entry.kind === "assistant-response"
         ? entry.message

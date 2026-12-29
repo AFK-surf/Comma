@@ -1,0 +1,1611 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "thread"
+
+// Comprehensive deterministic unit & loopback integration tests for Wave S11:
+// `client_mcp`, `account_source`, `station_profiles`, and `station_mesh`.
+// Deliberately avoids `clock_monotonic_us`, `clock_now_ms`, `sleep`, and `os_random`
+// so `scripts/determinism.sh` stays 100% green, and uses `fs::temp_dir(w)` with
+// short prefixes + `stringify_ecma_json` for Windows path hygiene.
+
+fn s11_msg_error(msg : host_runtime::ConnectorMessage) -> String {
+  for f in msg.fields {
+    if f.key == "error" {
+      match f.value {
+        json::JsonValue::JStr(s) => return s
+        _ => ()
+      }
+    }
+  }
+  ""
+}
+
+fn make_s11_desktop_cfg(
+  data_dir : String,
+  inst_id : String,
+  workspace_id : String,
+  env_pairs : Array[(String, String)],
+) -> ConnectorConfig {
+  let inst_path = fs::join(fs::join(fs::join(data_dir, "connector"), "instances"), inst_id + ".json")
+  ConnectorConfig::{
+    ..default_connector_config(),
+    config_path: inst_path,
+    server: "http://127.0.0.1:9",
+    token: "tok-s11",
+    root: data_dir,
+    device_mode: true,
+    device_mesh: true,
+    is_desktop_instance: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    station_config_path: fs::join(data_dir, "config.json"),
+    device_state_root: data_dir,
+    device_workspace_id: workspace_id,
+    instance_env: env_pairs.to_imm(),
+  }
+}
+
+fn spawn_hold_http_server(
+  w : World,
+  release_ch : Channel[Int],
+  accepted_ch : Channel[Int],
+) -> (Int, thread::Thread) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  assert(port > 0, "tcp_local_port failed")
+  let w_srv = w
+  let rel = release_ch
+  let acc = accepted_ch
+  let job = fn() {
+    let client_fd = tcp_accept(w_srv, listen_fd)
+    if client_fd >= 0 {
+      let _ = acc.send(1)
+      let _ = rel.recv_timeout(5000L)
+      tcp_close(w_srv, client_fd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn_hold_http_server failed: " + e.to_string())
+  }
+  (port, th)
+}
+
+test "S11: metadata declares client_mcp and account_source honestly across desktop/standalone/scoped" {
+  let desk_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    config_path: "/data/connector/instances/bb-desktop.json",
+    device_mode: true,
+    is_desktop_instance: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    station_config_path: "/data/config.json",
+    device_workspace_id: "ws-1",
+  }
+  let raw_desk = host_runtime::encode_message_json(build_metadata_message(desk_cfg))
+  assert(raw_desk.contains("\"client_mcp\":[\"mac-apps\",\"blender\"]"), "desktop must expose client_mcp servers: " + raw_desk)
+  assert(raw_desk.contains("\"account_source\":1"), "desktop instance must expose account_source=1: " + raw_desk)
+  assert(raw_desk.contains("\"account_source\""), "implemented_methods missing account_source: " + raw_desk)
+  assert(raw_desk.contains("\"client_mcp\""), "implemented_methods missing client_mcp: " + raw_desk)
+  assert(raw_desk.contains("\"station_profiles\""), "implemented_methods missing station_profiles: " + raw_desk)
+  assert(raw_desk.contains("\"station_mesh\""), "implemented_methods missing station_mesh: " + raw_desk)
+
+  // Standalone `--device` (no config_path): empty client_mcp array, no account_source capability.
+  let standalone_dev = ConnectorConfig::{
+    ..default_connector_config(),
+    config_path: "",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let raw_stand = host_runtime::encode_message_json(build_metadata_message(standalone_dev))
+  assert(raw_stand.contains("\"client_mcp\":[]"), "standalone device must expose empty client_mcp: " + raw_stand)
+  assert(!raw_stand.contains("\"account_source\":1"), "standalone device must not expose account_source=1: " + raw_stand)
+
+  // Scoped desktop (`local_file_read`): omits client_mcp & account_source capability keys.
+  let scoped_desk = ConnectorConfig::{
+    ..desk_cfg,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let raw_scoped = host_runtime::encode_message_json(build_metadata_message(scoped_desk))
+  assert(!raw_scoped.contains("\"client_mcp\":["), "scoped desktop must omit client_mcp capability: " + raw_scoped)
+  assert(!raw_scoped.contains("\"account_source\":1"), "scoped desktop must omit account_source capability: " + raw_scoped)
+}
+
+test "S11: client_mcp proxies JSON-RPC POST, handles notification null, errors, limits, timeout, and scope gate" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "s11-mcp-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+
+  // 1. Happy path: mac-apps JSON-RPC POST + Bearer token + Accept header.
+  let seen1 : Channel[String] = Channel::new(1)
+  let reply_body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"server\":\"mac-apps\",\"tools\":[]}}"
+  let raw_http1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+  reply_body.length().to_string() +
+  "\r\nConnection: close\r\n\r\n" +
+  reply_body
+  let (port1, th1) = spawn_single_http_server(w, raw_http1, seen1)
+  let cfg1 = make_s11_desktop_cfg(
+    tmp,
+    "bb",
+    "ws-1",
+    [
+      ("COMMA_CLIENT_CONTROL_URL", "http://127.0.0.1:" + port1.to_string() + "///"),
+      ("COMMA_CLIENT_CONTROL_TOKEN", "secret-tok-7"),
+    ],
+  )
+  let req1 = json::JsonValue::JObj([
+    json::field("server", json::JsonValue::JStr("mac-apps")),
+    json::field(
+      "message",
+      json::JsonValue::JObj([
+        json::field("jsonrpc", json::JsonValue::JStr("2.0")),
+        json::field("id", json::JsonValue::JInt(7L)),
+        json::field("method", json::JsonValue::JStr("tools/list")),
+        json::field("params", json::JsonValue::JObj([])),
+      ]),
+    ),
+  ])
+  let r1 = dispatch_request(w, cfg1, "m1", "client_mcp", req1)
+  let j1 = host_runtime::encode_message_json(r1)
+  th1.join()
+  assert(j1.contains("\"type\":\"response\""), "expected response: " + j1)
+  assert(j1.contains("\"server\":\"mac-apps\""), "expected mac-apps reply: " + j1)
+  assert(j1.contains("\"id\":7"), "expected id 7: " + j1)
+  let wire1 = match seen1.recv_timeout(2000L) {
+    Ok(Some(s)) => s
+    _ => panic("missing captured HTTP request")
+  }
+  assert(wire1.starts_with("POST /v1/mcp/mac-apps HTTP/1.1\r\n"), "wrong path/method: " + wire1)
+  assert(wire1.contains("Authorization: Bearer secret-tok-7\r\n"), "missing Bearer token: " + wire1)
+  assert(wire1.contains("Accept: application/json, text/event-stream\r\n"), "missing Accept header: " + wire1)
+
+  // 2. Notification empty 200 body -> `{ message: null }` on `blender`.
+  let seen2 : Channel[String] = Channel::new(1)
+  let raw_http2 = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  let (port2, th2) = spawn_single_http_server(w, raw_http2, seen2)
+  let cfg2 = make_s11_desktop_cfg(
+    tmp,
+    "bb",
+    "ws-1",
+    [
+      ("COMMA_CLIENT_CONTROL_URL", "http://127.0.0.1:" + port2.to_string()),
+      ("COMMA_CLIENT_CONTROL_TOKEN", "secret-tok-7"),
+    ],
+  )
+  let r2 = dispatch_request(
+    w,
+    cfg2,
+    "m2",
+    "client_mcp",
+    json::JsonValue::JObj([
+      json::field("server", json::JsonValue::JStr("blender")),
+      json::field("message", json::JsonValue::JObj([json::field("method", json::JsonValue::JStr("notifications/initialized"))])),
+    ]),
+  )
+  let j2 = host_runtime::encode_message_json(r2)
+  th2.join()
+  assert(j2.contains("\"type\":\"response\"") && j2.contains("\"message\":null"), "expected null reply: " + j2)
+
+  // 3. HTTP >= 400 error mapping.
+  let seen3 : Channel[String] = Channel::new(1)
+  let raw_http3 = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+  let (port3, th3) = spawn_single_http_server(w, raw_http3, seen3)
+  let cfg3 = make_s11_desktop_cfg(
+    tmp,
+    "bb",
+    "ws-1",
+    [
+      ("COMMA_CLIENT_CONTROL_URL", "http://127.0.0.1:" + port3.to_string()),
+      ("COMMA_CLIENT_CONTROL_TOKEN", "bad-tok"),
+    ],
+  )
+  let r3 = dispatch_request(w, cfg3, "m3", "client_mcp", req1)
+  let j3 = host_runtime::encode_message_json(r3)
+  th3.join()
+  assert(j3.contains("\"type\":\"error\"") && j3.contains("Comma client API returned HTTP 401"), "expected HTTP 401 error: " + j3)
+
+  // 4. Response exceeding 1 MiB limit.
+  let big_sb = StringBuilder::new()
+  let chunk_1k = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let mut bi = 0
+  while bi < 16400 {
+    big_sb.write_string(chunk_1k)
+    bi = bi + 1
+  }
+  let big_body = big_sb.to_string()
+  let seen4 : Channel[String] = Channel::new(1)
+  let raw_http4 = "HTTP/1.1 200 OK\r\nContent-Length: " +
+  big_body.length().to_string() +
+  "\r\nConnection: close\r\n\r\n" +
+  big_body
+  let (port4, th4) = spawn_single_http_server(w, raw_http4, seen4)
+  let cfg4 = make_s11_desktop_cfg(
+    tmp,
+    "bb",
+    "ws-1",
+    [
+      ("COMMA_CLIENT_CONTROL_URL", "http://127.0.0.1:" + port4.to_string()),
+      ("COMMA_CLIENT_CONTROL_TOKEN", "tok"),
+    ],
+  )
+  let r4 = dispatch_request(w, cfg4, "m4", "client_mcp", req1)
+  let j4 = host_runtime::encode_message_json(r4)
+  th4.join()
+  assert(j4.contains("\"type\":\"error\"") && j4.contains("Comma client response exceeds limit"), "expected size limit error: " + j4)
+
+  // 5. Timeout wording (fast 150ms timeout against stalled loopback server).
+  let rel5 : Channel[Int] = Channel::new(1)
+  let acc5 : Channel[Int] = Channel::new(1)
+  let (port5, th5) = spawn_hold_http_server(w, rel5, acc5)
+  let cfg5 = make_s11_desktop_cfg(
+    tmp,
+    "bb",
+    "ws-1",
+    [
+      ("COMMA_CLIENT_CONTROL_URL", "http://127.0.0.1:" + port5.to_string()),
+      ("COMMA_CLIENT_CONTROL_TOKEN", "tok"),
+    ],
+  )
+  let stop5 = AtomicInt::new(0)
+  let res5 = execute_client_mcp_with_timeout(w, cfg5, req1, stop5, None, 150L, true)
+  let _ = rel5.send(1)
+  th5.join()
+  match res5 {
+    Err(e) =>
+    assert(
+      e.contains("the Comma app did not answer in ") &&
+      e.contains("a change it was making may or may not have been made"),
+      "unexpected timeout message: " + e,
+    )
+    Ok(_) => panic("expected timeout error")
+  }
+  assert(
+    format_client_mcp_timeout_msg(CLIENT_MCP_TIMEOUT_MS) ==
+    "the Comma app did not answer in 30 seconds; a change it was making may or may not have been made",
+    "30s timeout message mismatch",
+  )
+
+  // 6. Parameter validation, missing env, standalone device, and scope gate refusals.
+  let r_bad_srv = dispatch_request(
+    w,
+    cfg1,
+    "m6",
+    "client_mcp",
+    json::JsonValue::JObj([
+      json::field("server", json::JsonValue::JStr("unknown-srv")),
+      json::field("message", json::JsonValue::JObj([])),
+    ]),
+  )
+  assert(
+    s11_msg_error(r_bad_srv).contains("client MCP server \"unknown-srv\" is not served by this device"),
+    "unknown server error mismatch: " + s11_msg_error(r_bad_srv),
+  )
+
+  let r_bad_msg = dispatch_request(
+    w,
+    cfg1,
+    "m7",
+    "client_mcp",
+    json::JsonValue::JObj([
+      json::field("server", json::JsonValue::JStr("mac-apps")),
+      json::field("message", json::JsonValue::JArr([])),
+    ]),
+  )
+  assert(
+    s11_msg_error(r_bad_msg).contains("message must be a JSON-RPC object"),
+    "array message error mismatch: " + s11_msg_error(r_bad_msg),
+  )
+
+  let cfg_no_env = make_s11_desktop_cfg(
+    tmp,
+    "bb",
+    "ws-1",
+    [("COMMA_CLIENT_CONTROL_URL", ""), ("COMMA_CLIENT_CONTROL_TOKEN", "")],
+  )
+  let r_no_env = dispatch_request(w, cfg_no_env, "m8", "client_mcp", req1)
+  assert(
+    s11_msg_error(r_no_env).contains("the Comma app is not running on this device"),
+    "missing env error mismatch: " + s11_msg_error(r_no_env),
+  )
+
+  let cfg_no_path = ConnectorConfig::{ ..cfg1, config_path: "" }
+  let r_no_path = dispatch_request(w, cfg_no_path, "m9", "client_mcp", req1)
+  assert(
+    s11_msg_error(r_no_path).contains("is not served by this device"),
+    "standalone device must reject client_mcp: " + s11_msg_error(r_no_path),
+  )
+
+  let cfg_scoped = ConnectorConfig::{ ..cfg1, station_config_path: "", device_access: AccessLevel::Read, conn_scope: SCOPE_LOCAL_FILE_READ }
+  let r_scoped = dispatch_request(w, cfg_scoped, "m10", "client_mcp", req1)
+  assert(
+    s11_msg_error(r_scoped) == "client_mcp: method \"client_mcp\" is not permitted for a local_file_read station",
+    "scoped read must refuse client_mcp: " + s11_msg_error(r_scoped),
+  )
+
+  let cfg_off = ConnectorConfig::{ ..cfg1, station_config_path: "", device_access: AccessLevel::Off, conn_scope: SCOPE_LOCAL_FILE_READ }
+  let r_off = dispatch_request(w, cfg_off, "m11", "client_mcp", req1)
+  assert(
+    s11_msg_error(r_off) == "client_mcp: method \"client_mcp\" is not permitted for a local_file_read station",
+    "access=off must refuse client_mcp: " + s11_msg_error(r_off),
+  )
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S11: account_source persists config.json, truncates by=256, bumps metadata version, and enforces validation & isolation" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "s11-acc-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let empty_home = fs::join(tmp, "empty-home")
+  let signed_codex = fs::join(tmp, "codex-home")
+  let _ = fs::create_dir_all(w, empty_home)
+  let _ = fs::create_dir_all(w, signed_codex)
+  let _ = fs::write_atomic(w, fs::join(signed_codex, "auth.json"), "{\"OPENAI_API_KEY\":\"sk-local-test\"}".to_bytes())
+
+  // Pre-seed config.json with existing tools to verify atomic merge preserves unrelated keys.
+  let cfg_path = fs::join(tmp, "config.json")
+  let _ = fs::write_atomic(w, cfg_path, "{\"tools\":{\"access\":\"full\",\"computer\":true}}\n".to_bytes())
+
+  let cfg_unsigned = make_s11_desktop_cfg(
+    tmp,
+    "ws1",
+    "ws-alpha",
+    [("HOME", empty_home), ("USERPROFILE", empty_home), ("CODEX_HOME", fs::join(empty_home, ".codex"))],
+  )
+  let scope_state = init_runtime_scope_state(w, cfg_unsigned)
+  let v0 = scope_state.snapshot().version
+
+  let long_by_sb = StringBuilder::new()
+  let mut i = 0
+  while i < 300 {
+    long_by_sb.write_char('x')
+    i = i + 1
+  }
+  let out1 = dispatch_request_with_state(
+    w,
+    cfg_unsigned,
+    scope_state,
+    "a1",
+    "account_source",
+    json::JsonValue::JObj([
+      json::field("runtime", json::JsonValue::JStr("codex")),
+      json::field("source", json::JsonValue::JStr("local")),
+      json::field("by", json::JsonValue::JStr(long_by_sb.to_string())),
+    ]),
+  )
+  let j1 = host_runtime::encode_message_json(out1.reply)
+  assert(j1.contains("\"type\":\"response\""), "expected response: " + j1)
+  assert(j1.contains("\"workspace\":\"ws-alpha\""), "workspace mismatch: " + j1)
+  assert(j1.contains("\"runtime\":\"codex\""), "runtime mismatch: " + j1)
+  assert(j1.contains("\"source\":\"local\""), "source mismatch: " + j1)
+  assert(j1.contains("\"signed_in\":false"), "empty HOME should be signed_in=false: " + j1)
+  match out1.metadata_update {
+    Some(snap) => assert(snap.version == v0 + 1L, "account_source must bump metadata version")
+    None => panic("account_source must emit metadata_update")
+  }
+
+  // Synthetic auth.json WITHOUT CLI in PATH must report signed_in=false (P1-07).
+  let empty_bin = fs::join(tmp, "empty-bin")
+  let _ = fs::create_dir_all(w, empty_bin)
+  let cfg_file_only = make_s11_desktop_cfg(
+    tmp,
+    "ws2",
+    "ws-beta",
+    [
+      ("HOME", empty_home),
+      ("USERPROFILE", empty_home),
+      ("CODEX_HOME", signed_codex),
+      ("PATH", empty_bin),
+    ],
+  )
+  let out2 = dispatch_request_with_state(
+    w,
+    cfg_file_only,
+    scope_state,
+    "a2",
+    "account_source",
+    json::JsonValue::JObj([
+      json::field("runtime", json::JsonValue::JStr("codex")),
+      json::field("source", json::JsonValue::JStr("local")),
+      json::field("by", json::JsonValue::JStr("lin@example.com")),
+    ]),
+  )
+  let j2 = host_runtime::encode_message_json(out2.reply)
+  assert(j2.contains("\"workspace\":\"ws-beta\"") && j2.contains("\"signed_in\":false"), "file-only without CLI must be signed_in=false: " + j2)
+
+  // Verify persisted config.json contains both workspaces, preserved tools, and 256-char truncated `by`.
+  let saved_raw = match fs::read_to_string(w, cfg_path) {
+    Ok(s) => s
+    Err(e) => panic("read config.json failed: " + e.to_string())
+  }
+  let saved = match json::parse(saved_raw) {
+    Ok(v) => v
+    Err(e) => panic("parse config.json failed: " + e)
+  }
+  assert(config_tools_settled(saved), "tools.computer must be preserved")
+  let sources = match json_get_field(saved, "accountSources") {
+    Some(v) => v
+    None => panic("missing accountSources in config.json")
+  }
+  let ws_a = match json_get_field(sources, "ws-alpha") {
+    Some(v) => v
+    None => panic("missing ws-alpha")
+  }
+  let codex_a = match json_get_field(ws_a, "codex") {
+    Some(v) => v
+    None => panic("missing ws-alpha.codex")
+  }
+  match json_get_field(codex_a, "by") {
+    Some(json::JsonValue::JStr(b)) => assert(b.length() == 256, "by must be truncated to 256 chars")
+    _ => panic("missing by field")
+  }
+  assert(json_get_field(sources, "ws-beta").is_some(), "missing ws-beta in accountSources")
+
+  // Verify all 11 valid runtimes accepted.
+  let all_rts = ["claude", "codex", "agy", "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot"]
+  for rt in all_rts {
+    assert(is_valid_runtime_kind(rt), "expected valid runtime: " + rt)
+  }
+  assert(!is_valid_runtime_kind("not-a-runtime"), "invalid runtime must fail")
+
+  // Non-local source, unknown runtime, non-device, missing workspace, and scoped refusals.
+  let r_src = dispatch_request_with_state(
+    w,
+    cfg_unsigned,
+    scope_state,
+    "a3",
+    "account_source",
+    json::JsonValue::JObj([
+      json::field("runtime", json::JsonValue::JStr("codex")),
+      json::field("source", json::JsonValue::JStr("workspace")),
+    ]),
+  )
+  assert(
+    host_runtime::encode_message_json(r_src.reply).contains("only the local sign-in can be chosen from Salix"),
+    "non-local source error mismatch",
+  )
+
+  let r_rt = dispatch_request_with_state(
+    w,
+    cfg_unsigned,
+    scope_state,
+    "a4",
+    "account_source",
+    json::JsonValue::JObj([
+      json::field("runtime", json::JsonValue::JStr("not-a-runtime")),
+      json::field("source", json::JsonValue::JStr("local")),
+    ]),
+  )
+  assert(
+    host_runtime::encode_message_json(r_rt.reply).contains("unknown runtime not-a-runtime"),
+    "unknown runtime error mismatch",
+  )
+
+  let cfg_non_dev = ConnectorConfig::{ ..cfg_unsigned, device_mode: false }
+  let r_nd = dispatch_request(
+    w,
+    cfg_non_dev,
+    "a5",
+    "account_source",
+    json::JsonValue::JObj([
+      json::field("runtime", json::JsonValue::JStr("codex")),
+      json::field("source", json::JsonValue::JStr("local")),
+    ]),
+  )
+  assert(
+    host_runtime::encode_message_json(r_nd).contains("this connection has no Workspace whose account source Salix may set"),
+    "non-device error mismatch",
+  )
+
+  let cfg_no_ws = ConnectorConfig::{ ..cfg_unsigned, device_workspace_id: "" }
+  let r_nows = dispatch_request(
+    w,
+    cfg_no_ws,
+    "a6",
+    "account_source",
+    json::JsonValue::JObj([
+      json::field("runtime", json::JsonValue::JStr("codex")),
+      json::field("source", json::JsonValue::JStr("local")),
+    ]),
+  )
+  assert(
+    host_runtime::encode_message_json(r_nows).contains("This computer is in no workspace, so its local sign-in cannot be used"),
+    "missing workspace error mismatch",
+  )
+
+  let cfg_scoped = ConnectorConfig::{
+    ..cfg_unsigned,
+    station_config_path: "",
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let r_sc = dispatch_request(
+    w,
+    cfg_scoped,
+    "a7",
+    "account_source",
+    json::JsonValue::JObj([
+      json::field("runtime", json::JsonValue::JStr("codex")),
+      json::field("source", json::JsonValue::JStr("local")),
+    ]),
+  )
+  assert(
+    s11_msg_error(r_sc) == "account_source: method \"account_source\" is not permitted for a local_file_read station",
+    "scoped account_source refusal mismatch: " + s11_msg_error(r_sc),
+  )
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S11: station_profiles persists borrowed profiles, sanitizes portable fields, handles drop & cross-host ownership" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "s11-prof-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let cfg_path = fs::join(tmp, "config.json")
+  let seed_cfg = "{\"profiles\":[{\"id\":\"local-own\",\"name\":\"Local Own\",\"runtime\":\"codex\",\"home\":\"homes/local-own\"}]}\n"
+  let _ = fs::write_atomic(w, cfg_path, seed_cfg.to_bytes())
+
+  let desk_a = make_s11_desktop_cfg(tmp, "desk-a", "ws-a", [])
+  let desk_b = make_s11_desktop_cfg(tmp, "desk-b", "ws-b", [])
+  let scope_state = init_runtime_scope_state(w, desk_a)
+
+  // 1. Desktop placement with portable sanitization:
+  //    - `credential: "machine"` -> `"subscription"`
+  //    - `key` stripped because credential != "api_key"
+  //    - unknown key `secret_internal` stripped
+  let share1 = json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr("sh-blackbox0001")),
+    json::field("version", json::JsonValue::JInt(1L)),
+    json::field("name", json::JsonValue::JStr("Blackbox Codex")),
+    json::field("email", json::JsonValue::JStr("lin@example.com")),
+    json::field(
+      "profile",
+      json::JsonValue::JObj([
+        json::field("name", json::JsonValue::JStr("Blackbox Codex")),
+        json::field("runtime", json::JsonValue::JStr("codex")),
+        json::field("credential", json::JsonValue::JStr("machine")),
+        json::field("key", json::JsonValue::JStr("must-be-stripped")),
+        json::field("secret_internal", json::JsonValue::JStr("drop-me")),
+        json::field("models", json::JsonValue::JArr([json::JsonValue::JStr("gpt-5")])),
+        json::field("env", json::JsonValue::JObj([json::field("OPENAI_API_KEY", json::JsonValue::JStr("sk-test"))])),
+      ]),
+    ),
+  ])
+  let r1 = dispatch_request_with_state(
+    w,
+    desk_a,
+    scope_state,
+    "p1",
+    "station_profiles",
+    json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([share1]))]),
+  )
+  let j1 = host_runtime::encode_message_json(r1.reply)
+  assert(j1.contains("\"type\":\"response\"") && j1.contains("\"received\":true"), "station_profiles ok expected: " + j1)
+
+  // Verify profile home dir created, state.json & config.json updated cleanly.
+  let home1 = fs::join(fs::join(tmp, "homes"), "sh-blackbox0001")
+  assert(match fs::try_exists(w, home1) { Ok(true) => true _ => false }, "profile home dir must be created")
+  let saved1 = match fs::read_to_string(w, cfg_path) {
+    Ok(s) => s
+    Err(e) => panic("read config.json failed: " + e.to_string())
+  }
+  assert(saved1.contains("\"id\":\"local-own\""), "local non-borrowed profile must be preserved: " + saved1)
+  assert(saved1.contains("\"credential\":\"subscription\""), "machine credential must map to subscription: " + saved1)
+  assert(!saved1.contains("must-be-stripped"), "key must be stripped for non-api_key: " + saved1)
+  assert(!saved1.contains("secret_internal"), "non-portable key must be stripped: " + saved1)
+  assert(saved1.contains("\"host\":\"salix:desk-a\""), "host key must be salix:desk-a: " + saved1)
+
+  // 2. Same version idempotent skip (even without `profile` payload when version matches!).
+  let r_idem = dispatch_request_with_state(
+    w,
+    desk_a,
+    scope_state,
+    "p2",
+    "station_profiles",
+    json::JsonValue::JObj([
+      json::field(
+        "profiles",
+        json::JsonValue::JArr([
+          json::JsonValue::JObj([
+            json::field("id", json::JsonValue::JStr("sh-blackbox0001")),
+            json::field("version", json::JsonValue::JInt(1L)),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  assert(
+    host_runtime::encode_message_json(r_idem.reply).contains("\"received\":true"),
+    "same-version skip must succeed",
+  )
+
+  // 3. Cross-host conflict: `desk-b` cannot claim `desk-a`'s share.
+  let r_conflict = dispatch_request_with_state(
+    w,
+    desk_b,
+    scope_state,
+    "p3",
+    "station_profiles",
+    json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([share1]))]),
+  )
+  assert(
+    host_runtime::encode_message_json(r_conflict.reply).contains("that share is another station's"),
+    "cross-host conflict must fail",
+  )
+
+  // 4. Empty list drops `desk-a`'s borrowed share while preserving `local-own`.
+  let r_drop = dispatch_request_with_state(
+    w,
+    desk_a,
+    scope_state,
+    "p4",
+    "station_profiles",
+    json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([]))]),
+  )
+  assert(host_runtime::encode_message_json(r_drop.reply).contains("\"received\":true"), "drop failed")
+  let saved2 = match fs::read_to_string(w, cfg_path) {
+    Ok(s) => s
+    Err(e) => panic("read config.json after drop failed: " + e.to_string())
+  }
+  assert(saved2.contains("\"id\":\"local-own\""), "local profile must remain after drop")
+  assert(!saved2.contains("sh-blackbox0001"), "dropped borrowed profile must be removed: " + saved2)
+
+  // 5. Workload station (`salix` host) with `api_key` credential preserves `key`.
+  let wl_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    workload_credential: "wl-cred-1",
+    root: tmp,
+    station_config_path: cfg_path,
+    device_state_root: tmp,
+  }
+  let share_api = json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr("sh-workload0001")),
+    json::field("version", json::JsonValue::JInt(2L)),
+    json::field(
+      "profile",
+      json::JsonValue::JObj([
+        json::field("name", json::JsonValue::JStr("WL API")),
+        json::field("runtime", json::JsonValue::JStr("codex")),
+        json::field("credential", json::JsonValue::JStr("api_key")),
+        json::field("source", json::JsonValue::JStr("openai")),
+        json::field("key", json::JsonValue::JStr("keep-api-key")),
+      ]),
+    ),
+  ])
+  let r_wl = dispatch_request(
+    w,
+    wl_cfg,
+    "p5",
+    "station_profiles",
+    json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([share_api]))]),
+  )
+  assert(host_runtime::encode_message_json(r_wl).contains("\"received\":true"), "workload placement failed")
+  let saved3 = match fs::read_to_string(w, cfg_path) {
+    Ok(s) => s
+    Err(e) => panic("read config.json after workload failed: " + e.to_string())
+  }
+  assert(saved3.contains("\"host\":\"salix\"") && saved3.contains("keep-api-key"), "workload api_key profile mismatch: " + saved3)
+
+  // 6. Validation errors & scope gate & standalone non-managed refusal.
+  let r_bad_list = dispatch_request_with_state(
+    w,
+    desk_a,
+    scope_state,
+    "p6",
+    "station_profiles",
+    json::JsonValue::JObj([json::field("profiles", json::JsonValue::JStr("not-an-array"))]),
+  )
+  assert(host_runtime::encode_message_json(r_bad_list.reply).contains("profiles must be a list"), "must reject non-list")
+
+  let r_bad_id = dispatch_request_with_state(
+    w,
+    desk_a,
+    scope_state,
+    "p7",
+    "station_profiles",
+    json::JsonValue::JObj([
+      json::field("profiles", json::JsonValue::JArr([json::JsonValue::JObj([json::field("id", json::JsonValue::JStr("bad"))])])),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(r_bad_id.reply).contains("bad share id"), "must reject bad share id")
+
+  let r_no_prof = dispatch_request_with_state(
+    w,
+    desk_a,
+    scope_state,
+    "p8",
+    "station_profiles",
+    json::JsonValue::JObj([
+      json::field(
+        "profiles",
+        json::JsonValue::JArr([
+          json::JsonValue::JObj([
+            json::field("id", json::JsonValue::JStr("sh-missingprof1")),
+            json::field("version", json::JsonValue::JInt(1L)),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(r_no_prof.reply).contains("the host sent no profile"), "must reject missing profile")
+
+  let standalone_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "tok",
+    root: tmp,
+  }
+  let r_unmanaged = dispatch_request(
+    w,
+    standalone_cfg,
+    "p9",
+    "station_profiles",
+    json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([]))]),
+  )
+  assert(
+    host_runtime::encode_message_json(r_unmanaged).contains("not a managed runtime station"),
+    "standalone non-managed must fail",
+  )
+
+  let scoped_cfg = ConnectorConfig::{
+    ..desk_a,
+    station_config_path: "",
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let r_sc = dispatch_request(
+    w,
+    scoped_cfg,
+    "p10",
+    "station_profiles",
+    json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([]))]),
+  )
+  assert(
+    s11_msg_error(r_sc) == "station_profiles: method \"station_profiles\" is not permitted for a local_file_read station",
+    "scoped station_profiles refusal mismatch: " + s11_msg_error(r_sc),
+  )
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S11: station_mesh enforces seq ordering, connection generation fencing, revocation exemption, and scoped refusal" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "s11-mesh-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let stop = AtomicInt::new(0)
+  let proc_table = process_table_new(stop)
+  let cfg_mesh = make_s11_desktop_cfg(tmp, "bb", "ws-mesh", [])
+  let scope_state = init_runtime_scope_state(w, cfg_mesh)
+
+  let valid_facts = json::JsonValue::JObj([
+    json::field("workspace", json::JsonValue::JStr("ws-mesh")),
+    json::field("owner", json::JsonValue::JStr("usr_owner")),
+    json::field("grant_keys", json::JsonValue::JArr([json::JsonValue::JStr("gk-1")])),
+    json::field("revocations", json::JsonValue::JArr([])),
+    json::field("relay_urls", json::JsonValue::JArr([json::JsonValue::JStr("https://relay.example.invalid")])),
+    json::field("route_policy", json::JsonValue::JStr("direct")),
+  ])
+
+  // 1. Open gen 1 and admit facts at seq 1.
+  proc_table.mesh_turn.begin_connection(1L)
+  let out1 = dispatch_request_with_runtime_gen(
+    w,
+    cfg_mesh,
+    scope_state,
+    proc_table,
+    stop,
+    1L,
+    "sm1",
+    "station_mesh",
+    json::JsonValue::JObj([
+      json::field("seq", json::JsonValue::JInt(1L)),
+      json::field("mesh", valid_facts),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(out1.reply).contains("\"ok\":true"), "expected ok:true")
+  assert(proc_table.mesh_turn.told_generation() == Some(1L), "told_gen should be 1")
+  assert(proc_table.mesh_turn.current_seq() == 1.0, "seq should be 1")
+  match proc_table.mesh_turn.active_facts() {
+    Some(f) => assert(f.workspace == "ws-mesh" && f.owner == "usr_owner", "facts mismatch")
+    None => panic("expected active facts")
+  }
+
+  // 2. Duplicate / older seq (1 or 0) on gen 1 is ignored (does NOT revoke).
+  let _ = dispatch_request_with_runtime_gen(
+    w,
+    cfg_mesh,
+    scope_state,
+    proc_table,
+    stop,
+    1L,
+    "sm2",
+    "station_mesh",
+    json::JsonValue::JObj([
+      json::field("seq", json::JsonValue::JInt(1L)),
+      json::field("mesh", json::JsonValue::JNull),
+    ]),
+  )
+  assert(proc_table.mesh_turn.active_facts().is_some(), "stale seq=1 must not revoke")
+
+  // 3. New connection gen 2 resets seq to -1 while keeping gen 1 facts until gen 2 speaks.
+  proc_table.mesh_turn.begin_connection(2L)
+  assert(proc_table.mesh_turn.current_seq() == -1.0, "new gen must reset seq to -1")
+  assert(proc_table.mesh_turn.told_generation() == Some(1L), "gen 1 facts stand until gen 2 speaks")
+
+  // Stale gen 1 packet after gen 2 opened is ignored.
+  let _ = dispatch_request_with_runtime_gen(
+    w,
+    cfg_mesh,
+    scope_state,
+    proc_table,
+    stop,
+    1L,
+    "sm3",
+    "station_mesh",
+    json::JsonValue::JObj([
+      json::field("seq", json::JsonValue::JInt(99L)),
+      json::field("mesh", json::JsonValue::JNull),
+    ]),
+  )
+  assert(proc_table.mesh_turn.active_facts().is_some(), "stale gen 1 packet must be ignored")
+
+  // 4. Downgrade device_access to Off (`conn_scope = local_file_read`): because `device_mode && device_mesh`,
+  //    `station_mesh` MUST STILL BE PERMITTED so revocations arrive!
+  let _ = scope_state.apply_access_level(AccessLevel::Off)
+  let out_rev = dispatch_request_with_runtime_gen(
+    w,
+    cfg_mesh,
+    scope_state,
+    proc_table,
+    stop,
+    2L,
+    "sm4",
+    "station_mesh",
+    json::JsonValue::JObj([
+      json::field("seq", json::JsonValue::JInt(0L)),
+      json::field("mesh", json::JsonValue::JNull),
+    ]),
+  )
+  assert(
+    host_runtime::encode_message_json(out_rev.reply).contains("\"type\":\"response\"") &&
+    host_runtime::encode_message_json(out_rev.reply).contains("\"ok\":true"),
+    "meshAsked device with access=off must still accept station_mesh revocation",
+  )
+  assert(proc_table.mesh_turn.active_facts().is_none(), "gen 2 null must revoke gen 1 facts")
+  assert(proc_table.mesh_turn.told_generation().is_none(), "told_gen must be cleared")
+
+  // 5. Re-admit on gen 2, then shutdown clears admission.
+  let _ = dispatch_request_with_runtime_gen(
+    w,
+    cfg_mesh,
+    scope_state,
+    proc_table,
+    stop,
+    2L,
+    "sm5",
+    "station_mesh",
+    json::JsonValue::JObj([
+      json::field("seq", json::JsonValue::JInt(1L)),
+      json::field("mesh", valid_facts),
+    ]),
+  )
+  assert(proc_table.mesh_turn.active_facts().is_some(), "expected re-admitted facts")
+  proc_table.shutdown(w)
+  assert(proc_table.mesh_turn.active_facts().is_none(), "shutdown must revoke mesh admissions")
+
+  // 6. Scoped non-mesh station MUST return exact `isExactScopedReadOnlyRefusalError("station_mesh", ...)`.
+  let cfg_scoped = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "tok",
+    root: tmp,
+    device_mode: false,
+    device_mesh: false,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let r_scoped = dispatch_request(
+    w,
+    cfg_scoped,
+    "sm6",
+    "station_mesh",
+    json::JsonValue::JObj([
+      json::field("seq", json::JsonValue::JInt(1L)),
+      json::field("mesh", json::JsonValue::JNull),
+    ]),
+  )
+  let j_scoped = host_runtime::encode_message_json(r_scoped)
+  assert(
+    j_scoped.contains("\"error\":\"station_mesh: method \\\"station_mesh\\\" is not permitted for a local_file_read station\""),
+    "exact scoped refusal mismatch: " + j_scoped,
+  )
+
+  // 7. Device with `device_mesh=false` and `access=read` MUST ALSO refuse `station_mesh`.
+  let cfg_dev_no_mesh = ConnectorConfig::{
+    ..cfg_mesh,
+    station_config_path: "",
+    device_mesh: false,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let r_dev_no_mesh = dispatch_request(
+    w,
+    cfg_dev_no_mesh,
+    "sm7",
+    "station_mesh",
+    json::JsonValue::JObj([
+      json::field("seq", json::JsonValue::JInt(1L)),
+      json::field("mesh", json::JsonValue::JNull),
+    ]),
+  )
+  assert(
+    s11_msg_error(r_dev_no_mesh) == "station_mesh: method \"station_mesh\" is not permitted for a local_file_read station",
+    "device with mesh=false in read mode must refuse station_mesh: " + s11_msg_error(r_dev_no_mesh),
+  )
+
+  // 8. Unimplemented method probe uses `archive_export` (workload_only) per Wave S11 rules.
+  let r_unimpl = dispatch_request(w, cfg_mesh, "sm8", "archive_export", json::JsonValue::JObj([]))
+  assert(
+    host_runtime::encode_message_json(r_unimpl).contains("method not implemented in Pion station"),
+    "archive_export probe should report unimplemented",
+  )
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S11 R1 P0-01 & P1-02 & P1-03: preserve share index, config-before-state retry, and full checkConfig validation" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "s11-r1a-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let cfg_path = fs::join(tmp, "config.json")
+  let share_dir = fs::join(tmp, "share")
+  let state_path = fs::join(share_dir, "state.json")
+  let _ = fs::create_dir_all(w, share_dir)
+  let _ = fs::write_atomic(w, cfg_path, "{\"language\":\"en\",\"retained\":{\"set\":[\"alpha\",true]},\"profiles\":[]}\n".to_bytes())
+  let seeded_state = "{\"hosted\":{\"sh-aaaaaaaaaa\":{\"version\":2,\"hash\":\"stored\",\"kind\":\"skill\",\"name\":\"writer\",\"allow\":null,\"told\":{\"station-x\":2}}},\"borrowed\":{\"sh-cccccccccc\":{\"version\":6,\"hash\":\"stored\",\"kind\":\"skill\",\"name\":\"borrowed\",\"host\":\"station-z\",\"allow\":null}},\"moved\":{\"sh-bbbbbbbbbb\":{\"to\":\"station-y\",\"tell\":[\"station-x\"]}}}\n"
+  let _ = fs::write_atomic(w, state_path, seeded_state.to_bytes())
+
+  let desk_a = make_s11_desktop_cfg(tmp, "a", "ws-a", [])
+  let scope_state = init_runtime_scope_state(w, desk_a)
+
+  // P0-01: Empty profiles sync must preserve hosted, unrelated borrowed, and moved records.
+  let r_empty = dispatch_request_with_state(
+    w,
+    desk_a,
+    scope_state,
+    "p0-1",
+    "station_profiles",
+    json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([]))]),
+  )
+  assert(host_runtime::encode_message_json(r_empty.reply).contains("\"received\":true"), "empty sync must succeed")
+  let st_after_empty = match fs::read_to_string(w, state_path) {
+    Ok(s) => s
+    Err(e) => panic("read state.json: " + e.to_string())
+  }
+  assert(st_after_empty.contains("\"hosted\":{\"sh-aaaaaaaaaa\""), "hosted record must be preserved: " + st_after_empty)
+  assert(st_after_empty.contains("\"borrowed\":{\"sh-cccccccccc\""), "other host borrowed must be preserved: " + st_after_empty)
+  assert(st_after_empty.contains("\"moved\":{\"sh-bbbbbbbbbb\""), "moved record must be preserved: " + st_after_empty)
+  assert(!st_after_empty.contains("\"shared\":"), "must not emit legacy shared key: " + st_after_empty)
+
+  // P1-03: Reject all 5 invalid profile shapes before touching config.json or state.json.
+  let invalid_cases : Array[(String, Array[json::JsonField], String)] = [
+    ("bad-rt", [json::field("runtime", json::JsonValue::JStr("wrong-runtime"))], "unknown variant `wrong-runtime`"),
+    ("bad-models", [json::field("runtime", json::JsonValue::JStr("codex")), json::field("models", json::JsonValue::JArr([json::JsonValue::JInt(1L)]))], "expected a sequence of strings"),
+    ("bad-env", [json::field("runtime", json::JsonValue::JStr("codex")), json::field("env", json::JsonValue::JObj([json::field("x", json::JsonValue::JInt(42L))]))], "expected a map of strings"),
+    ("bad-cred", [json::field("runtime", json::JsonValue::JStr("codex")), json::field("credential", json::JsonValue::JStr("bad-credential"))], "unknown variant `bad-credential`"),
+    ("bad-fast", [json::field("runtime", json::JsonValue::JStr("codex")), json::field("fast", json::JsonValue::JStr("yes"))], "expected a boolean"),
+  ]
+  let mut idx = 1L
+  for tc in invalid_cases {
+    let item = json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr("sh-guide000001")),
+      json::field("version", json::JsonValue::JInt(idx)),
+      json::field("name", json::JsonValue::JStr("loan")),
+      json::field("profile", json::JsonValue::JObj(tc.1)),
+    ])
+    let r = dispatch_request_with_state(
+      w,
+      desk_a,
+      scope_state,
+      "inv-" + tc.0,
+      "station_profiles",
+      json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([item]))]),
+    )
+    let err = s11_msg_error(r.reply)
+    assert(err.contains(tc.2), "case " + tc.0 + " expected '" + tc.2 + "', got: " + err)
+    let cfg_now = match fs::read_to_string(w, cfg_path) { Ok(s) => s Err(e) => panic(e.to_string()) }
+    assert(!cfg_now.contains("sh-guide000001"), "invalid case " + tc.0 + " must not persist to config.json")
+    let st_now = match fs::read_to_string(w, state_path) { Ok(s) => s Err(e) => panic(e.to_string()) }
+    assert(!st_now.contains("sh-guide000001"), "invalid case " + tc.0 + " must not advance state.json")
+    idx = idx + 1L
+  }
+
+  // P1-02: Read-only data parent fails config write without advancing state.json (add + drop retry).
+  if !fs::is_windows() {
+    let tmp_ro = match fs::create_temp_dir(w, fs::temp_dir(w), "s11-r1ro-") {
+      Ok(p) => p
+      Err(e) => panic("temp dir failed: " + e.to_string())
+    }
+    let _ = fs::create_dir_all(w, fs::join(tmp_ro, "share"))
+    let _ = fs::create_dir_all(w, fs::join(tmp_ro, "homes"))
+    let cfg_ro = fs::join(tmp_ro, "config.json")
+    let _ = fs::write_atomic(w, cfg_ro, "{\"profiles\":[]}\n".to_bytes())
+    let desk_ro = make_s11_desktop_cfg(tmp_ro, "a", "ws-a", [])
+    let st_ro = init_runtime_scope_state(w, desk_ro)
+    let valid_item = json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr("sh-retry000001")),
+      json::field("version", json::JsonValue::JInt(1L)),
+      json::field("name", json::JsonValue::JStr("loan")),
+      json::field(
+        "profile",
+        json::JsonValue::JObj([
+          json::field("runtime", json::JsonValue::JStr("codex")),
+          json::field("credential", json::JsonValue::JStr("subscription")),
+          json::field("models", json::JsonValue::JArr([json::JsonValue::JStr("model-A")])),
+        ]),
+      ),
+    ])
+    // 1. Add fails while data dir is 0555; retry with same version after 0700 succeeds & persists!
+    let _ = fs::set_permissions(w, tmp_ro, 365) // 0555
+    let r_fail_add = dispatch_request_with_state(
+      w,
+      desk_ro,
+      st_ro,
+      "ro-1",
+      "station_profiles",
+      json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([valid_item]))]),
+    )
+    let _ = fs::set_permissions(w, tmp_ro, 448) // 0700
+    assert(s11_msg_error(r_fail_add.reply) != "", "read-only parent must fail add")
+    let r_ok_add = dispatch_request_with_state(
+      w,
+      desk_ro,
+      st_ro,
+      "ro-2",
+      "station_profiles",
+      json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([valid_item]))]),
+    )
+    assert(host_runtime::encode_message_json(r_ok_add.reply).contains("\"received\":true"), "retry add must succeed")
+    assert(r_ok_add.metadata_update.is_some(), "adding model-A must trigger metadata_update")
+    let cfg_added = match fs::read_to_string(w, cfg_ro) { Ok(s) => s Err(e) => panic(e.to_string()) }
+    assert(cfg_added.contains("sh-retry000001"), "retry add must persist profile: " + cfg_added)
+
+    // 2. Drop fails while data dir is 0555; retry drop after 0700 removes profile!
+    let _ = fs::set_permissions(w, tmp_ro, 365) // 0555
+    let r_fail_drop = dispatch_request_with_state(
+      w,
+      desk_ro,
+      st_ro,
+      "ro-3",
+      "station_profiles",
+      json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([]))]),
+    )
+    let _ = fs::set_permissions(w, tmp_ro, 448) // 0700
+    assert(s11_msg_error(r_fail_drop.reply) != "", "read-only parent must fail drop")
+    let r_ok_drop = dispatch_request_with_state(
+      w,
+      desk_ro,
+      st_ro,
+      "ro-4",
+      "station_profiles",
+      json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([]))]),
+    )
+    assert(host_runtime::encode_message_json(r_ok_drop.reply).contains("\"received\":true"), "retry drop must succeed")
+    let cfg_dropped = match fs::read_to_string(w, cfg_ro) { Ok(s) => s Err(e) => panic(e.to_string()) }
+    assert(!cfg_dropped.contains("sh-retry000001"), "retry drop must remove profile: " + cfg_dropped)
+    let _ = fs::remove_all(w, tmp_ro)
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S11 R1 P1-04 & P1-05 & P1-06 & P1-07 & P1-08 & P1-09: identity, workspace priority, CLI login, mesh isolation, relay_register & admissions" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "s11-r1b-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir failed: " + e.to_string())
+  }
+  let inst_dir = fs::join(fs::join(tmp, "connector"), "instances")
+  let _ = fs::create_dir_all(w, inst_dir)
+  let cfg_path = fs::join(tmp, "config.json")
+  let _ = fs::write_atomic(w, cfg_path, "{\"tools\":{\"access\":\"full\",\"computer\":true},\"profiles\":[]}\n".to_bytes())
+
+  // P1-05: own-file (`device_mode=true, config_path=own.json, is_desktop_instance=false`) vs nondevice (`is_desktop_instance=true, device_mode=false`).
+  let own_file_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    config_path: fs::join(tmp, "own.json"),
+    device_mode: true,
+    is_desktop_instance: false,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    station_config_path: cfg_path,
+    device_state_root: tmp,
+    device_workspace_id: "ws-own",
+  }
+  let raw_own = host_runtime::encode_message_json(build_metadata_message(own_file_cfg))
+  assert(raw_own.contains("\"client_mcp\":[\"mac-apps\",\"blender\"]"), "own-file keeps client_mcp list: " + raw_own)
+  assert(!raw_own.contains("\"account_source\":1"), "own-file must not advertise account_source=1: " + raw_own)
+  assert(raw_own.contains("\"task_models\":{}"), "unscoped own-file must emit task_models: " + raw_own)
+  assert(
+    s11_msg_error(dispatch_request(w, own_file_cfg, "of1", "account_source", json::JsonValue::JObj([json::field("source", json::JsonValue::JStr("local")), json::field("runtime", json::JsonValue::JStr("codex"))]))).contains("has no Workspace"),
+    "own-file must reject account_source",
+  )
+  assert(
+    s11_msg_error(dispatch_request(w, own_file_cfg, "of2", "station_profiles", json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([]))]))).contains("not a managed runtime station"),
+    "own-file must reject station_profiles",
+  )
+
+  let nondev_cfg = ConnectorConfig::{
+    ..make_s11_desktop_cfg(tmp, "a", "ws-a", []),
+    device_mode: false,
+    device_mesh: false,
+  }
+  assert(!has_account_source_for_config(nondev_cfg), "nondevice desktop has no account_source")
+  assert(takes_profiles_for_config(nondev_cfg), "nondevice desktop must accept station_profiles")
+  assert(resolve_profile_host_id(nondev_cfg) == "salix:a", "nondevice desktop host must be salix:a")
+  let r_nd_prof = dispatch_request(w, nondev_cfg, "nd1", "station_profiles", json::JsonValue::JObj([json::field("profiles", json::JsonValue::JArr([]))]))
+  assert(host_runtime::encode_message_json(r_nd_prof).contains("\"received\":true"), "nondevice desktop must accept station_profiles")
+
+  // P1-06: `comma.workspace_id` takes priority over `connector.workspace_id`.
+  let inst_a_path = fs::join(inst_dir, "a.json")
+  let inst_a_json = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-old\"},\"comma\":{\"workspace_id\":\" ws-current \"}}"
+  let _ = fs::write_atomic(w, inst_a_path, inst_a_json.to_bytes())
+  let parsed_a = match parse_instance_config_json(inst_a_json, inst_a_path, default_instance_tuning("host")) {
+    Ok(p) => p
+    Err(e) => panic("parse_instance_config_json failed: " + e)
+  }
+  assert(parsed_a.config.is_desktop_instance, "parsed instance must set is_desktop_instance=true")
+  assert(parsed_a.config.device_workspace_id == "ws-current", "comma.workspace_id must win: " + parsed_a.config.device_workspace_id)
+  let cfg_ws = make_s11_desktop_cfg(tmp, "a", "ws-old", [])
+  assert(resolve_workspace_for_account_source(w, cfg_ws) == "ws-current", "fresh file read must prefer comma.workspace_id")
+
+  // P1-04: Process-wide StationDataHub shares one config_lock across workload + desktop instances.
+  let wl_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    workload_credential: "wl-1",
+    station_config_path: cfg_path,
+    device_state_root: tmp,
+  }
+  let st_wl = init_runtime_scope_state(w, wl_cfg)
+  let st_desk = init_runtime_scope_state(w, cfg_ws)
+  let hub_check = acquire_station_data_hub(tmp)
+  let _ = st_wl.config_lock.with_lock(fn(_) { () })
+  let _ = st_desk.config_lock.with_lock(fn(_) { () })
+  assert(hub_check.data_dir != "", "hub data_dir must be populated")
+
+  // P1-07: Real CLI login probe creates `machine-codex` + `homes/machine-codex` + updates task_models for self & sibling.
+  if !fs::is_windows() {
+    let home_dir = fs::join(tmp, "home")
+    let bin_dir = fs::join(home_dir, "bin")
+    let codex_dir = fs::join(home_dir, ".codex")
+    let _ = fs::create_dir_all(w, bin_dir)
+    let _ = fs::create_dir_all(w, codex_dir)
+    let _ = fs::write_atomic(w, fs::join(codex_dir, "auth.json"), "{\"OPENAI_API_KEY\":\"local-placeholder\"}".to_bytes())
+    let codex_bin = fs::join(bin_dir, "codex")
+    let _ = fs::write_atomic(
+      w,
+      codex_bin,
+      "#!/bin/sh\nif [ \"$1 $2\" = \"login status\" ]; then echo \"Logged in using a local fixture\"; exit 0; fi\nexit 1\n".to_bytes(),
+    )
+    let _ = fs::set_permissions(w, codex_bin, 448)
+    let cfg_cli = make_s11_desktop_cfg(
+      tmp,
+      "a",
+      "ws-current",
+      [("HOME", home_dir), ("CODEX_HOME", codex_dir), ("PATH", bin_dir + ":/usr/bin:/bin")],
+    )
+    let epoch_before = hub_check.config_epoch.load()
+    let out_cli = dispatch_request_with_state(
+      w,
+      cfg_cli,
+      st_desk,
+      "cli1",
+      "account_source",
+      json::JsonValue::JObj([
+        json::field("runtime", json::JsonValue::JStr("codex")),
+        json::field("source", json::JsonValue::JStr("local")),
+        json::field("by", json::JsonValue::JStr("test")),
+      ]),
+    )
+    let j_cli = host_runtime::encode_message_json(out_cli.reply)
+    assert(j_cli.contains("\"signed_in\":true"), "fake codex CLI must yield signed_in=true: " + j_cli)
+    assert(hub_check.config_epoch.load() > epoch_before, "account_source must bump data_hub.config_epoch")
+    let mhome = fs::join(fs::join(tmp, "homes"), "machine-codex")
+    assert(match fs::try_exists(w, mhome) { Ok(true) => true _ => false }, "homes/machine-codex must exist")
+    assert(match fs::try_exists(w, fs::join(mhome, "auth.json")) { Ok(true) => true _ => false }, "auth.json link must exist")
+    let tm_a = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_cli, st_desk.config_lock))
+    let cfg_sib = make_s11_desktop_cfg(tmp, "b", "ws-b", [])
+    let tm_b = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_sib, st_desk.config_lock))
+    assert(tm_a == "{\"codex\":[]}", "self task_models must include codex key: " + tm_a)
+    assert(tm_b == "{\"codex\":[]}", "sibling task_models must include codex key: " + tm_b)
+  }
+
+  // P1-08: Per-instance `device_mesh` isolation when sharing ONE `RuntimeScopeState`.
+  let shared_scope = init_runtime_scope_state(w, make_s11_desktop_cfg(tmp, "m1", "ws-m1", []))
+  let _ = shared_scope.apply_access_level(AccessLevel::Read)
+  let inst_mesh_on = ConnectorConfig::{ ..make_s11_desktop_cfg(tmp, "m1", "ws-m1", []), device_mesh: true }
+  let inst_mesh_off = ConnectorConfig::{ ..make_s11_desktop_cfg(tmp, "m2", "ws-m2", []), device_mesh: false }
+  let r_on = dispatch_request_with_state(
+    w,
+    inst_mesh_on,
+    shared_scope,
+    "m-on",
+    "station_mesh",
+    json::JsonValue::JObj([json::field("seq", json::JsonValue::JInt(1L)), json::field("mesh", json::JsonValue::JNull)]),
+  )
+  assert(host_runtime::encode_message_json(r_on.reply).contains("\"ok\":true"), "mesh=true instance must pass in read mode")
+  let r_off = dispatch_request_with_state(
+    w,
+    inst_mesh_off,
+    shared_scope,
+    "m-off",
+    "station_mesh",
+    json::JsonValue::JObj([json::field("seq", json::JsonValue::JInt(1L)), json::field("mesh", json::JsonValue::JNull)]),
+  )
+  assert(
+    s11_msg_error(r_off.reply) == "station_mesh: method \"station_mesh\" is not permitted for a local_file_read station",
+    "mesh=false instance must be refused even when sibling has mesh=true: " + s11_msg_error(r_off.reply),
+  )
+
+  // P1-09: StationKey + relay_register + full DeviceMeshFacts + DeviceMeshAdmissions consumer.
+  let skey1 = match hub_check.acquire_station_key(w) {
+    Ok(k) => k
+    Err(e) => panic("acquire_station_key failed: " + e)
+  }
+  assert(skey1.endpoint_id.length() == 64, "ed25519 endpoint_id must be 64 hex chars")
+  let key_file = fs::join(fs::join(tmp, "mesh"), "secret.key")
+  assert(match fs::try_exists(w, key_file) { Ok(true) => true _ => false }, "mesh/secret.key must be persisted")
+  let sig = match skey1.sign_base64(relay_challenge_message("run_a", "demo-challenge")) {
+    Ok(s) => s
+    Err(e) => panic("sign_base64 failed: " + e)
+  }
+  let reg_on = host_runtime::encode_message_json(build_relay_register_message("relay_1", skey1.endpoint_id, sig, true))
+  assert(reg_on.contains("\"method\":\"relay_register\"") && reg_on.contains("\"mesh\":true"), "relay_register mesh=true mismatch: " + reg_on)
+  let reg_off = host_runtime::encode_message_json(build_relay_register_message("relay_2", skey1.endpoint_id, sig, false))
+  assert(reg_off.contains("\"method\":\"relay_register\"") && !reg_off.contains("\"mesh\":true"), "relay_register mesh=false must omit mesh: " + reg_off)
+
+  let real_facts_json = "{\"workspace\":\"ws-a\",\"owner\":\"owner-demo\",\"workspace_was\":[\"ws-old\"],\"grant_keys\":{\"keys\":[{\"kid\":\"demo\"}]},\"revocations\":[{\"kind\":\"sid\",\"id\":\"retired\",\"at\":12}],\"relay_urls\":[\"https://relay.invalid/first\"]}"
+  let real_facts_val = match json::parse(real_facts_json) { Ok(v) => v Err(e) => panic(e) }
+  let admissions = device_mesh_admissions_new()
+  let turn = mesh_turn_state_with_admissions(admissions, "salix:a")
+  turn.begin_connection(1L)
+  turn.heard(1L, 7.0, real_facts_val, true)
+  match turn.active_facts() {
+    Some(f) => {
+      assert(f.workspace_was.is_some(), "workspace_was must be Some")
+      assert(f.grant_keys.length() == 1, "grant_keys must contain 1 JWK entry")
+      assert(f.revocations.length() == 1 && f.revocations[0].kind == "sid" && f.revocations[0].id == "retired" && f.revocations[0].at == 12L, "revocations must parse objects")
+      assert(f.relay_urls.length() == 1 && f.relay_urls[0] == "https://relay.invalid/first", "relay_urls mismatch")
+    }
+    None => panic("expected active facts")
+  }
+  assert(admissions.active(), "admissions must be active")
+  assert(admissions.host_of("ws-a") == Some("salix:a"), "host_of current ws mismatch")
+  assert(admissions.host_of("ws-old") == Some("salix:a"), "host_of prior ws mismatch")
+  assert(admissions.relays().length() == 1 && admissions.relays()[0] == "https://relay.invalid/first", "relays mismatch")
+  turn.heard(1L, 9.0, json::JsonValue::JNull, true)
+  assert(!admissions.active() && admissions.host_of("ws-old").is_none() && admissions.relays().length() == 0, "null must drop admissions")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S11 R2 P1-03 & P1-06 & P1-07 & P1-09: credential presence, workspace nullish fallback, CLI model discovery, and ordered concurrent mesh admissions" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "s11r2-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let inst_dir = fs::join(fs::join(tmp, "connector"), "instances")
+  let _ = fs::create_dir_all(w, inst_dir)
+  let cfg_path = fs::join(tmp, "config.json")
+  let _ = fs::write_atomic(w, cfg_path, "{\"profiles\":[]}\n".to_bytes())
+
+  // P1-03: Omitted or `null` credential on local-only runtimes (`grok`, `hermes`) must be rejected
+  // with zero home dir/config/state mutation, while explicit `credential: "env"` is accepted.
+  let cfg_typed = make_s11_desktop_cfg(tmp, "a", "ws-a", [])
+  let st_typed = init_runtime_scope_state(w, cfg_typed)
+  let bad_omitted = match json::parse("{\"profiles\":[{\"id\":\"sh-0000000005\",\"version\":6,\"profile\":{\"runtime\":\"grok\"}}]}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let r_omit = dispatch_request_with_state(w, cfg_typed, st_typed, "t5", "station_profiles", bad_omitted)
+  assert(
+    s11_msg_error(r_omit.reply) == "station_profiles: profile sh-0000000005: env needs a runtime (claude or codex)",
+    "omitted credential on grok must fail: " + s11_msg_error(r_omit.reply),
+  )
+  assert(
+    match fs::try_exists(w, fs::join(fs::join(tmp, "homes"), "sh-0000000005")) { Ok(false) => true _ => false },
+    "omitted credential must not create home dir",
+  )
+
+  let bad_null = match json::parse("{\"profiles\":[{\"id\":\"sh-0000000006\",\"version\":7,\"profile\":{\"runtime\":\"hermes\",\"credential\":null}}]}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let r_null = dispatch_request_with_state(w, cfg_typed, st_typed, "t6", "station_profiles", bad_null)
+  assert(
+    s11_msg_error(r_null.reply) == "station_profiles: profile sh-0000000006: env needs a runtime (claude or codex)",
+    "null credential on hermes must fail: " + s11_msg_error(r_null.reply),
+  )
+  assert(
+    match fs::try_exists(w, fs::join(fs::join(tmp, "homes"), "sh-0000000006")) { Ok(false) => true _ => false },
+    "null credential must not create home dir",
+  )
+
+  let ok_env = match json::parse("{\"profiles\":[{\"id\":\"sh-0000000007\",\"version\":8,\"profile\":{\"runtime\":\"grok\",\"credential\":\"env\"}}]}") {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let r_env = dispatch_request_with_state(w, cfg_typed, st_typed, "t7", "station_profiles", ok_env)
+  assert(host_runtime::encode_message_json(r_env.reply).contains("\"received\":true"), "explicit env on grok must pass: " + host_runtime::encode_message_json(r_env.reply))
+
+  // P1-06: `comma.workspace_id` falls back to `connector.workspace_id` ONLY when absent or `null`;
+  // explicit empty string or whitespace must refuse with no disk write.
+  let inst_ws_path = fs::join(inst_dir, "ws.json")
+  let cfg_ws = make_s11_desktop_cfg(tmp, "ws", "ws-retired", [])
+  let st_ws = init_runtime_scope_state(w, cfg_ws)
+  let as_req = json::JsonValue::JObj([
+    json::field("runtime", json::JsonValue::JStr("codex")),
+    json::field("source", json::JsonValue::JStr("local")),
+    json::field("by", json::JsonValue::JStr("test")),
+  ])
+
+  let ws_space_json = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-retired\"},\"comma\":{\"workspace_id\":\"   \"}}"
+  let _ = fs::write_atomic(w, inst_ws_path, ws_space_json.to_bytes())
+  let parsed_space = match parse_instance_config_json(ws_space_json, inst_ws_path, default_instance_tuning("host")) {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  assert(parsed_space.config.device_workspace_id == "", "whitespace comma.workspace_id must not fall back")
+  let r_ws_space = dispatch_request_with_state(w, cfg_ws, st_ws, "w1", "account_source", as_req)
+  assert(
+    s11_msg_error(r_ws_space.reply) == "account_source: This computer is in no workspace, so its local sign-in cannot be used",
+    "ws-space refusal mismatch: " + s11_msg_error(r_ws_space.reply),
+  )
+
+  let ws_empty_json = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-retired\"},\"comma\":{\"workspace_id\":\"\"}}"
+  let _ = fs::write_atomic(w, inst_ws_path, ws_empty_json.to_bytes())
+  let r_ws_empty = dispatch_request_with_state(w, cfg_ws, st_ws, "w2", "account_source", as_req)
+  assert(
+    s11_msg_error(r_ws_empty.reply) == "account_source: This computer is in no workspace, so its local sign-in cannot be used",
+    "ws-empty refusal mismatch: " + s11_msg_error(r_ws_empty.reply),
+  )
+  let cfg_after_empty = match fs::read_to_string(w, cfg_path) { Ok(s) => s Err(e) => panic(e.to_string()) }
+  assert(!cfg_after_empty.contains("ws-retired"), "ws-space/ws-empty must not write ws-retired")
+
+  let ws_null_json = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-retired\"},\"comma\":{\"workspace_id\":null}}"
+  let _ = fs::write_atomic(w, inst_ws_path, ws_null_json.to_bytes())
+  let r_ws_null = dispatch_request_with_state(w, cfg_ws, st_ws, "w3", "account_source", as_req)
+  assert(host_runtime::encode_message_json(r_ws_null.reply).contains("\"workspace\":\"ws-retired\""), "null comma.workspace_id must fall back to ws-retired")
+
+  // P1-07: Real CLI model discovery (`grok models`, `devin`, `kiro`) persists `models` and serves
+  // same-workspace siblings without leaking to other workspaces.
+  let gm = parse_grok_models("* model-one (default)\n- model-two\nignored line\n")
+  assert(gm.length() == 2 && gm[0] == "model-one" && gm[1] == "model-two", "parse_grok_models mismatch")
+  let dm = parse_devin_models("{\"families\":[{\"variants\":[{\"model_uid\":\"devin-2-high\"},{\"model_uid\":\"devin-2-low\"},{\"model_uid\":\"devin-2-fast\"}]}]}")
+  assert(dm.length() == 1 && dm[0] == "devin-2", "parse_devin_models mismatch")
+  let km = parse_kiro_listed_models("{\"models\":[{\"model_id\":\"kiro-a\"}],\"default_model\":\"kiro-def\"}")
+  assert(km.length() == 2 && km[0] == "kiro-a" && km[1] == "kiro-def", "parse_kiro_listed_models mismatch")
+
+  if !fs::is_windows() {
+    let g_data = fs::join(tmp, "gdata")
+    let g_inst = fs::join(fs::join(g_data, "connector"), "instances")
+    let g_bin = fs::join(tmp, "gbin")
+    let _ = fs::create_dir_all(w, g_inst)
+    let _ = fs::create_dir_all(w, g_bin)
+    let _ = fs::write_atomic(w, fs::join(g_data, "config.json"), "{\"profiles\":[]}\n".to_bytes())
+    let grok_cli = fs::join(g_bin, "grok")
+    let _ = fs::write_atomic(
+      w,
+      grok_cli,
+      "#!/bin/sh\n[ \"$1\" = models ] || exit 1\nprintf \"%s\\n\" \"* model-one (default)\" \"- model-two\"\n".to_bytes(),
+    )
+    let _ = fs::set_permissions(w, grok_cli, 448)
+    let cfg_ga = make_s11_desktop_cfg(g_data, "a", "ws-a", [("PATH", g_bin + ":/usr/bin:/bin")])
+    let cfg_gb_same = make_s11_desktop_cfg(g_data, "b", "ws-a", [])
+    let cfg_gc_other = make_s11_desktop_cfg(g_data, "c", "ws-c", [])
+    let st_ga = init_runtime_scope_state(w, cfg_ga)
+    let out_ga = dispatch_request_with_state(
+      w,
+      cfg_ga,
+      st_ga,
+      "gm1",
+      "account_source",
+      json::JsonValue::JObj([
+        json::field("runtime", json::JsonValue::JStr("grok")),
+        json::field("source", json::JsonValue::JStr("local")),
+        json::field("by", json::JsonValue::JStr("local-fixture")),
+      ]),
+    )
+    let j_ga = host_runtime::encode_message_json(out_ga.reply)
+    assert(j_ga.contains("\"signed_in\":true"), "grok account_source must report signed_in=true: " + j_ga)
+    let tm_ga = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_ga, st_ga.config_lock))
+    let tm_gb = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_gb_same, st_ga.config_lock))
+    let tm_gc = host_runtime::stringify_ecma_json(compute_task_models_for_config(w, cfg_gc_other, st_ga.config_lock))
+    assert(tm_ga == "{\"grok\":[\"model-one\",\"model-two\"]}", "caller task_models mismatch: " + tm_ga)
+    assert(tm_gb == "{\"grok\":[\"model-one\",\"model-two\"]}", "same-workspace sibling task_models mismatch: " + tm_gb)
+    assert(tm_gc == "{\"grok\":[]}", "other-workspace sibling must not get ws-a local models: " + tm_gc)
+  }
+
+  // P1-09: Concurrent `execute_station_mesh_for_flag` updates must never publish a stale `seq`
+  // into `admissions` after a higher `seq` won `active_facts`.
+  let turn = mesh_turn_state_new()
+  turn.begin_connection(1L)
+  let ch_a : Channel[Int] = Channel::new(1)
+  let ch_b : Channel[Int] = Channel::new(1)
+  let ch_done : Channel[Int] = Channel::new(2)
+  let job1 = fn() {
+    let f1 = match json::parse("{\"workspace\":\"W1\",\"owner\":\"owner-A\",\"relay_urls\":[\"route-1\"]}") {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    while true {
+      match ch_a.recv() {
+        None => break
+        Some(r) => {
+          if r < 0 { break }
+          let params = json::JsonValue::JObj([
+            json::field("seq", json::JsonValue::JInt((r * 2 + 1).to_int64())),
+            json::field("mesh", f1),
+          ])
+          let _ = execute_station_mesh_for_flag(turn, true, 1L, params)
+          let _ = ch_done.send(1)
+        }
+      }
+    }
+  }
+  let job2 = fn() {
+    let f2 = match json::parse("{\"workspace\":\"W2\",\"owner\":\"owner-A\",\"relay_urls\":[\"route-2\"]}") {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    while true {
+      match ch_b.recv() {
+        None => break
+        Some(r) => {
+          if r < 0 { break }
+          let params = json::JsonValue::JObj([
+            json::field("seq", json::JsonValue::JInt((r * 2 + 2).to_int64())),
+            json::field("mesh", f2),
+          ])
+          let _ = execute_station_mesh_for_flag(turn, true, 1L, params)
+          let _ = ch_done.send(2)
+        }
+      }
+    }
+  }
+  let t1 = match thread::start(move job1) { Ok(t) => t Err(e) => panic(e.to_string()) }
+  let t2 = match thread::start(move job2) { Ok(t) => t Err(e) => panic(e.to_string()) }
+  let mut round = 0
+  while round < 4000 {
+    let _ = ch_a.send(round)
+    let _ = ch_b.send(round)
+    let _ = ch_done.recv()
+    let _ = ch_done.recv()
+    let inner_ws = match turn.active_facts() { Some(f) => f.workspace None => "none" }
+    let pub_ws = match turn.admissions().facts_for_host("salix") { Some(f) => f.workspace None => "none" }
+    assert(inner_ws == "W2" && pub_ws == "W2", "concurrent mesh publish mismatch at round " + round.to_string() + ": inner=" + inner_ws + " pub=" + pub_ws)
+    round = round + 1
+  }
+  let _ = ch_a.send(-1)
+  let _ = ch_b.send(-1)
+  t1.join()
+  t2.join()
+  turn.ended()
+  assert(turn.active_facts().is_none() && turn.admissions().facts_for_host("salix").is_none(), "ended must atomically clear both")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S11 R3 P1-06: ecma_trim_ws strips all 25 ECMAScript whitespace code points without falling back" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "s11r3ws-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let inst_dir = fs::join(fs::join(tmp, "connector"), "instances")
+  let _ = fs::create_dir_all(w, inst_dir)
+  let cfg_path = fs::join(tmp, "config.json")
+  let _ = fs::write_atomic(w, cfg_path, "{\"profiles\":[]}\n".to_bytes())
+
+  let inst_ws_path = fs::join(inst_dir, "ws.json")
+  let cfg_ws = make_s11_desktop_cfg(tmp, "ws", "ws-retired", [])
+  let st_ws = init_runtime_scope_state(w, cfg_ws)
+  let cfg_before_ws = match fs::read_to_string(w, cfg_path) { Ok(s) => s Err(e) => panic(e.to_string()) }
+  let as_req = json::JsonValue::JObj([
+    json::field("runtime", json::JsonValue::JStr("codex")),
+    json::field("source", json::JsonValue::JStr("local")),
+    json::field("by", json::JsonValue::JStr("test")),
+  ])
+
+  let ecma_ws_escapes : Array[String] = [
+    "\\u0009", "\\u000a", "\\u000b", "\\u000c", "\\u000d", "\\u0020",
+    "\\u00a0", "\\u1680",
+    "\\u2000", "\\u2001", "\\u2002", "\\u2003", "\\u2004", "\\u2005",
+    "\\u2006", "\\u2007", "\\u2008", "\\u2009", "\\u200a",
+    "\\u2028", "\\u2029", "\\u202f", "\\u205f", "\\u3000", "\\ufeff",
+  ]
+  assert(ecma_ws_escapes.length() == 25, "expected all 25 ECMAScript trim code points")
+
+  let mut combined = ""
+  let mut idx = 0
+  while idx < ecma_ws_escapes.length() {
+    let esc = ecma_ws_escapes[idx]
+    combined = combined + esc
+    let raw = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-retired\"},\"comma\":{\"workspace_id\":\"" + esc + "\"}}"
+    let _ = fs::write_atomic(w, inst_ws_path, raw.to_bytes())
+    let parsed = match parse_instance_config_json(raw, inst_ws_path, default_instance_tuning("host")) {
+      Ok(p) => p
+      Err(e) => panic(e)
+    }
+    assert(parsed.config.device_workspace_id == "", "ECMAScript whitespace " + esc + " must trim to empty without falling back")
+    let res = dispatch_request_with_state(w, cfg_ws, st_ws, "w-" + idx.to_string(), "account_source", as_req)
+    assert(
+      s11_msg_error(res.reply) == "account_source: This computer is in no workspace, so its local sign-in cannot be used",
+      "ECMAScript whitespace " + esc + " must refuse account_source: " + s11_msg_error(res.reply),
+    )
+    idx = idx + 1
+  }
+
+  let raw_all = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-retired\"},\"comma\":{\"workspace_id\":\"" + combined + "\"}}"
+  let _ = fs::write_atomic(w, inst_ws_path, raw_all.to_bytes())
+  let parsed_all = match parse_instance_config_json(raw_all, inst_ws_path, default_instance_tuning("host")) {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  assert(parsed_all.config.device_workspace_id == "", "combined 25 ECMAScript whitespaces must trim to empty")
+  let res_all = dispatch_request_with_state(w, cfg_ws, st_ws, "w-all", "account_source", as_req)
+  assert(
+    s11_msg_error(res_all.reply) == "account_source: This computer is in no workspace, so its local sign-in cannot be used",
+    "combined ECMAScript whitespaces must refuse account_source: " + s11_msg_error(res_all.reply),
+  )
+
+  let cfg_after_ws = match fs::read_to_string(w, cfg_path) { Ok(s) => s Err(e) => panic(e.to_string()) }
+  assert(
+    cfg_after_ws == cfg_before_ws && !cfg_after_ws.contains("ws-retired") && !cfg_after_ws.contains("account_sources"),
+    "whitespace refusals must leave config.json untouched: " + cfg_after_ws,
+  )
+
+  let raw_wrapped = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-retired\"},\"comma\":{\"workspace_id\":\"\\ufeff\\u3000ws-active\\u00a0\\u2028\"}}"
+  let parsed_wrapped = match parse_instance_config_json(raw_wrapped, inst_ws_path, default_instance_tuning("host")) {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  assert(parsed_wrapped.config.device_workspace_id == "ws-active", "non-ASCII whitespace surrounding workspace id must trim cleanly: " + parsed_wrapped.config.device_workspace_id)
+
+  // U+180E is not an ECMAScript String.prototype.trim() whitespace (ES2017+); must be preserved.
+  let raw_non_ws = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-retired\"},\"comma\":{\"workspace_id\":\"\\u180e\"}}"
+  let parsed_non_ws = match parse_instance_config_json(raw_non_ws, inst_ws_path, default_instance_tuning("host")) {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  assert(parsed_non_ws.config.device_workspace_id != "" && parsed_non_ws.config.device_workspace_id != "ws-retired", "U+180E must not be stripped as ECMAScript whitespace")
+
+  // null and omitted comma.workspace_id must still fall back to connector.workspace_id.
+  let raw_null = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-retired\"},\"comma\":{\"workspace_id\":null}}"
+  let _ = fs::write_atomic(w, inst_ws_path, raw_null.to_bytes())
+  let parsed_null = match parse_instance_config_json(raw_null, inst_ws_path, default_instance_tuning("host")) {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  assert(parsed_null.config.device_workspace_id == "ws-retired", "null comma.workspace_id must fall back to ws-retired")
+  let res_null = dispatch_request_with_state(w, cfg_ws, st_ws, "w-null", "account_source", as_req)
+  assert(host_runtime::encode_message_json(res_null.reply).contains("\"workspace\":\"ws-retired\""), "null comma.workspace_id must resolve ws-retired")
+
+  let raw_missing = "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"tok\",\"device\":true,\"workspace_id\":\"ws-retired\"},\"comma\":{}}"
+  let _ = fs::write_atomic(w, inst_ws_path, raw_missing.to_bytes())
+  let parsed_missing = match parse_instance_config_json(raw_missing, inst_ws_path, default_instance_tuning("host")) {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  assert(parsed_missing.config.device_workspace_id == "ws-retired", "omitted comma.workspace_id must fall back to ws-retired")
+
+  let _ = fs::remove_all(w, tmp)
+}

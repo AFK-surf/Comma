@@ -60,7 +60,39 @@ defmodule SalixStore.TriageContextCandidate do
       source_refs: source_refs,
       next_check_at: next_check_at,
       evidence_bounds: extract_evidence_timestamp_bounds(normalized),
-      supersedes_entry_id: candidate["supersedes_entry_id"]
+      supersedes_entry_id: candidate["supersedes_entry_id"],
+      merge_entry_ids: candidate["merge_entry_ids"]
+    }
+  end
+
+  def rebuild_merged_identity(project_id, item, merged_source_refs, merged_attribution)
+      when is_binary(project_id) and is_map(item) and is_list(merged_source_refs) do
+    sorted_refs = merged_source_refs |> Enum.uniq() |> Enum.sort()
+    evidence_key = hash_parts(["triage-context-evidence-v1", framed(sorted_refs)])
+
+    entry_id =
+      "triage-context-" <>
+        hash_parts([project_id, item.kind, item.subject_key, item.value_key, evidence_key])
+
+    updated_candidate =
+      if is_list(merged_attribution) and merged_attribution != [],
+        do:
+          Map.merge(item.candidate, %{
+            "source_refs" => sorted_refs,
+            "source_attribution" => merged_attribution
+          }),
+        else:
+          item.candidate
+          |> Map.put("source_refs", sorted_refs)
+          |> Map.delete("source_attribution")
+
+    %{
+      item
+      | candidate: updated_candidate,
+        source_refs: sorted_refs,
+        evidence_key: evidence_key,
+        entry_id: entry_id,
+        evidence_bounds: extract_evidence_timestamp_bounds(updated_candidate)
     }
   end
 

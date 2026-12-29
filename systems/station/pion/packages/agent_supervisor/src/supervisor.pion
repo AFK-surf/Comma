@@ -1,0 +1,1260 @@
+// Process supervisor and Claude/Codex runtime session controller over `station_sys` + `host_shim`.
+//
+// Invariants:
+// - Zero blocking `read()` on shared threads: all I/O flows through `host_shim::wait(timeout_ms)`.
+// - Monotonic `event_id`s + active table fencing guarantee post-disconnect/close isolation.
+// - Stdout framing reuses `host_shim::LineReader` (16 MiB cap, explicit `TooLong` error; never silent truncation),
+//   and stops accumulating stdout lines once `cancel()` begins (preventing exit-flood OOM).
+// - Bounded stderr tail (`STDERR_TAIL_LINES` x `STDERR_LINE_MAX`).
+// - Exact monotonic deadlines (`host_shim::now_ms()`) for wait and shutdown escalation:
+//   - POSIX: close stdin -> SIGTERM process group (`-pgid`) -> wait up to `grace_ms` (default 5000ms)
+//     -> SIGKILL process group (`-pgid`) -> wait up to `kill_wait_ms` -> `close()`.
+//   - Windows: `station_sys` binds `new_pgid` children to a Job Object; `cancel()` terminates the entire
+//     process tree immediately via `TerminateJobObject` with no separate SIGTERM grace period.
+//   - Even when the leader process has already exited (`proc.exited == true`), `cancel()` and `close()`
+//     still issue a group/Job Object kill before releasing the handle so no surviving grandchild leaks.
+
+import "host_shim"
+import "station_sys"
+
+pub let STDERR_TAIL_LINES : Int = 3
+pub let STDERR_LINE_MAX : Int = 300
+
+/// Bounded stderr ring keeping the last `max_lines` non-empty trimmed lines,
+/// each truncated to `max_line_bytes` UTF-8 bytes (aligned with Cue `process.ts`).
+pub struct StderrTail {
+  lines : Array[String]
+  pub max_lines : Int
+  pub max_line_bytes : Int
+}
+
+pub fn StderrTail::new(
+  max_lines : Int = STDERR_TAIL_LINES,
+  max_line_bytes : Int = STDERR_LINE_MAX,
+) -> StderrTail {
+  StderrTail::{
+    lines: [],
+    max_lines: if max_lines > 0 { max_lines } else { STDERR_TAIL_LINES },
+    max_line_bytes: if max_line_bytes > 0 { max_line_bytes } else { STDERR_LINE_MAX },
+  }
+}
+
+pub fn StderrTail::push_line(self : StderrTail, raw : String) -> Unit {
+  let t = trim_ascii(raw)
+  if t == "" {
+    return ()
+  }
+  let capped = truncate_bytes_utf8(t, self.max_line_bytes)
+  self.lines.push(capped)
+  while self.lines.length() > self.max_lines {
+    let _ = self.lines.remove(0)
+  }
+}
+
+pub fn StderrTail::lines_snapshot(self : StderrTail) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<self.lines.length() {
+    out.push(self.lines[i])
+  }
+  out
+}
+
+pub fn StderrTail::format(self : StderrTail) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<self.lines.length() {
+    if i > 0 {
+      sb.write_byte(10 as Byte)
+    }
+    sb.write_string(self.lines[i])
+  }
+  sb.to_string()
+}
+
+pub struct SupervisedProcess {
+  pub event_id : Int64
+  pub child : station_sys::ChildProcess
+  pub stdout_reader : host_shim::LineReader
+  pub stderr_reader : host_shim::LineReader
+  pub stdout_items : Array[host_shim::LineItem]
+  pub stdout_received_ms : Array[Int64]
+  pub stderr_tail : StderrTail
+  pub mut stdout_eof : Bool
+  pub mut stderr_eof : Bool
+  pub mut exited : Bool
+  pub mut exit_status : Option[station_sys::ExitStatus]
+  pub mut cancelling : Bool
+  pub mut closed : Bool
+}
+
+pub struct Supervisor {
+  mut next_event_id : Int64
+  active : Map[Int64, SupervisedProcess]
+  pub mut dropped_stale_events : Int
+}
+
+pub fn Supervisor::new(start_event_id : Int64 = 1000L) -> Supervisor {
+  Supervisor::{
+    next_event_id: if start_event_id > 0L { start_event_id } else { 1000L },
+    active: Map::new(),
+    dropped_stale_events: 0,
+  }
+}
+
+pub fn Supervisor::active_count(self : Supervisor) -> Int {
+  self.active.length()
+}
+
+pub fn Supervisor::start_process(self : Supervisor, spec : LaunchSpec) -> Result[Int64, SupervisorError] {
+  if spec.program == "" || spec.cwd == "" {
+    return Err(SupervisorError::InvalidOption("program and cwd must be non-empty"))
+  }
+  let ev_id = self.next_event_id
+  self.next_event_id = self.next_event_id + 1L
+  let spawn_opts = station_sys::SpawnOptions::{
+    program: spec.program,
+    args: spec.args,
+    env: Some(spec.env),
+    cwd: spec.cwd,
+    new_pgid: true,
+    strip_malloc_space_efficient: true,
+    pipe_stdin: true,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  match station_sys::proc_spawn(ev_id, spawn_opts) {
+    Err(msg) => Err(SupervisorError::SpawnFailed(msg))
+    Ok(child) => {
+      let proc = SupervisedProcess::{
+        event_id: ev_id,
+        child: child,
+        stdout_reader: host_shim::LineReader::new(),
+        stderr_reader: host_shim::LineReader::new(max_bytes=STDERR_LINE_MAX * 4),
+        stdout_items: [],
+        stdout_received_ms: [],
+        stderr_tail: StderrTail::new(),
+        stdout_eof: false,
+        stderr_eof: false,
+        exited: false,
+        exit_status: None,
+        cancelling: false,
+        closed: false,
+      }
+      self.active.set(ev_id, proc)
+      Ok(ev_id)
+    }
+  }
+}
+
+pub fn Supervisor::get(self : Supervisor, ev_id : Int64) -> Option[SupervisedProcess] {
+  self.active.get(ev_id)
+}
+
+pub fn Supervisor::pid_of(self : Supervisor, ev_id : Int64) -> Option[Int] {
+  match self.active.get(ev_id) {
+    Some(p) => Some(p.child.pid)
+    None => None
+  }
+}
+
+/// Processes a single raw `(ev_id, SysEvent)` frame. Frames for unknown or closed
+/// `event_id`s are discarded immediately so stale processes can never pollute active sessions.
+pub fn Supervisor::apply_sys_event(
+  self : Supervisor,
+  ev_id : Int64,
+  ev : station_sys::SysEvent,
+) -> Bool {
+  match self.active.get(ev_id) {
+    None => {
+      self.dropped_stale_events = self.dropped_stale_events + 1
+      false
+    }
+    Some(p) => {
+      if p.closed {
+        self.dropped_stale_events = self.dropped_stale_events + 1
+        return false
+      }
+      match ev {
+        station_sys::SysEvent::ProcStdout(chunk) => {
+          // Once cancel() has begun, stop buffering stdout lines to prevent exit-flood OOM.
+          if !p.cancelling {
+            let recv_ms = host_shim::now_ms()
+            let items = p.stdout_reader.push(chunk)
+            for i in 0..<items.length() {
+              p.stdout_items.push(items[i])
+              p.stdout_received_ms.push(recv_ms)
+            }
+          }
+        }
+        station_sys::SysEvent::ProcStderr(chunk) => {
+          let items = p.stderr_reader.push(chunk)
+          for i in 0..<items.length() {
+            match items[i] {
+              host_shim::LineItem::Line(line) => p.stderr_tail.push_line(line)
+              host_shim::LineItem::TooLong(_) => p.stderr_tail.push_line("[stderr line truncated]")
+            }
+          }
+        }
+        station_sys::SysEvent::ProcStdoutEof => {
+          if !p.cancelling {
+            match p.stdout_reader.flush() {
+              Some(item) => {
+                p.stdout_items.push(item)
+                p.stdout_received_ms.push(host_shim::now_ms())
+              }
+              None => ()
+            }
+          }
+          p.stdout_eof = true
+        }
+        station_sys::SysEvent::ProcStderrEof => {
+          match p.stderr_reader.flush() {
+            Some(host_shim::LineItem::Line(rem)) => p.stderr_tail.push_line(rem)
+            Some(host_shim::LineItem::TooLong(_)) => p.stderr_tail.push_line("[stderr line truncated]")
+            None => ()
+          }
+          p.stderr_eof = true
+        }
+        station_sys::SysEvent::ProcExit(st) => {
+          p.exited = true
+          p.exit_status = Some(st)
+        }
+        _ => ()
+      }
+      true
+    }
+  }
+}
+
+/// Polls at most one host event with bounded timeout (`0L` = strictly non-blocking).
+/// Returns `true` if an event was received and processed.
+pub fn Supervisor::poll_once(self : Supervisor, timeout_ms : Int64) -> Bool {
+  let bounded = if timeout_ms < 0L { 0L } else { timeout_ms }
+  match host_shim::wait(bounded) {
+    None => false
+    Some(host_shim::HostEvent::Sys(ev_id, payload)) => {
+      match station_sys::decode_sys_event(payload) {
+        Some(sys_ev) => {
+          let _ = self.apply_sys_event(ev_id, sys_ev)
+        }
+        None => ()
+      }
+      true
+    }
+    Some(_) => true
+  }
+}
+
+/// Non-blocking bounded drain of already-queued events.
+pub fn Supervisor::drain_ready(self : Supervisor, max_events : Int = 256) -> Int {
+  let limit = if max_events > 0 { max_events } else { 256 }
+  let mut n = 0
+  while n < limit {
+    if !self.poll_once(0L) {
+      break
+    }
+    n = n + 1
+  }
+  n
+}
+
+pub fn Supervisor::has_pending_for(self : Supervisor, ev_id : Int64) -> Bool {
+  match self.active.get(ev_id) {
+    None => false
+    Some(p) => p.stdout_items.length() > 0 || (p.exited && p.stdout_eof && p.stderr_eof)
+  }
+}
+
+pub fn Supervisor::take_stdout_items(self : Supervisor, ev_id : Int64) -> Array[host_shim::LineItem] {
+  match self.active.get(ev_id) {
+    None => []
+    Some(p) => {
+      let out : Array[host_shim::LineItem] = []
+      for i in 0..<p.stdout_items.length() {
+        out.push(p.stdout_items[i])
+      }
+      p.stdout_items.clear()
+      p.stdout_received_ms.clear()
+      out
+    }
+  }
+}
+
+pub fn Supervisor::take_stdout_items_with_ts(
+  self : Supervisor,
+  ev_id : Int64,
+) -> Array[(host_shim::LineItem, Int64)] {
+  match self.active.get(ev_id) {
+    None => []
+    Some(p) => {
+      let out : Array[(host_shim::LineItem, Int64)] = []
+      let fallback_now = host_shim::now_ms()
+      for i in 0..<p.stdout_items.length() {
+        let ts = if i < p.stdout_received_ms.length() { p.stdout_received_ms[i] } else { fallback_now }
+        out.push((p.stdout_items[i], ts))
+      }
+      p.stdout_items.clear()
+      p.stdout_received_ms.clear()
+      out
+    }
+  }
+}
+
+pub fn Supervisor::write_line(self : Supervisor, ev_id : Int64, line : String) -> Result[Unit, SupervisorError] {
+  match self.active.get(ev_id) {
+    None => Err(SupervisorError::Closed("process handle is closed"))
+    Some(p) => {
+      if p.closed || p.exited {
+        return Err(SupervisorError::Closed("process already exited or closed"))
+      }
+      let payload = if line.ends_with("\n") { line } else { line + "\n" }
+      if p.child.write_stdin(payload.to_bytes()) {
+        Ok(())
+      } else {
+        Err(SupervisorError::WriteFailed("failed to write to child stdin"))
+      }
+    }
+  }
+}
+
+pub fn Supervisor::close_stdin(self : Supervisor, ev_id : Int64) -> Bool {
+  match self.active.get(ev_id) {
+    None => false
+    Some(p) => if p.closed { false } else { p.child.close_stdin() }
+  }
+}
+
+pub fn Supervisor::wait_exit(
+  self : Supervisor,
+  ev_id : Int64,
+  timeout_ms : Int64,
+) -> Result[station_sys::ExitStatus, SupervisorError] {
+  let budget = if timeout_ms < 0L { 0L } else { timeout_ms }
+  let deadline = host_shim::now_ms() + budget
+  while true {
+    match self.active.get(ev_id) {
+      None => return Err(SupervisorError::Closed("process handle closed while waiting"))
+      Some(p) => {
+        if p.exited && p.stdout_eof && p.stderr_eof {
+          match p.exit_status {
+            Some(st) => return Ok(st)
+            None => return Err(SupervisorError::Closed("missing exit status"))
+          }
+        }
+      }
+    }
+    let rem = deadline - host_shim::now_ms()
+    if rem <= 0L {
+      let _ = self.drain_ready()
+      match self.active.get(ev_id) {
+        Some(p) if p.exited => {
+          match p.exit_status {
+            Some(st) => return Ok(st)
+            None => ()
+          }
+        }
+        _ => ()
+      }
+      return Err(SupervisorError::Timeout("child did not exit within deadline"))
+    }
+    let slice = if rem > 25L { 25L } else { rem }
+    let _ = self.poll_once(slice)
+    let _ = self.drain_ready()
+  }
+  Err(SupervisorError::Timeout("child did not exit within deadline"))
+}
+
+/// Bounded shutdown escalation:
+/// - POSIX: close stdin -> `SIGTERM` to process group (`-pgid`) -> wait up to `grace_ms` (default 5000 ms)
+///   -> escalate to `SIGKILL` on `-pgid` -> wait up to `kill_wait_ms` -> `close()`.
+/// - Windows: `station_sys` terminates the entire Job Object immediately via `TerminateJobObject`
+///   with no separate `SIGTERM` grace period.
+/// - Even when `proc.exited == true`, still sends `SIGKILL` to the process group / Job Object before
+///   releasing the handle so surviving grandchildren are never orphaned.
+pub fn Supervisor::cancel(
+  self : Supervisor,
+  ev_id : Int64,
+  grace_ms : Int64 = DEFAULT_GRACE_MS,
+  kill_wait_ms : Int64 = DEFAULT_KILL_WAIT_MS,
+) -> Result[CancelOutcome, SupervisorError] {
+  let proc = match self.active.get(ev_id) {
+    None => return Err(SupervisorError::Closed("process handle is closed"))
+    Some(p) => p
+  }
+  proc.cancelling = true
+  proc.stdout_items.clear()
+  proc.stdout_received_ms.clear()
+
+  if proc.exited {
+    let st = proc.exit_status.unwrap_or(station_sys::ExitStatus::{ code: 0, signal: 0, signal_name: "" })
+    // Reap any surviving grandchildren still in the leader's PGID / Windows Job Object (ESRCH ignored).
+    let _ = proc.child.kill(station_sys::SIG_KILL, true)
+    self.close(ev_id)
+    return Ok(CancelOutcome::ExitedGracefully(st))
+  }
+  let grace = if grace_ms < 0L { 0L } else { grace_ms }
+  let kill_wait = if kill_wait_ms < 0L { 0L } else { kill_wait_ms }
+
+  let _ = proc.child.close_stdin()
+  let _ = proc.child.kill(station_sys::SIG_TERM, true)
+
+  let term_deadline = host_shim::now_ms() + grace
+  while !proc.exited {
+    let rem = term_deadline - host_shim::now_ms()
+    if rem <= 0L {
+      break
+    }
+    let slice = if rem > 20L { 20L } else { rem }
+    let _ = self.poll_once(slice)
+    let _ = self.drain_ready()
+  }
+  if proc.exited {
+    let st = proc.exit_status.unwrap_or(station_sys::ExitStatus::{ code: 0, signal: 0, signal_name: "" })
+    let _ = proc.child.kill(station_sys::SIG_KILL, true)
+    self.close(ev_id)
+    return Ok(CancelOutcome::ExitedGracefully(st))
+  }
+
+  let _ = proc.child.kill(station_sys::SIG_KILL, true)
+  let kill_deadline = host_shim::now_ms() + kill_wait
+  while !proc.exited {
+    let rem = kill_deadline - host_shim::now_ms()
+    if rem <= 0L {
+      break
+    }
+    let slice = if rem > 20L { 20L } else { rem }
+    let _ = self.poll_once(slice)
+    let _ = self.drain_ready()
+  }
+  let outcome = if proc.exited {
+    let st = proc.exit_status.unwrap_or(station_sys::ExitStatus::{ code: -1, signal: station_sys::SIG_KILL, signal_name: "SIGKILL" })
+    CancelOutcome::KilledAfterGrace(st)
+  } else {
+    CancelOutcome::TimedOutAfterKill
+  }
+  self.close(ev_id)
+  Ok(outcome)
+}
+
+/// Kills any remaining process-group / Job Object members, detaches and closes the OS process handle,
+/// and removes `ev_id` from `active`, fencing out any subsequent in-flight events.
+pub fn Supervisor::close(self : Supervisor, ev_id : Int64) -> Unit {
+  match self.active.get(ev_id) {
+    None => ()
+    Some(p) => {
+      p.closed = true
+      p.cancelling = true
+      let _ = p.child.kill(station_sys::SIG_KILL, true)
+      let _ = self.active.remove(ev_id)
+      let _ = p.child.close()
+    }
+  }
+}
+
+fn cleanup_temp_files(files : Array[String]) -> Unit {
+  for i in 0..<files.length() {
+    let _ = station_sys::unlink(files[i])
+  }
+  files.clear()
+}
+
+/// High-level supervised agent session binding a `SupervisedProcess` to
+/// `ClaudeParser`, `CodexParser`, or `AgyParser`.
+pub struct AgentSessionHandle {
+  pub mut event_id : Int64
+  pub runtime : RuntimeKind
+  pub mut pid : Int
+  pub claude : Option[ClaudeParser]
+  pub codex : Option[CodexParser]
+  pub agy : Option[AgyParser]
+  mut rpc_seq : Int
+  pub mut closed_emitted : Bool
+  pub mut exit_status : Option[station_sys::ExitStatus]
+  pub mut last_stderr_tail : String
+  pub temp_files : Array[String]
+}
+
+pub fn AgentSessionHandle::open(
+  sup : Supervisor,
+  opts : OpenOptions,
+  inherited_env : Array[String],
+) -> Result[AgentSessionHandle, SupervisorError] {
+  let spec = match opts.runtime {
+    RuntimeKind::Claude => {
+      match build_claude_launch(opts, inherited_env) {
+        Ok(s) => s
+        Err(e) => return Err(SupervisorError::InvalidOption(e))
+      }
+    }
+    RuntimeKind::Codex => {
+      match build_codex_launch(opts, inherited_env) {
+        Ok(s) => s
+        Err(e) => return Err(SupervisorError::InvalidOption(e))
+      }
+    }
+    RuntimeKind::Agy => {
+      match build_agy_launch(opts, inherited_env) {
+        Ok(s) => s
+        Err(e) => return Err(SupervisorError::InvalidOption(e))
+      }
+    }
+  }
+  let ev_id = match sup.start_process(spec) {
+    Ok(id) => id
+    Err(e) => {
+      cleanup_temp_files(spec.temp_files)
+      return Err(e)
+    }
+  }
+  let pid = sup.pid_of(ev_id).unwrap_or(-1)
+  let handle = match opts.runtime {
+    RuntimeKind::Claude => {
+      AgentSessionHandle::{
+        event_id: ev_id,
+        runtime: RuntimeKind::Claude,
+        pid: pid,
+        claude: Some(ClaudeParser::new(opts.resume)),
+        codex: None,
+        agy: None,
+        rpc_seq: 1,
+        closed_emitted: false,
+        exit_status: None,
+        last_stderr_tail: "",
+        temp_files: spec.temp_files,
+      }
+    }
+    RuntimeKind::Codex => {
+      let parser = CodexParser::new()
+      parser.register_request(1, CodexRequestKind::Initialize)
+      parser.register_request(
+        2,
+        match opts.resume {
+          Some(_) => CodexRequestKind::ThreadResume
+          None => CodexRequestKind::ThreadStart
+        },
+      )
+      AgentSessionHandle::{
+        event_id: ev_id,
+        runtime: RuntimeKind::Codex,
+        pid: pid,
+        claude: None,
+        codex: Some(parser),
+        agy: None,
+        rpc_seq: 3,
+        closed_emitted: false,
+        exit_status: None,
+        last_stderr_tail: "",
+        temp_files: spec.temp_files,
+      }
+    }
+    RuntimeKind::Agy => {
+      let parser = AgyParser::new(opts)
+      parser.launch_spec = Some(spec)
+      AgentSessionHandle::{
+        event_id: ev_id,
+        runtime: RuntimeKind::Agy,
+        pid: pid,
+        claude: None,
+        codex: None,
+        agy: Some(parser),
+        rpc_seq: 1,
+        closed_emitted: false,
+        exit_status: None,
+        last_stderr_tail: "",
+        temp_files: spec.temp_files,
+      }
+    }
+  }
+  // Perform initial JSON-RPC handshake for Codex app-server and Antigravity ACP.
+  match opts.runtime {
+    RuntimeKind::Codex => {
+      match sup.write_line(ev_id, codex_initialize_request(1)) {
+        Err(e) => {
+          let _ = sup.cancel(ev_id, 100L, 100L)
+          cleanup_temp_files(handle.temp_files)
+          return Err(e)
+        }
+        Ok(_) => ()
+      }
+      match sup.write_line(ev_id, codex_initialized_notification()) {
+        Err(e) => {
+          let _ = sup.cancel(ev_id, 100L, 100L)
+          cleanup_temp_files(handle.temp_files)
+          return Err(e)
+        }
+        Ok(_) => ()
+      }
+      let thread_req = match opts.resume {
+        Some(tid) => codex_thread_resume_request(2, tid, opts)
+        None => codex_thread_start_request(2, opts)
+      }
+      match sup.write_line(ev_id, thread_req) {
+        Err(e) => {
+          let _ = sup.cancel(ev_id, 100L, 100L)
+          cleanup_temp_files(handle.temp_files)
+          return Err(e)
+        }
+        Ok(_) => ()
+      }
+    }
+    RuntimeKind::Agy => {
+      match sup.write_line(ev_id, agy_initialize_request("init")) {
+        Err(e) => {
+          let _ = sup.cancel(ev_id, 100L, 100L)
+          cleanup_temp_files(handle.temp_files)
+          return Err(e)
+        }
+        Ok(_) => {
+          match handle.agy {
+            Some(p) => p.arm_open(host_shim::now_ms())
+            None => ()
+          }
+        }
+      }
+    }
+    RuntimeKind::Claude => ()
+  }
+  Ok(handle)
+}
+
+/// Configures Antigravity ACP handshake timeout, turn stall timeout, and empty-catalog
+/// retry backoff schedule (primarily for testing short deadlines/backoffs).
+pub fn AgentSessionHandle::configure_agy(
+  self : AgentSessionHandle,
+  open_timeout_ms : Int64 = AGY_OPEN_MS,
+  stall_timeout_ms : Int64 = AGY_STALL_MS,
+  catalog_retry_ms : Array[Int64] = agy_catalog_retry_ms(),
+) -> Unit {
+  match self.agy {
+    Some(p) => {
+      p.open_timeout_ms = open_timeout_ms
+      p.stall_timeout_ms = stall_timeout_ms
+      p.catalog_retry_ms = catalog_retry_ms
+      let now = host_shim::now_ms()
+      if !p.open && !p.awaiting_retry && !(p.stage is AgyStage::Failed) {
+        p.arm_open(now)
+      }
+      if p.open && p.busy && !p.aborting && !p.live.call_open() {
+        p.arm_stall(now)
+      }
+    }
+    None => ()
+  }
+}
+
+pub fn AgentSessionHandle::session_id(self : AgentSessionHandle) -> Option[String] {
+  match self.claude {
+    Some(p) => p.session_id
+    None => {
+      match self.codex {
+        Some(p) => p.session_id
+        None => {
+          match self.agy {
+            Some(p) => if p.open { p.session_id } else { None }
+            None => None
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn AgentSessionHandle::busy(self : AgentSessionHandle) -> Bool {
+  match self.claude {
+    Some(p) => p.busy
+    None => {
+      match self.codex {
+        Some(p) => p.busy
+        None => {
+          match self.agy {
+            Some(p) => p.busy
+            None => false
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn AgentSessionHandle::prompt(
+  self : AgentSessionHandle,
+  sup : Supervisor,
+  text : String,
+) -> Result[Unit, SupervisorError] {
+  if self.closed_emitted {
+    return Err(SupervisorError::Closed("session already closed"))
+  }
+  if self.busy() {
+    return Err(SupervisorError::AlreadyBusy)
+  }
+  match self.runtime {
+    RuntimeKind::Claude => {
+      match sup.write_line(self.event_id, claude_user_message(text)) {
+        Ok(_) => {
+          match self.claude {
+            Some(p) => {
+              p.busy = true
+            }
+            None => ()
+          }
+          Ok(())
+        }
+        Err(e) => Err(e)
+      }
+    }
+    RuntimeKind::Codex => {
+      let tid = match self.session_id() {
+        Some(t) => t
+        None => return Err(SupervisorError::InvalidOption("codex thread id not ready yet"))
+      }
+      let req_id = self.rpc_seq
+      self.rpc_seq = self.rpc_seq + 1
+      match self.codex {
+        Some(p) => p.register_request(req_id, CodexRequestKind::TurnStart)
+        None => ()
+      }
+      match sup.write_line(self.event_id, codex_turn_start_request(req_id, tid, text)) {
+        Ok(_) => {
+          match self.codex {
+            Some(p) => {
+              p.busy = true
+            }
+            None => ()
+          }
+          Ok(())
+        }
+        Err(e) => {
+          match self.codex {
+            Some(p) => {
+              let _ = p.pending_requests.remove(req_id)
+            }
+            None => ()
+          }
+          Err(e)
+        }
+      }
+    }
+    RuntimeKind::Agy => {
+      let sid = match self.session_id() {
+        Some(s) => s
+        None => return Err(SupervisorError::InvalidOption("agy session id not ready yet"))
+      }
+      let req_id = "prompt:" + self.rpc_seq.to_string()
+      self.rpc_seq = self.rpc_seq + 1
+      match sup.write_line(self.event_id, agy_prompt_request(req_id, sid, text)) {
+        Ok(_) => {
+          match self.agy {
+            Some(p) => {
+              p.busy = true
+              p.aborting = false
+              p.owner = Some(req_id)
+              p.superseded.clear()
+              p.arm_stall(host_shim::now_ms())
+            }
+            None => ()
+          }
+          Ok(())
+        }
+        Err(e) => Err(e)
+      }
+    }
+  }
+}
+
+/// Sends a steering prompt into an already-running Antigravity ACP turn,
+/// superseding the previous prompt ID so its immediate reply does not end the turn.
+pub fn AgentSessionHandle::steer(
+  self : AgentSessionHandle,
+  sup : Supervisor,
+  text : String,
+) -> Result[Bool, SupervisorError] {
+  if self.closed_emitted {
+    return Err(SupervisorError::Closed("session already closed"))
+  }
+  match self.agy {
+    Some(p) => {
+      if !p.open || !p.busy || p.aborting {
+        return Ok(false)
+      }
+      let sid = match p.session_id {
+        Some(s) => s
+        None => return Ok(false)
+      }
+      let req_id = "prompt:" + self.rpc_seq.to_string()
+      self.rpc_seq = self.rpc_seq + 1
+      match sup.write_line(self.event_id, agy_prompt_request(req_id, sid, text)) {
+        Ok(_) => {
+          match p.owner {
+            Some(prev) => p.superseded.push(prev)
+            None => ()
+          }
+          p.owner = Some(req_id)
+          p.arm_stall(host_shim::now_ms())
+          Ok(true)
+        }
+        Err(e) => Err(e)
+      }
+    }
+    None => Ok(false)
+  }
+}
+
+/// Interrupts an in-flight turn. When idle (`!busy()`), returns `Ok(())` with zero side effects.
+pub fn AgentSessionHandle::interrupt(
+  self : AgentSessionHandle,
+  sup : Supervisor,
+) -> Result[Unit, SupervisorError] {
+  if self.closed_emitted {
+    return Err(SupervisorError::Closed("session already closed"))
+  }
+  if !self.busy() {
+    return Ok(())
+  }
+  match self.claude {
+    Some(p) => {
+      p.aborting = true
+      let req_id = "interrupt-" + self.rpc_seq.to_string()
+      self.rpc_seq = self.rpc_seq + 1
+      sup.write_line(self.event_id, claude_interrupt_request(req_id))
+    }
+    None => {
+      match self.codex {
+        Some(p) => {
+          p.aborting = true
+          let tid = match p.session_id {
+            Some(t) => t
+            None => return Err(SupervisorError::InvalidOption("codex thread id not ready"))
+          }
+          let req_id = self.rpc_seq
+          self.rpc_seq = self.rpc_seq + 1
+          p.register_request(req_id, CodexRequestKind::TurnInterrupt)
+          sup.write_line(self.event_id, codex_turn_interrupt_request(req_id, tid, p.active_turn_id))
+        }
+        None => {
+          match self.agy {
+            Some(p) => {
+              // Deduplicate repeated `session/cancel` while a cancel is already in-flight
+              // (aligned with Cue `agy.ts` `abort()`). Only commit `aborting` and disarm
+              // the stall timer once stdin write actually succeeds.
+              if p.aborting {
+                return Ok(())
+              }
+              let sid = match p.session_id {
+                Some(s) => s
+                None => return Err(SupervisorError::InvalidOption("agy session id not ready"))
+              }
+              match sup.write_line(self.event_id, agy_cancel_notification(sid)) {
+                Ok(_) => {
+                  p.aborting = true
+                  p.stall_deadline_ms = 0L
+                  Ok(())
+                }
+                Err(e) => Err(e)
+              }
+            }
+            None => Err(SupervisorError::Closed("no parser"))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn agy_open_timeout_message(p : AgyParser) -> String {
+  let method = match p.stage {
+    AgyStage::Initializing => "initialize"
+    AgyStage::Opening => if p.resume.is_some() { "session/load" } else { "session/new" }
+    AgyStage::SettingModel => "session/set_model"
+    _ => "open"
+  }
+  let dur = if p.open_timeout_ms >= 1000L {
+    (p.open_timeout_ms / 1000L).to_string() + " s"
+  } else {
+    p.open_timeout_ms.to_string() + " ms"
+  }
+  "agy " + method + ": no answer in " + dur
+}
+
+fn AgentSessionHandle::fail_agy_open_and_close(
+  self : AgentSessionHandle,
+  sup : Supervisor,
+  p : AgyParser,
+  reason : FailureReason,
+  msg : String,
+  out : Array[RuntimeEvent],
+) -> Unit {
+  p.stage = AgyStage::Failed
+  p.open = false
+  p.open_deadline_ms = 0L
+  p.stall_deadline_ms = 0L
+  p.awaiting_retry = false
+  p.open_error = Some((reason, msg))
+  if !self.closed_emitted {
+    let _ = sup.cancel(self.event_id, 100L, 100L)
+    self.closed_emitted = true
+    cleanup_temp_files(self.temp_files)
+  }
+  out.push(RuntimeEvent::OpenFailed(reason, msg))
+  out.push(RuntimeEvent::Closed(msg))
+}
+
+fn AgentSessionHandle::fail_agy_turn_and_close(
+  self : AgentSessionHandle,
+  sup : Supervisor,
+  p : AgyParser,
+  reason : FailureReason,
+  msg : String,
+  out : Array[RuntimeEvent],
+) -> Unit {
+  let ended = p.live.end()
+  for k in 0..<ended.length() {
+    out.push(RuntimeEvent::Live(ended[k]))
+  }
+  p.busy = false
+  p.aborting = false
+  p.owner = None
+  p.superseded.clear()
+  p.stall_deadline_ms = 0L
+  if !self.closed_emitted {
+    let _ = sup.cancel(self.event_id, 100L, 100L)
+    self.closed_emitted = true
+    cleanup_temp_files(self.temp_files)
+  }
+  out.push(RuntimeEvent::TurnEnded(TurnOutcome::Failed(reason, msg)))
+  out.push(RuntimeEvent::Closed(msg))
+}
+
+fn agy_stage_rank(stage : AgyStage) -> Int {
+  match stage {
+    AgyStage::Initializing => 0
+    AgyStage::Opening => 1
+    AgyStage::SettingModel => 2
+    AgyStage::Ready => 3
+    AgyStage::Failed => 4
+  }
+}
+
+fn AgentSessionHandle::check_agy_deadlines(
+  self : AgentSessionHandle,
+  sup : Supervisor,
+  p : AgyParser,
+  now : Int64,
+  out : Array[RuntimeEvent],
+) -> Bool {
+  if self.closed_emitted || p.awaiting_retry {
+    return false
+  }
+  if !p.open && !(p.stage is AgyStage::Failed) && p.open_deadline_ms > 0L && now >= p.open_deadline_ms {
+    self.fail_agy_open_and_close(sup, p, FailureReason::Other, agy_open_timeout_message(p), out)
+    return true
+  }
+  if p.open && p.busy && !p.aborting && !p.live.call_open() && p.stall_deadline_ms > 0L && now >= p.stall_deadline_ms {
+    let msg = "Antigravity CLI heard nothing from its model with no tool running: its process was ended"
+    self.fail_agy_turn_and_close(sup, p, FailureReason::Other, msg, out)
+    return true
+  }
+  false
+}
+
+pub fn AgentSessionHandle::step(
+  self : AgentSessionHandle,
+  sup : Supervisor,
+  timeout_ms : Int64,
+) -> Array[RuntimeEvent] {
+  let out : Array[RuntimeEvent] = []
+
+  // Handle pending AgyNoCatalog retry backoff before polling.
+  match self.agy {
+    Some(p) if p.awaiting_retry && !self.closed_emitted => {
+      let now = host_shim::now_ms()
+      let rem = p.retry_at_ms - now
+      if rem > 0L {
+        let budget = if timeout_ms < 0L { 0L } else { timeout_ms }
+        let slice = if rem < budget { rem } else { budget }
+        if slice > 0L {
+          let _ = sup.poll_once(slice)
+          let _ = sup.drain_ready()
+        }
+      }
+      if host_shim::now_ms() < p.retry_at_ms {
+        return out
+      }
+      p.reset_for_retry()
+      match p.launch_spec {
+        None => {
+          self.fail_agy_open_and_close(sup, p, FailureReason::Other, AGY_NO_CATALOG_MESSAGE, out)
+          return out
+        }
+        Some(spec) => {
+          match sup.start_process(spec) {
+            Err(e) => {
+              self.fail_agy_open_and_close(sup, p, FailureReason::Exited, supervisor_error_message(e), out)
+              return out
+            }
+            Ok(new_ev_id) => {
+              self.event_id = new_ev_id
+              self.pid = sup.pid_of(new_ev_id).unwrap_or(-1)
+              match sup.write_line(new_ev_id, agy_initialize_request("init")) {
+                Err(e) => {
+                  self.fail_agy_open_and_close(sup, p, FailureReason::Exited, supervisor_error_message(e), out)
+                  return out
+                }
+                Ok(_) => {
+                  p.arm_open(host_shim::now_ms())
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+
+  // First drain already-queued OS events non-blockingly. If this session already has
+  // pending stdout lines or exit status buffered (e.g. from a peer session's poll),
+  // do NOT block in `poll_once`: consume them immediately and judge each line against
+  // its `received_ms` timestamp.
+  let _ = sup.drain_ready()
+  if !sup.has_pending_for(self.event_id) {
+    let mut poll_timeout = if timeout_ms < 0L { 0L } else { timeout_ms }
+    match self.agy {
+      Some(p) if !self.closed_emitted && !p.awaiting_retry => {
+        let now = host_shim::now_ms()
+        if self.check_agy_deadlines(sup, p, now, out) {
+          return out
+        }
+        if !p.open && !(p.stage is AgyStage::Failed) && p.open_deadline_ms > 0L {
+          let rem = p.open_deadline_ms - now
+          if rem < poll_timeout {
+            poll_timeout = rem
+          }
+        }
+        if p.open && p.busy && !p.aborting && !p.live.call_open() && p.stall_deadline_ms > 0L {
+          let rem = p.stall_deadline_ms - now
+          if rem < poll_timeout {
+            poll_timeout = rem
+          }
+        }
+      }
+      _ => ()
+    }
+    if poll_timeout > 0L {
+      let _ = sup.poll_once(poll_timeout)
+      let _ = sup.drain_ready()
+    }
+  }
+
+  let items = sup.take_stdout_items_with_ts(self.event_id)
+  for i in 0..<items.length() {
+    let (item, recv_ms) = items[i]
+    // For Agy, check active open/stall deadline against the exact timestamp when
+    // the supervisor received this line (`recv_ms`): on-time queued lines are
+    // processed normally, while truly late lines trigger timeout immediately.
+    match self.agy {
+      Some(p) if !self.closed_emitted && !p.awaiting_retry => {
+        if self.check_agy_deadlines(sup, p, recv_ms, out) {
+          return out
+        }
+      }
+      _ => ()
+    }
+    match item {
+      host_shim::LineItem::TooLong(limit) => {
+        out.push(RuntimeEvent::ProtocolError("stdout line exceeded limit of " + limit.to_string() + " bytes"))
+      }
+      host_shim::LineItem::Line(line) => {
+        let evs = match self.claude {
+          Some(p) => {
+            let r = p.feed_line(line)
+            if p.needs_interrupt {
+              p.needs_interrupt = false
+              let req_id = "auth-interrupt-" + self.rpc_seq.to_string()
+              self.rpc_seq = self.rpc_seq + 1
+              let _ = sup.write_line(self.event_id, claude_interrupt_request(req_id))
+            }
+            r
+          }
+          None => {
+            match self.codex {
+              Some(p) => {
+                let r = p.feed_line(line)
+                while p.pending_refusal_ids.length() > 0 {
+                  let rid = p.pending_refusal_ids.remove(0)
+                  let _ = sup.write_line(self.event_id, codex_refuse_approval_response(rid))
+                }
+                r
+              }
+              None => {
+                match self.agy {
+                  Some(p) => {
+                    let prev_stage_rank = agy_stage_rank(p.stage)
+                    let r = p.feed_line(line)
+                    let stage_advanced = agy_stage_rank(p.stage) != prev_stage_rank
+                    // Re-arm (or disarm while a tool call is open) stall deadline using `recv_ms`.
+                    p.arm_stall(recv_ms)
+                    // Flush protocol writes; never silently drop stdin write errors.
+                    let mut write_failed = false
+                    while p.pending_writes.length() > 0 {
+                      let wline = p.pending_writes.remove(0)
+                      match sup.write_line(self.event_id, wline) {
+                        Ok(_) => ()
+                        Err(e) => {
+                          write_failed = true
+                          p.pending_writes.clear()
+                          let emsg = supervisor_error_message(e)
+                          if !p.open && !(p.stage is AgyStage::Failed) {
+                            self.fail_agy_open_and_close(sup, p, FailureReason::Exited, emsg, out)
+                          } else if p.busy {
+                            self.fail_agy_turn_and_close(sup, p, FailureReason::Exited, emsg, out)
+                          } else {
+                            out.push(RuntimeEvent::ProtocolError(emsg))
+                          }
+                          break
+                        }
+                      }
+                    }
+                    // Reset open deadline ONLY when a new handshake request was actually sent
+                    // (stage advanced: Initializing -> Opening or Opening -> SettingModel).
+                    // Intermediate notifications (e.g. `session/load` history replay) must NOT reset it.
+                    if !write_failed && stage_advanced && !p.open && !p.needs_catalog_retry && !(p.stage is AgyStage::Failed) {
+                      p.arm_open(host_shim::now_ms())
+                    }
+                    // Handle AgyNoCatalog: always actively kill the stuck process first,
+                    // then schedule backoff retry or fail open once retries are exhausted.
+                    if p.needs_catalog_retry && !self.closed_emitted {
+                      p.needs_catalog_retry = false
+                      let _ = sup.cancel(self.event_id, 100L, 100L)
+                      if p.retry_attempt < p.catalog_retry_ms.length() {
+                        let wait_ms = p.catalog_retry_ms[p.retry_attempt]
+                        p.retry_attempt = p.retry_attempt + 1
+                        p.awaiting_retry = true
+                        p.retry_at_ms = host_shim::now_ms() + wait_ms
+                        p.open_deadline_ms = 0L
+                        p.pending_writes.clear()
+                      } else {
+                        p.stage = AgyStage::Failed
+                        p.open = false
+                        p.open_deadline_ms = 0L
+                        p.open_error = Some((FailureReason::Other, AGY_NO_CATALOG_MESSAGE))
+                        self.closed_emitted = true
+                        cleanup_temp_files(self.temp_files)
+                        out.push(RuntimeEvent::OpenFailed(FailureReason::Other, AGY_NO_CATALOG_MESSAGE))
+                        out.push(RuntimeEvent::Closed(AGY_NO_CATALOG_MESSAGE))
+                      }
+                    }
+                    r
+                  }
+                  None => []
+                }
+              }
+            }
+          }
+        }
+        for j in 0..<evs.length() {
+          out.push(evs[j])
+        }
+        if self.closed_emitted {
+          return out
+        }
+        match self.agy {
+          Some(p) if p.awaiting_retry => break
+          _ => ()
+        }
+      }
+    }
+  }
+
+  // Enforce Agy handshake open timeout and running-turn stall timeout.
+  match self.agy {
+    Some(p) if !self.closed_emitted && !p.awaiting_retry => {
+      if self.check_agy_deadlines(sup, p, host_shim::now_ms(), out) {
+        return out
+      }
+    }
+    _ => ()
+  }
+
+  if !self.closed_emitted {
+    match sup.get(self.event_id) {
+      Some(proc) if proc.exited && proc.stdout_eof && proc.stderr_eof => {
+        self.closed_emitted = true
+        self.exit_status = proc.exit_status
+        self.last_stderr_tail = proc.stderr_tail.format()
+        let desc = match proc.exit_status {
+          Some(st) => describe_exit(st)
+          None => "unknown"
+        }
+        let why = if self.last_stderr_tail != "" {
+          desc + ": " + self.last_stderr_tail
+        } else {
+          desc
+        }
+        // If an Agy session exited before opening completed (and not already failed/retrying), surface OpenFailed.
+        match self.agy {
+          Some(p) if !p.open && !p.awaiting_retry && !(p.stage is AgyStage::Failed) => {
+            p.stage = AgyStage::Failed
+            p.open_deadline_ms = 0L
+            p.open_error = Some((FailureReason::Exited, "agy exited (" + why + ")"))
+            out.push(RuntimeEvent::OpenFailed(FailureReason::Exited, "agy exited (" + why + ")"))
+          }
+          _ => ()
+        }
+        // If a turn was active when the child exited, fail the turn cleanly before emitting Closed.
+        if self.busy() {
+          match self.claude {
+            Some(p) => {
+              p.busy = false
+              p.aborting = false
+              p.auth_failure = None
+            }
+            None => ()
+          }
+          match self.codex {
+            Some(p) => {
+              p.busy = false
+              p.aborting = false
+              p.active_turn_id = None
+            }
+            None => ()
+          }
+          match self.agy {
+            Some(p) => {
+              let ended = p.live.end()
+              for k in 0..<ended.length() {
+                out.push(RuntimeEvent::Live(ended[k]))
+              }
+              p.busy = false
+              p.aborting = false
+              p.owner = None
+              p.superseded.clear()
+              p.stall_deadline_ms = 0L
+            }
+            None => ()
+          }
+          out.push(RuntimeEvent::TurnEnded(TurnOutcome::Failed(FailureReason::Exited, why)))
+        }
+        out.push(RuntimeEvent::Closed(why))
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+pub fn AgentSessionHandle::cancel(
+  self : AgentSessionHandle,
+  sup : Supervisor,
+  grace_ms : Int64 = DEFAULT_GRACE_MS,
+  kill_wait_ms : Int64 = DEFAULT_KILL_WAIT_MS,
+) -> Result[CancelOutcome, SupervisorError] {
+  self.closed_emitted = true
+  let res = sup.cancel(self.event_id, grace_ms, kill_wait_ms)
+  cleanup_temp_files(self.temp_files)
+  res
+}
+
+pub fn AgentSessionHandle::close(self : AgentSessionHandle, sup : Supervisor) -> Unit {
+  self.closed_emitted = true
+  sup.close(self.event_id)
+  cleanup_temp_files(self.temp_files)
+}

@@ -148,6 +148,25 @@ struct MeetingFail {
   exhaustion_scope : String
 }
 
+// An in-process pending discard/cancel for `(account, path)`. Row ownership and server-tracked
+// status are read live from committed state (`borrowed_captures`, `asks`, `entries`,
+// `server_acked_occurrences`) rather than cached in a shadow classification enum.
+struct PendingDiscard {
+  account : String
+  path : String
+  mut explicit_change : Bool
+  mut failed : Bool
+  // Set ONLY when a `LocalSlot` cancellation deletion `Discard(e, true)` committed after a valid
+  // 2xx server task receipt arrived while that deletion was in flight.
+  mut restore_discard : Option[comma_protocol::MeetingEntry]
+}
+
+struct UncertainCapture {
+  account : String
+  occ : String
+  path : String
+}
+
 // The journal is one device-wide value. Only one replacement can be outstanding;
 // subsequent commands and sync responses must see its result before making another.
 enum MeetingSaved {
@@ -155,8 +174,9 @@ enum MeetingSaved {
   // (a new occurrence saved, and the earlier one it does not go on with, dismissed)
   Instead(comma_protocol::MeetingEntry, comma_protocol::MeetingEntry)
   Note(String, String)
+  Clear(String, Array[String], Array[String])
   Move(comma_protocol::MeetingEntry, comma_protocol::MeetingEntry)
-  Discard(comma_protocol::MeetingEntry)
+  Discard(comma_protocol::MeetingEntry, Bool)
   Settle(Array[comma_protocol::MeetingEntry])
   Checkpoint
   Quiet
@@ -176,10 +196,14 @@ struct MeetingAsking {
   // Stable across a refused or unanswered transfer. A failed note waits for another command.
   replacement : String
   mut rejected : Option[String]
+  cancelled_paths : Array[String]
+  // Paths whose initial `Note(key, path)` failed or timed out (so disk may still hold `capturePath`).
+  uncertain_paths : Array[String]
 }
 
 struct MeetingKeep {
   batch : Int
+  written_capture : Option[(String, String, String)]
   entries : Array[comma_protocol::MeetingEntry]
   mut then : MeetingSaved
   mut answer : Int
@@ -245,11 +269,32 @@ pub struct MeetingLane {
   mut dirty : Bool
   // A failed finalize can be retried by the person. Never include it in an unrelated write or automatic send.
   unsaved : Map[String, comma_protocol::MeetingEntry]
+  mut started : Bool
+  mut loaded_whole : Bool
   mut load_error : String
   // `account:key` -> the occurrence that owns that key now.
   current : Map[String, String]
   // Only occurrences created here that cannot yet have submitted a finalize. Never restored from disk.
   unsubmitted : Map[String, Bool]
+  // Captures `(account, occ, path)` whose initial `Publish`/`Instead`/`Move`/`Note` failed, timed out,
+  // or lost its session callback so disk may still hold them. Preserved across sign-out / account switch.
+  uncertain_captures : Array[UncertainCapture]
+  // Single source of truth for pending discard/cancel paths `(account, path)` not yet durably resolved on disk.
+  pending_clears : Array[PendingDiscard]
+  // Paths `(account, path)` temporarily borrowed onto a prior Task row by an M2 prompt (`-> prior occ`),
+  // preserved across session switches until Continue hands off ownership or the borrowed path is cleared.
+  borrowed_captures : Map[String, String]
+  // Process-in-memory tombstones for `(account, path)` whose explicit discard is durably confirmed,
+  // preventing late `SavedInterrupted` / `Recover` callbacks from ever resurrecting a discarded recording.
+  discarded_paths : Map[String, Bool]
+  // Process-in-memory record of `(account, capture_path)` already committed into `final_` (including when
+  // `Recover` transcoded to a different `.m4a` source_path), so a racing discard never falsely reports Ok(true).
+  finalized_captures : Map[String, Bool]
+  // Process-in-memory record of occurrences for which a valid 2xx server task receipt was observed
+  // (even if the receipt checkpoint failed or was deferred behind an in-flight journal write and dropped
+  // on sign-out). Never cleared on sign-out or account switch.
+  server_acked_occurrences : Map[String, Bool]
+  server_acked_receipts : Map[String, comma_protocol::MeetingReceipt]
   // Occurrences waiting to send (each once), and whether the send may schedule retries.
   queue : Array[(String, Bool, Bool)]
   mut op : Option[MeetingOp]
@@ -303,9 +348,18 @@ pub fn new_meeting_lane() -> MeetingLane {
     later: [],
     dirty: false,
     unsaved: Map::new(),
+    started: false,
+    loaded_whole: false,
     load_error: "",
     current: Map::new(),
     unsubmitted: Map::new(),
+    uncertain_captures: [],
+    pending_clears: [],
+    borrowed_captures: Map::new(),
+    discarded_paths: Map::new(),
+    finalized_captures: Map::new(),
+    server_acked_occurrences: Map::new(),
+    server_acked_receipts: Map::new(),
     queue: [],
     op: None,
     op_seq: 0,
@@ -476,15 +530,20 @@ pub fn Core::meeting_account(self : Core) -> String {
 
 ///|
 /// What the signed-in account's recording captured to `path` (the meeting `key`'s) is saved as; None once it is, or
-/// where nothing here owns it.
+/// where nothing here owns it (including any path pending discard, failed to clear, or already discarded).
 pub fn Core::meeting_keep_as(self : Core, key : String, path : String) -> Option[MeetingKeepAs] {
   let account = self.meeting_account()
-  if account == "" {
+  if account == "" || (path != "" && self.meeting_path_blocked_from_recovery(account, path)) {
     return None
   }
   let own = self.meeting_occurrence(key)
   for e in self.meeting.entries {
-    if e.account == account && e.final_.is_none() && (e.capture_path == path || (key != "" && e.occurrence_id == own)) {
+    if e.account == account && e.final_.is_none() && !closed_without_audio(e) &&
+      e.action != "discard" && e.action != "dismiss" &&
+      (e.capture_path == path || (key != "" && e.occurrence_id == own)) {
+      if e.capture_path != "" && self.meeting_path_blocked_from_recovery(account, e.capture_path) {
+        return None
+      }
       return Some(MeetingKeepAs::{ key: e.key, app: e.app, started_at: e.started_at, archive_date: e.archive_date, drive: self.meeting_in_drive(e.workspace), listed: self.workspaces.length() > 0 })
     }
   }
@@ -505,6 +564,7 @@ fn Core::meeting_in_drive(self : Core, workspace : Option[(String, String)]) -> 
 
 ///|
 /// The signed-in account's recordings a restart left being captured: (key, the recording's file).
+/// Excludes any recording explicitly discarded, awaiting durable discard commit, or whose clear failed.
 pub fn Core::meeting_interrupted(self : Core) -> Array[(String, String)] {
   let account = self.meeting_account()
   let out : Array[(String, String)] = []
@@ -513,7 +573,8 @@ pub fn Core::meeting_interrupted(self : Core) -> Array[(String, String)] {
   }
   for e in self.meeting.entries {
     if e.account == account && e.final_.is_none() && e.capture_path != "" && !closed_without_audio(e) &&
-      (e.action == "" || e.action == "recording" || e.action == "paused") {
+      (e.action == "" || e.action == "recording" || e.action == "paused") &&
+      !self.meeting_path_blocked_from_recovery(account, e.capture_path) {
       out.push((e.key, e.capture_path))
     }
   }
@@ -574,7 +635,7 @@ let core_uuid_seq : Array[Int64] = [0L]
 
 // A v4 UUID from the core's OS-CSPRNG-seeded random source (`HostInfo.seed`), mixed with a process-global monotonic
 // counter so even test harnesses sharing a fixed seed produce distinct v4 UUIDs across instances.
-fn Core::uuid_v4(self : Core) -> String {
+pub fn Core::uuid_v4(self : Core) -> String {
   core_uuid_seq[0] = core_uuid_seq[0] + 1L
   let salt = core_uuid_seq[0] * 0x9E3779B97F4A7C15L
   let a = hex64(self.next_random() ^ salt)
@@ -593,10 +654,422 @@ fn Core::meeting_uuid(self : Core) -> String {
   id
 }
 
+fn meeting_clear_key(account : String, path : String) -> String {
+  account + "\u{0}" + path
+}
+
+///|
+/// Unified recovery-block check: returns true whenever `(account, path)` is explicitly pending discard,
+/// failed to persist discard (awaiting retry), or already durably confirmed discarded in this process.
+pub fn Core::meeting_path_blocked_from_recovery(self : Core, account : String, path : String) -> Bool {
+  if account == "" || path == "" {
+    return false
+  }
+  let m = self.meeting
+  if m.discarded_paths.contains(meeting_clear_key(account, path)) {
+    return true
+  }
+  for d in m.pending_clears {
+    if d.account == account && d.path == path {
+      return true
+    }
+  }
+  for a in m.asks {
+    if a.at.account == account && a.cancelled_paths.contains(path) {
+      return true
+    }
+  }
+  for l in m.later {
+    match l {
+      MeetingLater::Command(MeetingCmd::Cancelled(acc, p), _) if acc == account && p == path => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn Core::meeting_entry_is_server_tracked(self : Core, e : comma_protocol::MeetingEntry) -> Bool {
+  e.receipt.is_some() || self.meeting.server_acked_occurrences.contains(e.occurrence_id)
+}
+
+fn Core::meeting_mark_server_acked(self : Core, occ : String, rec : Option[comma_protocol::MeetingReceipt]) -> Unit {
+  if occ == "" {
+    return
+  }
+  let m = self.meeting
+  m.server_acked_occurrences.set(occ, true)
+  match rec {
+    Some(r) =>
+      match m.server_acked_receipts.get(occ) {
+        Some(old) => if r.version >= old.version { m.server_acked_receipts.set(occ, r) }
+        None => m.server_acked_receipts.set(occ, r)
+      }
+    None => ()
+  }
+}
+
+fn Core::meeting_is_borrowed_capture(self : Core, account : String, occ : String, path : String) -> Bool {
+  if account == "" || occ == "" || path == "" {
+    return false
+  }
+  if self.meeting.borrowed_captures.get(meeting_clear_key(account, path)) == Some(occ) {
+    return true
+  }
+  for a in self.meeting.asks {
+    if a.at.account == account && a.prior == occ && (a.uncertain_paths.contains(path) || a.cancelled_paths.contains(path)) {
+      return true
+    }
+  }
+  false
+}
+
+fn Core::meeting_path_has_uncertain(self : Core, account : String, path : String) -> Bool {
+  if account == "" || path == "" {
+    return false
+  }
+  for u in self.meeting.uncertain_captures {
+    if u.account == account && u.path == path {
+      return true
+    }
+  }
+  for a in self.meeting.asks {
+    if a.at.account == account && a.uncertain_paths.contains(path) {
+      return true
+    }
+  }
+  false
+}
+
+fn Core::meeting_record_uncertain(self : Core, account : String, occ : String, path : String) -> Unit {
+  if account == "" || path == "" {
+    return
+  }
+  let m = self.meeting
+  for i in 0..<m.uncertain_captures.length() {
+    let u = m.uncertain_captures[i]
+    if u.account == account && u.path == path {
+      let kept_occ = if u.occ != "" { u.occ } else { occ }
+      m.uncertain_captures[i] = UncertainCapture::{ account, occ: kept_occ, path }
+      return
+    }
+  }
+  m.uncertain_captures.push(UncertainCapture::{ account, occ, path })
+}
+
+fn Core::meeting_path_needs_clear(self : Core, account : String, path : String) -> Bool {
+  if account == "" || path == "" {
+    return false
+  }
+  let m = self.meeting
+  for d in m.pending_clears {
+    if d.account == account && d.path == path {
+      return true
+    }
+  }
+  for u in m.uncertain_captures {
+    if u.account == account && u.path == path {
+      return true
+    }
+  }
+  match m.keep {
+    Some(k) =>
+      match k.written_capture {
+        Some((wc_acc, _, wc_path)) if wc_acc == account && wc_path == path => return true
+        _ => ()
+      }
+    None => ()
+  }
+  for e in m.entries {
+    if e.account == account && e.final_.is_none() && e.capture_path == path {
+      return true
+    }
+  }
+  for a in m.asks {
+    if a.at.account == account && a.uncertain_paths.contains(path) {
+      return true
+    }
+  }
+  false
+}
+
+fn Core::meeting_queue_clear(self : Core, account : String, path : String, explicit_change : Bool) -> PendingDiscard {
+  let m = self.meeting
+  if account == "" || path == "" {
+    return PendingDiscard::{ account, path, explicit_change, failed: false, restore_discard: None }
+  }
+  for d in m.pending_clears {
+    if d.account == account && d.path == path {
+      d.explicit_change = d.explicit_change || explicit_change
+      d.failed = false
+      return d
+    }
+  }
+  let created = PendingDiscard::{ account, path, explicit_change, failed: false, restore_discard: None }
+  m.pending_clears.push(created)
+  created
+}
+
+fn Core::meeting_clear_resolved(self : Core, account : String, path : String) -> Unit {
+  if account == "" || path == "" {
+    return
+  }
+  let m = self.meeting
+  let ck = meeting_clear_key(account, path)
+  m.discarded_paths.set(ck, true)
+  m.borrowed_captures.remove(ck)
+  let keep_pc : Array[PendingDiscard] = []
+  for d in m.pending_clears {
+    if !(d.account == account && d.path == path) {
+      keep_pc.push(d)
+    }
+  }
+  m.pending_clears.clear()
+  for d in keep_pc { m.pending_clears.push(d) }
+  let keep_uc : Array[UncertainCapture] = []
+  for u in m.uncertain_captures {
+    if !(u.account == account && u.path == path) {
+      keep_uc.push(u)
+    }
+  }
+  m.uncertain_captures.clear()
+  for u in keep_uc { m.uncertain_captures.push(u) }
+}
+
+// Verifies that committed `m.entries` truly satisfies `d` rather than merely lacking `capture_path`
+// (never treat a path finalized into `final_` or an un-restored `restore_discard` row as resolved).
+fn Core::meeting_intent_satisfied(self : Core, d : PendingDiscard) -> Bool {
+  let m = self.meeting
+  if m.finalized_captures.contains(meeting_clear_key(d.account, d.path)) {
+    return false
+  }
+  for e in m.entries {
+    if e.account != d.account { continue }
+    if e.final_.is_none() && e.capture_path == d.path {
+      return false
+    }
+    match e.final_ {
+      Some(f) if f.source_path == d.path => return false
+      _ => ()
+    }
+    match e.file {
+      Some(fi) if fi.local_file_ref == d.path => return false
+      _ => ()
+    }
+  }
+  match d.restore_discard {
+    Some(restored) =>
+      match self.meeting_find(restored.occurrence_id) {
+        Some(e) =>
+          e.final_.is_none() && e.capture_path == "" &&
+          (e.action == "discard" || e.action == "dismiss" || closed_without_audio(e))
+        None => false
+      }
+    None => true
+  }
+}
+
+// Applies a single `PendingDiscard` to `entries` using live ownership & server-tracked truth.
+// Returns true if `entries` was modified.
+fn Core::meeting_apply_pending_discard(
+  self : Core,
+  entries : Array[comma_protocol::MeetingEntry],
+  d : PendingDiscard,
+  enqueued_ids : Array[String],
+) -> Bool {
+  let m = self.meeting
+  let mut changed = false
+  // 1. Restore step: if a server-tracked row was deleted by an in-flight LocalSlot Discard(e, true),
+  //    ensure its `discard` row is present in `entries` and queued for sync.
+  match d.restore_discard {
+    Some(restored) => {
+      let mut found = false
+      for i in 0..<entries.length() {
+        let e = entries[i]
+        if e.occurrence_id == restored.occurrence_id {
+          found = true
+          if e.final_.is_none() {
+            if !closed_without_audio(e) && e.action != "discard" && e.action != "dismiss" {
+              let updated = meeting_changed(e, "discard", "")
+              entries[i] = updated
+              if !enqueued_ids.contains(updated.occurrence_id) { enqueued_ids.push(updated.occurrence_id) }
+              changed = true
+            } else {
+              if e.capture_path != "" {
+                entries[i] = comma_protocol::MeetingEntry::{ ..e, capture_path: "" }
+                changed = true
+              }
+              if !closed_without_audio(e) {
+                let needs_sync = match e.receipt { Some(r) => r.version < e.version; None => true }
+                if needs_sync && !enqueued_ids.contains(e.occurrence_id) {
+                  enqueued_ids.push(e.occurrence_id)
+                }
+              }
+            }
+          }
+          break
+        }
+      }
+      if !found {
+        entries.push(restored)
+        if !enqueued_ids.contains(restored.occurrence_id) { enqueued_ids.push(restored.occurrence_id) }
+        changed = true
+      }
+    }
+    None => ()
+  }
+  // 2. Live row step: match strictly by `(d.account, d.path)` with `e.final_.is_none()`.
+  let mut i = entries.length()
+  while i > 0 {
+    i = i - 1
+    let e = entries[i]
+    if e.account != d.account || e.final_.is_some() || e.capture_path != d.path {
+      continue
+    }
+    if self.meeting_is_borrowed_capture(d.account, e.occurrence_id, d.path) {
+      for a in m.asks {
+        if a.at.account == d.account && a.prior == e.occurrence_id {
+          if !a.cancelled_paths.contains(d.path) { a.cancelled_paths.push(d.path) }
+          a.rejected = None
+        }
+      }
+      if !m.unsaved.contains(e.occurrence_id) {
+        entries[i] = comma_protocol::MeetingEntry::{ ..e, capture_path: "" }
+        changed = true
+      }
+    } else if self.meeting_entry_is_server_tracked(e) || d.explicit_change {
+      if !closed_without_audio(e) && e.action != "discard" && e.action != "dismiss" {
+        let updated = meeting_changed(e, "discard", "")
+        entries[i] = updated
+        if !enqueued_ids.contains(updated.occurrence_id) {
+          enqueued_ids.push(updated.occurrence_id)
+        }
+        changed = true
+      } else {
+        entries[i] = comma_protocol::MeetingEntry::{ ..e, capture_path: "" }
+        changed = true
+        if !closed_without_audio(e) {
+          let needs_sync = match e.receipt { Some(r) => r.version < e.version; None => true }
+          if needs_sync && !enqueued_ids.contains(e.occurrence_id) {
+            enqueued_ids.push(e.occurrence_id)
+          }
+        }
+      }
+    } else {
+      let _ = entries.remove(i)
+      changed = true
+    }
+  }
+  changed
+}
+
+fn Core::meeting_drive_clears(self : Core) -> Unit {
+  let m = self.meeting
+  if m.keep.is_some() || self.meeting_journal_unready() != "" || m.account == "" {
+    return
+  }
+  let account = m.account
+  let active : Array[PendingDiscard] = []
+  for d in m.pending_clears {
+    if d.account == account && !d.failed {
+      active.push(d)
+    }
+  }
+  if active.length() == 0 {
+    return
+  }
+  let next = m.entries.copy()
+  let enqueued_ids : Array[String] = []
+  let to_write_paths : Array[String] = []
+  let resolved_paths : Array[String] = []
+  for d in active {
+    let changed = self.meeting_apply_pending_discard(next, d, enqueued_ids)
+    let has_uncertain = self.meeting_path_has_uncertain(d.account, d.path)
+    if changed || has_uncertain {
+      to_write_paths.push(d.path)
+    } else if self.meeting_intent_satisfied(d) {
+      resolved_paths.push(d.path)
+    } else {
+      d.failed = true
+    }
+  }
+  for p in resolved_paths {
+    self.meeting_clear_resolved(account, p)
+  }
+  if to_write_paths.length() > 0 {
+    self.meeting_write(next, MeetingSaved::Clear(account, to_write_paths, enqueued_ids))
+  } else {
+    for id in enqueued_ids {
+      self.meeting_enqueue(id, true)
+    }
+  }
+}
+
+// Merges any pending `restore_discard` rows (excluding `skip_occ` and deduplicating by `occurrence_id`)
+// into `entries`. Used by both capacity checks (`meeting_enter`) and every journal write (`meeting_write`)
+// so the journal never exceeds `MEETING_JOURNAL_MAX` and deleting another entry never erases a pending restore.
+fn Core::meeting_merge_restored(
+  self : Core,
+  entries : Array[comma_protocol::MeetingEntry],
+  skip_occ : String,
+) -> Array[comma_protocol::MeetingEntry] {
+  let mut out = entries
+  let mut copied = false
+  for d in self.meeting.pending_clears {
+    match d.restore_discard {
+      Some(restored) if restored.occurrence_id != skip_occ => {
+        let mut present = false
+        for e in out {
+          if e.occurrence_id == restored.occurrence_id {
+            present = true
+            break
+          }
+        }
+        if !present {
+          if !copied {
+            out = out.copy()
+            copied = true
+          }
+          out.push(restored)
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
 fn Core::meeting_write(self : Core, entries : Array[comma_protocol::MeetingEntry], then : MeetingSaved) -> Unit {
-  let text = comma_protocol::encode_meeting_journal(entries)
+  if self.meeting_journal_unready() != "" {
+    return
+  }
+  // Preserve every unrelated pending `restore_discard` row across all journal writes (including deleting
+  // another meeting B via `Cancelled(B)` or `DiscardPending(B)`), excluding only the deleted row itself.
+  let skip_occ = match then {
+    MeetingSaved::Discard(deleted, _) => deleted.occurrence_id
+    _ => ""
+  }
+  let write_entries = self.meeting_merge_restored(entries, skip_occ)
+  let written_capture : Option[(String, String, String)] = match then {
+    MeetingSaved::Publish(e) | MeetingSaved::Instead(e, _) | MeetingSaved::Move(e, _) =>
+      if e.account != "" && e.capture_path != "" { Some((e.account, e.occurrence_id, e.capture_path)) } else { None }
+    MeetingSaved::Note(key, path) =>
+      if path == "" {
+        None
+      } else {
+        let mut found : Option[(String, String, String)] = None
+        for a in self.meeting.asks {
+          if a.key == key && a.at.account != "" {
+            found = Some((a.at.account, a.prior, path))
+            break
+          }
+        }
+        found
+      }
+    _ => None
+  }
+  let text = comma_protocol::encode_meeting_journal(write_entries)
   let batch = self.keep_batch([StoreOp::Put(comma_protocol::MEETING_JOURNAL_KEY, text)])
-  self.meeting.keep = Some(MeetingKeep::{ batch, entries, then, answer: -1 })
+  self.meeting.keep = Some(MeetingKeep::{ batch, written_capture, entries: write_entries, then, answer: -1 })
   // The recorder treats a previous "synced" as success for this stop, and None as a missing recording.
   match then {
     MeetingSaved::Publish(e) if e.final_.is_some() => self.meeting_show(e, "saving", "")
@@ -607,6 +1080,9 @@ fn Core::meeting_write(self : Core, entries : Array[comma_protocol::MeetingEntry
 // Archive notifications and retry metadata are best effort (tasks.ts Effect.ignore).
 // Coalesce them behind a pending replacement, never overwrite it with the old journal.
 fn Core::meeting_persist(self : Core) -> Unit {
+  if self.meeting_journal_unready() != "" {
+    return
+  }
   if self.meeting.keep.is_some() {
     self.meeting.dirty = true
   } else {
@@ -615,6 +1091,9 @@ fn Core::meeting_persist(self : Core) -> Unit {
 }
 
 fn Core::meeting_save_entry(self : Core, entry : comma_protocol::MeetingEntry, then : MeetingSaved) -> Unit {
+  if self.meeting_journal_unready() != "" {
+    return
+  }
   let next = self.meeting.entries.copy()
   for i in 0..<next.length() {
     if next[i].occurrence_id == entry.occurrence_id {
@@ -657,6 +1136,14 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
     self.meeting_bump()
     self.meeting_reap()
     // (the same account in another session: what waits to be saved or sent goes on in this one, tasks.ts `#sync`)
+    if account != "" {
+      // Allow pending clears for the signed-in account to retry cleanly on fresh session / re-login.
+      for intent in m.pending_clears {
+        if intent.account == account {
+          intent.failed = false
+        }
+      }
+    }
     if !same {
       let cancellations : Array[MeetingLater] = []
       for l in m.later {
@@ -668,18 +1155,49 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
       m.queue.clear()
       m.states.clear()
       m.unsubmitted.clear()
-      // Drop the former session's continuation. Only the device snapshot survives:
-      // a successful deletion must not be undone by the next account's first write.
-      match m.keep { Some(k) => k.then = MeetingSaved::Quiet; None => () }
+      // Drop the former session's continuation, but preserve in-flight `Clear` / `Discard` completions and
+      // record any in-flight capture write with its exact `(account, occ, path)` so re-login never loses discard intent.
+      match m.keep {
+        Some(k) =>
+          match k.then {
+            MeetingSaved::Clear(_, _, _) | MeetingSaved::Discard(_, true) => ()
+            _ => {
+              match k.written_capture {
+                Some((wc_acc, wc_occ, wc_path)) => self.meeting_record_uncertain(wc_acc, wc_occ, wc_path)
+                None => ()
+              }
+              k.then = MeetingSaved::Quiet
+            }
+          }
+        None => ()
+      }
+    }
+    if m.keep.is_none() && account != "" {
+      self.meeting_drive_clears()
     }
   }
   let k = match m.keep { Some(k) => k; None => return }
   let ok = match self.take_kept(k.batch) { Some(ok) => ok; None => return }
   m.keep = None
+  if self.meeting_journal_unready() != "" {
+    m.dirty = false
+    self.meeting_bump()
+    return
+  }
+  let post_enqueue : Array[String] = []
   if ok {
+    // Atomic M2 handoff commit: independent of whether `SignOut` downgraded `k.then` to `Quiet`,
+    // once a `Continue` write commits, the capture path is no longer borrowed onto `prior`.
+    if k.answer >= 0 {
+      match k.written_capture {
+        Some((wc_acc, _, wc_path)) => m.borrowed_captures.remove(meeting_clear_key(wc_acc, wc_path))
+        None => ()
+      }
+    }
     match k.then {
-      MeetingSaved::Publish(e) | MeetingSaved::Instead(e, _) =>
+      MeetingSaved::Publish(e) | MeetingSaved::Instead(e, _) => {
         if self.meeting_find(e.occurrence_id).is_none() { m.unsubmitted.set(e.occurrence_id, true) }
+      }
       MeetingSaved::Move(e, old) => {
         m.unsubmitted.set(e.occurrence_id, true)
         for key in m.current.keys() {
@@ -688,7 +1206,46 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
       }
       _ => ()
     }
+    // Record any capture_path that just transitioned into `final_` (including transcoded `.m4a` recovery)
+    // so a racing discard/cancel can never falsely report `Ok(true)`.
+    for old_e in m.entries {
+      if old_e.final_.is_none() && old_e.capture_path != "" {
+        for new_e in k.entries {
+          if new_e.occurrence_id == old_e.occurrence_id && new_e.final_.is_some() {
+            m.finalized_captures.set(meeting_clear_key(old_e.account, old_e.capture_path), true)
+            break
+          }
+        }
+      }
+    }
     m.entries = k.entries
+    m.uncertain_captures.clear()
+    // Only resolve pending discards genuinely satisfied by the newly committed snapshot.
+    let still_pending : Array[PendingDiscard] = []
+    for d in m.pending_clears {
+      if self.meeting_intent_satisfied(d) {
+        let ck = meeting_clear_key(d.account, d.path)
+        m.discarded_paths.set(ck, true)
+        m.borrowed_captures.remove(ck)
+        match d.restore_discard {
+          Some(restored) if d.account == self.meeting_account() =>
+            match self.meeting_find(restored.occurrence_id) {
+              Some(e) if !closed_without_audio(e) => {
+                let needs_sync = match e.receipt { Some(r) => r.version < e.version; None => true }
+                if needs_sync && !post_enqueue.contains(restored.occurrence_id) {
+                  post_enqueue.push(restored.occurrence_id)
+                }
+              }
+              _ => ()
+            }
+          _ => ()
+        }
+      } else {
+        still_pending.push(d)
+      }
+    }
+    m.pending_clears.clear()
+    for d in still_pending { m.pending_clears.push(d) }
     if k.answer >= 0 {
       for i in 0..<m.asks.length() {
         if m.asks[i].id == k.answer {
@@ -709,7 +1266,7 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
       }
       for id in m.unsaved.keys() {
         match self.meeting_find(id) {
-          Some(e) if e.final_.is_none() => ()
+          Some(e) if e.final_.is_none() && e.action != "discard" && e.action != "dismiss" && !closed_without_audio(e) => ()
           _ => {
             m.unsaved.remove(id)
             m.pending_errors.remove(id)
@@ -725,6 +1282,23 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
         self.meeting_show(e, "pending", "")
         self.meeting_enqueue(e.occurrence_id, true)
       } else {
+        if e.capture_path != "" {
+          self.meeting_record_uncertain(e.account, e.occurrence_id, e.capture_path)
+        }
+        if e.action == "discard" || e.action == "dismiss" {
+          let cur_path = match self.meeting_find(e.occurrence_id) { Some(cur) => cur.capture_path; None => "" }
+          for d in m.pending_clears {
+            if d.account == e.account {
+              let matches_restore = match d.restore_discard {
+                Some(r) => r.occurrence_id == e.occurrence_id
+                None => false
+              }
+              if matches_restore || (cur_path != "" && d.path == cur_path) {
+                d.failed = true
+              }
+            }
+          }
+        }
         self.meeting_save_error(e)
       }
     MeetingSaved::Instead(e, gone) =>
@@ -734,14 +1308,109 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
         self.meeting_enqueue(gone.occurrence_id, true)
         self.meeting_enqueue(e.occurrence_id, true)
       } else {
+        if e.capture_path != "" {
+          self.meeting_record_uncertain(e.account, e.occurrence_id, e.capture_path)
+        }
         self.meeting_save_error(e)
       }
     MeetingSaved::Note(key, path) =>
-      if !ok {
+      if ok {
         for a in m.asks {
-          if a.key == key { a.rejected = Some(path) }
+          if a.key == key {
+            if path == "" {
+              for p in a.cancelled_paths {
+                self.meeting_clear_resolved(a.at.account, p)
+              }
+              for p in a.uncertain_paths {
+                self.meeting_clear_resolved(a.at.account, p)
+              }
+              a.uncertain_paths.clear()
+              a.rejected = None
+            } else {
+              let kept : Array[String] = []
+              for p in a.uncertain_paths {
+                if p != path { kept.push(p) }
+              }
+              a.uncertain_paths.clear()
+              for p in kept { a.uncertain_paths.push(p) }
+            }
+          }
+        }
+      } else {
+        for a in m.asks {
+          if a.key == key {
+            a.rejected = Some(path)
+            if path != "" {
+              if !a.uncertain_paths.contains(path) {
+                a.uncertain_paths.push(path)
+              }
+              if a.at.account != "" {
+                m.borrowed_captures.set(meeting_clear_key(a.at.account, path), a.prior)
+                self.meeting_record_uncertain(a.at.account, a.prior, path)
+              }
+            } else {
+              for p in a.cancelled_paths {
+                for intent in m.pending_clears {
+                  if intent.account == a.at.account && intent.path == p {
+                    intent.failed = true
+                  }
+                }
+              }
+            }
+          }
         }
         self.meeting_say(key, MEETING_SAVE_ERROR)
+      }
+    MeetingSaved::Clear(acc, paths, enqueued_ids) =>
+      if ok {
+        for p in paths {
+          for d in m.pending_clears {
+            if d.account == acc && d.path == p {
+              d.failed = true
+            }
+          }
+        }
+        for a in m.asks {
+          if a.at.account == acc {
+            let kept : Array[String] = []
+            for p in a.uncertain_paths {
+              if !paths.contains(p) { kept.push(p) }
+            }
+            a.uncertain_paths.clear()
+            for p in kept { a.uncertain_paths.push(p) }
+            if a.rejected == Some("") { a.rejected = None }
+          }
+        }
+        if acc == self.meeting_account() {
+          for id in enqueued_ids {
+            if !post_enqueue.contains(id) {
+              post_enqueue.push(id)
+            }
+          }
+        }
+      } else {
+        for p in paths {
+          let stored = self.meeting_queue_clear(acc, p, false)
+          stored.failed = true
+          match m.borrowed_captures.get(meeting_clear_key(acc, p)) {
+            Some(prior) => {
+              for a in m.asks {
+                if a.at.account == acc && a.prior == prior {
+                  a.rejected = Some("")
+                  self.meeting_say(a.key, MEETING_SAVE_ERROR)
+                }
+              }
+            }
+            None => {
+              for a in m.asks {
+                if a.at.account == acc && (a.uncertain_paths.contains(p) || a.cancelled_paths.contains(p)) {
+                  a.rejected = Some("")
+                  self.meeting_say(a.key, MEETING_SAVE_ERROR)
+                }
+              }
+            }
+          }
+        }
       }
     MeetingSaved::Move(e, old) =>
       if ok {
@@ -752,13 +1421,62 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
         self.meeting_show(e, "pending", "")
         self.meeting_enqueue(e.occurrence_id, true)
       } else {
+        if e.capture_path != "" {
+          self.meeting_record_uncertain(e.account, e.occurrence_id, e.capture_path)
+        }
         self.meeting_save_error(old)
       }
-    MeetingSaved::Discard(e) =>
+    MeetingSaved::Discard(e, from_cancel) =>
       if ok {
-        if self.meeting_occurrence(e.key) == "" { m.states.remove(e.key) }
-        self.meeting_discard_saved(e.occurrence_id)
+        if from_cancel && self.meeting_entry_is_server_tracked(e) {
+          // A valid 2xx server task receipt arrived for `e.occurrence_id` while this `LocalSlot`
+          // cancellation deletion was in flight: never physically drop the server-tracked row or clear `m.op`.
+          // Attach any cached receipt, build `discarded` (`version + 1`, empty `capture_path`), store it on
+          // `PendingDiscard.restore_discard` so retries / subsequent writes never lose it, and issue one
+          // bounded follow-up `Clear` write.
+          let base_e = match (e.receipt, m.server_acked_receipts.get(e.occurrence_id)) {
+            (None, Some(r)) => comma_protocol::MeetingEntry::{ ..e, receipt: Some(r) }
+            _ => e
+          }
+          let discarded = meeting_changed(base_e, "discard", "")
+          let next = m.entries.copy()
+          let mut replaced = false
+          for i in 0..<next.length() {
+            if next[i].occurrence_id == discarded.occurrence_id {
+              next[i] = discarded
+              replaced = true
+              break
+            }
+          }
+          if !replaced {
+            next.push(discarded)
+          }
+          let paths : Array[String] = if e.capture_path != "" {
+            let d = self.meeting_queue_clear(e.account, e.capture_path, false)
+            d.restore_discard = Some(discarded)
+            d.failed = false
+            [e.capture_path]
+          } else {
+            []
+          }
+          self.meeting_write(next, MeetingSaved::Clear(e.account, paths, [e.occurrence_id]))
+        } else {
+          if e.capture_path != "" {
+            self.meeting_clear_resolved(e.account, e.capture_path)
+          }
+          if e.account == self.meeting_account() && self.meeting_occurrence(e.key) == "" {
+            m.states.remove(e.key)
+          }
+          self.meeting_discard_saved(e.occurrence_id)
+        }
       } else {
+        if e.capture_path != "" {
+          for d in m.pending_clears {
+            if d.account == e.account && d.path == e.capture_path {
+              d.failed = true
+            }
+          }
+        }
         self.meeting_save_error(e)
       }
     MeetingSaved::Settle(stale) => {
@@ -777,6 +1495,9 @@ fn Core::meeting_persist_settle(self : Core) -> Unit {
         }
       }
     MeetingSaved::Quiet => ()
+  }
+  for id in post_enqueue {
+    self.meeting_enqueue(id, true)
   }
   self.meeting_bump()
   self.meeting_go_on()
@@ -839,13 +1560,21 @@ fn Core::meeting_waiting_path(self : Core, key : String, saved : String) -> Stri
 // The earlier meeting owns the recording until an answer is durable. Compare against the committed
 // entry, never a note issued but not yet acknowledged. One failed write cannot spin the journal.
 fn Core::meeting_note_capture(self : Core) -> Unit {
-  if self.meeting.keep.is_some() { return }
+  if self.meeting.keep.is_some() || self.meeting_journal_unready() != "" { return }
   for a in self.meeting.asks {
     let e = match self.meeting_find(a.prior) { Some(e) => e; None => continue }
-    let path = self.meeting_waiting_path(a.key, e.capture_path)
+    let initial = if a.cancelled_paths.contains(e.capture_path) || self.meeting_path_blocked_from_recovery(a.at.account, e.capture_path) { "" } else { e.capture_path }
+    let mut path = self.meeting_waiting_path(a.key, initial)
+    if path != "" && self.meeting_path_blocked_from_recovery(a.at.account, path) {
+      path = ""
+    }
     if a.rejected == Some(path) { continue }
-    if e.final_.is_none() && e.capture_path != path && !closed_without_audio(e) &&
+    let needs_clear = path == "" && a.uncertain_paths.length() > 0
+    if e.final_.is_none() && (e.capture_path != path || needs_clear) && !closed_without_audio(e) &&
       e.action != "dismiss" && e.action != "discard" {
+      if path != "" && a.at.account != "" {
+        self.meeting.borrowed_captures.set(meeting_clear_key(a.at.account, path), a.prior)
+      }
       self.meeting_save_entry(comma_protocol::MeetingEntry::{ ..e, capture_path: path }, MeetingSaved::Note(a.key, path))
       return
     }
@@ -855,6 +1584,10 @@ fn Core::meeting_note_capture(self : Core) -> Unit {
 ///|
 /// The worker must not open the file before the journal owns it. A pending local batch needs no HTTP answer.
 pub fn Core::meeting_capture_ready(self : Core, key : String, path : String) -> Result[Bool, String] {
+  let why = self.meeting_journal_unready()
+  if why != "" {
+    return Err(why)
+  }
   let account = self.meeting_account()
   let mut owner = self.meeting_occurrence(key)
   for a in self.meeting.asks {
@@ -889,9 +1622,206 @@ pub fn Core::meeting_capture_ready(self : Core, key : String, path : String) -> 
   }
 }
 
+///|
+/// Whether an explicit discard of `(account, key, path)` is durably committed in the device journal:
+/// - `Ok(true)`: committed entries contain no active capture for `path` and no unclosed entry for `key`,
+///   and no in-flight write will re-introduce `capture_path == path`.
+/// - `Ok(false)`: a journal write or queued discard is still in flight.
+/// - `Err(why)`: the journal is unreadable or persisting the discard failed.
+pub fn Core::meeting_discard_ready(self : Core, account : String, key : String, path : String) -> Result[Bool, String] {
+  let why = self.meeting_journal_unready()
+  if why != "" {
+    return Err(why)
+  }
+  if account == "" {
+    return Ok(true)
+  }
+  let owner = if key != "" { self.meeting.current.get(account + ":" + key).unwrap_or("") } else { "" }
+  // Pure read-only check: never confirm discard while a matching `PendingDiscard` is still unresolved.
+  for d in self.meeting.pending_clears {
+    let matches = if d.account != account {
+      false
+    } else if path != "" {
+      d.path == path
+    } else if key == "" {
+      true
+    } else if owner != "" {
+      let restore_match = match d.restore_discard { Some(r) => r.occurrence_id == owner; None => false }
+      let entry_match = match self.meeting_find(owner) { Some(e) => e.capture_path != "" && e.capture_path == d.path; None => false }
+      restore_match || entry_match
+    } else {
+      let restore_key_match = match d.restore_discard { Some(r) => r.key == key; None => false }
+      let mut ask_match = false
+      for a in self.meeting.asks {
+        if a.at.account == account && a.key == key {
+          if a.uncertain_paths.contains(d.path) || a.cancelled_paths.contains(d.path) {
+            ask_match = true
+            break
+          }
+          match self.meeting_find(a.prior) {
+            Some(e) if e.capture_path == d.path => { ask_match = true; break }
+            _ => ()
+          }
+        }
+      }
+      restore_key_match || ask_match
+    }
+    if matches {
+      if d.failed {
+        return Err(MEETING_SAVE_ERROR)
+      }
+      return Ok(false)
+    }
+  }
+  // Never confirm discard if `path` was erroneously finalized instead of discarded.
+  if path != "" {
+    if self.meeting.finalized_captures.contains(meeting_clear_key(account, path)) {
+      return Err(MEETING_SAVE_ERROR)
+    }
+    for e in self.meeting.entries {
+      if e.account != account { continue }
+      match e.final_ {
+        Some(f) if f.source_path == path => return Err(MEETING_SAVE_ERROR)
+        _ => ()
+      }
+      match e.file {
+        Some(fi) if fi.local_file_ref == path => return Err(MEETING_SAVE_ERROR)
+        _ => ()
+      }
+    }
+  }
+  // When an M2 resume question stands for `(account, key)`, judge strictly by whether the capture
+  // path clearance is durable so empty-path `Change(key, "discard", "")` waiting in `later` for the
+  // user's reply does not block discard completion or mask a failed clear (`a.rejected == Some("")`).
+  for a in self.meeting.asks {
+    if a.key == key && a.at.account == account {
+      for l in self.meeting.later {
+        match l {
+          MeetingLater::Command(MeetingCmd::Capture(k, _, _, _, p), at) if at.account == account && ((key != "" && k == key) || (path != "" && p == path)) => return Ok(false)
+          MeetingLater::Command(MeetingCmd::Change(k, _, p), at) if at.account == account && p != "" && ((key != "" && k == key) || (path != "" && p == path)) => return Ok(false)
+          MeetingLater::Command(MeetingCmd::Cancelled(acc, p), _) if acc == account && path != "" && p == path => return Ok(false)
+          _ => ()
+        }
+      }
+      match self.meeting.keep {
+        Some(k) => {
+          if path != "" {
+            for e in k.entries {
+              if e.account == account && e.capture_path == path {
+                return Ok(false)
+              }
+            }
+          }
+          match k.then {
+            MeetingSaved::Note(k_key, _) if k_key == a.key => return Ok(false)
+            MeetingSaved::Discard(e, _) if e.account == account && (e.key == key || (path != "" && e.capture_path == path)) => return Ok(false)
+            MeetingSaved::Publish(e) if e.account == account && e.key == key && (e.action == "discard" || e.action == "dismiss") => return Ok(false)
+            _ => ()
+          }
+        }
+        None => ()
+      }
+      if a.rejected == Some("") {
+        return Err(MEETING_SAVE_ERROR)
+      }
+      match self.meeting_find(a.prior) {
+        Some(e) if e.capture_path != "" && (path == "" || e.capture_path == path) => return Ok(false)
+        _ => ()
+      }
+      if (path != "" && a.uncertain_paths.contains(path)) || (path == "" && a.uncertain_paths.length() > 0) {
+        return Err(MEETING_SAVE_ERROR)
+      }
+      return Ok(true)
+    }
+  }
+  for l in self.meeting.later {
+    match l {
+      MeetingLater::Command(MeetingCmd::Capture(k, _, _, _, p), at) if at.account == account && ((key != "" && k == key) || (path != "" && p == path)) => return Ok(false)
+      MeetingLater::Command(MeetingCmd::Change(k, _, p), at) if at.account == account && ((key != "" && k == key) || (path != "" && p == path)) => return Ok(false)
+      MeetingLater::Command(MeetingCmd::Cancelled(acc, p), _) if acc == account && path != "" && p == path => return Ok(false)
+      _ => ()
+    }
+  }
+  let mut keep_pending = false
+  match self.meeting.keep {
+    Some(k) => {
+      if path != "" {
+        for e in k.entries {
+          if e.account == account && e.capture_path == path {
+            return Ok(false)
+          }
+        }
+      }
+      match k.then {
+        MeetingSaved::Publish(e) if e.account == account && e.key == key && (e.action == "discard" || e.action == "dismiss") => keep_pending = true
+        MeetingSaved::Discard(e, _) if e.account == account && (e.key == key || (path != "" && e.capture_path == path)) => keep_pending = true
+        MeetingSaved::Note(k_key, "") if k_key == key => keep_pending = true
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  let mut still_active = false
+  for e in self.meeting.entries {
+    if e.account != account { continue }
+    if path != "" && e.capture_path == path && e.final_.is_none() && !closed_without_audio(e) && e.action != "discard" && e.action != "dismiss" {
+      still_active = true
+    }
+    if owner != "" && e.occurrence_id == owner && e.final_.is_none() && !closed_without_audio(e) && e.action != "discard" && e.action != "dismiss" &&
+      (e.action == "recording" || e.action == "paused" || (if path == "" { e.capture_path != "" } else { e.capture_path == path })) {
+      still_active = true
+    }
+  }
+  for uc in self.meeting.uncertain_captures {
+    let uc_matches = if uc.account != account {
+      false
+    } else if path != "" {
+      uc.path == path
+    } else if key == "" {
+      true
+    } else if owner != "" {
+      uc.occ == owner
+    } else {
+      let mut ask_match = false
+      for a in self.meeting.asks {
+        if a.at.account == account && a.key == key &&
+          (a.prior == uc.occ || a.uncertain_paths.contains(uc.path) || a.cancelled_paths.contains(uc.path)) {
+          ask_match = true
+          break
+        }
+      }
+      ask_match
+    }
+    if uc_matches {
+      still_active = true
+    }
+  }
+  if !still_active {
+    return if keep_pending { Ok(false) } else { Ok(true) }
+  }
+  if self.meeting.keep.is_some() {
+    return Ok(false)
+  }
+  for l in self.meeting.later {
+    match l {
+      MeetingLater::Command(MeetingCmd::Change(k, act, _), at) if k == key && at.account == account && (act == "discard" || act == "dismiss") => return Ok(false)
+      MeetingLater::Command(MeetingCmd::Cancelled(acc, p), _) if acc == account && p == path && path != "" => return Ok(false)
+      _ => ()
+    }
+  }
+  match self.meeting_state(key) {
+    Some(s) if s.error != "" => Err(s.error)
+    _ => Err(MEETING_SAVE_ERROR)
+  }
+}
+
 // What waited for the journal, or for an answer, in its turn; then what is to be sent.
 fn Core::meeting_go_on(self : Core) -> Unit {
   let m = self.meeting
+  if self.meeting_journal_unready() != "" {
+    m.dirty = false
+    return
+  }
   while m.keep.is_none() {
     let i = self.meeting_ready_at()
     if i < 0 { break }
@@ -902,6 +1832,7 @@ fn Core::meeting_go_on(self : Core) -> Unit {
     }
   }
   self.meeting_note_capture()
+  self.meeting_drive_clears()
   if m.keep.is_some() { return }
   if m.dirty {
     m.dirty = false
@@ -933,15 +1864,62 @@ fn Core::meeting_get(self : Core, key : String) -> Option[comma_protocol::Meetin
   }
 }
 
+let MEETING_LOAD_ERROR : String = "Saved meeting sync data could not be read. Restore the meeting journal before recording. Existing files are in Recordings."
+
+fn Core::meeting_journal_unready(self : Core) -> String {
+  if self.meeting.load_error != "" {
+    self.meeting.load_error
+  } else if !self.meeting.loaded_whole {
+    MEETING_LOAD_ERROR
+  } else {
+    ""
+  }
+}
+
 // The journal from the device's store, at start (tasks.ts `#load`).
-fn Core::meeting_start(self : Core, entries : Array[(String, String)]) -> Unit {
+// Strictly one-shot cold-start load matching `Core::on_start`: rejects partial (`!store_whole` /
+// `STORE_UNREAD_ENTRY`) or corrupt reads so subsequent commands cannot overwrite existing accounts'
+// entries with an empty snapshot. Recovery from an unreadable cold start happens on a fresh `Core`
+// startup/restart once the backing store is readable again.
+fn Core::meeting_start(self : Core, entries : Array[(String, String)], store_whole : Bool) -> Unit {
+  if self.meeting.started {
+    return
+  }
+  self.meeting.started = true
+  let mut whole = store_whole
+  let mut raw : Option[String] = None
   for kv in entries {
-    if kv.0 == comma_protocol::MEETING_JOURNAL_KEY {
-      match comma_protocol::decode_meeting_journal(kv.1) {
-        Ok(xs) => self.meeting.entries = xs
-        Err(_) =>
-          self.meeting.load_error = "Saved meeting sync data could not be read. Restore the meeting journal before recording. Existing files are in Recordings."
+    if kv.0 == STORE_UNREAD_ENTRY {
+      whole = false
+    } else if kv.0 == comma_protocol::MEETING_JOURNAL_KEY {
+      raw = Some(kv.1)
+    }
+  }
+  if !whole {
+    self.meeting.loaded_whole = false
+    self.meeting.load_error = MEETING_LOAD_ERROR
+    self.meeting.dirty = false
+    self.meeting_bump()
+    return
+  }
+  match raw {
+    Some(text) =>
+      match comma_protocol::decode_meeting_journal(text) {
+        Ok(xs) => {
+          self.meeting.entries = xs
+          self.meeting.loaded_whole = true
+          self.meeting.load_error = ""
+        }
+        Err(_) => {
+          self.meeting.loaded_whole = false
+          self.meeting.load_error = MEETING_LOAD_ERROR
+          self.meeting.dirty = false
+        }
       }
+    None => {
+      self.meeting.entries = []
+      self.meeting.loaded_whole = true
+      self.meeting.load_error = ""
     }
   }
   self.meeting_bump()
@@ -949,8 +1927,9 @@ fn Core::meeting_start(self : Core, entries : Array[(String, String)]) -> Unit {
 
 // Why the lane cannot take a meeting now ("" it can).
 fn Core::meeting_unready(self : Core) -> String {
-  if self.meeting.load_error != "" {
-    return self.meeting.load_error
+  let why = self.meeting_journal_unready()
+  if why != "" {
+    return why
   }
   if self.meeting_account() == "" {
     return "Sign in to sync this meeting."
@@ -994,6 +1973,74 @@ fn Core::meeting_at(self : Core, c : MeetingCmd, at : MeetingAt) -> Unit {
               }
             }
           }
+          // An explicit discard supersedes any queued capture path for this meeting so a later replay
+          // (such as answering an M2 continuity prompt) can never write the discarded path back to disk.
+          MeetingCmd::Change(key, act, _) if act == "discard" || act == "dismiss" => {
+            for i in 0..<self.meeting.later.length() {
+              match self.meeting.later[i] {
+                MeetingLater::Command(MeetingCmd::Change(k, prev_act, p), lat) if k == key && lat.account == at.account && p != "" && prev_act != "discard" && prev_act != "dismiss" => {
+                  for a in self.meeting.asks {
+                    if a.key == key && a.at.account == at.account && !a.cancelled_paths.contains(p) {
+                      a.cancelled_paths.push(p)
+                    }
+                  }
+                  self.meeting.later[i] = MeetingLater::Command(MeetingCmd::Change(k, prev_act, ""), lat)
+                }
+                MeetingLater::Command(MeetingCmd::Capture(k, app, off, zh, p), lat) if k == key && lat.account == at.account && p != "" => {
+                  for a in self.meeting.asks {
+                    if a.key == key && a.at.account == at.account && !a.cancelled_paths.contains(p) {
+                      a.cancelled_paths.push(p)
+                    }
+                  }
+                  self.meeting.later[i] = MeetingLater::Command(MeetingCmd::Enter(k, app, off, zh), lat)
+                }
+                _ => ()
+              }
+            }
+            for a in self.meeting.asks {
+              if a.key == key && a.at.account == at.account {
+                if a.rejected == Some("") { a.rejected = None }
+                for p in a.uncertain_paths {
+                  self.meeting.borrowed_captures.set(meeting_clear_key(at.account, p), a.prior)
+                  let _ = self.meeting_queue_clear(at.account, p, true)
+                }
+                match self.meeting_find(a.prior) {
+                  Some(e) if e.capture_path != "" => {
+                    self.meeting.borrowed_captures.set(meeting_clear_key(at.account, e.capture_path), a.prior)
+                    let _ = self.meeting_queue_clear(at.account, e.capture_path, true)
+                  }
+                  _ => ()
+                }
+              }
+            }
+            match self.meeting_get(key) {
+              Some(e) if e.account == at.account && e.final_.is_none() && e.capture_path != "" => {
+                let _ = self.meeting_queue_clear(at.account, e.capture_path, true)
+              }
+              _ => ()
+            }
+            match self.meeting.keep {
+              Some(k) =>
+                match k.then {
+                  MeetingSaved::Publish(e) | MeetingSaved::Instead(e, _) | MeetingSaved::Move(e, _)
+                    if e.account == at.account && e.key == key && e.final_.is_none() && e.capture_path != "" => {
+                      let _ = self.meeting_queue_clear(at.account, e.capture_path, true)
+                    }
+                  _ => ()
+                }
+              None => ()
+            }
+          }
+          MeetingCmd::Cancelled(acc, p) => {
+            if p != "" && self.meeting_path_needs_clear(acc, p) {
+              let _ = self.meeting_queue_clear(acc, p, false)
+            }
+            for a in self.meeting.asks {
+              if a.at.account == acc && (a.rejected == Some("") || a.rejected == Some(p)) {
+                a.rejected = None
+              }
+            }
+          }
           _ => ()
         }
         self.meeting.later.push(MeetingLater::Command(c, at))
@@ -1021,7 +2068,10 @@ fn Core::meeting_at(self : Core, c : MeetingCmd, at : MeetingAt) -> Unit {
     MeetingCmd::Settle(live, known, deferred) => self.meeting_settle(live, known, deferred)
     MeetingCmd::Present(meetings) => self.meeting_present(meetings)
     MeetingCmd::Continue(id, same) => self.meeting_continue(id, same)
-    MeetingCmd::OutputWritten(id, ok) => self.meeting_output_written(id, ok)
+    MeetingCmd::OutputWritten(id, ok) =>
+      if self.meeting_journal_unready() == "" {
+        self.meeting_output_written(id, ok)
+      }
     MeetingCmd::SyncCloudBot => {
       self.meeting.cloud_bot_sub_recorder = true
       self.meeting_sync_cloud_bot(true)
@@ -1384,7 +2434,11 @@ fn Core::meeting_enter(
     Some((a, same)) => {
       match self.meeting_find(a.prior) {
         Some(found) => {
-          inherited = self.meeting_waiting_path(key, found.capture_path)
+          let initial = if a.cancelled_paths.contains(found.capture_path) || self.meeting_path_blocked_from_recovery(account, found.capture_path) { "" } else { found.capture_path }
+          inherited = self.meeting_waiting_path(key, initial)
+          if inherited != "" && self.meeting_path_blocked_from_recovery(account, inherited) {
+            inherited = ""
+          }
           // A temporary note belongs to this answer. Remove it from the old row only in the
           // very snapshot that gives it to the new one. Paused older Tasks stay paused.
           let e = comma_protocol::MeetingEntry::{ ..found, capture_path: "" }
@@ -1410,7 +2464,7 @@ fn Core::meeting_enter(
           match self.meeting_prior(key, app, at.workspace) {
             Some(prior) => {
               self.meeting.ask_seq = self.meeting.ask_seq + 1
-              self.meeting.asks.push(MeetingAsking::{ id: self.meeting.ask_seq, prior, key, app, offset, zh, at, replacement: self.meeting_uuid(), rejected: None })
+              self.meeting.asks.push(MeetingAsking::{ id: self.meeting.ask_seq, prior, key, app, offset, zh, at, replacement: self.meeting_uuid(), rejected: None, cancelled_paths: [], uncertain_paths: [] })
               self.meeting_bump()
               if change is Some((action, path)) {
                 self.meeting_at(MeetingCmd::Change(key, action, path), at)
@@ -1445,7 +2499,7 @@ fn Core::meeting_enter(
           next.push(e)
         }
       }
-      if next.length() >= comma_protocol::MEETING_JOURNAL_MAX {
+      if self.meeting_merge_restored(next, "").length() >= comma_protocol::MEETING_JOURNAL_MAX {
         self.meeting_say(key, "32 meetings are waiting to sync. Resolve them before creating another meeting Task.")
         return
       }
@@ -1587,11 +2641,15 @@ fn Core::meeting_change(self : Core, key : String, action : String, capture : St
     Some(e) => e
     None => return self.meeting_enter(key, "", 0, self.meeting_zh(), None, change, at)
   }
-  if entry.final_.is_some() || self.meeting.unsaved.contains(entry.occurrence_id) { return }
+  if entry.final_.is_some() { return }
+  if self.meeting.unsaved.contains(entry.occurrence_id) && action != "discard" && action != "dismiss" { return }
   let moved_offer = capture != "" && entry.capture_path == "" && entry.action == "" && entry.workspace != at.workspace
   if moved_offer || entry.action == "dismiss" || entry.action == "discard" || closed_without_audio(entry) {
     if action == "dismiss" || action == "discard" { return }
     return self.meeting_enter(key, entry.app, 0, self.meeting_zh(), Some(entry), change, at)
+  }
+  if (action == "discard" || action == "dismiss") && entry.capture_path != "" {
+    let _ = self.meeting_queue_clear(entry.account, entry.capture_path, true)
   }
   let changed = meeting_changed(entry, action, capture)
   self.meeting_save_entry(changed, MeetingSaved::Publish(changed))
@@ -1635,6 +2693,11 @@ fn Core::meeting_final_of(
 }
 
 fn Core::meeting_finalize(self : Core, key : String, path : String, name : String, size : Int64, ms : Int64, ch : Int, rate : Int, smart : Bool, space : String) -> Unit {
+  let why = self.meeting_journal_unready()
+  if why != "" {
+    self.meeting_say(key, why)
+    return
+  }
   let entry = match self.meeting_get(key) {
     Some(e) => e
     None => {
@@ -1643,6 +2706,11 @@ fn Core::meeting_finalize(self : Core, key : String, path : String, name : Strin
     }
   }
   if entry.final_.is_none() {
+    if entry.action == "discard" || entry.action == "dismiss" || closed_without_audio(entry) ||
+      (entry.capture_path != "" && self.meeting_path_blocked_from_recovery(entry.account, entry.capture_path)) ||
+      (path != "" && self.meeting_path_blocked_from_recovery(entry.account, path)) {
+      return
+    }
     let saved = comma_protocol::MeetingEntry::{ ..entry, capture_path: "" }
     self.meeting_final_of(saved, path, name, size, ms, ch, rate, smart, space)
     return self.meeting_save_entry(saved, MeetingSaved::Publish(saved))
@@ -1653,9 +2721,13 @@ fn Core::meeting_finalize(self : Core, key : String, path : String, name : Strin
 
 // A recording a restart found interrupted: finalized when its repaired file kept sound, discarded only when
 // confirmed empty (size >= 0 && <= 44); a negative size (transient read failure) leaves the entry untouched.
+// Any recording explicitly discarded, pending discard, or failed to clear is refused so it can never finalize.
 fn Core::meeting_recover(self : Core, path : String, name : String, size : Int64, ms : Int64, ch : Int, rate : Int, smart : Bool, space : String, captured : String) -> Unit {
   let account = self.meeting_account()
-  if account == "" || self.meeting.load_error != "" || size < 0L {
+  if account == "" || self.meeting_journal_unready() != "" || size < 0L {
+    return
+  }
+  if self.meeting_path_blocked_from_recovery(account, captured) || (path != "" && self.meeting_path_blocked_from_recovery(account, path)) {
     return
   }
   for e in self.meeting.entries {
@@ -1747,45 +2819,87 @@ fn Core::meeting_present(self : Core, meetings : ImmArray[(String, String)]) -> 
 
 // A missing file alone never proves cancellation. Drop only the worker's exact, confirmed cancellation.
 fn Core::meeting_cancelled(self : Core, account : String, path : String) -> Unit {
-  if account == "" || path == "" { return }
+  if account == "" || path == "" || self.meeting_journal_unready() != "" { return }
   let m = self.meeting
   let mut j = m.later.length()
   while j > 0 {
     j = j - 1
     match m.later[j] {
-      MeetingLater::Command(MeetingCmd::Change(_, _, p), at) | MeetingLater::Command(MeetingCmd::Capture(_, _, _, _, p), at)
-        if at.account == account && p == path => { let _ = m.later.remove(j) }
+      MeetingLater::Command(MeetingCmd::Change(k, _, p), at) | MeetingLater::Command(MeetingCmd::Capture(k, _, _, _, p), at)
+        if at.account == account && p == path => {
+          for a in m.asks {
+            if a.at.account == account && a.key == k && !a.cancelled_paths.contains(path) {
+              a.cancelled_paths.push(path)
+            }
+          }
+          let _ = m.later.remove(j)
+        }
       _ => ()
     }
   }
   for a in m.asks {
-    if a.at.account == account && a.rejected == Some(path) { a.rejected = None }
+    if a.at.account == account && (a.rejected == Some(path) || a.rejected == Some("")) { a.rejected = None }
+  }
+  let needs_clear = self.meeting_path_needs_clear(account, path)
+  let d = if needs_clear {
+    self.meeting_queue_clear(account, path, false)
+  } else {
+    PendingDiscard::{ account, path, explicit_change: false, failed: false, restore_discard: None }
+  }
+  let has_uncertain = self.meeting_path_has_uncertain(account, path)
+  let same_account = account == self.meeting_account()
+  // Pure worker-only cancellation of an unborrowed, untracked local slot: delete slot via Discard(e, true)
+  // so M8 / unacked cancellations drop cleanly without sending a discard POST.
+  if d.restore_discard.is_none() && !d.explicit_change && !has_uncertain {
+    let next = self.meeting.entries.copy()
+    let mut match_idx = -1
+    let mut match_count = 0
+    for i in 0..<next.length() {
+      let e = next[i]
+      if e.account == account && e.final_.is_none() && e.capture_path == path {
+        match_idx = i
+        match_count = match_count + 1
+      }
+    }
+    if match_count == 1 && match_idx >= 0 {
+      let e = next[match_idx]
+      if !self.meeting_is_borrowed_capture(account, e.occurrence_id, path) && !self.meeting_entry_is_server_tracked(e) {
+        let _ = next.remove(match_idx)
+        return self.meeting_write(next, MeetingSaved::Discard(e, true))
+      }
+    }
   }
   let next = self.meeting.entries.copy()
-  for i in 0..<next.length() {
-    let e = next[i]
-    if e.account == account && e.capture_path == path && e.final_.is_none() && !self.meeting.unsaved.contains(e.occurrence_id) {
-      for a in m.asks {
-        if a.prior == e.occurrence_id {
-          next[i] = comma_protocol::MeetingEntry::{ ..e, capture_path: "" }
-          return self.meeting_write(next, MeetingSaved::Quiet)
-        }
+  let enqueued_ids : Array[String] = []
+  let changed = self.meeting_apply_pending_discard(next, d, enqueued_ids)
+  if changed || (has_uncertain && same_account) {
+    let _ = self.meeting_queue_clear(account, path, d.explicit_change)
+    return self.meeting_write(next, MeetingSaved::Clear(account, [path], enqueued_ids))
+  }
+  if has_uncertain && !same_account {
+    return
+  }
+  if needs_clear {
+    if self.meeting_intent_satisfied(d) {
+      self.meeting_clear_resolved(account, path)
+      if same_account {
+        for id in enqueued_ids { self.meeting_enqueue(id, true) }
       }
-      let _ = next.remove(i)
-      return self.meeting_write(next, MeetingSaved::Discard(e))
+    } else {
+      d.failed = true
     }
   }
 }
 
 fn Core::meeting_discard_pending(self : Core, id : String) -> Unit {
   let account = self.meeting_account()
-  if account == "" { return }
+  if account == "" || self.meeting_journal_unready() != "" { return }
   let next = self.meeting.entries.copy()
   for i in 0..<next.length() {
     let e = next[i]
     if e.account == account && e.occurrence_id == id {
       let _ = next.remove(i)
-      return self.meeting_write(next, MeetingSaved::Discard(e))
+      return self.meeting_write(next, MeetingSaved::Discard(e, false))
     }
   }
 }
@@ -1820,7 +2934,7 @@ fn Core::meeting_rebind(self : Core, person : Bool, id : String) -> Unit {
     self.meeting_show(e, "error", message)
     self.meeting_bump()
   }
-  if m.keep.is_some() || m.load_error != "" || m.unsaved.contains(id) || !m.unsubmitted.contains(id) ||
+  if m.keep.is_some() || self.meeting_journal_unready() != "" || m.unsaved.contains(id) || !m.unsubmitted.contains(id) ||
     e.final_.is_none() || e.upload.is_some() || e.uploaded.is_some() || self.lost_workspace().is_some() ||
     !m.pending_errors.contains(id) { return refuse() }
   if m.op is Some(op) && op.id == id { return refuse() }
@@ -1855,7 +2969,7 @@ fn Core::meeting_close_old(self : Core, e : comma_protocol::MeetingEntry) -> Uni
 }
 
 fn Core::meeting_retry(self : Core, person : Bool, only : String) -> Unit {
-  if self.meeting.load_error != "" {
+  if self.meeting_journal_unready() != "" {
     return
   }
   let account = self.meeting_account()
@@ -1864,6 +2978,30 @@ fn Core::meeting_retry(self : Core, person : Bool, only : String) -> Unit {
   }
   // (archive jobs of another account stop, without writing what they read)
   self.meeting_outputs_for(account)
+  if person {
+    let mut reset_clear = false
+    for d in self.meeting.pending_clears {
+      if d.account == account && d.failed {
+        let matches_only = if only == "" {
+          true
+        } else {
+          let restore_hit = match d.restore_discard { Some(r) => r.occurrence_id == only; None => false }
+          let entry_hit = match self.meeting_find(only) { Some(e) => e.capture_path != "" && e.capture_path == d.path; None => false }
+          restore_hit || entry_hit
+        }
+        if matches_only {
+          d.failed = false
+          reset_clear = true
+        }
+      }
+    }
+    if reset_clear && self.meeting.keep.is_none() {
+      self.meeting_drive_clears()
+      if self.meeting.keep.is_some() {
+        return
+      }
+    }
+  }
   if person && only != "" {
     match (self.meeting.unsaved.get(only), self.meeting_find(only)) {
       (Some(saved), Some(e)) if e.account == account => {
@@ -1947,6 +3085,9 @@ fn Core::meeting_stop_retry(self : Core, id : String) -> Unit {
 
 // Starts the next queued send when none is under way (what waits for an answer holds up no send).
 fn Core::meeting_drive(self : Core) -> Unit {
+  if self.meeting_journal_unready() != "" {
+    return
+  }
   while self.meeting.keep.is_none() && self.meeting_ready_at() < 0 &&
     self.meeting.op.is_none() && self.meeting.queue.length() > 0 {
     let (id, schedule, resend) = self.meeting.queue[0]
@@ -2029,6 +3170,10 @@ fn Core::meeting_step(self : Core) -> Unit {
   let op = match self.meeting.op {
     Some(op) => op
     None => return
+  }
+  if self.meeting_journal_unready() != "" {
+    self.meeting_op_end()
+    return
   }
   let e = match self.meeting_find(op.id) {
     Some(e) => e
@@ -2178,6 +3323,54 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
   match req {
     MeetingReq::Ignore => ()
     MeetingReq::Sync(seq) => {
+      // Observe any valid 2xx server task receipt before deferring behind an in-flight journal write,
+      // so a subsequent sign-out that clears `m.later` or a failed receipt checkpoint cannot drop
+      // server-tracked discard semantics.
+      if gen == self.lease_gen() {
+        match (self.meeting.op, r) {
+          (Some(op), HttpResult::Answered(status, _, body)) if op.seq == seq && status >= 200 && status < 300 =>
+            match op.wait {
+              MeetingWait::Enter | MeetingWait::Submit(_) =>
+                match comma_protocol::parse_body(body) {
+                  Some(v) =>
+                    match comma_protocol::decode_meeting_receipt(v, "$") {
+                      Ok(rec) => {
+                        let target = match self.meeting_find(op.id) {
+                          Some(e) => Some(e)
+                          None =>
+                            match self.meeting.keep {
+                              Some(k) => {
+                                let mut found : Option[comma_protocol::MeetingEntry] = None
+                                for ke in k.entries {
+                                  if ke.occurrence_id == op.id {
+                                    found = Some(ke)
+                                    break
+                                  }
+                                }
+                                found
+                              }
+                              None => None
+                            }
+                        }
+                        match target {
+                          Some(e) =>
+                            if meeting_receipt_matches(e, rec) &&
+                              (e.final_.is_none() || meeting_final_compatible(e, rec)) &&
+                              (!(op.wait is MeetingWait::Submit("finalize")) || rec.version == e.version) {
+                              self.meeting_mark_server_acked(op.id, Some(rec))
+                            }
+                          None => ()
+                        }
+                      }
+                      Err(_) => ()
+                    }
+                  None => ()
+                }
+              _ => ()
+            }
+          _ => ()
+        }
+      }
       if self.meeting.keep.is_some() {
         self.meeting.later.push(MeetingLater::Answer(gen, req, r, timed_out))
         return
@@ -2187,6 +3380,10 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
         None => return
       }
       op.req = -1
+      if self.meeting_journal_unready() != "" {
+        self.meeting_op_end()
+        return
+      }
       if gen != self.lease_gen() {
         return self.meeting_failed(op, MeetingFail::{ code: "signed_out", reason: "", status: None, host: false, exhaustion_scope: "" })
       }
@@ -2355,6 +3552,7 @@ fn Core::meeting_answered(self : Core, op : MeetingOp, v : json::Json) -> Unit {
         Ok(r) => {
           if !meeting_receipt_matches(e, r) || (e.final_.is_some() && !meeting_final_compatible(e, r)) ||
             ((op.wait is MeetingWait::Submit("finalize")) && r.version != e.version) { return bad() }
+          self.meeting_mark_server_acked(e.occurrence_id, Some(r))
           if op.stage == "submit" {
             op.stage = "confirm"
           }
@@ -2509,6 +3707,10 @@ fn meeting_progress(e : comma_protocol::MeetingEntry) -> Int64 {
 fn Core::on_meeting_timer(self : Core, t : MeetingTimer) -> Unit {
   match t {
     MeetingTimer::Retry(id, gen) => {
+      if self.meeting_journal_unready() != "" {
+        self.meeting.retries.remove(id)
+        return
+      }
       if self.meeting.keep.is_some() {
         self.meeting.later.push(MeetingLater::Retry(t))
         return
@@ -2623,14 +3825,14 @@ fn Core::meeting_is_local_archive_target(self : Core, e : comma_protocol::Meetin
     Some(f) if f.recording.space.starts_with("local:") => return true
     _ => ()
   }
-  match e.workspace {
-    Some((ws, _)) =>
-      match self.workspace(ws) {
-        Some(_) => !comma_workspace::workspace_grants(self.workspace_kind(ws)).local_drive
-        None => false
-      }
-    None => false
+  if !self.workspaces_answered() {
+    return true
   }
+  match (e.receipt, e.workspace) {
+    (Some(r), Some((_, group))) if group != r.group_id => return true
+    _ => ()
+  }
+  !self.meeting_in_drive(e.workspace)
 }
 
 ///|

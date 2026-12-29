@@ -625,7 +625,7 @@ test "w4 P-415: upcoming meeting sending_bot shows spinner + shiny label and blo
   let fx = w4_effects(m)
   let now = m.clock.get()
   let url = "https://meet.google.com/abc-defg-hij"
-  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "m-send", occurrence_key: "m-send:1", title: "Weekly Standup", start_ms: now + 5L * 60000L, end_ms: now + 35L * 60000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 3 }
+  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "m-send", occurrence_key: "m-send:1", title: "Weekly Standup", start_ms: now + 5L * 60000L, end_ms: now + 35L * 60000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 3, attendees: [] }
   let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
   w4_more(m, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"])))
   let t = w4_page(m)

@@ -306,6 +306,17 @@ final class LiveControlExecutorTests: XCTestCase {
 
     @MainActor
     func testLiveCursorAndRippleSharingFollowsOwnership() async throws {
+        let probe = NSPanel(
+            contentRect: .init(x: 0, y: 0, width: 10, height: 10),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        probe.sharingType = .none
+        probe.sharingType = .readOnly
+        let canReadBackSharing = (probe.sharingType == .readOnly)
+        probe.close()
+
         let cursor = DaemonCursor.shared
         let ripple = VirtualDesktopClickRipple.shared
         cursor.tearDown()
@@ -318,15 +329,31 @@ final class LiveControlExecutorTests: XCTestCase {
         let panel = try XCTUnwrap(NSApplication.shared.window(withWindowNumber: ripple.cursorWindowNumber))
         let number = ripple.emit(.click(button: .left, clicks: 1), at: point)
         let effect = try XCTUnwrap(NSApplication.shared.window(withWindowNumber: number))
-        XCTAssertEqual(panel.sharingType, .none)
-        XCTAssertEqual(effect.sharingType, .none)
+        XCTAssertEqual(cursor.lastAppliedSharingType, .none)
+        XCTAssertEqual(ripple.lastAppliedSharingType, .none)
+        if canReadBackSharing {
+            XCTAssertEqual(panel.sharingType, .none)
+            XCTAssertEqual(effect.sharingType, .none)
+        }
         cursor.parkOnVirtualDesktop(displayID: CGMainDisplayID(), bounds: slackWin.bounds)
-        XCTAssertEqual(panel.sharingType, .readOnly)
-        XCTAssertEqual(effect.sharingType, .readOnly)
+        XCTAssertEqual(cursor.lastAppliedSharingType, .readOnly)
+        XCTAssertEqual(ripple.lastAppliedSharingType, .readOnly)
+        if canReadBackSharing {
+            XCTAssertEqual(panel.sharingType, .readOnly)
+            XCTAssertEqual(effect.sharingType, .readOnly)
+        }
         await adapter.scheduleCursor(to: point, kind: kind, window: slackWin)?.value
-        XCTAssertEqual(panel.sharingType, .none)
+        XCTAssertEqual(cursor.lastAppliedSharingType, .none)
+        XCTAssertEqual(ripple.lastAppliedSharingType, .none)
+        if canReadBackSharing {
+            XCTAssertEqual(panel.sharingType, .none)
+        }
         await adapter.resetTask().value
-        XCTAssertEqual(panel.sharingType, .readOnly)
+        XCTAssertEqual(cursor.lastAppliedSharingType, .readOnly)
+        XCTAssertEqual(ripple.lastAppliedSharingType, .readOnly)
+        if canReadBackSharing {
+            XCTAssertEqual(panel.sharingType, .readOnly)
+        }
     }
 
     func testMouseTakeoverOnlyDuringDispatch() async {
@@ -4940,5 +4967,257 @@ final class LiveControlExecutorTests: XCTestCase {
         XCTAssertEqual(zoomBatch.reason, "wait_timeout")
         XCTAssertEqual(zoomBatch.completedSteps, 1)
         XCTAssertEqual(zoomBatch.totalSteps, 2)
+    }
+
+    func testCancelActionAbortsBatchDuringWaitUntilWithoutRunningRemainingSteps() async throws {
+        let clock = MockClock()
+        let frames = MockFrameSource()
+        let f1 = LiveControlFrame(
+            jpegData: Data("cancel-wait-1".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 1000, frameSeq: 1, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let f2 = LiveControlFrame(
+            jpegData: Data("cancel-wait-2".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 2000, frameSeq: 2, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        frames.frames = [f1, f2]
+        frames.latestFrameSeq = 1
+        let windows = MockWindowResolver()
+        windows.active = slackWin
+        windows.windowsByID = [slackWin.windowID: slackWin]
+        let input = MockInputSink()
+        let provider = MockAXProvider()
+        provider.handler = { _, _, _, _, _ in .elements([], truncated: false) }
+        let diff = LiveControlAXDiff(provider: provider, clock: clock, schedule: { $0() })
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }, axMode: .delta, axDiff: diff
+        )
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+
+        let cancelID = "batch-cancel-wait"
+        clock.onSleep = { _ in exec.cancelAction(id: cancelID) }
+
+        let receipt = await exec.execute(act: .init(
+            actionID: cancelID,
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .waitUntil(condition: .axContains, text: "Ready", timeoutMs: 500),
+                .type(x: nil, y: nil, text: "must-not-submit", submit: true),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID,
+            returnFrameAfterMs: 80
+        ))
+        XCTAssertEqual(receipt.outcome, .posted)
+        XCTAssertEqual(receipt.reason, "cancelled")
+        XCTAssertEqual(receipt.completedSteps, 1)
+        XCTAssertEqual(receipt.totalSteps, 3)
+        XCTAssertNotNil(receipt.postActionTsMs)
+        XCTAssertNil(receipt.nextFrame)
+        XCTAssertEqual(input.log, ["click:\(slackWin.windowID):200,200:left:1/1"])
+    }
+
+    func testCancelActionBeforeActArrivesRejectsCancelledWithoutAffectingNextAction() async throws {
+        let (exec, _, _, _, input, _, _) = await makeHarness()
+
+        exec.cancelAction(id: "pre-cancel-batch")
+        let cancelledBatch = await exec.execute(act: .init(
+            actionID: "pre-cancel-batch",
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .key("return", repeatCount: 1),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID
+        ))
+        XCTAssertEqual(cancelledBatch.outcome, .rejected)
+        XCTAssertEqual(cancelledBatch.reason, "cancelled")
+        XCTAssertEqual(cancelledBatch.completedSteps, 0)
+        XCTAssertEqual(cancelledBatch.totalSteps, 2)
+        XCTAssertNil(cancelledBatch.postActionTsMs)
+        XCTAssertTrue(input.log.isEmpty)
+
+        // Different action_id still executes normally without being affected
+        let nextAct = await exec.execute(act: .init(
+            actionID: "fresh-act-after-cancel",
+            action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID
+        ))
+        XCTAssertEqual(nextAct.outcome, .posted)
+        XCTAssertNil(nextAct.reason)
+        XCTAssertEqual(input.log, ["click:\(slackWin.windowID):200,200:left:1/1"])
+    }
+
+    func testLiveControlConnectionCancelActAbortsInFlightBatchWithoutClosingOrReleasingLease() async throws {
+        let clock = MockClock()
+        let frames = MockFrameSource()
+        let f1 = LiveControlFrame(
+            jpegData: Data("conn-cancel-1".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 1000, frameSeq: 1, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let f2 = LiveControlFrame(
+            jpegData: Data("conn-cancel-2".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 1100, frameSeq: 2, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        frames.frames = [f1, f2]
+        frames.latestFrameSeq = 1
+        let windows = MockWindowResolver()
+        windows.active = slackWin
+        windows.windowsByID = [slackWin.windowID: slackWin]
+        let input = MockInputSink()
+        let clickEntered = AsyncGate()
+        let clickBlockedOnce = LockedBox(false)
+        let releaseClick = DispatchSemaphore(value: 0)
+        input.onClick = {
+            if !clickBlockedOnce.get() {
+                clickBlockedOnce.set(true)
+                clickEntered.open()
+                releaseClick.wait()
+            }
+        }
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }
+        )
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let serverFd = fds[0], clientFd = fds[1]
+        var clientClosed = false
+        defer {
+            releaseClick.signal()
+            if !clientClosed { close(clientFd) }
+        }
+        let runTask = Task.detached {
+            LiveControlConnection(socket: serverFd).run(
+                options: [:], sessionId: "s-cancel-act", executor: exec, skipPermissionCheck: true
+            )
+            close(serverFd)
+        }
+
+        var collected = Data(); var buf = [UInt8](repeating: 0, count: 4096)
+        func readUntilLines(_ target: Int) {
+            while collected.filter({ $0 == 10 }).count < target {
+                let n = read(clientFd, &buf, buf.count)
+                if n <= 0 { break }
+                collected.append(contentsOf: buf[0..<n])
+            }
+        }
+        func writeJSON(_ obj: [String: Any]) throws {
+            var d = try JSONSerialization.data(withJSONObject: obj)
+            d.append(10)
+            _ = d.withUnsafeBytes { Darwin.write(clientFd, $0.baseAddress!, d.count) }
+        }
+
+        // 1) Read handshake ack
+        readUntilLines(1)
+        XCTAssertTrue(SessionRegistry.hasActiveLiveControl)
+
+        // 2) Send 3-step batch act (blocks in step 1 click)
+        try writeJSON([
+            "id": "m-batch", "op": "act", "action_id": "act-batch-1",
+            "expected_frame_seq": 1, "expected_geom_gen": 1, "anchor_window_id": slackWin.windowID,
+            "return_frame_after_ms": 80,
+            "action": [
+                "type": "batch",
+                "steps": [
+                    ["type": "click", "x": 200, "y": 200],
+                    ["type": "type", "text": "must-not-run", "submit": true],
+                ],
+            ],
+        ])
+        await clickEntered.wait()
+
+        // 3) Send cancel_act on read thread while batch is in flight -> ack immediately before batch finishes
+        try writeJSON(["id": "m-cancel", "op": "cancel_act", "action_id": "act-batch-1"])
+        readUntilLines(2)
+        let linesAfterCancel = String(decoding: collected, as: UTF8.self).split(separator: "\n")
+        let cancelAck = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(linesAfterCancel[1].utf8)) as? [String: Any])
+        XCTAssertEqual(cancelAck["id"] as? String, "m-cancel")
+        XCTAssertEqual(cancelAck["ok"] as? Bool, true)
+        XCTAssertEqual(cancelAck["type"] as? String, "ack")
+        XCTAssertTrue(SessionRegistry.hasActiveLiveControl)
+
+        // 4) Unblock step 1 -> batch aborts before step 2, returns posted(cancelled, completed=1, total=2)
+        releaseClick.signal()
+        readUntilLines(3)
+        let linesAfterBatch = String(decoding: collected, as: UTF8.self).split(separator: "\n")
+        let batchReply = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(linesAfterBatch[2].utf8)) as? [String: Any])
+        XCTAssertEqual(batchReply["id"] as? String, "m-batch")
+        XCTAssertEqual(batchReply["type"] as? String, "act_receipt")
+        XCTAssertEqual(batchReply["outcome"] as? String, "posted")
+        XCTAssertEqual(batchReply["reason"] as? String, "cancelled")
+        XCTAssertEqual(batchReply["completed_steps"] as? Int, 1)
+        XCTAssertEqual(batchReply["total_steps"] as? Int, 2)
+        XCTAssertTrue(batchReply["next_frame"] is NSNull)
+        XCTAssertEqual(input.log, ["click:\(slackWin.windowID):200,200:left:1/1"])
+        XCTAssertTrue(SessionRegistry.hasActiveLiveControl)
+
+        // 5) Subsequent act on same connection still succeeds
+        try writeJSON([
+            "id": "m-next", "op": "act", "action_id": "act-next-2",
+            "expected_frame_seq": 1, "expected_geom_gen": 1, "anchor_window_id": slackWin.windowID,
+            "action": ["type": "click", "x": 200, "y": 200],
+        ])
+        readUntilLines(4)
+        let linesAfterNext = String(decoding: collected, as: UTF8.self).split(separator: "\n")
+        let nextReply = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(linesAfterNext[3].utf8)) as? [String: Any])
+        XCTAssertEqual(nextReply["id"] as? String, "m-next")
+        XCTAssertEqual(nextReply["outcome"] as? String, "posted")
+        XCTAssertTrue(nextReply["reason"] is NSNull)
+
+        // Clean stop
+        try writeJSON(["id": "m-stop", "op": "stop"])
+        readUntilLines(5)
+        close(clientFd); clientClosed = true
+        await runTask.value
+    }
+
+    func testCancelActionMatchesExactActionIDIncludingSurroundingWhitespace() async throws {
+        let (exec, _, _, _, input, _, _) = await makeHarness()
+
+        exec.cancelAction(id: " act-trim-1 ")
+        let cancelled = await exec.execute(act: .init(
+            actionID: " act-trim-1 ",
+            action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID
+        ))
+        XCTAssertEqual(cancelled.outcome, .rejected)
+        XCTAssertEqual(cancelled.reason, "cancelled")
+        XCTAssertTrue(input.log.isEmpty)
+
+        // Exact-ID matching must not falsely cancel the untrimmed sibling ID
+        let sibling = await exec.execute(act: .init(
+            actionID: "act-trim-1",
+            action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID
+        ))
+        XCTAssertEqual(sibling.outcome, .posted)
+        XCTAssertNil(sibling.reason)
+        XCTAssertEqual(input.log, ["click:\(slackWin.windowID):200,200:left:1/1"])
+    }
+
+    func testCancelActionMidKeyRepeatAfterPartialOSInputReturnsUnknownCancelled() async throws {
+        let (exec, _, _, _, input, _, _) = await makeHarness()
+        let actionID = "key-repeat-partial-cancel"
+        input.onPressKey = { _ in
+            exec.cancelAction(id: actionID)
+        }
+
+        let receipt = await exec.execute(act: .init(
+            actionID: actionID,
+            action: .key("down", repeatCount: 3),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID
+        ))
+        XCTAssertEqual(receipt.outcome, .unknown)
+        XCTAssertEqual(receipt.reason, "cancelled")
+        XCTAssertNil(receipt.postActionTsMs)
+        XCTAssertEqual(input.log, ["key:\(slackWin.windowID):down"])
     }
 }

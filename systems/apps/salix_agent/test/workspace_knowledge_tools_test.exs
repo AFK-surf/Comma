@@ -1017,11 +1017,8 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     created = record!(due, ctx)
     old_id = created["entry_id"]
 
-    # Negative regression: schema requires kind/subject/value/sources and direct record/2 rejects
-    # pure postpone payloads (missing required fields or empty sources).
-    record_schema = Tools.find_entry("knowledge.record") |> Tools.entry_schema()
-    assert Enum.sort(record_schema["required"]) == ~w(kind sources subject value)
-
+    # Negative regression: direct record/2 rejects pure postpone payloads
+    # (missing required fields or empty sources without merge_entry_ids).
     for pure_postpone <- [
           %{"supersedes_entry_id" => old_id, "next_check_at" => "2026-12-20T14:00:00Z"},
           %{
@@ -1432,6 +1429,550 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
 
     assert [%{"entry_id" => "bad-basis-row"} = bogus_entry] = bogus_res["entries"]
     refute Map.has_key?(bogus_entry, "follow_up_basis")
+  end
+
+  test "knowledge.search cursor pagination: >16 KiB multi-page decisions, limit truncation, frozen due_only, oversized entry, all-credential page, and validation errors",
+       %{ctx: ctx, project_id: project_id, bft_agent_uuid: bft_agent_uuid} do
+    ordinary_ctx = SalixAgent.PolicyDecoder.with_ordinary_defaults(ctx)
+    disclosure = ToolDisclosure.materialize_static("router", :internal, ordinary_ctx)
+    disclosed_ctx = Map.put(ordinary_ctx, :tool_disclosure, disclosure)
+
+    assert {:error, err} =
+             Tools.validate_tool_params(
+               "knowledge.search",
+               %{"cursor" => String.duplicate("a", 1_025)},
+               disclosed_ctx
+             )
+
+    assert err =~ "cursor length must be <= 1024"
+
+    # 1. >16 KiB decisions with limit: 50 -> multi-page, every page <= 16_384 B, 100% union
+    val_body = String.duplicate("d", 1_000)
+    t_base = ~U[2026-12-20 10:00:00.123456Z]
+
+    expected_ids =
+      for i <- 1..24 do
+        id = "dec-page-#{String.pad_leading(Integer.to_string(i), 2, "0")}"
+
+        # Share identical sub-millisecond timestamps across groups of 6 so ties cross page boundaries
+        ts = DateTime.add(t_base, div(i - 1, 6), :second)
+
+        Repo.query!(
+          """
+          INSERT INTO triage_context_entries
+            (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key,
+             state, payload, inserted_at, updated_at)
+          VALUES ($1, $2, $3, 'decision', $4, $5, $6, 'active', $7, $8, $8)
+          """,
+          [
+            id,
+            project_id,
+            bft_agent_uuid,
+            Crypto.hex("sub-#{id}"),
+            Crypto.hex("val-#{id}"),
+            Crypto.hex("ev-#{id}"),
+            %{
+              "subject" => "Decision #{id}",
+              "value" => "#{id}: #{val_body}",
+              "confidence" => "explicit",
+              "knowledge_scope" => "project",
+              "source_refs" => ["feishu://imc1/oc_1/om_#{id}"]
+            },
+            ts
+          ]
+        )
+
+        id
+      end
+
+    {collected_ids, page_count} =
+      Stream.unfold(:start, fn
+        :done ->
+          nil
+
+        cursor ->
+          args =
+            %{"kinds" => ["decision"], "limit" => 50}
+            |> then(&if(cursor == :start, do: &1, else: Map.put(&1, "cursor", cursor)))
+
+          assert :ok = Tools.validate_tool_params("knowledge.search", args, disclosed_ctx)
+          raw = WorkspaceKnowledge.search(args, disclosed_ctx)
+          assert byte_size(raw) <= 16_384
+          page = Jason.decode!(raw)
+
+          if page["complete"] do
+            refute Map.has_key?(page, "next_cursor")
+            {Enum.map(page["entries"], & &1["entry_id"]), :done}
+          else
+            assert is_binary(page["next_cursor"]) and page["next_cursor"] != ""
+            {Enum.map(page["entries"], & &1["entry_id"]), page["next_cursor"]}
+          end
+      end)
+      |> Enum.reduce({[], 0}, fn ids, {acc, n} -> {acc ++ ids, n + 1} end)
+
+    assert page_count >= 2
+    assert length(collected_ids) == 24
+    assert Enum.sort(collected_ids) == Enum.sort(expected_ids)
+
+    # 2. Limit truncation pagination (limit: 3 over 7 entries)
+    Repo.query!("TRUNCATE triage_context_entries")
+
+    limit_ids =
+      for i <- 1..7 do
+        id = "lim-#{i}"
+        ts = DateTime.add(t_base, i, :second)
+
+        Repo.query!(
+          """
+          INSERT INTO triage_context_entries
+            (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key,
+             state, payload, inserted_at, updated_at)
+          VALUES ($1, $2, $3, 'project_fact', $4, $5, $6, 'active', $7, $8, $8)
+          """,
+          [
+            id,
+            project_id,
+            bft_agent_uuid,
+            Crypto.hex("sub-#{id}"),
+            Crypto.hex("val-#{id}"),
+            Crypto.hex("ev-#{id}"),
+            %{
+              "subject" => "Fact #{i}",
+              "value" => "Short value #{i}",
+              "confidence" => "explicit",
+              "knowledge_scope" => "project",
+              "source_refs" => ["feishu://imc1/oc_1/om_lim_#{i}"]
+            },
+            ts
+          ]
+        )
+
+        id
+      end
+
+    p1 =
+      WorkspaceKnowledge.search(%{"kinds" => ["project_fact"], "limit" => 3}, disclosed_ctx)
+      |> Jason.decode!()
+
+    assert p1["complete"] == false
+    assert is_binary(p1["next_cursor"])
+    assert length(p1["entries"]) == 3
+
+    p2 =
+      WorkspaceKnowledge.search(
+        %{"kinds" => ["project_fact"], "limit" => 3, "cursor" => p1["next_cursor"]},
+        disclosed_ctx
+      )
+      |> Jason.decode!()
+
+    assert p2["complete"] == false
+    assert is_binary(p2["next_cursor"])
+    assert length(p2["entries"]) == 3
+
+    p3 =
+      WorkspaceKnowledge.search(
+        %{"kinds" => ["project_fact"], "limit" => 3, "cursor" => p2["next_cursor"]},
+        disclosed_ctx
+      )
+      |> Jason.decode!()
+
+    assert p3["complete"] == true
+    refute Map.has_key?(p3, "next_cursor")
+    assert length(p3["entries"]) == 1
+
+    all_lim = Enum.map(p1["entries"] ++ p2["entries"] ++ p3["entries"], & &1["entry_id"])
+    assert all_lim == Enum.reverse(limit_ids)
+
+    # Query mode never emits next_cursor even when truncated by limit
+    q_res =
+      WorkspaceKnowledge.search(%{"query" => "Short value", "limit" => 2}, disclosed_ctx)
+      |> Jason.decode!()
+
+    assert q_res["complete"] == false
+    refute Map.has_key?(q_res, "next_cursor")
+
+    # 3. due_only: true freezes due_before across pages under advancing clock
+    Repo.query!("TRUNCATE triage_context_entries")
+    :ok = SystemsClock.manual(epoch: ~U[2026-12-20 12:00:00.500Z])
+    on_exit(&SystemsClock.reset/0)
+    now = SystemsClock.utc_now()
+
+    for {id, offset_sec} <- [{"due-1", -120}, {"due-2", -60}, {"due-3", -30}, {"due-late", 10}] do
+      due_at = DateTime.add(now, offset_sec, :second)
+
+      Repo.query!(
+        """
+        INSERT INTO triage_context_entries
+          (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key,
+           state, payload, next_check_at, inserted_at, updated_at)
+        VALUES ($1, $2, $3, 'follow_up', $4, $5, $6, 'active', $7, $8, $9, $9)
+        """,
+        [
+          id,
+          project_id,
+          bft_agent_uuid,
+          Crypto.hex("sub-#{id}"),
+          Crypto.hex("val-#{id}"),
+          Crypto.hex("ev-#{id}"),
+          %{
+            "subject" => "Follow up #{id}",
+            "value" => "Check #{id}",
+            "confidence" => "explicit",
+            "knowledge_scope" => "project",
+            "source_refs" => ["feishu://imc1/oc_1/om_#{id}"]
+          },
+          due_at,
+          now
+        ]
+      )
+    end
+
+    due_p1 =
+      WorkspaceKnowledge.search(%{"due_only" => true, "limit" => 2}, disclosed_ctx)
+      |> Jason.decode!()
+
+    assert due_p1["complete"] == false
+    assert Enum.map(due_p1["entries"], & &1["entry_id"]) == ["due-1", "due-2"]
+    assert is_binary(due_p1["next_cursor"])
+
+    # Advance clock past due-late (+10s): old cursor excludes due-late, fresh search includes it
+    SystemsClock.advance(11_000)
+
+    due_p2 =
+      WorkspaceKnowledge.search(
+        %{"due_only" => true, "limit" => 2, "cursor" => due_p1["next_cursor"]},
+        disclosed_ctx
+      )
+      |> Jason.decode!()
+
+    assert due_p2["complete"] == true
+    refute Map.has_key?(due_p2, "next_cursor")
+    assert Enum.map(due_p2["entries"], & &1["entry_id"]) == ["due-3"]
+
+    fresh_due =
+      WorkspaceKnowledge.search(%{"due_only" => true, "limit" => 10}, disclosed_ctx)
+      |> Jason.decode!()
+
+    assert Enum.map(fresh_due["entries"], & &1["entry_id"]) == [
+             "due-1",
+             "due-2",
+             "due-3",
+             "due-late"
+           ]
+
+    # Forged due_only cursors with db > now or t > db must be rejected
+    encoded_due_id = Base.url_encode64("due-1", padding: false)
+
+    forged_future_db =
+      %{
+        "v" => 1,
+        "m" => "due",
+        "k" => ["follow_up"],
+        "t" => DateTime.to_iso8601(now),
+        "id" => encoded_due_id,
+        "db" => DateTime.to_iso8601(DateTime.add(SystemsClock.utc_now(), 60, :second))
+      }
+      |> Jason.encode!()
+      |> Base.url_encode64(padding: false)
+
+    forged_t_after_db =
+      %{
+        "v" => 1,
+        "m" => "due",
+        "k" => ["follow_up"],
+        "t" => DateTime.to_iso8601(now),
+        "id" => encoded_due_id,
+        "db" => DateTime.to_iso8601(DateTime.add(now, -60, :second))
+      }
+      |> Jason.encode!()
+      |> Base.url_encode64(padding: false)
+
+    for forged <- [forged_future_db, forged_t_after_db] do
+      assert_raise RuntimeError, ~r/invalid 'cursor'/i, fn ->
+        WorkspaceKnowledge.search(%{"due_only" => true, "cursor" => forged}, disclosed_ctx)
+      end
+    end
+
+    SystemsClock.reset()
+
+    # 4. Oversized single entry (>16 KiB via value + source_refs) still advances without stalling
+    Repo.query!("TRUNCATE triage_context_entries")
+
+    huge_refs =
+      for i <- 1..40, do: "https://example.test/refs/#{i}/" <> String.duplicate("r", 450)
+
+    Repo.query!(
+      """
+      INSERT INTO triage_context_entries
+        (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key,
+         state, payload, inserted_at, updated_at)
+      VALUES ($1, $2, $3, 'decision', $4, $5, $6, 'active', $7, $8, $8)
+      """,
+      [
+        "huge-entry",
+        project_id,
+        bft_agent_uuid,
+        Crypto.hex("sub-huge"),
+        Crypto.hex("val-huge"),
+        Crypto.hex("ev-huge"),
+        %{
+          "subject" => "Huge entry",
+          "value" => String.duplicate("x", 18_000),
+          "confidence" => "explicit",
+          "knowledge_scope" => "project",
+          "source_refs" => huge_refs
+        },
+        DateTime.add(t_base, 10, :second)
+      ]
+    )
+
+    Repo.query!(
+      """
+      INSERT INTO triage_context_entries
+        (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key,
+         state, payload, inserted_at, updated_at)
+      VALUES ($1, $2, $3, 'decision', $4, $5, $6, 'active', $7, $8, $8)
+      """,
+      [
+        "after-huge",
+        project_id,
+        bft_agent_uuid,
+        Crypto.hex("sub-after-huge"),
+        Crypto.hex("val-after-huge"),
+        Crypto.hex("ev-after-huge"),
+        %{
+          "subject" => "Normal after huge",
+          "value" => "Visible on next page",
+          "confidence" => "explicit",
+          "knowledge_scope" => "project",
+          "source_refs" => ["feishu://imc1/oc_1/om_after_huge"]
+        },
+        DateTime.add(t_base, 5, :second)
+      ]
+    )
+
+    raw_huge_p1 =
+      WorkspaceKnowledge.search(%{"kinds" => ["decision"], "limit" => 1}, disclosed_ctx)
+
+    assert byte_size(raw_huge_p1) <= 16_384
+    huge_p1 = Jason.decode!(raw_huge_p1)
+    assert [%{"entry_id" => "huge-entry", "truncated" => true}] = huge_p1["entries"]
+    assert huge_p1["complete"] == false
+    assert is_binary(huge_p1["next_cursor"])
+
+    huge_p2 =
+      WorkspaceKnowledge.search(
+        %{"kinds" => ["decision"], "limit" => 1, "cursor" => huge_p1["next_cursor"]},
+        disclosed_ctx
+      )
+      |> Jason.decode!()
+
+    assert [%{"entry_id" => "after-huge"}] = huge_p2["entries"]
+    assert huge_p2["complete"] == true
+    refute Map.has_key?(huge_p2, "next_cursor")
+
+    # 5. All-credential page still advances cursor past redacted rows
+    Repo.query!("TRUNCATE triage_context_entries")
+
+    for {id, sec, value} <- [
+          {"cred-1", 30, "api_key=secret111"},
+          {"cred-2", 20, "api_key=secret222"},
+          {"clean-1", 10, "Clean surviving decision"}
+        ] do
+      Repo.query!(
+        """
+        INSERT INTO triage_context_entries
+          (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key,
+           state, payload, inserted_at, updated_at)
+        VALUES ($1, $2, $3, 'decision', $4, $5, $6, 'active', $7, $8, $8)
+        """,
+        [
+          id,
+          project_id,
+          bft_agent_uuid,
+          Crypto.hex("sub-#{id}"),
+          Crypto.hex("val-#{id}"),
+          Crypto.hex("ev-#{id}"),
+          %{
+            "subject" => "Row #{id}",
+            "value" => value,
+            "confidence" => "explicit",
+            "knowledge_scope" => "project",
+            "source_refs" => ["feishu://imc1/oc_1/om_#{id}"]
+          },
+          DateTime.add(t_base, sec, :second)
+        ]
+      )
+    end
+
+    cred_p1 =
+      WorkspaceKnowledge.search(%{"kinds" => ["decision"], "limit" => 2}, disclosed_ctx)
+      |> Jason.decode!()
+
+    assert cred_p1["entries"] == []
+    assert cred_p1["count"] == 0
+    assert cred_p1["complete"] == false
+    assert is_binary(cred_p1["next_cursor"])
+
+    cred_p2 =
+      WorkspaceKnowledge.search(
+        %{"kinds" => ["decision"], "limit" => 2, "cursor" => cred_p1["next_cursor"]},
+        disclosed_ctx
+      )
+      |> Jason.decode!()
+
+    assert [%{"entry_id" => "clean-1"}] = cred_p2["entries"]
+    assert cred_p2["complete"] == true
+    refute Map.has_key?(cred_p2, "next_cursor")
+
+    # 6. Error cases: cursor + query, mismatched kinds/due_only, tampered cursor
+    sample_cursor = cred_p1["next_cursor"]
+
+    assert_raise RuntimeError, ~r/cursor.*query/i, fn ->
+      WorkspaceKnowledge.search(
+        %{"query" => "Clean", "cursor" => sample_cursor},
+        disclosed_ctx
+      )
+    end
+
+    assert_raise RuntimeError, ~r/invalid 'cursor'/i, fn ->
+      WorkspaceKnowledge.search(
+        %{"kinds" => ["project_fact"], "cursor" => sample_cursor},
+        disclosed_ctx
+      )
+    end
+
+    assert_raise RuntimeError, ~r/invalid 'cursor'/i, fn ->
+      WorkspaceKnowledge.search(
+        %{"due_only" => true, "cursor" => sample_cursor},
+        disclosed_ctx
+      )
+    end
+
+    bad_version =
+      %{
+        "v" => 2,
+        "m" => "recent",
+        "k" => ["decision"],
+        "t" => DateTime.to_iso8601(t_base),
+        "id" => Base.url_encode64("x", padding: false)
+      }
+      |> Jason.encode!()
+      |> Base.url_encode64(padding: false)
+
+    nul_cursor =
+      %{
+        "v" => 1,
+        "m" => "recent",
+        "k" => ["decision"],
+        "t" => DateTime.to_iso8601(t_base),
+        "id" => Base.url_encode64("bad\0id", padding: false)
+      }
+      |> Jason.encode!()
+      |> Base.url_encode64(padding: false)
+
+    bad_id_b64_cursor =
+      %{
+        "v" => 1,
+        "m" => "recent",
+        "k" => ["decision"],
+        "t" => DateTime.to_iso8601(t_base),
+        "id" => "not-valid-base64!!!"
+      }
+      |> Jason.encode!()
+      |> Base.url_encode64(padding: false)
+
+    non_utf8_id_cursor =
+      %{
+        "v" => 1,
+        "m" => "recent",
+        "k" => ["decision"],
+        "t" => DateTime.to_iso8601(t_base),
+        "id" => Base.url_encode64(<<0xFF, 0xFE>>, padding: false)
+      }
+      |> Jason.encode!()
+      |> Base.url_encode64(padding: false)
+
+    for tampered <- [
+          "not-base64!!!",
+          bad_version,
+          nul_cursor,
+          bad_id_b64_cursor,
+          non_utf8_id_cursor,
+          Base.url_encode64("{}", padding: false)
+        ] do
+      assert_raise RuntimeError, ~r/invalid 'cursor'/i, fn ->
+        WorkspaceKnowledge.search(
+          %{"kinds" => ["decision"], "cursor" => tampered},
+          disclosed_ctx
+        )
+      end
+    end
+
+    # 7. Extreme IDs: 256-byte quote-heavy, 256-byte control-char + oversized entry, and leading-space ID
+    Repo.query!("TRUNCATE triage_context_entries")
+    quote_id = String.duplicate("\"", 256)
+    ctrl_id = "a" <> String.duplicate(<<1>>, 254) <> "b"
+    space_id = " leading-space-id"
+
+    for {id, sec, val} <- [
+          {quote_id, 40, "Roundtrip check"},
+          {ctrl_id, 30, String.duplicate("c", 18_000)},
+          {space_id, 20, "Leading space ID value"},
+          {"after-extremes", 10, "Final surviving entry"}
+        ] do
+      Repo.query!(
+        """
+        INSERT INTO triage_context_entries
+          (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key,
+           state, payload, inserted_at, updated_at)
+        VALUES ($1, $2, $3, 'decision', $4, $5, $6, 'active', $7, $8, $8)
+        """,
+        [
+          id,
+          project_id,
+          bft_agent_uuid,
+          Crypto.hex("sub-#{id}"),
+          Crypto.hex("val-#{id}"),
+          Crypto.hex("ev-#{id}"),
+          %{
+            "subject" => "Extreme ID test",
+            "value" => val,
+            "confidence" => "explicit",
+            "knowledge_scope" => "project",
+            "source_refs" => ["feishu://imc1/oc_1/om_q"]
+          },
+          DateTime.add(t_base, sec, :second)
+        ]
+      )
+    end
+
+    extreme_ids =
+      Stream.unfold(:start, fn
+        :done ->
+          nil
+
+        cursor ->
+          args =
+            %{"kinds" => ["decision"], "limit" => 1}
+            |> then(&if(cursor == :start, do: &1, else: Map.put(&1, "cursor", cursor)))
+
+          assert :ok = Tools.validate_tool_params("knowledge.search", args, disclosed_ctx)
+          raw = WorkspaceKnowledge.search(args, disclosed_ctx)
+          assert byte_size(raw) <= 16_384
+          page = Jason.decode!(raw)
+
+          if page["complete"] do
+            refute Map.has_key?(page, "next_cursor")
+            {Enum.map(page["entries"], & &1["entry_id"]), :done}
+          else
+            assert is_binary(page["next_cursor"]) and byte_size(page["next_cursor"]) <= 1_024
+            {Enum.map(page["entries"], & &1["entry_id"]), page["next_cursor"]}
+          end
+      end)
+      |> Enum.concat()
+
+    assert extreme_ids == [quote_id, ctrl_id, space_id, "after-extremes"]
   end
 
   defp record!(args, ctx), do: args |> WorkspaceKnowledge.record(ctx) |> Jason.decode!()

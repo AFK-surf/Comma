@@ -58,6 +58,7 @@ struct UdpPort {
   mut run_seg : Int
   mut run_count : Int
   mut run_ecn : Int
+  mut pkt_drops : Int
 }
 
 /// The endpoint's socket: IPv6's that takes IPv4 as well, or IPv4's alone where the machine has no other (`v4`: that one
@@ -114,6 +115,7 @@ fn UdpPort::open(waiter : Waiter, v4 : Bool) -> Result[UdpPort, String] {
     run_seg: 0,
     run_count: 0,
     run_ecn: 0,
+    pkt_drops: 0,
   })
 }
 
@@ -190,10 +192,22 @@ fn UdpPort::end_run(self : UdpPort) -> Unit {
   self.run_count = 0
   let len = self.run_len
   let off = if self.stuck.length() > 0 { 0 } else { self.give(self.tx_to, self.train, 0, len, self.run_seg, self.run_ecn) }
-  if off < len && self.stuck_bytes + len - off <= stuck_most {
-    self.stuck.push(Stuck::{ to: self.tx_to, data: self.train.slice(off, len), off: 0, segment: self.run_seg, ecn: self.run_ecn })
-    self.stuck_bytes = self.stuck_bytes + len - off
+  if off < len {
+    if self.stuck_bytes + len - off <= stuck_most {
+      self.stuck.push(Stuck::{ to: self.tx_to, data: self.train.slice(off, len), off: 0, segment: self.run_seg, ecn: self.run_ecn })
+      self.stuck_bytes = self.stuck_bytes + len - off
+    } else {
+      let dropped = if self.run_seg > 0 { (len - off + self.run_seg - 1) / self.run_seg } else { 1 }
+      if self.pkt_drops == 0 { the_gate.mark_stats_dirty() }
+      self.pkt_drops = self.pkt_drops + (if dropped > 0 { dropped } else { 1 })
+    }
   }
+}
+
+fn UdpPort::take_pkt_drops(self : UdpPort) -> Int {
+  let n = self.pkt_drops
+  self.pkt_drops = 0
+  n
 }
 
 /// Sends what waits for the system's room, in order, as far as there is any.

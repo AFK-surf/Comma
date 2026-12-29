@@ -256,7 +256,9 @@ defmodule BridgeForTeams.Conversations do
           {:error, reason}
       end
 
-    maybe_record_conversation_list_diagnostic(project, limit, result)
+    if Keyword.get(opts, :record_diagnostics, true) do
+      maybe_record_conversation_list_diagnostic(project, limit, result)
+    end
 
     result
   end

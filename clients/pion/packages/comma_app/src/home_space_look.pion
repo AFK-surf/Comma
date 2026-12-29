@@ -1,0 +1,210 @@
+// A Space's name and the icon or emoji it wears in the bar, panes, and menus.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+let space_icon_outline_cache : signals::Ref[Option[Map[String, comma_icons::Icon]]] = signals::ref_new(None)
+
+let space_icon_filled_cache : signals::Ref[Option[Map[String, comma_icons::Icon]]] = signals::ref_new(None)
+
+let space_icon_search_cache : signals::Ref[Option[Array[(String, String)]]] = signals::ref_new(None)
+
+let space_emoji_search_cache : signals::Ref[Option[Array[(String, String)]]] = signals::ref_new(None)
+
+fn space_icon_map(filled : Bool) -> Map[String, comma_icons::Icon] {
+  if filled {
+    match space_icon_filled_cache.v {
+      Some(m) => m
+      None => {
+        let m : Map[String, comma_icons::Icon] = Map::new()
+        for i in comma_icons::space_icons {
+          // (one of strokes alone has no filled drawing)
+          m[i.0] = ic(if i.3 != "" { i.3 } else { i.1 })
+        }
+        space_icon_filled_cache.v = Some(m)
+        m
+      }
+    }
+  } else {
+    match space_icon_outline_cache.v {
+      Some(m) => m
+      None => {
+        let m : Map[String, comma_icons::Icon] = Map::new()
+        for i in comma_icons::space_icons {
+          m[i.0] = ic(i.1)
+        }
+        space_icon_outline_cache.v = Some(m)
+        m
+      }
+    }
+  }
+}
+
+fn space_icon_search_index() -> Array[(String, String)] {
+  match space_icon_search_cache.v {
+    Some(idx) => idx
+    None => {
+      let idx : Array[(String, String)] = Array::new()
+      for entry in comma_icons::space_icons {
+        idx.push((entry.0, ascii_lower(entry.0 + " " + entry.2)))
+      }
+      space_icon_search_cache.v = Some(idx)
+      idx
+    }
+  }
+}
+
+fn space_emoji_search_index() -> Array[(String, String)] {
+  match space_emoji_search_cache.v {
+    Some(idx) => idx
+    None => {
+      let idx : Array[(String, String)] = Array::new()
+      for entry in comma_icons::space_emojis {
+        idx.push((entry.0, ascii_lower(entry.0 + " " + entry.1)))
+      }
+      space_emoji_search_cache.v = Some(idx)
+      idx
+    }
+  }
+}
+
+fn space_query_terms(query : String) -> Array[String] {
+  let q = ascii_lower(query.trim())
+  if q == "" {
+    return []
+  }
+  let terms : Array[String] = []
+  for part in q.split(" ") {
+    let token = part.to_string().trim()
+    if token != "" {
+      terms.push(token)
+    }
+  }
+  terms
+}
+
+fn filter_space_catalog(index : Array[(String, String)], query : String) -> Array[String] {
+  let terms = space_query_terms(query)
+  let out : Array[String] = Array::new()
+  if terms.length() == 0 {
+    for item in index {
+      out.push(item.0)
+    }
+    return out
+  }
+  for item in index {
+    let mut matched = true
+    for term in terms {
+      if !item.1.contains(term) {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      out.push(item.0)
+    }
+  }
+  out
+}
+
+fn is_known_space_icon(name : String) -> Bool {
+  space_icon_map(false).contains(name)
+}
+
+fn effective_space_icon(icon : String, is_default : Bool) -> String {
+  let trimmed = icon.trim()
+  if trimmed == "" && is_default { "home" } else { trimmed }
+}
+
+///|
+/// True when a Space icon value is a non-ASCII emoji string rather than a registered icon key.
+fn is_space_emoji(icon : String) -> Bool {
+  let trimmed = icon.trim()
+  if trimmed == "" || is_known_space_icon(trimmed) {
+    return false
+  }
+  for i in 0..<trimmed.length() {
+    if trimmed.code_unit_at(i) > 0x7F {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Whether every Space's icon is drawn filled (`comma_app_state::space_icons_filled_pref`).
+fn space_icons_filled(m : comma_app_state::AppModel) -> Bool {
+  m.pref_on(comma_app_state::space_icons_filled_pref, false)
+}
+
+fn space_icon_named(name : String, filled : Bool) -> comma_icons::Icon {
+  match space_icon_map(filled).get(name) {
+    Some(icon) => icon
+    // (none picked, or one this client does not know)
+    None => ic("PlaceholderIcon")
+  }
+}
+
+fn space_icon(s : comma_app_state::HomeSpace, filled : Bool) -> comma_icons::Icon {
+  space_icon_named(effective_space_icon(s.icon, s.is_default), filled)
+}
+
+///|
+/// Draws a Space's registered Invar icon, its raw emoji glyph, or the fallback placeholder at `size`.
+fn space_icon_view(v : view::View, icon : String, is_default : Bool, size : Double, ink : () -> Int64, filled~ : Bool) -> Unit {
+  let eff = effective_space_icon(icon, is_default)
+  if is_space_emoji(eff) {
+    let glyph_size = if size > comma_tokens::space_2xl { comma_ui::tw(6.5) } else { comma_tokens::type_scale_text_sm.size }
+    let role = comma_tokens::TypeRole::{ size: glyph_size, line: size, tracking: 0.0 }
+    let _ = v.box(fn(cell : view::View) -> Unit {
+      let _ = cell
+      .width(view::Live::Is(Some(size)))
+      .height(view::Live::Is(Some(size)))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = cell.box(fn(w : view::View) -> Unit {
+        let _ = w.words(view::Live::Is(eff), look=comma_ui::words_in(role, max_lines=1)).ink(view::Live::By(ink))
+      })
+    })
+  } else {
+    let _ = comma_ui::icon_node(v, space_icon_named(eff, filled), size, ink)
+  }
+}
+
+///|
+/// A menu row for a Space, rendering either its registered icon or its emoji glyph in the leading slot.
+fn space_menu_row(s : comma_app_state::HomeSpace, press : () -> Unit, filled~ : Bool, checked~ : Bool = false) -> comma_ui::MenuRow {
+  let eff = effective_space_icon(s.icon, s.is_default)
+  if is_space_emoji(eff) {
+    let icon = s.icon
+    let is_def = s.is_default
+    comma_ui::menu_item(space_name(s), press, leading=fn(slot : view::View) -> Unit {
+      space_icon_view(slot, icon, is_def, comma_tokens::space_xl, fn() { comma_ui::colors().text_secondary }, filled~)
+    }, checked~)
+  } else {
+    comma_ui::menu_item(space_name(s), press, icon=space_icon(s, filled), checked~)
+  }
+}
+
+fn space_catalog_matches(haystack : String, query : String) -> Bool {
+  let terms = space_query_terms(query)
+  if terms.length() == 0 {
+    return true
+  }
+  let hay = ascii_lower(haystack)
+  for term in terms {
+    if !hay.contains(term) {
+      return false
+    }
+  }
+  true
+}
+
+fn space_name(s : comma_app_state::HomeSpace) -> String {
+  if s.name == "" { msg("nav_home") } else { s.name }
+}

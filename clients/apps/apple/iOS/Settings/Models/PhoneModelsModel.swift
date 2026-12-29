@@ -78,6 +78,36 @@ final class PhoneModelsModel {
         }
     }
 
+    func isPaidOnly(_ modelID: String?) -> Bool {
+        guard let modelID, let option = models.first(where: { $0.id == modelID }) else { return false }
+        let serving = profiles.filter { profile in
+            guard let id = profile.string("id"), option.serving.contains(id) else { return false }
+            return !profile.bool("disabled")
+        }
+        return !serving.isEmpty && !serving.contains { $0.bool("subscription") }
+    }
+
+    func pickModel(_ modelID: String?, from current: PhoneModelSelection, autoPaid: Bool) -> (selection: PhoneModelSelection, autoPaid: Bool) {
+        let id = (modelID?.isEmpty == false) ? modelID : nil
+        guard id != current.model else { return (current, autoPaid) }
+        var next = current
+        next.kind = id == nil ? "builtin" : "catalog"
+        next.model = id
+        next.effort = nil
+        if let profileID = next.profile,
+           let id,
+           let option = models.first(where: { $0.id == id }),
+           option.serving.contains(profileID) {
+            // Keep the selected profile when the new model is still served by it.
+        } else {
+            next.profile = nil
+        }
+        let allowed = current.allowPaid && !autoPaid
+        let auto = !allowed && id != nil && next.profile == nil && isPaidOnly(id)
+        next.allowPaid = allowed || auto
+        return (next, auto)
+    }
+
     func title(_ selection: PhoneModelSelection) -> String {
         guard selection.kind != "builtin", let id = selection.model else { return String(localized: "Comma default") }
         return models.first { $0.id == id }?.name ?? id

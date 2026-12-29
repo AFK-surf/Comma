@@ -169,6 +169,10 @@ defmodule CommaWeb.IMessageIntegration do
           :ok
 
         :ignore ->
+          raw_body
+          |> PhotonIMessage.ignored_webhook_summary()
+          |> log_photon_webhook_ignored()
+
           :ok
       end
     end
@@ -196,6 +200,30 @@ defmodule CommaWeb.IMessageIntegration do
       failure_detail: info[:failure_detail],
       failure_message: info.failure_message,
       message_transport: info.message_transport
+    )
+  end
+
+  defp log_photon_webhook_ignored(%{event_type: "message.failed"} = info) do
+    Logger.warning("imessage_photon_webhook_ignored",
+      event_type: info[:event_type],
+      platform: info[:platform],
+      message_id: info[:message_id],
+      space_id: info[:space_id],
+      content_type: info[:content_type],
+      message_status: info[:message_status],
+      message_transport: info[:message_transport]
+    )
+  end
+
+  defp log_photon_webhook_ignored(info) do
+    Logger.info("imessage_photon_webhook_ignored",
+      event_type: info[:event_type],
+      platform: info[:platform],
+      message_id: info[:message_id],
+      space_id: info[:space_id],
+      content_type: info[:content_type],
+      message_status: info[:message_status],
+      message_transport: info[:message_transport]
     )
   end
 

@@ -38,6 +38,7 @@ defmodule SalixStore.PostmarkTest do
       {status, resp} =
         case req["Subject"] do
           "reject-422" -> {422, %{"ErrorCode" => 300, "Message" => "Invalid 'To' address."}}
+          "no-credits" -> {422, %{"ErrorCode" => 405, "Message" => "Not allowed to send"}}
           "reject-200" -> {200, %{"ErrorCode" => 406, "Message" => "Inactive recipient"}}
           _ -> {200, %{"ErrorCode" => 0, "Message" => "OK", "MessageID" => "msg-1"}}
         end
@@ -164,6 +165,34 @@ defmodule SalixStore.PostmarkTest do
 
     assert {:error, {:postmark, 200, 406}} =
              Postmark.send_message("login@comma.test", "a@x.com", "reject-200", "Body")
+  end
+
+  test "an account out of credits is counted for the platform service account alert" do
+    owner = SystemsRuntime.Proc.self()
+    id = {__MODULE__, SystemsRuntime.Proc.make_ref()}
+
+    :ok =
+      SystemsRuntime.Telemetry.attach(
+        id,
+        [:salix, :platform_service, :failure],
+        fn _event, _measurements, metadata, _ ->
+          if SystemsRuntime.Proc.self() == owner,
+            do: SystemsRuntime.Proc.send(owner, {:refusal, metadata})
+        end,
+        nil
+      )
+
+    on_exit(fn -> SystemsRuntime.Telemetry.detach(id) end)
+
+    assert {:error, {:postmark, 422, 300}} =
+             Postmark.send_email("login@comma.test", ["a@x.com"], "reject-422", "Body")
+
+    refute_received {:refusal, _}
+
+    assert {:error, {:postmark, 422, 405}} =
+             Postmark.send_email("login@comma.test", ["a@x.com"], "no-credits", "Body")
+
+    assert_received {:refusal, %{service: "postmark", reason: "quota_exhausted"}}
   end
 
   test "a caller's own server sends, replies and looks up with its own token" do

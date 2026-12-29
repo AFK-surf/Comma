@@ -20,6 +20,8 @@ import "view"
 
 // (a Mac's window: room kept for its lights, and they in it)
 let shot_lights : signals::Ref[Bool] = signals::ref_new(false)
+// (the split-shell shots exercise the unified shell gated behind `home_spaces_enabled`)
+let shot_home_spaces : signals::Ref[Bool] = signals::ref_new(false)
 
 fn shell_split_lights(root : view::View) -> Unit {
   let _ = root.box(fn(row : view::View) -> Unit {
@@ -41,14 +43,17 @@ fn shell_split_shots(dir : String, wanted : (String) -> Bool) -> Int {
     }
     comma_app::set_locale(comma_i18n::Locale::En)
     comma_ui::set_dark(Some(app_dark))
-    comma_ui::set_chrome_mode(if space_dark { comma_ui::ScopeMode::ScopeDark } else { comma_ui::ScopeMode::ScopeLight })
     shot_lights.v = !windows
+    shot_home_spaces.v = true
     let path = "\{dir}/\{name}.png"
     let ok = film::picture(fn(root : view::View) {
       app_page(root, which, w, h)
+      // (after the app, which says its own as it is made)
+      comma_ui::set_chrome_mode(if space_dark { comma_ui::ScopeMode::ScopeDark } else { comma_ui::ScopeMode::ScopeLight })
       if !windows { shell_split_lights(root) }
     }, path~, w~, h~, scale=2.0, platform=if windows { 3 } else { 0 }, inset=windows, dark=app_dark, script~, at=1500.0, theme=comma_ui::ui_theme)
     shot_lights.v = false
+    shot_home_spaces.v = false
     comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
     film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
     if !ok {
@@ -95,17 +100,19 @@ fn shell_split_shots(dir : String, wanted : (String) -> Bool) -> Int {
     }
     comma_app::set_locale(comma_i18n::Locale::En)
     comma_ui::set_dark(Some(app_dark))
-    comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeLight)
     shot_lights.v = true
+    shot_home_spaces.v = true
     // (by where the buttons are, which their names say of the sidebars too)
     let side = "tapxy 1416 22\nwait 900\n"
     let fold = "tapxy 90 22\nwait 1300\ntapxy 90 22\nwait 1300\n"
     let out = "\{dir}/\{name}.mp4"
     let ok = film::film(fn(root : view::View) {
       app_page(root, 220, w, h)
+      comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeLight)
       shell_split_lights(root)
     }, script=fold + fold + side + side + side + fold, out~, w~, h~, scale=2.0, dark=app_dark, fps=120, prepare="wait 800", theme=comma_ui::ui_theme)
     shot_lights.v = false
+    shot_home_spaces.v = false
     comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
     film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
     if !ok {

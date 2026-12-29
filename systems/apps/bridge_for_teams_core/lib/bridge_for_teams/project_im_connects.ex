@@ -109,6 +109,18 @@ defmodule BridgeForTeams.ProjectIMConnects do
   end
 
   @doc """
+  Strictly read-only listing of `provider` connects for an already-loaded
+  `project`, without database lookups, reconciliation, or diagnostic writes.
+  """
+  @spec list_project_connects_read_only_for_project(Project.t(), String.t() | nil) :: result()
+  def list_project_connects_read_only_for_project(%Project{} = project, provider \\ nil) do
+    with :ok <- ensure_group_ready(project),
+         :ok <- validate_list_provider(provider) do
+      do_list(project, provider)
+    end
+  end
+
+  @doc """
   Read the `provider` connects of already loaded projects from Salix: one call
   per project with a Salix group, and no database reads, reconciliation or
   diagnostics writes. The caller bounds `projects`. A project whose Salix group
@@ -330,6 +342,129 @@ defmodule BridgeForTeams.ProjectIMConnects do
   # applied to map results; lifecycle results (e.g. `:ok`) pass through unchanged.
   defp mark_action(connect, action) when is_map(connect), do: Map.put(connect, "action", action)
   defp mark_action(connect, _action), do: connect
+
+  @doc """
+  Create a Slack App via Slack's `apps.manifest.create` using a one-shot App
+  Configuration Token (`xoxe.xoxp-...` or `xoxe-...`) and connect it to the
+  project's Salix group. The configuration token is never persisted, logged,
+  or written to audit records.
+  """
+  @spec create_slack_connect_from_config_token(
+          Ecto.UUID.t(),
+          Ecto.UUID.t(),
+          map(),
+          keyword()
+        ) :: result()
+  def create_slack_connect_from_config_token(org_id, project_id, attrs \\ %{}, opts \\ []) do
+    attrs = stringify(attrs)
+    safe_attrs = Map.drop(attrs, ["config_token"])
+
+    Logger.info("project_im_connect_create_requested",
+      org_id: org_id,
+      project_id: project_id,
+      provider: "slack",
+      mode: "config_token"
+    )
+
+    result =
+      with {:ok, org, project} <- fetch_org_project(org_id, project_id),
+           :ok <- ensure_group_ready(project),
+           :ok <- validate_provider_for_kind(project, "slack"),
+           :ok <- validate_config_token_present(attrs),
+           :ok <- validate_inbound_agent(project, "slack", safe_attrs) do
+        salix_payload =
+          org
+          |> payload(project, "slack", safe_attrs)
+          |> Map.put("config_token", attrs["config_token"])
+
+        case call_optional_salix(:create_slack_connect_from_config_token, [
+               org.salix_tenant_id,
+               project.salix_group_id,
+               salix_payload
+             ]) do
+          {:ok, connect} ->
+            connect = mark_action(connect, "created")
+            log_created(org.id, project.id, "slack", connect, project.salix_group_id)
+
+            maybe_record_project_im_audit(
+              project_im_action("slack", "created"),
+              org,
+              project,
+              "slack",
+              connect,
+              safe_attrs,
+              opts
+            )
+
+            {:ok, connect}
+
+          {:error, reason} ->
+            normalized = normalize_slack_provision_error(reason)
+            log_failed(org.id, project.id, "slack", normalized)
+            {:error, normalized}
+        end
+      else
+        {:error, reason} ->
+          normalized = normalize_slack_provision_error(reason)
+          log_failed(org_id, project_id, "slack", normalized)
+          {:error, normalized}
+      end
+
+    maybe_record_project_im_write_attempt(
+      result,
+      project_im_action("slack", "created"),
+      org_id,
+      project_id,
+      "slack",
+      safe_attrs,
+      opts
+    )
+
+    result
+  end
+
+  defp validate_config_token_present(%{"config_token" => token}) when is_binary(token) do
+    if String.trim(token) != "", do: :ok, else: {:error, {:missing_credentials, ["config_token"]}}
+  end
+
+  defp validate_config_token_present(_attrs),
+    do: {:error, {:missing_credentials, ["config_token"]}}
+
+  defp normalize_slack_provision_error(:unsupported), do: :unavailable
+  defp normalize_slack_provision_error(:unavailable), do: :unavailable
+  defp normalize_slack_provision_error(:not_found), do: :not_found
+  defp normalize_slack_provision_error(:group_not_ready), do: :group_not_ready
+  defp normalize_slack_provision_error(:workers_retired), do: :workers_retired
+  defp normalize_slack_provision_error(:connect_rejected), do: :connect_rejected
+  defp normalize_slack_provision_error(:model_not_allowed), do: :model_not_allowed
+  defp normalize_slack_provision_error(:unsupported_provider), do: :unsupported_provider
+  defp normalize_slack_provision_error(:invalid_inbound_agent), do: :invalid_inbound_agent
+  defp normalize_slack_provision_error(:invalid_member_scope), do: :invalid_member_scope
+  defp normalize_slack_provision_error(:task_agent_unavailable), do: :task_agent_unavailable
+
+  defp normalize_slack_provision_error(:invalid_configuration_token),
+    do: :invalid_configuration_token
+
+  defp normalize_slack_provision_error(:configuration_access_denied),
+    do: :configuration_access_denied
+
+  defp normalize_slack_provision_error(:invalid_manifest), do: :invalid_manifest
+  defp normalize_slack_provision_error(:timeout), do: :slack_create_timeout
+  defp normalize_slack_provision_error(:slack_create_timeout), do: :slack_create_timeout
+  defp normalize_slack_provision_error(:slack_unavailable), do: :slack_unavailable
+
+  defp normalize_slack_provision_error({:missing_credentials, fields}) when is_list(fields),
+    do: {:missing_credentials, fields}
+
+  defp normalize_slack_provision_error({:rate_limited, seconds})
+       when is_integer(seconds) and seconds > 0,
+       do: {:rate_limited, seconds}
+
+  defp normalize_slack_provision_error({:slack_app_created_connect_failed, app_id})
+       when is_binary(app_id) and app_id != "",
+       do: {:slack_app_created_connect_failed, app_id}
+
+  defp normalize_slack_provision_error(_other), do: :slack_provision_failed
 
   @doc """
   Begins making a Feishu app by a scan for a swarm: the link the admin opens
@@ -1399,6 +1534,7 @@ defmodule BridgeForTeams.ProjectIMConnects do
       "inbound_agent_id" => credentials["inbound_agent_id"],
       "inbound_tasks" => inbound_tasks(credentials["inbound_tasks"]),
       "member_scope" => credentials["member_scope"],
+      "initiator_email" => credentials["initiator_email"],
       "auto_join_public_channels" => boolean_or_nil(credentials["auto_join_public_channels"])
     }
     |> drop_blank()
@@ -1566,7 +1702,9 @@ defmodule BridgeForTeams.ProjectIMConnects do
           "client_secret",
           "signing_secret",
           "bot_token",
-          "token"
+          "token",
+          "config_token",
+          "refresh_token"
         ])
     )
   end

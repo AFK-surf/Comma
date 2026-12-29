@@ -30,6 +30,7 @@ import {
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -42,6 +43,7 @@ import {
 import { Button as AriaButton } from "react-aria-components";
 import { flushSync } from "react-dom";
 import type { ChatAttentionCard, ChatAttentionCardKind } from "./useChatAttentionCards";
+import { ComposerDocksVeiledContext } from "../thread/threadContexts";
 import type { ChatCreatedTask } from "./useChatCreatedTasks";
 
 /** "chat" opens the Task's chat beside this one; "page" opens the Task itself. */
@@ -207,8 +209,10 @@ export const ChatTaskPanel = memo(function ChatTaskPanel({
   const attentionCount = attentionCards.length + attentionTasks.length;
   const activeCount = activeTasks.length;
 
-  const effectivePopover: ChatDockPopoverKind | null =
-    openPopover === "attention" && attentionCount > 1
+  const veiled = useContext(ComposerDocksVeiledContext);
+  const effectivePopover: ChatDockPopoverKind | null = veiled
+    ? null
+    : openPopover === "attention" && attentionCount > 1
       ? "attention"
       : openPopover === "active" && activeCount > 0
         ? "active"
@@ -900,7 +904,6 @@ const ChatAttentionCardRow = memo(function ChatAttentionCardRow({
         </span>
         <span aria-hidden className="comma-chat-dock-dot" />
         <span className="comma-chat-task-item-title">{card.title}</span>
-        <span className="comma-chat-dock-kicker">{card.kindLabel}</span>
         {card.expiresAt !== null ? (
           <span className="comma-chat-dock-card-trailing">
             <DockCountdown expiresAt={card.expiresAt} />
@@ -926,7 +929,6 @@ const ChatAttentionCardRow = memo(function ChatAttentionCardRow({
         </span>
         <span aria-hidden className="comma-chat-dock-dot" />
         <span className="comma-chat-task-item-title">{card.title}</span>
-        <span className="comma-chat-dock-kicker">{card.kindLabel}</span>
         {card.expiresAt !== null ? (
           <span className="comma-chat-dock-card-trailing">
             <DockCountdown expiresAt={card.expiresAt} />

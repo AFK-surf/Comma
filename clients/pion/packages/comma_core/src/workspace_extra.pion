@@ -68,6 +68,8 @@ pub enum ExtraCmd {
   // A picture for the avatar (its bytes, type and name: profile.ts:98 `profile.uploadAvatar`).
   UploadAvatar(ImmArray[Byte], String, String)
   OpenBillingPortal
+  GetBillingTopup
+  SaveBillingTopup(Bool, Int64, String, Int64)
   Checkout(String)
   Redeem(String)
   // The balance read again (`billing.refresh` with a workspace: the summary only).
@@ -248,6 +250,7 @@ enum ExtraReq {
   Summary(String, Int)
   Plans(Int)
   BillingPage(String)
+  BillingTopup(String, Int)
   Redeem(String, Int)
   // (workspace, plan)
   Preview(String, String)
@@ -448,6 +451,7 @@ pub struct ExtraView {
   pub plans : Array[comma_protocol::BillingPlan]
   pub billing_error : Option[String]
   pub billing_read_ms : Int64
+  pub billing_topup : Option[comma_protocol::BillingAutoTopup]
   // The cloud meeting bot's settings as Settings › Meeting read them (None: not read), and whether their read failed.
   pub meeting_bot : Option[comma_protocol::PersonalMeetingSettings]
   pub meeting_bot_error : Bool
@@ -614,6 +618,7 @@ struct ExtraState {
   mut billing_warning_failed : Bool
   mut billing_plans_failed : Bool
   mut billing_read_ms : Int64
+  mut billing_topup : Option[comma_protocol::BillingAutoTopup]
   credit_dismissed : Map[String, (String, Int)]
   mut credit_watch_ws : String
   mut credit_watchers : Int
@@ -795,6 +800,7 @@ fn new_extra_state() -> ExtraState {
     billing_warning_failed: false,
     billing_plans_failed: false,
     billing_read_ms: 0L,
+    billing_topup: None,
     credit_dismissed: Map::new(),
     credit_watch_ws: "",
     credit_watchers: 0,
@@ -1133,6 +1139,7 @@ pub fn Core::extra(self : Core) -> ExtraView {
     plans: x.plans,
     billing_error: x.billing_error,
     billing_read_ms: x.billing_read_ms,
+    billing_topup: x.billing_topup,
     meeting_bot: x.meeting_bot,
     meeting_bot_error: x.meeting_bot_error,
     mesh_at_launch: x.mesh_at_launch,
@@ -2238,6 +2245,14 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
   let base = self.config.api_base_url
   let env = comma_protocol::ascii_lower(channel_name(self.info.channel))
   match cmd {
+    ExtraCmd::GetBillingTopup =>
+      if !busy_with(self.extra.busy, "billing:topup") {
+        self.extra_change("billing:topup:read", "GET", comma_protocol::billing_topup_path(ws), None, ExtraReq::BillingTopup("billing:topup:read", self.extra.workspace_epoch))
+      }
+    ExtraCmd::SaveBillingTopup(enabled, threshold, pack, cap) =>
+      if !busy_with(self.extra.busy, "billing:topup") {
+        self.extra_change("billing:topup:save", "PUT", comma_protocol::billing_topup_path(ws), Some(comma_protocol::billing_topup_body(enabled, threshold, pack, cap)), ExtraReq::BillingTopup("billing:topup:save", self.extra.workspace_epoch))
+      }
     ExtraCmd::OpenBillingPortal => {
       self.extra.redeemed = ""
       self.extra_change("billing:portal", "POST", comma_protocol::billing_portal_path(ws), Some(comma_protocol::billing_portal_body(comma_protocol::billing_return_url(base, env, "portal"), self.random_id("bill"))), ExtraReq::BillingPage("portal"))
@@ -3740,6 +3755,16 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           x.billing_plans_failed = false
         }
         Err(_) => x.billing_plans_failed = true
+      }
+    }
+    ExtraReq::BillingTopup(key, epoch) => {
+      if epoch != x.workspace_epoch { return }
+      match then(r, comma_protocol::decode_billing_topup) {
+        Ok(settings) => {
+          x.billing_topup = Some(settings)
+          self.extra_settled(key, None)
+        }
+        Err(e) => self.extra_settled(key, Some(e))
       }
     }
     ExtraReq::BillingPage(what) => {

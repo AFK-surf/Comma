@@ -176,12 +176,12 @@ fn tray_call_avatar_box(wid : Int) -> Option[(Double, Double, Double, Double, Do
   ui::as_window(wid, fn() {
     match ui::view_tree() {
       Some(tr) => tr.each_drawn_scaled(fn(c, x, y, a, s) {
-        if c.tint != 0L && tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.01) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.01) {
-          let box_side = c.w * s
-          let disc = box_side * TRAY_CHAT_ICON_DISC_SHARE
-          let cx = x + box_side * 0.5
-          let cy = y + box_side * 0.5
-          found = Some((cx - disc * 0.5, cy - disc * 0.5, disc, disc, a))
+        if c.tint == 0L && (c.ground & 0xFFL) > 0L && tray_chat_approx(c.w, TRAY_CHAT_AVATAR_SIZE, 0.01) && tray_chat_approx(c.h, TRAY_CHAT_AVATAR_SIZE, 0.01) {
+          let side = c.w * s
+          match found {
+            Some(prev) if prev.0 <= x => ()
+            _ => found = Some((x, y, side, side, a))
+          }
         }
       })
       None => ()
@@ -1298,8 +1298,6 @@ test "tray chat call R8b-3: a call's end said as a failure hands the open panel 
   place_sig.set_broadcast(true)
   let focus_sig = signals::signal(true)
   focus_sig.set_broadcast(true)
-  let fail_sig = signals::signal(0)
-  fail_sig.set_broadcast(true)
   let mut to_main_count = 0
   let cbs = TrayChatCallbacks::{
     ..tray_chat_callbacks_noop,
@@ -1309,7 +1307,7 @@ test "tray chat call R8b-3: a call's end said as a failure hands the open panel 
   let host = TrayChatBackdropHost::install(true)
   ui::set_window_tree(fn(_wid : Int, _what : String) {
     fn(root : view::View) {
-      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs, call_failed=fn() { fail_sig.get() })
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
     }
   })
   let wid = ui::window_open_here("tray-chat")
@@ -1320,8 +1318,8 @@ test "tray chat call R8b-3: a call's end said as a failure hands the open panel 
   let call = fn(phase : comma_app_state::DesktopCallPhase, session : String, connected_at : Int64) {
     fed(comma_app_state::DesktopCallAct::FedCore(true, phase, if phase == comma_app_state::DesktopCallPhase::CallIdle { "" } else { "ws-personal" }, session, "", "", false, connected_at, [], []))
   }
-  let bump_fail = fn() { fail_sig.set(signals::untracked(fn() { fail_sig.get() }) + 1) }
-  let fails = fn() -> Int { signals::untracked(fn() { fail_sig.get() }) }
+  let bump_fail = fn() { fed(comma_app_state::DesktopCallAct::FedEndFailed) }
+  let fails = fn() -> Int { signals::untracked(fn() { m.more.desktop_call.get().end_failed }) }
   let mut opens = 1
   let reopen = fn() {
     ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
@@ -1432,7 +1430,7 @@ test "tray chat call R8b-3: a call's end said as a failure hands the open panel 
   // 3h. The count put back (signing out starts the call's state over): going down is no failure; the next one is.
   reopen()
   let had = fails()
-  fail_sig.set(0)
+  m.more.desktop_call.set(comma_app_state::desktop_call_idle)
   t.frame(ms=16.0)
   debug_assert(had > 0 && fails() == 0 && to_main_count == 3, "R8b-3h: the count put back must not hand over: had \{had}, handed \{to_main_count}")
   bump_fail()
@@ -1452,9 +1450,8 @@ test "tray chat call R8b-3x: a panel built after a failure was already said hand
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let m = tray_call_model()
-  let fail_sig = signals::signal(1)
-  fail_sig.set_broadcast(true)
-  let fails = fn() -> Int { signals::untracked(fn() { fail_sig.get() }) }
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedEndFailed)))
+  let fails = fn() -> Int { signals::untracked(fn() { m.more.desktop_call.get().end_failed }) }
   debug_assert(fails() == 1, "R8b-3x: one failure counted before the panel is built, got \{fails()}")
   let open_sig = signals::signal(true)
   open_sig.set_broadcast(true)
@@ -1473,7 +1470,7 @@ test "tray chat call R8b-3x: a panel built after a failure was already said hand
   let host = TrayChatBackdropHost::install(true)
   ui::set_window_tree(fn(_wid : Int, _what : String) {
     fn(root : view::View) {
-      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs, call_failed=fn() { fail_sig.get() })
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
     }
   })
   let wid = ui::window_open_here("tray-chat")
@@ -1486,7 +1483,7 @@ test "tray chat call R8b-3x: a panel built after a failure was already said hand
   t.frame(ms=16.0)
   debug_assert(to_main_count == 0, "R8b-3x: another failure's notice right after the dial is pressed must not hand over: got \{to_main_count}")
   // (the dial's own failure, said, still does: the panel was listening all along)
-  fail_sig.set(2)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedEndFailed)))
   t.frame(ms=16.0)
   debug_assert(fails() == 2 && to_main_count == 1, "R8b-3x: the dial's own failure, said, must hand over: count \{fails()}, handed \{to_main_count}")
 
@@ -1629,6 +1626,7 @@ test "tray chat call R8b-5: concurrent in-flight direct sends preserve earlier k
   })
   t.frame(ms=16.0)
   let key_b = take_one_direct(f1, "msg B", "R8b-5(B)")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(key_b))
   m.act(comma_app_state::AppAction::DirectSendSaid(key_b, 2, "busy"))
   t.frame(ms=16.0)
   debug_assert(r8_field_value(t, wid) == Some("msg B"), "R8b-5: busy restores msg B")
@@ -1646,6 +1644,7 @@ test "tray chat call R8b-5: concurrent in-flight direct sends preserve earlier k
   debug_assert(r8_field_value(t, wid) == Some(""), "R8b-5: field empty after key_b2 ok")
 
   // Now key_a arrives refused -> msg A must STILL be restored (not lost when key_b was sent).
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(key_a))
   m.act(comma_app_state::AppAction::DirectSendSaid(key_a, 2, "refused"))
   t.frame(ms=16.0)
   debug_assert(r8_field_value(t, wid) == Some("msg A"), "R8b-5: late refused on earlier key_a must restore msg A")
@@ -1656,12 +1655,92 @@ test "tray chat call R8b-5: concurrent in-flight direct sends preserve earlier k
   set_locale(prev_locale)
 }
 
-test "tray chat call B-call-failed-opt: omitted call_failed adds no subscription; provided source ignores non-zero init, hands off once while open, skips closed increments, and disposes on unmount" {
+test "tray chat call E1 F: desktop_call.end_failed hands off once while open, skips closed increments, resets to 0 on sign-out without handoff, and disposes on unmount" {
   let prev_locale = signals::untracked(fn() { locale() })
   let prev_dark = comma_ui::dark_override()
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let m = tray_call_model()
+  let bump_fail = fn() {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedEndFailed)))
+  }
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let to_main = signals::ref_new(0)
+  let cbs = TrayChatCallbacks::{ ..tray_chat_callbacks_noop, on_to_main: fn() { to_main.v += 1 } }
+
+  // Pre-seed non-zero end_failed before mounting: must not hand off on mount.
+  bump_fail()
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("tray-cf-e1")
+  t.run_for(500.0)
+  debug_assert(to_main.v == 0, "E1 F: non-zero initial end_failed must not hand off: got \{to_main.v}")
+
+  // FedEndFailed while open -> on_to_main +1.
+  let tm0 = to_main.v
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(to_main.v - tm0 == 1, "E1 F: FedEndFailed while open must hand off +1: got \{to_main.v - tm0}")
+
+  // Closed -> FedEndFailed does not hand off (nor retroactively on reopen).
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(700.0)
+  let tm1 = to_main.v
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(to_main.v - tm1 == 0, "E1 F: FedEndFailed while closed must not hand off: got \{to_main.v - tm1}")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.run_for(500.0)
+  debug_assert(to_main.v - tm1 == 0, "E1 F: reopen must not retroactively hand off closed increment: got \{to_main.v - tm1}")
+
+  // Navigate to Login while closed before reopening and dispatching SignedOut so the main_display route watch does not
+  // fire, isolating the `n > 0` guard when SignedOut resets `end_failed` to 0.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(700.0)
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Login))
+  t.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(3); open_sig.set(true) }) })
+  t.run_for(500.0)
+  let tm2 = to_main.v
+  let _ = m.dispatch(comma_app_state::AppAction::SignedOut)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { m.more.desktop_call.get().end_failed }) == 0, "E1 F: SignedOut resets end_failed to 0")
+  debug_assert(to_main.v - tm2 == 0, "E1 F: SignedOut resetting end_failed to 0 must not hand off: got \{to_main.v - tm2}")
+
+  // Unmount disposes reaction.
+  let tm3 = to_main.v
+  ui::window_close_here(wid)
+  t.frame(ms=16.0)
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(to_main.v - tm3 == 0, "E1 F: unmounted tree must not react to further FedEndFailed: got \{to_main.v - tm3}")
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray chat call E1 F6: FedEndFailed dispatched with no frame while hidden does not hand off on reopen, and next failure while open hands off +1" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = tray_call_model()
+  let bump_fail = fn() {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedEndFailed)))
+  }
   let open_sig = signals::signal(false)
   open_sig.set_broadcast(true)
   let rev_sig = signals::signal(0)
@@ -1670,74 +1749,42 @@ test "tray chat call B-call-failed-opt: omitted call_failed adds no subscription
   place_sig.set_broadcast(true)
   let focus_sig = signals::signal(true)
   focus_sig.set_broadcast(true)
-  let fail_sig = signals::signal(3)
-  fail_sig.set_broadcast(true)
   let to_main = signals::ref_new(0)
   let cbs = TrayChatCallbacks::{ ..tray_chat_callbacks_noop, on_to_main: fn() { to_main.v += 1 } }
 
-  // (1) Compare live signal nodes/links delta: omitted call_failed vs provided call_failed.
-  let measure_tree = fn(with_cf : Bool) -> (Int, Int) {
-    let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
-    let host = TrayChatBackdropHost::install(false)
-    let n0 = signals::live_node_count()
-    let l0 = signals::live_link_count()
-    ui::set_window_tree(fn(_wid : Int, _what : String) {
-      fn(root : view::View) {
-        if with_cf {
-          tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs, call_failed=fn() { fail_sig.get() })
-        } else {
-          tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
-        }
-      }
-    })
-    let wid = ui::window_open_here("tray-cf-measure")
-    t.frame(ms=16.0)
-    let dn = signals::live_node_count() - n0
-    let dl = signals::live_link_count() - l0
-    ui::window_close_here(wid)
-    hostapi::set_host(host.before)
-    t.dispose()
-    (dn, dl)
-  }
-  // Warm up one-time process/package allocations before comparing omitted vs provided.
-  let _ = measure_tree(false)
-  let (dn_omit, dl_omit) = measure_tree(false)
-  let (dn_omit2, dl_omit2) = measure_tree(false)
-  debug_assert(dn_omit2 == dn_omit && dl_omit2 == dl_omit, "B-call-failed-opt: consecutive omitted measurements must match: first=(\{dn_omit},\{dl_omit}) second=(\{dn_omit2},\{dl_omit2})")
-  let (dn_with, dl_with) = measure_tree(true)
-  // `root.reacts(cf, ...)` adds 1 memo + 1 effect = +2 nodes, +2 links vs omitted `call_failed`.
-  debug_assert(dn_with - dn_omit == 2 && dl_with - dl_omit == 2, "B-call-failed-opt: provided call_failed must add exactly +2 nodes and +2 links vs omitted: omit=(\{dn_omit},\{dl_omit}) with=(\{dn_with},\{dl_with})")
-
-  // (2) Behavior with non-zero initial value, open increment, closed increment, and unmount disposal.
-  open_sig.set(true)
-  rev_sig.set(1)
-  to_main.v = 0
   let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
   let host = TrayChatBackdropHost::install(false)
   ui::set_window_tree(fn(_wid : Int, _what : String) {
     fn(root : view::View) {
-      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs, call_failed=fn() { fail_sig.get() })
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
     }
   })
-  let wid = ui::window_open_here("tray-cf-beh")
-  t.run_for(500.0)
-  debug_assert(to_main.v == 0, "B-call-failed-opt: non-zero initial value (3) must not hand off: got \{to_main.v}")
-  fail_sig.set(4)
+  let wid = ui::window_open_here("tray-f6")
   t.frame(ms=16.0)
-  debug_assert(to_main.v == 1, "B-call-failed-opt: +1 while open must hand off once: got \{to_main.v}")
+  // Normal open -> close (confirm no handoff).
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
   ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
   t.run_for(700.0)
-  fail_sig.set(5)
-  t.frame(ms=16.0)
-  debug_assert(to_main.v == 1, "B-call-failed-opt: +1 while closed must not hand off: got \{to_main.v}")
+  let tm0 = to_main.v
+  debug_assert(tm0 == 0, "E1 F6: close must not hand off, got \{tm0}")
+
+  // Dispatch FedEndFailed with NO frame rendered while hidden, then reopen and run frames.
+  let ef0 = signals::untracked(fn() { m.more.desktop_call.get().end_failed })
+  bump_fail()
+  debug_assert(signals::untracked(fn() { m.more.desktop_call.get().end_failed }) == ef0 + 1, "E1 F6: hidden FedEndFailed must increment end_failed by 1")
+  debug_assert(m.tray_chat_here(), "E1 F6: hidden panel tree must still keep tray_chat_here true")
   ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
   t.run_for(500.0)
-  debug_assert(to_main.v == 1, "B-call-failed-opt: reopen must not retroactively hand off closed increment: got \{to_main.v}")
+  debug_assert(to_main.v - tm0 == 0, "E1 F6: hidden failure with no intermediate frame must not hand off on reopen, got delta=\{to_main.v - tm0}")
+
+  // Next failure while open hands off +1.
+  let tm1 = to_main.v
+  bump_fail()
+  t.frame(ms=16.0)
+  debug_assert(to_main.v - tm1 == 1, "E1 F6: next failure while open must hand off +1, got delta=\{to_main.v - tm1}")
+
   ui::window_close_here(wid)
-  t.frame(ms=16.0)
-  fail_sig.set(6)
-  t.frame(ms=16.0)
-  debug_assert(to_main.v == 1, "B-call-failed-opt: unmounted tree must not react to further increments: got \{to_main.v}")
   hostapi::set_host(host.before)
   t.dispose()
   comma_ui::set_dark(prev_dark)

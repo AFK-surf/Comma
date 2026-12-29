@@ -1,0 +1,61 @@
+import "fs"
+
+fn file_kind(m : fs::Metadata) -> String {
+  if fs::is_windows() && m.reparse_tag != 0 { return "link" }
+  kind_string(m.kind)
+}
+
+fn kind_string(kind : fs::FileKind) -> String {
+  match kind {
+    fs::FileKind::File => "file"
+    fs::FileKind::Dir => "dir"
+    fs::FileKind::Symlink => "link"
+    fs::FileKind::Other => "other"
+  }
+}
+
+fn regular(w : World, f : fs::File) -> Result[fs::Metadata, Int] {
+  let m = match fs::file_metadata(w, f) { Ok(v) => v; Err(e) => return Err(fs_code(e)) }
+  if fs::is_name_surrogate(m) { return Err(-5) }
+  match m.kind {
+    fs::FileKind::File => Ok(m)
+    fs::FileKind::Dir => Err(-4)
+    _ => Err(-5)
+  }
+}
+
+fn stat_text(m : fs::Metadata, follow : Bool) -> String {
+  let exec = if !fs::is_windows() && (m.raw_mode & 73) != 0 { "1" } else { "0" }
+  let kind = if fs::is_windows() && follow { if m.is_dir_entry { "dir" } else { "file" } } else { file_kind(m) }
+  let line = StringBuilder::new()
+  line.write_string(kind)
+  line.write_string("|")
+  line.write_string(m.size.to_string())
+  line.write_string("|")
+  line.write_string(exec)
+  line.write_string("|")
+  line.write_string(m.mtime_ms.to_string())
+  line.write_string("|")
+  line.write_string(m.dev.to_uint64().to_string())
+  line.write_string("|")
+  line.write_string(m.ino.to_uint64().to_string())
+  // Windows stat includes a synthetic mode. Its lstat ends after the inode.
+  if fs::is_windows() {
+    if follow { line.write_string(if m.is_dir_entry { "|493" } else { "|420" }) }
+  } else {
+    line.write_string("|")
+    line.write_string((m.raw_mode & 4095).to_string())
+    line.write_string("|")
+    line.write_string(m.uid.to_string())
+  }
+  line.to_string()
+}
+
+pub fn lstat_raw_err(path : String) -> Result[String, Int] { Ok(stat_text(checked(fs::lstat(require_world(), path))?, false)) }
+pub fn stat_raw_err(path : String) -> Result[String, Int] { Ok(stat_text(checked(fs::stat(require_world(), path))?, true)) }
+pub fn lstat_raw(path : String) -> Option[String] { maybe(lstat_raw_err(path)) }
+pub fn stat_raw(path : String) -> Option[String] { maybe(stat_raw_err(path)) }
+pub fn lstat_uid(path : String) -> Option[Int] {
+  if fs::is_windows() { return None }
+  match fs::lstat(require_world(), path) { Ok(m) => Some(m.uid); Err(_) => None }
+}

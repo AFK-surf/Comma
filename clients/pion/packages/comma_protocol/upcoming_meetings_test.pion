@@ -63,3 +63,19 @@ test "upcoming meetings: path, ISO-8601 timestamp parsing, and payload decode" {
     Err(e) => debug_assert(false, e.to_string())
   }
 }
+
+test "upcoming meetings: the first four invited are named, and a server that names none, or sends something else there, still has its meeting read" {
+  let read = fn(attendees : String) -> UpcomingMeeting {
+    let raw = um_json("{\"calendar_connected\":true,\"meetings\":[{\"id\":\"ev_1\",\"title\":\"Design Sync\",\"start_at\":\"2026-12-09T10:00:00Z\",\"end_at\":\"2026-12-09T10:30:00Z\",\"attendee_count\":6" + attendees + "}]}")
+    match decode_upcoming_meetings(raw, "$") {
+      Ok(p) if p.meetings.length() == 1 => p.meetings[0]
+      _ => abort("the meeting is lost: " + attendees)
+    }
+  }
+  let named = read(",\"attendees\":[{\"name\":\"Lin\",\"email\":\"lin@example.com\"},{\"email\":\"mei@example.com\"},{\"name\":null,\"email\":\"\"},{\"name\":\"Sam\"},{\"name\":\"Ana\"},{\"name\":\"Kai\"}]")
+  debug_assert(named.attendees.length() == 4 && named.attendee_count == 6, "\{named.attendees.length()} of \{named.attendee_count}")
+  debug_assert(named.attendees[0] == MeetingAttendee::{ name: "Lin", email: "lin@example.com" } && named.attendees[1].email == "mei@example.com" && named.attendees[3].name == "Ana", "in their order, nobody of nothing")
+  for other in ["", ",\"attendees\":null", ",\"attendees\":7", ",\"attendees\":[\"Lin\",{\"name\":4}]"] {
+    debug_assert(read(other).attendees.length() == 0 && read(other).attendee_count == 6, "none named: " + other)
+  }
+}

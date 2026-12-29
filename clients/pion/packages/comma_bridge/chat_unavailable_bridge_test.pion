@@ -592,7 +592,7 @@ test "chat unavailable bridge: AppState-only SetReplyTarget isolates pure local 
 
 // (a message of a document read here and `up`, uploaded, refused by its conversation while `up` is still on its way:
 // where `submitted`, its upload began only once the message had gone. Answers what of this computer the composer has back)
-fn mixed_refused(up : String, submitted : Bool) -> (Int, Int64) {
+fn mixed_refused(up : String, submitted : Bool) -> ((Int, Int64), Int64, Bool) {
   let r = mixed_attach_run()
   let ready = signals::signal(submitted)
   let sent : Array[(Int, String)] = []
@@ -635,20 +635,37 @@ fn mixed_refused(up : String, submitted : Bool) -> (Int, Int64) {
   }
   r.b.send_local_files(sent[0].0, conv, "words", [("lfi1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "doc.pdf", "application/pdf", 256L)])
   let uploads = "/v1/comma/groups/g_demo/uploads"
-  debug_assert(r.app.host.respond("POST", uploads, 201, "{\"upload_id\":\"up_1\",\"part_size\":5242880}"), "its upload starts")
-  debug_assert(r.app.host.respond("PUT", uploads + "/up_1/parts/1", 200, "{\"etag\":\"e1\"}"), "its bytes")
-  debug_assert(r.app.host.respond("POST", uploads + "/up_1/complete", 201, "{\"path\":\"/uploads/" + up + "\",\"name\":\"" + up + "\",\"size\":4096}"), "it ends")
+  let stream_put = "/v1/comma/groups/g_demo/files?name=" + up + "&size=4096"
+  if r.app.host.respond("PUT", stream_put, 201, "{\"path\":\"/uploads/" + up + "\",\"name\":\"" + up + "\",\"size\":4096}") {
+    ()
+  } else {
+    debug_assert(r.app.host.respond("POST", uploads, 201, "{\"upload_id\":\"up_1\",\"part_size\":5242880}"), "its upload starts")
+    debug_assert(r.app.host.respond("PUT", uploads + "/up_1/parts/1", 200, "{\"etag\":\"e1\"}"), "its bytes")
+    debug_assert(r.app.host.respond("POST", uploads + "/up_1/complete", 201, "{\"path\":\"/uploads/" + up + "\",\"name\":\"" + up + "\",\"size\":4096}"), "it ends")
+  }
   let _ = r.app.signals.apply(r.app.host.core)
   r.b.sync()
   let back = r.b.model.pasted_for("home")
   let mut there = false
-  for d in back.items { there = there || (d.name == up && d.status == comma_app_state::AttachmentStatus::Uploaded("/uploads/" + up)) }
+  let mut up_size = -1L
+  let mut up_local = false
+  for d in back.items {
+    if d.name == up && d.status == comma_app_state::AttachmentStatus::Uploaded("/uploads/" + up) {
+      there = true
+      up_size = d.size
+      up_local = d.is_local()
+    }
+  }
   debug_assert(back.items.length() == 2 && there, "both back: " + back.items.length().to_string())
-  back.local_files()
+  (back.local_files(), up_size, up_local)
 }
 
 test "chat unavailable bridge: an uploaded file from this computer put back in the composer counts as one, with its bytes; a picture as an upload" {
-  debug_assert(mixed_refused("big.zip", false) == (2, 4352L), "the document and the archive")
-  debug_assert(mixed_refused("late.zip", true) == (2, 4352L), "its upload begun after the message had gone")
-  debug_assert(mixed_refused("late.png", true) == (1, 256L), "a picture is an upload")
+  // When attached while ready == false, big.zip went through the upload bucket (disk: false) and must keep its 4096 B size on 403 restore.
+  let (big_loc, big_sz, big_is_loc) = mixed_refused("big.zip", false)
+  debug_assert(big_loc == (1, 256L) && big_sz == 4096L && !big_is_loc, "only doc.pdf is local; big.zip keeps size 4096 and !is_local")
+  let (late_loc, late_sz, late_is_loc) = mixed_refused("late.zip", true)
+  debug_assert(late_loc == (2, 4352L) && late_sz == 4096L && late_is_loc, "its upload begun after the message had gone")
+  let (png_loc, png_sz, png_is_loc) = mixed_refused("late.png", true)
+  debug_assert(png_loc == (1, 256L) && png_sz == 4096L && !png_is_loc, "a picture is an upload and keeps its size")
 }

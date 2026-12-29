@@ -29,6 +29,8 @@ export type ChatDraftSelection = {
   note: string;
   /** Its picture, as the message's file. None for an element that was not on screen. */
   picture?: { bytes: Uint8Array; type: SelectionPictureType } | undefined;
+  /** Non-picture media attachment (e.g. whiteboard video) sent as the message's real file; `thumbnail` stays preview-only. */
+  mediaFile?: SelectionFile | undefined;
   /** The picture as its tile shows it: a URL that needs no release (a `data:` URL). */
   thumbnail?: string | undefined;
   about: ChatDraftSelectionSubject;
@@ -93,7 +95,7 @@ export type ChatDraftSelectionSubject =
     };
 
 export type SelectionPictureType = "image/png" | "image/jpeg" | "image/webp";
-type SelectionFile = {
+export type SelectionFile = {
   bytes: Uint8Array;
   name: string;
   size: number;
@@ -387,8 +389,21 @@ function elementLines(
 export function selectionFiles(staged: readonly ChatDraftSelection[]) {
   const selections = asked(staged);
   const count = selections.length;
-  const pictures = selections.flatMap((selection, index) =>
-    selection.picture
+  const pictures = selections.flatMap((selection, index) => {
+    if (selection.mediaFile) {
+      return [
+        {
+          bytes: selection.mediaFile.bytes,
+          name:
+            count === 1
+              ? selection.mediaFile.name
+              : numberedName(selection.mediaFile.name, index + 1),
+          size: selection.mediaFile.size,
+          type: selection.mediaFile.type,
+        },
+      ];
+    }
+    return selection.picture
       ? [
           {
             bytes: selection.picture.bytes,
@@ -397,8 +412,8 @@ export function selectionFiles(staged: readonly ChatDraftSelection[]) {
             type: selection.picture.type,
           },
         ]
-      : []
-  );
+      : [];
+  });
   const others = new Map<string, { file: SelectionFile; index: number }>();
   selections.forEach(({ about }, index) => {
     if (about.kind !== "screen") return;

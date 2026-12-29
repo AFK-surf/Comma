@@ -1,0 +1,469 @@
+// Shared pure model key & display name formatting (`client/core-ts/src/shapes/model-key.ts`,
+// `client/core-ts/src/shapes/model.ts`, `station/src/ops/model-name.ts`).
+// Single source of truth reused by both `pion/client-core/packages/present` and
+// `pion/station-main/packages/station_ops` with caller-supplied localized effort labels.
+
+let MN_CLAUDE_FAMILIES : ImmArray[String] = ["fable", "opus", "sonnet", "haiku"]
+let MN_LOWER : String = "abcdefghijklmnopqrstuvwxyz"
+let MN_UPPER : String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+let MN_SIDE_EFFORTS : ImmArray[String] = ["low", "medium", "high", "xhigh", "max"]
+let MN_KNOWN_FAMILIES : ImmArray[String] = [
+  "gpt", "glm", "codex", "deepseek", "qwen", "qwq", "gemini", "gemma", "kimi", "moonshot", "minimax", "grok", "mistral",
+  "devstral", "codestral", "llama", "doubao", "hunyuan", "ernie", "nemotron", "muse", "adaptive",
+]
+
+pub fn mn_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut start = 0
+  for i in 0..<s.length() {
+    let u = s.code_unit_at(i)
+    if u >= 65 && u <= 90 {
+      sb.write_string(s.slice(start, i))
+      sb.write_string(MN_LOWER.slice(u - 65, u - 64))
+      start = i + 1
+    }
+  }
+  sb.write_string(s.slice(start, s.length()))
+  sb.to_string()
+}
+
+pub fn mn_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut start = 0
+  for i in 0..<s.length() {
+    let u = s.code_unit_at(i)
+    if u >= 97 && u <= 122 {
+      sb.write_string(s.slice(start, i))
+      sb.write_string(MN_UPPER.slice(u - 97, u - 96))
+      start = i + 1
+    }
+  }
+  sb.write_string(s.slice(start, s.length()))
+  sb.to_string()
+}
+
+/// `isDigits`: `/^[0-9]+$/`.
+pub fn mn_digits(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let u = s.code_unit_at(i)
+    if u < 48 || u > 57 {
+      return false
+    }
+  }
+  true
+}
+
+/// `/^[A-Za-z]+$/`.
+fn mn_alpha(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let u = s.code_unit_at(i)
+    if !((u >= 65 && u <= 90) || (u >= 97 && u <= 122)) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn mn_split(s : String, sep : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == sep {
+      out.push(s.slice(start, i))
+      start = i + 1
+    }
+  }
+  out.push(s.slice(start, s.length()))
+  out
+}
+
+pub fn mn_join(xs : Array[String], sep : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<xs.length() {
+    if i > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(xs[i])
+  }
+  sb.to_string()
+}
+
+fn mn_join_first(xs : Array[String], n : Int, sep : String) -> String {
+  let head : Array[String] = []
+  for i in 0..<n {
+    head.push(xs[i])
+  }
+  mn_join(head, sep)
+}
+
+pub fn mn_has(xs : Array[String], x : String) -> Bool {
+  for i in 0..<xs.length() {
+    if xs[i] == x {
+      return true
+    }
+  }
+  false
+}
+
+/// The level among `levels` that `s` ends in after a dash, with something before it.
+pub fn mn_trailing_level(s : String, levels : Array[String]) -> Option[String] {
+  for i in 0..<levels.length() {
+    let l = levels[i]
+    if s.ends_with("-" + l) && s.length() > l.length() + 1 {
+      return Some(l)
+    }
+  }
+  None
+}
+
+fn mn_last_index_of(s : String, needle : String) -> Int {
+  let mut i = s.length() - needle.length()
+  while i >= 0 {
+    if s.slice(i, i + needle.length()) == needle {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn mn_stamp(s : String) -> Bool {
+  let colon = s.index_of(":")
+  if colon < 0 {
+    return false
+  }
+  mn_digits(s.slice(0, colon)) && mn_digits(s.slice(colon + 1, s.length()))
+}
+
+/// `model-key.ts` `key`: lower case, without its provider's prefix, region, version stamp or date.
+pub fn model_key(id : String) -> String {
+  let lower = mn_lower(id.trim())
+  let at = lower.index_of("[")
+  let (base, context) = if at >= 0 { (lower.slice(0, at), lower.slice(at, lower.length())) } else { (lower, "") }
+  let by_slash = mn_split(base, 47)
+  let mut m = by_slash[by_slash.length() - 1]
+  m = mn_split(m, 64)[0]
+  while true {
+    let dot = m.index_of(".")
+    if dot < 0 {
+      break
+    }
+    let head = m.slice(0, dot)
+    let rest = m.slice(dot + 1, m.length())
+    if !mn_alpha(head) || rest.length() == 0 {
+      break
+    }
+    m = rest
+  }
+  // Claude's version said with a dot (`claude-opus-5.5`) is `claude-opus-5-5`.
+  if m.starts_with("claude-") {
+    let sb = StringBuilder::new()
+    for i in 0..<m.length() {
+      let u = m.code_unit_at(i)
+      if u == 46 && i > 0 && i + 1 < m.length() && mn_digits(m.slice(i - 1, i)) && mn_digits(m.slice(i + 1, i + 2)) {
+        sb.write_string("-")
+      } else {
+        sb.write_string(m.slice(i, i + 1))
+      }
+    }
+    m = sb.to_string()
+  }
+  let v = mn_last_index_of(m, "-v")
+  if v >= 0 && mn_stamp(m.slice(v + 2, m.length())) {
+    m = m.slice(0, v)
+  }
+  let parts = mn_split(m, 45)
+  let n = parts.length()
+  if n > 1 && parts[n - 1].length() == 8 && mn_digits(parts[n - 1]) {
+    m = mn_join_first(parts, n - 1, "-")
+  } else if n > 3 && parts[n - 3].length() == 4 && mn_digits(parts[n - 3]) && parts[n - 2].length() == 2 && mn_digits(parts[n - 2]) && parts[n - 1].length() == 2 && mn_digits(parts[n - 1]) {
+    m = mn_join_first(parts, n - 3, "-")
+  }
+  if m.starts_with("fusion-") && m.contains("-sidekick-") {
+    match split_devin_fusion(m) {
+      Some((model, _, _)) => m = model
+      None => ()
+    }
+  }
+  m + context
+}
+
+/// `splitDevinFusion`: `fusion-<lead>[-<effort>]-sidekick-<side>` as `(model, lead, side)`.
+pub fn split_devin_fusion(id : String) -> Option[(String, String, String)] {
+  let trimmed = id.trim()
+  if !trimmed.starts_with("fusion-") {
+    return None
+  }
+  let mark = "-sidekick-"
+  let rest = trimmed.slice(7, trimmed.length())
+  let rel = rest.index_of(mark)
+  let at = if rel < 0 { -1 } else { rel + 7 }
+  if at <= 7 || at + mark.length() >= trimmed.length() {
+    return None
+  }
+  let raw_lead = trimmed.slice(7, at)
+  let side = trimmed.slice(at + mark.length(), trimmed.length())
+  let lead = devin_fusion_lead(raw_lead)
+  Some(("fusion-" + lead + "-sidekick-" + side, lead, side))
+}
+
+/// `devinFusionLead`: a lead without its trailing thinking level (`gpt-6-sol-max` -> `gpt-6-sol`).
+pub fn devin_fusion_lead(lead : String) -> String {
+  let trimmed = lead.trim()
+  match mn_trailing_level(trimmed, MN_SIDE_EFFORTS.to_array()) {
+    Some(eff) => trimmed.slice(0, trimmed.length() - eff.length() - 1)
+    None => trimmed
+  }
+}
+
+/// `model.ts` `word`.
+pub fn mn_word(w : String) -> String {
+  match w {
+    "deepseek" => return "DeepSeek"
+    "minimax" => return "MiniMax"
+    "qwq" => return "QwQ"
+    "glm" => return "GLM"
+    "gpt" => return "GPT"
+    "swe" => return "SWE"
+    "oss" => return "OSS"
+    "moonshot" => return "Moonshot"
+    "devstral" => return "Devstral"
+    "codestral" => return "Codestral"
+    "llama" => return "Llama"
+    "ernie" => return "ERNIE"
+    "vl" => return "VL"
+    "r1" => return "R1"
+    "it" => return "IT"
+    _ => ()
+  }
+  if mn_size_word(w) {
+    return mn_upper(w)
+  }
+  if w.length() == 0 {
+    return ""
+  }
+  mn_upper(w.slice(0, 1)) + w.slice(1, w.length())
+}
+
+/// `/^[0-9]+(?:\.[0-9]+)?[bmk]$/`.
+fn mn_size_word(w : String) -> Bool {
+  if w.length() < 2 {
+    return false
+  }
+  let last = w.code_unit_at(w.length() - 1)
+  if last != 98 && last != 109 && last != 107 {
+    return false
+  }
+  let num = w.slice(0, w.length() - 1)
+  let dot = num.index_of(".")
+  if dot < 0 {
+    mn_digits(num)
+  } else {
+    mn_digits(num.slice(0, dot)) && mn_digits(num.slice(dot + 1, num.length()))
+  }
+}
+
+/// `model.ts` `joined`: adjacent version numbers as one (`gpt`, `5`, `6` -> `gpt`, `5.6`).
+pub fn mn_joined(words : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<words.length() {
+    let w = words[i]
+    if out.length() > 0 {
+      let last = out[out.length() - 1]
+      let ends_digit = last.length() > 0 && last.code_unit_at(last.length() - 1) >= 48 && last.code_unit_at(last.length() - 1) <= 57
+      if ends_digit && w.length() >= 1 && w.length() <= 2 && mn_digits(w) {
+        out[out.length() - 1] = last + "." + w
+        continue
+      }
+    }
+    out.push(w)
+  }
+  out
+}
+
+pub fn mn_o_series(first : String) -> Bool {
+  first.length() > 1 && first.starts_with("o") && mn_digits(first.slice(1, first.length()))
+}
+
+pub fn mn_words(base : String) -> Array[String] {
+  let out : Array[String] = []
+  let xs = mn_split(base, 45)
+  for i in 0..<xs.length() {
+    if xs[i].length() > 0 {
+      out.push(xs[i])
+    }
+  }
+  out
+}
+
+/// `first.replace(/[0-9.]+$/, "")`.
+pub fn mn_strip_version_tail(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 {
+    let u = s.code_unit_at(end - 1)
+    if (u >= 48 && u <= 57) || u == 46 {
+      end -= 1
+    } else {
+      break
+    }
+  }
+  s.slice(0, end)
+}
+
+/// `namedOf` / `namedModel`: a model's base (its key without a context) as people call it; `None` when its family is
+/// not known here. `levels` lists trailing Devin effort tokens; `effort_word` localizes a matched effort level.
+pub fn named_model_with(
+  base : String,
+  levels : Array[String],
+  effort_word : (String) -> Option[String],
+) -> Option[String] {
+  if base.starts_with("fusion-") {
+    let mark = "-sidekick-"
+    let rest = base.slice(7, base.length())
+    let rel = rest.index_of(mark)
+    let split_at = if rel < 0 { -1 } else { rel + 7 }
+    if split_at > 7 && split_at + mark.length() < base.length() {
+      let lead_raw = base.slice(7, split_at)
+      let side_raw = base.slice(split_at + mark.length(), base.length())
+      let lead_core = match mn_trailing_level(lead_raw, levels) {
+        Some(e) => lead_raw.slice(0, lead_raw.length() - e.length() - 1)
+        None => lead_raw
+      }
+      let side_eff = mn_trailing_level(side_raw, levels)
+      let side_core = match side_eff {
+        Some(e) => side_raw.slice(0, side_raw.length() - e.length() - 1)
+        None => side_raw
+      }
+      let lead_name = match named_model_with(lead_core, levels, effort_word) {
+        Some(n) => n
+        None => lead_core
+      }
+      let side_name = match named_model_with(side_core, levels, effort_word) {
+        Some(n) => n
+        None => side_core
+      }
+      let side_display = match side_eff {
+        Some(e) =>
+        match effort_word(e) {
+          Some(lbl) => side_name + " (" + lbl + ")"
+          None => side_name + " (" + mn_word(e) + ")"
+        }
+        None => side_name
+      }
+      return Some(lead_name + " + " + side_display)
+    }
+  }
+  let words = mn_words(base)
+  if words.length() == 0 {
+    return None
+  }
+  let first = words[0]
+  if first == "claude" || string_in(MN_CLAUDE_FAMILIES, first) {
+    let mut fam = ""
+    for i in 0..<words.length() {
+      if string_in(MN_CLAUDE_FAMILIES, words[i]) {
+        fam = words[i]
+        break
+      }
+    }
+    if fam.length() == 0 {
+      return None
+    }
+    let version : Array[String] = []
+    let rest : Array[String] = []
+    for i in 0..<words.length() {
+      let w = words[i]
+      if mn_digits(w) {
+        version.push(w)
+      } else if w != "claude" && w != fam {
+        rest.push(mn_word(w))
+      }
+    }
+    let out : Array[String] = [mn_word(fam)]
+    if version.length() > 0 {
+      out.push(mn_join(version, "."))
+    }
+    for i in 0..<rest.length() {
+      out.push(rest[i])
+    }
+    return Some(mn_join(out, " "))
+  }
+  let parts = mn_joined(words)
+  if (first == "gpt" || first == "glm" || first == "swe") && parts.length() > 1 {
+    let second = match parts[1] {
+      "deepseek" | "minimax" | "qwq" | "glm" | "gpt" | "swe" | "oss" | "moonshot" | "devstral" | "codestral" | "llama" | "ernie" | "vl" | "r1" | "it" =>
+      mn_word(parts[1])
+      p => p
+    }
+    let out : Array[String] = [mn_word(first) + "-" + second]
+    for i in 2..<parts.length() {
+      out.push(mn_word(parts[i]))
+    }
+    return Some(mn_join(out, " "))
+  }
+  let o = mn_o_series(first)
+  if !o && !string_in(MN_KNOWN_FAMILIES, mn_strip_version_tail(first)) {
+    return None
+  }
+  let out : Array[String] = []
+  for i in 0..<parts.length() {
+    out.push(if i == 0 && o { parts[i] } else { mn_word(parts[i]) })
+  }
+  Some(mn_join(out, " "))
+}
+
+/// `model.ts` `name` / `ops/model-name.ts` `modelName`: Opus 5.5, GPT-6 Astra, o4 Mini; unknown family reads as spelled.
+pub fn model_name_with(
+  id : String,
+  levels : Array[String],
+  effort_word : (String) -> Option[String],
+) -> String {
+  let k = model_key(id)
+  let at = k.index_of("[")
+  let base = if at >= 0 { k.slice(0, at) } else { k }
+  let context = if at >= 0 {
+    let mut c = k.slice(at + 1, k.length())
+    while c.ends_with("]") {
+      c = c.slice(0, c.length() - 1)
+    }
+    mn_upper(c)
+  } else {
+    ""
+  }
+  match named_model_with(base, levels, effort_word) {
+    Some(n) => if context.length() == 0 { n } else { n + " " + context }
+    None => id.trim()
+  }
+}
+
+/// `model.ts` `sidekickName`: a Devin sidekick for a sidekick picker (`SWE-2 · Medium`).
+pub fn sidekick_name_with(
+  side : String,
+  levels : Array[String],
+  effort_word : (String) -> Option[String],
+) -> String {
+  let k = model_key(side)
+  let eff = mn_trailing_level(k, levels)
+  let core = match eff {
+    Some(e) => k.slice(0, k.length() - e.length() - 1)
+    None => k
+  }
+  let core_name = match named_model_with(core, levels, effort_word) {
+    Some(n) => n
+    None => side
+  }
+  match eff {
+    Some(e) =>
+    match effort_word(e) {
+      Some(lbl) => core_name + " · " + lbl
+      None => core_name + " · " + mn_word(e)
+    }
+    None => core_name
+  }
+}

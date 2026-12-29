@@ -1,9 +1,9 @@
 # RFD: 实时看屏操控 `comma.cua.v1`
 
-- **状态** macOS 的 Electron 与 Pion 客户端在 Staging 默认启用 LiveControl。Prod 和 Dev 需设置 `COMMA_LIVE_CONTROL=1`。各渠道均可用 `COMMA_LIVE_CONTROL=0` 关闭。
+- **状态** macOS 的 Electron 与 Pion 客户端在 Staging 默认启用 LiveControl；Windows Pion 客户端已解开 `COMMA_LIVE_CONTROL` 显式门禁（默认引擎仍保持 Skydive，待 PR 3 切换）。Prod 和 Dev 需设置 `COMMA_LIVE_CONTROL=1`。各渠道均可用 `COMMA_LIVE_CONTROL=0` 关闭。
   Phase 5 删除旧路径待真机验收达标后推进。
 - **基线** `AFK-surf/Cue` `69697e96d9`。
-- **范围** 客户端、Salix、Station 和 Mac Daemon 共用本文的字段、时序与验收条件。
+- **范围** 客户端、Salix、Station 和本机 Daemon（macOS Unix Socket 与 Windows Named Pipe）共用本文的字段、时序与验收条件。
 - **落地** PR-1C 随生产代码更新 [领域清单](DOMAIN_CONCEPTS.md)。本提案不改变当前领域模型。
 
 ## 1. 谁可以操作屏幕
@@ -35,7 +35,7 @@
 | `open_url` | `url` | Daemon，按本机策略校验后打开 |
 | `system` | `action`，仅 `set_volume` 必填整数 `value`（`0..100`） | Daemon，设备级音量/静音/亮度/媒体控制，不依赖焦点窗口 |
 | `wait` | 互斥：`ms`（`0..2000`）或 `until`（`screen_changed`/`ax_contains`/`ax_absent`，可选 `timeout_ms` `100..2000` 默认 `1500`，`ax_*` 必填非空 `text` ≤128B） | 纯 `ms` 由 Session 本地等待；`until` 走 `act` 由 Mac Daemon 本地轮询（`screen_changed` 在 `batch` 内以上一步执行前基线帧为参照、单独调用时以等待开始首帧为参照；`ax_contains`/`ax_absent` 匹配非输入交互控件标题及 `AXStaticText` 文本，且 `ax_absent` 仅在未截断完整扫描确认缺失时满足），超时返 `wait_timeout` |
-| `batch` | `steps`（1–6 步线性微计划，仅允许设备动作，禁嵌套 `batch` 及 `done`/`handoff`/`zoom` 与子步 `done`/`say`；`open_app`/`open_url` 仅允许作为末步） | Daemon，逐步骤前置校验、后续步骤放宽帧序号但强制要求同 `pid`（异 `pid` 返 `stale_target` 中止），失败即停不重放 |
+| `batch` | `steps`（1–6 步线性微计划，仅允许设备动作，禁嵌套 `batch` 及 `done`/`handoff`/`zoom` 与子步 `done`/`say`；`open_app`/`open_url` 仅允许作为末步） | Daemon，首步按观察帧全量校验，第 2 步起（`idx > 0`）使用同 `batchPid` 活窗（`useLiveActive`）校验且跳过对照批前观察帧的局部像素块漂移校验（`checkPatchGuard`），异 `pid` 返 `stale_target` 中止；支持在步骤边界与条件等待轮询点响应 `cancel_act` 立即中止，失败即停不重放 |
 | `zoom` | `zoom_rect` | Session，下一次取帧使用该区域 |
 | `done` | `say` | Session，结束命令 |
 | `handoff` | `reason`、`summary` | Session，显式委托 |
@@ -62,7 +62,7 @@
 ```
 
 若提交一次设备输入即可完成指令，模型可在该 Daemon 动作（含顶层 `batch`）上附加 `"done":true`，并可用 `say` 指定确认语（默认 `Done`）。
-Session 从设备请求和 `step.action` 中移除这两个字段（并对 `batch` 的 `steps` 递归剥离 `text`/`name`/`url`/`key` 防止 PII 泄漏）。确定性终结动作（`open_app`/`open_url`/`system`/`key`/`scroll`/`type`）不请求后帧；坐标指针终结动作（`click`/`double_click`/`right_click`/`drag`）及顶层 `batch`（无论 `done` 真假）均附带 `return_frame_after_ms: 80`：单动作或 `batch` 尾步为指针动作且回执明确返回 `effect_changed: false` 时不结束命令而是继续下一轮；`batch` 部分完成（`completed_steps < total_steps`）时强制禁止触发 `done`，带后帧与 `completed_steps`/`total_steps`/`reason` 继续循环且绝不重放已落地步骤。
+Session 从设备请求和 `step.action` 中移除这两个字段（并对 `batch` 的 `steps` 递归剥离 `text`/`name`/`url`/`key` 防止 PII 泄漏）。确定性终结动作（`open_app`/`open_url`/`system`/`key`/`scroll`/`type`）不请求后帧；坐标指针终结动作（`click`/`double_click`/`right_click`/`drag`）及顶层 `batch`（无论 `done` 真假）均附带 `return_frame_after_ms: 80`：单动作或 `batch` 尾步为指针动作且回执明确返回 `effect_changed: false` 时不结束命令而是继续下一轮；`batch` 部分完成（`completed_steps < total_steps`）时强制禁止触发 `done`，带后帧与 `completed_steps`/`total_steps`/`reason` 继续循环且绝不重放已落地步骤（因 `cancel_act` 提前中止时跳过后帧等待，返 `posted` + `reason: "cancelled"`）。
 收到带提交时间的 `posted` 回执，且指令仍有效时，Session 发出 `say` 和 `done`，计入本步。仅当单步动作确定完成整条指令时附带 `done`；多步指令、需选结果的搜索/筛选或不确定命中时必须省略 `done`。
 
 纯 `ms` 的 `wait` 和 `zoom` 不发 `act`；带 `until` 的条件 `wait` 与 `batch` 走 `act`（Station `batch` 超时 15s、Salix RPC 超时 16s）。`done` 和 `handoff` 各自产生同名终态事件。
@@ -215,6 +215,7 @@ macOS 客户端同时发送本机通知 `com.comma.cua.daemonStopRequested`。�
 | `open` | `max_width`、`crop`、`watchdog_ms`，可选 `ax_mode` | `ack` |
 | `frame_req` | 第 4.1 节的取帧参数 | `frame` |
 | `act` | 第 4.2 节的动作参数 | `act_receipt` |
+| `cancel_act` | `action_id`（非空）。会话在 `acting` 态首次被取消或新指令覆盖时由 Salix 异步发送（RPC 超时 1.8s）；Station 转发至 Daemon（超时 1.5s），未就绪/关闭中直接返 `ack`，旧版 Daemon 报错或超时绝不关闭会话或释放租约 | `ack` |
 | `heartbeat` | 无 | `ack` |
 | `close` | 无，Station 向 Daemon 发送 `stop` 并等待 `ack`（超时或断连返 `transport_error` 且仍关本地 socket） | `ack` |
 
@@ -228,7 +229,17 @@ Station 不得缓存动作等待重连。一个会话最多有一个在途真实
 按本次请求的实际耗时填写 `elapsed_ms`。未知的本机字段填 `null`。
 Session 发出该 `step` 后停止控制。客户端不得把超时显示成“未执行”。
 
-## 4. Station 与 Mac Daemon Unix Socket
+## 4. Station 与本机 Daemon 传输层（macOS Unix Socket / Windows Named Pipe）
+
+Station 通过独立的平台能力 `hasLiveControl` 与 `liveControlTransport`（`"unix"` / `"named_pipe"` / `null`）分发本机传输，与 macOS `hasComputerUse` 及 Windows 旧版 `hasWindowsComputerUse`（`cua-driver.exe` MCP）严格解耦。
+
+- **macOS 传输配置（Unix Socket）**：沿用私有 Unix 域套接字（`0600` 权限与同用户属主校验），`live_control_tool` 仅在 macOS helper 就绪时上报 `true`。
+- **Windows 传输配置（Named Pipe）**：默认使用按用户标识与 runtime 派生的独立本地命名管道 `\\.\pipe\comma-qcc-<user_hash>-<runtime_id>`（绝不复用 `cua-driver.exe` 路径，且拒绝远程 UNC 管道路径）；`<user_hash>` 在显式配置 `COMMA_QCC_USER_SID` 时对其做哈希，未配置时回落为 `USERDOMAIN`/`USERNAME`/`USERPROFILE` 的组合哈希（仅作碰撞隔离，不代表客户端侧自动查询 Win32 SID）。
+  - 服务端监听管道必须通过当前进程令牌的用户 SID 构造受保护 DACL（`D:P(A;;GA;;;<sid>)`，禁用继承、Everyone 与匿名访问），强制开启 `PIPE_REJECT_REMOTE_CLIENTS` 并在首个实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防止管道抢注（同时供 Windows QCC、Point to Ask Bridge 与纯 Pion Station 复用）。
+  - Windows Station 仅在存在独立 QCC daemon 可执行文件（`COMMA_QCC_DRIVER` 或随包 `native/windows/comma-qcc-driver.exe`）或外部服务通过明确探活确认在线时上报 `live_control_tool: true`；仅配置语法合法但无已安装驱动、无在线监听者的 `COMMA_QCC_PIPE` 时保持 `live_control_tool: false`，且严禁将 `cua-driver.exe` 伪装为 QCC daemon。
+  - 同一规范化管道端点在单进程多工作区连接器之间共享 QCC 独有的 daemon 启动锁、`auth_token` 与引用计数生命周期，仅在最后一个持有者关闭时回收 daemon。
+  - `hasLiveControl = false` 或无可用 QCC daemon 时 fail-closed，拒绝启动与连接。
+- **共享线协议**：macOS Unix Socket 与 Windows Named Pipe 承载逐字节一致的握手与 NDJSON `live.control` 线协议，保留相同的 8s/15s 超时、单会话租约、`cancel_act`、断连/超时返回同一 `action_id` 的 `unknown/transport_error`（禁自动重发）、`user_takeover` 与 `stop` ack 语义，不改动任何 `comma.cua.v1` 线字段。
 
 Station 在本机发送一行握手。下面的 JSON 后紧跟一个 LF（`\n`）。
 
@@ -254,7 +265,7 @@ Station 在本机发送一行握手。下面的 JSON 后紧跟一个 LF（`\n`�
 
 | 请求的 `op` | 响应格式 |
 | --- | --- |
-| `heartbeat`、`stop` | `{"id":...,"ok":true,"type":"ack"}`（`stop` 须先释放物理屏锁再回 `ack`） |
+| `heartbeat`、`cancel_act`、`stop` | `{"id":...,"ok":true,"type":"ack"}`（`cancel_act` 在 socket 读线程立即记录每会话 64 槽 `action_id` 取消环并回 `ack`，不进 `workQueue`、不关会话、不释租约；`stop` 须先释放物理屏锁再回 `ack`） |
 | `frame_req` | `{"id":...,"ok":true,"type":"frame",...}` |
 | `act` | `{"id":...,"ok":true,"type":"act_receipt",...}` |
 | 任一请求出错 | `{"id":...,"ok":false,"type":"error","code":"...","message":"..."}` |
@@ -341,7 +352,7 @@ Daemon 只返回同时满足两个下限的帧。到期仍无合格帧则返回 
 Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进程和几何版本。
 持续采集产生的新帧不使已交付的观察自动失效。
 指针动作可命中同一观察帧中已可见的非隐私窗口及应用弹窗。执行前重验目标的 `(window_id, pid)`、几何漂移和实时顶层遮挡。
-对 `click`/`double_click`/`right_click`/`drag`（起点）、`point` 与带坐标 `type(x, y)`，若未发生唯一可信 AX 吸附，Daemon 在纯内存中对比最近交付观察帧与 SCK 最新帧的目标 16×16 灰度块（补偿窗口平移，非 32BGRA 或无帧时放行），平均绝对差 MAD > 36.0 时直接拒绝返回 `stale_target`（持续动画的无 AX 区域可能触发重取帧）；观察帧像素缓冲仅保留 1 份，随新观察、失效或停止立即释放。
+对 `click`/`double_click`/`right_click`/`drag`（起点）、`point` 与带坐标 `type(x, y)`，若未发生唯一可信 AX 吸附，Daemon 在纯内存中对比最近交付观察帧与 SCK 最新帧的目标 16×16 灰度块（补偿窗口平移，非 32BGRA 或无帧时放行），平均绝对差 MAD > 36.0 时直接拒绝返回 `stale_target`（持续动画的无 AX 区域可能触发重取帧）；`batch` 第 2 步起（`idx > 0`）因前序步骤已改变画面，改按同 `batchPid` 活窗（`useLiveActive`）校验且跳过对照批前观察帧的 `checkPatchGuard`；观察帧像素缓冲仅保留 1 份，随新观察、失效或停止立即释放。
 无副作用预瞄动作 `point(x, y)` 走与 `click` 相同的窗口、隐私、吸附与局部画面校验，仅以 `hover` 驱动虚拟光标滑行（不播点击波纹），不提交任何 OS 输入事件、不推进 `post_action_ts_ms`、不采集回执后帧。
 无坐标键盘动作仍绑定 `anchor_window_id`，并在执行前重验该窗口仍为实时前台活跃窗口；前台应用切换时 Daemon 立即失效已缓存观察。带坐标 `type(x, y, text, submit)` 在 `windowLayer == 0` 目标点击后、派发首个字符前复核目标窗口归属、隐私遮挡，以及（当点前本就处于前台时）实时前台进程未逃逸，否则立即中止输入与回车并返回 `unknown`（`stale_target`）。未观察的新窗或失效的目标一律返回 `stale_target`。
 设备级 `system` 动作（`volume_up`/`volume_down`/`mute`/`unmute`/`set_volume`/`brightness_up`/`brightness_down`/`play_pause`/`next_track`/`previous_track`；仅 `set_volume` 必填 `0..100` 整数 `value`，其余禁带 `value`）不依赖 `active_window`（空桌面亦可执行），但仍执行全套安全前提检查（`user_takeover`/`lease_lost`/`screen_locked`/`secure_input`）与 64 槽 `action_id` 幂等环。音量与静音直接调用 CoreAudio（优先主音量，回退声道 0/1/2，禁止 `osascript`；不可写时返回 `unsupported_action`，多声道或取消静音部分写入失败返回 `unknown`），亮度与媒体键派发 `NX_KEYTYPE_*` 系统键事件且不移动光标（外接显示器硬件亮度键由 macOS HID 接管，不受支持的显示器可能无效果）。
@@ -356,7 +367,7 @@ Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进�
 | `post_action_ts_ms` | 最后一个事件提交后的本机时间。未提交或无法确定时为 `null` |
 | `elapsed_ms` | Daemon 处理本次动作的毫秒数 |
 | `effect_changed` | 可选布尔值（未计算时省略）。单动作或 1 步 `batch` 指针动作（`click`/`double_click`/`right_click`/`drag`/`scroll`）成功带回执后帧且具备观察灰度块时，按局部灰度 MAD ≥ 6.0 或可比对的后帧 AX 摘要变化报告是否发生局部效果变化（多步 `batch` 尾步省略旧观察块比对） |
-| `completed_steps`、`total_steps` | 可选整数（仅 `batch` 填充）。`completed_steps == 0` 失败返 `rejected`（不确定时返 `unknown`）；`completed_steps > 0` 遇致命阻塞或不确定/传输错误一律返 `unknown`（清理 OCR 缓存，绝不重放）；遇 `wait_timeout`/`stale_target` 等确定性非致命拒绝返 `posted` + `reason` + `next_frame` 且绝不执行剩余步骤 |
+| `completed_steps`、`total_steps` | 可选整数（仅 `batch` 填充）。`completed_steps == 0` 失败返 `rejected`（含 `cancelled`，不确定时返 `unknown`）；`completed_steps > 0` 遇致命阻塞或不确定/传输错误（含单步内部分 OS 输入后被 `cancelled` 打断）一律返 `unknown`（清理 OCR 缓存，绝不重放）；遇 `wait_timeout`/`stale_target` 等确定性非致命拒绝返 `posted` + `reason` + `next_frame` 且绝不执行剩余步骤；步骤边界或条件等待轮询命中 `cancelled` 且 `completed_steps > 0` 时立即中止、清理 OCR 缓存、跳过后帧等待并返 `posted` + `reason: "cancelled"` |
 | `next_frame` | 可选。第 4.1 节的帧载荷或 `null` |
 
 只有请求了后帧且 `outcome == "posted"` 时，Daemon 才随回执返回后帧。macOS 收到首个符合序号和时间下限的 `.complete` 帧即取用。
@@ -400,6 +411,7 @@ Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进�
 | `transport_error` | 通道中断或超时。在途动作按 `unknown` 处理 |
 | `capture_failed` | 无法产生符合要求的帧。不得用旧图继续 |
 | `wait_timeout` | 本地条件 `wait`（`screen_changed`/`ax_contains`/`ax_absent`）在 `timeout_ms`（上限 2000ms）内未满足条件；`batch` 中途超时返 `posted` 并带后帧续跑，不重放已执行步骤 |
+| `cancelled` | 动作被同会话精准 `cancel_act(action_id)` 中止（硬安全前提永远优先于 `cancelled`）：首步副作用前返 `rejected`；`batch` 步骤间隙或条件等待轮询中且 `completed_steps > 0` 时立即中止剩余子步、跳过后帧等待并返 `posted`；单步或子步内已提交部分 OS 输入后被打断返 `unknown` 且绝不重放 |
 
 ## 5. 模型与坐标
 

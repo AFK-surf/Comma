@@ -415,7 +415,8 @@ defmodule SalixIM.QQInbound do
   defp command_text(body) do
     case Regex.run(~r/\A\/([a-z]{1,16})\z/, body) do
       [_all, name] ->
-        if name in Menu.control_commands(), do: "<salix-command>#{name}</salix-command>"
+        if name in ["schedules" | Menu.control_commands()],
+          do: "<salix-command>#{name}</salix-command>"
 
       _other ->
         if String.contains?(body, "<salix-command>") and

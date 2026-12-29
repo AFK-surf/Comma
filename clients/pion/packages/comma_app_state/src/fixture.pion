@@ -49,6 +49,8 @@ pub enum Part {
   Quote(String)
   // An attached text block (source, text) the person attached (`Attached text from …:`).
   AttachedText(String, String)
+  // A Home widget card the person replied to (widget_id, title_snapshot, kind_snapshot, subtitle_snapshot, size_snapshot).
+  WidgetReply(String, String, String, String, WidgetSize)
   // An agent's Markdown (bubbles of its blocks).
   Markdown(String)
   // Consecutive mentions form one bubble. Each carries the words up to its chip and the Task id (empty for

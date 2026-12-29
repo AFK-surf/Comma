@@ -2139,7 +2139,10 @@ test "R19 dual-track silence: mic audio with silent system track still triggers 
   for _ in 0..<45 {
     audio1.heard(AudioEv::MeetingLevels(0.0, 0.0))
   }
+  // suspected_denied reveals the Open Settings action row inside the ongoing-recording card in one frame.
+  ui::sizes_steady_known([("", 1)])
   ui_t1.run_shown(300.0)
+  ui::sizes_steady_known([("", 0)])
   debug_assert(b1.model.more.meeting_silent_denied.get(), "mic-only audio must NOT suppress system-audio suspected_denied")
   debug_assert(ui_t1.query(view::Role::Button, label=comma_app::msg("ui_meeting_recorder_block_open_settings")).is_some(), "Open Settings visible when system track stayed silent despite mic speech")
   comma_app::meeting_level_unwired()

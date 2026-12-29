@@ -1,0 +1,835 @@
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+import "os"
+import "station_fs_ops"
+
+pub let MAX_OUTPUT_BYTES : Int = 65536
+pub let MAX_FILE_BYTES : Int = 10485760
+
+/// Known Salix connector methods (57 total in `systems/station/src/connector/connector.ts`).
+/// Wave S4c implements 17/57 (`stat`, `read`, `write`, `delete`, `list`, `glob`, `grep`,
+/// `device_access`, `exec`, `process_start`, `process_list`, `process_write`, `process_tail`,
+/// `process_stop`, `read_stream`, `write_stream`, `read_ref`) and honestly reports unsupported
+/// for the remaining 40.
+pub fn is_known_salix_method(method : String) -> Bool {
+  method == "exec" ||
+  method == "read" ||
+  method == "write" ||
+  method == "delete" ||
+  method == "stat" ||
+  method == "list" ||
+  method == "glob" ||
+  method == "grep" ||
+  method == "find_files" ||
+  method == "read_stream" ||
+  method == "write_stream" ||
+  method == "process_start" ||
+  method == "process_list" ||
+  method == "process_write" ||
+  method == "process_tail" ||
+  method == "process_stop" ||
+  method == "http_request" ||
+  method == "lan_http_request" ||
+  method == "udp_request" ||
+  method == "lan_script" ||
+  method == "lan_tcp_dial" ||
+  method == "computer_use" ||
+  method == "live_control" ||
+  method == "android" ||
+  method == "screen_links" ||
+  method == "screen" ||
+  method == "cloud_runtime_quiesce" ||
+  method == "cloud_runtime_resume" ||
+  method == "cloud_runtime_release" ||
+  method == "archive_export" ||
+  method == "archive_status" ||
+  method == "archive_cancel" ||
+  method == "station_profiles" ||
+  method == "station_identity" ||
+  method == "station_place" ||
+  method == "station_mesh" ||
+  method == "task.invite" ||
+  method == "task.login_answer" ||
+  method == "task.put" ||
+  method == "task.read" ||
+  method == "task.say" ||
+  method == "task.status" ||
+  method == "task.diff" ||
+  method == "task.pull_request" ||
+  method == "task.history" ||
+  method == "task.leave" ||
+  method == "task.posted_file" ||
+  method == "device_access" ||
+  method == "account_source" ||
+  method == "client_mcp" ||
+  method == "runtime_probe" ||
+  method == "meeting_join" ||
+  method == "meeting_leave" ||
+  method == "meeting_send_chat" ||
+  method == "meeting_session_status" ||
+  method == "meeting_artifact_read" ||
+  method == "read_ref"
+}
+
+/// Device read-only methods permitted when `device_mode == true && device_access != Off`.
+/// Mirrors `systems/station/src/connector/connector.ts:673`.
+pub fn is_device_read_method(method : String) -> Bool {
+  method == "read" ||
+  method == "list" ||
+  method == "stat" ||
+  method == "read_stream" ||
+  method == "find_files"
+}
+
+/// Scope & 3-state device access gate mirroring `connector.ts:668-677`.
+pub fn check_method_access_with_mesh(
+  device_mode : Bool,
+  device_access : AccessLevel,
+  conn_scope : String,
+  device_mesh : Bool,
+  method : String,
+) -> Result[Unit, String] {
+  let device_read = device_mode &&
+  (method == "device_access" ||
+    (method == "station_mesh" && device_mesh) ||
+    (is_device_read_method(method) && device_access != AccessLevel::Off))
+  if method != "read_ref" && !device_read && conn_scope == SCOPE_LOCAL_FILE_READ {
+    return Err("method \"" + method + "\" is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+  }
+  Ok(())
+}
+
+/// Scope & 3-state device access gate mirroring `connector.ts:668-677` (mesh disabled).
+pub fn check_method_access(
+  device_mode : Bool,
+  device_access : AccessLevel,
+  conn_scope : String,
+  method : String,
+) -> Result[Unit, String] {
+  check_method_access_with_mesh(device_mode, device_access, conn_scope, false, method)
+}
+
+/// Immutable point-in-time snapshot of live connector scope and device access state.
+pub struct ScopeSnapshot {
+  pub device_mode : Bool
+  pub device_mesh : Bool
+  pub device_access : AccessLevel
+  pub conn_scope : String
+  pub started_scoped : Bool
+  pub dynamically_widened : Bool
+  pub station_config_path : String
+  pub owner_user_id : String
+  pub version : Int64
+}
+
+/// Thread-safe mutable scope and device access state shared between the connection
+/// loop and bounded request worker pool.
+/// Lock order invariant: whenever both `inner` and `config_lock` are held, ALWAYS acquire
+/// `inner` before `config_lock`.
+pub struct RuntimeScopeState {
+  inner : Mutex[ScopeSnapshot]
+  pub config_lock : Mutex[Unit]
+}
+
+pub fn runtime_scope_state_new_with_config_lock(
+  snap : ScopeSnapshot,
+  config_lock : Mutex[Unit],
+) -> RuntimeScopeState {
+  RuntimeScopeState::{ inner: Mutex::new(snap), config_lock: config_lock }
+}
+
+pub fn runtime_scope_state_new(snap : ScopeSnapshot) -> RuntimeScopeState {
+  runtime_scope_state_new_with_config_lock(snap, Mutex::new(()))
+}
+
+pub fn RuntimeScopeState::snapshot(self : RuntimeScopeState) -> ScopeSnapshot {
+  self.inner.with_lock(fn(s) { s })
+}
+
+pub fn RuntimeScopeState::current_scope(self : RuntimeScopeState) -> String {
+  self.inner.with_lock(fn(s) { s.conn_scope })
+}
+
+pub fn RuntimeScopeState::current_access(self : RuntimeScopeState) -> AccessLevel {
+  self.inner.with_lock(fn(s) { s.device_access })
+}
+
+pub fn RuntimeScopeState::is_dynamically_widened(self : RuntimeScopeState) -> Bool {
+  self.inner.with_lock(fn(s) { s.dynamically_widened })
+}
+
+/// Update `conn_scope` in place (`""` or `"local_file_read"`), setting
+/// `dynamically_widened = true` when a non-device connector that started scoped widens to full.
+/// Mirrors `connector.ts:1040-1060`.
+pub fn RuntimeScopeState::set_current_scope(self : RuntimeScopeState, next : String) -> Result[Bool, String] {
+  let wanted = next.trim()
+  if wanted != "" && wanted != SCOPE_LOCAL_FILE_READ {
+    return Err("unsupported station scope \"" + wanted + "\"")
+  }
+  let changed = self.inner.replace_with(fn(s) {
+    if s.conn_scope == wanted {
+      (s, false)
+    } else {
+      let widened = if wanted == "" && s.started_scoped { true } else { s.dynamically_widened }
+      let next_acc = if s.device_mode {
+        if wanted == "" { AccessLevel::Full } else if s.device_access == AccessLevel::Off { AccessLevel::Off } else { AccessLevel::Read }
+      } else {
+        if wanted == "" { AccessLevel::Full } else { AccessLevel::Read }
+      }
+      (
+        ScopeSnapshot::{
+          ..s,
+          conn_scope: wanted,
+          device_access: next_acc,
+          dynamically_widened: widened,
+          version: s.version + 1L,
+        },
+        true,
+      )
+    }
+  })
+  Ok(changed)
+}
+
+pub fn RuntimeScopeState::apply_access_level(self : RuntimeScopeState, next : AccessLevel) -> ScopeSnapshot {
+  self.inner.replace_with(fn(s) {
+    let next_scope = scope_for_access(next)
+    let widened = if next_scope == "" && s.started_scoped { true } else { s.dynamically_widened }
+    let updated = ScopeSnapshot::{
+      ..s,
+      device_access: next,
+      conn_scope: next_scope,
+      dynamically_widened: widened,
+      version: s.version + 1L,
+    }
+    (updated, updated)
+  })
+}
+
+/// Bump `ScopeSnapshot.version` without changing scope or access level (e.g. after
+/// `account_source` updates `<data>/config.json`) so the connection loop publishes a
+/// fresh `metadata` frame before replying.
+pub fn RuntimeScopeState::bump_version(self : RuntimeScopeState) -> ScopeSnapshot {
+  self.inner.replace_with(fn(s) {
+    let updated = ScopeSnapshot::{ ..s, version: s.version + 1L }
+    (updated, updated)
+  })
+}
+
+pub fn RuntimeScopeState::record_owner(self : RuntimeScopeState, w : World, owner_user_id : String) -> Unit {
+  if owner_user_id == "" {
+    return
+  }
+  self.inner.replace_with(fn(s) {
+    if s.owner_user_id == owner_user_id {
+      (s, ())
+    } else if s.station_config_path == "" {
+      (ScopeSnapshot::{ ..s, owner_user_id: owner_user_id }, ())
+    } else {
+      match self.config_lock.with_lock(fn(_) { write_station_config_owner(w, s.station_config_path, owner_user_id) }) {
+        Ok(()) => (ScopeSnapshot::{ ..s, owner_user_id: owner_user_id }, ())
+        Err(_) => (s, ())
+      }
+    }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// JSON parameter helpers mirroring `systems/station/src/connector/message.ts`.
+
+pub fn json_get_field(params : json::JsonValue, key : String) -> Option[json::JsonValue] {
+  match params {
+    json::JsonValue::JObj(entries) => {
+      let mut out : Option[json::JsonValue] = None
+      for entry in entries {
+        if entry.key == key {
+          out = Some(entry.value)
+        }
+      }
+      out
+    }
+    _ => None
+  }
+}
+
+pub fn json_has_field(params : json::JsonValue, key : String) -> Bool {
+  match json_get_field(params, key) {
+    Some(_) => true
+    None => false
+  }
+}
+
+pub fn extract_string_param(params : json::JsonValue, key : String) -> String {
+  match json_get_field(params, key) {
+    Some(v) => json_value_to_string_param(v)
+    None => ""
+  }
+}
+
+pub fn extract_default_string_param(params : json::JsonValue, key : String, fallback : String) -> String {
+  let v = extract_string_param(params, key)
+  if v == "" { fallback } else { v }
+}
+
+/// Truncate a finite IEEE-754 Double toward zero (matching JS `Math.trunc`),
+/// returning `None` for NaN or +/-Infinity. Never narrows through 32-bit `Int`.
+pub fn js_trunc_double(d : Double) -> Option[Double] {
+  if d != d || (d - d) != 0.0 {
+    return None
+  }
+  // IEEE-754 doubles with |d| >= 2^52 are already exact integers.
+  if d >= 4503599627370496.0 || d <= -4503599627370496.0 {
+    return Some(d)
+  }
+  Some(d.to_int64().to_double())
+}
+
+/// Numeric param matching `systems/station/src/connector/message.ts:intParam`:
+/// returns `Math.trunc(value)` in IEEE-754 `Double` (identical to JS `Number`),
+/// or `fallback` when absent, non-numeric (strings/booleans/null), or non-finite.
+/// Callers perform range comparisons in `Double` before clamping to safe `Int` indices.
+pub fn extract_js_int_param(params : json::JsonValue, key : String, fallback : Double) -> Double {
+  match json_get_field(params, key) {
+    Some(json::JsonValue::JInt(n)) => n.to_double()
+    Some(json::JsonValue::JFloat(d)) => {
+      match js_trunc_double(d) {
+        Some(v) => v
+        None => fallback
+      }
+    }
+    _ => fallback
+  }
+}
+
+/// Strict boolean check matching `message.ts:boolParam`: ONLY `true` is true.
+pub fn extract_bool_param(params : json::JsonValue, key : String) -> Bool {
+  match json_get_field(params, key) {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform path resolution, containment, and Node-aligned error mapping.
+
+fn is_win_sep(c : Int) -> Bool {
+  c == 47 || c == 92
+}
+
+fn is_ascii_alpha(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn split_win_root(path : String) -> (String, String) {
+  let n = path.length()
+  if n >= 2 && is_win_sep(path.code_unit_at(0)) && is_win_sep(path.code_unit_at(1)) {
+    // UNC path `\\server\share\...`
+    let mut i = 2
+    let mut parts = 0
+    while i < n && parts < 2 {
+      let s0 = i
+      while i < n && !is_win_sep(path.code_unit_at(i)) {
+        i = i + 1
+      }
+      if i > s0 {
+        parts = parts + 1
+      }
+      if i < n {
+        i = i + 1
+      }
+    }
+    let raw_root = path.slice(0, i)
+    let sb = StringBuilder::new()
+    let mut k = 0
+    while k < raw_root.length() {
+      let c = raw_root.code_unit_at(k)
+      if c == 47 {
+        sb.write_char('\\')
+      } else {
+        sb.write_byte((c & 0xFF).to_byte())
+      }
+      k = k + 1
+    }
+    let mut root = sb.to_string()
+    if !root.ends_with("\\") {
+      root = root + "\\"
+    }
+    let rest = if i < n { path.slice(i, n) } else { "" }
+    return (root, rest)
+  }
+  if n >= 2 && is_ascii_alpha(path.code_unit_at(0)) && path.code_unit_at(1) == 58 {
+    let drive = path.slice(0, 2)
+    if n >= 3 && is_win_sep(path.code_unit_at(2)) {
+      return (drive + "\\", path.slice(3, n))
+    }
+    return (drive, path.slice(2, n))
+  }
+  if n >= 1 && is_win_sep(path.code_unit_at(0)) {
+    return ("\\", path.slice(1, n))
+  }
+  ("", path)
+}
+
+fn split_segments_for_platform(rest : String, is_win : Bool) -> Array[String] {
+  let out : Array[String] = []
+  let n = rest.length()
+  let mut start = 0
+  let mut i = 0
+  while i <= n {
+    let is_sep = if i == n {
+      true
+    } else {
+      let c = rest.code_unit_at(i)
+      c == 47 || (is_win && c == 92)
+    }
+    if is_sep {
+      if i > start {
+        out.push(rest.slice(start, i))
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// Normalize a path's `.` and `..` segments cleanly for POSIX or Windows.
+pub fn normalize_path_for_platform(path : String, is_win : Bool) -> String {
+  if !is_win {
+    return normalize_posix_path(path)
+  }
+  let (root, rest) = split_win_root(path)
+  let abs = root != "" && !(root.length() == 2 && root.code_unit_at(1) == 58)
+  let parts = split_segments_for_platform(rest, true)
+  let stack : Array[String] = []
+  for part in parts {
+    if part == "" || part == "." {
+      continue
+    }
+    if part == ".." {
+      if stack.length() > 0 && stack[stack.length() - 1] != ".." {
+        let _ = stack.pop()
+      } else if !abs {
+        stack.push("..")
+      }
+    } else {
+      stack.push(part)
+    }
+  }
+  let joined = stack.join("\\")
+  if root != "" {
+    root + joined
+  } else if joined == "" {
+    "."
+  } else {
+    joined
+  }
+}
+
+pub fn join_for_platform(base : String, child : String, is_win : Bool) -> String {
+  if base == "" {
+    return child
+  }
+  if child == "" {
+    return base
+  }
+  let sep = if is_win { "\\" } else { "/" }
+  if base.ends_with("/") || (is_win && base.ends_with("\\")) {
+    base + child
+  } else {
+    base + sep + child
+  }
+}
+
+/// Resolve `raw_path` relative to `root`, mirroring `fs-methods.ts:resolvePath`.
+/// Does NOT fail on embedded NUL bytes; callers that pass paths to OS syscalls use
+/// `resolve_path_in_root` which enforces Node's NUL byte rejection.
+pub fn resolve_path_raw(w : World, root : String, raw_path : String) -> String {
+  let is_win = fs::is_windows()
+  let base_root = if is_abs_path(root, is_win) {
+    normalize_path_for_platform(root, is_win)
+  } else {
+    let cwd_str = match os::cwd(w) {
+      Ok(c) => c
+      Err(_) => "."
+    }
+    normalize_path_for_platform(join_for_platform(cwd_str, root, is_win), is_win)
+  }
+  let full = if raw_path == "" {
+    base_root
+  } else if is_abs_path(raw_path, is_win) {
+    if is_win && (raw_path.starts_with("/") || raw_path.starts_with("\\")) && !raw_path.starts_with("\\\\") {
+      // Root-relative Windows path `\foo` inherits base_root's drive letter if present.
+      let (broot, _) = split_win_root(base_root)
+      if broot.length() >= 3 && broot.code_unit_at(1) == 58 {
+        broot.slice(0, 2) + raw_path
+      } else {
+        raw_path
+      }
+    } else {
+      raw_path
+    }
+  } else {
+    join_for_platform(base_root, raw_path, is_win)
+  }
+  normalize_path_for_platform(full, is_win)
+}
+
+/// Resolve `raw_path` relative to `root` and reject embedded NUL bytes with Node-exact wording.
+pub fn resolve_path_in_root(w : World, root : String, raw_path : String) -> Result[String, String] {
+  let normalized = resolve_path_raw(w, root, raw_path)
+  if normalized.contains("\u{0}") {
+    return Err(
+      "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received " +
+      format_node_invalid_arg_string(normalized),
+    )
+  }
+  Ok(normalized)
+}
+
+pub fn basename_for_platform(path : String, is_win : Bool) -> String {
+  let n = path.length()
+  let mut end = n
+  while end > 0 {
+    let c = path.code_unit_at(end - 1)
+    if c == 47 || (is_win && c == 92) {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  if end == 0 {
+    return ""
+  }
+  let mut i = end - 1
+  while i >= 0 {
+    let c = path.code_unit_at(i)
+    if c == 47 || (is_win && c == 92) {
+      return path.slice(i + 1, end)
+    }
+    i = i - 1
+  }
+  path.slice(0, end)
+}
+
+pub fn dirname_for_platform(path : String, is_win : Bool) -> String {
+  let norm = normalize_path_for_platform(path, is_win)
+  if is_win {
+    let (root, rest) = split_win_root(norm)
+    if rest == "" {
+      return if root == "" { "." } else { root }
+    }
+    let parts = split_segments_for_platform(rest, true)
+    if parts.length() <= 1 {
+      return if root == "" { "." } else { root }
+    }
+    let mut keep : Array[String] = []
+    let mut i = 0
+    while i < parts.length() - 1 {
+      keep.push(parts[i])
+      i = i + 1
+    }
+    root + keep.join("\\")
+  } else {
+    if norm == "/" {
+      return "/"
+    }
+    let mut end = norm.length()
+    while end > 1 && norm.code_unit_at(end - 1) == 47 {
+      end = end - 1
+    }
+    let mut i = end - 1
+    while i >= 0 && norm.code_unit_at(i) != 47 {
+      i = i - 1
+    }
+    if i < 0 {
+      "."
+    } else if i == 0 {
+      "/"
+    } else {
+      norm.slice(0, i)
+    }
+  }
+}
+
+fn to_forward_slashes(path : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < path.length() {
+    let c = path.code_unit_at(i)
+    if c == 92 {
+      sb.write_char('/')
+    } else {
+      sb.write_byte((c & 0xFF).to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// Compute relative path from `root` to `path` when `path` is inside `root`, or `None` if outside.
+pub fn relative_if_inside_for_platform(root : String, path : String, is_win : Bool) -> Option[String] {
+  let nr = normalize_path_for_platform(root, is_win)
+  let np = normalize_path_for_platform(path, is_win)
+  if is_win {
+    let (r_root, r_rest) = split_win_root(nr)
+    let (p_root, p_rest) = split_win_root(np)
+    if ascii_lower(r_root) != ascii_lower(p_root) {
+      return None
+    }
+    let r_parts = split_segments_for_platform(r_rest, true)
+    let p_parts = split_segments_for_platform(p_rest, true)
+    if p_parts.length() < r_parts.length() {
+      return None
+    }
+    let mut i = 0
+    while i < r_parts.length() {
+      if ascii_lower(r_parts[i]) != ascii_lower(p_parts[i]) {
+        return None
+      }
+      i = i + 1
+    }
+    let rel_parts : Array[String] = []
+    while i < p_parts.length() {
+      rel_parts.push(p_parts[i])
+      i = i + 1
+    }
+    Some(rel_parts.join("/"))
+  } else {
+    let r_abs = nr.starts_with("/")
+    let p_abs = np.starts_with("/")
+    if r_abs != p_abs {
+      return None
+    }
+    let r_parts = split_segments_for_platform(nr, false)
+    let p_parts = split_segments_for_platform(np, false)
+    if p_parts.length() < r_parts.length() {
+      return None
+    }
+    let mut i = 0
+    while i < r_parts.length() {
+      if r_parts[i] != p_parts[i] {
+        return None
+      }
+      i = i + 1
+    }
+    let rel_parts : Array[String] = []
+    while i < p_parts.length() {
+      rel_parts.push(p_parts[i])
+      i = i + 1
+    }
+    Some(rel_parts.join("/"))
+  }
+}
+
+/// Mirror `fs-methods.ts:pathInsideRoot`.
+pub fn path_inside_root_for_platform(root : String, path : String, is_win : Bool) -> Bool {
+  match relative_if_inside_for_platform(root, path, is_win) {
+    Some(_) => true
+    None => false
+  }
+}
+
+pub fn path_inside_root(root : String, path : String) -> Bool {
+  path_inside_root_for_platform(root, path, fs::is_windows())
+}
+
+/// Mirror `fs-methods.ts:displayPath`: inside `root` returns `"/<rel>"`, else forward-slashed `path`.
+pub fn display_path_for_platform(root : String, path : String, is_win : Bool) -> String {
+  match relative_if_inside_for_platform(root, path, is_win) {
+    Some(rel) if rel != "" => "/" + rel
+    _ => to_forward_slashes(path)
+  }
+}
+
+pub fn display_path(root : String, path : String) -> String {
+  display_path_for_platform(root, path, fs::is_windows())
+}
+
+/// Mirror `fs-methods.ts:resolveExistingPrefix`: resolves existing prefix via symlinks,
+/// appending missing tail components as written.
+pub fn resolve_existing_prefix(w : World, path : String) -> Result[String, String] {
+  let is_win = fs::is_windows()
+  let mut current = resolve_path_raw(w, ".", path)
+  let missing : Array[String] = []
+  while true {
+    match fs::lstat(w, current) {
+      Ok(_) => {
+        let real = station_fs_ops::node_realpath(w, current)?
+        let mut out = real
+        let mut i = missing.length() - 1
+        while i >= 0 {
+          out = join_for_platform(out, missing[i], is_win)
+          i = i - 1
+        }
+        return Ok(normalize_path_for_platform(out, is_win))
+      }
+      Err(e) => {
+        if !ioerr::is_not_found(e) {
+          return Err(io_error_message(e, "lstat", current))
+        }
+        let parent = dirname_for_platform(current, is_win)
+        if parent == current {
+          return Err(io_error_message(e, "lstat", current))
+        }
+        let base = basename_for_platform(current, is_win)
+        if base != "" {
+          missing.push(base)
+        }
+        current = parent
+      }
+    }
+  }
+  Err("resolve_existing_prefix: unreachable")
+}
+
+/// Mirror `fs-methods.ts:grantedWorkingDir`.
+pub fn granted_working_dir(
+  w : World,
+  root : String,
+  cwd : String,
+  grants : Array[String],
+) -> Result[String, String] {
+  let is_win = fs::is_windows()
+  let outside_msg = if grants.length() > 0 {
+    "process working_dir is outside root_grants"
+  } else {
+    "path escapes station root"
+  }
+  let real_root = resolve_existing_prefix(w, root)?
+  let resolved = resolve_existing_prefix(w, cwd)?
+  if !path_inside_root_for_platform(real_root, resolved, is_win) {
+    return Err(outside_msg)
+  }
+  if grants.length() == 0 {
+    return Ok(resolved)
+  }
+  for grant in grants {
+    let trimmed = grant.trim()
+    if trimmed == "" {
+      continue
+    }
+    let g_full = if is_abs_path(trimmed, is_win) {
+      trimmed
+    } else {
+      join_for_platform(root, trimmed, is_win)
+    }
+    let grant_root = resolve_existing_prefix(w, g_full)?
+    if path_inside_root_for_platform(real_root, grant_root, is_win) &&
+    path_inside_root_for_platform(grant_root, resolved, is_win) {
+      return Ok(resolved)
+    }
+  }
+  Err(outside_msg)
+}
+
+/// Generalized cross-platform IoError -> Node/libuv error string mapping across syscalls.
+/// Preserves S3 v7 Windows ERROR_INVALID_NAME (123) and ERROR_BAD_PATHNAME (161) -> ENOENT,
+/// while keeping ERROR_FILENAME_EXCED_RANGE (206) and POSIX InvalidFilename as ENAMETOOLONG.
+pub fn io_error_message_for_platform(
+  e : ioerr::IoError,
+  syscall : String,
+  resolved_path : String,
+  is_windows : Bool,
+) -> String {
+  let path_suffix = if resolved_path != "" { ", " + syscall + " '" + resolved_path + "'" } else { ", " + syscall }
+  if e.kind == ioerr::ErrorKind::NotFound ||
+  (is_windows && e.kind == ioerr::ErrorKind::InvalidFilename && (e.code == 123 || e.code == 161)) {
+    "ENOENT: no such file or directory" + path_suffix
+  } else if e.kind == ioerr::ErrorKind::PermissionDenied {
+    "EACCES: permission denied" + path_suffix
+  } else if e.kind == ioerr::ErrorKind::NotADirectory {
+    "ENOTDIR: not a directory" + path_suffix
+  } else if e.kind == ioerr::ErrorKind::IsADirectory {
+    if syscall == "read" {
+      "EISDIR: illegal operation on a directory, read"
+    } else {
+      "EISDIR: illegal operation on a directory" + path_suffix
+    }
+  } else if e.kind == ioerr::ErrorKind::DirectoryNotEmpty {
+    "ENOTEMPTY: directory not empty" + path_suffix
+  } else if e.kind == ioerr::ErrorKind::AlreadyExists {
+    "EEXIST: file already exists" + path_suffix
+  } else if e.kind == ioerr::ErrorKind::ReadOnlyFilesystem {
+    "EROFS: read-only file system" + path_suffix
+  } else if e.kind == ioerr::ErrorKind::StorageFull {
+    "ENOSPC: no space left on device" + path_suffix
+  } else if e.kind == ioerr::ErrorKind::FilesystemLoop {
+    "ELOOP: too many levels of symbolic links" + path_suffix
+  } else if e.kind == ioerr::ErrorKind::InvalidFilename || ascii_lower(e.to_string()).contains("name too long") {
+    "ENAMETOOLONG: name too long" + path_suffix
+  } else if e.kind == ioerr::ErrorKind::InvalidInput {
+    "EINVAL: invalid argument" + path_suffix
+  } else {
+    e.to_string()
+  }
+}
+
+pub fn io_error_message(e : ioerr::IoError, syscall : String, resolved_path : String) -> String {
+  io_error_message_for_platform(e, syscall, resolved_path, fs::is_windows())
+}
+
+// ---------------------------------------------------------------------------
+// macOS prompted-folder awareness mirroring `ops/files.ts` & `connector.ts:wideSearchOpened`.
+
+pub fn in_prompted_folder_for_platform(path : String, home : String, is_macos : Bool) -> Bool {
+  if !is_macos || home == "" {
+    return false
+  }
+  let folders = ["Desktop", "Documents", "Downloads"]
+  let np = normalize_path_for_platform(path, false)
+  let nh = normalize_path_for_platform(home, false)
+  for name in folders {
+    let dir = join_for_platform(nh, name, false)
+    if np == dir || np.starts_with(dir + "/") {
+      return true
+    }
+  }
+  false
+}
+
+pub fn prompted_folders_within_for_platform(dir : String, home : String, is_macos : Bool) -> Array[String] {
+  let out : Array[String] = []
+  if !is_macos || home == "" {
+    return out
+  }
+  if !path_inside_root_for_platform(dir, home, false) {
+    return out
+  }
+  let nh = normalize_path_for_platform(home, false)
+  out.push(join_for_platform(nh, "Desktop", false))
+  out.push(join_for_platform(nh, "Documents", false))
+  out.push(join_for_platform(nh, "Downloads", false))
+  out
+}
+
+pub fn lookup_env(w : World, key : String) -> String {
+  for pair in os::environ(w) {
+    if pair.0 == key {
+      return pair.1
+    }
+  }
+  ""
+}
+
+/// Mirror `connector.ts:wideSearchOpened`: on macOS, when `glob` or `grep` starts at
+/// or above `$HOME`, pre-open prompted folders (`Desktop`, `Documents`, `Downloads`)
+/// without failing on missing or denied directories.
+pub fn wide_search_opened(w : World, base : String) -> Unit {
+  let is_macos = os::os_name() == "macos"
+  if !is_macos {
+    return
+  }
+  let home = lookup_env(w, "HOME")
+  let folders = prompted_folders_within_for_platform(base, home, true)
+  for folder in folders {
+    match fs::open_dir(w, folder) {
+      Ok(d) => {
+        let _ = fs::dir_close(w, d)
+      }
+      Err(_) => ()
+    }
+  }
+}

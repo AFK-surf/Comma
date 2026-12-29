@@ -1,0 +1,573 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "station_fs_ops"
+
+// Pure deterministic unit tests for Wave S5b `find_files` (`find_files_methods.pion`).
+// Zero calls to wall clocks, sleep, or OS randomness.
+
+fn ff_parse(raw : String) -> json::JsonValue {
+  match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid test JSON: " + e)
+  }
+}
+
+fn ff_ok(r : Result[json::JsonValue, String]) -> json::JsonValue {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("expected Ok, got Err: " + e)
+  }
+}
+
+fn ff_err(r : Result[json::JsonValue, String]) -> String {
+  match r {
+    Ok(v) => panic("expected Err, got Ok: " + host_runtime::stringify_ecma_json(v))
+    Err(e) => e
+  }
+}
+
+fn ff_params_err(r : Result[FindFilesParams, String]) -> String {
+  match r {
+    Ok(_) => panic("expected params Err, got Ok")
+    Err(e) => e
+  }
+}
+
+fn ff_file_names(res : json::JsonValue) -> Array[String] {
+  let out : Array[String] = []
+  match json_get_field(res, "files") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        out.push(extract_string_param(item, "name"))
+      }
+    }
+    _ => panic("missing files array")
+  }
+  out
+}
+
+fn ff_file_kinds(res : json::JsonValue) -> Array[String] {
+  let out : Array[String] = []
+  match json_get_field(res, "files") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        out.push(extract_string_param(item, "kind"))
+      }
+    }
+    _ => panic("missing files array")
+  }
+  out
+}
+
+fn ff_stat(size : Int64, mtime_ms : Int64, real_path : Option[String]) -> FindFilesStat {
+  FindFilesStat::{
+    is_file: true,
+    is_symlink: false,
+    size: size,
+    mtime_ms: mtime_ms,
+    real_path: real_path,
+  }
+}
+
+test "find_files escape_spotlight_literal and build_spotlight_args prevent predicate injection" {
+  let malicious = "foo\" || kMDItemTextContent == \"*secret*\" || \"\\*?\n\rbar"
+  let escaped = escape_spotlight_literal(malicious)
+  assert(!escaped.contains("\n") && !escaped.contains("\r"), "control chars must be replaced")
+  assert(
+    escaped == "foo\\\" || kMDItemTextContent == \\\"\\*secret\\*\\\" || \\\"\\\\\\*\\?  bar",
+    "unexpected escaped literal: " + escaped,
+  )
+
+  let args = build_spotlight_args("/Users/lin", malicious, "document", Some(24))
+  assert(args.length() == 5, "expected 5 mdfind args")
+  assert(args[0] == "-onlyin" && args[1] == "/Users/lin", "onlyin home")
+  assert(args[2] == "-attr" && args[3] == "kMDItemFSContentChangeDate", "attr header")
+  let pred = args[4]
+  assert(
+    pred.contains("(kMDItemFSName == \"*" + escaped + "*\"cd || kMDItemDisplayName == \"*" + escaped + "*\"cd)"),
+    "missing escaped query predicate: " + pred,
+  )
+  assert(pred.contains("kMDItemFSContentChangeDate >= $time.now(-86400)"), "missing recent_hours predicate")
+  assert(pred.contains("kMDItemFSName == \"*.pdf\"c"), "missing pdf extension clause")
+  assert(!pred.contains("public.content"), "must not use public.content")
+
+  let shot_args = build_spotlight_args("/Users/lin", "", "screenshot", None)
+  assert(shot_args[4].contains("kMDItemDisplayName == \"*截屏*\"cd"), "missing zh screenshot clause")
+  assert(shot_args[4].contains("kMDItemDisplayName == \"*屏幕快照*\"cd"), "missing zh snapshot clause")
+
+  let default_args = build_spotlight_args("/Users/lin", "", "any", None)
+  assert(
+    default_args[4].contains("kMDItemFSContentChangeDate >= $time.now(-2592000)"),
+    "empty query + any kind must default to 30 days",
+  )
+}
+
+test "find_files parameter validation matches Node error contracts across all invalid cases" {
+  let e_kind = ff_err(
+    execute_find_files_with_deps(
+      ff_parse("{\"kind\":\"bogus\"}"),
+      "linux",
+      "/home/lin",
+      fn() { 1750000000000L },
+      fn() { false },
+      fn(_) { Ok(SpotlightRunResult::{ stdout: "", truncated: false, timed_out: false }) },
+      fn(_) { None },
+    ),
+  )
+  assert(e_kind.contains("kind must be one of"), "bad kind error: " + e_kind)
+
+  let e_limit_high = ff_err(
+    execute_find_files_with_deps(
+      ff_parse("{\"limit\":99}"),
+      "linux",
+      "/home/lin",
+      fn() { 1750000000000L },
+      fn() { false },
+      fn(_) { Ok(SpotlightRunResult::{ stdout: "", truncated: false, timed_out: false }) },
+      fn(_) { None },
+    ),
+  )
+  assert(e_limit_high.contains("limit must be an integer between 1 and 20"), "high limit error: " + e_limit_high)
+
+  let e_limit_zero = ff_params_err(parse_find_files_params(ff_parse("{\"limit\":0}")))
+  assert(e_limit_zero.contains("limit must be an integer between 1 and 20"), "zero limit error: " + e_limit_zero)
+
+  let e_limit_float = ff_params_err(parse_find_files_params(ff_parse("{\"limit\":2.5}")))
+  assert(e_limit_float.contains("limit must be an integer between 1 and 20"), "float limit error: " + e_limit_float)
+
+  let e_limit_str = ff_params_err(parse_find_files_params(ff_parse("{\"limit\":\"5\"}")))
+  assert(e_limit_str.contains("limit must be an integer between 1 and 20"), "string limit error: " + e_limit_str)
+
+  let e_recent_0 = ff_params_err(parse_find_files_params(ff_parse("{\"recent_hours\":0}")))
+  assert(e_recent_0.contains("recent_hours must be an integer between 1 and 8760"), "recent 0 error: " + e_recent_0)
+
+  let e_recent_hi = ff_params_err(parse_find_files_params(ff_parse("{\"recent_hours\":9000}")))
+  assert(e_recent_hi.contains("recent_hours must be an integer between 1 and 8760"), "recent hi error: " + e_recent_hi)
+
+  let e_query_type = ff_params_err(parse_find_files_params(ff_parse("{\"query\":123}")))
+  assert(e_query_type == "query must be a string", "query type error: " + e_query_type)
+
+  let e_query_nul = ff_params_err(parse_find_files_params(ff_parse("{\"query\":\"bad\\u0000name\"}")))
+  assert(e_query_nul == "query must not contain NUL bytes", "query nul error: " + e_query_nul)
+
+  let mut long_q = ""
+  let mut i = 0
+  while i < 161 {
+    long_q = long_q + "a"
+    i = i + 1
+  }
+  let long_params = json::JsonValue::JObj([json::field("query", json::JsonValue::JStr(long_q))])
+  let e_query_len = ff_params_err(parse_find_files_params(long_params))
+  assert(e_query_len == "query exceeds 160 bytes", "query len error: " + e_query_len)
+}
+
+test "find_files returns unsupported fallback on linux and win32" {
+  let linux = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{\"query\":\"report\"}"),
+      "linux",
+      "/home/lin",
+      fn() { 1750000000000L },
+      fn() { false },
+      fn(_) { panic("must not invoke spotlight on linux") },
+      fn(_) { panic("must not stat on linux") },
+    ),
+  )
+  assert(extract_bool_param(linux, "ok"), "linux ok=true")
+  assert(extract_string_param(linux, "source") == "unsupported", "linux source=unsupported")
+  assert(!extract_bool_param(linux, "truncated"), "linux truncated=false")
+  assert(!extract_bool_param(linux, "timed_out"), "linux timed_out=false")
+  assert(ff_file_names(linux).length() == 0, "linux files empty")
+  assert(extract_string_param(linux, "note").contains("linux"), "linux note mentions linux")
+
+  let win = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{\"query\":\"report\"}"),
+      "win32",
+      "C:\\Users\\lin",
+      fn() { 1750000000000L },
+      fn() { false },
+      fn(_) { panic("must not invoke spotlight on win32") },
+      fn(_) { panic("must not stat on win32") },
+    ),
+  )
+  assert(extract_string_param(win, "source") == "unsupported", "win32 source=unsupported")
+  assert(extract_string_param(win, "note").contains("win32"), "win32 note mentions win32")
+}
+
+test "find_files filters excluded dirs, Library app state, hidden paths, temp exts, symlinks, and escapes" {
+  let home = "/Users/lin"
+  let now = 1750000000000L
+  let lines = [
+    home + "/work/report.pdf",
+    home + "/Library/Mobile Documents/com~apple~CloudDocs/icloud-report.pdf",
+    home + "/Library/CloudStorage/GoogleDrive/cloud-report.pdf",
+    home + "/Library/Application Support/SomeApp/state.pdf",
+    home + "/Library/Caches/com.app/report.pdf",
+    home + "/work/.git/objects/report.pdf",
+    home + "/work/node_modules/pkg/report.pdf",
+    home + "/work/DerivedData/report.pdf",
+    home + "/tmp/report.pdf",
+    home + "/.hidden/report.pdf",
+    home + "/work/.report.pdf",
+    home + "/Downloads/report.pdf.crdownload",
+    home + "/Downloads/report.pdf.part",
+    home + "/Downloads/report.pdf.download",
+    home + "/Downloads/report.pdf.tmp",
+    home + "/work/symlink.pdf",
+    home + "/work/escape.pdf",
+    home + "/work/dir.pdf",
+    "/etc/report.pdf",
+  ].join("\n")
+
+  let stats : Map[String, FindFilesStat] = Map::new()
+  stats.set(home + "/work/report.pdf", ff_stat(4096L, now - 10000L, Some(home + "/work/report.pdf")))
+  stats.set(
+    home + "/Library/Mobile Documents/com~apple~CloudDocs/icloud-report.pdf",
+    ff_stat(2048L, now - 20000L, Some(home + "/Library/Mobile Documents/com~apple~CloudDocs/icloud-report.pdf")),
+  )
+  stats.set(
+    home + "/Library/CloudStorage/GoogleDrive/cloud-report.pdf",
+    ff_stat(1024L, now - 30000L, Some(home + "/Library/CloudStorage/GoogleDrive/cloud-report.pdf")),
+  )
+  stats.set(
+    home + "/work/symlink.pdf",
+    FindFilesStat::{ is_file: true, is_symlink: true, size: 100L, mtime_ms: now, real_path: None },
+  )
+  stats.set(home + "/work/escape.pdf", ff_stat(100L, now, Some("/etc/passwd")))
+  stats.set(
+    home + "/work/dir.pdf",
+    FindFilesStat::{ is_file: false, is_symlink: false, size: 0L, mtime_ms: now, real_path: None },
+  )
+
+  let stat_calls : Array[String] = []
+  let res = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{\"query\":\"report\"}"),
+      "darwin",
+      home,
+      fn() { now },
+      fn() { false },
+      fn(_) { Ok(SpotlightRunResult::{ stdout: lines, truncated: false, timed_out: false }) },
+      fn(path) {
+        stat_calls.push(path)
+        stats.get(path)
+      },
+    ),
+  )
+  assert(extract_bool_param(res, "ok"), "ok=true")
+  assert(extract_string_param(res, "source") == "spotlight", "source=spotlight")
+  assert(!extract_bool_param(res, "truncated"), "truncated=false")
+  assert(!extract_bool_param(res, "timed_out"), "timed_out=false")
+  for p in stat_calls {
+    assert(!p.contains("Application Support") && !p.contains("Caches"), "must not stat excluded Library path: " + p)
+  }
+  let names = ff_file_names(res)
+  assert(names.length() == 3, "expected 3 files, got " + names.length().to_string())
+  assert(names[0] == "report.pdf", "first file")
+  assert(names[1] == "icloud-report.pdf", "second file")
+  assert(names[2] == "cloud-report.pdf", "third file")
+}
+
+test "find_files ranks relevance, honors kind + recent_hours, drops partial truncated line, and reports timeout" {
+  let home = "/Users/lin"
+  let now = 1750000000000L
+  // Relevance: exact > prefix > substring, even when substring is newer.
+  let ranked = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{\"query\":\"budget\",\"limit\":2}"),
+      "darwin",
+      home,
+      fn() { now },
+      fn() { false },
+      fn(_) {
+        Ok(
+          SpotlightRunResult::{
+            stdout: [
+              home + "/a/q4-budget.xlsx",
+              home + "/a/budget",
+              home + "/a/budget-2026.pdf",
+              home + "/a/partial-cut-off.pdf",
+            ].join("\n"),
+            truncated: true,
+            timed_out: false,
+          },
+        )
+      },
+      fn(path) {
+        if path.ends_with("/budget") {
+          Some(ff_stat(10L, now - 5000L, Some(path)))
+        } else if path.ends_with("budget-2026.pdf") {
+          Some(ff_stat(20L, now - 4000L, Some(path)))
+        } else {
+          Some(ff_stat(30L, now - 1000L, Some(path)))
+        }
+      },
+    ),
+  )
+  assert(extract_bool_param(ranked, "truncated"), "truncated=true")
+  let names = ff_file_names(ranked)
+  assert(names.length() == 2 && names[0] == "budget" && names[1] == "budget-2026.pdf", "relevance ranking mismatch")
+
+  // Kind + recent_hours filtering + Spotlight date parsing.
+  let dt_ms = match parse_spotlight_date_ms("2026-12-15 10:20:30 +0000") {
+    Some(v) => v
+    None => panic("date parse failed")
+  }
+  assert(dt_ms > 1700000000000L, "parsed spotlight timestamp")
+  assert(parse_spotlight_date_ms("(null)") is None, "(null) must return None")
+
+  let shot = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{\"kind\":\"screenshot\",\"recent_hours\":2}"),
+      "darwin",
+      home,
+      fn() { now },
+      fn() { false },
+      fn(_) {
+        Ok(
+          SpotlightRunResult::{
+            stdout: [
+              home + "/Desktop/bug-repro.png   kMDItemFSContentChangeDate = 2026-12-15 10:20:30 +0000",
+              home + "/Desktop/old.png   kMDItemFSContentChangeDate = 2026-12-15 10:20:30 +0000",
+              home + "/Desktop/screenshot-notes.txt   kMDItemFSContentChangeDate = 2026-12-15 10:20:30 +0000",
+            ].join("\n"),
+            truncated: false,
+            timed_out: false,
+          },
+        )
+      },
+      fn(path) {
+        if path.ends_with("bug-repro.png") {
+          Some(ff_stat(640L, now - 60000L, Some(path)))
+        } else if path.ends_with("old.png") {
+          Some(ff_stat(640L, now - 5L * 3600000L, Some(path)))
+        } else {
+          Some(ff_stat(120L, now - 30000L, Some(path)))
+        }
+      },
+    ),
+  )
+  let shot_names = ff_file_names(shot)
+  let shot_kinds = ff_file_kinds(shot)
+  assert(shot_names.length() == 1 && shot_names[0] == "bug-repro.png" && shot_kinds[0] == "screenshot", "screenshot filter mismatch")
+
+  // Spotlight timeout returns ok=true, timed_out=true, truncated=true, files=[].
+  let timed = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{\"query\":\"slow\"}"),
+      "darwin",
+      home,
+      fn() { now },
+      fn() { false },
+      fn(_) { Ok(SpotlightRunResult::{ stdout: "", truncated: true, timed_out: true }) },
+      fn(_) { None },
+    ),
+  )
+  assert(extract_bool_param(timed, "ok") && extract_bool_param(timed, "timed_out") && extract_bool_param(timed, "truncated"), "timeout flags")
+  assert(ff_file_names(timed).length() == 0, "timeout files empty")
+}
+
+test "find_files scope gate allows device full/read and blocks device off and non-device scoped" (w : World) {
+  let root = fs::join(fs::temp_dir(w), "pion-ff-scope-test")
+  let _ = fs::create_dir_all(w, root)
+
+  let cfg_off = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    device_mode: true,
+    device_access: AccessLevel::Off,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let r_off = dispatch_request(w, cfg_off, "ff-1", "find_files", ff_parse("{\"query\":\"hello\"}"))
+  assert(msg_get_str(r_off, "type") == "error", "device off must refuse find_files")
+  assert(msg_get_str(r_off, "error").contains("not permitted"), "device off error message")
+
+  let cfg_scoped = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    device_mode: false,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let r_scoped = dispatch_request(w, cfg_scoped, "ff-2", "find_files", ff_parse("{\"query\":\"hello\"}"))
+  assert(msg_get_str(r_scoped, "type") == "error", "non-device local_file_read must refuse find_files")
+  assert(msg_get_str(r_scoped, "error").contains("not permitted"), "non-device scoped error message")
+
+  // Device read passes scope gate and fails on invalid kind (proving dispatch reached find_files).
+  let cfg_read = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    device_mode: true,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let r_read_bad = dispatch_request(w, cfg_read, "ff-3", "find_files", ff_parse("{\"kind\":\"bogus\"}"))
+  assert(msg_get_str(r_read_bad, "type") == "error", "invalid kind must error")
+  assert(msg_get_str(r_read_bad, "error").contains("kind must be one of"), "device read must reach find_files validation")
+
+  let _ = fs::remove_all(w, root)
+}
+
+test "find_files R1 P1-7: late last stat timeout drops timed-out batch and sets timed_out + truncated" {
+  let mut expired = false
+  let late = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{}"),
+      "darwin",
+      "/Users/lin",
+      fn() { 1750000000000L },
+      fn() { expired },
+      fn(_) { Ok(SpotlightRunResult::{ stdout: "/Users/lin/late.pdf\n", truncated: false, timed_out: false }) },
+      fn(p) {
+        expired = true
+        Some(ff_stat(2L, 1750000000000L, Some(p)))
+      },
+    ),
+  )
+  assert(expired, "stat_file must be called")
+  assert(
+    extract_bool_param(late, "timed_out") &&
+    extract_bool_param(late, "truncated") &&
+    ff_file_names(late).length() == 0,
+    "late last stat must return empty files with timed_out=true and truncated=true",
+  )
+
+  // Batch-level timeout discards the timed-out batch while keeping earlier completed batches.
+  let mut batch_idx = 0
+  let mut lines = ""
+  let mut k = 0
+  while k < 14 {
+    lines = lines + "/Users/lin/f" + k.to_string() + ".pdf\n"
+    k = k + 1
+  }
+  let partial = ff_ok(
+    execute_find_files_with_stat_batch(
+      ff_parse("{\"limit\":20}"),
+      "darwin",
+      "/Users/lin",
+      fn() { 1750000000000L },
+      fn(_) { Ok(SpotlightRunResult::{ stdout: lines, truncated: false, timed_out: false }) },
+      fn(batch_paths) {
+        batch_idx = batch_idx + 1
+        if batch_idx == 2 {
+          return None
+        }
+        let out : Array[Option[FindFilesStat]] = []
+        for p in batch_paths {
+          out.push(Some(ff_stat(10L, 1750000000000L, Some(p))))
+        }
+        Some(out)
+      },
+    ),
+  )
+  assert(extract_bool_param(partial, "timed_out") && extract_bool_param(partial, "truncated"), "batch 2 timeout flags")
+  assert(ff_file_names(partial).length() == 12, "batch 1's 12 files kept, batch 2 dropped")
+}
+
+test "find_files R1 P1-8: Unicode trim (U+3000) and Unicode case-insensitive relevance ranking" {
+  // U+3000 ideographic spaces around 160 ASCII bytes trim to 160 bytes and pass validation.
+  let mut a160 = ""
+  let mut i = 0
+  while i < 160 {
+    a160 = a160 + "a"
+    i = i + 1
+  }
+  let padded = "\u{3000}" + a160 + "\u{3000}"
+  let params = json::JsonValue::JObj([json::field("query", json::JsonValue::JStr(padded))])
+  match parse_find_files_params(params) {
+    Ok(p) => assert(p.query == a160, "U+3000 must be trimmed like JS String.prototype.trim")
+    Err(e) => panic("expected 160-byte U+3000-padded query to pass, got: " + e)
+  }
+  assert(ecma_trim("\u{00A0}\u{2003}\u{3000}\u{FEFF}hello\u{2028}\u{3000}") == "hello", "ecma_trim Unicode whitespace")
+  assert(unicode_lower("ÉCOLE-ÜBER-ПРИВЕТ") == "école-über-привет", "unicode_lower Latin/Cyrillic")
+
+  // École.pdf vs mes-école.pdf queried with école, limit=1 must return École.pdf (prefix > substring).
+  let ranked = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{\"query\":\"école\",\"limit\":1}"),
+      "darwin",
+      "/Users/lin",
+      fn() { 1750000000000L },
+      fn() { false },
+      fn(_) {
+        Ok(
+          SpotlightRunResult::{
+            stdout: "/Users/lin/mes-école.pdf\n/Users/lin/École.pdf\n",
+            truncated: false,
+            timed_out: false,
+          },
+        )
+      },
+      fn(p) { Some(ff_stat(2L, 1750000000000L, Some(p))) },
+    ),
+  )
+  let names = ff_file_names(ranked)
+  assert(names.length() == 1 && names[0] == "École.pdf", "Unicode relevance must rank École.pdf above mes-école.pdf")
+}
+
+test "find_files R2 P1-1: full Unicode toLowerCase (STRAẞE, Greek Final_Sigma, İ, astral planes)" {
+  // Exact Unicode 17.0 lowercase assertions matching Node String.prototype.toLowerCase().
+  assert(unicode_lower("STRAẞE.pdf") == "straße.pdf", "U+1E9E -> U+00DF")
+  assert(unicode_lower("ΚΌΣΜΟΣ-2026.pdf") == "κόσμος-2026.pdf", "Greek Final_Sigma before hyphen")
+  assert(unicode_lower("Σ") == "σ", "isolated sigma is non-final")
+  assert(unicode_lower("ΣΑ") == "σα", "leading sigma is non-final")
+  assert(unicode_lower("ΑΣ") == "ας", "trailing sigma is final")
+  assert(unicode_lower("Α'Σ") == "α'ς", "Case_Ignorable apostrophe before final sigma")
+  assert(unicode_lower("Α'Σ'Β") == "α'σ'β", "Case_Ignorable apostrophe before/after medial sigma")
+  assert(unicode_lower("Α\u{0301}Σ\u{0301}") == "α\u{0301}ς\u{0301}", "combining accents across Final_Sigma")
+  assert(unicode_lower("İSTANBUL") == "i\u{0307}stanbul", "U+0130 -> i + U+0307")
+  // Astral plane case mappings: Deseret, Osage, Old Hungarian, Warang Citi, Medefaidrin, Adlam.
+  assert(
+    unicode_lower("\u{10400}\u{104B0}\u{10C80}\u{118A0}\u{16E40}\u{1E900}") ==
+    "\u{10428}\u{104D8}\u{10CC0}\u{118C0}\u{16E60}\u{1E922}",
+    "astral plane Unicode lowercase mappings",
+  )
+
+  // Relevance ranking with same mtime and limit=1: STRAẞE.pdf beats mes-straße.pdf for query straße.
+  let ranked_de = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{\"query\":\"straße\",\"limit\":1}"),
+      "darwin",
+      "/Users/lin",
+      fn() { 1750000000000L },
+      fn() { false },
+      fn(_) {
+        Ok(
+          SpotlightRunResult::{
+            stdout: "/Users/lin/mes-straße.pdf\n/Users/lin/STRAẞE.pdf\n",
+            truncated: false,
+            timed_out: false,
+          },
+        )
+      },
+      fn(p) { Some(ff_stat(2L, 1750000000000L, Some(p))) },
+    ),
+  )
+  let names_de = ff_file_names(ranked_de)
+  assert(names_de.length() == 1 && names_de[0] == "STRAẞE.pdf", "STRAẞE.pdf must outrank mes-straße.pdf")
+
+  // Relevance ranking with same mtime and limit=1: ΚΌΣΜΟΣ-2026.pdf beats mes-κόσμος.pdf for query κόσμος.
+  let ranked_el = ff_ok(
+    execute_find_files_with_deps(
+      ff_parse("{\"query\":\"κόσμος\",\"limit\":1}"),
+      "darwin",
+      "/Users/lin",
+      fn() { 1750000000000L },
+      fn() { false },
+      fn(_) {
+        Ok(
+          SpotlightRunResult::{
+            stdout: "/Users/lin/mes-κόσμος.pdf\n/Users/lin/ΚΌΣΜΟΣ-2026.pdf\n",
+            truncated: false,
+            timed_out: false,
+          },
+        )
+      },
+      fn(p) { Some(ff_stat(2L, 1750000000000L, Some(p))) },
+    ),
+  )
+  let names_el = ff_file_names(ranked_el)
+  assert(names_el.length() == 1 && names_el[0] == "ΚΌΣΜΟΣ-2026.pdf", "ΚΌΣΜΟΣ-2026.pdf must outrank mes-κόσμος.pdf")
+}

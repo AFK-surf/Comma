@@ -197,8 +197,9 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
   let shown = self.model.router_chat_shown()
   // WatchRequests is for interactive Agent requests only. OpenHomeChat keeps the conversation SSE alive.
   self.watch_home((if shown && conv != "" { group } else { "" }), (if shown && group != "" { conv } else { "" }))
-  // (a background window never acknowledges a reply)
-  let focused = ui::window_focused_of(0)
+  // (a background window never acknowledges a reply: the main window, or the macOS menu bar chat panel while it is
+  // open, expanded and the key window)
+  let focused = ui::window_focused_of(0) || self.model.tray_chat_front()
   if core.is_phone() {
     self.home_read_on_phone(v, shown && focused, thread_changed)
   } else {
@@ -599,13 +600,15 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
         }
         // (any other the page runs, in the host's web view, if this client's runtime shows its version (level.ts)
         // and an account is signed in to keep its state (DynamicUiWidget.tsx: no user, its summary))
-        None =>
-          if comma_protocol::shows_dynamic_ui_version(d.version) && core.user_id() != "" {
+        None => {
+          let is_cir = d.version == 6L && v.get_str("format") == Some("cir/1")
+          if (comma_protocol::shows_dynamic_ui_version(d.version) || is_cir) && core.user_id() != "" {
             refs.set(id, CardRef::UiRef)
             [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(self.ui_widget(id, d, v, if physical_equal(refs, self.home_refs) { "home" } else { conv })))]
           } else {
             [comma_app_state::Part::Markdown(ui_summary(d))]
           }
+        }
       }
       // (failed: its summary, and the notice with Retry under it (DynamicUiWidget.tsx `WidgetFailureNotice`), never
       // the summary alone as if it were still coming; both in one message, its own or one made for them)
@@ -623,15 +626,39 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
 }
 
 // A generated UI the host runs (DynamicUiWidget.tsx): its state kept under `["comma-ui:1", apiBaseUrl, userId,
-// workspaceId, contentId]`, a key remembered so what it saves reaches the model (`ui_saved_from_core`).
+// workspaceId, contentId]` (a widget's page, under the widget), a key remembered so what it saves reaches the model (`ui_saved_from_core`).
 fn Bridge::ui_widget(self : Bridge, id : String, d : comma_protocol::DynamicUiBlock, v : json::Json, thread : String) -> comma_app_state::UiWidget {
+  self.ui_scope()
+  let key = self.ui_state_key(d.content_id)
+  self.keep_ui_key(key)
+  comma_app_state::UiWidget::{
+    id,
+    message_id: d.message_id,
+    thread,
+    title: d.title.unwrap_or(""),
+    summary: d.summary,
+    content_id: d.content_id,
+    state_key: key,
+    payload_json: comma_protocol::encode(v),
+    origin_task_id: d.origin_task_id,
+  }
+}
+
+// (a page that is a widget on Home keeps its state under the widget, so the chat and Home show one: `HomeLink`)
+fn Bridge::ui_state_key(self : Bridge, content_id : String) -> String {
+  match self.home_link.pages.get(content_id) {
+    Some(widget) => return widget
+    None => ()
+  }
   let core = self.ports.core
   let parts : Array[json::Json] = []
-  for p in ["comma-ui:1", core.config().api_base_url, core.user_id(), core.current_workspace().unwrap_or(""), d.content_id] {
+  for p in ["comma-ui:1", core.config().api_base_url, core.user_id(), core.current_workspace().unwrap_or(""), content_id] {
     parts.push(json::Json::Str(p))
   }
-  let key = comma_protocol::encode(json::Json::Array(parts))
-  self.ui_scope()
+  comma_protocol::encode(json::Json::Array(parts))
+}
+
+fn Bridge::keep_ui_key(self : Bridge, key : String) -> Unit {
   // (the keys shown last go last: one still shown is never let go for the 257th)
   let mut at = -1
   for i, k in self.ui_keys {
@@ -647,17 +674,6 @@ fn Bridge::ui_widget(self : Bridge, id : String, d : comma_protocol::DynamicUiBl
   self.ui_keys.push(key)
   if self.ui_keys.length() > UI_KEYS_MAX {
     let _ = self.ui_keys.remove(0)
-  }
-  comma_app_state::UiWidget::{
-    id,
-    message_id: d.message_id,
-    thread,
-    title: d.title.unwrap_or(""),
-    summary: d.summary,
-    content_id: d.content_id,
-    state_key: key,
-    payload_json: comma_protocol::encode(v),
-    origin_task_id: d.origin_task_id,
   }
 }
 

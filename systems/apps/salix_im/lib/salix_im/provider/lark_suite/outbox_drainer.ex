@@ -15,10 +15,14 @@ defmodule SalixIM.Provider.LarkSuite.OutboxDrainer do
 
   require Logger
 
+  alias SalixIM.PollerBackoff
+
   @default_drain_ms 2_000
+  @default_lag_report_ms 30_000
   @default_batch_size 200
   @default_claim_ttl_ms 60_000
   @default_max_backoff_ms 300_000
+  @default_error_backoff_max_ms 60_000
   @failure_backoff_ms 30_000
 
   def task_supervisor_name(region), do: region.drainer_tasks
@@ -30,18 +34,27 @@ defmodule SalixIM.Provider.LarkSuite.OutboxDrainer do
       setting(opts, :start_delay_ms, 1_000, region)
     )
 
-    {:ok, %{opts: opts, task: nil}}
+    {:ok,
+     %{
+       opts: opts,
+       task: nil,
+       consecutive_errors: 0,
+       last_lag_reported_at_ms: nil,
+       pending_lag_report_at_ms: nil
+     }}
   end
 
   def handle_info(:tick, %{task: nil} = state, region) do
-    opts = state.opts
+    now_ms = SystemsClock.monotonic_time(:millisecond)
+    {report_lag?, pending_lag_report_at_ms} = lag_report_decision(state, now_ms, region)
+    opts = Keyword.put(state.opts, :report_lag?, report_lag?)
 
     task =
       SystemsRuntime.TaskSupervisor.async_nolink(task_supervisor(state, region), fn ->
         drain_once(opts, region)
       end)
 
-    {:noreply, %{state | task: task}}
+    {:noreply, %{state | task: task, pending_lag_report_at_ms: pending_lag_report_at_ms}}
   end
 
   def handle_info(:tick, state, _region), do: {:noreply, state}
@@ -49,19 +62,38 @@ defmodule SalixIM.Provider.LarkSuite.OutboxDrainer do
   def handle_info({ref, result}, %{task: %Task{ref: ref}} = state, region) do
     SystemsRuntime.Proc.demonitor(ref, [:flush])
 
-    SystemsClock.send_after(
-      SystemsRuntime.Proc.self(),
-      :tick,
-      next_delay(state.opts, result, region)
-    )
+    {consecutive_errors, delay, last_lag_reported_at_ms} =
+      case result do
+        {:error, _reason} ->
+          errors = state.consecutive_errors + 1
+          {errors, error_delay(state.opts, errors, region), state.last_lag_reported_at_ms}
 
-    {:noreply, %{state | task: nil}}
+        :more ->
+          {0, 0, state.pending_lag_report_at_ms || state.last_lag_reported_at_ms}
+
+        :idle ->
+          {0, setting(state.opts, :drain_ms, @default_drain_ms, region),
+           state.pending_lag_report_at_ms || state.last_lag_reported_at_ms}
+      end
+
+    SystemsClock.send_after(SystemsRuntime.Proc.self(), :tick, delay)
+
+    {:noreply,
+     %{
+       state
+       | task: nil,
+         consecutive_errors: consecutive_errors,
+         last_lag_reported_at_ms: last_lag_reported_at_ms,
+         pending_lag_report_at_ms: nil
+     }}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{task: %Task{ref: ref}} = state, region) do
     Logger.error("#{region.provider} mirror outbox drain crashed: #{inspect(reason)}")
-    SystemsClock.send_after(SystemsRuntime.Proc.self(), :tick, @failure_backoff_ms)
-    {:noreply, %{state | task: nil}}
+    errors = state.consecutive_errors + 1
+    delay = max(@failure_backoff_ms, error_delay(state.opts, errors, region))
+    SystemsClock.send_after(SystemsRuntime.Proc.self(), :tick, delay)
+    {:noreply, %{state | task: nil, consecutive_errors: errors, pending_lag_report_at_ms: nil}}
   end
 
   def handle_info(_message, state, _region), do: {:noreply, state}
@@ -74,13 +106,15 @@ defmodule SalixIM.Provider.LarkSuite.OutboxDrainer do
     if not writer.enabled?() do
       :idle
     else
-      report_lag(outbox, region)
+      report_lag? = Keyword.get(opts, :report_lag?, true)
 
       case outbox.claim(batch_size, setting(opts, :claim_ttl_ms, @default_claim_ttl_ms, region)) do
         {:ok, []} ->
+          if report_lag?, do: report_lag(outbox, region)
           :idle
 
         {:ok, entries} ->
+          if report_lag?, do: report_lag(outbox, region)
           ids = Enum.map(entries, & &1.id)
 
           case writer.write_batch(Enum.map(entries, & &1.row)) do
@@ -119,10 +153,28 @@ defmodule SalixIM.Provider.LarkSuite.OutboxDrainer do
     )
   end
 
-  defp next_delay(_opts, :more, _region), do: 0
+  defp lag_report_decision(%{last_lag_reported_at_ms: last_ms, opts: opts}, now_ms, region) do
+    interval = setting(opts, :lag_report_ms, @default_lag_report_ms, region)
 
-  defp next_delay(opts, _idle_or_error, region),
-    do: setting(opts, :drain_ms, @default_drain_ms, region)
+    if is_nil(last_ms) or now_ms - last_ms >= interval do
+      {true, now_ms}
+    else
+      {false, nil}
+    end
+  end
+
+  defp error_delay(opts, errors, region) do
+    base =
+      setting(
+        opts,
+        :error_backoff_base_ms,
+        setting(opts, :drain_ms, @default_drain_ms, region),
+        region
+      )
+
+    cap = setting(opts, :error_backoff_max_ms, @default_error_backoff_max_ms, region)
+    PollerBackoff.delay_ms(errors, base, cap)
+  end
 
   defp report_lag(outbox, region) do
     case outbox.oldest_pending_age_ms() do

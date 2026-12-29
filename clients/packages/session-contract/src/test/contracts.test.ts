@@ -159,6 +159,34 @@ describe("SessionLifecycle contract", () => {
         retryable: false,
       })
     ).toThrow();
+
+    for (const operation of [
+      "sign_in_with_google",
+      "verify_google_link",
+      "sign_in_with_apple",
+      "verify_apple_link",
+    ] as const) {
+      expect(
+        sessionOperationErrorSchemaFor(operation).parse({
+          code: "provider_already_linked",
+          operation,
+          recovery: "none",
+          recoveryRef,
+          retryable: false,
+        })
+      ).toMatchObject({ code: "provider_already_linked", operation });
+    }
+    for (const operation of ["request_email_login", "reconcile", "sign_out"] as const) {
+      expect(() =>
+        sessionOperationErrorSchemaFor(operation).parse({
+          code: "provider_already_linked",
+          operation,
+          recovery: "none",
+          recoveryRef,
+          retryable: false,
+        })
+      ).toThrow();
+    }
   });
 
   it("does not permit retryAfterMs on non-retryable recovery", () => {

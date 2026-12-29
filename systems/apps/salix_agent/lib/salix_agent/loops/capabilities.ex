@@ -94,6 +94,12 @@ defmodule SalixAgent.Loops.Capabilities do
   # update live status directly without waking the LLM on every poll.
   @live_activity_tools ~w(live_activity.upsert live_activity.end live_activity.list)
 
+  # Scoped in-place refresh and read-only state access for Home Widgets bound
+  # strictly to this Loop's own `loop_id`, allowing zero-LLM updates and
+  # stateful monitoring without exposing general Home write or cross-Loop reads.
+  @home_widget_refresh "home.widget.refresh"
+  @home_widget_read_state "home.widget.read_state"
+
   @read_conversation "im_api.internal.read_conversation"
   @internal_operations [@read_conversation, "im_api.internal.task.create"]
 
@@ -286,13 +292,16 @@ defmodule SalixAgent.Loops.Capabilities do
           environment_tool_names() ++
           external_request_tool_names() ++
           live_activity_tool_names() ++
+          [@home_widget_refresh, @home_widget_read_state] ++
           @internal_operations ++ ImRouter.loop_read_tool_names()
       )
 
   @doc "The closed allowlist for a read-only Loop."
   @spec read_only_allowed_names() :: [String.t()]
   def read_only_allowed_names do
-    (@builtin ++ read_tool_names() ++ [@read_conversation] ++ ImRouter.loop_read_tool_names())
+    (@builtin ++
+       read_tool_names() ++
+       [@home_widget_read_state, @read_conversation] ++ ImRouter.loop_read_tool_names())
     |> Enum.uniq()
     |> Enum.reject(&excluded_from_read_only?/1)
   end
@@ -302,6 +311,7 @@ defmodule SalixAgent.Loops.Capabilities do
       String.starts_with?(name, "ssh.") or
       name in @external_request_tools or
       name in @live_activity_tools or
+      name == @home_widget_refresh or
       name == "im_api.internal.task.create"
   end
 
@@ -543,11 +553,191 @@ defmodule SalixAgent.Loops.Capabilities do
     {:ok, %{"status" => "logged"}}
   end
 
+  defp execute(loop, @home_widget_refresh, arguments, _max) do
+    with :ok <- authorize_source(loop.loop_id, @home_widget_refresh, arguments),
+         {:ok, workspace_id} <- require_loop_scope(loop[:group_id], "workspace"),
+         {:ok, loop_id} <- require_loop_scope(loop[:loop_id], "loop_id") do
+      intelligent_ui? = SalixStore.IntelligentUI.enabled?(%{group_id: workspace_id})
+
+      case build_home_widget_refresh_payload(arguments, intelligent_ui?) do
+        {:ok, :data_only, data, resolved_title} ->
+          case parse_optional_expected_ui_ref(arguments) do
+            {:error, reason} ->
+              {:error, reason}
+
+            {:ok, expected_ui_ref} ->
+              refresh_opts =
+                [data: data, expected_incarnation: loop.incarnation]
+                |> then(fn o ->
+                  if is_binary(expected_ui_ref),
+                    do: Keyword.put(o, :expected_ui_ref, expected_ui_ref),
+                    else: o
+                end)
+
+              case SalixStore.HomeWidgets.refresh_by_source(
+                     workspace_id,
+                     %{loop_id: loop_id},
+                     nil,
+                     nil,
+                     resolved_title,
+                     refresh_opts
+                   ) do
+                {:ok, 0} ->
+                  {:ok, %{"status" => "no_bound_widget", "updated" => 0}}
+
+                {:ok, count} when is_integer(count) and count > 0 ->
+                  {:ok, %{"status" => "refreshed", "updated" => count, "mode" => "data_only"}}
+
+                {:error, {:invalid_field, field, message}} ->
+                  {:error, "invalid #{field}: #{message}"}
+
+                {:error, reason} ->
+                  {:error, "home widget refresh failed: #{inspect(reason)}"}
+              end
+          end
+
+        {:ok, payload, resolved_title} ->
+          ui_ref = new_uuid_v4()
+
+          case SalixStore.HomeWidgets.refresh_by_source(
+                 workspace_id,
+                 %{loop_id: loop_id},
+                 ui_ref,
+                 payload,
+                 resolved_title,
+                 register_ui_view: true,
+                 expected_loop_incarnation: loop.incarnation
+               ) do
+            {:ok, 0} ->
+              {:ok, %{"status" => "no_bound_widget", "updated" => 0}}
+
+            {:ok, count} when is_integer(count) and count > 0 ->
+              {:ok, %{"status" => "refreshed", "updated" => count, "ui_ref" => ui_ref}}
+
+            {:error, {:invalid_field, field, message}} ->
+              {:error, "invalid #{field}: #{message}"}
+
+            {:error, reason} ->
+              {:error, "home widget refresh failed: #{inspect(reason)}"}
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  defp execute(loop, @home_widget_read_state, arguments, max) do
+    with :ok <- authorize_source(loop.loop_id, @home_widget_read_state, arguments),
+         {:ok, workspace_id} <- require_loop_scope(loop[:group_id], "workspace"),
+         {:ok, loop_id} <- require_loop_scope(loop[:loop_id], "loop_id") do
+      widget_id =
+        case arguments do
+          %{"widget_id" => id} when is_binary(id) ->
+            trimmed = String.trim(id)
+            if trimmed == "", do: nil, else: trimmed
+
+          _ ->
+            nil
+        end
+
+      arg_max =
+        case arguments do
+          %{"max" => m} when is_integer(m) and m > 0 -> m
+          _ -> @default_result_bytes
+        end
+
+      budget =
+        [max, arg_max, @default_result_bytes]
+        |> Enum.filter(&(is_integer(&1) and &1 > 0))
+        |> Enum.min()
+
+      case SalixStore.HomeWidgets.read_state_for_loop(workspace_id, loop_id, widget_id) do
+        {:ok, nil} ->
+          {:ok,
+           %{
+             "status" => "no_bound_widget",
+             "widget_id" => nil,
+             "state_json" => %{},
+             "records" => []
+           }}
+
+        {:ok, widget} ->
+          payload = %{
+            "status" => "ok",
+            "widget_id" => widget["id"],
+            "ui_ref" => widget["ui_ref"],
+            "title" => widget["title"],
+            "view_rev" => widget["view_rev"],
+            "state_json" => widget["state_json"] || %{},
+            "records" => widget["records"] || [],
+            "updated_at" => widget["updated_at"]
+          }
+
+          {:ok, fit_widget_read_state_budget(payload, budget)}
+
+        {:error, :not_found} ->
+          {:error, "widget not bound to this loop"}
+
+        {:error, reason} ->
+          {:error, "home widget read_state failed: #{inspect(reason)}"}
+      end
+    end
+  end
+
   defp execute(loop, tool_name, arguments, max_result_bytes) do
     with :ok <- check_tool_destination(tool_name, arguments),
          :ok <- authorize_source(loop.loop_id, tool_name, arguments),
          :ok <- admit_im_read(loop, tool_name) do
       execute_tool(loop, tool_name, arguments, max_result_bytes)
+    end
+  end
+
+  defp fit_widget_read_state_budget(payload, budget) do
+    if byte_size(Jason.encode!(payload)) <= budget do
+      payload
+    else
+      # First trim records from the tail to fit within budget while keeping valid JSON.
+      trimmed_records = trim_records_to_budget(payload, payload["records"] || [], budget)
+      candidate = payload |> Map.put("records", trimmed_records) |> Map.put("truncated", true)
+
+      if byte_size(Jason.encode!(candidate)) <= budget do
+        candidate
+      else
+        # If state_json itself exceeds budget, return a bounded summary envelope.
+        minimal =
+          candidate
+          |> Map.put("records", [])
+          |> Map.put("state_json", %{})
+
+        if byte_size(Jason.encode!(minimal)) <= budget do
+          minimal
+        else
+          %{"status" => "ok", "widget_id" => payload["widget_id"], "truncated" => true}
+        end
+      end
+    end
+  end
+
+  defp trim_records_to_budget(payload, records, budget) do
+    base = payload |> Map.put("records", []) |> Map.put("truncated", true)
+    base_bytes = byte_size(Jason.encode!(base))
+
+    if base_bytes >= budget do
+      []
+    else
+      records
+      |> Enum.reduce_while({[], base_bytes}, fn rec, {acc, used} ->
+        rec_bytes = byte_size(Jason.encode!(rec)) + 1
+
+        if used + rec_bytes <= budget do
+          {:cont, {[rec | acc], used + rec_bytes}}
+        else
+          {:halt, {acc, used}}
+        end
+      end)
+      |> elem(0)
+      |> Enum.reverse()
     end
   end
 
@@ -981,6 +1171,167 @@ defmodule SalixAgent.Loops.Capabilities do
   defp result_outcome({:error, "stale incarnation"}), do: "rejected"
   defp result_outcome({:error, "capability not available to loops: " <> _}), do: "rejected"
   defp result_outcome({:error, _}), do: "error"
+
+  defp require_loop_scope(value, _label) when is_binary(value) and value != "", do: {:ok, value}
+  defp require_loop_scope(_value, label), do: {:error, "missing #{label} scope"}
+
+  defp parse_optional_expected_ui_ref(arguments) when is_map(arguments) do
+    case Map.fetch(arguments, "expected_ui_ref") do
+      :error ->
+        {:ok, nil}
+
+      {:ok, value} when is_binary(value) ->
+        trimmed = String.trim(value)
+
+        if trimmed != "" do
+          {:ok, trimmed}
+        else
+          {:error, "invalid expected_ui_ref: must be a non-empty string"}
+        end
+
+      {:ok, _other} ->
+        {:error, "invalid expected_ui_ref: must be a non-empty string"}
+    end
+  end
+
+  defp build_home_widget_refresh_payload(arguments, intelligent_ui?) when is_map(arguments) do
+    code = arguments["code"]
+    view = arguments["view"]
+    data = Map.get(arguments, "data")
+    state = Map.get(arguments, "state")
+    title = arguments["title"]
+    summary = arguments["summary"]
+
+    cond do
+      Map.has_key?(arguments, "html") or Map.has_key?(arguments, "script") ->
+        {:error, "html/script markup is not permitted"}
+
+      is_binary(code) and is_map(view) ->
+        {:error, "provide either code or view, not both"}
+
+      not (is_nil(title) or is_binary(title)) ->
+        {:error, "title must be a string"}
+
+      not (is_nil(summary) or is_binary(summary)) ->
+        {:error, "summary must be a string"}
+
+      # Pure data refresh mode for PR 25 Spinfoam eBPF Loop (reuses CIR v1 program in place)
+      is_nil(code) and is_nil(view) and is_map(data) ->
+        cond do
+          not intelligent_ui? ->
+            {:error, "Intelligent UI (CIR v1) is not enabled for this workspace"}
+
+          SalixStore.IntelligentUI.Compiler.contains_forbidden_key?(data) ->
+            {:error, "invalid data: contains forbidden prototype key"}
+
+          true ->
+            case Jason.encode(data) do
+              {:ok, encoded} when byte_size(encoded) <= 64 * 1024 ->
+                resolved_title =
+                  if is_binary(title) and String.trim(title) != "",
+                    do: String.trim(title),
+                    else: nil
+
+                {:ok, :data_only, data, resolved_title}
+
+              {:ok, _} ->
+                {:error, "invalid data: exceeds 64 KiB"}
+
+              {:error, _} ->
+                {:error, "invalid data: must be JSON-encodable"}
+            end
+        end
+
+      # Restricted JSX code compilation mode -> CIR v1
+      is_binary(code) ->
+        cond do
+          not intelligent_ui? ->
+            {:error, "Intelligent UI (CIR v1) is not enabled for this workspace"}
+
+          not (is_nil(data) or is_map(data)) ->
+            {:error, "data must be an object"}
+
+          true ->
+            case SalixStore.IntelligentUI.Compiler.compile(code,
+                   data: data,
+                   title: title,
+                   summary: summary,
+                   home_widget: true
+                 ) do
+              {:ok, cir} ->
+                resolved_title =
+                  case title do
+                    t when is_binary(t) ->
+                      trimmed = String.trim(t)
+
+                      if trimmed != "",
+                        do: trimmed,
+                        else: SalixStore.IntelligentUI.Compiler.extract_title(cir)
+
+                    _ ->
+                      SalixStore.IntelligentUI.Compiler.extract_title(cir)
+                  end
+
+                {:ok, cir, resolved_title}
+
+              {:error, field, message, _hint} ->
+                {:error, "invalid code (#{field}): #{message}"}
+            end
+        end
+
+      not is_map(view) ->
+        {:error, "code, view, or data must be provided"}
+
+      not (is_nil(state) or is_map(state)) ->
+        {:error, "state must be an object"}
+
+      true ->
+        normalized_state = state || %{}
+        completed_view = SalixStore.DynamicUIView.complete(view)
+
+        case SalixStore.DynamicUIView.validate(completed_view, normalized_state) do
+          :ok ->
+            payload =
+              %{
+                "version" => 5,
+                "view" => completed_view,
+                "state" => normalized_state
+              }
+              |> then(fn map ->
+                trimmed = if is_binary(summary), do: String.trim(summary), else: ""
+                if trimmed != "", do: Map.put(map, "summary", trimmed), else: map
+              end)
+
+            resolved_title =
+              case title do
+                t when is_binary(t) ->
+                  trimmed = String.trim(t)
+
+                  if trimmed != "",
+                    do: trimmed,
+                    else: SalixStore.DynamicUIView.extract_title(completed_view)
+
+                _ ->
+                  SalixStore.DynamicUIView.extract_title(completed_view)
+              end
+
+            {:ok, payload, resolved_title}
+
+          {:error, field, message, _hint} ->
+            {:error, "invalid view (#{field}): #{message}"}
+        end
+    end
+  end
+
+  defp new_uuid_v4 do
+    <<a::32, b::16, _::4, c::12, _::2, d::14, e::48>> = SystemsRuntime.Proc.random_bytes(16)
+
+    <<a::32, b::16, 4::4, c::12, 2::2, d::14, e::48>>
+    |> Base.encode16(case: :lower)
+    |> then(fn <<p1::binary-8, p2::binary-4, p3::binary-4, p4::binary-4, p5::binary-12>> ->
+      "#{p1}-#{p2}-#{p3}-#{p4}-#{p5}"
+    end)
+  end
 
   defp emit(operation, outcome, duration) do
     Salix.Telemetry.emit_operation("salix_agent", operation, "loop", outcome, duration)

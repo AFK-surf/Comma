@@ -1937,3 +1937,78 @@ test "live_control 20A R4: pending targeted cancel blocks 15s idle close and dis
     "rnu step(C, unknown) halts uncertain after disarming 15s",
   )
 }
+
+test "quick_cua live_control on Windows: enabled opens comma.cua.v1 without macOS app worker, disabled stays off, default stays Skydive" {
+  let host = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "windows", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 73L,
+    google: true,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = Bridge::new(BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(cmd : comma_core::CoreCmd) {
+      host.cmd(cmd)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Windows,
+    traffic_lights: false,
+  })
+  host.seed_credential("tok-win-lc", "s-win", "u-1", "lin@example.com")
+  host.start()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"}]}")
+  sigs.apply(host.core)
+  b.sync()
+  b.set_local_device_in("ws-1", "dev-win-lc", true)
+
+  // Default engine on Windows stays Skydive.
+  debug_assert(signals::untracked(fn() { b.model.quick_cua_engine() }) == "skydive", "Windows default engine stays skydive")
+
+  let app_worker_calls = [0]
+  let q = QuickCua::new(b, QuickCuaPorts::{
+    active_app: fn() { None },
+    now: fn() { 1000L },
+    device_of: fn(ws : String) { b.quick_cua_device(ws) },
+    window: fn(_o : Bool, _c : Bool) { true },
+    listen: fn(_n : Int) { () },
+    finish_words: fn() { () },
+    stop_listening: fn() { () },
+    open_task: fn(_ws : String, _task : String) { () },
+    find_app: fn(_id : String, _names : Array[String]) { app_worker_calls[0] = app_worker_calls[0] + 1; false },
+    open_app: fn(_id : String, _path : String, _volume) { app_worker_calls[0] = app_worker_calls[0] + 1; false },
+  })
+
+  // Disabled: live_control flag false opens no live_control socket.
+  q.set_live_control(false)
+  debug_assert(!q.is_live_control(), "live_control disabled")
+  debug_assert(host.live_control_opens.length() == 0, "no live_control open while disabled")
+
+  // Enabled: Windows summon opens comma.cua.v1 session for dev-win-lc and never invokes macOS app worker.
+  q.set_live_control(true)
+  q.set_enabled(true)
+  q.tick()
+  debug_assert(q.is_live_control(), "live_control enabled")
+  debug_assert(q.summon(), "Windows live_control summon succeeds")
+  let ok_mint = host.respond(
+    "POST",
+    "/v1/comma/workspaces/ws-1/voice-api-keys",
+    200,
+    "{\"key_id\":\"vk-win-1\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}",
+  )
+  debug_assert(ok_mint, "minted Windows live_control voice key")
+  debug_assert(host.live_control_opens.length() == 1, "opened comma.cua.v1 live_control session on Windows")
+  let cid = host.live_control_opens[0].0
+  debug_assert(host.live_control_opens[0].4.contains("\"device_id\":\"dev-win-lc\""), "session.start targets Windows device_id")
+  host.lc_open(cid)
+  host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"lc-win-1\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  q.tick()
+  debug_assert(app_worker_calls[0] == 0, "Windows live_control never calls macOS .app worker")
+  q.close()
+  b.assert_current()
+}

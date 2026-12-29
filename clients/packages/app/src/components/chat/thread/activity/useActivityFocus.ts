@@ -1,22 +1,33 @@
 import { taskStatusBucket } from "@comma/i18n";
-import { useMemo } from "react";
+import { uiClock } from "@comma/ui/clock";
+import { useEffect, useMemo, useState } from "react";
 import { useTopic } from "@comma/core-client";
 import { useTaskSummariesState } from "../../../tasks/useTaskArchive";
 import { resolveTaskRef, type TaskRef } from "@comma/core/chat";
-import type { ChatMessage, ChatParticipantStatus } from "@comma/core/chat";
-import { useChatCreatedTasks } from "../../tasks/useChatCreatedTasks";
+import type {
+  ChatMediaKind,
+  ChatMessage,
+  ChatParticipantStatus,
+} from "@comma/core/chat";
+import type { ChatCreatedTask } from "../../tasks/useChatCreatedTasks";
 import {
   focusTurnKey,
   MAX_FOCUS_TASK_FEEDS,
   resolveActivityFocus,
   selectActivityFocusTarget,
   type ActivityFocus,
+  type ActivityFocusTask,
   type ActivityFocusTaskRef,
   type ActivityFocusWorker,
 } from "./activityFocus";
+import {
+  CHAT_MEDIA_KINDS,
+  generatedMediaKindOf,
+  NO_GENERATORS,
+  type DelegatedMedia,
+} from "./chatMediaGeneration";
 
 const NO_IDS: readonly string[] = [];
-const NO_MESSAGES: readonly ChatMessage[] = [];
 const NO_WORKERS: ReadonlyMap<string, ActivityFocusWorker | null> = new Map();
 
 /**
@@ -25,22 +36,19 @@ const NO_WORKERS: ReadonlyMap<string, ActivityFocusWorker | null> = new Map();
  * `enabled: false` and open no feeds.
  */
 export function useActivityFocus({
+  createdTasks,
   enabled,
   groupId,
   messages,
   participantStatus,
 }: {
+  /** The Tasks this chat created (`useChatCreatedTasks`); none while not `enabled`. */
+  createdTasks: readonly ChatCreatedTask[];
   enabled: boolean;
   groupId: string;
   messages: readonly ChatMessage[];
   participantStatus: ChatParticipantStatus | undefined;
 }): ActivityFocus | undefined {
-  // A view that follows no Task (a Task view, a retained Home not shown) reads
-  // no Task rows, so their changes do not render it.
-  const createdTasks = useChatCreatedTasks({
-    groupId,
-    messages: enabled ? messages : NO_MESSAGES,
-  });
   const currentTurnKey = useMemo(() => focusTurnKey(messages), [messages]);
   // Tasks the Router follows are often outside this chat's own references.
   // Their status is read before the target, so a Task that ended is never
@@ -134,6 +142,9 @@ function useTaskTitles(
           statusBucket: taskStatusBucket(summary.status, {
             loopState: summary.loop?.state,
           }),
+          ...(summary.image_generation === true && !summary.mini_app
+            ? { imageGeneration: true }
+            : {}),
           ...(summary.title ? { title: summary.title } : {}),
         });
     }
@@ -202,4 +213,130 @@ export function useTaskParticipantFeeds(
     { lingerMs: 0 }
   );
   return useMemo(() => (value ? new Map(Object.entries(value)) : NO_WORKERS), [value]);
+}
+
+/** How long a Task that is ready may wait for the Router to wake and deliver it. */
+const DELIVERY_GRACE_MS = 15_000;
+/** How long a Worker may take from the medium it made to a Task that is ready; the others wait along. */
+const WRAP_UP_GRACE_MS = 60_000;
+
+const NO_DELEGATED_MEDIA: DelegatedMedia = {
+  generators: NO_GENERATORS,
+  handingOff: new Set(),
+};
+
+/**
+ * The media that this turn's Tasks make for the chat. A Task says so with the
+ * tool its Worker runs now; one made for an image says it from its start
+ * (`imageGeneration`). What a Task made stays awaited through its handoff: a
+ * short while after its tool ends, and until the Router, awake, delivers it.
+ */
+export function useDelegatedMediaGeneration({
+  createdTasks,
+  enabled,
+  groupId,
+  messages,
+  participantStatus,
+  activityFocus,
+}: {
+  createdTasks: readonly ChatCreatedTask[];
+  enabled: boolean;
+  groupId: string;
+  messages: readonly ChatMessage[];
+  participantStatus: ChatParticipantStatus | undefined;
+  activityFocus: ActivityFocus | undefined;
+}): DelegatedMedia {
+  const focusTasks = enabled ? activityFocus?.tasks : undefined;
+  const focusIds = useMemo(
+    () => focusTasks?.map((task) => task.conversationId) ?? NO_IDS,
+    [focusTasks]
+  );
+  const { summaries } = useTaskSummariesState(groupId, focusIds);
+  const turnKey = useMemo(
+    () => (enabled ? focusTurnKey(messages) : undefined),
+    [enabled, messages]
+  );
+
+  // What each Task was seen making in a turn: a tool that ended says nothing. A
+  // render only adds, so one that React throws away takes nothing from the next.
+  const [made] = useState(() => new Set<string>());
+  useEffect(() => {
+    for (const key of made) if (!key.startsWith(`${turnKey} `)) made.delete(key);
+  }, [made, turnKey]);
+
+  const { generators, handoffs } = useMemo(() => {
+    const making: Partial<Record<ChatMediaKind, string[]>> = {};
+    const ended: string[] = [];
+    const turnOf = new Map(
+      createdTasks.map((task) => [task.conversationId, task.requestTurnKey])
+    );
+    const follow = (
+      task: ActivityFocusTaskRef,
+      worker?: ActivityFocusTask["worker"]
+    ) => {
+      const id = task.conversationId;
+      if (summaries.get(id)?.mini_app) return;
+      const running = worker?.active
+        ? generatedMediaKindOf(worker.toolName)
+        : undefined;
+      for (const kind of CHAT_MEDIA_KINDS) {
+        const key = `${kind}:${id}`;
+        const meant = kind === "image" && task.imageGeneration === true;
+        if (running === kind || (meant && task.statusBucket === "in_progress")) {
+          made.add(`${turnKey} ${key}`);
+          const keys = (making[kind] ??= []);
+          if (!keys.includes(`task:${id}`)) keys.push(`task:${id}`);
+        } else if (
+          made.has(`${turnKey} ${key}`) &&
+          (task.statusBucket === "in_progress" ||
+            task.statusBucket === "needs_review") &&
+          !ended.some((handoff) => handoff.startsWith(`${key}:`))
+        ) {
+          ended.push(`${key}:${task.statusBucket}`);
+        }
+      }
+    };
+    // The focus knows the Worker, so it speaks first for a Task both name.
+    for (const task of focusTasks ?? []) {
+      const taskTurn = turnOf.get(task.conversationId);
+      if (turnKey && taskTurn && taskTurn !== turnKey) continue;
+      follow(task, task.worker);
+    }
+    const focused = new Set(focusIds);
+    for (const task of enabled ? createdTasks : []) {
+      if (focused.has(task.conversationId)) continue;
+      if (turnKey && task.requestTurnKey !== turnKey) continue;
+      follow(task);
+    }
+    return {
+      generators: Object.keys(making).length > 0 ? making : NO_GENERATORS,
+      handoffs: ended,
+    };
+  }, [createdTasks, enabled, focusIds, focusTasks, made, summaries, turnKey]);
+
+  const handoffKey =
+    handoffs.length > 0 ? `${turnKey ?? ""} ${handoffs.join(" ")}` : "";
+  const [expiredKey, setExpiredKey] = useState("");
+  useEffect(() => {
+    if (!handoffKey) {
+      setExpiredKey("");
+      return undefined;
+    }
+    const grace = handoffKey.includes(":in_progress")
+      ? WRAP_UP_GRACE_MS
+      : DELIVERY_GRACE_MS;
+    return uiClock.after(grace, () => setExpiredKey(handoffKey));
+  }, [handoffKey]);
+  const held = handoffKey !== expiredKey || participantStatus?.state === "active";
+
+  return useMemo(() => {
+    if (generators === NO_GENERATORS && !handoffKey) return NO_DELEGATED_MEDIA;
+    const handingOff = new Set<ChatMediaKind>();
+    for (const kind of CHAT_MEDIA_KINDS) {
+      if (held && handoffKey.split(" ").some((part) => part.startsWith(`${kind}:`))) {
+        handingOff.add(kind);
+      }
+    }
+    return { generators, handingOff };
+  }, [generators, handoffKey, held]);
 }

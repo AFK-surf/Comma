@@ -1,0 +1,935 @@
+// Active interactive login session manager, production `login` MCP tool, and
+// `task.login_answer` RPC handler.
+//
+// Ported from `AFK-surf/monoid`:
+// - `pion/station-main/packages/station_devices/src/logins.pion:919-971` (`answer_for`,
+//   input+Enter write, `answered_now`, `cancel`)
+// - `pion/station-host/host_sessions/src/{logins.pion:133, logins_tool.pion:31-68}`
+// Retaining Cue `systems/station/src/logins/{tool.ts:108-160, command-output.ts:162-165}` semantics:
+// - Production `login` MCP tool (`command`/`reason`/`fresh`, `id`+`paste`/`input`/`key`/`cancel`)
+// - Dynamic ANSI-stripped prompt & secret detection (`prompts` + `secretAsked`)
+// - Legitimate retry: `login(id, paste: true)` resets `verifying` when `!secret`, refuses when `secret`
+// - Atomic `answer_rpc` critical section preventing concurrent double-paste
+// - Independent stdout & stderr draining; exit determined strictly by process status (not stdout EOF)
+// - Single `proc_lock` protecting `child_wait_timeout` / `kill_child_tree_force` / `reaped` / `child_close`
+// - Bounded thread retirement (`retired_threads`) so monitor threads are always joined with zero stack leaks.
+
+import "fs"
+import "json"
+import "proc"
+import "rand"
+import "station_fs_ops"
+import "thread"
+
+pub struct TaskLoginSnapshot {
+  pub active : Bool
+  pub paste : Bool
+  pub secret : Bool
+  pub verifying : Bool
+  pub cancelled : Bool
+  pub exit_code : Option[Int]
+  pub output : String
+}
+
+struct TaskLoginState {
+  mut active : Bool
+  mut paste : Bool
+  mut secret : Bool
+  mut verifying : Bool
+  mut cancelled : Bool
+  mut exit_code : Option[Int]
+  mut output : String
+}
+
+struct TaskLoginEntry {
+  id : String
+  instance_seq : Int
+  session : String
+  program : String
+  command_key : String
+  child : proc::Child
+  state : Mutex[TaskLoginState]
+  io_lock : Mutex[Unit]
+  proc_lock : Mutex[Unit]
+  stop : AtomicInt
+  killed : AtomicInt
+  reaped : AtomicInt
+  mon_done : AtomicInt
+}
+
+struct FinishedLoginRecord {
+  session : String
+  snap : TaskLoginSnapshot
+}
+
+pub struct TaskLoginsManager {
+  entries : Mutex[Map[String, TaskLoginEntry]]
+  finished : Mutex[Map[String, FinishedLoginRecord]]
+  retired_threads : Mutex[Array[(AtomicInt, thread::Thread)]]
+  next_seq : AtomicInt
+}
+
+pub fn task_logins_manager_new() -> TaskLoginsManager {
+  TaskLoginsManager::{
+    entries: Mutex::new(Map::new()),
+    finished: Mutex::new(Map::new()),
+    retired_threads: Mutex::new([]),
+    next_seq: AtomicInt::new(0),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ANSI stripping & prompt / secret detection (`command-output.ts:162-165`)
+// ---------------------------------------------------------------------------
+
+fn strip_ansi_plain_text(raw : String) -> String {
+  let b = raw.to_bytes()
+  let n = b.length()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int() & 0xFF
+    if c == 0x1B {
+      i = i + 1
+      if i < n {
+        let next = b[i].to_int() & 0xFF
+        if next == 91 {
+          // CSI: ESC [ ... 0x40..0x7E
+          i = i + 1
+          while i < n {
+            let fc = b[i].to_int() & 0xFF
+            i = i + 1
+            if fc >= 0x40 && fc <= 0x7E {
+              break
+            }
+          }
+        } else if next == 93 {
+          // OSC: ESC ] ... BEL or ST (ESC \)
+          i = i + 1
+          while i < n {
+            let oc = b[i].to_int() & 0xFF
+            if oc == 0x07 {
+              i = i + 1
+              break
+            }
+            if oc == 0x1B && i + 1 < n && (b[i + 1].to_int() & 0xFF) == 92 {
+              i = i + 2
+              break
+            }
+            i = i + 1
+          }
+        } else {
+          i = i + 1
+        }
+      }
+      continue
+    }
+    if c == 13 {
+      // Treat standalone CR as newline separator for line-based prompt inspection.
+      if i + 1 < n && (b[i + 1].to_int() & 0xFF) == 10 {
+        i = i + 1
+        continue
+      }
+      sb.write_byte(b'\n')
+      i = i + 1
+      continue
+    }
+    sb.write_byte(b[i])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn login_latest_nonempty_line(raw_output : String) -> String {
+  let plain = strip_ansi_plain_text(raw_output)
+  let lines = split_lines_lf(plain)
+  let mut i = lines.length()
+  while i > 0 {
+    i = i - 1
+    let t = lines[i].trim()
+    if t != "" {
+      return t
+    }
+  }
+  ""
+}
+
+/// Mirrors `Cue/systems/station/src/logins/command-output.ts:162`:
+/// whether a line looks like a question waiting for an answer.
+fn login_line_prompts(line : String) -> Bool {
+  let t = line.trim()
+  if t == "" {
+    return false
+  }
+  if t.ends_with("?") ||
+  t.ends_with(":") ||
+  t.ends_with(">") ||
+  t.ends_with(")") ||
+  t.ends_with("]") ||
+  t.ends_with("＞") ||
+  t.ends_with("：") ||
+  t.ends_with("？") {
+    return true
+  }
+  let lower = ascii_lower(t)
+  if lower.contains("(y/n)") || lower.contains("[y/n]") {
+    return true
+  }
+  if t.starts_with("> ") || t.starts_with("❯ ") {
+    return true
+  }
+  false
+}
+
+/// Mirrors `Cue/systems/station/src/logins/command-output.ts:165`:
+/// `/password|passphrase|token|secret|密码/i`.
+fn login_line_secret_asked(line : String) -> Bool {
+  if line == "" {
+    return false
+  }
+  let lower = ascii_lower(line)
+  lower.contains("password") ||
+  lower.contains("passphrase") ||
+  lower.contains("token") ||
+  lower.contains("secret") ||
+  line.contains("密码")
+}
+
+fn login_output_asks_secret(raw_output : String) -> Bool {
+  let latest = login_latest_nonempty_line(raw_output)
+  login_line_prompts(latest) && login_line_secret_asked(latest)
+}
+
+fn TaskLoginEntry::append_output(self : TaskLoginEntry, chunk_text : String) -> Unit {
+  self.state.with_lock(fn(st) {
+    if st.output.length() < 65536 {
+      st.output = st.output + chunk_text
+    }
+    let asks_secret = login_output_asks_secret(st.output)
+    st.secret = asks_secret
+    if asks_secret {
+      st.paste = false
+    }
+  })
+}
+
+fn TaskLoginEntry::is_active(self : TaskLoginEntry) -> Bool {
+  self.state.with_lock(fn(st) { st.active })
+}
+
+fn TaskLoginEntry::snapshot(self : TaskLoginEntry) -> TaskLoginSnapshot {
+  self.state.with_lock(fn(st) {
+    TaskLoginSnapshot::{
+      active: st.active,
+      paste: st.paste,
+      secret: st.secret,
+      verifying: st.verifying,
+      cancelled: st.cancelled,
+      exit_code: st.exit_code,
+      output: st.output,
+    }
+  })
+}
+
+/// Kills the child process group at most once, and NEVER if already reaped.
+/// Protected by `self.proc_lock` (the exact same mutex guarding `child_wait_timeout` and `reaped`).
+fn TaskLoginEntry::kill_once_if_alive(self : TaskLoginEntry, w : World) -> Unit {
+  self.proc_lock.with_lock(fn(_) {
+    if self.reaped.load() != 0 {
+      return
+    }
+    if self.killed.fetch_add(1) == 0 {
+      kill_child_tree_force(w, self.child)
+    }
+  })
+}
+
+fn TaskLoginEntry::cancel(self : TaskLoginEntry, w : World) -> Unit {
+  self.stop.store(1)
+  self.state.with_lock(fn(st) {
+    st.cancelled = true
+    st.active = false
+    st.paste = false
+  })
+  self.kill_once_if_alive(w)
+}
+
+fn TaskLoginsManager::record_finished(
+  self : TaskLoginsManager,
+  id : String,
+  session : String,
+  snap : TaskLoginSnapshot,
+) -> Unit {
+  self.finished.with_lock(fn(m) {
+    if m.length() >= 64 {
+      m.clear()
+    }
+    m.set(id, FinishedLoginRecord::{ session, snap })
+  })
+}
+
+fn TaskLoginsManager::remove_entry_if_same(self : TaskLoginsManager, entry : TaskLoginEntry) -> Unit {
+  self.entries.with_lock(fn(m) {
+    match m.get(entry.id) {
+      Some(cur) if cur.instance_seq == entry.instance_seq => {
+        let _ = m.remove(entry.id)
+      }
+      _ => ()
+    }
+  })
+}
+
+/// Joins all finished monitor threads (or all remaining threads when `join_all = true`)
+/// so terminated login sessions never leak OS thread stacks.
+fn TaskLoginsManager::reap_finished_threads(self : TaskLoginsManager, join_all : Bool = false) -> Unit {
+  let to_join : Array[thread::Thread] = self.retired_threads.with_lock(fn(arr) {
+    let ready : Array[thread::Thread] = []
+    let mut i = arr.length()
+    while i > 0 {
+      i = i - 1
+      let pair = arr[i]
+      if join_all || pair.0.load() != 0 {
+        ready.push(pair.1)
+        let last = arr.length() - 1
+        if i != last {
+          arr[i] = arr[last]
+        }
+        let _ = arr.pop()
+      }
+    }
+    ready
+  })
+  for th in to_join {
+    th.join()
+  }
+}
+
+/// Public sweep helper for joining any completed login monitor threads.
+pub fn TaskLoginsManager::reap_retired(self : TaskLoginsManager) -> Unit {
+  self.reap_finished_threads(join_all = false)
+}
+
+/// Returns the number of tracked monitor threads not yet joined.
+pub fn TaskLoginsManager::retired_thread_count(self : TaskLoginsManager) -> Int {
+  self.retired_threads.with_lock(fn(arr) { arr.length() })
+}
+
+fn join_argv_key(argv : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<argv.length() {
+    if i > 0 {
+      sb.write_string("\u{0000}")
+    }
+    sb.write_string(argv[i])
+  }
+  sb.to_string()
+}
+
+/// Starts a real interactive child process managed by `TaskLoginsManager`.
+/// Uses `new_process_group: true` + `kill_group_on_reap: true` (with fallback),
+/// drains stdout and stderr on independent companion threads, determines exit strictly
+/// from process status (`child_wait_timeout`), and registers the monitor thread in
+/// `retired_threads` so it is always joined without leaking thread stacks.
+pub fn TaskLoginsManager::start_session(
+  self : TaskLoginsManager,
+  w : World,
+  id : String,
+  session : String,
+  program : String,
+  argv : Array[String],
+  cwd : String,
+  paste : Bool = true,
+  secret : Bool = false,
+) -> Result[String, String] {
+  self.reap_finished_threads(join_all = false)
+  let trimmed_id = id.trim()
+  if trimmed_id == "" || argv.length() == 0 {
+    return Err("login id and argv are required")
+  }
+  let env = build_exec_env(w, None)
+  let resolved = resolve_coding_program(w, argv[0], env)
+  let full_argv : Array[String] = [resolved]
+  let mut idx = 1
+  while idx < argv.length() {
+    full_argv.push(argv[idx])
+    idx = idx + 1
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    cwd: cwd,
+    env_set: env,
+    clear_env: true,
+    new_process_group: true,
+    kill_group_on_reap: true,
+    stdin: proc::Stdio::Pipe,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  let child = match proc::start(w, full_argv, opts) {
+    Ok(c) => c
+    Err(_) => {
+      let fb_opts = proc::SpawnOptions::{ ..opts, kill_group_on_reap: false }
+      match proc::start(w, full_argv, fb_opts) {
+        Ok(c) => c
+        Err(e) => return Err(spawn_io_error_message(e, argv[0]))
+      }
+    }
+  }
+
+  let seq = self.next_seq.fetch_add(1) + 1
+  let entry = TaskLoginEntry::{
+    id: trimmed_id,
+    instance_seq: seq,
+    session,
+    program,
+    command_key: join_argv_key(argv),
+    child,
+    state: Mutex::new(TaskLoginState::{
+      active: true,
+      paste: if secret { false } else { paste },
+      secret,
+      verifying: false,
+      cancelled: false,
+      exit_code: None,
+      output: "",
+    }),
+    io_lock: Mutex::new(()),
+    proc_lock: Mutex::new(()),
+    stop: AtomicInt::new(0),
+    killed: AtomicInt::new(0),
+    reaped: AtomicInt::new(0),
+    mon_done: AtomicInt::new(0),
+  }
+
+  let drain_stop = AtomicInt::new(0)
+
+  // Companion thread 1: drain stdout independently (stdout EOF NEVER implies process exit).
+  let w_out = w
+  let e_out = entry
+  let c_out = drain_stop
+  let out_job = fn() {
+    while c_out.load() == 0 {
+      match proc::child_read_stdout_timeout(w_out, e_out.child, 4096, 25) {
+        Ok(proc::ReadChunk::Data(chunk)) => e_out.append_output(station_fs_ops::lossy(chunk))
+        Ok(proc::ReadChunk::Timeout) => ()
+        Ok(proc::ReadChunk::Eof) => break
+        Err(_) => break
+      }
+      if e_out.stop.load() != 0 {
+        break
+      }
+    }
+  }
+  let stdout_th = match thread::start(move out_job) {
+    Ok(t) => t
+    Err(e) => {
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      proc::child_close(w, child)
+      return Err("login stdout reader thread failed: " + e.to_string())
+    }
+  }
+
+  // Companion thread 2: drain stderr independently so stderr pipe never blocks child.
+  let w_err = w
+  let e_err = entry
+  let c_err = drain_stop
+  let err_job = fn() {
+    while c_err.load() == 0 {
+      match proc::child_read_stderr_timeout(w_err, e_err.child, 4096, 25) {
+        Ok(proc::ReadChunk::Data(chunk)) => e_err.append_output(station_fs_ops::lossy(chunk))
+        Ok(proc::ReadChunk::Timeout) => ()
+        Ok(proc::ReadChunk::Eof) => break
+        Err(_) => break
+      }
+      if e_err.stop.load() != 0 {
+        break
+      }
+    }
+  }
+  let stderr_th = match thread::start(move err_job) {
+    Ok(t) => t
+    Err(e) => {
+      drain_stop.store(1)
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      stdout_th.join()
+      proc::child_close(w, child)
+      return Err("login stderr reader thread failed: " + e.to_string())
+    }
+  }
+
+  // Single lifecycle owner monitor thread: polls process exit under `proc_lock`,
+  // joins both pipe drainers, closes child under `io_lock -> proc_lock`, and marks `mon_done`.
+  let mgr_mon = self
+  let w_mon = w
+  let e_mon = entry
+  let c_mon = drain_stop
+  let out_th_mon = stdout_th
+  let err_th_mon = stderr_th
+  let mon_job = fn() {
+    let mut exited : Option[Int] = None
+    while e_mon.stop.load() == 0 {
+      let polled : Option[Option[Int]] = e_mon.proc_lock.with_lock(fn(_) {
+        if e_mon.reaped.load() != 0 {
+          return Some(None)
+        }
+        match proc::child_wait_timeout(w_mon, e_mon.child, 0) {
+          Ok(Some(st)) => {
+            e_mon.reaped.store(1)
+            Some(st.code())
+          }
+          _ => None
+        }
+      })
+      match polled {
+        Some(code_opt) => {
+          exited = code_opt
+          break
+        }
+        None => ()
+      }
+      sleep_cancellable_ms(w_mon, e_mon.stop, 20L)
+    }
+
+    // Reap (and kill at most once if cancelled/unresponsive) under the single `proc_lock`.
+    e_mon.proc_lock.with_lock(fn(_) {
+      if e_mon.reaped.load() == 0 {
+        if e_mon.stop.load() != 0 && e_mon.killed.fetch_add(1) == 0 {
+          kill_child_tree_force(w_mon, e_mon.child)
+        }
+        match proc::child_wait_timeout(w_mon, e_mon.child, 2000) {
+          Ok(Some(st)) => {
+            exited = st.code()
+            e_mon.reaped.store(1)
+          }
+          _ => {
+            if e_mon.killed.fetch_add(1) == 0 {
+              kill_child_tree_force(w_mon, e_mon.child)
+            }
+            match proc::child_wait_timeout(w_mon, e_mon.child, 1000) {
+              Ok(Some(st)) => exited = st.code()
+              _ => ()
+            }
+            e_mon.reaped.store(1)
+          }
+        }
+      }
+    })
+
+    // Allow drainers a brief moment to read buffered pipe tail after exit, then stop & join both.
+    if e_mon.stop.load() != 0 {
+      c_mon.store(1)
+    }
+    out_th_mon.join()
+    err_th_mon.join()
+
+    // Lock order always `io_lock` -> `proc_lock` before closing child handle.
+    e_mon.io_lock.with_lock(fn(_) {
+      e_mon.proc_lock.with_lock(fn(_) {
+        proc::child_close(w_mon, e_mon.child)
+      })
+    })
+
+    let final_snap = e_mon.state.with_lock(fn(st) {
+      st.active = false
+      st.paste = false
+      st.exit_code = exited
+      TaskLoginSnapshot::{
+        active: st.active,
+        paste: st.paste,
+        secret: st.secret,
+        verifying: st.verifying,
+        cancelled: st.cancelled,
+        exit_code: st.exit_code,
+        output: st.output,
+      }
+    })
+    mgr_mon.record_finished(e_mon.id, e_mon.session, final_snap)
+    mgr_mon.remove_entry_if_same(e_mon)
+    e_mon.mon_done.store(1)
+  }
+
+  let th = match thread::start(move mon_job) {
+    Ok(t) => t
+    Err(e) => {
+      drain_stop.store(1)
+      entry.proc_lock.with_lock(fn(_) {
+        if entry.killed.fetch_add(1) == 0 {
+          kill_child_tree_force(w, child)
+        }
+        let _ = proc::child_wait_timeout(w, child, 2000)
+        entry.reaped.store(1)
+      })
+      stdout_th.join()
+      stderr_th.join()
+      proc::child_close(w, child)
+      return Err("login monitor thread failed: " + e.to_string())
+    }
+  }
+  self.retired_threads.with_lock(fn(arr) { arr.push((entry.mon_done, th)) })
+
+  self.finished.with_lock(fn(m) { let _ = m.remove(trimmed_id) })
+  let prev = self.entries.with_lock(fn(m) {
+    let old = m.get(trimmed_id)
+    m.set(trimmed_id, entry)
+    old
+  })
+  match prev {
+    Some(old_e) => old_e.cancel(w)
+    None => ()
+  }
+  Ok(trimmed_id)
+}
+
+/// Reads the current snapshot of a login session (active or recently finished).
+pub fn TaskLoginsManager::snapshot(self : TaskLoginsManager, id : String) -> Option[TaskLoginSnapshot] {
+  let entry_opt = self.entries.with_lock(fn(m) { m.get(id) })
+  match entry_opt {
+    Some(e) => Some(e.snapshot())
+    None => self.finished.with_lock(fn(m) {
+      match m.get(id) {
+        Some(rec) => Some(rec.snap)
+        None => None
+      }
+    })
+  }
+}
+
+/// Returns the number of currently tracked active entries in `entries`.
+pub fn TaskLoginsManager::active_count(self : TaskLoginsManager) -> Int {
+  self.entries.with_lock(fn(m) { m.length() })
+}
+
+/// Cancels and reaps all managed login sessions and joins every monitor thread.
+pub fn TaskLoginsManager::cancel_all(self : TaskLoginsManager, w : World) -> Unit {
+  let all : Array[TaskLoginEntry] = self.entries.with_lock(fn(m) {
+    let list : Array[TaskLoginEntry] = []
+    for k in m.keys() {
+      match m.get(k) {
+        Some(e) => list.push(e)
+        None => ()
+      }
+    }
+    m.clear()
+    list
+  })
+  for e in all {
+    e.cancel(w)
+  }
+  self.reap_finished_threads(join_all = true)
+}
+
+/// Handles `task.login_answer` RPC matching `Cue/systems/station/src/logins/tool.ts:133-146`
+/// and `monoid/pion/station-main/packages/station_devices/src/logins.pion:919-971`.
+/// Always returns normal JSON result objects (`{ok: true}` | `{error: "no_such_login"}` | `{error: "not_waiting"}`).
+/// The check -> stdin write -> `answered_now` transition is strictly atomic under `entry.io_lock`.
+pub fn TaskLoginsManager::answer_rpc(
+  self : TaskLoginsManager,
+  w : World,
+  params : json::JsonValue,
+) -> json::JsonValue {
+  self.reap_finished_threads(join_all = false)
+  let login_id = extract_string_param(params, "login")
+  let entry = match self.entries.with_lock(fn(m) { m.get(login_id) }) {
+    Some(e) if e.is_active() => e
+    _ => return json::JsonValue::JObj([json::field("error", json::JsonValue::JStr("no_such_login"))])
+  }
+  let is_cancel = match json_get_field(params, "cancel") {
+    Some(json::JsonValue::JBool(true)) => true
+    _ => false
+  }
+  if is_cancel {
+    entry.cancel(w)
+    self.remove_entry_if_same(entry)
+    return json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])
+  }
+  let raw_value = match json_get_field(params, "value") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => return json::JsonValue::JObj([json::field("error", json::JsonValue::JStr("not_waiting"))])
+  }
+  let trimmed = raw_value.trim()
+  if trimmed == "" || raw_value.length() > 10000 || trimmed.contains("\r") || trimmed.contains("\n") {
+    return json::JsonValue::JObj([json::field("error", json::JsonValue::JStr("not_waiting"))])
+  }
+  let payload = (trimmed + "\n").to_bytes()
+  // Hold `entry.io_lock` across the entire state check, stdin write, and `answered_now` flip
+  // so concurrent double-paste calls can never both deliver input.
+  let outcome : String = entry.io_lock.with_lock(fn(_) {
+    let (active, paste, secret, verifying) = entry.state.with_lock(fn(st) {
+      let asks_secret = st.secret || login_output_asks_secret(st.output)
+      if asks_secret {
+        st.secret = true
+        st.paste = false
+      }
+      (st.active, st.paste, st.secret, st.verifying)
+    })
+    if !active || entry.reaped.load() != 0 {
+      return "no_such_login"
+    }
+    if !paste || secret || verifying {
+      return "not_waiting"
+    }
+    match proc::child_write_stdin(w, entry.child, payload) {
+      Ok(_) => {
+        entry.state.with_lock(fn(st) {
+          st.paste = false
+          st.verifying = true
+        })
+        "ok"
+      }
+      Err(_) => "no_such_login"
+    }
+  })
+  if outcome == "ok" {
+    json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])
+  } else {
+    json::JsonValue::JObj([json::field("error", json::JsonValue::JStr(outcome))])
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Production `login` MCP tool (`Cue/systems/station/src/logins/tool.ts:108-160`)
+// ---------------------------------------------------------------------------
+
+fn parse_login_command_words(cmd : json::JsonValue) -> Array[String] {
+  match cmd {
+    json::JsonValue::JArr(items) => {
+      let out : Array[String] = []
+      for v in items {
+        match v {
+          json::JsonValue::JStr(s) if s != "" => out.push(s)
+          _ => ()
+        }
+      }
+      out
+    }
+    json::JsonValue::JStr(line) => {
+      let out : Array[String] = []
+      let b = line.to_bytes()
+      let mut cur = StringBuilder::new()
+      let mut has_cur = false
+      let mut quote = 0
+      let mut i = 0
+      while i < b.length() {
+        let c = b[i].to_int() & 0xFF
+        if quote != 0 {
+          if c == quote {
+            quote = 0
+          } else {
+            cur.write_byte(b[i])
+          }
+        } else if c == 34 || c == 39 {
+          quote = c
+          has_cur = true
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+          if has_cur {
+            out.push(cur.to_string())
+            cur = StringBuilder::new()
+            has_cur = false
+          }
+        } else {
+          cur.write_byte(b[i])
+          has_cur = true
+        }
+        i = i + 1
+      }
+      if has_cur {
+        out.push(cur.to_string())
+      }
+      out
+    }
+    _ => []
+  }
+}
+
+fn login_key_bytes(key : String) -> Option[String] {
+  match key {
+    "Enter" => Some("\n")
+    "Tab" => Some("\t")
+    "Space" => Some(" ")
+    "Escape" => Some("\u{001b}")
+    "CtrlC" => Some("\u{0003}")
+    "Up" => Some("\u{001b}[A")
+    "Down" => Some("\u{001b}[B")
+    "Right" => Some("\u{001b}[C")
+    "Left" => Some("\u{001b}[D")
+    _ => None
+  }
+}
+
+fn format_login_tool_status(id : String, snap : TaskLoginSnapshot) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("id: " + id + "\n")
+  if snap.cancelled {
+    sb.write_string("status: cancelled\n")
+  } else if snap.active {
+    if snap.verifying {
+      sb.write_string("status: verifying\n")
+    } else if snap.paste {
+      sb.write_string("status: waiting_paste\n")
+    } else if snap.secret {
+      sb.write_string("status: secret_prompt\n")
+    } else {
+      sb.write_string("status: running\n")
+    }
+  } else {
+    let code_str = match snap.exit_code {
+      Some(c) => c.to_string()
+      None => "-1"
+    }
+    sb.write_string("status: exited (" + code_str + ")\n")
+  }
+  if snap.output.trim() != "" {
+    sb.write_string("output:\n" + snap.output.trim())
+  }
+  sb.to_string()
+}
+
+/// Production MCP `login` tool handler wired into `AgentsDoor::run_task_tool`.
+pub fn TaskLoginsManager::run_tool(
+  self : TaskLoginsManager,
+  w : World,
+  session : String,
+  cwd : String,
+  args : json::JsonValue,
+) -> Result[String, String] {
+  self.reap_finished_threads(join_all = false)
+  // Mode 1: Start a new interactive login command.
+  match json_get_field(args, "command") {
+    Some(cmd_val) if !(cmd_val is json::JsonValue::JNull) => {
+      let words = parse_login_command_words(cmd_val)
+      if words.length() == 0 {
+        return Err("command is the tool's own login command.")
+      }
+      let reason = extract_string_param(args, "reason").trim()
+      if reason == "" {
+        return Err("reason says why it is needed, for the person.")
+      }
+      let cmd_key = join_argv_key(words)
+      let existing : Option[TaskLoginEntry] = self.entries.with_lock(fn(m) {
+        for k in m.keys() {
+          match m.get(k) {
+            Some(e) if e.session == session && e.is_active() && e.command_key == cmd_key => return Some(e)
+            _ => ()
+          }
+        }
+        None
+      })
+      match existing {
+        Some(e) => return Ok(format_login_tool_status(e.id, e.snapshot()))
+        None => ()
+      }
+      let id = match rand::random_hex(w, 8) {
+        Ok(h) => "login-" + h
+        Err(_) => "login-" + (self.next_seq.fetch_add(1) + 1).to_string()
+      }
+      let program = words[0]
+      let effective_cwd = if cwd.trim() == "" { "." } else { cwd }
+      let _ = self.start_session(w, id, session, program, words, effective_cwd, paste = false, secret = false)?
+      let no_stop = AtomicInt::new(0)
+      sleep_cancellable_ms(w, no_stop, 80L)
+      match self.snapshot(id) {
+        Some(snap) => return Ok(format_login_tool_status(id, snap))
+        None => return Ok("id: " + id + "\nstatus: running\n")
+      }
+    }
+    _ => ()
+  }
+
+  // Mode 2: Inspect or act on an existing login by `id`.
+  let id = extract_string_param(args, "id").trim()
+  if id == "" {
+    return Err("No such login. Start one with command.")
+  }
+  let entry_opt = self.entries.with_lock(fn(m) { m.get(id) })
+  let entry = match entry_opt {
+    Some(e) if e.session == session => e
+    _ => {
+      match self.finished.with_lock(fn(m) { m.get(id) }) {
+        Some(rec) if rec.session == session => return Ok(format_login_tool_status(id, rec.snap))
+        _ => return Err("No such login. Start one with command.")
+      }
+    }
+  }
+
+  let is_cancel = match json_get_field(args, "cancel") {
+    Some(json::JsonValue::JBool(true)) => true
+    _ => false
+  }
+  if is_cancel {
+    entry.cancel(w)
+    self.remove_entry_if_same(entry)
+    return Ok(format_login_tool_status(id, entry.snapshot()))
+  }
+
+  let ask_paste = match json_get_field(args, "paste") {
+    Some(json::JsonValue::JBool(true)) => true
+    _ => false
+  }
+  if ask_paste {
+    let paste_res : Result[Unit, String] = entry.io_lock.with_lock(fn(_) {
+      entry.state.with_lock(fn(st) {
+        if !st.active || entry.reaped.load() != 0 {
+          return Err("No such login. Start one with command.")
+        }
+        let asks_secret = st.secret || login_output_asks_secret(st.output)
+        if asks_secret {
+          st.secret = true
+          st.paste = false
+          return Err("It asks for a secret, read without echo: nothing is pasted there. Cancel it, and use the tool's browser or device-code way.")
+        }
+        // Legitimate retry after a prior paste resets `verifying` so the next `task.login_answer` succeeds.
+        st.verifying = false
+        st.paste = true
+        Ok(())
+      })
+    })
+    let _ = paste_res?
+    return Ok(format_login_tool_status(id, entry.snapshot()))
+  }
+
+  let input_opt : Option[String] = match json_get_field(args, "input") {
+    Some(json::JsonValue::JStr(s)) => Some(s)
+    _ => None
+  }
+  let key_opt : Option[String] = match json_get_field(args, "key") {
+    Some(json::JsonValue::JStr(k)) => Some(k)
+    _ => None
+  }
+  if input_opt is Some(_) || key_opt is Some(_) {
+    let key_seq = match key_opt {
+      Some(k) => match login_key_bytes(k) {
+        Some(seq) => seq
+        None => return Err("unsupported key: " + k)
+      }
+      None => ""
+    }
+    let payload_str = input_opt.unwrap_or("") + key_seq
+    let write_res : Result[Unit, String] = entry.io_lock.with_lock(fn(_) {
+      let (active, secret) = entry.state.with_lock(fn(st) {
+        let asks_secret = st.secret || login_output_asks_secret(st.output)
+        if asks_secret {
+          st.secret = true
+          st.paste = false
+        }
+        (st.active, st.secret)
+      })
+      if !active || entry.reaped.load() != 0 {
+        return Err("No such login. Start one with command.")
+      }
+      if secret {
+        return Err("It asks for a secret, read without echo: nothing is typed there. Cancel it, and use the tool's browser or device-code way.")
+      }
+      match proc::child_write_stdin(w, entry.child, payload_str.to_bytes()) {
+        Ok(_) => Ok(())
+        Err(e) => Err("write login stdin failed: " + e.to_string())
+      }
+    })
+    let _ = write_res?
+    let no_stop = AtomicInt::new(0)
+    sleep_cancellable_ms(w, no_stop, 80L)
+  }
+
+  Ok(format_login_tool_status(id, entry.snapshot()))
+}

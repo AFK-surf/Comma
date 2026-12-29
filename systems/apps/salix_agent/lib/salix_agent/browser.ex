@@ -6,7 +6,7 @@ defmodule SalixAgent.Browser do
   @operations ~w(tabs new_tab close_tab navigate snapshot screenshot click fill press scroll select wait actions dialog request_control take_control return_control input release_keys close clear_storage checkpoint asc_provision asc_revoke_key)
   @capture_size {1200, 630}
   # Failures before any input reached the page release admission at once.
-  @local_failures ~w(driver_busy invalid_input invalid_url stale_element tab_not_found unsupported_operation target_not_found ambiguous_target wait_timeout dialog_open not_on_app_store_connect)
+  @local_failures ~w(driver_busy invalid_input invalid_url stale_element tab_not_found unsupported_operation target_not_found ambiguous_target wait_timeout dialog_open navigation_failed not_on_app_store_connect)
   @read_operations ~w(tabs snapshot screenshot wait)
   def owner(ctx) do
     agent = ctx.agent_id
@@ -366,16 +366,60 @@ defmodule SalixAgent.Browser do
   end
 
   defp dispatch(row, "return_control", args, principal) when is_binary(principal) do
-    with {:ok, _} <- Driver.call(row, "release_keys", args),
-         {:ok, snapshot} <- Driver.call(row, "snapshot", args) do
-      saved = save(row)
-      {:ok, snapshot, %{control: "agent", controller: nil, storage_error: storage_error(saved)}}
+    with :ok <- release_keys_for_return(row, args) do
+      case Driver.call(row, "snapshot", args) do
+        {:ok, snapshot} ->
+          saved = save(row)
+
+          {:ok, snapshot,
+           %{
+             control: "agent",
+             controller: nil,
+             controller_expires_at: nil,
+             storage_error: storage_error(saved)
+           }}
+
+        {:error, "dialog_open", details} ->
+          saved = save(row)
+          details_map = if is_map(details), do: details, else: %{}
+
+          {:ok, Map.merge(%{"dialog_open" => true}, details_map),
+           %{
+             control: "agent",
+             controller: nil,
+             controller_expires_at: nil,
+             storage_error: storage_error(saved)
+           }}
+
+        {:error, "dialog_open"} ->
+          saved = save(row)
+
+          {:ok, %{"dialog_open" => true},
+           %{
+             control: "agent",
+             controller: nil,
+             controller_expires_at: nil,
+             storage_error: storage_error(saved)
+           }}
+
+        error ->
+          error
+      end
     end
   end
 
   defp dispatch(row, operation, args, _) do
     case Driver.call(row, operation, args) do
       {:ok, value} -> {:ok, value, %{}}
+      error -> error
+    end
+  end
+
+  defp release_keys_for_return(row, args) do
+    case Driver.call(row, "release_keys", args) do
+      {:ok, _} -> :ok
+      {:error, "dialog_open"} -> :ok
+      {:error, "dialog_open", _} -> :ok
       error -> error
     end
   end

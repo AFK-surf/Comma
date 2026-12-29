@@ -9,6 +9,7 @@ import type {
   CreditAllowance,
 } from "@comma/core-client";
 import { formatDisplayCredits } from "@comma/core/billing-display";
+import { messages, type CommaLocale } from "@comma/i18n";
 import { panelTabButton } from "../panelTabButton";
 
 export type BillingPeriod = "month" | "year";
@@ -53,10 +54,27 @@ export function subscriptionPrice(plan: CommaBillingPlan, locale: string, zh: bo
  */
 export function subscriptionPlanDetail(
   plan: CommaBillingPlan,
-  locale: string,
+  locale: CommaLocale,
   zh: boolean
 ) {
+  const price = subscriptionPrice(plan, locale, zh);
+  if (plan.package_code === "comma_personal" && plan.grant_credits === 10_000_000) {
+    return messages.settings_billing_personal_v2_detail_tax({ price }, { locale });
+  }
   const credits = formatDisplayCredits(plan.grant_credits, locale);
+  const multiplier =
+    plan.package_version === "2027-01-monthly" &&
+    (plan.package_code === "comma_pro"
+      ? "0.8"
+      : plan.package_code === "comma_ultra"
+        ? "0.64"
+        : undefined);
+  if (multiplier) {
+    return messages.settings_billing_commercial_plan_detail(
+      { price, credits, multiplier },
+      { locale }
+    );
+  }
   const worth = new Intl.NumberFormat(locale, {
     style: "currency",
     currency: "USD",
@@ -64,24 +82,34 @@ export function subscriptionPlanDetail(
     maximumFractionDigits: plan.grant_credits % 1_000_000 === 0 ? 0 : 2,
   }).format(plan.grant_credits / 1_000_000);
   return zh
-    ? `${subscriptionPrice(plan, locale, zh)}（不含税）· 每月到账 ${credits} credits（等值 ${worth}）`
-    : `${subscriptionPrice(plan, locale, zh)} + tax · ${credits} credits (${worth}) every month`;
+    ? `${price}（不含税）· 每月到账 ${credits} credits（等值 ${worth}）`
+    : `${price} + tax · ${credits} credits (${worth}) every month`;
+}
+
+export function isLegacyMonthlyPlan(plan: CommaBillingPlan | undefined) {
+  return (
+    plan?.billing_period === "month" &&
+    /_(?:personal_monthly|value|pro|pro_plus|max)_v1$/.test(plan.plan_key)
+  );
 }
 
 export function subscriptionActionLabel(
   plan: CommaBillingPlan,
   activePlan: CommaBillingPlan | undefined,
-  zh: boolean
+  zh: boolean,
+  legacyMonthly = false
 ) {
-  // The row already says the period twice (pill and price), so the button does not.
   if (!activePlan) return zh ? "订阅" : "Subscribe";
-  if (plan.grant_credits > activePlan.grant_credits) {
-    return zh ? `升级到 ${plan.name}` : `Upgrade to ${plan.name}`;
+  if (
+    plan.package_code === activePlan.package_code &&
+    plan.billing_period !== activePlan.billing_period
+  ) {
+    return zh ? "切换计费周期" : "Switch billing period";
   }
-  if (plan.grant_credits < activePlan.grant_credits) {
-    return zh ? `降级到 ${plan.name}` : `Downgrade to ${plan.name}`;
+  if (legacyMonthly && plan.amount_minor > activePlan.amount_minor) {
+    return zh ? "升级" : "Upgrade";
   }
-  return zh ? "切换计费周期" : "Switch billing period";
+  return zh ? "更换套餐" : "Change plan";
 }
 
 /**

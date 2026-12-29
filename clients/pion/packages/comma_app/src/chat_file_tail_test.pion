@@ -1,0 +1,216 @@
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn cft_tail_boxes(t : ui::Tester) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  for s in t.shape_boxes() {
+    if (s.3 - 16.0).abs() < 0.5 && (s.4 - 10.0).abs() < 0.5 {
+      out.push((s.1, s.2, s.3, s.4))
+    }
+  }
+  out
+}
+
+fn cft_file_card_rect(t : ui::Tester, name : String) -> (Double, Double, Double, Double) {
+  let btn = t.get(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", name)])).rect
+  // Pick the tightest `radius_xl` card enclosing the file preview button (card min_height is 60pt).
+  let mut card = (0.0, 0.0, 0.0, 0.0)
+  for b in t.boxes_held() {
+    if b.radius == comma_tokens::radius_xl && b.h >= 58.0 && b.x <= btn.0 + 1.0 && b.y <= btn.1 + 1.0 && b.x + b.w >= btn.0 + btn.2 - 1.0 && b.y + b.h >= btn.1 + btn.3 - 1.0 {
+      if card.3 == 0.0 || b.h < card.3 {
+        card = (b.x, b.y, b.w, b.h)
+      }
+    }
+  }
+  card
+}
+
+fn cft_prose_rect(t : ui::Tester, words : String) -> (Double, Double, Double, Double) {
+  let text = t.rect_of(words).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  let bg = comma_ui::colors().markdown_bg_message
+  let mut best = (0.0, 0.0, 0.0, 0.0)
+  for r in t.drawn_rects() {
+    if r.4 == bg && r.0 <= text.0 + 1.0 && r.1 <= text.1 + 1.0 && r.0 + r.2 >= text.0 + text.2 - 1.0 && r.1 + r.3 >= text.1 + text.3 - 1.0 {
+      if best.3 == 0.0 || r.3 < best.3 {
+        best = (r.0, r.1, r.2, r.3)
+      }
+    }
+  }
+  best
+}
+
+test "assistant live markdown with file card keeps bubble tail on prose bubble, never under file card" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let plan = comma_app_state::ChatFile::{
+    message: "a-plan",
+    index: 0,
+    name: "launch-plan.csv",
+    mime: "text/csv",
+    kind: "file",
+    path: "",
+    size: 241664L,
+    local: false,
+    hosted: false,
+  }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([plan]))
+  let prose = "Generated launch-plan.csv for the launch."
+  let live_words = signals::signal(prose)
+  let reply = comma_app_state::Message::{
+    id: "a-plan",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms,
+    parts: [comma_app_state::Part::Markdown(prose)],
+  }
+
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    let _ = root.box(fn(col : view::View) {
+      let _ = col.padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+      let _ = message_node(col, reply, [], tail=true, model=m, words=fn() { live_words.get() })
+    })
+  }, w=640.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+
+  let bubble = cft_prose_rect(t, prose)
+  let card = cft_file_card_rect(t, "launch-plan.csv")
+  let tails = cft_tail_boxes(t)
+  debug_assert(bubble.3 > 20.0, "prose bubble drawn: \{bubble.1},\{bubble.3}")
+  debug_assert(card.3 >= 58.0 && card.1 > bubble.1 + bubble.3, "file card below prose: bubble_foot=\{bubble.1 + bubble.3} card_top=\{card.1}")
+  debug_assert(tails.length() == 1, "one tail shape: \{tails.length()}")
+  let tail = tails[0]
+  let bubble_foot = bubble.1 + bubble.3
+  let tail_foot = tail.1 + tail.3
+  debug_assert(
+    tail.1 < bubble_foot && tail_foot > bubble_foot && (tail_foot - (bubble_foot + 7.0)).abs() <= 1.0,
+    "tail must hang 7pt below prose bubble foot (\{bubble_foot}), not file card foot (\{card.1 + card.3}); got tail y=\{tail.1}..(\{tail_foot})",
+  )
+  debug_assert(tail_foot <= card.1 + 1.0, "tail must not reach file card: tail_foot=\{tail_foot} card_top=\{card.1}")
+
+  // Switching live markdown to a code block hides the tail; returning to prose re-anchors it on the prose bubble.
+  live_words.set("```\necho ok\n```")
+  t.run_for(200.0)
+  debug_assert(cft_tail_boxes(t).length() == 0, "code block hides tail")
+
+  live_words.set(prose)
+  t.run_for(200.0)
+  let tails2 = cft_tail_boxes(t)
+  debug_assert(tails2.length() == 1, "prose restores one tail")
+  let bubble2 = cft_prose_rect(t, prose)
+  let card2 = cft_file_card_rect(t, "launch-plan.csv")
+  debug_assert(
+    (tails2[0].1 + tails2[0].3 - (bubble2.1 + bubble2.3 + 7.0)).abs() <= 1.0 && tails2[0].1 + tails2[0].3 <= card2.1 + 1.0,
+    "restored tail stays on prose bubble: tail_foot=\{tails2[0].1 + tails2[0].3} bubble_foot=\{bubble2.1 + bubble2.3} card_top=\{card2.1}",
+  )
+  t.dispose()
+}
+
+test "thread_scroller trailing assistant message with file card keeps tail above file card" {
+  let now = comma_app_state::fixture_now_ms
+  let prose = "Here is the plan."
+  let reply = comma_app_state::Message::{
+    id: "a-thread-plan",
+    from: "Comma",
+    at_ms: now,
+    parts: [comma_app_state::Part::Markdown(prose)],
+  }
+  let m = comma_app_state::AppModel::new(chat=[reply], tasks=[])
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{
+      message: "a-thread-plan",
+      index: 0,
+      name: "launch-plan.csv",
+      mime: "text/csv",
+      kind: "file",
+      path: "",
+      size: 241664L,
+      local: false,
+      hosted: false,
+    },
+  ]))
+
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    let _ = root.fill()
+    let _ = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="home", follows=true)
+  }, w=640.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+
+  let bubble = cft_prose_rect(t, prose)
+  let card = cft_file_card_rect(t, "launch-plan.csv")
+  let tails = cft_tail_boxes(t)
+  debug_assert(bubble.3 > 20.0 && card.3 >= 58.0, "both prose and file card drawn: bubble_h=\{bubble.3} card_h=\{card.3}")
+  debug_assert(tails.length() == 1, "one tail in home thread: \{tails.length()}")
+  let tail_foot = tails[0].1 + tails[0].3
+  debug_assert(
+    (tail_foot - (bubble.1 + bubble.3 + 7.0)).abs() <= 1.0 && tail_foot <= card.1 + 1.0,
+    "home thread tail must stay on prose bubble (\{bubble.1 + bubble.3}), not file card (\{card.1}..\{card.1 + card.3}); got tail_foot=\{tail_foot}",
+  )
+  t.dispose()
+}
+
+test "assistant historical markdown with inline image ref and a sound keeps tail on prose bubble" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let img = comma_app_state::ChatFile::{
+    message: "a-hist-img",
+    index: 0,
+    name: "cover.png",
+    mime: "image/png",
+    kind: "image",
+    path: "",
+    size: 1024L,
+    local: false,
+    hosted: false,
+  }
+  let audio = comma_app_state::ChatFile::{
+    message: "a-hist-img",
+    index: 1,
+    name: "launch-sting.mp3",
+    mime: "audio/mpeg",
+    kind: "file",
+    path: "",
+    size: 241664L,
+    local: false,
+    hosted: false,
+  }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([img, audio]))
+  let reply = comma_app_state::Message::{
+    id: "a-hist-img",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms,
+    parts: [comma_app_state::Part::Markdown("Cover and audio:\n\n![cover](cover.png)")],
+  }
+
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    let _ = root.box(fn(col : view::View) {
+      let _ = col.padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+      let _ = message_node(col, reply, [], tail=true, model=m)
+    })
+  }, w=640.0, h=500.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+
+  let bubble = cft_prose_rect(t, "Cover and audio:")
+  let player = t.get(view::Role::Group, label="launch-sting.mp3").rect
+  let tails = cft_tail_boxes(t)
+  debug_assert(bubble.3 > 20.0 && player.3 >= 40.0, "prose and player drawn")
+  debug_assert(tails.length() == 1, "one tail shape: \{tails.length()}")
+  let tail_foot = tails[0].1 + tails[0].3
+  debug_assert(
+    (tail_foot - (bubble.1 + bubble.3 + 7.0)).abs() <= 1.0 && tail_foot <= player.1 + 1.0,
+    "historical image and sound tail must stay on prose bubble (\{bubble.1 + bubble.3}), not the player (\{player.1}..\{player.1 + player.3}); got tail_foot=\{tail_foot}",
+  )
+  t.dispose()
+}

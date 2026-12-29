@@ -124,14 +124,14 @@ test "Wave 2 UI: Router Chat image context menu shows Open in Whiteboard when li
 
   let items = cmn_right_in(t, rect_of_button(t, "router-render.png"))
   debug_assert(items == cmn_picture_menu(whiteboard=true), "Router Chat image linked to Task shows Open in Whiteboard: \{items}")
-  // Click "Open in Whiteboard" -> navigates to Route::Chat(target_task) and opens its whiteboard
+  // Click "Open in Whiteboard" -> navigates to Route::Tasks(..., None, Some(target_task)) and opens its whiteboard
   cmds.clear()
   let bid = comma_app_state::default_conversation_board_id(target_task)
   let slot = m.board_slot(bid, title="Whiteboard", conversation_id=target_task)
   slot.load_state = comma_app_state::BoardLoadState::Loaded
   t.click(view::Role::MenuItem, label=msg("image_context_add_to_whiteboard"))
   t.run_shown(250.0)
-  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Chat(target_task), "navigated to linked target Task")
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(m.tasks_view.untracked(), None, Some(target_task)), "navigated to linked target Task")
   let mut saw_pin = false
   for c in cmds {
     match c {
@@ -153,12 +153,12 @@ test "Wave 2 UI: canvas card context menu (Figma selection, writable/video/multi
   let vid_c = comma_board::BoardNode::new_video("c", "C.mp4", 460.0, 80.0, 140.0, 100.0, 1280, 720, 3, comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/cccccccccccccccccccccc-c.mp4", mime_type: "video/mp4" }, comma_board::BoardVideoMeta::new(5000), 1000L)
   let run_d = comma_board::BoardNode::{
     ..comma_board::BoardNode::new_image("d", "Running", 60.0, 240.0, 140.0, 100.0, 140, 100, 4, comma_board::BoardAsset::empty(), 1000L),
-    pending_task: Some(comma_board::PendingTask::{ task_id: "pt_run", action: "upscale", status: "running", prompt: None, error: None }),
+    pending_task: Some(comma_board::PendingTask::{ task_id: "pt_run", action: "upscale", status: "running", prompt: None, error: None, source_cropped: false }),
   }
   let fail_e = comma_board::BoardNode::{
     ..comma_board::BoardNode::new_image("e", "Failed", 260.0, 240.0, 140.0, 100.0, 140, 100, 5, comma_board::BoardAsset::empty(), 1000L),
     lineage: comma_board::BoardLineage::{ parent_node_id: Some("a"), source_task_id: Some("t_ctx"), action: Some("upscale"), prompt: None },
-    pending_task: Some(comma_board::PendingTask::{ task_id: "pt_fail", action: "upscale", status: "failed", prompt: None, error: Some("err") }),
+    pending_task: Some(comma_board::PendingTask::{ task_id: "pt_fail", action: "upscale", status: "failed", prompt: None, error: Some("err"), source_cropped: false }),
   }
   let _ = slot.engine.add_nodes_batch([img_a, img_b, vid_c, run_d, fail_e], select=false, 1000L)
   slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 } }
@@ -288,6 +288,127 @@ test "Wave 2 UI: chat video context menu includes Open in Whiteboard in both Tas
   cmds_h.clear()
   th.click(view::Role::MenuItem, label=msg("image_context_add_to_whiteboard"))
   th.run_shown(250.0)
-  debug_assert(signals::untracked(fn() { mh.route.get() }) == comma_app_state::Route::Chat(target_task), "Router video Open in Whiteboard navigates to target Task")
+  debug_assert(signals::untracked(fn() { mh.route.get() }) == comma_app_state::Route::Tasks(mh.tasks_view.untracked(), None, Some(target_task)), "Router video Open in Whiteboard navigates to target Task")
   th.dispose()
+}
+
+test "full shell whiteboard route: Home Open in Whiteboard enters Task detail with no double Router, returning to Home still opens Task card, and floating Router auto-collapses" {
+  let png = png_of(6, 4, fn(_x : Int, _y : Int) { 0x3366CC })
+  let (m, _cmds) = wb_test_model()
+  let tid = "t-cat-wb-shell"
+  let task_title = "Generate a cat image"
+  m.tasks.set([
+    comma_app_state::TaskItem::{
+      id: tid,
+      title: task_title,
+      state: comma_app_state::TaskState::Done,
+      assignee: "p-lin",
+      priority: 2,
+      updated_ms: 1000L,
+      report: "",
+    },
+  ])
+  m.chat.set([
+    comma_app_state::Message::{
+      id: "hm-cat-1",
+      from: "Comma",
+      at_ms: 100L,
+      parts: [comma_app_state::Part::TaskCard(tid), comma_app_state::Part::Markdown("Here is your cat")],
+    },
+  ])
+  ctc_fed(m, comma_app_state::MoreFeed::ChatFiles([
+    comma_app_state::ChatFile::{
+      message: "hm-cat-1",
+      index: 0,
+      name: "cat-shot.png",
+      mime: "image/png",
+      kind: "image",
+      path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-cat-shot.png",
+      size: 1024L,
+      local: false,
+      hosted: false,
+    },
+  ]))
+  ctc_fed(m, comma_app_state::MoreFeed::Media("att:hm-cat-1:0", comma_app_state::MediaState::MediaHere(png, "image/png")))
+  let bid = comma_app_state::default_conversation_board_id(tid)
+  let slot = m.board_slot(bid, title="Whiteboard", conversation_id=tid)
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    follow_device_prefs(root, m)
+    app_frame(root, m, route_page)
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(500.0)
+
+  // 1) From Route::Home (Router Chat), open image in Whiteboard via context menu.
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home, "starts on Home")
+  let _ = cmn_right_in(t, rect_of_button(t, "cat-shot.png"))
+  t.click(view::Role::MenuItem, label=msg("image_context_add_to_whiteboard"))
+  t.run_shown(400.0)
+  debug_assert(
+    signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(m.tasks_view.untracked(), None, Some(tid)),
+    "Open in Whiteboard navigates to Route::Tasks(..., None, Some(tid)), not Route::Chat",
+  )
+  debug_assert(signals::untracked(fn() { m.right_sidebar_open.get() }), "right sidebar opens whiteboard")
+  debug_assert(m.sidebar_view().active() == "board:" + bid, "whiteboard tab is active")
+  debug_assert(fr_shows(t, task_title), "shell switched out of Home into task_detail_page showing Task header")
+  debug_assert(!fr_shows(t, "Here is your cat"), "Home Router Chat is no longer left behind on screen")
+  debug_assert(!signals::untracked(fn() { m.router_open() }) && !fr_shows(t, msg("router_floating_title")), "floating Router is collapsed — no double Router")
+
+  // 2) Return to Route::Home and click the same Task card -> opens SideTab::Task(tid) instead of being swallowed.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home, "returned to Home")
+  debug_assert(signals::untracked(fn() { m.sidebar.host.get() }) == "home", "Home sidebar host restored to home")
+  open_task_in(Some(m), tid)
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.right_sidebar_open.get() }), "Task card click opens right sidebar")
+  debug_assert(m.sidebar_view().active() == "task:" + tid, "Task card opens SideTab::Task(tid) in Home sidebar")
+
+  // 3) On a non-Home page (Drive), open floating Comma Router, then trigger Open in Whiteboard from floating Router.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.router_open() }), "floating Router is open on Drive")
+  debug_assert(fr_shows(t, msg("router_floating_title")), "floating Router window is visible on Drive")
+  let _ = cmn_right_in(t, rect_of_button(t, "cat-shot.png"))
+  t.click(view::Role::MenuItem, label=msg("image_context_add_to_whiteboard"))
+  t.run_shown(400.0)
+  debug_assert(
+    signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(m.tasks_view.untracked(), None, Some(tid)),
+    "floating Router Open in Whiteboard navigates to Route::Tasks(..., None, Some(tid))",
+  )
+  debug_assert(signals::untracked(fn() { m.right_sidebar_open.get() }) && m.sidebar_view().active() == "board:" + bid, "whiteboard is open beside Task detail")
+  debug_assert(!signals::untracked(fn() { m.router_open() }) && !fr_shows(t, msg("router_floating_title")), "floating Router auto-collapses so it does not cover Task detail + whiteboard")
+  debug_assert(m.board_flight_now() is None, "cross-route whiteboard open does not start a ghost flight animation")
+
+  // 4) Preserves existing Tasks status filter and collapses floating Router across open_task_page and ExpandTask.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, Some(comma_app_state::TaskState::InProgress), None)))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  t.run_shown(300.0)
+  debug_assert(signals::untracked(fn() { m.router_open() }), "floating Router open on filtered Tasks List")
+  open_task_page(m, tid)
+  t.run_shown(300.0)
+  debug_assert(
+    signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, Some(comma_app_state::TaskState::InProgress), Some(tid)),
+    "open_task_page preserves Tasks view and status filter",
+  )
+  debug_assert(!signals::untracked(fn() { m.router_open() }), "open_task_page collapses floating Router")
+
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, Some(comma_app_state::TaskState::Done), None)))
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(tid)))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::ExpandTask(tid)))
+  t.run_shown(300.0)
+  debug_assert(
+    signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, Some(comma_app_state::TaskState::Done), Some(tid)),
+    "ExpandTask preserves Tasks view and status filter",
+  )
+  debug_assert(!signals::untracked(fn() { m.router_open() }), "ExpandTask collapses floating Router")
+
+  t.dispose()
 }

@@ -418,71 +418,7 @@ fn add_buttons(parent : view::View, layer : comma_ui::Layer, m : comma_app_state
 
 // --- The sidebar -------------------------------------------------------------------------------------------------------
 
-fn person_rail_legacy(parent : view::View, f : Frame, add : AddPeople) -> Unit {
-  let m = f.model
-  let _ = parent.box(fn(rail : view::View) -> Unit {
-    let _ = rail.width(view::Live::Is(Some(comma_app_state::inbox_conversation_rail_width))).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("people_title")))))
-    let _ = content_header(rail, fn(h : view::View) {
-      let _ = h.lies_along(view::Live::Is(view::Lies::Between))
-      let _ = header_title(h, fn() { msg("people_title") })
-      h.show(fn() { !m.settings_feed.get().team }, fn(a : view::View) -> Unit {
-        let open = signals::signal(false)
-        let plus = toolbar_icon_button(a, "PlusIcon", fn() { msg("people_add") }, fn() {
-          let f0 = signals::untracked(fn() { m.settings_feed.get() })
-          if f0.people is Some(_) || f0.people_failed != "" {
-            comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
-          }
-        }, on=fn() { open.get() })
-        comma_ui::tooltip_node(f.layer, plus, fn() { msg("people_add") }, side=view::Side::Bottom)
-        comma_ui::menu_node(f.layer, plus, open, fn() { add_menu_items(m, add) }, label=msg("people_add"), width=comma_ui::tw(64.0), along=view::Along::End, ground_first=true)
-      })
-    })
-    let state = fn() {
-      let f0 = m.settings_feed.get()
-      if people_of(m).length() > 0 { "" } else if f0.people is Some(_) { "empty" } else if f0.people_failed != "" { "failed" } else { "loading" }
-    }
-    let _ = rail.box(fn(l : view::View) -> Unit {
-      let _ = l.fill()
-      l.switch_by(state, fn(e : view::View, st : String) -> Unit {
-        let _ = e.fill()
-        if st == "loading" {
-          page_loading(e, label=fn() { msg("people_loading") })
-          return
-        }
-        if st == "failed" {
-          let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-          let _ = words_node(e, fn() { msg("people_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true).words_centered(view::Live::Is(true))
-          let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("people")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
-          return
-        }
-        if st == "empty" {
-          return
-        }
-        let _ = comma_ui::scroll_area_node(e, fn(s : view::View) {
-          s.switch_by(fn() { people_sorted(m) }, fn(list : view::View, ps : Array[comma_app_state::PersonRow]) -> Unit {
-            let _ = list.gap(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
-            for p in ps {
-              let id = p.id
-              let name = shown_name(p)
-              let chosen = fn() { m.person_open.get() == Some(id) && m.together.get() is None }
-              let _ = plain_button(list, fn() { name }, fn() { m.act(comma_app_state::AppAction::OpenPerson(Some(id))) }, fn(r : view::View) {
-                let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
-                let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_lg)).min_width(view::Live::Is(Some(0.0)))
-                .ground(view::Live::By(fn() { let c = comma_ui::colors(); if chosen() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(r)) } }))
-                people_face(r, m, p, comma_ui::AvatarSize::AvatarXs)
-                let _ = words_node(r, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true, max_lines=1)
-              })
-            }
-          })
-        }, label=msg("people_title"))
-      })
-    })
-    rail.show(fn() { state() == "empty" }, at_once=true, fn(e : view::View) -> Unit {
-      let _ = e.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-      let _ = words_node(e, fn() { msg("people_empty_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-    })
-  })
-}
+
 
 fn person_rail(parent : view::View, f : Frame, add : AddPeople, on_open~ : () -> Unit) -> Unit {
   let m = f.model
@@ -1564,35 +1500,19 @@ pub fn people_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() {
       }
     })
   }
-  parent.switch_by(fn() { m.home_spaces_enabled() }, fn(host : view::View, unified : Bool) -> Unit {
-    let _ = host.fill()
-    if !unified {
-      let _ = host.row(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
-      invite_copier(host, m, add)
-      person_rail_legacy(host, f, add)
-      let _ = host.box(fn(line : view::View) -> Unit {
-        let _ = line.width(view::Live::Is(Some(comma_tokens::border_width_0_5))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
-      })
-      let _ = host.box(fn(d : view::View) -> Unit {
-        let _ = d.fill()
-        pane(d)
-      })
-      return
-    }
-    route_split(
-      host,
-      f,
-      comma_app_state::SidebarPage::PeopleSide,
-      fn(side : view::View, split : PageSplit) -> Unit {
-        side_insets(side)
-        invite_copier(side, m, add)
-        person_rail(side, f, add, on_open=fn() { split.reveal() })
-      },
-      fn(d : view::View, _split : PageSplit) -> Unit { pane(d) },
-      shows=fn() { if m.together.get() is Some(_) { "start" } else { m.person_open.get().unwrap_or("") } },
-      active~,
-    )
-  })
+  route_split(
+    parent,
+    f,
+    comma_app_state::SidebarPage::PeopleSide,
+    fn(side : view::View, split : PageSplit) -> Unit {
+      side_insets(side)
+      invite_copier(side, m, add)
+      person_rail(side, f, add, on_open=fn() { split.reveal() })
+    },
+    fn(d : view::View, _split : PageSplit) -> Unit { pane(d) },
+    shows=fn() { if m.together.get() is Some(_) { "start" } else { m.person_open.get().unwrap_or("") } },
+    active~,
+  )
   accept_invite_dialog(f, add)
   nearby_people_node(f, add.nearby)
   invite_email_dialog(f)

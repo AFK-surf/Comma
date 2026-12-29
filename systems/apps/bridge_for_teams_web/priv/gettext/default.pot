@@ -3937,3 +3937,48 @@ msgstr ""
 #, elixir-autogen
 msgid "Reload the skill and try again."
 msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+#, elixir-autogen
+msgid "Could not run Slack bot checks."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+#, elixir-autogen
+msgid "Complete the Slack OAuth install before listing public channels."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+#, elixir-autogen
+msgid "Slack channel listing is not available on this Salix runtime."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+#, elixir-autogen
+msgid "Select at most 10 Slack channels per batch."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+#, elixir-autogen
+msgid "Provide between 1 and 10 valid Slack channel IDs."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+#, elixir-autogen
+msgid "Complete the Slack OAuth install before joining channels."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+#, elixir-autogen
+msgid "Slack channel join is not available on this Salix runtime."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+#, elixir-autogen
+msgid "Slack channel listing is temporarily unavailable. Retry shortly."
+msgstr ""
+
+#: lib/bridge_for_teams_web/controllers/dashboard_swarm_connections.ex
+#, elixir-autogen
+msgid "Slack channel join is temporarily unavailable. Retry shortly."
+msgstr ""

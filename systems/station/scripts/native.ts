@@ -102,7 +102,13 @@ const exe = (name: string) => (t: Target) => (t === "win32-x64" ? `${name}.exe` 
 /// the padding ld puts after the indirect symbols, so an odd number of them leaves the string table 4 off an 8-byte
 /// boundary. dyld does not load such an addon when it is linked with the macOS 27 SDK or later: "mis-aligned LINKEDIT
 /// string pool". `verify` checks each file.
-function stationCrate(dir: string, artifact: (t: Target) => string, name: string | ((t: Target) => string), extra: string[] = []): Part {
+function stationCrate(
+  dir: string,
+  artifact: (t: Target) => string,
+  name: string | ((t: Target) => string),
+  extra: string[] = [],
+  cargoArgs: string[] = [],
+): Part {
   const named = (t: Target) => (typeof name === "string" ? name : name(t));
   const mac = (t: Target) => t === "darwin-arm64";
   return {
@@ -110,10 +116,10 @@ function stationCrate(dir: string, artifact: (t: Target) => string, name: string
     targets: STATION,
     machO: true,
     inputs: [dir, ...extra],
-    recipe: (t) => ({ cargo: cargoCommand(t), artifact: artifact(t), name: named(t), ...(mac(t) ? { strip: APPLE_STRIP } : {}) }),
+    recipe: (t) => ({ cargo: cargoCommand(t, cargoArgs), artifact: artifact(t), name: named(t), ...(mac(t) ? { strip: APPLE_STRIP } : {}) }),
     build(t, out) {
       const target = targetDir(join(ROOT, dir, "target"), basename(dir));
-      cargo(cargoCommand(t), join(ROOT, dir), {
+      cargo(cargoCommand(t, cargoArgs), join(ROOT, dir), {
         CARGO_TARGET_DIR: target,
         ...(t === "win32-x64" ? noLibnode(target) : {}),
         ...(mac(t) ? { CARGO_PROFILE_RELEASE_STRIP: "false" } : {}),
@@ -256,6 +262,67 @@ const PARTS: Record<string, Part> = {
     targets: ["win32-x64"],
     env: "COMMA_STATION_DESKTOP_SCREEN",
   },
+  // Windows Quick Computer Control (QCC) live_control daemon (native/qcc-driver): standalone C++20/Win32 Named Pipe
+  // daemon cross-compiled with zig c++ for win32-x64 with static linking (zero MinGW runtime DLLs).
+  "qcc-driver": (() => {
+    const qccDriverSources = ["qcc_protocol.cpp", "qcc_driver_win.cpp"];
+    const qccDriverFlags = [
+      "-target",
+      "x86_64-windows-gnu",
+      "-std=c++20",
+      "-O2",
+      "-DNDEBUG",
+      "-DUNICODE",
+      "-D_UNICODE",
+      "-DWIN32_LEAN_AND_MEAN",
+      "-DNOMINMAX",
+      "-static",
+    ];
+    const qccDriverLibs = [
+      "-ladvapi32",
+      "-luser32",
+      "-lgdi32",
+      "-lole32",
+      "-loleaut32",
+      "-lwindowscodecs",
+      "-lwtsapi32",
+    ];
+    return {
+      files: () => ["comma-qcc-driver.exe"],
+      targets: ["win32-x64"] as Target[],
+      env: "COMMA_QCC_DRIVER",
+      inputs: ["native/qcc-driver"],
+      recipe: () => ({
+        compiler: "zig c++",
+        zig: ZIG,
+        sources: qccDriverSources,
+        flags: qccDriverFlags,
+        libs: qccDriverLibs,
+      }),
+      build(_t: Target, out: string) {
+        const srcDir = join(ROOT, "native/qcc-driver/src");
+        const env = rustEnv();
+        const zigBin = process.env.ZIG ?? "zig";
+        const zigVer = spawnSync(zigBin, ["version"], { env, encoding: "utf8" }).stdout?.trim();
+        if (!zigVer) throw new Error(`zig ${ZIG} is required to build qcc-driver (not found on PATH)`);
+        if (zigVer !== ZIG) log(`zig ${zigVer} here, the key assumes ${ZIG}`);
+        run(
+          zigBin,
+          [
+            "c++",
+            ...qccDriverFlags,
+            "-I",
+            srcDir,
+            ...qccDriverSources.map((s) => join(srcDir, s)),
+            "-o",
+            join(out, "comma-qcc-driver.exe"),
+            ...qccDriverLibs,
+          ],
+          { cwd: ROOT, env },
+        );
+      },
+    };
+  })(),
   // Salix's copy of the Profiles' logic (systems/profiles/nif): the NIF SalixAgent.Profiles.Native loads (`.so` on every
   // platform, as the BEAM looks for it). Published for every platform, so Salix's CI and a dev container take it
   // prebuilt unless the crate changed.
@@ -266,7 +333,7 @@ const PARTS: Record<string, Part> = {
   // The TypeScript station's launcher (§2) and an agent's runner (§1).
   // On Windows with comma-station-w.exe beside it: the launcher as a logon task runs it, with no window.
   launcher: withHidden(stationCrate("native/launcher", exe("comma-station"), exe("comma-station"))),
-  runner: { ...stationCrate("native/runner", exe("comma-runner"), exe("comma-runner")), targets: STATION_BINS, env: "COMMA_STATION_RUNNER" },
+  runner: { ...stationCrate("native/runner", exe("comma-runner"), exe("comma-runner"), [], ["--features", "code-act-qjs"]), targets: STATION_BINS, env: "COMMA_STATION_RUNNER" },
   // For the station's tests: the Rust station's cold storage as a command (test/cold-compat.test.ts), and a member's
   // client asking a station over iroh (tools/load: test/e2e.sh, compare.sh). This machine's only.
   "archive-rs": {

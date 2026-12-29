@@ -50,8 +50,9 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual((drill.PROD_RUN, drill.STAGING_RUN), (52102029320, 52102043073))
         self.assertEqual(drill.STAGING_ZIP, "Comma-Staging-1103-x64-win.zip")
         self.assertEqual(drill.KNOWN_MISMATCH, {})
-        self.assertEqual(len(set(drill.ROWS)), 11)
+        self.assertEqual(len(set(drill.ROWS)), 12)
         self.assertIn("9002", drill.ROWS)
+        self.assertIn("webview2", drill.ROWS)
 
     def test_identify_and_unpack(self):
         keys = set()
@@ -126,7 +127,20 @@ class CandidateTest(unittest.TestCase):
         path.write_text("{", encoding="utf-8")
         self.assertEqual(drill.summarize_rows(self.raw, [])[n], "blocked")
 
-    def test_window_job_requires_all_eleven_observed_including_9002(self):
+    def test_webview2_row_requires_real_frames_and_keeps_non_numeric_issue(self):
+        data = self.write_row(self.raw, "webview2", "observed")
+        outcomes = drill.summarize_rows(self.raw, [])
+        self.assertEqual(outcomes["webview2"], "observed")
+        row = json.loads((self.raw / "row-webview2.json").read_text(encoding="utf-8"))
+        self.assertEqual((row["number"], row["issue"], row["outcome"]), ("webview2", "webview2", "observed"))
+        bad_shot = self.raw / "9002-mounted.png"
+        bad_shot.write_bytes(fixtures.PICTURES["landscape"])
+        drill.write_json(self.raw / "row-webview2.json", dict(
+            data, screenshots=[bad_shot.name],
+            frames=[dict(data["frames"][0], png=bad_shot.name)]))
+        self.assertEqual(drill.summarize_rows(self.raw, [])["webview2"], "blocked")
+
+    def test_window_job_requires_all_twelve_observed_including_9002_and_webview2(self):
         def window(work, raw, env):
             for n in drill.ROWS:
                 self.write_row(raw, n, outcomes.get(n, "observed"))
@@ -143,9 +157,11 @@ class CandidateTest(unittest.TestCase):
                      patch.object(sys, "argv", ["candidate_drill.py", "winvm_btier"]), \
                      patch.object(drill, "PROD_HASH", drill.digest(self.prod)), patch.object(drill, "window", window):
                     self.assertEqual(drill.main(), expected)
-                self.assertIn(f"{11 - len(outcomes)}/11 rows observed", summary.read_text(encoding="utf-8"))
+                self.assertIn(f"{12 - len(outcomes)}/12 rows observed", summary.read_text(encoding="utf-8"))
                 row = json.loads((Path(temp) / "candidate-out/row-9002.json").read_text(encoding="utf-8"))
-                self.assertEqual(row["outcome"], outcomes.get("9002", "observed"))
+                self.assertEqual((row["outcome"], row["issue"]), (outcomes.get("9002", "observed"), "#9002"))
+                wv = json.loads((Path(temp) / "candidate-out/row-webview2.json").read_text(encoding="utf-8"))
+                self.assertEqual((wv["outcome"], wv["issue"]), (outcomes.get("webview2", "observed"), "webview2"))
 
     def test_mismatched_prod_blocks_launch_but_publishes_diagnostics(self):
         src = self.work / "candidate-prod"
@@ -158,7 +174,7 @@ class CandidateTest(unittest.TestCase):
             launch.assert_not_called()
         out = self.work / "candidate-out"
         self.assertTrue((out / "scan-ok").is_file())
-        self.assertIn("0/11 rows observed", summary.read_text(encoding="utf-8"))
+        self.assertIn("0/12 rows observed", summary.read_text(encoding="utf-8"))
         self.assertIn("SHA-256 mismatch", (out / "error.txt").read_text(encoding="utf-8"))
 
     def test_batch_summary_uses_the_inner_zip(self):
@@ -187,7 +203,7 @@ class CandidateTest(unittest.TestCase):
     def test_local_sign_in_and_authenticated_fixtures(self):
         data, drive = self.work / "data", self.work / "drive"
         with fixtures.serve(drive, data) as (url, trace):
-            def request(path, token="", payload=None, expected=200):
+            def request_meta(path, token="", payload=None, expected=200):
                 conn = http.client.HTTPConnection("127.0.0.1", urlsplit(url).port)
                 headers = {"x-comma-session-transport": "bearer"}
                 if token:
@@ -196,9 +212,12 @@ class CandidateTest(unittest.TestCase):
                     conn.request("POST" if payload is not None else "GET", path, body=payload, headers=headers)
                     reply = conn.getresponse()
                     self.assertEqual(reply.status, expected, path)
-                    return reply.read()
+                    return reply.read(), reply.getheader("Content-Type")
                 finally:
                     conn.close()
+
+            def request(path, token="", payload=None, expected=200):
+                return request_meta(path, token=token, payload=payload, expected=expected)[0]
 
             login = "/v1/comma/auth/email/"
             request(login + "login", payload=b'{"email":"lin@example.com"}')
@@ -220,12 +239,22 @@ class CandidateTest(unittest.TestCase):
                 base = f"{conv}/messages/{message['message_id']}/attachments/"
                 self.assertEqual(json.loads(request(conv + "?after_seq=1", token))["messages"], [])
                 if name == "docs":
-                    self.assertEqual(message["content"][0]["file_name"], "report.md")
+                    self.assertEqual([p["file_name"] for p in message["content"]],
+                                     ["report.md", "berths.md", "sample.md", "preview.html"])
                     for i, part in enumerate(message["content"]):
-                        content = request(base + str(i), token)
+                        expected_mime = "text/html; charset=utf-8" if part["file_name"] == "preview.html" else "text/markdown"
+                        self.assertEqual(part["mime_type"], expected_mime)
+                        content, content_type = request_meta(base + str(i), token)
+                        self.assertEqual(content_type, expected_mime)
                         self.assertEqual(content, fixtures.DOCUMENTS[part["file_name"]])
                         if part["file_name"] == "report.md":
                             self.assertIn(b"$$\nx^2\n$$", content)
+                        if part["file_name"] == "preview.html":
+                            text = content.decode("utf-8")
+                            self.assertIn("#1e88e5", text)
+                            self.assertIn("Harbor Preview", text)
+                            for forbidden in ("http://", "https://", "//", "<script", "@import", "<link"):
+                                self.assertNotIn(forbidden, text.lower())
                 elif name in fixtures.IMAGES:
                     request(base + "0", expected=401)
                     self.assertEqual(request(base + "0", token), fixtures.PICTURES[name])
@@ -369,17 +398,37 @@ class CandidateTest(unittest.TestCase):
                 "steps": [dict(id=n, status="pass" if n == "E1" else "partial",
                                auto=e1_auto if n == "E1" else [{"ok": True}]) for n in ids]}
 
-    def check_receipt(self, receipt, expected, cloud=False, status=1):
+    def check_receipt(self, receipt, expected, cloud=False, status=1, phase2=None, waived=(), phase2_path=None,
+                      phase2_paths=None, require_pion_smoke=False, mode=None):
         path = self.work / "receipt.json"
         drill.write_json(path, receipt)
         cmd = [sys.executable, drill.HERE / "check-batch-receipt.py", path]
+        if mode is not None:
+            cmd.extend(["--mode", mode])
         for key, value in expected.items():
             cmd.extend(["--" + key.replace("_", "-"), value])
         if cloud:
             cmd.append("--cloud-rehearsal")
+        if require_pion_smoke:
+            cmd.append("--require-pion-smoke")
+        if phase2_paths is not None:
+            for item in phase2_paths:
+                cmd.extend(["--phase2-receipt", item])
+        elif phase2_path is not None:
+            cmd.extend(["--phase2-receipt", phase2_path])
+        elif phase2 is not None:
+            p2 = self.work / "phase2-receipt.json"
+            if isinstance(phase2, str):
+                p2.write_text(phase2, encoding="utf-8")
+            else:
+                drill.write_json(p2, phase2)
+            cmd.extend(["--phase2-receipt", p2])
+        for key in waived:
+            cmd.extend(["--allow-human-waived", key])
         output = self.cli(cmd, status)
         if status == 1:
             self.assertIn("BATCH_RECEIPT_BLOCKED", output)
+        return output
 
     def test_both_receipt_modes_require_unique_steps_with_real_automatic_evidence(self):
         cloud = self.cloud_receipt()
@@ -435,6 +484,16 @@ class CandidateTest(unittest.TestCase):
                                                        auto=[*e1_all[:2], {"key": "files_registry", "ok": False}])]),
                 dict(receipt, steps=[*steps[:-1], dict(steps[-1], status="pass",
                                                        auto=[*e1_all[:2], {"key": "files_registry", "ok": 1}])]),
+                dict(receipt, steps=[*steps[:-1], dict(steps[-1], status="pass",
+                                                       auto=[*e1_all, {"key": 123, "ok": True}])]),
+                dict(receipt, steps=[*steps[:-1], dict(steps[-1], status="pass",
+                                                       auto=[*e1_all, {"key": None, "ok": True}])]),
+                dict(receipt, steps=[*steps[:-1], dict(steps[-1], status="pass",
+                                                       auto=[*e1_all, {"key": ["state_diff"], "ok": True}])]),
+                dict(receipt, steps=[*steps[:-1], dict(steps[-1], status="pass",
+                                                       auto=[*e1_all, {"key": True, "ok": True}])]),
+                dict(receipt, steps=[*steps[:-1], dict(steps[-1], status="pass",
+                                                       auto=[{"key": ["state_diff"], "ok": True}, *e1_all[1:]])]),
             ]
             for idx, bad in enumerate(bad_cases):
                 with self.subTest(cloud=rehearsal, case=idx):
@@ -509,6 +568,531 @@ class CandidateTest(unittest.TestCase):
                            dict(machine="unknown"), dict(partial=["C1", "C2", "C10"])):
                 with self.subTest(change=change), self.assertRaises(RuntimeError):
                     exercise(**change)
+
+    def phase2_receipt(self, expected, cloud=False):
+        return {
+            "candidate_version": expected["candidate_version"],
+            "candidate_sha": expected["candidate_sha"],
+            "candidate_sha256": expected["candidate_sha256"],
+            "api_mode": "loopback_stub",
+            "window_shown": True,
+            "clean_exit": True,
+            "error": "",
+            "leftover_procs": [],
+            "leftover_traces": [],
+            "human_only": {
+                "chinese_ime": "not_run" if cloud else "pass",
+                "microphone": "not_run" if cloud else "pass",
+            },
+            "auto_close_triggered": True if cloud else False,
+            "auto_close_seconds": 10 if cloud else 0,
+        }
+
+    def test_check_batch_receipt_phase2_cloud_and_real_validation(self):
+        cloud = self.cloud_receipt()
+        real = dict(cloud, machine="desktop", hand_verify_receipt='REAL_WINDOWS_RECEIPT="passed(restarts=2/2)"')
+        del real["env"]
+        keys = ("candidate_version", "candidate_sha", "candidate_sha256", "main_sha", "main_zip_sha256")
+        expected = {key: cloud[key] for key in keys}
+
+        for rehearsal, receipt in ((False, real), (True, cloud)):
+            # Backward compatibility: without --phase2-receipt, output does not include phase2=ok.
+            out_no_p2 = self.check_receipt(receipt, expected, rehearsal, status=0)
+            self.assertIn("BATCH_RECEIPT_OK:", out_no_p2)
+            self.assertNotIn("phase2=ok", out_no_p2)
+
+            # Passing --allow-human-waived without --phase2-receipt must be rejected in both modes.
+            for orphan_waived in (("microphone",), ("chinese_ime", "microphone")):
+                with self.subTest(cloud=rehearsal, orphan_waived=orphan_waived):
+                    self.check_receipt(receipt, expected, rehearsal, status=1, waived=orphan_waived)
+
+            p2 = self.phase2_receipt(expected, cloud=rehearsal)
+            out_ok = self.check_receipt(receipt, expected, rehearsal, status=0, phase2=p2)
+            self.assertIn("BATCH_RECEIPT_OK:", out_ok)
+            self.assertTrue(out_ok.strip().endswith("phase2=ok"), out_ok)
+
+            # Case-insensitive candidate_sha256 and error=None are accepted.
+            out_upper = self.check_receipt(
+                receipt,
+                expected,
+                rehearsal,
+                status=0,
+                phase2=dict(p2, candidate_sha256=expected["candidate_sha256"].upper(), error=None),
+            )
+            self.assertTrue(out_upper.strip().endswith("phase2=ok"), out_upper)
+
+            # Identity mismatches, lifecycle flags, errors, leftovers, and malformed human_only.
+            bad_common = [
+                dict(candidate_version="other"),
+                dict(candidate_version=""),
+                dict(candidate_version=None),
+                dict(candidate_sha="0" * 40),
+                dict(candidate_sha=expected["candidate_sha"].upper()),
+                dict(candidate_sha=expected["candidate_sha"][:10]),
+                dict(candidate_sha=None),
+                dict(candidate_sha256="0" * 64),
+                dict(candidate_sha256="g" * 64),
+                dict(candidate_sha256=None),
+                dict(candidate_sha256=123),
+                dict(api_mode="explicit"),
+                dict(api_mode=""),
+                dict(api_mode=None),
+                dict(api_mode=123),
+                dict(window_shown=False),
+                dict(window_shown=1),
+                dict(window_shown="true"),
+                dict(window_shown=None),
+                dict(clean_exit=False),
+                dict(clean_exit=1),
+                dict(clean_exit="true"),
+                dict(clean_exit=None),
+                dict(error="aborted"),
+                dict(error=False),
+                dict(error=0),
+                dict(leftover_procs=["comma.exe"]),
+                dict(leftover_procs=None),
+                dict(leftover_procs=""),
+                dict(leftover_traces=["firewall"]),
+                dict(leftover_traces=None),
+                dict(leftover_traces={}),
+                dict(human_only=None),
+                dict(human_only=[]),
+                dict(human_only={}),
+                dict(human_only={"chinese_ime": "not_run" if rehearsal else "pass"}),
+                dict(human_only={"microphone": "not_run" if rehearsal else "pass"}),
+            ]
+            for change in bad_common:
+                with self.subTest(cloud=rehearsal, change=change):
+                    self.check_receipt(receipt, expected, rehearsal, status=1, phase2=dict(p2, **change))
+
+            # Missing api_mode key must be rejected.
+            no_api_mode = dict(p2)
+            del no_api_mode["api_mode"]
+            with self.subTest(cloud=rehearsal, missing_api_mode=True):
+                self.check_receipt(receipt, expected, rehearsal, status=1, phase2=no_api_mode)
+
+            # Empty/whitespace --phase2-receipt and duplicate --phase2-receipt must be rejected.
+            good_p2 = self.work / f"good-phase2-{int(rehearsal)}.json"
+            bad_p2 = self.work / f"bad-phase2-{int(rehearsal)}.json"
+            drill.write_json(good_p2, p2)
+            drill.write_json(bad_p2, dict(p2, window_shown=False))
+            for bad_args in (
+                ("",),
+                ("   ",),
+                (bad_p2, good_p2),
+                (good_p2, good_p2),
+                ("", good_p2),
+            ):
+                with self.subTest(cloud=rehearsal, phase2_paths=bad_args):
+                    self.check_receipt(receipt, expected, rehearsal, status=1, phase2_paths=bad_args)
+
+            # Malformed JSON, non-object JSON, and missing file.
+            for raw in ("{", "[]", "null", "42", '"ok"'):
+                with self.subTest(cloud=rehearsal, raw=raw):
+                    self.check_receipt(receipt, expected, rehearsal, status=1, phase2=raw)
+            with self.subTest(cloud=rehearsal, missing_file=True):
+                self.check_receipt(receipt, expected, rehearsal, status=1, phase2_path=self.work / "does-not-exist.json")
+
+        # Cloud rehearsal specific rules (auto_close + human_only='not_run' even if waived passed).
+        p2_cloud = self.phase2_receipt(expected, cloud=True)
+        for bad_cloud in (
+            dict(human_only={"chinese_ime": "pass", "microphone": "not_run"}),
+            dict(human_only={"chinese_ime": "not_run", "microphone": "waived_by_peng"}),
+            dict(human_only={"chinese_ime": "not_run", "microphone": "fail"}),
+            dict(human_only={"chinese_ime": None, "microphone": "not_run"}),
+            dict(auto_close_triggered=False),
+            dict(auto_close_triggered=None),
+            dict(auto_close_triggered=1),
+            dict(auto_close_triggered="true"),
+            dict(auto_close_seconds=0),
+            dict(auto_close_seconds=-5),
+            dict(auto_close_seconds=None),
+            dict(auto_close_seconds=False),
+            dict(auto_close_seconds=True),
+            dict(auto_close_seconds=10.0),
+            dict(auto_close_seconds="10"),
+        ):
+            with self.subTest(bad_cloud=bad_cloud):
+                self.check_receipt(cloud, expected, cloud=True, status=1, phase2=dict(p2_cloud, **bad_cloud))
+        # Waiver flags must be rejected with --cloud-rehearsal even when p2_cloud is otherwise valid not_run.
+        for cloud_waived in (("microphone",), ("chinese_ime", "microphone")):
+            with self.subTest(cloud_waived_valid_p2=cloud_waived):
+                self.check_receipt(
+                    cloud,
+                    expected,
+                    cloud=True,
+                    status=1,
+                    phase2=p2_cloud,
+                    waived=cloud_waived,
+                )
+        self.check_receipt(
+            cloud,
+            expected,
+            cloud=True,
+            status=1,
+            phase2=dict(p2_cloud, human_only={"chinese_ime": "not_run", "microphone": "waived_by_peng"}),
+            waived=("microphone",),
+        )
+
+        # Real Windows specific rules: auto_close_triggered in (False, None), auto_close_seconds in (0, None) non-bool int.
+        p2_real = self.phase2_receipt(expected, cloud=False)
+        for trig in (False, None):
+            for sec in (0, None):
+                with self.subTest(real_ok=(trig, sec)):
+                    variant = dict(p2_real, auto_close_triggered=trig, auto_close_seconds=sec)
+                    out = self.check_receipt(real, expected, cloud=False, status=0, phase2=variant)
+                    self.assertTrue(out.strip().endswith("phase2=ok"), out)
+        # Omitted auto_close keys on real Windows are also valid.
+        omitted = dict(p2_real)
+        del omitted["auto_close_triggered"]
+        del omitted["auto_close_seconds"]
+        self.check_receipt(real, expected, cloud=False, status=0, phase2=omitted)
+
+        for bad_real in (
+            dict(auto_close_triggered=True),
+            dict(auto_close_triggered=0),
+            dict(auto_close_triggered=1),
+            dict(auto_close_triggered="false"),
+            dict(auto_close_triggered=""),
+            dict(auto_close_seconds=False),
+            dict(auto_close_seconds=True),
+            dict(auto_close_seconds=30),
+            dict(auto_close_seconds=1),
+            dict(auto_close_seconds=-1),
+            dict(auto_close_seconds=0.0),
+            dict(auto_close_seconds="0"),
+            dict(human_only={"chinese_ime": "not_run", "microphone": "pass"}),
+            dict(human_only={"chinese_ime": "pass", "microphone": "not_run"}),
+            dict(human_only={"chinese_ime": "pass", "microphone": "waived_by_peng"}),
+            dict(human_only={"chinese_ime": "pass", "microphone": "fail"}),
+            dict(human_only={"chinese_ime": "fail", "microphone": "pass"}),
+            dict(human_only={"chinese_ime": "pass", "microphone": True}),
+            dict(human_only={"chinese_ime": "pass", "microphone": None}),
+        ):
+            with self.subTest(bad_real=bad_real):
+                self.check_receipt(real, expected, cloud=False, status=1, phase2=dict(p2_real, **bad_real))
+
+        # --allow-human-waived allows pass / not_run / waived_by_peng ONLY for the waived key, never fail or other values.
+        for allowed_val in ("pass", "not_run", "waived_by_peng"):
+            with self.subTest(waived_mic=allowed_val):
+                out = self.check_receipt(
+                    real,
+                    expected,
+                    cloud=False,
+                    status=0,
+                    phase2=dict(p2_real, human_only={"chinese_ime": "pass", "microphone": allowed_val}),
+                    waived=("microphone",),
+                )
+                self.assertTrue(out.strip().endswith("phase2=ok"), out)
+        for bad_waived_val in ("fail", "", None, "other", True):
+            with self.subTest(bad_waived_mic=bad_waived_val):
+                self.check_receipt(
+                    real,
+                    expected,
+                    cloud=False,
+                    status=1,
+                    phase2=dict(p2_real, human_only={"chinese_ime": "pass", "microphone": bad_waived_val}),
+                    waived=("microphone",),
+                )
+        # Waiving microphone does not waive chinese_ime.
+        self.check_receipt(
+            real,
+            expected,
+            cloud=False,
+            status=1,
+            phase2=dict(p2_real, human_only={"chinese_ime": "waived_by_peng", "microphone": "waived_by_peng"}),
+            waived=("microphone",),
+        )
+        # Waiving both keys allows waived_by_peng / not_run on both, still rejects fail.
+        self.check_receipt(
+            real,
+            expected,
+            cloud=False,
+            status=0,
+            phase2=dict(p2_real, human_only={"chinese_ime": "waived_by_peng", "microphone": "not_run"}),
+            waived=("chinese_ime", "microphone"),
+        )
+        self.check_receipt(
+            real,
+            expected,
+            cloud=False,
+            status=1,
+            phase2=dict(p2_real, human_only={"chinese_ime": "fail", "microphone": "waived_by_peng"}),
+            waived=("chinese_ime", "microphone"),
+        )
+        # Invalid --allow-human-waived choice rejected by argparse (exit 2).
+        self.check_receipt(real, expected, cloud=False, status=2, phase2=p2_real, waived=("unknown_check",))
+
+    def test_check_batch_receipt_require_pion_smoke(self):
+        cloud = self.cloud_receipt()
+        real = dict(cloud, machine="desktop", hand_verify_receipt='REAL_WINDOWS_RECEIPT="passed(restarts=2/2)"')
+        del real["env"]
+        keys = ("candidate_version", "candidate_sha", "candidate_sha256", "main_sha", "main_zip_sha256")
+        expected = {key: cloud[key] for key in keys}
+
+        # Legacy receipt without P1 passes without --require-pion-smoke, fails with it.
+        # Dynamic staging_feed WITHOUT P1 MUST fail closed in default --mode full even without --require-pion-smoke!
+        self.check_receipt(real, expected, cloud=False, status=0)
+        self.check_receipt(real, expected, cloud=False, status=1, require_pion_smoke=True)
+        self.check_receipt(dict(real, main_source="staging_feed"), expected, cloud=False, status=1)
+
+        p1_step = {
+            "id": "P1",
+            "group": "pion_station",
+            "status": "pass",
+            "auto": [{"check": "strict pure-Pion smoke", "ok": True}],
+        }
+        pion_proof = {
+            "mode": "verify_installed_pion_smoke",
+            "engine": "pion",
+            "engine_verified": True,
+            "strict": True,
+            "commit": expected["main_sha"],
+            "failed": 0,
+            "phase_a_ok": True,
+            "same_pion_instance_after_recheck": True,
+            "degraded_snapshot_count": 0,
+            "circuit_breaker_tripped": False,
+            "node_child_count": 0,
+            "packaged_node_exec_count": 0,
+            "pion_child_count": 1,
+            "ok": True,
+        }
+        good = dict(
+            real,
+            **{"pass": [*real["pass"], "P1"]},
+            steps=[*real["steps"], p1_step],
+            pion_station=pion_proof,
+        )
+        self.check_receipt(good, expected, cloud=False, status=0)
+        self.check_receipt(good, expected, cloud=False, status=0, require_pion_smoke=True)
+
+        # Legacy local ZIP with P1 cleanly skipped (legacy_zip_without_pion) passes without --require-pion-smoke,
+        # fails with --require-pion-smoke, and fails if main_source == staging_feed or bogus skipped_reason.
+        p1_skipped = {
+            "id": "P1",
+            "group": "pion_station",
+            "status": "skipped",
+            "skipped_reason": "legacy_zip_without_pion",
+            "auto": [],
+        }
+        legacy_skipped = dict(
+            real,
+            main_source="local",
+            skipped=["P1"],
+            steps=[*real["steps"], p1_skipped],
+            pion_station=None,
+        )
+        self.check_receipt(legacy_skipped, expected, cloud=False, status=0)
+        self.check_receipt(legacy_skipped, expected, cloud=False, status=1, require_pion_smoke=True)
+        self.check_receipt(dict(legacy_skipped, main_source="staging_feed"), expected, cloud=False, status=1)
+        self.check_receipt(
+            dict(legacy_skipped, steps=[*real["steps"], dict(p1_skipped, skipped_reason="other_reason")]),
+            expected,
+            cloud=False,
+            status=1,
+        )
+
+        # Claiming P1 in pass or partial WITHOUT --require-pion-smoke must still validate pion_station proof.
+        self.check_receipt(dict(real, **{"pass": [*real["pass"], "P1"]}), expected, cloud=False, status=1)
+        self.check_receipt(
+            dict(real, **{"pass": [*real["pass"], "P1"]}, steps=[*real["steps"], p1_step], pion_station=None),
+            expected,
+            cloud=False,
+            status=1,
+        )
+
+        # Any regression in P1 or pion_station fails closed (both with and without --require-pion-smoke),
+        # including bool-as-int traps, failed != 0, circuit_breaker_tripped != False, and commit mismatch.
+        bad_proofs = [
+            dict(pion_proof, ok=False),
+            dict(pion_proof, mode="unknown_mode"),
+            dict(pion_proof, mode=""),
+            dict(pion_proof, mode=None),
+            {k: v for k, v in pion_proof.items() if k != "mode"},
+            dict(pion_proof, engine="node"),
+            dict(pion_proof, engine_verified=False),
+            dict(pion_proof, strict=False),
+            dict(pion_proof, node_child_count=1),
+            dict(pion_proof, node_child_count=False),
+            dict(pion_proof, packaged_node_exec_count=1),
+            dict(pion_proof, packaged_node_exec_count=False),
+            dict(pion_proof, degraded_snapshot_count=1),
+            dict(pion_proof, degraded_snapshot_count=False),
+            {k: v for k, v in pion_proof.items() if k != "degraded_snapshot_count"},
+            dict(pion_proof, phase_a_ok=False),
+            {k: v for k, v in pion_proof.items() if k != "phase_a_ok"},
+            dict(pion_proof, same_pion_instance_after_recheck=False),
+            {k: v for k, v in pion_proof.items() if k != "same_pion_instance_after_recheck"},
+            dict(pion_proof, pion_child_count=0),
+            dict(pion_proof, pion_child_count=True),
+            dict(pion_proof, failed=1),
+            dict(pion_proof, failed=False),
+            dict(pion_proof, failed=None),
+            dict(pion_proof, circuit_breaker_tripped=True),
+            dict(pion_proof, circuit_breaker_tripped=None),
+            dict(pion_proof, commit="0" * 40),
+            dict(pion_proof, commit=expected["main_sha"][:10]),
+            dict(pion_proof, commit=""),
+        ]
+        for bad_proof in bad_proofs:
+            with self.subTest(bad_proof=bad_proof):
+                self.check_receipt(dict(good, pion_station=bad_proof), expected, cloud=False, status=1)
+                self.check_receipt(dict(good, pion_station=bad_proof), expected, cloud=False, status=1,
+                                   require_pion_smoke=True)
+
+        # Standalone mode additionally requires station_json_ready, station_json_pid_match,
+        # live_after_recheck, same_pion_instance_after_recheck, and degraded_snapshot_count == 0.
+        standalone_ok = dict(
+            pion_proof,
+            mode="standalone_launcher_strict",
+            station_json_ready=True,
+            station_json_pid_match=True,
+            live_after_recheck=True,
+            same_pion_instance_after_recheck=True,
+            degraded_snapshot_count=0,
+        )
+        self.check_receipt(dict(good, pion_station=standalone_ok), expected, cloud=False, status=0,
+                           require_pion_smoke=True)
+        for bad_standalone in (
+            dict(standalone_ok, station_json_ready=False),
+            dict(standalone_ok, station_json_pid_match=False),
+            dict(standalone_ok, live_after_recheck=False),
+            dict(standalone_ok, same_pion_instance_after_recheck=False),
+            {k: v for k, v in standalone_ok.items() if k != "same_pion_instance_after_recheck"},
+            dict(standalone_ok, degraded_snapshot_count=1),
+            dict(standalone_ok, degraded_snapshot_count=False),
+            {k: v for k, v in standalone_ok.items() if k != "degraded_snapshot_count"},
+        ):
+            with self.subTest(bad_standalone=bad_standalone):
+                self.check_receipt(dict(good, pion_station=bad_standalone), expected, cloud=False, status=1,
+                                   require_pion_smoke=True)
+
+        for bad_step in (
+            dict(p1_step, group="main"),
+            dict(p1_step, status="partial"),
+            dict(p1_step, auto=[]),
+            dict(p1_step, auto=[{"check": "node", "ok": False}]),
+        ):
+            with self.subTest(bad_step=bad_step):
+                self.check_receipt(
+                    dict(good, steps=[*real["steps"], bad_step]),
+                    expected,
+                    cloud=False,
+                    status=1,
+                    require_pion_smoke=True,
+                )
+
+    def test_check_batch_receipt_main_only_mode(self):
+        cloud = self.cloud_receipt()
+        main_expected = {
+            "main_sha": cloud["main_sha"],
+            "main_zip_sha256": cloud["main_zip_sha256"],
+        }
+        e1_auto = [
+            {"key": "state_diff", "ok": True},
+            {"key": "processes", "ok": True},
+            {"key": "files_registry", "ok": True},
+        ]
+        p1_step = {
+            "id": "P1",
+            "group": "pion_station",
+            "status": "pass",
+            "auto": [{"check": "strict pure-Pion smoke", "ok": True}],
+        }
+        pion_proof = {
+            "mode": "verify_installed_pion_smoke",
+            "engine": "pion",
+            "engine_verified": True,
+            "strict": True,
+            "commit": main_expected["main_sha"],
+            "failed": 0,
+            "phase_a_ok": True,
+            "same_pion_instance_after_recheck": True,
+            "degraded_snapshot_count": 0,
+            "circuit_breaker_tripped": False,
+            "node_child_count": 0,
+            "packaged_node_exec_count": 0,
+            "pion_child_count": 1,
+            "ok": True,
+        }
+        main_only_receipt = {
+            "schema": 1,
+            "result": "partial",
+            "pass": ["M1", "M4", "P1", "E1"],
+            "partial": ["M2", "M3"],
+            "fail": [],
+            "blocked": [],
+            "skipped": [],
+            "machine": "rtx5080",
+            "candidate_version": "",
+            "candidate_sha": "",
+            "candidate_sha256": "",
+            "main_sha": main_expected["main_sha"],
+            "main_zip_sha256": main_expected["main_zip_sha256"],
+            "main_source": "staging_feed",
+            "hand_verify_receipt": "",
+            "leftover_procs": [],
+            "leftover_traces": [],
+            "ended_by_force": [],
+            "pion_station": pion_proof,
+            "steps": [
+                {"id": "M1", "group": "main", "status": "pass", "auto": [{"ok": True}]},
+                {"id": "M2", "group": "main", "status": "partial", "auto": [{"ok": True}]},
+                {"id": "M3", "group": "main", "status": "partial", "auto": [{"ok": True}]},
+                {"id": "M4", "group": "main", "status": "pass", "auto": [{"ok": True}]},
+                p1_step,
+                {"id": "E1", "group": "environment", "status": "pass", "auto": e1_auto},
+            ],
+        }
+
+        out = self.check_receipt(main_only_receipt, main_expected, cloud=False, status=0, mode="main-only")
+        self.assertIn("BATCH_RECEIPT_OK: mode=main-only", out)
+        out_req = self.check_receipt(
+            main_only_receipt, main_expected, cloud=False, status=0, mode="main-only", require_pion_smoke=True
+        )
+        self.assertIn("BATCH_RECEIPT_OK: mode=main-only", out_req)
+
+        # main-only staging_feed receipt missing P1 / pion_station fails closed even without --require-pion-smoke.
+        no_p1 = dict(
+            main_only_receipt,
+            **{"pass": ["M1", "M4", "E1"]},
+            steps=[s for s in main_only_receipt["steps"] if s["id"] != "P1"],
+            pion_station=None,
+        )
+        self.check_receipt(no_p1, main_expected, cloud=False, status=1, mode="main-only")
+
+        # main-only still fails on missing M1, bad main_sha, leftover_procs, or E1 failure.
+        self.check_receipt(
+            dict(main_only_receipt, main_sha="0" * 40), main_expected, cloud=False, status=1, mode="main-only"
+        )
+        self.check_receipt(
+            dict(main_only_receipt, leftover_procs=["comma.exe"]),
+            main_expected,
+            cloud=False,
+            status=1,
+            mode="main-only",
+        )
+        self.check_receipt(
+            dict(main_only_receipt, steps=[s for s in main_only_receipt["steps"] if s["id"] != "M1"]),
+            main_expected,
+            cloud=False,
+            status=1,
+            mode="main-only",
+        )
+
+        # --phase2-receipt and --allow-human-waived are rejected in --mode main-only (exit 2).
+        self.check_receipt(
+            main_only_receipt, main_expected, cloud=False, status=2, mode="main-only", waived=("microphone",)
+        )
+        self.check_receipt(
+            main_only_receipt,
+            main_expected,
+            cloud=False,
+            status=2,
+            mode="main-only",
+            phase2_path=self.work / "phase2.json",
+        )
 
 
 if __name__ == "__main__":

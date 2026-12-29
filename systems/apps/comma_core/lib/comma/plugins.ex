@@ -190,9 +190,12 @@ defmodule Comma.Plugins do
 
   defp ensure_legacy_install_preconditions(_user, _session, _workspace_id, _plugin_id), do: :ok
 
-  # Never changes the install's result.
+  # Never changes the install's result. Runs strictly after any Comma.Repo
+  # transaction commits via `settling_installs_after_commit/1`.
   defp end_install_requests(workspace_id, plugin_id) do
     with {:ok, workspace} <- Workspaces.get(workspace_id) do
+      _ = Comma.HomeOnboarding.seed_for_plugin(workspace, plugin_id, nil)
+
       CapabilityRequests.complete_plugin_install(
         workspace["default_group_id"],
         workspace["salix_tenant_id"],
@@ -206,7 +209,22 @@ defmodule Comma.Plugins do
   end
 
   def uninstall(user, session, workspace_id, plugin_id) do
-    uninstall_record_only(user, session, workspace_id, plugin_id)
+    with {:ok, plugin} <- uninstall_record_only(user, session, workspace_id, plugin_id) do
+      _ = maybe_cleanup_home_widget_for_plugin(user, workspace_id, plugin_id)
+      {:ok, plugin}
+    end
+  end
+
+  defp maybe_cleanup_home_widget_for_plugin(user, workspace_id, plugin_id) do
+    case Workspaces.get(workspace_id) do
+      {:ok, workspace} ->
+        Comma.HomeOnboarding.cleanup_for_uninstalled_plugin(workspace, plugin_id, user: user)
+
+      _ ->
+        :ok
+    end
+  rescue
+    _ -> :ok
   end
 
   @doc """

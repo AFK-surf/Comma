@@ -121,7 +121,8 @@ test "drops: >10 MB binaries and 12 local paths attach cleanly; >512 MiB refuses
     t.frame(ms=40.0)
   }
   let names = attached(b)
-  // Local-path drop (macOS/Linux zero-copy): 12 archives dropped at once -> all 12 stream from path with zero bytes kept
+  // Local-path drop (macOS/Linux zero-copy): 12 archives dropped at once beside the 2 raw uploads without local staging ->
+  // 6 stream from path with zero bytes kept (filling the 8-upload cap), 6 refused as TooMany (including bundle-11.tar.gz)
   let drop_files_12 : Array[(String, Bytes)] = []
   let drop_paths_12 : Array[String] = []
   for i in 0..<12 {
@@ -132,15 +133,29 @@ test "drops: >10 MB binaries and 12 local paths attach cleanly; >512 MiB refuses
   for _i in 0..<4 {
     t.frame(ms=40.0)
   }
-  let streamed = signals::untracked(fn() { b.model.pasted_for("home") }).local_files().0
+  let home_atts = signals::untracked(fn() { b.model.pasted_for("home") })
+  let streamed = home_atts.attachment_count(include_local=false)
+  let local_streamed = home_atts.local_files().0
   let mut zero_cached = true
   let mut kept_found = 0
-  for it in signals::untracked(fn() { b.model.pasted_for("home").items }) {
-    for k in b.more.kept {
-      if k.key == it.key {
-        kept_found = kept_found + 1
-        if k.path == "" || k.bytes.length() != 0 {
-          zero_cached = false
+  let mut failed_limit = 0
+  let mut bundle11_refused = false
+  for it in home_atts.items {
+    match it.status {
+      comma_app_state::AttachmentStatus::AttachFailed(why) => {
+        if why.contains("up to 8 attachments") {
+          failed_limit = failed_limit + 1
+          if it.name == "bundle-11.tar.gz" { bundle11_refused = true }
+        }
+      }
+      _ => {
+        for k in b.more.kept {
+          if k.key == it.key {
+            kept_found = kept_found + 1
+            if k.path == "" || k.bytes.length() != 0 {
+              zero_cached = false
+            }
+          }
         }
       }
     }
@@ -148,7 +163,8 @@ test "drops: >10 MB binaries and 12 local paths attach cleanly; >512 MiB refuses
   if kept_found != streamed {
     zero_cached = false
   }
-  // >512 MiB local path -> honest refusal notice
+  let refused_after_12 = hosts[0].refused
+  // >512 MiB local path -> honest refusal notice independently increments refusal count
   hosts[0].take_paths_for("home", [ui::DroppedPath::{ path: "/Users/lin/huge.dmg", dir: false, size: (ATTACH_STREAM_MAX + 1L).to_double() }])
   let refused = hosts[0].refused
   let let_go = signals::untracked(fn() { b.model.files_held.get() })
@@ -160,8 +176,9 @@ test "drops: >10 MB binaries and 12 local paths attach cleanly; >512 MiB refuses
   t.dispose()
   debug_assert(held && told == Some((40.0, 40.0)), "files held over the window are said, and where to the model")
   debug_assert(names == ["photo.jpg", "clip.mov"], "both photo and >10 MB clip attached, folder left out: " + names.join(","))
-  debug_assert(streamed == 12 && zero_cached, "all 12 local-path archives attached with zero bytes buffered: " + streamed.to_string())
-  debug_assert(refused == 1, "the file past 512 MiB said in a notice")
+  debug_assert(streamed == 6 && local_streamed == 0 && zero_cached, "6 of 12 local-path archives uploaded with zero bytes buffered: " + streamed.to_string())
+  debug_assert(failed_limit == 6 && bundle11_refused && refused_after_12 == 1, "other 6 refused under 8-attachment limit incl bundle-11: failed=" + failed_limit.to_string() + " refused=" + refused_after_12.to_string())
+  debug_assert(refused == refused_after_12 + 1, "the file past 512 MiB independently increments refused count")
   debug_assert(let_go == None, "let go: held no more")
   debug_assert(!composing, "signed out, nothing takes a drop")
 }
@@ -610,7 +627,8 @@ test "P1-301 R2: desktop zero-copy by_path picker streams >10 MiB files without 
     hostapi::Picked::{ name: "huge.iso", bytes: Bytes::new(0), held: 0, size: (ATTACH_STREAM_MAX + 1L).to_double(), src: "/Users/lin/huge.iso" },
   ])
   let after_huge = signals::untracked(fn() { b.model.pasted_for("home").items.length() })
-  debug_assert(after_huge == 2 && signals::untracked(fn() { b.model.pasted_for("home") }).local_files().0 == 1 && b.more.buffered_bytes() == 0L, "over-512 MiB by_path pick refused without buffering")
+  let home_after = signals::untracked(fn() { b.model.pasted_for("home") })
+  debug_assert(after_huge == 2 && home_after.attachment_count(include_local=false) == 1 && home_after.local_files().0 == 0 && b.more.buffered_bytes() == 0L, "over-512 MiB by_path pick refused without buffering")
 
   // Verify New Task picker routes to new_task_thread with zero-copy path
   take_picked_attachments(b, comma_app_state::new_task_thread, [

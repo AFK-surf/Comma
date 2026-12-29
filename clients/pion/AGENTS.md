@@ -20,7 +20,8 @@ to this file.
 - `comma_ui_shots`: offscreen pictures named as the React parity baselines are.
 - `comma_protocol`, `comma_core`, `comma_store`, `comma_tls`, `comma_net`: the wire protocol, the headless sans-IO core, the cache, TLS and the native host. A Mini App's identity is the session's, never the frame's.
 - `comma_bridge`: what the desktop, browser and phone apps share without IO: keeps `AppModel` in step with `comma_core`. The bridge syncs before a frame when the model's `rev` changes, never inside the dispatch that made it. Each app gives what differs through `BridgePorts`.
-- `comma_desktop`: the desktop app. The render thread runs Invar's window and the core; one worker thread runs `comma_net::NetHost`; only `Send` values cross (`HostCall`, `NetEvent`), and a bearer never does. The OS integration goes through Invar's `hostapi` only. Optional helpers are found where they are, never pretended. On Windows the net worker starts once the window is up, so a second launch handing over never opens the vault or the cache. It needs Invar's native host: build it on its own, never in the pure packages' test run.
+- `comma_desktop`: the desktop app. The render thread runs Invar's window and the core; one worker thread runs `comma_net::NetHost`; only `Send` values cross (`HostCall`, `NetEvent`), and a bearer never does. The OS integration goes through Invar's `hostapi` only. One stand-in until the pinned host answers it itself: `native/ime_level_mac.m` gives the host's view the input method's `-windowLevel`, and goes with the pin that does. Optional helpers are found where they are, never pretended. On Windows the net worker starts once the window is up, so a second launch handing over never opens the vault or the cache. It needs Invar's native host: build it on its own, never in the pure packages' test run.
+- `comma_update_helper`: `invar-updater.exe`, which puts an inheriting Windows build in place; package-win.ps1 packs it beside the program.
 - `comma_web`: the app in the browser on Invar's Web host (no DOM widgets). Sessions use HttpOnly cookies and any in-memory bearer stays in `VaultBook`; zero session credentials or device private keys (e.g. `stations.endpointKey`) are ever written to browser storage. Non-credential preferences and per-account UI caches persist in IndexedDB (`comma-web-store-v1`) under an explicit key allowlist (`comma_web/src/store.pion` + `web/store-bridge.mjs`). Standalone `/c/<token>` external email guest sessions keep their scoped guest token only in browser `sessionStorage` (`comma:collab-guest:v1:*`), use `credentials: "omit"` + `referrerPolicy: "no-referrer"`, and never touch account `VaultBook` or cookies.
 - `comma_phone`: what both phone apps say and pick with no look of their own (the demo, Home's rows, words). It depends on no component library.
 - `comma_mobile`: the iOS app, laid out as the native iOS app; no IO and no native host in the package (`app/` is the entry). Secrets are kept in the Keychain.
@@ -45,9 +46,11 @@ to this file.
   backing state MUST latch its displayed snapshot so its 150 ms exit fade never flashes empty or reset UI.
 - Something that enters or leaves by its size keeps its opacity on its scale (`seen_at`, `clients/AGENTS.md`), but for the macOS menu bar chat panel (`tray_chat.pion`), whose opacity is its scale.
 - In the macOS menu bar chat panel (`tray_chat.pion`) a message's card (`Part::Card`, but a Mac app's item) and its
-  task card (`Part::TaskCard`) are each one row that hands the message to the main window's Home. The panel's list
-  follows neither the main window's find nor `AppModel::more.step_reveal`: the task dock's Answer shows a message
-  the panel's list holds, there and once, and hands any other to the main window.
+  task card (`Part::TaskCard`) are each one row that hands the message to the main window's Home (rows `sm` apart,
+  with none of a card's margins); a generated UI already taken by Home renders nothing in the panel either, and a
+  Home-widget reply thumbnail card clicked in the panel opens that widget in the main window. The panel's list follows
+  neither the main window's find nor `AppModel::more.step_reveal`: the task dock's Answer shows a message the panel's
+  list holds, there and once, and hands any other to the main window.
 - Invar's `ui::run` moves the window only for a cause: what a `show` makes or lets go outside `view::transition` is
   there or gone at once, its `leave` and its way down a column skipped. A person's act is that cause: through the
   model (`AppModel::act`, told as one once `comma_app::follow_device_prefs` sets `set_act_within`), or a view's own
@@ -58,15 +61,16 @@ to this file.
 - Comma's surfaces are solid on the desktop and in the browser (`comma_ui`, `comma_app`, as the React components):
   never glass there, but for the Windows tray menu (`tray_menu.pion`) and macOS menu bar chat panel (`tray_chat.pion`),
   which stand on the system's backdrop where the host gives it and are solid where not. On the menu bar chat
-  panel's backdrop the controls that float (its composer, name, and call button) go through
+  panel's backdrop the controls that float (its composer, avatar, name, and call button) go through
   `comma_ui::backdrop_glass_capsule`: where the host supports system glass pieces (`ui::system_glass_here()`,
   macOS 26+), each mounts a native `NSGlassEffectView` piece with no custom edge or shadow (the piece punches a
   destination-out hole that erases canvas content painted before it, so content meant to remain visible cannot show
-  through from underneath); otherwise they use Invar's Liquid Glass (`lg`, never two overlapping). Its content
-  (the replies' bubbles, the rows that stand in cards' places) stays a film that lets the backdrop through
-  (`chat_on_glass`, `glass_film_tile`, `glass_film_ground`); the user's own bubble stays solid there, under its white
-  words. Unfolded, the chat that scrolls up under the logo, name and call button goes soft there through
-  `comma_ui::backdrop_scroll_edge` (Invar's scroll edge with no veil: a frost, the one glass that lies under those).
+  through from underneath); otherwise they use Invar's Liquid Glass (`lg`, never two overlapping: the avatar, whose
+  foot the name lies over, stays a film there). Its content (the replies' bubbles, the rows that stand in cards'
+  places) stays a film that lets the backdrop through (`chat_on_glass`, `glass_film_tile`, `glass_film_ground`); the
+  user's own bubble stays solid there, under its white words. Unfolded, the chat that scrolls up under the avatar, name
+  and call button goes soft there through `comma_ui::backdrop_scroll_edge` (Invar's scroll edge with no veil: a frost,
+  the one glass that lies under those).
   The iOS app (`comma_mobile`) follows the native one: what floats over its content
   (the tab bar and the router's circle, Home's status switcher and task header's capsule, the composer, the bars'
   round buttons and capsules, the tab bar's menu and pull menus) is Liquid Glass, as `.commaGlass`

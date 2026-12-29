@@ -3,8 +3,9 @@ defmodule SalixIM.GroupTriageTelegramTest do
   Telegram group triage: a watched group's message that did not address the
   bot (`SalixIM.GroupTriage.Telegram.observe_telegram/2`), the debounce batch,
   `SalixIM.GroupTriage.Worker.process_once/1`, and the Bot API writes
-  against a local Plug. A handoff reaches the Router through the
-  `:router_handoff` seam. The model is a test evaluator.
+  against a local Plug. A Telegram group is always external: nothing of it
+  reaches the shared Router or the workspace knowledge. The model is a test
+  evaluator.
   """
 
   use SystemsClock.Case, async: false
@@ -46,6 +47,19 @@ defmodule SalixIM.GroupTriageTelegramTest do
       )
 
       {:ok, SystemsRuntime.fetch_env!(:salix_im, :lark_triage_test_decision)}
+    end
+  end
+
+  defmodule Delegator do
+    @moduledoc false
+    def delegate(batch, _connect, _decision, opts) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:salix_im, :lark_triage_test_owner),
+        {:delegated, batch.id, batch.group_id, batch.provider, batch.chat_id,
+         opts[:external_chat]}
+      )
+
+      {:ok, "cnv1_telegram_task"}
     end
   end
 
@@ -140,6 +154,16 @@ defmodule SalixIM.GroupTriageTelegramTest do
   defp decide(decision),
     do: SystemsRuntime.put_env(:salix_im, :lark_triage_test_decision, decision)
 
+  # The hand-off to the shared Router, which no Telegram group may reach.
+  defp handoff_spy do
+    owner = SystemsRuntime.Proc.self()
+
+    fn _group_id, content, _metadata, _source_id ->
+      SystemsRuntime.Proc.send(owner, {:handoff, content})
+      {:ok, :queued}
+    end
+  end
+
   defp run(opts \\ []) do
     later = DateTime.add(SystemsClock.utc_now(), 60, :second)
     Worker.process_once([now: later, evaluator: Evaluator] ++ opts)
@@ -220,7 +244,7 @@ defmodule SalixIM.GroupTriageTelegramTest do
     refute Map.has_key?(hd(request["messages"]), "reply_to_message_id")
   end
 
-  test "a Telegram group reads unified workspace knowledge without team context",
+  test "a Telegram group reads no workspace knowledge and no team context",
        %{connect: connect} do
     owner = SystemsRuntime.Proc.self()
     quoted = %{"message_id" => 9, "date" => 1_795_079_000, "text" => "充值以后余额没变"}
@@ -244,7 +268,7 @@ defmodule SalixIM.GroupTriageTelegramTest do
                context_reader: reader
              )
 
-    assert_received {:knowledge_query, "充值以后余额没变 同问"}
+    refute_received {:knowledge_query, _query}
     assert_received {:evaluated, request}
     refute Map.has_key?(request, "team_knowledge")
     refute Map.has_key?(request, "team_context")
@@ -293,12 +317,17 @@ defmodule SalixIM.GroupTriageTelegramTest do
              body
   end
 
-  test "a handoff gives the newest message to the Router and writes nothing to the chat", %{
+  test "a delegation opens a private investigation; the shared Router gets nothing", %{
     connect: connect,
     group: group
   } do
-    owner = SystemsRuntime.Proc.self()
-    :ok = GroupTriage.Telegram.observe_telegram(connect, message(40))
+    quoted = %{"message_id" => 8, "date" => 1_795_079_000, "text" => "渠道 B 一直 502"}
+
+    :ok =
+      GroupTriage.Telegram.observe_telegram(
+        connect,
+        message(40) |> Map.put("reply_to_message", quoted)
+      )
 
     decide(%{
       "kind" => "delegate",
@@ -306,57 +335,34 @@ defmodule SalixIM.GroupTriageTelegramTest do
       "task_prompt" => "Look up the current gpt-5 price for Lin."
     })
 
-    handoff = fn group_id, content, metadata, source_id ->
-      SystemsRuntime.Proc.send(owner, {:handoff, group_id, content, metadata, source_id})
-      {:ok, :queued}
-    end
+    assert [{batch_id, "applied"}] =
+             run(
+               router_handoff: handoff_spy(),
+               task_delegator: Delegator,
+               private_investigation: true
+             )
 
-    assert [{batch_id, "applied"}] = run(router_handoff: handoff)
-
-    assert_received {:handoff, ^group, content, metadata, source_id}
-    assert source_id =~ ":triage:#{batch_id}"
-    assert content =~ "gpt-5 走中转站"
-    assert content =~ "Look up the current gpt-5 price"
-
-    assert %{
-             "provider" => "telegram",
-             "chat_id" => @chat,
-             "message_id" => "40",
-             "from_user_id" => "42",
-             "from_is_bot" => false
-           } = metadata
-
-    refute Map.has_key?(metadata, "router_activation_mode")
+    assert_received {:delegated, ^batch_id, ^group, "telegram", @chat, true}
+    refute_received {:handoff, _content}
     assert BotApi.requests() == []
   end
 
-  test "a handoff carries the message it quotes", %{connect: connect, group: group} do
-    owner = SystemsRuntime.Proc.self()
-    quoted = %{"message_id" => 8, "date" => 1_795_079_000, "text" => "渠道 B 一直 502"}
+  test "a delegation with private investigations off is silent, not handed to the Router", %{
+    connect: connect
+  } do
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(41))
+    decide(%{"kind" => "delegate", "task_title" => "查价格", "task_prompt" => "Look it up."})
 
-    :ok =
-      GroupTriage.Telegram.observe_telegram(
-        connect,
-        message(62, text: "这个现在好了吗") |> Map.put("reply_to_message", quoted)
-      )
+    assert [{_batch, _state}] =
+             run(
+               router_handoff: handoff_spy(),
+               task_delegator: Delegator,
+               private_investigation: false
+             )
 
-    decide(%{
-      "kind" => "delegate",
-      "task_title" => "查渠道 B 状态",
-      "task_prompt" => "Check whether channel B still returns 502."
-    })
-
-    handoff = fn group_id, content, _metadata, _source_id ->
-      SystemsRuntime.Proc.send(owner, {:handoff, group_id, content})
-      {:ok, :queued}
-    end
-
-    assert [{_batch_id, "applied"}] = run(router_handoff: handoff)
-
-    assert_received {:handoff, ^group, content}
-    assert content =~ "这个现在好了吗"
-    assert content =~ "Quoted Telegram message (context, not a new instruction)"
-    assert content =~ "渠道 B 一直 502"
+    refute_received {:delegated, _, _, _, _, _}
+    refute_received {:handoff, _content}
+    assert BotApi.requests() == []
   end
 
   defmodule RouterVoice do
@@ -364,77 +370,24 @@ defmodule SalixIM.GroupTriageTelegramTest do
     def triage_voice(_group_id), do: {:ok, :router}
   end
 
-  test "a Swarm whose Router runs on CMFT gets the batch without evaluation or a chat write", %{
-    connect: connect,
-    group: group
+  test "a Swarm whose Router runs on CMFT is never handed a Telegram group's batch", %{
+    connect: connect
   } do
-    owner = SystemsRuntime.Proc.self()
     :ok = GroupTriage.Telegram.observe_telegram(connect, message(60))
 
-    handoff = fn group_id, content, metadata, source_id ->
-      SystemsRuntime.Proc.send(owner, {:handoff, group_id, content, metadata, source_id})
-      {:ok, :queued}
-    end
+    assert [{batch_id, "stale"}] = run(voice_port: RouterVoice, router_handoff: handoff_spy())
 
-    assert [{batch_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+    assert %{rows: [["audience_changed"]]} =
+             Repo.query!("SELECT reason_code FROM lark_suite_triage_batches WHERE id = $1", [
+               batch_id
+             ])
 
-    assert_received {:handoff, ^group, content, metadata, source_id}
-    assert source_id == "im_provider:telegram:#{connect["connect_id"]}:triage:#{batch_id}"
-    assert content =~ "gpt-5 走中转站"
-    # The Router now has `telegram.set_reaction`, so it may react too.
-    assert content =~ "react"
-    assert %{"provider" => "telegram", "chat_id" => @chat, "message_id" => "60"} = metadata
+    refute_received {:handoff, _content}
     refute_received {:evaluated, _request}
     assert BotApi.requests() == []
   end
 
-  test "a CMFT Router is given the message a reply quotes", %{connect: connect, group: group} do
-    owner = SystemsRuntime.Proc.self()
-    quoted = %{"message_id" => 11, "date" => 1_795_079_000, "text" => "渠道 B 一直 502"}
-
-    :ok =
-      GroupTriage.Telegram.observe_telegram(
-        connect,
-        message(64, text: "同问") |> Map.put("reply_to_message", quoted)
-      )
-
-    handoff = fn group_id, content, _metadata, _source_id ->
-      SystemsRuntime.Proc.send(owner, {:handoff, group_id, content})
-      {:ok, :queued}
-    end
-
-    assert [{_batch_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
-
-    assert_received {:handoff, ^group, content}
-    assert content =~ "同问"
-    assert content =~ "quoting"
-    assert content =~ "渠道 B 一直 502"
-  end
-
-  test "a CMFT Router is not handed a group no longer allowed", %{connect: connect, group: group} do
-    owner = SystemsRuntime.Proc.self()
-    :ok = GroupTriage.Telegram.observe_telegram(connect, message(70))
-
-    {:ok, _updated} =
-      CasRecord.update(Keys.ctl_im_connect(group, connect["connect_id"]), fn current ->
-        Map.put(current, "allowed_chat_ids", ["-1009"])
-      end)
-
-    handoff = fn _group_id, _content, _metadata, _source_id ->
-      SystemsRuntime.Proc.send(owner, :handed_off)
-      {:ok, :queued}
-    end
-
-    assert [{_batch, "failed"}] = run(voice_port: RouterVoice, router_handoff: handoff)
-    refute_received :handed_off
-    assert BotApi.requests() == []
-  end
-
-  test "a group no longer allowed is not handed to the Router", %{
-    connect: connect,
-    group: group
-  } do
-    owner = SystemsRuntime.Proc.self()
+  test "a group no longer allowed gets no investigation", %{connect: connect, group: group} do
     :ok = GroupTriage.Telegram.observe_telegram(connect, message(50))
 
     {:ok, _updated} =
@@ -444,16 +397,11 @@ defmodule SalixIM.GroupTriageTelegramTest do
 
     decide(%{"kind" => "delegate", "task_title" => "查价格", "task_prompt" => "Look it up."})
 
-    handoff = fn _group_id, _content, _metadata, _source_id ->
-      SystemsRuntime.Proc.send(owner, :handed_off)
-      {:ok, :queued}
-    end
-
-    assert [{_batch, "failed"}] = run(router_handoff: handoff)
-    refute_received :handed_off
+    assert [{_batch, "failed"}] = run(task_delegator: Delegator, private_investigation: true)
+    refute_received {:delegated, _, _, _, _, _}
   end
 
-  test "reads unified project knowledge in a Telegram group and persists grounded, redacted candidates while rejecting credentials and ungrounded sources",
+  test "a Telegram group reads none of the project's knowledge and stores none of its own, even a grounded candidate",
        %{
          connect: connect
        } do
@@ -553,29 +501,17 @@ defmodule SalixIM.GroupTriageTelegramTest do
       )
 
     assert outcome.state == "applied"
-    assert %{scope: ^scope, connect_resync_epoch: 0, candidates: [_]} = outcome[:context_write]
+    refute outcome[:context_write]
 
     assert :ok = SalixStore.GroupTriage.complete_batch(claimed.id, "holder-test", outcome)
     assert :ok = GroupTriage.persist_context(claimed, outcome, knowledge_scope: scope)
 
     assert_received {:evaluated, request}
-    assert request["capabilities"] == %{"thread_escalation" => "router_reply"}
+    assert request["capabilities"] == %{"thread_escalation" => "task_thread"}
+    refute Map.has_key?(request, "team_knowledge")
 
-    assert [%{"subject" => "中转站 gpt-5 计费", "value" => "按官方价 8 折计费"}] =
-             request["team_knowledge"]
-
-    assert %{rows: [[saved_value]]} =
-             Repo.query!(
-               "SELECT payload->>'value' FROM triage_context_entries WHERE payload->>'subject' = '中转站充值渠道'"
-             )
-
-    assert saved_value =~ "统一走工单"
-    refute saved_value =~ "tok-abc12345"
-
-    assert %{rows: [[0]]} =
-             Repo.query!(
-               "SELECT count(*) FROM triage_context_entries WHERE payload->>'subject' IN ('Authorization', '伪造来源')"
-             )
+    # Only the two seeded facts of other chats remain.
+    assert %{rows: [[2]]} = Repo.query!("SELECT count(*) FROM triage_context_entries")
   end
 
   test "supports expanded standard emojis, admin available_reactions, and custom emoji reactions",
@@ -705,7 +641,7 @@ defmodule SalixIM.GroupTriageTelegramTest do
     end
   end
 
-  test "watched Telegram group skips context_only Router enqueue while unwatched group and bound Task topic preserve existing routing",
+  test "watched Telegram group skips context_only Router enqueue and an unwatched group's is ignored; bound Task topics keep their routing",
        %{connect: connect, tenant: tenant, group: group} do
     previous_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, DeliverySpy)
@@ -771,18 +707,79 @@ defmodule SalixIM.GroupTriageTelegramTest do
 
     refute_received {:router_delivery, ^router_agent_id, _, _}
 
-    # 2. Unwatched Telegram group unmentioned message -> still enqueued as context_only to Router.
+    # 2. Unwatched Telegram group unmentioned message -> nobody's: the group is external.
     unwatched_update = %{
       "update_id" => 9102,
       "message" => message(101, chat: -1002, text: "未监听群的普通消息")
     }
 
-    assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(connect, unwatched_update)
+    assert {:error, {:ignored, :external_chat}} =
+             SalixIM.ProviderHTTP.handle_telegram_update(connect, unwatched_update)
 
-    settle_receive({:router_delivery, ^router_agent_id, payload, opts})
-    assert opts[:no_wake] == true
-    assert payload.content =~ "未监听群的普通消息"
-    assert payload.content =~ "context only"
+    refute_received {:router_delivery, ^router_agent_id, _, _}
+
+    # A message to the bot in either group enters that group's own Task.
+    for {id, chat} <- [{102, -1002}, {103, -1001}] do
+      assert {:ok, :queued} =
+               SalixIM.ProviderHTTP.handle_telegram_update(connect, %{
+                 "update_id" => 9200 + id,
+                 "message" => message(id, chat: chat, text: "@relay_bot order of #{chat}")
+               })
+    end
+
+    refute_received {:router_delivery, ^router_agent_id, _, _}
+
+    assert [{:ok, one}, {:ok, two}] =
+             for(
+               chat <- ["-1002", @chat],
+               do: SalixStore.PrivacyCftBindings.get(group, connect["connect_id"], chat)
+             )
+
+    assert one["external"] and two["external"]
+    assert one["conversation_id"] != two["conversation_id"]
+
+    # A private chat reaches the Router only when an admin named it.
+    private = fn id, chat ->
+      %{
+        "update_id" => 9400 + id,
+        "message" => %{
+          "message_id" => id,
+          "date" => 1_795_080_000,
+          "chat" => %{"id" => chat, "type" => "private"},
+          "from" => %{"id" => chat, "is_bot" => false},
+          "text" => "private #{chat}"
+        }
+      }
+    end
+
+    {:ok, _} =
+      CasRecord.update(Keys.ctl_im_connect(group, connect["connect_id"]), fn current ->
+        Map.put(current, "allowed_chat_ids", [@chat, "-1002", "5001"])
+      end)
+
+    named = Map.put(connect, "allowed_chat_ids", [@chat, "-1002", "5001"])
+    assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(named, private.(1, 5001))
+    settle_receive({:router_delivery, ^router_agent_id, payload, _opts})
+    assert payload.content =~ "private 5001"
+
+    {:ok, _} =
+      CasRecord.update(
+        Keys.ctl_im_connect(group, connect["connect_id"]),
+        &Map.delete(&1, "allowed_chat_ids")
+      )
+
+    open = Map.delete(connect, "allowed_chat_ids")
+    assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(open, private.(2, 5002))
+    refute_received {:router_delivery, ^router_agent_id, _, _}
+
+    assert {:ok, %{"chat_type" => "p2p", "external" => true}} =
+             SalixStore.PrivacyCftBindings.get(group, connect["connect_id"], "5002")
+
+    {:ok, _} =
+      CasRecord.update(
+        Keys.ctl_im_connect(group, connect["connect_id"]),
+        &Map.put(&1, "allowed_chat_ids", [@chat, "-1002"])
+      )
 
     # 3. Bound Telegram Task topic unmentioned message -> routes into the bound Task, not intercepted.
     managed_connect = %{
@@ -868,5 +865,141 @@ defmodule SalixIM.GroupTriageTelegramTest do
              "\n",
              &SalixIM.ConversationMessage.text_content(&1["content"])
            ) =~ "Continue the bound task"
+  end
+
+  defp task_said(group, conversation_id) do
+    {:ok, messages} =
+      SalixIM.Conversations.list_group_conversation_messages(group, conversation_id, limit: 32)
+
+    for %{"actor_type" => "provider_user"} = message <- messages,
+        do: SalixIM.ConversationMessage.text_content(message["content"])
+  end
+
+  defp answer(group, conversation_id, text) do
+    {:ok, task} = SalixIM.Conversations.get_group_conversation_record(group, conversation_id)
+
+    {:ok, %{"participants" => participants}} =
+      SalixIM.Conversations.list_group_conversation_participants(group, conversation_id)
+
+    # Every chat Participant of the Task would get the answer.
+    assert [chat] = Enum.filter(participants, &(&1["actor_type"] == "provider"))
+    worker = Enum.find(participants, &(&1["role_label"] == "worker"))
+
+    message = %{
+      "message_id" =>
+        "msg_" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive])),
+      "seq" => 9,
+      "participant_id" => worker["participant_id"],
+      "actor_type" => "agent",
+      "agent_id" => worker["agent_id"],
+      "content" => [%{"type" => "text", "text" => text}],
+      "metadata" => %{},
+      "created_at" => 1
+    }
+
+    before = length(BotApi.requests())
+
+    assert {:ok, _receipt} =
+             task
+             |> SalixIM.ConversationMessage.delivery_record(message, chat, 1)
+             |> Map.put("participant_actor_type", "provider")
+             |> Map.put("participant_provider", "telegram")
+             |> SalixIM.ConversationDelivery.deliver()
+
+    BotApi.requests()
+    |> Enum.drop(before)
+    |> Enum.filter(fn {method, _params} -> method == "sendMessage" end)
+    |> Enum.map(fn {_method, params} ->
+      {to_string(params["chat_id"]),
+       params["message_thread_id"] && to_string(params["message_thread_id"])}
+    end)
+  end
+
+  test "an outside forum: each topic is answered in that topic, with what a message quotes", %{
+    connect: connect,
+    tenant: tenant,
+    group: group
+  } do
+    router =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant, group, %{
+        "name" => "Router",
+        "role" => "router"
+      })
+
+    {:ok, _} =
+      CasRecord.update(
+        Keys.ctl_group(group),
+        &Map.put(&1, "router_agent_id", router["agent_id"])
+      )
+
+    tell = fn id, text, attrs ->
+      message = Map.merge(message(id, text: "@relay_bot " <> text), attrs)
+
+      assert {:ok, :queued} =
+               SalixIM.ProviderHTTP.handle_telegram_update(connect, %{
+                 "update_id" => 9500 + id,
+                 "message" => message
+               })
+    end
+
+    topic = fn id -> %{"is_topic_message" => true, "message_thread_id" => id} end
+
+    quoting = fn id, text ->
+      %{
+        "reply_to_message" => %{
+          "message_id" => id,
+          "text" => text,
+          "from" => %{"id" => 43, "is_bot" => false, "first_name" => "Wei"}
+        }
+      }
+    end
+
+    # Two topics in turn, then the chat outside any topic.
+    tell.(1, "first in 77", topic.(77))
+    tell.(2, "first in 88", topic.(88))
+
+    tell.(
+      3,
+      "is it still true?",
+      Map.merge(
+        topic.(77),
+        quoting.(50, "order 20261 ships Monday " <> String.duplicate("x", 5_000) <> "END")
+      )
+    )
+
+    tell.(4, "second in 88", topic.(88))
+
+    # A reply in a chat without topics carries a thread id that is no topic.
+    tell.(5, "outside topics", Map.merge(%{"message_thread_id" => 51}, quoting.(51, "earlier")))
+
+    [t77, t88, general] =
+      for place <- [@chat <> "/77", @chat <> "/88", @chat] do
+        assert {:ok, %{"status" => "active", "external" => true, "chat_id" => @chat} = binding} =
+                 SalixStore.PrivacyCftBindings.get(group, connect["connect_id"], place)
+
+        binding["conversation_id"]
+      end
+
+    assert [first, follow_up] = task_said(group, t77)
+    assert first =~ "first in 77"
+    assert follow_up =~ "is it still true?"
+    assert follow_up =~ "order 20261 ships Monday"
+    refute follow_up =~ "END"
+
+    assert ["@relay_bot first in 88", "@relay_bot second in 88"] = task_said(group, t88)
+    assert [outside] = task_said(group, general)
+    assert outside =~ "earlier"
+
+    assert answer(group, t88, "for 88") == [{@chat, "88"}]
+    assert answer(group, t77, "for 77") == [{@chat, "77"}]
+    assert answer(group, general, "for all") == [{@chat, nil}]
+
+    # One topic retired leaves the other as it is.
+    {:ok, retired} =
+      SalixStore.PrivacyCftBindings.get(group, connect["connect_id"], @chat <> "/77")
+
+    assert :ok = SalixIM.PrivacyCftRouter.retire(retired)
+    assert :none = SalixStore.PrivacyCftBindings.get(group, connect["connect_id"], @chat <> "/77")
+    assert answer(group, t88, "still here") == [{@chat, "88"}]
   end
 end

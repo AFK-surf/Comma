@@ -25,6 +25,8 @@ pub enum ScopeMode {
 pub struct ThemeScope {
   priv mode : () -> ScopeMode
   priv hue : () -> Option[comma_tokens::Theme]
+  // The ground of a card that stands in it, where the scope has one of its own (`card_ground`).
+  priv card : Option[() -> Int64]
   // Whether it is the shell's chrome: what stands on its ground is ink at some share of it (`chrome_inks`).
   priv chrome : () -> Bool
   // (a chrome scope's own light, dark and hue without its ink: what floats over it is a surface of its own)
@@ -71,9 +73,9 @@ let _theme_scope_registered : Bool = register_theme_scope()
 ///|
 /// A scope drawn as `mode` says, its neutrals on `hue` (None: on Comma's default greys, never the app's sample). `chrome`: the
 /// shell's chrome, whose words, icons, lines and lit rows are ink over the ground whatever that is (shell.css
-/// `.comma-chrome`).
-pub fn ThemeScope::new(mode : () -> ScopeMode, hue~ : () -> Option[comma_tokens::Theme] = fn() { None }, chrome~ : Bool = false) -> ThemeScope {
-  let s = ThemeScope::{ mode, hue, chrome: fn() { chrome }, plain: None, enter: enter_no_scope }
+/// `.comma-chrome`). `card`: the ground of its cards, where that is not a neutral of the hue.
+pub fn ThemeScope::new(mode : () -> ScopeMode, hue~ : () -> Option[comma_tokens::Theme] = fn() { None }, chrome~ : Bool = false, card? : () -> Int64) -> ThemeScope {
+  let s = ThemeScope::{ mode, hue, card, chrome: fn() { chrome }, plain: None, enter: enter_no_scope }
   s.enter = fn() -> (() -> Unit) { enter_scope(Some(s)) }
   if chrome {
     s.plain = Some(ThemeScope::new(mode, hue~))
@@ -87,7 +89,7 @@ pub fn ThemeScope::new(mode : () -> ScopeMode, hue~ : () -> Option[comma_tokens:
 pub fn ThemeScope::chrome_unless(over : () -> Bool) -> ThemeScope {
   let mode = fn() { if over() { if in_app_theme(is_dark) { ScopeMode::ScopeDark } else { ScopeMode::ScopeLight } } else { (shell_chrome.mode)() } }
   let hue = fn() { if over() { in_app_theme(theme_sample) } else { (shell_chrome.hue)() } }
-  let s = ThemeScope::{ mode, hue, chrome: fn() { !over() }, plain: Some(ThemeScope::new(mode, hue~)), enter: enter_no_scope }
+  let s = ThemeScope::{ mode, hue, card: None, chrome: fn() { !over() }, plain: Some(ThemeScope::new(mode, hue~)), enter: enter_no_scope }
   s.enter = fn() -> (() -> Unit) { enter_scope(Some(s)) }
   s
 }
@@ -137,6 +139,19 @@ pub fn in_app_theme[T](make : () -> T) -> T {
 /// The scope being made or run in now: None in the app's own theme.
 pub fn theme_scope_now() -> Option[ThemeScope] {
   scope_now.v
+}
+
+///|
+/// The ground of a card where it is asked: the scope's own, else `bg-popup-secondary`.
+pub fn card_ground() -> Int64 {
+  match scope_now.v {
+    Some(s) =>
+      match s.card {
+        Some(card) => card()
+        None => colors().bg_popup_secondary
+      }
+    None => colors().bg_popup_secondary
+  }
 }
 
 // (enters the scope without its chrome's ink, and answers how to leave it: around what floats over the chrome)

@@ -1,0 +1,2179 @@
+import "base64"
+import "fs"
+import "host_runtime"
+import "json"
+import "proc"
+import "thread"
+
+fn cu_test_parse(raw : String) -> json::JsonValue {
+  match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "invalid test json: " + e + " raw=" + raw)
+      json::JsonValue::JNull
+    }
+  }
+}
+
+fn cu_test_str(v : json::JsonValue, key : String) -> String {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn cu_test_bool(v : json::JsonValue, key : String) -> Bool {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+}
+
+fn cu_test_has(v : json::JsonValue, key : String) -> Bool {
+  json_has_field(v, key)
+}
+
+fn cu_test_find_python(w : World) -> Option[String] {
+  let candidates = if fs::is_windows() { ["python", "python3"] } else { ["python3", "python"] }
+  for cmd in candidates {
+    let opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Null,
+      stderr: proc::Stdio::Null,
+    }
+    match proc::start(w, [cmd, "--version"], opts) {
+      Ok(child) => {
+        let ok = match proc::child_wait_timeout(w, child, 5000) {
+          Ok(Some(proc::ExitStatus::Exited(0))) => true
+          _ => false
+        }
+        proc::child_close(w, child)
+        if ok {
+          return Some(cmd)
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  None
+}
+
+fn cu_test_write_text(w : World, path : String, content : String) -> Bool {
+  fs::write_atomic(w, path, content.to_bytes()) is Ok(())
+}
+
+fn cu_test_sample_png_bytes() -> Bytes {
+  // Valid PNG magic header + non-ASCII/NUL binary bytes to verify lossless binary round-trip.
+  let b = Bytes::new(24)
+  let raw : Array[Int] = [
+    137, 80, 78, 71, 13, 10, 26, 10,
+    0, 0, 0, 13, 73, 72, 68, 82,
+    255, 128, 0, 1, 254, 17, 34, 51,
+  ]
+  let mut i = 0
+  while i < raw.length() {
+    b[i] = raw[i].to_byte()
+    i = i + 1
+  }
+  b
+}
+
+test "S7: mode_help, aliases, Comma self-target refusal, Windows key normalization, unsupported matrix, and tree diff" (w : World) {
+  let cfg = default_connector_config()
+  let mgr = live_control_daemon_manager_new()
+
+  // 1. macOS mode_help: background, physical (virtual_desktop: false), invalid mode/virtual_desktop
+  let h_mac = computer_use_handle_for_test(
+    mgr,
+    ComputerUseTestConfig::{
+      ..default_computer_use_test_config("macos"),
+      helper_available_override: Some(false),
+    },
+    None,
+  )
+  let mh_bg = execute_computer_use(w, cfg, h_mac, cu_test_parse("{\"action\":\"mode_help\"}"))
+  assert(cu_test_bool(mh_bg, "ok"), "macOS mode_help default failed")
+  assert(cu_test_str(mh_bg, "mode") == "background", "expected background mode")
+  assert(cu_test_str(mh_bg, "help").contains("ComputerUse background mode"), "macOS background help header mismatch")
+  assert(cu_test_str(mh_bg, "help").contains("press_global_key"), "macOS background help should include press_global_key")
+
+  let mh_phys = execute_computer_use(
+    w,
+    cfg,
+    h_mac,
+    cu_test_parse("{\"action\":\"mode_help\",\"args\":{\"virtual_desktop\":false}}"),
+  )
+  assert(cu_test_bool(mh_phys, "ok"), "macOS physical mode_help failed")
+  assert(cu_test_str(mh_phys, "help").contains("Physical-screen"), "macOS physical help should mention Physical-screen: " + cu_test_str(mh_phys, "help"))
+
+  let mh_bad_mode = execute_computer_use(
+    w,
+    cfg,
+    h_mac,
+    cu_test_parse("{\"action\":\"mode_help\",\"args\":{\"mode\":\"foreground\"}}"),
+  )
+  assert(!cu_test_bool(mh_bad_mode, "ok"), "foreground mode should be rejected")
+  assert(cu_test_str(mh_bad_mode, "error").contains("background"), "unexpected mode error: " + cu_test_str(mh_bad_mode, "error"))
+
+  let mh_bad_vd = execute_computer_use(
+    w,
+    cfg,
+    h_mac,
+    cu_test_parse("{\"action\":\"mode_help\",\"args\":{\"virtual_desktop\":\"no\"}}"),
+  )
+  assert(!cu_test_bool(mh_bad_vd, "ok"), "non-bool virtual_desktop should be rejected")
+
+  // 2. Windows mode_help works without driver installed
+  let h_win = computer_use_handle_for_test(
+    mgr,
+    ComputerUseTestConfig::{
+      ..default_computer_use_test_config("windows"),
+      helper_app: "C:\\missing\\cua-driver.exe",
+      helper_available_override: Some(false),
+    },
+    None,
+  )
+  let mh_win = execute_computer_use(w, cfg, h_win, cu_test_parse("{\"action\":\"mode_help\"}"))
+  assert(cu_test_bool(mh_win, "ok"), "Windows mode_help must succeed without driver")
+  assert(cu_test_str(mh_win, "mode") == "background", "Windows mode_help mode mismatch")
+  assert(cu_test_str(mh_win, "help").contains("Start-Process"), "Windows help mismatch")
+  assert(!cu_test_str(mh_win, "help").contains("press_global_key"), "Windows help must omit macOS-only press_global_key")
+
+  // 3. Action hyphen/trim normalization
+  assert(normalize_computer_use_action("left-click") == "left_click", "left-click normalization")
+  assert(normalize_computer_use_action("  permissions-status  ") == "permissions_status", "permissions-status normalization")
+  assert(normalize_computer_use_action("get-app-state") == "get_app_state", "get-app-state normalization")
+  assert(normalize_computer_use_action("list-applications") == "list_applications", "list-applications normalization")
+  assert(normalize_computer_use_action("open-permission-flow") == "open_permission_flow", "open-permission-flow normalization")
+
+  // 4. Comma self-target refusal
+  let self_targets : Array[String] = [
+    "{\"app\":\"Comma\"}",
+    "{\"app\":\"Comma.app\"}",
+    "{\"app\":\"C:\\\\Program Files\\\\Comma\\\\Comma.exe\"}",
+    "{\"app\":\"surf.cue.comma.app\"}",
+    "{\"apps\":[\"Notepad\",\"Comma Staging\"]}",
+  ]
+  for raw_arg in self_targets {
+    match comma_self_target_error(cu_test_parse(raw_arg)) {
+      Some(msg) => assert(msg.contains("Comma"), "self-target error should mention Comma: " + msg)
+      None => assert(false, "expected self-target refusal for: " + raw_arg)
+    }
+  }
+  assert(comma_self_target_error(cu_test_parse("{\"app\":\"Notepad\"}")) is None, "Notepad must not be refused")
+
+  // 5. Windows key normalization
+  let k1 = windows_keys("cmd+a")
+  assert(k1.length() == 2 && k1[0] == "ctrl" && k1[1] == "a", "cmd+a normalization failed")
+  let k2 = windows_keys("option+return")
+  assert(k2.length() == 2 && k2[0] == "alt" && k2[1] == "enter", "option+return normalization failed")
+  let k3 = windows_keys("control+shift+esc")
+  assert(k3.length() == 3 && k3[0] == "ctrl" && k3[1] == "shift" && k3[2] == "escape", "control+shift+esc failed")
+
+  // 6. Windows unsupported action matrix (including whole-batch pre-check)
+  assert(windows_unsupported("hover", cu_test_parse("{}")) is Some(_), "hover must be unsupported on Windows")
+  assert(windows_unsupported("press_global_key", cu_test_parse("{}")) is Some(_), "press_global_key unsupported")
+  assert(windows_unsupported("point_to_ask", cu_test_parse("{}")) is Some(_), "point_to_ask unsupported")
+  assert(windows_unsupported("right_click", cu_test_parse("{}")) is Some(_), "right_click unsupported")
+  assert(windows_unsupported("double_click", cu_test_parse("{}")) is Some(_), "double_click unsupported")
+  assert(
+    windows_unsupported("click", cu_test_parse("{\"element_index\":1,\"button\":\"right\"}")) is Some(_),
+    "click button=right unsupported",
+  )
+  assert(
+    windows_unsupported("click", cu_test_parse("{\"element_index\":1,\"clicks\":2}")) is Some(_),
+    "click clicks=2 unsupported",
+  )
+  assert(
+    windows_unsupported("click", cu_test_parse("{\"element_index\":1,\"modifiers\":[\"shift\"]}")) is Some(_),
+    "click modifiers unsupported",
+  )
+  assert(
+    windows_unsupported("scroll", cu_test_parse("{\"direction\":\"down\"}")) is Some(_),
+    "scroll without element_index unsupported",
+  )
+  assert(
+    windows_unsupported("scroll", cu_test_parse("{\"element_index\":3,\"direction\":\"down\"}")) is None,
+    "scroll with element_index should be allowed",
+  )
+  match windows_unsupported(
+    "actions",
+    cu_test_parse("{\"steps\":[{\"op\":\"click\",\"element_index\":1},{\"op\":\"hover\",\"element_index\":2}]}"),
+  ) {
+    Some(msg) => assert(msg.contains("steps[1]:"), "batch pre-check should name failing step index: " + msg)
+    None => assert(false, "batch with hover step must be rejected upfront")
+  }
+
+  // 7. Tree diff threshold & formatting
+  assert(cu_format_tree_diff("a\nb\nc", "a\nb\nd") is None, "short tree <= 15 lines should not diff")
+  let before_lines : Array[String] = []
+  let after_lines : Array[String] = []
+  let mut li = 0
+  while li < 20 {
+    before_lines.push("line-" + li.to_string())
+    after_lines.push(if li == 10 { "line-10-updated" } else { "line-" + li.to_string() })
+    li = li + 1
+  }
+  let before_tree = cu_join_non_empty(before_lines, "\n")
+  let after_tree = cu_join_non_empty(after_lines, "\n")
+  match cu_format_tree_diff(before_tree, after_tree) {
+    Some(d) => {
+      assert(d.contains("lines unchanged"), "diff should collapse unchanged prefix/suffix: " + d)
+      assert(d.contains("- line-10") && d.contains("+ line-10-updated"), "diff should show changed line: " + d)
+    }
+    None => assert(false, "expected compact diff for 1-line edit in 20-line tree")
+  }
+  let totally_new : Array[String] = []
+  let mut ni = 0
+  while ni < 20 {
+    totally_new.push("other-" + ni.to_string())
+    ni = ni + 1
+  }
+  assert(
+    cu_format_tree_diff(before_tree, cu_join_non_empty(totally_new, "\n")) is None,
+    "large diff >= 60% should fall back to full tree",
+  )
+
+  h_mac.shutdown(w)
+  h_win.shutdown(w)
+}
+
+test "S7: path & readiness resolution, Windows JSON path escaping, Linux refusal, script refusal, scope gate, and generation isolation" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-paths-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sep_win = fs::is_windows()
+  let fake_driver = join_for_platform(tmp, "cua-driver.exe", sep_win)
+  assert(cu_test_write_text(w, fake_driver, "stub"), "write fake driver")
+  let fake_mac_app = join_for_platform(tmp, "Comma Computer Use.app", sep_win)
+  assert(fs::create_dir_all(w, fake_mac_app) is Ok(()), "mkdir fake mac app")
+
+  let cfg = default_connector_config()
+  let empty_env : Map[String, String] = Map::new()
+
+  // 1. Windows driver readiness via COMMA_CUA_DRIVER (regular file = ready; dir = not ready)
+  let win_env : Map[String, String] = Map::new()
+  win_env.set("COMMA_CUA_DRIVER", fake_driver)
+  let res_win = resolve_instance_computer_use(cfg, win_env, "", "windows")
+  assert(res_win.available, "Windows driver regular file must be available")
+  assert(res_win.helper_app == fake_driver, "Windows helper_app mismatch")
+  assert(host_computer_use_ready_for_config_with_env(cfg, win_env, "", "windows"), "host readiness true for Windows file")
+
+  let win_dir_env : Map[String, String] = Map::new()
+  win_dir_env.set("COMMA_CUA_DRIVER", fake_mac_app)
+  assert(
+    !host_computer_use_ready_for_config_with_env(cfg, win_dir_env, "", "windows"),
+    "Windows readiness must reject directory as driver",
+  )
+
+  // 2. macOS helper readiness via SALIX_COMPUTER_USE_HELPER_APP (dir = ready; regular file = not ready)
+  let mac_env : Map[String, String] = Map::new()
+  mac_env.set("SALIX_COMPUTER_USE_HELPER_APP", fake_mac_app)
+  assert(host_computer_use_ready_for_config_with_env(cfg, mac_env, "", "macos"), "host readiness true for macOS .app dir")
+  let mac_file_env : Map[String, String] = Map::new()
+  mac_file_env.set("SALIX_COMPUTER_USE_HELPER_APP", fake_driver)
+  assert(!host_computer_use_ready_for_config_with_env(cfg, mac_file_env, "", "macos"), "macOS readiness rejects plain file")
+
+  // 3. Linux always reports unavailable; mode_help succeeds; status returns explicit refusal
+  assert(!host_computer_use_ready_for_config_with_env(cfg, mac_env, "", "linux"), "Linux must not report ready")
+  let mgr = live_control_daemon_manager_new()
+  let h_linux = computer_use_handle_for_test(mgr, default_computer_use_test_config("linux"), None)
+  let lin_help = execute_computer_use(w, cfg, h_linux, cu_test_parse("{\"action\":\"mode_help\"}"))
+  assert(cu_test_bool(lin_help, "ok"), "Linux mode_help must succeed")
+  let lin_status = execute_computer_use(w, cfg, h_linux, cu_test_parse("{\"action\":\"status\"}"))
+  assert(!cu_test_bool(lin_status, "ok"), "Linux status must refuse")
+  assert(
+    cu_test_str(lin_status, "error") == "computer_use is only supported on macOS",
+    "Linux refusal mismatch: " + cu_test_str(lin_status, "error"),
+  )
+
+  // 4. Windows backslash path JSON-escaping regression
+  let win_path = "C:\\Users\\runner\\AppData\\Local\\Temp\\cu-test\\cua-driver.exe"
+  let escaped_json = "{\"action\":\"status\",\"path\":" + host_runtime::stringify_ecma_json(json::JsonValue::JStr(win_path)) + "}"
+  let parsed_win = cu_test_parse(escaped_json)
+  assert(cu_test_str(parsed_win, "path") == win_path, "Windows path JSON round-trip must preserve backslashes")
+  let h_win_missing = computer_use_handle_for_test(
+    mgr,
+    ComputerUseTestConfig::{
+      ..default_computer_use_test_config("windows"),
+      helper_app: win_path,
+      helper_available_override: Some(false),
+    },
+    None,
+  )
+  let miss_res = execute_computer_use(w, cfg, h_win_missing, cu_test_parse("{\"action\":\"status\"}"))
+  assert(!cu_test_bool(miss_res, "ok"), "missing Windows driver must refuse")
+  assert(cu_test_str(miss_res, "error").contains(win_path), "missing driver error should include driver path")
+
+  // 5. action="script" validation & explicit Pion refusal (no silent Node fallback)
+  let sc_empty = execute_computer_use(w, cfg, h_linux, cu_test_parse("{\"action\":\"script\",\"args\":{}}"))
+  assert(!cu_test_bool(sc_empty, "ok") && cu_test_str(sc_empty, "error").contains("'code'"), "empty script should fail")
+  let sc_refuse = execute_computer_use(w, cfg, h_linux, cu_test_parse("{\"action\":\"script\",\"args\":{\"code\":\"1+1\"}}"))
+  assert(
+    !cu_test_bool(sc_refuse, "ok") && cu_test_str(sc_refuse, "error").contains("not supported in Pion station"),
+    "script refusal mismatch: " + cu_test_str(sc_refuse, "error"),
+  )
+
+  // 6. Scope gate denies computer_use in local_file_read mode
+  let ro_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let ro_reply = dispatch_request(w, ro_cfg, "req-ro-1", "computer_use", cu_test_parse("{\"action\":\"mode_help\"}"))
+  let ro_json = cu_test_parse(host_runtime::encode_message_json(ro_reply))
+  assert(cu_test_str(ro_json, "type") == "error", "local_file_read scope must reject computer_use")
+  assert(
+    cu_test_str(ro_json, "error") == "computer_use: method \"computer_use\" is not permitted for a local_file_read station",
+    "unexpected scope error: " + cu_test_str(ro_json, "error"),
+  )
+
+  // 7. Stale generation is refused immediately
+  h_linux.begin_connection(10L)
+  let stale = execute_computer_use_with_context(
+    w,
+    cfg,
+    h_linux,
+    None,
+    AtomicInt::new(0),
+    None,
+    9L,
+    cu_test_parse("{\"action\":\"mode_help\"}"),
+  )
+  assert(!cu_test_bool(stale, "ok"), "stale origin_gen must be refused")
+  assert(cu_test_str(stale, "error").contains("closed"), "stale gen error mismatch: " + cu_test_str(stale, "error"))
+  let live = execute_computer_use_with_context(
+    w,
+    cfg,
+    h_linux,
+    None,
+    AtomicInt::new(0),
+    None,
+    10L,
+    cu_test_parse("{\"action\":\"mode_help\"}"),
+  )
+  assert(cu_test_bool(live, "ok"), "matching origin_gen must succeed")
+
+  h_linux.shutdown(w)
+  h_win_missing.shutdown(w)
+  let _ = empty_env
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S7: bounded expiring screenshot store and read_image invariants" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-imgs-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let clock = AtomicInt::new(0)
+  let mgr = live_control_daemon_manager_new()
+  let h = computer_use_handle_for_test(
+    mgr,
+    ComputerUseTestConfig::{
+      ..default_computer_use_test_config("linux"),
+      runtime_dir: tmp,
+      clock_now_override: Some(clock),
+    },
+    None,
+  )
+  let cfg = default_connector_config()
+  let base_ts = h.now_ms(w)
+
+  // 1. Store valid PNG bytes with non-ASCII / NUL bytes and read back verbatim
+  let png = cu_test_sample_png_bytes()
+  let stored = match cu_store_image_bytes(w, h.images_lock, tmp, base_ts, png, "image/png", 640L, 480L) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "cu_store_image_bytes failed: " + e)
+      json::JsonValue::JNull
+    }
+  }
+  assert(cu_test_bool(stored, "ok"), "stored ok")
+  let img_path = cu_test_str(stored, "image_path")
+  assert(img_path.starts_with("capture-") && img_path.ends_with(".png"), "unexpected image_path: " + img_path)
+  assert(cu_test_str(stored, "inline_image_base64") == base64::encode(png), "inline_image_base64 mismatch")
+
+  let read_req = "{\"action\":\"read_image\",\"args\":{\"path\":" + host_runtime::stringify_ecma_json(json::JsonValue::JStr(img_path)) + "}}"
+  let read_res = execute_computer_use(w, cfg, h, cu_test_parse(read_req))
+  assert(cu_test_bool(read_res, "ok"), "read_image failed: " + cu_test_str(read_res, "error"))
+  assert(cu_test_str(read_res, "image_base64") == base64::encode(png), "read_image binary round-trip mismatch")
+
+  // 2. Large (>512 KiB) screenshot omits inline_image_base64 but read_image still returns it
+  let big_len = COMPUTER_USE_INLINE_IMAGE_MAX_BYTES + 1024
+  let big_bytes = Bytes::new(big_len)
+  big_bytes[0] = 255.to_byte()
+  big_bytes[1] = 216.to_byte()
+  let stored_big = match cu_store_image_bytes(w, h.images_lock, tmp, base_ts, big_bytes, "image/jpeg", 1280L, 720L) {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, "store big jpeg failed: " + e)
+      json::JsonValue::JNull
+    }
+  }
+  assert(!cu_test_has(stored_big, "inline_image_base64"), "images > 512 KiB must omit inline_image_base64")
+  let big_name = cu_test_str(stored_big, "image_path")
+  assert(big_name.ends_with(".jpg"), "jpeg extension mismatch: " + big_name)
+  let read_big = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"read_image\",\"args\":{\"path\":" + host_runtime::stringify_ecma_json(json::JsonValue::JStr(big_name)) + "}}"),
+  )
+  assert(cu_test_bool(read_big, "ok"), "read_image big jpeg failed")
+
+  // 3. Reject invalid mime, >5 MiB, path traversal, and foreign filenames
+  assert(cu_store_image_bytes(w, h.images_lock, tmp, base_ts, png, "image/svg+xml", 10L, 10L) is Err(_), "svg mime must be rejected")
+  let too_big = Bytes::new(COMPUTER_USE_IMAGE_MAX_BYTES + 1)
+  assert(cu_store_image_bytes(w, h.images_lock, tmp, base_ts, too_big, "image/png", 10L, 10L) is Err(_), ">5 MiB must be rejected")
+
+  let trav = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"read_image\",\"args\":{\"path\":\"../capture-1.png\"}}"))
+  assert(!cu_test_bool(trav, "ok"), "path traversal must be rejected")
+  let foreign = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"read_image\",\"args\":{\"path\":\"secret.png\"}}"))
+  assert(!cu_test_bool(foreign, "ok"), "foreign filename must be rejected")
+
+  // 4. Deterministic TTL expiry via clock_now_override (+16 min)
+  clock.store(16 * 60 * 1000)
+  let expired = execute_computer_use(w, cfg, h, cu_test_parse(read_req))
+  assert(!cu_test_bool(expired, "ok"), "expired screenshot must not be readable")
+  assert(cu_test_str(expired, "error").contains("expired"), "expected expired error: " + cu_test_str(expired, "error"))
+
+  h.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S7: Windows mock MCP cua-driver E2E (actions, escalation, diff, hold-cancel wait, isolation, crash self-heal, cancel)" (w : World) {
+  let py = match cu_test_find_python(w) {
+    Some(p) => p
+    None => return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-win-e2e-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sep_win = fs::is_windows()
+  let script_path = join_for_platform(tmp, "mock_cua_driver.py", sep_win)
+  let log_path = join_for_platform(tmp, "calls.jsonl", sep_win)
+  let pid_path = join_for_platform(tmp, "driver.pid", sep_win)
+  let png_b64 = base64::encode(cu_test_sample_png_bytes())
+
+  let py_src =
+  "import sys, os, json, time\n" +
+  "LOG_PATH = sys.argv[1]\n" +
+  "PID_PATH = sys.argv[2]\n" +
+  "PNG_B64 = sys.argv[3]\n" +
+  "with open(PID_PATH, 'w', encoding='utf-8') as f:\n" +
+  "    f.write(str(os.getpid()))\n" +
+  "state_seq = 0\n" +
+  "def log_ev(obj):\n" +
+  "    with open(LOG_PATH, 'a', encoding='utf-8') as f:\n" +
+  "        f.write(json.dumps(obj) + '\\n')\n" +
+  "def send(obj):\n" +
+  "    sys.stdout.write(json.dumps(obj) + '\\n')\n" +
+  "    sys.stdout.flush()\n" +
+  "for raw in sys.stdin:\n" +
+  "    raw = raw.strip()\n" +
+  "    if not raw:\n" +
+  "        continue\n" +
+  "    msg = json.loads(raw)\n" +
+  "    method = msg.get('method', '')\n" +
+  "    mid = msg.get('id')\n" +
+  "    if method == 'initialize':\n" +
+  "        log_ev({'kind': 'initialize', 'pid': os.getpid()})\n" +
+  "        send({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': '2025-03-26', 'serverInfo': {'name': 'local', 'version': '1'}, 'capabilities': {'tools': {}}}})\n" +
+  "        continue\n" +
+  "    if method == 'notifications/initialized':\n" +
+  "        log_ev({'kind': 'initialized', 'pid': os.getpid()})\n" +
+  "        continue\n" +
+  "    if method == 'tools/call':\n" +
+  "        params = msg.get('params', {})\n" +
+  "        name = params.get('name', '')\n" +
+  "        args = params.get('arguments', {})\n" +
+  "        log_ev({'kind': 'tool', 'name': name, 'args': args, 'pid': os.getpid()})\n" +
+  "        if name == 'start_session':\n" +
+  "            send({'jsonrpc': '2.0', 'id': mid, 'result': {'structuredContent': {'ok': True}, 'content': [{'type': 'text', 'text': 'session started'}]}})\n" +
+  "        elif name == 'end_session':\n" +
+  "            send({'jsonrpc': '2.0', 'id': mid, 'result': {'structuredContent': {'ok': True}, 'content': [{'type': 'text', 'text': 'session ended'}]}})\n" +
+  "        elif name == 'list_apps':\n" +
+  "            apps = [\n" +
+  "                {'name': 'Notepad', 'pid': 101, 'bundle_id': 'notepad.exe', 'window_count': 2},\n" +
+  "                {'name': 'Comma', 'pid': 202, 'bundle_id': 'comma.exe', 'window_count': 1},\n" +
+  "            ]\n" +
+  "            send({'jsonrpc': '2.0', 'id': mid, 'result': {'structuredContent': {'apps': apps}, 'content': []}})\n" +
+  "        elif name == 'list_windows':\n" +
+  "            wins = [\n" +
+  "                {'window_id': 9002, 'title': 'Second - Notepad', 'z_index': 2},\n" +
+  "                {'window_id': 9001, 'title': 'Draft - Notepad', 'z_index': 0},\n" +
+  "            ]\n" +
+  "            send({'jsonrpc': '2.0', 'id': mid, 'result': {'structuredContent': {'windows': wins}, 'content': []}})\n" +
+  "        elif name == 'get_window_state':\n" +
+  "            state_seq += 1\n" +
+  "            inc_ss = bool(args.get('include_screenshot', False))\n" +
+  "            wid = args.get('window_id', 9001)\n" +
+  "            if wid == 9002:\n" +
+  "                elems = [{'element_index': 1, 'element_token': 'tok-sparse', 'actions': ['invoke']}]\n" +
+  "                tree = '[1] SparseCanvas'\n" +
+  "            else:\n" +
+  "                lines = ['[0] Window Draft - Notepad'] + [f'[{i}] Item {i}' for i in range(1, 20)]\n" +
+  "                if state_seq >= 2:\n" +
+  "                    lines[5] = f'[5] Item 5 updated-{state_seq}'\n" +
+  "                tree = '\\n'.join(lines)\n" +
+  "                elems = [\n" +
+  "                    {'element_index': 1, 'element_token': 'tok-btn', 'actions': ['invoke'], 'screenshot_frame': {'x': 10, 'y': 20, 'width': 40, 'height': 20}},\n" +
+  "                    {'element_index': 2, 'element_token': 'tok-combo', 'actions': ['expand'], 'screenshot_frame': {'x': 60, 'y': 20, 'width': 40, 'height': 20}},\n" +
+  "                    {'element_index': 3, 'element_token': 'tok-input', 'actions': ['set_value'], 'screenshot_frame': {'x': 10, 'y': 60, 'width': 120, 'height': 24}},\n" +
+  "                    {'element_index': 4, 'element_token': 'tok-esc', 'actions': ['invoke'], 'screenshot_frame': {'x': 10, 'y': 100, 'width': 40, 'height': 20}},\n" +
+  "                ]\n" +
+  "            content = []\n" +
+  "            sc = {\n" +
+  "                'window_title': 'Draft - Notepad' if wid == 9001 else 'Second - Notepad',\n" +
+  "                'app_name': 'Notepad',\n" +
+  "                'capture_id': f'cap-{state_seq}',\n" +
+  "                'tree_markdown': tree,\n" +
+  "                'elements': elems,\n" +
+  "            }\n" +
+  "            if inc_ss:\n" +
+  "                sc['screenshot_width'] = 800\n" +
+  "                sc['screenshot_height'] = 600\n" +
+  "                content.append({'type': 'image', 'data': PNG_B64, 'mimeType': 'image/png'})\n" +
+  "            send({'jsonrpc': '2.0', 'id': mid, 'result': {'structuredContent': sc, 'content': content}})\n" +
+  "        elif name == 'perform_action':\n" +
+  "            tok = args.get('element_token', '')\n" +
+  "            dm = args.get('delivery_mode', '')\n" +
+  "            if tok == 'tok-combo' and args.get('action') == 'expand' and dm != 'foreground':\n" +
+  "                send({'jsonrpc': '2.0', 'id': mid, 'result': {'isError': True, 'structuredContent': {'error': {'message': 'expand failed'}}, 'content': []}})\n" +
+  "            elif tok == 'tok-esc' and dm == 'auto':\n" +
+  "                send({'jsonrpc': '2.0', 'id': mid, 'result': {'isError': True, 'structuredContent': {'escalation': {'target': 'foreground'}, 'error': {'message': 'needs fg'}}, 'content': []}})\n" +
+  "            else:\n" +
+  "                send({'jsonrpc': '2.0', 'id': mid, 'result': {'structuredContent': {'ok': True}, 'content': []}})\n" +
+  "        elif name == 'type_text':\n" +
+  "            txt = args.get('text', '')\n" +
+  "            if txt == '__CRASH__':\n" +
+  "                sys.exit(1)\n" +
+  "            if txt == '__HANG__':\n" +
+  "                time.sleep(30)\n" +
+  "                send({'jsonrpc': '2.0', 'id': mid, 'result': {'structuredContent': {'ok': True}, 'content': []}})\n" +
+  "            elif txt == '__FAIL_STEP__':\n" +
+  "                send({'jsonrpc': '2.0', 'id': mid, 'result': {'isError': True, 'structuredContent': {'error': {'message': 'injected step failure'}}, 'content': []}})\n" +
+  "            else:\n" +
+  "                send({'jsonrpc': '2.0', 'id': mid, 'result': {'structuredContent': {'ok': True}, 'content': []}})\n" +
+  "        else:\n" +
+  "            send({'jsonrpc': '2.0', 'id': mid, 'result': {'structuredContent': {'ok': True}, 'content': []}})\n"
+
+  assert(cu_test_write_text(w, script_path, py_src), "write mock_cua_driver.py")
+
+  let clock = AtomicInt::new(0)
+  let dc = desktop_control_handle_new()
+  let mgr = live_control_daemon_manager_new()
+  let driver_argv : Array[String] = [py, "-u", script_path, log_path, pid_path, png_b64]
+  let h = computer_use_handle_for_test(
+    mgr,
+    ComputerUseTestConfig::{
+      ..default_computer_use_test_config("windows"),
+      helper_app: script_path,
+      runtime_dir: tmp,
+      helper_available_override: Some(true),
+      win_driver_argv: driver_argv.to_imm(),
+      clock_now_override: Some(clock),
+      timeouts: ComputerUseTimeouts::{
+        connect_ms: 2000L,
+        control_ms: 2000L,
+        action_ms: 8000L,
+        win_init_ms: 5000L,
+        win_idle_ms: 15L * 60L * 1000L,
+      },
+    },
+    Some(dc),
+  )
+  let cfg = default_connector_config()
+
+  // 1. status & permissions_status work without spawning a session
+  let st = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"status\"}"))
+  assert(cu_test_bool(st, "ok"), "Windows status failed: " + cu_test_str(st, "error"))
+  assert(cu_test_str(st, "text").contains("Windows"), "Windows status text mismatch")
+
+  // 2. list_apps
+  let apps = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"list_apps\"}"))
+  assert(cu_test_bool(apps, "ok"), "list_apps failed: " + cu_test_str(apps, "error"))
+  assert(cu_test_str(apps, "text").contains("Notepad"), "list_apps should include Notepad")
+
+  // 3. get_app_state auto-starts session for sid-A, selects lowest z_index window (9001), returns help + screenshot
+  let s1 = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"get_app_state\",\"session_id\":\"sid-A\",\"args\":{\"app\":\"Notepad\"}}"),
+  )
+  assert(cu_test_bool(s1, "ok"), "get_app_state failed: " + cu_test_str(s1, "error"))
+  assert(cu_test_bool(s1, "auto_started"), "expected auto_started=true on first get_app_state")
+  assert(cu_test_str(s1, "help").contains("Start-Process"), "expected Windows help on auto-start")
+  assert(cu_test_str(s1, "text").contains("Snapshot: w1"), "expected Snapshot: w1")
+  assert(cu_test_str(s1, "text").contains("<app_state>"), "first snapshot should contain full <app_state>")
+  assert(cu_test_str(s1, "inline_image_base64") == png_b64, "initial get_app_state should include screenshot")
+
+  // 4. Single-owner session isolation: sid-B cannot act on or stop sid-A's session
+  let iso_act = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"click\",\"session_id\":\"sid-B\",\"args\":{\"snapshot_id\":\"w1\",\"element_index\":1}}"),
+  )
+  assert(!cu_test_bool(iso_act, "ok") && cu_test_str(iso_act, "error").contains("another session"), "sid-B click must be blocked")
+  let iso_stop = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"end\",\"session_id\":\"sid-B\"}"))
+  assert(!cu_test_bool(iso_stop, "ok") && cu_test_str(iso_stop, "error").contains("another session"), "sid-B end must be blocked")
+
+  // 5. click element + tree diff on second snapshot
+  let c1 = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"click\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"element_index\":1}}"),
+  )
+  assert(cu_test_bool(c1, "ok"), "click elem 1 failed: " + cu_test_str(c1, "error"))
+  assert(cu_test_str(c1, "text").contains("<app_state_diff base=\"w1\">"), "expected compact tree diff against w1: " + cu_test_str(c1, "text"))
+
+  // 6. ExpandCollapse fallback (elem 2 has only 'expand', fails in auto -> retries foreground) + foreground escalation (elem 4)
+  let c2 = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"click\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"element_index\":2,\"full\":true}}"),
+  )
+  assert(cu_test_bool(c2, "ok"), "expand fallback failed: " + cu_test_str(c2, "error"))
+  assert(cu_test_str(c2, "text").contains("<app_state>"), "full:true must return full <app_state>")
+
+  let c4 = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"click\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"element_index\":4}}"),
+  )
+  assert(cu_test_bool(c4, "ok"), "foreground escalation failed: " + cu_test_str(c4, "error"))
+
+  // 7. Coordinate click, set_value, press_key (combo & single), scroll, drag, perform_secondary_action
+  let coord = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"click\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"x\":25,\"y\":30}}"),
+  )
+  assert(cu_test_bool(coord, "ok"), "coordinate click failed: " + cu_test_str(coord, "error"))
+
+  let sv = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"set_value\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"element_index\":3,\"value\":\"hello\"}}"),
+  )
+  assert(cu_test_bool(sv, "ok"), "set_value failed: " + cu_test_str(sv, "error"))
+
+  let pk_combo = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"press_key\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"key\":\"cmd+s\"}}"),
+  )
+  assert(cu_test_bool(pk_combo, "ok"), "press_key combo failed: " + cu_test_str(pk_combo, "error"))
+
+  let pk_single = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"press_key\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"key\":\"esc\"}}"),
+  )
+  assert(cu_test_bool(pk_single, "ok"), "press_key single failed: " + cu_test_str(pk_single, "error"))
+
+  let sc = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"scroll\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"element_index\":1,\"direction\":\"down\",\"by\":\"page\"}}"),
+  )
+  assert(cu_test_bool(sc, "ok"), "scroll failed: " + cu_test_str(sc, "error"))
+
+  let dr = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"drag\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"from_x\":10,\"from_y\":20,\"to_x\":50,\"to_y\":60}}"),
+  )
+  assert(cu_test_bool(dr, "ok"), "drag failed: " + cu_test_str(dr, "error"))
+
+  let sec = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"perform_secondary_action\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"element_index\":1,\"action\":\"invoke\"}}"),
+  )
+  assert(cu_test_bool(sec, "ok"), "perform_secondary_action failed: " + cu_test_str(sec, "error"))
+
+  // 8. Sparse window (window_id=9002 has <=3 elements) triggers auto-screenshot on click even when screenshot not passed
+  let s_sparse = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"get_app_state\",\"session_id\":\"sid-A\",\"args\":{\"app\":\"Notepad\",\"window_title\":\"Second\",\"screenshot\":false}}"),
+  )
+  assert(cu_test_bool(s_sparse, "ok"), "sparse get_app_state failed")
+  assert(!cu_test_has(s_sparse, "image_path"), "screenshot:false must suppress sparse auto-screenshot")
+  // Extract sparse snapshot id ("w...")
+  let stxt = cu_test_str(s_sparse, "text")
+  let p_idx = stxt.index_of("Snapshot: ")
+  let p_end = stxt.index_of(")\n")
+  let sparse_snap = stxt.slice(p_idx + 10, p_end)
+  let c_sparse = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse(
+      "{\"action\":\"click\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":" +
+      host_runtime::stringify_ecma_json(json::JsonValue::JStr(sparse_snap)) +
+      ",\"element_index\":1}}",
+    ),
+  )
+  assert(cu_test_bool(c_sparse, "ok"), "sparse click failed")
+  assert(cu_test_has(c_sparse, "image_path"), "sparse tree <= 3 elements must auto-attach screenshot")
+
+  // 9. actions batch: partial failure recovery returns completed count + refreshed state
+  let batch_fail = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse(
+      "{\"action\":\"actions\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"steps\":[" +
+      "{\"op\":\"click\",\"element_index\":1}," +
+      "{\"op\":\"type_text\",\"text\":\"__FAIL_STEP__\"}" +
+      "]}}",
+    ),
+  )
+  assert(cu_test_bool(batch_fail, "ok"), "partial batch failure after step 1 must return ok=true with settled state")
+  assert(
+    cu_test_str(batch_fail, "text").contains("Batch stopped at step 2/2 (type_text): injected step failure\nCompleted 1/2 steps."),
+    "missing partial failure prefix: " + cu_test_str(batch_fail, "text"),
+  )
+  assert(cu_test_str(batch_fail, "text").contains("Snapshot: w"), "partial failure should include refreshed window state")
+
+  // 10. actions wait step interrupted promptly by desktop hold (user_took_control + clears snapshots)
+  let w_hold = w
+  let dc_hold = dc
+  let hold_job = fn() {
+    let ch : Channel[Int] = Channel::new(1)
+    let _ = ch.recv_timeout(120L)
+    dc_hold.set_held(true)
+  }
+  let hold_th = match thread::start(move hold_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn hold thread failed: " + e.to_string())
+      return
+    }
+  }
+  let t0 = proc::monotonic_ms(w_hold)
+  let wait_res = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse(
+      "{\"action\":\"actions\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"steps\":[{\"op\":\"wait\",\"ms\":4000}]}}",
+    ),
+  )
+  let elapsed = proc::monotonic_ms(w_hold) - t0
+  hold_th.join()
+  assert(!cu_test_bool(wait_res, "ok"), "held wait must fail")
+  assert(cu_test_str(wait_res, "error_code") == COMPUTER_USE_USER_TOOK_CONTROL_CODE, "expected user_took_control code")
+  assert(elapsed < 2000L, "wait step should abort promptly on hold, took " + elapsed.to_string() + "ms")
+
+  // Snapshot w1 was cleared on hold -> must prompt get_app_state again once hold clears
+  // Also verify start while held succeeds after ending previous session, with held_by_person: true
+  let end_while_held = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"end\",\"session_id\":\"sid-A\"}"))
+  assert(cu_test_bool(end_while_held, "ok"), "end while held must succeed")
+  let start_held = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"sid-A\"}"))
+  assert(cu_test_bool(start_held, "ok") && cu_test_bool(start_held, "held_by_person"), "start while held must flag held_by_person")
+  dc.set_held(false)
+
+  // Snapshot w1 was cleared on hold -> must prompt get_app_state again
+  let stale_snap = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"click\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":\"w1\",\"element_index\":1}}"),
+  )
+  assert(!cu_test_bool(stale_snap, "ok") && cu_test_str(stale_snap, "error").contains("no longer known"), "hold must clear snapshots")
+
+  // Refresh snapshot for crash & cancel tests
+  let s_ref = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse("{\"action\":\"get_app_state\",\"session_id\":\"sid-A\",\"args\":{\"app\":\"Notepad\"}}"),
+  )
+  assert(cu_test_bool(s_ref, "ok"), "refresh snapshot failed")
+  let rtxt = cu_test_str(s_ref, "text")
+  let ref_snap = rtxt.slice(rtxt.index_of("Snapshot: ") + 10, rtxt.index_of(")\n"))
+
+  // 11. Crash self-healing: __CRASH__ exits driver, next call spawns fresh driver and succeeds
+  let crash_res = execute_computer_use(
+    w,
+    cfg,
+    h,
+    cu_test_parse(
+      "{\"action\":\"type_text\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":" +
+      host_runtime::stringify_ecma_json(json::JsonValue::JStr(ref_snap)) +
+      ",\"text\":\"__CRASH__\"}}",
+    ),
+  )
+  assert(!cu_test_bool(crash_res, "ok"), "crashed driver must return error")
+  let after_crash = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"list_apps\"}"))
+  assert(cu_test_bool(after_crash, "ok"), "driver must self-heal after crash: " + cu_test_str(after_crash, "error"))
+
+  // 12. RequestCancelRegistry cancels a hanging driver call cleanly and next call works
+  let req_cancels = request_cancel_registry_new()
+  let rc_bg = req_cancels
+  let cancel_job = fn() {
+    let ch : Channel[Int] = Channel::new(1)
+    let _ = ch.recv_timeout(150L)
+    rc_bg.cancel_all()
+  }
+  let cancel_th = match thread::start(move cancel_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn cancel thread failed: " + e.to_string())
+      return
+    }
+  }
+  let tc0 = proc::monotonic_ms(w)
+  let hang_res = execute_computer_use_with_context(
+    w,
+    cfg,
+    h,
+    None,
+    AtomicInt::new(0),
+    Some(req_cancels),
+    0L,
+    cu_test_parse(
+      "{\"action\":\"type_text\",\"session_id\":\"sid-A\",\"args\":{\"snapshot_id\":" +
+      host_runtime::stringify_ecma_json(json::JsonValue::JStr(ref_snap)) +
+      ",\"text\":\"__HANG__\"}}",
+    ),
+  )
+  let cancel_elapsed = proc::monotonic_ms(w) - tc0
+  cancel_th.join()
+  assert(!cu_test_bool(hang_res, "ok"), "cancelled hang call must fail")
+  assert(cancel_elapsed < 3000L, "cancel should abort stalled driver quickly, took " + cancel_elapsed.to_string() + "ms")
+
+  // Next call with fresh registry spawns new driver and succeeds
+  let after_cancel = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"list_apps\"}"))
+  assert(cu_test_bool(after_cancel, "ok"), "driver must recover after cancel: " + cu_test_str(after_cancel, "error"))
+
+  // 13. Idle expiry after 15m lets sid-B take over
+  clock.store(16 * 60 * 1000)
+  let take_b = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"sid-B\"}"))
+  assert(cu_test_bool(take_b, "ok"), "sid-B should start after 15m idle expiry: " + cu_test_str(take_b, "error"))
+
+  // Verify JSONL call log confirms set_value omitted delivery_mode and hotkey translated cmd+s -> [ctrl, s]
+  let log_bytes = match read_limited_bytes(w, log_path, 2 * 1024 * 1024) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  assert(log_bytes.contains("\"name\": \"hotkey\"") && log_bytes.contains("\"ctrl\"") && log_bytes.contains("\"s\""), "hotkey log missing")
+  assert(log_bytes.contains("\"name\": \"set_value\""), "set_value log missing")
+  assert(!log_bytes.contains("\"name\": \"set_value\", \"args\": {\"element_token\": \"tok-input\", \"value\": \"hello\", \"delivery_mode\""), "set_value must omit delivery_mode")
+
+  // 14. Clean end + shutdown terminates driver with zero orphan process
+  let ended = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"end\",\"session_id\":\"sid-B\"}"))
+  assert(cu_test_bool(ended, "ok"), "end session failed")
+  h.shutdown(w)
+
+  if !fs::is_windows() {
+    let pid_txt = match read_limited_bytes(w, pid_path, 64) {
+      Ok(b) => b.to_string().trim()
+      Err(_) => ""
+    }
+    if pid_txt != "" {
+      let alive_rc = lc_test_run_exit_code(w, ["/bin/kill", "-0", pid_txt])
+      assert(alive_rc != 0, "cua-driver pid " + pid_txt + " leaked after shutdown")
+    }
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S7: macOS mock AF_UNIX daemon E2E (notices, auto-start, screenshots, user-hold sync, shared lease, shutdown)" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-mac-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = join_for_platform(tmp, "cu.sock", false)
+  let app_dir = join_for_platform(tmp, "Comma Computer Use.app", false)
+  assert(fs::create_dir_all(w, app_dir) is Ok(()), "mkdir mock app")
+
+  let lfd = lc_ipc_unix_listen_path(sock_path)
+  if lfd <= 0L {
+    let _ = fs::remove_all(w, tmp)
+    assert(false, "lc_ipc_unix_listen_path failed for " + sock_path)
+    return
+  }
+
+  let png_b64 = base64::encode(cu_test_sample_png_bytes())
+  let srv_stop = AtomicInt::new(0)
+  let saw_user_hold = AtomicInt::new(0)
+  let saw_shutdown = AtomicInt::new(0)
+  let active_started = AtomicInt::new(0)
+  let req_count = AtomicInt::new(0)
+
+  let srv_lfd = lfd
+  let srv_stop_c = srv_stop
+  let saw_hold_c = saw_user_hold
+  let saw_shut_c = saw_shutdown
+  let active_c = active_started
+  let req_cnt_c = req_count
+  let png_b64_c = png_b64
+
+  let srv_job = fn() {
+    while srv_stop_c.load() == 0 {
+      let cfd = lc_ipc_unix_accept_fd(srv_lfd, 50)
+      if cfd <= 0L {
+        continue
+      }
+      let buf = StringBuilder::new()
+      match lc_test_read_line_timeout(cfd, buf, 2000) {
+        Some(line) => {
+          let _ = req_cnt_c.fetch_add(1)
+          match json::parse(line) {
+            Ok(req_v) => {
+              let ctrl = cu_test_str(req_v, "control")
+              if ctrl == "hello" {
+                let _ = lc_ipc_write_bytes(
+                  cfd,
+                  ("{\"ok\":true,\"message\":" + host_runtime::stringify_ecma_json(json::JsonValue::JStr(COMPUTER_USE_HELLO_MESSAGE)) + "}\n").to_bytes(),
+                )
+              } else if ctrl == "user-hold" {
+                let _ = saw_hold_c.fetch_add(1)
+                let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"message\":\"hold updated\"}\n".to_bytes())
+              } else if ctrl == "shutdown" {
+                let _ = saw_shut_c.fetch_add(1)
+                let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"message\":\"bye\"}\n".to_bytes())
+                srv_stop_c.store(1)
+              } else {
+                match json_get_field(req_v, "action") {
+                  Some(act_obj) => {
+                    if json_has_field(act_obj, "status") {
+                      let _ = lc_ipc_write_bytes(
+                        cfd,
+                        "{\"kind\":\"final\",\"response\":{\"ok\":true,\"message\":\"idle\",\"permissions\":{\"accessibility\":true,\"screenRecording\":true}}}\n".to_bytes(),
+                      )
+                    } else if json_has_field(act_obj, "start") {
+                      active_c.store(1)
+                      let _ = lc_ipc_write_bytes(
+                        cfd,
+                        "{\"kind\":\"notice\",\"message\":\"Virtual display ready\"}\n{\"kind\":\"final\",\"response\":{\"ok\":true,\"message\":\"session started\",\"text\":\"Session active\"}}\n".to_bytes(),
+                      )
+                    } else if json_has_field(act_obj, "get_app_state") {
+                      if active_c.load() == 0 {
+                        let _ = lc_ipc_write_bytes(
+                          cfd,
+                          "{\"kind\":\"final\",\"response\":{\"ok\":false,\"error\":\"No active session\"}}\n".to_bytes(),
+                        )
+                      } else {
+                        let resp =
+                        "{\"kind\":\"final\",\"response\":{\"ok\":true,\"text\":\"Computer Use state (Snapshot: s1)\",\"imageData\":" +
+                        host_runtime::stringify_ecma_json(json::JsonValue::JStr(png_b64_c)) +
+                        ",\"imageContentType\":\"image/png\",\"imageWidth\":640,\"imageHeight\":480}}\n"
+                        let _ = lc_ipc_write_bytes(cfd, resp.to_bytes())
+                      }
+                    } else if json_has_field(act_obj, "get_screenshot") {
+                      let resp =
+                      "{\"kind\":\"final\",\"response\":{\"ok\":true,\"imageData\":" +
+                      host_runtime::stringify_ecma_json(json::JsonValue::JStr(png_b64_c)) +
+                      ",\"imageContentType\":\"image/png\",\"imageWidth\":640,\"imageHeight\":480}}\n"
+                      let _ = lc_ipc_write_bytes(cfd, resp.to_bytes())
+                    } else if json_has_field(act_obj, "end") {
+                      active_c.store(0)
+                      let _ = lc_ipc_write_bytes(
+                        cfd,
+                        "{\"kind\":\"final\",\"response\":{\"ok\":true,\"message\":\"ended\"}}\n".to_bytes(),
+                      )
+                    } else {
+                      let _ = lc_ipc_write_bytes(
+                        cfd,
+                        "{\"kind\":\"final\",\"response\":{\"ok\":true,\"text\":\"action ok\"}}\n".to_bytes(),
+                      )
+                    }
+                  }
+                  None => {
+                    let _ = lc_ipc_write_bytes(cfd, "{\"ok\":false,\"error\":\"missing action\"}\n".to_bytes())
+                  }
+                }
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        None => ()
+      }
+      lc_ipc_release_handle(cfd)
+    }
+  }
+
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => {
+      lc_ipc_release_handle(lfd)
+      let _ = fs::remove_all(w, tmp)
+      assert(false, "spawn mock macos server failed: " + e.to_string())
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let dc = desktop_control_handle_new()
+  let tc = ComputerUseTestConfig::{
+    ..default_computer_use_test_config("macos"),
+    helper_app: app_dir,
+    socket_path: sock_path,
+    runtime_dir: tmp,
+    static_auth_token: "test-cu-token-1234",
+    skip_macos_ensure: true,
+    helper_available_override: Some(true),
+  }
+  let h1 = computer_use_handle_for_test(mgr, tc, Some(dc))
+  let h2 = computer_use_handle_for_test(mgr, tc, Some(dc))
+  let cfg = default_connector_config()
+
+  // 1. status returns permissions
+  let st = execute_computer_use(w, cfg, h1, cu_test_parse("{\"action\":\"status\"}"))
+  assert(cu_test_bool(st, "ok"), "macOS status failed: " + cu_test_str(st, "error"))
+  assert(cu_test_has(st, "permissions"), "macOS status should include permissions")
+
+  // 2. get_app_state triggers auto-start on "No active session", stores screenshot, and attaches help + auto_started
+  let gs = execute_computer_use(
+    w,
+    cfg,
+    h1,
+    cu_test_parse("{\"action\":\"get_app_state\",\"session_id\":\"mac-s1\",\"args\":{\"app\":\"Safari\"}}"),
+  )
+  assert(cu_test_bool(gs, "ok"), "macOS get_app_state auto-start failed: " + cu_test_str(gs, "error"))
+  assert(cu_test_bool(gs, "auto_started"), "macOS get_app_state should report auto_started=true")
+  assert(cu_test_str(gs, "help").contains("ComputerUse background mode"), "macOS auto-start should attach help")
+  assert(cu_test_str(gs, "inline_image_base64") == png_b64, "macOS get_app_state screenshot mismatch")
+
+  // 3. read_image reads stored screenshot back
+  let shot_path = cu_test_str(gs, "image_path")
+  let ri = execute_computer_use(
+    w,
+    cfg,
+    h1,
+    cu_test_parse("{\"action\":\"read_image\",\"args\":{\"path\":" + host_runtime::stringify_ecma_json(json::JsonValue::JStr(shot_path)) + "}}"),
+  )
+  assert(cu_test_bool(ri, "ok") && cu_test_str(ri, "image_base64") == png_b64, "macOS read_image round-trip failed")
+
+  // 4. Desktop hold syncs user-hold to daemon and blocks protected actions
+  dc.set_held(true)
+  let start_while_held = execute_computer_use(
+    w,
+    cfg,
+    h1,
+    cu_test_parse("{\"action\":\"start\",\"session_id\":\"mac-s2\",\"args\":{\"mode\":\"background\"}}"),
+  )
+  assert(cu_test_bool(start_while_held, "ok"), "macOS start while held failed: " + cu_test_str(start_while_held, "error"))
+  assert(cu_test_bool(start_while_held, "held_by_person"), "macOS start while held should set held_by_person")
+  assert(cu_test_str(start_while_held, "message").contains("Virtual display ready"), "notice should prepend to message")
+  assert(saw_user_hold.load() >= 1, "expected user-hold control frame to be synced to macOS daemon")
+
+  let blocked_click = execute_computer_use(
+    w,
+    cfg,
+    h1,
+    cu_test_parse("{\"action\":\"click\",\"session_id\":\"mac-s2\",\"args\":{\"snapshot_id\":\"s1\",\"element_index\":1}}"),
+  )
+  assert(!cu_test_bool(blocked_click, "ok") && cu_test_str(blocked_click, "error_code") == COMPUTER_USE_USER_TOOK_CONTROL_CODE, "held click must fail with user_took_control")
+  dc.set_held(false)
+
+  // 5. Second workspace shares the same daemon lease: shutting down h1 must NOT send control=shutdown
+  let st2 = execute_computer_use(w, cfg, h2, cu_test_parse("{\"action\":\"status\"}"))
+  assert(cu_test_bool(st2, "ok"), "second workspace status failed")
+  h1.shutdown(w)
+  assert(saw_shutdown.load() == 0, "first workspace shutdown must NOT shut down shared daemon")
+
+  // 6. Shutting down last workspace h2 sends control=shutdown and clears occupied lease
+  h2.shutdown(w)
+  assert(saw_shutdown.load() == 1, "last workspace shutdown must send control=shutdown to macOS daemon")
+  assert(!mgr.is_occupied(sock_path), "lease must be released after last workspace shutdown")
+
+  srv_stop.store(1)
+  srv_th.join()
+  lc_ipc_release_handle(lfd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn cu_v2_pause_ms(ms : Int64) -> Unit {
+  let ch : Channel[Int] = Channel::new(1)
+  let _ = ch.recv_timeout(ms)
+}
+
+fn cu_v2_wait_for_log(w : World, path : String, needle : String, max_ms : Int64) -> Bool {
+  let deadline = proc::monotonic_ms(w) + max_ms
+  while proc::monotonic_ms(w) < deadline {
+    match read_limited_bytes(w, path, 1024 * 1024) {
+      Ok(b) if b.to_string().contains(needle) => return true
+      _ => ()
+    }
+    cu_v2_pause_ms(5L)
+  }
+  false
+}
+
+test "S7 v2 P1-3 & P1-6: fractional element_index, null alias coalescing, and bounded DesktopControlHandle history" {
+  // P1-3: non-integer float element_index must not truncate to 1.
+  assert(cu_win_extract_i64(Some(json::JsonValue::JFloat(1.9))) is None, "1.9 must be rejected")
+  assert(cu_win_extract_i64(Some(json::JsonValue::JFloat(2.0))) == Some(2L), "2.0 exact integer allowed")
+  let elem = WinElement::{ token: "tok-1", actions: ["invoke"].to_imm(), frame: None }
+  let snap = WinSnapshot::{
+    id: "w1",
+    pid: 1L,
+    window_id: 2L,
+    capture_id: "",
+    tree_markdown: "",
+    elements: [(1L, elem)].to_imm(),
+  }
+  match cu_win_element_of(snap, cu_test_parse("{\"element_index\":1.9}"), true) {
+    Err(msg) => assert(msg.contains("element 1.9 is not in that snapshot"), "unexpected fractional error: " + msg)
+    Ok(_) => assert(false, "fractional element_index 1.9 must fail")
+  }
+
+  // P1-3: JS `??` semantics for null op / modifiers aliases during preflight.
+  let null_op_args = cu_test_parse("{\"steps\":[{\"op\":\"type_text\",\"text\":\"ok\"},{\"op\":null,\"action\":\"hover\"}]}")
+  match windows_unsupported("actions", null_op_args) {
+    Some(msg) => assert(msg.contains("steps[1]: hover is not supported on Windows"), "bad null-op preflight: " + msg)
+    None => assert(false, "null op with hover action must be rejected in preflight")
+  }
+  let null_mod_args = cu_test_parse("{\"element_index\":1,\"modifiers\":null,\"modifier\":\"cmd\"}")
+  match windows_unsupported("click", null_mod_args) {
+    Some(msg) => assert(msg.contains("modifiers are not supported on Windows"), "bad null-modifiers preflight: " + msg)
+    None => assert(false, "null modifiers with modifier='cmd' must be rejected in preflight")
+  }
+
+  // P1-6: DesktopControlHandle deduplicates repeated touches/ends and caps distinct history.
+  let dc = desktop_control_handle_new()
+  let mut i = 0
+  while i < 500 {
+    dc.touch_agent("repeat-sess")
+    i = i + 1
+  }
+  dc.end_agent("repeat-sess")
+  assert(dc.touched_sessions().length() == 1, "repeated touch_agent must deduplicate")
+  assert(dc.ended_sessions().length() == 1, "end_agent must record single entry")
+  let mut k = 0
+  while k < 200 {
+    dc.touch_agent("s-" + k.to_string())
+    dc.end_agent("s-" + k.to_string())
+    k = k + 1
+  }
+  assert(dc.touched_sessions().length() <= DESKTOP_CONTROL_HISTORY_CAP, "touched_sessions must be bounded")
+  assert(dc.ended_sessions().length() <= DESKTOP_CONTROL_HISTORY_CAP, "ended_sessions must be bounded")
+}
+
+test "S7 v2 P1-1, P1-4, P1-8: Windows single-owner start/batch isolation, post-sem hold fence, and malformed MCP envelope" (w : World) {
+  let py = match cu_test_find_python(w) {
+    Some(p) => p
+    None => return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-win-v2-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let is_win = fs::is_windows()
+  let log_path = join_for_platform(tmp, "driver.log", is_win)
+  let script_path = join_for_platform(tmp, "mock_v2.py", is_win)
+  let bad_script_path = join_for_platform(tmp, "mock_bad.py", is_win)
+
+  let script =
+  "import sys, json, time, os\n" +
+  "LOG_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(log_path)) + "\n" +
+  "def log_ev(obj):\n" +
+  "    with open(LOG_PATH, 'a', encoding='utf-8') as f:\n" +
+  "        f.write(json.dumps(obj) + '\\n')\n" +
+  "def send(obj):\n" +
+  "    sys.stdout.write(json.dumps(obj) + '\\n')\n" +
+  "    sys.stdout.flush()\n" +
+  "start_cnt = 0\n" +
+  "list_cnt = 0\n" +
+  "state_cnt = 0\n" +
+  "for raw in sys.stdin:\n" +
+  "    raw = raw.strip()\n" +
+  "    if not raw:\n" +
+  "        continue\n" +
+  "    msg = json.loads(raw)\n" +
+  "    m = msg.get('method', '')\n" +
+  "    mid = msg.get('id')\n" +
+  "    if m == 'initialize':\n" +
+  "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{}}})\n" +
+  "    elif m == 'notifications/initialized':\n" +
+  "        pass\n" +
+  "    elif m == 'tools/call':\n" +
+  "        p = msg.get('params', {})\n" +
+  "        name = p.get('name', '')\n" +
+  "        args = p.get('arguments', {})\n" +
+  "        log_ev({'name': name, 'args': args})\n" +
+  "        if name == 'start_session':\n" +
+  "            start_cnt += 1\n" +
+  "            if start_cnt == 1:\n" +
+  "                time.sleep(0.25)\n" +
+  "            send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'ok':True},'content':[]}})\n" +
+  "        elif name == 'end_session':\n" +
+  "            send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'ok':True},'content':[]}})\n" +
+  "        elif name == 'list_apps':\n" +
+  "            list_cnt += 1\n" +
+  "            if list_cnt == 3:\n" +
+  "                log_ev({'event':'LIST_HOLD_DELAY'})\n" +
+  "                time.sleep(0.35)\n" +
+  "            send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'apps':[{'name':'Notepad','pid':101,'running':True,'active':True}]},'content':[]}})\n" +
+  "        elif name == 'list_windows':\n" +
+  "            send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'windows':[{'window_id':9001,'title':'Doc','z_index':0,'minimized':False,'is_on_screen':True}]},'content':[]}})\n" +
+  "        elif name == 'get_window_state':\n" +
+  "            state_cnt += 1\n" +
+  "            if state_cnt == 3:\n" +
+  "                log_ev({'event':'STATE_HOLD_DELAY'})\n" +
+  "                time.sleep(0.35)\n" +
+  "            send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'window_title':'Doc','app_name':'Notepad','tree_markdown':'[1] ok','elements':[{'element_index':1,'element_token':'tok-1','actions':['invoke']}]},'content':[]}})\n" +
+  "        else:\n" +
+  "            send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'ok':True},'content':[]}})\n"
+
+  let bad_script =
+  "import sys, json\n" +
+  "for raw in sys.stdin:\n" +
+  "    raw = raw.strip()\n" +
+  "    if not raw:\n" +
+  "        continue\n" +
+  "    msg = json.loads(raw)\n" +
+  "    if 'id' in msg:\n" +
+  "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg['id']}) + '\\n')\n" +
+  "        sys.stdout.flush()\n"
+
+  assert(cu_test_write_text(w, script_path, script), "write mock_v2.py")
+  assert(cu_test_write_text(w, bad_script_path, bad_script), "write mock_bad.py")
+
+  let mgr = live_control_daemon_manager_new()
+  let dc = desktop_control_handle_new()
+  let tc = ComputerUseTestConfig::{
+    ..default_computer_use_test_config("windows"),
+    helper_app: join_for_platform(tmp, "cua-driver.exe", is_win),
+    helper_available_override: Some(true),
+    win_driver_argv: [py, script_path].to_imm(),
+    runtime_dir: tmp,
+    timeouts: ComputerUseTimeouts::{ ..default_computer_use_timeouts(), action_ms: 4000L, win_init_ms: 4000L },
+  }
+  let h = computer_use_handle_for_test(mgr, tc, Some(dc))
+  let cfg = default_connector_config()
+  h.begin_connection(1L)
+
+  // P1-1a: concurrent start(A) + start(B) must only let A succeed.
+  let a_ok = AtomicInt::new(0)
+  let wa = w
+  let ha = h
+  let a_ok_c = a_ok
+  let ta_job = fn() {
+    let r = execute_computer_use(wa, default_connector_config(), ha, cu_test_parse("{\"action\":\"start\",\"session_id\":\"A\"}"))
+    if cu_test_bool(r, "ok") {
+      a_ok_c.store(1)
+    }
+  }
+  let ta = match thread::start(move ta_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn start A failed: " + e.to_string())
+      return
+    }
+  }
+  assert(cu_v2_wait_for_log(w, log_path, "start_session", 2000L), "driver did not observe start_session A")
+  let b_res = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"B\"}"))
+  ta.join()
+  assert(a_ok.load() == 1 && !cu_test_bool(b_res, "ok"), "concurrent start must reject B while A starts")
+  let _ = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"end\",\"session_id\":\"A\"}"))
+
+  // P1-1b: end(X) + start(Y) during X's batch wait must prevent MARK_AFTER from reaching driver.
+  let gs = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"get_app_state\",\"session_id\":\"X\",\"args\":{\"app\":\"Notepad\"}}"))
+  assert(cu_test_bool(gs, "ok"), "get_app_state X failed: " + cu_test_str(gs, "error"))
+  let batch_ok = AtomicInt::new(0)
+  let wx = w
+  let hx = h
+  let bok_c = batch_ok
+  let tx_job = fn() {
+    let r = execute_computer_use_with_context(
+      wx,
+      default_connector_config(),
+      hx,
+      None,
+      AtomicInt::new(0),
+      None,
+      1L,
+      cu_test_parse("{\"action\":\"actions\",\"session_id\":\"X\",\"args\":{\"snapshot_id\":\"w1\",\"steps\":[{\"op\":\"type_text\",\"text\":\"MARK_BEGIN\"},{\"op\":\"wait\",\"ms\":700},{\"op\":\"type_text\",\"text\":\"MARK_AFTER\"}]}}"),
+    )
+    if cu_test_bool(r, "ok") {
+      bok_c.store(1)
+    }
+  }
+  let tx = match thread::start(move tx_job) {
+    Ok(t) => t
+    Err(e) => {
+      assert(false, "spawn batch X failed: " + e.to_string())
+      return
+    }
+  }
+  assert(cu_v2_wait_for_log(w, log_path, "MARK_BEGIN", 2000L), "driver did not observe MARK_BEGIN")
+  cu_v2_pause_ms(40L)
+  let end_x = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"end\",\"session_id\":\"X\"}"))
+  let start_y = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"Y\"}"))
+  tx.join()
+  let log_after_batch = match read_limited_bytes(w, log_path, 1024 * 1024) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  assert(cu_test_bool(end_x, "ok") && cu_test_bool(start_y, "ok"), "end(X) and start(Y) must succeed")
+  assert(batch_ok.load() == 0 && !log_after_batch.contains("MARK_AFTER"), "stale batch X must never send MARK_AFTER into Y")
+  let _ = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"end\",\"session_id\":\"Y\"}"))
+
+  // P1-4a: queued action waiting on win_io_sem must abort on set_held(true) without reaching driver.
+  let gs_h = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"get_app_state\",\"session_id\":\"H\",\"args\":{\"app\":\"Notepad\"}}"))
+  assert(cu_test_bool(gs_h, "ok"), "get_app_state H failed: " + cu_test_str(gs_h, "error"))
+  let h_txt = cu_test_str(gs_h, "text")
+  let h_snap_id = h_txt.slice(h_txt.index_of("Snapshot: ") + 10, h_txt.index_of(")\n"))
+  let wl = w
+  let hl = h
+  let tl_job = fn() {
+    let _ = execute_computer_use(wl, default_connector_config(), hl, cu_test_parse("{\"action\":\"list_apps\",\"session_id\":\"H\"}"))
+  }
+  let tl = match thread::start(move tl_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn list_apps failed")
+      return
+    }
+  }
+  assert(cu_v2_wait_for_log(w, log_path, "LIST_HOLD_DELAY", 2000L), "expected LIST_HOLD_DELAY")
+  let q_code = Mutex::new("")
+  let wq = w
+  let hq = h
+  let q_code_c = q_code
+  let q_req_str = "{\"action\":\"type_text\",\"session_id\":\"H\",\"args\":{\"snapshot_id\":" +
+  host_runtime::stringify_ecma_json(json::JsonValue::JStr(h_snap_id)) +
+  ",\"text\":\"QUEUED_HOLD_MARK\"}}"
+  let tq_job = fn() {
+    let r = execute_computer_use(wq, default_connector_config(), hq, cu_test_parse(q_req_str))
+    q_code_c.set(cu_test_str(r, "error_code"))
+  }
+  let tq = match thread::start(move tq_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn queued type_text failed")
+      return
+    }
+  }
+  cu_v2_pause_ms(60L)
+  dc.set_held(true)
+  tl.join()
+  tq.join()
+  let log_after_hold = match read_limited_bytes(w, log_path, 1024 * 1024) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  assert(q_code.with_lock(fn(c) { c }) == COMPUTER_USE_USER_TOOK_CONTROL_CODE, "queued action under hold must return user_took_control")
+  assert(!log_after_hold.contains("QUEUED_HOLD_MARK"), "queued action must never reach driver after set_held(true)")
+  dc.set_held(false)
+
+  // Run clean P1-4b: delayed get_window_state when set_held(true) occurs must NOT commit snapshot.
+  let st_code = Mutex::new("")
+  let ws_w = w
+  let hs_h = h
+  let st_code_c = st_code
+  let ts_job = fn() {
+    let r = execute_computer_use(ws_w, default_connector_config(), hs_h, cu_test_parse("{\"action\":\"get_app_state\",\"session_id\":\"H\",\"args\":{\"app\":\"Notepad\"}}"))
+    st_code_c.set(cu_test_str(r, "error_code"))
+  }
+  let ts = match thread::start(move ts_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn get_app_state failed")
+      return
+    }
+  }
+  assert(cu_v2_wait_for_log(w, log_path, "STATE_HOLD_DELAY", 2000L), "expected STATE_HOLD_DELAY")
+  dc.set_held(true)
+  ts.join()
+  let late_snaps = h.win_state.with_lock(fn(ws) { ws.snapshot_order.length() })
+  assert(st_code.with_lock(fn(c) { c }) == COMPUTER_USE_USER_TOOK_CONTROL_CODE, "delayed state under hold must return user_took_control")
+  assert(late_snaps == 0, "delayed get_window_state must not commit snapshot after hold")
+  dc.set_held(false)
+  h.shutdown(w)
+
+  // P1-8: malformed MCP envelope (no result, no error) must fail start and never publish owner.
+  let tc_bad = ComputerUseTestConfig::{
+    ..default_computer_use_test_config("windows"),
+    helper_app: join_for_platform(tmp, "cua-driver.exe", is_win),
+    helper_available_override: Some(true),
+    win_driver_argv: [py, bad_script_path].to_imm(),
+    runtime_dir: tmp,
+    timeouts: ComputerUseTimeouts::{ ..default_computer_use_timeouts(), action_ms: 2000L, win_init_ms: 2000L },
+  }
+  let h_bad = computer_use_handle_for_test(mgr, tc_bad, None)
+  let r_bad = execute_computer_use(w, cfg, h_bad, cu_test_parse("{\"action\":\"start\",\"session_id\":\"bad-owner\"}"))
+  assert(!cu_test_bool(r_bad, "ok"), "malformed MCP envelope must fail start")
+  assert(!h_bad.win_owns(w, "bad-owner"), "malformed MCP envelope must never publish owner")
+  assert(h_bad.win_conn.with_lock(fn(c) { c is None }), "malformed MCP envelope must destroy conn")
+  h_bad.shutdown(w)
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S7 v2 P1-2, P1-5, P1-7: macOS immediate hold sync, downgrade lease release, startup sweep, and isolated outer deadline" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-mac-v2-") {
+    Ok(d) => d
+    Err(e) => {
+      assert(false, "create_temp_dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock_path = join_for_platform(tmp, "cu.sock", false)
+  let app_dir = join_for_platform(tmp, "Comma Computer Use.app", false)
+  assert(fs::create_dir_all(w, app_dir) is Ok(()), "mkdir mock app")
+
+  // P1-5: plant an expired screenshot (fixed past timestamp 1600000000000L) and verify start_image_sweeper removes it.
+  let shots_dir = join_for_platform(tmp, "screenshots", false)
+  assert(fs::create_dir_all(w, shots_dir) is Ok(()), "mkdir screenshots")
+  let stale_img = join_for_platform(shots_dir, "capture-stale001.png", false)
+  assert(cu_test_write_text(w, stale_img, "old-png"), "write stale img")
+  assert(fs::set_times_nofollow(w, stale_img, 1600000000000L, 1600000000000L) is Ok(()), "backdate stale img")
+
+  let lfd = lc_ipc_unix_listen_path(sock_path)
+  if lfd <= 0L {
+    let _ = fs::remove_all(w, tmp)
+    assert(false, "lc_ipc_unix_listen_path failed")
+    return
+  }
+  let srv_stop = AtomicInt::new(0)
+  let saw_hold = AtomicInt::new(0)
+  let saw_shut = AtomicInt::new(0)
+  let stall_done = AtomicInt::new(0)
+  let srv_lfd = lfd
+  let srv_stop_c = srv_stop
+  let saw_hold_c = saw_hold
+  let saw_shut_c = saw_shut
+  let stall_done_c = stall_done
+
+  let srv_job = fn() {
+    let workers : Array[thread::Thread] = []
+    while srv_stop_c.load() == 0 {
+      let cfd = lc_ipc_unix_accept_fd(srv_lfd, 40)
+      if cfd <= 0L {
+        continue
+      }
+      let h_c = saw_hold_c
+      let s_c = saw_shut_c
+      let d_c = stall_done_c
+      let c_job = fn() {
+        let buf = StringBuilder::new()
+        match lc_test_read_line_timeout(cfd, buf, 2000) {
+          Some(line) =>
+          match json::parse(line) {
+            Ok(req_v) => {
+              let ctrl = cu_test_str(req_v, "control")
+              if ctrl == "hello" {
+                let _ = lc_ipc_write_bytes(
+                  cfd,
+                  ("{\"ok\":true,\"message\":" + host_runtime::stringify_ecma_json(json::JsonValue::JStr(COMPUTER_USE_HELLO_MESSAGE)) + "}\n").to_bytes(),
+                )
+              } else if ctrl == "user-hold" {
+                let _ = h_c.fetch_add(1)
+                let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"message\":\"hold updated\"}\n".to_bytes())
+              } else if ctrl == "shutdown" {
+                let _ = s_c.fetch_add(1)
+                let _ = lc_ipc_write_bytes(cfd, "{\"ok\":true,\"message\":\"bye\"}\n".to_bytes())
+              } else if line.contains("\"stall_notice\"") {
+                let _ = lc_ipc_write_bytes(cfd, "{\"kind\":\"notice\",\"message\":\"Waiting\"}\n".to_bytes())
+                cu_v2_pause_ms(500L)
+                let _ = lc_ipc_write_bytes(cfd, "{\"kind\":\"final\",\"response\":{\"ok\":true,\"message\":\"late\"}}\n".to_bytes())
+                d_c.store(1)
+              } else if line.contains("\"sibling_fast\"") {
+                cu_v2_pause_ms(320L)
+                let _ = lc_ipc_write_bytes(cfd, "{\"kind\":\"final\",\"response\":{\"ok\":true,\"message\":\"sibling ok\"}}\n".to_bytes())
+              } else {
+                let _ = lc_ipc_write_bytes(cfd, "{\"kind\":\"final\",\"response\":{\"ok\":true,\"message\":\"ok\"}}\n".to_bytes())
+              }
+            }
+            Err(_) => ()
+          }
+          None => ()
+        }
+        lc_ipc_release_handle(cfd)
+      }
+      match thread::start(move c_job) {
+        Ok(t) => workers.push(t)
+        Err(_) => lc_ipc_release_handle(cfd)
+      }
+    }
+    for wt in workers {
+      wt.join()
+    }
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      lc_ipc_release_handle(lfd)
+      let _ = fs::remove_all(w, tmp)
+      assert(false, "spawn mock server failed")
+      return
+    }
+  }
+
+  let mgr = live_control_daemon_manager_new()
+  let dc = desktop_control_handle_new()
+  let tc = ComputerUseTestConfig::{
+    ..default_computer_use_test_config("macos"),
+    helper_app: app_dir,
+    socket_path: sock_path,
+    runtime_dir: tmp,
+    static_auth_token: "v2-mac-tok",
+    skip_macos_ensure: true,
+    helper_available_override: Some(true),
+  }
+  let h = computer_use_handle_for_test(mgr, tc, Some(dc))
+  let cfg = ConnectorConfig::{ ..default_connector_config(), request_execution_timeout_ms: 220L }
+
+  // P1-5: start_image_sweeper clears expired file immediately.
+  h.start_image_sweeper(w, cfg)
+  assert(fs::lstat(w, stale_img) is Err(_), "start_image_sweeper must delete expired screenshot")
+
+  // P1-2: immediate user-hold push on set_held(true) and set_held(false) without waiting for next RPC.
+  h.begin_connection(1L)
+  let st_r = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"mac-v2\"}"))
+  assert(cu_test_bool(st_r, "ok"), "macOS start failed")
+  dc.set_held(true)
+  let dl1 = proc::monotonic_ms(w) + 1000L
+  while saw_hold.load() < 1 && proc::monotonic_ms(w) < dl1 {
+    cu_v2_pause_ms(10L)
+  }
+  assert(saw_hold.load() >= 1, "set_held(true) must immediately push user-hold")
+  dc.set_held(false)
+  let dl2 = proc::monotonic_ms(w) + 1000L
+  while saw_hold.load() < 2 && proc::monotonic_ms(w) < dl2 {
+    cu_v2_pause_ms(10L)
+  }
+  assert(saw_hold.load() >= 2, "set_held(false) must immediately push user-hold")
+
+  // P1-2: close_for_downgrade must release shared lease and send shutdown when last holder.
+  h.close_for_downgrade(w)
+  assert(mgr.entry_count() == 0, "close_for_downgrade must release shared lease")
+  assert(saw_shut.load() == 1, "close_for_downgrade must send shutdown when last holder")
+
+  // P1-7: outer wall deadline bounds notice-stalled request WITHOUT cancelling concurrent sibling on shared RequestCancelRegistry.
+  let shared_rc = request_cancel_registry_new()
+  let stop = AtomicInt::new(0)
+  let tbl = ProcessTable::{
+    ..process_table_new_with_desktop_control(stop, dc),
+    computer_use: h,
+  }
+  let scope_st = init_runtime_scope_state(w, cfg)
+  let sib_cfg = ConnectorConfig::{ ..default_connector_config(), request_execution_timeout_ms: 2000L }
+  let sib_ok = AtomicInt::new(0)
+  let w_sib = w
+  let tbl_sib = tbl
+  let st_sib = scope_st
+  let rc_sib = shared_rc
+  let stop_sib = stop
+  let sib_ok_c = sib_ok
+  let sib_job = fn() {
+    let out = dispatch_request_with_cancel_gen(
+      w_sib,
+      sib_cfg,
+      st_sib,
+      tbl_sib,
+      stop_sib,
+      Some(rc_sib),
+      1L,
+      "r-sib",
+      "computer_use",
+      cu_test_parse("{\"action\":\"status\",\"session_id\":\"sibling_fast\"}"),
+    )
+    let enc = host_runtime::encode_message_json(out.reply)
+    if enc.contains("\"type\":\"response\"") && enc.contains("\"ok\":true") {
+      sib_ok_c.store(1)
+    }
+  }
+  let t_sib = match thread::start(move sib_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn sibling failed")
+      return
+    }
+  }
+  let t0 = proc::monotonic_ms(w)
+  let slow_out = dispatch_request_with_cancel_gen(
+    w,
+    cfg,
+    scope_st,
+    tbl,
+    stop,
+    Some(shared_rc),
+    1L,
+    "r-slow",
+    "computer_use",
+    cu_test_parse("{\"action\":\"status\",\"session_id\":\"stall_notice\"}"),
+  )
+  let elapsed = proc::monotonic_ms(w) - t0
+  let slow_enc = host_runtime::encode_message_json(slow_out.reply)
+  t_sib.join()
+  assert(elapsed >= 180L && elapsed < 1000L, "outer wall deadline should fire near 220ms, got " + elapsed.to_string())
+  assert(
+    slow_enc.contains("\"type\":\"error\"") && slow_enc.contains("computer_use: station request timed out"),
+    "expected station request timed out error: " + slow_enc,
+  )
+  assert(!shared_rc.is_cancelled(), "single-request timeout must NEVER call req_cancels.cancel_all()")
+  assert(sib_ok.load() == 1, "sibling request on shared RequestCancelRegistry must succeed unaffected")
+
+  tbl.shutdown(w)
+  srv_stop.store(1)
+  srv_th.join()
+  lc_ipc_release_handle(lfd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "computer_use Wave S7 v3 P1-1/P1-6/P1-8: end during inflight RPC, idle expiry bookkeeping, strict JSON-RPC 2.0 framing" (w : World) {
+  let py = match cu_test_find_python(w) {
+    Some(p) => p
+    None => return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-s7-v3-win-") {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "temp dir failed: " + e.to_string())
+      return
+    }
+  }
+
+  // 1) P1-1: `end(A)` while `list_apps(A)` holds `win_conn` MUST serialize and send `end_session`
+  //    to the strict single-session driver so `start(B)` succeeds cleanly.
+  let log1 = fs::join(tmp, "p1_1.log")
+  let active1 = fs::join(tmp, "p1_1.active")
+  let drv1 = fs::join(tmp, "drv1.py")
+  let drv1_src =
+  "import json, os, sys, time\n" +
+  "LOG_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(log1)) + "\n" +
+  "ACTIVE_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(active1)) + "\n" +
+  "def send(obj):\n" +
+  "    sys.stdout.write(json.dumps(obj) + '\\n')\n" +
+  "    sys.stdout.flush()\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line: continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    m = msg.get('method', '')\n" +
+  "    mid = msg.get('id')\n" +
+  "    if m == 'initialize':\n" +
+  "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{}}})\n" +
+  "    elif m == 'tools/call':\n" +
+  "        name = msg['params']['name']\n" +
+  "        with open(LOG_PATH, 'a', encoding='utf-8') as f: f.write(name + '\\n')\n" +
+  "        if name == 'start_session':\n" +
+  "            if os.path.exists(ACTIVE_PATH):\n" +
+  "                send({'jsonrpc':'2.0','id':mid,'result':{'isError':True,'content':[{'type':'text','text':'prior session still active'}]}})\n" +
+  "            else:\n" +
+  "                open(ACTIVE_PATH, 'w').close()\n" +
+  "                send({'jsonrpc':'2.0','id':mid,'result':{'content':[]}})\n" +
+  "        elif name == 'end_session':\n" +
+  "            if os.path.exists(ACTIVE_PATH): os.unlink(ACTIVE_PATH)\n" +
+  "            send({'jsonrpc':'2.0','id':mid,'result':{'content':[]}})\n" +
+  "        elif name == 'list_apps':\n" +
+  "            time.sleep(0.35)\n" +
+  "            send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'apps':[]},'content':[]}})\n" +
+  "        else:\n" +
+  "            send({'jsonrpc':'2.0','id':mid,'result':{'content':[]}})\n"
+  assert(cu_test_write_text(w, drv1, drv1_src), "write drv1.py")
+
+  let clock = AtomicInt::new(0)
+  let dc = desktop_control_handle_new()
+  let mgr = live_control_daemon_manager_new()
+  let cfg = default_connector_config()
+  let tc1 = ComputerUseTestConfig::{
+    ..default_computer_use_test_config("windows"),
+    helper_available_override: Some(true),
+    win_driver_argv: [py, drv1].to_imm(),
+    runtime_dir: tmp,
+    clock_now_override: Some(clock),
+  }
+  let h1 = computer_use_handle_for_test(mgr, tc1, Some(dc))
+  h1.begin_connection(1L)
+  let s_a = execute_computer_use(w, cfg, h1, cu_test_parse("{\"action\":\"start\",\"session_id\":\"A\"}"))
+  assert(cu_test_bool(s_a, "ok"), "start(A) ok")
+  let w_bg = w
+  let h_bg = h1
+  let list_job = fn() {
+    let _ = execute_computer_use(w_bg, default_connector_config(), h_bg, cu_test_parse("{\"action\":\"list_apps\",\"session_id\":\"A\"}"))
+  }
+  let th = match thread::start(move list_job) {
+    Ok(t) => t
+    Err(_) => {
+      assert(false, "spawn list_apps")
+      return
+    }
+  }
+  assert(cu_v2_wait_for_log(w, log1, "list_apps", 1500L), "driver saw list_apps")
+  let end_a = execute_computer_use(w, cfg, h1, cu_test_parse("{\"action\":\"end\",\"session_id\":\"A\"}"))
+  th.join()
+  assert(cu_test_bool(end_a, "ok"), "end(A) ok")
+  let log1_txt = match read_limited_bytes(w, log1, 65536) {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  assert(log1_txt.contains("end_session"), "end(A) must send end_session even while list_apps held win_conn")
+  let s_b = execute_computer_use(w, cfg, h1, cu_test_parse("{\"action\":\"start\",\"session_id\":\"B\"}"))
+  assert(cu_test_bool(s_b, "ok"), "start(B) must succeed after serialized end_session: " + cu_test_str(s_b, "error"))
+  let _ = execute_computer_use(w, cfg, h1, cu_test_parse("{\"action\":\"end\",\"session_id\":\"B\"}"))
+
+  // 2) P1-6: sequential 16-minute idle expiries must unregister owned_sessions and active_sessions.
+  let dc_idle = desktop_control_handle_new()
+  let h_idle = computer_use_handle_for_test(mgr, tc1, Some(dc_idle))
+  h_idle.begin_connection(1L)
+  let mut idx = 0
+  while idx < 140 {
+    clock.store(idx * 16 * 60 * 1000)
+    // Remove active marker so the strict mock driver accepts sequential starts without explicit end.
+    let _ = fs::remove_file(w, active1)
+    let r = execute_computer_use(w, cfg, h_idle, cu_test_parse("{\"action\":\"start\",\"session_id\":\"s" + idx.to_string() + "\"}"))
+    assert(cu_test_bool(r, "ok"), "idle start #" + idx.to_string() + " ok: " + cu_test_str(r, "error"))
+    idx = idx + 1
+  }
+  let active_cnt = dc_idle.state.with_lock(fn(st) { st.active_sessions.length() })
+  let owned_cnt = h_idle.state.with_lock(fn(st) { st.owned_sessions.length() })
+  assert(active_cnt == 1, "active_sessions must be 1 after 140 idle expiries, got " + active_cnt.to_string())
+  assert(owned_cnt == 1, "owned_sessions must be 1 after 140 idle expiries, got " + owned_cnt.to_string())
+  assert(dc_idle.touched_sessions().length() == 128, "touched capped at 128")
+  assert(dc_idle.ended_sessions().length() == 128, "ended capped at 128")
+  h_idle.shutdown(w)
+  h1.shutdown(w)
+
+  // 3) P1-8: strict JSON-RPC 2.0 validation poisons bad frames and preserves normal JSON-RPC business error.
+  let cases : Array[(String, String, String, Bool)] = [
+    ("badInit", "{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"local\",\"version\":\"1\"},\"capabilities\":{}}}", "", false),
+    ("badTool", "", "{\"jsonrpc\":\"1.0\",\"id\":2,\"result\":{\"content\":[]}}", false),
+    ("noVersion", "", "{\"id\":2,\"result\":{\"content\":[]}}", false),
+    ("wrongIsError", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":\"true\",\"content\":[]}}", false),
+    ("bothResultAndError", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[]},\"error\":{\"code\":-32602,\"message\":\"oops\"}}", false),
+    ("bizErrorReusable", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"biz refused\"}}", true),
+  ]
+  for item in cases {
+    let (cname, init_override, tool_override, expect_retained) = item
+    let drv_p = fs::join(tmp, "drv_" + cname + ".py")
+    let drv_src =
+    "import json, sys\n" +
+    "INIT_OV = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(init_override)) + "\n" +
+    "TOOL_OV = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(tool_override)) + "\n" +
+    "def send(raw):\n" +
+    "    sys.stdout.write(raw + '\\n')\n" +
+    "    sys.stdout.flush()\n" +
+    "for raw in sys.stdin:\n" +
+    "    line = raw.strip()\n" +
+    "    if not line: continue\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    mid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        if INIT_OV:\n" +
+    "            obj = json.loads(INIT_OV); obj['id'] = mid; send(json.dumps(obj))\n" +
+    "        else:\n" +
+    "            send(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{}}}))\n" +
+    "    elif m == 'tools/call':\n" +
+    "        obj = json.loads(TOOL_OV); obj['id'] = mid; send(json.dumps(obj))\n"
+    assert(cu_test_write_text(w, drv_p, drv_src), "write " + cname)
+    let tc_c = ComputerUseTestConfig::{
+      ..default_computer_use_test_config("windows"),
+      helper_available_override: Some(true),
+      win_driver_argv: [py, drv_p].to_imm(),
+      runtime_dir: tmp,
+    }
+    let hc = computer_use_handle_for_test(mgr, tc_c, Some(desktop_control_handle_new()))
+    hc.begin_connection(1L)
+    let res = execute_computer_use(w, cfg, hc, cu_test_parse("{\"action\":\"start\",\"session_id\":\"A\"}"))
+    let retained = hc.win_conn.with_lock(fn(c) { c is Some(_) })
+    assert(!cu_test_bool(res, "ok"), cname + " must fail")
+    assert(!hc.win_owns(w, "A"), cname + " must not publish owner")
+    assert(retained == expect_retained, cname + " retained=" + retained.to_string() + " expected=" + expect_retained.to_string())
+    hc.shutdown(w)
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "computer_use Wave S7 v3 P1-2: unavailable macOS helper does not busy-spin user-hold retries" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-s7-v3-mac-") {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "temp dir failed: " + e.to_string())
+      return
+    }
+  }
+  let sock = fs::join(tmp, "cu.sock")
+  let app_dir = join_for_platform(tmp, "Comma Computer Use.app", false)
+  assert(fs::create_dir_all(w, app_dir) is Ok(()), "mkdir mock app")
+  let lfd = lc_ipc_unix_listen_path(sock)
+  assert(lfd > 0L, "listen unix")
+  let srv_stop = AtomicInt::new(0)
+  let drop_conns = AtomicInt::new(0)
+  let conn_count = AtomicInt::new(0)
+  let stop_c = srv_stop
+  let drop_c = drop_conns
+  let count_c = conn_count
+  let srv_job = fn() {
+    while stop_c.load() == 0 {
+      let cfd = lc_ipc_unix_accept_fd(lfd, 40)
+      if cfd <= 0L {
+        continue
+      }
+      let _ = count_c.fetch_add(1)
+      if drop_c.load() != 0 {
+        lc_ipc_release_handle(cfd)
+        continue
+      }
+      let buf = StringBuilder::new()
+      match lc_test_read_line_timeout(cfd, buf, 1000) {
+        Some(line) =>
+        if line.contains("\"hello\"") {
+          let _ = lc_ipc_write_bytes(
+            cfd,
+            ("{\"ok\":true,\"message\":" + host_runtime::stringify_ecma_json(json::JsonValue::JStr(COMPUTER_USE_HELLO_MESSAGE)) + "}\n").to_bytes(),
+          )
+        } else {
+          let _ = lc_ipc_write_bytes(cfd, "{\"kind\":\"final\",\"response\":{\"ok\":true,\"message\":\"ok\"}}\n".to_bytes())
+        }
+        None => ()
+      }
+      lc_ipc_release_handle(cfd)
+    }
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(_) => {
+      lc_ipc_release_handle(lfd)
+      assert(false, "spawn server")
+      return
+    }
+  }
+
+  let dc = desktop_control_handle_new()
+  let mgr = live_control_daemon_manager_new()
+  let tc = ComputerUseTestConfig::{
+    ..default_computer_use_test_config("macos"),
+    helper_app: app_dir,
+    helper_available_override: Some(true),
+    socket_path: sock,
+    runtime_dir: tmp,
+    skip_macos_ensure: true,
+    static_auth_token: "tok-v3",
+  }
+  let h = computer_use_handle_for_test(mgr, tc, Some(dc))
+  h.begin_connection(1L)
+  let s = execute_computer_use(w, default_connector_config(), h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"A\"}"))
+  assert(cu_test_bool(s, "ok"), "mac start ok")
+
+  drop_conns.store(1)
+  let n0 = conn_count.load()
+  dc.set_held(true)
+  cu_v2_pause_ms(120L)
+  let n1 = conn_count.load()
+  dc.set_held(false)
+  cu_v2_pause_ms(40L)
+  let n2 = conn_count.load()
+  assert(n1 - n0 <= 2, "must not busy-spin hello retries when helper is unavailable, got " + (n1 - n0).to_string())
+  assert(n2 - n1 <= 2, "must not busy-spin hello retries after release, got " + (n2 - n1).to_string())
+
+  h.shutdown(w)
+  srv_stop.store(1)
+  srv_th.join()
+  lc_ipc_release_handle(lfd)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "computer_use Wave S7 v4 P1-1: queued end cancel, outer timeout, and end refusal retire borrowed driver and unblock next session" (w : World) {
+  let py = match cu_test_find_python(w) {
+    Some(p) => p
+    None => {
+      assert(false, "python interpreter required for Wave S7 v4 tests")
+      return
+    }
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-s7-v4-life-") {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "temp dir failed: " + e.to_string())
+      return
+    }
+  }
+  let modes : Array[String] = ["cancelQueued", "outerTimeout", "endRefused"]
+  for mode in modes {
+    let sub = fs::join(tmp, mode)
+    assert(fs::create_dir_all(w, sub) is Ok(()), "mkdir " + mode)
+    let drv = fs::join(sub, "drv.py")
+    let log_path = fs::join(sub, "log.txt")
+    let pid_path = fs::join(sub, "pid.txt")
+    let refuse_end = if mode == "endRefused" { "True" } else { "False" }
+    let drv_src =
+    "import json, os, sys, time\n" +
+    "LOG_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(log_path)) + "\n" +
+    "PID_PATH = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(pid_path)) + "\n" +
+    "REFUSE_END = " + refuse_end + "\n" +
+    "with open(PID_PATH, 'w', encoding='utf-8') as f: f.write(str(os.getpid()))\n" +
+    "active = False\n" +
+    "def send(obj):\n" +
+    "    sys.stdout.write(json.dumps(obj) + '\\n')\n" +
+    "    sys.stdout.flush()\n" +
+    "for raw in sys.stdin:\n" +
+    "    line = raw.strip()\n" +
+    "    if not line: continue\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    mid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        send({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{'tools':{}}}})\n" +
+    "    elif m == 'tools/call':\n" +
+    "        name = msg['params']['name']\n" +
+    "        with open(LOG_PATH, 'a', encoding='utf-8') as f: f.write(name + '\\n')\n" +
+    "        if name == 'start_session':\n" +
+    "            if active:\n" +
+    "                send({'jsonrpc':'2.0','id':mid,'result':{'isError':True,'content':[{'type':'text','text':'prior session still active'}]}})\n" +
+    "            else:\n" +
+    "                active = True\n" +
+    "                send({'jsonrpc':'2.0','id':mid,'result':{'content':[]}})\n" +
+    "        elif name == 'end_session':\n" +
+    "            if REFUSE_END:\n" +
+    "                send({'jsonrpc':'2.0','id':mid,'error':{'code':-32000,'message':'end refused'}})\n" +
+    "            else:\n" +
+    "                active = False\n" +
+    "                send({'jsonrpc':'2.0','id':mid,'result':{'content':[]}})\n" +
+    "        elif name == 'list_apps':\n" +
+    "            time.sleep(0.35)\n" +
+    "            send({'jsonrpc':'2.0','id':mid,'result':{'structuredContent':{'apps':[]},'content':[]}})\n" +
+    "        else:\n" +
+    "            send({'jsonrpc':'2.0','id':mid,'result':{'content':[]}})\n"
+    assert(cu_test_write_text(w, drv, drv_src), "write drv " + mode)
+
+    let dc = desktop_control_handle_new()
+    let mgr = live_control_daemon_manager_new()
+    let cfg = default_connector_config()
+    let tc = ComputerUseTestConfig::{
+      ..default_computer_use_test_config("windows"),
+      helper_available_override: Some(true),
+      win_driver_argv: [py, drv].to_imm(),
+      runtime_dir: sub,
+    }
+    let h = computer_use_handle_for_test(mgr, tc, Some(dc))
+    h.begin_connection(1L)
+    let sa = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"A\"}"))
+    assert(cu_test_bool(sa, "ok"), mode + ": start(A) ok")
+    let pid1 = match read_limited_bytes(w, pid_path, 64) {
+      Ok(b) => b.to_string()
+      Err(_) => ""
+    }
+    let list_ok = AtomicInt::new(0)
+    let list_ok_bg = list_ok
+    let w_bg = w
+    let h_bg = h
+    let list_job = fn() {
+      let r = execute_computer_use_with_context(
+        w_bg,
+        default_connector_config(),
+        h_bg,
+        None,
+        AtomicInt::new(0),
+        None,
+        1L,
+        cu_test_parse("{\"action\":\"list_apps\",\"session_id\":\"A\"}"),
+      )
+      if cu_test_bool(r, "ok") {
+        list_ok_bg.store(1)
+      }
+    }
+    let th_list = match thread::start(move list_job) {
+      Ok(t) => t
+      Err(_) => {
+        assert(false, "spawn list_apps")
+        return
+      }
+    }
+    assert(cu_v2_wait_for_log(w, log_path, "list_apps", 1500L), mode + ": driver saw list_apps")
+
+    let rc_end = request_cancel_registry_new()
+    let rc_bg = rc_end
+    let cancel_mode = mode
+    let cancel_job = fn() {
+      if cancel_mode == "cancelQueued" {
+        cu_v2_pause_ms(70L)
+        rc_bg.cancel_all()
+      }
+    }
+    let th_cancel = match thread::start(move cancel_job) {
+      Ok(t) => t
+      Err(_) => {
+        assert(false, "spawn cancel")
+        return
+      }
+    }
+
+    let stop = AtomicInt::new(0)
+    let end_cfg = ConnectorConfig::{
+      ..default_connector_config(),
+      request_execution_timeout_ms: if mode == "outerTimeout" { 90L } else { 5000L },
+    }
+    let tbl = ProcessTable::{
+      ..process_table_new_with_desktop_control(stop, dc),
+      computer_use: h,
+    }
+    let scope_st = init_runtime_scope_state(w, end_cfg)
+    let end_disp = dispatch_request_with_cancel_gen(
+      w,
+      end_cfg,
+      scope_st,
+      tbl,
+      stop,
+      Some(rc_end),
+      1L,
+      "r-end-v4",
+      "computer_use",
+      cu_test_parse("{\"action\":\"end\",\"session_id\":\"A\"}"),
+    )
+    th_list.join()
+    th_cancel.join()
+
+    let end_wire = host_runtime::encode_message_json(end_disp.reply)
+    assert(list_ok.load() == 1, mode + ": in-flight list_apps must complete cleanly")
+    if mode == "outerTimeout" {
+      assert(end_wire.contains("station request timed out"), mode + ": outer timeout must return wire timeout, got " + end_wire)
+    } else {
+      assert(end_wire.contains("\"ok\":false"), mode + ": failed end must not claim ok=true, got " + end_wire)
+    }
+    assert(!h.win_owns(w, "A"), mode + ": owner A must be cleared")
+    assert(dc.state.with_lock(fn(st) { st.active_sessions.length() == 0 }), mode + ": dc active_sessions must be empty")
+    assert(h.win_conn.with_lock(fn(c) { c is None }), mode + ": retired driver conn must be destroyed on return")
+
+    let sb = execute_computer_use(w, cfg, h, cu_test_parse("{\"action\":\"start\",\"session_id\":\"B\"}"))
+    assert(cu_test_bool(sb, "ok"), mode + ": start(B) must succeed on fresh driver: " + cu_test_str(sb, "error"))
+    let pid2 = match read_limited_bytes(w, pid_path, 64) {
+      Ok(b) => b.to_string()
+      Err(_) => ""
+    }
+    assert(pid1 != "" && pid2 != "" && pid1 != pid2, mode + ": start(B) must use a fresh driver process")
+    tbl.shutdown(w)
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "computer_use Wave S7 v4 P1-2: typed MCP initialize, CallToolResult, and JSON-RPC error validation" (w : World) {
+  let py = match cu_test_find_python(w) {
+    Some(p) => p
+    None => {
+      assert(false, "python interpreter required for Wave S7 v4 MCP validation tests")
+      return
+    }
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "cu-s7-v4-mcp-") {
+    Ok(p) => p
+    Err(e) => {
+      assert(false, "temp dir failed: " + e.to_string())
+      return
+    }
+  }
+  // (name, init_override, tool_override, expect_ok, expect_kept)
+  let cases : Array[(String, String, String, Bool, Bool)] = [
+    ("intCode", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"normal\"}}", false, true),
+    ("strCode", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":\"-32000\",\"message\":\"string code\"}}", false, false),
+    ("floatCode", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":1.5,\"message\":\"float\"}}", false, false),
+    ("badMessage", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":42}}", false, false),
+    ("bothNull", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":null,\"result\":{\"content\":[]}}", false, false),
+    ("missingText", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\"}]}}", false, false),
+    ("missingImage", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\"}]}}", false, false),
+    ("missingMime", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"YQ==\"}]}}", false, false),
+    (
+      "badSecondImage",
+      "",
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"YQ==\",\"mimeType\":\"image/png\"},{\"type\":\"image\",\"data\":false,\"mimeType\":\"image/png\"}]}}",
+      false,
+      false,
+    ),
+    ("nullStructured", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[],\"structuredContent\":null}}", false, false),
+    ("emptyTool", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}", true, true),
+    ("emptyInit", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", "", false, false),
+    (
+      "initBadProtocolType",
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":17,\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"local\",\"version\":\"1\"}}}",
+      "",
+      false,
+      false,
+    ),
+  ]
+  let mgr = live_control_daemon_manager_new()
+  let cfg = default_connector_config()
+  for item in cases {
+    let (cname, init_ov, tool_ov, expect_ok, expect_kept) = item
+    let drv_p = fs::join(tmp, "drv_" + cname + ".py")
+    let drv_src =
+    "import json, sys\n" +
+    "INIT_OV = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(init_ov)) + "\n" +
+    "TOOL_OV = " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(tool_ov)) + "\n" +
+    "def send(raw):\n" +
+    "    sys.stdout.write(raw + '\\n')\n" +
+    "    sys.stdout.flush()\n" +
+    "for raw in sys.stdin:\n" +
+    "    line = raw.strip()\n" +
+    "    if not line: continue\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    mid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        if INIT_OV:\n" +
+    "            obj = json.loads(INIT_OV); obj['id'] = mid; send(json.dumps(obj))\n" +
+    "        else:\n" +
+    "            send(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','serverInfo':{'name':'local','version':'1'},'capabilities':{'tools':{}}}}))\n" +
+    "    elif m == 'tools/call':\n" +
+    "        obj = json.loads(TOOL_OV); obj['id'] = mid; send(json.dumps(obj))\n"
+    assert(cu_test_write_text(w, drv_p, drv_src), "write " + cname)
+    let tc_c = ComputerUseTestConfig::{
+      ..default_computer_use_test_config("windows"),
+      helper_available_override: Some(true),
+      win_driver_argv: [py, drv_p].to_imm(),
+      runtime_dir: tmp,
+    }
+    let hc = computer_use_handle_for_test(mgr, tc_c, Some(desktop_control_handle_new()))
+    hc.begin_connection(1L)
+    let res = execute_computer_use(w, cfg, hc, cu_test_parse("{\"action\":\"start\",\"session_id\":\"A\"}"))
+    let kept = hc.win_conn.with_lock(fn(c) { c is Some(_) })
+    assert(cu_test_bool(res, "ok") == expect_ok, cname + ": ok mismatch")
+    assert(hc.win_owns(w, "A") == expect_ok, cname + ": owner mismatch")
+    assert(kept == expect_kept, cname + ": kept=" + kept.to_string() + " expected=" + expect_kept.to_string())
+    hc.shutdown(w)
+  }
+  let _ = fs::remove_all(w, tmp)
+}

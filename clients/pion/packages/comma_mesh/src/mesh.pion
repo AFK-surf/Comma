@@ -16,6 +16,12 @@ pub fn mesh_wake() -> Unit {
 }
 
 ///|
+/// Enables or disables driver-side stats dirty wakeups (only enabled while analytics consent is active).
+pub fn mesh_set_stats_watch(on : Bool) -> Unit {
+  the_gate.set_stats_watch(on)
+}
+
+///|
 /// An operation's answer: its JSON (`Null` when it failed), its error ("" when it succeeded), its bytes if it has any.
 pub struct MeshAnswer {
   pub id : Int64

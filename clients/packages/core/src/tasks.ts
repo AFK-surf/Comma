@@ -143,6 +143,7 @@ export function taskItem(
           },
         }
       : {}),
+    ...(conversation.image_generation === true ? { imageGeneration: true } : {}),
     labels: conversation.labels ?? [],
     ...(conversation.pull_request ? { pullRequest: conversation.pull_request } : {}),
     ...(conversation.client_platform === undefined

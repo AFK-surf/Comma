@@ -61,8 +61,8 @@ defmodule SalixIM.ConversationArchive do
   defp optional_identity(row),
     do: row |> Map.put_new("request_identity", nil) |> Map.put_new("request_fingerprint", nil)
 
-  def hydrate_many(snapshots) do
-    with {:ok, cache} <- prefetch_segments(snapshots) do
+  def hydrate_many(snapshots, opts \\ []) when is_list(snapshots) and is_list(opts) do
+    with {:ok, cache} <- prefetch_segments(snapshots, opts) do
       Enum.reduce_while(snapshots, {:ok, [], cache}, fn snapshot, {:ok, messages, cache} ->
         case hydrate(snapshot, cache) do
           {:ok, message, cache} -> {:cont, {:ok, [message | messages], cache}}
@@ -113,7 +113,17 @@ defmodule SalixIM.ConversationArchive do
         "request_fingerprint" => snapshot.request_fingerprint
       })
 
-  defp prefetch_segments(snapshots) do
+  defp prefetch_segments(snapshots, opts) do
+    case Keyword.fetch(opts, :timeout_ms) do
+      :error ->
+        prefetch_segments_default(snapshots)
+
+      {:ok, timeout_ms} ->
+        prefetch_segments_bounded(snapshots, timeout_ms)
+    end
+  end
+
+  defp prefetch_segments_default(snapshots) do
     with {:ok, keys} <- archived_segment_keys(snapshots) do
       case keys do
         [] ->
@@ -140,6 +150,68 @@ defmodule SalixIM.ConversationArchive do
             {:exit, _reason}, _acc ->
               {:halt, {:error, :archive_unreadable}}
           end)
+      end
+    end
+  end
+
+  defp prefetch_segments_bounded(_snapshots, timeout_ms)
+       when not is_integer(timeout_ms) or timeout_ms <= 0,
+       do: {:error, :archive_timeout}
+
+  defp prefetch_segments_bounded(snapshots, timeout_ms) do
+    with {:ok, keys} <- archived_segment_keys(snapshots) do
+      case keys do
+        [] ->
+          {:ok, %{}}
+
+        keys ->
+          deadline_ms = SystemsClock.monotonic_time(:millisecond) + timeout_ms
+          fetch_segments_before(keys, deadline_ms, %{})
+      end
+    end
+  end
+
+  defp fetch_segments_before([], deadline_ms, cache) do
+    if deadline_ms - SystemsClock.monotonic_time(:millisecond) <= 0 do
+      {:error, :archive_timeout}
+    else
+      {:ok, cache}
+    end
+  end
+
+  defp fetch_segments_before(keys, deadline_ms, cache) do
+    remaining_ms = deadline_ms - SystemsClock.monotonic_time(:millisecond)
+
+    if remaining_ms <= 0 do
+      {:error, :archive_timeout}
+    else
+      {batch, rest} = Enum.split(keys, @hydrate_concurrency)
+
+      result =
+        batch
+        |> SystemsClock.async_stream_nolink(&{&1, fetch_segment(&1)},
+          max_concurrency: @hydrate_concurrency,
+          timeout: remaining_ms,
+          on_timeout: :kill_task,
+          ordered: true
+        )
+        |> Enum.reduce_while({:ok, cache}, fn
+          {:ok, {key, {:ok, rows_by_seq}}}, {:ok, acc} ->
+            {:cont, {:ok, Map.put(acc, key, rows_by_seq)}}
+
+          {:ok, {_key, {:error, _} = error}}, _acc ->
+            {:halt, error}
+
+          {:exit, :timeout}, _acc ->
+            {:halt, {:error, :archive_timeout}}
+
+          {:exit, _reason}, _acc ->
+            {:halt, {:error, :archive_unreadable}}
+        end)
+
+      case result do
+        {:ok, next_cache} -> fetch_segments_before(rest, deadline_ms, next_cache)
+        error -> error
       end
     end
   end

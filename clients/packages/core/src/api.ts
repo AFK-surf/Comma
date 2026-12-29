@@ -347,9 +347,14 @@ export class Api {
               )
             );
           const tag = header(response, "etag");
+          const noStore = header(response, "cache-control")
+            ?.split(",")
+            .some((directive) => directive.trim().toLowerCase() === "no-store");
           return Effect.succeed({
             notModified: false,
-            value: this.#shared(account, `${method} ${path}`, out.data),
+            value: noStore
+              ? out.data
+              : this.#shared(account, `${method} ${path}`, out.data),
             ...(tag ? { etag: tag } : {}),
           });
         })

@@ -589,6 +589,75 @@ defmodule SalixAgent.ActivationSourceLedgerTest do
                )
     end
 
+    test "the Router's own schedule needs no person and enforces own_work safety boundaries" do
+      own_schedule = %{
+        name: "schedule.create",
+        args: %{
+          "own_work" => true,
+          "run_at" => "2026-12-28T10:10:00Z",
+          "dedupe_key" => "checkback:C_1:T_1",
+          "prompt" => "Re-check unanswered question"
+        }
+      }
+
+      # Multi-person batch: own_work schedule clears people, binds :none, and drops reply_origin.
+      multi_ctx = Map.put(people_context(), :reply_origin, %{"source_message_id" => "a1"})
+      assert {:ok, own_ctx} = ToolCallProvenance.select(own_schedule, multi_ctx)
+      assert SalixStore.ActingPerson.get(own_ctx) == :none
+      assert SalixAgent.Principal.creator(own_ctx) == nil
+      refute Map.has_key?(own_ctx, :reply_origin)
+
+      # Single-person turn: own_work schedule also clears person identity instead of binding them.
+      [person_a | _] = people_context().trusted_origins
+
+      single_ctx = %{
+        acting: {:person, person_a, "a1"},
+        trusted_origins: [person_a],
+        source_message_ids: ["a1"],
+        reply_origin: person_a
+      }
+
+      assert {:ok, single_own_ctx} = ToolCallProvenance.select(own_schedule, single_ctx)
+      assert SalixStore.ActingPerson.get(single_own_ctx) == :none
+      assert SalixAgent.Principal.creator(single_own_ctx) == nil
+      refute Map.has_key?(single_own_ctx, :reply_origin)
+
+      # Conflict with explicit acting_source_message_id fails closed with actionable guidance.
+      conflict_call = Map.put(own_schedule, :acting_source_message_id, "a1")
+
+      assert {:error, "acting_source_conflict"} =
+               ToolCallProvenance.select(conflict_call, people_context())
+
+      conflict_guidance =
+        ToolCallProvenance.acting_source_guidance(
+          "acting_source_conflict",
+          conflict_call,
+          people_context()
+        )
+
+      assert conflict_guidance =~ "acting_source_conflict"
+      refute conflict_guidance =~ "Several people wait"
+
+      # Nested inside a person-bound script.run fails closed.
+      {:ok, person_script} =
+        ToolCallProvenance.bind_person(
+          %{name: "script.run", args: %{}, acting_source_message_id: "a1"},
+          people_context()
+        )
+
+      assert {:error, "acting_source_required"} =
+               ToolCallProvenance.select(own_schedule, person_script)
+
+      # Proactive handoff turn cannot bypass proactive.act via own_work schedule.
+      proactive_ctx =
+        Map.update!(people_context(), :trusted_origins, fn origins ->
+          origins ++ [%{"proactive_handoff" => true, "source_actor_type" => "system"}]
+        end)
+
+      assert {:error, "proactive_handoff_not_delegation"} =
+               ToolCallProvenance.select(own_schedule, proactive_ctx)
+    end
+
     test "a tool that acts as a person returns the guidance when nobody is named" do
       for {name, args} <- [
             {"schedule.create", %{"prompt" => "p", "cron" => "0 9 * * *"}},

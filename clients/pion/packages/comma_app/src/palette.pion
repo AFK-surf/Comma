@@ -109,8 +109,10 @@ fn palette_groups_for(m : comma_app_state::AppModel, q : String) -> Array[comma_
   for c in m.palette_menus() { menus.push((c, msg(c.title_key()), english_of(c.title_key()))) }
   // (`canInvitePersonalMeetingBot`: a personal workspace)
   let meeting_bot = if m.personal_meetings_here.get() { Some((msg("search_palette_invite_meeting_bot"), english_of("search_palette_invite_meeting_bot"))) } else { None }
+  let home : Array[(comma_app_state::HomeCommand, String, String)] = []
+  for c in comma_app_state::home_commands() { home.push((c, msg(c.title_key()), english_of(c.title_key()))) }
   let on = fn(s : comma_app_state::Shortcut) { s != comma_app_state::Shortcut::NewTask || m.shortcut_on(s) }
-  comma_app_state::palette_groups(q, m.salix_tasks(), m.files.get(), shortcut_title, english=shortcut_english, menus~, meeting_bot~, found=m.more.palette_found.get(), task_groups=m.more.task_groups.get(), current_group=m.more.current_group.get(), on~)
+  comma_app_state::palette_groups(q, m.salix_tasks(), m.files.get(), shortcut_title, english=shortcut_english, menus~, meeting_bot~, home~, found=m.more.palette_found.get(), task_groups=m.more.task_groups.get(), current_group=m.more.current_group.get(), on~)
 }
 
 ///|
@@ -286,6 +288,10 @@ fn row_look(m : comma_app_state::AppModel, e : comma_app_state::PaletteEntry, wo
       let t = msg("search_palette_invite_meeting_bot")
       RowLook::{ ..plain, icon: "VideoIcon", title: t, title_marks: marks(t) }
     }
+    comma_app_state::PaletteEntry::PaletteHome(c) => {
+      let t = msg(c.title_key())
+      RowLook::{ ..plain, icon: "SquareGridCircleIcon", title: t, title_marks: marks(t) }
+    }
     comma_app_state::PaletteEntry::PaletteFile(id) =>
       match comma_app_state::find_file(signals::untracked(fn() { m.files.get() }), id) {
         Some(f) => RowLook::{ ..plain, icon: if f.kind == comma_app_state::FileKind::KindImage { "ImageIcon" } else { "FileIcon" }, title: f.name, title_marks: marks(f.name), meta: palette_date(f.modified_ms) }
@@ -368,12 +374,9 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
     host.show(fn() { m.palette.get() != None }, leave=comma_tokens::ms_menu_exit, fn(o : view::View) -> Unit {
       let open = fn() { m.palette.get() != None }
       let kept_seen : signals::Ref[Option[PaletteSeen]] = signals::ref_new(None)
-      let e = comma_ui::opening(o, open, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
-      let _ = o.over(view::Live::Is(true)).modal(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
-      // (the scrim: `comma-dialog-scrim`; a press on it closes the palette)
-      let _ = plain_button(o, fn() { msg("search_palette_close") }, fn() { m.act(comma_app_state::AppAction::ClosePalette) }, fn(sc : view::View) {
-        let _ = sc.over(view::Live::Is(true)).alpha(view::Live::By(fn() { e.shown(sc) })).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
-      })
+      let e = comma_ui::opening(o, open, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit, out_ease=comma_tokens::ease_surface_smooth_out)
+      let _ = o.over(view::Live::Is(true)).modal(view::Live::By(open)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      comma_ui::modal_scrim_node(o, e, open, true, fn() { m.act(comma_app_state::AppAction::ClosePalette) }, label=fn() { msg("search_palette_close") })
       let d = o.box(fn(_ : view::View) -> Unit { () })
       let modal_overlay = o.box(fn(ov : view::View) -> Unit {
         let _ = ov.over(view::Live::Is(true)).points(view::Live::Is(false))
@@ -382,19 +385,13 @@ pub fn palette_node(parent : view::View, f : Frame) -> Unit {
       {
         let w = fn() { let cap = comma_tokens::width_xl + comma_tokens::space_7xl; let room = m.window.get().0 - comma_tokens::space_4xl; if room < cap { room } else { cap } }
         let h = fn() { let room = m.window.get().1 - comma_tokens::space_4xl; if room < palette_max_height { room } else { palette_max_height } }
-        // (its opacity its own and the whole modal's as one group, as CSS `opacity` on `.comma-command-palette-modal`
-        // is: in over feedback-in on smooth-out, out over menu-exit on sharp-in; its ground, its search, its list, its
-        // preview and its footer together, never its words gone ahead of an empty card)
-        let faded = comma_ui::opening(d, open, comma_tokens::ms_feedback_in, comma_tokens::ms_menu_exit, in_ease=comma_tokens::ease_smooth_out)
-        // (its scale its own (command-palette.css `.comma-command-palette-modal`): in from `--motion-scale-menu-enter`
-        // over spatial-move on surface-smooth-out, out to `--motion-scale-command-palette-exit` over menu-exit on
-        // sharp-in)
+        let faded = comma_ui::opening(d, open, comma_tokens::ms_feedback_in, comma_tokens::ms_menu_exit, in_ease=comma_tokens::ease_smooth_out, out_ease=comma_tokens::ease_surface_smooth_out)
         let grown = comma_ui::Eased::new(if signals::untracked(fn() { ui::reduced_motion() }) { 1.0 } else { comma_tokens::motion_scale_menu_enter })
         d.reacts(open, fn(now : Bool) {
           if now {
             grown.go(d, 1.0, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
           } else {
-            grown.go(d, comma_tokens::motion_scale_command_palette_exit, comma_tokens::ms_menu_exit, comma_tokens::ease_sharp_in)
+            grown.go(d, comma_tokens::motion_scale_command_palette_exit, comma_tokens::ms_menu_exit, comma_tokens::ease_surface_smooth_out)
           }
         })
         let _ = d.width(view::Live::By(fn() { Some(w()) })).height(view::Live::By(fn() { Some(h()) })).shrink(view::Live::Is(1.0))

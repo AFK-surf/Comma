@@ -42,8 +42,6 @@
 
   # A timer per request: armed for the caller that asked, about its own
   # request, and none while nothing asks.
-  BillingCore.FeeControl.Server =>
-    "the deadline of a fee check, cancelled when the check answers",
   SalixAgent.Decide.Limits =>
     "the end of the rate window of the Tenant and Group that just called",
   SalixAgent.DependencyRunner => "the deadline of a dependency job it started",

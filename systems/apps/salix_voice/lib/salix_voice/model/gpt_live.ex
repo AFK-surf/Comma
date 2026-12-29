@@ -241,6 +241,14 @@ defmodule SalixVoice.Model.GptLive do
 
   @impl WebSockex
   def handle_disconnect(status, state) do
+    case status do
+      %{reason: %WebSockex.RequestError{code: code, message: message}} ->
+        SalixAgent.PlatformServiceAccount.report("openai_voice", code, message)
+
+      _ ->
+        :ok
+    end
+
     unless state.started? or state.closed_sent? do
       notify(state, {:error, {:disconnected, disconnect_reason(status)}})
     end
@@ -321,6 +329,7 @@ defmodule SalixVoice.Model.GptLive do
     error = if is_map(event["error"]), do: event["error"], else: %{"message" => "error"}
 
     Logger.warning("GPT-Live error code=#{inspect(error["code"])} type=#{inspect(error["type"])}")
+    report_account_refusal(error)
 
     notify(state, {:error, error})
     {:ok, state}
@@ -425,6 +434,23 @@ defmodule SalixVoice.Model.GptLive do
   defp next_event_id(state) do
     seq = state.event_seq + 1
     {"evt_" <> Integer.to_string(seq), %{state | event_seq: seq}}
+  end
+
+  # The platform pays for the voice model's OpenAI account: an exhausted
+  # or rejected account stops every call until an operator acts.
+  defp report_account_refusal(error) do
+    codes = [error["code"], error["type"]]
+
+    cond do
+      "insufficient_quota" in codes or "billing_hard_limit_reached" in codes ->
+        SalixAgent.PlatformServiceAccount.report_reason("openai_voice", "quota_exhausted")
+
+      "invalid_api_key" in codes ->
+        SalixAgent.PlatformServiceAccount.report_reason("openai_voice", "credentials_rejected")
+
+      true ->
+        :ok
+    end
   end
 
   defp disconnect_reason(%{reason: {:remote, code, _message}}), do: {:remote, code}

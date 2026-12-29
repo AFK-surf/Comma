@@ -63,7 +63,7 @@ test "Settings comes in as one group: on its first frames its words are seen as 
   let t = dof_moving(m)
   t.run_shown(600.0)
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
-  dof_check(t, msg("settings_theme"), "Settings")
+  dof_check(t, msg("settings_font_size"), "Settings")
   t.dispose()
 }
 

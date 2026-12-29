@@ -545,6 +545,7 @@ export class FakeDownloads implements DownloadPorts {
   readonly files = new Map<string, Uint8Array>();
   /** Each download's request, in order. */
   readonly requests: ApiRequest[] = [];
+  openUrl?: DownloadPorts["openUrl"];
   readonly #api: FakeCommaApi;
   readonly #open = new Map<number, { path: string; body: Uint8Array; told: boolean }>();
   #next = 1;

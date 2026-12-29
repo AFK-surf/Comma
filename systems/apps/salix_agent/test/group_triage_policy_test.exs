@@ -174,11 +174,25 @@ defmodule SalixAgent.GroupTriagePolicyTest do
     end
   end
 
-  test "a chat with outside members gets no file, and an unbound round gets nothing", ctx do
+  test "a chat with outside members reads only /org/external, and an unbound round gets nothing",
+       ctx do
     {names, external} = round(ctx.worker, [origin("cnv1_own", true)])
     assert GroupTriagePolicy.level(external) == :external
-    refute Enum.any?(names, &String.starts_with?(&1, "fs."))
-    refute allowed?(external, "fs.read_file", %{"path" => "/org/runbook.md"})
+
+    assert Enum.sort(Enum.filter(names, &String.starts_with?(&1, "fs."))) ==
+             ~w(fs.list_files fs.read_file fs.stat_file)
+
+    assert allowed?(external, "fs.read_file", %{"path" => "/org/external/faq.md"})
+    assert allowed?(external, "fs.list_files", %{"prefix" => "/org/external"})
+
+    for path <- ~w(/org /org/runbook.md /org/external/../runbook.md /org/external-prices.md
+                   /org/externals/a.md /.runtime/skills/a.md /memory/MEMORY.md org/external/a.md) do
+      refute allowed?(external, "fs.read_file", %{"path" => path}), path
+      refute allowed?(external, "fs.list_files", %{"prefix" => path}), path
+    end
+
+    refute allowed?(external, "fs.write_file", %{"path" => "/org/external/faq.md"})
+    refute allowed?(external, "fs.list_files", %{})
     assert allowed?(external, "im_api.feishu.get_chat_history", %{"chat_id" => "oc_rd"})
 
     # Two Tasks in one turn, or none, bind nothing.

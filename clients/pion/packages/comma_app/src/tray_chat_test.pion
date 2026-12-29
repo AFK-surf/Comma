@@ -57,16 +57,21 @@ test "tray chat pure math: crossfade, name pill windows, scale pivot and shell a
   debug_assert(tray_chat_approx(tray_chat_shell_alpha(0.35), 0.35, 0.0001), "alpha(0.35) == 0.35")
   debug_assert(tray_chat_approx(tray_chat_shell_alpha(1.0), 1.0, 0.0001), "alpha(1) == 1")
 
-  // Mark ink p in [0.15, 0.45] and call blend cp in [0, 1]
+  // Mark ink p in [0.15, 0.45] and call blend cp in [0, 1] (stays primary in call)
   let menu_l = tray_chat_menu_ink(false)
   let prim_l = 0x112233FFL
-  let white = 0xFFFFFFFFL
-  debug_assert(tray_chat_mark_ink(0.0, 0.0, menu_l, prim_l, white) == menu_l, "p=0 ink == menu_ink")
-  debug_assert(tray_chat_mark_ink(0.15, 0.0, menu_l, prim_l, white) == menu_l, "p=0.15 ink == menu_ink")
-  debug_assert(tray_chat_mark_ink(0.30, 0.0, menu_l, prim_l, white) == comma_ui::mix(prim_l, 0.5, menu_l), "p=0.30 ink midpoint")
-  debug_assert(tray_chat_mark_ink(0.45, 0.0, menu_l, prim_l, white) == prim_l, "p=0.45 ink == primary")
-  debug_assert(tray_chat_mark_ink(1.0, 0.0, menu_l, prim_l, white) == prim_l, "p=1 ink == primary")
-  debug_assert(tray_chat_mark_ink(1.0, 1.0, menu_l, prim_l, white) == white, "cp=1 ink == white")
+  debug_assert(tray_chat_mark_ink(0.0, 0.0, menu_l, prim_l) == menu_l, "p=0 ink == menu_ink")
+  debug_assert(tray_chat_mark_ink(0.15, 0.0, menu_l, prim_l) == menu_l, "p=0.15 ink == menu_ink")
+  debug_assert(tray_chat_mark_ink(0.30, 0.0, menu_l, prim_l) == comma_ui::mix(prim_l, 0.5, menu_l), "p=0.30 ink midpoint")
+  debug_assert(tray_chat_mark_ink(0.45, 0.0, menu_l, prim_l) == prim_l, "p=0.45 ink == primary")
+  debug_assert(tray_chat_mark_ink(1.0, 0.0, menu_l, prim_l) == prim_l, "p=1 ink == primary")
+  debug_assert(tray_chat_mark_ink(1.0, 1.0, menu_l, prim_l) == prim_l, "cp=1 ink == primary")
+  debug_assert(tray_chat_mark_ink(0.0, 1.0, menu_l, prim_l) == prim_l, "p=0 cp=1 ink == primary")
+  debug_assert(tray_chat_approx(tray_chat_avatar_alpha(0.0), 0.0, 0.0001), "avatar alpha p=0 == 0")
+  debug_assert(tray_chat_approx(tray_chat_avatar_alpha(0.15), 0.0, 0.0001), "avatar alpha p=0.15 == 0")
+  debug_assert(tray_chat_approx(tray_chat_avatar_alpha(0.30), 0.5, 0.0001), "avatar alpha p=0.30 == 0.5")
+  debug_assert(tray_chat_approx(tray_chat_avatar_alpha(0.45), 1.0, 0.0001), "avatar alpha p=0.45 == 1")
+  debug_assert(tray_chat_approx(tray_chat_avatar_alpha(1.0), 1.0, 0.0001), "avatar alpha p=1 == 1")
   debug_assert(tray_chat_approx(tray_chat_mark_alpha(1.0, 0.4, 0.0), 1.0, 0.0001), "chat mark alpha == handoff")
   debug_assert(tray_chat_approx(tray_chat_mark_alpha(1.0, 0.4, 1.0), 0.4, 0.0001), "call mark alpha == shell_alpha")
 
@@ -2724,14 +2729,14 @@ test "tray chat A1 (local): in front, a press, a letter typed and the wheel in t
   let folded_told = hands() - folded
   debug_assert(folded_told == 0, "A1 (local): folded, nothing in the panel tells the hand: \{folded_told}")
 
-  // In front (expanded, the key window): becoming front without input is 0 here (D restores +1 via TrayChatFront);
+  // In front (expanded, the key window): coming to the front tells the hand once (via TrayChatFront);
   // then a press in the composer, a letter, the wheel over the thread and a press on the thread each tell the hand.
   m.ui.router_read_due.v = true
   ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
   t.run_for(600.0)
   let front = hands()
   let front_told = front - folded
-  debug_assert(front_told == 0, "A1 (local): becoming front without input in column is 0 (D restores +1): \{front_told}")
+  debug_assert(front_told == 1, "A1: coming to the front tells the hand once via TrayChatFront: \{front_told}")
   let (cx, cy) = composer_at()
   m.ui.router_read_due.v = true
   let b_press = hands()
@@ -2762,13 +2767,13 @@ test "tray chat A1 (local): in front, a press, a letter typed and the wheel in t
   let behind_told = hands() - behind
   debug_assert(behind_told == 0, "A1 (local): behind, nothing tells the hand: \{behind_told}")
 
-  // In front again without input: 0 here (D restores +1 via TrayChatFront).
+  // In front again: coming to the front again tells the hand once (via TrayChatFront).
   m.ui.router_read_due.v = true
   ui::as_window(wid, fn() { comma_ui::cause(fn() { focus_sig.set(true) }) })
   t.run_for(100.0)
   let again = hands()
   let again_told = again - behind
-  debug_assert(again_told == 0, "A1 (local): in front again without input is 0 (D restores +1): \{again_told}")
+  debug_assert(again_told == 1, "A1: in front again tells the hand once via TrayChatFront: \{again_told}")
 
   // Closed: a key that goes down in the main window tells nothing.
   ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
@@ -4011,23 +4016,6 @@ test "tray chat port3-A1: panel dock Answer reveals only panel thread; model Rev
   let to_main = signals::ref_new(0)
   let cbs = TrayChatCallbacks::{ ..tray_chat_callbacks_noop, on_to_main: fn() { to_main.v += 1 } }
 
-  // Mirrors comma_bridge/src/render.pion L52-60 (`Bridge::route_page`).
-  let main_page = fn(inner : view::View, f : Frame) -> Unit {
-    let home = fn() {
-      match m.route.get() {
-        comma_app_state::Route::Home | comma_app_state::Route::Chat(_) => true
-        _ => false
-      }
-    }
-    inner.show(home, fn(v : view::View) -> Unit {
-      let _ = v.fill()
-      home_page(v, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true)
-    })
-    inner.show(fn() { !home() }, fn(v : view::View) -> Unit {
-      let _ = v.fill()
-      route_page(v, f)
-    })
-  }
   let find_drawn_y = fn(needle : String) -> Double {
     let mut found = -9999.0
     match ui::view_tree() {
@@ -4041,7 +4029,7 @@ test "tray chat port3-A1: panel dock Answer reveals only panel thread; model Rev
     found
   }
 
-  let t = ui::Tester::tree(fn(r : view::View) { app_frame(r, m, main_page) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let t = ui::Tester::tree(fn(r : view::View) { app_frame(r, m, route_page) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
   let host = TrayChatBackdropHost::install(false)
   ui::set_window_tree(fn(_wid : Int, _what : String) {
     fn(root : view::View) {
@@ -4165,23 +4153,6 @@ test "tray chat port3-A2: tray_doorway from non-Home (with floating Router mount
   let to_main = signals::ref_new(0)
   let cbs = TrayChatCallbacks::{ ..tray_chat_callbacks_noop, on_to_main: fn() { to_main.v += 1 } }
 
-  // Mirrors comma_bridge/src/render.pion L52-60 (`Bridge::route_page`).
-  let main_page = fn(inner : view::View, f : Frame) -> Unit {
-    let home = fn() {
-      match m.route.get() {
-        comma_app_state::Route::Home | comma_app_state::Route::Chat(_) => true
-        _ => false
-      }
-    }
-    inner.show(home, fn(v : view::View) -> Unit {
-      let _ = v.fill()
-      home_page(v, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true)
-    })
-    inner.show(fn() { !home() }, fn(v : view::View) -> Unit {
-      let _ = v.fill()
-      route_page(v, f)
-    })
-  }
   let find_drawn_y = fn(needle : String) -> Double {
     let mut found = -9999.0
     match ui::view_tree() {
@@ -4195,7 +4166,7 @@ test "tray chat port3-A2: tray_doorway from non-Home (with floating Router mount
     found
   }
 
-  let t = ui::Tester::tree(fn(r : view::View) { app_frame(r, m, main_page) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let t = ui::Tester::tree(fn(r : view::View) { app_frame(r, m, route_page) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
   let host = TrayChatBackdropHost::install(false)
   ui::set_window_tree(fn(_wid : Int, _what : String) {
     fn(root : view::View) {
@@ -4253,18 +4224,65 @@ test "tray chat port3-A2: tray_doorway from non-Home (with floating Router mount
   debug_assert(target_y >= main_conv.rect.1 - 0.5 && target_y <= main_conv.rect.1 + comma_tokens::space_3xl + 120.0, "T-A2: Home must reveal A2-TARGET-BODY near top+space_3xl: target_y=\{target_y}, conv_top=\{main_conv.rect.1}")
   debug_assert(tail_y < -9000.0 || tail_y > main_conv.rect.1 + main_conv.rect.3, "T-A2: Home tail must NOT be in viewport after reveal: tail_y=\{tail_y}")
 
-  // Navigate away and back to Home -> must land at tail, NOT replay reveal.
+  // Scroll main Home down to tail so A2-TARGET-BODY leaves viewport and A2-LAST-MESSAGE-TAIL is visible.
+  for _ in 0..<6 {
+    t.wheel(main_conv.rect.0 + main_conv.rect.2 * 0.5, main_conv.rect.1 + main_conv.rect.3 * 0.5, 2000.0)
+    t.frame(ms=16.0)
+  }
+  t.run_for(300.0)
+  let tail_y_scrolled = find_drawn_y("A2-LAST-MESSAGE-TAIL")
+  let target_y_scrolled = find_drawn_y("A2-TARGET-BODY")
+  debug_assert(tail_y_scrolled >= main_conv.rect.1 - 0.5 && tail_y_scrolled <= main_conv.rect.1 + main_conv.rect.3 + 5.0, "T-A2: after scrolling to tail, tail must be in viewport: tail_y_scrolled=\{tail_y_scrolled}")
+  debug_assert(target_y_scrolled < -9000.0 || target_y_scrolled < main_conv.rect.1 - 0.5 || target_y_scrolled > main_conv.rect.1 + main_conv.rect.3, "T-A2: after scrolling to tail, target must leave viewport: target_y_scrolled=\{target_y_scrolled}")
+
+  // Navigate away and back to Home under retained `route_page`: scroll position, full `step_reveal` tuple, and MessageContext count stay unchanged.
+  let sr_before_away = m.more.step_reveal.get()
+  let b_away = fx.length()
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
   t.run_for(200.0)
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   t.run_for(500.0)
-  let tail_y2 = find_drawn_y("A2-LAST-MESSAGE-TAIL")
-  debug_assert(tail_y2 > -9000.0 && tail_y2 <= main_conv.rect.1 + main_conv.rect.3 + 5.0, "T-A2: returning to Home must be at tail (no replay): tail_y2=\{tail_y2}")
+  let tail_y_back = find_drawn_y("A2-LAST-MESSAGE-TAIL")
+  let sr_after_back = m.more.step_reveal.get()
+  debug_assert((tail_y_back - tail_y_scrolled).abs() <= 1.0, "T-A2: returning to retained Home must keep scroll position: before=\{tail_y_scrolled}, after=\{tail_y_back}")
+  debug_assert(sr_after_back == sr_before_away, "T-A2: returning to retained Home must NOT change step_reveal tuple: before=(\{sr_before_away.0},\{sr_before_away.1},\{sr_before_away.2}), after=(\{sr_after_back.0},\{sr_after_back.1},\{sr_after_back.2})")
+  debug_assert(count_ctx(b_away) == 0, "T-A2: returning to retained Home must emit 0 MessageContext effects, got \{count_ctx(b_away)}")
+
+  // Visited retained Home (at tail, target out of viewport) -> switch to Inbox -> click doorway from panel back to Home: reveals once.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  t.run_for(200.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.run_for(300.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.run_for(500.0)
+  ui::as_window(wid, fn() {
+    let dock = t.get(view::Role::Group, label=msg("chat_task_panel_label"))
+    t.click(view::Role::Button, label="Near target ask", within=dock)
+  })
+  t.run_for(500.0)
+  let sr_before_ret = m.more.step_reveal.get()
+  let b_ret = fx.length()
+  to_main.v = 0
+  ui::as_window(wid, fn() {
+    let conv = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+    t.click(view::Role::Button, label="Second doorway task", within=conv)
+  })
+  t.run_for(600.0)
+  let main_conv_ret = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "T-A2(retained Home via Inbox): route must be Home")
+  debug_assert(to_main.v == 1, "T-A2(retained Home via Inbox): on_to_main must fire once, got \{to_main.v}")
+  let sr_after_ret = m.more.step_reveal.get()
+  debug_assert(sr_after_ret == ("home", "m-6", sr_before_ret.2 + 1), "T-A2(retained Home via Inbox): step_reveal must be (home, m-6, n+1): before=(\{sr_before_ret.0},\{sr_before_ret.1},\{sr_before_ret.2}), after=(\{sr_after_ret.0},\{sr_after_ret.1},\{sr_after_ret.2})")
+  debug_assert(count_ctx(b_ret) == 0, "T-A2(retained Home via Inbox): loaded target must emit 0 MessageContext effects, got \{count_ctx(b_ret)}")
+  let target_y_ret = find_drawn_y("A2-TARGET-BODY")
+  let tail_y_ret = find_drawn_y("A2-LAST-MESSAGE-TAIL")
+  debug_assert(target_y_ret >= main_conv_ret.rect.1 - 0.5 && target_y_ret <= main_conv_ret.rect.1 + comma_tokens::space_3xl + 120.0, "T-A2(retained Home via Inbox): must reveal A2-TARGET-BODY: target_y_ret=\{target_y_ret}")
+  debug_assert(tail_y_ret < -9000.0 || tail_y_ret > main_conv_ret.rect.1 + main_conv_ret.rect.3, "T-A2(retained Home via Inbox): tail must NOT be in viewport after reveal: tail_y_ret=\{tail_y_ret}")
 
   // Main window ALREADY on Home: close and reopen panel so once-per-open `on_to_main` latch resets, then clicking Second doorway task still reveals m-6 and fires on_to_main once.
   ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
   t.run_for(300.0)
-  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(3); open_sig.set(true) }) })
   t.run_for(500.0)
   ui::as_window(wid, fn() {
     let dock = t.get(view::Role::Group, label=msg("chat_task_panel_label"))
@@ -4290,6 +4308,97 @@ test "tray chat port3-A2: tray_doorway from non-Home (with floating Router mount
 
   ui::window_close_here(wid)
   hostapi::set_host(host.before)
+  t.dispose()
+  set_tray_chat_on(prev_tray_on)
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray chat port3-A2r: a Home list built again after a reveal was taken does not replay it" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_tray_on = tray_chat_on.v
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_tray_chat_on(true)
+
+  let msgs : Array[comma_app_state::Message] = []
+  for i in 0..<26 {
+    let body = if i == 6 {
+      "A2R-TARGET-BODY paragraph with enough text to fill a row cleanly."
+    } else if i == 25 {
+      "A2R-LAST-MESSAGE-TAIL final reply at the bottom of the Home chat."
+    } else {
+      "A2R filler message #" + i.to_string() + " adding vertical height so m-6 sits well above the bottom."
+    }
+    msgs.push(comma_app_state::Message::{
+      id: "m-" + i.to_string(),
+      from: if i % 2 == 0 { "Comma" } else { "You" },
+      at_ms: comma_app_state::fixture_now_ms - (26 - i).to_int64() * 60000L,
+      parts: [comma_app_state::Part::Markdown(body)],
+    })
+  }
+  let m = tray_chat_mac_model()
+  m.act(comma_app_state::AppAction::ChatLoaded("home", msgs))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+
+  let show_home = signals::signal(true)
+  let find_drawn_y = fn(needle : String) -> Double {
+    let mut found = -9999.0
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, y, a) {
+        if c.words.contains(needle) && a > 0.5 && found < -9000.0 {
+          found = y
+        }
+      })
+      None => ()
+    }
+    found
+  }
+  // (taken down and built again on purpose: the product's own route_page keeps a visited Home mounted and would not build its list again)
+  let unmount_page = fn(inner : view::View, f : Frame) -> Unit {
+    inner.show(fn() { show_home.get() }, fn(v : view::View) -> Unit {
+      let _ = v.fill()
+      home_page(v, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true)
+    })
+  }
+  let t = ui::Tester::tree(fn(r : view::View) { app_frame(r, m, unmount_page) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+  t.run_for(400.0)
+
+  let fx = cas_effects(m)
+  let count_ctx = fn(since : Int) -> Int {
+    let mut n = 0
+    for i in since..<fx.length() {
+      match fx[i] {
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::MessageContext(_, _)) => n += 1
+        _ => ()
+      }
+    }
+    n
+  }
+
+  // Trigger a reveal on Home and confirm it lands on A2R-TARGET-BODY.
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep("home", "m-6")))
+  t.run_for(500.0)
+  let conv1 = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let target_y1 = find_drawn_y("A2R-TARGET-BODY")
+  debug_assert(target_y1 >= conv1.rect.1 - 0.5 && target_y1 <= conv1.rect.1 + comma_tokens::space_3xl + 120.0, "T-A2r: initial reveal must land on A2R-TARGET-BODY, got \{target_y1}")
+
+  // Unmount and remount Home list: must land at tail, NOT replay the already-consumed step_reveal.
+  let sr_before = m.more.step_reveal.get()
+  let b_remount = fx.length()
+  comma_ui::cause(fn() { show_home.set(false) })
+  t.run_for(100.0)
+  comma_ui::cause(fn() { show_home.set(true) })
+  t.run_for(500.0)
+  let conv2 = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let tail_y2 = find_drawn_y("A2R-LAST-MESSAGE-TAIL")
+  let target_y2 = find_drawn_y("A2R-TARGET-BODY")
+  debug_assert(tail_y2 >= conv2.rect.1 - 0.5 && tail_y2 <= conv2.rect.1 + conv2.rect.3 + 5.0, "T-A2r: remounted Home list must land at tail, got tail_y2=\{tail_y2}")
+  debug_assert(target_y2 < -9000.0 || target_y2 > conv2.rect.1 + comma_tokens::space_3xl + 120.0, "T-A2r: remounted Home list must NOT replay reveal of A2R-TARGET-BODY, got target_y2=\{target_y2}")
+  debug_assert(m.more.step_reveal.get() == sr_before, "T-A2r: step_reveal tuple must stay unchanged across remount")
+  debug_assert(count_ctx(b_remount) == 0, "T-A2r: remount must emit 0 MessageContext effects, got \{count_ctx(b_remount)}")
+
   t.dispose()
   set_tray_chat_on(prev_tray_on)
   comma_ui::set_dark(prev_dark)
@@ -4930,6 +5039,107 @@ test "tray chat B-handoff-latch: delayed-close host suppresses second handoff wh
   debug_assert(to_main.v == 2, "B-handoff-latch: after close/reopen, next handoff fires once more, got \{to_main.v}")
 
   ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray chat E1 R: panel front state tracks open+expanded+focused, clears on collapse/blur/close/dispose, and stays false for guest" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_chat_mac_model()
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Tasks)))
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let front = fn() -> Bool { signals::untracked(fn() { m.tray_chat_front() }) }
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("tray-e1-r")
+  t.frame(ms=16.0)
+  debug_assert(!front(), "E1 R: closed -> front false")
+
+  // Open compact -> still false.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t.run_for(500.0)
+  debug_assert(!front(), "E1 R: open compact -> front false")
+
+  // Expand while focused -> true (delta: false -> true).
+  let f0 = front()
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t.run_for(500.0)
+  debug_assert(!f0 && front(), "E1 R: open+expanded+focused -> front true")
+
+  // Collapse -> false.
+  let f1 = front()
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_restore")) })
+  t.run_for(500.0)
+  debug_assert(f1 && !front(), "E1 R: collapse -> front false")
+
+  // Expand again -> true, then blur -> false, refocus -> true.
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t.run_for(500.0)
+  debug_assert(front(), "E1 R: re-expanded -> front true")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { focus_sig.set(false) }) })
+  t.frame(ms=16.0)
+  debug_assert(!front(), "E1 R: blur -> front false")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { focus_sig.set(true) }) })
+  t.frame(ms=16.0)
+  debug_assert(front(), "E1 R: refocus -> front true")
+
+  // Close -> false immediately on next frame while close animation still holds expanded=true, and stays false after settle.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t.frame(ms=16.0)
+  debug_assert(!front(), "E1 R: close mid-animation -> front false immediately")
+  t.run_for(700.0)
+  debug_assert(!front(), "E1 R: close settled -> front false")
+
+  // Reopen & expand -> true, then dispose tree -> owns clears front to false.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t.run_for(500.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t.run_for(500.0)
+  debug_assert(front(), "E1 R: before dispose -> front true")
+  ui::window_close_here(wid)
+  t.frame(ms=16.0)
+  debug_assert(!front(), "E1 R: tree dispose -> front false")
+
+  // Guest session: even when open+expanded+focused, tray_chat_front stays false.
+  let mg = tray_chat_mac_model()
+  mg.more.guest_session.set(true)
+  let open_g = signals::signal(true)
+  open_g.set_broadcast(true)
+  let rev_g = signals::signal(1)
+  rev_g.set_broadcast(true)
+  let focus_g = signals::signal(true)
+  focus_g.set_broadcast(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, mg, fn() { open_g.get() }, fn() { rev_g.get() }, fn() { place_sig.get() }, fn() { focus_g.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid_g = ui::window_open_here("tray-e1-r-guest")
+  t.run_for(500.0)
+  ui::as_window(wid_g, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t.run_for(500.0)
+  debug_assert(!signals::untracked(fn() { mg.tray_chat_front() }), "E1 R: guest session -> tray_chat_front stays false")
+  ui::window_close_here(wid_g)
+
   hostapi::set_host(host.before)
   t.dispose()
   comma_ui::set_dark(prev_dark)

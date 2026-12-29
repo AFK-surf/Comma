@@ -260,6 +260,12 @@ defmodule SalixIM.GroupTriageRouterHandoffTest do
 
     provider_call = fn "slack", _agent, _connect, op, _params ->
       case op do
+        "conversations.info" ->
+          {:ok, %{"is_shared" => false, "is_ext_shared" => false, "is_org_shared" => false}}
+
+        "conversations.members" ->
+          {:ok, ["U0LIN"]}
+
         "conversations.replies" ->
           {:ok,
            %{
@@ -386,6 +392,397 @@ defmodule SalixIM.GroupTriageRouterHandoffTest do
     refute Map.has_key?(metadata, "slack_thread_context")
     assert metadata["triage_contains_app"] == false
     assert metadata["user_id"] == "U0LIN"
+  end
+
+  test "slack: un-mentioned message with image stages attachment via files.info into VFS and delivers multimodal image file_ref to Router",
+       %{group_id: group_id, agent_id: agent_id, tenant: tenant} do
+    SalixStore.Repo.query!("DELETE FROM slack_group_triage_batches")
+    channel = "C0E2EIMG"
+    now_s = div(SystemsClock.system_time(:millisecond), 1000)
+    msg_ts = "#{now_s}.000100"
+
+    # Valid 1x1 transparent PNG bytes.
+    png_bytes =
+      Base.decode64!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+      )
+
+    test_pid = SystemsRuntime.Proc.self()
+
+    slack_stub = fn conn, _opts ->
+      import Plug.Conn
+      {:ok, raw, conn} = read_body(conn)
+      auth = get_req_header(conn, "authorization")
+
+      case {conn.method, conn.request_path} do
+        {"POST", "/api/users.info"} ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Jason.encode!(%{
+              "ok" => true,
+              "user" => %{
+                "id" => "U0LIN",
+                "team_id" => "T0E2EIMG",
+                "profile" => %{"display_name" => "Lin"}
+              }
+            })
+          )
+
+        {"POST", "/api/conversations.info"} ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Jason.encode!(%{
+              "ok" => true,
+              "channel" => %{
+                "id" => channel,
+                "is_shared" => false,
+                "is_ext_shared" => false,
+                "is_org_shared" => false
+              }
+            })
+          )
+
+        {"POST", "/api/conversations.members"} ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, Jason.encode!(%{"ok" => true, "members" => ["U0LIN"]}))
+
+        {"POST", "/api/files.info"} ->
+          params = URI.decode_query(raw)
+          SystemsRuntime.Proc.send(test_pid, {:slack_files_info, params["file"], auth})
+          base = SystemsRuntime.get_env(:salix_im, :slack_files_base_url)
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Jason.encode!(%{
+              "ok" => true,
+              "file" => %{
+                "id" => "F0PNG01",
+                "name" => "error.png",
+                "mimetype" => "image/png",
+                "size" => byte_size(png_bytes),
+                "url_private_download" => "#{base}/files/F0PNG01/error.png"
+              }
+            })
+          )
+
+        {"GET", "/files/F0PNG01/error.png"} ->
+          SystemsRuntime.Proc.send(test_pid, {:slack_file_download, auth})
+
+          conn
+          |> put_resp_content_type("image/png")
+          |> send_resp(200, png_bytes)
+
+        _other ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, Jason.encode!(%{"ok" => false, "error" => "not_stubbed"}))
+      end
+    end
+
+    slack_port = BanditServer.start_plug!(slack_stub)
+    prev_api = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
+    prev_files = SystemsRuntime.get_env(:salix_im, :slack_files_base_url)
+    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, "http://127.0.0.1:#{slack_port}/api")
+    SystemsRuntime.put_env(:salix_im, :slack_files_base_url, "http://127.0.0.1:#{slack_port}")
+
+    on_exit(fn ->
+      restore(:slack_api_base_url, prev_api)
+      restore(:slack_files_base_url, prev_files)
+    end)
+
+    connect =
+      ProviderFixture.seed_connect(group_id, "con_slack_img_triage", "slack", %{
+        "tenant_id" => tenant,
+        "workspace_id" => "T0E2EIMG",
+        "bot_id" => "B0BOT",
+        "bot_user_id" => "U0BOT",
+        "bot_token" => "xoxb-e2e-img",
+        "status" => "connected"
+      })
+
+    {:ok, _source} =
+      SalixStore.SlackGroupTriage.upsert_source(%{
+        tenant_id: tenant,
+        provider: "slack",
+        connect_id: connect["connect_id"],
+        group_id: group_id,
+        router_agent_id: agent_id,
+        enabled: true
+      })
+
+    {:ok, _chat} =
+      SalixStore.SlackGroupTriage.add_or_enable_chat(%{
+        tenant_id: tenant,
+        provider: "slack",
+        connect_id: connect["connect_id"],
+        group_id: group_id,
+        chat_id: channel,
+        chat_name: "incidents"
+      })
+
+    :ok =
+      GroupTriage.Slack.observe_slack(connect, %{
+        "type" => "message",
+        "subtype" => "file_share",
+        "channel" => channel,
+        "channel_type" => "channel",
+        "user" => "U0LIN",
+        "text" => "production 502 screenshot",
+        "ts" => msg_ts,
+        "files" => [
+          %{"id" => "F0PNG01", "name" => "error.png", "mimetype" => "image/png"}
+        ]
+      })
+
+    {:ok, [batch]} =
+      SalixStore.SlackGroupTriage.claim_due_batches("node-test", 8,
+        now: DateTime.add(SystemsClock.utc_now(), 60, :second)
+      )
+
+    source_id = "im_provider:slack:#{connect["connect_id"]}:triage:#{batch.id}"
+
+    assert %{state: "applied", reason_code: "cmft_router"} =
+             GroupTriage.process_batch(batch,
+               now: DateTime.add(SystemsClock.utc_now(), 60, :second),
+               voice_port: RouterVoice,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert_received {:slack_files_info, "F0PNG01", ["Bearer xoxb-e2e-img"]}
+    assert_received {:slack_file_download, ["Bearer xoxb-e2e-img"]}
+
+    assert [input] = router_inputs(group_id, source_id)
+    stringify = fn map -> Map.new(map, fn {k, v} -> {to_string(k), v} end) end
+    agent_input = stringify.(input["agent_input"])
+
+    assert [ref_block] = agent_input["trusted_attachment_refs"]
+    assert ref_block["type"] == "image"
+    vfs_path = get_in(ref_block, ["file_ref", "path"])
+    assert is_binary(vfs_path)
+    assert String.starts_with?(vfs_path, "/slack/attachments/")
+    assert String.ends_with?(vfs_path, "-error.png")
+
+    blocks = Jason.decode!(agent_input["content"])
+
+    assert Enum.any?(blocks, fn block ->
+             block["type"] == "image" and get_in(block, ["file_ref", "path"]) == vfs_path
+           end)
+
+    assert {:ok, %{data: ^png_bytes}} =
+             SalixIM.Ports.AgentWorkspace.read_upload(agent_id, vfs_path)
+  end
+
+  test "slack: malformed files.info fields fail open and still deliver message text with attachment failure note to Router",
+       %{group_id: group_id, agent_id: agent_id, tenant: tenant} do
+    SalixStore.Repo.query!("DELETE FROM slack_group_triage_batches")
+    channel = "C0E2EMALFORMED"
+    now_s = div(SystemsClock.system_time(:millisecond), 1000)
+    msg_ts = "#{now_s}.000200"
+
+    connect =
+      ProviderFixture.seed_connect(group_id, "con_slack_malformed_triage", "slack", %{
+        "tenant_id" => tenant,
+        "workspace_id" => "T0E2EMAL",
+        "bot_id" => "B0BOT",
+        "bot_user_id" => "U0BOT",
+        "bot_token" => "xoxb-e2e-mal",
+        "status" => "connected"
+      })
+
+    {:ok, _source} =
+      SalixStore.SlackGroupTriage.upsert_source(%{
+        tenant_id: tenant,
+        provider: "slack",
+        connect_id: connect["connect_id"],
+        group_id: group_id,
+        router_agent_id: agent_id,
+        enabled: true
+      })
+
+    {:ok, _chat} =
+      SalixStore.SlackGroupTriage.add_or_enable_chat(%{
+        tenant_id: tenant,
+        provider: "slack",
+        connect_id: connect["connect_id"],
+        group_id: group_id,
+        chat_id: channel,
+        chat_name: "incidents"
+      })
+
+    :ok =
+      GroupTriage.Slack.observe_slack(connect, %{
+        "type" => "message",
+        "subtype" => "file_share",
+        "channel" => channel,
+        "channel_type" => "channel",
+        "user" => "U0LIN",
+        "text" => "checkout latency spiked",
+        "ts" => msg_ts,
+        "files" => [
+          %{"id" => "F0MAL01", "name" => "graph.png", "mimetype" => "image/png"}
+        ]
+      })
+
+    {:ok, [batch]} =
+      SalixStore.SlackGroupTriage.claim_due_batches("node-test", 8,
+        now: DateTime.add(SystemsClock.utc_now(), 60, :second)
+      )
+
+    source_id = "im_provider:slack:#{connect["connect_id"]}:triage:#{batch.id}"
+
+    provider_call = fn "slack", _agent, _connect, op, _params ->
+      case op do
+        "conversations.info" ->
+          {:ok, %{"is_shared" => false, "is_ext_shared" => false, "is_org_shared" => false}}
+
+        "conversations.members" ->
+          {:ok, ["U0LIN"]}
+
+        "users.info" ->
+          {:ok, %{"team_id" => "T0E2EMAL", "profile" => %{"display_name" => "Lin"}}}
+
+        "files.info" ->
+          {:ok,
+           %{
+             "name" => %{},
+             "url_private_download" => "https://files.slack.com/files-pri/T1-F0MAL01/graph.png"
+           }}
+
+        _other ->
+          {:error, "not_routed"}
+      end
+    end
+
+    assert %{state: "applied", reason_code: "cmft_router"} =
+             GroupTriage.process_batch(batch,
+               now: DateTime.add(SystemsClock.utc_now(), 60, :second),
+               voice_port: RouterVoice,
+               provider_call: provider_call,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [input] = router_inputs(group_id, source_id)
+    stringify = fn map -> Map.new(map, fn {k, v} -> {to_string(k), v} end) end
+    agent_input = stringify.(input["agent_input"])
+
+    refute Map.has_key?(agent_input, "trusted_attachment_refs")
+    assert agent_input["content"] =~ "checkout latency spiked"
+    assert agent_input["content"] =~ "graph.png"
+    assert agent_input["content"] =~ "failed"
+  end
+
+  test "slack: exception raised while staging attachment fails open and still delivers message text to Router",
+       %{group_id: group_id, agent_id: agent_id, tenant: tenant} do
+    SalixStore.Repo.query!("DELETE FROM slack_group_triage_batches")
+    channel = "C0E2ERAISE"
+    now_s = div(SystemsClock.system_time(:millisecond), 1000)
+    msg_ts = "#{now_s}.000300"
+
+    connect =
+      ProviderFixture.seed_connect(group_id, "con_slack_raise_triage", "slack", %{
+        "tenant_id" => tenant,
+        "workspace_id" => "T0E2ERAISE",
+        "bot_id" => "B0BOT",
+        "bot_user_id" => "U0BOT",
+        "bot_token" => "xoxb-e2e-raise",
+        "status" => "connected"
+      })
+
+    {:ok, _source} =
+      SalixStore.SlackGroupTriage.upsert_source(%{
+        tenant_id: tenant,
+        provider: "slack",
+        connect_id: connect["connect_id"],
+        group_id: group_id,
+        router_agent_id: agent_id,
+        enabled: true
+      })
+
+    {:ok, _chat} =
+      SalixStore.SlackGroupTriage.add_or_enable_chat(%{
+        tenant_id: tenant,
+        provider: "slack",
+        connect_id: connect["connect_id"],
+        group_id: group_id,
+        chat_id: channel,
+        chat_name: "incidents"
+      })
+
+    :ok =
+      GroupTriage.Slack.observe_slack(connect, %{
+        "type" => "message",
+        "subtype" => "file_share",
+        "channel" => channel,
+        "channel_type" => "channel",
+        "user" => "U0LIN",
+        "text" => "redis failover alert",
+        "ts" => msg_ts,
+        "files" => [
+          %{"id" => "F0CRASH01", "name" => "trace.png", "mimetype" => "image/png"}
+        ]
+      })
+
+    {:ok, [batch]} =
+      SalixStore.SlackGroupTriage.claim_due_batches("node-test", 8,
+        now: DateTime.add(SystemsClock.utc_now(), 60, :second)
+      )
+
+    source_id = "im_provider:slack:#{connect["connect_id"]}:triage:#{batch.id}"
+
+    provider_call = fn "slack", _agent, _connect, op, _params ->
+      case op do
+        "conversations.info" ->
+          {:ok, %{"is_shared" => false, "is_ext_shared" => false, "is_org_shared" => false}}
+
+        "conversations.members" ->
+          {:ok, ["U0LIN"]}
+
+        "users.info" ->
+          {:ok, %{"team_id" => "T0E2ERAISE", "profile" => %{"display_name" => "Lin"}}}
+
+        "files.info" ->
+          {:ok,
+           %{
+             "id" => "   ",
+             "name" => "trace.png",
+             "mimetype" => "image/png",
+             "size" => 128,
+             "url_private_download" => "https://files.slack.com/files-pri/T1-F0CRASH01/trace.png"
+           }}
+
+        _other ->
+          {:error, "not_routed"}
+      end
+    end
+
+    crashing_streamer = fn _agent_id, _connect, _url ->
+      raise "simulated stream crash"
+    end
+
+    assert %{state: "applied", reason_code: "cmft_router"} =
+             GroupTriage.process_batch(batch,
+               now: DateTime.add(SystemsClock.utc_now(), 60, :second),
+               voice_port: RouterVoice,
+               provider_call: provider_call,
+               file_streamer: crashing_streamer,
+               station_tasks: fn _group -> [] end
+             )
+
+    assert [input] = router_inputs(group_id, source_id)
+    stringify = fn map -> Map.new(map, fn {k, v} -> {to_string(k), v} end) end
+    agent_input = stringify.(input["agent_input"])
+
+    refute Map.has_key?(agent_input, "trusted_attachment_refs")
+    assert agent_input["content"] =~ "redis failover alert"
+    assert agent_input["content"] =~ "trace.png"
+    assert agent_input["content"] =~ "failed"
   end
 
   defp triage_opts(at, target) do

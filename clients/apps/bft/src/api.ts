@@ -7,6 +7,18 @@ import {
   type CoverageQuery,
   type CoverageRefresh,
 } from "./groupCoverageApi";
+import {
+  ensureTeamSwarmSchema,
+  slackFromConfigTokenSchema,
+  slackJoinChannelsSchema,
+  slackPublicChannelsSchema,
+  teamOnboardingSchema,
+  type BftEnsureTeamSwarm,
+  type BftSlackFromConfigToken,
+  type BftSlackJoinChannels,
+  type BftSlackPublicChannels,
+  type BftTeamOnboarding,
+} from "./teamOnboardingApi";
 import { z } from "zod";
 import { messages } from "./messages";
 import { usageSchema, usageSearch, type Usage, type UsageQuery } from "./usageApi";
@@ -3336,6 +3348,8 @@ const errorEnvelopeSchema = z.object({
       .object({
         fields: z.unknown(),
         retry_after_seconds: z.number().int().nonnegative(),
+        retry_after: z.number().int().nonnegative(),
+        app_id: z.string(),
         // The Agent Swarms a refusal is about, such as those with several leads.
         swarms: z.array(z.object({ name: z.string() })).catch([]),
       })
@@ -3379,6 +3393,8 @@ export class BftApiError extends Error {
   readonly retryAfterSeconds: number | undefined;
   /** The names of the Agent Swarms the refusal is about, if it names any. */
   readonly swarmNames: string[];
+  /** Slack app_id returned when app creation succeeded before connect save failed (502). */
+  readonly appId: string | undefined;
 
   constructor(
     status: number,
@@ -3386,7 +3402,8 @@ export class BftApiError extends Error {
     code?: string,
     fields: BftFieldErrors = {},
     retryAfterSeconds?: number,
-    swarmNames: string[] = []
+    swarmNames: string[] = [],
+    appId?: string
   ) {
     super(message);
     this.name = "BftApiError";
@@ -3395,6 +3412,7 @@ export class BftApiError extends Error {
     this.fields = fields;
     this.retryAfterSeconds = retryAfterSeconds;
     this.swarmNames = swarmNames;
+    this.appId = appId;
   }
 }
 
@@ -3680,6 +3698,13 @@ export interface BftApi {
     form: BftAgentScheduleForm,
     signal?: AbortSignal
   ): Promise<{ recurrence: string | null }>;
+  /** Changes when one timed Background Loop fires. */
+  updateLoopTrigger(
+    org: string,
+    project: string,
+    loopId: string,
+    form: BftAgentScheduleForm
+  ): Promise<unknown>;
   /** Pauses, resumes or ends one Background Loop of the swarm. */
   manageLoop(
     org: string,
@@ -3971,6 +3996,21 @@ export interface BftApi {
     project: string,
     connect: BftSlackConnectDraft
   ): Promise<{ notice: string }>;
+  createSlackConnectFromConfigToken(
+    org: string,
+    project: string,
+    input: {
+      config_token: string;
+      app_name: string;
+      inbound_agent_id: null;
+      member_scope: "organization";
+    }
+  ): Promise<BftSlackFromConfigToken>;
+  triggerSlackOnboardingReport(
+    org: string,
+    project: string,
+    input: { connect_id: string; channel_ids: string[] }
+  ): void;
   /**
    * Turns on or off whether a Slack app joins each new public channel by
    * itself. Its Slack scopes and event subscriptions stay as they are.
@@ -4031,6 +4071,25 @@ export interface BftApi {
     project: string,
     connectId: string
   ): Promise<BftRunChecks>;
+  runSlackBotChecks(
+    org: string,
+    project: string,
+    connectId: string
+  ): Promise<BftRunChecks>;
+  slackPublicChannels(
+    org: string,
+    project: string,
+    connectId: string,
+    signal?: AbortSignal
+  ): Promise<BftSlackPublicChannels>;
+  joinSlackChannels(
+    org: string,
+    project: string,
+    connectId: string,
+    input: { channel_ids: string[]; enable_triage: boolean }
+  ): Promise<BftSlackJoinChannels>;
+  teamOnboarding(org: string, signal?: AbortSignal): Promise<BftTeamOnboarding>;
+  ensureTeamOnboardingSwarm(org: string): Promise<BftEnsureTeamSwarm>;
   createSignalClaim(org: string, project: string): Promise<BftSignalClaim>;
   removeSignalBinding(
     org: string,
@@ -4667,8 +4726,9 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
           message,
           code,
           fieldErrors(details?.fields, message),
-          details?.retry_after_seconds,
-          details?.swarms?.map((swarm) => swarm.name)
+          details?.retry_after_seconds ?? details?.retry_after,
+          details?.swarms?.map((swarm) => swarm.name),
+          details?.app_id
         );
       }
       if (direct) {
@@ -5021,6 +5081,13 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         schedulePreviewSchema,
         signal
       ),
+    updateLoopTrigger: (org, project, loopId, form) =>
+      send(
+        "PUT",
+        swarmPath(org, project, `/loops/${encodeURIComponent(loopId)}`),
+        z.unknown(),
+        form
+      ),
     manageLoop: (org, project, loopId, action) =>
       send(
         "POST",
@@ -5285,6 +5352,27 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       ),
     createSlackConnect: (org, project, connect) =>
       send("POST", connectionsPath(org, project, "/slack"), noticeSchema, connect),
+    createSlackConnectFromConfigToken: (org, project, input) =>
+      send(
+        "POST",
+        connectionsPath(org, project, "/slack/from-config-token"),
+        slackFromConfigTokenSchema,
+        input
+      ),
+    triggerSlackOnboardingReport: (org, project, input) => {
+      void Promise.resolve(
+        fetchImpl(
+          `${apiBasePath}${swarmPath(org, project, "/slack-onboarding-report")}`,
+          {
+            method: "POST",
+            credentials: "same-origin",
+            keepalive: true,
+            headers: writeHeaders(readCsrfToken(), true),
+            body: JSON.stringify(input),
+          }
+        )
+      ).catch(() => undefined);
+    },
     setSlackAutoJoin: (org, project, connectId, enabled) =>
       send(
         "PUT",
@@ -5359,6 +5447,45 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
         "POST",
         connectionsPath(org, project, `/slack/${encodeURIComponent(connectId)}/checks`),
         runChecksSchema
+      ),
+    runSlackBotChecks: (org, project, connectId) =>
+      send(
+        "POST",
+        connectionsPath(
+          org,
+          project,
+          `/slack/${encodeURIComponent(connectId)}/bot-checks`
+        ),
+        runChecksSchema
+      ),
+    slackPublicChannels: (org, project, connectId, signal) =>
+      getJson(
+        connectionsPath(
+          org,
+          project,
+          `/slack/${encodeURIComponent(connectId)}/public-channels`
+        ),
+        slackPublicChannelsSchema,
+        signal
+      ),
+    joinSlackChannels: (org, project, connectId, input) =>
+      send(
+        "POST",
+        connectionsPath(
+          org,
+          project,
+          `/slack/${encodeURIComponent(connectId)}/join-channels`
+        ),
+        slackJoinChannelsSchema,
+        input
+      ),
+    teamOnboarding: (org, signal) =>
+      getJson(`${orgPath(org)}/onboarding/team`, teamOnboardingSchema, signal),
+    ensureTeamOnboardingSwarm: (org) =>
+      send(
+        "POST",
+        `${orgPath(org)}/onboarding/team/ensure-swarm`,
+        ensureTeamSwarmSchema
       ),
     // A code changes nothing the page reads until someone redeems it on Signal.
     createSignalClaim: (org, project) =>

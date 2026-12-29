@@ -11,6 +11,10 @@ defmodule BillingCommerce.PaidCycles do
   change that starts a new store period at that time. It ends the old payment's
   cycle there, marks that payment's later unissued cycles `replaced`, and
   subtracts the unused share of the old tier from the first new cycle.
+
+  A Stripe cycle reset (`payment.supersede`) is a monthly upgrade paid at the full
+  new price. It ends the old cycle at the new start and revokes the old cycle's
+  grants. The new cycle issues its full credits.
   Modeled in `tla/billing/StripeCredits.tla`.
   """
 
@@ -25,6 +29,13 @@ defmodule BillingCommerce.PaidCycles do
 
     repo.transaction(fn ->
       lock_owner(repo, subscription.billing_account_id, subscription.id)
+
+      # An upgrade ended this payment's cycle. A later event for the payment must
+      # not allocate it to the cycle that replaced it, or end that cycle.
+      superseded? = superseded_payment?(repo, subscription.id, invoice)
+
+      if Map.get(payment, :supersede) == true and not superseded?,
+        do: supersede!(repo, subscription, invoice, payment)
 
       offset =
         case Map.get(payment, :replaces) do
@@ -78,9 +89,10 @@ defmodule BillingCommerce.PaidCycles do
             []
         end
 
-      if cycles == [], do: repo.rollback(:stripe_paid_cycle_missing)
+      if cycles == [] and not superseded?, do: repo.rollback(:stripe_paid_cycle_missing)
 
-      first_cycle = cycles |> hd() |> hd()
+      cycles = if superseded?, do: [], else: cycles
+      first_cycle = cycles |> List.first([nil]) |> hd()
 
       for [id, starts, ends, status, raw] <- cycles do
         metadata = Metadata.object(raw)
@@ -122,12 +134,7 @@ defmodule BillingCommerce.PaidCycles do
 
           remaining = max(DateTime.diff(covered_end, effective, :second), 0)
 
-          nominal_end =
-            case metadata["nominal_end"] do
-              nil -> ends
-              iso -> elem(DateTime.from_iso8601(iso), 1)
-            end
-
+          nominal_end = nominal_end(metadata, ends)
           duration = DateTime.diff(nominal_end, starts, :second)
 
           covered_credits =
@@ -265,11 +272,11 @@ defmodule BillingCommerce.PaidCycles do
                 source_type: "subscription_cycle",
                 source_id: id,
                 source_event_id: invoice,
-                idempotency_key: "#{source["provider"] || "stripe"}:cycle:#{id}:#{invoice}",
+                idempotency_key: grant_key(id, invoice, source),
                 package_code: package.package_code,
                 package_version: package.version,
                 package_snapshot: PackageCatalog.package_snapshot(package),
-                policy_snapshot: package.usage_policy,
+                policy_snapshot: PackageCatalog.effective_usage_policy(package),
                 metadata: grant_metadata(id, invoice, source)
               })
           end
@@ -749,11 +756,7 @@ defmodule BillingCommerce.PaidCycles do
       [[id, starts, ends, raw]] ->
         metadata = Metadata.object(raw)
 
-        nominal_end =
-          case metadata["nominal_end"] do
-            nil -> ends
-            iso -> elem(DateTime.from_iso8601(iso), 1)
-          end
+        nominal_end = nominal_end(metadata, ends)
 
         unused =
           div(
@@ -761,27 +764,143 @@ defmodule BillingCommerce.PaidCycles do
             DateTime.diff(nominal_end, starts, :second)
           )
 
-        metadata =
-          metadata
-          |> Map.put("nominal_end", DateTime.to_iso8601(nominal_end))
-          |> Map.put("replaced_at", DateTime.to_iso8601(at))
-
-        Ecto.Adapters.SQL.query!(
-          repo,
-          """
-          UPDATE billing_subscription_cycles SET period_end = $2, source_metadata = $3,
-            updated_at = now()
-          WHERE id = $1
-          """,
-          [id, at, metadata]
-        )
-
+        end_cycle!(repo, id, at, nominal_end, metadata)
         unused
 
       _ ->
         repo.rollback(:replaced_cycle_ambiguous)
     end
   end
+
+  defp end_cycle!(repo, id, at, nominal_end, metadata) do
+    metadata =
+      metadata
+      |> Map.put("nominal_end", DateTime.to_iso8601(nominal_end))
+      |> Map.put("replaced_at", DateTime.to_iso8601(at))
+
+    Ecto.Adapters.SQL.query!(
+      repo,
+      """
+      UPDATE billing_subscription_cycles SET period_end = $2, source_metadata = $3,
+        updated_at = now()
+      WHERE id = $1
+      """,
+      [id, at, metadata]
+    )
+  end
+
+  defp nominal_end(metadata, ends) do
+    case metadata["nominal_end"] do
+      nil -> ends
+      iso -> elem(DateTime.from_iso8601(iso), 1)
+    end
+  end
+
+  # Ends the other cycle that covers the new start and revokes every grant its
+  # payments issued. Both cycles can start in the same second, so the invoice's own
+  # cycle identifies the target. Every cycle is locked before any grant changes.
+  defp supersede!(repo, subscription, invoice, %{cycle_ids: [target], valid_from: at}) do
+    rows =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        """
+        SELECT id, period_end, status, source_metadata FROM billing_subscription_cycles
+        WHERE subscription_id = $1 AND period_start <= $2 AND period_end > $2
+          AND status <> 'replaced'
+        ORDER BY period_start, id FOR UPDATE
+        """,
+        [subscription.id, at]
+      ).rows
+
+    {own, others} = Enum.split_with(rows, fn [id | _] -> id == target end)
+
+    # A replay must not end a cycle that a later upgrade started in the same second.
+    recorded? =
+      Enum.any?(own, fn [_id, _ends, _status, raw] ->
+        Map.has_key?(Metadata.object(raw)["payment_sources"] || %{}, invoice)
+      end)
+
+    case others do
+      _ when recorded? -> :ok
+      [] -> :ok
+      [cycle] -> end_superseded_cycle!(repo, subscription, invoice, at, cycle)
+      _ -> repo.rollback(:stripe_upgrade_cycle_ambiguous)
+    end
+  end
+
+  defp end_superseded_cycle!(repo, subscription, invoice, at, [id, ends, status, raw]) do
+    metadata = Metadata.object(raw)
+    sources = metadata["payment_sources"] || %{}
+
+    if status == "issued" and sources == %{},
+      do: repo.rollback({:legacy_payment_attribution_missing, id})
+
+    for {old_invoice, source} <- sources do
+      revoke_superseded_grant!(
+        repo,
+        subscription.billing_account_id,
+        grant_key(id, old_invoice, source),
+        invoice
+      )
+    end
+
+    end_cycle!(
+      repo,
+      id,
+      at,
+      nominal_end(metadata, ends),
+      Map.put(metadata, "superseded_by", invoice)
+    )
+
+    # The scheduler must not issue what the upgrade replaced.
+    Ecto.Adapters.SQL.query!(
+      repo,
+      "UPDATE billing_subscription_cycles SET status = 'replaced' WHERE id = $1 AND status IN ('pending', 'failed')",
+      [id]
+    )
+
+    :ok
+  end
+
+  # A payment that was refunded or disputed before issuance has no grant.
+  defp revoke_superseded_grant!(repo, account, key, invoice) do
+    for [grant, credits] <-
+          Ecto.Adapters.SQL.query!(
+            repo,
+            "SELECT id, original_credits FROM credit_grants WHERE billing_account_id = $1 AND idempotency_key = $2",
+            [account, key]
+          ).rows do
+      case Credits.reduce_grant(%{
+             repo: repo,
+             billing_account_id: account,
+             credit_grant_id: grant,
+             credits: credits,
+             idempotency_key: "stripe:upgrade-supersede:#{grant}",
+             source_type: "stripe_upgrade",
+             source_event_id: invoice,
+             reason: "subscription_upgrade_superseded"
+           }) do
+        {:ok, _} -> :ok
+        {:error, reason} -> repo.rollback(reason)
+      end
+    end
+  end
+
+  defp superseded_payment?(repo, subscription, invoice) do
+    Ecto.Adapters.SQL.query!(
+      repo,
+      """
+      SELECT 1 FROM billing_subscription_cycles
+      WHERE subscription_id = $1 AND source_metadata ? 'superseded_by'
+        AND source_metadata->'payment_sources' ? $2
+      LIMIT 1
+      """,
+      [subscription, invoice]
+    ).num_rows > 0
+  end
+
+  defp grant_key(cycle, invoice, source),
+    do: "#{source["provider"] || "stripe"}:cycle:#{cycle}:#{invoice}"
 
   defp payment_state(payment) do
     cond do

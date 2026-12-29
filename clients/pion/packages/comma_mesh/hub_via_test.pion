@@ -6,7 +6,7 @@
 let HV_EP : MeshEndpoint = MeshEndpoint::{ handle: 1L, id: "me" }
 
 fn hv_link(h : MeshHub, key : String, conn : Int64) -> Link {
-  let l = Link::{ key, phase: LinkPhase::Hello, conn, control: conn + 1L, reader: MeshFrameReader::new(), credential: "c", sent_credential: "c", handshake_deadline: NO_DEADLINE, waiting: [], via: "", following: false }
+  let l = Link::{ key, phase: LinkPhase::Hello, conn, control: conn + 1L, reader: MeshFrameReader::new(), credential: "c", sent_credential: "c", handshake_deadline: NO_DEADLINE, waiting: [], via: "", following: false, connect_began: 0L, connect_stats_gen: 0, via_since: 0L }
   h.links.set(key, l)
   h.ready(l)
   l
@@ -30,7 +30,7 @@ fn hv_get(h : MeshHub, key : String) -> Link {
     Some(l) => l
     None => {
       if !(false) { panic("no link " + key) }
-      Link::{ key, phase: LinkPhase::Connecting, conn: -9L, control: -9L, reader: MeshFrameReader::new(), credential: "", sent_credential: "", handshake_deadline: NO_DEADLINE, waiting: [], via: "", following: false }
+      Link::{ key, phase: LinkPhase::Connecting, conn: -9L, control: -9L, reader: MeshFrameReader::new(), credential: "", sent_credential: "", handshake_deadline: NO_DEADLINE, waiting: [], via: "", following: false, connect_began: 0L, connect_stats_gen: 0, via_since: 0L }
     }
   }
 }

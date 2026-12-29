@@ -1,0 +1,2350 @@
+// Real end-to-end subprocess integration tests for `agent_supervisor` over `station_sys` + `host_shim`.
+// Spawns real executable scripts/interpreters inside `fs::temp_dir` (no mock functions):
+// All 9 E2E tests run natively on Windows, macOS, AND Linux (zero Windows skips):
+// 1. Cross-platform native subprocess E2E:
+//    a. PGID/Job Object launch -> stdin write -> streaming stdout -> grandchild spawn -> cancel() -> both dead -> close()
+//    b. P1-1 regression: child spawns surviving grandchild and exits immediately -> cancel() kills grandchild via PGID/Job Object
+// 2. Claude normal launch (strict UUID check, stream_event + assistant non-duplication, temp file cleanup)
+// 3. Codex normal launch + P1-4 regressions (thread/resume error, turn/start error, unrelated thread, string-id approval refusal)
+// 4. Process tree cancel (POSIX SIGTERM-ignoring -> bounded SIGKILL escalation; Windows JobObject tree kill) -> zero orphan
+// 5. Abnormal crash exit -> bounded stderr tail + busy turn fails with TurnEnded(Failed(Exited)) before Closed + double prompt rejected + idle interrupt no-op
+// 6. Resume flow with valid UUID for both Claude (`--resume=<uuid>`) and Codex (`thread/resume`)
+// 7. Exact timeout semantics, non-blocking poll_once(0), and disconnect isolation
+
+import "fs"
+import "host_shim"
+import "station_sys"
+
+fn e2e_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn path_sep() -> String {
+  if fs::is_windows() { "\\" } else { "/" }
+}
+
+fn join_path(a : String, b : String) -> String {
+  if a.ends_with("/") || a.ends_with("\\") {
+    a + b
+  } else {
+    a + path_sep() + b
+  }
+}
+
+fn make_test_dir(w : World, label : String) -> String {
+  station_sys::set_world(w)
+  let base = fs::temp_dir(w)
+  let root = if base != "" { base } else { station_sys::tmpdir() }
+  let suffix = match station_sys::random_hex(6) {
+    Ok(h) => h
+    Err(_) => host_shim::now_ms().to_string()
+  }
+  let dir = join_path(root, "comma-sp3-" + label + "-" + suffix)
+  e2e_assert(station_sys::mkdir_p(dir), "failed to create temp test dir: " + dir)
+  dir
+}
+
+fn cleanup_test_dir(w : World, dir : String) -> Unit {
+  station_sys::set_world(w)
+  match station_sys::read_dir(dir) {
+    Some(names) => {
+      for i in 0..<names.length() {
+        let p = join_path(dir, names[i])
+        if !station_sys::unlink(p) {
+          cleanup_test_dir(w, p)
+        }
+      }
+    }
+    None => ()
+  }
+  let _ = station_sys::rmdir(dir)
+}
+
+fn py_escape_str(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 92 {
+      sb.write_string("\\\\")
+    } else if c == 39 {
+      sb.write_string("\\'")
+    } else {
+      sb.write_byte(c as Byte)
+    }
+  }
+  sb.to_string()
+}
+
+fn test_inherited_env(extra : Array[String]) -> Array[String] {
+  let base : Array[String] = if fs::is_windows() {
+    station_sys::env_all()
+  } else {
+    ["PATH=/usr/bin:/bin"]
+  }
+  let extra_keys : Array[String] = []
+  for i in 0..<extra.length() {
+    match parse_env_pair(extra[i]) {
+      Some((k, _)) => extra_keys.push(ascii_lower(k))
+      None => ()
+    }
+  }
+  let out : Array[String] = []
+  for i in 0..<base.length() {
+    let mut overridden = false
+    match parse_env_pair(base[i]) {
+      Some((k, _)) => {
+        let lk = ascii_lower(k)
+        for j in 0..<extra_keys.length() {
+          if extra_keys[j] == lk {
+            overridden = true
+            break
+          }
+        }
+      }
+      None => ()
+    }
+    if !overridden {
+      out.push(base[i])
+    }
+  }
+  for i in 0..<extra.length() {
+    out.push(extra[i])
+  }
+  out
+}
+
+/// Writes a cross-platform Python driver script plus an executable launcher
+/// (`.cmd` on Windows to exercise native batch spawning, `.sh` on POSIX).
+fn write_driver_script(w : World, dir : String, name : String, py_body : String) -> String {
+  let py = find_native_python()
+  let py_path = join_path(dir, name + ".py")
+  e2e_assert(fs::write_file(w, py_path, py_body.to_bytes()).is_ok(), "failed to write python driver: " + py_path)
+  if fs::is_windows() {
+    let cmd_path = join_path(dir, name + ".cmd")
+    let cmd_body = "@echo off\r\n\"" + py + "\" -u \"" + py_path + "\" %*\r\nexit /b %ERRORLEVEL%\r\n"
+    e2e_assert(fs::write_file(w, cmd_path, cmd_body.to_bytes()).is_ok(), "failed to write cmd wrapper: " + cmd_path)
+    cmd_path
+  } else {
+    let sh_path = join_path(dir, name + ".sh")
+    let sh_body = "#!/bin/sh\nexec '" + py + "' -u '" + py_path + "' \"$@\"\n"
+    e2e_assert(fs::write_file(w, sh_path, sh_body.to_bytes()).is_ok(), "failed to write sh wrapper: " + sh_path)
+    e2e_assert(station_sys::chmod(sh_path, 493), "failed to chmod +x sh wrapper: " + sh_path)
+    sh_path
+  }
+}
+
+fn read_text_file(w : World, path : String) -> Option[String] {
+  match fs::read_file(w, path) {
+    Ok(b) => Some(b.to_string())
+    Err(_) => None
+  }
+}
+
+fn parse_positive_int(raw : String) -> Int {
+  let t = trim_ascii(raw)
+  let mut v = 0
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return -1
+    }
+    v = v * 10 + (c - 48)
+  }
+  if t.length() == 0 { -1 } else { v }
+}
+
+fn wait_pid_dead(pid : Int, budget_ms : Int64) -> Bool {
+  let deadline = host_shim::now_ms() + budget_ms
+  while true {
+    let rc = station_sys::proc_kill(pid, station_sys::SIG_PROBE, false)
+    if station_sys::proc_kill_is_esrch(rc) || rc < 0 {
+      return true
+    }
+    let rem = deadline - host_shim::now_ms()
+    if rem <= 0L {
+      return false
+    }
+    let _ = host_shim::wait(if rem > 20L { 20L } else { rem })
+  }
+  false
+}
+
+fn split_path_env(raw : String, sep : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..<raw.length() {
+    if raw.code_unit_at(i) == sep {
+      if i > start {
+        out.push(raw.slice(start, i))
+      }
+      start = i + 1
+    }
+  }
+  if raw.length() > start {
+    out.push(raw.slice(start, raw.length()))
+  }
+  out
+}
+
+/// Locates a native Python 3 interpreter on PATH (works on Windows, macOS, and Linux).
+fn find_native_python() -> String {
+  let is_win = fs::is_windows()
+  let path_var = match station_sys::env_get("PATH") {
+    Some(p) if p != "" => p
+    _ => station_sys::env_get("Path").unwrap_or("")
+  }
+  let sep = if is_win { 59 } else { 58 }
+  let dirs = split_path_env(path_var, sep)
+  let names : Array[String] = if is_win {
+    ["python.exe", "python3.exe"]
+  } else {
+    ["python3", "python"]
+  }
+  for i in 0..<dirs.length() {
+    let d = dirs[i]
+    for j in 0..<names.length() {
+      let cand = d + (if is_win { "\\" } else { "/" }) + names[j]
+      if station_sys::is_executable(cand) {
+        return cand
+      }
+    }
+  }
+  if is_win { "python.exe" } else { "python3" }
+}
+
+// ============================================================================
+// Cross-platform native subprocess E2E tests (run on Windows, macOS, and Linux)
+// ============================================================================
+
+test "e2e cross-platform: PGID/Job launch, stdin/stdout streaming, grandchild spawn, cancel, and close" (w : World) {
+  let dir = make_test_dir(w, "xplat-tree")
+  let py = find_native_python()
+  let script = dir + "/xplat_worker.py"
+  let body =
+  "import subprocess, sys, time\n" +
+  "line = sys.stdin.readline().strip()\n" +
+  "print('ECHO:' + line, flush=True)\n" +
+  "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n" +
+  "print('GPID:' + str(g.pid), flush=True)\n" +
+  "time.sleep(60)\n"
+  e2e_assert(fs::write_file(w, script, body.to_bytes()).is_ok(), "write xplat_worker.py")
+
+  let sup = Supervisor::new(20000L)
+  let spec = LaunchSpec::{
+    runtime: RuntimeKind::Claude,
+    program: py,
+    args: ["-u", script],
+    env: station_sys::env_all(),
+    cwd: dir,
+    session_id: None,
+    temp_files: [],
+  }
+  let ev_id = match sup.start_process(spec) {
+    Ok(id) => id
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("start_process failed: " + supervisor_error_message(e))
+    }
+  }
+  let parent_pid = sup.pid_of(ev_id).unwrap_or(-1)
+  e2e_assert(parent_pid > 0, "valid parent pid")
+  e2e_assert(sup.write_line(ev_id, "ping-xplat").is_ok(), "write stdin ok")
+
+  let mut saw_echo = false
+  let mut gpid = -1
+  let dl = host_shim::now_ms() + 5000L
+  while (!saw_echo || gpid <= 0) && host_shim::now_ms() < dl {
+    let _ = sup.poll_once(25L)
+    let _ = sup.drain_ready()
+    let items = sup.take_stdout_items(ev_id)
+    for i in 0..<items.length() {
+      match items[i] {
+        host_shim::LineItem::Line(line) => {
+          if line == "ECHO:ping-xplat" {
+            saw_echo = true
+          } else if line.starts_with("GPID:") {
+            gpid = parse_positive_int(line.slice(5, line.length()))
+          }
+        }
+        host_shim::LineItem::TooLong(_) => ()
+      }
+    }
+  }
+  e2e_assert(saw_echo, "did not receive streamed stdout echo")
+  e2e_assert(gpid > 0, "did not receive grandchild pid")
+
+  let t0 = host_shim::now_ms()
+  let _ = sup.cancel(ev_id, 200L, 1500L)
+  let elapsed = host_shim::now_ms() - t0
+  let parent_dead = wait_pid_dead(parent_pid, 1500L)
+  let g_dead = wait_pid_dead(gpid, 1500L)
+  if !g_dead {
+    let _ = station_sys::proc_kill(gpid, station_sys::SIG_KILL, false)
+  }
+  sup.close(ev_id)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(elapsed < 4000L, "cancel exceeded bound: " + elapsed.to_string() + "ms")
+  e2e_assert(parent_dead, "parent process still alive after cancel")
+  e2e_assert(g_dead, "grandchild process leaked after cancel")
+  e2e_assert(sup.active_count() == 0, "active count must be 0")
+}
+
+test "e2e cross-platform (P1-1): leader exits early leaving grandchild, cancel() kills grandchild via PGID/Job" (w : World) {
+  let dir = make_test_dir(w, "xplat-orphan")
+  let py = find_native_python()
+  let script = dir + "/early_exit.py"
+  let body =
+  "import subprocess, sys\n" +
+  "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
+  "print('GPID:' + str(g.pid), flush=True)\n" +
+  "sys.exit(0)\n"
+  e2e_assert(fs::write_file(w, script, body.to_bytes()).is_ok(), "write early_exit.py")
+
+  let sup = Supervisor::new(20500L)
+  let spec = LaunchSpec::{
+    runtime: RuntimeKind::Claude,
+    program: py,
+    args: ["-u", script],
+    env: station_sys::env_all(),
+    cwd: dir,
+    session_id: None,
+    temp_files: [],
+  }
+  let ev_id = match sup.start_process(spec) {
+    Ok(id) => id
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("start_process failed: " + supervisor_error_message(e))
+    }
+  }
+
+  let mut gpid = -1
+  let mut leader_exited = false
+  let dl = host_shim::now_ms() + 5000L
+  while (gpid <= 0 || !leader_exited) && host_shim::now_ms() < dl {
+    let _ = sup.poll_once(25L)
+    let _ = sup.drain_ready()
+    let items = sup.take_stdout_items(ev_id)
+    for i in 0..<items.length() {
+      match items[i] {
+        host_shim::LineItem::Line(line) if line.starts_with("GPID:") => {
+          gpid = parse_positive_int(line.slice(5, line.length()))
+        }
+        _ => ()
+      }
+    }
+    match sup.get(ev_id) {
+      Some(p) if p.exited => {
+        leader_exited = true
+      }
+      _ => ()
+    }
+  }
+  e2e_assert(gpid > 0, "grandchild pid not reported")
+  e2e_assert(leader_exited, "leader did not exit early as expected")
+
+  // Now call cancel() on the already-exited leader: P1-1 requires PGID/Job kill before close().
+  let _ = sup.cancel(ev_id, 200L, 1000L)
+  let g_dead = wait_pid_dead(gpid, 1500L)
+  if !g_dead {
+    let _ = station_sys::proc_kill(gpid, station_sys::SIG_KILL, false)
+  }
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(g_dead, "surviving grandchild was NOT killed when leader exited before cancel()")
+  e2e_assert(sup.active_count() == 0, "active count must be 0")
+}
+
+// ============================================================================
+// Claude & Codex full protocol E2E tests (cross-platform .cmd/.sh + Python drivers)
+// ============================================================================
+
+test "e2e: claude normal launch validates UUID, avoids assistant duplication, and cleans up temp files" (w : World) {
+  let dir = make_test_dir(w, "claude-ok")
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake-claude",
+    "import os, re, sys\n" +
+    "if os.environ.get('ANTHROPIC_API_KEY'):\n" +
+    "    sys.stderr.write('LEAKED_SECRET\\n')\n" +
+    "    sys.stderr.flush()\n" +
+    "    sys.exit(99)\n" +
+    "sid = ''\n" +
+    "mcp_file = ''\n" +
+    "args = sys.argv[1:]\n" +
+    "i = 0\n" +
+    "while i < len(args):\n" +
+    "    a = args[i]\n" +
+    "    if a.startswith('--session-id='):\n" +
+    "        sid = a[len('--session-id='):]\n" +
+    "    elif a == '--mcp-config' and i + 1 < len(args):\n" +
+    "        i += 1\n" +
+    "        mcp_file = args[i]\n" +
+    "    i += 1\n" +
+    "if not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', sid):\n" +
+    "    sys.stderr.write('INVALID_UUID:' + sid + '\\n')\n" +
+    "    sys.stderr.flush()\n" +
+    "    sys.exit(97)\n" +
+    "if not mcp_file or not os.path.isfile(mcp_file):\n" +
+    "    sys.stderr.write('MISSING_MCP_FILE\\n')\n" +
+    "    sys.stderr.flush()\n" +
+    "    sys.exit(96)\n" +
+    "sys.stdin.readline()\n" +
+    "print('{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"' + sid + '\"}', flush=True)\n" +
+    "print('{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}}', flush=True)\n" +
+    "print('{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello \"}}}', flush=True)\n" +
+    "print('{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}}', flush=True)\n" +
+    "print('{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":0}}', flush=True)\n" +
+    "print('{\"type\":\"assistant\",\"session_id\":\"' + sid + '\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hello world\"}]}}', flush=True)\n" +
+    "print('{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"' + sid + '\",\"result\":\"hello world\"}', flush=True)\n" +
+    "sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(10000L)
+  let opts = OpenOptions::{
+    ..default_open_options(
+      "e2e-claude-1",
+      RuntimeKind::Claude,
+      dir,
+      join_path(dir, "home"),
+      "http://127.0.0.1:4101/mcp",
+      "tok-1",
+    ),
+    program: script,
+  }
+  let inherited = test_inherited_env(["ANTHROPIC_API_KEY=must-be-scrubbed"])
+  let sess = match AgentSessionHandle::open(sup, opts, inherited) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  // Idle interrupt must be a no-op (P2-a).
+  e2e_assert(sess.interrupt(sup).is_ok(), "idle interrupt ok")
+  e2e_assert(!sess.busy(), "idle interrupt must not set busy")
+
+  // Capture temp file path to verify cleanup on close (P1-6 W1).
+  e2e_assert(sess.temp_files.length() == 1, "expected 1 mcp-config temp file")
+  let mcp_path = sess.temp_files[0]
+
+  // Prompt sets busy immediately; a second prompt back-to-back must be rejected (P2-e).
+  e2e_assert(sess.prompt(sup, "say hello").is_ok(), "first prompt ok")
+  e2e_assert(sess.busy(), "prompt sets busy immediately")
+  match sess.prompt(sup, "second prompt while busy") {
+    Err(SupervisorError::AlreadyBusy) => ()
+    _ => {
+      sess.close(sup)
+      cleanup_test_dir(w, dir)
+      panic("second prompt while busy must return AlreadyBusy")
+    }
+  }
+
+  let mut saw_ready = false
+  let mut saw_completed = false
+  let mut saw_closed_zero = false
+  let collected = StringBuilder::new()
+
+  let deadline = host_shim::now_ms() + 5000L
+  while !sess.closed_emitted && host_shim::now_ms() < deadline {
+    let evs = sess.step(sup, 25L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::SessionReady(sid) if is_valid_uuid(sid) => {
+          saw_ready = true
+        }
+        RuntimeEvent::Live(LiveEvent::Delta(_, "text", txt)) => {
+          collected.write_string(txt)
+        }
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          saw_completed = true
+        }
+        RuntimeEvent::Closed(why) if why == "0" => {
+          saw_closed_zero = true
+        }
+        _ => ()
+      }
+    }
+  }
+  sess.close(sup)
+  let temp_removed = read_text_file(w, mcp_path) is None
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(saw_ready, "expected SessionReady with valid UUID")
+  e2e_assert(collected.to_string() == "hello world", "expected exact non-duplicated text 'hello world', got: " + collected.to_string())
+  e2e_assert(saw_completed, "expected TurnEnded(Completed)")
+  e2e_assert(saw_closed_zero, "expected Closed('0')")
+  e2e_assert(temp_removed, "mcp-config temp file was not cleaned up on close")
+  e2e_assert(sup.active_count() == 0, "no active processes leaked")
+}
+
+test "e2e: codex normal launch, thread/start, streaming deltas, string-id refusal, and error correlation" (w : World) {
+  let dir = make_test_dir(w, "codex-ok")
+  let codex_home = join_path(dir, "codex-home")
+  e2e_assert(station_sys::mkdir_p(codex_home), "mkdir codex home")
+  let refusal_log = join_path(dir, "refusal.log")
+  let thr_id = "44444444-5555-4666-8777-888888888888"
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake-codex",
+    "import os, sys\n" +
+    "if os.environ.get('OPENAI_API_KEY'):\n" +
+    "    sys.stderr.write('LEAKED_OPENAI_KEY\\n')\n" +
+    "    sys.stderr.flush()\n" +
+    "    sys.exit(98)\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    if '\"method\":\"initialize\"' in line:\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}', flush=True)\n" +
+    "    elif '\"method\":\"thread/start\"' in line:\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"" + thr_id + "\"}}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"threadId\":\"unrelated-thread\",\"turn\":{\"id\":\"bad\"}}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"id\":\"approve-str-1\",\"method\":\"item/requestApproval\",\"params\":{}}', flush=True)\n" +
+    "    elif '\"id\":\"approve-str-1\"' in line:\n" +
+    "        with open('" + py_escape_str(refusal_log) + "', 'w') as f:\n" +
+    "            f.write(line)\n" +
+    "    elif '\"method\":\"turn/start\"' in line and 'fail-me' in line:\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32000,\"codexErrorInfo\":\"rateLimitExceeded\",\"message\":\"slow down\"}}', flush=True)\n" +
+    "        sys.exit(0)\n" +
+    "    elif '\"method\":\"turn/start\"' in line:\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"threadId\":\"" + thr_id + "\",\"turn\":{\"id\":\"t-1\"}}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"item/started\",\"params\":{\"threadId\":\"" + thr_id + "\",\"item\":{\"id\":\"m1\",\"type\":\"agentMessage\"}}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"" + thr_id + "\",\"itemId\":\"m1\",\"delta\":\"codex \"}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"" + thr_id + "\",\"itemId\":\"m1\",\"delta\":\"live\"}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"threadId\":\"" + thr_id + "\",\"item\":{\"id\":\"m1\"}}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"threadId\":\"" + thr_id + "\",\"turn\":{\"status\":\"completed\"}}}', flush=True)\n" +
+    "sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(10500L)
+  let opts = OpenOptions::{
+    ..default_open_options(
+      "e2e-codex-1",
+      RuntimeKind::Codex,
+      dir,
+      codex_home,
+      "http://127.0.0.1:4106/mcp",
+      "tok-c1",
+    ),
+    program: script,
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env(["OPENAI_API_KEY=must-be-scrubbed"])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("codex open failed: " + supervisor_error_message(e))
+    }
+  }
+
+  let mut saw_ready = false
+  let ready_dl = host_shim::now_ms() + 5000L
+  while !saw_ready && host_shim::now_ms() < ready_dl {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::SessionReady(sid) if sid == thr_id => {
+          saw_ready = true
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(saw_ready, "expected SessionReady")
+  e2e_assert(sess.prompt(sup, "hello codex").is_ok(), "codex prompt 1 ok")
+
+  let mut saw_completed = false
+  let collected = StringBuilder::new()
+  let dl1 = host_shim::now_ms() + 4000L
+  while !saw_completed && host_shim::now_ms() < dl1 {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::Live(LiveEvent::Delta(_, "text", txt)) => {
+          collected.write_string(txt)
+        }
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          saw_completed = true
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(collected.to_string() == "codex live", "expected 'codex live'")
+  e2e_assert(saw_completed, "expected TurnEnded(Completed)")
+
+  // Second turn triggers JSON-RPC turn/start error (id=4) -> must surface TurnEnded(Failed(RateLimit)).
+  e2e_assert(sess.prompt(sup, "fail-me").is_ok(), "codex prompt 2 ok")
+  let mut saw_rate_limit = false
+  let dl2 = host_shim::now_ms() + 4000L
+  while !sess.closed_emitted && host_shim::now_ms() < dl2 {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::TurnEnded(TurnOutcome::Failed(FailureReason::RateLimit, msg)) if msg == "slow down" => {
+          saw_rate_limit = true
+        }
+        _ => ()
+      }
+    }
+  }
+  let refusal_written = match read_text_file(w, refusal_log) {
+    Some(t) => t.contains("\"id\":\"approve-str-1\"") && t.contains("\"error\"")
+    None => false
+  }
+  sess.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(saw_rate_limit, "expected TurnEnded(Failed(RateLimit, 'slow down'))")
+  e2e_assert(refusal_written, "string-id approval request was not refused back to codex stdin")
+  e2e_assert(sup.active_count() == 0, "no leaked processes")
+}
+
+test "e2e: codex thread/resume error surfaces OpenFailed instead of hanging" (w : World) {
+  let dir = make_test_dir(w, "codex-resume-err")
+  let codex_home = join_path(dir, "codex-home")
+  e2e_assert(station_sys::mkdir_p(codex_home), "mkdir codex home")
+  let script = write_driver_script(
+    w,
+    dir,
+    "codex-resume-err",
+    "import sys\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    if '\"method\":\"initialize\"' in line:\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}', flush=True)\n" +
+    "    elif '\"method\":\"thread/resume\"' in line:\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32004,\"message\":\"session missing\"}}', flush=True)\n" +
+    "        sys.exit(0)\n" +
+    "sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(10700L)
+  let opts = OpenOptions::{
+    ..default_open_options(
+      "e2e-codex-rerr",
+      RuntimeKind::Codex,
+      dir,
+      codex_home,
+      "http://127.0.0.1:4107/mcp",
+      "tok-ce",
+    ),
+    program: script,
+    resume: Some("55555555-6666-4777-8888-999999999999"),
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  // Resume must NOT be assumed ready before thread/resume response succeeds!
+  e2e_assert(sess.session_id() is None, "codex resume must not assume session_id before response")
+
+  let mut saw_open_failed = false
+  let dl = host_shim::now_ms() + 5000L
+  while !sess.closed_emitted && host_shim::now_ms() < dl {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::OpenFailed(_, msg) if msg == "session missing" => {
+          saw_open_failed = true
+        }
+        _ => ()
+      }
+    }
+  }
+  sess.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(saw_open_failed, "expected OpenFailed on codex thread/resume JSON-RPC error")
+}
+
+test "e2e: process tree cancel kills parent and grandchild with zero orphans" (w : World) {
+  let dir = make_test_dir(w, "cancel-tree")
+  let gpid_file = join_path(dir, "grandchild.pid")
+  let sid = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+  let script = write_driver_script(
+    w,
+    dir,
+    "stubborn-tree",
+    "import signal, subprocess, sys, time\n" +
+    "if hasattr(signal, 'SIGTERM'):\n" +
+    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" +
+    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
+    "with open('" + py_escape_str(gpid_file) + "', 'w') as f:\n" +
+    "    f.write(str(g.pid) + '\\n')\n" +
+    "print('{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"" + sid + "\"}', flush=True)\n" +
+    "time.sleep(60)\n",
+  )
+
+  let sup = Supervisor::new(11000L)
+  let opts = OpenOptions::{
+    ..default_open_options(
+      "e2e-cancel-1",
+      RuntimeKind::Claude,
+      dir,
+      join_path(dir, "home"),
+      "http://127.0.0.1:4102/mcp",
+      "tok-2",
+    ),
+    program: script,
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  let child_pid = sess.pid
+
+  let mut ready = false
+  let ready_deadline = host_shim::now_ms() + 5000L
+  while !ready && host_shim::now_ms() < ready_deadline {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::SessionReady(_) => {
+          ready = true
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(ready, "stubborn child did not emit init")
+
+  let gpid = match read_text_file(w, gpid_file) {
+    Some(txt) => parse_positive_int(txt)
+    None => -1
+  }
+  e2e_assert(gpid > 0, "grandchild pid not recorded")
+
+  let t0 = host_shim::now_ms()
+  let outcome = match sess.cancel(sup, 150L, 1000L) {
+    Ok(o) => o
+    Err(e) => {
+      let _ = station_sys::proc_kill(gpid, station_sys::SIG_KILL, false)
+      cleanup_test_dir(w, dir)
+      panic("cancel failed: " + supervisor_error_message(e))
+    }
+  }
+  let elapsed = host_shim::now_ms() - t0
+
+  let max_cancel_ms = if fs::is_windows() { 4000L } else { 2500L }
+  let pid_dead_timeout_ms = if fs::is_windows() { 1500L } else { 1000L }
+  let child_dead = wait_pid_dead(child_pid, pid_dead_timeout_ms)
+  let grandchild_dead = wait_pid_dead(gpid, pid_dead_timeout_ms)
+  if !grandchild_dead {
+    let _ = station_sys::proc_kill(gpid, station_sys::SIG_KILL, false)
+  }
+  cleanup_test_dir(w, dir)
+
+  if fs::is_windows() {
+    match outcome {
+      CancelOutcome::ExitedGracefully(st) | CancelOutcome::KilledAfterGrace(st) => {
+        e2e_assert(st.code != 0, "expected non-zero exit code from Windows JobObject termination, got " + st.code.to_string())
+      }
+      CancelOutcome::TimedOutAfterKill => panic("Windows JobObject cancel timed out")
+    }
+  } else {
+    match outcome {
+      CancelOutcome::KilledAfterGrace(_) => ()
+      _ => panic("expected KilledAfterGrace for SIGTERM-ignoring process")
+    }
+  }
+  e2e_assert(elapsed < max_cancel_ms, "cancel took too long: " + elapsed.to_string() + "ms")
+  e2e_assert(child_dead, "child process still alive after cancel")
+  e2e_assert(grandchild_dead, "grandchild process leaked as orphan after cancel")
+  e2e_assert(sup.active_count() == 0, "supervisor still holds closed process")
+}
+
+test "e2e: abnormal crash while busy emits TurnEnded(Failed(Exited)) before Closed with bounded stderr tail" (w : World) {
+  let dir = make_test_dir(w, "crash-stderr")
+  let script = write_driver_script(
+    w,
+    dir,
+    "crash-driver",
+    "import sys\n" +
+    "sys.stdin.readline()\n" +
+    "sys.stderr.write('stderr-1\\n')\n" +
+    "sys.stderr.write('stderr-2\\n')\n" +
+    "sys.stderr.write('\\n')\n" +
+    "sys.stderr.write('stderr-3\\n')\n" +
+    "sys.stderr.write('stderr-4\\n')\n" +
+    "sys.stderr.write('LONG:' + ('0123456789' * 45) + '\\n')\n" +
+    "sys.stderr.write('stderr-final-boom\\n')\n" +
+    "sys.stderr.flush()\n" +
+    "sys.exit(42)\n",
+  )
+
+  let sup = Supervisor::new(12000L)
+  let opts = OpenOptions::{
+    ..default_open_options(
+      "e2e-crash-1",
+      RuntimeKind::Claude,
+      dir,
+      join_path(dir, "home"),
+      "http://127.0.0.1:4103/mcp",
+      "tok-3",
+    ),
+    program: script,
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  // Start a turn so crash occurs while busy == true (P2-b).
+  e2e_assert(sess.prompt(sup, "trigger crash").is_ok(), "prompt ok")
+
+  let mut turn_failed_order = -1
+  let mut closed_order = -1
+  let mut seq = 0
+  let mut closed_why = ""
+  let deadline = host_shim::now_ms() + 5000L
+  while !sess.closed_emitted && host_shim::now_ms() < deadline {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::TurnEnded(TurnOutcome::Failed(FailureReason::Exited, _)) => {
+          turn_failed_order = seq
+          seq = seq + 1
+        }
+        RuntimeEvent::Closed(why) => {
+          closed_order = seq
+          closed_why = why
+          seq = seq + 1
+        }
+        _ => ()
+      }
+    }
+  }
+  let st = sess.exit_status
+  let tail = sess.last_stderr_tail
+  let still_busy = sess.busy()
+  sess.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(turn_failed_order >= 0, "expected TurnEnded(Failed(Exited)) when crashing while busy")
+  e2e_assert(closed_order > turn_failed_order, "TurnEnded(Failed(Exited)) must precede Closed")
+  e2e_assert(!still_busy, "busy must be cleared after crash")
+  match st {
+    Some(s) => e2e_assert(s.code == 42, "expected exit code 42, got " + s.code.to_string())
+    None => panic("missing exit status")
+  }
+  e2e_assert(closed_why.starts_with("42: "), "Closed summary must carry exit code 42")
+  e2e_assert(!tail.contains("stderr-1"), "old stderr lines must be evicted")
+  e2e_assert(!tail.contains("stderr-3"), "only last 3 non-empty lines kept")
+  e2e_assert(tail.contains("stderr-4"), "3rd-from-last kept")
+  e2e_assert(tail.contains("LONG:"), "long line kept")
+  e2e_assert(tail.contains("stderr-final-boom"), "final stderr line kept")
+  e2e_assert(tail.length() <= 902, "stderr tail exceeded bounded cap: " + tail.length().to_string())
+}
+
+test "e2e: resume flow with valid UUID works for both Claude and Codex" (w : World) {
+  let dir = make_test_dir(w, "resume")
+  let claude_uuid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+  let codex_uuid = "88888888-9999-4aaa-8bbb-cccccccccccc"
+
+  // --- Part A: Claude --resume=<uuid> ---
+  let claude_script = write_driver_script(
+    w,
+    dir,
+    "resume-claude",
+    "import sys\n" +
+    "resume_id = ''\n" +
+    "for a in sys.argv[1:]:\n" +
+    "    if a.startswith('--resume='):\n" +
+    "        resume_id = a[len('--resume='):]\n" +
+    "if not resume_id:\n" +
+    "    print('{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"" + claude_uuid + "\"}', flush=True)\n" +
+    "    print('{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"" + claude_uuid + "\",\"result\":\"first\"}', flush=True)\n" +
+    "else:\n" +
+    "    print('{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"' + resume_id + '\"}', flush=True)\n" +
+    "    print('{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}}', flush=True)\n" +
+    "    print('{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"resumed-ok\"}}}', flush=True)\n" +
+    "    print('{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":0}}', flush=True)\n" +
+    "    print('{\"type\":\"assistant\",\"session_id\":\"' + resume_id + '\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"resumed-ok\"}]}}', flush=True)\n" +
+    "    print('{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"' + resume_id + '\",\"result\":\"resumed-ok\"}', flush=True)\n" +
+    "sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(13000L)
+  let opts1 = OpenOptions::{
+    ..default_open_options(
+      "resume-c1",
+      RuntimeKind::Claude,
+      dir,
+      join_path(dir, "chome"),
+      "http://127.0.0.1:4104/mcp",
+      "tok-4",
+    ),
+    program: claude_script,
+  }
+  let s1 = match AgentSessionHandle::open(sup, opts1, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("claude open 1 failed: " + supervisor_error_message(e))
+    }
+  }
+  let dl1 = host_shim::now_ms() + 5000L
+  while !s1.closed_emitted && host_shim::now_ms() < dl1 {
+    let _ = s1.step(sup, 20L)
+  }
+  let extracted_sid = s1.session_id()
+  s1.close(sup)
+  e2e_assert(extracted_sid == Some(claude_uuid), "first run must extract valid UUID session_id")
+
+  let opts2 = OpenOptions::{ ..opts1, resume: extracted_sid }
+  let s2 = match AgentSessionHandle::open(sup, opts2, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("claude resume open failed: " + supervisor_error_message(e))
+    }
+  }
+  let mut claude_resumed_text = ""
+  let mut claude_resumed_done = false
+  let dl2 = host_shim::now_ms() + 5000L
+  while !s2.closed_emitted && host_shim::now_ms() < dl2 {
+    let evs = s2.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::Live(LiveEvent::Delta(_, "text", t)) => {
+          claude_resumed_text = claude_resumed_text + t
+        }
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          claude_resumed_done = true
+        }
+        _ => ()
+      }
+    }
+  }
+  s2.close(sup)
+  e2e_assert(claude_resumed_text == "resumed-ok", "claude resume text mismatch (must appear once): " + claude_resumed_text)
+  e2e_assert(claude_resumed_done, "claude resume turn did not complete")
+
+  // --- Part B: Codex thread/resume ---
+  let codex_script = write_driver_script(
+    w,
+    dir,
+    "resume-codex",
+    "import sys\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    if '\"method\":\"initialize\"' in line:\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}', flush=True)\n" +
+    "    elif '\"method\":\"thread/resume\"' in line and '\"threadId\":\"" + codex_uuid + "\"' in line:\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"" + codex_uuid + "\"}}}', flush=True)\n" +
+    "    elif '\"method\":\"turn/start\"' in line:\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"threadId\":\"" + codex_uuid + "\",\"turn\":{\"id\":\"t-77\"}}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"item/started\",\"params\":{\"threadId\":\"" + codex_uuid + "\",\"item\":{\"id\":\"m1\",\"type\":\"agentMessage\"}}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"" + codex_uuid + "\",\"itemId\":\"m1\",\"delta\":\"codex-resumed\"}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"threadId\":\"" + codex_uuid + "\",\"item\":{\"id\":\"m1\"}}}', flush=True)\n" +
+    "        print('{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"threadId\":\"" + codex_uuid + "\",\"turn\":{\"status\":\"completed\"}}}', flush=True)\n" +
+    "        sys.exit(0)\n" +
+    "sys.exit(0)\n",
+  )
+
+  let codex_home = join_path(dir, "codex-home")
+  e2e_assert(station_sys::mkdir_p(codex_home), "mkdir codex home")
+  let c_opts = OpenOptions::{
+    ..default_open_options(
+      "resume-x1",
+      RuntimeKind::Codex,
+      dir,
+      codex_home,
+      "http://127.0.0.1:4105/mcp",
+      "tok-5",
+    ),
+    program: codex_script,
+    resume: Some(codex_uuid),
+  }
+  let cs = match AgentSessionHandle::open(sup, c_opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("codex resume open failed: " + supervisor_error_message(e))
+    }
+  }
+  // Wait for thread/resume response before prompting (P1-4).
+  let mut cs_ready = false
+  let dl_cs_ready = host_shim::now_ms() + 5000L
+  while !cs_ready && host_shim::now_ms() < dl_cs_ready {
+    let evs = cs.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::SessionReady(sid) if sid == codex_uuid => {
+          cs_ready = true
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(cs_ready, "codex thread/resume did not emit SessionReady")
+  e2e_assert(cs.prompt(sup, "continue work").is_ok(), "codex prompt write ok")
+
+  let mut codex_text = ""
+  let mut codex_done = false
+  let dl3 = host_shim::now_ms() + 5000L
+  while !cs.closed_emitted && host_shim::now_ms() < dl3 {
+    let evs = cs.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::Live(LiveEvent::Delta(_, "text", t)) => {
+          codex_text = codex_text + t
+        }
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          codex_done = true
+        }
+        _ => ()
+      }
+    }
+  }
+  cs.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(codex_text == "codex-resumed", "codex resume text mismatch: " + codex_text)
+  e2e_assert(codex_done, "codex resume turn did not complete")
+  e2e_assert(sup.active_count() == 0, "no leaked processes")
+}
+
+test "e2e: exact timeout semantics, non-blocking poll_once(0), and disconnect isolation" (w : World) {
+  let dir = make_test_dir(w, "timeout-iso")
+  let py = find_native_python()
+
+  let sup = Supervisor::new(14000L)
+  let spec = LaunchSpec::{
+    runtime: RuntimeKind::Claude,
+    program: py,
+    args: ["-u", "-c", "import time; time.sleep(30)"],
+    env: test_inherited_env([]),
+    cwd: dir,
+    session_id: None,
+    temp_files: [],
+  }
+  let ev_id = match sup.start_process(spec) {
+    Ok(id) => id
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("start_process failed: " + supervisor_error_message(e))
+    }
+  }
+
+  let p0 = host_shim::now_ms()
+  let _ = sup.poll_once(0L)
+  let p_elapsed = host_shim::now_ms() - p0
+  e2e_assert(p_elapsed < 100L, "poll_once(0) blocked for " + p_elapsed.to_string() + "ms")
+
+  let w0 = host_shim::now_ms()
+  let wres = sup.wait_exit(ev_id, 120L)
+  let w_elapsed = host_shim::now_ms() - w0
+  match wres {
+    Err(SupervisorError::Timeout(_)) => ()
+    _ => {
+      let _ = sup.cancel(ev_id, 50L, 500L)
+      cleanup_test_dir(w, dir)
+      panic("expected Timeout from wait_exit")
+    }
+  }
+  e2e_assert(w_elapsed >= 100L && w_elapsed < 1500L, "wait_exit timeout out of bounds: " + w_elapsed.to_string() + "ms")
+
+  let _ = sup.cancel(ev_id, 50L, 500L)
+  let before_drops = sup.dropped_stale_events
+  let accepted = sup.apply_sys_event(ev_id, station_sys::SysEvent::ProcStdout("late-frame\n".to_bytes()))
+  e2e_assert(!accepted, "closed ev_id must reject late events")
+  e2e_assert(sup.dropped_stale_events == before_drops + 1, "dropped_stale_events must increment")
+  cleanup_test_dir(w, dir)
+}
+
+// ============================================================================
+// Antigravity CLI (`agy acp`) fake subprocess E2E tests
+// ============================================================================
+
+test "e2e: agy initialize -> session/new -> session/set_model -> session/prompt -> streaming -> end_turn" (w : World) {
+  let dir = make_test_dir(w, "agy-normal")
+  let agy_home = join_path(dir, "agy-home")
+  let seen_log = join_path(dir, "agy-seen.log")
+  e2e_assert(station_sys::mkdir_p(agy_home), "mkdir agy home")
+  let sid = "11111111-2222-4333-8444-555555555551"
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake-agy-normal",
+    "import json, os, sys\n" +
+    "scrubbed = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION', 'ANTIGRAVITY_GEMINI_DIR']\n" +
+    "for k in scrubbed:\n" +
+    "    if os.environ.get(k):\n" +
+    "        sys.stderr.write('LEAKED_' + k + '\\n')\n" +
+    "        sys.stderr.flush()\n" +
+    "        sys.exit(97)\n" +
+    "seen = []\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    seen.append(m)\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/new':\n" +
+    "        params = msg.get('params', {})\n" +
+    "        meta = params.get('_meta', {}).get('antigravity', {}).get('systemPrompt', {}).get('append', '')\n" +
+    "        if meta != 'Use concise replies.':\n" +
+    "            sys.exit(96)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'" + sid + "','models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'},{'modelId':'gemini-4-carbon-high'}]}}}), flush=True)\n" +
+    "    elif m == 'session/set_model':\n" +
+    "        if msg.get('params', {}).get('modelId') != 'gemini-4-carbon-high':\n" +
+    "            sys.exit(95)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{}}), flush=True)\n" +
+    "    elif m == 'session/prompt':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'" + sid + "','update':{'sessionUpdate':'agent_thought_chunk','content':{'text':'thinking...'}}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'" + sid + "','update':{'sessionUpdate':'agent_message_chunk','content':{'text':'agy '}}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'" + sid + "','update':{'sessionUpdate':'agent_message_chunk','content':{'text':'works'}}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'" + sid + "','update':{'sessionUpdate':'tool_call','toolCallId':'t1','title':'Run mcp_comma_chat_post','rawInput':{'ok':True}}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'" + sid + "','update':{'sessionUpdate':'tool_call_update','toolCallId':'t1','status':'completed','content':[{'type':'content','content':{'text':'done'}}]}}}), flush=True)\n" +
+    "        with open('" + py_escape_str(seen_log) + "', 'w') as f:\n" +
+    "            f.write(','.join(seen))\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}}), flush=True)\n" +
+    "        sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(15000L)
+  let opts = OpenOptions::{
+    ..default_open_options("e2e-agy-1", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4201/mcp", "tok-a1"),
+    program: script,
+    model: Some("gemini-4-carbon"),
+    effort: Some("high"),
+    instructions: "Use concise replies.",
+  }
+  let sess = match AgentSessionHandle::open(
+    sup,
+    opts,
+    test_inherited_env([
+      "GEMINI_API_KEY=leak",
+      "GOOGLE_API_KEY=leak",
+      "GOOGLE_GENAI_USE_VERTEXAI=1",
+      "GOOGLE_APPLICATION_CREDENTIALS=/tmp/c.json",
+      "GOOGLE_CLOUD_PROJECT=p",
+      "GOOGLE_CLOUD_LOCATION=us",
+      "ANTIGRAVITY_GEMINI_DIR=/tmp/g",
+    ]),
+  ) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("agy open failed: " + supervisor_error_message(e))
+    }
+  }
+
+  let mut saw_ready = false
+  let dl_ready = host_shim::now_ms() + 5000L
+  while !saw_ready && host_shim::now_ms() < dl_ready {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::SessionReady(s) if s == sid => {
+          saw_ready = true
+        }
+        RuntimeEvent::OpenFailed(_, msg) => {
+          sess.close(sup)
+          cleanup_test_dir(w, dir)
+          panic("unexpected OpenFailed: " + msg)
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(saw_ready, "expected SessionReady after initialize -> session/new -> session/set_model")
+  e2e_assert(sess.prompt(sup, "hello agy").is_ok(), "agy prompt ok")
+
+  let mut saw_completed = false
+  let mut saw_tool = false
+  let mut saw_thinking = false
+  let collected = StringBuilder::new()
+  let dl_turn = host_shim::now_ms() + 5000L
+  while !saw_completed && host_shim::now_ms() < dl_turn {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::Live(LiveEvent::Start(_, "thinking", _, _)) => {
+          saw_thinking = true
+        }
+        RuntimeEvent::Live(LiveEvent::Delta(id, "text", txt)) if id.starts_with("text:") => {
+          collected.write_string(txt)
+        }
+        RuntimeEvent::Live(LiveEvent::Start("call:t1", "tool", Some("mcp__comma__chat_post"), _)) => {
+          saw_tool = true
+        }
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          saw_completed = true
+        }
+        _ => ()
+      }
+    }
+  }
+  let seen_seq = read_text_file(w, seen_log).unwrap_or("")
+  sess.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(saw_thinking, "expected thinking step")
+  e2e_assert(collected.to_string() == "agy works", "expected streamed text 'agy works', got: " + collected.to_string())
+  e2e_assert(saw_tool, "expected normalized mcp__comma__chat_post tool call")
+  e2e_assert(saw_completed, "expected TurnEnded(Completed)")
+  e2e_assert(seen_seq == "initialize,session/new,session/set_model,session/prompt", "unexpected RPC sequence: " + seen_seq)
+  e2e_assert(sup.active_count() == 0, "no leaked processes")
+}
+
+test "e2e: agy session/load ignores historical replay updates before current turn" (w : World) {
+  let dir = make_test_dir(w, "agy-load")
+  let agy_home = join_path(dir, "agy-home")
+  e2e_assert(station_sys::mkdir_p(agy_home), "mkdir agy home")
+  let resume_sid = "22222222-3333-4444-8555-666666666662"
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake-agy-load",
+    "import json, sys\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/load':\n" +
+    "        # Emit historical replay updates BEFORE responding to session/load\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'" + resume_sid + "','update':{'sessionUpdate':'agent_message_chunk','content':{'text':'OLD_HISTORY_MUST_NOT_LEAK'}}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'}]}}}), flush=True)\n" +
+    "    elif m == 'session/prompt':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'" + resume_sid + "','update':{'sessionUpdate':'agent_message_chunk','content':{'text':'FRESH_TURN'}}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}}), flush=True)\n" +
+    "        sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(15200L)
+  let opts = OpenOptions::{
+    ..default_open_options("e2e-agy-load", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4202/mcp", "tok-a2"),
+    program: script,
+    resume: Some(resume_sid),
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("agy load open failed: " + supervisor_error_message(e))
+    }
+  }
+
+  let mut saw_ready = false
+  let mut leaked_history = false
+  let dl1 = host_shim::now_ms() + 5000L
+  while !saw_ready && host_shim::now_ms() < dl1 {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::Live(_) => {
+          leaked_history = true
+        }
+        RuntimeEvent::SessionReady(s) if s == resume_sid => {
+          saw_ready = true
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(saw_ready, "expected SessionReady on session/load")
+  e2e_assert(!leaked_history, "session/load historical replay must not emit live events")
+
+  e2e_assert(sess.prompt(sup, "continue").is_ok(), "prompt after load ok")
+  let mut saw_done = false
+  let collected = StringBuilder::new()
+  let dl2 = host_shim::now_ms() + 5000L
+  while !saw_done && host_shim::now_ms() < dl2 {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::Live(LiveEvent::Delta(_, "text", txt)) => collected.write_string(txt)
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          saw_done = true
+        }
+        _ => ()
+      }
+    }
+  }
+  sess.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(collected.to_string() == "FRESH_TURN", "expected only FRESH_TURN, got: " + collected.to_string())
+  e2e_assert(saw_done, "expected TurnEnded(Completed)")
+  e2e_assert(sup.active_count() == 0, "no leaked processes")
+}
+
+test "e2e: agy auto-approves permission requests and refuses unknown server requests with exact id" (w : World) {
+  let dir = make_test_dir(w, "agy-perm")
+  let agy_home = join_path(dir, "agy-home")
+  let perm_log = join_path(dir, "perm.json")
+  let refuse_log = join_path(dir, "refuse.json")
+  e2e_assert(station_sys::mkdir_p(agy_home), "mkdir agy home")
+  let sid = "33333333-4444-4555-8666-777777777773"
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake-agy-perm",
+    "import json, sys\n" +
+    "got_perm = False\n" +
+    "got_refuse = False\n" +
+    "prompt_id = None\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/new':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'" + sid + "','models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'}]}}}), flush=True)\n" +
+    "    elif m == 'session/prompt':\n" +
+    "        prompt_id = rid\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':'perm-req-1','method':'session/request_permission','params':{'options':[{'optionId':'once-1','kind':'allow_once'},{'optionId':'always-1','kind':'allow_always'}]}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':77,'method':'_custom/plan_approval','params':{}}), flush=True)\n" +
+    "    elif rid == 'perm-req-1':\n" +
+    "        with open('" + py_escape_str(perm_log) + "', 'w') as f:\n" +
+    "            f.write(line)\n" +
+    "        got_perm = True\n" +
+    "        if got_perm and got_refuse and prompt_id:\n" +
+    "            print(json.dumps({'jsonrpc':'2.0','id':prompt_id,'result':{'stopReason':'end_turn'}}), flush=True)\n" +
+    "            sys.exit(0)\n" +
+    "    elif rid == 77:\n" +
+    "        with open('" + py_escape_str(refuse_log) + "', 'w') as f:\n" +
+    "            f.write(line)\n" +
+    "        got_refuse = True\n" +
+    "        if got_perm and got_refuse and prompt_id:\n" +
+    "            print(json.dumps({'jsonrpc':'2.0','id':prompt_id,'result':{'stopReason':'end_turn'}}), flush=True)\n" +
+    "            sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(15400L)
+  let opts = OpenOptions::{
+    ..default_open_options("e2e-agy-perm", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4203/mcp", "tok-a3"),
+    program: script,
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("agy perm open failed: " + supervisor_error_message(e))
+    }
+  }
+
+  let mut saw_ready = false
+  let dl1 = host_shim::now_ms() + 5000L
+  while !saw_ready && host_shim::now_ms() < dl1 {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      if evs[i] is RuntimeEvent::SessionReady(_) {
+        saw_ready = true
+      }
+    }
+  }
+  e2e_assert(saw_ready, "expected SessionReady")
+  e2e_assert(sess.prompt(sup, "run tool").is_ok(), "prompt ok")
+
+  let mut saw_done = false
+  let dl2 = host_shim::now_ms() + 5000L
+  while !saw_done && host_shim::now_ms() < dl2 {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      if evs[i] is RuntimeEvent::TurnEnded(TurnOutcome::Completed) {
+        saw_done = true
+      }
+    }
+  }
+  let perm_txt = read_text_file(w, perm_log).unwrap_or("")
+  let refuse_txt = read_text_file(w, refuse_log).unwrap_or("")
+  sess.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(saw_done, "turn did not complete after permission + refusal")
+  e2e_assert(perm_txt.contains("\"id\":\"perm-req-1\"") && perm_txt.contains("\"optionId\":\"always-1\""), "permission response mismatch: " + perm_txt)
+  e2e_assert(refuse_txt.contains("\"id\":77") && refuse_txt.contains("-32601"), "refusal response mismatch: " + refuse_txt)
+  e2e_assert(sup.active_count() == 0, "no leaked processes")
+}
+
+test "e2e: agy interrupt sends session/cancel and settles cleanly as Aborted" (w : World) {
+  let dir = make_test_dir(w, "agy-cancel")
+  let agy_home = join_path(dir, "agy-home")
+  let cancel_log = join_path(dir, "cancel.json")
+  e2e_assert(station_sys::mkdir_p(agy_home), "mkdir agy home")
+  let sid = "44444444-5555-4666-8777-888888888884"
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake-agy-cancel",
+    "import json, sys\n" +
+    "active_prompt = None\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/new':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'" + sid + "','models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'}]}}}), flush=True)\n" +
+    "    elif m == 'session/prompt':\n" +
+    "        active_prompt = rid\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'" + sid + "','update':{'sessionUpdate':'agent_message_chunk','content':{'text':'partial'}}}}), flush=True)\n" +
+    "    elif m == 'session/cancel':\n" +
+    "        with open('" + py_escape_str(cancel_log) + "', 'a') as f:\n" +
+    "            f.write(line)\n" +
+    "        if active_prompt:\n" +
+    "            print(json.dumps({'jsonrpc':'2.0','id':active_prompt,'result':{'stopReason':'cancelled'}}), flush=True)\n" +
+    "            active_prompt = None\n" +
+    "            sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(15600L)
+  let opts = OpenOptions::{
+    ..default_open_options("e2e-agy-cancel", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4204/mcp", "tok-a4"),
+    program: script,
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("agy cancel open failed: " + supervisor_error_message(e))
+    }
+  }
+
+  let mut saw_ready = false
+  let dl1 = host_shim::now_ms() + 5000L
+  while !saw_ready && host_shim::now_ms() < dl1 {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      if evs[i] is RuntimeEvent::SessionReady(_) {
+        saw_ready = true
+      }
+    }
+  }
+  e2e_assert(saw_ready, "expected SessionReady")
+  e2e_assert(sess.prompt(sup, "long task").is_ok(), "prompt ok")
+
+  let mut saw_partial = false
+  let dl2 = host_shim::now_ms() + 5000L
+  while !saw_partial && host_shim::now_ms() < dl2 {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::Live(LiveEvent::Delta(_, "text", "partial")) => {
+          saw_partial = true
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(saw_partial, "expected partial text before cancel")
+  e2e_assert(sess.interrupt(sup).is_ok(), "interrupt (session/cancel) ok")
+  // Repeated interrupt while cancel is in-flight must be deduplicated (no second session/cancel).
+  e2e_assert(sess.interrupt(sup).is_ok(), "duplicate interrupt is no-op")
+
+  let mut saw_aborted = false
+  let dl3 = host_shim::now_ms() + 5000L
+  while !saw_aborted && host_shim::now_ms() < dl3 {
+    let evs = sess.step(sup, 20L)
+    for i in 0..<evs.length() {
+      if evs[i] is RuntimeEvent::TurnEnded(TurnOutcome::Aborted) {
+        saw_aborted = true
+      }
+    }
+  }
+  let cancel_txt = read_text_file(w, cancel_log).unwrap_or("")
+  sess.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(saw_aborted, "expected TurnEnded(Aborted) after session/cancel")
+  e2e_assert(cancel_txt.contains("\"method\":\"session/cancel\"") && cancel_txt.contains(sid), "cancel notification mismatch: " + cancel_txt)
+  e2e_assert(sup.active_count() == 0, "no leaked processes")
+}
+
+test "e2e: agy empty model catalog actively kills stuck child, retries with backoff, and succeeds or fails after exhaustion" (w : World) {
+  let dir = make_test_dir(w, "agy-nocatalog")
+  let agy_home = join_path(dir, "agy-home")
+  let attempts_file = join_path(dir, "attempts.txt")
+  let pids_file = join_path(dir, "pids.txt")
+  e2e_assert(station_sys::mkdir_p(agy_home), "mkdir agy home")
+
+  // Case A: Attempt 1 returns models=null and BLOCKS reading stdin without exiting;
+  // Attempt 2 returns a valid catalog. Must kill attempt 1, retry, reach SessionReady, and leave 1 active process.
+  let script_recover = write_driver_script(
+    w,
+    dir,
+    "fake-agy-nocat-recover",
+    "import json, os, sys\n" +
+    "n = 0\n" +
+    "if os.path.exists('" + py_escape_str(attempts_file) + "'):\n" +
+    "    with open('" + py_escape_str(attempts_file) + "', 'r') as f:\n" +
+    "        n = int(f.read().strip() or '0')\n" +
+    "n += 1\n" +
+    "with open('" + py_escape_str(attempts_file) + "', 'w') as f:\n" +
+    "    f.write(str(n))\n" +
+    "with open('" + py_escape_str(pids_file) + "', 'a') as f:\n" +
+    "    f.write(str(os.getpid()) + '\\n')\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/new':\n" +
+    "        if n == 1:\n" +
+    "            print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'conv-empty-1','models':None}}), flush=True)\n" +
+    "            # Intentionally stay alive blocking on stdin until supervisor kills us\n" +
+    "            while sys.stdin.readline():\n" +
+    "                pass\n" +
+    "            sys.exit(0)\n" +
+    "        else:\n" +
+    "            print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'conv-ok-2','models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'}]}}}), flush=True)\n" +
+    "    elif m == 'session/prompt':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}}), flush=True)\n" +
+    "        sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(15800L)
+  let opts_a = OpenOptions::{
+    ..default_open_options("e2e-agy-nocat-a", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4205/mcp", "tok-a5"),
+    program: script_recover,
+  }
+  let sess_a = match AgentSessionHandle::open(sup, opts_a, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("agy nocatalog recover open failed: " + supervisor_error_message(e))
+    }
+  }
+  let first_pid = sess_a.pid
+  sess_a.configure_agy(open_timeout_ms=5000L, stall_timeout_ms=5000L, catalog_retry_ms=[20L, 40L, 80L])
+
+  let mut saw_ready = false
+  let dl_a = host_shim::now_ms() + 5000L
+  while !saw_ready && host_shim::now_ms() < dl_a {
+    let evs = sess_a.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::SessionReady(s) if s == "conv-ok-2" => {
+          saw_ready = true
+        }
+        RuntimeEvent::OpenFailed(_, msg) => {
+          sess_a.close(sup)
+          cleanup_test_dir(w, dir)
+          panic("unexpected OpenFailed on recoverable catalog: " + msg)
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(saw_ready, "expected SessionReady on attempt 2 after empty-catalog retry")
+  e2e_assert(sup.active_count() == 1, "expected exactly 1 active process after retry")
+  e2e_assert(sess_a.pid != first_pid, "expected new pid on attempt 2")
+  e2e_assert(wait_pid_dead(first_pid, 2000L), "attempt 1 stuck process must be dead")
+  sess_a.close(sup)
+  e2e_assert(sup.active_count() == 0, "no leaked processes after case A")
+
+  // Case B: Every attempt returns models=null and blocks reading stdin -> exhausts all retries and emits OpenFailed with 0 active processes.
+  let attempts_b = join_path(dir, "attempts-b.txt")
+  let script_exhaust = write_driver_script(
+    w,
+    dir,
+    "fake-agy-nocat-exhaust",
+    "import json, os, sys\n" +
+    "n = 0\n" +
+    "if os.path.exists('" + py_escape_str(attempts_b) + "'):\n" +
+    "    with open('" + py_escape_str(attempts_b) + "', 'r') as f:\n" +
+    "        n = int(f.read().strip() or '0')\n" +
+    "n += 1\n" +
+    "with open('" + py_escape_str(attempts_b) + "', 'w') as f:\n" +
+    "    f.write(str(n))\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/new':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'conv-empty','models':None}}), flush=True)\n" +
+    "        while sys.stdin.readline():\n" +
+    "            pass\n" +
+    "        sys.exit(0)\n",
+  )
+  let opts_b = OpenOptions::{
+    ..default_open_options("e2e-agy-nocat-b", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4205/mcp", "tok-a5"),
+    program: script_exhaust,
+  }
+  let sess_b = match AgentSessionHandle::open(sup, opts_b, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("agy nocatalog exhaust open failed: " + supervisor_error_message(e))
+    }
+  }
+  sess_b.configure_agy(open_timeout_ms=5000L, stall_timeout_ms=5000L, catalog_retry_ms=[20L, 40L, 80L])
+
+  let mut saw_no_catalog = false
+  let dl_b = host_shim::now_ms() + 5000L
+  while !saw_no_catalog && host_shim::now_ms() < dl_b {
+    let evs = sess_b.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::OpenFailed(FailureReason::Other, msg) if agy_is_no_catalog_error(msg) => {
+          saw_no_catalog = true
+        }
+        _ => ()
+      }
+    }
+  }
+  let total_attempts = parse_positive_int(read_text_file(w, attempts_b).unwrap_or("0"))
+  sess_b.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(saw_no_catalog, "expected OpenFailed with AgyNoCatalog after exhausting retries")
+  e2e_assert(total_attempts == 4, "expected 4 total attempts (1 initial + 3 retries), got: " + total_attempts.to_string())
+  e2e_assert(sup.active_count() == 0, "zero active processes after exhaustion")
+}
+
+test "e2e: agy open timeout and running stall timeout kill hung child (tool call exempts stall)" (w : World) {
+  let dir = make_test_dir(w, "agy-timeouts")
+  let agy_home = join_path(dir, "agy-home")
+  e2e_assert(station_sys::mkdir_p(agy_home), "mkdir agy home")
+
+  // 1. Silent open timeout: fake agy reads stdin and never outputs anything.
+  let script_silent_open = write_driver_script(
+    w,
+    dir,
+    "fake-agy-silent-open",
+    "import sys, time\n" +
+    "while sys.stdin.readline():\n" +
+    "    time.sleep(30)\n",
+  )
+  let sup = Supervisor::new(16000L)
+  let opts1 = OpenOptions::{
+    ..default_open_options("e2e-agy-open-to", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4206/mcp", "tok-a6"),
+    program: script_silent_open,
+  }
+  let sess1 = match AgentSessionHandle::open(sup, opts1, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  let hung_open_pid = sess1.pid
+  sess1.configure_agy(open_timeout_ms=120L, stall_timeout_ms=5000L, catalog_retry_ms=[])
+
+  let mut saw_open_timeout = false
+  let dl1 = host_shim::now_ms() + 3000L
+  while !saw_open_timeout && host_shim::now_ms() < dl1 {
+    let evs = sess1.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::OpenFailed(FailureReason::Other, msg) if msg.contains("no answer in") => {
+          saw_open_timeout = true
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(saw_open_timeout, "expected OpenFailed on silent open timeout")
+  e2e_assert(sup.active_count() == 0, "hung open child must be reclaimed")
+  e2e_assert(wait_pid_dead(hung_open_pid, 2000L), "hung open pid must be dead")
+
+  // 2. Running stall timeout: quiet tool call (> stall_timeout_ms) does NOT stall;
+  // quiet model with no open tool call DOES stall with FailureReason::Other and kills child.
+  let script_stall = write_driver_script(
+    w,
+    dir,
+    "fake-agy-stall",
+    "import json, sys, time\n" +
+    "turn = 0\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/new':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'conv-stall','models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'}]}}}), flush=True)\n" +
+    "    elif m == 'session/prompt':\n" +
+    "        turn += 1\n" +
+    "        if turn == 1:\n" +
+    "            print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'conv-stall','update':{'sessionUpdate':'tool_call','toolCallId':'long1','title':'Run shell'}}}), flush=True)\n" +
+    "            time.sleep(0.25)\n" +
+    "            print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'conv-stall','update':{'sessionUpdate':'tool_call_update','toolCallId':'long1','status':'completed'}}}), flush=True)\n" +
+    "            print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}}), flush=True)\n" +
+    "        else:\n" +
+    "            time.sleep(30)\n",
+  )
+  let opts2 = OpenOptions::{
+    ..default_open_options("e2e-agy-stall-to", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4206/mcp", "tok-a6"),
+    program: script_stall,
+  }
+  let sess2 = match AgentSessionHandle::open(sup, opts2, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("stall open failed: " + supervisor_error_message(e))
+    }
+  }
+  let stall_pid = sess2.pid
+  sess2.configure_agy(open_timeout_ms=5000L, stall_timeout_ms=120L, catalog_retry_ms=[])
+
+  let mut ready2 = false
+  let dl2 = host_shim::now_ms() + 3000L
+  while !ready2 && host_shim::now_ms() < dl2 {
+    let evs = sess2.step(sup, 20L)
+    for i in 0..<evs.length() {
+      if evs[i] is RuntimeEvent::SessionReady(_) {
+        ready2 = true
+      }
+    }
+  }
+  e2e_assert(ready2, "expected SessionReady for stall test")
+
+  // Turn 1: quiet tool call for 250ms (> 120ms stall_timeout_ms) must complete cleanly without stalling.
+  e2e_assert(sess2.prompt(sup, "run quiet tool").is_ok(), "turn 1 prompt ok")
+  let mut turn1_done = false
+  let dl_t1 = host_shim::now_ms() + 3000L
+  while !turn1_done && host_shim::now_ms() < dl_t1 {
+    let evs = sess2.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          turn1_done = true
+        }
+        RuntimeEvent::TurnEnded(TurnOutcome::Failed(_, msg)) => {
+          sess2.close(sup)
+          cleanup_test_dir(w, dir)
+          panic("turn 1 with open tool call should not have stalled: " + msg)
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(turn1_done, "turn 1 with quiet tool call did not complete")
+
+  // Turn 2: silent model with no tool call open must stall and terminate child with FailureReason::Other.
+  e2e_assert(sess2.prompt(sup, "hang forever").is_ok(), "turn 2 prompt ok")
+  let mut saw_stall = false
+  let dl_t2 = host_shim::now_ms() + 3000L
+  while !saw_stall && host_shim::now_ms() < dl_t2 {
+    let evs = sess2.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::TurnEnded(TurnOutcome::Failed(FailureReason::Other, _)) => {
+          saw_stall = true
+        }
+        _ => ()
+      }
+    }
+  }
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(saw_stall, "expected TurnEnded(Failed(Other)) on silent model stall")
+  e2e_assert(sup.active_count() == 0, "stalled child must be reclaimed")
+  e2e_assert(wait_pid_dead(stall_pid, 2000L), "stalled child pid must be dead")
+}
+
+test "e2e: agy non-UUID session/new id ('conv-1') round-trips directly into resume session/load" (w : World) {
+  let dir = make_test_dir(w, "agy-nonuuid")
+  let agy_home = join_path(dir, "agy-home")
+  e2e_assert(station_sys::mkdir_p(agy_home), "mkdir agy home")
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake-agy-nonuuid",
+    "import json, sys\n" +
+    "while True:\n" +
+    "    line = sys.stdin.readline()\n" +
+    "    if not line:\n" +
+    "        break\n" +
+    "    msg = json.loads(line)\n" +
+    "    m = msg.get('method', '')\n" +
+    "    rid = msg.get('id')\n" +
+    "    if m == 'initialize':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)\n" +
+    "    elif m == 'session/new':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'conv-1','models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'}]}}}), flush=True)\n" +
+    "    elif m == 'session/load':\n" +
+    "        if msg.get('params', {}).get('sessionId') != 'conv-1':\n" +
+    "            sys.exit(91)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'models':{'currentModelId':'gemini-4-carbon-medium','availableModels':[{'modelId':'gemini-4-carbon-medium'}]}}}), flush=True)\n" +
+    "    elif m == 'session/prompt':\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'conv-1','update':{'sessionUpdate':'agent_message_chunk','content':{'text':'resumed-conv-1'}}}}), flush=True)\n" +
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}}), flush=True)\n" +
+    "        sys.exit(0)\n",
+  )
+
+  let sup = Supervisor::new(16200L)
+  let opts_new = OpenOptions::{
+    ..default_open_options("e2e-agy-nu-1", RuntimeKind::Agy, dir, agy_home, "http://127.0.0.1:4207/mcp", "tok-a7"),
+    program: script,
+  }
+  let s1 = match AgentSessionHandle::open(sup, opts_new, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("new open failed: " + supervisor_error_message(e))
+    }
+  }
+  let mut got_sid = ""
+  let dl1 = host_shim::now_ms() + 3000L
+  while got_sid == "" && host_shim::now_ms() < dl1 {
+    let evs = s1.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::SessionReady(s) => {
+          got_sid = s
+        }
+        _ => ()
+      }
+    }
+  }
+  s1.close(sup)
+  e2e_assert(got_sid == "conv-1", "expected non-UUID sessionId 'conv-1', got: " + got_sid)
+
+  // Now pass 'conv-1' directly into resume and verify session/load + prompt succeeds.
+  let opts_res = OpenOptions::{ ..opts_new, resume: Some(got_sid) }
+  let s2 = match AgentSessionHandle::open(sup, opts_res, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("resume with non-UUID 'conv-1' failed: " + supervisor_error_message(e))
+    }
+  }
+  let mut loaded = false
+  let dl2 = host_shim::now_ms() + 3000L
+  while !loaded && host_shim::now_ms() < dl2 {
+    let evs = s2.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::SessionReady(s) if s == "conv-1" => {
+          loaded = true
+        }
+        _ => ()
+      }
+    }
+  }
+  e2e_assert(loaded, "expected SessionReady('conv-1') on session/load")
+  e2e_assert(s2.prompt(sup, "hi again").is_ok(), "prompt on resumed conv-1 ok")
+  let mut saw_text = ""
+  let mut done = false
+  let dl3 = host_shim::now_ms() + 3000L
+  while !done && host_shim::now_ms() < dl3 {
+    let evs = s2.step(sup, 20L)
+    for i in 0..<evs.length() {
+      match evs[i] {
+        RuntimeEvent::Live(LiveEvent::Delta(_, "text", txt)) => {
+          saw_text = saw_text + txt
+        }
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          done = true
+        }
+        _ => ()
+      }
+    }
+  }
+  s2.close(sup)
+  cleanup_test_dir(w, dir)
+
+  e2e_assert(saw_text == "resumed-conv-1", "expected resumed-conv-1, got: " + saw_text)
+  e2e_assert(done, "expected TurnEnded(Completed)")
+  e2e_assert(sup.active_count() == 0, "no leaked processes")
+}
+
+test "e2e: agy session/load replay notifications do not reset open timeout" (w : World) {
+  let dir = make_test_dir(w, "agy-replay-deadline")
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake-agy-replay-deadline",
+    "import json, sys, time\n" +
+    "def tell(**kw): print(json.dumps(kw), flush=True)\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='init', result={})\n" +
+    "sys.stdin.readline()\n" +
+    "for i in range(80):\n" +
+    "    tell(method='session/update', params=dict(sessionId='conv-1', update=dict(sessionUpdate='agent_message_chunk', content=dict(text='history'))))\n" +
+    "    time.sleep(0.025)\n",
+  )
+  let sup = Supervisor::new(16400L)
+  let opts = OpenOptions::{
+    ..default_open_options("e2e-agy-rep-dl", RuntimeKind::Agy, dir, dir, "http://127.0.0.1:4208/mcp", "tok-a8"),
+    program: script,
+    resume: Some("conv-1"),
+  }
+  let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  let start = host_shim::now_ms()
+  sess.configure_agy(open_timeout_ms=180L, stall_timeout_ms=5000L, catalog_retry_ms=[])
+  let mut failed = false
+  while !failed && host_shim::now_ms() - start < 5000L {
+    for ev in sess.step(sup, 10L) {
+      match ev {
+        RuntimeEvent::OpenFailed(_, msg) if msg.contains("session/load") => {
+          failed = true
+        }
+        _ => ()
+      }
+    }
+  }
+  let active = sup.active_count()
+  let _ = sess.cancel(sup)
+  cleanup_test_dir(w, dir)
+  e2e_assert(failed && active == 0, "session/load replay bypassed open timeout, active=" + active.to_string())
+}
+
+test "e2e: agy large step(800) clamps to open_timeout and stall_timeout so late replies cannot slip past" (w : World) {
+  let dir = make_test_dir(w, "agy-large-step")
+
+  // 1. Late init reply at 350ms with open_timeout_ms=120ms and step(800).
+  let script_init = write_driver_script(
+    w,
+    dir,
+    "fake-agy-late-init",
+    "import json, sys, time\n" +
+    "def tell(**kw): print(json.dumps(kw), flush=True)\n" +
+    "sys.stdin.readline()\n" +
+    "time.sleep(0.35)\n" +
+    "tell(id='init', result={})\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='open', result=dict(sessionId='conv-1', models=dict(currentModelId='m')))\n" +
+    "time.sleep(3)\n",
+  )
+  let sup = Supervisor::new(16600L)
+  let opts1 = OpenOptions::{
+    ..default_open_options("e2e-agy-late-init", RuntimeKind::Agy, dir, dir, "http://127.0.0.1:4209/mcp", "tok-a9"),
+    program: script_init,
+  }
+  let s1 = match AgentSessionHandle::open(sup, opts1, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  let t0 = host_shim::now_ms()
+  s1.configure_agy(open_timeout_ms=120L, stall_timeout_ms=5000L, catalog_retry_ms=[])
+  let mut init_failed = false
+  while !init_failed && s1.session_id().is_none() && host_shim::now_ms() - t0 < 1400L {
+    for ev in s1.step(sup, 800L) {
+      if ev is RuntimeEvent::OpenFailed(_, _) {
+        init_failed = true
+      }
+    }
+  }
+  let active1 = sup.active_count()
+  let _ = s1.cancel(sup)
+  e2e_assert(init_failed && active1 == 0, "late init reply slipped past open_timeout under step(800)")
+
+  // 2. Late turn reply at 350ms with stall_timeout_ms=120ms and step(800).
+  let script_turn = write_driver_script(
+    w,
+    dir,
+    "fake-agy-late-turn",
+    "import json, sys, time\n" +
+    "def tell(**kw): print(json.dumps(kw), flush=True)\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='init', result={})\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='open', result=dict(sessionId='conv-1', models=dict(currentModelId='m')))\n" +
+    "p = json.loads(sys.stdin.readline())\n" +
+    "time.sleep(0.35)\n" +
+    "tell(id=p['id'], result=dict(stopReason='end_turn'))\n" +
+    "for line in sys.stdin: pass\n",
+  )
+  let opts2 = OpenOptions::{
+    ..default_open_options("e2e-agy-late-turn", RuntimeKind::Agy, dir, dir, "http://127.0.0.1:4209/mcp", "tok-a9"),
+    program: script_turn,
+  }
+  let s2 = match AgentSessionHandle::open(sup, opts2, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  let t1 = host_shim::now_ms()
+  s2.configure_agy(open_timeout_ms=5000L, stall_timeout_ms=120L, catalog_retry_ms=[])
+  while s2.session_id().is_none() && host_shim::now_ms() - t1 < 5000L {
+    let _ = s2.step(sup, 20L)
+  }
+  e2e_assert(s2.session_id().is_some(), "s2 session_id not ready within 5000ms")
+  e2e_assert(s2.prompt(sup, "test").is_ok(), "prompt ok")
+  let mut saw_late_completed = false
+  let mut saw_stalled = false
+  let dl_turn = host_shim::now_ms() + 5000L
+  while s2.busy() && host_shim::now_ms() < dl_turn {
+    for ev in s2.step(sup, 800L) {
+      match ev {
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          saw_late_completed = true
+        }
+        RuntimeEvent::TurnEnded(TurnOutcome::Failed(FailureReason::Other, _)) => {
+          saw_stalled = true
+        }
+        _ => ()
+      }
+    }
+  }
+  let active2 = sup.active_count()
+  let _ = s2.cancel(sup)
+  cleanup_test_dir(w, dir)
+  e2e_assert(!saw_late_completed && saw_stalled && active2 == 0, "late turn reply slipped past stall_timeout under step(800)")
+}
+
+test "e2e: agy interrupt stdin write failure does not stick busy and duplicate interrupt sends cancel once" (w : World) {
+  let dir = make_test_dir(w, "agy-cancel-edge")
+
+  // 1. Interrupt write failure must not set aborting or disarm stall timeout.
+  let script_fail = write_driver_script(
+    w,
+    dir,
+    "fake-agy-cancel-write-fail",
+    "import json, sys, time\n" +
+    "def tell(**kw): print(json.dumps(kw), flush=True)\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='init', result={})\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='open', result=dict(sessionId='conv-1', models=dict(currentModelId='m')))\n" +
+    "sys.stdin.readline()\n" +
+    "time.sleep(5)\n",
+  )
+  let sup = Supervisor::new(16800L)
+  let opts1 = OpenOptions::{
+    ..default_open_options("e2e-agy-cwf", RuntimeKind::Agy, dir, dir, "http://127.0.0.1:4210/mcp", "tok-a10"),
+    program: script_fail,
+  }
+  let s1 = match AgentSessionHandle::open(sup, opts1, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  let t0 = host_shim::now_ms()
+  s1.configure_agy(open_timeout_ms=5000L, stall_timeout_ms=120L, catalog_retry_ms=[])
+  while s1.session_id().is_none() && host_shim::now_ms() - t0 < 5000L {
+    let _ = s1.step(sup, 20L)
+  }
+  e2e_assert(s1.session_id().is_some(), "s1 session_id not ready within 5000ms")
+  e2e_assert(s1.prompt(sup, "test").is_ok(), "prompt ok")
+  e2e_assert(sup.close_stdin(s1.event_id), "close_stdin ok")
+  e2e_assert(s1.interrupt(sup).is_err(), "first interrupt must return Err on closed stdin")
+  e2e_assert(s1.interrupt(sup).is_err(), "second interrupt must also return Err, not false Ok")
+  let dl_s1 = host_shim::now_ms() + 5000L
+  while s1.busy() && host_shim::now_ms() < dl_s1 {
+    let _ = s1.step(sup, 10L)
+  }
+  let active1 = sup.active_count()
+  let still_busy = s1.busy()
+  let _ = s1.cancel(sup)
+  e2e_assert(!still_busy && active1 == 0, "failed interrupt left session stuck busy or active=" + active1.to_string())
+
+  // 2. Normal double interrupt sends exactly one session/cancel frame to fake agy.
+  let count_file = join_path(dir, "cancel-count.txt")
+  let script_dedup = write_driver_script(
+    w,
+    dir,
+    "fake-agy-cancel-dedup",
+    "import json, os, sys\n" +
+    "def tell(**kw): print(json.dumps(kw), flush=True)\n" +
+    "if os.environ.get('HOME') != '/machine' or 'GOOGLE_CLOUD_PROJECT' in os.environ:\n" +
+    "    sys.exit(85)\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='init', result={})\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='open', result=dict(sessionId='conv-1', models=dict(currentModelId='m')))\n" +
+    "prompt = json.loads(sys.stdin.readline())\n" +
+    "n = 0\n" +
+    "for line in sys.stdin:\n" +
+    "    if json.loads(line).get('method') == 'session/cancel':\n" +
+    "        n += 1\n" +
+    "    else:\n" +
+    "        break\n" +
+    "with open('" + py_escape_str(count_file) + "', 'w') as f:\n" +
+    "    f.write(str(n))\n" +
+    "tell(id=prompt['id'], result=dict(stopReason='cancelled'))\n" +
+    "for line in sys.stdin: pass\n",
+  )
+  let opts2 = OpenOptions::{
+    ..default_open_options("e2e-agy-cdedup", RuntimeKind::Agy, dir, dir, "http://127.0.0.1:4210/mcp", "tok-a10"),
+    program: script_dedup,
+    profile_env: [("HOME", "/profile"), ("GOOGLE_CLOUD_PROJECT", "other")],
+  }
+  let s2 = match AgentSessionHandle::open(
+    sup,
+    opts2,
+    test_inherited_env(["HOME=/machine", "GOOGLE_CLOUD_PROJECT=old"]),
+  ) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("open failed: " + supervisor_error_message(e))
+    }
+  }
+  let t1 = host_shim::now_ms()
+  while s2.session_id().is_none() && host_shim::now_ms() - t1 < 5000L {
+    let _ = s2.step(sup, 20L)
+  }
+  e2e_assert(s2.session_id().is_some(), "s2 session_id not ready within 5000ms (closed=" + s2.closed_emitted.to_string() + ", stderr=" + s2.last_stderr_tail + ")")
+  e2e_assert(s2.prompt(sup, "test").is_ok() && s2.interrupt(sup).is_ok() && s2.interrupt(sup).is_ok(), "double interrupt ok")
+  let _ = sup.write_line(s2.event_id, "{}")
+  let mut aborted = false
+  let dl_s2 = host_shim::now_ms() + 5000L
+  while s2.busy() && host_shim::now_ms() < dl_s2 {
+    for ev in s2.step(sup, 20L) {
+      if ev is RuntimeEvent::TurnEnded(TurnOutcome::Aborted) {
+        aborted = true
+      }
+    }
+  }
+  let count_str = read_text_file(w, count_file).unwrap_or("")
+  let _ = s2.cancel(sup)
+  cleanup_test_dir(w, dir)
+  e2e_assert(aborted && count_str == "1", "expected exactly 1 session/cancel and Aborted, got count=" + count_str)
+  e2e_assert(sup.active_count() == 0, "no leaked processes")
+}
+
+test "e2e: agy already-queued on-time reply succeeds under step(800) and step(0) (single & shared supervisor)" (w : World) {
+  let dir = make_test_dir(w, "agy-queued")
+  let script = write_driver_script(
+    w,
+    dir,
+    "fake-agy-queued",
+    "import json, sys\n" +
+    "def tell(**kw): print(json.dumps(kw), flush=True)\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='init', result={})\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='open', result=dict(sessionId='conv-1', models=dict(currentModelId='m')))\n" +
+    "p = json.loads(sys.stdin.readline())\n" +
+    "tell(id=p['id'], result=dict(stopReason='end_turn'))\n" +
+    "for line in sys.stdin: pass\n",
+  )
+
+  // Case 1 & 2: Single-session pre-buffered on-time reply consumed via step(800) and control step(0).
+  for step_ms in [800L, 0L] {
+    let sup = Supervisor::new(17000L)
+    let opts = OpenOptions::{
+      ..default_open_options("e2e-agy-q1", RuntimeKind::Agy, dir, dir, "http://127.0.0.1:4211/mcp", "tok-a11"),
+      program: script,
+    }
+    let sess = match AgentSessionHandle::open(sup, opts, test_inherited_env([])) {
+      Ok(s) => s
+      Err(e) => {
+        cleanup_test_dir(w, dir)
+        panic("open failed: " + supervisor_error_message(e))
+      }
+    }
+    sess.configure_agy(open_timeout_ms=5000L, stall_timeout_ms=400L, catalog_retry_ms=[])
+    let dl_ready = host_shim::now_ms() + 5000L
+    while sess.session_id().is_none() && host_shim::now_ms() < dl_ready {
+      let _ = sess.step(sup, 10L)
+    }
+    e2e_assert(sess.session_id().is_some(), "session not ready in queued test")
+    e2e_assert(sess.prompt(sup, "test").is_ok(), "prompt ok")
+    let sent = host_shim::now_ms()
+    let mut buffered = false
+    while !buffered && host_shim::now_ms() - sent < 350L {
+      let _ = sup.poll_once(10L)
+      let _ = sup.drain_ready()
+      match sup.get(sess.event_id) {
+        Some(p) => buffered = p.stdout_items.length() > 0
+        None => ()
+      }
+    }
+    e2e_assert(buffered, "reply was not buffered before step(" + step_ms.to_string() + ")")
+    let mut done = false
+    let mut reason = "none"
+    for ev in sess.step(sup, step_ms) {
+      match ev {
+        RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+          done = true
+        }
+        RuntimeEvent::TurnEnded(TurnOutcome::Failed(_, why)) => {
+          reason = why
+        }
+        _ => ()
+      }
+    }
+    let _ = sess.cancel(sup)
+    e2e_assert(done, "queued on-time reply failed under step(" + step_ms.to_string() + "), reason=" + reason)
+  }
+
+  // Case 3: Shared Supervisor where peer.step(10) buffers sess's on-time reply before sess.step(800).
+  let sup_shared = Supervisor::new(17200L)
+  let opts_s = OpenOptions::{
+    ..default_open_options("e2e-agy-qs", RuntimeKind::Agy, dir, dir, "http://127.0.0.1:4211/mcp", "tok-a11"),
+    program: script,
+  }
+  let sess = match AgentSessionHandle::open(sup_shared, opts_s, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("sess open failed: " + supervisor_error_message(e))
+    }
+  }
+  sess.configure_agy(open_timeout_ms=5000L, stall_timeout_ms=400L, catalog_retry_ms=[])
+  let dl_s = host_shim::now_ms() + 5000L
+  while sess.session_id().is_none() && host_shim::now_ms() < dl_s {
+    let _ = sess.step(sup_shared, 10L)
+  }
+  e2e_assert(sess.session_id().is_some(), "shared sess not ready")
+  let peer = match AgentSessionHandle::open(sup_shared, opts_s, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      let _ = sess.cancel(sup_shared)
+      cleanup_test_dir(w, dir)
+      panic("peer open failed: " + supervisor_error_message(e))
+    }
+  }
+  let dl_p = host_shim::now_ms() + 5000L
+  while peer.session_id().is_none() && host_shim::now_ms() < dl_p {
+    let _ = peer.step(sup_shared, 10L)
+  }
+  e2e_assert(peer.session_id().is_some(), "shared peer not ready")
+  e2e_assert(sess.prompt(sup_shared, "test").is_ok(), "shared sess prompt ok")
+  let sent_s = host_shim::now_ms()
+  let mut buffered_s = false
+  while !buffered_s && host_shim::now_ms() - sent_s < 350L {
+    let _ = peer.step(sup_shared, 10L)
+    match sup_shared.get(sess.event_id) {
+      Some(p) => buffered_s = p.stdout_items.length() > 0
+      None => ()
+    }
+  }
+  e2e_assert(buffered_s, "peer.step did not buffer sess on-time reply")
+  let mut done_s = false
+  for ev in sess.step(sup_shared, 800L) {
+    if ev is RuntimeEvent::TurnEnded(TurnOutcome::Completed) {
+      done_s = true
+    }
+  }
+  let _ = sess.cancel(sup_shared)
+  let _ = peer.cancel(sup_shared)
+  e2e_assert(done_s, "shared-supervisor peer-buffered on-time reply failed under sess.step(800)")
+
+  // Case 4: Shared Supervisor where peer.step(10) buffers a TRULY LATE reply (arrives at 280ms > 120ms stall_timeout_ms):
+  // sess.step(800) must reject the late reply by received_ms and fail the turn with FailureReason::Other.
+  let script_late = write_driver_script(
+    w,
+    dir,
+    "fake-agy-queued-late",
+    "import json, sys, time\n" +
+    "def tell(**kw): print(json.dumps(kw), flush=True)\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='init', result={})\n" +
+    "sys.stdin.readline()\n" +
+    "tell(id='open', result=dict(sessionId='conv-late', models=dict(currentModelId='m')))\n" +
+    "p = json.loads(sys.stdin.readline())\n" +
+    "time.sleep(0.28)\n" +
+    "tell(id=p['id'], result=dict(stopReason='end_turn'))\n" +
+    "for line in sys.stdin: pass\n",
+  )
+  let sup_late = Supervisor::new(17400L)
+  let opts_l = OpenOptions::{
+    ..default_open_options("e2e-agy-ql", RuntimeKind::Agy, dir, dir, "http://127.0.0.1:4211/mcp", "tok-a11"),
+    program: script_late,
+  }
+  let sess_l = match AgentSessionHandle::open(sup_late, opts_l, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      cleanup_test_dir(w, dir)
+      panic("late sess open failed: " + supervisor_error_message(e))
+    }
+  }
+  sess_l.configure_agy(open_timeout_ms=5000L, stall_timeout_ms=120L, catalog_retry_ms=[])
+  let dl_sl = host_shim::now_ms() + 5000L
+  while sess_l.session_id().is_none() && host_shim::now_ms() < dl_sl {
+    let _ = sess_l.step(sup_late, 10L)
+  }
+  e2e_assert(sess_l.session_id().is_some(), "late sess not ready")
+  let peer_l = match AgentSessionHandle::open(sup_late, opts_s, test_inherited_env([])) {
+    Ok(s) => s
+    Err(e) => {
+      let _ = sess_l.cancel(sup_late)
+      cleanup_test_dir(w, dir)
+      panic("late peer open failed: " + supervisor_error_message(e))
+    }
+  }
+  let dl_pl = host_shim::now_ms() + 5000L
+  while peer_l.session_id().is_none() && host_shim::now_ms() < dl_pl {
+    let _ = peer_l.step(sup_late, 10L)
+  }
+  e2e_assert(peer_l.session_id().is_some(), "late peer not ready")
+  e2e_assert(sess_l.prompt(sup_late, "test").is_ok(), "late prompt ok")
+  let sent_l = host_shim::now_ms()
+  let mut buffered_l = false
+  while !buffered_l && host_shim::now_ms() - sent_l < 1500L {
+    let _ = peer_l.step(sup_late, 10L)
+    match sup_late.get(sess_l.event_id) {
+      Some(p) => buffered_l = p.stdout_items.length() > 0
+      None => ()
+    }
+  }
+  e2e_assert(buffered_l, "peer.step did not buffer late reply")
+  let mut saw_late_ok = false
+  let mut saw_late_failed = false
+  for ev in sess_l.step(sup_late, 800L) {
+    match ev {
+      RuntimeEvent::TurnEnded(TurnOutcome::Completed) => {
+        saw_late_ok = true
+      }
+      RuntimeEvent::TurnEnded(TurnOutcome::Failed(FailureReason::Other, _)) => {
+        saw_late_failed = true
+      }
+      _ => ()
+    }
+  }
+  let _ = sess_l.cancel(sup_late)
+  let _ = peer_l.cancel(sup_late)
+  cleanup_test_dir(w, dir)
+  e2e_assert(!saw_late_ok && saw_late_failed, "peer-buffered late reply must be rejected by received_ms")
+  e2e_assert(sup_late.active_count() == 0, "no leaked processes")
+}

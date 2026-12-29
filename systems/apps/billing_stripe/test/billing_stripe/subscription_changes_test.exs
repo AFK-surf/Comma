@@ -35,7 +35,9 @@ defmodule BillingStripe.SubscriptionChangesTest do
       start:
         {Agent, :start_link,
          [
-           fn -> %{calls: [], results: %{}, payment: :paid, invoices: %{}} end,
+           fn ->
+             %{calls: [], update_requests: 0, results: %{}, payment: :paid, invoices: %{}}
+           end,
            [name: __MODULE__.State]
          ]}
     })
@@ -44,15 +46,15 @@ defmodule BillingStripe.SubscriptionChangesTest do
   end
 
   test "the new personal plan rejects fresh changes from all legacy subscription tiers" do
-    personal = "comma_personal_monthly_v1"
+    personal = "comma_personal_monthly_v2"
     keys = Comma.Billing.PricingV1.purchasable_keys()
 
-    assert keys == [personal]
+    assert personal in keys
 
     attrs = subscription("month", "comma_value_v1")
 
     for version <- Comma.Billing.PricingV1.catalog().versions,
-        version.kind == "subscription" and version.provider_lookup_key != personal do
+        version.kind == "subscription" and version.provider_lookup_key not in keys do
       set_price(plan(version.provider_lookup_key).provider_price_id)
       command = %{command(attrs, personal, version.provider_lookup_key) | purchasable_keys: keys}
 
@@ -63,7 +65,7 @@ defmodule BillingStripe.SubscriptionChangesTest do
     set_price(plan(personal).provider_price_id)
 
     for version <- Comma.Billing.PricingV1.catalog().versions,
-        version.provider_lookup_key != personal do
+        version.provider_lookup_key not in keys do
       command = %{
         command(attrs, version.provider_lookup_key, version.provider_lookup_key)
         | purchasable_keys: keys
@@ -74,6 +76,100 @@ defmodule BillingStripe.SubscriptionChangesTest do
     end
 
     assert state().calls == []
+  end
+
+  test "legacy monthly tiers can preview and upgrade into an on-sale target, never back to retired tiers" do
+    changeable = Comma.Billing.PricingV1.changeable_keys()
+    on_sale = ["comma_max_v1"]
+
+    attrs = subscription("month", "comma_value_v1")
+
+    attrs =
+      Enum.reduce(~w(comma_value_v1 comma_pro_v1 comma_personal_monthly_v1), attrs, fn legacy,
+                                                                                       acc ->
+        set_price(plan(legacy).provider_price_id)
+        baseline_updates = length(updates())
+
+        command =
+          command(acc, "comma_max_v1", "upgrade_from_#{legacy}")
+          |> Map.merge(%{purchasable_keys: on_sale, changeable_keys: changeable})
+
+        assert {:ok, %{effect: "upgrade", amount_minor: 20_000}} =
+                 SubscriptionChanges.preview(command)
+
+        assert {:ok, %{effect: "upgraded"}} = SubscriptionChanges.change(command)
+        assert current_price() == plan("comma_max_v1").provider_price_id
+
+        [{:update, "sub_change", params, _opts} | _] = updates()
+        assert length(updates()) == baseline_updates + 1
+        assert params["billing_cycle_anchor"] == "now"
+        assert params["proration_behavior"] == "none"
+
+        %{acc | period_end: current_period_end()}
+      end)
+
+    # Even with changeable_keys injected, switching back to any retired target is rejected.
+    calls_before = length(state().calls)
+
+    for source <- ["comma_max_v1", "comma_value_v1"],
+        retired <- ~w(comma_value_v1 comma_pro_v1 comma_pro_plus_v1 comma_personal_monthly_v1) do
+      set_price(plan(source).provider_price_id)
+
+      command =
+        command(attrs, retired, "reject_#{source}_to_#{retired}")
+        |> Map.merge(%{purchasable_keys: on_sale, changeable_keys: changeable})
+
+      assert {:error, :plan_not_purchasable} = SubscriptionChanges.preview(command)
+      assert {:error, :plan_not_purchasable} = SubscriptionChanges.change(command)
+    end
+
+    assert length(state().calls) == calls_before
+  end
+
+  test "legacy personal v1 schedules change to personal v2 and re-selecting v1 cancels it, while annual tiers remain rejected" do
+    purchasable = Comma.Billing.PricingV1.purchasable_keys()
+    changeable = Comma.Billing.PricingV1.changeable_keys()
+    attrs = subscription("month", "comma_personal_monthly_v1")
+
+    to_v2 =
+      command(attrs, "comma_personal_monthly_v2", "personal_v1_to_v2")
+      |> Map.merge(%{purchasable_keys: purchasable, changeable_keys: changeable})
+
+    assert {:ok, %{effect: "downgrade", amount_minor: 0}} =
+             SubscriptionChanges.preview(to_v2)
+
+    assert {:ok, %{effect: "downgrade_scheduled", effective_at: ends}} =
+             SubscriptionChanges.change(to_v2)
+
+    assert ends == attrs.period_end
+    assert current_price() == plan("comma_personal_monthly_v1").provider_price_id
+    assert future_price() == plan("comma_personal_monthly_v2").provider_price_id
+
+    keep_v1 =
+      command(attrs, "comma_personal_monthly_v1", "personal_v1_keep")
+      |> Map.merge(%{purchasable_keys: purchasable, changeable_keys: changeable})
+
+    assert {:ok, %{effect: "keep_current", amount_minor: 0}} =
+             SubscriptionChanges.preview(keep_v1)
+
+    assert {:ok, %{effect: "kept_current"}} = SubscriptionChanges.change(keep_v1)
+    assert current()["schedule"] == nil
+
+    calls_before_annual = length(state().calls)
+
+    for version <- Comma.Billing.PricingV1.catalog().versions,
+        version.kind == "subscription" and version.billing_period == "year" do
+      set_price(plan(version.provider_lookup_key).provider_price_id)
+
+      annual =
+        command(attrs, "comma_personal_monthly_v2", "annual_#{version.provider_lookup_key}")
+        |> Map.merge(%{purchasable_keys: purchasable, changeable_keys: changeable})
+
+      assert {:error, :plan_not_purchasable} = SubscriptionChanges.preview(annual)
+      assert {:error, :plan_not_purchasable} = SubscriptionChanges.change(annual)
+    end
+
+    assert length(state().calls) == calls_before_annual
   end
 
   test "an accepted downgrade recovers after sales stop and its schedule can be released" do
@@ -138,7 +234,7 @@ defmodule BillingStripe.SubscriptionChangesTest do
     assert current_price() == plan("comma_pro_v1").provider_price_id
     assert current()["schedule"] == nil
     assert {:ok, %{effect: "payment_required"}} = SubscriptionChanges.change(command)
-    assert Enum.count(state().calls, &(elem(&1, 0) == :update)) == 1
+    assert state().update_requests == 1
     assert {:error, :subscription_payment_pending} = change(attrs, "comma_value_v1")
   end
 
@@ -148,8 +244,9 @@ defmodule BillingStripe.SubscriptionChangesTest do
     command = command(attrs, "comma_pro_v1", "lost_response")
     assert {:error, :timeout} = SubscriptionChanges.change(command)
     after_cutover = %{command | purchasable_keys: Comma.Billing.PricingV1.purchasable_keys()}
+    assert current_period_end() != attrs.period_end
     assert {:ok, %{effect: "upgraded"}} = SubscriptionChanges.change(after_cutover)
-    assert Enum.count(state().calls, &(elem(&1, 0) == :update)) == 1
+    assert state().update_requests == 1
   end
 
   test "same request resumes an attached schedule after its target update failed" do
@@ -161,7 +258,7 @@ defmodule BillingStripe.SubscriptionChangesTest do
 
     mistaken_target = %{
       command
-      | provider_price_id: plan("comma_personal_monthly_v1").provider_price_id
+      | provider_price_id: plan("comma_personal_monthly_v2").provider_price_id
     }
 
     assert {:error, :subscription_quote_changed} = SubscriptionChanges.change(mistaken_target)
@@ -269,7 +366,7 @@ defmodule BillingStripe.SubscriptionChangesTest do
     )
 
     assert {:error, :stripe_prior_payment_not_recorded} = change(attrs, "comma_pro_v1")
-    refute Enum.any?(state().calls, &(elem(&1, 0) == :update))
+    assert state().update_requests == 0
     set_price(plan("comma_value_v1").provider_price_id)
     Agent.update(__MODULE__.State, &put_in(&1, [:subscription, "status"], "past_due"))
     assert {:error, :subscription_payment_pending} = change(attrs, "comma_pro_v1")
@@ -283,7 +380,7 @@ defmodule BillingStripe.SubscriptionChangesTest do
     assert {:ok, %{effect: "payment_required"}} = SubscriptionChanges.change(command)
     Agent.update(__MODULE__.State, &put_in(&1, [:subscription, "status"], "past_due"))
     assert {:ok, %{effect: "payment_required"}} = SubscriptionChanges.change(command)
-    assert Enum.count(state().calls, &(elem(&1, 0) == :update)) == 1
+    assert state().update_requests == 1
   end
 
   test "changed billing period invalidates confirmation and keep current cannot restore cancelled renewal" do
@@ -306,6 +403,88 @@ defmodule BillingStripe.SubscriptionChangesTest do
 
     assert {:ok, %{effect: "kept_current"}} = change(attrs, "comma_pro_v1")
     assert current()["schedule"]["end_behavior"] == "cancel"
+  end
+
+  test "a monthly upgrade quotes and charges the full new price and restarts the cycle" do
+    attrs = subscription("month", "comma_value_v1")
+    command = command(attrs, "comma_pro_v1", "reset")
+
+    assert {:ok, %{effect: "upgrade", amount_minor: 6_000}} = SubscriptionChanges.preview(command)
+    assert {:ok, %{effect: "upgraded"}} = SubscriptionChanges.change(command)
+
+    assert [{:update, "sub_change", params, _opts}] = updates()
+    assert params["billing_cycle_anchor"] == "now"
+    assert params["proration_behavior"] == "none"
+    refute Map.has_key?(params, "proration_date")
+  end
+
+  test "a higher price with fewer credits is an upgrade, and the reverse is a downgrade" do
+    attrs = subscription("month", "comma_personal_monthly_v1")
+    pro = command(attrs, "comma_pro_v1", "to_pro")
+
+    assert plan("comma_pro_v1").grant_credits < plan("comma_personal_monthly_v1").grant_credits
+    assert {:ok, %{effect: "upgrade"}} = SubscriptionChanges.preview(pro)
+    assert {:ok, %{effect: "upgraded"}} = SubscriptionChanges.change(pro)
+
+    set_price(plan("comma_pro_v1").provider_price_id)
+    attrs = %{attrs | period_end: current_period_end()}
+    personal = command(attrs, "comma_personal_monthly_v1", "to_personal")
+    assert {:ok, %{effect: "downgrade"}} = SubscriptionChanges.preview(personal)
+    assert {:ok, %{effect: "downgrade_scheduled"}} = SubscriptionChanges.change(personal)
+  end
+
+  test "annual and flexible billing mode subscriptions cannot upgrade" do
+    attrs = subscription("month", "comma_value_v1")
+
+    Agent.update(
+      __MODULE__.State,
+      &put_in(&1, [:subscription, "billing_mode"], %{"type" => "flexible"})
+    )
+
+    flexible = command(attrs, "comma_pro_v1", "flexible")
+
+    assert {:error, :subscription_upgrade_billing_mode_unsupported} =
+             SubscriptionChanges.preview(flexible)
+
+    assert {:error, :subscription_upgrade_billing_mode_unsupported} =
+             SubscriptionChanges.change(flexible)
+
+    set_price(plan("comma_value_annual_v1").provider_price_id)
+    annual = command(attrs, "comma_pro_annual_v1", "annual")
+    assert {:error, :subscription_upgrade_unavailable} = SubscriptionChanges.preview(annual)
+    assert {:error, :subscription_upgrade_unavailable} = SubscriptionChanges.change(annual)
+    assert state().update_requests == 0
+  end
+
+  test "a target price that this operation did not apply never charges again" do
+    attrs = subscription("month", "comma_value_v1")
+    # The provider rejects the first attempt, so the operation stays open.
+    Agent.update(__MODULE__.State, &Map.put(&1, :fail_update, true))
+    command = command(attrs, "comma_pro_v1", "foreign_price")
+    assert {:error, :timeout} = SubscriptionChanges.change(command)
+
+    # Another actor moves the subscription to the same price in the same period.
+    set_price(plan("comma_pro_v1").provider_price_id)
+
+    assert {:error, :subscription_quote_changed} = SubscriptionChanges.change(command)
+    assert {:ok, _} = SubscriptionChanges.reconcile("sub_change", current())
+    assert state().update_requests == 1
+  end
+
+  defp updates, do: Enum.filter(state().calls, &(elem(&1, 0) == :update))
+
+  defp current_period_end,
+    do: get_in(current(), ["items", "data", Access.at(0), "current_period_end"])
+
+  def price_amount(price) do
+    {:ok, plan} =
+      BillingCommerce.get_provider_plan(%{
+        surface: "comma",
+        provider: "stripe",
+        provider_price_id: price
+      })
+
+    plan.amount_minor
   end
 
   defp register_price_cleanup(lookup_keys) do
@@ -480,7 +659,13 @@ defmodule BillingStripe.SubscriptionChangesTest do
     def retrieve_subscription(_, _, _),
       do: {:ok, Agent.get(BillingStripe.SubscriptionChangesTest.State, & &1.subscription)}
 
-    def preview_invoice(_, _), do: {:ok, %{"amount_due" => 200, "currency" => "usd"}}
+    # Stripe bills the full new price for a reset without proration.
+    def preview_invoice(params, _) do
+      %{items: [%{price: price}]} = details = params.subscription_details
+      amount = BillingStripe.SubscriptionChangesTest.price_amount(price)
+      reset? = details[:billing_cycle_anchor] == "now" and details.proration_behavior == "none"
+      {:ok, %{"amount_due" => if(reset?, do: amount, else: 200), "currency" => "usd"}}
+    end
 
     def create_subscription_schedule(_, opts) do
       mutate(:create_schedule, "sched_change", %{}, opts, fn s ->
@@ -527,6 +712,17 @@ defmodule BillingStripe.SubscriptionChangesTest do
         end)
 
     def update_subscription(id, params, opts) do
+      fail =
+        Agent.get_and_update(BillingStripe.SubscriptionChangesTest.State, fn s ->
+          # Count every request, before the idempotency cache can answer it.
+          {s[:fail_update],
+           s |> Map.delete(:fail_update) |> Map.update!(:update_requests, &(&1 + 1))}
+        end)
+
+      if fail, do: {:error, :timeout}, else: apply_update(id, params, opts)
+    end
+
+    defp apply_update(id, params, opts) do
       result =
         mutate(:update, id, params, opts, fn s ->
           invoice_id = "in_" <> opts[:idempotency_key]
@@ -549,6 +745,20 @@ defmodule BillingStripe.SubscriptionChangesTest do
                   hd(params["items"])["price"]
                 ),
               else: current
+
+          current =
+            if paid and params["billing_cycle_anchor"] == "now" do
+              now = SystemsClock.utc_now()
+
+              update_in(current, ["items", "data", Access.at(0)], fn item ->
+                Map.merge(item, %{
+                  "current_period_start" => DateTime.to_unix(now),
+                  "current_period_end" => DateTime.to_unix(DateTime.shift(now, month: 1)) + 1
+                })
+              end)
+            else
+              current
+            end
 
           invoice = %{
             "id" => invoice_id,

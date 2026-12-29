@@ -1,0 +1,2386 @@
+import "crypto"
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "proc"
+import "rand"
+import "station_fs_ops"
+
+// Wave S9: `android` RPC (`device` mode) with station-isolated ADB server port/env,
+// config-backed phone allowlist, bounded cancellable subprocess execution, per-instance
+// lease isolation, and immediate cancellation/cleanup on downgrade or shutdown.
+// Mirrors:
+//   - `systems/station/src/connector/connector.ts` (`android`, capabilities)
+//   - `systems/station/src/screens/android-agent.ts`
+//   - `systems/station/src/screens/android.ts`
+//   - `systems/station/src/screens/devices.ts`
+//   - `systems/station/src/mesh/adb.ts`
+
+pub let ANDROID_LEASE_DEFAULT_S : Int = 600
+pub let ANDROID_LEASE_MOST_S : Int = 3600
+pub let ANDROID_LEASE_LEAST_S : Int = 60
+pub let ANDROID_TEXT_MOST : Int = 1000
+pub let ANDROID_SWIPE_MOST_MS : Int = 5000
+pub let ANDROID_SWIPE_DEFAULT_MS : Int = 300
+pub let ANDROID_COORD_MOST : Double = 20000.0
+pub let ANDROID_ADB_TIMEOUT_MS : Int64 = 15000L
+pub let ANDROID_ADB_REFRESH_TIMEOUT_MS : Int64 = 3000L
+pub let ANDROID_ADB_SHUTDOWN_TIMEOUT_MS : Int64 = 2000L
+pub let ANDROID_ADB_TEXT_MAX_BYTES : Int = 1048576 // 1 MiB merged stdout+stderr
+pub let ANDROID_ADB_SCREENSHOT_MAX_BYTES : Int = 33554432 // 32 MiB (`BYTES_MOST`)
+pub let ANDROID_MOST_CHOSEN_PHONES : Int = 32
+pub let ANDROID_MAX_LEASES : Int = 64
+pub let ANDROID_PERSONS_ADB_PORT : Int = 5037
+
+let ANDROID_STATE_CMD : String = "dumpsys power | grep -m1 -E 'mWakefulness='; dumpsys window | grep -m1 -E 'mDreamingLockscreen='; dumpsys deviceidle | grep -m1 -E 'mScreenLocked='"
+let ANDROID_NOTE_TAG : String = "comma_agent"
+let ANDROID_NOTE_ON : String = "A Comma agent is using this phone. Its owner sees it in Comma and can stop it there."
+let ANDROID_NOTE_OFF : String = "The Comma agent stopped using this phone."
+let ANDROID_KEYS_HELP : String = "home, back, call, dpad_up, dpad_down, dpad_left, dpad_right, dpad_center, volume_up, volume_down, tab, space, enter, delete, menu, search, escape, forward_delete, move_home, move_end, page_up, page_down, app_switch, wakeup"
+
+// ---------------------------------------------------------------------------
+// Pure protocol parsers & validators (1:1 with `android-agent.ts`, `android.ts`, `devices.ts`).
+
+/// Mirror `screens/android-agent.ts:AGENT_KEYS` (24 keys; power key intentionally absent).
+pub fn android_agent_key_code(name_lower : String) -> Option[Int] {
+  if name_lower == "home" {
+    Some(3)
+  } else if name_lower == "back" {
+    Some(4)
+  } else if name_lower == "call" {
+    Some(5)
+  } else if name_lower == "dpad_up" {
+    Some(19)
+  } else if name_lower == "dpad_down" {
+    Some(20)
+  } else if name_lower == "dpad_left" {
+    Some(21)
+  } else if name_lower == "dpad_right" {
+    Some(22)
+  } else if name_lower == "dpad_center" {
+    Some(23)
+  } else if name_lower == "volume_up" {
+    Some(24)
+  } else if name_lower == "volume_down" {
+    Some(25)
+  } else if name_lower == "tab" {
+    Some(61)
+  } else if name_lower == "space" {
+    Some(62)
+  } else if name_lower == "enter" {
+    Some(66)
+  } else if name_lower == "delete" {
+    Some(67)
+  } else if name_lower == "menu" {
+    Some(82)
+  } else if name_lower == "search" {
+    Some(84)
+  } else if name_lower == "escape" {
+    Some(111)
+  } else if name_lower == "forward_delete" {
+    Some(112)
+  } else if name_lower == "move_home" {
+    Some(122)
+  } else if name_lower == "move_end" {
+    Some(123)
+  } else if name_lower == "page_up" {
+    Some(92)
+  } else if name_lower == "page_down" {
+    Some(93)
+  } else if name_lower == "app_switch" {
+    Some(187)
+  } else if name_lower == "wakeup" {
+    Some(224)
+  } else {
+    None
+  }
+}
+
+pub struct AndroidPowerState {
+  pub screen_on : Option[Bool]
+  pub locked : Option[Bool]
+}
+
+fn ad_extract_token_after(haystack : String, needle : String, word_only : Bool) -> Option[String] {
+  let n = haystack.length()
+  let m = needle.length()
+  if m == 0 || m > n {
+    return None
+  }
+  let mut i = 0
+  while i + m <= n {
+    if haystack.slice(i, i + m) == needle {
+      let start = i + m
+      let mut end = start
+      while end < n {
+        let c = haystack.code_unit_at(end)
+        let ok = if word_only {
+          (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+        } else {
+          c >= 97 && c <= 122
+        }
+        if !ok {
+          break
+        }
+        end = end + 1
+      }
+      if end > start {
+        return Some(haystack.slice(start, end))
+      }
+    }
+    i = i + 1
+  }
+  None
+}
+
+/// Mirror `screens/android-agent.ts:stateOf`.
+pub fn android_state_of(said : String) -> AndroidPowerState {
+  let screen_on = match ad_extract_token_after(said, "mWakefulness=", true) {
+    Some(w) => Some(w == "Awake")
+    None => None
+  }
+  let dreaming = match ad_extract_token_after(said, "mDreamingLockscreen=", false) {
+    Some(v) if v == "true" || v == "false" => Some(v == "true")
+    _ => None
+  }
+  let screen_locked = match ad_extract_token_after(said, "mScreenLocked=", false) {
+    Some(v) if v == "true" || v == "false" => Some(v == "true")
+    _ => None
+  }
+  let locked = match (dreaming, screen_locked) {
+    (None, None) => None
+    (Some(true), _) => Some(true)
+    (_, Some(true)) => Some(true)
+    _ => Some(false)
+  }
+  AndroidPowerState::{ screen_on: screen_on, locked: locked }
+}
+
+/// Mirror `screens/android-agent.ts:textCommand`.
+pub fn android_text_command(text : String) -> Result[String, (String, String)] {
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    let b = text.code_unit_at(i) & 0xFF
+    if b < 0x20 || b > 0x7E {
+      return Err(
+        (
+          "android_text_unsupported",
+          "only printable ASCII is typed: send other text another way (clipboard is not offered here)",
+        ),
+      )
+    }
+    i = i + 1
+  }
+  if text.contains("%s") {
+    return Err(("android_text_unsupported", "`%s` cannot be typed: input text takes it for a space"))
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("input text '")
+  i = 0
+  while i < n {
+    let b = text.code_unit_at(i) & 0xFF
+    if b == 32 {
+      sb.write_string("%s")
+    } else if b == 39 {
+      sb.write_string("'\\''")
+    } else {
+      sb.write_byte(b.to_byte())
+    }
+    i = i + 1
+  }
+  sb.write_char('\'')
+  Ok(sb.to_string())
+}
+
+/// Validate an Android package name (`/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/`, len <= 200).
+pub fn android_is_valid_package(pkg : String) -> Bool {
+  let n = pkg.length()
+  if n == 0 || n > 200 {
+    return false
+  }
+  let c0 = pkg.code_unit_at(0)
+  let first_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+  if !first_alpha {
+    return false
+  }
+  let mut dots = 0
+  let mut seg_len = 1
+  let mut i = 1
+  while i < n {
+    let c = pkg.code_unit_at(i)
+    if c == 46 {
+      if seg_len == 0 {
+        return false
+      }
+      dots = dots + 1
+      seg_len = 0
+    } else {
+      let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+      if !ok {
+        return false
+      }
+      seg_len = seg_len + 1
+    }
+    i = i + 1
+  }
+  dots >= 1 && seg_len > 0
+}
+
+fn ad_hex_nibble(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    10 + (c - 97)
+  } else if c >= 65 && c <= 70 {
+    10 + (c - 65)
+  } else {
+    0
+  }
+}
+
+/// Mirror `screens/android.ts:stationAdbPort`: deterministic port in `[15100, 16099]` (never 5037).
+pub fn station_adb_port(data : String) -> Int {
+  let hex = crypto::sha256_hex(data.to_bytes())
+  let hi = (ad_hex_nibble(hex.code_unit_at(0)) << 4) | ad_hex_nibble(hex.code_unit_at(1))
+  let lo = (ad_hex_nibble(hex.code_unit_at(2)) << 4) | ad_hex_nibble(hex.code_unit_at(3))
+  let u16 = (hi << 8) | lo
+  15100 + (u16 % 1000)
+}
+
+fn ad_is_other_server_env(key : String) -> Bool {
+  let u = ascii_upper(key)
+  u == "ADB_SERVER_SOCKET" ||
+  u == "ANDROID_ADB_SERVER_ADDRESS" ||
+  u == "ADB_SERVER_PORT" ||
+  u == "ADBHOST" ||
+  u == "ADB_LOCAL_TRANSPORT_MAX_PORT" ||
+  u == "ANDROID_SERIAL" ||
+  u == "ADB_USB"
+}
+
+/// Mirror `screens/android.ts:adbEnv`: isolates adb onto the station's own server port,
+/// disables mDNS auto-connect, and disables USB unless enabled by owner's config.
+pub fn build_adb_env_from(
+  port : Int,
+  usb : Bool,
+  base_env : Array[(String, String)],
+  is_win : Bool,
+) -> Result[Map[String, String], String] {
+  if port <= 0 || port > 65535 || port == ANDROID_PERSONS_ADB_PORT {
+    return Err("not an adb server of the station's own: " + port.to_string())
+  }
+  let env : Map[String, String] = Map::new()
+  let upper_to_key : Map[String, String] = Map::new()
+  for pair in base_env {
+    if ad_is_other_server_env(pair.0) {
+      continue
+    }
+    env_set_with_platform_case(env, upper_to_key, pair.0, pair.1, is_win)
+  }
+  env_set_with_platform_case(env, upper_to_key, "ANDROID_ADB_SERVER_PORT", port.to_string(), is_win)
+  env_set_with_platform_case(env, upper_to_key, "ADB_MDNS", "0", is_win)
+  env_set_with_platform_case(env, upper_to_key, "ADB_MDNS_AUTO_CONNECT", "0", is_win)
+  if !usb {
+    env_set_with_platform_case(env, upper_to_key, "ADB_USB", "0", is_win)
+  }
+  Ok(env)
+}
+
+pub fn is_emulator_serial(serial : String) -> Bool {
+  if !serial.starts_with("emulator-") || serial.length() <= 9 {
+    return false
+  }
+  let mut i = 9
+  while i < serial.length() {
+    let c = serial.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Mirror `screens/android.ts:shownDevice`.
+pub fn android_shown_device(serial : String, chosen_phones : Array[String]) -> Bool {
+  if serial.contains("._adb") || serial.starts_with("127.0.0.1:") {
+    return false
+  }
+  if is_emulator_serial(serial) {
+    return true
+  }
+  for p in chosen_phones {
+    if p == serial {
+      return true
+    }
+  }
+  false
+}
+
+/// Mirror `screens/android.ts:phoneCandidate`.
+pub fn android_phone_candidate(serial : String) -> Bool {
+  if serial == "" || serial.contains("._adb") || serial.starts_with("127.0.0.1:") || serial.starts_with("emulator-") {
+    return false
+  }
+  if serial.starts_with("localhost:") || serial.starts_with("::1:") || serial.starts_with("[::1]:") {
+    return false
+  }
+  true
+}
+
+pub struct PhoneChoices {
+  pub usb : Bool
+  pub chosen_serials : Array[String]
+  pub agents_allowed : Map[String, Bool]
+}
+
+/// Mirror `screens/devices.ts:phoneChoicesOf`.
+pub fn parse_phone_choices(doc : json::JsonValue) -> PhoneChoices {
+  let chosen_serials : Array[String] = []
+  let agents_allowed : Map[String, Bool] = Map::new()
+  let screens_obj = match json_get_field(doc, "screens") {
+    Some(s) => s
+    None => return PhoneChoices::{ usb: false, chosen_serials: chosen_serials, agents_allowed: agents_allowed }
+  }
+  let phones_obj = match json_get_field(screens_obj, "phones") {
+    Some(p) => p
+    None => return PhoneChoices::{ usb: false, chosen_serials: chosen_serials, agents_allowed: agents_allowed }
+  }
+  let usb = sd_strict_bool_field(phones_obj, "usb")
+  match json_get_field(phones_obj, "chosen") {
+    Some(json::JsonValue::JObj(entries)) => {
+      let mut count = 0
+      for entry in entries {
+        if count >= ANDROID_MOST_CHOSEN_PHONES {
+          break
+        }
+        count = count + 1
+        if !android_phone_candidate(entry.key) {
+          continue
+        }
+        match entry.value {
+          json::JsonValue::JObj(_) => {
+            chosen_serials.push(entry.key)
+            agents_allowed.set(entry.key, sd_strict_bool_field(entry.value, "agents"))
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  PhoneChoices::{ usb: usb, chosen_serials: chosen_serials, agents_allowed: agents_allowed }
+}
+
+/// Mirror `screens/android.ts:devicesOf`: extracts ready (`state == "device"`) serials.
+pub fn android_devices_of(lines : String) -> Array[String] {
+  let out : Array[String] = []
+  for raw_line in lines.split("\n") {
+    let line = js_unicode_trim(raw_line)
+    if line == "" || line.starts_with("List of devices") || line.starts_with("*") {
+      continue
+    }
+    let mut pos = 0
+    while pos < line.length() && sd_js_ws_len_at(line, pos) == 0 {
+      pos = pos + 1
+    }
+    let serial = line.slice(0, pos)
+    while pos < line.length() {
+      let step = sd_js_ws_len_at(line, pos)
+      if step == 0 {
+        break
+      }
+      pos = pos + step
+    }
+    let state_start = pos
+    while pos < line.length() && sd_js_ws_len_at(line, pos) == 0 {
+      pos = pos + 1
+    }
+    let state = line.slice(state_start, pos)
+    if serial != "" && state == "device" {
+      out.push(serial)
+    }
+  }
+  out
+}
+
+fn ad_parse_dimensions_after(text : String, marker : String) -> Option[(Int, Int)] {
+  let n = text.length()
+  let m = marker.length()
+  let mut i = 0
+  while i + m <= n {
+    if text.slice(i, i + m) == marker {
+      let mut pos = i + m
+      let w_start = pos
+      while pos < n && text.code_unit_at(pos) >= 48 && text.code_unit_at(pos) <= 57 {
+        pos = pos + 1
+      }
+      if pos > w_start && pos < n && text.code_unit_at(pos) == 120 {
+        let w_str = text.slice(w_start, pos)
+        pos = pos + 1
+        let h_start = pos
+        while pos < n && text.code_unit_at(pos) >= 48 && text.code_unit_at(pos) <= 57 {
+          pos = pos + 1
+        }
+        if pos > h_start {
+          let h_str = text.slice(h_start, pos)
+          match (parse_positive_int(w_str, "w"), parse_positive_int(h_str, "h")) {
+            (Ok(w), Ok(h)) => return Some((w, h))
+            _ => ()
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  None
+}
+
+/// Mirror `screens/android.ts:sizeOf`: Override size if present, else Physical size, else (0, 0).
+pub fn android_size_of(wm : String) -> (Int, Int) {
+  match ad_parse_dimensions_after(wm, "Override size: ") {
+    Some(sz) => sz
+    None =>
+    match ad_parse_dimensions_after(wm, "Physical size: ") {
+      Some(sz) => sz
+      None => (0, 0)
+    }
+  }
+}
+
+/// Validate a lowercase kernel boot UUID (`8-4-4-4-12` hex).
+pub fn android_boot_of(said : String) -> Option[String] {
+  let boot = js_unicode_trim(said)
+  if boot.length() != 36 {
+    return None
+  }
+  let mut i = 0
+  while i < 36 {
+    let c = boot.code_unit_at(i)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != 45 {
+        return None
+      }
+    } else {
+      let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+      if !hex {
+        return None
+      }
+    }
+    i = i + 1
+  }
+  Some(boot)
+}
+
+/// Extract emulator pid from `adb emu avd discoverypath` output (`pid_<digits>.ini`).
+pub fn android_emulator_pid_from_discovery(said : String) -> Option[String] {
+  for raw_line in said.split("\n") {
+    let line = js_unicode_trim(raw_line)
+    if !line.ends_with(".ini") {
+      continue
+    }
+    let marker = "pid_"
+    let mlen = 4
+    let mut last_idx = -1
+    let mut i = 0
+    while i + mlen <= line.length() {
+      if line.slice(i, i + mlen) == marker {
+        last_idx = i + mlen
+      }
+      i = i + 1
+    }
+    if last_idx >= 0 && last_idx < line.length() - 4 {
+      let digits = line.slice(last_idx, line.length() - 4)
+      let mut all_digits = digits.length() > 0
+      let mut k = 0
+      while k < digits.length() {
+        let c = digits.code_unit_at(k)
+        if c < 48 || c > 57 {
+          all_digits = false
+          break
+        }
+        k = k + 1
+      }
+      if all_digits {
+        return Some(digits)
+      }
+    }
+  }
+  None
+}
+
+/// Mirror `screens/android.ts:793`: `sha256(name + "\n" + boot).slice(0, 16)`.
+pub fn android_instance_id(name : String, boot : String) -> String {
+  crypto::sha256_hex((name + "\n" + boot).to_bytes()).slice(0, 16)
+}
+
+/// Cross-platform `adb` discovery mirroring `systems/station/src/mesh/adb.ts:adbPath`.
+pub fn find_adb_binary(w : World) -> Option[String] {
+  let is_win = fs::is_windows()
+  let exe = if is_win { "adb.exe" } else { "adb" }
+  let env = build_exec_env(w, None)
+  if is_win {
+    match find_win_command(w, "adb", env) {
+      Some(p) => return Some(p)
+      None => ()
+    }
+  } else {
+    match find_posix_command(w, "adb", env) {
+      Some(p) => return Some(p)
+      None => ()
+    }
+  }
+  let cands : Array[String] = []
+  let path_sep = if is_win { 59 } else { 58 }
+  match env_get_ci(env, "PATH") {
+    Some(pv) => {
+      for dir in split_env_path_list(pv, path_sep) {
+        if dir != "" {
+          cands.push(join_for_platform(dir, exe, is_win))
+        }
+      }
+    }
+    None => ()
+  }
+  match env_get_ci(env, "ANDROID_HOME") {
+    Some(d) if d != "" => cands.push(join_for_platform(join_for_platform(d, "platform-tools", is_win), exe, is_win))
+    _ => ()
+  }
+  match env_get_ci(env, "ANDROID_SDK_ROOT") {
+    Some(d) if d != "" => cands.push(join_for_platform(join_for_platform(d, "platform-tools", is_win), exe, is_win))
+    _ => ()
+  }
+  match env_get_ci(env, "HOME") {
+    Some(h) if h != "" => {
+      cands.push(join_for_platform(h, "Library/Android/sdk/platform-tools/" + exe, is_win))
+      cands.push(join_for_platform(h, "Android/Sdk/platform-tools/" + exe, is_win))
+    }
+    _ => ()
+  }
+  match env_get_ci(env, "LOCALAPPDATA") {
+    Some(la) if la != "" => {
+      let sdk = join_for_platform(join_for_platform(la, "Android", true), "Sdk", true)
+      cands.push(join_for_platform(join_for_platform(sdk, "platform-tools", true), exe, true))
+    }
+    _ => ()
+  }
+  if !is_win {
+    cands.push("/opt/homebrew/bin/adb")
+    cands.push("/usr/local/bin/adb")
+    cands.push("/usr/bin/adb")
+  }
+  for cand in cands {
+    if is_file_existing(w, cand) {
+      return Some(cand)
+    }
+  }
+  None
+}
+
+// ---------------------------------------------------------------------------
+// Per-instance `android` state & lease engine (`screens/android-agent.ts`).
+
+pub struct AndroidDeviceInfo {
+  pub target : String // "android:<serial or ro.serialno>"
+  pub serial : String // adb serial pinned with `-s`
+  pub name : String
+  pub title : String
+  pub phone : Bool
+  pub instance : String
+  pub boot : String
+  pub width : Int
+  pub height : Int
+  pub held : Bool
+  pub agents_may : Bool
+}
+
+struct AndroidLease {
+  id : String
+  epoch : Int64
+  owner_id : Int64
+  owner_conn_gen : Int64
+  target : String
+  serial : String
+  instance : String
+  boot : String
+  phone : Bool
+  until_ms : Int64
+  expire_mono_ms : Int64
+  adb_bin : String
+  adb_port : Int
+  adb_usb : Bool
+  mut observation : Int
+  mut touches : String // "" means not read
+  mut touches_modified : Bool
+  mut shot_width : Int
+  mut shot_height : Int
+}
+
+struct AndroidInternalState {
+  mut epoch_seq : Int64
+  mut devices : ImmArray[AndroidDeviceInfo]
+  leases : Array[AndroidLease]
+  mut started_adb_bin : String
+  mut started_adb_port : Int
+  mut started_adb_usb : Bool
+  mut refcount : Int
+  mut sweeper_running : Bool
+  mut sweeper_thread : Option[thread::Thread]
+}
+
+struct SharedAndroidEntry {
+  station_key : String
+  sweeper_stop : AtomicInt
+  adb_started : AtomicInt
+  turn_lock : Mutex[Unit]
+  state : Mutex[AndroidInternalState]
+}
+
+struct SharedAndroidHub {
+  entries : Mutex[Map[String, SharedAndroidEntry]]
+  next_owner_id : AtomicInt
+}
+
+let DEFAULT_ANDROID_HUB : SharedAndroidHub = SharedAndroidHub::{
+  entries: Mutex::new(Map::new()),
+  next_owner_id: AtomicInt::new(1),
+}
+
+fn ad_shared_entry_new(station_key : String) -> SharedAndroidEntry {
+  let empty_devs : Array[AndroidDeviceInfo] = []
+  SharedAndroidEntry::{
+    station_key: station_key,
+    sweeper_stop: AtomicInt::new(0),
+    adb_started: AtomicInt::new(0),
+    turn_lock: Mutex::new(()),
+    state: Mutex::new(
+      AndroidInternalState::{
+        epoch_seq: 0L,
+        devices: empty_devs.to_imm(),
+        leases: [],
+        started_adb_bin: "",
+        started_adb_port: 0,
+        started_adb_usb: false,
+        refcount: 1,
+        sweeper_running: false,
+        sweeper_thread: None,
+      },
+    ),
+  }
+}
+
+fn ad_hub_acquire(station_key : String) -> (Int64, SharedAndroidEntry) {
+  let oid = DEFAULT_ANDROID_HUB.next_owner_id.fetch_add(1).to_int64()
+  let trimmed = js_unicode_trim(station_key)
+  if trimmed == "" {
+    return (oid, ad_shared_entry_new(""))
+  }
+  let entry = DEFAULT_ANDROID_HUB.entries.with_lock(fn(m) {
+    match m.get(trimmed) {
+      Some(existing) => {
+        existing.state.with_lock(fn(st) { st.refcount = st.refcount + 1 })
+        existing
+      }
+      None => {
+        let created = ad_shared_entry_new(trimmed)
+        m.set(trimmed, created)
+        created
+      }
+    }
+  })
+  (oid, entry)
+}
+
+/// Station-shared (when `station_key != ""`) or isolated state handle for the `android` RPC.
+/// Workspaces on the same station share device lease arbitration and adb-server refcounting,
+/// while each connector instance owns its own `owner_id`, `cancel_epoch`, `conn_gen`, and `closed`.
+pub struct AndroidDeviceState {
+  owner_id : Int64
+  station_key : String
+  runtime_path : String
+  stop : AtomicInt
+  closed : AtomicInt
+  released : AtomicInt
+  cancel_epoch : AtomicInt
+  active_conn_gen : AtomicInt
+  entry : SharedAndroidEntry
+  adb_started : AtomicInt
+  turn_lock : Mutex[Unit]
+  state : Mutex[AndroidInternalState]
+  image_store : ScreenImageStore
+}
+
+pub fn android_device_state_for_station(
+  stop : AtomicInt,
+  station_key : String,
+  runtime_path : String,
+) -> AndroidDeviceState {
+  let (oid, entry) = ad_hub_acquire(station_key)
+  let store = match sd_shared_image_store_acquire(runtime_path) {
+    Some(s) => s
+    None => screen_image_store_new()
+  }
+  AndroidDeviceState::{
+    owner_id: oid,
+    station_key: js_unicode_trim(station_key),
+    runtime_path: js_unicode_trim(runtime_path),
+    stop: stop,
+    closed: AtomicInt::new(0),
+    released: AtomicInt::new(0),
+    cancel_epoch: AtomicInt::new(0),
+    active_conn_gen: AtomicInt::new(0),
+    entry: entry,
+    adb_started: entry.adb_started,
+    turn_lock: entry.turn_lock,
+    state: entry.state,
+    image_store: store,
+  }
+}
+
+pub fn android_device_state_new(stop : AtomicInt) -> AndroidDeviceState {
+  android_device_state_for_station(stop, "", "")
+}
+
+pub fn AndroidDeviceState::active_lease_count(self : AndroidDeviceState) -> Int {
+  self.state.with_lock(fn(st) { st.leases.length() })
+}
+
+pub fn AndroidDeviceState::begin_connection(self : AndroidDeviceState, conn_gen : Int64) -> Unit {
+  if self.closed.load() == 0 {
+    self.active_conn_gen.store(conn_gen.to_int())
+  }
+}
+
+fn ad_restore_phone_touches_live(
+  w : World,
+  adb_bin : String,
+  port : Int,
+  usb : Bool,
+  serial : String,
+  boot : String,
+  saved_touches : String,
+  timeout_ms : Int64,
+) -> Unit {
+  if adb_bin == "" || port <= 0 || port == ANDROID_PERSONS_ADB_PORT || serial == "" {
+    return
+  }
+  let env = match build_adb_env_from(port, usb, os::environ(w), fs::is_windows()) {
+    Ok(e) => e
+    Err(_) => return
+  }
+  let local_stop = AtomicInt::new(0)
+  let local_ep = AtomicInt::new(0)
+  // Verify same boot instance before mutating device settings so a replaced phone is never touched.
+  if boot != "" {
+    match ad_live_run_of(w, adb_bin, serial, false, env, local_stop, local_ep, 0) {
+      Some(now_boot) if now_boot == boot => ()
+      _ => return
+    }
+  }
+  let touches = if saved_touches == "0" || saved_touches == "1" { saved_touches } else { "0" }
+  let cmd = "settings put system show_touches " +
+  touches +
+  "; cmd notification post -t Comma " +
+  ANDROID_NOTE_TAG +
+  " '" +
+  ANDROID_NOTE_OFF +
+  "'"
+  let _ = ad_run_adb_text(w, adb_bin, ["-s", serial, "shell", cmd], env, timeout_ms, local_stop, local_ep, 0)
+}
+
+fn ad_drop_owned_leases(self : AndroidDeviceState, w : World, timeout_ms : Int64) -> Unit {
+  let dropped : ImmArray[(Bool, Bool, String, Int, Bool, String, String, String)] = self.state.with_lock(fn(st) {
+    let out : Array[(Bool, Bool, String, Int, Bool, String, String, String)] = []
+    let mut i = 0
+    while i < st.leases.length() {
+      if st.leases[i].owner_id == self.owner_id {
+        let l = st.leases.remove(i)
+        out.push((l.phone, l.touches_modified, l.adb_bin, l.adb_port, l.adb_usb, l.serial, l.boot, l.touches))
+      } else {
+        i = i + 1
+      }
+    }
+    out.to_imm()
+  })
+  for item in dropped {
+    if item.0 && item.1 && item.2 != "" {
+      ad_restore_phone_touches_live(w, item.2, item.3, item.4, item.5, item.6, item.7, timeout_ms)
+    }
+  }
+}
+
+/// Cancel in-flight adb commands and return ONLY this connection's leases on WebSocket disconnect.
+pub fn AndroidDeviceState::end_connection(self : AndroidDeviceState, w : World) -> Unit {
+  let _ = self.cancel_epoch.fetch_add(1)
+  ad_drop_owned_leases(self, w, ANDROID_ADB_SHUTDOWN_TIMEOUT_MS)
+}
+
+/// Cancel all in-flight adb commands and return ONLY this instance's leases (restoring
+/// `show_touches` for leased phones) on `device_access` downgrade without closing the instance.
+pub fn AndroidDeviceState::abort_for_downgrade(self : AndroidDeviceState, w : World) -> Unit {
+  let _ = self.cancel_epoch.fetch_add(1)
+  ad_drop_owned_leases(self, w, ANDROID_ADB_SHUTDOWN_TIMEOUT_MS)
+}
+
+/// Permanently close this instance's Android state, cancel in-flight adb commands, restore
+/// `show_touches` for owned phone leases, and stop the station's private adb server ONLY when
+/// the last workspace sharing this station exits.
+pub fn AndroidDeviceState::shutdown(self : AndroidDeviceState, w : World) -> Unit {
+  self.closed.store(1)
+  let _ = self.cancel_epoch.fetch_add(1)
+  ad_drop_owned_leases(self, w, ANDROID_ADB_SHUTDOWN_TIMEOUT_MS)
+  if self.released.fetch_add(1) != 0 {
+    return
+  }
+  if self.runtime_path != "" {
+    release_shared_image_store(self.runtime_path)
+  }
+  let (is_last, th_opt, adb_bin, port, usb) = if self.station_key != "" {
+    DEFAULT_ANDROID_HUB.entries.with_lock(fn(m) {
+      self.state.with_lock(fn(st) {
+        if st.refcount > 0 {
+          st.refcount = st.refcount - 1
+        }
+        if st.refcount <= 0 {
+          let _ = m.remove(self.station_key)
+          self.entry.sweeper_stop.store(1)
+          let th = st.sweeper_thread
+          st.sweeper_thread = None
+          st.sweeper_running = false
+          (true, th, st.started_adb_bin, st.started_adb_port, st.started_adb_usb)
+        } else {
+          (false, None, "", 0, false)
+        }
+      })
+    })
+  } else {
+    self.state.with_lock(fn(st) {
+      st.refcount = 0
+      self.entry.sweeper_stop.store(1)
+      let th = st.sweeper_thread
+      st.sweeper_thread = None
+      st.sweeper_running = false
+      (true, th, st.started_adb_bin, st.started_adb_port, st.started_adb_usb)
+    })
+  }
+  if !is_last {
+    return
+  }
+  match th_opt {
+    Some(th) => th.join()
+    None => ()
+  }
+  if self.adb_started.fetch_add(0) != 0 && adb_bin != "" && port > 0 && port != ANDROID_PERSONS_ADB_PORT {
+    self.adb_started.store(0)
+    match build_adb_env_from(port, usb, os::environ(w), fs::is_windows()) {
+      Ok(env) => {
+        let local_stop = AtomicInt::new(0)
+        let local_ep = AtomicInt::new(0)
+        let _ = run_bounded_command_cancellable(
+          w,
+          [adb_bin, "kill-server"],
+          Some(env),
+          ANDROID_ADB_SHUTDOWN_TIMEOUT_MS,
+          65536,
+          false,
+          local_stop,
+          local_ep,
+          0,
+        )
+      }
+      Err(_) => ()
+    }
+  }
+}
+
+fn ad_arm_lease_expiry_sweeper(w : World, entry : SharedAndroidEntry) -> Unit {
+  if entry.sweeper_stop.load() != 0 {
+    return
+  }
+  let (need_spawn, stale_th) = entry.state.with_lock(fn(st) {
+    if st.sweeper_running {
+      (false, None)
+    } else {
+      let prev = st.sweeper_thread
+      st.sweeper_thread = None
+      st.sweeper_running = true
+      (true, prev)
+    }
+  })
+  match stale_th {
+    Some(t) => t.join()
+    None => ()
+  }
+  if !need_spawn {
+    return
+  }
+  let w_bg = w
+  let e_bg = entry
+  let job = fn() {
+    while e_bg.sweeper_stop.load() == 0 {
+      let now_mono = proc::monotonic_ms(w_bg)
+      let (has_expired, next_wait_ms, any_live) = e_bg.state.with_lock(fn(st) {
+        let mut exp_found = false
+        let mut soonest = 0L
+        let mut live_cnt = 0
+        for l in st.leases {
+          let em = l.expire_mono_ms
+          if em > 0L {
+            if em <= now_mono {
+              exp_found = true
+            } else {
+              live_cnt = live_cnt + 1
+              let rem = em - now_mono
+              if soonest == 0L || rem < soonest {
+                soonest = rem
+              }
+            }
+          }
+        }
+        if !exp_found && live_cnt == 0 {
+          st.sweeper_running = false
+        }
+        (exp_found, soonest, exp_found || live_cnt > 0)
+      })
+      if has_expired {
+        // Serialize expiry restore with `start`/actions on `turn_lock` (1:1 with Node `android-agent.ts:279`)
+        // so a slow `put show_touches 0` completes BEFORE any new lease can read/write `show_touches`.
+        let still_live = e_bg.turn_lock.with_lock(fn(_) {
+          let now_turn = proc::monotonic_ms(w_bg)
+          let (expired, rem_live) = e_bg.state.with_lock(fn(st) {
+            let exp_out : Array[(Bool, Bool, String, Int, Bool, String, String, String)] = []
+            let mut live_cnt = 0
+            let mut i = 0
+            while i < st.leases.length() {
+              let em = st.leases[i].expire_mono_ms
+              if em > 0L {
+                if em <= now_turn {
+                  let l = st.leases.remove(i)
+                  exp_out.push((l.phone, l.touches_modified, l.adb_bin, l.adb_port, l.adb_usb, l.serial, l.boot, l.touches))
+                  continue
+                } else {
+                  live_cnt = live_cnt + 1
+                }
+              }
+              i = i + 1
+            }
+            if live_cnt == 0 {
+              st.sweeper_running = false
+            }
+            (exp_out.to_imm(), live_cnt > 0)
+          })
+          for item in expired {
+            if item.0 && item.1 && item.2 != "" {
+              ad_restore_phone_touches_live(w_bg, item.2, item.3, item.4, item.5, item.6, item.7, ANDROID_ADB_TIMEOUT_MS)
+            }
+          }
+          rem_live
+        })
+        if !still_live {
+          break
+        }
+        continue
+      }
+      if !any_live {
+        break
+      }
+      let slice = if next_wait_ms > 50L { 50 } else if next_wait_ms < 1L { 1 } else { next_wait_ms.to_int() }
+      let _ = os::wait_terminated(w_bg, slice)
+    }
+    e_bg.state.with_lock(fn(st) { st.sweeper_running = false })
+  }
+  match thread::start(move job) {
+    Ok(th) => {
+      let should_join = entry.state.with_lock(fn(st) {
+        if entry.sweeper_stop.load() != 0 {
+          st.sweeper_running = false
+          true
+        } else {
+          st.sweeper_thread = Some(th)
+          false
+        }
+      })
+      if should_join {
+        th.join()
+      }
+    }
+    Err(_) => entry.state.with_lock(fn(st) { st.sweeper_running = false })
+  }
+}
+
+/// Injectable backend for deterministic unit tests and live `adb` execution.
+pub struct AndroidBackend {
+  pub now_ms : () -> Int64
+  pub refresh_devices : () -> Result[Array[AndroidDeviceInfo], String]
+  pub check_current : (AndroidDeviceInfo) -> Bool
+  pub agent_shell : (AndroidDeviceInfo, String) -> Result[String, String]
+  pub agent_screenshot : (AndroidDeviceInfo) -> Result[Bytes, String]
+  pub store_image : Option[(Bytes, Int, Int) -> Result[json::JsonValue, String]]
+}
+
+fn android_failure(code : String, msg : String) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("ok", json::JsonValue::JBool(false)),
+    json::field("error_code", json::JsonValue::JStr(code)),
+    json::field("error", json::JsonValue::JStr(msg)),
+  ])
+}
+
+fn ad_validate_coord(v : Option[json::JsonValue], name : String) -> Result[Int64, String] {
+  match v {
+    Some(jv) => {
+      match sd_strict_finite_number(jv) {
+        Some(n) if n >= 0.0 && n <= ANDROID_COORD_MOST => Ok(js_round_to_i64(n))
+        _ => Err(name + ": pixels of the latest screenshot")
+      }
+    }
+    None => Err(name + ": pixels of the latest screenshot")
+  }
+}
+
+fn ad_validate_pair(v : Option[json::JsonValue], name : String) -> Result[Option[(Int64, Int64)], String] {
+  match v {
+    Some(json::JsonValue::JArr(items)) if items.length() == 2 => {
+      let x = ad_validate_coord(Some(items[0]), name + "[0]")?
+      let y = ad_validate_coord(Some(items[1]), name + "[1]")?
+      Ok(Some((x, y)))
+    }
+    _ => Ok(None)
+  }
+}
+
+fn ad_find_device(devices : ImmArray[AndroidDeviceInfo], target : String) -> Option[AndroidDeviceInfo] {
+  for d in devices {
+    if d.target == target {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn ad_drop_lease(
+  w : World,
+  state : AndroidDeviceState,
+  backend : AndroidBackend,
+  target : String,
+  lease_id : String,
+  put_back : Bool,
+) -> Unit {
+  let dropped : Option[(Bool, Bool, String, String, String, String, Int, Bool, String, Option[AndroidDeviceInfo])] = state.state.with_lock(fn(st) {
+    let mut i = 0
+    while i < st.leases.length() {
+      if st.leases[i].target == target && (lease_id == "" || st.leases[i].id == lease_id) {
+        let lease = st.leases.remove(i)
+        let src = ad_find_device(st.devices, target)
+        return Some((lease.phone, lease.touches_modified, lease.touches, lease.instance, lease.boot, lease.adb_bin, lease.adb_port, lease.adb_usb, lease.serial, src))
+      }
+      i = i + 1
+    }
+    None
+  })
+  match dropped {
+    Some((is_phone, touches_modified, saved_touches, lease_inst, lease_boot, adb_bin, adb_port, adb_usb, serial, src_opt)) if put_back && is_phone && touches_modified => {
+      if adb_bin != "" && adb_port > 0 {
+        ad_restore_phone_touches_live(w, adb_bin, adb_port, adb_usb, serial, lease_boot, saved_touches, ANDROID_ADB_TIMEOUT_MS)
+      } else {
+        match src_opt {
+          Some(src) if src.instance == lease_inst => {
+            let touches = if saved_touches == "0" || saved_touches == "1" { saved_touches } else { "0" }
+            let cmd = "settings put system show_touches " +
+            touches +
+            "; cmd notification post -t Comma " +
+            ANDROID_NOTE_TAG +
+            " '" +
+            ANDROID_NOTE_OFF +
+            "'"
+            let _ = (backend.agent_shell)(src, cmd)
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn ad_sweep_expired_leases(
+  w : World,
+  state : AndroidDeviceState,
+  backend : AndroidBackend,
+  now_ms : Int64,
+) -> Unit {
+  let now_mono = proc::monotonic_ms(w)
+  let has_expired = state.state.with_lock(fn(st) {
+    for l in st.leases {
+      if l.until_ms <= now_ms || (l.expire_mono_ms > 0L && now_mono >= l.expire_mono_ms) {
+        return true
+      }
+    }
+    false
+  })
+  if !has_expired {
+    return
+  }
+  state.turn_lock.with_lock(fn(_) {
+    let now_m2 = proc::monotonic_ms(w)
+    let expired : ImmArray[(String, String)] = state.state.with_lock(fn(st) {
+      let out : Array[(String, String)] = []
+      for l in st.leases {
+        if l.until_ms <= now_ms || (l.expire_mono_ms > 0L && now_m2 >= l.expire_mono_ms) {
+          out.push((l.target, l.id))
+        }
+      }
+      out.to_imm()
+    })
+    for pair in expired {
+      ad_drop_lease(w, state, backend, pair.0, pair.1, true)
+    }
+  })
+}
+
+fn ad_prune_stale_leases(state : AndroidDeviceState, devices : ImmArray[AndroidDeviceInfo]) -> Unit {
+  state.state.with_lock(fn(st) {
+    let mut i = 0
+    while i < st.leases.length() {
+      let lease = st.leases[i]
+      let mut alive = false
+      for d in devices {
+        if d.target == lease.target && d.instance == lease.instance {
+          alive = true
+          break
+        }
+      }
+      if !alive {
+        let _ = st.leases.remove(i)
+      } else {
+        i = i + 1
+      }
+    }
+  })
+}
+
+fn ad_check_lease(
+  w : World,
+  state : AndroidDeviceState,
+  backend : AndroidBackend,
+  target : String,
+  lease_id : String,
+  stop : AtomicInt,
+  start_epoch : Int,
+) -> Result[AndroidDeviceInfo, (String, String)] {
+  let now = (backend.now_ms)()
+  let check_code = state.state.with_lock(fn(st) {
+    let mut found : Option[AndroidLease] = None
+    for l in st.leases {
+      if l.target == target && l.id == lease_id {
+        found = Some(l)
+        break
+      }
+    }
+    let lease = match found {
+      Some(l) => l
+      None => return (1, None)
+    }
+    if state.closed.load() != 0 || stop.load() != 0 || state.cancel_epoch.load() != start_epoch {
+      return (2, None)
+    }
+    if lease.until_ms <= now || (lease.expire_mono_ms > 0L && proc::monotonic_ms(w) >= lease.expire_mono_ms) {
+      return (3, None)
+    }
+    match ad_find_device(st.devices, target) {
+      Some(src) if src.instance == lease.instance => {
+        if !src.agents_may {
+          (5, Some(src))
+        } else {
+          (0, Some(src))
+        }
+      }
+      _ => (4, None)
+    }
+  })
+  match check_code {
+    (0, Some(src)) => Ok(src)
+    (1, _) => Err(("android_lease_unknown", "no such lease: start one"))
+    (2, _) => {
+      ad_drop_lease(w, state, backend, target, lease_id, true)
+      Err(("android_environment_unavailable", "the station is stopping"))
+    }
+    (3, _) => {
+      ad_drop_lease(w, state, backend, target, lease_id, true)
+      Err(("android_lease_expired", "the lease's time is up: start again"))
+    }
+    (4, _) => {
+      ad_drop_lease(w, state, backend, target, lease_id, false)
+      Err(("android_target_replaced", "that device is no longer running"))
+    }
+    (5, _) => {
+      ad_drop_lease(w, state, backend, target, lease_id, true)
+      Err(
+        (
+          "android_phone_not_offered",
+          "its owner has not let agents use this phone: they turn it on in the computer's screen panel",
+        ),
+      )
+    }
+    _ => Err(("android_lease_unknown", "no such lease: start one"))
+  }
+}
+
+fn ad_may_act(
+  w : World,
+  state : AndroidDeviceState,
+  backend : AndroidBackend,
+  target : String,
+  lease_id : String,
+  src : AndroidDeviceInfo,
+  waking : Bool,
+  stop : AtomicInt,
+  start_epoch : Int,
+) -> Result[Unit, (String, String)] {
+  if src.held {
+    return Err(("android_held_by_person", "a person is driving this device in Comma now: wait, or ask them in the chat"))
+  }
+  if src.phone && !waking {
+    let said = match (backend.agent_shell)(src, ANDROID_STATE_CMD) {
+      Ok(s) => s
+      Err(e) => return Err(("android_action_failed", e))
+    }
+    let ps = android_state_of(said)
+    if ps.locked != Some(false) {
+      return Err(
+        (
+          "android_locked",
+          "the phone is locked: ask its owner to unlock it (never type or tap its PIN); key wakeup turns its screen on",
+        ),
+      )
+    }
+  }
+  let src2 = ad_check_lease(w, state, backend, target, lease_id, stop, start_epoch)?
+  if src2.held {
+    return Err(("android_held_by_person", "a person is driving this device in Comma now: wait, or ask them in the chat"))
+  }
+  Ok(())
+}
+
+fn execute_android_with_backend_internal(
+  w : World,
+  device_mode : Bool,
+  state : AndroidDeviceState,
+  stop : AtomicInt,
+  conn_gen : Int64,
+  live_adb : (String, Int, Bool),
+  params : json::JsonValue,
+  backend : AndroidBackend,
+) -> Result[json::JsonValue, String] {
+  if !device_mode {
+    return Err("this computer offers no Android devices")
+  }
+  let start_epoch = state.cancel_epoch.load()
+  let action = match sd_strict_string_field(params, "action") {
+    Some(s) => s
+    None => ""
+  }
+  let is_stale_gen = conn_gen > 0L && state.active_conn_gen.load().to_int64() != conn_gen
+  let is_closed = state.closed.load() != 0 || stop.load() != 0 || is_stale_gen
+  if is_closed {
+    return Ok(android_failure("android_environment_unavailable", "the station is stopping"))
+  }
+
+  if action == "status" {
+    match (backend.refresh_devices)() {
+      Ok(devs) => {
+        let imm_devs = devs.to_imm()
+        state.state.with_lock(fn(st) { st.devices = imm_devs })
+        ad_prune_stale_leases(state, imm_devs)
+      }
+      Err(_) => ()
+    }
+    ad_sweep_expired_leases(w, state, backend, (backend.now_ms)())
+    let out_arr = state.state.with_lock(fn(st) {
+      let arr : Array[json::JsonValue] = []
+      for d in st.devices {
+        if d.instance == "" || !d.agents_may {
+          continue
+        }
+        let mut leased = false
+        for l in st.leases {
+          if l.target == d.target {
+            leased = true
+            break
+          }
+        }
+        arr.push(
+          json::JsonValue::JObj([
+            json::field("target", json::JsonValue::JStr(d.target)),
+            json::field("title", json::JsonValue::JStr(d.title)),
+            json::field("kind", json::JsonValue::JStr(if d.phone { "phone" } else { "emulator" })),
+            json::field("instance", json::JsonValue::JStr(d.instance)),
+            json::field("width", json::JsonValue::JInt(d.width.to_int64())),
+            json::field("height", json::JsonValue::JInt(d.height.to_int64())),
+            json::field("leased", json::JsonValue::JBool(leased)),
+          ]),
+        )
+      }
+      arr
+    })
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("mode", json::JsonValue::JStr("device")),
+        json::field("devices", json::JsonValue::JArr(out_arr)),
+      ]),
+    )
+  }
+
+  if action == "start" {
+    match (backend.refresh_devices)() {
+      Ok(devs) => {
+        let imm_devs = devs.to_imm()
+        state.state.with_lock(fn(st) { st.devices = imm_devs })
+        ad_prune_stale_leases(state, imm_devs)
+      }
+      Err(e) => return Ok(android_failure("android_action_failed", e))
+    }
+    let target = match sd_strict_string_field(params, "target") {
+      Some(s) => s
+      None => ""
+    }
+    return state.turn_lock.with_lock(fn(_) {
+      let now = (backend.now_ms)()
+      let closed_now = state.closed.load() != 0 ||
+      stop.load() != 0 ||
+      state.cancel_epoch.load() != start_epoch ||
+      (conn_gen > 0L && state.active_conn_gen.load().to_int64() != conn_gen)
+      if closed_now {
+        return Ok(android_failure("android_environment_unavailable", "the station is stopping"))
+      }
+      let src_opt = state.state.with_lock(fn(st) { ad_find_device(st.devices, target) })
+      let src = match src_opt {
+        Some(d) if d.instance != "" => d
+        _ => {
+          let label = if target != "" { target } else { "(none)" }
+          return Ok(android_failure("android_target_unknown", "no device " + label + " here: status lists them"))
+        }
+      }
+      match sd_strict_string_field(params, "instance") {
+        Some(inst) if inst != src.instance => {
+          return Ok(
+            android_failure(
+              "android_target_replaced",
+              "that device is no longer running: another has its place",
+            ),
+          )
+        }
+        _ => ()
+      }
+      if !src.agents_may {
+        return Ok(
+          android_failure(
+            "android_phone_not_offered",
+            "its owner has not let agents use this phone: they turn it on in the computer's screen panel",
+          ),
+        )
+      }
+      if src.phone && !sd_strict_bool_field(params, "consent") {
+        return Ok(
+          json::JsonValue::JObj([
+            json::field("ok", json::JsonValue::JBool(false)),
+            json::field("error_code", json::JsonValue::JStr("android_consent_required")),
+            json::field("error", json::JsonValue::JStr("its owner allows this chat first")),
+            json::field("title", json::JsonValue::JStr(src.title)),
+            json::field("target", json::JsonValue::JStr(src.target)),
+            json::field("instance", json::JsonValue::JStr(src.instance)),
+          ]),
+        )
+      }
+      let existing = state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == src.target {
+            return Some((l.id, l.until_ms > now))
+          }
+        }
+        None
+      })
+      match existing {
+        Some((_, true)) => return Ok(android_failure("android_leased", "another agent uses this device now"))
+        Some((old_id, false)) => ad_drop_lease(w, state, backend, src.target, old_id, true)
+        None => ()
+      }
+      if !(backend.check_current)(src) {
+        return Ok(
+          android_failure(
+            "android_target_replaced",
+            "that device is no longer running: another has its place",
+          ),
+        )
+      }
+      let recheck = state.state.with_lock(fn(st) {
+        if state.closed.load() != 0 {
+          return 1
+        }
+        match ad_find_device(st.devices, target) {
+          Some(d) if d.instance == src.instance => if d.agents_may { 0 } else { 3 }
+          _ => 2
+        }
+      })
+      if recheck == 1 ||
+      stop.load() != 0 ||
+      state.cancel_epoch.load() != start_epoch ||
+      (conn_gen > 0L && state.active_conn_gen.load().to_int64() != conn_gen) {
+        return Ok(android_failure("android_environment_unavailable", "the station is stopping"))
+      }
+      if recheck == 2 {
+        return Ok(
+          android_failure(
+            "android_target_replaced",
+            "that device is no longer running: another has its place",
+          ),
+        )
+      }
+      if recheck == 3 {
+        return Ok(
+          android_failure(
+            "android_phone_not_offered",
+            "its owner has not let agents use this phone: they turn it on in the computer's screen panel",
+          ),
+        )
+      }
+      let lease_secs = match json_get_field(params, "lease_seconds") {
+        None => ANDROID_LEASE_DEFAULT_S
+        Some(v) =>
+        match sd_coerce_js_number(v) {
+          Some(d) => {
+            let rounded = js_round_to_i64(d)
+            if rounded < ANDROID_LEASE_LEAST_S.to_int64() {
+              ANDROID_LEASE_LEAST_S
+            } else if rounded > ANDROID_LEASE_MOST_S.to_int64() {
+              ANDROID_LEASE_MOST_S
+            } else {
+              rounded.to_int()
+            }
+          }
+          None => ANDROID_LEASE_DEFAULT_S
+        }
+      }
+      let now2 = (backend.now_ms)()
+      let until_ms = now2 + lease_secs.to_int64() * 1000L
+      let is_live = live_adb.0 != "" && live_adb.1 > 0
+      let exp_mono = if is_live { proc::monotonic_ms(w) + lease_secs.to_int64() * 1000L } else { 0L }
+      let lease_id = match rand::random_hex(w, 12) {
+        Ok(h) => h
+        Err(_) => crypto::sha256_hex((src.target + ":" + now2.to_string()).to_bytes()).slice(0, 24)
+      }
+      let epoch_res : Result[Int64, String] = state.state.with_lock(fn(st) {
+        if st.leases.length() >= ANDROID_MAX_LEASES {
+          return Err("too many active Android leases")
+        }
+        st.epoch_seq = st.epoch_seq + 1L
+        let ep = st.epoch_seq
+        st.leases.push(
+          AndroidLease::{
+            id: lease_id,
+            epoch: ep,
+            owner_id: state.owner_id,
+            owner_conn_gen: conn_gen,
+            target: src.target,
+            serial: src.serial,
+            instance: src.instance,
+            boot: src.boot,
+            phone: src.phone,
+            until_ms: until_ms,
+            expire_mono_ms: exp_mono,
+            adb_bin: live_adb.0,
+            adb_port: live_adb.1,
+            adb_usb: live_adb.2,
+            observation: 0,
+            touches: "",
+            touches_modified: false,
+            shot_width: 0,
+            shot_height: 0,
+          },
+        )
+        Ok(ep)
+      })
+      let epoch = match epoch_res {
+        Ok(ep) => ep
+        Err(e) => return Ok(android_failure("android_action_failed", e))
+      }
+      if src.phone {
+        let touches_val = match (backend.agent_shell)(src, "settings get system show_touches") {
+          Ok(s) => js_unicode_trim(s)
+          Err(_) => ""
+        }
+        state.state.with_lock(fn(st) {
+          for l in st.leases {
+            if l.target == src.target && l.id == lease_id {
+              l.touches = touches_val
+              break
+            }
+          }
+        })
+        match ad_check_lease(w, state, backend, src.target, lease_id, stop, start_epoch) {
+          Ok(_) => ()
+          Err((code, msg)) => return Ok(android_failure(code, msg))
+        }
+        // Only mark `touches_modified = true` atomically right before modifying device state,
+        // ensuring cancellation during initial `get` NEVER overwrites the phone's original setting.
+        let armed_put = state.state.with_lock(fn(st) {
+          if state.closed.load() != 0 || stop.load() != 0 || state.cancel_epoch.load() != start_epoch {
+            return false
+          }
+          for l in st.leases {
+            if l.target == src.target && l.id == lease_id {
+              l.touches_modified = true
+              return true
+            }
+          }
+          false
+        })
+        if !armed_put {
+          return Ok(android_failure("android_environment_unavailable", "the station is stopping"))
+        }
+        let notify_cmd = "settings put system show_touches 1; cmd notification post -S bigtext -t Comma " +
+        ANDROID_NOTE_TAG +
+        " '" +
+        ANDROID_NOTE_ON +
+        "'"
+        let _ = (backend.agent_shell)(src, notify_cmd)
+      }
+      match ad_check_lease(w, state, backend, src.target, lease_id, stop, start_epoch) {
+        Ok(_) => ()
+        Err((code, msg)) => return Ok(android_failure(code, msg))
+      }
+      if is_live {
+        ad_arm_lease_expiry_sweeper(w, state.entry)
+      }
+      Ok(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("mode", json::JsonValue::JStr("device")),
+          json::field("lease_id", json::JsonValue::JStr(lease_id)),
+          json::field("lease_epoch", json::JsonValue::JInt(epoch)),
+          json::field("expires_at", json::JsonValue::JInt(floor_div_1000(until_ms))),
+          json::field("target", json::JsonValue::JStr(src.target)),
+          json::field("instance", json::JsonValue::JStr(src.instance)),
+          json::field("kind", json::JsonValue::JStr(if src.phone { "phone" } else { "emulator" })),
+          json::field("title", json::JsonValue::JStr(src.title)),
+          json::field("width", json::JsonValue::JInt(src.width.to_int64())),
+          json::field("height", json::JsonValue::JInt(src.height.to_int64())),
+        ]),
+      )
+    })
+  }
+
+  // All other actions require a known lease.
+  let lease_id_str = match sd_strict_string_field(params, "lease_id") {
+    Some(s) => s
+    None => ""
+  }
+  let lookup = state.state.with_lock(fn(st) {
+    for l in st.leases {
+      if l.id == lease_id_str {
+        return Some((l.target, l.epoch, l.phone))
+      }
+    }
+    None
+  })
+  let (lease_target, lease_epoch, lease_phone) = match lookup {
+    Some(t) => t
+    None => return Ok(android_failure("android_lease_unknown", "no such lease: start one"))
+  }
+  match json_get_field(params, "lease_epoch") {
+    Some(v) => {
+      let matches = match v {
+        json::JsonValue::JInt(n) => n == lease_epoch
+        json::JsonValue::JFloat(d) => sd_is_finite_double(d) && d == lease_epoch.to_double()
+        _ => false
+      }
+      if !matches {
+        return Ok(android_failure("android_lease_stale", "that lease was replaced: start again"))
+      }
+    }
+    None => ()
+  }
+
+  state.turn_lock.with_lock(fn(_) {
+    if action == "end" {
+      let existed = state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == lease_target && l.id == lease_id_str {
+            return true
+          }
+        }
+        false
+      })
+      if !existed {
+        return Ok(android_failure("android_lease_unknown", "no such lease: start one"))
+      }
+      ad_drop_lease(w, state, backend, lease_target, lease_id_str, true)
+      return Ok(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("ended", json::JsonValue::JBool(true)),
+        ]),
+      )
+    }
+
+    let src = match ad_check_lease(w, state, backend, lease_target, lease_id_str, stop, start_epoch) {
+      Ok(s) => s
+      Err((code, msg)) => return Ok(android_failure(code, msg))
+    }
+
+    if action == "observe" {
+      let store_fn = match backend.store_image {
+        Some(f) => f
+        None => return Ok(android_failure("android_environment_unavailable", "screenshots cannot be kept on this computer"))
+      }
+      let state_said = match (backend.agent_shell)(src, ANDROID_STATE_CMD) {
+        Ok(s) => s
+        Err(e) => return Ok(android_failure("android_action_failed", e))
+      }
+      let pstate = android_state_of(state_said)
+      match ad_check_lease(w, state, backend, lease_target, lease_id_str, stop, start_epoch) {
+        Ok(_) => ()
+        Err((code, msg)) => return Ok(android_failure(code, msg))
+      }
+      let png = match (backend.agent_screenshot)(src) {
+        Ok(b) => b
+        Err(e) => return Ok(android_failure("android_action_failed", e))
+      }
+      let (pw, ph) = match parse_png_size(png) {
+        Some(sz) => sz
+        None => return Ok(android_failure("android_action_failed", "the device gave no screenshot"))
+      }
+      match ad_check_lease(w, state, backend, lease_target, lease_id_str, stop, start_epoch) {
+        Ok(_) => ()
+        Err((code, msg)) => return Ok(android_failure(code, msg))
+      }
+      let stored = match store_fn(png, pw, ph) {
+        Ok(v) => v
+        Err(e) => return Ok(android_failure("android_action_failed", e))
+      }
+      match json_get_field(stored, "ok") {
+        Some(json::JsonValue::JBool(false)) => {
+          let err_s = match sd_strict_string_field(stored, "error") {
+            Some(s) if s != "" => s
+            _ => "the screenshot was not kept"
+          }
+          return Ok(android_failure("android_action_failed", err_s))
+        }
+        _ => ()
+      }
+      let src_after = match ad_check_lease(w, state, backend, lease_target, lease_id_str, stop, start_epoch) {
+        Ok(s) => s
+        Err((code, msg)) => return Ok(android_failure(code, msg))
+      }
+      let obs_id = state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == lease_target && l.id == lease_id_str {
+            l.observation = l.observation + 1
+            l.shot_width = pw
+            l.shot_height = ph
+            return l.observation
+          }
+        }
+        0
+      })
+      let fields : Array[json::JsonField] = [
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("observation_id", json::JsonValue::JInt(obs_id.to_int64())),
+      ]
+      match stored {
+        json::JsonValue::JObj(sfields) => {
+          for sf in sfields {
+            if sf.key != "ok" && sf.key != "image_width" && sf.key != "image_height" {
+              fields.push(sf)
+            }
+          }
+        }
+        _ => ()
+      }
+      fields.push(json::field("image_width", json::JsonValue::JInt(pw.to_int64())))
+      fields.push(json::field("image_height", json::JsonValue::JInt(ph.to_int64())))
+      let screen_on_json = match pstate.screen_on {
+        Some(b) => json::JsonValue::JBool(b)
+        None => json::JsonValue::JNull
+      }
+      let locked_val = if lease_phone { pstate.locked != Some(false) } else { pstate.locked == Some(true) }
+      fields.push(json::field("screen_on", screen_on_json))
+      fields.push(json::field("locked", json::JsonValue::JBool(locked_val)))
+      fields.push(json::field("held_by_person", json::JsonValue::JBool(src_after.held)))
+      fields.push(json::field("note", json::JsonValue::JStr("Coordinates are the screenshot's pixels.")))
+      return Ok(json::JsonValue::JObj(fields))
+    }
+
+    if action == "tap" {
+      let x = match ad_validate_coord(json_get_field(params, "x"), "x") {
+        Ok(v) => v
+        Err(e) => return Ok(android_failure("android_bad_args", e))
+      }
+      let y = match ad_validate_coord(json_get_field(params, "y"), "y") {
+        Ok(v) => v
+        Err(e) => return Ok(android_failure("android_bad_args", e))
+      }
+      match ad_may_act(w, state, backend, lease_target, lease_id_str, src, false, stop, start_epoch) {
+        Ok(()) => ()
+        Err((code, msg)) => return Ok(android_failure(code, msg))
+      }
+      match (backend.agent_shell)(src, "input tap " + x.to_string() + " " + y.to_string()) {
+        Ok(_) => return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+        Err(e) => return Ok(android_failure("android_action_failed", e))
+      }
+    }
+
+    if action == "swipe" {
+      let (fx, fy) = match ad_validate_pair(json_get_field(params, "from"), "from") {
+        Ok(Some(p)) => p
+        Ok(None) => {
+          let x1_val = match json_get_field(params, "x1") {
+            Some(v) => Some(v)
+            None => json_get_field(params, "x")
+          }
+          let y1_val = match json_get_field(params, "y1") {
+            Some(v) => Some(v)
+            None => json_get_field(params, "y")
+          }
+          let x1 = match ad_validate_coord(x1_val, "x1") {
+            Ok(v) => v
+            Err(e) => return Ok(android_failure("android_bad_args", e))
+          }
+          let y1 = match ad_validate_coord(y1_val, "y1") {
+            Ok(v) => v
+            Err(e) => return Ok(android_failure("android_bad_args", e))
+          }
+          (x1, y1)
+        }
+        Err(e) => return Ok(android_failure("android_bad_args", e))
+      }
+      let (tx, ty) = match ad_validate_pair(json_get_field(params, "to"), "to") {
+        Ok(Some(p)) => p
+        Ok(None) => {
+          let x2 = match ad_validate_coord(json_get_field(params, "x2"), "x2") {
+            Ok(v) => v
+            Err(e) => return Ok(android_failure("android_bad_args", e))
+          }
+          let y2 = match ad_validate_coord(json_get_field(params, "y2"), "y2") {
+            Ok(v) => v
+            Err(e) => return Ok(android_failure("android_bad_args", e))
+          }
+          (x2, y2)
+        }
+        Err(e) => return Ok(android_failure("android_bad_args", e))
+      }
+      let ms_d = match json_get_field(params, "duration_ms") {
+        None => ANDROID_SWIPE_DEFAULT_MS.to_double()
+        Some(v) =>
+        match sd_coerce_js_number(v) {
+          Some(d) => d
+          None => -1.0
+        }
+      }
+      if !sd_is_finite_double(ms_d) || ms_d < 1.0 || ms_d > ANDROID_SWIPE_MOST_MS.to_double() {
+        return Ok(android_failure("android_bad_args", "duration_ms: 1 to " + ANDROID_SWIPE_MOST_MS.to_string()))
+      }
+      match ad_may_act(w, state, backend, lease_target, lease_id_str, src, false, stop, start_epoch) {
+        Ok(()) => ()
+        Err((code, msg)) => return Ok(android_failure(code, msg))
+      }
+      let cmd = "input swipe " +
+      fx.to_string() +
+      " " +
+      fy.to_string() +
+      " " +
+      tx.to_string() +
+      " " +
+      ty.to_string() +
+      " " +
+      js_round_to_i64(ms_d).to_string()
+      match (backend.agent_shell)(src, cmd) {
+        Ok(_) => return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+        Err(e) => return Ok(android_failure("android_action_failed", e))
+      }
+    }
+
+    if action == "type" {
+      let text = match sd_strict_string_field(params, "text") {
+        Some(s) => s
+        None => ""
+      }
+      let units = js_utf16_len(text)
+      if text == "" || units > ANDROID_TEXT_MOST {
+        return Ok(android_failure("android_bad_args", "text: 1 to " + ANDROID_TEXT_MOST.to_string() + " characters"))
+      }
+      let parts = text.split("\n")
+      let cmds : Array[String] = []
+      let mut i = 0
+      while i < parts.length() {
+        if parts[i] != "" {
+          match android_text_command(parts[i]) {
+            Ok(c) => cmds.push(c)
+            Err((code, msg)) => return Ok(android_failure(code, msg))
+          }
+        }
+        if i + 1 < parts.length() {
+          cmds.push("input keyevent 66")
+        }
+        i = i + 1
+      }
+      match ad_may_act(w, state, backend, lease_target, lease_id_str, src, false, stop, start_epoch) {
+        Ok(()) => ()
+        Err((code, msg)) => return Ok(android_failure(code, msg))
+      }
+      match (backend.agent_shell)(src, cmds.join("; ")) {
+        Ok(_) => return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+        Err(e) => return Ok(android_failure("android_action_failed", e))
+      }
+    }
+
+    if action == "key" {
+      let raw_key = match sd_strict_string_field(params, "key") {
+        Some(s) => ascii_lower(s)
+        None => ""
+      }
+      let code = match android_agent_key_code(raw_key) {
+        Some(c) => c
+        None => return Ok(android_failure("android_bad_args", "key: one of " + ANDROID_KEYS_HELP))
+      }
+      match ad_may_act(w, state, backend, lease_target, lease_id_str, src, raw_key == "wakeup", stop, start_epoch) {
+        Ok(()) => ()
+        Err((err_code, msg)) => return Ok(android_failure(err_code, msg))
+      }
+      match (backend.agent_shell)(src, "input keyevent " + code.to_string()) {
+        Ok(_) => return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+        Err(e) => return Ok(android_failure("android_action_failed", e))
+      }
+    }
+
+    if action == "launch" {
+      let pkg = match sd_strict_string_field(params, "package") {
+        Some(s) => s
+        None => ""
+      }
+      if !android_is_valid_package(pkg) {
+        return Ok(android_failure("android_bad_args", "package: an app's package name"))
+      }
+      match ad_may_act(w, state, backend, lease_target, lease_id_str, src, false, stop, start_epoch) {
+        Ok(()) => ()
+        Err((code, msg)) => return Ok(android_failure(code, msg))
+      }
+      match (backend.agent_shell)(src, "monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1") {
+        Ok(_) => return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+        Err(e) => return Ok(android_failure("android_action_failed", e))
+      }
+    }
+
+    let act_label = if action != "" { action } else { "(none)" }
+    Ok(
+      android_failure(
+        "android_action_unsupported",
+        act_label + " is not offered for a computer's own device: status, start, observe, tap, swipe, type, key, launch, end",
+      ),
+    )
+  })
+}
+
+/// Core `android` RPC dispatcher parameterized by `AndroidBackend` (1:1 with `android-agent.ts`).
+pub fn execute_android_with_backend(
+  w : World,
+  device_mode : Bool,
+  state : AndroidDeviceState,
+  stop : AtomicInt,
+  params : json::JsonValue,
+  backend : AndroidBackend,
+) -> Result[json::JsonValue, String] {
+  execute_android_with_backend_internal(w, device_mode, state, stop, 0L, ("", 0, false), params, backend)
+}
+
+// ---------------------------------------------------------------------------
+// Live `adb` command runners (pinned to serial, bounded timeout + output cap).
+
+fn ad_run_adb_text(
+  w : World,
+  adb_bin : String,
+  args : Array[String],
+  env : Map[String, String],
+  timeout_ms : Int64,
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+) -> Result[String, String] {
+  let argv : Array[String] = [adb_bin]
+  for a in args {
+    argv.push(a)
+  }
+  let res = run_bounded_command_cancellable(
+    w,
+    argv,
+    Some(env),
+    timeout_ms,
+    ANDROID_ADB_TEXT_MAX_BYTES,
+    true,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  )
+  if res.cancelled {
+    return Err("the station is stopping")
+  }
+  if res.timed_out {
+    return Err("adb did not answer in time")
+  }
+  if res.spawn_error != "" {
+    return Err("adb could not be run: " + res.spawn_error)
+  }
+  if res.exceeded_limit {
+    return Err("adb output exceeded limit")
+  }
+  if res.exit_code != 0 {
+    let err_txt = js_unicode_trim(res.stderr)
+    return Err(if err_txt != "" { err_txt } else { "adb ended with " + res.exit_code.to_string() })
+  }
+  Ok(station_fs_ops::lossy(res.stdout))
+}
+
+fn ad_run_adb_bytes(
+  w : World,
+  adb_bin : String,
+  args : Array[String],
+  env : Map[String, String],
+  timeout_ms : Int64,
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+) -> Result[Bytes, String] {
+  let argv : Array[String] = [adb_bin]
+  for a in args {
+    argv.push(a)
+  }
+  let res = run_bounded_command_cancellable(
+    w,
+    argv,
+    Some(env),
+    timeout_ms,
+    ANDROID_ADB_SCREENSHOT_MAX_BYTES,
+    true,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  )
+  if res.cancelled {
+    return Err("the station is stopping")
+  }
+  if res.timed_out {
+    return Err("adb did not answer in time")
+  }
+  if res.spawn_error != "" {
+    return Err("adb could not be run: " + res.spawn_error)
+  }
+  if res.exceeded_limit {
+    return Err("adb said more than a screenshot")
+  }
+  if res.exit_code != 0 {
+    let err_txt = js_unicode_trim(res.stderr)
+    return Err(if err_txt != "" { err_txt } else { "adb ended with " + res.exit_code.to_string() })
+  }
+  let raw = res.stdout
+  let png_off = find_png_signature_offset(raw)
+  if png_off > 0 {
+    Ok(raw.slice(png_off, raw.length()))
+  } else {
+    Ok(raw)
+  }
+}
+
+fn ad_live_run_of(
+  w : World,
+  adb_bin : String,
+  serial : String,
+  emulator : Bool,
+  env : Map[String, String],
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+) -> Option[String] {
+  let boot_raw = match ad_run_adb_text(
+    w,
+    adb_bin,
+    ["-s", serial, "shell", "cat /proc/sys/kernel/random/boot_id"],
+    env,
+    ANDROID_ADB_TIMEOUT_MS,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  ) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let boot = match android_boot_of(boot_raw) {
+    Some(b) => b
+    None => return None
+  }
+  if !emulator {
+    return Some(boot)
+  }
+  let disc = match ad_run_adb_text(
+    w,
+    adb_bin,
+    ["-s", serial, "emu", "avd", "discoverypath"],
+    env,
+    ANDROID_ADB_TIMEOUT_MS,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  ) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  match android_emulator_pid_from_discovery(disc) {
+    Some(pid) => Some(pid + "/" + boot)
+    None => None
+  }
+}
+
+fn ad_read_phone_choices(w : World, config_path : String) -> PhoneChoices {
+  if config_path == "" {
+    return PhoneChoices::{ usb: false, chosen_serials: [], agents_allowed: Map::new() }
+  }
+  match fs::read_to_string(w, config_path) {
+    Ok(raw) =>
+    match json::parse(raw) {
+      Ok(doc) => parse_phone_choices(doc)
+      Err(_) => PhoneChoices::{ usb: false, chosen_serials: [], agents_allowed: Map::new() }
+    }
+    Err(_) => PhoneChoices::{ usb: false, chosen_serials: [], agents_allowed: Map::new() }
+  }
+}
+
+fn ad_live_probe_device(
+  w : World,
+  adb_bin : String,
+  serial : String,
+  choices : PhoneChoices,
+  env : Map[String, String],
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+) -> Option[AndroidDeviceInfo] {
+  let boot_done = match ad_run_adb_text(
+    w,
+    adb_bin,
+    ["-s", serial, "shell", "getprop sys.boot_completed"],
+    env,
+    ANDROID_ADB_TIMEOUT_MS,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  ) {
+    Ok(s) => js_unicode_trim(s) == "1"
+    Err(_) => false
+  }
+  if !boot_done {
+    return None
+  }
+  let emulator = is_emulator_serial(serial)
+  if emulator {
+    let qemu = match ad_run_adb_text(
+      w,
+      adb_bin,
+      ["-s", serial, "shell", "getprop ro.kernel.qemu; getprop ro.boot.qemu"],
+      env,
+      ANDROID_ADB_TIMEOUT_MS,
+      stop,
+      cancel_epoch,
+      start_epoch,
+    ) {
+      Ok(s) => s
+      Err(_) => return None
+    }
+    let mut is_qemu = false
+    for line in qemu.split("\n") {
+      if js_unicode_trim(line) == "1" {
+        is_qemu = true
+        break
+      }
+    }
+    if !is_qemu {
+      return None
+    }
+  }
+  let props_raw = match ad_run_adb_text(
+    w,
+    adb_bin,
+    [
+      "-s",
+      serial,
+      "shell",
+      "getprop ro.serialno; getprop ro.product.model; getprop ro.build.version.release; settings get global device_name",
+    ],
+    env,
+    ANDROID_ADB_TIMEOUT_MS,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  ) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let lines = props_raw.split("\n")
+  let serialno = if lines.length() > 0 { js_unicode_trim(lines[0]) } else { "" }
+  let model = if lines.length() > 1 { js_unicode_trim(lines[1]) } else { "" }
+  let release = if lines.length() > 2 { js_unicode_trim(lines[2]) } else { "" }
+  let named = if lines.length() > 3 { js_unicode_trim(lines[3]) } else { "" }
+  let avd = if emulator {
+    match ad_run_adb_text(
+      w,
+      adb_bin,
+      ["-s", serial, "emu", "avd", "name"],
+      env,
+      ANDROID_ADB_TIMEOUT_MS,
+      stop,
+      cancel_epoch,
+      start_epoch,
+    ) {
+      Ok(s) => {
+        let avd_lines = s.split("\n")
+        if avd_lines.length() > 0 { js_unicode_trim(avd_lines[0]) } else { "" }
+      }
+      Err(_) => ""
+    }
+  } else {
+    ""
+  }
+  let name = if avd != "" {
+    avd
+  } else if named != "" && named != "null" {
+    named
+  } else if model != "" {
+    model
+  } else {
+    serial
+  }
+  let target = "android:" + (if emulator || serialno == "" { serial } else { serialno })
+  let boot = match ad_live_run_of(w, adb_bin, serial, emulator, env, stop, cancel_epoch, start_epoch) {
+    Some(b) => b
+    None => ""
+  }
+  let instance = if boot != "" { android_instance_id(name, boot) } else { "" }
+  let (width, height) = match ad_run_adb_text(
+    w,
+    adb_bin,
+    ["-s", serial, "shell", "wm size"],
+    env,
+    ANDROID_ADB_TIMEOUT_MS,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  ) {
+    Ok(s) => android_size_of(s)
+    Err(_) => (0, 0)
+  }
+  let phone = !emulator
+  let agents_may = if !phone {
+    true
+  } else {
+    choices.agents_allowed.get(serial) is Some(true)
+  }
+  Some(
+    AndroidDeviceInfo::{
+      target: target,
+      serial: serial,
+      name: name,
+      title: name + " · Android " + release,
+      phone: phone,
+      instance: instance,
+      boot: boot,
+      width: width,
+      height: height,
+      held: false,
+      agents_may: agents_may,
+    },
+  )
+}
+
+fn execute_android_with_adb_override_and_conn_gen(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  state : AndroidDeviceState,
+  stop : AtomicInt,
+  conn_gen : Int64,
+  params : json::JsonValue,
+  adb_bin_override : Option[String],
+) -> Result[json::JsonValue, String] {
+  let snap = scope_state.snapshot()
+  if !snap.device_mode {
+    return Err("this computer offers no Android devices")
+  }
+  let start_epoch = state.cancel_epoch.load()
+  let data_key = if cfg.device_state_root != "" { cfg.device_state_root } else { cfg.root }
+  let port = station_adb_port(data_key)
+  let choices = ad_read_phone_choices(w, snap.station_config_path)
+  let adb_bin_opt = match adb_bin_override {
+    Some(p) => Some(p)
+    None => find_adb_binary(w)
+  }
+  let live_adb_bin = match adb_bin_opt {
+    Some(p) => p
+    None => ""
+  }
+  let runtime_path = cfg.computer_use_runtime_path
+  let img_store_fn : Option[(Bytes, Int, Int) -> Result[json::JsonValue, String]] = if js_unicode_trim(runtime_path) != "" {
+    Some(fn(png : Bytes, pw : Int, ph : Int) {
+      store_screen_png_image_live(w, runtime_path, png, pw, ph)
+    })
+  } else {
+    None
+  }
+  let backend = AndroidBackend::{
+    now_ms: fn() { clock_now_ms(w) },
+    refresh_devices: fn() {
+      let adb_bin = match adb_bin_opt {
+        Some(p) => p
+        None => return Ok([])
+      }
+      let env = build_adb_env_from(port, choices.usb, os::environ(w), fs::is_windows())?
+      state.state.with_lock(fn(st) {
+        st.started_adb_bin = adb_bin
+        st.started_adb_port = port
+        st.started_adb_usb = choices.usb
+      })
+      state.adb_started.store(1)
+      let out = ad_run_adb_text(
+        w,
+        adb_bin,
+        ["devices", "-l"],
+        env,
+        ANDROID_ADB_REFRESH_TIMEOUT_MS,
+        stop,
+        state.cancel_epoch,
+        start_epoch,
+      )?
+      let serials = android_devices_of(out)
+      let found : Array[AndroidDeviceInfo] = []
+      for serial in serials {
+        if !android_shown_device(serial, choices.chosen_serials) {
+          continue
+        }
+        match ad_live_probe_device(w, adb_bin, serial, choices, env, stop, state.cancel_epoch, start_epoch) {
+          Some(dev) => {
+            let mut dup = false
+            for prev in found {
+              if prev.target == dev.target {
+                dup = true
+                break
+              }
+            }
+            if !dup {
+              found.push(dev)
+            }
+          }
+          None => ()
+        }
+      }
+      Ok(found)
+    },
+    check_current: fn(dev) {
+      let adb_bin = match adb_bin_opt {
+        Some(p) => p
+        None => return false
+      }
+      let env = match build_adb_env_from(port, choices.usb, os::environ(w), fs::is_windows()) {
+        Ok(e) => e
+        Err(_) => return false
+      }
+      match ad_live_run_of(w, adb_bin, dev.serial, !dev.phone, env, stop, state.cancel_epoch, start_epoch) {
+        Some(now_boot) => dev.boot != "" && now_boot == dev.boot
+        None => false
+      }
+    },
+    agent_shell: fn(dev, cmd) {
+      let adb_bin = match adb_bin_opt {
+        Some(p) => p
+        None => return Err("adb is not available")
+      }
+      let env = build_adb_env_from(port, choices.usb, os::environ(w), fs::is_windows())?
+      ad_run_adb_text(
+        w,
+        adb_bin,
+        ["-s", dev.serial, "shell", cmd],
+        env,
+        ANDROID_ADB_TIMEOUT_MS,
+        stop,
+        state.cancel_epoch,
+        start_epoch,
+      )
+    },
+    agent_screenshot: fn(dev) {
+      let adb_bin = match adb_bin_opt {
+        Some(p) => p
+        None => return Err("adb is not available")
+      }
+      let env = build_adb_env_from(port, choices.usb, os::environ(w), fs::is_windows())?
+      ad_run_adb_bytes(
+        w,
+        adb_bin,
+        ["-s", dev.serial, "exec-out", "screencap", "-p"],
+        env,
+        ANDROID_ADB_TIMEOUT_MS,
+        stop,
+        state.cancel_epoch,
+        start_epoch,
+      )
+    },
+    store_image: img_store_fn,
+  }
+  execute_android_with_backend_internal(
+    w,
+    snap.device_mode,
+    state,
+    stop,
+    conn_gen,
+    (live_adb_bin, port, choices.usb),
+    params,
+    backend,
+  )
+}
+
+/// Live `android` RPC entry point wired into `stat_method.pion`, with optional `adb_bin_override`
+/// for testing live subprocess flows against a fake `adb` script.
+pub fn execute_android_with_adb_override(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  state : AndroidDeviceState,
+  stop : AtomicInt,
+  params : json::JsonValue,
+  adb_bin_override : Option[String],
+) -> Result[json::JsonValue, String] {
+  execute_android_with_adb_override_and_conn_gen(w, cfg, scope_state, state, stop, 0L, params, adb_bin_override)
+}
+
+/// Live `android` RPC entry point bound to a specific connection generation.
+pub fn execute_android_with_conn_gen(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  state : AndroidDeviceState,
+  stop : AtomicInt,
+  conn_gen : Int64,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  execute_android_with_adb_override_and_conn_gen(w, cfg, scope_state, state, stop, conn_gen, params, None)
+}
+
+/// Live `android` RPC entry point wired into `stat_method.pion`.
+pub fn execute_android(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  state : AndroidDeviceState,
+  stop : AtomicInt,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  execute_android_with_adb_override_and_conn_gen(w, cfg, scope_state, state, stop, 0L, params, None)
+}

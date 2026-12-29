@@ -609,6 +609,14 @@ defmodule Salix.Telemetry do
         tags: [:provider, :reason],
         tag_values: &platform_account_failure_tags/1
       ),
+      # Calls to a platform-paid external service (web search, ...) whose
+      # account refuses them, from `SalixAgent.PlatformServiceAccount`.
+      # `provider` is the service (`exa`, `asr`, `twilio`, ...).
+      counter("salix.platform_service.failures.total",
+        event_name: [:salix, :platform_service, :failure],
+        tags: [:provider, :reason],
+        tag_values: &platform_service_failure_tags/1
+      ),
       counter("salix.operations.total", operation_options),
       distribution(
         "salix.operations.duration.seconds",
@@ -1268,7 +1276,7 @@ defmodule Salix.Telemetry do
     }
   end
 
-  @platform_account_providers ~w(anthropic openai gemini deepseek kimi glm xai groq)
+  @platform_account_providers ~w(anthropic openai gemini deepseek kimi glm xai groq openrouter twilio)
   @platform_account_failure_reasons ~w(quota_exhausted credentials_rejected)
 
   @doc """
@@ -1284,6 +1292,29 @@ defmodule Salix.Telemetry do
     _ -> :ok
   catch
     _, _ -> :ok
+  end
+
+  @doc """
+  Counts one call to a platform-paid external service whose account refused
+  it, by `service` (the metric's `provider` label) and `reason`
+  (`quota_exhausted` or `credentials_rejected`).
+  """
+  def emit_platform_service_failure(service, reason) do
+    SystemsRuntime.Telemetry.execute([:salix, :platform_service, :failure], %{}, %{
+      service: service,
+      reason: reason
+    })
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp platform_service_failure_tags(metadata) do
+    %{
+      provider: finite(metadata[:service], SalixAgent.PlatformServiceAccount.services()),
+      reason: finite(metadata[:reason], @platform_account_failure_reasons)
+    }
   end
 
   defp platform_account_balance_tags(metadata) do

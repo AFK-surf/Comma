@@ -1,0 +1,242 @@
+import "comma_tls"
+
+// The peer can receive the opening frame before the send returns. Keep the
+// slot locked until the client has finished writing and is ready to publish.
+fn await_opening_write(w : World, hs_done : AtomicInt) -> Unit {
+  for _ in 0..<1000 {
+    if hs_done.load() != 0 { return }
+    sleep_ms(w, 2)
+  }
+  debug_assert(hs_done.load() != 0, "opening frame write finished")
+}
+
+// Hold the real publication lock until the peer has the opening frame. This
+// puts cancellation or expiry between a successful upgrade and publication.
+fn voice_handoff(w : World, cancel : Bool) -> Unit {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let fd = tcp_connect(w, "127.0.0.1", tcp_local_port(w, l))
+  let peer = tcp_accept(w, l)
+  tcp_close(w, l)
+  let intr = comma_tls::Interrupt::new()
+  debug_assert(intr.attach(fd), "attach")
+  let q = VoiceOutboundQueue::new(intr)
+  let slot = VoiceCallSlot::new(91)
+  let events : Channel[NetEvent] = Channel::new(8)
+  let exit : Channel[Int] = Channel::new(1)
+  let hs_done = AtomicInt::new(0)
+  let now = AtomicInt::new(0)
+  let by = VOICE_HANDSHAKE_TIMEOUT_MS * 1000L
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let d = match comma_tls::duplex_wrap_plain(w, fd, intr, q.waker) {
+        Ok(c) => c
+        Err(e) => abort(e)
+      }
+      run_duplex_ws(w, s, d, "GET / HTTP/1.1\r\n\r\n", ws_accept_key("key"), "open",
+        by, hs_done, 91, slot, intr, q, events, now_us=fn() { now.load().to_int64() })
+      exit.send(1)
+    })
+    slot.conn.with_lock(fn(_arr : Array[(Int, VoiceOutboundQueue)]) -> Unit {
+      comma_tls::sock_set_timeout(peer, 2000)
+      debug_assert(read_head(w, peer).starts_with("GET /"), "upgrade request")
+      let _ = tcp_write(w, peer, ws_test_accept_resp("key"))
+      let opening = voice_ws_server_parser(read_n(w, peer, 10))
+      debug_assert(opening.next_event() is Ok(Some(WsParseStep::Frame(WsFrame::Text("open")))), "opening frame")
+      await_opening_write(w, hs_done)
+      if cancel {
+        q.request_graceful_close(Some(1000))
+      } else {
+        now.store(by.to_int())
+      }
+    })
+    let _ = tcp_shutdown_write(w, peer)
+    debug_assert(exit.recv_timeout(1500L) is Ok(Some(1)), "runner exited")
+  })
+  tcp_close(w, peer)
+  debug_assert(slot.current_q().is_none() && !slot.take_audio_started(), "no attachment or audio")
+  if cancel {
+    debug_assert(q.is_aborted(), "hangup still owned the handshake")
+  } else {
+    debug_assert(events.try_recv() is Ok(Some(NetEvent::VoiceCallClosed(91, 1006, "handshake_timeout"))), "one timeout")
+  }
+  debug_assert(!(events.try_recv() is Ok(Some(_))), "no Opened or second close")
+}
+
+fn with_voice_tls_listener(w : World, run : (comma_tls::TestTlsListener) -> Unit) -> Unit {
+  let dir = scratch_dir("voice_tls")
+  let cert = dir + "/cert.pem"
+  let key = dir + "/key.pem"
+  let _ = fs_write(w, cert, TEST_WSS_CERT_PEM)
+  let _ = fs_write(w, key, TEST_WSS_KEY_PEM)
+  let listener = match comma_tls::test_tls_listen(w, "127.0.0.1", 0, cert, key) {
+    Ok(l) => l
+    Err(e) => abort(e)
+  }
+  run(listener)
+  comma_tls::test_tls_listener_close(w, listener)
+  let _ = fs_remove(w, cert)
+  let _ = fs_remove(w, key)
+  debug_assert(remove_scratch_dir(dir), "test directory empty")
+}
+
+enum HandoffTrigger {
+  Watchdog
+  Deadline
+  Cancel
+}
+
+// Run the blocking TLS runner directly even on Linux, where a normal voice
+// call would use the duplex runner. Hold the slot through the opening frame.
+fn probe_mactls_watchdog_at_handoff(w : World, listener : comma_tls::TestTlsListener, trigger : HandoffTrigger) -> Unit {
+  let events : Channel[NetEvent] = Channel::new(8)
+  let exit : Channel[Int] = Channel::new(1)
+  let intr = comma_tls::Interrupt::new()
+  let q = VoiceOutboundQueue::new(intr)
+  let slot = VoiceCallSlot::new(93)
+  let hs_done = AtomicInt::new(0)
+  let now = AtomicInt::new(0)
+  let by = VOICE_HANDSHAKE_TIMEOUT_MS * 1000L
+  scope(w, fn(s : Scope) -> Unit {
+    let fd = tcp_connect(w, "127.0.0.1", listener.port)
+    debug_assert(fd >= 0 && intr.attach(fd), "attach")
+    spawn(s, fn() -> Unit {
+      let sc = match comma_tls::mactls_over_insecure_for_test(w, fd, "127.0.0.1", intr) {
+        Ok(c) => c
+        Err(e) => abort(e)
+      }
+      run_mactls_ws(w, s, sc, "GET / HTTP/1.1\r\n\r\n", ws_accept_key("key"), "open",
+        by, hs_done, 93, slot, intr, q, events, now_us=fn() { now.load().to_int64() })
+      exit.send(1)
+    })
+    let server = match comma_tls::test_tls_accept(w, listener) {
+      Ok(c) => c
+      Err(e) => abort(e)
+    }
+    slot.conn.with_lock(fn(_arr : Array[(Int, VoiceOutboundQueue)]) -> Unit {
+      let mut head = ""
+      while !head.ends_with("\r\n\r\n") {
+        let data = comma_tls::test_tls_read(w, server)
+        debug_assert(data.length() > 0 && head.length() < 16384, "HTTP upgrade")
+        head = head + data.to_string()
+      }
+      let resp = ws_test_accept_resp("key").to_bytes()
+      debug_assert(comma_tls::test_tls_write(w, server, resp) == Ok(resp.length()), "101 written")
+      let parser = voice_ws_server_parser(Bytes::new(0))
+      let mut got_open = false
+      while !got_open {
+        match parser.next_event() {
+          Ok(Some(WsParseStep::Frame(WsFrame::Text("open")))) => got_open = true
+          Ok(Some(_)) => ()
+          Ok(None) => {
+            let data = comma_tls::test_tls_read(w, server)
+            debug_assert(data.length() > 0, "opening frame")
+            parser.feed(data)
+          }
+          Err((_, why)) => abort(why)
+        }
+      }
+      await_opening_write(w, hs_done)
+      match trigger {
+        HandoffTrigger::Watchdog => intr.fire()
+        HandoffTrigger::Deadline => now.store(by.to_int())
+        HandoffTrigger::Cancel => q.request_graceful_close(Some(1000))
+      }
+    })
+    let ended = exit.recv_timeout(3000L) is Ok(Some(1))
+    comma_tls::test_tls_close(w, server)
+    debug_assert(ended, "handshake runner exited")
+  })
+  debug_assert(slot.current_q().is_none() && !slot.take_audio_started(), "no attachment or audio")
+  if trigger is HandoffTrigger::Cancel {
+    debug_assert(q.is_aborted(), "local hangup cancelled the handshake")
+  } else {
+    debug_assert(!q.is_aborted() && !q.is_closing() && slot.revoked.load() == 0, "no local hangup")
+    debug_assert(events.try_recv() is Ok(Some(NetEvent::VoiceCallClosed(93, 1006, "handshake_timeout"))), "one timeout")
+  }
+  debug_assert(!(events.try_recv() is Ok(Some(_))), "no Opened or second close")
+}
+
+test "voice TLS handoff: blocking TLS reports a watchdog or expired deadline once and keeps local cancellation silent" (w : World) {
+  if comma_tls::secure_backend().contains("Schannel") { return } // No TLS listener on Windows.
+  with_voice_tls_listener(w, fn(listener : comma_tls::TestTlsListener) -> Unit {
+    for trigger in [HandoffTrigger::Watchdog, HandoffTrigger::Deadline, HandoffTrigger::Cancel] {
+      probe_mactls_watchdog_at_handoff(w, listener, trigger)
+    }
+  })
+}
+
+test "voice TLS handoff: established transport reads past the opening deadline" (w : World) {
+  // Schannel has no test listener. Its handshake timeout tests use a raw peer.
+  if comma_tls::secure_backend().contains("Schannel") { return }
+  with_voice_tls_listener(w, fn(listener : comma_tls::TestTlsListener) -> Unit {
+    let ready : Channel[Int] = Channel::new(1)
+    let received : Channel[Int] = Channel::new(1)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let server = match comma_tls::test_tls_accept(w, listener) {
+          Ok(c) => c
+          Err(e) => abort(e)
+        }
+        // Only send after the client has completed TLS and checked its idle read.
+        debug_assert(ready.recv_timeout(2000L) is Ok(Some(1)), "transport ready")
+        sleep_ms(w, 900)
+        debug_assert(comma_tls::test_tls_write(w, server, "x".to_bytes()) == Ok(1), "peer send")
+        let _ = received.recv_timeout(2000L)
+        comma_tls::test_tls_close(w, server)
+      })
+      let fd = tcp_connect(w, "127.0.0.1", listener.port)
+      let intr = comma_tls::Interrupt::new()
+      debug_assert(fd >= 0 && intr.attach(fd), "attach")
+      let mut data = ""
+      if comma_tls::duplex_tls_supported() {
+        let d = match comma_tls::duplex_wrap_tls_insecure_for_test(w, fd, "127.0.0.1", 750, intr, comma_tls::DuplexWaker::new()) {
+          Ok(c) => c
+          Err(e) => abort(e)
+        }
+        debug_assert(d.read() is Ok(None), "non-blocking after TLS")
+        ready.send(1)
+        for _ in 0..<20 {
+          let _ = d.wait(false, 100)
+          match d.read() {
+            Ok(Some(b)) => { data = b.to_string(); break }
+            Ok(None) => ()
+            Err(e) => abort(e)
+          }
+        }
+        d.close()
+      } else {
+        let c = match comma_tls::mactls_over_insecure_for_test(w, fd, "127.0.0.1", intr) {
+          Ok(c) => c
+          Err(e) => abort(e)
+        }
+        ready.send(1)
+        data = c.read().to_string()
+        c.close()
+      }
+      received.send(1)
+      debug_assert(data == "x", "old handshake timer cannot close the stream")
+    })
+  })
+}
+
+test "voice duplex: expiry or cancellation at handoff never publishes an upgraded socket" (w : World) {
+  voice_handoff(w, false)
+  voice_handoff(w, true)
+}
+
+test "voice duplex: an immediately writable socket cannot send an expired upgrade" (w : World) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let fd = tcp_connect(w, "127.0.0.1", tcp_local_port(w, l))
+  let peer = tcp_accept(w, l)
+  let intr = comma_tls::Interrupt::new()
+  debug_assert(intr.attach(fd), "attach")
+  let d = match comma_tls::duplex_wrap_plain(w, fd, intr, comma_tls::DuplexWaker::new()) {
+    Ok(c) => c
+    Err(e) => abort(e)
+  }
+  let r = duplex_write_all_bounded(d, "GET / HTTP/1.1\r\n\r\n".to_bytes(), 1L, intr, now_us=fn() { 1L })
+  d.close()
+  debug_assert(r == Err("handshake_timeout") && tcp_read(w, peer, 64) == "", "no late request bytes")
+  tcp_close(w, peer)
+  tcp_close(w, l)
+}

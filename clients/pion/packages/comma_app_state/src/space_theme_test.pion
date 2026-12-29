@@ -1,0 +1,665 @@
+// The Space theme's arithmetic (space_theme.pion). First what the web client gives for the same input
+// (clients/shared/space-theme-vectors.json, `wheel`, `drags` and `counts`, copied here: this package reads no files),
+// then what a person sees of it: the points turn as one, nothing leaves the wheel, and the words read on every ground.
+
+import "comma_tokens"
+import "json"
+
+let st_web_wheel : Array[(Double, Double, Int64)] = [
+  (0.5, 0.5, 0xEBEBEBFFL),
+  (0.56, 0.5, 0xEACECEFFL),
+  (0.75, 0.5, 0xEA7171FFL),
+  (1.0, 0.5, 0xC31D1DFFL),
+  (0.5, 0.5, 0xEBEBEBFFL),
+  (0.545962667, 0.538567257, 0xEAE1CEFFL),
+  (0.691511111, 0.660696902, 0xEAC271FFL),
+  (0.883022222, 0.821393805, 0xC38C1DFFL),
+  (0.5, 0.5, 0xEBEBEBFFL),
+  (0.505229345, 0.559771682, 0xDEEACEFFL),
+  (0.521788936, 0.749048675, 0xB7EA71FFL),
+  (0.543577871, 0.998097349, 0x7EC31DFFL),
+  (0.5, 0.5, 0xEBEBEBFFL),
+  (0.461432743, 0.545962667, 0xCEEAD2FFL),
+  (0.339303098, 0.691511111, 0x71EA85FFL),
+  (0.178606195, 0.883022222, 0x1DC339FFL),
+  (0.5, 0.5, 0xEBEBEBFFL),
+  (0.440228318, 0.505229345, 0xCEEAE8FFL),
+  (0.250951325, 0.521788936, 0x71EAE0FFL),
+  (0.001902651, 0.543577871, 0x1DC3B5FFL),
+  (0.5, 0.5, 0xEBEBEBFFL),
+  (0.454037333, 0.461432743, 0xCED7EAFFL),
+  (0.308488889, 0.339303098, 0x7199EAFFL),
+  (0.116977778, 0.178606195, 0x1D55C3FFL),
+  (0.5, 0.5, 0xEBEBEBFFL),
+  (0.494770655, 0.440228318, 0xDACEEAFFL),
+  (0.478211064, 0.250951325, 0xA371EAFFL),
+  (0.456422129, 0.001902651, 0x621DC3FFL),
+  (0.5, 0.5, 0xEBEBEBFFL),
+  (0.538567257, 0.454037333, 0xEACEE5FFL),
+  (0.660696902, 0.308488889, 0xEA71D6FFL),
+  (0.821393805, 0.116977778, 0xC31DA8FFL),
+]
+
+struct StWebDrag {
+  points : Array[(Double, Double)]
+  index : Int
+  path : Array[(Double, Double)]
+  frames : Array[Array[(Double, Double)]]
+}
+
+let st_web_drags : Array[StWebDrag] = [
+  StWebDrag::{
+    points: [(0.781907786, 0.602606043), (0.278418256, 0.53907084), (0.403581859, 0.385093334)],
+    index: 0,
+    path: [(0.75318112, 0.626710578), (0.724454453, 0.650815114), (0.695727786, 0.674919649), (0.66700112, 0.699024184), (0.638274453, 0.72312872), (0.609547787, 0.747233255), (0.58082112, 0.771337791), (0.552094453, 0.795442326)],
+    frames: [
+      [(0.75318112, 0.626710578), (0.288037572, 0.512641986), (0.422047004, 0.381837431)],
+      [(0.724454453, 0.650815114), (0.297656889, 0.48621313), (0.44051215, 0.378581527)],
+      [(0.695727786, 0.674919649), (0.307276206, 0.459784275), (0.458977295, 0.375325624)],
+      [(0.66700112, 0.699024184), (0.316895522, 0.433355421), (0.47744244, 0.372069721)],
+      [(0.638274453, 0.72312872), (0.326514838, 0.406926565), (0.495907586, 0.368813817)],
+      [(0.609547787, 0.747233255), (0.336134155, 0.380497711), (0.51437273, 0.365557914)],
+      [(0.58082112, 0.771337791), (0.345753471, 0.354068855), (0.532837876, 0.36230201)],
+      [(0.552094453, 0.795442326), (0.355372788, 0.32764), (0.551303021, 0.359046107)],
+    ],
+  },
+  StWebDrag::{
+    points: [(0.781907786, 0.602606043), (0.278418256, 0.53907084), (0.403581859, 0.385093334)],
+    index: 1,
+    path: [(0.2448716, 0.506907523), (0.211324944, 0.474744205), (0.177778288, 0.442580888), (0.144231632, 0.41041757), (0.110684976, 0.378254253), (0.077138321, 0.346090936)],
+    frames: [
+      [(0.799201916, 0.66210948), (0.2448716, 0.506907523), (0.41096914, 0.355004058)],
+      [(0.816496046, 0.721612918), (0.211324944, 0.474744205), (0.418356422, 0.324914781)],
+      [(0.833790176, 0.781116355), (0.177778288, 0.442580888), (0.425743703, 0.294825504)],
+      [(0.851084306, 0.840619793), (0.144231632, 0.41041757), (0.433130984, 0.264736227)],
+      [(0.83866022, 0.867844064), (0.110684976, 0.378254253), (0.440518265, 0.234646951)],
+      [(0.821393805, 0.883022222), (0.077138321, 0.346090936), (0.447905547, 0.204557675)],
+    ],
+  },
+  StWebDrag::{
+    points: [(0.781907786, 0.602606043), (0.278418256, 0.53907084), (0.403581859, 0.385093334)],
+    index: 0,
+    path: [(0.758491873, 0.593851192), (0.73507596, 0.585096341), (0.711660047, 0.57634149), (0.688244134, 0.567586638), (0.664828221, 0.558831787), (0.641412308, 0.550076936), (0.617996395, 0.541322085), (0.594580482, 0.532567234), (0.571164568, 0.523812383), (0.547748655, 0.515057531), (0.524332742, 0.50630268), (0.500916829, 0.497547829), (0.477500916, 0.488792978), (0.454085003, 0.480038127), (0.43066909, 0.471283276), (0.407253177, 0.462528424), (0.383837264, 0.453773573), (0.360421351, 0.445018722), (0.337005438, 0.436263871), (0.313589524, 0.42750902), (0.290173611, 0.418754169), (0.266757698, 0.409999317), (0.243341785, 0.401244466), (0.219925872, 0.392489615)],
+    frames: [
+      [(0.758491873, 0.593851192), (0.296910407, 0.535976315), (0.411532534, 0.394738274)],
+      [(0.73507596, 0.585096341), (0.315402557, 0.53288179), (0.419483209, 0.404383214)],
+      [(0.711660047, 0.57634149), (0.333894708, 0.529787265), (0.427433884, 0.414028154)],
+      [(0.688244134, 0.567586638), (0.352386859, 0.526692741), (0.435384559, 0.423673094)],
+      [(0.664828221, 0.558831787), (0.37087901, 0.523598216), (0.443335234, 0.433318034)],
+      [(0.641412308, 0.550076936), (0.389371161, 0.520503692), (0.451285909, 0.442962974)],
+      [(0.617996395, 0.541322085), (0.407863312, 0.517409167), (0.459236584, 0.452607914)],
+      [(0.594580482, 0.532567234), (0.426355462, 0.514314642), (0.467187259, 0.462252854)],
+      [(0.571164568, 0.523812383), (0.444847614, 0.511220117), (0.475137934, 0.471897794)],
+      [(0.547748655, 0.515057531), (0.463339765, 0.508125592), (0.483088609, 0.481542734)],
+      [(0.524332742, 0.50630268), (0.481831915, 0.505031068), (0.491039284, 0.491187674)],
+      [(0.500916829, 0.497547829), (0.500324066, 0.501936543), (0.498989959, 0.500832614)],
+      [(0.477500916, 0.488792978), (0.518816217, 0.498842018), (0.506940634, 0.510477554)],
+      [(0.454085003, 0.480038127), (0.537308368, 0.495747493), (0.514891309, 0.520122494)],
+      [(0.43066909, 0.471283276), (0.555800518, 0.492652968), (0.522841984, 0.529767434)],
+      [(0.407253177, 0.462528424), (0.57429267, 0.489558444), (0.530792658, 0.539412374)],
+      [(0.383837264, 0.453773573), (0.59278482, 0.486463919), (0.538743333, 0.549057314)],
+      [(0.360421351, 0.445018722), (0.611276971, 0.483369394), (0.546694008, 0.558702254)],
+      [(0.337005438, 0.436263871), (0.629769122, 0.480274869), (0.554644683, 0.568347194)],
+      [(0.313589524, 0.42750902), (0.648261273, 0.477180344), (0.562595359, 0.577992134)],
+      [(0.290173611, 0.418754169), (0.666753424, 0.474085819), (0.570546034, 0.587637074)],
+      [(0.266757698, 0.409999317), (0.685245575, 0.470991295), (0.578496708, 0.597282014)],
+      [(0.243341785, 0.401244466), (0.703737726, 0.46789677), (0.586447383, 0.606926954)],
+      [(0.219925872, 0.392489615), (0.722229876, 0.464802245), (0.594398058, 0.616571894)],
+    ],
+  },
+  StWebDrag::{
+    points: [(0.781907786, 0.602606043), (0.278418256, 0.53907084), (0.403581859, 0.385093334)],
+    index: 2,
+    path: [(0.566601259, 0.574620843), (0.72962066, 0.764148353)],
+    frames: [
+      [(0.310022392, 0.437354167), (0.646886263, 0.469448059), (0.566601259, 0.574620843)],
+      [(0.027240712, 0.337215923), (0.990813592, 0.404595502), (0.72962066, 0.764148353)],
+    ],
+  },
+  StWebDrag::{
+    points: [(0.781907786, 0.602606043), (0.278418256, 0.53907084), (0.403581859, 0.385093334)],
+    index: 2,
+    path: [(0.178606195, 0.116977778), (6.0, -4.0), (-9.0, 0.5)],
+    frames: [
+      [(0.96984631, 0.671010072), (0.007596124, 0.586824089), (0.178606195, 0.116977778)],
+      [(0.323176106, 0.967689331), (0.419289318, 0.006557211), (0.88697865, 0.183381105)],
+      [(0.933012702, 0.25), (0.25, 0.933012702), (0.0, 0.5)],
+    ],
+  },
+  StWebDrag::{
+    points: [(0.5, 0.5), (0.5, 0.5)],
+    index: 0,
+    path: [(0.525, 0.5), (0.55, 0.5), (0.575, 0.5), (0.6, 0.5), (0.625, 0.5), (0.65, 0.5), (0.675, 0.5), (0.7, 0.5), (0.725, 0.5), (0.75, 0.5)],
+    frames: [
+      [(0.525, 0.5), (0.475, 0.5)],
+      [(0.55, 0.5), (0.45, 0.5)],
+      [(0.575, 0.5), (0.425, 0.5)],
+      [(0.6, 0.5), (0.4, 0.5)],
+      [(0.625, 0.5), (0.375, 0.5)],
+      [(0.65, 0.5), (0.35, 0.5)],
+      [(0.675, 0.5), (0.325, 0.5)],
+      [(0.7, 0.5), (0.3, 0.5)],
+      [(0.725, 0.5), (0.275, 0.5)],
+      [(0.75, 0.5), (0.25, 0.5)],
+    ],
+  },
+  StWebDrag::{
+    points: [(0.781907786, 0.602606043), (0.278418256, 0.53907084)],
+    index: 1,
+    path: [(0.322734604, 0.531256672), (0.367050953, 0.523442504), (0.411367302, 0.515628336), (0.455683651, 0.507814168), (0.5, 0.5)],
+    frames: [
+      [(0.72552623, 0.582084835), (0.322734604, 0.531256672)],
+      [(0.669144672, 0.561563626), (0.367050953, 0.523442504)],
+      [(0.612763115, 0.541042417), (0.411367302, 0.515628336)],
+      [(0.556381557, 0.520521209), (0.455683651, 0.507814168)],
+      [(0.5, 0.5), (0.5, 0.5)],
+    ],
+  },
+]
+
+// (one colour, then two, then three, and the three without the first)
+let st_web_counts : Array[Array[Array[(Double, Double)]]] = [
+  [
+    [(0.51, 0.5)],
+    [(0.51, 0.5), (0.275, 0.5)],
+    [(0.51, 0.5), (0.305144284, 0.6125), (0.305144284, 0.3875)],
+    [(0.305144284, 0.6125), (0.694855716, 0.3875)],
+  ],
+  [
+    [(0.793534699, 0.690623662)],
+    [(0.793534699, 0.690623662), (0.206465301, 0.309376338)],
+    [(0.793534699, 0.690623662), (0.150479663, 0.481682415), (0.341103325, 0.188147717)],
+    [(0.150479663, 0.481682415), (0.849520337, 0.518317585)],
+  ],
+  [
+    [(0.328989928, 0.03015369)],
+    [(0.328989928, 0.03015369), (0.671010072, 0.96984631)],
+    [(0.328989928, 0.03015369), (0.883022222, 0.821393805), (0.413175911, 0.992403877)],
+    [(0.883022222, 0.821393805), (0.116977778, 0.178606195)],
+  ],
+]
+
+fn st_near(a : Array[(Double, Double)], b : Array[(Double, Double)], within~ : Double = 0.000002) -> Bool {
+  let mut same = a.length() == b.length()
+  for i in 0..<a.length() {
+    same = same && (a[i].0 - b[i].0).abs() < within && (a[i].1 - b[i].1).abs() < within
+  }
+  same
+}
+
+let st_deg : Double = 0.017453292519943295
+
+fn st_place(degrees : Double, radius : Double) -> (Double, Double) {
+  wheel_place(degrees * st_deg, radius)
+}
+
+fn st_degrees_of(p : (Double, Double)) -> Double {
+  wheel_polar(p.0, p.1).0 / st_deg
+}
+
+fn st_radius_of(p : (Double, Double)) -> Double {
+  wheel_polar(p.0, p.1).1
+}
+
+fn st_apart(a : Double, b : Double) -> Double {
+  wrap_radians((a - b) * st_deg).abs() / st_deg
+}
+
+fn st_three_points() -> Array[(Double, Double)] {
+  [st_place(20.0, 0.6), st_place(170.0, 0.45), st_place(230.0, 0.3)]
+}
+
+// (point `index` dragged along `path`, as a pointer does: the points at each step, the start first)
+fn st_drag_along(points : Array[(Double, Double)], index : Int, path : Array[(Double, Double)], harmony? : Array[Double]) -> Array[Array[(Double, Double)]] {
+  let mut drag = begin_wheel_drag(points, index, harmony.unwrap_or(wheel_harmony(points)))
+  let mut now = points
+  let frames = [now]
+  for to in path {
+    let (moved, next) = move_linked(now, drag, to.0, to.1)
+    now = moved
+    drag = next
+    frames.push(now)
+  }
+  frames
+}
+
+fn st_arc_path(from : Double, to : Double, radius : Double) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for i in 1..=60 {
+    out.push(st_place(from + (to - from) * i.to_double() / 60.0, radius))
+  }
+  out
+}
+
+fn st_line_path(from : (Double, Double), to : (Double, Double), steps~ : Int = 60) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for i in 1..=steps {
+    let s = i.to_double() / steps.to_double()
+    out.push((from.0 + (to.0 - from.0) * s, from.1 + (to.1 - from.1) * s))
+  }
+  out
+}
+
+test "space theme: the wheel's colours are the web client's, to the byte" {
+  for w in st_web_wheel {
+    debug_assert(wheel_color_at(w.0, w.1) == w.2, "at \{w.0}, \{w.1}")
+  }
+}
+
+test "space theme: linked drags go where the web client's go, step by step" {
+  for n in 0..<st_web_drags.length() {
+    let d = st_web_drags[n]
+    let frames = st_drag_along(d.points, d.index, d.path)
+    for i in 0..<d.frames.length() {
+      debug_assert(st_near(frames[i + 1], d.frames[i]), "drag \{n}, step \{i}")
+    }
+  }
+}
+
+test "space theme: colours are added and taken off as the web client does" {
+  for c in st_web_counts {
+    let one = SpaceTheme::plain().with_points(c[0])
+    let two = add_theme_point(one)
+    let three = add_theme_point(two)
+    debug_assert(st_near(two.points, c[1]), "two")
+    debug_assert(st_near(three.points, c[2]), "three")
+    debug_assert(st_near(remove_theme_point(three, index=0).points, c[3]), "without the first")
+  }
+}
+
+test "space theme: whichever point is turned, all three turn by its angle and keep their distances" {
+  let start = st_three_points()
+  for held in 0..<3 {
+    let from = st_degrees_of(start[held])
+    for by in [200.0, -340.0] {
+      let frames = st_drag_along(start, held, st_arc_path(from, from + by, st_radius_of(start[held])))
+      for f in frames {
+        let turned = st_degrees_of(f[held]) - from
+        for i in 0..<3 {
+          debug_assert(st_apart(st_degrees_of(f[i]) - st_degrees_of(start[i]), turned) < 0.000001, "point \{i} turned with \{held}")
+          debug_assert((st_radius_of(f[i]) - st_radius_of(start[i])).abs() < 0.000000001, "point \{i} as far out")
+        }
+      }
+    }
+  }
+}
+
+test "space theme: the others go in and out in proportion, and come back with the pointer" {
+  let start = st_three_points()
+  let halved = st_drag_along(start, 0, st_line_path(start[0], st_place(20.0, 0.3)))
+  let end = halved[halved.length() - 1]
+  debug_assert((st_radius_of(end[1]) - 0.225).abs() < 0.000000001 && (st_radius_of(end[2]) - 0.15).abs() < 0.000000001, "half as far out")
+  debug_assert(st_apart(st_degrees_of(end[1]), 170.0) < 0.000001 && st_apart(st_degrees_of(end[2]), 230.0) < 0.000001, "at their own angles")
+  let round_trip = st_arc_path(170.0, 80.0, 0.45)
+  for p in st_arc_path(80.0, 170.0, 0.45) {
+    round_trip.push(p)
+  }
+  let back = st_drag_along(start, 1, round_trip)
+  debug_assert(st_near(back[back.length() - 1], start, within=0.000000001), "back where they began")
+}
+
+test "space theme: crossing the middle throws no point across the wheel, and they catch up" {
+  let start = st_three_points()
+  let frames = st_drag_along(start, 0, st_line_path(start[0], st_place(201.0, 0.6), steps=120))
+  let far = fn(a : (Double, Double), b : (Double, Double)) -> Double { ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt() }
+  for i in 1..<frames.length() {
+    let travel = far(frames[i][0], frames[i - 1][0])
+    for j in 0..<3 {
+      debug_assert(far(frames[i][j], frames[i - 1][j]) <= travel * 12.0, "step \{i}, point \{j}")
+    }
+  }
+  let end = frames[frames.length() - 1]
+  debug_assert(st_apart(st_degrees_of(end[1]) - st_degrees_of(end[0]), 150.0) < 0.000001, "the second has its angle again")
+  debug_assert(st_apart(st_degrees_of(end[2]) - st_degrees_of(end[0]), 210.0) < 0.000001, "and the third")
+}
+
+test "space theme: no pointer, however far out, takes a point off the wheel" {
+  let start = st_three_points()
+  for held in 0..<3 {
+    for f in st_drag_along(start, held, [(6.0, -4.0), (-9.0, 0.5), (0.5, 40.0), (0.5, 0.5), (1.0e9, 1.0e9)]) {
+      for p in f {
+        let (dx, dy) = ((p.0 - 0.5) * 2.0, (p.1 - 0.5) * 2.0)
+        debug_assert(dx * dx + dy * dy <= 1.000000001, "\{p.0}, \{p.1}")
+      }
+    }
+  }
+}
+
+test "space theme: points resting on the middle still know their angles" {
+  let middle = (0.5, 0.5)
+  let two = st_drag_along([middle, middle], 0, st_line_path(middle, st_place(0.0, 0.5), steps=200))
+  let end = two[two.length() - 1]
+  debug_assert(st_apart(st_degrees_of(end[1]), 180.0) < 0.000001 && (st_radius_of(end[1]) - 0.5).abs() < 0.000000001, "two leave it opposite")
+  // a drag let go on the middle, and another from there
+  let start = st_three_points()
+  let resting = st_drag_along(start, 0, st_line_path(start[0], middle))
+  let again = st_drag_along(resting[resting.length() - 1], 0, st_line_path(middle, st_place(90.0, 0.6), steps=120), harmony=wheel_harmony(start))
+  let out = again[again.length() - 1]
+  debug_assert(st_apart(st_degrees_of(out[1]), 240.0) < 0.000001 && st_apart(st_degrees_of(out[2]), 300.0) < 0.000001, "the harmony kept through the middle")
+}
+
+test "space theme: a pointer that has not moved changes nothing, and Alt's drag moves one alone" {
+  let start = st_three_points()
+  let still = move_linked(start, begin_wheel_drag(start, 0, wheel_harmony(start)), start[0].0, start[0].1)
+  debug_assert(still.0 == start, "still")
+  let alone = move_alone(start, 1, 0.5, 0.9)
+  debug_assert(alone[0] == start[0] && alone[2] == start[2] && alone[1] == (0.5, 0.9), "only the second")
+}
+
+test "space theme: a press takes the point on top, then the nearest in reach, then none" {
+  let centers = [(100.0, 100.0), (118.0, 100.0), (200.0, 100.0)]
+  let under = fn(x : Double, y : Double) -> Option[Int] { point_under(centers, x, y, first=22.0, rest=13.0, reach=26.0) }
+  debug_assert(under(116.0, 100.0) == Some(0), "the first lies over the second")
+  debug_assert(under(128.0, 100.0) == Some(1), "the second where it shows")
+  debug_assert(under(180.0, 100.0) == Some(2), "beside the third")
+  debug_assert(under(160.0, 200.0) == None, "the open wheel")
+}
+
+test "space theme: one to three colours, never none taken from one, never a fourth" {
+  let first = add_theme_point(SpaceTheme::plain())
+  debug_assert(first.points.length() == 1, "Plain's first")
+  debug_assert(remove_theme_point(first) == first && remove_theme_point(SpaceTheme::plain()) == SpaceTheme::plain(), "one always stays")
+  let three = add_theme_point(add_theme_point(first))
+  debug_assert(three.points.length() == 3 && add_theme_point(three) == three, "three at most")
+  debug_assert(remove_theme_point(three, index=7) == three, "one that is not there")
+  let pale = add_theme_point(first.with_points([st_place(0.0, 0.02)]))
+  debug_assert((st_radius_of(pale.points[1]) - 0.45).abs() < 0.000000001, "a pale colour's partner stands where it can be seen")
+}
+
+test "space theme: a preset is known by its colours, also once kept, until one moves" {
+  for i in 0..<space_theme_presets.length() {
+    let kept = decode_space_theme(encode_space_theme(SpaceTheme::plain().with_preset(space_theme_presets[i])))
+    debug_assert(preset_of(kept.points) == Some(i), space_theme_presets[i].name)
+    if kept.points.length() > 0 {
+      debug_assert(preset_of(move_alone(kept.points, 0, 0.7, 0.7)) == None, "moved from \{space_theme_presets[i].name}")
+    }
+  }
+  // (the first colour is drawn 44px wide and the others 26px, on a wheel of radius 96: none lies over another)
+  for p in space_theme_presets {
+    for i in 1..<p.points.length() {
+      for j in 0..<i {
+        let (dx, dy) = ((p.points[i].0 - p.points[j].0) * 192.0, (p.points[i].1 - p.points[j].1) * 192.0)
+        debug_assert(dmath::sqrt(dx * dx + dy * dy) > (if j == 0 { 35.0 } else { 26.0 }), "\{p.name}: colour \{i + 1} is clear of \{j + 1}")
+      }
+    }
+  }
+  let dark = SpaceTheme::{ ..SpaceTheme::plain(), mode: SpaceThemeMode::ThemeDark }
+  let back = dark.with_preset(space_theme_presets[9]).with_preset(space_theme_presets[0])
+  debug_assert(back == dark, "the first is Plain, and takes a Space back to it, light or dark as it was")
+}
+
+fn st_written(j : json::Json) -> String {
+  match json::stringify(j) {
+    Ok(s) => s
+    Err(_) => "not written"
+  }
+}
+
+fn st_parsed(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(j) => j
+    Err(_) => json::Json::str("not JSON")
+  }
+}
+
+test "space theme: what is kept reads back, and what is broken is brought in" {
+  let t = SpaceTheme::{ mode: SpaceThemeMode::ThemeDark, points: st_three_points(), intensity: 0.65432, grain: 0.12345 }
+  let text = st_written(encode_space_theme(t))
+  let read = decode_space_theme(st_parsed(text))
+  debug_assert(read.same(t) && read.intensity == 0.654 && read.grain == 0.123 && read.mode == SpaceThemeMode::ThemeDark, text)
+  debug_assert(st_written(encode_space_theme(read)) == text, "kept again, the same")
+  let broken = decode_space_theme(
+    st_parsed("{\"mode\":\"sepia\",\"points\":[{\"x\":9,\"y\":0.5},{\"x\":\"1\",\"y\":0},null,{\"x\":0.5,\"y\":0.5},{\"x\":0.5,\"y\":0.25},{\"x\":0.1,\"y\":0.5}],\"intensity\":-3,\"grain\":7}"),
+  )
+  debug_assert(broken == SpaceTheme::{ mode: SpaceThemeMode::ThemeAuto, points: [(1.0, 0.5), (0.5, 0.5), (0.5, 0.25)], intensity: 0.0, grain: 1.0 }, "brought in")
+  for none in ["null", "3", "{}", "{\"points\":4}"] {
+    debug_assert(decode_space_theme(st_parsed(none)) == SpaceTheme::plain(), none)
+  }
+}
+
+// A screen's own arithmetic, kept apart from the module's: whole bytes at every layer.
+fn st_on_screen(under : Int64, over : Int64, share : Double) -> Int64 {
+  let ch = fn(shift : Int) -> Int64 {
+    let a = ((under >> shift) & 0xFFL).to_double()
+    let b = ((over >> shift) & 0xFFL).to_double()
+    (a + (b - a) * share).round().to_int64() << shift
+  }
+  ch(24) | ch(16) | ch(8) | 0xFFL
+}
+
+fn st_screen_luminance(c : Int64) -> Double {
+  let linear = fn(shift : Int) -> Double {
+    let v = ((c >> shift) & 0xFFL).to_double() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }
+  }
+  0.2126 * linear(24) + 0.7152 * linear(16) + 0.0722 * linear(8)
+}
+
+fn st_screen_contrast(a : Int64, b : Int64) -> Double {
+  let (x, y) = (st_screen_luminance(a), st_screen_luminance(b))
+  if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) }
+}
+
+// (the ground `across` and `down` it as its layers draw it: the first, the last from the right, the middle from the foot)
+fn st_ground_at(k : SpaceChromeTokens, across : Double, down : Double) -> Int64 {
+  let n = k.stops.length()
+  let mut c = k.stops[0]
+  if n > 1 {
+    c = st_on_screen(c, k.stops[n - 1], across)
+  }
+  if n > 2 {
+    c = st_on_screen(c, k.stops[1], down)
+  }
+  c
+}
+
+// (the least contrast primary, secondary and tertiary have anywhere on it, on a plain, hovered and selected row)
+fn st_least_contrasts(k : SpaceChromeTokens, grain : Double, steps : Int) -> (Double, Double, Double) {
+  let mut least = (99.0, 99.0, 99.0)
+  let speck = (if k.is_dark { 0.0092 } else { 0.0161 }) * grain
+  for i in 0..=steps {
+    for j in 0..=steps {
+      let bare = st_on_screen(st_ground_at(k, i.to_double() / steps.to_double(), j.to_double() / steps.to_double()), k.ink, speck)
+      for wash in [0.0, comma_tokens::shell_ink_hover / 100.0, comma_tokens::shell_ink_selected / 100.0] {
+        let row = st_on_screen(bare, k.ink, wash)
+        let of = fn(share : Double, so_far : Double) -> Double {
+          let c = st_screen_contrast(st_on_screen(row, k.ink, share), row)
+          if c < so_far { c } else { so_far }
+        }
+        least = (of(k.primary, least.0), of(k.secondary, least.1), of(k.tertiary, least.2))
+      }
+    }
+  }
+  least
+}
+
+fn st_holds_contrast(t : SpaceTheme, dark : Bool, steps : Int, what : String) -> Unit {
+  let k = derive_space_chrome_tokens(t, dark)
+  let (a, b, c) = st_least_contrasts(k, t.grain, steps)
+  debug_assert(a >= 7.0 && b >= 4.5 && c >= 4.5, "\{what}, dark \{dark}: \{a}, \{b}, \{c}")
+  for surface in [(k.card, comma_tokens::shell_ink_selected), (k.well, comma_tokens::shell_ink_hover), (k.popup, comma_tokens::shell_ink_hover)] {
+    let row = st_on_screen(surface.0, k.ink, surface.1 / 100.0)
+    let of = fn(share : Double) -> Double { st_screen_contrast(st_on_screen(row, k.ink, share), row) }
+    debug_assert(of(k.primary) >= 7.0 && of(k.secondary) >= 4.5 && of(k.tertiary) >= 4.5, "\{what}, dark \{dark}, on \{surface.0}: \{of(k.primary)}, \{of(k.secondary)}, \{of(k.tertiary)}")
+  }
+}
+
+test "space theme: one colour, all over the wheel, at every strength: 7:1 and 4.5:1 on every row, light and dark" {
+  for turn in 0..<120 {
+    for out in 0..=20 {
+      let p = st_place(turn.to_double() * 3.0, out.to_double() / 20.0)
+      for intensity in [0.0, 0.4, 0.7, 1.0] {
+        for dark in [false, true] {
+          let t = SpaceTheme::{ mode: SpaceThemeMode::ThemeAuto, points: [p], intensity, grain: if turn % 2 == 0 { 1.0 } else { 0.0 } }
+          st_holds_contrast(t, dark, 0, "\{turn * 3}°, \{out * 5}%, at \{intensity}")
+        }
+      }
+    }
+  }
+}
+
+test "space theme: two and three colours read everywhere between them, not only at the colours" {
+  for turn in 0..<24 {
+    for out in [0.5, 0.8, 1.0] {
+      let one = SpaceTheme::{ mode: SpaceThemeMode::ThemeAuto, points: [st_place(turn.to_double() * 15.0, out)], intensity: 1.0, grain: 1.0 }
+      let two = add_theme_point(one)
+      let three = add_theme_point(two)
+      for dark in [false, true] {
+        st_holds_contrast(two, dark, 20, "two from \{turn * 15}°, \{out}")
+        st_holds_contrast(three, dark, 20, "three from \{turn * 15}°, \{out}")
+      }
+    }
+  }
+  for p in space_theme_presets {
+    // (Plain's ground is the shell's own)
+    if p.points.length() == 0 {
+      continue
+    }
+    for dark in [false, true] {
+      st_holds_contrast(SpaceTheme::{ mode: SpaceThemeMode::ThemeAuto, points: p.points, intensity: 1.0, grain: 1.0 }, dark, 24, p.name)
+      st_holds_contrast(SpaceTheme::plain().with_preset(p), dark, 24, p.name)
+    }
+  }
+}
+
+test "space theme: the ink is the shell's own wherever that reads, more only where the ground asks for it" {
+  for dark in [false, true] {
+    let k = derive_space_chrome_tokens(SpaceTheme::plain(), dark)
+    let (a, b, c) = if dark {
+      (comma_tokens::shell_ink_primary_dark, comma_tokens::shell_ink_secondary_dark, comma_tokens::shell_ink_tertiary_dark)
+    } else {
+      (comma_tokens::shell_ink_primary, comma_tokens::shell_ink_secondary, comma_tokens::shell_ink_tertiary)
+    }
+    debug_assert(k.primary == a / 100.0 && k.secondary == b / 100.0 && k.tertiary == c / 100.0, "Plain's, dark \{dark}")
+    debug_assert(k.stops.length() == 0 && k.hue == None, "Plain has no colour of its own")
+    debug_assert(k.ink == (if dark { 0xFFFFFFFFL } else { 0x000000FFL }), "black on light, white on dark")
+    let rich = derive_space_chrome_tokens(SpaceTheme::{ ..SpaceTheme::plain(), points: [st_place(0.0, 1.0)], intensity: 1.0 }, dark)
+    debug_assert(rich.primary >= k.primary && rich.secondary >= k.secondary && rich.tertiary > k.tertiary, "a rich red asks for more, dark \{dark}")
+    debug_assert(rich.selected() == rich.ink_at(0.1) && (rich.selected() & 0xFFL) == 26L, "a selected row is a tenth of the ink")
+  }
+}
+
+test "space theme: a Space's mode decides light or dark; only Auto asks the system" {
+  let of = fn(mode : SpaceThemeMode, system : Bool) -> Bool { derive_space_chrome_tokens(SpaceTheme::{ ..SpaceTheme::plain(), mode }, system).is_dark }
+  debug_assert(!of(SpaceThemeMode::ThemeAuto, false) && of(SpaceThemeMode::ThemeAuto, true), "auto")
+  debug_assert(!of(SpaceThemeMode::ThemeLight, true) && of(SpaceThemeMode::ThemeDark, false), "its own")
+}
+
+test "space theme: more strength shows more colour, none is the paper, and a small move is a small change" {
+  let red = fn(intensity : Double) -> SpaceChromeTokens {
+    derive_space_chrome_tokens(SpaceTheme::{ ..SpaceTheme::plain(), points: [st_place(0.0, 0.5)], intensity }, false)
+  }
+  debug_assert(red(0.0).stops == [0xF5F5F5FFL], "no strength, the paper")
+  let green = fn(c : Int64) -> Int64 { (c >> 16) & 0xFFL }
+  let mut before = red(0.0).stops[0]
+  for i in 1..=100 {
+    let now = red(i.to_double() / 100.0).stops[0]
+    debug_assert(green(now) <= green(before) && green(before) - green(now) <= 3L, "at \{i}%")
+    before = now
+  }
+}
+
+// (the Web client's `tokens` vectors, scripts/gen-space-theme-vectors.ts: `mode` as `space_theme_modes` has it, `stops` in
+// point order, `hue` -1 for Plain)
+struct StWebTokens {
+  mode : Int
+  points : Array[(Double, Double)]
+  intensity : Double
+  grain : Double
+  system_dark : Bool
+  is_dark : Bool
+  hue : Double
+  chroma : Double
+  stops : Array[Int64]
+  opacity : Double
+  inks : (Double, Double, Double)
+  card : Int64
+  well : Int64
+  popup : Int64
+}
+
+let st_web_tokens : Array[StWebTokens] = [
+  StWebTokens::{ mode: 0, points: [], intensity: 0.4, grain: 0.0, system_dark: false, is_dark: false, hue: -1.0, chroma: 0.0, stops: [], opacity: 0.0, inks: (0.9, 0.72, 0.64), card: 0xFFFFFFFFL, well: 0xF5F5F5FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [], intensity: 0.4, grain: 0.0, system_dark: true, is_dark: true, hue: -1.0, chroma: 0.0, stops: [], opacity: 0.0, inks: (0.96, 0.82, 0.64), card: 0x202020FFL, well: 0x2C2C2CFFL, popup: 0x2C2C2CFFL },
+  StWebTokens::{ mode: 0, points: [(0.4836, 0.4885)], intensity: 0.8, grain: 0.1, system_dark: false, is_dark: false, hue: 255.47695594103456, chroma: 0.015, stops: [0xEBEDEFFFL], opacity: 0.05, inks: (0.9, 0.72, 0.64), card: 0xFFFFFFFFL, well: 0xF4F5F6FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.4836, 0.4885)], intensity: 0.8, grain: 0.1, system_dark: true, is_dark: true, hue: 255.47695594103456, chroma: 0.015, stops: [0x32363DFFL], opacity: 0.05, inks: (1.0, 0.82, 0.72), card: 0x40444BFFL, well: 0x4B4E54FFL, popup: 0x4B4E54FFL },
+  StWebTokens::{ mode: 0, points: [(0.6236, 0.5402), (0.563, 0.5493)], intensity: 0.7, grain: 0.3, system_dark: false, is_dark: false, hue: 44.179991051093566, chroma: 0.015, stops: [0xF3DBD1FFL, 0xF1EADEFFL], opacity: 0.15, inks: (0.9, 0.72, 0.64), card: 0xFFFFFFFFL, well: 0xF6F5F4FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.6236, 0.5402), (0.563, 0.5493)], intensity: 0.7, grain: 0.3, system_dark: true, is_dark: true, hue: 44.179991051093566, chroma: 0.015, stops: [0x552C1CFFL, 0x41341EFFL], opacity: 0.15, inks: (1.0, 0.82, 0.72), card: 0x583E2DFFL, well: 0x614938FFL, popup: 0x614938FFL },
+  StWebTokens::{ mode: 0, points: [(0.5035, 0.4001), (0.5614, 0.457)], intensity: 0.7, grain: 0.2, system_dark: false, is_dark: false, hue: 308.6972040356744, chroma: 0.015, stops: [0xE6D8F3FFL, 0xF1DFEAFFL], opacity: 0.1, inks: (0.9, 0.72, 0.64), card: 0xFFFFFFFFL, well: 0xF5F5F6FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.5035, 0.4001), (0.5614, 0.457)], intensity: 0.7, grain: 0.2, system_dark: true, is_dark: true, hue: 308.6972040356744, chroma: 0.015, stops: [0x3B1E54FFL, 0x4D253DFFL], opacity: 0.1, inks: (0.96, 0.82, 0.69), card: 0x513155FFL, well: 0x5A3C5EFFL, popup: 0x5A3C5EFFL },
+  StWebTokens::{ mode: 0, points: [(0.4713, 0.541)], intensity: 0.85, grain: 0.2, system_dark: false, is_dark: false, hue: 147.87383804493652, chroma: 0.015, stops: [0xE3EEE4FFL], opacity: 0.1, inks: (0.9, 0.72, 0.64), card: 0xFFFFFFFFL, well: 0xF4F5F4FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.4713, 0.541)], intensity: 0.85, grain: 0.2, system_dark: true, is_dark: true, hue: 147.87383804493652, chroma: 0.015, stops: [0x253C27FFL], opacity: 0.1, inks: (1.0, 0.82, 0.72), card: 0x344A36FFL, well: 0x3F5341FFL, popup: 0x3F5341FFL },
+  StWebTokens::{ mode: 0, points: [(0.6561, 0.3595), (0.5131, 0.3506)], intensity: 0.6, grain: 0.25, system_dark: false, is_dark: false, hue: 339.6159637834293, chroma: 0.015, stops: [0xF2C9E5FFL, 0xE6D3F3FFL], opacity: 0.125, inks: (0.9, 0.72, 0.64), card: 0xFFFFFFFFL, well: 0xF6F5F5FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.6561, 0.3595), (0.5131, 0.3506)], intensity: 0.6, grain: 0.25, system_dark: true, is_dark: true, hue: 339.6159637834293, chroma: 0.015, stops: [0x4C1A3DFFL, 0x371A4DFFL], opacity: 0.125, inks: (0.96, 0.82, 0.66), card: 0x4F2A52FFL, well: 0x58355BFFL, popup: 0x58355BFFL },
+  StWebTokens::{ mode: 0, points: [(0.412, 0.5187), (0.4003, 0.4535)], intensity: 0.7, grain: 0.1, system_dark: false, is_dark: false, hue: 181.73891872157327, chroma: 0.015, stops: [0xDBF2EDFFL, 0xD5E7F4FFL], opacity: 0.05, inks: (0.9, 0.72, 0.64), card: 0xFFFFFFFFL, well: 0xF4F5F5FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.412, 0.5187), (0.4003, 0.4535)], intensity: 0.7, grain: 0.1, system_dark: true, is_dark: true, hue: 181.73891872157327, chroma: 0.015, stops: [0x1A3D36FFL, 0x1A3A51FFL], opacity: 0.05, inks: (1.0, 0.82, 0.72), card: 0x2A4951FFL, well: 0x35535AFFL, popup: 0x35535AFFL },
+  StWebTokens::{ mode: 0, points: [(0.604, 0.5937), (0.5816, 0.538)], intensity: 0.65, grain: 0.15, system_dark: false, is_dark: false, hue: 87.78534121240375, chroma: 0.015, stops: [0xF3E9D2FFL, 0xF2E6DDFFL], opacity: 0.075, inks: (0.9, 0.72, 0.64), card: 0xFFFFFFFFL, well: 0xF6F5F4FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.604, 0.5937), (0.5816, 0.538)], intensity: 0.65, grain: 0.15, system_dark: true, is_dark: true, hue: 87.78534121240375, chroma: 0.015, stops: [0x423517FFL, 0x4A311FFFL], opacity: 0.075, inks: (1.0, 0.82, 0.72), card: 0x53412BFFL, well: 0x5C4B36FFL, popup: 0x5C4B36FFL },
+  StWebTokens::{ mode: 0, points: [(0.95, 0.5)], intensity: 1.0, grain: 0.5, system_dark: false, is_dark: false, hue: 27.716011692368, chroma: 0.015, stops: [0xEC9191FFL], opacity: 0.25, inks: (1.0, 0.72, 0.7), card: 0xFFFFFFFFL, well: 0xF6F5F4FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.95, 0.5)], intensity: 1.0, grain: 0.5, system_dark: true, is_dark: true, hue: 27.716011692368, chroma: 0.015, stops: [0x6D1E1EFFL], opacity: 0.25, inks: (1.0, 0.82, 0.73), card: 0x772E2EFFL, well: 0x7F3939FFL, popup: 0x7F3939FFL },
+  StWebTokens::{ mode: 0, points: [(0.95, 0.5), (0.1103, 0.725), (0.1103, 0.275)], intensity: 1.0, grain: 0.5, system_dark: false, is_dark: false, hue: 27.716011692368, chroma: 0.015, stops: [0xEC9696FFL, 0x74E4ABFFL, 0x7CB2E8FFL], opacity: 0.25, inks: (1.0, 0.72, 0.7), card: 0xFFFFFFFFL, well: 0xF6F5F4FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.95, 0.5), (0.1103, 0.725), (0.1103, 0.275)], intensity: 1.0, grain: 0.5, system_dark: true, is_dark: true, hue: 27.716011692368, chroma: 0.015, stops: [0x6D1E1EFFL, 0x123E28FFL, 0x193858FFL], opacity: 0.25, inks: (1.0, 0.82, 0.73), card: 0x414043FFL, well: 0x4B4A4DFFL, popup: 0x4B4A4DFFL },
+  StWebTokens::{ mode: 0, points: [(0.725, 0.8897), (0.275, 0.1103)], intensity: 1.0, grain: 0.5, system_dark: false, is_dark: false, hue: 109.67669090126157, chroma: 0.015, stops: [0xE3E36DFFL, 0xA3A3EEFFL], opacity: 0.25, inks: (1.0, 0.72, 0.7), card: 0xFFFFFFFFL, well: 0xF5F5F4FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.725, 0.8897), (0.275, 0.1103)], intensity: 1.0, grain: 0.5, system_dark: true, is_dark: true, hue: 109.67669090126157, chroma: 0.015, stops: [0x373711FFL, 0x202076FFL], opacity: 0.25, inks: (1.0, 0.82, 0.72), card: 0x3A3A51FFL, well: 0x45455AFFL, popup: 0x45455AFFL },
+  StWebTokens::{ mode: 0, points: [(0.275, 0.8897)], intensity: 1.0, grain: 0.5, system_dark: false, is_dark: false, hue: 142.6361009894498, chroma: 0.015, stops: [0x6DE36DFFL], opacity: 0.25, inks: (0.9, 0.72, 0.64), card: 0xFFFFFFFFL, well: 0xF4F5F4FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.275, 0.8897)], intensity: 1.0, grain: 0.5, system_dark: true, is_dark: true, hue: 142.6361009894498, chroma: 0.015, stops: [0x134013FFL], opacity: 0.25, inks: (1.0, 0.82, 0.72), card: 0x244D24FFL, well: 0x2F572FFFL, popup: 0x2F572FFFL },
+  StWebTokens::{ mode: 0, points: [(0.275, 0.8897), (0.5, 0.05), (0.8897, 0.275)], intensity: 1.0, grain: 0.5, system_dark: false, is_dark: false, hue: 142.6361009894498, chroma: 0.015, stops: [0x6EE36EFFL, 0xC399EDFFL, 0xEB8DBCFFL], opacity: 0.25, inks: (1.0, 0.72, 0.7), card: 0xFFFFFFFFL, well: 0xF4F5F4FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.275, 0.8897), (0.5, 0.05), (0.8897, 0.275)], intensity: 1.0, grain: 0.5, system_dark: true, is_dark: true, hue: 142.6361009894498, chroma: 0.015, stops: [0x134013FFL, 0x4B2076FFL, 0x681D42FFL], opacity: 0.25, inks: (1.0, 0.82, 0.73), card: 0x4F3951FFL, well: 0x59435AFFL, popup: 0x59435AFFL },
+  StWebTokens::{ mode: 0, points: [(0.05, 0.5), (0.95, 0.5)], intensity: 1.0, grain: 0.5, system_dark: false, is_dark: false, hue: 194.83032782414017, chroma: 0.015, stops: [0x6DE3E3FFL, 0xEC9191FFL], opacity: 0.25, inks: (1.0, 0.72, 0.7), card: 0xFFFFFFFFL, well: 0xF4F5F5FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.05, 0.5), (0.95, 0.5)], intensity: 1.0, grain: 0.5, system_dark: true, is_dark: true, hue: 194.83032782414017, chroma: 0.015, stops: [0x123D3DFFL, 0x6D1E1EFFL], opacity: 0.25, inks: (1.0, 0.82, 0.73), card: 0x4D3C3CFFL, well: 0x564747FFL, popup: 0x564747FFL },
+  StWebTokens::{ mode: 0, points: [(0.275, 0.1103)], intensity: 1.0, grain: 0.5, system_dark: false, is_dark: false, hue: 268.07890386376846, chroma: 0.015, stops: [0xA3A3EEFFL], opacity: 0.25, inks: (1.0, 0.72, 0.7), card: 0xFFFFFFFFL, well: 0xF5F5F6FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.275, 0.1103)], intensity: 1.0, grain: 0.5, system_dark: true, is_dark: true, hue: 268.07890386376846, chroma: 0.015, stops: [0x202076FFL], opacity: 0.25, inks: (0.96, 0.82, 0.66), card: 0x303080FFL, well: 0x3B3B86FFL, popup: 0x3B3B86FFL },
+  StWebTokens::{ mode: 0, points: [(0.275, 0.1103), (0.8897, 0.725), (0.5, 0.95)], intensity: 1.0, grain: 0.5, system_dark: false, is_dark: false, hue: 268.07890386376846, chroma: 0.015, stops: [0xA3A3EEFFL, 0xE3A86DFFL, 0xA8E36DFFL], opacity: 0.25, inks: (1.0, 0.72, 0.7), card: 0xFFFFFFFFL, well: 0xF5F5F6FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.275, 0.1103), (0.8897, 0.725), (0.5, 0.95)], intensity: 1.0, grain: 0.5, system_dark: true, is_dark: true, hue: 268.07890386376846, chroma: 0.015, stops: [0x202076FFL, 0x4B3016FFL, 0x273C12FFL], opacity: 0.25, inks: (1.0, 0.82, 0.72), card: 0x3F3D43FFL, well: 0x49484DFFL, popup: 0x49484DFFL },
+  StWebTokens::{ mode: 0, points: [(0.725, 0.1103), (0.275, 0.8897)], intensity: 1.0, grain: 0.5, system_dark: false, is_dark: false, hue: 328.2485624527903, chroma: 0.015, stops: [0xEA85EAFFL, 0x6DE36DFFL], opacity: 0.25, inks: (1.0, 0.72, 0.69), card: 0xFFFFFFFFL, well: 0xF6F5F6FFL, popup: 0xFFFFFFFFL },
+  StWebTokens::{ mode: 0, points: [(0.725, 0.1103), (0.275, 0.8897)], intensity: 1.0, grain: 0.5, system_dark: true, is_dark: true, hue: 328.2485624527903, chroma: 0.015, stops: [0x611B61FFL, 0x134013FFL], opacity: 0.25, inks: (1.0, 0.82, 0.72), card: 0x483C48FFL, well: 0x524752FFL, popup: 0x524752FFL },
+]
+
+fn st_bytes_apart(a : Int64, b : Int64) -> Int64 {
+  let mut most = 0L
+  for shift in [24, 16, 8, 0] {
+    let d = ((a >> shift) & 0xFFL) - ((b >> shift) & 0xFFL)
+    let d = if d < 0L { -d } else { d }
+    if d > most {
+      most = d
+    }
+  }
+  most
+}
+
+test "space theme: the same colours and inks as the Web client's" {
+  for i in 0..<st_web_tokens.length() {
+    let w = st_web_tokens[i]
+    let k = derive_space_chrome_tokens(SpaceTheme::{ mode: space_theme_modes[w.mode], points: w.points, intensity: w.intensity, grain: w.grain }, w.system_dark)
+    debug_assert(k.is_dark == w.is_dark, "\{i}: light or dark")
+    // (the dark window grey is #0F0F10 before a hue draws it and #0F0F0F after, which is Plain's ground: Web mixes into the
+    // first, this into the second)
+    debug_assert(k.stops.length() == w.stops.length(), "\{i}: a stop a point")
+    for j in 0..<w.stops.length() {
+      debug_assert(st_bytes_apart(k.stops[j], w.stops[j]) <= (if w.is_dark { 1L } else { 0L }), "\{i}: stop \{j}, \{k.stops[j]}, Web's \{w.stops[j]}")
+    }
+    debug_assert((k.grain - w.opacity).abs() < 0.0000001, "\{i}: grain")
+    let (a, b, c) = w.inks
+    debug_assert((k.primary - a).abs() < 0.0001 && (k.secondary - b).abs() < 0.0001 && (k.tertiary - c).abs() < 0.0001, "\{i}: inks \{k.primary} \{k.secondary} \{k.tertiary}, Web's \{a} \{b} \{c}")
+    // (OKLCH's matrices differ in their last digits between the two)
+    debug_assert(st_bytes_apart(k.card, w.card) <= 1L && st_bytes_apart(k.well, w.well) <= 2L && st_bytes_apart(k.popup, w.popup) <= 1L, "\{i}: surfaces \{k.card} \{k.well}, Web's \{w.card} \{w.well}")
+    match k.hue {
+      Some(t) => debug_assert(st_bytes_apart(comma_tokens::oklch_rgb(0.5, t.c, t.h), comma_tokens::oklch_rgb(0.5, w.chroma, w.hue)) <= 1L, "\{i}: hue \{t.h} \{t.c}, Web's \{w.hue} \{w.chroma}")
+      None => debug_assert(w.hue < 0.0, "\{i}: no hue")
+    }
+  }
+}
+
+test "space theme: an angle however many turns round is brought in at once, and what is none is 0" {
+  for turns in [1.0, -1.0, 7.0, -7.0, 1000.0, -1000.0] {
+    for angle in [0.3, -2.9, 3.1, 0.0] {
+      let w = wrap_radians(angle + turns * st_tau)
+      debug_assert((w - angle).abs() < 0.000001, "\{angle} and \{turns} turns: \{w}")
+    }
+  }
+  debug_assert(wrap_radians(st_half_turn) == st_half_turn && wrap_radians(-st_half_turn) == -st_half_turn, "half a turn stays either way")
+  let far = wrap_radians(1.0e300)
+  debug_assert(far >= -st_half_turn && far <= st_half_turn, "\{far}")
+  let none = 0.0 / wrap_radians(0.0)
+  debug_assert(wrap_radians(1.0 / 0.0) == 0.0 && wrap_radians(-1.0 / 0.0) == 0.0 && wrap_radians(none) == 0.0, "no angle")
+}

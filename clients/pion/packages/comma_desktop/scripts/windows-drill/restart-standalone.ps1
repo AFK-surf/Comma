@@ -8,10 +8,11 @@
 #   pwsh windows-drill/restart-standalone.ps1 -Work <dir> -Source <dir> -Target <dir> [-Channel staging|prod]
 #
 # -Source, -Target: the comma-pion-<channel>-win-x64 artifacts (identity own) of two runs of the packaging workflow,
-# the target's build number the larger; nothing in them is changed. The source is the build whose button is pressed, so
-# it is the one that must have #8922. Steps: both releases are what their release.json says; the source's installer is
+# the target's build number the larger; nothing in them is changed, only the installed source's update key. The source
+# is the build whose button is pressed, so it is the one that must have #8922. Steps: both releases are what their build.json says; the source's installer is
 # run silently and every program of either build has its outbound connections blocked; the source runs signed in to
-# stub_api.py (made-up account lin@example.com) with the target's folder served on loopback as its update feed
+# stub_api.py (made-up account lin@example.com) with the target's installer served on loopback as its update feed, under
+# a manifest signed by a throwaway key that is pinned in the installed source's build.json (standalone-feed.mjs)
 # (COMMA_UPDATE_FEED, which the reopened app is handed too); its button is invoked once through UI Automation; the rest
 # is only watched. Nothing here ends or starts the app after the press, and there is no other way in: no button, no pass.
 # The source runs on the dev channel's data folder (--api-base is that channel's); the installer opens the new build
@@ -28,18 +29,24 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-# A packaging run's own-identity release in $Dir: its feed's words, its installer and zip, checked against them.
+# A packaging run's own-identity release in $Dir: its build.json's words, its installer and zip.
 function Read-Release([string]$Dir, [string]$What) {
-  $feedFile = Join-Path $Dir "release.json"
-  if (-not (Test-Path -LiteralPath $feedFile -PathType Leaf)) { throw "$($What): no release.json in $Dir (an own-identity win-x64 artifact has one)" }
-  $feed = Get-Content -Raw -Encoding utf8 -LiteralPath $feedFile | ConvertFrom-Json
-  if ("$($feed.file)" -cnotmatch '^[A-Za-z0-9._-]+-x64-win\.exe$') { throw "$($What): the feed names '$($feed.file)', not an x64 Windows installer" }
-  $setup = Join-Path $Dir $feed.file
+  $buildFile = Join-Path $Dir "build.json"
+  if (-not (Test-Path -LiteralPath $buildFile -PathType Leaf)) { throw "$($What): no build.json in $Dir (an own-identity win-x64 artifact has one)" }
+  $build = Get-Content -Raw -Encoding utf8 -LiteralPath $buildFile | ConvertFrom-Json
+  if ("$($build.file)" -cnotmatch '^[A-Za-z0-9._-]+-x64-win\.exe$') { throw "$($What): build.json names '$($build.file)', not an x64 Windows installer" }
+  $setup = Join-Path $Dir $build.file
   $zip = $setup -replace '\.exe$', '.zip'
   foreach ($f in @($setup, $zip)) { if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "$($What): no $(Split-Path -Leaf $f)" } }
-  $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash
-  if ($sha -ine "$($feed.sha256)") { throw "$($What): $($feed.file) is $sha, its release.json says $($feed.sha256)" }
-  [pscustomobject]@{ dir = $Dir; setup = $setup; zip = $zip; code = [long]$feed.versionCode; version = "$($feed.version)"; sha256 = $sha }
+  [pscustomobject]@{ dir = $Dir; setup = $setup; zip = $zip; code = [long]$build.build; version = "$($build.version)"; sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash }
+}
+
+# $Release in a feed folder of its own, $Dir: its installer and a manifest of it, `release.json`, not signed yet.
+function New-Feed($Release, [string]$Dir) {
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  Copy-Item -LiteralPath $Release.setup -Destination $Dir
+  $words = [ordered]@{ version = $Release.version; versionCode = $Release.code; file = (Split-Path -Leaf $Release.setup); sha256 = $Release.sha256.ToLowerInvariant(); size = (Get-Item -LiteralPath $Release.setup).Length }
+  [System.IO.File]::WriteAllText((Join-Path $Dir "release.json"), ($words | ConvertTo-Json))
 }
 
 # The source must be older than the target: the app takes only a newer build.
@@ -220,7 +227,7 @@ $script:Servers = @()
 $Reached = $false
 try {
   Section "1. the two releases"
-  Verdict "1" "each installer is what its release.json says, the target newer" $true "source $($From.version) ($($From.code)), target $($To.version) ($($To.code))"
+  Verdict "1" "each installer is there as its build.json says, the target newer" $true "source $($From.version) ($($From.code)), target $($To.version) ($($To.code))"
   Need "1" "nothing of this app is installed yet" (-not (Test-Path -LiteralPath $InstallRoot)) $InstallRoot
 
   Section "2. the source installed, its programs and the target's kept off the network"
@@ -236,7 +243,11 @@ try {
   $env:STUB_VERBOSE = "1"
   $api = Start-Loopback "api" @("-u", "`"$(Join-Path (Split-Path -Parent $PSScriptRoot) 'stub_api.py')`"", "0") '(?m)^PORT (\d+)'
   Remove-Item Env:STUB_VERBOSE
-  $feed = Start-Loopback "feed" @("-u", "-m", "http.server", "0", "--protocol", "HTTP/1.1", "--bind", "127.0.0.1", "--directory", "`"$($To.dir)`"") 'port (\d+)'
+  $feedDir = Join-Path $Work "feed"
+  New-Feed $To $feedDir
+  $said = & node (Join-Path $PSScriptRoot "standalone-feed.mjs") (Join-Path $InstallRoot "resources\build.json") (Join-Path $feedDir "release.json") $Channel
+  Need "3" "the feed is signed by a key the installed source pins" ($LASTEXITCODE -eq 0) "$said"
+  $feed = Start-Loopback "feed" @("-u", "-m", "http.server", "0", "--protocol", "HTTP/1.1", "--bind", "127.0.0.1", "--directory", "`"$feedDir`"") 'port (\d+)'
   $env:COMMA_UPDATE_FEED = "$feed/release.json"
   try { $app = Start-Process -FilePath $Exe -ArgumentList @("--api-base", $api) -WorkingDirectory $InstallRoot -PassThru } finally { Remove-Item Env:COMMA_UPDATE_FEED }
   # (its handle held from now: its end's time and exit code are read after it is gone)

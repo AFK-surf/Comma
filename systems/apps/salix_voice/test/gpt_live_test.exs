@@ -80,6 +80,60 @@ defmodule SalixVoice.Model.GptLiveTest do
     {pid, ref, server}
   end
 
+  describe "account refusals" do
+    setup %{url: url} do
+      {pid, ref, server} = start_model(url, :pcmu_8k)
+      owner = SystemsRuntime.Proc.self()
+      id = {__MODULE__, ref}
+
+      :ok =
+        SystemsRuntime.Telemetry.attach(
+          id,
+          [:salix, :platform_service, :failure],
+          fn _, _, metadata, _ ->
+            if SystemsRuntime.Proc.self() == pid,
+              do: SystemsRuntime.Proc.send(owner, {:refusal, metadata})
+          end,
+          nil
+        )
+
+      on_exit(fn -> SystemsRuntime.Telemetry.detach(id) end)
+
+      push_error = fn error ->
+        SystemsRuntime.Proc.send(server, {:push, %{"type" => "error", "error" => error}})
+        settle_receive({:voice_model, ^ref, {:error, ^error}})
+      end
+
+      %{push_error: push_error, pid: pid}
+    end
+
+    test "reports each quota or credential error once by code or type", %{
+      push_error: push,
+      pid: pid
+    } do
+      for {error, reason} <- [
+            {%{"code" => "insufficient_quota"}, "quota_exhausted"},
+            {%{"type" => "insufficient_quota"}, "quota_exhausted"},
+            {%{"code" => "invalid_api_key"}, "credentials_rejected"},
+            {%{"type" => "invalid_api_key"}, "credentials_rejected"},
+            {%{"type" => "billing_hard_limit_reached", "code" => "invalid_api_key"},
+             "quota_exhausted"}
+          ] do
+        push.(error)
+        assert_received {:refusal, %{service: "openai_voice", reason: ^reason}}
+        refute_received {:refusal, _}
+      end
+
+      GptLive.close(pid)
+    end
+
+    test "ignores ordinary voice errors", %{push_error: push, pid: pid} do
+      push.(%{"code" => "invalid_audio", "type" => "invalid_request_error"})
+      refute_received {:refusal, _}
+      GptLive.close(pid)
+    end
+  end
+
   test "session.start requests client delegation and mu-law audio, then events normalize", %{
     url: url
   } do

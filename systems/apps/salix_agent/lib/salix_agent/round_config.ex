@@ -451,8 +451,19 @@ defmodule SalixAgent.RoundConfig do
 
       # Task-scoped IM grants must be derived from this activation, not the
       # catalog's refresh activation. Dispatch still validates current authority.
-      if snapshot.role == "worker" and
-           List.wrap(session_context[:trusted_origins]) != [] do
+      # Likewise, Router Home Widget turns promote `ui.create` / `home.widget.*`
+      # to `@manual` on this round without mutating the cached snapshot.
+      home_widget_router? =
+        snapshot.role == "router" and
+          SalixAgent.ToolDisclosure.home_widget_intent?(session_context) and
+          SalixAgent.HomeSpaces.enabled?(
+            session_context
+            |> Map.put_new(:group_id, snapshot.runtime_config[:group_id])
+            |> Map.put_new(:tenant_id, snapshot.runtime_config[:tenant_id])
+          )
+
+      if (snapshot.role == "worker" and List.wrap(session_context[:trusted_origins]) != []) or
+           home_widget_router? do
         with {:ok, config} <-
                build_runtime_session_config_from_runtime(
                  agent_id,
@@ -517,7 +528,12 @@ defmodule SalixAgent.RoundConfig do
   def round_session_context(session) when SalixAgent.InternalSession.is_session(session) do
     source_message_ids = SalixAgent.InternalSession.current_source_ids(session)
 
-    %{
+    turn_text =
+      session
+      |> SalixAgent.InternalSession.latest_user_input_message()
+      |> extract_message_text()
+
+    base = %{
       session_id: SalixAgent.InternalSession.session_id(session),
       platform: SalixAgent.InternalSession.get(session, :platform),
       model: SalixAgent.LlmResolver.session_model(session),
@@ -525,10 +541,43 @@ defmodule SalixAgent.RoundConfig do
       trusted_origins:
         SalixAgent.InternalSession.current_turn_trusted_origins(session, source_message_ids)
     }
+
+    if is_binary(turn_text) and turn_text != "" do
+      Map.put(base, :turn_text, turn_text)
+    else
+      base
+    end
   end
 
   def round_session_context(context) when is_map(context), do: context
   def round_session_context(_context), do: %{}
+
+  defp extract_message_text(%{"content" => content}), do: extract_content_text(content)
+  defp extract_message_text(%{content: content}), do: extract_content_text(content)
+  defp extract_message_text(%{"text" => text}) when is_binary(text), do: text
+  defp extract_message_text(%{text: text}) when is_binary(text), do: text
+  defp extract_message_text(_), do: nil
+
+  defp extract_content_text(text) when is_binary(text), do: text
+
+  defp extract_content_text(blocks) when is_list(blocks) do
+    blocks
+    |> Enum.map(fn
+      %{"type" => "text", "text" => text} when is_binary(text) -> text
+      %{type: "text", text: text} when is_binary(text) -> text
+      %{"text" => text} when is_binary(text) -> text
+      %{text: text} when is_binary(text) -> text
+      text when is_binary(text) -> text
+      _ -> nil
+    end)
+    |> Enum.reject(&is_nil/1)
+    |> case do
+      [] -> nil
+      parts -> Enum.join(parts, "\n")
+    end
+  end
+
+  defp extract_content_text(_), do: nil
 
   # Only the Conversation owner supplies these Task flags. Mixed sources
   # must not select the direct Worker profile.
@@ -771,7 +820,7 @@ defmodule SalixAgent.RoundConfig do
             is_nil(runtime_config[:inspector_policy]) and
             is_nil(SalixAgent.ToolPolicy.system_prompt(role, runtime_config.prompts)) and
             Enum.all?(skill_projection.skills, &(&1[:builtin_package?] == true)) and
-            SalixAgent.GroupTriagePolicy.skills_visible?(disclosure_context) and
+            SalixAgent.ToolPolicy.skills_visible?(disclosure_context) and
             platform_tools_only?(disclosure["tools"], mcp_entries)
 
         {visible_im_providers, visible_unknown_im_providers, system_prompt, miniskill_projection,
@@ -820,7 +869,7 @@ defmodule SalixAgent.RoundConfig do
               end
 
             miniskills =
-              if SalixAgent.GroupTriagePolicy.skills_visible?(disclosure_context) do
+              if SalixAgent.ToolPolicy.skills_visible?(disclosure_context) do
                 skill_projection
               else
                 %{revision: skill_projection_revision, skills: [], paths: %{}}
@@ -1059,6 +1108,7 @@ defmodule SalixAgent.RoundConfig do
          }
          |> Map.put(:cross_swarm_ask, false)
          |> Map.put(:cmft_workspace, false)
+         |> Map.put(:standard_cft_swarm, false)
 
   defp isolate_group_flags(flags, _policy), do: flags
 

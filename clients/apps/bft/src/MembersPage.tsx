@@ -1,3 +1,4 @@
+import { creditAmount, creditInput, parseCreditInput } from "./billingView";
 import { Button } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
 import { Dropdown } from "@comma/ui/components/dropdown";
@@ -20,7 +21,6 @@ import { ErrorState, Skeleton } from "./states";
 
 const t = messages.members;
 
-const MICRO_CREDITS_PER_USD = 1_000_000;
 const DEFAULT_MEMBER_CAP_CREDITS = 80_000_000;
 const MAX_CAP_CREDITS = 9_000_000_000_000_000;
 const UNBINDABLE_STATUSES = new Set([
@@ -59,17 +59,6 @@ type Pending =
 
 export const memberName = (member: BftMember) =>
   member.name ?? member.email ?? member.mobile ?? t.unnamed;
-
-function formatCreditsUsd(credits: number): string {
-  const usd = credits / MICRO_CREDITS_PER_USD;
-  const isWhole = credits % MICRO_CREDITS_PER_USD === 0;
-  return new Intl.NumberFormat(undefined, {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: isWhole ? 0 : 2,
-    maximumFractionDigits: 2,
-  }).format(usd);
-}
 
 function formatResetDate(iso: string | null | undefined): string | undefined {
   if (!iso) return undefined;
@@ -362,7 +351,7 @@ function TeamPoolStrip({ pool }: { pool: BftTeamPoolSummary }) {
   const remaining = pool.remaining_credits ?? 0;
   const percent = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
   const resetDate = formatResetDate(pool.period_end);
-  const perSeatLabel = formatCreditsUsd(pool.credits_per_seat);
+  const perSeatLabel = creditAmount(pool.credits_per_seat);
   const overSeats =
     pool.over_purchased_seats ||
     (pool.purchased_seats > 0 && pool.member_count > pool.purchased_seats);
@@ -388,18 +377,15 @@ function TeamPoolStrip({ pool }: { pool: BftTeamPoolSummary }) {
                   ? t.poolFormula(
                       perSeatLabel,
                       pool.purchased_seats,
-                      formatCreditsUsd(total)
+                      creditAmount(total)
                     )
-                  : t.poolTotal(formatCreditsUsd(total))}
+                  : t.poolTotal(creditAmount(total))}
               </span>
               <span aria-hidden="true" className="bft-pool-strip-sep">
                 ·
               </span>
               <span>
-                {t.poolUsedRemaining(
-                  formatCreditsUsd(used),
-                  formatCreditsUsd(remaining)
-                )}
+                {t.poolUsedRemaining(creditAmount(used), creditAmount(remaining))}
               </span>
             </>
           ) : hasSeats ? (
@@ -714,7 +700,7 @@ function MemberRow({
               <div className="bft-member-usage-cell">
                 <div className="bft-member-cap-row">
                   <span className="bft-member-usage-numbers">
-                    {formatCreditsUsd(usedCredits)} / {formatCreditsUsd(capCredits)}
+                    {creditAmount(usedCredits)} / {creditAmount(capCredits)}
                   </span>
                   {ws?.cap_is_custom ? (
                     <span className="bft-tag">{t.capCustomTag}</span>
@@ -860,25 +846,15 @@ function AdjustCreditCapDialog({
 }) {
   const currentCapCredits = member.team_workspace?.cap_credits ?? defaultCapCredits;
   const usedCredits = member.team_workspace?.used_credits ?? 0;
-  const [dollars, setDollars] = useState(() =>
-    String(currentCapCredits / MICRO_CREDITS_PER_USD)
-  );
+  const [credits, setCredits] = useState(() => creditInput(currentCapCredits));
 
   const submit = () => {
-    const trimmed = dollars.trim();
-    const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(trimmed);
-    if (!match) {
+    const parsed = parseCreditInput(credits);
+    if (typeof parsed !== "number" || parsed > MAX_CAP_CREDITS) {
       onInvalid(t.capInvalid);
       return;
     }
-    const whole = BigInt(match[1]!);
-    const frac = BigInt((match[2] ?? "").padEnd(6, "0"));
-    const microCreditsBig = whole * 1_000_000n + frac;
-    if (microCreditsBig > BigInt(MAX_CAP_CREDITS)) {
-      onInvalid(t.capInvalid);
-      return;
-    }
-    onSave(Number(microCreditsBig));
+    onSave(parsed);
   };
 
   return (
@@ -897,7 +873,7 @@ function AdjustCreditCapDialog({
           disabled: busy,
         },
       ]}
-      description={t.capDialogBody(memberName(member), formatCreditsUsd(usedCredits))}
+      description={t.capDialogBody(memberName(member), creditAmount(usedCredits))}
       isDismissable={!busy}
       isOpen
       onOpenChange={(open) => {
@@ -912,17 +888,17 @@ function AdjustCreditCapDialog({
           disabled={busy}
           label={t.capLabel}
           min="0"
-          name="cap_usd"
-          onChange={(event) => setDollars(event.target.value)}
+          name="cap_credits"
+          onChange={(event) => setCredits(event.target.value)}
           placeholder={t.capPlaceholder}
-          step="1"
+          step="0.001"
           type="number"
-          value={dollars}
+          value={credits}
           wrapperClassName="bft-form-field"
         />
         <p className="bft-dialog-note">
           <button className="bft-link" disabled={busy} onClick={onReset} type="button">
-            {t.capResetDefault(formatCreditsUsd(defaultCapCredits))}
+            {t.capResetDefault(creditAmount(defaultCapCredits))}
           </button>
         </p>
         <DialogError message={error} />

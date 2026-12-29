@@ -257,6 +257,7 @@ public final class LiveControlExecutor: @unchecked Sendable {
     private let stateLock = NSLock()
     private var _acting = false
     private var _userTakenOver = false, _stopped = false, ring: [String] = [], ringHead = 0, ringSet: Set<String> = []
+    private var cancelledActionRing: [String] = [], cancelledActionHead = 0, cancelledActionSet: Set<String> = []
     private enum WarmUpState { case idle, warmed([LiveControlWindowInfo]), consumed }
     private var warmUpState: WarmUpState = .idle
     private var lastObserved: ObservedFrame?, lastGeomKey: GeomKey?, effectiveGeomGen = 0, observationGen: UInt64 = 0
@@ -286,6 +287,7 @@ public final class LiveControlExecutor: @unchecked Sendable {
             if _acting && !isScroll {
                 _userTakenOver = true; warmUpState = .consumed
                 ocrTimeoutStreaks.removeAll(); ocrCooldownUntilMs.removeAll()
+                cancelledActionRing.removeAll(); cancelledActionHead = 0; cancelledActionSet.removeAll()
                 return true
             }
             observationGen &+= 1; lastObserved = nil; if case .warmed = warmUpState { warmUpState = .consumed }; return false
@@ -293,12 +295,38 @@ public final class LiveControlExecutor: @unchecked Sendable {
         if takeover { axDiff?.reset(); ocrRecognizer?.clearCache(); frameSource.stopCapture(); cursorSink.reset(); inputSink.cleanupOnStop() }
         else { ocrRecognizer?.clearCache(); frameSource.invalidateObservedPatch() }
     }
+    public func cancelAction(id: String) {
+        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        stateLock.withLock {
+            if cancelledActionSet.contains(id) { return }
+            if cancelledActionRing.count < Self.idempotencyCapacity {
+                cancelledActionRing.append(id)
+            } else {
+                cancelledActionSet.remove(cancelledActionRing[cancelledActionHead])
+                cancelledActionRing[cancelledActionHead] = id
+                cancelledActionHead = (cancelledActionHead + 1) % Self.idempotencyCapacity
+            }
+            cancelledActionSet.insert(id)
+        }
+    }
+    public func isActionCancelled(_ id: String) -> Bool {
+        guard !id.isEmpty else { return false }
+        return stateLock.withLock { cancelledActionSet.contains(id) }
+    }
     public func triggerUserTakeover() {
-        stateLock.withLock { _userTakenOver = true; warmUpState = .consumed; ocrTimeoutStreaks.removeAll(); ocrCooldownUntilMs.removeAll() }
+        stateLock.withLock {
+            _userTakenOver = true; warmUpState = .consumed
+            ocrTimeoutStreaks.removeAll(); ocrCooldownUntilMs.removeAll()
+            cancelledActionRing.removeAll(); cancelledActionHead = 0; cancelledActionSet.removeAll()
+        }
         axDiff?.reset(); ocrRecognizer?.clearCache(); frameSource.stopCapture(); cursorSink.reset(); inputSink.cleanupOnStop()
     }
     public func stop() {
-        stateLock.withLock { _stopped = true; warmUpState = .consumed; ocrTimeoutStreaks.removeAll(); ocrCooldownUntilMs.removeAll() }
+        stateLock.withLock {
+            _stopped = true; warmUpState = .consumed
+            ocrTimeoutStreaks.removeAll(); ocrCooldownUntilMs.removeAll()
+            cancelledActionRing.removeAll(); cancelledActionHead = 0; cancelledActionSet.removeAll()
+        }
         axDiff?.reset(); ocrRecognizer?.clearCache(); frameSource.stopCapture(); cursorSink.reset(); inputSink.cleanupOnStop()
     }
     public static func computeCropRect(request: LiveControlFrameRequest, activeWindow: LiveControlWindowInfo?, displayBounds: CGRect) -> CGRect {
@@ -485,6 +513,10 @@ public final class LiveControlExecutor: @unchecked Sendable {
         }
         if let blocked = checkPreconditions() { axDiff?.reset(); return finish(.rejected, blocked) }
         guard recordActionID(act.actionID) else { return finish(.rejected, "duplicate_action_id") }
+        if isActionCancelled(act.actionID) {
+            let totalSteps: Int? = if case let .batch(steps) = act.action { steps.count } else { nil }
+            return finish(.rejected, "cancelled", completedSteps: totalSteps != nil ? 0 : nil, totalSteps: totalSteps)
+        }
         let (obs, obsGen) = stateLock.withLock { (lastObserved, observationGen) }
         if act.action.isWindowScoped, act.expectedFrameSeq == nil { return finish(.rejected, "stale_target") }
         if let expSeq = act.expectedFrameSeq, obs?.frameSeq != expSeq { return finish(.rejected, "stale_target") }
@@ -523,7 +555,12 @@ public final class LiveControlExecutor: @unchecked Sendable {
             batchPid = win.pid
             return win
         }
-        let guardFn: () -> String? = { [weak self] in self?.checkPreconditions() }; var snapped: LiveControlSnappedAX?
+        let guardFn: () -> String? = { [weak self] in
+            guard let self else { return "user_takeover" }
+            if let blocked = self.checkPreconditions() { return blocked }
+            if self.isActionCancelled(act.actionID) { return "cancelled" }
+            return nil
+        }; var snapped: LiveControlSnappedAX?
         func verify(_ point: CGPoint, in win: LiveControlWindowInfo) throws {
             guard win.bounds.insetBy(dx: -Self.snapRadiusPt, dy: -Self.snapRadiusPt).contains(point) else { throw LiveControlRejectedError("stale_target") }
         }
@@ -692,7 +729,7 @@ public final class LiveControlExecutor: @unchecked Sendable {
                 pendingScreenBaseline = nil
                 try await executeWaitUntil(
                     condition: condition, text: text, timeoutMs: timeoutMs,
-                    screenBaseline: base, enforcePid: inBatch, expectedPid: batchPid
+                    screenBaseline: base, enforcePid: inBatch, expectedPid: batchPid, actionID: act.actionID
                 )
             case .point, .batch:
                 throw LiveControlRejectedError("unsupported_action")
@@ -741,6 +778,16 @@ public final class LiveControlExecutor: @unchecked Sendable {
                             return finish(.unknown, blocked, snapped, movedPt, nil, nil, nil, completedSteps: completed, totalSteps: steps.count)
                         }
                         return finish(.rejected, blocked, snapped, movedPt, nil, nil, nil, completedSteps: 0, totalSteps: steps.count)
+                    }
+                    if isActionCancelled(act.actionID) {
+                        if completed > 0 {
+                            batchPartialReason = "cancelled"
+                            batchCompletedSteps = completed
+                            batchTotalSteps = steps.count
+                            effectProbe = nil
+                            break
+                        }
+                        return finish(.rejected, "cancelled", snapped, movedPt, nil, nil, nil, completedSteps: 0, totalSteps: steps.count)
                     }
                     if idx + 1 < steps.count,
                        case .waitUntil(condition: .screenChanged, _, _) = steps[idx + 1] {
@@ -802,7 +849,7 @@ public final class LiveControlExecutor: @unchecked Sendable {
         let postTs = frameSource.captureClockMs ?? clock.nowMs()
         ocrRecognizer?.clearCache()
         var piggyback: LiveControlFrame?
-        if let afterMs = act.returnFrameAfterMs, checkPreconditions() == nil {
+        if batchPartialReason != "cancelled", let afterMs = act.returnFrameAfterMs, checkPreconditions() == nil {
             let delay = min(300, max(0, afterMs))
             if case let .frame(frame) = await requestFrame(LiveControlFrameRequest(
                 crop: defaultCrop, maxWidth: defaultMaxWidth, quality: defaultQuality,
@@ -829,12 +876,17 @@ public final class LiveControlExecutor: @unchecked Sendable {
               let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
         return LiveControlAppleVisionOCR.computeThumbnail32x32(cgImage: img)
     }
+    private func checkWaitBlocked(actionID: String?) -> String? {
+        if let blocked = checkPreconditions() { return blocked }
+        if let actionID, isActionCancelled(actionID) { return "cancelled" }
+        return nil
+    }
     private func executeWaitUntil(
         condition: LiveControlWaitCondition, text: String?, timeoutMs: Int,
         screenBaseline: (seq: UInt64, jpeg: Data, thumb: [UInt8]?)? = nil,
-        enforcePid: Bool = false, expectedPid: pid_t? = nil
+        enforcePid: Bool = false, expectedPid: pid_t? = nil, actionID: String? = nil
     ) async throws {
-        if let blocked = checkPreconditions() { throw LiveControlRejectedError(blocked) }
+        if let blocked = checkWaitBlocked(actionID: actionID) { throw LiveControlRejectedError(blocked) }
         let clampedMs = min(2000, max(100, timeoutMs))
         switch condition {
         case .screenChanged:
@@ -882,12 +934,13 @@ public final class LiveControlExecutor: @unchecked Sendable {
                 }
             }
             while true {
-                if let blocked = checkPreconditions() { throw LiveControlRejectedError(blocked) }
+                if let blocked = checkWaitBlocked(actionID: actionID) { throw LiveControlRejectedError(blocked) }
                 _ = try checkPidBinding()
                 if let next = try? await frameSource.captureFrame(
                     cropRect: cropRect, maxWidth: defaultMaxWidth, quality: defaultQuality,
                     minFrameSeq: startSeq + 1, minCaptureTsMs: nil, timeoutMs: pollStepMs, idleGraceMs: 0
                 ), next.frameSeq > startSeq {
+                    if let blocked = checkWaitBlocked(actionID: actionID) { throw LiveControlRejectedError(blocked) }
                     _ = try checkPidBinding()
                     let changed: Bool
                     if let st = startThumb, let nt = Self.thumbnail32(from: next.jpegData) {
@@ -900,6 +953,7 @@ public final class LiveControlExecutor: @unchecked Sendable {
                     if changed { return }
                     startSeq = next.frameSeq
                 }
+                if let blocked = checkWaitBlocked(actionID: actionID) { throw LiveControlRejectedError(blocked) }
                 let remaining = deadline - clock.nowMs()
                 if remaining <= 0 { throw LiveControlRejectedError("wait_timeout") }
                 await clock.sleep(ms: Int(min(Int64(pollStepMs), remaining)))
@@ -908,13 +962,14 @@ public final class LiveControlExecutor: @unchecked Sendable {
             guard let axDiff else { throw LiveControlRejectedError("wait_timeout") }
             let needle = text!.lowercased()
             while true {
-                if let blocked = checkPreconditions() { throw LiveControlRejectedError(blocked) }
+                if let blocked = checkWaitBlocked(actionID: actionID) { throw LiveControlRejectedError(blocked) }
                 let activeWin = try checkPidBinding()
                 if let win = activeWin, !win.isExcluded,
                    let scan = await axDiff.scanLabelsAsync(
                        window: win, cropRect: win.bounds, deadlineMs: clock.nowMs() + LiveControlAXDiff.budgetMs,
-                       isCancelled: { [weak self] in self?.checkPreconditions() != nil }
+                       isCancelled: { [weak self] in self?.checkWaitBlocked(actionID: actionID) != nil }
                    ) {
+                    if let blocked = checkWaitBlocked(actionID: actionID) { throw LiveControlRejectedError(blocked) }
                     _ = try checkPidBinding()
                     let hasMatch = scan.labels.contains { $0.lowercased().contains(needle) }
                     if condition == .axContains && hasMatch {
@@ -924,6 +979,7 @@ public final class LiveControlExecutor: @unchecked Sendable {
                         return
                     }
                 }
+                if let blocked = checkWaitBlocked(actionID: actionID) { throw LiveControlRejectedError(blocked) }
                 let remaining = deadline - clock.nowMs()
                 if remaining <= 0 { throw LiveControlRejectedError("wait_timeout") }
                 await clock.sleep(ms: Int(min(Int64(pollStepMs), remaining)))

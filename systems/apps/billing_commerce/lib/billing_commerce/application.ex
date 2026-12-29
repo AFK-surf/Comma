@@ -13,6 +13,10 @@ defmodule BillingCommerce.Application do
         []
       end
 
+    children = [
+      {SystemsRuntime.TaskSupervisor, name: BillingCommerce.AutoTopupTaskSupervisor} | children
+    ]
+
     SystemsRuntime.Supervisor.start_link(children,
       strategy: :one_for_one,
       name: BillingCommerce.Supervisor

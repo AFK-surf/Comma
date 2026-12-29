@@ -155,8 +155,8 @@ describe("MembersPage team workspace contract A", () => {
     );
 
     const strip = screen.getByTestId("bft-team-pool-strip");
-    expect(within(strip).getByText(/\$480/)).toBeInTheDocument();
-    expect(within(strip).getByText(/\$62\.50/)).toBeInTheDocument();
+    expect(within(strip).getByText(/480,000 credits/)).toBeInTheDocument();
+    expect(within(strip).getByText(/62,500 credits/)).toBeInTheDocument();
     expect(
       within(strip).getByText(/CFT group chat usage is billed separately/)
     ).toBeInTheDocument();
@@ -241,15 +241,15 @@ describe("MembersPage team workspace contract A", () => {
 
     const strip = screen.getByTestId("bft-team-pool-strip");
     expect(
-      within(strip).getByText(/6 purchased seats \(\$80 \/ seat\)/)
+      within(strip).getByText(/6 purchased seats \(80,000 credits \/ seat\)/)
     ).toBeInTheDocument();
-    expect(within(strip).queryByText(/\$0/)).not.toBeInTheDocument();
+    expect(within(strip).queryByText(/^0 credits/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Adjust" })).not.toBeInTheDocument();
     // Non-admin viewing another member with `team_workspace: null` shows `—`, never `Not bound`.
     expect(screen.queryByText("Not bound")).not.toBeInTheDocument();
   });
 
-  it("rejects empty cap input instead of saving $0 and converts valid USD to micro-credits", async () => {
+  it("rejects empty cap input instead of saving $0 and converts displayed credits to micro-credits", async () => {
     const user = userEvent.setup();
     const adjustCreditCap = vi
       .fn()
@@ -272,7 +272,7 @@ describe("MembersPage team workspace contract A", () => {
     await user.click(within(dialog).getByRole("button", { name: "Save cap" }));
     expect(adjustCreditCap).not.toHaveBeenCalled();
 
-    await user.type(input, "125.5");
+    await user.type(input, "125500");
     await user.click(within(dialog).getByRole("button", { name: "Save cap" }));
     expect(adjustCreditCap).toHaveBeenCalledWith("usr_owner", {
       cap_credits: 125_500_000,
@@ -386,7 +386,7 @@ describe("MembersPage pool without purchased seats", () => {
     renderMembers({ ...t3AdminFixtureRaw, team_workspace_pool: directPool });
 
     const strip = screen.getByTestId("bft-team-pool-strip");
-    expect(within(strip).getByText("$8,000 active")).toBeInTheDocument();
+    expect(within(strip).getByText("8,000,000 credits active")).toBeInTheDocument();
     expect(within(strip).queryByText(/seat/)).not.toBeInTheDocument();
   });
 
@@ -403,7 +403,7 @@ describe("MembersPage pool without purchased seats", () => {
     });
 
     const strip = screen.getByTestId("bft-team-pool-strip");
-    expect(within(strip).getByText("$2,480 active")).toBeInTheDocument();
+    expect(within(strip).getByText("2,480,000 credits active")).toBeInTheDocument();
     expect(within(strip).queryByText(/×/)).not.toBeInTheDocument();
   });
 

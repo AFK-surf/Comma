@@ -134,15 +134,23 @@ defmodule SalixLlm.Transcribe do
 
     run_chunker.(
       fn chunks ->
-        with {:ok, duration_seconds} <- source_duration_seconds(chunks),
-             {:ok, transcript, chunk_manifest} <-
-               transcribe_chunks_with_manifest(cfg, chunks, prompt, opts) do
-          {:ok,
-           %{
-             transcript: transcript,
-             duration_seconds: duration_seconds,
-             chunks: chunk_manifest
-           }}
+        with {:ok, duration_seconds} <- source_duration_seconds(chunks) do
+          transcribe = fn ->
+            with {:ok, transcript, chunk_manifest} <-
+                   transcribe_chunks_with_manifest(cfg, chunks, prompt, opts) do
+              {:ok,
+               %{
+                 transcript: transcript,
+                 duration_seconds: duration_seconds,
+                 chunks: chunk_manifest
+               }}
+            end
+          end
+
+          case opts[:around_transcription] do
+            nil -> transcribe.()
+            around -> around.(duration_seconds, transcribe)
+          end
         end
       end,
       Keyword.take(opts, [
@@ -315,6 +323,8 @@ defmodule SalixLlm.Transcribe do
         complete_content(resp)
 
       {:ok, %{status: status, body: resp}} ->
+        # The platform's transcription tier pays for this account.
+        SalixAgent.PlatformServiceAccount.report("asr", status, resp)
         {:error, {:asr_http, status, preview(resp)}}
 
       {:error, reason} ->

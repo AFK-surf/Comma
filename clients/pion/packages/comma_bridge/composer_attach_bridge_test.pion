@@ -187,15 +187,21 @@ test "P1-301 bridge: local-path chunked upload streams without caching bytes, sy
   debug_assert(r.app.host.core.group_uploads_active() == 0, "in-flight upload aborted")
   debug_assert(find_kept(r.b.more.kept, "path-1") is None, "kept metadata cleared on cancel")
 
-  // 12 files attached at once on home: all 12 admitted in model, throttled to 4 active in core
-  let batch : Array[(String, String, String, Int64)] = []
+  // 12 files attached across two threads (8 on home, 4 on c-other): each respects the 8-per-message upload cap, throttled to 4 active + 8 queued in core
+  let batch_home : Array[(String, String, String, Int64)] = []
+  let batch_other : Array[(String, String, String, Int64)] = []
   for i in 0..<12 {
     let p = "/tmp/f-" + i.to_string() + ".zip"
     r.app.host.files.set(p, 4096L)
-    batch.push(("p12-" + i.to_string(), "f-" + i.to_string() + ".zip", p, 4096L))
+    if i < 8 {
+      batch_home.push(("p12-" + i.to_string(), "f-" + i.to_string() + ".zip", p, 4096L))
+    } else {
+      batch_other.push(("p12-" + i.to_string(), "f-" + i.to_string() + ".zip", p, 4096L))
+    }
   }
-  r.b.attach_paths("home", batch)
-  debug_assert(signals::untracked(fn() { m.pasted_for("home").items.length() }) == 12, "all 12 files admitted onto home")
+  r.b.attach_paths("home", batch_home)
+  r.b.attach_paths("c-other", batch_other)
+  debug_assert(signals::untracked(fn() { m.pasted_for("home").items.length() }) == 8 && signals::untracked(fn() { m.pasted_for("c-other").items.length() }) == 4, "8 files admitted onto home and 4 onto c-other")
   debug_assert(r.app.host.core.group_uploads_active() == 4 && r.app.host.core.group_uploads_queued() == 8, "core throttles 12 files to 4 active + 8 queued")
 
   // Sign-out aborts all active/queued uploads and clears progress map

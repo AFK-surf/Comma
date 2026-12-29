@@ -227,4 +227,98 @@ foreach ($case in @("inside","outside","unfocused","closed")) {
         ($events -join ",") -cne $expected.TrimEnd(",")) { throw "wrong last column result for $sample" }
   }
 }
+& {
+  # Behavioral check for Invoke-WinVmCases: verifies actual emitted observation IDs, order, and total budget.
+  $scheduled = [Collections.Generic.List[object]]::new()
+  function Invoke-Observation([string]$Number, [int]$Seconds, [string]$Review, [scriptblock]$Body) {
+    $scheduled.Add([pscustomobject]@{ number = $Number; seconds = $Seconds })
+  }
+  Invoke-WinVmCases
+  $expectedIds = @("9032","9119","9166","9053","9071","9079","9002","9105","9110","9126","9156","webview2")
+  $gotIds = @($scheduled | ForEach-Object { $_.number })
+  if (($gotIds -join ",") -cne ($expectedIds -join ",")) {
+    throw "Invoke-WinVmCases row order mismatch: got $($gotIds -join ',')"
+  }
+  $totalSeconds = ($scheduled | Measure-Object -Property seconds -Sum).Sum
+  if ($totalSeconds -gt 745 -or (115 + $totalSeconds) -gt 745) {
+    throw "Invoke-WinVmCases budget $totalSeconds (+115s startup) exceeds 745s"
+  }
+}
+
+& {
+  # Host-independent behavioral checks for Test-HtmlPreview (R-WinWebView2).
+  $fixtureChat = Test-Element Conversation Pane 44 86 520 576
+  $fixtureOpenBtn = Test-Element "Open preview.html" Button 120 260 120 32
+  $fixtureTabNode = Test-Element "preview.html" Tab 600 40 120 28
+  $fixtureCloseBtn = Test-Element "Close preview.html" Button 700 44 20 20
+  $fixtureToggleBtn = Test-Element "Toggle right sidebar" Button 960 44 24 24
+  $fixtureSlot = Test-Element "file-preview-html:att_3" Group 600 86 300 400
+  $fixtureSourceSlot = Test-Element "file-preview-html-source:att_3" Group 600 86 300 400
+  $fixtureOfflineNotice = Test-Element "file-preview-html-offline-notice" Status 600 490 300 24
+  function Start-Sleep($Milliseconds) { $Clock.ElapsedMilliseconds += $Milliseconds }
+  function Read-Tree {}
+  function Focus-Window {}
+  function Window-Info { @{dpi=96} }
+  function Send-Key($Chord) { Record-Input key $Chord }
+  function Open-Task($Name) { if ($Name -ne "docs") { throw "wrong task $Name" }; $script:Nodes = @($fixtureChat, $fixtureOpenBtn) }
+  function Find-DocumentButton($Name) { if ($Name -ne "preview.html") { throw "wrong doc $Name" }; $fixtureOpenBtn }
+  function Read-Count([string]$Key) {
+    if ($Key -eq "preview.html") { return $script:wvReqCount }
+    return 0
+  }
+  function Read-Pixels([string]$SavePng = "") {
+    $count = if ($script:wvState -eq "mounted" -and $case -ne "blank_pixels") { 90000 }
+      elseif ($script:wvState -eq "closed" -and $case -eq "stale_pixels_after_close") { 90000 }
+      else { 0 }
+    $script:Pixels = [pscustomobject]@{ _c = $count } | Add-Member -MemberType ScriptMethod -Name Region -Value {
+      param($x,$y,$w,$h,$r,$g,$b,$t)
+      @($this._c, $x, $y, $w, $h)
+    } -PassThru
+    $null
+  }
+  function Save-Frame($Label) {
+    if ($Label -eq "mounted" -and $case -eq "late_notice_on_mounted") {
+      $script:Nodes += $fixtureOfflineNotice
+    }
+    $null = Read-Pixels
+    $Row.screenshots.Add("webview2-$Label")
+  }
+  function Press-Node($Node, $Kind = "left", $Pause = 0) {
+    Record-Input $Kind $Node.name
+    if ($Node -eq $fixtureOpenBtn) {
+      if ($case -ne "no_request_delta") { $script:wvReqCount += 1 }
+      $script:wvState = "mounted"
+      if ($case -eq "source_fallback") { $script:Nodes = @($fixtureChat, $fixtureSourceSlot) }
+      elseif ($case -eq "offline_notice") { $script:Nodes = @($fixtureChat, $fixtureTabNode, $fixtureCloseBtn, $fixtureSlot, $fixtureOfflineNotice) }
+      elseif ($case -eq "missing_close_button") { $script:Nodes = @($fixtureChat, $fixtureTabNode, $fixtureToggleBtn, $fixtureSlot) }
+      else { $script:Nodes = @($fixtureChat, $fixtureTabNode, $fixtureCloseBtn, $fixtureToggleBtn, $fixtureSlot) }
+    } elseif ($Node -eq $fixtureCloseBtn) {
+      $script:wvState = "closed"
+      if ($case -eq "stuck_slot") { $script:Nodes = @($fixtureChat, $fixtureSlot) }
+      elseif ($case -eq "tab_still_open") { $script:Nodes = @($fixtureChat, $fixtureTabNode, $fixtureCloseBtn) }
+      elseif ($case -eq "post_notice") { $script:Nodes = @($fixtureChat, $fixtureOfflineNotice) }
+      else { $script:Nodes = @($fixtureChat) }
+    } elseif ($Node -eq $fixtureToggleBtn) {
+      # Collapsing the sidebar hides nodes visually, but missing_close_button must still end blocked.
+      $script:wvState = "closed"
+      $script:Nodes = @($fixtureChat)
+    }
+  }
+  foreach ($case in @(
+    "ok", "no_request_delta", "source_fallback", "offline_notice",
+    "late_notice_on_mounted", "blank_pixels", "missing_close_button",
+    "stuck_slot", "stale_pixels_after_close", "tab_still_open", "post_notice"
+  )) {
+    $Clock = @{ElapsedMilliseconds=0L}
+    $script:wvState = "idle"
+    $script:wvReqCount = 1
+    $script:Nodes = @()
+    Invoke-Observation "webview2" 45 "test" { Test-HtmlPreview }
+    if ($Result.issue -cne "webview2") { throw "expected issue='webview2', got $($Result.issue)" }
+    $want = if ($case -eq "ok") { "observed" }
+      elseif ($case -in @("no_request_delta", "source_fallback", "offline_notice", "missing_close_button")) { "blocked" }
+      else { "mismatch" }
+    if ($Result.outcome -cne $want) { throw "wrong webview2 outcome for $case : got $($Result.outcome), want $want" }
+  }
+}
 Write-Output "winvm-btier-check-ok"

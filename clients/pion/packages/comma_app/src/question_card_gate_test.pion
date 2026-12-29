@@ -165,3 +165,64 @@ test "Question card: Other chosen with no words sends no `other` beside the pick
   let s3 = comma_app_state::card_other_typed(s2, "  also e2e ")
   debug_assert(comma_app_state::question_other(s3) == Some("also e2e"), "written: its words, trimmed")
 }
+
+test "Question card: scrolling up to a historical open question while empty composer is focused neither steals focus nor hijacks scroll" {
+  let q_old = comma_app_state::Card::Question("q-old", "Earlier open question?", [
+    comma_app_state::Choice::{ id: "a", label: "Option A", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "b", label: "Option B", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: true })
+  let msgs : Array[comma_app_state::Message] = []
+  let base_at = comma_app_state::fixture_now_ms - 86400000L
+  for i in 0..<80 {
+    let at = base_at + i.to_int64() * 300000L
+    if i == 30 {
+      msgs.push(comma_app_state::Message::{ id: "m-\{i}", from: "Comma", at_ms: at, parts: [comma_app_state::Part::Card(q_old)] })
+    } else if i % 2 == 0 {
+      msgs.push(comma_app_state::Message::{ id: "u-\{i}", from: "", at_ms: at, parts: [comma_app_state::Part::Said("Message \{i}")] })
+    } else {
+      msgs.push(comma_app_state::Message::{ id: "a-\{i}", from: "Comma", at_ms: at, parts: [comma_app_state::Part::Markdown("Reply \{i}\n\nLine two of reply \{i} to give the thread realistic height.")] })
+    }
+  }
+  let m = comma_app_state::AppModel::new(chat=msgs)
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let made : Array[view::Scroll] = []
+  thread_scroll_probe[0] = Some(fn(sc : view::Scroll) { made.push(sc) })
+  let tree_ref : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    tree_ref.v = Some(root.tree)
+    app_root(root, m)
+  }, w=1200.0, h=860.0, scale=2.0, theme=comma_ui::ui_theme, platform=1)
+  t.run_shown(600.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.frame()
+  let sc = made[made.length() - 1]
+  let tree = match tree_ref.v { Some(tr) => tr; None => panic("no tree") }
+  let composer_fid = tree.focused_now().0
+  debug_assert(composer_fid is Some(_), "composer focused before scrolling up")
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let cx = area.rect.0 + area.rect.2 * 0.5
+  let cy = area.rect.1 + area.rect.3 * 0.5
+  let mut prev_dist = sc.most() - sc.drawn_now()
+  let mut saw_question = false
+  for _ in 0..<180 {
+    let now = t.taken_at()
+    tree.wheel_at(cx, cy, 0.0, -30.0, view::wheel_fingers, now) |> ignore
+    t.frame()
+    let dist = sc.most() - sc.drawn_now()
+    let ddist = dist - prev_dist
+    debug_assert(ddist >= -2.0 && ddist <= 60.0, "upward scroll must stay monotonic without focus-hijack jump (ddist=\{ddist})")
+    prev_dist = dist
+    if shows(t, "Earlier open question?") {
+      saw_question = true
+    }
+    if sc.drawn_now() <= 1.0 {
+      break
+    }
+  }
+  debug_assert(saw_question, "scrolled past historical open QuestionCard")
+  debug_assert(tree.focused_now().0 == composer_fid, "historical open QuestionCard must not steal focus from composer while scrolled up")
+  thread_scroll_probe[0] = None
+  t.dispose()
+}

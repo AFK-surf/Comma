@@ -98,6 +98,260 @@ fn resources_dir(w : World) -> String {
 /// The resources of a package whose executable is in `dir` (`resources_dir`): `dir/../Resources` (a macOS app bundle)
 /// or `dir/resources` (the Linux tarball, the Windows install), whichever holds the package's fonts or build.json; ""
 /// where neither does (the program run where it was built).
+///|
+/// ASCII case-insensitive equality against an already-lowercase literal.
+fn ascii_eq_lower(s : String, start : Int, end : Int, lower_target : String) -> Bool {
+  if end - start != lower_target.length() {
+    return false
+  }
+  for j in 0..<lower_target.length() {
+    let mut c = s.code_unit_at(start + j).to_int()
+    if c >= 65 && c <= 90 { c = c + 32 }
+    if c != lower_target.code_unit_at(j).to_int() {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Mirrors `systems/station/src/connector/computer-use-paths.ts:isWindowsNamedPipePath`:
+/// accepts only local `\\.\pipe\<safe-name>` (`[a-zA-Z0-9._-]+`, <= 250 chars),
+/// rejecting invalid strings, remote UNC hosts, and path traversal.
+pub fn is_windows_named_pipe_path(value : String) -> Bool {
+  let s = value.trim()
+  let n = s.length()
+  // "\\.\pipe\" is 9 code units; max length is 250.
+  if n <= 9 || n > 250 {
+    return false
+  }
+  let prefix = "\\\\.\\pipe\\"
+  for i in 0..<9 {
+    if s.code_unit_at(i).to_int() != prefix.code_unit_at(i).to_int() {
+      return false
+    }
+  }
+  for i in 9..<n {
+    let c = s.code_unit_at(i).to_int()
+    let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 45
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Mirrors `systems/station/src/connector/live-control-windows.ts:isCuaDriverPath`:
+/// rejects legacy Cua Driver executables and companion binaries so they can never pass as QCC driver.
+pub fn is_cua_driver_basename(path : String) -> Bool {
+  let drv = path.trim()
+  let n = drv.length()
+  let mut start = 0
+  for i in 0..<n {
+    let c = drv.code_unit_at(i).to_int()
+    if c == 47 || c == 92 { start = i + 1 }
+  }
+  ascii_eq_lower(drv, start, n, "cua-driver.exe") ||
+  ascii_eq_lower(drv, start, n, "cua-driver-uia.exe") ||
+  ascii_eq_lower(drv, start, n, "cua-cursor-theme.exe")
+}
+
+///|
+/// Mirrors `systems/station/pion/packages/host_connects/src/live_control_methods.pion:is_allowed_windows_driver_path`:
+/// strict case-insensitive allowlist accepting ONLY canonical `comma-qcc-driver.exe` (rejects `cua-driver*`,
+/// `cua-cursor-theme*`, and arbitrary binary names such as `CUA-DRIVER-x64.EXE` or `not-qcc.exe`).
+pub fn is_allowed_windows_qcc_driver_basename(path : String) -> Bool {
+  let drv = path.trim()
+  let n = drv.length()
+  let mut start = 0
+  for i in 0..<n {
+    let c = drv.code_unit_at(i).to_int()
+    if c == 47 || c == 92 { start = i + 1 }
+  }
+  ascii_eq_lower(drv, start, n, "comma-qcc-driver.exe")
+}
+
+///|
+/// Mirrors `systems/station/native/launcher/src/engine.rs:requested`:
+/// returns true only when `COMMA_STATION_ENGINE` (or `<station_data>/config.json`'s `"engine"` field
+/// when env is unset) explicitly selects `"pion"`. Missing/invalid config or `"node"` returns false.
+pub fn station_engine_is_pion(
+  env_engine : String,
+  config_path : String,
+  read_file : (String) -> Option[String],
+) -> Bool {
+  let raw_eng = if env_engine != "" {
+    env_engine
+  } else {
+    if config_path == "" {
+      return false
+    }
+    match read_file(config_path) {
+      None => return false
+      Some(raw) => match json::parse(raw) {
+        Ok(v) => match v.get_str("engine") {
+          Some(s) => s
+          None => return false
+        }
+        Err(_) => return false
+      }
+    }
+  }
+  let trimmed = raw_eng.trim()
+  ascii_eq_lower(trimmed, 0, trimmed.length(), "pion")
+}
+
+fn path_sep_for(dir : String) -> String {
+  for i in 0..<dir.length() {
+    if dir.code_unit_at(i).to_int() == 92 {
+      return "\\"
+    }
+  }
+  "/"
+}
+
+fn trim_trailing_seps(dir : String) -> String {
+  let mut end = dir.length()
+  while end > 0 {
+    let c = dir.code_unit_at(end - 1).to_int()
+    if c == 47 || c == 92 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  if end == dir.length() {
+    dir
+  } else {
+    let mut out = ""
+    for i in 0..<end {
+      out = out + dir.code_unit_at(i).to_int().unsafe_to_char().to_string()
+    }
+    out
+  }
+}
+
+fn qcc_is_abs_path(path : String) -> Bool {
+  let n = path.length()
+  if n == 0 {
+    return false
+  }
+  let c0 = path.code_unit_at(0).to_int()
+  if c0 == 47 || c0 == 92 {
+    return true
+  }
+  if n >= 3 {
+    let is_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+    let c1 = path.code_unit_at(1).to_int()
+    let c2 = path.code_unit_at(2).to_int()
+    if is_alpha && c1 == 58 && (c2 == 47 || c2 == 92) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Mirrors `systems/station/native/launcher/src/data.rs:var("CONFIG")` + `engine.rs:requested` +
+/// `local_station.pion:447-458` (Launcher runs with `cwd = station_data_dir`, so relative config paths
+/// resolve against `station_data_dir`).
+pub fn resolve_station_config_path(
+  station_data_dir : String,
+  cfg_env : String,
+  ember_env : String,
+) -> String {
+  let base = trim_trailing_seps(station_data_dir.trim())
+  let sep = path_sep_for(base)
+  let raw = if cfg_env.trim() != "" {
+    cfg_env.trim()
+  } else if ember_env.trim() != "" {
+    ember_env.trim()
+  } else {
+    ""
+  }
+  if raw == "" {
+    if base == "" { "config.json" } else { base + sep + "config.json" }
+  } else if qcc_is_abs_path(raw) || base == "" {
+    raw
+  } else {
+    base + sep + raw
+  }
+}
+
+///|
+/// Pure Windows QCC daemon readiness probe aligned with both station engines:
+/// - Node station (`station_engine_pion=false`, `systems/station/src/connector/live-control-windows.ts:158-194`,
+///   where `connector.ts:469` does not inject `probeExternalPipe` in production):
+///   1. If `COMMA_QCC_PIPE` is non-empty and not a valid local Windows Named Pipe (`\\.\pipe\...`), fail closed
+///      (false) before looking up any driver.
+///   2. If `COMMA_QCC_DRIVER` is non-empty, reject Cua Driver/companion basenames and require the explicit file to
+///      exist (fail closed without falling back to bundled drivers).
+///   3. Otherwise require bundled `comma-qcc-driver.exe` strictly under `station_dir`
+///      (`node/native/windows/comma-qcc-driver.exe` or `station/comma-qcc-driver.exe`).
+/// - Pion station Wave S6 (`station_engine_pion=true`,
+///   `systems/station/pion/packages/host_connects/src/live_control_methods.pion:224-240,469-542,759-801`):
+///   1. If `COMMA_QCC_DRIVER` is non-empty, require canonical `comma-qcc-driver.exe` (case-insensitive) AND file
+///      existence; missing or rejected names (e.g. `CUA-DRIVER-x64.EXE`, `not-qcc.exe`) fail closed even if an
+///      explicit pipe probes live.
+///   2. If `COMMA_QCC_PIPE` is non-empty, require a valid local Named Pipe AND an active listener via `probe_pipe`
+///      (offline pipe fails closed even when a driver exists, preserving Skydive fallback; live external pipe
+///      without an explicit driver succeeds even without a bundled driver).
+///   3. Otherwise require bundled `comma-qcc-driver.exe` beside `comma-station-pion.exe` under `station_dir`
+///      (`station/native/windows/comma-qcc-driver.exe` or `station/comma-qcc-driver.exe`).
+pub fn windows_qcc_driver_ready(
+  explicit_driver : String,
+  explicit_pipe : String,
+  station_dir : String,
+  file_exists : (String) -> Bool,
+  station_engine_pion~ : Bool = false,
+  probe_pipe~ : (String) -> Bool = fn(_p : String) -> Bool { false },
+) -> Bool {
+  let pipe = explicit_pipe.trim()
+  let drv = explicit_driver.trim()
+  if station_engine_pion {
+    if drv != "" {
+      if !is_allowed_windows_qcc_driver_basename(drv) || !file_exists(drv) {
+        return false
+      }
+    }
+    if pipe != "" {
+      if !is_windows_named_pipe_path(pipe) {
+        return false
+      }
+      return probe_pipe(pipe)
+    }
+    if drv != "" {
+      return true
+    }
+    let base = trim_trailing_seps(station_dir.trim())
+    if base == "" {
+      return false
+    }
+    let sep = path_sep_for(base)
+    let p1 = base + sep + "station" + sep + "native" + sep + "windows" + sep + "comma-qcc-driver.exe"
+    let p2 = base + sep + "station" + sep + "comma-qcc-driver.exe"
+    return file_exists(p1) || file_exists(p2)
+  }
+  if pipe != "" && !is_windows_named_pipe_path(pipe) {
+    return false
+  }
+  if drv != "" {
+    if is_cua_driver_basename(drv) {
+      return false
+    }
+    return file_exists(drv)
+  }
+  let base = trim_trailing_seps(station_dir.trim())
+  if base == "" {
+    return false
+  }
+  let sep = path_sep_for(base)
+  let c1 = base + sep + "node" + sep + "native" + sep + "windows" + sep + "comma-qcc-driver.exe"
+  let c2 = base + sep + "station" + sep + "comma-qcc-driver.exe"
+  file_exists(c1) || file_exists(c2)
+}
+
 pub fn packed_resources(dir : String, exists : (String) -> Bool) -> String {
   for d in [dir + "/../Resources", dir + "/resources"] {
     if exists(d + "/fonts/InterVariable.ttf") || exists(d + "/build.json") {
@@ -145,9 +399,18 @@ pub fn use_fonts(w : World) -> String {
   let mono = pick("COMMA_MONO", "GeistMono-Variable.ttf")
   let ok_ui = inter != "" && ui::face_add(hostapi::face_ui, inter, weight=0)
   let ok_code = mono != "" && ui::face_add(hostapi::face_code, mono, weight=0)
-  // (a font family chosen in Settings › Appearance and let go: Inter again)
+  let _ = comma_ui::apply_default_cjk_face()
+  // (a font family chosen in Settings › Appearance and let go: Inter + default CJK companion again)
   if ok_ui {
-    comma_ui::keep_app_face(fn() { let _ = ui::face_add(hostapi::face_ui, inter, weight=0) })
+    comma_ui::keep_app_face(fn() {
+      let _ = ui::face_add(hostapi::face_ui, inter, weight=0)
+      let _ = comma_ui::apply_default_cjk_face()
+    })
+  } else {
+    comma_ui::keep_app_face(fn() {
+      ui::face_clear(hostapi::face_ui)
+      let _ = comma_ui::apply_default_cjk_face()
+    })
   }
   (if ok_ui { inter } else { "system" }) + " | " + (if ok_code { mono } else { "system" })
 }
@@ -176,6 +439,8 @@ pub struct StartRole {
   main : Bool
   kind : UpdateKind
   velo : Option[VeloCtx]
+  // (Invar's signed feed, where it is asked before the Velopack install's: fixed_layout.pion; "" where it is not)
+  unified : String
 }
 
 ///|
@@ -211,7 +476,7 @@ fn start_role(w : World, opts : Opts, info : BuildInfo, early : EarlyLog, diagno
       report("comma_desktop: another Comma is running")
       return StartPath::StartEnd(3)
     }
-    return StartPath::StartRun(StartRole::{ main: true, kind: UpdateKind::InvarUpdates, velo: None })
+    return StartPath::StartRun(StartRole::{ main: true, kind: UpdateKind::InvarUpdates, velo: None, unified: "" })
   }
   let id = app_id(info)
   // (the main instance, before anything else of the start: one named mutex for the updater and the Electron data
@@ -225,7 +490,7 @@ fn start_role(w : World, opts : Opts, info : BuildInfo, early : EarlyLog, diagno
   }
   if q == 1 {
     // (the main instance's window is up: only hand over; nothing of the install or the data folder is read)
-    return StartPath::StartRun(StartRole::{ main: false, kind: UpdateKind::NoUpdates, velo: None })
+    return StartPath::StartRun(StartRole::{ main: false, kind: UpdateKind::NoUpdates, velo: None, unified: "" })
   }
   let main = true
   let exe = exe_dir(w)
@@ -241,12 +506,12 @@ fn start_role(w : World, opts : Opts, info : BuildInfo, early : EarlyLog, diagno
       if kind == UpdateKind::VelopackLibraryMissing {
         report("comma_desktop: velopack: the updater library is missing (" + exe + "\\" + velo_library_name + ")")
       }
-      return StartPath::StartRun(StartRole::{ main, kind, velo: None })
+      return StartPath::StartRun(StartRole::{ main, kind, velo: None, unified: "" })
     }
   }
   let inst = match install {
     Some(i) => i
-    None => return StartPath::StartRun(StartRole::{ main, kind: UpdateKind::NoUpdates, velo: None })
+    None => return StartPath::StartRun(StartRole::{ main, kind: UpdateKind::NoUpdates, velo: None, unified: "" })
   }
   let dir = data_dir(w, opts, info)
   let drill_text = fs_read(w, dir + "\\velopack-drill.json").unwrap_or("")
@@ -260,7 +525,22 @@ fn start_role(w : World, opts : Opts, info : BuildInfo, early : EarlyLog, diagno
     restart_when_ready: velo_drill_restart(drill_text, same_drill),
   }
   if !main {
-    return StartPath::StartRun(StartRole::{ main: false, kind, velo: None })
+    return StartPath::StartRun(StartRole::{ main: false, kind, velo: None, unified: "" })
+  }
+  // (a drill's own Velopack feed is what it tests: Invar's updater stays out of it)
+  let unified = if drill != "" { "" } else {
+    match unified_feed(info, inst) {
+      Ok(url) => url
+      Err(e) => {
+        report("comma_desktop: updates stay with Velopack: " + e)
+        ""
+      }
+    }
+  }
+  // (a build Invar's updater has on trial never ends for a Velopack candidate: an end before the first frame is a crash
+  // to the updater, which would roll it back)
+  if env_get(w, "INVAR_UPDATER_NONCE").unwrap_or("") != "" {
+    return StartPath::StartRun(StartRole::{ main: true, kind, velo: Some(ctx), unified })
   }
   let restarted = env_get(w, "VELOPACK_RESTART").unwrap_or("") != ""
   // The main mutex is held. A helper can now delay window creation by two minutes.
@@ -270,7 +550,7 @@ fn start_role(w : World, opts : Opts, info : BuildInfo, early : EarlyLog, diagno
   })
   match result {
     VeloStart::VeloEndForUpdate => StartPath::StartEnd(0)
-    VeloStart::VeloGoOn => StartPath::StartRun(StartRole::{ main: true, kind, velo: Some(ctx) })
+    VeloStart::VeloGoOn => StartPath::StartRun(StartRole::{ main: true, kind, velo: Some(ctx), unified })
   }
 }
 
@@ -408,14 +688,24 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let (station_hold, drive_hold) = if !role.main {
     ("loser", "loser")
   } else if handoff_refusal(info.identity, info.channel, opts.channel, opts.data_dir) == "" {
-    let holds = run_electron_handoff(w, desktop_os(), info.channel, app_id(info), place.dir, comma_host::open_secret_store(place), bundled_synch(w, resources_dir(w)), log=say_early, until_ms=handoff_t0 + HANDOFF_RETRY_WINDOW_MS)
+    let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
+    let shared_opener : Option[(Bytes) -> Result[Option[String], String]] = match legacy {
+      Some(LegacyProfile::ProfileThere(d)) => Some(electron_sealed_opener(w, desktop_os(), info.channel, d, sep))
+      _ => None
+    }
+    let holds = run_electron_handoff(w, desktop_os(), info.channel, app_id(info), place.dir, comma_host::open_secret_store(place), bundled_synch(w, resources_dir(w)), log=say_early, until_ms=handoff_t0 + HANDOFF_RETRY_WINDOW_MS, open_sealed=shared_opener)
     legacy_staged = match legacy {
       Some(p) => {
-        let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
         // (what the desktop keeps in files of its own, before anything here reads them, and what its core kept; none of
         // it once the person reset this app: legacy_config_take.pion)
-        let electron = match p { LegacyProfile::ProfileThere(d) => d; _ => "" }
-        let taken = legacy_take(w, p, sep, place.dir, comma_host::open_secret_store(place), electron_sealed_opener(w, desktop_os(), info.channel, electron, sep), log=say_early)
+        let opener = match shared_opener {
+          Some(o) => o
+          None => {
+            let electron = match p { LegacyProfile::ProfileThere(d) => d; _ => "" }
+            electron_sealed_opener(w, desktop_os(), info.channel, electron, sep)
+          }
+        }
+        let taken = legacy_take(w, p, sep, place.dir, comma_host::open_secret_store(place), opener, log=say_early)
         legacy_files = taken.files
         legacy_rows = taken.rows
         taken.settings
@@ -521,6 +811,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
     UpdateKind::InvarUpdates => resolve_feed(opts.update_feed, env_get(w, "COMMA_UPDATE_FEED").unwrap_or(""), info, desktop_os())
     UpdateKind::VelopackUpdates =>
     match role.velo {
+      Some(_) if role.unified != "" => role.unified
       Some(c) => c.feed
       None => ""
     }
@@ -536,12 +827,12 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // (the sidebar browser's download destinations resolved on a thread of their own: the Downloads folder and its names
   // touch the disk, which a synced or scanned folder can hold up)
   let (download_worker, download_ctx) : (ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], ui::WorkerCtx[BrowserDownloadCmd, BrowserDownloadEv]) = ui::Worker::pair()
-  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }), update_clock~, browser_downloads=download_worker)
+  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }), update_clock~, browser_downloads=download_worker, tray_chat?=tray_chat_ports_for(desktop_os()))
   // (Drive's Download all kept as one folder in Downloads: its folders and files written on a thread of their own)
   let (drive_folder_worker, drive_folder_ctx) : (ui::Worker[DriveFolderCmd, DriveFolderEv], ui::WorkerCtx[DriveFolderCmd, DriveFolderEv]) = ui::Worker::pair()
   install_drive_folders(bridge, drive_folder_worker)
   let (open_file_worker, open_file_ctx) : (ui::Worker[OpenFileCmd, OpenFileEv], ui::WorkerCtx[OpenFileCmd, OpenFileEv]) = ui::Worker::pair()
-  shell.use_velopack(role.velo, role.kind == UpdateKind::VelopackLibraryMissing)
+  shell.use_velopack(role.velo, role.kind == UpdateKind::VelopackLibraryMissing, unified=role.unified != "")
   // The desktop's own parts (desk.pion, audio_host.pion, quick_chat.pion; comma_host's windows, clipboard and drops),
   // their files and programs on two threads of their own.
   let (desk_worker, desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
@@ -650,7 +941,32 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let cua_wake = wake_hub.slot()
   let (cua_apps_worker, cua_apps_ctx) : (ui::Worker[CuaAppCmd, CuaAppEv], ui::WorkerCtx[CuaAppCmd, CuaAppEv]) = ui::Worker::pair()
   let cua_apps_stop = AtomicInt::new(0)
-  let lc_enabled = mac && comma_net::live_control_enabled(w, channel=opts.channel)
+  let windows = desktop_os() == DesktopOs::Windows
+  let win_station_cfg = resolve_station_config_path(
+    dir + "/station",
+    env_get(w, "COMMA_STATION_CONFIG").unwrap_or(""),
+    env_get(w, "EMBER_CONFIG").unwrap_or(""),
+  )
+  let win_station_pion = windows && station_engine_is_pion(
+    env_get(w, "COMMA_STATION_ENGINE").unwrap_or(""),
+    win_station_cfg,
+    fn(p : String) { match fs_read(w, p) { Ok(raw) => Some(raw); Err(_) => None } },
+  )
+  let win_res = resources_dir(w)
+  let win_station_dir = if win_res != "" {
+    packaged_station_dir(win_res, DesktopOs::Windows, info.identity == AppIdentity::Inherit)
+  } else {
+    ""
+  }
+  let win_qcc_ready = windows && windows_qcc_driver_ready(
+    env_get(w, "COMMA_QCC_DRIVER").unwrap_or(""),
+    env_get(w, "COMMA_QCC_PIPE").unwrap_or(""),
+    win_station_dir,
+    fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) },
+    station_engine_pion=win_station_pion,
+    probe_pipe=fn(p : String) { win_named_pipe_live(p, timeout_ms=50) },
+  )
+  let lc_enabled = (mac || win_qcc_ready) && comma_net::live_control_enabled(w, channel=opts.channel)
   let lc_model = if lc_enabled { comma_bridge::normalize_live_control_model(env_get(w, "COMMA_LIVE_CONTROL_MODEL").unwrap_or("")) } else { None }
   let cua = install_quick_cua(bridge, book, quick, cua_wake, cua_apps_worker, live_control=lc_enabled, live_control_model=lc_model)
   let (skydive_worker, skydive_ctx) : (ui::Worker[SkydiveCmd, skydive_client::SkydiveEv], ui::WorkerCtx[SkydiveCmd, skydive_client::SkydiveEv]) = ui::Worker::pair()
@@ -735,8 +1051,8 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   let (sample_stop_worker, sample_stop_ctx) : (ui::Worker[SampleStopCmd, SampleEv], ui::WorkerCtx[SampleStopCmd, SampleEv]) = ui::Worker::pair()
   let voice_sample = voice_sample_host_for(desktop_os(), bridge, sample_worker, sample_stop_worker, dir)
   match voice_sample {
-    Some(vs) => shell.attach(desk~, quick~, audio~, mac=mac_apps, voice_sample=vs, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
-    None => shell.attach(desk~, quick~, audio~, mac=mac_apps, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
+    Some(vs) => shell.attach(desk~, quick~, audio~, mac=mac_apps, voice_sample=vs, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" }, live_control_available=lc_enabled)
+    None => shell.attach(desk~, quick~, audio~, mac=mac_apps, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" }, live_control_available=lc_enabled)
   }
   let voice_audio_core = shell.voice_call.core
   let voice_audio_ch = shell.voice_call.audio_ch
@@ -783,8 +1099,10 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   }
   let (point_worker, point_ctx) : (ui::Worker[PointCmd, PointEv], ui::WorkerCtx[PointCmd, PointEv]) = ui::Worker::pair()
   let point_hover_gen = AtomicInt::new(0)
-  let pa_env = if mac { env_get(w, "COMMA_POINT_ASK").unwrap_or("").trim() } else { "" }
-  let point_ask = install_point_ask(bridge, app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) }, point_worker, point_hover_gen, if mac { if pa_env != "" { pa_env } else { comma_app_state::point_to_ask_default } } else { "off" })
+  let pta_supported = comma_app_state::point_to_ask_supported(bridge.model.platform)
+  let pa_env = if pta_supported { env_get(w, "COMMA_POINT_ASK").unwrap_or("").trim() } else { "" }
+  let pa_default = comma_app_state::point_to_ask_default_for(bridge.model.platform)
+  let point_ask = install_point_ask(bridge, app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) }, point_worker, point_hover_gen, if pta_supported { if pa_env != "" { pa_env } else { pa_default } } else { "off" })
   cua.pair_with(point_ask)
   point_ask.attach_station_host(station_host)
   let (pta_worker,pta_ctx) : (ui::Worker[PointLease,Unit],ui::WorkerCtx[PointLease,Unit]) = ui::Worker::pair()
@@ -880,7 +1198,19 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   // disposes notch/proactivity/file_card helpers before their worker channels close.
   install_deck_hook(quit_ctl.reg, bridge)
   install_draft_hooks(shell, quit_ctl.reg, app)
-  let finish_diagnostics = install_diagnostics(bridge, if diagnostics { dir + "/crashes" } else { "" }, desk_worker)
+  let mesh_wake = wake_hub.slot()
+  let finish_diagnostics = install_diagnostics(
+    bridge,
+    if diagnostics { dir + "/crashes" } else { "" },
+    desk_worker,
+    wake_at=fn(at : Int64) { mesh_wake.wake_at(at) },
+    wake_cancel=fn() { mesh_wake.cancel() },
+    mesh_stats_to=fn(cb) { desk.mesh_stats_to(cb) },
+    mesh_saved_to=fn(cb) { desk.mesh_saved_to(cb) },
+    mesh_consent=fn(gen : Int, on : Bool) {
+      let _ = calls.send(comma_net::NetEvent::Call(comma_net::HostCall::MeshStatsConsent(gen, on)))
+    },
+  )
   quit_ctl.reg.on_quit("analytics", fn() {
     // Let the final batch run during teardown. NetHost::shut cancels it at
     // the normal deadline. Revoking consent still stops the sender immediately.
@@ -973,11 +1303,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole, early : Ea
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       if window_up.recv() == Some(true) {
-        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w), mesh=true, idle=presence_idle_reader(), log=fn(line : String) { hostapi::log(line) })
+        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w), mesh=true, idle=presence_idle_reader(), open_handles=os_open_handles, log=fn(line : String) { hostapi::log(line) })
       }
     })
     spawn(s, fn() -> Unit { voice_audio_core.run_loop(w, s, voice_audio_ch) })
-    spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit, keys=info.update_keys, channel=feed_channel(info)) }) })
     spawn(s, fn() -> Unit { wake_hub.run(fn() { ui::wake_now() }) })
     spawn(s, fn() -> Unit {
       update_clock_run(update_clock, fn() { clock_monotonic_us() / 1000L }, fn() { ls_clock_now_ms() }, fn(ms : Int) { ls_sleep_ms(ms) }, fn() { ui::wake_now() })
@@ -1457,7 +1787,7 @@ pub fn main(world : World) -> Int {
           return 1
         }
       }
-      match check_feed(text, if from >= 0 { from } else { info.version_code }) {
+      match check_feed(text, if from >= 0 { from } else { info.version_code }, keys=info.update_keys, channel=feed_channel(info), now_unix=clock_now_ms(world) / 1000L) {
         Ok(said) => {
           io_println(said)
           0

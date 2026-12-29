@@ -120,7 +120,7 @@ defmodule SalixAgent.PrivacyCftPolicyTest do
                  PrivacyCftPolicy.authorize_call(ctx, "fs.read_file", %{"path" => path})
       end
 
-      refute PrivacyCftPolicy.organization_read?(ctx)
+      refute PrivacyCftPolicy.organization_context?(ctx)
       refute PrivacyCftPolicy.organization_write?(ctx)
 
       scopes =
@@ -129,6 +129,23 @@ defmodule SalixAgent.PrivacyCftPolicyTest do
         )
 
       refute Enum.any?(scopes, &(&1["layer"] in ["tenant", "group"]))
+    end
+
+    # What the organization keeps for outside people is all an external one reads.
+    external = privacy_round(:external)
+
+    for {name, key} <- [{"fs.read_file", "path"}, {"fs.list_files", "prefix"}] do
+      assert :ok =
+               PrivacyCftPolicy.authorize_call(external, name, %{key => "/org/external/faq"})
+
+      for {ctx, path} <- [
+            {external, "/org/external/../handbook.md"},
+            {external, "/org/external-prices.md"},
+            {external, "/org"},
+            {privacy_round(:unbound), "/org/external/faq"}
+          ] do
+        assert {:error, :blocked} = PrivacyCftPolicy.authorize_call(ctx, name, %{key => path})
+      end
     end
 
     # An external Worker still reads and answers its own chat.

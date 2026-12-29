@@ -1,0 +1,183 @@
+// What the bridge says of a call's end as a failure (a toast, in the main window) it counts in the call's state
+// (`DesktopCallState.end_failed`), once each; an end it says nothing of it does not count. The menu bar's chat panel,
+// which shows no toasts, hands over to the main window by that count.
+
+import "comma_app_state"
+import "comma_core"
+import "signals"
+
+// (the count, and the serial, tone and message key of the last notice: 0, false and "" where none was said)
+fn call_end_said(r : CuaRig) -> (Int, Int, Bool, String) {
+  r.sigs.apply(r.host.core)
+  r.b.sync()
+  let count = signals::untracked(fn() { r.b.model.more.desktop_call.get().end_failed })
+  match signals::untracked(fn() { r.b.model.ui.notice.get() }) {
+    Some(n) => (count, n.serial, n.tone == comma_app_state::NoticeTone::NoticeFailed, n.said)
+    None => (count, 0, false, "")
+  }
+}
+
+test "voice call: an end the bridge says as a failure is counted in the call's state, once; an end it says nothing of is not" {
+  let r = cua_rig()
+  r.b.model.tray_chat_mounted(true)
+  let (c0, s0, _, _) = call_end_said(r)
+  debug_assert(c0 == 0, "nothing counted before any call, got \{c0}")
+
+  // A dial the key's mint refuses for want of credits: said (with Add credits), counted.
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  debug_assert(r.phase() == comma_core::VoiceCallPhase::Calling, "the dial rings")
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 402, "{\"error\":{\"code\":\"insufficient_credits\"}}"), "the mint answered: out of credits")
+  let (c1, s1, f1, k1) = call_end_said(r)
+  debug_assert(r.idle() && c1 == 1 && s1 != s0 && f1 && k1 == "voice_call_insufficient_credits", "out of credits: said and counted: count \{c1}, notice \{s1} \{f1} \{k1}")
+  let (c1b, s1b, _, _) = call_end_said(r)
+  debug_assert(c1b == 1 && s1b == s1, "seen once: neither said nor counted again: count \{c1b}, notice \{s1b}")
+
+  // A dial that fails some other way before it answers: said as a call that failed, counted.
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "the mint answered: refused")
+  let (c2, s2, f2, k2) = call_end_said(r)
+  debug_assert(r.idle() && c2 == 2 && s2 != s1 && f2 && k2 == "voice_call_failed", "a failed dial: said and counted: count \{c2}, notice \{s2} \{f2} \{k2}")
+
+  // A call that stands and loses its microphone: said, counted.
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let _ = r.answer()
+  debug_assert(r.phase() == comma_core::VoiceCallPhase::Connected, "the call stands")
+  let (c3a, s3a, _, _) = call_end_said(r)
+  debug_assert(c3a == 2 && s3a == s2, "a call that stands says nothing and counts nothing: count \{c3a}, notice \{s3a}")
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::MediaFailed(r.host.core.voice_call().call_gen, "mic_denied")))
+  let (c3, s3, f3, _) = call_end_said(r)
+  debug_assert(r.idle() && c3 == 3 && s3 != s2 && f3, "the microphone refused: said and counted: count \{c3}, notice \{s3} \{f3}")
+
+  // A call that stands and ends for a reason the bridge has no words for: nothing said, nothing counted.
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let _ = r.answer()
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::MediaFailed(r.host.core.voice_call().call_gen, "speaker_gone")))
+  let (c4, s4, _, _) = call_end_said(r)
+  debug_assert(r.idle() && c4 == 3 && s4 == s3, "an end with no words for it: neither said nor counted: count \{c4}, notice \{s4}")
+
+  // A call that stands and is hung up: nothing said, nothing counted.
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let _ = r.answer()
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::HangUpCall)
+  let (c5, s5, _, _) = call_end_said(r)
+  debug_assert(r.idle() && c5 == 3 && s5 == s3, "a hang up: neither said nor counted: count \{c5}, notice \{s5}")
+}
+
+test "voice call: a call that stands and ends for want of credits, for a lost connection or for no microphone is said as a failure and counted, once each" {
+  let r = cua_rig()
+  r.b.model.tray_chat_mounted(true)
+  let (c0, s0, _, _) = call_end_said(r)
+  debug_assert(c0 == 0, "nothing counted before any call, got \{c0}")
+
+  // Out of credits while it stands (its connection closed for it): said as a call that ended, counted.
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let cid1 = r.answer()
+  debug_assert(r.phase() == comma_core::VoiceCallPhase::Connected, "the call stands")
+  r.host.voice_close(cid1, 1000, "insufficient_credits")
+  r.q.tick()
+  let (c1, s1, f1, k1) = call_end_said(r)
+  debug_assert(r.idle() && c1 == 1 && s1 != s0 && f1 && k1 == "voice_call_ended_insufficient_credits", "out of credits while it stood: said and counted: count \{c1}, notice \{s1} \{f1} \{k1}")
+  let (c1b, s1b, _, _) = call_end_said(r)
+  debug_assert(c1b == 1 && s1b == s1, "seen once: neither said nor counted again: count \{c1b}, notice \{s1b}")
+
+  // Its connection lost and not found again in the time given to it: nothing while it looks, then said, counted.
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let cid2 = r.answer()
+  r.host.voice_close(cid2, 1006, "")
+  r.q.tick()
+  debug_assert(r.phase() == comma_core::VoiceCallPhase::Reconnecting, "the call looks for its connection")
+  let (c2a, s2a, _, _) = call_end_said(r)
+  debug_assert(c2a == 1 && s2a == s1, "while it looks, nothing is said and nothing counted: count \{c2a}, notice \{s2a}")
+  r.later(16000L)
+  let (c2, s2, f2, k2) = call_end_said(r)
+  debug_assert(r.idle() && c2 == 2 && s2 != s1 && f2 && k2 == "voice_call_connection_lost", "the connection lost: said and counted: count \{c2}, notice \{s2} \{f2} \{k2}")
+
+  // No microphone to be had while it stands: said, counted.
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let _ = r.answer()
+  debug_assert(r.phase() == comma_core::VoiceCallPhase::Connected, "the next call stands")
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::MediaFailed(r.host.core.voice_call().call_gen, "mic_unavailable")))
+  let (c3, s3, f3, _) = call_end_said(r)
+  debug_assert(r.idle() && c3 == 3 && s3 != s2 && f3, "no microphone: said and counted: count \{c3}, notice \{s3} \{f3}")
+}
+
+fn g2_added_notices(r : CuaRig, after_serial : Int) -> (Int, Array[comma_app_state::Notice], Int) {
+  r.sigs.apply(r.host.core)
+  r.b.sync()
+  let count = signals::untracked(fn() { r.b.model.more.desktop_call.get().end_failed })
+  let q = signals::untracked(fn() { r.b.model.ui.notice_queue.get() })
+  let added : Array[comma_app_state::Notice] = []
+  let mut max_s = after_serial
+  for n in q {
+    if n.serial > after_serial {
+      added.push(n)
+      if n.serial > max_s { max_s = n.serial }
+    }
+  }
+  // Also verify latest-notice signal (`ui.notice`) matches the newly added notice (R3-3).
+  if added.length() > 0 {
+    let last = added[added.length() - 1]
+    match signals::untracked(fn() { r.b.model.ui.notice.get() }) {
+      Some(cur) => debug_assert(cur.serial == last.serial && cur.tone == last.tone && cur.said == last.said && cur.title == last.title && cur.title_zh == last.title_zh, "E1 G2 (R3-3): latest ui.notice signal must match newly added queue notice")
+      None => panic("E1 G2 (R3-3): latest ui.notice signal must be Some when notice was emitted")
+    }
+  }
+  (count, added, max_s)
+}
+
+test "E1 G2: without tray_chat_mounted, all 5 failure-notice call ends keep end_failed == 0 with unchanged notices; once mounted, each counts +1" {
+  let r = cua_rig()
+  debug_assert(!r.b.model.tray_chat_here(), "E1 G2: precondition unmounted")
+  let (c0, init_q, s0) = g2_added_notices(r, 0)
+  debug_assert(c0 == 0 && init_q.length() == 0, "E1 G2: initial count 0 and no notices")
+
+  // 1. billing_unavailable while calling
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 402, "{\"error\":{\"code\":\"insufficient_credits\"}}"), "G2(1)")
+  let (c1, q1, s1) = g2_added_notices(r, s0)
+  debug_assert(c1 == 0 && q1.length() == 1 && q1[0].tone == comma_app_state::NoticeTone::NoticeFailed && q1[0].said == "voice_call_insufficient_credits", "G2(1) unmounted: expected 1 failed notice voice_call_insufficient_credits, end_failed=0")
+
+  // 2. calling failure (403)
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "G2(2)")
+  let (c2, q2, s2) = g2_added_notices(r, s1)
+  debug_assert(c2 == 0 && q2.length() == 1 && q2[0].tone == comma_app_state::NoticeTone::NoticeFailed && q2[0].said == "voice_call_failed", "G2(2) unmounted: expected 1 failed notice voice_call_failed, end_failed=0")
+
+  // 3. connection_lost
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let cid3 = r.answer()
+  r.host.voice_close(cid3, 1006, "")
+  r.q.tick()
+  r.later(16000L)
+  let (c3, q3, s3) = g2_added_notices(r, s2)
+  debug_assert(c3 == 0 && q3.length() == 1 && q3[0].tone == comma_app_state::NoticeTone::NoticeFailed && q3[0].said == "voice_call_connection_lost", "G2(3) unmounted: expected 1 failed notice voice_call_connection_lost, end_failed=0")
+
+  // 4. mic_denied (verify exact English and Chinese titles)
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let _ = r.answer()
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::MediaFailed(r.host.core.voice_call().call_gen, "mic_denied")))
+  let (c4, q4, s4) = g2_added_notices(r, s3)
+  debug_assert(c4 == 0 && q4.length() == 1 && q4[0].tone == comma_app_state::NoticeTone::NoticeFailed && q4[0].title == "Microphone access is required for voice calls" && q4[0].title_zh == "语音通话需要麦克风权限", "G2(4) unmounted: expected 1 failed mic_denied notice with exact en/zh titles, end_failed=0")
+
+  // 5. mic_unavailable (verify exact English and Chinese titles)
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let _ = r.answer()
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::MediaFailed(r.host.core.voice_call().call_gen, "mic_unavailable")))
+  let (c5, q5, s5) = g2_added_notices(r, s4)
+  debug_assert(c5 == 0 && q5.length() == 1 && q5[0].tone == comma_app_state::NoticeTone::NoticeFailed && q5[0].title == "No microphone is available for voice calls" && q5[0].title_zh == "未检测到可用于语音通话的麦克风", "G2(5) unmounted: expected 1 failed mic_unavailable notice with exact en/zh titles, end_failed=0")
+
+  // 6. billing_unavailable while connected
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let cid6 = r.answer()
+  r.host.voice_close(cid6, 1000, "insufficient_credits")
+  r.q.tick()
+  let (c6, q6, s6) = g2_added_notices(r, s5)
+  debug_assert(c6 == 0 && q6.length() == 1 && q6[0].tone == comma_app_state::NoticeTone::NoticeFailed && q6[0].said == "voice_call_ended_insufficient_credits", "G2(6) unmounted: expected 1 failed notice voice_call_ended_insufficient_credits, end_failed=0")
+
+  // Now mount panel -> next failure counts +1 with exact notice.
+  r.b.model.tray_chat_mounted(true)
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "G2(7)")
+  let (c7, q7, _) = g2_added_notices(r, s6)
+  debug_assert(c7 == 1 && q7.length() == 1 && q7[0].tone == comma_app_state::NoticeTone::NoticeFailed && q7[0].said == "voice_call_failed", "G2(7) mounted: expected 1 failed notice voice_call_failed and end_failed=1")
+}

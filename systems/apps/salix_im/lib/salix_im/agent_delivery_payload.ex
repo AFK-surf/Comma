@@ -608,8 +608,7 @@ defmodule SalixIM.AgentDeliveryPayload do
       "This Slack slash command has no source message or thread timestamp. For a visible reply, use im_api.slack.post_channel_message with the source connect_id and channel_id as channel. Task creation cannot automatically publish a card to a source thread. To publish the created Task's card, first post a channel message, then use its returned ts as thread_ts for im_api.slack.post_task_card with the existing conversation_id. Read each operation's help before its first call."
 
   defp provider_reply_help_hint("slack", _metadata),
-    do:
-      "Slack source. Follow the Slack source guidance in your session context; read help for im_api.slack.reply_message before first call unless that manual is already visible."
+    do: "Slack source. Follow the Slack source guidance in your session context."
 
   defp provider_reply_help_hint("telegram", _metadata),
     do:

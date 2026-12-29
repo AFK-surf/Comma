@@ -281,6 +281,7 @@ pub fn ic(export_name : String) -> comma_icons::Icon {
     "SettingsSliderHorizontalIcon" => comma_icons::outlined_settings_slider_hor
     "ShapesPlusXSquareCircleIcon" => comma_icons::outlined_shapes_plus_xsquare_circle
     "ShieldCheckIcon" => comma_icons::outlined_shield_check
+    "SidebarSimpleLeftSquareFilledIcon" => comma_icons::filled_sidebar_simple_left_square
     "SidebarSimpleRightSquareFilledIcon" => comma_icons::filled_sidebar_simple_right_square
     "SignInKeyIcon" => comma_icons::outlined_key_2
     "SlackBrandIcon" => comma_icons::outlined_slack

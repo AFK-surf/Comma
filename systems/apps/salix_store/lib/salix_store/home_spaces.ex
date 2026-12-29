@@ -21,6 +21,7 @@ defmodule SalixStore.HomeSpaces do
   @max_icon_chars 64
   @max_theme_points 3
   @theme_modes ~w(auto light dark)
+  @space_client_id_re ~r/^hsp_[A-Za-z0-9_-]{16,36}$/
 
   defmodule Row do
     @moduledoc false
@@ -35,6 +36,7 @@ defmodule SalixStore.HomeSpaces do
       field(:theme, :map)
       field(:sort_order, :integer)
       field(:is_default, :boolean)
+      field(:dismissed_seed_keys, {:array, :string}, default: [])
       field(:archived_at, :integer)
       field(:revision, :integer)
       field(:created_at, :integer)
@@ -46,6 +48,32 @@ defmodule SalixStore.HomeSpaces do
 
   @spec max_spaces_per_workspace() :: pos_integer()
   def max_spaces_per_workspace, do: @max_spaces_per_workspace
+
+  @doc false
+  @spec lock_workspace!(String.t(), integer()) :: non_neg_integer()
+  def lock_workspace!(workspace_id, now)
+      when is_binary(workspace_id) and workspace_id != "" and is_integer(now) do
+    Repo.query!(
+      """
+      INSERT INTO home_workspace_revisions (workspace_id, revision, updated_at)
+      VALUES ($1, 0, $2)
+      ON CONFLICT (workspace_id) DO NOTHING
+      """,
+      [workspace_id, now]
+    )
+
+    %{rows: [[rev]]} =
+      Repo.query!(
+        """
+        SELECT revision FROM home_workspace_revisions
+        WHERE workspace_id = $1
+        FOR UPDATE
+        """,
+        [workspace_id]
+      )
+
+    rev
+  end
 
   @doc false
   @spec bump_workspace_revision!(String.t(), integer()) :: pos_integer()
@@ -170,6 +198,7 @@ defmodule SalixStore.HomeSpaces do
 
       result =
         Repo.transaction(fn ->
+          lock_workspace!(workspace_id, now)
           existing_row = if client_id, do: Repo.get(Row, client_id), else: nil
 
           cond do
@@ -285,38 +314,33 @@ defmodule SalixStore.HomeSpaces do
 
       result =
         Repo.transaction(fn ->
+          lock_workspace!(workspace_id, now)
+
           base_query =
             from(s in Row,
               where:
                 s.workspace_id == ^workspace_id and s.id == ^space_id and is_nil(s.archived_at)
             )
 
-          query =
-            if is_integer(expected_revision) do
-              from(s in base_query, where: s.revision == ^expected_revision)
-            else
-              base_query
-            end
+          case Repo.one(from(s in base_query, limit: 1)) do
+            nil ->
+              Repo.rollback(:not_found)
 
-          rev = bump_workspace_revision!(workspace_id, now)
-          set_fields = updates |> Keyword.put(:updated_at, now) |> Keyword.put(:revision, rev)
+            %Row{revision: current_rev}
+            when is_integer(expected_revision) and current_rev != expected_revision ->
+              Repo.rollback(:conflict)
 
-          {count, rows} =
-            Repo.update_all(
-              from(s in query, select: s),
-              set: set_fields
-            )
+            %Row{} ->
+              rev = bump_workspace_revision!(workspace_id, now)
+              set_fields = updates |> Keyword.put(:updated_at, now) |> Keyword.put(:revision, rev)
 
-          case {count, rows} do
-            {1, [row]} ->
+              {_count, [row]} =
+                Repo.update_all(
+                  from(s in base_query, select: s),
+                  set: set_fields
+                )
+
               row
-
-            {0, _} ->
-              if Repo.exists?(base_query) do
-                Repo.rollback(:conflict)
-              else
-                Repo.rollback(:not_found)
-              end
           end
         end)
 
@@ -355,6 +379,8 @@ defmodule SalixStore.HomeSpaces do
 
     result =
       Repo.transaction(fn ->
+        lock_workspace!(workspace_id, now)
+
         case Repo.one(
                from(s in Row,
                  where:
@@ -384,7 +410,31 @@ defmodule SalixStore.HomeSpaces do
               Repo.rollback(:default_space_missing)
             end
 
-            rev = bump_workspace_revision!(workspace_id, now)
+            default_active_count =
+              from(w in SalixStore.HomeWidgets.Row,
+                where:
+                  w.workspace_id == ^workspace_id and w.space_id == ^default_space.id and
+                    is_nil(w.archived_at) and w.phase != "archived",
+                select: count(w.id)
+              )
+              |> Repo.one()
+              |> Kernel.||(0)
+
+            moving_widgets =
+              from(w in SalixStore.HomeWidgets.Row,
+                where:
+                  w.workspace_id == ^workspace_id and w.space_id == ^space_id and
+                    is_nil(w.archived_at),
+                order_by: [asc: w.sort_order, asc: w.col, asc: w.created_at]
+              )
+              |> Repo.all()
+
+            moving_active_count = Enum.count(moving_widgets, &(&1.phase != "archived"))
+
+            if default_active_count + moving_active_count >
+                 SalixStore.HomeWidgets.max_widgets_per_space() do
+              Repo.rollback(:widget_limit)
+            end
 
             default_max_order =
               from(w in SalixStore.HomeWidgets.Row,
@@ -396,27 +446,20 @@ defmodule SalixStore.HomeSpaces do
               |> Repo.one()
 
             base_order = if is_integer(default_max_order), do: default_max_order + 1, else: 0
-
-            moving_widgets =
-              from(w in SalixStore.HomeWidgets.Row,
-                where:
-                  w.workspace_id == ^workspace_id and w.space_id == ^space_id and
-                    is_nil(w.archived_at),
-                order_by: [asc: w.sort_order, asc: w.col, asc: w.created_at]
-              )
-              |> Repo.all()
+            rev = bump_workspace_revision!(workspace_id, now)
 
             moved_ids =
               moving_widgets
-              |> Enum.with_index()
-              |> Enum.map(fn {w, idx} ->
+              |> repack_moving_positions(base_order)
+              |> Enum.map(fn {w, sort_order, col} ->
                 Repo.update_all(
                   from(row in SalixStore.HomeWidgets.Row,
                     where: row.workspace_id == ^workspace_id and row.id == ^w.id
                   ),
                   set: [
                     space_id: default_space.id,
-                    sort_order: base_order + idx,
+                    sort_order: sort_order,
+                    col: col,
                     revision: rev,
                     updated_at: now
                   ]
@@ -464,24 +507,47 @@ defmodule SalixStore.HomeSpaces do
 
       result =
         Repo.transaction(fn ->
-          rev = bump_workspace_revision!(workspace_id, now)
+          lock_workspace!(workspace_id, now)
 
-          unique_ids
-          |> Enum.with_index()
-          |> Enum.each(fn {sid, idx} ->
-            Repo.update_all(
+          matched_ids =
+            if unique_ids == [] do
+              []
+            else
               from(s in Row,
-                where: s.workspace_id == ^workspace_id and s.id == ^sid and is_nil(s.archived_at)
-              ),
-              set: [sort_order: idx, revision: rev, updated_at: now]
-            )
-          end)
+                where:
+                  s.workspace_id == ^workspace_id and s.id in ^unique_ids and
+                    is_nil(s.archived_at),
+                select: s.id
+              )
+              |> Repo.all()
+            end
 
-          {rev, query_active(workspace_id)}
+          if matched_ids == [] do
+            {:noop, query_active(workspace_id)}
+          else
+            rev = bump_workspace_revision!(workspace_id, now)
+
+            unique_ids
+            |> Enum.with_index()
+            |> Enum.each(fn {sid, idx} ->
+              Repo.update_all(
+                from(s in Row,
+                  where:
+                    s.workspace_id == ^workspace_id and s.id == ^sid and is_nil(s.archived_at)
+                ),
+                set: [sort_order: idx, revision: rev, updated_at: now]
+              )
+            end)
+
+            {:updated, rev, query_active(workspace_id)}
+          end
         end)
 
       case result do
-        {:ok, {rev, rows}} ->
+        {:ok, {:noop, rows}} ->
+          {:ok, Enum.map(rows, &to_map/1)}
+
+        {:ok, {:updated, rev, rows}} ->
           spaces = Enum.map(rows, &to_map/1)
 
           HomeEvents.broadcast(workspace_id, "spaces.reordered", %{
@@ -504,8 +570,22 @@ defmodule SalixStore.HomeSpaces do
   def reorder(_workspace_id, _space_ids), do: {:error, :invalid_arguments}
 
   @doc false
+  def validate_space_name(name), do: validate_name(name)
+
+  @doc false
   def ensure_default_space(workspace_id) do
     now = now_ms()
+
+    Repo.transaction(fn ->
+      lock_workspace!(workspace_id, now)
+      ensure_default_space_in_tx!(workspace_id, now)
+    end)
+
+    :ok
+  end
+
+  @doc false
+  def ensure_default_space_in_tx!(workspace_id, now) do
     space_id = new_space_id()
 
     entry = %{
@@ -524,44 +604,112 @@ defmodule SalixStore.HomeSpaces do
 
     # Unique partial index `home_spaces_workspace_default_uidx` guarantees
     # concurrent bootstraps never create duplicate default spaces.
-    # Wrap insert + default `meetings` seed in one transaction so a crash
-    # midway never leaves a default space without its builtin widget.
-    Repo.transaction(fn ->
-      case Repo.insert_all(
-             Row,
-             [entry],
-             on_conflict: :nothing,
-             conflict_target:
-               {:unsafe_fragment,
-                "(workspace_id) WHERE is_default = true AND archived_at IS NULL"}
-           ) do
-        {1, _} ->
-          rev = bump_workspace_revision!(workspace_id, now)
+    case Repo.insert_all(
+           Row,
+           [entry],
+           on_conflict: :nothing,
+           conflict_target:
+             {:unsafe_fragment, "(workspace_id) WHERE is_default = true AND archived_at IS NULL"}
+         ) do
+      {1, _} ->
+        rev = bump_workspace_revision!(workspace_id, now)
 
-          if rev > 1 do
-            Repo.update_all(
-              from(s in Row, where: s.workspace_id == ^workspace_id and s.id == ^space_id),
-              set: [revision: rev]
-            )
-          end
+        if rev > 1 do
+          Repo.update_all(
+            from(s in Row, where: s.workspace_id == ^workspace_id and s.id == ^space_id),
+            set: [revision: rev]
+          )
+        end
 
-          seed_default_builtin_widgets(workspace_id, space_id, now, rev)
+        seed_default_builtin_widgets(workspace_id, space_id, now, rev)
 
-        _ ->
-          :ok
-      end
-    end)
+      _ ->
+        :ok
+    end
+  end
 
-    :ok
+  @doc false
+  # Resolves an existing target space or creates a named space inside an already-open
+  # transaction where `lock_workspace!/2` is held. Does NOT broadcast; caller broadcasts
+  # `"space.created"` after the enclosing transaction commits.
+  def resolve_or_create_in_tx!(workspace_id, space_id, space_name, now) do
+    cond do
+      is_binary(space_id) and space_id != "" ->
+        exists? =
+          from(s in Row,
+            where:
+              s.workspace_id == ^workspace_id and s.id == ^space_id and is_nil(s.archived_at),
+            limit: 1
+          )
+          |> Repo.exists?()
+
+        unless exists? do
+          Repo.rollback(:space_not_found)
+        end
+
+        {space_id, nil}
+
+      is_binary(space_name) and space_name != "" ->
+        active_rows = ensure_active_rows_in_tx!(workspace_id, now)
+        target = String.downcase(space_name)
+
+        case Enum.find(active_rows, &(String.downcase(&1.name || "") == target)) do
+          %Row{id: existing_id} ->
+            {existing_id, nil}
+
+          nil ->
+            if length(active_rows) >= @max_spaces_per_workspace do
+              Repo.rollback(:space_limit_reached)
+            end
+
+            rev = bump_workspace_revision!(workspace_id, now)
+
+            row = %Row{
+              id: new_space_id(),
+              workspace_id: workspace_id,
+              name: space_name,
+              icon: "home",
+              theme: default_theme(),
+              sort_order: next_sort_order(active_rows),
+              is_default: false,
+              archived_at: nil,
+              revision: rev,
+              created_at: now,
+              updated_at: now
+            }
+
+            inserted = Repo.insert!(row)
+            {inserted.id, to_map(inserted)}
+        end
+
+      true ->
+        active_rows = ensure_active_rows_in_tx!(workspace_id, now)
+
+        case Enum.find(active_rows, &(&1.is_default == true)) || List.first(active_rows) do
+          %Row{id: default_id} -> {default_id, nil}
+          nil -> Repo.rollback(:space_not_found)
+        end
+    end
+  end
+
+  defp ensure_active_rows_in_tx!(workspace_id, now) do
+    case query_active(workspace_id) do
+      [] ->
+        ensure_default_space_in_tx!(workspace_id, now)
+        query_active(workspace_id)
+
+      rows ->
+        rows
+    end
   end
 
   defp seed_default_builtin_widgets(workspace_id, space_id, now, rev) do
     meetings_widget = %{
-      id: "hwg_" <> Base.url_encode64(SystemsRuntime.Proc.random_bytes(12), padding: false),
+      id: deterministic_widget_id(workspace_id, "builtin", "meetings"),
       workspace_id: workspace_id,
       space_id: space_id,
       kind: "builtin",
-      size: "regular",
+      size: "large",
       sort_order: 0,
       col: 0,
       title: "Meetings",
@@ -597,6 +745,7 @@ defmodule SalixStore.HomeSpaces do
       "theme" => normalize_stored_theme(row.theme),
       "sort_order" => row.sort_order,
       "is_default" => row.is_default,
+      "dismissed_seed_keys" => row.dismissed_seed_keys || [],
       "revision" => row.revision,
       "created_at" => row.created_at,
       "updated_at" => row.updated_at
@@ -690,14 +839,30 @@ defmodule SalixStore.HomeSpaces do
   defp validate_optional_client_id(""), do: {:ok, nil}
 
   defp validate_optional_client_id(id) when is_binary(id) do
-    if Regex.match?(~r/^[A-Za-z0-9_-]{4,64}$/, id) do
+    if Regex.match?(@space_client_id_re, id) do
       {:ok, id}
     else
-      {:error, {:invalid_field, "id", "must match ^[A-Za-z0-9_-]{4,64}$"}}
+      {:error, {:invalid_field, "id", "must match hsp_<uuid>"}}
     end
   end
 
   defp validate_optional_client_id(_), do: {:error, {:invalid_field, "id", "must be a string"}}
+
+  defp repack_moving_positions(widgets, base_order) do
+    {placed, _row, _col} =
+      Enum.reduce(widgets, {[], base_order, 0}, fn widget, {acc, row, col} ->
+        if widget.size == "large" do
+          target_row = if col == 0, do: row, else: row + 1
+          {[{widget, target_row, 0} | acc], target_row + 1, 0}
+        else
+          next_row = if col == 0, do: row, else: row + 1
+          next_col = if col == 0, do: 1, else: 0
+          {[{widget, row, col} | acc], next_row, next_col}
+        end
+      end)
+
+    Enum.reverse(placed)
+  end
 
   defp validate_icon(icon) when is_binary(icon) do
     trimmed = String.trim(icon)
@@ -725,7 +890,8 @@ defmodule SalixStore.HomeSpaces do
   # Aligned with Zan's coordinate-based theme (spec §7 & §11.1):
   # `{ mode: "auto"|"light"|"dark", points: [{x, y}] (0..3), intensity: 0..1, grain: 0..1 }`.
   defp validate_theme(theme) when is_map(theme) do
-    mode = Map.get(theme, "mode", Map.get(theme, :mode, "auto"))
+    raw_mode = Map.get(theme, "mode", Map.get(theme, :mode))
+    mode = if is_nil(raw_mode), do: "auto", else: raw_mode
     points = Map.get(theme, "points", Map.get(theme, :points, []))
     intensity = Map.get(theme, "intensity", Map.get(theme, :intensity, 0.0))
     grain = Map.get(theme, "grain", Map.get(theme, :grain, 0.0))
@@ -801,7 +967,31 @@ defmodule SalixStore.HomeSpaces do
   end
 
   defp new_space_id do
-    "hsp_" <> Base.url_encode64(SystemsRuntime.Proc.random_bytes(12), padding: false)
+    "hsp_" <> new_uuid_v4()
+  end
+
+  defp deterministic_widget_id(workspace_id, kind, key) do
+    <<p1::binary-4, p2::binary-2, b6::8, b7::8, b8::8, b9::8, p5::binary-6, _rest::binary>> =
+      :crypto.hash(:sha256, "comma:home_widget:" <> workspace_id <> ":" <> kind <> ":" <> key)
+
+    v_b6 = Bitwise.bor(Bitwise.band(b6, 0x0F), 0x50)
+    v_b8 = Bitwise.bor(Bitwise.band(b8, 0x3F), 0x80)
+
+    <<g1::binary-8, g2::binary-4, g3::binary-4, g4::binary-4, g5::binary-12>> =
+      <<p1::binary-4, p2::binary-2, v_b6::8, b7::8, v_b8::8, b9::8, p5::binary-6>>
+      |> Base.encode16(case: :lower)
+
+    "hwg_#{g1}-#{g2}-#{g3}-#{g4}-#{g5}"
+  end
+
+  defp new_uuid_v4 do
+    <<a::32, b::16, _::4, c::12, _::2, d::14, e::48>> = SystemsRuntime.Proc.random_bytes(16)
+
+    <<a::32, b::16, 4::4, c::12, 2::2, d::14, e::48>>
+    |> Base.encode16(case: :lower)
+    |> then(fn <<p1::binary-8, p2::binary-4, p3::binary-4, p4::binary-4, p5::binary-12>> ->
+      "#{p1}-#{p2}-#{p3}-#{p4}-#{p5}"
+    end)
   end
 
   defp now_ms, do: SystemsClock.system_time(:millisecond)

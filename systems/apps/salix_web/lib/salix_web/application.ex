@@ -73,6 +73,8 @@ defmodule SalixWeb.Application do
       background(SalixWeb.CodingSandboxes, :coding_sandboxes),
       # Comma for Teams model usage by the hour, a day of ClickHouse at a time.
       background(SalixWeb.LLMUsageRollup, :llm_usage_rollup),
+      # The platform Twilio account's prepaid balance, for its low-balance alert.
+      background(SalixWeb.TwilioBalance, :twilio_balance),
       Salix.Control.PluginCatalogCache,
       # One supervised Redis connection for the Router post_message API's per-key / per-group windows.
       {Salix.App.RouterInbox.RateLimit,

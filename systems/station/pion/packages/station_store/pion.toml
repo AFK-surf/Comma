@@ -1,0 +1,19 @@
+[package]
+name = "station_store"
+version = "0.1.0"
+
+[dependencies]
+base_codec = { workspace = true }
+sql_db = { workspace = true }
+sqlite_ffi = { workspace = true }
+host_shim = { workspace = true }
+zstd = { workspace = true }
+fs = { workspace = true }
+ioerr = { workspace = true }
+
+[link.test.windows]
+c_sources = [
+  "../host_shim/native/station_host.c",
+  "../host_shim/native/host_shell_test_stub.c",
+]
+libs = ["shell32", "kernel32"]

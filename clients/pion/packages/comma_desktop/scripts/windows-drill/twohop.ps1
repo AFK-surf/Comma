@@ -56,9 +56,16 @@ param(
   # (twohopqc: once the final version runs, its Quick Chat opened on this runner without a graphics card,
   # quickchat-probe.ps1: e1 open 300 s then Esc, e2 open 10 s then Esc; every window must keep taking messages)
   [switch]$QuickChat,
+  # (twohoppa: once the final version runs, its Point to Ask hotkeys are exercised on this runner with real Win32
+  # keyboard input and RegisterHotKey contention, pointask-probe.ps1: default Ctrl+Alt+Space + Esc, occupied
+  # Ctrl+Shift+J failure log + Ctrl+Alt+Space rollback, and single Alt+Q record + persist + trigger + Esc)
+  [switch]$PointAsk,
   # (restart-now: hop 2 by the running app's own "Restart now" button, restart-now.ps1: the button invoked through UI
   # Automation, the app never ended or started by the drill)
   [switch]$RestartNow,
+  # (unified: after hop 2, the bridge build's own hop to Invar's updater and its faults, unified-hop.ps1: -Fix is the
+  # bridge, -Third the build after it)
+  [switch]$Unified,
   # (realhop: the released app as it is on a person's machine, nothing overridden or served here: no package read, no
   # outbound block, no hosts entry, no root, no loopback feed. Hop 1 is whatever its own address offers, waited for up
   # to -RealWaitSeconds; when that is a Pion build, T6 and hop 2 from the Pion build's own address follow, else the
@@ -117,8 +124,17 @@ if ($Real -and $Hop1Override) {
 if (-not $Real -and -not $BreakRoute -and -not $Fault -and -not $Hop1Override) {
   throw "loopback hop 1 requires -Hop1Override (the released Electron app's Velopack trusts only its bundled roots and rejects the loopback CA with UnknownIssuer)"
 }
-if (($QuickChat -or $HandApply -or $Hop2Fault -or $RestartNow) -and -not $Fix) {
-  throw "scenario requires -Fix (twohopqc, twohophand, twohoph1, twohoph2, restart-now cannot run route-only without a fix package)"
+if (($QuickChat -or $PointAsk -or $HandApply -or $Hop2Fault -or $RestartNow) -and -not $Fix) {
+  throw "scenario requires -Fix (twohopqc, twohoppa, twohophand, twohoph1, twohoph2, restart-now cannot run route-only without a fix package)"
+}
+if ($PointAsk -and ($QuickChat -or $HandApply -or $Hop2Fault -or $Lent -or $Real -or $RestartNow -or $BreakRoute -or $Fault -or $RestMinutes -gt 0)) {
+  throw "-PointAsk runs the Point to Ask hotkey probe on hop 2: not with -QuickChat, -HandApply, -Hop2Fault, -Lent, -Real, -RestartNow, -BreakRoute, -Fault or -RestMinutes"
+}
+if ($Unified -and (-not $Fix -or -not $Third)) {
+  throw "-Unified requires -Fix (the bridge build) and -Third (the build after it, its artifact with unified\)"
+}
+if ($Unified -and ($HandApply -or $Hop2Fault -or $RestartNow -or $Lent -or $Real)) {
+  throw "-Unified follows a plain hop 2: not with -HandApply, -Hop2Fault, -RestartNow, -Lent or -Real"
 }
 if ($RestartNow -and ($HandApply -or $Hop2Fault -or $Lent -or $Real)) {
   throw "-RestartNow applies hop 2 by the app's button: not with -HandApply, -Hop2Fault, -Lent or -Real"
@@ -183,12 +199,14 @@ $Canary = "LEAK" + "CANARY"
 . (Join-Path $PSScriptRoot "firewall.ps1")
 . (Join-Path $PSScriptRoot "hop2-faults.ps1")
 . (Join-Path $PSScriptRoot "restart-now.ps1")
+. (Join-Path $PSScriptRoot "unified-hop.ps1")
 . (Join-Path $PSScriptRoot "settings-check.ps1")
 . (Join-Path $PSScriptRoot "core-check.ps1")
 $Results = [System.Collections.Generic.List[object]]::new()
 $WorkspaceId = "ws-drill"
 $Synch = $env:COMMA_SYNCH_BIN
-$Summary = [ordered]@{ scenario = $(if ($Real) { "realhop" } elseif ($RestMinutes -gt 0) { "twohoprest" } elseif ($Lent) { "twohoplent" } elseif ($HandApply) { "twohophand" } elseif ($RestartNow) { "restart-now" } else { "twohop" }) }
+$Summary = [ordered]@{ scenario = $(if ($Real) { "realhop" } elseif ($RestMinutes -gt 0) { "twohoprest" } elseif ($Lent) { "twohoplent" } elseif ($PointAsk) { "twohoppa" } elseif ($HandApply) { "twohophand" } elseif ($RestartNow) { "restart-now" } elseif ($Unified) { "unified" } else { "twohop" }) }
+$ServeApi = $Lent -or $PointAsk
 # (twohoplent: the channel's API name, as the transition build has it built in; the made-up account's bearer as the
 # Electron seed wrote it, and the connector token the drill's API mints: each with the canary, so a leak of either is
 # found by the same scan, and never printed)
@@ -916,6 +934,11 @@ try {
   Verdict "T1" "the transition package: one Full, its feed's SHA-256, SHA256SUMS, inherit, built with the release host's base" $tOk ($Summary["transition"] | ConvertTo-Json -Compress -Depth 4)
   if ($Fix) {
     $FixPkg = Read-Package $Fix "fix"
+    if ($Unified) {
+      Verdict "T1" "unified: the bridge package as the packaging workflow made it (its feed's SHA-256, SHA256SUMS), before this run's update key is put in it" ($FixPkg.sha256 -ieq $FixPkg.feed_sha256 -and $FixPkg.sums_ok) "$($FixPkg.file) $($FixPkg.sha256)"
+      $Fix = Unified-Prepare $Fix $Third
+      $FixPkg = Read-Package $Fix "fix"
+    }
     if ($Third) { $script:ThirdPkg = Read-Package $Third "third"; $Summary["third"] = [ordered]@{ version = $ThirdPkg.version; file = $ThirdPkg.file; sha256 = $ThirdPkg.sha256 } }
     $Hops.hop2.version = $FixPkg.version
     $Summary["fix"] = [ordered]@{ version = $FixPkg.version; file = $FixPkg.file; sha256 = $FixPkg.sha256; build = $FixPkg.build }
@@ -972,7 +995,7 @@ try {
   $leafReq.CertificateExtensions.Add((New-Object "$X.X509EnhancedKeyUsageExtension" $eku, $false))
   $san = New-Object "$X.SubjectAlternativeNameBuilder"
   $san.AddDnsName($RelHost)
-  if ($Lent) { $san.AddDnsName($ApiHost) }
+  if ($ServeApi) { $san.AddDnsName($ApiHost) }
   $leafReq.CertificateExtensions.Add($san.Build())
   $leafReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509AuthorityKeyIdentifierExtension]::CreateFromCertificate($ca, $true, $false))
   $leafReq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.CertificateRevocationListBuilder]::BuildCrlDistributionPointExtension([string[]]@("http://${RelHost}:18080$crlPath"), $false))
@@ -986,12 +1009,12 @@ try {
   $Summary["root_ca"] = $RootCa.Thumbprint
   $HostsBefore = [System.IO.File]::ReadAllText($Hosts)
   $HostsAdd = "`r`n127.0.0.1 $RelHost`r`n::1 $RelHost`r`n"
-  if ($Lent) { $HostsAdd += "127.0.0.1 $ApiHost`r`n::1 $ApiHost`r`n" }
+  if ($ServeApi) { $HostsAdd += "127.0.0.1 $ApiHost`r`n::1 $ApiHost`r`n" }
   [System.IO.File]::WriteAllText($Hosts, $HostsBefore.TrimEnd() + $HostsAdd)
   $null = & ipconfig /flushdns
   # (twohoplent: what the server answers the API with, given in its environment only, taken out of this one at once)
   $apiEnv = [ordered]@{ DRILL_API_HOST = $ApiHost; DRILL_API_BEARER = $LentBearer; DRILL_API_CTOKEN = $LentConnector }
-  if ($Lent) { foreach ($k in $apiEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $apiEnv[$k], "Process") } }
+  if ($ServeApi) { foreach ($k in $apiEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $apiEnv[$k], "Process") } }
   try {
     $Srv = Start-Process -FilePath "node" -ArgumentList @((Join-Path $PSScriptRoot "feed-server.mjs"), $Srv0, "$Pki\leaf.crt", "$Pki\leaf.key", $SrvLog) -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Logs "feed-server.out.log") -RedirectStandardError (Join-Path $Logs "feed-server.err.log")
   } finally {
@@ -1037,12 +1060,13 @@ try {
   }
   Verdict "T3" "$RelHost resolves to loopback only and serves both feeds' exact bytes over a trusted TLS" $routeOk "$($routeDetail)addresses $($addrs -join ',')"
   if (-not $routeOk) { throw "the loopback route is not shown: the released app is not started" }
-  if ($Lent) {
+  if ($ServeApi) {
+    $apiTag = if ($Lent) { "twohoplent" } else { "twohoppa" }
     $apiAddrs = @([System.Net.Dns]::GetHostAddresses($ApiHost) | ForEach-Object { "$_" })
     $apiLoop = $apiAddrs.Count -gt 0 -and @($apiAddrs | Where-Object { $_ -notin @("127.0.0.1", "::1") }).Count -eq 0
     $ping = Fetch-Curl "https://$ApiHost/__drill/ping" "$Work\curl-api-ping.json" "T3-curl-api-ping"
     $apiOk = $apiLoop -and ($ping -match "exit 0 http 200") -and (Wait-Log ([regex]::Escape("api GET /__drill/ping 200")) 5)
-    Verdict "T3" "twohoplent: $ApiHost resolves to loopback only and the drill's API answers it over a trusted TLS" $apiOk "addresses $($apiAddrs -join ','); curl.exe Schannel with revocation: $ping"
+    Verdict "T3" "${apiTag}: $ApiHost resolves to loopback only and the drill's API answers it over a trusted TLS" $apiOk "addresses $($apiAddrs -join ','); curl.exe Schannel with revocation: $ping"
     if (-not $apiOk) { throw "the API's loopback route is not shown: the released app is not started" }
   }
   $script:LogMark = @(Log-Lines).Count
@@ -1357,6 +1381,7 @@ try {
     $Hops.hop2.before = Sq-Version
     if (-not $Real) { Core-Own "T7" }
     Log-Mark "T7"
+    $Hop2SrvMark = @(Log-Lines).Count
     $Hop2At = Get-Date
     $null = Start-Process -FilePath (Join-Path $InstallRoot $ExeName) -PassThru
     }
@@ -1387,6 +1412,7 @@ try {
     $live = if ($run) { Get-Process -Id $run.pid -ErrorAction SilentlyContinue } else { $null }
     $script:FinalOnline = $run -and "$($run.sqVersion)" -ceq $FixPkg.version -and $live -and $live.Path -and ([System.IO.Path]::GetFullPath($live.Path) -ieq [System.IO.Path]::GetFullPath((Join-Path $InstallRoot "current\$ExeName")))
     Verdict "T7" "the final version is identifiable: sq.version, running.json and build.json all say $($FixPkg.version), its process running" ($script:FinalOnline -and (Sq-Version) -ceq $FixPkg.version -and $built -ceq $FixPkg.version) "sq.version '$(Sq-Version)', running.json '$(if ($run) { $run.sqVersion })', build.json '$built'"
+    if ($Unified) { Invoke-UnifiedHop }
     if ($QuickChat) {
       Section "quick chat"
       $qo = if ($script:FinalOnline) { & pwsh -NoProfile -File (Join-Path $PSScriptRoot "quickchat-probe.ps1") -AppPid $live.Id -HostLogs (Join-Path $PionData "host\logs") 2>&1 } else { @("the final version is not running") }
@@ -1400,6 +1426,39 @@ try {
         Verdict "QC" "$($ph): after Esc, every window takes messages 5 s in a row within 60 s" ($x -and "$($x.steady_after_esc_s)" -match '^\d+$') $(if ($x) { "steady $($x.steady_after_esc_s) s after Esc; $($x.after_bad) probes not answered meanwhile" } else { "" })
       }
       foreach ($l in @(if ($qj -and $qj.PSObject.Properties["log_lines"]) { $qj.log_lines })) { Say "host log: $l" }
+    }
+    if ($PointAsk) {
+      Section "point to ask"
+      $paReady = $false
+      if ($script:FinalOnline) {
+        $paUntil = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $paUntil) {
+          if (@(Log-Lines | Select-Object -Skip $Hop2SrvMark | Where-Object { $_ -cmatch [regex]::Escape("api GET /v1/comma/workspaces 200") }).Count -gt 0) {
+            $paReady = $true
+            break
+          }
+          Start-Sleep -Milliseconds 500
+        }
+        if ($paReady) { Start-Sleep -Seconds 2 }
+      }
+      Verdict "PA" "the final build received live /v1/comma/workspaces from the loopback API (enabling Point to Ask)" $paReady "final_online=$($script:FinalOnline)"
+      $po = if ($script:FinalOnline) { & pwsh -NoProfile -File (Join-Path $PSScriptRoot "pointask-probe.ps1") -AppPid $live.Id -HostLogs (Join-Path $PionData "host\logs") -PionData $PionData 2>&1 } else { @("the final version is not running") }
+      $pj = $null; try { $pj = (@($po) | Where-Object { "$_" -match '^\{' } | Select-Object -Last 1) | ConvertFrom-Json } catch { }
+      [System.IO.File]::WriteAllText((Join-Path $Logs "pointask.json"), (Redact ((@($po) | ForEach-Object { "$_" }) -join "`n")))
+      $Summary["pointask"] = $pj
+      . (Join-Path $PSScriptRoot "pointask-probe-check.ps1")
+      foreach ($row in @(Test-PointAskProbe $pj)) {
+        $detail = $row.detail
+        if (-not $pj) {
+          $rawErr = ((@($po) | ForEach-Object { "$_" }) -join " ").Trim()
+          if ($rawErr) { $detail = "no probe JSON: $rawErr" }
+        }
+        Verdict "PA" $row.check ([bool]$row.ok) $detail
+      }
+      if ($pj -and $pj.PSObject.Properties["error"] -and $pj.error) {
+        Verdict "PA" "pointask-probe.ps1 completed without unhandled error" $false "$($pj.error)"
+      }
+      foreach ($l in @(if ($pj -and $pj.PSObject.Properties["log_lines"]) { $pj.log_lines })) { Say "host log: $l" }
     }
     }
   } else {
@@ -1419,15 +1478,16 @@ try {
   try { if ($RootCa) { $store = [System.Security.Cryptography.X509Certificates.X509Store]::new("Root", "LocalMachine"); $store.Open("ReadWrite"); $store.Remove($RootCa); $store.Close() } } catch { Verdict "end" "the throwaway root is removed" $false $_.Exception.Message }
   # (twohoplent: both read back from the machine, whatever happened above: the hosts file as it was, no line for either
   # name, and no root of the drill's name in LocalMachine\Root)
-  if ($Lent) {
+  if ($ServeApi) {
+    $apiTag = if ($Lent) { "twohoplent" } else { "twohoppa" }
     $names = @($ApiHost) + @(if ($script:RelHost) { $script:RelHost })
     $now = $null; $why = ""
     try { $now = [System.IO.File]::ReadAllText($Hosts) } catch { $why = $_.Exception.Message }
     $left = @(if ($null -ne $now) { $now -split "`r?`n" | Where-Object { $l = $_; @($names | Where-Object { $l -cmatch ("(^|\s)" + [regex]::Escape($_) + "(\s|$)") }).Count } })
-    Verdict "end" "twohoplent: the hosts file is read back as it was before the drill, no line for $($names -join ' or ')" ($null -ne $now -and ($null -eq $HostsBefore -or $now -ceq $HostsBefore) -and $left.Count -eq 0) "$(if ($why) { "not read: $why" } else { "$($left.Count) such lines; same as before: $($null -eq $HostsBefore -or $now -ceq $HostsBefore)" })"
+    Verdict "end" "${apiTag}: the hosts file is read back as it was before the drill, no line for $($names -join ' or ')" ($null -ne $now -and ($null -eq $HostsBefore -or $now -ceq $HostsBefore) -and $left.Count -eq 0) "$(if ($why) { "not read: $why" } else { "$($left.Count) such lines; same as before: $($null -eq $HostsBefore -or $now -ceq $HostsBefore)" })"
     $roots = @(); $why = ""
     try { $st = [System.Security.Cryptography.X509Certificates.X509Store]::new("Root", "LocalMachine"); $st.Open("ReadOnly"); try { $roots = @($st.Certificates | Where-Object { $_.Subject -ceq "CN=comma drill throwaway root" } | ForEach-Object Thumbprint) } finally { $st.Close() } } catch { $why = $_.Exception.Message }
-    Verdict "end" "twohoplent: no throwaway root of the drill is left in LocalMachine\Root (read back by its name)" (-not $why -and $roots.Count -eq 0) "$(if ($why) { "not read: $why" } else { "$($roots.Count) left $($roots -join ',')" })"
+    Verdict "end" "${apiTag}: no throwaway root of the drill is left in LocalMachine\Root (read back by its name)" (-not $why -and $roots.Count -eq 0) "$(if ($why) { "not read: $why" } else { "$($roots.Count) left $($roots -join ',')" })"
   }
   [System.IO.File]::WriteAllText((Join-Path $Work "watch.stop"), "stop")
   foreach ($jb in @($script:Watch, $script:JournalWatch, $script:Hold)) { if ($jb) { $null = Wait-Job $jb -Timeout 15; Remove-Job $jb -Force -ErrorAction SilentlyContinue } }
@@ -1476,11 +1536,13 @@ try {
     elseif ($Hop2Fault) { if ($Hops.hop1.applied -and $Hops.hop2.applied -and $script:FinalOnline) { "HOP 2 UNDER $($Hop2Fault): PASSED" } else { "NOT PASSED" } }
     elseif ($HandApply) { if ($Hops.hop1.applied -and $Hops.hop2.applied -and $script:FinalOnline -and $script:BackApplied) { "HAND APPLY: PASSED (hop 1 applied, the fix applied by hand and running, the way back applied)" } else { "NOT PASSED" } }
     elseif ($RestartNow) { if ($Hops.hop1.applied -and $Hops.hop2.applied -and $script:FinalOnline) { "RESTART NOW: PASSED (hop 2 applied by the app's own button, the final version running)" } else { "NOT PASSED" } }
+    elseif ($Unified) { if ($Hops.hop1.applied -and $Hops.hop2.applied -and $script:UnifiedDone) { "UNIFIED: PASSED (the bridge applied through Velopack, the build after it by Invar's updater, a broken one taken back)" } else { "NOT PASSED" } }
     elseif ($Hops.hop1.applied -and $Hops.hop2.applied -and $script:FinalOnline) { "ALL THE WAY: PASSED (both hops applied, the final version running)" }
     else { "NOT PASSED" }
   # (said as it is: hop 1 over the released app's real address and real certificate is not what an override shows)
   $Summary["not_shown"] = @(
     $(if ($Hop1Override) { "hop 1 over the released app's own https address and the release host's real certificate (its address was overridden)" })
+    $(if ($Unified) { "the release's own signing key: the two packages' build.json has a key of this run in its place" })
     $(if ($RestartNow) { "the button in a build with an identity of its own, which installs through Invar's updater as it quits (UpdateAtQuit): the drill's packages update through Velopack" })
     $(Core-NotShown)
     "the released app's local service (station launcher, Node) running while it is replaced: offline with a made-up account it starts none, so that timing is shown only on a person's machine"

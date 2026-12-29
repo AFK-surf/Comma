@@ -11,7 +11,6 @@ import {
   useRouterThreadHost,
 } from "../../router-threads/routerThreadHost";
 import { HomeDesk } from "../HomeDesk";
-import { HomeFirstPrinciples } from "../HomeFirstPrinciples";
 import { HomeSpacesScope } from "../../homeSpacesFlag";
 import { RouterThreadsOn } from "../../../test/routerThreadsOn";
 
@@ -53,13 +52,8 @@ interface Frame {
   surfaceOpacity: string | undefined;
 }
 
-/** Each Home, and where its Greeting stands. */
+/** Unified Home, and where its Greeting stands. */
 const homes = [
-  {
-    greetPanel: () => document.querySelector<HTMLElement>("#comma-home-greet-panel")!,
-    Home: HomeFirstPrinciples,
-    homeSpaces: false,
-  },
   {
     greetPanel: () => screen.getByTestId("home-sidebar"),
     Home: HomeDesk,

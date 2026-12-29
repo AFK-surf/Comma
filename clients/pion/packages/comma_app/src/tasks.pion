@@ -1240,16 +1240,16 @@ fn task_filter_row(p : view::View, f : Frame, menu : headless::Menu, level : com
   })
 }
 
-// (the room of the filter's menu `width` across: its rows' `py-xs`, all of it inside its border, which takes its own)
+// (the room of the filter's menu `width` across: its rows' `py-sm`, all of it inside its border, which takes its own)
 fn filter_menu_room(p : view::View, width : Double) -> Unit {
   let edge = comma_tokens::border_width_0_5
-  let _ = p.width(view::Live::Is(Some(width + edge * 2.0))).padding(view::Live::Is((edge, comma_tokens::space_xs + edge, edge, comma_tokens::space_xs + edge)))
+  let _ = p.width(view::Live::Is(Some(width + edge * 2.0))).padding(view::Live::Is((edge, comma_tokens::space_sm + edge, edge, comma_tokens::space_sm + edge)))
 }
 
 // (Filter tasks (TaskStatusFilter): the toolbar's Filter button, `bg-tertiary text-fg-brand-primary` while the filter
 // narrows, with a brand dot on its top right edge (`size-sm` `bg-fg-brand-primary`, cut out of the toolbar by a
 // `ring-2` of `bg-primary`); its menu (`w-[--task-workspace-filter-menu-width] bg-popup-secondary px-sm
-// shadow-2xl`, `py-xs` (menuClasses' own, after `py-sm` in the stylesheet), its border round them) under it at its end, `spacing.xs` off: Status, the sections the Tasks have, then Dates (its
+// shadow-2xl`, `py-sm`, its border round them) under it at its end, `spacing.xs` off: Status, the sections the Tasks have, then Dates (its
 // two dates a level further); each opens its choices beside it. A choice made never closes it; a press outside or
 // Escape does)
 fn tasks_filter_menu(acts : view::View, f : Frame, now : () -> Int64, filtered : () -> Bool) -> Unit {
@@ -3595,7 +3595,7 @@ fn whiteboard_section(p : view::View, m : comma_app_state::AppModel, id : String
         return
       }
       panel_section(v, fn() { msg("whiteboard_default_title") }, fn(sec : view::View) {
-        let lead = fn(g : view::View) { pill_glyph(g, "LayoutGridIcon") }
+        let lead = fn(g : view::View) { pill_glyph(g, "ShapesPlusXSquareCircleIcon") }
         if !ro && applying {
           let _ = panel_pill(sec, lead, fn() { msg("whiteboard_applying") }, press=fn() { () }, disabled=fn() { true })
         } else if !ro && unapplied > 0 {
@@ -3912,7 +3912,14 @@ fn task_details_toggle_in(head : view::View, f : Frame, id : String, wide : () -
   }, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-    .ground(view::Live::By(fn() { let c = comma_ui::colors(); if shown() { if hand.shown(b) > 0.5 { c.sidebar_bg_item } else { c.bg_quaternary } } else { comma_ui::alpha(c.button_tertiary_bg_hover, hand.shown(b)) } }))
+    .ground(view::Live::By(fn() {
+      let c = comma_ui::colors()
+      if shown() {
+        comma_ui::mix(c.sidebar_bg_item, hand.shown(b), c.bg_quaternary)
+      } else {
+        comma_ui::alpha(c.sidebar_bg_item, hand.shown(b))
+      }
+    }))
     let _ = comma_ui::icon_node(b, ic("ListBulletsIcon"), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if shown() { c.text_primary } else { c.sidebar_icon_primary } })
   })
   // (a popover no longer: the page grew wide enough to dock them)

@@ -104,6 +104,8 @@ pub enum SideTab {
   Task(TaskTab)
   Drive(String)
   Board(BoardTab)
+  // A widget of Home open whole (home_spaces.pion), by its id.
+  Widget(String)
   App(AppTab)
   Screen(ScreenTab)
   Changes(ChangesTab)
@@ -124,6 +126,7 @@ pub fn SideTab::id(self : SideTab) -> String {
     SideTab::Task(t) => "task:" + t.task
     SideTab::Drive(f) => "drive:" + f
     SideTab::Board(b) => "board:" + b.board_id
+    SideTab::Widget(id) => "widget:" + id
     SideTab::Asc(ws, name) => "asc:" + ws + ":" + name
     SideTab::App(a) => "app:" + a.app
     SideTab::Screen(s) => screen_tab_id(s.device, s.screen, s.apps)
@@ -142,6 +145,7 @@ fn SideTab::kind(self : SideTab) -> Int {
     SideTab::Asc(_, _) => 8
     SideTab::Drive(_) => 2
     SideTab::Board(_) => 2
+    SideTab::Widget(_) => 2
     SideTab::App(_) => 3
     SideTab::Screen(_) => 4
     SideTab::Changes(_) => 5
@@ -736,7 +740,7 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
     }
     SidebarAct::ExpandTask(id) => {
       let fx = self.sidebar_close(["task:" + id])
-      for x in self.dispatch(AppAction::Navigate(Route::Tasks(signals::untracked(fn() { self.tasks_view.get() }), None, Some(id)))) {
+      for x in self.navigate_to_task_detail(id) {
         fx.push(x)
       }
       fx

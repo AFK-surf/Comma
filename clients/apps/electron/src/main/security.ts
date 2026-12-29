@@ -1,4 +1,5 @@
 import type { BrowserWindowConstructorOptions, Session, WebContents } from "electron";
+import { isPublicHttpsIconUrl } from "@comma/chat-contract/dynamic-ui-view";
 import { htmlPreviewRuntimeUrl } from "@comma/chat-contract/html-preview-runtime";
 import { miniAppRuntimeUrl } from "@comma/chat-contract/mini-app-runtime";
 import { realMainClock, type MainClock } from "./clock";
@@ -143,6 +144,7 @@ export function installDynamicUiNetworkSecurity(
     { start: number; count: number; active: Set<number> }
   >();
   const pending = new Map<number, number>();
+  const strippedImageRequests = new Set<number>();
   target.webRequest.onBeforeRequest((details, callback) => {
     if (details.url.startsWith("comma-app:")) {
       callback({ cancel: details.url !== miniAppRuntimeUrl });
@@ -186,6 +188,17 @@ export function installDynamicUiNetworkSecurity(
       details.resourceType === "script" &&
       details.url.startsWith("https://");
     if (!card && !framelessScript) {
+      if (
+        strippedImageRequests.has(details.id) ||
+        (details.resourceType === "image" && /^https:/i.test(details.url))
+      ) {
+        if (!isPublicHttpsIconUrl(details.url)) {
+          strippedImageRequests.delete(details.id);
+          callback({ cancel: true });
+          return;
+        }
+        strippedImageRequests.add(details.id);
+      }
       callback({ cancel: false });
       return;
     }
@@ -222,7 +235,7 @@ export function installDynamicUiNetworkSecurity(
   });
   target.webRequest.onBeforeSendHeaders((details, callback) => {
     const requestHeaders = { ...details.requestHeaders };
-    if (pending.has(details.id)) {
+    if (pending.has(details.id) || strippedImageRequests.has(details.id)) {
       for (const name of Object.keys(requestHeaders)) {
         if (
           ["cookie", "authorization", "proxy-authorization", "referer"].includes(
@@ -238,6 +251,7 @@ export function installDynamicUiNetworkSecurity(
     const key = pending.get(details.id);
     if (key !== undefined) budgets.get(key)?.active.delete(details.id);
     pending.delete(details.id);
+    strippedImageRequests.delete(details.id);
   };
   target.webRequest.onCompleted(finish);
   target.webRequest.onErrorOccurred(finish);

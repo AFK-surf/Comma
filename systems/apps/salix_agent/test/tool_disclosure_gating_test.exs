@@ -15,6 +15,10 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     def resolve(_agent), do: SystemsRuntime.get_env(:salix_agent, :gating_media_stub)
   end
 
+  defmodule HomeSpacesAlwaysOn do
+    def enabled_for_ctx?(_ctx), do: true
+  end
+
   setup do
     prev =
       Map.new(
@@ -115,6 +119,87 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     assert %{"status" => "guidance", "error" => "tool is not callable in this session"} =
              Jason.decode!(result.content)
+  end
+
+  test "image.generate is disclosed only when image_config is configured and fails open on resolver error" do
+    SystemsRuntime.put_env(:salix_agent, :media_resolver, MediaStubResolver)
+
+    base_ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        agent_id: "agent-img-1",
+        tenant_id: "tenant-1",
+        session_id: "s-img-1",
+        role: "router",
+        runtime_kind: :internal,
+        visible_reply_guard: :clean,
+        visible_reply_phase: :clean
+      })
+
+    # Restricted / unconfigured agent (empty media config): image.generate is hidden and refused.
+    SystemsRuntime.put_env(:salix_agent, :gating_media_stub, {:ok, %{}})
+    denied_disclosure = ToolDisclosure.materialize("router", :internal, base_ctx)
+    denied_ctx = Map.put(base_ctx, :tool_disclosure, denied_disclosure)
+    refute ToolDisclosure.callable?(denied_ctx, "image.generate")
+    refute ToolDisclosure.callable?(denied_ctx, "video.generate")
+
+    [denied_result] =
+      SalixAgent.SessionToolDispatch.execute(
+        [%{"id" => "img1", "name" => "image.generate", "args" => %{"prompt" => "birthday card"}}],
+        denied_ctx
+      )
+
+    assert %{"status" => "guidance", "error" => "tool is not callable in this session"} =
+             Jason.decode!(denied_result.content)
+
+    # Configured platform image_config (provider_config.base_url) without video_config:
+    # image.generate is callable while video.generate stays unavailable.
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :gating_media_stub,
+      {:ok,
+       %{
+         "image_config" => %{
+           "provider" => "openai",
+           "model" => "gpt-image-2",
+           "provider_config" => %{"base_url" => "https://image.example.test/v1"}
+         }
+       }}
+    )
+
+    image_only_disclosure = ToolDisclosure.materialize("router", :internal, base_ctx)
+    image_only_ctx = Map.put(base_ctx, :tool_disclosure, image_only_disclosure)
+    assert ToolDisclosure.callable?(image_only_ctx, "image.generate")
+    refute ToolDisclosure.callable?(image_only_ctx, "video.generate")
+
+    # Configured tenant Codex subscription image_config: image.generate stays callable.
+    tenant_id = SalixStore.Ids.new_tenant_id()
+
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :gating_media_stub,
+      {:ok,
+       %{
+         "image_config" => %{
+           "provider" => "openai",
+           "model" => "gpt-image-2",
+           "credential_scope" => "tenant",
+           "provider_config" => %{"account_pool" => "codex"},
+           "account_pool_tenant" => tenant_id
+         }
+       }}
+    )
+
+    codex_disclosure = ToolDisclosure.materialize("router", :internal, base_ctx)
+    codex_ctx = Map.put(base_ctx, :tool_disclosure, codex_disclosure)
+    assert ToolDisclosure.callable?(codex_ctx, "image.generate")
+    refute ToolDisclosure.callable?(codex_ctx, "video.generate")
+
+    # Resolver error fails open so transient store failures do not strip configured media tools.
+    SystemsRuntime.put_env(:salix_agent, :gating_media_stub, {:error, :unavailable})
+    fallback_disclosure = ToolDisclosure.materialize("router", :internal, base_ctx)
+    fallback_ctx = Map.put(base_ctx, :tool_disclosure, fallback_disclosure)
+    assert ToolDisclosure.callable?(fallback_ctx, "image.generate")
+    assert ToolDisclosure.callable?(fallback_ctx, "video.generate")
   end
 
   test "management and label tools are discovered on demand without changing the prefix" do
@@ -292,8 +377,13 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     ordinary_vis = Map.new(ordinary_worker["tools"], &{&1["name"], &1["prompt_visibility"]})
 
-    for name <- triage_manual ++ triage_summary ++ ["im_api.slack.post_message"] do
+    for name <-
+          triage_manual ++ ["im_api.internal.station_task.list", "im_api.slack.post_message"] do
       assert ordinary_vis[name] == "hidden", name
+    end
+
+    for name <- triage_summary -- ["im_api.internal.station_task.list"] do
+      assert ordinary_vis[name] == "summary", name
     end
 
     ordinary_prompt =
@@ -309,8 +399,13 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     router_vis = Map.new(router_disclosure["tools"], &{&1["name"], &1["prompt_visibility"]})
 
-    for name <- triage_manual ++ triage_summary ++ ["im_api.slack.post_message"] do
+    for name <-
+          triage_manual ++ ["im_api.internal.station_task.list", "im_api.slack.post_message"] do
       assert router_vis[name] == "hidden", name
+    end
+
+    for name <- triage_summary -- ["im_api.internal.station_task.list"] do
+      assert router_vis[name] == "summary", name
     end
   end
 
@@ -389,7 +484,7 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     router_schema = ToolDisclosure.entry_schema(router_ui)
 
     assert Map.keys(router_schema["properties"]) |> Enum.sort() ==
-             ~w(previous_ui_ref state summary view)
+             ~w(pin previous_ui_ref state summary view)
 
     assert router_schema["required"] |> Enum.sort() == ~w(summary view)
     refute Map.has_key?(router_schema["properties"], "html")
@@ -409,21 +504,22 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
       |> Jason.decode!()
 
     assert Map.keys(help_payload["input_schema"]["properties"]) |> Enum.sort() ==
-             ~w(previous_ui_ref state summary view)
+             ~w(pin previous_ui_ref state summary view)
 
     example_params = get_in(help_payload, ["examples", "internal_llm", "arguments", "params"])
 
     assert {:ok, %{"version" => 4}} =
              SalixAgent.Tools.DynamicUI.validate(example_params, declarative_only: true)
 
-    # Worker disclosure keeps ui.create at summary visibility with full legacy+view schema.
+    # Worker disclosure keeps ui.create at summary visibility with declarative view schema
+    # (legacy html/script writes are frozen in Intelligent UI PR 2).
     worker_ui = Enum.find(worker_disclosure["tools"], &(&1["name"] == "ui.create"))
     assert worker_ui["prompt_visibility"] == "summary"
     worker_schema = ToolDisclosure.entry_schema(worker_ui)
-    assert Map.has_key?(worker_schema["properties"], "html")
-    assert Map.has_key?(worker_schema["properties"], "script")
-    assert Map.has_key?(worker_schema["properties"], "data")
+    refute Map.has_key?(worker_schema["properties"], "html")
+    refute Map.has_key?(worker_schema["properties"], "script")
     assert Map.has_key?(worker_schema["properties"], "view")
+    assert worker_schema["required"] |> Enum.sort() == ~w(summary view)
 
     # Disabling ui.create removes disclosure, rejects help, and omits the Router UI prompt section.
     refute Enum.any?(disabled_disclosure["tools"], &(&1["name"] == "ui.create"))
@@ -497,6 +593,14 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     assert Map.keys(ToolDisclosure.entry_schema(guest_ui)["properties"]) |> Enum.sort() ==
              ~w(previous_ui_ref state summary view)
+
+    # A guest prompt never names a tool that the guest cannot call.
+    guest_prompt =
+      SalixAgent.ToolPolicy.session_prompt("router", %{}, nil, :internal, guest_disclosure, %{})
+
+    refute guest_prompt =~ "im_api.internal.task.create"
+
+    for prompt <- [router_prompt, guest_prompt], do: refute(prompt =~ "{{")
   end
 
   test "router-only tools use a compact inline tag, omit duplicate manual notes on first screen, and handle empty disclosures safely" do
@@ -548,5 +652,431 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     assert is_nil(ToolDisclosure.prompt_section(nil))
     assert is_nil(ToolDisclosure.prompt_section(%{}))
+  end
+
+  test "HomeSpaces widget intent promotes ui.create, home.widget.pin, and home.widget.update to manual visibility for zero tool.help round-trips" do
+    base_ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        runtime_kind: :internal,
+        home_spaces_enabled: true
+      })
+
+    ordinary = ToolDisclosure.materialize_static("router", :internal, base_ctx)
+    ordinary_vis = Map.new(ordinary["tools"], &{&1["name"], &1["prompt_visibility"]})
+    assert ordinary_vis["ui.create"] == "summary"
+    assert ordinary_vis["home.widget.pin"] == "summary"
+    assert ordinary_vis["home.widget.update"] == "summary"
+
+    for intent_ctx <- [
+          Map.put(base_ctx, :home_widget_intent, true),
+          Map.put(base_ctx, :user_message, "New widget for Home: Track design-dna stars"),
+          Map.put(base_ctx, :trusted_origins, [
+            %{"widget_id" => "hwg_11111111-1111-4111-8111-111111111111"}
+          ])
+        ] do
+      assert ToolDisclosure.home_widget_intent?(intent_ctx)
+      promoted = ToolDisclosure.materialize_static("router", :internal, intent_ctx)
+      vis = Map.new(promoted["tools"], &{&1["name"], &1["prompt_visibility"]})
+
+      assert vis["ui.create"] == "manual"
+      assert vis["home.widget.pin"] == "manual"
+      assert vis["home.widget.update"] == "manual"
+
+      section = ToolDisclosure.prompt_section(promoted, :internal)
+      assert section =~ "\"pin\""
+      assert section =~ "home.widget.pin"
+    end
+  end
+
+  test "production Router round path (InternalSession -> RoundConfig.round_session_context -> materialize_round_snapshot) auto-promotes widget tools without mutating cached snapshot" do
+    alias SalixAgent.{InternalSession, RoundConfig}
+
+    prev_home_spaces = SystemsRuntime.get_env(:salix_agent, :home_spaces_mod)
+    SystemsRuntime.put_env(:salix_agent, :home_spaces_mod, HomeSpacesAlwaysOn)
+
+    on_exit(fn ->
+      case prev_home_spaces do
+        nil -> SystemsRuntime.delete_env(:salix_agent, :home_spaces_mod)
+        val -> SystemsRuntime.put_env(:salix_agent, :home_spaces_mod, val)
+      end
+    end)
+
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(group_id)
+
+    %{"agent_id" => router_id} =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        "role" => "router",
+        "name" => "Router"
+      })
+
+    # Real InternalSession with a `/New widget` user message
+    widget_session =
+      InternalSession.new(router_id, "sess-widget-intent-1")
+      |> InternalSession.apply_events([
+        %{
+          "type" => "delivery",
+          "message_id" => 1,
+          "from_queue" => true,
+          "role" => "user",
+          "content" => "New widget for Home: 帮我盯一下 design-dna 的 star 数变化",
+          "source_message_id" => "msg-widget-1",
+          "trusted_origin" => %{"provider" => "internal", "source_actor_type" => "user"},
+          "created_at" => 1
+        }
+      ])
+
+    widget_ctx = RoundConfig.round_session_context(widget_session)
+    assert widget_ctx[:turn_text] =~ "New widget for Home:"
+    assert ToolDisclosure.home_widget_intent?(widget_ctx)
+
+    # Cached snapshot stays pure & summary-only (preserves prompt budget & cache stability)
+    assert {:ok, snapshot} = RoundConfig.build_round_snapshot(router_id, widget_ctx)
+
+    snap_vis =
+      Map.new(
+        snapshot.session_config.tool_disclosure["tools"],
+        &{&1["name"], &1["prompt_visibility"]}
+      )
+
+    assert snap_vis["ui.create"] == "summary"
+    assert snap_vis["home.widget.pin"] == "summary"
+    assert snap_vis["home.widget.update"] == "summary"
+
+    # Production materialize_round_snapshot promotes widget tools on widget-intent turn
+    assert {:ok, %{session_config: promoted_cfg}} =
+             RoundConfig.materialize_round_snapshot(router_id, snapshot, widget_ctx)
+
+    promoted_vis =
+      Map.new(promoted_cfg.tool_disclosure["tools"], &{&1["name"], &1["prompt_visibility"]})
+
+    assert promoted_vis["ui.create"] == "manual"
+    assert promoted_vis["home.widget.pin"] == "manual"
+    assert promoted_vis["home.widget.update"] == "manual"
+    assert promoted_cfg.system_prompt =~ "\"pin\""
+
+    # Ordinary turn in a real session stays on the cached @summary snapshot
+    plain_session =
+      InternalSession.new(router_id, "sess-plain-1")
+      |> InternalSession.apply_events([
+        %{
+          "type" => "delivery",
+          "message_id" => 1,
+          "from_queue" => true,
+          "role" => "user",
+          "content" => "今天天气怎么样？",
+          "source_message_id" => "msg-plain-1",
+          "trusted_origin" => %{"provider" => "internal", "source_actor_type" => "user"},
+          "created_at" => 1
+        }
+      ])
+
+    plain_ctx = RoundConfig.round_session_context(plain_session)
+    refute ToolDisclosure.home_widget_intent?(plain_ctx)
+
+    assert {:ok, %{session_config: plain_cfg}} =
+             RoundConfig.materialize_round_snapshot(router_id, snapshot, plain_ctx)
+
+    plain_vis =
+      Map.new(plain_cfg.tool_disclosure["tools"], &{&1["name"], &1["prompt_visibility"]})
+
+    assert plain_vis["ui.create"] == "summary"
+    assert plain_vis["home.widget.pin"] == "summary"
+  end
+
+  test "home_widget_intent? matches trusted_origins widget IDs, legacy origin, Web/Pion target_widget_id markers, and Refresh/Reply phrases" do
+    base_ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        agent_id: "agent-widget-intent-2",
+        tenant_id: "tenant-widget-intent-2",
+        group_id: "grp1_widget_intent_2",
+        session_id: "s-widget-intent-2",
+        role: "router",
+        runtime_kind: :internal,
+        home_spaces_enabled: true
+      })
+
+    matching_contexts = [
+      # RoundConfig.round_session_context/1 populates :trusted_origins (no :origin key)
+      Map.put(base_ctx, :trusted_origins, [
+        %{"provider" => "internal", "widget_id" => "hwg_11111111-1111-4111-8111-111111111111"}
+      ]),
+      Map.put(base_ctx, :trusted_origins, [
+        %{
+          "provider" => "internal",
+          "home_widget_id" => "hwg_11111111-1111-4111-8111-111111111112"
+        }
+      ]),
+      # Legacy :origin compatibility
+      Map.put(base_ctx, :origin, %{
+        "provider" => "internal",
+        "widget_id" => "hwg_11111111-1111-4111-8111-111111111113"
+      }),
+      # Web New widget attachedTexts format
+      Map.put(
+        base_ctx,
+        :turn_text,
+        "Track daily signups\ntarget_widget_id: hwg_22222222-2222-4222-8222-222222222222"
+      ),
+      # Pion Starter bracketed marker format
+      Map.put(
+        base_ctx,
+        :turn_text,
+        "Show Tokyo weather\n[target_widget_id: hwg_33333333-3333-4333-8333-333333333333]"
+      ),
+      # Refresh / Reply phrases (EN & ZH)
+      Map.put(base_ctx, :turn_text, "Refresh this widget with latest numbers"),
+      Map.put(base_ctx, :turn_text, "Reply to widget: switch to compact mode"),
+      Map.put(base_ctx, :turn_text, "刷新卡片数据")
+    ]
+
+    for ctx <- matching_contexts do
+      assert ToolDisclosure.home_widget_intent?(ctx), "expected widget intent for #{inspect(ctx)}"
+      promoted = ToolDisclosure.materialize_static("router", :internal, ctx)
+      vis = Map.new(promoted["tools"], &{&1["name"], &1["prompt_visibility"]})
+
+      assert vis["ui.create"] == "manual"
+      assert vis["home.widget.pin"] == "manual"
+      assert vis["home.widget.update"] == "manual"
+    end
+
+    refute ToolDisclosure.home_widget_intent?(
+             Map.put(base_ctx, :turn_text, "Summarize this thread")
+           )
+  end
+
+  test "preset_reflection worker pre-discloses read_conversation and search_conversations at summary while ordinary worker keeps them hidden" do
+    im_entries =
+      Enum.map(
+        ~w(
+          im_api.internal.read_conversation
+          im_api.internal.search_conversations
+          im_api.slack.post_message
+        ),
+        fn name ->
+          %{
+            "name" => name,
+            "summary" => "Summary for #{name}.",
+            "manual" => "Manual for #{name}.",
+            "input_schema" => %{"type" => "object"}
+          }
+        end
+      )
+
+    base_ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :internal})
+
+    reflection_ctx =
+      Map.put(base_ctx, :trusted_origins, [%{"preset_reflection" => true}])
+
+    reflection_disc =
+      ToolDisclosure.materialize_prepared("worker", :internal, reflection_ctx, im_entries, [])
+
+    assert reflection_disc["preset_reflection"] == true
+    r_vis = Map.new(reflection_disc["tools"], &{&1["name"], &1["prompt_visibility"]})
+    assert r_vis["im_api.internal.read_conversation"] == "summary"
+    assert r_vis["im_api.internal.search_conversations"] == "summary"
+    assert r_vis["im_api.slack.post_message"] == "hidden"
+
+    ordinary_disc =
+      ToolDisclosure.materialize_prepared("worker", :internal, base_ctx, im_entries, [])
+
+    refute Map.has_key?(ordinary_disc, "preset_reflection")
+    o_vis = Map.new(ordinary_disc["tools"], &{&1["name"], &1["prompt_visibility"]})
+    assert o_vis["im_api.internal.read_conversation"] == "hidden"
+    assert o_vis["im_api.internal.search_conversations"] == "hidden"
+
+    # Untrusted top-level ctx flag without trusted_origins does not trigger preset_reflection.
+    for untrusted <- [
+          Map.put(base_ctx, :preset_reflection, true),
+          Map.put(base_ctx, "preset_reflection", true)
+        ] do
+      untrusted_disc =
+        ToolDisclosure.materialize_prepared("worker", :internal, untrusted, im_entries, [])
+
+      refute Map.has_key?(untrusted_disc, "preset_reflection")
+      u_vis = Map.new(untrusted_disc["tools"], &{&1["name"], &1["prompt_visibility"]})
+      assert u_vis["im_api.internal.read_conversation"] == "hidden"
+      assert u_vis["im_api.internal.search_conversations"] == "hidden"
+    end
+
+    # Router role never activates worker preset_reflection branch even with trusted_origins.
+    router_disc =
+      ToolDisclosure.materialize_prepared("router", :internal, reflection_ctx, im_entries, [])
+
+    refute Map.has_key?(router_disc, "preset_reflection")
+  end
+
+  test "standard Router and ordinary Worker disclose connected read-only IM tools at summary without unconnected noise or policy bypass" do
+    slack_reads = ~w(
+      im_api.slack.search
+      im_api.slack.get_channel_history
+      im_api.slack.get_thread_replies
+      im_api.slack.list_channels
+      im_api.slack.get_user_info
+      im_api.slack.message_search
+    )
+
+    feishu_reads = ~w(
+      im_api.feishu.search_messages
+      im_api.feishu.get_chat_history
+      im_api.feishu.get_thread_replies
+      im_api.feishu.list_chats
+      im_api.feishu.get_user
+    )
+
+    lark_reads = ~w(
+      im_api.lark.search_messages
+      im_api.lark.get_chat_history
+      im_api.lark.get_thread_replies
+      im_api.lark.list_chats
+      im_api.lark.get_user
+    )
+
+    qq_reads = ~w(im_api.qq.search_messages)
+
+    all_reads = slack_reads ++ feishu_reads ++ lark_reads ++ qq_reads
+
+    write_ops = ~w(
+      im_api.slack.post_message
+      im_api.feishu.send_text
+      im_api.lark.send_message
+      im_api.qq.send_message
+    )
+
+    mk_entry = fn name ->
+      %{
+        "name" => name,
+        "summary" => "Summary for #{name}.",
+        "manual" => "Manual for #{name}.",
+        "input_schema" => %{"type" => "object"}
+      }
+    end
+
+    base_ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :external})
+
+    # 1. Zero connected IM platforms -> zero IM read tool noise.
+    for role <- ["router", "worker"] do
+      empty_disc = ToolDisclosure.materialize_prepared(role, :external, base_ctx, [], [])
+      names = MapSet.new(empty_disc["tools"], & &1["name"])
+
+      for op <- all_reads do
+        refute MapSet.member?(names, op), "#{role} should not include unconnected #{op}"
+      end
+    end
+
+    # 2. All platforms connected -> standard IM read tools are "summary" (never "manual"),
+    #    while write tools stay "hidden" for both Router and ordinary Worker.
+    all_entries = Enum.map(all_reads ++ write_ops, mk_entry)
+
+    for role <- ["router", "worker"] do
+      disc = ToolDisclosure.materialize_prepared(role, :external, base_ctx, all_entries, [])
+      vis = Map.new(disc["tools"], &{&1["name"], &1["prompt_visibility"]})
+
+      for op <- all_reads do
+        assert vis[op] == "summary",
+               "#{role} expected #{op} to be summary, got #{inspect(vis[op])}"
+      end
+
+      for op <- write_ops do
+        assert vis[op] == "hidden",
+               "#{role} expected #{op} to remain hidden, got #{inspect(vis[op])}"
+      end
+    end
+
+    # 3. Prod (no slack.message_search in catalog) vs Staging (with slack.message_search):
+    #    unlisted message_search occupies 0 slots.
+    prod_slack_entries =
+      slack_reads
+      |> Enum.reject(&(&1 == "im_api.slack.message_search"))
+      |> Enum.map(mk_entry)
+
+    prod_disc =
+      ToolDisclosure.materialize_prepared("router", :external, base_ctx, prod_slack_entries, [])
+
+    prod_vis = Map.new(prod_disc["tools"], &{&1["name"], &1["prompt_visibility"]})
+    refute Map.has_key?(prod_vis, "im_api.slack.message_search")
+    assert prod_vis["im_api.slack.search"] == "summary"
+
+    # 4. Disabled policy still strips disabled IM read tools.
+    disabled_ctx = Map.put(base_ctx, :disabled_tools, ["im_api.slack.search"])
+
+    disabled_disc =
+      ToolDisclosure.materialize_prepared("router", :external, disabled_ctx, all_entries, [])
+
+    refute ToolDisclosure.callable?(%{tool_disclosure: disabled_disc}, "im_api.slack.search")
+
+    # 5. Triage worker keeps its own visibility rules (non-triage Feishu/Lark/QQ read tools stay hidden).
+    triage_ctx =
+      base_ctx
+      |> Map.put(:runtime_kind, :internal)
+      |> Map.put(:trusted_origins, [
+        %{"triage_investigation" => %{"conversation_id" => "conv_triage_1"}}
+      ])
+
+    triage_disc =
+      ToolDisclosure.materialize_prepared("worker", :internal, triage_ctx, all_entries, [])
+
+    triage_vis = Map.new(triage_disc["tools"], &{&1["name"], &1["prompt_visibility"]})
+    assert triage_vis["im_api.feishu.search_messages"] == "hidden"
+    assert triage_vis["im_api.lark.search_messages"] == "hidden"
+    assert triage_vis["im_api.qq.search_messages"] == "hidden"
+
+    # 6. Dynamic IM connections never mutate the internal LLM tool-schema prefix,
+    #    and external vs internal runtime disclosure sections diverge cleanly.
+    for role <- ["router", "worker"] do
+      empty_int = ToolDisclosure.materialize_prepared(role, :internal, base_ctx, [], [])
+
+      with_im_int =
+        ToolDisclosure.materialize_prepared(role, :internal, base_ctx, all_entries, [])
+
+      assert ToolDisclosure.internal_llm_specs(role, empty_int) ==
+               ToolDisclosure.internal_llm_specs(role, with_im_int)
+    end
+
+    ext_disc = ToolDisclosure.materialize_prepared("router", :external, base_ctx, all_entries, [])
+    int_disc = ToolDisclosure.materialize_prepared("router", :internal, base_ctx, all_entries, [])
+
+    assert ToolDisclosure.prompt_section(ext_disc, :external) !=
+             ToolDisclosure.prompt_section(int_disc, :internal)
+  end
+
+  test "internal Router keeps reply_message hidden yet helpable while internal and external RouterGuidanceContext diverge" do
+    base_ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :internal})
+
+    im_entries = [
+      %{
+        "name" => "im_api.slack.reply_message",
+        "summary" => "Reply in a Slack thread.",
+        "manual" => "Manual for im_api.slack.reply_message.",
+        "input_schema" => %{"type" => "object"}
+      }
+    ]
+
+    int_disc = ToolDisclosure.materialize_prepared("router", :internal, base_ctx, im_entries, [])
+    listed_names = Enum.map(ToolDisclosure.listed_tools(int_disc), & &1["name"])
+    refute "im_api.slack.reply_message" in listed_names
+
+    disc_ctx = %{tool_disclosure: int_disc}
+    assert ToolDisclosure.callable?(disc_ctx, "im_api.slack.reply_message")
+    assert ToolDisclosure.helpable?(disc_ctx, "im_api.slack.reply_message")
+
+    assert %{
+             "name" => "im_api.slack.reply_message",
+             "prompt_visibility" => "hidden",
+             "manual" => "Manual for im_api.slack.reply_message."
+           } = ToolDisclosure.find_disclosure_entry(disc_ctx, "im_api.slack.reply_message")
+
+    {[internal_msg], _state} =
+      SalixAgent.RouterGuidanceContext.prepare(%{}, %{role: "router"}, %{})
+
+    internal_body = internal_msg["content"]
+    cmft_section = SalixAgent.RouterGuidanceContext.cmft_section("router", %{})
+
+    assert is_binary(internal_body) and byte_size(internal_body) > 0
+    assert is_binary(cmft_section) and byte_size(cmft_section) > 0
+
+    cmft_body = String.replace_prefix(cmft_section, "## Router Guidance\n\n", "")
+    assert internal_body != cmft_body
   end
 end

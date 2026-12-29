@@ -4,10 +4,10 @@ import {
 } from "@comma/core/contract";
 // Settings › Team Workspace: the one group that manages the org of the Team Workspace the app works in. It shows only
 // while that workspace is a `kind: "team"` one; its overview is read only while one of its pages shows.
-import { useCall, useTopic } from "@comma/core-client";
+import { isTopicSubscribed, useCall, useCoreIfAny, useTopic } from "@comma/core-client";
 import { useCommaI18n, useCommaMessages } from "@comma/i18n/react";
 import type { SettingsCategoryGroupDefinition } from "@comma/ui/components/settings";
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { useActiveWorkspace } from "../activeWorkspace";
 import { useTeamSettingsGeneralTab } from "./TeamSettingsGeneralTab";
 import { useTeamSettingsMcpTab } from "./TeamSettingsMcpTab";
@@ -55,10 +55,21 @@ export function useTeamWorkspaceSettingsGroup({
   const m = useCommaMessages();
   const { locale } = useCommaI18n();
   const call = useCall();
+  const client = useCoreIfAny();
   const active = useActiveWorkspace()?.workspace;
   const workspace =
     active && getWorkspaceCapabilities(active).has("orgSettings") ? active.id : "";
   const shown = workspace !== "" && teamIds.has(activeCategoryId);
+  const usageShown = shown && activeCategoryId === teamCategoryIds.usage;
+  const activeUsageWs = usageShown ? workspace : null;
+  const prevUsageWs = useRef<string | null>(null);
+  const coldUsageSubscribe = useRef(false);
+  if (prevUsageWs.current !== activeUsageWs) {
+    prevUsageWs.current = activeUsageWs;
+    coldUsageSubscribe.current =
+      activeUsageWs !== null &&
+      !isTopicSubscribed(client, { topic: "teamAdmin", workspace: activeUsageWs });
+  }
   const { value } = useTopic(shown ? { topic: "teamAdmin", workspace } : null);
   const refresh = useCallback(() => {
     if (workspace) void call("teamAdmin.refresh", { workspace }).catch(() => undefined);
@@ -90,7 +101,7 @@ export function useTeamWorkspaceSettingsGroup({
     ctx,
     shown && activeCategoryId === teamCategoryIds.mcp
   );
-  const usage = useTeamSettingsUsageTab(ctx);
+  const usage = useTeamSettingsUsageTab(ctx, usageShown, coldUsageSubscribe.current);
 
   if (!workspace) return null;
   return {

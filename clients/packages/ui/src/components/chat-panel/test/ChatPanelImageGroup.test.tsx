@@ -536,4 +536,93 @@ describe("ChatPanelImageGroup", () => {
       revokeObjectURL.mockRestore();
     }
   });
+
+  it("renders unified copy + whiteboard entry cluster on single image with label", () => {
+    const onCopy = vi.fn().mockResolvedValue(undefined);
+    const onOpenWhiteboard = vi.fn();
+    const { container } = render(
+      <ChatPanelImageGroup
+        align="start"
+        images={[{ alt: "Generated 1", src: svgSource(10), onCopy, onOpenWhiteboard }]}
+      />
+    );
+
+    const cluster = container.querySelector(".chat-panel-image-toolbar-cluster");
+    expect(cluster).toHaveClass("has-whiteboard-entry");
+    expect(cluster?.querySelector(".chat-panel-image-toolbar")).not.toBeNull();
+    const wbEntry = screen.getByTestId("chat-media-whiteboard-entry");
+    expect(wbEntry).toHaveAttribute("data-surface", "image");
+    expect(wbEntry.querySelector(".chat-panel-whiteboard-entry-label")).toBeTruthy();
+  });
+
+  it("marks multi-image grid and stacked whiteboard entries data-shared-hidden during shared-element flight", async () => {
+    const onOpenWhiteboard = vi.fn();
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({
+        bottom: 220,
+        height: 160,
+        left: 40,
+        right: 200,
+        top: 60,
+        width: 160,
+        x: 40,
+        y: 60,
+        toJSON: () => ({}),
+      } as DOMRect);
+    stubProperty(HTMLElement.prototype, "animate", {
+      value: vi.fn(
+        () =>
+          ({
+            addEventListener: vi.fn(),
+            cancel: vi.fn(),
+            finished: new Promise(() => {}),
+          }) as unknown as Animation
+      ),
+    });
+
+    try {
+      // 1. Multi-image expanded grid (2 images)
+      const grid = render(
+        <ChatPanelImageGroup
+          align="start"
+          images={[
+            { alt: "Grid 1", src: svgSource(10), onOpenWhiteboard },
+            { alt: "Grid 2", src: svgSource(50), onOpenWhiteboard },
+          ]}
+        />
+      );
+      const gridCards = stackCards(grid.container);
+
+      fireEvent.click(gridCards[1]!, { detail: 1 });
+      await waitFor(() => {
+        const entries = within(grid.container).getAllByTestId(
+          "chat-media-whiteboard-entry"
+        );
+        expect(entries[0]).not.toHaveAttribute("data-shared-hidden", "true");
+        expect(entries[1]).toHaveAttribute("data-shared-hidden", "true");
+      });
+      grid.unmount();
+
+      // 2. Collapsed 4-image stack front card
+      const stacked = render(
+        <ChatPanelImageGroup
+          align="start"
+          images={sampleImages(4).map((image) => ({ ...image, onOpenWhiteboard }))}
+        />
+      );
+      const frontCard =
+        stacked.container.querySelector<HTMLButtonElement>('[data-stack-pos="0"]')!;
+
+      fireEvent.click(frontCard, { detail: 1 });
+      await waitFor(() => {
+        const stackedEntry = within(stacked.container).getByTestId(
+          "chat-media-whiteboard-entry"
+        );
+        expect(stackedEntry).toHaveAttribute("data-shared-hidden", "true");
+      });
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
 });

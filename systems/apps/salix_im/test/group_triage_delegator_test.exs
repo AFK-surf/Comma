@@ -131,6 +131,28 @@ defmodule SalixIM.GroupTriageDelegatorTest do
     {:ok, batch: batch, decision: decision}
   end
 
+  test "the investigation is told what a message quotes, up to a bound", ctx do
+    quoted = "refund 20261 was approved " <> String.duplicate("x", 5_000) <> "END"
+
+    message = %{
+      "sender_name" => "Lin",
+      "text" => "is this still true?",
+      "reply_to" => %{"message_id" => "7", "sender_name" => "Relay", "text" => quoted}
+    }
+
+    batch = %{ctx.batch | provider: "telegram", thread_key: "77", messages_json: [message]}
+
+    assert {:ok, _task} =
+             TaskDelegator.delegate(batch, %{"provider" => "telegram"}, ctx.decision,
+               external_chat: true
+             )
+
+    assert_received {:created, _group, _delegator, _worker, attrs}
+    assert attrs["content"] =~ "refund 20261 was approved"
+    refute attrs["content"] =~ "END"
+    assert attrs["conversation_metadata"]["group_triage"]["thread_key"] == "77"
+  end
+
   for provider <- ~w(feishu lark) do
     @provider provider
 
@@ -180,6 +202,26 @@ defmodule SalixIM.GroupTriageDelegatorTest do
       assert_received {:provider_call, "get_chat", %{"chat_id" => "oc_rd"}}
       refute_received {:provider_call, _op, _params}
     end
+  end
+
+  test "telegram: the investigation is a private Task held to an external chat", ctx do
+    batch = %{ctx.batch | provider: "telegram", connect_id: "con_tg", chat_id: "-1001"}
+
+    refused = fn _provider, _agent, _connect, op, _params ->
+      flunk("no live read of a Telegram chat: #{op}")
+    end
+
+    assert {:ok, _task} =
+             TaskDelegator.delegate(batch, %{"provider" => "telegram"}, ctx.decision,
+               provider_call: refused,
+               external_chat: true
+             )
+
+    assert_received {:created, _group_id, _delegator, worker, attrs}
+    assert worker != batch.router_agent_id
+
+    assert %{"provider" => "telegram", "chat_id" => "-1001", "external" => true} =
+             attrs["conversation_metadata"]["group_triage"]
   end
 
   test "each delivery into an investigation's Task carries its chat scope to the Worker" do

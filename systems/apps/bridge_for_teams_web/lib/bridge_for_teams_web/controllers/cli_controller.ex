@@ -20,6 +20,11 @@ defmodule BridgeForTeamsWeb.CLIController do
     LarkRunChecks,
     LarkScopes,
     Meetings,
+    Memberships,
+    Observability,
+    OnboardingStatus,
+    OrgCreationInvites,
+    OrgSlug,
     Orgs,
     ProjectIMConnects,
     Projects,
@@ -31,6 +36,7 @@ defmodule BridgeForTeamsWeb.CLIController do
   alias BridgeForTeams.Schema.{
     FeishuAppBinding,
     Organization,
+    OrgCreationInvite,
     OrgSsoConnection,
     OrgSsoIdentity,
     Project
@@ -63,6 +69,118 @@ defmodule BridgeForTeamsWeb.CLIController do
       |> Enum.map(&public_org/1)
 
     send_ok(conn, %{"orgs" => orgs})
+  end
+
+  def create_org_invite(conn, params) do
+    with {:ok, operator_org} <- authorize_operator_admin(conn),
+         {:ok, org_name} <- require_invite_org_name(params["name"]),
+         {:ok, slug_spec} <- parse_invite_slug_spec(params["slug"]),
+         {:ok, ttl_days} <- parse_invite_ttl_days(params["ttl_days"]),
+         {:ok, note} <- parse_invite_note(params["note"]),
+         {:ok, %{code: code, invite: invite}} <-
+           create_deduplicated_org_invite(org_name, slug_spec, ttl_days, note) do
+      user = current_user(conn)
+
+      _ =
+        Observability.record_audit(%{
+          org_id: operator_org.id,
+          actor_user_id: user.id,
+          actor_label: user.email || user.name || user.id,
+          action: "org_creation_invite.created",
+          resource_type: "org_creation_invite",
+          resource_id: invite.id,
+          resource_label: invite.org_slug,
+          result: "ok",
+          request_id: SystemsRuntime.Proc.uuid(),
+          metadata: %{
+            "invite_id" => invite.id,
+            "org_slug" => invite.org_slug,
+            "ttl_days" => ttl_days
+          }
+        })
+
+      base_url = conn |> dashboard_base_url() |> String.trim_trailing("/")
+      signup_url = base_url <> "/signup?" <> URI.encode_query(%{"invite_code" => code})
+
+      send_ok(
+        conn,
+        %{
+          "invite" => %{
+            "id" => invite.id,
+            "org_name" => invite.org_name,
+            "org_slug" => invite.org_slug,
+            "note" => invite.note,
+            "expires_at" => invite.expires_at && DateTime.to_iso8601(invite.expires_at),
+            "created_at" => invite.created_at && DateTime.to_iso8601(invite.created_at)
+          },
+          "code" => code,
+          "signup_url" => signup_url
+        }
+      )
+    else
+      {:error, :org_slug_taken} ->
+        send_error(
+          conn,
+          409,
+          "org_slug_taken",
+          "Organization slug is already in use by an organization or an active invite.",
+          %{}
+        )
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        send_error(
+          conn,
+          422,
+          "invalid_org_invite",
+          "Could not create organization invite code.",
+          %{"errors" => changeset_errors(changeset)}
+        )
+
+      error ->
+        send_cli_error(conn, error)
+    end
+  end
+
+  def orgs_onboarding_status(conn, params) do
+    limit = parse_onboarding_status_limit(params["limit"])
+    org_ref = trim(params["org"])
+    user = current_user(conn)
+
+    cond do
+      org_ref != "" ->
+        with {:ok, org} <- require_org(%{"org" => org_ref}),
+             {:ok, access_mode} <- authorize_org_onboarding_read(conn, org) do
+          entry =
+            case access_mode do
+              :operator ->
+                OnboardingStatus.project_org(org, include_billing_amounts: true)
+
+              {:member, role} ->
+                OnboardingStatus.project_org(org,
+                  actor_user: user,
+                  include_billing_amounts: role in ["owner", "admin"]
+                )
+            end
+
+          send_ok(conn, %{"orgs" => [entry], "count" => 1})
+        else
+          error -> send_cli_error(conn, error)
+        end
+
+      match?({:ok, _operator_org}, authorize_operator_admin(conn)) ->
+        orgs = OnboardingStatus.list_recent_orgs(limit: limit)
+        entries = OnboardingStatus.project_orgs(orgs, limit: limit, include_billing_amounts: true)
+        send_ok(conn, %{"orgs" => entries, "count" => length(entries)})
+
+      true ->
+        session = current_cli_session(conn)
+
+        org_role_pairs =
+          OnboardingStatus.list_cli_session_member_orgs(session.id, user.id, limit: limit)
+
+        entries = OnboardingStatus.project_orgs_for_user(org_role_pairs, user, limit: limit)
+        send_ok(conn, %{"orgs" => entries, "count" => length(entries)})
+    end
   end
 
   def projects(conn, params) do
@@ -1967,4 +2085,198 @@ defmodule BridgeForTeamsWeb.CLIController do
 
   defp truthy?(value) when value in [true, "true", "1", 1, "on"], do: true
   defp truthy?(_), do: false
+
+  defp authorize_operator_admin(conn) do
+    user = current_user(conn)
+    cli_session = current_cli_session(conn)
+
+    with slug when is_binary(slug) and slug != "" <- operator_org_slug(),
+         {:ok, org} <- Orgs.get_org_by_slug(slug),
+         {:ok, role} when role in ["owner", "admin"] <- Memberships.org_role(org.id, user.id),
+         :ok <- Login.authorize_cli_session_org(cli_session, org.id) do
+      {:ok, org}
+    else
+      nil ->
+        error(
+          403,
+          "operator_forbidden",
+          "Operator organization access is not configured on this server."
+        )
+
+      "" ->
+        error(
+          403,
+          "operator_forbidden",
+          "Operator organization access is not configured on this server."
+        )
+
+      _ ->
+        error(
+          403,
+          "operator_forbidden",
+          "Operator organization owner or admin access is required."
+        )
+    end
+  end
+
+  defp authorize_org_onboarding_read(conn, org) do
+    case authorize_operator_admin(conn) do
+      {:ok, _operator_org} ->
+        {:ok, :operator}
+
+      _ ->
+        with :ok <- authorize_org(conn, org, "member"),
+             {:ok, role} <- Memberships.org_role(org.id, current_user(conn).id) do
+          {:ok, {:member, role}}
+        else
+          {:error, :not_found} ->
+            error(403, "forbidden", "You do not have access to this organization.")
+
+          error ->
+            error
+        end
+    end
+  end
+
+  defp operator_org_slug do
+    slug =
+      SystemsRuntime.get_env(:bridge_for_teams_web, :operator_org_slug) ||
+        SystemsRuntime.get_env(:bridge_for_teams_web, :impersonator_org_slug)
+
+    if is_binary(slug), do: String.trim(slug), else: nil
+  end
+
+  defp require_invite_org_name(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    case OrgSlug.validate_name(trimmed) do
+      :ok -> {:ok, trimmed}
+      {:error, message} -> error(422, "invalid_org_name", "Organization name #{message}.")
+    end
+  end
+
+  defp require_invite_org_name(_),
+    do: error(422, "invalid_org_name", "Organization name is required.")
+
+  defp parse_invite_slug_spec(raw_slug) do
+    case trim(raw_slug) do
+      "" ->
+        {:ok, :auto}
+
+      slug ->
+        normalized = OrgSlug.normalize(slug)
+
+        case OrgSlug.validate(normalized) do
+          :ok ->
+            {:ok, {:explicit, normalized}}
+
+          {:error, :reserved} ->
+            error(422, "invalid_org_slug", "Organization slug is reserved.")
+
+          {:error, :invalid_format} ->
+            error(422, "invalid_org_slug", "Organization slug format is invalid.")
+        end
+    end
+  end
+
+  defp create_deduplicated_org_invite(org_name, slug_spec, ttl_days, note) do
+    Repo.transaction(fn ->
+      case claim_available_invite_slug(org_name, slug_spec) do
+        {:ok, org_slug} ->
+          case OrgCreationInvites.create_invite_code(%{
+                 "org_name" => org_name,
+                 "org_slug" => org_slug,
+                 "ttl_seconds" => ttl_days * 86_400,
+                 "note" => note
+               }) do
+            {:ok, result} -> result
+            {:error, reason} -> Repo.rollback(reason)
+          end
+
+        {:error, reason} ->
+          Repo.rollback(reason)
+      end
+    end)
+  end
+
+  defp claim_available_invite_slug(_org_name, {:explicit, slug}) do
+    lock_invite_slug!(slug)
+
+    if invite_slug_available?(slug) do
+      {:ok, slug}
+    else
+      {:error, :org_slug_taken}
+    end
+  end
+
+  defp claim_available_invite_slug(org_name, :auto) do
+    candidates = OrgSlug.candidates(org_name, SystemsRuntime.Proc.uuid())
+
+    Enum.find_value(candidates, {:error, :org_slug_taken}, fn candidate ->
+      lock_invite_slug!(candidate)
+      if invite_slug_available?(candidate), do: {:ok, candidate}
+    end)
+  end
+
+  defp lock_invite_slug!(slug) do
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "org_creation_invite_slug:" <> slug
+    ])
+
+    :ok
+  end
+
+  defp invite_slug_available?(slug) do
+    now = SystemsClock.utc_now()
+
+    Orgs.check_slug_availability(slug) == {:ok, :available} and
+      not Repo.exists?(
+        from(i in OrgCreationInvite,
+          where:
+            i.org_slug == ^slug and
+              is_nil(i.used_at) and
+              (is_nil(i.expires_at) or i.expires_at > ^now)
+        )
+      )
+  end
+
+  defp parse_invite_ttl_days(nil), do: {:ok, 30}
+  defp parse_invite_ttl_days(""), do: {:ok, 30}
+  defp parse_invite_ttl_days(days) when is_integer(days) and days in 1..365, do: {:ok, days}
+
+  defp parse_invite_ttl_days(days) when is_binary(days) do
+    case Integer.parse(String.trim(days)) do
+      {n, ""} when n in 1..365 -> {:ok, n}
+      _ -> error(422, "invalid_ttl_days", "ttl_days must be an integer between 1 and 365.")
+    end
+  end
+
+  defp parse_invite_ttl_days(_),
+    do: error(422, "invalid_ttl_days", "ttl_days must be an integer between 1 and 365.")
+
+  defp parse_invite_note(nil), do: {:ok, nil}
+
+  defp parse_invite_note(note) when is_binary(note) do
+    trimmed = String.trim(note)
+
+    cond do
+      trimmed == "" -> {:ok, nil}
+      String.length(trimmed) <= 500 -> {:ok, trimmed}
+      true -> error(422, "invalid_note", "Note must be at most 500 characters.")
+    end
+  end
+
+  defp parse_invite_note(_), do: error(422, "invalid_note", "Note must be a string.")
+
+  defp parse_onboarding_status_limit(limit) when is_integer(limit),
+    do: OnboardingStatus.clamp_limit(limit)
+
+  defp parse_onboarding_status_limit(limit) when is_binary(limit) do
+    case Integer.parse(String.trim(limit)) do
+      {n, ""} -> OnboardingStatus.clamp_limit(n)
+      _ -> OnboardingStatus.clamp_limit(nil)
+    end
+  end
+
+  defp parse_onboarding_status_limit(_), do: OnboardingStatus.clamp_limit(nil)
 end

@@ -986,3 +986,1037 @@ test "M10: five stalled attempts exhaust the budget despite new upload ids, anot
   debug_assert(mt_state(h) == "error/" && h.core.meeting_pending()[0].status == "error", "one visible failure")
   let _ = mp_entered(h, "teams:next", "Teams")
 }
+
+// --- R-SockCrash-Meeting-R1 regressions (B05) ----------------------------------------------------------------------
+
+fn r1_two_account_journal() -> (String, String, String) {
+  let seed = mt_host()
+  mt_record(seed)
+  let occ_a = mt_occ(seed)
+  let saved_a = seed.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  let seed2 = FakeHost::new(test_host_info())
+  seed2.store.set(comma_protocol::MEETING_JOURNAL_KEY, saved_a)
+  seed2.start()
+  mt_sign_in(seed2, "u_2")
+  seed2.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:acct2:1", "", 0, false)))
+  let occ_b = seed2.core.meeting_occurrence("manual:acct2:1")
+  let journal = seed2.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  debug_assert(journal.contains(occ_a) && journal.contains(occ_b), "both accounts persisted")
+  debug_assert(seed2.core.meeting_entries().length() == 2, "two entries on disk")
+  (journal, occ_a, occ_b)
+}
+
+fn r1_exercise_all_write_paths(h : FakeHost, occ_a : String) -> Unit {
+  // Public commands across every mutating entry point.
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:new:1", "", 0, false)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Capture("manual:new:2", "", 0, false, "/data/recordings/new.wav")))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "recording", MT_WAV)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, false, "")))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, false, "", MT_WAV)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Settle("", true, ImmArray::new())))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Present(ImmArray::new())))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(occ_a)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Cancelled(h.core.meeting_account(), MT_WAV)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, occ_a, false)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, occ_a, true)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::OutputWritten(1, true)))
+  // Direct internal write / persist / checkpoint / empty-queue drive paths.
+  h.core.meeting_persist()
+  h.core.meeting_write([], MeetingSaved::Quiet)
+  h.core.meeting_go_on()
+  h.core.meeting_drive()
+  h.advance(1L)
+  debug_assert(h.core.meeting_capture_ready("manual:new:2", "/data/recordings/new.wav") is Err(_), "capture_ready refuses while unreadable")
+}
+
+test "R1 (B05): two-account partial cold read blocks every write path and account switch, ignores repeat start, and recovers on fresh Core restart" {
+  let (two_acct_journal, occ_a, occ_b) = r1_two_account_journal()
+
+  // Cold read fails with STORE_UNREAD_ENTRY (both missing journal and partial journal alongside unread flag).
+  for with_partial_key in [false, true] {
+    let h = FakeHost::new(test_host_info())
+    h.store.set(STORE_UNREAD_ENTRY, "1")
+    if with_partial_key {
+      h.store.set(comma_protocol::MEETING_JOURNAL_KEY, "[]")
+    }
+    h.start()
+    // Store becomes writable again with the real two-account journal; Core must never overwrite it.
+    h.store.remove(STORE_UNREAD_ENTRY)
+    h.store.set(comma_protocol::MEETING_JOURNAL_KEY, two_acct_journal)
+    mt_sign_in(h, "u_1")
+    debug_assert(!h.core.store_whole() && h.core.meeting_load_error() != "", "partial cold read sets load_error")
+    debug_assert(h.core.meeting_entries().length() == 0, "empty in-memory entries must not overwrite disk")
+
+    r1_exercise_all_write_paths(h, occ_a)
+    debug_assert(h.store.get(comma_protocol::MEETING_JOURNAL_KEY) == Some(two_acct_journal), "two-account journal untouched after u_1 writes")
+    debug_assert(h.core.meeting_state("manual:new:1") is Some(st) && st.status == "error" && st.error != "", "error surfaced")
+
+    // Account switch (SignOut -> u_2) must not clear load_error or overwrite the journal.
+    h.cmd(CoreCmd::SignOut)
+    let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+    mt_sign_in(h, "u_2")
+    debug_assert(h.core.meeting_load_error() != "", "load_error survives account switch")
+    r1_exercise_all_write_paths(h, occ_b)
+    debug_assert(h.store.get(comma_protocol::MEETING_JOURNAL_KEY) == Some(two_acct_journal), "two-account journal untouched after u_2 switch & writes")
+
+    // One-shot cold-start contract: duplicate Input::Start or repeat meeting_start on the same Core is a strict no-op.
+    h.start()
+    h.core.meeting_start([(comma_protocol::MEETING_JOURNAL_KEY, two_acct_journal)], true)
+    h.core.meeting_start([(comma_protocol::MEETING_JOURNAL_KEY, two_acct_journal)], false)
+    debug_assert(h.core.meeting_load_error() != "" && h.core.meeting_entries().length() == 0, "repeat start on already-started Core is a no-op")
+    r1_exercise_all_write_paths(h, occ_b)
+    debug_assert(h.store.get(comma_protocol::MEETING_JOURNAL_KEY) == Some(two_acct_journal), "journal still untouched after repeat start attempts")
+  }
+
+  // Recovery happens on a fresh Core startup/restart once the backing store is readable again.
+  let h_ok = FakeHost::new(test_host_info())
+  h_ok.store.set(comma_protocol::MEETING_JOURNAL_KEY, two_acct_journal)
+  h_ok.start()
+  mt_sign_in(h_ok, "u_1")
+  debug_assert(h_ok.core.meeting_load_error() == "" && h_ok.core.meeting_entries().length() == 2, "fresh restart recovered both accounts")
+  h_ok.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:after_restart:1", "", 0, false)))
+  let after_ok = h_ok.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  debug_assert(after_ok.contains(occ_a) && after_ok.contains(occ_b) && h_ok.core.meeting_entries().length() == 3, "fresh restart preserved both accounts and persisted new meeting")
+}
+
+test "R1 (B05): unread store before start, corrupt cold read, and duplicate start on active Core with in-flight keep" {
+  let (two_acct_journal, occ_a, occ_b) = r1_two_account_journal()
+
+  // Part A: Before Input::Start (whole cold read has not happened yet), no meeting write can touch the backing store.
+  let h_pre = FakeHost::new(test_host_info())
+  h_pre.store.set(comma_protocol::MEETING_JOURNAL_KEY, two_acct_journal)
+  debug_assert(!h_pre.core.started() && !h_pre.core.store_whole(), "cold read not yet delivered")
+  r1_exercise_all_write_paths(h_pre, occ_a)
+  debug_assert(h_pre.store.get(comma_protocol::MEETING_JOURNAL_KEY) == Some(two_acct_journal), "pre-start writes blocked without overwriting journal")
+
+  // Part B: Corrupt journal on cold read blocks all writes and account switches without clobbering the corrupt bytes,
+  // ignores repeat start calls, and recovers cleanly on a fresh Core restart after storage is restored.
+  let corrupt_bytes = "{not-valid-meeting-journal"
+  let h_bad = FakeHost::new(test_host_info())
+  h_bad.store.set(comma_protocol::MEETING_JOURNAL_KEY, corrupt_bytes)
+  h_bad.start()
+  mt_sign_in(h_bad, "u_1")
+  debug_assert(h_bad.core.meeting_load_error() != "", "corrupt journal sets load_error")
+  r1_exercise_all_write_paths(h_bad, occ_a)
+  h_bad.cmd(CoreCmd::SignOut)
+  let _ = h_bad.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  mt_sign_in(h_bad, "u_2")
+  r1_exercise_all_write_paths(h_bad, occ_b)
+  h_bad.start()
+  h_bad.core.meeting_start([(comma_protocol::MEETING_JOURNAL_KEY, two_acct_journal)], true)
+  debug_assert(h_bad.core.meeting_load_error() != "", "repeat start after corrupt cold read is a no-op")
+  debug_assert(h_bad.store.get(comma_protocol::MEETING_JOURNAL_KEY) == Some(corrupt_bytes), "corrupt journal never overwritten")
+
+  let h_restored = FakeHost::new(test_host_info())
+  h_restored.store.set(comma_protocol::MEETING_JOURNAL_KEY, two_acct_journal)
+  h_restored.start()
+  mt_sign_in(h_restored, "u_2")
+  debug_assert(h_restored.core.meeting_load_error() == "" && h_restored.core.meeting_entries().length() == 2, "fresh Core recovers restored journal")
+  h_restored.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:after_corrupt_restart:1", "", 0, false)))
+  let restored_after = h_restored.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  debug_assert(restored_after.contains(occ_a) && restored_after.contains(occ_b) && h_restored.core.meeting_entries().length() == 3, "restored Core preserves both accounts")
+
+  // Part C: Duplicate Input::Start or repeat meeting_start on a healthy started Core with an existing entry
+  // and an in-flight StoreKeep is a strict no-op: never clobbers entries or conflicts with the in-flight keep.
+  let h_keep = mt_host()
+  mt_record(h_keep)
+  let occ_existing = mt_occ(h_keep)
+  h_keep.store_keep_held = true
+  h_keep.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:held:1", "", 0, false)))
+  debug_assert(h_keep.core.meeting.keep.is_some() && h_keep.core.meeting_entries().length() == 1, "existing entry + held keep in flight")
+  // Attempt duplicate Input::Start (even with STORE_UNREAD_ENTRY / corrupt value) and direct meeting_start calls.
+  h_keep.store.set(STORE_UNREAD_ENTRY, "1")
+  h_keep.start()
+  h_keep.store.remove(STORE_UNREAD_ENTRY)
+  h_keep.core.meeting_start([(comma_protocol::MEETING_JOURNAL_KEY, "{corrupt")], true)
+  h_keep.core.meeting_start([], false)
+  h_keep.core.meeting_start([], true)
+  debug_assert(h_keep.core.meeting_load_error() == "" && h_keep.core.meeting.loaded_whole, "repeat start on healthy Core leaves loaded state intact")
+  debug_assert(h_keep.core.meeting.keep.is_some() && h_keep.core.meeting_entries().length() == 1, "repeat start does not clobber entries or drop in-flight keep")
+  h_keep.answer_kept()
+  debug_assert(h_keep.core.meeting.keep.is_none() && h_keep.core.meeting_entries().length() == 2, "in-flight keep commits cleanly with no conflict")
+  let final_disk = h_keep.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  debug_assert(final_disk.contains(occ_existing) && h_keep.core.meeting_occurrence("manual:held:1") != "", "both existing and held entries committed cleanly")
+}
+
+// --- R-SockCrash-Meeting-R2 regressions (B30) ----------------------------------------------------------------------
+
+test "R2 (B30): meeting_discard_ready requires durable journal commit, handles queued capture, unreadable store, and write failure" {
+  // Unready journal (pre-start) refuses to confirm discard.
+  let h_pre = FakeHost::new(test_host_info())
+  debug_assert(h_pre.core.meeting_discard_ready("aud:u_1", MT_KEY, MT_WAV) is Err(_), "pre-start journal refuses to confirm discard")
+
+  let h = mt_host()
+  mt_record(h)
+  let acct = h.core.meeting_account()
+  // Hold journal write for explicit discard: must stay Ok(false) until acknowledged.
+  h.store_keep_held = true
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "discard", "")))
+  debug_assert(h.core.meeting_discard_ready(acct, MT_KEY, MT_WAV) == Ok(false), "not ready while discard write is held")
+  h.answer_kept()
+  debug_assert(h.core.meeting_discard_ready(acct, MT_KEY, MT_WAV) == Ok(true), "ready once discard write is committed")
+  let restarted = FakeHost::new(test_host_info())
+  restarted.store.set(comma_protocol::MEETING_JOURNAL_KEY, h.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or(""))
+  restarted.start()
+  mt_sign_in(restarted, "u_1")
+  debug_assert(restarted.core.meeting_interrupted().length() == 0, "discarded recording never appears interrupted on restart")
+  debug_assert(restarted.core.meeting_entries()[0].action == "discard" && restarted.core.meeting_entries()[0].capture_path == "", "durable discard on disk")
+
+  // Queued Capture + Cancelled behind another held write: never ready early until both flush.
+  let h2 = mt_host()
+  let acct2 = h2.core.meeting_account()
+  h2.store_keep_held = true
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:hold:1", "", 0, false)))
+  let k2 = "manual:queued:2"
+  let p2 = "/data/recordings/recording-queued-2.wav"
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Capture(k2, "", 0, false, p2)))
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Cancelled(acct2, p2)))
+  debug_assert(h2.core.meeting_discard_ready(acct2, k2, p2) == Ok(false), "not ready while queued capture/cancel pending")
+  h2.answer_kept()
+  debug_assert(h2.core.meeting_discard_ready(acct2, k2, p2) == Ok(true), "ready once queued cancel drained")
+  debug_assert(h2.core.meeting_interrupted().length() == 0, "queued cancelled capture never persisted")
+
+  // Failed discard write must surface Err, never Ok(true).
+  let h3 = mt_host()
+  mt_record(h3)
+  let acct3 = h3.core.meeting_account()
+  h3.store_fails = true
+  h3.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "discard", "")))
+  h3.store_fails = false
+  debug_assert(h3.core.meeting_discard_ready(acct3, MT_KEY, MT_WAV) is Err(_), "failed store write refuses to confirm discard")
+  h3.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "discard", "")))
+  debug_assert(h3.core.meeting_discard_ready(acct3, MT_KEY, MT_WAV) == Ok(true), "retry after store recovers commits cleanly")
+}
+
+test "R2 (B30) v3: typed clear intents block recovery, preserve BorrowedAsk paused row, and preserve ServerTracked discard sync across logout/re-login" {
+  // 1. P1-1 & P1-3 (Core): ServerTracked recording with v1 receipt -> failed discard write blocks
+  //    meeting_interrupted/meeting_keep_as/meeting_recover/meeting_finalize, then same-account re-login
+  //    auto-clears by preserving row with action="discard", version=2, capture_path="" and sending discard POST.
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  let acct = h.core.meeting_account()
+  h.store_fails = true
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "discard", "")))
+  h.store_fails = false
+  debug_assert(h.core.meeting_path_blocked_from_recovery(acct, MT_WAV), "failed discard blocks path from recovery")
+  debug_assert(h.core.meeting_interrupted().length() == 0, "failed discard excluded from meeting_interrupted")
+  debug_assert(h.core.meeting_keep_as(MT_KEY, MT_WAV) is None, "failed discard excluded from meeting_keep_as")
+  debug_assert(h.core.meeting_discard_ready(acct, MT_KEY, MT_WAV) is Err(_), "failed discard reports Err")
+  // Attempt to Recover the blocked path must be ignored and never convert to finalize or flip ready to Ok(true).
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, false, "", MT_WAV)))
+  debug_assert(h.core.meeting_entries()[0].final_.is_none() && h.core.meeting_entries()[0].action == "recording", "Recover refused on blocked path")
+  debug_assert(h.core.meeting_discard_ready(acct, MT_KEY, MT_WAV) is Err(_), "still Err after blocked Recover")
+  // Sign out and re-sign-in as the same account -> auto-clear commits action="discard", version=2, sends discard POST.
+  h.cmd(CoreCmd::SignOut)
+  mt_sign_in(h, "u_1")
+  let e_after = h.core.meeting_entries()[0]
+  debug_assert(e_after.occurrence_id == occ && e_after.action == "discard" && e_after.version == 2 && e_after.capture_path == "" && e_after.final_.is_none(), "ServerTracked auto-clear preserves row with discard v2")
+  debug_assert(h.core.meeting_discard_ready(acct, MT_KEY, MT_WAV) == Ok(true), "ready=Ok(true) after ServerTracked Clear commit")
+  debug_assert(h.core.meeting_path_blocked_from_recovery(acct, MT_WAV), "tombstone keeps discarded path blocked")
+  debug_assert(mt_last_body(h, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ).get_str("action") == Some("discard"), "terminating discard POST sent on re-login")
+  debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_1/uploads") == 0, "zero audio uploads")
+  // Cold restart before server answers discard POST still retains discard v2 and resends discard POST on Retry.
+  let h_cold = mp_restarted(h)
+  let e_cold = h_cold.core.meeting_entries()[0]
+  debug_assert(e_cold.occurrence_id == occ && e_cold.action == "discard" && e_cold.version == 2 && e_cold.capture_path == "", "discard v2 survives cold restart")
+  h_cold.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+  debug_assert(mt_last_body(h_cold, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ).get_str("action") == Some("discard"), "cold restart still syncs discard POST")
+  debug_assert(mt_count(h_cold, "POST", "/v1/comma/groups/g_1/uploads") == 0, "cold restart sends zero uploads")
+
+  // 2. P1-2 (Core): BorrowedAsk on a paused(v2, receipt=Some) prior Task -> Cancel/Discard behind held Note,
+  //    then sign out (clearing asks) and either re-login as u_1 or switch to u_2 before late Note ACK arrives ->
+  //    prior paused(v2, receipt) row stays intact field-for-field with capture_path="", 0 control POSTs on prior.
+  for switch_to_u2 in [false, true] {
+    let h_seed = mt_host()
+    let prior_occ = mp_entered(h_seed, "us.zoom.xos:1", "Zoom")
+    h_seed.cmd(CoreCmd::Meeting(MeetingCmd::Change("us.zoom.xos:1", "recording", "")))
+    debug_assert(h_seed.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + prior_occ, 200, mt_receipt(prior_occ, "recording", 1)), "prior recording v1")
+    h_seed.cmd(CoreCmd::Meeting(MeetingCmd::Change("us.zoom.xos:1", "paused", "")))
+    debug_assert(h_seed.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + prior_occ, 200, mt_receipt(prior_occ, "paused", 2)), "prior paused v2")
+    let seed_journal = h_seed.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+    let h_m2 = FakeHost::new(test_host_info())
+    h_m2.store.set(comma_protocol::MEETING_JOURNAL_KEY, seed_journal)
+    h_m2.start()
+    mt_sign_in(h_m2, "u_1")
+    let acct1 = h_m2.core.meeting_account()
+    let borrowed_path = "/data/recordings/m2-borrowed-core.wav"
+    h_m2.store_keep_held = true
+    h_m2.cmd(CoreCmd::Meeting(MeetingCmd::Capture("us.zoom.xos:2", "Zoom", 0, false, borrowed_path)))
+    debug_assert(h_m2.core.meeting_ask().is_some(), "M2 ask opened")
+    h_m2.cmd(CoreCmd::Meeting(MeetingCmd::Cancelled(acct1, borrowed_path)))
+    h_m2.cmd(CoreCmd::SignOut)
+    mt_sign_in(h_m2, if switch_to_u2 { "u_2" } else { "u_1" })
+    // Release held Note ACK -> then release Clear ACK.
+    h_m2.store_keep_held = false
+    h_m2.answer_kept()
+    let prior_after = mp_entry(h_m2, prior_occ)
+    debug_assert(prior_after.action == "paused" && prior_after.version == 2 && prior_after.capture_path == "", "prior paused v2 preserved after cross-session cancel")
+    match prior_after.receipt {
+      Some(r) => debug_assert(r.phase == "paused" && r.version == 2, "prior receipt preserved")
+      None => debug_assert(false, "prior receipt lost")
+    }
+    debug_assert(mt_count(h_m2, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + prior_occ) == 0, "zero control POSTs on prior paused task")
+    let disk_after = h_m2.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+    debug_assert(disk_after.contains(prior_occ) && !disk_after.contains(borrowed_path), "disk retains prior row without borrowed path")
+  }
+}
+
+test "R2 (B30) v5: cross-task 2xx receipt during new Capture write never contaminates B's ownership or A's state, and uncommitted Capture discard failure converges" {
+  // 1. 6-case cross-task ownership matrix: valid_before / valid_during / valid_after / wrong_id / wrong_group / refused.
+  let next_key = "manual:1700000061000:2"
+  for order in ["valid_before", "valid_during", "valid_after", "wrong_id", "wrong_group", "refused"] {
+    let tag = "v5-cross ack=\{order}"
+    let h = mt_host()
+    let c = h.core
+    let m = c.meeting
+    let account = c.meeting_account()
+    mp_cmd(h, MeetingCmd::Capture(MT_KEY, "", 0, false, MT_WAV))
+    let a = mt_occ(h)
+    h.store_fails = true
+    mt_finalize(h, false)
+    h.store_fails = false
+    debug_assert(m.unsaved.contains(a) && m.pending_errors.contains(a), tag + ": A has failed unsaved finalize")
+    let ack = mt_receipt(a, "awaiting_recording", 0)
+    if order == "valid_before" {
+      debug_assert(h.respond("POST", MP_TASKS, 200, ack), tag + ": valid_before delivered")
+    }
+    h.store_keep_held = true
+    mp_cmd(h, MeetingCmd::Capture(next_key, "", 0, false, MP_WAV))
+    let mut b = ""
+    match m.keep {
+      Some(k) => {
+        for e in k.entries {
+          if e.key == next_key { b = e.occurrence_id }
+        }
+        debug_assert(k.written_capture == Some((account, b, MP_WAV)), tag + ": written_capture bound exclusively to B")
+      }
+      None => debug_assert(false, tag + ": expected held keep for B")
+    }
+    debug_assert(a != "" && b != "" && a != b, tag + ": A and B are distinct occurrences")
+    if order == "valid_during" {
+      debug_assert(h.respond("POST", MP_TASKS, 200, ack), tag + ": valid_during delivered")
+    } else if order == "wrong_id" {
+      debug_assert(h.respond("POST", MP_TASKS, 200, mt_receipt("different_occurrence_2", "awaiting_recording", 0)), tag + ": wrong_id delivered")
+    } else if order == "wrong_group" {
+      debug_assert(h.respond("POST", MP_TASKS, 200, ack.replace("g_1", "g_other")), tag + ": wrong_group delivered")
+    } else if order == "refused" {
+      debug_assert(h.respond("POST", MP_TASKS, 403, "{}"), tag + ": refused delivered")
+    }
+    // Cancelling B must NEVER mark B as explicit_change or attach A's restore_discard.
+    mp_cmd(h, MeetingCmd::Cancelled(account, MP_WAV))
+    for p in m.pending_clears {
+      if p.path == MP_WAV {
+        debug_assert(!p.explicit_change && p.restore_discard.is_none(), tag + ": B cancel intent stays unflagged local cancel (never A)")
+      }
+    }
+    if order == "valid_after" {
+      debug_assert(h.respond("POST", MP_TASKS, 200, ack), tag + ": valid_after delivered")
+    }
+    h.answer_kept()
+    match c.meeting_find(a) {
+      Some(ea) => debug_assert(ea.action == "recording" && ea.capture_path == MT_WAV && ea.final_.is_none(), tag + ": A row untouched")
+      None => debug_assert(false, tag + ": A row unexpectedly deleted")
+    }
+    debug_assert(c.meeting_find(b).is_none(), tag + ": B cleanly removed")
+    debug_assert(m.unsaved.contains(a) && m.pending_errors.contains(a), tag + ": A unsaved and pending_errors preserved")
+    debug_assert(mt_last_body(h, "POST", MP_TASKS + "/" + a).get_str("action") != Some("discard"), tag + ": zero discard POST sent to A")
+  }
+
+  // 2. Uncommitted new Capture receives explicit Change("discard") while m.keep is held, then first
+  //    StoreKeep fails -> follow-up discard write commits -> ready == Ok(true) (never stuck at Err).
+  {
+    let h = mt_host()
+    let c = h.core
+    let account = c.meeting_account()
+    let fresh_key = "manual:1700000099000:9"
+    let fresh_wav = "/data/recordings/recording-uncommitted-9.wav"
+    h.store_keep_held = true
+    h.store_fails = true
+    mp_cmd(h, MeetingCmd::Capture(fresh_key, "", 0, false, fresh_wav))
+    mp_cmd(h, MeetingCmd::Change(fresh_key, "discard", ""))
+    debug_assert(c.meeting_discard_ready(account, fresh_key, fresh_wav) == Ok(false), "uncommitted-discard: Ok(false) while held")
+    // Release the held failed first Capture write while allowing the follow-up discard write to succeed.
+    h.store_fails = false
+    h.answer_kept()
+    debug_assert(c.meeting_discard_ready(account, fresh_key, fresh_wav) == Ok(true), "uncommitted-discard: converges to Ok(true) after failed initial write")
+    debug_assert(c.meeting_interrupted().length() == 0, "uncommitted-discard: never appears interrupted")
+    let disk = h.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+    debug_assert(!disk.contains(fresh_wav), "uncommitted-discard: fresh_wav absent from disk")
+  }
+}
+
+test "R2 (B30) v6: followup Clear failure/timeout recovery, nextwrite restore_discard preservation, and pure read-only meeting_discard_ready key scoping" {
+  let j = comma_protocol::MEETING_JOURNAL_KEY
+  let url = MP_TASKS
+
+  // 1. Followup Clear failure/timeout matrix:
+  //    Discard(e, true) commits after 200 arrived -> follow-up Clear fails via reject / timeout_absent /
+  //    timeout_applied across online / sign-out / account-switch / relogin flows -> Retry / Cancelled /
+  //    same-account relogin restores discard_v2, sends discard POST, 0 uploads, cold restart preserves discard_v2.
+  for fault in ["reject", "timeout_absent", "timeout_applied"] {
+    for flow in ["online_retry", "online_cancel", "out_relog", "swap_pre", "swap_post"] {
+      let tag = "v6-followup fault=\{fault} flow=\{flow}"
+      let h = mt_host()
+      let c = h.core
+      let account = c.meeting_account()
+      mp_cmd(h, MeetingCmd::Capture(MT_KEY, "", 0, false, MT_WAV))
+      let occ = mt_occ(h)
+      let body = mt_receipt(occ, "awaiting_recording", 0)
+      let mut enter_id = -1
+      for s in h.waiting() {
+        if s.req.method == "POST" && s.req.path == url { enter_id = s.id }
+      }
+      debug_assert(enter_id >= 0, tag + ": Enter POST waiting")
+
+      // Hold LocalSlot Discard(e, true) and deliver 200 receipt while it is in flight.
+      h.store_keep_held = true
+      mp_cmd(h, MeetingCmd::Cancelled(account, MT_WAV))
+      h.answer_id(enter_id, 200, [], body.to_bytes())
+
+      // Pop ONLY the first held StoreKeep (Discard(e, true)) while keeping follow-up Clear held.
+      debug_assert(h.held_keeps.length() == 1, tag + ": 1 held Discard batch")
+      let first_keep = h.held_keeps[0]
+      h.held_keeps.clear()
+      if flow == "swap_pre" {
+        h.cmd(CoreCmd::SignOut)
+        mt_sign_in(h, "u_2")
+      }
+      // Deliver Discard(e, true) ok=true while store_keep_held stays true so follow-up Clear is captured in held_keeps.
+      h.inputs.push(first_keep)
+      h.pump()
+      debug_assert(h.held_keeps.length() == 1, tag + ": follow-up Clear batch held")
+      let clear_keep = h.held_keeps[0]
+      let clear_bytes = match c.meeting.keep {
+        Some(k) => comma_protocol::encode_meeting_journal(k.entries)
+        None => ""
+      }
+      debug_assert(clear_bytes.contains(occ), tag + ": follow-up Clear snapshot contains occ")
+      h.held_keeps.clear()
+      h.store_keep_held = false
+
+      // Inject fault on the follow-up Clear write.
+      if fault == "reject" {
+        let batch = match clear_keep { Input::StoreKept(b, _) => b; _ => -1 }
+        h.inputs.push(Input::StoreKept(batch, false))
+        h.pump()
+      } else {
+        if fault == "timeout_applied" {
+          h.store.set(j, clear_bytes)
+        }
+        h.advance(KEEP_ANSWER_MS + 1L)
+      }
+
+      if flow != "swap_pre" {
+        debug_assert(c.meeting_discard_ready(account, MT_KEY, MT_WAV) is Err(_), tag + ": ready=Err after followup fault")
+      }
+      debug_assert(mt_count(h, "POST", MT_UPLOADS) == 0, tag + ": 0 uploads after fault")
+
+      // Trigger recovery according to flow.
+      if flow == "online_retry" {
+        mp_cmd(h, MeetingCmd::Retry(true, occ, false))
+      } else if flow == "online_cancel" {
+        mp_cmd(h, MeetingCmd::Cancelled(account, MT_WAV))
+      } else if flow == "out_relog" {
+        h.cmd(CoreCmd::SignOut)
+        mt_sign_in(h, "u_1")
+      } else if flow == "swap_pre" {
+        // Still in u_2: must NOT send any HTTP for u_1's occurrence.
+        debug_assert(mt_count(h, "POST", url + "/" + occ) == 0, tag + ": zero cross-account POST while in u_2")
+        h.cmd(CoreCmd::SignOut)
+        mt_sign_in(h, "u_1")
+      } else {
+        // swap_post: switch to u_2 after fault, verify isolation, then return to u_1.
+        h.cmd(CoreCmd::SignOut)
+        mt_sign_in(h, "u_2")
+        debug_assert(mt_count(h, "POST", url + "/" + occ) == 0, tag + ": zero cross-account POST in u_2")
+        h.cmd(CoreCmd::SignOut)
+        mt_sign_in(h, "u_1")
+      }
+
+      // Answer any re-sent Enter if needed, then verify discard_v2 + discard POST + cold restart.
+      for s in h.waiting() {
+        if s.req.method == "POST" && s.req.path == url && s.req.body.unwrap_or("").contains(occ) {
+          h.answer_id(s.id, 200, [], body.to_bytes())
+        }
+      }
+      let e = match c.meeting_find(occ) { Some(e) => e; None => abort(tag + ": occ missing after recovery") }
+      debug_assert(e.action == "discard" && e.version == 2 && e.capture_path == "" && e.final_.is_none(), tag + ": restored as discard_v2")
+      debug_assert(c.meeting_discard_ready(account, MT_KEY, MT_WAV) == Ok(true), tag + ": ready == Ok(true)")
+      debug_assert(mt_last_body(h, "POST", url + "/" + occ).get_str("action") == Some("discard"), tag + ": online discard POST sent")
+      debug_assert(mt_count(h, "POST", MT_UPLOADS) == 0, tag + ": 0 uploads")
+
+      let h_cold = mp_restarted(h)
+      let e_cold = match h_cold.core.meeting_find(occ) { Some(e) => e; None => abort(tag + ": occ missing on cold restart") }
+      debug_assert(e_cold.action == "discard" && e_cold.version == 2 && e_cold.capture_path == "", tag + ": cold restart keeps discard_v2")
+      h_cold.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+      for s in h_cold.waiting() {
+        if s.req.method == "POST" && s.req.path == url && s.req.body.unwrap_or("").contains(occ) {
+          h_cold.answer_id(s.id, 200, [], body.to_bytes())
+        }
+      }
+      debug_assert(mt_last_body(h_cold, "POST", url + "/" + occ).get_str("action") == Some("discard"), tag + ": cold restart sends discard POST")
+      debug_assert(mt_count(h_cold, "POST", MT_UPLOADS) == 0, tag + ": cold restart 0 uploads")
+    }
+  }
+
+  // 2. Nextwrite protection: after follow-up Clear fails/times out (including timeout_applied where disk
+  //    already holds discard_v2), starting a healthy meeting B (same account or u_2) MUST preserve A's
+  //    discard_v2 on disk and in memory instead of overwriting it.
+  for fault in ["reject", "timeout_absent", "timeout_applied"] {
+    for other_acct in [false, true] {
+      let tag = "v6-nextwrite fault=\{fault} other_acct=\{other_acct}"
+      let h = mt_host()
+      let c = h.core
+      let acct1 = c.meeting_account()
+      mp_cmd(h, MeetingCmd::Capture(MT_KEY, "", 0, false, MT_WAV))
+      let occ_a = mt_occ(h)
+      let body_a = mt_receipt(occ_a, "awaiting_recording", 0)
+      let mut enter_a = -1
+      for s in h.waiting() {
+        if s.req.method == "POST" && s.req.path == url { enter_a = s.id }
+      }
+      h.store_keep_held = true
+      mp_cmd(h, MeetingCmd::Cancelled(acct1, MT_WAV))
+      h.answer_id(enter_a, 200, [], body_a.to_bytes())
+      let first_keep = h.held_keeps[0]
+      h.held_keeps.clear()
+      h.inputs.push(first_keep)
+      h.pump()
+      let clear_keep = h.held_keeps[0]
+      let clear_bytes = match c.meeting.keep { Some(k) => comma_protocol::encode_meeting_journal(k.entries); None => "" }
+      h.held_keeps.clear()
+      h.store_keep_held = false
+      if fault == "reject" {
+        let batch = match clear_keep { Input::StoreKept(b, _) => b; _ => -1 }
+        h.inputs.push(Input::StoreKept(batch, false))
+        h.pump()
+      } else {
+        if fault == "timeout_applied" { h.store.set(j, clear_bytes) }
+        h.advance(KEEP_ANSWER_MS + 1L)
+      }
+      if other_acct {
+        h.cmd(CoreCmd::SignOut)
+        mt_sign_in(h, "u_2")
+      }
+      // Start healthy meeting B -> its journal write must carry A's restore_discard along!
+      let key_b = "manual:1700000123000:7"
+      let wav_b = "/data/recordings/healthy-b.wav"
+      mp_cmd(h, MeetingCmd::Capture(key_b, "", 0, false, wav_b))
+      let occ_b = c.meeting_occurrence(key_b)
+      debug_assert(occ_b != "" && occ_b != occ_a, tag + ": healthy meeting B saved")
+      let ea = match c.meeting_find(occ_a) { Some(e) => e; None => abort(tag + ": A overwritten by B!") }
+      debug_assert(ea.account == acct1 && ea.action == "discard" && ea.version == 2 && ea.capture_path == "", tag + ": A discard_v2 preserved alongside B")
+      let disk = h.store.get(j).unwrap_or("")
+      debug_assert(disk.contains(occ_a) && disk.contains(occ_b), tag + ": disk holds both A discard_v2 and B")
+      if other_acct {
+        // Must not send A's discard POST under u_2!
+        debug_assert(mt_count(h, "POST", url + "/" + occ_a) == 0, tag + ": zero cross-account POST for A while in u_2")
+      } else {
+        debug_assert(c.meeting_discard_ready(acct1, MT_KEY, MT_WAV) == Ok(true), tag + ": A ready=Ok(true) once B's write committed A")
+      }
+      // Cold restart as u_1 retains A discard_v2 and sends A's discard POST.
+      let h_cold = mp_restarted(h)
+      let ea_cold = match h_cold.core.meeting_find(occ_a) { Some(e) => e; None => abort(tag + ": A missing on cold restart") }
+      debug_assert(ea_cold.action == "discard" && ea_cold.version == 2 && ea_cold.capture_path == "", tag + ": cold restart keeps A discard_v2")
+      h_cold.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, occ_a, false)))
+      debug_assert(mt_last_body(h_cold, "POST", url + "/" + occ_a).get_str("action") == Some("discard"), tag + ": cold restart sends A discard POST")
+      debug_assert(mt_count(h_cold, "POST", MT_UPLOADS) == 0, tag + ": cold restart 0 uploads")
+    }
+  }
+
+  // 3. P2 unready boundary + pure read-only meeting_discard_ready:
+  //    A holds a failed/pending discard; unrelated keyC (no owner, path="") queries
+  //    meeting_discard_ready(account, keyC, "") -> must return Ok(true) and emit zero writes.
+  {
+    let h = mt_host()
+    mt_record(h)
+    let acct = h.core.meeting_account()
+    h.store_fails = true
+    mp_cmd(h, MeetingCmd::Change(MT_KEY, "discard", ""))
+    h.store_fails = false
+    debug_assert(h.core.meeting_discard_ready(acct, MT_KEY, MT_WAV) is Err(_), "unready: A fails as Err")
+    debug_assert(h.core.meeting_discard_ready(acct, MT_KEY, "") is Err(_), "unready: A by key with empty path is Err")
+    debug_assert(h.core.meeting_discard_ready(acct, "", "") is Err(_), "unready: account-wide query sees A Err")
+    let key_c = "manual:1700000999000:99"
+    debug_assert(h.core.meeting_discard_ready(acct, key_c, "") == Ok(true), "unready: unrelated ownerless keyC returns Ok(true)")
+    // Also verify pure read-only when pending clear is non-failed and keep is None: calling meeting_discard_ready
+    // must NOT mutate keep or trigger a StoreKeep write.
+    h.core.meeting.pending_clears[0].failed = false
+    debug_assert(h.core.meeting.keep.is_none(), "read-only: keep starts None")
+    debug_assert(h.core.meeting_discard_ready(acct, MT_KEY, MT_WAV) == Ok(false), "read-only: reports Ok(false)")
+    debug_assert(h.core.meeting.keep.is_none(), "read-only: meeting_discard_ready emitted no StoreKeep side effect")
+    debug_assert(h.core.meeting_discard_ready(acct, key_c, "") == Ok(true), "unready: ownerless keyC still Ok(true) while A pending")
+  }
+}
+
+fn v7_seed_finalized(count : Int, uid : String) -> (String, Array[String]) {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  mt_sign_in(h, uid)
+  let ids : Array[String] = []
+  for i in 0..<count {
+    let k = "manual:" + (1700001000000L + i.to_int64() * 1000L).to_string() + ":" + (i + 1).to_string()
+    let wav = "/data/recordings/seed-" + uid + "-" + i.to_string() + ".wav"
+    h.files.set(wav, 32044L)
+    mp_cmd(h, MeetingCmd::Capture(k, "", 0, false, wav))
+    let occ = h.core.meeting_occurrence(k)
+    mp_cmd(h, MeetingCmd::Finalize(k, wav, "seed-" + i.to_string() + ".wav", 32044L, 1000L, 1, 16000, false, ""))
+    ids.push(occ)
+  }
+  (h.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or(""), ids)
+}
+
+fn v7_trigger_a_followup_fault(h : FakeHost, key_a : String, wav_a : String, fault : String) -> (String, String) {
+  let c = h.core
+  let acct = c.meeting_account()
+  let j = comma_protocol::MEETING_JOURNAL_KEY
+  let url = MP_TASKS
+  mp_cmd(h, MeetingCmd::Capture(key_a, "", 0, false, wav_a))
+  let occ_a = c.meeting_occurrence(key_a)
+  let body_a = mt_receipt(occ_a, "awaiting_recording", 0)
+  // Drive A's Enter request to the front if any older pending entry is ahead of it in the send queue.
+  let mut enter_a = -1
+  for s in h.waiting() {
+    if s.req.method == "POST" && s.req.path == url && s.req.body.unwrap_or("").contains(occ_a) { enter_a = s.id }
+  }
+  if enter_a < 0 {
+    // End any unrelated in-flight op on an older seeded row so A's Enter can be sent immediately.
+    if c.meeting.op is Some(_) { c.meeting_op_end() }
+    c.meeting.queue.clear()
+    mp_cmd(h, MeetingCmd::Retry(true, occ_a, false))
+    for s in h.waiting() {
+      if s.req.method == "POST" && s.req.path == url && s.req.body.unwrap_or("").contains(occ_a) { enter_a = s.id }
+    }
+  }
+  debug_assert(enter_a >= 0, "v7-setup: Enter POST waiting for A")
+
+  h.store_keep_held = true
+  mp_cmd(h, MeetingCmd::Cancelled(acct, wav_a))
+  h.answer_id(enter_a, 200, [], body_a.to_bytes())
+  debug_assert(h.held_keeps.length() == 1, "v7-setup: held Discard(A, true)")
+  let first_keep = h.held_keeps[0]
+  h.held_keeps.clear()
+  h.inputs.push(first_keep)
+  h.pump()
+  debug_assert(h.held_keeps.length() == 1, "v7-setup: held follow-up Clear for A")
+  let clear_keep = h.held_keeps[0]
+  let clear_bytes = match c.meeting.keep { Some(k) => comma_protocol::encode_meeting_journal(k.entries); None => "" }
+  h.held_keeps.clear()
+  h.store_keep_held = false
+  if fault == "commit" {
+    h.store.set(j, clear_bytes)
+    h.inputs.push(clear_keep)
+    h.pump()
+  } else if fault == "reject" {
+    let batch = match clear_keep { Input::StoreKept(b, _) => b; _ => -1 }
+    h.inputs.push(Input::StoreKept(batch, false))
+    h.pump()
+  } else {
+    if fault == "timeout_applied" { h.store.set(j, clear_bytes) }
+    h.advance(KEEP_ANSWER_MS + 1L)
+  }
+  (occ_a, body_a)
+}
+
+test "R2 (B30) v7: capacity limit accounts for pending restore_discard (31+A+B refused without too_many; 30+A+B allowed) and deleting another B preserves A" {
+  let j = comma_protocol::MEETING_JOURNAL_KEY
+  let url = MP_TASKS
+
+  // 1. Capacity boundary matrix: 30 vs 31 authentic finalized pending items read from prior run + A
+  //    x fault in [commit, reject, timeout_absent, timeout_applied] x other in [false, true].
+  let (seed30, _) = v7_seed_finalized(30, "u_1")
+  let (seed31, _) = v7_seed_finalized(31, "u_1")
+  for fill in [30, 31] {
+    let seed = if fill == 30 { seed30 } else { seed31 }
+    for fault in ["commit", "reject", "timeout_absent", "timeout_applied"] {
+      for other in [false, true] {
+        let tag = "v7-cap fill=\{fill} fault=\{fault} other=\{other}"
+        let h = FakeHost::new(test_host_info())
+        h.store.set(j, seed)
+        h.start()
+        mt_sign_in(h, "u_1")
+        let acct1 = h.core.meeting_account()
+        let key_a = "manual:1700002000001:1"
+        let wav_a = "/data/recordings/v7-cap-a.wav"
+        let (occ_a, _) = v7_trigger_a_followup_fault(h, key_a, wav_a, fault)
+        if other {
+          h.cmd(CoreCmd::SignOut)
+          mt_sign_in(h, "u_2")
+        }
+        let disk_before_b = h.store.get(j).unwrap_or("")
+        let key_b = "manual:1700002000002:2"
+        let wav_b = "/data/recordings/v7-cap-b.wav"
+        mp_cmd(h, MeetingCmd::Capture(key_b, "", 0, false, wav_b))
+        let occ_b = h.core.meeting_occurrence(key_b)
+        let disk_after_b = h.store.get(j).unwrap_or("")
+        let decoded = comma_protocol::decode_meeting_journal(disk_after_b)
+
+        if fill == 31 {
+          // 31 old + A = 32 -> B MUST be refused with 0 out-of-bounds writes and zero `too_many`!
+          debug_assert(occ_b == "", tag + ": B refused at 32 capacity")
+          match h.core.meeting_state(key_b) {
+            Some(s) => debug_assert(s.error.contains("32 meetings"), tag + ": capacity error surfaced")
+            None => debug_assert(false, tag + ": expected capacity error state on B")
+          }
+          debug_assert(disk_after_b == disk_before_b, tag + ": 0 writes emitted when B refused")
+          match decoded {
+            Ok(xs) => debug_assert(xs.length() <= comma_protocol::MEETING_JOURNAL_MAX, tag + ": disk decodes <= 32 rows (never too_many)")
+            Err(why) => abort(tag + ": disk failed decode: " + why)
+          }
+          // Cold restart as u_1 AND u_2 must NOT hit cold-read guard (`meeting_load_error() == ""`).
+          let h_u1 = mp_restarted(h)
+          debug_assert(h_u1.core.meeting_load_error() == "", tag + ": u_1 cold restart readable (no too_many)")
+          debug_assert(h_u1.core.meeting_pending().length() == 31, tag + ": all 31 old pending items readable")
+          let h_u2 = FakeHost::new(test_host_info())
+          h_u2.store.set(j, disk_after_b)
+          h_u2.start()
+          mt_sign_in(h_u2, "u_2")
+          debug_assert(h_u2.core.meeting_load_error() == "", tag + ": u_2 cold restart readable (no too_many)")
+          // Returning to u_1 (if in u_2) or explicit Retry restores A cleanly at exactly 32 rows.
+          if other {
+            h.cmd(CoreCmd::SignOut)
+            mt_sign_in(h, "u_1")
+          } else if fault != "commit" {
+            mp_cmd(h, MeetingCmd::Retry(true, occ_a, false))
+          }
+          let ea = match h.core.meeting_find(occ_a) { Some(e) => e; None => abort(tag + ": A missing after recovery") }
+          debug_assert(ea.action == "discard" && ea.version == 2 && ea.capture_path == "", tag + ": A restored as discard_v2 at cap 32")
+          debug_assert(h.core.meeting_entries().length() == 32, tag + ": exact 32 rows after A recovery")
+          let h_cold_a = mp_restarted(h)
+          debug_assert(h_cold_a.core.meeting_load_error() == "" && h_cold_a.core.meeting_entries().length() == 32, tag + ": cold restart decodes all 32 rows")
+          h_cold_a.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, occ_a, false)))
+          debug_assert(mt_last_body(h_cold_a, "POST", url + "/" + occ_a).get_str("action") == Some("discard"), tag + ": cold restart sends A discard POST")
+        } else {
+          // Positive control: fill == 30 (30 old + A + B = 32) -> B MUST succeed and preserve A at 32 rows!
+          debug_assert(occ_b != "" && occ_b != occ_a, tag + ": B allowed at 30+A+B=32")
+          debug_assert(h.core.meeting_entries().length() == 32, tag + ": exact 32 rows in memory")
+          match decoded {
+            Ok(xs) => debug_assert(xs.length() == 32, tag + ": exact 32 rows on disk")
+            Err(why) => abort(tag + ": disk failed decode at 32: " + why)
+          }
+          let ea = match h.core.meeting_find(occ_a) { Some(e) => e; None => abort(tag + ": A missing alongside B") }
+          debug_assert(ea.action == "discard" && ea.version == 2 && ea.capture_path == "", tag + ": A preserved as discard_v2")
+          debug_assert(h.core.meeting_discard_ready(acct1, key_a, wav_a) == Ok(true), tag + ": ready_A == Ok(true)")
+          let h_cold = mp_restarted(h)
+          debug_assert(h_cold.core.meeting_load_error() == "" && h_cold.core.meeting_entries().length() == 32, tag + ": u_1 cold restart decodes 32 rows")
+          h_cold.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, occ_a, false)))
+          debug_assert(mt_last_body(h_cold, "POST", url + "/" + occ_a).get_str("action") == Some("discard"), tag + ": cold restart sends A discard POST")
+          let h_u2 = FakeHost::new(test_host_info())
+          h_u2.store.set(j, disk_after_b)
+          h_u2.start()
+          mt_sign_in(h_u2, "u_2")
+          debug_assert(h_u2.core.meeting_load_error() == "", tag + ": u_2 cold restart readable at 32 rows")
+        }
+      }
+    }
+  }
+
+  // 2. Deleting another meeting B via DiscardPending(B) (same & other account) preserves pending restore_discard A.
+  for origin in ["same", "other"] {
+    let seed_uid = if origin == "same" { "u_1" } else { "u_2" }
+    let (seed1, ids1) = v7_seed_finalized(1, seed_uid)
+    let occ_b = ids1[0]
+    for fault in ["commit", "reject", "timeout_absent", "timeout_applied"] {
+      let tag = "v7-del-pending origin=\{origin} fault=\{fault}"
+      let h = FakeHost::new(test_host_info())
+      h.store.set(j, seed1)
+      h.start()
+      mt_sign_in(h, "u_1")
+      let acct1 = h.core.meeting_account()
+      let key_a = "manual:1700003000001:1"
+      let wav_a = "/data/recordings/v7-del-a.wav"
+      let (occ_a, _) = v7_trigger_a_followup_fault(h, key_a, wav_a, fault)
+      if origin == "other" {
+        h.cmd(CoreCmd::SignOut)
+        mt_sign_in(h, "u_2")
+      }
+      // Delete unrelated pending meeting B via DiscardPending(B).
+      mp_cmd(h, MeetingCmd::DiscardPending(occ_b))
+      debug_assert(h.core.meeting_find(occ_b).is_none(), tag + ": B deleted")
+      let ea = match h.core.meeting_find(occ_a) { Some(e) => e; None => abort(tag + ": A erased by DiscardPending(B)!") }
+      debug_assert(ea.account == acct1 && ea.action == "discard" && ea.version == 2 && ea.capture_path == "", tag + ": A discard_v2 preserved")
+      let disk = h.store.get(j).unwrap_or("")
+      debug_assert(disk.contains(occ_a) && !disk.contains(occ_b), tag + ": disk keeps A and drops B")
+      debug_assert(h.core.meeting_discard_ready(acct1, key_a, wav_a) == Ok(true), tag + ": ready_A == Ok(true)")
+      if origin == "same" {
+        debug_assert(mt_last_body(h, "POST", url + "/" + occ_a).get_str("action") == Some("discard"), tag + ": same-account DiscardPending(B) triggers A discard POST")
+      } else {
+        // Must NEVER send A's discard POST under u_2!
+        let mut a_posts_in_u2 = 0
+        for s in h.sent {
+          if s.req.method == "POST" && s.req.path == url + "/" + occ_a && s.req.body.unwrap_or("").contains("\"action\":\"discard\"") {
+            a_posts_in_u2 = a_posts_in_u2 + 1
+          }
+        }
+        if fault != "commit" {
+          debug_assert(a_posts_in_u2 == 0, tag + ": zero cross-account discard POST for A while in u_2")
+        }
+      }
+      debug_assert(mt_count(h, "POST", MT_UPLOADS) == 0, tag + ": 0 uploads")
+      // Cold restart as u_1 keeps A discard_v2 and sends 1 discard POST.
+      let h_cold = mp_restarted(h)
+      let ea_cold = match h_cold.core.meeting_find(occ_a) { Some(e) => e; None => abort(tag + ": A missing on cold restart") }
+      debug_assert(ea_cold.action == "discard" && ea_cold.version == 2 && ea_cold.capture_path == "", tag + ": cold restart keeps A discard_v2")
+      h_cold.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, occ_a, false)))
+      debug_assert(mt_last_body(h_cold, "POST", url + "/" + occ_a).get_str("action") == Some("discard"), tag + ": cold restart sends A discard POST")
+      debug_assert(mt_count(h_cold, "POST", MT_UPLOADS) == 0, tag + ": cold restart 0 uploads")
+    }
+  }
+
+  // 3. Cancelling another local slot B via Cancelled(acct_b, wav_b) (`Discard(B, true)`) preserves pending restore_discard A.
+  for other in [false, true] {
+    for fault in ["commit", "reject", "timeout_absent", "timeout_applied"] {
+      let tag = "v7-del-worker other=\{other} fault=\{fault}"
+      let h = FakeHost::new(test_host_info())
+      h.start()
+      // Seed local unacked slot B first so B already exists in m.entries when A's Clear fails/times out.
+      mt_sign_in(h, if other { "u_2" } else { "u_1" })
+      let acct_b = h.core.meeting_account()
+      let key_b = "manual:1700004000002:2"
+      let wav_b = "/data/recordings/v7-worker-b.wav"
+      mp_cmd(h, MeetingCmd::Capture(key_b, "", 0, false, wav_b))
+      let occ_b = h.core.meeting_occurrence(key_b)
+      if other {
+        h.cmd(CoreCmd::SignOut)
+        mt_sign_in(h, "u_1")
+      }
+      let acct1 = h.core.meeting_account()
+      let key_a = "manual:1700004000001:1"
+      let wav_a = "/data/recordings/v7-worker-a.wav"
+      let (occ_a, _) = v7_trigger_a_followup_fault(h, key_a, wav_a, fault)
+      if other {
+        h.cmd(CoreCmd::SignOut)
+        mt_sign_in(h, "u_2")
+      }
+      // Worker cancels local slot B -> emits MeetingSaved::Discard(B, true); MUST keep A's restore_discard!
+      mp_cmd(h, MeetingCmd::Cancelled(acct_b, wav_b))
+      debug_assert(h.core.meeting_find(occ_b).is_none(), tag + ": B local slot removed")
+      let ea = match h.core.meeting_find(occ_a) { Some(e) => e; None => abort(tag + ": A erased by Cancelled(B)!") }
+      debug_assert(ea.account == acct1 && ea.action == "discard" && ea.version == 2 && ea.capture_path == "", tag + ": A discard_v2 preserved")
+      let disk = h.store.get(j).unwrap_or("")
+      debug_assert(disk.contains(occ_a) && !disk.contains(occ_b), tag + ": disk keeps A and drops B")
+      debug_assert(h.core.meeting_discard_ready(acct1, key_a, wav_a) == Ok(true), tag + ": ready_A == Ok(true)")
+      if !other {
+        debug_assert(mt_last_body(h, "POST", url + "/" + occ_a).get_str("action") == Some("discard"), tag + ": same-account Cancelled(B) triggers A discard POST")
+      } else if fault != "commit" {
+        let mut a_posts = 0
+        for s in h.sent {
+          if s.req.method == "POST" && s.req.path == url + "/" + occ_a && s.req.body.unwrap_or("").contains("\"action\":\"discard\"") {
+            a_posts = a_posts + 1
+          }
+        }
+        debug_assert(a_posts == 0, tag + ": zero cross-account POST for A while in u_2")
+      }
+      let h_cold = mp_restarted(h)
+      let ea_cold = match h_cold.core.meeting_find(occ_a) { Some(e) => e; None => abort(tag + ": A missing on cold restart") }
+      debug_assert(ea_cold.action == "discard" && ea_cold.version == 2 && ea_cold.capture_path == "", tag + ": cold restart keeps A discard_v2")
+      h_cold.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, occ_a, false)))
+      debug_assert(mt_last_body(h_cold, "POST", url + "/" + occ_a).get_str("action") == Some("discard"), tag + ": cold restart sends A discard POST")
+      debug_assert(mt_count(h_cold, "POST", MT_UPLOADS) == 0, tag + ": cold restart 0 uploads")
+    }
+  }
+}
+
+fn r8_sign_in_unanswered(h : FakeHost, user~ : String = "u_1") -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode(user + "@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "r8 login")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let session = "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"bearer-" + user + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\",\"name\":\"Lin\"}}"
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session), "r8 verify")
+}
+
+fn r8_restarted_unanswered(src : FakeHost, keep_cache~ : Bool = false) -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  if keep_cache {
+    for k in src.store.keys() {
+      h.store.set(k, src.store.get(k).unwrap_or(""))
+    }
+  } else {
+    match src.store.get(comma_protocol::MEETING_JOURNAL_KEY) {
+      Some(j) => h.store.set(comma_protocol::MEETING_JOURNAL_KEY, j)
+      None => abort("r8: missing meeting journal")
+    }
+  }
+  h.files.set(MT_M4A, MT_SIZE)
+  h.files.set(MT_WAV, MT_SIZE)
+  h.start()
+  r8_sign_in_unanswered(h)
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+  h
+}
+
+fn r8_seed_team_migrated() -> FakeHost {
+  let h = lost_host()
+  mt_record(h)
+  let old = mt_occ(h)
+  h.files.set(MT_M4A, MT_SIZE)
+  mp_cmd(h, MeetingCmd::Finalize(MT_KEY, MT_M4A, MT_M4A_NAME, MT_SIZE, MT_MS, 1, 16000, true, "comma-drive"))
+  debug_assert(h.respond("POST", MT_UPLOADS, 403, "{}"), "r8: first upload refused")
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  mp_cmd(h, MeetingCmd::Retry(true, old, true))
+  let occ = mt_occ(h)
+  let tasks = "/v1/comma/groups/g_t/meeting-tasks"
+  debug_assert(h.respond("POST", tasks, 200, mt_team_receipt(occ, "awaiting_recording", 0)), "r8: team enter")
+  mt_upload_all(h, file=MT_M4A, name=MT_M4A_NAME, group="g_t")
+  debug_assert(h.respond("POST", tasks + "/" + occ, 200, mt_team_receipt(occ, "processing", 2)), "r8: team processing")
+  h
+}
+
+fn r8_seed_personal(local_only~ : Bool = false) -> FakeHost {
+  let h = lost_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  if local_only {
+    h.files.set(MT_WAV, MT_SIZE)
+    mt_finalize(h, true)
+    mt_upload_all(h)
+  } else {
+    h.files.set(MT_M4A, MT_SIZE)
+    mp_cmd(h, MeetingCmd::Finalize(MT_KEY, MT_M4A, MT_M4A_NAME, MT_SIZE, MT_MS, 1, 16000, true, "comma-drive"))
+    mt_upload_all(h, file=MT_M4A, name=MT_M4A_NAME)
+  }
+  debug_assert(h.respond("POST", MP_TASKS + "/" + occ, 200, mt_receipt(occ, "processing", 2)), "r8: personal processing")
+  h
+}
+
+fn r8_drain_three(h : FakeHost, group : String, task_id : String, stem : String, before_first~ : () -> Unit = fn() {}, before_second~ : () -> Unit = fn() {}) -> Array[MeetingWrite] {
+  let names = [stem + ".transcript.txt", stem + ".transcript.json", stem + ".summary.md"]
+  let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[" + mt_agent_files("m_1", 5, names) + "]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/" + group + "/conversations/" + task_id, 200, task), "r8: task read " + group + "/" + task_id)
+  let out : Array[MeetingWrite] = []
+  for i in 0..<3 {
+    if i == 0 { before_first() }
+    if i == 1 { before_second() }
+    let body = if i == 2 { "# Notes\n" } else { "body_" + i.to_string() }
+    debug_assert(h.respond("GET", "/v1/comma/groups/" + group + "/conversations/" + task_id + "/messages/m_1/attachments/" + i.to_string(), 200, body), "r8: att " + i.to_string())
+    let ws = h.core.meeting_take_writes()
+    debug_assert(ws.length() == 1, "r8: one write for att " + i.to_string())
+    out.push(ws[0])
+    h.cmd(CoreCmd::Meeting(MeetingCmd::OutputWritten(ws[0].id, true)))
+  }
+  debug_assert(h.core.meeting_jobs() == (0, 0) && h.core.meeting_entries()[0].outputs.length() == 3, "r8: all 3 outputs archived")
+  out
+}
+
+test "R8: team-migrated Drive recording fails closed across cold-start workspace timing (a, b, c)" {
+  let stem = "Meeting 2023-11-15 06.13-06.47"
+  let seed = r8_seed_team_migrated()
+  for mode in ["after_job_before_att0", "after_att0", "never_answered"] {
+    let h = r8_restarted_unanswered(seed)
+    debug_assert(h.core.meeting_jobs() == (1, 0) && !h.core.workspaces_answered(), mode + ": job started before workspaces answered")
+    if mode == "after_job_before_att0" {
+      debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, LOST_BOTH), mode + ": workspaces answered before task read")
+    }
+    let ws = r8_drain_three(h, "g_t", "t_team", stem, before_second=fn() {
+      if mode == "after_att0" {
+        debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, LOST_BOTH), mode + ": workspaces answered after att0")
+      }
+    })
+    for i in 0..<3 {
+      debug_assert(ws[i].apart && ws[i].space == "", mode + " att " + i.to_string() + ": must stay apart with empty space")
+    }
+  }
+}
+
+test "R8: stale cached kept workspaces cannot bypass fail-closed before live workspaces answer (d)" {
+  let stem = "Meeting 2023-11-15 06.13-06.47"
+  let seed = r8_seed_personal()
+  let h = r8_restarted_unanswered(seed, keep_cache=true)
+  debug_assert(h.core.workspace("ws_1").is_some() && !h.core.workspaces_answered(), "d: cached ws_1 restored, live workspaces still unanswered")
+  debug_assert(h.core.meeting_jobs() == (1, 0), "d: archive job running")
+  let ws = r8_drain_three(h, "g_1", "t_m", stem)
+  for i in 0..<3 {
+    debug_assert(ws[i].apart && ws[i].space == "", "d att " + i.to_string() + ": cached workspace must fail closed")
+  }
+}
+
+test "R8: personal Drive job tightens to apart=true when workspace is lost, removed, downgraded, or group-mismatched before write (e)" {
+  let stem = "Meeting 2023-11-15 06.13-06.47"
+  let only_team = "{\"data\":[{\"group_id\":\"g_t\",\"id\":\"ws_t\",\"name\":\"Acme team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"}]}"
+  let wrong_group = "{\"data\":[{\"group_id\":\"g_other\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let as_team = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"team\",\"status\":\"ready\"}]}"
+  for fault in ["lost", "removed", "group_mismatch", "downgraded_team", "mid_job_removed"] {
+    let h = r8_seed_personal()
+    debug_assert(h.core.meeting_jobs() == (1, 0) && h.core.workspaces_answered(), fault + ": personal Drive job started live")
+    let apply_fault = fn() {
+      if fault == "lost" {
+        h.core.lost_ws = Some(LostWorkspaceInfo::{ id: "ws_1", name: "Mine", org_name: "" })
+        debug_assert(h.core.lost_workspace() is Some(l) && l.id == "ws_1", "lost: ws_1 marked lost")
+      } else if fault == "removed" || fault == "mid_job_removed" {
+        reread(h, only_team)
+        debug_assert(h.core.workspace("ws_1").is_none(), fault + ": ws_1 removed")
+      } else if fault == "downgraded_team" {
+        reread(h, as_team)
+        debug_assert(h.core.workspace_kind("ws_1") == "team", "downgraded_team: ws_1 kind is team")
+      } else {
+        reread(h, wrong_group)
+        debug_assert(h.core.workspace("ws_1") is Some(w) && w.group_id == "g_other", "group_mismatch: ws_1 group changed")
+      }
+    }
+    let ws = r8_drain_three(h, "g_1", "t_m", stem,
+      before_first=fn() { if fault != "mid_job_removed" { apply_fault() } },
+      before_second=fn() { if fault == "mid_job_removed" { apply_fault() } },
+    )
+    if fault == "mid_job_removed" {
+      debug_assert(!ws[0].apart && ws[0].space == "comma-drive", "mid_job_removed att 0: written to Drive while confirmed")
+      debug_assert(ws[1].apart && ws[1].space == "" && ws[2].apart && ws[2].space == "", "mid_job_removed att 1-2: tightened to apart=true")
+    } else {
+      for i in 0..<3 {
+        debug_assert(ws[i].apart && ws[i].space == "", fault + " att " + i.to_string() + ": tightened to apart=true")
+      }
+    }
+  }
+}
+
+test "R8: monotonic lock prevents split outputs after first apart=true write, while resolving personal Drive before first write and keeping local: intact (f, g, h, i)" {
+  let stem = "Meeting 2023-11-15 06.13-06.47"
+  let seed_personal = r8_seed_personal()
+
+  // (f) First attachment emitted apart=true while workspaces unanswered; live standard arrives before att 1 -> att 1 & 2 stay apart=true.
+  let hf = r8_restarted_unanswered(seed_personal)
+  let wsf = r8_drain_three(hf, "g_1", "t_m", stem, before_second=fn() {
+    debug_assert(hf.respond("GET", "/v1/comma/workspaces", 200, LOST_MINE), "f: live personal workspaces arrive after att0")
+    debug_assert(hf.core.workspaces_answered(), "f: workspaces now answered")
+  })
+  for i in 0..<3 {
+    debug_assert(wsf[i].apart && wsf[i].space == "", "f att " + i.to_string() + ": monotonic apart=true (no split)")
+  }
+
+  // (g) Confirmed live personal workspace before job creation -> all 3 outputs written beside recording in Drive.
+  let hg = mp_restarted(seed_personal, workspaces=LOST_MINE)
+  hg.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+  debug_assert(hg.core.workspaces_answered() && hg.core.meeting_jobs() == (1, 0), "g: live confirmed personal workspace")
+  let wsg = r8_drain_three(hg, "g_1", "t_m", stem)
+  for i in 0..<3 {
+    debug_assert(!wsg[i].apart && wsg[i].space == "comma-drive", "g att " + i.to_string() + ": personal Drive")
+  }
+
+  // (h) Cold start personal job created while workspaces unanswered, live standard arrives before first attachment (!place_locked) -> all 3 resolve to Drive.
+  let hh = r8_restarted_unanswered(seed_personal)
+  debug_assert(!hh.core.workspaces_answered() && hh.core.meeting_jobs() == (1, 0), "h: job queued before workspaces answered")
+  let wsh = r8_drain_three(hh, "g_1", "t_m", stem, before_first=fn() {
+    debug_assert(hh.respond("GET", "/v1/comma/workspaces", 200, LOST_MINE), "h: live personal workspaces arrive before att0")
+    debug_assert(hh.core.workspaces_answered(), "h: workspaces now answered")
+  })
+  for i in 0..<3 {
+    debug_assert(!wsh[i].apart && wsh[i].space == "comma-drive", "h att " + i.to_string() + ": resolved to personal Drive before first write")
+  }
+
+  // (i) Local recording (`local:`) always stays apart=false, space="" regardless of workspaces_answered().
+  let seed_local = r8_seed_personal(local_only=true)
+  let local_stem = "recording-1700000000000-1"
+  for live in [false, true] {
+    let hi = if live {
+      let h = mp_restarted(seed_local, workspaces=LOST_MINE)
+      h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+      h
+    } else {
+      r8_restarted_unanswered(seed_local)
+    }
+    let wsi = r8_drain_three(hi, "g_1", "t_m", local_stem)
+    for i in 0..<3 {
+      debug_assert(!wsi[i].apart && wsi[i].space == "", "i live=" + live.to_string() + " att " + i.to_string() + ": local recording stays apart=false, space=''")
+    }
+  }
+}

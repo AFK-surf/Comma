@@ -1,6 +1,6 @@
 defmodule BillingCore.Credits do
   @moduledoc """
-  Credit grant lot issuance and derived availability helpers.
+  Credit grant lot issuance and reduction.
 
   Grant issuance and provider compensation are modeled in
   `tla/billing/StripeCredits.tla`.
@@ -8,17 +8,6 @@ defmodule BillingCore.Credits do
 
   alias BillingCore.TeamWorkspacePools
   alias BillingCore.Entitlements.Policy
-
-  @active_status "active"
-
-  @spec issue_grant(map()) :: {:ok, map()} | {:error, term()}
-  def issue_grant(attrs) when is_map(attrs) do
-    if attrs[:repo] || attrs["repo"] do
-      issue_repo_grant(attrs)
-    else
-      issue_state_grant(attrs)
-    end
-  end
 
   @doc "Pause, restore, or revoke only the unspent rights of the selected payment grant."
   def payment_rights(attrs) do
@@ -128,6 +117,10 @@ defmodule BillingCore.Credits do
   This is the authoritative compensation path for provider refunds and
   disputes. Already-consumed credits are never taken from unrelated grants;
   the result reports the unapplied portion for audit and collections policy.
+
+  Credits held for media jobs (`BillingCore.MediaJobs`) stay with their jobs and
+  count as unapplied. When the whole grant is reduced it is still `revoked`, so
+  that credits a job later releases cannot be spent again.
   """
   @spec reduce_grant(map()) :: {:ok, map()} | {:error, term()}
   def reduce_grant(attrs) when is_map(attrs) do
@@ -145,9 +138,14 @@ defmodule BillingCore.Credits do
         case existing_reduction(repo, sql, account_id, idempotency_key) do
           nil ->
             grant = lock_grant!(repo, sql, account_id, grant_id)
-            applied_credits = min(requested_credits, grant.remaining_credits)
+            available_credits = grant.remaining_credits - grant.held_credits
+            applied_credits = min(requested_credits, available_credits)
             remaining_credits = grant.remaining_credits - applied_credits
-            status = if remaining_credits == 0, do: "revoked", else: grant.status
+
+            status =
+              if requested_credits >= grant.remaining_credits or remaining_credits == 0,
+                do: "revoked",
+                else: grant.status
 
             sql.query!(
               repo,
@@ -211,109 +209,25 @@ defmodule BillingCore.Credits do
   @doc """
   SQL condition on `credit_grants`: the grant can pay for the resource kind in the
   text parameter. A grant without `usage_credits.resource_kinds` pays for every kind.
+
+  On the `external_api` channel the grant must also have
+  `usage_credits.external_api` set to the JSON boolean `true`.
   """
-  @spec pays_for_sql(String.t()) :: String.t()
-  def pays_for_sql(param) do
-    "COALESCE(policy_snapshot->'usage_credits'->'resource_kinds', jsonb_build_array(#{param}::text)) ? #{param}::text"
+  @spec pays_for_sql(String.t(), atom() | String.t() | nil) :: String.t()
+  def pays_for_sql(param, channel \\ nil) do
+    pays_for_kind =
+      "COALESCE(policy_snapshot->'usage_credits'->'resource_kinds', jsonb_build_array(#{param}::text)) ? #{param}::text"
+
+    if Policy.external_api?(channel),
+      do:
+        "(#{pays_for_kind} AND " <>
+          "COALESCE(policy_snapshot->'usage_credits'->'external_api', 'false'::jsonb) = 'true'::jsonb)",
+      else: pays_for_kind
   end
 
-  @doc "Spendable credits for one resource kind. Without a kind, only grants that pay for every kind count."
-  @spec available_credits([map()], String.t(), DateTime.t(), atom() | String.t() | nil) ::
-          non_neg_integer()
-  def available_credits(grants, account_id, at, resource_kind \\ nil) when is_list(grants) do
-    grants
-    |> Enum.filter(&(active_grant?(&1, account_id, at) and pays_for?(&1, resource_kind)))
-    |> Enum.reduce(
-      0,
-      &(Map.get(&1, :remaining_credits, Map.get(&1, "remaining_credits", 0)) + &2)
-    )
-  end
-
-  @spec pays_for?(map(), atom() | String.t() | nil) :: boolean()
-  def pays_for?(grant, resource_kind) do
-    policy = Map.get(grant, :policy_snapshot) || Map.get(grant, "policy_snapshot")
-    Policy.pays_for?(policy, resource_kind)
-  end
-
-  @spec active_policies([map()], String.t(), DateTime.t(), atom() | String.t() | nil) :: [map()]
-  def active_policies(grants, account_id, at, resource_kind \\ nil) when is_list(grants) do
-    grants
-    |> Enum.filter(&(active_entitlement?(&1, account_id, at) and pays_for?(&1, resource_kind)))
-    |> Enum.map(
-      &(Map.get(&1, :policy_snapshot) || Map.get(&1, "policy_snapshot") || Policy.default())
-    )
-  end
-
-  @spec active_usage_mode([map()], String.t(), DateTime.t(), atom() | String.t() | nil) ::
-          :metered | :unlimited_metered
-  def active_usage_mode(grants, account_id, at, resource_kind \\ nil) when is_list(grants) do
-    grants
-    |> active_policies(account_id, at, resource_kind)
-    |> Policy.active_usage_mode()
-  end
-
-  defp issue_state_grant(attrs) do
-    state = Map.fetch!(attrs, :state)
-    account_id = required(attrs, :billing_account_id)
-    idempotency_key = required(attrs, :idempotency_key)
-
-    case Enum.find(state.grants, &same_idempotency?(&1, account_id, idempotency_key)) do
-      nil ->
-        with {:ok, policy} <-
-               Policy.normalize(attrs[:policy_snapshot] || attrs["policy_snapshot"]) do
-          now = attrs[:now] || SystemsClock.utc_now()
-          credits = required(attrs, :credits)
-          expires_at = attrs[:expires_at] || attrs["expires_at"]
-
-          grant =
-            attrs
-            |> Map.take([
-              :id,
-              :billing_account_id,
-              :package_code,
-              :package_version,
-              :source_type,
-              :source_id,
-              :source_event_id,
-              :idempotency_key,
-              :package_snapshot,
-              :metadata,
-              :valid_from,
-              :expires_at,
-              :priority
-            ])
-            |> Map.merge(%{
-              id: attrs[:id] || id("grant"),
-              billing_account_id: account_id,
-              original_credits: credits,
-              remaining_credits: credits,
-              valid_from: required(attrs, :valid_from),
-              expires_at: expires_at,
-              status: @active_status,
-              priority: attrs[:priority] || 0,
-              policy_snapshot: policy,
-              inserted_at: now,
-              updated_at: now
-            })
-
-          event = grant_event(grant, "issued", now)
-
-          next_state = %{
-            state
-            | grants: [grant | state.grants],
-              grant_events: [event | state.grant_events]
-          }
-
-          {:ok, %{grant: grant, event: event, idempotent: false}, next_state}
-        end
-
-      grant ->
-        {:ok, %{grant: grant, idempotent: true}, state}
-    end
-  end
-
-  defp issue_repo_grant(attrs) do
-    repo = attrs[:repo] || attrs["repo"]
+  @spec issue_grant(map()) :: {:ok, map()} | {:error, term()}
+  def issue_grant(attrs) when is_map(attrs) do
+    repo = attrs[:repo] || attrs["repo"] || SystemsRuntime.fetch_env!(:billing_core, :repo)
     sql = attrs[:sql_runner] || attrs["sql_runner"] || Ecto.Adapters.SQL
     account_id = required(attrs, :billing_account_id)
     idempotency_key = required(attrs, :idempotency_key)
@@ -392,14 +306,25 @@ defmodule BillingCore.Credits do
             ]
           )
 
-          # A real top-up must not leave this account's charges sitting out a
-          # long backoff: requeue them to be picked up on the next sweep.
+          # A real top-up must not leave this account's pool-grant-pending charges
+          # sitting out a long backoff: requeue them to be picked up on the next sweep.
+          # Skip rows already locked by an in-flight RepoCharges transaction to avoid
+          # AB-BA deadlocks between billing_accounts and pending_meter_charges.
           sql.query!(
             repo,
             """
-            UPDATE pending_meter_charges
+            WITH candidates AS (
+              SELECT id
+              FROM pending_meter_charges
+              WHERE billing_account_id = $1
+                AND status = 'pending'
+                AND #{BillingCore.Metering.PricingBackfill.pool_window_grant_pending_sql()}
+              FOR UPDATE SKIP LOCKED
+            )
+            UPDATE pending_meter_charges pmc
             SET next_attempt_at = now(), attempts = 0
-            WHERE billing_account_id = $1 AND status = 'pending'
+            FROM candidates
+            WHERE pmc.id = candidates.id
             """,
             [account_id],
             log: false
@@ -484,7 +409,7 @@ defmodule BillingCore.Credits do
       sql.query!(
         repo,
         """
-        SELECT id, remaining_credits, status
+        SELECT id, remaining_credits, held_credits, status
         FROM credit_grants
         WHERE id = $1 AND billing_account_id = $2
         FOR UPDATE
@@ -493,52 +418,17 @@ defmodule BillingCore.Credits do
       )
 
     case result.rows do
-      [[id, remaining_credits, status] | _] ->
-        %{id: id, remaining_credits: remaining_credits, status: status}
+      [[id, remaining_credits, held_credits, status] | _] ->
+        %{
+          id: id,
+          remaining_credits: remaining_credits,
+          held_credits: held_credits,
+          status: status
+        }
 
       [] ->
         repo.rollback(:credit_grant_not_found)
     end
-  end
-
-  defp same_idempotency?(grant, account_id, idempotency_key) do
-    Map.get(grant, :billing_account_id) == account_id and
-      Map.get(grant, :idempotency_key) == idempotency_key
-  end
-
-  defp active_grant?(grant, account_id, at) do
-    active_entitlement?(grant, account_id, at) and
-      Map.get(grant, :remaining_credits, Map.get(grant, "remaining_credits", 0)) > 0
-  end
-
-  defp active_entitlement?(grant, account_id, at) do
-    Map.get(grant, :billing_account_id, Map.get(grant, "billing_account_id")) == account_id and
-      Map.get(grant, :status, Map.get(grant, "status", @active_status)) == @active_status and
-      valid_at?(grant, at)
-  end
-
-  defp valid_at?(grant, at) do
-    valid_from = Map.get(grant, :valid_from, Map.get(grant, "valid_from"))
-    expires_at = Map.get(grant, :expires_at, Map.get(grant, "expires_at"))
-
-    (is_nil(valid_from) or DateTime.compare(valid_from, at) != :gt) and
-      (is_nil(expires_at) or DateTime.compare(expires_at, at) == :gt)
-  end
-
-  defp grant_event(grant, event_type, at) do
-    %{
-      id: id("grant_event"),
-      billing_account_id: grant.billing_account_id,
-      credit_grant_id: grant.id,
-      event_type: event_type,
-      source_type: grant.source_type,
-      source_id: grant.source_id,
-      source_event_id: grant.source_event_id,
-      idempotency_key: grant.idempotency_key,
-      credits_delta: grant.original_credits,
-      snapshot: grant,
-      inserted_at: at
-    }
   end
 
   defp required(attrs, key) do

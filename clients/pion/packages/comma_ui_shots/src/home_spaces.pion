@@ -1,0 +1,312 @@
+// Home's left column (comma_app home_spaces.pion): its Spaces, the cards standing in each, the menus over them, a Space
+// and a widget made in place, the decisions opened beside the page, and a new account's first widgets. Light and dark:
+//
+//   home-spaces-{plain,many,theme,menu,menu-top,menu-small,menu-foot,space-menu,plus,new-space,new-widget,reply,reply-page,decide,decide-title,decide-ask,making,making-theme,first,small,edit,open,open-meetings,chat}-{light,dark}.png
+//   home-spaces-meet-{on,soon,bare,none}-{large,small}-{light,dark}.png   (one going on, one due, one nobody is named in, no calendar)
+//   home-spaces-{push,switch,drag,resize,ask,land}-{light,dark}.mp4   (COMMA_SHOTS_FILM=1)
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "json"
+import "pixels"
+import "view"
+
+let spaces_shot_w : Double = 1180.0
+
+let spaces_shot_h : Double = 860.0
+
+fn spaces_widget(id : String, space : String, kind : comma_app_state::HomeWidgetKind, large : Bool, beside : Bool, title : String) -> comma_app_state::HomeWidget {
+  comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(id, space, kind, if large { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Regular }, title~),
+    beside,
+    kept: true,
+  }
+}
+
+fn spaces_page(id : String, title : String, summary : String, payload : String) -> Option[comma_app_state::UiWidget] {
+  Some(comma_app_state::UiWidget::{ id: "ui:" + id, message_id: "m-" + id, thread: "home", title, summary, content_id: "c-" + id, state_key: id, payload_json: payload, origin_task_id: "" })
+}
+
+// (one of `clients/shared/home-widgets.json`, the pages every client draws)
+fn spaces_shared(name : String) -> String {
+  match film::read_file_bytes("../shared/home-widgets.json") {
+    Some(bytes) =>
+    match json::parse(comma_app_state::file_text(bytes)) {
+      Ok(doc) => match doc.get(name) { Some(page) => json::stringify(page).unwrap_or("{}"); None => "{}" }
+      Err(_) => "{}"
+    }
+    None => "{}"
+  }
+}
+
+fn spaces_layout(theme : comma_app_state::SpaceTheme, small : Bool, first : Bool) -> comma_app_state::HomeLayout {
+  let page = comma_app_state::HomeWidgetKind::HomePage
+  let built = fn(name : String) { comma_app_state::HomeWidgetKind::HomeBuiltin(name) }
+  let space = fn(id : String, name : String, icon : String) { comma_app_state::HomeSpace::{ ..comma_app_state::HomeSpace::new(id, name, icon~), theme: if id == "launch" { theme } else { comma_app_state::SpaceTheme::plain() } } }
+  let spaces = [comma_app_state::HomeSpace::new("home", "", is_default=true)]
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  let paged = fn(at : String, name : String, title : String, large : Bool, beside : Bool) {
+    let id = at + "-" + name
+    widgets.push(comma_app_state::HomeWidget::{ ..spaces_widget(id, at, page, large, beside, title), page: spaces_page(id, title, "", spaces_shared(name)), page_ms: comma_app_state::fixture_now_ms })
+  }
+  if first {
+    paged("home", "tokyo-weather", "Tokyo, JP", false, false)
+    let holiday_payload = "{\"version\": 5, \"summary\": \"New Year's Day is in 3 days (Fri, Jan 1).\", \"view\": {\"type\": \"surface\", \"title\": \"Next holiday\", \"icon\": \"calendar\", \"children\": [{\"type\": \"metric\", \"value\": \"3\", \"unit\": \"days\", \"label\": \"New Year's Day\", \"caption\": \"Fri, Jan 1\"}]}}"
+    widgets.push(comma_app_state::HomeWidget::{ ..spaces_widget("home-next-holiday", "home", page, false, true, "Next holiday"), page: spaces_page("home-next-holiday", "Next holiday", "", holiday_payload), page_ms: comma_app_state::fixture_now_ms })
+  } else {
+    spaces.push(space("launch", "Launch", "zap"))
+    spaces.push(space("trip", "Kyoto trip", "airplane"))
+    for at in ["home", "launch"] {
+      if small {
+        widgets.push(spaces_widget(at + "-meet", at, built("meetings"), false, false, ""))
+        paged(at, "tokyo-weather", "Tokyo, JP", false, true)
+        paged(at, "daily-standup", "Daily Standup", true, false)
+      } else if at == "home" {
+        widgets.push(spaces_widget(at + "-meet", at, built("meetings"), true, false, ""))
+        paged(at, "tokyo-weather", "Tokyo, JP", false, false)
+        paged(at, "blind-labeling", "4o Blind Labeling", false, true)
+        paged(at, "daily-standup", "Daily Standup", true, false)
+      } else {
+        paged(at, "tokyo-weather", "Tokyo, JP", true, false)
+        paged(at, "daily-standup", "Daily Standup", false, false)
+        widgets.push(spaces_widget(at + "-meet", at, built("meetings"), false, true, ""))
+        paged(at, "blind-labeling", "4o Blind Labeling", true, false)
+      }
+    }
+  }
+  comma_app_state::HomeLayout::{ key: "w", dismissed: [], dismissed_loops: [], spaces, widgets }
+}
+
+// (as many Spaces as there can be: the bar goes on past its ends)
+fn spaces_many(l : comma_app_state::HomeLayout) -> comma_app_state::HomeLayout {
+  let spaces = l.spaces.copy()
+  let icons = ["star", "globe", "sun", "book"]
+  while spaces.length() < comma_app_state::home_space_limit {
+    let n = spaces.length()
+    spaces.push(comma_app_state::HomeSpace::new("more-\{n}", "Space \{n}", icon=icons[n % icons.length()]))
+  }
+  comma_app_state::HomeLayout::{ ..l, spaces }
+}
+
+// (wide enough for the column, the chat and what is opened beside it)
+let spaces_open_w : Double = 1440.0
+
+fn spaces_model(name : String, dark : Bool) -> comma_app_state::AppModel {
+  let first = name == "first"
+  let task = fn(id : String, title : String, ago : Int) { comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::InProgress, assignee: "p-kai", priority: 3, updated_ms: comma_app_state::fixture_now_ms - ago.to_int64() * 60000L, report: "" } }
+  let m = comma_app_state::AppModel::new(w=if name.starts_with("open") { spaces_open_w } else { spaces_shot_w }, h=spaces_shot_h, tasks=if first { [] } else { [task("t-1", "Draft the launch note", 1), task("t-2", "Compare three hotels in Kyoto", 12)] })
+  shot_home_desk(m, if first { 139 } else { 138 })
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.untracked(), home_spaces_enabled: true })))
+  let now = comma_app_state::fixture_now_ms
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(now))
+  let meeting = fn(id : String, title : String, from : Int, till : Int, app : String) {
+    comma_app_state::UpcomingMeetingItem::{ id, occurrence_key: id + ":1", title, start_ms: now + from.to_int64() * 60000L, end_ms: now + till.to_int64() * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: app, html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 5, attendees: [("Mei Tan", "mei@example.com"), ("Kai Ito", "kai@example.com"), ("Ana Ruiz", "ana@example.com"), ("Jo Park", "jo@example.com")] }
+  }
+  if !first {
+    let rest = [meeting("design", "Design review", 75, 120, "zoom"), meeting("plan", "Q4 planning", 170, 230, "teams")]
+    let front = if name.starts_with("meet-on") {
+      [meeting("stand", "Stand-up", -6, 24, "google_meet")]
+    } else if name.starts_with("meet-bare") {
+      [comma_app_state::UpcomingMeetingItem::{ ..meeting("stand", "Interview", 42, 90, "teams"), attendees: [], attendee_count: 3 }]
+    } else {
+      [meeting("stand", "Stand-up", 4, 19, "google_meet")]
+    }
+    let none = name.starts_with("meet-none")
+    front.extend(rest)
+    let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: !none, meetings: if none { [] } else { front }, loading: false, error: false }))
+  }
+  let theme = comma_app_state::SpaceTheme::{ mode: if dark { comma_app_state::SpaceThemeMode::ThemeDark } else { comma_app_state::SpaceThemeMode::ThemeLight }, points: comma_app_state::space_theme_presets[11].points, intensity: 0.5, grain: 0.2 }
+  let spaces = fn(a : comma_app_state::SpacesAct) -> Unit { let _ = m.dispatch(comma_app_state::AppAction::Spaces(a)) }
+  let writes = fn(about : String) { spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about })) }
+  let layout = spaces_layout(theme, name == "small" || name == "menu-small" || name == "edit" || name.ends_with("-small"), first)
+  spaces(comma_app_state::SpacesAct::SpacesRows(if name == "many" { spaces_many(layout) } else { layout }, true, 0, "0f3c9a77"))
+  match name {
+    "many" => spaces(comma_app_state::SpacesAct::SpacesOpen("more-12"))
+    "theme" => spaces(comma_app_state::SpacesAct::SpacesOpen("launch"))
+    "empty" => spaces(comma_app_state::SpacesAct::SpacesOpen("trip"))
+    "new-widget" => writes("")
+    "reply" => writes("home-meet")
+    "reply-page" => writes("home-tokyo-weather")
+    // (a suggestion whose title is all it says, over one that asks for more)
+    "decide-title" | "decide-ask" => {
+      let row = fn(id : String, title : String, prompt : String) {
+        let url = "https://linear.example.com/issue/" + id
+        comma_app_state::RoutineItem::{ id, title, text: title, action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "", prompt, href: "" }), source_id: "src-" + id, source_url: url, image_url: "", detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "linear", source_name: "Linear", link_href: url } }
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+        ..comma_app_state::routines_none,
+        workspace: "w",
+        state: "fresh",
+        has_snapshot: true,
+        cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [row("GLASS-412", "Pick a lighter stroke for the dark mode icons", "Pick a lighter stroke for the dark mode icons"), row("GLASS-418", "Settle the empty state of Drive", "Compare the three drafts on the issue and say which one reads best on a phone.")] }],
+      }))
+    }
+    "making" => {
+      spaces(comma_app_state::SpacesAct::SpacesDraft("", "Track my USD to JPY rate"))
+      spaces(comma_app_state::SpacesAct::SpacesAsk("New widget for Home: Track my USD to JPY rate", "home", "Home"))
+    }
+    // (one in each size: in a coloured Space, and in Home, where their pages come)
+    "making-theme" | "land" => {
+      let l = m.spaces_home.layout.untracked()
+      let space = if name == "land" { "home" } else { "launch" }
+      let asked = fn(id : String, large : Bool, beside : Bool) {
+        comma_app_state::HomeWidget::{ ..spaces_widget(id, space, comma_app_state::HomeWidgetKind::HomePage, large, beside, "USD to JPY"), asked: Some(comma_app_state::HomeWidgetAsk::new("USD to JPY", "USD to JPY", now)) }
+      }
+      let widgets = [asked("made-large", true, false), asked("made-small", false, false), asked("made-beside", false, true)]
+      widgets.extend(l.widgets)
+      spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..l, widgets }, true, 0, "0f3c9a78"))
+      spaces(comma_app_state::SpacesAct::SpacesOpen(space))
+    }
+    "edit" => spaces(comma_app_state::SpacesAct::SpacesEditing(true))
+    "open" => spaces(comma_app_state::SpacesAct::SpacesExpand("home-blind-labeling"))
+    "chat" => {
+      let said = fn(id : String, from : String, parts : Array[comma_app_state::Part]) { comma_app_state::Message::{ id, from, at_ms: now, parts } }
+      let card = fn(id : String, name : String, title : String) { comma_app_state::Part::Card(comma_app_state::Card::UiWidget(comma_app_state::UiWidget::{ id: "ui:" + id, message_id: "m-" + id, thread: "home", title, summary: "", content_id: "c-" + id, state_key: "k-" + id, payload_json: spaces_shared(name), origin_task_id: "" })) }
+      // (the first of the two stands on Home already)
+      let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("home", [
+        said("m-1", "", [comma_app_state::Part::Said("How is Tokyo, and who is ready today?")]),
+        said("m-2", "comma", [card("home-tokyo-weather", "tokyo-weather", "Tokyo, JP")]),
+        said("m-3", "comma", [card("ready", "daily-standup", "Daily Standup")]),
+      ]))
+    }
+    "open-meetings" => spaces(comma_app_state::SpacesAct::SpacesExpand("home-meet"))
+    // PR 22 evidence: newly created Widget pinned at top (0, 0) with validated https:// App Logo left of tile title.
+    "logo-top" => {
+      let logo_url = "https://cdn.example.com/linear-logo.png"
+      let rgba = FixedArray::make(32 * 32 * 4, b'\x00')
+      for y in 0..<32 {
+        for x in 0..<32 {
+          let i = (y * 32 + x) * 4
+          let dx = x - 16
+          let dy = y - 16
+          let r2 = dx * dx + dy * dy
+          if r2 <= 15 * 15 {
+            // Indigo Linear-style emblem with crisp white diagonal bars.
+            let stripe = (x - y >= -2 && x - y <= 1) || (x - y >= 5 && x - y <= 7) || (x - y >= -9 && x - y <= -7)
+            if stripe && x >= 7 && x <= 24 && y >= 7 && y <= 24 {
+              rgba[i] = b'\xFF'
+              rgba[i + 1] = b'\xFF'
+              rgba[i + 2] = b'\xFF'
+              rgba[i + 3] = b'\xFF'
+            } else {
+              rgba[i] = b'\x5E'
+              rgba[i + 1] = b'\x6A'
+              rgba[i + 2] = b'\xD2'
+              rgba[i + 3] = b'\xFF'
+            }
+          }
+        }
+      }
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(comma_app::web_picture_key(logo_url), comma_app_state::MediaState::MediaHere(pixels::png(32, 32, rgba), "image/png")))))
+      let l = m.spaces_home.layout.untracked()
+      let linear_payload = "{\"version\": 5, \"summary\": \"Sprint 24 is 78% complete with 4 blockers left.\", \"view\": {\"type\": \"surface\", \"title\": \"Linear Sprint\", \"icon\": \"https://cdn.example.com/linear-logo.png\", \"children\": [{\"type\": \"metric\", \"value\": \"78%\", \"label\": \"Sprint 24\", \"caption\": \"4 issues in review\"}]}}"
+      let top_widget = comma_app_state::HomeWidget::{
+        ..spaces_widget("home-linear-sprint", "home", comma_app_state::HomeWidgetKind::HomePage, true, false, "Linear Sprint"),
+        page: spaces_page("home-linear-sprint", "Linear Sprint", "", linear_payload),
+        page_ms: comma_app_state::fixture_now_ms,
+      }
+      let widgets = [top_widget]
+      widgets.extend(l.widgets)
+      spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..l, widgets }, true, 0, "0f3c9a79"))
+    }
+    _ => ()
+  }
+  m
+}
+
+// (when the pages of the widgets being made come, in the film of it: at no moment of what they draw in particular)
+let spaces_lands : Array[(Double, String, String, String)] = [
+  (5200.0, "made-large", "tokyo-weather", "Tokyo, JP"),
+  (6800.0, "made-small", "reading-streak", "Reading streak"),
+  (8400.0, "made-beside", "release-progress", "Release progress"),
+]
+
+fn spaces_land(m : comma_app_state::AppModel, id : String, name : String, title : String) -> Unit {
+  let l = m.spaces_home.layout.untracked()
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  for w in l.widgets {
+    widgets.push(if w.id == id { comma_app_state::HomeWidget::{ ..w, title, phase: "pinned", asked: None, page: spaces_page(id, title, "", spaces_shared(name)), page_ms: comma_app_state::fixture_now_ms } } else { w })
+  }
+  m.spaces_home.layout.set(comma_app_state::HomeLayout::{ ..l, widgets })
+}
+
+fn spaces_script(name : String) -> String {
+  // (the reminder of the meeting that is due stands over the page: put away, but in a new account, which has none)
+  let first = if name == "first" || name.starts_with("meet-") { "" } else { "tap " + comma_app::msg("upcoming_meeting_dismiss") + "\nwait 400\n" }
+  first + match name {
+    "menu" => "rightclick TOKYO\nwait 700"
+    "menu-top" | "menu-small" => "rightclick Meetings\nwait 700"
+    "menu-foot" => "rightclick Daily Standup\nwait 700"
+    "space-menu" => "rightclick Launch\nwait 500"
+    "theme-pick" => "rightclick Launch\nwait 500\ntap " + comma_app::msg("home_space_theme_open") + "\nwait 900"
+    "icon-pick" => "rightclick Launch\nwait 500\ntap " + comma_app::msg("home_space_change_icon") + "\nmove 800 200\nwait 600"
+    "icon-pick-filled" => "rightclick Launch\nwait 500\ntap " + comma_app::msg("home_space_change_icon") + "\nwait 500\ntap " + comma_app::msg("home_space_icon_filled") + "\nmove 800 200\nwait 600"
+    "icon-pick-emoji" => "rightclick Launch\nwait 500\ntap " + comma_app::msg("home_space_change_icon") + "\nwait 500\ntap " + comma_app::msg("home_space_icon_tab_emoji") + "\nmove 800 200\nwait 600"
+    "plus" => "tap " + comma_app::msg("home_space_add") + "\nwait 500"
+    "new-space" => "tap " + comma_app::msg("home_space_add") + "\nwait 400\ntap " + comma_app::msg("home_space_new") + "\nwait 900"
+    // (the pointer put away: resting where it pressed, it lies over the first card and its tooltip shows)
+    "decide" | "decide-title" => "tap to decide\nmove 800 200\nwait 1000"
+    // (words for Comma written on the first card: their own way to send lit)
+    "decide-ask" => "tap to decide\nwait 900\ntap " + comma_app::msg("home_reel_tell_comma") + "\ntype Try two weights first\nmove 800 200\nwait 1000"
+    _ => ""
+  }
+}
+
+fn home_spaces_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let said = fn(path : String, ok : Bool) -> Int {
+    film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+    if ok { 0 } else { 1 }
+  }
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(None)
+    let page = fn(name : String) -> (view::View) -> Unit {
+      fn(root : view::View) {
+        comma_app::set_web_views(None)
+        let m = spaces_model(name, dark)
+        comma_app::app_root(root, m)
+        if name == "land" {
+          for l in spaces_lands {
+            let _ = root.at_moment(l.0, fn() { spaces_land(m, l.1, l.2, l.3) })
+          }
+        }
+      }
+    }
+    for name in ["plain", "empty", "many", "theme", "theme-pick", "icon-pick", "icon-pick-filled", "icon-pick-emoji", "menu", "menu-top", "menu-small", "menu-foot", "space-menu", "plus", "new-space", "new-widget", "reply", "reply-page", "decide", "decide-title", "decide-ask", "making", "making-theme", "first", "small", "edit", "open", "open-meetings", "chat", "logo-top", "meet-on-large", "meet-on-small", "meet-soon-large", "meet-soon-small", "meet-bare-large", "meet-bare-small", "meet-none-large", "meet-none-small"] {
+      let file = "home-spaces-\{name}-\{mode}"
+      if wanted(file) {
+        let path = "\{dir}/\{file}.png"
+        failed += said(path, film::picture(page(name), path~, w=if name.starts_with("open") { spaces_open_w } else { spaces_shot_w }, h=spaces_shot_h, scale=2.0, dark~, script=spaces_script(name), at=1500.0, theme=comma_ui::ui_theme))
+      }
+    }
+    if !comma_ui_shots_film() {
+      continue
+    }
+    let new_space = "tap " + comma_app::msg("home_space_add") + "\nwait 500\ntap " + comma_app::msg("home_space_new") + "\nwait 1100\n"
+    let runs = [
+      ("push", new_space + "tap " + comma_app::msg("people_cancel") + "\nwait 1000\n" + new_space + "type Weekend\nwait 500\ntap =" + comma_app::msg("home_space_create") + "\nwait 1300\ntap to decide\nmove 800 200\nwait 1200\nkey esc\nwait 900"),
+      ("drag", "drag 125 590 166 0 520\nwait 900\ndrag 125 590 40 -260 620\nwait 1200"),
+      ("resize", "rightclick 今天\nwait 350\ntap " + comma_app::msg("home_widget_size_small") + "\nwait 1000\nrightclick TOKYO\nwait 350\ntap " + comma_app::msg("home_widget_size_large") + "\nwait 1000\nrightclick Meetings\nwait 350\ntap " + comma_app::msg("common_remove") + "\nwait 900\ntap " + comma_app::msg("home_review_undo") + "\nwait 1200"),
+      ("switch", "swipe -260 260\nwait 900\nswipe -260 260\nwait 900\nswipe 260 260\nwait 900"),
+      ("ask", "rightclick TOKYO\nwait 900\ntap " + comma_app::msg("home_widget_reply") + "\nwait 1100\ntype Add the humidity\nwait 500\nkey esc\nwait 900\ntap " + comma_app::msg("home_space_add") + "\nwait 400\ntap " + comma_app::msg("home_widget_new") + "\nwait 1200\ntype Track my USD to JPY rate\nwait 400\nkey enter\nwait 1800"),
+      // (a widget being made, for a while, and its page coming)
+      ("land", "wait 9200"),
+      ("meet-none-flip", "wait 5600"),
+    ]
+    for r in runs {
+      let file = "home-spaces-\{r.0}-\{mode}"
+      if wanted(file) {
+        let out = "\{dir}/\{file}.mp4"
+        let is_flip = r.0 == "meet-none-flip"
+        let scene = if r.0 == "land" { "land" } else if is_flip { "meet-none-large" } else { "plain" }
+        let prep = if is_flip { "wait 1800" } else { "wait 800\ntap " + comma_app::msg("upcoming_meeting_dismiss") + "\nwait 500" }
+        failed += said(out, film::film(page(scene), script=r.1, out~, w=spaces_shot_w, h=spaces_shot_h, scale=2.0, dark~, fps=if is_flip { 60 } else { 120 }, prepare=prep, theme=comma_ui::ui_theme))
+      }
+    }
+  }
+  failed
+}

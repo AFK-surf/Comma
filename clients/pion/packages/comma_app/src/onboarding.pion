@@ -1387,7 +1387,7 @@ let intro_auto_start_ms : Double = intro_start_ms + comma_tokens::ms_onboarding_
 let intro_leave_ms : Double = comma_tokens::ms_state_change
 let sweep_band_reach : Double = 0.36
 let sweep_band_core : Double = 0.11
-let flash_ms : Double = comma_tokens::ms_dialog_enter + comma_tokens::ms_dialog_exit
+let flash_ms : Double = comma_tokens::ms_onboarding_flash
 let flash_clear_ms : Double = comma_tokens::ms_state_change
 
 // (1:1 cutout recursive CommaLogoAnimation from CommaLogoAnimation.tsx & comma-logo-animation.css:

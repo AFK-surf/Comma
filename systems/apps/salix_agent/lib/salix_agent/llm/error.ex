@@ -70,8 +70,11 @@ defmodule SalixAgent.LLM.Error do
   # Provider wording for an account that has no balance or quota left. Generic
   # "quota exceeded" and "exceeded your current quota" text is excluded:
   # providers also use it for per-minute rate limits, which recover on retry.
+  # Google AI Studio refuses every call of a project past its monthly spend cap
+  # with a 429 RESOURCE_EXHAUSTED until the cap is raised or the month ends.
   @provider_quota_markers [
     "insufficient_quota",
+    "exceeded its monthly spending cap",
     "billing_error",
     "credit balance is too low",
     "insufficient credits",

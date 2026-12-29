@@ -1012,3 +1012,32 @@ test "Router: request form normal and secret inputs both meet 44px touch height"
   debug_assert(sec_h >= 44.0, "secret input must meet 44px touch height: \{sec_h}")
   debug_assert(plain_h >= 44.0, "normal input must meet 44px touch height: \{plain_h}")
 }
+
+test "Settings: leaving to the original bottom tab closes m.settings while preserving settings_path, and returning re-opens TeamUsage" {
+  let ph = phones()[0]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), w=ph.w, h=ph.h, tasks=comma_phone::mobile_tasks())
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  let nav = MobileNav::new(tab=Tab::Inbox)
+  let t = on_phone(ph, false, m, nav)
+  t.run_shown(300.0)
+  debug_assert(m.settings.get() == None, "starts on Inbox with settings closed")
+
+  // Switch to Settings and push TeamUsage.
+  nav.select(Tab::Settings)
+  t.run_shown(300.0)
+  nav.push(SettingsPage::Category(comma_app_state::SettingsTab::TeamUsage))
+  t.run_shown(400.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::TeamUsage), "entering TeamUsage sets m.settings")
+
+  // Switch back to Inbox (same route m.route already holds): m.settings closes while settings_path keeps TeamUsage.
+  nav.select(Tab::Inbox)
+  t.run_shown(300.0)
+  debug_assert(m.settings.get() == None, "leaving Settings back to Inbox closes m.settings")
+  debug_assert(nav.settings_path.get() == [SettingsPage::Category(comma_app_state::SettingsTab::TeamUsage)], "settings_path is preserved while on Inbox")
+
+  // Return to Settings: m.settings re-opens TeamUsage so Bridge sees a fresh entry transition.
+  nav.select(Tab::Settings)
+  t.run_shown(300.0)
+  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::TeamUsage), "returning to Settings restores TeamUsage in m.settings")
+  t.dispose()
+}

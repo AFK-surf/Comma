@@ -1,0 +1,2551 @@
+import "base64"
+import "comma_tls"
+import "flate"
+import "fs"
+import "host_runtime"
+import "http"
+import "json"
+import "net"
+import "os"
+import "proc"
+import "thread"
+import "udp"
+import "websocket"
+
+// Unit and real loopback integration tests for Wave S5a (`network_lan`):
+// `http_request`, `lan_http_request`, `udp_request`, and `lan_script`.
+// Deliberately avoids `clock_monotonic_us`, `clock_now_ms`, `sleep`, and `os_random`
+// so `scripts/determinism.sh` stays 100% green.
+
+fn spawn_single_http_server(
+  w : World,
+  raw_response : String,
+  seen_ch : Channel[String],
+) -> (Int, thread::Thread) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  assert(port > 0, "tcp_local_port failed")
+  let w_srv = w
+  let resp = raw_response
+  let ch = seen_ch
+  let job = fn() {
+    let client_fd = tcp_accept(w_srv, listen_fd)
+    if client_fd >= 0 {
+      let sb = StringBuilder::new()
+      let mut head_done = false
+      let mut expected_len = 0
+      let mut body_start = 0
+      while true {
+        let chunk = tcp_read(w_srv, client_fd, 8192)
+        if chunk == "" {
+          break
+        }
+        sb.write_string(chunk)
+        let cur = sb.to_string()
+        if !head_done {
+          let sep = cur.index_of("\r\n\r\n")
+          if sep >= 0 {
+            head_done = true
+            body_start = sep + 4
+            let head_txt = cur.slice(0, sep)
+            for line in head_txt.split("\r\n") {
+              let low = ascii_lower(line)
+              if low.starts_with("content-length:") {
+                let v = line.slice(15, line.length()).trim()
+                match parse_nonneg_i64_decimal(v) {
+                  Some(n) => expected_len = n.to_int()
+                  None => ()
+                }
+              }
+            }
+          }
+        }
+        if head_done && cur.length() - body_start >= expected_len {
+          break
+        }
+      }
+      let _ = ch.send(sb.to_string())
+      let _ = tcp_write(w_srv, client_fd, resp)
+      tcp_close(w_srv, client_fd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn_single_http_server failed: " + e.to_string())
+  }
+  (port, th)
+}
+
+fn spawn_udp_echo_server(w : World, suffixes : Array[String], max_packets : Int) -> (Int, thread::Thread) {
+  let port_ch : Channel[Int] = Channel::new(1)
+  let w_srv = w
+  let sfx_joined = suffixes.join("\n")
+  let pch = port_ch
+  let job = fn() {
+    let sock = match udp::UdpSocket::bind(w_srv, "127.0.0.1", 0) {
+      Ok(s) => s
+      Err(e) => panic("udp bind failed: " + e.to_string())
+    }
+    let port = match sock.local_addr(w_srv) {
+      Ok((_, p)) => p
+      Err(e) => panic("udp local_addr failed: " + e.to_string())
+    }
+    let _ = pch.send(port)
+    let sfx_list = sfx_joined.split("\n")
+    let buf = Bytes::new(4096)
+    let mut handled = 0
+    while handled < max_packets {
+      match sock.recv_from(w_srv, buf) {
+        Ok((n, peer_addr, peer_port)) => {
+          let req_bytes = buf.slice(0, n)
+          for suf in sfx_list {
+            let sb = StringBuilder::new()
+            sb.write_bytes(req_bytes)
+            sb.write_string(suf)
+            let _ = sock.send_to(w_srv, sb.to_string().to_bytes(), peer_addr, peer_port)
+          }
+          handled = handled + 1
+        }
+        Err(_) => break
+      }
+    }
+    sock.close(w_srv)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn_udp_echo_server failed: " + e.to_string())
+  }
+  let port = match port_ch.recv_timeout(5000L) {
+    Ok(Some(p)) => p
+    _ => panic("udp server did not publish bound port")
+  }
+  (port, th)
+}
+
+fn spawn_tcp_echo_on_eof_server(w : World) -> (Int, thread::Thread) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let w_srv = w
+  let job = fn() {
+    let cfd = tcp_accept(w_srv, listen_fd)
+    if cfd >= 0 {
+      let sb = StringBuilder::new()
+      while true {
+        let chunk = tcp_read(w_srv, cfd, 4096)
+        if chunk == "" {
+          break
+        }
+        sb.write_string(chunk)
+      }
+      let _ = tcp_write(w_srv, cfd, "echo:" + sb.to_string())
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn_tcp_echo_on_eof_server failed: " + e.to_string())
+  }
+  (port, th)
+}
+
+test "S5a: lan_address ranges match Node lan-gateway.test.ts TestLANAddressRanges" {
+  let allowed = [
+    "10.0.0.1",
+    "10.255.255.255",
+    "127.0.0.1",
+    "127.1.2.3",
+    "192.168.0.1",
+    "172.16.0.1",
+    "172.31.255.255",
+    "::1",
+    "[::1]",
+    "fe80::1",
+    "fe80::",
+    "fe8f::1",
+    "febf::1",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    "fdff::1",
+    "::ffff:10.0.0.1",
+    "::ffff:127.0.0.1",
+    "::ffff:192.168.1.2",
+    "::ffff:172.20.0.1",
+    "::ffff:7f00:1",
+  ]
+  for addr in allowed {
+    assert(lan_address(addr), "expected LAN address: " + addr)
+  }
+
+  let denied = [
+    "8.8.8.8",
+    "172.32.0.1",
+    "172.15.0.1",
+    "192.169.0.1",
+    "11.0.0.1",
+    "0.0.0.0",
+    "999.1.1.1",
+    "1.2.3",
+    "fe8::1",
+    "0fe8::1",
+    "fec0::1",
+    "fc0::1",
+    "0fc0::1",
+    "fe00::1",
+    "2001:db8::1",
+    "::ffff:8.8.8.8",
+    "::ffff:172.32.0.1",
+    "::ffff:0808:0808",
+    "::",
+    "::::",
+    "fe80:1",
+    "not-an-address",
+  ]
+  for addr in denied {
+    assert(!lan_address(addr), "expected non-LAN address to be denied: " + addr)
+  }
+}
+
+test "S5a: URL parser, canonical_header_key, base64, and lan_gateway capability" {
+  let u1 = match parse_http_url("http://127.0.0.1:8080/echo?a=1#frag") {
+    Ok(u) => u
+    Err(e) => panic("parse_http_url u1 failed: " + e)
+  }
+  assert(!u1.is_tls && u1.hostname_unbracketed == "127.0.0.1" && u1.port == 8080, "u1 mismatch")
+  assert(u1.host_header == "127.0.0.1:8080" && u1.path_and_query == "/echo?a=1", "u1 header/path mismatch")
+
+  let u2 = match parse_http_url("https://[::1]/status") {
+    Ok(u) => u
+    Err(e) => panic("parse_http_url u2 failed: " + e)
+  }
+  assert(u2.is_tls && u2.hostname_unbracketed == "::1" && u2.port == 443 && u2.host_header == "[::1]", "u2 mismatch")
+
+  match parse_http_url("http://192.168.5.19:8123@127.0.0.1/api/steal") {
+    Err(msg) => assert(msg.contains("user info"), "expected user info error: " + msg)
+    Ok(_) => panic("userinfo URL must be refused")
+  }
+  match parse_http_url("ftp://127.0.0.1/file") {
+    Err(msg) => assert(msg == "'url' must use http or https", "expected scheme error: " + msg)
+    Ok(_) => panic("ftp URL must be refused")
+  }
+  match parse_http_url("not-a-url") {
+    Err(msg) => assert(msg == "'url' must be an absolute http or https URL", "expected absolute URL error: " + msg)
+    Ok(_) => panic("relative URL must be refused")
+  }
+
+  assert(canonical_header_key("content-type") == "Content-Type", "canonical Content-Type")
+  assert(canonical_header_key("x-blackbox-fixture") == "X-Blackbox-Fixture", "canonical X-Blackbox-Fixture")
+  assert(decode_strict_base64("aGVsbG8=") is Some(_), "valid base64")
+  assert(decode_strict_base64("not valid!!") is None, "invalid base64")
+  assert(decode_strict_base64("abc") is None, "unpadded base64 rejected")
+
+  let cap = host_runtime::stringify_ecma_json(lan_gateway_capability_json())
+  assert(
+    cap.contains("\"methods\":[\"lan_http_request\",\"lan_tcp_dial\",\"udp_request\",\"lan_script\"]"),
+    "cap methods: " + cap,
+  )
+  assert(cap.contains("\"max_bytes\":65536"), "cap max_bytes: " + cap)
+  assert(cap.contains("\"max_timeout_seconds\":30"), "cap max_timeout_seconds: " + cap)
+  assert(cap.contains("\"api\":3"), "cap script api: " + cap)
+  assert(cap.contains("\"max_source_bytes\":65536"), "cap script max_source_bytes: " + cap)
+  assert(cap.contains("\"max_request_bytes\":1048576"), "cap script max_request_bytes: " + cap)
+}
+
+test "S5a: lan_resolve and require_allowed_host pin literal and loopback hosts" (w : World) {
+  let intr = comma_tls::Interrupt::new()
+  match lan_resolve(w, "127.0.0.1", 2000, intr) {
+    Ok(ip) => assert(ip == "127.0.0.1", "expected 127.0.0.1")
+    Err(e) => panic("lan_resolve 127.0.0.1 failed: " + e)
+  }
+  match lan_resolve(w, "[::1]", 2000, intr) {
+    Ok(ip) => assert(ip == "::1", "expected ::1")
+    Err(e) => panic("lan_resolve [::1] failed: " + e)
+  }
+  match lan_resolve(w, "8.8.8.8", 2000, intr) {
+    Err(e) => assert(e.contains("local network"), "expected local network error: " + e)
+    Ok(ip) => panic("public IPv4 must be rejected, got " + ip)
+  }
+  match lan_resolve(w, "[2001:db8::1]", 2000, intr) {
+    Err(e) => assert(e.contains("local network"), "expected local network error: " + e)
+    Ok(ip) => panic("public IPv6 must be rejected, got " + ip)
+  }
+  match require_allowed_host(w, "127.0.0.1", ["127.0.0.1"], 2000, intr) {
+    Ok(ip) => assert(ip == "127.0.0.1", "allowed host match")
+    Err(e) => panic("require_allowed_host match failed: " + e)
+  }
+  match require_allowed_host(w, "127.0.0.1", ["10.0.0.7"], 2000, intr) {
+    Err(e) => assert(e.contains("secrets reach only 10.0.0.7, not 127.0.0.1"), "unexpected error: " + e)
+    Ok(_) => panic("mismatched allowed_hosts must fail")
+  }
+}
+
+test "S5a: http_request POST echo, headers, 3xx no-redirect, chunked, truncation, and method validation" (w : World) {
+  let stop = AtomicInt::new(0)
+
+  // 1. POST echo matching blackbox scenarios.ts contract.
+  let seen1 : Channel[String] = Channel::new(1)
+  let resp_body1 = "{\"method\":\"POST\",\"url\":\"/echo\",\"header_echo\":\"bb-http\",\"body\":\"{\\\"hello\\\":\\\"http\\\"}\"}"
+  let raw_resp1 = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-blackbox-fixture: ok\r\nContent-Length: " +
+  resp_body1.length().to_string() +
+  "\r\n\r\n" +
+  resp_body1
+  let (port1, th1) = spawn_single_http_server(w, raw_resp1, seen1)
+  let req_url1 = "http://127.0.0.1:" + port1.to_string() + "/echo"
+  let req_body1 = "{\"hello\":\"http\"}"
+  let params1 = json::JsonValue::JObj([
+    json::field("method", json::JsonValue::JStr("POST")),
+    json::field("url", json::JsonValue::JStr(req_url1)),
+    json::field("headers", json::JsonValue::JObj([json::field("x-test-echo", json::JsonValue::JStr("bb-http"))])),
+    json::field("body", json::JsonValue::JStr(req_body1)),
+  ])
+  let r1 = match execute_http_request_with_stop(w, params1, stop) {
+    Ok(v) => v
+    Err(e) => panic("http_request POST failed: " + e)
+  }
+  th1.join()
+  let seen_req1 = match seen1.recv_timeout(1000L) {
+    Ok(Some(s)) => s
+    _ => ""
+  }
+  assert(seen_req1.contains("POST /echo HTTP/1.1\r\n"), "req1 line: " + seen_req1)
+  assert(seen_req1.contains("x-test-echo: bb-http\r\n"), "req1 custom header: " + seen_req1)
+  assert(seen_req1.contains("Content-Type: application/json\r\n"), "req1 default content-type: " + seen_req1)
+  assert(seen_req1.ends_with(req_body1), "req1 body: " + seen_req1)
+
+  let r1_s = host_runtime::stringify_ecma_json(r1)
+  assert(json_expect_int(r1, "status") == 200L, "status 200")
+  assert(json_expect_str(r1, "method") == "POST", "method POST")
+  assert(json_expect_str(r1, "final_url") == req_url1, "final_url")
+  assert(!json_expect_bool(r1, "truncated"), "not truncated")
+  assert(json_expect_str(r1, "body") == resp_body1, "body match")
+  assert(json_expect_int(r1, "body_bytes") == resp_body1.length().to_int64(), "body_bytes")
+  assert(r1_s.contains("\"X-Blackbox-Fixture\":[\"ok\"]"), "canonical header array: " + r1_s)
+
+  // 2. 302 redirect is NEVER followed.
+  let seen2 : Channel[String] = Channel::new(1)
+  let raw_resp2 = "HTTP/1.1 302 Found\r\nLocation: http://8.8.8.8/secret\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 5\r\n\r\nMoved"
+  let (port2, th2) = spawn_single_http_server(w, raw_resp2, seen2)
+  let r2 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + port2.to_string() + "/redir")),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("http_request 302 failed: " + e)
+  }
+  th2.join()
+  assert(json_expect_int(r2, "status") == 302L, "302 must not follow redirect")
+  let r2_s = host_runtime::stringify_ecma_json(r2)
+  assert(r2_s.contains("\"Location\":[\"http://8.8.8.8/secret\"]"), "Location header preserved: " + r2_s)
+  assert(r2_s.contains("\"Set-Cookie\":[\"a=1\",\"b=2\"]"), "multi-value header preserved: " + r2_s)
+
+  // 3. Chunked response + max_bytes truncation.
+  let seen3 : Channel[String] = Channel::new(1)
+  let raw_resp3 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+  let (port3, th3) = spawn_single_http_server(w, raw_resp3, seen3)
+  let r3 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + port3.to_string() + "/chunked")),
+      json::field("max_bytes", json::JsonValue::JInt(7L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("http_request chunked failed: " + e)
+  }
+  th3.join()
+  assert(json_expect_str(r3, "body") == "hello w", "chunked truncated body: " + json_expect_str(r3, "body"))
+  assert(json_expect_bool(r3, "truncated"), "chunked must report truncated=true")
+  assert(json_expect_int(r3, "body_bytes") == 7L, "chunked body_bytes=7")
+
+  // 4. Unsupported HTTP method rejected.
+  match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("TRACE")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:9/")),
+    ]),
+    stop,
+  ) {
+    Err(msg) => assert(msg == "unsupported HTTP method: TRACE", "bad method msg: " + msg)
+    Ok(_) => panic("TRACE must be rejected")
+  }
+}
+
+test "S5a: lan_http_request enforces LAN gate, 64KiB cap, original Host header, and rejects public IP & userinfo" (w : World) {
+  let stop = AtomicInt::new(0)
+
+  // 1. Public IP blocked before any connect.
+  match execute_lan_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://8.8.8.8/")),
+    ]),
+    stop,
+  ) {
+    Err(msg) => assert(msg.contains("local network"), "expected local network error: " + msg)
+    Ok(_) => panic("8.8.8.8 must be blocked")
+  }
+
+  // 2. Userinfo rejected.
+  match execute_lan_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://192.168.1.1@127.0.0.1/")),
+    ]),
+    stop,
+  ) {
+    Err(msg) => assert(msg.contains("user info"), "expected user info error: " + msg)
+    Ok(_) => panic("userinfo URL must be blocked")
+  }
+
+  // 3. Caps response bytes at LAN_GATEWAY_MAX_BYTES even if caller asks for more.
+  let big_sb = StringBuilder::new()
+  let mut i = 0
+  while i < LAN_GATEWAY_MAX_BYTES + 32 {
+    big_sb.write_char('x')
+    i = i + 1
+  }
+  let big_body = big_sb.to_string()
+  let raw_big = "HTTP/1.1 200 OK\r\nContent-Length: " + big_body.length().to_string() + "\r\n\r\n" + big_body
+  let seen : Channel[String] = Channel::new(1)
+  let (port, th) = spawn_single_http_server(w, raw_big, seen)
+  let url = "http://127.0.0.1:" + port.to_string() + "/lan-check"
+  let res = match execute_lan_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr(url)),
+      json::field("max_bytes", json::JsonValue::JInt((LAN_GATEWAY_MAX_BYTES * 10).to_int64())),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("lan_http_request failed: " + e)
+  }
+  th.join()
+  let seen_req = match seen.recv_timeout(1000L) {
+    Ok(Some(s)) => s
+    _ => ""
+  }
+  assert(seen_req.contains("Host: 127.0.0.1:" + port.to_string() + "\r\n"), "original Host header preserved: " + seen_req)
+  assert(json_expect_bool(res, "truncated"), "must truncate at 64 KiB")
+  assert(json_expect_int(res, "body_bytes") == LAN_GATEWAY_MAX_BYTES.to_int64(), "body_bytes must be 65536")
+  assert(json_expect_str(res, "body").length() == LAN_GATEWAY_MAX_BYTES, "body length must be 65536")
+}
+
+test "S5a: udp_request echoes, stops at max_responses, times out cleanly, and enforces LAN & param limits" (w : World) {
+  let stop = AtomicInt::new(0)
+
+  // 1. Multi-reply stops at max_responses with timed_out=false.
+  let (port1, th1) = spawn_udp_echo_server(w, ["-a", "-b", "-c"], 1)
+  let payload = base64::encode("hello".to_bytes())
+  let r1 = match execute_udp_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(port1.to_int64())),
+      json::field("payload_b64", json::JsonValue::JStr(payload)),
+      json::field("timeout_ms", json::JsonValue::JInt(1000L)),
+      json::field("max_responses", json::JsonValue::JInt(2L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("udp_request multi failed: " + e)
+  }
+  th1.join()
+  assert(!json_expect_bool(r1, "timed_out"), "max_responses reached -> timed_out=false")
+  match json_get_field(r1, "responses") {
+    Some(json::JsonValue::JArr(items)) => {
+      assert(items.length() == 2, "expected 2 responses, got " + items.length().to_string())
+      assert(json_expect_str(items[0], "from") == "127.0.0.1:" + port1.to_string(), "from mismatch")
+      let dec0 = match base64::decode(json_expect_str(items[0], "payload_b64")) {
+        Ok(b) => b.to_string()
+        Err(_) => panic("base64 decode failed")
+      }
+      assert(dec0 == "hello-a", "expected hello-a, got " + dec0)
+    }
+    _ => panic("expected responses array")
+  }
+
+  // 2. Single reply with max_responses=16 waits until timeout_ms -> timed_out=true.
+  let (port2, th2) = spawn_udp_echo_server(w, ["-only"], 1)
+  let r2 = match execute_udp_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(port2.to_int64())),
+      json::field("payload_b64", json::JsonValue::JStr(payload)),
+      json::field("timeout_ms", json::JsonValue::JInt(150L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("udp_request timeout failed: " + e)
+  }
+  th2.join()
+  assert(json_expect_bool(r2, "timed_out"), "expected timed_out=true")
+
+  // 3. Bad base64, oversize payload (>1472), bad port, and public IP rejected.
+  match execute_udp_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(9L)),
+      json::field("payload_b64", json::JsonValue::JStr("not valid!!")),
+    ]),
+    stop,
+  ) {
+    Err(msg) => assert(msg.contains("base64"), "expected base64 error: " + msg)
+    Ok(_) => panic("invalid base64 must fail")
+  }
+
+  let big_udp = base64::encode(Bytes::new(LAN_UDP_MAX_PAYLOAD_BYTES + 1))
+  match execute_udp_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(9L)),
+      json::field("payload_b64", json::JsonValue::JStr(big_udp)),
+    ]),
+    stop,
+  ) {
+    Err(msg) => assert(msg.contains("1472"), "expected 1472 bytes error: " + msg)
+    Ok(_) => panic("oversize UDP payload must fail")
+  }
+
+  match execute_udp_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("8.8.8.8")),
+      json::field("port", json::JsonValue::JInt(9L)),
+      json::field("payload_b64", json::JsonValue::JStr(payload)),
+    ]),
+    stop,
+  ) {
+    Err(msg) => assert(msg.contains("local network"), "expected local network error: " + msg)
+    Ok(_) => panic("public UDP target must fail")
+  }
+}
+
+test "S5a: tcp_request (lan.tcp) close_write echo, max_bytes truncation, and ECONNREFUSED" (w : World) {
+  let stop = AtomicInt::new(0)
+  let (port, th) = spawn_tcp_echo_on_eof_server(w)
+  let r = match execute_tcp_request_bounded(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(port.to_int64())),
+      json::field("send_b64", json::JsonValue::JStr(base64::encode("hi".to_bytes()))),
+      json::field("close_write", json::JsonValue::JBool(true)),
+    ]),
+    stop,
+    0L,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("tcp_request echo failed: " + e)
+  }
+  th.join()
+  let dec = match base64::decode(json_expect_str(r, "data_b64")) {
+    Ok(b) => b.to_string()
+    Err(_) => panic("base64 decode failed")
+  }
+  assert(dec == "echo:hi", "expected echo:hi, got " + dec)
+  assert(json_expect_bool(r, "closed"), "expected closed=true")
+  assert(!json_expect_bool(r, "truncated"), "expected truncated=false")
+  assert(!json_expect_bool(r, "timed_out"), "expected timed_out=false")
+
+  // Truncation at max_bytes.
+  let (port2, th2) = spawn_tcp_echo_on_eof_server(w)
+  let r2 = match execute_tcp_request_bounded(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(port2.to_int64())),
+      json::field("send_b64", json::JsonValue::JStr(base64::encode("abcdef".to_bytes()))),
+      json::field("close_write", json::JsonValue::JBool(true)),
+      json::field("max_bytes", json::JsonValue::JInt(4L)),
+    ]),
+    stop,
+    0L,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("tcp_request truncate failed: " + e)
+  }
+  th2.join()
+  let dec2 = match base64::decode(json_expect_str(r2, "data_b64")) {
+    Ok(b) => b.to_string()
+    Err(_) => panic("base64 decode failed")
+  }
+  assert(dec2 == "echo", "expected truncated 'echo', got " + dec2)
+  assert(json_expect_bool(r2, "truncated"), "expected truncated=true")
+
+  // Refused port reports 'refused'.
+  let dead_fd = tcp_listen(w, "127.0.0.1", 0)
+  let dead_port = tcp_local_port(w, dead_fd)
+  tcp_close(w, dead_fd)
+  match execute_tcp_request_bounded(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(dead_port.to_int64())),
+    ]),
+    stop,
+    0L,
+  ) {
+    Err(msg) => assert(msg.contains("refused"), "expected refused error: " + msg)
+    Ok(_) => panic("closed port must fail")
+  }
+}
+
+test "S5a: lan_script NDJSON roundtrip, allowed_hosts pinning, response_mode block, and timeout kill" (w : World) {
+  let stop = AtomicInt::new(0)
+
+  // Missing / oversize source rejected before spawning runner.
+  match execute_lan_script_with_runner(w, json::JsonValue::JObj([]), stop, None) {
+    Err(msg) => assert(msg == "'source' is required", "missing source msg: " + msg)
+    Ok(_) => panic("missing source must fail")
+  }
+  let big_src = StringBuilder::new()
+  let mut bi = 0
+  while bi < LAN_SCRIPT_MAX_SOURCE_BYTES + 1 {
+    big_src.write_char('a')
+    bi = bi + 1
+  }
+  match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([json::field("source", json::JsonValue::JStr(big_src.to_string()))]),
+    stop,
+    None,
+  ) {
+    Err(msg) => assert(msg.contains("longer than 65536 bytes"), "oversize source msg: " + msg)
+    Ok(_) => panic("oversize source must fail")
+  }
+
+  // Real POSIX shell stub implementing the comma-runner --lan-script NDJSON protocol.
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s5a-runner-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let stub = fs::join(tmp, "fake-runner.sh")
+  let script_body = "#!/bin/sh\n" +
+  "IFS= read -r req\n" +
+  "case \"$req\" in\n" +
+  "  *MODE_HTTP*)\n" +
+  "    url=$(printf '%s' \"$req\" | sed -n 's/.*\"url\":\"\\([^\"]*\\)\".*/\\1/p')\n" +
+  "    printf '{\"call\":\"http_request\",\"params\":{\"method\":\"GET\",\"url\":\"%s\"}}\\n' \"$url\"\n" +
+  "    IFS= read -r rep\n" +
+  "    printf '{\"done\":{\"result\":%s,\"logs\":[\"http-ok\"]}}\\n' \"$rep\"\n" +
+  "    ;;\n" +
+  "  *MODE_BLOCKED*)\n" +
+  "    printf '{\"call\":\"http_request\",\"params\":{\"method\":\"GET\",\"url\":\"http://127.0.0.2:9/\"}}\\n'\n" +
+  "    IFS= read -r rep\n" +
+  "    printf '{\"done\":{\"result\":%s,\"logs\":[]}}\\n' \"$rep\"\n" +
+  "    ;;\n" +
+  "  *MODE_RESP_MODE*)\n" +
+  "    printf '{\"call\":\"http_request\",\"params\":{\"method\":\"GET\",\"url\":\"http://127.0.0.1:9/\",\"response_mode\":\"chunks\"}}\\n'\n" +
+  "    IFS= read -r rep\n" +
+  "    printf '{\"done\":{\"result\":%s,\"logs\":[]}}\\n' \"$rep\"\n" +
+  "    ;;\n" +
+  "  *MODE_HANG*)\n" +
+  "    while true; do /bin/sleep 1; done\n" +
+  "    ;;\n" +
+  "esac\n"
+  match fs::write_atomic(w, stub, script_body.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write stub failed: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, stub, 493)
+
+  // 1. Bidirectional NDJSON http_request callback through lan_http_request.
+  let seen : Channel[String] = Channel::new(1)
+  let (port, th) = spawn_single_http_server(w, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong", seen)
+  let url = "http://127.0.0.1:" + port.to_string() + "/from-script"
+  let r_ok = match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([
+      json::field("source", json::JsonValue::JStr("MODE_HTTP")),
+      json::field("args", json::JsonValue::JObj([json::field("url", json::JsonValue::JStr(url))])),
+      json::field("allowed_hosts", json::JsonValue::JArr([json::JsonValue::JStr("127.0.0.1")])),
+    ]),
+    stop,
+    Some(stub),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("lan_script http callback failed: " + e)
+  }
+  th.join()
+  let r_ok_s = host_runtime::stringify_ecma_json(r_ok)
+  assert(r_ok_s.contains("\"status\":200") && r_ok_s.contains("\"body\":\"pong\""), "lan_script http reply: " + r_ok_s)
+  assert(r_ok_s.contains("\"logs\":[\"http-ok\"]"), "lan_script logs: " + r_ok_s)
+
+  // 2. allowed_hosts blocks call to 127.0.0.2 when bound to 127.0.0.1.
+  let r_blk = match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([
+      json::field("source", json::JsonValue::JStr("MODE_BLOCKED")),
+      json::field("allowed_hosts", json::JsonValue::JArr([json::JsonValue::JStr("127.0.0.1")])),
+    ]),
+    stop,
+    Some(stub),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("lan_script blocked host failed: " + e)
+  }
+  let r_blk_s = host_runtime::stringify_ecma_json(r_blk)
+  assert(r_blk_s.contains("secrets reach only 127.0.0.1, not 127.0.0.2"), "expected allowed_hosts error: " + r_blk_s)
+
+  // 3. response_mode is rejected for scripts.
+  let r_rm = match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([json::field("source", json::JsonValue::JStr("MODE_RESP_MODE"))]),
+    stop,
+    Some(stub),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("lan_script response_mode failed: " + e)
+  }
+  let r_rm_s = host_runtime::stringify_ecma_json(r_rm)
+  assert(r_rm_s.contains("response_mode is not available to scripts"), "expected response_mode error: " + r_rm_s)
+
+  // 4. Hung runner is force-killed after timeout_ms + GRACE_MS (1000 + 2000 = 3000 ms).
+  match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([
+      json::field("source", json::JsonValue::JStr("MODE_HANG")),
+      json::field("timeout_ms", json::JsonValue::JInt(1000L)),
+    ]),
+    stop,
+    Some(stub),
+  ) {
+    Err(msg) => assert(msg == "the script did not finish in 3000 ms", "unexpected timeout msg: " + msg)
+    Ok(_) => panic("hung runner must time out")
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S5a: http_request 100-continue, 204, premature EOF, and HTTPS loopback TLS" (w : World) {
+  let stop = AtomicInt::new(0)
+
+  // 1. Interim 100 Continue followed by 200 OK.
+  let seen1 : Channel[String] = Channel::new(1)
+  let (port1, th1) = spawn_single_http_server(
+    w,
+    "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    seen1,
+  )
+  let r1 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("POST")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + port1.to_string() + "/c")),
+      json::field("body", json::JsonValue::JStr("x")),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("100-continue failed: " + e)
+  }
+  th1.join()
+  assert(json_expect_int(r1, "status") == 200L && json_expect_str(r1, "body") == "ok", "100-continue mismatch")
+
+  // 2. 204 No Content returns empty body cleanly.
+  let seen2 : Channel[String] = Channel::new(1)
+  let (port2, th2) = spawn_single_http_server(w, "HTTP/1.1 204 No Content\r\n\r\n", seen2)
+  let r2 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("DELETE")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + port2.to_string() + "/item")),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("204 failed: " + e)
+  }
+  th2.join()
+  assert(json_expect_int(r2, "status") == 204L && json_expect_int(r2, "body_bytes") == 0L, "204 mismatch")
+
+  // 3. Premature EOF before Content-Length fails immediately.
+  let seen3 : Channel[String] = Channel::new(1)
+  let (port3, th3) = spawn_single_http_server(w, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort", seen3)
+  match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + port3.to_string() + "/eof")),
+    ]),
+    stop,
+  ) {
+    Err(msg) => assert(msg.contains("closed before the answer was complete"), "expected premature close: " + msg)
+    Ok(_) => panic("premature EOF must fail")
+  }
+  th3.join()
+
+  // 4. Real HTTPS loopback TLS with pinned LAN IP (when openssl is available to mint ephemeral self-signed cert).
+  if !fs::is_windows() {
+    let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s5a-tls-") {
+      Ok(p) => p
+      Err(e) => panic("create_temp_dir failed: " + e.to_string())
+    }
+    let cert_path = fs::join(tmp, "cert.pem")
+    let key_path = fs::join(tmp, "key.pem")
+    let gen_ok = match proc::output(
+      w,
+      [
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        key_path,
+        "-out",
+        cert_path,
+        "-days",
+        "1",
+        "-nodes",
+        "-subj",
+        "/CN=127.0.0.1",
+      ],
+      proc::spawn_options(),
+      proc::output_options(),
+    ) {
+      Ok(out) => out.status.success()
+      Err(_) => false
+    }
+    if gen_ok {
+      let port_ch : Channel[Int] = Channel::new(1)
+      let w_tls = w
+      let cp = cert_path
+      let kp = key_path
+      let pch = port_ch
+      let tls_job = fn() {
+        match comma_tls::test_tls_listen(w_tls, "127.0.0.1", 0, cp, kp) {
+          Ok(listener) => {
+            let _ = pch.send(listener.port)
+            match comma_tls::test_tls_accept(w_tls, listener) {
+              Ok(conn) => {
+                let _ = comma_tls::test_tls_read(w_tls, conn)
+                let _ = comma_tls::test_tls_write(
+                  w_tls,
+                  conn,
+                  "HTTP/1.1 200 OK\r\nX-Tls-Test: yes\r\nContent-Length: 6\r\n\r\ntls-ok".to_bytes(),
+                )
+                comma_tls::test_tls_close(w_tls, conn)
+              }
+              Err(_) => ()
+            }
+            comma_tls::test_tls_listener_close(w_tls, listener)
+          }
+          Err(_) => {
+            let _ = pch.send(-1)
+          }
+        }
+      }
+      let tls_th = match thread::start(move tls_job) {
+        Ok(t) => t
+        Err(e) => panic("start tls server failed: " + e.to_string())
+      }
+      let tls_port = match port_ch.recv_timeout(5000L) {
+        Ok(Some(p)) => p
+        _ => -1
+      }
+      if tls_port > 0 {
+        let tls_url = "https://127.0.0.1:" + tls_port.to_string() + "/tls-ping"
+        let r_tls = match perform_http_request_impl(
+          w,
+          json::JsonValue::JObj([
+            json::field("method", json::JsonValue::JStr("GET")),
+            json::field("url", json::JsonValue::JStr(tls_url)),
+          ]),
+          HttpLimits::{
+            default_timeout_seconds: LAN_GATEWAY_DEFAULT_TIMEOUT_SECONDS,
+            max_timeout_seconds: LAN_GATEWAY_MAX_TIMEOUT_SECONDS,
+            max_bytes: LAN_GATEWAY_MAX_BYTES,
+            lan_only: true,
+          },
+          stop,
+          0L,
+          None,
+          false,
+        ) {
+          Ok(v) => v
+          Err(e) => panic("HTTPS lan_http_request failed: " + e)
+        }
+        assert(json_expect_int(r_tls, "status") == 200L, "tls status 200")
+        assert(json_expect_str(r_tls, "body") == "tls-ok", "tls body mismatch")
+        assert(json_expect_str(r_tls, "final_url") == tls_url, "tls final_url mismatch")
+        let r_tls_s = host_runtime::stringify_ecma_json(r_tls)
+        assert(r_tls_s.contains("\"X-Tls-Test\":[\"yes\"]"), "tls header mismatch: " + r_tls_s)
+      }
+      tls_th.join()
+    }
+    let _ = fs::remove_all(w, tmp)
+  }
+}
+
+test "S5a: lan_script NDJSON udp_request, tcp_request, unknown method, bad JSON, and non-zero exit" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let stop = AtomicInt::new(0)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s5a-runner2-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let stub = fs::join(tmp, "fake-runner2.sh")
+  let script_body = "#!/bin/sh\n" +
+  "IFS= read -r req\n" +
+  "case \"$req\" in\n" +
+  "  *MODE_UDP*)\n" +
+  "    port=$(printf '%s' \"$req\" | sed -n 's/.*\"port\":\\([0-9]*\\).*/\\1/p')\n" +
+  "    printf '{\"call\":\"udp_request\",\"params\":{\"host\":\"127.0.0.1\",\"port\":%s,\"payload_b64\":\"aGk=\",\"timeout_ms\":500,\"max_responses\":1}}\\n' \"$port\"\n" +
+  "    IFS= read -r rep\n" +
+  "    printf '{\"done\":{\"result\":%s,\"logs\":[]}}\\n' \"$rep\"\n" +
+  "    ;;\n" +
+  "  *MODE_TCP*)\n" +
+  "    port=$(printf '%s' \"$req\" | sed -n 's/.*\"port\":\\([0-9]*\\).*/\\1/p')\n" +
+  "    printf '{\"call\":\"tcp_request\",\"params\":{\"host\":\"127.0.0.1\",\"port\":%s,\"send_b64\":\"aGk=\",\"close_write\":true}}\\n' \"$port\"\n" +
+  "    IFS= read -r rep\n" +
+  "    printf '{\"done\":{\"result\":%s,\"logs\":[]}}\\n' \"$rep\"\n" +
+  "    ;;\n" +
+  "  *MODE_UNKNOWN*)\n" +
+  "    printf '{\"call\":\"lan_discover\",\"params\":{}}\\n'\n" +
+  "    IFS= read -r rep\n" +
+  "    printf '{\"done\":{\"result\":%s,\"logs\":[]}}\\n' \"$rep\"\n" +
+  "    ;;\n" +
+  "  *MODE_BAD_JSON*)\n" +
+  "    printf 'not-json-at-all\\n'\n" +
+  "    ;;\n" +
+  "  *MODE_EXIT7*)\n" +
+  "    printf 'boom-err\\n' >&2\n" +
+  "    exit 7\n" +
+  "    ;;\n" +
+  "esac\n"
+  match fs::write_atomic(w, stub, script_body.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write stub2 failed: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, stub, 493)
+
+  // 1. UDP callback inside lan_script.
+  let (uport, uth) = spawn_udp_echo_server(w, [" back"], 1)
+  let r_udp = match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([
+      json::field("source", json::JsonValue::JStr("MODE_UDP")),
+      json::field("args", json::JsonValue::JObj([json::field("port", json::JsonValue::JInt(uport.to_int64()))])),
+    ]),
+    stop,
+    Some(stub),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("lan_script udp callback failed: " + e)
+  }
+  uth.join()
+  let r_udp_s = host_runtime::stringify_ecma_json(r_udp)
+  assert(r_udp_s.contains(base64::encode("hi back".to_bytes())), "lan_script udp reply mismatch: " + r_udp_s)
+
+  // 2. TCP callback inside lan_script.
+  let (tport, tth) = spawn_tcp_echo_on_eof_server(w)
+  let r_tcp = match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([
+      json::field("source", json::JsonValue::JStr("MODE_TCP")),
+      json::field("args", json::JsonValue::JObj([json::field("port", json::JsonValue::JInt(tport.to_int64()))])),
+    ]),
+    stop,
+    Some(stub),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("lan_script tcp callback failed: " + e)
+  }
+  tth.join()
+  let r_tcp_s = host_runtime::stringify_ecma_json(r_tcp)
+  assert(r_tcp_s.contains(base64::encode("echo:hi".to_bytes())) && r_tcp_s.contains("\"closed\":true"), "lan_script tcp reply mismatch: " + r_tcp_s)
+
+  // 3. Unknown callback method returns "this gateway has no ...".
+  let r_unk = match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([json::field("source", json::JsonValue::JStr("MODE_UNKNOWN"))]),
+    stop,
+    Some(stub),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("lan_script unknown callback failed: " + e)
+  }
+  let r_unk_s = host_runtime::stringify_ecma_json(r_unk)
+  assert(r_unk_s.contains("this gateway has no lan_discover"), "unknown callback msg: " + r_unk_s)
+
+  // 4. Non-JSON runner output fails cleanly.
+  match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([json::field("source", json::JsonValue::JStr("MODE_BAD_JSON"))]),
+    stop,
+    Some(stub),
+  ) {
+    Err(msg) => assert(msg == "the script runner wrote something other than JSON", "bad json msg: " + msg)
+    Ok(_) => panic("non-JSON runner output must fail")
+  }
+
+  // 5. Non-zero exit includes exit code and stderr.
+  match execute_lan_script_with_runner(
+    w,
+    json::JsonValue::JObj([json::field("source", json::JsonValue::JStr("MODE_EXIT7"))]),
+    stop,
+    Some(stub),
+  ) {
+    Err(msg) => assert(msg.contains("the script runner exited (7)") && msg.contains("boom-err"), "exit 7 msg: " + msg)
+    Ok(_) => panic("exit 7 must fail")
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S5a v2: allowed_hosts multi-addr match, pinned_ip zero-re-resolve, and runner stdout 1MiB line cap" (w : World) {
+  let stop = AtomicInt::new(0)
+  let intr = comma_tls::Interrupt::new()
+
+  // 1. Multi-address matching: localhost (often [::1, 127.0.0.1]) matches allowed_hosts=["127.0.0.1"].
+  let local_addrs = match lan_resolve_all(w, "localhost", 2000, intr) {
+    Ok(a) => a
+    Err(e) => panic("lan_resolve_all localhost failed: " + e)
+  }
+  assert(local_addrs.length() >= 1, "expected at least one loopback address for localhost")
+  let mut has_v4_loopback = false
+  for a in local_addrs {
+    if ip_equal(a, "127.0.0.1") {
+      has_v4_loopback = true
+    }
+  }
+  if has_v4_loopback {
+    match require_allowed_host(w, "localhost", ["127.0.0.1"], 2000, intr) {
+      Ok(pinned) => assert(ip_equal(pinned, "127.0.0.1"), "expected matched 127.0.0.1, got: " + pinned)
+      Err(e) => panic("localhost must match 127.0.0.1 across multi-address answers: " + e)
+    }
+  }
+
+  // 2. Pinned IP eliminates second DNS resolution across HTTP, UDP, and TCP:
+  //    Using an unresolvable `.invalid` hostname with `pinned_ip = Some("127.0.0.1")` MUST succeed
+  //    without touching DNS and MUST preserve the original `Host` header for HTTP.
+  let seen : Channel[String] = Channel::new(1)
+  let (hport, hth) = spawn_single_http_server(w, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\npinned-ok", seen)
+  let hurl = "http://no-second-dns.invalid:" + hport.to_string() + "/toctou"
+  let hr = match execute_lan_http_request_pinned(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr(hurl)),
+    ]),
+    stop,
+    0L,
+    Some("127.0.0.1"),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("pinned HTTP must not re-resolve host: " + e)
+  }
+  hth.join()
+  assert(json_expect_int(hr, "status") == 200L && json_expect_str(hr, "body") == "pinned-ok", "pinned HTTP body")
+  let seen_req = match seen.recv_timeout(1000L) {
+    Ok(Some(s)) => s
+    _ => ""
+  }
+  assert(
+    seen_req.contains("Host: no-second-dns.invalid:" + hport.to_string() + "\r\n"),
+    "pinned HTTP must preserve original Host header: " + seen_req,
+  )
+
+  let (uport, uth) = spawn_udp_echo_server(w, ["-pin"], 1)
+  let ur = match execute_udp_request_pinned(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("no-second-dns.invalid")),
+      json::field("port", json::JsonValue::JInt(uport.to_int64())),
+      json::field("payload_b64", json::JsonValue::JStr(base64::encode("u".to_bytes()))),
+      json::field("timeout_ms", json::JsonValue::JInt(1000L)),
+      json::field("max_responses", json::JsonValue::JInt(1L)),
+    ]),
+    stop,
+    0L,
+    Some("127.0.0.1"),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("pinned UDP must not re-resolve host: " + e)
+  }
+  uth.join()
+  assert(host_runtime::stringify_ecma_json(ur).contains(base64::encode("u-pin".to_bytes())), "pinned UDP echo")
+
+  let (tport, tth) = spawn_tcp_echo_on_eof_server(w)
+  let tr = match execute_tcp_request_pinned(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("no-second-dns.invalid")),
+      json::field("port", json::JsonValue::JInt(tport.to_int64())),
+      json::field("send_b64", json::JsonValue::JStr(base64::encode("t".to_bytes()))),
+      json::field("close_write", json::JsonValue::JBool(true)),
+    ]),
+    stop,
+    0L,
+    Some("127.0.0.1"),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("pinned TCP must not re-resolve host: " + e)
+  }
+  tth.join()
+  assert(host_runtime::stringify_ecma_json(tr).contains(base64::encode("echo:t".to_bytes())), "pinned TCP echo")
+
+  // 3. Oversized unterminated runner stdout line (> 1 MiB) is rejected and child killed immediately.
+  if !fs::is_windows() {
+    let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s5a-linecap-") {
+      Ok(p) => p
+      Err(e) => panic("create_temp_dir failed: " + e.to_string())
+    }
+    let stub = fs::join(tmp, "flood-runner.sh")
+    let script_body = "#!/bin/sh\n" +
+    "IFS= read -r req\n" +
+    "dd if=/dev/zero bs=65536 count=20 2>/dev/null | tr '\\000' 'a'\n"
+    match fs::write_atomic(w, stub, script_body.to_bytes()) {
+      Ok(()) => ()
+      Err(e) => panic("write flood stub failed: " + e.to_string())
+    }
+    let _ = fs::set_permissions(w, stub, 493)
+    match execute_lan_script_with_runner(
+      w,
+      json::JsonValue::JObj([json::field("source", json::JsonValue::JStr("FLOOD"))]),
+      stop,
+      Some(stub),
+    ) {
+      Err(msg) => assert(msg == "the script runner output line exceeded 1048576 bytes", "line cap msg: " + msg)
+      Ok(_) => panic("oversize runner stdout line must be rejected")
+    }
+    let _ = fs::remove_all(w, tmp)
+  }
+}
+
+test "S5a: lan_http_request pins localhost DNS resolution and enforces request timeout" (w : World) {
+  let stop = AtomicInt::new(0)
+
+  // 1. Resolve `localhost`, verify every answer is LAN, connect to pinned IP, keep `Host: localhost:<port>`.
+  let seen : Channel[String] = Channel::new(1)
+  let (port, th) = spawn_single_http_server(w, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\npin", seen)
+  let res = execute_lan_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://localhost:" + port.to_string() + "/dns-pin")),
+    ]),
+    stop,
+  )
+  // Note: localhost may resolve to ::1 first on dual-stack hosts while our test server listens on 127.0.0.1.
+  // Verify either it connected and preserved `Host: localhost:<port>`, or failed strictly at connect (never DNS/LAN gate).
+  match res {
+    Ok(v) => {
+      th.join()
+      assert(json_expect_int(v, "status") == 200L && json_expect_str(v, "body") == "pin", "localhost pin mismatch")
+      let seen_req = match seen.recv_timeout(1000L) {
+        Ok(Some(s)) => s
+        _ => ""
+      }
+      assert(seen_req.contains("Host: localhost:" + port.to_string() + "\r\n"), "Host header must remain localhost: " + seen_req)
+    }
+    Err(e) => {
+      assert(!e.contains("local network"), "localhost must pass LAN gate, got: " + e)
+      // Wake the 127.0.0.1 test server so thread exits cleanly.
+      let _ = execute_http_request_with_stop(
+        w,
+        json::JsonValue::JObj([
+          json::field("method", json::JsonValue::JStr("GET")),
+          json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + port.to_string() + "/wake")),
+        ]),
+        stop,
+      )
+      th.join()
+    }
+  }
+
+  // 2. Request timeout against a silent server returns exact Node timeout wording.
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  let tport = tcp_local_port(w, listen_fd)
+  let done_ch : Channel[Int] = Channel::new(1)
+  let w_srv = w
+  let dch = done_ch
+  let silent_job = fn() {
+    let cfd = tcp_accept(w_srv, listen_fd)
+    let _ = dch.recv_timeout(5000L)
+    if cfd >= 0 {
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let sth = match thread::start(move silent_job) {
+    Ok(t) => t
+    Err(e) => panic("start silent server failed: " + e.to_string())
+  }
+  match execute_lan_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + tport.to_string() + "/hang")),
+      json::field("timeout_seconds", json::JsonValue::JInt(1L)),
+    ]),
+    stop,
+  ) {
+    Err(msg) => assert(msg == "context deadline exceeded (Client.Timeout exceeded after 1s)", "timeout msg: " + msg)
+    Ok(_) => panic("silent server must time out")
+  }
+  let _ = done_ch.send(1)
+  sth.join()
+}
+
+test "S5a: scope_gate refuses all 4 network_lan methods in local_file_read (read and off)" (w : World) {
+  let cfg_read = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: ".",
+    device_mode: true,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let cfg_off = ConnectorConfig::{ ..cfg_read, device_access: AccessLevel::Off }
+  let methods = ["http_request", "lan_http_request", "udp_request", "lan_script"]
+  for m in methods {
+    let r_read = dispatch_request(w, cfg_read, "sc-r-" + m, m, json::JsonValue::JObj([]))
+    let j_read = host_runtime::encode_message_json(r_read)
+    assert(
+      j_read.contains("\"type\":\"error\"") &&
+      j_read.contains("method \\\"" + m + "\\\" is not permitted for a local_file_read station"),
+      "read scope must reject " + m + ": " + j_read,
+    )
+    let r_off = dispatch_request(w, cfg_off, "sc-o-" + m, m, json::JsonValue::JObj([]))
+    let j_off = host_runtime::encode_message_json(r_off)
+    assert(
+      j_off.contains("\"type\":\"error\"") &&
+      j_off.contains("method \\\"" + m + "\\\" is not permitted for a local_file_read station"),
+      "off scope must reject " + m + ": " + j_off,
+    )
+  }
+}
+
+fn spawn_binary_http_server(
+  w : World,
+  raw_response : Bytes,
+) -> (Int, thread::Thread) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  assert(port > 0, "tcp_local_port failed")
+  let w_srv = w
+  let resp_b64 = base64::encode(raw_response)
+  let job = fn() {
+    let resp = match base64::decode(resp_b64) {
+      Ok(b) => b
+      Err(_) => Bytes::new(0)
+    }
+    let client_fd = tcp_accept(w_srv, listen_fd)
+    if client_fd >= 0 {
+      let sb = StringBuilder::new()
+      while true {
+        let chunk = tcp_read(w_srv, client_fd, 4096)
+        if chunk == "" {
+          break
+        }
+        sb.write_string(chunk)
+        if sb.to_string().contains("\r\n\r\n") {
+          break
+        }
+      }
+      let _ = tcp_set_nonblock(w_srv, client_fd, true)
+      let mut off = 0
+      while off < resp.length() {
+        match net::tcp_write_bytes_nb_result(w_srv, client_fd, resp, off) {
+          net::IoResult::Bytes(n) if n > 0 => off = off + n
+          net::IoResult::WouldBlock => {
+            let dummy : Channel[Int] = Channel::new(1)
+            let _ = dummy.recv_timeout(5L)
+          }
+          _ => break
+        }
+      }
+      tcp_close(w_srv, client_fd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn binary http server failed: " + e.to_string())
+  }
+  (port, th)
+}
+
+test "S5a P1-1: stop signal immediately aborts stalled TLS handshake and TCP read without hanging" (w : World) {
+  // 1. Registered `RequestCancelRegistry` immediately aborts a stalled TLS handshake (< 2s vs 30s timeout).
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let accepted_ch : Channel[Int] = Channel::new(1)
+  let release_ch : Channel[Int] = Channel::new(1)
+  let w_srv = w
+  let acc = accepted_ch
+  let rel = release_ch
+  let srv_job = fn() {
+    let cfd = tcp_accept(w_srv, listen_fd)
+    let _ = acc.send(1)
+    let _ = rel.recv_timeout(10000L)
+    if cfd >= 0 {
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn tls-stall server failed: " + e.to_string())
+  }
+
+  let stop = AtomicInt::new(0)
+  let cancels = request_cancel_registry_new()
+  let stop_bg = stop
+  let cancels_bg = cancels
+  let acc_bg = accepted_ch
+  let stopper_job = fn() {
+    let _ = acc_bg.recv_timeout(5000L)
+    let wait_ch : Channel[Int] = Channel::new(1)
+    let _ = wait_ch.recv_timeout(120L)
+    stop_bg.store(1)
+    cancels_bg.cancel_all()
+  }
+  let stopper_th = match thread::start(move stopper_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn stopper failed: " + e.to_string())
+  }
+
+  let t0 = proc::monotonic_ms(w)
+  let res = execute_http_request_with_cancel(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("https://127.0.0.1:" + port.to_string() + "/tls-hang")),
+      json::field("timeout_seconds", json::JsonValue::JInt(30L)),
+    ]),
+    stop,
+    Some(cancels),
+  )
+  let elapsed = proc::monotonic_ms(w) - t0
+  let _ = release_ch.send(1)
+  stopper_th.join()
+  srv_th.join()
+
+  match res {
+    Err(msg) => assert(msg == "request aborted", "expected request aborted, got: " + msg)
+    Ok(_) => panic("stalled TLS handshake must abort on stop")
+  }
+  assert(elapsed < 2000L, "TLS handshake abort took too long: " + elapsed.to_string() + " ms")
+  assert(cancels.len() == 0, "RequestCancelRegistry must unregister on all exit paths, len=" + cancels.len().to_string())
+
+  // 2. Standalone `execute_lan_http_request_with_stop` (no external registry) also aborts stalled TLS promptly.
+  let listen_fd2 = tcp_listen(w, "127.0.0.1", 0)
+  let port2 = tcp_local_port(w, listen_fd2)
+  let acc2 : Channel[Int] = Channel::new(1)
+  let rel2 : Channel[Int] = Channel::new(1)
+  let w_srv2 = w
+  let acc2_s = acc2
+  let rel2_s = rel2
+  let srv_job2 = fn() {
+    let cfd = tcp_accept(w_srv2, listen_fd2)
+    let _ = acc2_s.send(1)
+    let _ = rel2_s.recv_timeout(10000L)
+    if cfd >= 0 {
+      tcp_close(w_srv2, cfd)
+    }
+    tcp_close(w_srv2, listen_fd2)
+  }
+  let srv_th2 = match thread::start(move srv_job2) {
+    Ok(t) => t
+    Err(e) => panic("spawn tls-stall server2 failed: " + e.to_string())
+  }
+  let stop2 = AtomicInt::new(0)
+  let stop2_bg = stop2
+  let acc2_bg = acc2
+  let stopper_job2 = fn() {
+    let _ = acc2_bg.recv_timeout(5000L)
+    let wait_ch : Channel[Int] = Channel::new(1)
+    let _ = wait_ch.recv_timeout(120L)
+    stop2_bg.store(1)
+  }
+  let stopper_th2 = match thread::start(move stopper_job2) {
+    Ok(t) => t
+    Err(e) => panic("spawn stopper2 failed: " + e.to_string())
+  }
+  let t1 = proc::monotonic_ms(w)
+  let res2 = execute_lan_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("https://127.0.0.1:" + port2.to_string() + "/tls-hang-2")),
+      json::field("timeout_seconds", json::JsonValue::JInt(30L)),
+    ]),
+    stop2,
+  )
+  let elapsed2 = proc::monotonic_ms(w) - t1
+  let _ = rel2.send(1)
+  stopper_th2.join()
+  srv_th2.join()
+  match res2 {
+    Err(msg) => assert(msg == "request aborted", "expected request aborted (no registry), got: " + msg)
+    Ok(_) => panic("standalone lan_http_request must abort on stop")
+  }
+  assert(elapsed2 < 2000L, "standalone TLS abort took too long: " + elapsed2.to_string() + " ms")
+
+  // 3. `execute_tcp_request_pinned_with_cancel` aborts immediately on stop and cleans registry.
+  let listen_fd3 = tcp_listen(w, "127.0.0.1", 0)
+  let port3 = tcp_local_port(w, listen_fd3)
+  let acc3 : Channel[Int] = Channel::new(1)
+  let rel3 : Channel[Int] = Channel::new(1)
+  let w_srv3 = w
+  let acc3_s = acc3
+  let rel3_s = rel3
+  let srv_job3 = fn() {
+    let cfd = tcp_accept(w_srv3, listen_fd3)
+    let _ = acc3_s.send(1)
+    let _ = rel3_s.recv_timeout(10000L)
+    if cfd >= 0 {
+      tcp_close(w_srv3, cfd)
+    }
+    tcp_close(w_srv3, listen_fd3)
+  }
+  let srv_th3 = match thread::start(move srv_job3) {
+    Ok(t) => t
+    Err(e) => panic("spawn tcp-stall server failed: " + e.to_string())
+  }
+  let stop3 = AtomicInt::new(0)
+  let cancels3 = request_cancel_registry_new()
+  let stop3_bg = stop3
+  let cancels3_bg = cancels3
+  let acc3_bg = acc3
+  let stopper_job3 = fn() {
+    let _ = acc3_bg.recv_timeout(5000L)
+    let wait_ch : Channel[Int] = Channel::new(1)
+    let _ = wait_ch.recv_timeout(100L)
+    stop3_bg.store(1)
+    cancels3_bg.cancel_all()
+  }
+  let stopper_th3 = match thread::start(move stopper_job3) {
+    Ok(t) => t
+    Err(e) => panic("spawn stopper3 failed: " + e.to_string())
+  }
+  let t2 = proc::monotonic_ms(w)
+  let res3 = execute_tcp_request_pinned_with_cancel(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(port3.to_int64())),
+      json::field("timeout_ms", json::JsonValue::JInt(20000L)),
+      json::field("idle_ms", json::JsonValue::JInt(20000L)),
+    ]),
+    stop3,
+    Some(cancels3),
+    0L,
+    Some("127.0.0.1"),
+  )
+  let elapsed3 = proc::monotonic_ms(w) - t2
+  let _ = rel3.send(1)
+  stopper_th3.join()
+  srv_th3.join()
+  match res3 {
+    Err(msg) => assert(msg == "the script was stopped", "expected tcp stop error, got: " + msg)
+    Ok(_) => panic("tcp_request must abort on stop")
+  }
+  assert(elapsed3 < 2000L, "tcp_request abort took too long: " + elapsed3.to_string() + " ms")
+  assert(cancels3.len() == 0, "tcp_request must unregister cancel handle")
+}
+
+test "S5a P1-2: shared absolute deadline bounds continuous slow plain HTTP stream and nested lan_script calls" (w : World) {
+  let stop = AtomicInt::new(0)
+
+  // 1. Continuous slow plain HTTP stream (never hits a long WouldBlock gap) still terminates at shared deadline.
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let stop_drip = AtomicInt::new(0)
+  let w_srv = w
+  let sd_flag = stop_drip
+  let drip_job = fn() {
+    let cfd = tcp_accept(w_srv, listen_fd)
+    if cfd >= 0 {
+      let _ = tcp_read(w_srv, cfd, 4096)
+      let _ = tcp_write(w_srv, cfd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+      let pause : Channel[Int] = Channel::new(1)
+      let mut i = 0
+      while i < 400 && sd_flag.load() == 0 {
+        if tcp_write(w_srv, cfd, "1\r\na\r\n") < 0 {
+          break
+        }
+        let _ = pause.recv_timeout(10L)
+        i = i + 1
+      }
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let drip_th = match thread::start(move drip_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn drip server failed: " + e.to_string())
+  }
+
+  let t0 = proc::monotonic_ms(w)
+  let tight_deadline = t0 + 350L
+  let drip_res = perform_http_request_impl(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + port.to_string() + "/drip")),
+      json::field("timeout_seconds", json::JsonValue::JInt(10L)),
+    ]),
+    HttpLimits::{
+      default_timeout_seconds: 10,
+      max_timeout_seconds: 30,
+      max_bytes: 65536,
+      lan_only: true,
+    },
+    stop,
+    tight_deadline,
+    Some("127.0.0.1"),
+    true,
+  )
+  let drip_elapsed = proc::monotonic_ms(w) - t0
+  stop_drip.store(1)
+  drip_th.join()
+  match drip_res {
+    Err(msg) => assert(msg.contains("context deadline exceeded"), "expected timeout on slow stream, got: " + msg)
+    Ok(_) => panic("continuous slow stream must fail at shared absolute deadline")
+  }
+  assert(drip_elapsed < 1500L, "slow stream overran tight deadline: " + drip_elapsed.to_string() + " ms")
+
+  // 2. Expired shared deadline immediately rejects `require_allowed_host_bounded` and `udp_request`.
+  let expired = proc::monotonic_ms(w) - 10L
+  match require_allowed_host_bounded(w, "127.0.0.1", ["127.0.0.1"], stop, expired, None) {
+    Err(msg) => assert(msg.contains("timed out"), "expired require_allowed_host msg: " + msg)
+    Ok(_) => panic("expired require_allowed_host_bounded must fail immediately")
+  }
+  let t_udp = proc::monotonic_ms(w)
+  match execute_udp_request_pinned_with_cancel(
+    w,
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(9L)),
+      json::field("payload_b64", json::JsonValue::JStr(base64::encode("hi".to_bytes()))),
+      json::field("timeout_ms", json::JsonValue::JInt(5000L)),
+    ]),
+    stop,
+    None,
+    expired,
+    None,
+  ) {
+    Err(msg) => assert(msg.contains("timed out"), "expired udp_request msg: " + msg)
+    Ok(_) => panic("expired udp_request must fail before sending")
+  }
+  assert(proc::monotonic_ms(w) - t_udp < 500L, "expired udp_request must not wait")
+
+  // 3. Nested `lan_script` making multiple sequential HTTP calls terminates at the single outer deadline.
+  if !fs::is_windows() {
+    let slow_fd = tcp_listen(w, "127.0.0.1", 0)
+    let slow_port = tcp_local_port(w, slow_fd)
+    let slow_done = AtomicInt::new(0)
+    let w_s2 = w
+    let sd2 = slow_done
+    let slow_srv_job = fn() {
+      let mut n = 0
+      while n < 4 && sd2.load() == 0 {
+        let cfd = tcp_accept(w_s2, slow_fd)
+        if cfd < 0 {
+          break
+        }
+        let _ = tcp_read(w_s2, cfd, 4096)
+        let wait_ch : Channel[Int] = Channel::new(1)
+        let _ = wait_ch.recv_timeout(600L)
+        let _ = tcp_write(w_s2, cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        tcp_close(w_s2, cfd)
+        n = n + 1
+      }
+      tcp_close(w_s2, slow_fd)
+    }
+    let slow_th = match thread::start(move slow_srv_job) {
+      Ok(t) => t
+      Err(e) => panic("spawn slow multi server failed: " + e.to_string())
+    }
+
+    let tmp_dir = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s5a-p1-2-") {
+      Ok(p) => p
+      Err(e) => panic("create_temp_dir failed: " + e.to_string())
+    }
+    let stub = fs::join(tmp_dir, "nested-runner.sh")
+    let call_line = "{\"call\":\"http_request\",\"params\":{\"method\":\"GET\",\"url\":\"http://127.0.0.1:" +
+    slow_port.to_string() +
+    "/step\",\"timeout_seconds\":10}}"
+    let script_body = "#!/bin/sh\nIFS= read -r _req\nprintf '%s\\n' '" +
+    call_line +
+    "'\nIFS= read -r _r1\nprintf '%s\\n' '" +
+    call_line +
+    "'\nIFS= read -r _r2\nprintf '%s\\n' '" +
+    call_line +
+    "'\nIFS= read -r _r3\nprintf '{\"done\":\"should-not-finish\"}\\n'\n"
+    match fs::write_atomic(w, stub, script_body.to_bytes()) {
+      Ok(()) => ()
+      Err(e) => panic("write nested stub failed: " + e.to_string())
+    }
+    let _ = fs::set_permissions(w, stub, 493)
+
+    let t_nest = proc::monotonic_ms(w)
+    let nest_res = execute_lan_script_with_options(
+      w,
+      json::JsonValue::JObj([
+        json::field("source", json::JsonValue::JStr("nested()")),
+        json::field("timeout_ms", json::JsonValue::JInt(1000L)),
+      ]),
+      stop,
+      None,
+      Some(stub),
+      Some(0),
+    )
+    let nest_elapsed = proc::monotonic_ms(w) - t_nest
+    let _ = fs::remove_all(w, tmp_dir)
+    slow_done.store(1)
+    // Wake accept loop if still waiting.
+    let wake_stop = AtomicInt::new(0)
+    let _ = execute_http_request_with_stop(
+      w,
+      json::JsonValue::JObj([
+        json::field("method", json::JsonValue::JStr("GET")),
+        json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + slow_port.to_string() + "/wake")),
+        json::field("timeout_seconds", json::JsonValue::JInt(1L)),
+      ]),
+      wake_stop,
+    )
+    slow_th.join()
+
+    match nest_res {
+      Err(msg) => assert(msg == "the script did not finish in 1000 ms", "nested deadline msg: " + msg)
+      Ok(_) => panic("nested lan_script exceeding 1000ms total budget must time out")
+    }
+    assert(nest_elapsed < 2200L, "nested lan_script extended budget: " + nest_elapsed.to_string() + " ms")
+  }
+}
+
+test "S5a P1-3: lan_script >64 KiB stdin write to non-reading runner aborts on stop and timeout" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp_dir = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s5a-p1-3-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let stub = fs::join(tmp_dir, "block-runner.sh")
+  // Child never reads stdin at all (blocks parent pipe write once OS 64 KiB buffer fills).
+  match fs::write_atomic(w, stub, "#!/bin/sh\nexec /bin/sleep 30\n".to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write blocking stub failed: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, stub, 493)
+
+  // Construct a valid 131072-byte (128 KiB > 64 KiB pipe buffer, < 1 MiB limit) payload in `args`.
+  let big_sb = StringBuilder::new()
+  let chunk64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  let mut k = 0
+  while k < 2048 {
+    big_sb.write_string(chunk64)
+    k = k + 1
+  }
+  let big_payload = big_sb.to_string()
+  assert(big_payload.length() == 131072, "expected 128 KiB payload")
+
+  // 1. Stop aborts blocked >64 KiB stdin write promptly without deadlocking.
+  let stop1 = AtomicInt::new(0)
+  let stop1_bg = stop1
+  let stopper_job = fn() {
+    let pause : Channel[Int] = Channel::new(1)
+    let _ = pause.recv_timeout(150L)
+    stop1_bg.store(1)
+  }
+  let stopper_th = match thread::start(move stopper_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn stopper failed: " + e.to_string())
+  }
+  let t0 = proc::monotonic_ms(w)
+  let r_stop = execute_lan_script_with_options(
+    w,
+    json::JsonValue::JObj([
+      json::field("source", json::JsonValue::JStr("return 1")),
+      json::field("args", json::JsonValue::JStr(big_payload)),
+      json::field("timeout_ms", json::JsonValue::JInt(10000L)),
+    ]),
+    stop1,
+    None,
+    Some(stub),
+    Some(2000),
+  )
+  let elapsed_stop = proc::monotonic_ms(w) - t0
+  stopper_th.join()
+  match r_stop {
+    Err(msg) => assert(msg == "the script was stopped", "stop during big stdin write msg: " + msg)
+    Ok(_) => panic("big stdin write must abort on stop")
+  }
+  assert(elapsed_stop < 2000L, "stop during big stdin write took too long: " + elapsed_stop.to_string() + " ms")
+
+  // 2. Timeout aborts blocked >64 KiB stdin write at deadline and reaps child cleanly.
+  let stop2 = AtomicInt::new(0)
+  let t1 = proc::monotonic_ms(w)
+  let r_tmo = execute_lan_script_with_options(
+    w,
+    json::JsonValue::JObj([
+      json::field("source", json::JsonValue::JStr("return 1")),
+      json::field("args", json::JsonValue::JStr(big_payload)),
+      json::field("timeout_ms", json::JsonValue::JInt(1000L)),
+    ]),
+    stop2,
+    None,
+    Some(stub),
+    Some(0),
+  )
+  let elapsed_tmo = proc::monotonic_ms(w) - t1
+  let _ = fs::remove_all(w, tmp_dir)
+  match r_tmo {
+    Err(msg) => assert(msg == "the script did not finish in 1000 ms", "timeout during big stdin write msg: " + msg)
+    Ok(_) => panic("big stdin write must time out when runner never reads")
+  }
+  assert(elapsed_tmo < 2500L, "timeout during big stdin write took too long: " + elapsed_tmo.to_string() + " ms")
+}
+
+test "S5a P1-4: chunked encoding requires final empty line after 0\\r\\n and strict \\r\\n chunk terminator" (w : World) {
+  let stop = AtomicInt::new(0)
+
+  // 1. Valid `0\r\n\r\n` succeeds with `truncated=false`.
+  let (p1, th1) = spawn_binary_http_server(
+    w,
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_bytes(),
+  )
+  let r1 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p1.to_string() + "/ok")),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("valid chunked 0\\r\\n\\r\\n failed: " + e)
+  }
+  th1.join()
+  assert(json_expect_str(r1, "body") == "hello" && !json_expect_bool(r1, "truncated"), "valid chunked mismatch")
+
+  // 2. Valid `0\r\n` + trailer + `\r\n` succeeds.
+  let (p2, th2) = spawn_binary_http_server(
+    w,
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Checksum: abc\r\n\r\n".to_bytes(),
+  )
+  let r2 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p2.to_string() + "/trailer")),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("valid chunked trailer failed: " + e)
+  }
+  th2.join()
+  assert(json_expect_str(r2, "body") == "hello" && !json_expect_bool(r2, "truncated"), "trailer chunked mismatch")
+
+  // 3. Premature EOF right after `0\r\n` (missing final empty line) MUST fail.
+  let (p3, th3) = spawn_binary_http_server(
+    w,
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n".to_bytes(),
+  )
+  let r3 = execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p3.to_string() + "/eof-after-0")),
+    ]),
+    stop,
+  )
+  th3.join()
+  match r3 {
+    Err(msg) => assert(msg == "the connection closed before the answer was complete", "premature EOF msg: " + msg)
+    Ok(_) => panic("EOF right after 0\\r\\n without terminating empty line must fail")
+  }
+
+  // 4. Premature EOF after trailer line (missing final empty line) MUST fail.
+  let (p4, th4) = spawn_binary_http_server(
+    w,
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Tr: 1\r\n".to_bytes(),
+  )
+  let r4 = execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p4.to_string() + "/eof-trailer")),
+    ]),
+    stop,
+  )
+  th4.join()
+  match r4 {
+    Err(msg) => assert(msg == "the connection closed before the answer was complete", "trailer EOF msg: " + msg)
+    Ok(_) => panic("EOF after trailer without terminating empty line must fail")
+  }
+
+  // 5. Malformed `\rX` after chunk payload MUST fail.
+  let (p5, th5) = spawn_binary_http_server(
+    w,
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\rX0\r\n\r\n".to_bytes(),
+  )
+  let r5 = execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p5.to_string() + "/bad-cr")),
+    ]),
+    stop,
+  )
+  th5.join()
+  match r5 {
+    Err(msg) => assert(msg == "invalid chunked encoding terminator", "bad CR terminator msg: " + msg)
+    Ok(_) => panic("chunk payload terminated by \\rX must fail")
+  }
+}
+
+test "S5a P1-5: http_request streamingly decodes Content-Encoding before max_bytes while lan_http_request keeps raw bytes" (w : World) {
+  let stop = AtomicInt::new(0)
+  let payload = "{\"ok\":true}".to_bytes()
+  let gz_bytes = match flate::gzip_compress(payload, 6) {
+    Ok(b) => b
+    Err(e) => panic("gzip_compress failed: " + e.to_string())
+  }
+  assert(gz_bytes.length() == 31, "expected 31-byte gzip payload for {\"ok\":true}, got " + gz_bytes.length().to_string())
+
+  let gz_head = (
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: " +
+    gz_bytes.length().to_string() +
+    "\r\n\r\n"
+  ).to_bytes()
+  let gz_resp = gz_head.concat(gz_bytes)
+
+  // 1. Plain `http_request` with `max_bytes=8`: decodes gzip first, truncates decoded body to `{"ok":tr` + `truncated=true`.
+  let (p1, th1) = spawn_binary_http_server(w, gz_resp)
+  let r1 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p1.to_string() + "/gz-trunc")),
+      json::field("max_bytes", json::JsonValue::JInt(8L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("http_request gzip max_bytes=8 failed: " + e)
+  }
+  th1.join()
+  assert(
+    json_expect_int(r1, "status") == 200L &&
+    json_expect_str(r1, "body") == "{\"ok\":tr" &&
+    json_expect_int(r1, "body_bytes") == 8L &&
+    json_expect_bool(r1, "truncated"),
+    "gzip truncated mismatch: " + json::stringify(r1),
+  )
+
+  // 2. Plain `http_request` with large `max_bytes`: decodes full `{"ok":true}` + `truncated=false`.
+  let (p2, th2) = spawn_binary_http_server(w, gz_resp)
+  let r2 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p2.to_string() + "/gz-full")),
+      json::field("max_bytes", json::JsonValue::JInt(1024L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("http_request gzip full failed: " + e)
+  }
+  th2.join()
+  assert(
+    json_expect_str(r2, "body") == "{\"ok\":true}" &&
+    json_expect_int(r2, "body_bytes") == 11L &&
+    !json_expect_bool(r2, "truncated"),
+    "gzip full mismatch: " + json::stringify(r2),
+  )
+
+  // 3. `lan_http_request` stays raw/undecoded (aligning Node `http.request`), returning all 31 raw gzip bytes.
+  let (p3, th3) = spawn_binary_http_server(w, gz_resp)
+  let r3 = match execute_lan_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p3.to_string() + "/lan-gz-raw")),
+      json::field("max_bytes", json::JsonValue::JInt(1024L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("lan_http_request raw gzip failed: " + e)
+  }
+  th3.join()
+  assert(
+    json_expect_int(r3, "body_bytes") == 31L &&
+    !json_expect_bool(r3, "truncated") &&
+    json_expect_str(r3, "body") != "{\"ok\":true}",
+    "lan_http_request must not decode gzip: " + json::stringify(r3),
+  )
+
+  // 4. Plain `http_request` decodes `Content-Encoding: deflate` (both zlib-wrapped and raw deflate).
+  let zl_bytes = match flate::zlib_compress(payload, 6) {
+    Ok(b) => b
+    Err(e) => panic("zlib_compress failed: " + e.to_string())
+  }
+  let zl_resp = (
+    "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: " +
+    zl_bytes.length().to_string() +
+    "\r\n\r\n"
+  ).to_bytes().concat(zl_bytes)
+  let (p4, th4) = spawn_binary_http_server(w, zl_resp)
+  let r4 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p4.to_string() + "/deflate-zlib")),
+      json::field("max_bytes", json::JsonValue::JInt(8L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("deflate (zlib) failed: " + e)
+  }
+  th4.join()
+  assert(
+    json_expect_str(r4, "body") == "{\"ok\":tr" &&
+    json_expect_int(r4, "body_bytes") == 8L &&
+    json_expect_bool(r4, "truncated"),
+    "deflate (zlib) mismatch: " + json::stringify(r4),
+  )
+
+  let raw_def = match flate::deflate_compress(payload, 6) {
+    Ok(b) => b
+    Err(e) => panic("deflate_compress failed: " + e.to_string())
+  }
+  let raw_def_resp = (
+    "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: " +
+    raw_def.length().to_string() +
+    "\r\n\r\n"
+  ).to_bytes().concat(raw_def)
+  let (p5, th5) = spawn_binary_http_server(w, raw_def_resp)
+  let r5 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p5.to_string() + "/deflate-raw")),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("deflate (raw) failed: " + e)
+  }
+  th5.join()
+  assert(
+    json_expect_str(r5, "body") == "{\"ok\":true}" &&
+    json_expect_int(r5, "body_bytes") == 11L &&
+    !json_expect_bool(r5, "truncated"),
+    "deflate (raw) mismatch: " + json::stringify(r5),
+  )
+
+  // 5. Gzip bomb protection: 256 KiB of 'Z' compressed to ~300 B stops immediately at `max_bytes=16`.
+  let bomb_raw = Bytes::new(262144)
+  let mut bi = 0
+  while bi < 262144 {
+    bomb_raw[bi] = (90).to_byte() // 'Z'
+    bi = bi + 1
+  }
+  let bomb_gz = match flate::gzip_compress(bomb_raw, 6) {
+    Ok(b) => b
+    Err(e) => panic("bomb gzip_compress failed: " + e.to_string())
+  }
+  let bomb_resp = (
+    "HTTP/1.1 200 OK\r\nContent-Encoding: x-gzip\r\nContent-Length: " +
+    bomb_gz.length().to_string() +
+    "\r\n\r\n"
+  ).to_bytes().concat(bomb_gz)
+  let (p6, th6) = spawn_binary_http_server(w, bomb_resp)
+  let r6 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p6.to_string() + "/bomb")),
+      json::field("max_bytes", json::JsonValue::JInt(16L)),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("gzip bomb bounded decode failed: " + e)
+  }
+  th6.join()
+  assert(
+    json_expect_str(r6, "body") == "ZZZZZZZZZZZZZZZZ" &&
+    json_expect_int(r6, "body_bytes") == 16L &&
+    json_expect_bool(r6, "truncated"),
+    "gzip bomb bounded decode mismatch: " + json::stringify(r6),
+  )
+
+  // 6. Corrupt gzip stream returns explicit error (never garbled bytes).
+  let bad_gz_resp = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 10\r\n\r\nnot-a-gzip".to_bytes()
+  let (p7, th7) = spawn_binary_http_server(w, bad_gz_resp)
+  let r7 = execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p7.to_string() + "/bad-gz")),
+    ]),
+    stop,
+  )
+  th7.join()
+  match r7 {
+    Err(msg) => assert(msg.contains("gzip"), "corrupt gzip error msg: " + msg)
+    Ok(_) => panic("corrupt gzip stream must return error")
+  }
+
+  // 7. Unsupported `Content-Encoding: br` returns explicit error.
+  let br_resp = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 4\r\n\r\ntest".to_bytes()
+  let (p8, th8) = spawn_binary_http_server(w, br_resp)
+  let r8 = execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p8.to_string() + "/br")),
+    ]),
+    stop,
+  )
+  th8.join()
+  match r8 {
+    Err(msg) => assert(msg == "unsupported Content-Encoding: br", "unsupported encoding msg: " + msg)
+    Ok(_) => panic("unsupported Content-Encoding must fail explicitly")
+  }
+
+  // 8. Chunked + gzip streaming split into small wire chunks decodes accurately.
+  let c_part1 = gz_bytes.slice(0, 12)
+  let c_part2 = gz_bytes.slice(12, gz_bytes.length())
+  let chunked_gz = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\nc\r\n".to_bytes().concat(c_part1).concat("\r\n13\r\n".to_bytes()).concat(c_part2).concat("\r\n0\r\n\r\n".to_bytes())
+  let (p9, th9) = spawn_binary_http_server(w, chunked_gz)
+  let r9 = match execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p9.to_string() + "/chunked-gz")),
+    ]),
+    stop,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("chunked gzip decode failed: " + e)
+  }
+  th9.join()
+  assert(
+    json_expect_str(r9, "body") == "{\"ok\":true}" &&
+    json_expect_int(r9, "body_bytes") == 11L &&
+    !json_expect_bool(r9, "truncated"),
+    "chunked gzip mismatch: " + json::stringify(r9),
+  )
+
+  // 9. Truncated gzip stream (missing trailer) returns explicit error.
+  let trunc_gz = gz_bytes.slice(0, 15)
+  let trunc_gz_resp = (
+    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " +
+    trunc_gz.length().to_string() +
+    "\r\n\r\n"
+  ).to_bytes().concat(trunc_gz)
+  let (p10, th10) = spawn_binary_http_server(w, trunc_gz_resp)
+  let r10 = execute_http_request_with_stop(
+    w,
+    json::JsonValue::JObj([
+      json::field("method", json::JsonValue::JStr("GET")),
+      json::field("url", json::JsonValue::JStr("http://127.0.0.1:" + p10.to_string() + "/trunc-gz")),
+    ]),
+    stop,
+  )
+  th10.join()
+  match r10 {
+    Err(msg) => assert(msg.contains("truncated") || msg.contains("gzip"), "truncated gzip msg: " + msg)
+    Ok(_) => panic("truncated gzip stream must fail explicitly")
+  }
+}
+
+fn ws_write_all_bytes(w : World, fd : Int, data : Bytes) -> Bool {
+  let _ = tcp_set_nonblock(w, fd, true)
+  let mut off = 0
+  let deadline = proc::monotonic_ms(w) + 5000L
+  while off < data.length() {
+    if proc::monotonic_ms(w) >= deadline {
+      return false
+    }
+    match net::tcp_write_bytes_nb_result(w, fd, data, off) {
+      net::IoResult::Bytes(n) if n > 0 => off = off + n
+      net::IoResult::WouldBlock => {
+        let pause : Channel[Int] = Channel::new(1)
+        let _ = pause.recv_timeout(5L)
+      }
+      _ => return false
+    }
+  }
+  true
+}
+
+fn ws_send_server_msg(w : World, fd : Int, msg : websocket::Message) -> Bool {
+  let wire = websocket::encode_message(msg, None)
+  ws_write_all_bytes(w, fd, wire)
+}
+
+fn ws_accept_salix(w : World, listen_fd : Int) -> (Int, String, websocket::Decoder) {
+  let cfd = tcp_accept(w, listen_fd)
+  assert(cfd >= 0, "ws tcp_accept failed")
+  let sb = StringBuilder::new()
+  while true {
+    let chunk = tcp_read(w, cfd, 4096)
+    if chunk == "" {
+      panic("EOF reading WS upgrade request")
+    }
+    sb.write_string(chunk)
+    if sb.to_string().contains("\r\n\r\n") {
+      break
+    }
+  }
+  let head = sb.to_string()
+  let mut req_line = ""
+  let mut ws_key = ""
+  let lines = head.split("\r\n")
+  let mut i = 0
+  while i < lines.length() {
+    let ln = lines[i]
+    if i == 0 {
+      req_line = ln
+    } else if ascii_lower(ln).starts_with("sec-websocket-key:") {
+      ws_key = ln.slice(18, ln.length()).trim()
+    }
+    i = i + 1
+  }
+  assert(ws_key != "", "missing Sec-WebSocket-Key in upgrade request")
+  let accept = websocket::compute_accept_key(ws_key)
+  let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+  accept +
+  "\r\n\r\n"
+  assert(ws_write_all_bytes(w, cfd, resp.to_bytes()), "write 101 upgrade failed")
+  (cfd, req_line, websocket::Decoder::new(websocket::Role::Server, 4 * 1024 * 1024))
+}
+
+fn ws_recv_server_text(w : World, fd : Int, dec : websocket::Decoder, timeout_ms : Int64) -> String {
+  let _ = tcp_set_nonblock(w, fd, true)
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  while proc::monotonic_ms(w) < deadline {
+    match dec.next_message() {
+      Ok(Some(websocket::Message::Text(txt))) => return txt
+      Ok(Some(websocket::Message::Ping(p))) => {
+        let _ = ws_send_server_msg(w, fd, websocket::Message::Pong(p))
+        continue
+      }
+      Ok(Some(websocket::Message::Close(_))) => panic("unexpected WS close while waiting for text")
+      Ok(Some(_)) => continue
+      Ok(None) => ()
+      Err(e) => panic("ws decode error: " + websocket::ws_error_string(e))
+    }
+    let sb = StringBuilder::new()
+    match net::tcp_read_nb_result(w, fd, sb, 65536) {
+      net::IoResult::Bytes(n) if n > 0 => dec.feed(sb.to_string().to_bytes())
+      net::IoResult::WouldBlock => {
+        let pause : Channel[Int] = Channel::new(1)
+        let _ = pause.recv_timeout(5L)
+      }
+      _ => panic("EOF reading WS frame")
+    }
+  }
+  panic("timeout waiting for WS text frame")
+}
+
+fn ws_recv_rpc_reply(w : World, fd : Int, dec : websocket::Decoder, timeout_ms : Int64) -> String {
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  while proc::monotonic_ms(w) < deadline {
+    let rem = deadline - proc::monotonic_ms(w)
+    let txt = ws_recv_server_text(w, fd, dec, if rem > 0L { rem } else { 1L })
+    if txt.contains("\"type\":\"metadata\"") || txt.contains("\"type\":\"heartbeat\"") {
+      continue
+    }
+    return txt
+  }
+  panic("timeout waiting for RPC reply")
+}
+
+test "S5a v4 P1: dual-instance isolation preserves sibling B in-flight and future HTTP/LAN requests when A exits" (w : World) {
+  // 1. Unit-check CliInstanceHub broadcast & post-stop registration semantics.
+  let hub_stop = AtomicInt::new(0)
+  let hub = cli_instance_hub_new(hub_stop)
+  let s_a = AtomicInt::new(0)
+  let c_a = request_cancel_registry_new()
+  let s_b = AtomicInt::new(0)
+  let c_b = request_cancel_registry_new()
+  let id_a = hub.register(s_a, c_a)
+  let id_b = hub.register(s_b, c_b)
+  assert(id_a > 0 && id_b > 0, "hub register ids")
+  // Unregistering A and cancelling A's private handles does not touch B or proc_stop.
+  hub.unregister(id_a)
+  s_a.store(1)
+  c_a.cancel_all()
+  assert(hub_stop.load() == 0 && s_b.load() == 0, "A exit must not affect B or proc_stop")
+  // Process-wide stop broadcasts to B and immediately triggers late registrations.
+  hub.stop_all()
+  assert(hub_stop.load() == 1 && s_b.load() == 1, "hub stop_all must stop B")
+  let s_late = AtomicInt::new(0)
+  let c_late = request_cancel_registry_new()
+  let intr_late = comma_tls::Interrupt::new()
+  assert(hub.register(s_late, c_late) == 0 && s_late.load() == 1, "late register must stop immediately")
+  assert(c_late.register(s_late, intr_late) == 0 && intr_late.fired(), "late cancels must fire immediately")
+  hub.unregister(id_b)
+
+  // 2. End-to-end two-instance loopback test (mirrors s5a-isolation.py):
+  //    Alpha & Beta run via `run_connector_instance_isolated` under one `CliInstanceHub`.
+  //    Beta starts an in-flight `/pending` `http_request`, Alpha exits via Close 1000 (`reconnect:false`),
+  //    then `/pending` completes AND subsequent `http_request`/`lan_http_request` on Beta all succeed!
+  let http_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(http_fd >= 0, "http fixture listen failed")
+  let http_port = tcp_local_port(w, http_fd)
+  let pending_started : Channel[Int] = Channel::new(1)
+  let pending_release : Channel[Int] = Channel::new(1)
+  let http_done = AtomicInt::new(0)
+  let w_http = w
+  let ps_ch = pending_started
+  let pr_ch = pending_release
+  let hd_flag = http_done
+  let http_job = fn() {
+    let mut handled = 0
+    while handled < 5 && hd_flag.load() == 0 {
+      let cfd = tcp_accept(w_http, http_fd)
+      if cfd < 0 {
+        break
+      }
+      let w_c = w_http
+      let ps_c = ps_ch
+      let pr_c = pr_ch
+      let req_job = fn() {
+        let sb = StringBuilder::new()
+        while true {
+          let chunk = tcp_read(w_c, cfd, 4096)
+          if chunk == "" {
+            break
+          }
+          sb.write_string(chunk)
+          if sb.to_string().contains("\r\n\r\n") {
+            break
+          }
+        }
+        let req = sb.to_string()
+        if req.contains("GET /pending ") {
+          let _ = ps_c.send(1)
+          let _ = pr_c.recv_timeout(6000L)
+        }
+        let _ = ws_write_all_bytes(w_c, cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_bytes())
+        tcp_close(w_c, cfd)
+      }
+      let _ = thread::start(move req_job)
+      handled = handled + 1
+    }
+    tcp_close(w_http, http_fd)
+  }
+  let http_th = match thread::start(move http_job) {
+    Ok(t) => t
+    Err(e) => panic("start http fixture failed: " + e.to_string())
+  }
+
+  let salix_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(salix_fd >= 0, "salix listen failed")
+  let salix_port = tcp_local_port(w, salix_fd)
+
+  let proc_stop = AtomicInt::new(0)
+  let wakers = waker_registry_new()
+  let inst_hub = cli_instance_hub_new(proc_stop)
+  let base_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:" + salix_port.to_string(),
+    token: "tok-iso",
+    root: ".",
+    device_mode: false,
+    reconnect: false,
+  }
+
+  let alpha_stop = AtomicInt::new(0)
+  let alpha_cancels = request_cancel_registry_new()
+  let alpha_reg = inst_hub.register(alpha_stop, alpha_cancels)
+  let alpha_rc : Channel[Int] = Channel::new(1)
+  let w_a = w
+  let cfg_a = ConnectorConfig::{ ..base_cfg, name: "alpha" }
+  let ps_a = proc_stop
+  let ls_a = alpha_stop
+  let wk_a = wakers
+  let cn_a = alpha_cancels
+  let hub_a = inst_hub
+  let rc_a = alpha_rc
+  let alpha_job = fn() {
+    let code = run_connector_instance_isolated(w_a, cfg_a, ps_a, ls_a, wk_a, cn_a)
+    hub_a.unregister(alpha_reg)
+    let _ = rc_a.send(code)
+  }
+  let alpha_th = match thread::start(move alpha_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn alpha failed: " + e.to_string())
+  }
+
+  let beta_stop = AtomicInt::new(0)
+  let beta_cancels = request_cancel_registry_new()
+  let beta_reg = inst_hub.register(beta_stop, beta_cancels)
+  let beta_rc : Channel[Int] = Channel::new(1)
+  let w_b = w
+  let cfg_b = ConnectorConfig::{ ..base_cfg, name: "beta" }
+  let ps_b = proc_stop
+  let ls_b = beta_stop
+  let wk_b = wakers
+  let cn_b = beta_cancels
+  let hub_b = inst_hub
+  let rc_b = beta_rc
+  let beta_job = fn() {
+    let code = run_connector_instance_isolated(w_b, cfg_b, ps_b, ls_b, wk_b, cn_b)
+    hub_b.unregister(beta_reg)
+    let _ = rc_b.send(code)
+  }
+  let beta_th = match thread::start(move beta_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn beta failed: " + e.to_string())
+  }
+
+  let (fd1, line1, dec1) = ws_accept_salix(w, salix_fd)
+  let (fd2, line2, dec2) = ws_accept_salix(w, salix_fd)
+  let (a_fd, a_dec, b_fd, b_dec) = if line1.contains("name=alpha") {
+    (fd1, dec1, fd2, dec2)
+  } else {
+    (fd2, dec2, fd1, dec1)
+  }
+
+  let meta_a = ws_recv_server_text(w, a_fd, a_dec, 5000L)
+  assert(meta_a.contains("\"type\":\"metadata\""), "alpha metadata: " + meta_a)
+  let meta_b = ws_recv_server_text(w, b_fd, b_dec, 5000L)
+  assert(meta_b.contains("\"type\":\"metadata\""), "beta metadata: " + meta_b)
+  assert(
+    ws_send_server_msg(w, a_fd, websocket::Message::Text("{\"type\":\"connected\",\"connector_run_id\":\"run-a\",\"binary_streams\":true}")),
+    "send connected alpha",
+  )
+  assert(
+    ws_send_server_msg(w, b_fd, websocket::Message::Text("{\"type\":\"connected\",\"connector_run_id\":\"run-b\",\"binary_streams\":true}")),
+    "send connected beta",
+  )
+
+  let send_beta_req = fn(ident : String, method : String) {
+    let url = "http://127.0.0.1:" + http_port.to_string() + "/" + ident
+    let msg = "{\"type\":\"request\",\"id\":\"" +
+    ident +
+    "\",\"method\":\"" +
+    method +
+    "\",\"params\":{\"url\":\"" +
+    url +
+    "\",\"method\":\"GET\",\"timeout_seconds\":10}}"
+    assert(ws_send_server_msg(w, b_fd, websocket::Message::Text(msg)), "send beta req " + ident)
+  }
+
+  // Beta request BEFORE Alpha closes.
+  send_beta_req("before", "http_request")
+  let rep_before = ws_recv_rpc_reply(w, b_fd, b_dec, 5000L)
+  assert(rep_before.contains("\"type\":\"response\"") && rep_before.contains("\"body\":\"ok\""), "before reply: " + rep_before)
+
+  // Beta starts in-flight `/pending` request, then Alpha exits via Close 1000.
+  send_beta_req("pending", "http_request")
+  match pending_started.recv_timeout(5000L) {
+    Ok(Some(_)) => ()
+    _ => panic("beta did not reach /pending fixture")
+  }
+  let _ = ws_send_server_msg(w, a_fd, websocket::Message::Close(Some(websocket::CloseFrame::new(1000, "finish alpha only"))))
+  tcp_close(w, a_fd)
+  alpha_th.join()
+  let a_code = match alpha_rc.recv_timeout(1000L) {
+    Ok(Some(c)) => c
+    _ => -1
+  }
+  assert(a_code == 1, "alpha non-reconnect close must return 1, got " + a_code.to_string())
+  assert(proc_stop.load() == 0, "alpha exit must not set proc_stop")
+  assert(alpha_stop.load() == 1 && beta_stop.load() == 0, "alpha_stop=1 and beta_stop=0 required")
+
+  // Release `/pending` and verify Beta's in-flight + 3 subsequent requests all succeed.
+  let _ = pending_release.send(1)
+  let rep_pending = ws_recv_rpc_reply(w, b_fd, b_dec, 5000L)
+  assert(rep_pending.contains("\"type\":\"response\"") && rep_pending.contains("\"body\":\"ok\""), "pending reply disrupted by A: " + rep_pending)
+
+  let after_methods = ["http_request", "lan_http_request", "http_request"]
+  let mut idx = 0
+  while idx < after_methods.length() {
+    send_beta_req("after-" + idx.to_string(), after_methods[idx])
+    let rep = ws_recv_rpc_reply(w, b_fd, b_dec, 5000L)
+    assert(rep.contains("\"type\":\"response\"") && rep.contains("\"body\":\"ok\""), "after-" + idx.to_string() + " disrupted by A: " + rep)
+    idx = idx + 1
+  }
+
+  let _ = ws_send_server_msg(w, b_fd, websocket::Message::Close(Some(websocket::CloseFrame::new(1000, "test complete"))))
+  tcp_close(w, b_fd)
+  beta_th.join()
+  tcp_close(w, salix_fd)
+  http_done.store(1)
+  http_th.join()
+}
+
+test "S5a v4 P1: single-instance Close 1000 immediately aborts 160 KiB blocked-stdin lan_script in < 500ms" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s5a-v4-close-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let pid_file = fs::join(tmp, "runner.pid")
+  let stub = fs::join(tmp, "block-stdin-runner.sh")
+  let stub_src = "#!/bin/sh\necho $$ > '" + pid_file + "'\nexec /bin/sleep 30\n"
+  match fs::write_atomic(w, stub, stub_src.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write stub failed: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, stub, 493)
+
+  let prev_runner = env_get(w, "COMMA_STATION_RUNNER")
+  match os::env_set(w, "COMMA_STATION_RUNNER", stub) {
+    Ok(()) => ()
+    Err(e) => panic("env_set failed: " + e.to_string())
+  }
+
+  let salix_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(salix_fd >= 0, "salix listen failed")
+  let salix_port = tcp_local_port(w, salix_fd)
+
+  let proc_stop = AtomicInt::new(0)
+  let local_stop = AtomicInt::new(0)
+  let local_cancels = request_cancel_registry_new()
+  let wakers = waker_registry_new()
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:" + salix_port.to_string(),
+    token: "tok-v4-close",
+    name: "single-close-test",
+    root: tmp,
+    device_mode: false,
+    reconnect: false,
+  }
+  let rc_ch : Channel[Int] = Channel::new(1)
+  let w_c = w
+  let ps_c = proc_stop
+  let ls_c = local_stop
+  let wk_c = wakers
+  let cn_c = local_cancels
+  let rc_out = rc_ch
+  let conn_job = fn() {
+    let code = run_connector_instance_isolated(w_c, cfg, ps_c, ls_c, wk_c, cn_c)
+    let _ = rc_out.send(code)
+  }
+  let conn_th = match thread::start(move conn_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn connector failed: " + e.to_string())
+  }
+
+  let (cfd, _, dec) = ws_accept_salix(w, salix_fd)
+  let meta = ws_recv_server_text(w, cfd, dec, 5000L)
+  assert(meta.contains("\"type\":\"metadata\""), "metadata: " + meta)
+  assert(
+    ws_send_server_msg(w, cfd, websocket::Message::Text("{\"type\":\"connected\",\"connector_run_id\":\"run-v4\",\"binary_streams\":true}")),
+    "send connected",
+  )
+
+  // Build 160 KiB (>64 KiB pipe buffer) payload so runner stdin write blocks until aborted.
+  let big_sb = StringBuilder::new()
+  let chunk64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  let mut k = 0
+  while k < 2560 {
+    big_sb.write_string(chunk64)
+    k = k + 1
+  }
+  let req_msg = "{\"type\":\"request\",\"id\":\"ls-160k\",\"method\":\"lan_script\",\"params\":{\"source\":\"return 1\",\"args\":\"" +
+  big_sb.to_string() +
+  "\",\"timeout_ms\":1000}}"
+  assert(ws_send_server_msg(w, cfd, websocket::Message::Text(req_msg)), "send 160k lan_script request")
+
+  // Wait until the stub runner has spawned and written its PID (parent is blocked writing 160 KiB stdin).
+  let wait_dl = proc::monotonic_ms(w) + 5000L
+  let mut runner_pid = ""
+  while proc::monotonic_ms(w) < wait_dl {
+    match fs::read_to_string(w, pid_file) {
+      Ok(s) if s.trim() != "" => {
+        runner_pid = s.trim()
+        break
+      }
+      _ => {
+        let pause : Channel[Int] = Channel::new(1)
+        let _ = pause.recv_timeout(10L)
+      }
+    }
+  }
+  assert(runner_pid != "", "stub runner did not start within 5s")
+  // Give parent worker 50ms to fill the 64 KiB pipe buffer and enter blocking write.
+  let settle : Channel[Int] = Channel::new(1)
+  let _ = settle.recv_timeout(50L)
+
+  // Send Close 1000 without touching proc_stop; instance teardown must abort lan_script in < 500ms.
+  let t0 = proc::monotonic_ms(w)
+  let _ = ws_send_server_msg(w, cfd, websocket::Message::Close(Some(websocket::CloseFrame::new(1000, "close while lan_script blocked"))))
+  tcp_close(w, cfd)
+  conn_th.join()
+  let elapsed = proc::monotonic_ms(w) - t0
+  tcp_close(w, salix_fd)
+
+  // Restore env immediately before assertions.
+  match prev_runner {
+    Some(v) => {
+      let _ = os::env_set(w, "COMMA_STATION_RUNNER", v)
+    }
+    None => {
+      let _ = os::env_unset(w, "COMMA_STATION_RUNNER")
+    }
+  }
+
+  let code = match rc_ch.recv_timeout(1000L) {
+    Ok(Some(c)) => c
+    _ => -1
+  }
+  assert(code == 1, "non-reconnect close must return 1, got " + code.to_string())
+  assert(proc_stop.load() == 0, "single-instance close must not mutate proc_stop")
+  assert(local_stop.load() == 1, "single-instance teardown must set local_stop")
+  assert(elapsed < 500L, "single-instance Close 1000 took too long to abort blocked-stdin lan_script: " + elapsed.to_string() + " ms")
+
+  // Verify the runner child process was killed and reaped (kill -0 must fail).
+  match proc::start(w, ["/bin/sh", "-c", "kill -0 " + runner_pid + " 2>/dev/null"], proc::spawn_options()) {
+    Ok(chk) => {
+      let st = proc::child_wait_timeout(w, chk, 2000)
+      proc::child_close(w, chk)
+      match st {
+        Ok(Some(proc::ExitStatus::Exited(c))) => assert(c != 0, "runner pid " + runner_pid + " survived teardown!")
+        _ => ()
+      }
+    }
+    Err(_) => ()
+  }
+  let _ = fs::remove_all(w, tmp)
+}

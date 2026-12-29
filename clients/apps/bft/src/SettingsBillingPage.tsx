@@ -1,7 +1,7 @@
 import { Button } from "@comma/ui/components/Button";
 import { Checkbox } from "@comma/ui/components/checkbox";
 import { Dialog } from "@comma/ui/components/dialog";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import type { BftBillingPolicy } from "./api";
 import type {
   BillingAutoTopup,
@@ -17,13 +17,13 @@ import {
   creditsPerCent,
   maxTopupCents,
   minTopupCents,
-  parseUsd,
+  parseCreditInput,
+  parseTopupCents,
   reasonText,
-  usdAmount,
-  usdCents,
+  creditAmount,
+  creditNumber,
+  creditInput,
   usdCredits,
-  usdInput,
-  usdSign,
 } from "./billingView";
 import { ConfirmDialog, DialogError } from "./dialogs";
 import { showFlash, type FlashMessage } from "./flash";
@@ -54,6 +54,9 @@ export function SettingsBillingPage({
     api.billingOverview(org, signal)
   );
   const [topup, setTopup] = useState(false);
+  const [cardReturn] = useState(() =>
+    new URLSearchParams(window.location.search).has("card")
+  );
   const topupAvailable =
     overview.state === "ready" && overview.data.topup_available === true;
 
@@ -98,13 +101,18 @@ export function SettingsBillingPage({
             {(data) => (
               <PaymentOverview
                 data={data}
+                cardReturn={cardReturn}
                 org={org}
                 redirect={redirect}
                 refresh={refresh}
-              />
+              >
+                <SettingsBillingControls org={org} swarms={swarms} />
+              </PaymentOverview>
             )}
           </BillingResource>
-          <SettingsBillingControls org={org} swarms={swarms} />
+          {overview.state === "ready" ? null : (
+            <SettingsBillingControls org={org} swarms={swarms} />
+          )}
           <SettingsBillingAudit org={org} swarms={swarms} />
           {topup && topupAvailable ? (
             <TopupDialog
@@ -126,15 +134,24 @@ export function SettingsBillingPage({
 
 function PaymentOverview({
   data,
+  cardReturn,
+  children,
   org,
   redirect,
   refresh,
 }: {
   data: BillingOverview;
+  cardReturn: boolean;
+  children: ReactNode;
   org: string;
   redirect: (url: string) => void;
   refresh: () => void;
 }) {
+  const api = useApi();
+  const [general] = useResource(`settings:general:${org}`, (signal) =>
+    api.settingsGeneral(org, signal)
+  );
+  const portal = useWrite();
   const [savedAuto, setSavedAuto] = useStateFor<BillingAutoTopup | undefined>(
     data.auto_topup,
     undefined
@@ -142,8 +159,22 @@ function PaymentOverview({
   // Outlives the section, which starts over when the refreshed overview arrives.
   const [notice, setNotice] = useState<Notice>();
   const headingId = useId();
+  const [details, setDetails] = useState(cardReturn);
   const balance = data.remaining_credits;
   const topupAvailable = data.topup_available === true;
+  const config = savedAuto ?? data.auto_topup;
+  const settings = general.state === "ready" ? general.data : undefined;
+  const seats =
+    settings?.billing_policy?.purchased_seats ?? settings?.billing?.licensed_seats;
+  const billing = settings?.billing;
+  const hasPortal =
+    billing != null && (billing.has_stripe_customer ?? billing.provider !== "m2square");
+  const paymentSummary = [
+    seats === undefined ? undefined : t.seatCount(seats),
+    topupAvailable && config.enabled ? t.autoEnabled : t.autoDisabled,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <>
@@ -151,50 +182,108 @@ function PaymentOverview({
         <h2 className="bft-billing-balance-label" id={headingId}>
           {t.balance}
         </h2>
-        <p
-          className="bft-billing-balance-value"
-          title={balance % creditsPerCent === 0 ? undefined : usdCredits(balance)}
-        >
-          {usdCents(balance)}
+        <p className="bft-billing-balance-value" title={usdCredits(balance)}>
+          {creditNumber(balance)}{" "}
+          <span className="bft-billing-balance-unit">credits</span>
         </p>
-        {data.expiring_credits > 0 ? (
-          <p className="bft-form-section-note">
-            {t.balanceExpiring(usdCents(data.expiring_credits))}
-          </p>
+        {data.expiring_credits > 0 || data.prepaid_credits > 0 ? (
+          <>
+            <div className="bft-billing-pool-track" aria-hidden="true">
+              <span
+                style={{
+                  width: `${(data.expiring_credits * 100) / (data.expiring_credits + data.prepaid_credits)}%`,
+                }}
+              />
+            </div>
+            <div className="bft-billing-pool-labels">
+              {data.expiring_credits > 0 ? (
+                <span>{t.balanceExpiring(creditAmount(data.expiring_credits))}</span>
+              ) : null}
+              {data.prepaid_credits > 0 ? (
+                <span>{t.balancePrepaid(creditAmount(data.prepaid_credits))}</span>
+              ) : null}
+            </div>
+          </>
         ) : null}
       </section>
-      {topupAvailable ? (
-        <AutoTopup
-          balance={balance}
-          card={data.payment_method}
-          config={savedAuto ?? data.auto_topup}
-          history={data.recent_auto_topups}
-          key={dataKey(data.auto_topup)}
-          notice={notice}
-          onEdit={() => setNotice(undefined)}
-          onSave={({ triggered_topup: started, ...settings }) => {
-            setSavedAuto(settings);
-            setNotice(startedNotice(started));
-            // A save below the threshold charged the card: show the new balance and row.
-            if (started) refresh();
-          }}
-          org={org}
-          redirect={redirect}
-        />
-      ) : data.topup_available === false ? (
-        <TopupUnavailablePolicySection org={org} />
+      {children}
+      {data.topup_available === undefined ? null : (
+        <button
+          type="button"
+          className="bft-billing-summary"
+          onClick={() => setDetails(true)}
+        >
+          <span>
+            <strong>{t.paymentDetails}</strong>
+            <span>{paymentSummary}</span>
+          </span>
+          <span>{t.viewDetails}</span>
+        </button>
+      )}
+      {details ? (
+        <Dialog
+          title={t.paymentDetails}
+          isOpen
+          onOpenChange={setDetails}
+          showCloseButton
+          className="bft-org-billing-dialog"
+        >
+          {topupAvailable ? (
+            <AutoTopup
+              balance={balance}
+              card={data.payment_method}
+              config={config}
+              history={data.recent_auto_topups}
+              key={dataKey(data.auto_topup)}
+              notice={notice}
+              onEdit={() => setNotice(undefined)}
+              onSave={({ triggered_topup: started, ...savedSettings }) => {
+                setSavedAuto(savedSettings);
+                setNotice(startedNotice(started));
+                // A save below the threshold charged the card: show the new balance and row.
+                if (started) refresh();
+              }}
+              org={org}
+              redirect={redirect}
+            />
+          ) : (
+            <TopupUnavailablePolicySection
+              policy={settings?.billing_policy}
+              ready={settings !== undefined}
+            />
+          )}
+          {hasPortal && !(topupAvailable && data.payment_method.has_payment_method) ? (
+            <div className="bft-form">
+              <Button
+                hierarchy="secondary-gray"
+                isDisabled={portal.busy}
+                onPress={() =>
+                  portal.run(
+                    () => api.teamsBillingPortal(org),
+                    ({ url }) => redirect(url)
+                  )
+                }
+                size="medium"
+              >
+                {t.invoices}
+              </Button>
+              <DialogError message={portal.error} />
+            </div>
+          ) : null}
+        </Dialog>
       ) : null}
     </>
   );
 }
 
-function TopupUnavailablePolicySection({ org }: { org: string }) {
-  const api = useApi();
-  const [general] = useResource(`settings:general:${org}`, (signal) =>
-    api.settingsGeneral(org, signal)
-  );
-  if (general.state !== "ready") return null;
-  const policy = general.data.billing_policy;
+function TopupUnavailablePolicySection({
+  policy,
+  ready,
+}: {
+  policy: BftBillingPolicy | undefined;
+  ready: boolean;
+}) {
+  if (!ready) return null;
   if (policy?.billing_tier === "self_serve") {
     return <SelfServeSubscriptionSummary policy={policy} />;
   }
@@ -271,9 +360,9 @@ function TopupDialog({
 }) {
   const api = useApi();
   const write = useWrite();
-  const [amount, setAmount] = useState("100");
+  const [amount, setAmount] = useState("100000");
   const [saveCard, setSaveCard] = useState(false);
-  const cents = parseUsd(amount, 2);
+  const cents = parseTopupCents(amount);
   const valid =
     typeof cents === "number" && cents >= minTopupCents && cents <= maxTopupCents;
 
@@ -313,25 +402,26 @@ function TopupDialog({
     >
       <div className="bft-form">
         <TextField
-          label={t.amount}
-          leadingText={usdSign}
+          label={t.amountCredits}
           value={amount}
           onChange={setAmount}
           inputMode="decimal"
           disabled={write.busy}
-          hint={t.topupRange}
+          hint={
+            valid ? t.checkoutTotal(usdCredits(cents * creditsPerCent)) : t.topupRange
+          }
           error={amount && !valid ? t.topupRange : undefined}
         />
         <div className="bft-billing-presets">
-          {[25, 50, 100, 250].map((dollars) => (
+          {[25000, 50000, 100000, 250000].map((credits) => (
             <Button
-              key={dollars}
+              key={credits}
               hierarchy="secondary-gray"
-              onPress={() => setAmount(String(dollars))}
+              onPress={() => setAmount(String(credits))}
               isDisabled={write.busy}
               size="small"
             >
-              {usdAmount(dollars * 100 * creditsPerCent)}
+              {creditAmount(credits * 1000)}
             </Button>
           ))}
         </div>
@@ -353,7 +443,7 @@ function startedNotice(
   job: BillingAutoTopupSaved["triggered_topup"]
 ): Notice | undefined {
   if (!job) return undefined;
-  const amount = usdAmount(job.amount_credits);
+  const amount = usdCredits(job.amount_credits);
   if (job.status === "succeeded") return { kind: "info", text: t.autoCharged(amount) };
   if (job.status === "pending" || job.status === "processing")
     return { kind: "info", text: t.autoChargeStarted(amount) };
@@ -393,7 +483,7 @@ function ruleText(config: BillingAutoTopup) {
   } = config;
   return below === null || add === null || cap === null
     ? undefined
-    : t.autoRule(usdAmount(below), usdAmount(add), usdAmount(cap));
+    : t.autoRule(creditAmount(below), creditAmount(add), creditAmount(cap));
 }
 
 function AutoTopup({
@@ -474,7 +564,7 @@ function AutoTopup({
             }
             size="medium"
           >
-            {t.changeCard}
+            {t.managePayment}
           </Button>
         </p>
       ) : null}
@@ -496,7 +586,7 @@ function AutoTopup({
               <td>
                 <BillingStatus status={row.status} reason={row.failure_code} />
               </td>
-              <td className="bft-billing-num">{usdCredits(row.amount_credits)}</td>
+              <td className="bft-billing-num">{creditAmount(row.amount_credits)}</td>
             </tr>
           ))}
         </BillingTable>
@@ -562,13 +652,13 @@ function AutoTopupDialog({
   const api = useApi();
   const write = useWrite();
   const turningOn = !config.enabled;
-  const [threshold, setThreshold] = useState(usdInput(config.threshold_credits));
-  const [amount, setAmount] = useState(usdInput(config.amount_credits));
-  const [cap, setCap] = useState(usdInput(config.monthly_cap_credits));
+  const [threshold, setThreshold] = useState(creditInput(config.threshold_credits));
+  const [amount, setAmount] = useState(creditInput(config.amount_credits));
+  const [cap, setCap] = useState(creditInput(config.monthly_cap_credits));
 
-  const thresholdCredits = parseUsd(threshold, 6);
-  const amountCents = parseUsd(amount, 2);
-  const capCredits = parseUsd(cap, 6);
+  const thresholdCredits = parseCreditInput(threshold);
+  const amountCents = parseTopupCents(amount);
+  const capCredits = parseCreditInput(cap);
   const amountCredits =
     typeof amountCents === "number" ? amountCents * creditsPerCent : undefined;
   const thresholdError =
@@ -598,9 +688,9 @@ function AutoTopupDialog({
     !amountError &&
     !capError;
   const changed =
-    threshold !== usdInput(config.threshold_credits) ||
-    amount !== usdInput(config.amount_credits) ||
-    cap !== usdInput(config.monthly_cap_credits);
+    threshold !== creditInput(config.threshold_credits) ||
+    amount !== creditInput(config.amount_credits) ||
+    cap !== creditInput(config.monthly_cap_credits);
   const charge =
     complete &&
     hasCard &&
@@ -609,7 +699,7 @@ function AutoTopupDialog({
       amount: amountCredits,
       cap: capCredits,
     })
-      ? usdAmount(amountCredits)
+      ? usdCredits(amountCredits)
       : null;
 
   const save = (enabled: boolean, values: BillingAutoTopup) =>
@@ -679,7 +769,6 @@ function AutoTopupDialog({
       <div className="bft-form">
         <TextField
           label={t.autoThreshold}
-          leadingText={usdSign}
           value={threshold}
           onChange={setThreshold}
           inputMode="decimal"
@@ -688,7 +777,6 @@ function AutoTopupDialog({
         />
         <TextField
           label={t.autoAmount}
-          leadingText={usdSign}
           value={amount}
           onChange={setAmount}
           inputMode="decimal"
@@ -697,7 +785,6 @@ function AutoTopupDialog({
         />
         <TextField
           label={t.autoCap}
-          leadingText={usdSign}
           value={cap}
           onChange={setCap}
           inputMode="decimal"

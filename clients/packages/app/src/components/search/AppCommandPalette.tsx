@@ -27,6 +27,13 @@ import {
   useOptionalAppShortcutBinding,
   useOptionalAppShortcutBindings,
 } from "../shortcuts/commaAppShortcuts";
+import { useHomeSpacesShown } from "../homeSpacesFlag";
+import {
+  homeCommands,
+  homeCommandTitle,
+  requestHomeCommand,
+  type HomeCommand,
+} from "../home/spaces/homeCommands";
 import { useWorkspaceTasks, type TaskViewModel } from "../tasks/useWorkspaceTasks";
 import { useNewTaskDialog } from "../tasks/station/NewTaskDialogContext";
 import { getWorkspaceCapabilities } from "@comma/core/contract";
@@ -133,6 +140,7 @@ const menuPaletteActions = [
 
 const actionValuePrefix = "action:";
 const menuValuePrefix = "menu:";
+const homeValuePrefix = "home:";
 const personalMeetingJoinValue = "personal-meeting:join";
 const taskValuePrefix = "task:";
 const fileValuePrefix = "file:";
@@ -348,6 +356,7 @@ export function AppCommandPalette({
   const shortcutBindings = useOptionalAppShortcutBindings();
   const shortcutCopy = useAppShortcutCopy();
   const newTask = useNewTaskDialog();
+  const homeSpaces = useHomeSpacesShown();
   const activeWorkspace = useActiveWorkspace();
   const personalMeetingBotEnabled = usePersonalMeetingBotEnabled();
   const personalMeetingJoin = useOptionalPersonalMeetingJoin();
@@ -458,6 +467,28 @@ export function AppCommandPalette({
       },
     ];
   });
+  // What Home's left side does, for one who does not find its menu.
+  const homeItems = (homeSpaces ? homeCommands : []).flatMap<
+    CommandPaletteItem<string>
+  >((command) => {
+    const title = homeCommandTitle(command, m);
+    if (
+      normalizedQuery &&
+      !titleMatches(
+        normalizedQuery,
+        title,
+        homeCommandTitle(command, messages, { locale: "en" })
+      )
+    )
+      return [];
+    return [
+      {
+        icon: <AppIcon name="apps" />,
+        title: highlightedText(title, findTextHighlights(title, normalizedQuery)),
+        value: `${homeValuePrefix}${command}`,
+      },
+    ];
+  });
   const personalMeetingItems: CommandPaletteItem<string>[] = canInvitePersonalMeetingBot
     ? (() => {
         const title = m.search_palette_invite_meeting_bot();
@@ -496,7 +527,7 @@ export function AppCommandPalette({
   const actionGroup: CommandPaletteGroup<string> = {
     heading: m.search_palette_actions(),
     id: "actions",
-    items: [...actionItems, ...personalMeetingItems, ...menuItems],
+    items: [...actionItems, ...personalMeetingItems, ...homeItems, ...menuItems],
   };
 
   const historyItems = recentTasks.map<CommandPaletteItem<string>>((task) => {
@@ -788,6 +819,12 @@ export function AppCommandPalette({
       onSelect={(item) => {
         if (item.value.startsWith(actionValuePrefix)) {
           runAction(item.value.slice(actionValuePrefix.length) as AppShortcutId);
+          return;
+        }
+        if (item.value.startsWith(homeValuePrefix)) {
+          closeAfterAction();
+          requestHomeCommand(item.value.slice(homeValuePrefix.length) as HomeCommand);
+          void navigate({ to: "/" });
           return;
         }
         if (item.value === personalMeetingJoinValue) {

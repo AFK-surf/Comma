@@ -60,6 +60,34 @@ class GoogleSignInTest {
         assertEquals("link-1", core.calls.single { it.first == "session.google.linkVerify" }.second.getString("challengeId"))
     }
 
+    @Test fun linkVerifyMapsProviderAlreadyLinkedToGoogleConflictAndConflictToServer() = runBlocking {
+        for ((errorCode, expected) in listOf(
+            "provider_already_linked" to AuthProblem.GOOGLE_CONFLICT,
+            "conflict" to AuthProblem.SERVER,
+        )) {
+            val caseStore = MemorySessions()
+            val caseCore = TestSessionCore(caseStore) { now }
+            val repository = TestAuthRepository(caseStore, { now }, Dispatchers.Unconfined, core = caseCore)
+                .also { it.start(); it.awaitState<AuthState.Login>() }
+            caseCore.answer = { name, params ->
+                when (name) {
+                    "session.google.desktop" -> caseCore.linkChallenge(
+                        "alice@example.test",
+                        "link-$errorCode",
+                        params.getJSONObject("expected")
+                    )
+                    "session.google.linkVerify" -> caseCore.failure(errorCode)
+                    else -> null
+                }
+            }
+            repository.signInWithGoogle(source(token))
+            repository.awaitState<AuthState.Login> { it.challengeId == "link-$errorCode" && it.linkingGoogle }
+            repository.verify("123456")
+            val login = repository.awaitState<AuthState.Login> { !it.busy && it.problem != null }
+            assertEquals(errorCode, expected, login.problem)
+        }
+    }
+
     @Test fun closingTheChooserReturnsQuietly() = runBlocking {
         val repository = started()
         repository.signInWithGoogle(source(GoogleCredential.Cancelled))
@@ -81,7 +109,8 @@ class GoogleSignInTest {
         for ((failure, problem) in listOf(
             core.failure("provider_unavailable") to AuthProblem.GOOGLE_NOT_CONFIGURED,
             core.failure("provider_unavailable", 30_000) to AuthProblem.EMAIL_UNAVAILABLE,
-            core.failure("conflict") to AuthProblem.GOOGLE_CONFLICT,
+            core.failure("provider_already_linked") to AuthProblem.GOOGLE_CONFLICT,
+            core.failure("conflict") to AuthProblem.SERVER,
             core.failure("account_disabled") to AuthProblem.ACCOUNT_DISABLED,
             core.failure("rate_limited", 5_000) to AuthProblem.EMAIL_UNAVAILABLE,
             core.failure("invalid_challenge") to AuthProblem.GOOGLE_REJECTED,

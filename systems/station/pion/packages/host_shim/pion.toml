@@ -1,0 +1,11 @@
+[package]
+name = "host_shim"
+version = "0.1.0"
+
+[dependencies]
+base_codec = { workspace = true }
+station_fs_ops = { workspace = true }
+
+[link.test.windows]
+c_sources = ["native/station_host.c", "native/host_shell_test_stub.c"]
+libs = ["shell32", "kernel32"]

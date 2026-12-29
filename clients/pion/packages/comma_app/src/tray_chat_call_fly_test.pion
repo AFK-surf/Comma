@@ -80,10 +80,13 @@ fn fly_test_avatar_info(wid : Int) -> Option[(Double, Double, Double, Double)] {
     match ui::view_tree() {
       Some(tr) => {
         tr.each_drawn_scaled(fn(c : view::Content, x : Double, y : Double, a : Double, s : Double) {
-          if tray_chat_approx(c.w, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_MARK_BOX_SIZE, 0.5) && c.tint != 0L && a > 0.01 {
-            let box_side = c.w * s
-            let disc = box_side * TRAY_CHAT_ICON_DISC_SHARE
-            found = Some((x + box_side * 0.5, y + box_side * 0.5, disc, a))
+          if tray_chat_approx(c.w, TRAY_CHAT_AVATAR_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_AVATAR_SIZE, 0.5) && (c.ground & 0xFFL) > 0L && a > 0.01 {
+            let d = c.w * s
+            let cx = x + d * 0.5
+            match found {
+              Some(prev) if prev.0 <= cx => ()
+              _ => found = Some((cx, y + d * 0.5, d, a))
+            }
           }
         })
       }
@@ -198,15 +201,15 @@ test "tray chat call fly F-a: pure functions alpha, box, avatar, pads" {
   let a0 = tray_call_fly_avatar(b0, 0.0)
   debug_assert(tray_chat_approx(a0.0, 48.0, 1e-3) && tray_chat_approx(a0.1, 63.0, 1e-3) && tray_chat_approx(a0.2, 36.0, 1e-3), "F-a: avatar(0)")
   let a1 = tray_call_fly_avatar(b1, 1.0)
-  debug_assert(tray_chat_approx(a1.0, 146.0, 1e-3) && tray_chat_approx(a1.1, 15.0, 1e-3) && tray_chat_approx(a1.2, 17.6, 1e-3), "F-a: avatar(1)")
+  debug_assert(tray_chat_approx(a1.0, 146.0, 1e-3) && tray_chat_approx(a1.1, 15.0, 1e-3) && tray_chat_approx(a1.2, 17.5, 1e-3), "F-a: avatar(1)")
 
   // pads
   let p0 = tray_call_fly_pads(true, 0.0)
   debug_assert(tray_chat_approx(p0.0, 55.0, 1e-3) && tray_chat_approx(p0.1, 10.0, 1e-3), "F-a: pads(0)")
   let p1 = tray_call_fly_pads(true, 1.0)
-  debug_assert(tray_chat_approx(p1.0, 24.8, 1e-3) && tray_chat_approx(p1.1, TRAY_CALL_MINI_END, 1e-3), "F-a: pads(1, text)")
+  debug_assert(tray_chat_approx(p1.0, 24.75, 1e-3) && tray_chat_approx(p1.1, TRAY_CALL_MINI_END, 1e-3), "F-a: pads(1, text)")
   let p1_empty = tray_call_fly_pads(false, 1.0)
-  debug_assert(tray_chat_approx(p1_empty.0, 2.2, 1e-3) && tray_chat_approx(p1_empty.1, 2.2, 1e-3), "F-a: pads(1, empty)")
+  debug_assert(tray_chat_approx(p1_empty.0, 2.25, 1e-3) && tray_chat_approx(p1_empty.1, 2.25, 1e-3), "F-a: pads(1, empty)")
 
   set_locale(prev_locale)
 }
@@ -565,11 +568,9 @@ test "tray chat call fly F-e: landed geometry matches tray_call_mini (text & emp
         if c.ground == comma_tokens::palette_base_black && c.w >= 18.0 && c.h >= 18.0 {
           ref_cap = Some((x, y, c.w * s, c.h * s))
         }
-        let mini_box = TRAY_CALL_MINI_FACE / TRAY_CHAT_ICON_DISC_SHARE
-        if tray_chat_approx(c.w, mini_box, 0.5) && tray_chat_approx(c.h, mini_box, 0.5) && c.tint != 0L {
-          let box_side = c.w * s
-          let disc = box_side * TRAY_CHAT_ICON_DISC_SHARE
-          ref_av = Some((x + box_side * 0.5, y + box_side * 0.5, disc))
+        if tray_chat_approx(c.w, TRAY_CHAT_AVATAR_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_AVATAR_SIZE, 0.5) && (c.ground & 0xFFL) > 0L {
+          let d = c.w * s
+          ref_av = Some((x + d * 0.5, y + d * 0.5, d))
         }
         if label != "" && c.words == label {
           ref_word = Some((x, y + c.h * 0.5, c.w))
@@ -1117,11 +1118,9 @@ test "tray chat call fly F-l: mid-flight Calling->Connected width change keeps w
           if c.ground == comma_tokens::palette_base_black && c.w >= 18.0 && c.h >= 18.0 {
             ref_cap = Some((x, y, c.w * s, c.h * s))
           }
-          let mini_box = TRAY_CALL_MINI_FACE / TRAY_CHAT_ICON_DISC_SHARE
-          if tray_chat_approx(c.w, mini_box, 0.5) && tray_chat_approx(c.h, mini_box, 0.5) && c.tint != 0L {
-            let box_side = c.w * s
-            let disc = box_side * TRAY_CHAT_ICON_DISC_SHARE
-            ref_av = Some((x + box_side * 0.5, y + box_side * 0.5, disc))
+          if tray_chat_approx(c.w, TRAY_CHAT_AVATAR_SIZE, 0.5) && tray_chat_approx(c.h, TRAY_CHAT_AVATAR_SIZE, 0.5) && (c.ground & 0xFFL) > 0L {
+            let d = c.w * s
+            ref_av = Some((x + d * 0.5, y + d * 0.5, d))
           }
           if ref_label != "" && c.words == ref_label {
             ref_word = Some((x, y + c.h * 0.5))
@@ -1426,7 +1425,7 @@ test "tray chat U2-1: tray_call_fly_plate endpoints, ge=0 fallback, and monotoni
   let panel_y = 35.0
   let glass_h = 128.0
   let mini = (166.0, 15.0, 62.0)
-  debug_assert(tray_chat_approx(TRAY_CALL_MINI_FACE, 17.6, 1e-6), "U2-1: TRAY_CALL_MINI_FACE must stay 17.6, got \{TRAY_CALL_MINI_FACE}")
+  debug_assert(tray_chat_approx(TRAY_CALL_MINI_FACE, 17.5, 1e-6), "U2-1: TRAY_CALL_MINI_FACE must stay 17.5, got \{TRAY_CALL_MINI_FACE}")
 
   let cap0 = tray_call_fly_box(panel_x, panel_y, 1.0, mini, 0.0, 0.0)
   let p_rest = tray_call_fly_plate(cap0, glass_h, 1.0, 1.0)

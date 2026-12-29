@@ -15,6 +15,7 @@ import { useReplyHistory } from "./replies/useReplyHistory";
 import { useThreadRelationships } from "./replies/useThreadRelationships";
 import { useMeasuredThreadResize } from "./scroll/useMeasuredThreadResize";
 import { useThreadScrollbar } from "./scroll/useThreadScrollbar";
+import { useVisibleHomeMessages } from "../../home/spaces/AddToHome";
 import { useThreadElements } from "./scroll/useThreadElements";
 
 const CHAT_EDGE_MASK = { endSize: 24, startSize: 16 } as const;
@@ -68,7 +69,16 @@ export function useConversationThread({
     historyScope,
     live,
   });
-  const { messages } = history;
+  const {
+    awaitingContext: homeWidgetAwaiting,
+    hiddenMessageIds,
+    messages,
+  } = useVisibleHomeMessages(history.messages, {
+    anchoredTails,
+    conversationId: conversationKind === "agent_task" ? conversationId : undefined,
+    live,
+    workspaceId,
+  });
   const locale = useCommaLocale();
   // Attachment bytes come from the conversation the transcript was read from, so an attachment is addressed by where it arrived rather than by
   // any locator of its own. Keep this context stable across transcript updates.
@@ -111,6 +121,13 @@ export function useConversationThread({
     [awayNews, canonicalLayout, conversationKind, draftId, draftTimestamp, live]
   );
   const elements = useThreadElements();
+  // Once per player: a message can hold several that play or float.
+  const [keptMessageIds, setKeptMessageIds] = useState<readonly string[]>([]);
+  const keepMessageMounted = useCallback((messageId: string) => {
+    setKeptMessageIds((kept) => [...kept, messageId]);
+    return () =>
+      setKeptMessageIds((kept) => kept.toSpliced(kept.indexOf(messageId), 1));
+  }, []);
   const { follow, revealTurn, turnWindow } = useThreadNavigation({
     anchoredTails,
     assistantDraft,
@@ -123,14 +140,15 @@ export function useConversationThread({
     },
     historyReveal: history.historyReveal,
     historyScope,
+    keptMessageIds,
     layout,
     resolveNewestTurn: elements.resolveNewestTurn,
     revealTurnHandle,
   });
-  // A floating video jumps back the way a reply jump does: the thread stops
-  // following, scrolls the video into reading position, and focuses its message.
+  // A floating player jumps back the way a reply jump does: the thread stops
+  // following, scrolls the player into reading position, and focuses its message.
   const { revealElement } = follow;
-  const revealVideo = useCallback(
+  const revealPlayer = useCallback(
     (player: HTMLElement) => {
       revealElement(
         player.closest<HTMLElement>("article[data-message-id]") ?? player,
@@ -251,8 +269,10 @@ export function useConversationThread({
     follow,
     freezeContentInlineSizeOnWindowResize,
     historyBoundaryMessageId: history.historyBoundaryMessageId,
+    homeWidgetAwaiting,
     initialReplyDraftId,
     isEmpty: messages.length === 0 && !assistantDraft && !visibleOriginMessages,
+    keepMessageMounted,
     layout,
     locale,
     newTimestampId,
@@ -265,6 +285,7 @@ export function useConversationThread({
     replies,
     replyThread: {
       assistantDraft,
+      hiddenMessageIds,
       messages: history.messages,
       onExit: onExitReplyThread,
       selection: replyThread,
@@ -272,7 +293,7 @@ export function useConversationThread({
     resize,
     responseFeedback,
     routerOnboarding,
-    revealVideo,
+    revealPlayer,
     rows: {
       groupId,
       live,

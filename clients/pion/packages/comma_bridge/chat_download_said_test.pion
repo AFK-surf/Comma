@@ -181,3 +181,59 @@ test "a streamed download says how far it got in the same notice: of its whole s
   debug_assert(dl_notice(b).serial == done.serial, "the saved notice stays")
   b.assert_current()
 }
+
+test "cached DownloadChatFile and SavePicture with on_keep emit Reveal in Finder + Open toast and dedupe async keeps" {
+  let (host, b, settle) = dl_synced_fake(comma_app_state::Platform::MacOS)
+  let kept : Array[(String, Int, (Result[String, String]) -> Unit)] = []
+  b.on_keep(fn(name : String, data : Bytes, told : (Result[String, String]) -> Unit) {
+    kept.push((name, data.length(), told))
+  })
+
+  // 1) Pre-load image into core media cache (`MediaReady`), then trigger `DownloadChatFile` with special middle-dot filename.
+  let img_path = "/uploads/0123456789abcdefghijkl-tabby.png"
+  let key = "file:" + img_path
+  let asked = "/v1/comma/groups/g_p/files?path=%2Fuploads%2F0123456789abcdefghijkl-tabby.png"
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+  settle()
+  debug_assert(host.respond_bytes("GET", asked, 200, Bytes::new(128)), "pre-load image into MediaReady cache")
+  settle()
+
+  let fname = "silver-tabby-autumn-garden.jpg · Remove BG.png"
+  dl_press(b, key, fname)
+  debug_assert(kept.length() == 1 && kept[0].0 == fname && kept[0].1 == 128, "cached DownloadChatFile routes through on_keep")
+  debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadBusy, "in-flight async keep marks DownloadBusy")
+
+  // Duplicate press while async keep is still in flight must NOT write a second file.
+  dl_press(b, key, fname)
+  debug_assert(kept.length() == 1, "duplicate DownloadChatFile while keep in-flight does not double-write")
+
+  let landed = "/Users/lin/Downloads/silver-tabby-autumn-garden.jpg · Remove BG (2).png"
+  (kept[0].2)(Ok(landed))
+  let done = dl_notice(b)
+  debug_assert(done.key == "file-download" && done.said == "file_download_complete_title" && done.tone == comma_app_state::NoticeTone::NoticeDone, "cached download complete toast")
+  debug_assert(done.detail == comma_app::msg("file_download_complete_description", args=[("fileName", fname)]), "toast detail names file")
+  debug_assert(done.actions.length() == 2 && done.actions[0].0 == "file_download_reveal_in_finder" && done.actions[1].0 == "file_download_open" && done.tertiary == [1], "macOS Reveal in Finder + Open actions")
+  debug_assert(done.actions[0].1 == comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(landed))), "RevealPath carries exact deduplicated path")
+  debug_assert(done.actions[1].1 == comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenPath(landed))), "OpenPath carries exact deduplicated path")
+  debug_assert(b.model.chat_download_of(key) == comma_app_state::ChatDownload::DownloadSaved(landed), "button state records landed path")
+
+  // 2) Whiteboard cropped export (`SavePicture`, key == "") with `on_keep` also emits Reveal in Finder + Open.
+  let crop_name = "hero-banner · Crop.png"
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SavePicture(crop_name, Bytes::new(64)))))
+  debug_assert(kept.length() == 2 && kept[1].0 == crop_name && kept[1].1 == 64, "SavePicture routes through on_keep")
+  let crop_landed = "/Users/lin/Downloads/hero-banner · Crop.png"
+  (kept[1].2)(Ok(crop_landed))
+  let crop_done = dl_notice(b)
+  debug_assert(crop_done.key == "file-download" && crop_done.said == "file_download_complete_title" && crop_done.tone == comma_app_state::NoticeTone::NoticeDone, "SavePicture complete toast")
+  debug_assert(crop_done.actions.length() == 2 && crop_done.actions[0].0 == "file_download_reveal_in_finder" && crop_done.actions[1].0 == "file_download_open" && crop_done.tertiary == [1], "SavePicture Reveal in Finder + Open")
+  debug_assert(crop_done.actions[0].1 == comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(crop_landed))), "SavePicture RevealPath")
+  debug_assert(crop_done.actions[1].1 == comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenPath(crop_landed))), "SavePicture OpenPath")
+
+  // 3) Host `keep` degrading to `Ok("")` falls back to plain Notify("Saved to Downloads").
+  dl_press(b, key, fname)
+  debug_assert(kept.length() == 3, "new download after previous finished")
+  (kept[2].2)(Ok(""))
+  let fallback = dl_notice(b)
+  debug_assert(fallback.title == fname && fallback.detail == comma_app::msg("browser_download_saved") && fallback.actions.length() == 0, "empty path degrades to plain saved notice")
+  b.assert_current()
+}

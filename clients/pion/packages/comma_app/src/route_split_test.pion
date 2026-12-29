@@ -198,6 +198,7 @@ test "route split: the search hint stands in the middle of the window bar whatev
 
 test "route split: the app's dark is the canvas's alone, the Space's the chrome's alone" {
   let m = rsp_model()
+  themed_home(m)
   let t = page(m)
   t.run_shown(400.0)
   let ground = fn() { comma_ui::in_chrome(fn() { comma_ui::window_ground() }) }
@@ -393,7 +394,7 @@ test "route split: every card starts under the window bar and the bar's buttons 
   let bar = comma_app_state::window_bar_height
   let line = comma_tokens::space_sm + comma_ui::tw(8.0) / 2.0
   // (from the window's left: past the system's buttons, or over the icon rail's middle where there are none)
-  let start = if win { 10.0 } else { comma_tokens::space_sm + comma_ui::tw(16.0) + comma_tokens::space_md }
+  let start = if win { 10.0 } else { comma_tokens::space_sm + comma_ui::tw(18.0) + comma_tokens::space_md }
   let button = comma_ui::tw(6.0)
   let ends = if win { ["settings_toggle_right_sidebar", "shell_window_minimize", "shell_window_maximize", "shell_window_close"] } else { ["settings_toggle_right_sidebar"] }
   let trailing = fn() -> Array[(Double, Double, Double, Double)] {
@@ -593,5 +594,25 @@ test "route split: something laid over the page ends the folded seam's wait for 
   m.more.reset.set(comma_app_state::AppReset::Confirming)
   t.run_shown(500.0)
   debug_assert(!t.wanted_after().is_finite(), "nothing waited for under it: \{t.wanted_why()}")
+  t.dispose()
+}
+
+
+test "route split: sidebar resize handle centers on the main panel leading edge and clamps when folded" {
+  let m = rsp_model()
+  let t = page(m)
+  t.run_shown(500.0)
+  for p in rsp_pages() {
+    rsp_go(t, m, p.0)
+    let card = split_cards(t)[0]
+    let r = seam_rect(t, p.1)
+    debug_assert(rsp_near(r.0 + r.2 / 2.0, card.0), "\{p.1} expanded seam center \{r.0 + r.2 / 2.0} should align with panel left edge \{card.0}")
+    debug_assert(rsp_near(r.2, split_handle_hit_width), "\{p.1} expanded seam width \{r.2}")
+  }
+  rsp_go(t, m, comma_app_state::Route::Home)
+  seam_press(t, msg("home_greet_panel"))
+  t.run_shown(900.0)
+  let folded = seam_rect(t, msg("home_greet_panel"), folded=true)
+  debug_assert(rsp_near(folded.0, comma_app_state::left_rail_width), "folded seam clamps flush at rail edge: \{r4(folded)}")
   t.dispose()
 }

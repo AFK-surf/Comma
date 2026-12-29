@@ -484,4 +484,343 @@ describe("team workspace admin", () => {
     expect(shown().overview?.general.name).toBe("Acme");
     expect(shown().error).not.toBeNull();
   });
+
+  it("throttled overview-only refresh coalesces trailing visits, cancels on leave, deduplicates cold start, and never re-reads members", async () => {
+    const t = setup();
+    let capCredits = 5_000_000;
+    t.api.on("GET", `${ADMIN}/overview`, () => {
+      const base = overview("member");
+      return json(200, {
+        ...base,
+        usage: {
+          ...base.usage,
+          me: {
+            ...base.usage.me!,
+            cap_credits: capCredits,
+            monthly_used_credits: 32_900_000,
+            remaining_credits: 0,
+            effective_remaining_credits: 0,
+          },
+          exhaustion_state: capCredits <= 32_900_000 ? "member_cap_exhausted" : "none",
+        },
+      });
+    });
+    t.api.on("GET", `${ADMIN}/members`, () =>
+      json(200, {
+        view: "directory",
+        members: [],
+        total: 0,
+        limit: 20,
+        offset: 0,
+        next_offset: null,
+        query: null,
+      })
+    );
+
+    // 1. Cold subscription started elsewhere (e.g. General tab or sidebar hover) already generated $5 on the server;
+    // backend raises cap to $80 and user enters Usage 10 ms later while $5 is still in flight ->
+    // releasing $5 shows $5 first, then ONE coalesced trailing GET fires at 5 s and updates to $80.
+    const releaseCold = t.api.holdBody("GET", `${ADMIN}/overview`);
+    const shown = t.watch<TeamAdminValue>({
+      topic: "teamAdmin",
+      workspace: "ws_team",
+    });
+    t.watch<TeamAdminMembersValue>({
+      topic: "teamAdminMembers",
+      workspace: "ws_team",
+      limit: "20",
+    });
+    await t.time.pass(10);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(1);
+    capCredits = 80_000_000;
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(1);
+    releaseCold();
+    await t.time.pass(100);
+    expect(shown().overview?.usage.me?.cap_credits).toBe(5_000_000);
+    await t.time.pass(4_800);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(1);
+    await t.time.pass(200);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(2);
+    expect(t.api.seen("GET", `${ADMIN}/members`)).toHaveLength(1);
+    expect(shown().overview?.usage.me?.cap_credits).toBe(80_000_000);
+
+    // 2. Past cooldown: entering Usage refreshes immediately (overview only).
+    capCredits = 5_000_000;
+    await t.time.pass(5_100);
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    await t.time.pass(100);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(3);
+    expect(t.api.seen("GET", `${ADMIN}/members`)).toHaveLength(1);
+
+    // 3. Backend raises cap to $80 and user visits Usage at +2 s (inside 5 s cooldown) and stays:
+    // no immediate GET before 5 s, then one coalesced trailing GET fires at 5 s and shows $80 without re-clicking.
+    capCredits = 80_000_000;
+    await t.time.pass(1_900);
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    await t.time.pass(2_999);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(3);
+    await t.time.pass(101);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(4);
+    expect(t.api.seen("GET", `${ADMIN}/members`)).toHaveLength(1);
+    expect(shown().overview?.usage.me?.cap_credits).toBe(80_000_000);
+    expect(shown().overview?.usage.exhaustion_state).toBe("none");
+
+    // 4. Leaving Usage (`cancel: true`) before the cooldown expires cancels the trailing GET completely.
+    capCredits = 120_000_000;
+    await t.time.pass(1_000);
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      cancel: true,
+    });
+    await t.time.pass(6_000);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(4);
+
+    // 5. While an older overview read is in flight, a throttled refresh coalesces into
+    // one trailing GET after settle + cooldown rather than dropping the revisit; leaving cancels it.
+    capCredits = 90_000_000;
+    const releaseInFlight = t.api.holdBody("GET", `${ADMIN}/overview`);
+    const first = t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    await t.time.pass(100);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(5);
+    capCredits = 150_000_000;
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(5);
+    releaseInFlight();
+    await t.time.pass(100);
+    await first;
+    expect(shown().overview?.usage.me?.cap_credits).toBe(90_000_000);
+    await t.time.pass(5_100);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(6);
+    expect(shown().overview?.usage.me?.cap_credits).toBe(150_000_000);
+    expect(t.api.seen("GET", `${ADMIN}/members`)).toHaveLength(1);
+
+    // Leaving Usage while an in-flight read is still running cancels the pending trailing read completely.
+    await t.time.pass(5_100);
+    const releaseCancel = t.api.holdBody("GET", `${ADMIN}/overview`);
+    const inFlight2 = t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    await t.time.pass(10);
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      cancel: true,
+    });
+    releaseCancel();
+    await t.time.pass(6_000);
+    await inFlight2;
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(7);
+  });
+
+  it("force refresh bypasses cooldown and ignores an older out-of-order overview response", async () => {
+    const t = setup();
+    let capCredits = 5_000_000;
+    t.api.on("GET", `${ADMIN}/overview`, () => {
+      const base = overview("member");
+      return json(200, {
+        ...base,
+        usage: {
+          ...base.usage,
+          me: { ...base.usage.me!, cap_credits: capCredits },
+        },
+      });
+    });
+    const shown = t.watch<TeamAdminValue>({
+      topic: "teamAdmin",
+      workspace: "ws_team",
+    });
+    await t.time.pass(100);
+    expect(shown().overview?.usage.me?.cap_credits).toBe(5_000_000);
+
+    // Force refresh (no minIntervalMs) runs inside the 5 s cooldown window.
+    capCredits = 40_000_000;
+    const releaseStale = t.api.holdBody("GET", `${ADMIN}/overview`);
+    const staleRefresh = t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+    });
+    await t.time.pass(10);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(2);
+
+    // A newer force refresh settles first with $80; while the stale $40 request is still in flight,
+    // backend updates the cap to $140 and user enters Usage -> releasing stale $40 must neither overwrite $80
+    // nor drop the queued trailing refresh (fires once after 5 s from $80 settle).
+    capCredits = 80_000_000;
+    const freshRefresh = t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+    });
+    await t.time.pass(100);
+    await freshRefresh;
+    expect(shown().overview?.usage.me?.cap_credits).toBe(80_000_000);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(3);
+
+    capCredits = 140_000_000;
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(3);
+
+    releaseStale();
+    await t.time.pass(100);
+    await staleRefresh;
+    expect(shown().overview?.usage.me?.cap_credits).toBe(80_000_000);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(3);
+
+    await t.time.pass(5_000);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(4);
+    expect(shown().overview?.usage.me?.cap_credits).toBe(140_000_000);
+
+    // Same out-of-order race, but user leaves Usage (`cancel: true`) before stale finishes -> 0 extra GETs.
+    capCredits = 160_000_000;
+    const releaseStale2 = t.api.holdBody("GET", `${ADMIN}/overview`);
+    const staleRefresh2 = t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+    });
+    await t.time.pass(10);
+    capCredits = 180_000_000;
+    const freshRefresh2 = t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+    });
+    await t.time.pass(100);
+    await freshRefresh2;
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(6);
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+    });
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      cancel: true,
+    });
+    releaseStale2();
+    await t.time.pass(6_000);
+    await staleRefresh2;
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(6);
+    expect(shown().overview?.usage.me?.cap_credits).toBe(180_000_000);
+  });
+
+  it("reuseColdStart joins a fresh cold start (in-flight or just settled) but refreshes immediately on a warm Store cache replay", async () => {
+    const t = setup();
+    let capCredits = 5_000_000;
+    t.api.on("GET", `${ADMIN}/overview`, () => {
+      const base = overview("member");
+      return json(200, {
+        ...base,
+        usage: {
+          ...base.usage,
+          me: { ...base.usage.me!, cap_credits: capCredits },
+        },
+      });
+    });
+
+    // 1. Cold direct entry onto Usage while cold start() GET is still in flight -> joins it (1 GET, 0 trailing).
+    const releaseCold = t.api.holdBody("GET", `${ADMIN}/overview`);
+    let latest: TeamAdminValue | undefined;
+    const unsub1 = t.client.subscribe(
+      { topic: "teamAdmin", workspace: "ws_team" },
+      (v) => {
+        latest = v as TeamAdminValue;
+      },
+      () => undefined
+    );
+    await t.time.pass(10);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(1);
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+      reuseColdStart: true,
+    });
+    releaseCold();
+    await t.time.pass(6_000);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(1);
+    expect(latest?.overview?.usage.me?.cap_credits).toBe(5_000_000);
+
+    // 2. Unsubscribe and return after 40 s (within Store's 60 s eviction grace): Store replays $5 without calling
+    // start(), so reuseColdStart: true must still fire an immediate GET and update to $80.
+    unsub1();
+    capCredits = 80_000_000;
+    await t.time.pass(40_000);
+    const unsub2 = t.client.subscribe(
+      { topic: "teamAdmin", workspace: "ws_team" },
+      (v) => {
+        latest = v as TeamAdminValue;
+      },
+      () => undefined
+    );
+    await t.time.pass(10);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(1);
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+      reuseColdStart: true,
+    });
+    await t.time.pass(100);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(2);
+    expect(t.api.seen("GET", `${ADMIN}/members`)).toHaveLength(0);
+    expect(latest?.overview?.usage.me?.cap_credits).toBe(80_000_000);
+
+    // 3. Unsubscribe past Store's 60 s eviction grace so re-subscribing triggers a fresh cold start() that settles
+    // in 5 ms before reuseColdStart: true arrives -> joins the just-completed cold read (1 GET, 0 trailing).
+    unsub2();
+    capCredits = 120_000_000;
+    await t.time.pass(65_000);
+    const unsub3 = t.client.subscribe(
+      { topic: "teamAdmin", workspace: "ws_team" },
+      (v) => {
+        latest = v as TeamAdminValue;
+      },
+      () => undefined
+    );
+    await t.time.pass(5);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(3);
+    await t.client.call("teamAdmin.refresh", {
+      workspace: "ws_team",
+      overviewOnly: true,
+      minIntervalMs: 5_000,
+      reuseColdStart: true,
+    });
+    await t.time.pass(6_000);
+    expect(t.api.seen("GET", `${ADMIN}/overview`)).toHaveLength(3);
+    expect(latest?.overview?.usage.me?.cap_credits).toBe(120_000_000);
+    unsub3();
+  });
 });

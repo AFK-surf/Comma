@@ -1,0 +1,3445 @@
+import "crypto"
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "proc"
+import "rand"
+import "station_fs_ops"
+import "thread"
+
+extern "C" fn lc_ipc_connect(path : Ptr, timeout_ms : Int) -> Int64
+extern "C" fn lc_ipc_probe(path : Ptr, timeout_ms : Int) -> Int
+extern "C" fn lc_ipc_write_all(handle : Int64, buf : Ptr, len : Int, timeout_ms : Int) -> Int
+extern "C" fn lc_ipc_read_chunk(handle : Int64, buf : Ptr, cap : Int, timeout_ms : Int) -> Int
+extern "C" fn lc_ipc_retain(handle : Int64) -> Unit
+extern "C" fn lc_ipc_release(handle : Int64) -> Unit
+extern "C" fn lc_ipc_shutdown(handle : Int64) -> Unit
+extern "C" fn lc_ipc_close(handle : Int64) -> Unit
+extern "C" fn lc_host_env(name : Ptr, out : Ptr, cap : Int) -> Int
+extern "C" fn lc_host_exe_path(out : Ptr, cap : Int) -> Int
+extern "C" fn lc_host_path_kind(path : Ptr) -> Int
+extern "C" fn lc_ipc_unix_listen(path : Ptr) -> Int64
+extern "C" fn lc_ipc_unix_accept(server_fd : Int64, timeout_ms : Int) -> Int64
+extern "C" fn lc_ipc_set_sndbuf(handle : Int64, bytes : Int) -> Int
+
+pub let WINDOWS_LIVE_CONTROL_DRIVER_NAME : String = "comma-qcc-driver.exe"
+pub let WINDOWS_LIVE_CONTROL_PIPE_PREFIX : String = "\\\\.\\pipe\\comma-qcc-"
+pub let COMPUTER_USE_HELLO_MESSAGE : String = "comma-computer-use-daemon"
+pub let COMPUTER_USE_SOCKET_DIRECTORY_NAME : String = "comma-computer-use"
+pub let COMPUTER_USE_SOCKET_FILE_NAME : String = "computeruse.sock"
+pub let COMPUTER_USE_SOCKET_PATH_MAX_BYTES : Int = 104
+
+let LC_MAX_LINE_BYTES : Int = 8388608
+let LC_CONFIRMED_CAP : Int = 64
+let LC_DEFAULT_OPEN_TIMEOUT_MS : Int64 = 5000L
+let LC_DEFAULT_FRAME_TIMEOUT_MS : Int64 = 5000L
+let LC_DEFAULT_ACT_TIMEOUT_MS : Int64 = 8000L
+let LC_DEFAULT_BATCH_ACT_TIMEOUT_MS : Int64 = 15000L
+let LC_DEFAULT_CANCEL_TIMEOUT_MS : Int64 = 1500L
+let LC_DEFAULT_CLOSE_TIMEOUT_MS : Int64 = 500L
+let LC_DEFAULT_DAEMON_START_TIMEOUT_MS : Int64 = 15000L
+let LC_DAEMON_PROBE_INTERVAL_MS : Int = 25
+let LC_DAEMON_PROBE_CONNECT_MS : Int = 250
+let LC_MAX_SAFE_INT : Int64 = 9007199254740991L
+let LC_MIN_SAFE_INT : Int64 = -9007199254740991L
+
+// ---------------------------------------------------------------------------
+// Safe C-FFI wrappers over `native/live_control_ipc.c`.
+
+pub fn lc_ipc_connect_path(path : String, timeout_ms : Int) -> Int64 {
+  if path == "" || path.contains("\u{0}") {
+    return -1L
+  }
+  let h = unsafe { lc_ipc_connect(path.as_cstr(), timeout_ms) }
+  let _ = path.length()
+  h
+}
+
+pub fn lc_ipc_probe_path(path : String, timeout_ms : Int) -> Bool {
+  if path == "" || path.contains("\u{0}") {
+    return false
+  }
+  let ok = unsafe { lc_ipc_probe(path.as_cstr(), timeout_ms) }
+  let _ = path.length()
+  ok != 0
+}
+
+/// Returns `0` on full write, `-2` on timeout, `-1` on error/cancelled.
+pub fn lc_ipc_write_bytes_timeout(handle : Int64, data : Bytes, timeout_ms : Int) -> Int {
+  if handle <= 0L {
+    return -1
+  }
+  let n = data.length()
+  if n == 0 {
+    return 0
+  }
+  let rc = unsafe { lc_ipc_write_all(handle, bytes_data_ptr(data), n, timeout_ms) }
+  let _ = data.length()
+  rc
+}
+
+pub fn lc_ipc_write_bytes(handle : Int64, data : Bytes) -> Bool {
+  lc_ipc_write_bytes_timeout(handle, data, 5000) == 0
+}
+
+pub enum IpcReadResult {
+  Data(Bytes)
+  Timeout
+  Eof
+  Error
+}
+
+pub fn lc_ipc_read_some(handle : Int64, cap : Int, timeout_ms : Int) -> IpcReadResult {
+  if handle <= 0L || cap <= 0 {
+    return IpcReadResult::Error
+  }
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let n = unsafe { lc_ipc_read_chunk(handle, buf, cap, timeout_ms) }
+  if n > 0 {
+    let out = unsafe { bytes_from_ptr(buf, n) }
+    unsafe { ptr_free(buf) }
+    IpcReadResult::Data(out)
+  } else {
+    unsafe { ptr_free(buf) }
+    if n == -2 {
+      IpcReadResult::Timeout
+    } else if n == 0 {
+      IpcReadResult::Eof
+    } else {
+      IpcReadResult::Error
+    }
+  }
+}
+
+pub fn lc_ipc_retain_handle(handle : Int64) -> Unit {
+  if handle > 0L {
+    unsafe { lc_ipc_retain(handle) }
+  }
+}
+
+pub fn lc_ipc_release_handle(handle : Int64) -> Unit {
+  if handle > 0L {
+    unsafe { lc_ipc_release(handle) }
+  }
+}
+
+pub fn lc_ipc_shutdown_handle(handle : Int64) -> Unit {
+  if handle > 0L {
+    unsafe { lc_ipc_shutdown(handle) }
+  }
+}
+
+pub fn lc_ipc_close_handle(handle : Int64) -> Unit {
+  if handle > 0L {
+    unsafe { lc_ipc_close(handle) }
+  }
+}
+
+pub fn lc_ipc_set_sndbuf_bytes(handle : Int64, bytes : Int) -> Bool {
+  if handle <= 0L || bytes <= 0 {
+    return false
+  }
+  unsafe { lc_ipc_set_sndbuf(handle, bytes) == 0 }
+}
+
+pub fn lc_ipc_unix_listen_path(path : String) -> Int64 {
+  if path == "" || path.contains("\u{0}") {
+    return -1L
+  }
+  let fd = unsafe { lc_ipc_unix_listen(path.as_cstr()) }
+  let _ = path.length()
+  fd
+}
+
+pub fn lc_ipc_unix_accept_fd(server_fd : Int64, timeout_ms : Int) -> Int64 {
+  if server_fd <= 0L {
+    return -1L
+  }
+  unsafe { lc_ipc_unix_accept(server_fd, timeout_ms) }
+}
+
+fn lc_read_host_env(name : String) -> String {
+  if name == "" || name.contains("\u{0}") {
+    return ""
+  }
+  let cap = 4096
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let n = unsafe { lc_host_env(name.as_cstr(), buf, cap) }
+  let _ = name.length()
+  let out = if n > 0 {
+    unsafe { bytes_from_ptr(buf, n) }.to_string()
+  } else {
+    ""
+  }
+  unsafe { ptr_free(buf) }
+  out
+}
+
+fn lc_read_host_exe_path() -> String {
+  let cap = 4096
+  let buf = unsafe { ptr_alloc(cap.to_int64()) }
+  let n = unsafe { lc_host_exe_path(buf, cap) }
+  let out = if n > 0 {
+    unsafe { bytes_from_ptr(buf, n) }.to_string()
+  } else {
+    ""
+  }
+  unsafe { ptr_free(buf) }
+  out
+}
+
+/// 0 = missing/error, 1 = regular file, 2 = directory.
+fn lc_read_host_path_kind(path : String) -> Int {
+  if path == "" || path.contains("\u{0}") {
+    return 0
+  }
+  let kind = unsafe { lc_host_path_kind(path.as_cstr()) }
+  let _ = path.length()
+  kind
+}
+
+// ---------------------------------------------------------------------------
+// Path, anti-masquerade, and readiness helpers (1:1 with `computer-use-paths.ts`
+// and `live-control-windows.ts`).
+
+fn lc_path_base_lower(file_path : String) -> String {
+  let trimmed = file_path.trim()
+  let n = trimmed.length()
+  let mut last_sep = -1
+  let mut i = 0
+  while i < n {
+    let c = trimmed.code_unit_at(i)
+    if c == 47 || c == 92 {
+      last_sep = i
+    }
+    i = i + 1
+  }
+  let base = if last_sep >= 0 { trimmed.slice(last_sep + 1, n) } else { trimmed }
+  ascii_lower(base)
+}
+
+/// Rejects legacy Cua Driver executables (including suffixed variants such as `CUA-DRIVER-x64.EXE`)
+/// so they can never be masqueraded as the Windows QCC daemon.
+pub fn is_cua_driver_path(file_path : String) -> Bool {
+  let b = lc_path_base_lower(file_path)
+  b == "cua-driver.exe" ||
+  b == "cua-driver-uia.exe" ||
+  b == "cua-cursor-theme.exe" ||
+  b.starts_with("cua-driver") ||
+  b.starts_with("cua-cursor-theme")
+}
+
+/// Strict allowlist for Windows QCC daemon binary names: accepts ONLY canonical `comma-qcc-driver.exe`
+/// (case-insensitive) and rejects all legacy `cua-driver*` or arbitrary binaries.
+pub fn is_allowed_windows_driver_path(file_path : String) -> Bool {
+  if is_cua_driver_path(file_path) {
+    return false
+  }
+  lc_path_base_lower(file_path) == WINDOWS_LIVE_CONTROL_DRIVER_NAME
+}
+
+/// Local Windows Named Pipe path check: accepts ONLY `\\.\pipe\<[A-Za-z0-9._-]+>` (len <= 250).
+pub fn is_valid_windows_pipe_path(value : String) -> Bool {
+  let trimmed = value.trim()
+  let n = trimmed.length()
+  if n < 10 || n > 250 {
+    return false
+  }
+  if !trimmed.starts_with("\\\\.\\pipe\\") {
+    return false
+  }
+  let mut i = 9
+  while i < n {
+    let c = trimmed.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 48 && c <= 57) ||
+    c == 46 ||
+    c == 95 ||
+    c == 45
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Normalizes a Windows Named Pipe endpoint key (case-insensitive on Windows).
+pub fn normalize_windows_pipe_endpoint(pipe_path : String) -> String {
+  ascii_lower(pipe_path.trim())
+}
+
+fn lc_safe_runtime_namespace(value : String) -> String {
+  let trimmed = value.trim()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < trimmed.length() {
+    let c = trimmed.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 48 && c <= 57) ||
+    c == 64 ||
+    c == 45 ||
+    c == 95 ||
+    c == 46
+    if ok {
+      sb.write_byte((c & 0xFF).to_byte())
+    } else {
+      sb.write_char('_')
+    }
+    i = i + 1
+  }
+  let raw = sb.to_string()
+  let mut start = 0
+  while start < raw.length() && raw.code_unit_at(start) == 46 {
+    start = start + 1
+  }
+  let mut end = raw.length()
+  while end > start && raw.code_unit_at(end - 1) == 46 {
+    end = end - 1
+  }
+  raw.slice(start, end)
+}
+
+fn lc_trim_label_edges(s : String) -> String {
+  let mut start = 0
+  while start < s.length() {
+    let c = s.code_unit_at(start)
+    if c == 64 || c == 45 || c == 95 || c == 46 {
+      start = start + 1
+    } else {
+      break
+    }
+  }
+  let mut end = s.length()
+  while end > start {
+    let c = s.code_unit_at(end - 1)
+    if c == 64 || c == 45 || c == 95 || c == 46 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  s.slice(start, end)
+}
+
+pub fn computer_use_socket_identity(runtime_namespace : String, runtime_root : String) -> String {
+  let mut root = runtime_root.trim()
+  if root == "" {
+    let ns = runtime_namespace.trim()
+    if ns == "" {
+      return ""
+    }
+    root = "namespace:" + ns
+  } else {
+    root = normalize_path_for_platform(root, fs::is_windows())
+  }
+  let mut label = lc_trim_label_edges(lc_safe_runtime_namespace(runtime_namespace))
+  if label == "" {
+    label = "comma"
+  }
+  if label.length() > 12 {
+    label = label.slice(0, 12)
+  }
+  let digest = crypto::sha256_hex(root.to_bytes()).slice(0, 16)
+  label + "-" + digest
+}
+
+fn lc_env_get_ci(env : Map[String, String], name : String) -> String {
+  match env.get(name) {
+    Some(v) => return v
+    None => ()
+  }
+  let target = ascii_upper(name)
+  for k in env.keys() {
+    if ascii_upper(k) == target {
+      match env.get(k) {
+        Some(v) => return v
+        None => ()
+      }
+    }
+  }
+  ""
+}
+
+fn lc_sanitize_pipe_segment(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 48 && c <= 57) ||
+    c == 46 ||
+    c == 95 ||
+    c == 45
+    if ok {
+      sb.write_byte((c & 0xFF).to_byte())
+    } else {
+      sb.write_char('_')
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+pub fn windows_live_control_pipe_path_for_runtime(
+  runtime_namespace : String,
+  runtime_root : String,
+  user_sid : String,
+  env : Map[String, String],
+) -> String {
+  let sid = if user_sid.trim() != "" {
+    user_sid.trim()
+  } else {
+    lc_env_get_ci(env, "COMMA_QCC_USER_SID").trim()
+  }
+  let user_key = if sid != "" {
+    "sid:" + sid
+  } else {
+    "user:" +
+    lc_env_get_ci(env, "USERDOMAIN").trim() +
+    "\\" +
+    lc_env_get_ci(env, "USERNAME").trim() +
+    "|" +
+    lc_env_get_ci(env, "USERPROFILE").trim()
+  }
+  let user_hash = crypto::sha256_hex(user_key.to_bytes()).slice(0, 12)
+  let raw_id = computer_use_socket_identity(runtime_namespace, runtime_root)
+  let safe_id = lc_sanitize_pipe_segment(if raw_id == "" { "default" } else { raw_id })
+  WINDOWS_LIVE_CONTROL_PIPE_PREFIX + user_hash + "-" + safe_id
+}
+
+pub fn computer_use_socket_path_for_runtime(
+  runtime_namespace : String,
+  runtime_root : String,
+  temp_root : String,
+) -> String {
+  let tr = normalize_posix_path(if temp_root.trim() == "" { "/tmp" } else { temp_root.trim() })
+  let identity = computer_use_socket_identity(runtime_namespace, runtime_root)
+  let file_name = if identity == "" { COMPUTER_USE_SOCKET_FILE_NAME } else { identity + ".sock" }
+  let path = join_for_platform(join_for_platform(tr, COMPUTER_USE_SOCKET_DIRECTORY_NAME, false), file_name, false)
+  if path.length() + 1 <= COMPUTER_USE_SOCKET_PATH_MAX_BYTES {
+    return path
+  }
+  let temp_id = crypto::sha256_hex(tr.to_bytes()).slice(0, 12)
+  join_for_platform(join_for_platform("/tmp", "comma-cu-" + temp_id, false), file_name, false)
+}
+
+pub struct WindowsLiveControlProbeOpts {
+  pub executable_path : String
+  pub station_dir : String
+  pub env : Map[String, String]
+  pub explicit_driver : String
+  pub explicit_pipe : String
+  pub allow_platform : Bool
+  pub has_live_control : Bool
+}
+
+pub fn default_windows_probe_opts() -> WindowsLiveControlProbeOpts {
+  WindowsLiveControlProbeOpts::{
+    executable_path: "",
+    station_dir: "",
+    env: Map::new(),
+    explicit_driver: "",
+    explicit_pipe: "",
+    allow_platform: os::os_name() == "windows",
+    has_live_control: os::os_name() == "windows",
+  }
+}
+
+fn lc_explicit_windows_driver(opts : WindowsLiveControlProbeOpts) -> String {
+  if opts.explicit_driver.trim() != "" {
+    opts.explicit_driver.trim()
+  } else {
+    lc_env_get_ci(opts.env, "COMMA_QCC_DRIVER").trim()
+  }
+}
+
+fn lc_explicit_windows_pipe(opts : WindowsLiveControlProbeOpts) -> String {
+  if opts.explicit_pipe.trim() != "" {
+    opts.explicit_pipe.trim()
+  } else {
+    lc_env_get_ci(opts.env, "COMMA_QCC_PIPE").trim()
+  }
+}
+
+/// Resolves the Windows QCC daemon executable (`COMMA_QCC_DRIVER`, bundled `native/windows/comma-qcc-driver.exe`,
+/// or `comma-qcc-driver.exe` beside the executable/stationDir). Accepts ONLY canonical `comma-qcc-driver.exe`
+/// and fails closed (`None`) when an explicit driver path is missing or rejected.
+pub fn resolve_windows_live_control_driver(opts : WindowsLiveControlProbeOpts) -> Option[String] {
+  if !opts.allow_platform {
+    return None
+  }
+  let explicit = lc_explicit_windows_driver(opts)
+  if explicit != "" {
+    if !is_allowed_windows_driver_path(explicit) {
+      return None
+    }
+    return if lc_read_host_path_kind(explicit) == 1 { Some(explicit) } else { None }
+  }
+  let is_win = fs::is_windows()
+  let candidates : Array[String] = []
+  let exe = opts.executable_path.trim()
+  if exe != "" {
+    let exe_dir = dirname_for_platform(exe, is_win)
+    candidates.push(
+      join_for_platform(
+        join_for_platform(join_for_platform(exe_dir, "native", is_win), "windows", is_win),
+        WINDOWS_LIVE_CONTROL_DRIVER_NAME,
+        is_win,
+      ),
+    )
+    candidates.push(join_for_platform(exe_dir, WINDOWS_LIVE_CONTROL_DRIVER_NAME, is_win))
+  }
+  if opts.station_dir.trim() != "" {
+    candidates.push(join_for_platform(opts.station_dir.trim(), WINDOWS_LIVE_CONTROL_DRIVER_NAME, is_win))
+  }
+  for c in candidates {
+    if is_allowed_windows_driver_path(c) && lc_read_host_path_kind(c) == 1 {
+      return Some(c)
+    }
+  }
+  None
+}
+
+/// Reports whether Windows Live Control is ready to advertise `live_control_tool: true`.
+/// Fail-closed rules:
+/// - Explicit driver configured but missing/rejected => ALWAYS `false` (even if an explicit pipe probes live).
+/// - Explicit pipe configured => MUST be a valid local pipe path AND live-probe reachable (even if a driver exists).
+/// - Otherwise => requires a valid bundled `comma-qcc-driver.exe`.
+pub fn windows_live_control_ready_with_probe(
+  opts : WindowsLiveControlProbeOpts,
+  probe_live : (String) -> Bool,
+) -> Bool {
+  if !opts.has_live_control || !opts.allow_platform {
+    return false
+  }
+  let explicit_driver = lc_explicit_windows_driver(opts)
+  if explicit_driver != "" {
+    match resolve_windows_live_control_driver(opts) {
+      Some(_) => ()
+      None => return false
+    }
+  }
+  let explicit_pipe = lc_explicit_windows_pipe(opts)
+  if explicit_pipe != "" {
+    if !is_valid_windows_pipe_path(explicit_pipe) {
+      return false
+    }
+    return probe_live(explicit_pipe)
+  }
+  match resolve_windows_live_control_driver(opts) {
+    Some(_) => true
+    None => false
+  }
+}
+
+pub fn windows_live_control_ready(opts : WindowsLiveControlProbeOpts) -> Bool {
+  windows_live_control_ready_with_probe(opts, fn(p) { lc_ipc_probe_path(p, 50) })
+}
+
+pub fn macos_live_control_ready_with_probe(
+  exe_path : String,
+  explicit_helper : String,
+  helper_name_env : String,
+  explicit_socket : String,
+  is_macos : Bool,
+  probe_live : (String) -> Bool,
+) -> Bool {
+  if !is_macos {
+    return false
+  }
+  let helper_exp = explicit_helper.trim()
+  if helper_exp != "" {
+    return lc_read_host_path_kind(helper_exp) == 2
+  }
+  let helper_name = if helper_name_env.trim() != "" {
+    helper_name_env.trim()
+  } else {
+    "Comma Computer Use.app"
+  }
+  if exe_path.trim() != "" {
+    let exe_dir = dirname_for_platform(exe_path.trim(), false)
+    let bundled = join_for_platform(
+      join_for_platform(join_for_platform(exe_dir, "native", false), "macos", false),
+      helper_name,
+      false,
+    )
+    if lc_read_host_path_kind(bundled) == 2 {
+      return true
+    }
+  }
+  let sock = explicit_socket.trim()
+  if sock != "" {
+    return probe_live(sock)
+  }
+  false
+}
+
+pub fn macos_live_control_ready_with_opts(
+  exe_path : String,
+  explicit_helper : String,
+  helper_name_env : String,
+  explicit_socket : String,
+  is_macos : Bool,
+) -> Bool {
+  macos_live_control_ready_with_probe(
+    exe_path,
+    explicit_helper,
+    helper_name_env,
+    explicit_socket,
+    is_macos,
+    fn(p) { lc_ipc_probe_path(p, 50) },
+  )
+}
+
+fn lc_merge_instance_env(base_env : Map[String, String], cfg : ConnectorConfig) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  for k in base_env.keys() {
+    match base_env.get(k) {
+      Some(v) => out.set(k, v)
+      None => ()
+    }
+  }
+  for pair in cfg.instance_env {
+    out.set(pair.0, pair.1)
+  }
+  out
+}
+
+fn lc_read_ambient_host_env() -> Map[String, String] {
+  let env : Map[String, String] = Map::new()
+  let keys : Array[String] = [
+    "COMMA_QCC_DRIVER",
+    "COMMA_QCC_PIPE",
+    "COMMA_QCC_USER_SID",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "COMMA_CUA_DRIVER",
+    "COMMA_COMPUTER_USE_HELPER_APP",
+    "SALIX_COMPUTER_USE_HELPER_APP",
+    "COMMA_COMPUTER_USE_HELPER_APP_NAME",
+    "COMMA_COMPUTER_USE_SOCKET_PATH",
+    "TMPDIR",
+  ]
+  for k in keys {
+    let v = lc_read_host_env(k)
+    if v != "" {
+      env.set(k, v)
+    }
+  }
+  env
+}
+
+/// Shared derived runtime endpoints & helper/driver paths computed from the exact instance
+/// `ConnectorConfig` (`runtime_namespace`, `runtime_root`, `computer_use_helper_app`, `instance_env`),
+/// NEVER keyed by `cfg.alias`. Mirrors `config.ts:243-283` and `connector.ts:455-478`.
+pub struct ResolvedInstanceLiveControl {
+  pub supported : Bool
+  pub is_windows_pipe : Bool
+  pub endpoint_key : String
+  pub pipe_or_socket_path : String
+  pub explicit_driver : String
+  pub explicit_pipe : String
+  pub explicit_helper : String
+  pub helper_app : String
+  pub explicit_socket : String
+  pub runtime_dir : String
+  pub helper_name_env : String
+}
+
+pub fn resolve_instance_live_control(
+  cfg : ConnectorConfig,
+  host_env : Map[String, String],
+  exe_path : String,
+  host_os : String,
+) -> ResolvedInstanceLiveControl {
+  let env = lc_merge_instance_env(host_env, cfg)
+  let is_win = host_os == "windows"
+  let rt_ns = cfg.runtime_namespace.trim()
+  let rt_root = cfg.runtime_root.trim()
+  let runtime_dir = if cfg.computer_use_runtime_path.trim() != "" {
+    cfg.computer_use_runtime_path.trim()
+  } else if rt_root != "" {
+    join_for_platform(rt_root, "computer-use", is_win)
+  } else {
+    ""
+  }
+  if host_os == "windows" {
+    let explicit_driver = if cfg.live_control_driver_path.trim() != "" {
+      cfg.live_control_driver_path.trim()
+    } else {
+      lc_env_get_ci(env, "COMMA_QCC_DRIVER").trim()
+    }
+    let explicit_pipe = if cfg.live_control_pipe_path.trim() != "" {
+      cfg.live_control_pipe_path.trim()
+    } else {
+      lc_env_get_ci(env, "COMMA_QCC_PIPE").trim()
+    }
+    let pipe_path = if explicit_pipe != "" {
+      explicit_pipe
+    } else {
+      windows_live_control_pipe_path_for_runtime(rt_ns, rt_root, "", env)
+    }
+    return ResolvedInstanceLiveControl::{
+      supported: true,
+      is_windows_pipe: true,
+      endpoint_key: normalize_windows_pipe_endpoint(pipe_path),
+      pipe_or_socket_path: pipe_path,
+      explicit_driver: explicit_driver,
+      explicit_pipe: explicit_pipe,
+      explicit_helper: "",
+      helper_app: "",
+      explicit_socket: "",
+      runtime_dir: runtime_dir,
+      helper_name_env: "",
+    }
+  }
+  if host_os == "macos" {
+    let explicit_sock = if cfg.computer_use_socket_path.trim() != "" {
+      cfg.computer_use_socket_path.trim()
+    } else {
+      lc_env_get_ci(env, "COMMA_COMPUTER_USE_SOCKET_PATH").trim()
+    }
+    let tmp = lc_env_get_ci(env, "TMPDIR").trim()
+    let sock_path = if explicit_sock != "" {
+      explicit_sock
+    } else {
+      computer_use_socket_path_for_runtime(rt_ns, rt_root, if tmp == "" { "/tmp" } else { tmp })
+    }
+    let explicit_helper = if cfg.computer_use_helper_app.trim() != "" {
+      cfg.computer_use_helper_app.trim()
+    } else {
+      lc_env_get_ci(env, "COMMA_COMPUTER_USE_HELPER_APP").trim()
+    }
+    let helper_name_env = lc_env_get_ci(env, "COMMA_COMPUTER_USE_HELPER_APP_NAME").trim()
+    let app_name = if helper_name_env == "" { "Comma Computer Use.app" } else { helper_name_env }
+    let helper_app = if explicit_helper != "" {
+      explicit_helper
+    } else if exe_path.trim() != "" {
+      join_for_platform(
+        join_for_platform(join_for_platform(dirname_for_platform(exe_path.trim(), false), "native", false), "macos", false),
+        app_name,
+        false,
+      )
+    } else {
+      ""
+    }
+    return ResolvedInstanceLiveControl::{
+      supported: true,
+      is_windows_pipe: false,
+      endpoint_key: sock_path.trim(),
+      pipe_or_socket_path: sock_path,
+      explicit_driver: "",
+      explicit_pipe: "",
+      explicit_helper: explicit_helper,
+      helper_app: helper_app,
+      explicit_socket: explicit_sock,
+      runtime_dir: runtime_dir,
+      helper_name_env: helper_name_env,
+    }
+  }
+  ResolvedInstanceLiveControl::{
+    supported: false,
+    is_windows_pipe: false,
+    endpoint_key: "",
+    pipe_or_socket_path: "",
+    explicit_driver: "",
+    explicit_pipe: "",
+    explicit_helper: "",
+    helper_app: "",
+    explicit_socket: "",
+    runtime_dir: runtime_dir,
+    helper_name_env: "",
+  }
+}
+
+pub fn host_live_control_ready_for_config_with_env(
+  cfg : ConnectorConfig,
+  host_env : Map[String, String],
+  exe_path : String,
+  host_os : String,
+  probe_live : (String) -> Bool,
+) -> Bool {
+  let env = lc_merge_instance_env(host_env, cfg)
+  let resolved = resolve_instance_live_control(cfg, host_env, exe_path, host_os)
+  if !resolved.supported {
+    return false
+  }
+  if resolved.is_windows_pipe {
+    let opts = WindowsLiveControlProbeOpts::{
+      executable_path: exe_path,
+      station_dir: "",
+      env: env,
+      explicit_driver: resolved.explicit_driver,
+      explicit_pipe: resolved.explicit_pipe,
+      allow_platform: true,
+      has_live_control: true,
+    }
+    return windows_live_control_ready_with_probe(opts, probe_live)
+  }
+  macos_live_control_ready_with_probe(
+    exe_path,
+    resolved.explicit_helper,
+    resolved.helper_name_env,
+    resolved.explicit_socket,
+    true,
+    probe_live,
+  )
+}
+
+/// World-free live-control capability probe sharing exact instance config derivation with runtime `open`.
+pub fn host_live_control_ready_for_config(cfg : ConnectorConfig) -> Bool {
+  host_live_control_ready_for_config_with_env(
+    cfg,
+    lc_read_ambient_host_env(),
+    lc_read_host_exe_path(),
+    os::os_name(),
+    fn(p) { lc_ipc_probe_path(p, 50) },
+  )
+}
+
+pub fn host_live_control_ready() -> Bool {
+  host_live_control_ready_for_config(default_connector_config())
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide refcounted LiveControlDaemonManager + occupied endpoint registry.
+// Lock hierarchy (strict, acyclic):
+//   entry.lock -> manager.entries -> entry.state
+// Blocking I/O (child kill/wait, macOS shutdown) ALWAYS executes outside all locks.
+
+struct SharedDaemonState {
+  mut auth_token : String
+  holders : Map[Int, Bool]
+  mut spawned : Option[proc::Child]
+  mut spawned_exited : Bool
+  mut macos_launched : Bool
+}
+
+struct SharedDaemonEntry {
+  entry_uid : Int
+  key : String
+  lock : Mutex[Unit]
+  state : Mutex[SharedDaemonState]
+}
+
+pub struct LiveControlDaemonManager {
+  entries : Mutex[Map[String, SharedDaemonEntry]]
+  occupied : Mutex[Map[String, Bool]]
+  next_holder_id : AtomicInt
+  next_entry_id : AtomicInt
+}
+
+pub fn live_control_daemon_manager_new() -> LiveControlDaemonManager {
+  LiveControlDaemonManager::{
+    entries: Mutex::new(Map::new()),
+    occupied: Mutex::new(Map::new()),
+    next_holder_id: AtomicInt::new(1),
+    next_entry_id: AtomicInt::new(1),
+  }
+}
+
+let DEFAULT_LC_MANAGER : LiveControlDaemonManager = live_control_daemon_manager_new()
+
+pub fn default_live_control_manager() -> LiveControlDaemonManager {
+  DEFAULT_LC_MANAGER
+}
+
+fn LiveControlDaemonManager::try_occupy(self : LiveControlDaemonManager, key : String) -> Bool {
+  self.occupied.with_lock(fn(m) {
+    match m.get(key) {
+      Some(true) => false
+      _ => {
+        m.set(key, true)
+        true
+      }
+    }
+  })
+}
+
+fn LiveControlDaemonManager::release_occupied(self : LiveControlDaemonManager, key : String) -> Unit {
+  self.occupied.with_lock(fn(m) {
+    let _ = m.remove(key)
+  })
+}
+
+pub fn LiveControlDaemonManager::is_occupied(self : LiveControlDaemonManager, key : String) -> Bool {
+  self.occupied.with_lock(fn(m) { m.get(key) is Some(true) })
+}
+
+pub fn LiveControlDaemonManager::entry_count(self : LiveControlDaemonManager) -> Int {
+  self.entries.with_lock(fn(m) { m.length() })
+}
+
+struct DaemonLease {
+  manager : LiveControlDaemonManager
+  entry : SharedDaemonEntry
+  holder_id : Int
+  released : AtomicInt
+}
+
+fn LiveControlDaemonManager::acquire_lease(
+  self : LiveControlDaemonManager,
+  normalized_endpoint : String,
+) -> DaemonLease {
+  let hid = self.next_holder_id.fetch_add(1)
+  // Atomically find/create entry AND register holder while holding `self.entries`,
+  // eliminating any TOCTOU window against a concurrent last-holder release.
+  let entry = self.entries.with_lock(fn(m) {
+    let e = match m.get(normalized_endpoint) {
+      Some(existing) => existing
+      None => {
+        let created = SharedDaemonEntry::{
+          entry_uid: self.next_entry_id.fetch_add(1),
+          key: normalized_endpoint,
+          lock: Mutex::new(()),
+          state: Mutex::new(
+            SharedDaemonState::{
+              auth_token: "",
+              holders: Map::new(),
+              spawned: None,
+              spawned_exited: false,
+              macos_launched: false,
+            },
+          ),
+        }
+        m.set(normalized_endpoint, created)
+        created
+      }
+    }
+    e.state.with_lock(fn(st) { st.holders.set(hid, true) })
+    e
+  })
+  DaemonLease::{ manager: self, entry: entry, holder_id: hid, released: AtomicInt::new(0) }
+}
+
+fn DaemonLease::auth_token(self : DaemonLease, w : World) -> String {
+  self.entry.state.with_lock(fn(st) {
+    if st.auth_token != "" {
+      st.auth_token
+    } else {
+      let tok = match rand::random_hex(w, 32) {
+        Ok(h) if h.length() >= 32 => h
+        _ => crypto::sha256_hex(("lc-fallback-" + os::pid(w).to_string() + "-" + self.holder_id.to_string()).to_bytes())
+      }
+      st.auth_token = tok
+      tok
+    }
+  })
+}
+
+fn DaemonLease::holder_count(self : DaemonLease) -> Int {
+  self.entry.state.with_lock(fn(st) { st.holders.length() })
+}
+
+fn DaemonLease::release_if_last(self : DaemonLease, w : World, is_windows_pipe : Bool, socket_path : String) -> Unit {
+  self.release_if_last_with_macos_shutdown(w, is_windows_pipe, socket_path, false)
+}
+
+fn DaemonLease::release_if_last_with_macos_shutdown(
+  self : DaemonLease,
+  w : World,
+  is_windows_pipe : Bool,
+  socket_path : String,
+  force_macos_shutdown : Bool,
+) -> Unit {
+  if self.released.fetch_add(1) != 0 {
+    return
+  }
+  // Fast path: decrement holder count under lightweight registry/state locks ONLY so a non-final
+  // holder never blocks behind another workspace's slow daemon startup/hello I/O on `entry.lock`.
+  let was_last = self.manager.entries.with_lock(fn(_) {
+    self.entry.state.with_lock(fn(st) {
+      let existed = st.holders.get(self.holder_id) is Some(_)
+      st.holders.remove(self.holder_id)
+      existed && st.holders.length() == 0
+    })
+  })
+  if !was_last {
+    return
+  }
+  // Slow path (last holder only): serialize against any in-flight startup on `entry.lock`, then
+  // re-verify `holders` under `entry.lock -> manager.entries -> entry.state` in case a new workspace joined.
+  let (should_stop, child_opt, macos_launched, tok) = self.entry.lock.with_lock(fn(_) {
+    self.manager.entries.with_lock(fn(m) {
+      let res = self.entry.state.with_lock(fn(st) {
+        if st.holders.length() > 0 {
+          (false, None, false, "")
+        } else {
+          let c = st.spawned
+          let m_launched = st.macos_launched
+          let t = st.auth_token
+          st.auth_token = ""
+          st.spawned = None
+          st.spawned_exited = true
+          st.macos_launched = false
+          (true, c, m_launched, t)
+        }
+      })
+      if res.0 {
+        match m.get(self.entry.key) {
+          Some(cur) if cur.entry_uid == self.entry.entry_uid => {
+            let _ = m.remove(self.entry.key)
+          }
+          _ => ()
+        }
+      }
+      res
+    })
+  })
+  if !should_stop {
+    return
+  }
+  // Execute blocking teardown outside all registry/entry locks.
+  match child_opt {
+    Some(c) => {
+      kill_child_tree_force(w, c)
+      let _ = proc::child_wait_timeout(w, c, 2000)
+      proc::child_close(w, c)
+    }
+    None => {
+      if (macos_launched || force_macos_shutdown) && !is_windows_pipe && socket_path != "" && tok != "" {
+        lc_send_macos_shutdown(w, socket_path, tok)
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// macOS helper control commands (`hello` / `shutdown`) over Unix socket,
+// strictly bounded by one monotonic deadline and cancellable via `stop`.
+
+fn lc_clamp_slice_i32(rem_ms : Int64, max_ms : Int) -> Int {
+  if rem_ms <= 0L {
+    0
+  } else if rem_ms > max_ms.to_int64() {
+    max_ms
+  } else {
+    rem_ms.to_int()
+  }
+}
+
+fn lc_send_macos_control(
+  w : World,
+  socket_path : String,
+  control : String,
+  auth_token : String,
+  timeout_ms : Int64,
+  stop : AtomicInt,
+  cancel : AtomicInt,
+) -> Option[json::JsonValue] {
+  if stop.load() != 0 || cancel.load() != 0 || timeout_ms <= 0L {
+    return None
+  }
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  let mut fd = -1L
+  while true {
+    if stop.load() != 0 || cancel.load() != 0 {
+      return None
+    }
+    let rem = deadline - proc::monotonic_ms(w)
+    if rem <= 0L {
+      return None
+    }
+    let slice = lc_clamp_slice_i32(rem, 50)
+    let r = lc_ipc_connect_path(socket_path, slice)
+    if r > 0L {
+      fd = r
+      break
+    }
+    if r != -2L {
+      return None
+    }
+  }
+  if fd <= 0L {
+    return None
+  }
+  if stop.load() != 0 || cancel.load() != 0 {
+    lc_ipc_release_handle(fd)
+    return None
+  }
+  let req = json::JsonValue::JObj([
+    json::field("control", json::JsonValue::JStr(control)),
+    json::field("auth_token", json::JsonValue::JStr(auth_token)),
+  ])
+  let line = host_runtime::stringify_ecma_json(req) + "\n"
+  let write_ms = lc_clamp_slice_i32(deadline - proc::monotonic_ms(w), 2000)
+  if write_ms <= 0 || lc_ipc_write_bytes_timeout(fd, line.to_bytes(), write_ms) != 0 {
+    lc_ipc_release_handle(fd)
+    return None
+  }
+  let sb = StringBuilder::new()
+  let mut result : Option[json::JsonValue] = None
+  while true {
+    if stop.load() != 0 || cancel.load() != 0 {
+      break
+    }
+    let rem = deadline - proc::monotonic_ms(w)
+    if rem <= 0L {
+      break
+    }
+    let slice = lc_clamp_slice_i32(rem, 50)
+    match lc_ipc_read_some(fd, 8192, slice) {
+      IpcReadResult::Data(chunk) => {
+        sb.write_bytes(chunk)
+        let text = sb.to_string()
+        let nl = text.index_of("\n")
+        if nl >= 0 {
+          let first = text.slice(0, nl).trim()
+          match json::parse(first) {
+            Ok(v) => {
+              result = Some(v)
+              break
+            }
+            Err(_) => break
+          }
+        }
+        if text.length() > 65536 {
+          break
+        }
+      }
+      IpcReadResult::Timeout => ()
+      IpcReadResult::Eof => {
+        let text = sb.to_string().trim()
+        if text != "" {
+          match json::parse(text) {
+            Ok(v) => result = Some(v)
+            Err(_) => ()
+          }
+        }
+        break
+      }
+      IpcReadResult::Error => break
+    }
+  }
+  lc_ipc_release_handle(fd)
+  result
+}
+
+pub fn lc_macos_hello_probe(
+  w : World,
+  socket_path : String,
+  auth_token : String,
+  timeout_ms : Int64,
+  stop : AtomicInt,
+  cancel : AtomicInt,
+) -> Bool {
+  match lc_send_macos_control(w, socket_path, "hello", auth_token, timeout_ms, stop, cancel) {
+    Some(v) => {
+      let target = match json_get_field(v, "kind") {
+        Some(json::JsonValue::JStr(k)) if k == "final" => {
+          match json_get_field(v, "response") {
+            Some(r) => r
+            None => v
+          }
+        }
+        _ => v
+      }
+      let ok = match json_get_field(target, "ok") {
+        Some(json::JsonValue::JBool(b)) => b
+        _ => false
+      }
+      let msg = match json_get_field(target, "message") {
+        Some(json::JsonValue::JStr(s)) => s.trim()
+        _ => ""
+      }
+      ok && msg == COMPUTER_USE_HELLO_MESSAGE
+    }
+    None => false
+  }
+}
+
+fn lc_send_macos_shutdown(w : World, socket_path : String, auth_token : String) -> Unit {
+  let never = AtomicInt::new(0)
+  if lc_macos_hello_probe(w, socket_path, auth_token, 1000L, never, never) {
+    let _ = lc_send_macos_control(w, socket_path, "shutdown", auth_token, 1000L, never, never)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// User takeover / DesktopScreenControl interface (1:1 with `live-control.ts`
+// and `connector.ts:438-446,480-484`).
+
+let DESKTOP_CONTROL_HISTORY_CAP : Int = 128
+
+struct DesktopControlState {
+  mut next_watcher_id : Int
+  watchers : Map[Int, LiveControlHandle]
+  cu_watchers : Map[Int, ComputerUseHandle]
+  active_sessions : Map[String, Bool]
+  touched_sessions : Array[String]
+  ended_sessions : Array[String]
+}
+
+pub struct DesktopControlHandle {
+  held_flag : AtomicInt
+  state : Mutex[DesktopControlState]
+}
+
+pub fn desktop_control_handle_new() -> DesktopControlHandle {
+  DesktopControlHandle::{
+    held_flag: AtomicInt::new(0),
+    state: Mutex::new(
+      DesktopControlState::{
+        next_watcher_id: 1,
+        watchers: Map::new(),
+        cu_watchers: Map::new(),
+        active_sessions: Map::new(),
+        touched_sessions: [],
+        ended_sessions: [],
+      },
+    ),
+  }
+}
+
+let DEFAULT_DESKTOP_CONTROL : DesktopControlHandle = desktop_control_handle_new()
+
+/// Process-wide shared desktop takeover controller wired into all Station connector instances
+/// (mirroring Node `ScreenHelpersService.layer`).
+pub fn default_desktop_control() -> DesktopControlHandle {
+  DEFAULT_DESKTOP_CONTROL
+}
+
+pub fn DesktopControlHandle::is_held(self : DesktopControlHandle) -> Bool {
+  self.held_flag.load() != 0
+}
+
+pub fn DesktopControlHandle::set_held(self : DesktopControlHandle, held : Bool) -> Unit {
+  self.held_flag.store(if held { 1 } else { 0 })
+  let (lc_targets, cu_targets) = self.state.with_lock(fn(st) {
+    let lc_out : Array[LiveControlHandle] = []
+    if held {
+      for k in st.watchers.keys() {
+        match st.watchers.get(k) {
+          Some(h) => lc_out.push(h)
+          None => ()
+        }
+      }
+    }
+    let cu_out : Array[ComputerUseHandle] = []
+    for k in st.cu_watchers.keys() {
+      match st.cu_watchers.get(k) {
+        Some(h) => cu_out.push(h)
+        None => ()
+      }
+    }
+    (lc_out.to_imm(), cu_out.to_imm())
+  })
+  for h in lc_targets {
+    h.on_user_takeover()
+  }
+  for h in cu_targets {
+    h.on_hold_changed(held)
+  }
+}
+
+fn DesktopControlHandle::watch_hold(self : DesktopControlHandle, h : LiveControlHandle) -> Int {
+  self.state.with_lock(fn(st) {
+    let id = st.next_watcher_id
+    st.next_watcher_id = id + 1
+    st.watchers.set(id, h)
+    id
+  })
+}
+
+fn DesktopControlHandle::unwatch_hold(self : DesktopControlHandle, watcher_id : Int) -> Unit {
+  if watcher_id <= 0 {
+    return
+  }
+  self.state.with_lock(fn(st) {
+    let _ = st.watchers.remove(watcher_id)
+  })
+}
+
+fn DesktopControlHandle::watch_cu_hold(self : DesktopControlHandle, h : ComputerUseHandle) -> Int {
+  self.state.with_lock(fn(st) {
+    let id = st.next_watcher_id
+    st.next_watcher_id = id + 1
+    st.cu_watchers.set(id, h)
+    id
+  })
+}
+
+fn DesktopControlHandle::unwatch_cu_hold(self : DesktopControlHandle, watcher_id : Int) -> Unit {
+  if watcher_id <= 0 {
+    return
+  }
+  self.state.with_lock(fn(st) {
+    let _ = st.cu_watchers.remove(watcher_id)
+  })
+}
+
+fn dc_record_bounded_unique(arr : Array[String], session_id : String, cap : Int) -> Unit {
+  if session_id == "" {
+    return
+  }
+  for existing in arr {
+    if existing == session_id {
+      return
+    }
+  }
+  while arr.length() >= cap && arr.length() > 0 {
+    let _ = arr.remove(0)
+  }
+  arr.push(session_id)
+}
+
+pub fn DesktopControlHandle::touch_agent(self : DesktopControlHandle, session_id : String) -> Unit {
+  if session_id == "" {
+    return
+  }
+  self.state.with_lock(fn(st) {
+    st.active_sessions.set(session_id, true)
+    dc_record_bounded_unique(st.touched_sessions, session_id, DESKTOP_CONTROL_HISTORY_CAP)
+  })
+}
+
+pub fn DesktopControlHandle::end_agent(self : DesktopControlHandle, session_id : String) -> Unit {
+  if session_id == "" {
+    return
+  }
+  self.state.with_lock(fn(st) {
+    let _ = st.active_sessions.remove(session_id)
+    dc_record_bounded_unique(st.ended_sessions, session_id, DESKTOP_CONTROL_HISTORY_CAP)
+  })
+}
+
+pub fn DesktopControlHandle::touched_sessions(self : DesktopControlHandle) -> Array[String] {
+  self.state.with_lock(fn(st) {
+    let out : Array[String] = []
+    for s in st.touched_sessions {
+      out.push(s)
+    }
+    out
+  })
+}
+
+pub fn DesktopControlHandle::ended_sessions(self : DesktopControlHandle) -> Array[String] {
+  self.state.with_lock(fn(st) {
+    let out : Array[String] = []
+    for s in st.ended_sessions {
+      out.push(s)
+    }
+    out
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Transport configuration (Auto production mode + deterministic test mode).
+
+pub struct LiveControlTimeouts {
+  pub open_ms : Int64
+  pub frame_ms : Int64
+  pub act_ms : Int64
+  pub batch_act_ms : Int64
+  pub cancel_ms : Int64
+  pub close_ms : Int64
+  pub daemon_start_ms : Int64
+}
+
+pub fn default_live_control_timeouts() -> LiveControlTimeouts {
+  LiveControlTimeouts::{
+    open_ms: LC_DEFAULT_OPEN_TIMEOUT_MS,
+    frame_ms: LC_DEFAULT_FRAME_TIMEOUT_MS,
+    act_ms: LC_DEFAULT_ACT_TIMEOUT_MS,
+    batch_act_ms: LC_DEFAULT_BATCH_ACT_TIMEOUT_MS,
+    cancel_ms: LC_DEFAULT_CANCEL_TIMEOUT_MS,
+    close_ms: LC_DEFAULT_CLOSE_TIMEOUT_MS,
+    daemon_start_ms: LC_DEFAULT_DAEMON_START_TIMEOUT_MS,
+  }
+}
+
+pub struct LiveControlTestConfig {
+  pub supported : Bool
+  pub is_windows_pipe : Bool
+  pub endpoint : String
+  pub connect_path : String
+  pub executable_path : String
+  pub station_dir : String
+  pub explicit_driver : String
+  pub explicit_pipe : String
+  pub runtime_dir : String
+  pub env_pairs : ImmArray[(String, String)]
+  pub skip_ensure_daemon : Bool
+  pub fail_ensure_daemon : Bool
+  pub static_auth_token : String
+  pub timeouts : LiveControlTimeouts
+}
+
+pub fn default_live_control_test_config(endpoint : String) -> LiveControlTestConfig {
+  let empty_env : Array[(String, String)] = []
+  LiveControlTestConfig::{
+    supported: true,
+    is_windows_pipe: false,
+    endpoint: endpoint,
+    connect_path: endpoint,
+    executable_path: "",
+    station_dir: "",
+    explicit_driver: "",
+    explicit_pipe: "",
+    runtime_dir: "",
+    env_pairs: empty_env.to_imm(),
+    skip_ensure_daemon: true,
+    fail_ensure_daemon: false,
+    static_auth_token: "",
+    timeouts: default_live_control_timeouts(),
+  }
+}
+
+struct ResolvedTransport {
+  supported : Bool
+  is_windows_pipe : Bool
+  endpoint_key : String
+  pipe_or_socket_path : String
+  connect_path : String
+  executable_path : String
+  station_dir : String
+  explicit_driver : String
+  explicit_pipe : String
+  helper_app : String
+  runtime_dir : String
+  env : Map[String, String]
+  skip_ensure_daemon : Bool
+  fail_ensure_daemon : Bool
+  static_auth_token : String
+  timeouts : LiveControlTimeouts
+}
+
+fn resolve_auto_transport(w : World, cfg : ConnectorConfig) -> ResolvedTransport {
+  let host_os = os::os_name()
+  let host_env : Map[String, String] = Map::new()
+  for pair in os::environ(w) {
+    host_env.set(pair.0, pair.1)
+  }
+  let merged_env = lc_merge_instance_env(host_env, cfg)
+  let exe_path = lc_read_host_exe_path()
+  let inst = resolve_instance_live_control(cfg, host_env, exe_path, host_os)
+  ResolvedTransport::{
+    supported: inst.supported,
+    is_windows_pipe: inst.is_windows_pipe,
+    endpoint_key: inst.endpoint_key,
+    pipe_or_socket_path: inst.pipe_or_socket_path,
+    connect_path: inst.pipe_or_socket_path,
+    executable_path: exe_path,
+    station_dir: "",
+    explicit_driver: inst.explicit_driver,
+    explicit_pipe: inst.explicit_pipe,
+    helper_app: inst.helper_app,
+    runtime_dir: inst.runtime_dir,
+    env: merged_env,
+    skip_ensure_daemon: false,
+    fail_ensure_daemon: false,
+    static_auth_token: "",
+    timeouts: default_live_control_timeouts(),
+  }
+}
+
+fn resolve_test_transport(tc : LiveControlTestConfig) -> ResolvedTransport {
+  let key = if tc.is_windows_pipe {
+    normalize_windows_pipe_endpoint(tc.endpoint)
+  } else {
+    tc.endpoint.trim()
+  }
+  let conn_path = if tc.connect_path.trim() != "" { tc.connect_path.trim() } else { tc.endpoint.trim() }
+  let env : Map[String, String] = Map::new()
+  for pair in tc.env_pairs {
+    env.set(pair.0, pair.1)
+  }
+  ResolvedTransport::{
+    supported: tc.supported,
+    is_windows_pipe: tc.is_windows_pipe,
+    endpoint_key: key,
+    pipe_or_socket_path: tc.endpoint.trim(),
+    connect_path: conn_path,
+    executable_path: tc.executable_path,
+    station_dir: tc.station_dir,
+    explicit_driver: tc.explicit_driver,
+    explicit_pipe: tc.explicit_pipe,
+    helper_app: "",
+    runtime_dir: tc.runtime_dir,
+    env: env,
+    skip_ensure_daemon: tc.skip_ensure_daemon,
+    fail_ensure_daemon: tc.fail_ensure_daemon,
+    static_auth_token: tc.static_auth_token,
+    timeouts: tc.timeouts,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Daemon startup (`ensure_daemon`) for Windows QCC Named Pipe and macOS Helper.
+// Strictly honors monotonic deadline + `stop` / `cancel` signals.
+
+fn ensure_windows_daemon(
+  w : World,
+  tr : ResolvedTransport,
+  lease : DaemonLease,
+  stop : AtomicInt,
+  cancel : AtomicInt,
+) -> Result[Unit, String] {
+  if stop.load() != 0 || cancel.load() != 0 {
+    return Err("stopped before daemon startup")
+  }
+  lease.entry.lock.with_lock(fn(_) {
+    if stop.load() != 0 || cancel.load() != 0 {
+      return Err("stopped before daemon startup")
+    }
+    if !tr.supported {
+      return Err("windows live_control is disabled on this platform")
+    }
+    let has_custom_connect = tr.connect_path != tr.pipe_or_socket_path
+    if !has_custom_connect && !is_valid_windows_pipe_path(tr.pipe_or_socket_path) {
+      return Err("invalid windows live_control named pipe path")
+    }
+    let probe_opts = WindowsLiveControlProbeOpts::{
+      executable_path: tr.executable_path,
+      station_dir: tr.station_dir,
+      env: tr.env,
+      explicit_driver: tr.explicit_driver,
+      explicit_pipe: tr.explicit_pipe,
+      allow_platform: true,
+      has_live_control: true,
+    }
+    let explicit_driver = lc_explicit_windows_driver(probe_opts)
+    let driver = match resolve_windows_live_control_driver(probe_opts) {
+      Some(d) => d
+      None => {
+        // Explicit driver configured but missing/rejected MUST fail closed even if an external pipe is live.
+        if explicit_driver != "" {
+          return Err("explicit windows live_control driver is invalid or missing")
+        }
+        let exp_pipe = lc_explicit_windows_pipe(probe_opts)
+        if exp_pipe != "" &&
+        is_valid_windows_pipe_path(exp_pipe) &&
+        lc_ipc_probe_path(tr.connect_path, LC_DAEMON_PROBE_CONNECT_MS) {
+          return Ok(())
+        }
+        return Err("windows live_control daemon is not installed")
+      }
+    }
+    if lc_ipc_probe_path(tr.connect_path, LC_DAEMON_PROBE_CONNECT_MS) {
+      return Ok(())
+    }
+    let prev = lease.entry.state.with_lock(fn(st) {
+      match st.spawned {
+        Some(c) if !st.spawned_exited => {
+          st.spawned = None
+          st.spawned_exited = true
+          Some(c)
+        }
+        _ => None
+      }
+    })
+    match prev {
+      Some(c) => {
+        kill_child_tree_force(w, c)
+        let _ = proc::child_wait_timeout(w, c, 2000)
+        proc::child_close(w, c)
+      }
+      None => ()
+    }
+    if stop.load() != 0 || cancel.load() != 0 {
+      return Err("stopped before spawning daemon")
+    }
+    let tok = if tr.static_auth_token != "" { tr.static_auth_token } else { lease.auth_token(w) }
+    let argv : Array[String] = [driver, "--pipe", tr.pipe_or_socket_path, "--auth-token", tok]
+    if tr.runtime_dir.trim() != "" {
+      argv.push("--runtime-dir")
+      argv.push(tr.runtime_dir.trim())
+    }
+    let opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      env_set: tr.env,
+      clear_env: tr.env.length() > 0,
+      new_process_group: true,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Null,
+      stderr: proc::Stdio::Null,
+    }
+    let child = match proc::start(w, argv, opts) {
+      Ok(c) => c
+      Err(e) => return Err("spawn windows live_control daemon failed: " + e.to_string())
+    }
+    lease.entry.state.with_lock(fn(st) {
+      st.spawned = Some(child)
+      st.spawned_exited = false
+    })
+    let deadline = proc::monotonic_ms(w) + tr.timeouts.daemon_start_ms
+    while true {
+      if stop.load() != 0 || cancel.load() != 0 {
+        kill_child_tree_force(w, child)
+        let _ = proc::child_wait_timeout(w, child, 2000)
+        proc::child_close(w, child)
+        lease.entry.state.with_lock(fn(st) {
+          st.spawned = None
+          st.spawned_exited = true
+        })
+        return Err("windows live_control daemon startup cancelled")
+      }
+      let rem = deadline - proc::monotonic_ms(w)
+      if rem <= 0L {
+        break
+      }
+      let probe_ms = lc_clamp_slice_i32(rem, LC_DAEMON_PROBE_CONNECT_MS)
+      if probe_ms > 0 && lc_ipc_probe_path(tr.connect_path, probe_ms) {
+        return Ok(())
+      }
+      let wait_ms = lc_clamp_slice_i32(deadline - proc::monotonic_ms(w), LC_DAEMON_PROBE_INTERVAL_MS)
+      if wait_ms <= 0 {
+        break
+      }
+      match proc::child_wait_timeout(w, child, wait_ms) {
+        Ok(Some(_)) => {
+          proc::child_close(w, child)
+          lease.entry.state.with_lock(fn(st) {
+            st.spawned = None
+            st.spawned_exited = true
+          })
+          return Err("windows live_control daemon exited before listening")
+        }
+        _ => ()
+      }
+    }
+    kill_child_tree_force(w, child)
+    let _ = proc::child_wait_timeout(w, child, 2000)
+    proc::child_close(w, child)
+    lease.entry.state.with_lock(fn(st) {
+      st.spawned = None
+      st.spawned_exited = true
+    })
+    Err("windows live_control daemon did not become ready within 15s")
+  })
+}
+
+fn ensure_macos_daemon(
+  w : World,
+  tr : ResolvedTransport,
+  lease : DaemonLease,
+  stop : AtomicInt,
+  cancel : AtomicInt,
+) -> Result[Unit, String] {
+  if stop.load() != 0 || cancel.load() != 0 {
+    return Err("stopped before daemon startup")
+  }
+  lease.entry.lock.with_lock(fn(_) {
+    if stop.load() != 0 || cancel.load() != 0 {
+      return Err("stopped before daemon startup")
+    }
+    let tok = if tr.static_auth_token != "" { tr.static_auth_token } else { lease.auth_token(w) }
+    if tr.connect_path != "" && lc_macos_hello_probe(w, tr.connect_path, tok, 2000L, stop, cancel) {
+      return Ok(())
+    }
+    if stop.load() != 0 || cancel.load() != 0 {
+      return Err("stopped during hello probe")
+    }
+    if tr.helper_app == "" || lc_read_host_path_kind(tr.helper_app) != 2 {
+      return Err("computer_use helper app was not found")
+    }
+    let sock_dir = dirname_for_platform(tr.connect_path, false)
+    if sock_dir != "" {
+      let _ = fs::create_dir_all(w, sock_dir)
+    }
+    let _ = fs::remove_file(w, tr.connect_path)
+    let prep_exe = join_for_platform(
+      join_for_platform(join_for_platform(tr.helper_app, "Contents", false), "MacOS", false),
+      "CommaComputerUseDaemon",
+      false,
+    )
+    let prep_opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      env_set: tr.env,
+      clear_env: tr.env.length() > 0,
+      new_process_group: true,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Pipe,
+      stderr: proc::Stdio::Pipe,
+    }
+    let prep_child = match proc::start(w, [prep_exe, "--prepare-app"], prep_opts) {
+      Ok(c) => c
+      Err(e) => return Err("prepare computer_use application failed: " + e.to_string())
+    }
+    let out_sb = StringBuilder::new()
+    let prep_deadline = proc::monotonic_ms(w) + tr.timeouts.daemon_start_ms
+    let mut prep_ok = false
+    while proc::monotonic_ms(w) < prep_deadline {
+      if stop.load() != 0 || cancel.load() != 0 {
+        kill_child_tree_force(w, prep_child)
+        break
+      }
+      let slice = lc_clamp_slice_i32(prep_deadline - proc::monotonic_ms(w), 50)
+      if slice <= 0 {
+        break
+      }
+      match proc::child_read_stdout_timeout(w, prep_child, 4096, slice) {
+        Ok(proc::ReadChunk::Data(b)) => out_sb.write_bytes(b)
+        Ok(proc::ReadChunk::Eof) => break
+        Ok(proc::ReadChunk::Timeout) => ()
+        Err(_) => break
+      }
+    }
+    if stop.load() != 0 || cancel.load() != 0 {
+      kill_child_tree_force(w, prep_child)
+      let _ = proc::child_wait_timeout(w, prep_child, 1000)
+      proc::child_close(w, prep_child)
+      return Err("computer_use daemon prepare cancelled")
+    }
+    match proc::child_wait_timeout(w, prep_child, 2000) {
+      Ok(Some(proc::ExitStatus::Exited(0))) => prep_ok = true
+      _ => kill_child_tree_force(w, prep_child)
+    }
+    proc::child_close(w, prep_child)
+    let prepared_app = out_sb.to_string().trim()
+    if !prep_ok || prepared_app == "" {
+      return Err("computer_use returned no application path")
+    }
+    let open_args : Array[String] = [
+      "open",
+      "-n",
+      "-g",
+      "--env",
+      "COMMA_COMPUTER_USE_SOCKET_PATH=" + tr.connect_path,
+    ]
+    if tr.runtime_dir.trim() != "" {
+      open_args.push("--env")
+      open_args.push("COMMA_COMPUTER_USE_RUNTIME_PATH=" + tr.runtime_dir.trim())
+    }
+    open_args.push("--env")
+    open_args.push("COMMA_COMPUTER_USE_AUTH_TOKEN=" + tok)
+    open_args.push(prepared_app)
+    let open_opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      env_set: tr.env,
+      clear_env: tr.env.length() > 0,
+      new_process_group: true,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Null,
+      stderr: proc::Stdio::Null,
+    }
+    let open_child = match proc::start(w, open_args, open_opts) {
+      Ok(c) => c
+      Err(e) => return Err("launch computer_use helper failed: " + e.to_string())
+    }
+    let open_deadline = proc::monotonic_ms(w) + tr.timeouts.daemon_start_ms
+    let mut open_ok = false
+    while proc::monotonic_ms(w) < open_deadline {
+      if stop.load() != 0 || cancel.load() != 0 {
+        kill_child_tree_force(w, open_child)
+        let _ = proc::child_wait_timeout(w, open_child, 1000)
+        proc::child_close(w, open_child)
+        return Err("computer_use helper launch cancelled")
+      }
+      let slice = lc_clamp_slice_i32(open_deadline - proc::monotonic_ms(w), 50)
+      if slice <= 0 {
+        break
+      }
+      match proc::child_wait_timeout(w, open_child, slice) {
+        Ok(Some(proc::ExitStatus::Exited(0))) => {
+          open_ok = true
+          break
+        }
+        Ok(Some(_)) => break
+        Ok(None) => ()
+        Err(_) => break
+      }
+    }
+    if !open_ok {
+      kill_child_tree_force(w, open_child)
+    }
+    proc::child_close(w, open_child)
+    if !open_ok {
+      return Err("launch computer_use helper exited non-zero")
+    }
+    lease.entry.state.with_lock(fn(st) { st.macos_launched = true })
+    let deadline = proc::monotonic_ms(w) + tr.timeouts.daemon_start_ms
+    let sleep_ch : Channel[Int] = Channel::new(1)
+    while true {
+      if stop.load() != 0 || cancel.load() != 0 {
+        return Err("computer_use daemon startup cancelled")
+      }
+      let rem = deadline - proc::monotonic_ms(w)
+      if rem <= 0L {
+        break
+      }
+      let probe_budget = if rem > 2000L { 2000L } else { rem }
+      if lc_macos_hello_probe(w, tr.connect_path, tok, probe_budget, stop, cancel) {
+        return Ok(())
+      }
+      let sleep_left = deadline - proc::monotonic_ms(w)
+      if sleep_left <= 0L {
+        break
+      }
+      let _ = sleep_ch.recv_timeout(if sleep_left > 15L { 15L } else { sleep_left })
+    }
+    Err("computer_use daemon did not become ready within 15s")
+  })
+}
+
+fn ensure_transport_daemon(
+  w : World,
+  tr : ResolvedTransport,
+  lease : DaemonLease,
+  stop : AtomicInt,
+  cancel : AtomicInt,
+) -> Result[Unit, String] {
+  if stop.load() != 0 || cancel.load() != 0 {
+    return Err("live control daemon startup cancelled")
+  }
+  if tr.fail_ensure_daemon {
+    return Err("live control daemon failed")
+  }
+  if tr.skip_ensure_daemon {
+    return Ok(())
+  }
+  if tr.is_windows_pipe {
+    ensure_windows_daemon(w, tr, lease, stop, cancel)
+  } else {
+    ensure_macos_daemon(w, tr, lease, stop, cancel)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Active NDJSON session & per-instance LiveControlHandle.
+
+struct IpcSlot {
+  handle : Int64
+  closed : Bool
+}
+
+struct SessionFlags {
+  mut ready : Bool
+  mut closing : Bool
+  mut closed : Bool
+  mut touched : Bool
+}
+
+struct ActiveSession {
+  uid : Int
+  session_id : String
+  endpoint_key : String
+  epoch : Int64
+  flags : Mutex[SessionFlags]
+  ipc_slot : Mutex[IpcSlot]
+  write_sem : Channel[Unit]
+  pending : Mutex[Map[String, Channel[Option[String]]]]
+  stop_reader : AtomicInt
+  reader_started : AtomicInt
+  reader_done : AtomicInt
+  reader_done_ch : Channel[Unit]
+  occupied_released : AtomicInt
+  end_agent_called : AtomicInt
+  watcher_id : AtomicInt
+  unwatched : AtomicInt
+}
+
+struct TrackedReader {
+  done : AtomicInt
+  handle : thread::Thread
+}
+
+struct HandleState {
+  mut active : Option[ActiveSession]
+  mut readers : Array[TrackedReader]
+  mut lease : Option[DaemonLease]
+  mut lease_is_win : Bool
+  mut lease_socket_path : String
+  mut confirmed_order : Array[String]
+  mut conn_gen : Int64
+  mut epoch : Int64
+  mut shutdown_closed : Bool
+  mut cancel_flag : AtomicInt
+}
+
+pub struct LiveControlHandle {
+  manager : LiveControlDaemonManager
+  test_cfg : Option[LiveControlTestConfig]
+  desktop_control : Mutex[Option[DesktopControlHandle]]
+  state : Mutex[HandleState]
+  next_seq : AtomicInt
+  next_uid : AtomicInt
+  sndbuf_override : AtomicInt
+}
+
+pub fn live_control_handle_new_with_desktop_control(
+  dc : DesktopControlHandle,
+) -> LiveControlHandle {
+  LiveControlHandle::{
+    manager: DEFAULT_LC_MANAGER,
+    test_cfg: None,
+    desktop_control: Mutex::new(Some(dc)),
+    state: Mutex::new(
+      HandleState::{
+        active: None,
+        readers: [],
+        lease: None,
+        lease_is_win: false,
+        lease_socket_path: "",
+        confirmed_order: [],
+        conn_gen: 0L,
+        epoch: 1L,
+        shutdown_closed: false,
+        cancel_flag: AtomicInt::new(0),
+      },
+    ),
+    next_seq: AtomicInt::new(0),
+    next_uid: AtomicInt::new(1),
+    sndbuf_override: AtomicInt::new(0),
+  }
+}
+
+pub fn live_control_handle_new() -> LiveControlHandle {
+  live_control_handle_new_with_desktop_control(DEFAULT_DESKTOP_CONTROL)
+}
+
+pub fn live_control_handle_for_test(
+  manager : LiveControlDaemonManager,
+  cfg : LiveControlTestConfig,
+) -> LiveControlHandle {
+  LiveControlHandle::{
+    manager: manager,
+    test_cfg: Some(cfg),
+    desktop_control: Mutex::new(Some(desktop_control_handle_new())),
+    state: Mutex::new(
+      HandleState::{
+        active: None,
+        readers: [],
+        lease: None,
+        lease_is_win: false,
+        lease_socket_path: "",
+        confirmed_order: [],
+        conn_gen: 0L,
+        epoch: 1L,
+        shutdown_closed: false,
+        cancel_flag: AtomicInt::new(0),
+      },
+    ),
+    next_seq: AtomicInt::new(0),
+    next_uid: AtomicInt::new(1),
+    sndbuf_override: AtomicInt::new(0),
+  }
+}
+
+pub fn LiveControlHandle::desktop_control_handle(
+  self : LiveControlHandle,
+) -> Option[DesktopControlHandle] {
+  self.desktop_control.with_lock(fn(dc) { dc })
+}
+
+pub fn LiveControlHandle::attach_desktop_control(
+  self : LiveControlHandle,
+  dc : Option[DesktopControlHandle],
+) -> Unit {
+  self.desktop_control.set(dc)
+}
+
+pub fn LiveControlHandle::set_test_sndbuf_bytes(self : LiveControlHandle, bytes : Int) -> Unit {
+  self.sndbuf_override.store(bytes)
+}
+
+fn LiveControlHandle::get_desktop_control(self : LiveControlHandle) -> Option[DesktopControlHandle] {
+  self.desktop_control.with_lock(fn(dc) { dc })
+}
+
+fn LiveControlHandle::is_user_held(self : LiveControlHandle) -> Bool {
+  match self.get_desktop_control() {
+    Some(dc) => dc.is_held()
+    None => false
+  }
+}
+
+/// Bind this handle to the current WebSocket connection generation before serving requests.
+pub fn LiveControlHandle::begin_connection(self : LiveControlHandle, conn_gen : Int64) -> Unit {
+  self.state.with_lock(fn(st) {
+    if !st.shutdown_closed {
+      st.conn_gen = conn_gen
+    }
+  })
+}
+
+fn LiveControlHandle::reap_finished_readers(self : LiveControlHandle) -> Unit {
+  let done_handles = self.state.with_lock(fn(st) {
+    let keep : Array[TrackedReader] = []
+    let ready : Array[thread::Thread] = []
+    for tr in st.readers {
+      if tr.done.load() != 0 {
+        ready.push(tr.handle)
+      } else {
+        keep.push(tr)
+      }
+    }
+    st.readers = keep
+    ready.to_imm()
+  })
+  for th in done_handles {
+    th.join()
+  }
+}
+
+fn LiveControlHandle::mark_confirmed(self : LiveControlHandle, session_id : String) -> Unit {
+  self.state.with_lock(fn(st) {
+    let next : Array[String] = []
+    for id in st.confirmed_order {
+      if id != session_id {
+        next.push(id)
+      }
+    }
+    next.push(session_id)
+    while next.length() > LC_CONFIRMED_CAP {
+      let _ = next.remove(0)
+    }
+    st.confirmed_order = next
+  })
+}
+
+fn LiveControlHandle::clear_confirmed(self : LiveControlHandle, session_id : String) -> Unit {
+  self.state.with_lock(fn(st) {
+    let next : Array[String] = []
+    for id in st.confirmed_order {
+      if id != session_id {
+        next.push(id)
+      }
+    }
+    st.confirmed_order = next
+  })
+}
+
+fn LiveControlHandle::is_confirmed(self : LiveControlHandle, session_id : String) -> Bool {
+  self.state.with_lock(fn(st) {
+    for id in st.confirmed_order {
+      if id == session_id {
+        return true
+      }
+    }
+    false
+  })
+}
+
+fn LiveControlHandle::ensure_lease_for_epoch(
+  self : LiveControlHandle,
+  tr : ResolvedTransport,
+  expected_epoch : Int64,
+  origin_gen : Int64,
+  stop : AtomicInt,
+) -> Option[DaemonLease] {
+  if stop.load() != 0 {
+    return None
+  }
+  self.state.with_lock(fn(st) {
+    if st.shutdown_closed || st.epoch != expected_epoch || (origin_gen != 0L && st.conn_gen != origin_gen) {
+      return None
+    }
+    match st.lease {
+      Some(l) if l.released.load() == 0 && l.entry.key == tr.endpoint_key => Some(l)
+      _ => {
+        let l = self.manager.acquire_lease(tr.endpoint_key)
+        st.lease = Some(l)
+        st.lease_is_win = tr.is_windows_pipe
+        st.lease_socket_path = tr.connect_path
+        Some(l)
+      }
+    }
+  })
+}
+
+fn LiveControlHandle::unwatch_session(self : LiveControlHandle, s : ActiveSession) -> Unit {
+  if s.unwatched.fetch_add(1) != 0 {
+    return
+  }
+  let wid = s.watcher_id.load()
+  if wid > 0 {
+    match self.get_desktop_control() {
+      Some(dc) => dc.unwatch_hold(wid)
+      None => ()
+    }
+  }
+}
+
+/// Finalize session bookkeeping strictly AFTER the underlying transport handle has been
+/// shutdown and released (ensuring `occupied` is never released before transport teardown).
+///
+/// Ordering & lock-hierarchy invariant:
+/// 1. Clear `st.active` and release `manager.occupied` atomically under `self.state` (`handle.state ->
+///    manager.occupied`, where `manager.occupied` is a pure leaf lock disjoint from
+///    `entry.lock -> manager.entries -> entry.state` and holds no blocking I/O).
+/// 2. ONLY AFTER both `st.active` and `occupied` are released and externally visible, drain
+///    `s.pending` and wake all RPC waiters (`ch.send(None)`), so callers waking from disconnect
+///    can immediately observe `!is_occupied` and re-`open` without spurious `lease_lost`.
+fn LiveControlHandle::finalize_session_after_transport(self : LiveControlHandle, s : ActiveSession) -> Unit {
+  let was_touched = s.flags.with_lock(fn(f) {
+    f.ready = false
+    f.closed = true
+    f.touched
+  })
+  self.unwatch_session(s)
+  if was_touched && s.end_agent_called.fetch_add(1) == 0 {
+    match self.get_desktop_control() {
+      Some(dc) => dc.end_agent(s.session_id)
+      None => ()
+    }
+  }
+  self.state.with_lock(fn(st) {
+    match st.active {
+      Some(cur) if cur.uid == s.uid => st.active = None
+      _ => ()
+    }
+    if s.occupied_released.fetch_add(1) == 0 {
+      self.manager.release_occupied(s.endpoint_key)
+    }
+  })
+  let waiters = s.pending.replace_with(fn(m) {
+    let out : Array[Channel[Option[String]]] = []
+    for k in m.keys() {
+      match m.get(k) {
+        Some(ch) => out.push(ch)
+        None => ()
+      }
+    }
+    (Map::new(), out.to_imm())
+  })
+  for ch in waiters {
+    let _ = ch.send(None)
+  }
+}
+
+/// Immediately trigger lock-free transport shutdown (never waits on writers!), wait for the
+/// reader thread to release its handle ref (if started) and for any in-flight writer to drain
+/// `write_sem`, and ONLY THEN finalize (`st.active = None`, `release_occupied`, then wake
+/// pending RPC waiters). Neither `lc_reader_loop` nor `session_write_line_deadline` ever waits
+/// on a waiter channel `ch`, so deferring waiter wake-up until `finalize_session_after_transport`
+/// is deadlock-free and ensures awakened callers never observe stale `active`/`occupied` state.
+/// Must NOT be called from inside `lc_reader_loop`.
+fn LiveControlHandle::close_session_now(self : LiveControlHandle, s : ActiveSession) -> Unit {
+  s.flags.with_lock(fn(f) {
+    f.ready = false
+    f.closed = true
+  })
+  s.stop_reader.store(1)
+  let (shutdown_ref, owned_to_release, wait_reader) = s.ipc_slot.replace_with(fn(slot) {
+    let h = slot.handle
+    let rr = s.reader_started.load() != 0
+    if h > 0L {
+      lc_ipc_retain_handle(h)
+    }
+    if !rr && h > 0L {
+      (IpcSlot::{ handle: 0L, closed: true }, (h, h, false))
+    } else {
+      (IpcSlot::{ handle: h, closed: true }, (h, 0L, rr))
+    }
+  })
+  if shutdown_ref > 0L {
+    lc_ipc_shutdown_handle(shutdown_ref)
+    lc_ipc_release_handle(shutdown_ref)
+  }
+  if owned_to_release > 0L {
+    lc_ipc_release_handle(owned_to_release)
+  }
+  if wait_reader {
+    let _ = s.reader_done_ch.recv()
+  }
+  // Ensure any awakened in-flight writer has released its IPC handle ref before `occupied` is freed.
+  match s.write_sem.recv() {
+    Some(_) => {
+      let _ = s.write_sem.send(())
+    }
+    None => ()
+  }
+  self.finalize_session_after_transport(s)
+}
+
+fn LiveControlHandle::on_user_takeover(self : LiveControlHandle) -> Unit {
+  let cur = self.state.with_lock(fn(st) { st.active })
+  match cur {
+    Some(s) => self.close_session_now(s)
+    None => ()
+  }
+}
+
+fn LiveControlHandle::teardown_all(
+  self : LiveControlHandle,
+  w : World,
+  mark_disconnected : Bool,
+  mark_shutdown : Bool,
+  release_lease : Bool,
+) -> Unit {
+  // Atomically bump epoch, cancel any in-progress daemon startup, and snapshot active session,
+  // all registered readers, and lease under ONE `self.state` lock so no concurrent `open` can
+  // slip through with a new session or reader after teardown begins.
+  let (cur_opt, all_readers, lease_opt, is_win, sock_path) = self.state.with_lock(fn(st) {
+    st.epoch = st.epoch + 1L
+    st.cancel_flag.store(1)
+    if !mark_shutdown {
+      st.cancel_flag = AtomicInt::new(0)
+    }
+    if mark_disconnected {
+      st.conn_gen = -1L
+    }
+    if mark_shutdown {
+      st.shutdown_closed = true
+      st.conn_gen = -1L
+    }
+    let a = st.active
+    let rs = st.readers.to_imm()
+    st.readers = []
+    if release_lease {
+      let l = st.lease
+      let lw = st.lease_is_win
+      let ls = st.lease_socket_path
+      st.lease = None
+      st.lease_is_win = false
+      st.lease_socket_path = ""
+      (a, rs, l, lw, ls)
+    } else {
+      (a, rs, None, false, "")
+    }
+  })
+  match cur_opt {
+    Some(s) => self.close_session_now(s)
+    None => ()
+  }
+  for tr in all_readers {
+    tr.handle.join()
+  }
+  match lease_opt {
+    Some(l) => l.release_if_last(w, is_win, sock_path)
+    None => ()
+  }
+}
+
+/// Closes any active live-control session, joins all reader threads, releases `occupied`,
+/// and releases this handle's daemon lease (stopping the spawned daemon if this was the last holder).
+pub fn LiveControlHandle::close_all(self : LiveControlHandle, w : World) -> Unit {
+  self.teardown_all(w, false, false, true)
+}
+
+/// Called when the WebSocket connection closes: invalidates the connection generation so any
+/// in-flight `open` from the dead connection is rejected, closes active session & releases lease.
+pub fn LiveControlHandle::end_connection(self : LiveControlHandle, w : World) -> Unit {
+  self.teardown_all(w, true, false, true)
+}
+
+/// Called on scope downgrade (`full -> read/off`): bumps epoch, closes active session & releases lease.
+pub fn LiveControlHandle::close_for_downgrade(self : LiveControlHandle, w : World) -> Unit {
+  self.teardown_all(w, false, false, true)
+}
+
+/// Permanent connector shutdown: marks handle permanently closed so no late `open` can succeed.
+pub fn LiveControlHandle::shutdown(self : LiveControlHandle, w : World) -> Unit {
+  self.teardown_all(w, true, true, true)
+}
+
+/// Closes only the active session (used on takeover / tests while keeping daemon lease).
+pub fn LiveControlHandle::close_active_only(self : LiveControlHandle) -> Unit {
+  let (cur_opt, all_readers) = self.state.with_lock(fn(st) {
+    let a = st.active
+    let rs = st.readers.to_imm()
+    st.readers = []
+    (a, rs)
+  })
+  match cur_opt {
+    Some(s) => self.close_session_now(s)
+    None => ()
+  }
+  for tr in all_readers {
+    tr.handle.join()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// JSON envelope helpers & strict 1:1 parameter validators.
+
+fn lc_error(code : String, message : String) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("ok", json::JsonValue::JBool(false)),
+    json::field("type", json::JsonValue::JStr("error")),
+    json::field("code", json::JsonValue::JStr(code)),
+    json::field("message", json::JsonValue::JStr(message)),
+  ])
+}
+
+fn lc_invalid(field : String) -> json::JsonValue {
+  lc_error("invalid_params", "invalid " + field)
+}
+
+fn lc_lost() -> json::JsonValue {
+  lc_error("lease_lost", "no active live-control session")
+}
+
+fn lc_takeover() -> json::JsonValue {
+  lc_error("user_takeover", "the user took control of the screen")
+}
+
+fn lc_ack() -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("ok", json::JsonValue::JBool(true)),
+    json::field("type", json::JsonValue::JStr("ack")),
+  ])
+}
+
+fn lc_receipt(action_id : json::JsonValue, outcome : String, reason : String, elapsed_ms : Int64) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("ok", json::JsonValue::JBool(true)),
+    json::field("type", json::JsonValue::JStr("act_receipt")),
+    json::field("action_id", action_id),
+    json::field("outcome", json::JsonValue::JStr(outcome)),
+    json::field("reason", json::JsonValue::JStr(reason)),
+    json::field("snapped_ax", json::JsonValue::JNull),
+    json::field("cursor_pt", json::JsonValue::JNull),
+    json::field("post_action_ts_ms", json::JsonValue::JNull),
+    json::field("elapsed_ms", json::JsonValue::JInt(elapsed_ms)),
+  ])
+}
+
+fn lc_is_non_empty_text(v : Option[json::JsonValue]) -> Option[String] {
+  match v {
+    Some(json::JsonValue::JStr(s)) if s.trim() != "" => Some(s)
+    _ => None
+  }
+}
+
+fn lc_is_safe_int(v : json::JsonValue) -> Option[Int64] {
+  match v {
+    json::JsonValue::JInt(n) => {
+      if n >= LC_MIN_SAFE_INT && n <= LC_MAX_SAFE_INT {
+        Some(n)
+      } else {
+        None
+      }
+    }
+    json::JsonValue::JFloat(d) => {
+      if d != d || (d - d) != 0.0 {
+        return None
+      }
+      if d < -9007199254740991.0 || d > 9007199254740991.0 {
+        return None
+      }
+      let n = d.to_int64()
+      if n.to_double() == d {
+        Some(n)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn lc_is_non_neg_safe_int(v : json::JsonValue) -> Option[Int64] {
+  match lc_is_safe_int(v) {
+    Some(n) if n >= 0L => Some(n)
+    _ => None
+  }
+}
+
+fn lc_is_key_repeat(v : json::JsonValue) -> Bool {
+  match lc_is_safe_int(v) {
+    Some(n) => n >= 1L && n <= 20L
+    None => false
+  }
+}
+
+fn lc_is_valid_outcome(s : String) -> Bool {
+  s == "posted" || s == "rejected" || s == "unknown"
+}
+
+fn lc_reply_type(v : json::JsonValue) -> String {
+  match json_get_field(v, "type") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn lc_reply_ok(v : json::JsonValue) -> Bool {
+  match json_get_field(v, "ok") {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+}
+
+fn lc_with_elapsed_ms(v : json::JsonValue, elapsed_ms : Int64) -> json::JsonValue {
+  match v {
+    json::JsonValue::JObj(entries) => {
+      let out : Array[json::JsonField] = []
+      let mut replaced = false
+      for e in entries {
+        if e.key == "elapsed_ms" {
+          out.push(json::field("elapsed_ms", json::JsonValue::JInt(elapsed_ms)))
+          replaced = true
+        } else {
+          out.push(e)
+        }
+      }
+      if !replaced {
+        out.push(json::field("elapsed_ms", json::JsonValue::JInt(elapsed_ms)))
+      }
+      json::JsonValue::JObj(out)
+    }
+    _ => v
+  }
+}
+
+fn lc_scope_allows_live_control(scope_state_opt : Option[RuntimeScopeState]) -> Bool {
+  match scope_state_opt {
+    None => true
+    Some(ss) => {
+      let snap = ss.snapshot()
+      match check_method_access_with_mesh(
+        snap.device_mode,
+        snap.device_access,
+        snap.conn_scope,
+        snap.device_mesh,
+        "live_control",
+      ) {
+        Ok(()) => true
+        Err(_) => false
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// NDJSON reader loop & deadline-bounded multiplexed RPC request helpers.
+
+fn lc_process_line(handle : LiveControlHandle, s : ActiveSession, raw : String) -> Bool {
+  let parsed = match json::parse(raw) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  match parsed {
+    json::JsonValue::JObj(_) => ()
+    _ => return false
+  }
+  let reply_key = s.pending.with_lock(fn(m) {
+    if m.get("") is Some(_) {
+      Some("")
+    } else {
+      match json_get_field(parsed, "id") {
+        Some(json::JsonValue::JStr(id_str)) => Some(id_str)
+        _ => None
+      }
+    }
+  })
+  let key = match reply_key {
+    Some(k) => k
+    None => return false
+  }
+  let waiter = s.pending.with_lock(fn(m) {
+    let w = m.get(key)
+    m.remove(key)
+    w
+  })
+  match waiter {
+    Some(ch) => {
+      let _ = ch.send(Some(raw))
+    }
+    None => ()
+  }
+  let _ = handle
+  true
+}
+
+fn lc_reader_loop(handle : LiveControlHandle, s : ActiveSession, h_reader_ref : Int64) -> Unit {
+  let mut line_buf = StringBuilder::new()
+  let mut line_bytes = 0
+  while s.stop_reader.load() == 0 {
+    match lc_ipc_read_some(h_reader_ref, 16384, 50) {
+      IpcReadResult::Timeout => ()
+      IpcReadResult::Eof => break
+      IpcReadResult::Error => break
+      IpcReadResult::Data(chunk) => {
+        let n = chunk.length()
+        let mut start = 0
+        let mut i = 0
+        let mut abort = false
+        while i < n {
+          if chunk[i].to_int() == 10 {
+            let part_len = i - start
+            line_bytes = line_bytes + part_len
+            if line_bytes > LC_MAX_LINE_BYTES {
+              abort = true
+              break
+            }
+            if part_len > 0 {
+              line_buf.write_bytes(chunk.slice(start, i))
+            }
+            let raw_line = line_buf.to_string()
+            line_buf = StringBuilder::new()
+            line_bytes = 0
+            if !lc_process_line(handle, s, raw_line) {
+              abort = true
+              break
+            }
+            start = i + 1
+          }
+          i = i + 1
+        }
+        if abort {
+          break
+        }
+        if start < n {
+          let rem = n - start
+          line_bytes = line_bytes + rem
+          if line_bytes > LC_MAX_LINE_BYTES {
+            break
+          }
+          line_buf.write_bytes(chunk.slice(start, n))
+        }
+      }
+    }
+  }
+  // Reader triggers immediate lock-free transport shutdown to wake any blocked writer,
+  // drains `write_sem` so no writer can still touch the old fd/HANDLE, releases both handle
+  // refs, and ONLY THEN calls `finalize_session_after_transport` (which clears `st.active` and
+  // releases `occupied` BEFORE waking any pending RPC waiters) and closes `reader_done_ch`.
+  s.flags.with_lock(fn(f) {
+    f.ready = false
+    f.closed = true
+  })
+  s.stop_reader.store(1)
+  let owned_ref = s.ipc_slot.replace_with(fn(slot) { (IpcSlot::{ handle: 0L, closed: true }, slot.handle) })
+  lc_ipc_shutdown_handle(h_reader_ref)
+  match s.write_sem.recv() {
+    Some(_) => {
+      let _ = s.write_sem.send(())
+    }
+    None => ()
+  }
+  if owned_ref > 0L {
+    lc_ipc_release_handle(owned_ref)
+  }
+  lc_ipc_release_handle(h_reader_ref)
+  handle.finalize_session_after_transport(s)
+  s.reader_done.store(1)
+  s.reader_done_ch.close()
+}
+
+fn LiveControlHandle::start_session_io(
+  self : LiveControlHandle,
+  w : World,
+  s : ActiveSession,
+  connect_path : String,
+  deadline_ms : Int64,
+  origin_gen : Int64,
+  stop : AtomicInt,
+  cancel : AtomicInt,
+) -> Result[Unit, String] {
+  let mut h = -1L
+  while true {
+    if stop.load() != 0 || cancel.load() != 0 || s.stop_reader.load() != 0 {
+      return Err("stopped before connect")
+    }
+    let rem = deadline_ms - proc::monotonic_ms(w)
+    if rem <= 0L {
+      return Err("connect live-control ipc timed out")
+    }
+    let slice = lc_clamp_slice_i32(rem, 50)
+    let r = lc_ipc_connect_path(connect_path, slice)
+    if r > 0L {
+      h = r
+      break
+    }
+    if r != -2L {
+      return Err("connect live-control ipc failed")
+    }
+  }
+  if h <= 0L {
+    return Err("connect live-control ipc failed")
+  }
+  let sb = self.sndbuf_override.load()
+  if sb > 0 {
+    let _ = lc_ipc_set_sndbuf_bytes(h, sb)
+  }
+  let installed = s.ipc_slot.replace_with(fn(slot) {
+    if slot.closed || stop.load() != 0 || s.stop_reader.load() != 0 {
+      (slot, false)
+    } else {
+      lc_ipc_retain_handle(h)
+      s.reader_started.store(1)
+      (IpcSlot::{ handle: h, closed: false }, true)
+    }
+  })
+  if !installed {
+    lc_ipc_release_handle(h)
+    return Err("session closed during connect")
+  }
+  let h_copy = self
+  let s_copy = s
+  let reader_ref = h
+  let job = fn() { lc_reader_loop(h_copy, s_copy, reader_ref) }
+  match thread::start(move job) {
+    Ok(th) => {
+      // Register reader atomically under `self.state` ONLY if handle epoch/gen is still valid.
+      let kept = self.state.with_lock(fn(st) {
+        let still_active = match st.active {
+          Some(cur) => cur.uid == s.uid
+          None => false
+        }
+        if !still_active ||
+        st.shutdown_closed ||
+        st.epoch != s.epoch ||
+        (origin_gen != 0L && st.conn_gen != origin_gen) ||
+        stop.load() != 0 {
+          false
+        } else {
+          st.readers.push(TrackedReader::{ done: s.reader_done, handle: th })
+          true
+        }
+      })
+      if !kept {
+        // Teardown raced with `thread::start`: stop and join the reader ourselves!
+        self.close_session_now(s)
+        th.join()
+        return Err("session invalidated during reader registration")
+      }
+      Ok(())
+    }
+    Err(e) => {
+      let owned = s.ipc_slot.replace_with(fn(slot) {
+        s.reader_started.store(0)
+        (IpcSlot::{ handle: 0L, closed: true }, slot.handle)
+      })
+      if owned > 0L {
+        lc_ipc_shutdown_handle(owned)
+        lc_ipc_release_handle(owned)
+      }
+      lc_ipc_release_handle(reader_ref)
+      s.reader_done.store(1)
+      s.reader_done_ch.close()
+      Err("spawn live-control reader failed: " + e.to_string())
+    }
+  }
+}
+
+/// Queue + write under a single absolute monotonic `deadline_ms`, never holding `ipc_slot`
+/// during I/O so concurrent shutdown wakes blocked writes immediately.
+/// Returns `0` ok, `-2` timeout, `-1` closed/error.
+fn session_write_line_deadline(
+  w : World,
+  s : ActiveSession,
+  line : String,
+  deadline_ms : Int64,
+  stop : AtomicInt,
+) -> Int {
+  // 1. Acquire timed write turn (total deadline covers queueing + writing).
+  let mut acquired = false
+  while true {
+    if s.stop_reader.load() != 0 || stop.load() != 0 {
+      return -1
+    }
+    let rem = deadline_ms - proc::monotonic_ms(w)
+    if rem <= 0L {
+      return -2
+    }
+    let slice = if rem > 25L { 25L } else { rem }
+    match s.write_sem.recv_timeout(slice) {
+      Ok(Some(_)) => {
+        acquired = true
+        break
+      }
+      Ok(None) => return -1
+      Err(_) => ()
+    }
+  }
+  if !acquired {
+    return -1
+  }
+  // 2. Retain handle ref under short `ipc_slot` lock (nanoseconds).
+  let h = s.ipc_slot.with_lock(fn(slot) {
+    if slot.closed || slot.handle <= 0L || s.stop_reader.load() != 0 || stop.load() != 0 {
+      0L
+    } else {
+      lc_ipc_retain_handle(slot.handle)
+      slot.handle
+    }
+  })
+  if h <= 0L {
+    let _ = s.write_sem.send(())
+    return -1
+  }
+  // 3. Perform deadline-bounded non-blocking/overlapped write OUTSIDE `ipc_slot`.
+  let rem = deadline_ms - proc::monotonic_ms(w)
+  let rc = if rem <= 0L {
+    -2
+  } else {
+    let wms = if rem > 2147483647L { 2147483647 } else { rem.to_int() }
+    lc_ipc_write_bytes_timeout(h, line.to_bytes(), wms)
+  }
+  if rc != 0 {
+    // Poison the stream BEFORE releasing `write_sem` so a queued writer cannot
+    // concatenate onto a partial NDJSON line before the caller runs `close_session_now`.
+    s.stop_reader.store(1)
+    lc_ipc_shutdown_handle(h)
+  }
+  lc_ipc_release_handle(h)
+  let _ = s.write_sem.send(())
+  rc
+}
+
+fn LiveControlHandle::is_active_session_for_gen(
+  self : LiveControlHandle,
+  s : ActiveSession,
+  origin_gen : Int64,
+) -> Bool {
+  self.state.with_lock(fn(st) {
+    if st.shutdown_closed || (origin_gen != 0L && st.conn_gen != origin_gen) {
+      false
+    } else {
+      match st.active {
+        Some(cur) => cur.uid == s.uid
+        None => false
+      }
+    }
+  })
+}
+
+fn LiveControlHandle::send_request(
+  self : LiveControlHandle,
+  w : World,
+  s : ActiveSession,
+  opening : Bool,
+  op_name : String,
+  action_id_str : String,
+  body_fields : Array[json::JsonField],
+  timeout_ms : Int64,
+  origin_gen : Int64,
+  stop : AtomicInt,
+) -> json::JsonValue {
+  let act = op_name == "act"
+  let stopping = op_name == "stop"
+  let failed = fn() {
+    if act {
+      lc_receipt(json::JsonValue::JStr(action_id_str), "unknown", "transport_error", 0L)
+    } else if !stopping && self.is_user_held() {
+      lc_takeover()
+    } else {
+      lc_error("transport_error", "live-control connection failed")
+    }
+  }
+  if !stopping && self.is_user_held() {
+    self.close_session_now(s)
+    return if act {
+      lc_receipt(json::JsonValue::JStr(action_id_str), "rejected", "user_takeover", 0L)
+    } else {
+      lc_takeover()
+    }
+  }
+  if !self.is_active_session_for_gen(s, origin_gen) {
+    return lc_lost()
+  }
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  let req_id = if opening { "" } else { (self.next_seq.fetch_add(1) + 1).to_string() }
+  let ch : Channel[Option[String]] = Channel::new(1)
+  let registered = s.flags.with_lock(fn(f) {
+    if f.closed {
+      false
+    } else {
+      if act {
+        f.touched = true
+      }
+      s.pending.with_lock(fn(m) { m.set(req_id, ch) })
+      true
+    }
+  })
+  if !registered {
+    self.close_session_now(s)
+    return failed()
+  }
+  if act {
+    match self.get_desktop_control() {
+      Some(dc) => dc.touch_agent(s.session_id)
+      None => ()
+    }
+  }
+  let wire_fields : Array[json::JsonField] = []
+  if !opening {
+    wire_fields.push(json::field("id", json::JsonValue::JStr(req_id)))
+  }
+  for f in body_fields {
+    wire_fields.push(f)
+  }
+  let wire_line = host_runtime::stringify_ecma_json(json::JsonValue::JObj(wire_fields)) + "\n"
+  let write_stop = if stopping { AtomicInt::new(0) } else { stop }
+  if session_write_line_deadline(w, s, wire_line, deadline, write_stop) != 0 {
+    self.close_session_now(s)
+    return failed()
+  }
+
+  let mut got_raw : Option[String] = None
+  let mut timed_out = false
+  while true {
+    if !stopping && stop.load() != 0 {
+      timed_out = true
+      break
+    }
+    let now = proc::monotonic_ms(w)
+    if now >= deadline {
+      timed_out = true
+      break
+    }
+    let left = deadline - now
+    let slice = if left > 25L { 25L } else { left }
+    match ch.recv_timeout(slice) {
+      Ok(Some(v)) => {
+        got_raw = v
+        break
+      }
+      Ok(None) => break
+      Err(_) => ()
+    }
+  }
+  if timed_out {
+    self.close_session_now(s)
+    return failed()
+  }
+  let reply = match got_raw {
+    None => return failed()
+    Some(raw) => {
+      match json::parse(raw) {
+        Ok(v) => v
+        Err(_) => {
+          self.close_session_now(s)
+          return failed()
+        }
+      }
+    }
+  }
+  let rtype = lc_reply_type(reply)
+  if rtype != "error" {
+    let expected = if act {
+      "act_receipt"
+    } else if op_name == "frame_req" {
+      "frame"
+    } else {
+      "ack"
+    }
+    let invalid_receipt = if act {
+      let rid_ok = match json_get_field(reply, "action_id") {
+        Some(json::JsonValue::JStr(aid)) => aid == action_id_str
+        _ => false
+      }
+      let out_ok = match json_get_field(reply, "outcome") {
+        Some(json::JsonValue::JStr(o)) => lc_is_valid_outcome(o)
+        _ => false
+      }
+      !rid_ok || !out_ok
+    } else {
+      false
+    }
+    if rtype != expected || !lc_reply_ok(reply) || invalid_receipt {
+      self.close_session_now(s)
+      return failed()
+    }
+  }
+  reply
+}
+
+fn LiveControlHandle::send_cancel_act(
+  self : LiveControlHandle,
+  w : World,
+  s : ActiveSession,
+  action_id_str : String,
+  timeout_ms : Int64,
+  origin_gen : Int64,
+  stop : AtomicInt,
+) -> json::JsonValue {
+  let still_ok = self.is_active_session_for_gen(s, origin_gen) && s.flags.with_lock(fn(f) { f.ready && !f.closing && !f.closed })
+  if !still_ok {
+    return lc_ack()
+  }
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  let req_id = (self.next_seq.fetch_add(1) + 1).to_string()
+  let ch : Channel[Option[String]] = Channel::new(1)
+  s.pending.with_lock(fn(m) { m.set(req_id, ch) })
+  let wire = json::JsonValue::JObj([
+    json::field("id", json::JsonValue::JStr(req_id)),
+    json::field("op", json::JsonValue::JStr("cancel_act")),
+    json::field("action_id", json::JsonValue::JStr(action_id_str)),
+  ])
+  let wrc = session_write_line_deadline(w, s, host_runtime::stringify_ecma_json(wire) + "\n", deadline, stop)
+  if wrc != 0 {
+    s.pending.with_lock(fn(m) { m.remove(req_id) })
+    // A failed/timed-out write may have left a partial NDJSON line in the OS buffer;
+    // close the transport so subsequent ops cannot concatenate onto corrupt framing.
+    self.close_session_now(s)
+    return if wrc == -2 {
+      lc_error("transport_error", "live-control cancel_act timed out")
+    } else {
+      lc_error("transport_error", "live-control cancel_act write failed")
+    }
+  }
+  while true {
+    if stop.load() != 0 {
+      s.pending.with_lock(fn(m) { m.remove(req_id) })
+      return lc_error("transport_error", "live-control cancel_act failed")
+    }
+    let now = proc::monotonic_ms(w)
+    if now >= deadline {
+      s.pending.with_lock(fn(m) { m.remove(req_id) })
+      return lc_error("transport_error", "live-control cancel_act timed out")
+    }
+    let left = deadline - now
+    let slice = if left > 25L { 25L } else { left }
+    match ch.recv_timeout(slice) {
+      Ok(Some(Some(raw))) => {
+        let reply = match json::parse(raw) {
+          Ok(v) => v
+          Err(_) => return lc_error("transport_error", "live-control cancel_act invalid reply")
+        }
+        let rtype = lc_reply_type(reply)
+        if rtype == "error" {
+          return reply
+        }
+        if rtype == "ack" && lc_reply_ok(reply) {
+          return reply
+        }
+        return lc_error("transport_error", "live-control cancel_act invalid reply")
+      }
+      Ok(Some(None)) => return lc_error("transport_error", "live-control cancel_act failed")
+      Ok(None) => return lc_error("transport_error", "live-control cancel_act failed")
+      Err(_) => ()
+    }
+  }
+  lc_error("transport_error", "live-control cancel_act timed out")
+}
+
+// ---------------------------------------------------------------------------
+// Public RPC entry points (`live_control`): 1:1 with `live-control.ts:call`.
+
+pub fn execute_live_control(
+  w : World,
+  cfg : ConnectorConfig,
+  handle : LiveControlHandle,
+  params : json::JsonValue,
+) -> json::JsonValue {
+  execute_live_control_with_context(w, cfg, handle, None, AtomicInt::new(0), 0L, params)
+}
+
+pub fn execute_live_control_with_context(
+  w : World,
+  cfg : ConnectorConfig,
+  handle : LiveControlHandle,
+  scope_state_opt : Option[RuntimeScopeState],
+  stop : AtomicInt,
+  origin_gen : Int64,
+  params : json::JsonValue,
+) -> json::JsonValue {
+  handle.reap_finished_readers()
+  let session_id = match lc_is_non_empty_text(json_get_field(params, "session_id")) {
+    Some(s) => s
+    None => return lc_invalid("session_id")
+  }
+  let tr = match handle.test_cfg {
+    Some(tc) => resolve_test_transport(tc)
+    None => resolve_auto_transport(w, cfg)
+  }
+  if !tr.supported {
+    return lc_error("unsupported_platform", "live control is not supported on this platform")
+  }
+  let op = match json_get_field(params, "op") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  if op != "open" && op != "act" && op != "frame_req" && op != "heartbeat" && op != "cancel_act" && op != "close" {
+    return lc_invalid("op")
+  }
+  let mut action_id_str = ""
+  if op == "act" || op == "cancel_act" {
+    match lc_is_non_empty_text(json_get_field(params, "action_id")) {
+      Some(a) => action_id_str = a
+      None => return lc_invalid("action_id")
+    }
+  }
+  // Single unified generation gate for ALL 6 ops (`open|act|frame_req|heartbeat|cancel_act|close`):
+  // atomically verify `origin_gen == live_gen` and `!shutdown_closed` under `handle.state`
+  // BEFORE any `is_user_held`, `confirmed`, `active` lookup, or idempotent ack.
+  let (gen_valid, active_match) = handle.state.with_lock(fn(st) {
+    if st.shutdown_closed || (origin_gen != 0L && st.conn_gen != origin_gen) {
+      (false, None)
+    } else {
+      let matched = match st.active {
+        Some(s) if s.session_id == session_id => Some(s)
+        _ => None
+      }
+      (true, matched)
+    }
+  })
+  if !gen_valid {
+    return lc_lost()
+  }
+
+  if op == "close" {
+    match active_match {
+      None => {
+        return if handle.is_confirmed(session_id) {
+          lc_ack()
+        } else {
+          lc_error("transport_error", "live-control release unconfirmed")
+        }
+      }
+      Some(s) => {
+        let transition = s.flags.with_lock(fn(f) {
+          if !f.ready || f.closing {
+            (false, f.closing)
+          } else {
+            f.ready = false
+            f.closing = true
+            (true, false)
+          }
+        })
+        if !transition.0 {
+          if !transition.1 {
+            handle.close_session_now(s)
+          }
+          return lc_error("transport_error", "live-control release unconfirmed")
+        }
+        let reply = handle.send_request(
+          w,
+          s,
+          false,
+          "stop",
+          "",
+          [json::field("op", json::JsonValue::JStr("stop"))],
+          tr.timeouts.close_ms,
+          origin_gen,
+          stop,
+        )
+        handle.close_session_now(s)
+        if lc_reply_type(reply) == "ack" && lc_reply_ok(reply) {
+          handle.mark_confirmed(session_id)
+          return lc_ack()
+        }
+        return lc_error("transport_error", "live-control close failed")
+      }
+    }
+  }
+
+  if op == "cancel_act" {
+    match active_match {
+      None => return lc_ack()
+      Some(s) => {
+        let can_cancel = s.flags.with_lock(fn(f) { f.ready && !f.closing && !f.closed })
+        if !can_cancel {
+          return lc_ack()
+        }
+        return handle.send_cancel_act(w, s, action_id_str, tr.timeouts.cancel_ms, origin_gen, stop)
+      }
+    }
+  }
+
+  // User takeover check (1:1 with `live-control.ts:246-249`).
+  if handle.is_user_held() {
+    handle.close_active_only()
+    if op == "act" {
+      return lc_receipt(json::JsonValue::JStr(action_id_str), "rejected", "user_takeover", 0L)
+    }
+    return lc_takeover()
+  }
+
+  let mut clamped_width : Option[Int64] = None
+  let mut crop_opt : Option[String] = None
+  if op == "open" || op == "frame_req" {
+    match json_get_field(params, "max_width") {
+      None => ()
+      Some(v) => {
+        match lc_is_safe_int(v) {
+          Some(n) => {
+            let cw = if n < 320L { 320L } else if n > 1920L { 1920L } else { n }
+            clamped_width = Some(cw)
+          }
+          None => return lc_invalid("max_width")
+        }
+      }
+    }
+    match json_get_field(params, "crop") {
+      None => ()
+      Some(json::JsonValue::JStr(c)) if c == "active_window" || c == "display" => crop_opt = Some(c)
+      Some(_) => return lc_invalid("crop")
+    }
+  }
+
+  let mut ax_mode_opt : Option[String] = None
+  if op == "open" {
+    match json_get_field(params, "ax_mode") {
+      None => ()
+      Some(json::JsonValue::JStr(m)) if m == "off" || m == "snapshot" || m == "delta" => ax_mode_opt = Some(m)
+      Some(_) => return lc_invalid("ax_mode")
+    }
+  }
+
+  let mut ax_base_seq_opt : Option[Int64] = None
+  if op == "frame_req" || op == "act" {
+    match json_get_field(params, "ax_base_seq") {
+      None => ()
+      Some(v) => {
+        match lc_is_non_neg_safe_int(v) {
+          Some(n) => ax_base_seq_opt = Some(n)
+          None => return lc_invalid("ax_base_seq")
+        }
+      }
+    }
+  }
+
+  if op == "open" {
+    let watchdog_ms = match json_get_field(params, "watchdog_ms") {
+      None => 5000L
+      Some(v) => {
+        match lc_is_safe_int(v) {
+          Some(n) if n > 0L => n
+          _ => return lc_invalid("watchdog_ms")
+        }
+      }
+    }
+    if stop.load() != 0 || !lc_scope_allows_live_control(scope_state_opt) {
+      return lc_lost()
+    }
+    // Atomically verify lifecycle state (`stop == 0`, not shutdown, matching `conn_gen`,
+    // scope allowed) AND check for an idempotent same-session ready ack OR capture
+    // `(start_epoch, cancel_flag)` under ONE state lock before occupying the endpoint.
+    let sem : Channel[Unit] = Channel::new(1)
+    let _ = sem.send(())
+    let next_uid = handle.next_uid.fetch_add(1)
+    let pre = handle.state.with_lock(fn(st) {
+      if st.shutdown_closed ||
+      (origin_gen != 0L && st.conn_gen != origin_gen) ||
+      stop.load() != 0 ||
+      !lc_scope_allows_live_control(scope_state_opt) {
+        (0, 0L, st.cancel_flag)
+      } else {
+        match st.active {
+          Some(cur) if cur.session_id == session_id && cur.flags.with_lock(fn(f) { f.ready }) => (3, st.epoch, st.cancel_flag)
+          Some(_) => (1, st.epoch, st.cancel_flag)
+          None => (2, st.epoch, st.cancel_flag)
+        }
+      }
+    })
+    if pre.0 == 0 {
+      return lc_lost()
+    }
+    if pre.0 == 3 {
+      return lc_ack()
+    }
+    if pre.0 == 1 {
+      return lc_error("lease_lost", "another live-control session is active")
+    }
+    let start_epoch = pre.1
+    let cancel_flag = pre.2
+    if !handle.manager.try_occupy(tr.endpoint_key) {
+      return lc_error("lease_lost", "another live-control session is active")
+    }
+    let next = ActiveSession::{
+      uid: next_uid,
+      session_id: session_id,
+      endpoint_key: tr.endpoint_key,
+      epoch: start_epoch,
+      flags: Mutex::new(SessionFlags::{ ready: false, closing: false, closed: false, touched: false }),
+      ipc_slot: Mutex::new(IpcSlot::{ handle: 0L, closed: false }),
+      write_sem: sem,
+      pending: Mutex::new(Map::new()),
+      stop_reader: AtomicInt::new(0),
+      reader_started: AtomicInt::new(0),
+      reader_done: AtomicInt::new(0),
+      reader_done_ch: Channel::new(1),
+      occupied_released: AtomicInt::new(0),
+      end_agent_called: AtomicInt::new(0),
+      watcher_id: AtomicInt::new(0),
+      unwatched: AtomicInt::new(0),
+    }
+    let install_status = handle.state.with_lock(fn(st) {
+      if st.shutdown_closed ||
+      st.epoch != start_epoch ||
+      (origin_gen != 0L && st.conn_gen != origin_gen) ||
+      stop.load() != 0 ||
+      !lc_scope_allows_live_control(scope_state_opt) {
+        0
+      } else {
+        match st.active {
+          Some(_) => 1
+          None => {
+            st.active = Some(next)
+            2
+          }
+        }
+      }
+    })
+    if install_status != 2 {
+      handle.manager.release_occupied(tr.endpoint_key)
+      return if install_status == 1 {
+        lc_error("lease_lost", "another live-control session is active")
+      } else {
+        lc_lost()
+      }
+    }
+    handle.clear_confirmed(session_id)
+    match handle.get_desktop_control() {
+      Some(dc) => {
+        let wid = dc.watch_hold(handle)
+        next.watcher_id.store(wid)
+        if dc.is_held() {
+          handle.close_session_now(next)
+          return lc_takeover()
+        }
+      }
+      None => ()
+    }
+    let lease = match handle.ensure_lease_for_epoch(tr, start_epoch, origin_gen, stop) {
+      Some(l) => l
+      None => {
+        handle.close_session_now(next)
+        return lc_lost()
+      }
+    }
+    match ensure_transport_daemon(w, tr, lease, stop, cancel_flag) {
+      Err(_) => {
+        handle.close_session_now(next)
+        if handle.is_user_held() {
+          return lc_takeover()
+        }
+        if stop.load() != 0 || cancel_flag.load() != 0 {
+          return lc_lost()
+        }
+        return lc_error("transport_error", "could not start the live-control daemon")
+      }
+      Ok(()) => ()
+    }
+    if !handle.is_active_session_for_gen(next, origin_gen) ||
+    stop.load() != 0 ||
+    cancel_flag.load() != 0 ||
+    !lc_scope_allows_live_control(scope_state_opt) {
+      handle.close_session_now(next)
+      return if handle.is_user_held() { lc_takeover() } else { lc_lost() }
+    }
+    let open_deadline = proc::monotonic_ms(w) + tr.timeouts.open_ms
+    match handle.start_session_io(w, next, tr.connect_path, open_deadline, origin_gen, stop, cancel_flag) {
+      Err(_) => {
+        handle.close_session_now(next)
+        if handle.is_user_held() {
+          return lc_takeover()
+        }
+        return if stop.load() != 0 || cancel_flag.load() != 0 {
+          lc_lost()
+        } else {
+          lc_error("transport_error", "live-control connection failed")
+        }
+      }
+      Ok(()) => ()
+    }
+    let tok = if tr.static_auth_token != "" { tr.static_auth_token } else { lease.auth_token(w) }
+    let opt_fields : Array[json::JsonField] = [
+      json::field("max_width", json::JsonValue::JInt(match clamped_width { Some(v) => v; None => 1280L })),
+      json::field("crop", json::JsonValue::JStr(match crop_opt { Some(c) => c; None => "active_window" })),
+      json::field("watchdog_ms", json::JsonValue::JInt(watchdog_ms)),
+    ]
+    match ax_mode_opt {
+      Some(m) => opt_fields.push(json::field("ax_mode", json::JsonValue::JStr(m)))
+      None => ()
+    }
+    let open_fields : Array[json::JsonField] = [
+      json::field("control", json::JsonValue::JStr("live.control")),
+      json::field("auth_token", json::JsonValue::JStr(tok)),
+      json::field("session_id", json::JsonValue::JStr(session_id)),
+      json::field("options", json::JsonValue::JObj(opt_fields)),
+    ]
+    let rem_open = open_deadline - proc::monotonic_ms(w)
+    let reply = if rem_open <= 0L {
+      handle.close_session_now(next)
+      lc_error("transport_error", "live-control connection failed")
+    } else {
+      handle.send_request(w, next, true, "open", "", open_fields, rem_open, origin_gen, stop)
+    }
+    if lc_reply_type(reply) == "ack" &&
+    lc_reply_ok(reply) &&
+    handle.is_active_session_for_gen(next, origin_gen) &&
+    stop.load() == 0 &&
+    cancel_flag.load() == 0 &&
+    !handle.is_user_held() &&
+    lc_scope_allows_live_control(scope_state_opt) {
+      let marked = handle.state.with_lock(fn(st) {
+        if st.shutdown_closed || st.epoch != start_epoch || (origin_gen != 0L && st.conn_gen != origin_gen) {
+          false
+        } else {
+          next.flags.with_lock(fn(f) {
+            if f.closed || f.closing {
+              false
+            } else {
+              f.ready = true
+              true
+            }
+          })
+        }
+      })
+      if !marked {
+        handle.close_session_now(next)
+        return if handle.is_user_held() { lc_takeover() } else { lc_lost() }
+      }
+    } else {
+      handle.close_session_now(next)
+      if handle.is_user_held() && lc_reply_type(reply) != "error" {
+        return lc_takeover()
+      }
+    }
+    return reply
+  }
+
+  let mut is_batch_action = false
+  let mut action_val = json::JsonValue::JNull
+  if op == "act" {
+    let act_obj = match json_get_field(params, "action") {
+      Some(v) => v
+      None => return lc_invalid("action.type")
+    }
+    match act_obj {
+      json::JsonValue::JObj(_) => ()
+      _ => return lc_invalid("action.type")
+    }
+    let act_type = match lc_is_non_empty_text(json_get_field(act_obj, "type")) {
+      Some(t) => t
+      None => return lc_invalid("action.type")
+    }
+    if act_type == "key" {
+      match json_get_field(act_obj, "repeat") {
+        None => ()
+        Some(rv) => {
+          if !lc_is_key_repeat(rv) {
+            return lc_invalid("action.repeat")
+          }
+        }
+      }
+    }
+    if act_type == "batch" {
+      is_batch_action = true
+      let steps = match json_get_field(act_obj, "steps") {
+        Some(json::JsonValue::JArr(arr)) => arr
+        _ => return lc_invalid("action.steps")
+      }
+      if steps.length() < 1 || steps.length() > 6 {
+        return lc_invalid("action.steps")
+      }
+      let mut idx = 0
+      while idx < steps.length() {
+        let step = steps[idx]
+        match step {
+          json::JsonValue::JObj(_) => ()
+          _ => return lc_invalid("action.steps")
+        }
+        let stype = match lc_is_non_empty_text(json_get_field(step, "type")) {
+          Some(t) => t
+          None => return lc_invalid("action.steps")
+        }
+        if stype == "batch" || stype == "point" {
+          return lc_invalid("action.steps")
+        }
+        if (stype == "open_app" || stype == "open_url") && idx < steps.length() - 1 {
+          return lc_invalid("action.steps")
+        }
+        if stype == "key" {
+          match json_get_field(step, "repeat") {
+            None => ()
+            Some(rv) => {
+              if !lc_is_key_repeat(rv) {
+                return lc_invalid("action.steps")
+              }
+            }
+          }
+        }
+        idx = idx + 1
+      }
+    }
+    action_val = act_obj
+  }
+
+  let s = match active_match {
+    Some(cur) if cur.flags.with_lock(fn(f) { f.ready && !f.closing && !f.closed }) => cur
+    _ => return lc_lost()
+  }
+
+  if op == "heartbeat" {
+    return handle.send_request(
+      w,
+      s,
+      false,
+      "heartbeat",
+      "",
+      [json::field("op", json::JsonValue::JStr("heartbeat"))],
+      tr.timeouts.frame_ms,
+      origin_gen,
+      stop,
+    )
+  }
+
+  if op == "frame_req" {
+    let fields : Array[json::JsonField] = [json::field("op", json::JsonValue::JStr("frame_req"))]
+    match clamped_width {
+      Some(cw) => fields.push(json::field("max_width", json::JsonValue::JInt(cw)))
+      None => ()
+    }
+    match crop_opt {
+      Some(c) => fields.push(json::field("crop", json::JsonValue::JStr(c)))
+      None => ()
+    }
+    match json_get_field(params, "zoom_rect") {
+      Some(v) => fields.push(json::field("zoom_rect", v))
+      None => ()
+    }
+    match json_get_field(params, "min_frame_seq") {
+      Some(v) => fields.push(json::field("min_frame_seq", v))
+      None => ()
+    }
+    match json_get_field(params, "min_capture_ts_ms") {
+      Some(v) => fields.push(json::field("min_capture_ts_ms", v))
+      None => ()
+    }
+    match ax_base_seq_opt {
+      Some(seq) => fields.push(json::field("ax_base_seq", json::JsonValue::JInt(seq)))
+      None => ()
+    }
+    return handle.send_request(w, s, false, "frame_req", "", fields, tr.timeouts.frame_ms, origin_gen, stop)
+  }
+
+  // op == "act"
+  let mut delay_opt : Option[Int64] = None
+  match json_get_field(params, "return_frame_after_ms") {
+    None => ()
+    Some(v) => {
+      match lc_is_non_neg_safe_int(v) {
+        Some(n) => delay_opt = Some(if n > 300L { 300L } else { n })
+        None => return lc_invalid("return_frame_after_ms")
+      }
+    }
+  }
+  let fields : Array[json::JsonField] = [
+    json::field("op", json::JsonValue::JStr("act")),
+    json::field("action_id", json::JsonValue::JStr(action_id_str)),
+  ]
+  match json_get_field(params, "expected_frame_seq") {
+    Some(v) => fields.push(json::field("expected_frame_seq", v))
+    None => ()
+  }
+  match json_get_field(params, "expected_geom_gen") {
+    Some(v) => fields.push(json::field("expected_geom_gen", v))
+    None => ()
+  }
+  match json_get_field(params, "anchor_window_id") {
+    Some(v) => fields.push(json::field("anchor_window_id", v))
+    None => ()
+  }
+  fields.push(json::field("action", action_val))
+  match delay_opt {
+    Some(d) => fields.push(json::field("return_frame_after_ms", json::JsonValue::JInt(d)))
+    None => ()
+  }
+  match ax_base_seq_opt {
+    Some(seq) => fields.push(json::field("ax_base_seq", json::JsonValue::JInt(seq)))
+    None => ()
+  }
+
+  let act_timeout = if is_batch_action { tr.timeouts.batch_act_ms } else { tr.timeouts.act_ms }
+  let start_ms = proc::monotonic_ms(w)
+  let reply = handle.send_request(w, s, false, "act", action_id_str, fields, act_timeout, origin_gen, stop)
+  if lc_reply_type(reply) == "act_receipt" && !json_has_field(reply, "id") {
+    let elapsed = proc::monotonic_ms(w) - start_ms
+    return lc_with_elapsed_ms(reply, if elapsed < 0L { 0L } else { elapsed })
+  }
+  reply
+}

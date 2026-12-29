@@ -1,0 +1,878 @@
+// The ops' contract, carried over from `client/shell`'s Rust tests of them (fs_ops.rs `mod tests`, tests.rs
+// `writes_hashes_and_moves_the_station_programs_files`, `fs_write_respects_mode_and_lstat_follow_follows_symlink`,
+// `fs_write_and_rename_sync_dir_validation_and_durability`, the scan half of `packs_a_syncs_pieces...`). The zstd
+// here is a stand-in (`Z:` before the bytes): the shell's own is checked by `stillfail-pion --smoke-shell`.
+
+import "base_codec"
+import "crypto"
+import "fs"
+import "ioerr"
+import "os"
+import "proc"
+
+fn check(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic("check failed: " + what)
+  }
+}
+
+fn fake_compress(b : Bytes) -> Result[Bytes, String] {
+  Ok(("Z:" + b.to_string()).to_bytes())
+}
+
+fn fake_unpack(b : Bytes) -> Result[Bytes, String] {
+  if b.length() < 2 || b[0].to_int() != 90 || b[1].to_int() != 58 {
+    return Err("not a zstd frame")
+  }
+  Ok(b.slice(2, b.length()))
+}
+
+fn fake_open() -> Result[Int64, String] {
+  Ok(7L)
+}
+
+/// The stand-in's stream hands back at most 5 bytes a call, as the shell's does `TEXT_PART` at a time.
+let PUSHED : Mutex[Array[String]] = Mutex::new([])
+
+fn fake_push(_id : Int64, b : ImmBytes) -> Result[(ImmBytes, Bool), String] {
+  let (out, more) = PUSHED.with_lock(fn(held : Array[String]) -> (String, Bool) {
+    if b.length() > 0 {
+      held.push(b.to_string())
+    }
+    if held.length() == 0 {
+      return ("", false)
+    }
+    let head = held[0].to_bytes()
+    if head.length() <= 5 {
+      let _ = held.remove(0)
+      return (head.to_string(), held.length() > 0)
+    }
+    held[0] = head.slice(5, head.length()).to_string()
+    (head.slice(0, 5).to_string(), true)
+  })
+  Ok((ImmBytes::from_string(out), more))
+}
+
+fn fake_alive() -> Bool {
+  true
+}
+
+fn fake_dead() -> Bool {
+  false
+}
+
+fn fake_close(_id : Int64) -> Unit {
+  ()
+}
+
+fn z() -> Codec {
+  Codec::{ compress: fake_compress, unpack: fake_unpack, open: fake_open, push: fake_push, close: fake_close, alive: fake_alive }
+}
+
+fn tmp(w : World) -> String {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "sfo-*") {
+    Ok(d) => d
+    Err(e) => panic("temp dir: " + e.message)
+  }
+}
+
+fn args(fields : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  base_codec::json_obj(fields)
+}
+
+fn call(w : World, op : String, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  run(w, z(), op, a, None)
+}
+
+fn ok(w : World, op : String, a : base_codec::Json) -> base_codec::Json {
+  match call(w, op, a) {
+    Ok(v) => v
+    Err(e) => panic(op + " failed: " + e)
+  }
+}
+
+fn err_of(w : World, op : String, a : base_codec::Json) -> String {
+  match call(w, op, a) {
+    Ok(v) => panic(op + " answered " + base_codec::json_stringify(v))
+    Err(e) => e
+  }
+}
+
+fn js(v : base_codec::Json) -> String {
+  base_codec::json_stringify(v)
+}
+
+fn field(v : base_codec::Json, k : String) -> base_codec::Json {
+  base_codec::json_get(v, k).unwrap_or(base_codec::Json::Null)
+}
+
+fn p(dir : String, name : String) -> String {
+  dir + "/" + name
+}
+
+fn put_file(w : World, path : String, data : Bytes) -> Unit {
+  match fs::write_file(w, path, data) {
+    Ok(_) => ()
+    Err(e) => panic("write " + path + ": " + e.message)
+  }
+}
+
+fn read_bytes(w : World, path : String) -> Bytes {
+  match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(e) => panic("read " + path + ": " + e.message)
+  }
+}
+
+fn contains(s : String, part : String) -> Bool {
+  s.contains(part)
+}
+
+fn repeat(c : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n {
+    sb.write_string(c)
+  }
+  sb.to_string()
+}
+
+fn filled(n : Int, byte : Int) -> Bytes {
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = byte as Byte
+  }
+  b
+}
+
+fn cat(a : Bytes, b : Bytes) -> Bytes {
+  let out = Bytes::new(a.length() + b.length())
+  a.blit_to(out, 0, 0, a.length())
+  b.blit_to(out, 0, a.length(), b.length())
+  out
+}
+
+fn mode_bits(w : World, path : String) -> Int {
+  match fs::lstat(w, path) {
+    Ok(m) => m.mode & 511
+    Err(e) => panic("lstat " + path + ": " + e.message)
+  }
+}
+
+test "node_ms joins seconds and nanoseconds as Node does, before 1970 too" {
+  check(node_ms(0L, 0) == 0.0, "epoch")
+  // -500 ms: second -1 with 500_000_000 ns
+  check(node_ms(-500L, 500000000) == -500.0, "-500 ms")
+  // 100 ns before 1970 (one Windows FILETIME tick), as Node v24.22.1 says it
+  check(node_ms(-1L, 999999900) == -1.0 * 1000.0 + 999999900.0 / 1000000.0, "-100 ns")
+  check(node_ms(-1001L, 999000000) == -1001.0, "-1001 ms")
+  check(node_ms(1700000000000L, 600) == 1700000000000.0006, "fraction kept")
+}
+
+test "lossy decoding replaces each maximal ill-formed part once" {
+  check(lossy("a\u{4e2d}b".to_bytes()) == "a\u{4e2d}b", "valid")
+  let bad = Bytes::new(5)
+  bad[0] = 97 as Byte
+  bad[1] = 0xE4 as Byte
+  bad[2] = 0xB8 as Byte
+  bad[3] = 0xFF as Byte
+  bad[4] = 98 as Byte
+  check(lossy(bad) == "a\u{fffd}\u{fffd}b", "truncated then invalid")
+}
+
+test "files are written whole, hashed, read back and moved" (w : World) {
+  let dir = tmp(w)
+  let plain = ok(w, "fs.write", args([("path", jstr(p(dir, "a/b/plain.txt"))), ("text", jstr("\u{4e2d}\n"))]))
+  check(js(field(plain, "sha256")) == js(jstr(crypto::sha256_hex("\u{4e2d}\n".to_bytes()))), "sha256")
+  check(js(field(plain, "size")) == "4", "size")
+  check(read_bytes(w, p(dir, "a/b/plain.txt")).to_string() == "\u{4e2d}\n", "bytes on disk")
+  let packed = ok(w, "fs.write", args([("path", jstr(p(dir, "a/packed.zst"))), ("text", jstr(repeat("x", 1000))), ("zstd", base_codec::json_bool(true))]))
+  let on_disk = read_bytes(w, p(dir, "a/packed.zst"))
+  check(js(packed) == js(args([("sha256", jstr(crypto::sha256_hex(on_disk))), ("size", jint(on_disk.length().to_int64()))])), "packed answer")
+  check(js(ok(w, "fs.read", args([("path", jstr(p(dir, "a/packed.zst"))), ("zstd", base_codec::json_bool(true))]))) == js(jstr(repeat("x", 1000))), "zstd read")
+  match fs::read_dir(w, p(dir, "a")) {
+    Ok(es) => check(es.length() == 2, "nothing left beside it")
+    Err(_) => check(false, "read_dir")
+  }
+  check(js(ok(w, "fs.hash", args([("path", jstr(p(dir, "a/b/plain.txt")))]))) == js(field(plain, "sha256")), "fs.hash")
+  check(js(ok(w, "fs.bytes", args([("path", jstr(p(dir, "a/packed.zst"))), ("zstd", base_codec::json_bool(true))]))) == js(jstr(hex(repeat("x", 1000).to_bytes()))), "bytes zstd")
+  let whole = match ok(w, "fs.bytes", args([("path", jstr(p(dir, "a/b/plain.txt")))])) {
+    base_codec::Json::Str(s) => s
+    _ => panic("whole")
+  }
+  let piece = ok(w, "fs.bytes", args([("path", jstr(p(dir, "a/b/plain.txt"))), ("from", jint(1L)), ("length", jint(2L))]))
+  check(js(piece) == js(jstr(whole.to_bytes().slice(2, 6).to_string())), "a piece")
+  check(contains(err_of(w, "fs.bytes", args([("path", jstr(p(dir, "a/b/plain.txt"))), ("from", jint(1L)), ("length", jint(1000000L)), ("exact", base_codec::json_bool(true))])), "ended early"), "exact")
+  check(js(ok(w, "fs.bytes", args([("path", jstr(p(dir, "none")))]))) == "null", "bytes none")
+  check(js(ok(w, "fs.hash", args([("path", jstr(p(dir, "none")))]))) == "null", "hash none")
+  // copied, renamed, a folder made, then let go with what it holds; nothing there is no failure
+  check(js(ok(w, "fs.copy", args([("from", jstr(p(dir, "a/b/plain.txt"))), ("to", jstr(p(dir, "a/copy.txt")))]))) == "null", "copy")
+  check(js(ok(w, "fs.rename", args([("from", jstr(p(dir, "a/copy.txt"))), ("to", jstr(p(dir, "a/moved.txt")))]))) == "null", "rename")
+  check(read_bytes(w, p(dir, "a/moved.txt")).to_string() == "\u{4e2d}\n", "moved")
+  check(js(ok(w, "fs.mkdir", args([("path", jstr(p(dir, "c/d")))]))) == "null", "mkdir -p")
+  check(js(ok(w, "fs.mkdir", args([("path", jstr(p(dir, "c/d")))]))) == "null", "mkdir again")
+  check(js(ok(w, "fs.mkdir", args([("path", jstr(p(dir, "c/lock"))), ("recursive", base_codec::json_bool(false))]))) == "null", "mkdir one")
+  check(contains(err_of(w, "fs.mkdir", args([("path", jstr(p(dir, "c/lock"))), ("recursive", base_codec::json_bool(false))])), "EEXIST"), "EEXIST")
+  check(err_of(w, "fs.remove", args([("path", jstr(p(dir, "a")))])).length() > 0, "remove a full dir")
+  check(js(ok(w, "fs.remove", args([("path", jstr(p(dir, "a"))), ("recursive", base_codec::json_bool(true))]))) == "null", "remove -r")
+  check(js(ok(w, "fs.remove", args([("path", jstr(p(dir, "a")))]))) == "null", "remove nothing")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "links, modes, hard links, Git blob ids and lstat" (w : World) {
+  if is_win() {
+    return
+  }
+  let dir = tmp(w)
+  put_file(w, p(dir, "plain.txt"), "\u{4e2d}\n".to_bytes())
+  check(js(ok(w, "fs.symlink", args([("target", jstr(p(dir, "plain.txt"))), ("path", jstr(p(dir, "link")))]))) == "null", "symlink")
+  check(js(ok(w, "fs.stat", args([("path", jstr(p(dir, "link"))), ("lstat", base_codec::json_bool(true))]))) == "\"link\"", "stat lstat")
+  check(js(ok(w, "fs.stat", args([("path", jstr(p(dir, "link")))]))) == "\"file\"", "stat")
+  check(js(ok(w, "fs.stat", args([("path", jstr(dir))]))) == "\"dir\"", "stat dir")
+  check(js(ok(w, "fs.stat", args([("path", jstr(p(dir, "none")))]))) == "null", "stat none")
+  let st = ok(w, "fs.lstat", args([("path", jstr(p(dir, "plain.txt")))]))
+  check(js(field(st, "kind")) == "\"file\"" && js(field(st, "size")) == "4", "lstat kind size")
+  match (field(st, "ino"), field(st, "mtimeMs"), field(st, "ctimeMs")) {
+    (base_codec::Json::Num(i, _), base_codec::Json::Num(m, _), base_codec::Json::Num(c, _)) => check(i > 0.0 && m > 0.0 && c > 0.0, "times")
+    _ => check(false, "lstat numbers")
+  }
+  check(js(field(ok(w, "fs.lstat", args([("path", jstr(p(dir, "link")))])), "kind")) == "\"link\"", "lstat link")
+  let followed = ok(w, "fs.lstat", args([("path", jstr(p(dir, "link"))), ("follow", base_codec::json_bool(true))]))
+  check(js(field(followed, "kind")) == "\"file\"" && js(field(followed, "size")) == "4", "lstat follow")
+  check(contains(err_of(w, "fs.lstat", args([("path", jstr(p(dir, "link"))), ("follow", jstr("true"))])), "follow"), "follow must be a boolean")
+  check(js(ok(w, "fs.readlink", args([("path", jstr(p(dir, "link")))]))) == js(jstr(p(dir, "plain.txt"))), "readlink")
+  check(js(ok(w, "fs.readlink", args([("path", jstr(p(dir, "plain.txt")))]))) == "null", "readlink no link")
+  check(js(ok(w, "fs.chmod", args([("path", jstr(p(dir, "plain.txt"))), ("mode", jint(493L))]))) == "null", "chmod")
+  check(mode_bits(w, p(dir, "plain.txt")) == 493, "0755")
+  check(contains(err_of(w, "fs.chmod", args([("path", jstr(p(dir, "plain.txt")))])), "mode is required"), "chmod mode")
+  check(js(ok(w, "fs.link", args([("from", jstr(p(dir, "plain.txt"))), ("to", jstr(p(dir, "hard")))]))) == "true", "link")
+  check(js(ok(w, "fs.link", args([("from", jstr(p(dir, "plain.txt"))), ("to", jstr(p(dir, "hard")))]))) == "false", "link again")
+  // `printf '中\n' | git hash-object --stdin`
+  check(js(ok(w, "fs.gitblob", args([("path", jstr(p(dir, "plain.txt"))), ("size", jint(4L))]))) == "\"74088efd486cfe7ecada1b668aa911b8f767b99a\"", "gitblob")
+  check(contains(err_of(w, "fs.gitblob", args([("path", jstr(p(dir, "plain.txt"))), ("size", jint(5L))])), "changed while it was read"), "gitblob size")
+  check(js(ok(w, "fs.gitblob", args([("path", jstr(p(dir, "none"))), ("size", jint(5L))]))) == "null", "gitblob none")
+  check(js(ok(w, "fs.lstat", args([("path", jstr(p(dir, "nothing")))]))) == "null", "lstat none")
+  // a removed link goes, not what it names
+  check(js(ok(w, "fs.remove", args([("path", jstr(p(dir, "link")))]))) == "null", "remove link")
+  check(js(ok(w, "fs.stat", args([("path", jstr(p(dir, "plain.txt")))]))) == "\"file\"", "target kept")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "fs.write keeps its mode, refuses bad ones before the disk, and fs.put writes where it is told" (w : World) {
+  let dir = tmp(w)
+  let target = p(dir, "secret.json")
+  let res = ok(w, "fs.write", args([("path", jstr(target)), ("text", jstr("{\"k\":1}")), ("mode", jint(384L))]))
+  check(js(field(res, "size")) == "7", "size 7")
+  if !is_win() {
+    check(mode_bits(w, target) == 384, "0600")
+  }
+  let bad : Array[base_codec::Json] = [jstr("0600"), jint(-1L), jint(512L), base_codec::Json::Null, base_codec::json_bool(true)]
+  for i in 0..<bad.length() {
+    check(contains(err_of(w, "fs.write", args([("path", jstr(target)), ("text", jstr("overwritten")), ("mode", bad[i])])), "mode"), "bad mode")
+  }
+  check(read_bytes(w, target).to_string() == "{\"k\":1}", "kept")
+  // syncDir: false is taken; any other type fails closed
+  let staged = p(dir, "durable/batch.writing")
+  let _ = ok(w, "fs.write", args([("path", jstr(staged)), ("text", jstr("v2")), ("syncDir", base_codec::json_bool(false))]))
+  let bad_sync : Array[base_codec::Json] = [jstr("true"), jint(1L), base_codec::Json::Null]
+  for i in 0..<bad_sync.length() {
+    check(contains(err_of(w, "fs.write", args([("path", jstr(staged)), ("text", jstr("clobbered")), ("syncDir", bad_sync[i])])), "syncDir"), "bad syncDir")
+    check(contains(err_of(w, "fs.rename", args([("from", jstr(staged)), ("to", jstr(p(dir, "x"))), ("syncDir", bad_sync[i])])), "syncDir"), "bad rename syncDir")
+  }
+  check(read_bytes(w, staged).to_string() == "v2", "staged kept")
+  let _ = ok(w, "fs.rename", args([("from", jstr(staged)), ("to", jstr(p(dir, "durable/final.txt"))), ("syncDir", base_codec::json_bool(true))]))
+  let _ = fs::create_dir_all(w, p(dir, "other"))
+  let _ = ok(w, "fs.rename", args([("from", jstr(p(dir, "durable/final.txt"))), ("to", jstr(p(dir, "other/moved.txt"))), ("syncDir", base_codec::json_bool(true))]))
+  check(read_bytes(w, p(dir, "other/moved.txt")).to_string() == "v2", "moved durably")
+  if !is_win() {
+    // a write-and-search-only folder: its fsync refused after the rename is no failure
+    let wo = p(dir, "write-only")
+    let _ = fs::create_dir_all(w, wo)
+    let _ = fs::set_permissions(w, wo, 192)
+    let r = call(w, "fs.write", args([("path", jstr(p(wo, "ok.txt"))), ("text", jstr("wo"))]))
+    let _ = fs::set_permissions(w, wo, 493)
+    check(r is Ok(_), "write-only parent")
+    check(read_bytes(w, p(wo, "ok.txt")).to_string() == "wo", "written there")
+  }
+  // a temporary file already there is never taken away
+  put_file(w, p(dir, "pre.tmp"), "keep-me".to_bytes())
+  check(write_temp_exclusive(w, p(dir, "pre.tmp"), "new".to_bytes(), Some(384)) is Err(_), "exclusive")
+  check(read_bytes(w, p(dir, "pre.tmp")).to_string() == "keep-me", "pre-existing kept")
+  // fs.put: appended, at an offset, cut, exclusive, never through a link, a regular file only
+  let put = p(dir, "put.bin")
+  check(put_op(w, args([("path", jstr(put))]), "abc") == "{\"size\":3}", "put new")
+  check(put_op(w, args([("path", jstr(put))]), "de") == "{\"size\":5}", "appended")
+  check(put_op(w, args([("path", jstr(put)), ("offset", jint(1L)), ("truncate", base_codec::json_bool(true)), ("sync", base_codec::json_bool(true))]), "X") == "{\"size\":2}", "cut")
+  check(read_bytes(w, put).to_string() == "aX", "put bytes")
+  check(run(w, z(), "fs.put", args([("path", jstr(put)), ("exclusive", base_codec::json_bool(true))]), Some("y".to_bytes())) is Err(_), "exclusive put")
+  check(run(w, z(), "fs.put", args([("path", jstr(dir))]), Some("y".to_bytes())) is Err(_), "a directory")
+  check(js(field(ok(w, "fs.meta", args([("path", jstr(dir))])), "dir")) == "true", "directory stays a directory")
+  check(read_bytes(w, put).to_string() == "aX", "directory contents intact")
+  check(put_op(w, args([("path", jstr(put)), ("offset", jint(0L)), ("truncate", base_codec::json_bool(true)), ("nofollow", base_codec::json_bool(true))]), "aX") == "{\"size\":2}", "nofollow regular file")
+  check(read_bytes(w, put).to_string() == "aX", "nofollow regular bytes")
+  if !is_win() {
+    let _ = fs::symlink(w, put, p(dir, "put.link"))
+    check(run(w, z(), "fs.put", args([("path", jstr(p(dir, "put.link"))), ("nofollow", base_codec::json_bool(true))]), Some("y".to_bytes())) is Err(_), "nofollow")
+    let _ = ok(w, "fs.mkdir", args([("path", jstr(p(dir, "fifo-dir")))]))
+  } else {
+    match fs::symlink(w, put, p(dir, "put.link")) {
+      Ok(_) => {
+        check(run(w, z(), "fs.put", args([("path", jstr(p(dir, "put.link"))), ("nofollow", base_codec::json_bool(true))]), Some("y".to_bytes())) is Err(_), "nofollow windows symlink")
+        check(read_bytes(w, put).to_string() == "aX", "nofollow windows target intact")
+      }
+      Err(_) => ()
+    }
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "reads: strict and lossy text, from, tail and lines" (w : World) {
+  let dir = tmp(w)
+  let bom = Bytes::new(3)
+  bom[0] = 0xEF as Byte
+  bom[1] = 0xBB as Byte
+  bom[2] = 0xBF as Byte
+  put_file(w, p(dir, "bom.txt"), cat(bom, "hi\r\nthere\nlast".to_bytes()))
+  check(js(ok(w, "fs.read", args([("path", jstr(p(dir, "bom.txt"))), ("strict", base_codec::json_bool(true))]))) == js(jstr("hi\r\nthere\nlast")), "strict drops the BOM")
+  check(js(ok(w, "fs.read", args([("path", jstr(p(dir, "bom.txt")))]))) == js(jstr(cat(bom, "hi\r\nthere\nlast".to_bytes()).to_string())), "lossy keeps it")
+  let bad = cat("ok".to_bytes(), filled(1, 0xFF))
+  put_file(w, p(dir, "bad.txt"), bad)
+  check(js(ok(w, "fs.read", args([("path", jstr(p(dir, "bad.txt"))), ("strict", base_codec::json_bool(true))]))) == "null", "strict refuses")
+  check(js(ok(w, "fs.read", args([("path", jstr(p(dir, "bad.txt")))]))) == js(jstr("ok\u{fffd}")), "lossy replaces")
+  check(js(ok(w, "fs.read", args([("path", jstr(p(dir, "none")))]))) == "null", "read none")
+  check(js(ok(w, "fs.from", args([("path", jstr(p(dir, "bom.txt"))), ("from", jint(7L))]))) == js(jstr("there\nlast")), "from")
+  check(js(ok(w, "fs.from", args([("path", jstr(p(dir, "bom.txt")))]))) == js(jstr(cat(bom, "hi\r\nthere\nlast".to_bytes()).to_string())), "from keeps the BOM")
+  check(js(ok(w, "fs.from", args([("path", jstr(p(dir, "none")))]))) == "null", "from none")
+  check(js(ok(w, "fs.tail", args([("path", jstr(p(dir, "bom.txt")))]))) == js(jstr("hi\r\nthere\nlast")), "tail drops the BOM")
+  check(js(ok(w, "fs.tail", args([("path", jstr(p(dir, "bom.txt"))), ("bytes", jint(4L))]))) == js(jstr("last")), "tail end")
+  check(js(ok(w, "fs.tail", args([("path", jstr(p(dir, "none")))]))) == "null", "tail none")
+  check(js(ok(w, "fs.lines", args([("path", jstr(p(dir, "bom.txt")))]))) == js(base_codec::Json::Arr([jstr("hi"), jstr("there"), jstr("last")])), "lines")
+  check(js(ok(w, "fs.lines", args([("path", jstr(p(dir, "bom.txt"))), ("limit", jint(2L))]))) == js(base_codec::Json::Arr([jstr("hi"), jstr("there")])), "lines limit")
+  check(js(ok(w, "fs.lines", args([("path", jstr(p(dir, "bom.txt"))), ("max", jint(7L))]))) == js(base_codec::Json::Arr([jstr("hi"), jstr("there"), jstr("last")])), "lines max fits (a BOM counted)")
+  check(js(ok(w, "fs.lines", args([("path", jstr(p(dir, "bom.txt"))), ("max", jint(5L))]))) == js(base_codec::Json::Arr([jstr(""), jstr(""), jstr("last")])), "a long line is empty")
+  put_file(w, p(dir, "badline.txt"), cat(cat("a\n".to_bytes(), bad), "\nc\n".to_bytes()))
+  check(js(ok(w, "fs.lines", args([("path", jstr(p(dir, "badline.txt")))]))) == js(base_codec::Json::Arr([jstr("a")])), "lines stop at bad UTF-8")
+  check(js(ok(w, "fs.lines", args([("path", jstr(p(dir, "none")))]))) == "[]", "lines none")
+  // a line across the 64 KiB reads
+  let long = repeat("y", 70000)
+  put_file(w, p(dir, "long.txt"), ("a\n" + long + "\nb").to_bytes())
+  check(js(ok(w, "fs.lines", args([("path", jstr(p(dir, "long.txt")))]))) == js(base_codec::Json::Arr([jstr("a"), jstr(long), jstr("b")])), "long line")
+  let _ = fs::remove_all(w, dir)
+}
+
+fn dir_is_case_sensitive(w : World, dir : String) -> Bool {
+  let probe_lo = p(dir, "a")
+  let probe_hi = p(dir, "A")
+  put_file(w, probe_lo, "probe".to_bytes())
+  let same = match fs::read_file(w, probe_hi) {
+    Ok(b) => b.to_string() == "probe"
+    Err(_) => false
+  }
+  let _ = fs::remove_file(w, probe_lo)
+  !same
+}
+
+test "readdir: sorted by bytes, kinds, disk order" (w : World) {
+  let dir = tmp(w)
+  let case_sensitive = dir_is_case_sensitive(w, dir)
+  let upper = if case_sensitive { "B" } else { "Z" }
+  put_file(w, p(dir, "b"), Bytes::new(0))
+  put_file(w, p(dir, upper), Bytes::new(0))
+  put_file(w, p(dir, "\u{4e2d}"), Bytes::new(0))
+  let _ = fs::create_dir(w, p(dir, "a"))
+  if !is_win() {
+    check(js(ok(w, "fs.readdir", args([("path", jstr(dir))]))) == js(base_codec::Json::Arr([jstr(upper), jstr("a"), jstr("b"), jstr("\u{4e2d}")])), "byte order")
+    let _ = fs::symlink(w, "b", p(dir, "l"))
+    let typed = ok(w, "fs.readdir", args([("path", jstr(dir)), ("types", base_codec::json_bool(true))]))
+    check(js(typed) == "[[\"" + upper + "\",\"file\"],[\"a\",\"dir\"],[\"b\",\"file\"],[\"l\",\"link\"],[\"\u{4e2d}\",\"file\"]]", "types")
+  }
+  match ok(w, "fs.readdir", args([("path", jstr(dir)), ("disk", base_codec::json_bool(true))])) {
+    base_codec::Json::Arr(items) => check(items.length() >= 4, "disk order")
+    _ => check(false, "disk")
+  }
+  check(js(ok(w, "fs.readdir", args([("path", jstr(p(dir, "none")))]))) == "null", "readdir none")
+  let m = ok(w, "fs.meta", args([("path", jstr(p(dir, "b")))]))
+  check(js(field(m, "size")) == "0" && js(field(m, "dir")) == "false", "meta")
+  match (field(m, "mtimeMs"), field(m, "mtime")) {
+    (base_codec::Json::Num(a, _), base_codec::Json::Num(b, _)) => check(a > 0.0 && b >= a && b < a + 1.0, "meta times")
+    _ => check(false, "meta numbers")
+  }
+  check(js(field(ok(w, "fs.meta", args([("path", jstr(dir))])), "dir")) == "true", "meta dir")
+  check(js(ok(w, "fs.meta", args([("path", jstr(p(dir, "none")))]))) == "null", "meta none")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "realpath resolves links part by part as Node does" (w : World) {
+  if is_win() {
+    return
+  }
+  let dir0 = tmp(w)
+  let dir = match node_realpath(w, dir0) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let _ = fs::create_dir_all(w, p(dir, "real/inner"))
+  put_file(w, p(dir, "real/inner/f"), Bytes::new(0))
+  let _ = fs::symlink(w, "real", p(dir, "rel"))
+  let _ = fs::symlink(w, p(dir, "real/inner"), p(dir, "abs"))
+  check(js(ok(w, "fs.realpath", args([("path", jstr(p(dir, "rel/inner/f")))]))) == js(jstr(p(dir, "real/inner/f"))), "relative link")
+  check(js(ok(w, "fs.realpath", args([("path", jstr(p(dir, "abs/../real/./inner/f")))]))) == js(jstr(p(dir, "real/inner/f"))), "names first")
+  check(js(ok(w, "fs.realpath", args([("path", jstr(p(dir, "abs/../inner/f")))]))) == "null", "names first, not the link")
+  check(js(ok(w, "fs.realpath", args([("path", jstr(p(dir, "abs/f")))]))) == js(jstr(p(dir, "real/inner/f"))), "absolute link")
+  check(js(ok(w, "fs.realpath", args([("path", jstr(p(dir, "rel/none")))]))) == "null", "missing")
+  check(js(ok(w, "fs.realpath", args([("path", jstr(""))]))) == "null", "an empty path is none, never the working directory")
+  let _ = fs::symlink(w, "loop", p(dir, "loop"))
+  check(js(ok(w, "fs.realpath", args([("path", jstr(p(dir, "loop")))]))) == "null", "a loop")
+  match ok(w, "fs.realpath", args([("path", jstr("."))])) {
+    base_codec::Json::Str(s) => check(s == os::cwd(w).unwrap_or(""), "cwd")
+    _ => check(false, "cwd realpath")
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "scan: kinds, Git blob ids within most, link targets, nothing there" (w : World) {
+  let dir = tmp(w)
+  let content = Bytes::new(300000)
+  for i in 0..<300000 {
+    content[i] = ((i * 7) % 251) as Byte
+  }
+  put_file(w, p(dir, "f"), content)
+  put_file(w, p(dir, "empty"), Bytes::new(0))
+  let h = crypto::Sha1::new()
+  h.update("blob 300000".to_bytes())
+  h.update(Bytes::new(1))
+  h.update(content)
+  let id_f = h.finalize_hex()
+  let paths : Array[base_codec::Json] = [jstr(p(dir, "f")), jstr(p(dir, "none")), jstr(p(dir, "empty"))]
+  if !is_win() {
+    let _ = fs::symlink(w, "f", p(dir, "l"))
+    paths.push(jstr(p(dir, "l")))
+  }
+  for i in 0..<20 {
+    paths.push(jstr(p(dir, "f")))
+    let _ = i
+  }
+  let scan = ok(w, "fs.scan", args([("paths", base_codec::Json::Arr(paths)), ("hash", base_codec::json_bool(true)), ("most", jint(1000000L))]))
+  let items = match scan {
+    base_codec::Json::Arr(xs) => xs
+    _ => panic("scan")
+  }
+  check(items.length() == paths.length(), "in order, all")
+  check(js(field(items[0], "kind")) == "\"file\"" && js(field(items[0], "hash")) == js(jstr(id_f)) && js(field(items[0], "size")) == "300000", "file")
+  check(js(items[1]) == "null", "none")
+  check(js(field(items[2], "hash")) == "\"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\"", "empty blob")
+  if !is_win() {
+    check(js(field(items[3], "kind")) == "\"link\"" && js(field(items[3], "link")) == "\"f\"", "link")
+    match field(items[0], "dev") {
+      base_codec::Json::Num(d, _) => check(d > 0.0, "dev")
+      _ => check(false, "dev")
+    }
+    let followed = ok(w, "fs.scan", args([("paths", base_codec::Json::Arr([jstr(p(dir, "l"))])), ("follow", base_codec::json_bool(true))]))
+    check(js(followed).contains("\"kind\":\"file\"") && !js(followed).contains("link"), "followed")
+  }
+  for i in 4..<items.length() {
+    check(js(field(items[i], "hash")) == js(jstr(id_f)), "each in order")
+  }
+  let small = ok(w, "fs.scan", args([("paths", base_codec::Json::Arr([jstr(p(dir, "f"))])), ("hash", base_codec::json_bool(true)), ("most", jint(10L))]))
+  check(!js(small).contains("hash"), "over most: no id")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "clone and clone_verified: CoW where it can, a clean copy else, a donor taken only as it is to be" (w : World) {
+  let dir = tmp(w)
+  put_file(w, p(dir, "src"), "\u{4e2d}\n".to_bytes())
+  let c = ok(w, "fs.clone", args([("from", jstr(p(dir, "src"))), ("to", jstr(p(dir, "dst")))]))
+  check(js(c) == "{\"kind\":\"cow\"}" || js(c) == "{\"kind\":\"copy\"}", "clone kind")
+  check(read_bytes(w, p(dir, "dst")).to_string() == "\u{4e2d}\n", "cloned bytes")
+  // over a file there: replaced; exclusive: refused
+  put_file(w, p(dir, "src"), "two".to_bytes())
+  let _ = ok(w, "fs.clone", args([("from", jstr(p(dir, "src"))), ("to", jstr(p(dir, "dst")))]))
+  check(read_bytes(w, p(dir, "dst")).to_string() == "two", "replaced")
+  check(err_of(w, "fs.clone", args([("from", jstr(p(dir, "src"))), ("to", jstr(p(dir, "dst"))), ("excl", base_codec::json_bool(true))])) == "fs.clone failed (rc=-7)", "excl")
+  check(err_of(w, "fs.clone", args([("from", jstr(p(dir, "none"))), ("to", jstr(p(dir, "x")))])) == "fs.clone failed (rc=-2)", "missing")
+  check(err_of(w, "fs.clone", args([("from", jstr(dir)), ("to", jstr(p(dir, "x")))])) == "fs.clone failed (rc=-4)", "a directory")
+  // allowCopy=false: either true CoW clone or rc=-8 with no destination file (never byte-copy fallback)
+  let strict_dst = p(dir, "strict-cow")
+  match op_clone(w, args([("from", jstr(p(dir, "src"))), ("to", jstr(strict_dst)), ("allowCopy", base_codec::json_bool(false))])) {
+    Ok(v) => {
+      check(js(v) == "{\"kind\":\"cow\"}", "allowCopy=false must never fall back to copy, got " + js(v))
+      check(read_bytes(w, strict_dst).to_string() == "two", "strict cow cloned bytes")
+    }
+    Err(e) => {
+      check(e == "fs.clone failed (rc=-8)", "allowCopy=false failure must be rc=-8, got " + e)
+      check(fs::lstat(w, strict_dst) is Err(_), "allowCopy=false failure must leave no destination file")
+    }
+  }
+  // verified: "two" is blob 4da2eb6c...
+  let _ = fs::create_dir_all(w, p(dir, "donor/sub"))
+  let _ = fs::create_dir_all(w, p(dir, "blobs"))
+  put_file(w, p(dir, "donor/sub/f"), "two".to_bytes())
+  let h = crypto::Sha1::new()
+  h.update("blob 3".to_bytes())
+  h.update(Bytes::new(1))
+  h.update("two".to_bytes())
+  let id = h.finalize_hex()
+  let base = [("donorRoot", jstr(p(dir, "donor"))), ("hash", jstr(id)), ("blobsDir", jstr(p(dir, "blobs")))]
+  let v = ok(w, "fs.clone_verified", with(base, [("donorRel", jstr("sub/f")), ("size", jint(3L)), ("tmpName", jstr("t1"))]))
+  check(js(v) == "{\"ok\":true,\"kind\":\"cow\"}" || js(v) == "{\"ok\":true,\"kind\":\"copy\"}", "verified")
+  check(read_bytes(w, p(dir, "blobs/t1")).to_string() == "two", "verified bytes")
+  if !is_win() {
+    check(mode_bits(w, p(dir, "blobs/t1")) == 384, "0600")
+  }
+  check(js(ok(w, "fs.clone_verified", with(base, [("donorRel", jstr("sub/f")), ("size", jint(4L)), ("tmpName", jstr("t2"))]))) == "{\"ok\":false,\"kind\":\"miss\"}", "another size")
+  check(js(ok(w, "fs.clone_verified", with(base, [("donorRel", jstr("../donor/sub/f")), ("size", jint(3L)), ("tmpName", jstr("t3"))]))) == "{\"ok\":false,\"kind\":\"miss\"}", "no ..")
+  check(js(ok(w, "fs.clone_verified", with(base, [("donorRel", jstr("/sub/f")), ("size", jint(3L)), ("tmpName", jstr("t3"))]))) == "{\"ok\":false,\"kind\":\"miss\"}", "not absolute")
+  check(err_of(w, "fs.clone_verified", with(base, [("donorRel", jstr("sub/f")), ("size", jint(3L)), ("tmpName", jstr("a/b"))])) == "fs.clone_verified failed (rc=-6)", "one name")
+  check(err_of(w, "fs.clone_verified", with(base, [("donorRel", jstr("sub/f")), ("size", jint(3L)), ("tmpName", jstr("t1"))])) == (if is_win() { "fs.clone_verified failed (rc=-1)" } else { "fs.clone_verified failed (rc=-7)" }), "made anew only")
+  check(contains(err_of(w, "fs.clone_verified", with(base, [("donorRel", jstr("sub/f")), ("tmpName", jstr("t4"))])), "size is required"), "size")
+  if !is_win() {
+    // a link along the way is not followed
+    let _ = fs::symlink(w, p(dir, "donor/sub"), p(dir, "donor/via"))
+    check(js(ok(w, "fs.clone_verified", with(base, [("donorRel", jstr("via/f")), ("size", jint(3L)), ("tmpName", jstr("t5"))]))) == "{\"ok\":false,\"kind\":\"miss\"}", "no link followed")
+    // the content changed under the same size: a miss and nothing left
+    put_file(w, p(dir, "donor/sub/f"), "tw0".to_bytes())
+    check(js(ok(w, "fs.clone_verified", with(base, [("donorRel", jstr("sub/f")), ("size", jint(3L)), ("tmpName", jstr("t6"))]))) == "{\"ok\":false,\"kind\":\"miss\"}", "another id")
+    check(fs::lstat(w, p(dir, "blobs/t6")) is Err(_), "taken away")
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+fn with(fields : Array[(String, base_codec::Json)], more : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  let all : Array[(String, base_codec::Json)] = []
+  for i in 0..<fields.length() {
+    all.push(fields[i])
+  }
+  for i in 0..<more.length() {
+    all.push(more[i])
+  }
+  base_codec::json_obj(all)
+}
+
+fn put_op(w : World, a : base_codec::Json, b : String) -> String {
+  match run(w, z(), "fs.put", a, Some(b.to_bytes())) {
+    Ok(v) => js(v)
+    Err(e) => "error: " + e
+  }
+}
+
+fn texts(w : World, path : String, lines : Bool) -> Array[String] {
+  let opened = ok(w, "text.open", args([("path", jstr(path)), ("lines", base_codec::json_bool(lines))]))
+  let id = field(opened, "id")
+  let out : Array[String] = []
+  while true {
+    match ok(w, "text.next", args([("id", id)])) {
+      base_codec::Json::Str(s) => out.push(s)
+      _ => break
+    }
+  }
+  check(js(ok(w, "text.next", args([("id", id)]))) == "null", "stays at its end")
+  let _ = ok(w, "text.close", args([("id", id)]))
+  check(contains(err_of(w, "text.next", args([("id", id)])), "no reader"), "gone once closed")
+  out
+}
+
+test "text: whole lines of a part, a line longer than two parts whole, the last unended line left out" (w : World) {
+  let dir = tmp(w)
+  put_file(w, p(dir, "t"), "one\ntwo\nthree\nrest".to_bytes())
+  let parts = texts(w, p(dir, "t"), true)
+  check(parts.length() == 1 && parts[0] == "one\ntwo\nthree\n", "one part")
+  // longer than two parts
+  let long = 2 * TEXT_PART + 123
+  put_file(w, p(dir, "long"), cat(filled(long, 120), "\nshort\n".to_bytes()))
+  let lp = texts(w, p(dir, "long"), true)
+  check(lp.length() == 2 && lp[0].to_bytes().length() == long + 1 && lp[1] == "short\n", "long line whole")
+  // a line end at the last byte of the window, and at the first past it
+  put_file(w, p(dir, "edge1"), cat(filled(TEXT_PART - 1, 97), "\nb\n".to_bytes()))
+  let e1 = texts(w, p(dir, "edge1"), true)
+  check(e1.length() == 2 && e1[0].to_bytes().length() == TEXT_PART && e1[1] == "b\n", "edge in")
+  put_file(w, p(dir, "edge2"), cat(filled(TEXT_PART, 97), "\nb\n".to_bytes()))
+  let e2 = texts(w, p(dir, "edge2"), true)
+  check(e2.length() == 2 && e2[0].to_bytes().length() == TEXT_PART + 1 && e2[1] == "b\n", "edge past")
+  // an unended line longer than a part: nothing for it
+  put_file(w, p(dir, "unended"), cat("head\n".to_bytes(), filled(2 * TEXT_PART + 7, 121)))
+  let un = texts(w, p(dir, "unended"), true)
+  check(un.length() == 1 && un[0] == "head\n", "unended")
+  // every byte, cut where a character ends: 中 is 3 bytes across the 8 MiB edge
+  let pieces = cat(filled(TEXT_PART - 1, 97), "\u{4e2d}z".to_bytes())
+  put_file(w, p(dir, "chars"), pieces)
+  let cs = texts(w, p(dir, "chars"), false)
+  check(cs.length() == 2 && cs[0].to_bytes().length() == TEXT_PART - 1 && cs[1] == "\u{4e2d}z", "cut at a character")
+  // the file as long as it was when opened
+  put_file(w, p(dir, "grow"), "a\n".to_bytes())
+  let opened = ok(w, "text.open", args([("path", jstr(p(dir, "grow")))]))
+  put_file(w, p(dir, "grow"), "a\nmore\n".to_bytes())
+  check(js(ok(w, "text.next", args([("id", field(opened, "id"))]))) == js(jstr("a\n")), "size at open")
+  let _ = ok(w, "text.close", args([("id", field(opened, "id"))]))
+  // none there, its .zst taken apart instead (the stand-in's frames are the bytes)
+  // (the stand-in hands back 5 bytes a call: the reader asks for the rest of each piece till it has all)
+  put_file(w, p(dir, "packed.zst"), "x\ny\nlonger line\nlast line\n".to_bytes())
+  let zs = texts(w, p(dir, "packed"), true)
+  check(zs.length() == 1 && zs[0] == "x\ny\nlonger line\nlast line\n", "zst")
+  check(js(ok(w, "text.open", args([("path", jstr(p(dir, "nothing")))]))) == "null", "neither there")
+  check(contains(err_of(w, "text.next", args([])), "missing id"), "id")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "proc.run: output, failures, timeout, too much, hex, code and env" (w : World) {
+  if is_win() {
+    return
+  }
+  check(js(ok(w, "proc.run", args([("command", jstr("printf")), ("args", base_codec::Json::Arr([jstr("a\\nb")]))]))) == js(jstr("a\nb")), "printf")
+  check(js(ok(w, "proc.run", args([("command", jstr("false"))]))) == "null", "false")
+  let started = proc::monotonic_ms(w)
+  check(js(ok(w, "proc.run", args([("command", jstr("sleep")), ("args", base_codec::Json::Arr([jstr("5")])), ("timeoutMs", jint(50L))]))) == "null", "timeout")
+  check(proc::monotonic_ms(w) - started < 4000L, "killed at its timeout")
+  check(js(ok(w, "proc.run", args([("command", jstr("printf")), ("args", base_codec::Json::Arr([jstr("abcdef")])), ("maxBytes", jint(3L))]))) == "null", "too much")
+  check(js(ok(w, "proc.run", args([("command", jstr("/no/such/program"))]))) == "null", "not started")
+  check(js(ok(w, "proc.run", args([("command", jstr("sh")), ("args", base_codec::Json::Arr([jstr("-c"), jstr("printf '\\001'; exit 1")])), ("hex", base_codec::json_bool(true)), ("code", base_codec::json_bool(true))]))) == "{\"code\":1,\"out\":\"01\"}", "hex code")
+  check(js(ok(w, "proc.run", args([("command", jstr("sh")), ("args", base_codec::Json::Arr([jstr("-c"), jstr("printf %s \"$X\"")])), ("env", args([("X", jstr("y"))]))]))) == "\"y\"", "env")
+  check(js(ok(w, "proc.run", args([("command", jstr("sh")), ("args", base_codec::Json::Arr([jstr("-c"), jstr("kill -9 $$")])), ("code", base_codec::json_bool(true))]))) == "null", "a signal has no code")
+}
+
+test "every op is named once and an unknown one is refused" (w : World) {
+  check(is_op("fs.scan") && is_op("text.close") && is_op("proc.run") && !is_op("storage.get") && !is_op("zstd.open"), "names")
+  check(err_of(w, "fs.nothing", args([])) == "no operation fs.nothing", "unknown")
+  check(contains(err_of(w, "fs.read", args([])), "missing path"), "missing path")
+  check(parse_args("") is Ok(base_codec::Json::Null), "none is null")
+  check(parse_args("{bad") is Err(_), "bad json")
+  check(envelope(Ok(base_codec::Json::Null)) == "{\"value\":null}" && envelope(Err("x")) == "{\"error\":\"x\"}", "envelope")
+}
+
+fn raw(json : String) -> base_codec::Json {
+  match parse_args(json) {
+    Ok(j) => j
+    Err(e) => panic("bad test json: " + e)
+  }
+}
+
+test "integers beyond Int64 or u64 never wrap: refused or past every end" (w : World) {
+  let dir = tmp(w)
+  let target = p(dir, "kept.txt")
+  let _ = ok(w, "fs.write", args([("path", jstr(target)), ("text", jstr("kept")), ("mode", jint(384L))]))
+  let path = js(jstr(target))
+  // a mode of 2^64 (which wrapped to 0 once) and of u64::MAX: refused, the file as it was
+  let wrapped = call(w, "fs.write", raw("{\"path\":" + path + ",\"text\":\"over\",\"mode\":18446744073709551616}"))
+  check(wrapped is Err(_), "mode 2^64")
+  let top = call(w, "fs.write", raw("{\"path\":" + path + ",\"text\":\"over\",\"mode\":18446744073709551615}"))
+  check(top is Err(_), "mode u64::MAX")
+  check(call(w, "fs.write", raw("{\"path\":" + path + ",\"text\":\"over\",\"mode\":384.0}")) is Err(_), "mode a fraction")
+  check(read_bytes(w, target).to_string() == "kept", "untouched")
+  if !is_win() {
+    check(mode_bits(w, target) == 384, "mode untouched")
+  }
+  // fs.put: an offset beyond Int64 is refused, never taken as an append
+  check(contains(put_op(w, raw("{\"path\":" + path + ",\"offset\":9223372036854775808}"), "x"), "offset"), "offset 2^63")
+  check(contains(put_op(w, raw("{\"path\":" + path + ",\"mode\":18446744073709551616}"), "x"), "mode"), "put mode 2^64")
+  check(read_bytes(w, target).to_string() == "kept", "put untouched")
+  // fs.bytes: from beyond Int64 is past the end: nothing, and short of `exact`
+  check(js(ok(w, "fs.bytes", raw("{\"path\":" + path + ",\"from\":9223372036854775808}"))) == "\"\"", "from 2^63")
+  check(js(ok(w, "fs.bytes", raw("{\"path\":" + path + ",\"from\":99}"))) == "\"\"", "from past the end")
+  check(contains(err_of(w, "fs.bytes", raw("{\"path\":" + path + ",\"from\":9223372036854775808,\"length\":1,\"exact\":true}")), "ended early"), "exact past the end")
+  check(contains(err_of(w, "fs.bytes", raw("{\"path\":" + path + ",\"length\":18446744073709551615,\"exact\":true}")), "ended early"), "length u64::MAX")
+  check(contains(err_of(w, "fs.bytes", raw("{\"path\":" + path + ",\"from\":-1}")), "from"), "a negative from")
+  check(js(ok(w, "fs.bytes", raw("{\"path\":" + path + ",\"from\":1,\"length\":2}"))) == "\"6570\"", "a piece")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "the digits of an argument read exactly" {
+  let cases : Array[(String, String)] = [
+    ("{\"n\":0}", "0"), ("{\"n\":9007199254740991}", "9007199254740991"), ("{\"n\":9223372036854775807}", "9223372036854775807"),
+    ("{\"n\":9223372036854775808}", "big"), ("{\"n\":18446744073709551615}", "big"), ("{\"n\":18446744073709551616}", "bad"),
+    ("{\"n\":1e3}", "bad"), ("{\"n\":-1}", "bad"),
+    ("{\"n\":null}", "missing"), ("{}", "missing"), ("{\"n\":\"5\"}", "bad"),
+  ]
+  for i in 0..<cases.length() {
+    let (json, want) = cases[i]
+    let got = match u64_arg(raw(json), "n") {
+      U64::Int(n) => n.to_string()
+      U64::Big => "big"
+      U64::Bad => "bad"
+      U64::Missing => "missing"
+    }
+    check(got == want, json + " read as " + got)
+  }
+}
+
+test "a line longer than a reader holds is refused through text.next, its buffer let go" (w : World) {
+  let dir = tmp(w)
+  put_file(w, p(dir, "t"), "short\n0123456789012345678901234567890123456789\nend\n".to_bytes())
+  TEXT_MOST_NOW.store(16)
+  for k in 0..<2 {
+    let lines = k == 0
+    let opened = ok(w, "text.open", args([("path", jstr(p(dir, "t"))), ("lines", base_codec::json_bool(lines))]))
+    let id = field(opened, "id")
+    let first = call(w, "text.next", args([("id", id)]))
+    match first {
+      Err(e) => check(contains(e, "more than 16 bytes"), "refused: " + e)
+      Ok(v) => check(false, "a part past the most: " + js(v))
+    }
+    let _ = ok(w, "text.close", args([("id", id)]))
+  }
+  TEXT_MOST_NOW.store(TEXT_MOST)
+  let f = match fs::open_read(w, p(dir, "t")) {
+    Ok(f) => f
+    Err(e) => panic(e.message)
+  }
+  let io = Mutex::new(TextReader::{ ..new_reader(move f, 52L, -1L, false), most: 16 })
+  check(next_part(w, z(), io, AtomicInt::new(0), AtomicInt::new(0)) is Err(_), "refused")
+  check(io.with_lock(fn(r) { r.too_long && r.done && r.buf.length() == 0 }), "done, its buffer let go")
+  close_reader(w, z(), io)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "a reader of a shell that stopped is refused and closed" (w : World) {
+  let dir = tmp(w)
+  put_file(w, p(dir, "t"), "a\n".to_bytes())
+  let dead = Codec::{ ..z(), alive: fake_dead }
+  check(run(w, dead, "text.open", args([("path", jstr(p(dir, "t")))]), None) is Err(_), "refused")
+  // a stop lets every reader go: its next is refused, not an end
+  let opened = ok(w, "text.open", args([("path", jstr(p(dir, "t")))]))
+  close_all_texts(w, z())
+  check(contains(err_of(w, "text.next", args([("id", field(opened, "id"))])), "no reader"), "gone after a stop")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "files /proc says are empty read whole (Linux)" (w : World) {
+  match fs::stat(w, "/proc/version") {
+    Ok(m) => if m.size != 0L {
+      return
+    }
+    Err(_) => return
+  }
+  match ok(w, "fs.bytes", args([("path", jstr("/proc/version")), ("from", jint(0L))])) {
+    base_codec::Json::Str(h) => check(h.length() > 8, "bytes of /proc/version")
+    _ => check(false, "fs.bytes /proc/version")
+  }
+  check(js(ok(w, "fs.bytes", args([("path", jstr("/proc/version")), ("length", jint(4L)), ("exact", base_codec::json_bool(true))]))) == js(jstr(hex("Linu".to_bytes()))), "exact 4")
+  match ok(w, "fs.from", args([("path", jstr("/proc/version"))])) {
+    base_codec::Json::Str(s) => check(s.starts_with("Linux"), "fs.from /proc/version")
+    _ => check(false, "fs.from")
+  }
+}
+
+fn entry(name : Bytes, kind : fs::FileKind) -> fs::DirEntry {
+  fs::DirEntry::{ name: name.to_string(), kind }
+}
+
+fn two(a : Int, b : Int) -> Bytes {
+  let out = Bytes::new(2)
+  out[0] = a as Byte
+  out[1] = b as Byte
+  out
+}
+
+fn listing(entries : Array[fs::DirEntry], sorted : Bool, types : Bool) -> base_codec::Json {
+  let (names, kinds, order) = listing_order(entries, sorted)
+  let out : Array[base_codec::Json] = []
+  for i in 0..<order.length() {
+    let k = order[i]
+    if types {
+      out.push(base_codec::Json::Arr([jstr(names[k]), jstr(kinds[k])]))
+    } else {
+      out.push(jstr(names[k]))
+    }
+  }
+  base_codec::Json::Arr(out)
+}
+
+test "a listing keeps names that decode alike apart, in their order, past ten" {
+  let es : Array[fs::DirEntry] = []
+  // two names decoding alike (each "x" and one invalid byte, U+FFFD once decoded), a file then a folder, mixed in
+  es.push(entry(two(120, 0xFF), fs::FileKind::File))
+  for i in 0..<12 {
+    let n = 11 - i
+    es.push(entry(("n" + (if n < 10 { "0" } else { "" }) + n.to_string()).to_bytes(), fs::FileKind::File))
+  }
+  es.push(entry(two(120, 0xFE), fs::FileKind::Dir))
+  let typed = js(listing(es, true, true))
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<12 {
+    sb.write_string("[\"n" + (if i < 10 { "0" } else { "" }) + i.to_string() + "\",\"file\"],")
+  }
+  sb.write_string("[\"x\u{fffd}\",\"file\"],[\"x\u{fffd}\",\"dir\"]]")
+  check(typed == sb.to_string(), "sorted, alike kept apart in order: " + typed)
+  check(js(listing(es, false, false)).starts_with("[\"x\u{fffd}\",\"n11\""), "unsorted: as they came")
+}
+
+test "readdir of names the file system may refuse (not UTF-8)" (w : World) {
+  if is_win() {
+    return
+  }
+  let dir = tmp(w)
+  // (APFS refuses a name that is not UTF-8 as such: nothing to list then; any other failure fails the test)
+  match fs::write_file(w, p(dir, two(120, 0xFF).to_string()), Bytes::new(0)) {
+    Ok(_) => {
+      let _ = fs::create_dir(w, p(dir, two(120, 0xFE).to_string()))
+      let typed = js(ok(w, "fs.readdir", args([("path", jstr(dir)), ("types", base_codec::json_bool(true))])))
+      check(typed.contains("\"file\"") && typed.contains("\"dir\"") && typed.contains("\u{fffd}"), "both kept: " + typed)
+    }
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidFilename) || ioerr::is_kind(e, ioerr::ErrorKind::InvalidInput), "refused otherwise: " + e.message)
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "long strings are stringified as base_codec writes them, a special byte anywhere in a block" {
+  let plain = StringBuilder::new()
+  for i in 0..<5000 {
+    plain.write_byte((97 + i % 26) as Byte)
+  }
+  let base = plain.to_string()
+  check(stringify(jstr(base)) == base_codec::json_stringify(jstr(base)), "plain")
+  let specials = ["\"", "\\", "\n", "\u{1}", "\u{1f}"]
+  for k in 0..<specials.length() {
+    for at in 4096..<4112 {
+      for tail in 0..<8 {
+        let b = base.to_bytes()
+        let s = b.slice(0, at).to_string() + specials[k] + b.slice(at, at + tail).to_string()
+        check(stringify(jstr(s)) == base_codec::json_stringify(jstr(s)), "special " + k.to_string() + " at " + at.to_string() + " tail " + tail.to_string())
+      }
+    }
+  }
+  let wide = base + "\u{4e2d}\u{6587}"
+  check(stringify(jstr(wide)) == base_codec::json_stringify(jstr(wide)), "multibyte")
+}
+
+test "a value is stringified as base_codec writes it" {
+  let cases : Array[base_codec::Json] = [
+    jstr(""), jstr("plain ascii text that is longer than eight bytes"), jstr("\u{4e2d}\u{6587} and more text"),
+    jstr("quote \" inside a long run of text"), jstr("back\\slash"), jstr("tab\tand\nnew line, \u{1} control"),
+    jstr("01234567\"89"), jstr("0123456\u{7f}x"), base_codec::Json::Null, jint(42L), base_codec::Json::Arr([]),
+    base_codec::Json::Arr([jstr("a"), base_codec::Json::Arr([jstr("b\"c"), jint(1L)]), base_codec::Json::Null]),
+  ]
+  for i in 0..<cases.length() {
+    check(stringify(cases[i]) == base_codec::json_stringify(cases[i]), "case " + i.to_string())
+  }
+  check(envelope(Ok(jstr("a\"b"))) == "{\"value\":\"a\\\"b\"}", "envelope")
+}
+
+test "lstat keeps whole milliseconds when Node time rounds up" (w : World) {
+  let dir = tmp(w)
+  let path = p(dir, "edge")
+  put_file(w, path, Bytes::new(0))
+  match fs::set_times_ns(w, path, 1797952595L, 0, 1797952595L, 110999900) {
+    Ok(_) => ()
+    Err(_) => panic("set_times_ns")
+  }
+  let st = ok(w, "fs.lstat", args([("path", jstr(path))]))
+  let _ = fs::remove_all(w, dir)
+  check(js(field(st, "mtimeMs")) == "1797952595111", "Node mtime")
+  check(js(field(st, "mtimeFloorMs")) == "1797952595110", "whole milliseconds")
+}
+
+test "with tell, what is there and cannot be looked at says why, and what is not there is null" (w : World) {
+  if is_win() { return }
+  let dir = tmp(w)
+  // (a link to itself: no one looks through it, root neither)
+  let loop_ = p(dir, "loop")
+  let _ = ok(w, "fs.symlink", args([("target", jstr(loop_)), ("path", jstr(loop_))]))
+  for op in ["fs.stat", "fs.meta", "fs.readdir", "fs.realpath", "fs.read", "fs.bytes"] {
+    let ask = fn(path : String, tell : Bool) -> Result[base_codec::Json, String] {
+      run(w, z(), op, args([("path", jstr(path)), ("tell", base_codec::json_bool(tell))]), None)
+    }
+    check(ask(loop_, false) is Ok(Null), op + " as it was")
+    check(ask(loop_, true) is Err(_), op + " says why")
+    check(ask(p(dir, "none"), true) is Ok(Null), op + " of nothing")
+    check(ask(p(p(dir, "none"), "none"), true) is Ok(Null), op + " under nothing")
+  }
+  let _ = fs::remove_all(w, dir)
+}

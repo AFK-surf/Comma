@@ -1,0 +1,1029 @@
+import "fs"
+import "json"
+import "os"
+
+pub let SCOPE_LOCAL_FILE_READ : String = "local_file_read"
+pub let MAX_CONCURRENT_REQUESTS : Int = 16
+pub let MIN_RECONNECT_BACKOFF_MS : Int64 = 1000L
+pub let MAX_RECONNECT_BACKOFF_MS : Int64 = 30000L
+pub let DEFAULT_DIAL_TIMEOUT_MS : Int = 30000
+pub let DEFAULT_READ_TIMEOUT_MS : Int = 45000
+pub let DEFAULT_WRITE_TIMEOUT_MS : Int = 20000
+pub let DEFAULT_REQUEST_EXECUTION_TIMEOUT_MS : Int64 = 120000L
+pub let LOCAL_FILE_INDEX_VERSION : Int = 2
+
+#derive(Eq)
+pub enum AccessLevel {
+  Off
+  Read
+  Full
+}
+
+pub fn access_to_string(a : AccessLevel) -> String {
+  match a {
+    AccessLevel::Off => "off"
+    AccessLevel::Read => "read"
+    AccessLevel::Full => "full"
+  }
+}
+
+pub fn parse_access_level(raw : String) -> Result[AccessLevel, String] {
+  let s = raw.trim()
+  if s == "off" {
+    Ok(AccessLevel::Off)
+  } else if s == "read" {
+    Ok(AccessLevel::Read)
+  } else if s == "full" {
+    Ok(AccessLevel::Full)
+  } else {
+    Err("access is one of off, read, full")
+  }
+}
+
+pub fn scope_for_access(a : AccessLevel) -> String {
+  match a {
+    AccessLevel::Full => ""
+    AccessLevel::Read => SCOPE_LOCAL_FILE_READ
+    AccessLevel::Off => SCOPE_LOCAL_FILE_READ
+  }
+}
+
+pub struct ConnectorConfig {
+  pub config_path : String
+  pub instance_id : String
+  pub server : String
+  pub token : String
+  pub workload_credential : String
+  pub name : String
+  pub alias : String
+  pub root : String
+  pub status_path : String
+  pub conn_scope : String
+  pub device_mode : Bool
+  pub device_mesh : Bool
+  pub is_desktop_instance : Bool
+  pub device_access : AccessLevel
+  pub has_explicit_access : Bool
+  pub station_config_path : String
+  pub device_state_root : String
+  pub reconnect : Bool
+  pub min_backoff_ms : Int64
+  pub max_backoff_ms : Int64
+  pub dial_timeout_ms : Int
+  pub read_timeout_ms : Int
+  pub write_timeout_ms : Int
+  pub request_execution_timeout_ms : Int64
+  pub stat_delay_ms : Int
+  pub max_concurrent_requests : Int
+  pub device_workspace_id : String
+  pub proxy : String
+  pub runtime_namespace : String
+  pub runtime_root : String
+  pub computer_use_helper_app : String
+  pub computer_use_socket_path : String
+  pub computer_use_runtime_path : String
+  pub live_control_driver_path : String
+  pub live_control_pipe_path : String
+  pub instance_env : ImmArray[(String, String)]
+  pub local_file_index_root : String
+  pub meet_url : String
+  pub meet_callback_host : String
+  pub meet_callback_port : Int
+}
+
+pub fn default_connector_config() -> ConnectorConfig {
+  let empty_env : Array[(String, String)] = []
+  ConnectorConfig::{
+    config_path: "",
+    instance_id: "",
+    server: "",
+    token: "",
+    workload_credential: "",
+    name: "comma-station",
+    alias: "",
+    root: ".",
+    status_path: "",
+    conn_scope: "",
+    device_mode: false,
+    device_mesh: false,
+    is_desktop_instance: false,
+    device_access: AccessLevel::Full,
+    has_explicit_access: false,
+    station_config_path: "",
+    device_state_root: "",
+    reconnect: true,
+    min_backoff_ms: MIN_RECONNECT_BACKOFF_MS,
+    max_backoff_ms: MAX_RECONNECT_BACKOFF_MS,
+    dial_timeout_ms: DEFAULT_DIAL_TIMEOUT_MS,
+    read_timeout_ms: DEFAULT_READ_TIMEOUT_MS,
+    write_timeout_ms: DEFAULT_WRITE_TIMEOUT_MS,
+    request_execution_timeout_ms: DEFAULT_REQUEST_EXECUTION_TIMEOUT_MS,
+    stat_delay_ms: 0,
+    max_concurrent_requests: MAX_CONCURRENT_REQUESTS,
+    device_workspace_id: "",
+    proxy: "",
+    runtime_namespace: "",
+    runtime_root: "",
+    computer_use_helper_app: "",
+    computer_use_socket_path: "",
+    computer_use_runtime_path: "",
+    live_control_driver_path: "",
+    live_control_pipe_path: "",
+    instance_env: empty_env.to_imm(),
+    local_file_index_root: "",
+    meet_url: "",
+    meet_callback_host: "",
+    meet_callback_port: 0,
+  }
+}
+
+pub fn go_os() -> String {
+  let n = os::os_name()
+  if n == "macos" {
+    "darwin"
+  } else {
+    n
+  }
+}
+
+pub fn go_arch() -> String {
+  let a = os::arch()
+  if a == "x86_64" {
+    "amd64"
+  } else if a == "aarch64" {
+    "arm64"
+  } else {
+    a
+  }
+}
+
+pub fn is_valid_instance_id(id : String) -> Bool {
+  let n = id.length()
+  if n == 0 || n > 128 {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c == 95 ||
+    c == 45
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+pub fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte((c & 0xFF).to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn parse_bool_flag(raw : String) -> Bool {
+  let s = ascii_lower(raw.trim())
+  s == "1" || s == "t" || s == "true" || s == "y" || s == "yes" || s == "on"
+}
+
+fn parse_positive_int(raw : String, label : String) -> Result[Int, String] {
+  let s = raw.trim()
+  if s.length() == 0 {
+    return Err("invalid integer for " + label)
+  }
+  let mut v : Int64 = 0L
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return Err("invalid integer for " + label + ": " + raw)
+    }
+    v = v * 10L + (c - 48).to_int64()
+    if v > 2147483647L {
+      return Err("integer overflow for " + label + ": " + raw)
+    }
+    i = i + 1
+  }
+  Ok(v.to_int())
+}
+
+fn json_get_obj(v : json::JsonValue, key : String) -> Option[json::JsonValue] {
+  match v {
+    json::JsonValue::JObj(entries) => {
+      let mut out : Option[json::JsonValue] = None
+      for entry in entries {
+        if entry.key == key {
+          out = Some(entry.value)
+        }
+      }
+      out
+    }
+    _ => None
+  }
+}
+
+fn json_get_str(v : json::JsonValue, key : String) -> Option[String] {
+  match json_get_obj(v, key) {
+    Some(json::JsonValue::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn json_get_bool(v : json::JsonValue, key : String) -> Option[Bool] {
+  match json_get_obj(v, key) {
+    Some(json::JsonValue::JBool(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn json_get_int(v : json::JsonValue, key : String) -> Option[Int] {
+  match json_get_obj(v, key) {
+    Some(json::JsonValue::JInt(n)) => Some(n.to_int())
+    Some(json::JsonValue::JFloat(d)) => Some(d.to_int())
+    _ => None
+  }
+}
+
+/// Apply a desktop/standalone JSON config file onto `base`.
+/// Mirrors `systems/station/src/connector/config.ts:applyConfigFile`.
+pub fn apply_config_json(
+  base : ConnectorConfig,
+  raw_json : String,
+  config_path : String,
+  explicit : Map[String, Bool],
+) -> Result[ConnectorConfig, String] {
+  let parsed = match json::parse(raw_json) {
+    Ok(v) => v
+    Err(e) => return Err("decode --config: " + e)
+  }
+  match parsed {
+    json::JsonValue::JObj(_) => ()
+    _ => return Err("decode --config: top-level JSON must be an object")
+  }
+  let conn = match json_get_obj(parsed, "connector") {
+    Some(c) => c
+    None => json::JsonValue::JObj([])
+  }
+  let status_obj = match json_get_obj(parsed, "status") {
+    Some(s) => s
+    None => json::JsonValue::JObj([])
+  }
+  let electron_obj = match json_get_obj(parsed, "electron") {
+    Some(e) => e
+    None => json::JsonValue::JObj([])
+  }
+
+  let mut server = base.server
+  let mut token = base.token
+  let mut name = base.name
+  let mut alias = base.alias
+  let mut root = base.root
+  let mut status_path = base.status_path
+  let mut conn_scope = base.conn_scope
+  let mut device_mode = base.device_mode
+  let mut device_mesh = base.device_mesh
+  let mut device_access = base.device_access
+  let mut device_state_root = base.device_state_root
+  let mut reconnect = base.reconnect
+  let mut proxy = base.proxy
+  let mut workspace_id = base.device_workspace_id
+  let mut local_file_index_root = base.local_file_index_root
+  let mut has_explicit_access = explicit.get("access") is Some(true)
+  let mut runtime_namespace = base.runtime_namespace
+  let mut runtime_root = base.runtime_root
+  let mut computer_use_helper_app = base.computer_use_helper_app
+  let env_merged : Array[(String, String)] = []
+  for pair in base.instance_env {
+    env_merged.push(pair)
+  }
+
+  match json_get_str(status_obj, "path") {
+    Some(p) if p != "" && !(explicit.get("status-file") is Some(true)) => status_path = p
+    _ => ()
+  }
+  match json_get_str(conn, "server") {
+    Some(s) if s != "" && !(explicit.get("server") is Some(true)) => server = s
+    _ => ()
+  }
+  match json_get_str(conn, "proxy") {
+    Some(p) if p != "" && !(explicit.get("proxy") is Some(true)) => proxy = p
+    _ => ()
+  }
+  match json_get_str(conn, "connector_token") {
+    Some(t) if t != "" && !(explicit.get("connector-token") is Some(true)) => token = t
+    _ => ()
+  }
+  match json_get_str(conn, "name") {
+    Some(n) if n != "" && !(explicit.get("name") is Some(true)) => name = n
+    _ => ()
+  }
+  match json_get_str(conn, "alias") {
+    Some(a) if a != "" && !(explicit.get("alias") is Some(true)) => alias = a
+    _ => ()
+  }
+  match json_get_str(conn, "root") {
+    Some(r) if r != "" && !(explicit.get("root") is Some(true)) => root = r
+    _ => ()
+  }
+  match json_get_bool(conn, "reconnect") {
+    Some(b) if !(explicit.get("reconnect") is Some(true)) => reconnect = b
+    _ => ()
+  }
+  match json_get_str(conn, "scope") {
+    Some(sc) if !(explicit.get("scope") is Some(true)) => conn_scope = sc
+    _ => ()
+  }
+  match json_get_bool(conn, "device") {
+    Some(d) if !(explicit.get("device") is Some(true)) => device_mode = d
+    _ => ()
+  }
+  match json_get_bool(conn, "mesh") {
+    Some(m) => device_mesh = m
+    _ => ()
+  }
+  match json_get_str(conn, "device_state_root") {
+    Some(r) if r != "" && !(explicit.get("device-state-root") is Some(true)) => device_state_root = r
+    _ => ()
+  }
+  match json_get_str(conn, "access") {
+    Some(a) if a != "" && !has_explicit_access => {
+      device_access = parse_access_level(a)?
+      has_explicit_access = true
+    }
+    _ => ()
+  }
+  match json_get_str(conn, "workspace_id") {
+    Some(w) if w != "" => workspace_id = w
+    _ => ()
+  }
+  match json_get_str(electron_obj, "local_file_index_root") {
+    Some(r) if r != "" && !(explicit.get("local-file-index") is Some(true)) => local_file_index_root = r
+    _ => ()
+  }
+  match json_get_int(conn, "min_backoff_ms") {
+    Some(_) => ()
+    _ => ()
+  }
+  match json_get_str(electron_obj, "runtime_namespace") {
+    Some(s) if s != "" => runtime_namespace = s
+    _ => ()
+  }
+  match json_get_str(electron_obj, "runtime_root") {
+    Some(s) if s != "" => runtime_root = s
+    _ => ()
+  }
+  match json_get_str(electron_obj, "computer_use_helper_app") {
+    Some(s) if s != "" => computer_use_helper_app = s
+    _ => ()
+  }
+  match json_get_obj(electron_obj, "env") {
+    Some(json::JsonValue::JObj(entries)) => {
+      for entry in entries {
+        match entry.value {
+          json::JsonValue::JStr(env_val) => {
+            let mut replaced = false
+            let mut idx = 0
+            while idx < env_merged.length() {
+              if env_merged[idx].0 == entry.key {
+                env_merged[idx] = (entry.key, env_val)
+                replaced = true
+                break
+              }
+              idx = idx + 1
+            }
+            if !replaced {
+              env_merged.push((entry.key, env_val))
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+
+  let mut cfg = ConnectorConfig::{
+    ..base,
+    config_path: config_path,
+    server: server,
+    token: token,
+    name: name,
+    alias: alias,
+    root: root,
+    status_path: status_path,
+    conn_scope: conn_scope,
+    device_mode: device_mode,
+    device_mesh: device_mesh,
+    device_access: device_access,
+    has_explicit_access: has_explicit_access,
+    device_state_root: device_state_root,
+    reconnect: reconnect,
+    device_workspace_id: workspace_id,
+    proxy: proxy,
+    runtime_namespace: runtime_namespace,
+    runtime_root: runtime_root,
+    computer_use_helper_app: computer_use_helper_app,
+    instance_env: env_merged.to_imm(),
+    local_file_index_root: local_file_index_root,
+  }
+  normalize_config(cfg, has_explicit_access)
+}
+
+pub fn normalize_config(
+  cfg : ConnectorConfig,
+  has_explicit_access : Bool,
+) -> Result[ConnectorConfig, String] {
+  let server = cfg.server.trim()
+  let token = cfg.token.trim()
+  let workload_cred = cfg.workload_credential.trim()
+  let mut status_path = cfg.status_path.trim()
+  if status_path == "" && cfg.config_path != "" {
+    status_path = cfg.config_path + ".status.json"
+  }
+  let mut conn_scope = cfg.conn_scope.trim()
+  if conn_scope != "" && conn_scope != SCOPE_LOCAL_FILE_READ {
+    return Err("unknown station scope \"" + conn_scope + "\"; supported: \"" + SCOPE_LOCAL_FILE_READ + "\"")
+  }
+  let access = if has_explicit_access {
+    cfg.device_access
+  } else if cfg.device_mode {
+    if conn_scope == SCOPE_LOCAL_FILE_READ { AccessLevel::Read } else { AccessLevel::Full }
+  } else {
+    if conn_scope == SCOPE_LOCAL_FILE_READ { AccessLevel::Read } else { AccessLevel::Full }
+  }
+  if cfg.device_mode {
+    conn_scope = scope_for_access(access)
+  }
+  if server == "" {
+    return Err("connector requires --server (or connector.server in config)")
+  }
+  if token == "" && workload_cred == "" {
+    return Err("connector requires --connector-token or --workload-credential")
+  }
+  let min_b = if cfg.min_backoff_ms <= 0L { MIN_RECONNECT_BACKOFF_MS } else { cfg.min_backoff_ms }
+  let max_b = if cfg.max_backoff_ms < min_b { min_b } else { cfg.max_backoff_ms }
+  let max_conc = if cfg.max_concurrent_requests <= 0 { MAX_CONCURRENT_REQUESTS } else { cfg.max_concurrent_requests }
+  let rt_ns = cfg.runtime_namespace.trim()
+  let rt_root = cfg.runtime_root.trim()
+  let cu_runtime = if cfg.computer_use_runtime_path.trim() != "" {
+    cfg.computer_use_runtime_path.trim()
+  } else if rt_root != "" {
+    fs::join(rt_root, "computer-use")
+  } else {
+    ""
+  }
+  Ok(ConnectorConfig::{
+    ..cfg,
+    server: server,
+    token: token,
+    workload_credential: workload_cred,
+    status_path: status_path,
+    conn_scope: conn_scope,
+    device_access: access,
+    has_explicit_access: has_explicit_access,
+    station_config_path: cfg.station_config_path.trim(),
+    device_state_root: cfg.device_state_root.trim(),
+    min_backoff_ms: min_b,
+    max_backoff_ms: max_b,
+    max_concurrent_requests: max_conc,
+    proxy: cfg.proxy.trim(),
+    runtime_namespace: rt_ns,
+    runtime_root: rt_root,
+    computer_use_helper_app: cfg.computer_use_helper_app.trim(),
+    computer_use_socket_path: cfg.computer_use_socket_path.trim(),
+    computer_use_runtime_path: cu_runtime,
+    live_control_driver_path: cfg.live_control_driver_path.trim(),
+    live_control_pipe_path: cfg.live_control_pipe_path.trim(),
+    local_file_index_root: cfg.local_file_index_root.trim(),
+  })
+}
+
+/// Parse a standalone `--port` flag value (`""` -> `0`, or integer `0..65535`).
+pub fn parse_listen_port(raw : String) -> Result[Int, String] {
+  let s = raw.trim()
+  if s == "" {
+    return Ok(0)
+  }
+  let v = parse_positive_int(s, "port")?
+  if v > 65535 {
+    return Err("invalid port: " + raw)
+  }
+  Ok(v)
+}
+
+pub struct ParsedCli {
+  pub instances_dir : String
+  pub config : Option[ConnectorConfig]
+}
+
+pub struct ConnectorEnvDefaults {
+  pub server : String
+  pub token : String
+  pub workload_credential : String
+  pub conn_scope : String
+  pub config_path : String
+  pub root : String
+  pub name : String
+  pub alias : String
+  pub status_path : String
+  pub station_config_path : String
+  pub local_file_index_root : String
+  pub meet_url : String
+  pub meet_callback_host : String
+  pub meet_callback_port : Int
+}
+
+pub fn empty_connector_env_defaults() -> ConnectorEnvDefaults {
+  ConnectorEnvDefaults::{
+    server: "",
+    token: "",
+    workload_credential: "",
+    conn_scope: "",
+    config_path: "",
+    root: "",
+    name: "",
+    alias: "",
+    status_path: "",
+    station_config_path: "",
+    local_file_index_root: "",
+    meet_url: "",
+    meet_callback_host: "",
+    meet_callback_port: 0,
+  }
+}
+
+/// Read `SALIX_WORKLOAD_CREDENTIAL` from the process environment and immediately
+/// remove it so no subsequently spawned worker threads or `exec`/managed child
+/// processes can inherit the station's own workload credential.
+/// Mirrors `systems/station/src/main.ts:107-110`.
+pub fn take_and_scrub_workload_credential(w : World) -> String {
+  let cred = match env_get(w, "SALIX_WORKLOAD_CREDENTIAL") {
+    Some(v) => v.trim()
+    None => ""
+  }
+  let _ = os::env_unset(w, "SALIX_WORKLOAD_CREDENTIAL")
+  cred
+}
+
+fn parse_connect_args_impl(
+  w : World,
+  args : Array[String],
+  start_idx : Int,
+  env_defaults : ConnectorEnvDefaults,
+  require_complete : Bool,
+) -> Result[ParsedCli, String] {
+  let host_name = match os::hostname(w) {
+    Ok(h) if h != "" => h
+    _ => "comma-station"
+  }
+  let default_name = if env_defaults.name.trim() != "" {
+    env_defaults.name.trim()
+  } else {
+    host_name
+  }
+  let default_root = if env_defaults.root.trim() != "" {
+    env_defaults.root.trim()
+  } else {
+    "."
+  }
+  let mut cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    name: default_name,
+    alias: env_defaults.alias.trim(),
+    root: default_root,
+    status_path: env_defaults.status_path.trim(),
+    server: env_defaults.server.trim(),
+    token: env_defaults.token.trim(),
+    workload_credential: env_defaults.workload_credential.trim(),
+    conn_scope: env_defaults.conn_scope.trim(),
+    station_config_path: env_defaults.station_config_path.trim(),
+    local_file_index_root: env_defaults.local_file_index_root.trim(),
+    meet_url: env_defaults.meet_url,
+    meet_callback_host: env_defaults.meet_callback_host,
+    meet_callback_port: env_defaults.meet_callback_port,
+  }
+  let explicit : Map[String, Bool] = Map::new()
+  let mut config_path = env_defaults.config_path.trim()
+  let mut instances_dir = ""
+  let mut has_explicit_access = false
+
+  let mut i = start_idx
+  while i < args.length() {
+    let raw = args[i]
+    if !raw.starts_with("-") {
+      return Err("unexpected argument: " + raw)
+    }
+    let body = if raw.starts_with("--") {
+      raw.slice(2, raw.length())
+    } else {
+      raw.slice(1, raw.length())
+    }
+    let eq = body.index_of("=")
+    let key = if eq >= 0 { body.slice(0, eq) } else { body }
+    let has_inline = eq >= 0
+    let mut flag_val = if has_inline { body.slice(eq + 1, body.length()) } else { "" }
+
+    let is_bool = key == "reconnect" || key == "device"
+    if !has_inline {
+      if is_bool {
+        if i + 1 < args.length() && !args[i + 1].starts_with("-") {
+          flag_val = args[i + 1]
+          i = i + 1
+        } else {
+          flag_val = "true"
+        }
+      } else {
+        if i + 1 >= args.length() {
+          return Err("flag needs an argument: --" + key)
+        }
+        flag_val = args[i + 1]
+        i = i + 1
+      }
+    }
+
+    explicit.set(key, true)
+    if key == "config" {
+      config_path = flag_val
+    } else if key == "instances-dir" {
+      instances_dir = flag_val
+    } else if key == "server" {
+      cfg = ConnectorConfig::{ ..cfg, server: flag_val }
+    } else if key == "connector-token" {
+      cfg = ConnectorConfig::{ ..cfg, token: flag_val }
+    } else if key == "workload-credential" {
+      cfg = ConnectorConfig::{ ..cfg, workload_credential: flag_val }
+    } else if key == "status-file" {
+      cfg = ConnectorConfig::{ ..cfg, status_path: flag_val }
+    } else if key == "name" {
+      cfg = ConnectorConfig::{ ..cfg, name: flag_val }
+    } else if key == "alias" {
+      cfg = ConnectorConfig::{ ..cfg, alias: flag_val }
+    } else if key == "root" {
+      cfg = ConnectorConfig::{ ..cfg, root: flag_val }
+    } else if key == "scope" {
+      cfg = ConnectorConfig::{ ..cfg, conn_scope: flag_val }
+    } else if key == "device" {
+      cfg = ConnectorConfig::{ ..cfg, device_mode: parse_bool_flag(flag_val) }
+    } else if key == "access" {
+      let acc = parse_access_level(flag_val)?
+      cfg = ConnectorConfig::{ ..cfg, device_mode: true, device_access: acc }
+      has_explicit_access = true
+    } else if key == "reconnect" {
+      cfg = ConnectorConfig::{ ..cfg, reconnect: parse_bool_flag(flag_val) }
+    } else if key == "reconnect-min-ms" {
+      let ms = parse_positive_int(flag_val, key)?
+      cfg = ConnectorConfig::{ ..cfg, min_backoff_ms: ms.to_int64() }
+    } else if key == "reconnect-max-ms" {
+      let ms = parse_positive_int(flag_val, key)?
+      cfg = ConnectorConfig::{ ..cfg, max_backoff_ms: ms.to_int64() }
+    } else if key == "dial-timeout-ms" {
+      let ms = parse_positive_int(flag_val, key)?
+      cfg = ConnectorConfig::{ ..cfg, dial_timeout_ms: ms }
+    } else if key == "read-timeout-ms" {
+      let ms = parse_positive_int(flag_val, key)?
+      cfg = ConnectorConfig::{ ..cfg, read_timeout_ms: ms }
+    } else if key == "write-timeout-ms" {
+      let ms = parse_positive_int(flag_val, key)?
+      cfg = ConnectorConfig::{ ..cfg, write_timeout_ms: ms }
+    } else if key == "stat-delay-ms" {
+      let ms = parse_positive_int(flag_val, key)?
+      cfg = ConnectorConfig::{ ..cfg, stat_delay_ms: ms }
+    } else if key == "instance-id" {
+      cfg = ConnectorConfig::{ ..cfg, instance_id: flag_val }
+    } else if key == "proxy" {
+      cfg = ConnectorConfig::{ ..cfg, proxy: flag_val }
+    } else if key == "station-config" {
+      cfg = ConnectorConfig::{ ..cfg, station_config_path: flag_val }
+    } else if key == "data" {
+      cfg = ConnectorConfig::{ ..cfg, station_config_path: fs::join(flag_val, "config.json") }
+    } else if key == "device-state-root" {
+      cfg = ConnectorConfig::{ ..cfg, device_state_root: flag_val }
+    } else if key == "state-root" {
+      if cfg.device_state_root == "" {
+        cfg = ConnectorConfig::{ ..cfg, device_state_root: flag_val }
+      }
+    } else if key == "local-file-index" {
+      cfg = ConnectorConfig::{ ..cfg, local_file_index_root: flag_val }
+    } else if key == "meet-url" {
+      cfg = ConnectorConfig::{ ..cfg, meet_url: flag_val }
+    } else if key == "meet-callback-host" {
+      cfg = ConnectorConfig::{ ..cfg, meet_callback_host: flag_val }
+    } else if key == "meet-callback-port" {
+      let port = parse_listen_port(flag_val)?
+      cfg = ConnectorConfig::{ ..cfg, meet_callback_port: port }
+    } else if key == "run-nonce" || key == "shutdown-request-file" {
+      ()
+    } else if key == "parent-lifeline-fd" {
+      let _ = parse_positive_int(flag_val, key)?
+    } else {
+      return Err("unknown flag: --" + key)
+    }
+    i = i + 1
+  }
+
+  if instances_dir != "" {
+    return Ok(ParsedCli::{ instances_dir: instances_dir, config: None })
+  }
+  if !require_complete && config_path == "" && !(cfg.server.trim() != "" && (cfg.token.trim() != "" || cfg.workload_credential.trim() != "")) {
+    return Ok(ParsedCli::{ instances_dir: "", config: None })
+  }
+  if config_path != "" {
+    let raw = match fs::read_to_string(w, config_path) {
+      Ok(s) => s
+      Err(e) => return Err("read --config: " + e.to_string())
+    }
+    let loaded = apply_config_json(cfg, raw, config_path, explicit)?
+    let resolved_lfi = if loaded.local_file_index_root != "" {
+      resolve_path_raw(w, ".", loaded.local_file_index_root)
+    } else {
+      ""
+    }
+    return Ok(
+      ParsedCli::{
+        instances_dir: "",
+        config: Some(ConnectorConfig::{ ..loaded, local_file_index_root: resolved_lfi }),
+      },
+    )
+  }
+  let normalized = normalize_config(cfg, has_explicit_access)?
+  let resolved_lfi = if normalized.local_file_index_root != "" {
+    resolve_path_raw(w, ".", normalized.local_file_index_root)
+  } else {
+    ""
+  }
+  Ok(
+    ParsedCli::{
+      instances_dir: "",
+      config: Some(ConnectorConfig::{ ..normalized, local_file_index_root: resolved_lfi }),
+    },
+  )
+}
+
+/// Parse `host_main connect ...` flags. Supports `--flag value` and `--flag=value`.
+pub fn parse_connect_args(w : World, args : Array[String], start_idx : Int) -> Result[ParsedCli, String] {
+  let env_lfi = match env_get(w, "SALIX_LOCAL_FILE_INDEX") {
+    Some(v) => v.trim()
+    None => ""
+  }
+  let env_meet_url = match env_get(w, "SALIX_MEET_URL") {
+    Some(v) => v
+    None => ""
+  }
+  let env_meet_host = match env_get(w, "SALIX_MEET_CALLBACK_HOST") {
+    Some(v) => v
+    None => ""
+  }
+  let env_meet_port = match env_get(w, "SALIX_MEET_CALLBACK_PORT") {
+    Some(v) => parse_listen_port(v)?
+    None => 0
+  }
+  let env_defaults = ConnectorEnvDefaults::{
+    ..empty_connector_env_defaults(),
+    local_file_index_root: env_lfi,
+    meet_url: env_meet_url,
+    meet_callback_host: env_meet_host,
+    meet_callback_port: env_meet_port,
+  }
+  parse_connect_args_impl(w, args, start_idx, env_defaults, true)
+}
+
+/// Parse the station's own connector flags after `--` in `host_main run ... -- <flags>`
+/// together with explicit `ConnectorEnvDefaults`, mirroring `systems/station/src/connector/service.ts:connectorConfig`.
+/// Unknown or malformed flags fail fast (`Err`), whereas missing server/credential combinations
+/// (without `--config`) return `Ok(None)` so instance supervision continues without a direct connector.
+pub fn parse_run_own_connector_args_with_env(
+  w : World,
+  args : Array[String],
+  data_dir : String,
+  env_defaults : ConnectorEnvDefaults,
+) -> Result[Option[ConnectorConfig], String] {
+  let mut dash_idx = -1
+  let mut i = 2
+  while i < args.length() {
+    if args[i] == "--" {
+      dash_idx = i
+      break
+    }
+    i = i + 1
+  }
+  let start_idx = if dash_idx >= 0 { dash_idx + 1 } else { args.length() }
+  let station_cfg = if env_defaults.station_config_path != "" {
+    env_defaults.station_config_path
+  } else if data_dir != "" {
+    fs::join(data_dir, "config.json")
+  } else {
+    ""
+  }
+  let merged = ConnectorEnvDefaults::{ ..env_defaults, station_config_path: station_cfg }
+  let parsed = parse_connect_args_impl(w, args, start_idx, merged, false)?
+  Ok(parsed.config)
+}
+
+/// Parse the station's own connector flags after `--` in `host_main run ... -- <flags>`
+/// together with `SALIX_*` environment defaults and a pre-scrubbed `workload_credential`.
+pub fn parse_run_own_connector_args(
+  w : World,
+  args : Array[String],
+  data_dir : String,
+  workload_credential : String,
+) -> Result[Option[ConnectorConfig], String] {
+  let env_workload = if workload_credential.trim() != "" {
+    workload_credential.trim()
+  } else {
+    match env_get(w, "SALIX_WORKLOAD_CREDENTIAL") {
+      Some(v) => v.trim()
+      None => ""
+    }
+  }
+  let env_defaults = ConnectorEnvDefaults::{
+    server: match env_get(w, "SALIX_SERVER") {
+      Some(v) => v.trim()
+      None => ""
+    },
+    token: match env_get(w, "SALIX_CONNECTOR_TOKEN") {
+      Some(v) => v.trim()
+      None => ""
+    },
+    workload_credential: env_workload,
+    conn_scope: match env_get(w, "SALIX_CONNECTOR_SCOPE") {
+      Some(v) => v.trim()
+      None => ""
+    },
+    config_path: match env_get(w, "SALIX_CONNECTOR_CONFIG") {
+      Some(v) => v.trim()
+      None => ""
+    },
+    root: match env_get(w, "SALIX_CONNECTOR_ROOT") {
+      Some(v) => v.trim()
+      None => ""
+    },
+    name: match env_get(w, "SALIX_CONNECTOR_NAME") {
+      Some(v) => v.trim()
+      None => ""
+    },
+    alias: match env_get(w, "SALIX_CONNECTOR_ALIAS") {
+      Some(v) => v.trim()
+      None => ""
+    },
+    status_path: match env_get(w, "SALIX_CONNECTOR_STATUS_FILE") {
+      Some(v) => v.trim()
+      None => ""
+    },
+    station_config_path: if data_dir != "" { fs::join(data_dir, "config.json") } else { "" },
+    local_file_index_root: match env_get(w, "SALIX_LOCAL_FILE_INDEX") {
+      Some(v) => v.trim()
+      None => ""
+    },
+    meet_url: match env_get(w, "SALIX_MEET_URL") {
+      Some(v) => v
+      None => ""
+    },
+    meet_callback_host: match env_get(w, "SALIX_MEET_CALLBACK_HOST") {
+      Some(v) => v
+      None => ""
+    },
+    meet_callback_port: match env_get(w, "SALIX_MEET_CALLBACK_PORT") {
+      Some(v) => parse_listen_port(v)?
+      None => 0
+    },
+  }
+  parse_run_own_connector_args_with_env(w, args, data_dir, env_defaults)
+}
+
+pub struct InstanceEntry {
+  pub id : String
+  pub config : ConnectorConfig
+}
+
+pub struct BadInstanceEntry {
+  pub id : String
+  pub path : String
+  pub error : String
+}
+
+pub struct InstanceScanResult {
+  pub valid : Array[InstanceEntry]
+  pub invalid : Array[BadInstanceEntry]
+}
+
+/// Scan `<instances_dir>` for `<id>.json` files (`^[A-Za-z0-9_-]{1,128}$`),
+/// isolating malformed JSON or incomplete configs so valid workspaces stay up.
+pub fn scan_instances_dir(w : World, dir_path : String, base_defaults : ConnectorConfig) -> Result[InstanceScanResult, String] {
+  let entries = match fs::read_dir(w, dir_path) {
+    Ok(e) => e
+    Err(e) => return Err("read instances dir: " + e.to_string())
+  }
+  let valid : Array[InstanceEntry] = []
+  let invalid : Array[BadInstanceEntry] = []
+  let empty_explicit : Map[String, Bool] = Map::new()
+  for entry in entries {
+    let name = entry.name
+    if !name.ends_with(".json") {
+      continue
+    }
+    let id = name.slice(0, name.length() - 5)
+    if !is_valid_instance_id(id) {
+      // Sidecar `<id>.json.status.json` ends with `.json` but id contains `.`, safely skipped.
+      continue
+    }
+    let full = fs::join(dir_path, name)
+    match fs::read_to_string(w, full) {
+      Err(e) => invalid.push(BadInstanceEntry::{ id: id, path: full, error: e.to_string() })
+      Ok(raw) => {
+        match apply_config_json(base_defaults, raw, full, empty_explicit) {
+          Ok(cfg) => valid.push(InstanceEntry::{ id: id, config: cfg })
+          Err(e) => invalid.push(BadInstanceEntry::{ id: id, path: full, error: e })
+        }
+      }
+    }
+  }
+  Ok(InstanceScanResult::{ valid: valid, invalid: invalid })
+}
+
+fn hex_upper_char(n : Int) -> Char {
+  if n < 10 {
+    (48 + n).unsafe_to_char()
+  } else {
+    (55 + n).unsafe_to_char()
+  }
+}
+
+pub fn url_encode_component(s : String) -> String {
+  let b = s.to_bytes()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    let unreserved = (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c == 45 ||
+    c == 95 ||
+    c == 46 ||
+    c == 126
+    if unreserved {
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_char('%')
+      sb.write_char(hex_upper_char(c / 16))
+      sb.write_char(hex_upper_char(c % 16))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// Build the Salix WebSocket connect URL from `server`, preserving any path prefix,
+/// converting `http(s)` -> `ws(s)`, appending `/v1/connect`, and encoding query parameters
+/// (`name`, optional `alias`, `os`, `arch`, and `scope` even when empty).
+/// Mirrors `systems/station/src/connector/connector.ts:connectUrl`.
+pub fn build_connect_url(
+  server : String,
+  name : String,
+  alias : String,
+  os_str : String,
+  arch_str : String,
+  conn_scope : String,
+) -> Result[String, String] {
+  let mut base = server.trim()
+  while base.ends_with("/") {
+    base = base.slice(0, base.length() - 1)
+  }
+  if base == "" {
+    return Err("empty server URL")
+  }
+  if base.starts_with("http://") {
+    base = "ws://" + base.slice(7, base.length())
+  } else if base.starts_with("https://") {
+    base = "wss://" + base.slice(8, base.length())
+  } else if !base.starts_with("ws://") && !base.starts_with("wss://") {
+    return Err("unsupported server URL scheme: " + base)
+  }
+  let sb = StringBuilder::new()
+  sb.write_string(base)
+  sb.write_string("/v1/connect?name=")
+  sb.write_string(url_encode_component(name))
+  if alias != "" {
+    sb.write_string("&alias=")
+    sb.write_string(url_encode_component(alias))
+  }
+  sb.write_string("&os=")
+  sb.write_string(url_encode_component(os_str))
+  sb.write_string("&arch=")
+  sb.write_string(url_encode_component(arch_str))
+  sb.write_string("&scope=")
+  sb.write_string(url_encode_component(conn_scope))
+  Ok(sb.to_string())
+}

@@ -203,7 +203,9 @@ fn wb_ai_provenance_dashed_elbow(
     pts.push((x1, y1))
   }
 
-  // Walk polyline emitting exact `3pt` dash / `4pt` gap segments.
+  // Walk polyline emitting exact `3pt` dash / `4pt` gap segments in chunks of at most 32 outlines so every
+  // `paint::Shape` stays inside Invar's `shape_sparse_regions` fast path (`outlines.length() <= 32`).
+  let contours : Array[(Array[Double], Bool)] = []
   let dash_len = 3.0
   let gap_len = 4.0
   let period = dash_len + gap_len
@@ -224,7 +226,11 @@ fn wb_ai_provenance_dashed_elbow(
       if phase < dash_len {
         let take = (dash_len - phase).min(seg_len - pos)
         if take >= 0.3 {
-          out.push(paint::shape_of([([ax + ux * pos, ay + uy * pos, ax + ux * (pos + take), ay + uy * (pos + take)], false)], stroke=stroke, width=width))
+          contours.push(([ax + ux * pos, ay + uy * pos, ax + ux * (pos + take), ay + uy * (pos + take)], false))
+          if contours.length() == 32 {
+            out.push(paint::shape_of(contours.copy(), stroke=stroke, width=width))
+            contours.clear()
+          }
         }
         pos += take
         dist += take
@@ -235,6 +241,9 @@ fn wb_ai_provenance_dashed_elbow(
       }
       guard_n += 1
     }
+  }
+  if contours.length() > 0 {
+    out.push(paint::shape_of(contours, stroke=stroke, width=width))
   }
 }
 
@@ -252,30 +261,39 @@ fn wb_ai_arc_polyline(cx : Double, cy : Double, r : Double, start_deg : Double, 
   pts
 }
 
+// Precomputed constant polylines & Shapes for the 24pt concentric progress ring so Working spin hits Invar's
+// `ShapeCache` 100% (0 CPU Skia rasterizations / atlas uploads per frame) and rotates purely via GPU `View::turn`.
+let wb_ai_ring_track_pts : Array[Double] = wb_ai_arc_polyline(12.0, 12.0, wb_ai_ring_radius, 0.0, 360.0, 28)
+let wb_ai_ring_working_arc_pts : Array[Double] = wb_ai_arc_polyline(12.0, 12.0, wb_ai_ring_radius, -90.0, 90.0, 12)
+let wb_ai_ring_track_shapes : Array[paint::Shape] = [paint::shape_of([(wb_ai_ring_track_pts, true)], stroke=0xFFFFFF4DL, width=wb_ai_ring_stroke)]
+let wb_ai_ring_working_shapes : Array[paint::Shape] = [paint::shape_of([(wb_ai_ring_working_arc_pts, false)], stroke=0xFFFFFFFFL, width=wb_ai_ring_stroke)]
+let wb_ai_ring_full_shapes : Array[paint::Shape] = [paint::shape_of([(wb_ai_ring_track_pts, true)], stroke=0xFFFFFFFFL, width=wb_ai_ring_stroke)]
+
 ///|
-/// Builds concentric `(12, 12)` progress track + rotating/closing arc shapes for an AI cursor pill.
-fn wb_ai_progress_ring_shapes(
-  track_color : Int64,
+/// Builds foreground arc shape(s) for an AI cursor pill: constant `wb_ai_ring_working_shapes` during the 0.25-turn
+/// Working spin (rotated purely on GPU via `.turn`), constant full ring at completion, or closing arc during the 220ms Done tail.
+fn wb_ai_progress_arc_shapes(
   arc_color : Int64,
   arc_frac : Double,
   start_deg : Double,
 ) -> Array[paint::Shape] {
-  let shapes : Array[paint::Shape] = []
-  let track_pts = wb_ai_arc_polyline(12.0, 12.0, wb_ai_ring_radius, 0.0, 360.0, 28)
-  shapes.push(paint::shape_of([(track_pts, true)], stroke=track_color, width=wb_ai_ring_stroke))
-  if arc_frac > 0.005 {
-    let clamped = comma_board::clamp_d(arc_frac, 0.0, 1.0)
-    if clamped >= 0.995 {
-      let full_pts = wb_ai_arc_polyline(12.0, 12.0, wb_ai_ring_radius, 0.0, 360.0, 28)
-      shapes.push(paint::shape_of([(full_pts, true)], stroke=arc_color, width=wb_ai_ring_stroke))
-    } else {
-      let sweep = clamped * 360.0
-      let segs = (clamped * 28.0).ceil().to_int()
-      let arc_pts = wb_ai_arc_polyline(12.0, 12.0, wb_ai_ring_radius, start_deg, sweep, if segs < 8 { 8 } else { segs })
-      shapes.push(paint::shape_of([(arc_pts, false)], stroke=arc_color, width=wb_ai_ring_stroke))
-    }
+  if arc_frac <= 0.005 {
+    return []
   }
-  shapes
+  let clamped = comma_board::clamp_d(arc_frac, 0.0, 1.0)
+  if (clamped - 0.25).abs() < 0.005 && arc_color == 0xFFFFFFFFL {
+    return wb_ai_ring_working_shapes
+  }
+  if clamped >= 0.995 {
+    if arc_color == 0xFFFFFFFFL {
+      return wb_ai_ring_full_shapes
+    }
+    return [paint::shape_of([(wb_ai_ring_track_pts, true)], stroke=arc_color, width=wb_ai_ring_stroke)]
+  }
+  let sweep = clamped * 360.0
+  let segs = (clamped * 28.0).ceil().to_int()
+  let arc_pts = wb_ai_arc_polyline(12.0, 12.0, wb_ai_ring_radius, start_deg, sweep, if segs < 8 { 8 } else { segs })
+  [paint::shape_of([(arc_pts, false)], stroke=arc_color, width=wb_ai_ring_stroke)]
 }
 
 ///|
@@ -621,6 +639,7 @@ pub fn wb_collab_layers_node(
 
   // Single per-frame computation of `wb_collab_placed_ai_cursors` shared across overlay rects, shapes, and pills.
   let placed_frame_sig = signals::computed_ref(fn(_was : Option[(Array[PlacedAiCursor], Map[String, PlacedAiCursor])]) {
+    let _ = slot.collab_paint_rev.get()
     let _ = slot.paint_rev.get()
     let _ = slot.collab_rev.get()
     let _ = slot.chrome_rev.get()
@@ -664,6 +683,7 @@ pub fn wb_collab_cursor_pills_node(
   let eng = slot.engine
   let collab = slot.collab
   let placed_frame_sig = signals::computed_ref(fn(_was : Option[(Array[PlacedAiCursor], Map[String, PlacedAiCursor])]) {
+    let _ = slot.collab_paint_rev.get()
     let _ = slot.paint_rev.get()
     let _ = slot.collab_rev.get()
     let _ = slot.chrome_rev.get()
@@ -763,6 +783,8 @@ fn wb_collab_cursor_pills_with_placed(
           None => false
         }
       }
+      // Value-equality memoized signal (no `set_broadcast`): prevents per-frame `.padding` / `.show` recomputation.
+      let compact_sig = signals::computed(fn(_was : Option[Bool]) { is_compact() })
 
       let _ = pill
       .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
@@ -773,7 +795,7 @@ fn wb_collab_cursor_pills_with_placed(
       .padding(view::Live::By(fn() {
         if !has_req {
           (10.0, 0.0, 10.0, 0.0)
-        } else if is_compact() {
+        } else if compact_sig.get() {
           (4.0, 0.0, 4.0, 0.0)
         } else {
           (4.0, 0.0, 10.0, 0.0)
@@ -802,18 +824,31 @@ fn wb_collab_cursor_pills_with_placed(
       )
 
       // Concentric (12, 12) progress ring overlay (9.25pt radius, 1.5pt round cap) — strictly `.Paint`-only!
+      // Static track layer + GPU-rotated `.turn(...)` arc layer so Working spin hits ShapeCache 100% (0 CPU rasterization).
       if has_req {
+        let _ = pill.box(fn(track : view::View) -> Unit {
+          let _ = track
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .width(view::Live::Is(Some(wb_ai_pill_h)))
+          .height(view::Live::Is(Some(wb_ai_pill_h)))
+          .points(view::Live::Is(false))
+          .shapes(view::Live::Is(wb_ai_ring_track_shapes))
+        })
         let _ = pill.box(fn(ring : view::View) -> Unit {
           let _ = ring
           .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
           .width(view::Live::Is(Some(wb_ai_pill_h)))
           .height(view::Live::Is(Some(wb_ai_pill_h)))
           .points(view::Live::Is(false))
-          .shapes(view::Live::By(fn() {
-            let track_col = comma_ui::alpha(0xFFFFFFFFL, 0.30)
-            let arc_col = 0xFFFFFFFFL
+          .turn(view::Live::By(fn() {
             match find_placed() {
-              Some(p) => wb_ai_progress_ring_shapes(track_col, arc_col, p.ring_frac, p.ring_deg)
+              Some(p) if (p.ring_frac - 0.25).abs() < 0.005 => (p.ring_deg + 90.0) * wb_ai_deg_to_rad
+              _ => 0.0
+            }
+          }))
+          .shapes(view::Live::By(fn() {
+            match find_placed() {
+              Some(p) => wb_ai_progress_arc_shapes(0xFFFFFFFFL, p.ring_frac, p.ring_deg)
               None => []
             }
           }))
@@ -859,7 +894,7 @@ fn wb_collab_cursor_pills_with_placed(
       }
 
       // Worker label (12pt 600) + 5pt gap + optional action_label (12pt 450, words_trim=true); hidden in compact mode.
-      pill.show(fn() { !is_compact() }, at_once=true, fn(labels : view::View) -> Unit {
+      pill.show(fn() { !compact_sig.get() }, at_once=true, fn(labels : view::View) -> Unit {
         let _ = labels
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))

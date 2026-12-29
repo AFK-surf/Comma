@@ -17,7 +17,7 @@ defmodule CommaWeb.ProactiveCheck.Closure do
     ProactiveUnreadFallback
   }
 
-  alias CommaWeb.ProactiveCheck.{Cooldowns, Delivery, QuietHours}
+  alias CommaWeb.ProactiveCheck.{Cooldowns, Delivery, QuietHours, Screening}
   alias SalixIM.{ConversationServer, Conversations, MailInteraction}
 
   @prep_min_lead_ms 5 * 60 * 1000
@@ -157,7 +157,10 @@ defmodule CommaWeb.ProactiveCheck.Closure do
             outcome =
               if decision == "signal", do: "quiet", else: QuietHours.outcome(assessment["role"])
 
-            if assessment["scope_rule_mixed"] == true do
+            if Enum.any?(
+                 ~w(scope_rule_mixed scope_muted scope_brief_only),
+                 &(assessment[&1] == true)
+               ) do
               settle_mixed_scope_matter(conversation, profile, matter, decision, assessment, now)
             else
               due_at =
@@ -247,21 +250,16 @@ defmodule CommaWeb.ProactiveCheck.Closure do
     end
   end
 
-  @doc false
-  def settle_mixed_scope_matter(conversation, profile, matter, decision, _assessment, now) do
-    scope_rules = MailInteraction.active_scope_rules(conversation, profile.user_id, now)
+  def settle_suppressed(items, conversation, profile, now, decision \\ "briefing") do
+    rules = MailInteraction.active_scope_rules(conversation, profile.user_id, now)
 
-    ProactiveMatters.items([matter])
-    |> Enum.each(fn member ->
-      scope_key = SalixIM.ProactiveScope.key_from_item(member)
-      rule = if is_binary(scope_key), do: Map.get(scope_rules, scope_key), else: nil
-      standalone = Map.delete(member, "members")
+    Enum.reject(items, fn item ->
+      case Screening.matched_scope_rule(item, rules, now) do
+        {:matched, mode, key, label} ->
+          flag = "scope_" <> mode
+          reason = if mode == "muted", do: "Muted", else: "Downgraded to daily brief"
 
-      case rule do
-        %{"mode" => "brief_only"} = r ->
-          label = r["label"] || scope_key
-
-          member_assessment = %{
+          assessment = %{
             "role" => "reference",
             "link" => "subscribed",
             "cost" => "",
@@ -269,53 +267,42 @@ defmodule CommaWeb.ProactiveCheck.Closure do
             "reversible" => true,
             "repeats" => false,
             "code" => false,
-            "quietReason" => "scope_brief_only",
-            "scope_brief_only" => true,
-            "scope_key" => scope_key,
+            "quietReason" => flag,
+            flag => true,
+            "scope_key" => key,
             "scope_label" => label
           }
 
           settle_if_pending_with_ids(
-            [standalone],
+            [item],
             QuietHours.outcome("reference"),
             QuietHours.urgency(decision),
-            member_assessment,
+            assessment,
             decision: decision,
-            reason: "Downgraded to daily brief by owner scope rule (#{label})",
-            due_at: nil
+            reason: "#{reason} by owner scope rule (#{label})",
+            due_at: future_due(item, now)
           )
 
-        %{"mode" => "muted"} = r ->
-          label = r["label"] || scope_key
+          true
 
-          member_assessment = %{
-            "role" => "reference",
-            "link" => "subscribed",
-            "cost" => "",
-            "due" => nil,
-            "reversible" => true,
-            "repeats" => false,
-            "code" => false,
-            "quietReason" => "scope_muted",
-            "scope_muted" => true,
-            "scope_key" => scope_key,
-            "scope_label" => label
-          }
-
-          settle_if_pending_with_ids(
-            [standalone],
-            QuietHours.outcome("reference"),
-            QuietHours.urgency(decision),
-            member_assessment,
-            decision: decision,
-            reason: "Muted by owner scope rule (#{label})",
-            due_at: nil
-          )
-
-        _ ->
-          :ok
+        :none ->
+          false
       end
     end)
+  end
+
+  def future_due(item, now) do
+    due = get_in(item, ["record", Access.key(:attention), "due_at"])
+    if is_integer(due) and due > now, do: due
+  end
+
+  @doc false
+  def settle_mixed_scope_matter(conversation, profile, matter, decision, _assessment, now) do
+    ProactiveMatters.items([matter])
+    |> Enum.map(&Map.delete(&1, "members"))
+    |> settle_suppressed(conversation, profile, now, decision)
+
+    :ok
   end
 
   defp maybe_close(ctx, home, profile, conversation, matter, assessment) do
@@ -501,6 +488,7 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                             "obs" => obs,
                             "subject" => entry["subject"] || matter["title"] || "",
                             "url" => matter["url"] || entry["source_url"],
+                            "scope" => SalixIM.ProactiveScope.from_entry(entry),
                             "closure_text" => closure_text,
                             "prior_advice" => clip_resolution_text(prior_advice, 400),
                             "resolution" => resolution
@@ -813,6 +801,7 @@ defmodule CommaWeb.ProactiveCheck.Closure do
 
     with true <- not QuietHours.synthetic?(matter),
          true <- not QuietHours.junk_matter?(matter),
+         true <- not CommaWeb.ProactiveMoment.moment?(assessment),
          true <- not ProactiveAttentionSource.confirmed_calendar_matter?(matter),
          true <- role == "act" and link not in ~w(subscribed none),
          true <- is_binary(due_iso) and due_iso != "",

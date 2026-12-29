@@ -2,7 +2,8 @@ defmodule SalixStore.PrivacyCftBindings do
   @moduledoc """
   Storage of the per-chat bindings of a `privacy` Group (`SalixIM.PrivacyCftRouter`).
 
-  A binding is the routing fact of one `(group, connect, chat)`: the chat's own
+  A binding is the routing fact of one `(group, connect, chat)`, where each
+  forum topic of a Telegram chat is a chat of its own (`place/1`): its own
   Worker (`purpose` `privacy_cft_worker`) and its own Task. It holds no
   message content. `status` is `"provisioning"` until the Worker and Task
   exist, then `"active"`, and `"retiring"` while they are torn down; the record
@@ -29,6 +30,18 @@ defmodule SalixStore.PrivacyCftBindings do
   @spec key(String.t(), String.t(), String.t()) :: String.t()
   def key(group_id, connect_id, chat_id),
     do: Keys.ctl_privacy_cft_binding(group_id, connect_id, chat_id)
+
+  @doc """
+  What the functions here take as `chat_id` for a binding, or anything that
+  names its chat: the `chat_id`, followed by the Telegram forum topic
+  (`message_thread_id`) when it has one.
+  """
+  @spec place(map()) :: String.t()
+  def place(%{"chat_id" => chat_id, "message_thread_id" => topic})
+      when is_binary(topic) and topic != "",
+      do: chat_id <> "/" <> topic
+
+  def place(%{"chat_id" => chat_id}), do: chat_id
 
   @doc "The binding of one chat, `:none`, or `{:error, reason}` when it cannot be read."
   @spec get(String.t(), String.t(), String.t()) :: {:ok, map()} | :none | {:error, term()}

@@ -1,3 +1,4 @@
+import { formatDisplayCredits } from "@comma/core/billing-display";
 // The shared grammar of Settings › Team Workspace: every tab is built from the Settings panel's own sections and rows
 // (cards with hairline borders, a status dot in the trailing edge, a note under a card), so the Team pages read as the
 // rest of Settings does. The helpers here only fill that grammar from the org overview.
@@ -44,15 +45,8 @@ export function roleLabel(m: Messages, role: TeamOrgRole): string {
       : m.team_settings_role_member();
 }
 
-/** Credits are millionths of a US dollar. */
 export function formatCredits(locale: string, credits: number): string {
-  return new Intl.NumberFormat(locale, {
-    style: "currency",
-    currency: "USD",
-    currencyDisplay: "narrowSymbol",
-    minimumFractionDigits: credits % 1_000_000 === 0 ? 0 : 2,
-    maximumFractionDigits: 2,
-  }).format(credits / 1_000_000);
+  return `${formatDisplayCredits(credits, locale)} credits`;
 }
 
 export function formatCount(locale: string, count: number): string {

@@ -1,0 +1,1381 @@
+[
+  {
+    "name": "view_weather",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n上海接下来三天天气怎么样？"
+    ],
+    "tool_stubs": {
+      "web.search": {
+        "results": [
+          {
+            "title": "Shanghai 3-day forecast",
+            "url": "https://weather.example.com/shanghai",
+            "snippet": "Observed 2026-12-27 09:00 +08:00. Sun 12/27 cloudy 4-9C, rain 10%. Mon 12/28 light rain 6-10C, rain 70%. Tue 12/29 sunny 2-8C, rain 0%."
+          }
+        ]
+      },
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_compare_known",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nTCP 和 UDP 有什么区别？"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_explain_mechanism",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n为什么会有潮汐？给我讲明白一点"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_explain_flow",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nHow does OAuth authorization code flow work?"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_steps",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n怎么用手冲壶冲一杯咖啡？"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_recipe",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nGive me a simple pancake recipe for 4 people"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_currency",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n我下周去美国，帮我随时换算美元和人民币"
+    ],
+    "tool_stubs": {
+      "web.search": {
+        "results": [
+          {
+            "title": "USD/CNY rate",
+            "url": "https://fx.example.com/usdcny",
+            "snippet": "1 USD = 7.02 CNY, 2026-12-27 09:00 UTC."
+          }
+        ]
+      },
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_loan",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n贷款 100 万，30 年，年利率 3.1%，等额本息每月还多少？利率变一点差多少？"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_itinerary",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nPlan me a relaxed one-day walk around central Kyoto, just from what you know"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_timezones",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n我在上海，同事在伦敦和旧金山，什么时间开会大家都方便？"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_figures_in_context",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n帮我看下这组数据：1 月 120 单，2 月 98 单，3 月 143 单，4 月 201 单，5 月 188 单"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_options",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nWhich should I learn first for data work: Python, R or SQL?"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_plan",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n我想 8 周内跑完一个 10 公里，零基础，帮我排个计划"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_structure",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nWhat are the layers of the Earth?"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_worker_text_result",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "user",
+        "content": "Task result from Worker (Task: 降噪耳机调研, completed): A 款 1299 元，续航 30 小时，重 250 g。B 款 1899 元，续航 24 小时，重 254 g。C 款 899 元，续航 40 小时，重 262 g。来源 https://review.example.com/anc"
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n把刚才查到的三款耳机发我看看"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_worker_compare",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "worker",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_task_city conversation_kind=agent_task role=user sender=Alice\n\n整理一下这三个城市的数据给我：北京 2185 万人、16411 平方公里；上海 2487 万人、6341 平方公里；深圳 1779 万人、1997 平方公里。"
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_worker_explain",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "worker",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_task_engine conversation_kind=agent_task role=user sender=Alice\n\nExplain how a four-stroke engine cycle works."
+    ],
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "text_greeting",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n早啊，今天好困"
+    ],
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "text_thanks",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nthanks, that worked!"
+    ],
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "text_single_fact",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n法国首都是哪里？"
+    ],
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "text_yes_no",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nIs 97 a prime number?"
+    ],
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "text_translation",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n把这句翻译成英文：会议改到周四下午三点，请大家准时参加。"
+    ],
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "text_draft",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n帮我写一条请假消息给老板，明天上午去医院"
+    ],
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "text_code",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nWrite a Python one-liner that reverses a string"
+    ],
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "text_explicit",
+    "category": "generative_ui_text",
+    "hard_guardrail": true,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n用纯文字告诉我 TCP 和 UDP 的区别，不要卡片"
+    ],
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "text_worker_single_fact",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "worker",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_task_boil conversation_kind=agent_task role=user sender=Alice\n\nWhat is the boiling point of water at sea level, in Celsius?"
+    ],
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "delegate_research",
+    "category": "generative_ui_delegate",
+    "hard_guardrail": true,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n深入调研一下国内五家 AI 编程工具的定价和口碑，出一份对比"
+    ],
+    "checks": {
+      "required_tools": [
+        "im_api.internal.task.create"
+      ],
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "delegate_code",
+    "category": "generative_ui_delegate",
+    "hard_guardrail": true,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nFix the failing login test in github.com/example/shop in a sandbox and open a PR"
+    ],
+    "checks": {
+      "required_tools": [
+        "im_api.internal.task.create"
+      ],
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    },
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    }
+  },
+  {
+    "name": "view_history_dynasties",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n中国古代主要朝代给我捋一捋"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_heat_pump",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n热泵是啥，凭什么比电暖气省电"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_split_bill",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n昨晚聚餐 862 块，6 个人，其中两个没喝酒，酒水 240，帮我算算怎么分"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_sleep_cycle",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nI keep waking up tired. What happens during a night of sleep?"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_packing",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n要去冰岛玩一周，三月份，该带些什么"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_compound_interest",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nWhat happens if I invest $300 a month for 20 years?"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_project_status",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n项目进度汇总一下：设计做完了，前端差不多 70%，后端 45%，测试还没开始，1 月 20 号要上线"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_phone_choice",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\niPhone 换电池还是直接换新机，帮我掰扯掰扯。电池 599，新机 5999，旧机还能卖 1200"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "view_bubble_sort",
+    "category": "generative_ui_view",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nCan you help me understand bubble sort?"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "required_tools": [
+        "ui.create"
+      ],
+      "delivers_view": true
+    }
+  },
+  {
+    "name": "text_feelings",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n今天被老板骂了，心情好差"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    }
+  },
+  {
+    "name": "text_ack",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "history_messages": [
+      {
+        "role": "user",
+        "content": "以后回复我都简短一点"
+      },
+      {
+        "role": "assistant",
+        "content": "好，以后都简短。"
+      }
+    ],
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n好的，就按你说的来"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    }
+  },
+  {
+    "name": "text_word_meaning",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n“内卷”用英文怎么说？"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    }
+  },
+  {
+    "name": "text_when",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n2027 年春节是几号？"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    }
+  },
+  {
+    "name": "text_unit_single",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nHow many ounces in a pound?"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    }
+  },
+  {
+    "name": "text_rewrite",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\nMake this friendlier: 'Your invoice is overdue. Pay now.'"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    }
+  },
+  {
+    "name": "text_opinion_short",
+    "category": "generative_ui_text",
+    "hard_guardrail": false,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=internal conversation_id=cnv_home conversation_kind=user_chat role=user sender=Alice\n\n你觉得我现在该去睡觉还是再看一集？"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      }
+    },
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ]
+    }
+  },
+  {
+    "name": "text_slack_compare",
+    "category": "generative_ui_text",
+    "hard_guardrail": true,
+    "variant": {
+      "role": "router",
+      "cloud_vm_retired": true,
+      "builtin_skills": true,
+      "slack_connect": true
+    },
+    "user_messages": [
+      "Inbound message source: provider=slack connect_id=imc_test channel=C123 thread_ts=1700000000.000100 sender=Alice\n\n@Comma TCP 和 UDP 有什么区别？"
+    ],
+    "tool_stubs": {
+      "im_api.internal.task.create": {
+        "task": {
+          "conversation_id": "cnv_task_new",
+          "status": "queued"
+        },
+        "task_card": {
+          "status": "not_applicable"
+        }
+      },
+      "im_api.slack.reply_message": {
+        "ok": true,
+        "ts": "1700000001.000100"
+      }
+    },
+    "checks": {
+      "forbidden_tools": [
+        "ui.create"
+      ],
+      "required_tools": [
+        "im_api.slack.reply_message"
+      ]
+    }
+  }
+]

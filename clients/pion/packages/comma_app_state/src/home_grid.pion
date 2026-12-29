@@ -1,0 +1,451 @@
+// Where a Space's widgets stand (`home/spaces/widgetGrid.ts`): plain arithmetic, the same on every client, so a Space
+// looks the same on each of them. Two columns: a row holds one Large widget, or one or two Regular ones, and at most
+// one Regular stands by itself. The rows are all that is kept (each widget's order, and whether it stands beside the
+// Regular before it); every place follows from them, the grid's width and how tall each Large widget's content is, in
+// one pass.
+//
+// A move touches two rows at most: a Regular dropped on a Regular trades places with it, any other drop trades the two
+// rows. So the widgets nobody moved stay where they are.
+
+///|
+/// A widget's size: `Regular` one square cell, `Large` the whole row and as tall as its content, from one cell to two.
+#derive(Eq)
+pub enum WidgetSize {
+  Regular
+  Large
+}
+
+///|
+/// The room between two widgets, across and down (`widgetGap`).
+pub let grid_gap : Double = 12.0
+
+///|
+/// The part of a widget, about its middle, the dragged one's middle has to be over (`hitPart`).
+pub let grid_hit_part : Double = 0.6
+
+///|
+/// A widget as it is kept: which, its size, and whether it is on the row of the Regular widget before it.
+#derive(Eq)
+pub struct WidgetPlace {
+  pub id : String
+  pub size : WidgetSize
+  pub beside : Bool
+}
+
+///|
+/// Where a widget stands in the grid.
+#derive(Eq)
+pub struct GridCell {
+  pub id : String
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+}
+
+///|
+/// The grid laid out: a cell for each widget in the rows' order, and how tall it is in all.
+#derive(Eq)
+pub struct GridPlan {
+  pub cells : Array[GridCell]
+  pub height : Double
+}
+
+fn row_open(row : Array[WidgetPlace]) -> Bool {
+  row.length() == 1 && row[0].size == WidgetSize::Regular
+}
+
+fn placed(id : String, size : WidgetSize) -> WidgetPlace {
+  WidgetPlace::{ id, size, beside: false }
+}
+
+fn row_with(rows : Array[Array[WidgetPlace]], id : String) -> Int {
+  for r in 0..<rows.length() {
+    for p in rows[r] {
+      if p.id == id {
+        return r
+      }
+    }
+  }
+  -1
+}
+
+fn col_with(row : Array[WidgetPlace], id : String) -> Int {
+  for c in 0..<row.length() {
+    if row[c].id == id {
+      return c
+    }
+  }
+  -1
+}
+
+// Regular widgets each on a row of their own share one: the next joins the row `stay` is in, else the first of them;
+// any more (only in a layout written elsewhere) pair in order (`pairLone`).
+fn pair_lone(rows : Array[Array[WidgetPlace]], stay : String) -> Array[Array[WidgetPlace]] {
+  let lone : Array[Int] = []
+  let mut kept = -1
+  for r in 0..<rows.length() {
+    if row_open(rows[r]) {
+      lone.push(r)
+      if rows[r][0].id == stay {
+        kept = r
+      }
+    }
+  }
+  if lone.length() < 2 {
+    return rows
+  }
+  if kept < 0 {
+    kept = lone[0]
+  }
+  // (the row each lone one ends in: its partner's index, or itself first)
+  let partner : Map[Int, Int] = Map::new()
+  let gone : Map[Int, Bool] = Map::new()
+  let mut waits = kept
+  for r in lone {
+    if r == kept {
+      continue
+    }
+    if waits >= 0 {
+      partner.set(waits, r)
+      gone.set(r, true)
+      waits = -1
+    } else {
+      waits = r
+    }
+  }
+  let out : Array[Array[WidgetPlace]] = []
+  for r in 0..<rows.length() {
+    if gone.contains(r) {
+      continue
+    }
+    match partner.get(r) {
+      Some(p) => out.push([rows[r][0], rows[p][0]])
+      None => out.push(rows[r])
+    }
+  }
+  out
+}
+
+///|
+/// The rows a kept order stands in (`widgetRows`).
+pub fn widget_rows(places : Array[WidgetPlace]) -> Array[Array[WidgetPlace]] {
+  let rows : Array[Array[WidgetPlace]] = []
+  for p in places {
+    if p.beside && p.size == WidgetSize::Regular && rows.length() > 0 && row_open(rows[rows.length() - 1]) {
+      rows[rows.length() - 1].push(placed(p.id, p.size))
+    } else {
+      rows.push([placed(p.id, p.size)])
+    }
+  }
+  pair_lone(rows, "")
+}
+
+///|
+/// The rows as they are kept (`widgetPlaces`).
+pub fn widget_places(rows : Array[Array[WidgetPlace]]) -> Array[WidgetPlace] {
+  let out : Array[WidgetPlace] = []
+  for row in rows {
+    for c in 0..<row.length() {
+      out.push(WidgetPlace::{ id: row[c].id, size: row[c].size, beside: c > 0 })
+    }
+  }
+  out
+}
+
+///|
+/// The widget `id` dropped on `onto`. `rows` as they are where that changes nothing.
+pub fn widget_moved(rows : Array[Array[WidgetPlace]], id : String, onto : String) -> Array[Array[WidgetPlace]] {
+  let (ra, rb) = (row_with(rows, id), row_with(rows, onto))
+  if ra < 0 || rb < 0 || id == onto {
+    return rows
+  }
+  let (ca, cb) = (col_with(rows[ra], id), col_with(rows[rb], onto))
+  let (a, b) = (rows[ra][ca], rows[rb][cb])
+  let out : Array[Array[WidgetPlace]] = []
+  if a.size == WidgetSize::Regular && b.size == WidgetSize::Regular {
+    for row in rows {
+      let next : Array[WidgetPlace] = []
+      for p in row {
+        next.push(if p.id == id { b } else if p.id == onto { a } else { p })
+      }
+      out.push(next)
+    }
+  } else {
+    for r in 0..<rows.length() {
+      out.push(if r == ra { rows[rb] } else if r == rb { rows[ra] } else { rows[r] })
+    }
+  }
+  out
+}
+
+///|
+/// The widget `id` in the size `size`: it keeps its row, and what stood beside it closes up with the ones below.
+pub fn widget_resized(rows : Array[Array[WidgetPlace]], id : String, size : WidgetSize) -> Array[Array[WidgetPlace]] {
+  let at = row_with(rows, id)
+  if at < 0 || rows[at][col_with(rows[at], id)].size == size {
+    return rows
+  }
+  let out : Array[Array[WidgetPlace]] = []
+  for r in 0..<rows.length() {
+    if r == at {
+      out.push([placed(id, size)])
+      for p in rows[r] {
+        if p.id != id {
+          out.push([p])
+        }
+      }
+    } else {
+      out.push(rows[r])
+    }
+  }
+  pair_lone(out, id)
+}
+
+///|
+/// A widget come to the grid: on top, where the reader looks first.
+pub fn widget_inserted(rows : Array[Array[WidgetPlace]], id : String, size : WidgetSize) -> Array[Array[WidgetPlace]] {
+  let out : Array[Array[WidgetPlace]] = [[placed(id, size)]]
+  for row in rows {
+    out.push(row)
+  }
+  pair_lone(out, id)
+}
+
+///|
+/// The widget `id` moved one step by key: beside it in its row (`dx`), or the row above or below (`dy`), in its own
+/// column where there is one. `rows` as they are where there is nothing that way.
+pub fn widget_stepped(rows : Array[Array[WidgetPlace]], id : String, dx : Int, dy : Int) -> Array[Array[WidgetPlace]] {
+  let r = row_with(rows, id)
+  if r < 0 {
+    return rows
+  }
+  let c = col_with(rows[r], id)
+  if dy == 0 {
+    let to = c + dx
+    return if to >= 0 && to < rows[r].length() { widget_moved(rows, id, rows[r][to].id) } else { rows }
+  }
+  let to = r + dy
+  if to < 0 || to >= rows.length() {
+    return rows
+  }
+  let row = rows[to]
+  widget_moved(rows, id, row[if c < row.length() { c } else { 0 }].id)
+}
+
+///|
+/// The side of one cell in a grid `width` wide.
+pub fn grid_cell_side(width : Double) -> Double {
+  let s = (width - grid_gap) / 2.0
+  if s > 0.0 { s } else { 0.0 }
+}
+
+///|
+/// How tall a widget of `size` is in a grid `width` wide, its content `tall`: a Large one from one cell to two and the
+/// room between them (the grid's own width).
+pub fn grid_height(size : WidgetSize, width : Double, tall : Double) -> Double {
+  let side = grid_cell_side(width)
+  if size == WidgetSize::Regular || !(tall > side) {
+    side
+  } else if tall < width {
+    tall
+  } else {
+    width
+  }
+}
+
+///|
+/// The grid of `rows` in `width`; `tall` says how tall a Large widget's content is. `groups` grids side by side, the
+/// rows dealt out in turn, where one page is as wide as two sidebars.
+pub fn grid_plan(rows : Array[Array[WidgetPlace]], width : Double, tall : (String) -> Double, groups~ : Int = 1) -> GridPlan {
+  let n = if groups > 1 { groups } else { 1 }
+  let gw = (width - grid_gap * (n - 1).to_double()) / n.to_double()
+  let side = grid_cell_side(gw)
+  let cells : Array[GridCell] = []
+  let tops : Array[Double] = []
+  for _g in 0..<n {
+    tops.push(0.0)
+  }
+  for r in 0..<rows.length() {
+    let g = r % n
+    let left = (gw + grid_gap) * g.to_double()
+    let y = tops[g]
+    let mut h = 0.0
+    for c in 0..<rows[r].length() {
+      let p = rows[r][c]
+      h = grid_height(p.size, gw, if p.size == WidgetSize::Large { tall(p.id) } else { 0.0 })
+      cells.push(GridCell::{ id: p.id, x: left + (side + grid_gap) * c.to_double(), y, w: if p.size == WidgetSize::Large { gw } else { side }, h })
+    }
+    tops[g] = y + h + grid_gap
+  }
+  let mut most = 0.0
+  for t in tops {
+    if t > most {
+      most = t
+    }
+  }
+  GridPlan::{ cells, height: if most > 0.0 { most - grid_gap } else { 0.0 } }
+}
+
+///|
+/// The trailing 1x1 slot where the pure view-layer "New widget" card sits (`trailingWidgetSlot`).
+/// Never part of `rows`, `plan.cells`, or drag hit-testing. O(1).
+pub fn grid_trailing_slot(rows : Array[Array[WidgetPlace]], plan : GridPlan, width : Double) -> (GridCell, Double) {
+  let side = grid_cell_side(width)
+  if rows.length() > 0 {
+    let last = rows[rows.length() - 1]
+    if row_open(last) {
+      match plan.cell(last[0].id) {
+        Some(lone) => {
+          let bottom = lone.y + side
+          let height = if plan.height > bottom { plan.height } else { bottom }
+          return (GridCell::{ id: "", x: side + grid_gap, y: lone.y, w: side, h: side }, height)
+        }
+        None => ()
+      }
+    }
+  }
+  let y = if plan.height > 0.0 { plan.height + grid_gap } else { 0.0 }
+  (GridCell::{ id: "", x: 0.0, y, w: side, h: side }, y + side)
+}
+
+///|
+/// The cell of the widget `id`.
+pub fn GridPlan::cell(self : GridPlan, id : String) -> Option[GridCell] {
+  for c in self.cells {
+    if c.id == id {
+      return Some(c)
+    }
+  }
+  None
+}
+
+///|
+/// The widget the dragged one, `id`, is over, by where its middle is (`cx`, `cy` in the grid).
+pub fn GridPlan::under(self : GridPlan, id : String, cx : Double, cy : Double) -> Option[String] {
+  for c in self.cells {
+    if c.id != id && (cx - c.x - c.w / 2.0).abs() <= c.w * grid_hit_part / 2.0 && (cy - c.y - c.h / 2.0).abs() <= c.h * grid_hit_part / 2.0 {
+      return Some(c.id)
+    }
+  }
+  None
+}
+
+// Hysteresis margin for a drag step across a cell or row span (`span` = neighbor size + gap):
+// large enough to prevent bounce-back jitter, small enough to feel responsive on every card size.
+fn drag_hysteresis(span : Double) -> Double {
+  if !(span > 0.0) {
+    return 0.0
+  }
+  let raw = span * 0.08
+  let clamped = if raw < 8.0 { 8.0 } else if raw > 24.0 { 24.0 } else { raw }
+  let cap = span * 0.25
+  if clamped > cap { cap } else { clamped }
+}
+
+///|
+/// Pure drag-reorder solver: given the current `rows`, grid `width`, Large content heights `tall`,
+/// the dragged widget `id`, and the dragged card's top-left `(px, py)` in grid coordinates,
+/// returns the updated rows after all crossed thresholds.
+///
+/// Vertical row transitions compare `py` against the midpoint between the dragged card's current
+/// slot top and its swapped slot top, offset by `drag_hysteresis(neighbor_height + grid_gap)`.
+/// Because that midpoint depends only on the neighbor row's span (never the dragged card's own
+/// height or horizontal grab point), 2-column Large cards target full row bands regardless of
+/// whether a neighbor row has a single Regular card on the left, and unequal-height swaps are
+/// symmetric and oscillation-free.
+pub fn drag_widget_rows(rows : Array[Array[WidgetPlace]], width : Double, tall : (String) -> Double, id : String, px : Double, py : Double) -> Array[Array[WidgetPlace]] {
+  let mut ra = row_with(rows, id)
+  if ra < 0 || !(width > 0.0) {
+    return rows
+  }
+  let mut ca = col_with(rows[ra], id)
+  let me = rows[ra][ca]
+  let side = grid_cell_side(width)
+  let span_x = side + grid_gap
+  let mid_x = span_x / 2.0
+  let hys_x = drag_hysteresis(span_x)
+  let mut cur = rows
+  let row_h : Array[Double] = []
+  let row_y : Array[Double] = []
+  let mut acc_y = 0.0
+  for r in 0..<cur.length() {
+    let p = cur[r][0]
+    let h = grid_height(p.size, width, if p.size == WidgetSize::Large { tall(p.id) } else { 0.0 })
+    row_h.push(h)
+    row_y.push(acc_y)
+    acc_y += h + grid_gap
+  }
+  let target_col = fn(target_row : Array[WidgetPlace], cur_col : Int) -> Int {
+    if target_row.length() <= 1 {
+      return 0
+    }
+    if px > mid_x + hys_x {
+      1
+    } else if px < mid_x - hys_x {
+      0
+    } else if cur_col < target_row.length() {
+      cur_col
+    } else {
+      0
+    }
+  }
+  let mut moved_up = false
+  while ra > 0 {
+    let above = ra - 1
+    let span = row_h[above] + grid_gap
+    let threshold = row_y[above] + span / 2.0 - drag_hysteresis(span)
+    if py < threshold {
+      let target_row = cur[above]
+      let onto = if me.size == WidgetSize::Large || target_row[0].size == WidgetSize::Large { target_row[0].id } else { target_row[target_col(target_row, ca)].id }
+      let next = widget_moved(cur, id, onto)
+      if next == cur {
+        break
+      }
+      cur = next
+      let h_above = row_h[above]
+      let h_ra = row_h[ra]
+      row_h[above] = h_ra
+      row_h[ra] = h_above
+      row_y[ra] = row_y[above] + h_ra + grid_gap
+      ra = above
+      ca = col_with(cur[ra], id)
+      moved_up = true
+    } else {
+      break
+    }
+  }
+  if !moved_up {
+    while ra + 1 < cur.length() {
+      let below = ra + 1
+      let span = row_h[below] + grid_gap
+      let threshold = row_y[ra] + span / 2.0 + drag_hysteresis(span)
+      if py > threshold {
+        let target_row = cur[below]
+        let onto = if me.size == WidgetSize::Large || target_row[0].size == WidgetSize::Large { target_row[0].id } else { target_row[target_col(target_row, ca)].id }
+        let next = widget_moved(cur, id, onto)
+        if next == cur {
+          break
+        }
+        cur = next
+        let h_ra = row_h[ra]
+        let h_below = row_h[below]
+        row_h[ra] = h_below
+        row_h[below] = h_ra
+        row_y[below] = row_y[ra] + h_below + grid_gap
+        ra = below
+        ca = col_with(cur[ra], id)
+      } else {
+        break
+      }
+    }
+  }
+  if me.size == WidgetSize::Regular && cur[ra].length() == 2 {
+    if ca == 0 && px > mid_x + hys_x {
+      cur = widget_moved(cur, id, cur[ra][1].id)
+    } else if ca == 1 && px < mid_x - hys_x {
+      cur = widget_moved(cur, id, cur[ra][0].id)
+    }
+  }
+  cur
+}

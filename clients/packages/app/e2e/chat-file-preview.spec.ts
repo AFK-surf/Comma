@@ -658,7 +658,6 @@ ${padding}
       { name: "audio.mp3", mime: "audio/mpeg", body: audio },
       { name: "video.mp4", mime: "video/mp4", body: video },
     ]);
-    const panel = page.getByTestId("file-preview-panel");
     const inlineImg = page
       .locator('[data-message-id="msg_file_0"] .comma-chat-inline-images')
       .getByRole("img", { name: "image.png" });
@@ -683,10 +682,9 @@ ${padding}
       page.getByRole("dialog").getByRole("img", { name: "image.png" })
     ).toBeVisible();
     await page.keyboard.press("Escape");
-    await page.getByRole("button", { name: "Preview audio.mp3", exact: true }).click();
-    const previewAudio = panel.locator("audio");
-    await expect(previewAudio).toBeAttached();
-    const audioReady = await previewAudio.evaluate((element: HTMLAudioElement) =>
+    const inlineAudio = page.locator(".comma-chat-inline-audio audio");
+    await expect(inlineAudio).toBeAttached();
+    const audioReady = await inlineAudio.evaluate((element: HTMLAudioElement) =>
       element.readyState > 0
         ? element.readyState
         : new Promise<number>((resolve, reject) => {

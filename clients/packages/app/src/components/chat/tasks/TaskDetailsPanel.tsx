@@ -11,7 +11,7 @@ import {
   MacbookIcon,
   PhoneDynamicIslandIcon,
   PlusSmallIcon,
-  SquareGridCircleIcon,
+  ShapesPlusXSquareCircleIcon,
 } from "@comma/ui/components/icons";
 import { Menu, MenuItem, MenuPopover, MenuTrigger } from "@comma/ui/components/menu";
 import { taskStatusBucket, taskStatusIcon } from "@comma/ui/components/task-workspace";
@@ -616,7 +616,7 @@ export function TaskDetailsPanel({
                     {whiteboard.applying ? (
                       <LoadingCircleIcon className="size-4 shrink-0 animate-spin text-quaternary" />
                     ) : (
-                      <SquareGridCircleIcon className="size-4 shrink-0 text-quaternary" />
+                      <ShapesPlusXSquareCircleIcon className="size-4 shrink-0 text-quaternary" />
                     )}
                     <span className="truncate">
                       {whiteboard.applying

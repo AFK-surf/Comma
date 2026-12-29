@@ -288,6 +288,80 @@ import CommaCore
         XCTAssertEqual((harness.core.calls("models.setTaskModel").first?["selection"] as? [String: String])?["kind"], "builtin")
     }
 
+    func testPaidOnlyModelAutomaticallyEnablesAllowPaidAndClearsWhenSwitchingBack() async throws {
+        let harness = try StoreHarness()
+        await harness.start()
+        harness.core.serve("models") { _ in
+            [
+                "workspace": "w1",
+                "catalog": ["sources": [:]],
+                "profiles": [
+                    ["id": "sub-1", "subscription": true, "disabled": false],
+                    ["id": "key-1", "subscription": false, "disabled": false],
+                    ["id": "sub-off", "subscription": true, "disabled": true],
+                ],
+                "models": [
+                    ["id": "m-paid", "name": "Paid Model", "vendor": "OpenAI", "listed": true, "efforts": [], "serving": ["key-1", "sub-off"]],
+                    ["id": "m-sub", "name": "Sub Model", "vendor": "Anthropic", "listed": true, "efforts": [], "serving": ["sub-1", "key-1"]],
+                    ["id": "m-paid-2", "name": "Paid Model 2", "vendor": "OpenAI", "listed": true, "efforts": [], "serving": ["key-1"]],
+                ],
+                "presets": [],
+                "agents": [:],
+            ]
+        }
+        let model = PhoneModelsModel(store: harness.store, workspace: try XCTUnwrap(harness.store.workspace))
+        let following = Task { await model.follow() }; defer { following.cancel() }
+        await until { model.loaded }
+
+        XCTAssertTrue(model.isPaidOnly("m-paid"))
+        XCTAssertFalse(model.isPaidOnly("m-sub"))
+        XCTAssertFalse(model.isPaidOnly(nil))
+
+        // Selecting a paid-only model turns allowPaid on automatically.
+        let step1 = model.pickModel("m-paid", from: PhoneModelSelection(), autoPaid: false)
+        XCTAssertTrue(step1.selection.allowPaid)
+        XCTAssertTrue(step1.autoPaid)
+        XCTAssertNil(step1.selection.profile)
+
+        // Re-selecting the same model preserves effort, manually disabled allowPaid, and autoPaid.
+        var sameModel = step1.selection
+        sameModel.effort = "high"
+        sameModel.allowPaid = false
+        let stepSame = model.pickModel("m-paid", from: sameModel, autoPaid: false)
+        XCTAssertEqual(stepSame.selection, sameModel)
+        XCTAssertEqual(stepSame.selection.effort, "high")
+        XCTAssertFalse(stepSame.selection.allowPaid)
+        XCTAssertFalse(stepSame.autoPaid)
+
+        // Switching back to a model with an active subscription resets auto-enabled allowPaid.
+        let step2 = model.pickModel("m-sub", from: step1.selection, autoPaid: step1.autoPaid)
+        XCTAssertFalse(step2.selection.allowPaid)
+        XCTAssertFalse(step2.autoPaid)
+
+        // Manual allowPaid persists across model switches.
+        var manual = step2.selection
+        manual.allowPaid = true
+        let step3 = model.pickModel("m-paid", from: manual, autoPaid: false)
+        XCTAssertTrue(step3.selection.allowPaid)
+        XCTAssertFalse(step3.autoPaid)
+
+        // Explicit profile is preserved when compatible with the next model and clears autoPaid.
+        var pinned = PhoneModelSelection()
+        pinned.kind = "catalog"; pinned.model = "m-paid"; pinned.profile = "key-1"
+        let step4 = model.pickModel("m-paid-2", from: pinned, autoPaid: false)
+        XCTAssertEqual(step4.selection.profile, "key-1")
+        XCTAssertFalse(step4.selection.allowPaid)
+        XCTAssertFalse(step4.autoPaid)
+
+        // Incompatible profile is cleared and paid-only auto-enable kicks in.
+        var incompatible = PhoneModelSelection()
+        incompatible.kind = "catalog"; incompatible.model = "m-sub"; incompatible.profile = "sub-1"
+        let step5 = model.pickModel("m-paid", from: incompatible, autoPaid: false)
+        XCTAssertNil(step5.selection.profile)
+        XCTAssertTrue(step5.selection.allowPaid)
+        XCTAssertTrue(step5.autoPaid)
+    }
+
     func testRetiredWorkspaceSettingsCannotMutateTheNewWorkspace() async throws {
         let harness = try StoreHarness(); await harness.start()
         let scope = WorkspaceSettingsScope(store: harness.store, workspace: try XCTUnwrap(harness.store.workspace))

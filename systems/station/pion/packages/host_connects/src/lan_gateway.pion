@@ -1,0 +1,2236 @@
+import "base64"
+import "comma_tls"
+import "ioerr"
+import "json"
+import "net"
+import "proc"
+import "station_fs_ops"
+import "thread"
+import "udp"
+
+// HTTP requests (`http_request`, `lan_http_request`) and UDP request/reply (`udp_request`),
+// mirroring `systems/station/src/connector/lan-gateway.ts`: bounded in bytes, time, and
+// responses, never following redirects, and pinning resolved LAN IP addresses to prevent
+// SSRF and DNS rebinding.
+
+pub let LAN_GATEWAY_MAX_BYTES : Int = 65536
+pub let LAN_GATEWAY_MAX_TIMEOUT_SECONDS : Int = 30
+pub let LAN_GATEWAY_DEFAULT_TIMEOUT_SECONDS : Int = 10
+pub let LAN_UDP_MAX_PAYLOAD_BYTES : Int = 1472
+pub let LAN_UDP_MAX_RESPONSES : Int = 16
+pub let LAN_UDP_MAX_RESPONSE_BYTES : Int = 65536
+pub let LAN_UDP_DEFAULT_TIMEOUT_MS : Int = 2000
+pub let LAN_UDP_MAX_TIMEOUT_MS : Int = 10000
+pub let HTTP_REQUEST_MAX_BYTES : Int = 10485760
+pub let HTTP_REQUEST_DEFAULT_TIMEOUT_SECONDS : Int = 120
+let HTTP_HEAD_MAX_BYTES : Int = 65536
+
+/// Honest `lan_gateway` capability object (1:1 with `systems/station/src/connector/lan-gateway.ts`).
+pub fn lan_gateway_capability_json() -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field(
+      "methods",
+      json::JsonValue::JArr([
+        json::JsonValue::JStr("lan_http_request"),
+        json::JsonValue::JStr("lan_tcp_dial"),
+        json::JsonValue::JStr("udp_request"),
+        json::JsonValue::JStr("lan_script"),
+      ]),
+    ),
+    json::field("max_bytes", json::JsonValue::JInt(LAN_GATEWAY_MAX_BYTES.to_int64())),
+    json::field("max_timeout_seconds", json::JsonValue::JInt(LAN_GATEWAY_MAX_TIMEOUT_SECONDS.to_int64())),
+    json::field("script", lan_script_capability_json()),
+  ])
+}
+
+pub struct HttpLimits {
+  pub default_timeout_seconds : Int
+  pub max_timeout_seconds : Int
+  pub max_bytes : Int
+  pub lan_only : Bool
+}
+
+pub struct ParsedHttpUrl {
+  pub is_tls : Bool
+  pub hostname_unbracketed : String
+  pub host_header : String
+  pub port : Int
+  pub path_and_query : String
+  pub is_ipv6 : Bool
+}
+
+struct RequestCancelSlot {
+  id : Int
+  intr : comma_tls::Interrupt
+}
+
+struct RequestCancelState {
+  mut cancelled : Bool
+  slots : Array[RequestCancelSlot]
+}
+
+/// Thread-safe registry of active per-request `comma_tls::Interrupt` handles wired to
+/// station shutdown (`stop`). Registering after `cancel_all()` immediately fires `intr`,
+/// eliminating check-then-register races; every call unregisters via `RequestCancelGuard::leave`.
+pub struct RequestCancelRegistry {
+  next_id : AtomicInt
+  state : Mutex[RequestCancelState]
+}
+
+pub fn request_cancel_registry_new() -> RequestCancelRegistry {
+  RequestCancelRegistry::{
+    next_id: AtomicInt::new(1),
+    state: Mutex::new(RequestCancelState::{ cancelled: false, slots: [] }),
+  }
+}
+
+pub fn RequestCancelRegistry::register(
+  self : RequestCancelRegistry,
+  stop : AtomicInt,
+  intr : comma_tls::Interrupt,
+) -> Int {
+  let id = self.next_id.fetch_add(1)
+  let mut already = false
+  self.state.with_lock(fn(st) {
+    if st.cancelled || stop.load() != 0 {
+      already = true
+    } else {
+      st.slots.push(RequestCancelSlot::{ id: id, intr: intr })
+    }
+  })
+  if already {
+    intr.fire()
+    0
+  } else {
+    id
+  }
+}
+
+pub fn RequestCancelRegistry::unregister(self : RequestCancelRegistry, id : Int) -> Unit {
+  if id <= 0 {
+    return
+  }
+  self.state.with_lock(fn(st) {
+    let mut i = 0
+    while i < st.slots.length() {
+      if st.slots[i].id == id {
+        let _ = st.slots.remove(i)
+        break
+      }
+      i = i + 1
+    }
+  })
+}
+
+pub fn RequestCancelRegistry::cancel_all(self : RequestCancelRegistry) -> Unit {
+  let targets : Array[comma_tls::Interrupt] = []
+  self.state.with_lock(fn(st) {
+    st.cancelled = true
+    for slot in st.slots {
+      targets.push(slot.intr)
+    }
+  })
+  for intr in targets {
+    intr.fire()
+  }
+}
+
+pub fn RequestCancelRegistry::len(self : RequestCancelRegistry) -> Int {
+  self.state.with_lock(fn(st) { st.slots.length() })
+}
+
+pub fn RequestCancelRegistry::is_cancelled(self : RequestCancelRegistry) -> Bool {
+  self.state.with_lock(fn(st) { st.cancelled })
+}
+
+struct RequestCancelGuard {
+  registry : Option[RequestCancelRegistry]
+  slot_id : Int
+  bridge_done : Option[Channel[Int]]
+  bridge_thread : Option[thread::Thread]
+}
+
+fn enter_request_cancel(
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+  intr : comma_tls::Interrupt,
+) -> RequestCancelGuard {
+  if stop.load() != 0 {
+    intr.fire()
+    return RequestCancelGuard::{
+      registry: None,
+      slot_id: 0,
+      bridge_done: None,
+      bridge_thread: None,
+    }
+  }
+  match cancels {
+    Some(reg) => {
+      let id = reg.register(stop, intr)
+      RequestCancelGuard::{
+        registry: Some(reg),
+        slot_id: id,
+        bridge_done: None,
+        bridge_thread: None,
+      }
+    }
+    None => {
+      let done_ch : Channel[Int] = Channel::new(1)
+      let stop_b = stop
+      let intr_b = intr
+      let ch_b = done_ch
+      let bridge_job = fn() {
+        while true {
+          if stop_b.load() != 0 {
+            intr_b.fire()
+            break
+          }
+          match ch_b.recv_timeout(15L) {
+            Ok(_) => break
+            Err(_) => ()
+          }
+        }
+      }
+      match thread::start(move bridge_job) {
+        Ok(th) => RequestCancelGuard::{
+          registry: None,
+          slot_id: 0,
+          bridge_done: Some(done_ch),
+          bridge_thread: Some(th),
+        }
+        Err(_) => RequestCancelGuard::{
+          registry: None,
+          slot_id: 0,
+          bridge_done: None,
+          bridge_thread: None,
+        }
+      }
+    }
+  }
+}
+
+fn RequestCancelGuard::leave(self : RequestCancelGuard) -> Unit {
+  match self.registry {
+    Some(reg) => reg.unregister(self.slot_id)
+    None => ()
+  }
+  match self.bridge_done {
+    Some(ch) => {
+      let _ = ch.send(1)
+      ch.close()
+    }
+    None => ()
+  }
+  match self.bridge_thread {
+    Some(th) => th.join()
+    None => ()
+  }
+}
+
+/// Strip surrounding `[` `]` brackets from an IPv6 literal host.
+pub fn without_brackets(host : String) -> String {
+  if host.length() >= 2 && host.starts_with("[") && host.ends_with("]") {
+    host.slice(1, host.length() - 1)
+  } else {
+    host
+  }
+}
+
+/// Parse dotted-quad IPv4 bytes (`^\d{1,3}$` each, 0..255), matching `lan-gateway.ts:ipv4Bytes`.
+fn parse_ipv4_bytes_impl(address : String, reject_leading_zero : Bool) -> Option[(Int, Int, Int, Int)] {
+  let parts = address.split(".")
+  if parts.length() != 4 {
+    return None
+  }
+  let octets : Array[Int] = []
+  for part in parts {
+    let n = part.length()
+    if n < 1 || n > 3 {
+      return None
+    }
+    if reject_leading_zero && n > 1 && part.code_unit_at(0) == 48 {
+      return None
+    }
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+      let c = part.code_unit_at(i)
+      if c < 48 || c > 57 {
+        return None
+      }
+      v = v * 10 + (c - 48)
+      i = i + 1
+    }
+    if v > 255 {
+      return None
+    }
+    octets.push(v)
+  }
+  Some((octets[0], octets[1], octets[2], octets[3]))
+}
+
+pub fn parse_ipv4_bytes(address : String) -> Option[(Int, Int, Int, Int)] {
+  parse_ipv4_bytes_impl(address, false)
+}
+
+fn hex_digit_char(v : Int) -> Char {
+  if v < 10 {
+    (48 + v).unsafe_to_char()
+  } else {
+    (97 + (v - 10)).unsafe_to_char()
+  }
+}
+
+fn format_u16_hex(v : Int) -> String {
+  if v == 0 {
+    return "0"
+  }
+  let digits : Array[Int] = []
+  let mut cur = v & 0xFFFF
+  while cur > 0 {
+    digits.push(cur & 15)
+    cur = cur >> 4
+  }
+  let sb = StringBuilder::new()
+  let mut i = digits.length() - 1
+  while i >= 0 {
+    sb.write_char(hex_digit_char(digits[i]))
+    i = i - 1
+  }
+  sb.to_string()
+}
+
+fn parse_hextet(group : String) -> Option[Int] {
+  let n = group.length()
+  if n < 1 || n > 4 {
+    return None
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < n {
+    let c = group.code_unit_at(i)
+    let nib = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      return None
+    }
+    v = (v << 4) | nib
+    i = i + 1
+  }
+  Some(v)
+}
+
+fn parse_hextet_list(part : String) -> Option[Array[Int]] {
+  let out : Array[Int] = []
+  if part == "" {
+    return Some(out)
+  }
+  let groups = part.split(":")
+  for g in groups {
+    match parse_hextet(g) {
+      Some(v) => out.push(v)
+      None => return None
+    }
+  }
+  Some(out)
+}
+
+/// Parse an IPv6 address (lowercase, with optional embedded IPv4 tail) into 8 16-bit groups.
+/// Mirrors `lan-gateway.ts:ipv6Groups`.
+pub fn parse_ipv6_groups(raw : String) -> Option[Array[Int]] {
+  let lower = ascii_lower(raw)
+  let mut text = lower
+  let mut last_colon = -1
+  let mut ci = 0
+  while ci < lower.length() {
+    if lower.code_unit_at(ci) == 58 {
+      last_colon = ci
+    }
+    ci = ci + 1
+  }
+  if last_colon >= 0 {
+    let tail_str = lower.slice(last_colon + 1, lower.length())
+    match parse_ipv4_bytes(tail_str) {
+      Some((a, b, c, d)) => {
+        let hi = (a << 8) | b
+        let lo = (c << 8) | d
+        text = lower.slice(0, last_colon + 1) + format_u16_hex(hi) + ":" + format_u16_hex(lo)
+      }
+      None => ()
+    }
+  }
+  let first_dd = text.index_of("::")
+  let mut left_str = text
+  let mut right_str = ""
+  let mut has_dd = false
+  if first_dd >= 0 {
+    has_dd = true
+    left_str = text.slice(0, first_dd)
+    right_str = text.slice(first_dd + 2, text.length())
+    if right_str.contains("::") {
+      return None
+    }
+  }
+  let left = match parse_hextet_list(left_str) {
+    Some(v) => v
+    None => return None
+  }
+  let right = if has_dd {
+    match parse_hextet_list(right_str) {
+      Some(v) => v
+      None => return None
+    }
+  } else {
+    []
+  }
+  let fill = 8 - left.length() - right.length()
+  if fill < 0 || (has_dd && fill < 1) || (!has_dd && fill != 0) {
+    return None
+  }
+  let groups : Array[Int] = []
+  for v in left {
+    groups.push(v)
+  }
+  let mut k = 0
+  while k < fill {
+    groups.push(0)
+    k = k + 1
+  }
+  for v in right {
+    groups.push(v)
+  }
+  Some(groups)
+}
+
+/// Mirror Node `net.isIP`: returns `4` for strict IPv4 literal, `6` for IPv6 literal, `0` otherwise.
+pub fn is_ip_family(raw : String) -> Int {
+  match parse_ipv4_bytes_impl(raw, true) {
+    Some(_) => return 4
+    None => ()
+  }
+  match parse_ipv6_groups(raw) {
+    Some(_) => 6
+    None => 0
+  }
+}
+
+fn is_lan_ipv4(a : Int, b : Int) -> Bool {
+  a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31)
+}
+
+/// True iff `raw` is a gateway-local address: loopback, RFC 1918, IPv6 loopback,
+/// link-local `fe80::/10`, unique-local `fc00::/7`, or IPv4-mapped IPv6 whose
+/// embedded IPv4 is in those ranges. Mirrors `lan-gateway.ts:lanAddress`.
+pub fn lan_address(raw : String) -> Bool {
+  let address = without_brackets(raw)
+  match parse_ipv4_bytes(address) {
+    Some((a, b, _, _)) => return is_lan_ipv4(a, b)
+    None => ()
+  }
+  match parse_ipv6_groups(address) {
+    Some(v6) => {
+      if v6[0] == 0 &&
+      v6[1] == 0 &&
+      v6[2] == 0 &&
+      v6[3] == 0 &&
+      v6[4] == 0 &&
+      v6[5] == 0 &&
+      v6[6] == 0 &&
+      v6[7] == 1 {
+        return true
+      }
+      if v6[0] == 0 &&
+      v6[1] == 0 &&
+      v6[2] == 0 &&
+      v6[3] == 0 &&
+      v6[4] == 0 &&
+      v6[5] == 0xFFFF {
+        let a = (v6[6] >> 8) & 0xFF
+        let b = v6[6] & 0xFF
+        return is_lan_ipv4(a, b)
+      }
+      (v6[0] & 0xFFC0) == 0xFE80 || (v6[0] & 0xFE00) == 0xFC00
+    }
+    None => false
+  }
+}
+
+fn extract_mapped_ipv4(raw : String) -> Option[(Int, Int, Int, Int)] {
+  match parse_ipv4_bytes(raw) {
+    Some(v4) => return Some(v4)
+    None => ()
+  }
+  match parse_ipv6_groups(raw) {
+    Some(v6) => {
+      if v6[0] == 0 &&
+      v6[1] == 0 &&
+      v6[2] == 0 &&
+      v6[3] == 0 &&
+      v6[4] == 0 &&
+      v6[5] == 0xFFFF {
+        Some(((v6[6] >> 8) & 0xFF, v6[6] & 0xFF, (v6[7] >> 8) & 0xFF, v6[7] & 0xFF))
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+/// Compare two IP address strings semantically (handles IPv6 compression & IPv4-mapped IPv6).
+fn ip_equal(a : String, b : String) -> Bool {
+  let la = without_brackets(a)
+  let lb = without_brackets(b)
+  if la == lb {
+    return true
+  }
+  match (extract_mapped_ipv4(la), extract_mapped_ipv4(lb)) {
+    (Some(v1), Some(v2)) => return v1.0 == v2.0 && v1.1 == v2.1 && v1.2 == v2.2 && v1.3 == v2.3
+    _ => ()
+  }
+  match (parse_ipv6_groups(la), parse_ipv6_groups(lb)) {
+    (Some(g1), Some(g2)) => {
+      let mut i = 0
+      while i < 8 {
+        if g1[i] != g2[i] {
+          return false
+        }
+        i = i + 1
+      }
+      return true
+    }
+    _ => ()
+  }
+  false
+}
+
+/// Resolve `host` and verify EVERY returned address is a LAN/local address;
+/// returns all validated addresses so callers can compare multi-homed hosts
+/// (e.g. `localhost -> [::1, 127.0.0.1]`) and pin a single validated IP.
+pub fn lan_resolve_all(
+  w : World,
+  host : String,
+  timeout_ms : Int,
+  intr : comma_tls::Interrupt,
+) -> Result[Array[String], String] {
+  let literal = without_brackets(host)
+  if literal == "" {
+    return Err("lan calls reach only the gateway's local network, not " + host)
+  }
+  if is_ip_family(literal) != 0 {
+    if !lan_address(literal) {
+      return Err("lan calls reach only the gateway's local network, not " + host)
+    }
+    return Ok([literal])
+  }
+  let resolve_ms = if timeout_ms > 0 { timeout_ms } else { 5000 }
+  let answers = match comma_tls::resolve_all(w, literal, resolve_ms, intr) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if answers.length() == 0 {
+    return Err("no address answers for " + host)
+  }
+  let out : Array[String] = []
+  for pair in answers {
+    if !lan_address(pair.1) {
+      return Err("lan calls reach only the gateway's local network, not " + host)
+    }
+    out.push(pair.1)
+  }
+  Ok(out)
+}
+
+/// Resolve `host` and verify EVERY returned address is a LAN/local address;
+/// returns the pinned first address so the caller connects directly to that IP
+/// and defeats DNS rebinding. Mirrors `lan-gateway.ts:lanResolve`.
+pub fn lan_resolve(
+  w : World,
+  host : String,
+  timeout_ms : Int,
+  intr : comma_tls::Interrupt,
+) -> Result[String, String] {
+  let addrs = lan_resolve_all(w, host, timeout_ms, intr)?
+  Ok(addrs[0])
+}
+
+/// Pin a script's LAN target host against its secret-bound `allowed_hosts`, bounded by a
+/// single shared absolute monotonic `deadline_ms` (when `> 0L`) and cancellable via `stop`/`cancels`.
+/// Compares all resolved addresses of `host` against all resolved addresses of
+/// each allowed host (so e.g. `localhost -> [::1, 127.0.0.1]` matches `127.0.0.1`)
+/// and returns the exact matched validated IP to connect to directly without
+/// a second DNS lookup. Mirrors `lan-gateway.ts:requireAllowedHost`.
+pub fn require_allowed_host_bounded(
+  w : World,
+  host : String,
+  allowed : Array[String],
+  stop : AtomicInt,
+  deadline_ms : Int64,
+  cancels : Option[RequestCancelRegistry],
+) -> Result[String, String] {
+  let intr = comma_tls::Interrupt::new()
+  let cancel_guard = enter_request_cancel(stop, cancels, intr)
+  let res = require_allowed_host_inner(w, host, allowed, stop, deadline_ms, intr)
+  cancel_guard.leave()
+  res
+}
+
+fn require_allowed_host_inner(
+  w : World,
+  host : String,
+  allowed : Array[String],
+  stop : AtomicInt,
+  deadline_ms : Int64,
+  intr : comma_tls::Interrupt,
+) -> Result[String, String] {
+  if stop.load() != 0 || intr.fired() {
+    return Err("the script was stopped")
+  }
+  let target_budget = if deadline_ms > 0L {
+    let rem = remaining_ms_mon(w, deadline_ms)
+    if rem <= 0 {
+      return Err("host resolution timed out")
+    }
+    rem
+  } else {
+    5000
+  }
+  let target_addrs = lan_resolve_all(w, host, target_budget, intr)?
+  for one in allowed {
+    if stop.load() != 0 || intr.fired() {
+      return Err("the script was stopped")
+    }
+    let one_budget = if deadline_ms > 0L {
+      let rem = remaining_ms_mon(w, deadline_ms)
+      if rem <= 0 {
+        return Err("host resolution timed out")
+      }
+      rem
+    } else {
+      5000
+    }
+    match lan_resolve_all(w, one, one_budget, intr) {
+      Ok(allowed_addrs) => {
+        for t_addr in target_addrs {
+          for a_addr in allowed_addrs {
+            if ip_equal(t_addr, a_addr) {
+              return Ok(t_addr)
+            }
+          }
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  Err("this script's secrets reach only " + allowed.join(", ") + ", not " + host)
+}
+
+pub fn require_allowed_host(
+  w : World,
+  host : String,
+  allowed : Array[String],
+  timeout_ms : Int,
+  intr : comma_tls::Interrupt,
+) -> Result[String, String] {
+  let dl = proc::monotonic_ms(w) + (if timeout_ms > 0 { timeout_ms.to_int64() } else { 5000L })
+  let stop = AtomicInt::new(0)
+  require_allowed_host_inner(w, host, allowed, stop, dl, intr)
+}
+
+fn is_valid_scheme_prefix(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let c0 = s.code_unit_at(0)
+  if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) {
+    return false
+  }
+  let mut i = 1
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c == 43 ||
+    c == 45 ||
+    c == 46
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn parse_url_port(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 5 {
+    return None
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  if v < 1 || v > 65535 {
+    return None
+  }
+  Some(v)
+}
+
+fn has_ctl_or_space(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c <= 0x20 || c >= 0x7F {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+/// Parse an absolute `http://` or `https://` URL matching Node's `lan-gateway.ts:140-150`.
+pub fn parse_http_url(raw_url : String) -> Result[ParsedHttpUrl, String] {
+  let trimmed = raw_url.trim()
+  if trimmed == "" {
+    return Err("'url' is required")
+  }
+  let sep = trimmed.index_of("://")
+  if sep <= 0 {
+    // Handle scheme:opaque URLs (e.g. `file:/etc/passwd`, `mailto:a@b`) cleanly.
+    let colon = trimmed.index_of(":")
+    if colon > 0 && is_valid_scheme_prefix(trimmed.slice(0, colon)) {
+      let sch = ascii_lower(trimmed.slice(0, colon))
+      if sch != "http" && sch != "https" {
+        return Err("'url' must use http or https")
+      }
+    }
+    return Err("'url' must be an absolute http or https URL")
+  }
+  let scheme_raw = trimmed.slice(0, sep)
+  if !is_valid_scheme_prefix(scheme_raw) {
+    return Err("'url' must be an absolute http or https URL")
+  }
+  let scheme = ascii_lower(scheme_raw)
+  if scheme != "http" && scheme != "https" {
+    return Err("'url' must use http or https")
+  }
+  let is_tls = scheme == "https"
+  let default_port = if is_tls { 443 } else { 80 }
+  let rest = trimmed.slice(sep + 3, trimmed.length())
+  if rest.length() == 0 {
+    return Err("'url' must be an absolute http or https URL")
+  }
+  let mut auth_end = rest.length()
+  let mut i = 0
+  while i < rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 || c == 35 {
+      auth_end = i
+      break
+    }
+    i = i + 1
+  }
+  let authority = rest.slice(0, auth_end)
+  if authority.length() == 0 {
+    return Err("'url' must be an absolute http or https URL")
+  }
+  // Reject userinfo (`http://user@host/` or `http://user:pass@host/`).
+  if authority.contains("@") {
+    return Err("'url' must not carry user info")
+  }
+  let mut tail = if auth_end < rest.length() {
+    rest.slice(auth_end, rest.length())
+  } else {
+    "/"
+  }
+  let hash_pos = tail.index_of("#")
+  if hash_pos >= 0 {
+    tail = tail.slice(0, hash_pos)
+  }
+  let path_and_query = if tail == "" {
+    "/"
+  } else if tail.starts_with("?") {
+    "/" + tail
+  } else {
+    tail
+  }
+  if has_ctl_or_space(path_and_query) {
+    return Err("'url' must be an absolute http or https URL")
+  }
+
+  let mut hostname = ""
+  let mut port = default_port
+  let mut is_ipv6 = false
+  if authority.starts_with("[") {
+    let close = authority.index_of("]")
+    if close <= 1 {
+      return Err("'url' must be an absolute http or https URL")
+    }
+    hostname = authority.slice(1, close)
+    is_ipv6 = true
+    if is_ip_family(hostname) != 6 {
+      return Err("'url' must be an absolute http or https URL")
+    }
+    if close + 1 < authority.length() {
+      if authority.code_unit_at(close + 1) != 58 {
+        return Err("'url' must be an absolute http or https URL")
+      }
+      let p_str = authority.slice(close + 2, authority.length())
+      if p_str != "" {
+        match parse_url_port(p_str) {
+          Some(p) => port = p
+          None => return Err("'url' must be an absolute http or https URL")
+        }
+      }
+    }
+  } else {
+    let colon = authority.index_of(":")
+    if colon >= 0 {
+      hostname = authority.slice(0, colon)
+      let p_str = authority.slice(colon + 1, authority.length())
+      if p_str.contains(":") {
+        return Err("'url' must be an absolute http or https URL")
+      }
+      if p_str != "" {
+        match parse_url_port(p_str) {
+          Some(p) => port = p
+          None => return Err("'url' must be an absolute http or https URL")
+        }
+      }
+    } else {
+      hostname = authority
+    }
+  }
+  if hostname == "" || has_ctl_or_space(hostname) {
+    return Err("'url' must be an absolute http or https URL")
+  }
+  let host_part = if is_ipv6 { "[" + hostname + "]" } else { hostname }
+  let host_header = if port == default_port {
+    host_part
+  } else {
+    host_part + ":" + port.to_string()
+  }
+  Ok(ParsedHttpUrl::{
+    is_tls: is_tls,
+    hostname_unbracketed: hostname,
+    host_header: host_header,
+    port: port,
+    path_and_query: path_and_query,
+    is_ipv6: is_ipv6,
+  })
+}
+
+/// Go canonical MIME header key (`content-type` -> `Content-Type`), matching `lan-gateway.ts:canonicalHeaderKey`.
+pub fn canonical_header_key(key : String) -> String {
+  let parts = key.split("-")
+  let sb = StringBuilder::new()
+  let mut idx = 0
+  while idx < parts.length() {
+    if idx > 0 {
+      sb.write_char('-')
+    }
+    let part = parts[idx]
+    let mut i = 0
+    while i < part.length() {
+      let c = part.code_unit_at(i)
+      if i == 0 && c >= 97 && c <= 122 {
+        sb.write_byte((c - 32).to_byte())
+      } else if i > 0 && c >= 65 && c <= 90 {
+        sb.write_byte((c + 32).to_byte())
+      } else {
+        sb.write_byte((c & 0xFF).to_byte())
+      }
+      i = i + 1
+    }
+    idx = idx + 1
+  }
+  sb.to_string()
+}
+
+fn is_valid_http_header_name(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c <= 0x20 || c >= 0x7F || c == 58 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_valid_http_header_val(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if (c < 0x20 && c != 0x09) || c == 0x7F {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Validate strict standard base64 matching `/^[A-Za-z0-9+/]*={0,2}$/` and `length % 4 == 0`.
+pub fn decode_strict_base64(encoded : String) -> Option[Bytes] {
+  let n = encoded.length()
+  if n % 4 != 0 {
+    return None
+  }
+  if n == 0 {
+    return Some(Bytes::new(0))
+  }
+  let mut seen_eq = 0
+  let mut i = 0
+  while i < n {
+    let c = encoded.code_unit_at(i)
+    if c == 61 {
+      seen_eq = seen_eq + 1
+      if seen_eq > 2 || i < n - 2 {
+        return None
+      }
+    } else {
+      if seen_eq > 0 {
+        return None
+      }
+      let ok = (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c == 43 ||
+      c == 47
+      if !ok {
+        return None
+      }
+    }
+    i = i + 1
+  }
+  match base64::decode(encoded) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+fn remaining_ms_mon(w : World, deadline_ms : Int64) -> Int {
+  let rem = deadline_ms - proc::monotonic_ms(w)
+  if rem <= 0L {
+    0
+  } else if rem > 86400000L {
+    86400000
+  } else {
+    rem.to_int()
+  }
+}
+
+fn http_timeout_error_msg(timeout_secs : Int) -> String {
+  "context deadline exceeded (Client.Timeout exceeded after " + timeout_secs.to_string() + "s)"
+}
+
+enum HttpConn {
+  Plain(Int, comma_tls::Interrupt, net::Poller)
+  Tls(comma_tls::SecureConn, comma_tls::SockDeadline)
+}
+
+fn http_conn_close(w : World, conn : HttpConn) -> Unit {
+  match conn {
+    HttpConn::Plain(fd, intr, poller) => {
+      let _ = net::poller_del(w, poller, fd)
+      net::poller_close(w, poller)
+      comma_tls::plain_close(w, fd, intr)
+    }
+    HttpConn::Tls(sc, dl) => {
+      let _ = dl.disarm()
+      comma_tls::secure_close(w, sc)
+    }
+  }
+}
+
+fn http_conn_write_all(
+  w : World,
+  conn : HttpConn,
+  data : Bytes,
+  deadline_ms : Int64,
+  stop : AtomicInt,
+  timeout_secs : Int,
+) -> Result[Unit, String] {
+  if data.length() == 0 {
+    return Ok(())
+  }
+  match conn {
+    HttpConn::Plain(fd, _, poller) => {
+      let mut off = 0
+      let total = data.length()
+      while off < total {
+        if stop.load() != 0 {
+          return Err("request aborted")
+        }
+        let rem = remaining_ms_mon(w, deadline_ms)
+        if rem <= 0 {
+          return Err(http_timeout_error_msg(timeout_secs))
+        }
+        match net::tcp_write_bytes_nb_result(w, fd, data, off) {
+          net::IoResult::Bytes(n) if n > 0 => off = off + n
+          net::IoResult::Bytes(_) => ()
+          net::IoResult::WouldBlock => {
+            let _ = net::poller_mod(w, poller, fd, net::EV_WRITE)
+            let slice = if rem > 50 { 50 } else { rem }
+            let _ = net::poller_wait_result(w, poller, slice)
+          }
+          _ => return Err("failed to write HTTP request")
+        }
+      }
+      let _ = net::poller_mod(w, poller, fd, net::EV_READ)
+      Ok(())
+    }
+    HttpConn::Tls(sc, dl) => {
+      let rem = remaining_ms_mon(w, deadline_ms)
+      if rem <= 0 {
+        return Err(http_timeout_error_msg(timeout_secs))
+      }
+      let _ = comma_tls::secure_set_write_timeout(sc, rem)
+      match comma_tls::secure_write_bytes(w, sc, data) {
+        Ok(()) => Ok(())
+        Err(e) => {
+          if stop.load() != 0 {
+            Err("request aborted")
+          } else if dl.fired || remaining_ms_mon(w, deadline_ms) <= 0 {
+            Err(http_timeout_error_msg(timeout_secs))
+          } else {
+            Err(e)
+          }
+        }
+      }
+    }
+  }
+}
+
+enum ConnReadStep {
+  Data(Bytes)
+  Eof
+}
+
+fn http_conn_read_some(
+  w : World,
+  conn : HttpConn,
+  max_bytes : Int,
+  deadline_ms : Int64,
+  stop : AtomicInt,
+  timeout_secs : Int,
+) -> Result[ConnReadStep, String] {
+  let cap = if max_bytes <= 0 { 1 } else if max_bytes > 65536 { 65536 } else { max_bytes }
+  match conn {
+    HttpConn::Plain(fd, intr, poller) => {
+      while true {
+        if stop.load() != 0 || intr.fired() {
+          return Err("request aborted")
+        }
+        let rem_pre = remaining_ms_mon(w, deadline_ms)
+        if rem_pre <= 0 {
+          return Err(http_timeout_error_msg(timeout_secs))
+        }
+        let sb = StringBuilder::new()
+        match net::tcp_read_nb_result(w, fd, sb, cap) {
+          net::IoResult::Bytes(n) if n > 0 => return Ok(ConnReadStep::Data(sb.to_string().to_bytes()))
+          net::IoResult::Eof => {
+            if stop.load() != 0 || intr.fired() {
+              return Err("request aborted")
+            }
+            return Ok(ConnReadStep::Eof)
+          }
+          net::IoResult::WouldBlock => {
+            let rem = remaining_ms_mon(w, deadline_ms)
+            if rem <= 0 {
+              return Err(http_timeout_error_msg(timeout_secs))
+            }
+            let slice = if rem > 50 { 50 } else { rem }
+            let _ = net::poller_wait_result(w, poller, slice)
+          }
+          _ => {
+            if stop.load() != 0 || intr.fired() {
+              return Err("request aborted")
+            }
+            return Err("the connection closed before the answer was complete")
+          }
+        }
+      }
+      Ok(ConnReadStep::Eof)
+    }
+    HttpConn::Tls(sc, dl) => {
+      while true {
+        if stop.load() != 0 {
+          return Err("request aborted")
+        }
+        let rem = remaining_ms_mon(w, deadline_ms)
+        if rem <= 0 {
+          return Err(http_timeout_error_msg(timeout_secs))
+        }
+        let slice = if rem > 50 { 50 } else { rem }
+        match comma_tls::secure_read_timeout(w, sc, slice, cap=cap) {
+          comma_tls::TlsReadStep::Data(b) => return Ok(ConnReadStep::Data(b))
+          comma_tls::TlsReadStep::Timeout => ()
+          comma_tls::TlsReadStep::Eof => {
+            if stop.load() != 0 {
+              return Err("request aborted")
+            }
+            if dl.fired || remaining_ms_mon(w, deadline_ms) <= 0 {
+              return Err(http_timeout_error_msg(timeout_secs))
+            }
+            return Ok(ConnReadStep::Eof)
+          }
+        }
+      }
+      Ok(ConnReadStep::Eof)
+    }
+  }
+}
+
+fn find_crlf_crlf_in_arr(buf : Array[Byte], start : Int) -> (Int, Int) {
+  let n = buf.length()
+  let mut i = start
+  while i < n {
+    let b = buf[i].to_int() & 0xFF
+    if b == 13 &&
+    i + 3 < n &&
+    (buf[i + 1].to_int() & 0xFF) == 10 &&
+    (buf[i + 2].to_int() & 0xFF) == 13 &&
+    (buf[i + 3].to_int() & 0xFF) == 10 {
+      return (i, 4)
+    }
+    if b == 10 && i + 1 < n && (buf[i + 1].to_int() & 0xFF) == 10 {
+      return (i, 2)
+    }
+    i = i + 1
+  }
+  (-1, 0)
+}
+
+fn slice_arr_bytes(buf : Array[Byte], start : Int, end : Int) -> Bytes {
+  let len = if end > start { end - start } else { 0 }
+  let out = Bytes::new(len)
+  let mut i = 0
+  while i < len {
+    out[i] = buf[start + i]
+    i = i + 1
+  }
+  out
+}
+
+fn push_bytes_to_arr(dst : Array[Byte], src : Bytes) -> Unit {
+  let mut i = 0
+  while i < src.length() {
+    dst.push(src[i])
+    i = i + 1
+  }
+}
+
+struct ParsedHttpHead {
+  status : Int
+  headers_order : Array[String]
+  headers_map : Map[String, Array[String]]
+  is_chunked : Bool
+  content_length : Option[Int64]
+}
+
+fn parse_nonneg_i64_decimal(s : String) -> Option[Int64] {
+  let t = s.trim()
+  if t.length() == 0 || t.length() > 18 {
+    return None
+  }
+  let mut v = 0L
+  let mut i = 0
+  while i < t.length() {
+    let c = t.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+    i = i + 1
+  }
+  Some(v)
+}
+
+fn parse_response_head(raw_head : String) -> Result[ParsedHttpHead, String] {
+  let lines = raw_head.split("\n")
+  if lines.length() == 0 {
+    return Err("malformed HTTP response")
+  }
+  let mut status_line = lines[0]
+  if status_line.ends_with("\r") {
+    status_line = status_line.slice(0, status_line.length() - 1)
+  }
+  if !status_line.starts_with("HTTP/1.") {
+    return Err("malformed HTTP status line")
+  }
+  let sp1 = status_line.index_of(" ")
+  if sp1 < 0 || sp1 + 4 > status_line.length() {
+    return Err("malformed HTTP status line")
+  }
+  let code_str = status_line.slice(sp1 + 1, sp1 + 4)
+  let mut status = 0
+  let mut ci = 0
+  while ci < 3 {
+    let c = code_str.code_unit_at(ci)
+    if c < 48 || c > 57 {
+      return Err("malformed HTTP status code")
+    }
+    status = status * 10 + (c - 48)
+    ci = ci + 1
+  }
+  let order : Array[String] = []
+  let hmap : Map[String, Array[String]] = Map::new()
+  let mut chunked = false
+  let mut cl : Option[Int64] = None
+  let mut li = 1
+  while li < lines.length() {
+    let mut ln = lines[li]
+    if ln.ends_with("\r") {
+      ln = ln.slice(0, ln.length() - 1)
+    }
+    if ln != "" {
+      let colon = ln.index_of(":")
+      if colon > 0 {
+        let raw_k = ln.slice(0, colon).trim()
+        let hval = ln.slice(colon + 1, ln.length()).trim()
+        let low = ascii_lower(raw_k)
+        if low == "transfer-encoding" && ascii_lower(hval).contains("chunked") {
+          chunked = true
+        } else if low == "content-length" && cl.is_none() {
+          cl = parse_nonneg_i64_decimal(hval)
+        }
+        let canon = canonical_header_key(raw_k)
+        match hmap.get(canon) {
+          Some(arr) => arr.push(hval)
+          None => {
+            order.push(canon)
+            hmap.set(canon, [hval])
+          }
+        }
+      }
+    }
+    li = li + 1
+  }
+  Ok(ParsedHttpHead::{
+    status: status,
+    headers_order: order,
+    headers_map: hmap,
+    is_chunked: chunked,
+    content_length: cl,
+  })
+}
+
+fn find_line_end_in_arr(buf : Array[Byte], start : Int) -> (Int, Int) {
+  let n = buf.length()
+  let mut i = start
+  while i < n {
+    let b = buf[i].to_int() & 0xFF
+    if b == 10 {
+      if i > start && (buf[i - 1].to_int() & 0xFF) == 13 {
+        return (i - 1, 2)
+      }
+      return (i, 1)
+    }
+    i = i + 1
+  }
+  (-1, 0)
+}
+
+fn parse_chunk_size_hex(line : String) -> Option[Int64] {
+  let semi = line.index_of(";")
+  let s = (if semi >= 0 { line.slice(0, semi) } else { line }).trim()
+  if s.length() == 0 || s.length() > 12 {
+    return None
+  }
+  let mut v = 0L
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let nib = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      return None
+    }
+    v = (v << 4L) | nib.to_int64()
+    i = i + 1
+  }
+  Some(v)
+}
+
+fn compact_arr_if_needed(buf : Array[Byte], pos : Int) -> (Array[Byte], Int) {
+  if pos == 0 {
+    return (buf, 0)
+  }
+  if pos >= buf.length() {
+    return ([], 0)
+  }
+  if pos < 4096 && pos * 2 < buf.length() {
+    return (buf, pos)
+  }
+  let next : Array[Byte] = []
+  let mut i = pos
+  while i < buf.length() {
+    next.push(buf[i])
+    i = i + 1
+  }
+  (next, 0)
+}
+
+fn read_chunked_body_into_sink(
+  w : World,
+  conn : HttpConn,
+  initial : Bytes,
+  sink : HttpBodySink,
+  deadline_ms : Int64,
+  stop : AtomicInt,
+  timeout_secs : Int,
+) -> Result[Unit, String] {
+  let mut buf : Array[Byte] = []
+  push_bytes_to_arr(buf, initial)
+  let mut pos = 0
+
+  while true {
+    // 1. Read chunk size line.
+    let mut size_end = -1
+    let mut size_sep = 0
+    while true {
+      let (e, sp) = find_line_end_in_arr(buf, pos)
+      if e >= 0 {
+        size_end = e
+        size_sep = sp
+        break
+      }
+      if buf.length() - pos > 8192 {
+        return Err("chunked size line too long")
+      }
+      match http_conn_read_some(w, conn, 65536, deadline_ms, stop, timeout_secs)? {
+        ConnReadStep::Data(chunk) => push_bytes_to_arr(buf, chunk)
+        ConnReadStep::Eof => return Err("the connection closed before the answer was complete")
+      }
+    }
+    let size_line = slice_arr_bytes(buf, pos, size_end).to_string()
+    pos = size_end + size_sep
+    let chunk_size_i64 = match parse_chunk_size_hex(size_line) {
+      Some(v) => v
+      None => return Err("invalid chunked encoding size")
+    }
+    if chunk_size_i64 == 0L {
+      // Read optional trailer lines until the terminating empty line (`\r\n` or `\n`).
+      // EOF before the terminating empty line is an incomplete response (matches Node `http`/`fetch`).
+      let mut trailer_bytes = 0
+      while true {
+        let (e, sp) = find_line_end_in_arr(buf, pos)
+        if e >= 0 {
+          let line_len = e - pos
+          let empty = line_len == 0
+          pos = e + sp
+          if empty {
+            return Ok(())
+          }
+          trailer_bytes = trailer_bytes + line_len + sp
+          if trailer_bytes > HTTP_HEAD_MAX_BYTES {
+            return Err("chunked trailers exceeded 64 KiB")
+          }
+          continue
+        }
+        if buf.length() - pos > HTTP_HEAD_MAX_BYTES {
+          return Err("chunked trailers exceeded 64 KiB")
+        }
+        match http_conn_read_some(w, conn, 65536, deadline_ms, stop, timeout_secs)? {
+          ConnReadStep::Data(chunk) => push_bytes_to_arr(buf, chunk)
+          ConnReadStep::Eof => return Err("the connection closed before the answer was complete")
+        }
+      }
+    }
+    let mut rem_chunk = chunk_size_i64
+    while rem_chunk > 0L {
+      let avail = (buf.length() - pos).to_int64()
+      if avail == 0L {
+        let (c_buf, c_pos) = compact_arr_if_needed(buf, pos)
+        buf = c_buf
+        pos = c_pos
+        match http_conn_read_some(w, conn, 65536, deadline_ms, stop, timeout_secs)? {
+          ConnReadStep::Data(chunk) => push_bytes_to_arr(buf, chunk)
+          ConnReadStep::Eof => return Err("the connection closed before the answer was complete")
+        }
+        continue
+      }
+      let take_i64 = if avail < rem_chunk { avail } else { rem_chunk }
+      let take = if take_i64 > 65536L { 65536 } else { take_i64.to_int() }
+      let piece = slice_arr_bytes(buf, pos, pos + take)
+      pos = pos + take
+      rem_chunk = rem_chunk - take.to_int64()
+      if sink.feed(piece)? {
+        return Ok(())
+      }
+    }
+    // Consume strict CRLF (or LF) after chunk payload: `\r` MUST be followed by `\n`.
+    while buf.length() - pos < 1 {
+      let (c_buf, c_pos) = compact_arr_if_needed(buf, pos)
+      buf = c_buf
+      pos = c_pos
+      match http_conn_read_some(w, conn, 65536, deadline_ms, stop, timeout_secs)? {
+        ConnReadStep::Data(chunk) => push_bytes_to_arr(buf, chunk)
+        ConnReadStep::Eof => return Err("the connection closed before the answer was complete")
+      }
+    }
+    let b0 = buf[pos].to_int() & 0xFF
+    if b0 == 13 {
+      while buf.length() - pos < 2 {
+        match http_conn_read_some(w, conn, 65536, deadline_ms, stop, timeout_secs)? {
+          ConnReadStep::Data(chunk) => push_bytes_to_arr(buf, chunk)
+          ConnReadStep::Eof => return Err("the connection closed before the answer was complete")
+        }
+      }
+      if (buf[pos + 1].to_int() & 0xFF) != 10 {
+        return Err("invalid chunked encoding terminator")
+      }
+      pos = pos + 2
+    } else if b0 == 10 {
+      pos = pos + 1
+    } else {
+      return Err("invalid chunked encoding terminator")
+    }
+    let (c_buf, c_pos) = compact_arr_if_needed(buf, pos)
+    buf = c_buf
+    pos = c_pos
+  }
+  Ok(())
+}
+
+fn read_fixed_or_eof_body_into_sink(
+  w : World,
+  conn : HttpConn,
+  initial : Bytes,
+  expected_len : Option[Int64],
+  sink : HttpBodySink,
+  deadline_ms : Int64,
+  stop : AtomicInt,
+  timeout_secs : Int,
+) -> Result[Unit, String] {
+  let mut wire_total = 0L
+
+  let feed_wire = fn(chunk : Bytes) -> Result[Bool, String] {
+    let n = chunk.length().to_int64()
+    let max_to_take = match expected_len {
+      Some(exp) => {
+        let need = exp - wire_total
+        if need <= 0L { 0L } else if n < need { n } else { need }
+      }
+      None => n
+    }
+    if max_to_take <= 0L {
+      return Ok(false)
+    }
+    let take = max_to_take.to_int()
+    wire_total = wire_total + max_to_take
+    let piece = if take == chunk.length() { chunk } else { chunk.slice(0, take) }
+    sink.feed(piece)
+  }
+
+  if feed_wire(initial)? {
+    return Ok(())
+  }
+  while true {
+    match expected_len {
+      Some(exp) if wire_total >= exp => return Ok(())
+      _ => ()
+    }
+    match http_conn_read_some(w, conn, 65536, deadline_ms, stop, timeout_secs)? {
+      ConnReadStep::Data(chunk) => {
+        if feed_wire(chunk)? {
+          return Ok(())
+        }
+      }
+      ConnReadStep::Eof => {
+        match expected_len {
+          Some(exp) if wire_total < exp => return Err("the connection closed before the answer was complete")
+          _ => return Ok(())
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Core HTTP/1.1 request execution shared by `http_request` and `lan_http_request`.
+/// `outer_deadline_ms` (`> 0L`) bounds the request by an enclosing `lan_script` deadline.
+/// `pinned_ip` (`Some(ip)`) bypasses a second DNS lookup when the caller (e.g. `lan_script`
+/// `allowed_hosts` check) already resolved and validated the destination IP.
+/// `cancels` (`Some(reg)`) wires the request's `Interrupt` into station stop notification.
+/// `verify_tls` is always `true` in production; tests may pass `false` for self-signed loopback TLS.
+pub fn perform_http_request_impl_with_cancel(
+  w : World,
+  params : json::JsonValue,
+  limits : HttpLimits,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+  verify_tls : Bool,
+) -> Result[json::JsonValue, String] {
+  let intr = comma_tls::Interrupt::new()
+  let cancel_guard = enter_request_cancel(stop, cancels, intr)
+  let res = perform_http_request_inner(
+    w,
+    params,
+    limits,
+    stop,
+    outer_deadline_ms,
+    pinned_ip,
+    verify_tls,
+    intr,
+  )
+  cancel_guard.leave()
+  res
+}
+
+pub fn perform_http_request_impl(
+  w : World,
+  params : json::JsonValue,
+  limits : HttpLimits,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+  verify_tls : Bool,
+) -> Result[json::JsonValue, String] {
+  perform_http_request_impl_with_cancel(
+    w,
+    params,
+    limits,
+    stop,
+    None,
+    outer_deadline_ms,
+    pinned_ip,
+    verify_tls,
+  )
+}
+
+fn perform_http_request_inner(
+  w : World,
+  params : json::JsonValue,
+  limits : HttpLimits,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+  verify_tls : Bool,
+  intr : comma_tls::Interrupt,
+) -> Result[json::JsonValue, String] {
+  let method = ascii_upper(extract_default_string_param(params, "method", "POST"))
+  if method != "GET" &&
+  method != "POST" &&
+  method != "PUT" &&
+  method != "PATCH" &&
+  method != "DELETE" {
+    return Err("unsupported HTTP method: " + method)
+  }
+  let raw_url = extract_string_param(params, "url")
+  if raw_url == "" {
+    return Err("'url' is required")
+  }
+  let parsed = parse_http_url(raw_url)?
+
+  let mut timeout_d = extract_js_int_param(params, "timeout_seconds", 0.0)
+  if timeout_d <= 0.0 {
+    timeout_d = limits.default_timeout_seconds.to_double()
+  }
+  if limits.max_timeout_seconds > 0 && timeout_d > limits.max_timeout_seconds.to_double() {
+    timeout_d = limits.max_timeout_seconds.to_double()
+  }
+  let timeout_secs = if timeout_d > 86400.0 { 86400 } else { timeout_d.to_int() }
+  let timeout_ms = timeout_secs.to_int64() * 1000L
+
+  let body = extract_string_param(params, "body")
+  let send_body = method != "GET" && method != "HEAD"
+  let body_bytes = if send_body { body.to_bytes() } else { Bytes::new(0) }
+
+  let req_header_order : Array[String] = []
+  let req_header_keys : Map[String, String] = Map::new()
+  let req_header_vals : Map[String, String] = Map::new()
+  match json_get_field(params, "headers") {
+    Some(json::JsonValue::JObj(entries)) => {
+      for entry in entries {
+        if entry.key == "" {
+          continue
+        }
+        let hval = json_value_to_string_param(entry.value)
+        if !is_valid_http_header_name(entry.key) {
+          return Err("invalid header name: " + entry.key)
+        }
+        if !is_valid_http_header_val(hval) {
+          return Err("invalid header value for " + entry.key)
+        }
+        let low = ascii_lower(entry.key)
+        // Strip caller's Host and Connection headers; we always set exact target Host and Connection: close.
+        if low == "host" || low == "connection" || low == "content-length" {
+          continue
+        }
+        if req_header_keys.get(low) is None {
+          req_header_order.push(low)
+        }
+        req_header_keys.set(low, entry.key)
+        req_header_vals.set(low, hval)
+      }
+    }
+    _ => ()
+  }
+  if body != "" && req_header_keys.get("content-type") is None {
+    req_header_order.push("content-type")
+    req_header_keys.set("content-type", "Content-Type")
+    req_header_vals.set("content-type", "application/json")
+  }
+
+  let mut limit_d = extract_js_int_param(params, "max_bytes", limits.max_bytes.to_double())
+  if limit_d <= 0.0 || limit_d > limits.max_bytes.to_double() {
+    limit_d = limits.max_bytes.to_double()
+  }
+  let limit = limit_d.to_int()
+
+  let now_ms = proc::monotonic_ms(w)
+  let mut deadline_ms = now_ms + timeout_ms
+  if outer_deadline_ms > 0L && outer_deadline_ms < deadline_ms {
+    deadline_ms = outer_deadline_ms
+  }
+
+  if stop.load() != 0 || intr.fired() {
+    return Err("request aborted")
+  }
+  let connect_host = match pinned_ip {
+    Some(ip) => {
+      if limits.lan_only && !lan_address(ip) {
+        return Err("lan calls reach only the gateway's local network, not " + ip)
+      }
+      without_brackets(ip)
+    }
+    None =>
+    if limits.lan_only {
+      let rem = remaining_ms_mon(w, deadline_ms)
+      if rem <= 0 {
+        return Err(http_timeout_error_msg(timeout_secs))
+      }
+      let resolve_host = if parsed.is_ipv6 {
+        "[" + parsed.hostname_unbracketed + "]"
+      } else {
+        parsed.hostname_unbracketed
+      }
+      match lan_resolve(w, resolve_host, rem, intr) {
+        Ok(addr) => addr
+        Err(e) => {
+          if stop.load() != 0 || intr.fired() {
+            return Err("request aborted")
+          }
+          if remaining_ms_mon(w, deadline_ms) <= 0 {
+            return Err(http_timeout_error_msg(timeout_secs))
+          }
+          return Err(e)
+        }
+      }
+    } else {
+      parsed.hostname_unbracketed
+    }
+  }
+
+  if stop.load() != 0 || intr.fired() {
+    return Err("request aborted")
+  }
+  let rem_conn = remaining_ms_mon(w, deadline_ms)
+  if rem_conn <= 0 {
+    return Err(http_timeout_error_msg(timeout_secs))
+  }
+  let fd = match comma_tls::plain_connect_timeout(w, connect_host, parsed.port, rem_conn, intr) {
+    Ok(f) => f
+    Err(e) => {
+      if stop.load() != 0 || intr.fired() {
+        return Err("request aborted")
+      }
+      if remaining_ms_mon(w, deadline_ms) <= 0 {
+        return Err(http_timeout_error_msg(timeout_secs))
+      }
+      return Err(e)
+    }
+  }
+
+  let conn = if parsed.is_tls {
+    if stop.load() != 0 || intr.fired() {
+      comma_tls::plain_close(w, fd, intr)
+      return Err("request aborted")
+    }
+    let rem_tls = remaining_ms_mon(w, deadline_ms)
+    if rem_tls <= 0 {
+      comma_tls::plain_close(w, fd, intr)
+      return Err(http_timeout_error_msg(timeout_secs))
+    }
+    let dl = comma_tls::SockDeadline::arm(fd, rem_tls)
+    match comma_tls::secure_over_with_deadline(
+      w,
+      fd,
+      parsed.hostname_unbracketed,
+      intr,
+      dl,
+      verify_cert=verify_tls,
+    ) {
+      Ok(sc) => HttpConn::Tls(sc, dl)
+      Err(e) => {
+        if stop.load() != 0 || intr.fired() {
+          return Err("request aborted")
+        }
+        if remaining_ms_mon(w, deadline_ms) <= 0 || dl.fired {
+          return Err(http_timeout_error_msg(timeout_secs))
+        }
+        return Err(e)
+      }
+    }
+  } else {
+    if !tcp_set_nonblock(w, fd, true) {
+      comma_tls::plain_close(w, fd, intr)
+      return Err("failed to configure non-blocking HTTP socket")
+    }
+    let poller = match net::poller_new(w) {
+      Ok(p) => p
+      Err(e) => {
+        comma_tls::plain_close(w, fd, intr)
+        return Err(e)
+      }
+    }
+    if !net::poller_add(w, poller, fd, net::EV_READ | net::EV_WRITE) {
+      net::poller_close(w, poller)
+      comma_tls::plain_close(w, fd, intr)
+      return Err("failed to register HTTP socket on poller")
+    }
+    HttpConn::Plain(fd, intr, poller)
+  }
+
+  // Serialize HTTP/1.1 request head.
+  let req_sb = StringBuilder::new()
+  req_sb.write_string(method)
+  req_sb.write_string(" ")
+  req_sb.write_string(parsed.path_and_query)
+  req_sb.write_string(" HTTP/1.1\r\nHost: ")
+  req_sb.write_string(parsed.host_header)
+  req_sb.write_string("\r\nConnection: close\r\n")
+  if send_body && (body_bytes.length() > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
+    req_sb.write_string("Content-Length: ")
+    req_sb.write_string(body_bytes.length().to_string())
+    req_sb.write_string("\r\n")
+  }
+  for low in req_header_order {
+    match (req_header_keys.get(low), req_header_vals.get(low)) {
+      (Some(k), Some(v)) => {
+        req_sb.write_string(k)
+        req_sb.write_string(": ")
+        req_sb.write_string(v)
+        req_sb.write_string("\r\n")
+      }
+      _ => ()
+    }
+  }
+  req_sb.write_string("\r\n")
+  if body_bytes.length() > 0 {
+    req_sb.write_bytes(body_bytes)
+  }
+
+  let write_res = http_conn_write_all(w, conn, req_sb.to_string().to_bytes(), deadline_ms, stop, timeout_secs)
+  match write_res {
+    Err(e) => {
+      http_conn_close(w, conn)
+      return Err(e)
+    }
+    Ok(()) => ()
+  }
+
+  // Read response headers, skipping any interim 1xx (except 101) blocks.
+  let mut head_buf : Array[Byte] = []
+  let mut parsed_head : Option[ParsedHttpHead] = None
+  let mut initial_body = Bytes::new(0)
+
+  while parsed_head.is_none() {
+    let (end_idx, sep_len) = find_crlf_crlf_in_arr(head_buf, 0)
+    if end_idx >= 0 {
+      let head_str = slice_arr_bytes(head_buf, 0, end_idx).to_string()
+      let rest = slice_arr_bytes(head_buf, end_idx + sep_len, head_buf.length())
+      let h = match parse_response_head(head_str) {
+        Ok(v) => v
+        Err(e) => {
+          http_conn_close(w, conn)
+          return Err(e)
+        }
+      }
+      if h.status >= 100 && h.status <= 199 && h.status != 101 {
+        head_buf = []
+        push_bytes_to_arr(head_buf, rest)
+        continue
+      }
+      parsed_head = Some(h)
+      initial_body = rest
+      break
+    }
+    if head_buf.length() > HTTP_HEAD_MAX_BYTES {
+      http_conn_close(w, conn)
+      return Err("HTTP response headers exceeded 64 KiB")
+    }
+    match http_conn_read_some(w, conn, 65536, deadline_ms, stop, timeout_secs) {
+      Ok(ConnReadStep::Data(chunk)) => push_bytes_to_arr(head_buf, chunk)
+      Ok(ConnReadStep::Eof) => {
+        http_conn_close(w, conn)
+        return Err("the connection closed before the answer was complete")
+      }
+      Err(e) => {
+        http_conn_close(w, conn)
+        return Err(e)
+      }
+    }
+  }
+
+  let head = match parsed_head {
+    Some(h) => h
+    None => {
+      http_conn_close(w, conn)
+      return Err("missing HTTP response head")
+    }
+  }
+
+  // Read body bounded to `limit` decoded bytes (never following redirects).
+  // Plain `http_request` aligns with Node `fetch` and decodes `Content-Encoding` (`gzip`/`x-gzip`/`deflate`)
+  // streamingly before enforcing `limit`; `lan_http_request` aligns with Node `http.request` (raw bytes).
+  let body_encodings = if limits.lan_only {
+    []
+  } else {
+    match parse_http_content_encodings(head.headers_map.get("Content-Encoding")) {
+      Ok(encs) => encs
+      Err(e) => {
+        http_conn_close(w, conn)
+        return Err(e)
+      }
+    }
+  }
+  let sink = http_body_sink_new(limit, body_encodings)
+  let read_res = if head.status == 204 || head.status == 304 || (head.status >= 100 && head.status <= 199) {
+    Ok(())
+  } else if head.is_chunked {
+    read_chunked_body_into_sink(w, conn, initial_body, sink, deadline_ms, stop, timeout_secs)
+  } else {
+    read_fixed_or_eof_body_into_sink(w, conn, initial_body, head.content_length, sink, deadline_ms, stop, timeout_secs)
+  }
+  http_conn_close(w, conn)
+
+  match read_res {
+    Ok(()) => ()
+    Err(e) => return Err(e)
+  }
+  if !sink.is_truncated() {
+    sink.finish()?
+  }
+  let raw_body = sink.take_bytes()
+  let truncated = sink.is_truncated()
+
+  let header_fields : Array[json::JsonField] = []
+  for k in head.headers_order {
+    match head.headers_map.get(k) {
+      Some(vals) => {
+        let jvals : Array[json::JsonValue] = []
+        for v in vals {
+          jvals.push(json::JsonValue::JStr(v))
+        }
+        header_fields.push(json::field(k, json::JsonValue::JArr(jvals)))
+      }
+      None => ()
+    }
+  }
+  let body_text = station_fs_ops::lossy(raw_body)
+  Ok(
+    json::JsonValue::JObj([
+      json::field("status", json::JsonValue::JInt(head.status.to_int64())),
+      json::field("headers", json::JsonValue::JObj(header_fields)),
+      json::field("body", json::JsonValue::JStr(body_text)),
+      json::field("truncated", json::JsonValue::JBool(truncated)),
+      json::field("final_url", json::JsonValue::JStr(raw_url)),
+      json::field("method", json::JsonValue::JStr(method)),
+      json::field("body_bytes", json::JsonValue::JInt(raw_body.length().to_int64())),
+    ]),
+  )
+}
+
+pub fn execute_http_request_with_cancel(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+) -> Result[json::JsonValue, String] {
+  perform_http_request_impl_with_cancel(
+    w,
+    params,
+    HttpLimits::{
+      default_timeout_seconds: HTTP_REQUEST_DEFAULT_TIMEOUT_SECONDS,
+      max_timeout_seconds: 0,
+      max_bytes: HTTP_REQUEST_MAX_BYTES,
+      lan_only: false,
+    },
+    stop,
+    cancels,
+    0L,
+    None,
+    true,
+  )
+}
+
+pub fn execute_http_request_with_stop(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+) -> Result[json::JsonValue, String] {
+  execute_http_request_with_cancel(w, params, stop, None)
+}
+
+pub fn execute_lan_http_request_pinned_with_cancel(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+) -> Result[json::JsonValue, String] {
+  perform_http_request_impl_with_cancel(
+    w,
+    params,
+    HttpLimits::{
+      default_timeout_seconds: LAN_GATEWAY_DEFAULT_TIMEOUT_SECONDS,
+      max_timeout_seconds: LAN_GATEWAY_MAX_TIMEOUT_SECONDS,
+      max_bytes: LAN_GATEWAY_MAX_BYTES,
+      lan_only: true,
+    },
+    stop,
+    cancels,
+    outer_deadline_ms,
+    pinned_ip,
+    true,
+  )
+}
+
+pub fn execute_lan_http_request_pinned(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+) -> Result[json::JsonValue, String] {
+  execute_lan_http_request_pinned_with_cancel(w, params, stop, None, outer_deadline_ms, pinned_ip)
+}
+
+pub fn execute_lan_http_request_bounded(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+) -> Result[json::JsonValue, String] {
+  execute_lan_http_request_pinned_with_cancel(w, params, stop, None, outer_deadline_ms, None)
+}
+
+pub fn execute_lan_http_request_with_cancel(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+) -> Result[json::JsonValue, String] {
+  execute_lan_http_request_pinned_with_cancel(w, params, stop, cancels, 0L, None)
+}
+
+pub fn execute_lan_http_request_with_stop(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+) -> Result[json::JsonValue, String] {
+  execute_lan_http_request_pinned_with_cancel(w, params, stop, None, 0L, None)
+}
+
+/// Execute `udp_request` mirroring `systems/station/src/connector/lan-gateway.ts:udpRequest`.
+/// Shares a single absolute `deadline_ms` across resolution, send, and receive, and cancels via `stop`/`cancels`.
+pub fn execute_udp_request_pinned_with_cancel(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+) -> Result[json::JsonValue, String] {
+  let intr = comma_tls::Interrupt::new()
+  let cancel_guard = enter_request_cancel(stop, cancels, intr)
+  let res = execute_udp_request_inner(w, params, stop, outer_deadline_ms, pinned_ip, intr)
+  cancel_guard.leave()
+  res
+}
+
+fn execute_udp_request_inner(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+  intr : comma_tls::Interrupt,
+) -> Result[json::JsonValue, String] {
+  let host = extract_string_param(params, "host")
+  if host == "" {
+    return Err("'host' is required")
+  }
+  let port_d = extract_js_int_param(params, "port", 0.0)
+  if port_d < 1.0 || port_d > 65535.0 {
+    return Err("'port' must be between 1 and 65535")
+  }
+  let port = port_d.to_int()
+
+  let encoded = extract_string_param(params, "payload_b64")
+  let payload = match decode_strict_base64(encoded) {
+    Some(b) if b.length() > 0 => b
+    _ => return Err("'payload_b64' must be non-empty base64")
+  }
+  if payload.length() > LAN_UDP_MAX_PAYLOAD_BYTES {
+    return Err("'payload_b64' exceeds 1472 bytes")
+  }
+
+  let mut timeout_d = extract_js_int_param(params, "timeout_ms", 0.0)
+  if timeout_d <= 0.0 {
+    timeout_d = LAN_UDP_DEFAULT_TIMEOUT_MS.to_double()
+  }
+  if timeout_d > LAN_UDP_MAX_TIMEOUT_MS.to_double() {
+    timeout_d = LAN_UDP_MAX_TIMEOUT_MS.to_double()
+  }
+  let timeout_ms = timeout_d.to_int()
+
+  let mut max_resp_d = extract_js_int_param(params, "max_responses", LAN_UDP_MAX_RESPONSES.to_double())
+  if max_resp_d <= 0.0 || max_resp_d > LAN_UDP_MAX_RESPONSES.to_double() {
+    max_resp_d = LAN_UDP_MAX_RESPONSES.to_double()
+  }
+  let max_responses = max_resp_d.to_int()
+
+  let mut deadline_ms = proc::monotonic_ms(w) + timeout_ms.to_int64()
+  if outer_deadline_ms > 0L && outer_deadline_ms < deadline_ms {
+    deadline_ms = outer_deadline_ms
+  }
+
+  if stop.load() != 0 || intr.fired() {
+    return Err("the script was stopped")
+  }
+  let address = match pinned_ip {
+    Some(ip) => {
+      if !lan_address(ip) {
+        return Err("lan calls reach only the gateway's local network, not " + ip)
+      }
+      without_brackets(ip)
+    }
+    None => {
+      let rem_resolve = remaining_ms_mon(w, deadline_ms)
+      if rem_resolve <= 0 {
+        return Err("UDP host resolution timed out")
+      }
+      match lan_resolve(w, host, rem_resolve, intr) {
+        Ok(addr) => addr
+        Err(e) => {
+          if stop.load() != 0 || intr.fired() {
+            return Err("the script was stopped")
+          }
+          if remaining_ms_mon(w, deadline_ms) <= 0 {
+            return Err("UDP host resolution timed out")
+          }
+          return Err(e)
+        }
+      }
+    }
+  }
+  if stop.load() != 0 || intr.fired() {
+    return Err("the script was stopped")
+  }
+  if remaining_ms_mon(w, deadline_ms) <= 0 {
+    return Err("UDP request timed out")
+  }
+
+  let is_v6 = is_ip_family(address) == 6
+  let bind_addr = if is_v6 { "::" } else { "0.0.0.0" }
+
+  let sock = match udp::UdpSocket::bind(w, bind_addr, 0) {
+    Ok(s) => s
+    Err(e) => return Err(e.to_string())
+  }
+  match sock.set_nonblocking(w, true) {
+    Ok(()) => ()
+    Err(e) => {
+      sock.close(w)
+      return Err(e.to_string())
+    }
+  }
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => {
+      sock.close(w)
+      return Err(e)
+    }
+  }
+  let fd = sock.raw_fd()
+  if !net::poller_add(w, poller, fd, net::EV_READ) {
+    net::poller_close(w, poller)
+    sock.close(w)
+    return Err("failed to register UDP socket on poller")
+  }
+
+  if stop.load() != 0 || intr.fired() {
+    let _ = net::poller_del(w, poller, fd)
+    net::poller_close(w, poller)
+    sock.close(w)
+    return Err("the script was stopped")
+  }
+  if remaining_ms_mon(w, deadline_ms) <= 0 {
+    let _ = net::poller_del(w, poller, fd)
+    net::poller_close(w, poller)
+    sock.close(w)
+    return Err("UDP request timed out")
+  }
+
+  match sock.send_to(w, payload, address, port) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = net::poller_del(w, poller, fd)
+      net::poller_close(w, poller)
+      sock.close(w)
+      return Err(e.to_string())
+    }
+  }
+
+  let responses : Array[json::JsonValue] = []
+  let mut total_bytes = 0
+  let mut full = false
+  let mut aborted = false
+  let mut recv_err : Option[String] = None
+  let buf = Bytes::new(65536)
+
+  while !full {
+    if stop.load() != 0 || intr.fired() {
+      aborted = true
+      break
+    }
+    if remaining_ms_mon(w, deadline_ms) <= 0 {
+      break
+    }
+    let mut got_any = false
+    while !full {
+      if stop.load() != 0 || intr.fired() {
+        aborted = true
+        break
+      }
+      if remaining_ms_mon(w, deadline_ms) <= 0 {
+        break
+      }
+      match sock.recv_from(w, buf) {
+        Ok((n, from_addr, from_port)) => {
+          got_any = true
+          if !ip_equal(from_addr, address) {
+            continue
+          }
+          if total_bytes + n > LAN_UDP_MAX_RESPONSE_BYTES {
+            full = true
+            break
+          }
+          total_bytes = total_bytes + n
+          let from_text = if is_ip_family(from_addr) == 6 {
+            "[" + from_addr + "]:" + from_port.to_string()
+          } else {
+            from_addr + ":" + from_port.to_string()
+          }
+          let pkt = buf.slice(0, n)
+          responses.push(
+            json::JsonValue::JObj([
+              json::field("from", json::JsonValue::JStr(from_text)),
+              json::field("payload_b64", json::JsonValue::JStr(base64::encode(pkt))),
+            ]),
+          )
+          if responses.length() >= max_responses {
+            full = true
+            break
+          }
+        }
+        Err(e) => {
+          if e.kind == ioerr::ErrorKind::WouldBlock {
+            break
+          }
+          recv_err = Some(e.to_string())
+          full = true
+          break
+        }
+      }
+    }
+    if aborted || full {
+      break
+    }
+    let rem = remaining_ms_mon(w, deadline_ms)
+    if rem <= 0 {
+      break
+    }
+    if !got_any {
+      let slice = if rem > 50 { 50 } else { rem }
+      let _ = net::poller_wait_result(w, poller, slice)
+    }
+  }
+
+  let _ = net::poller_del(w, poller, fd)
+  net::poller_close(w, poller)
+  sock.close(w)
+
+  if aborted {
+    return Err("the script was stopped")
+  }
+  match recv_err {
+    Some(e) => return Err(e)
+    None => ()
+  }
+  Ok(
+    json::JsonValue::JObj([
+      json::field("responses", json::JsonValue::JArr(responses)),
+      json::field("timed_out", json::JsonValue::JBool(!full)),
+    ]),
+  )
+}
+
+pub fn execute_udp_request_pinned(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+) -> Result[json::JsonValue, String] {
+  execute_udp_request_pinned_with_cancel(w, params, stop, None, outer_deadline_ms, pinned_ip)
+}
+
+pub fn execute_udp_request_bounded(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+) -> Result[json::JsonValue, String] {
+  execute_udp_request_pinned_with_cancel(w, params, stop, None, outer_deadline_ms, None)
+}
+
+pub fn execute_udp_request_with_cancel(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+) -> Result[json::JsonValue, String] {
+  execute_udp_request_pinned_with_cancel(w, params, stop, cancels, 0L, None)
+}
+
+pub fn execute_udp_request_with_stop(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+) -> Result[json::JsonValue, String] {
+  execute_udp_request_pinned_with_cancel(w, params, stop, None, 0L, None)
+}

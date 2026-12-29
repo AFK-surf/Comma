@@ -266,28 +266,12 @@ fn own_billing(s : view::View, phone : Phone, b : comma_app_state::BillingView, 
   let m = phone.model
   let busy = fn(k : String) -> Bool { m.settings_busy(k) }
   let _ = mobile_ui::SectionHeader(s, title=said("settings_credits_balance"))
-  let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Xs.pt(), below=mobile_tokens::Spacing::Lg.pt(), children=fn(p : view::View) -> Unit {
-    let _ = mobile_ui::Title(p, text=fn() { comma_app::format_display_credits(b.credits) })
-    let _ = mobile_ui::Footnote(p, text=fn() {
-      match b.allowance {
-        Some((_, total)) => comma_app::msg("settings_billing_original_credits", args=[("credits", comma_app::format_display_credits(total))])
-        None => comma_app::msg("settings_billing_current_balance")
-      }
-    })
-    match b.allowance {
-      Some((percent, _)) => {
-        gap(p, mobile_tokens::Spacing::Lg)
-        let _ = mobile_ui::ProgressBar(p, value=fn() { percent.to_double() / 100.0 }, label=said("settings_credits_balance"))
-      }
-      None => ()
-    }
+  let _ = mobile_ui::PageInset(s, above=mobile_tokens::Spacing::Xs.pt(), children=fn(p : view::View) {
+    let _ = mobile_ui::Title(p, text=fn() { comma_app::format_display_credits(b.credits) + " credits" })
   })
-  if b.sub_expires_ms > 0L {
-    about(s, fn() { comma_app::msg("settings_billing_subscription_expires", args=[("date", date_words(b.sub_expires_ms))]) })
-  }
-  if b.non_llm > 0L {
-    let _ = mobile_ui::ValueRow(s, title=said("phone_sandbox_and_storage_credits"), value=fn() { comma_app::format_display_credits(b.non_llm) })
-  }
+  let _ = mobile_ui::SettingRow(s, title=said("settings_billing_balance_details"), control=fn(e : view::View) {
+    let _ = mobile_ui::Button(e, label=said("settings_billing_view_details"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, on_press=fn() { phone.push("billing:balance") })
+  })
   let _ = mobile_ui::SectionHeader(s, title=said("settings_your_plan"))
   let _ = mobile_ui::SettingRow(s, title=fn() { if b.plan == "" { comma_app::msg("settings_billing_no_subscription") } else { b.plan } }, subtitle=fn() {
     if !b.subscribed {
@@ -325,15 +309,16 @@ fn own_billing(s : view::View, phone : Phone, b : comma_app_state::BillingView, 
       })
     }
   }
-  plans_rows(s, m, b, plans)
+  plans_rows(s, phone, b, plans)
   redeem_rows(s, m)
 }
 
-fn plans_rows(s : view::View, m : comma_app_state::AppModel, b : comma_app_state::BillingView, plans : Array[comma_app_state::BillingPlanRow]) -> Unit {
+fn plans_rows(s : view::View, phone : Phone, b : comma_app_state::BillingView, plans : Array[comma_app_state::BillingPlanRow]) -> Unit {
+  let m = phone.model
   let pending = fn(key : String) { m.settings_busy("billing:checkout:" + key) || m.settings_busy("billing:preview:" + key) || m.settings_busy("billing:change:" + key) }
   let subs : Array[comma_app_state::BillingPlanRow] = []
   let packs : Array[comma_app_state::BillingPlanRow] = []
-  let on_sale = !b.subscribed || comma_app::billing_plan_on_sale(b, plans)
+  let on_sale = comma_app::billing_can_change(b, plans)
   for p in plans {
     if p.mode == "payment" {
       packs.push(p)
@@ -346,23 +331,156 @@ fn plans_rows(s : view::View, m : comma_app_state::AppModel, b : comma_app_state
   }
   for p in subs {
     let current = b.subscribed && b.package_code == p.package_code && b.package_version == p.package_version
-    let _ = mobile_ui::SettingRow(s, title=fn() { p.name }, subtitle=fn() { let n = comma_app::format_display_credits(p.credits); comma_app::msg("phone_plan_price_credits", args=[("price", comma_app::subscription_price(p)), ("credits", n)]) }, control=fn(e) {
+    let _ = mobile_ui::SettingRow(s, title=fn() { p.name }, subtitle=fn() {
+      let price = comma_app::subscription_price(p)
+      if comma_app::is_personal_v2_plan(p) {
+        comma_app::msg("phone_personal_v2_price_credits", args=[("price", price)])
+      } else if comma_app::billing_flagship_multiplier(p) != "" {
+        comma_app::subscription_detail(p)
+      } else {
+        comma_app::msg("phone_plan_price_credits", args=[("price", price), ("credits", comma_app::format_display_credits(p.credits))])
+      }
+    }, control=fn(e) {
       if current {
-        let _ = mobile_ui::Tag(e, label=said("settings_billing_current_plan"), tone=mobile_ui::TagTone::Positive)
+        let _ = mobile_ui::Tag(e, label=said("settings_billing_current_plan"))
       } else {
         let _ = mobile_ui::Button(e, label=fn() { comma_app::plan_action_words(p, b.active) }, said_by=fn() { comma_app::plan_action_words(p, b.active) + ": " + p.name }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, loading=fn() { pending(p.key) }, on_press=fn() { set_do(m, if b.subscribed { comma_app_state::SettingsCmd::PreviewChange(p.key) } else { comma_app_state::SettingsCmd::Checkout(p.key) }) })
       }
     })
   }
   if packs.length() > 0 {
+    let permanent = comma_app::billing_packs(packs, permanent=true).length() > 0
     let _ = mobile_ui::SectionHeader(s, title=said("settings_add_credits"))
-  }
-  for p in packs {
-    let _ = mobile_ui::SettingRow(s, title=fn() { p.name }, subtitle=fn() { comma_app::msg("phone_pack_until", args=[("date", comma_app_state::month_end_utc(m.clock.get()))]) }, control=fn(e) {
-      let price = fn() { comma_app::price_words(p.currency, p.amount_minor, is_zh()) }
-      let _ = mobile_ui::Button(e, label=price, said_by=fn() { p.name + ": " + price() }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, loading=fn() { pending(p.key) }, on_press=fn() { set_do(m, comma_app_state::SettingsCmd::Checkout(p.key)) })
+    let _ = mobile_ui::SettingRow(s, title=said(if permanent { "settings_billing_permanent_packs" } else { "settings_add_credits" }), control=fn(e : view::View) {
+      let _ = mobile_ui::Button(e, label=said("settings_billing_view_packs"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, on_press=fn() { phone.push("billing:packs") })
     })
+    if permanent {
+      let _ = mobile_ui::SettingRow(s, title=said("settings_billing_auto_topup"), control=fn(e : view::View) {
+        let _ = mobile_ui::Button(e, label=said("settings_manage"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, on_press=fn() {
+          phone.push("billing:topup")
+          set_do(m, .GetBillingTopup)
+        })
+      })
+    }
   }
+}
+
+fn phone_billing_page(v : view::View, phone : Phone, page : String) -> Unit {
+  let key = match page {
+    "balance" => "settings_billing_balance_details"
+    "packs" => "settings_billing_view_packs"
+    _ => "settings_billing_auto_topup"
+  }
+  let m = phone.model
+  pushed_page(v, phone, said(key), fn(s : view::View) {
+    s.switch_by(fn() { match m.settings_feed.get().billing { Some(b) => b.team is None; None => false } }, fn(body : view::View, personal : Bool) {
+      if !personal { return }
+      match page {
+        "balance" => body.switch_by(fn() { m.settings_feed.get().billing }, fn(rows : view::View, b : Option[comma_app_state::BillingView]) {
+          match b {
+            Some(b) => {
+              for fact in comma_app::billing_balance_facts(b) {
+                let _ = mobile_ui::SettingRow(rows, title=fn() { fact.0 }, subtitle=fn() { fact.1 }, control=fn(_e : view::View) { () })
+              }
+            }
+            None => ()
+          }
+        })
+        "packs" => phone_billing_packs(body, m)
+        _ => phone_billing_topup(body, m)
+      }
+    })
+  })
+}
+
+fn phone_billing_packs(s : view::View, m : comma_app_state::AppModel) -> Unit {
+  s.switch_by(fn() { comma_app::billing_packs(m.settings_feed.get().plans) }, fn(rows : view::View, packs : Array[comma_app_state::BillingPlanRow]) {
+    for p in packs {
+      let title = fn() { comma_app::format_display_credits(p.credits) + " credits" }
+      let words = fn() {
+        if comma_app::permanent_billing_pack(p) { comma_app::msg("settings_billing_permanent_pack_detail") }
+        else { comma_app::msg("phone_pack_until", args=[("date", comma_app_state::month_end_utc(m.clock.get()))]) }
+      }
+      let _ = mobile_ui::SettingRow(rows, title~, subtitle=words, control=fn(e : view::View) {
+        let price = fn() { comma_app::price_words(p.currency, p.amount_minor, is_zh()) }
+        let _ = mobile_ui::Button(e, label=price, said_by=fn() { title() + ": " + price() }, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S,
+          loading=fn() { m.settings_busy("billing:checkout:" + p.key) }, on_press=fn() { set_do(m, .Checkout(p.key)) })
+      })
+    }
+  })
+  trouble(s, fn() {
+    match m.settings_feed.get().failed {
+      Some((key, code)) if key.starts_with("billing:checkout:") => comma_app::billing_error_words(code)
+      _ => ""
+    }
+  })
+}
+
+fn phone_billing_topup(s : view::View, m : comma_app_state::AppModel) -> Unit {
+  let enabled = signals::signal(false)
+  let pack = signals::signal("")
+  let threshold = ui::Field::new()
+  let cap = ui::Field::new()
+  let saved = fn() { m.settings_feed.get().billing_topup }
+  let waiting = fn() { m.settings_busy("billing:topup:read") || m.settings_busy("billing:topup:save") }
+  s.reacts(fn() {
+    match saved() {
+      Some(x) => Some((x.enabled, x.pack_version, x.threshold_credits, x.monthly_cap_credits))
+      None => None
+    }
+  }, fn(value : Option[(Bool, String, Int64, Int64)]) {
+    match value {
+      Some((on, version, trigger, limit)) => {
+        enabled.set(on)
+        pack.set(version)
+        threshold.set(if version == "" { "" } else { comma_app::topup_field_words(trigger) })
+        cap.set(if version == "" { "" } else { comma_app::topup_field_words(limit) })
+      }
+      None => ()
+    }
+  })
+  s.switch_by(fn() { saved() is Some(_) }, fn(form : view::View, ready : Bool) {
+    if !ready {
+      form.switch_by(fn() { refusal(m, "billing:topup:read") }, fn(status : view::View, code : String) {
+        reading(status, if code == "" { "" } else { comma_app::billing_error_words(code) }, fn() { set_do(m, .GetBillingTopup) })
+      })
+      return
+    }
+    let packs = fn() { comma_app::billing_packs(m.settings_feed.get().plans, permanent=true) }
+    let submit = fn() { comma_app::billing_topup_command(packs(), enabled.get(), threshold.text(), pack.get(), cap.text()) }
+    let _ = mobile_ui::ToggleRow(form, title=said("settings_billing_topup_enable"), subtitle=said("settings_billing_topup_charge_description"), on=fn() { enabled.get() }, on_change=fn(on) { enabled.set(on) }, disabled=waiting)
+    form.show(fn() { enabled.get() }, fn(fields : view::View) {
+      let _ = mobile_ui::PageInset(fields, children=fn(p : view::View) {
+        named_field(p, field=threshold, label=said("settings_billing_topup_threshold"), placeholder=fn() { "" }, kind=mobile_ui::FieldKind::Number)
+        named_field(p, field=cap, label=said("settings_billing_topup_cap"), placeholder=fn() { "" }, help=said("settings_billing_topup_cap_hint"), kind=mobile_ui::FieldKind::Number)
+      })
+      fields.switch_by(packs, fn(options : view::View, products : Array[comma_app_state::BillingPlanRow]) {
+        for p in products {
+          let _ = mobile_ui::SettingRow(options, title=fn() { comma_app::price_words(p.currency, p.amount_minor, is_zh()) }, subtitle=fn() { comma_app::format_display_credits(p.credits) + " credits" }, control=fn(e : view::View) {
+            let _ = mobile_ui::Button(e, label=fn() { comma_app::msg(if pack.get() == p.package_version { "settings_billing_topup_pack_selected" } else { "settings_billing_topup_pack_select" }) },
+              kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, disabled=waiting, on_press=fn() { pack.set(p.package_version) })
+          })
+        }
+      })
+      let _ = mobile_ui::SettingRow(fields, title=said("settings_billing_topup_default_card"), control=fn(e : view::View) {
+        let _ = mobile_ui::Button(e, label=said("settings_manage"), kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::S, loading=fn() { m.settings_busy("billing:portal") }, on_press=fn() { set_do(m, .OpenBillingPortal) })
+      })
+    })
+    let _ = mobile_ui::PageInset(form, children=fn(p : view::View) {
+      let _ = mobile_ui::Button(p, label=said("settings_profile_save"), fill=true, loading=waiting, disabled=fn() { submit() is None }, on_press=fn() {
+        match submit() {
+          Some(cmd) => set_do(m, cmd)
+          None => ()
+        }
+      })
+    })
+    trouble(form, fn() {
+      match m.settings_feed.get().failed {
+        Some((key, code)) if key == "billing:topup:save" || key == "billing:portal" => comma_app::billing_error_words(code)
+        _ => ""
+      }
+    })
+  })
 }
 
 fn redeem_rows(s : view::View, m : comma_app_state::AppModel) -> Unit {

@@ -1,0 +1,257 @@
+import "base_codec"
+import "fs"
+
+test "runner: escape_message_attr and format_message_envelope" {
+  assert(
+    escape_message_attr("Alice & \"Bob\" <dev@example.com>") == "Alice &amp; &quot;Bob&quot; &lt;dev@example.com&gt;",
+    "escape_message_attr must escape &, \", <, >",
+  )
+  assert(escape_message_attr("lin@example.com") == "lin@example.com", "plain attr unchanged")
+
+  let task_env = format_message_envelope(
+    "task",
+    "salix",
+    "TASK/1700000001.000001",
+    "Alice & \"Bob\"",
+    "1.000000",
+    "line 1\nline 2",
+  )
+  assert(
+    task_env == "<message via=\"task\" connect=\"salix\" thread=\"TASK/1700000001.000001\" from=\"Alice &amp; &quot;Bob&quot;\" ts=\"1.000000\">\nline 1\nline 2\n</message>",
+    "task envelope mismatch: " + task_env,
+  )
+
+  let bot_env = format_message_envelope(
+    "web",
+    "ember",
+    "EMBER/1700000001.000002",
+    "helper-agent",
+    "2.000000",
+    "status update",
+    is_bot = true,
+  )
+  assert(
+    bot_env == "<message via=\"web\" connect=\"ember\" thread=\"EMBER/1700000001.000002\" from=\"helper-agent\" bot ts=\"2.000000\">\nstatus update\n</message>",
+    "bot web envelope mismatch: " + bot_env,
+  )
+}
+
+test "runner: launch_data wraps remote task messages in <message via=\"task\"> envelopes" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "runner-env-task-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let eng = match TaskEngine::open(
+    w,
+    tmp,
+    fn() { 1_700_000_001_000L },
+    noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open TaskEngine failed: " + e)
+  }
+
+  let invite = match eng.dispatch(
+    "salix",
+    "task.invite",
+    base_codec::json_obj([
+      ("start", base_codec::json_obj([])),
+      ("task", base_codec::json_str("TASK-ENV-1")),
+      ("runtime", base_codec::json_str("claude")),
+      ("slot", base_codec::json_str("lead")),
+      ("primary", base_codec::json_bool(true)),
+    ]),
+    defer_turns = true,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("task.invite failed: " + e.message)
+  }
+  let skey = jget_trimmed_str(invite, "session")
+  assert(skey != "", "invite must return session key")
+
+  let _ = match eng.dispatch(
+    "salix",
+    "task.put",
+    base_codec::json_obj([
+      ("task", base_codec::json_str("TASK-ENV-1")),
+      (
+        "messages",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("seq", base_codec::json_int(1)),
+            ("author", base_codec::json_str("Lin & \"Co\" <lin@example.com>")),
+            ("text", base_codec::json_str("Please check the build")),
+            ("at", base_codec::json_int64(1_700_000_001_100L)),
+          ]),
+          base_codec::json_obj([
+            ("seq", base_codec::json_int(2)),
+            ("author", base_codec::json_str("reviewer@example.com")),
+            ("text", base_codec::json_str("Also run tests")),
+            ("at", base_codec::json_int64(1_700_000_001_200L)),
+          ]),
+        ]),
+      ),
+    ]),
+    defer_turns = true,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("task.put failed: " + e.message)
+  }
+
+  let begun = match eng.hub().begin_turn(skey) {
+    Ok(Some(b)) => b
+    Ok(None) => panic("expected pending turn")
+    Err(e) => panic("begin_turn failed: " + e)
+  }
+  let launch = match eng.launch_data(begun) {
+    Ok(l) => l
+    Err(e) => panic("launch_data failed: " + e)
+  }
+  let expected = "<message via=\"task\" connect=\"task\" thread=\"" + launch.address + "\" from=\"Lin &amp; &quot;Co&quot; &lt;lin@example.com&gt;\" ts=\"1.000000\">\nPlease check the build\n</message>\n" +
+  "<message via=\"task\" connect=\"task\" thread=\"" + launch.address + "\" from=\"reviewer@example.com\" ts=\"2.000000\">\nAlso run tests\n</message>"
+  assert(launch.prompt == expected, "unexpected remote task prompt:\n" + launch.prompt)
+  assert(launch.through == 2L, "expected through=2")
+  assert(launch.slots.length() == 1 && launch.slots[0].slot == "lead" && launch.slots[0].is_primary, "expected single active primary slot")
+
+  let _ = eng.hub().finish_turn(skey, begun.req.generation, begun.turn_token, TurnExecOutcome::Completed(Some(DeclaredState::AllDone)))
+  let _ = eng.close()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "runner: launch_data reports active multi-slot roster for multi-slot tasks" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "runner-multi-slot-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let eng = match TaskEngine::open(
+    w,
+    tmp,
+    fn() { 1_700_000_003_000L },
+    noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open TaskEngine failed: " + e)
+  }
+  let inv_lead = match eng.dispatch(
+    "salix",
+    "task.invite",
+    base_codec::json_obj([
+      ("start", base_codec::json_obj([])),
+      ("task", base_codec::json_str("TASK-MULTI-1")),
+      ("runtime", base_codec::json_str("claude")),
+      ("slot", base_codec::json_str("lead")),
+      ("primary", base_codec::json_bool(true)),
+    ]),
+    defer_turns = true,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("invite lead failed: " + e.message)
+  }
+  let inv_helper = match eng.dispatch(
+    "salix",
+    "task.invite",
+    base_codec::json_obj([
+      ("start", base_codec::json_obj([])),
+      ("task", base_codec::json_str("TASK-MULTI-1")),
+      ("runtime", base_codec::json_str("claude")),
+      ("slot", base_codec::json_str("reviewer")),
+      ("join", base_codec::json_bool(true)),
+    ]),
+    defer_turns = true,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("invite reviewer failed: " + e.message)
+  }
+  let lead_key = jget_trimmed_str(inv_lead, "session")
+  let helper_key = jget_trimmed_str(inv_helper, "session")
+  assert(lead_key != "" && helper_key != "", "both slots must have sessions")
+
+  let _ = match eng.dispatch(
+    "salix",
+    "task.put",
+    base_codec::json_obj([
+      ("task", base_codec::json_str("TASK-MULTI-1")),
+      (
+        "messages",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("seq", base_codec::json_int(1)),
+            ("author", base_codec::json_str("lin@example.com")),
+            ("text", base_codec::json_str("@reviewer please inspect")),
+            ("at", base_codec::json_int64(1_700_000_003_100L)),
+          ]),
+        ]),
+      ),
+    ]),
+    defer_turns = true,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("task.put failed: " + e.message)
+  }
+
+  let begun = match eng.hub().begin_turn(helper_key) {
+    Ok(Some(b)) => b
+    Ok(None) => panic("expected pending turn for reviewer")
+    Err(e) => panic("begin_turn failed: " + e)
+  }
+  let launch = match eng.launch_data(begun) {
+    Ok(l) => l
+    Err(e) => panic("launch_data failed: " + e)
+  }
+  assert(launch.slots.length() == 2, "expected 2 active slots, got " + launch.slots.length().to_string())
+  assert(launch.slots[0].slot == "lead" && launch.slots[0].is_primary && launch.slots[0].session == lead_key, "primary slot lead must come first")
+  assert(launch.slots[1].slot == "reviewer" && !launch.slots[1].is_primary && launch.slots[1].session == helper_key, "secondary slot reviewer must be listed")
+
+  let _ = eng.hub().finish_turn(helper_key, begun.req.generation, begun.turn_token, TurnExecOutcome::Completed(Some(DeclaredState::AllDone)))
+  let _ = eng.close()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "runner: launch_data wraps local ember page messages in <message via=\"web\"> envelope" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "runner-env-web-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let eng = match TaskEngine::open(
+    w,
+    tmp,
+    fn() { 1_700_000_002_000L },
+    noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open TaskEngine failed: " + e)
+  }
+  let addr = "EMBER/1700000002.000001"
+  let skey = "sess-web-env-1"
+  assert(
+    eng.open_local_page("EMBER", "1700000002.000001", session_key = Some(skey), runtime = "claude", workspace = tmp) is Ok(_),
+    "open_local_page failed",
+  )
+  let _ = match eng.local_task_say(
+    "salix",
+    base_codec::json_obj([
+      ("task", base_codec::json_str(addr)),
+      ("text", base_codec::json_str("Check \"quotes\" & status")),
+      ("key", base_codec::json_str("k-web-env-1")),
+      ("requester", base_codec::json_str("A&B")),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("local_task_say failed: " + e.message)
+  }
+  let begun = match eng.hub().begin_turn(skey) {
+    Ok(Some(b)) => b
+    Ok(None) => panic("expected pending turn")
+    Err(e) => panic("begin_turn failed: " + e)
+  }
+  let launch = match eng.launch_data(begun) {
+    Ok(l) => l
+    Err(e) => panic("launch_data failed: " + e)
+  }
+  assert(launch.prompt.starts_with("<message via=\"web\" connect=\"ember\" thread=\"" + addr + "\" from=\"salix/A&amp;B\" bot ts=\""), "unexpected web envelope prefix: " + launch.prompt)
+  assert(launch.prompt.ends_with("\">\nCheck \"quotes\" & status\n</message>"), "unexpected web envelope suffix: " + launch.prompt)
+
+  let _ = eng.hub().finish_turn(skey, begun.req.generation, begun.turn_token, TurnExecOutcome::Completed(Some(DeclaredState::AllDone)))
+  let _ = eng.close()
+  let _ = fs::remove_all(w, tmp)
+}

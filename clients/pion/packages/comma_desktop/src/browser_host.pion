@@ -24,6 +24,7 @@
 //   go of all of them, the default's too (`ui::browser_drop_partition`). What a site may use is kept by its origin (comma_host's `SitePermissions`, the
 //   desk's `site-permissions.json`), and its web view's asks are answered by it (browser_media.pion). The web view
 //   keeps the site's session for downloads. The desktop chooses each destination (browser_download.pion).
+//   A window its page opens is a popup of the tab's (browser_popup.pion).
 //   What the page shows is grabbed as a PNG on asking (`grab_browser`: Invar's `NativeView::grab_frame`), for the
 //   Agent or a preview.
 
@@ -185,6 +186,7 @@ struct BrowserView {
   view : ui::NativeView
   downloads : Map[Int, (String, String)]
   partition : String
+  isolated : Bool
   mut title_before : Option[String]
   mut load_seen : Bool
   // (the address the app itself loaded last, and whether its document has started: "" once the page then left it)
@@ -359,6 +361,7 @@ fn browser_close(v : BrowserView) -> Unit {
     let _ = release_download(v, id)
   }
   v.view.close()
+  browser_pages_forget(v.tab)
   media_closed(v.tab)
   browser_inspect_forget(v.tab)
   browser_agent_forget(v.tab)
@@ -399,17 +402,32 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files
     None => ()
   }
   let partition = signals::untracked(fn() { bridge.model.browser_partition() })
-  // (the element picker and the WebAuthn guard in every document; the picker's words to it on every platform, the
-  // guard's only where the web view says which frame and origin said them: passkey_host.pion, browser_inspect.pion)
+  // (page world: only unprivileged app-links and macOS passkey broker, zero nonces;
+  // isolated world `invar-app`: agent, Meet presence, and element picker, main frame only, gated by host support)
   let platform = hostapi::platform()
+  let isolated = ui::browser_isolated_world_supported()
   let said = fn(words : String, origin : String, main_frame : Bool) {
-    if browser_agent_heard(tab, words, main_frame) || browser_meeting_heard(tab, words, main_frame) || browser_app_link_heard(bridge, tab, words, main_frame) {
+    if (match browser_view_of(tab) { Some(v) => browser_app_link_heard(bridge, tab, v.view, words, main_frame); None => false }) {
       ()
-    } else if words.starts_with(browser_inspector_word) {
-      browser_inspect_heard(tab, words, main_frame)
     } else if browser_passkey_bridged(platform) {
       browser_passkey_heard(tab, words, origin, main_frame)
     }
+  }
+  let isolated_preload = if isolated {
+    browser_isolated_preload(agent=browser_agent_nonce(tab), meeting=browser_meeting_preload(tab))
+  } else {
+    ""
+  }
+  let isolated_said : Option[(String, String, Bool) -> Unit] = if isolated {
+    Some(fn(words : String, origin : String, main_frame : Bool) {
+      if browser_agent_heard(tab, words, main_frame, origin~) || browser_meeting_heard(tab, words, main_frame) {
+        ()
+      } else if words.starts_with(browser_inspector_word) {
+        browser_inspect_heard(tab, words, main_frame)
+      }
+    })
+  } else {
+    None
   }
   // (a tab the agent opened: its page's JavaScript dialogs the agent's, browser_agent.pion)
   let views : Array[ui::NativeView] = []
@@ -434,7 +452,8 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files
         None => ()
       }
     },
-    media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(platform), preload=browser_page_preload(platform, agent=browser_agent_nonce(tab), meeting=browser_meeting_preload(tab)), said~, dialog_ask?=dialog_ask, dialog_gone?=dialog_gone,
+    media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(platform), preload=browser_page_preload(platform), said~, isolated_preload~, isolated_said?=isolated_said, dialog_ask?=dialog_ask, dialog_gone?=dialog_gone,
+    window_open=fn(asked : ui::WindowRequest) -> ui::WindowAnswer { browser_window_asked(bridge, tab, asked, platform) },
     // (another tab or panel shown over it, its sound goes on, as Electron's hidden view's does (browser-sidebar-view.ts
     // `setVisible`); on Linux the web view cannot, and stops)
     background_playback=true, muted=signals::untracked(fn() { ui::window_put_away_of(0) }))
@@ -462,7 +481,7 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files
       None => ()
     }
   }
-  let made = BrowserView::{ tab, view, downloads: Map::new(), partition, title_before: None, load_seen: false, sent_to: url, sent_there: false }
+  let made = BrowserView::{ tab, view, downloads: Map::new(), partition, isolated, title_before: None, load_seen: false, sent_to: url, sent_there: false }
   browser_views.push(made)
   browser_views_changed()
   Some(made)
@@ -733,6 +752,7 @@ fn browser_go_to(v : BrowserView, url : String) -> Unit {
 fn BrowserView::sends(self : BrowserView, url : String) -> Unit {
   self.sent_to = url
   self.sent_there = false
+  browser_page_of(self.tab, self.view.id()).landings = 0
   self.view.load(url)
 }
 

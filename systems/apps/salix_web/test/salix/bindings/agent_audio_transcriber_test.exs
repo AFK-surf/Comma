@@ -237,6 +237,37 @@ defmodule Salix.Bindings.AgentAudioTranscriberTest do
              )
   end
 
+  test "a billed ASR route only exposes the model covered by its hold" do
+    cfg = %{"model" => "primary", "provider" => "openai", "fallback_model" => "unpriced-backup"}
+
+    opts = [
+      config_fun: fn -> {:ok, cfg} end,
+      stream_fun: fn _, _ -> {:ok, ["audio"], 5} end,
+      transcriber: RecordingTranscriber
+    ]
+
+    assert {:ok, _} =
+             AgentAudioTranscriber.transcribe(
+               "agent-1",
+               "/recording.m4a",
+               [media_billing_context: %{agent_id: "agent-1"}] ++ opts
+             )
+
+    assert_received {:asked, %{"model" => "primary"} = billed_cfg, billed_opts}
+    refute Map.has_key?(billed_cfg, "fallback_model")
+    assert is_function(billed_opts[:around_transcription], 2)
+
+    assert {:ok, _} =
+             AgentAudioTranscriber.transcribe_upload(["audio"], 5, "dictation.m4a",
+               config_fun: opts[:config_fun],
+               transcriber: RecordingTranscriber,
+               purpose: :dictation
+             )
+
+    assert_received {:asked, %{"fallback_model" => "unpriced-backup"}, dictation_opts}
+    refute Keyword.has_key?(dictation_opts, :around_transcription)
+  end
+
   test "Quick Chat's words are asked for as dictation, quickly, not as timed speaker lines" do
     upload = fn opts ->
       AgentAudioTranscriber.transcribe_upload(

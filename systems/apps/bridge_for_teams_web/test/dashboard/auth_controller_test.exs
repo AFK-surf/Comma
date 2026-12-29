@@ -155,7 +155,7 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthControllerTest do
         }
       })
 
-    assert redirected_to(conn) == "/"
+    assert redirected_to(conn) == "/onboarding/team?org=founder-co"
     assert Phoenix.Flash.get(conn.assigns.flash, :info) == "Organization created."
 
     assert {:ok, user} = Accounts.get_user_by_email("founder@example.com")

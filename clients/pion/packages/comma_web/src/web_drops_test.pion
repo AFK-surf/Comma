@@ -38,6 +38,8 @@ fn wd_failed(b : comma_bridge::Bridge) -> Bool {
 }
 
 test "web drops: files let go on Home light it while held, then go on its message once read, a folder's entry left out" {
+  // Home Spaces composer / drop overlay grows by one chip/overlay row in one frame during hold/drop.
+  ui::sizes_steady_known([("", 1)])
   let b = start_app("home", Some(false), false)
   let (t, _) = wd_page(b)
   t.picks_by_hand()
@@ -53,6 +55,7 @@ test "web drops: files let go on Home light it while held, then go on its messag
   debug_assert(wd_attached(b) == ["notes.txt"], "the file, once")
   debug_assert(!wd_failed(b), "nothing said failed")
   t.dispose()
+  ui::sizes_steady_known([("", 0)])
 }
 
 test "web drops: a camera's photo (HEIC) is left out and said, the files beside it go on the message" {

@@ -57,6 +57,7 @@ enum LiveReq {
   StartCollaboration(String)
   // (a file sent into the workspace's files: its key and upload sequence number)
   GroupUpload(String, Int)
+  GroupUploadPart(String, Int, Int)
   // (dictation's transcription: its key)
   Dictation(String)
   // (suggestions' key, token)
@@ -71,6 +72,10 @@ enum LiveReq {
   RecDismiss(String, String, String, Bool, Int)
   // (workspace, group_id, epoch)
   UpcomingMeetingsRead(String, String, Int)
+  // (epoch)
+  HomeLayoutWrite(Int)
+  HomeWidgetRefresh(Int, String)
+  HomeLayoutSnapshot(Int)
   // (workspace, cursor)
   TasksMore(String, String)
   // (workspace, plugin)
@@ -131,6 +136,11 @@ enum LiveTimer {
   HomeRetry(Int, String)
   // (epoch)
   UpcomingMeetingsPoll(Int)
+  HomeLayoutAgain
+  // (epoch)
+  HomeLayoutWriteAgain(Int)
+  HomeRecordsDue
+  HomeWidgetRefreshTimeout(Int, String)
   // (feed key, incarnation)
   RequestsReconnect(String, Int)
   LocationReconnect
@@ -294,6 +304,7 @@ struct DriveState {
   writes : Map[String, DriveWriteState]
   // Files sent into the workspace's files (drive_io.pion), by their key.
   uploads : Map[String, GroupUpload]
+  upload_groups : Map[String, String]
   upload_progress : Map[String, GroupUploadProgress]
   upload_jobs : Map[String, GroupUploadJob]
   failed_sources : Map[String, GroupUploadJob]
@@ -549,6 +560,7 @@ fn new_drive() -> DriveState {
     read_next: 0,
     writes: Map::new(),
     uploads: Map::new(),
+    upload_groups: Map::new(),
     upload_progress: Map::new(),
     upload_jobs: Map::new(),
     failed_sources: Map::new(),
@@ -1054,6 +1066,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::RefreshRecommendations => self.refresh_recommendations()
     CoreCmd::HandleRecommendation(src, url) => self.mark_recommendation(src, url, true)
     CoreCmd::DismissRecommendation(src, url) => self.mark_recommendation(src, url, false)
+    CoreCmd::HomeLayout(c) => self.home_layout_cmd(c)
     CoreCmd::OpenUpcomingMeetings(ws) => self.open_upcoming_meetings(ws)
     CoreCmd::CloseUpcomingMeetings => self.close_upcoming_meetings()
     CoreCmd::RefreshUpcomingMeetings => self.refresh_upcoming_meetings()
@@ -1133,6 +1146,10 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
     LiveTimer::BriefingPoll(ws, live) => self.on_briefing_timer(ws, live)
     LiveTimer::ModelsWait(epoch) => self.on_models_wait(epoch)
     LiveTimer::TaskModelsWait(ws) => self.on_task_models_wait(ws)
+    LiveTimer::HomeLayoutAgain => self.home_rows.again = None
+    LiveTimer::HomeLayoutWriteAgain(epoch) => self.on_home_layout_write_again(epoch)
+    LiveTimer::HomeRecordsDue => self.on_home_records_due()
+    LiveTimer::HomeWidgetRefreshTimeout(epoch, id) => self.on_home_widget_refresh_timeout(epoch, id)
     LiveTimer::UpcomingMeetingsPoll(epoch) => self.on_upcoming_meetings_timer(epoch)
     LiveTimer::StationsPoll(ws, plugin, gen) => self.on_stations_poll(ws, plugin, gen)
     LiveTimer::PluginCheck(number) => self.on_sign_in_timer(number)
@@ -1185,6 +1202,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::BrowserInput(target, is_nav, req_key) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_browser_input(target, is_nav, req_key, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_browser_input(target, is_nav, req_key, Err(e.code)) })
     LiveReq::Dictation(key) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_dictation(key, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_dictation(key, Err(e.code)) })
     LiveReq::GroupUpload(key, seq) => self.on_group_upload_http(gen, key, seq, r, timed_out)
+    LiveReq::GroupUploadPart(key, seq, part) => self.on_group_upload_part_http(gen, key, seq, part, r, timed_out)
     LiveReq::Asc(ws, op) => self.asc_answer(gen, ws, op, r, timed_out)
     LiveReq::PluginCatalog(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_catalog(ws, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_catalog(ws, Err(e.code)) })
     LiveReq::McpServers(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_mcp_servers(ws, Some(v)) }, fn(_e : comma_protocol::ApiError) { self.on_mcp_servers(ws, None) })
@@ -1203,6 +1221,9 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::RecRead(ws, epoch, seq_before, settings_seq_before) => self.on_rec_read(gen, ws, epoch, seq_before, settings_seq_before, r, timed_out)
     LiveReq::RecRefresh(ws, epoch) => self.on_rec_refresh(gen, ws, epoch, r, timed_out)
     LiveReq::RecDismiss(ws, source_id, source_url, handled, settings_seq_before) => self.on_rec_dismiss(gen, ws, source_id, source_url, handled, settings_seq_before, r, timed_out)
+    LiveReq::HomeLayoutWrite(epoch) => self.on_home_layout_write(gen, epoch, r, timed_out)
+    LiveReq::HomeWidgetRefresh(epoch, id) => self.on_home_widget_refresh(gen, epoch, id, r, timed_out)
+    LiveReq::HomeLayoutSnapshot(epoch) => self.on_home_layout_snapshot(gen, epoch, r, timed_out)
     LiveReq::UpcomingMeetingsRead(ws, group, epoch) => self.on_upcoming_meetings_read(gen, ws, group, epoch, r, timed_out)
     LiveReq::TasksMore(ws, cursor) => {
       // (a next page not read is said so until it is asked again; one read lets go of the failure the last left)

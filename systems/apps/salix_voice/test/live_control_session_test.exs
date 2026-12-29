@@ -4187,4 +4187,170 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:event, ^pid2, %{type: "done", command_id: "c-exact"}})
     stop(pid2)
   end
+
+  defmodule CancelDevicePort do
+    @behaviour SalixVoice.LiveControl.DevicePort
+    @impl true
+    def open(s, opts), do: FakeDevicePort.open(s, opts)
+    @impl true
+    def frame_req(s, opts), do: FakeDevicePort.frame_req(s, opts)
+    @impl true
+    def act(s, payload), do: FakeDevicePort.act(s, payload)
+    @impl true
+    def heartbeat(s), do: FakeDevicePort.heartbeat(s)
+    @impl true
+    def close(s), do: FakeDevicePort.close(s)
+
+    @impl true
+    def cancel_act(s, payload) do
+      Proc.send(s.test, {:cancel_act, payload})
+      Map.get(s, :cancel_act_result, :ok)
+    end
+  end
+
+  test "acting cancel_command sends cancel_act once and settles to idle on posted cancelled receipt" do
+    batch = %{
+      "type" => "batch",
+      "done" => true,
+      "say" => "Done",
+      "steps" => [
+        %{"type" => "click", "x" => 100, "y" => 200},
+        %{"type" => "wait", "until" => "screen_changed", "timeout_ms" => 500},
+        %{"type" => "type", "text" => "never", "submit" => true}
+      ]
+    }
+
+    pid =
+      start(%{
+        device: CancelDevicePort,
+        actions: [batch],
+        receipts: [:hold]
+      })
+
+    settle_receive({:event, ^pid, %{type: "session.started"}})
+    settle_receive({:event, ^pid, %{type: "status", state: "idle"}})
+    settle_receive({:frame, _})
+
+    Session.command(pid, "c-cancel", "run batch")
+    settle_receive({:act, %{action_id: act_id}})
+    settle_receive({:holding, worker})
+
+    # First cancel triggers async cancel_act with exact acting_action_id
+    Session.cancel_command(pid, "c-cancel")
+    settle_receive({:cancel_act, %{action_id: ^act_id}})
+
+    # Repeated cancel_command must NOT resend cancel_act
+    Session.cancel_command(pid, "c-cancel")
+    Session.cancel_command(pid, nil)
+    settle_after(20)
+    refute_received {:cancel_act, _}
+
+    # Release worker with posted(reason: "cancelled") partial batch receipt
+    Proc.send(
+      worker,
+      {:release,
+       %{
+         "outcome" => "posted",
+         "reason" => "cancelled",
+         "post_action_ts_ms" => 99,
+         "completed_steps" => 1,
+         "total_steps" => 3
+       }}
+    )
+
+    settle_receive(
+      {:event, ^pid,
+       %{
+         type: "step",
+         command_id: "c-cancel",
+         receipt: %{
+           "outcome" => "posted",
+           "reason" => "cancelled",
+           "completed_steps" => 1,
+           "total_steps" => 3
+         }
+       }}
+    )
+
+    settle_receive({:event, ^pid, %{type: "status", state: "idle", command_id: "c-cancel"}})
+    refute_received {:event, ^pid, %{type: "done"}}
+    refute_received {:event, ^pid, %{type: "error"}}
+    assert Process.alive?(pid)
+    stop(pid)
+  end
+
+  test "acting intent override sends cancel_act once and starts new command on posted or rejected cancelled receipt" do
+    for {tag, cancel_receipt} <- [
+          {"posted",
+           %{
+             "outcome" => "posted",
+             "reason" => "cancelled",
+             "post_action_ts_ms" => 99,
+             "completed_steps" => 1,
+             "total_steps" => 2
+           }},
+          {"rejected",
+           %{
+             "outcome" => "rejected",
+             "reason" => "cancelled",
+             "completed_steps" => 0,
+             "total_steps" => 2
+           }}
+        ] do
+      batch = %{
+        "type" => "batch",
+        "steps" => [
+          %{"type" => "click", "x" => 100, "y" => 200},
+          %{"type" => "key", "key" => "return"}
+        ]
+      }
+
+      pid =
+        start(%{
+          device: CancelDevicePort,
+          actions: [batch, @done],
+          receipts: [:hold]
+        })
+
+      settle_receive({:event, ^pid, %{type: "session.started"}})
+      settle_receive({:event, ^pid, %{type: "status", state: "idle"}})
+      settle_receive({:frame, _})
+
+      c1 = "c1-#{tag}"
+      c2 = "c2-#{tag}"
+      c3 = "c3-#{tag}"
+
+      Session.command(pid, c1, "first")
+      settle_receive({:act, %{action_id: act_id}})
+      settle_receive({:holding, worker})
+
+      # New command intent during acting fires cancel_act once
+      Session.command(pid, c2, "second")
+      settle_receive({:cancel_act, %{action_id: ^act_id}})
+
+      # Another override must NOT resend cancel_act
+      Session.command(pid, c3, "third")
+      settle_after(20)
+      refute_received {:cancel_act, _}
+
+      Proc.send(worker, {:release, cancel_receipt})
+
+      settle_receive(
+        {:event, ^pid,
+         %{
+           type: "step",
+           command_id: ^c1,
+           receipt: %{"reason" => "cancelled"}
+         }}
+      )
+
+      settle_receive({:event, ^pid, %{type: "status", state: "idle", command_id: ^c2}})
+      settle_receive({:event, ^pid, %{type: "status", state: "idle", command_id: ^c1}})
+      settle_receive({:model, _, "third", []})
+      settle_receive({:event, ^pid, %{type: "done", command_id: ^c3}})
+      refute_received {:event, ^pid, %{type: "error"}}
+      assert Process.alive?(pid)
+      stop(pid)
+    end
+  end
 end

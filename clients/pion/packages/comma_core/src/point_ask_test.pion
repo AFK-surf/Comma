@@ -74,7 +74,7 @@ test "point_ask: only this turn may finish, including pre-ack messages, mixed ba
   debug_assert(turn.answer([old,late],session) == PointAnswer::Waiting, "old or late response")
   debug_assert(turn.answer([old,late,reply],session) == PointAnswer::Answer("reply","second"), "current answer")
   let draft = comma_protocol::AssistantDraft::{conversation_id: "c", draft_id: "d", response_key: "r", revision: None,
-    source_message_ids: ["B"], status: .Streaming, text: "live" }
+    source_message_ids: ["B"], status: .Streaming, text: "live", ui_json: None }
   let stream = ChatRow::Draft(draft)
   for _ in 0..<50 { debug_assert(turn.answer([late,stream],session) == PointAnswer::Streaming("live", None), "stable projection") }
   let changed = ChatRow::Draft(comma_protocol::AssistantDraft::{ ..draft,source_message_ids: ["B","external"] })
@@ -251,4 +251,146 @@ test "point_ask: PointFillState editable mode, re-entrancy, streaming guard, fol
   debug_assert(fs.begin("m3", "Reply 3", false), "retry allowed after failure")
   debug_assert(fs.finish("m3", false, "", false, 4500L), "empty error defaults to paste_failed")
   debug_assert(fs.status == PointFillStatus::Failed("m3", "paste_failed"), "default error")
+
+  // cancel_auto_close disarms 1200ms timer while keeping Filled status & editable mode intact,
+  // and when called during Filling suppresses arming the timer upon finish(ok=true).
+  debug_assert(fs.begin("m4", "Reply 4", false), "start m4")
+  debug_assert(fs.finish("m4", true, "", false, 5000L), "finish m4")
+  debug_assert(fs.status == PointFillStatus::Filled("m4") && fs.should_auto_close(false, 6200L), "armed for auto-close")
+  fs.cancel_auto_close()
+  debug_assert(fs.status == PointFillStatus::Filled("m4") && fs.mode == Some(PointEditableMode::Insert), "filled status and mode preserved")
+  debug_assert(!fs.should_auto_close(false, 9000L), "auto-close disarmed")
+
+  debug_assert(fs.begin("m5", "Reply 5", false), "start m5 resets suppress_auto_close")
+  debug_assert(!fs.suppress_auto_close, "begin clears suppress_auto_close")
+  fs.cancel_auto_close()
+  debug_assert(fs.suppress_auto_close && fs.status == PointFillStatus::Filling("m5"), "cancel during Filling sets suppress flag without interrupting Filling")
+  debug_assert(fs.finish("m5", true, "", false, 6000L), "finish m5 succeeds")
+  debug_assert(fs.status == PointFillStatus::Filled("m5") && fs.auto_close_at_ms.is_none() && !fs.should_auto_close(false, 9000L), "suppressed finish never arms auto-close")
+}
+
+fn make_seq_assistant_msg(id : String, seq : Int64, text : String, src_ids : Option[Array[String]]) -> comma_protocol::SalixMessage {
+  let meta_str = match src_ids {
+    Some(ids) => {
+      let parts : Array[String] = []
+      for s in ids { parts.push("\"" + s + "\"") }
+      ",\"metadata\":{\"source_message_ids\":[" + parts.join(",") + "]}"
+    }
+    None => ""
+  }
+  let raw_str = "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + meta_str + "}"
+  let j = match json::parse(raw_str) { Ok(v) => v; Err(_) => panic("bad json") }
+  match comma_protocol::decode_message(j, "$") { Ok(m) => m; Err(_) => panic("bad msg") }
+}
+
+test "point_ask: pure session projection handles multi-reply, dedup, canonical order, multi-round late replies, and attribution safety" {
+  let pre = ChatRow::Message(make_seq_assistant_msg("pre-0", 1L, "Before open", Some(["q-1"])))
+  let before = point_before_snapshot([pre])
+  let q1 = PointQuestion::{ ui_id: "ask-0", text: "What is this?", server_msg_id: Some("q-1"), before, before_max_seq: point_max_seq([pre]) }
+
+  // 1. Single question -> first interim reply -> public activity -> draft -> final reply -> 3rd reply.
+  let a1 = ChatRow::Message(make_seq_assistant_msg("a-1", 10L, "我看下", Some(["q-1"])))
+  let pub_act = comma_protocol::ChatActivity::{
+    producer_epoch: "e1", sequence: 2L, response_key: "r2", phase: "execution", status: "running",
+    summary_class: "public", summary: "Checking logs", goal: "", target: "", tool_name: "",
+    source_message_ids: ["q-1"],
+  }
+  let p1 = project_point_session(before, [q1], [pre, a1], activity=Some(pub_act))
+  debug_assert(p1.items.length() == 2 && p1.items[0].id == "ask-0" && p1.items[1].id == "a-1" && p1.items[1].text == "我看下", "q1 + a1 projected")
+  debug_assert(!p1.awaiting && p1.activity_summary == Some("Checking logs") && p1.draft_text == "" && p1.latest_reply_id == Some("a-1"), "interim reply keeps live activity below")
+
+  let draft2 = ChatRow::Draft(comma_protocol::AssistantDraft::{
+    conversation_id: "c", draft_id: "d2", response_key: "r2", revision: None,
+    source_message_ids: ["q-1"], status: .Streaming, text: "Root cause is...", ui_json: None,
+  })
+  let p2 = project_point_session(before, [q1], [pre, a1, draft2], activity=Some(pub_act))
+  debug_assert(!p2.awaiting && p2.draft_text == "Root cause is..." && p2.activity_summary == Some("Checking logs"), "draft streams below a1")
+
+  // 2. Duplicate delivery (Home + Thread) deduplicated & canonically ordered by (seq, message_id).
+  let a2 = ChatRow::Message(make_seq_assistant_msg("a-2", 20L, "Final answer", Some(["q-1"])))
+  let a3_b = ChatRow::Message(make_seq_assistant_msg("a-3b", 30L, "Extra B", Some(["q-1"])))
+  let a3_a = ChatRow::Message(make_seq_assistant_msg("a-3a", 30L, "Extra A", Some(["q-1"])))
+  let p3 = project_point_session(before, [q1], [a3_b, a2, a1, a2, a3_a, a1])
+  debug_assert(p3.items.length() == 5, "deduped 1 question + 4 replies: \{p3.items.length()}")
+  debug_assert(p3.items[1].id == "a-1" && p3.items[2].id == "a-2" && p3.items[3].id == "a-3a" && p3.items[4].id == "a-3b", "canonical (seq, message_id) order")
+  debug_assert(p3.latest_reply_id == Some("a-3b") && p3.notice is None, "latest reply id tracks canonical tail")
+
+  // 3. Multi-round: Q1->A1->A2->Q2->A3->A4, late Q1 reply stays under Q1, multi-source [q-1, q-2] goes to Q2 once.
+  let q2 = PointQuestion::{ ui_id: "ask-1", text: "Follow up?", server_msg_id: Some("q-2"), before: point_before_snapshot([pre, a1, a2]), before_max_seq: point_max_seq([pre, a1, a2]) }
+  let a_q1_late = ChatRow::Message(make_seq_assistant_msg("a-1-late", 25L, "Late Q1 detail", Some(["q-1"])))
+  let a_q2_1 = ChatRow::Message(make_seq_assistant_msg("a-4", 40L, "再看下", Some(["q-2"])))
+  let a_q2_2 = ChatRow::Message(make_seq_assistant_msg("a-5", 50L, "Q2 final", Some(["q-1", "q-2"])))
+  let p4 = project_point_session(before, [q1, q2], [a_q2_2, a_q1_late, a1, a_q2_1, a2])
+  let ids : Array[String] = []
+  for it in p4.items { ids.push(it.id) }
+  debug_assert(ids == ["ask-0", "a-1", "a-2", "a-1-late", "ask-1", "a-4", "a-5"], "multi-round order: " + ids.join(","))
+  debug_assert(p4.latest_reply_id == Some("a-5") && !p4.awaiting, "latest_reply_id belongs to Q2")
+
+  // 4. Attribution safety after existing reply: mixed draft -> mixed_pending; newer mixed/unknown reply -> notice; newer exact reply -> clears notice.
+  let mixed_draft = ChatRow::Draft(comma_protocol::AssistantDraft::{
+    conversation_id: "c", draft_id: "dm", response_key: "rm", revision: None,
+    source_message_ids: ["q-1", "external-q"], status: .Streaming, text: "Leaked", ui_json: None,
+  })
+  let pm_draft = project_point_session(before, [q1], [a1, mixed_draft])
+  debug_assert(pm_draft.mixed_pending && pm_draft.draft_text == "" && pm_draft.items.length() == 2 && pm_draft.items[1].id == "a-1", "mixed draft withheld after a1")
+
+  let a_mixed = ChatRow::Message(make_seq_assistant_msg("a-mix", 15L, "Private mixed", Some(["q-1", "external-q"])))
+  let pm_msg = project_point_session(before, [q1], [a1, a_mixed])
+  debug_assert(pm_msg.notice == Some(true) && pm_msg.items.length() == 2 && pm_msg.items[1].id == "a-1", "newer mixed reply sets notice and hides text")
+
+  let a_unknown = ChatRow::Message(make_seq_assistant_msg("a-unk", 16L, "Unknown source", None))
+  let pu_msg = project_point_session(before, [q1], [a1, a_unknown])
+  debug_assert(pu_msg.notice == Some(false) && pu_msg.items.length() == 2, "newer unknown reply sets missing-source notice")
+
+  // Newer exact reply (seq 20 > 15, 16) supersedes earlier mixed/unknown notices.
+  let p_recovered = project_point_session(before, [q1], [a1, a_mixed, a_unknown, a2])
+  debug_assert(p_recovered.notice is None && p_recovered.items.length() == 3 && p_recovered.items[2].id == "a-2", "newer exact reply clears earlier mixed/unknown notice")
+
+  // 5. Cross-round isolation:
+  // (a) Q2 mixed (seq=20) is NOT cleared by a late Q1 exact reply (seq=25); Q1's late reply still projects under Q1.
+  let q2_mix_msg = ChatRow::Message(make_seq_assistant_msg("a-q2-mix", 20L, "Mixed Q2", Some(["q-2", "ext"])))
+  let q1_late_after_mix = ChatRow::Message(make_seq_assistant_msg("a-q1-late2", 25L, "Late Q1 after Q2 mix", Some(["q-1"])))
+  let p_cross_mix = project_point_session(before, [q1, q2], [a1, a2, q2_mix_msg, q1_late_after_mix])
+  let cross_ids : Array[String] = []
+  for it in p_cross_mix.items { cross_ids.push(it.id) }
+  debug_assert(cross_ids == ["ask-0", "a-1", "a-2", "a-q1-late2", "ask-1"], "late Q1 lands under Q1 while Q2 mixed stays withheld: " + cross_ids.join(","))
+  debug_assert(p_cross_mix.notice == Some(true) && !p_cross_mix.awaiting, "late Q1 exact reply does not erase Q2 mixed notice")
+
+  // (b) An unknown-source message u-1 (seq=15) seen during Q1 (before Q1 finished with a-1 seq=16) does NOT pollute Q2.
+  let u1 = ChatRow::Message(make_seq_assistant_msg("u-1", 15L, "System chatter", None))
+  let a1_after_u1 = ChatRow::Message(make_seq_assistant_msg("a-1-ok", 16L, "Q1 ok", Some(["q-1"])))
+  let q2_after_u1 = PointQuestion::{ ui_id: "ask-1", text: "Second?", server_msg_id: Some("q-2"), before: point_before_snapshot([pre, u1, a1_after_u1]), before_max_seq: point_max_seq([pre, u1, a1_after_u1]) }
+  let p_q2_clean = project_point_session(before, [q1, q2_after_u1], [pre, u1, a1_after_u1])
+  debug_assert(p_q2_clean.notice is None && p_q2_clean.awaiting, "prior-round unknown message u-1 does not trigger missing_source on Q2")
+
+  // (c) Older paginated unknown-source assistant message U5 (seq=5, NOT in any before snapshot) arriving after Q2 (seq=20)
+  // never triggers missing_source or clears Q2's streaming draft (both with Q2 user row present and when folded/absent);
+  // a genuinely newer unknown-source message U21 (seq=21) still triggers missing_source.
+  let make_seq_user_msg = fn(id : String, seq : Int64, text : String) -> comma_protocol::SalixMessage {
+    let raw_str = "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]}"
+    let j = match json::parse(raw_str) { Ok(v) => v; Err(_) => panic("bad json") }
+    match comma_protocol::decode_message(j, "$") { Ok(m) => m; Err(_) => panic("bad msg") }
+  }
+  let q1_row = ChatRow::Message(make_seq_user_msg("q-1", 10L, "What is this?"))
+  let a1_12 = ChatRow::Message(make_seq_assistant_msg("a-12", 12L, "First answer", Some(["q-1"])))
+  let q2_row = ChatRow::Message(make_seq_user_msg("q-2", 20L, "Second?"))
+  let q2_hist = PointQuestion::{
+    ui_id: "ask-1",
+    text: "Second?",
+    server_msg_id: Some("q-2"),
+    before: point_before_snapshot([q1_row, a1_12]),
+    before_max_seq: point_max_seq([q1_row, a1_12]),
+  }
+  let q2_draft = ChatRow::Draft(comma_protocol::AssistantDraft::{
+    conversation_id: "c", draft_id: "dq2", response_key: "rq2", revision: None,
+    source_message_ids: ["q-2"], status: .Streaming, text: "Working on Q2...", ui_json: None,
+  })
+  let u5_old = ChatRow::Message(make_seq_assistant_msg("u-5", 5L, "Ancient unattributed", None))
+  let p_with_q2_row = project_point_session(before, [q1, q2_hist], [u5_old, q1_row, a1_12, q2_row, q2_draft])
+  debug_assert(p_with_q2_row.notice is None && p_with_q2_row.draft_text == "Working on Q2..." && p_with_q2_row.awaiting, "older backfilled U5 ignored with Q2 row present")
+  let p_without_q2_row = project_point_session(before, [q1, q2_hist], [u5_old, q1_row, a1_12, q2_draft])
+  debug_assert(p_without_q2_row.notice is None && p_without_q2_row.draft_text == "Working on Q2..." && p_without_q2_row.awaiting, "older backfilled U5 ignored even when Q2 row is folded")
+  let u21_new = ChatRow::Message(make_seq_assistant_msg("u-21", 21L, "New unattributed", None))
+  let p_with_u21 = project_point_session(before, [q1, q2_hist], [u5_old, q1_row, a1_12, q2_row, u21_new])
+  debug_assert(p_with_u21.notice == Some(false) && !p_with_u21.awaiting, "genuinely newer unknown U21 still triggers missing_source")
 }

@@ -1,0 +1,15 @@
+[package]
+name = "sql_db"
+version = "0.1.0"
+
+[dependencies]
+base_codec = { workspace = true }
+host_shim = { workspace = true }
+sqlite_ffi = { workspace = true }
+
+[link.test.windows]
+c_sources = [
+  "../host_shim/native/station_host.c",
+  "../host_shim/native/host_shell_test_stub.c",
+]
+libs = ["shell32", "kernel32"]

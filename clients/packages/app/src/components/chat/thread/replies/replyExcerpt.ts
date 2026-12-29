@@ -93,7 +93,9 @@ export function replyExcerpt(
   if (target.display && !text) {
     text = [
       ...target.display.quotes,
-      ...(target.display.texts ?? []).map((attached) => attached.text),
+      ...(target.display.texts ?? [])
+        .filter((attached) => attached.source !== "home_widget")
+        .map((attached) => attached.text),
     ].join(" ");
   }
   return (

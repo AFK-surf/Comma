@@ -1,0 +1,489 @@
+// Test-only JSONL probe for Salix connector wire parity (never in default-members or release bundles).
+// Reads one JSON object per line from `--input <path>` (or stdin) and writes one JSON result per line to stdout.
+// Emits explicit `data_kind` ("bytes" | "text" | "absent" | "none" | "error") so empty RawBytes,
+// Absent, and Error are never conflated.
+
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+
+fn hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else {
+    -1
+  }
+}
+
+fn hex_to_bytes(s : String) -> Result[Bytes, String] {
+  let n = s.length()
+  if (n & 1) != 0 {
+    return Err("odd hex length")
+  }
+  let out = Bytes::new(n / 2)
+  let mut i = 0
+  while i < n / 2 {
+    let hi = hex_val(s.code_unit_at(i * 2))
+    let lo = hex_val(s.code_unit_at(i * 2 + 1))
+    if hi < 0 || lo < 0 {
+      return Err("invalid hex character")
+    }
+    out[i] = ((hi << 4) | lo).to_byte()
+    i = i + 1
+  }
+  Ok(out)
+}
+
+fn hex_digit(v : Int) -> Byte {
+  if v < 10 {
+    (48 + v).to_byte()
+  } else {
+    (87 + v).to_byte()
+  }
+}
+
+fn bytes_to_hex(b : Bytes) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < b.length() {
+    let v = b[i].to_int() & 0xFF
+    sb.write_byte(hex_digit(v >> 4))
+    sb.write_byte(hex_digit(v & 15))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn get_str(obj : json::JsonValue, key : String) -> String {
+  match json::obj_get(obj, key) {
+    Option::Some(v) =>
+    match json::as_str(v) {
+      Option::Some(s) => s
+      Option::None => ""
+    }
+    Option::None => ""
+  }
+}
+
+fn get_bool(obj : json::JsonValue, key : String) -> Bool {
+  match json::obj_get(obj, key) {
+    Option::Some(v) =>
+    match json::as_bool(v) {
+      Option::Some(b) => b
+      Option::None => false
+    }
+    Option::None => false
+  }
+}
+
+fn stream_data_kind_label(stream : Option[host_runtime::StreamPayload]) -> String {
+  match stream {
+    Option::None => "none"
+    Option::Some(s) =>
+    match s.data {
+      host_runtime::StreamData::RawBytes(_) => "bytes"
+      host_runtime::StreamData::Text(_) => "text"
+      host_runtime::StreamData::Absent => "absent"
+    }
+  }
+}
+
+fn build_stream_payload(
+  stream_val : json::JsonValue,
+  data_kind : String,
+  bytes_hex : String,
+) -> Result[host_runtime::StreamPayload, String] {
+  let fields = match stream_val {
+    json::JsonValue::JObj(fs) => fs
+    _ => return Err("stream must be an object")
+  }
+  let mut channel : Option[String] = Option::None
+  let mut text_data = ""
+  let mut has_text_data = false
+  let mut eof : Option[Bool] = Option::None
+  let mut seq = host_runtime::StreamSeq::Absent
+  let extra : Array[json::JsonField] = []
+  let mut i = 0
+  while i < fields.length() {
+    let f = fields[i]
+    if f.key == "channel" {
+      match f.value {
+        json::JsonValue::JStr(s) => channel = Option::Some(s)
+        _ => extra.push(f)
+      }
+    } else if f.key == "data" {
+      match f.value {
+        json::JsonValue::JStr(s) => {
+          text_data = s
+          has_text_data = true
+        }
+        _ => ()
+      }
+    } else if f.key == "eof" {
+      match f.value {
+        json::JsonValue::JBool(b) => eof = Option::Some(b)
+        _ => extra.push(f)
+      }
+    } else if f.key == "seq" {
+      match f.value {
+        json::JsonValue::JInt(n) => seq = host_runtime::StreamSeq::Int(n)
+        json::JsonValue::JFloat(v) => seq = host_runtime::StreamSeq::Float(v)
+        _ => extra.push(f)
+      }
+    } else {
+      extra.push(f)
+    }
+    i = i + 1
+  }
+  let data = if data_kind == "bytes" {
+    match hex_to_bytes(bytes_hex) {
+      Ok(b) => host_runtime::StreamData::RawBytes(b)
+      Err(e) => return Err(e)
+    }
+  } else if data_kind == "text" {
+    host_runtime::StreamData::Text(text_data)
+  } else if data_kind == "absent" {
+    host_runtime::StreamData::Absent
+  } else if has_text_data {
+    host_runtime::StreamData::Text(text_data)
+  } else {
+    host_runtime::StreamData::Absent
+  }
+  Ok(host_runtime::StreamPayload::{
+    channel: channel,
+    data: data,
+    eof: eof,
+    seq: seq,
+    extra: extra,
+  })
+}
+
+fn build_connector_message(
+  msg_val : json::JsonValue,
+  data_kind : String,
+  bytes_hex : String,
+) -> Result[host_runtime::ConnectorMessage, String] {
+  let fields = match msg_val {
+    json::JsonValue::JObj(fs) => fs
+    _ => return Err("message must be a JSON object")
+  }
+  let mut stream_opt : Option[host_runtime::StreamPayload] = Option::None
+  let mut i = 0
+  while i < fields.length() {
+    if fields[i].key == "stream" {
+      match fields[i].value {
+        json::JsonValue::JObj(_) =>
+        match build_stream_payload(fields[i].value, data_kind, bytes_hex) {
+          Ok(sp) => stream_opt = Option::Some(sp)
+          Err(e) => return Err(e)
+        }
+        _ => ()
+      }
+    }
+    i = i + 1
+  }
+  Ok(host_runtime::connector_message(fields, stream_opt))
+}
+
+fn result_line(
+  case_id : String,
+  kind : String,
+  data_kind : String,
+  head : json::JsonValue,
+  frame_hex : String,
+  peer_hex : String,
+  bytes_hex : String,
+  error_class : String,
+) -> String {
+  host_runtime::stringify_ecma_json(
+    json::JsonValue::JObj([
+      json::field("case_id", json::JsonValue::JStr(case_id)),
+      json::field("kind", json::JsonValue::JStr(kind)),
+      json::field("data_kind", json::JsonValue::JStr(data_kind)),
+      json::field("head", head),
+      json::field("frame_hex", json::JsonValue::JStr(frame_hex)),
+      json::field("peer_hex", json::JsonValue::JStr(peer_hex)),
+      json::field("bytes_hex", json::JsonValue::JStr(bytes_hex)),
+      json::field("error_class", json::JsonValue::JStr(error_class)),
+    ]),
+  )
+}
+
+fn handle_case(line : String) -> String {
+  let doc = match json::parse(line) {
+    Ok(v) => v
+    Err(_) =>
+    return result_line("", "error", "error", json::JsonValue::JNull, "", "", "", "probe_input_invalid_json")
+  }
+  let case_id = get_str(doc, "case_id")
+  let op = get_str(doc, "op")
+  let data_kind = get_str(doc, "data_kind")
+  let bytes_hex = get_str(doc, "bytes_hex")
+  if op == "encode_message" {
+    let msg_val = match json::obj_get(doc, "message") {
+      Option::Some(v) => v
+      Option::None =>
+      return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "missing_message")
+    }
+    let msg = match build_connector_message(msg_val, data_kind, bytes_hex) {
+      Ok(m) => m
+      Err(_) =>
+      return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "invalid_message")
+    }
+    let head = host_runtime::encode_message(msg)
+    let raw = host_runtime::stringify_ecma_json(head)
+    return result_line(
+      case_id,
+      "text",
+      stream_data_kind_label(msg.stream),
+      head,
+      bytes_to_hex(raw.to_bytes()),
+      "",
+      "",
+      "",
+    )
+  }
+  if op == "encode_outgoing" {
+    let msg_val = match json::obj_get(doc, "message") {
+      Option::Some(v) => v
+      Option::None =>
+      return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "missing_message")
+    }
+    let msg = match build_connector_message(msg_val, data_kind, bytes_hex) {
+      Ok(m) => m
+      Err(_) =>
+      return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "invalid_message")
+    }
+    let can_bin = get_bool(doc, "can_send_binary")
+    let peer_bin = get_bool(doc, "peer_binary_streams")
+    match host_runtime::encode_outgoing(msg, can_bin, peer_bin) {
+      host_runtime::OutgoingFrame::Text(txt) => {
+        let parsed = match json::parse(txt) {
+          Ok(v) => v
+          Err(_) => json::JsonValue::JNull
+        }
+        return result_line(
+          case_id,
+          "text",
+          stream_data_kind_label(msg.stream),
+          parsed,
+          bytes_to_hex(txt.to_bytes()),
+          "",
+          "",
+          "",
+        )
+      }
+      host_runtime::OutgoingFrame::Binary(bin) =>
+      match host_runtime::decode_binary(bin) {
+        host_runtime::BinaryDecodeResult::Stream(dec) => {
+          let tail_hex = match dec.stream {
+            Option::Some(s) =>
+            match s.data {
+              host_runtime::StreamData::RawBytes(raw) => bytes_to_hex(raw)
+              _ => ""
+            }
+            Option::None => ""
+          }
+          return result_line(
+            case_id,
+            "binary",
+            stream_data_kind_label(dec.stream),
+            host_runtime::decoded_head_json(dec),
+            bytes_to_hex(bin),
+            "",
+            tail_hex,
+            "",
+          )
+        }
+        _ => return result_line(case_id, "binary", "none", json::JsonValue::JNull, bytes_to_hex(bin), "", "", "")
+      }
+    }
+  }
+  if op == "decode_binary" {
+    let frame_hex = get_str(doc, "frame_hex")
+    let frame = match hex_to_bytes(frame_hex) {
+      Ok(b) => b
+      Err(_) =>
+      return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "invalid_frame_hex")
+    }
+    match host_runtime::decode_binary(frame) {
+      host_runtime::BinaryDecodeResult::Stream(dec) => {
+        let tail_hex = match dec.stream {
+          Option::Some(s) =>
+          match s.data {
+            host_runtime::StreamData::RawBytes(raw) => bytes_to_hex(raw)
+            _ => ""
+          }
+          Option::None => ""
+        }
+        return result_line(
+          case_id,
+          "stream",
+          stream_data_kind_label(dec.stream),
+          host_runtime::decoded_head_json(dec),
+          "",
+          "",
+          tail_hex,
+          "",
+        )
+      }
+      host_runtime::BinaryDecodeResult::Relay(peer, payload) =>
+      return result_line(
+        case_id,
+        "relay",
+        "bytes",
+        json::JsonValue::JNull,
+        "",
+        bytes_to_hex(peer),
+        bytes_to_hex(payload),
+        "",
+      )
+      host_runtime::BinaryDecodeResult::Ignored(reason) =>
+      return result_line(case_id, "ignored", "none", json::JsonValue::JNull, "", "", "", reason)
+      host_runtime::BinaryDecodeResult::InvalidJson(_) =>
+      return result_line(case_id, "invalid_json", "error", json::JsonValue::JNull, "", "", "", "invalid_json")
+    }
+  }
+  if op == "decode_text" {
+    let text = match json::obj_get(doc, "text") {
+      Option::Some(json::JsonValue::JStr(s)) => s
+      _ => {
+        let frame_hex = get_str(doc, "frame_hex")
+        match hex_to_bytes(frame_hex) {
+          Ok(b) => b.view(0, b.length()).to_string()
+          Err(_) =>
+          return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "invalid_text_input")
+        }
+      }
+    }
+    match host_runtime::decode_text(text) {
+      Ok(dec) =>
+      return result_line(
+        case_id,
+        "text",
+        stream_data_kind_label(dec.stream),
+        host_runtime::decoded_head_json(dec),
+        "",
+        "",
+        "",
+        "",
+      )
+      Err(_) =>
+      return result_line(case_id, "invalid_json", "error", json::JsonValue::JNull, "", "", "", "invalid_json")
+    }
+  }
+  if op == "encode_relay" {
+    let peer_hex = get_str(doc, "peer_hex")
+    let peer = match hex_to_bytes(peer_hex) {
+      Ok(b) => b
+      Err(_) =>
+      return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "invalid_peer_hex")
+    }
+    let payload = match hex_to_bytes(bytes_hex) {
+      Ok(b) => b
+      Err(_) =>
+      return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "invalid_bytes_hex")
+    }
+    match host_runtime::encode_relay(peer, payload) {
+      Ok(frame) =>
+      return result_line(
+        case_id,
+        "binary",
+        "bytes",
+        json::JsonValue::JNull,
+        bytes_to_hex(frame),
+        bytes_to_hex(peer),
+        bytes_to_hex(payload),
+        "",
+      )
+      Err(_) =>
+      return result_line(
+        case_id,
+        "error",
+        "error",
+        json::JsonValue::JNull,
+        "",
+        "",
+        "",
+        "invalid_relay_peer_length",
+      )
+    }
+  }
+  if op == "stream_bytes" {
+    let stream_val = match json::obj_get(doc, "message") {
+      Option::Some(m) =>
+      match json::obj_get(m, "stream") {
+        Option::Some(sv) => sv
+        Option::None => json::JsonValue::JObj([])
+      }
+      Option::None => json::JsonValue::JObj([])
+    }
+    let sp = match build_stream_payload(stream_val, data_kind, bytes_hex) {
+      Ok(s) => s
+      Err(_) =>
+      return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "invalid_stream")
+    }
+    match host_runtime::stream_bytes(sp) {
+      Ok(b) =>
+      return result_line(case_id, "bytes", "bytes", json::JsonValue::JNull, "", "", bytes_to_hex(b), "")
+      Err(_) =>
+      return result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "invalid_base64")
+    }
+  }
+  result_line(case_id, "error", "error", json::JsonValue::JNull, "", "", "", "unknown_op")
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  let mut input_path = ""
+  let mut i = 1
+  while i + 1 < args.length() {
+    if args[i] == "--input" {
+      input_path = args[i + 1]
+      break
+    }
+    i = i + 1
+  }
+  let raw = if input_path.length() > 0 {
+    match fs::read_to_string(w, input_path) {
+      Ok(s) => s
+      Err(e) => {
+        let _ = os::stderr_write_str(w, "connector_wire_probe: failed to read input: " + e.message + "\n")
+        return 2
+      }
+    }
+  } else {
+    match os::stdin_read_all_bytes(w) {
+      Ok(b) => b.view(0, b.length()).to_string()
+      Err(e) => {
+        let _ = os::stderr_write_str(w, "connector_wire_probe: failed to read stdin: " + e.message + "\n")
+        return 2
+      }
+    }
+  }
+  let out_sb = StringBuilder::new()
+  for raw_line in raw.split("\n") {
+    let line = if raw_line.ends_with("\r") {
+      raw_line.slice(0, raw_line.length() - 1)
+    } else {
+      raw_line
+    }
+    if line.trim().length() == 0 {
+      continue
+    }
+    out_sb.write_string(handle_case(line))
+    out_sb.write_string("\n")
+  }
+  match os::stdout_write_str(w, out_sb.to_string()) {
+    Ok(_) => 0
+    Err(e) => {
+      let _ = os::stderr_write_str(w, "connector_wire_probe: failed to write stdout: " + e.message + "\n")
+      return 2
+    }
+  }
+}

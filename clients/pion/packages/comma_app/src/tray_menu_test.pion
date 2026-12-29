@@ -692,15 +692,19 @@ test "tray: Quit shows ⌘Q on the Mac and no shortcut on Windows, where Ctrl+Q 
   debug_assert(hint(win) == "", "Windows: none: \{hint(win)}")
 }
 
-test "point_ask: the signed-in Mac menu dispatches the third action" {
+test "point_ask: signed-in macOS and Windows menus dispatch the third action, not Linux or signed-out" {
   let m = tray_test_model()
   debug_assert(!tray_menu_snapshot(m,tray_test_extras()).row_ids.contains("action:point-ask"),"off by default")
   let on = TrayMenuExtras::{ ..tray_test_extras(), point_to_ask_enabled: true }
   let win = comma_app_state::AppModel::new(route=.Home, platform=.Windows)
+  let linux = comma_app_state::AppModel::new(route=.Home, platform=.Linux)
   let login = comma_app_state::AppModel::new(route=.Login, platform=.MacOS)
-  for other in [win,login] {
-    debug_assert(!tray_menu_snapshot(other,on).row_ids.contains("action:point-ask"),"only signed-in Mac")
+  let win_login = comma_app_state::AppModel::new(route=.Login, platform=.Windows)
+  for other in [linux, login, win_login] {
+    debug_assert(!tray_menu_snapshot(other,on).row_ids.contains("action:point-ask"),"only signed-in macOS and Windows")
   }
+  let win_order = tray_menu_snapshot(win, TrayMenuExtras::{ ..on, point_to_ask_hint: "Ctrl+Alt+Space" }).row_ids
+  debug_assert(win_order[2] == "action:point-ask", "Windows signed-in tray includes Point to Ask as third action")
   let order = tray_menu_snapshot(m,on).row_ids
   debug_assert(order[2] == "action:point-ask","third action")
   let rest : Array[String] = []

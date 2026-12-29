@@ -794,7 +794,7 @@ test "Chat Activity: Pion Task elapsed timer ticks every 1s past 5s and Task bub
     reply: comma_app_state::ReplyWait::NotAwaited,
   }])
   let (t, _) = cas_tester(m)
-  t.run_for(4000.0)
+  t.run_for(3200.0)
   debug_assert(t.query(view::Role::Status, label=long_goal) is Some(_), "at 4s no elapsed suffix")
   t.run_for(1200.0)
   debug_assert(t.query(view::Role::Status, label=long_goal + " · 5s") is Some(_), "at 5s shows · 5s")

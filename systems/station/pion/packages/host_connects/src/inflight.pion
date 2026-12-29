@@ -1,0 +1,387 @@
+import "host_runtime"
+import "json"
+import "websocket"
+
+pub let REQUEST_REPLAY_TTL_MS : Int64 = 120000L
+pub let REQUEST_REPLAY_MAX_ENTRIES : Int = 256
+pub let REQUEST_REPLAY_MAX_BYTES : Int64 = 33554432L
+
+/// Requests whose reply belongs strictly to one connection (streams, tunnels) are never rebound
+/// or cached in the replay table, mirroring `systems/station/src/connector/request-operations.ts:recoverableRequest`.
+pub fn is_stream_non_recoverable_method(method : String) -> Bool {
+  method == "read_stream" ||
+  method == "read_ref" ||
+  method == "write_stream" ||
+  method == "meeting_artifact_read" ||
+  method == "lan_tcp_dial"
+}
+
+pub struct RequestOp {
+  pub id : String
+  pub fingerprint : String
+  pub recoverable : Bool
+  pub origin_gen : Int64
+  pub mut target_gen : Int64
+  pub mut done : Bool
+  pub mut completed_at_ms : Int64
+  pub mut reply_json : Option[String]
+  pub mut reply_bytes : Int64
+}
+
+/// Mirror `connector.ts:795-796` and `request-operations.ts:recoverableRequest`:
+/// stream/tunnel RPCs and non-`act` `live_control` RPCs (`open`, `frame_req`, `heartbeat`,
+/// `cancel_act`, `close`) are strictly scoped to a single connection generation and must never
+/// replay across reconnects.
+pub fn is_recoverable_request(method : String, params : json::JsonValue) -> Bool {
+  if is_stream_non_recoverable_method(method) {
+    return false
+  }
+  if method != "live_control" {
+    return true
+  }
+  match params {
+    json::JsonValue::JObj(entries) => {
+      let mut op_val = ""
+      for e in entries {
+        if e.key == "op" {
+          match e.value {
+            json::JsonValue::JStr(s) => op_val = s
+            _ => op_val = ""
+          }
+        }
+      }
+      op_val == "act"
+    }
+    _ => false
+  }
+}
+
+fn inflight_op_key(recoverable : Bool, conn_gen : Int64, id : String) -> String {
+  if recoverable {
+    id
+  } else {
+    conn_gen.to_string() + "\u{0}" + id
+  }
+}
+
+pub enum BindOutcome {
+  /// New operation admitted: carries the exact opaque registry key to pass to `complete`.
+  Execute(String)
+  /// Operation already in flight with identical fingerprint: rebound to new `conn_gen`.
+  Rebound
+  /// Operation already completed with identical fingerprint (or rejected for fingerprint conflict): reply immediately.
+  Reply(String)
+  /// Request capacity exhausted.
+  Overload
+}
+
+pub struct CompleteOutcome {
+  pub deliver_gen : Int64
+  pub reply_json : String
+}
+
+/// Canonical deterministic JSON serialization with sorted object keys for request fingerprinting.
+pub fn canonical_json(v : json::JsonValue) -> String {
+  match v {
+    json::JsonValue::JObj(entries) => {
+      // Deduplicate keeping last value per key, then sort lexicographically by key.
+      let dedup : Array[json::JsonField] = []
+      for entry in entries {
+        let mut found = false
+        let mut i = 0
+        while i < dedup.length() {
+          if dedup[i].key == entry.key {
+            dedup[i] = entry
+            found = true
+            break
+          }
+          i = i + 1
+        }
+        if !found {
+          dedup.push(entry)
+        }
+      }
+      // Insertion sort by key (deterministic, small object fanout).
+      let mut i = 1
+      while i < dedup.length() {
+        let cur = dedup[i]
+        let mut j = i - 1
+        while j >= 0 && dedup[j].key > cur.key {
+          dedup[j + 1] = dedup[j]
+          j = j - 1
+        }
+        dedup[j + 1] = cur
+        i = i + 1
+      }
+      let sb = StringBuilder::new()
+      sb.write_char('{')
+      let mut k = 0
+      while k < dedup.length() {
+        if k > 0 {
+          sb.write_char(',')
+        }
+        sb.write_string(host_runtime::stringify_ecma_json(json::JsonValue::JStr(dedup[k].key)))
+        sb.write_char(':')
+        sb.write_string(canonical_json(dedup[k].value))
+        k = k + 1
+      }
+      sb.write_char('}')
+      sb.to_string()
+    }
+    json::JsonValue::JArr(items) => {
+      let sb = StringBuilder::new()
+      sb.write_char('[')
+      let mut i = 0
+      while i < items.length() {
+        if i > 0 {
+          sb.write_char(',')
+        }
+        sb.write_string(canonical_json(items[i]))
+        i = i + 1
+      }
+      sb.write_char(']')
+      sb.to_string()
+    }
+    _ => host_runtime::stringify_ecma_json(v)
+  }
+}
+
+fn bytes_to_hex_lower(b : Bytes) -> String {
+  let digits = "0123456789abcdef".to_bytes()
+  let out = Bytes::new(b.length() * 2)
+  let mut i = 0
+  while i < b.length() {
+    let v = b[i].to_int() & 0xFF
+    out[2 * i] = digits[v / 16]
+    out[2 * i + 1] = digits[v % 16]
+    i = i + 1
+  }
+  out.to_string()
+}
+
+/// Fixed-length 40-char cryptographic digest of `method + "\0" + canonical_json(params)`.
+/// Never retains arbitrarily large raw parameter payloads inside the inflight table.
+pub fn request_fingerprint(method : String, params : json::JsonValue) -> String {
+  let preimage = (method + "\u{0}" + canonical_json(params)).to_bytes()
+  bytes_to_hex_lower(websocket::sha1(preimage))
+}
+
+/// Generation-fenced in-flight & completed request tracker with 256-entry, 120s TTL,
+/// and 32 MiB response byte budget (mirroring `systems/station/src/connector/request-operations.ts`).
+pub struct InflightTable {
+  pub max_concurrent : Int
+  pub max_replay_bytes : Int64
+  pub mut active_slots : Int
+  pub mut active_gen : Int64
+  pub mut replay_bytes : Int64
+  pub ops : Map[String, RequestOp]
+}
+
+pub fn inflight_table_new(max_concurrent : Int) -> InflightTable {
+  inflight_table_with_budget(max_concurrent, REQUEST_REPLAY_MAX_BYTES)
+}
+
+pub fn inflight_table_with_budget(max_concurrent : Int, max_replay_bytes : Int64) -> InflightTable {
+  InflightTable::{
+    max_concurrent: if max_concurrent <= 0 { MAX_CONCURRENT_REQUESTS } else { max_concurrent },
+    max_replay_bytes: if max_replay_bytes <= 0L { REQUEST_REPLAY_MAX_BYTES } else { max_replay_bytes },
+    active_slots: 0,
+    active_gen: 0L,
+    replay_bytes: 0L,
+    ops: Map::new(),
+  }
+}
+
+/// Advance active connection generation (fences all prior connections from delivering late replies)
+/// and evicts completed non-recoverable requests (`live_control` ops other than `act`).
+pub fn InflightTable::set_active_generation(self : InflightTable, next_gen : Int64) -> Unit {
+  self.active_gen = next_gen
+  let stale : Array[(String, Int64)] = []
+  for key in self.ops.keys() {
+    match self.ops.get(key) {
+      Some(op) if !op.recoverable && op.done && op.origin_gen != next_gen => {
+        stale.push((key, op.reply_bytes))
+      }
+      _ => ()
+    }
+  }
+  for item in stale {
+    self.remove_op(item.0, item.1)
+  }
+}
+
+fn InflightTable::remove_op(self : InflightTable, id : String, op_bytes : Int64) -> Unit {
+  let _ = self.ops.remove(id)
+  if self.replay_bytes > op_bytes {
+    self.replay_bytes = self.replay_bytes - op_bytes
+  } else {
+    self.replay_bytes = 0L
+  }
+}
+
+fn InflightTable::prune(self : InflightTable, now_ms : Int64, keep_id : String) -> Unit {
+  let expired : Array[(String, Int64)] = []
+  let mut completed_count = 0
+  for id in self.ops.keys() {
+    match self.ops.get(id) {
+      Some(op) if op.done => {
+        if id != keep_id && now_ms - op.completed_at_ms >= REQUEST_REPLAY_TTL_MS {
+          expired.push((id, op.reply_bytes))
+        } else {
+          completed_count = completed_count + 1
+        }
+      }
+      _ => ()
+    }
+  }
+  for item in expired {
+    self.remove_op(item.0, item.1)
+  }
+  while self.replay_bytes > self.max_replay_bytes || completed_count > REQUEST_REPLAY_MAX_ENTRIES {
+    let mut oldest_id = ""
+    let mut oldest_at = 0L
+    let mut oldest_bytes = 0L
+    let mut found = false
+    for id in self.ops.keys() {
+      if id == keep_id {
+        continue
+      }
+      match self.ops.get(id) {
+        Some(op) if op.done => {
+          if !found || op.completed_at_ms < oldest_at {
+            oldest_id = id
+            oldest_at = op.completed_at_ms
+            oldest_bytes = op.reply_bytes
+            found = true
+          }
+        }
+        _ => ()
+      }
+    }
+    if !found {
+      break
+    }
+    self.remove_op(oldest_id, oldest_bytes)
+    completed_count = completed_count - 1
+  }
+}
+
+/// Bind an incoming request on `conn_gen`.
+pub fn InflightTable::bind(
+  self : InflightTable,
+  conn_gen : Int64,
+  id : String,
+  method : String,
+  params : json::JsonValue,
+  now_ms : Int64,
+) -> BindOutcome {
+  self.prune(now_ms, "")
+  if id == "" || is_stream_non_recoverable_method(method) {
+    if self.active_slots >= self.max_concurrent {
+      return BindOutcome::Overload
+    }
+    self.active_slots = self.active_slots + 1
+    return BindOutcome::Execute("")
+  }
+  let recoverable = is_recoverable_request(method, params)
+  let key = inflight_op_key(recoverable, conn_gen, id)
+  let fp = request_fingerprint(method, params)
+  match self.ops.get(key) {
+    Some(existing) => {
+      if existing.fingerprint != fp {
+        return BindOutcome::Reply(
+          host_runtime::encode_message_json(
+            host_runtime::error_message(id, "request id reused with different method or params"),
+          ),
+        )
+      }
+      if existing.done {
+        match existing.reply_json {
+          Some(r) => return BindOutcome::Reply(r)
+          None => ()
+        }
+      }
+      // Still running: rebind delivery target to current connection generation without re-executing.
+      existing.target_gen = conn_gen
+      BindOutcome::Rebound
+    }
+    None => {
+      if self.active_slots >= self.max_concurrent {
+        return BindOutcome::Overload
+      }
+      self.active_slots = self.active_slots + 1
+      self.ops.set(
+        key,
+        RequestOp::{
+          id: id,
+          fingerprint: fp,
+          recoverable: recoverable,
+          origin_gen: conn_gen,
+          target_gen: conn_gen,
+          done: false,
+          completed_at_ms: 0L,
+          reply_json: None,
+          reply_bytes: 0L,
+        },
+      )
+      BindOutcome::Execute(key)
+    }
+  }
+}
+
+/// Complete an operation using the exact opaque `op_key` returned by `BindOutcome::Execute(op_key)`,
+/// enforce the per-reply / total 32 MiB replay cache budget, and return `Some(CompleteOutcome)` ONLY
+/// when its target generation still matches `self.active_gen`.
+pub fn InflightTable::complete(
+  self : InflightTable,
+  op_key : String,
+  origin_gen : Int64,
+  method : String,
+  reply_json : String,
+  now_ms : Int64,
+) -> Option[CompleteOutcome] {
+  if self.active_slots > 0 {
+    self.active_slots = self.active_slots - 1
+  }
+  if op_key == "" {
+    if origin_gen == self.active_gen {
+      return Some(CompleteOutcome::{ deliver_gen: origin_gen, reply_json: reply_json })
+    }
+    return None
+  }
+  match self.ops.get(op_key) {
+    None => None
+    Some(op) => {
+      if op.done || op.origin_gen != origin_gen {
+        return None
+      }
+      if !op.recoverable && op.target_gen != self.active_gen {
+        let _ = self.ops.remove(op_key)
+        return None
+      }
+      let raw_len = reply_json.length().to_int64()
+      let stored = if raw_len > self.max_replay_bytes {
+        host_runtime::encode_message_json(
+          host_runtime::error_message(op.id, method + ": response exceeds station replay limit"),
+        )
+      } else {
+        reply_json
+      }
+      let stored_len = if stored.length() > 0 { stored.length().to_int64() } else { 1L }
+      op.done = true
+      op.completed_at_ms = now_ms
+      op.reply_json = Some(stored)
+      op.reply_bytes = stored_len
+      self.replay_bytes = self.replay_bytes + stored_len
+      let target = op.target_gen
+      self.prune(now_ms, op_key)
+      if target == self.active_gen {
+        Some(CompleteOutcome::{ deliver_gen: target, reply_json: stored })
+      } else {
+        // Generation superseded: reply is cached for idempotent reconnect replay (recoverable ops only),
+        // never leaked onto the newer connection unless rebound/retried.
+        None
+      }
+    }
+  }
+}

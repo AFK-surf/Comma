@@ -97,6 +97,49 @@ defmodule SalixWeb.TwilioClient do
     end
   end
 
+  @doc """
+  The account's prepaid balance from the Balance API:
+  `{:ok, {currency, balance}}` with the lowercase ISO currency.
+  """
+  @spec balance(map()) :: {:ok, {String.t(), float()}} | {:error, error()}
+  def balance(settings) do
+    if account_configured?(settings) do
+      account = settings["twilio_account_sid"]
+      auth = account <> ":" <> settings["twilio_auth_token"]
+
+      url =
+        api_base_url() <>
+          "/2010-04-01/Accounts/" <>
+          URI.encode(account, &URI.char_unreserved?/1) <> "/Balance.json"
+
+      case Req.get(url,
+             auth: {:basic, auth},
+             receive_timeout: @timeout_ms,
+             connect_options: [timeout: @timeout_ms],
+             retry: false
+           ) do
+        {:ok, %Req.Response{status: 200, body: %{"balance" => balance, "currency" => currency}}}
+        when is_binary(balance) and is_binary(currency) ->
+          case Float.parse(String.trim(balance)) do
+            {value, ""} -> {:ok, {String.downcase(currency), value}}
+            _ -> {:error, {:unavailable, "twilio returned an invalid balance"}}
+          end
+
+        {:ok, %Req.Response{status: 200}} ->
+          {:error, {:unavailable, "twilio returned an invalid balance"}}
+
+        {:ok, %Req.Response{status: status, body: body}} ->
+          report_twilio_refusal(status, body)
+          {:error, status_error(status, "")}
+
+        {:error, _exception} ->
+          {:error, {:unavailable, "twilio unreachable"}}
+      end
+    else
+      {:error, :not_configured}
+    end
+  end
+
   defp verify_url(settings, resource) do
     verify_base_url() <>
       "/v2/Services/" <>
@@ -120,6 +163,7 @@ defmodule SalixWeb.TwilioClient do
       {:ok, %Req.Response{status: status, body: body}} ->
         message = if is_map(body), do: to_string(body["message"] || ""), else: ""
         Logger.warning("twilio request failed status=#{status} message=#{inspect(message)}")
+        report_twilio_refusal(status, body)
         {:error, status_error(status, message)}
 
       {:error, exception} ->
@@ -127,6 +171,12 @@ defmodule SalixWeb.TwilioClient do
         {:error, {:unavailable, "twilio unreachable"}}
     end
   end
+
+  defp report_twilio_refusal(status, %{"code" => 20005}),
+    do: SalixAgent.PlatformServiceAccount.report_reason("twilio", "quota_exhausted", status)
+
+  defp report_twilio_refusal(status, body),
+    do: SalixAgent.PlatformServiceAccount.report("twilio", status, body)
 
   defp status_error(429, _message), do: :rate_limited
   defp status_error(404, message), do: {:not_found, message}

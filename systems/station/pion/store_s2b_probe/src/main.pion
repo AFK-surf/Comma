@@ -1,0 +1,595 @@
+// Test-only JSONL probe for Wave S2b `station_store` Node<->Pion bidirectional parity.
+// Never in default-members or release bundles.
+// Reads one JSON command per line from `--input <path>` (or stdin) and writes one JSON result per line to stdout.
+
+import "base_codec"
+import "fs"
+import "os"
+import "station_store"
+
+fn req_str(obj : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn opt_str(obj : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn req_bool(obj : base_codec::Json, key : String, fallback : Bool) -> Bool {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => fallback
+  }
+}
+
+fn opt_bool(obj : base_codec::Json, key : String) -> Option[Bool] {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Bool(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn req_i64(obj : base_codec::Json, key : String, fallback : Int64) -> Int64 {
+  match station_store::json_opt_i64(obj, key) {
+    Some(v) => v
+    None => fallback
+  }
+}
+
+fn opt_str_array(obj : base_codec::Json, key : String) -> Option[Array[String]] {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Arr(items)) => {
+      let out : Array[String] = []
+      for i in 0..<items.length() {
+        match items[i] {
+          base_codec::Json::Str(s) => out.push(s)
+          _ => ()
+        }
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+fn req_str_array(obj : base_codec::Json, key : String) -> Array[String] {
+  match opt_str_array(obj, key) {
+    Some(xs) => xs
+    None => []
+  }
+}
+
+fn parse_attachments_arg(obj : base_codec::Json) -> Result[Array[station_store::Attachment], station_store::StoreError] {
+  let out : Array[station_store::Attachment] = []
+  match base_codec::json_get(obj, "attachments") {
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        out.push(station_store::parse_attachment(items[i])?)
+      }
+    }
+    _ => ()
+  }
+  Ok(out)
+}
+
+fn parse_quotes_arg(obj : base_codec::Json) -> Result[Array[station_store::Quote], station_store::StoreError] {
+  let out : Array[station_store::Quote] = []
+  match base_codec::json_get(obj, "quotes") {
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        out.push(station_store::parse_quote(items[i])?)
+      }
+    }
+    _ => ()
+  }
+  Ok(out)
+}
+
+fn ok_json(extra : Array[(String, base_codec::Json)]) -> String {
+  let fields : Array[(String, base_codec::Json)] = [("ok", base_codec::json_bool(true))]
+  for i in 0..<extra.length() {
+    fields.push(extra[i])
+  }
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+
+fn err_json(code : String, message : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("ok", base_codec::json_bool(false)),
+      ("code", base_codec::json_str(code)),
+      ("message", base_codec::json_str(message)),
+    ]),
+  )
+}
+
+fn entries_to_json_arr(entries : Array[station_store::EntryRow]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for i in 0..<entries.length() {
+    out.push(station_store::entry_json(entries[i]))
+  }
+  base_codec::json_arr(out)
+}
+
+fn messages_to_json_arr(msgs : Array[station_store::MessageRow]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for i in 0..<msgs.length() {
+    out.push(station_store::message_to_json(msgs[i]))
+  }
+  base_codec::json_arr(out)
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  let mut input_path = ""
+  let mut i = 1
+  while i + 1 < args.length() {
+    if args[i] == "--input" {
+      input_path = args[i + 1]
+      break
+    }
+    i = i + 1
+  }
+  let raw = if input_path.length() > 0 {
+    match fs::read_to_string(w, input_path) {
+      Ok(s) => s
+      Err(e) => {
+        let _ = os::stderr_write_str(w, "store_s2b_probe: failed to read input: " + e.message + "\n")
+        return 2
+      }
+    }
+  } else {
+    match os::stdin_read_all_bytes(w) {
+      Ok(b) => b.view(0, b.length()).to_string()
+      Err(e) => {
+        let _ = os::stderr_write_str(w, "store_s2b_probe: failed to read stdin: " + e.message + "\n")
+        return 2
+      }
+    }
+  }
+
+  let clock_box : Array[Int64] = [1700000000000L]
+  let stores : Map[String, station_store::Store] = Map::new()
+  let out_sb = StringBuilder::new()
+
+  for raw_line in raw.split("\n") {
+    let line = if raw_line.ends_with("\r") {
+      raw_line.slice(0, raw_line.length() - 1)
+    } else {
+      raw_line
+    }
+    if line.trim().length() == 0 {
+      continue
+    }
+    let doc = match base_codec::json_parse(line) {
+      base_codec::JsonParseResult::Ok(j) => j
+      base_codec::JsonParseResult::Err(msg) => {
+        out_sb.write_string(err_json("invalid_json", msg) + "\n")
+        continue
+      }
+    }
+    let op = req_str(doc, "op")
+    let handle = match opt_str(doc, "handle") {
+      Some(h) if h.length() > 0 => h
+      _ => "default"
+    }
+    let reply = if op == "set_now" {
+      clock_box[0] = req_i64(doc, "now_ms", clock_box[0])
+      ok_json([("nowMs", base_codec::json_int64(clock_box[0]))])
+    } else if op == "open" {
+      match stores.get(handle) {
+        Some(prev) => {
+          prev.close(w)
+          let _ = stores.remove(handle)
+        }
+        None => ()
+      }
+      match station_store::json_opt_i64(doc, "now_ms") {
+        Some(t) => clock_box[0] = t
+        None => ()
+      }
+      let path = req_str(doc, "path")
+      let arch = opt_str(doc, "archive_dir")
+      match station_store::Store::open(w, path, arch, fn() -> Int64 { clock_box[0] }) {
+        Ok(s) => {
+          let ad = s.archive_dir()
+          stores.set(handle, s)
+          ok_json([("archiveDir", base_codec::json_str(ad))])
+        }
+        Err(e) => err_json(e.code, e.message)
+      }
+    } else if op == "close" {
+      match stores.get(handle) {
+        Some(prev) => {
+          prev.close(w)
+          let _ = stores.remove(handle)
+        }
+        None => ()
+      }
+      ok_json([])
+    } else if op == "write_archive" {
+      let path = req_str(doc, "path")
+      let items : Array[station_store::EntryRow] = []
+      let mut parse_err : Option[station_store::StoreError] = None
+      match base_codec::json_get(doc, "entries") {
+        Some(base_codec::Json::Arr(arr)) => {
+          for j in 0..<arr.length() {
+            match station_store::archived_entry(arr[j]) {
+              Ok(ent) => items.push(ent)
+              Err(e) => {
+                parse_err = Some(e)
+                break
+              }
+            }
+          }
+        }
+        _ => parse_err = Some(station_store::store_err("invalid_args", "entries must be array"))
+      }
+      match parse_err {
+        Some(e) => err_json(e.code, e.message)
+        None => {
+          let txt = station_store::archive_text(items)
+          match station_store::write_compressed(w, path, txt) {
+            Ok(_) => ok_json([("jsonl", base_codec::json_str(txt))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        }
+      }
+    } else if op == "read_archive" {
+      let path = req_str(doc, "path")
+      match station_store::read_archive(w, path) {
+        Ok(entries) =>
+        ok_json([
+          ("entries", entries_to_json_arr(entries)),
+          ("jsonl", base_codec::json_str(station_store::archive_text(entries))),
+        ])
+        Err(e) => err_json(e.code, e.message)
+      }
+    } else if op == "read_archive_backwards" {
+      let path = req_str(doc, "path")
+      let before_n = req_i64(doc, "before_n", station_store::I64_MAX)
+      let max_decode = req_i64(doc, "max_decode", 50L).to_int()
+      match station_store::read_archive_backwards(w, path, before_n, max_decode) {
+        Ok(page) =>
+        ok_json([
+          ("entries", entries_to_json_arr(page.entries)),
+          ("decoded", base_codec::json_int(page.decoded)),
+          ("exhausted", base_codec::json_bool(page.exhausted)),
+          (
+            "scannedMinN",
+            match page.scanned_min_n {
+              Some(n) => base_codec::json_int64(n)
+              None => base_codec::json_null()
+            },
+          ),
+        ])
+        Err(e) => err_json(e.code, e.message)
+      }
+    } else if op == "path_exists" {
+      let exists = match fs::try_stat(w, req_str(doc, "path")) {
+        Ok(Some(_)) => true
+        _ => false
+      }
+      ok_json([("exists", base_codec::json_bool(exists))])
+    } else if op == "arrival_target_slots" {
+      let slots = station_store::arrival_target_slots(base_codec::json_get(doc, "message"))
+      ok_json([("slots", station_store::str_array_to_json(slots))])
+    } else {
+      match stores.get(handle) {
+        None => err_json("no_store", "store is not open")
+        Some(s) =>
+        if op == "insert_session" {
+          let ns = station_store::NewSession::{
+            key: req_str(doc, "key"),
+            connect: req_str(doc, "connect"),
+            session_scope: opt_str(doc, "scope"),
+            title: opt_str(doc, "title"),
+            created_by: opt_str(doc, "createdBy"),
+            runtime: req_str(doc, "runtime"),
+            profile: req_str(doc, "profile"),
+            profile_pinned: req_bool(doc, "profilePinned", false),
+            model: opt_str(doc, "model"),
+            effort: opt_str(doc, "effort"),
+            fast: opt_bool(doc, "fast"),
+            workspace: req_str(doc, "workspace"),
+            cwd: opt_str(doc, "cwd"),
+            runtime_session_id: opt_str(doc, "runtimeSessionId"),
+            token: req_str(doc, "token"),
+            created_at: req_i64(doc, "createdAt", clock_box[0]),
+            last_active_at: req_i64(doc, "lastActiveAt", clock_box[0]),
+            host: opt_str(doc, "host"),
+          }
+          match s.insert_session(ns) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "get_session" {
+          match s.get_session(req_str(doc, "key")) {
+            Ok(Some(row)) => ok_json([("session", station_store::session_to_json(row))])
+            Ok(None) => ok_json([("session", base_codec::json_null())])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "session_by_token" {
+          match s.session_by_token(req_str(doc, "token")) {
+            Ok(Some(row)) => ok_json([("session", station_store::session_to_json(row))])
+            Ok(None) => ok_json([("session", base_codec::json_null())])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "list_sessions" {
+          match s.list_sessions() {
+            Ok(rows) => {
+              let arr : Array[base_codec::Json] = []
+              for j in 0..<rows.length() {
+                arr.push(station_store::session_to_json(rows[j]))
+              }
+              ok_json([("sessions", base_codec::json_arr(arr))])
+            }
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "set_session_profile" {
+          match s.set_session_profile(req_str(doc, "key"), req_str(doc, "profile"), req_bool(doc, "pinned", false)) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "set_session_model" {
+          match s.set_session_model(req_str(doc, "key"), opt_str(doc, "model"), opt_str(doc, "effort")) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "set_session_fast" {
+          match s.set_session_fast(req_str(doc, "key"), opt_bool(doc, "fast")) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "set_title" {
+          match s.set_title(req_str(doc, "key"), opt_str(doc, "title")) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "set_running" {
+          match s.set_running(req_str(doc, "key"), req_bool(doc, "running", false)) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "set_archived" {
+          match s.set_archived(w, req_str(doc, "key"), req_bool(doc, "archived", true), req_str(doc, "by")) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "open_thread" {
+          match s.open_thread_of(
+            req_str(doc, "surface"),
+            req_str(doc, "channel"),
+            req_str(doc, "threadTs"),
+            opt_str(doc, "title"),
+            opt_str(doc, "createdBy"),
+            opt_str(doc, "home"),
+          ) {
+            Ok(row) => ok_json([("thread", station_store::thread_to_json(row))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "get_thread" {
+          match s.get_thread(req_i64(doc, "id", 0L)) {
+            Ok(Some(row)) => ok_json([("thread", station_store::thread_to_json(row))])
+            Ok(None) => ok_json([("thread", base_codec::json_null())])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "list_threads" {
+          match s.list_threads() {
+            Ok(rows) => {
+              let arr : Array[base_codec::Json] = []
+              for j in 0..<rows.length() {
+                arr.push(station_store::thread_to_json(rows[j]))
+              }
+              ok_json([("threads", base_codec::json_arr(arr))])
+            }
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "join_thread" {
+          match s.join_thread(req_i64(doc, "thread", 0L), req_str(doc, "session"), req_str(doc, "connect")) {
+            Ok(joined) => ok_json([("joined", base_codec::json_bool(joined))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "leave_thread" {
+          match s.leave_thread(req_i64(doc, "thread", 0L), req_str(doc, "session")) {
+            Ok(left) => ok_json([("left", base_codec::json_bool(left))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "thread_sessions" {
+          match s.thread_sessions(req_i64(doc, "thread", 0L)) {
+            Ok(rows) => {
+              let arr : Array[base_codec::Json] = []
+              for j in 0..<rows.length() {
+                arr.push(station_store::membership_to_json(rows[j]))
+              }
+              ok_json([("memberships", base_codec::json_arr(arr))])
+            }
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "set_thread_hidden" {
+          match s.set_thread_hidden(w, req_i64(doc, "thread", 0L), req_bool(doc, "hidden", true), req_str(doc, "by")) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "is_thread_archived" {
+          match s.is_thread_archived(req_i64(doc, "thread", 0L)) {
+            Ok(b) => ok_json([("archived", base_codec::json_bool(b))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "insert_message" {
+          let atts = match parse_attachments_arg(doc) {
+            Ok(a) => a
+            Err(e) => {
+              out_sb.write_string(err_json(e.code, e.message) + "\n")
+              continue
+            }
+          }
+          let qts = match parse_quotes_arg(doc) {
+            Ok(q) => q
+            Err(e) => {
+              out_sb.write_string(err_json(e.code, e.message) + "\n")
+              continue
+            }
+          }
+          let card_opt = match base_codec::json_get(doc, "card") {
+            None | Some(base_codec::Json::Null) => None
+            Some(c) => Some(c)
+          }
+          let options_opt = match base_codec::json_get(doc, "options") {
+            None | Some(base_codec::Json::Null) => None
+            Some(o) => Some(o)
+          }
+          let msg = station_store::NewMessage::{
+            thread: req_i64(doc, "thread", 0L),
+            ts: req_str(doc, "ts"),
+            author_kind: req_str(doc, "authorKind"),
+            author: req_str(doc, "author"),
+            text: req_str(doc, "text"),
+            attachments: atts,
+            quotes: qts,
+            declared: opt_str(doc, "declared"),
+            client: opt_str(doc, "client"),
+            profile: opt_str(doc, "profile"),
+            card: card_opt,
+            options: options_opt,
+            at: station_store::json_opt_i64(doc, "at"),
+            milestones: opt_str_array(doc, "milestones"),
+            deliver_to_slots: opt_str_array(doc, "deliverToSlots"),
+            visible_to_slots: opt_str_array(doc, "visibleToSlots"),
+          }
+          match s.insert_message(w, msg) {
+            Ok((n, fresh)) =>
+            ok_json([("n", base_codec::json_int64(n)), ("fresh", base_codec::json_bool(fresh))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "edit_message" {
+          match s.edit_message(
+            w,
+            req_str(doc, "surface"),
+            req_str(doc, "channel"),
+            req_str(doc, "threadTs"),
+            req_str(doc, "ts"),
+            req_str(doc, "text"),
+          ) {
+            Ok(Some(tid)) => ok_json([("thread", base_codec::json_int64(tid))])
+            Ok(None) => ok_json([("thread", base_codec::json_null())])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "entries_after" {
+          match s.entries_after(w, req_i64(doc, "thread", 0L), req_i64(doc, "n", 0L)) {
+            Ok(rows) => ok_json([("entries", entries_to_json_arr(rows))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "messages_before" {
+          let limit = req_i64(doc, "limit", 100L).to_int()
+          match s.messages_before(w, req_i64(doc, "thread", 0L), station_store::json_opt_i64(doc, "n"), limit) {
+            Ok(rows) => ok_json([("messages", messages_to_json_arr(rows))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "last_message" {
+          match s.last_message(w, req_i64(doc, "thread", 0L)) {
+            Ok(Some(m)) => ok_json([("message", station_store::message_to_json(m))])
+            Ok(None) => ok_json([("message", base_codec::json_null())])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "entry_n_by_ts" {
+          match s.entry_n_by_ts(w, req_i64(doc, "thread", 0L), req_str(doc, "ts")) {
+            Ok(Some(n)) => ok_json([("n", base_codec::json_int64(n))])
+            Ok(None) => ok_json([("n", base_codec::json_null())])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "deliver" {
+          match s.deliver(req_i64(doc, "thread", 0L), req_i64(doc, "n", 0L), req_str_array(doc, "sessions")) {
+            Ok(added) => ok_json([("added", station_store::str_array_to_json(added))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "pending_messages" {
+          match s.pending_messages(req_str(doc, "session")) {
+            Ok(rows) => {
+              let arr : Array[base_codec::Json] = []
+              for j in 0..<rows.length() {
+                arr.push(station_store::pending_message_to_json(rows[j]))
+              }
+              ok_json([("pending", base_codec::json_arr(arr))])
+            }
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "mark_delivered" {
+          let pairs : Array[(Int64, Int64)] = []
+          match base_codec::json_get(doc, "messages") {
+            Some(base_codec::Json::Arr(items)) => {
+              for j in 0..<items.length() {
+                match items[j] {
+                  base_codec::Json::Arr(pair) if pair.length() == 2 => {
+                    let t_obj = base_codec::json_obj([("t", pair[0]), ("n", pair[1])])
+                    pairs.push((req_i64(t_obj, "t", 0L), req_i64(t_obj, "n", 0L)))
+                  }
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+          match s.mark_delivered(req_str(doc, "session"), pairs) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "mark_undelivered" {
+          let pairs : Array[(Int64, Int64)] = []
+          match base_codec::json_get(doc, "messages") {
+            Some(base_codec::Json::Arr(items)) => {
+              for j in 0..<items.length() {
+                match items[j] {
+                  base_codec::Json::Arr(pair) if pair.length() == 2 => {
+                    let t_obj = base_codec::json_obj([("t", pair[0]), ("n", pair[1])])
+                    pairs.push((req_i64(t_obj, "t", 0L), req_i64(t_obj, "n", 0L)))
+                  }
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+          match s.mark_undelivered(req_str(doc, "session"), pairs) {
+            Ok(_) => ok_json([])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "read_position" {
+          match s.read_position(req_str(doc, "viewer"), req_i64(doc, "thread", 0L)) {
+            Ok(pos) => ok_json([("n", base_codec::json_int64(pos))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else if op == "set_read" {
+          match s.set_read(req_str(doc, "viewer"), req_i64(doc, "thread", 0L), req_i64(doc, "n", 0L)) {
+            Ok(pos) => ok_json([("n", base_codec::json_int64(pos))])
+            Err(e) => err_json(e.code, e.message)
+          }
+        } else {
+          err_json("unknown_op", "unknown op: " + op)
+        }
+      }
+    }
+    out_sb.write_string(reply + "\n")
+  }
+
+  let open_keys = stores.keys()
+  for k in 0..<open_keys.length() {
+    match stores.get(open_keys[k]) {
+      Some(s) => s.close(w)
+      None => ()
+    }
+  }
+  match os::stdout_write_str(w, out_sb.to_string()) {
+    Ok(_) => 0
+    Err(e) => {
+      let _ = os::stderr_write_str(w, "store_s2b_probe: failed to write stdout: " + e.message + "\n")
+      2
+    }
+  }
+}

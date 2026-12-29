@@ -1,0 +1,139 @@
+// Deterministic unit tests for `comma_net` mesh telemetry:
+// - P1 #3: persistent bind_err (all-fail & fail-then-succeed without double counting)
+// - P1 #5: full-channel backpressure retains and merges unsent windows (zero silent loss)
+
+import "comma_mesh"
+
+test "mesh stats: full events channel retains unsent window and merges with next window" {
+  let events : Channel[NetEvent] = Channel::new(1)
+  // Fill the channel so try_send fails.
+  debug_assert(events.try_send(NetEvent::ReturnToApp) == Ok(true), "prefill channel")
+
+  let buf = MeshStatsBuffer::new()
+  let w1 = comma_mesh::MeshWindowStats::new()
+  w1.conn_ok = 2
+  w1.ask_ok = 5
+  debug_assert(!buf.push_and_flush(3, Some(w1), events, fn() { 44 }), "full channel must retain")
+  debug_assert(buf.pending is Some(_), "unsent window retained")
+
+  // Free channel capacity and push window 2 -> merged and delivered.
+  let _ = events.recv()
+  let w2 = comma_mesh::MeshWindowStats::new()
+  w2.conn_ok = 3
+  w2.ask_ok = 7
+  debug_assert(buf.push_and_flush(3, Some(w2), events, fn() { 88 }), "delivered once space available")
+  debug_assert(buf.pending is None, "buffer cleared after delivery")
+  match events.recv() {
+    Some(NetEvent::MeshStats(gen, sample)) => {
+      debug_assert(gen == 3, "generation preserved")
+      debug_assert(sample.conn_ok == 5 && sample.ask_ok == 12, "merged counters")
+      debug_assert(sample.open_fds_max == 88, "background open_fds_max captured")
+    }
+    _ => abort("expected merged MeshStats")
+  }
+}
+
+test "mesh stats: sustained full channel uses positive retry backoff (never 0ms busy spin)" {
+  let events : Channel[NetEvent] = Channel::new(1)
+  debug_assert(events.try_send(NetEvent::ReturnToApp) == Ok(true), "prefill channel")
+
+  let buf = MeshStatsBuffer::new()
+  debug_assert(buf.next_wait_ms(1000L, 0L) == -1, "no wait cap when nothing pending")
+
+  let w1 = comma_mesh::MeshWindowStats::new()
+  w1.bind_err = 1
+  debug_assert(!buf.push_and_flush(1, Some(w1), events, fn() { 10 }), "channel full retains pending")
+
+  let retry_at = 1000L + MESH_STATS_RETRY_MS
+  debug_assert(buf.next_wait_ms(1000L, retry_at) == MESH_STATS_RETRY_MS.to_int(), "full backoff remaining")
+  debug_assert(buf.next_wait_ms(3000L, retry_at) == (retry_at - 3000L).to_int(), "remaining backoff positive")
+  // Even if retry_at already elapsed before next retry fails, never compute 0ms busy-spin wait.
+  debug_assert(buf.next_wait_ms(retry_at, retry_at) == MESH_STATS_RETRY_MS.to_int(), "positive retry backoff on overdue")
+  let _ = events.recv()
+}
+
+test "mesh stats: bind_err emitted when all Open calls fail without a hub" (w : World) {
+  let jobs : Channel[MeshJob] = Channel::new(16)
+  let events : Channel[NetEvent] = Channel::new(16)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      run_mesh(w, s, false, jobs, events, open_handles=fn() { 19 })
+    })
+    let _ = jobs.send(MeshJob::StatsConsent(7, true))
+    let _ = jobs.send(MeshJob::Open(1, "", ImmArray::new(), ""))
+    let _ = jobs.send(MeshJob::Open(2, "", ImmArray::new(), ""))
+    let _ = jobs.send(MeshJob::Stop)
+  })
+  let mut opened_err = 0
+  let mut bind_err_sum = 0
+  let mut fds_max = 0
+  while true {
+    match events.try_recv() {
+      Ok(Some(NetEvent::MeshOpened(_, false, _, _, _))) => opened_err = opened_err + 1
+      Ok(Some(NetEvent::MeshStats(gen, sample))) => {
+        debug_assert(gen == 7, "consent gen")
+        bind_err_sum = bind_err_sum + sample.bind_err
+        if sample.open_fds_max > fds_max { fds_max = sample.open_fds_max }
+      }
+      _ => break
+    }
+  }
+  debug_assert(opened_err == 2 && bind_err_sum == 2 && fds_max == 19, "all-fail bind_err=" + bind_err_sum.to_string())
+}
+
+test "mesh stats: bind_err followed by bind_ok reports exact counts without double counting" (w : World) {
+  let jobs : Channel[MeshJob] = Channel::new(16)
+  let events : Channel[NetEvent] = Channel::new(32)
+  let mut bind_err_sum = 0
+  let mut bind_ok_sum = 0
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      run_mesh(w, s, true, jobs, events, open_handles=fn() { 23 }, stats_period_ms=50L)
+    })
+    send_mesh_job(jobs, MeshJob::StatsConsent(9, true))
+    // 1) Invalid relay URL forces mesh_bind to fail.
+    send_mesh_job(jobs, MeshJob::Open(1, "", ImmArray::from_array(["not-a-valid-url"]), ""))
+    let mut saw_fail = false
+    while !saw_fail {
+      match events.recv() {
+        Some(NetEvent::MeshOpened(1, false, _, _, _)) => saw_fail = true
+        Some(NetEvent::MeshStats(gen, sample)) => {
+          debug_assert(gen == 9, "gen 9 on fail")
+          bind_err_sum = bind_err_sum + sample.bind_err
+          bind_ok_sum = bind_ok_sum + sample.bind_ok
+        }
+        _ => abort("unexpected event before fail")
+      }
+    }
+    // 2) Valid Open succeeds and creates hub.
+    send_mesh_job(jobs, MeshJob::Open(2, "", ImmArray::new(), ""))
+    let mut saw_ok = false
+    while !saw_ok {
+      match events.recv() {
+        Some(NetEvent::MeshOpened(2, true, _, _, _)) => saw_ok = true
+        Some(NetEvent::MeshStats(gen, sample)) => {
+          debug_assert(gen == 9, "gen 9 on ok")
+          bind_err_sum = bind_err_sum + sample.bind_err
+          bind_ok_sum = bind_ok_sum + sample.bind_ok
+        }
+        _ => abort("unexpected event before ok")
+      }
+    }
+    // 3) Driver `bind_ok` dirty-flag wakes the activity-driven push timer -> wait for merged driver+hub sample.
+    let mut saw_stats = false
+    while !saw_stats {
+      match events.recv() {
+        Some(NetEvent::MeshStats(gen, sample)) => {
+          debug_assert(gen == 9, "gen 9 on take_stats")
+          bind_err_sum = bind_err_sum + sample.bind_err
+          bind_ok_sum = bind_ok_sum + sample.bind_ok
+          if sample.bind_ok > 0 { saw_stats = true }
+        }
+        Some(_) => ()
+        None => abort("channel closed")
+      }
+    }
+    send_mesh_job(jobs, MeshJob::Stop)
+  })
+  debug_assert(bind_err_sum == 1 && bind_ok_sum == 1, "exact bind_err=" + bind_err_sum.to_string() + " bind_ok=" + bind_ok_sum.to_string())
+}

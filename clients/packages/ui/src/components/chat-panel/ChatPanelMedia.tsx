@@ -2,8 +2,8 @@ import { copyWithFeedback } from "../toast";
 import {
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
   useEffect,
-  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -12,13 +12,12 @@ import { createPortal } from "react-dom";
 import { readBrowserMediaBlob } from "@comma/core/browser-media";
 import { useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "../../clock";
-import { isReducedMotionEnabled, spacing } from "../../tokens";
 import {
   CheckIcon,
   CopyIcon,
   DownloadIcon,
   PictureInPictureIcon,
-  SquareGridCircleIcon,
+  ShapesPlusXSquareCircleIcon,
 } from "../icons";
 import { FileTypeIcon, resolveFileType } from "../file-type-icon";
 import { cx } from "../utils";
@@ -40,7 +39,7 @@ import {
   useChatPanelMediaDownloadController,
 } from "./ChatPanelMediaDownloadControl";
 import { ChatPanelMediaPreview } from "./ChatPanelMediaPreview";
-import { useChatPanelVideoSurface } from "./ChatPanelVideoPictureInPicture";
+import { useFloatingPlayer } from "./useFloatingPlayer";
 import { useKeyboardFocusMotion } from "./useKeyboardFocusMotion";
 import { usePointerPressFeedback } from "./usePointerPressFeedback";
 
@@ -66,9 +65,14 @@ export interface ChatPanelAudioProps {
   defaultPlaying?: boolean;
   download?: ChatPanelMediaDownloadAction;
   duration?: number;
+  /** What it plays, read out in place of "Audio". */
+  label?: string;
+  /** The sound is still being made or fetched: Play shows the loading ring, and nothing takes a press. */
+  pending?: boolean;
   /** The file `src` plays, when its URL can change (a renewed stream): a new URL of it keeps the position. */
-  sourceKey?: string;
-  src: string;
+  sourceKey?: string | undefined;
+  /** None while its URL is still being opened. Play pressed before then plays once it is. */
+  src?: string | undefined;
 }
 
 export interface ChatPanelImageProps {
@@ -112,23 +116,13 @@ export interface ChatPanelVideoProps {
   /** `anonymous` for a CORS-enabled source whose frames must stay readable. */
   crossOrigin?: "anonymous" | undefined;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
+  /** Painted over the whole player, e.g. until its first frame shows. Takes no press. */
+  overlay?: ReactNode;
   /** Opens/focuses this generated video in the Task's Whiteboard (Slice 1 natural entry). */
   onOpenWhiteboard?: () => void;
 }
 
 const defaultVideoAspectRatio = 16 / 9;
-
-/**
- * A floating video goes back to its frame this far before the frame scrolls
- * into view, so the reader never sees the frame empty.
- */
-const pictureInPictureReturnMargin = spacing["6xl"];
-
-const scrollPlayerIntoView = (player: HTMLElement) =>
-  player.scrollIntoView({
-    behavior: isReducedMotionEnabled() ? "instant" : "smooth",
-    block: "center",
-  });
 
 const normalizeVideoAspectRatio = (value: number | undefined) =>
   value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined;
@@ -214,6 +208,8 @@ export const ChatPanelAudio = ({
   defaultPlaying,
   download,
   duration,
+  label,
+  pending = false,
   sourceKey,
   src,
 }: ChatPanelAudioProps) => {
@@ -229,9 +225,16 @@ export const ChatPanelAudio = ({
     kind: "audio",
     source: src,
   });
+  const playerRef = useRef<HTMLDivElement | null>(null);
+  useFloatingPlayer({
+    controller,
+    downloadController: download && downloadController,
+    playerRef,
+    title: label ?? "Audio",
+  });
 
   return (
-    <div className={cx("chat-panel-audio", className)}>
+    <div className={cx("chat-panel-audio", className)} ref={playerRef}>
       {/* oxlint-disable-next-line jsx-a11y/media-has-caption -- Captions are intentionally outside the generated-media component contract. */}
       <audio
         hidden
@@ -239,19 +242,25 @@ export const ChatPanelAudio = ({
         onDurationChange={controller.handleDurationChange}
         onEmptied={controller.handleEmptied}
         onEnded={controller.handleEnded}
+        onError={controller.handleError}
         onLoadedMetadata={controller.handleLoadedMetadata}
         onPause={controller.handlePause}
         onPlay={controller.handlePlay}
+        onPlaying={controller.handlePlaying}
         onRateChange={controller.handleRateChange}
         onTimeUpdate={controller.handleTimeUpdate}
+        onWaiting={controller.handleWaiting}
         preload="metadata"
         ref={controller.bindMediaElement}
         src={src}
       />
       <ChatPanelMediaPlayer
         controller={controller}
-        {...(download ? { downloadController } : {})}
+        // While it waits its Download stands there too, so nothing moves when it comes.
+        {...(download || pending ? { downloadController } : {})}
         kind="audio"
+        label={label}
+        pending={pending}
       />
     </div>
   );
@@ -386,7 +395,7 @@ export const ChatPanelImage = ({
               title={messages.image_context_add_to_whiteboard()}
               type="button"
             >
-              <SquareGridCircleIcon className="size-4 shrink-0" />
+              <ShapesPlusXSquareCircleIcon className="size-4 shrink-0" />
               <span>{messages.whiteboard_edit_entry()}</span>
             </button>
           ) : undefined
@@ -476,6 +485,7 @@ export const ChatPanelVideo = ({
   crossOrigin,
   onContextMenu,
   onOpenWhiteboard,
+  overlay,
 }: ChatPanelVideoProps) => {
   const messages = useCommaMessages();
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -503,14 +513,6 @@ export const ChatPanelVideo = ({
   const videoLayoutStyle = {
     "--chat-panel-video-aspect-ratio": resolvedAspectRatio,
   } as CSSProperties;
-  const {
-    pictureInPicture: pictureInPictureStore,
-    reveal: revealSurface,
-    revealPlayer,
-    returnLabel,
-    visible: surfaceVisible,
-  } = useChatPanelVideoSurface();
-  const pictureInPictureOwner = useId();
   const figureRef = useRef<HTMLElement | null>(null);
   const frameSlotRef = useRef<HTMLDivElement | null>(null);
   // The live `<video>` renders into this node, so a floating window can borrow
@@ -520,76 +522,12 @@ export const ChatPanelVideo = ({
     host.className = "chat-panel-video-host";
     return host;
   });
-  const [inView, setInView] = useState(true);
-  const [pictureInPicture, setPictureInPicture] = useState(false);
-  // A video the reader brought back stays in its frame until they have seen it
-  // there; only leaving the view after that floats it again.
-  const [returning, setReturning] = useState(false);
-  const [returnRequested, setReturnRequested] = useState(false);
-  const seen = inView && surfaceVisible !== false;
-  if (returning && seen) setReturning(false);
-  // Playing out of view opens the window. Only the reader ends it (Close, Jump
-  // to message, Play here, Full window), even once the frame is back in view.
-  const floating = pictureInPicture
-    ? !previewOpen
-    : pictureInPictureStore !== undefined &&
-      controller.isPlaying &&
-      !seen &&
-      !previewOpen &&
-      !returning;
-  if (floating !== pictureInPicture) setPictureInPicture(floating);
-
-  useLayoutEffect(() => {
-    frameSlotRef.current!.append(videoHost);
-  }, [videoHost]);
-
-  useEffect(() => {
-    if (!pictureInPictureStore) return undefined;
-    const figure = figureRef.current!;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const entry = entries.at(-1);
-        if (entry) setInView(entry.isIntersecting);
-      },
-      {
-        // A nested scrollport clips before a document-root margin applies.
-        root: figure.closest('[data-slot="scroll-area-viewport"]'),
-        rootMargin: `${pictureInPictureReturnMargin}px 0px`,
-      }
-    );
-    observer.observe(figure);
-    return () => observer.disconnect();
-  }, [pictureInPictureStore]);
-
-  // Brings the player back into view, first putting a hidden surface on screen.
-  // Passive: the surface's own scroller finishes attaching in that same commit.
-  useEffect(() => {
-    if (!returnRequested || surfaceVisible === false) return;
-    setReturnRequested(false);
-    (revealPlayer ?? scrollPlayerIntoView)(figureRef.current!);
-  }, [returnRequested, revealPlayer, surfaceVisible]);
-
-  const playHere = () => {
-    setPictureInPicture(false);
-    setReturning(true);
-  };
-
-  const returnToPlayer = () => {
-    playHere();
-    if (surfaceVisible === false) revealSurface?.();
-    setReturnRequested(true);
-  };
-
-  // Every commit while floating, so the window's controls follow playback.
-  useLayoutEffect(() => {
-    if (!pictureInPicture || !pictureInPictureStore) return;
-    pictureInPictureStore.show(pictureInPictureOwner, {
+  const { floating: pictureInPicture, playHere } = useFloatingPlayer({
+    controller,
+    held: previewOpen,
+    picture: {
       aspectRatio: resolvedAspectRatio,
-      controller,
-      onClose: () => {
-        controller.pause();
-        setPictureInPicture(false);
-      },
+      host: videoHost,
       onExpand: () => {
         previewTriggerRef.current =
           figureRef.current?.querySelector<HTMLButtonElement>(
@@ -597,19 +535,15 @@ export const ChatPanelVideo = ({
           ) ?? null;
         setPreviewInstantMotion(false);
         setPreviewOpen(true);
-        returnToPlayer();
       },
-      onReturn: returnToPlayer,
-      returnLabel,
-      title: previewTitle,
-      video: videoHost,
-    });
+    },
+    playerRef: figureRef,
+    title: previewTitle,
   });
 
   useLayoutEffect(() => {
-    if (!pictureInPicture || !pictureInPictureStore) return undefined;
-    return () => pictureInPictureStore.hide(pictureInPictureOwner);
-  }, [pictureInPicture, pictureInPictureOwner, pictureInPictureStore]);
+    frameSlotRef.current!.append(videoHost);
+  }, [videoHost]);
 
   useEffect(() => {
     const nextSuppliedAspectRatio = normalizeVideoAspectRatio(aspectRatio);
@@ -671,11 +605,14 @@ export const ChatPanelVideo = ({
       onDurationChange={controller.handleDurationChange}
       onEmptied={controller.handleEmptied}
       onEnded={controller.handleEnded}
+      onError={controller.handleError}
       onLoadedMetadata={resolveMetadataAspectRatio}
       onPause={controller.handlePause}
       onPlay={controller.handlePlay}
+      onPlaying={controller.handlePlaying}
       onRateChange={controller.handleRateChange}
       onTimeUpdate={controller.handleTimeUpdate}
+      onWaiting={controller.handleWaiting}
       playsInline
       poster={poster}
       preload="metadata"
@@ -738,7 +675,7 @@ export const ChatPanelVideo = ({
               title={messages.image_context_add_to_whiteboard()}
               type="button"
             >
-              <SquareGridCircleIcon className="chat-panel-whiteboard-entry-icon" />
+              <ShapesPlusXSquareCircleIcon className="chat-panel-whiteboard-entry-icon" />
               <span className="chat-panel-whiteboard-entry-label">
                 {messages.whiteboard_edit_entry()}
               </span>
@@ -766,6 +703,7 @@ export const ChatPanelVideo = ({
             onExpand={openPreview}
             tone="dark"
           />
+          {overlay}
         </div>
       </figure>
       <ChatPanelMediaPreview
@@ -782,7 +720,7 @@ export const ChatPanelVideo = ({
               title={messages.image_context_add_to_whiteboard()}
               type="button"
             >
-              <SquareGridCircleIcon className="size-4 shrink-0" />
+              <ShapesPlusXSquareCircleIcon className="size-4 shrink-0" />
               <span>{messages.whiteboard_edit_entry()}</span>
             </button>
           ) : undefined

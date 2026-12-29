@@ -1,0 +1,146 @@
+// `JsonParser::parse_string` (an unescaped string cut out of its source whole, runs between escapes copied at once)
+// held to the byte-at-a-time reader it replaced (`jps_before`, kept here as the oracle): the same string or refusal,
+// and the same place after it, over fixed vectors and strings drawn from every kind of byte the reader treats apart.
+
+fn jps_must(ok : Bool, what : String) -> Unit {
+  if !ok {
+    panic("json parse_string: " + what)
+  }
+}
+
+fn jps_before(p : JsonParser) -> Option[String] {
+  if p.peek() != 34 {
+    return None
+  }
+  p.pos += 1
+  let sb = StringBuilder::new()
+  while p.pos < p.n {
+    let c = p.s.code_unit_at(p.pos)
+    p.pos += 1
+    if c == 34 {
+      return Some(sb.to_string())
+    }
+    if c < 0x20 {
+      return None
+    }
+    if c == 92 {
+      if p.pos >= p.n {
+        return None
+      }
+      let esc = p.s.code_unit_at(p.pos)
+      p.pos += 1
+      if esc == 34 {
+        sb.write_byte(34 as Byte)
+      } else if esc == 92 {
+        sb.write_byte(92 as Byte)
+      } else if esc == 47 {
+        sb.write_byte(47 as Byte)
+      } else if esc == 98 {
+        sb.write_byte(8 as Byte)
+      } else if esc == 102 {
+        sb.write_byte(12 as Byte)
+      } else if esc == 110 {
+        sb.write_byte(10 as Byte)
+      } else if esc == 114 {
+        sb.write_byte(13 as Byte)
+      } else if esc == 116 {
+        sb.write_byte(9 as Byte)
+      } else if esc == 117 {
+        let u = match p.read_hex4() {
+          Some(v) => v
+          None => return None
+        }
+        if u >= 0xD800 && u <= 0xDBFF {
+          if p.pos + 2 <= p.n && p.s.code_unit_at(p.pos) == 92 && p.s.code_unit_at(p.pos + 1) == 117 {
+            let saved = p.pos
+            p.pos += 2
+            match p.read_hex4() {
+              Some(lo) =>
+              if lo >= 0xDC00 && lo <= 0xDFFF {
+                push_utf8_cp(sb, 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00))
+              } else {
+                p.pos = saved
+                push_utf8_cp(sb, 0xFFFD)
+              }
+              None => return None
+            }
+          } else {
+            push_utf8_cp(sb, 0xFFFD)
+          }
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+          push_utf8_cp(sb, 0xFFFD)
+        } else {
+          push_utf8_cp(sb, u)
+        }
+      } else {
+        return None
+      }
+    } else {
+      sb.write_byte(c as Byte)
+    }
+  }
+  None
+}
+
+fn jps_said(r : Option[String], pos : Int) -> String {
+  match r {
+    Some(s) => "some " + s.to_bytes().length().to_string() + " " + json_stringify(json_str(s)) + " at " + pos.to_string()
+    None => "none"
+  }
+}
+
+fn jps_same(src : String) -> Unit {
+  let a = JsonParser::of(src)
+  let b = JsonParser::of(src)
+  let before = jps_said(jps_before(a), a.pos)
+  let now = jps_said(b.parse_string(), b.pos)
+  jps_must(before == now, json_stringify(json_str(src)) + ": " + before + " became " + now)
+}
+
+test "json parse_string: fixed strings and refusals read as the byte-at-a-time reader read them" {
+  let cases : Array[String] = [
+    "\"\"", "\"a\"", "\"plain ascii text\"", "\"中文 and 😀\"", "\"\\\"\"", "\"\\\\\"", "\"a\\nb\"", "\"\\n\"",
+    "\"tail\\t\"", "\"\\/\\b\\f\\n\\r\\t\"", "\"\\u0041\\u00e9\\u4e2d\"", "\"\\ud83d\\ude00\"", "\"\\ud83d\"", "\"\\ud83dx\"",
+    "\"\\ude00\"", "\"\\ud83d\\u0041\"", "\"\\ud83d\\uzz00\"", "\"\\u12\"", "\"\\x\"", "\"unterminated", "\"", "\"\\",
+    "\"ctl\u{1}\"", "\"tab\tin\"", "\"run\\\"of\\\\escapes\\nand text after\" trailing", "x", "\"a\"\"b\"",
+  ]
+  for c in cases {
+    jps_same(c)
+  }
+  match json_parse("[\"k\",\"a\\u00e9b\",null,true,false]") {
+    JsonParseResult::Ok(v) => jps_must(json_stringify(v) == "[\"k\",\"aéb\",null,true,false]", "array")
+    JsonParseResult::Err(e) => panic(e)
+  }
+  for bad in ["nul", "tru", "fals", "nulL", "True", "[nul]", "{\"a\":tru}", "{\"a\":fal"] {
+    match json_parse(bad) {
+      JsonParseResult::Ok(_) => panic("read " + bad)
+      JsonParseResult::Err(_) => ()
+    }
+  }
+}
+
+test "json parse_string: strings drawn from quotes, escapes, control bytes and multi-byte text read as before" {
+  let parts : Array[String] = [
+    "a", "bc", "plain words ", "中", "😀", "\\\"", "\\\\", "\\/", "\\n", "\\t", "\\u0041", "\\ud83d", "\\ude00",
+    "\\u00", "\\q", "\\", "\"", "\u{1}", "\u{1f}", " ", "\u{7f}",
+  ]
+  let mut seed = 77
+  for _ in 0..<6000 {
+    let sb = StringBuilder::new()
+    sb.write_byte(34 as Byte)
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    let n = (seed >> 8) % 12
+    for _ in 0..<n {
+      seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+      // (quotes and refusals rarer, so most strings run on past their first part)
+      let k = (seed >> 8) % (parts.length() * 3)
+      let i = if k < parts.length() { k } else { k % 15 }
+      sb.write_string(parts[i])
+    }
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    if (seed >> 8) % 8 != 0 {
+      sb.write_byte(34 as Byte)
+    }
+    jps_same(sb.to_string())
+  }
+}

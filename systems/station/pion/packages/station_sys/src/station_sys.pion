@@ -1,0 +1,808 @@
+// Type-safe Pion wrapper over `packages/station_sys/native/station_sys.c`.
+// Reuses `host_shim` for RSS, open_fd_count, open_thread_count, now_ms, wall_ms, and pid.
+
+import "host_shim"
+
+extern "C" fn sts_fs_watch_open(event_id : Int64, dir_path : Ptr) -> Int64
+extern "C" fn sts_fs_watch_close(handle : Int64) -> Int
+
+extern "C" fn sts_proc_spawn(
+  event_id : Int64,
+  program : Ptr,
+  args_nul : Ptr,
+  args_len : Int64,
+  env_nul : Ptr,
+  env_len : Int64,
+  cwd : Ptr,
+  flags : Int,
+  out_pid : Ptr,
+  err_buf : Ptr,
+  err_cap : Int64,
+) -> Int64
+extern "C" fn sts_proc_write_stdin(handle : Int64, data : Ptr, len : Int64) -> Int
+extern "C" fn sts_proc_close_stdin(handle : Int64) -> Int
+extern "C" fn sts_proc_kill_handle(handle : Int64, sig : Int, group : Int) -> Int
+extern "C" fn sts_proc_close(handle : Int64) -> Int
+extern "C" fn sts_proc_kill(pid : Int, sig : Int, group : Int) -> Int
+extern "C" fn sts_proc_start_time_ms(pid : Int) -> Int64
+extern "C" fn sts_proc_start_ticks(pid : Int) -> Int64
+extern "C" fn sts_proc_ppid() -> Int
+extern "C" fn sts_boot_id(out_len : Ptr) -> Ptr
+
+extern "C" fn sts_ctrl_open_fd(event_id : Int64, fd : Int) -> Int64
+extern "C" fn sts_ctrl_open_pipe(event_id : Int64, pipe_name : Ptr) -> Int64
+extern "C" fn sts_ctrl_write(handle : Int64, data : Ptr, len : Int64) -> Int
+extern "C" fn sts_ctrl_close(handle : Int64) -> Int
+
+extern "C" fn sts_signal_watch(event_id : Int64) -> Int
+extern "C" fn sts_signal_unwatch() -> Int
+
+extern "C" fn sts_symlink_err(target : Ptr, link_path : Ptr, kind : Int) -> Int
+
+extern "C" fn sts_process_usage(pids : Ptr, count : Int, out_len : Ptr) -> Ptr
+
+extern "C" fn sts_os_kind() -> Int
+extern "C" fn sts_arch_kind() -> Int
+extern "C" fn sts_hostname(out_len : Ptr) -> Ptr
+extern "C" fn sts_homedir(out_len : Ptr) -> Ptr
+extern "C" fn sts_tmpdir(out_len : Ptr) -> Ptr
+extern "C" fn sts_env_all(out_len : Ptr) -> Ptr
+extern "C" fn sts_env_get(name : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn sts_is_executable(path : Ptr) -> Int
+extern "C" fn sts_disk_of(path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn sts_machine_stats(out_len : Ptr) -> Ptr
+extern "C" fn sts_available_parallelism() -> Int
+extern "C" fn sts_psi_pressure(out_len : Ptr) -> Ptr
+extern "C" fn sts_resolve_host_for_tunnel(
+  host : Ptr,
+  reject_loopback_or_unspec : Int,
+  out_ip : Ptr,
+  out_cap : Int64,
+) -> Int
+extern "C" fn sts_free(ptr : Ptr) -> Unit
+
+pub let SIG_PROBE : Int = 0
+pub let SIG_HUP : Int = 1
+pub let SIG_INT : Int = 2
+pub let SIG_KILL : Int = 9
+pub let SIG_TERM : Int = 15
+pub let SIG_USR1 : Int = 101
+pub let SIG_USR2 : Int = 102
+
+pub let PROC_NEW_PGID : Int = 1
+pub let PROC_STRIP_MALLOC_SE : Int = 2
+pub let PROC_PIPE_STDIN : Int = 4
+pub let PROC_PIPE_STDOUT : Int = 8
+pub let PROC_PIPE_STDERR : Int = 16
+pub let PROC_EXPLICIT_ENV : Int = 32
+
+pub enum FsChangeKind {
+  Rename
+  Change
+  Overflow
+  Error
+}
+
+pub struct ExitStatus {
+  pub code : Int
+  pub signal : Int
+  pub signal_name : String
+}
+
+pub enum SysEvent {
+  FsChange(FsChangeKind, String)
+  FsClosed
+  ProcStdout(Bytes)
+  ProcStderr(Bytes)
+  ProcStdoutEof
+  ProcStderrEof
+  ProcExit(ExitStatus)
+  CtrlLine(String)
+  CtrlEof
+  Signal(Int, String)
+}
+
+fn bytes_to_str(b : Bytes) -> String {
+  b.to_string()
+}
+
+fn slice_bytes(b : Bytes, start : Int, len : Int) -> Bytes {
+  if len <= 0 || start < 0 || start >= b.length() {
+    return Bytes::new(0)
+  }
+  let end = if start + len > b.length() { b.length() } else { start + len }
+  b.slice(start, end)
+}
+
+fn read_i32_le(b : Bytes, off : Int) -> Int {
+  let b0 = b[off].to_int() & 0xFF
+  let b1 = b[off + 1].to_int() & 0xFF
+  let b2 = b[off + 2].to_int() & 0xFF
+  let b3 = b[off + 3].to_int() & 0xFF
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn encode_nul_list(items : Array[String]) -> Bytes {
+  let mut total = 0
+  let parts : Array[Bytes] = []
+  for i in 0..<items.length() {
+    let raw = items[i].to_bytes()
+    parts.push(raw)
+    total = total + raw.length() + 1
+  }
+  let out = Bytes::new(total)
+  let mut pos = 0
+  for i in 0..<parts.length() {
+    let raw = parts[i]
+    for j in 0..<raw.length() {
+      out[pos] = raw[j]
+      pos = pos + 1
+    }
+    out[pos] = 0 as Byte
+    pos = pos + 1
+  }
+  out
+}
+
+pub fn decode_nul_list(raw : Bytes) -> Array[String] {
+  host_shim::split_nul_args(raw)
+}
+
+pub fn pack_i32_le_array(values : Array[Int]) -> Bytes {
+  let out = Bytes::new(values.length() * 4)
+  for i in 0..<values.length() {
+    let v = values[i]
+    let off = i * 4
+    out[off] = (v & 0xFF) as Byte
+    out[off + 1] = ((v >> 8) & 0xFF) as Byte
+    out[off + 2] = ((v >> 16) & 0xFF) as Byte
+    out[off + 3] = ((v >> 24) & 0xFF) as Byte
+  }
+  out
+}
+
+pub fn decode_sys_event(payload : Bytes) -> Option[SysEvent] {
+  let n = payload.length()
+  if n < 1 {
+    return None
+  }
+  let tag = payload[0].to_int() & 0xFF
+  if tag == 1 {
+    if n < 2 {
+      return None
+    }
+    let k = payload[1].to_int() & 0xFF
+    let kind = if k == 0 {
+      FsChangeKind::Error
+    } else if k == 1 {
+      FsChangeKind::Rename
+    } else if k == 2 {
+      FsChangeKind::Change
+    } else if k == 3 {
+      FsChangeKind::Overflow
+    } else {
+      return None
+    }
+    let name = bytes_to_str(slice_bytes(payload, 2, n - 2))
+    Some(SysEvent::FsChange(kind, name))
+  } else if tag == 2 {
+    if n != 1 {
+      return None
+    }
+    Some(SysEvent::FsClosed)
+  } else if tag == 10 {
+    Some(SysEvent::ProcStdout(slice_bytes(payload, 1, n - 1)))
+  } else if tag == 11 {
+    Some(SysEvent::ProcStderr(slice_bytes(payload, 1, n - 1)))
+  } else if tag == 12 {
+    if n != 1 {
+      return None
+    }
+    Some(SysEvent::ProcStdoutEof)
+  } else if tag == 13 {
+    if n != 1 {
+      return None
+    }
+    Some(SysEvent::ProcStderrEof)
+  } else if tag == 14 {
+    if n < 9 {
+      return None
+    }
+    let code = read_i32_le(payload, 1)
+    let sig = read_i32_le(payload, 5)
+    let sname = bytes_to_str(slice_bytes(payload, 9, n - 9))
+    Some(SysEvent::ProcExit(ExitStatus::{ code: code, signal: sig, signal_name: sname }))
+  } else if tag == 20 {
+    Some(SysEvent::CtrlLine(bytes_to_str(slice_bytes(payload, 1, n - 1))))
+  } else if tag == 21 {
+    if n != 1 {
+      return None
+    }
+    Some(SysEvent::CtrlEof)
+  } else if tag == 30 {
+    if n < 5 {
+      return None
+    }
+    let sig = read_i32_le(payload, 1)
+    let sname = bytes_to_str(slice_bytes(payload, 5, n - 5))
+    Some(SysEvent::Signal(sig, sname))
+  } else {
+    None
+  }
+}
+
+unsafe fn take_owned_string(p : Ptr, n : Int64) -> Option[String] {
+  if ptr_is_null(p) {
+    return None
+  }
+  if n <= 0.to_int64() {
+    sts_free(p)
+    return Some("")
+  }
+  let raw = bytes_from_ptr(p, n.to_int())
+  sts_free(p)
+  Some(bytes_to_str(raw))
+}
+
+unsafe fn read_cstr_from_buf(p : Ptr, cap : Int) -> String {
+  let raw = bytes_from_ptr(p, cap)
+  let sb = StringBuilder::new()
+  for i in 0..<raw.length() {
+    if raw[i].to_int() == 0 {
+      break
+    }
+    sb.write_byte(raw[i])
+  }
+  sb.to_string()
+}
+
+pub struct FsWatchHandle {
+  pub id : Int64
+}
+
+pub fn fs_watch_open(event_id : Int64, dir_path : String) -> Option[FsWatchHandle] {
+  let h = unsafe {
+    let v = sts_fs_watch_open(event_id, dir_path.as_cstr())
+    let _ = dir_path.length()
+    v
+  }
+  if h > 0.to_int64() {
+    Some(FsWatchHandle::{ id: h })
+  } else {
+    None
+  }
+}
+
+pub fn FsWatchHandle::close(self : FsWatchHandle) -> Bool {
+  unsafe { sts_fs_watch_close(self.id) != 0 }
+}
+
+pub struct SpawnOptions {
+  pub program : String
+  pub args : Array[String]
+  pub env : Option[Array[String]]
+  pub cwd : String
+  pub new_pgid : Bool
+  pub strip_malloc_space_efficient : Bool
+  pub pipe_stdin : Bool
+  pub pipe_stdout : Bool
+  pub pipe_stderr : Bool
+}
+
+pub struct ChildProcess {
+  pub handle : Int64
+  pub pid : Int
+}
+
+pub fn spawn_flags(opts : SpawnOptions) -> Int {
+  let mut f = 0
+  if opts.new_pgid {
+    f = f | PROC_NEW_PGID
+  }
+  if opts.strip_malloc_space_efficient {
+    f = f | PROC_STRIP_MALLOC_SE
+  }
+  if opts.pipe_stdin {
+    f = f | PROC_PIPE_STDIN
+  }
+  if opts.pipe_stdout {
+    f = f | PROC_PIPE_STDOUT
+  }
+  if opts.pipe_stderr {
+    f = f | PROC_PIPE_STDERR
+  }
+  match opts.env {
+    Some(_) => {
+      f = f | PROC_EXPLICIT_ENV
+    }
+    None => ()
+  }
+  f
+}
+
+fn check_nul_spawn(opts : SpawnOptions) -> Option[String] {
+  if opts.program.contains("\x00") {
+    return Some("program contains a NUL byte")
+  }
+  if opts.cwd.contains("\x00") {
+    return Some("working directory contains a NUL byte")
+  }
+  for i in 0..<opts.args.length() {
+    if opts.args[i].contains("\x00") {
+      return Some("process argument contains a NUL byte")
+    }
+  }
+  match opts.env {
+    Some(pairs) => {
+      for i in 0..<pairs.length() {
+        let pair = pairs[i]
+        if pair.contains("\x00") {
+          let mut eq = -1
+          for j in 0..<pair.length() {
+            if pair.code_unit_at(j) == 61 {
+              eq = j
+              break
+            }
+          }
+          let key = if eq > 0 { pair.slice(0, eq) } else { "" }
+          if key.length() > 0 && !key.contains("\x00") {
+            return Some("environment variable " + key + " contains a NUL byte")
+          }
+          return Some("environment variable contains a NUL byte")
+        }
+      }
+    }
+    None => ()
+  }
+  None
+}
+
+pub fn proc_spawn(event_id : Int64, opts : SpawnOptions) -> Result[ChildProcess, String] {
+  match check_nul_spawn(opts) {
+    Some(err) => return Err(err)
+    None => ()
+  }
+  let args_buf = encode_nul_list(opts.args)
+  let env_buf = match opts.env {
+    Some(pairs) => encode_nul_list(pairs)
+    None => Bytes::new(0)
+  }
+  let err_cap = 256
+  let flags = spawn_flags(opts)
+  unsafe {
+    let out_pid = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_pid, 0.to_int64(), 0.to_int64())
+    let err_buf = ptr_alloc(err_cap.to_int64())
+
+    let h = sts_proc_spawn(
+      event_id,
+      opts.program.as_cstr(),
+      bytes_data_ptr(args_buf),
+      args_buf.length().to_int64(),
+      bytes_data_ptr(env_buf),
+      env_buf.length().to_int64(),
+      opts.cwd.as_cstr(),
+      flags,
+      out_pid,
+      err_buf,
+      err_cap.to_int64(),
+    )
+    let _ = opts.program.length()
+    let _ = opts.cwd.length()
+    let _ = args_buf.length()
+    let _ = env_buf.length()
+
+    let pid = ptr_read_i64(out_pid, 0.to_int64()).to_int()
+    sts_free(out_pid)
+    if h <= 0.to_int64() {
+      let msg = read_cstr_from_buf(err_buf, err_cap)
+      sts_free(err_buf)
+      return Err(if msg.length() > 0 { msg } else { "spawn failed" })
+    }
+    sts_free(err_buf)
+    Ok(ChildProcess::{ handle: h, pid: pid })
+  }
+}
+
+pub fn ChildProcess::write_stdin(self : ChildProcess, data : Bytes) -> Bool {
+  if data.length() == 0 {
+    return true
+  }
+  unsafe {
+    let ok = sts_proc_write_stdin(self.handle, bytes_data_ptr(data), data.length().to_int64())
+    let _ = data.length()
+    ok != 0
+  }
+}
+
+pub fn ChildProcess::close_stdin(self : ChildProcess) -> Bool {
+  unsafe { sts_proc_close_stdin(self.handle) != 0 }
+}
+
+pub fn ChildProcess::kill(self : ChildProcess, sig : Int, group : Bool) -> Int {
+  unsafe { sts_proc_kill_handle(self.handle, sig, if group { 1 } else { 0 }) }
+}
+
+pub fn ChildProcess::close(self : ChildProcess) -> Bool {
+  unsafe { sts_proc_close(self.handle) != 0 }
+}
+
+pub let ERR_ESRCH : Int = -3
+
+pub fn proc_kill(pid : Int, sig : Int, group : Bool) -> Int {
+  unsafe { sts_proc_kill(pid, sig, if group { 1 } else { 0 }) }
+}
+
+pub fn proc_kill_is_esrch(rc : Int) -> Bool {
+  rc == ERR_ESRCH
+}
+
+pub fn proc_start_time_ms(pid : Int) -> Option[Int64] {
+  let ms = unsafe { sts_proc_start_time_ms(pid) }
+  if ms < 0.to_int64() { None } else { Some(ms) }
+}
+
+pub fn proc_start_ticks(pid : Int) -> Option[Int64] {
+  let t = unsafe { sts_proc_start_ticks(pid) }
+  if t < 0.to_int64() { None } else { Some(t) }
+}
+
+pub fn proc_ppid() -> Int {
+  unsafe { sts_proc_ppid() }
+}
+
+pub fn boot_id() -> Option[String] {
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_boot_id(out_len)
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    take_owned_string(p, n)
+  }
+}
+
+pub struct CtrlChannel {
+  pub handle : Int64
+}
+
+pub fn ctrl_open_fd(event_id : Int64, fd : Int) -> Option[CtrlChannel] {
+  let h = unsafe { sts_ctrl_open_fd(event_id, fd) }
+  if h > 0.to_int64() { Some(CtrlChannel::{ handle: h }) } else { None }
+}
+
+pub fn ctrl_open_pipe(event_id : Int64, pipe_name : String) -> Option[CtrlChannel] {
+  let h = unsafe {
+    let v = sts_ctrl_open_pipe(event_id, pipe_name.as_cstr())
+    let _ = pipe_name.length()
+    v
+  }
+  if h > 0.to_int64() { Some(CtrlChannel::{ handle: h }) } else { None }
+}
+
+pub fn CtrlChannel::write(self : CtrlChannel, data : Bytes) -> Bool {
+  if data.length() == 0 {
+    return true
+  }
+  unsafe {
+    let ok = sts_ctrl_write(self.handle, bytes_data_ptr(data), data.length().to_int64())
+    let _ = data.length()
+    ok != 0
+  }
+}
+
+pub fn CtrlChannel::close(self : CtrlChannel) -> Bool {
+  unsafe { sts_ctrl_close(self.handle) != 0 }
+}
+
+pub fn signal_watch(event_id : Int64) -> Bool {
+  unsafe { sts_signal_watch(event_id) != 0 }
+}
+
+pub fn signal_unwatch() -> Bool {
+  unsafe { sts_signal_unwatch() != 0 }
+}
+
+pub struct FlockHandle {
+  pub handle : Int64
+}
+
+pub enum FlockResult {
+  Acquired(FlockHandle)
+  Busy
+  Error
+}
+
+pub enum FlockTryResult {
+  Acquired(FlockHandle)
+  Missing
+  Busy
+  Error
+}
+
+pub enum SymlinkKind {
+  File
+  Dir
+  Junction
+}
+
+pub enum SymlinkErr {
+  NotFound
+  PermissionDenied
+  AlreadyExists
+  LinkRefused
+  Other
+}
+
+pub fn symlink_err(target : String, link_path : String, kind : SymlinkKind = SymlinkKind::File) -> Result[Unit, SymlinkErr] {
+  let k = match kind {
+    SymlinkKind::File => 0
+    SymlinkKind::Dir => 1
+    SymlinkKind::Junction => 2
+  }
+  let rc = unsafe {
+    let r = sts_symlink_err(target.as_cstr(), link_path.as_cstr(), k)
+    let _ = target.length()
+    let _ = link_path.length()
+    r
+  }
+  if rc == 0 {
+    Ok(())
+  } else if rc == -2 {
+    Err(SymlinkErr::NotFound)
+  } else if rc == -3 {
+    Err(SymlinkErr::PermissionDenied)
+  } else if rc == -7 {
+    Err(SymlinkErr::AlreadyExists)
+  } else if rc == -9 {
+    Err(SymlinkErr::LinkRefused)
+  } else {
+    Err(SymlinkErr::Other)
+  }
+}
+
+pub fn hex_encode(b : Bytes) -> String {
+  let hex = "0123456789abcdef".to_bytes()
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let v = b[i].to_int() & 0xFF
+    sb.write_byte(hex[(v >> 4) & 0xF])
+    sb.write_byte(hex[v & 0xF])
+  }
+  sb.to_string()
+}
+
+pub fn random_hex(num_bytes : Int) -> Result[String, String] {
+  match random_bytes(num_bytes) {
+    Ok(b) => Ok(hex_encode(b))
+    Err(e) => Err(e)
+  }
+}
+
+pub fn process_usage_json(pids : Array[Int]) -> String {
+  let packed = pack_i32_le_array(pids)
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_process_usage(bytes_data_ptr(packed), pids.length(), out_len)
+    let _ = packed.length()
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    match take_owned_string(p, n) {
+      Some(s) => s
+      None => "[]"
+    }
+  }
+}
+
+pub fn os_name() -> String {
+  let k = unsafe { sts_os_kind() }
+  if k == 0 {
+    "darwin"
+  } else if k == 1 {
+    "linux"
+  } else if k == 2 {
+    "win32"
+  } else {
+    "other"
+  }
+}
+
+pub fn arch_name() -> String {
+  let k = unsafe { sts_arch_kind() }
+  if k == 0 {
+    "arm64"
+  } else if k == 1 {
+    "x64"
+  } else {
+    "other"
+  }
+}
+
+pub fn hostname() -> String {
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_hostname(out_len)
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    match take_owned_string(p, n) {
+      Some(s) => s
+      None => ""
+    }
+  }
+}
+
+pub fn homedir() -> String {
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_homedir(out_len)
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    match take_owned_string(p, n) {
+      Some(s) => s
+      None => ""
+    }
+  }
+}
+
+/// Use non-empty HOME, then USERPROFILE on Windows, or return an empty string.
+/// Unlike homedir(), this never calls getpwuid or supplies a root directory.
+pub fn env_homedir_of(os : String, home : Option[String], userprofile : Option[String]) -> String {
+  match home {
+    Some(h) if h != "" => h
+    _ => if os == "win32" { userprofile.unwrap_or("") } else { "" }
+  }
+}
+
+pub fn env_homedir() -> String {
+  env_homedir_of(os_name(), env_get("HOME"), env_get("USERPROFILE"))
+}
+
+pub fn tmpdir() -> String {
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_tmpdir(out_len)
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    match take_owned_string(p, n) {
+      Some(s) => s
+      None => "/tmp"
+    }
+  }
+}
+
+pub fn env_all() -> Array[String] {
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_env_all(out_len)
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    if ptr_is_null(p) || n <= 0.to_int64() {
+      if !ptr_is_null(p) {
+        sts_free(p)
+      }
+      return []
+    }
+    let raw = bytes_from_ptr(p, n.to_int())
+    sts_free(p)
+    decode_nul_list(raw)
+  }
+}
+
+pub fn env_get(name : String) -> Option[String] {
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_env_get(name.as_cstr(), out_len)
+    let _ = name.length()
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    take_owned_string(p, n)
+  }
+}
+
+pub fn is_executable(path : String) -> Bool {
+  unsafe {
+    let ok = sts_is_executable(path.as_cstr())
+    let _ = path.length()
+    ok != 0
+  }
+}
+
+pub fn disk_of_json(path : String) -> Option[String] {
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_disk_of(path.as_cstr(), out_len)
+    let _ = path.length()
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    take_owned_string(p, n)
+  }
+}
+
+/// How many CPUs this process may run on, as Node's `os.availableParallelism()`: on Linux its affinity mask
+/// (`taskset`, cpusets, a container's CPUs), not every CPU online (`sts_available_parallelism`). At least 1.
+pub fn available_parallelism() -> Int {
+  let n = unsafe { sts_available_parallelism() }
+  if n > 0 { n } else { 1 }
+}
+
+pub fn machine_stats_json() -> String {
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_machine_stats(out_len)
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    match take_owned_string(p, n) {
+      Some(s) => s
+      None => "{}"
+    }
+  }
+}
+
+pub fn psi_pressure_json() -> Option[String] {
+  unsafe {
+    let out_len = ptr_alloc(8.to_int64())
+    ptr_write_i64(out_len, 0.to_int64(), 0.to_int64())
+    let p = sts_psi_pressure(out_len)
+    let n = ptr_read_i64(out_len, 0.to_int64())
+    sts_free(out_len)
+    take_owned_string(p, n)
+  }
+}
+
+pub enum TunnelResolveResult {
+  Allowed(String)
+  BlockedLoopback
+  NeedsAsyncDns
+  Failed
+}
+
+pub fn resolve_host_for_tunnel(
+  host : String,
+  reject_loopback_or_unspec : Bool,
+) -> TunnelResolveResult {
+  let cap = 128
+  unsafe {
+    let buf = ptr_alloc(cap.to_int64())
+    ptr_write_i64(buf, 0L, 0L)
+    let rc = sts_resolve_host_for_tunnel(
+      host.as_cstr(),
+      if reject_loopback_or_unspec { 1 } else { 0 },
+      buf,
+      cap.to_int64(),
+    )
+    let _ = host.length()
+    if rc == 1 {
+      let ip = read_cstr_from_buf(buf, cap)
+      sts_free(buf)
+      TunnelResolveResult::Allowed(ip)
+    } else {
+      sts_free(buf)
+      if rc == -2 {
+        TunnelResolveResult::BlockedLoopback
+      } else if rc == 0 {
+        TunnelResolveResult::NeedsAsyncDns
+      } else {
+        TunnelResolveResult::Failed
+      }
+    }
+  }
+}
+
+extern "C" fn sts_unlink_private_short_socket(short_dir : Ptr, sock_path : Ptr) -> Int
+
+pub fn unlink_private_short_socket(short_dir : String, sock_path : String) -> Bool {
+  unsafe {
+    let rc = sts_unlink_private_short_socket(short_dir.as_cstr(), sock_path.as_cstr())
+    let _ = short_dir.length()
+    let _ = sock_path.length()
+    rc != 0
+  }
+}

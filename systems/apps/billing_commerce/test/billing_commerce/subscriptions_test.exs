@@ -164,6 +164,48 @@ defmodule BillingCommerce.SubscriptionsTest do
     assert grant_count("example-ba-wsp_topup") == 1
   end
 
+  test "a permanent pack issues exactly one grant without a period end" do
+    assert {:ok, _} =
+             PackageCatalog.create_package(%{
+               code: "comma_credits",
+               surface: "comma",
+               name: "Credits"
+             })
+
+    assert {:ok, _} =
+             PackageCatalog.create_package_version(%{
+               package_code: "comma_credits",
+               version: "2026-06",
+               surface: "comma",
+               kind: "one_time",
+               billing_period: "once",
+               grant_credits: 10_000_000,
+               grant_period: "permanent",
+               currency: "usd",
+               amount_minor: 1_000,
+               usage_policy: %{"usage_credits" => %{"external_api" => true}},
+               effective_at: ~U[2026-06-01 00:00:00Z]
+             })
+
+    attrs =
+      purchase_attrs(%{
+        billing_account_id: "example-ba-wsp_permanent",
+        product_owner_id: "wsp_permanent",
+        package_code: "comma_credits",
+        source_id: "checkout_permanent",
+        source_event_id: "evt_checkout_permanent",
+        idempotency_key: "checkout:permanent"
+      })
+
+    assert {:ok, %{purchase: %{expires_at: nil}, grant: grant}} =
+             Subscriptions.issue_one_time_purchase(attrs)
+
+    assert grant.remaining_credits == 10_000_000
+    assert %{expires_at: nil} = grant_source(grant.id)
+    assert {:ok, %{idempotent: true, grant: nil}} = Subscriptions.issue_one_time_purchase(attrs)
+    assert grant_count(attrs.billing_account_id) == 1
+  end
+
   test "package-backed subscription and purchase reject surface mismatches" do
     subscription =
       subscription_attrs(%{

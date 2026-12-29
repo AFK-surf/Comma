@@ -4,6 +4,8 @@ defmodule SalixAgent.AccountPool do
   alias SalixAgent.SubscriptionLog, as: Log
   alias SalixAgent.{Models, Profiles}
 
+  @platform SalixStore.Ids.platform_tenant_id()
+
   # The Claude Code version Salix's runtimes run. Claude's usage endpoint lists
   # an account's limit resets only to Claude Code of a version that has them,
   # so the worker asks as that version.
@@ -299,27 +301,7 @@ defmodule SalixAgent.AccountPool do
   # protocols and auth scheme; a user endpoint is accepted where the source has
   # none (Azure, Cloudflare, Custom).
   def create(tenant, %{"credential_kind" => "provider_api_key", "source" => _} = attrs) do
-    Log.context([tenant_id: tenant], fn ->
-      Log.span("provider_account_create", [], fn ->
-        with :ok <- connection(tenant),
-             {:ok, value, credentials} <- source_value(tenant, attrs),
-             id = Store.id(),
-             {:ok, ciphertext} <- Store.seal(tenant, id, credentials),
-             {:ok, record} <-
-               Store.create(
-                 tenant,
-                 Map.merge(value, %{
-                   "id" => id,
-                   "credential" => "api_key",
-                   "status" => "ok",
-                   "credentials" => ciphertext,
-                   "disabled" => false
-                 })
-               ) do
-          {:ok, Store.public(record)}
-        end
-      end)
-    end)
+    create_source_key(tenant, Store.id(), attrs)
   end
 
   def create(tenant, %{"credential_kind" => "provider_api_key"} = attrs) do
@@ -350,6 +332,40 @@ defmodule SalixAgent.AccountPool do
 
   def create(_, _), do: {:error, :invalid_input}
 
+  @doc "Create or recover a platform API key with the Admin command ID as its identity."
+  def create_platform_key(command_id, attrs) when is_binary(command_id) do
+    id = "admin_" <> command_id
+
+    case Store.get(@platform, id) do
+      {:ok, %{"credential" => "api_key"} = record} -> {:ok, Store.public(record)}
+      {:error, :not_found} -> create_source_key(@platform, id, attrs)
+      error -> error
+    end
+  end
+
+  defp create_source_key(tenant, id, attrs) do
+    Log.context([tenant_id: tenant], fn ->
+      Log.span("provider_account_create", [], fn ->
+        with :ok <- connection(tenant),
+             {:ok, value, credentials} <- source_value(tenant, attrs),
+             {:ok, ciphertext} <- Store.seal(tenant, id, credentials),
+             {:ok, record} <-
+               Store.create(
+                 tenant,
+                 Map.merge(value, %{
+                   "id" => id,
+                   "credential" => "api_key",
+                   "status" => "ok",
+                   "credentials" => ciphertext,
+                   "disabled" => false
+                 })
+               ) do
+          {:ok, Store.public(record)}
+        end
+      end)
+    end)
+  end
+
   # What an API key's edit may change together: its name, its serving
   # `priority` and its key. One write applies them all or none; a new key
   # needs the Profile unbound, as replacing it alone does.
@@ -379,6 +395,21 @@ defmodule SalixAgent.AccountPool do
         Store.update(tenant, Map.put(current, "disabled_models", models), current["version"])
       end)
     end
+  end
+
+  # A platform operator can replace the map or clear it with an empty map.
+  defp update_record(
+         @platform = tenant,
+         %{"credential" => "api_key"} = record,
+         %{"route_overrides" => overrides, "version" => expected} = attrs
+       )
+       when map_size(attrs) == 2 do
+    Store.update_edition(tenant, record["id"], expected, fn current ->
+      with {:ok, overrides} <-
+             route_overrides(tenant, overrides, with_endpoints(current)["endpoints"]) do
+        Store.update(tenant, Map.put(current, "route_overrides", overrides), current["version"])
+      end
+    end)
   end
 
   # Whether a ChatGPT plan may go on with its credits once a window is used up:
@@ -609,7 +640,7 @@ defmodule SalixAgent.AccountPool do
          do: Store.list_bindings(tenant, account_id, after_id)
   end
 
-  @source_fields ~w(credential_kind source name api_key base_url protocol models model_info priority)
+  @source_fields ~w(credential_kind source name api_key base_url protocol models model_info priority route_overrides)
   @wire %{
     "anthropic" => "anthropic_messages",
     "chat_completions" => "openai_completions",
@@ -624,7 +655,9 @@ defmodule SalixAgent.AccountPool do
          {:ok, key} <- source_key(attrs["source"], attrs["api_key"]),
          {:ok, name} <- provider_name(attrs["name"] || source["name"] <> " API Key"),
          {:ok, priority} <- optional_edit(attrs, "priority", &priority/1),
-         {:ok, endpoints} <- source_endpoints(source, attrs, tenant) do
+         {:ok, endpoints} <- source_endpoints(source, attrs, tenant),
+         {:ok, overrides} <-
+           optional_edit(attrs, "route_overrides", &route_overrides(tenant, &1, endpoints)) do
       protocol = Enum.find(source["protocols"], &Map.has_key?(endpoints, &1))
       # Anthropic and an Anthropic-native Custom endpoint take `x-api-key`.
       auth = if attrs["source"] in ["anthropic", "custom"], do: "api_key", else: "bearer"
@@ -659,6 +692,7 @@ defmodule SalixAgent.AccountPool do
          |> Map.merge(stored_connection(connection))
          |> put_key_hint(key)
          |> put_edit("priority", priority)
+         |> put_edit("route_overrides", overrides)
          |> Map.merge(custom_models(attrs)), key_credentials(key)}
       end
     else
@@ -666,6 +700,23 @@ defmodule SalixAgent.AccountPool do
       _ -> {:error, :invalid_input}
     end
   end
+
+  defp route_overrides(@platform, overrides, endpoints)
+       when is_map(overrides) and is_map(endpoints) do
+    if Enum.all?(overrides, fn
+         {catalog_id, %{"request" => request, "protocol" => protocol} = route}
+         when map_size(route) == 2 and is_binary(request) and byte_size(request) in 1..200 ->
+           match?({:ok, _}, Models.get(catalog_id)) and Map.has_key?(endpoints, protocol) and
+             String.trim(request) == request and not control?(request)
+
+         _ ->
+           false
+       end),
+       do: {:ok, overrides},
+       else: {:error, :invalid_input}
+  end
+
+  defp route_overrides(_tenant, _overrides, _endpoints), do: {:error, :invalid_input}
 
   # The source's own endpoints, or the user's one where the source has none.
   # A user endpoint serves one protocol: the source's only one, or the chosen one.
@@ -1642,7 +1693,7 @@ defmodule SalixAgent.AccountPool do
     base =
       config
       |> Map.drop(
-        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_only platform_admit platform_override_from platform_record_only)
+        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_only platform_admit platform_override_from platform_record_only platform_pricing_exempt)
       )
       |> Map.put("model", model)
       |> put_route_session(identity)
@@ -1803,8 +1854,6 @@ defmodule SalixAgent.AccountPool do
     if config["allow_paid"] == true, do: Store.usable_api_keys(tenant), else: {:ok, []}
   end
 
-  @platform SalixStore.Ids.platform_tenant_id()
-
   @doc "The reserved tenant that owns platform-funded Profiles."
   def platform_tenant, do: @platform
 
@@ -1839,22 +1888,31 @@ defmodule SalixAgent.AccountPool do
     with {:ok, keys} <- Store.usable_api_keys(@platform) do
       {:ok,
        for record <- keys, {:ok, request, protocol} <- [key_route(record, model)] do
-         sku =
-           request
-           |> SalixAgent.LLMProvider.canonical_model()
-           |> String.trim()
-           |> String.downcase()
+         {provider, sku} = platform_route_identity(record, request, protocol)
 
          %{
            "key_id" => record["id"],
+           "request_model" => request,
            "source" => record["source"],
            "protocol" => protocol,
-           "provider" =>
-             billing_provider(record["source"], get_in(record, ["endpoints", protocol]), request),
+           "provider" => provider,
            "sku" => sku
          }
        end}
     end
+  end
+
+  defp platform_route_identity(record, request, protocol) do
+    endpoint = get_in(with_endpoints(record), ["endpoints", protocol])
+    provider = billing_provider(record["source"], endpoint, request)
+
+    sku =
+      request
+      |> SalixAgent.LLMProvider.canonical_model()
+      |> String.trim()
+      |> String.downcase()
+
+    {provider, sku}
   end
 
   @doc "The catalog entries served by at least one enabled platform API key."
@@ -1890,25 +1948,123 @@ defmodule SalixAgent.AccountPool do
           do: %{"scope" => "platform", "billing" => billing},
           else: %{"scope" => "platform"}
 
-      attempts =
+      raw_candidates =
         for record <- keys, {:ok, request, protocol} <- [key_route(record, model)] do
-          {:platform_key, %{"source" => "platform", served: served, account_id: record["id"]},
-           fn -> open_platform_key(base, record, request, protocol) end}
+          {record, request, protocol}
         end
 
-      check = if is_function(admit, 1), do: fn -> admit.(billing) end, else: admit
+      if raw_candidates == [] do
+        {:ok, []}
+      else
+        pricing_gate = %{
+          model: model,
+          billing: billing,
+          exempt?: billing == "record"
+        }
 
-      gate =
-        if attempts != [],
-          do: [{:platform_gate, %{"source" => "platform"}, check}],
-          else: []
+        attempts =
+          for {record, request, protocol} <- raw_candidates do
+            {:platform_key,
+             %{
+               "source" => "platform",
+               served: served,
+               account_id: record["id"],
+               route_identity: platform_route_identity(record, request, protocol)
+             }, fn -> open_platform_key(base, record, request, protocol, model) end}
+          end
 
-      {:ok, gate ++ attempts}
+        check = if is_function(admit, 1), do: fn -> admit.(billing) end, else: admit
+        gate = {:platform_gate, %{"source" => "platform", pricing_gate: pricing_gate}, check}
+        {:ok, [gate | attempts]}
+      end
     end
   end
 
-  defp open_platform_key(base, record, request, protocol) do
+  defp filter_priced_platform_keys(platform_keys, %{model: model, billing: billing}) do
+    model_meta =
+      case SalixAgent.Models.get(model) do
+        {:ok, meta} -> meta
+        _ -> %{}
+      end
+
+    {priced_keys, rejections} =
+      Enum.reduce(platform_keys, {[], []}, fn {:platform_key, funding, _prepare} = attempt,
+                                              {priced, rejected} ->
+        {route_provider, route_sku} = Map.fetch!(funding, :route_identity)
+
+        case SalixAgent.LLMMetering.check_platform_route_pricing(%{
+               provider: route_provider,
+               sku: route_sku,
+               model: model,
+               catalog_id: model,
+               model_meta: model_meta,
+               billing: billing
+             }) do
+          :ok ->
+            {[attempt | priced], rejected}
+
+          {:error, decision} ->
+            reason =
+              Map.get(decision, :reason) || Map.get(decision, "reason") || "pricing_unavailable"
+
+            Log.emit("platform_route_unpriced",
+              outcome: "error",
+              error_code: reason,
+              provider: route_provider,
+              sku: route_sku,
+              model: model
+            )
+
+            {priced, [{route_provider, route_sku, decision} | rejected]}
+        end
+      end)
+
+    {Enum.reverse(priced_keys), Enum.reverse(rejections)}
+  end
+
+  defp platform_decision_pricing_exempt?(decision) when is_map(decision) do
+    (Map.get(decision, :billing_exemption) || Map.get(decision, "billing_exemption")) ==
+      "free_router_model" or
+      (Map.get(decision, :reason) || Map.get(decision, "reason")) == "allowed_unlimited"
+  end
+
+  defp platform_decision_pricing_exempt?(_decision), do: false
+
+  defp platform_pricing_refusal_decision(model, rejections) do
+    lookup_unavailable? =
+      Enum.any?(rejections, fn {_provider, _sku, decision} ->
+        (Map.get(decision, :reason) || Map.get(decision, "reason")) ==
+          "pricing_lookup_unavailable"
+      end)
+
+    if lookup_unavailable? do
+      %{reason: "pricing_lookup_unavailable", resource_kind: :llm, model: model}
+    else
+      {first_provider, first_sku, first_decision} = hd(rejections)
+
+      missing =
+        Map.get(first_decision, :missing_components) ||
+          Map.get(first_decision, "missing_components")
+
+      %{
+        reason: "pricing_unavailable",
+        resource_kind: :llm,
+        model: model,
+        provider: first_provider,
+        sku: first_sku
+      }
+      |> then(fn map ->
+        if is_list(missing) and missing != [],
+          do: Map.put(map, :missing_components, missing),
+          else: map
+      end)
+    end
+  end
+
+  defp open_platform_key(base, record, request, protocol, model) do
     with %{} = opts <- open_key(@platform, base, record, request, protocol, "platform") do
+      opts = Map.put(opts, "catalog_model", model)
+
       case SalixAgent.ProviderAdapters.headers(record["source"]) do
         headers when headers == %{} ->
           opts
@@ -1931,7 +2087,7 @@ defmodule SalixAgent.AccountPool do
     {:error,
      meta
      |> Map.merge(availability)
-     |> Map.merge(%{"retryable" => false, "funding" => funding})}
+     |> Map.put("funding", funding)}
   end
 
   @doc "Whether a tenant's Profile can serve a catalog model at all."
@@ -2217,6 +2373,7 @@ defmodule SalixAgent.AccountPool do
       "offered_models" => offered_models(record),
       "served_models" => profile_models(record)
     }
+    |> Map.merge(Map.take(record, ["route_overrides"]))
   end
 
   # The Platform model tiers that name this Profile.
@@ -3117,7 +3274,7 @@ defmodule SalixAgent.AccountPool do
       |> Map.merge(%{
         "provider" => record["source"],
         "protocol" => protocol,
-        "base_url" => record["endpoints"][protocol],
+        "base_url" => get_in(with_endpoints(record), ["endpoints", protocol]),
         "model" => request,
         "credential_scope" => scope
       })
@@ -3188,6 +3345,21 @@ defmodule SalixAgent.AccountPool do
     if excluded?(record, model), do: :error, else: source_route(record, model)
   end
 
+  # An explicit binding takes precedence over the source's default route.
+  defp source_route(%{"route_overrides" => overrides} = record, model)
+       when is_map_key(overrides, model) do
+    endpoints = with_endpoints(record)["endpoints"]
+
+    case Map.fetch!(overrides, model) do
+      %{"request" => request, "protocol" => protocol}
+      when is_binary(request) and is_map_key(endpoints, protocol) ->
+        {:ok, request, protocol}
+
+      _ ->
+        :error
+    end
+  end
+
   # The catalog names the request id a source uses. A Custom endpoint is not in
   # the catalog: it serves the model ids it listed when it was connected.
   defp source_route(%{"source" => "custom", "endpoints" => endpoints} = record, model)
@@ -3214,10 +3386,16 @@ defmodule SalixAgent.AccountPool do
 
   # The fee check before the platform keys in `deduct` billing: a refusal
   # skips them, and is the answer when no Profile of the Tenant serves.
-  defp run_attempts([{:platform_gate, _funding, admit} | rest], calls, started?, identity, last) do
+  defp run_attempts(
+         [{:platform_gate, gate_funding, admit} | rest],
+         calls,
+         started?,
+         identity,
+         last
+       ) do
     case admit.() do
       :ok ->
-        run_attempts(rest, calls, started?, identity, last)
+        after_platform_gate_admit(gate_funding, nil, rest, calls, started?, identity, last)
 
       {:ok, decision} when is_map(decision) ->
         rest =
@@ -3231,7 +3409,7 @@ defmodule SalixAgent.AccountPool do
               other
           end)
 
-        run_attempts(rest, calls, started?, identity, last)
+        after_platform_gate_admit(gate_funding, decision, rest, calls, started?, identity, last)
 
       {:error, decision} ->
         rest = Enum.reject(rest, &match?({:platform_key, _, _}, &1))
@@ -3255,6 +3433,7 @@ defmodule SalixAgent.AccountPool do
        ) do
     {served, funding} = Map.pop(funding, :served)
     {account, funding} = Map.pop(funding, :account_id)
+    {_route_identity, funding} = Map.pop(funding, :route_identity)
 
     case prepare.() do
       nil ->
@@ -3309,6 +3488,41 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
+  defp after_platform_gate_admit(gate_funding, decision, rest, calls, started?, identity, last) do
+    pricing_gate = Map.get(gate_funding, :pricing_gate)
+
+    exempt? =
+      is_nil(pricing_gate) or
+        pricing_gate[:exempt?] == true or
+        platform_decision_pricing_exempt?(decision)
+
+    if exempt? do
+      run_attempts(rest, calls, started?, identity, last)
+    else
+      {platform_keys, other_attempts} = Enum.split_with(rest, &match?({:platform_key, _, _}, &1))
+
+      if platform_keys == [] do
+        run_attempts(rest, calls, started?, identity, last)
+      else
+        {priced_keys, rejections} = filter_priced_platform_keys(platform_keys, pricing_gate)
+
+        if priced_keys != [] do
+          run_attempts(priced_keys ++ other_attempts, calls, started?, identity, last)
+        else
+          refusal = platform_pricing_refusal_decision(pricing_gate.model, rejections)
+
+          run_attempts(
+            other_attempts,
+            calls,
+            started?,
+            identity,
+            first_error(last, platform_refused(refusal))
+          )
+        end
+      end
+    end
+  end
+
   # Each attempt that the provider answers "model not found", so a retired
   # route shows even when another Profile then serves the request. The source
   # is the route that answered: the platform key's own source, else the
@@ -3342,6 +3556,7 @@ defmodule SalixAgent.AccountPool do
     %{
       "provider" => billing_provider(opts["provider"], opts["base_url"], opts["model"]),
       "model" => opts["model"],
+      "catalog_id" => opts["catalog_model"],
       "protocol" => opts["protocol"]
     }
     |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)

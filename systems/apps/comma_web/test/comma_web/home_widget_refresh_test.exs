@@ -1,0 +1,370 @@
+defmodule CommaWeb.HomeWidgetRefreshTest do
+  use ExUnit.Case, async: false
+
+  alias Comma.HomeOnboarding.Holidays
+  alias CommaWeb.HomeWidgetRefresh
+  alias SalixAgent.Tools.HomeWidgets, as: HomeWidgetsTool
+  alias SalixStore.{HomeEvents, HomeSpaces, HomeWidgets, Loops}
+
+  setup do
+    if SystemsRuntime.Proc.whereis(HomeWidgetRefresh) == nil do
+      start_supervised!(HomeWidgetRefresh)
+    end
+
+    group_id = "grp_refresh_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    {:ok, space} = HomeSpaces.get_default(group_id)
+
+    workspace = %{
+      "id" => "ws_#{group_id}",
+      "default_group_id" => group_id,
+      "router_agent_id" => "agt_router_#{group_id}"
+    }
+
+    user = %{"id" => "usr_test_1"}
+
+    %{group_id: group_id, space: space, workspace: workspace, user: user}
+  end
+
+  test "classify_widget trims whitespace for loop_id, builtin_type, and recognizes PR 20 seed_key" do
+    assert HomeWidgetRefresh.classify_widget(%{"loop_id" => "  ", "builtin_type" => "  "}) ==
+             :custom
+
+    assert HomeWidgetRefresh.classify_widget(%{"loop_id" => " loop_1 "}) == {:loop, "loop_1"}
+
+    assert HomeWidgetRefresh.classify_widget(%{"seed_key" => "default:weather"}) ==
+             {:onboarding, "default:weather"}
+
+    assert HomeWidgetRefresh.classify_widget(%{"seed_key" => "default:next_holiday"}) ==
+             {:onboarding, "default:next_holiday"}
+
+    assert HomeWidgetRefresh.classify_widget(%{"builtin_type" => " meetings "}) ==
+             {:builtin, "meetings"}
+  end
+
+  test "bound Loop widget triggers zero-LLM immediate tick and deduplicates concurrent clicks", %{
+    group_id: group_id,
+    space: space,
+    workspace: workspace
+  } do
+    loop_id = "loop_abc_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    now = SystemsClock.system_time(:millisecond)
+
+    assert {:ok, _} =
+             Loops.create(%{
+               "id" => loop_id,
+               "agent_id" => "agt_loop_#{loop_id}",
+               "tenant_id" => "ten_refresh_test",
+               "group_id" => group_id,
+               "session_id" => "ses_loop_#{loop_id}",
+               "name" => "PR Watcher Loop",
+               "trigger" => %{"every_minutes" => 5},
+               "status" => "active",
+               "incarnation" => 1,
+               "config" => %{},
+               "checkpoint" => %{},
+               "created_at" => now,
+               "updated_at" => now
+             })
+
+    {:ok, widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "PR Watcher",
+        "loop_id" => loop_id
+      })
+
+    # First: exercise the REAL unmocked SalixAgent.Loops.deliver_external_event/3 contract
+    assert {:ok, :queued, real_body} =
+             HomeWidgetRefresh.refresh(workspace, widget["id"], now_ms: 1_700_000_000_000)
+
+    assert real_body["status"] == "queued"
+    assert real_body["mode"] == "loop"
+    assert real_body["deduped"] == false
+    assert real_body["loop_id"] == loop_id
+    assert HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_000_000_100)
+
+    # Second concurrent click is coalesced without calling trigger again
+    parent = self()
+
+    trigger_fn = fn got_group_id, got_loop_id, event ->
+      send(parent, {:loop_triggered, got_group_id, got_loop_id, event})
+      :ok
+    end
+
+    assert {:ok, :in_progress, body2} =
+             HomeWidgetRefresh.refresh(workspace, widget["id"],
+               loop_trigger: trigger_fn,
+               now_ms: 1_700_000_005_000
+             )
+
+    assert body2["status"] == "in_progress"
+    assert body2["deduped"] == true
+    refute_received {:loop_triggered, _, _, _}
+
+    # Expired lock is atomically taken over via select_replace CAS and passes full event envelope
+    assert {:ok, :queued, body3} =
+             HomeWidgetRefresh.refresh(workspace, widget["id"],
+               loop_trigger: trigger_fn,
+               now_ms: 1_700_000_070_000
+             )
+
+    assert body3["deduped"] == false
+
+    assert_received {:loop_triggered, ^group_id, ^loop_id,
+                     %{
+                       "event_id" => "widget_refresh:" <> _,
+                       "topic" => "home_widget.refresh",
+                       "payload" => %{"widget_id" => wid, "source" => "home_widget_refresh"}
+                     }}
+
+    assert wid == widget["id"]
+
+    # PubSub broadcast clears inflight state without reverse coupling in SalixStore.HomeEvents
+    HomeEvents.broadcast(group_id, "widget.updated", %{
+      "workspace_id" => group_id,
+      "widget_id" => widget["id"]
+    })
+
+    # Synchronize with GenServer mailbox
+    _ = :sys.get_state(HomeWidgetRefresh)
+    refute HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_000_070_100)
+  end
+
+  test "PR 20 default:next_holiday and default:weather onboarding widgets refresh synchronously with 0 LLM",
+       %{
+         group_id: group_id,
+         workspace: workspace
+       } do
+    geo = %{country: "US", city: "San Francisco", lat: 37.7749, lon: -122.4194, locale: "en"}
+    seed_spec = Holidays.build_widget_spec(geo, ~U[2026-01-01 00:00:00Z])
+    {:ok, [holiday_widget]} = HomeWidgets.seed_widgets(group_id, [seed_spec])
+
+    assert {:ok, :refreshed, body} =
+             HomeWidgetRefresh.refresh(workspace, holiday_widget["id"],
+               lazy_geo: fn -> geo end,
+               now_ms: 1_700_000_100_000
+             )
+
+    assert body["status"] == "refreshed"
+    assert body["mode"] == "onboarding"
+    assert body["widget"]["id"] == holiday_widget["id"]
+    assert body["widget"]["revision"] > holiday_widget["revision"]
+    assert is_map(body["widget"]["ui_payload"])
+    refute HomeWidgetRefresh.inflight?(group_id, holiday_widget["id"], 1_700_000_100_100)
+  end
+
+  test "custom widget delivers synchronously via standard SalixAgent.deliver/3 contract and clears on failure",
+       %{
+         group_id: group_id,
+         space: space,
+         workspace: workspace,
+         user: user
+       } do
+    {:ok, widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Release Tracker"
+      })
+
+    parent = self()
+
+    deliver_ok = fn agent_id, payload, delivery_opts ->
+      send(parent, {:delivered, agent_id, payload, delivery_opts})
+      {:ok, :queued}
+    end
+
+    assert {:ok, :queued, body} =
+             HomeWidgetRefresh.refresh(workspace, widget["id"],
+               user: user,
+               deliver_fn: deliver_ok,
+               now_ms: 1_700_000_200_000
+             )
+
+    assert body["status"] == "queued"
+    assert body["mode"] == "background"
+
+    assert_received {:delivered, agent_id, payload, delivery_opts}
+    assert agent_id == workspace["router_agent_id"]
+    assert payload.kind == "schedule"
+    assert payload.role == "user"
+    assert payload.source_sent_at_ms == 1_700_000_200_000
+    assert payload.content =~ "Attached text from home_widget:"
+    assert payload.content =~ "> target_widget_id: #{widget["id"]}"
+    assert payload.content =~ "> widget_action: refresh"
+    assert is_map(payload[:trusted_origin])
+    assert delivery_opts[:source_message_id] == "widget_refresh:#{widget["id"]}:1700000200000"
+    assert delivery_opts[:session_check] == :staging
+    assert delivery_opts[:create] == false
+    assert delivery_opts[:surface] == "comma"
+
+    # Failure clears inflight immediately and returns error honestly
+    HomeWidgetRefresh.clear(group_id, widget["id"])
+    deliver_fail = fn _agent_id, _payload, _opts -> {:error, :agent_not_found} end
+
+    assert {:error, :agent_not_found} =
+             HomeWidgetRefresh.refresh(workspace, widget["id"],
+               user: user,
+               deliver_fn: deliver_fail,
+               now_ms: 1_700_000_201_000
+             )
+
+    refute HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_000_201_100)
+  end
+
+  test "real SalixAgent.deliver/3 contract without mocking rejects missing agent cleanly (no swallowed Task error)",
+       %{
+         group_id: group_id,
+         space: space,
+         workspace: workspace,
+         user: user
+       } do
+    {:ok, widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Unmocked Contract Widget"
+      })
+
+    # Calling real SalixAgent.deliver/3 with no_wake: true on a nonexistent agent
+    # must fail synchronously (not return false 202) and clear inflight state.
+    result =
+      HomeWidgetRefresh.refresh(workspace, widget["id"],
+        user: user,
+        no_wake: true,
+        now_ms: 1_700_000_250_000
+      )
+
+    assert match?({:error, _}, result)
+    refute HomeWidgetRefresh.inflight?(group_id, widget["id"], 1_700_000_250_100)
+  end
+
+  test "cross-workspace widget_id is rejected with :not_found", %{
+    group_id: group_id,
+    space: space
+  } do
+    {:ok, widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Tenant A Card"
+      })
+
+    other_workspace = %{
+      "id" => "ws_other",
+      "default_group_id" => "grp_other_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+      "router_agent_id" => "agt_other"
+    }
+
+    assert {:error, :not_found} = HomeWidgetRefresh.refresh(other_workspace, widget["id"])
+  end
+
+  test "Tools.HomeWidgets resolves target_space_id / target_space_name fallback from ctx attached_texts",
+       %{
+         group_id: group_id
+       } do
+    {:ok, comma_space} = HomeSpaces.create(group_id, %{"name" => "Comma"})
+
+    ctx = %{
+      group_id: group_id,
+      tenant_id: "ten1_test",
+      agent_id: "agt1_test",
+      role: "router",
+      guest_policy: :ordinary,
+      home_spaces_enabled: true,
+      attached_texts: [
+        "Attached text from home_widget:\n> target_widget_id: hwg_fallback_1\n> widget_action: create\n> target_space_id: #{comma_space["id"]}\n> target_space_name: Comma"
+      ]
+    }
+
+    result =
+      Jason.decode!(
+        HomeWidgetsTool.widget_pin(
+          %{
+            "title" => "PR Monitor",
+            "ui_payload" => %{"version" => 4, "view" => %{"type" => "surface", "children" => []}}
+          },
+          ctx
+        )
+      )
+
+    assert result["widget"]["space_id"] == comma_space["id"]
+  end
+
+  test "error normalization maps Loop and custom delivery errors to honest status codes and clears lock",
+       %{
+         group_id: group_id,
+         space: space,
+         workspace: workspace,
+         user: user
+       } do
+    loop_id = "loop_err_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    now = SystemsClock.system_time(:millisecond)
+
+    assert {:ok, _} =
+             Loops.create(%{
+               "id" => loop_id,
+               "agent_id" => "agt_loop_#{loop_id}",
+               "tenant_id" => "ten_refresh_test",
+               "group_id" => group_id,
+               "session_id" => "ses_loop_#{loop_id}",
+               "name" => "Paused Loop",
+               "trigger" => %{"every_minutes" => 5},
+               "status" => "active",
+               "incarnation" => 1,
+               "config" => %{},
+               "checkpoint" => %{},
+               "created_at" => now,
+               "updated_at" => now
+             })
+
+    {:ok, loop_widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Loop Card",
+        "loop_id" => loop_id
+      })
+
+    assert {:error, :conflict} =
+             HomeWidgetRefresh.refresh(workspace, loop_widget["id"],
+               loop_trigger: fn _, _, _ -> {:error, {:not_active, "paused"}} end,
+               now_ms: 1_700_001_000_000
+             )
+
+    refute HomeWidgetRefresh.inflight?(group_id, loop_widget["id"], 1_700_001_000_100)
+
+    assert {:error, :unavailable} =
+             HomeWidgetRefresh.refresh(workspace, loop_widget["id"],
+               loop_trigger: fn _, _, _ -> {:error, :mailbox_full} end,
+               now_ms: 1_700_001_001_000
+             )
+
+    refute HomeWidgetRefresh.inflight?(group_id, loop_widget["id"], 1_700_001_001_100)
+
+    {:ok, custom_widget} =
+      HomeWidgets.create(group_id, %{
+        "space_id" => space["id"],
+        "kind" => "custom_ui",
+        "title" => "Custom Card"
+      })
+
+    for {raw_err, expected} <- [
+          {:timeout, :unavailable},
+          {:not_owner, :unavailable},
+          {{:unavailable, :overloaded}, :unavailable},
+          {:not_found, :router_agent_unavailable},
+          {:agent_archived, :router_agent_unavailable}
+        ] do
+      assert {:error, ^expected} =
+               HomeWidgetRefresh.refresh(workspace, custom_widget["id"],
+                 user: user,
+                 deliver_fn: fn _, _, _ -> {:error, raw_err} end,
+                 now_ms: 1_700_001_002_000
+               )
+
+      refute HomeWidgetRefresh.inflight?(group_id, custom_widget["id"], 1_700_001_002_100)
+    end
+  end
+end

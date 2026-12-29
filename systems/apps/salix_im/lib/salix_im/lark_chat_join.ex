@@ -111,6 +111,7 @@ defmodule SalixIM.LarkChatJoin do
     )
     |> case do
       {:ok, :queued} -> {:ok, :queued}
+      {:error, {:ignored, reason}} -> {:ignored, reason}
       {:error, _reason} = error -> error
       other -> {:error, {:unexpected_enqueue_result, other}}
     end

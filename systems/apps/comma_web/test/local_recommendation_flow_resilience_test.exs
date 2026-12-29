@@ -1867,7 +1867,10 @@ defmodule CommaWeb.LocalRecommendationFlowResilienceTest do
     thread2 = threads_after_home[thread_url]
 
     assert {:ok, %{"status" => "resolved"}} =
-             CommaWeb.Proactive.thread(%{"id" => thread2.id, "status" => "resolved"}, ctx)
+             CommaWeb.Proactive.thread(
+               %{"id" => thread2.id, "status" => "resolved"},
+               CommaWeb.ProactiveTurn.owner(ctx, user["id"], "resolve " <> thread_url)
+             )
 
     assert Comma.Repo.get!(Comma.Data.MemberSourceItem, rows["vanta-sync-2"].id).attention[
              "due_at"

@@ -341,17 +341,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
          {:ok, %{"items" => items}} when is_list(items) <- events do
       selected =
         items
-        |> Enum.filter(fn event ->
-          is_map(event) and event["status"] in ~w(confirmed tentative) and
-            event["eventType"] in [nil, "default"] and is_binary(event["htmlLink"]) and
-            is_list(Map.get(event, "attendees", [])) and
-            not Enum.any?(
-              Map.get(event, "attendees", []),
-              &(is_map(&1) and &1["self"] == true and &1["responseStatus"] == "declined")
-            ) and
-            (get_in(event, ["organizer", "self"]) == true or
-               Enum.any?(Map.get(event, "attendees", []), &(is_map(&1) and &1["self"] == true)))
-        end)
+        |> Enum.filter(&eligible_google_event?/1)
         |> Enum.uniq_by(& &1["id"])
         |> Enum.take(40)
         |> Enum.map(fn item ->
@@ -360,11 +350,31 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
           clean_desc = SalixMeet.CalendarPreparation.strip_legacy_block(item["description"])
           {meeting_platform, meeting_url} = google_calendar_meeting_link(item, clean_desc)
           organizer_self = get_in(item, ["organizer", "self"]) == true
+          all_day? = google_all_day_event?(item)
+          birthday_props = sanitize_birthday_properties(item)
 
           item
           |> Map.put("description", clean_desc)
           |> Map.put("attendeeCount", attendee_count)
           |> Map.put("organizerSelf", organizer_self)
+          |> then(
+            &if(all_day?,
+              do: Map.put(&1, "allDay", true),
+              else: Map.delete(&1, "allDay")
+            )
+          )
+          |> then(
+            &if(item["eventType"] in ~w(birthday outOfOffice),
+              do: Map.put(&1, "eventType", item["eventType"]),
+              else: Map.delete(&1, "eventType")
+            )
+          )
+          |> then(
+            &if(map_size(birthday_props) > 0,
+              do: Map.put(&1, "birthdayProperties", birthday_props),
+              else: Map.delete(&1, "birthdayProperties")
+            )
+          )
           |> then(&if(summary != "", do: Map.put(&1, "attendeesSummary", summary), else: &1))
           |> then(
             &if(structured_attendees != [],
@@ -383,7 +393,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
           )
           |> CommaWeb.RecommendationSourceContext.attach(~w(status description location))
           |> Map.take(
-            ~w(id summary htmlLink start end attendeeCount attendeesSummary attendees meetingUrl meetingPlatform organizerSelf context)
+            ~w(id summary htmlLink start end allDay eventType birthdayProperties attendeeCount attendeesSummary attendees meetingUrl meetingPlatform organizerSelf context)
           )
           |> RecommendationSourceQuote.put(
             title: item["summary"],
@@ -472,6 +482,68 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
       _ -> {:error, :invalid_provider_response}
     end
   end
+
+  defp eligible_google_event?(event) when is_map(event) do
+    attendees = Map.get(event, "attendees", [])
+
+    event["status"] in ~w(confirmed tentative) and
+      is_binary(event["htmlLink"]) and
+      is_list(attendees) and
+      not Enum.any?(
+        attendees,
+        &(is_map(&1) and &1["self"] == true and &1["responseStatus"] == "declined")
+      ) and
+      eligible_google_event_type_and_owner?(event, attendees)
+  end
+
+  defp eligible_google_event?(_event), do: false
+
+  defp eligible_google_event_type_and_owner?(%{"eventType" => "birthday"} = event, _attendees) do
+    props = if is_map(event["birthdayProperties"]), do: event["birthdayProperties"], else: %{}
+    has_contact? = is_binary(props["contact"]) and String.trim(props["contact"]) != ""
+    owner? = get_in(event, ["organizer", "self"]) == true
+
+    cond do
+      has_contact? ->
+        false
+
+      props["type"] == "self" ->
+        true
+
+      props["type"] in ~w(anniversary custom birthday other) ->
+        owner? or is_nil(event["organizer"])
+
+      map_size(props) == 0 ->
+        owner?
+
+      true ->
+        false
+    end
+  end
+
+  defp eligible_google_event_type_and_owner?(event, attendees) do
+    event["eventType"] in [nil, "default", "outOfOffice"] and
+      (get_in(event, ["organizer", "self"]) == true or
+         Enum.any?(attendees, &(is_map(&1) and &1["self"] == true)))
+  end
+
+  defp google_all_day_event?(%{"start" => %{"date" => date} = start}) when is_binary(date) do
+    String.trim(date) != "" and is_nil(start["dateTime"])
+  end
+
+  defp google_all_day_event?(_item), do: false
+
+  defp sanitize_birthday_properties(%{
+         "eventType" => "birthday",
+         "birthdayProperties" => %{} = props
+       }) do
+    props
+    |> Map.take(~w(type customTypeName))
+    |> Enum.filter(fn {_k, v} -> is_binary(v) and String.trim(v) != "" end)
+    |> Map.new(fn {k, v} -> {k, String.slice(String.trim(v), 0, 80)} end)
+  end
+
+  defp sanitize_birthday_properties(_item), do: %{}
 
   # A promotions rescue query that fails leaves promotions out; inbox decides readability.
   defp promotion_items(

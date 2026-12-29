@@ -97,6 +97,17 @@ defmodule SalixAgent.Loops.Reconciler do
   def release_loop(agent_id, loop_id) when is_binary(agent_id) and is_binary(loop_id),
     do: release_here(agent_id, loop_id)
 
+  @doc "Stop and unload one Loop's object on this node asynchronously (non-blocking for HTTP delete)."
+  @spec release_loop_async(String.t(), String.t()) :: :ok
+  def release_loop_async(agent_id, loop_id) when is_binary(agent_id) and is_binary(loop_id) do
+    case SystemsRuntime.Proc.whereis(__MODULE__) do
+      nil -> :ok
+      _reconciler -> SystemsRuntime.Server.cast(__MODULE__, {:release_async, agent_id, loop_id})
+    end
+  catch
+    :exit, _ -> :ok
+  end
+
   # The Reconciler releases inline when its own work leads here (a sweep
   # marking a Loop undeliverable): a call to itself could not be answered.
   defp release_here(agent_id, loop_id) do
@@ -201,6 +212,10 @@ defmodule SalixAgent.Loops.Reconciler do
     {:noreply, Enum.reduce(local_agents(), state, &start_adoption(&2, &1))}
   end
 
+  def handle_cast({:release_async, agent_id, loop_id}, state) do
+    {:noreply, release(state, agent_id, loop_id, nil)}
+  end
+
   def handle_cast(_message, state), do: {:noreply, state}
 
   @impl true
@@ -277,6 +292,7 @@ defmodule SalixAgent.Loops.Reconciler do
     task =
       SystemsRuntime.TaskSupervisor.async_nolink(SalixAgent.TaskSup, fn ->
         :ok = Loops.end_past_due()
+        :ok = Loops.reap_widget_archived_sources()
 
         {TaskOwner.reconcile_settles(state.settle_cursor),
          Loops.recover_undeliverable_tasks(state.undeliverable_cursor)}
@@ -313,7 +329,7 @@ defmodule SalixAgent.Loops.Reconciler do
     # unload them now, oldest request first.
     for {loop_id, from} <- Enum.reverse(waiting) do
       do_release(agent_id, loop_id)
-      SystemsRuntime.Server.reply(from, :ok)
+      if from, do: SystemsRuntime.Server.reply(from, :ok)
     end
 
     # The Server went down while the adoption ran: its release found nothing
@@ -336,7 +352,7 @@ defmodule SalixAgent.Loops.Reconciler do
       %{state | releases: Map.put(state.releases, agent_id, waiting)}
     else
       do_release(agent_id, loop_id)
-      SystemsRuntime.Server.reply(from, :ok)
+      if from, do: SystemsRuntime.Server.reply(from, :ok)
       state
     end
   end
@@ -365,16 +381,24 @@ defmodule SalixAgent.Loops.Reconciler do
            %{available: true, session_id: session} <- Host.status(),
            {:ok, loops} <- Store.list_active_by_agent(agent_id) do
         resident = resident_by_loop(agent_id)
-        active_ids = MapSet.new(loops, & &1["id"])
+        active_by_id = Map.new(loops, &{&1["id"], &1["incarnation"] || 0})
 
-        # Objects whose Loop is no longer active here are stale residents.
-        for {loop_id, object_id} <- resident, not MapSet.member?(active_ids, loop_id) do
+        # Objects whose Loop is no longer active here, or whose incarnation was
+        # superseded (e.g. by a cross-node trigger update or replace), are stale residents.
+        {stale, current_resident} =
+          Enum.split_with(resident, fn {loop_id, {_object_id, inc}} ->
+            Map.get(active_by_id, loop_id) != inc
+          end)
+
+        for {_loop_id, {object_id, _inc}} <- stale do
           _ = Host.object_unload(object_id)
         end
 
+        kept_ids = MapSet.new(current_resident, fn {loop_id, _} -> loop_id end)
+
         outcome =
           loops
-          |> Enum.reject(&Map.has_key?(resident, &1["id"]))
+          |> Enum.reject(&MapSet.member?(kept_ids, &1["id"]))
           |> Enum.reduce(:ok, fn loop, acc ->
             case load_loop(loop, session) do
               :ok -> acc
@@ -427,7 +451,7 @@ defmodule SalixAgent.Loops.Reconciler do
   defp resident_by_loop(agent_id) do
     Host.loop_objects()
     |> Enum.filter(fn {_object_id, ref} -> ref.agent_id == agent_id end)
-    |> Map.new(fn {object_id, ref} -> {ref.loop_id, object_id} end)
+    |> Enum.map(fn {object_id, ref} -> {ref.loop_id, {object_id, ref.incarnation}} end)
   end
 
   defp load_loop(loop, host_session) do

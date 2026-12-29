@@ -508,6 +508,133 @@ defmodule SalixIM.Provider.InternalReadConversationCompactTest do
     end
   end
 
+  test "materializing a long video attachment from Router to Worker preserves its .mov extension and lets Worker read keyframes",
+       ctx do
+    long_name = String.duplicate("a", 130) <> ".mov"
+    source_path = "/imessage/attachments/" <> long_name
+
+    ffmpeg_available? =
+      not is_nil(System.find_executable("ffmpeg")) and
+        not is_nil(System.find_executable("ffprobe"))
+
+    video_bytes =
+      if ffmpeg_available? do
+        dir =
+          Path.join(
+            System.tmp_dir!(),
+            "router-worker-mov-#{Base.url_encode64(SystemsRuntime.Proc.random_bytes(12), padding: false)}"
+          )
+
+        File.mkdir_p!(dir)
+        on_exit(fn -> File.rm_rf(dir) end)
+        mov_path = Path.join(dir, "handoff.mov")
+
+        {_, 0} =
+          System.cmd(
+            "ffmpeg",
+            [
+              "-y",
+              "-loglevel",
+              "error",
+              "-f",
+              "lavfi",
+              "-i",
+              "testsrc=duration=4:size=160x120:rate=5",
+              "-c:v",
+              "mpeg4",
+              "-an",
+              "-f",
+              "mov",
+              mov_path
+            ],
+            stderr_to_stdout: true
+          )
+
+        File.read!(mov_path)
+      else
+        "mov-bytes"
+      end
+
+    assert {:ok, _} = SalixIM.Ports.AgentWorkspace.write(ctx.router, source_path, video_bytes)
+
+    assert {:ok, [bound]} =
+             SalixIM.ConversationAttachments.bind_sender_files(ctx.router, [
+               %{"type" => "file", "path" => source_path, "file_name" => long_name}
+             ])
+
+    assert {:ok, [materialized]} =
+             SalixIM.ConversationAttachments.materialize_messages(ctx.worker, [
+               %{
+                 "actor_type" => "agent",
+                 "agent_id" => ctx.router,
+                 "message_id" => "msg-long-video",
+                 "content" => [bound]
+               }
+             ])
+
+    assert [%{"path" => worker_path}] = materialized["content"]
+    assert String.ends_with?(worker_path, ".mov")
+    assert SalixMedia.VideoInput.video_path?(worker_path)
+
+    if ffmpeg_available? do
+      worker_ctx =
+        %{
+          agent_id: ctx.worker,
+          group_id: ctx.group,
+          role: "worker",
+          runtime_kind: :internal,
+          model_supports_images: true
+        }
+        |> SalixAgent.TestSupport.with_plugin_projection()
+
+      worker_ctx =
+        Map.put(
+          worker_ctx,
+          :tool_disclosure,
+          SalixAgent.ToolDisclosure.materialize("worker", :internal, worker_ctx)
+        )
+
+      [read_result] =
+        SalixAgent.Tools.execute(
+          [%{id: "worker-read-vid", name: "fs.read_file", args: %{"path" => worker_path}}],
+          worker_ctx
+        )
+
+      assert read_result.error == false
+
+      assert [
+               %{
+                 "type" => "image",
+                 "file_ref" => %{"environment_id" => "vfs", "path" => ^worker_path},
+                 "mime_type" => "video/quicktime"
+               }
+               | _
+             ] = Jason.decode!(read_result.content)
+
+      tool_msg = %{
+        role: "tool",
+        tool_name: "fs.read_file",
+        tool_call_id: "worker-read-vid",
+        content: read_result.content
+      }
+
+      assert [inlined] = SalixAgent.ImageRefs.inline([tool_msg], worker_ctx)
+      assert inlined.native_content_trusted == true
+
+      images =
+        inlined.content
+        |> Jason.decode!()
+        |> Enum.filter(&(&1["type"] == "image_url"))
+
+      assert length(images) == 4
+
+      assert Enum.all?(
+               images,
+               &String.starts_with?(&1["image_url"]["url"], "data:image/jpeg;base64,")
+             )
+    end
+  end
+
   defp append!(ctx, conversation, content, attrs \\ %{}) do
     assert {:ok, message} =
              ConversationServer.append_group_conversation_message(

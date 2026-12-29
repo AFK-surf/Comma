@@ -166,6 +166,36 @@ defmodule SalixIM.GroupTriage.Admin do
     end
   end
 
+  @doc """
+  Adds or enables one chat (`chat_id`, optional `chat_name`) for a connect's
+  group triage, ensuring the connect's triage source exists first.
+  """
+  @spec add_or_enable_chat(map()) :: {:ok, term()} | {:error, term()}
+  def add_or_enable_chat(request) when is_map(request) do
+    with {:ok, group} <- group(request),
+         :ok <- require_router(group, request),
+         {:ok, connect} <- connect(group, request),
+         chat_id when is_binary(chat_id) <-
+           present(request[:chat_id]) || {:error, :invalid_request},
+         {:ok, knowledge_project_id} <-
+           resolve_project_for_admin(group["tenant_id"], group["group_id"], true),
+         {:ok, _source} <- ensure_source(group, connect, request[:updated_by]) do
+      name =
+        present(request[:chat_name]) ||
+          Adapter.for(connect["provider"]).chat_name(connect, chat_id)
+
+      add_chat(%{
+        tenant_id: group["tenant_id"],
+        provider: connect["provider"],
+        connect_id: connect["connect_id"],
+        group_id: group["group_id"],
+        chat_id: chat_id,
+        chat_name: name || "",
+        knowledge_project_id: knowledge_project_id
+      })
+    end
+  end
+
   # A chat whose holder's connect was removed before its retirement released
   # it is released now and claimed once more.
   defp add_chat(%{provider: provider} = attrs) do
@@ -344,13 +374,19 @@ defmodule SalixIM.GroupTriage.Admin do
   defp group(_request), do: {:error, :invalid_request}
 
   defp connect(group, request) do
+    expected_generation = present(request[:expected_generation])
+
     with connect_id when is_binary(connect_id) <-
            present(request[:connect_id]) || {:error, :invalid_request},
          {:ok, %{"tenant_id" => tenant_id} = connect} <-
            ProviderConnects.get_active_connect_by_id(group["group_id"], connect_id),
          true <- connect["provider"] in @providers || {:error, :not_found},
          true <- tenant_id == group["tenant_id"] || {:error, :not_found},
-         true <- connect["managed_by"] != "comma_product" || {:error, :not_found} do
+         true <- connect["managed_by"] != "comma_product" || {:error, :not_found},
+         true <-
+           (is_nil(expected_generation) or
+              connect["connect_generation"] == expected_generation) ||
+             {:error, :stale_connect_generation} do
       {:ok, connect}
     end
   end

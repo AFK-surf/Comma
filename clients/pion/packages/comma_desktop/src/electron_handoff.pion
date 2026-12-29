@@ -26,7 +26,8 @@
 //    Station and Drive pages are told while they wait: `handoff_views`.
 // 2. The sign-ins: the Electron app's `secure-session.bin` (its SecureSessionStore envelope, sealed with Chromium's
 //    OSCrypt as `safeStorage` seals it) is opened as the Electron app opens it, read by this app itself: macOS's
-//    "<product name> Safe Storage" item (comma_net `keychain_read`, never a `security` subprocess), Windows' `Local State`
+//    "<product name> Safe Storage" item, account "<product name> Key" (falling back to "<product name>" only when not
+//    found; comma_net `keychain_read`, never a `security` subprocess), Windows' `Local State`
 //    key through DPAPI (browser_import.pion's Chromium decryption, the same format). Its accounts become this app's
 //    credential vault document (comma_core `VaultBook`), written once, whole, only where this app has none of its own,
 //    and read back from the store (`import_sign_ins`).
@@ -59,14 +60,20 @@ pub fn electron_user_data_dir(os : DesktopOs, env : (String) -> Option[String], 
   }
 }
 
-///| The keychain item the Electron app's `safeStorage` key is in on macOS: `"<app name> Safe Storage"`, account
-/// `"<app name>"` (Electron's electron_browser_main_parts.cc), its app name the product name.
-pub fn electron_safe_storage(channel : comma_protocol::CommaChannel) -> (String, String) {
-  let name = match channel {
+fn electron_app_name(channel : comma_protocol::CommaChannel) -> String {
+  match channel {
     comma_protocol::CommaChannel::Prod => "Comma"
-    _ => "Comma Staging"
+    comma_protocol::CommaChannel::Staging => "Comma Staging"
+    comma_protocol::CommaChannel::Dev => "Comma Dev"
   }
-  (name + " Safe Storage", name)
+}
+
+///| The keychain item the Electron app's `safeStorage` key is in on macOS: `"<app name> Safe Storage"`, account
+/// `"<app name> Key"` (Chromium OSCrypt on macOS; `resolve_macos_safe_storage_password` falls back to
+/// `"<app name>"` only when the primary item is missing), its app name the product name.
+pub fn electron_safe_storage(channel : comma_protocol::CommaChannel) -> (String, String) {
+  let name = electron_app_name(channel)
+  (name + " Safe Storage", name + " Key")
 }
 
 ///| `secure-session.bin` opened with the macOS `safeStorage` password: `v10` + AES-128-CBC under
@@ -719,6 +726,7 @@ pub fn run_electron_handoff(
   hooks~ : HandoffHooks = HandoffHooks::none(),
   log~ : (String) -> Unit = fn(_ : String) { () },
   until_ms~ : Int64 = -1L,
+  open_sealed~ : Option[(Bytes) -> Result[Option[String], String]] = None,
 ) -> (String, String) {
   // (the Electron app's folder not located: nothing looked at or written, the sign-ins left pending; both services wait,
   // nothing of this app's made beside it; looked for again next launch)
@@ -748,7 +756,7 @@ pub fn run_electron_handoff(
     fs_write_journal(journal, text, retries=if left <= 0L { 0 } else { (left / 200L).to_int() })
   }
   handoff_launch(place, hooks, journal, write, fn(wrote : Bool, mark : () -> Bool) {
-    handoff_sign_ins(pion_dir, fn() { import_electron_sign_ins(w, os, channel, place.electron, place.sep, secrets, wrote, mark) })
+    handoff_sign_ins(pion_dir, fn() { import_electron_sign_ins(w, os, channel, place.electron, place.sep, secrets, wrote, mark, open_sealed~) })
   })
 }
 
@@ -1575,25 +1583,75 @@ pub fn handoff_refusal(identity : AppIdentity, build_channel : comma_protocol::C
   }
 }
 
+fn read_macos_keychain_item(
+  read : (String, String) -> (Int, Option[Bytes]),
+  service : String,
+  account : String,
+) -> KeychainRead {
+  let (status, data) = read(service, account)
+  let res = macos_keychain_read_of(status, data)
+  match data {
+    // (this copy of the key's bytes is cleared; the String in the result, kept in the opener's cache, and the key
+    // derived from it are not)
+    Some(b) => {
+      for i in 0..<b.length() {
+        b[i] = (0).to_byte()
+      }
+    }
+    None => ()
+  }
+  res
+}
+
+///| Resolves the Electron app's macOS `safeStorage` password from the keychain: queries the primary item
+/// `("<app name> Safe Storage", "<app name> Key")` first, and falls back to `("<app name> Safe Storage", "<app name>")`
+/// only when the primary item is missing (`KeychainRead::KeyMissing`). Refusals and errors return immediately without a
+/// second lookup so macOS never prompts twice. Returned keychain `Bytes` are zeroed before returning.
+pub fn resolve_macos_safe_storage_password(
+  channel : comma_protocol::CommaChannel,
+  read : (String, String) -> (Int, Option[Bytes]),
+) -> Result[Option[String], String] {
+  let (service, primary_account) = electron_safe_storage(channel)
+  match read_macos_keychain_item(read, service, primary_account) {
+    KeychainRead::KeyFound(password) => Ok(Some(password))
+    KeychainRead::KeyMissing => {
+      let fallback_account = electron_app_name(channel)
+      match read_macos_keychain_item(read, service, fallback_account) {
+        KeychainRead::KeyFound(password) => Ok(Some(password))
+        KeychainRead::KeyMissing => Ok(None)
+        KeychainRead::KeyDenied | KeychainRead::KeyFailed => Err("the keychain did not answer")
+      }
+    }
+    KeychainRead::KeyDenied | KeychainRead::KeyFailed => Err("the keychain did not answer")
+  }
+}
+
 ///| Opens what the Electron app in `electron` sealed with `safeStorage`: Ok(None) it does not open (no key for it, or not its
-/// key), Err the key could not be read now. The key is read at the first use and once found held for the rest.
-pub fn electron_sealed_opener(w : World, os : DesktopOs, channel : comma_protocol::CommaChannel, electron : String, sep : String) -> (Bytes) -> Result[Option[String], String] {
-  // (macOS: the keychain's password; Windows: `Local State`)
+/// key), Err the key could not be read now. On macOS, the keychain lookup outcome (found, missing, denied or failed) is
+/// cached for the lifetime of this opener so one launch never queries or prompts the keychain more than once; a fresh
+/// opener on the next launch retries according to the handoff and legacy import rules.
+pub fn electron_sealed_opener_with(
+  w : World,
+  os : DesktopOs,
+  channel : comma_protocol::CommaChannel,
+  electron : String,
+  sep : String,
+  read_keychain~ : (String, String) -> (Int, Option[Bytes]) = fn(service : String, account : String) { comma_net::keychain_read(service, account) },
+) -> (Bytes) -> Result[Option[String], String] {
+  // (macOS: cached keychain lookup outcome for this launch; Windows: `Local State`)
+  let mac_cached : Array[Result[Option[String], String]] = []
   let found : Array[String] = []
   fn(sealed : Bytes) -> Result[Option[String], String] {
     match os {
       DesktopOs::MacOS => {
-        if found.length() == 0 {
-          let (service, account) = electron_safe_storage(channel)
-          let (status, data) = comma_net::keychain_read(service, account)
-          match macos_keychain_read_of(status, data) {
-            KeychainRead::KeyFound(password) => found.push(password)
-            // (no such item: certainly no key; refused or failed: not known now)
-            KeychainRead::KeyMissing => return Ok(None)
-            _ => return Err("the keychain did not answer")
-          }
+        if mac_cached.length() == 0 {
+          mac_cached.push(resolve_macos_safe_storage_password(channel, read_keychain))
         }
-        Ok(open_electron_session_mac(sealed, found[0]))
+        match mac_cached[0] {
+          Ok(Some(password)) => Ok(open_electron_session_mac(sealed, password))
+          Ok(None) => Ok(None)
+          Err(e) => Err(e)
+        }
       }
       DesktopOs::Windows => {
         if found.length() == 0 {
@@ -1617,6 +1675,13 @@ pub fn electron_sealed_opener(w : World, os : DesktopOs, channel : comma_protoco
   }
 }
 
+///| Opens what the Electron app in `electron` sealed with `safeStorage` using the system keychain (`comma_net::keychain_read`).
+/// On macOS, the keychain lookup outcome (found, missing, denied or failed) is cached for the lifetime of this opener so
+/// one launch never queries or prompts the keychain more than once.
+pub fn electron_sealed_opener(w : World, os : DesktopOs, channel : comma_protocol::CommaChannel, electron : String, sep : String) -> (Bytes) -> Result[Option[String], String] {
+  electron_sealed_opener_with(w, os, channel, electron, sep, read_keychain=fn(service : String, account : String) { comma_net::keychain_read(service, account) })
+}
+
 ///| What the sign-in step comes to in this app's data directory `dir`: `take`'s, but none once the person reset this app
 /// (they sign in themselves), and tried again while it cannot be told whether they did.
 pub fn handoff_sign_ins(dir : String, take : () -> String) -> String {
@@ -1636,8 +1701,13 @@ fn import_electron_sign_ins(
   secrets : dyn comma_net::SecretStore,
   wrote : Bool,
   mark : () -> Bool,
+  open_sealed~ : Option[(Bytes) -> Result[Option[String], String]] = None,
 ) -> String {
   let sealed_path = electron + sep + "secure-session.bin"
+  let opener = match open_sealed {
+    Some(o) => o
+    None => electron_sealed_opener(w, os, channel, electron, sep)
+  }
   import_sign_ins(SignInSources::{
     read_vault: fn() { comma_net::read_secret(secrets, comma_net::VAULT_KEY) },
     write_vault: fn(d : String) { secrets.set(comma_net::VAULT_KEY, d) is Ok(_) },
@@ -1656,7 +1726,7 @@ fn import_electron_sign_ins(
           }
       }
     },
-    open_sealed: electron_sealed_opener(w, os, channel, electron, sep),
+    open_sealed: opener,
   }, wrote~, mark~)
 }
 

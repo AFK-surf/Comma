@@ -38,7 +38,7 @@ defmodule SalixAgent.LoopCapabilitiesPolicyTest do
 
     policies = Capabilities.loop_round_policies(loop, agent)
     assert policies.privacy_cft_policy == :unbound
-    refute PrivacyCftPolicy.organization_read?(policies)
+    refute PrivacyCftPolicy.organization_context?(policies)
     refute PrivacyCftPolicy.allowed_tool?(policies, "memory.write")
   end
 

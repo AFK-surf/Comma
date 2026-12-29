@@ -11,6 +11,7 @@ final class FakeServer: @unchecked Sendable {
         let method: String
         let path: String
         let authorization: String?
+        let range: String?
         let body: [String: Any]
         let raw: Data
     }
@@ -97,13 +98,17 @@ final class FakeServerProtocol: URLProtocol, @unchecked Sendable {
         let body = (try? JSONSerialization.jsonObject(with: raw) as? [String: Any]) ?? [:]
         let answer = server.answer(FakeServer.Request(method: request.httpMethod ?? "GET", path: url.path,
                                                       authorization: request.value(forHTTPHeaderField: "Authorization"),
+                                                      range: request.value(forHTTPHeaderField: "Range"),
                                                       body: body, raw: raw))
         // An answer of bytes (a file) goes as it is; any other answer as JSON.
         let bytes = answer.json as? Data
         let data = bytes ?? (try? JSONSerialization.data(withJSONObject: answer.json, options: .fragmentsAllowed)) ?? Data()
-        let headers = bytes == nil
+        var headers = bytes == nil
             ? ["Content-Type": "application/json"]
             : ["Content-Type": "application/octet-stream", "Content-Length": String(data.count)]
+        if (300...399).contains(answer.status) {
+            headers["Location"] = "https://redirect.example.test/blocked"
+        }
         let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1",
                                        headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

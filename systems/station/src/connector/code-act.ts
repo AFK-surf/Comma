@@ -749,21 +749,30 @@ async function runIsolatedCodeAct(options: {
   const logs: string[] = [];
 
   return new Promise<CodeActRunResult>((resolve) => {
-    const child = spawn(
-      process.execPath,
-      [
-        "--permission",
-        "--disallow-code-generation-from-strings",
-        `--max-old-space-size=${CODE_ACT_HEAP_LIMIT_MB}`,
-        "-e",
-        CHILD_BOOTSTRAP,
-      ],
-      {
-        env: cleanChildEnv(),
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
+    const useRunner = process.env.COMMA_CODE_ACT_ENGINE === "runner";
+    const runnerBin = useRunner ? (process.env.COMMA_RUNNER_BIN || "").trim() : "";
+    const child =
+      useRunner && runnerBin
+        ? spawn(runnerBin, ["--code-act"], {
+            env: cleanChildEnv(),
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+          })
+        : spawn(
+            process.execPath,
+            [
+              "--permission",
+              "--disallow-code-generation-from-strings",
+              `--max-old-space-size=${CODE_ACT_HEAP_LIMIT_MB}`,
+              "-e",
+              CHILD_BOOTSTRAP,
+            ],
+            {
+              env: cleanChildEnv(),
+              stdio: ["pipe", "pipe", "pipe"],
+              windowsHide: true,
+            },
+          );
 
     let settled = false;
     let stderr = "";

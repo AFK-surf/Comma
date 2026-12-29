@@ -258,6 +258,9 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   } else {
     comma_ui::set_theme(None)
   }
+  if shot_home_spaces.v {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.untracked(), home_spaces_enabled: true })))
+  }
   comma_app::app_root(root, m, traffic_lights=shot_lights.v)
   if which == 9992 {
     comma_app::settings_push_subpage(comma_app_state::SettingsTab::TaskRequests, comma_app::SettingsSubpage::TaskRequestLink("https://comma.example/i?link=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"))

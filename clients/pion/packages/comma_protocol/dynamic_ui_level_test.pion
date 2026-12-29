@@ -5,3 +5,28 @@ test "dynamic UI level: versions 1 to 5 show; 0, 6 and below 0 show their summar
   debug_assert(shows_dynamic_ui_version(1L) && shows_dynamic_ui_version(5L), "1 and 5 show")
   debug_assert(!shows_dynamic_ui_version(0L) && !shows_dynamic_ui_version(6L) && !shows_dynamic_ui_version(-1L), "0, 6, -1 do not")
 }
+
+test "streaming draft ui_json decodes on SSE frames and reconnect snapshots and survives text-only deltas" {
+  let ev_json = "{\"type\":\"message_draft_started\",\"conversation_id\":\"c1\",\"draft_id\":\"d1\",\"response_key\":\"rk1\",\"revision\":1,\"source_message_ids\":[\"m1\"],\"text\":\"\",\"ui\":{\"version\":6,\"format\":\"cir/1\",\"streaming\":true,\"summary\":\"Live\",\"clock\":\"none\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Text\",\"props\":{\"text\":\"hi\"}}],\"root\":0}}"
+  let ev = match json::parse(ev_json) {
+    Ok(j) => match decode_conversation_event(j, "ev") { Ok(e) => e; Err(_) => panic("decode ev") }
+    Err(_) => panic("parse ev")
+  }
+  debug_assert(ev.ui_json is Some(_), "ev.ui_json decoded")
+  let p0 = reconcile_draft_snapshot(begin_draft_stream(idle_draft_presentation(), 1), 1, None)
+  let r1 = reduce_draft(p0, 1, DraftFrame::{
+    conversation_id: "c1", delta: None, draft_id: "d1", kind: DraftFrameKind::Started,
+    response_key: "rk1", revision: Some(1L), source_message_ids: ["m1"], text: "",
+    thread_root_message_id: None, ui_json: ev.ui_json,
+  })
+  let ui1 = match r1.presentation.active { Some(a) => a.ui_json; None => None }
+  debug_assert(ui1 is Some(_), "active draft carries ui_json")
+  // Text-only delta preserves existing ui_json
+  let r2 = reduce_draft(r1.presentation, 1, DraftFrame::{
+    conversation_id: "c1", delta: Some("hello"), draft_id: "d1", kind: DraftFrameKind::Delta,
+    response_key: "rk1", revision: Some(2L), source_message_ids: ["m1"], text: "hello",
+    thread_root_message_id: None, ui_json: None,
+  })
+  let ui2 = match r2.presentation.active { Some(a) => a.ui_json; None => None }
+  debug_assert(ui2 == ui1, "text-only delta keeps ui_json")
+}

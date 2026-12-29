@@ -376,9 +376,10 @@ pub fn BoardEngine::animate_camera_with_duration(
   now_ms : Double,
   duration_ms : Double,
 ) -> Unit {
-  self.anim_now_ms = now_ms
+  let t0 = max_d(now_ms, self.anim_now_ms)
+  self.anim_now_ms = t0
   self.spring = Some(CameraSpring::{
-    start_ms: now_ms,
+    start_ms: t0,
     duration_ms,
     from_x: self.doc.camera.x,
     from_y: self.doc.camera.y,
@@ -459,7 +460,7 @@ pub fn BoardEngine::ensure_pair_in_view(
 ///|
 /// Starts the 280ms smooth-out slide-out animation for `node_id` from behind `source_id`'s right edge.
 pub fn BoardEngine::start_birth_anim(self : BoardEngine, node_id : String, source_id : String, from_x : Double, from_y : Double, now_ms : Double) -> Unit {
-  let t0 = if self.has_active_animations() { max_d(now_ms, self.anim_now_ms) } else { now_ms }
+  let t0 = max_d(now_ms, self.anim_now_ms)
   self.anim_now_ms = t0
   let keep : Array[NodeBirthAnim] = []
   for a in self.birth_anims {
@@ -474,7 +475,7 @@ pub fn BoardEngine::start_birth_anim(self : BoardEngine, node_id : String, sourc
 ///|
 /// Starts the 1150ms prism reveal (180ms fade under reduced motion) animation for `node_id` when its skeleton resolves into a real image.
 pub fn BoardEngine::start_reveal_anim(self : BoardEngine, node_id : String, now_ms : Double) -> Unit {
-  let t0 = if self.has_active_animations() { max_d(now_ms, self.anim_now_ms) } else { now_ms }
+  let t0 = max_d(now_ms, self.anim_now_ms)
   self.anim_now_ms = t0
   let keep_b : Array[NodeBirthAnim] = []
   for a in self.birth_anims {
@@ -1295,7 +1296,7 @@ pub fn BoardEngine::set_modifiers(self : BoardEngine, alt : Bool, shift : Bool, 
   }
   match self.mode {
     TransientMode::Drag(sx, sy, cx, cy, starts, _was_cloning) => {
-      let cloning = alt && self.doc.nodes.length() + starts.length() <= board_max_nodes
+      let cloning = alt && self.has_capacity_for(starts.length())
       self.mode = TransientMode::Drag(sx, sy, cx, cy, starts, cloning)
       self.update_drag_geometry(sx, sy, cx, cy, starts, cloning, now_ms)
     }
@@ -1455,7 +1456,7 @@ pub fn BoardEngine::pointer_down(self : BoardEngine, sx : Double, sy : Double, s
         }
       }
       if starts.length() > 0 {
-        let cloning = self.alt_down && self.doc.nodes.length() + starts.length() <= board_max_nodes
+        let cloning = self.alt_down && self.has_capacity_for(starts.length())
         self.drag_dx = 0.0
         self.drag_dy = 0.0
         self.mode = TransientMode::Drag(wx, wy, wx, wy, starts, cloning)
@@ -1532,21 +1533,29 @@ pub fn BoardEngine::pointer_move(self : BoardEngine, sx : Double, sy : Double, n
           ny = orig.y + orig.h - nh
         }
       }
-      // Aspect ratio lock for image nodes.
+      // Aspect ratio lock for image/video nodes with proportional minimum size (`>= 24pt` on shorter side).
       let aspect = orig.w / max_d(orig.h, 1.0)
-      let by_w = nw / aspect
+      let min_w = if aspect >= 1.0 { 24.0 * aspect } else { 24.0 }
+      let min_h = if aspect >= 1.0 { 24.0 } else { 24.0 / max_d(aspect, 0.001) }
       if abs_d(nw - orig.w) >= abs_d(nh - orig.h) {
-        nh = max_d(by_w, 24.0)
-        match handle {
-          CornerHandle::TopLeft | CornerHandle::TopRight => ny = orig.y + orig.h - nh
-          _ => ()
-        }
+        nw = max_d(nw, min_w)
+        nh = nw / aspect
       } else {
-        nw = max_d(nh * aspect, 24.0)
-        match handle {
-          CornerHandle::TopLeft | CornerHandle::BottomLeft => nx = orig.x + orig.w - nw
-          _ => ()
+        nh = max_d(nh, min_h)
+        nw = nh * aspect
+      }
+      match handle {
+        CornerHandle::TopLeft => {
+          nx = orig.x + orig.w - nw
+          ny = orig.y + orig.h - nh
         }
+        CornerHandle::TopRight => {
+          ny = orig.y + orig.h - nh
+        }
+        CornerHandle::BottomLeft => {
+          nx = orig.x + orig.w - nw
+        }
+        CornerHandle::BottomRight => ()
       }
       self.resize_preview = Some((rid, WorldRect::{ x: nx, y: ny, w: nw, h: nh }))
     }
@@ -1643,8 +1652,68 @@ pub fn BoardEngine::pointer_up(self : BoardEngine, now_ms : Int64) -> Bool {
 // --- Commands: Add, Delete, Duplicate (Cmd+D), Nudge, Crop, PendingTask ----------------------------------------------
 
 ///|
+/// Selects all nodes on the canvas in document order (no-op while in Crop mode).
+pub fn BoardEngine::select_all(self : BoardEngine) -> Unit {
+  if self.mode is TransientMode::Crop(_, _, _) {
+    return
+  }
+  let ids : Array[String] = []
+  for n in self.doc.nodes {
+    ids.push(n.id)
+  }
+  self.selected = ids
+  self.hover_distances = []
+}
+
+fn node_extra_slots(n : BoardNode) -> Int {
+  match n.pending_task {
+    Some(pt) if pt.status == "running" && pt.action == "split_layers" => 1
+    _ => 0
+  }
+}
+
+///|
+/// Counts extra slots reserved by in-flight `split_layers` placeholders (each running `split_layers`
+/// placeholder already occupies 1 slot and needs 1 additional slot for its background/sibling layer).
+pub fn BoardEngine::reserved_extra_slots(self : BoardEngine) -> Int {
+  let mut extra = 0
+  for n in self.doc.nodes {
+    extra = extra + node_extra_slots(n)
+  }
+  extra
+}
+
+///|
+/// Returns whether `split_layers` for `node_id` can atomically land `extra_siblings` new layer cards
+/// without exceeding `board_max_nodes` (excluding `node_id`'s own 1-slot reservation, while honoring
+/// other concurrent `split_layers` reservations).
+pub fn BoardEngine::can_complete_split_layers(
+  self : BoardEngine,
+  node_id : String,
+  extra_siblings : Int,
+) -> Bool {
+  if extra_siblings < 0 {
+    return false
+  }
+  let self_reserved = match self.find_node(node_id) {
+    Some(n) => node_extra_slots(n)
+    None => 0
+  }
+  let other_reserved = self.reserved_extra_slots() - self_reserved
+  let other_res = if other_reserved > 0 { other_reserved } else { 0 }
+  self.doc.nodes.length() + other_res + extra_siblings <= board_max_nodes
+}
+
+///|
+/// Returns whether the board has atomic capacity for `needed` additional nodes (`<= board_max_nodes`),
+/// accounting for extra slots reserved by in-flight `split_layers` placeholders.
+pub fn BoardEngine::has_capacity_for(self : BoardEngine, needed : Int) -> Bool {
+  needed >= 0 && self.doc.nodes.length() + self.reserved_extra_slots() + needed <= board_max_nodes
+}
+
+///|
 pub fn BoardEngine::add_node(self : BoardEngine, node : BoardNode, select~ : Bool = true, now_ms : Int64) -> Bool {
-  if self.doc.nodes.length() >= board_max_nodes {
+  if !self.has_capacity_for(1 + node_extra_slots(node)) {
     return false
   }
   let next_nodes = self.doc.nodes.copy()
@@ -1668,11 +1737,15 @@ pub fn BoardEngine::add_nodes_batch(
   }
   let next_nodes = self.doc.nodes.copy()
   let added_ids : Array[String] = []
+  let reserved = self.reserved_extra_slots()
+  let mut extra_used = 0
   for node in nodes {
-    if next_nodes.length() >= board_max_nodes {
+    let need_extra = node_extra_slots(node)
+    if next_nodes.length() + reserved + extra_used + 1 + need_extra > board_max_nodes {
       break
     }
     next_nodes.push(node)
+    extra_used = extra_used + need_extra
     added_ids.push(node.id)
   }
   if added_ids.length() == 0 {
@@ -1866,8 +1939,9 @@ pub fn BoardEngine::duplicate_selected(self : BoardEngine, now_ms : Int64) -> Bo
   let dy = if abs_d(ox) < 1.0 && abs_d(oy) < 1.0 { 32.0 } else { oy }
   let next_nodes = self.doc.nodes.copy()
   let next_sel : Array[String] = []
+  let limit = board_max_nodes - self.reserved_extra_slots()
   for n in self.doc.nodes {
-    if self.selected.contains(n.id) && next_nodes.length() < board_max_nodes {
+    if self.selected.contains(n.id) && next_nodes.length() < limit {
       max_z += 1
       let nid = self.next_node_id(now_ms)
       next_nodes.push(BoardNode::{
@@ -1977,6 +2051,32 @@ pub fn BoardEngine::cancel_crop(self : BoardEngine) -> Unit {
 }
 
 ///|
+/// Persists or clears the immutable `source_file_path` (e.g. uploaded `wb-crop-*` PNG) on a placeholder node.
+pub fn BoardEngine::set_node_source_file_path(
+  self : BoardEngine,
+  node_id : String,
+  path : Option[String],
+  now_ms : Int64,
+) -> Bool {
+  let next_nodes : Array[BoardNode] = []
+  let mut matched = false
+  for n in self.doc.nodes {
+    if n.id == node_id {
+      matched = true
+      next_nodes.push(BoardNode::{ ..n, source_file_path: path, updated_at_ms: now_ms })
+    } else {
+      next_nodes.push(n)
+    }
+  }
+  if matched {
+    let (stamped_nodes, next_tombs) = self.stamp_transition(self.doc.nodes, next_nodes, now_ms)
+    self.doc = BoardDoc::{ ..self.doc, nodes: stamped_nodes, tombstones: next_tombs, updated_at_ms: now_ms }
+    self.dirty = true
+  }
+  matched
+}
+
+///|
 /// Updates a node's asset / pending_task (e.g. when an independent Worker Chat finishes or fails).
 pub fn BoardEngine::resolve_pending_task(
   self : BoardEngine,
@@ -2005,6 +2105,7 @@ pub fn BoardEngine::resolve_pending_task(
               natural_h: nh,
               asset: BoardAsset::{ ..n.asset, file_path: fp, mime_type },
               pending_task: None,
+              source_file_path: None,
               updated_at_ms: now_ms,
             })
             revealed_ids.push(n.id)
@@ -2381,7 +2482,8 @@ pub fn BoardEngine::add_dropped_placeholder(
     crop: BoardCrop::full(),
     video: if kind == "video" { Some(BoardVideoMeta::new(0)) } else { None },
     lineage: BoardLineage::empty(),
-    pending_task: Some(PendingTask::{ task_id, action: "drop_upload", status: "running", prompt: None, error: None }),
+    pending_task: Some(PendingTask::{ task_id, action: "drop_upload", status: "running", prompt: None, error: None, source_cropped: false }),
+    source_file_path: None,
     hlc: "",
     field_hlcs: [],
     updated_at_ms: now_ms,
@@ -2454,6 +2556,7 @@ pub fn BoardEngine::resolve_dropped_placeholder(
               status: "failed",
               prompt: None,
               error,
+              source_cropped: false,
             }),
             updated_at_ms: now_ms,
           })

@@ -152,6 +152,8 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::ConfirmEmail(c) => send(extra(comma_core::ExtraCmd::ConfirmEmail(c)))
     // (the profile is told; the core keeps it for this device once the profile has it, as `saveLocale` does)
     comma_app_state::SettingsCmd::SetLanguage(l) => send(extra(comma_core::ExtraCmd::SaveProfileLocale(l)))
+    comma_app_state::SettingsCmd::GetBillingTopup => send(extra(comma_core::ExtraCmd::GetBillingTopup))
+    comma_app_state::SettingsCmd::SaveBillingTopup(enabled, threshold, pack, cap) => send(extra(comma_core::ExtraCmd::SaveBillingTopup(enabled, threshold, pack, cap)))
     comma_app_state::SettingsCmd::OpenBillingPortal => send(extra(comma_core::ExtraCmd::OpenBillingPortal))
     comma_app_state::SettingsCmd::Checkout(p) => {
       self.analytics_checkout(p)
@@ -503,13 +505,20 @@ fn billing_view_of(s : comma_protocol::BillingSummary, plans : Array[comma_proto
     None => None
   }
   let mut sub_expires = 0L
+  let mut cycle_credits = 0L
+  let mut permanent_credits = 0L
   let mut unlimited = false
   let packs : Array[String] = []
   for g in s.grants {
     if g.source_type == "selfhost" {
       unlimited = true
     }
-    if (g.source_type == "subscription_cycle" || g.source_type == "redeem_subscription_cycle") && g.remaining_credits > 0L && g.expires_at != "" {
+    let cycle = g.source_type == "subscription_cycle" || g.source_type == "redeem_subscription_cycle"
+    if cycle { cycle_credits = cycle_credits + g.remaining_credits }
+    if g.package_code == Some("comma_credits") && g.expires_at == "" {
+      permanent_credits = permanent_credits + g.remaining_credits
+    }
+    if cycle && g.remaining_credits > 0L && g.expires_at != "" {
       let at = comma_app_state::iso_ms(g.expires_at)
       if at != 0L && (sub_expires == 0L || at < sub_expires) {
         sub_expires = at
@@ -543,6 +552,8 @@ fn billing_view_of(s : comma_protocol::BillingSummary, plans : Array[comma_proto
     period_end_ms: match sub { Some(x) => match x.current_period_end { Some(t) => ms_of_time(t); None => 0L }; None => 0L },
     scheduled,
     credits: s.current_credits,
+    cycle_credits,
+    permanent_credits,
     non_llm: s.non_llm_credits,
     non_llm_expires_ms: comma_app_state::iso_ms(s.non_llm_expires_at),
     allowance: comma_protocol::credit_allowance(s, plans),
@@ -965,6 +976,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       }
       out
     },
+    billing_topup: v.billing_topup,
     billing_failed: v.billing_error.unwrap_or(""),
     billing_loading: v.billing_loading,
     meeting_bot: match v.meeting_bot {

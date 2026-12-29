@@ -120,6 +120,37 @@ defmodule SalixAgent.LLMErrorClassificationTest do
     end
   end
 
+  # Google AI Studio answers every call of a project past its monthly spend cap
+  # with a 429 and no quota limit. Retries cannot succeed until an operator
+  # raises the cap.
+  @google_spend_cap %{
+    "error" => %{
+      "code" => 429,
+      "message" =>
+        "Your project has exceeded its monthly spending cap. Please go to AI Studio at https://aistudio.google.com/spend to manage your project spend cap. Learn more at https://aistudio.google.com/docs/billing#project-spend-caps. ",
+      "status" => "RESOURCE_EXHAUSTED"
+    }
+  }
+
+  test "a Google project past its monthly spend cap stops a platform model call without retries" do
+    for body <- [Jason.encode!([@google_spend_cap]), Jason.encode!(@google_spend_cap)] do
+      assert {:error, %{"category" => "retryable_provider_error"} = meta} =
+               Error.http("openai_chat", 429, body)
+
+      assert Error.provider_quota_exhausted?(meta)
+
+      assert {:error,
+              %{
+                "error_class" => "billing_unavailable",
+                "reason" => "model_unavailable",
+                "retryable" => false
+              } = stopped} = Error.platform_provider_quota({:error, meta})
+
+      refute Error.retryable?(stopped)
+      assert {:ok, "model_unavailable", nil} = Error.account_provider_error(stopped)
+    end
+  end
+
   test "a Google quota with a nonzero limit stays a retryable rate limit" do
     message = @google_zero_quota["error"]["message"]
 

@@ -25,6 +25,12 @@ if [ "$platform" = win32-x64 ]; then
   x=.exe node=node/node.exe
   program mesh/target/release/comma-station-w.exe
   program station/comma-desktop-screen.exe
+  if [ "${COMMA_QCC_DRIVER_REQUIRED:-0}" = 1 ] || [ -e "$dir/station/comma-qcc-driver.exe" ]; then
+    program station/comma-qcc-driver.exe
+  fi
+  if [ "${COMMA_STATION_PION_REQUIRED:-0}" = 1 ] || [ -e "$dir/station/comma-station-pion.exe" ]; then
+    program station/comma-station-pion.exe
+  fi
 else
   x='' node=node/bin/node
 fi
@@ -45,6 +51,29 @@ if [ "$bad" = 0 ]; then
   want="v$(cat "$station/.node-version")"
   if raw=$("$dir/$node" --version 2>/dev/null); then got=$(printf '%s' "$raw" | tr -d '\r'); else got=; fi
   [ "$got" = "$want" ] || missing "$node --version is '${got}', not $want"
+fi
+if [ "$bad" = 0 ] && [ "$platform" = win32-x64 ] && [ -f "$dir/station/comma-station-pion.exe" ]; then
+  case "${COMMA_STATION_PION_CHECK_VERSION:-auto}" in
+    1) check_pion_ver=1 ;;
+    0) check_pion_ver=0 ;;
+    *)
+      case "$(uname -s 2>/dev/null || true)" in
+        MINGW*|MSYS*|CYGWIN*) check_pion_ver=1 ;;
+        *) check_pion_ver=0 ;;
+      esac
+      ;;
+  esac
+  if [ "$check_pion_ver" = 1 ]; then
+    if pion_raw=$("$dir/station/comma-station-pion.exe" --version 2>/dev/null); then
+      pion_got=$(printf '%s' "$pion_raw" | tr -d '\r')
+    else
+      pion_got=
+    fi
+    case "$pion_got" in
+      "comma-station-pion "*" roles:"*" commands:"*run*) ;;
+      *) missing "station/comma-station-pion.exe --version is '${pion_got}', expected 'comma-station-pion <ver> roles:... commands:...run...'" ;;
+    esac
+  fi
 fi
 [ "$bad" = 0 ] || exit 1
 echo "station bundle $dir ($platform): complete"

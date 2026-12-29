@@ -166,6 +166,18 @@ fn PageSplit::least(self : PageSplit) -> Double {
   match self.asks { Some(a) => (a.least)(); None => 0.0 }
 }
 
+///|
+/// How wide the sidebar is at rest if it asks for `least` (0: the reader's own width).
+pub fn PageSplit::side_at_rest(self : PageSplit, least~ : Double = 0.0) -> Double {
+  let route = self.route()
+  if route <= comma_tokens::shell_single_page_width {
+    route
+  } else {
+    let w = self.width()
+    comma_app_state::split_side_drawn(route, if least > w { least } else { w })
+  }
+}
+
 // (the reader's width, or the one a drag on the seam shows before it is let go)
 fn PageSplit::width(self : PageSplit) -> Double {
   self.given().side
@@ -194,12 +206,24 @@ pub fn PageSplit::shown(self : PageSplit, route : Double) -> Bool {
 }
 
 ///|
-/// How wide the sidebar is drawn in `v`'s frame, folded away or not.
-pub fn PageSplit::drawn(self : PageSplit, route : Double, v : view::View) -> Double {
+/// How wide the sidebar is laid out, folded away or not. Where it asks for more, or no longer does, that is at once the
+/// width it comes to, and all it and the canvas hold is laid out once; `lead` has the seam drawn going there.
+pub fn PageSplit::laid(self : PageSplit, route : Double) -> Double {
   if route <= comma_tokens::shell_single_page_width {
     route
   } else {
-    comma_app_state::split_side_drawn(route, self.width() + self.grown.shown(v))
+    let (w, least) = (self.width(), self.least())
+    comma_app_state::split_side_drawn(route, if least > w { least } else { w })
+  }
+}
+
+// (how far past where it is laid out the seam is drawn in `v`'s frame, as the sidebar grows to what it asks for and back:
+// less than 0 on its way wider)
+fn PageSplit::lead(self : PageSplit, route : Double, v : view::View) -> Double {
+  if route <= comma_tokens::shell_single_page_width {
+    0.0
+  } else {
+    (comma_app_state::split_side_drawn(route, self.width() + self.grown.shown(v)) - self.laid(route)) * (1.0 - self.folded_by(v))
   }
 }
 
@@ -212,13 +236,14 @@ fn PageSplit::folded_by(self : PageSplit, v : view::View) -> Double {
 }
 
 ///|
-/// The room the sidebar takes of the route in `v`'s frame: none of the canvas's where one of the two shows at a time.
+/// The room the sidebar takes of the route as `v`'s frame lays it out: none of the canvas's where one of the two shows
+/// at a time.
 pub fn PageSplit::taken(self : PageSplit, route : Double, v : view::View) -> Double {
-  if route <= comma_tokens::shell_single_page_width { 0.0 } else { self.drawn(route, v) * (1.0 - self.folded_by(v)) }
+  if route <= comma_tokens::shell_single_page_width { 0.0 } else { self.laid(route) * (1.0 - self.folded_by(v)) }
 }
 
 ///|
-/// How wide the canvas is in `v`'s frame.
+/// How wide the canvas is as `v`'s frame lays it out.
 pub fn PageSplit::canvas(self : PageSplit, v : view::View) -> Double {
   let route = self.route()
   route - self.taken(route, v)
@@ -231,8 +256,7 @@ pub fn PageSplit::canvas_at_rest(self : PageSplit) -> Double {
   if self.room(route).single || !self.shown(route) {
     route
   } else {
-    let (w, least) = (self.width(), self.least())
-    route - comma_app_state::split_side_drawn(route, if least > w { least } else { w })
+    route - self.laid(route)
   }
 }
 
@@ -264,46 +288,52 @@ fn split_keep(m : comma_app_state::AppModel, pref : String, v : String) -> Unit 
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(pref, v))))
 }
 
-// ---- What stands at the canvas's trailing edge, as the right sidebar comes and goes
+// ---- What stands by the canvas's edges, as the right sidebar comes and goes and the page's own grows
 
-// (how far past where it is laid out the edge of the canvas around a node is drawn in the node's frame:
-// `ShellSplit::behind`; None: a page on its own)
-let canvas_edge : ui::Context[Option[(view::View) -> Double]] = ui::Context::new(fn() { None })
+// (how far past where they are laid out the leading and the trailing edge of the canvas around a node are drawn in the
+// node's frame: `PageSplit::lead`, `ShellSplit::behind`; None: a page on its own)
+let canvas_edges : ui::Context[Option[CanvasEdges]] = ui::Context::new(fn() { None })
+
+struct CanvasEdges {
+  lead : (view::View) -> Double
+  behind : (view::View) -> Double
+}
 
 ///|
-/// The window's main card's edge, for what is made in `canvas`.
-fn ShellSplit::gives_edge(self : ShellSplit, canvas : view::View) -> Unit {
-  canvas_edge.provide_is(canvas, Some(fn(v : view::View) -> Double { self.behind(v) }))
+/// The window's main card's edges, for what is made in `canvas`.
+fn ShellSplit::gives_edges(self : ShellSplit, canvas : view::View, lead~ : (view::View) -> Double = fn(_v) { 0.0 }) -> Unit {
+  canvas_edges.provide_is(canvas, Some(CanvasEdges::{ lead, behind: fn(v : view::View) -> Double { self.behind(v) } }))
 }
 
 ///|
 /// `node`, at the canvas's trailing edge or at the trailing end of its header, drawn going with the edge as the right
 /// sidebar comes and goes.
 fn goes_with_edge(node : view::View) -> Unit {
-  if signals::untracked(fn() { canvas_edge.get(node) }) is Some(behind) {
-    let _ = node.drawn_off(view::Live::By(fn() { (behind(node), 0.0) }))
+  if signals::untracked(fn() { canvas_edges.get(node) }) is Some(at) {
+    let _ = node.drawn_off(view::Live::By(fn() { ((at.behind)(node), 0.0) }))
   }
 }
 
 ///|
-/// `node`, as wide as the canvas with what it holds in its middle, drawn going to the canvas's new middle as the right
-/// sidebar comes and goes.
+/// `node`, as wide as the canvas with what it holds in its middle, drawn going to the canvas's new middle as an edge of it
+/// goes.
 fn goes_with_middle(node : view::View) -> Unit {
-  if signals::untracked(fn() { canvas_edge.get(node) }) is Some(behind) {
-    let _ = node.drawn_off(view::Live::By(fn() { (behind(node) / 2.0, 0.0) }))
+  if signals::untracked(fn() { canvas_edges.get(node) }) is Some(at) {
+    let _ = node.drawn_off(view::Live::By(fn() { (((at.lead)(node) + (at.behind)(node)) / 2.0, 0.0) }))
   }
 }
 
 ///|
-/// `line`, across the canvas, drawn as far as the canvas's edge as the right sidebar comes and goes.
+/// `line`, across the canvas, drawn as far as the canvas's edges as they go.
 fn reaches_edge(line : view::View) -> Unit {
-  if signals::untracked(fn() { canvas_edge.get(line) }) is Some(behind) {
-    let _ = line.ground_drawn(view::Live::By(fn() { wider_by(behind(line)) }))
+  if signals::untracked(fn() { canvas_edges.get(line) }) is Some(at) {
+    let _ = line.ground_drawn(view::Live::By(fn() { edges_drawn((at.lead)(line), (at.behind)(line)) }))
   }
 }
 
-fn wider_by(dw : Double) -> view::GroundShape {
-  view::GroundShape::{ dx: 0.0, dy: 0.0, dw, dh: 0.0, corners: None }
+// (its leading edge drawn `lead` and its trailing one `behind` past where they are laid out)
+fn edges_drawn(lead : Double, behind : Double) -> view::GroundShape {
+  view::GroundShape::{ dx: lead, dy: 0.0, dw: behind - lead, dh: 0.0, corners: None }
 }
 
 // ---- The fold's motion (railFoldSpring.ts, shell.css `.comma-route-sidebar-surface`)
@@ -370,6 +400,7 @@ pub fn route_split(
     let _ = host.fill().row(view::Live::Is(true))
     split_moves(host, split, active, route, room, shown)
     let going = fn(v : view::View) -> Bool { split.fold.goes(v) }
+    let lead = fn(v : view::View) -> Double { split.lead(route(), v) }
     let track = host.box(fn(track : view::View) -> Unit {
       let _ = track
       .row(view::Live::Is(true))
@@ -377,11 +408,12 @@ pub fn route_split(
       .shrink(view::Live::Is(0.0))
       .min_height(view::Live::Is(Some(0.0)))
       .clips(view::Live::Is(true))
+      .ground_drawn(view::Live::By(fn() { edges_drawn(0.0, lead(track)) }))
       .laid_nowhere(view::Live::By(fn() { !shown() && (room().single || !going(track)) }))
       // (the track cuts it; the sidebar keeps its width, so no row of it wraps again in a fold)
       let _ = track.box(fn(side : view::View) -> Unit {
         let _ = side
-        .width(view::Live::By(fn() { Some(split.drawn(route(), side)) }))
+        .width(view::Live::By(fn() { Some(split.laid(route())) }))
         .shrink(view::Live::Is(0.0))
         .min_height(view::Live::Is(Some(0.0)))
         // (on its way out it takes no press)
@@ -409,9 +441,9 @@ pub fn route_split(
       let _ = card.lays_anew(view::Live::By(fn() { route() - split.taken(route(), card) }))
       comma_ui::in_app_theme(fn() {
         panel_card(card, fn(inner : view::View) {
-          shell.gives_edge(inner)
+          shell.gives_edges(inner, lead~)
           canvas(inner, split)
-        }, behind=fn(v : view::View) { shell.behind(v) })
+        }, lead~, behind=fn(v : view::View) { shell.behind(v) })
       })
     })
     // (the seam rides the sidebar's trailing inset, and stops at the route's edge as the sidebar is folded away: where a
@@ -421,10 +453,11 @@ pub fn route_split(
     host.show(fn() { !room().single && !room().crowded }, at_once=true, fn(seam : view::View) -> Unit {
       let _ = seam
       .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
-      .width(view::Live::Is(Some(comma_tokens::shell_sidebar_inset_end)))
+      .width(view::Live::Is(Some(split_handle_hit_width)))
       .drawn_off(view::Live::By(fn() {
-        // (the inset it rides goes with the fold, so it comes to rest at the edge with the sidebar, never stopped there)
-        (split.taken(route(), seam) - comma_tokens::shell_sidebar_inset_end * (1.0 - split.folded_by(seam)), 0.0)
+        // Center the handle on the canvas panel's leading edge while expanded, and settle flush at x=0 when folded.
+        let x = split.taken(route(), seam) + lead(seam) - (split_handle_hit_width / 2.0) * (1.0 - split.folded_by(seam))
+        (if x < 0.0 { 0.0 } else { x }, 0.0)
       }))
       // (made again as it turns: folded it stands over the canvas, open on the chrome)
       seam.switch_by(folded, fn(hs : view::View, is_folded : Bool) -> Unit {
@@ -492,6 +525,8 @@ let split_handle_mouse_idle_ms : Double = 1000.0
 let split_handle_hairline_ms : Double = 140.0
 
 let split_handle_drag_slop : Double = 3.0
+
+let split_handle_hit_width : Double = 10.0
 
 // (RouteSidebarHandle.tsx: the full-height seam between the sidebar and the canvas. A press folds the sidebar or brings
 // it back; dragged, or by ← and →, it is resized, Home at its usual width; dragged under the fold width it folds, and
@@ -713,7 +748,7 @@ fn split_handle_node(
         }, at_start=false)
         let _ = h.box(fn(line : view::View) -> Unit {
           let _ = line
-          .over(view::Live::Is(true), edges=(Some(comma_tokens::shell_sidebar_inset_end / 2.0 - 0.5), Some(comma_tokens::radius_xl), None, Some(comma_tokens::radius_xl)))
+          .over(view::Live::Is(true), edges=(Some(split_handle_hit_width / 2.0 - 0.5), Some(comma_tokens::radius_xl), None, Some(comma_tokens::radius_xl)))
           .width(view::Live::Is(Some(1.0)))
           .radius(view::Live::Is(comma_tokens::radius_full))
           .points(view::Live::Is(false))
@@ -749,7 +784,7 @@ fn split_handle_node(
         })
       }
       let within = fn(w : Double) -> Double { let (lo, hi) = bounds(); if w < lo { lo } else if w > hi { hi } else { w.round() } }
-      let drawn = fn() -> Double { signals::untracked(fn() { split.drawn(route(), h) }) }
+      let drawn = fn() -> Double { signals::untracked(fn() { split.laid(route()) + split.lead(route(), h) }) }
       let keep = fn(w : Double) {
         signals::batch(fn() {
           split_keep(m, comma_app_state::sidebar_width_pref, "\{comma_app_state::page_sidebar_clamped(w).to_int()}")

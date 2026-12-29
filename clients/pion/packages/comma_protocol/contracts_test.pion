@@ -23,7 +23,7 @@ fn df(kind : DraftFrameKind, key : String, text : String, rev : Option[Int64], d
     revision: rev,
     source_message_ids: srcs,
     text,
-    thread_root_message_id: None,
+    thread_root_message_id: None, ui_json: None,
   }
 }
 
@@ -232,6 +232,32 @@ test "draft: full visibleReplyPresentation state machine across reconnects, fenc
   let done = reduce_draft(p_inc5, 5, df(DraftFrameKind::Completed, "k2", "New reply.", Some(1L), Some("."), ["m3"])).presentation
   let after = reduce_draft(done, 5, df(DraftFrameKind::Started, "k3", "Other", Some(0L), None, ["m4"])).presentation
   debug_assert(match after.active { Some(a) => a.response_key == "k2" && a.text == "New reply."; None => false }, "completed blocks displacement")
+
+  // R5: monotonic active_max_revision prevents completed(4) from locking after delta(5) with equal/empty text.
+  let mut p_ui = reconcile_draft_snapshot(begin_draft_stream(idle_draft_presentation(), 1), 1, None)
+  let df_ui = fn(kind : DraftFrameKind, rev : Int64, ui : Option[String]) -> DraftFrame {
+    DraftFrame::{
+      conversation_id: "c1",
+      draft_id: "d_ui",
+      kind,
+      response_key: "k_ui",
+      source_message_ids: ["m_u"],
+      text: "",
+      revision: Some(rev),
+      delta: None,
+      thread_root_message_id: None,
+      ui_json: ui,
+    }
+  }
+  p_ui = reduce_draft(p_ui, 1, df_ui(DraftFrameKind::Started, 1L, Some("{\"v\":1}"))).presentation
+  p_ui = reduce_draft(p_ui, 1, df_ui(DraftFrameKind::Delta, 5L, None)).presentation
+  debug_assert(p_ui.active_max_revision == Some(5L), "max rev advanced to 5")
+  p_ui = reduce_draft(p_ui, 1, df_ui(DraftFrameKind::Delta, 3L, Some("{\"v\":3}"))).presentation
+  debug_assert(p_ui.active_max_revision == Some(5L), "max rev stays 5 on out-of-order 3")
+  p_ui = reduce_draft(p_ui, 1, df_ui(DraftFrameKind::Completed, 4L, Some("{\"v\":4}"))).presentation
+  debug_assert(match p_ui.active { Some(a) => a.status is DraftStatus::Streaming; None => false }, "completed(4) < max(5) must not lock")
+  p_ui = reduce_draft(p_ui, 1, df_ui(DraftFrameKind::Delta, 6L, Some("{\"v\":6}"))).presentation
+  debug_assert(match p_ui.active { Some(a) => a.status is DraftStatus::Streaming && a.ui_json == Some("{\"v\":6}"); None => false }, "delta(6) applies cleanly")
 
   // draft_frame_kind helper.
   debug_assert(draft_frame_kind("started").is_some() && draft_frame_kind("delta").is_some() && draft_frame_kind("completed").is_some() && draft_frame_kind("cancelled").is_some() && draft_frame_kind("other").is_none(), "frame kinds")

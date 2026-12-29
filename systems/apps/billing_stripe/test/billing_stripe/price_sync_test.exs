@@ -79,6 +79,37 @@ defmodule BillingStripe.PriceSyncTest do
     assert plan.amount_minor == 2_000
   end
 
+  test "permanent pack prices share a product and sync without a recurring interval" do
+    package = Comma.Billing.PricingV1.catalog()
+    versions = Enum.filter(package.versions, &(&1.package_code == "comma_credits"))
+
+    packs = %{
+      package
+      | packages: Enum.filter(package.packages, &(&1.code == "comma_credits")),
+        versions: versions
+    }
+
+    assert {:ok, first} = BillingStripe.sync_prices(packs)
+    assert {:ok, second} = BillingStripe.sync_prices(packs)
+
+    assert Enum.map(first.provider_prices, & &1.provider_price_id) ==
+             Enum.map(second.provider_prices, & &1.provider_price_id)
+
+    currencies_and_totals =
+      for {:price, params, _opts} <- stripe_calls() do
+        refute Map.has_key?(params, :recurring)
+        {params.currency, params.unit_amount}
+      end
+
+    assert Enum.sort(currencies_and_totals) ==
+             [{"usd", 1_000}, {"usd", 5_000}, {"usd", 10_000}, {"usd", 50_000}]
+
+    assert Enum.count(stripe_calls(), &match?({:product, _, _}, &1)) == 1
+
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(package)
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(package)
+  end
+
   test "explicit sync hides and restores prices without replacing historical mappings" do
     assert {:ok, first} = BillingStripe.sync_prices(catalog())
     price_ids = Enum.map(first.provider_prices, & &1.provider_price_id)
@@ -129,11 +160,11 @@ defmodule BillingStripe.PriceSyncTest do
   end
 
   test "pre-sync keeps the exclusive personal price closed until its sale flag is synchronized" do
-    %{packages: packages, versions: versions} = catalog = Comma.Billing.PricingV1.catalog()
-    personal = Enum.find(versions, &(&1.package_code == "comma_personal"))
+    %{packages: packages} = catalog = Comma.Billing.PricingV1.catalog()
+    key = "comma_personal_monthly_v2"
+    personal = Comma.Billing.PricingV1.version_for_key(key)
     package = Enum.find(packages, &(&1.code == "comma_personal"))
     catalog = %{catalog | packages: [package], versions: [personal]}
-    key = personal.provider_lookup_key
 
     assert {:ok, %{provider_prices: [%{metadata: %{"comma_purchasable" => false}}]}} =
              BillingStripe.sync_prices(catalog)
@@ -185,6 +216,19 @@ defmodule BillingStripe.PriceSyncTest do
 
     assert {:error, {:provider_price_drift, ^key, :tax_behavior}} =
              BillingStripe.sync_prices(catalog, opts)
+  end
+
+  test "local catalog sync accepts the existing Personal v1 terms and adds v2" do
+    catalog = Comma.Billing.PricingV1.catalog()
+    v1 = Comma.Billing.PricingV1.version_for_key("comma_personal_monthly_v1")
+    previous = %{catalog | versions: [v1]}
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(previous)
+    assert BillingCommerce.PricingSync.catalog_current?(previous)
+    refute BillingCommerce.PricingSync.catalog_current?(catalog)
+
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(catalog)
+    assert BillingCommerce.PricingSync.catalog_current?(previous)
+    assert BillingCommerce.PricingSync.catalog_current?(catalog)
   end
 
   test "a bridge price must point at a product marked bridge" do

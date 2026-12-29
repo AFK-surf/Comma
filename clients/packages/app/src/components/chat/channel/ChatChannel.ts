@@ -22,11 +22,14 @@ export type QuestionCardAnswer = {
 };
 
 export type ChatSendOptions = {
+  /** The id the message goes under, where who sends it follows what becomes of it; one of its own without it. */
+  clientRequestId?: string;
   consumeDraft?: boolean;
   /** Files that go with this message alone, apart from the draft. */
   files?: { bytes: Uint8Array; name: string; size: number }[];
   replyToMessageId?: string;
   skills?: { location: string }[];
+  attachedTexts?: readonly { readonly source?: string; readonly text: string }[];
 };
 
 /** A screen's frame put into a draft: the computer's device, the screen's id and name, and its picture (a PNG, made to fit). */

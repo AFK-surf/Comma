@@ -11,7 +11,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CommaAppearanceProvider,
   CommaReducedMotionRootSync,
-  commaSignalHueDeg,
   defaultCommaAppearancePreferences,
   resolveCommaThemeSeed,
   useCommaAppearance,
@@ -21,6 +20,12 @@ import {
   CommaWebClientSettingsProvider,
   commaClientSettingsStorageKey,
 } from "../components/commaClientSettings";
+import { HomeSpacesScope } from "../components/homeSpacesFlag";
+import { useShownSpaceTheme } from "../components/home/spaces/spaceWorn";
+import {
+  plainSpaceTheme,
+  type SpaceThemeMode,
+} from "../components/home/theme/spaceThemeMath";
 import {
   legacyCommaAppearanceStorageKey,
   readLegacyCommaClientSettings,
@@ -114,6 +119,11 @@ const WindowShellProbe = () => {
   );
 };
 
+const SpaceThemeDriver = ({ mode }: { mode: SpaceThemeMode }) => {
+  useShownSpaceTheme(true, { ...plainSpaceTheme, mode });
+  return null;
+};
+
 const renderWithClientSettings = (children: React.ReactNode) =>
   render(<CommaWebClientSettingsProvider>{children}</CommaWebClientSettingsProvider>);
 
@@ -127,22 +137,6 @@ const writeClientSettings = (settings: CommaClientSettings) => {
 };
 
 describe("CommaAppearanceProvider", () => {
-  it("applies the saved theme in a read-only accessory without publishing native appearance", async () => {
-    writeClientSettings({
-      ...defaultCommaClientSettings,
-      appearance: { ...defaultCommaClientSettings.appearance, theme: "dark" },
-    });
-    renderWithClientSettings(
-      <CommaAppearanceProvider syncNativeAppearance={false}>
-        <AppearanceProbe />
-      </CommaAppearanceProvider>
-    );
-    await waitFor(() =>
-      expect(document.documentElement).toHaveAttribute("data-theme", "Dark mode")
-    );
-    expect(nativeBridge.appearance.setResolvedTheme).not.toHaveBeenCalled();
-  });
-
   beforeEach(() => {
     localStorage.clear();
     nativeBridge = installNativeBridgeMock({ platform: "electron" });
@@ -218,7 +212,7 @@ describe("CommaAppearanceProvider", () => {
     expect(localStorage.getItem(legacyCommaAppearanceStorageKey)).not.toBeNull();
   });
 
-  it("applies, persists, and restores every appearance preference", async () => {
+  it("applies, persists, and restores font size, pointer cursors, and reduced motion preferences", async () => {
     const firstRender = renderWithClientSettings(
       <CommaAppearanceProvider>
         <AppearanceProbe />
@@ -228,26 +222,14 @@ describe("CommaAppearanceProvider", () => {
     expect(screen.getByLabelText("appearance")).toHaveTextContent(
       "default:Light mode:default:false:false"
     );
-    expect(document.documentElement).toHaveAttribute("data-theme", "Light mode");
-    await waitFor(() =>
-      expect(nativeBridge.appearance.setResolvedTheme).toHaveBeenLastCalledWith("light")
-    );
 
-    await userEvent.click(screen.getByRole("button", { name: "Dark" }));
     await userEvent.click(screen.getByRole("button", { name: "Large" }));
     await userEvent.click(screen.getByRole("button", { name: "Pointer on" }));
     await userEvent.click(screen.getByRole("button", { name: "Motion reduced" }));
 
-    expect(screen.getByLabelText("appearance")).toHaveTextContent(
-      "dark:Dark mode:large:true:true"
-    );
-    expect(document.documentElement.dataset.theme).toBe("Dark mode");
     expect(document.documentElement.dataset.commaFontSize).toBe("large");
     expect(document.documentElement.dataset.commaPointerCursors).toBe("true");
     expect(document.documentElement.dataset.commaReducedMotion).toBe("true");
-    await waitFor(() =>
-      expect(nativeBridge.appearance.setResolvedTheme).toHaveBeenLastCalledWith("dark")
-    );
 
     firstRender.unmount();
     for (const attribute of [
@@ -268,10 +250,9 @@ describe("CommaAppearanceProvider", () => {
       </CommaAppearanceProvider>
     );
     expect(screen.getByLabelText("appearance")).toHaveTextContent(
-      "dark:Dark mode:large:true:true"
+      "default:Light mode:large:true:true"
     );
 
-    await userEvent.click(screen.getByRole("button", { name: "Theme Default" }));
     await userEvent.click(screen.getByRole("button", { name: "Default" }));
     await userEvent.click(screen.getByRole("button", { name: "Pointer off" }));
     await userEvent.click(screen.getByRole("button", { name: "Motion restored" }));
@@ -311,53 +292,6 @@ describe("CommaAppearanceProvider", () => {
 
     view.unmount();
     expect(root).not.toHaveAttribute("data-comma-window-translucency");
-  });
-
-  it("keeps Default on Light mode when the system color scheme changes", async () => {
-    renderWithClientSettings(
-      <CommaAppearanceProvider>
-        <AppearanceProbe />
-      </CommaAppearanceProvider>
-    );
-    expect(document.documentElement.dataset.theme).toBe("Light mode");
-    expect(document.documentElement.dataset.commaTheme).toBe("default");
-    expect(document.documentElement.style.getPropertyValue("--comma-theme-c")).toBe(
-      "0"
-    );
-
-    act(() => {
-      systemThemeListener?.({ matches: true } as MediaQueryListEvent);
-    });
-
-    expect(screen.getByLabelText("appearance")).toHaveTextContent(
-      "default:Light mode:default:false:false"
-    );
-    expect(document.documentElement.dataset.theme).toBe("Light mode");
-    await waitFor(() =>
-      expect(nativeBridge.appearance.setResolvedTheme).toHaveBeenLastCalledWith("light")
-    );
-  });
-
-  it("lets Custom follow the system color scheme until a scheme is forced", async () => {
-    renderWithClientSettings(
-      <CommaAppearanceProvider>
-        <AppearanceProbe />
-      </CommaAppearanceProvider>
-    );
-
-    await userEvent.click(screen.getByRole("button", { name: "Custom" }));
-    expect(document.documentElement.dataset.commaTheme).toBe("custom");
-    expect(document.documentElement.dataset.theme).toBe("Light mode");
-
-    act(() => {
-      systemThemeListener?.({ matches: true } as MediaQueryListEvent);
-    });
-
-    expect(document.documentElement.dataset.theme).toBe("Dark mode");
-    expect(document.documentElement.dataset.commaTheme).toBe("custom");
-    await waitFor(() =>
-      expect(nativeBridge.appearance.setResolvedTheme).toHaveBeenLastCalledWith("dark")
-    );
   });
 
   it("publishes the effective system motion preference without persisting it", () => {
@@ -435,7 +369,7 @@ describe("CommaAppearanceProvider", () => {
     expect(document.documentElement.dataset.commaReducedMotion).toBe("true");
   });
 
-  it("maps legacy theme ids and applies Signal Dark from Comma blue", async () => {
+  it("maps legacy theme ids and resolves theme seed math cleanly", () => {
     for (const theme of ["magic-blue", "twilight", "ink", "classic-dark"] as const) {
       localStorage.setItem(
         legacyCommaAppearanceStorageKey,
@@ -485,35 +419,6 @@ describe("CommaAppearanceProvider", () => {
       commaThemeLightnessMin
     );
 
-    renderWithClientSettings(
-      <CommaAppearanceProvider>
-        <AppearanceProbe />
-      </CommaAppearanceProvider>
-    );
-
-    await userEvent.click(screen.getByRole("button", { name: "Signal Dark" }));
-
-    expect(screen.getByLabelText("appearance")).toHaveTextContent(
-      "signal-dark:Dark mode:default:false:false"
-    );
-    expect(document.documentElement.dataset.theme).toBe("Dark mode");
-    expect(document.documentElement.dataset.commaTheme).toBe("signal-dark");
-    expect(
-      Number.parseFloat(
-        document.documentElement.style.getPropertyValue("--comma-theme-h")
-      )
-    ).toBeCloseTo(commaSignalHueDeg, 0);
-    expect(
-      Number.parseFloat(
-        document.documentElement.style.getPropertyValue("--comma-theme-c")
-      )
-    ).toBeGreaterThan(0.06);
-    await waitFor(() =>
-      expect(nativeBridge.appearance.setResolvedTheme).toHaveBeenLastCalledWith("dark")
-    );
-  });
-
-  it("keeps Default achromatic, tints Soft Light, and persists Custom hue, chroma, and lightness", async () => {
     expect(resolveCommaThemeSeed("default", "Light mode", 120, 0.08).chroma).toBe(0);
     expect(
       resolveCommaThemeSeed("light", "Light mode", 120, 0.08).chroma
@@ -523,81 +428,47 @@ describe("CommaAppearanceProvider", () => {
       chroma: 0.08,
       lightness: defaultCommaAppearancePreferences.customLightness,
     });
-
-    renderWithClientSettings(
-      <CommaAppearanceProvider>
-        <AppearanceProbe />
-      </CommaAppearanceProvider>
-    );
-
-    await userEvent.click(screen.getByRole("button", { name: "Soft Light" }));
-    expect(document.documentElement.dataset.theme).toBe("Light mode");
-    expect(document.documentElement.dataset.commaTheme).toBe("light");
-    expect(
-      Number.parseFloat(
-        document.documentElement.style.getPropertyValue("--comma-theme-c")
-      )
-    ).toBeGreaterThan(0);
-
-    await userEvent.click(screen.getByRole("button", { name: "Theme Default" }));
-    expect(document.documentElement.dataset.theme).toBe("Light mode");
-    expect(document.documentElement.dataset.commaTheme).toBe("default");
-    expect(document.documentElement.style.getPropertyValue("--comma-theme-c")).toBe(
-      "0"
-    );
-
-    await userEvent.click(screen.getByRole("button", { name: "Custom" }));
-    await userEvent.click(screen.getByRole("button", { name: "Hue 120" }));
-    await userEvent.click(screen.getByRole("button", { name: "Chroma 0.08" }));
-    await userEvent.click(screen.getByRole("button", { name: "Lightness 0.6" }));
-    expect(document.documentElement.dataset.commaTheme).toBe("custom");
-    expect(document.documentElement.style.getPropertyValue("--comma-theme-h")).toBe(
-      "120deg"
-    );
-    expect(document.documentElement.style.getPropertyValue("--comma-theme-c")).toBe(
-      "0.08"
-    );
-    expect(document.documentElement.style.getPropertyValue("--comma-theme-l")).toBe(
-      "0.6"
-    );
-    expect(readStoredClientSettings().appearance).toEqual({
-      theme: "custom",
-      customHue: 120,
-      customChroma: 0.08,
-      customLightness: 0.6,
-      customScheme: "system",
-      fontFamily: null,
-      fontSize: "default",
-      pointerCursors: false,
-      reducedMotion: false,
-      windowTranslucency: true,
-      windowTransparency: 50,
-    });
   });
 
-  it("lets Custom force light or dark without leaving the custom seed", async () => {
-    renderWithClientSettings(
-      <CommaAppearanceProvider>
-        <AppearanceProbe />
-      </CommaAppearanceProvider>
+  it("drives global app theme from 3-state Space Theme (auto/light/dark) when Home Spaces are enabled", async () => {
+    const { rerender } = renderWithClientSettings(
+      <HomeSpacesScope enabled>
+        <CommaAppearanceProvider>
+          <SpaceThemeDriver mode="dark" />
+          <AppearanceProbe />
+        </CommaAppearanceProvider>
+      </HomeSpacesScope>
     );
 
-    await userEvent.click(screen.getByRole("button", { name: "Custom" }));
-    expect(document.documentElement.dataset.theme).toBe("Light mode");
-
-    await userEvent.click(screen.getByRole("button", { name: "Custom dark" }));
     expect(document.documentElement.dataset.theme).toBe("Dark mode");
-    expect(document.documentElement.dataset.commaTheme).toBe("custom");
-    await waitFor(() =>
-      expect(nativeBridge.appearance.setResolvedTheme).toHaveBeenLastCalledWith("dark")
-    );
 
-    await userEvent.click(screen.getByRole("button", { name: "Custom light" }));
+    rerender(
+      <CommaWebClientSettingsProvider>
+        <HomeSpacesScope enabled>
+          <CommaAppearanceProvider>
+            <SpaceThemeDriver mode="light" />
+            <AppearanceProbe />
+          </CommaAppearanceProvider>
+        </HomeSpacesScope>
+      </CommaWebClientSettingsProvider>
+    );
     expect(document.documentElement.dataset.theme).toBe("Light mode");
-    expect(document.documentElement.dataset.commaTheme).toBe("custom");
-    expect(readStoredClientSettings().appearance).toMatchObject({
-      theme: "custom",
-      customScheme: "light",
+
+    rerender(
+      <CommaWebClientSettingsProvider>
+        <HomeSpacesScope enabled>
+          <CommaAppearanceProvider>
+            <SpaceThemeDriver mode="auto" />
+            <AppearanceProbe />
+          </CommaAppearanceProvider>
+        </HomeSpacesScope>
+      </CommaWebClientSettingsProvider>
+    );
+    expect(document.documentElement.dataset.theme).toBe("Light mode");
+
+    act(() => {
+      systemThemeListener?.({ matches: true } as MediaQueryListEvent);
     });
+    expect(document.documentElement.dataset.theme).toBe("Dark mode");
   });
 });

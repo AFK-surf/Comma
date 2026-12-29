@@ -93,3 +93,18 @@ export type ThreadWhiteboardOpenFn = ((target: ThreadWhiteboardOpenTarget) => vo
 export const ThreadWhiteboardOpenContext = createContext<
   ThreadWhiteboardOpenFn | undefined
 >(undefined);
+
+/** Looks up the user message ID for a given `clientRequestId` in the current thread without triggering re-renders. */
+export const ThreadRequestMessageIdContext = createContext<
+  ((clientRequestId: string) => string | undefined) | undefined
+>(undefined);
+
+/**
+ * Keeps a message of the transcript mounted while something in it plays, until
+ * the returned release. Absent where messages are never unmounted by scrolling.
+ */
+export const ThreadKeepMessageMountedContext = createContext<
+  ((messageId: string) => () => void) | undefined
+>(undefined);
+
+export const ComposerDocksVeiledContext = createContext(false);

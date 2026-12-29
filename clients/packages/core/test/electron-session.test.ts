@@ -2645,4 +2645,321 @@ describe("protected app authentication", () => {
     expect(t.main.active).toBeNull();
     await t.core.close();
   });
+
+  it("does not enter indeterminate when productUnauthorized races with reconcile invalidation", async () => {
+    let releaseProbe!: () => void;
+    const t = setup({
+      stored: storedCredential(),
+      before: ({ api }) => {
+        serveSessions(api, {});
+        releaseProbe = api.hold("GET", "/v1/comma/auth/session");
+      },
+    });
+    await t.time.pass(20);
+    expect(t.state().phase).toBe("signed_in");
+    const lease = t.core.session.lease()!;
+    expect(lease).not.toBeNull();
+
+    const releaseInvalidate = t.main.holdNext("invalidate");
+    releaseProbe();
+    await t.time.pass(20);
+    expect(t.main.changes.filter((c) => c === "invalidate")).toHaveLength(1);
+
+    // Concurrent product 401 arrives while reconcile's invalidate I/O is suspended.
+    t.lifecycle.productUnauthorized(lease);
+    await t.time.pass(10);
+
+    releaseInvalidate();
+    await t.time.pass(20);
+
+    expect(t.state()).toMatchObject({ phase: "signed_out", reason: "unauthorized" });
+    expect(t.phases).not.toContain("indeterminate");
+    expect(t.main.changes.filter((c) => c === "invalidate")).toHaveLength(1);
+    expect(t.main.active).toBeNull();
+    await t.core.close();
+  });
+
+  it("re-reads vault when invalidate returns null: signs out if already empty, re-reconciles if replaced, indeterminate if still present or unreadable", async () => {
+    // 1. active already cleared externally -> signed_out("unauthorized")
+    {
+      let releaseProbe!: () => void;
+      const t = setup({
+        stored: storedCredential(),
+        before: ({ api }) => {
+          serveSessions(api, {});
+          releaseProbe = api.hold("GET", "/v1/comma/auth/session");
+        },
+      });
+      await t.time.pass(20);
+      expect(t.state().phase).toBe("signed_in");
+      t.main.active = null;
+      releaseProbe();
+      await t.time.pass(20);
+      expect(t.state()).toMatchObject({ phase: "signed_out", reason: "unauthorized" });
+      expect(t.phases).not.toContain("indeterminate");
+      await t.core.close();
+    }
+
+    // 2. active replaced by a newer session -> keeps newer session, never signs out or marks indeterminate
+    {
+      let releaseProbe!: () => void;
+      const newer = storedCredential({
+        token: "newer_secret",
+        sessionId: "session-2",
+        userId: "user-2",
+        email: "newer@example.com",
+      });
+      const t = setup({
+        stored: storedCredential(),
+        before: ({ api }) => {
+          serveSessions(api, {
+            newer_secret: {
+              expires_at: 1_900_000_200,
+              session_id: "session-2",
+              user: {
+                email: "newer@example.com",
+                id: "user-2",
+                name: "Newer",
+                status: "active",
+              },
+            },
+          });
+          releaseProbe = api.hold("GET", "/v1/comma/auth/session");
+        },
+      });
+      await t.time.pass(20);
+      expect(t.state().phase).toBe("signed_in");
+      t.main.active = newer;
+      releaseProbe();
+      await t.time.pass(40);
+      expect(t.state()).toMatchObject({
+        phase: "signed_in",
+        principal: { userId: "user-2" },
+        session: { sessionId: "session-2" },
+      });
+      expect(t.main.active?.token).toBe("newer_secret");
+      expect(t.phases).not.toContain("signed_out");
+      expect(t.phases).not.toContain("indeterminate");
+      await t.core.close();
+    }
+
+    // 3. invalidate returns null while old credential is still in vault -> indeterminate
+    {
+      let releaseProbe!: () => void;
+      const t = setup({
+        stored: storedCredential(),
+        before: ({ api }) => {
+          serveSessions(api, {});
+          releaseProbe = api.hold("GET", "/v1/comma/auth/session");
+        },
+      });
+      await t.time.pass(20);
+      t.main.failNext("invalidate", "refuse");
+      releaseProbe();
+      await t.time.pass(20);
+      expect(t.state()).toMatchObject({
+        phase: "indeterminate",
+        problem: { code: "credential_mutation_uncertain" },
+      });
+      await t.core.close();
+    }
+
+    // 4. invalidate returns null and vault re-read fails -> indeterminate
+    {
+      let releaseProbe!: () => void;
+      const t = setup({
+        stored: storedCredential(),
+        before: ({ api }) => {
+          serveSessions(api, {});
+          releaseProbe = api.hold("GET", "/v1/comma/auth/session");
+        },
+      });
+      await t.time.pass(20);
+      t.main.failNext("invalidate", "refuse");
+      t.main.failNext("read", "fail");
+      releaseProbe();
+      await t.time.pass(20);
+      expect(t.state()).toMatchObject({
+        phase: "indeterminate",
+        problem: { code: "credential_mutation_uncertain" },
+      });
+      await t.core.close();
+    }
+  });
+
+  it("does not stick in invalidating when consecutive replacements (A -> B -> C) fail adopt during replacement reconcile", async () => {
+    let releaseProbeA!: () => void;
+    const sessionB = storedCredential({
+      token: "session_b_secret",
+      sessionId: "session-b",
+      userId: "user-b",
+      email: "b@example.com",
+    });
+    const sessionC = storedCredential({
+      token: "session_c_secret",
+      sessionId: "session-c",
+      userId: "user-c",
+      email: "c@example.com",
+    });
+    const t = setup({
+      stored: storedCredential(),
+      before: ({ api }) => {
+        serveSessions(api, {
+          session_b_secret: {
+            expires_at: 1_900_000_200,
+            session_id: "session-b",
+            user: { email: "b@example.com", id: "user-b", name: "B", status: "active" },
+          },
+          session_c_secret: {
+            expires_at: 1_900_000_300,
+            session_id: "session-c",
+            user: { email: "c@example.com", id: "user-c", name: "C", status: "active" },
+          },
+        });
+        releaseProbeA = api.hold("GET", "/v1/comma/auth/session");
+      },
+    });
+    await t.time.pass(20);
+    expect(t.state().phase).toBe("signed_in");
+
+    // Replace A with B before A's 401 probe completes, and hold B's adopt.
+    t.main.active = sessionB;
+    const releaseAdoptB = t.main.holdNext("adopt");
+    releaseProbeA();
+    await t.time.pass(40);
+
+    // While B's adopt is suspended, replace B with C and release B's adopt.
+    t.main.active = sessionC;
+    releaseAdoptB();
+    await t.time.pass(40);
+
+    // Must settle to retryable indeterminate (never stuck in invalidating) and preserve C.
+    expect(t.state()).toMatchObject({
+      phase: "indeterminate",
+      problem: { code: "credential_mutation_uncertain" },
+    });
+    expect(t.main.active?.token).toBe("session_c_secret");
+
+    // Manual recover now adopts C cleanly.
+    await t.ask("session.recover", {});
+    await t.time.pass(40);
+    expect(t.state()).toMatchObject({
+      phase: "signed_in",
+      principal: { userId: "user-c" },
+      session: { sessionId: "session-c" },
+    });
+    expect(t.main.active?.token).toBe("session_c_secret");
+    await t.core.close();
+  });
+
+  it("bounds replacement reconcile when replacement B also 401s while replaced by C", async () => {
+    let releaseProbeA!: () => void;
+    let releaseProbeB!: () => void;
+    const sessionB = storedCredential({
+      token: "session_b_401",
+      sessionId: "session-b",
+      userId: "user-b",
+      email: "b@example.com",
+    });
+    const sessionC = storedCredential({
+      token: "session_c_valid",
+      sessionId: "session-c",
+      userId: "user-c",
+      email: "c@example.com",
+    });
+    const t = setup({
+      stored: storedCredential(),
+      before: ({ api }) => {
+        serveSessions(api, {
+          session_c_valid: {
+            expires_at: 1_900_000_300,
+            session_id: "session-c",
+            user: { email: "c@example.com", id: "user-c", name: "C", status: "active" },
+          },
+        });
+        releaseProbeA = api.hold("GET", "/v1/comma/auth/session");
+      },
+    });
+    await t.time.pass(20);
+    expect(t.state().phase).toBe("signed_in");
+
+    // Replace A with B (which will also 401), and hold B's probe.
+    t.main.active = sessionB;
+    releaseProbeB = t.api.hold("GET", "/v1/comma/auth/session");
+    releaseProbeA();
+    await t.time.pass(40);
+
+    // While B's probe is suspended, replace B with valid C and release B's 401 probe.
+    t.main.active = sessionC;
+    releaseProbeB();
+    await t.time.pass(40);
+
+    // Bounded: settles to indeterminate without looping or overwriting C.
+    expect(t.state()).toMatchObject({
+      phase: "indeterminate",
+      problem: { code: "credential_mutation_uncertain" },
+    });
+    expect(t.main.active?.token).toBe("session_c_valid");
+
+    // Manual recover signs in as C.
+    await t.ask("session.recover", {});
+    await t.time.pass(40);
+    expect(t.state()).toMatchObject({
+      phase: "signed_in",
+      principal: { userId: "user-c" },
+      session: { sessionId: "session-c" },
+    });
+    expect(t.main.active?.token).toBe("session_c_valid");
+    await t.core.close();
+  });
+
+  it("maps identity_conflict and provider_already_linked to provider_already_linked, keeping link_changed and generic 409 as conflict", async () => {
+    const t = setup({
+      ios: true,
+      before: ({ api }) => {
+        api.on("POST", "/v1/comma/auth/apple/attempt", {
+          attempt_id: "apple-attempt-1",
+          client_id: "surf.comma.ios",
+          nonce: "apple-nonce",
+        });
+        api.on("POST", "/v1/comma/auth/google/attempt", {
+          ...googleAttempt,
+          platform: "ios",
+        });
+      },
+    });
+    await startedSignedOut(t);
+
+    for (const serverCode of [
+      "provider_already_linked",
+      "identity_conflict",
+    ] as const) {
+      t.api.on("POST", "/v1/comma/auth/apple", json(409, { error: serverCode }));
+      expect(await t.ask("session.apple", { expected: t.expected() })).toMatchObject({
+        ok: false,
+        error: { code: "provider_already_linked", retryable: false, recovery: "none" },
+      });
+
+      t.api.on("POST", "/v1/comma/auth/google", json(409, { error: serverCode }));
+      expect(
+        await t.ask("session.google.desktop", { expected: t.expected() })
+      ).toMatchObject({
+        ok: false,
+        error: { code: "provider_already_linked", retryable: false, recovery: "none" },
+      });
+    }
+
+    for (const serverCode of [
+      "apple_link_changed",
+      "google_link_changed",
+      "some_other_409",
+    ] as const) {
+      t.api.on("POST", "/v1/comma/auth/apple", json(409, { error: serverCode }));
+      expect(await t.ask("session.apple", { expected: t.expected() })).toMatchObject({
+        ok: false,
+        error: { code: "conflict", retryable: false, recovery: "none" },
+      });
+    }
+    await t.core.close();
+  });
 });

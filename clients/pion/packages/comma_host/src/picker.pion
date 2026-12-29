@@ -113,7 +113,13 @@ pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, p
   let byte_items : Array[(String, Bytes)] = []
   let worker_held : Array[(String, Int, Int64, Int64)] = []
   let pre_refused : Array[Refusal] = []
-  let mut remaining = ATTACH_FILES_MAX - thread_attach_count(bridge.model, thread) - files_host_pending_count(thread)
+  let mut remaining = match bridge.station_files_room(thread) {
+    Some(sr) => {
+      let on_way = files_host_pending(thread)
+      sr - on_way.0 - on_way.1
+    }
+    None => ATTACH_FILES_MAX - thread_attach_count(bridge.model, thread) - files_host_pending_count(thread)
+  }
   if remaining < 0 {
     remaining = 0
   }
@@ -122,6 +128,16 @@ pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, p
     avail_budget = 0L
   }
   let use_worker = files_hosts.length() > 0
+  let existing_local_paths : Array[String] = []
+  if bridge.attachment_station(thread) != "" {
+    for it in signals::untracked(fn() { bridge.model.pasted_for(thread) }).items {
+      match it.status {
+        comma_app_state::AttachmentStatus::LocalPath(p) => existing_local_paths.push(p)
+        _ => ()
+      }
+    }
+  }
+  let seen_station_paths : Array[String] = []
   // Flush adjacent runs of the same transport kind in exact picker selection order so `attachment_order` never reorders
   // held / path / byte entries from one multi-select batch.
   let flush_held = fn() {
@@ -202,9 +218,20 @@ pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, p
       flush_held()
       flush_bytes()
       path_items.push(ui::DroppedPath::{ path: f.src, dir: false, size: f.size })
-      // (on a conversation's message a file from this computer that is no picture takes no upload's place)
-      if (is_picture(f.name, makes_jpegs(bridge, thread)) || !comma_app_state::takes_local_files(thread)) && f.size <= (if bridge.attachment_station(thread) != "" { comma_app_state::station_file_limit } else { ATTACH_STREAM_MAX }).to_double() && remaining > 0 {
-        remaining = remaining - 1
+      let by_path_routed = use_worker && !goes_up_as_picture(bridge, thread, f.name) && path_fits_a_line(f.src) && routes_by_local_path(f.name, f.size.to_int64(), bridge.local_path_mode(thread))
+      // (a station's 8-file cap counts both named and uploaded files; otherwise only files that actually upload consume upload room)
+      if bridge.attachment_station(thread) != "" {
+        let dup_named = by_path_routed && (existing_local_paths.contains(f.src) || seen_station_paths.contains(f.src))
+        if by_path_routed && !dup_named {
+          seen_station_paths.push(f.src)
+        }
+        if !dup_named && f.size <= comma_app_state::station_file_limit.to_double() && remaining > 0 {
+          remaining = remaining - 1
+        }
+      } else {
+        if !by_path_routed && (comma_app_state::is_local_image_name(f.name) || !bridge.stages_local_files(thread)) && f.size <= ATTACH_STREAM_MAX.to_double() && remaining > 0 {
+          remaining = remaining - 1
+        }
       }
     } else {
       let sz = f.bytes.length().to_int64()

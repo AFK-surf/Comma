@@ -306,6 +306,15 @@ export function buildCatalog(snapshot, extra = additions) {
     for (const model of models.values())
       if (cappedBy(rule, model) && (model.context_tokens ?? 0) > rule.cap) model.context_tokens = rule.cap;
 
+  // The first context price break. Keep every tier for models with more than one.
+  for (const model of models.values()) {
+    const thresholds = (model.price_tiers ?? [])
+      .map(({ tier }) => tier)
+      .filter((tier) => tier?.type === "context" && Number.isSafeInteger(tier.size) && tier.size > 0)
+      .map((tier) => tier.size);
+    if (thresholds.length) model.context_threshold_tokens = Math.min(...thresholds);
+  }
+
   const vendorOrder = ["openai", "anthropic", "google", "xai", "deepseek", "qwen", "kimi", "glm", "minimax", "mistral", "xiaomi", "ant-ling", "meta", "nvidia", "other"];
   const sorted = [...models.values()].sort(
     (a, b) =>

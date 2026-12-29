@@ -1,0 +1,1513 @@
+import "comma_tls"
+import "rand"
+import "thread"
+import "websocket"
+
+pub let WS_MAX_MESSAGE_BYTES : Int = 16 * 1024 * 1024
+let WS_HANDSHAKE_MAX_BYTES : Int = 65536
+pub let PROXY_DIAL_TIMEOUT_MS : Int = 10000
+
+pub struct ParsedWsUrl {
+  pub is_tls : Bool
+  pub host : String
+  pub port : Int
+  pub path_and_query : String
+  pub host_header : String
+  pub connect_authority : String
+}
+
+pub struct ParsedProxyUrl {
+  pub is_tls : Bool
+  pub host : String
+  pub port : Int
+  pub auth_header : String
+}
+
+fn parse_port_decimal(s : String) -> Result[Int, String] {
+  if s.length() == 0 || s.length() > 5 {
+    return Err("invalid port: " + s)
+  }
+  let mut p = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return Err("invalid port: " + s)
+    }
+    p = p * 10 + (c - 48)
+    i = i + 1
+  }
+  if p < 1 || p > 65535 {
+    return Err("port out of range: " + s)
+  }
+  Ok(p)
+}
+
+/// Parse a `ws://` or `wss://` URL into host, port, path+query, Host header, and CONNECT authority.
+pub fn parse_ws_url(url : String) -> Result[ParsedWsUrl, String] {
+  let (is_tls, default_port, rest) = if url.starts_with("wss://") {
+    (true, 443, url.slice(6, url.length()))
+  } else if url.starts_with("ws://") {
+    (false, 80, url.slice(5, url.length()))
+  } else {
+    return Err("websocket URL must start with ws:// or wss://")
+  }
+  if rest.length() == 0 {
+    return Err("websocket URL missing host")
+  }
+  let mut authority_end = rest.length()
+  let mut i = 0
+  while i < rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 {
+      authority_end = i
+      break
+    }
+    i = i + 1
+  }
+  let authority = rest.slice(0, authority_end)
+  let raw_path = if authority_end < rest.length() {
+    rest.slice(authority_end, rest.length())
+  } else {
+    "/"
+  }
+  let path_and_query = if raw_path.starts_with("?") {
+    "/" + raw_path
+  } else if raw_path == "" {
+    "/"
+  } else {
+    raw_path
+  }
+
+  let mut host = ""
+  let mut port = default_port
+  let mut is_ipv6 = false
+  if authority.starts_with("[") {
+    let close = authority.index_of("]")
+    if close <= 1 {
+      return Err("malformed IPv6 host in websocket URL")
+    }
+    host = authority.slice(1, close)
+    is_ipv6 = true
+    if close + 1 < authority.length() {
+      if authority.code_unit_at(close + 1) != 58 {
+        return Err("unexpected trailing characters after IPv6 host")
+      }
+      port = parse_port_decimal(authority.slice(close + 2, authority.length()))?
+    }
+  } else {
+    let colon = authority.index_of(":")
+    if colon >= 0 {
+      host = authority.slice(0, colon)
+      port = parse_port_decimal(authority.slice(colon + 1, authority.length()))?
+    } else {
+      host = authority
+    }
+  }
+  if host.length() == 0 {
+    return Err("empty host in websocket URL")
+  }
+  let host_part = if is_ipv6 { "[" + host + "]" } else { host }
+  let host_header = if port == default_port {
+    host_part
+  } else {
+    host_part + ":" + port.to_string()
+  }
+  let connect_authority = host_part + ":" + port.to_string()
+  Ok(ParsedWsUrl::{
+    is_tls: is_tls,
+    host: host,
+    port: port,
+    path_and_query: path_and_query,
+    host_header: host_header,
+    connect_authority: connect_authority,
+  })
+}
+
+fn hex_nibble(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    -1
+  }
+}
+
+fn percent_decode(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c == 37 && i + 2 < n {
+      let hi = hex_nibble(s.code_unit_at(i + 1))
+      let lo = hex_nibble(s.code_unit_at(i + 2))
+      if hi >= 0 && lo >= 0 {
+        sb.write_byte((hi * 16 + lo).to_byte())
+        i = i + 3
+        continue
+      }
+    }
+    sb.write_byte((c & 0xFF).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// Parse an HTTP/HTTPS proxy URL (`http://[user:pass@]host[:port]`, `https://...`, or bare `host:port`).
+pub fn parse_proxy_url(raw : String) -> Result[ParsedProxyUrl, String] {
+  let trimmed = raw.trim()
+  if trimmed.length() == 0 {
+    return Err("empty proxy URL")
+  }
+  let (is_tls, default_port, rest) = if trimmed.starts_with("https://") {
+    (true, 443, trimmed.slice(8, trimmed.length()))
+  } else if trimmed.starts_with("http://") {
+    (false, 80, trimmed.slice(7, trimmed.length()))
+  } else if trimmed.contains("://") {
+    return Err("unsupported proxy URL scheme: " + trimmed)
+  } else {
+    (false, 80, trimmed)
+  }
+  let mut authority_end = rest.length()
+  let mut i = 0
+  while i < rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 {
+      authority_end = i
+      break
+    }
+    i = i + 1
+  }
+  let full_auth = rest.slice(0, authority_end)
+  let mut at_pos = -1
+  let mut ai = 0
+  while ai < full_auth.length() {
+    if full_auth.code_unit_at(ai) == 64 {
+      at_pos = ai
+    }
+    ai = ai + 1
+  }
+  let mut auth_header = ""
+  let hostport = if at_pos >= 0 {
+    let userinfo = full_auth.slice(0, at_pos)
+    let colon = userinfo.index_of(":")
+    let decoded = if colon >= 0 {
+      percent_decode(userinfo.slice(0, colon)) + ":" + percent_decode(userinfo.slice(colon + 1, userinfo.length()))
+    } else {
+      percent_decode(userinfo) + ":"
+    }
+    auth_header = "Basic " + websocket::base64_encode(decoded.to_bytes())
+    full_auth.slice(at_pos + 1, full_auth.length())
+  } else {
+    full_auth
+  }
+
+  let mut host = ""
+  let mut port = default_port
+  if hostport.starts_with("[") {
+    let close = hostport.index_of("]")
+    if close <= 1 {
+      return Err("malformed IPv6 host in proxy URL")
+    }
+    host = hostport.slice(1, close)
+    if close + 1 < hostport.length() {
+      if hostport.code_unit_at(close + 1) != 58 {
+        return Err("unexpected characters after IPv6 proxy host")
+      }
+      port = parse_port_decimal(hostport.slice(close + 2, hostport.length()))?
+    }
+  } else {
+    let colon = hostport.index_of(":")
+    if colon >= 0 {
+      host = hostport.slice(0, colon)
+      port = parse_port_decimal(hostport.slice(colon + 1, hostport.length()))?
+    } else {
+      host = hostport
+    }
+  }
+  if host.length() == 0 {
+    return Err("empty host in proxy URL")
+  }
+  Ok(ParsedProxyUrl::{ is_tls: is_tls, host: host, port: port, auth_header: auth_header })
+}
+
+fn is_valid_hdr_name(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c == 45 ||
+    c == 95 ||
+    c == 46
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_valid_hdr_val(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if (c < 0x20 && c != 0x09) || c == 0x7F {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_valid_no_ws(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c <= 0x20 || c >= 0x7F {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Build an HTTP CONNECT tunnel request for an HTTP/HTTPS proxy.
+pub fn build_connect_proxy_request(target_authority : String, auth_header : String) -> Result[String, String] {
+  if !is_valid_no_ws(target_authority) {
+    return Err("invalid CONNECT authority")
+  }
+  if auth_header != "" && !is_valid_hdr_val(auth_header) {
+    return Err("invalid Proxy-Authorization header")
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("CONNECT ")
+  sb.write_string(target_authority)
+  sb.write_string(" HTTP/1.1\r\n")
+  sb.write_string("Host: ")
+  sb.write_string(target_authority)
+  sb.write_string("\r\n")
+  if auth_header != "" {
+    sb.write_string("Proxy-Authorization: ")
+    sb.write_string(auth_header)
+    sb.write_string("\r\n")
+  }
+  sb.write_string("\r\n")
+  Ok(sb.to_string())
+}
+
+/// Build an RFC 6455 HTTP/1.1 client WebSocket Upgrade request with extra headers,
+/// rejecting CRLF/CTL injection on every field.
+pub fn build_upgrade_request(
+  host_header : String,
+  path_and_query : String,
+  sec_key : String,
+  extra_headers : Array[(String, String)],
+) -> Result[String, String] {
+  if !is_valid_no_ws(host_header) {
+    return Err("invalid Host header")
+  }
+  if !is_valid_no_ws(path_and_query) {
+    return Err("invalid request path")
+  }
+  if !is_valid_no_ws(sec_key) {
+    return Err("invalid Sec-WebSocket-Key")
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("GET ")
+  sb.write_string(path_and_query)
+  sb.write_string(" HTTP/1.1\r\n")
+  sb.write_string("Host: ")
+  sb.write_string(host_header)
+  sb.write_string("\r\n")
+  sb.write_string("Upgrade: websocket\r\n")
+  sb.write_string("Connection: Upgrade\r\n")
+  sb.write_string("Sec-WebSocket-Key: ")
+  sb.write_string(sec_key)
+  sb.write_string("\r\n")
+  sb.write_string("Sec-WebSocket-Version: 13\r\n")
+  for pair in extra_headers {
+    if !is_valid_hdr_name(pair.0) {
+      return Err("invalid header name: " + pair.0)
+    }
+    if !is_valid_hdr_val(pair.1) {
+      return Err("invalid header value for " + pair.0)
+    }
+    sb.write_string(pair.0)
+    sb.write_string(": ")
+    sb.write_string(pair.1)
+    sb.write_string("\r\n")
+  }
+  sb.write_string("\r\n")
+  Ok(sb.to_string())
+}
+
+/// Parse HTTP status code from the first line of an HTTP response (`HTTP/1.1 101 ...`).
+pub fn parse_http_status_code(head : String) -> Int {
+  let eol = head.index_of("\r\n")
+  let line = if eol >= 0 { head.slice(0, eol) } else { head }
+  let sp1 = line.index_of(" ")
+  if sp1 < 0 || sp1 + 4 > line.length() {
+    return 0
+  }
+  let code_str = line.slice(sp1 + 1, sp1 + 4)
+  let mut v = 0
+  let mut i = 0
+  while i < 3 {
+    let c = code_str.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return 0
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  v
+}
+
+pub enum DialError {
+  /// Graceful termination requested during dial or handshake.
+  Cancelled
+  /// HTTP 401/403 authentication failure from Salix.
+  Auth(Int, String)
+  /// Non-101 HTTP upgrade failure from Salix (e.g. 503, 502, 404).
+  Handshake(Int, String)
+  /// Transport, DNS, TLS, proxy, or protocol failure.
+  Transport(String)
+}
+
+/// Classify a server HTTP upgrade response head + optional body.
+pub fn classify_upgrade_response(
+  raw_head : String,
+  body_tail : String,
+  sec_key : String,
+) -> Result[Unit, DialError] {
+  let status = parse_http_status_code(raw_head)
+  if status == 401 || status == 403 {
+    return Err(DialError::Auth(status, body_tail.trim()))
+  }
+  if status != 101 {
+    let msg = if body_tail.trim() != "" {
+      body_tail.trim()
+    } else {
+      "unexpected HTTP status " + status.to_string()
+    }
+    return Err(DialError::Handshake(status, msg))
+  }
+  match websocket::verify_server_handshake(raw_head, sec_key, []) {
+    Ok(_) => Ok(())
+    Err(e) => Err(DialError::Transport("bad handshake: " + websocket::ws_error_string(e)))
+  }
+}
+
+/// Cross-thread (`Send`) wakeup/cancellation handle backed directly by `comma_tls`:
+/// - `wake_cancel()` fires `intr` (interrupting DNS, TCP connect, TLS handshake, CONNECT, `Nest::pump`, and reads)
+///   and wakes `duplex` if present.
+/// - `wake_outbound()` wakes a connected `WsConn::next_event` loop for queued worker replies without firing `intr`.
+pub struct WsWaker {
+  intr : comma_tls::Interrupt
+  duplex : comma_tls::DuplexWaker
+  outbound_seq : AtomicInt
+}
+
+pub fn ws_waker_new(intr : comma_tls::Interrupt, duplex : comma_tls::DuplexWaker) -> WsWaker {
+  WsWaker::{ intr: intr, duplex: duplex, outbound_seq: AtomicInt::new(0) }
+}
+
+pub fn WsWaker::wake_cancel(self : WsWaker) -> Unit {
+  let _ = self.outbound_seq.fetch_add(1)
+  self.intr.fire()
+  self.duplex.wake()
+}
+
+pub fn WsWaker::wake_outbound(self : WsWaker) -> Unit {
+  let _ = self.outbound_seq.fetch_add(1)
+  self.duplex.wake()
+}
+
+pub fn WsWaker::outbound_seq_value(self : WsWaker) -> Int {
+  self.outbound_seq.load()
+}
+
+struct WakerSlot {
+  id : Int
+  waker : WsWaker
+}
+
+/// Bounded registry of active dial/handshake/connected wakers; removes closed handles on every disconnect.
+pub struct WakerRegistry {
+  next_id : AtomicInt
+  slots : Mutex[Array[WakerSlot]]
+}
+
+pub fn waker_registry_new() -> WakerRegistry {
+  WakerRegistry::{ next_id: AtomicInt::new(1), slots: Mutex::new([]) }
+}
+
+pub fn WakerRegistry::register(self : WakerRegistry, wk : WsWaker) -> Int {
+  let id = self.next_id.fetch_add(1)
+  self.slots.with_lock(fn(list) {
+    list.push(WakerSlot::{ id: id, waker: wk })
+  })
+  id
+}
+
+pub fn WakerRegistry::unregister(self : WakerRegistry, id : Int) -> Unit {
+  if id <= 0 {
+    return
+  }
+  self.slots.with_lock(fn(list) {
+    let mut i = 0
+    while i < list.length() {
+      if list[i].id == id {
+        let _ = list.remove(i)
+        break
+      }
+      i = i + 1
+    }
+  })
+}
+
+pub fn WakerRegistry::wake_all(self : WakerRegistry) -> Unit {
+  self.slots.with_lock(fn(list) {
+    for slot in list {
+      slot.waker.wake_cancel()
+    }
+  })
+}
+
+pub fn WakerRegistry::len(self : WakerRegistry) -> Int {
+  self.slots.with_lock(fn(list) { list.length() })
+}
+
+pub enum WsReadEvent {
+  Message(websocket::Message)
+  Woken
+  Timeout
+  Closed(String)
+}
+
+enum WsTransport {
+  Duplex(comma_tls::DuplexConn)
+  Secure(comma_tls::SecureConn)
+}
+
+pub struct WsConn {
+  transport : WsTransport
+  intr : comma_tls::Interrupt
+  waker_handle : WsWaker
+  nest_thread : Option[thread::Thread]
+  decoder : websocket::Decoder
+  write_timeout_ms : Int
+  waker_id : Int
+  mut last_outbound_seq : Int
+  mut closed : Bool
+}
+
+fn WsConn::take_outbound(self : WsConn) -> Bool {
+  let seq = self.waker_handle.outbound_seq_value()
+  if seq != self.last_outbound_seq {
+    self.last_outbound_seq = seq
+    true
+  } else {
+    false
+  }
+}
+
+pub fn WsConn::waker(self : WsConn) -> WsWaker {
+  self.waker_handle
+}
+
+fn remaining_ms_until(deadline_us : Int64) -> Int {
+  let rem_us = deadline_us - clock_monotonic_us()
+  if rem_us <= 0L {
+    0
+  } else {
+    let ms = (rem_us + 999L) / 1000L
+    if ms > 86400000L { 86400000 } else { ms.to_int() }
+  }
+}
+
+fn find_header_end(buf : Array[Byte]) -> Int {
+  let n = buf.length()
+  let mut i = 0
+  while i + 3 < n {
+    if buf[i].to_int() == 13 &&
+    buf[i + 1].to_int() == 10 &&
+    buf[i + 2].to_int() == 13 &&
+    buf[i + 3].to_int() == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn array_to_bytes_range(buf : Array[Byte], start : Int, end : Int) -> Bytes {
+  let len = if end > start { end - start } else { 0 }
+  let out = Bytes::new(len)
+  let mut i = 0
+  while i < len {
+    out[i] = buf[start + i]
+    i = i + 1
+  }
+  out
+}
+
+fn append_bytes(dst : Array[Byte], src : Bytes) -> Unit {
+  let mut i = 0
+  while i < src.length() {
+    dst.push(src[i])
+    i = i + 1
+  }
+}
+
+fn next_mask_key(w : World) -> Result[UInt, String] {
+  let b = match rand::random_bytes(w, 4) {
+    Ok(v) => v
+    Err(e) => return Err("csprng mask failed: " + e.to_string())
+  }
+  let v = ((b[0].to_int() & 0xFF) << 24) |
+  ((b[1].to_int() & 0xFF) << 16) |
+  ((b[2].to_int() & 0xFF) << 8) |
+  (b[3].to_int() & 0xFF)
+  Ok(v.to_uint())
+}
+
+fn write_duplex_all(
+  d : comma_tls::DuplexConn,
+  data : Bytes,
+  timeout_ms : Int,
+  intr : comma_tls::Interrupt,
+) -> Result[Unit, String] {
+  let tmo = if timeout_ms > 0 { timeout_ms } else { 15000 }
+  let deadline_us = clock_monotonic_us() + tmo.to_int64() * 1000L
+  let mut off = 0
+  while off < data.length() {
+    if intr.fired() {
+      return Err("cancelled")
+    }
+    let rem = remaining_ms_until(deadline_us)
+    if rem <= 0 {
+      return Err("write timeout")
+    }
+    match d.write_slice(data, off) {
+      Ok(n) if n > 0 => off = off + n
+      Ok(_) => {
+        let slice = if rem > 25 { 25 } else { rem }
+        let _ = d.wait(true, slice)
+      }
+      Err(e) => return Err(if intr.fired() { "cancelled" } else { e })
+    }
+  }
+  while true {
+    if intr.fired() {
+      return Err("cancelled")
+    }
+    match d.flush() {
+      Ok(true) => return Ok(())
+      Ok(false) => {
+        let rem = remaining_ms_until(deadline_us)
+        if rem <= 0 {
+          return Err("write flush timeout")
+        }
+        let slice = if rem > 25 { 25 } else { rem }
+        let _ = d.wait(true, slice)
+      }
+      Err(e) => return Err(if intr.fired() { "cancelled" } else { e })
+    }
+  }
+  Ok(())
+}
+
+fn read_http_head_duplex(
+  d : comma_tls::DuplexConn,
+  intr : comma_tls::Interrupt,
+  stop : AtomicInt,
+  deadline_us : Int64,
+) -> Result[(String, Bytes), DialError] {
+  let buf : Array[Byte] = []
+  while true {
+    if stop.load() != 0 || intr.fired() {
+      return Err(DialError::Cancelled)
+    }
+    let rem = remaining_ms_until(deadline_us)
+    if rem <= 0 {
+      return Err(DialError::Transport("websocket handshake timeout"))
+    }
+    match d.read() {
+      Ok(Some(chunk)) => {
+        append_bytes(buf, chunk)
+        let idx = find_header_end(buf)
+        if idx >= 0 {
+          let head_str = array_to_bytes_range(buf, 0, idx + 4).to_string()
+          let tail = array_to_bytes_range(buf, idx + 4, buf.length())
+          return Ok((head_str, tail))
+        }
+        if buf.length() > WS_HANDSHAKE_MAX_BYTES {
+          return Err(DialError::Transport("HTTP response header exceeded 64 KiB"))
+        }
+      }
+      Ok(None) => {
+        let slice = if rem > 50 { 50 } else { rem }
+        let _ = d.wait(false, slice)
+      }
+      Err(_) => {
+        if stop.load() != 0 || intr.fired() {
+          return Err(DialError::Cancelled)
+        }
+        return Err(DialError::Transport("EOF during HTTP handshake"))
+      }
+    }
+  }
+  Err(DialError::Transport("unreachable"))
+}
+
+fn read_http_head_secure(
+  w : World,
+  c : comma_tls::SecureConn,
+  intr : comma_tls::Interrupt,
+  stop : AtomicInt,
+  deadline_us : Int64,
+  one_byte_at_a_time : Bool,
+) -> Result[(String, Bytes), DialError] {
+  let buf : Array[Byte] = []
+  let read_cap = if one_byte_at_a_time { 1 } else { 4096 }
+  while true {
+    if stop.load() != 0 || intr.fired() {
+      return Err(DialError::Cancelled)
+    }
+    let rem = remaining_ms_until(deadline_us)
+    if rem <= 0 {
+      return Err(DialError::Transport("websocket handshake timeout"))
+    }
+    let slice = if rem > 25 { 25 } else { rem }
+    match comma_tls::secure_read_timeout(w, c, slice, cap=read_cap) {
+      comma_tls::TlsReadStep::Data(chunk) => {
+        append_bytes(buf, chunk)
+        let idx = find_header_end(buf)
+        if idx >= 0 {
+          let head_str = array_to_bytes_range(buf, 0, idx + 4).to_string()
+          let tail = array_to_bytes_range(buf, idx + 4, buf.length())
+          return Ok((head_str, tail))
+        }
+        if buf.length() > WS_HANDSHAKE_MAX_BYTES {
+          return Err(DialError::Transport("HTTP response header exceeded 64 KiB"))
+        }
+      }
+      comma_tls::TlsReadStep::Timeout => ()
+      comma_tls::TlsReadStep::Eof => {
+        if stop.load() != 0 || intr.fired() {
+          return Err(DialError::Cancelled)
+        }
+        if remaining_ms_until(deadline_us) <= 0 {
+          return Err(DialError::Transport("websocket handshake timeout"))
+        }
+        return Err(DialError::Transport("EOF during TLS HTTP handshake"))
+      }
+    }
+  }
+  Err(DialError::Transport("unreachable"))
+}
+
+/// Send HTTP CONNECT over a plain TCP `fd` (attached to `intr`) and read the response head
+/// 1 byte at a time so zero post-CONNECT server bytes (e.g. TLS ServerHello) are over-read.
+fn http_connect_plain(
+  w : World,
+  fd : Int,
+  connect_req : String,
+  intr : comma_tls::Interrupt,
+  stop : AtomicInt,
+  deadline_us : Int64,
+) -> Result[Int, DialError] {
+  if stop.load() != 0 || intr.fired() {
+    return Err(DialError::Cancelled)
+  }
+  let rem_w = remaining_ms_until(deadline_us)
+  if rem_w <= 0 {
+    return Err(DialError::Transport("proxy CONNECT timeout"))
+  }
+  comma_tls::sock_set_timeout(fd, rem_w + 15)
+  if tcp_write(w, fd, connect_req) < 0 {
+    if stop.load() != 0 || intr.fired() {
+      return Err(DialError::Cancelled)
+    }
+    return Err(DialError::Transport("proxy CONNECT write failed"))
+  }
+  let buf : Array[Byte] = []
+  while true {
+    if stop.load() != 0 || intr.fired() {
+      return Err(DialError::Cancelled)
+    }
+    let rem = remaining_ms_until(deadline_us)
+    if rem <= 0 {
+      return Err(DialError::Transport("proxy CONNECT timeout"))
+    }
+    let slice = if rem > 25 { 25 } else { rem }
+    if !comma_tls::plain_readable(fd, slice) {
+      continue
+    }
+    if stop.load() != 0 || intr.fired() {
+      return Err(DialError::Cancelled)
+    }
+    comma_tls::sock_set_timeout(fd, rem + 15)
+    let part = tcp_read(w, fd, 1).to_bytes()
+    if part.length() == 0 {
+      if stop.load() != 0 || intr.fired() {
+        return Err(DialError::Cancelled)
+      }
+      if remaining_ms_until(deadline_us) <= 0 {
+        return Err(DialError::Transport("proxy CONNECT timeout"))
+      }
+      return Err(DialError::Transport("EOF waiting for proxy CONNECT response"))
+    }
+    append_bytes(buf, part)
+    let idx = find_header_end(buf)
+    if idx >= 0 {
+      comma_tls::sock_set_timeout(fd, 0)
+      let head_str = array_to_bytes_range(buf, 0, idx + 4).to_string()
+      return Ok(parse_http_status_code(head_str))
+    }
+    if buf.length() > WS_HANDSHAKE_MAX_BYTES {
+      return Err(DialError::Transport("proxy CONNECT response header exceeded 64 KiB"))
+    }
+  }
+  Err(DialError::Transport("unreachable"))
+}
+
+fn finish_nest_abort(intr : comma_tls::Interrupt, nest_thread : Option[thread::Thread]) -> Unit {
+  match nest_thread {
+    Some(th) => {
+      intr.fire()
+      th.join()
+    }
+    None => ()
+  }
+}
+
+fn upgrade_over_duplex(
+  d : comma_tls::DuplexConn,
+  intr : comma_tls::Interrupt,
+  ws_wk : WsWaker,
+  wk_id : Int,
+  nest_thread : Option[thread::Thread],
+  req_bytes : Bytes,
+  sec_key : String,
+  wtmo : Int,
+  deadline_us : Int64,
+  stop : AtomicInt,
+  wakers : WakerRegistry,
+) -> Result[WsConn, DialError] {
+  let fail = fn(e : DialError) -> Result[WsConn, DialError] {
+    d.close()
+    finish_nest_abort(intr, nest_thread)
+    wakers.unregister(wk_id)
+    Err(e)
+  }
+  if stop.load() != 0 || intr.fired() {
+    return fail(DialError::Cancelled)
+  }
+  let rem_w = remaining_ms_until(deadline_us)
+  if rem_w <= 0 {
+    return fail(DialError::Transport("websocket handshake timeout"))
+  }
+  match write_duplex_all(d, req_bytes, rem_w, intr) {
+    Ok(()) => ()
+    Err(e) => {
+      if stop.load() != 0 || intr.fired() {
+        return fail(DialError::Cancelled)
+      }
+      return fail(DialError::Transport("upgrade write: " + e))
+    }
+  }
+  let (head_str, tail_bytes) = match read_http_head_duplex(d, intr, stop, deadline_us) {
+    Ok(pair) => pair
+    Err(e) => return fail(e)
+  }
+  let status = parse_http_status_code(head_str)
+  let mut body_tail = tail_bytes.to_string()
+  if status != 101 && body_tail.length() == 0 && stop.load() == 0 && !intr.fired() {
+    let _ = d.wait(false, 50)
+    match d.read() {
+      Ok(Some(extra)) => body_tail = extra.to_string()
+      _ => ()
+    }
+  }
+  match classify_upgrade_response(head_str, body_tail, sec_key) {
+    Err(de) => return fail(de)
+    Ok(()) => ()
+  }
+  let dec = websocket::Decoder::new(websocket::Role::Client, WS_MAX_MESSAGE_BYTES)
+  if tail_bytes.length() > 0 {
+    dec.feed(tail_bytes)
+  }
+  Ok(WsConn::{
+    transport: WsTransport::Duplex(d),
+    intr: intr,
+    waker_handle: ws_wk,
+    nest_thread: nest_thread,
+    decoder: dec,
+    write_timeout_ms: wtmo,
+    waker_id: wk_id,
+    last_outbound_seq: ws_wk.outbound_seq_value(),
+    closed: false,
+  })
+}
+
+fn upgrade_over_secure(
+  w : World,
+  c : comma_tls::SecureConn,
+  dl : comma_tls::SockDeadline,
+  intr : comma_tls::Interrupt,
+  ws_wk : WsWaker,
+  wk_id : Int,
+  nest_thread : Option[thread::Thread],
+  req_bytes : Bytes,
+  sec_key : String,
+  wtmo : Int,
+  deadline_us : Int64,
+  stop : AtomicInt,
+  wakers : WakerRegistry,
+) -> Result[WsConn, DialError] {
+  let fail = fn(e : DialError) -> Result[WsConn, DialError] {
+    // Disarm watchdog strictly BEFORE closing `c`'s underlying socket descriptor.
+    let _ = dl.disarm()
+    comma_tls::secure_close(w, c)
+    finish_nest_abort(intr, nest_thread)
+    wakers.unregister(wk_id)
+    Err(e)
+  }
+  if stop.load() != 0 || intr.fired() {
+    return fail(DialError::Cancelled)
+  }
+  let rem_w = remaining_ms_until(deadline_us)
+  if rem_w <= 0 {
+    return fail(DialError::Transport("websocket handshake timeout"))
+  }
+  let _ = comma_tls::secure_set_write_timeout(c, rem_w)
+  match comma_tls::secure_write_bytes(w, c, req_bytes) {
+    Ok(()) => ()
+    Err(e) => {
+      if stop.load() != 0 || intr.fired() {
+        return fail(DialError::Cancelled)
+      }
+      return fail(DialError::Transport("tls upgrade write: " + e))
+    }
+  }
+  let (head_str, tail_bytes) = match read_http_head_secure(w, c, intr, stop, deadline_us, false) {
+    Ok(pair) => pair
+    Err(e) => return fail(e)
+  }
+  let status = parse_http_status_code(head_str)
+  let mut body_tail = tail_bytes.to_string()
+  if status != 101 && body_tail.length() == 0 && stop.load() == 0 && !intr.fired() {
+    match comma_tls::secure_read_timeout(w, c, 50, cap=512) {
+      comma_tls::TlsReadStep::Data(extra) => body_tail = extra.to_string()
+      _ => ()
+    }
+  }
+  match classify_upgrade_response(head_str, body_tail, sec_key) {
+    Err(de) => return fail(de)
+    Ok(()) => ()
+  }
+  if dl.disarm() {
+    comma_tls::secure_close(w, c)
+    finish_nest_abort(intr, nest_thread)
+    wakers.unregister(wk_id)
+    return Err(DialError::Transport("websocket handshake timeout"))
+  }
+  let _ = comma_tls::secure_set_write_timeout(c, wtmo)
+  let dec = websocket::Decoder::new(websocket::Role::Client, WS_MAX_MESSAGE_BYTES)
+  if tail_bytes.length() > 0 {
+    dec.feed(tail_bytes)
+  }
+  Ok(WsConn::{
+    transport: WsTransport::Secure(c),
+    intr: intr,
+    waker_handle: ws_wk,
+    nest_thread: nest_thread,
+    decoder: dec,
+    write_timeout_ms: wtmo,
+    waker_id: wk_id,
+    last_outbound_seq: ws_wk.outbound_seq_value(),
+    closed: false,
+  })
+}
+
+/// Upgrade a connected TCP socket `fd` (already attached to `intr`) into either TLS or plain WS.
+fn wrap_and_upgrade_fd(
+  w : World,
+  fd : Int,
+  parsed : ParsedWsUrl,
+  intr : comma_tls::Interrupt,
+  dw : comma_tls::DuplexWaker,
+  ws_wk : WsWaker,
+  wk_id : Int,
+  nest_thread : Option[thread::Thread],
+  req_bytes : Bytes,
+  sec_key : String,
+  wtmo : Int,
+  deadline_us : Int64,
+  stop : AtomicInt,
+  wakers : WakerRegistry,
+) -> Result[WsConn, DialError] {
+  if stop.load() != 0 || intr.fired() {
+    comma_tls::plain_close(w, fd, intr)
+    finish_nest_abort(intr, nest_thread)
+    wakers.unregister(wk_id)
+    return Err(DialError::Cancelled)
+  }
+  let rem_ms = remaining_ms_until(deadline_us)
+  if rem_ms <= 0 {
+    comma_tls::plain_close(w, fd, intr)
+    finish_nest_abort(intr, nest_thread)
+    wakers.unregister(wk_id)
+    return Err(DialError::Transport("websocket handshake timeout"))
+  }
+  if parsed.is_tls {
+    if comma_tls::duplex_tls_supported() {
+      match comma_tls::duplex_wrap_tls(w, fd, parsed.host, rem_ms, intr, dw, deadline_us=deadline_us) {
+        Ok(d) =>
+        upgrade_over_duplex(d, intr, ws_wk, wk_id, nest_thread, req_bytes, sec_key, wtmo, deadline_us, stop, wakers)
+        Err(e) => {
+          let cancelled = stop.load() != 0 || intr.fired()
+          finish_nest_abort(intr, nest_thread)
+          wakers.unregister(wk_id)
+          if cancelled {
+            Err(DialError::Cancelled)
+          } else {
+            Err(DialError::Transport("tls handshake: " + e))
+          }
+        }
+      }
+    } else {
+      let _ = comma_tls::plain_set_read_timeout(fd, rem_ms)
+      let _ = comma_tls::plain_set_write_timeout(fd, rem_ms)
+      let dl = comma_tls::SockDeadline::arm(fd, rem_ms)
+      match comma_tls::secure_over_with_deadline(w, fd, parsed.host, intr, dl) {
+        Ok(c) =>
+        upgrade_over_secure(w, c, dl, intr, ws_wk, wk_id, nest_thread, req_bytes, sec_key, wtmo, deadline_us, stop, wakers)
+        Err(e) => {
+          let cancelled = stop.load() != 0 || intr.fired()
+          finish_nest_abort(intr, nest_thread)
+          wakers.unregister(wk_id)
+          if cancelled {
+            Err(DialError::Cancelled)
+          } else {
+            Err(DialError::Transport("tls handshake: " + e))
+          }
+        }
+      }
+    }
+  } else {
+    match comma_tls::duplex_wrap_plain(w, fd, intr, dw) {
+      Ok(d) =>
+      upgrade_over_duplex(d, intr, ws_wk, wk_id, nest_thread, req_bytes, sec_key, wtmo, deadline_us, stop, wakers)
+      Err(e) => {
+        let cancelled = stop.load() != 0 || intr.fired()
+        finish_nest_abort(intr, nest_thread)
+        wakers.unregister(wk_id)
+        if cancelled {
+          Err(DialError::Cancelled)
+        } else {
+          Err(DialError::Transport("plain duplex wrap: " + e))
+        }
+      }
+    }
+  }
+}
+
+fn dial_ws_direct(
+  w : World,
+  parsed : ParsedWsUrl,
+  req_bytes : Bytes,
+  sec_key : String,
+  tmo : Int,
+  wtmo : Int,
+  stop : AtomicInt,
+  wakers : WakerRegistry,
+) -> Result[WsConn, DialError] {
+  if stop.load() != 0 {
+    return Err(DialError::Cancelled)
+  }
+  let deadline_us = clock_monotonic_us() + tmo.to_int64() * 1000L
+  let intr = comma_tls::Interrupt::new()
+  let dw = comma_tls::DuplexWaker::new()
+  let ws_wk = ws_waker_new(intr, dw)
+  let wk_id = wakers.register(ws_wk)
+  if stop.load() != 0 {
+    wakers.unregister(wk_id)
+    return Err(DialError::Cancelled)
+  }
+
+  let fd = match comma_tls::plain_connect_timeout(w, parsed.host, parsed.port, tmo, intr) {
+    Ok(f) => f
+    Err(e) => {
+      wakers.unregister(wk_id)
+      if stop.load() != 0 || intr.fired() {
+        return Err(DialError::Cancelled)
+      }
+      return Err(DialError::Transport(e))
+    }
+  }
+
+  wrap_and_upgrade_fd(
+    w,
+    fd,
+    parsed,
+    intr,
+    dw,
+    ws_wk,
+    wk_id,
+    None,
+    req_bytes,
+    sec_key,
+    wtmo,
+    deadline_us,
+    stop,
+    wakers,
+  )
+}
+
+/// Dial Salix through an HTTP or HTTPS CONNECT proxy using `comma_tls` primitives (`Interrupt`,
+/// `SockDeadline`, `SecureConn`, and `Nest::pump` for nested TLS).
+/// Returns `(tunneled, result)` where `tunneled == true` means `CONNECT 200` succeeded and Salix's
+/// own 401/403/5xx stands without falling back to direct dial.
+fn dial_ws_through_proxy(
+  w : World,
+  proxy_str : String,
+  parsed : ParsedWsUrl,
+  req_bytes : Bytes,
+  sec_key : String,
+  tmo : Int,
+  wtmo : Int,
+  stop : AtomicInt,
+  wakers : WakerRegistry,
+) -> (Bool, Result[WsConn, DialError]) {
+  if stop.load() != 0 {
+    return (false, Err(DialError::Cancelled))
+  }
+  let proxy = match parse_proxy_url(proxy_str) {
+    Ok(p) => p
+    Err(e) => return (false, Err(DialError::Transport("proxy URL: " + e)))
+  }
+  let connect_req_str = match build_connect_proxy_request(parsed.connect_authority, proxy.auth_header) {
+    Ok(s) => s
+    Err(e) => return (false, Err(DialError::Transport("proxy CONNECT build: " + e)))
+  }
+  let proxy_tmo = if tmo > 0 && tmo < PROXY_DIAL_TIMEOUT_MS { tmo } else { PROXY_DIAL_TIMEOUT_MS }
+  let deadline_us = clock_monotonic_us() + proxy_tmo.to_int64() * 1000L
+
+  let intr = comma_tls::Interrupt::new()
+  let dw = comma_tls::DuplexWaker::new()
+  let ws_wk = ws_waker_new(intr, dw)
+  let wk_id = wakers.register(ws_wk)
+  if stop.load() != 0 {
+    wakers.unregister(wk_id)
+    return (false, Err(DialError::Cancelled))
+  }
+
+  let fd = match comma_tls::plain_connect_timeout(w, proxy.host, proxy.port, proxy_tmo, intr) {
+    Ok(f) => f
+    Err(e) => {
+      wakers.unregister(wk_id)
+      if stop.load() != 0 || intr.fired() {
+        return (false, Err(DialError::Cancelled))
+      }
+      return (false, Err(DialError::Transport(e)))
+    }
+  }
+
+  if proxy.is_tls {
+    // Verified TLS to the HTTPS proxy FIRST, then HTTP CONNECT inside that TLS channel.
+    let rem_tls = remaining_ms_until(deadline_us)
+    if rem_tls <= 0 {
+      comma_tls::plain_close(w, fd, intr)
+      wakers.unregister(wk_id)
+      return (false, Err(DialError::Transport("https proxy timeout")))
+    }
+    let _ = comma_tls::plain_set_read_timeout(fd, rem_tls)
+    let _ = comma_tls::plain_set_write_timeout(fd, rem_tls)
+    let outer_dl = comma_tls::SockDeadline::arm(fd, rem_tls)
+    let outer = match comma_tls::secure_over_with_deadline(w, fd, proxy.host, intr, outer_dl) {
+      Ok(c) => c
+      Err(e) => {
+        wakers.unregister(wk_id)
+        if stop.load() != 0 || intr.fired() {
+          return (false, Err(DialError::Cancelled))
+        }
+        return (false, Err(DialError::Transport("https proxy tls: " + e)))
+      }
+    }
+    let rem_c = remaining_ms_until(deadline_us)
+    if rem_c <= 0 {
+      let _ = outer_dl.disarm()
+      comma_tls::secure_close(w, outer)
+      wakers.unregister(wk_id)
+      return (false, Err(DialError::Transport("https proxy timeout")))
+    }
+    let _ = comma_tls::secure_set_write_timeout(outer, rem_c)
+    match comma_tls::secure_write(w, outer, connect_req_str) {
+      Ok(()) => ()
+      Err(e) => {
+        let _ = outer_dl.disarm()
+        comma_tls::secure_close(w, outer)
+        wakers.unregister(wk_id)
+        if stop.load() != 0 || intr.fired() {
+          return (false, Err(DialError::Cancelled))
+        }
+        return (false, Err(DialError::Transport("https proxy CONNECT write: " + e)))
+      }
+    }
+    // Read CONNECT response head 1 byte at a time so zero tunneled target bytes are over-read.
+    let (connect_head, _) = match read_http_head_secure(w, outer, intr, stop, deadline_us, true) {
+      Ok(pair) => pair
+      Err(e) => {
+        let _ = outer_dl.disarm()
+        comma_tls::secure_close(w, outer)
+        wakers.unregister(wk_id)
+        return (false, Err(e))
+      }
+    }
+    let connect_status = parse_http_status_code(connect_head)
+    if connect_status != 200 {
+      let _ = outer_dl.disarm()
+      comma_tls::secure_close(w, outer)
+      wakers.unregister(wk_id)
+      return (false, Err(DialError::Transport("https proxy CONNECT refused: HTTP " + connect_status.to_string())))
+    }
+
+    if !parsed.is_tls {
+      // https:// proxy -> ws:// target: run WS Upgrade directly over `outer` under `outer_dl`.
+      return (
+        true,
+        upgrade_over_secure(
+          w,
+          outer,
+          outer_dl,
+          intr,
+          ws_wk,
+          wk_id,
+          None,
+          req_bytes,
+          sec_key,
+          wtmo,
+          deadline_us,
+          stop,
+          wakers,
+        ),
+      )
+    }
+
+    // https:// proxy -> wss:// target: hand `outer` to `comma_tls::nest_open` + `Nest::pump`!
+    if outer_dl.disarm() {
+      comma_tls::secure_close(w, outer)
+      wakers.unregister(wk_id)
+      return (true, Err(DialError::Transport("https proxy timeout")))
+    }
+    let _ = comma_tls::secure_set_write_timeout(outer, wtmo)
+    let (nest, near_fd) = match comma_tls::nest_open(w, outer, intr) {
+      Ok(pair) => pair
+      Err(e) => {
+        wakers.unregister(wk_id)
+        if stop.load() != 0 || intr.fired() {
+          return (true, Err(DialError::Cancelled))
+        }
+        return (true, Err(DialError::Transport("nested tls open: " + e)))
+      }
+    }
+    let w_pump = w
+    let pump_job = fn() { nest.pump(w_pump) }
+    let nest_th = match thread::start(move pump_job) {
+      Ok(th) => th
+      Err(e) => {
+        intr.fire()
+        comma_tls::plain_close(w, near_fd, intr)
+        nest.pump(w)
+        wakers.unregister(wk_id)
+        return (true, Err(DialError::Transport("nested tls pump thread: " + e.to_string())))
+      }
+    }
+    return (
+      true,
+      wrap_and_upgrade_fd(
+        w,
+        near_fd,
+        parsed,
+        intr,
+        dw,
+        ws_wk,
+        wk_id,
+        Some(nest_th),
+        req_bytes,
+        sec_key,
+        wtmo,
+        deadline_us,
+        stop,
+        wakers,
+      ),
+    )
+  }
+
+  // Plain HTTP CONNECT proxy (`http://`).
+  let connect_status = match http_connect_plain(w, fd, connect_req_str, intr, stop, deadline_us) {
+    Ok(code) => code
+    Err(e) => {
+      comma_tls::plain_close(w, fd, intr)
+      wakers.unregister(wk_id)
+      return (false, Err(e))
+    }
+  }
+  if connect_status != 200 {
+    comma_tls::plain_close(w, fd, intr)
+    wakers.unregister(wk_id)
+    return (false, Err(DialError::Transport("proxy CONNECT refused: HTTP " + connect_status.to_string())))
+  }
+
+  // Tunnel open: share the SAME `deadline_us` (`PROXY_DIAL_TIMEOUT_MS`) across target TLS and WS upgrade.
+  (
+    true,
+    wrap_and_upgrade_fd(
+      w,
+      fd,
+      parsed,
+      intr,
+      dw,
+      ws_wk,
+      wk_id,
+      None,
+      req_bytes,
+      sec_key,
+      wtmo,
+      deadline_us,
+      stop,
+      wakers,
+    ),
+  )
+}
+
+/// Dial a WebSocket endpoint (`ws://` or `wss://`), optionally via HTTP/HTTPS CONNECT `proxy`
+/// with direct-dial fallback on proxy failure (matching `sockets.ts:158-192`), and
+/// full `comma_tls::Interrupt` + `WakerRegistry` cancellation across DNS, TCP dial, proxy TLS,
+/// CONNECT, target TLS, `Nest::pump`, WS upgrade, and connected phases.
+pub fn dial_ws(
+  w : World,
+  url : String,
+  headers : Array[(String, String)],
+  proxy : String,
+  dial_timeout_ms : Int,
+  write_timeout_ms : Int,
+  stop : AtomicInt,
+  wakers : WakerRegistry,
+) -> Result[WsConn, DialError] {
+  if stop.load() != 0 {
+    return Err(DialError::Cancelled)
+  }
+  let parsed = match parse_ws_url(url) {
+    Ok(u) => u
+    Err(e) => return Err(DialError::Transport(e))
+  }
+  let key_bytes = match rand::random_bytes(w, 16) {
+    Ok(b) => b
+    Err(e) => return Err(DialError::Transport("csprng key failed: " + e.to_string()))
+  }
+  let sec_key = websocket::base64_encode(key_bytes)
+  let req_str = match build_upgrade_request(parsed.host_header, parsed.path_and_query, sec_key, headers) {
+    Ok(s) => s
+    Err(e) => return Err(DialError::Transport(e))
+  }
+  let req_bytes = req_str.to_bytes()
+  let tmo = if dial_timeout_ms > 0 { dial_timeout_ms } else { 15000 }
+  let wtmo = if write_timeout_ms > 0 { write_timeout_ms } else { 20000 }
+  let total_deadline_us = clock_monotonic_us() + tmo.to_int64() * 1000L
+
+  if proxy.trim() != "" {
+    let (tunneled, res) = dial_ws_through_proxy(w, proxy, parsed, req_bytes, sec_key, tmo, wtmo, stop, wakers)
+    match res {
+      Ok(conn) => return Ok(conn)
+      Err(DialError::Cancelled) => return Err(DialError::Cancelled)
+      Err(DialError::Auth(code, body)) if tunneled => return Err(DialError::Auth(code, body))
+      Err(DialError::Handshake(code, body)) if tunneled => return Err(DialError::Handshake(code, body))
+      Err(_) => {
+        if stop.load() != 0 {
+          return Err(DialError::Cancelled)
+        }
+      }
+    }
+  }
+
+  let direct_rem_ms = remaining_ms_until(total_deadline_us)
+  if direct_rem_ms <= 0 {
+    return Err(DialError::Transport("dial timeout exceeded"))
+  }
+  dial_ws_direct(w, parsed, req_bytes, sec_key, direct_rem_ms, wtmo, stop, wakers)
+}
+
+fn WsConn::write_wire(self : WsConn, w : World, data : Bytes) -> Result[Unit, String] {
+  if self.closed {
+    return Err("websocket is closed")
+  }
+  match self.transport {
+    WsTransport::Duplex(d) => write_duplex_all(d, data, self.write_timeout_ms, self.intr)
+    WsTransport::Secure(c) => comma_tls::secure_write_bytes(w, c, data)
+  }
+}
+
+pub fn WsConn::send_message(self : WsConn, w : World, msg : websocket::Message) -> Result[Unit, String] {
+  let mask = next_mask_key(w)?
+  let wire = websocket::encode_message(msg, Some(mask))
+  self.write_wire(w, wire)
+}
+
+pub fn WsConn::send_text(self : WsConn, w : World, text : String) -> Result[Unit, String] {
+  self.send_message(w, websocket::Message::Text(text))
+}
+
+pub fn WsConn::send_binary(self : WsConn, w : World, data : Bytes) -> Result[Unit, String] {
+  self.send_message(w, websocket::Message::Binary(data))
+}
+
+pub fn WsConn::send_ping(self : WsConn, w : World, data : Bytes) -> Result[Unit, String] {
+  self.send_message(w, websocket::Message::Ping(data))
+}
+
+pub fn WsConn::send_pong(self : WsConn, w : World, data : Bytes) -> Result[Unit, String] {
+  self.send_message(w, websocket::Message::Pong(data))
+}
+
+pub fn WsConn::send_close(self : WsConn, w : World, code : Int, reason : String) -> Unit {
+  if self.closed {
+    return
+  }
+  let _ = self.send_message(w, websocket::Message::Close(Some(websocket::CloseFrame::new(code, reason))))
+}
+
+pub fn WsConn::send_close_empty(self : WsConn, w : World) -> Unit {
+  if self.closed {
+    return
+  }
+  let _ = self.send_message(w, websocket::Message::Close(None))
+}
+
+/// Wait up to `timeout_ms` for the next WebSocket message, outbound wakeup, timeout, or close.
+pub fn WsConn::next_event(self : WsConn, w : World, timeout_ms : Int) -> WsReadEvent {
+  if self.closed {
+    return WsReadEvent::Closed("closed")
+  }
+  match self.decoder.next_message() {
+    Ok(Some(msg)) => return WsReadEvent::Message(msg)
+    Err(e) => return WsReadEvent::Closed("ws decode error: " + websocket::ws_error_string(e))
+    Ok(None) => ()
+  }
+  if self.intr.fired() {
+    return WsReadEvent::Closed("cancelled")
+  }
+  if self.take_outbound() {
+    return WsReadEvent::Woken
+  }
+
+  let wait_ms = if timeout_ms <= 0 { 50 } else { timeout_ms }
+  let deadline_us = clock_monotonic_us() + wait_ms.to_int64() * 1000L
+
+  match self.transport {
+    WsTransport::Duplex(d) => {
+      while true {
+        match d.read() {
+          Ok(Some(chunk)) => {
+            self.decoder.feed(chunk)
+            match self.decoder.next_message() {
+              Ok(Some(msg)) => return WsReadEvent::Message(msg)
+              Err(e) => return WsReadEvent::Closed("ws decode error: " + websocket::ws_error_string(e))
+              Ok(None) => continue
+            }
+          }
+          Err(_) => return WsReadEvent::Closed(if self.intr.fired() { "cancelled" } else { "eof" })
+          Ok(None) => ()
+        }
+        if self.intr.fired() {
+          return WsReadEvent::Closed("cancelled")
+        }
+        if self.take_outbound() {
+          return WsReadEvent::Woken
+        }
+        let rem = remaining_ms_until(deadline_us)
+        if rem <= 0 {
+          return WsReadEvent::Timeout
+        }
+        let _ = d.wait(false, rem)
+        if self.intr.fired() {
+          return WsReadEvent::Closed("cancelled")
+        }
+        if self.take_outbound() {
+          return WsReadEvent::Woken
+        }
+      }
+      WsReadEvent::Timeout
+    }
+    WsTransport::Secure(c) => {
+      while true {
+        if self.intr.fired() {
+          return WsReadEvent::Closed("cancelled")
+        }
+        if self.take_outbound() {
+          return WsReadEvent::Woken
+        }
+        let rem = remaining_ms_until(deadline_us)
+        if rem <= 0 {
+          return WsReadEvent::Timeout
+        }
+        let slice = if rem > 10 { 10 } else { rem }
+        match comma_tls::secure_read_timeout(w, c, slice) {
+          comma_tls::TlsReadStep::Data(chunk) => {
+            self.decoder.feed(chunk)
+            match self.decoder.next_message() {
+              Ok(Some(msg)) => return WsReadEvent::Message(msg)
+              Err(e) => return WsReadEvent::Closed("ws decode error: " + websocket::ws_error_string(e))
+              Ok(None) => continue
+            }
+          }
+          comma_tls::TlsReadStep::Timeout => ()
+          comma_tls::TlsReadStep::Eof => {
+            return WsReadEvent::Closed(if self.intr.fired() { "cancelled" } else { "eof" })
+          }
+        }
+      }
+      WsReadEvent::Timeout
+    }
+  }
+}
+
+/// Close the WebSocket transport cleanly:
+/// - Closes the inner `DuplexConn` / `SecureConn` FIRST so any echoed Close frame + TLS `close_notify`
+///   + TCP FIN are flushed into `near` before joining `nest_thread` (`comma_tls::Nest::pump` drains all
+///   bytes to `outer` and closes `outer` + `far` cleanly on EOF).
+/// - When `abort == true` (e.g. `SIGTERM` shutdown), fires `intr` so a stalled proxy never blocks exit.
+/// - Unregisters `waker_id` only after `nest_thread` is joined so a late `SIGTERM` still wakes a slow drain.
+pub fn WsConn::close(self : WsConn, w : World, wakers : WakerRegistry, abort : Bool) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  match self.transport {
+    WsTransport::Duplex(d) => d.close()
+    WsTransport::Secure(c) => comma_tls::secure_close(w, c)
+  }
+  if abort {
+    self.intr.fire()
+  }
+  match self.nest_thread {
+    Some(th) => th.join()
+    None => ()
+  }
+  wakers.unregister(self.waker_id)
+}

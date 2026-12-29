@@ -1,0 +1,540 @@
+// A video's and a sound's placeholder, and how several media made at once each go their own way (an image's alone:
+// chat_media_placeholder_test.pion, whose `cis_*` helpers these take).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn cmg_file(m : comma_app_state::AppModel, message : String, name : String, mime : String) -> String {
+  let files = m.more.chat_files.untracked().copy()
+  let f = comma_app_state::ChatFile::{ message, index: 0, name, mime, kind: "file", path: "", size: 4096L, local: false, hosted: false }
+  files.push(f)
+  ctc_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  comma_app_state::chat_file_key(f)
+}
+
+fn cmg_card(t : ui::Tester, word : String) -> Bool {
+  t.all(view::Role::Status, label="chat-\{word}-generating").length() > 0
+}
+
+fn cmg_cover(t : ui::Tester, word : String, how : String, key : String) -> Bool {
+  t.all(view::Role::Group, label="chat-\{word}-\{how}:\{key}").length() > 0
+}
+
+fn cmg_worker(id : String, name : String, tool : String) -> comma_app_state::TaskLinePerson {
+  comma_app_state::TaskLinePerson::{
+    name,
+    status: comma_app_state::ParticipantStatusFeed::{
+      ..cas_status("home", "active", actor_role="worker", tool_name=tool),
+      participant_id: id,
+    },
+  }
+}
+
+fn cmg_workers(m : comma_app_state::AppModel, people : Array[comma_app_state::TaskLinePerson]) -> Unit {
+  ctc_fed(m, comma_app_state::MoreFeed::TaskLines([
+    comma_app_state::TaskLine::{ thread: "home", people: Some(people), newest: None, in_progress: true },
+  ]))
+}
+
+fn cmg_message(id : String, from : String) -> comma_app_state::Message {
+  comma_app_state::Message::{
+    id,
+    from,
+    at_ms: comma_app_state::fixture_now_ms,
+    parts: [comma_app_state::Part::Markdown("Here it is.")],
+  }
+}
+
+fn cmg_idle(t : ui::Tester) -> Bool {
+  t.tree_frames_from_now()
+  t.run_for(2000.0)
+  t.idle_said() is None
+}
+
+test "chat media: a video being made takes the player's first frame, a sound its player's bar, each narrower in a narrow chat" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let msgs = signals::signal(cis_chat_base())
+  for x in [("video", 480.0, 270.0), ("audio", 480.0, 44.0)] {
+    let (word, w, h) = x
+    cis_set_live(m, "home", Some(cas_status("home", "active")), Some(cis_act_gen(tool=word + ".generate")))
+    let t = cis_thread_tester(m, msgs)
+    t.run_for(300.0)
+    let r = t.get(view::Role::Status, label="chat-\{word}-generating").rect
+    debug_assert((r.2 - w).abs() < 0.6 && (r.3 - h).abs() < 0.6, "\{word}: \{w}x\{h}, got \{r.2}x\{r.3}")
+    debug_assert(!cmg_card(t, "image"), "\{word}: no picture's card")
+    t.tree_frames_from_now()
+    t.run_for(260.0)
+    debug_assert(cis_laid(t) == 0, "\{word}: nothing laid out while it moves")
+    t.assert_ui_craft()
+    t.dispose()
+    let narrow = cis_thread_tester(m, msgs, w=280.0)
+    narrow.run_for(300.0)
+    let n = narrow.get(view::Role::Status, label="chat-\{word}-generating").rect
+    debug_assert(n.2 < 280.0 && n.0 >= 0.0 && n.0 + n.2 <= 280.0, "\{word}: within a narrow chat")
+    narrow.assert_ui_craft()
+    narrow.dispose()
+  }
+  debug_assert(ui::shader_target_live_count() == 0 && ui::shader_live_count() == 0, "no GPU handle left")
+}
+
+// (whether the sound at hand can be played: its Play is not the loading ring)
+fn cmg_plays(t : ui::Tester) -> Bool {
+  let before = t.views().length()
+  t.click(view::Role::Button, label="Play")
+  let views = t.views()
+  for i in before..<views.length() {
+    if views[i].starts_with("control ") && views[i].ends_with(" 1 0") {
+      return true
+    }
+  }
+  false
+}
+
+// (`ms` on in a Tester that finishes nothing by itself (`finish=false`): every picture there, no player ready)
+fn cmg_opening(t : ui::Tester, ms : Double) -> Unit {
+  for _i in 0..<(ms / 32.0).to_int() {
+    t.run_for(32.0)
+    for id in 1..<100 { t.finish(1, id) }
+  }
+}
+
+test "chat media: a sound that comes in takes its placeholder's place, and Play once it can be played" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let msgs = signals::signal(cis_chat_base())
+  // (a column narrower than the player)
+  let t = cis_thread_tester(m, msgs, w=440.0, finish=false)
+  cmg_opening(t, 320.0)
+  cis_set_live(m, "home", Some(cas_status("home", "active")), Some(cis_act_gen(tool="audio.generate")))
+  cmg_opening(t, 640.0)
+  debug_assert(cmg_card(t, "audio"), "its player stands while it is made")
+  let made = t.get(view::Role::Status, label="chat-audio-generating").rect
+  let _ = cmg_file(m, "a-1", "intro.mp3", "audio/mpeg")
+  let next = cis_chat_base()
+  next.push(cmg_message("a-1", "Comma"))
+  // (the message stands over the working line: that moves down by it at once)
+  ui::sizes_steady_known([("", 1)])
+  msgs.set(next)
+  cmg_opening(t, 32.0)
+  ui::sizes_steady_known([("", 0)])
+  debug_assert(!cmg_card(t, "audio"), "the placeholder is gone")
+  let landed = t.get(view::Role::Group, label="intro.mp3").rect
+  debug_assert((made.0 - landed.0).abs() < 0.6 && (made.1 - landed.1).abs() < 0.6 && (made.2 - landed.2).abs() < 0.6 && (made.3 - landed.3).abs() < 0.6, "in the same place under a reply of one line: \{made.0},\{made.1} \{made.2}x\{made.3}, then \{landed.0},\{landed.1} \{landed.2}x\{landed.3}")
+  debug_assert(!cmg_plays(t), "not to be played yet")
+  cis_set_live(m, "home", Some(cas_status("home", "idle")), None)
+  t.finish(2, w45_video(t))
+  cmg_opening(t, 640.0)
+  debug_assert(cmg_idle(t), "nothing moves after")
+  t.assert_ui_craft()
+  debug_assert(cmg_plays(t), "Play once it can be")
+  t.dispose()
+
+  // The same chat opened again has it as any other sound: Play at once.
+  let again = cis_thread_tester(m, msgs)
+  again.run_for(64.0)
+  debug_assert(cmg_plays(again), "what was there before does not wait")
+  again.dispose()
+}
+
+test "chat media: a sound whose player never says it is ready is not held longer than a video" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let msgs = signals::signal(cis_chat_base())
+  let t = cis_thread_tester(m, msgs, finish=false)
+  cmg_opening(t, 320.0)
+  cis_set_live(m, "home", Some(cas_status("home", "active")), Some(cis_act_gen(tool="audio.generate")))
+  cmg_opening(t, 640.0)
+  let _ = cmg_file(m, "a-1", "intro.mp3", "audio/mpeg")
+  let next = cis_chat_base()
+  next.push(cmg_message("a-1", "Comma"))
+  // (the working line under the message steps down by what came in, as it does for a picture)
+  ui::sizes_steady_known([("", 1)])
+  msgs.set(next)
+  cmg_opening(t, 32.0)
+  ui::sizes_steady_known([("", 0)])
+  cis_set_live(m, "home", Some(cas_status("home", "idle")), None)
+  cmg_opening(t, 3168.0)
+  debug_assert(!cmg_plays(t), "held")
+  cmg_opening(t, 1600.0)
+  debug_assert(cmg_plays(t), "let go of")
+  t.dispose()
+}
+
+test "chat media: a sound no client plays in place, or one that fails to, is its file's card" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let _ = cmg_file(m, "a-1", "take.ogg", "audio/ogg")
+  let _ = cmg_file(m, "a-2", "intro.mp3", "audio/mpeg")
+  let next = cis_chat_base()
+  next.push(cmg_message("a-1", "Comma"))
+  next.push(cmg_message("a-2", "Comma"))
+  let t = cis_thread_tester(m, signals::signal(next))
+  t.run_for(100.0)
+  let card = fn(name : String) -> Bool { t.query(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", name)])) is Some(_) }
+  debug_assert(card("take.ogg") && !card("intro.mp3"), "Ogg a card, MP3 a player")
+  debug_assert(t.view_said("{\"info\":{\"view\":\{w45_video(t)},\"state\":-1,\"at\":[0,0,0,0,0,0,0,0,0,0]}}"), "its decoder failed")
+  t.run_for(100.0)
+  debug_assert(card("intro.mp3"), "then a card too")
+  t.dispose()
+}
+
+test "chat media: a video goes on as its placeholder until its first frame, and Play waits four seconds at most" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let msgs = signals::signal(cis_chat_base())
+  let ready = signals::signal(false)
+  let shown = signals::signal("")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(frame : view::View) -> Unit {
+      let _ = frame.fill()
+      let _ = ChatMediaTracker::attach(frame, m, "home", fn() { msgs.get() })
+      frame.switch_by(fn() { shown.get() }, fn(slot : view::View, key : String) -> Unit {
+        if key != "" {
+          let _ = slot.box(fn(stage : view::View) -> Unit {
+            let _ = stage.width(view::Live::Is(Some(480.0))).height(view::Live::Is(Some(270.0)))
+            chat_video_landing_overlay(stage, key, ready=fn() { ready.get() })
+          })
+        }
+      })
+    })
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(32.0)
+  let arrive = fn(id : String) -> String {
+    ready.set(false)
+    cis_set_live(m, "home", Some(cas_status("home", "active")), Some(cis_act_gen(tool="video.generate")))
+    t.run_for(32.0)
+    let key = cmg_file(m, id, "clip.mp4", "video/mp4")
+    let next = msgs.untracked().copy()
+    next.push(cmg_message(id, "Comma"))
+    // (at once, the player made before the conversation has said what came in)
+    signals::batch(fn() {
+      shown.set(key)
+      msgs.set(next)
+    })
+    cis_set_live(m, "home", Some(cas_status("home", "idle")), None)
+    t.run_for(32.0)
+    key
+  }
+  let a = arrive("v-1")
+  debug_assert(cmg_cover(t, "video", "loading", a), "covered while the player opens it")
+  t.run_for(600.0)
+  debug_assert(cmg_cover(t, "video", "loading", a), "still, with no frame to show")
+  ready.set(true)
+  t.run_for(32.0)
+  debug_assert(cmg_cover(t, "video", "reveal", a), "uncovered from its first frame on")
+  // (made again halfway, it goes on from there)
+  let rest = chat_media_landing_ms - 32.0
+  t.run_for(rest * 0.4)
+  shown.set("")
+  t.run_for(rest * 0.2)
+  shown.set(a)
+  t.run_for(rest * 0.2)
+  debug_assert(cmg_cover(t, "video", "reveal", a), "scrolled away and back: the same uncovering")
+  t.run_for(rest * 0.3)
+  debug_assert(!cmg_cover(t, "video", "reveal", a), "ended in its time from when it first began")
+  let b = arrive("v-2")
+  t.run_for(4100.0)
+  debug_assert(cmg_cover(t, "video", "reveal", b), "a player that shows nothing before Play is uncovered all the same")
+  t.run_for(1200.0)
+  debug_assert(!cmg_cover(t, "video", "reveal", b) && cmg_idle(t), "and nothing moves after")
+  t.dispose()
+}
+
+test "chat media: a video and an image made at once each have a card, and each goes as its own comes in" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let msgs = signals::signal(cis_chat_base())
+  let t = cis_thread_tester(m, msgs, h=900.0)
+  t.run_shown(200.0)
+  cmg_workers(m, [cmg_worker("w-a", "Worker A", "video.generate"), cmg_worker("w-b", "Worker B", "image.generate")])
+  t.run_for(300.0)
+  debug_assert(cmg_card(t, "video") && cmg_card(t, "image"), "a card for each")
+  let v = t.get(view::Role::Status, label="chat-video-generating").rect
+  let i = t.get(view::Role::Status, label="chat-image-generating").rect
+  debug_assert(v.1 >= i.1 + i.3 + 8.0, "one under the other")
+  t.assert_ui_craft()
+
+  let _ = cmg_file(m, "a-v", "clip.mp4", "video/mp4")
+  let one = cis_chat_base()
+  one.push(cmg_message("a-v", "Worker A"))
+  msgs.set(one)
+  t.run_for(32.0)
+  debug_assert(!cmg_card(t, "video") && cmg_card(t, "image"), "the video that came ends the video's card alone")
+
+  let two = one.copy()
+  two.push(cmg_message("a-i", "Worker B"))
+  cis_attach_images(m, "a-i", 1)
+  msgs.set(two)
+  t.run_for(32.0)
+  debug_assert(!cmg_card(t, "image") && cis_reveal_slot(t, "a-i", 0), "then the image comes in for its own")
+  cmg_workers(m, [])
+  t.run_for(1300.0)
+  debug_assert(cmg_idle(t), "nothing moves after")
+  t.dispose()
+}
+
+test "chat media: one made while the one before has not come yet is waited for too" {
+  for how in [0, 1, 2] {
+    let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+    let msgs = signals::signal(cis_chat_base())
+    let t = cis_thread_tester(m, msgs)
+    t.run_shown(200.0)
+    let gen = Some(cis_act_gen(tool="video.generate"))
+    let busy = Some(cas_status("home", "active"))
+    cis_set_live(m, "home", busy, gen)
+    t.run_for(100.0)
+    cis_set_live(m, "home", busy, None)
+    t.run_for(100.0)
+    cis_set_live(m, "home", busy, gen)
+    t.run_for(100.0)
+    if how == 2 {
+      // (this may be the first one made again)
+      cis_set_live(m, "home", busy, None)
+      t.run_for(100.0)
+    }
+    let files = m.more.chat_files.untracked().copy()
+    let next = cis_chat_base()
+    let send = fn(id : String, count : Int) {
+      for index in 0..<count {
+        files.push(comma_app_state::ChatFile::{ message: id, index, name: "\{id}-\{index}.mp4", mime: "video/mp4", kind: "file", path: "", size: 4096L, local: false, hosted: false })
+      }
+      ctc_fed(m, comma_app_state::MoreFeed::ChatFiles(files.copy()))
+      next.push(cmg_message(id, "Comma"))
+      ui::sizes_steady_known([("", 1)])
+      msgs.set(next.copy())
+      t.run_for(32.0)
+      ui::sizes_steady_known([("", 0)])
+    }
+    send("a-1", if how == 1 { 2 } else { 1 })
+    debug_assert(cmg_card(t, "video") == (how != 2), "\{how}: after the first")
+    send("a-2", 1)
+    debug_assert(!cmg_card(t, "video"), "\{how}: after the second")
+    let key = "att:a-2:0"
+    let covered = cmg_cover(t, "video", "loading", key) || cmg_cover(t, "video", "reveal", key)
+    debug_assert(covered, "\{how}: the second is uncovered as it comes")
+    t.dispose()
+  }
+}
+
+test "chat media: an image that comes as a file ends its card, and source code is no video" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let msgs = signals::signal(cis_chat_base())
+  let t = cis_thread_tester(m, msgs, h=900.0)
+  t.run_shown(200.0)
+  cmg_workers(m, [cmg_worker("w-a", "Worker A", "video.generate"), cmg_worker("w-b", "Worker B", "image.generate")])
+  t.run_for(300.0)
+  let next = cis_chat_base()
+  let send = fn(id : String, name : String, mime : String) {
+    let _ = cmg_file(m, id, name, mime)
+    next.push(cmg_message(id, "Comma"))
+    msgs.set(next.copy())
+    t.run_for(32.0)
+  }
+  send("a-1", "main.ts", "video/mp2t")
+  debug_assert(cmg_card(t, "video") && cmg_card(t, "image"), "source code is neither")
+  send("a-2", "poster.tiff", "image/tiff")
+  debug_assert(cmg_card(t, "video") && !cmg_card(t, "image"), "the picture came, as a card")
+  t.dispose()
+}
+
+test "chat media: a sound has no placeholder where no player can stand" {
+  let previous = chat_layer()
+  chat_layer_ref.v = None
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  for tool in ["video.generate", "audio.generate"] {
+    cis_set_live(m, "home", Some(cas_status("home", "active")), Some(cis_act_gen(tool~)))
+    let media : signals::Ref[Option[ChatMediaTracker]] = signals::ref_new(None)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      media.v = Some(ChatMediaTracker::attach(root, m, "home", fn() { cis_chat_base() }))
+    }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(100.0)
+    match media.v {
+      Some(x) => debug_assert(signals::untracked(fn() { x.awaits() }) == (tool == "video.generate"), "\{tool}: a row for it or none")
+      None => abort("not attached")
+    }
+    t.dispose()
+  }
+  chat_layer_ref.v = previous
+}
+
+test "chat media: a generator that is named only later is the same one" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let msgs = signals::signal(cis_chat_base())
+  let t = cis_thread_tester(m, msgs)
+  t.run_shown(200.0)
+  let gen = cis_act_gen(tool="video.generate")
+  cis_set_live(m, "home", None, Some(gen))
+  t.run_for(100.0)
+  cis_set_live(m, "home", Some(comma_app_state::ParticipantStatusFeed::{ ..cas_status("home", "active", tool_name="video.generate"), participant_id: "p-1" }), Some(gen))
+  t.run_for(100.0)
+  let _ = cmg_file(m, "a-v", "clip.mp4", "video/mp4")
+  let next = cis_chat_base()
+  next.push(cmg_message("a-v", "Comma"))
+  ui::sizes_steady_known([("", 1)])
+  msgs.set(next)
+  t.run_for(32.0)
+  ui::sizes_steady_known([("", 0)])
+  debug_assert(!cmg_card(t, "video"), "one video settles it")
+  t.dispose()
+}
+
+test "chat media: a video a Task made is waited for until the Router delivers it, and no longer than it may take" {
+  let task = fn(state : comma_app_state::TaskState) {
+    comma_app_state::TaskItem::{ id: "t-v", title: "Make the launch video", state, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  }
+  let chat = cis_chat_base()
+  chat.push(comma_app_state::Message::{
+    id: "a-1",
+    from: "Comma",
+    at_ms: comma_app_state::fixture_now_ms - 58000L,
+    parts: [comma_app_state::Part::TaskCard("t-v")],
+  })
+  let m = comma_app_state::AppModel::new(tasks=[task(comma_app_state::TaskState::InProgress)], chat~)
+  let msgs = signals::signal(chat)
+  let t = cis_thread_tester(m, msgs)
+  t.run_shown(200.0)
+  let video = [(comma_app_state::ChatMediaKind::Video, "t-v")]
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen(video))
+  t.run_for(300.0)
+  debug_assert(cmg_card(t, "video"), "shown while its Worker makes it")
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([]))
+  t.run_for(20000.0)
+  debug_assert(cmg_card(t, "video"), "its tool ended, the Worker still at it: it waits")
+  m.tasks.set([task(comma_app_state::TaskState::NeedsReview)])
+  t.run_for(14000.0)
+  debug_assert(cmg_card(t, "video"), "ready, and not delivered yet")
+  t.run_for(1500.0)
+  debug_assert(!cmg_card(t, "video") && cmg_idle(t), "it does not wait for ever")
+  t.dispose()
+}
+
+test "chat media: this device's request, once the server has named and dated it, is no new one" {
+  let pending = comma_app_state::Message::{ ..cis_chat_base()[0], id: "send-1" }
+  let sent = comma_app_state::Message::{ ..pending, id: "u-9", at_ms: pending.at_ms + 4000L }
+  let m = comma_app_state::AppModel::new(chat=[pending], tasks=[])
+  m.sent_rows.set([("home", [("send-1", "send-1", 1)])])
+  let msgs = signals::signal([pending])
+  let t = cis_thread_tester(m, msgs)
+  t.run_shown(200.0)
+  cis_set_live(m, "home", Some(cas_status("home", "active")), Some(cis_act_gen(tool="video.generate")))
+  t.run_for(100.0)
+  m.sent_rows.set([("home", [("u-9", "send-1", 1)])])
+  msgs.set([sent])
+  cis_set_live(m, "home", Some(cas_status("home", "active")), None)
+  t.run_for(100.0)
+  debug_assert(cmg_card(t, "video"), "the tool ended, its video still to come")
+  t.dispose()
+}
+
+test "chat media: a transcript that loads late in a chat nobody asked in is all history" {
+  let m = comma_app_state::AppModel::new(chat=[], tasks=[])
+  let msgs : signals::Signal[Array[comma_app_state::Message]] = signals::signal([])
+  let t = cis_thread_tester(m, msgs)
+  t.run_for(100.0)
+  cis_set_live(m, "home", Some(cas_status("home", "active")), Some(cis_act_gen(tool="audio.generate")))
+  t.run_for(100.0)
+  let _ = cmg_file(m, "a-old", "old.mp3", "audio/mpeg")
+  msgs.set([cmg_message("a-old", "Comma")])
+  t.run_for(32.0)
+  let old = t.get(view::Role::Group, label="old.mp3").rect
+  let (x, y) = (old.0 + comma_tokens::space_3xl, old.1 + old.3 / 2.0)
+  t.tap(x, y)
+  let mut asked = false
+  for l in t.views() { asked = asked || l.starts_with("control ") && l.ends_with(" 1 0") }
+  debug_assert(cmg_card(t, "audio") && asked, "the old one plays, the new one is still awaited")
+  t.dispose()
+}
+
+test "chat media: an image that comes in the words of a reply already there takes the card's place" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let msgs = signals::signal(cis_chat_base())
+  let t = cis_thread_tester(m, msgs)
+  t.run_shown(200.0)
+  cis_set_live(m, "home", Some(cas_status("home", "active")), Some(cis_act_gen()))
+  t.run_for(100.0)
+  let say = fn(words : String) {
+    let next = cis_chat_base()
+    next.push(comma_app_state::Message::{ ..cmg_message("a-1", "Comma"), parts: [comma_app_state::Part::Markdown(words)] })
+    msgs.set(next)
+    t.run_for(32.0)
+  }
+  say("Here it is:")
+  debug_assert(cmg_card(t, "image"), "words alone deliver nothing")
+  say("Here it is:\n\n![pavilion](/uploads/p.png)")
+  debug_assert(!cmg_card(t, "image"), "the picture among them does")
+  t.dispose()
+}
+
+test "chat media: what a Task made and the Router delivered is read for no more" {
+  let task = comma_app_state::TaskItem::{ id: "t-v", title: "Make the launch video", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let chat = cis_chat_base()
+  chat.push(comma_app_state::Message::{ ..cmg_message("a-1", "Comma"), parts: [comma_app_state::Part::TaskCard("t-v")] })
+  let m = comma_app_state::AppModel::new(tasks=[task], chat~)
+  let msgs = signals::signal(chat)
+  let reads = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = ChatMediaTracker::attach(root, m, "home", fn() { reads.v = reads.v + 1; msgs.get() })
+  }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Video, "t-v")]))
+  t.run_for(32.0)
+  ctc_fed(m, comma_app_state::MoreFeed::TaskMediaGen([]))
+  t.run_for(32.0)
+  let say = fn(id : String) {
+    let next = msgs.untracked().copy()
+    next.push(cmg_message(id, "Comma"))
+    msgs.set(next)
+    t.run_for(32.0)
+  }
+  let _ = cmg_file(m, "a-v", "clip.mp4", "video/mp4")
+  say("a-v")
+  say("settle")
+  let settled = reads.v
+  for i in 0..<20 {
+    say("m-\{i}")
+  }
+  debug_assert(reads.v == settled, "20 messages later in the turn, \{reads.v - settled} readings of the transcript")
+  t.dispose()
+}
+
+test "chat media: while nothing is made, a new message costs nothing here" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let msgs = signals::signal(cis_chat_base())
+  let reads = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = ChatMediaTracker::attach(root, m, "home", fn() { reads.v = reads.v + 1; msgs.get() })
+  }, w=100.0, h=100.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(32.0)
+  let at_rest = reads.v
+  for i in 0..<50 {
+    let next = msgs.untracked().copy()
+    next.push(cmg_message("m-\{i}", "Comma"))
+    msgs.set(next)
+    t.run_for(16.0)
+  }
+  debug_assert(reads.v == at_rest, "50 messages, \{reads.v - at_rest} readings of the transcript")
+  t.dispose()
+}
+
+test "chat media: a sound playing in its message stops as its page is left with no way back to it" {
+  let m = comma_app_state::AppModel::new(chat=cis_chat_base(), tasks=[])
+  let _ = cmg_file(m, "a-1", "intro.mp3", "audio/mpeg")
+  let f = m.more.chat_files.untracked()[0]
+  let active = signals::signal(true)
+  let previous = chat_layer()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    set_chat_layer(layer)
+    player_surface.provide_is(root, PlayerSurface::{ active: fn() { active.get() }, return_to_surface: fn() { None } })
+    inline_audio_node(root, m, f)
+  }, w=800.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let id = w45_video(t)
+  t.set_player(id, duration=19000.0, playing=true)
+  t.run_for(300.0)
+  debug_assert(!t.views().contains("control \{id} 2 0"), "it plays")
+  active.set(false)
+  t.run_for(100.0)
+  debug_assert(t.views().contains("control \{id} 2 0"), "stopped")
+  t.dispose()
+  chat_layer_ref.v = previous
+}

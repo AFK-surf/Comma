@@ -1,9 +1,18 @@
+import { installUiClock } from "@comma/ui/clock";
+import { createVirtualUiClock } from "@comma/ui/clock/virtual";
 import { act, renderHook, waitFor } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
-import type { ChatParticipantStatus } from "@comma/core/chat";
+import { testEpoch } from "@comma/test-utils/test-clock";
+import type { ChatMessage, ChatParticipantStatus } from "@comma/core/chat";
 import type { ReactNode } from "react";
 import { describe, expect, it } from "vitest";
-import { useActivityFocus, useTaskParticipantFeeds } from "../useActivityFocus";
+import { useChatCreatedTasks } from "../../../tasks/useChatCreatedTasks";
+import type { ActivityFocusTask } from "../activityFocus";
+import {
+  useActivityFocus,
+  useDelegatedMediaGeneration,
+  useTaskParticipantFeeds,
+} from "../useActivityFocus";
 
 // How often the core reads each feed, and what it keeps through reconnects, is tested in
 // packages/core/test/task-workers.test.ts.
@@ -85,6 +94,7 @@ describe("useActivityFocus", () => {
     const { result, unmount } = renderHook(
       () =>
         useActivityFocus({
+          createdTasks: [],
           enabled: true,
           groupId: "group",
           messages: [],
@@ -141,28 +151,32 @@ describe("useActivityFocus", () => {
       onSubscribe: (topic) => shown.push(topic),
     });
 
+    const messages: ChatMessage[] = [
+      {
+        createdAt: 10,
+        createdTasks: [
+          {
+            conversationId: "cnv_collab",
+            groupId: "grp_collab_iso",
+            title: "Shared weather check",
+          },
+        ],
+        messageId: "msg_1",
+        role: "assistant",
+        text: "Started collaboration",
+      } as never,
+    ];
     const { result, unmount } = renderHook(
-      () =>
-        useActivityFocus({
+      () => {
+        const createdTasks = useChatCreatedTasks({ groupId: "group", messages });
+        return useActivityFocus({
+          createdTasks,
           enabled: true,
           groupId: "group",
-          messages: [
-            {
-              createdAt: 10,
-              createdTasks: [
-                {
-                  conversationId: "cnv_collab",
-                  groupId: "grp_collab_iso",
-                  title: "Shared weather check",
-                },
-              ],
-              messageId: "msg_1",
-              role: "assistant",
-              text: "Started collaboration",
-            } as never,
-          ],
+          messages,
           participantStatus: undefined,
-        }),
+        });
+      },
       { wrapper: ({ children }: { children: ReactNode }) => core.wrap(children) }
     );
 
@@ -179,5 +193,104 @@ describe("useActivityFocus", () => {
       { topic: "taskWorkers", group: "grp_collab_iso", ids: "cnv_collab" },
     ]);
     unmount();
+  });
+});
+
+describe("useDelegatedMediaGeneration", () => {
+  type Step = {
+    /** The tool the Task's Worker runs, if any. */
+    tool?: string;
+    status?: ActivityFocusTask["statusBucket"];
+    imageGeneration?: boolean;
+  };
+
+  /** One conversation whose Tasks (t1, t2, ...) are each at a step. */
+  function follow(...first: Step[]) {
+    const clock = createVirtualUiClock({ start: testEpoch });
+    const uninstall = installUiClock(clock);
+    const core = createScriptedCore();
+    const taskOf = (
+      { tool, status = "in_progress", imageGeneration }: Step,
+      index: number
+    ) => ({
+      conversationId: `t${index + 1}`,
+      groupId: "group",
+      imageGeneration,
+      statusBucket: status,
+      worker: { ...worker, active: tool !== undefined, toolName: tool },
+    });
+    const { rerender, result, unmount } = renderHook(
+      ({ steps }: { steps: Step[] }) =>
+        useDelegatedMediaGeneration({
+          activityFocus: {
+            groupId: "group",
+            mode: "following",
+            tasks: steps.map(taskOf),
+          },
+          createdTasks: [],
+          enabled: true,
+          groupId: "group",
+          messages: [],
+          participantStatus: undefined,
+        }),
+      {
+        initialProps: { steps: first },
+        wrapper: ({ children }: { children: ReactNode }) => core.wrap(children),
+      }
+    );
+    return {
+      get making() {
+        return result.current.generators;
+      },
+      get handing() {
+        return [...result.current.handingOff];
+      },
+      after: (ms: number) => act(() => clock.advance(ms)),
+      tell: (...steps: Step[]) => rerender({ steps }),
+      end: () => {
+        unmount();
+        uninstall();
+      },
+    };
+  }
+
+  it("says what a Task's Worker makes, and a Task made for an image before its tool runs", () => {
+    const chat = follow({ tool: "video.generate" });
+    expect(chat.making).toEqual({ video: ["task:t1"] });
+    chat.tell({ imageGeneration: true, tool: "audio.generate" });
+    expect(chat.making).toEqual({ audio: ["task:t1"], image: ["task:t1"] });
+    chat.end();
+  });
+
+  it("waits for the Router to deliver what a Task made, for a while", () => {
+    const chat = follow({ tool: "video.generate" });
+    chat.tell({ tool: "exec_command" });
+    expect(chat.making).toEqual({});
+    chat.after(20_000);
+    expect(chat.handing).toEqual(["video"]);
+    chat.tell({ status: "needs_review" });
+    chat.after(14_000);
+    expect(chat.handing).toEqual(["video"]);
+    chat.after(2_000);
+    expect(chat.handing).toEqual([]);
+    chat.end();
+  });
+
+  it("gives a Task still at work its time, whatever the one named after it waits for", () => {
+    const chat = follow({ tool: "video.generate" }, { tool: "audio.generate" });
+    chat.tell({ tool: "exec_command" }, { status: "needs_review" });
+    chat.after(20_000);
+    expect(chat.handing).toContain("video");
+    chat.end();
+  });
+
+  it("waits for nothing a Task was not seen making, or made and then dropped", () => {
+    const chat = follow({ tool: "exec_command" });
+    chat.tell({ status: "needs_review" });
+    expect(chat.handing).toEqual([]);
+    chat.tell({ tool: "audio.generate" });
+    chat.tell({ status: "cancelled" });
+    expect(chat.handing).toEqual([]);
+    chat.end();
   });
 });

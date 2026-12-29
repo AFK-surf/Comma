@@ -23,6 +23,7 @@ import type {
   BftTailnetSection,
 } from "./api";
 import { useConnectionConfirm } from "./connectionConfirm";
+import { buildSlackCredentialsDraft } from "./slackSetup";
 import { CodeBlock, CopyButton, DialogError, writeErrorMessage } from "./dialogs";
 import { showFlash } from "./flash";
 import { PersonPicker } from "./DataPolicyPage";
@@ -2587,10 +2588,7 @@ function SlackDialog({
         write.run(
           () =>
             api.createSlackConnect(writes.org, writes.project, {
-              ...draft,
-              app_name: draft.app_name.trim(),
-              app_id: draft.app_id.trim(),
-              client_id: draft.client_id.trim(),
+              ...buildSlackCredentialsDraft(draft.app_name, draft),
               ...target,
               member_scope: scope,
             }),

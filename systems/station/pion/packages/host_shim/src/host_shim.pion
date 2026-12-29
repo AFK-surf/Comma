@@ -1,0 +1,954 @@
+// Pion wrapper over `packages/host_shim/native/station_host.c` plus pure-Pion
+// `mb-reader` stdio framing helpers (`MbSaid` line + binary tail protocol).
+
+import "base_codec"
+import "station_fs_ops"
+
+extern "C" fn sth_start(shell_dir : Ptr, start_stdin : Int) -> Int
+extern "C" fn sth_power_watch_open() -> Int
+extern "C" fn sth_power_watch_read(fd : Int) -> Int
+extern "C" fn sth_power_watch_close(fd : Int) -> Unit
+extern "C" fn sth_power_watch_run_stdio() -> Int
+
+pub fn power_watch_open() -> Int { unsafe { sth_power_watch_open() } }
+pub fn power_watch_read(fd : Int) -> Int { unsafe { sth_power_watch_read(fd) } }
+pub fn power_watch_close(fd : Int) -> Unit { unsafe { sth_power_watch_close(fd) } }
+pub fn power_watch_run_stdio() -> Int { unsafe { sth_power_watch_run_stdio() } }
+
+extern "C" fn sth_stop() -> Unit
+extern "C" fn sth_shell_active() -> Int
+extern "C" fn sth_wait(ms : Int64, out_len : Ptr) -> Ptr
+extern "C" fn sth_wait_side(ms : Int64, out_len : Ptr) -> Ptr
+extern "C" fn sth_set_side_range(lo : Int64, hi : Int64) -> Unit
+extern "C" fn sth_write_stdout(data : Ptr, len : Int64) -> Int
+extern "C" fn sth_write_stderr(data : Ptr, len : Int64) -> Int
+extern "C" fn sth_shell_call(
+  id : Int64,
+  op : Ptr,
+  json : Ptr,
+  json_len : Int64,
+  bytes : Ptr,
+  bytes_len : Int64,
+  has_bytes : Int,
+) -> Unit
+extern "C" fn sth_shared_queue() -> Int
+extern "C" fn sth_shell_call_wait(op : Ptr, json : Ptr, json_len : Int64, bytes : Ptr, bytes_len : Int64, has_bytes : Int, out_len : Ptr) -> Ptr
+extern "C" fn sth_shell_sync(op : Ptr, json : Ptr, json_len : Int64, out_len : Ptr) -> Ptr
+extern "C" fn sth_read_file_slice(path : Ptr, from : Int64, length : Int64, out_len : Ptr) -> Ptr
+extern "C" fn sth_sha256_hex(data : Ptr, len : Int64, out_hex : Ptr) -> Unit
+extern "C" fn sth_args(out_len : Ptr) -> Ptr
+extern "C" fn sth_exit_now(code : Int) -> Unit
+extern "C" fn sth_pid() -> Int
+extern "C" fn sth_exit(code : Int) -> Unit
+extern "C" fn sth_now_ms() -> Int64
+extern "C" fn sth_last_event_at_ms() -> Int64
+extern "C" fn sth_restore_event_at_ms(at : Int64) -> Unit
+extern "C" fn sth_wall_ms() -> Int64
+extern "C" fn sth_rss_bytes() -> Int64
+extern "C" fn sth_open_fd_count() -> Int
+extern "C" fn sth_open_thread_count() -> Int
+extern "C" fn sth_build_info(out_len : Ptr) -> Ptr
+extern "C" fn sth_disable_thp() -> Unit
+extern "C" fn sth_malloc_trim() -> Unit
+extern "C" fn sth_malloc_stats(arena : Ptr, used : Ptr, freed : Ptr, mmap : Ptr) -> Int
+extern "C" fn pion_rt_trim() -> Unit
+extern "C" fn sth_free(ptr : Ptr) -> Unit
+
+pub struct ShellDone {
+  pub id : Int64
+  pub error : String
+  pub json : String
+  pub bytes : Option[Bytes]
+}
+
+pub enum HostEvent {
+  StdinData(Bytes)
+  StdinEof
+  ShellDone(ShellDone)
+  Sys(Int64, Bytes)
+}
+
+// Raw bytes as a string (no UTF-8 validation), one runtime copy.
+fn bytes_to_str(b : Bytes) -> String {
+  b.to_string()
+}
+
+fn slice_bytes(b : Bytes, start : Int, len : Int) -> Bytes {
+  if len <= 0 || start < 0 || start >= b.length() {
+    return Bytes::new(0)
+  }
+  let end = if start + len > b.length() { b.length() } else { start + len }
+  b.slice(start, end)
+}
+
+fn read_u64_le(b : Bytes, off : Int) -> Int64 {
+  let mut v : Int64 = 0.to_int64()
+  for i in 0..<8 {
+    let byte_val = b[off + i].to_int().to_int64() & 0xFF.to_int64()
+    v = v | (byte_val << (i * 8).to_int64())
+  }
+  v
+}
+
+pub fn start(shell_dir : String, start_stdin : Bool) -> Bool {
+  // (a start with a shell's directory stops the one running: what was asked of it is settled first)
+  let replaces = shell_dir.length() > 0
+  if replaces {
+    quiesce_local()
+  }
+  let ok = unsafe { sth_start(shell_dir.as_cstr(), if start_stdin { 1 } else { 0 }) }
+  let _ = shell_dir.length()
+  if replaces {
+    resume_local()
+  }
+  ok != 0
+}
+
+pub fn stop() -> Unit {
+  quiesce_local()
+  unsafe { sth_stop() }
+  resume_local()
+}
+
+pub fn shell_active() -> Bool {
+  unsafe { sth_shell_active() } != 0
+}
+
+pub fn decode_event(frame : Bytes) -> Option[HostEvent] {
+  if frame.length() < 9 {
+    return None
+  }
+  let kind = frame[0].to_int()
+  let id = read_u64_le(frame, 1)
+  let payload_len = frame.length() - 9
+  if kind == 1 {
+    Some(HostEvent::StdinData(slice_bytes(frame, 9, payload_len)))
+  } else if kind == 2 {
+    Some(HostEvent::StdinEof)
+  } else if kind == 3 {
+    if payload_len < 17 {
+      return None
+    }
+    let err_len64 = read_u64_le(frame, 9)
+    let avail = (frame.length() - 17).to_int64()
+    if err_len64 < 0.to_int64() || err_len64 > avail - 9.to_int64() {
+      return None
+    }
+    let err_len = err_len64.to_int()
+    let err_start = 17
+    let json_len_off = err_start + err_len
+    let json_len64 = read_u64_le(frame, json_len_off)
+    let after_json_len = (frame.length() - (json_len_off + 8)).to_int64()
+    if json_len64 < 0.to_int64() || json_len64 > after_json_len - 1.to_int64() {
+      return None
+    }
+    let json_len = json_len64.to_int()
+    let json_start = json_len_off + 8
+    let has_off = json_start + json_len
+    if has_off < 0 || has_off >= frame.length() {
+      return None
+    }
+    let has_bytes = frame[has_off].to_int() != 0
+    let err_str = bytes_to_str(slice_bytes(frame, err_start, err_len))
+    let json_str = bytes_to_str(slice_bytes(frame, json_start, json_len))
+    let body = if has_bytes {
+      let body_start = has_off + 1
+      Some(slice_bytes(frame, body_start, frame.length() - body_start))
+    } else {
+      None
+    }
+    Some(
+      HostEvent::ShellDone(ShellDone::{
+        id: id,
+        error: err_str,
+        json: json_str,
+        bytes: body,
+      }),
+    )
+  } else if kind == 4 {
+    Some(HostEvent::Sys(id, slice_bytes(frame, 9, payload_len)))
+  } else {
+    None
+  }
+}
+
+unsafe fn take_event(p : Ptr, out_len : Ptr) -> Option[HostEvent] {
+  let n = ptr_read_i64(out_len, 0.to_int64())
+  sth_free(out_len)
+  if ptr_is_null(p) || n <= 0.to_int64() {
+    if !ptr_is_null(p) {
+      sth_free(p)
+    }
+    return None
+  }
+  let frame = bytes_from_ptr(p, n.to_int())
+  sth_free(p)
+  decode_event(frame)
+}
+
+pub fn shared_queue() -> Bool { unsafe { sth_shared_queue() } != 0 }
+
+// A worker's private completion. Neither the worker nor the actor can take
+// the other's answer, even when both issue their first call together.
+pub fn shell_call_blocking(op : String, json : String, bytes : Option[Bytes]) -> ShellDone {
+  if is_local(op) {
+    let (error, answer) = run_local(op, json, bytes)
+    return ShellDone::{ id: 0L, error, json: answer, bytes: None }
+  }
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let args = json.to_bytes()
+  let b = bytes.unwrap_or(Bytes::new(0))
+  let p = unsafe { sth_shell_call_wait(op.as_cstr(), bytes_data_ptr(args), args.length().to_int64(), bytes_data_ptr(b), b.length().to_int64(), if bytes.is_some() { 1 } else { 0 }, out_len) }
+  let _ = op.length()
+  let _ = args.length()
+  let _ = b.length()
+  match (unsafe { take_event(p, out_len) }) {
+    Some(ShellDone(d)) => d
+    _ => ShellDone::{ id: 0L, error: "station stopping", json: "", bytes: None }
+  }
+}
+
+pub fn wait(ms : Int64) -> Option[HostEvent] {
+  next_event(false, ms)
+}
+
+// The side lane's next event (`set_side_range`), waiting `ms` at most (-1: until one comes or the shell stops).
+pub fn wait_side(ms : Int64) -> Option[HostEvent] {
+  next_event(true, ms)
+}
+
+// Shell completions whose id is in [lo, hi] go to a lane of their own, taken by `wait_side` on a thread of its own,
+// never by `wait`; lo > hi closes it, what it held handed to `wait` in order.
+pub fn set_side_range(lo : Int64, hi : Int64) -> Unit {
+  unsafe { sth_set_side_range(lo, hi) }
+}
+
+pub fn write_stdout(data : Bytes) -> Bool {
+  if data.length() == 0 {
+    return true
+  }
+  let ok = unsafe { sth_write_stdout(bytes_data_ptr(data), data.length().to_int64()) }
+  let _ = data.length()
+  ok != 0
+}
+
+pub fn write_stdout_line(line : String) -> Bool {
+  write_stdout((line + "\n").to_bytes())
+}
+
+pub fn write_stderr(data : Bytes) -> Bool {
+  if data.length() == 0 {
+    return true
+  }
+  let ok = unsafe { sth_write_stderr(bytes_data_ptr(data), data.length().to_int64()) }
+  let _ = data.length()
+  ok != 0
+}
+
+pub fn write_stderr_line(line : String) -> Bool {
+  write_stderr((line + "\n").to_bytes())
+}
+
+pub fn escape_line_separators(s : String) -> String {
+  let raw = s.to_bytes()
+  let n = raw.length()
+  let mut found = false
+  let mut i = 0
+  while i + 2 < n {
+    if (raw[i].to_int() & 0xFF) == 0xE2 && (raw[i + 1].to_int() & 0xFF) == 0x80 {
+      let b2 = raw[i + 2].to_int() & 0xFF
+      if b2 == 0xA8 || b2 == 0xA9 {
+        found = true
+        break
+      }
+    }
+    i = i + 1
+  }
+  if !found {
+    return s
+  }
+  let sb = StringBuilder::new()
+  let mut j = 0
+  while j < n {
+    if j + 2 < n && (raw[j].to_int() & 0xFF) == 0xE2 && (raw[j + 1].to_int() & 0xFF) == 0x80 {
+      let b2 = raw[j + 2].to_int() & 0xFF
+      if b2 == 0xA8 {
+        sb.write_string("\\u2028")
+        j = j + 3
+        continue
+      } else if b2 == 0xA9 {
+        sb.write_string("\\u2029")
+        j = j + 3
+        continue
+      }
+    }
+    sb.write_byte(raw[j])
+    j = j + 1
+  }
+  sb.to_string()
+}
+
+fn write_fffd(sb : StringBuilder) -> Unit {
+  sb.write_byte(0xEF as Byte)
+  sb.write_byte(0xBF as Byte)
+  sb.write_byte(0xBD as Byte)
+}
+
+pub fn is_utf8_cont(b : Int) -> Bool {
+  (b & 0xC0) == 0x80
+}
+
+/// First byte offset where `buf` contains invalid UTF-8, or `-1` if `buf` is entirely valid UTF-8.
+pub fn first_invalid_utf8_offset(buf : Bytes) -> Int {
+  let end = buf.length()
+  let mut i = 0
+  while i < end {
+    let b0 = buf[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= end || !is_utf8_cont(buf[i + 1].to_int() & 0xFF) {
+        return i
+      }
+      i = i + 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 2 >= end {
+        return i
+      }
+      let b1 = buf[i + 1].to_int() & 0xFF
+      let lo1 = if b0 == 0xE0 { 0xA0 } else { 0x80 }
+      let hi1 = if b0 == 0xED { 0x9F } else { 0xBF }
+      if b1 < lo1 || b1 > hi1 || !is_utf8_cont(buf[i + 2].to_int() & 0xFF) {
+        return i
+      }
+      i = i + 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 3 >= end {
+        return i
+      }
+      let b1 = buf[i + 1].to_int() & 0xFF
+      let lo1 = if b0 == 0xF0 { 0x90 } else { 0x80 }
+      let hi1 = if b0 == 0xF4 { 0x8F } else { 0xBF }
+      if b1 < lo1 ||
+      b1 > hi1 ||
+      !is_utf8_cont(buf[i + 2].to_int() & 0xFF) ||
+      !is_utf8_cont(buf[i + 3].to_int() & 0xFF) {
+        return i
+      }
+      i = i + 4
+    } else {
+      return i
+    }
+  }
+  -1
+}
+
+/// WHATWG / MoonBit `@utf8.decode_lossy` decoder over `b[start..end]`
+/// (maximal subpart of ill-formed subsequence -> U+FFFD).
+pub fn decode_utf8_lossy_range(b : Bytes, start : Int, end : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = start
+  while i < end {
+    let b0 = b[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      sb.write_byte(b0 as Byte)
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 < end {
+        let b1 = b[i + 1].to_int() & 0xFF
+        if is_utf8_cont(b1) {
+          sb.write_byte(b0 as Byte)
+          sb.write_byte(b1 as Byte)
+          i = i + 2
+          continue
+        }
+      }
+      write_fffd(sb)
+      i = i + 1
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      let lo1 = if b0 == 0xE0 { 0xA0 } else { 0x80 }
+      let hi1 = if b0 == 0xED { 0x9F } else { 0xBF }
+      if i + 1 < end {
+        let b1 = b[i + 1].to_int() & 0xFF
+        if b1 >= lo1 && b1 <= hi1 {
+          if i + 2 < end {
+            let b2 = b[i + 2].to_int() & 0xFF
+            if is_utf8_cont(b2) {
+              sb.write_byte(b0 as Byte)
+              sb.write_byte(b1 as Byte)
+              sb.write_byte(b2 as Byte)
+              i = i + 3
+              continue
+            }
+          }
+          write_fffd(sb)
+          i = i + 2
+          continue
+        }
+      }
+      write_fffd(sb)
+      i = i + 1
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      let lo1 = if b0 == 0xF0 { 0x90 } else { 0x80 }
+      let hi1 = if b0 == 0xF4 { 0x8F } else { 0xBF }
+      if i + 1 < end {
+        let b1 = b[i + 1].to_int() & 0xFF
+        if b1 >= lo1 && b1 <= hi1 {
+          if i + 2 < end {
+            let b2 = b[i + 2].to_int() & 0xFF
+            if is_utf8_cont(b2) {
+              if i + 3 < end {
+                let b3 = b[i + 3].to_int() & 0xFF
+                if is_utf8_cont(b3) {
+                  sb.write_byte(b0 as Byte)
+                  sb.write_byte(b1 as Byte)
+                  sb.write_byte(b2 as Byte)
+                  sb.write_byte(b3 as Byte)
+                  i = i + 4
+                  continue
+                }
+              }
+              write_fffd(sb)
+              i = i + 3
+              continue
+            }
+          }
+          write_fffd(sb)
+          i = i + 2
+          continue
+        }
+      }
+      write_fffd(sb)
+      i = i + 1
+    } else {
+      write_fffd(sb)
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+/// WHATWG / MoonBit `@utf8.decode_lossy` decoder over `Bytes`, with zero-copy fast path for valid UTF-8.
+pub fn decode_utf8_lossy_bytes(buf : Bytes) -> String {
+  let bad = first_invalid_utf8_offset(buf)
+  if bad < 0 {
+    return buf.to_string()
+  }
+  let sb = StringBuilder::new()
+  for k in 0..<bad {
+    sb.write_byte(buf[k])
+  }
+  sb.write_string(decode_utf8_lossy_range(buf, bad, buf.length()))
+  sb.to_string()
+}
+
+/// WHATWG / MoonBit `@utf8.decode_lossy` decoder over a byte array.
+pub fn decode_utf8_lossy_arr(buf : Array[Byte]) -> String {
+  let raw = Bytes::new(buf.length())
+  for i in 0..<buf.length() {
+    raw[i] = buf[i]
+  }
+  decode_utf8_lossy_bytes(raw)
+}
+
+fn hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    -1
+  }
+}
+
+fn parse_hex4_at(s : String, pos : Int) -> Option[Int] {
+  if pos + 4 > s.length() {
+    return None
+  }
+  let mut v = 0
+  for k in 0..<4 {
+    let d = hex_val(s.code_unit_at(pos + k))
+    if d < 0 {
+      return None
+    }
+    v = (v << 4) | d
+  }
+  Some(v)
+}
+
+/// Whether a JSON text contains any lone UTF-16 surrogate `\uD800`..`\uDFFF` escape inside strings.
+pub fn has_lone_surrogate(line : String) -> Bool {
+  let n = line.length()
+  let mut i = 0
+  let mut in_str = false
+  while i < n {
+    let c = line.code_unit_at(i)
+    if !in_str {
+      if c == 34 {
+        in_str = true
+      }
+      i = i + 1
+    } else if c == 34 {
+      in_str = false
+      i = i + 1
+    } else if c == 92 {
+      if i + 1 >= n {
+        return false
+      }
+      let esc = line.code_unit_at(i + 1)
+      if esc == 117 {
+        match parse_hex4_at(line, i + 2) {
+          None => i = i + 2
+          Some(u) => {
+            if u >= 0xD800 && u <= 0xDBFF {
+              if i + 12 <= n && line.code_unit_at(i + 6) == 92 && line.code_unit_at(i + 7) == 117 {
+                match parse_hex4_at(line, i + 8) {
+                  Some(lo) => {
+                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                      i = i + 12
+                    } else {
+                      return true
+                    }
+                  }
+                  None => return true
+                }
+              } else {
+                return true
+              }
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+              return true
+            } else {
+              i = i + 6
+            }
+          }
+        }
+      } else {
+        i = i + 2
+      }
+    } else {
+      i = i + 1
+    }
+  }
+  false
+}
+
+/// Format a `mb-reader` framed JSON header line with `bytes` last and U+2028/U+2029 escaped
+/// (1:1 aligned with `station/mb/src/host/host.mbt:123-131`).
+pub fn format_stdout_frame_header(
+  head_fields : Array[(String, base_codec::Json)],
+  body_len : Int,
+) -> String {
+  let fields : Array[(String, base_codec::Json)] = []
+  for i in 0..<head_fields.length() {
+    fields.push(head_fields[i])
+  }
+  fields.push(("bytes", base_codec::json_int(body_len)))
+  escape_line_separators(base_codec::json_stringify(base_codec::json_obj(fields))) + "\n"
+}
+
+/// Write a pre-serialized `mb-reader` framed JSON header line (escaping U+2028/U+2029 on the
+/// header line only) followed by exact raw binary tail bytes.
+pub fn write_stdout_frame_header_json(header_json : String, body : Bytes) -> Bool {
+  let header = escape_line_separators(header_json) + "\n"
+  if !write_stdout(header.to_bytes()) {
+    return false
+  }
+  write_stdout(body)
+}
+
+/// Write a `mb-reader` framed JSON header followed by exact raw binary tail bytes.
+pub fn write_stdout_frame(head_fields : Array[(String, base_codec::Json)], body : Bytes) -> Bool {
+  let header = format_stdout_frame_header(head_fields, body.length())
+  if !write_stdout(header.to_bytes()) {
+    return false
+  }
+  write_stdout(body)
+}
+
+pub fn shell_call(id : Int64, op : String, json : String, bytes : Option[Bytes]) -> Unit {
+  if is_local(op) {
+    call_local(id, op, json, bytes)
+    return
+  }
+  native_call(id, op, json, bytes)
+}
+
+fn native_call(id : Int64, op : String, json : String, bytes : Option[Bytes]) -> Unit {
+  let jbytes = json.to_bytes()
+  match bytes {
+    Some(b) => {
+      unsafe { sth_shell_call(
+        id,
+        op.as_cstr(),
+        bytes_data_ptr(jbytes),
+        jbytes.length().to_int64(),
+        bytes_data_ptr(b),
+        b.length().to_int64(),
+        1,
+      ) }
+      let _ = b.length()
+    }
+    None => {
+      let empty = Bytes::new(0)
+      unsafe { sth_shell_call(
+        id,
+        op.as_cstr(),
+        bytes_data_ptr(jbytes),
+        jbytes.length().to_int64(),
+        bytes_data_ptr(empty),
+        0.to_int64(),
+        0,
+      ) }
+      let _ = empty.length()
+    }
+  }
+  let _ = op.length()
+  let _ = jbytes.length()
+}
+
+pub fn shell_sync(op : String, json : String) -> String {
+  shell_sync_until(op, json, fn() -> Bool { false })
+}
+
+/// `shell_sync` of one who may be told to stop: a program it runs (`proc.run`) ends once `stopped` says so.
+pub fn shell_sync_until(op : String, json : String, stopped : () -> Bool) -> String {
+  if is_local(op) {
+    return sync_local(op, json, stopped)
+  }
+  let jbytes = json.to_bytes()
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), 0.to_int64()) }
+  let p = unsafe { sth_shell_sync(op.as_cstr(), bytes_data_ptr(jbytes), jbytes.length().to_int64(), out_len) }
+  let _ = op.length()
+  let _ = jbytes.length()
+  let n = unsafe { ptr_read_i64(out_len, 0.to_int64()) }
+  unsafe { sth_free(out_len) }
+  if ptr_is_null(p) || n <= 0.to_int64() {
+    if !ptr_is_null(p) {
+      unsafe { sth_free(p) }
+    }
+    return ""
+  }
+  let raw = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { sth_free(p) }
+  bytes_to_str(raw)
+}
+
+pub enum FileSlice {
+  Ok(Bytes)
+  Missing
+  Fallback
+}
+
+pub fn read_file_slice(path : String, from : Int64, length : Option[Int64]) -> FileSlice {
+  let req_len = match length {
+    Some(n) => {
+      if n < 0.to_int64() {
+        return FileSlice::Fallback
+      }
+      n
+    }
+    None => (-1).to_int64()
+  }
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), (-2).to_int64()) }
+  let p = unsafe { sth_read_file_slice(path.as_cstr(), from, req_len, out_len) }
+  let _ = path.length()
+  let n = unsafe { ptr_read_i64(out_len, 0.to_int64()) }
+  unsafe { sth_free(out_len) }
+  if ptr_is_null(p) {
+    if n == (-1).to_int64() {
+      return FileSlice::Missing
+    }
+    return FileSlice::Fallback
+  }
+  let out = if n <= 0.to_int64() {
+    Bytes::new(0)
+  } else {
+    unsafe { bytes_from_ptr(p, n.to_int()) }
+  }
+  unsafe { sth_free(p) }
+  FileSlice::Ok(out)
+}
+
+/// SHA-256 of `b` as lowercase hex, computed natively (`sth_sha256_hex`).
+pub fn sha256_hex(b : Bytes) -> String {
+  let out = unsafe { ptr_alloc(65.to_int64()) }
+  unsafe { sth_sha256_hex(bytes_data_ptr(b), b.length().to_int64(), out) }
+  let _ = b.length()
+  let hex = unsafe { bytes_from_ptr(out, 64) }.to_string()
+  unsafe { sth_free(out) }
+  hex
+}
+
+pub fn args() -> Array[String] {
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), 0.to_int64()) }
+  let p = unsafe { sth_args(out_len) }
+  let n = unsafe { ptr_read_i64(out_len, 0.to_int64()) }
+  unsafe { sth_free(out_len) }
+  if ptr_is_null(p) || n <= 0.to_int64() {
+    if !ptr_is_null(p) {
+      unsafe { sth_free(p) }
+    }
+    return []
+  }
+  let raw = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { sth_free(p) }
+  split_nul_args(raw)
+}
+
+pub fn split_nul_args(raw : Bytes) -> Array[String] {
+  let out : Array[String] = []
+  let mut sb = StringBuilder::new()
+  let mut has_chars = false
+  for i in 0..<raw.length() {
+    let b = raw[i]
+    if b.to_int() == 0 {
+      out.push(sb.to_string())
+      sb = StringBuilder::new()
+      has_chars = false
+    } else {
+      sb.write_byte(b)
+      has_chars = true
+    }
+  }
+  if has_chars {
+    out.push(sb.to_string())
+  }
+  out
+}
+
+pub fn pid() -> Int {
+  unsafe { sth_pid() }
+}
+
+/// Exit without running process destructors while another thread is still in SQLite.
+pub fn exit_now(code : Int) -> Unit {
+  unsafe { sth_exit_now(code) }
+}
+
+pub fn exit_process(code : Int) -> Unit {
+  unsafe { sth_exit(code) }
+}
+
+pub fn now_ms() -> Int64 {
+  unsafe { sth_now_ms() }
+}
+
+/// When the host had the event this thread took last from `wait` / `wait_side` (`now_ms`; -1: none yet).
+pub fn last_event_at_ms() -> Int64 {
+  unsafe { sth_last_event_at_ms() }
+}
+
+/// Says `at` again as the last taken (`last_event_at_ms`): an event held and taken later.
+pub fn restore_event_at_ms(at : Int64) -> Unit {
+  unsafe { sth_restore_event_at_ms(at) }
+}
+
+pub fn wall_ms() -> Int64 {
+  unsafe { sth_wall_ms() }
+}
+
+pub fn rss_bytes() -> Int64 {
+  unsafe { sth_rss_bytes() }
+}
+
+/// The C heap as glibc's `mallinfo2` counts it (`sth_malloc_stats`): bytes its arenas span, in use, free in them and
+/// held in mmap'd chunks; `ok` false (all 0) where the running C library does not answer.
+pub struct MallocStats {
+  pub ok : Bool
+  pub arena : Int64
+  pub used : Int64
+  pub free : Int64
+  pub mmap : Int64
+}
+
+pub fn malloc_stats() -> MallocStats {
+  let a = unsafe { ptr_alloc(8L) }
+  let u = unsafe { ptr_alloc(8L) }
+  let f = unsafe { ptr_alloc(8L) }
+  let m = unsafe { ptr_alloc(8L) }
+  let ok = unsafe { sth_malloc_stats(a, u, f, m) } != 0
+  let s = MallocStats::{ ok, arena: unsafe { ptr_read_i64(a, 0L) }, used: unsafe { ptr_read_i64(u, 0L) }, free: unsafe { ptr_read_i64(f, 0L) }, mmap: unsafe { ptr_read_i64(m, 0L) } }
+  unsafe { sth_free(a) }
+  unsafe { sth_free(u) }
+  unsafe { sth_free(f) }
+  unsafe { sth_free(m) }
+  s
+}
+
+pub fn open_fd_count() -> Int {
+  unsafe { sth_open_fd_count() }
+}
+
+pub fn open_thread_count() -> Int {
+  unsafe { sth_open_thread_count() }
+}
+
+pub fn build_info() -> String {
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), 0.to_int64()) }
+  let p = unsafe { sth_build_info(out_len) }
+  let n = unsafe { ptr_read_i64(out_len, 0.to_int64()) }
+  unsafe { sth_free(out_len) }
+  if ptr_is_null(p) || n <= 0.to_int64() {
+    if !ptr_is_null(p) {
+      unsafe { sth_free(p) }
+    }
+    return "stillfail-pion 0.1.0"
+  }
+  let raw = unsafe { bytes_from_ptr(p, n.to_int()) }
+  unsafe { sth_free(p) }
+  bytes_to_str(raw)
+}
+
+pub let MAX_LINE_BYTES : Int = 16777216
+
+pub enum LineItem {
+  Line(String)
+  TooLong(Int)
+}
+
+/// Incremental `\n`-delimited line splitter for stdin chunks (matching `mb-reader` protocol),
+/// bounded to `max_bytes` per line. Emits `LineItem::TooLong(max_bytes)` explicitly instead of
+/// silently dropping oversized lines.
+pub struct LineReader {
+  mut carry : Array[Byte]
+  pub max_bytes : Int
+  mut overflowed : Bool
+}
+
+pub fn LineReader::new(max_bytes : Int = MAX_LINE_BYTES) -> LineReader {
+  LineReader::{ carry: [], max_bytes: max_bytes, overflowed: false }
+}
+
+pub fn LineReader::had_overflow(self : LineReader) -> Bool {
+  self.overflowed
+}
+
+pub fn LineReader::push(self : LineReader, chunk : Bytes) -> Array[LineItem] {
+  let items : Array[LineItem] = []
+  for i in 0..<chunk.length() {
+    let b = chunk[i]
+    if b.to_int() == 10 {
+      if self.overflowed {
+        self.carry = []
+        self.overflowed = false
+        items.push(LineItem::TooLong(self.max_bytes))
+      } else {
+        let sb = StringBuilder::new()
+        let mut end = self.carry.length()
+        if end > 0 && self.carry[end - 1].to_int() == 13 {
+          end = end - 1
+        }
+        for j in 0..<end {
+          sb.write_byte(self.carry[j])
+        }
+        self.carry = []
+        items.push(LineItem::Line(sb.to_string()))
+      }
+    } else if !self.overflowed {
+      if self.carry.length() >= self.max_bytes {
+        self.carry = []
+        self.overflowed = true
+      } else {
+        self.carry.push(b)
+      }
+    }
+  }
+  items
+}
+
+/// Disable Transparent Huge Pages for this process on Linux (`PR_SET_THP_DISABLE`).
+/// Inherited across fork/exec: call only from leaf processes that never spawn user children (e.g. mesh front).
+pub fn disable_thp() -> Unit {
+  unsafe { sth_disable_thp() }
+}
+
+// Pion's slab pages first: exiting threads hand theirs to a shared pool and only a trim gives them back.
+pub fn malloc_trim() -> Unit {
+  unsafe { pion_rt_trim() }
+  unsafe { sth_malloc_trim() }
+}
+
+pub fn LineReader::flush(self : LineReader) -> Option[LineItem] {
+  if self.overflowed {
+    self.carry = []
+    self.overflowed = false
+    return Some(LineItem::TooLong(self.max_bytes))
+  }
+  if self.carry.length() == 0 {
+    return None
+  }
+  let sb = StringBuilder::new()
+  let mut end = self.carry.length()
+  if end > 0 && self.carry[end - 1].to_int() == 13 {
+    end = end - 1
+  }
+  for j in 0..<end {
+    sb.write_byte(self.carry[j])
+  }
+  self.carry = []
+  Some(LineItem::Line(sb.to_string()))
+}
+
+pub fn slice_bytes_range(b : Bytes, start : Int, end : Int) -> Bytes {
+  let n = b.length()
+  let s0 = if start < 0 { 0 } else if start > n { n } else { start }
+  let e0 = if end < s0 { s0 } else if end > n { n } else { end }
+  slice_bytes(b, s0, e0 - s0)
+}
+
+pub fn abs_double(d : Double) -> Double {
+  if d < 0.0 { -d } else { d }
+}
+
+pub fn opt_str_eq(a : Option[String], b : Option[String]) -> Bool {
+  match (a, b) {
+    (Some(x), Some(y)) => x == y
+    (None, None) => true
+    _ => false
+  }
+}
+
+pub fn slice_bytes_str(b : Bytes, start : Int, end : Int) -> String {
+  let n = b.length()
+  let s0 = if start < 0 { 0 } else if start > n { n } else { start }
+  let e0 = if end < s0 { s0 } else if end > n { n } else { end }
+  if s0 >= e0 {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  for i in s0..<e0 {
+    sb.write_byte(b[i])
+  }
+  sb.to_string()
+}
+
+pub fn str_slice_bytes(s : String, start : Int, end : Int) -> String {
+  slice_bytes_str(s.to_bytes(), start, end)
+}
+
+pub fn join_strings(parts : Array[String], sep : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<parts.length() {
+    if i > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(parts[i])
+  }
+  sb.to_string()
+}
+
+pub fn str_arr_contains(arr : Array[String], target : String) -> Bool {
+  for i in 0..<arr.length() {
+    if arr[i] == target {
+      return true
+    }
+  }
+  false
+}

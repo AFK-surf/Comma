@@ -1,103 +1,82 @@
 defmodule BillingCore.Metering.PricingBackfill do
   @moduledoc """
-  Replays pending meter charges after pricing catalog updates.
-
-  Expired pending charges are marked `:expired_unpriced`. Repriced charges use
-  the regular charge path, preserving idempotency and grant/balance semantics.
-  A charge whose usage ended before its SKU's charging start
-  (`BillingCore.Pricing.billable/5`) is marked `:waived_pre_pricing`, with no
-  credits, and is not replayed again.
+  Replays `pool_window_grant_pending` meter charges once planned pool grants
+  land, and sweeps legacy unpriced `status = 'pending'` rows to terminal
+  `:waived_missing_pricing` without retroactive charging.
   """
 
   require Logger
 
-  alias BillingCore.{Charges, Pricing, State, Time}
+  alias BillingCore.Pricing
 
-  # Exponential backoff (seconds) applied to a charge that stays unpriced or
-  # errors on a sweep. Index n-1 is the delay after the n-th attempt; attempts
-  # past the schedule are capped.
+  # Exponential backoff (seconds) applied to a charge that stays grant-pending
+  # or errors on a sweep. Index n-1 is the delay after the n-th attempt;
+  # attempts past the schedule are capped.
   @backoff_schedule [60, 300, 1800, 7200]
   @backoff_cap 21_600
   # How long a claimed row stays out of other sweeps while one replays it.
   @claim_lease_seconds 300
 
-  @spec run(map()) :: {:ok, map(), State.t()} | {:error, atom()}
-  def run(%{state: %State{} = state, now: %DateTime{} = now}) do
-    {expired, active, retained} =
-      state.pending_meter_charges
-      |> Enum.reduce({[], [], []}, fn {key, pending}, {expired, active, retained} ->
-        cond do
-          Map.get(pending, :status) in [:expired_unpriced, :waived_pre_pricing] ->
-            {expired, active, [{key, pending} | retained]}
+  @pool_window_grant_pending_sql """
+  (
+    COALESCE(
+      CASE
+        WHEN jsonb_typeof(meter_snapshot) = 'object' THEN meter_snapshot->>'pending_reason'
+        WHEN jsonb_typeof(meter_snapshot) = 'string' THEN
+          CASE
+            WHEN pg_input_is_valid(meter_snapshot #>> '{}', 'jsonb')
+              THEN ((meter_snapshot #>> '{}')::jsonb)->>'pending_reason'
+            ELSE NULL
+          END
+        ELSE NULL
+      END,
+      ''
+    ) = 'pool_window_grant_pending'
+  )
+  """
 
-          Time.after?(now, Map.fetch!(pending, :expires_at)) ->
-            expired_pending =
-              pending
-              |> Map.put(:status, :expired_unpriced)
-              |> Map.put(:pricing_status, :expired_unpriced)
+  @doc false
+  def pool_window_grant_pending_sql, do: @pool_window_grant_pending_sql
 
-            {[expired_pending | expired], active, [{key, expired_pending} | retained]}
+  @doc false
+  def pool_window_grant_pending?(pending) when is_map(pending) do
+    direct =
+      Map.get(pending, :pending_reason) == "pool_window_grant_pending" or
+        Map.get(pending, "pending_reason") == "pool_window_grant_pending"
 
-          true ->
-            {expired, [{key, pending} | active], retained}
-        end
-      end)
-
-    state = %{state | pending_meter_charges: Map.new(active ++ retained)}
-
-    {charged, still_pending, waived, state} =
-      active
-      |> Enum.reduce({[], [], [], state}, fn {key, pending},
-                                             {charged, still_pending, waived, acc_state} ->
-        event = pending_event(pending, %{state: acc_state})
-
-        case Charges.charge_meter_event(event) do
-          {:ok, %{status: :waived_pre_pricing}, next_state} ->
-            waived_pending =
-              pending
-              |> Map.put(:status, :waived_pre_pricing)
-              |> Map.put(:pricing_status, :waived_pre_pricing)
-
-            next_state = %{
-              next_state
-              | pending_meter_charges:
-                  Map.put(next_state.pending_meter_charges, key, waived_pending)
-            }
-
-            {charged, still_pending, [waived_pending | waived], next_state}
-
-          {:ok, charge, next_state} ->
-            {[charge | charged], still_pending, waived, next_state}
-
-          {:pending, pending_charge, next_state} ->
-            {charged, [pending_charge | still_pending], waived, next_state}
-        end
-      end)
-
-    summary = %{
-      charged_count: length(charged),
-      pending_count: length(still_pending),
-      expired_count: length(expired),
-      waived_count: length(waived),
-      charged: Enum.reverse(charged),
-      pending: Enum.reverse(still_pending),
-      expired: Enum.reverse(expired),
-      waived: Enum.reverse(waived)
-    }
-
-    {:ok, summary, state}
+    direct or
+      snapshot_grant_pending?(
+        Map.get(pending, :meter_snapshot) || Map.get(pending, "meter_snapshot")
+      )
   end
 
+  def pool_window_grant_pending?(_), do: false
+
+  defp snapshot_grant_pending?(snapshot) when is_map(snapshot) do
+    Map.get(snapshot, "pending_reason") == "pool_window_grant_pending" or
+      Map.get(snapshot, :pending_reason) == "pool_window_grant_pending"
+  end
+
+  defp snapshot_grant_pending?(snapshot) when is_binary(snapshot) do
+    case Jason.decode(snapshot) do
+      {:ok, decoded} when is_map(decoded) -> snapshot_grant_pending?(decoded)
+      _ -> false
+    end
+  end
+
+  defp snapshot_grant_pending?(_), do: false
+
+  @spec run(map()) :: map() | {:error, term()}
   def run(attrs) when is_map(attrs) do
     repo = attrs[:repo] || SystemsRuntime.fetch_env!(:billing_core, :repo)
     sql = attrs[:sql_runner] || Ecto.Adapters.SQL
     now = attrs[:now] || SystemsClock.utc_now()
     limit = attrs[:limit] || 100
 
-    with {:ok, %{expired_count: expired_count, active: active}} <-
+    with {:ok, %{waived_missing_count: waived_missing_count, active: active}} <-
            transaction(repo, fn ->
              %{
-               expired_count: expire_pending(repo, sql, now, limit),
+               waived_missing_count: waive_legacy_pending(repo, sql, limit),
                active: claim_pending(repo, sql, now, limit)
              }
            end) do
@@ -107,9 +86,8 @@ defmodule BillingCore.Metering.PricingBackfill do
         backed_off: 0,
         failed: 0,
         waived: 0,
+        waived_missing: 0,
         ensured: %{},
-        unpriced: %{},
-        max_unpriced_attempts: 0,
         failed_reasons: %{}
       }
 
@@ -121,13 +99,11 @@ defmodule BillingCore.Metering.PricingBackfill do
       %{
         charged_count: length(acc.charged),
         pending_count: length(acc.still_pending),
-        expired_count: expired_count,
-        waived_count: acc.waived,
+        waived_count: waived_missing_count + acc.waived,
+        waived_missing_count: waived_missing_count + acc.waived_missing,
         selected_count: length(active),
         backed_off_count: acc.backed_off,
         failed_count: acc.failed,
-        unpriced: acc.unpriced,
-        max_unpriced_attempts: acc.max_unpriced_attempts,
         failed_reasons: acc.failed_reasons,
         charged: Enum.reverse(acc.charged),
         pending: Enum.reverse(acc.still_pending)
@@ -136,8 +112,6 @@ defmodule BillingCore.Metering.PricingBackfill do
       {:error, reason} -> {:error, reason}
     end
   end
-
-  def run(_attrs), do: {:error, :missing_state}
 
   # One claimed row. A row that raises (an undecodable snapshot, a database
   # error) is backed off like any other failure instead of aborting the sweep,
@@ -159,9 +133,12 @@ defmodule BillingCore.Metering.PricingBackfill do
     case ensure_result do
       :ok ->
         case BillingCore.RepoCharges.charge_meter_event(event) do
-          # RepoCharges marked the row waived_pre_pricing, out of the sweep.
+          # RepoCharges marked the row waived_pre_pricing or waived_missing_pricing, out of the sweep.
           {:ok, %{status: "waived_pre_pricing"}} ->
             %{acc | waived: acc.waived + 1}
+
+          {:ok, %{status: "waived_missing_pricing"}} ->
+            %{acc | waived: acc.waived + 1, waived_missing: acc.waived_missing + 1}
 
           {:ok, charge} ->
             delete_pending(repo, sql, pending.id)
@@ -170,22 +147,11 @@ defmodule BillingCore.Metering.PricingBackfill do
           {:pending, next_pending} ->
             schedule_retry(repo, sql, pending, now)
 
-            if unpriced_pending?(next_pending) do
-              %{
-                acc
-                | still_pending: [next_pending | acc.still_pending],
-                  backed_off: acc.backed_off + 1,
-                  unpriced: tally(acc.unpriced, unpriced_key(pending)),
-                  max_unpriced_attempts:
-                    max(acc.max_unpriced_attempts, (pending.attempts || 0) + 1)
-              }
-            else
-              %{
-                acc
-                | still_pending: [next_pending | acc.still_pending],
-                  backed_off: acc.backed_off + 1
-              }
-            end
+            %{
+              acc
+              | still_pending: [next_pending | acc.still_pending],
+                backed_off: acc.backed_off + 1
+            }
 
           {:error, reason}
           when reason in [
@@ -224,55 +190,43 @@ defmodule BillingCore.Metering.PricingBackfill do
 
   defp tally(counts, key), do: Map.update(counts, key, 1, &(&1 + 1))
 
-  # Summary keys name what is missing (a catalog price or an error class),
-  # never an account or a source key.
-  defp unpriced_pending?(pending),
-    do: Map.get(pending, :pending_reason) != "pool_window_grant_pending"
-
-  defp unpriced_key(pending), do: "#{pending.provider}/#{canonical_sku(pending)}"
-
+  # Summary keys name the error class, never an account or a source key.
   defp reason_key({:exception, module}), do: "exception:" <> inspect(module)
   defp reason_key(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp reason_key({reason, _detail}) when is_atom(reason), do: Atom.to_string(reason)
   defp reason_key(_reason), do: "other"
 
-  defp expire_pending(repo, sql, now, limit) do
+  defp waive_legacy_pending(repo, sql, limit) do
     result =
       sql.query!(
         repo,
         """
-        WITH expired AS (
+        WITH legacy_unpriced AS (
           SELECT id
           FROM pending_meter_charges
           WHERE status = 'pending'
-            AND expires_at < $1
-            AND NOT (
-              (jsonb_typeof(meter_snapshot) = 'object'
-                AND COALESCE(meter_snapshot->>'pending_reason', '') = 'pool_window_grant_pending')
-              OR (jsonb_typeof(meter_snapshot) = 'string'
-                AND (meter_snapshot #>> '{}') LIKE '%"pending_reason":"pool_window_grant_pending"%')
-            )
+            AND NOT #{@pool_window_grant_pending_sql}
           ORDER BY expires_at, id
-          LIMIT $2
+          LIMIT $1
           FOR UPDATE SKIP LOCKED
         )
         UPDATE pending_meter_charges p
-        SET status = 'expired_unpriced'
-        FROM expired
-        WHERE p.id = expired.id
+        SET status = 'waived_missing_pricing'
+        FROM legacy_unpriced
+        WHERE p.id = legacy_unpriced.id
         """,
-        [now, limit],
+        [limit],
         log: false
       )
 
     result.num_rows || 0
   end
 
-  # Claims due rows by moving them past a lease in the same statement that
-  # locks them. Every replica runs this worker: the row locks end when the
-  # claim commits, before any row is charged, so without the lease the other
-  # replicas would select and replay the same rows. A row whose replay is
-  # interrupted becomes due again when its lease ends.
+  # Claims due `pool_window_grant_pending` rows by moving them past a lease in
+  # the same statement that locks them. Every replica runs this worker: the row
+  # locks end when the claim commits, before any row is charged, so without the
+  # lease the other replicas would select and replay the same rows. A row whose
+  # replay is interrupted becomes due again when its lease ends.
   defp claim_pending(repo, sql, now, limit) do
     result =
       sql.query!(
@@ -282,13 +236,7 @@ defmodule BillingCore.Metering.PricingBackfill do
           SELECT id, next_attempt_at AS due_at
           FROM pending_meter_charges
           WHERE status = 'pending'
-            AND (
-              expires_at >= $1
-              OR (jsonb_typeof(meter_snapshot) = 'object'
-                  AND COALESCE(meter_snapshot->>'pending_reason', '') = 'pool_window_grant_pending')
-              OR (jsonb_typeof(meter_snapshot) = 'string'
-                  AND (meter_snapshot #>> '{}') LIKE '%"pending_reason":"pool_window_grant_pending"%')
-            )
+            AND #{@pool_window_grant_pending_sql}
             AND (next_attempt_at IS NULL OR next_attempt_at <= $1)
           ORDER BY next_attempt_at NULLS FIRST, expires_at, id
           LIMIT $2
@@ -389,11 +337,9 @@ defmodule BillingCore.Metering.PricingBackfill do
     :ok
   end
 
-  defp canonical_sku(%{sku: sku}), do: sku
-
   defp transaction(repo, fun), do: repo.transaction(fun)
 
-  @runtime_keys [:state, :repo, :sql_runner, :typed_sink, :ensure_account]
+  @runtime_keys [:state, :repo, :sql_runner, :typed_sink, :ensure_account, :held_grants]
   @pending_columns [
     :billing_account_id,
     :source_key,
@@ -428,8 +374,6 @@ defmodule BillingCore.Metering.PricingBackfill do
     |> atomize_known()
     |> Map.merge(Map.take(pending, @pending_columns))
   end
-
-  defp pending_facts(pending), do: Map.drop(pending, [:status, :pricing_status, :expires_at])
 
   defp decode_snapshot(value) when is_binary(value), do: Jason.decode!(value)
   defp decode_snapshot(value) when is_map(value), do: value

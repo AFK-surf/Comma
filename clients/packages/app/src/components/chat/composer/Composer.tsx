@@ -1,4 +1,13 @@
 import { commaProductMarkPathData } from "@comma/config";
+import { isReducedMotionEnabled } from "@comma/ui/tokens";
+import {
+  AGENT_CARD_FOLD_MS,
+  type AgentSurfaceSnapshot,
+  animateAgentSurfaceExit,
+  animateAgentSurfaceReopen,
+  readAgentSurfaceSnapshot,
+} from "../agent-card/AgentCard";
+import { ComposerVeil } from "./ComposerVeil";
 import { modelMentionMenu } from "./modelMentionMenu";
 import { peopleMentionMenu } from "./peopleMentionMenu";
 import { slackMentionMenu as buildSlackMentionMenu } from "./slackMentionMenu";
@@ -61,6 +70,7 @@ import {
   projectMentionTokens,
   type ProjectedSkill,
 } from "./mentionProjection";
+import { createPortal } from "react-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   attachmentMeta,
@@ -212,9 +222,33 @@ const imagePreviewRef = (attachment: DraftAttachment) =>
         ? attachment.path
         : undefined;
 
+/** A row over the tools of the "/" menu that does something here, not a skill for the message. */
+export interface ComposerCommand {
+  id: string;
+  icon: ReactNode;
+  label: string;
+  description: string;
+  run: () => void;
+}
+
+/** What the composer writes when it is not a message: said over the input, left by Esc or by deleting from nothing. */
+export interface ComposerMode {
+  id: string;
+  /** What it writes about: another one takes the keyboard anew. */
+  about?: string | undefined;
+  head: ReactNode;
+  placeholder: string;
+  /** The placeholder is on its way out for another. */
+  turning?: boolean | undefined;
+  /** What Tab or → writes into an empty input. */
+  offer?: string | undefined;
+  onLeave: () => void;
+}
+
 // Memoized so stream-chunk emits (which change channel state but not the
 // draft or any composer input) skip the composer subtree entirely.
 export const Composer = memo(function Composer({
+  command: ownCommand,
   dictationScopeKey,
   disabled = false,
   draftSource,
@@ -224,6 +258,8 @@ export const Composer = memo(function Composer({
   draftSnippets = EMPTY_SNIPPETS,
   fill,
   mentionSources,
+  mode,
+  modeHost,
   workerMention = false,
   onAcceptSuggestion,
   onAttachFiles,
@@ -252,6 +288,10 @@ export const Composer = memo(function Composer({
   toolbarLeading,
   variant = "default",
 }: {
+  command?: ComposerCommand | undefined;
+  mode?: ComposerMode | undefined;
+  /** Optional host element (e.g. above composer docks in `.comma-chat-composer-frame`) for `mode.head`. */
+  modeHost?: Element | null | undefined;
   /** Changing this key (e.g. switching conversations) cancels any in-flight dictation. */
   dictationScopeKey?: string | undefined;
   disabled?: boolean | undefined;
@@ -292,7 +332,17 @@ export const Composer = memo(function Composer({
   onRemoveQuote?: (id: string) => void;
   onRemoveSnippet?: ((id: string) => void) | undefined;
   onRetryAttachment?: (id: string) => void;
-  onSend: (draft: string, options: { skills: { location: string }[] }) => void;
+  onSend: (
+    draft: string,
+    options: {
+      clientRequestId?: string;
+      targetWidgetId?: string | undefined;
+      attachedTexts?:
+        | readonly { readonly source?: string; readonly text: string }[]
+        | undefined;
+      skills: { location: string }[];
+    }
+  ) => unknown;
   placeholder?: string;
   sendLabel?: string;
   showVoiceButton?: boolean;
@@ -386,6 +436,7 @@ export const Composer = memo(function Composer({
             iconMarkup: renderToStaticMarkup(
               command ? command.icon : <CubeIcon className="size-4!" />
             ),
+            ...(command ? { variant: "command" as const } : {}),
           },
         ];
       }),
@@ -616,6 +667,14 @@ export const Composer = memo(function Composer({
     editor.scrollTop = editor.scrollHeight;
   }, [draft, fill]);
 
+  const modeOf = mode && `${mode.id}:${mode.about ?? ""}`;
+  useEffect(() => {
+    if (modeOf)
+      shellRef.current
+        ?.querySelector<HTMLElement>('.comma-chat-composer [role="textbox"]')
+        ?.focus({ preventScroll: true });
+  }, [modeOf]);
+
   const acceptedSuggestionRef = useRef<{
     editor: HTMLElement;
     text: string;
@@ -642,23 +701,36 @@ export const Composer = memo(function Composer({
   const handleComposerKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented || disabled || isImeKeyEvent(event.nativeEvent)) return;
     if (
+      mode &&
+      (event.key === "Escape" || (event.key === "Backspace" && draft === "")) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      mode.onLeave();
+      return;
+    }
+    const offered = mode ? mode.offer : suggestion;
+    if (
       (event.key === "Tab" || event.key === "ArrowRight") &&
       !event.shiftKey &&
       !event.altKey &&
       !event.metaKey &&
       !event.ctrlKey &&
       draft === "" &&
-      suggestion
+      offered
     ) {
       event.preventDefault();
       acceptedSuggestionRef.current = {
         editor: event.currentTarget,
-        text: suggestion,
+        text: offered,
         // The wave's schedule counts from the key press.
         at: event.timeStamp,
       };
-      onDraftChange(suggestion);
-      onAcceptSuggestion?.();
+      onDraftChange(offered);
+      if (!mode) onAcceptSuggestion?.();
       return;
     }
     if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
@@ -746,20 +818,35 @@ export const Composer = memo(function Composer({
           id: "tool-commands",
           label: messages.chat_tool_commands_group(),
           items: toolCommands.flatMap(({ describe, icon, label, skillId }) => {
+            // New widget stands before New task, also where that skill is not there.
+            const here: AiInputMenuItem[] =
+              ownCommand && skillId === "new-task"
+                ? [
+                    {
+                      id: ownCommand.id,
+                      label: ownCommand.label,
+                      description: ownCommand.description,
+                      searchText: ownCommand.id,
+                      icon: ownCommand.icon,
+                      descriptionPlacement: "inline",
+                      action: ownCommand.run,
+                    },
+                  ]
+                : [];
             const skill = skills.find((entry) => entry.skill_id === skillId);
-            if (!skill || excludedLocations.has(skill.location)) return [];
-            return [
-              {
-                id: skill.skill_id,
-                label,
-                description: describe(messages),
-                searchText: `${skill.skill_id} ${label.toLowerCase().replace(/\s+/g, "-")}`,
-                icon,
-                descriptionPlacement: "inline" as const,
-                plainText: `/${skill.skill_id}`,
-                data: { location: skill.location },
-              },
-            ];
+            if (!skill || excludedLocations.has(skill.location)) return here;
+            here.push({
+              id: skill.skill_id,
+              label,
+              description: describe(messages),
+              searchText: `${skill.skill_id} ${label.toLowerCase().replace(/\s+/g, "-")}`,
+              icon,
+              tokenVariant: "command",
+              descriptionPlacement: "inline",
+              plainText: `/${skill.skill_id}`,
+              data: { location: skill.location },
+            });
+            return here;
           }),
         },
         ...(controlCommandsEnabled
@@ -1094,6 +1181,7 @@ export const Composer = memo(function Composer({
     addGroupLabel,
     attachDriveFile,
     canAttach,
+    ownCommand,
     driveRetryLabel,
     driveEmptyLabel,
     driveGroupLabel,
@@ -1138,14 +1226,28 @@ export const Composer = memo(function Composer({
     tasksViewMoreLabel,
   ]);
 
+  const modeSlot = <ComposerModeSlot mode={mode} />;
+
   return (
     <div
       ref={shellRef}
       className="comma-chat-composer-shell"
+      data-composer-mode={mode?.id}
+      data-placeholder-turning={mode?.turning || undefined}
       data-compact-multiline={compactExpanded ? "true" : undefined}
     >
       {fileInput}
       {draftVideoHolders}
+      <ComposerVeil
+        composer={shellRef}
+        onLeave={mode?.onLeave}
+        open={mode !== undefined}
+      />
+      {modeHost === undefined
+        ? modeSlot
+        : modeHost
+          ? createPortal(modeSlot, modeHost)
+          : null}
       <AiInput
         attachLabel={messages.chat_add_attachment()}
         attachments={aiAttachments}
@@ -1169,6 +1271,7 @@ export const Composer = memo(function Composer({
           : {})}
         {...(onPasteSnippet ? { onPasteText: handlePasteText } : {})}
         placeholder={
+          mode?.placeholder ??
           (draft === "" && !disabled ? suggestion : undefined) ??
           placeholder ??
           messages.chat_composer_placeholder()
@@ -1208,3 +1311,100 @@ export const Composer = memo(function Composer({
     </div>
   );
 });
+
+function ComposerModeSlot({ mode }: { mode: ComposerMode | undefined }) {
+  const [kept, setKept] = useState<ComposerMode | undefined>(mode);
+  const outerRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
+  const exitAnimRef = useRef<(() => void) | undefined>(undefined);
+  const reopenAnimRef = useRef<(() => void) | undefined>(undefined);
+  const interruptSnapshotRef = useRef<AgentSurfaceSnapshot | undefined>(undefined);
+  const leaving = mode === undefined && kept !== undefined;
+
+  useEffect(
+    () => () => {
+      reopenAnimRef.current?.();
+      reopenAnimRef.current = undefined;
+    },
+    []
+  );
+
+  useLayoutEffect(() => {
+    const outer = outerRef.current;
+    const inner = innerRef.current;
+    if (mode !== undefined) {
+      if (reopenAnimRef.current) {
+        if (!interruptSnapshotRef.current && outer && !isReducedMotionEnabled()) {
+          interruptSnapshotRef.current = readAgentSurfaceSnapshot(outer, inner);
+        }
+        reopenAnimRef.current();
+        reopenAnimRef.current = undefined;
+      }
+      if (kept !== mode) {
+        setKept(mode);
+        return undefined;
+      }
+      if (interruptSnapshotRef.current && outer && !isReducedMotionEnabled()) {
+        const snap = interruptSnapshotRef.current;
+        interruptSnapshotRef.current = undefined;
+        let cancel: (() => void) | undefined;
+        cancel = animateAgentSurfaceReopen(outer, inner, snap, () => {
+          if (reopenAnimRef.current === cancel) {
+            reopenAnimRef.current = undefined;
+          }
+        });
+        reopenAnimRef.current = cancel;
+      } else {
+        interruptSnapshotRef.current = undefined;
+      }
+      return undefined;
+    }
+    if (kept === undefined) return undefined;
+    let fromSnap: AgentSurfaceSnapshot | undefined;
+    if (reopenAnimRef.current) {
+      if (outer && !isReducedMotionEnabled()) {
+        fromSnap = readAgentSurfaceSnapshot(outer, inner);
+      }
+      reopenAnimRef.current();
+      reopenAnimRef.current = undefined;
+    }
+    interruptSnapshotRef.current = undefined;
+    const canAnimateExit =
+      Boolean(outer && typeof outer.animate === "function") &&
+      !isReducedMotionEnabled();
+    if (!canAnimateExit) {
+      setKept(undefined);
+      return undefined;
+    }
+    const cancelAnim = animateAgentSurfaceExit(outer!, inner, fromSnap);
+    exitAnimRef.current = cancelAnim;
+    const cancelTimer = uiClock.after(AGENT_CARD_FOLD_MS, () => {
+      exitAnimRef.current = undefined;
+      setKept(undefined);
+    });
+    return () => {
+      cancelTimer();
+      if (exitAnimRef.current === cancelAnim) {
+        if (outer && !isReducedMotionEnabled()) {
+          interruptSnapshotRef.current = readAgentSurfaceSnapshot(outer, inner);
+        }
+        exitAnimRef.current = undefined;
+      }
+      cancelAnim();
+    };
+  }, [kept, mode]);
+  const shown = mode ?? kept;
+  if (!shown) return null;
+  return (
+    <div
+      className="comma-composer-mode"
+      data-leaving={leaving ? "" : undefined}
+      data-testid={`composer-mode-${shown.id}`}
+      ref={outerRef}
+    >
+      <div className="comma-composer-mode-inner" ref={innerRef}>
+        {shown.head}
+      </div>
+    </div>
+  );
+}

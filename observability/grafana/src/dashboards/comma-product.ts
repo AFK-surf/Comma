@@ -6,9 +6,14 @@ import { markdownPanel, statPanel, timeSeriesPanel } from "../shared/panels.js";
 import { datasourceVariable, projectVariable } from "../shared/datasource.js";
 
 export const commaProductSlug = "comma-product";
+const selector = 'namespace="comma",workload="comma"';
+
+export const clientRelay24hQueries = {
+  "428/24h-outcome": `sum by (outcome) (increase(comma_product_client_relay_sessions_total{${selector}}[24h]))`,
+  "429/24h-drops": `sum by (reason) (increase(comma_product_client_relay_drops_total{${selector}}[24h]))`,
+};
 
 export function buildCommaProduct(environment: DashboardEnvironment) {
-  const selector = 'namespace="comma",workload="comma"';
   const workloadUp = `up{${selector}}`;
 
   return new DashboardBuilder("Comma Product Operations")
@@ -264,11 +269,90 @@ export function buildCommaProduct(environment: DashboardEnvironment) {
         .overrideByQuery("D", [{ id: "unit", value: "short" }]),
     )
     .withPanel(
+      timeSeriesPanel(
+        environment,
+        427,
+        "Station mesh control requests",
+        "Pre-initialized station mesh control-plane requests by bounded client variant, platform, kind, and outcome.",
+        { x: 0, y: 53, w: 12, h: 8 },
+        [
+          {
+            refId: "A",
+            expression: `sum by (workload, kind, variant, platform, outcome) (rate(comma_product_station_mesh_requests_total{${selector}}[5m]))`,
+            legend: "{{variant}} {{platform}} {{kind}} {{outcome}}",
+          },
+          {
+            refId: "B",
+            expression: workloadUp,
+            legend: "{{workload}} scrape up",
+          },
+        ],
+        "ops",
+      ),
+    )
+    .withPanel(
+      timeSeriesPanel(
+        environment,
+        428,
+        "Client relay sessions",
+        "Pre-initialized client relay socket lifecycle outcomes by bounded client variant and platform.",
+        { x: 12, y: 53, w: 12, h: 8 },
+        [
+          {
+            refId: "A",
+            expression: `sum by (workload, variant, platform, outcome) (rate(comma_product_client_relay_sessions_total{${selector}}[5m]))`,
+            legend: "{{variant}} {{platform}} {{outcome}}",
+          },
+          {
+            refId: "B",
+            expression: workloadUp,
+            legend: "{{workload}} scrape up",
+          },
+        ],
+        "ops",
+      ),
+    )
+    .withPanel(
+      timeSeriesPanel(
+        environment,
+        429,
+        "Station mesh 2h non-ok rate & relay drops",
+        "Rolling 2h non-ok share and sample volume per client variant and platform, alongside Salix client relay drop rates.",
+        { x: 0, y: 61, w: 24, h: 8 },
+        [
+          {
+            refId: "A",
+            expression: `((sum by (workload, variant, platform) (increase(comma_product_station_mesh_requests_total{${selector},outcome!="ok"}[2h]))) or on(workload, variant, platform) (0 * (sum by (workload, variant, platform) (increase(comma_product_station_mesh_requests_total{${selector}}[2h]))))) / (sum by (workload, variant, platform) (increase(comma_product_station_mesh_requests_total{${selector}}[2h])) > 0)`,
+            legend: "{{variant}} {{platform}} 2h non-ok ratio",
+          },
+          {
+            refId: "B",
+            expression: `sum by (workload, variant, platform) (increase(comma_product_station_mesh_requests_total{${selector}}[2h]))`,
+            legend: "{{variant}} {{platform}} 2h samples",
+          },
+          {
+            refId: "C",
+            expression: `sum by (workload, reason) (rate(comma_product_client_relay_drops_total{${selector}}[5m]))`,
+            legend: "drop {{reason}}",
+          },
+          {
+            refId: "D",
+            expression: workloadUp,
+            legend: "{{workload}} scrape up",
+          },
+        ],
+        "percentunit",
+      )
+        .overrideByQuery("B", [{ id: "unit", value: "short" }])
+        .overrideByQuery("C", [{ id: "unit", value: "ops" }])
+        .overrideByQuery("D", [{ id: "unit", value: "short" }]),
+    )
+    .withPanel(
       markdownPanel(
         430,
         "Context",
         `[Platform Overview](/d/${environment.uidPrefix}-platform-overview) owns workload readiness, CPU, memory, and database root cause. Lazy product series appear only after the corresponding event.`,
-        { x: 0, y: 53, w: 24, h: 4 },
+        { x: 0, y: 69, w: 24, h: 4 },
       ),
     )
     .build();

@@ -62,7 +62,7 @@ test "browser inspect: a start again lets the one before go unsaid; the page's l
   debug_assert(said == ["b cancelled"] && !ins.picking(7), "the second told, once")
   let _ = ins.start(7, fn(r) { said.push("c " + bi_said(r)) })
   let js = ins.cancel(7)
-  debug_assert(js.contains("cancel()") && !ins.picking(7) && ins.heard(7, bi_word("n0nce", 3, bi_cancelled), true) is None && said.length() == 1, "cancelled: let go of, nothing told")
+  debug_assert(js.contains("h.cancel") && !ins.picking(7) && ins.heard(7, bi_word("n0nce", 3, bi_cancelled), true) is None && said.length() == 1, "cancelled: let go of, nothing told")
 }
 
 test "browser_view_at: the picker in every web view; its words reach it from the main frame on Windows, the guard's none; a close lets its pick go" {
@@ -96,19 +96,21 @@ test "browser_view_at: the picker in every web view; its words reach it from the
     None => abort("no web view")
   }
   let id = v.view.id()
-  debug_assert(t.browser_preload(id) == Some(browser_page_preload(3, agent=browser_agent_nonce(7), meeting=browser_meeting_preload(7))) && t.browser_bridged(id), "the agent's page side, the picker and the guard, bridged")
+  debug_assert(t.browser_preload(id) == Some(browser_page_preload(3)) && t.browser_bridged(id), "the page-world preload, bridged")
+  debug_assert(t.browser_isolated_preload(id) == Some(browser_isolated_preload(agent=browser_agent_nonce(7), meeting=browser_meeting_preload(7))) && t.browser_isolated_bridged(id), "the agent, meeting and picker in the isolated world")
   let said : Array[String] = []
   let start = ins.start(7, fn(r) { said.push(bi_said(r)) })
-  v.view.script(start)
+  v.view.isolated_script(start)
   t.frame()
-  debug_assert(t.view_scripts(id).contains(start), "the start run in the page")
+  debug_assert(t.view_isolated_scripts(id).contains(start) && !t.view_scripts(id).contains(start), "the start run in the isolated world alone")
   t.browser_page_says(id, bi_word(ins.nonce, ins.gen, bi_cancelled), main_frame=false)
+  t.browser_page_says(id, bi_word(ins.nonce, ins.gen, bi_cancelled))
   t.browser_page_says(id, "{\"type\":\"document\",\"document\":\"d\"}")
   t.frame()
-  debug_assert(said.length() == 0 && passkeys.length() == 0, "an iframe's not heard; the guard brokers nothing on Windows")
-  t.browser_page_says(id, bi_word(ins.nonce, ins.gen, bi_cancelled))
+  debug_assert(said.length() == 0 && passkeys.length() == 0, "page world and iframes are never heard by inspector; the guard brokers nothing on Windows")
+  t.browser_isolated_says(id, bi_word(ins.nonce, ins.gen, bi_cancelled))
   t.frame()
-  debug_assert(said == ["cancelled"], "the main frame's leave told")
+  debug_assert(said == ["cancelled"], "the isolated world's leave told")
   let _ = ins.start(7, fn(r) { said.push(bi_said(r)) })
   browser_close(v)
   debug_assert(!ins.picking(7), "the view closed: its pick let go of")
@@ -215,10 +217,10 @@ test "browser inspect: grabbed, the page asked where the element is; still there
       _ => abort("the element heard")
     }
     if rest != "" {
-      t.browser_page_says(id, bi_word(ins.nonce, ins.gen, rest))
+      t.browser_isolated_says(id, bi_word(ins.nonce, ins.gen, rest))
     }
   }
-  // (the whole way once: the element heard from the page, its view grabbed, the frame come, the page asked where the
+  // (the whole way once: the element heard from the isolated world, its view grabbed, the frame come, the isolated world asked where the
   // element is, its answer heard)
   let _ = ins.start(7, fn(r) {
     match r {
@@ -226,14 +228,14 @@ test "browser inspect: grabbed, the page asked where the element is; still there
       _ => said.push(bi_said(r))
     }
   })
-  t.browser_page_says(id, bi_word(ins.nonce, ins.gen, bi_selected))
+  t.browser_isolated_says(id, bi_word(ins.nonce, ins.gen, bi_selected))
   t.frame()
   debug_assert(v.view.grabbing() && browser_pick_grabs.length() == 1 && said.length() == 0, "its page grabbed, nothing told yet")
   debug_assert(t.view_said("{\"still\":{\"view\":\{id}},\"b\":\"\{bi_hex(frame)}\"}"), "the frame said")
   t.frame()
   t.frame()
-  debug_assert(browser_pick_grabs.length() == 1 && browser_pick_grabs[0].shot is Some(_) && t.view_scripts(id).contains(browser_inspector_rect) && said.length() == 0, "the frame kept, the page asked where the element is")
-  t.browser_page_says(id, bi_word(ins.nonce, ins.gen, bi_rect_at))
+  debug_assert(browser_pick_grabs.length() == 1 && browser_pick_grabs[0].shot is Some(_) && t.view_isolated_scripts(id).contains(browser_inspector_rect) && !t.view_scripts(id).contains(browser_inspector_rect) && said.length() == 0, "the frame kept, the isolated world asked where the element is")
+  t.browser_isolated_says(id, bi_word(ins.nonce, ins.gen, bi_rect_at))
   t.frame()
   debug_assert(said == ["picked with"] && browser_pick_grabs.length() == 0, "still there: its picture")
   said.clear()

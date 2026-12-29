@@ -4519,6 +4519,13 @@ defmodule CommaWeb.RouterTest do
     assert is_binary(billing_summary["non_llm_credits_expires_at"])
     assert [%{"source_type" => "comma_signup"}] = billing_summary["active_grants"]
     assert billing_summary["active_subscription"] == nil
+
+    assert %{"error" => "active_subscription_not_found"} =
+             :post
+             |> json_conn("/v1/comma/workspaces/#{workspace_id}/billing/subscription/cancel", %{})
+             |> user_auth(session["token"])
+             |> call()
+             |> expect_json(409)
   end
 
   test "billing summary reports has_next_cycle on redeemed subscription cycle grants" do
@@ -4550,6 +4557,19 @@ defmodule CommaWeb.RouterTest do
         usage_policy: BillingCore.Entitlements.Policy.default(),
         effective_at: ~U[2026-07-01 00:00:00Z],
         status: "active"
+      })
+
+    historical_plan_key = "historical-annual-#{unique}"
+
+    {:ok, _} =
+      BillingCommerce.put_provider_price(%{
+        package_code: annual_pkg,
+        package_version: "2026-07",
+        provider: "stripe",
+        provider_lookup_key: historical_plan_key,
+        provider_price_id: "price_historical_annual_#{unique}",
+        currency: "usd",
+        amount_minor: 0
       })
 
     {:ok, annual_code} =
@@ -4586,6 +4606,13 @@ defmodule CommaWeb.RouterTest do
       )
 
     assert annual_grant["has_next_cycle"] == true
+
+    assert %{
+             "provider" => "comma",
+             "plan" => %{"plan_key" => ^historical_plan_key, "package_version" => "2026-07"}
+           } = annual_summary["active_subscription"]
+
+    refute Map.has_key?(annual_summary["active_subscription"]["plan"], "provider_price_id")
 
     # Final month of a multi-cycle redeemed subscription has no subsequent cycle: has_next_cycle=false.
     now = SystemsClock.utc_now()
@@ -4754,6 +4781,13 @@ defmodule CommaWeb.RouterTest do
     assert %{"error" => "forbidden"} =
              :patch
              |> json_conn("/v1/comma/workspaces/#{workspace["id"]}", %{"name" => "Stolen"})
+             |> user_auth(attacker_session["token"])
+             |> call()
+             |> expect_json(403)
+
+    assert %{"error" => "forbidden"} =
+             :get
+             |> conn("/v1/comma/workspaces/#{workspace["id"]}/billing/summary")
              |> user_auth(attacker_session["token"])
              |> call()
              |> expect_json(403)
@@ -7594,8 +7628,11 @@ defmodule CommaWeb.RouterTest do
   end
 
   test "human Admin billing commands use a typed boundary and server operator identity" do
+    SystemsClock.manual(epoch: ~U[2027-01-01 00:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+
     package_code = "comma_personal"
-    package_version = "2026-12-monthly"
+    package_version = "2026-12-29-monthly"
     {:ok, _} = BillingCommerce.sync_local_pricing_catalog(Comma.Billing.PricingV1.catalog())
 
     # Another test file can commit a real mapping for this lookup key outside the
@@ -7603,7 +7640,7 @@ defmodule CommaWeb.RouterTest do
     # only one.
     Ecto.Adapters.SQL.query!(
       BillingCore.Repo,
-      "DELETE FROM billing_provider_prices WHERE provider = 'stripe' AND provider_lookup_key = 'comma_personal_monthly_v1'",
+      "DELETE FROM billing_provider_prices WHERE provider = 'stripe' AND provider_lookup_key = 'comma_personal_monthly_v2'",
       []
     )
 
@@ -7612,7 +7649,7 @@ defmodule CommaWeb.RouterTest do
         package_code: package_code,
         package_version: package_version,
         provider: "stripe",
-        provider_lookup_key: "comma_personal_monthly_v1",
+        provider_lookup_key: "comma_personal_monthly_v2",
         provider_price_id: "price_admin_personal",
         currency: "usd",
         amount_minor: 990,

@@ -362,11 +362,12 @@ test "TrayChatHost call H-a: call_sync updates once per label, schedules wake_af
   debug_assert(u0.pressed is None, "H-a: pressed None")
   debug_assert(wakes == [420.0], "H-a: wake_after 420.0")
 
-  // Same label three more times as clock advances -> no new tray_update or call_icon.
+  // Same label three more times as clock advances -> no new tray_update or call_icon, but each frame re-arms wake_after.
   host.call_sync(Some("0:07"), 300L, 1100L)
   host.call_sync(Some("0:07"), 200L, 1200L)
   host.call_sync(Some("0:07"), 100L, 1300L)
   debug_assert(updates.length() == 1 && icon_calls.length() == 1, "H-a: dedup same label")
+  debug_assert(wakes == [420.0, 320.0, 220.0, 120.0], "H-a: same-label frames re-arm wake_after [420.0, 320.0, 220.0, 120.0], got \{wakes.length()}")
 
   // New label "0:08" -> one more update.
   host.call_sync(Some("0:08"), 900L, 1500L)
@@ -399,7 +400,7 @@ test "TrayChatHost call H-b: incomplete picture retries with 100ms backoff up to
   debug_assert(updates.length() == 0 && icon_calls.length() == 2, "H-b: try 2 at +100ms still incomplete")
   host.call_sync(Some("0:01"), 300L, 1200L)
   debug_assert(updates.length() == 1 && icon_calls.length() == 3, "H-b: try 3 whole -> placed")
-  debug_assert(wakes == [100.0, 100.0, 320.0], "H-b: first host wakes must be [100.0, 100.0, 320.0], got \{wakes.length()}")
+  debug_assert(wakes == [100.0, 50.0, 100.0, 320.0], "H-b: first host wakes must be [100.0, 50.0, 100.0, 320.0], got \{wakes.length()}")
 
   // Always incomplete -> placed on 4th try.
   let u2 : Array[hostapi::TrayUpdate] = []
@@ -423,10 +424,10 @@ test "TrayChatHost call H-b: incomplete picture retries with 100ms backoff up to
     h3.call_sync(Some("0:03"), 500L, 1000L + i.to_int64() * 100L)
   }
   debug_assert(u3.length() == 0 && ic3.length() == 4, "H-b: None stops after 4 tries, got \{ic3.length()}")
-  debug_assert(w3 == [100.0, 100.0, 100.0], "H-b: third host wakes after 6 calls must be [100.0, 100.0, 100.0], got \{w3.length()}")
+  debug_assert(w3 == [100.0, 100.0, 100.0, 520.0, 520.0, 520.0], "H-b: third host wakes after 6 calls must be [100.0, 100.0, 100.0, 520.0, 520.0, 520.0], got \{w3.length()}")
   h3.call_sync(Some("0:04"), 500L, 2000L)
   debug_assert(ic3.length() == 5, "H-b: new label resumes trying")
-  debug_assert(w3 == [100.0, 100.0, 100.0, 100.0], "H-b: third host wakes after new label must append 100.0, got \{w3.length()}")
+  debug_assert(w3 == [100.0, 100.0, 100.0, 520.0, 520.0, 520.0, 100.0], "H-b: third host wakes after new label must append 100.0, got \{w3.length()}")
 }
 
 test "TrayChatHost call H-c: refused tray_update keeps call_shown None and forwards apply_tray_update until next call" {
@@ -1120,7 +1121,7 @@ fn h1_ev() -> hostapi::TrayActivate {
   }
 }
 
-test "E2 H3 T3: call_sync schedules wake_after once after capsule lands (normal and fallback on_close_finished)" {
+test "E2 H3 T3: call_sync re-arms wake_after on every same-label frame after capsule lands (normal and fallback on_close_finished)" {
   let place = hostapi::TrayPlace::{
     x: 1200.0, y: 0.0, w: 24.0, h: 24.0,
     work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0,
@@ -1148,15 +1149,15 @@ test "E2 H3 T3: call_sync schedules wake_after once after capsule lands (normal 
     host.on_close_finished()
     debug_assert(host.call_shown == Some("0:03") && wakes.length() - w_before_land == 0, "T3(fallback=\{fallback}): landed on 0:03 with 0 wakes yet")
 
-    // First same-label call_sync schedules wake_after(400 + 20 = 420.0) once.
+    // First same-label call_sync schedules wake_after(400 + 20 = 420.0).
     let w0 = wakes.length()
     host.call_sync(Some("0:03"), 400L, 3000L)
     debug_assert(wakes.length() - w0 == 1 && wakes[wakes.length() - 1] == 420.0, "T3(fallback=\{fallback}): first same-label call_sync after landing must schedule wake_after(420.0), got delta=\{wakes.length() - w0}")
 
-    // Second same-label call_sync does not double-schedule.
+    // Second same-label call_sync re-arms wake_after(300 + 20 = 320.0) for the new frame.
     let w1 = wakes.length()
     host.call_sync(Some("0:03"), 300L, 3100L)
-    debug_assert(wakes.length() - w1 == 0, "T3(fallback=\{fallback}): second same-label call_sync must not schedule wake_after")
+    debug_assert(wakes.length() - w1 == 1 && wakes[wakes.length() - 1] == 320.0, "T3(fallback=\{fallback}): second same-label call_sync must re-arm wake_after(320.0), got delta=\{wakes.length() - w1}")
 
     // Next second label draws and schedules wake_after(1020.0).
     let u2 = updates.length()
@@ -1165,7 +1166,7 @@ test "E2 H3 T3: call_sync schedules wake_after once after capsule lands (normal 
     debug_assert(updates.length() - u2 == 1 && wakes.length() - w2 == 1 && wakes[wakes.length() - 1] == 1020.0, "T3(fallback=\{fallback}): next label must update once and schedule wake_after(1020.0)")
   }
 
-  // Case 3: call_sync arrives AFTER on_call_landed() and BEFORE on_close_finished() -> schedules once there, 0 after on_close_finished().
+  // Case 3: call_sync arrives AFTER on_call_landed() and BEFORE on_close_finished() -> re-arms on both frames ([420.0, 320.0]).
   let u3 : Array[hostapi::TrayUpdate] = []
   let w3 : Array[Double] = []
   let ic3 : Array[String] = []
@@ -1180,7 +1181,7 @@ test "E2 H3 T3: call_sync schedules wake_after once after capsule lands (normal 
   debug_assert(w3.length() - w3_pre == 1 && w3[w3.length() - 1] == 420.0, "T3 mid: pre-close-finished call_sync schedules wake_after(420.0)")
   h3.on_close_finished()
   h3.call_sync(Some("0:03"), 300L, 3000L)
-  debug_assert(w3.length() - w3_pre == 1 && w3[w3_pre] == 420.0, "T3 mid: total wakes from pre-land through post-close-finished must stay exactly 1 (420.0), got \{w3.length() - w3_pre}")
+  debug_assert(w3.length() - w3_pre == 2 && w3[w3_pre] == 420.0 && w3[w3_pre + 1] == 320.0, "T3 mid: total wakes from pre-land through post-close-finished must be [420.0, 320.0], got \{w3.length() - w3_pre}")
 
   // Case 4: empty label (wait_ms == 0) lands -> two syncs emit 0 updates & 0 wakes; transition to "0:00" (wait_ms=1000) draws once + wakes once.
   let u4 : Array[hostapi::TrayUpdate] = []
@@ -1197,7 +1198,7 @@ test "E2 H3 T3: call_sync schedules wake_after once after capsule lands (normal 
   let u4_fin = u4.length()
   h4.on_close_finished()
   let u4_post = u4.length()
-  debug_assert(u4_post - u4_fin == 1 && u4[u4_fin].icon_png is None && u4[u4_fin].pressed == Some(false), "T3 empty: on_close_finished emits exactly 1 pressed=false-only update")
+  debug_assert(u4_post - u4_fin == 1 && u4[u4_fin].icon_png is None && u4[u4_fin].pressed == Some(false) && u4[u4_fin].length is None && u4[u4_fin].template is None && u4[u4_fin].height is None, "T3 empty: on_close_finished emits exactly 1 pressed=false-only update with length/template/height None")
   h4.call_sync(Some(""), 0L, 2000L)
   h4.call_sync(Some(""), 0L, 2100L)
   debug_assert(u4.length() - u4_post == 0 && w4.length() - w4_pre == 0, "T3 empty: wait_ms=0 must emit 0 updates and 0 wakes across two syncs")
@@ -1210,7 +1211,7 @@ test "E2 H3 T3: call_sync schedules wake_after once after capsule lands (normal 
   )
 }
 
-test "E2 H3 T3b: normal call_sync drawing a new label after landing clears call_wake_due so next same-label call_sync does not re-wake" {
+test "E2 H3 T3b: normal call_sync drawing a new label after landing and next same-label frame both arm wake_after" {
   let place = hostapi::TrayPlace::{
     x: 1200.0, y: 0.0, w: 24.0, h: 24.0,
     work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0,
@@ -1234,16 +1235,16 @@ test "E2 H3 T3b: normal call_sync drawing a new label after landing clears call_
   host.on_close_finished()
   debug_assert(host.call_shown == Some("0:03"), "T3b: landed on 0:03")
 
-  // Next frame already moved to "0:04" -> normal path draws "0:04", schedules wake_after(1020.0), and must clear call_wake_due.
+  // Next frame already moved to "0:04" -> normal path draws "0:04" and schedules wake_after(1020.0).
   let u1 = updates.length()
   let w1 = wakes.length()
   host.call_sync(Some("0:04"), 1000L, 3000L)
   debug_assert(updates.length() - u1 == 1 && wakes.length() - w1 == 1 && wakes[wakes.length() - 1] == 1020.0, "T3b: 0:04 drawn and wake_after(1020.0) scheduled")
 
-  // Same label "0:04" again -> wake_after delta MUST be 0 (not double-scheduled by stale call_wake_due).
+  // Same label "0:04" again -> re-arms wake_after(920.0) for the new frame.
   let w2 = wakes.length()
   host.call_sync(Some("0:04"), 900L, 3100L)
-  debug_assert(wakes.length() - w2 == 0, "T3b: second same-label call_sync after normal draw must not re-schedule wake_after, got delta=\{wakes.length() - w2}")
+  debug_assert(wakes.length() - w2 == 1 && wakes[wakes.length() - 1] == 920.0, "T3b: second same-label call_sync after normal draw must re-arm wake_after(920.0), got delta=\{wakes.length() - w2}")
 }
 
 test "E2 H6 T6: refused update while capsule is shown restores default icon once, stays sticky, and recovers on next call" {
@@ -1320,4 +1321,294 @@ test "E2 H6 T6: refused update while capsule is shown restores default icon once
   let ua2 = u_all.length()
   h_all.call_sync(Some("0:00"), 500L, 7000L)
   debug_assert(u_all.length() - ua2 == 1 && h_all.call_shown == Some("0:00"), "T6 all-refused: new call draws once port recovers")
+}
+
+test "H F2-1: close_watch finishes stuck close at deadline and ignores late on_close_finished" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(_l) { None }, ops~)
+  let host = TrayChatHost::new(ports~)
+  debug_assert(host.on_activate(h1_ev(), 1000L), "H F2-1: open")
+  let wid = host.wid
+  host.begin_close()
+  debug_assert(host.closing, "H F2-1: closing after begin_close")
+
+  let w0 = wakes.length()
+  let r0 = host.close_watch(2000L)
+  debug_assert(!r0 && host.closing, "H F2-1: still closing and returns false at t0")
+  debug_assert(wakes.length() - w0 == 1 && wakes[wakes.length() - 1] == 2020.0, "H F2-1: first close_watch schedules wake_after(2020.0) once, got delta=\{wakes.length() - w0}")
+
+  let w1 = wakes.length()
+  let r1 = host.close_watch(3999L)
+  debug_assert(!r1 && host.closing, "H F2-1: still closing and returns false at t0 + 1999")
+  debug_assert(wakes.length() - w1 == 1 && wakes[wakes.length() - 1] == 21.0, "H F2-1: close_watch at t0 + 1999 re-arms wake_after(1 + 20 = 21.0), got delta=\{wakes.length() - w1}")
+
+  let ops_pre = ops.length()
+  let u_pre = updates.length()
+  let r2 = host.close_watch(4000L)
+  debug_assert(r2 && !host.closing, "H F2-1: close_watch at t0 + 2000 returns true and finishes close")
+  let mut saw_hide = false
+  for i in ops_pre..<ops.length() {
+    if ops[i] == "hide:" + wid.to_string() { saw_hide = true }
+  }
+  debug_assert(saw_hide, "H F2-1: set_visible(wid, false) recorded on deadline finish")
+  debug_assert(updates.length() > u_pre, "H F2-1: tray_update emitted on deadline finish")
+  let last_u = updates[updates.length() - 1]
+  debug_assert(last_u.icon_png == Some("") && last_u.template == Some(true) && last_u.pressed == Some(false), "H F2-1: last tray_update restores icon with pressed=false")
+
+  // Late tree on_close_finished is a no-op.
+  let ops_post = ops.length()
+  let u_post = updates.length()
+  let w_post = wakes.length()
+  host.on_close_finished()
+  debug_assert(ops.length() == ops_post && updates.length() == u_post && wakes.length() == w_post, "H F2-1: late on_close_finished makes 0 port calls")
+  let r3 = host.close_watch(5000L)
+  debug_assert(!r3, "H F2-1: close_watch after late on_close_finished returns false")
+}
+
+test "H F2-7: close_watch asks for its wake again on every check before the deadline (a window's wake request is cleared when that window next draws)" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let now = signals::ref_new(0.0)
+  let wake_at = signals::ref_new(-1.0)
+  let base_ports = tray_call_test_ports(updates, [], icon_calls, fn(_l) { None }, ops~)
+  let ports = TrayChatPorts::{
+    ..base_ports,
+    wake_after: fn(ms : Double) {
+      let at = now.v + ms
+      if wake_at.v < 0.0 || at < wake_at.v {
+        wake_at.v = at
+      }
+    },
+  }
+  let host = TrayChatHost::new(ports~)
+  debug_assert(host.on_activate(h1_ev(), 1000L), "H F2-7: open")
+  let wid = host.wid
+  host.begin_close()
+
+  let frame = fn(t : Int64) -> Bool {
+    now.v = t.to_double()
+    wake_at.v = -1.0
+    host.close_watch(t)
+  }
+
+  // (1) First frame at t0=2000: not expired, wake_at == 4020.
+  debug_assert(!frame(2000L) && host.closing, "H F2-7(1): not expired at t0")
+  debug_assert(wake_at.v == 4020.0, "H F2-7(1): wake_at must be t0 + 2020 (4020.0), got \{wake_at.v}")
+
+  // (2) Intervening frame at t0+100: host cleared previous wake at frame start; close_watch must re-arm to 4020.
+  debug_assert(!frame(2100L) && host.closing, "H F2-7(2): not expired at t0 + 100")
+  debug_assert(wake_at.v == 4020.0, "H F2-7(2): intervening frame must re-arm wake_at to 4020.0 (remaining 1900 + 20), got \{wake_at.v}")
+
+  // (3) Earlier wake from elsewhere at t0+500: still not expired, wake_at stays 4020.
+  debug_assert(!frame(2500L) && host.closing, "H F2-7(3): not expired at t0 + 500")
+  debug_assert(wake_at.v == 4020.0, "H F2-7(3): wake_at must remain 4020.0, got \{wake_at.v}")
+
+  // (4) No other events: next frame fires at wake_at (4020) -> finishes close, hides window, restores icon, clears wake_at.
+  let next_t = wake_at.v.to_int64()
+  let ops_pre = ops.length()
+  let u_pre = updates.length()
+  debug_assert(frame(next_t), "H F2-7(4): frame at wake_at must return true")
+  debug_assert(!host.closing, "H F2-7(4): closing cleared")
+  let mut saw_hide = false
+  for i in ops_pre..<ops.length() {
+    if ops[i] == "hide:" + wid.to_string() { saw_hide = true }
+  }
+  debug_assert(saw_hide, "H F2-7(4): window hidden on deadline finish")
+  debug_assert(updates.length() > u_pre, "H F2-7(4): tray_update emitted")
+  let last_u = updates[updates.length() - 1]
+  debug_assert(last_u.icon_png == Some("") && last_u.template == Some(true) && last_u.pressed == Some(false), "H F2-7(4): icon restored with pressed=false")
+  debug_assert(wake_at.v == -1.0, "H F2-7(4): no wake armed on finishing frame, got \{wake_at.v}")
+}
+
+test "H F2-2: tree on_close_finished on time clears close_watch so later call is a no-op" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(_l) { None }, ops~)
+  let host = TrayChatHost::new(ports~)
+  debug_assert(host.on_activate(h1_ev(), 1000L), "H F2-2: open")
+  host.begin_close()
+  debug_assert(!host.close_watch(2000L), "H F2-2: initial close_watch returns false")
+  debug_assert(host.closing && wakes.length() == 1 && wakes[0] == 2020.0, "H F2-2: still closing with pending wake before tree replies")
+  host.on_close_finished()
+  debug_assert(!host.closing, "H F2-2: tree finished close")
+
+  let ops_post = ops.length()
+  let u_post = updates.length()
+  let w_post = wakes.length()
+  debug_assert(!host.close_watch(7000L), "H F2-2: post-finish close_watch returns false")
+  debug_assert(ops.length() == ops_post && updates.length() == u_post && wakes.length() == w_post, "H F2-2: close_watch after on-time finish makes 0 port calls")
+}
+
+test "H F2-3: reopen and re-close resets close_watch timer" {
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let ports = tray_call_test_ports(updates, wakes, icon_calls, fn(_l) { None }, ops~)
+  let host = TrayChatHost::new(ports~)
+  debug_assert(host.on_activate(h1_ev(), 500L), "H F2-3: open")
+  host.begin_close()
+  let _ = host.close_watch(1000L)
+  debug_assert(host.closing, "H F2-3: closing 1")
+  // Reopen mid-close and immediately re-close without calling close_watch while open.
+  debug_assert(host.on_activate(h1_ev(), 1500L), "H F2-3: reopen mid-close")
+  host.begin_close()
+  let _ = host.close_watch(1700L)
+  let _ = host.close_watch(3100L)
+  debug_assert(host.closing, "H F2-3: timer reset by begin_close; still closing at 1700 + 1400 = 3100")
+  debug_assert(host.close_watch(3700L) && !host.closing, "H F2-3: finishes at 1700 + 2000 = 3700")
+}
+
+test "H F2-4: close_watch deadline during active call commits call capsule landing" {
+  let place = hostapi::TrayPlace::{
+    x: 1200.0, y: 0.0, w: 24.0, h: 24.0,
+    work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0,
+    scale: 2.0, dark: false,
+  }
+  let updates : Array[hostapi::TrayUpdate] = []
+  let wakes : Array[Double] = []
+  let icon_calls : Array[String] = []
+  let ops : Array[String] = []
+  let ports = tray_call_test_ports(
+    updates,
+    wakes,
+    icon_calls,
+    fn(l) { Some(("PNG_" + l, 52.0, true)) },
+    tray_place_fn=fn() { Some(place) },
+    ops~,
+  )
+  let host = TrayChatHost::new(ports~)
+  debug_assert(host.on_activate(h1_ev(), 1000L), "H F2-4: open")
+  host.said_by(fn() { Some("0:12") })
+  host.begin_close()
+  debug_assert(signals::untracked(fn() { host.call_mini_sig.get() }) is Some(_), "H F2-4: flight slot armed")
+  let _ = host.close_watch(2000L)
+  debug_assert(host.close_watch(4000L) && !host.closing, "H F2-4: finished at deadline")
+  debug_assert(host.call_shown == Some("0:12"), "H F2-4: call_shown committed to Some(0:12)")
+  debug_assert(signals::untracked(fn() { host.call_mini_sig.get() }) is None, "H F2-4: call_mini_sig cleared to None")
+  let last_u = updates[updates.length() - 1]
+  debug_assert(last_u.icon_png == Some("PNG_0:12") && last_u.pressed == Some(false), "H F2-4: status item shows mini capsule PNG_0:12 with pressed=false")
+}
+
+test "H F4-1: call_sync asks for its wake again before every frame while its capsule shows or its picture is retried (a window's wake request is cleared when that window next draws)" {
+  let make_env = fn(
+    call_icon : (String) -> Option[(String, Double, Bool)],
+    tray_place_fn : Option[() -> Option[hostapi::TrayPlace]],
+  ) -> (
+    TrayChatHost,
+    Array[hostapi::TrayUpdate],
+    Array[String],
+    signals::Ref[Double],
+    signals::Ref[Double],
+  ) {
+    let updates : Array[hostapi::TrayUpdate] = []
+    let icon_calls : Array[String] = []
+    let now = signals::ref_new(0.0)
+    let wake_at = signals::ref_new(-1.0)
+    let base_ports = match tray_place_fn {
+      Some(tp) => tray_call_test_ports(updates, [], icon_calls, call_icon, tray_place_fn=tp)
+      None => tray_call_test_ports(updates, [], icon_calls, call_icon)
+    }
+    let ports = TrayChatPorts::{
+      ..base_ports,
+      wake_after: fn(ms : Double) {
+        let at = now.v + ms
+        if wake_at.v < 0.0 || at < wake_at.v {
+          wake_at.v = at
+        }
+      },
+    }
+    (TrayChatHost::new(ports~), updates, icon_calls, now, wake_at)
+  }
+
+  // (a) Same-label intervening frame must re-arm the next second's wake.
+  let (ha, ua, ica, now_a, wake_a) = make_env(fn(l) { Some(("PNG_" + l, 62.0, true)) }, None)
+  let frame_a = fn(label : String, wait : Int64, t : Int64) {
+    now_a.v = t.to_double()
+    wake_a.v = -1.0
+    ha.call_sync(Some(label), wait, t)
+  }
+  frame_a("0:07", 400L, 1000L)
+  debug_assert(ua.length() == 1 && ica.length() == 1, "H F4-1(a): frame 1 draws once")
+  debug_assert(wake_a.v == 1420.0, "H F4-1(a): frame 1 wake_at must be 1420.0, got \{wake_a.v}")
+  frame_a("0:07", 300L, 1100L)
+  debug_assert(ua.length() == 1 && ica.length() == 1, "H F4-1(a): frame 2 emits no new tray_update or call_icon")
+  debug_assert(wake_a.v == 1420.0, "H F4-1(a): frame 2 must re-arm wake_at to 1420.0, got \{wake_a.v}")
+  frame_a("0:08", 980L, 1420L)
+  debug_assert(ua.length() == 2 && ua[1].icon_png == Some("PNG_0:08"), "H F4-1(a): frame 3 draws 0:08")
+  debug_assert(wake_a.v == 2420.0, "H F4-1(a): frame 3 wake_at must be 2420.0, got \{wake_a.v}")
+
+  // (b) Incomplete picture retries: intervening frame before retry deadline re-arms remaining backoff.
+  let nb = signals::ref_new(0)
+  let (hb, ub, icb, now_b, wake_b) = make_env(fn(l) {
+    nb.v += 1
+    Some(("PNG_" + l + "_" + nb.v.to_string(), 58.0, nb.v >= 3))
+  }, None)
+  let frame_b = fn(label : String, wait : Int64, t : Int64) {
+    now_b.v = t.to_double()
+    wake_b.v = -1.0
+    hb.call_sync(Some(label), wait, t)
+  }
+  frame_b("0:01", 500L, 1000L)
+  debug_assert(ub.length() == 0 && icb.length() == 1, "H F4-1(b): try 1 incomplete")
+  debug_assert(wake_b.v == 1100.0, "H F4-1(b): try 1 wake_at must be 1100.0, got \{wake_b.v}")
+  frame_b("0:01", 450L, 1050L)
+  debug_assert(icb.length() == 1, "H F4-1(b): intervening frame before retry_at does not retry")
+  debug_assert(wake_b.v == 1100.0, "H F4-1(b): intervening frame must re-arm remaining 50ms to 1100.0, got \{wake_b.v}")
+  frame_b("0:01", 400L, 1100L)
+  debug_assert(ub.length() == 0 && icb.length() == 2, "H F4-1(b): try 2 incomplete")
+  debug_assert(wake_b.v == 1200.0, "H F4-1(b): try 2 wake_at must be 1200.0, got \{wake_b.v}")
+  frame_b("0:01", 300L, 1200L)
+  debug_assert(ub.length() == 1 && icb.length() == 3, "H F4-1(b): try 3 placed")
+  debug_assert(wake_b.v == 1520.0, "H F4-1(b): try 3 wake_at must be 1520.0, got \{wake_b.v}")
+
+  // (c) call_icon always None: 4th try and later same-label frames still arm the next second's wake.
+  let (hc, uc, icc, now_c, wake_c) = make_env(fn(_l) { None }, None)
+  let frame_c = fn(label : String, wait : Int64, t : Int64) {
+    now_c.v = t.to_double()
+    wake_c.v = -1.0
+    hc.call_sync(Some(label), wait, t)
+  }
+  frame_c("0:03", 500L, 1000L)
+  debug_assert(wake_c.v == 1100.0, "H F4-1(c): try 1 wake_at must be 1100.0, got \{wake_c.v}")
+  frame_c("0:03", 500L, 1100L)
+  debug_assert(wake_c.v == 1200.0, "H F4-1(c): try 2 wake_at must be 1200.0, got \{wake_c.v}")
+  frame_c("0:03", 500L, 1200L)
+  debug_assert(wake_c.v == 1300.0, "H F4-1(c): try 3 wake_at must be 1300.0, got \{wake_c.v}")
+  frame_c("0:03", 500L, 1300L)
+  debug_assert(wake_c.v == 1820.0, "H F4-1(c): try 4 (exhausted) must arm next second wake_at 1820.0, got \{wake_c.v}")
+  frame_c("0:03", 400L, 1400L)
+  debug_assert(wake_c.v == 1820.0, "H F4-1(c): post-exhaustion frame must re-arm wake_at 1820.0, got \{wake_c.v}")
+  debug_assert(uc.length() == 0 && icc.length() == 4, "H F4-1(c): 0 tray_updates and 4 icon_calls, got \{uc.length()} / \{icc.length()}")
+
+  // (d) After landing from close flight: intervening same-label frame must re-arm wake_at.
+  let place = hostapi::TrayPlace::{
+    x: 1200.0, y: 0.0, w: 24.0, h: 24.0,
+    work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0,
+    scale: 2.0, dark: false,
+  }
+  let (hd, _ud, _icd, now_d, wake_d) = make_env(
+    fn(l) { Some(("PNG_" + l, 52.0, true)) },
+    Some(fn() { Some(place) }),
+  )
+  debug_assert(hd.on_activate(h1_ev(), 1000L), "H F4-1(d): open")
+  hd.said_by(fn() { Some("0:03") })
+  hd.begin_close()
+  hd.on_call_landed()
+  hd.on_close_finished()
+  let frame_d = fn(label : String, wait : Int64, t : Int64) {
+    now_d.v = t.to_double()
+    wake_d.v = -1.0
+    hd.call_sync(Some(label), wait, t)
+  }
+  frame_d("0:03", 400L, 3000L)
+  debug_assert(wake_d.v == 3420.0, "H F4-1(d): frame 1 after landing wake_at must be 3420.0, got \{wake_d.v}")
+  frame_d("0:03", 300L, 3100L)
+  debug_assert(wake_d.v == 3420.0, "H F4-1(d): frame 2 after landing must re-arm wake_at to 3420.0, got \{wake_d.v}")
 }

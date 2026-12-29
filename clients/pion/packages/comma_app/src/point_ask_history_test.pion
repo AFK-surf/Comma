@@ -261,3 +261,48 @@ test "P-603 point_ask card: what streams in is told to no answer said before it,
   debug_assert(pah_y(t, "One more.") is Some(_), "answered")
   t.dispose()
 }
+
+test "point_ask card: multiple replies under one question render activity, draft, and independent actions below interim reply" {
+  // 1. Monotonic ask ids never collide when multiple replies appear under a single question, and skip occupied ids.
+  let s0 = pah_state().asks("Explain this?").answered("a-1", "Let me check.").answered("a-2", "Here is the answer.")
+  let s1 = s0.asks("More?")
+  debug_assert(s1.messages[0].id == "ask-0" && s1.messages[3].id == "ask-1", "monotonic ask id: \{s1.messages[0].id} vs \{s1.messages[3].id}")
+  let s_occupied = pah_state().asks("First?").answered("ask-1", "Reply occupying ask-1").asks("Second?")
+  debug_assert(s_occupied.messages[2].id == "ask-2", "occupied ask-1 advances to ask-2: \{s_occupied.messages[2].id}")
+
+  // 2. After interim reply (awaiting=false), public activity_summary and mixed_pending render below it, then yield to draft, then final reply.
+  let state = signals::signal(PointAskUiState::{
+    ..pah_state().asks("Explain this?").answered("a-1", "Let me check."),
+    activity_summary: Some("Reading chart data"),
+  })
+  let (t, seen) = pah_panel(state)
+  t.run_for(80.0)
+  let y_a1 = pah_y(t, "Let me check.").unwrap_or(-1.0)
+  let y_act = pah_y(t, "Reading chart data").unwrap_or(-1.0)
+  debug_assert(y_a1 > 0.0 && y_act > y_a1, "activity summary renders below interim reply: \{y_a1} -> \{y_act}")
+
+  // Mixed pending below interim reply (awaiting=false).
+  state.set(PointAskUiState::{ ..state.untracked(), activity_summary: None, mixed_pending: true })
+  t.run_for(48.0)
+  let y_mp = pah_y(t, msg("point_to_ask_pending")).unwrap_or(-1.0)
+  debug_assert(y_mp > y_a1, "mixed_pending status renders below interim reply: \{y_a1} -> \{y_mp}")
+
+  // Streaming draft yields thinking/activity bubble below interim reply.
+  state.set(PointAskUiState::{ ..state.untracked(), mixed_pending: false, draft_text: "Revenue rose 14%." })
+  t.run_for(48.0)
+  let y_draft = pah_y(t, "Revenue rose 14%.").unwrap_or(-1.0)
+  debug_assert(y_draft > y_a1 && pah_y(t, msg("point_to_ask_pending")) is None, "draft renders below interim reply")
+
+  // Final second reply lands with its own copy & fill-back actions alongside the first reply.
+  state.set(state.untracked().answered("a-2", "Revenue rose 14% in Q4."))
+  t.run_for(64.0)
+  let copies = pah_buttons(t, msg("common_copy"))
+  let fills = pah_buttons(t, msg("point_to_ask_replace_selection"))
+  debug_assert(copies.length() == 2 && fills.length() == 2, "both replies have independent actions: \{copies.length()}, \{fills.length()}")
+  pah_tap(t, copies[0])
+  pah_tap(t, copies[1])
+  debug_assert(seen.copied == ["Let me check.", "Revenue rose 14% in Q4."], "each reply copies its own text")
+  pah_tap(t, fills[1])
+  debug_assert(seen.filled == ["a-2"], "second reply fills back by its own id")
+  t.dispose()
+}

@@ -2188,7 +2188,7 @@ fn media_preview(parent : view::View, m : comma_app_state::AppModel, fl : comma_
         let media = player::Media::new(key="comma-drive-media/" + fl.id)
         media.open(bytes_track(fl.name, media_mime(fl.name), b, audio), play=false)
         let generation = m.more.workspace_generation.untracked()
-        let _ = comma_ui::media_player_node(slot, l, media, attached=fn() { m.more.workspace_generation.get() == generation }, kind=if audio { comma_ui::MediaKind::Audio } else { comma_ui::MediaKind::Video }, label=fl.name, labels=fn() { pip_labels(fl.name) }, pip=signals::signal(false))
+        let _ = comma_ui::media_player_node(slot, l, media, attached=fn() { m.more.workspace_generation.get() == generation }, kind=if audio { comma_ui::MediaKind::Audio } else { comma_ui::MediaKind::Video }, label=fl.name, labels=fn() { pip_labels(fl.name, audio~) }, pip=signals::signal(false))
         if !audio {
           media_menu(slot, l, m, fl, None, video=media)
         }
@@ -2856,95 +2856,54 @@ pub fn drive_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { 
     node: node_now,
     retry_node: retry_node_now,
   }
-  let _ = parent.box(fn(page_host : view::View) -> Unit {
-    let _ = page_host.fill()
-    page_host.switch_by(fn() { m.home_spaces_enabled() }, fn(page : view::View, unified : Bool) -> Unit {
-      page.reacts(fn() { m.ui.drive_local.get().is_ready() }, fn(ready : Bool) {
-        if !ready {
-          sync_open.set(false)
-        }
-      })
-      let transfer_btn : signals::Ref[Option[view::View]] = signals::ref_new(None)
-      if !unified {
-        let _ = page.fill().row(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("drive_region")))))
-        let dragging : signals::Signal[Option[Double]] = signals::signal(None)
-        let rail_w = fn() { match dragging.get() { Some(w) => w; None => drive_rail_width(m) } }
-        let folded = fn() {
-          let n = selected().length()
-          n > 0 && drive_selection_bar_width(n, writable() && drive_writer.v is Some(_), comma_ui::default_border_width(page)) > m.route_width() - rail_w()
-        }
-        let eased = comma_ui::eased_by(page, folded, rail_fold_ms, comma_tokens::ease_surface_smooth_out)
-        let fold = RailFold::{ width: rail_w, folded, away: fn() { eased.shown(page) }, dragging }
-        let list_width = fn() { drive_list_width_beside(m, rail_w() * (1.0 - (fold.away)())) }
-        let _ = page.box(fn(main : view::View) -> Unit {
-          let _ = main.fill()
-          transfer_btn.v = Some(legacy_drive_toolbar(main, f, writable, sync_open, sync_picker_open, sync_history_open))
-          local_hold_notice(main, m, drive=true, inset=(comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, 0.0))
-          let _ = main.box(fn(body : view::View) -> Unit {
-            let _ = body.fill().row(view::Live::Is(true))
-            legacy_space_rail(body, f, writable, fold)
-            let _ = body.box(fn(pane : view::View) -> Unit {
-              let _ = pane.fill()
-              file_pane(pane, f, checked, acts, drive_src, sort, list_width)
-              drive_selection_bar(pane, checked, acts)
-              let dropping = fn() { m.files_held.get() is Some(_) && writable() }
-              pane.show(dropping, fn(o : view::View) -> Unit {
-                let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
-                let _ = comma_ui::drop_overlay_node(o, dropping, fn() { msg("drive_drop_title") }, fn() {
-                  let at = m.drive.get()
-                  msg("drive_drop_hint", args=[("name", if at.path.length() > 0 { at.path[at.path.length() - 1] } else { space_label(m, at.space) })])
-                })
-              })
+  let _ = parent.box(fn(page : view::View) -> Unit {
+    let _ = page.fill()
+    page.reacts(fn() { m.ui.drive_local.get().is_ready() }, fn(ready : Bool) {
+      if !ready {
+        sync_open.set(false)
+      }
+    })
+    let transfer_btn : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    route_split(
+      page,
+      f,
+      comma_app_state::SidebarPage::DriveSide,
+      fn(side : view::View, split : PageSplit) -> Unit {
+        side_insets(side)
+        let _ = chrome_header(side, fn(h : view::View) {
+          let _ = h.box(fn(t : view::View) -> Unit {
+            let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = header_title(t, fn() { msg("drive_region") })
+          })
+          drive_sidebar_controls(h, f, sync_open, sync_picker_open, sync_history_open)
+        })
+        space_rail(side, f, writable, on_open=fn() { split.reveal() })
+      },
+      fn(main : view::View, split : PageSplit) -> Unit {
+        transfer_btn.v = Some(drive_toolbar(main, f, writable, drive_src))
+        local_hold_notice(main, m, drive=true, inset=(comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, 0.0))
+        let _ = main.box(fn(pane : view::View) -> Unit {
+          let _ = pane.fill()
+          let list_width = pane.memo_by(fn() { split.canvas(pane) - 2.0 * comma_tokens::space_md }, fn(a, b) { a == b })
+          file_pane(pane, f, checked, acts, drive_src, sort, list_width)
+          drive_selection_bar(pane, checked, acts)
+          let dropping = fn() { m.files_held.get() is Some(_) && writable() }
+          pane.show(dropping, fn(o : view::View) -> Unit {
+            let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
+            let _ = comma_ui::drop_overlay_node(o, dropping, fn() { msg("drive_drop_title") }, fn() {
+              let at = m.drive.get()
+              msg("drive_drop_hint", args=[("name", if at.path.length() > 0 { at.path[at.path.length() - 1] } else { space_label(m, at.space) })])
             })
           })
         })
-        let corner = f.layer.low_holder(page, fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) })
-        let _ = corner.points(view::Live::Is(false))
-        transfers_panel(corner, m, anchor?=transfer_btn.v, layer=f.layer)
-        return
-      }
-      let _ = page.fill()
-      route_split(
-        page,
-        f,
-        comma_app_state::SidebarPage::DriveSide,
-        fn(side : view::View, split : PageSplit) -> Unit {
-          side_insets(side)
-          let _ = chrome_header(side, fn(h : view::View) {
-            let _ = h.box(fn(t : view::View) -> Unit {
-              let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-              let _ = header_title(t, fn() { msg("drive_region") })
-            })
-            drive_sidebar_controls(h, f, sync_open, sync_picker_open, sync_history_open)
-          })
-          space_rail(side, f, writable, on_open=fn() { split.reveal() })
-        },
-        fn(main : view::View, split : PageSplit) -> Unit {
-          transfer_btn.v = Some(drive_toolbar(main, f, writable, drive_src))
-          local_hold_notice(main, m, drive=true, inset=(comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, 0.0))
-          let _ = main.box(fn(pane : view::View) -> Unit {
-            let _ = pane.fill()
-            let list_width = pane.memo_by(fn() { split.canvas(pane) - 2.0 * comma_tokens::space_md }, fn(a, b) { a == b })
-            file_pane(pane, f, checked, acts, drive_src, sort, list_width)
-            drive_selection_bar(pane, checked, acts)
-            let dropping = fn() { m.files_held.get() is Some(_) && writable() }
-            pane.show(dropping, fn(o : view::View) -> Unit {
-              let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
-              let _ = comma_ui::drop_overlay_node(o, dropping, fn() { msg("drive_drop_title") }, fn() {
-                let at = m.drive.get()
-                msg("drive_drop_hint", args=[("name", if at.path.length() > 0 { at.path[at.path.length() - 1] } else { space_label(m, at.space) })])
-              })
-            })
-          })
-        },
-        shows=fn() { m.drive.get().space },
-        wants=bar_width,
-        active~,
-      )
-      let corner = f.layer.low_holder(page, fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) })
-      let _ = corner.points(view::Live::Is(false))
-      transfers_panel(corner, m, anchor?=transfer_btn.v, layer=f.layer)
-    })
+      },
+      shows=fn() { m.drive.get().space },
+      wants=bar_width,
+      active~,
+    )
+    let corner = f.layer.low_holder(page, fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) })
+    let _ = corner.points(view::Live::Is(false))
+    transfers_panel(corner, m, anchor?=transfer_btn.v, layer=f.layer)
   })
   // (DriveDeleteDialog: the files named, Delete in the destructive tone; the host deletes them, the dialog open till it
   // says how it went (DriveRoute.tsx `confirmDelete`))

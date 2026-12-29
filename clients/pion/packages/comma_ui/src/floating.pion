@@ -15,17 +15,25 @@ import "view"
 /// A floating panel's look on `p` (a menu's, a popup's, a dialog's): `corner`, `ground`, the primary border at
 /// `border-width-0-5` (or `edge_width`: `ring-1` is `border-width-default`), `shadow`; entering from `from` scale (and
 /// `rise` px along its side) to whole as `e` goes.
-fn panel_look(p : view::View, e : Eased, corner : Double, ground : () -> Int64, shadow : () -> Array[comma_tokens::ShadowLayer], from~ : Double, exit_from? : Double, open~ : () -> Bool = fn() { true }, rise~ : Double = 0.0, edge_width~ : Double = comma_tokens::border_width_0_5) -> Unit {
+fn panel_look(p : view::View, e : Eased, corner : Double, ground : () -> Int64, shadow : () -> Array[comma_tokens::ShadowLayer], from~ : Double, exit_from? : Double, open~ : () -> Bool = fn() { true }, rise~ : Double = 0.0, rise_dir~ : () -> Double = fn() { -1.0 }, pivot~ : view::Pivot = view::Pivot::At(0.5, 0.5), edge_width~ : Double = comma_tokens::border_width_0_5, ground_first~ : Bool = false) -> Unit {
   face(p, fn() { corner }, ground, edge=fn() { (edge_width, colors().border_primary) }, shadow=shadow)
   let scale = fn() {
-    let base = if open() { from } else { exit_from.unwrap_or(from) }
-    base + (1.0 - base) * e.shown(p)
+    if ui::reduced_motion() {
+      1.0
+    } else {
+      let base = if open() { from } else { exit_from.unwrap_or(from) }
+      base + (1.0 - base) * e.shown(p)
+    }
   }
   let _ = p
   .on_press(fn() { () })
-  .scale(view::Live::By(scale))
-  .offset(view::Live::By(fn() { (0.0, -rise * (1.0 - e.shown(p))) }))
-  .alpha(view::Live::By(fn() { let s = e.shown(p); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
+  .scale(view::Live::By(scale), about=pivot)
+  .drawn_off(view::Live::By(fn() { if ui::reduced_motion() || rise == 0.0 { (0.0, 0.0) } else { (0.0, rise_dir() * rise * (1.0 - e.shown(p))) } }), exact=true)
+  .group_alpha(view::Live::By(fn() {
+    let s = e.shown(p)
+    let a = if ground_first { ground_share(s) } else { s }
+    if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+  }))
 }
 
 // (TooltipBubble.tsx in `t`, as far in as `e` is; `shortcut` its keys after its words, `gap-xs`: each a keycap
@@ -48,7 +56,7 @@ fn tooltip_bubble(t : view::View, e : Eased, label : () -> String, shortcut~ : A
   let shown = fn() { if instant_close() { 0.0 } else if instant_open() { 1.0 } else { e.shown(t) } }
   let _ = t
   .scale(view::Live::By(fn() { from + (1.0 - from) * shown() }))
-  .alpha(view::Live::By(fn() { let s = shown(); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
+  .group_alpha(view::Live::By(fn() { let s = shown(); if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s } }))
   let _ = t.box(fn(row : view::View) -> Unit {
     let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
     let _ = row.box(fn(w : view::View) -> Unit {
@@ -189,7 +197,13 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
       back_in()
     })
   }
+  let is_off = fn() -> Bool {
+    disabled() || (label().trim(" \t\r\n") == "" && supporting().trim(" \t\r\n") == "" && more_rows().length() == 0)
+  }
   let open_now = fn(no_motion : Bool) {
+    if signals::untracked(is_off) {
+      return
+    }
     ensure_holder()
     let mut had_other = false
     match active_tooltip.v {
@@ -222,7 +236,18 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
       }) == 0
     }
   }
-  anchor.reacts(fn() { (ui::pointing() == ui::Pointing::Mouse && rested(), anchor.pressed(), anchor.focus_shown(), shown(), disabled()) }, fn(w : (Bool, Bool, Bool, Bool, Bool)) -> Unit {
+  anchor.reacts(fn() {
+    let over = ui::pointing() == ui::Pointing::Mouse && rested()
+    let down = anchor.pressed()
+    let focused = anchor.focus_shown()
+    let said = shown()
+    let off = if over || focused || said || open.get() {
+      is_off()
+    } else {
+      disabled()
+    }
+    (over, down, focused, said, off)
+  }, fn(w : (Bool, Bool, Bool, Bool, Bool)) -> Unit {
     let (over, down, focused, said, off) = w
     (pending.v)()
     pending.v = fn() { () }
@@ -381,7 +406,7 @@ pub struct MenuRow {
   dot : Bool
   sub_width : (Double, Double)
   sub_bottom : Bool
-  // Its submenu stands `xs` off the menu's edge and is padded `py-xs` (PropertyChip's `offset={spacing.xs}`).
+  // Its submenu stands `xs` off the menu's edge (PropertyChip's `offset={spacing.xs}`).
   sub_apart : Bool
   // What the row stands for beyond its words ("" nothing more: a workspace's, an account's or an invitation's id): a
   // live menu is made again as it changes, so a press never acts on what the row named before.
@@ -442,8 +467,9 @@ pub fn menu_toggle(label : String, on : () -> Bool, press : () -> Unit, leading?
 
 ///|
 /// A menu's heading with no row under it (`menuSectionHeaderClasses`): what a section says while it lists nothing.
-pub fn menu_heading(words : String) -> MenuRow {
-  MenuRow::{ label: words, press: fn() { () }, danger: false, checked: false, mark: MenuMark::MarkNone, divided: false, disabled: true, icon: None, leading: None, face: None, shortcut: "", note: "", section: words, children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, sub_apart: false, key: "", heading: true, section_dot: false, toggles: None, waits: None, inset: 0.0, strong: false, stays: false, leads: false, one_of: false }
+/// `divided`: under a separator.
+pub fn menu_heading(words : String, divided~ : Bool = false) -> MenuRow {
+  MenuRow::{ label: words, press: fn() { () }, danger: false, checked: false, mark: MenuMark::MarkNone, divided, disabled: true, icon: None, leading: None, face: None, shortcut: "", note: "", section: words, children: [], detail: "", end_icon: None, dot: false, sub_width: (0.0, 0.0), sub_bottom: false, sub_apart: false, key: "", heading: true, section_dot: false, toggles: None, waits: None, inset: 0.0, strong: false, stays: false, leads: false, one_of: false }
 }
 
 ///|
@@ -692,6 +718,22 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ro
   ring_node(r, ink=focus_ink_gray())
 }
 
+// (a section's heading, as `item` says it: `menuSectionHeaderClasses`)
+fn menu_heading_node(m : view::View, item : MenuRow) -> view::View {
+  m.box(fn(hd : view::View) -> Unit {
+    let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+    let _ = hd.padding(view::Live::Is((comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_xs)))
+    let _ = hd.box(fn(t : view::View) -> Unit {
+      let _ = t.shrink(view::Live::Is(1.0)).words(view::Live::Is(item.section), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(fn() { colors().text_quaternary }))
+    })
+    if item.section_dot {
+      let _ = hd.box(fn(d : view::View) -> Unit {
+        let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(comma_tokens::palette_brand_400))
+      })
+    }
+  })
+}
+
 // (the rows of a menu in `m` over the framework's headless menu: menuItemClasses gutter `px-sm`, row `rounded-sm px-md
 // py-sm gap-lg font-medium text-sm text-secondary`, active `bg-quaternary`, its icon `size-xl`; a separator `my-xs
 // border-t-0-5 border-primary`; rows with non-empty `children` open a nested submenu beside the row when `layer` is given)
@@ -710,19 +752,7 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
     }
     // (a heading of its own always starts a section: two of one name are two)
     if (item.heading || item.section != section) && item.section != "" {
-      let heading = item.section
-      let _ = m.box(fn(hd : view::View) -> Unit {
-        let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-        let _ = hd.padding(view::Live::Is((comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_sm + comma_tokens::space_md, comma_tokens::space_xs)))
-        let _ = hd.box(fn(t : view::View) -> Unit {
-          let _ = t.shrink(view::Live::Is(1.0)).words(view::Live::Is(heading), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1)).ink(view::Live::By(fn() { colors().text_quaternary }))
-        })
-        if item.section_dot {
-          let _ = hd.box(fn(d : view::View) -> Unit {
-            let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(comma_tokens::palette_brand_400))
-          })
-        }
-      })
+      let _ = menu_heading_node(m, item)
     }
     section = item.section
     if item.heading {
@@ -753,8 +783,7 @@ fn menu_rows_in(m : view::View, menu : headless::Menu, all : Array[MenuRow], clo
                 let _ = p.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=if item.sub_apart { comma_tokens::space_sm + comma_tokens::space_xs } else { comma_tokens::space_sm }, along_offset=-comma_tokens::space_sm)
               }
               let (least, most) = item.sub_width
-              let sub_pad = if item.sub_apart { comma_tokens::space_xs } else { comma_tokens::space_sm }
-              let _ = p.min_width(view::Live::By(fn() { Some(within_window(if least > 0.0 { least } else { tw(44.0) })) })).padding(view::Live::Is((0.0, sub_pad, 0.0, sub_pad)))
+              let _ = p.min_width(view::Live::By(fn() { Some(within_window(if least > 0.0 { least } else { tw(44.0) })) })).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
               if most > 0.0 {
                 let _ = p.max_width(view::Live::By(fn() { Some(within_window(most)) }))
               }
@@ -1053,14 +1082,13 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
       }
       None => { let _ = m.width(view::Live::Is(Some(width))) }
     }
-    let pad = if pages is Some(_) { comma_tokens::space_sm } else { comma_tokens::space_xs }
-    let _ = m.padding(view::Live::Is((0.0, pad, 0.0, pad)))
+    let _ = m.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
     // (its laid size told to `laid` as it changes while open: a window fitted to it)
     match laid {
       Some(tell) => m.reacts(fn() { m.laid_size_told() }, fn(sz : Option[(Double, Double)]) { match sz { Some((w, hh)) => tell(w, hh); None => () } })
       None => ()
     }
-    panel_look(m, e, comma_tokens::radius_xl, fn() { if dropdown_surface { colors().bg_primary } else { colors().bg_popup_secondary } }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { open.get() }, rise=comma_tokens::motion_distance_menu_enter, edge_width=if dropdown_surface { comma_tokens::border_width_default } else { comma_tokens::border_width_0_5 })
+    panel_look(m, e, comma_tokens::radius_xl, fn() { if dropdown_surface { colors().bg_primary } else { colors().bg_popup_secondary } }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { open.get() }, rise=comma_tokens::motion_distance_menu_enter, edge_width=if dropdown_surface { comma_tokens::border_width_default } else { comma_tokens::border_width_0_5 }, ground_first~)
     keyed.v = signals::untracked(fn() { anchor.focus_shown() })
     field_keeps.v = signals::untracked(from_field)
     // (Menu.tsx MenuPopover: held to the room the window has beside its anchor on the roomier side (React Aria's
@@ -1077,9 +1105,6 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
         (room, _) => room
       }
     }))
-    if ground_first {
-      let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))
-    }
     let made_rows : Array[MadeRow] = []
     let keys_on : signals::Ref[Option[MenuRow]] = signals::ref_new(None)
     let page_was : signals::Ref[Option[String]] = signals::ref_new(None)
@@ -1175,7 +1200,7 @@ fn PopupWidth::px(self : PopupWidth) -> Double {
 /// `menu_surface` a menu's face (menuSurfaceClasses: `rounded-xl bg-popup-secondary`), `shadow` its shadow, `side` /
 /// `along` where beside its anchor (under it at its start unless said: a popover of a control at a window's foot opens
 /// over it).
-pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], body : (view::View) -> Unit, label~ : String = "Popup", width~ : PopupWidth = PopupWidth::PopupMd, ground_first~ : Bool = false, px? : Double, offset~ : Double = comma_tokens::space_md, menu_surface~ : Bool = false, shadow~ : () -> Array[comma_tokens::ShadowLayer] = fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) }, side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start) -> Unit {
+pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], body : (view::View) -> Unit, label~ : String = "Popup", width~ : PopupWidth = PopupWidth::PopupMd, ground_first~ : Bool = false, px? : Double, offset~ : Double = comma_tokens::space_md, menu_surface~ : Bool = false, shadow~ : () -> Array[comma_tokens::ShadowLayer] = fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) }, side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start, inset~ : Double = comma_tokens::space_xl, radius? : Double, scrollable~ : Bool = true) -> Unit {
   let close = fn() { cause(fn() { open.set(false) }) }
   // (a surface of its own over what it is opened from: off the chrome's ink, as light or dark as it)
   let back_in = leave_chrome()
@@ -1185,22 +1210,24 @@ pub fn popup_node(layer : Layer, anchor : view::View, open : signals::Signal[Boo
   h.show(fn() { open.get() }, leave=comma_tokens::ms_hover_card_exit, fn(p : view::View) -> Unit {
     let e = opening(p, fn() { open.get() }, comma_tokens::ms_hover_card_enter, comma_tokens::ms_hover_card_exit)
     let _ = p.beside(anchor.id(), side~, along~, offset~)
-    let _ = p.width(view::Live::Is(Some(px.unwrap_or(width.px())))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
-    panel_look(p, e, if menu_surface { comma_tokens::radius_xl } else { comma_tokens::radius_2xl }, fn() { if menu_surface { colors().bg_popup_secondary } else { colors().bg_popup_primary } }, shadow, from=comma_tokens::motion_scale_tooltip_enter)
+    let _ = p.width(view::Live::Is(Some(px.unwrap_or(width.px())))).padding(view::Live::Is((inset, inset, inset, inset)))
+    let corner = radius.unwrap_or(if menu_surface { comma_tokens::radius_xl } else { comma_tokens::radius_2xl })
+    panel_look(p, e, corner, fn() { if menu_surface { colors().bg_popup_secondary } else { colors().bg_popup_primary } }, shadow, from=comma_tokens::motion_scale_tooltip_enter, ground_first~)
     let _ = p.says(view::Live::Is(Some(view::said(view::Role::Dialog, label=label))))
     // (it has the keys while it is open, as a dialog has, so Escape closes it before what it is in; what had them has
     // them again as it closes)
     let _ = p.focusable(view::Live::Is(true), keys=0, tab=false).focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
     let _ = p.max_height(view::Live::By(fn() { room_beside(anchor, offset) }))
-    if ground_first {
-      let _ = p.alpha(view::Live::By(fn() { ground_share(e.shown(p)) }))
+    if scrollable {
+      menu_scroll(p, fn(inner : view::View) -> Unit {
+        if ground_first {
+          let _ = inner.alpha(view::Live::By(fn() { words_share(e.shown(p)) }))
+        }
+        body(inner)
+      })
+    } else {
+      body(p)
     }
-    menu_scroll(p, fn(inner : view::View) -> Unit {
-      if ground_first {
-        let _ = inner.alpha(view::Live::By(fn() { words_share(e.shown(p)) }))
-      }
-      body(inner)
-    })
   })
   back_in()
 }
@@ -1256,6 +1283,56 @@ pub fn latched[T](open : () -> Bool, read : () -> T) -> () -> T {
 /// rounded-2xl px-xl py-lg`), its title the last step of a row one chip tall (dialogComposeHeader: `3xl` and `xs`,
 /// `gap-xs`), after what this makes and a chevron, `text-sm font-regular`; `body` `gap-lg` under it, its actions
 /// `gap-md` under that.
+///|
+/// A modal card's unified group opacity at eased progress `s` (0 gone, 1 shown): the entire modal surface and its
+/// contents composite as one group (`Dialog.tsx` `fade-in` / `fade-out`), never an opaque card ahead of faded text.
+pub fn modal_card_alpha(s : Double) -> Double {
+  if s < 0.0 { 0.0 } else if s > 1.0 { 1.0 } else { s }
+}
+
+///|
+/// Canonical open/close eased progress for modal overlays (`dialog_node`, Settings, New task, Compute): enters over
+/// `ms_dialog_enter` and exits faster over `ms_dialog_exit`, both on `ease_surface_smooth_out` so dismissal responds
+/// on frame 1 instead of stalling.
+pub fn modal_opening(n : view::View, open : () -> Bool) -> Eased {
+  opening(n, open, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit, in_ease=comma_tokens::ease_surface_smooth_out, out_ease=comma_tokens::ease_surface_smooth_out)
+}
+
+///|
+/// Standard modal scrim (`comma-dialog-scrim`: alpha-black-10 light, alpha-black-30 dark) synchronized with `e`,
+/// releasing pointer capture on frame 1 of exit so closing modals never swallow clicks underneath.
+pub fn modal_scrim_node(s : view::View, e : Eased, open : () -> Bool, dismissable : Bool, close : () -> Unit, label~ : () -> String = fn() { "Close dialog" }) -> Unit {
+  if dismissable {
+    let _ = headless::button(s, label, fn(_v : view::View) { if signals::untracked(open) { close() } }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+      let _ = c
+      .over(view::Live::Is(true))
+      .presses(view::Live::By(open))
+      .ground(view::Live::By(fn() { if is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
+      .alpha(view::Live::By(fn() { modal_card_alpha(e.shown(c)) }))
+    })
+  } else {
+    let _ = s.box(fn(c : view::View) -> Unit {
+      let _ = c
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { if is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
+      .alpha(view::Live::By(fn() { modal_card_alpha(e.shown(c)) }))
+    })
+  }
+}
+
+///|
+/// Canonical modal card surface and enter/exit motion: `face(...)` + continuous scale (`from` 0.97 <-> 1.0, phase-locked
+/// to `e` so rapid mid-exit reopen never snaps) + unified `group_alpha` + first-frame exit pointer release.
+pub fn modal_surface_look(p : view::View, e : Eased, open : () -> Bool, corner : Double, ground : () -> Int64, shadow : () -> Array[comma_tokens::ShadowLayer], from~ : Double = comma_tokens::motion_scale_tooltip_enter, edge_width~ : Double = comma_tokens::border_width_0_5) -> Unit {
+  face(p, fn() { corner }, ground, edge=fn() { (edge_width, colors().border_primary) }, shadow=shadow)
+  let _ = p
+  .on_press(fn() { () })
+  .presses(view::Live::By(open))
+  .scale(view::Live::By(fn() { from + (1.0 - from) * e.shown(p) }))
+  .group_alpha(view::Live::By(fn() { modal_card_alpha(e.shown(p)) }))
+}
+
 pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> String, description~ : () -> String = fn() { "" }, description_more~ : () -> String = fn() { "" }, body~ : (view::View) -> Unit = fn(_v : view::View) { () }, actions? : (view::View) -> Unit, width~ : Double = comma_tokens::dialog_width_default, width_on_open? : () -> Double, dismissable~ : Bool = true, dismiss_while~ : () -> Bool = fn() { true }, owner? : view::View, close_button~ : Bool = false, close_label~ : () -> String = fn() { "Close dialog" }, enter_by? : () -> Option[(() -> Unit, () -> Bool)], escape_by? : () -> Option[() -> Unit], on_closed~ : () -> Unit = fn() { () }, compose? : (view::View) -> Unit) -> Unit {
   let close = fn() { if dismissable && signals::untracked(dismiss_while) { cause(fn() { open.set(false) }) } }
   let open_gen = signals::ref_new(0)
@@ -1308,30 +1385,15 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
           false
         }
       })
-      let e = opening(s, fn() { open.get() }, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit)
+      let is_open = fn() { open.get() }
+      let e = modal_opening(s, is_open)
       let _ = s
       .over(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
       .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
-      .modal(view::Live::Is(true))
-      if dismissable {
-        let _ = headless::button(s, fn() { "Close dialog" }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
-          let _ = c
-          .over(view::Live::Is(true))
-          .ground(view::Live::By(fn() { if is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
-          .alpha(view::Live::By(fn() { e.shown(c) }))
-        })
-      } else {
-        // (the modal layer holds the presses: the scrim is only drawn)
-        let _ = s.box(fn(c : view::View) -> Unit {
-          let _ = c
-          .over(view::Live::Is(true))
-          .points(view::Live::Is(false))
-          .ground(view::Live::By(fn() { if is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } }))
-          .alpha(view::Live::By(fn() { e.shown(c) }))
-        })
-      }
+      .modal(view::Live::By(is_open))
+      modal_scrim_node(s, e, is_open, dismissable, close)
       let p = s.box(fn(_ : view::View) -> Unit { () })
       let modal_overlay = s.box(fn(o : view::View) -> Unit {
         let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
@@ -1356,7 +1418,8 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
       .gap(view::Live::Is(if composes { comma_tokens::space_md } else { comma_tokens::space_2xl }))
       .padding(view::Live::Is((comma_tokens::space_xl, pad, comma_tokens::space_xl, pad)))
       .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=title())) }))
-      panel_look(p, e, if composes { comma_tokens::radius_2xl } else { comma_tokens::radius_xl }, fn() { colors().bg_popup_primary }, fn() { elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) }, from=0.97)
+      // (unified group opacity + subtle scale + first-frame exit release: never an opaque card ahead of faded words)
+      modal_surface_look(p, e, is_open, if composes { comma_tokens::radius_2xl } else { comma_tokens::radius_xl }, fn() { colors().bg_popup_primary }, fn() { elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
       // (showCloseButton: DialogCloseButton `absolute top-lg right-lg`, the 28px lg close; the header `pr-4xl`)
       if close_button {
         // (there while the dialog can be put away: `showCloseButton={!pending}` beside `isDismissable={!pending}`)
@@ -1365,12 +1428,8 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
           let _ = close_button_node(slot, close_label, close)
         })
       }
-      // (its ground whole before its words come, going after them: never its words over the page's)
-      let _ = p.alpha(view::Live::By(fn() { ground_share(e.shown(p)) }))
-      let words = fn(v : view::View) { let _ = v.alpha(view::Live::By(fn() { words_share(e.shown(p)) })) }
       menu_scroll(p, fn(scroll_body : view::View) -> Unit {
         let _ = scroll_body.box(fn(group : view::View) -> Unit {
-          words(group)
           let _ = group.gap(view::Live::Is(comma_tokens::space_lg))
           let _ = group.box(fn(head : view::View) -> Unit {
             if close_button {
@@ -1407,7 +1466,6 @@ pub fn dialog_node(layer : Layer, open : signals::Signal[Bool], title : () -> St
       match actions {
         Some(actions) => {
           let _ = p.box(fn(f : view::View) -> Unit {
-            words(f)
             // (DialogActions.tsx `flex w-full flex-wrap items-center justify-end gap-md`: actions too many or too long
             // for one line go on to the next, never out of the panel)
             let _ = f.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_md)))

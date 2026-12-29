@@ -34,6 +34,7 @@ pub struct CoreSignals {
   // Home's Routines, and the devices a new Task can run on.
   pub recommendations : signals::Signal[RecommendationsView]
   pub upcoming_meetings : signals::Signal[UpcomingMeetingsView]
+  pub home_layout : signals::Signal[HomeLayoutView]
   pub task_devices : signals::Signal[TaskDevicesView]
   // Bumped whenever the Router Chat threads changed (router_threads.pion); a page reads `Core::router_threads` and
   // `Core::router_thread_messages` under it.
@@ -42,6 +43,7 @@ pub struct CoreSignals {
   mut seen_onboarding_tasks : Int
   mut seen_recommendations : Int
   mut seen_upcoming : Int
+  mut seen_home_layout : Int
   mut seen_devices : Int
   mut seen_session : Int
   mut seen_account : Int
@@ -94,12 +96,14 @@ pub fn CoreSignals::new(core : Core) -> CoreSignals {
     onboarding_tasks_version: signals::signal(core.version_onboarding_tasks()),
     recommendations: signals::signal_ref(core.recommendations()),
     upcoming_meetings: signals::signal_ref(core.upcoming_meetings()),
+    home_layout: signals::signal_ref(core.home_layout()),
     task_devices: signals::signal_ref(core.task_devices()),
     router_threads_version: signals::signal(core.version_router_threads()),
     seen_suggestions: core.version_suggestions(),
     seen_onboarding_tasks: core.version_onboarding_tasks(),
     seen_recommendations: core.version_recommendations(),
     seen_upcoming: core.version_upcoming_meetings(),
+    seen_home_layout: core.version_home_layout(),
     seen_devices: core.version_task_devices(),
     seen_session: core.version_session(),
     seen_account: core.version_account(),
@@ -199,6 +203,11 @@ pub fn CoreSignals::apply(self : CoreSignals, core : Core) -> Int {
     if core.version_recommendations() != self.seen_recommendations {
       self.seen_recommendations = core.version_recommendations()
       self.recommendations.set(core.recommendations())
+      n = n + 1
+    }
+    if core.version_home_layout() != self.seen_home_layout {
+      self.seen_home_layout = core.version_home_layout()
+      self.home_layout.set(core.home_layout())
       n = n + 1
     }
     if core.version_upcoming_meetings() != self.seen_upcoming {

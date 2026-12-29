@@ -28,6 +28,8 @@ export type ActivityFocusTaskRef = {
   groupId?: string | undefined;
   statusBucket?: TaskStatusBucket | undefined;
   title?: string | undefined;
+  /** True when this Task's primary deliverable is generating or editing an image. */
+  imageGeneration?: boolean | undefined;
   /**
    * The turn of the person's last request to the Router before this chat
    * announced the Task, when there was one. A Quick Chat's own Task has the
@@ -54,6 +56,8 @@ export type ActivityFocusWorker = {
   failed?: boolean | undefined;
   /** The maker of the model it runs (`comma` for Comma's own), whose mark stands for it. */
   vendor?: string | undefined;
+  /** The canonical tool the Worker is actively executing (e.g. `image.generate`), when active. */
+  toolName?: string | undefined;
 };
 
 export type ActivityFocusTask = ActivityFocusTaskRef &
@@ -180,6 +184,7 @@ export function resolveActivityFocus(
           facts.groupId
         ),
         statusBucket: task.statusBucket ?? known?.statusBucket,
+        imageGeneration: task.imageGeneration ?? known?.imageGeneration,
         title: task.title || known?.title || undefined,
         updatedAt: task.updatedAt ?? known?.updatedAt,
         worker: facts.workers.get(task.conversationId),

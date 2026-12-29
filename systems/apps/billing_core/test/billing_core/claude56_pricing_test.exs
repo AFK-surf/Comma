@@ -3,7 +3,7 @@ defmodule BillingCore.Claude56PricingTest do
 
   use SystemsClock.Test, scope: ["Elixir.SalixStore", "Elixir.BillingCore"]
 
-  alias BillingCore.{Charges, State}
+  alias BillingCore.{Repo, RepoCharges}
 
   @opus_routes [
     {"anthropic", "claude-opus-5-6"},
@@ -24,8 +24,8 @@ defmodule BillingCore.Claude56PricingTest do
   ]
 
   setup do
-    unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
-    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: true)
+    unless SystemsRuntime.Proc.whereis(Repo), do: start_supervised!(Repo)
+    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Repo, shared: true)
     on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
   end
 
@@ -46,53 +46,58 @@ defmodule BillingCore.Claude56PricingTest do
   test "Claude 5.6 settles across all six paid platform routes including opencode and azure-openai" do
     at = ~U[2026-12-21 00:00:00Z]
 
-    usage = [
-      input: 1_000,
-      output: 1_000,
-      cache_read: 1_000,
-      cache_write: 1_000,
-      cache_write_1h: 1_000
-    ]
-
-    state = State.new(pricing_catalog: catalog())
-
-    for {routes, credits} <- [{@opus_routes, 37_200}, {@sonnet_routes, 18_600}],
+    for {routes, credits, rates} <- [
+          {@opus_routes, 37_200, [4, 20, 0.2, 5, 8]},
+          {@sonnet_routes, 18_600, [2, 10, 0.1, 2.5, 4]}
+        ],
         {provider, sku} <- routes do
-      assert {:ok, %{charged_credits: ^credits}, _} =
-               Charges.charge_meter_event(%{
-                 state: state,
-                 billing_account_id: "pricing-test",
-                 source_key: "usage",
-                 resource_kind: "llm",
-                 provider: provider,
-                 sku: sku,
-                 metered_at: at,
-                 quantity: 0,
-                 typed_sink: false,
-                 meter_components:
-                   Enum.map(usage, fn {c, n} ->
-                     %{component: to_string(c), quantity: n, meter_unit: "token"}
-                   end)
-               })
+      components = ~w(input output cache_read cache_write cache_write_1h)
+      event = event(provider, sku, at, components, 1_000)
+
+      assert {:ok,
+              %{id: id, status: "grace", charged_credits: ^credits, pricing_components: priced}} =
+               RepoCharges.charge_meter_event(event)
+
+      assert Enum.map(priced, &{&1.component, &1.quantity, &1.usd_micros_per_unit}) ==
+               Enum.map(Enum.zip(components, rates), fn {component, rate} ->
+                 {component, 1_000, rate}
+               end)
+
+      assert {:ok, %{id: ^id, status: "grace", charged_credits: ^credits, idempotent: true}} =
+               RepoCharges.charge_meter_event(event)
     end
 
-    assert {:pending, _, _} =
-             Charges.charge_meter_event(%{
-               state: state,
-               billing_account_id: "pricing-test",
-               source_key: "usage",
-               resource_kind: "llm",
-               provider: "opencode",
-               sku: "claude-opus-5-6",
-               metered_at: ~U[2026-12-20 23:59:59Z],
-               quantity: 0,
-               typed_sink: false,
-               meter_components: [%{component: "input", quantity: 1, meter_unit: "token"}]
-             })
+    event = event("opencode", "claude-opus-5-6", ~U[2026-12-20 23:59:59Z], ["input"], 1)
+
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0}} =
+             RepoCharges.charge_meter_event(event)
+
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: true}} =
+             RepoCharges.charge_meter_event(event)
+  end
+
+  defp event(provider, sku, at, components, quantity) do
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+
+    %{
+      repo: Repo,
+      billing_account_id: "acct_claude56_#{uniq}",
+      source_key: "claude56:#{uniq}",
+      resource_kind: "llm",
+      provider: provider,
+      sku: sku,
+      metered_at: at,
+      surface: "comma",
+      product_owner_type: "workspace",
+      product_owner_id: "ws_claude56_#{uniq}",
+      typed_sink: false,
+      meter_components:
+        Enum.map(components, &%{component: &1, quantity: quantity, meter_unit: "token"})
+    }
   end
 
   defp prices(provider, sku) do
-    BillingCore.Repo.query!(
+    Repo.query!(
       """
       SELECT component, usd_micros_per_unit::text, effective_at, expires_at
       FROM meter_pricing_catalog
@@ -102,21 +107,5 @@ defmodule BillingCore.Claude56PricingTest do
       [provider, sku]
     ).rows
     |> Enum.map(&List.to_tuple/1)
-  end
-
-  defp catalog do
-    for {provider, sku} <- @opus_routes ++ @sonnet_routes,
-        {component, amount, effective_at, expires_at} <- prices(provider, sku) do
-      %{
-        resource_kind: "llm",
-        provider: provider,
-        sku: sku,
-        component: component,
-        meter_unit: "token",
-        usd_micros_per_unit: amount |> Float.parse() |> elem(0),
-        effective_at: effective_at,
-        expires_at: expires_at
-      }
-    end
   end
 end

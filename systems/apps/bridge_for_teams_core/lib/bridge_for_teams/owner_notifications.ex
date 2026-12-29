@@ -13,6 +13,10 @@ defmodule BridgeForTeams.OwnerNotifications do
 
     * `"model_failing"`: an agent stopped because its model calls kept failing.
     * `"reauthorization_required"`: an OAuth connection must be reconnected.
+    * `"external_message_burst"`: chats with outside members sent more than
+      group triage evaluates at once. The email has counts only.
+    * `"reply_window_closed"`: WeChat takes no reply until the person writes to
+      the bot again. The email says nothing of the message that waited.
     * `"inbound_access_widened"`: a change let more people reach the swarm
       through Feishu or Lark (`BridgeForTeams.InboundAccessAudit`). It goes to
       the Organization owners only, names no person, and points to the
@@ -20,6 +24,14 @@ defmodule BridgeForTeams.OwnerNotifications do
 
   A swarm gets at most one email a UTC day for each kind and subject
   (`dedupe_key`). Alerts for groups that are not a live swarm are ignored.
+
+  An `"external_message_burst"` alert is one batch, and none is lost: the email
+  waits 10 minutes and adds up what comes meanwhile. Its day is the one it is
+  due on, not the one of the alert. What comes after it was sent is added up in
+  the next day's email, which is due at the start of that day whether or not
+  another batch follows. An email that would leave on a day that already had
+  one (it was due the day before) adds its counts to the next day's too
+  (`BridgeForTeams.OwnerNotifications.Worker`).
   """
 
   import Ecto.Query
@@ -35,8 +47,10 @@ defmodule BridgeForTeams.OwnerNotifications do
     ProjectMembership
   }
 
-  @kinds ~w(model_failing reauthorization_required)
-  @fact_keys ~w(agent_id category status quota_exhausted provider alias action)
+  @kinds ~w(model_failing reauthorization_required external_message_burst reply_window_closed)
+  @fact_keys ~w(agent_id category status quota_exhausted provider alias action
+                deferred shed limit window_seconds)
+  @burst_gather_seconds 600
   @max_text 120
 
   @doc "The `SalixAgent.Ports.OwnerAlerts` callback (set at application start)."
@@ -51,10 +65,23 @@ defmodule BridgeForTeams.OwnerNotifications do
 
   def owner_alert(_group_id, _kind, _ref, _facts), do: :ok
 
-  @doc "Record one notification for `project`, unless one for the same subject exists today."
-  @spec record(Project.t(), String.t(), String.t(), map()) :: :ok
-  def record(%Project{} = project, kind, ref, facts) do
-    now = SystemsClock.timestamp(:utc_datetime_usec)
+  @doc """
+  Record one notification for `project`, unless one for the same subject exists
+  today. `opts` may give the time (`:now`).
+  """
+  @spec record(Project.t(), String.t(), String.t(), map(), keyword()) :: :ok
+  def record(project, kind, ref, facts, opts \\ [])
+
+  def record(%Project{} = project, "external_message_burst" = kind, ref, facts, opts) do
+    due = DateTime.add(now(opts), @burst_gather_seconds, :second)
+    day = DateTime.to_date(due)
+    row = %{project_id: project.id, kind: kind, ref: clip(ref, 255 - 40), facts: counts(facts)}
+
+    if add_counts(row, day, due), do: :ok, else: count_next_day(row, due)
+  end
+
+  def record(%Project{} = project, kind, ref, facts, opts) do
+    now = now(opts)
     ref = clip(ref, 255 - 40)
 
     Repo.insert(
@@ -71,6 +98,69 @@ defmodule BridgeForTeams.OwnerNotifications do
     )
 
     :ok
+  end
+
+  @doc "Adds the counts of the burst email `n`, not sent, to the one of the day after `now`."
+  @spec carry_over(OwnerNotification.t(), DateTime.t()) :: :ok
+  def carry_over(%OwnerNotification{} = n, now),
+    do: count_next_day(Map.take(n, [:project_id, :kind, :ref, :facts]), now)
+
+  defp count_next_day(row, at) do
+    day = at |> DateTime.to_date() |> Date.add(1)
+    true = add_counts(row, day, DateTime.new!(day, ~T[00:00:00.000000], "Etc/UTC"))
+    :ok
+  end
+
+  defp now(opts),
+    do: Keyword.get_lazy(opts, :now, fn -> SystemsClock.timestamp(:utc_datetime_usec) end)
+
+  defp counts(facts) do
+    facts = sanitize(facts)
+    Map.merge(facts, %{"deferred" => facts["deferred"] || 0, "shed" => facts["shed"] || 0})
+  end
+
+  # Adds the counts to the email of `day`, or starts it. `false` once a worker
+  # has taken that email to send (`attempts`): its counts are read.
+  defp add_counts(row, day, due) do
+    %{"deferred" => deferred, "shed" => shed} = row.facts
+
+    more =
+      from(n in OwnerNotification,
+        where: n.status == "pending" and n.attempts == 0,
+        update: [
+          set: [
+            facts:
+              fragment(
+                "? || jsonb_build_object('deferred', (?->>'deferred')::bigint + ?::bigint, 'shed', (?->>'shed')::bigint + ?::bigint)",
+                n.facts,
+                n.facts,
+                ^deferred,
+                n.facts,
+                ^shed
+              )
+          ]
+        ]
+      )
+
+    # A row expires a day after `created_at`, so that counts from when it is due.
+    entry =
+      Map.merge(row, %{
+        id: SystemsRuntime.Proc.uuid(),
+        dedupe_key: "#{row.kind}:#{row.ref}:#{Date.to_iso8601(day)}",
+        status: "pending",
+        attempts: 0,
+        send_after: due,
+        created_at: due,
+        updated_at: due
+      })
+
+    {added, _} =
+      Repo.insert_all(OwnerNotification, [entry],
+        on_conflict: more,
+        conflict_target: [:project_id, :dedupe_key]
+      )
+
+    added == 1
   end
 
   @doc """
@@ -183,6 +273,58 @@ defmodule BridgeForTeams.OwnerNotifications do
      """}
   end
 
+  defp template("external_message_burst", :en, facts, project, org, url) do
+    {"[Notice] #{project.name}: many messages from external chats",
+     """
+     Chats with people outside your organization sent the Agent Swarm "#{project.name}" (#{org.name}) more messages than it checks at once.
+
+     Message batches made to wait: #{facts["deferred"]}
+     Message batches not checked at all: #{facts["shed"]}
+     Limit: #{facts["limit"]} batches in #{facts["window_seconds"]} seconds
+
+     A batch that waits is checked again about two minutes later. If the limit is still reached then, the Swarm does not check it. Look at your external chats for messages that need a person, and see the swarm#{link_line(url, :en)}
+
+     You get at most one such email a day for this swarm. The counts are of the time since the last one.
+     """}
+  end
+
+  defp template("external_message_burst", :zh, facts, project, org, url) do
+    {"【提醒】#{project.name}：外部群消息激增",
+     """
+     有组织外成员的群聊在短时间内给 Agent Swarm「#{project.name}」（#{org.name}）发来大量消息，超过了它一次能处理的数量。
+
+     被延后的消息批次：#{facts["deferred"]}
+     完全没有检查的消息批次：#{facts["shed"]}
+     上限：每 #{facts["window_seconds"]} 秒 #{facts["limit"]} 批
+
+     被延后的批次约两分钟后会再检查一次；如果那时仍超过上限，就不再检查。请到外部群里看看有没有需要人处理的消息，并查看这个 swarm#{link_line(url, :zh)}
+
+     同一个 swarm 每天最多收到一封这类邮件，数量从上一封之后算起。
+     """}
+  end
+
+  defp template("reply_window_closed", :en, facts, project, org, url) do
+    name = provider_name(facts["provider"])
+
+    {"[Notice] #{project.name}: a #{name} reply was not delivered",
+     """
+     #{name} no longer takes replies from the Agent Swarm "#{project.name}" (#{org.name}) in one chat. A reply was not delivered. It is still in the swarm's inbox.
+
+     The person must send the bot a message in #{name} before it can reply there again. See the swarm#{link_line(url, :en)}
+     """}
+  end
+
+  defp template("reply_window_closed", :zh, facts, project, org, url) do
+    name = provider_name(facts["provider"])
+
+    {"【提醒】#{project.name}：有一条#{name}回复未送达",
+     """
+     #{name}的一个对话暂时不再接收 Agent Swarm「#{project.name}」（#{org.name}）的回复，有一条回复没有送达，内容仍保留在该 swarm 的收件箱里。
+
+     需要对方先在#{name}里给机器人发一条消息，才能恢复回复。查看这个 swarm#{link_line(url, :zh)}
+     """}
+  end
+
   defp template("inbound_access_widened", :en, _facts, project, org, url) do
     {"[Security] #{project.name}: Feishu/Lark access was widened",
      """
@@ -251,6 +393,7 @@ defmodule BridgeForTeams.OwnerNotifications do
     "feishu" => "Feishu",
     "lark" => "Lark",
     "microsoft" => "Microsoft",
+    "wechat" => "WeChat",
     "x" => "X",
     "remote_mcp" => "MCP"
   }

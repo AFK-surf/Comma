@@ -104,6 +104,7 @@ defmodule SalixWeb.CloudVMCutoverTest do
 
     # A Group record that cannot be read.
     unreadable = SalixStore.Ids.new_group_id(tenant)
+    on_exit(fn -> _ = SalixStore.S3.delete(Keys.ctl_group(unreadable)) end)
     SalixStore.S3.put(Keys.ctl_group(unreadable), "not a record")
 
     assert {:ok, %{"groups" => 5, "workers" => 5, "tasks" => 4, "workloads" => 1, "failed" => 1}} =

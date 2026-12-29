@@ -55,6 +55,8 @@ pub struct BillingView {
   period_end_ms : Int64
   scheduled : Option[(String, Int64)]
   credits : Int64
+  cycle_credits : Int64
+  permanent_credits : Int64
   non_llm : Int64
   non_llm_expires_ms : Int64
   allowance : Option[(Int, Int64)]
@@ -121,6 +123,8 @@ pub let billing_view_none : BillingView = BillingView::{
   period_end_ms: 0L,
   scheduled: None,
   credits: 0L,
+  cycle_credits: 0L,
+  permanent_credits: 0L,
   non_llm: 0L,
   non_llm_expires_ms: 0L,
   allowance: None,
@@ -819,6 +823,7 @@ pub struct SettingsFeed {
   other_accounts : Array[(String, String)]
   billing : Option[BillingView]
   plans : Array[BillingPlanRow]
+  billing_topup : Option[comma_protocol::BillingAutoTopup]
   billing_failed : String
   billing_loading : Bool
   // Settings › Meeting's cloud meeting bot (None: not read) and whether its read failed.
@@ -943,7 +948,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   desktop_flags_ready: false,
   proactivity_enabled: false,
   point_to_ask_enabled: false,
-  home_spaces_enabled: false,
+  home_spaces_enabled: true,
   desktop_failures: [],
   sessions: None,
   sessions_failed: false,
@@ -959,6 +964,7 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   other_accounts: [],
   billing: None,
   plans: [],
+  billing_topup: None,
   billing_failed: "",
   billing_loading: false,
   meeting_bot: None,
@@ -1065,6 +1071,8 @@ pub enum SettingsCmd {
   // en | zh-CN
   SetLanguage(String)
   OpenBillingPortal
+  GetBillingTopup
+  SaveBillingTopup(Bool, Int64, String, Int64)
   Checkout(String)
   Redeem(String)
   // The balance read again; a plan change quoted, dropped or confirmed; the renewal cancelled; the redeem's outcome
@@ -1378,7 +1386,6 @@ pub enum SettingsDialog {
   RenameAgent
   // Over a profile's page (useModelsCategory.tsx `rename.kind === "profile"`, `removing`): its rename, and its removal
   // asked again (the profile's id).
-  EnableProfile(String, Bool)
   RenameProfile(String)
   RemoveProfileConfirm(String)
   // Over a local model server's page (`removingLocalModel`): its removal asked again (the runtime).
@@ -2698,6 +2705,7 @@ fn AppModel::keep_clear_of_open_comma(self : AppModel) -> Array[Effect] {
 pub let open_comma_pref : String = "openCommaShortcut"
 
 pub let point_to_ask_pref : String = "pointToAskShortcut"
+pub let point_to_ask_held_pref : String = "pointToAskShortcutHeld"
 
 pub let quick_chat_pref : String = "quickChatShortcut"
 
@@ -2747,6 +2755,18 @@ pub let quick_cua_unrestricted_pref : String = "quickControlComputerUnrestricted
 pub let open_comma_default : String = "Alt+,"
 
 pub let point_to_ask_default : String = "Alt+Cmd+Space"
+
+///|
+/// Whether Point to Ask is supported on `platform` (macOS and Windows).
+pub fn point_to_ask_supported(platform : Platform) -> Bool {
+  platform == Platform::MacOS || platform == Platform::Windows
+}
+
+///|
+/// Default Point to Ask global shortcut for `platform` (`Ctrl+Alt+Space` on Windows, `Alt+Cmd+Space` elsewhere).
+pub fn point_to_ask_default_for(platform : Platform) -> String {
+  if platform == Platform::Windows { "Ctrl+Alt+Space" } else { point_to_ask_default }
+}
 
 ///|
 /// A chord as an accelerator (`Ctrl+Alt+Shift+Cmd+<key>`).
@@ -2813,10 +2833,18 @@ pub fn AppModel::quick_chat_shortcut(self : AppModel) -> String {
 }
 
 ///|
-/// Active Point to Ask global shortcut when the macOS feature is enabled ("" otherwise).
+/// Active Point to Ask global shortcut on macOS and Windows ("" on unsupported platforms or when cleared).
 pub fn AppModel::point_to_ask_shortcut(self : AppModel) -> String {
-  if self.platform == Platform::MacOS {
-    self.pref(point_to_ask_pref, point_to_ask_default)
+  if point_to_ask_supported(self.platform) {
+    self.pref(point_to_ask_pref, point_to_ask_default_for(self.platform))
+  } else {
+    ""
+  }
+}
+
+fn AppModel::point_to_ask_held_shortcut(self : AppModel) -> String {
+  if point_to_ask_supported(self.platform) {
+    self.pref(point_to_ask_held_pref, "")
   } else {
     ""
   }
@@ -2853,9 +2881,9 @@ fn AppModel::shortcut_key_up(self : AppModel, code : String) -> Array[Effect] {
   }
 }
 
-// (the modifiers changed with a chord held. A global shortcut's (SettingsShortcut.tsx) stays while any modifier does and
-// is let go with the last; an app shortcut's (AppKeybindingShortcut.tsx) starts again as another is pressed and outlasts
-// their letting go: kept then, as its key's own letting go may never be told (a browser on the Mac tells none under ⌘))
+// (the modifiers changed with a chord held. Both app and global shortcuts commit the held preview chord when the last
+// modifier is released, so releasing modifiers a millisecond before the non-modifier key never drops the chord; an app
+// shortcut also restarts if a new modifier outside the chord is pressed)
 fn AppModel::shortcut_modifiers(self : AppModel, held : KeyPress) -> Array[Effect] {
   let none_held = !held.meta && !held.control && !held.alt && !held.shift
   match signals::untracked(fn() { (self.shortcut_preview(), self.settings_dialog.get()) }) {
@@ -2867,7 +2895,7 @@ fn AppModel::shortcut_modifiers(self : AppModel, held : KeyPress) -> Array[Effec
           return self.shortcut_key_up(press.code)
         }
       } else if none_held {
-        self.clear_shortcut_seq()
+        return self.shortcut_key_up(press.code)
       }
     _ => ()
   }
@@ -2905,12 +2933,14 @@ fn AppModel::commit_app_binding(self : AppModel, target : String, binding : Bind
         Binding::Chord(press) => {
           let accel = accel_of(press)
           let active_pa = self.point_to_ask_shortcut()
+          let held_pa = self.point_to_ask_held_shortcut()
           // (taken by a global shortcut, which a browser has none of: AppSettingsRoute.tsx `conflictsWithOpenComma`)
           if !signals::untracked(fn() { self.can(web_sign_in) }) &&
             (accel == self.quick_cua_shortcut() ||
               accel == self.pref(open_comma_pref, open_comma_default) ||
               accel == self.quick_chat_shortcut() ||
-              (active_pa != "" && accel == active_pa)) {
+              (active_pa != "" && accel == active_pa) ||
+              (held_pa != "" && accel == held_pa)) {
             return refuse()
           }
         }
@@ -3023,6 +3053,8 @@ fn AppModel::commit_chord(self : AppModel, target : String, press : KeyPress) ->
     return refuse()
   }
   let active_pa = self.point_to_ask_shortcut()
+  let held_pa = self.point_to_ask_held_shortcut()
+  let pa_conflict = (active_pa != "" && accel == active_pa) || (held_pa != "" && accel == held_pa)
   // (a global shortcut: not one of the app's, nor another global shortcut)
   for e in table {
     if bindings_conflict(e.1, chord) {
@@ -3032,11 +3064,11 @@ fn AppModel::commit_chord(self : AppModel, target : String, press : KeyPress) ->
   let open_cur = self.pref(open_comma_pref, open_comma_default)
   let quick_cur = self.quick_chat_shortcut()
   let conflict_global = if target == "open_comma" {
-    accel == quick_cur || (active_pa != "" && accel == active_pa)
+    accel == quick_cur || pa_conflict
   } else if target == "point_to_ask" {
     (open_cur != "" && accel == open_cur) || accel == quick_cur
   } else {
-    (open_cur != "" && accel == open_cur) || (active_pa != "" && accel == active_pa)
+    (open_cur != "" && accel == open_cur) || pa_conflict
   }
   if conflict_global || (target == "quick_cua" && accel == quick_cur) {
     return refuse()
@@ -3049,6 +3081,9 @@ fn AppModel::commit_chord(self : AppModel, target : String, press : KeyPress) ->
     point_to_ask_pref
   } else {
     quick_chat_pref
+  }
+  if target == "point_to_ask" {
+    self.point_to_ask_rebind_seq.set(signals::untracked(fn() { self.point_to_ask_rebind_seq.get() }) + 1)
   }
   self.settings_dialog.set(SettingsDialog::NoDialog)
   self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(pref_key, accel)))
@@ -3069,7 +3104,7 @@ pub fn AppModel::shortcut_clearable(self : AppModel, target : String) -> Bool {
     return self.pref(open_comma_pref, open_comma_default) != ""
   }
   if target == "point_to_ask" {
-    return self.pref(point_to_ask_pref, point_to_ask_default) != ""
+    return self.point_to_ask_shortcut() != ""
   }
   if target.starts_with("app:") {
     let slug = target.slice(4, target.length()).to_string()

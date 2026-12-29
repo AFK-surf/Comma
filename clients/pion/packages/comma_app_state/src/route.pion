@@ -377,6 +377,17 @@ pub enum Route {
 }
 
 ///|
+/// The Task/conversation id open as the main route (`Route::Tasks(_, _, Some(id))`, `Route::InboxOpen(id)`, or
+/// mobile `Route::Chat(id)`), excluding empty, `"home"`, and `new_task_thread`.
+pub fn Route::open_task_id(self : Route) -> Option[String] {
+  let id = match self {
+    Route::Tasks(_, _, Some(id)) | Route::InboxOpen(id) | Route::Chat(id) => id
+    _ => ""
+  }
+  if id != "" && id != "home" && id != new_task_thread { Some(id) } else { None }
+}
+
+///|
 /// Whether it is the place `other` is, as the address says it: a Tasks view or filter is the same place while the same
 /// Task is open.
 pub fn Route::same_place(self : Route, other : Route) -> Bool {

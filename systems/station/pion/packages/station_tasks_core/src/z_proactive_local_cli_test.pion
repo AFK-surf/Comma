@@ -1,0 +1,670 @@
+// REQ-GOV-05 proactive local CLI consent gate tests for pure-Pion `task.invite`.
+
+import "base_codec"
+import "fs"
+import "sql_db"
+
+fn pcli_count(db : TaskDb, table : String) -> Int {
+  let mut cnt = 0
+  let _ = db.db().each_row_args(
+    "SELECT COUNT(*) FROM " + table,
+    [],
+    fn(cur : sql_db::RowCursor) {
+      cnt = cur.raw_i64(0).to_int()
+    },
+  )
+  cnt
+}
+
+fn pcli_assert_zero_task_rows(db : TaskDb, ctx : String) -> Unit {
+  check(pcli_count(db, "threads") == 0, ctx + ": threads == 0")
+  check(pcli_count(db, "tasks_elsewhere") == 0, ctx + ": tasks_elsewhere == 0")
+  check(pcli_count(db, "sessions") == 0, ctx + ": sessions == 0")
+  check(pcli_count(db, "thread_sessions") == 0, ctx + ": thread_sessions == 0")
+  check(pcli_count(db, "task_session_slots") == 0, ctx + ": task_session_slots == 0")
+  check(pcli_count(db, "proactive_local_cli_consumed") == 0, ctx + ": consumed == 0")
+}
+
+fn pcli_session_runtime_cwd(db : TaskDb, skey : String) -> (String, Option[String]) {
+  let mut rt = ""
+  let mut cwd : Option[String] = None
+  let _ = db.db().each_row_args(
+    "SELECT runtime, cwd FROM sessions WHERE key = ?",
+    [sql_db::SqlArg::Str(skey)],
+    fn(cur : sql_db::RowCursor) {
+      rt = cur.str(0)
+      cwd = cur.opt_str(1)
+    },
+  )
+  (rt, cwd)
+}
+
+fn pcli_admin_call(la : LocalAdmin, method : String, target : String, body : String) -> LocalAdminResponse {
+  la.handle(LocalAdminRequest::{
+    method,
+    target,
+    headers: [("Authorization", "Bearer tok"), ("x-comma-open-runtimes", "1")],
+    body,
+  })
+}
+
+fn pcli_invite_json(
+  task : String,
+  user_id : String,
+  workspace_id : String,
+  device_id : String,
+  runtime : String,
+  target_dir : String,
+  action_generation : String,
+  start_runtime : Option[String] = None,
+  start_cwd : Option[String] = None,
+  invite_id : Option[String] = None,
+  slot : Option[String] = None,
+  join : Bool = false,
+  replace : Bool = false,
+) -> base_codec::Json {
+  let gate = base_codec::json_obj([
+    ("user_id", base_codec::json_str(user_id)),
+    ("workspace_id", base_codec::json_str(workspace_id)),
+    ("device_id", base_codec::json_str(device_id)),
+    ("runtime", base_codec::json_str(runtime)),
+    ("target_dir", base_codec::json_str(target_dir)),
+    ("action_generation", base_codec::json_str(action_generation)),
+  ])
+  let start_fields : Array[(String, base_codec::Json)] = [
+    ("requester", base_codec::json_str("alice")),
+    ("title", base_codec::json_str("Proactive Local CLI")),
+    ("proactive", base_codec::json_bool(true)),
+    ("proactive_local_cli", gate),
+  ]
+  match start_runtime {
+    Some(r) => start_fields.push(("runtime", base_codec::json_str(r)))
+    None => ()
+  }
+  match start_cwd {
+    Some(c) => start_fields.push(("cwd", base_codec::json_str(c)))
+    None => ()
+  }
+  let top_fields : Array[(String, base_codec::Json)] = [
+    ("task", base_codec::json_str(task)),
+    ("start", base_codec::json_obj(start_fields)),
+  ]
+  match invite_id {
+    Some(iid) => top_fields.push(("invite_id", base_codec::json_str(iid)))
+    None => ()
+  }
+  match slot {
+    Some(s) => top_fields.push(("slot", base_codec::json_str(s)))
+    None => ()
+  }
+  if join {
+    top_fields.push(("join", base_codec::json_bool(true)))
+  }
+  if replace {
+    top_fields.push(("replace", base_codec::json_bool(true)))
+  }
+  base_codec::json_obj(top_fields)
+}
+
+test "REQ-GOV-05: fail-closed refusals leave zero DB rows and never call before_commit" (w : World) {
+  let root = make_tmp_dir(w)
+  let work_dir = path_join(root, "work")
+  check(fs::create_dir_all(w, work_dir) is Ok(_), "mkdir work")
+  let file_path = path_join(root, "not_a_dir.txt")
+  check(fs::write_file(w, file_path, "x".to_bytes()) is Ok(_), "write regular file")
+
+  let now = [1000000L]
+  let clock = fn() -> Int64 { now[0] }
+  let db = match TaskDb::open(w, path_join(root, "data")) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let eng = match TaskEngine::open_with_db(db, clock, noop_turn_executor()) {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  let la = match LocalAdmin::new("tok", clock, [], db=Some(db)) {
+    Ok(a) => a
+    Err(e) => panic(e)
+  }
+  let hook_calls = [0]
+  let hook : Option[(String, Bool) -> Result[Option[String], String]] = Some(fn(_skey : String, _is_new : Bool) -> Result[Option[String], String] {
+    hook_calls[0] = hook_calls[0] + 1
+    Ok(None)
+  })
+
+  // 1. Switch off -> refused, zero DB rows
+  match eng.task_invite("salix", pcli_invite_json("t1", "u1", "w1", "d1", "codex", work_dir, "gen-1"), before_commit=hook) {
+    Err(err) => {
+      check(err.code == LOCAL_CLI_CONSENT_REQUIRED, "switch off code")
+      check(err.message.starts_with("local_cli_consent_required:"), "switch off prefix")
+    }
+    Ok(_) => panic("must refuse when switch is off")
+  }
+  pcli_assert_zero_task_rows(db, "switch off")
+  check(hook_calls[0] == 0, "before_commit not called on switch off")
+
+  // Enable switch via LocalAdmin
+  check(
+    pcli_admin_call(
+      la,
+      "PUT",
+      "/local/proactive-cli/preferences",
+      "{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"codex\",\"enabled\":true,\"revision\":0}",
+    ).status == 200,
+    "enable codex",
+  )
+
+  // 2. Switch on but no confirmation -> refused
+  match eng.task_invite("salix", pcli_invite_json("t1", "u1", "w1", "d1", "codex", work_dir, "gen-missing"), before_commit=hook) {
+    Err(err) => check(err.code == LOCAL_CLI_CONSENT_REQUIRED && err.message.contains("not confirmed"), "no confirmation")
+    Ok(_) => panic("must refuse without confirmation")
+  }
+  pcli_assert_zero_task_rows(db, "no confirmation")
+
+  // Record a valid confirmation for gen-ok
+  let conf_body = "{\"action_generation\":\"gen-ok\",\"expires_at_ms\":1060000,\"binding\":{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"codex\",\"target_dir\":" +
+  base_codec::json_stringify(base_codec::json_str(work_dir)) + "}}"
+  check(pcli_admin_call(la, "POST", "/local/proactive-cli/confirmations", conf_body).status == 200, "record gen-ok")
+
+  // 3. Binding mismatch (wrong user_id, wrong workspace_id, wrong device_id, wrong target_dir)
+  let other_dir = path_join(root, "other")
+  check(fs::create_dir_all(w, other_dir) is Ok(_), "mkdir other")
+  for bad in [
+    pcli_invite_json("t1", "u2", "w1", "d1", "codex", work_dir, "gen-ok"),
+    pcli_invite_json("t1", "u1", "w2", "d1", "codex", work_dir, "gen-ok"),
+    pcli_invite_json("t1", "u1", "w1", "d2", "codex", work_dir, "gen-ok"),
+    pcli_invite_json("t1", "u1", "w1", "d1", "codex", other_dir, "gen-ok"),
+  ] {
+    match eng.task_invite("salix", bad, before_commit=hook) {
+      Err(err) => check(err.code == LOCAL_CLI_CONSENT_REQUIRED, "binding mismatch refused")
+      Ok(_) => panic("binding mismatch must fail")
+    }
+  }
+
+  // 4. start.runtime conflict & start.cwd conflict
+  match eng.task_invite("salix", pcli_invite_json("t1", "u1", "w1", "d1", "codex", work_dir, "gen-ok", start_runtime=Some("claude")), before_commit=hook) {
+    Err(err) => check(err.code == LOCAL_CLI_CONSENT_REQUIRED && err.message.contains("runtime differs"), "runtime conflict")
+    Ok(_) => panic("start.runtime conflict must fail")
+  }
+  match eng.task_invite("salix", pcli_invite_json("t1", "u1", "w1", "d1", "codex", work_dir, "gen-ok", start_cwd=Some(other_dir)), before_commit=hook) {
+    Err(err) => check(err.code == LOCAL_CLI_CONSENT_REQUIRED && err.message.contains("working directory differs"), "cwd conflict")
+    Ok(_) => panic("start.cwd conflict must fail")
+  }
+
+  // 5. Missing dir, regular file, relative path
+  for bad_dir in [path_join(root, "does-not-exist"), file_path, "relative/dir"] {
+    match eng.task_invite("salix", pcli_invite_json("t1", "u1", "w1", "d1", "codex", bad_dir, "gen-ok"), before_commit=hook) {
+      Err(err) => check(err.code == LOCAL_CLI_CONSENT_REQUIRED, "invalid dir refused: " + bad_dir)
+      Ok(_) => panic("invalid dir must fail: " + bad_dir)
+    }
+  }
+
+  // 6. Malformed payloads (proactive: true without gate, proactive_local_cli: null, array, unknown runtime, empty gen)
+  let malformed : Array[base_codec::Json] = [
+    base_codec::json_obj([
+      ("task", base_codec::json_str("t1")),
+      ("start", base_codec::json_obj([("requester", base_codec::json_str("alice")), ("proactive", base_codec::json_bool(true))])),
+    ]),
+    base_codec::json_obj([
+      ("task", base_codec::json_str("t1")),
+      ("start", base_codec::json_obj([("requester", base_codec::json_str("alice")), ("proactive_local_cli", base_codec::json_null())])),
+    ]),
+    base_codec::json_obj([
+      ("task", base_codec::json_str("t1")),
+      ("start", base_codec::json_obj([("requester", base_codec::json_str("alice")), ("proactive_local_cli", base_codec::json_arr([]))])),
+    ]),
+    pcli_invite_json("t1", "u1", "w1", "d1", "unknown_rt", work_dir, "gen-ok"),
+    pcli_invite_json("t1", "u1", "w1", "d1", "codex", work_dir, ""),
+  ]
+  for m in malformed {
+    match eng.task_invite("salix", m, before_commit=hook) {
+      Err(err) => check(err.code == LOCAL_CLI_CONSENT_REQUIRED, "malformed payload refused")
+      Ok(_) => panic("malformed payload must fail")
+    }
+  }
+
+  // 7. Expired confirmation -> refused
+  now[0] = 1060000L
+  match eng.task_invite("salix", pcli_invite_json("t1", "u1", "w1", "d1", "codex", work_dir, "gen-ok"), before_commit=hook) {
+    Err(err) => check(err.code == LOCAL_CLI_CONSENT_REQUIRED && err.message.contains("ended"), "expired refused")
+    Ok(_) => panic("expired confirmation must fail")
+  }
+
+  pcli_assert_zero_task_rows(db, "after all refusals")
+  check(hook_calls[0] == 0, "before_commit never called on any refusal")
+  let _ = eng.close()
+  let _ = fs::remove_all(w, root)
+}
+
+test "REQ-GOV-05: LocalAdmin -> task.invite E2E with path canonicalization, atomic consumption, idempotent replay, cross-task & post-leave rejection" (w : World) {
+  let root = make_tmp_dir(w)
+  let work_dir = path_join(root, "proj")
+  let sub_dir = path_join(work_dir, "sub")
+  check(fs::create_dir_all(w, sub_dir) is Ok(_), "mkdir proj/sub")
+  let real_work = match fs::canonicalize_existing(w, work_dir) {
+    Ok(p) => p
+    Err(e) => panic(e.message)
+  }
+  let equiv_dir = sub_dir + "/.."
+
+  let now = [2000000L]
+  let clock = fn() -> Int64 { now[0] }
+  let db = match TaskDb::open(w, path_join(root, "data")) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let eng = match TaskEngine::open_with_db(db, clock, noop_turn_executor()) {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  let la = match LocalAdmin::new("tok", clock, [], db=Some(db)) {
+    Ok(a) => a
+    Err(e) => panic(e)
+  }
+
+  // Enable preference, save choice with equivalent path, record confirmation with equivalent path
+  check(
+    pcli_admin_call(
+      la,
+      "PUT",
+      "/local/proactive-cli/preferences",
+      "{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"claude\",\"enabled\":true,\"revision\":0}",
+    ).status == 200,
+    "enable claude",
+  )
+  check(
+    pcli_admin_call(
+      la,
+      "PUT",
+      "/local/proactive-cli/choice",
+      "{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"claude\",\"target_dir\":" +
+      base_codec::json_stringify(base_codec::json_str(equiv_dir)) + ",\"revision\":1}",
+    ).status == 200,
+    "set choice with equiv path",
+  )
+  check(
+    pcli_admin_call(
+      la,
+      "POST",
+      "/local/proactive-cli/confirmations",
+      "{\"action_generation\":\"gen-e2e\",\"expires_at_ms\":2060000,\"remembered\":true,\"binding\":{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"claude\",\"target_dir\":" +
+      base_codec::json_stringify(base_codec::json_str(work_dir + "/")) + "}}",
+    ).status == 200,
+    "confirm with trailing slash matches remembered canonical choice",
+  )
+  check(la.confirmation_count() == 1, "1 confirmation before invite")
+
+  // Invite with another equivalent path -> succeeds, sets sessions.cwd == real_work & consumes confirmation
+  let hook_calls = [0]
+  let hook : Option[(String, Bool) -> Result[Option[String], String]] = Some(fn(_skey : String, _is_new : Bool) -> Result[Option[String], String] {
+    hook_calls[0] = hook_calls[0] + 1
+    Ok(None)
+  })
+  let res1 = match eng.dispatch(
+    "salix",
+    "task.invite",
+    pcli_invite_json("t-e2e", "u1", "w1", "d1", "claude", equiv_dir, "gen-e2e"),
+    before_invite_commit=hook,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("expected invite ok, got: " + e.message)
+  }
+  let sid1 = jget_trimmed_str(res1, "session")
+  let thread1 = jget_trimmed_str(res1, "thread")
+  check(sid1 != "" && thread1 != "", "created session and thread")
+  check(hook_calls[0] == 1, "before_commit called once")
+  let (rt1, cwd1) = pcli_session_runtime_cwd(db, sid1)
+  check(rt1 == "claude", "sessions.runtime == claude")
+  check(cwd1 == Some(real_work), "sessions.cwd == canonical work dir")
+  check(la.confirmation_count() == 0, "confirmation deleted atomically")
+  check(pcli_count(db, "proactive_local_cli_consumed") == 1, "consumed row inserted")
+
+  // Idempotent replay with same action_generation -> returns same session, no new session, no before_commit
+  let res_replay = match eng.dispatch(
+    "salix",
+    "task.invite",
+    pcli_invite_json("t-e2e", "u1", "w1", "d1", "claude", work_dir, "gen-e2e"),
+    before_invite_commit=hook,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("expected replay ok, got: " + e.message)
+  }
+  check(jget_trimmed_str(res_replay, "session") == sid1, "replay returns original session")
+  check(jget_trimmed_str(res_replay, "thread") == thread1, "replay returns original thread")
+  check(hook_calls[0] == 1, "replay does not call before_commit")
+  check(pcli_count(db, "sessions") == 1, "replay does not create second session")
+
+  // Cross-task & cross-peer & cross-binding replay -> refused
+  for bad_replay in [
+    ("salix", pcli_invite_json("t-other", "u1", "w1", "d1", "claude", work_dir, "gen-e2e")),
+    ("other-peer", pcli_invite_json("t-e2e", "u1", "w1", "d1", "claude", work_dir, "gen-e2e")),
+    ("salix", pcli_invite_json("t-e2e", "u2", "w1", "d1", "claude", work_dir, "gen-e2e")),
+  ] {
+    match eng.task_invite(bad_replay.0, bad_replay.1) {
+      Err(err) => check(err.code == LOCAL_CLI_CONSENT_REQUIRED && err.message.contains("another launch"), "cross replay refused")
+      Ok(_) => panic("cross replay must be refused")
+    }
+  }
+
+  // After task.leave removes session from thread_sessions -> replay refused
+  check(
+    eng.dispatch("salix", "task.leave", base_codec::json_obj([("task", base_codec::json_str("t-e2e"))])) is Ok(_),
+    "task.leave",
+  )
+  match eng.task_invite("salix", pcli_invite_json("t-e2e", "u1", "w1", "d1", "claude", work_dir, "gen-e2e")) {
+    Err(err) => check(err.code == LOCAL_CLI_CONSENT_REQUIRED && err.message.contains("Session is gone"), "replay after leave refused")
+    Ok(_) => panic("replay after session gone must fail")
+  }
+
+  let _ = eng.close()
+  let _ = fs::remove_all(w, root)
+}
+
+test "REQ-GOV-05: invite_id permanent refusal cache vs transient errors not cached" (w : World) {
+  let root = make_tmp_dir(w)
+  let work_dir = path_join(root, "work")
+  check(fs::create_dir_all(w, work_dir) is Ok(_), "mkdir work")
+
+  let now = [3000000L]
+  let clock = fn() -> Int64 { now[0] }
+  let db = match TaskDb::open(w, path_join(root, "data")) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let eng = match TaskEngine::open_with_db(db, clock, noop_turn_executor()) {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  let la = match LocalAdmin::new("tok", clock, [], db=Some(db)) {
+    Ok(a) => a
+    Err(e) => panic(e)
+  }
+
+  // 1. Permanent refusal (local_cli_consent_required) with invite_id is cached
+  let err1 = match eng.task_invite("salix", pcli_invite_json("t-cache", "u1", "w1", "d1", "codex", work_dir, "gen-c1", invite_id=Some("inv-perm-1"))) {
+    Err(e) => e
+    Ok(_) => panic("expected refusal")
+  }
+  check(err1.code == LOCAL_CLI_CONSENT_REQUIRED, "perm refusal code")
+  check(pcli_count(db, "task_invite_decisions") == 1, "refusal persisted")
+
+  // Now enable switch + record confirmation for gen-c1
+  check(
+    pcli_admin_call(la, "PUT", "/local/proactive-cli/preferences", "{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"codex\",\"enabled\":true,\"revision\":0}").status == 200,
+    "enable codex",
+  )
+  check(
+    pcli_admin_call(
+      la,
+      "POST",
+      "/local/proactive-cli/confirmations",
+      "{\"action_generation\":\"gen-c1\",\"expires_at_ms\":3060000,\"binding\":{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"codex\",\"target_dir\":" +
+      base_codec::json_stringify(base_codec::json_str(work_dir)) + "}}",
+    ).status == 200,
+    "confirm gen-c1",
+  )
+
+  // Retrying with the SAME invite_id hits cached refusal, does not create session or consume confirmation
+  match eng.task_invite("salix", pcli_invite_json("t-cache", "u1", "w1", "d1", "codex", work_dir, "gen-c1", invite_id=Some("inv-perm-1"))) {
+    Err(e) => check(e.message == err1.message, "cached refusal returns exact prior reason")
+    Ok(_) => panic("cached invite_id must stay refused")
+  }
+  check(pcli_count(db, "sessions") == 0, "cached refusal creates no session")
+  check(la.confirmation_count() == 1, "cached refusal does not consume confirmation")
+
+  // 2. Transient error (no_active_primary) with invite_id is NOT cached
+  match eng.task_invite("salix", pcli_invite_json("t-cache", "u1", "w1", "d1", "codex", work_dir, "gen-c1", invite_id=Some("inv-join-1"), slot=Some("helper"), join=true)) {
+    Err(e) => check(e.code == "no_active_primary", "join without primary fails transiently")
+    Ok(_) => panic("join without primary must fail")
+  }
+  check(pcli_count(db, "task_invite_decisions") == 1, "no_active_primary must not be cached")
+  check(la.confirmation_count() == 1, "no_active_primary rollback preserves confirmation")
+
+  // Create primary with a new invite_id
+  check(
+    eng.task_invite("salix", pcli_invite_json("t-cache", "u1", "w1", "d1", "codex", work_dir, "gen-c1", invite_id=Some("inv-perm-2"))) is Ok(_),
+    "new invite_id succeeds",
+  )
+
+  // Now retry the transient join invite_id with a fresh confirmation -> succeeds!
+  check(
+    pcli_admin_call(
+      la,
+      "POST",
+      "/local/proactive-cli/confirmations",
+      "{\"action_generation\":\"gen-c2\",\"expires_at_ms\":3060000,\"binding\":{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"codex\",\"target_dir\":" +
+      base_codec::json_stringify(base_codec::json_str(work_dir)) + "}}",
+    ).status == 200,
+    "confirm gen-c2",
+  )
+  check(
+    eng.task_invite("salix", pcli_invite_json("t-cache", "u1", "w1", "d1", "codex", work_dir, "gen-c2", invite_id=Some("inv-join-1"), slot=Some("helper"), join=true)) is Ok(_),
+    "retried transient invite_id succeeds once primary exists",
+  )
+
+  // 3. Transient slot_invite_pending is NOT cached
+  let uncommitted_start = base_codec::json_obj([("requester", base_codec::json_str("alice")), ("runtime", base_codec::json_str("codex"))])
+  check(
+    eng.task_invite(
+      "salix",
+      base_codec::json_obj([
+        ("task", base_codec::json_str("t-pend")),
+        ("claim_token", base_codec::json_str("ct-1")),
+        ("invite_id", base_codec::json_str("inv-holder")),
+        ("start", uncommitted_start),
+      ]),
+    ) is Ok(_),
+    "create uncommitted slot",
+  )
+  match eng.task_invite(
+    "salix",
+    base_codec::json_obj([
+      ("task", base_codec::json_str("t-pend")),
+      ("invite_id", base_codec::json_str("inv-challenger")),
+      ("start", uncommitted_start),
+    ]),
+  ) {
+    Err(e) => check(e.code == "slot_invite_pending", "slot_invite_pending returned")
+    Ok(_) => panic("expected slot_invite_pending")
+  }
+  check(pcli_count(db, "task_invite_decisions") == 1, "slot_invite_pending must not be cached")
+
+  let _ = eng.close()
+  let _ = fs::remove_all(w, root)
+}
+
+test "REQ-GOV-05: reuse mismatch refusal, reuse match atomic consume, replace, and rollback preserves confirmation" (w : World) {
+  let root = make_tmp_dir(w)
+  let dir_a = path_join(root, "dir_a")
+  let dir_b = path_join(root, "dir_b")
+  check(fs::create_dir_all(w, dir_a) is Ok(_), "mkdir dir_a")
+  check(fs::create_dir_all(w, dir_b) is Ok(_), "mkdir dir_b")
+  let real_a = match fs::canonicalize_existing(w, dir_a) { Ok(p) => p; Err(e) => panic(e.message) }
+  let real_b = match fs::canonicalize_existing(w, dir_b) { Ok(p) => p; Err(e) => panic(e.message) }
+
+  let now = [4000000L]
+  let clock = fn() -> Int64 { now[0] }
+  let db = match TaskDb::open(w, path_join(root, "data")) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let eng = match TaskEngine::open_with_db(db, clock, noop_turn_executor()) {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  let la = match LocalAdmin::new("tok", clock, [], db=Some(db)) {
+    Ok(a) => a
+    Err(e) => panic(e)
+  }
+
+  check(
+    pcli_admin_call(la, "PUT", "/local/proactive-cli/preferences", "{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"codex\",\"enabled\":true,\"revision\":0}").status == 200,
+    "enable codex",
+  )
+  check(
+    pcli_admin_call(la, "PUT", "/local/proactive-cli/preferences", "{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"claude\",\"enabled\":true,\"revision\":1}").status == 200,
+    "enable claude",
+  )
+  let confirm = fn(gen : String, rt : String, d : String) {
+    check(
+      pcli_admin_call(
+        la,
+        "POST",
+        "/local/proactive-cli/confirmations",
+        "{\"action_generation\":\"" + gen + "\",\"expires_at_ms\":4060000,\"binding\":{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"" + rt + "\",\"target_dir\":" +
+        base_codec::json_stringify(base_codec::json_str(d)) + "}}",
+      ).status == 200,
+      "confirm " + gen,
+    )
+  }
+
+  // 1. Transaction rollback (before_commit fails) must NOT consume confirmation or leave orphan rows
+  confirm("gen-rb", "codex", dir_a)
+  let failing_hook : Option[(String, Bool) -> Result[Option[String], String]] = Some(fn(_skey : String, _is_new : Bool) -> Result[Option[String], String] {
+    Err("simulated_tx_rollback")
+  })
+  match eng.task_invite("salix", pcli_invite_json("t-rb", "u1", "w1", "d1", "codex", dir_a, "gen-rb"), before_commit=failing_hook) {
+    Err(e) => check(e.message.contains("simulated_tx_rollback"), "hook error propagated")
+    Ok(_) => panic("expected rollback error")
+  }
+  pcli_assert_zero_task_rows(db, "after rollback")
+  check(la.confirmation_count() == 1, "confirmation still intact after rollback")
+
+  // Retrying same gen-rb without failing hook now succeeds and consumes it
+  let res_a = match eng.task_invite("salix", pcli_invite_json("t-rb", "u1", "w1", "d1", "codex", dir_a, "gen-rb")) {
+    Ok(v) => v
+    Err(e) => panic("retry after rollback failed: " + e.message)
+  }
+  let sid_a = jget_trimmed_str(res_a, "session")
+  check(la.confirmation_count() == 0, "gen-rb consumed on success")
+
+  // 2. Reuse (!replace) with mismatched cwd -> refused, confirmation NOT consumed, before_commit NOT called
+  confirm("gen-mismatch-dir", "codex", dir_b)
+  let hook_calls = [0]
+  let spy_hook : Option[(String, Bool) -> Result[Option[String], String]] = Some(fn(_skey : String, _is_new : Bool) -> Result[Option[String], String] {
+    hook_calls[0] = hook_calls[0] + 1
+    Ok(None)
+  })
+  match eng.task_invite("salix", pcli_invite_json("t-rb", "u1", "w1", "d1", "codex", dir_b, "gen-mismatch-dir"), before_commit=spy_hook) {
+    Err(e) => check(e.code == LOCAL_CLI_CONSENT_REQUIRED && e.message.contains("not the confirmed launch"), "reuse dir mismatch refused")
+    Ok(_) => panic("reuse dir mismatch must fail")
+  }
+  check(hook_calls[0] == 0, "before_commit not called on reuse mismatch")
+  check(la.confirmation_count() == 1, "gen-mismatch-dir not consumed")
+
+  // Reuse (!replace) with mismatched runtime -> refused
+  confirm("gen-mismatch-rt", "claude", dir_a)
+  match eng.task_invite("salix", pcli_invite_json("t-rb", "u1", "w1", "d1", "claude", dir_a, "gen-mismatch-rt"), before_commit=spy_hook) {
+    Err(e) => check(e.code == LOCAL_CLI_CONSENT_REQUIRED, "reuse runtime mismatch refused")
+    Ok(_) => panic("reuse runtime mismatch must fail")
+  }
+  check(hook_calls[0] == 0, "before_commit not called on runtime mismatch")
+
+  // 3. Reuse (!replace) with matching cwd & runtime -> reuses sid_a and consumes new generation atomically
+  confirm("gen-reuse-ok", "codex", dir_a)
+  let res_reuse = match eng.task_invite("salix", pcli_invite_json("t-rb", "u1", "w1", "d1", "codex", dir_a, "gen-reuse-ok")) {
+    Ok(v) => v
+    Err(e) => panic("reuse match failed: " + e.message)
+  }
+  check(jget_trimmed_str(res_reuse, "session") == sid_a, "reused existing session")
+  let (rt_reused, cwd_reused) = pcli_session_runtime_cwd(db, sid_a)
+  check(rt_reused == "codex" && cwd_reused == Some(real_a), "reused session keeps runtime and cwd")
+
+  // 4. replace: true with new dir_b & claude -> creates new session with dir_b & claude and consumes gen-replace
+  confirm("gen-replace", "claude", dir_b)
+  let res_rep = match eng.task_invite("salix", pcli_invite_json("t-rb", "u1", "w1", "d1", "claude", dir_b, "gen-replace", replace=true)) {
+    Ok(v) => v
+    Err(e) => panic("replace failed: " + e.message)
+  }
+  let sid_b = jget_trimmed_str(res_rep, "session")
+  check(sid_b != sid_a, "replace creates new session")
+  let (rt_b, cwd_b) = pcli_session_runtime_cwd(db, sid_b)
+  check(rt_b == "claude" && cwd_b == Some(real_b), "replaced session has new runtime and cwd")
+
+  let _ = eng.close()
+  let _ = fs::remove_all(w, root)
+}
+
+test "REQ-GOV-05: mid-invite confirmation expiry during before_commit rejects both new and reused slots" (w : World) {
+  let root = make_tmp_dir(w)
+  let work_dir = path_join(root, "work")
+  check(fs::create_dir_all(w, work_dir) is Ok(_), "mkdir work")
+
+  let now = [5000000L]
+  let clock = fn() -> Int64 { now[0] }
+  let db = match TaskDb::open(w, path_join(root, "data")) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let eng = match TaskEngine::open_with_db(db, clock, noop_turn_executor()) {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  let la = match LocalAdmin::new("tok", clock, [], db=Some(db)) {
+    Ok(a) => a
+    Err(e) => panic(e)
+  }
+
+  check(
+    pcli_admin_call(la, "PUT", "/local/proactive-cli/preferences", "{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"codex\",\"enabled\":true,\"revision\":0}").status == 200,
+    "enable codex",
+  )
+  let confirm = fn(gen : String, expires : Int64) {
+    check(
+      pcli_admin_call(
+        la,
+        "POST",
+        "/local/proactive-cli/confirmations",
+        "{\"action_generation\":\"" + gen + "\",\"expires_at_ms\":" + expires.to_string() + ",\"binding\":{\"user_id\":\"u1\",\"workspace_id\":\"w1\",\"device_id\":\"d1\",\"runtime\":\"codex\",\"target_dir\":" +
+        base_codec::json_stringify(base_codec::json_str(work_dir)) + "}}",
+      ).status == 200,
+      "confirm " + gen,
+    )
+  }
+
+  // 1. New session path: valid at prepare_local_cli (now=5000000 < 5005000), expires inside before_commit
+  confirm("gen-mid-new", 5005000L)
+  let expire_hook_new : Option[(String, Bool) -> Result[Option[String], String]] = Some(fn(_skey : String, _is_new : Bool) -> Result[Option[String], String] {
+    now[0] = 5005000L
+    Ok(None)
+  })
+  match eng.task_invite("salix", pcli_invite_json("t-mid", "u1", "w1", "d1", "codex", work_dir, "gen-mid-new"), before_commit=expire_hook_new) {
+    Err(e) => check(e.code == LOCAL_CLI_CONSENT_REQUIRED && e.message.starts_with("local_cli_consent_required:"), "mid-invite expiry refused on new session")
+    Ok(_) => panic("mid-invite expiry on new session must fail")
+  }
+  pcli_assert_zero_task_rows(db, "mid-invite expiry new session")
+
+  // 2. Establish a valid session first, then test existing-slot reuse expiring inside before_commit
+  confirm("gen-base", 5020000L)
+  let res_base = match eng.task_invite("salix", pcli_invite_json("t-mid", "u1", "w1", "d1", "codex", work_dir, "gen-base")) {
+    Ok(v) => v
+    Err(e) => panic("base invite failed: " + e.message)
+  }
+  let base_sid = jget_trimmed_str(res_base, "session")
+  check(pcli_count(db, "sessions") == 1 && pcli_count(db, "proactive_local_cli_consumed") == 1, "base session created and consumed")
+
+  confirm("gen-mid-reuse", 5010000L)
+  let expire_hook_reuse : Option[(String, Bool) -> Result[Option[String], String]] = Some(fn(_skey : String, _is_new : Bool) -> Result[Option[String], String] {
+    now[0] = 5010000L
+    Ok(None)
+  })
+  match eng.task_invite("salix", pcli_invite_json("t-mid", "u1", "w1", "d1", "codex", work_dir, "gen-mid-reuse"), before_commit=expire_hook_reuse) {
+    Err(e) => check(e.code == LOCAL_CLI_CONSENT_REQUIRED && e.message.starts_with("local_cli_consent_required:"), "mid-invite expiry refused on reuse")
+    Ok(_) => panic("mid-invite expiry on reuse must fail")
+  }
+  check(pcli_count(db, "sessions") == 1, "reuse expiry creates no new session")
+  check(pcli_count(db, "proactive_local_cli_consumed") == 1, "reuse expiry does not consume gen-mid-reuse")
+  let mut slot_sid = ""
+  let _ = db.db().each_row_args(
+    "SELECT session FROM task_session_slots WHERE slot = 'lead'",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      slot_sid = cur.str(0)
+    },
+  )
+  check(slot_sid == base_sid, "existing slot unchanged after mid-invite expiry")
+
+  let _ = eng.close()
+  let _ = fs::remove_all(w, root)
+}

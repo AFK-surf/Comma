@@ -5500,6 +5500,14 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
       |> binary_part(0, 16)
       |> Ecto.UUID.load!()
 
+    # BridgeForTeams.Repo commits for real here; a leftover active Project joins
+    # every later suite's device projection scan in this database.
+    on_exit(fn ->
+      BridgeForTeams.Repo.delete_all(
+        from(o in BridgeForTeams.Schema.Organization, where: o.id == ^bft_org_id)
+      )
+    end)
+
     BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
       id: bft_org_id,
       name: "R16 Split Org",
@@ -5706,6 +5714,14 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
       :crypto.hash(:sha256, "r17-p22-proj-#{SystemsRuntime.Proc.unique_integer([:positive])}")
       |> binary_part(0, 16)
       |> Ecto.UUID.load!()
+
+    # BridgeForTeams.Repo commits for real here; a leftover active Project joins
+    # every later suite's device projection scan in this database.
+    on_exit(fn ->
+      BridgeForTeams.Repo.delete_all(
+        from(o in BridgeForTeams.Schema.Organization, where: o.id == ^org_id)
+      )
+    end)
 
     BridgeForTeams.Repo.insert!(%BridgeForTeams.Schema.Organization{
       id: org_id,

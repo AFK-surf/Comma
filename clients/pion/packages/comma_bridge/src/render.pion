@@ -45,21 +45,6 @@ pub fn key_press_of(code : Int, mods : Int) -> Option[comma_app_state::KeyPress]
   })
 }
 
-// The content panel's router: comma_app's own (`route_page`, the task's conversation from the model, `ChatLoaded`),
-// Home with the model's Router chat as it streams, given the window's width for its deck's first width.
-fn Bridge::route_page(self : Bridge, inner : view::View, f : comma_app::Frame) -> Unit {
-  let m = self.model
-  let home = fn() { match m.route.get() { comma_app_state::Route::Home | comma_app_state::Route::Chat(_) => true; _ => false } }
-  inner.show(home, fn(v : view::View) -> Unit {
-    let _ = v.fill()
-    comma_app::home_page(v, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true)
-  })
-  inner.show(fn() { !home() }, fn(v : view::View) -> Unit {
-    let _ = v.fill()
-    comma_app::route_page(v, f)
-  })
-}
-
 // What the person did on the pages, as the model shows it, crosses to the core through the model's `rev` (one more
 // after each `dispatch`): every change, including those a page makes with no effect (a Drive file previewed, the
 // Inbox's marks, a row deleted, its next page), reaches `Bridge::from_model` without the bridge naming the signals it
@@ -74,8 +59,11 @@ pub fn Bridge::follow_model(self : Bridge, root : view::View) -> Unit {
   let m = self.model
   root.reacts(fn() { m.rev.get() }, fn(rev : Int) { if rev != b.rev_seen { hostapi::request_frame() } }, at_start=false)
   root.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) -> Unit {
-    if front && signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home {
-      m.act(comma_app_state::AppAction::RevisitRecommendations)
+    if front {
+      if signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home {
+        m.act(comma_app_state::AppAction::RevisitRecommendations)
+      }
+      b.refresh_team_usage_on_focus()
     }
   }, at_start=false)
   let _ = ui::on_before_frame(fn() {
@@ -87,7 +75,7 @@ pub fn Bridge::follow_model(self : Bridge, root : view::View) -> Unit {
 
 // The whole app in `root`: comma_app's sign-in page while signed out, else its frame with the router above, Settings
 // over it; the window's size, keys and moments told to the model.
-pub fn render_app(root : view::View, b : Bridge) -> Unit {
+pub fn render_app(root : view::View, b : Bridge, show_history~ : Bool = true) -> Unit {
   let m = b.model
   b.sync()
   comma_app::task_intent.provide(root, view::Live::Is(Some(fn(id : String, over : Bool) {
@@ -103,9 +91,21 @@ pub fn render_app(root : view::View, b : Bridge) -> Unit {
     let _ = v.fill()
     comma_app::login_page(v, m, layer~)
   })
+  // Defensive desktop/Web normalization: Route::Chat(id) is mobile's Home-sheet variant; desktop/Web always renders
+  // Task detail on Route::Tasks(view, filter, Some(id)) so nav, sidebar and shell slot stay unified.
+  root.reacts(fn() { m.route.get() }, fn(r : comma_app_state::Route) -> Unit {
+    match r {
+      comma_app_state::Route::Chat(_) =>
+        match r.open_task_id() {
+          Some(tid) => m.open_task_detail(tid)
+          None => m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+        }
+      _ => ()
+    }
+  })
   root.show(fn() { m.route.get() != comma_app_state::Route::Login }, fn(v : view::View) -> Unit {
     let _ = v.fill()
-    comma_app::app_frame(v, m, fn(inner : view::View, f : comma_app::Frame) { b.route_page(inner, f) }, traffic_lights=b.ports.traffic_lights, layer~)
+    comma_app::app_frame(v, m, comma_app::route_page, traffic_lights=b.ports.traffic_lights, show_history~, layer~)
   })
   b.follow_model(root)
   // (the window's size: the rail and Home's folds; a resize settles after its quiet period)

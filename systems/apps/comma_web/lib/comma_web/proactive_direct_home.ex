@@ -15,6 +15,9 @@ defmodule CommaWeb.ProactiveDirectHome do
   - kill switch disabled (`:proactive_direct_home_enabled` set to `false`)
   - unverified / non-fast-pass `code` pool matters
   - untrusted / junk-folder matters (`ProactiveTrust.untrusted?/1`)
+  - human moments (`ProactiveMoment.moment?/1`: celebrations, relief,
+    transitions, loved-one heads-ups, portrait delights), so the Home Router
+    can craft natural human tone and optional greeting cards
   - blank screening message (before adding the source link)
   - Gate 1: owner message arrived in Home after the screening history snapshot
     (checked both pre-route and atomically inside `ConversationActor`)
@@ -96,6 +99,9 @@ defmodule CommaWeb.ProactiveDirectHome do
 
       ProactiveTrust.untrusted?(item) ->
         {:router, :untrusted_junk}
+
+      CommaWeb.ProactiveMoment.moment?(item) ->
+        {:router, :human_moment}
 
       blank_binary?(message) ->
         {:router, :empty_message}
@@ -262,6 +268,7 @@ defmodule CommaWeb.ProactiveDirectHome do
     not ProactiveTrust.untrusted?(item) and
       not Enum.any?(members, &code_pool?/1) and
       not Enum.any?(members, &prep_item?/1) and
+      not Enum.any?(members, &CommaWeb.ProactiveMoment.moment?/1) and
       not Enum.any?(members, &(is_map(&1) and &1["relationship"] == "mentions_your_work")) and
       decision != "signal" and
       role not in ~w(reference someday calendar waiting) and
@@ -588,12 +595,10 @@ defmodule CommaWeb.ProactiveDirectHome do
       "`repo` is sandbox-only), and `source_message_id`; then call " <>
       "proactive.act to mark handled. When the owner taps a pure ownership confirmation with no " <>
       "concrete grounded option (\"是我的，帮我跟进\" / \"Yes, help me follow up\"), follow up " <>
-      "directly (`proactive.act` `draft` or reply) without guessing among hidden targets. If the " <>
-      "owner replies to mark handled, snooze, or dismiss this reminder, call proactive.act " <>
-      "directly with key and generation above; if they ask to mute, downgrade to daily brief, or " <>
-      "unmute this channel, repo, sender, or site, call proactive.act with action \"scope_rule\", " <>
-      "key set to scope.key, scope_mode (\"muted\", \"brief_only\", or \"clear\"), and title set " <>
-      "to scope.label. Member timezone is #{tz}."
+      "directly (`proactive.act` `draft` or reply) without guessing among hidden targets. Use handled " <>
+      "only for that action or explicit completion. For a preference use scope_rule with " <>
+      "scope.key and scope_mode (muted, brief_only or clear). If also asked to put away " <>
+      "the quoted card, use dismiss after the rule succeeds. Member timezone is #{tz}."
   end
 
   defp code_pool?(item) when is_map(item) do

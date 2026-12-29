@@ -8,6 +8,7 @@ import {
   LodImageCache,
   REVEAL_ANIM_DURATION_MS,
   REVEAL_REDUCED_MOTION_FADE_MS,
+  SKELETON_MODE,
   skeletonRenderSize,
   skeletonSeed,
   WhiteboardEngine,
@@ -259,6 +260,41 @@ describe("whiteboard skeleton shader", () => {
     expect(skeletonRenderSize(400, 225, 2, 0)).toEqual({ drawW: 192, drawH: 108 });
     expect(skeletonRenderSize(400, 225, 2, 1)).toEqual({ drawW: 768, drawH: 432 });
     expect(skeletonRenderSize(60, 40, 1, 0)).toEqual({ drawW: 60, drawH: 40 });
+  });
+
+  it("renders a video's card once per device pixel across, within the atlas", () => {
+    // The ribs run up and down: an eighth of the height carries all there is along them.
+    expect(skeletonRenderSize(320, 180, 2, SKELETON_MODE.video)).toEqual({
+      drawW: 640,
+      drawH: 45,
+    });
+    for (const [w, h, dpr] of [
+      [480, 270, 3],
+      [200, 2000, 3],
+      [0, 0, 1],
+    ] as const) {
+      const { drawW, drawH } = skeletonRenderSize(w, h, dpr, SKELETON_MODE.video);
+      expect(Math.min(drawW, drawH)).toBeGreaterThanOrEqual(1);
+      expect(Math.max(drawW, drawH)).toBeLessThanOrEqual(768);
+    }
+  });
+
+  it("paints a card on the canvas the page shows, no larger than what it renders", () => {
+    vi.stubGlobal("Image", InstantImage);
+    const { canvas, counts } = fakeGl();
+    const shader = new WhiteboardSkeletonShader({
+      canvas,
+      createCanvas: () => canvas,
+    });
+    const card = params({ dpr: 2, h: 180, mode: SKELETON_MODE.video, w: 320 });
+    for (let i = 0; i < 3; i += 1) {
+      expect(shader.paint({ ...card, nowMs: i * 16 }, "#EFEFF2", false)).toBe(true);
+    }
+    expect([canvas.width, canvas.height]).toEqual([640, 45]);
+    expect(counts.drawArrays).toBe(3);
+    expect(counts.widthSets).toBe(1);
+    shader.dispose();
+    expect(shader.paint(card, "#EFEFF2", false)).toBe(false);
   });
 
   it("falls back to Canvas2D without WebGL, still and unchanged in time under Reduce Motion", () => {

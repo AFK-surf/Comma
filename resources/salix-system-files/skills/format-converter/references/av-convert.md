@@ -11,8 +11,8 @@ ffmpeg -i input.ext [options] output.ext
 ## Common Video Conversions
 
 ```bash
-# MP4 (H.264) - universal compatibility
-ffmpeg -i input.mkv -c:v libx264 -crf 23 -preset medium -c:a aac -b:a 192k output.mp4
+# MP4 (H.264) - universal compatibility (iOS, Safari, Android, desktop)
+ffmpeg -i input.mkv -c:v libx264 -crf 23 -preset medium -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart output.mp4
 
 # WebM (VP9) - web optimized
 ffmpeg -i input.mp4 -c:v libvpx-vp9 -crf 30 -b:v 0 -c:a libopus -b:a 128k output.webm

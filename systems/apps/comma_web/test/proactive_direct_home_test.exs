@@ -2105,18 +2105,37 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
              end)
     end
 
+    @tag :boundary
+    test "muted unposted recovery retires the reservation and clear cannot replay it", c do
+      recover_crash(c, true)
+    end
+
     test "ProactiveCheck.consume recovers crashed pending and post-commit direct_home without duplicate Home posts or lost fallback",
          c do
+      recover_crash(c, false)
+    end
+
+    @tag :slice2_r2
+    test "a delayed recovery enqueue cannot replay a notification from before clear", c do
+      recover_crash(c, false, true)
+    end
+
+    defp recover_crash(c, muted?, clear_before_recovery? \\ false) do
       group = c.workspace["default_group_id"]
       assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
       assert :ok = ProactiveUnreadFallback.ensure_read_baseline(c.workspace)
 
       # 1) Crash after reserve (pending command saved, Home message not yet posted).
       item1 =
-        insert_pending_item!(c.profile, "slack", "https://team.slack.com/archives/C9/p8001", %{
-          "title" => "Crash point 1",
-          "relationship" => "mentioned_you"
-        })
+        insert_pending_item!(
+          c.profile,
+          "slack",
+          "https://team.slack.com/archives/C00999999/p8001",
+          %{
+            "title" => "Crash point 1",
+            "relationship" => "mentioned_you"
+          }
+        )
 
       ref1 =
         CommaWeb.ProactiveRoutine.reference(
@@ -2145,6 +2164,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         "account_id" => item1["sourceId"],
         "thread_id" => ref1["source_ref"],
         "message_id" => ref1["observation_id"],
+        "source_url" => item1["url"],
         "subject" => "Crash point 1",
         "text" => "断点一恢复直发。",
         "direct_home" => %{
@@ -2168,6 +2188,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         "account_id" => item1["sourceId"],
         "thread_id" => ref1["source_ref"],
         "message_id" => ref1["observation_id"],
+        "source_url" => item1["url"],
         "subject" => "Crash point 1",
         "generation" => 1,
         "state" => "active",
@@ -2187,22 +2208,56 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                  Map.put(existing0, key1, pending_entry1)
                )
 
-      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
-      assert [job1] = fallback_jobs()
-      assert job1.state == "available"
-      assert :ok = ProactiveUnreadFallback.perform(job1)
-      settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => "断点一恢复直发。"}})
+      rule = fn mode ->
+        Proactive.act(
+          %{
+            "action" => "scope_rule",
+            "scope_mode" => mode,
+            "key" => "slack_channel:C00999999",
+            "request_id" => "recovery-" <> mode
+          },
+          c.ctx
+        )
+      end
 
-      assert Repo.get!(MemberSourceItem, item1["id"]).attention["outcome"] == "routed"
+      if muted? do
+        assert {:ok, _} = rule.("muted")
+        assert {:ok, _} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+        assert fallback_jobs() == []
+        {:ok, held} = Conversations.get_group_conversation_record(group, c.home)
+        assert %{"state" => "quiet"} = entry = MailInteraction.entries(held)[key1]
+        refute entry["pending"]
+        refute entry["home_message_id"]
+        assert Repo.get!(MemberSourceItem, item1["id"]).attention["outcome"] == "quiet"
+        assert {:ok, _} = rule.("clear")
+        assert {:ok, :idle} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+        assert fallback_jobs() == []
+        {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
+        refute Enum.any?(messages, &(get_in(&1, ["metadata", "mail_source"]) == key1))
+        SystemsClock.advance(1)
+      else
+        assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+        assert [job1] = fallback_jobs()
+        assert job1.state == "available"
+        assert :ok = ProactiveUnreadFallback.perform(job1)
+        settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => "断点一恢复直发。"}})
+
+        assert Repo.get!(MemberSourceItem, item1["id"]).attention["outcome"] == "routed"
+      end
 
       # 2) Crash AFTER finalize cleared pending, BEFORE fallback enqueue & BEFORE source settle:
       Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveUnreadFallback"))
 
       item2 =
-        insert_pending_item!(c.profile, "slack", "https://team.slack.com/archives/C9/p8002", %{
-          "title" => "Crash point 2",
-          "relationship" => "mentioned_you"
-        })
+        insert_pending_item!(
+          c.profile,
+          "slack",
+          "https://team.slack.com/archives/C00999999/p8002",
+          %{
+            "title" => "Crash point 2",
+            "relationship" => "mentioned_you"
+          }
+        )
 
       ref2 =
         CommaWeb.ProactiveRoutine.reference(
@@ -2237,6 +2292,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                    "account_id" => item2["sourceId"],
                    "thread_id" => ref2["source_ref"],
                    "message_id" => ref2["observation_id"],
+                   "source_url" => item2["url"],
                    "subject" => "Crash point 2",
                    "text" => "断点二补队直发。",
                    "direct_home" => %{
@@ -2253,12 +2309,26 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                  }
                )
 
+      if clear_before_recovery? do
+        assert {:ok, _} = rule.("muted")
+        SystemsClock.advance(1)
+        assert {:ok, _} = rule.("clear")
+        SystemsClock.advance(1)
+      end
+
       assert fallback_jobs() == []
       assert {:ok, :idle} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
       assert [job2] = fallback_jobs()
       assert job2.state == "available"
       assert :ok = ProactiveUnreadFallback.perform(job2)
-      settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => "断点二补队直发。"}})
+
+      if clear_before_recovery? do
+        settle()
+        refute_received {:telegram_sent, _}
+      else
+        settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => "断点二补队直发。"}})
+      end
+
       assert Repo.get!(MemberSourceItem, item2["id"]).attention["outcome"] == "routed_earlier"
     end
 
@@ -3161,6 +3231,37 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert outcome(second) == "duplicate"
     end
 
+    @tag :slice2_r1
+    test "replaying reserved close advice after mute finishes resolution without a Router wake",
+         c do
+      put_entries(c, %{})
+      assert {:ok, _} = send_command(c, direct_reservation(c).cmd)
+      {:ok, conv} = Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+
+      cmd = %{
+        "action" => "close_advice",
+        "key" => c.key,
+        "generation" => 1,
+        "request_id" => "resolved",
+        "text" => "Merged",
+        "resolution" => %{"kind" => "resolved"}
+      }
+
+      now = SystemsClock.system_time(:millisecond)
+      reserved = MailInteraction.reserve(conv, c.user["id"], cmd, now, now)
+      put_reservation(c, c.key, MailInteraction.raw_entry(reserved, c.key))
+
+      mute_pending(c)
+
+      assert {:ok, _} = send_command(c, cmd)
+      entry = current_entry(c)
+      assert entry["state"] == "handled"
+      assert entry["generation"] == 2
+      refute entry["pending"]
+      {:ok, messages} = Conversations.list_group_conversation_messages(c.ctx.group_id, c.home)
+      refute Enum.any?(messages, &(&1["metadata"]["event_type"] == "mail.close_advice"))
+    end
+
     for action <- ~w(handled close_advice) do
       @tag :pending_close
       test "retry finishes a reserved #{action} after the final write fails", c do
@@ -3392,6 +3493,265 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         c.entry,
         mode
       )
+    end
+
+    defp mute_pending(c, key \\ "github_repo:example/project") do
+      assert {:ok, _} =
+               Proactive.act(
+                 %{
+                   "action" => "scope_rule",
+                   "key" => key,
+                   "scope_mode" => "muted",
+                   "request_id" => "mute"
+                 },
+                 c.ctx
+               )
+    end
+
+    defp pending_check(c, path, earlier?) do
+      put_entries(c, %{})
+      a = if path == :home, do: direct_reservation(c), else: c
+
+      pending =
+        if earlier? do
+          assert {:ok, _} = send_command(a, a.cmd)
+          advance_to_b(a, 1)
+          reservation(a, a.item, %{"generation" => 2, "direct_home" => a.cmd["direct_home"]})
+        else
+          a
+        end
+
+      put_reservation(c, pending.key, pending.entry)
+      pending
+    end
+
+    for path <- [:home, :router], caller <- [:check, :legacy] do
+      @tag :mixed_recovery
+      test "a #{caller} retry leaves an unsent muted #{path} for a quiet-aware worker", c do
+        a = pending_check(c, unquote(path), false)
+        mute_pending(a)
+        before = history(a)
+
+        request =
+          case unquote(caller) do
+            :check -> %{internal_check_entry: a.entry, mode: :retry}
+            :legacy -> %{internal_pending_present: {a.entry, :retry}}
+          end
+
+        assert {:error, :delivery_state_unknown} = send_command(a, request)
+        assert current_entry(a) == a.entry
+        assert outcome(a) == nil
+        assert history(a) == before
+
+        assert {[], [], [], _} = recover_views(a, [check_item(a)])
+        assert current_entry(a)["state"] == "quiet"
+        refute current_entry(a)["pending"]
+        assert outcome(a) == "quiet"
+        assert history(a) == before
+      end
+    end
+
+    for path <- [:home, :router], earlier? <- [false, true] do
+      @tag :scope_recovery
+      test "a #{path} retry sends only without earlier evidence (earlier #{earlier?})", c do
+        a = pending_check(c, unquote(path), unquote(earlier?))
+        before = history(a)
+        assert {[_], [], [], _} = recover_views(a, [check_item(a)])
+        refute current_entry(a)["pending"]
+
+        if unquote(earlier?) do
+          assert outcome(a) == "routed_earlier"
+          assert history(a) == before
+        else
+          assert outcome(a) == "routed"
+          assert [_] = deliveries(a)
+        end
+      end
+
+      @tag :scope_recovery
+      test "mute respects #{path} evidence from an earlier generation (#{earlier?})", c do
+        a = pending_check(c, unquote(path), unquote(earlier?))
+        mute_pending(a)
+        before = history(a)
+        assert {:ok, unquote(earlier?)} = reconcile(a, :probe)
+        assert current_entry(a) == a.entry
+
+        if unquote(earlier?) do
+          assert {:error, :delivery_state_unknown} =
+                   send_command(a, %{internal_pending_present: {a.entry, :retry}})
+
+          assert current_entry(a) == a.entry
+          assert {[_], [], [], _} = recover_views(a, [check_item(a)])
+          assert outcome(a) == "routed_earlier"
+          assert current_entry(a)["covered_by"]["generation"] == 1
+        else
+          assert {:ok, false} = reconcile(a, :cover_only)
+          assert current_entry(a) == a.entry
+          assert {[], [], [], _} = recover_views(a, [check_item(a)])
+          assert outcome(a) == "quiet"
+
+          assert current_entry(a)["decision"] == %{
+                   "decision" => "quiet",
+                   "reason" => "scope_rule"
+                 }
+        end
+
+        refute current_entry(a)["pending"]
+        assert history(a) == before
+      end
+
+      @tag :scope_recovery
+      test "global off preserves #{path} delivery evidence (earlier #{earlier?})", c do
+        a = pending_check(c, unquote(path), unquote(earlier?))
+
+        assert {:ok, _} =
+                 ConversationServer.configure_proactive(
+                   a.ctx.group_id,
+                   a.home,
+                   a.user["id"],
+                   false,
+                   "disable-recovery"
+                 )
+
+        before = history(a)
+        assert {:ok, :off} = consume_copies(a)
+        assert current_entry(a) == a.entry
+
+        if unquote(earlier?) do
+          assert {:error, {:already_presented, %{"generation" => 1}}} =
+                   reconcile(a, :retry_with_quiet)
+
+          refute current_entry(a)["pending"]
+        else
+          assert {:error, :proactive_disabled} = reconcile(a, :retry_with_quiet)
+          assert current_entry(a) == a.entry
+        end
+
+        assert history(a) == before
+      end
+
+      @tag :scope_recovery
+      test "explicit resolution closes a muted #{path} reservation (earlier #{earlier?})", c do
+        a = pending_check(c, unquote(path), unquote(earlier?))
+        mute_pending(a)
+        before = history(a)
+        {:ok, conv} = Conversations.get_group_conversation_record(a.ctx.group_id, a.home)
+        assert {:ok, :quiet} = resolve_item(%{a | snapshot: conv})
+        assert_resolved(a)
+        assert_closed_check(a)
+        assert history(a) == before
+      end
+    end
+
+    defp assert_closed_check(a) do
+      entry = current_entry(a)
+      assert entry["state"] == "handled"
+      assert entry["resolution"]["kind"] == "resolved"
+      assert entry["generation"] == a.entry["generation"] + 1
+      refute entry["pending"]
+      refute entry["home_message_id"]
+      refute entry["covered_by"]
+    end
+
+    for path <- [:home, :router] do
+      @tag :scope_recovery
+      test "handling a covered #{path} check clears its earlier delivery reference", c do
+        a = pending_check(c, unquote(path), true)
+        mute_pending(a)
+        assert {:error, {:already_presented, _}} = reconcile(a, :retry_with_quiet)
+        assert current_entry(a)["covered_by"]["generation"] == 1
+        {before, []} = history(a)
+
+        assert {:ok, _} =
+                 send_command(a, %{
+                   "action" => "handled",
+                   "key" => a.key,
+                   "request_id" => "resolve-covered",
+                   "generation" => a.entry["generation"],
+                   "resolution" => %{"kind" => "resolved"}
+                 })
+
+        assert_closed_check(a)
+        {messages, []} = history(a)
+        assert Enum.drop(messages, -1) == before
+        event = List.last(messages)
+        assert event["metadata"]["event_type"] == "mail.handled"
+        refute event["agent_input"]
+      end
+    end
+
+    for earlier? <- [true, false], close? <- [true, false] do
+      @tag :scope_recovery
+      test "mute repairs partial Home context (earlier Router #{earlier?}, close #{close?})", c do
+        {a, msg} = if unquote(earlier?), do: partial_after_router(c), else: partial_home(c)
+        mute_pending(a)
+        {before, []} = history(a)
+
+        if unquote(close?) do
+          assert {:ok, _} = reconcile(a, %{"kind" => "resolved"})
+          assert_closed_check(a)
+        else
+          assert {[_], [], [], _} = recover_views(a, [check_item(a)])
+          assert outcome(a) == unquote(if earlier?, do: "routed_earlier", else: "routed")
+        end
+
+        refute current_entry(a)["pending"]
+        {messages, jobs} = history(a)
+
+        if unquote(earlier? or close?) do
+          assert jobs == []
+        else
+          assert [job] = jobs
+          assert job.args["notify_request_id"] == "direct:" <> msg["message_id"]
+
+          assert :ok =
+                   ProactiveUnreadFallback.deliver(job.args,
+                     dispatch: fn _, _, _, _ -> flunk("muted fallback") end
+                   )
+        end
+
+        assert Enum.drop(messages, -1) == before
+        assert List.last(messages)["metadata"]["home_message_id"] == msg["message_id"]
+      end
+    end
+
+    @tag :scope_recovery
+    test "quiet copies do not count as sent or suppress each other as duplicates", c do
+      {a, b} = copies(c)
+      scope = %{"key" => "mail_sender:sales@example.org", "label" => "sales@example.org"}
+
+      a =
+        reservation(c, a.item, %{
+          "scope" => scope,
+          "direct_home" => direct_reservation(a).cmd["direct_home"]
+        })
+
+      b = reservation(c, b.item, %{"scope" => scope})
+      put_entries(c, %{a.key => a.entry, b.key => b.entry})
+      mute_pending(c, scope["key"])
+      before = history(c)
+      assert {[], [], [], _} = recover_views(c, [check_item(a), check_item(b)])
+
+      for copy <- [a, b] do
+        assert outcome(copy) == "quiet"
+        assert current_entry(copy)["state"] == "quiet"
+        refute current_entry(copy)["pending"]
+      end
+
+      assert history(c) == before
+    end
+
+    for pool <- ~w(code prep) do
+      @tag :scope_recovery
+      test "mute still permits a reserved #{pool} retry", c do
+        put_entries(c, %{})
+        a = reservation(c, c.item, %{"pool" => unquote(pool)})
+        put_reservation(a, a.key, a.entry)
+        mute_pending(a)
+        assert {[_], [], [], _} = recover_views(a, [check_item(a)])
+        assert outcome(a) == "routed"
+        assert [_] = presentations(a)
+      end
     end
 
     defp append_reserved_home(c) do

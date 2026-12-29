@@ -31,13 +31,51 @@ defmodule SalixAgent.MediaResolver do
   def generation_configured?(%{
         "provider" => p,
         "model" => m,
-        "provider_config" => %{"base_url" => b}
-      }),
-      do:
-        String.trim(to_string(p)) != "" and String.trim(to_string(m)) != "" and
-          String.trim(to_string(b)) != ""
+        "provider_config" => %{"base_url" => b} = pc
+      })
+      when is_binary(p) and is_binary(m) and is_binary(b) do
+    String.trim(p) != "" and String.trim(m) != "" and String.trim(b) != "" and
+      (is_nil(pc["api_key"]) or is_binary(pc["api_key"])) and
+      (is_nil(pc["api_key_env"]) or is_binary(pc["api_key_env"]))
+  end
 
   def generation_configured?(_), do: false
+
+  @doc """
+  Resolves the effective image generation config for a specific whiteboard
+  image op (`remove_bg`, `upscale`, `quick_edit`, `split_layers`,
+  `split_layers_foreground`, `split_layers_background`), falling back to
+  `image_ops_config["split_layers"]` for layer sub-actions and finally to the
+  agent's default `image_config`.
+  """
+  @spec image_op_config(map() | nil, String.t() | nil) :: map()
+  def image_op_config(%{} = media, action) when is_binary(action) do
+    ops =
+      case media["image_ops_config"] do
+        %{} = map -> map
+        _ -> %{}
+      end
+
+    candidates =
+      case action do
+        sub when sub in ["split_layers_foreground", "split_layers_background"] ->
+          [ops[sub], ops["split_layers"], media["image_config"]]
+
+        _ ->
+          [ops[action], media["image_config"]]
+      end
+
+    Enum.find(candidates, %{}, &generation_configured?/1)
+  end
+
+  def image_op_config(%{} = media, _action) do
+    case media["image_config"] do
+      %{} = cfg -> cfg
+      _ -> %{}
+    end
+  end
+
+  def image_op_config(_media, _action), do: %{}
 
   @doc """
   Does this agent's template declare a model that accepts native image input?

@@ -65,3 +65,81 @@ test "settings slider field: pointer drag on a signal-backed slider commits on r
   debug_assert(saved.untracked() > 60, "expected dragged saved value > 60, got \{saved.untracked()}")
   t.dispose()
 }
+
+test "settings slider field: overscroll past 0% and 100% stays within bounded elastic shift and rebounds cleanly" {
+  let saved : signals::Signal[Int] = signals::signal(50)
+  let commits : Array[Double] = []
+  let t = signal_backed_slider_case(saved, commits)
+  t.run_shown(50.0)
+  let rest = t.get(view::Role::Slider, label="Transparency").rect
+  let mid_x = rest.0 + rest.2 * 0.5
+  let mid_y = rest.1 + rest.3 * 0.5
+
+  // Drag far below 0% (x = -200): slider shifts slightly left (<= 12px) and stays in viewport.
+  t.press_at(mid_x, mid_y)
+  t.run_shown(16.0)
+  t.move_to(-200.0, mid_y)
+  t.run_shown(16.0)
+  let lo = t.get(view::Role::Slider, label="Transparency").rect
+  let dx_lo = lo.0 - rest.0
+  debug_assert(dx_lo < -0.5 && dx_lo.abs() <= 12.0, "expected bounded negative overscroll shift in (-12, -0.5) px, got \{dx_lo}")
+  debug_assert(lo.0 + lo.2 > rest.0, "slider must not fly out of viewport on low overscroll: lo=\{lo.0}+\{lo.2}, rest=\{rest.0}+\{rest.2}")
+
+  // Repeated move at the same overscroll coordinate must not oscillate due to shift feedback.
+  t.move_to(-200.0, mid_y)
+  t.run_shown(16.0)
+  let lo2 = t.get(view::Role::Slider, label="Transparency").rect
+  debug_assert((lo2.0 - lo.0).abs() <= 0.1, "overscroll shift must remain stable without feedback jitter: \{lo.0} -> \{lo2.0}")
+
+  // Release past 0% rebounds smoothly to rest and commits 0.
+  t.release(-200.0, mid_y)
+  t.run_shown(600.0)
+  let after_lo = t.get(view::Role::Slider, label="Transparency").rect
+  debug_assert((after_lo.0 - rest.0).abs() <= 0.1, "expected slider to rebound to rest.0=\{rest.0}, got \{after_lo.0}")
+  debug_assert(saved.untracked() == 0, "expected low overscroll commit to be 0, got \{saved.untracked()}")
+
+  // Drag far above 100% (x = 600): slider shifts slightly right (<= 12px) and stays in viewport.
+  t.press_at(mid_x, mid_y)
+  t.run_shown(16.0)
+  t.move_to(600.0, mid_y)
+  t.run_shown(16.0)
+  let hi = t.get(view::Role::Slider, label="Transparency").rect
+  let dx_hi = hi.0 - rest.0
+  debug_assert(dx_hi > 0.5 && dx_hi <= 12.0, "expected bounded positive overscroll shift in (0.5, 12) px, got \{dx_hi}")
+  debug_assert(hi.0 < rest.0 + rest.2, "slider must not fly out of viewport on high overscroll: hi=\{hi.0}+\{hi.2}, rest=\{rest.0}+\{rest.2}")
+
+  // Release past 100% rebounds smoothly to rest and commits 100.
+  t.release(600.0, mid_y)
+  t.run_shown(600.0)
+  let after_hi = t.get(view::Role::Slider, label="Transparency").rect
+  debug_assert((after_hi.0 - rest.0).abs() <= 0.1, "expected slider to rebound to rest.0=\{rest.0}, got \{after_hi.0}")
+  debug_assert(saved.untracked() == 100, "expected high overscroll commit to be 100, got \{saved.untracked()}")
+  t.dispose()
+}
+
+test "settings slider field: fast mid-track release at non-integer value causes zero overscroll shift" {
+  let saved : signals::Signal[Int] = signals::signal(20)
+  let commits : Array[Double] = []
+  let t = signal_backed_slider_case(saved, commits)
+  t.run_shown(50.0)
+  let rest = t.get(view::Role::Slider, label="Transparency").rect
+  let w = rest.2
+  let mid_y = rest.1 + rest.3 * 0.5
+  let start_x = rest.0 + w * 0.2
+  let target_x = rest.0 + w * 0.504
+
+  // Fast drag within [least, most] ending at a fractional value (50.4%) and immediate release.
+  t.press_at(start_x, mid_y)
+  t.run_shown(16.0)
+  t.move_to(target_x, mid_y)
+  t.run_shown(16.0)
+  t.release(target_x, mid_y)
+
+  for step_ms in [16.0, 16.0, 32.0, 64.0, 128.0, 300.0] {
+    t.run_shown(step_ms)
+    let cur = t.get(view::Role::Slider, label="Transparency").rect
+    debug_assert((cur.0 - rest.0).abs() <= 0.01, "mid-track release must not trigger horizontal overscroll shift: dx=\{cur.0 - rest.0}")
+  }
+  debug_assert(saved.untracked() == 50, "expected mid-track commit to be 50, got \{saved.untracked()}")
+  t.dispose()
+}

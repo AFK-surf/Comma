@@ -167,13 +167,11 @@ pub fn new_task_dialog(f : Frame) -> Unit {
       // menus do: the modal holds the presses and what is read out, so a menu in the frame's layer could not be reached)
       let menus = comma_ui::Layer::new()
       let mf = Frame::{ layer: menus, model: m }
-      comma_ui::escape_closes(s, fn() { open.get() }, close)
-      let e = comma_ui::opening(s, fn() { open.get() }, comma_tokens::ms_dialog_enter, comma_tokens::ms_dialog_exit)
-      let _ = s.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::By(fn() { (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, ui::window_size_now().1 * composer_dialog_foot) })).modal(view::Live::Is(true))
-      // (the scrim: alpha-black-10, dark alpha-black-30; a press on it closes)
-      let _ = headless::button(s, fn() { msg("common_close") }, fn(_v : view::View) { close() }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
-        let _ = c.over(view::Live::Is(true)).ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_alpha_black30 } else { comma_tokens::palette_alpha_black10 } })).alpha(view::Live::By(fn() { e.shown(c) }))
-      })
+      let is_open = fn() { open.get() }
+      comma_ui::escape_closes(s, is_open, close)
+      let e = comma_ui::modal_opening(s, is_open)
+      let _ = s.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::By(fn() { (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, ui::window_size_now().1 * composer_dialog_foot) })).modal(view::Live::By(is_open))
+      comma_ui::modal_scrim_node(s, e, is_open, true, close, label=fn() { msg("common_close") })
       let p = s.box(fn(_ : view::View) -> Unit { () })
       comma_ui::layer_node(s, menus)
       comma_ui::provide_modal_layer(s, menus.node())
@@ -182,14 +180,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
         let shell_pad = comma_tokens::space_md + comma_tokens::border_width_0_5
         let _ = p.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(comma_tokens::dialog_width_compose))).max_width(view::Live::Is(Some(comma_tokens::dialog_width_compose)), within=true).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((shell_pad, shell_pad, shell_pad, shell_pad)))
         .says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=if together() { msg("people_task_together") } else if asking() { msg("station_task_new_request") } else { msg("station_task_new") })) }))
-        comma_ui::face(p, fn() { comma_tokens::radius_3xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
-        // (coming in and leaving, the card and all it holds fade as one with its scale (Dialog.tsx `fade-in
-        // zoom-in-[0.97]` / `fade-out zoom-out-[0.97]` on the Modal, a group's opacity as CSS `opacity` is), as
-        // Settings' card does: never a whole white card ahead of its words nor its words gone ahead of an empty card;
-        // while it leaves it takes no press)
-        let _ = p.on_press(fn() { () }).scale(view::Live::By(fn() { 0.97 + 0.03 * e.shown(p) }))
-        .group_alpha(view::Live::By(fn() { nt_card_alpha(e.shown(p)) }))
-        .presses(view::Live::By(fn() { open.get() }))
+        comma_ui::modal_surface_look(p, e, is_open, comma_tokens::radius_3xl, fn() { comma_ui::colors().bg_secondary }, fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
         // (⌘↵, Ctrl+↵ elsewhere, from the message or any control inside the window: `submitOnModEnter`)
         let _ = p.on_key(fn(k : view::Key) -> Bool {
           if k.code == ui::key_enter && !field.composing() && (!ui::field_has_focus() || field.focused()) && (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) {
@@ -588,7 +579,7 @@ fn kept_while[T](live : () -> Bool, now : () -> T) -> () -> T {
 /// dialog-exit): all of it as one, the card's opacity on its scale (Dialog.tsx `fade-in zoom-in-[0.97]` /
 /// `fade-out zoom-out-[0.97]`).
 pub fn nt_card_alpha(shown : Double) -> Double {
-  if shown < 0.0 { 0.0 } else if shown > 1.0 { 1.0 } else { shown }
+  comma_ui::modal_card_alpha(shown)
 }
 
 fn mod_enter_keys(parent : view::View, mac : Bool, disabled : () -> Bool) -> Unit {

@@ -789,4 +789,92 @@ class LiveTimelineTest {
         ).rows
         assertEquals(listOf(null, LiveRowKinds.TASK_REF, LiveRowKinds.MINI_APP), dedupedRows.map { it.cardKind })
     }
+
+    @Test fun `image generation task shows unified bottom placeholder through handoff and clears on image delivery`() {
+        val base = (canonical(42, "agent", text("**hi** there")) as TimelineEntry.Message).message
+        val msg = base.copy(
+            messageId = "msg_img_gen",
+            refs = listOf(surf.comma.android.conversation.ConversationRef("t_img", "agent_task", "Generate a cat image", "active", null)),
+        )
+        val generating = TaskSummary(
+            id = "t_img",
+            title = "Generate a cat image",
+            bucket = TaskStatusBucket.IN_PROGRESS,
+            imageGeneration = true,
+        )
+        val activeRows = mapConversation(
+            state(TimelineEntry.Message("m:msg_img_gen", msg)),
+            tasks = KnownTasks(summaries = mapOf("t_img" to generating)),
+        ).rows
+        assertEquals(listOf(null, LiveRowKinds.TASK_REF, LiveRowKinds.IMAGE_GENERATING), activeRows.map { it.cardKind })
+        val payload = JSONObject(activeRows.last().cardPayload.orEmpty())
+        assertEquals("t_img", payload.optString("taskId"))
+
+        // Handoff window: Task transitions to NEEDS_REVIEW while Router is pending reply -> placeholder stays alive.
+        val handoffState = state(TimelineEntry.Message("m:msg_img_gen", msg)).copy(
+            reply = surf.comma.android.conversation.ReplyState(coming = true),
+        )
+        val handoffRows = mapConversation(
+            handoffState,
+            tasks = KnownTasks(summaries = mapOf("t_img" to generating.copy(bucket = TaskStatusBucket.NEEDS_REVIEW))),
+        ).rows
+        assertEquals(LiveRowKinds.IMAGE_GENERATING, handoffRows.last().cardKind)
+
+        // New assistant message with image attachment arrives -> placeholder clears immediately.
+        val delivered = base.copy(
+            messageId = "msg_img_done",
+            attachments = listOf(
+                surf.comma.android.conversation.MessageAttachment(
+                    blockType = "image",
+                    blockIndex = 0,
+                    fileName = "cat.png",
+                    title = null,
+                    mimeType = "image/png",
+                    size = 1024L,
+                    workspacePath = null,
+                    widthPx = 512,
+                    heightPx = 384,
+                    blobRef = null,
+                    agentId = null,
+                    downloadable = true,
+                ),
+            ),
+        )
+        val deliveredRows = mapConversation(
+            state(TimelineEntry.Message("m:msg_img_gen", msg), TimelineEntry.Message("m:msg_img_done", delivered)),
+            tasks = KnownTasks(summaries = mapOf("t_img" to generating)),
+        ).rows
+        assertEquals(false, deliveredRows.any { it.cardKind == LiveRowKinds.IMAGE_GENERATING })
+
+        // Ordinary user message with a task ref never emits IMAGE_GENERATING.
+        val userBase = (canonical(43, "user", text("check task")) as TimelineEntry.Message).message
+        val userWithRef = userBase.copy(
+            messageId = "msg_user_ref",
+            refs = listOf(surf.comma.android.conversation.ConversationRef("t_img", "agent_task", "Generate a cat image", "active", null)),
+        )
+        val userRows = mapConversation(
+            state(TimelineEntry.Message("m:msg_user_ref", userWithRef)),
+            tasks = KnownTasks(summaries = mapOf("t_img" to generating)),
+        ).rows
+        assertEquals(false, userRows.any { it.cardKind == LiveRowKinds.IMAGE_GENERATING })
+
+        // Subsequent plain-text user turn stops backward scan so prior-turn NEEDS_REVIEW never resurrects a skeleton.
+        val nextUser = (canonical(44, "user", text("what meetings today?")) as TimelineEntry.Message)
+        val nextTurnState = ConversationState(
+            conversationId = "cnv_1",
+            timeline = listOf(TimelineEntry.Message("m:msg_img_gen", msg), nextUser),
+            reply = surf.comma.android.conversation.ReplyState(coming = true),
+        )
+        val nextTurnRows = mapConversation(
+            nextTurnState,
+            tasks = KnownTasks(summaries = mapOf("t_img" to generating.copy(bucket = TaskStatusBucket.NEEDS_REVIEW))),
+        ).rows
+        assertEquals(false, nextTurnRows.any { it.cardKind == LiveRowKinds.IMAGE_GENERATING })
+
+        val doneRows = mapConversation(
+            state(TimelineEntry.Message("m:msg_img_gen", msg)),
+            tasks = KnownTasks(summaries = mapOf("t_img" to generating.copy(bucket = TaskStatusBucket.DONE))),
+        ).rows
+        assertEquals(listOf(null, LiveRowKinds.TASK_REF), doneRows.map { it.cardKind })
+    }
 }

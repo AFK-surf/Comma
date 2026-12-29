@@ -294,7 +294,7 @@ test "WebApp + real Bridge auto-fetches personal-meetings list when signed into 
   b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
   let now = b.model.clock.get()
   let url = "https://meet.google.com/abc-defg-hij"
-  let ev = comma_app_state::UpcomingMeetingItem::{ id: "ev-web", occurrence_key: "ev-web:1", title: "Web Standup", start_ms: now + 60000L, end_ms: now + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let ev = comma_app_state::UpcomingMeetingItem::{ id: "ev-web", occurrence_key: "ev-web:1", title: "Web Standup", start_ms: now + 60000L, end_ms: now + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] }
   b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [ev], loading: false, error: false }))
   t.run_shown(300.0)
   // Bridge auto-dispatched SyncCloudBot without any manual CoreCmd

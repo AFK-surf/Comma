@@ -98,6 +98,42 @@ defmodule SalixAgent.StandardSwarmSkillTest do
     end
   end
 
+  test "the Worker of an outside chat of a standard Group is given no skill; an inside chat's is" do
+    tenant_id = SalixAgent.TestSupport.new_tenant_id()
+    group_id = Ids.new_group_id(tenant_id)
+
+    SalixAgent.TestSupport.create_control_group!(group_id, %{
+      "billing_owner" => %{"surface" => "bridge"}
+    })
+
+    for external <- [true, false] do
+      %{"agent_id" => agent_id} =
+        SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+          role: "worker",
+          purpose: SalixAgent.PrivacyCftPolicy.purpose()
+        })
+
+      {:ok, _scope} =
+        SalixStore.PrivacyCftBindings.put_worker_scope(agent_id, %{
+          "version" => 1,
+          "agent_id" => agent_id,
+          "group_id" => group_id,
+          "provider" => "telegram",
+          "connect_id" => "con_tg",
+          "chat_id" => "-1001",
+          "chat_type" => "group",
+          "external" => external
+        })
+
+      {:ok, snapshot} = RoundConfig.build_round_snapshot(agent_id, %{})
+      skills = Enum.map(snapshot.session_config.miniskill_projection.skills, & &1["skill_id"])
+
+      # The organization's own skill set goes to no isolated chat.
+      refute @skill in skills
+      assert skills == [] == external
+    end
+  end
+
   test "a personal Group and an org-paid Collaborative Task Group get it nowhere" do
     collaboration = %{
       "purpose" => "collaboration",

@@ -1,7 +1,9 @@
 defmodule BridgeForTeams.AgentsTest do
   use BridgeForTeams.DataCase, async: false
 
-  alias BridgeForTeams.{Agents, Orgs, Projects}
+  alias BillingCore.LLMMetering
+  alias BillingCore.TeamWorkspacePools
+  alias BridgeForTeams.{Agents, Billing, Orgs, Projects}
   alias BridgeForTeams.Schema.{Agent, ReconcileOutbox}
   alias BridgeForTeams.TestSupport.LegacyWorker
 
@@ -192,7 +194,9 @@ defmodule BridgeForTeams.AgentsTest do
     org: org,
     project: project
   } do
-    issue_billing_grant(org.billing_account_id)
+    assert {:ok, %{entitlement_mode: "unlimited_metered", current_credits: 0}} =
+             Billing.org_billing_summary(org.id)
+
     {:ok, agent} = Agents.create_agent(project.id, %{"role" => "router"})
     drain_all()
 
@@ -201,7 +205,12 @@ defmodule BridgeForTeams.AgentsTest do
                agent,
                %{
                  "content" => "hello",
-                 "billing_context" => %{"billing_account_id" => "spoofed"}
+                 "billing_context" => %{
+                   "billing_account_id" => "spoofed",
+                   "product_owner_type" => "workspace",
+                   "product_owner_id" => "spoofed",
+                   "actor_type" => "agent"
+                 }
                },
                source_message_id: "bft-agents-test:billing-context:#{agent.id}"
              )
@@ -219,56 +228,87 @@ defmodule BridgeForTeams.AgentsTest do
                  org.billing_account_id
              end)
 
-    assert SalixAgent.InternalSession.get(session, :billing_context)["billing_account_id"] ==
-             org.billing_account_id
+    account_id = org.billing_account_id
+    org_id = org.id
+    group_id = project.salix_group_id
 
-    assert SalixAgent.InternalSession.get(session, :billing_context)["entrypoint"] ==
-             "direct_deliver"
+    assert %{
+             "billing_account_id" => ^account_id,
+             "product_owner_type" => "organization",
+             "product_owner_id" => ^org_id,
+             "actor_type" => "external_user",
+             "entrypoint" => "direct_deliver",
+             "salix_group_id" => ^group_id
+           } = context = SalixAgent.InternalSession.get(session, :billing_context)
 
-    assert SalixAgent.InternalSession.get(session, :billing_context)["salix_group_id"] ==
-             project.salix_group_id
+    fact = direct_llm_fact(context, "bridge-direct-unlimited")
+    row = LLMMetering.usage_row(fact)
 
-    refute SalixAgent.InternalSession.get(session, :billing_context)["billing_account_id"] ==
-             "spoofed"
-
-    state =
-      BillingCore.State.new(
-        pricing_catalog: [price(:llm, :input, "openai", "gpt-x", 2)],
-        grants: [
-          %{
-            id: "grant_bridge",
-            billing_account_id: org.billing_account_id,
-            remaining_credits: 100,
-            expires_at: future_expiry()
-          }
-        ]
-      )
-
-    assert {:ok, charge, state} =
-             BillingCore.LLMMetering.after_llm_call(%{
-               state: state,
-               typed_sink: TypedSinkFake,
-               billing_context: SalixAgent.InternalSession.get(session, :billing_context),
-               source_key: "bridge-direct-1",
-               provider: "openai",
-               model: "gpt-x",
-               usage: %{prompt_tokens: 10}
-             })
-
-    assert charge.charged_credits == 20
-    assert [%{remaining_credits: 80}] = state.grants
+    assert {:ok, %{status: "unlimited_metered", charged_credits: 0, calculated_credits: 20}} =
+             LLMMetering.deliver(row, fact)
 
     assert_received {:bridge_typed_rows,
                      [
                        %{
-                         "source_key" => "bridge-direct-1",
+                         "source_key" => "bridge-direct-unlimited",
                          "entrypoint" => "direct_deliver",
-                         "billing_account_id" => billing_account_id,
+                         "billing_account_id" => ^account_id,
+                         "product_owner_id" => ^org_id,
+                         "actor_type" => "external_user",
                          "prompt_tokens" => 10
                        }
                      ]}
 
-    assert billing_account_id == org.billing_account_id
+    assert {:ok, %{idempotent: true}} = LLMMetering.deliver(row, fact)
+
+    assert direct_ledger_rows("bridge-direct-unlimited") ==
+             [[account_id, org_id, group_id, "unlimited_metered", 0]]
+
+    assert {:ok, %{current_credits: 0}} = Billing.org_billing_summary(org.id)
+  end
+
+  test "direct delivery debits a paid organization's shared pool once" do
+    {:ok, org} = Orgs.create_org(%{name: "Paid", slug: "paid"}, billing_tier: :paid_teams)
+    {:ok, project} = Projects.create_project(org.id, %{name: "P", slug: "p"})
+    {:ok, agent} = Agents.create_agent(project.id, %{"role" => "router"})
+    drain_all()
+
+    assert {:ok, %{pool_billing_account_id: pool_id}} =
+             TeamWorkspacePools.ensure_pool(org.id, org.billing_account_id)
+
+    issue_credits(pool_id)
+
+    assert {:ok, %{entitlement_mode: "metered", cft_shares_pool: true, current_credits: 100}} =
+             Billing.org_billing_summary(org.id)
+
+    SystemsRuntime.put_env(
+      :bridge_for_teams_core,
+      :fee_control_observer,
+      SystemsRuntime.Proc.self()
+    )
+
+    account_id = org.billing_account_id
+
+    assert {:ok, :created} =
+             Agents.deliver(agent, %{"content" => "hello"},
+               source_message_id: "bft-agents-test:metered:#{agent.id}"
+             )
+
+    assert_received {:bridge_fee_control_check, %{allowed?: true, entitlement_mode: :metered},
+                     %{"billing_account_id" => ^account_id, "entrypoint" => "direct_deliver"} =
+                       context}
+
+    fact = direct_llm_fact(context, "bridge-direct-metered")
+    row = LLMMetering.usage_row(fact)
+
+    assert {:ok, %{status: "charged", charged_credits: 20}} = LLMMetering.deliver(row, fact)
+    assert {:ok, %{idempotent: true}} = LLMMetering.deliver(row, fact)
+
+    assert direct_ledger_rows("bridge-direct-metered") ==
+             [[account_id, org.id, project.salix_group_id, "charged", 20]]
+
+    assert {:ok, %{pool_billing_account_id: ^pool_id, current_credits: 80}} =
+             Billing.org_billing_summary(org.id)
   end
 
   test "deliver allows the default unlimited entitlement with zero credits", %{
@@ -384,7 +424,6 @@ defmodule BridgeForTeams.AgentsTest do
   @tag :byok
   test "CFT Swarm dispatch uses the organization's API key and OpenRouter at zero pool balance",
        %{org: org, project: project} do
-    alias BillingCore.TeamWorkspacePools
     alias SalixAgent.{AccountPool, AgentModel, Control, LLM}
 
     revoke_default_entitlement(org.billing_account_id)
@@ -570,18 +609,22 @@ defmodule BridgeForTeams.AgentsTest do
         product_owner_id: account_id
       })
 
-    {:ok, _grant} =
-      BillingCore.Credits.issue_grant(%{
-        repo: BillingCore.Repo,
-        billing_account_id: account_id,
-        credits: 100,
-        valid_from: ~U[2026-06-17 00:00:00Z],
-        expires_at: future_expiry(),
-        source_type: "manual_contract",
-        source_id: "test:#{account_id}",
-        source_event_id: "test:#{account_id}",
-        idempotency_key: "test:#{account_id}:2026-06"
-      })
+    issue_credits(account_id)
+  end
+
+  defp issue_credits(account_id) do
+    assert {:ok, _grant} =
+             BillingCore.Credits.issue_grant(%{
+               repo: BillingCore.Repo,
+               billing_account_id: account_id,
+               credits: 100,
+               valid_from: ~U[2026-06-17 00:00:00Z],
+               expires_at: future_expiry(),
+               source_type: "manual_contract",
+               source_id: "test:#{account_id}",
+               source_event_id: "test:#{account_id}",
+               idempotency_key: "test:#{account_id}:2026-06"
+             })
 
     :ok
   end
@@ -617,14 +660,33 @@ defmodule BridgeForTeams.AgentsTest do
   defp restore_env(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore_env(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 
-  defp price(resource_kind, component, provider, sku, usd_micros_per_unit) do
+  defp direct_llm_fact(context, source_key) do
+    BillingCore.Repo.query!("""
+    INSERT INTO meter_pricing_catalog (
+      id, resource_kind, provider, sku, component, meter_unit,
+      usd_micros_per_unit, version, effective_at, inserted_at
+    ) VALUES ('arch6-bridge-input', 'llm', 'openai', 'gpt-x', 'input', 'token', 2, 1,
+              '2026-01-01T00:00:00Z', now())
+    """)
+
     %{
-      resource_kind: resource_kind,
-      component: component,
-      provider: provider,
-      sku: sku,
-      usd_micros_per_unit: usd_micros_per_unit,
-      effective_at: ~U[2026-06-17 12:00:00Z]
+      repo: BillingCore.Repo,
+      typed_sink: TypedSinkFake,
+      billing_context: context,
+      source_key: source_key,
+      provider: "openai",
+      model: "gpt-x",
+      usage: %{prompt_tokens: 10}
     }
+  end
+
+  defp direct_ledger_rows(source_key) do
+    BillingCore.Repo.query!(
+      """
+      SELECT billing_account_id, org_id::text, group_id, status, charged_credits
+      FROM credit_ledger WHERE source_key = $1
+      """,
+      [source_key]
+    ).rows
   end
 end

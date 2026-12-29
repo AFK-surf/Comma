@@ -1,0 +1,204 @@
+import "station_tasks_core"
+import "station_sys"
+import "base_codec"
+import "json"
+import "fs"
+import "host_runtime"
+import "thread"
+import "crypto"
+import "agent_supervisor"
+
+struct Download {
+  a : station_tasks_core::Arrival
+  lease : Int
+  stop : AtomicInt
+}
+
+fn TaskOutboundBridge::lease_for(self : TaskOutboundBridge,peer : String) -> Int {
+  self.routes.with_lock(fn(m){ match m.get(peer) { Some(r) => r.lease; None => -1 } })
+}
+
+// Like comma_worker FileChunk, the reader only routes the response. The
+// download thread waits without holding either the WS or the DB actor.
+fn TaskOutboundBridge::part(self : TaskOutboundBridge, job : Download, mid : String,index : Int64,offset : Int64) -> Result[base_codec::Json,String] {
+  let a = job.a
+  let id = "st-task-file-"+self.serial.fetch_add(1).to_string()
+  let fields = [json::field("task",json::JsonValue::JStr(a.task)),json::field("session",json::JsonValue::JStr(a.session)),json::field("seq",json::JsonValue::JInt(a.seq)),json::field("index",json::JsonValue::JInt(index)),json::field("offset",json::JsonValue::JInt(offset))]
+  if mid != "" { fields.push(json::field("id",json::JsonValue::JStr(mid))) }
+  let frame = host_runtime::encode_message_json(host_runtime::connector_message([
+    json::field("type",json::JsonValue::JStr("request")),json::field("id",json::JsonValue::JStr(id)),
+    json::field("method",json::JsonValue::JStr("task.file")),json::field("params",json::JsonValue::JObj(fields)),
+  ],None))
+  let ch : Channel[Result[String,String]] = Channel::new(1)
+  let sent = self.routes.with_lock(fn(m){
+    match m.get(a.peer) {
+      Some(r) if r.lease == job.lease && job.stop.load()==0 => {
+        r.pending.with_lock(fn(p){ p.set(id,ch) })
+        enqueue_text_frame(r.outbound,r.waker,r.gen,frame,task_lease=r.lease)
+        true
+      }
+      _ => false
+    }
+  })
+  if !sent { return Err("offline") }
+  let end = clock_monotonic_us()+15000000L
+  while job.stop.load()==0 && clock_monotonic_us()<end {
+    match ch.recv_timeout(100L) {
+      Ok(Some(result)) => {
+        let raw = result?
+        match base_codec::json_parse(raw) { Ok(v) => return Ok(v); Err(_) => return Err("invalid chunk") }
+      }
+      Ok(None) => break
+      Err(_) => ()
+    }
+  }
+  self.routes.with_lock(fn(m){ match m.get(a.peer) { Some(r) => r.forget(id); None => () } })
+  Err("download interrupted")
+}
+
+fn fetch_task_files(w : World, data : String, bridge : TaskOutboundBridge, job : Download) -> Result[(Option[String],String),String] {
+  let a = job.a
+  let msg = match base_codec::json_parse(a.raw) { Ok(v) => v; Err(_) => return Err("invalid message") }
+  let dir = fs::join(fs::join(data,"task-files"),a.tid.to_string())
+  let files : Array[TaskFile] = []
+  let mut fallback = ""
+  for f in station_tasks_core::jget_arr(msg,"files").unwrap_or([]) {
+    let size = station_tasks_core::jget_nonneg_int64(f,"size").unwrap_or(-1L)
+    let index = station_tasks_core::jget_nonneg_int64(f,"index").unwrap_or(-1L)
+    let name = station_tasks_core::jget_str(f,"name").unwrap_or("file")
+    let suffix = a.seq.to_string()+"-"+index.to_string()
+    let base = "task-"+suffix+"-"+task_safe_name(name)
+    let path = fs::join(dir,base)
+    let part = fs::join(dir,".part-task-"+a.tid.to_string()+"-"+suffix)
+    if size>MAX_TASK_FILE || size<0L || index<0L {
+      fallback = fallback+"\n\nFile not fetched: "+name+" (invalid size or over 1024 MB)"
+      continue
+    }
+    if task_file_size(w,path)!=size {
+      if !station_sys::mkdir_p(dir) { return Err("cannot create cache") }
+      let mut have = task_file_size(w,part)
+      if have<0L || have>size {
+        if !station_sys::write_file_mode(part,Bytes::new(0)) { return Err("cannot create part") }
+        have=0L
+      }
+      let mut missing = false
+      while have<size {
+        let res = bridge.part(job,station_tasks_core::jget_str(msg,"id").unwrap_or(""),index,have)?
+        if job.stop.load()!=0 || bridge.lease_for(a.peer)!=job.lease { return Err("cancelled") }
+        match station_tasks_core::jget_str(res,"missing") {
+          Some(reason) => {
+            let _ = station_sys::unlink(part)
+            fallback = fallback+"\n\nFile not fetched: "+name+" ("+reason+")"
+            missing=true
+            break
+          }
+          None => ()
+        }
+        let limit = if size-have<FILE_PART { size-have } else { FILE_PART }
+        let encoded = station_tasks_core::jget_str(res,"data").unwrap_or("")
+        if station_tasks_core::jget_nonneg_int64(res,"size")!=Some(size) || station_tasks_core::jget_nonneg_int64(res,"offset")!=Some(have) || encoded.length()>4*((limit.to_int()+2)/3) { return Err("invalid chunk header") }
+        let chunk = match base_codec::base64_decode_strict(encoded) {
+          Some(b) if b.length()>0 && b.length().to_int64()<=limit => b
+          _ => return Err("invalid chunk data")
+        }
+        if !station_sys::write_file_mode(part,chunk,append=true) { return Err("cannot append") }
+        have=have+chunk.length().to_int64()
+      }
+      if missing { continue }
+      if job.stop.load()!=0 || task_file_size(w,part)!=size || !station_sys::rename(part,path) { return Err("cannot publish") }
+    }
+    if !fs::is_windows() && !station_sys::chmod(path,292) { return Err("cannot protect cache") }
+    for target in a.targets {
+      if job.stop.load()!=0 || bridge.lease_for(a.peer)!=job.lease { return Err("cancelled") }
+      let workspace = if target.1=="" { fs::join(fs::join(data,"workspaces"),crypto::sha256_hex(target.0.to_bytes())) } else { target.1 }
+      let uploads = fs::join(workspace,"uploads")
+      if !station_sys::mkdir_p(uploads) { return Err("cannot create uploads") }
+      let tmp = fs::join(uploads,agent_supervisor::generate_uuid_v4()?)
+      if fs::copy_file_exclusive(w,path,tmp)!=Ok(size) || !station_sys::rename(tmp,fs::join(uploads,base)) {
+        let _ = station_sys::unlink(tmp)
+        return Err("cannot copy file")
+      }
+    }
+    files.push(TaskFile::{name,path,size})
+  }
+  let local = if files.length()==0 { None } else { Some(host_runtime::stringify_ecma_json(task_file_json(files,true))) }
+  Ok((local,fallback))
+}
+
+struct Transfers {
+  running : Map[Int64,(Download,thread::Thread)]
+  retry : Map[Int64,(Int,Int64,Int64)]
+}
+
+fn Transfers::cancel(self : Transfers,peer : String) -> Unit {
+  for tid in self.running.keys() {
+    match self.running.get(tid) {
+      Some(pair) if peer=="" || pair.0.a.peer==peer => pair.0.stop.store(1)
+      _ => ()
+    }
+  }
+}
+
+fn Transfers::failed(self : Transfers,job : Download) -> Unit {
+  let tid = job.a.tid
+  let delay = match self.retry.get(tid) {
+    Some(prev) if prev.0==job.lease => if prev.1>=30000000L { 60000000L } else { prev.1*2L }
+    _ => 1000000L
+  }
+  self.retry.set(tid,(job.lease,delay,clock_monotonic_us()+delay))
+}
+
+fn Transfers::next_wait(self : Transfers) -> Int64 {
+  let mut delay = 60000000L
+  for tid in self.retry.keys() {
+    match self.retry.get(tid) {
+      Some(r) if self.running.get(tid) is None && r.2-clock_monotonic_us()<delay => delay = r.2-clock_monotonic_us()
+      _ => ()
+    }
+  }
+  if delay<1000L { 1L } else { delay/1000L }
+}
+
+fn Transfers::wake(self : Transfers,w : World,data : String,engine : station_tasks_core::TaskEngine,bridge : TaskOutboundBridge,cmd : Channel[TasksRuntimeCmd]) -> Unit {
+  // One timer per actor, one worker per thread, at most eight live RPCs.
+  let heads = match engine.arrivals() { Ok(v) => v; Err(_) => return }
+  for tid in self.retry.keys() {
+    let mut pending = false
+    for a in heads { if tid == a.tid { pending = true; break } }
+    if !pending { let _ = self.retry.remove(tid) }
+  }
+  for a in heads {
+    if self.running.length()>=8 { break }
+    if self.running.get(a.tid) is Some(_) { continue }
+    let lease = bridge.lease_for(a.peer)
+    if lease<0 { let _ = self.retry.remove(a.tid); continue }
+    match self.retry.get(a.tid) {
+      Some(prev) if prev.0==lease && prev.2>clock_monotonic_us() => continue
+      _ => ()
+    }
+    let job = Download::{a,lease,stop:AtomicInt::new(0)}
+    let work = fn(){
+      let result = fetch_task_files(w,data,bridge,job)
+      let _ = cmd.send(TasksRuntimeCmd::Arrived(job.a.tid,result))
+    }
+    match thread::start(move work) {
+      Ok(th) => self.running.set(a.tid,(job,th))
+      Err(_) => self.failed(job)
+    }
+  }
+}
+
+fn Transfers::finish(self : Transfers,engine : station_tasks_core::TaskEngine,bridge : TaskOutboundBridge,tid : Int64,result : Result[(Option[String],String),String]) -> Unit {
+  let (job,th) = match self.running.get(tid) { Some(p) => p; None => return }
+  th.join()
+  let _ = self.running.remove(tid)
+  let a = job.a
+  if job.stop.load()!=0 || bridge.lease_for(a.peer)!=job.lease { let _ = self.retry.remove(tid); return }
+  let (attachments,fallback) = match result { Ok(pair) => pair; Err(_) => { self.failed(job); return } }
+  let msg = match base_codec::json_parse(a.raw) { Ok(v) => v; Err(_) => { self.failed(job); return } }
+  let params = base_codec::json_obj([("task",base_codec::json_str(a.task)),("messages",base_codec::json_arr([msg]))])
+  match engine.task_put(a.peer,params,defer_turns=true,arrival=Some(a),attachments=attachments,fallback=fallback) {
+    Ok(_) => { let _ = self.retry.remove(tid) }
+    Err(_) => self.failed(job)
+  }
+}

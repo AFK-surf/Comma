@@ -10,7 +10,10 @@ defmodule SalixAgent.InternalSessionStore.PG do
 
   @page_size 128
   @archive_page_size 2_048
-  @checkout_retry_delays_ms [50, 150, 300]
+  # Two pre-transaction checkout retries (max 3 attempts total) with equal jitter
+  # in [base, 2 * base]: 100..200 ms then 300..600 ms. Avoids lockstep 50 ms retry
+  # storms while still absorbing brief connection-pool blips.
+  @checkout_retry_base_delays_ms [100, 300]
   @freeze_steps {__MODULE__, :freeze_steps}
   @write_steps {__MODULE__, :write_steps}
   @archive_batch_records 256
@@ -149,9 +152,10 @@ defmodule SalixAgent.InternalSessionStore.PG do
   end
 
   def import_session!(%Import{} = frozen) do
+    encoded = encode_delta(frozen)
     import_birth!(frozen.agent_id, frozen.session_id, :internal)
     previous = session_row(frozen.agent_id, frozen.session_id, "")
-    write_delta(frozen, previous, 1, max_rows: 512)
+    write_delta(frozen, previous, 1, encoded, max_rows: 512)
     :ok
   end
 
@@ -602,11 +606,13 @@ defmodule SalixAgent.InternalSessionStore.PG do
   end
 
   def seed_created(%CreatedSeed{} = seed) do
+    encoded = encode_delta(seed.pending)
+
     case transaction(seed.pending, fn _key ->
            SalixStore.AgentPGStore.lock_creation!(seed.owned)
            ensure_birth(seed.pending.agent_id, seed.pending.session_id)
            row = session_row(seed.pending.agent_id, seed.pending.session_id, "FOR UPDATE")
-           apply_locked(seed.pending, row)
+           apply_locked(seed.pending, row, encoded)
          end) do
       {:error, :commit_indeterminate, _pending} -> {:error, :commit_indeterminate, seed}
       result -> result
@@ -1066,11 +1072,15 @@ defmodule SalixAgent.InternalSessionStore.PG do
     end
   end
 
-  def execute(%Pending{} = pending),
-    do: transaction(pending, fn _key -> apply_pending(pending) end)
+  def execute(%Pending{} = pending) do
+    encoded = encode_delta(pending)
+    transaction(pending, fn _key -> apply_pending(pending, encoded) end)
+  end
 
-  def execute_storage(%Pending{} = pending),
-    do: transaction_storage(pending, fn _key -> apply_pending(pending) end)
+  def execute_storage(%Pending{} = pending) do
+    encoded = encode_delta(pending)
+    transaction_storage(pending, fn _key -> apply_pending(pending, encoded) end)
+  end
 
   def settle(%Pending{} = pending), do: execute(pending)
 
@@ -1474,7 +1484,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
     do: transaction_storage(initial_pending, fun) |> finish_storage()
 
   defp transaction_storage(initial_pending, fun),
-    do: transaction_storage(initial_pending, fun, @checkout_retry_delays_ms, 1)
+    do: transaction_storage(initial_pending, fun, @checkout_retry_base_delays_ms, 1)
 
   defp transaction_storage(initial_pending, fun, retry_delays, attempt) do
     key = {__MODULE__, SystemsRuntime.Proc.make_ref()}
@@ -1542,9 +1552,10 @@ defmodule SalixAgent.InternalSessionStore.PG do
 
       error in DBConnection.ConnectionError ->
         case {Process.get(entered_key), retry_delays} do
-          {nil, [delay_ms | rest]} ->
+          {nil, [base_delay_ms | rest]} ->
             Process.delete(key)
             Process.delete(entered_key)
+            delay_ms = checkout_retry_delay_ms(base_delay_ms)
 
             Salix.Telemetry.emit_session_store_checkout_retry(delay_ms, attempt, error.reason)
 
@@ -1590,14 +1601,18 @@ defmodule SalixAgent.InternalSessionStore.PG do
   defp indeterminate(nil, reason), do: {:error, {:unavailable, reason}}
   defp indeterminate(pending, _reason), do: {:error, :commit_indeterminate, pending}
 
-  defp apply_pending(pending) do
+  defp checkout_retry_delay_ms(base_ms) when is_integer(base_ms) and base_ms > 0 do
+    base_ms + SystemsRuntime.Proc.uniform(base_ms + 1) - 1
+  end
+
+  defp apply_pending(pending, encoded) do
     lock_agent(pending.agent_id, pending.runtime_epoch)
     if pending.expected_revision == 0, do: ensure_birth(pending.agent_id, pending.session_id)
     row = session_row(pending.agent_id, pending.session_id, "FOR UPDATE")
 
     if archive_only_advance?(pending, row) do
       next = row["revision"] + 1
-      write_delta(pending, row, next)
+      write_delta(pending, row, next, encoded)
       new_through = row["archived_through"] || 0
       old_through = pending.base_archived_through || 0
 
@@ -1613,7 +1628,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
 
       {:rebased, pending, next, new_through, new_archives}
     else
-      apply_locked(pending, row)
+      apply_locked(pending, row, encoded)
     end
   end
 
@@ -1636,7 +1651,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
 
   defp archive_only_advance?(_pending, _row), do: false
 
-  defp apply_locked(pending, row) do
+  defp apply_locked(pending, row, encoded \\ nil) do
     internal!(row)
 
     cond do
@@ -1651,7 +1666,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
 
       true ->
         next = row["revision"] + 1
-        write_delta(pending, row, next)
+        write_delta(pending, row, next, encoded || encode_delta(pending))
         {:committed, pending, next}
     end
   end
@@ -2286,13 +2301,12 @@ defmodule SalixAgent.InternalSessionStore.PG do
       else: merged
   end
 
-  defp write_delta(pending, previous, revision, opts \\ []) do
+  # Pre-encodes all revision-independent payloads and row shapes before acquiring
+  # a Postgres connection or row lock, shortening `pg_tx` connection hold time.
+  @doc false
+  def encode_delta(pending) do
     scope = [pending.agent_id, pending.session_id]
     delta = pending.delta
-
-    if delta["kind"] != "create" and
-         (delta["archives_add"] != [] or Map.has_key?(delta["columns"], "archived_through")),
-       do: Repo.rollback(:archive_publication_required)
 
     records =
       for record <- Enum.sort_by(delta["records"], & &1["seq"]) do
@@ -2305,48 +2319,24 @@ defmodule SalixAgent.InternalSessionStore.PG do
           ]
       end
 
-    SalixStore.PGAuthorityImport.insert_many!(
-      "salix_session_records",
-      ~w(agent_id session_id seq kind record_id payload),
-      records,
-      opts
-    )
-
     inputs =
       for item <- Enum.sort_by(delta["inputs_put"], & &1["queue_id"]) do
         {id, kind, dedupe, payload} = PGCodec.input(item)
-        scope ++ [id, kind, dedupe, payload, revision]
+        {id, kind, dedupe, payload}
       end
-
-    SalixStore.PGAuthorityImport.insert_many!(
-      "salix_session_inputs",
-      ~w(agent_id session_id queue_id kind dedupe_key payload accepted_revision),
-      inputs,
-      Keyword.put(opts, :conflict, {:update, ~w(agent_id session_id queue_id), ~w(payload)})
-    )
-
-    provenance =
-      if delta["dedupe_add"] == [], do: %{}, else: input_provenance(delta["inputs_put"])
 
     dedupe =
-      for {key, queue_id} <-
-            Enum.sort_by(delta["dedupe_add"], fn {key, _} -> PGCodec.identity(key) end) do
-        scope ++ [PGCodec.identity(key), queue_id, revision, Map.get(provenance, queue_id)]
+      if delta["dedupe_add"] == [] do
+        []
+      else
+        provenance = input_provenance(delta["inputs_put"])
+
+        delta["dedupe_add"]
+        |> Enum.map(fn {key, queue_id} ->
+          {PGCodec.identity(key), queue_id, Map.get(provenance, queue_id)}
+        end)
+        |> Enum.sort_by(&elem(&1, 0))
       end
-
-    SalixStore.PGAuthorityImport.insert_many!(
-      "salix_session_input_dedupe",
-      ~w(agent_id session_id dedupe_key queue_id accepted_revision provenance),
-      dedupe,
-      Keyword.put(opts, :conflict, {:nothing, ~w(agent_id session_id dedupe_key)})
-    )
-
-    if delta["inputs_remove"] != [] do
-      Repo.query!(
-        "DELETE FROM salix_session_inputs WHERE agent_id = $1 AND session_id = $2 AND queue_id = ANY($3::bigint[])",
-        scope ++ [delta["inputs_remove"]]
-      )
-    end
 
     sources =
       for {participant_id, source} <- Enum.sort(delta["sources_put"]) do
@@ -2361,35 +2351,126 @@ defmodule SalixAgent.InternalSessionStore.PG do
           ]
       end
 
-    SalixStore.PGAuthorityImport.insert_many!(
-      "salix_session_sources",
-      ~w(agent_id session_id participant_id conversation_id generation start_seq seq last_rejection),
-      sources,
-      Keyword.put(
-        opts,
-        :conflict,
-        {:update, ~w(agent_id session_id participant_id),
-         ~w(conversation_id generation start_seq seq last_rejection)}
-      )
-    )
+    archives =
+      if delta["kind"] == "create" and delta["archives_add"] != [] do
+        refs = archive_refs(pending)
 
-    if delta["archives_add"] != [] do
-      insert_archives(
-        scope,
         Enum.map(delta["archives_add"], fn [first, _, _, _] ->
-          Map.fetch!(archive_refs(pending), first)
-        end),
+          Map.fetch!(refs, first)
+        end)
+      else
+        []
+      end
+
+    context_payload =
+      if delta["context"], do: PGCodec.encode(delta["context"]), else: nil
+
+    base_patch =
+      delta["columns"]
+      |> Map.update("created_at", nil, &PGCodec.timestamp/1)
+      |> Map.update("last_activity_at", nil, &PGCodec.timestamp/1)
+      |> Enum.reject(fn {key, _} ->
+        key in ~w(created_at last_activity_at) and not Map.has_key?(delta["columns"], key)
+      end)
+      |> Map.new()
+      |> Map.merge(%{
+        "storage_revision" => pending.storage_revision,
+        "runtime_epoch" => pending.runtime_epoch,
+        "work_reasons" => delta["work_reasons"],
+        "next_run_at" => PGCodec.timestamp_ms(delta["next_run_at_ms"]),
+        "dispatch_after" => nil
+      })
+      |> Map.merge(Map.take(delta, ["archive_target_seq"]))
+
+    %{
+      records: records,
+      inputs: inputs,
+      dedupe: dedupe,
+      inputs_remove: delta["inputs_remove"],
+      sources: sources,
+      archives: archives,
+      context_payload: context_payload,
+      base_patch: base_patch
+    }
+  end
+
+  defp write_delta(pending, previous, revision, encoded, opts \\ []) do
+    scope = [pending.agent_id, pending.session_id]
+    delta = pending.delta
+
+    if delta["kind"] != "create" and
+         (delta["archives_add"] != [] or Map.has_key?(delta["columns"], "archived_through")),
+       do: Repo.rollback(:archive_publication_required)
+
+    if encoded.records != [] do
+      SalixStore.PGAuthorityImport.insert_many!(
+        "salix_session_records",
+        ~w(agent_id session_id seq kind record_id payload),
+        encoded.records,
         opts
       )
     end
 
+    if encoded.inputs != [] do
+      inputs =
+        for {id, kind, dedupe, payload} <- encoded.inputs do
+          scope ++ [id, kind, dedupe, payload, revision]
+        end
+
+      SalixStore.PGAuthorityImport.insert_many!(
+        "salix_session_inputs",
+        ~w(agent_id session_id queue_id kind dedupe_key payload accepted_revision),
+        inputs,
+        Keyword.put(opts, :conflict, {:update, ~w(agent_id session_id queue_id), ~w(payload)})
+      )
+    end
+
+    if encoded.dedupe != [] do
+      dedupe =
+        for {encoded_key, queue_id, prov} <- encoded.dedupe do
+          scope ++ [encoded_key, queue_id, revision, prov]
+        end
+
+      SalixStore.PGAuthorityImport.insert_many!(
+        "salix_session_input_dedupe",
+        ~w(agent_id session_id dedupe_key queue_id accepted_revision provenance),
+        dedupe,
+        Keyword.put(opts, :conflict, {:nothing, ~w(agent_id session_id dedupe_key)})
+      )
+    end
+
+    if encoded.inputs_remove != [] do
+      Repo.query!(
+        "DELETE FROM salix_session_inputs WHERE agent_id = $1 AND session_id = $2 AND queue_id = ANY($3::bigint[])",
+        scope ++ [encoded.inputs_remove]
+      )
+    end
+
+    if encoded.sources != [] do
+      SalixStore.PGAuthorityImport.insert_many!(
+        "salix_session_sources",
+        ~w(agent_id session_id participant_id conversation_id generation start_seq seq last_rejection),
+        encoded.sources,
+        Keyword.put(
+          opts,
+          :conflict,
+          {:update, ~w(agent_id session_id participant_id),
+           ~w(conversation_id generation start_seq seq last_rejection)}
+        )
+      )
+    end
+
+    if encoded.archives != [] do
+      insert_archives(scope, encoded.archives, opts)
+    end
+
     context_revision =
-      if delta["context"] do
+      if encoded.context_payload do
         next = (previous["context_revision"] || 0) + 1
 
         Repo.query!(
           "INSERT INTO salix_session_contexts (agent_id, session_id, context_revision, payload) VALUES ($1, $2, $3, $4)",
-          scope ++ [next, PGCodec.encode(delta["context"])]
+          scope ++ [next, encoded.context_payload]
         )
 
         maybe_sync_standing_memory_clear_seq!(scope, delta["context"], delta["columns"])
@@ -2400,41 +2481,26 @@ defmodule SalixAgent.InternalSessionStore.PG do
       end
 
     patch =
-      delta["columns"]
-      |> Map.update("created_at", nil, &PGCodec.timestamp/1)
-      |> Map.update("last_activity_at", nil, &PGCodec.timestamp/1)
+      if delta["control_put"] == %{} do
+        encoded.base_patch
+      else
+        control =
+          if previous["control_payload"],
+            do: PGCodec.decode(previous["control_payload"]),
+            else: %{}
 
-    patch =
-      Enum.reject(patch, fn {key, _} ->
-        key in ~w(created_at last_activity_at) and not Map.has_key?(delta["columns"], key)
-      end)
-      |> Map.new()
-
-    control =
-      if previous["control_payload"], do: PGCodec.decode(previous["control_payload"]), else: %{}
-
-    patch =
-      if delta["control_put"] == %{},
-        do: patch,
-        else:
-          Map.put(
-            patch,
-            "control_payload",
-            PGCodec.encode(control_payload(control, delta["control_put"]))
-          )
+        Map.put(
+          encoded.base_patch,
+          "control_payload",
+          PGCodec.encode(control_payload(control, delta["control_put"]))
+        )
+      end
 
     patch =
       Map.merge(patch, %{
         "revision" => revision,
-        "storage_revision" => pending.storage_revision,
-        "runtime_epoch" => pending.runtime_epoch,
-        "context_revision" => context_revision,
-        "work_reasons" => delta["work_reasons"],
-        "next_run_at" => PGCodec.timestamp_ms(delta["next_run_at_ms"]),
-        "dispatch_after" => nil
+        "context_revision" => context_revision
       })
-
-    patch = Map.merge(patch, Map.take(delta, ["archive_target_seq"]))
 
     ordered = Enum.sort(patch)
 

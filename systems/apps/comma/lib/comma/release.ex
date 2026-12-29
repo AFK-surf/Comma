@@ -2230,6 +2230,9 @@ defmodule Comma.Release do
         |> apply(:with_repo, [
           repo,
           fn started_repo ->
+            Module.concat([BillingCore, PriceCatalog])
+            |> apply(:project!, [started_repo])
+
             Module.concat([BillingCommerce])
             |> apply(:sync_local_pricing_catalog, [
               catalog,

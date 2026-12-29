@@ -48,6 +48,8 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
     let latestAgentText: String?
     /// The Comma App linked to this build Task, when active and visible to the member.
     let miniApp: TaskMiniApp?
+    /// True when this Task's primary deliverable is generating or editing an image.
+    let imageGeneration: Bool
 
     var isTask: Bool { kind == "agent_task" }
     /// Its Loop still runs it: it never waits for a review to accept.
@@ -71,7 +73,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         archiveVersion = nil; archiveAvailability = nil; reviewVersion = nil; loop = nil; model = nil; host = nil
         unsupported = []; together = []; togetherCount = nil; requestedByName = nil; requestedByAvatar = nil
         originThreadPreview = nil; originThreadRootMessageID = nil; latestCollabMessage = nil; latestAgentText = nil
-        miniApp = nil
+        miniApp = nil; imageGeneration = false
     }
 
     init?(_ item: NSDictionary) {
@@ -107,6 +109,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         latestCollabMessage = CollabLatestMessage(item.object("latestCollabMessage") ?? item.object("latest_collab_message"))
         latestAgentText = item.trimmed("latestAgentText") ?? item.trimmed("latest_agent_text")
         miniApp = TaskMiniApp(item.object("miniApp") ?? item.object("mini_app"))
+        imageGeneration = item.bool("imageGeneration") || item.bool("image_generation")
         listBucket = bucket
     }
 
@@ -146,6 +149,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         latestCollabMessage = CollabLatestMessage(item.object("latest_collab_message") ?? item.object("latestCollabMessage"))
         latestAgentText = item.trimmed("latest_agent_text") ?? item.trimmed("latestAgentText")
         miniApp = TaskMiniApp(item.object("mini_app") ?? item.object("miniApp"))
+        imageGeneration = item.bool("image_generation") || item.bool("imageGeneration")
     }
 }
 

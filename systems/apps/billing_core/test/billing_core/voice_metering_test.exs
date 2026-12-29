@@ -68,8 +68,13 @@ defmodule BillingCore.VoiceMeteringTest do
     )
   end
 
-  test "an unpriced call is stored as a pending voice charge keyed by carrier call ID" do
-    assert {:pending, %{source_key: "voice:twilio:CA123", status: "pending"}} =
+  test "an unpriced call is waived as waived_missing_pricing with an audit snapshot keyed by carrier call ID" do
+    assert {:ok,
+            %{
+              source_key: "voice:twilio:CA123",
+              status: "waived_missing_pricing",
+              charged_credits: 0
+            }} =
              VoiceMetering.charge(call(%{}))
 
     queries = collect()
@@ -77,9 +82,11 @@ defmodule BillingCore.VoiceMeteringTest do
     assert {_, ["voice", "openai", "gpt-live-1", "model_seconds", _]} =
              Enum.find(queries, fn {query, _} -> query =~ "FROM meter_pricing_catalog" end)
 
-    {_, [_id, "ba_1", "voice:twilio:CA123", "voice", "openai", "gpt-live-1", snapshot | _]} =
+    {_,
+     [_id, "ba_1", "voice:twilio:CA123", "voice", "openai", "gpt-live-1", snapshot, status | _]} =
       Enum.find(queries, fn {query, _} -> query =~ "INSERT INTO pending_meter_charges" end)
 
+    assert status == "waived_missing_pricing"
     snapshot = Jason.decode!(snapshot)
     assert snapshot["resource_kind"] == "voice"
 

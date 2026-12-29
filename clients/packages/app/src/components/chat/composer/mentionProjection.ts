@@ -29,6 +29,8 @@ export type ProjectedSkill = {
   location: string;
   /** The pill's glyph, as the menu option draws it. */
   iconMarkup: string;
+  /** Visual variant for the projected composer pill. */
+  variant?: "default" | "command";
 };
 
 type Projected = {
@@ -163,6 +165,7 @@ export function projectMentionTokens(
         label: skill.label,
         description: skill.description,
         iconMarkup: skill.iconMarkup,
+        ...(skill.variant === undefined ? {} : { variant: skill.variant }),
         plainText: `/${skill.skillId}`,
         data: { location: skill.location },
       }),

@@ -234,6 +234,9 @@ defmodule SalixAgent.StorageAuthorization do
       entrypoint = attrs[:entrypoint] || context["entrypoint"] || "storage_write"
       actor_type = attrs[:actor_type] || context["actor_type"] || "system"
 
+      fee_control = Module.concat([:BillingCore, :FeeControl])
+      estimate = estimate_storage(fee_control, attrs)
+
       request =
         Module.concat([:BillingCore, :FeeControl, :Request])
         |> struct(%{
@@ -241,7 +244,7 @@ defmodule SalixAgent.StorageAuthorization do
           resource_kind: :storage,
           action: :write,
           mode: :enforce,
-          estimated_credits: 1,
+          estimated_credits: estimate,
           balance_snapshot: attrs[:balance_snapshot] || context["balance_snapshot"] || 0,
           provider: "salix_store",
           sku: "storage_write",
@@ -262,13 +265,25 @@ defmodule SalixAgent.StorageAuthorization do
           }
         })
 
-      fee_control = Module.concat([:BillingCore, :FeeControl])
-
       case apply(fee_control, :authorize, [request]) do
         {:ok, %{allowed?: true}} -> :ok
         {:ok, decision} -> {:error, {:billing_unavailable, decision}}
         {:error, _} = err -> err
       end
     end
+
+    defp estimate_storage(fee_control, %{byte_seconds: quantity} = attrs)
+         when is_integer(quantity) and quantity > 0 do
+      apply(fee_control, :estimate_list_credits, [
+        %{
+          provider: attrs[:provider] || "s3",
+          sku: attrs[:sku] || "standard",
+          resource_kind: :storage
+        },
+        [%{component: :byte_second, meter_unit: :byte_second, quantity: quantity}]
+      ])
+    end
+
+    defp estimate_storage(_fee_control, _attrs), do: 1
   end
 end

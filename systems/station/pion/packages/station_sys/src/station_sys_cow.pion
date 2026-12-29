@@ -1,0 +1,56 @@
+extern "C" fn sts_stage_clone(src : Ptr, dst : Ptr) -> Int
+extern "C" fn sts_sync_dir(path : Ptr, batch : Int) -> Int
+extern "C" fn sts_rename_excl(src : Ptr, dst : Ptr) -> Int
+extern "C" fn sts_entry_info(path : Ptr, info : Ptr) -> Int
+
+pub struct EntryInfo {
+  // 0 missing, -1 error, 1 file, 2 directory, 3 symlink, 4 other.
+  pub kind : Int
+  pub dev : Int64
+  pub size : Int64
+  pub mtime_ns : Int64
+}
+
+pub fn entry_info(path : String) -> EntryInfo {
+  unsafe {
+    let buf = ptr_alloc(24L)
+    let kind = sts_entry_info(path.as_cstr(), buf)
+    let _ = path.length()
+    let info = if kind > 0 {
+      EntryInfo::{
+        kind,
+        dev: ptr_read_i64(buf, 0L),
+        size: ptr_read_i64(buf, 8L),
+        mtime_ns: ptr_read_i64(buf, 16L),
+      }
+    } else {
+      EntryInfo::{ kind, dev: 0L, size: 0L, mtime_ns: 0L }
+    }
+    sts_free(buf)
+    info
+  }
+}
+
+pub fn stage_clone(src : String, dst : String) -> Int {
+  unsafe {
+    let rc = sts_stage_clone(src.as_cstr(), dst.as_cstr())
+    let _ = src.length() + dst.length()
+    rc
+  }
+}
+
+pub fn sync_dir(path : String, batch : Bool) -> Bool {
+  unsafe {
+    let rc = sts_sync_dir(path.as_cstr(), if batch { 1 } else { 0 })
+    let _ = path.length()
+    rc == 1
+  }
+}
+
+pub fn rename_excl(src : String, dst : String) -> Bool {
+  unsafe {
+    let rc = sts_rename_excl(src.as_cstr(), dst.as_cstr())
+    let _ = src.length() + dst.length()
+    rc == 1
+  }
+}

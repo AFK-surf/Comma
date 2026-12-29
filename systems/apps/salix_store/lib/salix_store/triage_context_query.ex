@@ -3,7 +3,7 @@ defmodule SalixStore.TriageContextQuery do
 
   alias SalixStore.Repo
 
-  @ctx_cols "entry_id, kind, state, payload, next_check_at, resolved_at, extract(epoch FROM inserted_at) * 1000, extract(epoch FROM updated_at) * 1000"
+  @ctx_cols "entry_id, kind, state, payload, next_check_at, resolved_at, extract(epoch FROM inserted_at) * 1000, extract(epoch FROM updated_at) * 1000, updated_at"
   @raw_cols "entry_id, kind, state, payload, next_check_at, resolved_at, inserted_at, updated_at"
   @no_ch "AND COALESCE(payload->>'knowledge_scope', '') <> 'channel'"
   @ch_join "JOIN auth a ON c.tenant_id = a.tenant_id AND c.provider = a.provider AND c.connect_id = a.connect_id AND c.chat_id = a.chat_id AND c.authority_generation = a.authority_generation AND c.project_id = a.project_id"
@@ -19,26 +19,74 @@ defmodule SalixStore.TriageContextQuery do
      [pid, ids, k, s]}
   end
 
-  def active_context_query(pid, lim, k, s, channel, due_before \\ nil, due_after \\ nil)
+  def active_context_query(
+        pid,
+        lim,
+        k,
+        s,
+        channel,
+        due_before \\ nil,
+        due_after \\ nil,
+        after_cursor \\ nil
+      )
 
-  def active_context_query(pid, lim, k, s, %{} = ch, nil, nil) do
+  def active_context_query(pid, lim, k, s, %{} = ch, nil, nil, nil) do
     tail =
       "SELECT #{@ctx_cols} FROM relevant_all ORDER BY updated_at DESC, entry_id DESC LIMIT $2"
 
     ch_query(ch, 5, [pid, lim, k, s], active_union_ctes("$2", "$3", "$4"), tail)
   end
 
-  def active_context_query(pid, lim, k, s, nil, nil, nil) do
+  def active_context_query(pid, lim, k, s, nil, nil, nil, nil) do
     {"SELECT #{@ctx_cols} FROM triage_context_entries WHERE project_id = $1 AND state = 'active' AND ($3::text[] IS NULL OR kind = ANY($3::text[])) AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[])) #{@no_ch} ORDER BY updated_at DESC, entry_id DESC LIMIT $2",
      [pid, lim, k, s]}
   end
 
-  def active_context_query(pid, lim, k, s, nil, %DateTime{} = due_before, nil) do
+  def active_context_query(
+        pid,
+        lim,
+        k,
+        s,
+        nil,
+        nil,
+        nil,
+        {:recent, %DateTime{} = before_updated_at, before_entry_id}
+      )
+      when is_binary(before_entry_id) do
+    {"SELECT #{@ctx_cols} FROM triage_context_entries WHERE project_id = $1 AND state = 'active' AND ($3::text[] IS NULL OR kind = ANY($3::text[])) AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[])) #{@no_ch} AND (updated_at, entry_id) < ($5, $6) ORDER BY updated_at DESC, entry_id DESC LIMIT $2",
+     [pid, lim, k, s, before_updated_at, before_entry_id]}
+  end
+
+  def active_context_query(pid, lim, k, s, nil, %DateTime{} = due_before, nil, nil) do
     {"SELECT #{@ctx_cols} FROM triage_context_entries WHERE project_id = $1 AND state = 'active' AND kind = 'follow_up' AND ($3::text[] IS NULL OR kind = ANY($3::text[])) AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[])) #{@no_ch} AND next_check_at IS NOT NULL AND next_check_at <= $5 ORDER BY next_check_at ASC, entry_id ASC LIMIT $2",
      [pid, lim, k, s, due_before]}
   end
 
-  def active_context_query(pid, lim, k, s, nil, %DateTime{} = due_before, %DateTime{} = due_after) do
+  def active_context_query(
+        pid,
+        lim,
+        k,
+        s,
+        nil,
+        %DateTime{} = due_before,
+        nil,
+        {:due, %DateTime{} = after_next_check_at, after_entry_id}
+      )
+      when is_binary(after_entry_id) do
+    {"SELECT #{@ctx_cols} FROM triage_context_entries WHERE project_id = $1 AND state = 'active' AND kind = 'follow_up' AND ($3::text[] IS NULL OR kind = ANY($3::text[])) AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[])) #{@no_ch} AND next_check_at IS NOT NULL AND next_check_at <= $5 AND (next_check_at, entry_id) > ($6, $7) ORDER BY next_check_at ASC, entry_id ASC LIMIT $2",
+     [pid, lim, k, s, due_before, after_next_check_at, after_entry_id]}
+  end
+
+  def active_context_query(
+        pid,
+        lim,
+        k,
+        s,
+        nil,
+        %DateTime{} = due_before,
+        %DateTime{} = due_after,
+        nil
+      ) do
     {"SELECT #{@ctx_cols} FROM triage_context_entries WHERE project_id = $1 AND state = 'active' AND kind = 'follow_up' AND ($3::text[] IS NULL OR kind = ANY($3::text[])) AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[])) #{@no_ch} AND next_check_at IS NOT NULL AND next_check_at >= $6 AND next_check_at <= $5 ORDER BY next_check_at ASC, entry_id ASC LIMIT $2",
      [pid, lim, k, s, due_before, due_after]}
   end
@@ -87,7 +135,7 @@ defmodule SalixStore.TriageContextQuery do
           {"", [pid, lim, terms, k, s, now]}
       end
 
-    {"WITH candidates AS (SELECT entry_id, kind, updated_at, payload->>'evidence_at_ms' AS evidence_at_ms, search_terms, triage_context_search_terms(coalesce(payload->>'subject', '')) AS subject_terms, matched.hits FROM triage_context_entries, LATERAL (SELECT count(*) AS hits FROM unnest($3::text[]) AS term WHERE term = ANY(search_terms)) AS matched WHERE project_id = $1 AND state = 'active' AND search_terms && $3::text[] AND matched.hits >= LEAST(2, cardinality($3::text[])) AND ($4::text[] IS NULL OR kind = ANY($4::text[])) AND ($5::text[] IS NULL OR payload->>'knowledge_scope' = ANY($5::text[])) #{@no_ch}#{due_sql}), term_df AS MATERIALIZED (SELECT term, count(*) AS df FROM candidates, LATERAL unnest($3::text[]) AS term WHERE term = ANY(candidates.search_terms) GROUP BY term), scored AS (SELECT c.entry_id, c.updated_at, c.hits, #{weighted_score_sql("$6")} AS score FROM candidates c), top_ids AS (SELECT entry_id, updated_at, hits, score FROM scored ORDER BY score DESC, hits DESC, updated_at DESC, entry_id DESC LIMIT $2) SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, extract(epoch FROM t.inserted_at) * 1000, extract(epoch FROM t.updated_at) * 1000 FROM top_ids JOIN triage_context_entries t ON t.project_id = $1 AND t.entry_id = top_ids.entry_id ORDER BY top_ids.score DESC, top_ids.hits DESC, top_ids.updated_at DESC, top_ids.entry_id DESC",
+    {"WITH candidates AS (SELECT entry_id, kind, updated_at, payload->>'evidence_at_ms' AS evidence_at_ms, search_terms, triage_context_search_terms(coalesce(payload->>'subject', '')) AS subject_terms, matched.hits FROM triage_context_entries, LATERAL (SELECT count(*) AS hits FROM unnest($3::text[]) AS term WHERE term = ANY(search_terms)) AS matched WHERE project_id = $1 AND state = 'active' AND search_terms && $3::text[] AND matched.hits >= LEAST(2, cardinality($3::text[])) AND ($4::text[] IS NULL OR kind = ANY($4::text[])) AND ($5::text[] IS NULL OR payload->>'knowledge_scope' = ANY($5::text[])) #{@no_ch}#{due_sql}), term_df AS MATERIALIZED (SELECT term, count(*) AS df FROM candidates, LATERAL unnest($3::text[]) AS term WHERE term = ANY(candidates.search_terms) GROUP BY term), scored AS (SELECT c.entry_id, c.updated_at, c.hits, #{weighted_score_sql("$6")} AS score FROM candidates c), top_ids AS (SELECT entry_id, updated_at, hits, score FROM scored ORDER BY score DESC, hits DESC, updated_at DESC, entry_id DESC LIMIT $2) SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, extract(epoch FROM t.inserted_at) * 1000, extract(epoch FROM t.updated_at) * 1000, t.updated_at FROM top_ids JOIN triage_context_entries t ON t.project_id = $1 AND t.entry_id = top_ids.entry_id ORDER BY top_ids.score DESC, top_ids.hits DESC, top_ids.updated_at DESC, top_ids.entry_id DESC",
      params}
   end
 

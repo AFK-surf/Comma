@@ -296,9 +296,10 @@ test "agent browser screen renders JPEG frames and forwards mouse, wheel, and ke
   t.dispose()
 }
 
-test "agent browser releases superseded and closed JPEG frame keys from global image table" {
+test "agent browser reuses one stable JPEG key without blank frames between decodes and releases it on close" {
   let m = ab_model_on_task()
   let red_jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
+  let blue_jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDxyiiiv3E8w//Z"
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
     ..m.agent_browser.get(),
@@ -313,28 +314,131 @@ test "agent browser releases superseded and closed JPEG frame keys from global i
     frame_seq: 1,
     frame_data: red_jpeg,
   })))
-  let t = page(m)
-  t.run_shown(300.0)
-  let keys : Array[String] = []
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, scale=2.0, theme=comma_ui::ui_theme, platform=0, finish=false)
+  t.draw()
+  t.finish_all()
+  t.frame(ms=16.0)
+  let panel_key = "mem:agent-browser/frame-" + ab_frame_serial.v.to_string()
+  debug_assert(ui::has_image(panel_key) && ui::image_any_ready(panel_key), "initial frame decoded under panel key")
+  let baseline_imgs = t.drawn_images().length()
+
+  // Alternating distinct frames reuse the same key so the previous decoded texture stands in while the next JPEG decodes.
+  let keys : Array[String] = [panel_key]
   for seq in 2..<14 {
-    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(), frame_seq: seq, frame_data: red_jpeg })))
-    t.run_shown(40.0)
+    let data = if seq % 2 == 0 { blue_jpeg } else { red_jpeg }
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(), frame_seq: seq, frame_data: data })))
+    t.frame(ms=16.0)
     let k = "mem:agent-browser/frame-" + ab_frame_serial.v.to_string()
     if ui::has_image(k) && !keys.contains(k) {
       keys.push(k)
     }
+    debug_assert(ui::image_any_ready(panel_key), "stand-in texture stays ready before async decode finishes at seq=\{seq}")
+    debug_assert(t.drawn_images().length() == baseline_imgs, "no blank frame before decode at seq=\{seq}: \{t.drawn_images().length()} vs \{baseline_imgs}")
+    t.finish_all()
+    t.frame(ms=16.0)
+    debug_assert(t.drawn_images().length() == baseline_imgs, "frame stays drawn after decode at seq=\{seq}")
   }
-  debug_assert(keys.length() == 12, "all 12 frames registered")
+  debug_assert(keys.length() == 1, "all frames reuse a single stable panel key: \{keys.length()}")
   m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Closed)))
   t.run_shown(400.0)
-  let mut kept = 0
-  for k in keys {
-    if ui::has_image(k) {
-      kept = kept + 1
+  t.dispose()
+  debug_assert(!ui::has_image(panel_key), "JPEG frame key released after panel closes")
+}
+
+test "agent browser floating panel drags from top bar, read-only address bar, and uncontrolled viewport" {
+  let m = ab_model_on_task()
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Sign in", url: "https://appstoreconnect.apple.com/login" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Waiting,
+    controlling: false,
+    error: None,
+    has_frame: true,
+    frame_width: 1280.0,
+    frame_height: 720.0,
+  })))
+  let t = page(m)
+  t.run_for(300.0)
+  let p0 = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+
+  // 1. Status dot area shows Grab cursor and drags the floating panel.
+  t.move_to(p0.0 + 20.0, p0.1 + 22.0)
+  t.frame(ms=16.0)
+  debug_assert(t.cursor() == view::Cursor::Grab, "top bar dot area shows Grab cursor: \{t.cursor().to_string()}")
+  t.drag(p0.0 + 20.0, p0.1 + 22.0, p0.0 - 60.0, p0.1 + 60.0, steps=5)
+  t.run_for(100.0)
+  let p1 = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert((p1.0 - (p0.0 - 80.0)).abs() < 1.0 && (p1.1 - (p0.1 + 38.0)).abs() < 1.0, "dot drag moves panel: (\{p1.0 - p0.0}, \{p1.1 - p0.1})")
+
+  // 2. Top 4px strip above the address bar is not stolen by near-touch reach and drags the panel.
+  t.move_to(p1.0 + 120.0, p1.1 + 4.0)
+  t.frame(ms=16.0)
+  debug_assert(t.cursor() == view::Cursor::Grab, "top strip shows Grab cursor: \{t.cursor().to_string()}")
+  t.drag(p1.0 + 120.0, p1.1 + 4.0, p1.0 + 60.0, p1.1 + 64.0, steps=5)
+  t.run_for(100.0)
+  let p2 = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert((p2.0 - (p1.0 - 60.0)).abs() < 1.0 && (p2.1 - (p1.1 + 60.0)).abs() < 1.0, "top strip drag moves panel: (\{p2.0 - p1.0}, \{p2.1 - p1.1})")
+
+  // 3. Read-only address bar while floating shows Grab cursor and drags the panel; plain click focuses without moving.
+  let addr = t.get(view::Role::TextField, label=msg("chat_browser_address")).rect
+  t.move_to(addr.0 + 40.0, addr.1 + addr.3 / 2.0)
+  t.frame(ms=16.0)
+  debug_assert(t.cursor() == view::Cursor::Grab, "read-only floating address bar shows Grab cursor: \{t.cursor().to_string()}")
+  t.tap(addr.0 + 40.0, addr.1 + addr.3 / 2.0)
+  t.run_for(50.0)
+  let p2_tap = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert((p2_tap.0 - p2.0).abs() < 0.5 && (p2_tap.1 - p2.1).abs() < 0.5, "plain click on address bar does not move panel")
+  t.drag(addr.0 + 40.0, addr.1 + addr.3 / 2.0, addr.0 - 40.0, addr.1 + addr.3 / 2.0 + 50.0, steps=5)
+  t.run_for(100.0)
+  let p3 = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert((p3.0 - (p2.0 - 80.0)).abs() < 1.0 && (p3.1 - (p2.1 + 50.0)).abs() < 1.0, "read-only address bar drag moves panel: (\{p3.0 - p2.0}, \{p3.1 - p2.1})")
+
+  // 4. Viewport when not controlling drags the panel without sending remote mouse events.
+  let scr = t.get(view::Role::TextField, label=msg("chat_browser_screen")).rect
+  t.move_to(scr.0 + 100.0, scr.1 + 100.0)
+  t.frame(ms=16.0)
+  debug_assert(t.cursor() == view::Cursor::Grab, "uncontrolled floating viewport shows Grab cursor: \{t.cursor().to_string()}")
+  fx.clear()
+  t.drag(scr.0 + 100.0, scr.1 + 100.0, scr.0 + 160.0, scr.1 + 60.0, steps=5)
+  t.run_for(100.0)
+  let p4 = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert((p4.0 - (p3.0 + 60.0)).abs() < 1.0 && (p4.1 - (p3.1 - 40.0)).abs() < 1.0, "uncontrolled viewport drag moves panel: (\{p4.0 - p3.0}, \{p4.1 - p3.1})")
+  debug_assert(fx.length() == 0, "uncontrolled viewport drag sends no remote browser events")
+
+  // 5. Once controlling, top strip still drags the panel, editable address bar shows IBeam, and viewport forwards mouse.
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+  })))
+  t.run_for(100.0)
+  let p5_base = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  let addr_edit = t.get(view::Role::TextField, label=msg("chat_browser_address")).rect
+  t.move_to(addr_edit.0 + 40.0, addr_edit.1 + addr_edit.3 / 2.0)
+  t.frame(ms=16.0)
+  debug_assert(t.cursor() == view::Cursor::IBeam, "controlling address bar restores IBeam cursor: \{t.cursor().to_string()}")
+  t.drag(p5_base.0 + 120.0, p5_base.1 + 4.0, p5_base.0 + 180.0, p5_base.1 + 24.0, steps=5)
+  t.run_for(100.0)
+  let p5 = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert((p5.0 - (p5_base.0 + 60.0)).abs() < 1.0 && (p5.1 - (p5_base.1 + 20.0)).abs() < 1.0, "top strip still drags while controlling: (\{p5.0 - p5_base.0}, \{p5.1 - p5_base.1})")
+  let scr_ctrl = t.get(view::Role::TextField, label=msg("chat_browser_screen")).rect
+  fx.clear()
+  t.drag(scr_ctrl.0 + 100.0, scr_ctrl.1 + 100.0, scr_ctrl.0 + 150.0, scr_ctrl.1 + 120.0, steps=5)
+  t.run_for(100.0)
+  let p6 = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert((p6.0 - p5.0).abs() < 0.5 && (p6.1 - p5.1).abs() < 0.5, "controlling viewport drag does not move panel")
+  let mut saw_remote_mouse = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("down", _, _, "left", _, _, _)) => saw_remote_mouse = true
+      _ => ()
     }
   }
+  debug_assert(saw_remote_mouse, "controlling viewport forwards mouse drag to remote tab")
   t.dispose()
-  debug_assert(kept == 0, "all JPEG frame keys released after panel closes; kept=" + kept.to_string())
 }
 
 test "agent browser floats inside the route's card with the Chat Sidebar open, the gap before the sidebar's card counted" {

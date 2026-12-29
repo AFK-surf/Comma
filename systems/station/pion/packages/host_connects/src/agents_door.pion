@@ -1,0 +1,268 @@
+import "thread"
+import "net"
+import "station_tasks_core"
+import "json"
+import "host_runtime"
+
+struct AgentsDoor {
+  runner : TaskRunner
+  listener : thread::Thread
+}
+
+fn AgentsDoor::stop(self : AgentsDoor) -> Unit {
+  self.runner.stop.store(1)
+  self.runner.bindings.with_lock(fn(m) {
+    for k in m.keys() { match m.get(k) { Some(b) => b.cancel.store(1); None => () } }
+  })
+  self.listener.join()
+  self.runner.join_all_prep_threads()
+}
+
+fn AgentsDoor::close(self : AgentsDoor) -> Unit {
+  self.stop()
+  release_pump()
+}
+
+fn start_agents_door(
+  w : World,
+  cmd : Channel[TasksRuntimeCmd],
+  posts : TaskOutboundBridge,
+  coding : CodingManager,
+  logins : TaskLoginsManager,
+  test_overrides : Mutex[TaskRunnerTestOverrides],
+) -> Result[AgentsDoor, String] {
+  let fd = tcp_listen(w, "127.0.0.1", 0)
+  if fd<0 { return Err("cannot bind agent loopback") }
+  let port = tcp_local_port(w, fd)
+  if port <= 0 || !tcp_set_nonblock(w, fd, true) { tcp_close(w, fd); return Err("cannot configure agent listener") }
+  let pump = match acquire_pump(w) { Ok(p) => p; Err(e) => { tcp_close(w, fd); return Err(e) } }
+  let runner = TaskRunner::{ world: w, pump, posts, coding, logins, test_overrides, bindings: Mutex::new(Map::new()), prep_threads: Mutex::new([]), stop: AtomicInt::new(0), url: "http://127.0.0.1:"+port.to_string()+"/mcp" }
+  let ready : Channel[Bool] = Channel::new(1)
+  let r = runner
+  let job = fn() {
+    let poller = match net::poller_new(w) {
+      Ok(p) => p
+      Err(_) => { tcp_close(w, fd); let _ = ready.send(false); return }
+    }
+    if !net::poller_add(w, poller, fd, net::EV_READ) {
+      net::poller_close(w, poller)
+      tcp_close(w, fd)
+      let _ = ready.send(false)
+      return
+    }
+    let _ = ready.send(true)
+    let handlers : Array[TrackedCallbackHandler] = []
+    while r.stop.load() == 0 {
+      let _ = net::poller_wait(w, poller, 50)
+      let client = tcp_accept_nb(w, fd)
+      if client<0 { continue }
+      let mut i = handlers.length()
+      while i>0 {
+        i = i-1
+        if handlers[i].done.load() != 0 {
+          handlers[i].handle.join()
+          handlers[i] = handlers[handlers.length()-1]
+          let _ = handlers.pop()
+        }
+      }
+      if handlers.length() >= 32 { tcp_close(w, client); continue }
+      let done = AtomicInt::new(0)
+      let handler = fn() {
+        serve_loopback_request(w, r.stop, 16777216, fn(req) { mcp_request(r, cmd, req) }, client, r.stop)
+        done.store(1)
+      }
+      match thread::start(move handler) {
+        Ok(th) => handlers.push(TrackedCallbackHandler::{ done, handle: th })
+        Err(_) => tcp_close(w, client)
+      }
+    }
+    net::poller_close(w, poller)
+    tcp_close(w, fd)
+    for h in handlers { h.handle.join() }
+  }
+  match thread::start(move job) {
+    Ok(listener) => if ready.recv() == Some(true) {
+      Ok(AgentsDoor::{ runner, listener })
+    } else {
+      listener.join()
+      release_pump()
+      Err("cannot register MCP listener")
+    }
+    Err(e) => { tcp_close(w, fd); release_pump(); Err(e.to_string()) }
+  }
+}
+
+fn mcp_request(r : TaskRunner, cmd : Channel[TasksRuntimeCmd], req : ParsedCallbackReq) -> MeetingHttpResp {
+  if req.path == "/health" && req.method == "GET" { return meeting_resp_json(200, json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])) }
+  if req.path != "/mcp" { return meeting_resp_empty(404) }
+  if req.method != "POST" { return meeting_resp_empty(405) }
+  let auth = req.headers.get("authorization").unwrap_or("")
+  let token = meeting_bearer_token(auth)
+  let binding = r.bindings.with_lock(fn(m) {
+    let mut found : Option[TaskBinding] = None
+    for k in m.keys() {
+      if station_tasks_core::constant_time_eq(k.to_bytes(), token.to_bytes()) { found = m.get(k) }
+    }
+    found
+  })
+  let b = match binding {
+    Some(v) if v.cancel.load() == 0 => v
+    _ => return meeting_resp_empty(401)
+  }
+  let call = match json::parse(req.body.to_string()) { Ok(v) => v; Err(_) => return meeting_resp_empty(400) }
+  let id = match json_get_field(call, "id") { Some(v) => v; None => return meeting_resp_empty(202) }
+  let p = json_get_field(call, "params").unwrap_or(json::JsonValue::JNull)
+  let result = match json_get_str(call, "method").unwrap_or("") {
+    "ping" => json::JsonValue::JObj([])
+    "initialize" => json::JsonValue::JObj([
+      json::field("protocolVersion", json::JsonValue::JStr(json_get_str(p, "protocolVersion").unwrap_or("2025-06-18"))),
+      json::field("capabilities", json::JsonValue::JObj([json::field("tools", json::JsonValue::JObj([]))])),
+      json::field("serverInfo", json::JsonValue::JObj([json::field("name", json::JsonValue::JStr("comma-station")), json::field("version", json::JsonValue::JStr("0.1.0"))])),
+    ])
+    "tools/list" => tool_schemas()
+    "tools/call"=> {
+      let (bad, msg) = match run_task_tool(r, cmd, b, json_get_str(p, "name").unwrap_or(""), json_get_field(p, "arguments").unwrap_or(json::JsonValue::JNull)) {
+        Ok(s) => (false, s)
+        Err(e) => (true, e)
+      }
+      json::JsonValue::JObj([json::field("isError", json::JsonValue::JBool(bad)), json::field("content", json::JsonValue::JArr([json::JsonValue::JObj([json::field("type", json::JsonValue::JStr("text")), json::field("text", json::JsonValue::JStr(msg))])]))])
+    }
+    _ => return meeting_resp_json(200, json::JsonValue::JObj([json::field("jsonrpc", json::JsonValue::JStr("2.0")), json::field("id", id), json::field("error", json::JsonValue::JObj([json::field("code", json::JsonValue::JInt(-32601L)), json::field("message", json::JsonValue::JStr("method not found"))]))]))
+  }
+  meeting_resp_json(200, json::JsonValue::JObj([json::field("jsonrpc", json::JsonValue::JStr("2.0")), json::field("id", id), json::field("result", result)]))
+}
+
+fn valid_done(s : String) -> Bool {
+  let lower = ascii_lower(s)
+  let bare = StringBuilder::new()
+  let mut i = 0
+  while i < lower.length() {
+    let start = i
+    let lead = lower.code_unit_at(i)
+    i = i + 1
+    let mut cp = if lead < 128 { lead } else if lead < 224 { lead & 31 } else if lead < 240 { lead & 15 } else { lead & 7 }
+    while i < lower.length() && (lower.code_unit_at(i) & 192) == 128 {
+      cp = cp * 64 + (lower.code_unit_at(i) & 63)
+      i = i + 1
+    }
+    if reason_char(cp) { bare.write_string(lower.slice(start, i)) }
+  }
+  let v = bare.to_string()
+  match v {
+    "做完了"|"已完成"|"全部完成"|"都完成了"|"done"|"ok"|"alldone"|"finished"|"allfinished" => false
+    _ => station_tasks_core::utf8_char_count(v) >= 6
+  }
+}
+
+fn run_task_tool(r : TaskRunner, cmd : Channel[TasksRuntimeCmd], b : TaskBinding, name : String, args : json::JsonValue) -> Result[String, String] {
+  if name == "login" {
+    return r.logins.run_tool(r.world, b.launch.session, b.workspace, args)
+  }
+  let post = name == "chat_post"
+  if !post && name != "chat_state" { return Err("unknown tool") }
+  let to = json_get_str(args, "to")
+  if json_has_field(args, "to") && to != Some(b.launch.address) { return Err("wrong conversation") }
+  let kind = json_get_str(args, "kind").unwrap_or("")
+  let done = json_get_str(args, "done").unwrap_or("").trim().to_string()
+  let need = json_get_str(args, "need").unwrap_or("").trim().to_string()
+  if (kind != "all_done" && done != "") || (kind != "need_human" && need != "") { return Err("done or need does not match kind") }
+  let mut clean = json::JsonValue::JObj([])
+  match kind {
+    "all_done" if valid_done(done) => clean = json_obj_set_field(clean, "done", json::JsonValue::JStr(done))
+    "need_human" if need != "" => clean = json_obj_set_field(clean, "need", json::JsonValue::JStr(need))
+    "waiting" if !post => {
+      let why = json_get_str(args, "for").unwrap_or("").trim().to_string()
+      let sec = match json_get_field(args, "seconds") { Some(json::JsonValue::JInt(n)) if n >= 10L && n <= 3600L => n.to_int(); _ => 0 }
+      if why == "" || sec<10 || sec>3600 { return Err("waiting requires for and seconds (10..3600)") }
+      clean = json_obj_set_field(clean, "for", json::JsonValue::JStr(why))
+      clean = json_obj_set_field(clean, "seconds", json::JsonValue::JInt(sec.to_int64()))
+    }
+    "" if post && !json_has_field(args, "kind") => ()
+    _ => return Err("invalid kind or missing reason")
+  }
+  if kind != "" { clean = json_obj_set_field(clean, "kind", json::JsonValue::JStr(if kind == "need_human" { "need_help" } else { kind })) }
+  if !post && kind == "need_human" {
+    let about = json_get_str(args, "about").unwrap_or("")
+    if about == "" { return Err("about must identify your question") }
+    clean = json_obj_set_field(clean, "about", json::JsonValue::JStr(about))
+  }
+  let mut seq : Option[Int64] = None
+  if post {
+    let text = match json_get_field(args, "text") {
+      None => ""
+      Some(json::JsonValue::JStr(s)) => s.trim().to_string()
+      _ => return Err("text must be a string")
+    }
+    if json_has_field(args, "card") { return Err("cards are unavailable") }
+    clean = json_obj_set_field(clean, "text", json::JsonValue::JStr(text))
+    match json_get_field(args, "milestones") {
+      None => ()
+      Some(json::JsonValue::JArr(ms)) if ms.length()>0 && ms.length() <= 20 => {
+        if text == "" && kind != "" { return Err("milestones alone cannot end a turn") }
+        for v in ms {
+          match v {
+            json::JsonValue::JStr(s) if s.trim() != "" && station_tasks_core::utf8_char_count(s) <= 80 && !s.contains("\n") => ()
+            _ => return Err("invalid milestone")
+          }
+        }
+        clean = json_obj_set_field(clean, "milestones", json::JsonValue::JArr(ms))
+      }
+      _ => return Err("invalid milestones")
+    }
+    let files = stage_task_files(r.world,b.workspace,args)?
+    if text == "" && files.length()==0 && !json_has_field(clean,"milestones") { return Err("empty post") }
+    if files.length()>0 { clean = json_obj_set_field(clean,"attachments",task_file_json(files,true)) }
+    if b.launch.peer != "" {
+      seq = Some(b.post(r.posts, clean, files)?)
+    }
+  }
+  let reply : Channel[Result[Option[String], String]] = Channel::new(1)
+  if !cmd.send(TasksRuntimeCmd::Record(b.token, host_runtime::stringify_ecma_json(clean), post, seq, reply)) { return Err("station stopped") }
+  match reply.recv() {
+    Some(Ok(posted_ts)) => {
+      if kind != "" { b.declared.store(1) }
+      match posted_ts {
+        Some(ts) => Ok("Posted to " + b.launch.address + " ts " + ts)
+        None => Ok("Recorded " + kind)
+      }
+    }
+    Some(Err(e)) => Err(e)
+    None => Err("station stopped")
+  }
+}
+
+fn tool_schemas() -> json::JsonValue {
+  let schema = "{\"tools\":[" +
+  "{\"name\":\"chat_post\",\"description\":\"Post to the current conversation.\"," +
+  "\"inputSchema\":{\"type\": \"object\", \"additionalProperties\": false,\"properties\":{" +
+  "\"to\": {\"type\": \"string\"}" +
+  ",\"text\": {\"type\": \"string\"}" +
+  ",\"files\": {\"type\": \"array\", \"maxItems\": 10, \"items\": {\"type\": \"string\"}}" +
+  ",\"milestones\": {\"type\": \"array\", \"maxItems\": 20, \"items\": {\"type\": \"string\", \"maxLength\": 80}}" +
+  ",\"kind\": {\"type\": \"string\", \"enum\": [\"all_done\", \"need_human\"]}" +
+  ",\"need\": {\"type\": \"string\", \"description\": \"Say what the person must decide for need_human.\"}" +
+  ",\"done\": {\"type\": \"string\", \"description\": \"Give evidence for all_done.\"}" +
+  "}}}" +
+  ",{\"name\":\"chat_state\",\"description\":\"End the turn without posting.\"," +
+  "\"inputSchema\":{\"type\": \"object\", \"required\": [\"kind\"], \"additionalProperties\": false,\"properties\":{" +
+  "\"kind\": {\"type\": \"string\", \"enum\": [\"all_done\", \"need_human\", \"waiting\"]}" +
+  ",\"done\": {\"type\": \"string\", \"description\": \"Give evidence for all_done.\"}" +
+  ",\"need\": {\"type\": \"string\", \"description\": \"Say what the person must decide for need_human.\"}" +
+  ",\"seconds\": {\"type\": \"integer\", \"minimum\": 10, \"maximum\": 3600}" +
+  ",\"for\": {\"type\": \"string\"}" +
+  ",\"about\": {\"type\": \"string\", \"description\": \"Your question timestamp for need_human.\"}" +
+  "}}}" +
+  ",{\"name\":\"login\",\"description\":\"Run an interactive CLI login command for the person.\"," +
+  "\"inputSchema\":{\"type\": \"object\", \"additionalProperties\": false,\"properties\":{" +
+  "\"command\": {\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"array\", \"items\": {\"type\": \"string\"}}]}" +
+  ",\"reason\": {\"type\": \"string\"}" +
+  ",\"fresh\": {\"type\": \"boolean\"}" +
+  ",\"id\": {\"type\": \"string\"}" +
+  ",\"input\": {\"type\": \"string\"}" +
+  ",\"key\": {\"type\": \"string\", \"enum\": [\"Enter\", \"Tab\", \"Up\", \"Down\", \"Left\", \"Right\", \"Escape\", \"Space\", \"CtrlC\"]}" +
+  ",\"paste\": {\"type\": \"boolean\"}" +
+  ",\"cancel\": {\"type\": \"boolean\"}" +
+  "}}}" +
+  "]}"
+  json::parse(schema).unwrap_or(json::JsonValue::JNull)
+}

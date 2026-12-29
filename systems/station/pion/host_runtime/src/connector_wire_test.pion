@@ -1,0 +1,592 @@
+import "json"
+
+fn hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else {
+    -1
+  }
+}
+
+fn bytes_from_hex(h : String) -> Bytes {
+  let n = h.length() / 2
+  let out = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    let hi = hex_val(h.code_unit_at(i * 2))
+    let lo = hex_val(h.code_unit_at(i * 2 + 1))
+    out[i] = ((hi << 4) | lo).to_byte()
+    i = i + 1
+  }
+  out
+}
+
+fn hex_char(v : Int) -> Byte {
+  if v < 10 {
+    (48 + v).to_byte()
+  } else {
+    (87 + v).to_byte()
+  }
+}
+
+fn bytes_to_hex(b : Bytes) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < b.length() {
+    let v = b[i].to_int() & 0xFF
+    sb.write_byte(hex_char(v >> 4))
+    sb.write_byte(hex_char(v & 15))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn repeat_byte(v : Byte, n : Int) -> Bytes {
+  let out = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    out[i] = v
+    i = i + 1
+  }
+  out
+}
+
+fn make_binary_stream_raw(head_bytes : Bytes, tail : Bytes) -> Bytes {
+  let out = Bytes::new(5 + head_bytes.length() + tail.length())
+  out[0] = STREAM_FRAME.to_byte()
+  write_u32_be(out, 1, head_bytes.length().to_int64())
+  let mut i = 0
+  while i < head_bytes.length() {
+    out[5 + i] = head_bytes[i]
+    i = i + 1
+  }
+  let mut j = 0
+  while j < tail.length() {
+    out[5 + head_bytes.length() + j] = tail[j]
+    j = j + 1
+  }
+  out
+}
+
+test "W01 top-level omitempty preserves skills empty array and nested falsy values" {
+  let msg = connector_message(
+    [
+      json::field("id", json::JsonValue::JStr("req-1")),
+      json::field("type", json::JsonValue::JStr("request")),
+      json::field("method", json::JsonValue::JStr("")),
+      json::field("connection_generation", json::JsonValue::JInt(0L)),
+      json::field("binary_streams", json::JsonValue::JBool(false)),
+      json::field("error", json::JsonValue::JNull),
+      json::field("skills", json::JsonValue::JArr([])),
+      json::field("capabilities", json::JsonValue::JObj([])),
+      json::field(
+        "params",
+        json::JsonValue::JObj([
+          json::field("x", json::JsonValue::JBool(false)),
+          json::field("empty", json::JsonValue::JStr("")),
+          json::field("nil", json::JsonValue::JNull),
+        ]),
+      ),
+      json::field("result", json::JsonValue::JObj([json::field("n", json::JsonValue::JInt(0L))])),
+      json::field("unknown_top", json::JsonValue::JStr("keep")),
+    ],
+    Option::None,
+  )
+  let encoded = encode_message(msg)
+  debug_assert(json::obj_get(encoded, "method") is Option::None, "empty string omitted")
+  debug_assert(json::obj_get(encoded, "connection_generation") is Option::None, "zero omitted")
+  debug_assert(json::obj_get(encoded, "binary_streams") is Option::None, "false omitted")
+  debug_assert(json::obj_get(encoded, "error") is Option::None, "null omitted")
+  debug_assert(json::obj_get(encoded, "skills") is Option::Some(json::JsonValue::JArr(_)), "skills:[] kept")
+  debug_assert(json::obj_get(encoded, "capabilities") is Option::Some(json::JsonValue::JObj(_)), "empty obj kept")
+  debug_assert(json::obj_get(encoded, "unknown_top") is Option::Some(json::JsonValue::JStr("keep")), "unknown kept")
+  match json::obj_get(encoded, "params") {
+    Option::Some(p) => {
+      debug_assert(json::obj_get(p, "x") is Option::Some(json::JsonValue::JBool(false)), "params.x=false kept")
+      debug_assert(json::obj_get(p, "empty") is Option::Some(json::JsonValue::JStr("")), "params.empty kept")
+      debug_assert(json::obj_get(p, "nil") is Option::Some(json::JsonValue::JNull), "params.nil kept")
+    }
+    Option::None => debug_assert(false, "params missing")
+  }
+  match json::obj_get(encoded, "result") {
+    Option::Some(r) => debug_assert(json::obj_get(r, "n") is Option::Some(json::JsonValue::JInt(0L)), "result.n=0 kept")
+    Option::None => debug_assert(false, "result missing")
+  }
+}
+
+test "W02 stream empty fields, extra keys dropped on send, done text never binary" {
+  let s_empty = empty_stream()
+  let m_empty = connector_message([], Option::Some(s_empty))
+  debug_assert(encode_message_json(m_empty) == "{\"stream\":{}}", "empty stream stays object")
+
+  let m_extra = connector_message(
+    [
+      json::field(
+        "stream",
+        json::JsonValue::JObj([
+          json::field("channel", json::JsonValue::JStr("")),
+          json::field("eof", json::JsonValue::JBool(false)),
+          json::field("seq", json::JsonValue::JInt(0L)),
+          json::field("extra_key", json::JsonValue::JStr("drop")),
+        ]),
+      ),
+    ],
+    Option::None,
+  )
+  debug_assert(encode_message_json(m_extra) == "{\"stream\":{}}", "extra stream keys dropped on send")
+
+  let done_msg = stream_message(
+    "s-done",
+    StreamPayload::{
+      channel: Option::Some("done"),
+      data: StreamData::Text("{\"ok\":true}"),
+      eof: Option::Some(true),
+      seq: StreamSeq::Int(1L),
+      extra: [],
+    },
+  )
+  match encode_outgoing(done_msg, true, true) {
+    OutgoingFrame::Text(txt) => debug_assert(txt.contains("\\\"ok\\\":true"), "done text preserved verbatim")
+    OutgoingFrame::Binary(_) => debug_assert(false, "text stream data must not emit binary 0x02")
+  }
+}
+
+test "W03 negotiation matrix and empty bytes binary vs fallback" {
+  let empty_bytes_msg = connector_message(
+    [],
+    Option::Some(StreamPayload::{
+      channel: Option::None,
+      data: StreamData::RawBytes(Bytes::new(0)),
+      eof: Option::None,
+      seq: StreamSeq::Absent,
+      extra: [],
+    }),
+  )
+  match encode_outgoing(empty_bytes_msg, true, true) {
+    OutgoingFrame::Binary(b) => debug_assert(
+      bytes_to_hex(b) == "020000000d7b2273747265616d223a7b7d7d",
+      "empty bytes emits 0x02 header with 0-byte tail",
+    )
+    OutgoingFrame::Text(_) => debug_assert(false, "expected binary for empty RawBytes when negotiated")
+  }
+  match encode_outgoing(empty_bytes_msg, true, false) {
+    OutgoingFrame::Text(t) => debug_assert(t == "{\"stream\":{}}", "fallback omits empty bytes data")
+    OutgoingFrame::Binary(_) => debug_assert(false, "expected text fallback when peer_binary_streams=false")
+  }
+  match encode_outgoing(empty_bytes_msg, false, true) {
+    OutgoingFrame::Text(t) => debug_assert(t == "{\"stream\":{}}", "fallback when can_send_binary=false")
+    OutgoingFrame::Binary(_) => debug_assert(false, "expected text fallback when can_send_binary=false")
+  }
+}
+
+test "W04 exact canonical binary hex and base64 fallback" {
+  let raw = bytes_from_hex("00ff")
+  let msg = connector_message(
+    [],
+    Option::Some(StreamPayload::{
+      channel: Option::None,
+      data: StreamData::RawBytes(raw),
+      eof: Option::None,
+      seq: StreamSeq::Absent,
+      extra: [],
+    }),
+  )
+  match encode_outgoing(msg, true, true) {
+    OutgoingFrame::Binary(bin) => {
+      debug_assert(
+        bytes_to_hex(bin) == "020000000d7b2273747265616d223a7b7d7d00ff",
+        "W04 exact hex",
+      )
+      match decode_binary(bin) {
+        BinaryDecodeResult::Stream(dec) =>
+        match dec.stream {
+          Option::Some(s) =>
+          match stream_bytes(s) {
+            Ok(got) => debug_assert(bytes_equal(got, raw), "W04 decoded bytes match")
+            Err(_) => debug_assert(false, "stream_bytes failed")
+          }
+          Option::None => debug_assert(false, "missing stream")
+        }
+        _ => debug_assert(false, "expected Stream")
+      }
+    }
+    OutgoingFrame::Text(_) => debug_assert(false, "expected binary")
+  }
+  match encode_outgoing(msg, true, false) {
+    OutgoingFrame::Text(txt) => debug_assert(txt == "{\"stream\":{\"data\":\"AP8=\"}}", "W04 fallback base64")
+    OutgoingFrame::Binary(_) => debug_assert(false, "expected text")
+  }
+}
+
+test "W05 UTF-8 75-byte header length and invalid UTF-8 tail bytes" {
+  let raw = bytes_from_hex("00ff80c0afeda080feff")
+  let msg = stream_message(
+    "文",
+    StreamPayload::{
+      channel: Option::Some("data"),
+      data: StreamData::RawBytes(raw),
+      eof: Option::Some(true),
+      seq: StreamSeq::Int(1L),
+      extra: [],
+    },
+  )
+  match binary_stream_frame(msg) {
+    Option::Some(bin) => {
+      let head_len = read_u32_be(bin, 1)
+      debug_assert(head_len == 75L, "W05 fixed UTF-8 header must be 75 bytes")
+      match decode_binary(bin) {
+        BinaryDecodeResult::Stream(dec) =>
+        match dec.stream {
+          Option::Some(s) =>
+          match stream_bytes(s) {
+            Ok(got) => debug_assert(bytes_equal(got, raw), "invalid UTF-8 tail preserved")
+            Err(_) => debug_assert(false, "stream_bytes failed")
+          }
+          Option::None => debug_assert(false, "missing stream")
+        }
+        _ => debug_assert(false, "expected Stream")
+      }
+    }
+    Option::None => debug_assert(false, "expected binary frame")
+  }
+}
+
+test "W06 large payload 262144 B and 65536 B header without hub caps" {
+  let big_payload = Bytes::new(262144)
+  let mut i = 0
+  while i < 262144 {
+    big_payload[i] = (i & 0xFF).to_byte()
+    i = i + 1
+  }
+  let pad_sb = StringBuilder::new()
+  let mut k = 0
+  while k < 65500 {
+    pad_sb.write_byte(b'a')
+    k = k + 1
+  }
+  let msg = connector_message(
+    [json::field("pad", json::JsonValue::JStr(pad_sb.to_string()))],
+    Option::Some(StreamPayload::{
+      channel: Option::Some("data"),
+      data: StreamData::RawBytes(big_payload),
+      eof: Option::None,
+      seq: StreamSeq::Int(7L),
+      extra: [],
+    }),
+  )
+  match binary_stream_frame(msg) {
+    Option::Some(bin) => {
+      let head_len = read_u32_be(bin, 1)
+      debug_assert(head_len > 65535L, "header > 65535 allowed")
+      match decode_binary(bin) {
+        BinaryDecodeResult::Stream(dec) =>
+        match dec.stream {
+          Option::Some(s) =>
+          match stream_bytes(s) {
+            Ok(got) => debug_assert(bytes_equal(got, big_payload), "262144 B payload intact")
+            Err(_) => debug_assert(false, "stream_bytes failed")
+          }
+          Option::None => debug_assert(false, "missing stream")
+        }
+        _ => debug_assert(false, "expected Stream")
+      }
+    }
+    Option::None => debug_assert(false, "expected binary frame")
+  }
+}
+
+test "W07 short, OOB, high-bit u32, and unknown binary frame kinds ignored safely" {
+  let cases = [
+    "",
+    "02",
+    "0200",
+    "020000",
+    "02000000",
+    "0200000001",
+    "02000000037b7d",
+    "02800000007b7d",
+    "02ffffffff7b7d",
+    "0000000000",
+    "03000000027b7d",
+    "ff000000027b7d",
+  ]
+  for h in cases {
+    match decode_binary(bytes_from_hex(h)) {
+      BinaryDecodeResult::Ignored(_) => ()
+      _ => debug_assert(false, "expected Ignored for " + h)
+    }
+  }
+}
+
+test "W08 invalid JSON vs valid non-stream JSON and W09 stale stream.data & array stream" {
+  match decode_binary(bytes_from_hex("0200000000")) {
+    BinaryDecodeResult::InvalidJson(_) => ()
+    _ => debug_assert(false, "len=0 head must be InvalidJson")
+  }
+  let bad_json = bytes_from_hex("020000000b7b2273747265616d223a7b")
+  match decode_binary(bad_json) {
+    BinaryDecodeResult::InvalidJson(_) => ()
+    _ => debug_assert(false, "truncated JSON must be InvalidJson")
+  }
+  let valid_null = bytes_from_hex("02000000046e756c6c")
+  match decode_binary(valid_null) {
+    BinaryDecodeResult::Ignored(_) => ()
+    _ => debug_assert(false, "null JSON must be Ignored")
+  }
+  let arr_stream = bytes_from_hex("020000000d7b2273747265616d223a5b5d7d00ff")
+  match decode_binary(arr_stream) {
+    BinaryDecodeResult::Ignored(reason) => debug_assert(reason == "stream_field_is_array", "stream:[] rejected")
+    _ => debug_assert(false, "stream:[] must be Ignored")
+  }
+  // W09: stale stream.data in header must be overwritten by tail bytes
+  let stale_head = "{\"stream\":{\"channel\":\"data\",\"data\":\"STALE\"}}".to_bytes()
+  let tail = bytes_from_hex("deadbeef")
+  let frame = make_binary_stream_raw(stale_head, tail)
+  match decode_binary(frame) {
+    BinaryDecodeResult::Stream(dec) =>
+    match dec.stream {
+      Option::Some(s) =>
+      match stream_bytes(s) {
+        Ok(got) => debug_assert(bytes_equal(got, tail), "tail overwrites stale stream.data")
+        Err(_) => debug_assert(false, "stream_bytes failed")
+      }
+      Option::None => debug_assert(false, "missing stream")
+    }
+    _ => debug_assert(false, "expected Stream")
+  }
+}
+
+test "W10 relay encode/decode boundaries and non-01 separation" {
+  debug_assert(encode_relay(repeat_byte(0xAB.to_byte(), 31), Bytes::new(0)) is Err(_), "31 B peer rejected")
+  debug_assert(encode_relay(repeat_byte(0xAB.to_byte(), 33), Bytes::new(0)) is Err(_), "33 B peer rejected")
+  let peer = repeat_byte(0xAB.to_byte(), 32)
+  peer[0] = 0x00.to_byte()
+  peer[31] = 0xFF.to_byte()
+  match encode_relay(peer, Bytes::new(0)) {
+    Ok(f) => {
+      debug_assert(f.length() == 33, "empty relay is 33 B")
+      match decode_binary(f) {
+        BinaryDecodeResult::Relay(p, payload) => {
+          debug_assert(bytes_equal(p, peer), "relay peer exact")
+          debug_assert(payload.length() == 0, "relay payload empty")
+        }
+        _ => debug_assert(false, "expected Relay")
+      }
+    }
+    Err(_) => debug_assert(false, "32 B peer must succeed")
+  }
+  // 32 B total relay frame (short by 1) must be Ignored
+  let short_relay = Bytes::new(32)
+  short_relay[0] = 0x01.to_byte()
+  match decode_binary(short_relay) {
+    BinaryDecodeResult::Ignored(_) => ()
+    _ => debug_assert(false, "32 B relay must be Ignored")
+  }
+  // 34 B non-01 frame must not enter Relay
+  let non_relay = Bytes::new(34)
+  non_relay[0] = 0x03.to_byte()
+  match decode_binary(non_relay) {
+    BinaryDecodeResult::Ignored(_) => ()
+    _ => debug_assert(false, "0x03 must not decode as Relay")
+  }
+}
+
+test "W11 preserves out-of-order and duplicate seq plus unknown channel verbatim" {
+  let hb = encode_message_json(heartbeat_message())
+  debug_assert(hb == "{\"type\":\"heartbeat\"}", "heartbeat text")
+  let resp = encode_message_json(
+    response_message("r1", json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])),
+  )
+  debug_assert(resp.contains("\"type\":\"response\"") && resp.contains("\"id\":\"r1\""), "response builder")
+  let err_txt = encode_message_json(error_message("e1", "failed"))
+  debug_assert(err_txt.contains("\"type\":\"error\"") && err_txt.contains("\"error\":\"failed\""), "error builder")
+
+  let seq_a = "{\"id\":\"s1\",\"type\":\"stream\",\"stream\":{\"channel\":\"custom_chan\",\"seq\":5}}"
+  let seq_b = "{\"id\":\"s1\",\"type\":\"stream\",\"stream\":{\"channel\":\"ack\",\"seq\":5}}"
+  let seq_c = "{\"id\":\"s1\",\"type\":\"stream\",\"stream\":{\"channel\":\"done\",\"data\":\"{\\\"ok\\\":true}\",\"eof\":true,\"seq\":2}}"
+  for raw in [seq_a, seq_b, seq_c] {
+    match decode_text(raw) {
+      Ok(dec) => debug_assert(encode_message_json(dec) == raw, "W11 round-trip preserves fields and seq")
+      Err(_) => debug_assert(false, "decode_text failed on valid W11 frame")
+    }
+  }
+}
+
+test "P1-1 decode preserves explicit falsy stream fields, float/large seq, extension keys, and last-key-wins" {
+  // Explicit falsy defaults in 02 header must not be erased on decode; tail overwrites data.
+  let f_zeros = make_binary_stream_raw(
+    "{\"stream\":{\"eof\":false,\"seq\":0,\"channel\":\"\",\"data\":\"\"}}".to_bytes(),
+    bytes_from_hex("00ff"),
+  )
+  match decode_binary(f_zeros) {
+    BinaryDecodeResult::Stream(dec) => {
+      let head_str = stringify_ecma_json(decoded_head_json(dec))
+      debug_assert(head_str == "{\"stream\":{\"channel\":\"\",\"eof\":false,\"seq\":0}}", "explicit defaults preserved")
+      match dec.stream {
+        Option::Some(s) => {
+          debug_assert(s.channel == Option::Some(""), "channel Some(\"\") preserved")
+          debug_assert(s.eof == Option::Some(false), "eof Some(false) preserved")
+          debug_assert(s.seq is StreamSeq::Int(0L), "seq Int(0) preserved")
+        }
+        Option::None => debug_assert(false, "missing stream")
+      }
+    }
+    _ => debug_assert(false, "expected Stream")
+  }
+
+  // Fractional seq 1.5 and large float seq 1e20 preserved without truncation or Int64 clamping.
+  let f_frac = make_binary_stream_raw(
+    "{\"stream\":{\"seq\":1.5,\"extension\":\"v2\"}}".to_bytes(),
+    bytes_from_hex("00ff"),
+  )
+  match decode_binary(f_frac) {
+    BinaryDecodeResult::Stream(dec) => {
+      let head_str = stringify_ecma_json(decoded_head_json(dec))
+      debug_assert(head_str == "{\"stream\":{\"seq\":1.5,\"extension\":\"v2\"}}", "seq 1.5 and extension preserved")
+      // Sending that message drops extension key (W02) while preserving seq 1.5.
+      debug_assert(
+        encode_message_json(dec) == "{\"stream\":{\"data\":\"AP8=\",\"seq\":1.5}}",
+        "send drops stream extension but preserves seq 1.5",
+      )
+    }
+    _ => debug_assert(false, "expected Stream for 1.5")
+  }
+
+  let f_huge = make_binary_stream_raw(
+    "{\"stream\":{\"seq\":100000000000000000000}}".to_bytes(),
+    bytes_from_hex("00ff"),
+  )
+  match decode_binary(f_huge) {
+    BinaryDecodeResult::Stream(dec) => {
+      let head_str = stringify_ecma_json(decoded_head_json(dec))
+      debug_assert(head_str == "{\"stream\":{\"seq\":100000000000000000000}}", "seq 1e20 preserved verbatim")
+    }
+    _ => debug_assert(false, "expected Stream for 1e20")
+  }
+
+  // Duplicate keys collapse last-key-wins on decode (matching Node JSON.parse & Salix Jason).
+  let f_dup = make_binary_stream_raw(
+    "{\"id\":\"a\",\"id\":\"b\",\"stream\":{\"channel\":\"x\",\"channel\":\"y\",\"seq\":1,\"seq\":2}}".to_bytes(),
+    bytes_from_hex("42"),
+  )
+  match decode_binary(f_dup) {
+    BinaryDecodeResult::Stream(dec) => {
+      let head_str = stringify_ecma_json(decoded_head_json(dec))
+      debug_assert(
+        head_str == "{\"id\":\"b\",\"stream\":{\"channel\":\"y\",\"seq\":2}}",
+        "duplicate keys collapse last-key-wins",
+      )
+    }
+    _ => debug_assert(false, "expected Stream for dup keys")
+  }
+}
+
+test "P1-2 ECMA-262 number formatting matches Node 24.22.1 0x02 header byte lengths" {
+  let cases : Array[(Double, Int64, String)] = [
+    (1.0, 30L, "{\"params\":{\"n\":1},\"stream\":{}}"),
+    (-0.0, 30L, "{\"params\":{\"n\":0},\"stream\":{}}"),
+    (0.000001, 37L, "{\"params\":{\"n\":0.000001},\"stream\":{}}"),
+    (0.0000001, 33L, "{\"params\":{\"n\":1e-7},\"stream\":{}}"),
+    (100000000000000000000.0, 50L, "{\"params\":{\"n\":100000000000000000000},\"stream\":{}}"),
+    (1000000000000000000000.0, 34L, "{\"params\":{\"n\":1e+21},\"stream\":{}}"),
+  ]
+  for entry in cases {
+    let (num, expected_len, expected_json) = entry
+    let msg = connector_message(
+      [json::field("params", json::JsonValue::JObj([json::field("n", json::JsonValue::JFloat(num))]))],
+      Option::Some(StreamPayload::{
+        channel: Option::None,
+        data: StreamData::RawBytes(bytes_from_hex("00ff")),
+        eof: Option::None,
+        seq: StreamSeq::Absent,
+        extra: [],
+      }),
+    )
+    match binary_stream_frame(msg) {
+      Option::Some(bin) => {
+        let hlen = read_u32_be(bin, 1)
+        debug_assert(hlen == expected_len, "ECMA header len mismatch: expected " + expected_json)
+        let head = copy_slice(bin, 5, hlen.to_int()).view(0, hlen.to_int()).to_string()
+        debug_assert(head == expected_json, "ECMA header json mismatch: got " + head)
+      }
+      Option::None => debug_assert(false, "expected binary frame")
+    }
+  }
+}
+
+test "P1-4 runtime tri-state enum distinction for empty RawBytes vs Absent vs Base64 Error" {
+  // 1. Empty tail on 0x02 MUST decode to StreamData::RawBytes(0 B), NEVER Absent.
+  let empty_tail_frame = bytes_from_hex("020000000d7b2273747265616d223a7b7d7d")
+  match decode_binary(empty_tail_frame) {
+    BinaryDecodeResult::Stream(dec) =>
+    match dec.stream {
+      Option::Some(s) =>
+      match s.data {
+        StreamData::RawBytes(b) => debug_assert(b.length() == 0, "empty tail must be 0-length RawBytes")
+        StreamData::Absent => debug_assert(false, "empty tail must NOT become Absent")
+        StreamData::Text(_) => debug_assert(false, "empty tail must NOT become Text")
+      }
+      Option::None => debug_assert(false, "missing stream")
+    }
+    _ => debug_assert(false, "expected Stream")
+  }
+
+  // 2. stream_bytes on Absent MUST return Ok(0 B), NEVER Err.
+  match stream_bytes(empty_stream()) {
+    Ok(b) => debug_assert(b.length() == 0, "Absent stream_bytes must return empty Bytes")
+    Err(_) => debug_assert(false, "Absent stream_bytes must NOT return Err")
+  }
+
+  // 3. stream_bytes on empty Text and empty RawBytes MUST return Ok(0 B).
+  let s_empty_txt = StreamPayload::{
+    channel: Option::None,
+    data: StreamData::Text(""),
+    eof: Option::None,
+    seq: StreamSeq::Absent,
+    extra: [],
+  }
+  match stream_bytes(s_empty_txt) {
+    Ok(b) => debug_assert(b.length() == 0, "empty Text stream_bytes must return empty Bytes")
+    Err(_) => debug_assert(false, "empty Text stream_bytes must NOT return Err")
+  }
+
+  // 4. Non-canonical base64 MUST return Err.
+  for bad_b64 in ["AP8", "A\nP8=", "A!P8=", "AB=="] {
+    let sp = StreamPayload::{
+      channel: Option::None,
+      data: StreamData::Text(bad_b64),
+      eof: Option::None,
+      seq: StreamSeq::Absent,
+      extra: [],
+    }
+    debug_assert(stream_bytes(sp) is Err(_), "strict RFC 4648 base64 must reject: " + bad_b64)
+  }
+
+  // 5. P2-5 strict UTF-8 / lone surrogate / BOM in 02 header -> InvalidJson; trailing ws -> Stream.
+  let raw_ff_id = bytes_from_hex("02000000187b226964223a22ffc0af222c2273747265616d223a7b7d7d00ff")
+  debug_assert(decode_binary(raw_ff_id) is BinaryDecodeResult::InvalidJson(_), "raw 0xff in id rejected")
+  let lone_surr = make_binary_stream_raw("{\"id\":\"\\uD800\",\"stream\":{}}".to_bytes(), Bytes::new(0))
+  debug_assert(decode_binary(lone_surr) is BinaryDecodeResult::InvalidJson(_), "lone surrogate rejected")
+  let bom_frame = make_binary_stream_raw(bytes_from_hex("efbbbf7b2273747265616d223a7b7d7d"), Bytes::new(0))
+  debug_assert(decode_binary(bom_frame) is BinaryDecodeResult::InvalidJson(_), "UTF-8 BOM rejected")
+  let ws_frame = make_binary_stream_raw("{\"stream\":{\"seq\":1}} \t\r\n".to_bytes(), bytes_from_hex("01"))
+  debug_assert(decode_binary(ws_frame) is BinaryDecodeResult::Stream(_), "trailing whitespace accepted")
+}

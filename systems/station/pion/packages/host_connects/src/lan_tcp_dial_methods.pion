@@ -1,0 +1,1524 @@
+import "base64"
+import "comma_tls"
+import "host_runtime"
+import "json"
+import "net"
+import "proc"
+import "thread"
+
+// Wave S5c: `lan_tcp_dial` — bidirectional TCP tunnel over `0x02` binary / JSON `stream`
+// frames (`tcp` / `tcp_ack`), 1:1 aligned with `systems/station/src/connector/lan-tunnel.ts`
+// and `connector.ts:lanTcpDial`, reusing S5a LAN IP/DNS pinning and S4c generation-fenced
+// `StreamSession` framing.
+
+pub let LAN_TUNNEL_CHANNEL : String = "tcp"
+pub let LAN_TUNNEL_ACK_CHANNEL : String = "tcp_ack"
+pub let LAN_TUNNEL_MAX_FRAME : Int = 32768
+pub let LAN_TUNNEL_WINDOW : Int = 524288
+pub let LAN_TUNNEL_MAX_OPEN : Int = 8
+pub let LAN_TUNNEL_DEFAULT_TIMEOUT_SECONDS : Int = 15
+pub let LAN_TUNNEL_MAX_TIMEOUT_SECONDS : Int = 15
+pub let SCOPE_ABORT_TUNNEL_REASON : String = "station scope restricted"
+pub let SOCKET_CLOSED_TUNNEL_REASON : String = "station socket closed"
+
+/// True iff `channel` belongs to the `lan_tcp_dial` tunnel stream protocol (`tcp` or `tcp_ack`).
+pub fn is_tunnel_channel(channel : String) -> Bool {
+  channel == LAN_TUNNEL_CHANNEL || channel == LAN_TUNNEL_ACK_CHANNEL
+}
+
+/// Build an outbound `tcp` data stream message carrying raw bytes (`0x02` binary when negotiated,
+/// base64 JSON text otherwise via `host_runtime::encode_outgoing`).
+pub fn lan_tunnel_data_message(id : String, data : Bytes) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some(LAN_TUNNEL_CHANNEL),
+        data: host_runtime::StreamData::RawBytes(data),
+        eof: Option::None,
+        seq: host_runtime::StreamSeq::Absent,
+        extra: [],
+      },
+    ),
+  )
+}
+
+/// Build an outbound `tcp_ack` stream message reporting cumulative written bytes `seq`.
+pub fn lan_tunnel_ack_message(id : String, seq : Int64) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some(LAN_TUNNEL_ACK_CHANNEL),
+        data: host_runtime::StreamData::Absent,
+        eof: Option::None,
+        seq: host_runtime::StreamSeq::Int(seq),
+        extra: [],
+      },
+    ),
+  )
+}
+
+/// Build an outbound `tcp` EOF stream message (omitting `error` when `reason == ""`).
+pub fn lan_tunnel_eof_message(id : String, reason : String) -> host_runtime::ConnectorMessage {
+  let fields : Array[json::JsonField] = [
+    json::field("id", json::JsonValue::JStr(id)),
+    json::field("type", json::JsonValue::JStr("stream")),
+  ]
+  if reason != "" {
+    fields.push(json::field("error", json::JsonValue::JStr(reason)))
+  }
+  host_runtime::connector_message(
+    fields,
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some(LAN_TUNNEL_CHANNEL),
+        data: host_runtime::StreamData::Absent,
+        eof: Option::Some(true),
+        seq: host_runtime::StreamSeq::Absent,
+        extra: [],
+      },
+    ),
+  )
+}
+
+fn strip_trailing_eq(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && s.code_unit_at(end - 1) == 61 {
+    end = end - 1
+  }
+  if end == s.length() { s } else { s.slice(0, end) }
+}
+
+/// Decode canonical standard base64 matching Node `lan-tunnel.ts:166`:
+/// `data.toString("base64").replace(/=+$/, "") === text.replace(/=+$/, "")`.
+/// Accepts both standard padded and unpadded canonical base64, rejecting invalid characters,
+/// whitespace, illegal lengths (`len % 4 == 1`), and non-zero unused trailing bits.
+pub fn decode_tunnel_base64(text : String) -> Option[Bytes] {
+  let stripped = strip_trailing_eq(text)
+  let slen = stripped.length()
+  if slen == 0 {
+    return Some(Bytes::new(0))
+  }
+  let rem = slen % 4
+  if rem == 1 {
+    return None
+  }
+  let mut i = 0
+  while i < slen {
+    let c = stripped.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c == 43 ||
+    c == 47
+    if !ok {
+      return None
+    }
+    i = i + 1
+  }
+  let padded = if rem == 2 {
+    stripped + "=="
+  } else if rem == 3 {
+    stripped + "="
+  } else {
+    stripped
+  }
+  let decoded = match base64::decode(padded) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  let canonical = strip_trailing_eq(base64::encode(decoded))
+  if canonical != stripped {
+    return None
+  }
+  Some(decoded)
+}
+
+struct LanTunnelState {
+  mut closed : Bool
+  mut read_armed : Bool
+  mut sent : Int64
+  mut acked : Int64
+  mut queued : Int
+  mut dial_intr : Option[comma_tls::Interrupt]
+  mut sock_intr : Option[comma_tls::Interrupt]
+  mut waker : Option[net::WakeHandle]
+  incoming : Array[ImmBytes]
+}
+
+/// One active `lan_tcp_dial` tunnel fenced to `(conn_gen, tunnel_token)`.
+/// `emit_lock` strictly serializes all outbound `tcp` data, `tcp_ack`, and `tcp` EOF enqueues
+/// for this tunnel (lock order: `emit_lock` -> `state` -> `session.meta` -> `session.outbound`),
+/// guaranteeing zero data/ACK frames can ever follow EOF or a scope-downgrade reply.
+pub struct LanTunnel {
+  pub id : String
+  pub conn_gen : Int64
+  pub tunnel_token : UInt64
+  emit_lock : Mutex[Unit]
+  state : Mutex[LanTunnelState]
+}
+
+fn lan_tunnel_new(
+  id : String,
+  conn_gen : Int64,
+  tunnel_token : UInt64,
+  read_armed : Bool,
+  dial_intr : Option[comma_tls::Interrupt],
+) -> LanTunnel {
+  LanTunnel::{
+    id: id,
+    conn_gen: conn_gen,
+    tunnel_token: tunnel_token,
+    emit_lock: Mutex::new(()),
+    state: Mutex::new(
+      LanTunnelState::{
+        closed: false,
+        read_armed: read_armed,
+        sent: 0L,
+        acked: 0L,
+        queued: 0,
+        dial_intr: dial_intr,
+        sock_intr: None,
+        waker: None,
+        incoming: [],
+      },
+    ),
+  }
+}
+
+pub fn LanTunnel::is_closed(self : LanTunnel) -> Bool {
+  self.state.with_lock(fn(st) { st.closed })
+}
+
+fn LanTunnel::wake(self : LanTunnel, w : World) -> Unit {
+  self.state.with_lock(fn(st) {
+    match st.waker {
+      Some(wh) => {
+        let _ = net::waker_wake(w, wh)
+      }
+      None => ()
+    }
+  })
+}
+
+fn LanTunnel::arm_read(self : LanTunnel, w : World) -> Unit {
+  self.state.with_lock(fn(st) {
+    if !st.closed && !st.read_armed {
+      st.read_armed = true
+      match st.waker {
+        Some(wh) => {
+          let _ = net::waker_wake(w, wh)
+        }
+        None => ()
+      }
+    }
+  })
+}
+
+fn LanTunnel::pop_incoming(self : LanTunnel) -> Option[ImmBytes] {
+  self.state.with_lock(fn(st) {
+    if st.closed || st.incoming.length() == 0 {
+      None
+    } else {
+      let head = st.incoming[0]
+      let mut i = 1
+      while i < st.incoming.length() {
+        st.incoming[i - 1] = st.incoming[i]
+        i = i + 1
+      }
+      let _ = st.incoming.pop()
+      let next_q = st.queued - head.length()
+      st.queued = if next_q < 0 { 0 } else { next_q }
+      Some(head)
+    }
+  })
+}
+
+fn LanTunnel::read_budget(self : LanTunnel) -> (Bool, Bool, Int64, Bool) {
+  self.state.with_lock(fn(st) {
+    let room = LAN_TUNNEL_WINDOW.to_int64() - (st.sent - st.acked)
+    (st.closed, st.read_armed, if room > 0L { room } else { 0L }, st.incoming.length() > 0)
+  })
+}
+
+/// Atomically check `!closed`, advance `sent`, and enqueue a `tcp` data frame under `emit_lock`
+/// so no data frame can ever be enqueued after `finish` sends EOF.
+fn LanTunnel::emit_data(
+  self : LanTunnel,
+  session : StreamSession,
+  chunk : Bytes,
+) -> Result[Bool, String] {
+  self.emit_lock.with_lock(fn(_) {
+    let ok = self.state.with_lock(fn(st) {
+      if st.closed {
+        false
+      } else {
+        st.sent = st.sent + chunk.length().to_int64()
+        true
+      }
+    })
+    if !ok {
+      return Ok(false)
+    }
+    session.send_stream_message(self.conn_gen, lan_tunnel_data_message(self.id, chunk))?
+    Ok(true)
+  })
+}
+
+/// Atomically check `!closed` and enqueue a cumulative `tcp_ack` frame under `emit_lock`
+/// so no ACK frame can ever be enqueued after `finish` sends EOF.
+fn LanTunnel::emit_ack(
+  self : LanTunnel,
+  session : StreamSession,
+  seq : Int64,
+) -> Result[Bool, String] {
+  self.emit_lock.with_lock(fn(_) {
+    let closed = self.state.with_lock(fn(st) { st.closed })
+    if closed {
+      return Ok(false)
+    }
+    session.send_stream_message(self.conn_gen, lan_tunnel_ack_message(self.id, seq))?
+    Ok(true)
+  })
+}
+
+/// Closes the tunnel at most once under `emit_lock`: marks `closed`, interrupts any active dial
+/// and immediately shuts down any attached TCP socket BEFORE enqueuing the terminal `tcp` EOF
+/// frame, then removes the tunnel by exact `(id, tunnel_token)` from `session`.
+pub fn LanTunnel::finish(
+  self : LanTunnel,
+  w : World,
+  session : StreamSession,
+  reason : String,
+  notify : Bool,
+) -> Unit {
+  let did_close = self.emit_lock.with_lock(fn(_) {
+    let (closed_now, dial_intr_to_fire, sock_intr_to_fire) = self.state.with_lock(fn(st) {
+      if st.closed {
+        (false, None, None)
+      } else {
+        st.closed = true
+        st.queued = 0
+        while st.incoming.length() > 0 {
+          let _ = st.incoming.pop()
+        }
+        let di = st.dial_intr
+        st.dial_intr = None
+        let si = st.sock_intr
+        st.sock_intr = None
+        match st.waker {
+          Some(wh) => {
+            let _ = net::waker_wake(w, wh)
+          }
+          None => ()
+        }
+        (true, di, si)
+      }
+    })
+    if !closed_now {
+      return false
+    }
+    match dial_intr_to_fire {
+      Some(di) => di.fire()
+      None => ()
+    }
+    match sock_intr_to_fire {
+      Some(si) => si.fire()
+      None => ()
+    }
+    if notify {
+      let _ = session.send_stream_message(self.conn_gen, lan_tunnel_eof_message(self.id, reason))
+    }
+    true
+  })
+  if !did_close {
+    return
+  }
+  session.tunnels.remove_if_token(self.id, self.tunnel_token)
+}
+
+/// Deliver one incoming `tcp` / `tcp_ack` frame synchronously in socket arrival order.
+/// Mirrors `systems/station/src/connector/lan-tunnel.ts:receive`.
+pub fn LanTunnel::receive(
+  self : LanTunnel,
+  w : World,
+  session : StreamSession,
+  msg : host_runtime::ConnectorMessage,
+) -> Unit {
+  let stream = match msg.stream {
+    Option::Some(s) => s
+    Option::None => return
+  }
+  let channel = match stream.channel {
+    Option::Some(c) => c
+    Option::None => ""
+  }
+  if channel == LAN_TUNNEL_ACK_CHANNEL {
+    let seq = stream_seq_i64(stream.seq)
+    self.state.with_lock(fn(st) {
+      if !st.closed && seq > st.acked && seq <= st.sent {
+        st.acked = seq
+        match st.waker {
+          Some(wh) => {
+            let _ = net::waker_wake(w, wh)
+          }
+          None => ()
+        }
+      }
+    })
+    return
+  }
+  let eof = match stream.eof {
+    Option::Some(b) => b
+    Option::None => false
+  }
+  if eof || msg_get_str(msg, "error") != "" {
+    self.finish(w, session, "", false)
+    return
+  }
+  let maybe_bytes : Result[Option[Bytes], String] = match stream.data {
+    host_runtime::StreamData::RawBytes(b) =>
+    if b.length() == 0 {
+      Ok(None)
+    } else if b.length() > LAN_TUNNEL_MAX_FRAME {
+      Err("invalid tunnel frame")
+    } else {
+      Ok(Some(b))
+    }
+    host_runtime::StreamData::Text(text) =>
+    if text.length() == 0 {
+      Ok(None)
+    } else {
+      match decode_tunnel_base64(text) {
+        Some(b) =>
+        if b.length() > LAN_TUNNEL_MAX_FRAME {
+          Err("invalid tunnel frame")
+        } else if b.length() == 0 {
+          Ok(None)
+        } else {
+          Ok(Some(b))
+        }
+        None => Err("invalid tunnel frame")
+      }
+    }
+    host_runtime::StreamData::Absent => Ok(None)
+  }
+  let data = match maybe_bytes {
+    Ok(Some(b)) => b
+    Ok(None) => return
+    Err(reason) => {
+      self.finish(w, session, reason, true)
+      return
+    }
+  }
+  let overflow = self.state.with_lock(fn(st) {
+    if st.closed {
+      false
+    } else if st.queued + data.length() > LAN_TUNNEL_WINDOW {
+      true
+    } else {
+      st.queued = st.queued + data.length()
+      st.incoming.push(data.to_imm())
+      match st.waker {
+        Some(wh) => {
+          let _ = net::waker_wake(w, wh)
+        }
+        None => ()
+      }
+      false
+    }
+  })
+  if overflow {
+    self.finish(w, session, "tunnel window exceeded", true)
+  }
+}
+
+/// Pretend the writer holds `bytes` queued (for deterministic window overflow unit tests).
+pub fn LanTunnel::fill_queue_for_test(self : LanTunnel, bytes : Int) -> Unit {
+  self.state.with_lock(fn(st) { st.queued = bytes })
+}
+
+struct TunnelThreadSlot {
+  done : AtomicInt
+  thread : thread::Thread
+}
+
+struct TunnelRegistryState {
+  active : Map[String, LanTunnel]
+  mut next_token : UInt64
+  mut scope_epoch : UInt64
+  mut active_pumps : Int
+  mut defer_reads : Bool
+  threads : Array[TunnelThreadSlot]
+  waiters : Array[Channel[Unit]]
+}
+
+/// Generation-scoped tunnel table embedded in `StreamSession`.
+pub struct LanTunnelRegistry {
+  state : Mutex[TunnelRegistryState]
+}
+
+pub fn lan_tunnel_registry_new() -> LanTunnelRegistry {
+  LanTunnelRegistry::{
+    state: Mutex::new(
+      TunnelRegistryState::{
+        active: Map::new(),
+        next_token: 0UL,
+        scope_epoch: 0UL,
+        active_pumps: 0,
+        defer_reads: false,
+        threads: [],
+        waiters: [],
+      },
+    ),
+  }
+}
+
+pub fn LanTunnelRegistry::current_scope_epoch(self : LanTunnelRegistry) -> UInt64 {
+  self.state.with_lock(fn(st) { st.scope_epoch })
+}
+
+pub fn LanTunnelRegistry::set_defer_reads(self : LanTunnelRegistry, defer_reads : Bool) -> Unit {
+  self.state.with_lock(fn(st) { st.defer_reads = defer_reads })
+}
+
+pub fn LanTunnelRegistry::defer_reads_enabled(self : LanTunnelRegistry) -> Bool {
+  self.state.with_lock(fn(st) { st.defer_reads })
+}
+
+fn LanTunnelRegistry::reap_finished_threads(self : LanTunnelRegistry) -> Unit {
+  let done_threads : Array[thread::Thread] = self.state.with_lock(fn(st) {
+    let out : Array[thread::Thread] = []
+    let keep : Array[TunnelThreadSlot] = []
+    for slot in st.threads {
+      if slot.done.load() != 0 {
+        out.push(slot.thread)
+      } else {
+        keep.push(slot)
+      }
+    }
+    st.threads.clear()
+    for slot in keep {
+      st.threads.push(slot)
+    }
+    out
+  })
+  for th in done_threads {
+    th.join()
+  }
+}
+
+pub fn LanTunnelRegistry::reserve(
+  self : LanTunnelRegistry,
+  conn_gen : Int64,
+  id : String,
+) -> Result[LanTunnel, String] {
+  let (tunnel, _) = self.reserve_with_intr(conn_gen, id, None)?
+  Ok(tunnel)
+}
+
+fn LanTunnelRegistry::reserve_with_intr(
+  self : LanTunnelRegistry,
+  conn_gen : Int64,
+  id : String,
+  dial_intr : Option[comma_tls::Interrupt],
+) -> Result[(LanTunnel, UInt64), String] {
+  self.reap_finished_threads()
+  self.state.with_lock(fn(st) {
+    if st.active.get(id) is Some(_) {
+      return Err("tunnel already exists")
+    }
+    let mut count = 0
+    for _ in st.active.keys() {
+      count = count + 1
+    }
+    if count >= LAN_TUNNEL_MAX_OPEN {
+      return Err("tunnel capacity exhausted")
+    }
+    st.next_token = st.next_token + 1UL
+    let tunnel = lan_tunnel_new(id, conn_gen, st.next_token, !st.defer_reads, dial_intr)
+    st.active.set(id, tunnel)
+    Ok((tunnel, st.scope_epoch))
+  })
+}
+
+pub fn LanTunnelRegistry::remove_if_token(
+  self : LanTunnelRegistry,
+  id : String,
+  tunnel_token : UInt64,
+) -> Unit {
+  self.state.with_lock(fn(st) {
+    match st.active.get(id) {
+      Some(cur) if cur.tunnel_token == tunnel_token => {
+        let _ = st.active.remove(id)
+      }
+      _ => ()
+    }
+  })
+}
+
+pub fn LanTunnelRegistry::get_for_gen(
+  self : LanTunnelRegistry,
+  conn_gen : Int64,
+  id : String,
+) -> Option[LanTunnel] {
+  self.state.with_lock(fn(st) {
+    match st.active.get(id) {
+      Some(t) if t.conn_gen == conn_gen => Some(t)
+      _ => None
+    }
+  })
+}
+
+pub fn LanTunnelRegistry::count(self : LanTunnelRegistry) -> Int {
+  self.state.with_lock(fn(st) {
+    let mut n = 0
+    for _ in st.active.keys() {
+      n = n + 1
+    }
+    n
+  })
+}
+
+pub fn LanTunnelRegistry::active_pumps_count(self : LanTunnelRegistry) -> Int {
+  self.state.with_lock(fn(st) { st.active_pumps })
+}
+
+fn LanTunnelRegistry::register_pump_slot(self : LanTunnelRegistry) -> Unit {
+  self.state.with_lock(fn(st) { st.active_pumps = st.active_pumps + 1 })
+}
+
+fn LanTunnelRegistry::register_pump_thread(
+  self : LanTunnelRegistry,
+  done : AtomicInt,
+  th : thread::Thread,
+) -> Unit {
+  self.state.with_lock(fn(st) { st.threads.push(TunnelThreadSlot::{ done: done, thread: th }) })
+}
+
+fn LanTunnelRegistry::on_pump_exit(self : LanTunnelRegistry) -> Unit {
+  let to_wake = self.state.with_lock(fn(st) {
+    let next = st.active_pumps - 1
+    st.active_pumps = if next < 0 { 0 } else { next }
+    if st.active_pumps == 0 && st.waiters.length() > 0 {
+      let out : Array[Channel[Unit]] = []
+      for ch in st.waiters {
+        out.push(ch)
+      }
+      while st.waiters.length() > 0 {
+        let _ = st.waiters.pop()
+      }
+      out
+    } else {
+      []
+    }
+  })
+  for ch in to_wake {
+    let _ = ch.send(())
+  }
+}
+
+/// Called by `worker.pion` right after enqueuing a SUCCESSFUL `lan_tcp_dial` connected reply
+/// onto `shared.outbound` (so `response(status:"connected")` is strictly ordered ahead of any
+/// immediate TCP server banner frames), or with `delivered == false` if the generation was
+/// already superseded before the reply could be delivered. Strictly matched by exact
+/// `(conn_gen, id, tunnel_token)` so error replies or superseded generations can never arm
+/// or tear down a different tunnel instance.
+pub fn LanTunnelRegistry::on_dial_reply_enqueued_token(
+  self : LanTunnelRegistry,
+  w : World,
+  session : StreamSession,
+  conn_gen : Int64,
+  id : String,
+  tunnel_token : UInt64,
+  delivered : Bool,
+) -> Unit {
+  match self.get_for_gen(conn_gen, id) {
+    Some(tunnel) if tunnel.tunnel_token == tunnel_token =>
+    if delivered {
+      tunnel.arm_read(w)
+    } else {
+      tunnel.finish(w, session, SOCKET_CLOSED_TUNNEL_REASON, false)
+    }
+    _ => ()
+  }
+}
+
+/// Close all active tunnels (disconnect, scope downgrade, shutdown).
+pub fn LanTunnelRegistry::finish_all(
+  self : LanTunnelRegistry,
+  w : World,
+  session : StreamSession,
+  reason : String,
+  notify : Bool,
+) -> Unit {
+  let snapshot : Array[LanTunnel] = self.state.with_lock(fn(st) {
+    if reason == SCOPE_ABORT_TUNNEL_REASON {
+      st.scope_epoch = st.scope_epoch + 1UL
+    }
+    let out : Array[LanTunnel] = []
+    for k in st.active.keys() {
+      match st.active.get(k) {
+        Some(t) => out.push(t)
+        None => ()
+      }
+    }
+    st.active.clear()
+    out
+  })
+  for t in snapshot {
+    t.finish(w, session, reason, notify)
+  }
+  self.reap_finished_threads()
+}
+
+/// Wait up to `timeout_ms` for all tunnel pump threads to exit and join their handles.
+pub fn LanTunnelRegistry::wait_drained(self : LanTunnelRegistry, timeout_ms : Int64) -> Bool {
+  let maybe_ch : Option[Channel[Unit]] = self.state.with_lock(fn(st) {
+    if st.active_pumps == 0 {
+      None
+    } else {
+      let ch : Channel[Unit] = Channel::new(1)
+      st.waiters.push(ch)
+      Some(ch)
+    }
+  })
+  match maybe_ch {
+    None => {
+      self.reap_finished_threads()
+      true
+    }
+    Some(ch) => {
+      if timeout_ms <= 0L {
+        let done = self.active_pumps_count() == 0
+        if done {
+          self.reap_finished_threads()
+        }
+        return done
+      }
+      let deadline_us = clock_monotonic_us() + timeout_ms * 1000L
+      while true {
+        if self.active_pumps_count() == 0 {
+          self.reap_finished_threads()
+          return true
+        }
+        let left_us = deadline_us - clock_monotonic_us()
+        if left_us <= 0L {
+          break
+        }
+        let left_ms = (left_us + 999L) / 1000L
+        let slice = if left_ms > 50L { 50L } else { left_ms }
+        match ch.recv_timeout(slice) {
+          Ok(Some(())) => {
+            self.reap_finished_threads()
+            return true
+          }
+          Ok(None) => break
+          Err(_) => ()
+        }
+      }
+      let drained = self.active_pumps_count() == 0
+      if drained {
+        self.reap_finished_threads()
+      }
+      drained
+    }
+  }
+}
+
+/// Route an incoming `tcp` / `tcp_ack` stream frame to the matching live tunnel in `session`.
+/// Always returns `true` (consuming late frames for already-closed tunnels without error).
+pub fn StreamSession::route_tunnel_frame(
+  self : StreamSession,
+  w : World,
+  conn_gen : Int64,
+  scope_restricted : Bool,
+  msg : host_runtime::ConnectorMessage,
+) -> Bool {
+  let id = msg_get_str(msg, "id")
+  if id == "" {
+    return true
+  }
+  match self.tunnels.get_for_gen(conn_gen, id) {
+    Some(tunnel) =>
+    if scope_restricted {
+      tunnel.finish(w, self, SCOPE_ABORT_TUNNEL_REASON, true)
+    } else {
+      tunnel.receive(w, self, msg)
+    }
+    None => ()
+  }
+  true
+}
+
+/// Test helper: set queued incoming bytes on an active tunnel to exercise overflow cleanly.
+pub fn StreamSession::fill_tunnel_queue_for_test(
+  self : StreamSession,
+  conn_gen : Int64,
+  id : String,
+  bytes : Int,
+) -> Bool {
+  match self.tunnels.get_for_gen(conn_gen, id) {
+    Some(tunnel) => {
+      tunnel.fill_queue_for_test(bytes)
+      true
+    }
+    None => false
+  }
+}
+
+pub fn StreamSession::tunnel_count(self : StreamSession) -> Int {
+  self.tunnels.count()
+}
+
+pub fn StreamSession::set_defer_tunnel_reads(self : StreamSession, defer_reads : Bool) -> Unit {
+  self.tunnels.set_defer_reads(defer_reads)
+}
+
+/// Single-owner non-blocking full-duplex TCP pump for one `LanTunnel`.
+/// Owns `fd`, `poller`, and `waker` exclusively until exit; enforces `LAN_TUNNEL_WINDOW`
+/// credit backpressure by omitting `EV_READ` whenever the unacknowledged window is full.
+fn run_lan_tunnel_pump(
+  w : World,
+  fd : Int,
+  sock_intr : comma_tls::Interrupt,
+  waker : net::WakeHandle,
+  tunnel : LanTunnel,
+  session : StreamSession,
+  done_flag : AtomicInt,
+  init_ch : Channel[String],
+) -> Unit {
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => {
+      let wh_prev = tunnel.state.with_lock(fn(st) {
+        st.closed = true
+        st.sock_intr = None
+        let prev = st.waker
+        st.waker = None
+        prev
+      })
+      sock_intr.detach()
+      tcp_close(w, fd)
+      match wh_prev {
+        Some(wh) => net::waker_close_unattached(w, wh)
+        None => ()
+      }
+      let _ = init_ch.send(e)
+      done_flag.store(1)
+      session.tunnels.on_pump_exit()
+      return
+    }
+  }
+  if !net::poller_attach_waker(w, poller, waker) {
+    let wh_prev = tunnel.state.with_lock(fn(st) {
+      st.closed = true
+      st.sock_intr = None
+      let prev = st.waker
+      st.waker = None
+      prev
+    })
+    sock_intr.detach()
+    net::poller_close(w, poller)
+    tcp_close(w, fd)
+    match wh_prev {
+      Some(wh) => net::waker_close_unattached(w, wh)
+      None => ()
+    }
+    let _ = init_ch.send("poller_attach_waker failed")
+    done_flag.store(1)
+    session.tunnels.on_pump_exit()
+    return
+  }
+  let _ = init_ch.send("")
+
+  let mut fd_registered = false
+  let mut last_interest = 0
+  let mut cur_chunk : Option[ImmBytes] = None
+  let mut cur_off = 0
+  let mut written_total = 0L
+  let mut finish_reason = SOCKET_CLOSED_TUNNEL_REASON
+  let mut finish_notify = false
+  let mut running = true
+
+  while running {
+    if session.stop.load() != 0 || !session.is_gen_open(tunnel.conn_gen) || tunnel.is_closed() {
+      finish_reason = SOCKET_CLOSED_TUNNEL_REASON
+      finish_notify = false
+      break
+    }
+
+    // 1. Write queued Salix -> TCP bytes non-blockingly and emit cumulative `tcp_ack` per chunk.
+    let mut write_blocked = false
+    while running && !write_blocked {
+      match cur_chunk {
+        None =>
+        match tunnel.pop_incoming() {
+          Some(next_chunk) => {
+            cur_chunk = Some(next_chunk)
+            cur_off = 0
+          }
+          None => break
+        }
+        Some(chunk) =>
+        match net::tcp_write_imm_bytes_nb_result(w, fd, chunk, cur_off) {
+          net::IoResult::Bytes(n) => {
+            cur_off = cur_off + n
+            if cur_off >= chunk.length() {
+              written_total = written_total + chunk.length().to_int64()
+              cur_chunk = None
+              cur_off = 0
+              match tunnel.emit_ack(session, written_total) {
+                Ok(true) => ()
+                Ok(false) | Err(_) => {
+                  finish_reason = SOCKET_CLOSED_TUNNEL_REASON
+                  finish_notify = false
+                  running = false
+                }
+              }
+            } else if n == 0 {
+              write_blocked = true
+            }
+          }
+          net::IoResult::WouldBlock => write_blocked = true
+          net::IoResult::Eof | net::IoResult::Error => {
+            finish_reason = "tunnel write failed"
+            finish_notify = true
+            running = false
+          }
+        }
+      }
+    }
+    if !running {
+      break
+    }
+
+    // 2. Read TCP -> Salix bytes strictly bounded by `min(window_room, LAN_TUNNEL_MAX_FRAME)`.
+    while running {
+      let (is_closed, read_armed, room, _) = tunnel.read_budget()
+      if is_closed || session.stop.load() != 0 || !session.is_gen_open(tunnel.conn_gen) {
+        finish_reason = SOCKET_CLOSED_TUNNEL_REASON
+        finish_notify = false
+        running = false
+        break
+      }
+      if !read_armed || room <= 0L {
+        break
+      }
+      let max_read = if room < LAN_TUNNEL_MAX_FRAME.to_int64() {
+        room.to_int()
+      } else {
+        LAN_TUNNEL_MAX_FRAME
+      }
+      let sb = StringBuilder::new()
+      match net::tcp_read_nb_result(w, fd, sb, max_read) {
+        net::IoResult::Bytes(n) if n > 0 => {
+          let chunk = sb.to_string().to_bytes()
+          match tunnel.emit_data(session, chunk) {
+            Ok(true) => ()
+            Ok(false) | Err(_) => {
+              finish_reason = SOCKET_CLOSED_TUNNEL_REASON
+              finish_notify = false
+              running = false
+              break
+            }
+          }
+        }
+        net::IoResult::WouldBlock => break
+        net::IoResult::Eof | net::IoResult::Error | net::IoResult::Bytes(_) => {
+          finish_reason = ""
+          finish_notify = true
+          running = false
+          break
+        }
+      }
+    }
+    if !running {
+      break
+    }
+
+    // 3. Recompute interest mask; skip polling if new incoming data arrived in the meantime.
+    let (closed_now, read_armed_now, room_now, has_incoming) = tunnel.read_budget()
+    if closed_now || session.stop.load() != 0 || !session.is_gen_open(tunnel.conn_gen) {
+      finish_reason = SOCKET_CLOSED_TUNNEL_REASON
+      finish_notify = false
+      break
+    }
+    if cur_chunk is None && has_incoming {
+      continue
+    }
+    let want_read = read_armed_now && room_now > 0L
+    let want_write = cur_chunk is Some(_) || has_incoming
+    let next_interest = net::interest(want_read, want_write)
+    if next_interest == 0 {
+      if fd_registered {
+        let _ = net::poller_del(w, poller, fd)
+        fd_registered = false
+        last_interest = 0
+      }
+    } else if !fd_registered {
+      if !net::poller_add(w, poller, fd, next_interest) {
+        finish_reason = ""
+        finish_notify = true
+        break
+      }
+      fd_registered = true
+      last_interest = next_interest
+    } else if next_interest != last_interest {
+      if !net::poller_mod(w, poller, fd, next_interest) {
+        finish_reason = ""
+        finish_notify = true
+        break
+      }
+      last_interest = next_interest
+    }
+
+    let _ = net::poller_wait_result(w, poller, 50)
+    let _ = net::waker_drain(w, waker)
+  }
+
+  // 4. Detach `sock_intr` BEFORE closing `fd` (synchronizing with any concurrent `finish()`
+  //    `shutdown(fd)` call so a closed/reused fd is never touched), then close `fd` BEFORE
+  //    sending the terminal EOF notice.
+  tunnel.state.with_lock(fn(st) { st.sock_intr = None })
+  sock_intr.detach()
+  if fd_registered {
+    let _ = net::poller_del(w, poller, fd)
+  }
+  tcp_close(w, fd)
+  let wh_to_close = tunnel.state.with_lock(fn(st) {
+    let prev = st.waker
+    st.waker = None
+    prev
+  })
+  match wh_to_close {
+    Some(wh) => net::waker_close(w, poller, wh)
+    None => ()
+  }
+  net::poller_close(w, poller)
+
+  tunnel.finish(w, session, finish_reason, finish_notify)
+  done_flag.store(1)
+  session.tunnels.on_pump_exit()
+}
+
+fn attach_lan_tunnel_socket(
+  w : World,
+  fd : Int,
+  tunnel : LanTunnel,
+  session : StreamSession,
+) -> Result[Unit, String] {
+  if !tcp_set_nonblock(w, fd, true) {
+    tcp_close(w, fd)
+    return Err("failed to configure non-blocking tunnel socket")
+  }
+  let waker = match net::waker_new(w) {
+    Ok(wh) => wh
+    Err(e) => {
+      tcp_close(w, fd)
+      return Err(e)
+    }
+  }
+  let sock_intr = comma_tls::Interrupt::new()
+  let _ = sock_intr.attach(fd)
+  let attached = tunnel.state.with_lock(fn(st) {
+    if st.closed {
+      false
+    } else {
+      st.waker = Some(waker)
+      st.sock_intr = Some(sock_intr)
+      true
+    }
+  })
+  if !attached {
+    sock_intr.detach()
+    net::waker_close_unattached(w, waker)
+    tcp_close(w, fd)
+    return Err("tunnel closed before the connection opened")
+  }
+  session.tunnels.register_pump_slot()
+  let done_flag = AtomicInt::new(0)
+  let init_ch : Channel[String] = Channel::new(1)
+  let w_p = w
+  let fd_p = fd
+  let intr_p = sock_intr
+  let waker_p = waker
+  let tunnel_p = tunnel
+  let session_p = session
+  let done_p = done_flag
+  let init_p = init_ch
+  let job = fn() { run_lan_tunnel_pump(w_p, fd_p, intr_p, waker_p, tunnel_p, session_p, done_p, init_p) }
+  match thread::start(move job) {
+    Ok(th) => {
+      let init_err = match init_ch.recv() {
+        Some(msg) => msg
+        None => "tunnel pump initialization failed"
+      }
+      if init_err != "" {
+        th.join()
+        return Err(init_err)
+      }
+      session.tunnels.register_pump_thread(done_flag, th)
+      Ok(())
+    }
+    Err(e) => {
+      let wh_prev = tunnel.state.with_lock(fn(st) {
+        st.closed = true
+        st.sock_intr = None
+        let prev = st.waker
+        st.waker = None
+        prev
+      })
+      sock_intr.detach()
+      match wh_prev {
+        Some(wh) => net::waker_close_unattached(w, wh)
+        None => ()
+      }
+      tcp_close(w, fd)
+      session.tunnels.on_pump_exit()
+      Err("spawn tunnel pump thread failed: " + e.to_string())
+    }
+  }
+}
+
+/// Result of synchronously pre-reserving a `lan_tcp_dial` tunnel slot on the WebSocket receive
+/// loop before queueing the request onto the worker pool.
+pub enum LanTunnelPreReserve {
+  /// Not applicable or failed fast synchronous validation/access check; let the worker run
+  /// normal dispatch to produce the standard error message without reserving a slot.
+  Skip
+  /// Reserved a revocable pending tunnel slot `(tunnel, scope_epoch)` in strict WS arrival order.
+  Reserved(LanTunnel, UInt64)
+  /// Rejected synchronously in strict WS arrival order (`"tunnel already exists"` or
+  /// `"tunnel capacity exhausted"`), preventing a later same-ID request from racing ahead.
+  Rejected(String)
+}
+
+/// Synchronously reserve a revocable pending tunnel slot on the WebSocket receive loop BEFORE
+/// queueing `WorkItem`, so an immediately-following `tcp` EOF frame or duplicate same-ID request
+/// observes the reservation in strict arrival order rather than racing with worker JSON parsing.
+pub fn pre_reserve_lan_tcp_dial(
+  scope_state : RuntimeScopeState,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  req_id : String,
+  raw_params : json::JsonValue,
+) -> LanTunnelPreReserve {
+  if req_id == "" {
+    return LanTunnelPreReserve::Skip
+  }
+  let snap = scope_state.snapshot()
+  match check_method_access_with_mesh(
+    snap.device_mode,
+    snap.device_access,
+    snap.conn_scope,
+    snap.device_mesh,
+    "lan_tcp_dial",
+  ) {
+    Err(_) => return LanTunnelPreReserve::Skip
+    Ok(()) => ()
+  }
+  if snap.conn_scope == SCOPE_LOCAL_FILE_READ {
+    return LanTunnelPreReserve::Skip
+  }
+  let host = extract_string_param(raw_params, "host")
+  if host == "" {
+    return LanTunnelPreReserve::Skip
+  }
+  let port_d = extract_js_int_param(raw_params, "port", 0.0)
+  if port_d < 1.0 || port_d > 65535.0 {
+    return LanTunnelPreReserve::Skip
+  }
+  let start_scope_epoch = stream_session.tunnels.current_scope_epoch()
+  match stream_session.tunnels.reserve_with_intr(conn_gen, req_id, None) {
+    Ok((tunnel, reserved_scope_epoch)) => {
+      if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ || reserved_scope_epoch != start_scope_epoch {
+        release_prereserved_tunnel(stream_session, tunnel)
+        return LanTunnelPreReserve::Skip
+      }
+      LanTunnelPreReserve::Reserved(tunnel, reserved_scope_epoch)
+    }
+    Err(e) => LanTunnelPreReserve::Rejected(e)
+  }
+}
+
+/// Idempotently close and remove a pre-reserved pending tunnel by exact `(id, tunnel_token)`.
+pub fn release_prereserved_tunnel(stream_session : StreamSession, tunnel : LanTunnel) -> Unit {
+  tunnel.emit_lock.with_lock(fn(_) {
+    tunnel.state.with_lock(fn(st) {
+      st.closed = true
+      st.dial_intr = None
+    })
+  })
+  stream_session.tunnels.remove_if_token(tunnel.id, tunnel.tunnel_token)
+}
+
+/// Execute `lan_tcp_dial`, returning `(result_json, tunnel_token)` on success so `worker.pion`
+/// arms ONLY the exact newly-connected tunnel instance (never an existing tunnel on duplicate-ID
+/// or error replies). When `prereserved` is `Some((tunnel, scope_epoch))`, inherits the tunnel
+/// slot reserved synchronously on the WS receive thread.
+pub fn execute_lan_tcp_dial_with_token_and_prereserved(
+  w : World,
+  scope_state : RuntimeScopeState,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  stop : AtomicInt,
+  req_cancels : Option[RequestCancelRegistry],
+  id : String,
+  params : json::JsonValue,
+  prereserved : Option[(LanTunnel, UInt64)],
+) -> Result[(json::JsonValue, UInt64), String] {
+  let cleanup_pre = fn() {
+    match prereserved {
+      Some((t, _)) => release_prereserved_tunnel(stream_session, t)
+      None => ()
+    }
+  }
+  let host = extract_string_param(params, "host")
+  if host == "" {
+    cleanup_pre()
+    return Err("'host' is required")
+  }
+  let port_d = extract_js_int_param(params, "port", 0.0)
+  if port_d < 1.0 || port_d > 65535.0 {
+    cleanup_pre()
+    return Err("'port' must be between 1 and 65535")
+  }
+  let port = port_d.to_int()
+  let timeout_d = extract_js_int_param(params, "timeout_seconds", 0.0)
+  let timeout_secs = if timeout_d <= 0.0 || timeout_d > LAN_TUNNEL_MAX_TIMEOUT_SECONDS.to_double() {
+    LAN_TUNNEL_DEFAULT_TIMEOUT_SECONDS
+  } else {
+    timeout_d.to_int()
+  }
+  let start_scope_epoch = match prereserved {
+    Some((_, ep)) => ep
+    None => stream_session.tunnels.current_scope_epoch()
+  }
+  match prereserved {
+    Some((t, _)) =>
+    if t.is_closed() {
+      cleanup_pre()
+      return Err("tunnel closed before the connection opened")
+    }
+    None => ()
+  }
+  if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+    cleanup_pre()
+    return Err("method \"lan_tcp_dial\" is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+  }
+  if id == "" {
+    cleanup_pre()
+    return Err("lan_tcp_dial requires request id")
+  }
+  if !stream_session.is_gen_open(conn_gen) || stop.load() != 0 {
+    cleanup_pre()
+    return Err("connection closed")
+  }
+
+  let deadline_ms = proc::monotonic_ms(w) + timeout_secs.to_int64() * 1000L
+  let intr = comma_tls::Interrupt::new()
+  let cancel_guard = enter_request_cancel(stop, req_cancels, intr)
+
+  let res = execute_lan_tcp_dial_inner_with_token(
+    w,
+    scope_state,
+    stream_session,
+    conn_gen,
+    stop,
+    id,
+    host,
+    port,
+    params,
+    deadline_ms,
+    start_scope_epoch,
+    intr,
+    prereserved,
+  )
+  cancel_guard.leave()
+  res
+}
+
+/// Execute `lan_tcp_dial`, returning `(result_json, tunnel_token)` on success.
+pub fn execute_lan_tcp_dial_with_token(
+  w : World,
+  scope_state : RuntimeScopeState,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  stop : AtomicInt,
+  req_cancels : Option[RequestCancelRegistry],
+  id : String,
+  params : json::JsonValue,
+) -> Result[(json::JsonValue, UInt64), String] {
+  execute_lan_tcp_dial_with_token_and_prereserved(
+    w,
+    scope_state,
+    stream_session,
+    conn_gen,
+    stop,
+    req_cancels,
+    id,
+    params,
+    None,
+  )
+}
+
+/// Execute `lan_tcp_dial`, 1:1 aligned with `systems/station/src/connector/connector.ts:lanTcpDial`
+/// plus S5a LAN-only pinned-IP / optional `allowed_hosts` enforcement and S4c generation fencing.
+pub fn execute_lan_tcp_dial(
+  w : World,
+  scope_state : RuntimeScopeState,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  stop : AtomicInt,
+  req_cancels : Option[RequestCancelRegistry],
+  id : String,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let (res, _) = execute_lan_tcp_dial_with_token(
+    w,
+    scope_state,
+    stream_session,
+    conn_gen,
+    stop,
+    req_cancels,
+    id,
+    params,
+  )?
+  Ok(res)
+}
+
+fn dial_timeout_error_msg(host : String, port : Int) -> String {
+  "dial tcp " + host + ":" + port.to_string() + ": i/o timeout"
+}
+
+fn release_pending_tunnel(
+  stream_session : StreamSession,
+  tunnel : LanTunnel,
+  intr : comma_tls::Interrupt,
+) -> Unit {
+  tunnel.emit_lock.with_lock(fn(_) {
+    tunnel.state.with_lock(fn(st) {
+      st.closed = true
+      st.dial_intr = None
+    })
+  })
+  intr.detach()
+  stream_session.tunnels.remove_if_token(tunnel.id, tunnel.tunnel_token)
+}
+
+fn execute_lan_tcp_dial_inner_with_token(
+  w : World,
+  scope_state : RuntimeScopeState,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  stop : AtomicInt,
+  id : String,
+  host : String,
+  port : Int,
+  params : json::JsonValue,
+  deadline_ms : Int64,
+  start_scope_epoch : UInt64,
+  intr : comma_tls::Interrupt,
+  prereserved : Option[(LanTunnel, UInt64)],
+) -> Result[(json::JsonValue, UInt64), String] {
+  if stop.load() != 0 || intr.fired() || !stream_session.is_gen_open(conn_gen) {
+    match prereserved {
+      Some((t, _)) => release_pending_tunnel(stream_session, t, intr)
+      None => ()
+    }
+    return Err("connection closed")
+  }
+
+  // Inherit the tunnel slot pre-reserved on the WS receive thread (attaching `intr` under lock
+  // while verifying it was not already cancelled in the queue), or reserve now for direct callers.
+  let (tunnel, reserved_scope_epoch) = match prereserved {
+    Some((t, ep)) => {
+      let armed = t.state.with_lock(fn(st) {
+        if st.closed {
+          false
+        } else {
+          st.dial_intr = Some(intr)
+          true
+        }
+      })
+      if !armed {
+        release_pending_tunnel(stream_session, t, intr)
+        return Err("tunnel closed before the connection opened")
+      }
+      (t, ep)
+    }
+    None => stream_session.tunnels.reserve_with_intr(conn_gen, id, Some(intr))?
+  }
+
+  if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+    release_pending_tunnel(stream_session, tunnel, intr)
+    return Err("method \"lan_tcp_dial\" is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+  }
+  if reserved_scope_epoch != start_scope_epoch ||
+  stream_session.tunnels.current_scope_epoch() != start_scope_epoch ||
+  stop.load() != 0 ||
+  intr.fired() ||
+  !stream_session.is_gen_open(conn_gen) ||
+  tunnel.is_closed() {
+    release_pending_tunnel(stream_session, tunnel, intr)
+    return Err("tunnel closed before the connection opened")
+  }
+
+  // Enforce LAN-only (and optional `allowed_hosts`) resolution & IP pinning BEFORE dialing.
+  let pinned_addrs : Array[String] = match parse_allowed_hosts_param(params) {
+    Some(allowed) => {
+      let pinned = match require_allowed_host_inner(w, host, allowed, stop, deadline_ms, intr) {
+        Ok(ip) => ip
+        Err(e) => {
+          let was_closed = tunnel.is_closed() ||
+          stop.load() != 0 ||
+          intr.fired() ||
+          !stream_session.is_gen_open(conn_gen)
+          release_pending_tunnel(stream_session, tunnel, intr)
+          if was_closed {
+            return Err("tunnel closed before the connection opened")
+          }
+          if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+            return Err("method \"lan_tcp_dial\" is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+          }
+          if remaining_ms_mon(w, deadline_ms) <= 0 {
+            return Err(dial_timeout_error_msg(host, port))
+          }
+          return Err(e)
+        }
+      }
+      [pinned]
+    }
+    None => {
+      let rem = remaining_ms_mon(w, deadline_ms)
+      if rem <= 0 {
+        release_pending_tunnel(stream_session, tunnel, intr)
+        return Err(dial_timeout_error_msg(host, port))
+      }
+      match lan_resolve_all(w, host, rem, intr) {
+        Ok(addrs) => addrs
+        Err(e) => {
+          let was_closed = tunnel.is_closed() ||
+          stop.load() != 0 ||
+          intr.fired() ||
+          !stream_session.is_gen_open(conn_gen)
+          release_pending_tunnel(stream_session, tunnel, intr)
+          if was_closed {
+            return Err("tunnel closed before the connection opened")
+          }
+          if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+            return Err("method \"lan_tcp_dial\" is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+          }
+          if remaining_ms_mon(w, deadline_ms) <= 0 {
+            return Err(dial_timeout_error_msg(host, port))
+          }
+          return Err(e)
+        }
+      }
+    }
+  }
+
+  // Re-verify token liveness and scope AFTER resolution and BEFORE any TCP dial attempt.
+  if tunnel.is_closed() || stop.load() != 0 || intr.fired() || !stream_session.is_gen_open(conn_gen) {
+    release_pending_tunnel(stream_session, tunnel, intr)
+    return Err("tunnel closed before the connection opened")
+  }
+  if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+    release_pending_tunnel(stream_session, tunnel, intr)
+    return Err("method \"lan_tcp_dial\" is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+  }
+
+  let mut dialed_fd = -1
+  let mut last_dial_err = ""
+  let mut idx = 0
+  while idx < pinned_addrs.length() {
+    if tunnel.is_closed() || stop.load() != 0 || intr.fired() || !stream_session.is_gen_open(conn_gen) {
+      release_pending_tunnel(stream_session, tunnel, intr)
+      return Err("tunnel closed before the connection opened")
+    }
+    if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+      release_pending_tunnel(stream_session, tunnel, intr)
+      return Err("method \"lan_tcp_dial\" is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+    }
+    let rem = remaining_ms_mon(w, deadline_ms)
+    if rem <= 0 {
+      last_dial_err = dial_timeout_error_msg(host, port)
+      break
+    }
+    let target_ip = without_brackets(pinned_addrs[idx])
+    match comma_tls::plain_connect_timeout(w, target_ip, port, rem, intr) {
+      Ok(fd) => {
+        dialed_fd = fd
+        break
+      }
+      Err(e) => {
+        last_dial_err = e
+        if tunnel.is_closed() || stop.load() != 0 || intr.fired() || !stream_session.is_gen_open(conn_gen) {
+          release_pending_tunnel(stream_session, tunnel, intr)
+          return Err("tunnel closed before the connection opened")
+        }
+        if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+          release_pending_tunnel(stream_session, tunnel, intr)
+          return Err("method \"lan_tcp_dial\" is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+        }
+        if remaining_ms_mon(w, deadline_ms) <= 0 || ascii_lower(e).contains("timeout") {
+          last_dial_err = dial_timeout_error_msg(host, port)
+          break
+        }
+      }
+    }
+    idx = idx + 1
+  }
+
+  if dialed_fd < 0 {
+    release_pending_tunnel(stream_session, tunnel, intr)
+    if last_dial_err == "" {
+      return Err(dial_timeout_error_msg(host, port))
+    }
+    return Err(last_dial_err)
+  }
+
+  // Detach the dial-phase interrupt before handing `dialed_fd` to the non-blocking tunnel pump.
+  tunnel.state.with_lock(fn(st) { st.dial_intr = None })
+  intr.detach()
+
+  // Re-check revocation, scope, & generation state after dial to close any TOCTOU window during connect.
+  if tunnel.is_closed() || stop.load() != 0 || intr.fired() || !stream_session.is_gen_open(conn_gen) {
+    tcp_close(w, dialed_fd)
+    release_pending_tunnel(stream_session, tunnel, intr)
+    return Err("tunnel closed before the connection opened")
+  }
+  if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+    tcp_close(w, dialed_fd)
+    release_pending_tunnel(stream_session, tunnel, intr)
+    return Err("method \"lan_tcp_dial\" is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+  }
+
+  match attach_lan_tunnel_socket(w, dialed_fd, tunnel, stream_session) {
+    Ok(()) => ()
+    Err(e) => {
+      release_pending_tunnel(stream_session, tunnel, intr)
+      return Err(e)
+    }
+  }
+
+  Ok(
+    (
+      json::JsonValue::JObj([
+        json::field("status", json::JsonValue::JStr("connected")),
+        json::field("remote_address", json::JsonValue::JStr(host + ":" + port.to_string())),
+        json::field("window", json::JsonValue::JInt(LAN_TUNNEL_WINDOW.to_int64())),
+        json::field("max_frame", json::JsonValue::JInt(LAN_TUNNEL_MAX_FRAME.to_int64())),
+      ]),
+      tunnel.tunnel_token,
+    ),
+  )
+}

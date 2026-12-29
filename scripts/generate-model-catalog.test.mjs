@@ -135,6 +135,20 @@ test("context tiers retain the price source and leave flat rates usable on their
   const terra = buildCatalog(snapshot, {}).catalog.models.find((m) => m.id === "gpt-6.1-terra");
   assert.deepEqual(terra.price, { input: 1, output: 5, cache_read: 0.05, cache_write: 1.25 });
   assert.deepEqual(terra.price_tiers, tiers);
+  assert.equal(terra.context_threshold_tokens, 272000);
+});
+
+test("catalog models expose the first context price break", () => {
+  const snapshot = JSON.parse(readFileSync(new URL("./models-dev.snapshot.json", import.meta.url), "utf8"));
+  const { catalog } = buildCatalog(snapshot);
+  const byId = new Map(catalog.models.map((model) => [model.id, model]));
+
+  assert.equal(byId.get("gpt-6.3-astra").context_threshold_tokens, 272000);
+  assert.equal(byId.get("grok-4.7").context_threshold_tokens, 200000);
+  assert.equal(byId.get("claude-haiku-5-5").context_threshold_tokens, 100000);
+  assert.equal(byId.get("qwen3-max-thinking").context_threshold_tokens, 32001);
+  assert.equal(byId.get("qwen3-max-thinking").price_tiers.length, 2);
+  assert.equal(byId.get("gpt-4.1").context_threshold_tokens, undefined);
 });
 
 test("release_date keeps the maker's date over a gateway's, propagates to -latest aliases, and validates additions", () => {

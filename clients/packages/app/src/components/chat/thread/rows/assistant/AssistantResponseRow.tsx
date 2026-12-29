@@ -1,4 +1,4 @@
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
   MarkdownStream,
   MarkdownStreamImageResolverContext,
@@ -20,6 +20,15 @@ import type {
   LocalFilePreview,
 } from "@comma/core/chat";
 import { WidgetPresence, useWidgetPresence } from "../../../dynamic-ui/widgetPresence";
+import {
+  DynamicUiDraftContext,
+  DynamicUiLinkContext,
+} from "../../../dynamic-ui/DynamicUiWidget";
+import { DeclarativeUiView } from "../../../dynamic-ui/DeclarativeUiView";
+import {
+  isCirPayload,
+  isDeclarativeViewPayload,
+} from "@comma/chat-contract/dynamic-ui-view";
 import { messagePartsPlainText } from "../../inline/MessageInlineElements";
 import { normalizeMessageTimestamp } from "../../layout/messageTimestamp";
 import { hidesRouterIdentity } from "../../replies/messageRelationships";
@@ -54,6 +63,28 @@ import { useCompiledMessageMarkdown } from "./useCompiledMessageMarkdown";
 import { useFrameCoalescedDraft } from "./useFrameCoalescedContent";
 import { pathImageStandIn } from "./messageMarkdownImages";
 
+const noopDraftUi = () => {};
+
+function extractDraftUiPayloads(raw: unknown): Record<string, unknown>[] {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  const out: Record<string, unknown>[] = [];
+  for (const item of items) {
+    let parsed: unknown = item;
+    if (typeof item === "string") {
+      try {
+        parsed = JSON.parse(item);
+      } catch {
+        continue;
+      }
+    }
+    if (isCirPayload(parsed) || isDeclarativeViewPayload(parsed)) {
+      out.push(parsed as Record<string, unknown>);
+    }
+  }
+  return out;
+}
+
 const ChatMarkdownStream = memo(MarkdownStream);
 
 export const AssistantResponseRow = memo(function AssistantResponseRow({
@@ -65,6 +96,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
   groupId,
   groupLast,
   live = false,
+  messageGap,
   message,
   onOpenConversationRef,
   onPreviewLocalFile,
@@ -94,10 +126,11 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
   workspaceId: string;
 }) {
   const messagesApi = useCommaMessages();
+  const locale = useCommaLocale();
   const routerName = useRouterDisplayName();
   const forward = useMessageForward(showActions ? message : undefined);
   const relationshipId = message?.messageId ?? draft?.draftId;
-  const streaming = Boolean(draft && !message);
+  const streaming = Boolean(draft && (!message || message.status === "streaming"));
   const activelyStreaming = streaming && draft?.status === "streaming";
   const coalescedDraft = useFrameCoalescedDraft(
     message?.text ?? draft?.text ?? "",
@@ -196,8 +229,43 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
         targetId={replyPreviewTargetId}
       />
     ) : null;
+  const draftUiLink = useContext(DynamicUiLinkContext);
+  const draftUiProposal = useContext(DynamicUiDraftContext);
+  const draftTimeZone = useMemo(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone;
+    } catch {
+      return undefined;
+    }
+  }, []);
+  const draftUiPayloads = useMemo(
+    () =>
+      streaming && draft?.ui !== undefined ? extractDraftUiPayloads(draft.ui) : [],
+    [streaming, draft?.ui]
+  );
+  const draftUi =
+    draftUiPayloads.length > 0 ? (
+      <div className="mt-sm flex min-w-0 flex-col gap-md" data-testid="chat-draft-ui">
+        {draftUiPayloads.map((payload, idx) => (
+          <DeclarativeUiView
+            key={`${draft?.draftId ?? streamId}-ui-${idx}`}
+            payload={payload as Parameters<typeof DeclarativeUiView>[0]["payload"]}
+            size="chat"
+            locale={locale}
+            timeZone={draftTimeZone}
+            onSaveState={noopDraftUi}
+            onRequest={(proposal) =>
+              draftUiProposal?.(proposal, message?.messageId ?? draft?.draftId ?? "")
+            }
+            onOpenLink={(url) => draftUiLink?.(url)}
+            onError={noopDraftUi}
+          />
+        ))}
+      </div>
+    ) : null;
   const markdown =
-    compiledMessage && compiledMessage.nodes.length === 0 ? null : (
+    (compiledMessage && compiledMessage.nodes.length === 0) ||
+    (streaming && !renderedContent.trim() && draftUiPayloads.length > 0) ? null : (
       <MarkdownStreamImageResolverContext.Provider value={pathImageStandIn}>
         <ChatMarkdownStream
           animation="reveal"
@@ -264,6 +332,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
       data-reply-to-message-id={message?.replyToMessageId}
       data-message-group-first={groupFirst?.toString()}
       data-message-group-last={groupLast?.toString()}
+      data-message-gap={messageGap}
       data-actor-role={actorRole}
       data-router-identity-hidden={hideRouterIdentity || undefined}
       data-bubble-tail={hideRouterIdentity && bubbleTail ? "left" : undefined}
@@ -292,6 +361,7 @@ export const AssistantResponseRow = memo(function AssistantResponseRow({
         {sourceLabel}
         <WidgetPresence value={reportWidget}>
           {markdown}
+          {draftUi}
           {extras}
         </WidgetPresence>
         {showActions && message && !codeOnly && copyText.trim() ? (

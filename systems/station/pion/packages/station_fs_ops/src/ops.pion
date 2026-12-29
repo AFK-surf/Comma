@@ -1,0 +1,72 @@
+// The station's filesystem, text-streaming and process ops (`fs.*`, `text.*`, `proc.run`), answered in pure Pion
+// as `client/shell` answered them before (git show <pre-W32>:client/shell/src/fs_ops.rs). The host routes these
+// op names here (`host_shim`) and hands in the shell's zstd (`Codec`); nothing here holds a shell.
+
+import "base_codec"
+
+/// Every op this package answers.
+pub fn is_op(op : String) -> Bool {
+  match op {
+    "fs.put" | "fs.stat" | "fs.lstat" | "fs.meta" | "fs.readdir" | "fs.realpath" | "fs.readlink" | "fs.symlink" |
+    "fs.chmod" | "fs.link" | "fs.mkdir" | "fs.remove" | "fs.rename" | "fs.copy" | "fs.read" | "fs.write" | "fs.bytes" |
+    "fs.from" | "fs.tail" | "fs.lines" | "fs.hash" | "fs.gitblob" | "fs.scan" | "fs.clone" | "fs.clone_verified" |
+    "text.open" | "text.next" | "text.close" | "proc.run" => true
+    _ => false
+  }
+}
+
+/// What `op` answers for `args` (`bytes`: `fs.put`'s): its JSON value, or why it failed. `stopped`: whether who asked is
+/// told to stop, which ends a program under way (`proc.run`).
+pub fn run(w : World, z : Codec, op : String, a : base_codec::Json, bytes : Option[Bytes], stopped : () -> Bool = fn() -> Bool { false }) -> Result[base_codec::Json, String] {
+  match op {
+    "fs.put" => op_put(w, a, bytes)
+    "fs.stat" => op_stat(w, a)
+    "fs.lstat" => op_lstat(w, a)
+    "fs.meta" => op_meta(w, a)
+    "fs.readdir" => op_readdir(w, a)
+    "fs.realpath" => op_realpath(w, a)
+    "fs.readlink" => op_readlink(w, a)
+    "fs.symlink" => op_symlink(w, a)
+    "fs.chmod" => op_chmod(w, a)
+    "fs.link" => op_link(w, a)
+    "fs.mkdir" => op_mkdir(w, a)
+    "fs.remove" => op_remove(w, a)
+    "fs.rename" => op_rename(w, a)
+    "fs.copy" => op_copy(w, a)
+    "fs.read" => op_read(w, z, a)
+    "fs.write" => op_write(w, z, a)
+    "fs.bytes" => op_bytes(w, z, a)
+    "fs.from" => op_from(w, a)
+    "fs.tail" => op_tail(w, a)
+    "fs.lines" => op_lines(w, a)
+    "fs.hash" => op_hash(w, a)
+    "fs.gitblob" => op_gitblob(w, a)
+    "fs.scan" => op_scan(w, a)
+    "fs.clone" => op_clone(w, a)
+    "fs.clone_verified" => op_clone_verified(w, a)
+    "text.open" => op_text_open(w, z, a)
+    "text.next" => op_text_next(w, z, a)
+    "text.close" => op_text_close(w, z, a)
+    "proc.run" => op_proc_run(w, a, stopped=stopped)
+    other => Err("no operation " + other)
+  }
+}
+
+/// The call's arguments as the shell read them: none (empty) is null; anything else must be JSON.
+pub fn parse_args(json : String) -> Result[base_codec::Json, String] {
+  if json.length() == 0 {
+    return Ok(base_codec::Json::Null)
+  }
+  match base_codec::json_parse(json) {
+    base_codec::JsonParseResult::Ok(j) => Ok(j)
+    base_codec::JsonParseResult::Err(e) => Err("invalid args json: " + e)
+  }
+}
+
+/// `shell_sync`'s envelope: {"value": ...} or {"error": "..."}.
+pub fn envelope(r : Result[base_codec::Json, String]) -> String {
+  match r {
+    Ok(v) => "{\"value\":" + stringify(v) + "}"
+    Err(e) => base_codec::json_stringify(base_codec::json_obj([("error", jstr(e))]))
+  }
+}

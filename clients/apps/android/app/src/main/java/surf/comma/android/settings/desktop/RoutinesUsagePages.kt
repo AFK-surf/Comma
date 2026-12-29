@@ -253,12 +253,16 @@ internal class UsagePage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds_
         else -> R.string.ds_unavailable
     })
 
-    private fun grantTitle(source: String?) = activity.getString(when (source) {
-        "subscription_cycle", "redeem_subscription_cycle" -> R.string.ds_usage_grant_subscription
-        "comma_signup" -> R.string.ds_usage_grant_welcome
-        "credit_pack", "purchase" -> R.string.ds_usage_grant_pack
-        else -> R.string.ds_usage_grant_other
-    })
+    private fun grantTitle(source: String?) = activity.getString(grantTitleRes(source))
 
     companion object { const val KEY = "usage" }
+}
+
+/** String resource for a credit grant's `source_type`. Purchase sources mirror `BillingCommerce.Subscriptions.@purchase_sources`. */
+internal fun grantTitleRes(source: String?): Int = when (source) {
+    "subscription_cycle", "redeem_subscription_cycle" -> R.string.ds_usage_grant_subscription
+    "comma_signup" -> R.string.ds_usage_grant_welcome
+    "stripe_checkout", "apple_purchase", "google_purchase", "top_up", "internal_top_up",
+    "redeem_one_time", "credit_pack", "purchase" -> R.string.ds_usage_grant_pack
+    else -> R.string.ds_usage_grant_other
 }

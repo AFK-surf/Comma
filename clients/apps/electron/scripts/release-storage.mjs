@@ -568,6 +568,19 @@ async function publishRelease(storage, releaseDir, metadata, { requireDmg }) {
     throw new Error(`Release feed not found: ${feedPath}`);
   }
 
+  if (metadata.feed === metadata.remoteFeed) {
+    const verificationDir = await mkdtemp(join(tmpdir(), "comma-publish-guard-"));
+    try {
+      await refuseElectronOverPion(storage, verificationDir, feedPath, {
+        activeFeedName: metadata.remoteFeed,
+        label: metadata.feed,
+        incomingLabel: "feed",
+      });
+    } finally {
+      await rm(verificationDir, { recursive: true, force: true });
+    }
+  }
+
   await mergeRemoteFeed(storage, feedPath, metadata.remoteFeed);
   // The merged feed: the verification below also covers the deltas the remote feed listed.
   const assets = parseReleaseFeed(feedPath);
@@ -672,7 +685,8 @@ function fullVersionOf(path, predicate = () => true) {
   return feed.Assets.find(
     (asset) =>
       isRecord(asset) &&
-      asset.Type === "Full" &&
+      typeof asset.Type === "string" &&
+      asset.Type.toLowerCase() === "full" &&
       typeof asset.Version === "string" &&
       predicate(asset.Version)
   )?.Version;
@@ -681,27 +695,36 @@ function fullVersionOf(path, predicate = () => true) {
 const isPionVersion = (version) => version.includes("-pion.");
 
 /**
- * Pion serves Windows production once the inherit switch has run: its active feed holds a `-pion.` Full. An Electron
- * pending feed promoted over it would move every Windows client back to Electron, so refuse before anything is written.
+ * Pion serves a channel once the inherit switch has run: its active feed holds a `-pion.` Full. An Electron feed
+ * written over it would move clients back to Electron, so refuse before anything is written.
  */
-async function refuseElectronOverPion(storage, verificationDir, pendingFeedPath) {
+async function refuseElectronOverPion(
+  storage,
+  verificationDir,
+  incomingFeedPath,
+  {
+    activeFeedName = "releases.prod.json",
+    label = "production",
+    incomingLabel = "pending feed",
+  } = {}
+) {
   const activePath = await downloadRemoteMetadata(
     storage,
     verificationDir,
-    "releases.prod.json",
+    activeFeedName,
     { required: false }
   );
   if (!activePath) {
     return;
   }
   const activePion = fullVersionOf(activePath, isPionVersion);
-  const pendingElectron = fullVersionOf(
-    pendingFeedPath,
+  const incomingElectron = fullVersionOf(
+    incomingFeedPath,
     (version) => !isPionVersion(version)
   );
-  if (activePion && pendingElectron) {
+  if (activePion && incomingElectron) {
     throw new Error(
-      `Refusing to overwrite active Pion production feed (${activePion}) with Electron pending feed (${pendingElectron}). Withdraw the Pion switch first.`
+      `Refusing to overwrite active Pion ${label} feed (${activePion}) with Electron ${incomingLabel} (${incomingElectron}). Withdraw the Pion switch first.`
     );
   }
 }

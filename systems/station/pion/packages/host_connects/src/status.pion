@@ -1,0 +1,365 @@
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+import "os"
+
+pub struct StatusIdentity {
+  pub run_id : String
+  pub device_id : String
+  pub connector_id : String
+  pub owner_user_id : String
+  pub generation : Int64
+}
+
+pub fn empty_status_identity() -> StatusIdentity {
+  StatusIdentity::{
+    run_id: "",
+    device_id: "",
+    connector_id: "",
+    owner_user_id: "",
+    generation: 0L,
+  }
+}
+
+pub struct StatusRecord {
+  pub state : String
+  pub conn_scope : String
+  pub server : String
+  pub connector_run_id : String
+  pub device_id : String
+  pub connector_id : String
+  pub last_connected_at : Int64
+  pub last_error_class : String
+  pub last_error_message : String
+  pub consecutive_failures : Int
+  pub reconnect_backoff_ms : Int64
+  pub last_metadata_sent_at : Int64
+  pub updated_at : Int64
+  pub binary_streams : Bool
+}
+
+pub fn classify_error_class(status_code : Int, message : String) -> String {
+  if status_code == 401 || status_code == 403 {
+    return "auth"
+  }
+  if status_code >= 500 {
+    return "server"
+  }
+  if status_code > 0 && status_code != 101 {
+    return "websocket_handshake"
+  }
+  let m = ascii_lower(message)
+  if m.contains("no such host") || m.contains("enotfound") || m.contains("host not found") {
+    return "dns"
+  }
+  if m.contains("tls") || m.contains("certificate") {
+    return "tls"
+  }
+  if m.contains("bad handshake") || m.contains("websocket") {
+    return "websocket_handshake"
+  }
+  if m.contains("connection refused") ||
+  m.contains("connection reset") ||
+  m.contains("timeout") ||
+  m.contains("econnrefused") ||
+  m.contains("deadline") {
+    return "server"
+  }
+  if m.contains("json") || m.contains("protocol") {
+    return "protocol"
+  }
+  if message == "" {
+    return ""
+  }
+  "unknown"
+}
+
+fn component_release_json() -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("component", json::JsonValue::JStr("comma-station-pion")),
+    json::field("version", json::JsonValue::JStr("0.1.0")),
+    json::field("release_id", json::JsonValue::JStr("pion-s3")),
+    json::field("commit", json::JsonValue::JStr("")),
+    json::field("built_at", json::JsonValue::JStr("")),
+    json::field("goos", json::JsonValue::JStr(go_os())),
+    json::field("goarch", json::JsonValue::JStr(go_arch())),
+    json::field("go_version", json::JsonValue::JStr("pion-0.1.0")),
+  ])
+}
+
+/// Format a `StatusRecord` as JSON matching `systems/station/src/connector/status.ts`.
+pub fn format_status_json(rec : StatusRecord) -> String {
+  let fields : Array[json::JsonField] = [
+    json::field("mode", json::JsonValue::JStr("static")),
+    json::field("state", json::JsonValue::JStr(rec.state)),
+    json::field("scope", json::JsonValue::JStr(rec.conn_scope)),
+    json::field("local_file_index_version", json::JsonValue::JInt(LOCAL_FILE_INDEX_VERSION.to_int64())),
+  ]
+  if rec.server != "" {
+    fields.push(json::field("server", json::JsonValue::JStr(rec.server)))
+  }
+  if rec.connector_run_id != "" {
+    fields.push(json::field("connector_run_id", json::JsonValue::JStr(rec.connector_run_id)))
+  }
+  if rec.device_id != "" {
+    fields.push(json::field("device_id", json::JsonValue::JStr(rec.device_id)))
+  }
+  if rec.connector_id != "" {
+    fields.push(json::field("connector_id", json::JsonValue::JStr(rec.connector_id)))
+  }
+  if rec.last_connected_at > 0L {
+    fields.push(json::field("last_connected_at", json::JsonValue::JInt(rec.last_connected_at)))
+  }
+  if rec.last_error_class != "" {
+    fields.push(json::field("last_error_class", json::JsonValue::JStr(rec.last_error_class)))
+  }
+  if rec.last_error_message != "" {
+    fields.push(json::field("last_error_message", json::JsonValue::JStr(rec.last_error_message)))
+  }
+  if rec.consecutive_failures > 0 {
+    fields.push(json::field("consecutive_failures", json::JsonValue::JInt(rec.consecutive_failures.to_int64())))
+  }
+  if rec.reconnect_backoff_ms > 0L {
+    fields.push(json::field("reconnect_backoff_seconds", json::JsonValue::JFloat(rec.reconnect_backoff_ms.to_double() / 1000.0)))
+  }
+  if rec.last_metadata_sent_at > 0L {
+    fields.push(json::field("last_metadata_sent_at", json::JsonValue::JInt(rec.last_metadata_sent_at)))
+  }
+  fields.push(json::field("binary_streams", json::JsonValue::JBool(rec.binary_streams)))
+  fields.push(json::field("component_release", component_release_json()))
+  fields.push(json::field("updated_at", json::JsonValue::JInt(rec.updated_at)))
+  host_runtime::stringify_ecma_json(json::JsonValue::JObj(fields)) + "\n"
+}
+
+pub struct StatusTracker {
+  pub path : String
+  pub server : String
+  pub mut acked_scope : String
+  pub mut current : StatusRecord
+}
+
+pub fn status_tracker_new(path : String, server : String, initial_scope : String) -> StatusTracker {
+  StatusTracker::{
+    path: path,
+    server: server,
+    acked_scope: initial_scope,
+    current: StatusRecord::{
+      state: "starting",
+      conn_scope: initial_scope,
+      server: server,
+      connector_run_id: "",
+      device_id: "",
+      connector_id: "",
+      last_connected_at: 0L,
+      last_error_class: "",
+      last_error_message: "",
+      consecutive_failures: 0,
+      reconnect_backoff_ms: 0L,
+      last_metadata_sent_at: 0L,
+      updated_at: 0L,
+      binary_streams: false,
+    },
+  }
+}
+
+fn parent_dir_of(path : String) -> String {
+  let mut idx = path.length() - 1
+  while idx >= 0 {
+    let c = path.code_unit_at(idx)
+    if c == 47 || c == 92 {
+      if idx == 0 {
+        return path.slice(0, 1)
+      }
+      return path.slice(0, idx)
+    }
+    idx = idx - 1
+  }
+  ""
+}
+
+let WIN_ATOMIC_WRITE_MAX_RETRIES : Int = 8
+
+/// Windows `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` can fail transiently with
+/// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32), or
+/// `ERROR_LOCK_VIOLATION` (33) when a concurrent reader (e.g. Comma Desktop or
+/// a test polling `*.status.json` / `<data>/config.json`) holds the target open
+/// without `FILE_SHARE_DELETE`.
+pub fn is_retryable_win_replace_error(e : ioerr::IoError) -> Bool {
+  if e.code != 0 {
+    e.code == 5 || e.code == 32 || e.code == 33
+  } else {
+    e.kind == ioerr::ErrorKind::ResourceBusy
+  }
+}
+
+/// Pure retry driver for atomic file writes on Windows.
+/// - On POSIX (`is_windows == false`): executes `attempt_write` once with zero retries.
+/// - On Windows (`is_windows == true`): retries up to `max_retries` times when
+///   `attempt_write` returns a retryable error, backing off `10ms, 20ms, 30ms, ...`
+///   (~210ms cap for 8 retries). Non-retryable errors return immediately; exhausting
+///   retries returns the last error verbatim.
+pub fn retry_win_atomic_write(
+  is_windows : Bool,
+  max_retries : Int,
+  attempt_write : () -> Result[Unit, (Bool, String)],
+  on_backoff_ms : (Int) -> Unit,
+) -> Result[Unit, String] {
+  let limit = if is_windows && max_retries > 0 { max_retries } else { 0 }
+  let mut attempt = 0
+  while true {
+    match attempt_write() {
+      Ok(()) => return Ok(())
+      Err((retryable, msg)) => {
+        if !retryable || attempt >= limit {
+          return Err(msg)
+        }
+        attempt = attempt + 1
+        let delay_ms = if attempt == 1 {
+          10
+        } else if attempt == 2 {
+          20
+        } else {
+          30
+        }
+        on_backoff_ms(delay_ms)
+      }
+    }
+  }
+  Err("unreachable")
+}
+
+/// Format an `IoError` with explicit kind name and raw OS/Win32 error code so
+/// final write diagnostics preserve the exact failure cause across platforms.
+pub fn format_io_error_detail(e : ioerr::IoError) -> String {
+  "kind=" + ioerr::kind_name(e.kind) + " os_code=" + e.code.to_string() + " msg=" + e.to_string()
+}
+
+/// Format a structured stderr diagnostic line for a final status file write failure.
+pub fn format_status_write_diagnostic(path : String, detail : String) -> String {
+  "comma-station status: write failed path=" + path + " " + detail
+}
+
+/// Atomic file write with bounded Windows sharing-violation retries.
+/// On POSIX this executes a single `fs::write_atomic(w, path, body)` with zero retries.
+pub fn write_atomic_retry_win(w : World, path : String, body : Bytes) -> Result[Unit, String] {
+  retry_win_atomic_write(
+    fs::is_windows(),
+    WIN_ATOMIC_WRITE_MAX_RETRIES,
+    fn() {
+      match fs::write_atomic(w, path, body) {
+        Ok(()) => Ok(())
+        Err(e) => Err((is_retryable_win_replace_error(e), format_io_error_detail(e)))
+      }
+    },
+    fn(delay_ms) {
+      let _ = os::wait_terminated(w, delay_ms)
+    },
+  )
+}
+
+fn persist_status(w : World, path : String, rec : StatusRecord) -> Unit {
+  if path == "" {
+    return
+  }
+  let dir = parent_dir_of(path)
+  if dir != "" {
+    let _ = fs::create_dir_all(w, dir)
+  }
+  let body = format_status_json(rec).to_bytes()
+  match write_atomic_retry_win(w, path, body) {
+    Ok(()) => {
+      let _ = fs::set_permissions(w, path, 384)
+    }
+    Err(detail) => {
+      io_eprintln(w, format_status_write_diagnostic(path, detail))
+    }
+  }
+}
+
+/// Update connection state without advancing the scope acknowledgement (scope only
+/// advances when `record_metadata_sent` is called after metadata reaches the wire).
+pub fn StatusTracker::update_state(
+  self : StatusTracker,
+  w : World,
+  state : String,
+  identity : StatusIdentity,
+  error_class : String,
+  error_message : String,
+  backoff_ms : Int64,
+  binary_streams : Bool,
+  now_sec : Int64,
+) -> Unit {
+  let prev = self.current
+  let is_connected = state == "connected"
+  let next_last_connected = if is_connected { now_sec } else { prev.last_connected_at }
+  let next_err_class = if is_connected {
+    ""
+  } else if error_message != "" || error_class != "" {
+    error_class
+  } else {
+    prev.last_error_class
+  }
+  let next_err_msg = if is_connected {
+    ""
+  } else if error_message != "" {
+    error_message
+  } else {
+    prev.last_error_message
+  }
+  let next_failures = if is_connected {
+    0
+  } else if (error_message != "" || error_class != "") && state != "stopped" && state != "stopping" {
+    prev.consecutive_failures + 1
+  } else {
+    prev.consecutive_failures
+  }
+  let next_backoff = if backoff_ms > 0L {
+    backoff_ms
+  } else if state == "starting" || state == "connecting" || state == "connected" || state == "stopped" || state == "stopping" {
+    0L
+  } else {
+    prev.reconnect_backoff_ms
+  }
+  self.current = StatusRecord::{
+    state: state,
+    conn_scope: self.acked_scope,
+    server: self.server,
+    connector_run_id: identity.run_id,
+    device_id: identity.device_id,
+    connector_id: identity.connector_id,
+    last_connected_at: next_last_connected,
+    last_error_class: next_err_class,
+    last_error_message: next_err_msg,
+    consecutive_failures: next_failures,
+    reconnect_backoff_ms: next_backoff,
+    last_metadata_sent_at: prev.last_metadata_sent_at,
+    updated_at: now_sec,
+    binary_streams: binary_streams,
+  }
+  persist_status(w, self.path, self.current)
+}
+
+/// Record that metadata carrying `scope` was actually sent on the live WebSocket.
+pub fn StatusTracker::record_metadata_sent(
+  self : StatusTracker,
+  w : World,
+  conn_scope : String,
+  identity : StatusIdentity,
+  binary_streams : Bool,
+  now_sec : Int64,
+) -> Unit {
+  self.acked_scope = conn_scope
+  let prev = self.current
+  self.current = StatusRecord::{
+    ..prev,
+    conn_scope: conn_scope,
+    connector_run_id: identity.run_id,
+    device_id: identity.device_id,
+    connector_id: identity.connector_id,
+    last_metadata_sent_at: now_sec,
+    updated_at: now_sec,
+    binary_streams: binary_streams,
+  }
+  persist_status(w, self.path, self.current)
+}

@@ -11,6 +11,26 @@ defmodule SalixAgent.Browser.Connection do
   def command(pid, method, params \\ %{}, session \\ nil, timeout \\ 15_000),
     do: SystemsClock.call(pid, {:command, method, params, session, timeout}, timeout + 2000)
 
+  def handle_dialog(
+        pid,
+        session,
+        accept,
+        prompt_text \\ nil,
+        expected_dialog_id \\ nil,
+        timeout \\ 10_000
+      ) do
+    params = %{accept: accept}
+
+    params =
+      if is_binary(prompt_text), do: Map.put(params, :promptText, prompt_text), else: params
+
+    SystemsClock.call(
+      pid,
+      {:handle_dialog, session, params, expected_dialog_id, timeout},
+      timeout + 2000
+    )
+  end
+
   def storage_session(pid, session),
     do: SystemsRuntime.Server.call(pid, {:storage_session, session})
 
@@ -24,12 +44,20 @@ defmodule SalixAgent.Browser.Connection do
   def forget_origin(pid, origin), do: SystemsRuntime.Server.call(pid, {:forget_origin, origin})
   def remember_origin(pid, origin), do: SystemsRuntime.Server.call(pid, {:origin, origin})
 
-  def frame(pid, session), do: SystemsRuntime.Server.call(pid, {:frame, session})
+  def frame(pid, session, subscriber_pid \\ nil),
+    do: SystemsRuntime.Server.call(pid, {:frame, session, subscriber_pid})
+
   def dialog(pid, session), do: SystemsRuntime.Server.call(pid, {:dialog, session})
   @doc "How many loads `frame` started, and its phase: `:navigating`, `:loading` or `:idle`."
   def load(pid, session, frame), do: SystemsRuntime.Server.call(pid, {:load, session, frame})
   def clear_frame(pid, session), do: SystemsRuntime.Server.call(pid, {:clear_frame, session})
   def generation(pid, session), do: SystemsRuntime.Server.call(pid, {:generation, session})
+
+  def subscribe_frames(pid, session, subscriber_pid),
+    do: SystemsRuntime.Server.call(pid, {:subscribe_frames, session, subscriber_pid})
+
+  def unsubscribe_frames(pid, session, subscriber_pid),
+    do: SystemsRuntime.Server.call(pid, {:unsubscribe_frames, session, subscriber_pid})
 
   @impl true
   def format_status(status),
@@ -74,6 +102,8 @@ defmodule SalixAgent.Browser.Connection do
          loading: %{},
          sessions: MapSet.new(),
          generations: %{},
+         subscribers: %{},
+         frame_notify: %{},
          origins: Map.new(Enum.with_index(Keyword.get(opts, :origins, []))),
          origin_queue:
            :gb_sets.from_list(
@@ -109,21 +139,33 @@ defmodule SalixAgent.Browser.Connection do
       # after the event that opened it (a key or button release) is dropped
       # and the action ends there; any other command fails unsent.
       Map.has_key?(state.dialogs, session) and String.starts_with?(method, "Input.") ->
-        {:reply, {:ok, %{"dialog" => true}}, state}
+        {:reply,
+         {:ok, %{"dialog" => true, "sent" => false, "dialog_info" => state.dialogs[session]}},
+         state}
 
       Map.has_key?(state.dialogs, session) and method != "Page.handleJavaScriptDialog" ->
         {:reply, {:error, "dialog_open"}, state}
 
       true ->
-        id = state.serial + 1
-        message = %{id: id, method: method, params: params}
-        message = if session, do: Map.put(message, :sessionId, session), else: message
-        timer = SystemsClock.send_after(SystemsRuntime.Proc.self(), {:timeout, id}, timeout)
-        pending = Map.put(state.pending, id, {from, timer, message})
-        # The browser answers in real time: a manual clock holds while it does.
-        SystemsClock.awaiting({__MODULE__, id})
-        state = %{state | serial: id, pending: pending}
-        if state.ws, do: {:noreply, send_json(state, message)}, else: {:noreply, state}
+        send_cdp_command(state, from, method, params, session, timeout)
+    end
+  end
+
+  def handle_call({:handle_dialog, session, params, expected_dialog_id, timeout}, from, state) do
+    dialog = Map.get(state.dialogs, session)
+
+    cond do
+      map_size(state.pending) >= 32 ->
+        {:reply, {:error, :browser_driver_busy}, state}
+
+      is_nil(dialog) ->
+        {:reply, {:error, "invalid_input"}, state}
+
+      not is_nil(expected_dialog_id) and dialog["id"] != expected_dialog_id ->
+        {:reply, {:error, "invalid_input"}, state}
+
+      true ->
+        send_cdp_command(state, from, "Page.handleJavaScriptDialog", params, session, timeout)
     end
   end
 
@@ -157,8 +199,11 @@ defmodule SalixAgent.Browser.Connection do
 
   def handle_call({:origin, origin}, _, state), do: {:reply, :ok, remember(state, origin)}
 
-  def handle_call({:frame, session}, _, state),
-    do: {:reply, Map.get(state.frames, session), state}
+  def handle_call({:frame, session, subscriber_pid}, _, state) do
+    frame = Map.get(state.frames, session)
+    state = ack_subscriber_frame(state, session, subscriber_pid)
+    {:reply, frame, state}
+  end
 
   def handle_call({:generation, session}, _, state),
     do: {:reply, Map.get(state.generations, session, 0), state}
@@ -171,6 +216,37 @@ defmodule SalixAgent.Browser.Connection do
 
   def handle_call({:clear_frame, session}, _, state),
     do: {:reply, :ok, %{state | frames: Map.delete(state.frames, session)}}
+
+  def handle_call({:subscribe_frames, session, subscriber_pid}, _, state) do
+    session_subs = Map.get(state.subscribers, session, %{})
+
+    state =
+      if Map.has_key?(session_subs, subscriber_pid) do
+        state
+      else
+        ref = SystemsRuntime.Proc.monitor(subscriber_pid)
+        updated = Map.put(session_subs, subscriber_pid, %{ref: ref, pending: false})
+        %{state | subscribers: Map.put(state.subscribers, session, updated)}
+      end
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:unsubscribe_frames, session, subscriber_pid}, _, state) do
+    {:reply, :ok, remove_subscriber(state, session, subscriber_pid, true)}
+  end
+
+  defp send_cdp_command(state, from, method, params, session, timeout) do
+    id = state.serial + 1
+    message = %{id: id, method: method, params: params}
+    message = if session, do: Map.put(message, :sessionId, session), else: message
+    timer = SystemsClock.send_after(SystemsRuntime.Proc.self(), {:timeout, id}, timeout)
+    pending = Map.put(state.pending, id, {from, timer, message})
+    # The browser answers in real time: a manual clock holds while it does.
+    SystemsClock.awaiting({__MODULE__, id})
+    state = %{state | serial: id, pending: pending}
+    if state.ws, do: {:noreply, send_json(state, message)}, else: {:noreply, state}
+  end
 
   @impl true
   def handle_info(:upgrade_timeout, %{ws: nil} = state), do: {:stop, :normal, state}
@@ -187,6 +263,46 @@ defmodule SalixAgent.Browser.Connection do
 
   def handle_info({:DOWN, _, :process, owner, _}, %{owner: owner} = state),
     do: {:stop, :normal, state}
+
+  def handle_info({:DOWN, ref, :process, pid, _}, state) do
+    state =
+      Enum.reduce(state.subscribers, state, fn {session, subs}, acc ->
+        case Map.get(subs, pid) do
+          %{ref: ^ref} -> remove_subscriber(acc, session, pid, false)
+          _ -> acc
+        end
+      end)
+
+    {:noreply, state}
+  end
+
+  def handle_info({:flush_frame_notify, session}, state) do
+    now = SystemsClock.monotonic_time(:millisecond)
+    subs = Map.get(state.subscribers, session, %{})
+
+    state =
+      case Map.get(state.frame_notify, session) do
+        nil ->
+          state
+
+        entry ->
+          state = %{
+            state
+            | frame_notify:
+                Map.put(state.frame_notify, session, %{entry | last_at: now, timer: nil})
+          }
+
+          case state.frames[session] do
+            %{"sequence" => seq} when map_size(subs) > 0 ->
+              notify_idle_subscribers(state, session, seq)
+
+            _ ->
+              state
+          end
+      end
+
+    {:noreply, state}
+  end
 
   def handle_info(message, state) do
     case Mint.WebSocket.stream(state.conn, message) do
@@ -299,9 +415,13 @@ defmodule SalixAgent.Browser.Connection do
          "method" => "Page.frameNavigated",
          "sessionId" => session,
          "params" => %{"frame" => frame}
-       }}
-      when session != state.storage_session ->
-        remember(state, frame["securityOrigin"])
+       }} ->
+        state =
+          if session != state.storage_session,
+            do: remember(state, frame["securityOrigin"]),
+            else: state
+
+        load_phase(state, session, frame["id"], :loading)
 
       {:ok, %{"method" => "Page.screencastFrame", "sessionId" => session, "params" => frame}} ->
         state =
@@ -313,18 +433,19 @@ defmodule SalixAgent.Browser.Connection do
           })
 
         state = %{state | serial: state.serial + 1}
-        previous = state.frames[session]
         now = SystemsClock.monotonic_time(:millisecond)
 
-        if MapSet.member?(state.sessions, session) and byte_size(frame["data"] || "") <= 1_400_000 and
-             (is_nil(previous) or now - previous["received_at"] >= 100) do
+        if MapSet.member?(state.sessions, session) and byte_size(frame["data"] || "") <= 1_400_000 do
+          seq = SystemsRuntime.Proc.unique_integer([:positive, :monotonic])
+
           value =
             frame
             |> Map.take(~w(data metadata))
             |> Map.put("received_at", now)
-            |> Map.put("sequence", SystemsRuntime.Proc.unique_integer([:positive, :monotonic]))
+            |> Map.put("sequence", seq)
 
-          %{state | frames: Map.put(state.frames, session, value)}
+          state = %{state | frames: Map.put(state.frames, session, value)}
+          notify_frame(state, session, seq, now)
         else
           state
         end
@@ -334,6 +455,7 @@ defmodule SalixAgent.Browser.Connection do
       {:ok,
        %{"method" => "Page.javascriptDialogOpening", "sessionId" => session, "params" => params}} ->
         dialog = %{
+          "id" => Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive, :monotonic])),
           "type" => params["type"],
           "message" => String.slice(params["message"] || "", 0, 2000),
           "default_prompt" => String.slice(params["defaultPrompt"] || "", 0, 2000)
@@ -350,12 +472,27 @@ defmodule SalixAgent.Browser.Connection do
         Enum.each(opened, fn {id, {from, timer, _}} ->
           SystemsClock.cancel_timer(timer)
           SystemsClock.replied({__MODULE__, id})
-          SystemsRuntime.Server.reply(from, {:ok, %{"dialog" => true}})
+
+          SystemsRuntime.Server.reply(
+            from,
+            {:ok, %{"dialog" => true, "sent" => true, "dialog_info" => dialog}}
+          )
         end)
+
+        broadcast_subscribers(
+          Map.get(state.subscribers, session, %{}),
+          {:browser_dialog, session, dialog}
+        )
 
         %{state | dialogs: Map.put(state.dialogs, session, dialog), pending: Map.new(pending)}
 
       {:ok, %{"method" => "Page.javascriptDialogClosed", "sessionId" => session}} ->
+        broadcast_subscribers(
+          Map.get(state.subscribers, session, %{}),
+          {:browser_dialog, session, nil}
+        )
+
+        SystemsRuntime.Proc.send(state.owner, {:dialog_closed, session})
         %{state | dialogs: Map.delete(state.dialogs, session)}
 
       # A frame navigates from the start of a load until its new document
@@ -367,9 +504,6 @@ defmodule SalixAgent.Browser.Connection do
         frames = Map.get(state.loading, session, %{})
         frames = Map.put(frames, params["frameId"], {starts + 1, :navigating})
         %{state | loading: Map.put(state.loading, session, frames)}
-
-      {:ok, %{"method" => "Page.frameNavigated", "sessionId" => session, "params" => params}} ->
-        load_phase(state, session, params["frame"]["id"], :loading)
 
       {:ok,
        %{"method" => "Page.navigatedWithinDocument", "sessionId" => session, "params" => params}} ->
@@ -384,6 +518,13 @@ defmodule SalixAgent.Browser.Connection do
         next_generation(state, session)
 
       {:ok, %{"method" => "Target.detachedFromTarget", "params" => %{"sessionId" => session}}} ->
+        broadcast_subscribers(
+          Map.get(state.subscribers, session, %{}),
+          {:browser_detached, session}
+        )
+
+        state = clear_session_subscribers(state, session)
+
         %{
           state
           | sessions: MapSet.delete(state.sessions, session),
@@ -404,6 +545,138 @@ defmodule SalixAgent.Browser.Connection do
   defp receive_frame({:ping, data}, state), do: send_frame(state, {:pong, data})
   defp receive_frame({:pong, _}, state), do: state
   defp receive_frame(_, _), do: throw(:connection_failed)
+
+  defp notify_frame(state, session, seq, now) do
+    subs = Map.get(state.subscribers, session, %{})
+
+    if map_size(subs) == 0 do
+      state
+    else
+      entry = Map.get(state.frame_notify, session)
+      last_at = if entry, do: entry.last_at, else: nil
+      timer = if entry, do: entry.timer, else: nil
+
+      cond do
+        is_nil(timer) and (is_nil(last_at) or now - last_at >= 33) ->
+          state = notify_idle_subscribers(state, session, seq)
+
+          %{
+            state
+            | frame_notify: Map.put(state.frame_notify, session, %{last_at: now, timer: nil})
+          }
+
+        is_nil(timer) ->
+          remaining = max(1, 33 - (now - last_at))
+
+          ref =
+            SystemsClock.send_after(
+              SystemsRuntime.Proc.self(),
+              {:flush_frame_notify, session},
+              remaining
+            )
+
+          %{
+            state
+            | frame_notify: Map.put(state.frame_notify, session, %{last_at: last_at, timer: ref})
+          }
+
+        true ->
+          state
+      end
+    end
+  end
+
+  defp notify_idle_subscribers(state, session, seq) do
+    subs = Map.get(state.subscribers, session, %{})
+
+    updated =
+      Map.new(subs, fn {pid, entry} ->
+        if entry.pending do
+          {pid, entry}
+        else
+          SystemsRuntime.Proc.send(pid, {:browser_frame, session, seq})
+          {pid, %{entry | pending: true}}
+        end
+      end)
+
+    %{state | subscribers: Map.put(state.subscribers, session, updated)}
+  end
+
+  defp ack_subscriber_frame(state, _session, nil), do: state
+
+  defp ack_subscriber_frame(state, session, subscriber_pid) do
+    case get_in(state.subscribers, [session, subscriber_pid]) do
+      nil ->
+        state
+
+      entry ->
+        put_in(state.subscribers[session][subscriber_pid], %{entry | pending: false})
+    end
+  end
+
+  defp broadcast_subscribers(subs, message) do
+    Enum.each(subs, fn {pid, _entry} ->
+      SystemsRuntime.Proc.send(pid, message)
+    end)
+  end
+
+  defp remove_subscriber(state, session, pid, demonitor?) do
+    case Map.get(state.subscribers, session) do
+      nil ->
+        state
+
+      subs ->
+        case Map.pop(subs, pid) do
+          {nil, _} ->
+            state
+
+          {%{ref: ref}, rest} ->
+            if demonitor?, do: SystemsRuntime.Proc.demonitor(ref, [:flush])
+
+            if map_size(rest) == 0 do
+              state = cancel_frame_notify_timer(state, session)
+
+              %{
+                state
+                | subscribers: Map.delete(state.subscribers, session),
+                  frame_notify: Map.delete(state.frame_notify, session)
+              }
+            else
+              %{state | subscribers: Map.put(state.subscribers, session, rest)}
+            end
+        end
+    end
+  end
+
+  defp clear_session_subscribers(state, session) do
+    case Map.pop(state.subscribers, session) do
+      {nil, _} ->
+        state
+        |> cancel_frame_notify_timer(session)
+        |> Map.update!(:frame_notify, &Map.delete(&1, session))
+
+      {subs, rest} ->
+        Enum.each(subs, fn {_pid, %{ref: ref}} ->
+          SystemsRuntime.Proc.demonitor(ref, [:flush])
+        end)
+
+        state
+        |> cancel_frame_notify_timer(session)
+        |> Map.put(:subscribers, rest)
+        |> Map.update!(:frame_notify, &Map.delete(&1, session))
+    end
+  end
+
+  defp cancel_frame_notify_timer(state, session) do
+    case get_in(state.frame_notify, [session, :timer]) do
+      nil ->
+        state
+
+      ref ->
+        SystemsClock.cancel_timer(ref)
+        put_in(state.frame_notify[session][:timer], nil)
+    end
+  end
 
   defp next_generation(state, session) do
     if MapSet.member?(state.sessions, session),

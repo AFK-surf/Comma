@@ -10,6 +10,10 @@ build = "build.rs"
 name = "comma-runner"
 path = "src/main.rs"
 
+[features]
+default = []
+code-act-qjs = []
+
 [dependencies]
 aes = "0.8"
 aes-gcm = "0.10"

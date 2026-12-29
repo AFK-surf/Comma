@@ -24,11 +24,15 @@ import {
 } from "./adminModel";
 import { messages } from "@comma/i18n";
 
-/** The plan rows the page edits, in page order. `class:cft` stays on its seed. */
+/** The hosted model policies the Plans tab edits, in page order. */
 export const hostedModelPlanKeys = [
   "package:comma_personal",
   "class:team_workspace",
   "class:personal_free",
+  "package:comma_plus",
+  "package:comma_pro",
+  "package:comma_ultra",
+  "class:cft",
 ] as const;
 
 export type HostedModelPlanKey = (typeof hostedModelPlanKeys)[number];
@@ -41,6 +45,14 @@ export const hostedModelPlanLabel = (key: string): string => {
       return messages.admin_hosted_plan_team();
     case "class:personal_free":
       return messages.admin_hosted_plan_free();
+    case "package:comma_plus":
+      return "Plus";
+    case "package:comma_pro":
+      return "Pro";
+    case "package:comma_ultra":
+      return "Ultra";
+    case "class:cft":
+      return "CFT";
     default:
       return key;
   }
@@ -334,98 +346,109 @@ export interface HostedModelsModel {
   readonly review: Effect.Effect<void>;
 }
 
-export const makeHostedModelsModel = Effect.gen(function* () {
-  const api = yield* AdminApi;
-  const failures = yield* makeFailures;
-  const confirmation = yield* makeConfirmation;
-  const scope = yield* Effect.scope;
-  const services = yield* Effect.context<AdminApi | AdminShellLinks>();
-  const state = yield* SubscriptionRef.make<HostedModelsState>({
-    error: undefined,
-    notice: undefined,
-    overview: undefined,
-    selected: hostedModelPlanKeys[0],
+export const makeHostedModelsModel = makePlanPoliciesModel();
+
+export function makePlanPoliciesModel(defer = false) {
+  return Effect.gen(function* () {
+    const api = yield* AdminApi;
+    const failures = yield* makeFailures;
+    const confirmation = yield* makeConfirmation;
+    const scope = yield* Effect.scope;
+    const services = yield* Effect.context<AdminApi | AdminShellLinks>();
+    const state = yield* SubscriptionRef.make<HostedModelsState>({
+      error: undefined,
+      notice: undefined,
+      overview: undefined,
+      selected: hostedModelPlanKeys[0],
+    });
+    const editors = yield* SubscriptionRef.make<
+      Partial<Record<HostedModelPlanKey, HostedPolicyEditor>>
+    >({});
+    const loading = yield* FiberHandle.make();
+    let editorScope: Scope.Closeable | undefined;
+
+    const update = (change: (current: HostedModelsState) => HostedModelsState) =>
+      SubscriptionRef.update(state, change);
+
+    const load = Effect.gen(function* () {
+      yield* update((current) => ({
+        ...current,
+        error: undefined,
+        overview: undefined,
+      }));
+      yield* api.getHostedModels.pipe(
+        Effect.matchEffect({
+          onFailure: (error) =>
+            failures
+              .read(error, messages.admin_hosted_load_error())
+              .pipe(
+                Effect.flatMap((message) =>
+                  message
+                    ? update((current) => ({ ...current, error: message }))
+                    : Effect.void
+                )
+              ),
+          onSuccess: (overview) =>
+            Effect.gen(function* () {
+              // The editors of an earlier load stop their previews with their Scope.
+              if (editorScope) yield* Scope.close(editorScope, Exit.void);
+              const child = yield* Scope.fork(scope);
+              editorScope = child;
+              const next: Partial<Record<HostedModelPlanKey, HostedPolicyEditor>> = {};
+              for (const key of hostedModelPlanKeys) {
+                const row = overview.policies.find((policy) => policy.key === key);
+                next[key] = yield* makeHostedPolicyEditor({
+                  catalog: overview.catalog,
+                  preset: overview.preset,
+                  revision: row?.revision ?? null,
+                  saved: row?.policy ?? null,
+                }).pipe(Scope.provide(child), Effect.provideContext(services));
+              }
+              yield* SubscriptionRef.set(editors, next);
+              yield* update((current) => ({ ...current, overview }));
+            }),
+        })
+      );
+    });
+    const reload = FiberHandle.run(loading, load).pipe(Effect.asVoid);
+    if (!defer) yield* reload;
+
+    const model: HostedModelsModel = {
+      state,
+      editors,
+      confirmation,
+      reload,
+      select: (selected) => update((current) => ({ ...current, selected })),
+      dismissNotice: update((current) => ({ ...current, notice: undefined })),
+      review: Effect.gen(function* () {
+        const { selected } = yield* SubscriptionRef.get(state);
+        const editor = (yield* SubscriptionRef.get(editors))[selected];
+        if (!editor) return;
+        yield* reviewHostedPolicy({
+          confirmation,
+          editor,
+          failures,
+          keyPrefix: "hosted-models",
+          label: hostedModelPlanLabel(selected),
+          onSaved: () =>
+            update((current) => ({
+              ...current,
+              notice: messages.admin_hosted_saved(),
+            })),
+          typed: selected,
+          write: (policy, expectedRevision, metadata) =>
+            api.updateHostedModels(selected, {
+              ...metadata,
+              confirmation: hostedModelPlanConfirmation(selected),
+              expectedRevision,
+              policy,
+            }),
+        });
+      }),
+    };
+    return model;
   });
-  const editors = yield* SubscriptionRef.make<
-    Partial<Record<HostedModelPlanKey, HostedPolicyEditor>>
-  >({});
-  const loading = yield* FiberHandle.make();
-  let editorScope: Scope.Closeable | undefined;
-
-  const update = (change: (current: HostedModelsState) => HostedModelsState) =>
-    SubscriptionRef.update(state, change);
-
-  const load = Effect.gen(function* () {
-    yield* update((current) => ({ ...current, error: undefined, overview: undefined }));
-    yield* api.getHostedModels.pipe(
-      Effect.matchEffect({
-        onFailure: (error) =>
-          failures
-            .read(error, messages.admin_hosted_load_error())
-            .pipe(
-              Effect.flatMap((message) =>
-                message
-                  ? update((current) => ({ ...current, error: message }))
-                  : Effect.void
-              )
-            ),
-        onSuccess: (overview) =>
-          Effect.gen(function* () {
-            // The editors of an earlier load stop their previews with their Scope.
-            if (editorScope) yield* Scope.close(editorScope, Exit.void);
-            const child = yield* Scope.fork(scope);
-            editorScope = child;
-            const next: Partial<Record<HostedModelPlanKey, HostedPolicyEditor>> = {};
-            for (const key of hostedModelPlanKeys) {
-              const row = overview.policies.find((policy) => policy.key === key);
-              next[key] = yield* makeHostedPolicyEditor({
-                catalog: overview.catalog,
-                preset: overview.preset,
-                revision: row?.revision ?? null,
-                saved: row?.policy ?? null,
-              }).pipe(Scope.provide(child), Effect.provideContext(services));
-            }
-            yield* SubscriptionRef.set(editors, next);
-            yield* update((current) => ({ ...current, overview }));
-          }),
-      })
-    );
-  });
-  const reload = FiberHandle.run(loading, load).pipe(Effect.asVoid);
-  yield* reload;
-
-  const model: HostedModelsModel = {
-    state,
-    editors,
-    confirmation,
-    reload,
-    select: (selected) => update((current) => ({ ...current, selected })),
-    dismissNotice: update((current) => ({ ...current, notice: undefined })),
-    review: Effect.gen(function* () {
-      const { selected } = yield* SubscriptionRef.get(state);
-      const editor = (yield* SubscriptionRef.get(editors))[selected];
-      if (!editor) return;
-      yield* reviewHostedPolicy({
-        confirmation,
-        editor,
-        failures,
-        keyPrefix: "hosted-models",
-        label: hostedModelPlanLabel(selected),
-        onSaved: () =>
-          update((current) => ({ ...current, notice: messages.admin_hosted_saved() })),
-        typed: selected,
-        write: (policy, expectedRevision, metadata) =>
-          api.updateHostedModels(selected, {
-            ...metadata,
-            confirmation: hostedModelPlanConfirmation(selected),
-            expectedRevision,
-            policy,
-          }),
-      });
-    }),
-  };
-  return model;
-});
+}
 
 // ── An Organization's override ─────────────────────────────────────────────────────────────────────────────
 

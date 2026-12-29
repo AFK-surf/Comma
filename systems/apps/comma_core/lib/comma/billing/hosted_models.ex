@@ -54,19 +54,11 @@ defmodule Comma.Billing.HostedModels do
           :ok
 
         {:ok, %{policy: policy}} ->
-          case SalixAgent.Models.catalog_id(fact[:provider], fact[:model]) do
-            {:ok, id} ->
-              if SalixAgent.Models.policy_allows?(policy, id),
-                do: :ok,
-                else: {:error, :model_not_in_plan}
+          id = fact[:catalog_id] || catalog_model(fact[:provider], fact[:model])
 
-            :error ->
-              Logger.warning(
-                "hosted model route has no catalog id provider=#{bounded(fact[:provider])}"
-              )
-
-              {:error, :model_not_in_plan}
-          end
+          if is_binary(id) and SalixAgent.Models.policy_allows?(policy, id),
+            do: :ok,
+            else: {:error, :model_not_in_plan}
 
         {:error, reason} = error ->
           Logger.warning("hosted model policy refused a call reason=#{reason}")
@@ -75,8 +67,14 @@ defmodule Comma.Billing.HostedModels do
     end
   end
 
-  defp bounded(value) when is_binary(value), do: String.slice(value, 0, 64)
-  defp bounded(_value), do: "none"
+  @doc "The catalog id that `provider` serves for the outbound `sku`, or nil."
+  @spec catalog_model(term(), term()) :: String.t() | nil
+  def catalog_model(provider, sku) do
+    case SalixAgent.Models.catalog_id(provider, sku) do
+      {:ok, id} -> id
+      :error -> nil
+    end
+  end
 
   defp exempt?(purpose, settlement) when is_atom(purpose) and not is_nil(purpose),
     do: exempt?(Atom.to_string(purpose), settlement)

@@ -17,6 +17,8 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     HomeMail,
     ProactiveAttentionSource,
     ProactiveDirectHome,
+    ProactiveImage,
+    ProactiveMoment,
     ProactiveOtpFastPath,
     ProactiveOwnerContext,
     ProactiveRoutine,
@@ -415,6 +417,8 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
     end)
   end
 
+  defp same_event?({:moment, a}, {:moment, b}), do: ProactiveMoment.same_moment?(a, b)
+
   defp same_event?({:github, event, source}, {:github, event, other}), do: source != other
 
   defp same_event?({:mail, body, at}, {:mail, body, previous}),
@@ -424,18 +428,28 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
   defp copy_signature(item) do
     # Settlement covers the whole matter. One member cannot identify the rest.
-    unless QuietHours.synthetic?(item) or QuietHours.code?(item) or item["synthetic"] == true or
-             get_in(item, ["assessment", "code_expiry_guard"]) == true or
-             item["pool"] == "code" or item["trigger"] == "due_wakeup" or
-             is_map(item["priorAttention"]) or is_map(item["due_thread"]) or
-             match?([_, _ | _], item["members"]) do
-      with source when is_binary(source) and source != "" <- item["sourceId"],
-           event when not is_nil(event) <- event_signature(item) do
+    cond do
+      QuietHours.synthetic?(item) or QuietHours.code?(item) or item["synthetic"] == true or
+        get_in(item, ["assessment", "code_expiry_guard"]) == true or
+        item["pool"] == "code" or match?([_, _ | _], item["members"]) ->
+        nil
+
+      ProactiveMoment.moment?(item) ->
         profile = get_in(item, ["record", Access.key(:profile_id)])
-        {{profile, ProactiveTrust.level(item)}, event}
-      else
-        _ -> nil
-      end
+        {{profile, :moment}, {:moment, ProactiveMoment.signature(item)}}
+
+      item["trigger"] == "due_wakeup" or is_map(item["priorAttention"]) or
+          is_map(item["due_thread"]) ->
+        nil
+
+      true ->
+        with source when is_binary(source) and source != "" <- item["sourceId"],
+             event when not is_nil(event) <- event_signature(item) do
+          profile = get_in(item, ["record", Access.key(:profile_id)])
+          {{profile, ProactiveTrust.level(item)}, event}
+        else
+          _ -> nil
+        end
     end
   end
 
@@ -634,6 +648,33 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
         )
 
         disposed({:ok, :quiet}, item, :absorbed)
+
+      ProactiveMoment.expired?(item, now_ms, timezone) ->
+        Closure.settle_if_pending([item], "quiet", item["urgency"], item["assessment"],
+          pool: pool,
+          decision: item["decision"],
+          reason: "Human moment window expired"
+        )
+
+        disposed({:ok, :quiet}, item, :moment_expired)
+
+      moment_dup = repeated_moment(conversation, owner, item, now_ms) ->
+        Closure.settle_if_pending([item], "duplicate", item["urgency"], item["assessment"],
+          of: moment_dup
+        )
+
+        disposed({:ok, :quiet}, item, :moment_duplicate)
+
+      daily_capped_moment?(conversation, owner, item, now_ms, timezone) ->
+        capped_assessment = ProactiveMoment.strip_moment(item["assessment"] || %{})
+
+        Closure.settle_if_pending([item], "quiet", item["urgency"], capped_assessment,
+          pool: pool,
+          decision: "briefing",
+          reason: "Human moment daily cap reached"
+        )
+
+        disposed({:ok, :quiet}, item, :moment_daily_cap)
 
       (pool == "code" or QuietHours.code?(item) or
          get_in(item, ["assessment", "code_expiry_guard"]) == true) and
@@ -1145,12 +1186,26 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
       if direct_code? do
         evidence
       else
-        Map.put(evidence, "delivery", %{
-          "app_active" => app_active?,
-          "personal_targets" =>
-            CommaWeb.ProactiveDelivery.personal_targets(workspace, profile.user_id),
-          "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, profile.user_id)
-        })
+        delivery =
+          %{
+            "app_active" => app_active?,
+            "personal_targets" =>
+              CommaWeb.ProactiveDelivery.personal_targets(workspace, profile.user_id),
+            "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, profile.user_id)
+          }
+          |> then(fn map ->
+            if ProactiveMoment.moment?(item) do
+              Map.put(
+                map,
+                "proactive_image_allowed",
+                match?({:ok, _}, ProactiveImage.approved_config(%{workspace: workspace}))
+              )
+            else
+              map
+            end
+          end)
+
+        Map.put(evidence, "delivery", delivery)
       end
 
     entries = MailInteraction.entries(conversation)
@@ -1429,8 +1484,15 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
             disposed({:ok, :withdrawn}, item, :withdrawn)
 
           {:error, :proactive_disabled} ->
-            Closure.settle([item], "off")
-            disposed({:ok, :off}, item, :proactive_disabled)
+            latest = refresh_home(ctx, home, conversation)
+
+            if MailInteraction.enabled?(latest, profile.user_id) do
+              Closure.settle_mixed_scope_matter(latest, profile, item, "briefing", nil, now_ms)
+              disposed({:ok, :quiet}, item, :scope_rule)
+            else
+              Closure.settle([item], "off")
+              disposed({:ok, :off}, item, :proactive_disabled)
+            end
 
           {:error, reason} when reason in [:mail_source_handled, :mail_source_changed] ->
             Closure.settle_if_pending([item], "quiet", item["urgency"], item["assessment"],
@@ -1508,6 +1570,28 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
         _ -> nil
       end
     end)
+  end
+
+  defp repeated_moment(conversation, owner, item, now_ms) do
+    if ProactiveMoment.moment?(item) do
+      conversation
+      |> MailInteraction.entries()
+      |> Enum.find_value(fn {entry_key, entry} ->
+        if ProactiveMoment.same_moment_entry?(entry, owner, item, now_ms), do: entry_key
+      end)
+    end
+  end
+
+  defp daily_capped_moment?(conversation, owner, item, now_ms, timezone) do
+    if ProactiveMoment.moment?(item) do
+      conversation
+      |> MailInteraction.entries()
+      |> Enum.any?(fn {_entry_key, entry} ->
+        ProactiveMoment.daily_capped_entry?(entry, owner, item, now_ms, timezone)
+      end)
+    else
+      false
+    end
   end
 
   defp escalates?(item, value) do
@@ -1745,10 +1829,17 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
           div(now_ms - waiting_since, 3_600_000)
         end
 
+      prior_assessment = att["assessment"] || %{}
+
+      moment_window_open? =
+        wake_reason == "due_wakeup" and ProactiveMoment.moment?(prior_assessment)
+
       %{
         "wakeReason" => wake_reason,
         "previousOutcome" => outcome,
-        "due" => get_in(att, ["assessment", "due"]),
+        "due" => prior_assessment["due"],
+        "moment" => if(moment_window_open?, do: ProactiveMoment.kind(prior_assessment)),
+        "momentWindowOpen" => if(moment_window_open?, do: true),
         "reason" => att["reason"],
         "waitingChecks" => if(wake_reason == "waiting_recheck", do: att["waiting_checks"] || 0),
         "silentHours" => silent_hours
@@ -2106,7 +2197,8 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
               :blocked
 
             true ->
-              mode = if copy, do: %{"kind" => "duplicate"}, else: :retry
+              # An optional flag would let older actors replay a muted reservation.
+              mode = if copy, do: %{"kind" => "duplicate"}, else: :retry_with_quiet
 
               with_item_lock(nil, nil, item, fn -> resume.(mode) end)
           end
@@ -2123,6 +2215,15 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
           {:error, {:already_presented, _}} ->
             {[{item, cmd} | done], errors, [{signature, key} | seen]}
+
+          {:ok, %{"state" => "quiet"}} ->
+            Closure.settle_if_pending([item], "quiet", entry["urgency"], entry["assessment"],
+              decision: "quiet",
+              reason: "scope_rule",
+              due_at: Closure.future_due(item, SystemsClock.system_time(:millisecond))
+            )
+
+            acc
 
           {:ok, committed} ->
             seen = [{signature, key} | seen]
@@ -2215,17 +2316,24 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
       end)
 
     text =
-      if delivery_mode == :direct_code do
-        payload = ProactiveOtpFastPath.verification_code_payload(item, message)
+      cond do
+        delivery_mode == :direct_code ->
+          payload = ProactiveOtpFastPath.verification_code_payload(item, message)
 
-        CommaWeb.Proactive.inline_source_link(
-          message,
-          item["url"],
-          Keyword.get(opts, :locale),
-          payload["code"]
-        )
-      else
-        ProactiveDirectHome.source_message(item, message, Keyword.get(opts, :locale))
+          CommaWeb.Proactive.inline_source_link(
+            message,
+            item["url"],
+            Keyword.get(opts, :locale),
+            payload["code"]
+          )
+
+        ProactiveMoment.celebration?(item) or
+            (ProactiveMoment.moment?(item) and
+               ProactiveAttentionSource.confirmed_calendar_matter?(item)) ->
+          String.trim(message)
+
+        true ->
+          ProactiveDirectHome.source_message(item, message, Keyword.get(opts, :locale))
       end
 
     scope =

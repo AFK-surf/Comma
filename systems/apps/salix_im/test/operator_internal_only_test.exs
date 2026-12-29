@@ -522,6 +522,17 @@ defmodule SalixIM.OperatorInternalOnlyTest do
       route_slack_users()
       now_s = div(SystemsClock.system_time(:millisecond), 1_000)
 
+      # The channel itself is internal, so only the sender decides.
+      FakeSlackApi.route("conversations.info", fn _ ->
+        channel = %{"id" => "C_CMFT", "is_channel" => true, "is_member" => true}
+        shared = Map.new(~w(is_shared is_ext_shared is_org_shared), &{&1, false})
+        %{"ok" => true, "channel" => Map.merge(channel, shared)}
+      end)
+
+      FakeSlackApi.route("conversations.members", fn _ ->
+        %{"ok" => true, "members" => ["U001"], "response_metadata" => %{"next_cursor" => ""}}
+      end)
+
       triage = fn ctx, senders ->
         connect = seed_slack_connect(ctx)
 

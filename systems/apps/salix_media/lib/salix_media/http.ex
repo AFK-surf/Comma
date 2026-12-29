@@ -68,7 +68,7 @@ defmodule SalixMedia.HTTP do
           {:ok, %Req.Response{status: s} = resp} when s in 200..299 and is_integer(max_bytes) ->
             if Req.Response.get_private(resp, :bounded_overflow, false),
               do: {:error, :response_too_large},
-              else: Jason.decode(Req.Response.get_private(resp, :bounded_body, ""))
+              else: Jason.decode(bounded_body(resp))
 
           {:ok, %{status: s, body: raw}} when s in 200..299 ->
             if is_integer(max_bytes) and is_binary(raw) and byte_size(raw) > max_bytes,
@@ -132,6 +132,7 @@ defmodule SalixMedia.HTTP do
   defp send_post_http(path, url, headers, body_opt, opts) do
     max_bytes = opts[:max_response_bytes]
     redact? = opts[:redact_logs] == true or is_integer(max_bytes)
+    return_error_body? = opts[:return_error_body] == true and is_integer(max_bytes)
 
     req_opts =
       body_opt ++
@@ -144,7 +145,11 @@ defmodule SalixMedia.HTTP do
 
     req_opts =
       if is_integer(max_bytes),
-        do: Keyword.merge(req_opts, decode_body: false, into: bounded_into(max_bytes)),
+        do:
+          Keyword.merge(req_opts,
+            decode_body: false,
+            into: bounded_into(max_bytes, return_error_body?)
+          ),
         else: req_opts
 
     case Req.post(url, req_opts) do
@@ -154,15 +159,23 @@ defmodule SalixMedia.HTTP do
             {:error, :response_too_large}
 
           is_integer(max_bytes) ->
-            Jason.decode(Req.Response.get_private(resp, :bounded_body, ""))
+            Jason.decode(bounded_body(resp))
 
           true ->
             {:ok, resp.body}
         end
 
-      {:ok, %{status: status, body: resp}} ->
+      {:ok, %{status: status, body: resp} = response} ->
         unless redact?, do: Logger.error("salix_media #{path} #{status}: #{inspect(resp)}")
-        {:error, {:http, status, if(redact?, do: :redacted, else: resp)}}
+
+        body =
+          cond do
+            return_error_body? -> bounded_error_body(response)
+            redact? -> :redacted
+            true -> resp
+          end
+
+        {:error, {:http, status, body}}
 
       {:error, reason} ->
         unless redact?,
@@ -236,14 +249,45 @@ defmodule SalixMedia.HTTP do
     |> String.replace(~r/[\r\n]+/, "")
   end
 
-  defp bounded_into(max_bytes) do
-    fn {:data, chunk}, {req, resp} ->
-      acc = Req.Response.get_private(resp, :bounded_body, "")
+  @default_download_max_bytes 100 * 1024 * 1024
 
-      if byte_size(acc) + byte_size(chunk) > max_bytes,
-        do: {:halt, {req, Req.Response.put_private(resp, :bounded_overflow, true)}},
-        else: {:cont, {req, Req.Response.put_private(resp, :bounded_body, acc <> chunk)}}
+  defp bounded_into(max_bytes, return_error_body? \\ false) do
+    fn {:data, chunk}, {req, resp} ->
+      limit =
+        if return_error_body? and resp.status not in 200..299,
+          do: min(max_bytes, 16_384),
+          else: max_bytes
+
+      size = Req.Response.get_private(resp, :bounded_size, 0) + byte_size(chunk)
+
+      if size > limit do
+        {:halt, {req, Req.Response.put_private(resp, :bounded_overflow, true)}}
+      else
+        chunks = Req.Response.get_private(resp, :bounded_chunks, [])
+
+        resp =
+          resp
+          |> Req.Response.put_private(:bounded_size, size)
+          |> Req.Response.put_private(:bounded_chunks, [chunk | chunks])
+
+        {:cont, {req, resp}}
+      end
     end
+  end
+
+  defp bounded_body(resp) do
+    resp
+    |> Req.Response.get_private(:bounded_chunks, [])
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+  end
+
+  # These callers map the bounded upstream body to closed local error messages.
+  # It never goes to the provider failure log.
+  defp bounded_error_body(resp) do
+    if Req.Response.get_private(resp, :bounded_overflow, false),
+      do: :redacted,
+      else: bounded_body(resp)
   end
 
   def get(path, opts \\ []) do
@@ -254,7 +298,7 @@ defmodule SalixMedia.HTTP do
     case Req.get(path,
            headers: headers,
            receive_timeout: opts[:receive_timeout] || 120_000,
-           retry: :transient
+           retry: Keyword.get(opts, :retry, :transient)
          ) do
       {:ok, %{status: status, body: resp}} when status in 200..299 -> {:ok, resp}
       {:ok, %{status: status, body: resp}} -> {:error, {:http, status, resp}}
@@ -263,15 +307,134 @@ defmodule SalixMedia.HTTP do
   end
 
   def download(url, opts \\ []) do
-    case Req.get(url, receive_timeout: opts[:receive_timeout] || 600_000, retry: :transient) do
-      {:ok, %{status: status, body: body, headers: headers}} when status in 200..299 ->
-        {:ok, body, content_type(headers)}
+    max_bytes = Keyword.get(opts, :max_response_bytes, @default_download_max_bytes)
 
-      {:ok, %{status: status, body: body}} ->
-        {:error, {:http, status, body}}
+    req_opts = [
+      receive_timeout: opts[:receive_timeout] || 600_000,
+      retry: Keyword.get(opts, :retry, :transient),
+      decode_body: false,
+      into: bounded_into(max_bytes)
+    ]
+
+    case Req.get(url, req_opts) do
+      {:ok, %{status: status, headers: headers} = resp} when status in 200..299 ->
+        if Req.Response.get_private(resp, :bounded_overflow, false),
+          do: {:error, :response_too_large},
+          else: {:ok, bounded_body(resp), content_type(headers)}
+
+      {:ok, %{status: status} = resp} ->
+        {:error, {:http, status, bounded_body(resp)}}
 
       {:error, reason} ->
         {:error, {:transport, reason}}
+    end
+  end
+
+  defmodule DownloadError do
+    @moduledoc "Failure while enumerating a media download."
+    defexception [:reason]
+
+    @impl true
+    def message(%{reason: reason}), do: "media download failed: #{inspect(reason)}"
+  end
+
+  @doc """
+  Returns a lazy enumerable of binary chunks. Each enumeration starts a GET.
+  Pass a non-negative `:max_bytes` to bound the total bytes yielded.
+  Enumeration raises `DownloadError` on failure, including an incomplete body.
+  """
+  @spec download_stream(String.t(), keyword()) :: Enumerable.t()
+  def download_stream(url, opts) do
+    max_bytes = opts[:max_bytes]
+
+    unless is_nil(max_bytes) or (is_integer(max_bytes) and max_bytes >= 0) do
+      raise ArgumentError, ":max_bytes must be a non-negative integer or nil"
+    end
+
+    Stream.resource(
+      fn ->
+        owner = self()
+        ref = make_ref()
+        {pid, monitor} = spawn_monitor(fn -> stream_download(owner, ref, url, opts) end)
+        {pid, monitor, ref}
+      end,
+      &next_download_chunk/1,
+      fn {pid, monitor, _ref} ->
+        Process.exit(pid, :kill)
+        Process.demonitor(monitor, [:flush])
+      end
+    )
+  end
+
+  defp next_download_chunk({pid, monitor, ref} = state) do
+    send(pid, {ref, :next})
+
+    receive do
+      {^ref, {:data, chunk}} ->
+        {[chunk], state}
+
+      {^ref, :done} ->
+        {:halt, state}
+
+      {^ref, {:error, reason}} ->
+        raise DownloadError, reason: reason
+
+      {:DOWN, ^monitor, :process, ^pid, _reason} ->
+        raise DownloadError, reason: :download_worker_exited
+    end
+  end
+
+  defp stream_download(owner, ref, url, opts) do
+    monitor = Process.monitor(owner)
+    await_download_demand(ref, monitor)
+    max_bytes = opts[:max_bytes]
+
+    # Finch runs the callback synchronously. Wait for the consumer before
+    # allowing another read, so a slow writer cannot queue the whole body.
+    into = fn {:data, chunk}, {req, resp} ->
+      size = Req.Response.get_private(resp, :download_size, 0) + byte_size(chunk)
+
+      cond do
+        resp.status not in 200..299 ->
+          {:halt, {req, resp}}
+
+        is_integer(max_bytes) and size > max_bytes ->
+          {:halt, {req, Req.Response.put_private(resp, :download_overflow, true)}}
+
+        true ->
+          send(owner, {ref, {:data, chunk}})
+          await_download_demand(ref, monitor)
+          {:cont, {req, Req.Response.put_private(resp, :download_size, size)}}
+      end
+    end
+
+    result =
+      case Req.get(url,
+             into: into,
+             raw: true,
+             compressed: false,
+             retry: false,
+             receive_timeout: opts[:receive_timeout] || 600_000
+           ) do
+        {:ok, %{status: status} = resp} when status in 200..299 ->
+          if Req.Response.get_private(resp, :download_overflow, false),
+            do: {:error, :response_too_large},
+            else: :done
+
+        {:ok, %{status: status}} ->
+          {:error, {:http, status}}
+
+        {:error, reason} ->
+          {:error, {:transport, reason}}
+      end
+
+    send(owner, {ref, result})
+  end
+
+  defp await_download_demand(ref, monitor) do
+    receive do
+      {^ref, :next} -> :ok
+      {:DOWN, ^monitor, :process, _owner, _reason} -> exit(:normal)
     end
   end
 

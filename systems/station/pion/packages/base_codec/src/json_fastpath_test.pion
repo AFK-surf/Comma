@@ -1,0 +1,350 @@
+// The parse's fast paths (an object's key bits, keys kept between objects, one builder for a parse's escaped strings)
+// against plain references: what is read and written stays what the plain reader and writer made.
+
+fn jf_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn jf_parse(raw : String) -> Json {
+  match json_parse(raw) {
+    JsonParseResult::Ok(v) => v
+    JsonParseResult::Err(e) => panic("parse refused " + raw + ": " + e)
+  }
+}
+
+fn jf_fields(j : Json) -> Array[(String, Json)] {
+  match j {
+    Json::Obj(fs) => fs
+    _ => panic("not an object: " + json_stringify(j))
+  }
+}
+
+fn jf_items(j : Json) -> Array[Json] {
+  match j {
+    Json::Arr(xs) => xs
+    _ => panic("not an array: " + json_stringify(j))
+  }
+}
+
+/// Two different keys `k<i>` of one bit of an object's 64.
+fn jf_bit_pair() -> (String, String) {
+  let seen : Map[Int64, String] = Map::new()
+  for i in 0..<1000 {
+    let k = "k" + i.to_string()
+    let bit = key_bit(key_hash_of(k))
+    match seen.get(bit) {
+      Some(other) => return (other, k)
+      None => seen.set(bit, k)
+    }
+  }
+  panic("no two keys of one bit")
+}
+
+/// Two different keys of one slot of the kept keys.
+fn jf_slot_pair() -> (String, String) {
+  let seen : Map[Int, String] = Map::new()
+  for i in 0..<1000 {
+    let k = "s" + i.to_string()
+    let h = key_hash_of(k)
+    let slot = (h ^ (h >> 9)) & (JSON_KEYS_N - 1)
+    match seen.get(slot) {
+      Some(other) => return (other, k)
+      None => seen.set(slot, k)
+    }
+  }
+  panic("no two keys of one slot")
+}
+
+test "json parse: a key again takes its last value at its first place, below and past the scan, and on a shared bit" {
+  // (below OBJ_SCAN_MOST, the last key over the first)
+  let fs = jf_fields(jf_parse("{\"a\":1,\"b\":2,\"c\":3,\"a\":4}"))
+  jf_must(fs.length() == 3 && fs[0].0 == "a" && json_stringify(fs[0].1) == "4" && fs[2].0 == "c", "small object")
+  // (two keys of one bit are both kept; each again takes its own value)
+  let (x, y) = jf_bit_pair()
+  jf_must(x != y && key_bit(key_hash_of(x)) == key_bit(key_hash_of(y)), "a pair of one bit")
+  let one = "{\"" + x + "\":1,\"" + y + "\":2,\"" + y + "\":3,\"" + x + "\":4}"
+  jf_must(json_stringify(jf_parse(one)) == "{\"" + x + "\":4,\"" + y + "\":3}", "keys of one bit: " + one)
+  // (past OBJ_SCAN_MOST: 40 keys, two of them on one bit, each said twice)
+  let sb = StringBuilder::new()
+  let want = StringBuilder::new()
+  sb.write_string("{\"" + x + "\":0")
+  want.write_string("{\"" + x + "\":\"x2\"")
+  for i in 0..<40 {
+    sb.write_string(",\"f" + i.to_string() + "\":" + i.to_string())
+    want.write_string(",\"f" + i.to_string() + "\":" + (if i == 7 { "\"f7b\"" } else { i.to_string() }))
+  }
+  sb.write_string(",\"" + y + "\":1,\"f7\":\"f7b\",\"" + y + "\":\"y2\",\"" + x + "\":\"x2\"}")
+  want.write_string(",\"" + y + "\":\"y2\"}")
+  jf_must(json_stringify(jf_parse(sb.to_string())) == want.to_string(), "past the scan")
+  // (a map made at the first shared bit past the scan, and used for every key after)
+  let big = StringBuilder::new()
+  big.write_string("{")
+  for i in 0..<300 {
+    big.write_string("\"m" + (i % 200).to_string() + "\":" + i.to_string() + ",")
+  }
+  big.write_string("\"m0\":\"end\"}")
+  let bf = jf_fields(jf_parse(big.to_string()))
+  jf_must(bf.length() == 200, "200 keys, got " + bf.length().to_string())
+  jf_must(bf[0].0 == "m0" && json_stringify(bf[0].1) == "\"end\"", "m0 last")
+  jf_must(bf[5].0 == "m5" && json_stringify(bf[5].1) == "205", "m5 second value")
+  jf_must(bf[199].0 == "m199" && json_stringify(bf[199].1) == "199", "m199 once")
+}
+
+test "json parse: keys kept between objects are the same strings, and every kind of key reads as itself" {
+  let (s1, s2) = jf_slot_pair()
+  let long = "a_key_longer_than_thirty_two_bytes_0123456789"
+  let raw = "[{\"type\":1,\"text\":\"a\"},{\"type\":2,\"text\":\"b\"},{\"type\":3,\"text\":\"c\"}," + "{\"" + s1 + "\":1,\"" + s2 + "\":2},{\"" + s2 + "\":3,\"" + s1 + "\":4}," + "{\"" + long + "\":1},{\"" + long + "\":2}," + "{\"t\\u0065xt\":5,\"\":6,\"名字\":7,\"😀\":8},{\"text\":9,\"\":10,\"名字\":11,\"😀\":12}]"
+  let xs = jf_items(jf_parse(raw))
+  let k = fn(i : Int, f : Int) -> String { jf_fields(xs[i])[f].0 }
+  // (kept from the second object on)
+  jf_must(physical_equal(k(1, 0), k(2, 0)) && physical_equal(k(1, 1), k(2, 1)), "type and text kept")
+  jf_must(k(0, 0) == "type" && k(2, 1) == "text", "kept keys read as themselves")
+  // (two keys of one slot each read as itself)
+  jf_must(k(3, 0) == s1 && k(3, 1) == s2 && k(4, 0) == s2 && k(4, 1) == s1, "keys of one slot")
+  jf_must(json_stringify(xs[4]) == "{\"" + s2 + "\":3,\"" + s1 + "\":4}", "values of one slot's keys")
+  // (a long key is never kept, but reads as itself)
+  jf_must(k(5, 0) == long && k(6, 0) == long && !physical_equal(k(5, 0), k(6, 0)), "long keys")
+  // (an escaped key, the empty key, CJK and emoji)
+  jf_must(k(7, 0) == "text" && k(7, 1) == "" && k(7, 2) == "名字" && k(7, 3) == "😀", "keys of every kind")
+  jf_must(k(8, 0) == "text" && k(8, 1) == "" && k(8, 2) == "名字" && k(8, 3) == "😀", "the same keys again")
+  jf_must(json_stringify(xs[8]) == "{\"text\":9,\"\":10,\"名字\":11,\"😀\":12}", "values of every kind of key")
+  // (an escaped key among duplicates is one key with its unescaped spelling)
+  jf_must(json_stringify(jf_parse("{\"ab\":1,\"x\":0,\"a\\u0062\":2}")) == "{\"ab\":2,\"x\":0}", "escaped duplicate")
+  jf_must(json_stringify(jf_parse("[{},{\"ab\":1},{\"a\\u0062\":2,\"ab\":3}]")) == "[{},{\"ab\":1},{\"ab\":3}]", "escaped duplicate, kept")
+}
+
+test "json values: -0 keeps its sign, and empty arrays and objects are each their own" {
+  let nz = json_num(-0.0)
+  jf_must(json_stringify(nz) == "0", "json_num(-0.0) writes 0")
+  match nz {
+    Json::Num(d, _) => jf_must(d == 0.0 && 1.0 / d < 0.0, "-0.0 kept")
+    _ => panic("not a number")
+  }
+  match jf_parse("-0") {
+    Json::Num(d, r) => jf_must(1.0 / d < 0.0 && r == "-0", "-0 read")
+    _ => panic("not a number")
+  }
+  match jf_parse("0") {
+    Json::Num(d, r) => jf_must(1.0 / d > 0.0 && r == "", "0 read")
+    _ => panic("not a number")
+  }
+  jf_must(json_stringify(jf_parse("[\"\",{\"\":\"\"}]")) == "[\"\",{\"\":\"\"}]", "empty strings")
+  jf_must(json_stringify(json_num(-3.0)) == "-3" && json_stringify(json_int(-1)) == "-1", "negatives")
+  // (an empty array or object is never shared: a holder may push into it)
+  let a = jf_items(jf_parse("[]"))
+  let b = jf_items(jf_parse("[]"))
+  a.push(json_int(1))
+  jf_must(b.length() == 0 && !physical_equal(a, b), "empty arrays apart")
+  let o = jf_fields(jf_parse("{}"))
+  o.push(("k", json_null()))
+  jf_must(jf_fields(jf_parse("{}")).length() == 0, "empty objects apart")
+}
+
+test "json stringify: integers at their edges, fractions, exponents and non-finite numbers" {
+  let cases = [
+    (json_num(0.0), "0"), (json_num(-0.0), "0"), (json_int(1), "1"), (json_int(-1), "-1"), (json_num(9.0), "9"),
+    (json_num(10.0), "10"), (json_num(99.0), "99"), (json_num(100.0), "100"), (json_num(-1000000.0), "-1000000"),
+    (json_int64(9007199254740991L), "9007199254740991"), (json_int64(-9007199254740991L), "-9007199254740991"),
+    (json_int64(9007199254740992L), "9007199254740992"), (json_int64(-9223372036854775807L - 1L), "-9223372036854775808"),
+    (json_num(1791256200000.0), "1791256200000"), (json_num(0.1), "0.1"), (json_num(-2.5), "-2.5"),
+    (json_num(1.0 / 0.0), "null"), (json_num(-1.0 / 0.0), "null"), (json_num(0.0 / 0.0), "null"),
+  ]
+  for c in cases {
+    jf_must(json_stringify(c.0) == c.1, "wrote " + json_stringify(c.0) + ", want " + c.1)
+  }
+  for raw in ["1e21", "1.5E-7", "-0.0", "12345678901234567890", "9007199254740993", "[1,-1,0,-0,63,64,1e2]"] {
+    jf_must(json_stringify(jf_parse(raw)) == raw, "kept as read: " + raw)
+  }
+}
+
+test "json parse: one parse's escaped strings, long and short in turn, each read whole into the builder it shares" {
+  let kb = StringBuilder::new()
+  for i in 0..<40000 {
+    kb.write_string("line ")
+    kb.write_string(i.to_string())
+    kb.write_string("\n")
+  }
+  let big = kb.to_string()
+  let parts = [json_str("a\nb"), json_str(big), json_str("\"q\""), json_str(big + "\t"), json_str("é\\"), json_str("")]
+  let text = json_stringify(json_arr(parts))
+  let back = jf_items(jf_parse(text))
+  jf_must(back.length() == parts.length(), "every string read")
+  for i in 0..<parts.length() {
+    jf_must(json_eq(back[i], parts[i]), "string " + i.to_string() + " read whole")
+  }
+  jf_must(json_stringify(jf_parse("{\"k\\n\":\"\\u00e9\",\"v\":\"x\\ty\"}")) == "{\"k\\n\":\"é\",\"v\":\"x\\ty\"}", "escaped key and values")
+}
+
+// ── random values against a plain reference ──
+
+struct JfRng {
+  mut s : Int64
+}
+
+fn JfRng::next(self : JfRng, n : Int) -> Int {
+  self.s = self.s * 6364136223846793005L + 1442695040888963407L
+  ((self.s >> 33) & 2147483647L).to_int() % n
+}
+
+fn jf_key(r : JfRng, x : String, y : String) -> String {
+  let pool = ["type", "text", "children", "a", "b", x, y, "", "名字", "😀 k", "q\"uote", "back\\slash", "tab\t", "a_key_longer_than_thirty_two_bytes_xyz"]
+  pool[r.next(pool.length())]
+}
+
+fn jf_str(r : JfRng) -> String {
+  let pool = ["", "plain", "名字", "😀", "a\"b", "c\\d", "line\nnext", "", "tab\tend", "/", "é ü"]
+  let i = r.next(pool.length())
+  if i == 7 {
+    let sb = StringBuilder::new()
+    sb.write_string("ctl")
+    sb.write_byte(1 as Byte)
+    return sb.to_string()
+  }
+  pool[i]
+}
+
+fn jf_value(r : JfRng, depth : Int, x : String, y : String) -> Json {
+  let pick = if depth >= 4 { r.next(6) } else { r.next(8) }
+  if pick == 0 {
+    json_null()
+  } else if pick == 1 {
+    json_bool(r.next(2) == 0)
+  } else if pick == 2 {
+    let ints = [0, 1, 63, 64, 65, -1, 1791256200, 255]
+    json_int(ints[r.next(ints.length())])
+  } else if pick == 3 {
+    let raws = ["1.5", "-0", "1e21", "9007199254740993", "-12345678901234567890", "0.001"]
+    jf_parse(raws[r.next(raws.length())])
+  } else if pick == 4 || pick == 5 {
+    json_str(jf_str(r))
+  } else if pick == 6 {
+    let n = r.next(5)
+    let xs : Array[Json] = []
+    for _ in 0..<n {
+      xs.push(jf_value(r, depth + 1, x, y))
+    }
+    json_arr(xs)
+  } else {
+    // (keys may come again: the reference keeps the first place and the last value)
+    let n = r.next(if r.next(4) == 0 { 40 } else { 7 })
+    let fs : Array[(String, Json)] = []
+    for _ in 0..<n {
+      fs.push((jf_key(r, x, y), jf_value(r, depth + 1, x, y)))
+    }
+    json_obj(fs)
+  }
+}
+
+/// What a plain reader makes of `j`'s text: each object's keys once, at their first place, with their last value.
+fn jf_ref_read(j : Json) -> Json {
+  match j {
+    Json::Arr(xs) => {
+      let out : Array[Json] = []
+      for x in xs {
+        out.push(jf_ref_read(x))
+      }
+      Json::Arr(out)
+    }
+    Json::Obj(fs) => {
+      let out : Array[(String, Json)] = []
+      for f in fs {
+        let v = jf_ref_read(f.1)
+        let mut found = false
+        for i in 0..<out.length() {
+          if out[i].0 == f.0 {
+            out[i] = (f.0, v)
+            found = true
+            break
+          }
+        }
+        if !found {
+          out.push((f.0, v))
+        }
+      }
+      Json::Obj(out)
+    }
+    _ => j
+  }
+}
+
+/// A string as text, some of its ASCII letters said by `\u` escapes (`odd`), as JSON.stringify writes it otherwise.
+fn jf_ref_string(sb : StringBuilder, s : String, r : JfRng, odd : Bool) -> Unit {
+  sb.write_byte(34 as Byte)
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 {
+      sb.write_string("\\\"")
+    } else if c == 92 {
+      sb.write_string("\\\\")
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else if c == 9 {
+      sb.write_string("\\t")
+    } else if c < 0x20 {
+      sb.write_string("\\u000")
+      sb.write_byte((48 + c) as Byte)
+    } else if odd && c >= 97 && c <= 122 && r.next(3) == 0 {
+      sb.write_string("\\u00")
+      sb.write_byte(json_hex_lower(c >> 4))
+      sb.write_byte(json_hex_lower(c & 0xF))
+    } else if odd && c == 47 {
+      sb.write_string("\\/")
+    } else {
+      sb.write_byte(c as Byte)
+    }
+  }
+  sb.write_byte(34 as Byte)
+}
+
+fn jf_ref_write(sb : StringBuilder, j : Json, r : JfRng, odd : Bool) -> Unit {
+  match j {
+    Json::Null => sb.write_string("null")
+    Json::Bool(b) => sb.write_string(if b { "true" } else { "false" })
+    Json::Num(d, repr) => sb.write_string(if repr.length() > 0 { repr } else { d.to_int64().to_string() })
+    Json::Str(s) => jf_ref_string(sb, s, r, odd)
+    Json::Arr(xs) => {
+      sb.write_string(if odd { "[ " } else { "[" })
+      for i in 0..<xs.length() {
+        if i > 0 {
+          sb.write_string(if odd { " ,\n" } else { "," })
+        }
+        jf_ref_write(sb, xs[i], r, odd)
+      }
+      sb.write_string("]")
+    }
+    Json::Obj(fs) => {
+      sb.write_string("{")
+      for i in 0..<fs.length() {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        jf_ref_string(sb, fs[i].0, r, odd)
+        sb.write_string(if odd { " : " } else { ":" })
+        jf_ref_write(sb, fs[i].1, r, odd)
+      }
+      sb.write_string("}")
+    }
+  }
+}
+
+test "json: random nested values with keys again, escapes, CJK, emoji and big integers read and write as the reference does" {
+  let (x, y) = jf_bit_pair()
+  let r = JfRng::{ s: 20261215L }
+  for round in 0..<400 {
+    let v = jf_value(r, 0, x, y)
+    let tb = StringBuilder::new()
+    jf_ref_write(tb, v, r, round % 2 == 1)
+    let text = tb.to_string()
+    let want = jf_ref_read(v)
+    let wb = StringBuilder::new()
+    jf_ref_write(wb, want, r, false)
+    let got = jf_parse(text)
+    jf_must(json_eq(got, want), "round " + round.to_string() + " read differently: " + text)
+    jf_must(json_stringify(got) == wb.to_string(), "round " + round.to_string() + " wrote " + json_stringify(got) + ", want " + wb.to_string())
+    // (several values in one parse, so later objects take kept keys)
+    let many = "[" + text + "," + text + "," + text + "]"
+    jf_must(json_stringify(jf_parse(many)) == "[" + wb.to_string() + "," + wb.to_string() + "," + wb.to_string() + "]", "round " + round.to_string() + " thrice")
+  }
+}

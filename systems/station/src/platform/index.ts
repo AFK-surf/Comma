@@ -159,6 +159,10 @@ export type Platform = {
   hasComputerUse: boolean;
   /// Computer Use through Cua Driver (native/windows/cua-driver.exe), which the desktop app carries on Windows.
   hasWindowsComputerUse: boolean;
+  /// Live Control transport support (macOS private Unix socket, Windows protected Named Pipe via QCC daemon — never Cua Driver).
+  hasLiveControl: boolean;
+  /// Which local IPC transport Live Control uses on this machine, or null where unsupported.
+  liveControlTransport: "unix" | "named_pipe" | null;
   /// The main display as a screen through comma-desktop-screen (native/desktop-screen), which Windows' release carries.
   hasWindowsScreen: boolean;
   /// The station user's X11 desktop as a screen (screens/linux-desktop.ts): ffmpeg and xdotool, the machine's or prepared.

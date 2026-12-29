@@ -221,14 +221,11 @@ defmodule SalixMCP.Gateway do
         {:error, :mcp_tool_not_allowed} = error ->
           error
 
-        # A call made as one person that the server refuses is that person's
-        # sign-in, not the binding's: the binding stays as it is.
-        {:error, {:http_error, 401, _headers, _body}} when is_map_key(opts_map, :auth_headers) ->
-          {:error, :requester_unauthorized}
-
-        {:error, {:init_failed, {:http_error, 401, _headers, _body}}}
-        when is_map_key(opts_map, :auth_headers) ->
-          {:error, :requester_unauthorized}
+        # A call with headers of its own (one person's sign-in, an external
+        # chat's signed origin) says nothing of the shared Connection when it
+        # fails: the binding, its status and its sign-in stay as they are.
+        {:error, reason} when is_map_key(opts_map, :auth_headers) ->
+          own_call_error(unwrap_init_error(reason), ambiguous_delivery_error?(reason), redactions)
 
         {:error, reason} ->
           ambiguous? = ambiguous_delivery_error?(reason)
@@ -257,6 +254,20 @@ defmodule SalixMCP.Gateway do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  defp own_call_error(error, _ambiguous?, _redactions)
+       when elem(error, 0) == :http_error and elem(error, 1) == 401,
+       do: {:error, :requester_unauthorized}
+
+  defp own_call_error(error, _ambiguous?, _redactions)
+       when elem(error, 0) == :http_error and elem(error, 1) == 403,
+       do: {:error, :requester_forbidden}
+
+  defp own_call_error(reason, ambiguous?, redactions) do
+    {:ok,
+     unavailable(status_for_error(reason), unavailable_reason(error_payload(reason, redactions)))
+     |> Map.put("ambiguous_delivery", ambiguous?)}
   end
 
   def cancel_tool_call(tenant_id, group_id, binding_id, tool_call_id, reason) do

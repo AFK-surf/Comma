@@ -1,0 +1,51 @@
+// Router Chat read from the macOS menu bar chat panel (comma_app/src/tray_chat.pion): open, expanded and the key window,
+// the panel is where the person is (`AppModel::tray_chat_front`), whatever the main window behind it shows or holds. On
+// router_attended_read_test.pion's run.
+
+import "comma_app"
+import "comma_app_state"
+import "view"
+
+test "Router read: the menu bar chat panel come to the front reads, whatever holds the keyboard of the main window behind it; a reply that comes while it stands in front is read by the hand in it; none is while it is not in front" {
+  let r = attend_run(attend_task)
+  r.floating()
+  // (the main window's keyboard in the Task's composer, beside its floating Router)
+  let page = match r.t.query(view::Role::Group, label=comma_app::msg("router_floating_title")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  let mut under : Option[(Double, Double)] = None
+  for n in r.t.all(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder")) {
+    let (x, y, w, h) = n.rect
+    if x < page.0 { under = Some((x + (if x + w > page.0 { page.0 - x } else { w }) / 2.0, y + h / 2.0)) }
+  }
+  let (x, y) = under.unwrap_or((0.0, 0.0))
+  r.t.tap(x, y)
+  r.settle()
+  debug_assert(under is Some(_) && r.b.model.ui.other_chat_focused.v != "", "the Task's composer holds the keyboard")
+  let front = fn(on : Bool) -> Unit {
+    r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TrayChatFront(on)))
+    r.settle()
+  }
+  let hand = fn() -> Unit {
+    r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
+    r.settle()
+  }
+  r.t.set_window_state(0, true, false)
+  r.settle()
+  let id = r.reply()
+  hand()
+  debug_assert(r.reads.length() == 0, "the main window behind, the panel not in front")
+  front(true)
+  debug_assert(r.reads == [id], "the panel come to the front")
+  let id = r.reply()
+  hand()
+  debug_assert(r.reads == [id], "the hand in it")
+  front(false)
+  let id = r.reply()
+  hand()
+  debug_assert(r.reads.length() == 0, "the panel no more in front")
+  front(true)
+  debug_assert(r.reads == [id], "in front again")
+  r.t.set_window_state(0, true, true)
+  r.settle()
+  r.t.dispose()
+  r.b.assert_current()
+}

@@ -33,13 +33,14 @@ pub struct Place {
 // whether stations are reached, `idle` how the system's idle seconds are read on this
 // thread (the core's presence, activity.pion; -1: not told, as the phones are); `log` where the host's log is told
 // whether the cache opened on the device (`cache_said`).
-pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place, downloads~ : String = "", mesh~ : Bool = false, idle~ : () -> Double = fn() { -1.0 }, log~ : (String) -> Unit = fn(_l : String) { () }) -> Unit {
+pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place, downloads~ : String = "", mesh~ : Bool = false, idle~ : () -> Double = fn() { -1.0 }, open_handles~ : () -> Int = fn() { 0 }, log~ : (String) -> Unit = fn(_l : String) { () }) -> Unit {
   let (secrets, store, read) = open_stores(w, place, log)
   if !place.memory {
     log(cache_status(store.on_device(), read))
   }
   let host = comma_net::NetHost::new(calls, secrets, store, cache_log=log, cold_read=Some(read))
   host.set_idle_reader(idle)
+  host.set_open_handles_reader(open_handles)
   host.set_downloads(downloads)
   host.set_mesh_on(mesh)
   host.run(w, fn(ev : comma_net::NetEvent) -> Bool {

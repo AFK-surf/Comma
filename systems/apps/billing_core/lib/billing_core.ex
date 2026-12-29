@@ -1,11 +1,10 @@
 defmodule BillingCore do
   @moduledoc """
   Neutral billing primitives for pricing, credit charging, backfill, and
-  fee-control shadow checks.
+  fee control.
 
-  The core is intentionally storage-neutral. Public functions accept
-  and return `%BillingCore.State{}` values so behavior is deterministic in unit
-  tests and can be composed with a database transaction without changing the
-  business rules.
+  PostgreSQL (`BillingCore.Repo`) is the only ledger. `BillingCore.RepoCharges`
+  charges metered usage, `BillingCore.Credits` issues and reduces grants, and
+  `BillingCore.FeeControl` decides admission from the same rows.
   """
 end

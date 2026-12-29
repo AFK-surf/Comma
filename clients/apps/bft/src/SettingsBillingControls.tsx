@@ -1,3 +1,4 @@
+import { Dialog } from "@comma/ui/components/dialog";
 import { Button } from "@comma/ui/components/Button";
 import { Toggle } from "@comma/ui/components/toggle";
 import { useId, useState } from "react";
@@ -13,18 +14,16 @@ import {
   BillingStatus,
   BillingTable,
   BillingTime,
-  parseUsd,
-  usdCents,
-  usdInput,
-  usdSign,
+  parseCreditInput,
+  creditAmount,
+  creditInput,
 } from "./billingView";
 import { messages } from "./messages";
-import { useApi, useResource } from "./resource";
+import { useApi, useResource, useStateFor } from "./resource";
 import {
   EditableData,
   FieldError,
   FormActions,
-  FormSection,
   SaveButton,
   TextField,
   useWrite,
@@ -64,8 +63,8 @@ const targetsOf = (stored: BillingControls["alert_targets"]): Targets => ({
 
 function controlsDraft(data: BillingControls) {
   return {
-    daily: usdInput(data.daily_spend_cap_credits),
-    monthly: usdInput(data.monthly_spend_cap_credits),
+    daily: creditInput(data.daily_spend_cap_credits),
+    monthly: creditInput(data.monthly_spend_cap_credits),
     thresholds: data.alert_thresholds_pct.join(", "),
     channels: data.alert_channels,
     emails: (data.alert_targets.extra_emails ?? []).join(", "),
@@ -84,16 +83,61 @@ export function SettingsBillingControls({
   const [resource, retry] = useResource(`billing:controls:${org}`, (signal) =>
     api.billingControls(org, signal)
   );
+  const [open, setOpen] = useState(false);
+  const [saved, setSaved] = useStateFor<BillingControls | undefined>(
+    resource.state === "ready" ? resource.data : undefined,
+    undefined
+  );
   return (
-    <FormSection title={t.spend}>
-      <BillingResource resource={resource} retry={retry}>
-        {(data) => (
-          <EditableData data={data}>
-            {(shown) => <ControlsForm data={shown} org={org} swarms={swarms} />}
-          </EditableData>
-        )}
-      </BillingResource>
-    </FormSection>
+    <BillingResource resource={resource} retry={retry}>
+      {(data) => {
+        const current = saved ?? data;
+        return (
+          <>
+            <button
+              type="button"
+              className="bft-billing-summary"
+              onClick={() => setOpen(true)}
+            >
+              <span>
+                <strong>{t.spend}</strong>
+                <span>
+                  {t.capSummary(
+                    current.daily_spend_cap_credits === null
+                      ? t.noCap
+                      : creditAmount(current.daily_spend_cap_credits),
+                    current.monthly_spend_cap_credits === null
+                      ? t.noCap
+                      : creditAmount(current.monthly_spend_cap_credits)
+                  )}
+                </span>
+              </span>
+              <span>{messages.settings.edit}</span>
+            </button>
+            {open ? (
+              <Dialog
+                title={t.spend}
+                isOpen
+                onOpenChange={setOpen}
+                showCloseButton
+                className="bft-org-billing-dialog"
+              >
+                <EditableData data={data}>
+                  {(shown) => (
+                    <ControlsForm
+                      data={shown === data ? current : shown}
+                      org={org}
+                      swarms={swarms}
+                      onSave={setSaved}
+                    />
+                  )}
+                </EditableData>
+              </Dialog>
+            ) : null}
+          </>
+        );
+      }}
+    </BillingResource>
   );
 }
 
@@ -101,8 +145,10 @@ function ControlsForm({
   data,
   org,
   swarms,
+  onSave,
 }: {
   data: BillingControls;
+  onSave: (data: BillingControls) => void;
   org: string;
   swarms: Swarms;
 }) {
@@ -125,12 +171,12 @@ function ControlsForm({
   const dirty = JSON.stringify(draft) !== JSON.stringify(controlsDraft(saved));
 
   const save = () => {
-    const daily = parseUsd(draft.daily, 6);
+    const daily = parseCreditInput(draft.daily);
     if (daily === undefined || daily === 0) {
       setInvalid({ field: "daily", message: t.capInvalid });
       return;
     }
-    const monthly = parseUsd(draft.monthly, 6);
+    const monthly = parseCreditInput(draft.monthly);
     if (monthly === undefined || monthly === 0) {
       setInvalid({ field: "monthly", message: t.capInvalid });
       return;
@@ -212,6 +258,7 @@ function ControlsForm({
       () => api.updateBillingControls(org, patch),
       (updated) => {
         setSaved(updated);
+        onSave(updated);
         setDraft(controlsDraft(updated));
         setOpened([]);
       }
@@ -401,7 +448,7 @@ function Cap({
                 {t.capReached}
               </span>
             ) : null}
-            {usdCents(used)}
+            {creditAmount(used)}
           </p>
         </div>
         {cap === null ? null : (
@@ -417,7 +464,6 @@ function Cap({
       </div>
       <TextField
         label={label}
-        leadingText={usdSign}
         placeholder={t.noCap}
         value={value}
         onChange={onChange}

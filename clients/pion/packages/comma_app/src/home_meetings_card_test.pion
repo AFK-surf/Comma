@@ -1,0 +1,229 @@
+// Home's Meetings card: the day it is read from (meetingDay.test.ts), what it says of the meeting in front, and the way
+// to a calendar where none is read.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn hmc_event(id : String, from : Int, lasts : Int, attendees~ : Array[(String, String)] = [], count~ : Int = 0) -> comma_app_state::UpcomingMeetingItem {
+  let start = comma_app_state::fixture_now_ms + from.to_int64() * 60000L
+  comma_app_state::UpcomingMeetingItem::{ id, occurrence_key: id, title: id, start_ms: start, end_ms: start + lasts.to_int64() * 60000L, meeting_url: "https://meet.example.com/" + id, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: count, attendees }
+}
+
+fn hmc_day(events : Array[comma_app_state::UpcomingMeetingItem]) -> MeetingsDay {
+  let now = comma_app_state::fixture_now_ms
+  meetings_day(daily_meetings_with_upcoming([], events, now, links=[], sources=[], most=32), events, now)
+}
+
+fn hmc_ahead(day : MeetingsDay) -> String {
+  match day.ahead() { Some(s) => s.meeting.title; None => "" }
+}
+
+test "Meetings: how soon the one in front is, and from when its way in shows" {
+  for c in [(-10, Some(MeetingSoon::SoonNow), true), (0, Some(MeetingSoon::SoonNow), true), (5, Some(MeetingSoon::SoonMinutes(5)), true), (6, Some(MeetingSoon::SoonMinutes(6)), false), (60, Some(MeetingSoon::SoonMinutes(60)), false)] {
+    let (from, soon, due) = c
+    let day = hmc_day([hmc_event("review", from, 30)])
+    debug_assert(day.soon() == soon, "\{from} minutes off")
+    match day.ahead() {
+      Some(s) => debug_assert(day.due(s) == due, "\{from} minutes off: due or not")
+      None => abort("none in front")
+    }
+  }
+}
+
+test "Meetings: the one that goes on is in front of the one that comes; what is over is never" {
+  let day = hmc_day([hmc_event("over", -60, 30), hmc_event("on", -5, 30), hmc_event("to come", 3, 30)])
+  debug_assert(hmc_ahead(day) == "on", hmc_ahead(day))
+  let names : Array[String] = []
+  for s in day.rest(2) { names.push(s.meeting.title) }
+  debug_assert(names == ["over", "to come"], names.join(", "))
+  // (no room for both: what is over makes way)
+  let day = hmc_day([hmc_event("over", -60, 30), hmc_event("on", -5, 30), hmc_event("to come", 3, 30), hmc_event("last", 40, 30)])
+  let names : Array[String] = []
+  for s in day.rest(2) { names.push(s.meeting.title) }
+  debug_assert(names == ["to come", "last"], names.join(", "))
+}
+
+test "Meetings: a time and a span in the reader's language, the half of the day said once" {
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(minute_words(14 * 60 + 5) == "2:05 PM" && minute_words(0) == "12:00 AM", minute_words(0))
+  debug_assert(span_words(14 * 60, 14 * 60 + 30) == "2:00 – 2:30 PM" && span_words(11 * 60 + 30, 12 * 60 + 30) == "11:30 AM – 12:30 PM", span_words(11 * 60 + 30, 12 * 60 + 30))
+  set_locale(comma_i18n::Locale::ZhCn)
+  debug_assert(minute_words(14 * 60 + 5) == "14:05" && span_words(9 * 60, 9 * 60 + 30) == "09:00–09:30", span_words(9 * 60, 9 * 60 + 30))
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "Meetings: the rail's hours stand evenly, three to five of them" {
+  for d in [(9, 18), (8, 20), (0, 24), (7, 19)] {
+    let hours = day_hours(MeetingsDay::{ slots: [], now: 600, from: d.0, to: d.1, front: -1 })
+    debug_assert(hours.length() >= 3 && hours.length() <= 5, "\{d.0} to \{d.1}: \{hours.length()}")
+    for i in 1..<hours.length() { debug_assert(hours[i] - hours[i - 1] == hours[1] - hours[0], "evenly") }
+  }
+}
+
+test "Meetings: a face's colour is its own, whoever is beside it" {
+  debug_assert(face_tint("priya@example.com") == face_tint("priya@example.com"), "the same each time")
+  let seen : Array[Int64] = []
+  for who in ["priya@example.com", "sam@example.com", "mei@example.com", "kai@example.com", "ana@example.com"] {
+    let c = face_tint(who)
+    if !seen.contains(c) { seen.push(c) }
+  }
+  debug_assert(seen.length() > 1, "not one colour for all")
+}
+
+fn hmc_feed(m : comma_app_state::AppModel, connected : Bool, events : Array[comma_app_state::UpcomingMeetingItem]) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: connected, meetings: events, loading: false, error: false }))
+}
+
+test "Meetings: a room's button on the card from when it is due, in both sizes, and it opens the room" {
+  for size in [comma_app_state::WidgetSize::Regular, comma_app_state::WidgetSize::Large] {
+    let m = hsp_model()
+    let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesResize("meet", size)))
+    hmc_feed(m, true, [hmc_event("Review", 20, 30)])
+    let fx = effects_of(m)
+    let t = hsp_app(m)
+    let join = upcoming_join_label(hmc_event("Review", 20, 30))
+    let card = hsp_rect(t, "Meetings")
+    let here = fn() -> Option[(Double, Double, Double, Double)] {
+      for b in t.all(view::Role::Button, label=join) {
+        if b.rect.0 >= card.0 && b.rect.0 < card.0 + card.2 && b.rect.1 >= card.1 && b.rect.1 < card.1 + card.3 { return Some(b.rect) }
+      }
+      None
+    }
+    debug_assert(here() is None && shows(t, "20"), "twenty minutes off: said, and no way in")
+    hmc_feed(m, true, [hmc_event("Review", 4, 30)])
+    t.run_for(600.0)
+    match here() {
+      Some(r) => t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+      None => abort("due, and no way in")
+    }
+    t.run_for(200.0)
+    let mut opened = 0
+    for e in fx {
+      if e is comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(u)) && u == "https://meet.example.com/Review" { opened += 1 }
+    }
+    debug_assert(opened == 1, "\{opened} opened")
+    t.dispose()
+  }
+}
+
+test "Meetings: with no way in, the times end on one line at the card's right" {
+  let m = hsp_model()
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesResize("meet", comma_app_state::WidgetSize::Large)))
+  hmc_feed(m, true, [hmc_event("Review", 20, 30), hmc_event("Plan", 90, 30)])
+  let t = hsp_app(m)
+  let card = hsp_rect(t, "Meetings")
+  let ends : Array[Double] = []
+  for d in t.drawn() {
+    if d.words.contains(":") && d.x >= card.0 && d.x < card.0 + card.2 && d.y >= card.1 && d.y < card.1 + card.3 { ends.push(d.x + d.w) }
+  }
+  debug_assert(ends.length() == 2, "the front one's hours and the next one's: \{ends.length()}")
+  debug_assert((ends[0] - ends[1]).abs() < 0.5, "\{ends[0]} and \{ends[1]}")
+  t.dispose()
+}
+
+test "Meetings: opened whole, a meeting's link has its menu, and what is no link has none" {
+  let m = hsp_model()
+  hmc_feed(m, true, [comma_app_state::UpcomingMeetingItem::{ ..hmc_event("Review", 90, 30), html_link: "https://calendar.example.com/review" }, comma_app_state::UpcomingMeetingItem::{ ..hmc_event("Plan", 150, 30), html_link: "https://calendar.example.com/plan" }])
+  let t = hsp_app(m)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpand("meet")))
+  t.run_for(900.0)
+  let mut opened = (0.0, 0.0, 0.0, 0.0)
+  for g in t.all(view::Role::Group, label="Meetings") {
+    if g.rect.0 > opened.0 { opened = g.rect }
+  }
+  let page = opened
+  let at = fn(words : String) -> (Double, Double) {
+    for d in t.drawn() {
+      if d.words.contains(words) && d.x > page.0 && d.y > page.1 { return (d.x + d.w / 2.0, d.y + d.h / 2.0) }
+    }
+    abort("not opened: " + words)
+  }
+  let menu = fn() { t.query(view::Role::MenuItem, label=msg("chat_copy_link")) is Some(_) }
+  let (x, y) = at(msg("home_daily_meetings"))
+  t.move_to(x, y)
+  t.right_click(x, y)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Menu) is None, "none on its name")
+  for title in ["Review", "Plan"] {
+    let (x, y) = at(title)
+    t.move_to(x, y)
+    t.right_click(x, y)
+    t.run_for(400.0)
+    debug_assert(menu(), title)
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+  }
+  t.dispose()
+}
+
+test "Meetings: unconnected card is whole-card clickable in both 1x1 and 2x1 and keeps corner menu separate" {
+  for size in [comma_app_state::WidgetSize::Regular, comma_app_state::WidgetSize::Large] {
+    let m = hsp_model()
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "w", name: "Acme", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "w")))
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed([]), sources: [comma_app_state::RoutineSource::named("Linear")] }))
+    let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesResize("meet", size)))
+    hmc_feed(m, false, [])
+    let t = hsp_app(m)
+    let card = hsp_rect(t, "Meetings")
+    // Click near top-left of card (header in 2x1, top well margin in 1x1)
+    t.tap(card.0 + 24.0, card.1 + 20.0)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Menu, label=msg("home_daily_meetings_connect")) is Some(_), "whole card click opens connect menu")
+    // Dismiss menu by tapping outside
+    t.tap(card.0 + card.2 + 80.0, card.1 + 20.0)
+    t.run_for(300.0)
+    // Hover card to reveal top-right corner button, then click corner button
+    t.move_to(card.0 + card.2 - 18.0, card.1 + 18.0)
+    t.run_for(400.0)
+    t.tap(card.0 + card.2 - 18.0, card.1 + 18.0)
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Menu, label=msg("home_daily_meetings_connect")) is None, "corner button does not open connect menu")
+    t.dispose()
+  }
+}
+
+test "Meetings: unconnected 3D flip logo sleeps 2000ms on hold, runs with laid == 0, and stops when connected" {
+  let m = hsp_model()
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesResize("meet", comma_app_state::WidgetSize::Large)))
+  hmc_feed(m, false, [])
+  let tree_ref : signals::Ref[Option[view::Tree]] = signals::ref_new(None)
+  let ink = SpaceInk::{ tokens: space_tokens(fn() { home_theme_shown(m, m.spaces_home.active.untracked()) }) }
+  let t = ui::Tester::tree(fn(v : view::View) {
+    tree_ref.v = Some(v.tree)
+    let _ = v.fill()
+    calendar_flip_tile(v, ink, comma_ui::tw(10.0))
+  }, w=200.0, h=200.0, theme=comma_ui::ui_theme)
+  let tree = match tree_ref.v {
+    Some(tr) => tr
+    None => panic("missing view tree")
+  }
+  // Settle past the initial 500ms slot window into the 2000ms calm hold
+  t.run_for(600.0)
+  let hold_sleep = tree.resident_next() - t.time()
+  debug_assert(hold_sleep >= 1500.0, "2000ms hold must sleep resident_next without 60Hz wakeups, got sleep=\{hold_sleep}")
+  // Jump to just before the 2500ms flip start, then step frame-by-frame across the 500ms 3D flip into the next hold
+  t.run_for(1850.0)
+  let mut frames_checked = 0
+  for _ in 0..<45 {
+    t.advance(16.6667)
+    t.draw()
+    let laid = t.frame_perf().tree_laid
+    debug_assert(laid == 0, "flip animation must not trigger layout reflow, got laid=\{laid}")
+    frames_checked += 1
+  }
+  debug_assert(frames_checked == 45, "checked flip frames")
+  let next_hold_sleep = tree.resident_next() - t.time()
+  debug_assert(next_hold_sleep >= 1500.0, "post-flip hold must sleep resident_next again, got sleep=\{next_hold_sleep} t=\{t.time()} rn=\{tree.resident_next()}")
+  t.dispose()
+
+  // Also verify inside full Home Spaces that connecting calendar unmounts the flip tile with laid == 0
+  let app = hsp_app(m)
+  app.run_for(600.0)
+  hmc_feed(m, true, [hmc_event("Review", 30, 30)])
+  app.run_for(600.0)
+  app.advance(200.0)
+  debug_assert(app.frame_perf().tree_laid == 0, "connected card stays quiet")
+  app.dispose()
+}

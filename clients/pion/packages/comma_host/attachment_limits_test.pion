@@ -40,6 +40,7 @@ let lim_fifty : String = "Not attached: A message can include up to 50 files fro
 
 test "attachment limits: eight uploads go beside fifty files from this computer; one past either is left out, its own bound said" {
   let b = signed_in()
+  b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
   let left : Array[Refusal] = []
   let ended = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
   take_dropped_paths(b, "home", lim_drops("f", 0, 12, ".zip"), ended)
@@ -121,6 +122,7 @@ test "attachment limits: a new Task's files still on their way through the worke
 
 test "attachment limits: a conversation's files from this computer that fill while others are in the worker stop at the fiftieth" {
   let b = signed_in()
+  b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
   let t = blank()
   let w = held_worker()
   let h = install_files(b, w.worker)

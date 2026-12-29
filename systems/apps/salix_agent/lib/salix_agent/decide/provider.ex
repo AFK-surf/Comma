@@ -54,9 +54,12 @@ defmodule SalixAgent.Decide.Provider do
         failure(:invalid_response, %{body_prefix: prefix, truncated: true})
 
       {:ok, %{status: 429, body: body}} ->
+        SalixAgent.PlatformServiceAccount.report("decide", 429, body)
         failure(:rate_limited, body)
 
       {:ok, response} ->
+        # The platform pays for the decision model's account.
+        SalixAgent.PlatformServiceAccount.report("decide", response.status, response.body)
         failure(:provider_error, %{status: response.status, body: response.body})
 
       {:error, %Req.TransportError{reason: :timeout}} ->

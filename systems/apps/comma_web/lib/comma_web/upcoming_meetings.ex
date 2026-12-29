@@ -172,7 +172,10 @@ defmodule CommaWeb.UpcomingMeetings do
     status = facts["status"] || ctx["status"]
     cancelled? = status == "cancelled" or facts["isCancelled"] == true
     declined? = facts["responseStatus"] == "declined"
-    all_day? = facts["allDay"] == true or facts["isAllDay"] == true
+
+    all_day? =
+      facts["allDay"] == true or facts["isAllDay"] == true or
+        facts["eventType"] in ~w(birthday outOfOffice)
 
     with false <- cancelled? or declined? or all_day?,
          {:ok, start_ms} <- ProactiveKernel.calendar_start_ms(facts),
@@ -278,7 +281,8 @@ defmodule CommaWeb.UpcomingMeetings do
 
       true ->
         raw_name =
-          attendee["name"] || attendee["displayName"] || get_in(attendee, ["emailAddress", "name"])
+          attendee["name"] || attendee["displayName"] ||
+            get_in(attendee, ["emailAddress", "name"])
 
         raw_email =
           attendee["email"] || get_in(attendee, ["emailAddress", "address"])

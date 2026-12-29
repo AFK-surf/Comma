@@ -612,7 +612,7 @@ defmodule SalixAgent.BrowserStorageTest do
     monitor = SystemsRuntime.Proc.monitor(driver)
     age_driver(driver)
     settle_refute_receive({:DOWN, ^monitor, :process, ^driver, _}, 1500)
-    :ok = BrowserBindings.heartbeat(owner, "human")
+    {:ok, _} = BrowserBindings.heartbeat(owner, "human")
     SystemsRuntime.Proc.send(driver, :idle)
     settle_refute_receive({:DOWN, ^monitor, :process, ^driver, _}, 100)
 

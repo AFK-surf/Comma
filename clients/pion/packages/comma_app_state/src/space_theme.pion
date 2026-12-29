@@ -1,0 +1,789 @@
+// A Space's theme without a view (packages/app/src/components/home/theme/spaceThemeMath.ts, the same arithmetic): what is
+// kept, the colour wheel it is picked on, the linked drag of its points (after AFK-surf/zan's Space theme, MIT), its
+// presets, its JSON, and the chrome's colours drawn from it. `comma_app` draws it (space_theme.pion) and has the panel
+// that picks it (space_theme_picker.pion).
+//
+// The left chrome (the window bar, the icon rail and a page's sidebar) is light or dark as its Space says. The app's own
+// Dark mode never reaches it: ThemeAuto follows the system, so callers pass the system's.
+
+import "comma_tokens"
+import "dmath"
+import "json"
+
+///|
+/// Which of light and dark a Space is drawn in. `ThemeAuto` follows the system's appearance.
+#derive(Eq)
+pub enum SpaceThemeMode {
+  ThemeAuto
+  ThemeLight
+  ThemeDark
+}
+
+///|
+/// A Space's theme. A point is a place on the wheel's unit square; its colour is `wheel_color_at`, never kept.
+#derive(Eq)
+pub struct SpaceTheme {
+  pub mode : SpaceThemeMode
+  /// None is Plain. The first of one to three is the ground's and the Space's own colour.
+  pub points : Array[(Double, Double)]
+  /// How much of the colours the ground takes, 0 to 1.
+  pub intensity : Double
+  /// 0 smooth, 1 the strongest grain.
+  pub grain : Double
+}
+
+///|
+/// How many colours a theme has at most.
+pub let space_theme_max_points : Int = 3
+
+///|
+/// The strength of the colours in a theme nobody has moved it in.
+pub let space_theme_default_intensity : Double = 0.4
+
+///|
+/// The modes, in the order they are shown.
+pub let space_theme_modes : Array[SpaceThemeMode] = [SpaceThemeMode::ThemeAuto, SpaceThemeMode::ThemeLight, SpaceThemeMode::ThemeDark]
+
+///|
+/// Plain: no colour of its own, light or dark as the system is.
+pub fn SpaceTheme::plain() -> SpaceTheme {
+  SpaceTheme::{ mode: SpaceThemeMode::ThemeAuto, points: [], intensity: space_theme_default_intensity, grain: 0.0 }
+}
+
+///|
+/// As the store makes a Space: nobody chose this one (`home_spaces.ex`). Plain, once chosen, has its strength.
+pub fn SpaceTheme::unset() -> SpaceTheme {
+  SpaceTheme::{ ..SpaceTheme::plain(), intensity: 0.0 }
+}
+
+///|
+/// The theme with these colours, all else its own.
+pub fn SpaceTheme::with_points(self : SpaceTheme, points : Array[(Double, Double)]) -> SpaceTheme {
+  SpaceTheme::{ ..self, points }
+}
+
+///|
+/// Whether both are the same once kept (`encode_space_theme`'s decimals).
+pub fn SpaceTheme::same(self : SpaceTheme, other : SpaceTheme) -> Bool {
+  kept_space_theme(self) == kept_space_theme(other)
+}
+
+let st_tau : Double = 6.283185307179586
+
+let st_half_turn : Double = 3.141592653589793
+
+let st_degree : Double = 0.017453292519943295
+
+// (nearer the middle than this a point has no angle)
+let st_center_epsilon : Double = 0.0001
+
+fn st_clamp(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn st_clamp01(v : Double) -> Double {
+  st_clamp(v, 0.0, 1.0)
+}
+
+fn st_each[T, U](xs : Array[T], f : (T) -> U) -> Array[U] {
+  let out : Array[U] = []
+  for x in xs {
+    out.push(f(x))
+  }
+  out
+}
+
+fn st_larger(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+fn st_smaller(a : Double, b : Double) -> Double {
+  if a < b { a } else { b }
+}
+
+///|
+/// Radians the short way round: into [-π, π]; 0 for what is no angle (not finite).
+pub fn wrap_radians(radians : Double) -> Double {
+  if !radians.is_finite() {
+    0.0
+  } else if radians > st_half_turn {
+    st_clamp(radians - ((radians - st_half_turn) / st_tau).ceil() * st_tau, -st_half_turn, st_half_turn)
+  } else if radians < -st_half_turn {
+    st_clamp(radians + ((-st_half_turn - radians) / st_tau).ceil() * st_tau, -st_half_turn, st_half_turn)
+  } else {
+    radians
+  }
+}
+
+///|
+/// Degrees into [0, 360).
+pub fn wrap_degrees(degrees : Double) -> Double {
+  let w = degrees - (degrees / 360.0).floor() * 360.0
+  if w >= 360.0 { 0.0 } else { w }
+}
+
+// ---- Colour ----
+
+// (channels 0 to 1)
+struct StRgb {
+  r : Double
+  g : Double
+  b : Double
+}
+
+fn st_rgb(rgba : Int64) -> StRgb {
+  let ch = fn(shift : Int) -> Double { ((rgba >> shift) & 0xFFL).to_double() / 255.0 }
+  StRgb::{ r: ch(24), g: ch(16), b: ch(8) }
+}
+
+fn st_byte(v : Double) -> Int64 {
+  (st_clamp01(v) * 255.0 + 0.5).floor().to_int64()
+}
+
+fn st_rgba(c : StRgb) -> Int64 {
+  (st_byte(c.r) << 24) | (st_byte(c.g) << 16) | (st_byte(c.b) << 8) | 0xFFL
+}
+
+fn st_hue_channel(p : Double, q : Double, turn : Double) -> Double {
+  let t = if turn < 0.0 { turn + 1.0 } else if turn > 1.0 { turn - 1.0 } else { turn }
+  if t < 1.0 / 6.0 {
+    p + (q - p) * 6.0 * t
+  } else if t < 0.5 {
+    q
+  } else if t < 2.0 / 3.0 {
+    p + (q - p) * (2.0 / 3.0 - t) * 6.0
+  } else {
+    p
+  }
+}
+
+fn st_hsl_rgb(h : Double, s : Double, l : Double) -> StRgb {
+  if s <= 0.0 {
+    return StRgb::{ r: l, g: l, b: l }
+  }
+  let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+  let p = 2.0 * l - q
+  StRgb::{ r: st_hue_channel(p, q, h + 1.0 / 3.0), g: st_hue_channel(p, q, h), b: st_hue_channel(p, q, h - 1.0 / 3.0) }
+}
+
+fn st_rgb_hsl(c : StRgb) -> (Double, Double, Double) {
+  let (r, g, b) = (c.r, c.g, c.b)
+  let most = st_larger(r, st_larger(g, b))
+  let least = st_smaller(r, st_smaller(g, b))
+  let l = (most + least) / 2.0
+  let d = most - least
+  if d <= 0.0 {
+    return (0.0, 0.0, l)
+  }
+  let s = if l > 0.5 { d / (2.0 - most - least) } else { d / (most + least) }
+  let sixth = if most == r {
+    (g - b) / d + (if g < b { 6.0 } else { 0.0 })
+  } else if most == g {
+    (b - r) / d + 2.0
+  } else {
+    (r - g) / d + 4.0
+  }
+  (sixth / 6.0, s, l)
+}
+
+fn st_luminance(c : StRgb) -> Double {
+  let linear = fn(v : Double) -> Double { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+  0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+// (WCAG 2)
+fn st_contrast(a : StRgb, b : StRgb) -> Double {
+  let one = st_luminance(a)
+  let other = st_luminance(b)
+  (st_larger(one, other) + 0.05) / (st_smaller(one, other) + 0.05)
+}
+
+// (`over` at `share` on `under`, channel by channel as a screen blends)
+fn st_blend(under : StRgb, over : StRgb, share : Double) -> StRgb {
+  StRgb::{ r: under.r + (over.r - under.r) * share, g: under.g + (over.g - under.g) * share, b: under.b + (over.b - under.b) * share }
+}
+
+// ---- The wheel ----
+
+///|
+/// A place on the wheel as its angle (radians clockwise from three o'clock) and its distance from the middle (1 the rim).
+pub fn wheel_polar(x : Double, y : Double) -> (Double, Double) {
+  let dx = (x - 0.5) * 2.0
+  let dy = (y - 0.5) * 2.0
+  let r = st_clamp01(dmath::sqrt(dx * dx + dy * dy))
+  (if r < st_center_epsilon { 0.0 } else { dmath::atan2(dy, dx) }, r)
+}
+
+///|
+/// The place at `angle`, `radius` from the middle (`wheel_polar` the other way).
+pub fn wheel_place(angle : Double, radius : Double) -> (Double, Double) {
+  let r = st_clamp01(radius)
+  (st_clamp01(0.5 + 0.5 * r * dmath::cos(angle)), st_clamp01(0.5 + 0.5 * r * dmath::sin(angle)))
+}
+
+///|
+/// The nearest place on the wheel: a pointer past the rim rides along it.
+pub fn clamp_to_wheel(x : Double, y : Double) -> (Double, Double) {
+  let dx = (x - 0.5) * 2.0
+  let dy = (y - 0.5) * 2.0
+  let r = dmath::sqrt(dx * dx + dy * dy)
+  if r > 1.0 { (0.5 + 0.5 * dx / r, 0.5 + 0.5 * dy / r) } else { (x, y) }
+}
+
+///|
+/// The wheel's colour there, opaque: its angle is the hue; the middle is pastel and the rim is rich.
+pub fn wheel_color_at(x : Double, y : Double) -> Int64 {
+  let (angle, r) = wheel_polar(x, y)
+  let turn = angle / st_tau
+  let saturation = 0.74
+  let ramp = 0.22
+  st_rgba(st_hsl_rgb(if turn < 0.0 { turn + 1.0 } else { turn }, if r < ramp { saturation * (r / ramp) } else { saturation }, 0.92 - 0.48 * r))
+}
+
+// ---- The linked drag ----
+
+// (where point `index` stands from the first when a theme gains it: opposite for two, split opposite for three)
+fn st_default_harmony(count : Int, index : Int) -> Double {
+  if index == 0 {
+    0.0
+  } else if count == 2 {
+    st_half_turn
+  } else if index == 1 {
+    150.0 * st_degree
+  } else {
+    210.0 * st_degree
+  }
+}
+
+///|
+/// Each point's angle from the first. A point resting on the middle has no angle, so it takes its default one. Kept
+/// across drags by who holds them: a point that has not caught up yet when the pointer lets go still knows where it
+/// belongs.
+pub fn wheel_harmony(points : Array[(Double, Double)]) -> Array[Double] {
+  let polar = st_each(points, fn(p : (Double, Double)) -> (Double, Double) { wheel_polar(p.0, p.1) })
+  let out : Array[Double] = []
+  for i in 0..<polar.length() {
+    let (angle, r) = polar[i]
+    out.push(
+      if i == 0 {
+        0.0
+      } else if polar[0].1 < st_center_epsilon || r < st_center_epsilon {
+        st_default_harmony(points.length(), i)
+      } else {
+        wrap_radians(angle - polar[0].0)
+      },
+    )
+  }
+  out
+}
+
+///|
+/// A linked drag as it goes: which point is held, how the others stand from it, and where each has got to.
+pub struct WheelDrag {
+  pub index : Int
+  // (each point's angle from the one held)
+  priv offsets : Array[Double]
+  priv start_radii : Array[Double]
+  priv angles : Array[Double]
+  priv x : Double
+  priv y : Double
+  // (the held point's last angle, for when it crosses the middle)
+  priv facing : Double
+}
+
+///|
+/// The way the held point faces now, also while it rests on the middle.
+pub fn WheelDrag::angle(self : WheelDrag) -> Double {
+  self.facing
+}
+
+///|
+/// Takes hold of point `index` of `points` (there is one), the others at `harmony` (`wheel_harmony`, or the one kept).
+pub fn begin_wheel_drag(points : Array[(Double, Double)], index : Int, harmony : Array[Double]) -> WheelDrag {
+  let polar = st_each(points, fn(p : (Double, Double)) -> (Double, Double) { wheel_polar(p.0, p.1) })
+  let kept = if harmony.length() == points.length() { harmony } else { wheel_harmony(points) }
+  let offsets = st_each(kept, fn(a : Double) -> Double { wrap_radians(a - kept[index]) })
+  let mut facing = polar[index].0
+  if polar[index].1 < st_center_epsilon {
+    // Held at the middle: the outermost of the others says which way it faces.
+    let mut outermost = st_center_epsilon
+    for i in 0..<polar.length() {
+      if polar[i].1 >= outermost {
+        outermost = polar[i].1
+        facing = wrap_radians(polar[i].0 - offsets[i])
+      }
+    }
+  }
+  let angles : Array[Double] = []
+  for i in 0..<polar.length() {
+    angles.push(if polar[i].1 < st_center_epsilon { wrap_radians(facing + offsets[i]) } else { polar[i].0 })
+  }
+  WheelDrag::{ index, offsets, start_radii: st_each(polar, fn(p : (Double, Double)) -> Double { p.1 }), angles, x: points[index].0, y: points[index].1, facing }
+}
+
+///|
+/// The held point moved to (`x`, `y`): the others turn with it round the middle, keeping their angles from it, and move
+/// in and out in proportion to it. The points then, and the drag as it goes on.
+///
+/// Near the middle a small move of the hand is a large turn. The others may turn only as far as the hand's own travel
+/// allows, so they never jump across the wheel; away from the middle the bound is never reached and they turn as one.
+pub fn move_linked(points : Array[(Double, Double)], drag : WheelDrag, x : Double, y : Double) -> (Array[(Double, Double)], WheelDrag) {
+  if drag.index >= points.length() || drag.offsets.length() != points.length() {
+    return (points, drag)
+  }
+  let held = points[drag.index]
+  let (tx, ty) = clamp_to_wheel(x, y)
+  if (tx - held.0).abs() < 0.000001 && (ty - held.1).abs() < 0.000001 {
+    return (points, drag)
+  }
+  let (angle, radius) = wheel_polar(tx, ty)
+  let facing = if radius < st_center_epsilon { drag.facing } else { angle }
+  let (dx, dy) = ((tx - drag.x) * 2.0, (ty - drag.y) * 2.0)
+  let arc = (2.0 + 8.0 * st_clamp01(radius / 0.1)) * dmath::sqrt(dx * dx + dy * dy)
+  let start_radius = drag.start_radii[drag.index]
+  let angles : Array[Double] = []
+  let moved : Array[(Double, Double)] = []
+  for i in 0..<points.length() {
+    if i == drag.index {
+      angles.push(facing)
+      moved.push((tx, ty))
+      continue
+    }
+    let start = drag.start_radii[i]
+    let ratio = if start_radius < st_center_epsilon { 1.0 } else { st_smaller(2.0, start / start_radius) }
+    let reach = st_clamp01(start + ratio * (radius - start_radius))
+    let goal = wrap_radians(facing + drag.offsets[i])
+    let turn = wrap_radians(goal - drag.angles[i])
+    let most = arc / st_larger(reach, st_center_epsilon)
+    let next = if reach < st_center_epsilon || turn.abs() <= most {
+      goal
+    } else {
+      wrap_radians(drag.angles[i] + (if turn < 0.0 { -most } else { most }))
+    }
+    angles.push(next)
+    moved.push(wheel_place(next, reach))
+  }
+  (moved, WheelDrag::{ ..drag, angles, x: tx, y: ty, facing })
+}
+
+///|
+/// One point moved, the others left (the modifier's drag).
+pub fn move_alone(points : Array[(Double, Double)], index : Int, x : Double, y : Double) -> Array[(Double, Double)] {
+  let to = clamp_to_wheel(x, y)
+  let out : Array[(Double, Double)] = []
+  for i in 0..<points.length() {
+    out.push(if i == index { to } else { points[i] })
+  }
+  out
+}
+
+///|
+/// The point under (`x`, `y`) among `centers`: the one drawn on top first (the first point, `first` in radius, over the
+/// rest, `rest`), then the nearest within `reach`. None: on the open wheel.
+pub fn point_under(centers : Array[(Double, Double)], x : Double, y : Double, first~ : Double, rest~ : Double, reach~ : Double) -> Option[Int] {
+  let mut nearest : Option[Int] = None
+  let mut least = reach
+  for i in 0..<centers.length() {
+    let (dx, dy) = (centers[i].0 - x, centers[i].1 - y)
+    let d = dmath::sqrt(dx * dx + dy * dy)
+    if d <= (if i == 0 { first } else { rest }) {
+      return Some(i)
+    }
+    if d < least {
+      least = d
+      nearest = Some(i)
+    }
+  }
+  nearest
+}
+
+// ---- Changes ----
+
+///|
+/// One more colour, all of them in harmony with the first; the same theme where there is no room. Plain's first is Sky.
+pub fn add_theme_point(t : SpaceTheme) -> SpaceTheme {
+  if t.points.length() == 0 {
+    return t.with_points([wheel_place(0.55 * st_tau, 0.48)])
+  }
+  if t.points.length() >= space_theme_max_points {
+    return t
+  }
+  let (angle, radius) = wheel_polar(t.points[0].0, t.points[0].1)
+  let count = t.points.length() + 1
+  // (a pale first colour would put its partners on top of it)
+  let reach = if radius < 0.12 { 0.45 } else { radius }
+  let out = [t.points[0]]
+  for i in 1..<count {
+    out.push(wheel_place(angle + st_default_harmony(count, i), reach))
+  }
+  t.with_points(out)
+}
+
+///|
+/// The colour at `index` taken off (the last where it is not said). One always stays.
+pub fn remove_theme_point(t : SpaceTheme, index? : Int) -> SpaceTheme {
+  let n = t.points.length()
+  let at = index.unwrap_or(n - 1)
+  if n <= 1 || at < 0 || at >= n {
+    return t
+  }
+  let kept : Array[(Double, Double)] = []
+  for i in 0..<n {
+    if i != at {
+      kept.push(t.points[i])
+    }
+  }
+  if kept.length() == 2 {
+    // Two are left: opposite each other, as two are when added.
+    let (angle, radius) = wheel_polar(kept[0].0, kept[0].1)
+    let other = wheel_polar(kept[1].0, kept[1].1).1
+    kept[1] = wheel_place(angle + st_half_turn, if radius >= 0.12 { radius } else { st_larger(other, 0.45) })
+  }
+  t.with_points(kept)
+}
+
+// ---- Presets ----
+
+///|
+/// A preset: its name (`space_theme_preset_<name>` its message), its colours, and the strength and grain they are meant
+/// at. The appearance stays the Space's.
+pub struct SpaceThemePreset {
+  pub name : String
+  pub points : Array[(Double, Double)]
+  pub intensity : Double
+  pub grain : Double
+}
+
+// (hues in degrees and distances from the wheel's middle)
+fn st_preset(name : String, places : Array[(Double, Double)], intensity : Double, grain : Double) -> SpaceThemePreset {
+  SpaceThemePreset::{ name, points: st_each(places, fn(p : (Double, Double)) -> (Double, Double) { wheel_place(p.0 * st_degree, p.1) }), intensity, grain }
+}
+
+///|
+/// `t` in the preset's colours, strength and grain.
+pub fn SpaceTheme::with_preset(self : SpaceTheme, preset : SpaceThemePreset) -> SpaceTheme {
+  SpaceTheme::{ mode: self.mode, points: preset.points, intensity: preset.intensity, grain: preset.grain }
+}
+
+///|
+/// The presets, in the order shown (`presetTable`, spaceThemeMath.ts): two full pages. A single colour is greyed near the
+/// wheel's middle and laid on strongly; blends stand farther out, where each colour can be taken, and are laid on lightly.
+pub let space_theme_presets : Array[SpaceThemePreset] = [
+  st_preset("plain", [], space_theme_default_intensity, 0.0),
+  st_preset("mist", [(215.0, 0.04)], 0.8, 0.1),
+  st_preset("linen", [(36.0, 0.11)], 0.75, 0.15),
+  st_preset("sand", [(32.0, 0.2)], 0.65, 0.2),
+  st_preset("blush", [(350.0, 0.15)], 0.7, 0.1),
+  st_preset("clay", [(18.0, 0.55), (38.0, 0.18)], 0.4, 0.3),
+  st_preset("wisteria", [(272.0, 0.45), (325.0, 0.36)], 0.4, 0.2),
+  st_preset("glacier", [(205.0, 0.5), (232.0, 0.14)], 0.38, 0.1),
+  st_preset("sage", [(125.0, 0.1)], 0.85, 0.2),
+  st_preset("midnight", [(224.0, 0.7), (250.0, 0.4)], 0.46, 0.2),
+  st_preset("plum", [(318.0, 0.55), (275.0, 0.38)], 0.42, 0.25),
+  st_preset("dusk", [(20.0, 0.44), (330.0, 0.46), (265.0, 0.45)], 0.4, 0.2),
+  st_preset("peony", [(342.0, 0.55), (22.0, 0.3)], 0.4, 0.15),
+  st_preset("honey", [(42.0, 0.55), (25.0, 0.18)], 0.4, 0.15),
+  st_preset("moss", [(82.0, 0.42), (140.0, 0.32)], 0.38, 0.3),
+  st_preset("forest", [(148.0, 0.55), (172.0, 0.18)], 0.42, 0.25),
+  st_preset("seaglass", [(168.0, 0.34), (205.0, 0.58)], 0.4, 0.1),
+  st_preset("aurora", [(165.0, 0.44), (285.0, 0.42), (215.0, 0.46)], 0.4, 0.15),
+]
+
+///|
+/// The preset (its place among `space_theme_presets`) these colours are, told by where they stand.
+pub fn preset_of(points : Array[(Double, Double)]) -> Option[Int] {
+  for i in 0..<space_theme_presets.length() {
+    let own = space_theme_presets[i].points
+    let mut same = own.length() == points.length()
+    for j in 0..<own.length() {
+      same = same && (own[j].0 - points[j].0).abs() < 0.0005 && (own[j].1 - points[j].1).abs() < 0.0005
+    }
+    if same {
+      return Some(i)
+    }
+  }
+  None
+}
+
+// ---- The wire ----
+
+fn st_rounded(v : Double, scale : Double) -> Double {
+  (v * scale + 0.5).floor() / scale
+}
+
+// (as it is kept: places on the wheel, each from 0 to 1, to 4 decimals; amounts to 3)
+fn kept_space_theme(t : SpaceTheme) -> SpaceTheme {
+  SpaceTheme::{
+    mode: t.mode,
+    points: st_each(t.points, fn(p : (Double, Double)) -> (Double, Double) { let (x, y) = clamp_to_wheel(p.0, p.1); (st_rounded(x, 10000.0), st_rounded(y, 10000.0)) }),
+    intensity: st_rounded(st_clamp01(t.intensity), 1000.0),
+    grain: st_rounded(st_clamp01(t.grain), 1000.0),
+  }
+}
+
+///|
+/// The JSON every client and the server keep: `{ mode, points: [{ x, y }], intensity, grain }`. What is drawn from it is
+/// never in it, so the drawing can change without touching what people have.
+pub fn encode_space_theme(t : SpaceTheme) -> json::Json {
+  let k = kept_space_theme(t)
+  json::Json::obj([
+    ("mode", json::Json::str(match k.mode {
+      SpaceThemeMode::ThemeAuto => "auto"
+      SpaceThemeMode::ThemeLight => "light"
+      SpaceThemeMode::ThemeDark => "dark"
+    })),
+    ("points", json::Json::arr(st_each(k.points, fn(p : (Double, Double)) -> json::Json { json::Json::obj([("x", json::Json::float(p.0)), ("y", json::Json::float(p.1))]) }))),
+    ("intensity", json::Json::float(k.intensity)),
+    ("grain", json::Json::float(k.grain)),
+  ])
+}
+
+fn st_number(v : Option[json::Json]) -> Option[Double] {
+  match v {
+    Some(j) =>
+    match j.as_f64() {
+      Some(n) if n.is_finite() => Some(n)
+      _ => None
+    }
+    None => None
+  }
+}
+
+///|
+/// A kept theme read. What is out of range is brought in, and what is not a point is left out; what is no theme is Plain.
+pub fn decode_space_theme(j : json::Json) -> SpaceTheme {
+  let points : Array[(Double, Double)] = []
+  for p in j.get_array("points").unwrap_or([]) {
+    match (st_number(p.get("x")), st_number(p.get("y"))) {
+      (Some(x), Some(y)) if points.length() < space_theme_max_points => points.push(clamp_to_wheel(x, y))
+      _ => ()
+    }
+  }
+  SpaceTheme::{
+    mode: match j.get_str("mode") {
+      Some("light") => SpaceThemeMode::ThemeLight
+      Some("dark") => SpaceThemeMode::ThemeDark
+      _ => SpaceThemeMode::ThemeAuto
+    },
+    points,
+    intensity: st_clamp01(st_number(j.get("intensity")).unwrap_or(space_theme_default_intensity)),
+    grain: st_clamp01(st_number(j.get("grain")).unwrap_or(0.0)),
+  }
+}
+
+// ---- The chrome's colours ----
+
+///|
+/// What the left chrome draws a Space with. Its ink is black on a light ground and white on a dark one, laid over the
+/// ground in shares (`shellInk`, clients/shared/tokens/layout/shell.ts), so the ground shows through all of it.
+///
+/// At every point of the ground, on a plain, a hovered and a selected row alike, `primary` reads at 7:1 or more, and
+/// `secondary` and `tertiary` at 4.5:1 or more.
+#derive(Eq)
+pub struct SpaceChromeTokens {
+  pub is_dark : Bool
+  /// What Comma's neutrals take their hue from in the scope; None for Plain, which keeps Comma's default greys.
+  pub hue : Option[comma_tokens::Theme]
+  /// The ground's colours, opaque, one a point: the first fills it, the last comes in from the right, and a middle one
+  /// rises from the foot. None for Plain: the scope's own window ground.
+  pub stops : Array[Int64]
+  /// Opaque surfaces on the ground: a card, what is set into a card, and what floats over either. The inks read on them,
+  /// and on a selected row of a card, as on the ground.
+  pub card : Int64
+  pub well : Int64
+  pub popup : Int64
+  /// The opacity of the grain over the ground.
+  pub grain : Double
+  /// Black or white, opaque.
+  pub ink : Int64
+  /// How much of the ink words and icons take, 0 to 1.
+  pub primary : Double
+  pub secondary : Double
+  pub tertiary : Double
+}
+
+///|
+/// The ink at `share` of its opacity.
+pub fn SpaceChromeTokens::ink_at(self : SpaceChromeTokens, share : Double) -> Int64 {
+  (self.ink & 0xFFFFFF00L) | st_byte(share)
+}
+
+///|
+/// A row's wash under the pointer.
+pub fn SpaceChromeTokens::hover(self : SpaceChromeTokens) -> Int64 {
+  self.ink_at(comma_tokens::shell_ink_hover / 100.0)
+}
+
+///|
+/// A selected row's wash.
+pub fn SpaceChromeTokens::selected(self : SpaceChromeTokens) -> Int64 {
+  self.ink_at(comma_tokens::shell_ink_selected / 100.0)
+}
+
+///|
+/// A border or a divider on the ground.
+pub fn SpaceChromeTokens::line(self : SpaceChromeTokens) -> Int64 {
+  self.ink_at(comma_tokens::shell_ink_line / 100.0)
+}
+
+///|
+/// The opacity of the grain layer at grain 1.
+pub let space_grain_max_opacity : Double = 0.5
+
+// (the neutrals take the Space's hue as a tint, never as a colour of their own)
+let st_seed_chroma_max : Double = 0.015
+
+// (a little over what is promised: a screen rounds to whole bytes at every layer, which on a dark ground is worth 2%,
+// and the ground between two places it is measured at can be a touch darker)
+let st_primary_contrast : Double = 7.2
+
+let st_other_contrast : Double = 4.62
+
+// (how far a card and a well are lifted out of a dark ground)
+let st_card_share : Double = 0.07
+
+let st_well_share : Double = 0.12
+
+// (the least share, 0 to 1, from which on `reads` holds; 1 where it never does)
+fn st_least_share(reads : (Double) -> Bool) -> Double {
+  if reads(0.0) {
+    return 0.0
+  }
+  let mut low = 0.0
+  let mut high = 1.0
+  for _ in 0..<10 {
+    let middle = (low + high) / 2.0
+    if reads(middle) {
+      high = middle
+    } else {
+      low = middle
+    }
+  }
+  high
+}
+
+// (the ground's place its ink reads worst at. Luminance is convex in the mix of the colours: under white ink the worst is
+// always one of them; under black ink it can lie between them, so the mixes the gradient passes through, all of the
+// segment or triangle they span, are measured in eighths)
+fn st_worst_ground(stops : Array[StRgb], is_dark : Bool) -> StRgb {
+  let mut worst = stops[0]
+  let mut at = st_luminance(worst)
+  let look = fn(c : StRgb) -> Unit {
+    let l = st_luminance(c)
+    if (if is_dark { l > at } else { l < at }) {
+      at = l
+      worst = c
+    }
+  }
+  if is_dark || stops.length() == 1 {
+    for s in stops {
+      look(s)
+    }
+    return worst
+  }
+  let third = if stops.length() > 2 { stops[2] } else { stops[1] }
+  for i in 0..=8 {
+    for j in 0..=(if stops.length() > 2 { 8 - i } else { 0 }) {
+      // (`i` eighths of the first, `j` of the third, the rest of the second)
+      look(st_blend(st_blend(stops[1], third, if i == 8 { 0.0 } else { j.to_double() / (8 - i).to_double() }), stops[0], i.to_double() / 8.0))
+    }
+  }
+  worst
+}
+
+///|
+/// Whether a Space is drawn dark, the system being so (`system_dark`: the system's own, never the app's setting).
+pub fn SpaceTheme::is_dark(self : SpaceTheme, system_dark : Bool) -> Bool {
+  match self.mode {
+    SpaceThemeMode::ThemeAuto => system_dark
+    SpaceThemeMode::ThemeLight => false
+    SpaceThemeMode::ThemeDark => true
+  }
+}
+
+///|
+/// What Comma's neutrals take their hue from in the scope of a Space of `theme`: its first colour's, as a tint. None for
+/// Plain, which keeps Comma's default greys. Its strength, its grain and its other colours change nothing of it.
+pub fn SpaceTheme::hue(self : SpaceTheme) -> Option[comma_tokens::Theme] {
+  if self.points.length() == 0 {
+    return None
+  }
+  let t = comma_tokens::theme_from(wheel_color_at(self.points[0].0, self.points[0].1))
+  Some(comma_tokens::Theme::{ h: t.h, c: st_smaller(t.c, st_seed_chroma_max), l: comma_tokens::theme_lightness_neutral })
+}
+
+///|
+/// What the left chrome draws `theme` with, the system dark or not (`system_dark`: never the app's own setting).
+///
+/// The colours are mixed into the paper by the theme's strength. Then the ink takes the share it needs at the ground's
+/// worst place and on the surfaces lifted out of it, never less than the shell's own; only where even all of it would
+/// not read are the colours calmed: the lightness of each that is too strong moved first, the share of all cut after.
+pub fn derive_space_chrome_tokens(theme : SpaceTheme, system_dark : Bool) -> SpaceChromeTokens {
+  let is_dark = theme.is_dark(system_dark)
+  let ink = st_rgb(if is_dark { 0xFFFFFFFFL } else { 0x000000FFL })
+  // (the shell's window ground as a hue draws it; the colours are mixed into the one with none, Plain's own)
+  let window_in = fn(t : comma_tokens::Theme) -> Int64 {
+    let raw = (if is_dark { comma_tokens::dark } else { comma_tokens::light }).bg_window
+    comma_tokens::retint(t, raw, comma_tokens::rgb_oklch(raw).0)
+  }
+  let grey = comma_tokens::Theme::{ h: 0.0, c: 0.0, l: comma_tokens::theme_lightness_neutral }
+  let paper = st_rgb(window_in(grey))
+  let grain = st_clamp01(theme.grain)
+  // (as drawn: in bytes)
+  let selected_share = st_byte(comma_tokens::shell_ink_selected / 100.0).to_double() / 255.0
+  // (the ground as the ink hardest to read on it meets it: under a selected row, in the dark one on a card, and under what
+  // the grain adds to a stroke's width on average, at its strongest. Light cards are white, where black ink reads better
+  // than on any ground)
+  let under_row = fn(c : StRgb) -> StRgb {
+    let grained = st_blend(c, ink, (if is_dark { 0.0092 } else { 0.0161 }) * grain)
+    st_blend(if is_dark { st_blend(grained, ink, st_card_share) } else { grained }, ink, selected_share)
+  }
+  let reads_in_full = fn(c : StRgb) -> Bool { st_contrast(ink, c) >= st_primary_contrast }
+
+  let most = st_clamp01(theme.intensity) * (if is_dark { 0.78 } else { 0.64 })
+  let mixed = st_each(theme.points, fn(p : (Double, Double)) -> StRgb {
+    let (h, s, l) = st_rgb_hsl(st_rgb(wheel_color_at(p.0, p.1)))
+    let start = if is_dark { st_smaller(l, 0.36) } else { l }
+    let end = if is_dark { st_smaller(start, 0.14) } else { st_larger(start, 0.94) }
+    let at = fn(moved : Double) -> StRgb { st_blend(paper, st_hsl_rgb(h, if is_dark { s * 0.8 } else { s }, start + (end - start) * moved), most) }
+    at(st_least_share(fn(moved) { reads_in_full(under_row(at(moved))) }))
+  })
+  let faded = fn(share : Double) -> Array[StRgb] { st_each(mixed, fn(c : StRgb) -> StRgb { st_blend(c, paper, share) }) }
+  let stops = if mixed.length() == 0 {
+    []
+  } else {
+    st_each(faded(st_least_share(fn(share) { reads_in_full(under_row(st_worst_ground(faded(share), is_dark))) })), st_rgba)
+  }
+
+  let hue = theme.hue()
+  let own_window = window_in(hue.unwrap_or(grey))
+  let grounds = st_each(if stops.length() == 0 { [own_window] } else { stops }, st_rgb)
+
+  // Dark surfaces are lifted out of the ground, so on red they are reddish; light ones are white.
+  let mut average = StRgb::{ r: 0.0, g: 0.0, b: 0.0 }
+  for i in 0..<grounds.length() {
+    average = st_blend(average, grounds[i], 1.0 / (i + 1).to_double())
+  }
+  let lifted = fn(share : Double) -> Int64 { st_rgba(st_blend(average, ink, share)) }
+  let (card, well) = if is_dark { (lifted(st_card_share), lifted(st_well_share)) } else { (0xFFFFFFFFL, own_window) }
+  let hardest = under_row(st_worst_ground(grounds, is_dark))
+
+  // (the shell's own share, or as much more as the ground asks for, in hundredths)
+  let share_of = fn(least : Double, contrast : Double) -> Double {
+    let needed = st_least_share(fn(a) { st_contrast(st_blend(hardest, ink, a), hardest) >= contrast })
+    st_larger(least / 100.0, (needed * 100.0).ceil() / 100.0)
+  }
+  SpaceChromeTokens::{
+    is_dark,
+    hue,
+    stops,
+    card,
+    well,
+    popup: if is_dark { well } else { card },
+    grain: space_grain_max_opacity * grain,
+    ink: st_rgba(ink),
+    primary: share_of(if is_dark { comma_tokens::shell_ink_primary_dark } else { comma_tokens::shell_ink_primary }, st_primary_contrast),
+    secondary: share_of(if is_dark { comma_tokens::shell_ink_secondary_dark } else { comma_tokens::shell_ink_secondary }, st_other_contrast),
+    tertiary: share_of(if is_dark { comma_tokens::shell_ink_tertiary_dark } else { comma_tokens::shell_ink_tertiary }, st_other_contrast),
+  }
+}

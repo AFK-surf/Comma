@@ -96,6 +96,7 @@ defmodule Salix.App do
     SystemsRuntime.put_env(:salix_im, :lark_meeting_bot_mod, SalixMeet.LarkBot)
     SystemsRuntime.put_env(:salix_agent, :conversation_source_mod, SalixIM.ConversationSource)
     SystemsRuntime.put_env(:salix_im, :agent_control_mod, Salix.Bindings.IMAgentControl)
+    SystemsRuntime.put_env(:salix_im, :group_schedules_mod, Salix.Bindings.IMGroupSchedules)
     SystemsRuntime.put_env(:salix_im, :session_activity_mod, Salix.Bindings.IMSessionActivity)
     SystemsRuntime.put_env(:salix_im, :agent_workspace_mod, Salix.Bindings.IMAgentWorkspace)
     SystemsRuntime.put_env(:salix_im, :local_file_refs_mod, Salix.Bindings.IMLocalFileRefs)
@@ -114,6 +115,13 @@ defmodule Salix.App do
     # A Task shows its Background Loop; the Loop wakes and ends in its Task.
     SystemsRuntime.put_env(:salix_im, :task_loops_mod, SalixAgent.Loops)
     SystemsRuntime.put_env(:salix_agent, :loop_task_owner_mod, Salix.Bindings.TaskLoopOwner)
+
+    SystemsRuntime.put_env(
+      :salix_store,
+      :home_widget_source_lifecycle_mod,
+      Salix.Bindings.HomeWidgetSourceLifecycle
+    )
+
     SystemsRuntime.put_env(:salix_im, :task_stations_mod, SalixWeb.StationTasks)
     SystemsRuntime.put_env(:salix_im, :station_hosted_tasks_mod, SalixWeb.StationHostedTasks)
 

@@ -1344,6 +1344,7 @@ p.bft-health-reasons {
 }
 
 .bft-pool-strip {
+  font-variant-numeric: tabular-nums;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -6159,6 +6160,105 @@ p.bft-health-reasons {
   container-type: inline-size;
 }
 
+.bft-org-billing,
+.bft-org-billing-dialog {
+  font-variant-numeric: tabular-nums;
+}
+
+.bft-org-billing-dialog {
+  container-type: inline-size;
+}
+
+.bft-billing-balance-unit {
+  font-size: var(--text-sm);
+  color: var(--bft-text-3);
+}
+
+.bft-billing-pool-track,
+.bft-billing-ranking-track {
+  display: block;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--bft-line);
+}
+
+.bft-billing-pool-track > span,
+.bft-billing-ranking-track > span {
+  display: block;
+  height: 100%;
+  background: var(--bft-text-3);
+}
+
+.bft-billing-pool-labels {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--spacing-xs) var(--spacing-lg);
+  color: var(--bft-text-3);
+  font-size: var(--text-xs);
+}
+
+.bft-billing-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--spacing-lg);
+  border-top: 1px solid var(--bft-line);
+  padding: var(--spacing-md) 0;
+  text-align: start;
+  cursor: pointer;
+}
+
+.bft-billing-summary > span:first-child {
+  display: grid;
+  min-width: 0;
+  gap: var(--spacing-xxs);
+}
+
+.bft-billing-summary > span:last-child,
+.bft-billing-summary > span:first-child > span {
+  color: var(--bft-text-3);
+  font-size: var(--text-xs);
+}
+
+.bft-billing-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+  min-inline-size: 0;
+  margin: 0;
+  padding: var(--spacing-lg) 0;
+  border: 0;
+  border-top: 1px solid var(--bft-line);
+}
+
+.bft-billing-switch [aria-pressed="true"] {
+  background: var(--bft-line);
+}
+
+.bft-billing-ranking-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--spacing-md);
+  padding: var(--spacing-sm) 0;
+}
+
+.bft-billing-ranking-row > span:first-child {
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 360px) {
+  .bft-billing-ranking-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .bft-billing-ranking-track {
+    display: none;
+  }
+}
+
 .bft-org-billing .bft-form-section-head {
   flex-wrap: wrap;
 }
@@ -6186,7 +6286,7 @@ p.bft-health-reasons {
   font-weight: var(--font-weight-semibold);
   letter-spacing: var(--text-display-sm--letter-spacing);
   line-height: var(--text-display-sm--line-height);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .bft-billing-group {

@@ -93,7 +93,7 @@ fn AppModel::doc_came(self : AppModel, key : String, agent : Bool) -> Array[Effe
   }
   self.note_preview_name(key, f.name)
   if tab == "" {
-    if !agent {
+    if !agent || self.home_widget_turn(f.message) {
       return []
     }
     self.doc_noted(DocArrival::{ key, from: "", agent, shown: false, seen: false })
@@ -111,7 +111,7 @@ fn AppModel::doc_turned(self : AppModel, tab : String, key : String, agent : Boo
   let book = self.more.arrivals
   let waiting : Array[DocArrival] = []
   for w in book.waiting { if w.from != tab { waiting.push(w) } }
-  let read = match signals::untracked(fn() { self.media_of(key) }) { None | Some(MediaState::MediaAsked) => false; _ => true }
+  let read = match self.media_peek(key) { None | Some(MediaState::MediaAsked) => false; _ => true }
   if read || !self.doc_in_front(tab) {
     book.waiting = waiting
     self.doc_takes(a)

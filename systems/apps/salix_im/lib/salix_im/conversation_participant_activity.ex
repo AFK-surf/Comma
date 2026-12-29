@@ -349,7 +349,7 @@ defmodule SalixIM.ConversationParticipantActivity do
   defp draft(%{} = draft) do
     case Map.take(
            draft,
-           ~w(response_key revision status text source_message_ids created_at updated_at)
+           ~w(response_key revision status text ui source_message_ids created_at updated_at)
          ) do
       %{"response_key" => response_key} = public
       when is_binary(response_key) and response_key != "" ->

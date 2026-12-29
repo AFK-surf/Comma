@@ -3328,3 +3328,176 @@ func TestQQMenuCommandsChangeTheStoredShortcuts(t *testing.T) {
 		t.Fatalf("remove of an unknown item: exit = %d body = %#v", exitCode, menuBody)
 	}
 }
+
+func TestOrgsInviteCreateAndOnboardingStatus(t *testing.T) {
+	var inviteBody map[string]any
+	var statusOrg string
+	var statusLimit string
+	inviteCalls := 0
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/cli/orgs/invites":
+			inviteCalls++
+			if err := json.NewDecoder(r.Body).Decode(&inviteBody); err != nil {
+				t.Fatalf("decode invite body: %v", err)
+			}
+			writeOK(w, map[string]any{
+				"invite": map[string]any{
+					"id":         "inv-1",
+					"org_name":   "Acme Corp",
+					"org_slug":   "acme-corp",
+					"note":       "pilot",
+					"expires_at": "2027-01-28T00:00:00Z",
+				},
+				"code":       "bft_secret_code_123",
+				"signup_url": "https://teams.example.test/signup?invite_code=bft_secret_code_123",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/cli/orgs/onboarding-status":
+			statusOrg = r.URL.Query().Get("org")
+			statusLimit = r.URL.Query().Get("limit")
+			writeOK(w, map[string]any{
+				"count": 1,
+				"orgs": []map[string]any{
+					{
+						"org": map[string]any{
+							"id":   "org-1",
+							"slug": "acme-corp",
+							"name": "Acme Corp",
+						},
+						"blocked_stage": "slack_oauth_installed",
+						"waiting_on":    "customer",
+						"next_action":   "complete_slack_setup",
+						"milestones": map[string]any{
+							"org_and_billing_ready":    map[string]any{"ready": true},
+							"default_swarm_ready":      map[string]any{"ready": true},
+							"slack_app_configured":     map[string]any{"ready": true},
+							"slack_oauth_installed":    map[string]any{"ready": false},
+							"bot_joined_channel":       map[string]any{"ready": false},
+							"tool_or_monoid_connected": map[string]any{"ready": false, "optional": true},
+							"first_activity_seen":      map[string]any{"ready": false},
+						},
+					},
+				},
+			})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	configPath := filepath.Join(t.TempDir(), "cli.json")
+	if err := config.Persist(configPath, func(string) string { return "" }, config.Config{APIBaseURL: server.URL, Token: "fde-token"}); err != nil {
+		t.Fatalf("persist config: %v", err)
+	}
+
+	// Without --confirm-mutating: must fail with confirm_mutating_required and 0 HTTP calls.
+	exitCode, stdout, stderr := runCLI(t, []string{
+		"orgs", "invite", "create",
+		"--name", "Acme Corp",
+		"--slug", "acme-corp",
+		"--config", configPath,
+		"--json",
+	}, nil)
+	if exitCode != output.ExitUsage || stdout != "" {
+		t.Fatalf("invite create without confirm exit=%d stdout=%q stderr=%q", exitCode, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "confirm_mutating_required") {
+		t.Fatalf("expected confirm_mutating_required, stderr=%q", stderr)
+	}
+	if inviteCalls != 0 {
+		t.Fatalf("expected 0 HTTP requests without --confirm-mutating, got %d", inviteCalls)
+	}
+
+	// With --confirm-mutating (--json): exactly 1 POST.
+	exitCode, stdout, stderr = runCLI(t, []string{
+		"orgs", "invite", "create",
+		"--name", "Acme Corp",
+		"--slug", "acme-corp",
+		"--ttl-days", "14",
+		"--note", "pilot",
+		"--confirm-mutating",
+		"--config", configPath,
+		"--json",
+	}, nil)
+	if exitCode != output.ExitOK {
+		t.Fatalf("invite create json exit = %d stdout=%s stderr=%s", exitCode, stdout, stderr)
+	}
+	if inviteCalls != 1 {
+		t.Fatalf("expected 1 POST request with --confirm-mutating, got %d", inviteCalls)
+	}
+	if inviteBody["name"] != "Acme Corp" || inviteBody["slug"] != "acme-corp" || inviteBody["ttl_days"] != float64(14) || inviteBody["note"] != "pilot" {
+		t.Fatalf("inviteBody = %#v", inviteBody)
+	}
+	if !strings.Contains(stdout, "bft_secret_code_123") || !strings.Contains(stdout, "/signup?invite_code=bft_secret_code_123") {
+		t.Fatalf("invite stdout missing code/url: %s", stdout)
+	}
+
+	// With --confirm-mutating (text output): renders human-readable invite details.
+	exitCode, stdout, stderr = runCLI(t, []string{
+		"orgs", "invite", "create",
+		"--name", "Acme Corp",
+		"--slug", "acme-corp",
+		"--confirm-mutating",
+		"--config", configPath,
+		"--output", "text",
+	}, nil)
+	if exitCode != output.ExitOK {
+		t.Fatalf("invite create text exit = %d stdout=%s stderr=%s", exitCode, stdout, stderr)
+	}
+	if inviteCalls != 2 {
+		t.Fatalf("expected 2 total POST requests, got %d", inviteCalls)
+	}
+	for _, want := range []string{"Acme Corp", "acme-corp", "bft_secret_code_123", "/signup?invite_code=bft_secret_code_123"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("invite text output missing %q: %s", want, stdout)
+		}
+	}
+
+	// Verify command schema marks orgs invite create as requires_confirm=true and auth help omits write command.
+	exitCode, stdout, stderr = runCLI(t, []string{"commands", "--json"}, nil)
+	if exitCode != output.ExitOK {
+		t.Fatalf("commands --json exit = %d stderr=%s", exitCode, stderr)
+	}
+	var schemaBody map[string]any
+	decodeJSON(t, stdout, &schemaBody)
+	foundInviteSchema := false
+	for _, item := range schemaBody["data"].(map[string]any)["commands"].([]any) {
+		cmd := item.(map[string]any)
+		if cmd["name"] == "orgs invite create" {
+			foundInviteSchema = true
+			if cmd["requires_confirm"] != true {
+				t.Fatalf("orgs invite create schema missing requires_confirm=true: %#v", cmd)
+			}
+		}
+	}
+	if !foundInviteSchema {
+		t.Fatalf("orgs invite create missing from commands schema")
+	}
+
+	exitCode, stdout, stderr = runCLI(t, []string{"agent", "help", "auth", "--json"}, nil)
+	if exitCode != output.ExitOK {
+		t.Fatalf("agent help auth exit = %d stderr=%s", exitCode, stderr)
+	}
+	if strings.Contains(stdout, "orgs invite create") {
+		t.Fatalf("read-only auth help should not list mutating orgs invite create: %s", stdout)
+	}
+
+	exitCode, stdout, stderr = runCLI(t, []string{
+		"orgs", "onboarding-status",
+		"--org", "acme-corp",
+		"--limit", "10",
+		"--config", configPath,
+	}, nil)
+	if exitCode != output.ExitOK {
+		t.Fatalf("onboarding-status exit = %d stdout=%s stderr=%s", exitCode, stdout, stderr)
+	}
+	if statusOrg != "acme-corp" || statusLimit != "10" {
+		t.Fatalf("status query org=%q limit=%q", statusOrg, statusLimit)
+	}
+	for _, want := range []string{"acme-corp", "slack_oauth_installed", "customer"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("onboarding-status output missing %q: %s", want, stdout)
+		}
+	}
+}

@@ -155,7 +155,8 @@ pub fn initials(name : String) -> String {
 /// colour of the tile's own behind white initials (Avatar.tsx `tint`: a team workspace without an icon), no ring.
 /// `ground`, `ink` and `ring` stand for `--color-avatar-bg`, `--color-text-tertiary` and
 /// `--color-avatar-profile-photo-border` where a surface sets them for the avatars in it (InboxItem.tsx: a deeper gray,
-/// secondary ink, no ring). Read out as an image named `name`. The node.
+/// secondary ink, no ring). `letters_size` and `letters_shift` stand for its initials' own size and place across, where
+/// another avatar lies over its end. Read out as an image named `name`. The node.
 pub fn avatar_node(
   parent : view::View,
   name : () -> String,
@@ -167,6 +168,8 @@ pub fn avatar_node(
   ground? : () -> Int64,
   ink? : () -> Int64,
   ring? : () -> Int64,
+  letters_size? : Double,
+  letters_shift~ : Double = 0.0,
 ) -> view::View {
   let bg = fn() -> Int64 {
     match ground {
@@ -200,6 +203,7 @@ pub fn avatar_node(
     }
   }
   let (side, role) = size.looks()
+  let role = match letters_size { Some(s) => comma_tokens::TypeRole::{ size: s, line: s, tracking: 0.0 }; None => role }
   let corner = if !square { side / 2.0 } else if small(size) { comma_tokens::radius_sm } else { comma_tokens::radius_md }
   let dot = if small(size) { tw(1.5) } else { tw(2.5) }
   parent.box(fn(a : view::View) -> Unit {
@@ -246,6 +250,7 @@ pub fn avatar_node(
           let _ = slot.box(fn(w : view::View) -> Unit {
             let _ = w
             .words(view::Live::By(fn() { initials(name()) }), look=words_in(role, weight=comma_tokens::weight_semibold))
+            .offset(view::Live::Is((letters_shift, 0.0)))
             .ink(view::Live::By(fn() { if tinted() != None { comma_tokens::palette_base_white } else { letters() } }))
           })
         }

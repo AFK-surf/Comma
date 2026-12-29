@@ -1,0 +1,18 @@
+test "selecting fields validates siblings, delimiters and whitespace like the full parser" {
+  for value in [
+    " [ {}, [ ] , { \"a\" \t: [-1.25e+7, true, null, false], \"b\": {} }, 3 ] ",
+    "{\"nested\":[[1],{},[\"\\u0061\"]],\"tail\":-2E-5}", "0", "[]", "[{},[]]", "{\"x\":[],\"y\":1}",
+    "[,]", "[1, ]", "{,}", "{\"a\": 1, }", "{\"a\" 1}", "{\"a\":}", "[true false]", "{0:1}",
+    "[[1]}", "[1,,2]", "{\"k\":[1,2}", "[{]}", "falsee", "null0", "1.e1", ".0", "3e--2", "00",
+  ] {
+    let raw = "{\"x\":1,\"skip\":" + value + ",\"y\":2,\"x\":3}"
+    let selected = json_parse_fields(raw, ["x", "y"])
+    match json_parse(raw) {
+      JsonParseResult::Ok(_) => match selected {
+        Some(j) if json_stringify(j) == "{\"x\":3,\"y\":2}" => ()
+        _ => panic("lost a selected field after " + value)
+      }
+      JsonParseResult::Err(_) => if selected.is_some() { panic("accepted " + value) }
+    }
+  }
+}

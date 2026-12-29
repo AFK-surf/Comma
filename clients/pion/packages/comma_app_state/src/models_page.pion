@@ -173,10 +173,6 @@ fn AppModel::models_local_settled(self : AppModel, was : LocalModelsFeed, fed : 
   }
 }
 
-pub fn AppModel::profile_notice_seen(self : AppModel) -> Bool {
-  self.pref("routerProfileNoticeSeen", "false") == "true"
-}
-
 // (the first profile added is said once: Agents pick profiles themselves (`confirmFirstProfile`))
 fn AppModel::say_first_profile(self : AppModel) -> Unit {
   self.say("", said="settings_providers_first_added", tone=NoticeTone::NoticeDone)
@@ -280,26 +276,10 @@ fn AppModel::models_refusals_settled(self : AppModel, was : SettingsFeed, f : Se
   }
 }
 
-// Only the successful Connect transition may offer consent for a new, already enabled account.
+// Tell the user when the first provider account has been added.
 fn AppModel::notice_added_profile(self : AppModel, was : SettingsFeed, now : SettingsFeed) -> Unit {
   match (was.models, now.models) {
     (Some(before), Some(after)) if before.profiles.length() == 0 && after.profiles.length() > 0 => self.say_first_profile()
-    _ => ()
-  }
-  if signals::untracked(fn() { self.profile_notice_seen() }) { return }
-  match (was.models, now.models) {
-    (Some(before), Some(after)) => {
-      for p in after.profiles {
-        let mut known = false
-        for old in before.profiles {
-          if old.id == p.id { known = true; break }
-        }
-        if !known && !p.disabled && p.status != "expired" {
-          self.settings_dialog.set(SettingsDialog::EnableProfile(p.id, true))
-          return
-        }
-      }
-    }
     _ => ()
   }
 }

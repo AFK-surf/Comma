@@ -1,3 +1,4 @@
+import { DISPLAY_CREDITS_DIVISOR } from "@comma/core/billing-display";
 // Settings › Team Workspace › Members: what a member row says and which writes the viewer may make on it. The server
 // decides every write (`BridgeForTeams.TeamWorkspaceAdminMembers`); these rules only keep the menu to what it would
 // allow: an owner acts on anyone and grants any role, an admin acts only on plain members, nobody pauses or removes
@@ -90,13 +91,18 @@ export function memberActions(
   return actions;
 }
 
-/** Whole dollars or cents ("50", "12.5", "12.50") to credits ($1 = 1,000,000), or null when it is not an amount. */
-export function dollarsToCredits(text: string): number | null {
-  const match = /^(\d{1,12})(?:\.(\d{0,2}))?$/.exec(text.trim().replace(/^\$/, ""));
+/** Convert a display credit input to the API's integer micro-credits. */
+export function parseCreditAmount(text: string): number | null {
+  const match = /^(\d{1,13})(?:\.(\d{0,3}))?$/.exec(text.trim());
   if (!match) return null;
-  const cents = Number(match[1]) * 100 + Number((match[2] ?? "").padEnd(2, "0"));
-  const credits = cents * 10_000;
+  const credits =
+    Number(match[1]) * DISPLAY_CREDITS_DIVISOR +
+    Number((match[2] ?? "").padEnd(3, "0"));
   return Number.isSafeInteger(credits) ? credits : null;
+}
+
+export function creditAmountInput(microCredits: number): string {
+  return String(microCredits / DISPLAY_CREDITS_DIVISOR);
 }
 
 /**

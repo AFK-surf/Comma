@@ -262,12 +262,20 @@ fn Core::keep_drive_tasks(self : Core, key : String, rows : Array[comma_protocol
 fn Core::keep_upcoming_meetings(self : Core, key : String, p : comma_protocol::UpcomingMeetingsPayload) -> Unit {
   let out : Array[json::Json] = []
   for m in p.meetings {
+    // (their names, as the title is; an address is not written down)
+    let named : Array[json::Json] = []
+    for a in m.attendees {
+      if a.name != "" {
+        named.push(comma_protocol::jobj([("name", comma_protocol::jstr(a.name))]))
+      }
+    }
     out.push(comma_protocol::jobj([
       ("id", comma_protocol::jstr(m.id)),
       ("title", comma_protocol::jstr(m.title)),
       ("start_at", comma_protocol::jstr(m.start_at)),
       ("end_at", comma_protocol::jstr(m.end_at)),
       ("attendee_count", comma_protocol::jint(m.attendee_count.to_int64())),
+      ("attendees", json::Json::Array(named)),
       ("meeting_url", comma_protocol::jstr("")),
       ("meeting_platform", comma_protocol::jstr(m.meeting_platform)),
       ("meet_code", comma_protocol::jstr(m.meet_code)),

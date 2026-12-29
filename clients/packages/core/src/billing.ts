@@ -48,11 +48,13 @@ import type {
   CreditWarning,
   StorePurchaseResult,
 } from "./contract.ts";
+import { teamExhaustion } from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
 import type { StorePorts, StoreTransaction } from "./host.ts";
 import type { Workspaces } from "./workspaces.ts";
 
 export { DISPLAY_CREDITS_DIVISOR, formatDisplayCredits } from "./billing-display.ts";
+export { teamExhaustion } from "./contract.ts";
 
 const PLANS_DOC = "billingPlans";
 const summaryDoc = (workspace: string) => `billingSummary:${workspace}`;
@@ -72,6 +74,23 @@ const UNRECORDABLE = new Set(["store_transaction_not_recordable"]);
 function productOf(plan: BillingPlan, provider: StorePorts["provider"]) {
   return provider === "apple" ? (plan.apple_product_id ?? undefined) : undefined;
 }
+
+const autoTopupFields = {
+  threshold_credits: z.number().int().nonnegative(),
+  pack_version: z.string().min(1),
+  monthly_cap_credits: z.number().int().positive(),
+};
+const autoTopupSettingsSchema = z.object({
+  enabled: z.boolean(),
+  threshold_credits: autoTopupFields.threshold_credits.optional(),
+  pack_version: autoTopupFields.pack_version.optional(),
+  monthly_cap_credits: autoTopupFields.monthly_cap_credits.optional(),
+  payment_method_id: z.string().optional(),
+});
+const autoTopupUpdateSchema = z.discriminatedUnion("enabled", [
+  z.object({ enabled: z.literal(false) }),
+  z.object({ enabled: z.literal(true), ...autoTopupFields }),
+]);
 
 type Dismissal = { grants: string; threshold: number };
 
@@ -98,21 +117,25 @@ const params = {
   },
 };
 
-/** The credits the active grants started with; undefined when a grant's plan is unknown or they add to nothing. */
+/** The credits the active grants started with, or null when the total is unknown or nonpositive. */
 export function creditAllowance(
   summary: BillingSummary,
   plans: readonly BillingPlan[]
 ): CreditAllowance | null {
+  if (summary.active_grants.some((grant) => grant.source_type === "selfhost"))
+    return null;
   let total = 0;
   for (const grant of summary.active_grants) {
-    const plan = [summary.active_subscription?.plan, ...plans].find(
-      (item) =>
-        item &&
-        item.package_code === grant.package_code &&
-        item.package_version === grant.package_version
-    );
-    if (!plan) return null;
-    total += plan.grant_credits;
+    const original =
+      grant.original_credits ??
+      [summary.active_subscription?.plan, ...plans].find(
+        (plan) =>
+          plan &&
+          plan.package_code === grant.package_code &&
+          plan.package_version === grant.package_version
+      )?.grant_credits;
+    if (original === undefined) return null;
+    total += original;
   }
   if (total <= 0) return null;
   const percent = Math.round(
@@ -194,26 +217,6 @@ function threshold(percent: number): CreditWarning["threshold"] | undefined {
 /** Which grants a dismissal holds for: new grants show the warning again. */
 function grantScope(summary: BillingSummary): string {
   return JSON.stringify(summary.active_grants.map((grant) => grant.id).toSorted());
-}
-
-/**
- * What a Team Workspace's member has run out of: the org's shared pool, else their own cap. A suspended pool (the
- * member is no longer in the org) or one not read says nothing.
- */
-export function teamExhaustion(summary: BillingSummary): CreditWarning["scope"] {
-  const pool = summary.team_pool;
-  if (!pool || pool.status === "suspended") return undefined;
-  if (
-    typeof pool.pool_remaining_credits === "number" &&
-    pool.pool_remaining_credits <= 0
-  )
-    return "team_pool_exhausted";
-  if (
-    typeof pool.member_remaining_credits === "number" &&
-    pool.member_remaining_credits <= 0
-  )
-    return "team_member_cap";
-  return undefined;
 }
 
 /** The warning a summary calls for, before any dismissal. */
@@ -380,6 +383,47 @@ export class Billing {
               client_request_id: this.#requestId(),
             }
           ).pipe(Effect.map((session) => ({ url: session.url })));
+        },
+      },
+      "billing.getAutoTopup": {
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          return ctx.session
+            .account()
+            .pipe(
+              Effect.flatMap((account) =>
+                ctx.api.request(
+                  account,
+                  "GET",
+                  route`/v1/comma/workspaces/${workspace}/billing/auto-topup`,
+                  autoTopupSettingsSchema
+                )
+              )
+            );
+        },
+      },
+      "billing.setAutoTopup": {
+        doing: true,
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const parsed = autoTopupUpdateSchema.safeParse(
+            (p as { settings?: unknown } | null)?.settings
+          );
+          if (!parsed.success)
+            throw CoreError.invalid("Valid auto top-up settings are required");
+          return ctx.session
+            .account()
+            .pipe(
+              Effect.flatMap((account) =>
+                ctx.api.request(
+                  account,
+                  "PUT",
+                  route`/v1/comma/workspaces/${workspace}/billing/auto-topup`,
+                  autoTopupSettingsSchema,
+                  parsed.data
+                )
+              )
+            );
         },
       },
       "billing.portal": {

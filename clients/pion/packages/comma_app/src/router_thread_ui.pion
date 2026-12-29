@@ -146,7 +146,7 @@ pub fn thread_reply_bar_node(parent : view::View, m : comma_app_state::AppModel,
     let label = fn() { thread_bar_label(bar(), streaming(), m.clock.get()) }
     // Keep the bar in Tab order when scrolled away, but not when cut off by Home's drawer.
     let visible = signals::signal(true)
-    let _ = slot.presses(view::Live::By(fn() { visible.get() || !(if m.home_spaces_enabled() { m.home_thread_over.get() } else { m.folds.get().tasks }) || m.rt_shown() == None }))
+    let _ = slot.presses(view::Live::By(fn() { visible.get() || !m.home_thread_over.get() || m.rt_shown() == None }))
     let b = plain_button(slot, label, fn() {
       m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open(id, comma_app_state::ThreadIntent::ThreadBrowse, "")))
       shown_in_main_window(slot)
@@ -712,7 +712,7 @@ pub fn home_thread_rail(parent : view::View, f : Frame, progress : (view::View) 
   })
   // (the docked rail's seam, only while the thread is docked and open: a closing or folding thread leaves no edge
   // behind (`threadDocked`); it rides the rail's leading edge as it slides)
-  parent.show(fn() { m.rt_enabled() && open() && !(if m.home_spaces_enabled() { m.home_thread_over.get() } else { m.folds.get().tasks }) }, at_once=true, fn(edge : view::View) -> Unit {
+  parent.show(fn() { m.rt_enabled() && open() && !m.home_thread_over.get() }, at_once=true, fn(edge : view::View) -> Unit {
     home_thread_resize_handle(edge, f, size, false, fn(v : view::View) { size.drawn(false, v~) * progress(v) })
   })
 }

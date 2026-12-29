@@ -56,6 +56,23 @@ defmodule SalixAgent.SkillStore do
 
   def skill_event?(_event), do: false
 
+  @doc "True when the skill is editable and owned by the non-empty binary agent id in `ctx`."
+  @spec editable_by_agent?(map(), ctx()) :: boolean()
+  def editable_by_agent?(%{"editable" => true, "created_by_agent_id" => raw_creator_id}, ctx)
+      when is_binary(raw_creator_id) and is_map(ctx) do
+    case value(ctx, :agent_id) do
+      raw_caller_id when is_binary(raw_caller_id) ->
+        creator_id = string(raw_creator_id)
+        caller_id = string(raw_caller_id)
+        creator_id != "" and creator_id == caller_id
+
+      _ ->
+        false
+    end
+  end
+
+  def editable_by_agent?(_skill, _ctx), do: false
+
   @doc "Read a skill scope catalog. Missing scopes are empty catalogs."
   @spec read_scope(String.t() | atom(), String.t() | nil) :: {:ok, State.t()} | {:error, term()}
   def read_scope(layer, id \\ nil) do
@@ -1168,7 +1185,7 @@ defmodule SalixAgent.SkillStore do
       skill["editable"] != true ->
         {:error, "skill is read-only"}
 
-      string(skill["created_by_agent_id"]) != string(value(ctx, :agent_id)) ->
+      not editable_by_agent?(skill, ctx) ->
         {:error, "only the creating agent can modify this skill"}
 
       true ->

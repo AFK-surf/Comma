@@ -16,7 +16,7 @@ import {
   signedIn,
   startTestCore,
 } from "../src/testing/index.ts";
-import { creditAllowance, planUsage } from "../src/billing.ts";
+import { creditAllowance, creditWarning, planUsage } from "../src/billing.ts";
 
 const WS = "ws-1";
 const plansPath = "/v1/comma/billing/plans";
@@ -114,6 +114,74 @@ function usage(...grants: BillingGrant[]) {
   });
 }
 
+describe("credit allowance and warnings", () => {
+  it.each([
+    {
+      name: "signup credits without a package",
+      issued: {
+        ...grant("signup", 200, 100, "comma_signup"),
+        package_code: null,
+        package_version: null,
+      },
+      plans: [],
+      percent: 50,
+    },
+    {
+      name: "credits from a retired package",
+      issued: { ...grant("retired", 200, 20), package_code: "retired" },
+      plans: [{ ...plan, mode: "subscription" as const }],
+      percent: 10,
+    },
+    {
+      name: "a v1 grant with a v2 catalog",
+      issued: grant("v1", 200, 10),
+      plans: [{ ...plan, mode: "subscription" as const, package_version: "v2" }],
+      percent: 5,
+    },
+  ])("measures $name against the credits issued", ({ issued, plans, percent }) => {
+    const value = {
+      ...summary(issued.remaining_credits),
+      active_grants: [issued],
+    };
+    expect(creditAllowance(value, plans)).toEqual({ total: 200, percent });
+    expect(creditWarning(value, plans)).toEqual({ percent, threshold: percent });
+  });
+
+  it("does not show an allowance or warning for unlimited self-hosted credits with a signup grant", () => {
+    const value = {
+      ...summary(0),
+      active_grants: [
+        grant("selfhost", 0, 0, "selfhost"),
+        grant("signup", 200, 0, "comma_signup"),
+      ],
+    };
+
+    expect(creditAllowance(value, [])).toBeNull();
+    expect(creditWarning(value, [])).toBeNull();
+  });
+
+  it("uses the matching plan only for grants whose original credits are absent", () => {
+    const matchingPlan = { ...plan, mode: "subscription" as const };
+    const value = {
+      ...summary(250),
+      active_grants: [
+        { ...grant("legacy", 0, 250), original_credits: undefined },
+        grant("prorated", 250, 0),
+      ],
+    };
+    expect(creditAllowance(value, [matchingPlan])).toEqual({
+      total: 1250,
+      percent: 20,
+    });
+    expect(creditAllowance(value, [])).toBeNull();
+    expect(
+      creditAllowance({ ...summary(0), active_grants: [grant("zero", 0, 0)] }, [
+        matchingPlan,
+      ])
+    ).toBeNull();
+  });
+});
+
 describe("the plan's usage, as the menu-bar item shows it", () => {
   const plans: BillingPlan[] = [{ ...plan, mode: "subscription" }];
 
@@ -144,8 +212,7 @@ describe("the plan's usage, as the menu-bar item shows it", () => {
       ends: false,
       otherCredits: 250,
     });
-    // The low-credit warning is unchanged: it still knows no plan for the signup grant.
-    expect(creditAllowance(withSignup, plans)).toBeNull();
+    expect(creditAllowance(withSignup, plans)).toEqual({ total: 1250, percent: 52 });
   });
 
   it("counts an upgrade by the prorated credits it granted, not the new plan's allowance", () => {
@@ -360,6 +427,7 @@ describe("the low-credit warning", () => {
 
     current = summary(100);
     current.active_grants[0]!.package_code = null;
+    delete current.active_grants[0]!.original_credits;
     await t.client.call("billing.refresh", { workspace: WS });
     await t.time.pass(100);
     expect(warning()).toBeNull();
@@ -399,6 +467,7 @@ describe("the low-credit warning", () => {
     // A spent grant whose package is unknown stays silent: it may be unlimited.
     current = summary(0, "grant-unknown");
     current.active_grants[0]!.package_code = null;
+    delete current.active_grants[0]!.original_credits;
     await t.client.call("billing.refresh", { workspace: WS });
     await t.time.pass(100);
     expect(warning()).toBeNull();
@@ -564,6 +633,38 @@ describe("the usage and billing page", () => {
     ).toMatchObject({
       return_url: returnPage("portal"),
     });
+  });
+
+  it("reads, enables and disables personal auto top-up with the billing API's raw credit amounts", async () => {
+    const t = setup();
+    const path = `/v1/comma/workspaces/${WS}/billing/auto-topup`;
+    const settings = {
+      enabled: true,
+      threshold_credits: 1_000_000,
+      pack_version: "2027-01-50",
+      monthly_cap_credits: 100_000_000,
+    } as const;
+    const saved = { ...settings, payment_method_id: "pm_test" };
+    t.api.on("GET", path, { enabled: false });
+    t.api.on("PUT", path, saved);
+
+    const initial = t.client.call("billing.getAutoTopup", { workspace: WS });
+    await t.time.pass(100);
+    expect(await initial).toEqual({ enabled: false });
+
+    const enable = t.client.call("billing.setAutoTopup", { workspace: WS, settings });
+    await t.time.pass(100);
+    expect(await enable).toEqual(saved);
+    expect(t.api.seen("PUT", path)[0]?.body).toEqual(settings);
+
+    t.api.on("PUT", path, { ...saved, enabled: false });
+    const disable = t.client.call("billing.setAutoTopup", {
+      workspace: WS,
+      settings: { enabled: false },
+    });
+    await t.time.pass(100);
+    expect(await disable).toMatchObject({ enabled: false, pack_version: "2027-01-50" });
+    expect(t.api.seen("PUT", path)[1]?.body).toEqual({ enabled: false });
   });
 
   it("confirms a quoted plan change with the quote's own request id, then reads the balance again", async () => {

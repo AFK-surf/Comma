@@ -372,13 +372,16 @@ pub struct LocalDroppedFile {
 /// others would pass `LOCAL_FILES_BYTES_MAX` together, none of them is taken (picker.ts `regularBatchRejected`).
 /// Not `apart` (`comma_app_state::takes_local_files`), every file counts against the uploads.
 /// `photos`: camera photos are made JPEGs here, pictures too (picker.ts `uploadImageExtensions`).
-pub fn admit_local_paths(already : Int, files : Array[LocalDroppedFile], max_bytes~ : Int64 = ATTACH_STREAM_MAX, local~ : (Int, Int64) = (0, 0L), photos~ : Bool = false, apart~ : Bool = true) -> (Array[LocalDroppedFile], Array[Refusal]) {
+pub fn admit_local_paths(already : Int, files : Array[LocalDroppedFile], max_bytes~ : Int64 = ATTACH_STREAM_MAX, local~ : (Int, Int64) = (0, 0L), photos~ : Bool = false, apart~ : Bool = true, local_images~ : Bool = false) -> (Array[LocalDroppedFile], Array[Refusal]) {
   let taken : Array[LocalDroppedFile] = []
   let refused : Array[Refusal] = []
   let mut count = if already < 0 { 0 } else { already }
   let mut local_count = local.0
   let mut local_bytes = local.1
   let mut over_total = false
+  let as_upload = fn(name : String) -> Bool {
+    !apart || is_picture(name, photos) || (local_images && comma_app_state::is_local_image_name(name))
+  }
   for f in files {
     if f.dir || f.name.ends_with("/") {
       refused.push(Refusal::Folder(f.name))
@@ -386,7 +389,7 @@ pub fn admit_local_paths(already : Int, files : Array[LocalDroppedFile], max_byt
     }
     if f.size > most_bytes(f.name, photos, max_bytes) {
       refused.push(Refusal::TooLarge(f.name, f.size))
-    } else if !apart || is_picture(f.name, photos) {
+    } else if as_upload(f.name) {
       if count >= ATTACH_FILES_MAX {
         refused.push(Refusal::TooMany(f.name))
       } else {
@@ -405,7 +408,7 @@ pub fn admit_local_paths(already : Int, files : Array[LocalDroppedFile], max_byt
   if over_total {
     let pictures : Array[LocalDroppedFile] = []
     for f in taken {
-      if is_picture(f.name, photos) { pictures.push(f) } else { refused.push(Refusal::OverTotal(f.name)) }
+      if as_upload(f.name) { pictures.push(f) } else { refused.push(Refusal::OverTotal(f.name)) }
     }
     return (pictures, refused)
   }
@@ -589,6 +592,9 @@ pub let LOOK_FOLDER : Int64 = -2L
 /// names under the folder's, their bytes, and how many were left out; -1 where this worker reads no disk).
 pub enum FilesEv {
   Fitted(Int, String, String)
+  // Original on-disk file needed no re-encoding: carries bytes for 0ms local preview/seeding while
+  // allowing the upload itself to stream directly from disk via 1-RTT `Effect::HttpFile`.
+  FittedUnchanged(Int, String, String)
   HeldRead(Int, String, Result[String, Option[Refusal]])
   OfficeRead(Int, comma_app::OfficeSaid)
   Compared(Int, comma_app::CompareSaid)
@@ -797,7 +803,11 @@ pub fn files_step_with(read_file : (String, Int64) -> Result[Bytes, String], cmd
           }
           let (n, b) = fit_image(name, raw, gone=fn() { gone.load() != 0 })
           if gone.load() == 0 && b.length() <= ATTACH_FILE_MAX {
-            emit(FilesEv::Fitted(id, n, b.to_string()))
+            if physical_equal(b, raw) && n == name {
+              emit(FilesEv::FittedUnchanged(id, n, b.to_string()))
+            } else {
+              emit(FilesEv::Fitted(id, n, b.to_string()))
+            }
           } else {
             emit(FilesEv::Fitted(id, name, ""))
           }
@@ -944,6 +954,7 @@ struct TakenFile {
   max_bytes : Int64
   mut reserved_bytes : Int64
   mut held_failed : Bool
+  mut unchanged_path : Bool
   mut submitted : Bool
   mut phase : FilePhase
   // a camera photo to be made a JPEG first, and since when it waits for that (`hostapi::now`)
@@ -978,6 +989,7 @@ fn new_taken_file(
     max_bytes,
     reserved_bytes,
     held_failed: false,
+    unchanged_path: false,
     submitted: false,
     phase,
     photo,
@@ -1013,8 +1025,8 @@ fn files_host_reserved_bytes() -> Int64 {
 }
 
 // (a file from this computer that is no picture: on `thread`'s message it takes no upload's place)
-fn TakenFile::is_local(self : TakenFile, thread : String) -> Bool {
-  comma_app_state::takes_local_files(thread) && self.path != "" && !self.photo && !is_upload_image(self.name)
+fn TakenFile::is_local(self : TakenFile, bridge : comma_bridge::Bridge, thread : String) -> Bool {
+  bridge.stages_local_files(thread) && self.path != "" && !self.photo && !comma_app_state::is_local_image_name(self.name)
 }
 
 // (`thread`'s files still on their way through the host: its uploads, and its files from this computer with their bytes)
@@ -1022,17 +1034,20 @@ fn files_host_pending(thread : String) -> (Int, Int, Int64) {
   if files_hosts.length() == 0 {
     return (0, 0, 0L)
   }
+  let h = files_hosts[0]
   let mut n = 0
   let mut local = 0
   let mut bytes = 0L
-  for b in files_hosts[0].batches {
+  for b in h.batches {
     match b.target {
       BatchTarget::AttachThread(t) if t == thread => {
         for f in b.files {
           if f.held_failed || f.submitted { continue }
-          if f.is_local(thread) {
-            local = local + 1
-            bytes = bytes + f.size
+          if f.is_local(h.bridge, thread) {
+            if !b.local_over_total {
+              local = local + 1
+              bytes = bytes + f.size
+            }
           } else {
             n = n + 1
           }
@@ -1050,9 +1065,9 @@ fn files_host_pending_count(thread : String) -> Int {
 
 // (`thread`'s files from this computer, on its message or on their way: how many, and the bytes of those not named by
 // their path)
-fn local_files_there(m : comma_app_state::AppModel, thread : String) -> (Int, Int64) {
-  if !comma_app_state::takes_local_files(thread) { return (0, 0L) }
-  let (count, bytes) = signals::untracked(fn() { m.pasted_for(thread) }).local_files()
+fn local_files_there(bridge : comma_bridge::Bridge, thread : String) -> (Int, Int64) {
+  if !bridge.stages_local_files(thread) { return (0, 0L) }
+  let (count, bytes) = signals::untracked(fn() { bridge.model.pasted_for(thread) }).local_files()
   let (_, more, more_bytes) = files_host_pending(thread)
   (count + more, bytes + more_bytes)
 }
@@ -1077,6 +1092,7 @@ struct TakenBatch {
   mut attached : Bool
   mut reported : Int
   mut submitted : Bool
+  mut local_over_total : Bool
   ended : (Bool, Array[Refusal]) -> Unit
 }
 
@@ -1185,6 +1201,7 @@ fn FilesHost::make_held(self : FilesHost, p : comma_bridge::HeldPhoto) -> Unit {
     attached: false,
     reported: 0,
     submitted: false,
+    local_over_total: false,
     ended: fn(_any : Bool, _r : Array[Refusal]) { () },
   })
   self.send_next()
@@ -1315,7 +1332,7 @@ pub fn take_files_for(bridge : comma_bridge::Bridge, thread : String, given : Ar
   }
   keep_refusals(bridge, thread, pre.refused)
   let h = files_hosts[0]
-  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused: pre.refused, attached: false, reported: pre.refused.length(), submitted: false, ended }
+  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused: pre.refused, attached: false, reported: pre.refused.length(), submitted: false, local_over_total: false, ended }
   for f in pre.taken {
     h.next = h.next + 1
     let _ = h.bridge.model.note_attachment_order(preparing_key(h.next))
@@ -1451,6 +1468,13 @@ fn FilesHost::take_looked(self : FilesHost, thread : String, paths : Array[ui::D
   let rest : Array[ui::DroppedPath] = []
   let refused : Array[Refusal] = []
   let folders : Array[String] = []
+  let known_named : Array[String] = []
+  for it in signals::untracked(fn() { self.bridge.model.pasted_for(thread) }).items {
+    match it.status {
+      comma_app_state::AttachmentStatus::LocalPath(p) => known_named.push(p)
+      _ => ()
+    }
+  }
   // (a station's Task takes so many files of any kind, in the order chosen)
   let on_way = files_host_pending(thread)
   let mut left = self.bridge.station_files_room(thread).unwrap_or(on_way.0 + on_way.1 + paths.length()) - on_way.0 - on_way.1
@@ -1470,6 +1494,10 @@ fn FilesHost::take_looked(self : FilesHost, thread : String, paths : Array[ui::D
       refused.push(Refusal::Incomplete(name))
       continue
     }
+    let will_name = at >= 0 && path_fits_a_line(p.path) && routes_by_local_path(name, size, mode)
+    if will_name && known_named.contains(p.path) {
+      continue
+    }
     if left <= 0 {
       refused.push(Refusal::StationFull(name))
       continue
@@ -1477,7 +1505,8 @@ fn FilesHost::take_looked(self : FilesHost, thread : String, paths : Array[ui::D
     left = left - 1
     if at < 0 {
       rest.push(p)
-    } else if path_fits_a_line(p.path) && routes_by_local_path(name, size, mode) {
+    } else if will_name {
+      known_named.push(p.path)
       named.push((keys.get(p.path).unwrap_or(""), name, p.path, size))
       keys.remove(p.path)
     } else {
@@ -1514,7 +1543,15 @@ fn take_upload_paths(bridge : comma_bridge::Bridge, thread : String, paths : Arr
   }
   let photos = makes_jpegs(bridge, thread)
   let photo = fn(f : LocalDroppedFile) -> Bool { photos && comma_app_state::is_camera_photo(f.name) }
-  let (admitted, refused) = admit_local_paths(thread_attach_count(m, thread) + files_host_pending_count(thread), locals, max_bytes=if bridge.attachment_station(thread) != "" { comma_app_state::station_file_limit } else { ATTACH_STREAM_MAX }, local=local_files_there(m, thread), photos~, apart=comma_app_state::takes_local_files(thread))
+  let pending = files_host_pending(thread)
+  let already = match bridge.station_files_room(thread) {
+    Some(sr) => {
+      let room = sr - pending.0 - pending.1
+      if room <= 0 { ATTACH_FILES_MAX } else if room >= ATTACH_FILES_MAX { 0 } else { ATTACH_FILES_MAX - room }
+    }
+    None => thread_attach_count(m, thread) + pending.0
+  }
+  let (admitted, refused) = admit_local_paths(already, locals, max_bytes=if bridge.attachment_station(thread) != "" { comma_app_state::station_file_limit } else { ATTACH_STREAM_MAX }, local=local_files_there(bridge, thread), photos~, apart=bridge.stages_local_files(thread), local_images=true)
   keep_refusals(bridge, thread, refused)
   let key_of = fn(path : String) -> String {
     match keys.get(path) {
@@ -1551,7 +1588,7 @@ fn take_upload_paths(bridge : comma_bridge::Bridge, thread : String, paths : Arr
     return all_taken
   }
   let h = files_hosts[0]
-  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused, attached: false, reported: refused.length(), submitted: false, ended }
+  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused, attached: false, reported: refused.length(), submitted: false, local_over_total: false, ended }
   for i, f in admitted {
     h.next = h.next + 1
     m.transfer_attachment_order(admitted_keys[i], preparing_key(h.next))
@@ -1605,7 +1642,7 @@ pub fn rebind_file_bytes(bridge : comma_bridge::Bridge, conv : String, crid : St
     )],
     refused: [],
     attached: false,
-    reported: 0, submitted: false,
+    reported: 0, submitted: false, local_over_total: false,
     ended: fn(_any : Bool, refused : Array[Refusal]) { notify_pick_refusals(bridge, refused) },
   }
   h.batches.push(batch)
@@ -1648,7 +1685,7 @@ pub fn rebind_file_path(bridge : comma_bridge::Bridge, conv : String, crid : Str
     )],
     refused: [],
     attached: false,
-    reported: 0, submitted: false,
+    reported: 0, submitted: false, local_over_total: false,
     ended: fn(_any : Bool, refused : Array[Refusal]) { notify_pick_refusals(bridge, refused) },
   }
   h.batches.push(batch)
@@ -1678,7 +1715,7 @@ fn enqueue_held_attachments(
     files: [],
     refused: pre_refused,
     attached: false,
-    reported: 0, submitted: false,
+    reported: 0, submitted: false, local_over_total: false,
     ended,
   }
   for it in items {
@@ -1743,7 +1780,7 @@ fn rebind_file_held(
     )],
     refused: [],
     attached: false,
-    reported: 0, submitted: false,
+    reported: 0, submitted: false, local_over_total: false,
     ended,
   }
   h.batches.push(batch)
@@ -1930,6 +1967,25 @@ fn FilesHost::heard(self : FilesHost, ev : FilesEv) -> Unit {
               f.bytes = data.to_bytes()
               f.reserved_bytes = f.bytes.length().to_int64()
             }
+            f.unchanged_path = false
+            f.phase = FilePhase::FileReady
+          }
+        }
+      }
+      self.send_next()
+      ui::wake_after(1.0)
+    }
+    FilesEv::FittedUnchanged(id, name, data) => {
+      if self.fitting == id { self.fitting = 0 }
+      for b in self.batches {
+        for f in b.files {
+          if f.id == id {
+            if data != "" {
+              f.name = name
+              f.bytes = data.to_bytes()
+              f.reserved_bytes = f.bytes.length().to_int64()
+            }
+            f.unchanged_path = true
             f.phase = FilePhase::FileReady
           }
         }
@@ -2053,6 +2109,10 @@ fn FilesHost::tick(self : FilesHost) -> Unit {
                 ready_paths.push(rest[i])
                 i = i + 1
               }
+              while i < rest.length() {
+                b.files.push(rest[i])
+                i = i + 1
+              }
               self.attach_path_files(b, ready_paths)
             } else {
               self.attach(b, rest[0])
@@ -2119,34 +2179,76 @@ fn FilesHost::photo_failed(self : FilesHost, b : TakenBatch, f : TakenFile) -> B
 
 fn FilesHost::attach_path_files(self : FilesHost, b : TakenBatch, fs : Array[TakenFile]) -> Unit {
   let mut count = thread_attach_count(self.bridge.model, b.thread)
-  let mut local = signals::untracked(fn() { self.bridge.model.pasted_for(b.thread) }).local_files().0
+  let (cur_local, cur_local_bytes) = signals::untracked(fn() { self.bridge.model.pasted_for(b.thread) }).local_files()
+  let mut local = cur_local
+  let mut station_room = self.bridge.station_files_room(b.thread)
+  if !b.local_over_total {
+    let mut check_local = cur_local
+    let mut check_bytes = cur_local_bytes
+    for f in fs {
+      let pk = preparing_key(f.id)
+      if f.held_failed || f.submitted || self.bridge.has_queued_upload(pk) { continue }
+      if f.is_local(self.bridge, b.thread) && check_local < comma_app_state::LOCAL_FILES_MAX {
+        check_local = check_local + 1
+        check_bytes = check_bytes + f.size
+        if check_bytes > comma_app_state::LOCAL_FILES_BYTES_MAX {
+          b.local_over_total = true
+          break
+        }
+      }
+    }
+    if !b.local_over_total {
+      for f in b.files {
+        let pk = preparing_key(f.id)
+        if f.held_failed || f.submitted || self.bridge.has_queued_upload(pk) { continue }
+        if f.is_local(self.bridge, b.thread) && check_local < comma_app_state::LOCAL_FILES_MAX {
+          check_local = check_local + 1
+          check_bytes = check_bytes + f.size
+          if check_bytes > comma_app_state::LOCAL_FILES_BYTES_MAX {
+            b.local_over_total = true
+            break
+          }
+        }
+      }
+    }
+  }
   let stream_batch : Array[(String, String, String, Int64)] = []
+  let previews : Map[String, Bytes] = Map::new()
   for f in fs {
     let pk = preparing_key(f.id)
-    let is_local = f.is_local(b.thread)
+    let is_local = f.is_local(self.bridge, b.thread)
     if f.submitted || self.bridge.has_queued_upload(pk) {
       if self.bridge.has_queued_upload(pk) {
         b.attached = true
         self.bridge.upload_queued_path(b.workspace, pk, f.name, f.path, f.size, thread=b.thread)
       }
+    } else if station_room == Some(0) {
+      b.refused.push(Refusal::StationFull(f.name))
     } else if is_local && local >= comma_app_state::LOCAL_FILES_MAX {
       b.refused.push(Refusal::TooManyLocal(f.name))
+    } else if is_local && b.local_over_total {
+      local = local + 1
+      b.refused.push(Refusal::OverTotal(f.name))
     } else if !is_local && count >= ATTACH_FILES_MAX {
       b.refused.push(Refusal::TooMany(f.name))
     } else {
       stream_batch.push((pk, f.name, f.path, f.size))
+      if f.bytes.length() > 0 {
+        previews.set(pk, f.bytes)
+      }
       if is_local { local = local + 1 } else { count = count + 1 }
+      if station_room is Some(sr) { station_room = Some(sr - 1) }
     }
   }
   if stream_batch.length() > 0 {
     b.attached = true
-    self.bridge.attach_paths(b.thread, stream_batch)
+    self.bridge.attach_paths(b.thread, stream_batch, previews~)
   }
 }
 
 fn FilesHost::attach(self : FilesHost, b : TakenBatch, f : TakenFile) -> Unit {
   let m = self.bridge.model
-  if f.path != "" && f.bytes.length() == 0 {
+  if f.path != "" && (f.bytes.length() == 0 || (f.unchanged_path && !f.submitted && !self.bridge.has_queued_upload(preparing_key(f.id)))) {
     self.attach_path_files(b, [f])
     return
   }

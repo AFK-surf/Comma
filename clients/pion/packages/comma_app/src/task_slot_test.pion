@@ -195,7 +195,7 @@ test "task line: a step's seconds go on by themselves for whichever Worker it is
   m.clock.set(now)
   tsl_fed(m, Some([tsl_person("p-a", "Router", "router"), tsl_person("p-w", "Claude", "worker", goal="Reading notes", wait="web.read_pages", started=now)]))
   let (t, _) = cas_tester(m)
-  t.run_for(5200.0)
+  t.run_for(4400.0)
   debug_assert(t.query(view::Role::Status, label="Reading notes · 5s") is Some(_), "nothing told since: \{tsl_says(t)}")
   t.run_for(1000.0)
   debug_assert(t.query(view::Role::Status, label="Reading notes · 6s") is Some(_), "a second on: \{tsl_says(t)}")

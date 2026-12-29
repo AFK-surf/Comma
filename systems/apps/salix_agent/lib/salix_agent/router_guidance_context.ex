@@ -20,7 +20,13 @@ defmodule SalixAgent.RouterGuidanceContext do
                             "Use [] when none match. Labels are saved with the initial Task; do not call im_api.internal.label.assign after creation for that initial classification. " <>
                             "Task cards are runtime-owned: im_api.internal.task.create publishes them automatically and returns task_card.status (queued, delivered, not_applicable, not_auto_published, manual_required, or failed). Never publish manually when status is queued, delivered, or not_applicable; retry the source provider's post_task_card (e.g. im_api.slack.post_task_card) once in place for the existing conversation_id when failed; follow task_card.next_action once when manual_required; and for not_auto_published, only call post_task_card if the Task serves a pending external Slack thread with known coordinates that requires a card."
 
-  @slack_source_guidance "For Slack messages with a source message or thread timestamp (message_ts or thread_ts; excluding Slack slash commands with neither, which follow their per-message instructions): for a visible Slack reply from that source, read help for im_api.slack.reply_message before first call unless that manual is already visible. For manual_required on that threaded Slack source, follow task_card.next_action once without starting a new root. When people in this thread tell you to stop following it or to be quiet (stop watching, shut up, 别跟了, 闭嘴), staying silent is not enough: reply there in one short line that a mention brings you back, then call im_api.slack.leave_thread as your last action in this thread; the runtime then marks your reply as left. Images staged from the current Slack trigger are included as native image input. Every other attachment is announced with its VFS path only; read it with fs.read_file, or stage it on a connected runner with env.copy and convert it with env.exec. Report an explicit read or conversion failure instead of pretending you read the file."
+  @slack_source_guidance_prefix "For Slack messages with a source message or thread timestamp (message_ts or thread_ts; excluding Slack slash commands with neither, which follow their per-message instructions): "
+
+  @slack_source_reply_guidance_internal "for a visible Slack reply from that source, read help for im_api.slack.reply_message before first call unless that manual is already visible."
+
+  @slack_source_reply_guidance_external "for a visible Slack reply from that source, use im_api.slack.reply_message with the source connect_id, channel, and thread_ts."
+
+  @slack_source_guidance_suffix " For manual_required on that threaded Slack source, follow task_card.next_action once without starting a new root. When people in this thread tell you to stop following it or to be quiet (stop watching, shut up, 别跟了, 闭嘴), staying silent is not enough: reply there in one short line that a mention brings you back, then call im_api.slack.leave_thread as your last action in this thread; the runtime then marks your reply as left. Images staged from the current Slack trigger are included as native image input. Every other attachment is announced with its VFS path only; read it with fs.read_file, or stage it on a connected runner with env.copy and convert it with env.exec. Report an explicit read or conversion failure instead of pretending you read the file."
 
   @doc "The provider state key."
   def provider, do: @provider
@@ -32,7 +38,7 @@ defmodule SalixAgent.RouterGuidanceContext do
   def prepare(session, session_config, known) when is_map(session_config) and is_map(known) do
     if router?(session_config) do
       previous = known[@provider] || %{}
-      rendered = render_content()
+      rendered = render_content(:internal)
 
       state =
         %{"digest" => sha256_hex(rendered)}
@@ -55,12 +61,26 @@ defmodule SalixAgent.RouterGuidanceContext do
   Returns `nil` for non-Routers.
   """
   def cmft_section(role, _project_ctx) when role in ["router", :router] do
-    "## Router Guidance\n\n" <> render_content()
+    "## Router Guidance\n\n" <> render_content(:external)
   end
 
   def cmft_section(_role, _project_ctx), do: nil
 
-  defp render_content, do: @task_creation_contract <> "\n\n" <> @slack_source_guidance
+  defp render_content(:internal) do
+    @task_creation_contract <>
+      "\n\n" <>
+      @slack_source_guidance_prefix <>
+      @slack_source_reply_guidance_internal <>
+      @slack_source_guidance_suffix
+  end
+
+  defp render_content(:external) do
+    @task_creation_contract <>
+      "\n\n" <>
+      @slack_source_guidance_prefix <>
+      @slack_source_reply_guidance_external <>
+      @slack_source_guidance_suffix
+  end
 
   defp payload(content) do
     %{

@@ -283,6 +283,11 @@ pub fn DemoApp::start(self : DemoApp) -> Unit {
 }
 
 pub fn DemoApp::dispatch(self : DemoApp, c : comma_core::CoreCmd) -> Unit {
+  match c {
+    comma_core::CoreCmd::UploadGroupFilePath(_, _, _, path, size) if path != "" && !self.host.files.contains(path) =>
+      self.host.files.set(path, size)
+    _ => ()
+  }
   self.host.cmd(c)
   self.settle()
 }

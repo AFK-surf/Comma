@@ -4,6 +4,34 @@
 import "json"
 
 ///|
+/// Someone else invited to a meeting, as its calendar names them; either may be "".
+#derive(Eq)
+pub struct MeetingAttendee {
+  pub name : String
+  pub email : String
+}
+
+// (at most as many as the faces a card draws)
+let meeting_attendees_most : Int = 4
+
+fn decode_attendees(item : json::Json, path : String) -> Array[MeetingAttendee] {
+  let out : Array[MeetingAttendee] = []
+  if item.get("attendees") is Some(json::Json::Array(xs)) {
+    for x in xs {
+      if out.length() >= meeting_attendees_most {
+        break
+      }
+      let text = fn(key : String) -> String { match nullish_str(x, key, path) { Ok(Some(s)) => s; _ => "" } }
+      let who = MeetingAttendee::{ name: text("name"), email: text("email") }
+      if who.name != "" || who.email != "" {
+        out.push(who)
+      }
+    }
+  }
+  out
+}
+
+///|
 /// One calendar meeting returned by `GET /v1/comma/groups/:group_id/upcoming-meetings`.
 #derive(Eq)
 pub struct UpcomingMeeting {
@@ -15,6 +43,8 @@ pub struct UpcomingMeeting {
   pub start_ms : Int64
   pub end_ms : Int64
   pub attendee_count : Int
+  // The first of them, where the server names them.
+  pub attendees : Array[MeetingAttendee]
   pub meeting_url : String
   // google_meet | zoom | teams | lark | ""
   pub meeting_platform : String
@@ -176,6 +206,7 @@ pub fn decode_upcoming_meetings(v : json::Json, path : String) -> Result[Upcomin
               start_ms,
               end_ms,
               attendee_count,
+              attendees: decode_attendees(item, p + ".attendees"),
               meeting_url,
               meeting_platform,
               meet_code,

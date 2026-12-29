@@ -55,6 +55,18 @@ defmodule SalixIM.Provider do
 
   # ---- connects ----
 
+  def mark_task_image_generation(group_id, conversation_id)
+      when is_binary(group_id) and group_id != "" and is_binary(conversation_id) and
+             conversation_id != "" do
+    try do
+      SalixIM.ConversationServer.mark_task_image_generation(group_id, conversation_id)
+    catch
+      _, _ -> :ok
+    end
+  end
+
+  def mark_task_image_generation(_group_id, _conversation_id), do: :ok
+
   def list_connects(agent_id) do
     with {:ok, scope} <- GroupDirectory.scope_for_agent(agent_id),
          do: list_connects_in_scope(scope, [])
@@ -474,7 +486,11 @@ defmodule SalixIM.Provider do
            SalixIM.QQTiming.measure("agent_scope", fn ->
              GroupDirectory.scope_for_agent(agent_id)
            end) do
-      scope = put_scope_tool_call_id(scope, args["tool_call_id"])
+      scope =
+        scope
+        |> put_scope_tool_call_id(args["tool_call_id"])
+        |> put_scope_intelligent_ui_enabled(tool_context)
+
       started_ms = SystemsClock.monotonic_time(:millisecond)
       log_operation_start(scope, platform, api, connect_id)
 
@@ -702,7 +718,7 @@ defmodule SalixIM.Provider do
 
   # ---- the privacy bot (`SalixAgent.PrivacyCftPolicy`) ----
   #
-  # A Feishu or Lark call of a privacy chat's Worker, or of any Agent of a
+  # A Feishu or Lark call of a bound chat's Worker, or of any Agent of a
   # `privacy` Group, runs only through the Worker's own connect
   # (`SalixStore.PrivacyCftBindings.worker_scope/1`), and only:
   #
@@ -740,8 +756,8 @@ defmodule SalixIM.Provider do
     end
   end
 
-  # A privacy Group has only Feishu and Lark connects; its Worker calls no
-  # other provider.
+  # A bound chat's Worker calls no provider but Feishu and Lark. A Telegram
+  # chat's answers leave through its Task, never through a tool.
   defp privacy_connect(%{agent: %{"purpose" => @privacy_purpose}}, _connect, _provider, api, _),
     do: privacy_refused(api)
 
@@ -984,6 +1000,16 @@ defmodule SalixIM.Provider do
       id -> Map.put(scope, :tool_call_id, id)
     end
   end
+
+  @doc false
+  def put_scope_intelligent_ui_enabled(scope, tool_context) when is_map(tool_context) do
+    case Map.fetch(tool_context, "intelligent_ui_enabled") do
+      {:ok, v} when is_boolean(v) -> Map.put(scope, :intelligent_ui_enabled, v)
+      _ -> scope
+    end
+  end
+
+  def put_scope_intelligent_ui_enabled(scope, _tool_context), do: scope
 
   defp log_operation_start(scope, provider, api, connect_id) do
     Logger.info(fn ->

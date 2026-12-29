@@ -1,4 +1,4 @@
-import type { BillingSummary } from "@comma/core/contract";
+import { teamExhaustion, type BillingSummary } from "@comma/core/contract";
 import type { CreditExhaustionScope } from "@comma/core/chat";
 import { messages, type CommaLocale } from "@comma/i18n";
 import { toast } from "@comma/ui/components/toast";
@@ -15,19 +15,7 @@ export type CreditsStopContext = {
 export function inferExhaustionScopeFromSummary(
   summary?: BillingSummary | null
 ): CreditExhaustionScope | undefined {
-  const pool = summary?.team_pool;
-  if (!pool || pool.status === "suspended") return undefined;
-  if (
-    typeof pool.pool_remaining_credits === "number" &&
-    pool.pool_remaining_credits <= 0
-  )
-    return "team_pool_exhausted";
-  if (
-    typeof pool.member_remaining_credits === "number" &&
-    pool.member_remaining_credits <= 0
-  )
-    return "team_member_cap";
-  return undefined;
+  return summary ? teamExhaustion(summary) : undefined;
 }
 
 export function resolveCreditsStopCopy(
@@ -42,7 +30,7 @@ export function resolveCreditsStopCopy(
       actionLabel: messages.chat_view_usage(undefined, { locale }),
     };
   }
-  if (scope === "team_pool_exhausted") {
+  if (scope === "team_pool_exhausted" || scope === "org_spend_cap_exceeded") {
     return {
       title: messages.billing_team_pool_exhausted_title(undefined, { locale }),
       detail: messages.billing_team_pool_exhausted_detail(undefined, { locale }),

@@ -1135,3 +1135,526 @@ fi
         assert_eq!(station.started().len(), 5);
     }
 }
+
+/// A stand-in for the Pion station. It answers the launcher's --version; run, it is fixtures/main.js under Pion's name
+/// (kept beside the release and run by $STAND_IN_NODE, which the launcher knows nothing of), unless $HOME/pion-crashes
+/// is there: then it exits 1 at once. Each probe and each run of it is written down.
+const PION: &str = r#"if [ "$1" = --version ]; then
+  echo probe >> "$HOME/pion-probes"
+  echo comma-station-pion 1 roles:full commands:run
+  exit 0
+fi
+echo $$ >> "$HOME/pion-ran"
+[ -e "$HOME/pion-crashes" ] && exit 1
+exec "$STAND_IN_NODE" "$HOME/stand-in.js" "$@""#;
+
+impl Station {
+    /// A release that has PION as its Pion station, beside Node.
+    fn with_pion(name: &str) -> Station {
+        let station = Station::new(name);
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/main.js"), station.dir.join("stand-in.js")).unwrap();
+        // What the launcher is given for Node once the release has none: a run of it is written down.
+        station.script(r#"echo "$@" >> "$HOME/node-ran"
+exit 1"#);
+        std::fs::rename(station.pion(), station.dir.join("node-trap")).unwrap();
+        station.script(PION);
+        station
+    }
+
+    /// Takes Node out of the release: Pion is alone in it.
+    fn remove_node(&self) {
+        std::fs::remove_file(self.app.join("station/main.js")).unwrap();
+    }
+
+    /// The launcher for `with_pion`'s release. Where the release has no Node, $COMMA_STATION_NODE is the trap: a
+    /// launcher that starts Node anyhow is seen (`node_ran`).
+    fn pion_command(&self, times: &str) -> Command {
+        let mut command = self.command(times);
+        command.env("STAND_IN_NODE", node());
+        if !self.app.join("station/main.js").exists() {
+            command.env("COMMA_STATION_NODE", self.dir.join("node-trap"));
+        }
+        command
+    }
+
+    fn start_pion(&mut self, times: &str) {
+        let child = spawn(self.pion_command(times).args(self.run_args()));
+        self.launcher = Some(child);
+    }
+
+    fn node_ran(&self) -> bool {
+        self.dir.join("node-ran").exists()
+    }
+
+    /// The pids PION ran as, in order.
+    fn pion_ran(&self) -> Vec<i32> {
+        std::fs::read_to_string(self.dir.join("pion-ran")).unwrap_or_default().lines().map(|pid| pid.parse().unwrap()).collect()
+    }
+
+    fn pion_looked_at(&self) -> bool {
+        self.dir.join("pion-probes").exists() || !self.pion_ran().is_empty()
+    }
+
+    /// As `until`, for what a launcher that runs on does: its exit before that fails the test.
+    fn before_exit<T>(&mut self, what: &str, mut f: impl FnMut(&mut Station) -> Option<T>) -> T {
+        let got = self.until(what, |station| match f(station) {
+            Some(got) => Some(Ok(got)),
+            None => station.launcher.as_mut().unwrap().try_wait().unwrap().map(Err),
+        });
+        got.unwrap_or_else(|status| panic!("the launcher exited ({status}) before {what}"))
+    }
+}
+
+/// The pid of the `nth` station that has taken over, as the launcher logged it.
+fn taken_over(station: &Station, nth: usize) -> Option<i32> {
+    let log = std::fs::read_to_string(station.dir.join("launcher.log")).ok()?;
+    log.lines().filter_map(|l| l.strip_suffix(" has taken over")?.split_whitespace().last()?.parse().ok()).nth(nth)
+}
+
+#[test]
+fn a_release_with_node_and_pion_starts_node_when_no_engine_is_asked_for() {
+    let mut station = Station::with_pion("both");
+    station.start_pion(QUICK);
+    station.up();
+    station.check_node();
+    assert!(!station.pion_looked_at(), "Pion is not looked at");
+    station.stop();
+}
+
+#[test]
+fn a_release_without_node_runs_pion_whatever_engine_is_asked_for() {
+    for (i, (config, env, strict)) in [("", "", ""), ("node", "", ""), ("", "node", "1")].iter().enumerate() {
+        let mut station = Station::with_pion(&format!("alone-{i}"));
+        station.remove_node();
+        if !config.is_empty() {
+            station.engine(config);
+        }
+        let child = spawn(station.pion_command(QUICK).env("COMMA_STATION_ENGINE", env).env("COMMA_STATION_ENGINE_STRICT", strict).args(station.run_args()));
+        station.launcher = Some(child);
+        station.up();
+        let serving = answered_by(station.admin());
+        assert_eq!(station.pion_ran(), [serving], "Pion serves");
+        assert_eq!(station.started(), [serving]);
+        station.stop();
+        assert!(!station.node_ran(), "no Node was started");
+        assert!(station.file(BREAKER).is_none());
+    }
+}
+
+#[test]
+fn a_release_without_node_does_not_fall_back_when_pion_does_not_start() {
+    for (i, pion) in ["echo malformed", "echo comma-station-pion 1 roles:full commands:runner", "exit 1"].iter().enumerate() {
+        let mut station = Station::with_pion(&format!("alone-bad-{i}"));
+        station.remove_node();
+        station.script(pion);
+        station.engine("pion");
+        station.start_pion(QUICK);
+        assert_eq!(station.wait().code(), Some(1));
+        assert!(!station.node_ran(), "no Node was started");
+        assert!(station.started().is_empty() && station.station_json().is_none());
+        assert!(station.file(BREAKER).is_none());
+        // What did not start is said to be Pion.
+        let log = std::fs::read_to_string(station.dir.join("launcher.log")).unwrap();
+        assert!(log.contains(&format!("{} did not start: ", station.pion().display())), "{log}");
+    }
+}
+
+#[test]
+fn a_release_without_node_starts_no_node_when_its_pion_goes_away_while_it_runs() {
+    for link in [false, true] {
+        let mut station = Station::with_pion(if link { "alone-unlinked" } else { "alone-moved" });
+        station.remove_node();
+        // Where the Pion station is when it is not in the release: the release has it by a link from the start, or it
+        // is moved there later (an update takes it out before the next one is in).
+        let kept = station.dir.join("pion-kept");
+        if link {
+            std::fs::rename(station.pion(), &kept).unwrap();
+            std::os::unix::fs::symlink(&kept, station.pion()).unwrap();
+        }
+        let child = spawn(station.pion_command(QUICK).env("COMMA_STATION_ENGINE", "node").args(station.run_args()));
+        station.launcher = Some(child);
+        let serving = station.before_exit("Pion took over", |s| taken_over(s, 0));
+        assert_eq!(station.pion_ran(), [serving], "Pion serves");
+        // Pion goes away while it serves, and a breaker's record is there (it goes although Pion cannot be looked at).
+        std::fs::write(station.data.join("run").join(BREAKER), r#"{"pionStamp":"gone","fallbackEngine":"node"}"#).unwrap();
+        if link {
+            std::fs::remove_file(&kept).unwrap();
+        } else {
+            std::fs::rename(station.pion(), &kept).unwrap();
+        }
+        // SAFETY: only this generation of the test's own station.
+        assert_eq!(unsafe { libc::kill(serving, libc::SIGKILL) }, 0);
+        // Nothing can be started: the launcher gives up, as after any five starts in a row that fail.
+        assert_eq!(station.wait().code(), Some(1));
+        assert!(!station.node_ran(), "no Node was started");
+        assert_eq!(station.pion_ran(), [serving], "nor Pion again");
+        assert!(station.file(BREAKER).is_none(), "the record of a switch to Node is gone");
+        let log = std::fs::read_to_string(station.dir.join("launcher.log")).unwrap();
+        assert!(log.contains(&format!("{} did not start: ", station.pion().display())), "{log}");
+        assert!(log.contains("this release has no Node station to fall back to"), "{log}");
+    }
+}
+
+#[test]
+fn a_release_without_node_stays_with_pion_after_three_crashes() {
+    let mut station = Station::with_pion("alone-crashes");
+    station.remove_node();
+    station.engine("pion");
+    station.start_pion(QUICK);
+    for crash in 0..4 {
+        let serving = station.before_exit("Pion took over", |s| taken_over(s, crash));
+        assert_eq!(answered_by(station.admin()), serving);
+        assert_eq!(station.pion_ran().last(), Some(&serving), "Pion serves");
+        if crash < 3 {
+            // SAFETY: only this generation of the test's own station.
+            assert_eq!(unsafe { libc::kill(serving, libc::SIGKILL) }, 0);
+        }
+    }
+    assert_eq!(station.pion_ran().len(), 4);
+    assert!(station.file(BREAKER).is_none(), "no breaker: there is no Node to switch to");
+    station.stop();
+    assert!(!station.node_ran(), "no Node was started");
+}
+
+#[test]
+fn a_breaker_from_when_the_release_had_node_does_not_hold_pion_back_once_node_is_gone() {
+    let mut station = Station::with_pion("alone-latched");
+    station.engine("pion");
+    // With Node in the release, as before: Pion's third crash opens the breaker, and Node serves.
+    std::fs::write(station.dir.join("pion-crashes"), "").unwrap();
+    station.start_pion(QUICK);
+    let node = station.before_exit("Node took over", |s| taken_over(s, 0));
+    assert_eq!(answered_by(station.admin()), node);
+    assert_eq!(station.pion_ran().len(), 3);
+    assert!(!station.pion_ran().contains(&node), "Node serves");
+    let record: Value = serde_json::from_str(&station.file(BREAKER).unwrap()).unwrap();
+    assert_eq!(record["fallbackEngine"], "node");
+    station.stop();
+    assert!(station.file(BREAKER).is_some(), "the breaker stays open over a restart");
+    // The same Pion, crashing no more, alone in the release: the second to take over, after that Node.
+    std::fs::remove_file(station.dir.join("pion-crashes")).unwrap();
+    station.remove_node();
+    station.start_pion(QUICK);
+    let serving = station.before_exit("Pion took over", |s| taken_over(s, 1));
+    assert_eq!(station.pion_ran().len(), 4);
+    assert_eq!(station.pion_ran().last(), Some(&serving), "Pion serves");
+    assert!(station.file(BREAKER).is_none(), "the record of a switch to Node is gone with Node");
+    station.stop();
+    assert!(!station.node_ran(), "no Node was started");
+}
+
+#[test]
+fn in_a_release_without_node_the_commands_pion_does_not_have_say_so() {
+    let station = Station::with_pion("alone-commands");
+    station.remove_node();
+    for name in ["enroll", "status", "id", "channel", "comma-client", "computer-use"] {
+        let args = [name, "--app", station.app.to_str().unwrap(), "--data", station.data.to_str().unwrap()];
+        let out = output(station.pion_command("").args(args).stdout(Stdio::piped()).stderr(Stdio::piped()));
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{name}: {said}");
+        assert!(out.stdout.is_empty(), "{name}");
+        assert!(said.starts_with(&format!("comma-station {name}: not available")) && said.contains("Pion"), "{said}");
+    }
+    assert!(!station.node_ran(), "no Node was started");
+    assert!(station.pion_ran().is_empty(), "nor Pion ran");
+}
+
+const PION_CLI: &str = r#"if [ "$1" = --version ]; then
+  echo probe >> "$HOME/pion-probes"
+  echo comma-station-pion 1 roles:full commands:run,enroll,status,id,channel,comma-client,computer-use
+  exit 0
+fi
+echo $$ >> "$HOME/pion-ran"
+printf '%s\n' "$@"
+exit 42"#;
+
+#[test]
+fn cli_commands_default_to_node_without_probing_pion() {
+    for (suffix, engine_cfg) in [("unset", None), ("node", Some("node"))] {
+        let station = Station::with_pion(&format!("cli-default-{suffix}"));
+        station.script(PION_CLI);
+        if let Some(cfg) = engine_cfg {
+            station.engine(cfg);
+        }
+        let args = ["status", "--app", station.app.to_str().unwrap(), "--data", station.data.to_str().unwrap(), "--json"];
+        let out = output(station.pion_command("").args(args).stdout(Stdio::piped()).stderr(Stdio::piped()));
+        assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(said["args"], serde_json::json!(args));
+        assert!(!station.pion_looked_at(), "Node default must not spawn Pion --version");
+    }
+}
+
+#[test]
+fn cli_commands_route_to_pion_when_selected_and_supported() {
+    let station = Station::with_pion("cli-pion-env");
+    station.script(PION_CLI);
+    let cases: [&[&str]; 6] = [
+        &["enroll", "https://salix.test", "tok-123", "--json"],
+        &["status", "--json"],
+        &["id"],
+        &["channel", "beta"],
+        &["comma-client", "send", "--msg", "hi"],
+        &["computer-use", "check", "--flag"],
+    ];
+    for case in cases {
+        let mut args: Vec<String> = case.iter().map(|s| (*s).to_owned()).collect();
+        args.extend(["--app".into(), station.app.to_str().unwrap().into(), "--data".into(), station.data.to_str().unwrap().into()]);
+        let out = output(
+            station
+                .pion_command("")
+                .env("COMMA_STATION_NODE", station.dir.join("node-trap"))
+                .env("COMMA_STATION_ENGINE", "pion")
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+        assert_eq!(out.status.code(), Some(42), "case {case:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(got, args, "all raw arguments must pass through unchanged");
+    }
+    assert!(!station.node_ran(), "node-trap must not be invoked");
+
+    // Also works via config.json {"engine":"pion"} and $COMMA_STATION_PION override.
+    let cfg_station = Station::with_pion("cli-pion-cfg");
+    cfg_station.engine("pion");
+    cfg_station.script(PION_CLI);
+    let override_bin = cfg_station.dir.join("custom-pion");
+    std::fs::rename(cfg_station.pion(), &override_bin).unwrap();
+    let args = ["status", "--app", cfg_station.app.to_str().unwrap(), "--data", cfg_station.data.to_str().unwrap(), "--json"];
+    let out = output(
+        cfg_station
+            .pion_command("")
+            .env("COMMA_STATION_NODE", cfg_station.dir.join("node-trap"))
+            .env("COMMA_STATION_PION", &override_bin)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    assert_eq!(out.status.code(), Some(42), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let got: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
+    assert_eq!(got, args);
+    assert!(!cfg_station.node_ran(), "node-trap must not be invoked");
+}
+
+#[test]
+fn cli_commands_fallback_and_strict_when_pion_unavailable_or_unsupported() {
+    // 1. Legacy Pion advertising only `commands:run`, missing Pion binary, and failing probe.
+    for (name, script) in [("old-pion", Some(PION)), ("missing-pion", None), ("bad-probe", Some("exit 1"))] {
+        let station = Station::with_pion(&format!("cli-fb-{name}"));
+        match script {
+            Some(body) => station.script(body),
+            None => std::fs::remove_file(station.pion()).unwrap(),
+        }
+        let args = ["status", "--app", station.app.to_str().unwrap(), "--data", station.data.to_str().unwrap()];
+        // Non-strict falls back to Node with a warning on stderr.
+        let out = output(
+            station
+                .pion_command("")
+                .env("COMMA_STATION_ENGINE", "pion")
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+        assert_eq!(out.status.code(), Some(7), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(said["args"], serde_json::json!(args));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("falling back to Node"), "{name}");
+
+        // Strict exits 2 and never runs Node.
+        let out = output(
+            station
+                .pion_command("")
+                .env("COMMA_STATION_NODE", station.dir.join("node-trap"))
+                .env("COMMA_STATION_ENGINE", "pion")
+                .env("COMMA_STATION_ENGINE_STRICT", "1")
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+        assert_eq!(out.status.code(), Some(2), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stdout.is_empty(), "{name}");
+        assert!(!station.node_ran(), "{name}: strict must not start Node");
+    }
+
+    // 2. Invalid engine value in config.json: never echoed in either non-strict or strict mode.
+    let station = Station::with_pion("cli-fb-invalid-cfg");
+    station.engine("private-invalid-engine");
+    let args = ["status", "--app", station.app.to_str().unwrap(), "--data", station.data.to_str().unwrap()];
+    let out = output(station.pion_command("").args(args).stdout(Stdio::piped()).stderr(Stdio::piped()));
+    assert_eq!(out.status.code(), Some(7));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("engine must") && !err.contains("private-invalid-engine"), "{err}");
+
+    let out = output(
+        station
+            .pion_command("")
+            .env("COMMA_STATION_NODE", station.dir.join("node-trap"))
+            .env("COMMA_STATION_ENGINE_STRICT", "1")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("engine must") && !err.contains("private-invalid-engine"), "{err}");
+    assert!(!station.node_ran(), "strict must not start Node");
+}
+
+#[test]
+fn pion_only_cli_commands_run_pion_when_supported_and_reject_when_missing() {
+    let station = Station::with_pion("cli-pion-only");
+    station.remove_node();
+    station.script(PION_CLI);
+    // Even if engine=node is configured, pion_only routes supported CLI commands to Pion without looking for Node.
+    station.engine("node");
+    for name in ["enroll", "status", "id", "channel", "comma-client", "computer-use"] {
+        let args = [name, "--app", station.app.to_str().unwrap(), "--data", station.data.to_str().unwrap(), "--extra"];
+        let out = output(station.pion_command("").args(args).stdout(Stdio::piped()).stderr(Stdio::piped()));
+        assert_eq!(out.status.code(), Some(42), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(got, args);
+    }
+    assert!(!station.node_ran(), "no Node was started");
+
+    // When Pion only advertises `commands:run`, pion_only exits 2 and never runs Node.
+    station.script(PION);
+    let args = ["status", "--app", station.app.to_str().unwrap(), "--data", station.data.to_str().unwrap()];
+    let out = output(station.pion_command("").args(args).stdout(Stdio::piped()).stderr(Stdio::piped()));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(out.stdout.is_empty());
+    assert!(err.starts_with("comma-station status: not available"), "{err}");
+    assert!(!station.node_ran(), "no Node was started");
+}
+
+#[test]
+fn cli_commands_do_not_migrate_ember_data_dir() {
+    let station = Station::with_pion("cli-no-migrate");
+    station.script(PION_CLI);
+    let ember = station.dir.join(".ember");
+    let comma_station = station.dir.join(".comma-station");
+    std::fs::create_dir_all(&ember).unwrap();
+    std::fs::write(ember.join("config.json"), r#"{"engine":"node"}"#).unwrap();
+
+    // Node configured in ~/.ember: runs Node with zero Pion probe and leaves ~/.ember untouched.
+    let args = ["status", "--app", station.app.to_str().unwrap()];
+    let out = output(station.pion_command("").args(args).stdout(Stdio::piped()).stderr(Stdio::piped()));
+    assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!station.pion_looked_at(), "Node default must not probe Pion");
+    let meta = std::fs::symlink_metadata(&ember).unwrap();
+    assert!(meta.is_dir() && !meta.file_type().is_symlink(), ".ember must remain a real directory");
+    assert!(!comma_station.exists(), ".comma-station must not be created");
+
+    // Pion configured in ~/.ember: routes to Pion and still leaves ~/.ember untouched.
+    std::fs::write(ember.join("config.json"), r#"{"engine":"pion"}"#).unwrap();
+    let out = output(
+        station
+            .pion_command("")
+            .env("COMMA_STATION_NODE", station.dir.join("node-trap"))
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    assert_eq!(out.status.code(), Some(42), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!station.node_ran(), "node-trap must not be invoked");
+    let meta = std::fs::symlink_metadata(&ember).unwrap();
+    assert!(meta.is_dir() && !meta.file_type().is_symlink(), ".ember must remain a real directory");
+    assert!(!comma_station.exists(), ".comma-station must not be created");
+}
+
+#[test]
+fn cli_commands_ignore_empty_data_and_app_flags_for_engine_selection() {
+    let station = Station::with_pion("cli-empty-flags");
+    station.script(PION_CLI);
+    station.engine("node");
+    let cwd = station.dir.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("config.json"), r#"{"engine":"pion"}"#).unwrap();
+
+    // Empty `--data ""` must fall back to COMMA_STATION_DATA (node), not cwd/config.json (pion),
+    // while still forwarding the raw `--data ""` to the child process.
+    let args = ["status", "--app", station.app.to_str().unwrap(), "--data", ""];
+    let out = output(
+        station
+            .pion_command("")
+            .current_dir(&cwd)
+            .env("COMMA_STATION_DATA", &station.data)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["args"], serde_json::json!(args));
+    assert!(!station.pion_looked_at(), "empty --data must not read cwd/config.json");
+
+    // Empty `--app ""` falls back to app_of_this_binary.
+    let installed = station.app.join("mesh/target/release/comma-station");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::copy(launcher(), &installed).unwrap();
+    let app_args = ["status", "--app", "", "--data", station.data.to_str().unwrap()];
+    let out = output(
+        Command::new(&installed)
+            .env_clear()
+            .env("HOME", &station.dir)
+            .env("PATH", "/usr/bin:/bin")
+            .env("COMMA_STATION_NODE", node())
+            .args(app_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["args"], serde_json::json!(app_args));
+    assert!(!station.pion_looked_at());
+}
+
+#[test]
+fn without_app_the_release_is_found_above_the_binary_with_node_or_with_pion_alone() {
+    let station = Station::with_pion("above");
+    // The launcher where a release has it.
+    let installed = station.app.join("mesh/target/release/comma-station");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::copy(launcher(), &installed).unwrap();
+    let status = |node: &Path| {
+        output(Command::new(&installed).env_clear().env("HOME", &station.dir).env("PATH", "/usr/bin:/bin").env("COMMA_STATION_NODE", node).arg("status").stdin(Stdio::null()))
+    };
+    // With Node: found by the station's script, and the command is Node's as before.
+    let out = status(Path::new(&node()));
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["args"], serde_json::json!(["status"]));
+    // With Pion alone: found by the Pion station, which has no such command.
+    station.remove_node();
+    let out = status(&station.dir.join("node-trap"));
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.starts_with("comma-station status: not available"), "{said}");
+    assert!(!station.node_ran(), "no Node was started");
+}
+
+#[test]
+#[ignore = "requires E1_BIN"]
+fn real_pion_alone_in_the_release_serves_and_is_started_again() {
+    let mut station = Station::with_pion("real-alone");
+    // The built station in the stand-in's place: a new file, as real_station's is.
+    std::fs::remove_file(station.pion()).unwrap();
+    std::fs::copy(std::env::var_os("E1_BIN").expect("set E1_BIN to the built station"), station.pion()).unwrap();
+    station.remove_node();
+    station.start_pion(QUICK);
+    assert_eq!(station.up()["version"], "0.1.0");
+    for crash in 0..4 {
+        let pid = station.before_exit("Pion took over", |s| taken_over(s, crash));
+        assert!(health(&station, "Host: localhost").starts_with("HTTP/1.1 200"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(std::fs::read_link(format!("/proc/{pid}/exe")).unwrap(), station.pion().canonicalize().unwrap());
+        if crash < 3 {
+            // SAFETY: only this generation of the test's own station.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        }
+    }
+    assert!(station.file(BREAKER).is_none(), "no breaker: there is no Node to switch to");
+    station.stop();
+    assert!(!station.node_ran(), "no Node was started");
+}

@@ -11,7 +11,9 @@ defmodule SalixAgent.Models do
 
   The catalog is platform data. `scripts/generate-model-catalog.mjs` reads the
   committed models.dev snapshot with Cue-owned source mappings and subscription limits.
-  It holds no tenant data and no credentials.
+  A model with context price tiers has a `context_threshold_tokens` field for
+  the first price break. The full list of price tiers remains in `price_tiers`.
+  The catalog holds no tenant data and no credentials.
   """
 
   @path Path.expand("../../priv/model_catalog.json", __DIR__)
@@ -41,7 +43,11 @@ defmodule SalixAgent.Models do
     for model <- @list,
         {source, %{"model" => request}} <-
           Map.to_list(model["routes"]) ++ Map.to_list(model["listed_routes"] || %{}),
-        reduce: %{} do
+        # Historical production GLM-5.2 routes use the Fireworks request ID.
+        reduce: %{
+          {"openai", "accounts/fireworks/models/glm-5p2"} => "glm-5-2",
+          {"fireworks", "accounts/fireworks/models/glm-5p2"} => "glm-5-2"
+        } do
       acc ->
         key = {source, String.downcase(request)}
         id = model["id"]

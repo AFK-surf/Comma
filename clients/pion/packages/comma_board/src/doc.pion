@@ -130,6 +130,7 @@ pub struct PendingTask {
   pub status : String
   pub prompt : Option[String]
   pub error : Option[String]
+  pub source_cropped : Bool
 }
 
 ///|
@@ -228,6 +229,7 @@ pub struct BoardNode {
   pub video : Option[BoardVideoMeta]
   pub lineage : BoardLineage
   pub pending_task : Option[PendingTask]
+  pub source_file_path : Option[String]
   pub updated_at_ms : Int64
   pub hlc : String
   pub field_hlcs : Array[(String, String)]
@@ -269,6 +271,7 @@ pub fn BoardNode::new_image(
     video: None,
     lineage: BoardLineage::empty(),
     pending_task: None,
+    source_file_path: None,
     updated_at_ms,
     hlc: "",
     field_hlcs: [],
@@ -307,6 +310,7 @@ pub fn BoardNode::new_video(
     video: Some(video),
     lineage: BoardLineage::empty(),
     pending_task: None,
+    source_file_path: None,
     updated_at_ms,
     hlc: "",
     field_hlcs: [],
@@ -769,14 +773,19 @@ pub fn encode_node_json(n : BoardNode) -> json::Json {
     ("prompt", opt_str_json(n.lineage.prompt)),
   ])
   let pending = match n.pending_task {
-    Some(pt) =>
-    json::Json::obj([
-      ("task_id", json::Json::Str(pt.task_id)),
-      ("action", json::Json::Str(pt.action)),
-      ("status", json::Json::Str(pt.status)),
-      ("prompt", opt_str_json(pt.prompt)),
-      ("error", opt_str_json(pt.error)),
-    ])
+    Some(pt) => {
+      let pt_fields : Array[(String, json::Json)] = [
+        ("task_id", json::Json::Str(pt.task_id)),
+        ("action", json::Json::Str(pt.action)),
+        ("status", json::Json::Str(pt.status)),
+        ("prompt", opt_str_json(pt.prompt)),
+        ("error", opt_str_json(pt.error)),
+      ]
+      if pt.source_cropped {
+        pt_fields.push(("source_cropped", json::Json::Bool(true)))
+      }
+      json::Json::obj(pt_fields)
+    }
     None => json::Json::Null
   }
   let fields : Array[(String, json::Json)] = [
@@ -797,6 +806,10 @@ pub fn encode_node_json(n : BoardNode) -> json::Json {
     ("pending_task", pending),
     ("updated_at_ms", json::Json::Int(n.updated_at_ms)),
   ]
+  match n.source_file_path {
+    Some(sfp) if sfp != "" => fields.push(("source_file_path", json::Json::Str(sfp)))
+    _ => ()
+  }
   match n.video {
     Some(v) =>
       fields.push((
@@ -976,6 +989,7 @@ pub fn decode_node_json(v : json::Json) -> Result[BoardNode, String] {
             status: j_str(pt, "status", "running"),
             prompt: j_opt_str(pt, "prompt"),
             error: j_opt_str(pt, "error"),
+            source_cropped: j_bool(pt, "source_cropped", false),
           })
         }
       }
@@ -1054,6 +1068,7 @@ pub fn decode_node_json(v : json::Json) -> Result[BoardNode, String] {
     video,
     lineage,
     pending_task,
+    source_file_path: j_opt_str(v, "source_file_path"),
     updated_at_ms: j_i64(v, "updated_at_ms", 0L),
     hlc: j_str(v, "hlc", ""),
     field_hlcs,
@@ -1381,6 +1396,7 @@ pub fn stamp_node_field_hlcs(before : Option[BoardNode], after : BoardNode, hlc 
       if after.video != bn.video { m.set("video", hlc) }
       if after.lineage != bn.lineage { m.set("lineage", hlc) }
       if after.pending_task != bn.pending_task { m.set("pending_task", hlc) }
+      if after.source_file_path != bn.source_file_path { m.set("source_file_path", hlc) }
       let out : Array[(String, String)] = []
       for k in m.keys() {
         match m.get(k) {
@@ -1423,6 +1439,7 @@ fn merge_two_nodes(ln : BoardNode, rn : BoardNode) -> BoardNode {
     video: if pick_local("video") { ln.video } else { rn.video },
     lineage: if pick_local("lineage") { ln.lineage } else { rn.lineage },
     pending_task: if pick_local("pending_task") { ln.pending_task } else { rn.pending_task },
+    source_file_path: if pick_local("source_file_path") { ln.source_file_path } else { rn.source_file_path },
     updated_at_ms: if ln.updated_at_ms >= rn.updated_at_ms { ln.updated_at_ms } else { rn.updated_at_ms },
     hlc: merged_hlc,
     field_hlcs: merged_fh,

@@ -509,12 +509,14 @@ defmodule SalixAgent.SkillProjection do
       end)
 
     skills = Enum.sort_by(skills, &{layer_order(&1["layer"]), &1["skill_id"] || ""})
-    index_body = render_index(skills)
+    index_body = render_index(skills, ctx)
 
     paths =
       skills
       |> Enum.reduce(%{@index_path => %{"kind" => "index", "body" => index_body}}, fn skill,
                                                                                       acc ->
+        editable? = SkillStore.editable_by_agent?(skill, ctx)
+
         skill["files"]
         |> Enum.reduce(acc, fn {rel_path, entry}, acc ->
           # A path names its skill, not a copy of it: copying the projection
@@ -523,7 +525,7 @@ defmodule SalixAgent.SkillProjection do
             :builtin_package? => skill[:builtin_package?],
             "kind" => "file",
             "skill_id" => skill["skill_id"],
-            "editable" => skill["editable"] == true,
+            "editable" => editable?,
             "rel_path" => rel_path,
             "entry" => entry
           })
@@ -545,7 +547,7 @@ defmodule SalixAgent.SkillProjection do
   defp layer_order("agent"), do: 3
   defp layer_order(_), do: 4
 
-  defp render_index([]) do
+  defp render_index([], _ctx) do
     """
     # Skills
 
@@ -554,7 +556,7 @@ defmodule SalixAgent.SkillProjection do
     |> String.trim()
   end
 
-  defp render_index(skills) do
+  defp render_index(skills, ctx) do
     [
       "# Skills",
       "",
@@ -575,7 +577,7 @@ defmodule SalixAgent.SkillProjection do
           "- skill_id: #{skill["skill_id"]}",
           "- description: #{skill["description"]}",
           "- layer: #{skill["layer"]}",
-          "- editable: #{skill["editable"] == true}",
+          "- editable: #{SkillStore.editable_by_agent?(skill, ctx)}",
           "- location: #{skill_path(skill["skill_id"], "SKILL.md")}",
           resource_paths_section(skill, resource_paths)
         ]

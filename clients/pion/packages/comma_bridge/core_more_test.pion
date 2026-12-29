@@ -343,6 +343,7 @@ test "P-491 a failed row does not consume the final local restore slot" {
 
 test "local files: a message full of uploads takes files from this computer still, and gets back those it had" {
   let r = signed_in()
+  r.b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
   let pasted : Array[(String, String, Bytes)] = []
   for i in 0..<comma_app_state::ATTACHMENTS_MAX { pasted.push(("u" + i.to_string(), "u" + i.to_string() + ".txt", "x".to_bytes())) }
   r.b.attach("home", pasted, false)

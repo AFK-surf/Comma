@@ -19,6 +19,11 @@ import {
   useChatSidebar,
 } from "../../chat-sidebar/ChatSidebarContext";
 import {
+  RouterChatFloatingProvider,
+  useOptionalRouterChatFloatingActions,
+  useOptionalRouterChatFloatingState,
+} from "../../router-floating/RouterChatFloatingContext";
+import {
   ConversationView,
   type ConversationViewActions,
 } from "../../chat/conversation/ConversationView";
@@ -36,6 +41,26 @@ afterEach(() => {
     defaultConversationBoardId("cnv_target_task")
   );
 });
+
+function FloatingRouterObserver() {
+  const floatingActions = useOptionalRouterChatFloatingActions();
+  const floatingState = useOptionalRouterChatFloatingState();
+  return (
+    <div>
+      <button
+        data-testid="open-floating-router-btn"
+        onClick={() => floatingActions?.open({ focus: false })}
+        type="button"
+      >
+        Open Floating Router
+      </button>
+      <div
+        data-testid="floating-router-open-state"
+        data-open={String(floatingState?.isOpen ?? false)}
+      />
+    </div>
+  );
+}
 
 describe("ConversationView Router Chat -> Open in Whiteboard", () => {
   it("opens the target Task's whiteboard, navigates to /tasks/..., and enqueues with source_blob_uuid", async () => {
@@ -273,6 +298,224 @@ describe("ConversationView Router Chat -> Open in Whiteboard", () => {
       expect(pinnedRequests).toHaveLength(1);
     } finally {
       unsub();
+      if (origCreateImageBitmap) {
+        vi.stubGlobal("createImageBitmap", origCreateImageBitmap);
+      } else {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  it("closes the Floating Router window when Open in Whiteboard redirects to the target Task", async () => {
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    vi.stubGlobal("createImageBitmap", async () => ({
+      width: 800,
+      height: 600,
+      close: () => {},
+    }));
+    const scripted = createScriptedCore({
+      calls: (name) => {
+        if (name === "whiteboard.pinAttachment") {
+          return {
+            path: `/uploads/${"b".repeat(22)}-from-floating-router.png`,
+            name: "from-floating-router.png",
+            size: 128,
+          };
+        }
+        if (name === "whiteboard.readFile" || name === "files.read") {
+          return {
+            bytes: new Uint8Array([137, 80, 78, 71]),
+            type: "image/png",
+          };
+        }
+        return null;
+      },
+    });
+
+    const messages: ChatMessage[] = [
+      {
+        messageId: "msg_user_1",
+        seq: 1,
+        role: "user",
+        text: "Generate a poster",
+        attachments: [],
+        delivery: "sent",
+        refs: [],
+        source: "server",
+      },
+      {
+        messageId: "msg_task_announce",
+        seq: 2,
+        role: "assistant",
+        text: "Started task",
+        attachments: [],
+        delivery: "sent",
+        refs: [
+          {
+            kind: "agent_task",
+            conversationId: "cnv_target_task",
+            groupId: "grp_home",
+            title: "Poster Task",
+          },
+        ],
+        source: "server",
+      },
+      {
+        messageId: "msg_router_img",
+        seq: 3,
+        role: "assistant",
+        text: "Here is your poster",
+        attachments: [
+          {
+            blockType: "image",
+            attachmentIndex: 0,
+            fileName: "poster.png",
+            mimeType: "image/png",
+            blobRef: {
+              kind: "blob",
+              hash: "sha256:router-poster-floating",
+              size: 128,
+              uuid: "blob-router-poster-floating",
+            },
+          },
+        ],
+        delivery: "sent",
+        refs: [],
+        source: "server",
+      },
+    ] as ChatMessage[];
+
+    const state: ConversationChannelState = {
+      conversation: {
+        id: "cnv_router_home",
+        group_id: "grp_home",
+        kind: "user_chat",
+        title: "Home",
+        status: "running",
+      } as ConversationChannelState["conversation"],
+      draft: "",
+      draftAttachments: [],
+      hasMore: false,
+      loadingMore: false,
+      messages,
+      serverMessages: messages,
+      pending: [],
+      reply: {
+        coming: false,
+        thinking: false,
+        streaming: false,
+        working: false,
+        failed: false,
+        timedOut: false,
+      },
+      assistantDraft: null,
+      awaitingReply: false,
+      awaitingTimedOut: false,
+      participantStatus: null,
+      status: "ready",
+      taskTurnFailed: null,
+    } as unknown as ConversationChannelState;
+
+    const actions = {
+      attachConversationFiles: vi.fn(),
+      attachFiles: vi.fn(),
+      attachLocalPaths: vi.fn(),
+      cancelPending: vi.fn(),
+      clearDraft: vi.fn(),
+      loadMore: vi.fn(),
+      previewLocalFile: vi.fn(async () => ({
+        release: () => {},
+        url: "data:image/png;base64,iVBORw0KGgo=",
+      })),
+      retryPending: vi.fn(),
+      send: vi.fn(),
+      setDraft: vi.fn(),
+      setTaskLabels: vi.fn(),
+      setTaskRun: vi.fn(),
+      setTaskStatus: vi.fn(),
+      stop: vi.fn(),
+    } as unknown as ConversationViewActions;
+
+    const rootRoute = createRootRoute({
+      component: () => (
+        <>
+          <FloatingRouterObserver />
+          <Outlet />
+        </>
+      ),
+    });
+    const inboxRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/inbox",
+      component: () => (
+        <ConversationView
+          actions={actions}
+          conversationId="cnv_router_home"
+          draftSource={fixedDraftSource("")}
+          groupId="grp_home"
+          live
+          state={state}
+          variant="home"
+          workspaceId="ws_home"
+        />
+      ),
+    });
+    const taskRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/tasks/$workspaceId/$groupId/$conversationId",
+      component: () => <div data-testid="navigated-task-route">Task Page</div>,
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([inboxRoute, taskRoute]),
+      history: createMemoryHistory({ initialEntries: ["/inbox"] }),
+    });
+
+    try {
+      render(
+        scripted.wrap(
+          <CommaI18nProvider locale="en">
+            <StaticCommaClientSettingsProvider
+              settings={{
+                ...defaultCommaClientSettings,
+                whiteboardEnabled: true,
+              }}
+            >
+              <RouterChatFloatingProvider enabled onHome={false}>
+                <ChatSidebarProvider>
+                  <RouterProvider router={router} />
+                </ChatSidebarProvider>
+              </RouterChatFloatingProvider>
+            </StaticCommaClientSettingsProvider>
+          </CommaI18nProvider>
+        )
+      );
+
+      // Open the floating Router window first
+      const openBtn = await screen.findByTestId("open-floating-router-btn");
+      fireEvent.click(openBtn);
+      expect(screen.getByTestId("floating-router-open-state")).toHaveAttribute(
+        "data-open",
+        "true"
+      );
+
+      // Right-click the Router Chat image -> Open in Whiteboard
+      const img = await screen.findByRole("img", { name: "poster.png" });
+      fireEvent.contextMenu(img, { clientX: 120, clientY: 120 });
+      const menu = await screen.findByRole("menu", { name: "Image actions" });
+      fireEvent.click(
+        within(menu).getByRole("menuitem", { name: "Open in Whiteboard" })
+      );
+
+      // Navigates to the target Task AND collapses the floating Router window
+      await screen.findByTestId("navigated-task-route");
+      expect(router.state.location.pathname).toBe(
+        "/tasks/ws_home/grp_home/cnv_target_task"
+      );
+      expect(screen.getByTestId("floating-router-open-state")).toHaveAttribute(
+        "data-open",
+        "false"
+      );
+    } finally {
       if (origCreateImageBitmap) {
         vi.stubGlobal("createImageBitmap", origCreateImageBitmap);
       } else {

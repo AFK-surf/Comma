@@ -158,7 +158,7 @@ fn alone(s : Scope) -> Host {
     Err(e) => panic(e)
   }
   let port = Port::{ inbox: Mutex::new(Inbox::{ asks: [], rung: false, over: false }), waker: waiter.poller.waker() }
-  Host::{ port, waiter, items: Map::new(), endpoints: [], next: 1L, waits: Map::new() }
+  Host::{ port, waiter, items: Map::new(), endpoints: [], next: 1L, waits: Map::new(), stats: MeshWindowStats::new() }
 }
 
 fn Host::end(self : Host) -> Unit {
@@ -689,6 +689,8 @@ test "mesh: a relay that answers no ping, its connection still open, is dialled 
     let into : Array[iroh_relay::ClientEvent] = []
     let r = Relay::new(w.tcp, Roots::{ store: None }, name, target, peer(1), true, now)
     let one = relay_lets_in(w, listener, r, now, into)
+    hold(into.length() == 1 && (into[0] is iroh_relay::ClientEvent::Connected), "connected event is forwarded")
+    into.clear()
     r.put(packet("one"), now)
     relay_turns(w, r, now, into, fn() -> Bool { r.queue.length() == 0 }, "a datagram goes")
     hold(base64::hex_encode(one.hear()) == framed("one"), "as it was given")

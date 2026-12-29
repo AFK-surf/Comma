@@ -880,8 +880,9 @@ describe("P1-2 3-Way Merge Deterministic De-Overlap for Concurrent Additions", (
 });
 
 describe("R2-Electron Arch Fixes (P0-1, P0-2, P0-3, P1-6, P1-13, P1-Perf)", () => {
-  it("P0-1: merges all 15 node fields including Pion field-only asset completion and uses maxNodeHlc for tombstones", () => {
-    expect(MERGEABLE_NODE_FIELDS).toHaveLength(15);
+  it("P0-1: merges all 16 node fields including Pion field-only asset completion and uses maxNodeHlc for tombstones", () => {
+    expect(MERGEABLE_NODE_FIELDS).toHaveLength(16);
+    expect(MERGEABLE_NODE_FIELDS).toContain("source_file_path");
     const placeholder = makeNode("n_pion", {
       x: 432,
       y: 0,

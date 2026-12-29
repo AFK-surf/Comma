@@ -2,8 +2,12 @@
 // `fitImageAttachment` (4096 px, 16,777,216 pixels, within the upload bound), and Electron's picker
 // (`routesByLocalPath`).
 
+import "comma_app_state"
 import "comma_bridge"
+import "hostapi"
 import "pixels"
+import "signals"
+import "ui"
 
 // A `w` × `h` picture with detail everywhere (no encoder makes it small), opaque unless `alpha`.
 fn picture(w : Int, h : Int, alpha : Bool) -> FixedArray[Byte] {
@@ -92,4 +96,458 @@ test "attachments: what a pick names by its path, as Electron's picker routes it
   debug_assert(!routes_by_local_path("notes.txt", 3L, comma_bridge::LocalPathMode::PathsRouted), "a small text file uploads")
   debug_assert(!routes_by_local_path("backup.zip", 200L * mb, comma_bridge::LocalPathMode::PathsNone), "never without a path mode")
   debug_assert(routes_by_local_path("notes.txt", 3L, comma_bridge::LocalPathMode::PathsAllNonImages), "every one on this computer's Task")
+}
+
+test "P-729(g): when stages_local_files is false, take_upload_paths, FilesHost::attach_path_files, and picker enforce the 8-upload limit" {
+  // 1) take_upload_paths (via take_dropped_paths): 9th .zip refused as TooMany (not TooManyLocal)
+  let b = signed_in()
+  debug_assert(!b.stages_local_files("home"), "no online computer registered")
+  let left : Array[Refusal] = []
+  let ended = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
+  take_dropped_paths(b, "home", lim_drops("f", 0, 9, ".zip"), ended)
+  debug_assert(left == [Refusal::TooMany("f8.zip")], "9th zip refused as TooMany, not TooManyLocal: " + refusal_words(left))
+  let (held_n, held_said) = lim_held(b, "home")
+  debug_assert(held_n == 8 && held_said == ["f8.zip: " + lim_eight], "8 held and 9th failed with 8-attachment message")
+  debug_assert(signals::untracked(fn() { b.model.pasted_for("home") }).local_files().0 == 0, "0 local files counted")
+
+  // 2) FilesHost::attach_path_files: queued path batch re-checks 8-upload cap and refuses overflow as TooMany
+  let b2 = signed_in()
+  debug_assert(!b2.stages_local_files("home"), "no online computer registered")
+  let t2 = blank()
+  let w2 = held_worker()
+  let h2 = install_files(b2, w2.worker)
+  let left2 : Array[Refusal] = []
+  let ended2 = fn(_a : Bool, r : Array[Refusal]) { left2.extend(r) }
+  let batch : Array[ui::DroppedPath] = [lph_drop("empty.zip", 0.0)]
+  batch.extend(lim_drops("g", 0, 6, ".zip"))
+  take_dropped_paths(b2, "home", batch, ended2)
+  debug_assert(files_host_pending("home") == (7, 0, 0L), "all 7 queued path files counted as pending uploads, 0 local")
+  // Fill 2 upload slots while the 7 path files wait in the worker -> 1 overflow must be refused as TooMany
+  b2.attach("home", [("p0", "p0.txt", bytes_of(2)), ("p1", "p1.txt", bytes_of(2))], true)
+  w2.answer()
+  frames(t2, 6)
+  debug_assert(left2 == [Refusal::TooMany("g5.zip")], "overflow refused as TooMany, not TooManyLocal: " + refusal_words(left2))
+  let (held2, said2) = lim_held(b2, "home")
+  debug_assert(held2 == 8 && said2.contains("g5.zip: " + lim_eight), "capped at 8 uploads: " + held2.to_string() + " " + said2.join("; "))
+  h2.close()
+  t2.dispose()
+
+  // 3) picker: when stages_local_files is false, by-path .zip picks decrement remaining so 9th held file is rejected unread
+  let b3 = signed_in()
+  debug_assert(!b3.stages_local_files("home"), "no online computer registered")
+  let t3 = blank()
+  t3.picks_held([("held.txt", bytes_of(4), "")])
+  let picked : Array[hostapi::Picked] = []
+  for i in 0..<8 {
+    picked.push(hostapi::Picked::{ name: "p" + i.to_string() + ".zip", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/p" + i.to_string() + ".zip" })
+  }
+  picked.push(hostapi::Picked::{ name: "held.txt", bytes: Bytes::new(0), held: 1, size: 4.0, src: "" })
+  take_picked_attachments(b3, "home", picked)
+  debug_assert(t3.picked_read_calls().length() == 0, "9th held file rejected before reading")
+  t3.dispose()
+  debug_assert(lim_held(b3, "home") == (8, ["held.txt: " + lim_eight]), "8 zip uploads + 9th held refused as 8-attachment cap: " + lim_held(b3, "home").1.join("; "))
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "held handle released")
+}
+
+test "P-729 v2(L/A & B): worker queue re-checks 1 GiB local total on false->true and 8-upload cap on true->false" {
+  // L/A (with PNG): dropped while stages_local_files == false (so 1 GiB check skipped initially); ready flips true before worker finishes
+  let b = signed_in()
+  let ready = signals::signal(false)
+  b.on_local_files_send(fn(_ws : String) { signals::untracked(fn() { ready.get() }) }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let left : Array[Refusal] = []
+  let part = 400000000.0
+  take_dropped_paths(b, "home", [lph_drop("shot.png", 1000.0), lph_drop("a.mov", part), lph_drop("b.mov", part), lph_drop("c.mov", part)], fn(_a : Bool, r : Array[Refusal]) { left.extend(r) })
+  debug_assert(w.held.length() == 1 && left.length() == 0, "waiting behind FitPath while unready")
+  ready.set(true)
+  w.answer()
+  frames(t, 6)
+  debug_assert(left == [Refusal::OverTotal("a.mov"), Refusal::OverTotal("b.mov"), Refusal::OverTotal("c.mov")], "all 3 MOVs rejected as OverTotal: " + refusal_words(left))
+  let home = signals::untracked(fn() { b.model.pasted_for("home") })
+  debug_assert(home.local_files().1 <= comma_app_state::LOCAL_FILES_BYTES_MAX && home.local_files().0 == 0, "0 local bytes past 1 GiB")
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home") }).length() == 1 || home.attachment_count(include_local=false) == 1, "shot.png kept as upload")
+  h.close()
+  t.dispose()
+
+  // L/A (with empty file): empty.txt + 3x400 MB MOV queued together; ready flips true before worker finishes -> all local items rejected as OverTotal
+  let b_e = signed_in()
+  let ready_e = signals::signal(false)
+  b_e.on_local_files_send(fn(_ws : String) { signals::untracked(fn() { ready_e.get() }) }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let t_e = blank()
+  let w_e = held_worker()
+  let h_e = install_files(b_e, w_e.worker)
+  let left_e : Array[Refusal] = []
+  take_dropped_paths(b_e, "home", [lph_drop("empty.txt", 0.0), lph_drop("a.mov", part), lph_drop("b.mov", part), lph_drop("c.mov", part)], fn(_a : Bool, r : Array[Refusal]) { left_e.extend(r) })
+  ready_e.set(true)
+  w_e.answer()
+  frames(t_e, 6)
+  debug_assert(left_e.contains(Refusal::OverTotal("a.mov")) && left_e.contains(Refusal::OverTotal("b.mov")) && left_e.contains(Refusal::OverTotal("c.mov")), "all 3 MOVs rejected as OverTotal with empty.txt")
+  let home_e = signals::untracked(fn() { b_e.model.pasted_for("home") })
+  debug_assert(home_e.local_files().1 <= comma_app_state::LOCAL_FILES_BYTES_MAX && home_e.local_files().0 == 0, "local bytes stay <= 1 GiB")
+  h_e.close()
+  t_e.dispose()
+
+  // B: dropped empty.txt + 8 .txt while stages_local_files == true; ready flips false before worker finishes -> strictly 8 uploads, 0 local, 9th TooMany
+  let b2 = signed_in()
+  let ready2 = signals::signal(true)
+  b2.on_local_files_send(fn(_ws : String) { signals::untracked(fn() { ready2.get() }) }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let t2 = blank()
+  let w2 = held_worker()
+  let h2 = install_files(b2, w2.worker)
+  let left2 : Array[Refusal] = []
+  let batch2 : Array[ui::DroppedPath] = [lph_drop("empty.txt", 0.0)]
+  batch2.extend(lim_drops("t", 0, 8, ".txt"))
+  take_dropped_paths(b2, "home", batch2, fn(_a : Bool, r : Array[Refusal]) { left2.extend(r) })
+  debug_assert(left2.length() == 0, "initially admitted under local bucket")
+  ready2.set(false)
+  w2.answer()
+  frames(t2, 6)
+  debug_assert(left2 == [Refusal::TooMany("t7.txt")], "9th file rejected as TooMany on true->false: " + refusal_words(left2))
+  let home2 = signals::untracked(fn() { b2.model.pasted_for("home") })
+  debug_assert(home2.attachment_count(include_local=false) == 8 && home2.local_files().0 == 0, "strictly 8 uploads, 0 local")
+  h2.close()
+  t2.dispose()
+}
+
+test "P-729 v2(D, F, N): .bmp and unconverted .heic/.heif align with upload bucket in take_upload_paths and ended callback" {
+  // D: 50 local files full -> .bmp / .HEIC / .heif still admitted into the 8-upload bucket
+  let b = signed_in()
+  b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let left_d : Array[Refusal] = []
+  take_dropped_paths(b, "home", lim_drops("z", 0, 50, ".zip"), fn(_a : Bool, r : Array[Refusal]) { left_d.extend(r) })
+  debug_assert(left_d.length() == 0, "50 local files filled")
+  take_dropped_paths(b, "home", [lph_drop("a.bmp", 5.0), lph_drop("b.HEIC", 5.0), lph_drop("c.heif", 5.0)], fn(_a : Bool, r : Array[Refusal]) { left_d.extend(r) })
+  debug_assert(left_d.length() == 0, "D: .bmp/.HEIC/.heif not refused as TooManyLocal: " + refusal_words(left_d))
+  let home_d = signals::untracked(fn() { b.model.pasted_for("home") })
+  debug_assert(home_d.local_files().0 == 50 && home_d.attachment_count(include_local=false) == 3, "D: 50 local + 3 image uploads")
+
+  // F (and AirDrop R): 8 uploads full -> 9th .bmp / .HEIC / .heif calls ended(false, [TooMany])
+  let b_f = signed_in()
+  b_f.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  take_files_for(b_f, "home", lim_bytes(0, 8), fn(_a : Bool, _r : Array[Refusal]) { () })
+  for name in ["ninth.bmp", "ninth.HEIC", "ninth.heif"] {
+    let calls : Array[(Bool, Array[Refusal])] = []
+    take_dropped_paths(b_f, "home", [lph_drop(name, 5.0)], fn(any : Bool, r : Array[Refusal]) { calls.push((any, r)) })
+    debug_assert(calls == [(false, [Refusal::TooMany(name)])], "F/R: " + name + " must call ended(false, [TooMany])")
+  }
+
+  // N: 2x512 MiB MOV (1 GiB) + 5 B multiline .bmp -> .bmp never counts into 1 GiB local total and never gets swept into OverTotal
+  let b_n1 = signed_in()
+  b_n1.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let left_n1 : Array[Refusal] = []
+  let ml_bmp = ui::DroppedPath::{ path: "/fixture/p\nq.bmp", dir: false, size: 5.0 }
+  take_dropped_paths(b_n1, "home", [lph_drop("a.mov", 536870912.0), lph_drop("b.mov", 536870912.0), ml_bmp], fn(_a : Bool, r : Array[Refusal]) { left_n1.extend(r) })
+  debug_assert(left_n1.length() == 0, "N1: 2x512 MiB MOV + 5 B multiline .bmp fits exact 1 GiB local + 1 upload")
+  let home_n1 = signals::untracked(fn() { b_n1.model.pasted_for("home") })
+  debug_assert(home_n1.local_files() == (2, 1073741824L) && home_n1.attachment_count(include_local=false) == 1, "N1: 2 local MOVs + 1 upload .bmp")
+
+  let b_n2 = signed_in()
+  b_n2.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let left_n2 : Array[Refusal] = []
+  take_dropped_paths(b_n2, "home", [lph_drop("a.mov", 536870912.0), lph_drop("b.mov", 536870912.0), lph_drop("c.mov", 5.0), ml_bmp], fn(_a : Bool, r : Array[Refusal]) { left_n2.extend(r) })
+  debug_assert(left_n2 == [Refusal::OverTotal("a.mov"), Refusal::OverTotal("b.mov"), Refusal::OverTotal("c.mov")], "N2: only MOVs refused as OverTotal, never .bmp: " + refusal_words(left_n2))
+  let home_n2 = signals::untracked(fn() { b_n2.model.pasted_for("home") })
+  debug_assert(home_n2.local_files().0 == 0 && home_n2.attachment_count(include_local=false) == 1, "N2: multiline .bmp kept as upload")
+
+  // Station task: 8 LocalPath named files fill STATION_FILES_MAX -> direct GIF upload calls ended(false, [TooMany])
+  let (_host_s, b_s, conv_s) = lph_station("dev-here")
+  let named8 : Array[(String, String, String, Int64)] = []
+  for i in 0..<8 { named8.push(("lp" + i.to_string(), "f" + i.to_string() + ".zip", "/fixture/f" + i.to_string() + ".zip", 5L)) }
+  let over = b_s.attach_local_paths(conv_s, named8)
+  debug_assert(over.length() == 0 && b_s.station_files_room(conv_s) == Some(0), "station task full with 8 named files")
+  let gif_calls : Array[(Bool, Array[Refusal])] = []
+  take_dropped_paths(b_s, conv_s, [lph_drop("late.gif", 5.0)], fn(any : Bool, r : Array[Refusal]) { gif_calls.push((any, r)) }, by_path=true)
+  debug_assert(gif_calls == [(false, [Refusal::TooMany("late.gif")])], "station task full: GIF calls ended(false, [TooMany])")
+}
+
+test "P-729 v2(C, E, I, H, J): picker remaining aligns with path routing, .bmp/.heic uploads, and station room" {
+  // C: connected + !stages_local_files + 7 uploads + [archive.zip, held.txt] -> archive.zip named by path, held.txt read & uploaded (8 uploads + 1 named)
+  let b_c = signed_in()
+  let t_c = blank()
+  let w_c = held_worker()
+  let h_c = install_files(b_c, w_c.worker)
+  lph_connected(b_c)
+  debug_assert(!b_c.stages_local_files("home"), "C: unready for local staging")
+  take_files_for(b_c, "home", lim_bytes(0, 7), fn(_a : Bool, _r : Array[Refusal]) { () })
+  t_c.picks_held([("held.txt", bytes_of(4), "")])
+  take_picked_attachments(b_c, "home", [
+    hostapi::Picked::{ name: "archive.zip", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/archive.zip" },
+    hostapi::Picked::{ name: "held.txt", bytes: Bytes::new(0), held: 1, size: 4.0, src: "" },
+  ])
+  debug_assert(w_c.held.length() == 2, "C: both Look and ReadHeld queued on worker: " + w_c.held.length().to_string())
+  match w_c.held[0].0 {
+    FilesCmd::Look(id, _) => (w_c.held[0].1)(FilesEv::Looked(id, [5L].to_imm()))
+    _ => debug_assert(false, "C: first worker cmd is Look")
+  }
+  w_c.answer()
+  frames(t_c, 6)
+  debug_assert(t_c.picked_read_calls().length() > 0, "C: held.txt was read into the 8th upload slot")
+  debug_assert(lph_files(b_c, "home").contains(("archive.zip", "/fixture/archive.zip")), "C: archive.zip named by path")
+  debug_assert(thread_attach_count(b_c.model, "home") == 8, "C: 8 uploads total (7 prior + held.txt): " + thread_attach_count(b_c.model, "home").to_string())
+  debug_assert(signals::untracked(fn() { b_c.model.pasted_for("home") }).local_files().0 == 1, "C: 1 named LocalPath beside 8 uploads")
+  h_c.close()
+  t_c.dispose()
+
+  // E: ready (and disconnected) + 8 .bmp/.HEIC/.heif + held.txt -> picked_read == 0
+  for is_ready in [false, true] {
+    let b_e = signed_in()
+    if is_ready {
+      b_e.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+    }
+    let t_e = blank()
+    t_e.picks_held([("held.txt", bytes_of(4), "")])
+    let picks_e : Array[hostapi::Picked] = [
+      hostapi::Picked::{ name: "a0.bmp", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a0.bmp" },
+      hostapi::Picked::{ name: "a1.HEIC", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a1.HEIC" },
+      hostapi::Picked::{ name: "a2.heif", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a2.heif" },
+      hostapi::Picked::{ name: "a3.bmp", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a3.bmp" },
+      hostapi::Picked::{ name: "a4.HEIC", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a4.HEIC" },
+      hostapi::Picked::{ name: "a5.heif", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a5.heif" },
+      hostapi::Picked::{ name: "a6.bmp", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a6.bmp" },
+      hostapi::Picked::{ name: "a7.HEIC", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a7.HEIC" },
+      hostapi::Picked::{ name: "held.txt", bytes: Bytes::new(0), held: 1, size: 4.0, src: "" },
+    ]
+    take_picked_attachments(b_e, "home", picks_e)
+    debug_assert(t_e.picked_read_calls().length() == 0, "E: held.txt rejected unread behind 8 .bmp/.HEIC/.heif")
+    t_e.dispose()
+    debug_assert(lim_held(b_e, "home") == (8, ["held.txt: " + lim_eight]), "E: 8 image uploads + held.txt refused")
+    debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "E: held handle released")
+  }
+
+  // I: connected + ready + 7 uploads + [p\nq.bmp, held.txt] -> multiline .bmp cannot route by path, consumes 8th upload slot, held.txt unread
+  let b_i = signed_in()
+  b_i.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let t_i = blank()
+  let w_i = held_worker()
+  let h_i = install_files(b_i, w_i.worker)
+  lph_connected(b_i)
+  take_files_for(b_i, "home", lim_bytes(0, 7), fn(_a : Bool, _r : Array[Refusal]) { () })
+  t_i.picks_held([("held.txt", bytes_of(4), "")])
+  take_picked_attachments(b_i, "home", [
+    hostapi::Picked::{ name: "q.bmp", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/p\nq.bmp" },
+    hostapi::Picked::{ name: "held.txt", bytes: Bytes::new(0), held: 1, size: 4.0, src: "" },
+  ])
+  debug_assert(t_i.picked_read_calls().length() == 0, "I: held.txt rejected unread behind multiline .bmp")
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "I: held handle released")
+  w_i.looked(t_i, [5L])
+  frames(t_i, 4)
+  debug_assert(lim_held(b_i, "home").0 == 8 && lim_held(b_i, "home").1.contains("held.txt: " + lim_eight), "I: 8 uploads + held.txt refused")
+  h_i.close()
+  t_i.dispose()
+
+  // H (control): connected + ready + single-line a.bmp / b.HEIC / c.heif (makes_jpegs=false) -> still named by path
+  let b_h = signed_in()
+  b_h.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let t_h = blank()
+  let w_h = held_worker()
+  let h_h = install_files(b_h, w_h.worker)
+  lph_connected(b_h)
+  take_picked_attachments(b_h, "home", [
+    hostapi::Picked::{ name: "a.bmp", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/a.bmp" },
+    hostapi::Picked::{ name: "b.HEIC", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/b.HEIC" },
+    hostapi::Picked::{ name: "c.heif", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/c.heif" },
+  ])
+  w_h.looked(t_h, [5L, 5L, 5L])
+  frames(t_h, 4)
+  debug_assert(lph_files(b_h, "home") == [("a.bmp", "/fixture/a.bmp"), ("b.HEIC", "/fixture/b.HEIC"), ("c.heif", "/fixture/c.heif")], "H: single-line .bmp/.HEIC/.heif still named by path")
+  h_h.close()
+  t_h.dispose()
+
+  // J: local station task already has 8 named LocalPath files + held.txt -> picked_read == 0
+  let (_host_j, b_j, conv_j) = lph_station("dev-here")
+  let named8_j : Array[(String, String, String, Int64)] = []
+  for i in 0..<8 { named8_j.push(("lpj" + i.to_string(), "f" + i.to_string() + ".zip", "/fixture/f" + i.to_string() + ".zip", 5L)) }
+  debug_assert(b_j.attach_local_paths(conv_j, named8_j).length() == 0, "J: 8 named files attached on station task")
+  let t_j = blank()
+  t_j.picks_held([("held.txt", bytes_of(4), "")])
+  take_picked_attachments(b_j, conv_j, [
+    hostapi::Picked::{ name: "held.txt", bytes: Bytes::new(0), held: 1, size: 4.0, src: "" },
+  ])
+  debug_assert(t_j.picked_read_calls().length() == 0, "J: station task full with 8 named files rejects held.txt unread")
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "J: held handle released")
+  debug_assert(lim_held(b_j, conv_j) == (8, ["held.txt: " + lim_eight]), "J: 8 held and held.txt refused")
+  t_j.dispose()
+}
+
+test "P-729 v3(W3, Z1, Z2, W4): multi-segment FitPath batches enforce whole-batch 1 GiB local_over_total" {
+  let png_bytes = pixels::png(40, 30, picture(40, 30, false)).to_string()
+  let emit_png = fn(w : HeldWorker, idx : Int) {
+    match w.held[idx].0 {
+      FilesCmd::FitPath(id, name, _, _, _) => (w.held[idx].1)(FilesEv::Fitted(id, name, png_bytes))
+      _ => debug_assert(false, "expected FitPath at held[" + idx.to_string() + "]")
+    }
+  }
+
+  // W3: [512 MiB MOV, 512 MiB MOV, PNG, 1 B MOV] dropped unready, ready flips true before first frame -> all 3 MOVs OverTotal, PNG kept
+  let b_w3 = signed_in()
+  let ready_w3 = signals::signal(false)
+  b_w3.on_local_files_send(fn(_ws : String) { signals::untracked(fn() { ready_w3.get() }) }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let t_w3 = blank()
+  let w_w3 = held_worker()
+  let h_w3 = install_files(b_w3, w_w3.worker)
+  let left_w3 : Array[Refusal] = []
+  take_dropped_paths(b_w3, "home", [
+    lph_drop("0.mov", 536870912.0),
+    lph_drop("1.mov", 536870912.0),
+    lph_drop("wide.png", 1000.0),
+    lph_drop("2.mov", 1.0),
+  ], fn(_a : Bool, r : Array[Refusal]) { left_w3.extend(r) })
+  debug_assert(w_w3.held.length() == 1 && left_w3.length() == 0, "W3: PNG held on worker")
+  ready_w3.set(true)
+  frames(t_w3, 1)
+  emit_png(w_w3, 0)
+  frames(t_w3, 6)
+  debug_assert(left_w3 == [Refusal::OverTotal("0.mov"), Refusal::OverTotal("1.mov"), Refusal::OverTotal("2.mov")], "W3: all 3 MOVs refused OverTotal: " + refusal_words(left_w3))
+  let home_w3 = signals::untracked(fn() { b_w3.model.pasted_for("home") })
+  debug_assert(home_w3.local_files() == (0, 0L), "W3: 0 local files and 0 bytes")
+  debug_assert(thread_attach_count(b_w3.model, "home") == 1, "W3: PNG kept as 1 upload")
+  h_w3.close()
+  t_w3.dispose()
+
+  // W4 (control): [512 MiB MOV, PNG, 512 MiB MOV] exact 1 GiB across FitPath split -> 0 refused, 2 local (1 GiB) + 1 upload
+  let b_w4 = signed_in()
+  let ready_w4 = signals::signal(false)
+  b_w4.on_local_files_send(fn(_ws : String) { signals::untracked(fn() { ready_w4.get() }) }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let t_w4 = blank()
+  let w_w4 = held_worker()
+  let h_w4 = install_files(b_w4, w_w4.worker)
+  let left_w4 : Array[Refusal] = []
+  take_dropped_paths(b_w4, "home", [
+    lph_drop("0.mov", 536870912.0),
+    lph_drop("wide.png", 1000.0),
+    lph_drop("1.mov", 536870912.0),
+  ], fn(_a : Bool, r : Array[Refusal]) { left_w4.extend(r) })
+  ready_w4.set(true)
+  frames(t_w4, 1)
+  emit_png(w_w4, 0)
+  frames(t_w4, 6)
+  debug_assert(left_w4.length() == 0, "W4: exact 1 GiB not refused: " + refusal_words(left_w4))
+  let home_w4 = signals::untracked(fn() { b_w4.model.pasted_for("home") })
+  debug_assert(home_w4.local_files() == (2, 1073741824L), "W4: both 512 MiB MOVs kept")
+  debug_assert(thread_attach_count(b_w4.model, "home") == 1, "W4: PNG kept as 1 upload")
+  h_w4.close()
+  t_w4.dispose()
+
+  // Z1: [PNG1, a(400M), b(400M), PNG2, c(400M)] -> all 3 MOVs refused OverTotal across two FitPath frames, both PNGs kept
+  let part = 400000000.0
+  let b_z1 = signed_in()
+  let ready_z1 = signals::signal(false)
+  b_z1.on_local_files_send(fn(_ws : String) { signals::untracked(fn() { ready_z1.get() }) }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let t_z1 = blank()
+  let w_z1 = held_worker()
+  let h_z1 = install_files(b_z1, w_z1.worker)
+  let left_z1 : Array[Refusal] = []
+  take_dropped_paths(b_z1, "home", [
+    lph_drop("p1.png", 1000.0),
+    lph_drop("a.mov", part),
+    lph_drop("b.mov", part),
+    lph_drop("p2.png", 1000.0),
+    lph_drop("c.mov", part),
+  ], fn(_a : Bool, r : Array[Refusal]) { left_z1.extend(r) })
+  frames(t_z1, 2)
+  ready_z1.set(true)
+  emit_png(w_z1, 0)
+  frames(t_z1, 2)
+  debug_assert(w_z1.held.length() == 2, "Z1: second PNG queued on worker")
+  emit_png(w_z1, 1)
+  frames(t_z1, 4)
+  debug_assert(left_z1 == [Refusal::OverTotal("a.mov"), Refusal::OverTotal("b.mov"), Refusal::OverTotal("c.mov")], "Z1: all 3 MOVs refused OverTotal: " + refusal_words(left_z1))
+  let home_z1 = signals::untracked(fn() { b_z1.model.pasted_for("home") })
+  debug_assert(home_z1.local_files() == (0, 0L), "Z1: 0 local files kept")
+  debug_assert(thread_attach_count(b_z1.model, "home") == 2, "Z1: both PNGs kept as uploads")
+  h_z1.close()
+  t_z1.dispose()
+
+  // Z2: [PNG1, a(400M), b(400M), middle(400M), PNG2, c(400M)] -> all 4 MOVs refused OverTotal (c.mov never slips through), both PNGs kept
+  let b_z2 = signed_in()
+  let ready_z2 = signals::signal(false)
+  b_z2.on_local_files_send(fn(_ws : String) { signals::untracked(fn() { ready_z2.get() }) }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let t_z2 = blank()
+  let w_z2 = held_worker()
+  let h_z2 = install_files(b_z2, w_z2.worker)
+  let left_z2 : Array[Refusal] = []
+  take_dropped_paths(b_z2, "home", [
+    lph_drop("p1.png", 1000.0),
+    lph_drop("a.mov", part),
+    lph_drop("b.mov", part),
+    lph_drop("middle.mov", part),
+    lph_drop("p2.png", 1000.0),
+    lph_drop("c.mov", part),
+  ], fn(_a : Bool, r : Array[Refusal]) { left_z2.extend(r) })
+  frames(t_z2, 2)
+  ready_z2.set(true)
+  emit_png(w_z2, 0)
+  frames(t_z2, 2)
+  debug_assert(w_z2.held.length() == 2, "Z2: second PNG queued on worker")
+  emit_png(w_z2, 1)
+  frames(t_z2, 4)
+  debug_assert(left_z2 == [Refusal::OverTotal("a.mov"), Refusal::OverTotal("b.mov"), Refusal::OverTotal("middle.mov"), Refusal::OverTotal("c.mov")], "Z2: all 4 MOVs refused OverTotal: " + refusal_words(left_z2))
+  let home_z2 = signals::untracked(fn() { b_z2.model.pasted_for("home") })
+  debug_assert(home_z2.local_files() == (0, 0L), "Z2: 0 local files kept")
+  debug_assert(thread_attach_count(b_z2.model, "home") == 2, "Z2: both PNGs kept as uploads")
+  h_z2.close()
+  t_z2.dispose()
+}
+
+test "P-729 v3(X5): station task picker does not decrement remaining for duplicate already-named paths" {
+  // 1) Station task already has 7 named paths; picking duplicate file0.zip + held.txt reads and uploads held.txt into slot 8 with 0 refusals
+  let (_host, b, conv) = lph_station("dev-here")
+  let t = blank()
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let named7 : Array[(String, String, String, Int64)] = []
+  for i in 0..<7 { named7.push(("lpx" + i.to_string(), "file" + i.to_string() + ".zip", "/fixture/file" + i.to_string() + ".zip", 5L)) }
+  debug_assert(b.attach_local_paths(conv, named7).length() == 0 && b.station_files_room(conv) == Some(1), "X5: 7 named paths attached, 1 slot left")
+  t.picks_held([("held.txt", bytes_of(4), "")])
+  take_picked_attachments(b, conv, [
+    hostapi::Picked::{ name: "file0.zip", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/file0.zip" },
+    hostapi::Picked::{ name: "held.txt", bytes: Bytes::new(0), held: 1, size: 4.0, src: "" },
+  ])
+  debug_assert(w.held.length() == 2, "X5: Look for duplicate file0.zip and ReadHeld for held.txt both queued: " + w.held.length().to_string())
+  match w.held[0].0 {
+    FilesCmd::Look(id, _) => (w.held[0].1)(FilesEv::Looked(id, [5L].to_imm()))
+    _ => debug_assert(false, "X5: first worker cmd is Look")
+  }
+  w.answer()
+  frames(t, 6)
+  debug_assert(t.picked_read_calls().length() > 0, "X5: held.txt was read into the 8th station slot")
+  debug_assert(signals::untracked(fn() { b.model.pasted_for(conv) }).local_files().0 == 7, "X5: still 7 unique named paths")
+  debug_assert(lph_files(b, conv).length() == 8 && lph_files(b, conv).contains(("held.txt", "")), "X5: 7 named paths + held.txt uploaded")
+  debug_assert(thread_attach_count(b.model, conv) == 1, "X5: held.txt uploaded as 1 attachment")
+  debug_assert(b.station_files_room(conv) == Some(0), "X5: all 8 station slots filled")
+  debug_assert(!b.model.has_failed_attachment(conv), "X5: 0 refusals / 0 failed rows")
+  h.close()
+  t.dispose()
+
+  // 2) Same-pick duplicate path: 6 named paths + picking [file7.zip, file7.zip, held.txt] fills slots 7 and 8 cleanly
+  let (_host2, b2, conv2) = lph_station("dev-here")
+  let t2 = blank()
+  let w2 = held_worker()
+  let h2 = install_files(b2, w2.worker)
+  let named6 : Array[(String, String, String, Int64)] = []
+  for i in 0..<6 { named6.push(("lpy" + i.to_string(), "file" + i.to_string() + ".zip", "/fixture/file" + i.to_string() + ".zip", 5L)) }
+  debug_assert(b2.attach_local_paths(conv2, named6).length() == 0 && b2.station_files_room(conv2) == Some(2), "X5b: 6 named paths attached, 2 slots left")
+  t2.picks_held([("held.txt", bytes_of(4), "")])
+  take_picked_attachments(b2, conv2, [
+    hostapi::Picked::{ name: "file7.zip", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/file7.zip" },
+    hostapi::Picked::{ name: "file7.zip", bytes: Bytes::new(0), held: 0, size: 5.0, src: "/fixture/file7.zip" },
+    hostapi::Picked::{ name: "held.txt", bytes: Bytes::new(0), held: 1, size: 4.0, src: "" },
+  ])
+  debug_assert(w2.held.length() == 2, "X5b: Look and ReadHeld both queued")
+  match w2.held[0].0 {
+    FilesCmd::Look(id, _) => (w2.held[0].1)(FilesEv::Looked(id, [5L, 5L].to_imm()))
+    _ => debug_assert(false, "X5b: first worker cmd is Look")
+  }
+  w2.answer()
+  frames(t2, 6)
+  debug_assert(t2.picked_read_calls().length() > 0, "X5b: held.txt was read into slot 8")
+  debug_assert(signals::untracked(fn() { b2.model.pasted_for(conv2) }).local_files().0 == 7, "X5b: file7.zip added once (7 unique named paths)")
+  debug_assert(lph_files(b2, conv2).length() == 8 && lph_files(b2, conv2).contains(("held.txt", "")), "X5b: 7 named paths + held.txt uploaded")
+  debug_assert(thread_attach_count(b2.model, conv2) == 1, "X5b: held.txt uploaded as 1 attachment")
+  debug_assert(b2.station_files_room(conv2) == Some(0), "X5b: all 8 station slots filled")
+  debug_assert(!b2.model.has_failed_attachment(conv2), "X5b: 0 refusals / 0 failed rows")
+  h2.close()
+  t2.dispose()
 }

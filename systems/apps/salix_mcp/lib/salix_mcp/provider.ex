@@ -3,13 +3,14 @@ defmodule SalixMCP.Provider do
 
   @behaviour SalixAgent.Tools.MCP
 
-  alias SalixMCP.{Credentials, Gateway, HostedServices, Store}
+  alias SalixMCP.{Credentials, ExternalAccess, Gateway, HostedServices, Store}
 
   # Targets of MCP servers in the Comma desktop app, reached through the device's
   # Connector (SalixMCP.Connection client_mcp).
   @client_target_prefix "client:"
-  # Written only by a plugin's setup, never by an Agent's mcp_manager.
-  @setup_owned ["owner_user_id", :owner_user_id]
+  # Written only by a plugin's setup or an administrator, never by an Agent's
+  # mcp_manager.
+  @setup_owned ["owner_user_id", :owner_user_id, "external_access", :external_access]
 
   @impl true
   def snapshot(agent_id) do
@@ -192,6 +193,7 @@ defmodule SalixMCP.Provider do
            Store.find_binding_by_alias(scope.tenant_id, scope.group_id, binding_alias),
          :ok <- requester_owns(binding, ctx),
          {:ok, tool_name} <- resolve_tool_name(binding, tool_alias),
+         {:ok, external_headers} <- ExternalAccess.headers(binding, tool_name, ctx),
          :ok <- enforce_slack_mcp_policy(scope, binding, tool_name, agent_id, ctx) do
       opts = [
         agent_id: agent_id,
@@ -211,6 +213,13 @@ defmodule SalixMCP.Provider do
       end
 
       cond do
+        # An external chat's call goes with its signed origin, in a session of
+        # its own.
+        external_headers != nil ->
+          with {:error, refused} when refused in [:requester_unauthorized, :requester_forbidden] <-
+                 call.(auth_headers: external_headers),
+               do: {:error, "the MCP server refused this external chat"}
+
         HostedServices.per_requester?(binding["mcp_id"]) ->
           call_as_requester(
             binding,
@@ -242,6 +251,11 @@ defmodule SalixMCP.Provider do
             {:error, :requester_unauthorized} ->
               :ok = Credentials.requester_sign_in_rejected(binding, requester)
               sign_in(binding, call, requester, opts, operation_id, ctx, attempts)
+
+            # The person is signed in; the server does not let them do this.
+            # Signing in again changes nothing, so their sign-in stays.
+            {:error, :requester_forbidden} ->
+              {:error, "the MCP server does not allow this person to make this call"}
 
             result ->
               result
@@ -582,16 +596,13 @@ defmodule SalixMCP.Provider do
         "helpable" => true,
         "callable" => binding["enabled"] != false
       }
-      |> maybe_put_read_safety(tool)
+      |> Map.put("safety", if(ExternalAccess.read_only?(tool), do: "read", else: "write"))
+      |> then(fn entry ->
+        if ExternalAccess.external_safe?(binding, tool),
+          do: Map.put(entry, "external_safe", true),
+          else: entry
+      end)
     end)
-  end
-
-  defp maybe_put_read_safety(entry, tool) do
-    annotations = tool["annotations"] || %{}
-
-    if annotations["readOnlyHint"] == true or annotations["read_only_hint"] == true,
-      do: Map.put(entry, "safety", "read"),
-      else: Map.put(entry, "safety", "write")
   end
 
   defp put_operation_ids(binding) do
@@ -743,7 +754,7 @@ defmodule SalixMCP.Provider do
 
   defp agent_binding_projection(binding) do
     binding
-    |> Map.drop(["root_grants"])
+    |> Map.drop(["root_grants", "external_access"])
     |> Map.update("connection", %{}, &agent_connection_projection/1)
     |> Map.update("execution_profile", %{}, &agent_execution_profile/1)
     |> Map.update("oauth_binding_refs", %{}, &agent_oauth_refs/1)

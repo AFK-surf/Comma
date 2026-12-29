@@ -130,6 +130,25 @@ test(
       expect(await waitForOsClipboard(app, "Paste through Main")).toBe(
         "Paste through Main"
       );
+      expect(
+        await appWindow.evaluate(() => {
+          const initialBodyScrollLeft = document.body.scrollLeft;
+          const initialRootScrollLeft = document.documentElement.scrollLeft;
+          document.body.scrollLeft = 1;
+          document.documentElement.scrollLeft = 1;
+          return {
+            initialBodyScrollLeft,
+            initialRootScrollLeft,
+            afterProbeBodyScrollLeft: document.body.scrollLeft,
+            afterProbeRootScrollLeft: document.documentElement.scrollLeft,
+          };
+        })
+      ).toEqual({
+        initialBodyScrollLeft: 0,
+        initialRootScrollLeft: 0,
+        afterProbeBodyScrollLeft: 0,
+        afterProbeRootScrollLeft: 0,
+      });
 
       // The conversation can scroll its ancestors while the right button is
       // still down. The opening press must leave Copy usable.

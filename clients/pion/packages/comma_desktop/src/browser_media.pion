@@ -67,7 +67,8 @@ fn media_asked(tab : Int, ask : Int, origin : String, main_frame : Option[Bool],
     Some(v) => signals::untracked(fn() { v.view.page_at() }).0
     None => return
   }
-  if browser_sites.length() == 0 {
+  // (a popup's: refused, no tab of its own to ask in, as Electron's `sitePermissions` has none registered for it)
+  if browser_sites.length() == 0 || ask >= browser_popup_ask_first {
     media_tell(a(0), false)
     return
   }

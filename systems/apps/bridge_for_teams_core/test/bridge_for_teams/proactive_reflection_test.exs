@@ -17,10 +17,10 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
         |> Map.put_new(:created, [])
         |> Map.put_new(:create_requests, %{})
         |> Map.put_new(:lookup_error, nil)
-        |> Map.put_new(:conversations_by_id, %{})
         |> Map.put_new(:task_loops, %{})
         |> Map.put_new(:task_loops_error, nil)
         |> Map.put_new(:loop_lookups, [])
+        |> Map.put_new(:get_group_calls, [])
         |> Map.put_new(:raise_on_groups, MapSet.new())
 
       {:ok, agent} = Agent.start_link(fn -> init_state end)
@@ -39,6 +39,18 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
 
     def loop_lookups do
       Agent.get(agent!(), &Enum.reverse(&1.loop_lookups))
+    end
+
+    def get_group_calls do
+      Agent.get(agent!(), &Enum.reverse(&1.get_group_calls))
+    end
+
+    def create_request(group_id, request_identity) do
+      Agent.get(agent!(), &Map.get(&1.create_requests, {group_id, request_identity}))
+    end
+
+    def task_loop(group_id, conv_id) do
+      Agent.get(agent!(), &Map.get(&1.task_loops, {group_id, conv_id}))
     end
 
     def put_conversations(group_id, conversations) do
@@ -91,26 +103,25 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
       Agent.update(agent!(), &Map.put(&1, :lookup_error, error))
     end
 
-    def put_conversation_by_id(group_id, conv_id, conv) do
-      Agent.update(agent!(), fn state ->
-        put_in(state, [:conversations_by_id, {group_id, conv_id}], conv)
-      end)
-    end
-
     def clear_create_requests do
       Agent.update(agent!(), &%{&1 | create_requests: %{}})
     end
 
     def get_group(group_id) do
-      Agent.get(agent!(), fn state ->
-        if MapSet.member?(state.raise_on_groups, group_id) do
-          :raise
-        else
-          case Map.get(state.groups, group_id) do
-            nil -> {:error, :not_found}
-            router_id -> {:ok, %{"group_id" => group_id, "router_agent_id" => router_id}}
+      Agent.get_and_update(agent!(), fn state ->
+        state = %{state | get_group_calls: [group_id | state.get_group_calls]}
+
+        result =
+          if MapSet.member?(state.raise_on_groups, group_id) do
+            :raise
+          else
+            case Map.get(state.groups, group_id) do
+              nil -> {:error, :not_found}
+              router_id -> {:ok, %{"group_id" => group_id, "router_agent_id" => router_id}}
+            end
           end
-        end
+
+        {result, state}
       end)
       |> case do
         :raise -> raise "simulated get_group failure for #{group_id}"
@@ -161,24 +172,6 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
 
           err ->
             err
-        end
-      end)
-    end
-
-    def get_group_conversation(group_id, conversation_id) do
-      Agent.get(agent!(), fn state ->
-        case Map.get(state.conversations_by_id, {group_id, conversation_id}) do
-          nil ->
-            state.conversations
-            |> Map.get(group_id, [])
-            |> Enum.find(&(&1["conversation_id"] == conversation_id))
-            |> case do
-              nil -> {:error, :not_found}
-              conv -> {:ok, conv}
-            end
-
-          conv ->
-            {:ok, conv}
         end
       end)
     end
@@ -260,20 +253,18 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
     end
 
     def list_active_context(project_id, opts) do
-      Agent.get_and_update(SystemsRuntime.PersistentTerm.get(@state_key), fn state ->
-        calls = [{project_id, opts} | state.calls]
+      raw =
+        Agent.get_and_update(SystemsRuntime.PersistentTerm.get(@state_key), fn state ->
+          calls = [{project_id, opts} | state.calls]
+          {Map.get(state.entries, project_id, {:ok, []}), %{state | calls: calls}}
+        end)
 
-        result =
-          case Map.get(state.entries, project_id, {:ok, []}) do
-            {:ok, entries} when is_list(entries) ->
-              {:ok, apply_due_filters(entries, opts)}
-
-            other ->
-              other
-          end
-
-        {result, %{state | calls: calls}}
-      end)
+      case raw do
+        {:exit, reason} -> exit(reason)
+        {:raw, entries} when is_list(entries) -> {:ok, entries}
+        {:ok, entries} when is_list(entries) -> {:ok, apply_due_filters(entries, opts)}
+        other -> other
+      end
     end
 
     defp apply_due_filters(entries, opts) do
@@ -383,7 +374,6 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
         conversations: conversations,
         now_ms: @now_ms,
         create_requests: Keyword.get(opts, :create_requests, %{}),
-        conversations_by_id: Keyword.get(opts, :conversations_by_id, %{}),
         task_loops: Keyword.get(opts, :task_loops, %{}),
         task_loops_error: Keyword.get(opts, :task_loops_error),
         raise_on_groups: Keyword.get(opts, :raise_on_groups, MapSet.new())
@@ -400,709 +390,23 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
     end
   end
 
-  test "idle swarm with no activity and no due follow-ups creates zero tasks" do
+  test "preset seeding isolates per-swarm exceptions across a batch" do
     org = insert_org!()
-    project = insert_project!(org)
-
-    stale_conv = %{
-      "conversation_id" => "cnv1_old",
-      "kind" => "user_chat",
-      "status" => "active",
-      "updated_at" => @now_ms - 10 * 86_400_000,
-      "metadata" => %{}
-    }
+    first = insert_project!(org)
+    second = insert_project!(org)
 
     with_fakes(
-      %{project.salix_group_id => "agt_router_1"},
-      %{project.salix_group_id => [stale_conv]},
+      %{first.salix_group_id => "agt_r1", second.salix_group_id => "agt_r2"},
       %{},
-      fn ->
-        assert {:ok, %{checked: 1, started: 0}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert FakeSalixClient.created_tasks() == []
-      end
-    )
-  end
-
-  test "recent human activity triggers deterministic 2h task without runs_on or follow-up db query" do
-    org = insert_org!()
-    project = insert_project!(org)
-    group_id = project.salix_group_id
-    slot = div(DateTime.to_unix(@now), 7_200)
-    expected_slot_key = "cft-proactive-2h:#{group_id}:#{slot}"
-
-    recent_conv = %{
-      "conversation_id" => "cnv1_recent",
-      "kind" => "user_chat",
-      "status" => "active",
-      "updated_at" => @now_ms - 15 * 60_000,
-      "metadata" => %{}
-    }
-
-    with_fakes(
-      %{group_id => "agt_router_2"},
-      %{group_id => [recent_conv]},
-      %{},
-      fn ->
-        assert {:ok, %{checked: 1, started: 1}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert [%{group_id: ^group_id, router_agent_id: "agt_router_2", attrs: attrs1}] =
-                 FakeSalixClient.created_tasks()
-
-        assert attrs1["client_request_id"] == expected_slot_key
-        refute Map.has_key?(attrs1, "runs_on")
-        assert is_binary(attrs1["content"]) and byte_size(attrs1["content"]) > 0
-        # Follow-up store is lazily skipped when conversation activity already qualifies.
-        assert FakeContextStore.calls() == []
-
-        assert %{
-                 "proactive_reflection" => %{
-                   "cadence" => "2h",
-                   "slot_key" => ^expected_slot_key,
-                   "window_since" => "2026-12-25T04:00:00Z",
-                   "has_monoid_workspace" => false
-                 }
-               } = attrs1["conversation_metadata"]
-
-        # Replaying the same slot at a different second produces identical attrs for idempotency.
-        FakeSalixClient.put_conversations(group_id, [recent_conv])
-        FakeSalixClient.clear_create_requests()
-        later_same_slot = DateTime.add(@now, 47, :second)
-
-        assert {:ok, %{started: 1}} =
-                 ProactiveReflection.run_due(
-                   now: later_same_slot,
-                   context_store: FakeContextStore
-                 )
-
-        assert [_, %{attrs: attrs2}] = FakeSalixClient.created_tasks()
-        assert attrs2 == attrs1
-      end
-    )
-  end
-
-  test "old due follow-up with no recent activity skips 2h cadence and triggers daily cadence" do
-    org = insert_org!()
-    project = insert_project!(org)
-    group_id = project.salix_group_id
-
-    old_follow_up = %{
-      entry_id: "ctx_old_fu",
-      kind: "follow_up",
-      state: :active,
-      next_check_at: DateTime.add(@now, -12 * 3_600, :second),
-      payload: %{"subject" => "billing-alert-77", "value" => "Verify invoice sync"}
-    }
-
-    with_fakes(
-      %{group_id => "agt_router_3"},
-      %{group_id => []},
-      %{project.id => {:ok, [old_follow_up]}},
-      fn ->
-        # Before UTC 01:00: neither 2h nor daily triggers for an old follow-up.
-        early_now = ~U[2026-12-25 00:30:00.000000Z]
-
-        assert {:ok, %{started: 0}} =
-                 ProactiveReflection.run_due(now: early_now, context_store: FakeContextStore)
-
-        assert FakeSalixClient.created_tasks() == []
-
-        # At UTC 04:30: 2h still skips, daily triggers once.
-        assert {:ok, %{started: 1}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert [%{attrs: attrs}] = FakeSalixClient.created_tasks()
-        assert attrs["client_request_id"] == "cft-proactive-daily:#{group_id}:2026-12-25"
-        assert attrs["conversation_metadata"]["proactive_reflection"]["cadence"] == "daily"
-
-        assert attrs["conversation_metadata"]["proactive_reflection"]["window_since"] ==
-                 "2026-12-18T00:00:00Z"
-      end
-    )
-  end
-
-  test "newly due follow-up in 2h window triggers 2h reflection with DateTime due_before" do
-    org = insert_org!()
-    project = insert_project!(org)
-    group_id = project.salix_group_id
-
-    fresh_follow_up = %{
-      entry_id: "ctx_fresh_fu",
-      kind: "follow_up",
-      state: :active,
-      next_check_at: DateTime.add(@now, -20 * 60, :second),
-      payload: %{"subject" => "pr-review-991", "value" => "Check staging rollout"}
-    }
-
-    with_fakes(
-      %{group_id => "agt_router_4"},
-      %{group_id => []},
-      %{project.id => {:ok, [fresh_follow_up]}},
-      fn ->
-        assert {:ok, %{started: 1}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert [%{attrs: attrs}] = FakeSalixClient.created_tasks()
-        assert attrs["conversation_metadata"]["proactive_reflection"]["cadence"] == "2h"
-
-        assert [{project_id, opts}] = FakeContextStore.calls()
-        assert project_id == project.id
-        assert %DateTime{} = opts[:due_before]
-        assert %DateTime{} = opts[:due_after]
-        assert opts[:limit] == 1
-      end
-    )
-  end
-
-  test "20 old overdue follow-ups do not starve a 21st newly due follow-up in 2h window" do
-    org = insert_org!()
-    project = insert_project!(org)
-    group_id = project.salix_group_id
-
-    old_backlog =
-      for idx <- 1..20 do
-        %{
-          entry_id: "ctx_old_fu_#{idx}",
-          kind: "follow_up",
-          state: :active,
-          next_check_at: DateTime.add(@now, -(10 + idx) * 3_600, :second),
-          payload: %{"subject" => "old-#{idx}", "value" => "Old overdue item #{idx}"}
-        }
-      end
-
-    newly_due = %{
-      entry_id: "ctx_newly_due_21",
-      kind: "follow_up",
-      state: :active,
-      next_check_at: DateTime.add(@now, -15 * 60, :second),
-      payload: %{"subject" => "fresh-21", "value" => "Newly due follow-up"}
-    }
-
-    with_fakes(
-      %{group_id => "agt_router_starve"},
-      %{group_id => []},
-      %{project.id => {:ok, old_backlog ++ [newly_due]}},
-      fn ->
-        assert {:ok, %{started: 1}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert [%{attrs: attrs}] = FakeSalixClient.created_tasks()
-        assert attrs["conversation_metadata"]["proactive_reflection"]["cadence"] == "2h"
-
-        assert [{project_id, opts}] = FakeContextStore.calls()
-        assert project_id == project.id
-        assert opts[:due_before] == @now
-        assert opts[:due_after] == DateTime.add(@now, -7_200, :second)
-        assert opts[:limit] == 1
-      end
-    )
-  end
-
-  test "deduplicates same slot, does not starve daily on 2h replay/conflict, and skips while reflection is running" do
-    org = insert_org!()
-    project = insert_project!(org)
-    group_id = project.salix_group_id
-    slot = div(DateTime.to_unix(@now), 7_200)
-    slot_key_2h = "cft-proactive-2h:#{group_id}:#{slot}"
-    slot_key_daily = "cft-proactive-daily:#{group_id}:2026-12-25"
-
-    recent_conv = %{
-      "conversation_id" => "cnv1_activity",
-      "kind" => "user_chat",
-      "status" => "active",
-      "updated_at" => @now_ms - 10 * 60_000,
-      "metadata" => %{}
-    }
-
-    with_fakes(
-      %{group_id => "agt_router_5"},
-      %{group_id => [recent_conv]},
-      %{},
-      fn ->
-        # 1. Conflict or idempotent replay (%{"inserted" => false}) on 2h is handled as
-        # :already_started and does NOT defer daily on this tick.
-        FakeSalixClient.put_create_result({:ok, %{"inserted" => false}})
-
-        assert {:ok,
-                %{
-                  started: 0,
-                  results: [
-                    {_,
-                     [
-                       {:already_started, "2h", ^slot_key_2h},
-                       {:already_started, "daily", ^slot_key_daily}
-                     ]}
-                  ]
-                }} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert length(FakeSalixClient.created_tasks()) == 2
-
-        FakeSalixClient.put_create_result({:error, {:conflict, "already exists"}})
-
-        assert {:ok,
-                %{
-                  started: 0,
-                  results: [
-                    {_,
-                     [
-                       {:already_started, "2h", ^slot_key_2h},
-                       {:already_started, "daily", ^slot_key_daily}
-                     ]}
-                  ]
-                }} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert length(FakeSalixClient.created_tasks()) == 4
-
-        # 2. Running reflection task updated within 2h blocks any new task.
-        FakeSalixClient.put_create_result(:ok)
-
-        running_reflection = %{
-          "conversation_id" => "cnv1_running_ref",
-          "kind" => "agent_task",
-          "status" => "active",
-          "updated_at" => @now_ms - 5 * 60_000,
-          "metadata" => %{
-            "proactive_reflection" => %{"cadence" => "2h", "slot_key" => "other-slot"}
-          }
-        }
-
-        FakeSalixClient.put_conversations(group_id, [running_reflection, recent_conv])
-        before_count = length(FakeSalixClient.created_tasks())
-
-        assert {:ok, %{started: 0, results: [{_, [{:skipped, :reflection_in_progress}]}]}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert length(FakeSalixClient.created_tasks()) == before_count
-
-        # 3. Completed reflections with same slot_keys prevent re-creating either slot.
-        completed_2h = %{
-          "conversation_id" => "cnv1_done_2h",
-          "kind" => "agent_task",
-          "status" => "completed",
-          "updated_at" => @now_ms - 5 * 60_000,
-          "metadata" => %{
-            "proactive_reflection" => %{"cadence" => "2h", "slot_key" => slot_key_2h}
-          }
-        }
-
-        completed_daily = %{
-          "conversation_id" => "cnv1_done_daily",
-          "kind" => "agent_task",
-          "status" => "completed",
-          "updated_at" => @now_ms - 5 * 60_000,
-          "metadata" => %{
-            "proactive_reflection" => %{"cadence" => "daily", "slot_key" => slot_key_daily}
-          }
-        }
-
-        FakeSalixClient.put_conversations(group_id, [completed_2h, completed_daily, recent_conv])
-
-        assert {:ok, %{started: 0}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert length(FakeSalixClient.created_tasks()) == before_count
-      end
-    )
-  end
-
-  test "sets has_monoid_workspace only when execution_mode is cmft and workspace device is bound" do
-    org = insert_org!()
-
-    cmft_bound_project =
-      insert_project!(org,
-        execution_mode: "cmft",
-        cmft_workspace_device_id: "dev_monoid_workspace_1",
-        cmft_workspace_mode: "full"
-      )
-
-    cloud_with_device_project =
-      insert_project!(org,
-        execution_mode: "cloud",
-        cmft_workspace_device_id: "dev_monoid_workspace_2",
-        cmft_workspace_mode: "full"
-      )
-
-    cloud_project = insert_project!(org, execution_mode: "cloud")
-
-    recent_conv = %{
-      "conversation_id" => "cnv1_recent",
-      "kind" => "user_chat",
-      "status" => "active",
-      "updated_at" => @now_ms - 5 * 60_000,
-      "metadata" => %{}
-    }
-
-    with_fakes(
-      %{
-        cmft_bound_project.salix_group_id => "agt_router_cmft",
-        cloud_with_device_project.salix_group_id => "agt_router_cloud_dev",
-        cloud_project.salix_group_id => "agt_router_cloud"
-      },
-      %{
-        cmft_bound_project.salix_group_id => [recent_conv],
-        cloud_with_device_project.salix_group_id => [recent_conv],
-        cloud_project.salix_group_id => [recent_conv]
-      },
-      %{},
-      fn ->
-        assert {:ok, %{checked: 3, started: 3}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        by_group =
-          FakeSalixClient.created_tasks()
-          |> Map.new(fn %{group_id: gid, attrs: attrs} ->
-            {gid, attrs["conversation_metadata"]["proactive_reflection"]["has_monoid_workspace"]}
-          end)
-
-        assert by_group[cmft_bound_project.salix_group_id] == true
-        assert by_group[cloud_with_device_project.salix_group_id] == false
-        assert by_group[cloud_project.salix_group_id] == false
-      end
-    )
-  end
-
-  test "skips inactive orgs, archived or non-standard projects, and blocked billing accounts" do
-    active_org = insert_org!()
-    inactive_org = insert_org!(status: "suspended")
-    blocked_billing_org = insert_org!()
-
-    Ecto.Adapters.SQL.query!(
-      BillingCore.Repo,
-      "UPDATE billing_accounts SET teams_subscription_required = true WHERE id = $1",
-      [blocked_billing_org.billing_account_id]
-    )
-
-    _archived = insert_project!(active_org, archived_at: @now)
-    _cxo = insert_project!(active_org, kind: "cxo")
-    _privacy = insert_project!(active_org, kind: "privacy")
-    _inactive_org_project = insert_project!(inactive_org)
-    blocked_project = insert_project!(blocked_billing_org)
-
-    recent_conv = %{
-      "conversation_id" => "cnv1_recent",
-      "kind" => "user_chat",
-      "status" => "active",
-      "updated_at" => @now_ms - 5 * 60_000,
-      "metadata" => %{}
-    }
-
-    with_fakes(
-      %{blocked_project.salix_group_id => "agt_router_blocked"},
-      %{blocked_project.salix_group_id => [recent_conv]},
-      %{},
-      fn ->
-        assert {:ok, %{checked: 1, started: 0, results: [{_, [{:skipped, :billing_blocked}]}]}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert FakeSalixClient.created_tasks() == []
-      end
-    )
-  end
-
-  test "rotates bounded batches across ticks using cursor" do
-    org = insert_org!()
-    p1 = insert_project!(org)
-    p2 = insert_project!(org)
-
-    recent_conv = %{
-      "conversation_id" => "cnv1_recent",
-      "kind" => "user_chat",
-      "status" => "active",
-      "updated_at" => @now_ms - 5 * 60_000,
-      "metadata" => %{}
-    }
-
-    with_fakes(
-      %{p1.salix_group_id => "agt_r1", p2.salix_group_id => "agt_r2"},
-      %{p1.salix_group_id => [recent_conv], p2.salix_group_id => [recent_conv]},
-      %{},
-      fn ->
-        assert {:ok, %{checked: 1, started: 1, next_cursor: cursor1}} =
-                 ProactiveReflection.run_due(
-                   now: @now,
-                   batch_size: 1,
-                   context_store: FakeContextStore
-                 )
-
-        assert is_binary(cursor1)
-
-        assert {:ok, %{checked: 1, started: 1, next_cursor: cursor2}} =
-                 ProactiveReflection.run_due(
-                   now: @now,
-                   batch_size: 1,
-                   after_project_id: cursor1,
-                   context_store: FakeContextStore
-                 )
-
-        assert is_binary(cursor2)
-
-        assert {:ok, %{checked: 0, started: 0, next_cursor: nil}} =
-                 ProactiveReflection.run_due(
-                   now: @now,
-                   batch_size: 1,
-                   after_project_id: cursor2,
-                   context_store: FakeContextStore
-                 )
-
-        assert length(FakeSalixClient.created_tasks()) == 2
-      end
-    )
-  end
-
-  test "excludes scheduled tasks and batches TaskLoop lookups in one RPC per group" do
-    org = insert_org!()
-    project = insert_project!(org)
-    group_id = project.salix_group_id
-    recent_ts = @now_ms - 5 * 60_000
-
-    # Real list_group_conversations entries carry no "loop" key.
-    loop_task_1 = %{
-      "conversation_id" => "cnv1_real_loop_1",
-      "kind" => "agent_task",
-      "status" => "active",
-      "updated_at" => recent_ts,
-      "metadata" => %{}
-    }
-
-    loop_task_2 = %{
-      "conversation_id" => "cnv1_real_loop_2",
-      "kind" => "agent_task",
-      "status" => "active",
-      "updated_at" => recent_ts - 60_000,
-      "metadata" => %{}
-    }
-
-    loop_task_3 = %{
-      "conversation_id" => "cnv1_real_loop_3",
-      "kind" => "agent_task",
-      "status" => "active",
-      "updated_at" => recent_ts - 120_000,
-      "metadata" => %{}
-    }
-
-    scheduled_task = %{
-      "conversation_id" => "cnv1_sched",
-      "kind" => "agent_task",
-      "status" => "completed",
-      "updated_at" => recent_ts,
-      "schedule" => %{"schedule_id" => "sch_123", "command" => "check"},
-      "metadata" => %{}
-    }
-
-    normal_task = %{
-      "conversation_id" => "cnv1_normal_task",
-      "kind" => "agent_task",
-      "status" => "completed",
-      "updated_at" => recent_ts,
-      "metadata" => %{}
-    }
-
-    with_fakes(
-      %{group_id => "agt_router_loop"},
-      %{group_id => [loop_task_1, loop_task_2, loop_task_3, scheduled_task]},
-      %{},
-      [
-        task_loops: %{
-          {group_id, "cnv1_real_loop_1"} => %{
-            "trigger" => %{"kind" => "interval"},
-            "status" => "active"
-          },
-          {group_id, "cnv1_real_loop_2"} => %{
-            "trigger" => %{"kind" => "interval"},
-            "status" => "active"
-          },
-          {group_id, "cnv1_real_loop_3"} => %{
-            "trigger" => %{"kind" => "interval"},
-            "status" => "active"
-          }
-        }
-      ],
-      fn ->
-        assert {:ok,
-                %{
-                  checked: 1,
-                  started: 0,
-                  results: [{_, [{:skipped, :idle_2h}, {:skipped, :idle_daily}]}]
-                }} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert FakeSalixClient.created_tasks() == []
-
-        # Single batch RPC for all 3 agent_task conversations (reused across 2h + daily in the same tick).
-        assert [{^group_id, looked_up_ids}] = FakeSalixClient.loop_lookups()
-
-        assert Enum.sort(looked_up_ids) == [
-                 "cnv1_real_loop_1",
-                 "cnv1_real_loop_2",
-                 "cnv1_real_loop_3"
-               ]
-
-        # Batch lookup error fails closed (never wakes an idle Swarm).
-        FakeSalixClient.put_conversations(group_id, [normal_task])
-        FakeSalixClient.put_task_loops_error({:error, :unavailable})
-
-        assert {:ok,
-                %{
-                  checked: 1,
-                  started: 0,
-                  results: [{_, [{:skipped, :idle_2h}, {:skipped, :idle_daily}]}]
-                }} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert FakeSalixClient.created_tasks() == []
-
-        # When batch lookup succeeds and includes a non-loop agent_task, 2h reflection triggers.
-        FakeSalixClient.put_task_loops_error(nil)
-        FakeSalixClient.put_conversations(group_id, [loop_task_1, normal_task])
-
-        assert {:ok, %{checked: 1, started: 1}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert length(FakeSalixClient.created_tasks()) == 1
-      end
-    )
-  end
-
-  test "15 normal conversations pushing 2h reflection off page deduplicate 2h via PK lookup without starving daily, while running 2h defers daily" do
-    org = insert_org!()
-    project = insert_project!(org)
-    group_id = project.salix_group_id
-    slot = div(DateTime.to_unix(@now), 7_200)
-    slot_key_2h = "cft-proactive-2h:#{group_id}:#{slot}"
-    slot_key_daily = "cft-proactive-daily:#{group_id}:2026-12-25"
-
-    normal_convs =
-      for idx <- 1..15 do
-        %{
-          "conversation_id" => "cnv1_human_activity_#{idx}",
-          "kind" => "user_chat",
-          "status" => "active",
-          "updated_at" => @now_ms - idx * 60_000,
-          "metadata" => %{}
-        }
-      end
-
-    completed_2h = %{
-      "conversation_id" => "cnv1_done_2h_offpage",
-      "kind" => "agent_task",
-      "status" => "completed",
-      "updated_at" => @now_ms - 25 * 60_000,
-      "metadata" => %{
-        "proactive_reflection" => %{
-          "cadence" => "2h",
-          "slot_key" => slot_key_2h
-        }
-      }
-    }
-
-    # 15 normal chats fill list_group_conversations(limit: 15), pushing completed_2h off-page.
-    # O(1) PK lookup finds completed_2h -> skips 2h (:slot_exists) and starts daily normally!
-    with_fakes(
-      %{group_id => "agt_router_pk"},
-      %{group_id => normal_convs},
-      %{},
-      [
-        create_requests: %{
-          {group_id, slot_key_2h} => %{
-            "disposition" => "created",
-            "conversation_id" => "cnv1_done_2h_offpage"
-          }
-        },
-        conversations_by_id: %{
-          {group_id, "cnv1_done_2h_offpage"} => completed_2h
-        }
-      ],
-      fn ->
-        assert {:ok,
-                %{
-                  checked: 1,
-                  started: 1,
-                  results: [
-                    {_,
-                     [
-                       {:skipped, :slot_exists},
-                       {:started, "daily", ^slot_key_daily}
-                     ]}
-                  ]
-                }} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert [%{attrs: attrs}] = FakeSalixClient.created_tasks()
-        assert attrs["client_request_id"] == slot_key_daily
-
-        # When the off-page 2h reflection is still active/running, daily is deferred.
-        running_2h = Map.put(completed_2h, "status", "active")
-        FakeSalixClient.put_conversation_by_id(group_id, "cnv1_done_2h_offpage", running_2h)
-        FakeSalixClient.put_conversations(group_id, normal_convs)
-
-        assert {:ok,
-                %{
-                  checked: 1,
-                  started: 0,
-                  results: [{_, [{:skipped, :reflection_in_progress}]}]
-                }} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        # PK lookup error fails closed (does not create duplicate reflection).
-        FakeSalixClient.put_lookup_error({:error, :unavailable})
-
-        assert {:ok,
-                %{
-                  checked: 1,
-                  started: 0,
-                  results: [
-                    {_,
-                     [
-                       {:skipped, :slot_lookup_unavailable},
-                       {:skipped, :slot_lookup_unavailable}
-                     ]}
-                  ]
-                }} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
-
-        assert length(FakeSalixClient.created_tasks()) == 1
-      end
-    )
-  end
-
-  test "isolates an exception in one swarm so subsequent swarms in the batch still run" do
-    org = insert_org!()
-    p1 = insert_project!(org)
-    p2 = insert_project!(org)
-
-    # Ensure the failing project sorts first by UUID.
-    [first, second] = Enum.sort_by([p1, p2], & &1.id)
-
-    recent_conv = %{
-      "conversation_id" => "cnv1_recent",
-      "kind" => "user_chat",
-      "status" => "active",
-      "updated_at" => @now_ms - 5 * 60_000,
-      "metadata" => %{}
-    }
-
-    with_fakes(
-      %{
-        first.salix_group_id => "agt_r_first",
-        second.salix_group_id => "agt_r_second"
-      },
-      %{
-        first.salix_group_id => [recent_conv],
-        second.salix_group_id => [recent_conv]
-      },
       %{},
       [raise_on_groups: MapSet.new([first.salix_group_id])],
       fn ->
         assert {:ok, %{checked: 2, started: 1, results: results}} =
-                 ProactiveReflection.run_due(now: @now, context_store: FakeContextStore)
+                 BridgeForTeams.PresetReflectionLoops.ensure_seeded(now: @now)
 
         by_pid = Map.new(results)
         assert by_pid[first.id] == [{:error, :swarm_failed}]
-        assert [{:started, "2h", _}, {:skipped, :daily_deferred_after_2h}] = by_pid[second.id]
+        assert [{:started, "2h", _}] = by_pid[second.id]
 
         assert [%{group_id: gid}] = FakeSalixClient.created_tasks()
         assert gid == second.salix_group_id
@@ -1112,25 +416,33 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
 
   test "a deleted Task stays unavailable and an unknown disposition is logged" do
     group = insert_project!(insert_org!()).salix_group_id
+    group2 = insert_project!(insert_org!()).salix_group_id
     key = "cft-preset-loop-2h:#{group}"
+    key2 = "cft-preset-loop-2h:#{group2}"
 
     requests = %{
       {group, key} => %{"disposition" => "reserved_task_unavailable"},
-      {group, "cft-preset-loop-daily:#{group}"} => %{"disposition" => "unknown"}
+      {group2, key2} => %{"disposition" => "unknown"}
     }
 
-    with_fakes(%{group => "agt_router"}, %{}, %{}, [create_requests: requests], fn ->
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          for _ <- 1..2 do
-            assert {:ok, %{started: 0}} = BridgeForTeams.PresetReflectionLoops.ensure_seeded([])
-          end
-        end)
+    with_fakes(
+      %{group => "agt_router", group2 => "agt_router2"},
+      %{},
+      %{},
+      [create_requests: requests],
+      fn ->
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            for _ <- 1..2 do
+              assert {:ok, %{started: 0}} = BridgeForTeams.PresetReflectionLoops.ensure_seeded([])
+            end
+          end)
 
-      assert log =~ "unexpected_disposition"
-      assert FakeSalixClient.created_tasks() == []
-      assert FakeSalixClient.install_calls() == 0
-    end)
+        assert log =~ "unexpected_disposition"
+        assert FakeSalixClient.created_tasks() == []
+        assert FakeSalixClient.install_calls() == 0
+      end
+    )
   end
 
   test "an older Salix node cannot fall back to an ordinary Task" do
@@ -1147,18 +459,18 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
         SystemsRuntime.delete_env(:bridge_for_teams_core, :preset_create_error)
       end
 
-      assert {:ok, %{started: 2}} = BridgeForTeams.PresetReflectionLoops.ensure_seeded([])
+      assert {:ok, %{started: 1}} = BridgeForTeams.PresetReflectionLoops.ensure_seeded([])
     end)
   end
 
-  test "preset mode seeds once, repairs a pending install and respects admin decisions" do
+  test "preset mode seeds once, repairs a pending install, respects admin decisions, and is a no-op when disabled" do
     project = insert_project!(insert_org!())
     group = project.salix_group_id
     worker = ProactiveReflection.Worker
 
     with_fakes(%{group => "agt_router"}, %{}, %{}, fn ->
-      SystemsRuntime.put_env(:bridge_for_teams_core, worker, enabled: true, mode: :preset_loops)
-      assert {:ok, %{started: 2}} = worker.tick(now: @now)
+      SystemsRuntime.put_env(:bridge_for_teams_core, worker, enabled: true)
+      assert {:ok, %{started: 1}} = worker.tick(now: @now)
       assert {:ok, %{started: 0}} = worker.tick(now: @now)
 
       attrs =
@@ -1167,26 +479,27 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
         end)
 
       assert attrs == %{
-               "cft-preset-loop-2h:#{group}" => %{"every_minutes" => 120},
-               "cft-preset-loop-daily:#{group}" => %{"cron" => "15 2 * * *", "timezone" => "UTC"}
+               "cft-preset-loop-2h:#{group}" => %{"every_minutes" => 120}
              }
 
       FakeSalixClient.status(group, "cnv1_1", "paused")
-      FakeSalixClient.status(group, "cnv1_2", "ended")
       assert {:ok, %{started: 0}} = worker.tick(now: @now)
       FakeSalixClient.status(group, "cnv1_1", "pending")
       assert {:ok, %{started: 1}} = worker.tick(now: @now)
-      assert length(FakeSalixClient.created_tasks()) == 2
-      SystemsRuntime.put_env(:bridge_for_teams_core, worker, enabled: true, mode: :legacy)
-      assert {:skip, :mode_legacy} = BridgeForTeams.PresetReflectionLoops.wake(group, "daily")
+      assert length(FakeSalixClient.created_tasks()) == 1
 
-      FakeSalixClient.put_conversations(group, [%{"kind" => "user_chat", "updated_at" => @now_ms}])
+      calls_before = length(FakeSalixClient.get_group_calls())
+      SystemsRuntime.put_env(:bridge_for_teams_core, worker, enabled: false)
+      assert {:skip, :disabled} = BridgeForTeams.PresetReflectionLoops.wake(group, "2h")
 
-      assert {:ok, %{started: 1}} = worker.tick(now: @now, context_store: FakeContextStore)
+      assert {:ok, %{checked: 0, started: 0, next_cursor: nil, results: []}} =
+               worker.tick(now: @now)
+
+      assert length(FakeSalixClient.get_group_calls()) == calls_before
     end)
   end
 
-  test "eligibility is checked again at each wake, including billing and bound workspace" do
+  test "eligibility is checked again at each wake, including unsupported cadence, first-of-day, billing and bound workspace" do
     org = insert_org!()
     project = insert_project!(org)
     group = project.salix_group_id
@@ -1198,25 +511,62 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
     with_fakes(
       %{},
       %{},
-      %{project.id => {:ok, [%{next_check_at: DateTime.add(@now, -9000, :second)}]}},
+      %{
+        project.id =>
+          {:ok,
+           [
+             %{
+               entry_id: "fu_old",
+               next_check_at: DateTime.add(@now, -9000, :second),
+               payload: %{"subject" => "Old follow-up", "follow_up_basis" => "agent_owned"}
+             }
+           ]}
+      },
       fn ->
-        assert {:skip, :idle} = ProactiveReflection.preset_prompt(group, "2h", @now)
-        assert {:deliver, cloud} = ProactiveReflection.preset_prompt(group, "daily", @now)
-        assert [{_, short}, {_, daily}] = FakeContextStore.calls()
-        assert short[:due_after] == DateTime.add(@now, -7200, :second)
-        assert daily[:due_before] == @now
-        refute Keyword.has_key?(daily, :due_after)
+        assert {:skip, :unsupported_cadence} =
+                 ProactiveReflection.preset_prompt(group, "unknown", @now)
+
+        # Already woke after today's 01:00Z -> not first_of_day, old follow-up >2h ago stays idle.
+        same_day_wake_ms = DateTime.to_unix(~U[2026-12-25 02:30:00Z], :millisecond)
+
+        assert {:skip, :idle} =
+                 ProactiveReflection.preset_prompt(group, "2h", @now, %{
+                   last_wake_at_ms: same_day_wake_ms
+                 })
+
+        # No prior wake today -> first_of_day wakes on overdue follow-up.
+        assert {:deliver, cloud} = ProactiveReflection.preset_prompt(group, "2h", @now)
+        assert cloud =~ "fu_old"
 
         FakeSalixClient.put_conversations(group, [
-          %{"kind" => "user_chat", "updated_at" => @now_ms}
+          %{
+            "conversation_id" => "cnv1_router",
+            "kind" => "user_chat",
+            "status" => "active",
+            "title" => "Team Router",
+            "updated_at" => @now_ms
+          }
         ])
 
-        assert {:deliver, first} = ProactiveReflection.preset_prompt(group, "2h", @now)
+        assert {:deliver, first} =
+                 ProactiveReflection.preset_prompt(group, "2h", @now, %{
+                   last_wake_at_ms: same_day_wake_ms
+                 })
+
+        assert first =~ "cnv1_router"
 
         assert {:deliver, second} =
-                 ProactiveReflection.preset_prompt(group, "2h", DateTime.add(@now, 60, :second))
+                 ProactiveReflection.preset_prompt(
+                   group,
+                   "2h",
+                   DateTime.add(@now, 60, :second),
+                   %{last_wake_at_ms: same_day_wake_ms + 60_000}
+                 )
 
         refute first == second
+
+        # Same conversations and timestamp, only toggling has_monoid_workspace? binding.
+        assert {:deliver, cloud_same} = ProactiveReflection.preset_prompt(group, "2h", @now)
 
         Repo.update!(
           Ecto.Changeset.change(project,
@@ -1226,8 +576,8 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
           )
         )
 
-        assert {:deliver, bound} = ProactiveReflection.preset_prompt(group, "daily", @now)
-        refute bound == cloud
+        assert {:deliver, bound_same} = ProactiveReflection.preset_prompt(group, "2h", @now)
+        refute bound_same == cloud_same
 
         Ecto.Adapters.SQL.query!(
           BillingCore.Repo,
@@ -1235,19 +585,402 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
           [org.billing_account_id]
         )
 
-        assert {:skip, :unentitled} = ProactiveReflection.preset_prompt(group, "daily", @now)
+        assert {:skip, :unentitled} = ProactiveReflection.preset_prompt(group, "2h", @now)
       end
     )
   end
 
-  test "production stays disabled and staging can switch back to one-shot Tasks" do
+  test "first_of_day_wake? and render_wake_digest enforce 01:00Z boundary, credential redaction, and 2048B UTF-8 cap" do
+    refute ProactiveReflection.first_of_day_wake?(~U[2026-12-25 00:59:00Z], nil)
+    assert ProactiveReflection.first_of_day_wake?(~U[2026-12-25 01:00:00Z], nil)
+
+    assert ProactiveReflection.first_of_day_wake?(
+             ~U[2026-12-25 03:00:00Z],
+             DateTime.to_unix(~U[2026-12-25 00:45:00Z], :millisecond)
+           )
+
+    refute ProactiveReflection.first_of_day_wake?(
+             ~U[2026-12-25 03:00:00Z],
+             DateTime.to_unix(~U[2026-12-25 01:00:00Z], :millisecond)
+           )
+
+    now_ms = @now_ms
+    since_ms = now_ms - 7_200_000
+
+    convs =
+      [
+        %{
+          "conversation_id" => "cnv1_router",
+          "kind" => "user_chat",
+          "status" => "active",
+          "title" => "Main Router",
+          "updated_at" => now_ms
+        },
+        %{
+          "conversation_id" => "cnv1_secret",
+          "kind" => "agent_task",
+          "status" => "active",
+          "title" => "Bearer example_token_1234567890abcdef",
+          "updated_at" => now_ms - 1_000
+        }
+      ] ++
+        for i <- 1..12 do
+          %{
+            "conversation_id" => "cnv1_task_#{i}",
+            "kind" => "agent_task",
+            "status" => "active",
+            "title" => String.duplicate("中文任务标题", 15) <> " #{i}",
+            "updated_at" => now_ms - i * 2_000
+          }
+        end
+
+    follow_ups =
+      for i <- 1..10 do
+        %{
+          entry_id: "fu_#{i}",
+          next_check_at: DateTime.add(@now, (i - 3) * 3600, :second),
+          payload: %{
+            "subject" => String.duplicate("跟进主题", 25) <> " #{i}",
+            "follow_up_basis" => "agent_owned"
+          }
+        }
+      end
+
+    digest =
+      ProactiveReflection.render_wake_digest(
+        convs,
+        follow_ups,
+        %{last_handoff: %{at_ms: now_ms - 3_600_000, preview: String.duplicate("交接摘要", 80)}},
+        %{now_ms: now_ms, since_ms: since_ms}
+      )
+
+    assert String.valid?(digest)
+    assert byte_size(digest) <= 2_048
+    assert digest =~ "cnv1_router"
+    refute digest =~ "example_token_1234567890abcdef"
+    refute digest =~ "cnv1_secret"
+
+    # 00:55Z wake stays before 01:00Z boundary so 02:55Z wake still triggers first_of_day.
+    assert ProactiveReflection.first_of_day_wake?(
+             ~U[2026-12-25 02:55:00Z],
+             DateTime.to_unix(~U[2026-12-25 00:55:00Z], :millisecond)
+           )
+
+    # Malformed follow-up entries and out-of-range millisecond timestamps degrade safely.
+    dirty_only_digest =
+      ProactiveReflection.render_wake_digest(
+        [
+          %{
+            "conversation_id" => "cnv1_router",
+            "kind" => "user_chat",
+            "status" => "active",
+            "title" => "Main Router",
+            "updated_at" => 999_999_999_999_999_999
+          }
+        ],
+        [
+          nil,
+          "not_a_map",
+          %{
+            entry_id: %{"bad" => 1},
+            next_check_at: 999_999_999_999_999_999,
+            payload: "not_a_map"
+          }
+        ],
+        %{},
+        %{now_ms: now_ms, since_ms: since_ms}
+      )
+
+    assert dirty_only_digest =~ "unknown"
+
+    nested_fields_digest =
+      ProactiveReflection.render_wake_digest(
+        [],
+        [
+          %{
+            entry_id: "fu_valid",
+            next_check_at: @now,
+            payload: %{
+              "subject" => %{"nested" => "ignored"},
+              "follow_up_basis" => %{"nested" => "ignored"}
+            }
+          }
+        ],
+        %{},
+        %{now_ms: now_ms, since_ms: since_ms}
+      )
+
+    assert nested_fields_digest =~ "fu_valid"
+    assert nested_fields_digest =~ "basis=agent_owned"
+
+    # Full-load regression: 8 active 60-hanzi agent_task conversations must not evict the triggering follow-up.
+    heavy_convs =
+      [
+        %{
+          "conversation_id" => "cnv1_router_heavy",
+          "kind" => "user_chat",
+          "status" => "active",
+          "title" => "Main Router",
+          "updated_at" => now_ms
+        }
+      ] ++
+        for i <- 1..8 do
+          %{
+            "conversation_id" => "cnv1_heavy_#{i}",
+            "kind" => "agent_task",
+            "status" => "active",
+            "title" => String.duplicate("长标题任务", 12),
+            "updated_at" => now_ms - i * 1_000
+          }
+        end
+
+    heavy_digest =
+      ProactiveReflection.render_wake_digest(
+        heavy_convs,
+        [
+          %{
+            entry_id: "fu_trigger_priority",
+            next_check_at: DateTime.add(@now, -60, :second),
+            payload: %{"subject" => "Must not be evicted", "follow_up_basis" => "agent_owned"}
+          }
+        ],
+        %{},
+        %{now_ms: now_ms, since_ms: since_ms}
+      )
+
+    assert String.valid?(heavy_digest)
+    assert byte_size(heavy_digest) <= 2_048
+    assert heavy_digest =~ "fu_trigger_priority"
+
+    # Full-load regression: 8 long CJK follow-ups with 79B triage-context IDs must not starve
+    # the Router pointer, last handoff preview, or moved conversation pointers.
+    # Place the Router conversation outside [since_ms, now_ms] so its ID only appears via the Router header.
+    heavy_convs_stale_router =
+      List.update_at(heavy_convs, 0, &Map.put(&1, "updated_at", since_ms - 60_000))
+
+    long_cjk_follow_ups =
+      for i <- 1..8 do
+        hex = String.duplicate(Integer.to_string(i), 64)
+
+        %{
+          entry_id: "triage-context-" <> hex,
+          next_check_at: DateTime.add(@now, -i * 3600, :second),
+          payload: %{
+            "subject" => "预发环境反思跟进项与跨渠道状态核对主题编号#{i}" <> String.duplicate("详情", 20),
+            "follow_up_basis" => "agent_owned"
+          }
+        }
+      end
+
+    balanced_digest =
+      ProactiveReflection.render_wake_digest(
+        heavy_convs_stale_router,
+        long_cjk_follow_ups,
+        %{
+          last_handoff: %{
+            at_ms: now_ms - 3_600_000,
+            preview: "上次反思已向路由同步跟进摘要并确认待办项状态"
+          }
+        },
+        %{now_ms: now_ms, since_ms: since_ms}
+      )
+
+    assert String.valid?(balanced_digest)
+    assert byte_size(balanced_digest) <= 2_048
+    assert balanced_digest =~ "cnv1_router_heavy"
+    assert balanced_digest =~ "上次反思已向路由同步跟进摘要"
+    assert balanced_digest =~ "triage-context-1111"
+    assert balanced_digest =~ "cnv1_heavy_1"
+
+    # When total size fits within 2,048 bytes, all 3 long CJK DUE follow-ups and the moved
+    # conversation must be preserved without premature per-section truncation.
+    three_due_digest =
+      ProactiveReflection.render_wake_digest(
+        [
+          %{
+            "conversation_id" => "cnv1_router_fit",
+            "kind" => "user_chat",
+            "status" => "active",
+            "title" => "Main Router",
+            "updated_at" => since_ms - 60_000
+          },
+          %{
+            "conversation_id" => "cnv1_moved_fit",
+            "kind" => "agent_task",
+            "status" => "active",
+            "title" => "活跃任务",
+            "updated_at" => now_ms - 1_000
+          }
+        ],
+        Enum.take(long_cjk_follow_ups, 3),
+        %{},
+        %{now_ms: now_ms, since_ms: since_ms}
+      )
+
+    assert String.valid?(three_due_digest)
+    assert byte_size(three_due_digest) <= 2_048
+    assert three_due_digest =~ "triage-context-1111"
+    assert three_due_digest =~ "triage-context-2222"
+    assert three_due_digest =~ "triage-context-3333"
+    assert three_due_digest =~ "cnv1_moved_fit"
+
+    # Exact 2,048-byte boundary preserves every line without truncation.
+    boundary_convs = [
+      %{
+        "conversation_id" => "cnv1_boundary_moved",
+        "kind" => "agent_task",
+        "status" => "active",
+        "title" => "T",
+        "updated_at" => now_ms - 1_000
+      }
+    ]
+
+    boundary_fus =
+      for i <- 1..8 do
+        hex = String.duplicate(Integer.to_string(i), 64)
+
+        %{
+          entry_id: "triage-context-" <> hex,
+          next_check_at: DateTime.add(@now, -i * 60, :second),
+          payload: %{
+            "subject" => String.duplicate("a", 80),
+            "follow_up_basis" => "agent_owned"
+          }
+        }
+      end
+
+    base_boundary_digest =
+      ProactiveReflection.render_wake_digest(
+        boundary_convs,
+        boundary_fus,
+        %{last_handoff: %{at_ms: now_ms - 60_000, preview: "p"}},
+        %{now_ms: now_ms, since_ms: since_ms}
+      )
+
+    pad_needed = 2_048 - byte_size(base_boundary_digest)
+    assert pad_needed > 0 and pad_needed <= 199
+
+    expected_preview = "p" <> String.duplicate("x", pad_needed)
+
+    exact_boundary_digest =
+      ProactiveReflection.render_wake_digest(
+        boundary_convs,
+        boundary_fus,
+        %{
+          last_handoff: %{
+            at_ms: now_ms - 60_000,
+            preview: expected_preview
+          }
+        },
+        %{now_ms: now_ms, since_ms: since_ms}
+      )
+
+    assert byte_size(exact_boundary_digest) == 2_048
+    assert exact_boundary_digest =~ expected_preview
+    assert exact_boundary_digest =~ "triage-context-1111"
+    assert exact_boundary_digest =~ "triage-context-8888"
+    assert exact_boundary_digest =~ "cnv1_boundary_moved"
+  end
+
+  test "non-first-of-day wake queries [since, now] so newly due follow-up behind >12 older overdue items wakes and appears first" do
+    org = insert_org!()
+    project = insert_project!(org)
+    group = project.salix_group_id
+    same_day_wake_ms = DateTime.to_unix(~U[2026-12-25 02:30:00Z], :millisecond)
+
+    SystemsRuntime.put_env(:bridge_for_teams_core, ProactiveReflection,
+      context_store: FakeContextStore
+    )
+
+    old_overdue =
+      for i <- 1..15 do
+        %{
+          entry_id: "fu_old_#{i}",
+          next_check_at: DateTime.add(@now, -(20_000 + i * 60), :second),
+          payload: %{"subject" => "Old overdue #{i}", "follow_up_basis" => "agent_owned"}
+        }
+      end
+
+    newly_due = %{
+      entry_id: "fu_newly_due",
+      next_check_at: DateTime.add(@now, -300, :second),
+      payload: %{"subject" => "Window due item", "follow_up_basis" => "agent_owned"}
+    }
+
+    upcoming_1h = %{
+      entry_id: "fu_upcoming_1h",
+      next_check_at: DateTime.add(@now, 3_600, :second),
+      payload: %{"subject" => "Upcoming 1h item", "follow_up_basis" => "agent_owned"}
+    }
+
+    too_far_30h = %{
+      entry_id: "fu_too_far_30h",
+      next_check_at: DateTime.add(@now, 30 * 3_600, :second),
+      payload: %{"subject" => "Out of 24h window item", "follow_up_basis" => "agent_owned"}
+    }
+
+    with_fakes(
+      %{},
+      %{},
+      %{project.id => {:ok, old_overdue ++ [newly_due, upcoming_1h, too_far_30h]}},
+      fn ->
+        assert {:deliver, prompt} =
+                 ProactiveReflection.preset_prompt(group, "2h", @now, %{
+                   last_wake_at_ms: same_day_wake_ms
+                 })
+
+        assert [{_, trigger_opts}, {_, upcoming_opts}] = FakeContextStore.calls()
+        assert trigger_opts[:due_after] == DateTime.from_unix!(same_day_wake_ms, :millisecond)
+        assert trigger_opts[:due_before] == @now
+        assert upcoming_opts[:due_after] == @now
+
+        assert prompt =~ "fu_newly_due"
+        assert prompt =~ "fu_upcoming_1h"
+        refute prompt =~ "fu_too_far_30h"
+        {newly_pos, _} = :binary.match(prompt, "fu_newly_due")
+        {upcoming_pos, _} = :binary.match(prompt, "fu_upcoming_1h")
+        assert newly_pos < upcoming_pos
+      end
+    )
+  end
+
+  test "context store errors, exits, and all-invalid entries skip with :context_store_error when idle and degrade when active" do
+    org = insert_org!()
+    project = insert_project!(org)
+    group = project.salix_group_id
+
+    SystemsRuntime.put_env(:bridge_for_teams_core, ProactiveReflection,
+      context_store: FakeContextStore
+    )
+
+    for failure <- [{:error, :timeout}, {:exit, :down}, {:raw, [nil]}] do
+      with_fakes(%{}, %{}, %{project.id => failure}, fn ->
+        assert {:skip, :context_store_error} =
+                 ProactiveReflection.preset_prompt(group, "2h", @now)
+
+        FakeSalixClient.put_conversations(group, [
+          %{
+            "conversation_id" => "cnv1_active",
+            "kind" => "user_chat",
+            "status" => "active",
+            "title" => "Active Router",
+            "updated_at" => @now_ms
+          }
+        ])
+
+        assert {:deliver, prompt} = ProactiveReflection.preset_prompt(group, "2h", @now)
+        assert prompt =~ "cnv1_active"
+      end)
+    end
+  end
+
+  test "production stays disabled and staging seeds only the 2h preset" do
     env = %{
       "COMMA_ENVIRONMENT" => "prod",
       "COMMA_SUBSYSTEMS" => "alert_router",
       "COMMA_RELEASE_JOB" => nil,
       "ALERT_ROUTER_DATABASE_URL" => "ecto://unused:unused@localhost/unused",
-      "CFT_PROACTIVE_REFLECTION_ENABLED" => nil,
-      "CFT_PROACTIVE_REFLECTION_MODE" => nil
+      "CFT_PROACTIVE_REFLECTION_ENABLED" => nil
     }
 
     previous = Map.new(env, fn {key, _} -> {key, System.get_env(key)} end)
@@ -1260,11 +993,34 @@ defmodule BridgeForTeams.ProactiveReflectionTest do
       |> get_in([:bridge_for_teams_core, ProactiveReflection.Worker])
     end
 
-    refute read.()[:enabled]
-    System.put_env("COMMA_ENVIRONMENT", "staging")
-    assert read.()[:enabled]
-    assert read.()[:mode] == :preset_loops
-    System.put_env("CFT_PROACTIVE_REFLECTION_MODE", "legacy")
-    assert read.()[:mode] == :legacy
+    project = insert_project!(insert_org!())
+    group = project.salix_group_id
+    worker = ProactiveReflection.Worker
+
+    with_fakes(
+      %{group => "agt_router"},
+      %{group => [%{"kind" => "user_chat", "updated_at" => @now_ms}]},
+      %{},
+      fn ->
+        prod_cfg = read.()
+        refute prod_cfg[:enabled]
+        SystemsRuntime.put_env(:bridge_for_teams_core, worker, prod_cfg)
+        assert {:ok, %{checked: 0, started: 0}} = worker.tick(now: @now)
+        assert FakeSalixClient.get_group_calls() == []
+        assert FakeSalixClient.created_tasks() == []
+
+        System.put_env("COMMA_ENVIRONMENT", "staging")
+        staging_cfg = read.()
+        assert staging_cfg[:enabled]
+        SystemsRuntime.put_env(:bridge_for_teams_core, worker, staging_cfg)
+        assert {:ok, %{started: 1}} = worker.tick(now: @now)
+
+        assert [%{attrs: %{"client_request_id" => "cft-preset-loop-2h:" <> ^group}}] =
+                 FakeSalixClient.created_tasks()
+
+        System.put_env("CFT_PROACTIVE_REFLECTION_ENABLED", "false")
+        refute read.()[:enabled]
+      end
+    )
   end
 end

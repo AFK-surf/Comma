@@ -34,12 +34,18 @@ function standIn(name) {
 }
 
 /** The old feed's objects: name → bytes, built on the live shape. */
-export function oldFeedObjects(channel = "staging") {
-  const cfg = channelConfig(channel);
-  const shape = channel === "staging" ? join(here, "live-shape") : join(here, "live-shape", channel);
+export function oldFeedObjects(channel = "staging", platform = "win-x64") {
+  const cfg = channelConfig(channel, platform);
+  const shape =
+    platform === "mac-arm64"
+      ? join(here, "live-shape", "mac")
+      : channel === "staging"
+        ? join(here, "live-shape")
+        : join(here, "live-shape", channel);
   const live = JSON.parse(readFileSync(join(shape, cfg.feed), "utf8"));
   const assets = JSON.parse(readFileSync(join(shape, cfg.manifest), "utf8"));
-  const pointer = readFileSync(join(shape, cfg.setupPointer), "utf8");
+  const pointerName = platform === "mac-arm64" ? cfg.dmgPointer : cfg.setupPointer;
+  const pointer = readFileSync(join(shape, pointerName), "utf8");
   const objects = new Map();
   const feed = { Assets: [] };
   for (const entry of live.Assets) {
@@ -54,9 +60,9 @@ export function oldFeedObjects(channel = "staging") {
   for (const a of assets) {
     if (!objects.has(a.RelativeFileName)) objects.set(a.RelativeFileName, standIn(a.RelativeFileName));
   }
-  const setupName = pointer.trim();
-  objects.set(setupName, standIn(setupName));
-  objects.set(cfg.setupPointer, Buffer.from(pointer, "utf8"));
+  const installerName = pointer.trim();
+  objects.set(installerName, standIn(installerName));
+  objects.set(pointerName, Buffer.from(pointer, "utf8"));
   objects.set(cfg.manifest, Buffer.from(JSON.stringify(assets), "utf8"));
   // (Squirrel's RELEASES: the Full entries, `SHA1 FileName Size`, as the live one lists them, BOM first)
   const fulls = feed.Assets.filter((a) => a.Type === "Full").toReversed();
@@ -66,22 +72,38 @@ export function oldFeedObjects(channel = "staging") {
 }
 
 /** Every object of the drills' store: its key and bytes. */
-export function storeObjects(channel = "staging") {
+export function storeObjects(channel = "staging", platform = "win-x64") {
   const all = new Map();
-  for (const [name, bytes] of oldFeedObjects(channel)) all.set(`${channelConfig(channel).oldPrefix}/${name}`, bytes);
+  for (const [name, bytes] of oldFeedObjects(channel, platform)) all.set(`${channelConfig(channel, platform).oldPrefix}/${name}`, bytes);
   return all;
 }
 
 function main() {
   const args = process.argv.slice(2);
-  if (!(args.length === 2 || args.length === 4) || args[0] !== "--out" || (args.length === 4 && args[2] !== "--channel")) {
-    console.error("usage: fixture.mjs --out <dir> [--channel staging|prod]");
+  let out = null;
+  let channel = "staging";
+  let platform = "win-x64";
+  for (let i = 0; i < args.length; i += 2) {
+    const flag = args[i];
+    const value = args[i + 1];
+    if (!value) {
+      out = null;
+      break;
+    }
+    if (flag === "--out") out = value;
+    else if (flag === "--channel") channel = value;
+    else if (flag === "--platform") platform = value;
+    else {
+      out = null;
+      break;
+    }
+  }
+  if (!out) {
+    console.error("usage: fixture.mjs --out <dir> [--channel staging|prod] [--platform win-x64|mac-arm64]");
     process.exit(2);
   }
-  const out = args[1];
-  const channel = args[3] ?? "staging";
-  const { oldPrefix, inheritPrefix } = channelConfig(channel);
-  const all = storeObjects(channel);
+  const { oldPrefix, inheritPrefix } = channelConfig(channel, platform);
+  const all = storeObjects(channel, platform);
   for (const [key, bytes] of all) {
     mkdirSync(dirname(join(out, key)), { recursive: true });
     writeFileSync(join(out, key), bytes);

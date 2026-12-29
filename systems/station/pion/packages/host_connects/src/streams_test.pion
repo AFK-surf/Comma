@@ -1,0 +1,2093 @@
+import "crypto"
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "proc"
+import "thread"
+import "websocket"
+
+fn make_lfi_test_ref(tag : String) -> (String, String) {
+  // 43-char [A-Za-z0-9_-] token
+  let pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+  let raw = tag + pad
+  let token = raw.slice(0, 43)
+  ("lfi1_" + token, token)
+}
+
+fn make_pattern_bytes(n : Int, seed : Int) -> Bytes {
+  let out = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    out[i] = ((i * 31 + seed) & 0xFF).to_byte()
+    i = i + 1
+  }
+  out
+}
+
+fn bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn build_lfi_fixture(
+  w : World,
+  base_dir : String,
+  tag : String,
+  payload : Bytes,
+  owner_user_id : String,
+  state : String,
+  version : Int,
+) -> (String, String, String, String) {
+  let idx_root = fs::join(base_dir, "lfi-" + tag)
+  let entries_dir = fs::join(idx_root, "entries")
+  let objects_dir = fs::join(idx_root, "objects")
+  match fs::create_dir_all(w, entries_dir) {
+    Ok(()) => ()
+    Err(e) => panic("create entries dir: " + e.to_string())
+  }
+  match fs::create_dir_all(w, objects_dir) {
+    Ok(()) => ()
+    Err(e) => panic("create objects dir: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, idx_root, 448)
+  let _ = fs::set_permissions(w, entries_dir, 448)
+  let _ = fs::set_permissions(w, objects_dir, 448)
+
+  let (ref_id, obj_id) = make_lfi_test_ref(tag)
+  let sha = crypto::sha256_hex(payload)
+  let obj_path = fs::join(objects_dir, obj_id)
+  match fs::write_atomic(w, obj_path, payload) {
+    Ok(()) => ()
+    Err(e) => panic("write object: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, obj_path, 384)
+
+  let fields : Array[json::JsonField] = [
+    json::field("created_at_ms", json::JsonValue::JInt(1700000000000L)),
+    json::field("display_name", json::JsonValue::JStr("sample.bin")),
+    json::field("local_file_ref", json::JsonValue::JStr(ref_id)),
+    json::field("media_type", json::JsonValue::JStr("application/octet-stream")),
+    json::field("object_id", json::JsonValue::JStr(obj_id)),
+    json::field("sha256", json::JsonValue::JStr(sha)),
+    json::field("size", json::JsonValue::JInt(payload.length().to_int64())),
+    json::field("state", json::JsonValue::JStr(state)),
+    json::field("version", json::JsonValue::JInt(version.to_int64())),
+  ]
+  if version == 2 {
+    fields.push(json::field("owner_user_id", json::JsonValue::JStr(owner_user_id)))
+  }
+  let rec_json = host_runtime::stringify_ecma_json(json::JsonValue::JObj(fields))
+  let entry_path = fs::join(entries_dir, obj_id + ".json")
+  match fs::write_atomic(w, entry_path, rec_json.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write entry: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, entry_path, 384)
+  (idx_root, ref_id, obj_id, sha)
+}
+
+fn make_read_ref_params(
+  ref_id : String,
+  owner_user_id : String,
+  stable_device_id : String,
+  connector_run_id : String,
+  connection_generation : Int64,
+  expected_max_bytes : Int64,
+) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("local_file_ref", json::JsonValue::JStr(ref_id)),
+    json::field("owner_user_id", json::JsonValue::JStr(owner_user_id)),
+    json::field("stable_device_id", json::JsonValue::JStr(stable_device_id)),
+    json::field("connector_run_id", json::JsonValue::JStr(connector_run_id)),
+    json::field("connection_generation", json::JsonValue::JInt(connection_generation)),
+    json::field("canonical_message_id", json::JsonValue::JStr("msg_test_1")),
+    json::field("expected_max_bytes", json::JsonValue::JInt(expected_max_bytes)),
+    json::field("stream_lease_ms", json::JsonValue::JInt(LOCAL_FILE_STREAM_LEASE_MS)),
+  ])
+}
+
+fn concat_bytes(parts : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for p in parts {
+    total = total + p.length()
+  }
+  let out = Bytes::new(total)
+  let mut off = 0
+  for p in parts {
+    let mut i = 0
+    while i < p.length() {
+      out[off + i] = p[i]
+      i = i + 1
+    }
+    off = off + p.length()
+  }
+  out
+}
+
+test "S4c: inflight table keeps stream methods connection-scoped (non-recoverable)" {
+  assert(!is_recoverable_request("read_stream", json::JsonValue::JNull), "read_stream is non-recoverable")
+  assert(!is_recoverable_request("write_stream", json::JsonValue::JNull), "write_stream is non-recoverable")
+  assert(!is_recoverable_request("read_ref", json::JsonValue::JNull), "read_ref is non-recoverable")
+  assert(!is_recoverable_request("meeting_artifact_read", json::JsonValue::JNull), "meeting_artifact_read is non-recoverable")
+  assert(!is_recoverable_request("lan_tcp_dial", json::JsonValue::JNull), "lan_tcp_dial is non-recoverable")
+  assert(is_recoverable_request("stat", json::JsonValue::JNull), "stat is recoverable")
+  assert(is_recoverable_request("read", json::JsonValue::JNull), "read is recoverable")
+
+  let tbl = inflight_table_new(4)
+  tbl.set_active_generation(1L)
+  let p = json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("a.bin"))])
+  let op_key = match tbl.bind(1L, "rs-1", "read_stream", p, 1000L) {
+    BindOutcome::Execute(k) => {
+      assert(k == "", "non-recoverable stream op must not populate replay cache")
+      k
+    }
+    _ => panic("expected Execute")
+  }
+  // Same id on next generation MUST NOT rebind or replay from ops cache.
+  tbl.set_active_generation(2L)
+  match tbl.complete(op_key, 1L, "read_stream", "{\"id\":\"rs-1\",\"type\":\"response\"}", 1010L) {
+    None => ()
+    Some(_) => panic("stale generation read_stream must not deliver")
+  }
+  match tbl.bind(2L, "rs-1", "read_stream", p, 1020L) {
+    BindOutcome::Execute(k) => assert(k == "", "fresh stream op must not populate replay cache")
+    _ => panic("read_stream on new generation must execute fresh, not replay")
+  }
+}
+
+test "S4c: config local_file_index_root parsing via CLI and electron JSON" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-cfg-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let cfg_path = fs::join(tmp, "inst.json")
+  let lfi_from_json = fs::join(tmp, "idx-json")
+  let lfi_from_cli = fs::join(tmp, "idx-cli")
+  let raw_cfg = host_runtime::stringify_ecma_json(
+    json::JsonValue::JObj([
+      json::field(
+        "connector",
+        json::JsonValue::JObj([
+          json::field("server", json::JsonValue::JStr("http://127.0.0.1:9000")),
+          json::field("connector_token", json::JsonValue::JStr("tok-1")),
+          json::field("root", json::JsonValue::JStr(tmp)),
+        ]),
+      ),
+      json::field(
+        "electron",
+        json::JsonValue::JObj([
+          json::field("local_file_index_root", json::JsonValue::JStr(lfi_from_json)),
+        ]),
+      ),
+    ]),
+  )
+  match fs::write_atomic(w, cfg_path, raw_cfg.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write cfg: " + e.to_string())
+  }
+
+  // From JSON config file:
+  match parse_connect_args(w, ["host_main", "connect", "--config", cfg_path], 2) {
+    Ok(parsed) =>
+    match parsed.config {
+      Some(c) => {
+        assert(c.local_file_index_root == lfi_from_json, "expected json lfi root: " + c.local_file_index_root)
+        let meta = host_runtime::encode_message_json(build_metadata_message(c))
+        assert(meta.contains("\"local_file_import_v1\":true"), "metadata must report local_file_import_v1:true")
+      }
+      None => panic("expected Some config")
+    }
+    Err(e) => panic("parse_connect_args json failed: " + e)
+  }
+
+  // P1-1 regression: literal backslashes in JSON paths (Windows-style) must round-trip cleanly on every OS.
+  let bs_cfg_path = fs::join(tmp, "inst-bs.json")
+  let lfi_with_backslash = fs::join(tmp, "win\\idx-json")
+  let raw_bs_cfg = host_runtime::stringify_ecma_json(
+    json::JsonValue::JObj([
+      json::field(
+        "connector",
+        json::JsonValue::JObj([
+          json::field("server", json::JsonValue::JStr("http://127.0.0.1:9000")),
+          json::field("connector_token", json::JsonValue::JStr("tok-bs")),
+          json::field("root", json::JsonValue::JStr(tmp)),
+        ]),
+      ),
+      json::field(
+        "electron",
+        json::JsonValue::JObj([
+          json::field("local_file_index_root", json::JsonValue::JStr(lfi_with_backslash)),
+        ]),
+      ),
+    ]),
+  )
+  match fs::write_atomic(w, bs_cfg_path, raw_bs_cfg.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write bs cfg: " + e.to_string())
+  }
+  match parse_connect_args(w, ["host_main", "connect", "--config", bs_cfg_path], 2) {
+    Ok(parsed) =>
+    match parsed.config {
+      Some(c) => {
+        assert(
+          c.local_file_index_root == lfi_with_backslash,
+          "backslash lfi root mismatch: " + c.local_file_index_root + " vs " + lfi_with_backslash,
+        )
+      }
+      None => panic("expected Some config for backslash JSON")
+    }
+    Err(e) => panic("parse_connect_args backslash json failed: " + e)
+  }
+
+  // Explicit --local-file-index overrides JSON config:
+  match parse_connect_args(w, ["host_main", "connect", "--config", cfg_path, "--local-file-index", lfi_from_cli], 2) {
+    Ok(parsed) =>
+    match parsed.config {
+      Some(c) => assert(c.local_file_index_root == lfi_from_cli, "CLI --local-file-index must override JSON")
+      None => panic("expected Some config")
+    }
+    Err(e) => panic("parse_connect_args override failed: " + e)
+  }
+
+  // `host_main run ... -- --local-file-index` and `SALIX_LOCAL_FILE_INDEX` env defaults + CLI override:
+  let lfi_from_env = fs::join(tmp, "idx-env")
+  let env_defaults = ConnectorEnvDefaults::{
+    ..empty_connector_env_defaults(),
+    server: "http://127.0.0.1:9000",
+    token: "tok-run-1",
+    root: tmp,
+    local_file_index_root: lfi_from_env,
+  }
+  match parse_run_own_connector_args_with_env(
+    w,
+    ["host_main", "run", "--app", "/a", "--data", tmp],
+    tmp,
+    env_defaults,
+  ) {
+    Ok(Some(c)) => assert(c.local_file_index_root == lfi_from_env, "run env SALIX_LOCAL_FILE_INDEX mismatch: " + c.local_file_index_root)
+    _ => panic("expected Ok(Some(c)) for run env SALIX_LOCAL_FILE_INDEX")
+  }
+  match parse_run_own_connector_args_with_env(
+    w,
+    [
+      "host_main",
+      "run",
+      "--app",
+      "/a",
+      "--data",
+      tmp,
+      "--",
+      "--scope",
+      "local_file_read",
+      "--local-file-index",
+      lfi_from_cli,
+    ],
+    tmp,
+    env_defaults,
+  ) {
+    Ok(Some(c)) => {
+      assert(c.conn_scope == "local_file_read", "run scope mismatch")
+      assert(c.local_file_index_root == lfi_from_cli, "run CLI --local-file-index must override env: " + c.local_file_index_root)
+    }
+    _ => panic("expected Ok(Some(c)) for run -- --local-file-index")
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4c: parse_local_file_read_request and parse_local_file_index_record strict validation" {
+  let (ref_id, obj_id) = make_lfi_test_ref("val01_")
+  let valid_params = make_read_ref_params(ref_id, "user_1", "dev_1", "run_1", 3L, 1024L)
+  match parse_local_file_read_request(valid_params) {
+    Ok(r) => {
+      assert(r.local_file_ref == ref_id && r.connection_generation == 3L && r.expected_max_bytes == 1024L, "valid request fields")
+    }
+    Err(e) => panic("expected valid request, got: " + e)
+  }
+
+  // Bad ref format -> rejected
+  let bad_ref = make_read_ref_params("lfi1_short", "user_1", "dev_1", "run_1", 3L, 1024L)
+  match parse_local_file_read_request(bad_ref) {
+    Err(e) => assert(e == ERR_LOCAL_FILE_REQUEST_REJECTED, "bad ref rejected: " + e)
+    Ok(_) => panic("expected bad ref rejected")
+  }
+
+  // Extra 9th key -> rejected
+  let extra_key = json::JsonValue::JObj([
+    json::field("local_file_ref", json::JsonValue::JStr(ref_id)),
+    json::field("owner_user_id", json::JsonValue::JStr("user_1")),
+    json::field("stable_device_id", json::JsonValue::JStr("dev_1")),
+    json::field("connector_run_id", json::JsonValue::JStr("run_1")),
+    json::field("connection_generation", json::JsonValue::JInt(1L)),
+    json::field("canonical_message_id", json::JsonValue::JStr("m1")),
+    json::field("expected_max_bytes", json::JsonValue::JInt(10L)),
+    json::field("stream_lease_ms", json::JsonValue::JInt(60000L)),
+    json::field("path", json::JsonValue::JStr("/etc/passwd")),
+  ])
+  match parse_local_file_read_request(extra_key) {
+    Err(e) => assert(e == ERR_LOCAL_FILE_REQUEST_REJECTED, "extra key rejected: " + e)
+    Ok(_) => panic("expected extra key rejected")
+  }
+
+  // Wrong lease -> rejected
+  let bad_lease = json::JsonValue::JObj([
+    json::field("local_file_ref", json::JsonValue::JStr(ref_id)),
+    json::field("owner_user_id", json::JsonValue::JStr("user_1")),
+    json::field("stable_device_id", json::JsonValue::JStr("dev_1")),
+    json::field("connector_run_id", json::JsonValue::JStr("run_1")),
+    json::field("connection_generation", json::JsonValue::JInt(1L)),
+    json::field("canonical_message_id", json::JsonValue::JStr("m1")),
+    json::field("expected_max_bytes", json::JsonValue::JInt(10L)),
+    json::field("stream_lease_ms", json::JsonValue::JInt(30000L)),
+  ])
+  match parse_local_file_read_request(bad_lease) {
+    Err(e) => assert(e == ERR_LOCAL_FILE_REQUEST_REJECTED, "bad lease rejected: " + e)
+    Ok(_) => panic("expected bad lease rejected")
+  }
+
+  // Valid v2 record vs corrupt records
+  let good_sha = crypto::sha256_hex("abc".to_bytes())
+  let good_v2 = "{\"created_at_ms\":1,\"display_name\":\"a.txt\",\"local_file_ref\":\"" +
+  ref_id +
+  "\",\"media_type\":\"text/plain\",\"object_id\":\"" +
+  obj_id +
+  "\",\"owner_user_id\":\"user_1\",\"sha256\":\"" +
+  good_sha +
+  "\",\"size\":3,\"state\":\"registered\",\"version\":2}"
+  match parse_local_file_index_record(good_v2, ref_id, obj_id) {
+    Ok(rec) => assert(rec.version == 2 && rec.owner_user_id == "user_1" && rec.size == 3L, "v2 record ok")
+    Err(e) => panic("expected valid v2 record: " + e)
+  }
+
+  // Uppercase SHA-256 -> corrupt
+  let bad_sha = "{\"created_at_ms\":1,\"display_name\":\"a.txt\",\"local_file_ref\":\"" +
+  ref_id +
+  "\",\"media_type\":\"text/plain\",\"object_id\":\"" +
+  obj_id +
+  "\",\"owner_user_id\":\"user_1\",\"sha256\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"size\":3,\"state\":\"registered\",\"version\":2}"
+  match parse_local_file_index_record(bad_sha, ref_id, obj_id) {
+    Err(e) => assert(e == ERR_LOCAL_FILE_CORRUPT, "uppercase sha corrupt: " + e)
+    Ok(_) => panic("expected uppercase sha corrupt")
+  }
+
+  // Invalid state -> corrupt
+  let bad_state = "{\"created_at_ms\":1,\"display_name\":\"a.txt\",\"local_file_ref\":\"" +
+  ref_id +
+  "\",\"media_type\":\"text/plain\",\"object_id\":\"" +
+  obj_id +
+  "\",\"owner_user_id\":\"user_1\",\"sha256\":\"" +
+  good_sha +
+  "\",\"size\":3,\"state\":\"deleted\",\"version\":2}"
+  match parse_local_file_index_record(bad_state, ref_id, obj_id) {
+    Err(e) => assert(e == ERR_LOCAL_FILE_CORRUPT, "invalid state corrupt: " + e)
+    Ok(_) => panic("expected invalid state corrupt")
+  }
+}
+
+test "S4c: read_stream multi-chunk 0x02 binary, base64 fallback, 0-byte, ENOENT, ACK error, and disconnect wake" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-rs-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let big_data = make_pattern_bytes(600000, 17)
+  match fs::write_atomic(w, fs::join(tmp, "large.bin"), big_data) {
+    Ok(()) => ()
+    Err(e) => panic("write large.bin: " + e.to_string())
+  }
+  match fs::write_atomic(w, fs::join(tmp, "empty.txt"), Bytes::new(0)) {
+    Ok(()) => ()
+    Err(e) => panic("write empty.txt: " + e.to_string())
+  }
+
+  // 1. Multi-chunk 0x02 binary read_stream (> 256 KiB => 3 chunks)
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let sess = stream_session_new_with_timeout(stop, outbound, waker, 5000L)
+  sess.open_generation(1L)
+  sess.set_connected(1L, true, empty_status_identity())
+
+  let done_flag = AtomicInt::new(0)
+  let w_bg = w
+  let tmp_bg = tmp
+  let sess_bg = sess
+  let done_bg = done_flag
+  let res_ch : Channel[Result[String, String]] = Channel::new(1)
+  let res_ch_bg = res_ch
+  let job = fn() {
+    let r = execute_read_stream(
+      w_bg,
+      tmp_bg,
+      sess_bg,
+      1L,
+      "rs-bin-1",
+      json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("large.bin"))]),
+    )
+    let mapped = match r {
+      Ok(v) => Ok(host_runtime::stringify_ecma_json(v))
+      Err(e) => Err(e)
+    }
+    let _ = res_ch_bg.send(mapped)
+    done_bg.store(1)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn: " + e.to_string())
+  }
+
+  let received_parts : Array[Bytes] = []
+  let mut binary_chunks = 0
+  let mut eof_count = 0
+  let mut last_seq = 0L
+  let mut idle_polls = 0
+  while done_flag.load() == 0 || outbound.with_lock(fn(q) { q.length() > 0 }) {
+    let batch = outbound.replace_with(fn(q) { ([], q) })
+    for frame in batch {
+      match frame.binary {
+        Some(bin) => {
+          binary_chunks = binary_chunks + 1
+          match host_runtime::decode_binary(bin.to_bytes()) {
+            host_runtime::BinaryDecodeResult::Stream(msg) => {
+              let sp = match msg.stream {
+                Option::Some(s) => s
+                Option::None => panic("missing stream")
+              }
+              let seq = stream_seq_i64(sp.seq)
+              assert(seq == last_seq + 1L, "monotonic seq")
+              last_seq = seq
+              if sp.eof is Option::Some(true) {
+                eof_count = eof_count + 1
+              }
+              match host_runtime::stream_bytes(sp) {
+                Ok(b) => received_parts.push(b)
+                Err(e) => panic("stream_bytes: " + e)
+              }
+              sess.complete_pending_ack("rs-bin-1", seq, "")
+            }
+            _ => panic("expected Stream binary frame")
+          }
+        }
+        None => panic("expected 0x02 binary frame when peer_binary_streams=true, got text: " + frame.text)
+      }
+    }
+    if batch.length() == 0 {
+      idle_polls = idle_polls + 1
+      if idle_polls > 2500 {
+        panic("read_stream binary test timed out")
+      }
+      let _ = os::wait_terminated(w, 2)
+    } else {
+      idle_polls = 0
+    }
+  }
+  th.join()
+  match res_ch.recv() {
+    Some(Ok(json_res)) => assert(json_res == "{\"size\":600000}", "unexpected read_stream result: " + json_res)
+    Some(Err(e)) => panic("read_stream failed: " + e)
+    None => panic("no result")
+  }
+  assert(binary_chunks == 3, "expected 3 0x02 binary chunks, got " + binary_chunks.to_string())
+  assert(eof_count == 1, "expected exactly 1 eof chunk")
+  assert(bytes_equal(concat_bytes(received_parts), big_data), "reconstructed bytes must match large.bin")
+
+  // 2. Fallback to JSON text base64 when peer_binary_streams == false
+  sess.set_connected(1L, false, empty_status_identity())
+  let done2 = AtomicInt::new(0)
+  let res_ch2 : Channel[Result[String, String]] = Channel::new(1)
+  let w_bg2 = w
+  let tmp_bg2 = tmp
+  let sess_bg2 = sess
+  let done_bg2 = done2
+  let res_ch_bg2 = res_ch2
+  let job2 = fn() {
+    let r = execute_read_stream(
+      w_bg2,
+      tmp_bg2,
+      sess_bg2,
+      1L,
+      "rs-txt-1",
+      json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("large.bin"))]),
+    )
+    let _ = res_ch_bg2.send(match r { Ok(v) => Ok(host_runtime::stringify_ecma_json(v)), Err(e) => Err(e) })
+    done_bg2.store(1)
+  }
+  let th2 = match thread::start(move job2) {
+    Ok(t) => t
+    Err(e) => panic("spawn2: " + e.to_string())
+  }
+  let text_parts : Array[Bytes] = []
+  let mut text_chunks = 0
+  while done2.load() == 0 || outbound.with_lock(fn(q) { q.length() > 0 }) {
+    let batch = outbound.replace_with(fn(q) { ([], q) })
+    for frame in batch {
+      assert(frame.binary is None, "must use text fallback when peer_binary_streams=false")
+      text_chunks = text_chunks + 1
+      match host_runtime::decode_text(frame.text) {
+        Ok(msg) => {
+          let sp = match msg.stream {
+            Option::Some(s) => s
+            Option::None => panic("missing stream")
+          }
+          let seq = stream_seq_i64(sp.seq)
+          match host_runtime::stream_bytes(sp) {
+            Ok(b) => text_parts.push(b)
+            Err(e) => panic("base64 decode: " + e)
+          }
+          sess.complete_pending_ack("rs-txt-1", seq, "")
+        }
+        Err(e) => panic("decode_text: " + e)
+      }
+    }
+    if batch.length() == 0 {
+      let _ = os::wait_terminated(w, 2)
+    }
+  }
+  th2.join()
+  assert(text_chunks == 3, "expected 3 text chunks")
+  assert(bytes_equal(concat_bytes(text_parts), big_data), "text fallback bytes match")
+
+  // 3. 0-byte empty file sends empty EOF frame and returns { size: 0 }
+  sess.set_connected(1L, true, empty_status_identity())
+  match execute_read_stream(w, tmp, sess, 1L, "rs-empty", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("empty.txt"))])) {
+    Ok(v) => assert(host_runtime::stringify_ecma_json(v) == "{\"size\":0}", "empty size 0")
+    Err(e) => panic("empty read_stream failed: " + e)
+  }
+  let empty_frames = outbound.replace_with(fn(q) { ([], q) })
+  assert(empty_frames.length() == 1 && empty_frames[0].binary is None && empty_frames[0].text.contains("\"eof\":true"), "empty EOF text frame")
+
+  // 4. Missing file -> ENOENT
+  match execute_read_stream(w, tmp, sess, 1L, "rs-miss", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("missing.bin"))])) {
+    Err(e) => assert(e.contains("ENOENT"), "expected ENOENT: " + e)
+    Ok(_) => panic("missing file must fail")
+  }
+
+  // 5. Disconnect immediately wakes blocked ACK waiter (zero deadlock)
+  let res_disc : Channel[Result[String, String]] = Channel::new(1)
+  let w_d = w
+  let tmp_d = tmp
+  let sess_d = sess
+  let res_d = res_disc
+  let job_d = fn() {
+    let r = execute_read_stream(w_d, tmp_d, sess_d, 1L, "rs-disc", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("large.bin"))]))
+    let _ = res_d.send(match r { Ok(v) => Ok(host_runtime::stringify_ecma_json(v)), Err(e) => Err(e) })
+  }
+  let th_d = match thread::start(move job_d) {
+    Ok(t) => t
+    Err(e) => panic("spawn disc: " + e.to_string())
+  }
+  // Wait until waiter is registered, then close generation.
+  let mut wait_polls = 0
+  while sess.pending_ack_count() == 0 && wait_polls < 2000 {
+    wait_polls = wait_polls + 1
+    let _ = os::wait_terminated(w, 2)
+  }
+  assert(sess.pending_ack_count() == 1, "waiter registered")
+  sess.close_generation(w, "peer disconnected")
+  th_d.join()
+  match res_disc.recv() {
+    Some(Err(e)) => assert(e.contains("peer disconnected") || e.contains("connection closed"), "disconnect error: " + e)
+    _ => panic("disconnect must fail blocked read_stream")
+  }
+  assert(sess.pending_ack_count() == 0, "no leaked ack waiters")
+
+  // 6. Short ACK timeout fails cleanly
+  let sess_to = stream_session_new_with_timeout(stop, outbound, waker, 60L)
+  sess_to.open_generation(1L)
+  sess_to.set_connected(1L, true, empty_status_identity())
+  match execute_read_stream(w, tmp, sess_to, 1L, "rs-to", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("large.bin"))])) {
+    Err(e) => assert(e == "read_stream ack timeout", "expected ack timeout: " + e)
+    Ok(_) => panic("expected timeout error")
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4c: write_stream binary 0x02, base64, append, reserve-before-truncate, and scope downgrade cancel" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-ws-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let sess = stream_session_new(stop, outbound, waker)
+  sess.open_generation(1L)
+  sess.set_connected(1L, true, empty_status_identity())
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let proc_table = process_table_new(stop)
+
+  // 1. Multi-chunk 0x02 binary write_stream
+  let prep = dispatch_request_with_stream(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    "ws-bin-1",
+    "write_stream",
+    json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("sub/bin.dat"))]),
+  )
+  assert(host_runtime::encode_message_json(prep.reply).contains("\"status\":\"ready\""), "expected ready")
+  let chunk_a = "binary-chunk-1\n".to_bytes()
+  let chunk_b = make_pattern_bytes(70000, 90)
+  let f1 = match host_runtime::binary_stream_frame(stream_data_frame_message("ws-bin-1", chunk_a, false, 1L)) {
+    Option::Some(b) => b
+    Option::None => panic("encode f1")
+  }
+  match host_runtime::decode_binary(f1) {
+    host_runtime::BinaryDecodeResult::Stream(m) => handle_incoming_stream_frame(w, 1L, scope_state, sess, m)
+    _ => panic("decode f1")
+  }
+  let ack_frames = outbound.replace_with(fn(q) { ([], q) })
+  assert(ack_frames.length() == 1 && ack_frames[0].text.contains("\"channel\":\"ack\"") && ack_frames[0].text.contains("\"seq\":1"), "expected ack 1")
+
+  let f2 = match host_runtime::binary_stream_frame(stream_data_frame_message("ws-bin-1", chunk_b, true, 2L)) {
+    Option::Some(b) => b
+    Option::None => panic("encode f2")
+  }
+  match host_runtime::decode_binary(f2) {
+    host_runtime::BinaryDecodeResult::Stream(m) => handle_incoming_stream_frame(w, 1L, scope_state, sess, m)
+    _ => panic("decode f2")
+  }
+  let done_frames = outbound.replace_with(fn(q) { ([], q) })
+  assert(done_frames.length() == 1 && done_frames[0].text.contains("\"channel\":\"done\"") && done_frames[0].text.contains("\"eof\":true") && done_frames[0].text.contains("70015"), "expected done size 70015: " + done_frames[0].text)
+  let disk_bytes = match fs::read_file(w, fs::join(tmp, "sub/bin.dat")) {
+    Ok(b) => b
+    Err(e) => panic("read bin.dat: " + e.to_string())
+  }
+  assert(bytes_equal(disk_bytes, concat_bytes([chunk_a, chunk_b])), "on-disk binary content must match")
+
+  // 2. Append mode preserves existing content
+  let prep_app = dispatch_request_with_stream(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    "ws-app-1",
+    "write_stream",
+    json::JsonValue::JObj([
+      json::field("path", json::JsonValue::JStr("sub/bin.dat")),
+      json::field("mode", json::JsonValue::JStr("append")),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(prep_app.reply).contains("\"status\":\"ready\""), "append ready")
+  let suffix = "TAIL!".to_bytes()
+  let txt_msg = host_runtime::encode_message_json(stream_data_frame_message("ws-app-1", suffix, true, 1L))
+  match host_runtime::decode_text(txt_msg) {
+    Ok(m) => handle_incoming_stream_frame(w, 1L, scope_state, sess, m)
+    Err(e) => panic("decode base64 msg: " + e)
+  }
+  let app_done = outbound.replace_with(fn(q) { ([], q) })
+  assert(app_done.length() == 1 && app_done[0].text.contains("{\\\"size\\\":5}"), "append done size 5: " + app_done[0].text)
+  let disk_app = match fs::read_file(w, fs::join(tmp, "sub/bin.dat")) {
+    Ok(b) => b
+    Err(e) => panic("read appended: " + e.to_string())
+  }
+  assert(disk_app.length() == 70020, "appended total len must be 70020")
+
+  // 3. Duplicate ID & MAX_PENDING_WRITE_STREAMS (16) refuse BEFORE truncating target file!
+  let sentinel = "DO-NOT-TRUNCATE".to_bytes()
+  match fs::write_atomic(w, fs::join(tmp, "keep.txt"), sentinel) {
+    Ok(()) => ()
+    Err(e) => panic("write keep.txt: " + e.to_string())
+  }
+  let mut k = 0
+  while k < MAX_PENDING_WRITE_STREAMS {
+    let r = execute_prepare_write_stream(
+      w,
+      tmp,
+      scope_state,
+      sess,
+      1L,
+      "slot-" + k.to_string(),
+      json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("slot-" + k.to_string() + ".tmp"))]),
+    )
+    assert(r is Ok(_), "slot " + k.to_string() + " must succeed")
+    k = k + 1
+  }
+  // Duplicate id against keep.txt -> refused without truncating keep.txt
+  match execute_prepare_write_stream(w, tmp, scope_state, sess, 1L, "slot-0", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("keep.txt"))])) {
+    Err(e) => assert(e == "write_stream already exists", "dup error: " + e)
+    Ok(_) => panic("dup id must fail")
+  }
+  // 17th slot against keep.txt -> capacity exhausted without truncating keep.txt
+  match execute_prepare_write_stream(w, tmp, scope_state, sess, 1L, "slot-overflow", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("keep.txt"))])) {
+    Err(e) => assert(e == "write_stream capacity exhausted", "cap error: " + e)
+    Ok(_) => panic("17th slot must fail")
+  }
+  let keep_after = match fs::read_file(w, fs::join(tmp, "keep.txt")) {
+    Ok(b) => b
+    Err(e) => panic("read keep.txt: " + e.to_string())
+  }
+  assert(bytes_equal(keep_after, sentinel), "refused write_stream must NEVER truncate target file")
+
+  // 4. Live scope downgrade via device_access RPC aborts ALL pending writes and emits error-done frames
+  let _ = outbound.replace_with(fn(q) { ([], q) })
+  let dg = dispatch_request_with_stream(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    "da-1",
+    "device_access",
+    json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("read"))]),
+  )
+  assert(host_runtime::encode_message_json(dg.reply).contains("\"access\":\"read\""), "downgrade to read")
+  assert(sess.pending_write_count() == 0, "all pending writes aborted on scope downgrade")
+  let cancel_frames = outbound.replace_with(fn(q) { ([], q) })
+  assert(cancel_frames.length() == MAX_PENDING_WRITE_STREAMS, "must notify every cancelled write_stream")
+  assert(cancel_frames[0].text.contains(SCOPE_ABORT_WRITE_REASON), "expected scope cancel reason: " + cancel_frames[0].text)
+
+  // New write_stream under local_file_read is rejected by scope gate
+  let blocked = dispatch_request_with_stream(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    "ws-blocked",
+    "write_stream",
+    json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("blocked.dat"))]),
+  )
+  assert(host_runtime::encode_message_json(blocked.reply).contains("not permitted for a local_file_read station"), "scoped write_stream refused")
+
+  proc_table.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4c: read_ref full v2 contract (desktop & scoped_readonly, 0x02 binary, security rejections)" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-lfi-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let payload = make_pattern_bytes(300000, 33)
+  let (idx_root, ref_id, obj_id, expected_sha) = build_lfi_fixture(w, tmp, "ok1_", payload, "user_alpha", "registered", 2)
+
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let sess = stream_session_new_with_timeout(stop, outbound, waker, 5000L)
+  sess.open_generation(1L)
+  let ident = StatusIdentity::{
+    run_id: "run_lfi_1",
+    device_id: "dev_lfi_1",
+    connector_id: "conn_lfi_1",
+    owner_user_id: "user_alpha",
+    generation: 7L,
+  }
+  sess.set_connected(1L, true, ident)
+
+  // Run read_ref under NON-DEVICE local_file_read scope (must be permitted!)
+  let scoped_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: tmp,
+    device_mode: false,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+    local_file_index_root: idx_root,
+  }
+  let scoped_state = init_runtime_scope_state(w, scoped_cfg)
+  let proc_table = process_table_new(stop)
+
+  let done = AtomicInt::new(0)
+  let res_ch : Channel[String] = Channel::new(1)
+  let w_bg = w
+  let cfg_bg = scoped_cfg
+  let st_bg = scoped_state
+  let pt_bg = proc_table
+  let sess_bg = sess
+  let stop_bg = stop
+  let done_bg = done
+  let res_bg = res_ch
+  let ref_bg = ref_id
+  let job = fn() {
+    let params = make_read_ref_params(ref_bg, "user_alpha", "dev_lfi_1", "run_lfi_1", 7L, 300000L)
+    let out = dispatch_request_with_stream(w_bg, cfg_bg, st_bg, pt_bg, sess_bg, 1L, stop_bg, "rr-1", "read_ref", params)
+    let _ = res_bg.send(host_runtime::encode_message_json(out.reply))
+    done_bg.store(1)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn read_ref: " + e.to_string())
+  }
+
+  let parts : Array[Bytes] = []
+  let mut bin_count = 0
+  let mut commit_eof_seen = false
+  let mut last_seq = 0L
+  while done.load() == 0 || outbound.with_lock(fn(q) { q.length() > 0 }) {
+    let batch = outbound.replace_with(fn(q) { ([], q) })
+    for frame in batch {
+      match frame.binary {
+        Some(bin) => {
+          bin_count = bin_count + 1
+          match host_runtime::decode_binary(bin.to_bytes()) {
+            host_runtime::BinaryDecodeResult::Stream(m) => {
+              let sp = match m.stream { Option::Some(s) => s, Option::None => panic("missing stream") }
+              assert(sp.eof is Option::None || sp.eof is Option::Some(false), "data chunk must NOT set eof")
+              let seq = stream_seq_i64(sp.seq)
+              assert(seq == last_seq + 1L, "monotonic seq")
+              last_seq = seq
+              match host_runtime::stream_bytes(sp) {
+                Ok(b) => parts.push(b)
+                Err(e) => panic("stream_bytes: " + e)
+              }
+              sess.complete_pending_ack("rr-1", seq, "")
+            }
+            _ => panic("expected stream binary")
+          }
+        }
+        None => {
+          match host_runtime::decode_text(frame.text) {
+            Ok(m) => {
+              let sp = match m.stream { Option::Some(s) => s, Option::None => panic("missing commit stream") }
+              assert(sp.eof is Option::Some(true), "separate commit frame must have eof:true")
+              assert(stream_seq_i64(sp.seq) == last_seq + 1L, "commit seq == last_seq + 1")
+              commit_eof_seen = true
+            }
+            Err(e) => panic("decode commit: " + e)
+          }
+        }
+      }
+    }
+    if batch.length() == 0 {
+      let _ = os::wait_terminated(w, 2)
+    }
+  }
+  th.join()
+  let reply_json = match res_ch.recv() { Some(s) => s, None => panic("no reply") }
+  assert(reply_json.contains("\"type\":\"response\""), "read_ref must succeed: " + reply_json)
+  assert(reply_json.contains("\"size\":300000"), "size 300000: " + reply_json)
+  assert(reply_json.contains("\"sha256\":\"" + expected_sha + "\""), "sha256 match: " + reply_json)
+  assert(bin_count == 2, "expected 2 binary chunks for 300KB, got " + bin_count.to_string())
+  assert(commit_eof_seen, "must send separate EOF commit frame")
+  assert(bytes_equal(concat_bytes(parts), payload), "streamed payload matches")
+
+  // Stale generation -> local attachment unavailable
+  let bad_gen = dispatch_request_with_stream(
+    w,
+    scoped_cfg,
+    scoped_state,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    "rr-bad-gen",
+    "read_ref",
+    make_read_ref_params(ref_id, "user_alpha", "dev_lfi_1", "run_lfi_1", 99L, 300000L),
+  )
+  assert(host_runtime::encode_message_json(bad_gen.reply).contains(ERR_LOCAL_FILE_UNAVAILABLE), "stale gen unavailable")
+
+  // Wrong owner on v2 -> unavailable
+  let (idx_other, ref_other, _, _) = build_lfi_fixture(w, tmp, "oth_", "hi".to_bytes(), "user_beta", "registered", 2)
+  let other_cfg = ConnectorConfig::{ ..scoped_cfg, local_file_index_root: idx_other }
+  let wrong_owner = dispatch_request_with_stream(
+    w,
+    other_cfg,
+    scoped_state,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    "rr-owner",
+    "read_ref",
+    make_read_ref_params(ref_other, "user_alpha", "dev_lfi_1", "run_lfi_1", 7L, 100L),
+  )
+  assert(host_runtime::encode_message_json(wrong_owner.reply).contains(ERR_LOCAL_FILE_UNAVAILABLE), "wrong owner unavailable")
+
+  // Draft state -> unavailable
+  let (idx_draft, ref_draft, _, _) = build_lfi_fixture(w, tmp, "drf_", "hi".to_bytes(), "user_alpha", "draft", 2)
+  match execute_read_ref(w, idx_draft, sess, 1L, "rr-draft", make_read_ref_params(ref_draft, "user_alpha", "dev_lfi_1", "run_lfi_1", 7L, 100L)) {
+    Err(e) => assert(e == ERR_LOCAL_FILE_UNAVAILABLE, "draft state unavailable: " + e)
+    Ok(_) => panic("expected draft unavailable")
+  }
+
+  // Corrupt SHA-256 on disk -> corrupt (and 0 bytes streamed!)
+  let _ = outbound.replace_with(fn(q) { ([], q) })
+  let tampered = make_pattern_bytes(300000, 99)
+  let obj_path = fs::join(fs::join(idx_root, "objects"), obj_id)
+  match fs::write_atomic(w, obj_path, tampered) {
+    Ok(()) => ()
+    Err(e) => panic("tamper write: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, obj_path, 384)
+  match execute_read_ref(w, idx_root, sess, 1L, "rr-corrupt", make_read_ref_params(ref_id, "user_alpha", "dev_lfi_1", "run_lfi_1", 7L, 300000L)) {
+    Err(e) => assert(e == ERR_LOCAL_FILE_CORRUPT, "tampered object must be corrupt: " + e)
+    Ok(_) => panic("expected corrupt object")
+  }
+  assert(outbound.with_lock(fn(q) { q.length() == 0 }), "corrupt object must fail BEFORE sending any byte")
+
+  // Symlinked object and POSIX insecure mode rejections
+  if !fs::is_windows() {
+    let (idx_sym, ref_sym, obj_sym, _) = build_lfi_fixture(w, tmp, "sym_", "secret".to_bytes(), "user_alpha", "registered", 2)
+    let sym_target = fs::join(tmp, "outside.txt")
+    let _ = fs::write_atomic(w, sym_target, "secret".to_bytes())
+    let sym_obj = fs::join(fs::join(idx_sym, "objects"), obj_sym)
+    let _ = fs::remove_file(w, sym_obj)
+    let _ = fs::symlink_file(w, sym_target, sym_obj)
+    match execute_read_ref(w, idx_sym, sess, 1L, "rr-sym", make_read_ref_params(ref_sym, "user_alpha", "dev_lfi_1", "run_lfi_1", 7L, 100L)) {
+      Err(e) => assert(e == ERR_LOCAL_FILE_UNAVAILABLE, "symlinked object must be refused: " + e)
+      Ok(_) => panic("expected symlink refusal")
+    }
+
+    let (idx_perm, ref_perm, _, _) = build_lfi_fixture(w, tmp, "prm_", "priv".to_bytes(), "user_alpha", "registered", 2)
+    let _ = fs::set_permissions(w, fs::join(idx_perm, "entries"), 493) // 0o755
+    match execute_read_ref(w, idx_perm, sess, 1L, "rr-perm", make_read_ref_params(ref_perm, "user_alpha", "dev_lfi_1", "run_lfi_1", 7L, 100L)) {
+      Err(e) => assert(e == ERR_LOCAL_FILE_UNAVAILABLE, "group/world-readable entries dir must be refused: " + e)
+      Ok(_) => panic("expected insecure dir refusal")
+    }
+  }
+
+  proc_table.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn ws_test_write_all(d : comma_tls::DuplexConn, intr : comma_tls::Interrupt, data : Bytes) -> Unit {
+  match write_duplex_all(d, data, 5000, intr) {
+    Ok(()) => ()
+    Err(e) => panic("ws_test_write_all failed: " + e)
+  }
+}
+
+fn find_crlfcrlf_bytes(b : Bytes) -> Int {
+  let mut i = 0
+  while i + 3 < b.length() {
+    if b[i] == b'\r' && b[i + 1] == b'\n' && b[i + 2] == b'\r' && b[i + 3] == b'\n' {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn ws_test_read_http_head(d : comma_tls::DuplexConn) -> (String, Bytes) {
+  let parts : Array[Bytes] = []
+  let mut empty_waits = 0
+  while true {
+    let all = concat_bytes(parts)
+    let end_idx = find_crlfcrlf_bytes(all)
+    if end_idx >= 0 {
+      let head = all.slice(0, end_idx + 4).to_string()
+      let tail = if end_idx + 4 < all.length() { all.slice(end_idx + 4, all.length()) } else { Bytes::new(0) }
+      return (head, tail)
+    }
+    match d.read() {
+      Ok(Some(chunk)) => {
+        parts.push(chunk)
+        empty_waits = 0
+      }
+      Ok(None) => {
+        empty_waits = empty_waits + 1
+        if empty_waits > 500 {
+          panic("ws_test_read_http_head timeout")
+        }
+        let _ = d.wait(false, 20)
+      }
+      Err(e) => panic("ws_test_read_http_head peer closed: " + e)
+    }
+  }
+  ("", Bytes::new(0))
+}
+
+fn ws_test_read_msg(d : comma_tls::DuplexConn, dec : websocket::Decoder) -> websocket::Message {
+  let mut empty_waits = 0
+  while true {
+    match dec.next_message() {
+      Ok(Some(m)) => return m
+      Ok(None) => ()
+      Err(e) => panic("ws server decode error: " + websocket::ws_error_string(e))
+    }
+    match d.read() {
+      Ok(Some(chunk)) => {
+        dec.feed(chunk)
+        empty_waits = 0
+      }
+      Ok(None) => {
+        empty_waits = empty_waits + 1
+        if empty_waits > 500 {
+          panic("ws_test_read_msg timeout")
+        }
+        let _ = d.wait(false, 20)
+      }
+      Err(e) => panic("ws_test_read_msg peer closed: " + e)
+    }
+  }
+  websocket::Message::Text("")
+}
+
+fn extract_ws_key_header(req : String) -> String {
+  let lines = req.split("\r\n")
+  for line in lines {
+    let lower = ascii_lower(line)
+    if lower.starts_with("sec-websocket-key:") {
+      return line.slice(18, line.length()).trim()
+    }
+  }
+  ""
+}
+
+test "S4c: loopback WebSocket end-to-end read_stream, write_stream, and read_ref with bidirectional 0x02 binary frames" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-ws-e2e-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let read_payload = make_pattern_bytes(320000, 7)
+  match fs::write_atomic(w, fs::join(tmp, "stream_src.bin"), read_payload) {
+    Ok(()) => ()
+    Err(e) => panic("write stream_src.bin: " + e.to_string())
+  }
+  let lfi_payload = make_pattern_bytes(310000, 29)
+  let (idx_root, lfi_ref, _, lfi_sha) = build_lfi_fixture(w, tmp, "ws_e2e_", lfi_payload, "user_ws_1", "registered", 2)
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  assert(lfd >= 0 && tcp_set_nonblock(w, lfd, true), "listen loopback failed")
+  let port = tcp_local_port(w, lfd)
+
+  let stop = AtomicInt::new(0)
+  let wakers = waker_registry_new()
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:" + port.to_string(),
+    token: "tok-ws-e2e",
+    name: "ws-e2e-box",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    reconnect: false,
+    local_file_index_root: idx_root,
+  }
+  let w_cli = w
+  let cfg_cli = cfg
+  let stop_cli = stop
+  let wakers_cli = wakers
+  let cli_job = fn() {
+    let _ = run_connector_instance(w_cli, cfg_cli, stop_cli, wakers_cli)
+  }
+  let cli_th = match thread::start(move cli_job) {
+    Ok(th) => th
+    Err(e) => panic("spawn connector: " + e.to_string())
+  }
+
+  // Accept TCP connection and complete RFC 6455 handshake on the server side.
+  let mut cfd = -1
+  let mut accept_polls = 0
+  while cfd < 0 {
+    cfd = tcp_accept_nb(w, lfd)
+    if cfd < 0 {
+      accept_polls = accept_polls + 1
+      if accept_polls > 5000 {
+        panic("accept timeout")
+      }
+      let _ = os::wait_terminated(w, 2)
+    }
+  }
+  let s_intr = comma_tls::Interrupt::new()
+  let s_dw = comma_tls::DuplexWaker::new()
+  let s_dup = match comma_tls::duplex_wrap_plain(w, cfd, s_intr, s_dw) {
+    Ok(d) => d
+    Err(e) => panic("duplex_wrap_plain server: " + e)
+  }
+  let (req_raw, req_tail) = ws_test_read_http_head(s_dup)
+  assert(req_raw.contains("X-Salix-Connector-Stream-Frames: binary"), "missing stream-frames header: " + req_raw)
+  let key = extract_ws_key_header(req_raw)
+  assert(key != "", "missing Sec-WebSocket-Key")
+  let accept = websocket::compute_accept_key(key)
+  let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+  accept +
+  "\r\n\r\n"
+  ws_test_write_all(s_dup, s_intr, resp.to_bytes())
+
+  let dec = websocket::Decoder::new(websocket::Role::Server, 16 * 1024 * 1024)
+  if req_tail.length() > 0 {
+    dec.feed(req_tail)
+  }
+  // Expect initial metadata message advertising local_file_import_v1:true and S4c methods.
+  match ws_test_read_msg(s_dup, dec) {
+    websocket::Message::Text(meta) => {
+      assert(meta.contains("\"type\":\"metadata\""), "expected metadata: " + meta)
+      assert(meta.contains("\"local_file_import_v1\":true"), "expected local_file_import_v1:true: " + meta)
+      assert(meta.contains("\"read_stream\"") && meta.contains("\"write_stream\"") && meta.contains("\"read_ref\""), "missing S4c methods")
+    }
+    _ => panic("expected text metadata frame")
+  }
+
+  // Send `connected` with binary_streams: true and identity tuple.
+  let connected_msg = "{\"type\":\"connected\",\"binary_streams\":true,\"credential_renewal\":true,\"connector_run_id\":\"run_ws_1\",\"device_id\":\"dev_ws_1\",\"connector_id\":\"conn_ws_1\",\"owner_user_id\":\"user_ws_1\",\"connection_generation\":3}"
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(connected_msg), None))
+
+  let mut server_rx_binary = 0
+  let mut server_tx_binary = 0
+
+  // 1) E2E `read_stream` over live WS (expect >=2 0x02 binary frames + exact bytes + response)
+  let rs_req = "{\"id\":\"e2e-rs-1\",\"type\":\"request\",\"method\":\"read_stream\",\"params\":{\"path\":\"stream_src.bin\"}}"
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(rs_req), None))
+  let rs_parts : Array[Bytes] = []
+  let mut rs_done = false
+  while !rs_done {
+    match ws_test_read_msg(s_dup, dec) {
+      websocket::Message::Binary(bin) => {
+        server_rx_binary = server_rx_binary + 1
+        match host_runtime::decode_binary(bin) {
+          host_runtime::BinaryDecodeResult::Stream(m) => {
+            let sp = match m.stream { Option::Some(s) => s, Option::None => panic("missing sp") }
+            match host_runtime::stream_bytes(sp) {
+              Ok(b) => rs_parts.push(b)
+              Err(e) => panic("rs bytes: " + e)
+            }
+            let seq = stream_seq_i64(sp.seq)
+            let ack = host_runtime::encode_message_json(stream_ack_message("e2e-rs-1", seq))
+            ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(ack), None))
+          }
+          _ => panic("unexpected binary frame")
+        }
+      }
+      websocket::Message::Text(txt) => {
+        assert(txt.contains("\"id\":\"e2e-rs-1\"") && txt.contains("\"type\":\"response\"") && txt.contains("\"size\":320000"), "rs reply: " + txt)
+        rs_done = true
+      }
+      _ => ()
+    }
+  }
+  assert(bytes_equal(concat_bytes(rs_parts), read_payload), "e2e read_stream bytes match")
+
+  // 2) E2E `write_stream` over live WS (server sends 2 0x02 binary frames -> receives ACK 1 + done)
+  let ws_req = "{\"id\":\"e2e-ws-1\",\"type\":\"request\",\"method\":\"write_stream\",\"params\":{\"path\":\"out/ws_e2e.bin\"}}"
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(ws_req), None))
+  match ws_test_read_msg(s_dup, dec) {
+    websocket::Message::Text(txt) => assert(txt.contains("\"status\":\"ready\""), "ws ready: " + txt)
+    _ => panic("expected ws ready text")
+  }
+  let w_chunk1 = make_pattern_bytes(40000, 11)
+  let w_chunk2 = make_pattern_bytes(50000, 22)
+  let wf1 = match host_runtime::binary_stream_frame(stream_data_frame_message("e2e-ws-1", w_chunk1, false, 1L)) {
+    Option::Some(b) => b
+    Option::None => panic("wf1")
+  }
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Binary(wf1), None))
+  server_tx_binary = server_tx_binary + 1
+  match ws_test_read_msg(s_dup, dec) {
+    websocket::Message::Text(txt) => assert(txt.contains("\"channel\":\"ack\"") && txt.contains("\"seq\":1"), "ws ack 1: " + txt)
+    _ => panic("expected ws ack")
+  }
+  let wf2 = match host_runtime::binary_stream_frame(stream_data_frame_message("e2e-ws-1", w_chunk2, true, 2L)) {
+    Option::Some(b) => b
+    Option::None => panic("wf2")
+  }
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Binary(wf2), None))
+  server_tx_binary = server_tx_binary + 1
+  match ws_test_read_msg(s_dup, dec) {
+    websocket::Message::Text(txt) => assert(txt.contains("\"channel\":\"done\"") && txt.contains("\"eof\":true") && txt.contains("90000"), "ws done: " + txt)
+    _ => panic("expected ws done")
+  }
+  let written_disk = match fs::read_file(w, fs::join(tmp, "out/ws_e2e.bin")) {
+    Ok(b) => b
+    Err(e) => panic("read written file: " + e.to_string())
+  }
+  assert(bytes_equal(written_disk, concat_bytes([w_chunk1, w_chunk2])), "e2e write_stream on-disk match")
+
+  // 3) E2E `read_ref` over live WS (expect 2 0x02 binary chunks + separate EOF commit + response)
+  let rr_params = host_runtime::stringify_ecma_json(
+    make_read_ref_params(lfi_ref, "user_ws_1", "dev_ws_1", "run_ws_1", 3L, 310000L),
+  )
+  let rr_req = "{\"id\":\"e2e-rr-1\",\"type\":\"request\",\"method\":\"read_ref\",\"params\":" + rr_params + "}"
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(rr_req), None))
+  let rr_parts : Array[Bytes] = []
+  let mut rr_eof = false
+  let mut rr_done = false
+  while !rr_done {
+    match ws_test_read_msg(s_dup, dec) {
+      websocket::Message::Binary(bin) => {
+        server_rx_binary = server_rx_binary + 1
+        match host_runtime::decode_binary(bin) {
+          host_runtime::BinaryDecodeResult::Stream(m) => {
+            let sp = match m.stream { Option::Some(s) => s, Option::None => panic("missing rr sp") }
+            match host_runtime::stream_bytes(sp) {
+              Ok(b) => rr_parts.push(b)
+              Err(e) => panic("rr bytes: " + e)
+            }
+            let seq = stream_seq_i64(sp.seq)
+            let ack = host_runtime::encode_message_json(stream_ack_message("e2e-rr-1", seq))
+            ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(ack), None))
+          }
+          _ => panic("unexpected rr binary")
+        }
+      }
+      websocket::Message::Text(txt) => {
+        if txt.contains("\"type\":\"stream\"") {
+          assert(txt.contains("\"eof\":true"), "rr commit eof: " + txt)
+          rr_eof = true
+        } else {
+          assert(txt.contains("\"id\":\"e2e-rr-1\"") && txt.contains("\"type\":\"response\"") && txt.contains(lfi_sha), "rr reply: " + txt)
+          rr_done = true
+        }
+      }
+      _ => ()
+    }
+  }
+  assert(rr_eof, "e2e read_ref must send separate EOF commit frame")
+  assert(bytes_equal(concat_bytes(rr_parts), lfi_payload), "e2e read_ref bytes match")
+  assert(server_rx_binary == 4 && server_tx_binary == 2, "bidirectional 0x02 binary frames RX=4 TX=2")
+
+  stop.store(1)
+  wakers.wake_all()
+  s_dup.close()
+  tcp_close(w, lfd)
+  cli_th.join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn ws_test_read_msg_budget(d : comma_tls::DuplexConn, dec : websocket::Decoder, max_waits : Int) -> websocket::Message {
+  let mut empty_waits = 0
+  while true {
+    match dec.next_message() {
+      Ok(Some(m)) => return m
+      Ok(None) => ()
+      Err(e) => panic("ws server decode error: " + websocket::ws_error_string(e))
+    }
+    match d.read() {
+      Ok(Some(chunk)) => {
+        dec.feed(chunk)
+        empty_waits = 0
+      }
+      Ok(None) => {
+        empty_waits = empty_waits + 1
+        if empty_waits > max_waits {
+          panic("ws_test_read_msg_budget timeout (" + max_waits.to_string() + " waits)")
+        }
+        let _ = d.wait(false, 20)
+      }
+      Err(e) => panic("ws_test_read_msg_budget peer closed: " + e)
+    }
+  }
+  websocket::Message::Text("")
+}
+
+fn ws_test_accept_and_connect(
+  w : World,
+  lfd : Int,
+  binary_streams : Bool,
+) -> (comma_tls::DuplexConn, comma_tls::Interrupt, websocket::Decoder) {
+  let mut cfd = -1
+  let mut accept_polls = 0
+  while cfd < 0 {
+    cfd = tcp_accept_nb(w, lfd)
+    if cfd < 0 {
+      accept_polls = accept_polls + 1
+      if accept_polls > 5000 {
+        panic("accept timeout")
+      }
+      let _ = os::wait_terminated(w, 2)
+    }
+  }
+  let s_intr = comma_tls::Interrupt::new()
+  let s_dw = comma_tls::DuplexWaker::new()
+  let s_dup = match comma_tls::duplex_wrap_plain(w, cfd, s_intr, s_dw) {
+    Ok(d) => d
+    Err(e) => panic("duplex_wrap_plain server: " + e)
+  }
+  let (req_raw, req_tail) = ws_test_read_http_head(s_dup)
+  let key = extract_ws_key_header(req_raw)
+  assert(key != "", "missing Sec-WebSocket-Key")
+  let accept = websocket::compute_accept_key(key)
+  let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+  accept +
+  "\r\n\r\n"
+  ws_test_write_all(s_dup, s_intr, resp.to_bytes())
+  let dec = websocket::Decoder::new(websocket::Role::Server, 16 * 1024 * 1024)
+  if req_tail.length() > 0 {
+    dec.feed(req_tail)
+  }
+  match ws_test_read_msg(s_dup, dec) {
+    websocket::Message::Text(meta) => assert(meta.contains("\"type\":\"metadata\""), "expected metadata: " + meta)
+    _ => panic("expected text metadata")
+  }
+  let bs_str = if binary_streams { "true" } else { "false" }
+  let connected_msg = "{\"type\":\"connected\",\"binary_streams\":" +
+  bs_str +
+  ",\"credential_renewal\":true,\"connector_run_id\":\"run_p1\",\"device_id\":\"dev_p1\",\"connector_id\":\"conn_p1\",\"owner_user_id\":\"user_p1\",\"connection_generation\":1}"
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(connected_msg), None))
+  (s_dup, s_intr, dec)
+}
+
+fn drain_nonblock_fifo_some(w : World, f : fs::File, max_bytes : Int) -> Int {
+  let mut total = 0
+  while total < max_bytes {
+    let want = if max_bytes - total < 65536 { max_bytes - total } else { 65536 }
+    match fs::read(w, f, want) {
+      Ok(fs::ReadChunk::Data(chunk)) => {
+        if chunk.length() <= 0 {
+          break
+        }
+        total = total + chunk.length()
+      }
+      Ok(fs::ReadChunk::Eof) => break
+      Err(_) => break
+    }
+  }
+  total
+}
+
+test "S4c P1-2: async 4-slot stream pool preserves per-stream FIFO, rejects 5th concurrent write, and never blocks heartbeat or read ACK" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-p12-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let sess = stream_session_new(stop, outbound, waker)
+  sess.open_generation(1L)
+  sess.set_connected(1L, true, empty_status_identity())
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let stream_pool = match start_stream_worker_pool(w, sess) {
+    Ok(p) => p
+    Err(e) => panic("start_stream_worker_pool: " + e)
+  }
+
+  // Part A (cross-platform): strict per-stream FIFO across back-to-back queued chunks
+  match execute_prepare_write_stream(w, tmp, scope_state, sess, 1L, "fifo-1", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("fifo.txt"))])) {
+    Ok(_) => ()
+    Err(e) => panic("prepare fifo-1: " + e)
+  }
+  dispatch_incoming_stream_frame_async(w, 1L, scope_state, sess, stream_pool, stream_data_frame_message("fifo-1", "AAA".to_bytes(), false, 1L))
+  dispatch_incoming_stream_frame_async(w, 1L, scope_state, sess, stream_pool, stream_data_frame_message("fifo-1", "BBB".to_bytes(), false, 2L))
+  dispatch_incoming_stream_frame_async(w, 1L, scope_state, sess, stream_pool, stream_data_frame_message("fifo-1", "CCC".to_bytes(), false, 3L))
+  dispatch_incoming_stream_frame_async(w, 1L, scope_state, sess, stream_pool, stream_data_frame_message("fifo-1", "DDD".to_bytes(), true, 4L))
+  let mut fifo_done = false
+  let mut polls = 0
+  let mut ack_order = ""
+  while !fifo_done && polls < 1000 {
+    let batch = outbound.replace_with(fn(q) { ([], q) })
+    for fr in batch {
+      if fr.text.contains("\"channel\":\"ack\"") {
+        if fr.text.contains("\"seq\":1") {
+          ack_order = ack_order + "1"
+        } else if fr.text.contains("\"seq\":2") {
+          ack_order = ack_order + "2"
+        } else if fr.text.contains("\"seq\":3") {
+          ack_order = ack_order + "3"
+        }
+      } else if fr.text.contains("\"channel\":\"done\"") {
+        assert(fr.text.contains("12"), "expected size 12: " + fr.text)
+        fifo_done = true
+      }
+    }
+    if !fifo_done {
+      polls = polls + 1
+      let _ = os::wait_terminated(w, 2)
+    }
+  }
+  assert(fifo_done && ack_order == "123", "per-stream FIFO order mismatch: " + ack_order)
+  let fifo_disk = match fs::read_file(w, fs::join(tmp, "fifo.txt")) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("read fifo.txt: " + e.to_string())
+  }
+  assert(fifo_disk == "AAABBBCCCDDD", "on-disk FIFO content mismatch: " + fifo_disk)
+  assert(sess.stream_slots_in_use() == 0, "slots must return to 0")
+
+  // Part B (cross-platform): 4-slot admission cap rejects 5th concurrent write with STREAM_OVERLOAD_ERROR
+  match execute_prepare_write_stream(w, tmp, scope_state, sess, 1L, "cap-5", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("cap5.txt"))])) {
+    Ok(_) => ()
+    Err(e) => panic("prepare cap-5: " + e)
+  }
+  assert(sess.try_acquire_stream_slot(), "slot 1")
+  assert(sess.try_acquire_stream_slot(), "slot 2")
+  assert(sess.try_acquire_stream_slot(), "slot 3")
+  assert(sess.try_acquire_stream_slot(), "slot 4")
+  assert(!sess.try_acquire_stream_slot(), "5th slot must be refused")
+  dispatch_incoming_stream_frame_async(w, 1L, scope_state, sess, stream_pool, stream_data_frame_message("cap-5", "NOPE".to_bytes(), false, 1L))
+  let overload_frames = outbound.replace_with(fn(q) { ([], q) })
+  assert(overload_frames.length() == 1, "expected 1 overload frame")
+  assert(
+    overload_frames[0].text.contains(STREAM_OVERLOAD_ERROR) && overload_frames[0].text.contains("\"channel\":\"done\""),
+    "expected overload done frame: " + overload_frames[0].text,
+  )
+  assert(sess.pending_write(1L, "cap-5") is None, "overloaded pending write must be detached")
+  let cap5_disk = match fs::read_file(w, fs::join(tmp, "cap5.txt")) {
+    Ok(b) => b
+    Err(e) => panic("read cap5.txt: " + e.to_string())
+  }
+  assert(cap5_disk.length() == 0, "overloaded write must write 0 bytes")
+  sess.release_stream_slots(4)
+  assert(sess.stream_slots_in_use() == 0, "slots restored to 0")
+  assert(stop_stream_worker_pool(w, stream_pool), "idle stream pool must stop cleanly")
+
+  // Part C (POSIX): 4 real blocking FIFOs saturate the 4 async stream workers while 5th fails
+  // immediately and heartbeat + read_stream ACK pass through the WS receive loop unblocked.
+  if !fs::is_windows() {
+    match fs::write_atomic(w, fs::join(tmp, "short.txt"), "short".to_bytes()) {
+      Ok(()) => ()
+      Err(e) => panic("write short.txt: " + e.to_string())
+    }
+    let fifo_readers : Array[fs::File] = []
+    let mut fi = 0
+    while fi < 5 {
+      let fp = fs::join(tmp, "stream-" + fi.to_string() + ".fifo")
+      match proc::output(w, ["mkfifo", fp], proc::spawn_options(), proc::output_options()) {
+        Ok(out) => assert(out.status.success(), "mkfifo failed")
+        Err(e) => panic("mkfifo spawn failed: " + e.to_string())
+      }
+      let rf = match fs::open(w, fp, fs::OpenOptions::{ ..fs::open_options(), read: true, write: false, nonblock: true }) {
+        Ok(f) => f
+        Err(e) => panic("open fifo nonblock: " + e.to_string())
+      }
+      fifo_readers.push(rf)
+      fi = fi + 1
+    }
+
+    let lfd = tcp_listen(w, "127.0.0.1", 0)
+    assert(lfd >= 0 && tcp_set_nonblock(w, lfd, true), "listen loopback")
+    let port = tcp_local_port(w, lfd)
+    let ws_stop = AtomicInt::new(0)
+    let ws_wakers = waker_registry_new()
+    let ws_cfg = ConnectorConfig::{
+      ..cfg,
+      server: "http://127.0.0.1:" + port.to_string(),
+      name: "p12-box",
+      reconnect: false,
+    }
+    let w_cli = w
+    let cfg_cli = ws_cfg
+    let stop_cli = ws_stop
+    let wakers_cli = ws_wakers
+    let cli_job = fn() { let _ = run_connector_instance(w_cli, cfg_cli, stop_cli, wakers_cli) }
+    let cli_th = match thread::start(move cli_job) {
+      Ok(t) => t
+      Err(e) => panic("spawn p12 connector: " + e.to_string())
+    }
+
+    let (s_dup, s_intr, dec) = ws_test_accept_and_connect(w, lfd, true)
+    // Prepare w0..w4 and start 1 read_stream
+    let mut wi = 0
+    while wi < 5 {
+      let req = "{\"id\":\"w" + wi.to_string() + "\",\"type\":\"request\",\"method\":\"write_stream\",\"params\":{\"path\":\"stream-" + wi.to_string() + ".fifo\"}}"
+      ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(req), None))
+      match ws_test_read_msg(s_dup, dec) {
+        websocket::Message::Text(t) => assert(t.contains("\"status\":\"ready\""), "w ready: " + t)
+        _ => panic("expected w ready")
+      }
+      wi = wi + 1
+    }
+    ws_test_write_all(
+      s_dup,
+      s_intr,
+      websocket::encode_message(websocket::Message::Text("{\"id\":\"r0\",\"type\":\"request\",\"method\":\"read_stream\",\"params\":{\"path\":\"short.txt\"}}"), None),
+    )
+    match ws_test_read_msg(s_dup, dec) {
+      websocket::Message::Binary(_) => ()
+      _ => panic("expected r0 binary chunk")
+    }
+
+    // Saturate all 4 stream workers with 256 KiB payloads (larger than 64 KiB pipe buffer)
+    let big_pipe = make_pattern_bytes(262144, 42)
+    let mut sj = 0
+    while sj < 4 {
+      let wf = match host_runtime::binary_stream_frame(stream_data_frame_message("w" + sj.to_string(), big_pipe, false, 1L)) {
+        Option::Some(b) => b
+        Option::None => panic("encode big_pipe")
+      }
+      ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Binary(wf), None))
+      sj = sj + 1
+    }
+    // 5th concurrent write + read ACK + heartbeat sent immediately while w0..w3 are blocked!
+    let w4_frame = host_runtime::encode_message_json(stream_data_frame_message("w4", "small".to_bytes(), false, 1L))
+    ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(w4_frame), None))
+    let r_ack = host_runtime::encode_message_json(stream_ack_message("r0", 1L))
+    ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(r_ack), None))
+    ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text("{\"type\":\"heartbeat\"}"), None))
+
+    // All three (w4 overload, r0 response, heartbeat) must arrive promptly while w0..w3 are still blocked!
+    let mut saw_w4_overload = false
+    let mut saw_r0_done = false
+    let mut saw_hb = false
+    while !(saw_w4_overload && saw_r0_done && saw_hb) {
+      match ws_test_read_msg_budget(s_dup, dec, 100) {
+        websocket::Message::Text(txt) => {
+          if txt.contains("\"id\":\"w4\"") && txt.contains(STREAM_OVERLOAD_ERROR) {
+            saw_w4_overload = true
+          } else if txt.contains("\"id\":\"r0\"") && txt.contains("\"size\":5") {
+            saw_r0_done = true
+          } else if txt.contains("\"type\":\"heartbeat\"") {
+            saw_hb = true
+          }
+        }
+        _ => ()
+      }
+    }
+    assert(drain_nonblock_fifo_some(w, fifo_readers[4], 64) == 0, "overloaded w4 must have written 0 bytes to FIFO")
+
+    // Drain w0..w3 FIFOs so workers finish cleanly and verify every byte arrived
+    let counts : Array[Int] = [0, 0, 0, 0]
+    let mut drain_iters = 0
+    while (counts[0] < 262144 || counts[1] < 262144 || counts[2] < 262144 || counts[3] < 262144) && drain_iters < 2000 {
+      let mut dj = 0
+      let mut progressed = false
+      while dj < 4 {
+        if counts[dj] < 262144 {
+          let got = drain_nonblock_fifo_some(w, fifo_readers[dj], 262144 - counts[dj])
+          if got > 0 {
+            counts[dj] = counts[dj] + got
+            progressed = true
+          }
+        }
+        dj = dj + 1
+      }
+      if !progressed {
+        drain_iters = drain_iters + 1
+        let _ = os::wait_terminated(w, 2)
+      }
+    }
+    assert(counts[0] == 262144 && counts[1] == 262144 && counts[2] == 262144 && counts[3] == 262144, "all 4 FIFOs must drain completely")
+    // Read all 4 ACKs and finish cleanly
+    let mut acks_seen = 0
+    while acks_seen < 4 {
+      match ws_test_read_msg_budget(s_dup, dec, 150) {
+        websocket::Message::Text(txt) =>
+        if txt.contains("\"channel\":\"ack\"") {
+          acks_seen = acks_seen + 1
+        }
+        _ => ()
+      }
+    }
+
+    ws_stop.store(1)
+    ws_wakers.wake_all()
+    s_dup.close()
+    tcp_close(w, lfd)
+    cli_th.join()
+    for rf in fifo_readers {
+      let _ = fs::close(w, rf)
+    }
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4c P1-3: read_ref enforces single cumulative monotonic stream_lease_ms deadline across chunks" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-p13-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  // 300 KiB => 2 chunks (256 KiB + 44 KiB)
+  let payload = make_pattern_bytes(300000, 51)
+  let (idx_root, ref_id, _, _) = build_lfi_fixture(w, tmp, "lease_", payload, "user_lease", "registered", 2)
+
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  // Set per-chunk ack_timeout_ms high (5000ms) so ONLY the single cumulative 120ms lease can fire!
+  let sess = stream_session_new_with_timeout(stop, outbound, waker, 5000L)
+  sess.open_generation(1L)
+  sess.set_connected(
+    1L,
+    true,
+    StatusIdentity::{
+      run_id: "run_lease",
+      device_id: "dev_lease",
+      connector_id: "conn_lease",
+      owner_user_id: "user_lease",
+      generation: 5L,
+    },
+  )
+
+  let res_ch : Channel[Result[String, String]] = Channel::new(1)
+  let w_bg = w
+  let idx_bg = idx_root
+  let sess_bg = sess
+  let ref_bg = ref_id
+  let res_bg = res_ch
+  let job = fn() {
+    let params = make_read_ref_params(ref_bg, "user_lease", "dev_lease", "run_lease", 5L, 300000L)
+    let r = execute_read_ref_with_lease_ms(w_bg, idx_bg, sess_bg, 1L, "rr-lease-1", params, 120L)
+    let _ = res_bg.send(match r { Ok(v) => Ok(host_runtime::stringify_ecma_json(v)), Err(e) => Err(e) })
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn lease test: " + e.to_string())
+  }
+
+  // Wait for chunk 1, delay 70ms (< 120ms), then ACK chunk 1.
+  let mut saw_c1 = false
+  let mut wait1 = 0
+  while !saw_c1 && wait1 < 500 {
+    let batch = outbound.replace_with(fn(q) { ([], q) })
+    for fr in batch {
+      assert(fr.binary is Some(_), "chunk 1 must be binary")
+      saw_c1 = true
+    }
+    if !saw_c1 {
+      wait1 = wait1 + 1
+      let _ = os::wait_terminated(w, 2)
+    }
+  }
+  assert(saw_c1, "must receive chunk 1")
+  let _ = os::wait_terminated(w, 70)
+  sess.complete_pending_ack("rr-lease-1", 1L, "")
+
+  // Wait for chunk 2, delay 90ms (each chunk < 120ms, but cumulative ~160ms > 120ms single lease!).
+  let mut saw_c2 = false
+  let mut wait2 = 0
+  while !saw_c2 && wait2 < 500 {
+    let batch = outbound.replace_with(fn(q) { ([], q) })
+    for fr in batch {
+      assert(fr.binary is Some(_), "chunk 2 must be binary")
+      saw_c2 = true
+    }
+    if !saw_c2 {
+      wait2 = wait2 + 1
+      let _ = os::wait_terminated(w, 2)
+    }
+  }
+  assert(saw_c2, "must receive chunk 2")
+  let _ = os::wait_terminated(w, 90)
+  // Thread must finish with cumulative timeout WITHOUT us ever ACKing chunk 2 (and with NO EOF commit frame).
+  th.join()
+  match res_ch.recv() {
+    Some(Err(e)) => assert(e == ERR_LOCAL_FILE_TIMEOUT, "expected single-lease timeout error, got: " + e)
+    Some(Ok(v)) => panic("cumulative lease exceeded must not succeed: " + v)
+    None => panic("missing result")
+  }
+  let leftover = outbound.replace_with(fn(q) { ([], q) })
+  for fr in leftover {
+    assert(!fr.text.contains("\"eof\":true"), "timed-out read_ref must NEVER emit EOF commit frame: " + fr.text)
+  }
+  assert(sess.pending_ack_count() == 0, "no leaked ack waiters after lease timeout")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4c P1-4: device_access downgrade completes immediately under 8 ACK-stalled read_stream requests" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-p14-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  match fs::write_atomic(w, fs::join(tmp, "short.txt"), "ok".to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write short.txt: " + e.to_string())
+  }
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  assert(lfd >= 0 && tcp_set_nonblock(w, lfd, true), "listen loopback")
+  let port = tcp_local_port(w, lfd)
+  let stop = AtomicInt::new(0)
+  let wakers = waker_registry_new()
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:" + port.to_string(),
+    token: "tok-p14",
+    name: "p14-box",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    reconnect: false,
+  }
+  let w_cli = w
+  let cfg_cli = cfg
+  let stop_cli = stop
+  let wakers_cli = wakers
+  let cli_job = fn() { let _ = run_connector_instance(w_cli, cfg_cli, stop_cli, wakers_cli) }
+  let cli_th = match thread::start(move cli_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn p14 connector: " + e.to_string())
+  }
+
+  let (s_dup, s_intr, dec) = ws_test_accept_and_connect(w, lfd, true)
+
+  // 1. Prepare 1 pending write_stream
+  ws_test_write_all(
+    s_dup,
+    s_intr,
+    websocket::encode_message(websocket::Message::Text("{\"id\":\"wr-p14\",\"type\":\"request\",\"method\":\"write_stream\",\"params\":{\"path\":\"before.bin\"}}"), None),
+  )
+  match ws_test_read_msg(s_dup, dec) {
+    websocket::Message::Text(t) => assert(t.contains("\"status\":\"ready\""), "wr ready: " + t)
+    _ => panic("expected wr ready")
+  }
+
+  // 2. Launch 8 concurrent read_stream requests and withhold ALL 8 ACKs
+  let mut j = 0
+  while j < 8 {
+    let req = "{\"id\":\"r" + j.to_string() + "\",\"type\":\"request\",\"method\":\"read_stream\",\"params\":{\"path\":\"short.txt\"}}"
+    ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(req), None))
+    j = j + 1
+  }
+  let mut got_reads = 0
+  while got_reads < 8 {
+    match ws_test_read_msg_budget(s_dup, dec, 150) {
+      websocket::Message::Binary(_) => got_reads = got_reads + 1
+      _ => ()
+    }
+  }
+
+  // 3. While all 8 reads remain stalled waiting on ACK, send device_access downgrade + heartbeat
+  ws_test_write_all(
+    s_dup,
+    s_intr,
+    websocket::encode_message(websocket::Message::Text("{\"id\":\"dg-p14\",\"type\":\"request\",\"method\":\"device_access\",\"params\":{\"access\":\"read\"}}"), None),
+  )
+  ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text("{\"type\":\"heartbeat\"}"), None))
+
+  // Must receive heartbeat, metadata(access=read) BEFORE dg-p14 reply, and wr-p14 cancellation promptly!
+  let mut saw_hb = false
+  let mut saw_meta_read = false
+  let mut saw_dg_reply = false
+  let mut saw_wr_cancel = false
+  while !(saw_hb && saw_meta_read && saw_dg_reply && saw_wr_cancel) {
+    // Budget 25 waits (~500ms max) - proves zero 60s worker starvation!
+    match ws_test_read_msg_budget(s_dup, dec, 25) {
+      websocket::Message::Text(txt) => {
+        if txt.contains("\"type\":\"heartbeat\"") {
+          saw_hb = true
+        } else if txt.contains("\"type\":\"metadata\"") && txt.contains("\"access\":\"read\"") {
+          assert(!saw_dg_reply, "metadata must arrive strictly before device_access reply")
+          saw_meta_read = true
+        } else if txt.contains("\"id\":\"dg-p14\"") && txt.contains("\"access\":\"read\"") {
+          saw_dg_reply = true
+        } else if txt.contains("\"id\":\"wr-p14\"") && txt.contains(SCOPE_ABORT_WRITE_REASON) {
+          saw_wr_cancel = true
+        }
+      }
+      _ => ()
+    }
+  }
+
+  // 4. Release all 8 read ACKs so all 8 reads complete cleanly without waiting 60s
+  let mut k = 0
+  while k < 8 {
+    let ack = host_runtime::encode_message_json(stream_ack_message("r" + k.to_string(), 1L))
+    ws_test_write_all(s_dup, s_intr, websocket::encode_message(websocket::Message::Text(ack), None))
+    k = k + 1
+  }
+  let mut done_reads = 0
+  while done_reads < 8 {
+    match ws_test_read_msg_budget(s_dup, dec, 100) {
+      websocket::Message::Text(txt) =>
+      if txt.contains("\"type\":\"response\"") && txt.contains("\"size\":2") {
+        done_reads = done_reads + 1
+      }
+      _ => ()
+    }
+  }
+
+  stop.store(1)
+  wakers.wake_all()
+  s_dup.close()
+  tcp_close(w, lfd)
+  cli_th.join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4c v4 P1-1: stale async write return cannot evict or close a newer same-ID stream" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-v4-p11-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let sess = stream_session_new(stop, outbound, waker)
+  sess.open_generation(1L)
+  sess.set_connected(1L, true, empty_status_identity())
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+
+  // Part A (cross-platform): token ownership across scope downgrade/restore and generation rollover
+  match execute_prepare_write_stream(w, tmp, scope_state, sess, 1L, "w", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("old.txt"))])) {
+    Ok(_) => ()
+    Err(e) => panic("prepare old w: " + e)
+  }
+  let old_p = match sess.pending_write(1L, "w") {
+    Some(p) => p
+    None => panic("missing old pending write")
+  }
+  sess.abort_pending_writes_for_scope(w, SCOPE_ABORT_WRITE_REASON)
+  let _ = outbound.replace_with(fn(q) { ([], q) })
+
+  match execute_prepare_write_stream(w, tmp, scope_state, sess, 1L, "w", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("replacement.txt"))])) {
+    Ok(_) => ()
+    Err(e) => panic("prepare replacement w: " + e)
+  }
+  let new_p = match sess.pending_write(1L, "w") {
+    Some(p) => p
+    None => panic("missing replacement pending write")
+  }
+  assert(new_p.write_token > old_p.write_token, "write_token must increase monotonically")
+  assert(!sess.is_pending_write_owner(1L, "w", old_p.write_token), "old token must not own w")
+  assert(sess.is_pending_write_owner(1L, "w", new_p.write_token), "new token must own w")
+  assert(!sess.finish_pending_write_if_token(w, "w", old_p.write_token), "stale token finish must return false")
+  assert(sess.is_pending_write_owner(1L, "w", new_p.write_token), "stale finish must leave new w untouched")
+
+  // Simulate late worker return on old_p after new_p opened with same id "w"
+  let stale_frame = PendingStreamFrame::{
+    conn_gen: 1L,
+    seq: 1L,
+    eof: false,
+    has_data: true,
+    raw_bin: Some("STALE".to_bytes().to_imm()),
+    raw_text: "",
+  }
+  let keep = process_pending_stream_frame(w, "w", old_p.write_token, 1L, old_p, scope_state, sess, stale_frame)
+  assert(!keep, "aborted old_p must stop")
+  assert(outbound.with_lock(fn(q) { q.length() == 0 }), "stale worker must emit zero frames for newer same-id stream")
+  assert(sess.is_pending_write_owner(1L, "w", new_p.write_token), "new w must remain active after stale worker return")
+
+  // New w writes "HELLO" cleanly
+  handle_incoming_stream_frame(w, 1L, scope_state, sess, stream_data_frame_message("w", "HELLO".to_bytes(), true, 1L))
+  let rep_frames = outbound.replace_with(fn(q) { ([], q) })
+  assert(rep_frames.length() == 1 && rep_frames[0].text.contains("\"channel\":\"done\"") && rep_frames[0].text.contains("5"), "replacement done")
+  let rep_disk = match fs::read_file(w, fs::join(tmp, "replacement.txt")) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("read replacement.txt: " + e.to_string())
+  }
+  assert(rep_disk == "HELLO", "replacement content must be HELLO, got: " + rep_disk)
+
+  // Generation rollover with same id "w"
+  match execute_prepare_write_stream(w, tmp, scope_state, sess, 1L, "w", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("gen1.txt"))])) {
+    Ok(_) => ()
+    Err(e) => panic("prepare gen1 w: " + e)
+  }
+  let gen1_p = match sess.pending_write(1L, "w") {
+    Some(p) => p
+    None => panic("missing gen1 w")
+  }
+  sess.close_generation(w, "disconnect")
+  sess.open_generation(2L)
+  sess.set_connected(2L, true, empty_status_identity())
+  match execute_prepare_write_stream(w, tmp, scope_state, sess, 2L, "w", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("gen2.txt"))])) {
+    Ok(_) => ()
+    Err(e) => panic("prepare gen2 w: " + e)
+  }
+  let gen2_p = match sess.pending_write(2L, "w") {
+    Some(p) => p
+    None => panic("missing gen2 w")
+  }
+  assert(gen2_p.write_token > gen1_p.write_token, "gen2 token > gen1 token")
+  let _ = process_pending_stream_frame(w, "w", gen1_p.write_token, 1L, gen1_p, scope_state, sess, stale_frame)
+  assert(sess.is_pending_write_owner(2L, "w", gen2_p.write_token), "gen1 late return must not evict gen2 w")
+  handle_incoming_stream_frame(w, 2L, scope_state, sess, stream_data_frame_message("w", "WORLD".to_bytes(), true, 1L))
+  let gen2_disk = match fs::read_file(w, fs::join(tmp, "gen2.txt")) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("read gen2.txt: " + e.to_string())
+  }
+  assert(gen2_disk == "WORLD", "gen2 content must be WORLD, got: " + gen2_disk)
+  let _ = outbound.replace_with(fn(q) { ([], q) })
+
+  // Part B (POSIX): real FIFO blocked write unblocking after scope downgrade -> restore -> same-id replacement
+  if !fs::is_windows() {
+    let fifo_path = fs::join(tmp, "slow_p11.pipe")
+    match proc::output(w, ["mkfifo", fifo_path], proc::spawn_options(), proc::output_options()) {
+      Ok(out) => assert(out.status.success(), "mkfifo failed")
+      Err(e) => panic("mkfifo spawn failed: " + e.to_string())
+    }
+    let rf = match fs::open(w, fifo_path, fs::OpenOptions::{ ..fs::open_options(), read: true, write: false, nonblock: true }) {
+      Ok(f) => f
+      Err(e) => panic("open fifo nonblock: " + e.to_string())
+    }
+    let pool = match start_stream_worker_pool(w, sess) {
+      Ok(p) => p
+      Err(e) => panic("start_stream_worker_pool: " + e)
+    }
+    match execute_prepare_write_stream(w, tmp, scope_state, sess, 2L, "w", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("slow_p11.pipe"))])) {
+      Ok(_) => ()
+      Err(e) => panic("prepare slow_p11: " + e)
+    }
+    let big = make_pattern_bytes(1048576, 67)
+    dispatch_incoming_stream_frame_async(w, 2L, scope_state, sess, pool, stream_data_frame_message("w", big, false, 1L))
+    // Wait until partial bytes land in the FIFO (worker is blocked inside fs::write_all)
+    let mut drained = 0
+    let mut wait_partial = 0
+    while drained == 0 && wait_partial < 500 {
+      drained = drained + drain_nonblock_fifo_some(w, rf, 65536)
+      if drained == 0 {
+        wait_partial = wait_partial + 1
+        let _ = os::wait_terminated(w, 2)
+      }
+    }
+    assert(drained > 0 && drained < 1048576, "worker must be partially blocked on FIFO")
+
+    // Downgrade scope (evicts old "w" while worker is still blocked), then reopen same id "w" -> replacement_live.txt
+    sess.abort_pending_writes_for_scope(w, SCOPE_ABORT_WRITE_REASON)
+    let _ = outbound.replace_with(fn(q) { ([], q) })
+    match execute_prepare_write_stream(w, tmp, scope_state, sess, 2L, "w", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("replacement_live.txt"))])) {
+      Ok(_) => ()
+      Err(e) => panic("prepare replacement_live: " + e)
+    }
+    let live_p = match sess.pending_write(2L, "w") {
+      Some(p) => p
+      None => panic("missing replacement_live pending write")
+    }
+
+    // Drain the old FIFO completely so the old worker wakes up and finishes its Err path
+    let mut drain_iters = 0
+    while drained < 1048576 && drain_iters < 3000 {
+      let got = drain_nonblock_fifo_some(w, rf, 1048576 - drained)
+      if got > 0 {
+        drained = drained + got
+      } else {
+        drain_iters = drain_iters + 1
+        let _ = os::wait_terminated(w, 2)
+      }
+    }
+    assert(drained == 1048576, "old FIFO must drain completely")
+    assert(sess.wait_stream_tasks_drained(2000L), "old worker must finish promptly after drain")
+    assert(sess.is_pending_write_owner(2L, "w", live_p.write_token), "old FIFO worker return must NOT evict new w")
+    assert(outbound.with_lock(fn(q) { q.length() == 0 }), "old FIFO worker must emit zero frames for new w")
+
+    // Write "HELLO" to replacement_live.txt via async pool
+    dispatch_incoming_stream_frame_async(w, 2L, scope_state, sess, pool, stream_data_frame_message("w", "HELLO".to_bytes(), true, 1L))
+    assert(sess.wait_stream_tasks_drained(2000L), "new w must complete promptly")
+    let live_out = outbound.replace_with(fn(q) { ([], q) })
+    assert(live_out.length() == 1 && live_out[0].text.contains("\"channel\":\"done\"") && live_out[0].text.contains("5"), "live replacement must reply done size 5")
+    let live_disk = match fs::read_file(w, fs::join(tmp, "replacement_live.txt")) {
+      Ok(b) => b.to_string()
+      Err(e) => panic("read replacement_live.txt: " + e.to_string())
+    }
+    assert(live_disk == "HELLO", "live replacement bytes must be HELLO, got: " + live_disk)
+
+    assert(stop_stream_worker_pool_bounded(w, pool, 500L), "pool must join cleanly after drain")
+    let _ = fs::close(w, rf)
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4c v4 P1-2: bounded drain and bounded worker pool stop detect ConnectionWorkersStuck without hanging" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4c-v4-p12-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let stop = AtomicInt::new(0)
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let sess = stream_session_new(stop, outbound, waker)
+  sess.open_generation(1L)
+  sess.set_connected(1L, true, empty_status_identity())
+
+  // Part A (cross-platform): idle drain + idle bounded stop succeed immediately; busy slot times out cleanly
+  assert(sess.wait_stream_tasks_drained(100L), "idle session must drain immediately")
+  let idle_pool = match start_stream_worker_pool(w, sess) {
+    Ok(p) => p
+    Err(e) => panic("start idle pool: " + e)
+  }
+  assert(stop_stream_worker_pool_bounded(w, idle_pool, 500L), "idle pool must stop cleanly")
+
+  assert(sess.try_acquire_stream_slot(), "acquire 1 synthetic slot")
+  assert(!sess.wait_stream_tasks_drained(50L), "busy slot must time out bounded drain")
+  sess.release_stream_slots(1)
+  assert(sess.wait_stream_tasks_drained(100L), "released slot must drain immediately")
+
+  // Part B (POSIX): real worker blocked in fs::write_all triggers ConnectionWorkersStuck without hanging
+  if !fs::is_windows() {
+    let cfg = ConnectorConfig::{
+      ..default_connector_config(),
+      server: "http://127.0.0.1:9",
+      token: "t",
+      root: tmp,
+      device_mode: true,
+      device_access: AccessLevel::Full,
+      conn_scope: "",
+    }
+    let scope_state = init_runtime_scope_state(w, cfg)
+    let fifo_path = fs::join(tmp, "stuck_p12.pipe")
+    match proc::output(w, ["mkfifo", fifo_path], proc::spawn_options(), proc::output_options()) {
+      Ok(out) => assert(out.status.success(), "mkfifo failed")
+      Err(e) => panic("mkfifo spawn failed: " + e.to_string())
+    }
+    let rf = match fs::open(w, fifo_path, fs::OpenOptions::{ ..fs::open_options(), read: true, write: false, nonblock: true }) {
+      Ok(f) => f
+      Err(e) => panic("open fifo nonblock: " + e.to_string())
+    }
+    let stuck_pool = match start_stream_worker_pool(w, sess) {
+      Ok(p) => p
+      Err(e) => panic("start stuck pool: " + e)
+    }
+    match execute_prepare_write_stream(w, tmp, scope_state, sess, 1L, "stuck", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("stuck_p12.pipe"))])) {
+      Ok(_) => ()
+      Err(e) => panic("prepare stuck: " + e)
+    }
+    let big = make_pattern_bytes(1048576, 88)
+    dispatch_incoming_stream_frame_async(w, 1L, scope_state, sess, stuck_pool, stream_data_frame_message("stuck", big, false, 1L))
+    let mut drained = 0
+    let mut wait_partial = 0
+    while drained == 0 && wait_partial < 500 {
+      drained = drained + drain_nonblock_fifo_some(w, rf, 65536)
+      if drained == 0 {
+        wait_partial = wait_partial + 1
+        let _ = os::wait_terminated(w, 2)
+      }
+    }
+    assert(drained > 0 && drained < 1048576, "worker must be blocked on stuck_p12.pipe")
+
+    // Close generation while write worker is blocked -> bounded drain returns false (ConnectionWorkersStuck)
+    sess.close_generation(w, "connection closed")
+    assert(!sess.wait_stream_tasks_drained(100L), "blocked worker must fail bounded drain")
+    assert(sess.stream_slots_in_use() == 1, "slot count must NOT be falsely zeroed while worker is stuck")
+    // Bounded pool stop detaches stuck worker in ~100ms instead of hanging forever
+    assert(!stop_stream_worker_pool_bounded(w, stuck_pool, 100L), "bounded pool stop must report ConnectionWorkersStuck")
+
+    // Drain FIFO so detached worker finishes cleanly and closes its own fd before temp cleanup
+    let mut drain_iters = 0
+    while drained < 1048576 && drain_iters < 3000 {
+      let got = drain_nonblock_fifo_some(w, rf, 1048576 - drained)
+      if got > 0 {
+        drained = drained + got
+      } else {
+        drain_iters = drain_iters + 1
+        let _ = os::wait_terminated(w, 2)
+      }
+    }
+    assert(sess.wait_stream_tasks_drained(2000L), "detached worker must release slot and close fd once FIFO drains")
+    let _ = fs::close(w, rf)
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}

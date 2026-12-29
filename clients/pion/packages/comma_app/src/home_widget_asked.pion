@@ -1,0 +1,345 @@
+// A composer that writes about a widget of Home in place of a message (`AppModel::writes_about`): a new one, from
+// `/New widget` or from Home, or words on one that stands there, as a question's answer is written. The conversation
+// steps back, what it writes about is docked over the composer, and the words are a draft of their own.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Whether the composer of `thread` may ask for a widget: Comma's own chat and a Task's, once Home's layout is here.
+fn may_ask_widget(m : comma_app_state::AppModel, thread : String) -> Bool {
+  m.spaces_home.ready.get() && !thread.starts_with("station:") && !m.is_together(thread)
+}
+
+// (Home's own composer turned to the widget `id`, "" a new one)
+fn write_about(m : comma_app_state::AppModel, id : String) -> Unit {
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: id })))
+}
+
+// (`/New widget`: the words written in `thread` by then are the widget's)
+fn write_widget_in(m : comma_app_state::AppModel, thread : String) -> Unit {
+  let words = signals::untracked(fn() { if m.writes_about(thread) is None { m.draft_for(thread) } else { "" } }).trim(" \t\r\n").to_string()
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread, about: "" })))
+  if words != "" && signals::untracked(fn() { m.writes_about(thread) }) is Some(_) {
+    let begun = signals::untracked(fn() { m.widget_words("") })
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraft("", if begun == "" { words } else { begun + "\n" + words })))
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft(thread, ""))))
+  }
+}
+
+fn write_message_again(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteEnds))
+}
+
+// ---- What is said
+
+fn space_named(m : comma_app_state::AppModel, id : String) -> String {
+  match m.spaces_home.layout.get().space(id) { Some(s) => space_name(s); None => msg("nav_home") }
+}
+
+// (what Comma is told: `/new-widget` inline command tag + reader's own words; target Space goes in hidden metadata)
+fn widget_request(_m : comma_app_state::AppModel, _space : String, words : String) -> String {
+  "/new-widget " + words
+}
+
+// (`thread`: the conversation whose composer asks)
+fn ask_for_widget(m : comma_app_state::AppModel, thread : String) -> Unit {
+  let (words, space) = signals::untracked(fn() { (m.widget_words("").trim(" \t\r\n").to_string(), m.widget_space()) })
+  if words != "" {
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesAsk(widget_request(m, space, words), thread, signals::untracked(fn() { space_named(m, space) }))))
+  }
+}
+
+fn widget_named(m : comma_app_state::AppModel, id : String) -> String {
+  match m.home_widget(id) { Some(w) => widget_title(w); None => "" }
+}
+
+fn widget_reply_to(m : comma_app_state::AppModel, id : String) -> String {
+  msg("home_widget_reply_to", args=[("title", widget_named(m, id))])
+}
+
+fn widget_kind_tag(w : comma_app_state::HomeWidget) -> String {
+  match w.kind {
+    comma_app_state::HomeWidgetKind::HomeBuiltin("collabs") => "collabs"
+    comma_app_state::HomeWidgetKind::HomeBuiltin(_) => "meetings"
+    comma_app_state::HomeWidgetKind::HomeLoop(_, _) => "loop"
+    comma_app_state::HomeWidgetKind::HomePage => "custom_ui"
+  }
+}
+
+// (the words on a widget as Comma is told them: clean user words, with target_widget_id + reply preview metadata in attached text)
+fn widget_reply(m : comma_app_state::AppModel, id : String, words : String) -> String {
+  signals::untracked(fn() {
+    let (space, kind, size) = match m.home_widget(id) {
+      Some(w) => (w.space, widget_kind_tag(w), w.size)
+      None => ("", "custom_ui", comma_app_state::WidgetSize::Regular)
+    }
+    let title = widget_named(m, id)
+    let space_title = space_named(m, space)
+    comma_app_state::ask_sent_with_widget_reply(words, id, title, kind, space_title, size~)
+  })
+}
+
+// ---- What could be asked for
+
+// (how long one idea stands before the next: `useScene`'s 4200ms)
+let scene_ms : Double = 4200.0
+
+let widget_scenes : Array[String] = ["home_widget_scene_mail", "home_widget_scene_day", "home_widget_scene_project", "home_widget_scene_watch", "home_widget_scene_review"]
+
+///|
+/// The ideas for a widget an empty composer shows in place of its hint, one after another while `on`; the first alone
+/// where motion is reduced.
+struct WidgetScenes {
+  at : signals::Signal[Int]
+  fade : comma_ui::Fade
+  v : view::View
+}
+
+fn WidgetScenes::new(v : view::View, on : () -> Bool) -> WidgetScenes {
+  let s = WidgetScenes::{ at: signals::signal(0), fade: comma_ui::Fade::new(1.0), v }
+  let off : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let next : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let turns = comma_tokens::ms_state_change
+  next.v = fn() {
+    off.v = ui::after_active(v, scene_ms, fn() {
+      s.fade.go(v, 0.0, turns, comma_tokens::ease_surface_smooth_out)
+      off.v = ui::after_active(v, turns, fn() {
+        s.at.set((s.at.untracked() + 1) % widget_scenes.length())
+        s.fade.go(v, 1.0, turns, comma_tokens::ease_surface_smooth_out)
+        (next.v)()
+      })
+    })
+  }
+  v.reacts(fn() { on() && !ui::reduced_motion() }, fn(now : Bool) -> Unit {
+    (off.v)()
+    off.v = fn() { () }
+    s.fade.put(1.0)
+    if now {
+      (next.v)()
+    }
+  })
+  s
+}
+
+fn WidgetScenes::words(self : WidgetScenes) -> String {
+  msg(widget_scenes[self.at.get()])
+}
+
+fn WidgetScenes::shown(self : WidgetScenes) -> Double {
+  self.fade.shown(self.v)
+}
+
+// ---- Over the composer
+
+// (`.comma-widget-docked`: `max-height: 240px`, faded out from 200)
+let docked_most : Double = 240.0
+
+let docked_fade : Double = 40.0
+
+// (`.comma-widget-dock`: `width: 328px`, a cell of a grid as wide: what a card is on Home)
+let docked_wide : Double = 328.0
+
+let docked_cell : Double = (docked_wide - comma_app_state::grid_gap) / 2.0
+
+// (`dockedRows`: how many meetings it lists)
+let docked_rows : Int = 4
+
+///|
+/// What the composer of `thread` writes about, in `v` over it (`.comma-composer-mode`).
+/// Reuses QuestionCard's `agent_surface_fold` primitive 1:1 (enter: 200ms `ease_surface_smooth_out`
+/// + 5px rise; exit: 130ms `ease_sharp_in` fade/scale-to-0.985 + 240ms `ease_drawer` height fold).
+fn widget_mode_node(v : view::View, m : comma_app_state::AppModel, thread : String, about_opt : () -> Option[String]) -> Unit {
+  let open = fn() { !v.leaving() }
+  let kept = signals::ref_new(signals::untracked(about_opt).unwrap_or(""))
+  let shown_about = fn() -> String {
+    match about_opt() {
+      Some(id) => {
+        kept.v = id
+        id
+      }
+      None => kept.v
+    }
+  }
+  agent_surface_fold(v, open, fn(body : view::View) -> Unit {
+    // Bottom gap sits inside `body` so the height fold collapses it cleanly to 0 with no snap.
+    let _ = body.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+    let ink = app_ink(body, card=fn() { comma_ui::colors().bg_popup_secondary })
+    body.switch_by(shown_about, fn(slot : view::View, about : String) -> Unit {
+      match layer_over(slot, chat_layer()) {
+        Some(layer) if about != "" => widget_docked(slot, Frame::{ layer, model: m }, ink, about)
+        told => {
+          let _ = slot.box(fn(head : view::View) -> Unit {
+            let _ = head
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(comma_tokens::space_sm))
+            .height(view::Live::Is(Some(bar_hit)))
+            .padding(view::Live::Is((comma_tokens::space_xs, 0.0, 0.0, 0.0)))
+            let _ = comma_ui::icon_node(head, ic("SquareGridCircleIcon"), comma_tokens::space_xl, fn() { ink.tertiary() })
+            let _ = words_node(head, fn() { if about == "" { msg("home_widget_new") } else { widget_named(m, about) } }, comma_tokens::type_scale_text_sm, fn() { ink.primary() }, max_lines=1)
+            if about == "" {
+              head.switch_by(fn() { told is Some(_) && m.spaces_home.layout.get().spaces.length() > 1 }, fn(s : view::View, picks : Bool) -> Unit {
+                match told {
+                  Some(layer) if picks => widget_space_picker(s, m, layer, ink, fn() { m.widget_space() }, fn(id : String) { m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraftTo(id))) })
+                  _ => {
+                    let _ = s.box(fn(row : view::View) -> Unit {
+                      let _ = row
+                      .row(view::Live::Is(true))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .gap(view::Live::Is(comma_tokens::space_xs))
+                      space_in_label(row, m, fn() { m.widget_space() }, fn() { ink.tertiary() }, fn() { ink.tertiary() })
+                    })
+                  }
+                }
+              })
+            }
+            let _ = spring_node(head)
+            let _ = ink_button(head, ink, fn() { msg("common_close") }, "XIcon", fn() { write_message_again(m) })
+          })
+          if about == "" && thread == "home" {
+            ready_widgets(slot, m)
+          }
+        }
+      }
+    })
+  })
+}
+
+// The widget `id` docked over the composer (`.comma-widget-dock`), to read alone: the card it is on Home, in its size and
+// as wide there, at the composer's start and in the app's own appearance; a Large one no taller than leaves the
+// conversation its room.
+fn widget_docked(v : view::View, f : Frame, ink : SpaceInk, id : String) -> Unit {
+  let m = f.model
+  guard signals::untracked(fn() { m.home_widget(id) }) is Some(w) else { return }
+  let large = w.size == comma_app_state::WidgetSize::Large
+  let side = if large { docked_wide } else { docked_cell }
+  let mine = fn() { m.home_widget(id) }
+  let whole = fn() { 1.0 }
+  let _ = v.box(fn(line : view::View) -> Unit {
+    let _ = line.row(view::Live::Is(true))
+    let _ = line.box(fn(card : view::View) -> Unit {
+      let _ = card.width(view::Live::Is(Some(side))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      comma_ui::face(card, fn() { widget_corner }, comma_ui::card_ground, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+      let _ = card.says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=widget_reply_to(m, id))) }))
+      let _ = card.box(fn(face : view::View) -> Unit {
+        let width = signals::signal(side)
+        let cut = signals::signal(false)
+        let _ = face.on_layout(fn(_x : Double, _y : Double, _w : Double, _h : Double) {
+          let (w, h) = face.laid_size()
+          if width.untracked() != w {
+            width.set(w)
+          }
+          if cut.untracked() != (h >= docked_most) {
+            cut.set(h >= docked_most)
+          }
+        })
+        let _ = face.clips(view::Live::Is(true)).presses(view::Live::Is(false))
+        if large {
+          let _ = face
+          .min_height(view::Live::Is(Some(docked_cell)))
+          .max_height(view::Live::Is(Some(docked_most)))
+          .fades(view::Live::By(fn() { (0.0, 0.0, 0.0, if cut.get() { docked_fade } else { 0.0 }) }))
+        } else {
+          let _ = face.height(view::Live::Is(Some(docked_cell)))
+        }
+        if w.page is Some(_) || (w.kind == comma_app_state::HomeWidgetKind::HomePage && w.making()) {
+          page_tile(face, f, ink, mine, if large { ViewSize::Large } else { ViewSize::Regular }, whole)
+        } else {
+          match w.kind {
+            comma_app_state::HomeWidgetKind::HomeBuiltin("meetings") => {
+              let card = MeetingsCard::new(face, f, ink)
+              if large {
+                let _ = face.box(fn(c : view::View) -> Unit {
+                  let _ = c.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad)))
+                  card.day_long(c, fn() { width.get() - 2.0 * widget_pad }, WidgetLinks::new(), whole, docked_rows)
+                })
+              } else {
+                card.regular(face, fn() { width.get() }, WidgetLinks::new(), whole)
+              }
+            }
+            comma_app_state::HomeWidgetKind::HomeBuiltin(_) => {
+              let collabs = HomeCollabs::new(face, m)
+              if large {
+                collabs.large(face.box(fn(_c : view::View) { () }), f, ink, whole)
+              } else {
+                collabs.regular(face, f, ink, whole)
+              }
+            }
+            comma_app_state::HomeWidgetKind::HomeLoop(task, _) => loop_card(face, f, ink, task, w.title, large, whole)
+            comma_app_state::HomeWidgetKind::HomePage => page_tile(face, f, ink, mine, if large { ViewSize::Large } else { ViewSize::Regular }, whole)
+          }
+        }
+      })
+      corner_slot(card, widget_well_inset, whole, fn(slot : view::View) { let _ = corner_part(slot, ink, fn() { msg("common_close") }, fn() { "XIcon" }, fn() { write_message_again(m) }, ground=comma_ui::card_ground) })
+    })
+  })
+}
+
+// What stands nowhere on Home and needs no words to make, each for one press: Home's own cards, and the Loops running
+// (`.comma-widget-ready`).
+fn ready_widgets(v : view::View, m : comma_app_state::AppModel) -> Unit {
+  let h = m.spaces_home
+  let ready = v.memo_by(fn() {
+    let layout = h.layout.get()
+    // (nothing where the Space has no room for it)
+    if m.home_widgets(m.widget_space()).length() >= comma_app_state::home_space_widget_limit {
+      return []
+    }
+    let standing : Array[comma_app_state::HomeWidgetKind] = []
+    let standing_loops : Map[String, Bool] = Map::new()
+    for s in layout.spaces {
+      for w in m.home_widgets(s.id) {
+        standing.push(w.kind)
+        for lid in w.linked_loop_ids() {
+          standing_loops.set(lid, true)
+        }
+      }
+    }
+    let out : Array[comma_app_state::HomeWidget] = []
+    for name in comma_app_state::home_builtins {
+      let w = comma_app_state::home_builtin_widget(layout.key, name, "")
+      if !standing.contains(w.kind) {
+        out.push(w)
+      }
+    }
+    for l in m.home_loop_sources() {
+      if !standing_loops.contains(l.id) {
+        out.push(comma_app_state::home_loop_widget(l, "", workspace_id=layout.key))
+      }
+    }
+    out
+  }, fn(a, b) { a == b })
+  v.show(fn() { ready().length() > 0 }, at_once=true, fn(list : view::View) -> Unit {
+    let _ = list
+    .row(view::Live::Is(true))
+    .wrap_on(line_gap=comma_tokens::space_sm)
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("home_widget_ready"))) }))
+    list.each(ready, fn(w : comma_app_state::HomeWidget) -> String { w.id }, fn(slot : view::View, w : signals::Signal[comma_app_state::HomeWidget]) -> Unit {
+      let name = fn() { widget_title(w.get()) }
+      let _ = plain_button(slot, name, fn() {
+        m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesAdd(comma_app_state::HomeWidget::{ ..w.untracked(), space: signals::untracked(fn() { m.widget_space() }) }, "")))
+        write_message_again(m)
+      }, fn(b : view::View) {
+        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+        let ink = fn() { comma_ui::colors().text_secondary }
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_sm))
+        .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+        .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+        comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.bg_popup_secondary) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+        let _ = comma_ui::icon_node(b, ic(widget_icon(w.untracked())), comma_ui::tw(3.5), ink)
+        let _ = words_node(b, name, comma_tokens::type_scale_text_sm, ink, max_lines=1)
+        let _ = comma_ui::icon_node(b, ic("PlusSmallIcon"), comma_ui::tw(3.5), ink)
+      }, hover_ground=false)
+    })
+  })
+}

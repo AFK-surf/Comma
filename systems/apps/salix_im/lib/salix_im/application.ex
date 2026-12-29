@@ -65,6 +65,9 @@ defmodule SalixIM.Application do
       # Collaborative Task pre-wake classification (`SalixIM.CollaborationWakeGate`).
       # Over the cap an evaluation is skipped fail-closed to silent.
       {SystemsRuntime.TaskSupervisor, name: SalixIM.CollaborationWakeGateTasks, max_children: 32},
+      # Post-OAuth Slack welcome DM dispatch (`SalixIM.SlackOnboarding`).
+      # Runs off the OAuth HTTP callback process; over the cap a welcome is skipped.
+      {SystemsRuntime.TaskSupervisor, name: SalixIM.OnboardingTasks, max_children: 32},
       conversation_owner_supervisor()
     ] ++
       conversation_recovery_children() ++

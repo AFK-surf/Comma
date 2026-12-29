@@ -2,18 +2,24 @@
 # most 15 minutes, and nothing of theirs changed. What came of it is one receipt.json, with a summary in Chinese beside it.
 #
 #   pwsh -File lsun-batch-verify.ps1
-#     -CandidatePackage <surf.comma.desktop-<v>-prod-full.nupkg> [-CandidateSha256 <64 hex>] [-CandidateVersion <v>] [-CandidateSha <commit>]
-#     -MainZip <Comma-Staging-1103-x64-win.zip> -MainZipSha256 <64 hex> -MainSha <commit>
+#     [-StagingFeedUrl <https://cue-release.afk.surf/comma/pion/staging-inherit/win-x64/releases.staging.json>]
+#     [-CandidatePackage <surf.comma.desktop-<v>-prod-full.nupkg>] [-CandidateSha256 <64 hex>] [-CandidateVersion <v>] [-CandidateSha <commit>]
+#     [-MainZip <local-staging.nupkg|zip>] [-MainZipSha256 <64 hex>] [-MainSha <commit>]
+#     [-PionSmokeScript <verify-installed-pion-smoke.mjs>] [-SkipPionSmoke] [-RequirePionSmoke] [-NoAutoDownload]
 #     [-Python <python.exe>] [-Stub <stub_api.py>] [-Synch <synch.exe>] [-Tester <name>] [-Machine <name>] [-LimitMinutes 15]
-#   ... -CheckKit      the inputs alone are read and checked: nothing is unpacked, started or changed
+#   ... -CheckKit      the inputs and feed metadata alone are read and checked: nothing is downloaded, unpacked, started or changed
 #
-# Three parts, each told apart in the receipt; one that fails does not stop the others:
-#   1. the candidate: its package applied by its own Update.exe to an install made for this run, then two cold starts, all
-#      by hand-verify.ps1 as it is. Of the ten steps a person does on the candidate, each says what was seen here and what is
-#      left to a person; `steps_auto` counts those with nothing left to a person, `steps_partial` those begun;
-#   2. a build of main: its --smoke-test (with what it says of the local network's listening, where it says it);
+# Four parts, each told apart in the receipt; one that fails does not stop the others:
+#   1. the candidate (when -CandidatePackage is given): its package applied by its own Update.exe to an install made for this run,
+#      then two cold starts, all by hand-verify.ps1 as it is;
+#   2. a build of main (Node/QCC control group, by default resolved dynamically from the public Windows Staging feed):
+#      its --smoke-test (with what it says of the local network's listening, where it says it);
 #   3. the same build's --native-probe: files as Excel and an archiver write them on a Chinese Windows, and HTTP requests
-#      given up. The words expected and the limits are this script's, never the program's own word.
+#      given up. The words expected and the limits are this script's, never the program's own word;
+#   4. strict pure-Pion station smoke (group `pion_station`, step P1): separated cleanly from the Node/QCC control group;
+#      runs the unpacked package's real `comma-station.exe` launcher with COMMA_STATION_ENGINE=pion and
+#      COMMA_STATION_ENGINE_STRICT=1 (reusing verify-installed-pion-smoke.mjs when available, or built-in strict launcher
+#      verification standalone) and asserts strictly 0 `node.exe` child processes across OS process-tree snapshots.
 #
 # The person's own things. All this run writes is in one new folder, %TEMP%\comma-lsun-verify-<time>, removed at the end
 # but for its `receipt`: the install, and by LOCALAPPDATA, APPDATA, USERPROFILE and TEMP every program's data. More is needed:
@@ -34,13 +40,18 @@
 # Needs PowerShell 7 and, for part 2, Python 3. Beside it: hand-verify.ps1 and what that needs. Its rules are held by
 # lsun-batch-verify-check.ps1.
 param(
+  [string]$StagingFeedUrl = "https://cue-release.afk.surf/comma/pion/staging-inherit/win-x64/releases.staging.json",
   [string]$CandidatePackage = "",
-  [string]$CandidateSha256 = "c7e7d4f27d598fe802e58997ad26b43ad6ce35c87ea8320f21d6e6f4eb5c8ef3",
-  [string]$CandidateVersion = "2.0.0-pion.8",
-  [string]$CandidateSha = "3e580a84ad4d9dd39f08f724f80a816a5ad0b776",
+  [string]$CandidateSha256 = "",
+  [string]$CandidateVersion = "",
+  [string]$CandidateSha = "",
   [string]$MainZip = "",
   [string]$MainZipSha256 = "",
   [string]$MainSha = "",
+  [string]$PionSmokeScript = "",
+  [switch]$SkipPionSmoke,
+  [switch]$RequirePionSmoke,
+  [switch]$NoAutoDownload,
   [string]$Python = "",
   [string]$Stub = "",
   [string]$Synch = "",
@@ -63,6 +74,8 @@ $AskWindowsS = 10
 $LimitSlackS = 10
 $SmokeWaitS = 180
 $ProbeWaitS = 120
+$PionSmokeWaitS = 240
+$PionReadyWaitS = 30
 # (its window closed 20 s before Windows asks it to end, then its quit's own 22 s and the Drive node's 20)
 $QuitLimitS = 100
 # (a request given up ends at once; a host that refuses would take Windows about 2 s to say so)
@@ -70,6 +83,7 @@ $GiveUpMs = 1000
 $HandlesSlack = 8
 # (steps a smoke test marks once it listens on the local network on Windows; none on a build before that)
 $LanSteps = '(?i)winsock|mdns|nearby|listen_any'
+$FeedUserAgent = "comma-lsun-batch-verify/1.0"
 
 # (its functions alone, its names filled in here: Main-Procs, Read-Nupkg, Test-Inside, Redact, Say ...)
 . (Join-Path $PSScriptRoot "hand-verify.ps1") -Tester $Tester -Machine $Machine
@@ -81,6 +95,11 @@ $script:Work = ""
 $script:RunId2 = ""
 $script:Deadline = [datetime]::MaxValue
 $script:ReadLate = $false
+$script:MainSource = ""
+$script:FeedAsset = $null
+$script:MainVersion = ""
+$script:MainAppDir = ""
+$script:PionStationSummary = $null
 
 # The ten steps of the candidate's checklist: what a run without a person cannot see is `person`.
 $Checklist = @(
@@ -137,9 +156,49 @@ function Now() { [datetime]::UtcNow }
 function Known-Folder([string]$Name) { [Environment]::GetFolderPath([Environment+SpecialFolder]::$Name) }
 function Gpu-Names() { @(Get-CimInstance Win32_VideoController -OperationTimeoutSec $AskWindowsS | ForEach-Object { "$($_.Name)".Trim() } | Where-Object { $_ }) }
 function All-Procs() {
-  try { @(Get-CimInstance Win32_Process -OperationTimeoutSec $AskWindowsS -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ Id = [int]$_.ProcessId; Path = "$($_.ExecutablePath)"; Line = "$($_.CommandLine)" } }) }
-  # (their command lines are not known then: what is this run's by its folder is still found)
-  catch { @(Get-Process | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Path = "$($_.Path)"; Line = "" } }) }
+  try {
+    @(Get-CimInstance Win32_Process -OperationTimeoutSec $AskWindowsS -ErrorAction Stop | ForEach-Object {
+      [pscustomobject]@{
+        Id = [int]$_.ProcessId
+        ParentId = [int]$_.ParentProcessId
+        Name = "$($_.Name)"
+        Path = "$($_.ExecutablePath)"
+        Line = "$($_.CommandLine)"
+        CreationDate = $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString("o") } else { "" })
+        ParentPidKnown = $true
+      }
+    })
+  }
+  # (CIM fallback loses parent PID & command lines: mark explicitly so strict zero-Node checks fail closed)
+  catch {
+    @(Get-Process | ForEach-Object {
+      [pscustomobject]@{
+        Id = $_.Id
+        ParentId = 0
+        Name = "$($_.ProcessName)"
+        Path = "$($_.Path)"
+        Line = ""
+        CreationDate = ""
+        ParentPidKnown = $false
+      }
+    })
+  }
+}
+function Fetch-FeedJson([string]$Url) {
+  Invoke-RestMethod -Uri $Url -Headers @{ "User-Agent" = $FeedUserAgent; "Cache-Control" = "no-cache" } -TimeoutSec 30 -ErrorAction Stop
+}
+function Download-FeedFile([string]$Url, [string]$DestPath) {
+  $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $DestPath)
+  Invoke-WebRequest -Uri $Url -OutFile $DestPath -Headers @{ "User-Agent" = $FeedUserAgent; "Cache-Control" = "no-cache" } -TimeoutSec 300 -ErrorAction Stop | Out-Null
+}
+function Find-Node() {
+  @(Get-Command node.exe, node -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike "*\WindowsApps\*" } | ForEach-Object { $_.Source }) | Select-Object -First 1
+}
+function Find-PionSmokeScript() {
+  if ($PionSmokeScript) { return $PionSmokeScript }
+  $repoCandidate = Join-Path $PSScriptRoot "..\..\..\..\..\..\scripts\station-pion-smoke\verify-installed-pion-smoke.mjs".Replace("\", [System.IO.Path]::DirectorySeparatorChar)
+  if (Test-Path -LiteralPath $repoCandidate -PathType Leaf) { return (Get-Item -LiteralPath $repoCandidate).FullName }
+  ""
 }
 function End-Proc([int]$Id) { Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue }
 # After $Seconds this run's programs and this script are ended, whatever they wait for, and the summary says so first (exit 3);
@@ -213,7 +272,10 @@ function Start-Info([string]$File, [string[]]$Arguments, [hashtable]$Env) {
   $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
   $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
   foreach ($a in $Arguments) { $null = $psi.ArgumentList.Add($a) }
-  foreach ($k in $Env.Keys) { $psi.Environment[$k] = $Env[$k] }
+  foreach ($k in $Env.Keys) {
+    if ($null -eq $Env[$k]) { $null = $psi.Environment.Remove($k) }
+    else { $psi.Environment[$k] = "$($Env[$k])" }
+  }
   $psi
 }
 # The scripted API, listening: its port, 0 where it does not say one within 20 s.
@@ -330,7 +392,12 @@ function Keep-Text([string]$Name, [string]$Text) { [System.IO.File]::WriteAllTex
 # A step: what was seen (`auto`: each {check, ok, detail}), and what is left to a person. `fail` one thing seen was wrong;
 # `pass` all seen right and nothing left; `partial` something left, or some of it not there to see; `person` nothing seen here,
 # a person's; `blocked` it could not be tried (why).
-function Add-Step([string]$Id, [string]$Group, [string]$Name, $Auto, [string[]]$Person = @(), [string]$Blocked = "") {
+function Add-Step([string]$Id, [string]$Group, [string]$Name, $Auto, [string[]]$Person = @(), [string]$Blocked = "", [string]$SkippedReason = "") {
+  if ($SkippedReason) {
+    $script:Steps.Add([ordered]@{ id = $Id; group = $Group; name = $Name; status = "skipped"; auto = @(); person = @(); blocked = ""; skipped_reason = (Redact $SkippedReason) })
+    Say "[SKIPPED] $Id $Name：$SkippedReason"
+    return
+  }
   $seen = @($Auto | Where-Object { $_ })
   $status = if (@($seen | Where-Object { $_.ok -eq $false }).Count) { "fail" }
     elseif ($Blocked) { "blocked" }
@@ -513,14 +580,800 @@ function Test-Candidate() {
   $receipt
 }
 
+function Expand-SafeZip([string]$ArchivePath, [string]$DestDir) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $null = New-Item -ItemType Directory -Force -Path $DestDir
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+  try {
+    foreach ($e in $zip.Entries) {
+      $name = [uri]::UnescapeDataString($e.FullName) -replace '\\', '/'
+      if ($name.EndsWith("/")) { continue }
+      if ($name.StartsWith("/") -or $name.IndexOf([char]0) -ge 0) { throw "unsafe archive entry: $name" }
+      $parts = $name -split '/'
+      foreach ($seg in $parts) {
+        if (-not $seg -or $seg -ceq "." -or $seg -ceq ".." -or $seg.Contains(":")) { throw "unsafe archive path: $name" }
+      }
+      $to = Join-Path $DestDir ($parts -join [System.IO.Path]::DirectorySeparatorChar)
+      if (-not (Test-Inside $to $DestDir)) { throw "the archive names a file outside its folder: $name" }
+      $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to)
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $to, $true)
+    }
+  } finally { $zip.Dispose() }
+}
+
+function Parse-StagingFeed($FeedJson, [string]$FeedUrl) {
+  if ($null -eq $FeedJson) { throw "staging feed returned empty JSON" }
+  $assetsProp = $FeedJson.PSObject.Properties["Assets"]
+  if ($assetsProp -and $null -ne $assetsProp.Value) {
+    $fulls = @($assetsProp.Value | Where-Object { $_ -and "$($_.Type)" -ieq "Full" })
+    if (-not $fulls.Count) { throw "staging Velopack feed lists no Full asset" }
+    $chosen = @($fulls | Sort-Object -Descending -Property {
+      if ("$($_.Version)" -match '^2\.0\.0-pion\.(\d+)$') { [long]$Matches[1] } else { -1L }
+    })[0]
+    $ver = "$($chosen.Version)".Trim()
+    $file = "$($chosen.FileName)".Trim()
+    $sha = "$($chosen.SHA256)".Trim().ToLowerInvariant()
+    $size = if ($chosen.PSObject.Properties["Size"] -and $null -ne $chosen.Size) { [long]$chosen.Size } else { 0L }
+    if (-not $ver) { throw "staging feed Full asset missing Version" }
+    if ($file -notmatch '^[A-Za-z0-9._-]+$' -or $file -in @(".", "..")) { throw "staging feed has invalid FileName: $file" }
+    if ($file -notmatch '\.(nupkg|zip)$') { throw "staging feed Full asset must be .nupkg or .zip (got $file)" }
+    if ($sha -notmatch '^[0-9a-f]{64}$') { throw "staging feed Full asset has invalid SHA256: $sha" }
+    $dl = [System.Uri]::new([System.Uri]$FeedUrl, $file).AbsoluteUri
+    return [ordered]@{
+      feed_kind = "velopack"
+      package_id = $(if ($chosen.PSObject.Properties["PackageId"]) { "$($chosen.PackageId)" } else { "" })
+      version = $ver; file_name = $file; sha256 = $sha; size = $size; download_url = $dl
+    }
+  }
+  $fileProp = $FeedJson.PSObject.Properties["file"]
+  $shaProp = $FeedJson.PSObject.Properties["sha256"]
+  if ($fileProp -and $shaProp) {
+    $ver = if ($FeedJson.PSObject.Properties["version"]) { "$($FeedJson.version)".Trim() } else { "" }
+    $file = "$($fileProp.Value)".Trim()
+    $sha = "$($shaProp.Value)".Trim().ToLowerInvariant()
+    $size = if ($FeedJson.PSObject.Properties["size"] -and $null -ne $FeedJson.size) { [long]$FeedJson.size } else { 0L }
+    if (-not $ver) { throw "staging release.json missing version" }
+    if ($file -notmatch '^[A-Za-z0-9._-]+$' -or $file -in @(".", "..")) { throw "staging release.json has invalid file: $file" }
+    if ($file -notmatch '\.(nupkg|zip)$') { throw "staging release.json points to non-archive $file; use staging-inherit releases.staging.json" }
+    if ($sha -notmatch '^[0-9a-f]{64}$') { throw "staging release.json has invalid sha256: $sha" }
+    $dl = [System.Uri]::new([System.Uri]$FeedUrl, $file).AbsoluteUri
+    return [ordered]@{
+      feed_kind = "invar"; package_id = ""; version = $ver; file_name = $file; sha256 = $sha; size = $size; download_url = $dl
+    }
+  }
+  throw "unrecognized staging feed schema (expected Assets[] or release.json)"
+}
+
+function Read-PackageBuildMeta([string]$ArchivePath) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+  try {
+    $builds = @($zip.Entries | Where-Object {
+      (([uri]::UnescapeDataString($_.FullName) -replace '\\', '/')) -imatch '(^|/)resources/build\.json$'
+    })
+    $commit = ""; $version = ""; $channel = ""; $identity = ""
+    if ($builds.Count -eq 1) {
+      $reader = [System.IO.StreamReader]::new($builds[0].Open())
+      try { $b = ($reader.ReadToEnd() -replace '^\uFEFF', '') | ConvertFrom-Json } finally { $reader.Dispose() }
+      if ($b.PSObject.Properties["buildSha"]) { $commit = "$($b.buildSha)".Trim() }
+      if ($b.PSObject.Properties["version"]) { $version = "$($b.version)".Trim() }
+      if ($b.PSObject.Properties["channel"]) { $channel = "$($b.channel)".Trim() }
+      if ($b.PSObject.Properties["identity"]) { $identity = "$($b.identity)".Trim() }
+    }
+    $hasLauncher = @($zip.Entries | Where-Object {
+      (([uri]::UnescapeDataString($_.FullName) -replace '\\', '/')) -imatch '(^|/)resources/(?:native/station/)?mesh/target/release/comma-station\.exe$'
+    }).Count -gt 0
+    $hasPion = @($zip.Entries | Where-Object {
+      (([uri]::UnescapeDataString($_.FullName) -replace '\\', '/')) -imatch '(^|/)resources/(?:native/station/)?station/comma-station-pion\.exe$'
+    }).Count -gt 0
+    [ordered]@{ commit = $commit; version = $version; channel = $channel; identity = $identity; has_launcher = $hasLauncher; has_pion = $hasPion }
+  } finally { $zip.Dispose() }
+}
+
+function Download-StagingPackage() {
+  if ($script:MainSource -cne "staging_feed" -or $null -eq $script:FeedAsset) { return }
+  $dest = Join-Path $script:Work "feed\$($script:FeedAsset.file_name)"
+  Download-FeedFile $script:FeedAsset.download_url $dest
+  if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "feed download produced no file at $dest" }
+  $sha = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($sha -cne $script:FeedAsset.sha256) {
+    throw "downloaded staging package SHA-256 mismatch: got $sha, expected $($script:FeedAsset.sha256)"
+  }
+  $meta = Read-PackageBuildMeta $dest
+  if ($meta.commit -notmatch '^[0-9a-f]{40}$') { throw "downloaded staging package build.json missing 40-hex buildSha (got '$($meta.commit)')" }
+  if ($script:MainSha -and -not $meta.commit.StartsWith($script:MainSha, [System.StringComparison]::Ordinal)) {
+    throw "downloaded staging package build.json commit $($meta.commit) does not match -MainSha $($script:MainSha)"
+  }
+  if ($script:FeedAsset.version -and $meta.version -and $meta.version -cne $script:FeedAsset.version) {
+    throw "downloaded staging package build.json version $($meta.version) disagrees with feed $($script:FeedAsset.version)"
+  }
+  $script:MainZip = $dest
+  $script:MainZipSha256 = $sha
+  $script:MainSha = $meta.commit
+  $script:MainVersion = if ($meta.version) { $meta.version } else { $script:FeedAsset.version }
+}
+
+function Read-BuildJsonTopKeysJsonDocument([string]$RawJson) {
+  $doc = try {
+    [System.Text.Json.JsonDocument]::Parse($RawJson)
+  } catch {
+    throw "the build's resources/build.json is unreadable: $($_.Exception.Message)"
+  }
+  try {
+    if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+      throw "the build's resources/build.json must be a JSON object"
+    }
+    $keys = New-Object 'System.Collections.Generic.List[string]'
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($prop in $doc.RootElement.EnumerateObject()) {
+      if (-not $seen.Add($prop.Name)) {
+        throw "the build's resources/build.json has duplicate top-level key '$($prop.Name)'"
+      }
+      $keys.Add($prop.Name)
+    }
+    $keys.ToArray()
+  } finally {
+    $doc.Dispose()
+  }
+}
+
+function Read-BuildJsonTopKeysXmlReader([string]$RawJson) {
+  Add-Type -AssemblyName System.Runtime.Serialization
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($RawJson)
+  $reader = [System.Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader($bytes, [System.Xml.XmlDictionaryReaderQuotas]::Max)
+  try {
+    $rootChecked = $false
+    $keys = New-Object 'System.Collections.Generic.List[string]'
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    try {
+      while ($reader.Read()) {
+        if ($reader.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+        if ($reader.Depth -eq 0) {
+          if ($reader.LocalName -cne "root" -or $reader.GetAttribute("type") -cne "object") {
+            throw "the build's resources/build.json must be a JSON object"
+          }
+          $rootChecked = $true
+        } elseif ($reader.Depth -eq 1) {
+          $k = if ($reader.LocalName -ceq "item" -and $null -ne $reader.GetAttribute("item")) { $reader.GetAttribute("item") } else { $reader.LocalName }
+          if (-not $seen.Add($k)) {
+            throw "the build's resources/build.json has duplicate top-level key '$k'"
+          }
+          $keys.Add($k)
+        }
+      }
+    } catch {
+      if ($_.Exception.Message -clike "the build's resources/build.json*") { throw }
+      throw "the build's resources/build.json is unreadable: $($_.Exception.Message)"
+    }
+    if (-not $rootChecked) {
+      throw "the build's resources/build.json must be a JSON object"
+    }
+    $keys.ToArray()
+  } finally {
+    $reader.Close()
+  }
+}
+
+function Read-BuildJsonTopKeys([string]$RawJson) {
+  if (-not $RawJson.StartsWith("{", [System.StringComparison]::Ordinal)) {
+    throw "the build's resources/build.json must be a JSON object"
+  }
+  if ($null -ne [type]::GetType("System.Text.Json.JsonDocument, System.Text.Json")) {
+    Read-BuildJsonTopKeysJsonDocument $RawJson
+  } else {
+    Read-BuildJsonTopKeysXmlReader $RawJson
+  }
+}
+
 function Main-Program() {
   $dir = Join-Path $script:Work "main"
-  [System.IO.Compression.ZipFile]::ExtractToDirectory($MainZip, $dir)
-  $exe = @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter "build.json" | ForEach-Object { Get-ChildItem -LiteralPath (Split-Path -Parent (Split-Path -Parent $_.FullName)) -File -Filter "*.exe" } | Where-Object { Test-Inside $_.FullName $dir })
-  if ($exe.Count -ne 1) { throw "the build holds $($exe.Count) programs beside resources, not one" }
-  $exe[0].FullName
+  Expand-SafeZip $MainZip $dir
+  $hits = @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter "build.json" |
+    Where-Object { (Split-Path -Leaf (Split-Path -Parent $_.FullName)) -ieq "resources" } |
+    ForEach-Object {
+      $buildFile = $_.FullName
+      $appDir = Split-Path -Parent (Split-Path -Parent $buildFile)
+      Get-ChildItem -LiteralPath $appDir -File -Filter "*.exe" |
+        Where-Object {
+          $_.Name -ine "Squirrel.exe" -and
+          $_.Name -inotlike "*_ExecutionStub.exe" -and
+          $_.Name -ine "invar-updater.exe" -and
+          (Test-Inside $_.FullName $dir)
+        } |
+        ForEach-Object { [pscustomobject]@{ exe = $_; build = $buildFile } }
+    })
+  if ($hits.Count -ne 1) { throw "the build holds $($hits.Count) programs beside resources, not one" }
+  $chosen = $hits[0].exe
+  $rawBuildJson = try {
+    ([System.IO.File]::ReadAllText($hits[0].build) -replace '^\uFEFF', '').Trim()
+  } catch {
+    throw "the build's resources/build.json is unreadable: $($_.Exception.Message)"
+  }
+  $topKeys = @(Read-BuildJsonTopKeys $rawBuildJson)
+  $buildMeta = try {
+    $rawBuildJson | ConvertFrom-Json
+  } catch {
+    throw "the build's resources/build.json is unreadable: $($_.Exception.Message)"
+  }
+  if (-not ($buildMeta -is [pscustomobject])) {
+    throw "the build's resources/build.json must be a JSON object"
+  }
+  $idProps = @($buildMeta.PSObject.Properties | Where-Object { $_.Name -ieq "identity" })
+  $identity = ""
+  if ($idProps.Count -gt 1) {
+    throw "the build's resources/build.json has duplicate top-level key 'identity'"
+  } elseif ($idProps.Count -eq 1) {
+    $idProp = $idProps[0]
+    if ($idProp.Name -cne "identity" -or -not ($idProp.Value -is [string]) -or ($idProp.Value -cne "own" -and $idProp.Value -cne "inherit")) {
+      throw "the build's resources/build.json has invalid identity"
+    }
+    $identity = $idProp.Value
+  }
+  $chProps = @($buildMeta.PSObject.Properties | Where-Object { $_.Name -ieq "channel" })
+  $channel = ""
+  if ($chProps.Count -gt 1) {
+    throw "the build's resources/build.json has duplicate top-level key 'channel'"
+  } elseif ($chProps.Count -eq 1) {
+    $chProp = $chProps[0]
+    if ($chProp.Name -cne "channel" -or -not ($chProp.Value -is [string]) -or ($chProp.Value -cne "staging" -and $chProp.Value -cne "prod")) {
+      throw "the build's resources/build.json has invalid channel"
+    }
+    $channel = $chProp.Value
+  }
+  if ($channel) {
+    if ($identity -ceq "inherit") {
+      $expectedExe = if ($channel -ceq "prod") { "comma.exe" } else { "comma-staging.exe" }
+    } else {
+      $expectedExe = "Comma.exe"
+    }
+  } else {
+    $isBareLocalBuildSha = (
+      $null -eq $script:FeedAsset -and
+      $script:MainSource -cne "staging_feed" -and
+      $topKeys.Count -eq 1 -and
+      $topKeys[0] -ceq "buildSha" -and
+      $null -ne $buildMeta.PSObject.Properties["buildSha"] -and
+      $buildMeta.buildSha -is [string] -and
+      -not [string]::IsNullOrWhiteSpace($buildMeta.buildSha)
+    )
+    if (-not $isBareLocalBuildSha) {
+      throw "the build's resources/build.json is missing required channel"
+    }
+    $expectedExe = "Comma.exe"
+  }
+  if ($chosen.Name -ine $expectedExe) {
+    throw "the build's program '$($chosen.Name)' does not match resources/build.json expected '$expectedExe' (identity='$identity', channel='$channel')"
+  }
+  $script:MainAppDir = Split-Path -Parent $chosen.FullName
+  $chosen.FullName
 }
 function Json-Of([string]$Text) { try { @($Text -split "`r?`n" | Where-Object { $_.StartsWith("{") })[-1] | ConvertFrom-Json } catch { $null } }
+
+function Is-NodeExeName([string]$PathOrName) {
+  if (-not $PathOrName) { return $false }
+  $leaf = (Leaf-Of $PathOrName.Trim('"').Trim("'")).ToLowerInvariant()
+  $leaf -in @("node", "node.exe", "node.cmd")
+}
+
+function Test-StrictInt($Val) {
+  ($null -ne $Val -and -not ($Val -is [bool]) -and ($Val -is [int] -or $Val -is [long]))
+}
+
+function Test-StrictBool($Val) {
+  ($null -ne $Val -and ($Val -is [bool]))
+}
+
+function Is-PionRunCommandLine([string]$CmdLine) {
+  if (-not $CmdLine -or -not $CmdLine.Trim()) { return $false }
+  $t = $CmdLine.Trim()
+  if ($t -cmatch '(^|\s)(--version|-V|--help|-h)(\s|$)') { return $false }
+  ($t -cmatch '(^|\s)run(\s|$)')
+}
+
+function Test-SnapshotDegraded($Snap) {
+  if ($null -eq $Snap) { return $true }
+  if ($Snap.PSObject.Properties["cim_degraded"] -and $Snap.cim_degraded -eq $true) { return $true }
+  if ($Snap.PSObject.Properties["parent_pid_available"] -and $Snap.parent_pid_available -eq $false) { return $true }
+  $procs = if ($Snap.PSObject.Properties["procs"]) { @($Snap.procs) } else { @($Snap) }
+  $validCount = 0
+  $withParent = 0
+  foreach ($p in $procs) {
+    if ($null -eq $p) { continue }
+    $pidVal = if ($p.PSObject.Properties["Id"] -and $null -ne $p.Id) { [int]$p.Id } else { 0 }
+    if ($pidVal -le 0) { continue }
+    $validCount++
+    if ($p.PSObject.Properties["ParentPidKnown"] -and $p.ParentPidKnown -eq $false) { return $true }
+    $ppidVal = if ($p.PSObject.Properties["ParentId"] -and $null -ne $p.ParentId) { [int]$p.ParentId } else { 0 }
+    if ($ppidVal -gt 0) { $withParent++ }
+  }
+  if ($validCount -ge 2 -and $withParent -eq 0) { return $true }
+  $false
+}
+
+function Find-LivePionRunChildren($Procs, [int]$LauncherPid, [string]$LauncherPath, [string]$PionPath) {
+  $snapObj = [pscustomobject]@{ procs = @($Procs) }
+  if (Test-SnapshotDegraded $snapObj) {
+    return [ordered]@{ degraded = $true; launcher_alive = $false; children = @() }
+  }
+  $norm = { param([string]$p) if (-not $p) { "" } else { ($p.Trim('"').Trim("'") -replace '[\\/]+', '/').TrimEnd('/').ToLowerInvariant() } }
+  $normLauncher = & $norm $LauncherPath
+  $normPion = & $norm $PionPath
+  $childrenByParent = @{}
+  $launcherAlive = $false
+  foreach ($p in @($Procs)) {
+    if ($null -eq $p) { continue }
+    $pidVal = if ($p.PSObject.Properties["Id"] -and $null -ne $p.Id) { [int]$p.Id } else { 0 }
+    if ($pidVal -le 0) { continue }
+    $ppidVal = if ($p.PSObject.Properties["ParentId"] -and $null -ne $p.ParentId) { [int]$p.ParentId } else { 0 }
+    $pathVal = if ($p.PSObject.Properties["Path"]) { "$($p.Path)" } else { "" }
+    if ($pidVal -eq $LauncherPid) {
+      if (-not $normLauncher -or -not $pathVal -or (& $norm $pathVal) -ceq $normLauncher) {
+        $launcherAlive = $true
+      }
+    }
+    if ($ppidVal -gt 0) {
+      if (-not $childrenByParent.ContainsKey($ppidVal)) { $childrenByParent[$ppidVal] = [System.Collections.Generic.List[object]]::new() }
+      $childrenByParent[$ppidVal].Add($p)
+    }
+  }
+  if (-not $launcherAlive) {
+    return [ordered]@{ degraded = $false; launcher_alive = $false; children = @() }
+  }
+  $livePion = [System.Collections.Generic.List[object]]::new()
+  $queue = [System.Collections.Generic.Queue[int]]::new()
+  $visited = [System.Collections.Generic.HashSet[int]]::new()
+  $null = $visited.Add($LauncherPid)
+  $queue.Enqueue($LauncherPid)
+  while ($queue.Count -gt 0) {
+    $cur = $queue.Dequeue()
+    if (-not $childrenByParent.ContainsKey($cur)) { continue }
+    foreach ($kid in $childrenByParent[$cur]) {
+      $kidId = [int]$kid.Id
+      if (-not $visited.Add($kidId)) { continue }
+      $queue.Enqueue($kidId)
+      $kp = if ($kid.PSObject.Properties["Path"]) { "$($kid.Path)" } else { "" }
+      $kl = if ($kid.PSObject.Properties["Line"]) { "$($kid.Line)" } else { "" }
+      $kc = if ($kid.PSObject.Properties["CreationDate"] -and $null -ne $kid.CreationDate) { "$($kid.CreationDate)" } else { "" }
+      if ($normPion -and (& $norm $kp) -ceq $normPion -and (Is-PionRunCommandLine $kl)) {
+        $livePion.Add([ordered]@{ pid = $kidId; creation_date = $kc })
+      }
+    }
+  }
+  [ordered]@{ degraded = $false; launcher_alive = $true; children = @($livePion | Sort-Object { $_.pid }) }
+}
+
+function Find-PionStationLayout([string]$AppDir) {
+  foreach ($root in @((Join-Path $AppDir "resources\native\station"), (Join-Path $AppDir "resources"))) {
+    $launcher = Join-Path $root "mesh\target\release\comma-station.exe"
+    $pion = Join-Path $root "station\comma-station-pion.exe"
+    if ((Test-Path -LiteralPath $launcher -PathType Leaf) -or (Test-Path -LiteralPath $pion -PathType Leaf)) {
+      return [ordered]@{
+        station_root = $root
+        launcher = $launcher
+        pion = $pion
+        packaged_node = (Join-Path $root "node\node.exe")
+        packaged_main_js = (Join-Path $root "station\main.js")
+      }
+    }
+  }
+  $null
+}
+
+function Test-StationJsonLive([string]$StationJsonPath, [int]$ExpectedPid, [long]$LaunchStartMs, [long]$NowMs) {
+  if (-not (Test-Path -LiteralPath $StationJsonPath -PathType Leaf)) {
+    return [ordered]@{ ok = $false; pid = 0; started_at = 0L; version = ""; reason = "station.json missing" }
+  }
+  $parsed = try {
+    ([System.IO.File]::ReadAllText($StationJsonPath) -replace '^\uFEFF', '') | ConvertFrom-Json
+  } catch {
+    return [ordered]@{ ok = $false; pid = 0; started_at = 0L; version = ""; reason = "invalid station.json: $($_.Exception.Message)" }
+  }
+  if ($null -eq $parsed -or $parsed -is [System.Array]) {
+    return [ordered]@{ ok = $false; pid = 0; started_at = 0L; version = ""; reason = "station.json is not an object" }
+  }
+  $pidProp = $parsed.PSObject.Properties["pid"]
+  if ($null -eq $pidProp -or $pidProp.Value -is [bool] -or -not ($pidProp.Value -is [int] -or $pidProp.Value -is [long])) {
+    return [ordered]@{ ok = $false; pid = 0; started_at = 0L; version = ""; reason = "station.json.pid is missing or non-integer" }
+  }
+  $pidVal = [int]$pidProp.Value
+  if ($ExpectedPid -gt 0 -and $pidVal -ne $ExpectedPid) {
+    return [ordered]@{ ok = $false; pid = $pidVal; started_at = 0L; version = ""; reason = "station.json.pid ($pidVal) != launcher pid ($ExpectedPid)" }
+  }
+  $startedProp = $parsed.PSObject.Properties["startedAt"]
+  if ($null -eq $startedProp -or $startedProp.Value -is [bool] -or -not ($startedProp.Value -is [int] -or $startedProp.Value -is [long])) {
+    return [ordered]@{ ok = $false; pid = $pidVal; started_at = 0L; version = ""; reason = "station.json.startedAt is missing or non-integer" }
+  }
+  $startedAt = [long]$startedProp.Value
+  if ($startedAt -lt ($LaunchStartMs - 5000L)) {
+    return [ordered]@{ ok = $false; pid = $pidVal; started_at = $startedAt; version = ""; reason = "station.json.startedAt ($startedAt) predates launch ($LaunchStartMs)" }
+  }
+  if ($startedAt -gt ($NowMs + 60000L)) {
+    return [ordered]@{ ok = $false; pid = $pidVal; started_at = $startedAt; version = ""; reason = "station.json.startedAt ($startedAt) is far in future (now=$NowMs)" }
+  }
+  $verProp = $parsed.PSObject.Properties["version"]
+  $verVal = if ($null -ne $verProp -and $verProp.Value -is [string]) { $verProp.Value.Trim() } else { "" }
+  if (-not $verVal) {
+    return [ordered]@{ ok = $false; pid = $pidVal; started_at = $startedAt; version = ""; reason = "station.json.version is missing or empty" }
+  }
+  [ordered]@{ ok = $true; pid = $pidVal; started_at = $startedAt; version = $verVal; reason = "" }
+}
+
+function Analyze-PionProcessTree($Snapshots, [string]$LauncherPath, [string]$PionPath, [string]$PackagedNodePath, [string]$PackagedMainJsPath, [string]$UnpackedRoot, [int[]]$LauncherPids = @()) {
+  $norm = { param([string]$p) if (-not $p) { "" } else { ($p.Trim('"').Trim("'") -replace '[\\/]+', '/').TrimEnd('/').ToLowerInvariant() } }
+  $normLauncher = & $norm $LauncherPath
+  $normPion = & $norm $PionPath
+  $normPkgNode = & $norm $PackagedNodePath
+  $normPkgMain = & $norm $PackagedMainJsPath
+  $normRoot = & $norm $UnpackedRoot
+  $insideRoot = { param([string]$p) $np = & $norm $p; ($np -and $normRoot -and ($np -ceq $normRoot -or $np.StartsWith("$normRoot/"))) }
+
+  # Cross-frame cumulative sets: exited parent PIDs remain tracked for the whole window so
+  # a surviving node.exe descendant cannot escape attribution in a later snapshot.
+  $launcherSet = [System.Collections.Generic.HashSet[int]]::new()
+  foreach ($id in $LauncherPids) { if ($id -gt 0) { $null = $launcherSet.Add($id) } }
+  $descendantSet = [System.Collections.Generic.HashSet[int]]::new()
+  $launchersSeen = [System.Collections.Generic.HashSet[int]]::new()
+  $pionSeen = [System.Collections.Generic.HashSet[int]]::new()
+  $nodeChildren = @{}
+  $pkgNodeExecs = @{}
+  $degradedCount = 0
+  $snapList = @($Snapshots)
+
+  foreach ($snap in $snapList) {
+    if (Test-SnapshotDegraded $snap) { $degradedCount++ }
+    $procs = if ($null -ne $snap -and $snap.PSObject.Properties["procs"]) { @($snap.procs) } else { @($snap) }
+    $childrenByParent = @{}
+    $presentPids = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($p in $procs) {
+      if ($null -eq $p) { continue }
+      $pidVal = [int]$p.Id
+      if ($pidVal -le 0) { continue }
+      $null = $presentPids.Add($pidVal)
+      $ppidVal = if ($p.PSObject.Properties["ParentId"] -and $null -ne $p.ParentId) { [int]$p.ParentId } else { 0 }
+      $pathVal = if ($p.PSObject.Properties["Path"]) { "$($p.Path)" } else { "" }
+      $nameVal = if ($p.PSObject.Properties["Name"]) { "$($p.Name)" } else { Leaf-Of $pathVal }
+      $lineVal = if ($p.PSObject.Properties["Line"]) { "$($p.Line)" } else { "" }
+      if ($ppidVal -gt 0) {
+        if (-not $childrenByParent.ContainsKey($ppidVal)) { $childrenByParent[$ppidVal] = [System.Collections.Generic.List[object]]::new() }
+        $childrenByParent[$ppidVal].Add($p)
+      }
+      $np = & $norm $pathVal
+      $nl = & $norm $lineVal
+      if (($normPkgNode -and ($np -ceq $normPkgNode -or $nl.Contains($normPkgNode))) -or ($normPkgMain -and $nl.Contains($normPkgMain))) {
+        $pkgNodeExecs[$pidVal] = [ordered]@{ pid = $pidVal; ppid = $ppidVal; name = $nameVal; path = $pathVal }
+      }
+      if ($launcherSet.Contains($pidVal) -or ($normLauncher -and $np -ceq $normLauncher)) {
+        $null = $launcherSet.Add($pidVal)
+        $null = $launchersSeen.Add($pidVal)
+      }
+      if ((& $insideRoot $pathVal) -and ((Is-NodeExeName $pathVal) -or (Is-NodeExeName $nameVal))) {
+        $nodeChildren[$pidVal] = [ordered]@{ pid = $pidVal; ppid = $ppidVal; name = $nameVal; path = $pathVal; relation = "unpacked_dir_node" }
+      }
+    }
+    $queue = [System.Collections.Generic.Queue[int]]::new()
+    $visited = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($lid in $launcherSet) { if ($visited.Add($lid)) { $queue.Enqueue($lid) } }
+    foreach ($dpid in $descendantSet) { if ($visited.Add($dpid)) { $queue.Enqueue($dpid) } }
+    while ($queue.Count -gt 0) {
+      $cur = $queue.Dequeue()
+      if (-not $childrenByParent.ContainsKey($cur)) { continue }
+      foreach ($kid in $childrenByParent[$cur]) {
+        $kidId = [int]$kid.Id
+        if (-not $visited.Add($kidId)) { continue }
+        $null = $descendantSet.Add($kidId)
+        $queue.Enqueue($kidId)
+        $kp = if ($kid.PSObject.Properties["Path"]) { "$($kid.Path)" } else { "" }
+        $kn = if ($kid.PSObject.Properties["Name"]) { "$($kid.Name)" } else { Leaf-Of $kp }
+        $kl = if ($kid.PSObject.Properties["Line"]) { "$($kid.Line)" } else { "" }
+        $kppid = if ($kid.PSObject.Properties["ParentId"]) { [int]$kid.ParentId } else { $cur }
+        if ($normPion -and (& $norm $kp) -ceq $normPion -and (Is-PionRunCommandLine $kl)) { $null = $pionSeen.Add($kidId) }
+        if ((Is-NodeExeName $kp) -or (Is-NodeExeName $kn)) {
+          $rel = if ($presentPids.Contains($cur)) { "launcher_descendant" } else { "launcher_descendant_parent_exited" }
+          $nodeChildren[$kidId] = [ordered]@{ pid = $kidId; ppid = $kppid; name = $kn; path = $kp; relation = $rel }
+        }
+      }
+    }
+  }
+
+  [ordered]@{
+    snapshots_taken = $snapList.Count
+    degraded_snapshot_count = $degradedCount
+    launcher_pids_seen = @($launchersSeen | Sort-Object)
+    pion_child_pids_seen = @($pionSeen | Sort-Object)
+    node_child_count = $nodeChildren.Count
+    node_children_seen = @($nodeChildren.Values)
+    packaged_node_exec_count = $pkgNodeExecs.Count
+    packaged_node_processes_seen = @($pkgNodeExecs.Values)
+  }
+}
+
+function Test-PionStation([string]$AppDir) {
+  if ($SkipPionSmoke -and $script:MainSource -cne "staging_feed" -and -not $RequirePionSmoke) { return }
+  $mustHavePion = ($script:MainSource -ceq "staging_feed" -or $RequirePionSmoke)
+  $layout = Find-PionStationLayout $AppDir
+  $hasLauncher = ($null -ne $layout -and (Test-Path -LiteralPath $layout.launcher -PathType Leaf))
+  $hasPion = ($null -ne $layout -and (Test-Path -LiteralPath $layout.pion -PathType Leaf))
+
+  if (-not $hasPion) {
+    if (-not $mustHavePion) {
+      # Explicit legacy local -MainZip without -RequirePionSmoke (e.g. candidate_drill.py 1103 ZIP):
+      # record P1 cleanly as skipped rather than failing legacy rehearsal runs.
+      $script:PionStationSummary = $null
+      Add-Step "P1" "pion_station" "严格纯 Pion Station 冒烟（COMMA_STATION_ENGINE=pion + STRICT=1 + 0 node.exe）" @() @() "" "legacy_zip_without_pion"
+      return
+    }
+    $script:PionStationSummary = [ordered]@{
+      mode = "missing_pion_assets"
+      engine = "pion"
+      engine_verified = $false
+      strict = $true
+      commit = $MainSha
+      version = $script:MainVersion
+      failed = 1
+      circuit_breaker_tripped = $false
+      node_child_count = 0
+      packaged_node_exec_count = 0
+      pion_child_count = 0
+      ok = $false
+    }
+    Add-Step "P1" "pion_station" "严格纯 Pion Station 冒烟（COMMA_STATION_ENGINE=pion + STRICT=1 + 0 node.exe）" @(
+      (Seen "安装包包含随包 comma-station.exe" $hasLauncher $(if ($layout) { $layout.launcher } else { "$AppDir\resources\native\station" })),
+      (Seen "安装包包含随包 comma-station-pion.exe" $hasPion $(if ($layout) { $layout.pion } else { "$AppDir\resources\native\station" }))
+    )
+    return
+  }
+
+  if (-not $hasLauncher) {
+    $script:PionStationSummary = [ordered]@{
+      mode = "missing_pion_assets"
+      engine = "pion"
+      engine_verified = $false
+      strict = $true
+      commit = $MainSha
+      version = $script:MainVersion
+      failed = 1
+      circuit_breaker_tripped = $false
+      node_child_count = 0
+      packaged_node_exec_count = 0
+      pion_child_count = 0
+      ok = $false
+    }
+    Add-Step "P1" "pion_station" "严格纯 Pion Station 冒烟（COMMA_STATION_ENGINE=pion + STRICT=1 + 0 node.exe）" @(
+      (Seen "安装包包含随包 comma-station.exe" $false $layout.launcher),
+      (Seen "安装包包含随包 comma-station-pion.exe" $true $layout.pion)
+    )
+    return
+  }
+
+  $pionEnv = Own-Env
+  $pionEnv["COMMA_STATION_ENGINE"] = "pion"
+  $pionEnv["COMMA_STATION_ENGINE_STRICT"] = "1"
+  $pionEnv["COMMA_STATION_PION"] = $null
+  $pionEnv["COMMA_STATION_NODE"] = $null
+
+  # Reuse Patch 1's strict black-box verifier whenever both the repo script and Node are present.
+  $smokeScript = Find-PionSmokeScript
+  $nodeExe = if ($smokeScript) { Find-Node } else { "" }
+  if ($smokeScript -and $nodeExe -and (Test-Path -LiteralPath $smokeScript -PathType Leaf)) {
+    $outDir = Join-Path $script:Work "pion-smoke-out"
+    $null = New-Item -ItemType Directory -Force -Path $outDir
+    $r = Run-Program "pion-smoke" $nodeExe @($smokeScript, "--package", $MainZip, "--expected-sha256", $MainZipSha256, "--out-dir", $outDir) ([math]::Min($PionSmokeWaitS, (Left-Seconds))) $pionEnv
+    $reportFile = Join-Path $outDir "installed-pion-smoke-report.json"
+    $rep = if (Test-Path -LiteralPath $reportFile -PathType Leaf) {
+      try { [System.IO.File]::ReadAllText($reportFile) | ConvertFrom-Json } catch { $null }
+    } else { $null }
+    foreach ($f in @("installed-pion-smoke-report.json", "blackbox-scoreboard.json", "blackbox-run.log", "process-tree-snapshots.json")) {
+      $src = Join-Path $outDir $f
+      if (Test-Path -LiteralPath $src -PathType Leaf) { Keep-Text $f ([System.IO.File]::ReadAllText($src)) }
+    }
+    $repIsObj = ($null -ne $rep -and -not ($rep -is [System.Array]))
+    $repOkProp = if ($repIsObj) { $rep.PSObject.Properties["ok"] } else { $null }
+    $repOk = ($null -ne $repOkProp -and (Test-StrictBool $repOkProp.Value) -and $repOkProp.Value -eq $true)
+    $sb = if ($repIsObj -and $rep.PSObject.Properties["scoreboard_summary"] -and $null -ne $rep.scoreboard_summary -and -not ($rep.scoreboard_summary -is [System.Array])) { $rep.scoreboard_summary } else { $null }
+    $pp = if ($repIsObj -and $rep.PSObject.Properties["process_proof"] -and $null -ne $rep.process_proof -and -not ($rep.process_proof -is [System.Array])) { $rep.process_proof } else { $null }
+    $pa = if ($repIsObj -and $rep.PSObject.Properties["phase_a"] -and $null -ne $rep.phase_a -and -not ($rep.phase_a -is [System.Array])) { $rep.phase_a } else { $null }
+    $repPkg = if ($repIsObj -and $rep.PSObject.Properties["package"] -and $null -ne $rep.package -and -not ($rep.package -is [System.Array])) { $rep.package } else { $null }
+
+    # Never backfill missing package.commit with $MainSha and never infer missing circuit_breaker_tripped from top-level ok.
+    $repCommitProp = if ($null -ne $repPkg) { $repPkg.PSObject.Properties["commit"] } else { $null }
+    $repCommit = if ($null -ne $repCommitProp -and $repCommitProp.Value -is [string]) { $repCommitProp.Value.Trim() } else { "" }
+    $commitMatches = ($repCommit -cmatch '^[0-9a-f]{40}$' -and $repCommit -ceq $MainSha)
+
+    $paOkProp = if ($null -ne $pa) { $pa.PSObject.Properties["ok"] } else { $null }
+    $paOk = ($null -ne $paOkProp -and (Test-StrictBool $paOkProp.Value) -and $paOkProp.Value -eq $true)
+    $paBreakerProp = if ($null -ne $pa) { $pa.PSObject.Properties["circuit_breaker_tripped"] } else { $null }
+    $paBreakerValid = ($null -ne $paBreakerProp -and (Test-StrictBool $paBreakerProp.Value))
+    $breakerTripped = if ($paBreakerValid) { [bool]$paBreakerProp.Value } else { $null }
+    $paReadyProp = if ($null -ne $pa) { $pa.PSObject.Properties["station_json_ready"] } else { $null }
+    $paReady = ($null -ne $paReadyProp -and (Test-StrictBool $paReadyProp.Value) -and $paReadyProp.Value -eq $true)
+    $paRecheckProp = if ($null -ne $pa) { $pa.PSObject.Properties["live_after_recheck"] } else { $null }
+    $paRecheck = ($null -ne $paRecheckProp -and (Test-StrictBool $paRecheckProp.Value) -and $paRecheckProp.Value -eq $true)
+    $paSameProp = if ($null -ne $pa) { $pa.PSObject.Properties["same_pion_instance_after_recheck"] } else { $null }
+    $paSameOk = ($null -ne $paSameProp -and (Test-StrictBool $paSameProp.Value) -and $paSameProp.Value -eq $true)
+    $paProof = if ($null -ne $pa -and $pa.PSObject.Properties["process_proof"] -and $null -ne $pa.process_proof -and -not ($pa.process_proof -is [System.Array])) { $pa.process_proof } else { $null }
+    $paDegradedProp = if ($null -ne $paProof) { $paProof.PSObject.Properties["degraded_snapshot_count"] } else { $null }
+    $paDegradedCount = if ($null -ne $paDegradedProp -and (Test-StrictInt $paDegradedProp.Value)) { [int]$paDegradedProp.Value } else { -1 }
+    $phaseAPassed = ($paOk -and $paBreakerValid -and ($breakerTripped -eq $false) -and $paReady -and $paRecheck -and $paSameOk -and $paDegradedCount -eq 0)
+
+    $nodeProp = if ($null -ne $pp) { $pp.PSObject.Properties["node_child_count"] } else { $null }
+    $nodeCount = if ($null -ne $nodeProp -and (Test-StrictInt $nodeProp.Value)) { [int]$nodeProp.Value } else { -1 }
+    $pkgNodeProp = if ($null -ne $pp -and $pp.PSObject.Properties["packaged_node_count"]) { $pp.PSObject.Properties["packaged_node_count"] } elseif ($null -ne $pp) { $pp.PSObject.Properties["packaged_node_exec_count"] } else { $null }
+    $pkgNodeCount = if ($null -ne $pkgNodeProp -and (Test-StrictInt $pkgNodeProp.Value)) { [int]$pkgNodeProp.Value } else { -1 }
+    $degradedProp = if ($null -ne $pp) { $pp.PSObject.Properties["degraded_snapshot_count"] } else { $null }
+    $degradedBCount = if ($null -ne $degradedProp -and (Test-StrictInt $degradedProp.Value)) { [int]$degradedProp.Value } else { -1 }
+    $degradedCount = if ($paDegradedCount -ge 0 -and $degradedBCount -ge 0) { $paDegradedCount + $degradedBCount } else { -1 }
+    $bbNodeProp = if ($null -ne $pp) { $pp.PSObject.Properties["expected_blackbox_process_start_node_count"] } else { $null }
+    $bbProcStartNodes = if ($null -eq $bbNodeProp) { 0 } elseif (Test-StrictInt $bbNodeProp.Value) { [int]$bbNodeProp.Value } else { -1 }
+    $pionPidsProp = if ($null -ne $pp) { $pp.PSObject.Properties["pion_child_pids_seen"] } else { $null }
+    $pionPidsValid = ($null -ne $pionPidsProp -and $pionPidsProp.Value -is [System.Array] -and @($pionPidsProp.Value | Where-Object { -not (Test-StrictInt $_) -or [int]$_ -le 0 }).Count -eq 0)
+    $pionCount = if ($pionPidsValid) { @($pionPidsProp.Value).Count } else { 0 }
+
+    $engineProp = if ($null -ne $sb) { $sb.PSObject.Properties["station_engine"] } else { $null }
+    $engineVal = if ($null -ne $engineProp -and $engineProp.Value -is [string]) { $engineProp.Value } else { "" }
+    $engineVerProp = if ($null -ne $sb) { $sb.PSObject.Properties["station_engine_verified"] } else { $null }
+    $engineVerified = ($null -ne $engineVerProp -and (Test-StrictBool $engineVerProp.Value) -and $engineVerProp.Value -eq $true)
+    $failedProp = if ($null -ne $sb) { $sb.PSObject.Properties["failed"] } else { $null }
+    $failedVal = if ($null -ne $failedProp -and (Test-StrictInt $failedProp.Value)) { [int]$failedProp.Value } else { -1 }
+    $passedProp = if ($null -ne $sb) { $sb.PSObject.Properties["passed"] } else { $null }
+    $passedVal = if ($null -ne $passedProp -and (Test-StrictInt $passedProp.Value)) { [int]$passedProp.Value } else { -1 }
+    $declaredProp = if ($null -ne $sb) { $sb.PSObject.Properties["declared_supported_count"] } else { $null }
+    $declaredVal = if ($null -ne $declaredProp -and (Test-StrictInt $declaredProp.Value)) { [int]$declaredProp.Value } else { -1 }
+
+    $delegatedOk = ("$($r.code)" -ceq "0" -and $repOk -and $commitMatches -and $phaseAPassed -and $engineVal -ceq "pion" -and $engineVerified -and $failedVal -eq 0 -and $passedVal -ge 0 -and $declaredVal -gt 0 -and $nodeCount -eq 0 -and $pkgNodeCount -eq 0 -and $degradedCount -eq 0 -and $bbProcStartNodes -ge 0 -and $pionCount -gt 0)
+    $script:PionStationSummary = [ordered]@{
+      mode = "verify_installed_pion_smoke"
+      engine = $engineVal
+      engine_verified = $engineVerified
+      strict = $true
+      commit = $repCommit
+      version = $script:MainVersion
+      declared = $declaredVal
+      passed = $passedVal
+      failed = $failedVal
+      phase_a_ok = $phaseAPassed
+      same_pion_instance_after_recheck = $paSameOk
+      circuit_breaker_tripped = $breakerTripped
+      degraded_snapshot_count = $degradedCount
+      node_child_count = $nodeCount
+      packaged_node_exec_count = $pkgNodeCount
+      expected_blackbox_process_start_node_count = $bbProcStartNodes
+      pion_child_count = $pionCount
+      ok = $delegatedOk
+    }
+    Add-Step "P1" "pion_station" "严格纯 Pion Station 冒烟（COMMA_STATION_ENGINE=pion + STRICT=1 + 0 node.exe）" @(
+      (Seen "verify-installed-pion-smoke.mjs 严格门禁通过" ("$($r.code)" -ceq "0" -and $repOk -and $commitMatches -and $phaseAPassed) "exit $($r.code) commit_match=$commitMatches phase_a=$phaseAPassed breaker=$breakerTripped"),
+      (Seen "station_engine=pion 且 station_engine_verified=true" ($engineVal -ceq "pion" -and $engineVerified) "engine=$engineVal verified=$engineVerified"),
+      (Seen "57 方法黑盒记分牌与 declared_methods 一致且 0 失败" ($failedVal -eq 0 -and $passedVal -ge 0 -and $declaredVal -gt 0) "declared=$declaredVal passed=$passedVal failed=$failedVal"),
+      (Seen "进程树严格证明 0 个未授权 node.exe 子进程且 0 次随包 node 执行" ($nodeCount -eq 0 -and $pkgNodeCount -eq 0 -and $degradedCount -eq 0 -and $bbProcStartNodes -ge 0 -and $pionCount -gt 0) "node_children=$nodeCount packaged_node=$pkgNodeCount degraded=$degradedCount bb_process_start=$bbProcStartNodes pion_children=$pionCount")
+    )
+    return
+  }
+
+  # Built-in standalone strict pure-Pion launcher verifier (zero repo/node_modules dependency on RTX 5080).
+  $verRun = Run-Program "pion-version" $layout.pion @("--version") ([math]::Min(15, (Left-Seconds))) $pionEnv
+  $verLine = "$($verRun.out)".Trim()
+  $verOk = ("$($verRun.code)" -ceq "0" -and $verLine -cmatch '^comma-station-pion\s+\S+\s+roles:\S+\s+commands:\S*\brun\b')
+
+  $pionData = Join-Path $script:Work "pion-data"
+  $null = New-Item -ItemType Directory -Force -Path $pionData
+  $stationJson = Join-Path $pionData "run\station.json"
+  $breakerJson = Join-Path $pionData "run\engine-circuit-breaker.json"
+
+  $snapshots = [System.Collections.Generic.List[object]]::new()
+  $launcherPid = 0
+  $readyOk = $false
+  $readyPionPid = 0
+  $readyPionCreated = ""
+  $recheckPionPid = 0
+  $samePionInstance = $false
+  $launcherExitedEarly = $false
+  $liveAfterRecheck = $false
+  $stationCheck = [ordered]@{ ok = $false; pid = 0; started_at = 0L; version = ""; reason = "not observed" }
+  $recheckReason = ""
+  $p = $null
+  try {
+    $launchStartMs = [long]([DateTimeOffset](Now)).ToUnixTimeMilliseconds()
+    $p = Start-Program (Start-Info $layout.launcher @("run", "--app", $layout.station_root, "--port", "0", "--data", $pionData) $pionEnv)
+    $launcherPid = [int]$p.Id
+    $null = $p.StandardOutput.ReadToEndAsync()
+    $null = $p.StandardError.ReadToEndAsync()
+    $until = (Now).AddSeconds([math]::Min($PionReadyWaitS, (Left-Seconds)))
+    while ((Now) -lt $until) {
+      $curProcs = @(All-Procs)
+      $snapshots.Add([pscustomobject]@{ procs = $curProcs })
+      $readyLive = Find-LivePionRunChildren $curProcs $launcherPid $layout.launcher $layout.pion
+      $launcherLive = (-not $p.HasExited -and $readyLive.launcher_alive)
+      if (Test-Path -LiteralPath $stationJson -PathType Leaf) {
+        $nowMs = [long]([DateTimeOffset](Now)).ToUnixTimeMilliseconds()
+        $stationCheck = Test-StationJsonLive $stationJson $launcherPid $launchStartMs $nowMs
+        if ($readyLive.degraded) {
+          $stationCheck.reason = "CIM-degraded snapshot without parent PID attribution"
+        } elseif ($stationCheck.ok -and $launcherLive -and @($readyLive.children).Count -gt 0) {
+          $readyChild = @($readyLive.children)[0]
+          $readyPionPid = [int]$readyChild.pid
+          $readyPionCreated = "$($readyChild.creation_date)"
+          $readyOk = $true
+          break
+        } elseif (-not $launcherLive) {
+          $stationCheck.reason = "launcher not alive when station.json appeared"
+        } elseif (@($readyLive.children).Count -eq 0) {
+          $stationCheck.reason = "station.json present without live comma-station-pion run child"
+        }
+      }
+      if ($p.HasExited) { $launcherExitedEarly = $true; break }
+      Start-Sleep -Milliseconds 250
+    }
+    if ($readyOk) {
+      Start-Sleep -Milliseconds 250
+      $recheckProcs = @(All-Procs)
+      $snapshots.Add([pscustomobject]@{ procs = $recheckProcs })
+      $nowMs2 = [long]([DateTimeOffset](Now)).ToUnixTimeMilliseconds()
+      $recheckStation = Test-StationJsonLive $stationJson $launcherPid $launchStartMs $nowMs2
+      $recheckLive = Find-LivePionRunChildren $recheckProcs $launcherPid $layout.launcher $layout.pion
+      $stillLive = (-not $p.HasExited -and $recheckLive.launcher_alive)
+      $stationConsistent = ($recheckStation.ok -and $recheckStation.pid -eq $stationCheck.pid -and $recheckStation.started_at -eq $stationCheck.started_at -and $recheckStation.version -ceq $stationCheck.version)
+      $readyCreatedNorm = "$readyPionCreated".Trim()
+      $matchedPion = @(if ($readyCreatedNorm) {
+        $recheckLive.children | Where-Object {
+          $rc = if ($null -ne $_.creation_date) { "$($_.creation_date)".Trim() } else { "" }
+          [int]$_.pid -eq $readyPionPid -and $rc -and $rc -ceq $readyCreatedNorm
+        }
+      })
+      $samePionInstance = (-not $recheckLive.degraded -and $stillLive -and $matchedPion.Count -gt 0)
+      $recheckPionPid = if ($matchedPion.Count -gt 0) { [int]$matchedPion[0].pid } elseif (@($recheckLive.children).Count -gt 0) { [int]@($recheckLive.children)[0].pid } else { 0 }
+      $recheckTree = Analyze-PionProcessTree $snapshots $layout.launcher $layout.pion $layout.packaged_node $layout.packaged_main_js (Join-Path $script:Work "main") @($launcherPid)
+      if ($p.HasExited) { $launcherExitedEarly = $true }
+      $liveAfterRecheck = ($stillLive -and -not $recheckLive.degraded -and $stationConsistent -and $samePionInstance -and $recheckTree.node_child_count -eq 0 -and $recheckTree.packaged_node_exec_count -eq 0 -and $recheckTree.degraded_snapshot_count -eq 0)
+      if (-not $liveAfterRecheck) {
+        $recheckReason = "still_live=$stillLive degraded=$($recheckLive.degraded) station_consistent=$stationConsistent($($recheckStation.reason)) same_pion=$samePionInstance(ready=$readyPionPid,recheck=$recheckPionPid) node=$($recheckTree.node_child_count) pkg_node=$($recheckTree.packaged_node_exec_count) degraded_snaps=$($recheckTree.degraded_snapshot_count)"
+      }
+    }
+  } finally {
+    if ($null -ne $p -and -not $p.HasExited) {
+      try { $p.Kill($true) } catch { }
+      try { $null = $p.WaitForExit(5000) } catch { }
+    }
+    Start-Sleep -Milliseconds 200
+    $snapshots.Add([pscustomobject]@{ procs = @(All-Procs) })
+  }
+
+  $breakerTripped = Test-Path -LiteralPath $breakerJson -PathType Leaf
+  $proof = Analyze-PionProcessTree $snapshots $layout.launcher $layout.pion $layout.packaged_node $layout.packaged_main_js (Join-Path $script:Work "main") @($launcherPid)
+  $pionObserved = @($proof.pion_child_pids_seen).Count -gt 0
+  $zeroNode = ($proof.node_child_count -eq 0 -and $proof.packaged_node_exec_count -eq 0 -and $proof.degraded_snapshot_count -eq 0)
+  $allOk = ($verOk -and $readyOk -and $stationCheck.ok -and $liveAfterRecheck -and $samePionInstance -and -not $launcherExitedEarly -and -not $breakerTripped -and $pionObserved -and $zeroNode)
+  $script:PionStationSummary = [ordered]@{
+    mode = "standalone_launcher_strict"
+    engine = "pion"
+    engine_verified = $allOk
+    strict = $true
+    commit = $MainSha
+    version = $script:MainVersion
+    failed = $(if ($allOk) { 0 } else { 1 })
+    pion_version_banner = $verLine
+    station_json_ready = $readyOk
+    station_json_pid_match = $stationCheck.ok
+    ready_pion_pid = $readyPionPid
+    recheck_pion_pid = $recheckPionPid
+    same_pion_instance_after_recheck = $samePionInstance
+    live_after_recheck = $liveAfterRecheck
+    circuit_breaker_tripped = $breakerTripped
+    snapshots_taken = $proof.snapshots_taken
+    degraded_snapshot_count = $proof.degraded_snapshot_count
+    launcher_pids_seen = $proof.launcher_pids_seen
+    pion_child_count = @($proof.pion_child_pids_seen).Count
+    node_child_count = $proof.node_child_count
+    packaged_node_exec_count = $proof.packaged_node_exec_count
+    ok = $allOk
+  }
+  Keep-Text "pion-station-smoke.json" ($script:PionStationSummary | ConvertTo-Json -Depth 6)
+  Add-Step "P1" "pion_station" "严格纯 Pion Station 冒烟（COMMA_STATION_ENGINE=pion + STRICT=1 + 0 node.exe）" @(
+    (Seen "随包 comma-station-pion.exe --version 声明 run 能力" $verOk $verLine),
+    (Seen "随包 comma-station.exe 在 STRICT=1 下写出匹配当前活实例 PID/startedAt 的 station.json 且 250ms 复核同一 Pion run 活实例仍存活（未熔断）" ($readyOk -and $stationCheck.ok -and $liveAfterRecheck -and $samePionInstance -and -not $launcherExitedEarly -and -not $breakerTripped) "ready=$readyOk pid_match=$($stationCheck.ok)($($stationCheck.reason)) same_pion=$samePionInstance(ready=$readyPionPid,recheck=$recheckPionPid) live_recheck=$liveAfterRecheck($recheckReason) early_exit=$launcherExitedEarly breaker=$breakerTripped"),
+    (Seen "进程树观测到随包 comma-station-pion.exe run 引擎子进程" $pionObserved "pion_children=$(@($proof.pion_child_pids_seen).Count) snapshots=$($proof.snapshots_taken)"),
+    (Seen "全程及启动后无 CIM 降级且 node.exe 子进程严格为 0 且 0 次随包 node 执行" $zeroNode "node_children=$($proof.node_child_count) packaged_node=$($proof.packaged_node_exec_count) degraded_snaps=$($proof.degraded_snapshot_count)")
+  )
+}
 
 function Test-Smoke([string]$Exe) {
   $sha = Commit-Seen (Join-Path (Split-Path -Parent $Exe) "resources") $MainSha
@@ -601,20 +1454,62 @@ function Test-Native([string]$Exe) {
 
 # ---- the inputs ----
 function Check-Inputs() {
+  if ($SkipPionSmoke -and $RequirePionSmoke) { throw "-SkipPionSmoke and -RequirePionSmoke cannot be used together" }
   if (-not (On-Windows) -and -not $CheckKit) { throw "this runs on Windows only" }
-  foreach ($p in @(@("CandidatePackage", $CandidatePackage, $CandidateSha256), @("MainZip", $MainZip, $MainZipSha256))) {
-    if (-not $p[1] -or -not (Test-Path -LiteralPath $p[1] -PathType Leaf)) { throw "-$($p[0]): no file '$($p[1])'" }
-    if ($p[2] -notmatch '^[0-9A-Fa-f]{64}$') { throw "-$($p[0])'s SHA-256 must be 64 hex digits" }
-    $sha = (Get-FileHash -LiteralPath $p[1] -Algorithm SHA256).Hash
-    if ($sha -ine $p[2]) { throw "-$($p[0]) is $($sha.ToLowerInvariant()), not the one expected" }
+  if ($CandidatePackage) {
+    if (-not (Test-Path -LiteralPath $CandidatePackage -PathType Leaf)) { throw "-CandidatePackage: no file '$CandidatePackage'" }
+    $candShaActual = (Get-FileHash -LiteralPath $CandidatePackage -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($CandidateSha256) {
+      if ($CandidateSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw "-CandidatePackage's SHA-256 must be 64 hex digits" }
+      if ($candShaActual -ine $CandidateSha256) { throw "-CandidatePackage is $candShaActual, not the one expected" }
+    } else {
+      $script:CandidateSha256 = $candShaActual
+    }
+    $pkg = Read-Nupkg $CandidatePackage
+    $candMeta = Read-PackageBuildMeta $CandidatePackage
+    if (-not $CandidateVersion) { $script:CandidateVersion = if ($candMeta.version) { $candMeta.version } else { $pkg.version } }
+    if (-not $CandidateSha -and $candMeta.commit) { $script:CandidateSha = $candMeta.commit }
+    if ($CandidateSha -notmatch '^[0-9a-f]{10,40}$') { throw "a commit is 10 to 40 hex digits (got '$CandidateSha')" }
+    if ($pkg.version -cne $CandidateVersion -or $pkg.id -cne "surf.comma.desktop") { throw "the candidate is $($pkg.id) $($pkg.version), not surf.comma.desktop $CandidateVersion" }
   }
-  foreach ($s in @($CandidateSha, $MainSha)) { if ($s -notmatch '^[0-9a-f]{10,40}$') { throw "a commit is 10 to 40 hex digits (got '$s')" } }
-  $pkg = Read-Nupkg $CandidatePackage
-  if ($pkg.version -cne $CandidateVersion -or $pkg.id -cne "surf.comma.desktop") { throw "the candidate is $($pkg.id) $($pkg.version), not surf.comma.desktop $CandidateVersion" }
+
+  if ($MainZip) {
+    if (-not (Test-Path -LiteralPath $MainZip -PathType Leaf)) { throw "-MainZip: no file '$MainZip'" }
+    $mainShaActual = (Get-FileHash -LiteralPath $MainZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($MainZipSha256) {
+      if ($MainZipSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw "-MainZip's SHA-256 must be 64 hex digits" }
+      if ($mainShaActual -ine $MainZipSha256) { throw "-MainZip is $mainShaActual, not the one expected" }
+    } else {
+      $script:MainZipSha256 = $mainShaActual
+    }
+    $mainMeta = Read-PackageBuildMeta $MainZip
+    if (-not $MainSha -and $mainMeta.commit) { $script:MainSha = $mainMeta.commit }
+    if ($MainSha -notmatch '^[0-9a-f]{10,40}$') { throw "a commit is 10 to 40 hex digits (got '$MainSha')" }
+    $script:MainVersion = $mainMeta.version
+    $script:MainSource = "local"
+    $script:FeedAsset = $null
+  } elseif (-not $NoAutoDownload -and $StagingFeedUrl.Trim()) {
+    if ($SkipPionSmoke) { throw "-SkipPionSmoke cannot be used with dynamic staging_feed" }
+    $feedJson = Fetch-FeedJson $StagingFeedUrl.Trim()
+    $asset = Parse-StagingFeed $feedJson $StagingFeedUrl.Trim()
+    if ($MainZipSha256) {
+      if ($MainZipSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw "-MainZip's SHA-256 must be 64 hex digits" }
+      if ($asset.sha256 -ine $MainZipSha256) { throw "staging feed SHA-256 $($asset.sha256) does not match -MainZipSha256 $MainZipSha256" }
+    }
+    if ($MainSha -and $MainSha -notmatch '^[0-9a-f]{10,40}$') { throw "a commit is 10 to 40 hex digits (got '$MainSha')" }
+    $script:FeedAsset = $asset
+    $script:MainZipSha256 = $asset.sha256
+    $script:MainVersion = $asset.version
+    $script:MainSource = "staging_feed"
+  } else {
+    if (-not $CandidatePackage) { throw "-CandidatePackage: no file '$CandidatePackage'" }
+    throw "-MainZip: no file '$MainZip'"
+  }
+
   if ($LimitMinutes -lt 3 -or $LimitMinutes -gt 15) { throw "-LimitMinutes is 3 to 15" }
   if (-not $Stub) { $script:Stub = Join-Path $PSScriptRoot "..\stub_api.py".Replace("\", [System.IO.Path]::DirectorySeparatorChar) }
   if (-not (Test-Path -LiteralPath $Stub -PathType Leaf)) { throw "no stub_api.py at $Stub" }
-  foreach ($f in @($Python, $Synch)) { if ($f -and -not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "no file $f" } }
+  foreach ($f in @($Python, $Synch, $PionSmokeScript)) { if ($f -and -not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "no file $f" } }
   if (-not $Python) { $script:Python = Find-Python }
 }
 # (Windows' own `python.exe` in WindowsApps only opens the Store)
@@ -628,13 +1523,17 @@ function Write-Receipt([string]$HandReceipt, $Ended, $Left, $Traces, [datetime]$
   $os = try { Machine-Os } catch { "unknown" }; $gpu = @(try { Gpu-Names } catch { })
   $r = [ordered]@{
     schema = 1
-    result = $(if ($fail.Count) { "fail" } elseif (@($script:Steps | Where-Object { $_.status -cne "pass" }).Count -or -not $script:Steps.Count) { "partial" } else { "pass" })
+    result = $(if ($fail.Count) { "fail" } elseif (@($script:Steps | Where-Object { $_.status -notin @("pass", "skipped") }).Count -or -not $script:Steps.Count) { "partial" } else { "pass" })
     utc = $From.ToString("yyyy-MM-ddTHH:mm:ssZ", [cultureinfo]::InvariantCulture); seconds = [int]((Now) - $From).TotalSeconds
     os = $os; machine = $(if ($Machine) { Receipt-Field $Machine } else { "unnamed" }); tester = $(if ($Tester) { Receipt-Field $Tester } else { "unattended" }); gpu = $gpu
     candidate_sha = $CandidateSha; candidate_version = $CandidateVersion; candidate_sha256 = $CandidateSha256.ToLowerInvariant()
-    main_sha = $MainSha; main_zip_sha256 = $MainZipSha256.ToLowerInvariant()
+    main_sha = $MainSha; main_version = $script:MainVersion; main_zip_sha256 = $MainZipSha256.ToLowerInvariant()
+    main_source = $script:MainSource
+    staging_feed_url = $(if ($script:MainSource -ceq "staging_feed") { $StagingFeedUrl } else { "" })
+    staging_download_url = $(if ($null -ne $script:FeedAsset) { $script:FeedAsset.download_url } else { "" })
+    pion_station = $script:PionStationSummary
     steps_auto = "$auto/10"; steps_partial = "$part/10"
-    pass = @(& $of "pass"); partial = @(& $of "partial"); fail = $fail; person = @(& $of "person"); blocked = @(& $of "blocked")
+    pass = @(& $of "pass"); partial = @(& $of "partial"); fail = $fail; person = @(& $of "person"); blocked = @(& $of "blocked"); skipped = @(& $of "skipped")
     steps = @($script:Steps)
     # (what this install is not: the person's own, updated in place, signed in)
     isolation = "独立目录里的安装（Velopack 便携标记、独立应用标识、未登录）；没有验证真安装的卸载项、快捷方式、升级时的数据接管"
@@ -646,13 +1545,25 @@ function Write-Receipt([string]$HandReceipt, $Ended, $Left, $Traces, [datetime]$
     $r.hand_verify_receipt = $HandReceipt -creplace '^REAL_WINDOWS_RECEIPT=', 'CLOUD_WINDOWS_VM_RECEIPT='
   }
   Keep-Text "receipt.json" ($r | ConvertTo-Json -Depth 8)
-  $word = @{ pass = "通过"; partial = "部分通过"; fail = "未通过"; person = "要人点"; blocked = "没跑成" }
+  $word = @{ pass = "通过"; partial = "部分通过"; fail = "未通过"; person = "要人点"; blocked = "没跑成"; skipped = "已跳过" }
   $where = if ($Machine -ceq "cloud_windows_vm") { "云端 Windows VM 批跑彩排" } else { "真 Windows 批量核验" }
-  $lines = @("${where}：$($word[$r.result])（$($r.os)，用时 $($r.seconds) 秒）",
-    "候选 $CandidateVersion（$CandidateSha）十步：全自动完成 $($r.steps_auto)，自动做了一部分 $($r.steps_partial)，其余要人点。", "主干构建 $MainSha：") +
-    @($script:Steps | Where-Object { $_.group -cne "candidate" } | ForEach-Object { "  $($_.id) $($_.name)：$($word[$_.status])$(if ($_.blocked) { "（$($_.blocked)）" })" }) +
-    @($script:Steps | ForEach-Object { $s = $_; $s.auto | Where-Object { $_.ok -eq $false } | ForEach-Object { "  ✗ $($s.id) $($_.check) $($_.detail)" } }) +
-    @("残留进程：$(if (@($Left).Count) { @($Left) -join ', ' } else { '无' })；残留痕迹：$(if (@($Traces).Count) { @($Traces) -join ', ' } else { '无' })")
+  $lines = @("${where}：$($word[$r.result])（$($r.os)，用时 $($r.seconds) 秒）")
+  if ($CandidatePackage) {
+    $lines += "候选 $CandidateVersion（$CandidateSha）十步：全自动完成 $($r.steps_auto)，自动做了一部分 $($r.steps_partial)，其余要人点。"
+  }
+  $lines += "主干构建（Node/QCC 实控组）$MainSha$(if ($script:MainVersion) { " / $($script:MainVersion)" })："
+  $lines += @($script:Steps | Where-Object { $_.group -ceq "main" } | ForEach-Object { "  $($_.id) $($_.name)：$($word[$_.status])$(if ($_.blocked) { "（$($_.blocked)）" })" })
+  $pionSteps = @($script:Steps | Where-Object { $_.group -ceq "pion_station" })
+  if ($pionSteps.Count) {
+    $lines += "严格纯 Pion Station 冒烟组（与 Node/QCC 实控组分离）："
+    $lines += @($pionSteps | ForEach-Object {
+      $note = if ($_.blocked) { "（$($_.blocked)）" } elseif ($_.PSObject.Properties["skipped_reason"] -and $_.skipped_reason) { "（$($_.skipped_reason)）" } else { "" }
+      "  $($_.id) $($_.name)：$($word[$_.status])$note"
+    })
+  }
+  $lines += @($script:Steps | Where-Object { $_.group -notin @("candidate", "main", "pion_station") } | ForEach-Object { "  $($_.id) $($_.name)：$($word[$_.status])$(if ($_.blocked) { "（$($_.blocked)）" })" })
+  $lines += @($script:Steps | ForEach-Object { $s = $_; $s.auto | Where-Object { $_.ok -eq $false } | ForEach-Object { "  ✗ $($s.id) $($_.check) $($_.detail)" } })
+  $lines += "残留进程：$(if (@($Left).Count) { @($Left) -join ', ' } else { '无' })；残留痕迹：$(if (@($Traces).Count) { @($Traces) -join ', ' } else { '无' })"
   if ($Machine -ceq "cloud_windows_vm") { $lines += "Staging own $(Leaf-Of $MainZip) SHA-256 $($r.main_zip_sha256)" }
   if ($Traces -like "firewall rule:*") { $lines += "防火墙规则明细（只读）：receipt/firewall-traces.txt" }
   Keep-Text "summary.txt" (($lines -join "`n") + "`n")
@@ -663,8 +1574,15 @@ function Write-Receipt([string]$HandReceipt, $Ended, $Left, $Traces, [datetime]$
 function Invoke-LsunBatch() {
   # (the inputs' check is part of the time)
   $from = Now
+  $script:PionStationSummary = $null
+  $script:MainAppDir = ""
   Check-Inputs
-  if ($CheckKit) { Say "kit ok: candidate $CandidateVersion, main $MainSha, python $(if ($Python) { 'found' } else { 'NOT found: the smoke test will not run' })"; return "kit" }
+  if ($CheckKit) {
+    $candPart = if ($CandidatePackage) { "candidate $CandidateVersion, " } else { "" }
+    $mainPart = if ($script:MainSource -ceq "staging_feed") { "staging feed $($script:FeedAsset.version) ($($script:FeedAsset.sha256)) $($script:FeedAsset.download_url)" } else { "main $MainSha" }
+    Say "kit ok: ${candPart}${mainPart}, python $(if ($Python) { 'found' } else { 'NOT found: the smoke test will not run' })"
+    return "kit"
+  }
   Say "第一段批量检查期间，请保持 Comma 和 Comma Staging 退出，包括托盘进程。"
   $script:Deadline = $from.AddMinutes($LimitMinutes).AddSeconds(-$CleanupReserveS)
   $stamp = $from.ToString("yyyyMMddTHHmmss", [cultureinfo]::InvariantCulture)
@@ -682,10 +1600,14 @@ function Invoke-LsunBatch() {
   try {
     # (main's parts first: short, and none opens a window)
     try {
+      Download-StagingPackage
       $exe = Main-Program
       foreach ($part in @("Test-Smoke", "Test-Native")) { try { & $part $exe } catch { Add-Step $part "main" $part @(Seen "这一部分走完" $false $_.Exception.Message) } }
+      try { Test-PionStation $script:MainAppDir } catch { Add-Step "P1" "pion_station" "严格纯 Pion Station 冒烟（COMMA_STATION_ENGINE=pion + STRICT=1 + 0 node.exe）" @(Seen "这一部分走完" $false $_.Exception.Message) }
     } catch { Add-Step "M0" "main" "主干构建解包" @(Seen "解包出一个程序" $false $_.Exception.Message) }
-    try { $hand = "$(Test-Candidate)" } catch { Add-Step "C0" "candidate" "候选版核验" @(Seen "这一部分走完" $false $_.Exception.Message) }
+    if ($CandidatePackage) {
+      try { $hand = "$(Test-Candidate)" } catch { Add-Step "C0" "candidate" "候选版核验" @(Seen "这一部分走完" $false $_.Exception.Message) }
+    }
   } finally {
     # (each in turn, whatever the one before it did)
     $ended = @(try { Own-Names (Own-Procs | Where-Object { $_.Path -ine $Python }) } catch { "not read: $($_.Exception.Message)" })

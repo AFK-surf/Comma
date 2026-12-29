@@ -188,6 +188,7 @@ defmodule CommaWeb.LinearIntegration do
              "name" => attempt.linear_user_name,
              "email" => attempt.linear_user_email
            }) do
+      _ = Comma.HomeOnboarding.seed_for_plugin(workspace, "linear", nil, user: user)
       {:ok, result("installed", attempt, workspace, member)}
     else
       {:error, message} when is_binary(message) ->

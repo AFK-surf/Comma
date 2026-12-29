@@ -108,7 +108,9 @@ defmodule BillingCommerce.PackageCatalog do
         """
         SELECT id, package_code, version, surface, kind, billing_period,
           grant_credits, grant_period, currency, amount_minor, usage_policy,
-          effective_at, expires_at, status
+          effective_at, expires_at, status,
+          credit_multipliers_override, override_revision, override_updated_at,
+          override_updated_by_command_id
         FROM billing_package_versions
         WHERE package_code = $1 AND version = $2
         LIMIT 1
@@ -174,7 +176,8 @@ defmodule BillingCommerce.PackageCatalog do
           v.id, v.package_code, v.version, v.surface, v.kind, v.billing_period,
           v.grant_credits, v.grant_period, v.currency, v.amount_minor, v.usage_policy,
           v.effective_at, v.expires_at, v.status,
-          p.name, p.status
+          v.credit_multipliers_override, v.override_revision, v.override_updated_at,
+          v.override_updated_by_command_id, p.name, p.status
         FROM billing_package_versions v
         JOIN billing_packages p ON p.code = v.package_code
         WHERE ($1::timestamptz IS NOT NULL OR TRUE)
@@ -189,6 +192,59 @@ defmodule BillingCommerce.PackageCatalog do
     {:ok, %{data: Enum.map(result.rows, &row_to_listed_version/1)}}
   rescue
     error -> {:error, error}
+  end
+
+  @doc "Apply the current multiplier override to the policy for a new Grant."
+  def effective_usage_policy(%{usage_policy: policy, credit_multipliers_override: override})
+      when is_map(override) do
+    Map.update(
+      policy,
+      "usage_credits",
+      usage_credits(%{"mode" => "metered"}, override),
+      &usage_credits(&1, override)
+    )
+  end
+
+  def effective_usage_policy(%{usage_policy: policy}), do: policy
+
+  defp usage_credits(usage, override) when map_size(override) == 0,
+    do: Map.delete(usage, "credit_multipliers")
+
+  defp usage_credits(usage, override), do: Map.put(usage, "credit_multipliers", override)
+
+  @doc "Replace only the mutable multiplier fields at the given revision."
+  def put_multiplier_override(attrs, override, expected_revision, command_id) do
+    repo = repo(attrs)
+    sql = sql(attrs)
+
+    result =
+      sql.query!(
+        repo,
+        """
+        UPDATE billing_package_versions
+        SET credit_multipliers_override = $3, override_revision = override_revision + 1,
+            override_updated_at = $5, override_updated_by_command_id = $6
+        WHERE package_code = $1 AND version = $2 AND override_revision = $4
+          AND kind = 'subscription' AND status = 'active'
+        RETURNING id, package_code, version, surface, kind, billing_period,
+          grant_credits, grant_period, currency, amount_minor, usage_policy,
+          effective_at, expires_at, status, credit_multipliers_override,
+          override_revision, override_updated_at, override_updated_by_command_id
+        """,
+        [
+          attrs.package_code,
+          attrs.version,
+          override,
+          expected_revision,
+          SystemsClock.utc_now(),
+          command_id
+        ]
+      )
+
+    case result.rows do
+      [row] -> {:ok, row_to_version(row)}
+      [] -> {:error, :revision_conflict}
+    end
   end
 
   def package_snapshot(version) when is_map(version) do
@@ -312,6 +368,9 @@ defmodule BillingCommerce.PackageCatalog do
 
   defp same_term?(left, right), do: left == right
 
+  defp row_to_version(row) when length(row) == 14,
+    do: row_to_version(row ++ [nil, 0, nil, nil])
+
   defp row_to_version([
          id,
          package_code,
@@ -326,7 +385,11 @@ defmodule BillingCommerce.PackageCatalog do
          usage_policy,
          effective_at,
          expires_at,
-         status
+         status,
+         override,
+         revision,
+         updated_at,
+         command_id
        ]) do
     %{
       id: id,
@@ -342,46 +405,18 @@ defmodule BillingCommerce.PackageCatalog do
       usage_policy: decode_json(usage_policy),
       effective_at: effective_at,
       expires_at: expires_at,
-      status: status
+      status: status,
+      credit_multipliers_override: decode_json(override),
+      override_revision: revision,
+      override_updated_at: updated_at,
+      override_updated_by_command_id: command_id
     }
   end
 
   defp row_to_listed_version(row) do
-    [
-      id,
-      package_code,
-      version,
-      surface,
-      kind,
-      billing_period,
-      grant_credits,
-      grant_period,
-      currency,
-      amount_minor,
-      usage_policy,
-      effective_at,
-      expires_at,
-      status,
-      package_name,
-      package_status
-    ] = row
+    {version, [package_name, package_status]} = Enum.split(row, -2)
 
-    row_to_version([
-      id,
-      package_code,
-      version,
-      surface,
-      kind,
-      billing_period,
-      grant_credits,
-      grant_period,
-      currency,
-      amount_minor,
-      usage_policy,
-      effective_at,
-      expires_at,
-      status
-    ])
+    row_to_version(version)
     |> Map.put(:package_name, package_name)
     |> Map.put(:package_status, package_status)
   end

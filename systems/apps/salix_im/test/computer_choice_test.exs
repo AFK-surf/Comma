@@ -61,7 +61,6 @@ defmodule SalixIM.ComputerChoiceTest do
              decide(@two, [@macbook], [user("把 still.fail 在我 Mac 上用模拟器跑起来")])
 
     message = TaskPlacement.message({:runs_on, reason, :salix})
-    assert message =~ "question card"
     assert message =~ "Mac mini (office)"
     assert message =~ "station:aaa"
   end

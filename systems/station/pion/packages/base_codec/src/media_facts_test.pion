@@ -1,0 +1,374 @@
+fn mf_test_concat(parts : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for p in parts { total += p.length() }
+  let out = Bytes::new(total)
+  let mut at = 0
+  for p in parts {
+    for i in 0..<p.length() {
+      out[at + i] = p[i]
+    }
+    at += p.length()
+  }
+  out
+}
+
+fn mf_test_u16_be(v : Int) -> Bytes {
+  let b = Bytes::new(2)
+  b[0] = ((v >> 8) & 0xff) as Byte
+  b[1] = (v & 0xff) as Byte
+  b
+}
+
+fn mf_test_u32_be(v : Int64) -> Bytes {
+  let b = Bytes::new(4)
+  b[0] = ((v >> 24) & 0xffL).to_int() as Byte
+  b[1] = ((v >> 16) & 0xffL).to_int() as Byte
+  b[2] = ((v >> 8) & 0xffL).to_int() as Byte
+  b[3] = (v & 0xffL).to_int() as Byte
+  b
+}
+
+fn mf_test_box(kind : String, body : Bytes) -> Bytes {
+  mf_test_concat([mf_test_u32_be((8 + body.length()).to_int64()), kind.to_bytes(), body])
+}
+
+fn mf_test_box64(kind : String, body : Bytes) -> Bytes {
+  let len = (16 + body.length()).to_int64()
+  mf_test_concat([mf_test_u32_be(1L), kind.to_bytes(), mf_test_u32_be(len >> 32), mf_test_u32_be(len & 0xffffffffL), body])
+}
+
+fn mf_test_tkhd(w : Int, h : Int, version : Int, a : Int64, bm : Int64, c : Int64, d : Int64) -> Bytes {
+  let body = Bytes::new(if version == 1 { 96 } else { 84 })
+  body[0] = version as Byte
+  let m = if version == 1 { 52 } else { 40 }
+  let put32 = fn(off : Int, v : Int64) -> Unit {
+    let u = if v < 0L { v + 4294967296L } else { v }
+    body[off] = ((u >> 24) & 0xffL).to_int() as Byte
+    body[off + 1] = ((u >> 16) & 0xffL).to_int() as Byte
+    body[off + 2] = ((u >> 8) & 0xffL).to_int() as Byte
+    body[off + 3] = (u & 0xffL).to_int() as Byte
+  }
+  put32(m, a)
+  put32(m + 4, bm)
+  put32(m + 12, c)
+  put32(m + 16, d)
+  put32(m + 32, 0x40000000L)
+  put32(m + 36, w.to_int64() << 16)
+  put32(m + 40, h.to_int64() << 16)
+  mf_test_box("tkhd", body)
+}
+
+fn mf_test_hdlr(kind : String) -> Bytes {
+  let body = Bytes::new(12)
+  let k = kind.to_bytes()
+  for i in 0..<4 { body[8 + i] = k[i] }
+  mf_test_box("hdlr", body)
+}
+
+fn mf_test_stsd_visual(w : Int, h : Int) -> Bytes {
+  let entry = Bytes::new(78)
+  entry[24] = ((w >> 8) & 0xff) as Byte
+  entry[25] = (w & 0xff) as Byte
+  entry[26] = ((h >> 8) & 0xff) as Byte
+  entry[27] = (h & 0xff) as Byte
+  let body = mf_test_concat([Bytes::new(4), mf_test_u32_be(1L), mf_test_box("avc1", entry)])
+  mf_test_box("stsd", body)
+}
+
+fn mf_test_time_box(kind : String, scale : Int64, length : Int64, version : Int) -> Bytes {
+  let body = Bytes::new(if version == 1 { 32 } else { 20 })
+  body[0] = version as Byte
+  let off = if version == 1 { 20 } else { 12 }
+  let sc = mf_test_u32_be(scale)
+  for i in 0..<4 { body[off + i] = sc[i] }
+  if version == 1 {
+    let hi = mf_test_u32_be(length >> 32)
+    let lo = mf_test_u32_be(length & 0xffffffffL)
+    for i in 0..<4 { body[off + 4 + i] = hi[i]; body[off + 8 + i] = lo[i] }
+  } else {
+    let lo = mf_test_u32_be(length)
+    for i in 0..<4 { body[off + 4 + i] = lo[i] }
+  }
+  mf_test_box(kind, body)
+}
+
+fn mf_test_stsz(frames : Int64) -> Bytes {
+  let body = Bytes::new(12)
+  let c = mf_test_u32_be(frames)
+  for i in 0..<4 { body[8 + i] = c[i] }
+  mf_test_box("stsz", body)
+}
+
+test "media_facts_images" {
+  let png = Bytes::new(24)
+  png[0] = 0x89 as Byte; png[1] = 80 as Byte; png[2] = 78 as Byte; png[3] = 71 as Byte
+  png[12] = 73 as Byte; png[13] = 72 as Byte; png[14] = 68 as Byte; png[15] = 82 as Byte
+  png[18] = 0x03 as Byte; png[19] = 0x20 as Byte
+  png[22] = 0x02 as Byte; png[23] = 0x58 as Byte
+  match media_facts_bytes(png) {
+    Some(f) => debug_assert(f.width == 800 && f.height == 600 && f.duration.is_none() && f.frames.is_none(), "png dims")
+    None => debug_assert(false, "expected png facts")
+  }
+
+  let gif = Bytes::new(10)
+  let gh = "GIF89a".to_bytes()
+  for i in 0..<6 { gif[i] = gh[i] }
+  gif[6] = 0x40 as Byte; gif[7] = 0x01 as Byte
+  gif[8] = 0xf0 as Byte; gif[9] = 0x00 as Byte
+  match media_facts_bytes(gif) {
+    Some(f) => debug_assert(f.width == 320 && f.height == 240, "gif dims")
+    None => debug_assert(false, "expected gif facts")
+  }
+
+  // JPEG with EXIF orientation 6 (90 deg CW): 400x300 stored -> 300x400 shown
+  let exif = Bytes::new(32)
+  let eh = "Exif".to_bytes()
+  for i in 0..<4 { exif[i] = eh[i] }
+  exif[6] = 77 as Byte; exif[7] = 77 as Byte
+  exif[8] = 0 as Byte; exif[9] = 42 as Byte
+  exif[13] = 8 as Byte
+  exif[15] = 1 as Byte
+  exif[16] = 0x01 as Byte; exif[17] = 0x12 as Byte
+  exif[19] = 3 as Byte
+  exif[23] = 1 as Byte
+  exif[25] = 6 as Byte
+  let m = Bytes::new(2); m[0] = 0xff as Byte; m[1] = 0xe1 as Byte
+  let app1 = mf_test_concat([m, mf_test_u16_be(2 + exif.length()), exif])
+  let sof = Bytes::new(11)
+  sof[0] = 0xff as Byte; sof[1] = 0xc0 as Byte; sof[3] = 9 as Byte; sof[4] = 8 as Byte
+  sof[5] = 0x01 as Byte; sof[6] = 0x2c as Byte
+  sof[7] = 0x01 as Byte; sof[8] = 0x90 as Byte
+  let soi = Bytes::new(2); soi[0] = 0xff as Byte; soi[1] = 0xd8 as Byte
+  let eoi = Bytes::new(2); eoi[0] = 0xff as Byte; eoi[1] = 0xd9 as Byte
+  let jpg = mf_test_concat([soi, app1, sof, eoi])
+  match media_facts_bytes(jpg) {
+    Some(f) => debug_assert(f.width == 300 && f.height == 400, "rotated jpeg dims")
+    None => debug_assert(false, "expected rotated jpeg facts")
+  }
+}
+
+test "media_facts_mp4_moov_end_rotation_subtitle_stsd_and_time" {
+  let ftyp = mf_test_box("ftyp", "isom".to_bytes())
+  let mdat = mf_test_box64("mdat", Bytes::new(70000))
+
+  let sub_trak = mf_test_box("trak", mf_test_concat([
+    mf_test_tkhd(300, 50, 0, 0x10000L, 0L, 0L, 0x10000L),
+    mf_test_box("mdia", mf_test_hdlr("sbtl")),
+  ]))
+  let vid_trak = mf_test_box("trak", mf_test_concat([
+    mf_test_tkhd(0, 0, 1, 1L, 0x10000L, -0x10000L, 1L),
+    mf_test_box("mdia", mf_test_concat([
+      mf_test_hdlr("vide"),
+      mf_test_time_box("mdhd", 90000L, 180000L, 1),
+      mf_test_box("minf", mf_test_box("stbl", mf_test_concat([
+        mf_test_stsd_visual(1652, 720),
+        mf_test_stsz(60L),
+      ]))),
+    ])),
+  ]))
+  let moov = mf_test_box("moov", mf_test_concat([
+    mf_test_time_box("mvhd", 1000L, 2500L, 0),
+    sub_trak,
+    vid_trak,
+  ]))
+  let mp4 = mf_test_concat([ftyp, mdat, moov])
+
+  let mut reads = 0
+  let got = media_facts_read(mp4.length().to_int64(), fn(at : Int64, n : Int64) -> Option[Bytes] {
+    reads += 1
+    let s = at.to_int()
+    let avail = mp4.length() - s
+    let take = if n.to_int() < avail { n.to_int() } else { avail }
+    let out = Bytes::new(take)
+    for i in 0..<take { out[i] = mp4[s + i] }
+    Some(out)
+  })
+  match got {
+    Some(f) => {
+      debug_assert(f.width == 720, "width 720")
+      debug_assert(f.height == 1652, "height 1652")
+      debug_assert(f.duration == Some(2000L), "duration 2000")
+      debug_assert(f.frames == Some(60L), "frames 60")
+      debug_assert(reads <= 3, "bounded reads")
+    }
+    None => debug_assert(false, "expected mp4 facts")
+  }
+
+  let audio_moov = mf_test_box("moov", mf_test_box("trak", mf_test_concat([
+    mf_test_tkhd(0, 0, 0, 0x10000L, 0L, 0L, 0x10000L),
+    mf_test_box("mdia", mf_test_hdlr("soun")),
+  ])))
+  debug_assert(media_facts_bytes(mf_test_concat([ftyp, audio_moov])).is_none(), "audio only none")
+  debug_assert(media_facts_bytes("hello world".to_bytes()).is_none(), "plain text none")
+}
+
+test "media_exif_turned rejects overflowing IFD offsets and huge entry counts without panic" {
+  // Craft EXIF with MM byte order, IFD offset = 0x7fffffff (would overflow 32-bit t + i + 2)
+  let bad_ifd = Bytes::new(20)
+  let eh = "Exif".to_bytes()
+  for i in 0..<4 { bad_ifd[i] = eh[i] }
+  bad_ifd[6] = 77 as Byte; bad_ifd[7] = 77 as Byte
+  bad_ifd[8] = 0 as Byte; bad_ifd[9] = 42 as Byte
+  bad_ifd[10] = 0x7f as Byte; bad_ifd[11] = 0xff as Byte; bad_ifd[12] = 0xff as Byte; bad_ifd[13] = 0xff as Byte
+  debug_assert(media_exif_turned(bad_ifd, 0, bad_ifd.length()).is_none(), "0x7fffffff IFD offset safely rejected")
+
+  // IFD offset = 0xffffffff
+  bad_ifd[10] = 0xff as Byte
+  debug_assert(media_exif_turned(bad_ifd, 0, bad_ifd.length()).is_none(), "0xffffffff IFD offset safely rejected")
+
+  // Valid IFD offset = 8, but entry count = 65535 on a 20-byte buffer
+  bad_ifd[10] = 0 as Byte; bad_ifd[11] = 0 as Byte; bad_ifd[12] = 0 as Byte; bad_ifd[13] = 8 as Byte
+  bad_ifd[14] = 0xff as Byte; bad_ifd[15] = 0xff as Byte
+  debug_assert(media_exif_turned(bad_ifd, 0, bad_ifd.length()).is_none(), "65535 count safely bounded")
+}
+
+test "media_facts parses AVIF ispe, irot, and pitm/ipma primary item selection" {
+  let ftyp = mf_test_box("ftyp", mf_test_concat(["avif".to_bytes(), Bytes::new(4)]))
+  let ispe_160_240 = mf_test_box("ispe", mf_test_concat([Bytes::new(4), mf_test_u32_be(160L), mf_test_u32_be(240L)]))
+  let plain = mf_test_concat([ftyp, mf_test_box("meta", mf_test_concat([Bytes::new(4), mf_test_box("iprp", mf_test_box("ipco", ispe_160_240))]))])
+  match media_facts_bytes(plain) {
+    Some(f) => {
+      debug_assert(f.width == 160, "avif width 160")
+      debug_assert(f.height == 240, "avif height 240")
+    }
+    None => debug_assert(false, "expected plain avif facts")
+  }
+
+  // Thumbnail (80x60, prop 1) before primary (1200x800, prop 2) + irot 90deg (prop 3).
+  let pitm_body = Bytes::new(6)
+  pitm_body[5] = 2 as Byte
+  let pitm = mf_test_box("pitm", pitm_body)
+  let irot_body = Bytes::new(1)
+  irot_body[0] = 1 as Byte
+  let ipco = mf_test_box("ipco", mf_test_concat([
+    mf_test_box("ispe", mf_test_concat([Bytes::new(4), mf_test_u32_be(80L), mf_test_u32_be(60L)])),
+    mf_test_box("ispe", mf_test_concat([Bytes::new(4), mf_test_u32_be(1200L), mf_test_u32_be(800L)])),
+    mf_test_box("irot", irot_body),
+  ]))
+  let ipma_tail = Bytes::new(9)
+  ipma_tail[0] = 0 as Byte; ipma_tail[1] = 1 as Byte; ipma_tail[2] = 1 as Byte; ipma_tail[3] = 0x81 as Byte
+  ipma_tail[4] = 0 as Byte; ipma_tail[5] = 2 as Byte; ipma_tail[6] = 2 as Byte; ipma_tail[7] = 0x82 as Byte; ipma_tail[8] = 0x83 as Byte
+  let ipma = mf_test_box("ipma", mf_test_concat([Bytes::new(4), mf_test_u32_be(2L), ipma_tail]))
+  let multi = mf_test_concat([ftyp, mf_test_box("meta", mf_test_concat([Bytes::new(4), pitm, mf_test_box("iprp", mf_test_concat([ipco, ipma]))]))])
+  match media_facts_bytes(multi) {
+    Some(f) => {
+      debug_assert(f.width == 800, "rotated primary avif width 800")
+      debug_assert(f.height == 1200, "rotated primary avif height 1200")
+    }
+    None => debug_assert(false, "expected multi-item avif facts")
+  }
+
+  // Cropped + rotated AVIF (ispe 12x34 -> clap 8x10 -> irot 90deg => 10x8).
+  let clap_pitm_body = Bytes::new(6)
+  clap_pitm_body[5] = 1 as Byte
+  let clap_box = mf_test_box("clap", mf_test_concat([
+    mf_test_u32_be(8L), mf_test_u32_be(1L), mf_test_u32_be(10L), mf_test_u32_be(1L),
+    mf_test_u32_be(0L), mf_test_u32_be(1L), mf_test_u32_be(0L), mf_test_u32_be(1L),
+  ]))
+  let clap_ipco = mf_test_box("ipco", mf_test_concat([
+    mf_test_box("ispe", mf_test_concat([Bytes::new(4), mf_test_u32_be(12L), mf_test_u32_be(34L)])),
+    clap_box,
+    mf_test_box("irot", irot_body),
+  ]))
+  let clap_ipma_tail = Bytes::new(6)
+  clap_ipma_tail[1] = 1 as Byte; clap_ipma_tail[2] = 3 as Byte
+  clap_ipma_tail[3] = 0x81 as Byte; clap_ipma_tail[4] = 0x02 as Byte; clap_ipma_tail[5] = 0x03 as Byte
+  let cropped = mf_test_concat([ftyp, mf_test_box("meta", mf_test_concat([
+    Bytes::new(4),
+    mf_test_box("pitm", clap_pitm_body),
+    mf_test_box("iprp", mf_test_concat([clap_ipco, mf_test_box("ipma", mf_test_concat([Bytes::new(4), mf_test_u32_be(1L), clap_ipma_tail]))])),
+  ]))])
+  match media_facts_bytes(cropped) {
+    Some(f) => {
+      debug_assert(f.width == 10, "cropped rotated avif width 10")
+      debug_assert(f.height == 8, "cropped rotated avif height 8")
+    }
+    None => debug_assert(false, "expected cropped rotated avif facts")
+  }
+
+  // Primary item beyond the 256-entry ipma cap must return None instead of another item's 80x60 ispe.
+  let cap_pitm_body = Bytes::new(6)
+  cap_pitm_body[4] = 1 as Byte; cap_pitm_body[5] = 1 as Byte // primary_id = 257
+  let cap_entries = Bytes::new(256 * 4 + 5)
+  for id in 1..<257 {
+    let base = (id - 1) * 4
+    cap_entries[base] = ((id >> 8) & 0xff) as Byte
+    cap_entries[base + 1] = (id & 0xff) as Byte
+    cap_entries[base + 2] = 1 as Byte
+    cap_entries[base + 3] = 0x81 as Byte
+  }
+  cap_entries[256 * 4] = 1 as Byte; cap_entries[256 * 4 + 1] = 1 as Byte
+  cap_entries[256 * 4 + 2] = 2 as Byte; cap_entries[256 * 4 + 3] = 0x82 as Byte; cap_entries[256 * 4 + 4] = 0x83 as Byte
+  let capped = mf_test_concat([ftyp, mf_test_box("meta", mf_test_concat([
+    Bytes::new(4),
+    mf_test_box("pitm", cap_pitm_body),
+    mf_test_box("iprp", mf_test_concat([ipco, mf_test_box("ipma", mf_test_concat([Bytes::new(4), mf_test_u32_be(257L), cap_entries]))])),
+  ]))])
+  debug_assert(media_facts_bytes(capped).is_none(), "primary item past 256 ipma cap must return None")
+}
+
+test "JPEG SOF cannot borrow the width from the next marker" {
+  let jpg = mf_test_concat([
+    mf_test_u16_be(0xffd8), mf_test_u16_be(0xffc0), mf_test_u16_be(6),
+    mf_test_u16_be(0x0800), mf_test_u16_be(0x1001), mf_test_u16_be(0xffd9),
+  ])
+  if media_facts_bytes(jpg) is Some(_) { panic("short SOF supplied a width") }
+}
+
+test "HEIF fallback applies all quarter turns including those before ispe" {
+  let ftyp = mf_test_box("ftyp", mf_test_concat(["avif".to_bytes(), Bytes::new(4)]))
+  let ispe = mf_test_box("ispe", mf_test_concat([Bytes::new(4), mf_test_u32_be(160L), mf_test_u32_be(240L)]))
+  let angle = Bytes::new(1)
+  angle[0] = 1 as Byte
+  let turn = mf_test_box("irot", angle)
+  for item in [(mf_test_concat([turn, ispe]), 240, 160), (mf_test_concat([turn, ispe, turn]), 160, 240)] {
+    let (props, width, height) = item
+    let meta = mf_test_box("meta", mf_test_concat([Bytes::new(4), mf_test_box("iprp", mf_test_box("ipco", props))]))
+    match media_facts_bytes(mf_test_concat([ftyp, meta])) {
+      Some(f) if f.width == width && f.height == height => ()
+      _ => panic("wrong fallback rotation")
+    }
+  }
+}
+
+fn mf_test_movie(tkhd : Bytes, mvhd : Bytes, fields : Bytes) -> Option[MediaFacts] {
+  let mdia = mf_test_box("mdia", mf_test_concat([mf_test_hdlr("vide"), fields]))
+  let trak = mf_test_box("trak", mf_test_concat([tkhd, mdia]))
+  media_facts_bytes(mf_test_concat([
+    mf_test_box("ftyp", "isom".to_bytes()), mf_test_box("moov", mf_test_concat([mvhd, trak])),
+  ]))
+}
+
+test "MP4 rejects unknown track header versions" {
+  let bad = mf_test_tkhd(320, 240, 2, 65536L, 0L, 0L, 65536L)
+  if mf_test_movie(bad, Bytes::new(0), Bytes::new(0)) is Some(_) { panic("used version 2 tkhd") }
+}
+
+test "MP4 rejects invalid time headers and falls back to movie time" {
+  let track = mf_test_tkhd(320, 240, 0, 65536L, 0L, 0L, 65536L)
+  let movie = mf_test_time_box("mvhd", 1000L, 2500L, 0)
+  let short = mf_test_box("mdhd", mf_test_concat([Bytes::new(12), mf_test_u32_be(1000L)]))
+  let truncated = mf_test_concat([short, mf_test_box("free", Bytes::new(0))])
+  for media in [mf_test_box("mdhd", Bytes::new(0)), truncated, mf_test_time_box("mdhd", 1000L, 500L, 2)] {
+    match mf_test_movie(track, movie, media) {
+      Some(f) if f.duration == Some(2500L) => ()
+      _ => panic("expected movie time")
+    }
+  }
+  match mf_test_movie(track, mf_test_time_box("mvhd", 1000L, 500L, 2), Bytes::new(0)) {
+    Some(f) if f.duration is None => ()
+    _ => panic("used version 2 mvhd")
+  }
+}
+
+test "MP4 sample count cannot come from a sibling box" {
+  let track = mf_test_tkhd(320, 240, 0, 65536L, 0L, 0L, 65536L)
+  for kind in ["stsz", "stz2"] {
+    let sizes = mf_test_box(kind, Bytes::new(8))
+    let table = mf_test_box("stbl", mf_test_concat([sizes, mf_test_box("free", Bytes::new(0))]))
+    match mf_test_movie(track, Bytes::new(0), mf_test_box("minf", table)) {
+      Some(f) if f.frames is None => ()
+      _ => panic("used sibling size as frame count")
+    }
+  }
+}

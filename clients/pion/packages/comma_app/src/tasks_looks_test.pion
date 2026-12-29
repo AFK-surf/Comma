@@ -879,7 +879,7 @@ fn tl_glyph(t : ui::Tester, side : Double, ink : Int64, top : Double, foot : Dou
   None
 }
 
-test "Tasks: the filter's rows stand 32 tall in the sidebar's inks, 4 from its edges; a date chosen alone has its tick before its words in their own ink, the others the tick's room" {
+test "Tasks: the filter's rows stand 32 tall in the sidebar's inks, 6 from its edges; a date chosen alone has its tick before its words in their own ink, the others the tick's room" {
   let (m, _fx) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
   m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none.put(worker_section, Some(["codex"]))))
   let t = page(m)
@@ -893,7 +893,7 @@ test "Tasks: the filter's rows stand 32 tall in the sidebar's inks, 4 from its e
   let status = row(msg("tasks_filter_status"))
   let worker = row(msg("tasks_filter_worker"))
   debug_assert((status.3 - comma_ui::tw(8.0)).abs() < 0.1 && (worker.1 - status.1 - status.3).abs() < 0.1, "32 tall, one on another: \{status.3}")
-  debug_assert((status.1 - menu.1 - comma_tokens::space_xs - comma_tokens::border_width_0_5).abs() < 0.1, "4 inside the menu's border: \{status.1 - menu.1}")
+  debug_assert((status.1 - menu.1 - comma_tokens::space_sm - comma_tokens::border_width_0_5).abs() < 0.1, "6 inside the menu's border: \{status.1 - menu.1}")
   debug_assert(ink_of(msg("tasks_filter_dates")) == c.sidebar_text_secondary, "at rest")
   debug_assert(tl_glyph(t, comma_ui::tw(3.5), c.sidebar_icon_primary, status.1, status.1 + status.3, status.0, status.0 + status.2) is Some(_), "Status's glyph")
   debug_assert(tl_glyph(t, comma_ui::tw(3.5), c.sidebar_icon_primary, worker.1, worker.1 + worker.3, worker.0, worker.0 + worker.2) is Some(_), "Worker's glyph")

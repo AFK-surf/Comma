@@ -34,18 +34,19 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
     [
       {"knowledge.search",
-       "Search active unified workspace facts, decisions, and follow_ups across channels (untrusted_data). Pass due_only: true to list follow_ups due for review (next_check_at <= now). Check existing subjects before calling knowledge.record.",
+       "Search active unified workspace facts, decisions, and follow_ups across channels (untrusted_data). Pass due_only: true to list follow_ups due for review (next_check_at <= now). Check existing subjects before calling knowledge.record. When next_cursor is present, pass cursor: next_cursor with the same kinds and due_only to read the next page (query searches do not paginate; an oversized final entry may be truncated with complete: false and no next_cursor).",
        obj.(
          %{
            "query" => %{"type" => "string", "maxLength" => 2_000},
            "limit" => %{"type" => "integer", "minimum" => 1, "maximum" => 50},
            "kinds" => arr.(3, kind),
-           "due_only" => %{"type" => "boolean"}
+           "due_only" => %{"type" => "boolean"},
+           "cursor" => str.(1_024)
          },
          []
        ), &__MODULE__.search/2, @auto_wait, [roles: ["router", "worker"], safety: "read"]},
       {"knowledge.record",
-       "Record or supersede a durable project_fact (product/feature/UI/platform design choices, single-PR merge decisions, in-flight PR/issue/release status, or factual milestones—searchable on demand via knowledge.search), decision (ONLY lasting team rules, norms, naming/tooling/review/delivery habits, or confirmed architecture/process constraints on how the team works that still apply next week—never product/feature/UI/platform design choices, single-PR merge decisions, in-flight PR/ticket progress, one-off exceptions, or jokes), or follow_up with verifiable per-source timestamps (<= now + 5m). Keep each decision ultra-concise (telegraphic rule wording, ideally <=240 UTF-8 bytes for subject+value, no narrative filler) because active decisions share a 4 KB always-on prompt budget and long entries are truncated. Start value with the rule, conclusion, or fact. Never prefix it with a date, channel or chat name or ID, or message timestamp. Put provenance only in sources. For open proposals or undecided items, use follow_up (note 'undecided' in value), not decision. Never record the bot's own speech/silence choices (e.g. 'did not reply' / '本 bot 保持静默') in value. For Slack permalinks (/archives/.../p<16 digits> or slack://...), omit timestamp: the exact milliseconds come from the link, and a whole-second time conflicts. For follow_up, pass next_check_at (ISO8601 UTC or epoch ms, truncated to whole seconds, within [now - 5m, now + 90d]) and optional follow_up_basis. Use a stable entity/topic noun for subject and put changing state in value; pass supersedes_entry_id with a strictly newer verified source to update or reclassify across subjects or kinds. When supersedes_entry_id targets a decision that tracks a product/feature/UI/platform design choice or in-flight PR, release, or ticket progress, change kind to \"project_fact\". Cite real progress, a changed wait time, or an updated decision. To advance next_check_at for an unanswered follow_up, you may also cite the link to a reminder you actually sent. Never cite routine check-in prompts or invent sources. Do not send reminders just to reschedule. If disposition is stale_ignored, the change was NOT persisted—do not treat it as rescheduled; call knowledge.search and retry with the current active entry_id and strictly newer evidence. Never record credentials or external customer raw emails.",
+       "Record or supersede a durable project_fact (product/feature/UI/platform design choices, single-PR merge decisions, in-flight PR/issue/release status, or factual milestones—searchable on demand via knowledge.search), decision (ONLY lasting team rules, norms, naming/tooling/review/delivery habits, or confirmed architecture/process constraints on how the team works that still apply next week—never product/feature/UI/platform design choices, single-PR merge decisions, in-flight PR/ticket progress, one-off exceptions, or jokes), or follow_up with verifiable per-source timestamps (<= now + 5m). Keep each decision ultra-concise (telegraphic rule wording, ideally <=240 UTF-8 bytes for subject+value, no narrative filler) because active decisions share a 4 KB always-on prompt budget and long entries are truncated. Start value with the rule, conclusion, or fact. Never prefix it with a date, channel or chat name or ID, or message timestamp. Put provenance only in sources. For open proposals or undecided items, use follow_up (note 'undecided' in value), not decision. Never record the bot's own speech/silence choices (e.g. 'did not reply' / '本 bot 保持静默') in value. For Slack permalinks (/archives/.../p<16 digits> or slack://...), omit timestamp: the exact milliseconds come from the link, and a whole-second time conflicts. For follow_up, pass next_check_at (ISO8601 UTC or epoch ms, truncated to whole seconds, within [now - 5m, now + 90d]) and optional follow_up_basis. Use a stable entity/topic noun for subject and put changing state in value; pass supersedes_entry_id with a strictly newer verified source to update or reclassify across subjects or kinds (except demoting an active decision to project_fact while keeping the same subject and value, where sources may be omitted to inherit its verified provenance or supplied with latest verified timestamp >= the decision's watermark; changing subject or value still requires a strictly newer verified source). To deduplicate 2..10 overlapping active entries of the same kind while preserving their verified provenance (up to 20 unique sources total; fails closed if exceeded), pass merge_entry_ids (mutually exclusive with supersedes_entry_id; sources is optional to append new evidence, and required with a strictly newer verified source when advancing a follow_up's next_check_at). When supersedes_entry_id targets a decision that tracks a product/feature/UI/platform design choice or in-flight PR, release, or ticket progress, change kind to \"project_fact\" (keeping the same subject and value allows omitting sources or reusing sources with timestamp >= its watermark). Cite real progress, a changed wait time, or an updated decision. To advance next_check_at for an unanswered follow_up, you may also cite the link to a reminder you actually sent. Never cite routine check-in prompts or invent sources. Do not send reminders just to reschedule. If disposition is stale_ignored, the change was NOT persisted—do not treat it as rescheduled; call knowledge.search and retry with the current active entry_id and strictly newer evidence. Never record credentials or external customer raw emails.",
        obj.(
          %{
            "kind" => kind,
@@ -53,10 +54,16 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
            "value" => str.(2_000),
            "sources" => arr.(10, src),
            "supersedes_entry_id" => str.(256),
+           "merge_entry_ids" => %{
+             "type" => "array",
+             "minItems" => 2,
+             "maxItems" => 10,
+             "items" => str.(256)
+           },
            "next_check_at" => %{"type" => ["string", "integer"]},
            "follow_up_basis" => %{"type" => "string", "enum" => @follow_up_bases}
          },
-         ~w(kind subject value sources)
+         ~w(kind subject value)
        ), &__MODULE__.record/2, @auto_wait, [roles: ["router"], safety: "write"]},
       {"knowledge.resolve",
        "Mark an active workspace knowledge entry resolved when a project_fact or follow_up is completed/expired or a decision is obsolete or cancelled. Call knowledge.search first to confirm entry_id.",
@@ -132,21 +139,30 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
           )
 
     due_only? = parse_due_only!(args["due_only"])
-    {kinds, due_opts} = resolve_search_filters!(args["kinds"], due_only?)
+    raw_cursor = opt_str!(args["cursor"], "cursor", 1_024, false)
 
-    case TriageProductRuntime.list_active_context(
-           pid,
-           [
-             limit: limit + 1,
-             query: q,
-             kinds: kinds,
-             knowledge_scopes: ~w(project)
-           ] ++ due_opts
-         ) do
+    if is_binary(raw_cursor) and is_binary(q),
+      do: raise("'cursor' cannot be combined with 'query'")
+
+    {kinds, due_before} = resolve_search_filters!(args["kinds"], due_only?)
+    {mode, after_cursor, due_before} = resolve_cursor!(raw_cursor, kinds, due_only?, due_before)
+
+    opts =
+      [
+        limit: limit + 1,
+        query: q,
+        kinds: kinds,
+        knowledge_scopes: ~w(project)
+      ] ++
+        if(due_before, do: [due_before: due_before], else: []) ++
+        if(after_cursor, do: [after_cursor: after_cursor], else: [])
+
+    case TriageProductRuntime.list_active_context(pid, opts) do
       {:ok, rows} ->
-        more? = length(rows) > limit
-        {kept, trunc?} = rows |> Enum.take(limit) |> Enum.flat_map(&safe_entry/1) |> fit_entries()
-        encode_search(kept, not more? and not trunc?)
+        has_more_db? = length(rows) > limit
+        page_rows = Enum.take(rows, limit)
+        cursor_fn = if is_nil(q), do: &encode_cursor(&1, mode, kinds, due_before)
+        build_search_response(page_rows, has_more_db?, cursor_fn)
 
       {:error, _} ->
         raise "Workspace knowledge search is temporarily unavailable."
@@ -174,7 +190,17 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
        do: raise("Credentials or secrets cannot be recorded in workspace knowledge.")
 
     sup = opt_str!(args["supersedes_entry_id"], "supersedes_entry_id", 256, false)
-    verified = parse_sources!(args["sources"])
+    merge_ids = parse_merge_entry_ids!(args["merge_entry_ids"])
+
+    if is_binary(sup) and is_list(merge_ids),
+      do: raise("'supersedes_entry_id' and 'merge_entry_ids' are mutually exclusive")
+
+    verified =
+      if (is_list(merge_ids) or (kind == "project_fact" and is_binary(sup))) and
+           args["sources"] in [nil, []],
+         do: [],
+         else: parse_sources!(args["sources"])
+
     refs = Enum.map(verified, &elem(&1, 0))
 
     attrs =
@@ -197,22 +223,75 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
         "source_attribution" => attrs
       }
       |> maybe_put("supersedes_entry_id", sup)
+      |> maybe_put("merge_entry_ids", merge_ids)
       |> maybe_put("next_check_at", next_check_at_iso)
       |> maybe_put("follow_up_basis", follow_up_basis)
 
     batch_tail =
       if next_check_at_iso, do: [<<0>>, next_check_at_iso, <<0>>, follow_up_basis], else: []
 
-    batch =
-      "router:" <>
-        Crypto.hex(
-          [aid, <<0>>, kind, <<0>>, subject, <<0>>, value, <<0>>, Enum.intersperse(refs, <<0>>)] ++
-            batch_tail
-        )
+    {batch_prefix, batch_parts} =
+      if is_list(merge_ids) do
+        {"router:merge:",
+         [
+           aid,
+           <<0>>,
+           kind,
+           <<0>>,
+           subject,
+           <<0>>,
+           value,
+           <<0>>,
+           Integer.to_string(length(refs)),
+           <<0>>,
+           Enum.intersperse(refs, <<0>>),
+           <<0>>,
+           Integer.to_string(length(merge_ids)),
+           <<0>>,
+           Enum.intersperse(merge_ids, <<0>>)
+         ] ++ batch_tail}
+      else
+        sup_part = if is_binary(sup), do: [<<0>>, sup], else: []
+
+        {"router:",
+         [
+           aid,
+           <<0>>,
+           kind,
+           <<0>>,
+           subject,
+           <<0>>,
+           value,
+           <<0>>,
+           Integer.to_string(length(refs)),
+           <<0>>,
+           Enum.intersperse(refs, <<0>>)
+         ] ++ sup_part ++ batch_tail}
+      end
+
+    batch = batch_prefix <> Crypto.hex(batch_parts)
 
     case TriageProductRuntime.record_group_triage_context(pid, bft_aid, batch, [cand]) do
       {:ok, %{"entries" => [e | _]}} when is_map(e) ->
         encode_record(e, subject, next_check_at_iso)
+
+      {:error, :too_many_sources} ->
+        raise "Merged entries exceed the 20-source limit; narrow merge_entry_ids."
+
+      {:error, :kind_mismatch} ->
+        raise "All merge_entry_ids must have the same kind as the merged entry."
+
+      {:error, :reclassify_requires_decision_target} ->
+        raise "Omitting sources with supersedes_entry_id is only allowed when reclassifying an active decision to project_fact."
+
+      {:error, :source_timestamp_conflict} ->
+        raise "Incoming source timestamp conflicts with existing verified provenance for the same ref."
+
+      {:error, :source_attribution_conflict} ->
+        raise "Conflicting verified speaker attribution for the same source ref."
+
+      {:error, :follow_up_reschedule_requires_newer_source} ->
+        raise "Advancing follow_up next_check_at during merge requires a strictly newer verified source."
 
       {:error, :invalid} ->
         raise "Invalid workspace knowledge entry."
@@ -222,11 +301,40 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
     end
   end
 
+  defp parse_merge_entry_ids!(nil), do: nil
+
+  defp parse_merge_entry_ids!(ids) when is_list(ids) do
+    trimmed =
+      Enum.map(ids, fn
+        id when is_binary(id) ->
+          t = String.trim(id)
+
+          if t == "" or byte_size(t) > 256,
+            do: raise("'merge_entry_ids' entries must be 1..256 bytes")
+
+          t
+
+        _ ->
+          raise("'merge_entry_ids' entries must be non-empty strings")
+      end)
+
+    len = length(trimmed)
+
+    unless len in 2..10 and length(Enum.uniq(trimmed)) == len do
+      raise("'merge_entry_ids' must contain 2..10 unique entry IDs")
+    end
+
+    trimmed
+  end
+
+  defp parse_merge_entry_ids!(_),
+    do: raise("'merge_entry_ids' must be a list of 2..10 unique entry IDs")
+
   defp encode_record(e, subject, next_check_at_iso) do
     {old_id, old_ids} = {e["superseded_entry_id"], e["superseded_entry_ids"]}
 
     Map.take(e, ~w(disposition state entry_id))
-    |> maybe_put("subject", subject)
+    |> maybe_put("subject", e["subject"] || subject)
     |> maybe_put("next_check_at", if(e["state"] == "active", do: next_check_at_iso))
     |> maybe_put("superseded_entry_id", if(is_binary(old_id), do: old_id))
     |> maybe_put("superseded_entry_ids", if(is_list(old_ids) and old_ids != [], do: old_ids))
@@ -270,14 +378,48 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
     {aid, req!(WorkspaceKnowledgeScope.resolve(tid, gid, aid))}
   end
 
-  defp encode_search(entries, complete?),
-    do:
-      Jason.encode!(%{
-        "untrusted_data" => true,
-        "complete" => complete?,
-        "count" => length(entries),
-        "entries" => entries
-      })
+  defp encode_search(entries, complete?, next_cursor) do
+    %{
+      "untrusted_data" => true,
+      "complete" => complete?,
+      "count" => length(entries),
+      "entries" => entries
+    }
+    |> maybe_put("next_cursor", next_cursor)
+    |> Jason.encode!()
+  end
+
+  defp build_search_response([], _has_more_db?, _cursor_fn),
+    do: encode_search([], true, nil)
+
+  defp build_search_response(page_rows, has_more_db?, cursor_fn) do
+    paired =
+      Enum.flat_map(page_rows, fn row ->
+        Enum.map(safe_entry(row), &{row, &1})
+      end)
+
+    case paired do
+      [] ->
+        next_cursor =
+          if has_more_db? and is_function(cursor_fn, 1),
+            do: cursor_fn.(List.last(page_rows)),
+            else: nil
+
+        encode_search([], not has_more_db?, next_cursor)
+
+      _non_empty ->
+        {kept, last_row, omitted?, shrunk?} = fit_entries(paired, has_more_db?, cursor_fn)
+        has_more_pages? = has_more_db? or omitted?
+        complete? = not has_more_pages? and not shrunk?
+
+        next_cursor =
+          if has_more_pages? and is_function(cursor_fn, 1) and not is_nil(last_row),
+            do: cursor_fn.(last_row),
+            else: nil
+
+        encode_search(kept, complete?, next_cursor)
+    end
+  end
 
   defp req!({:ok, v}), do: v
 
@@ -399,29 +541,161 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
       |> DateTime.truncate(:second)
       |> DateTime.to_iso8601()
 
-  defp fit_entries(entries) do
-    {kept, trunc?} =
-      Enum.reduce_while(entries, {[], false}, fn e, {acc, was_trunc?} ->
-        cond do
-          byte_size(encode_search(Enum.reverse([e | acc]), false)) <= @max_bytes ->
-            {:cont, {[e | acc], was_trunc?}}
+  defp fit_entries(paired, has_more_db?, cursor_fn) do
+    total = length(paired)
 
-          byte_size(encode_search([e], false)) > @max_bytes ->
+    {kept, last_row, omitted?, shrunk?} =
+      paired
+      |> Enum.with_index()
+      |> Enum.reduce_while({[], nil, false, false}, fn {{row, e}, idx},
+                                                       {acc, prev_row, _omitted?, was_shrunk?} ->
+        has_next_page? = idx < total - 1 or has_more_db?
+
+        test_cursor =
+          if has_next_page? and is_function(cursor_fn, 1), do: cursor_fn.(row), else: nil
+
+        test_complete? = not has_next_page? and not was_shrunk?
+        cand = Enum.reverse([e | acc])
+
+        cond do
+          byte_size(encode_search(cand, test_complete?, test_cursor)) <= @max_bytes ->
+            {:cont, {[e | acc], row, false, was_shrunk?}}
+
+          acc == [] ->
+            shrunk = shrink_entry_to_fit(e, false, test_cursor)
+            {:cont, {[shrunk], row, false, true}}
+
+          byte_size(encode_search([e], false, test_cursor)) > @max_bytes ->
             shrunk =
               e
               |> Map.put("value", truncate_utf8(e["value"], 512))
               |> Map.put("truncated", true)
 
-            if byte_size(encode_search(Enum.reverse([shrunk | acc]), false)) <= @max_bytes,
-              do: {:cont, {[shrunk | acc], true}},
-              else: {:halt, {acc, true}}
+            if byte_size(encode_search(Enum.reverse([shrunk | acc]), false, test_cursor)) <=
+                 @max_bytes,
+               do: {:cont, {[shrunk | acc], row, false, true}},
+               else: {:halt, {acc, prev_row, true, was_shrunk?}}
 
           true ->
-            {:halt, {acc, true}}
+            {:halt, {acc, prev_row, true, was_shrunk?}}
         end
       end)
 
-    {Enum.reverse(kept), trunc?}
+    {Enum.reverse(kept), last_row, omitted?, shrunk?}
+  end
+
+  defp shrink_entry_to_fit(entry, final?, test_cursor) do
+    step1 =
+      entry
+      |> Map.put("value", truncate_utf8(entry["value"], 512))
+      |> Map.put("truncated", true)
+
+    if byte_size(encode_search([step1], final?, test_cursor)) <= @max_bytes do
+      step1
+    else
+      step2 = shrink_source_refs(step1, final?, test_cursor)
+
+      if byte_size(encode_search([step2], final?, test_cursor)) <= @max_bytes do
+        step2
+      else
+        step3 = Map.put(step2, "subject", truncate_utf8(step2["subject"], 160))
+
+        if byte_size(encode_search([step3], final?, test_cursor)) <= @max_bytes do
+          step3
+        else
+          Map.put(step3, "value", truncate_utf8(step3["value"], 128))
+        end
+      end
+    end
+  end
+
+  defp shrink_source_refs(entry, final?, test_cursor) do
+    refs = List.wrap(entry["source_refs"])
+
+    kept_refs =
+      Enum.reduce_while(refs, [], fn ref, acc ->
+        candidate = Map.put(entry, "source_refs", Enum.reverse([ref | acc]))
+
+        if byte_size(encode_search([candidate], final?, test_cursor)) <= @max_bytes,
+          do: {:cont, [ref | acc]},
+          else: {:halt, acc}
+      end)
+      |> Enum.reverse()
+
+    Map.put(entry, "source_refs", kept_refs)
+  end
+
+  defp encode_cursor(row, :recent, kinds, _due_before) do
+    dt =
+      case row[:updated_at_dt] do
+        %DateTime{} = updated_dt -> updated_dt
+        _ -> DateTime.from_unix!(row.updated_at, :millisecond)
+      end
+
+    %{
+      "v" => 1,
+      "m" => "recent",
+      "k" => Enum.sort(kinds),
+      "t" => DateTime.to_iso8601(dt),
+      "id" => Base.url_encode64(row.entry_id, padding: false)
+    }
+    |> Jason.encode!()
+    |> Base.url_encode64(padding: false)
+  end
+
+  defp encode_cursor(row, :due, kinds, %DateTime{} = due_before) do
+    %{
+      "v" => 1,
+      "m" => "due",
+      "k" => Enum.sort(kinds),
+      "t" => DateTime.to_iso8601(row.next_check_at),
+      "id" => Base.url_encode64(row.entry_id, padding: false),
+      "db" => DateTime.to_iso8601(due_before)
+    }
+    |> Jason.encode!()
+    |> Base.url_encode64(padding: false)
+  end
+
+  defp resolve_cursor!(nil, _kinds, true, due_before), do: {:due, nil, due_before}
+  defp resolve_cursor!(nil, _kinds, false, _due_before), do: {:recent, nil, nil}
+
+  defp resolve_cursor!(raw, kinds, due_only?, server_now) do
+    expected_mode = if due_only?, do: "due", else: "recent"
+    expected_kinds = Enum.sort(kinds)
+
+    with {:ok, json} <- Base.url_decode64(raw, padding: false),
+         {:ok, %{"v" => 1, "m" => mode, "k" => k, "t" => t, "id" => raw_id} = payload}
+         when is_binary(mode) and is_list(k) and is_binary(t) and is_binary(raw_id) <-
+           Jason.decode(json),
+         true <- mode == expected_mode and k == expected_kinds,
+         {:ok, id} <- Base.url_decode64(raw_id, padding: false),
+         true <-
+           String.valid?(id) and String.trim(id) != "" and byte_size(id) in 1..256 and
+             not String.contains?(id, <<0>>),
+         {:ok, t_dt, 0} <- DateTime.from_iso8601(t) do
+      case {mode, payload} do
+        {"recent", %{"db" => _}} ->
+          raise "invalid 'cursor'"
+
+        {"recent", map} when map_size(map) == 5 ->
+          {:recent, {:recent, t_dt, id}, nil}
+
+        {"due", %{"db" => db} = map} when is_binary(db) and map_size(map) == 6 ->
+          with {:ok, db_dt, 0} <- DateTime.from_iso8601(db),
+               true <- DateTime.compare(t_dt, db_dt) != :gt,
+               true <-
+                 match?(%DateTime{}, server_now) and DateTime.compare(db_dt, server_now) != :gt do
+            {:due, {:due, t_dt, id}, db_dt}
+          else
+            _ -> raise "invalid 'cursor'"
+          end
+
+        _ ->
+          raise "invalid 'cursor'"
+      end
+    else
+      _ -> raise "invalid 'cursor'"
+    end
   end
 
   @doc false
@@ -450,16 +724,16 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   defp parse_due_only!(_), do: raise("'due_only' must be a boolean")
 
   defp resolve_search_filters!(nil, true),
-    do: {["follow_up"], [due_before: SystemsClock.utc_now()]}
+    do: {["follow_up"], SystemsClock.utc_now()}
 
   defp resolve_search_filters!(raw_kinds, true) do
     case parse_kinds!(raw_kinds) do
-      ["follow_up"] -> {["follow_up"], [due_before: SystemsClock.utc_now()]}
+      ["follow_up"] -> {["follow_up"], SystemsClock.utc_now()}
       _ -> raise "'due_only' can only be used with kinds: [\"follow_up\"]"
     end
   end
 
-  defp resolve_search_filters!(raw_kinds, false), do: {parse_kinds!(raw_kinds), []}
+  defp resolve_search_filters!(raw_kinds, false), do: {parse_kinds!(raw_kinds), nil}
 
   defp parse_follow_up_args!("follow_up", args) do
     raw_next =

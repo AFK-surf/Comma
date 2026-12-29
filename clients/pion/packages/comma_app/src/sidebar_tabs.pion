@@ -30,6 +30,7 @@ pub fn side_tab_name(m : comma_app_state::AppModel, t : comma_app_state::SideTab
     comma_app_state::SideTab::Link(l) => first(l.title, if l.kind == "stillfail" { "still.fail" } else { comma_app_state::mail_provider(l.href).1 })
     comma_app_state::SideTab::AgentBrowser(_) => msg("chat_browser_panel")
     comma_app_state::SideTab::Board(b) => first(b.title, msg("whiteboard_default_title"))
+    comma_app_state::SideTab::Widget(id) => match m.home_widget(id) { Some(w) => widget_title(w); None => msg("home_widget_menu") }
   }
 }
 
@@ -71,6 +72,7 @@ fn side_tab_icon(g : view::View, m : comma_app_state::AppModel, t : comma_app_st
     }
     comma_app_state::SideTab::AgentBrowser(_) => { let _ = comma_ui::icon_node(g, ic("GlobeIcon"), side, ink) }
     comma_app_state::SideTab::Board(_) => { let _ = comma_ui::icon_node(g, ic("ShapesPlusXSquareCircleIcon"), side, ink) }
+    comma_app_state::SideTab::Widget(id) => { let _ = comma_ui::icon_node(g, ic(match signals::untracked(fn() { m.home_widget(id) }) { Some(w) => widget_icon(w); None => "SparklesIcon" }), side, ink) }
   }
 }
 
@@ -109,6 +111,7 @@ pub fn side_tab_panel(p : view::View, f : Frame, t : comma_app_state::SideTab, n
     }
     comma_app_state::SideTab::AgentBrowser(_) => agent_browser_panel_node(p, f, comma_app_state::AgentBrowserPlace::Docked)
     comma_app_state::SideTab::Board(b) => if f.model.whiteboard_enabled() { whiteboard_panel_node(p, f, b) } else { sidebar_empty(p, f.model) }
+    comma_app_state::SideTab::Widget(id) => widget_open_panel(p, f, id)
   }
 }
 

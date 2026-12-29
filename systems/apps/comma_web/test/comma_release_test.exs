@@ -45,11 +45,13 @@ defmodule CommaWeb.CommaReleaseTest do
                Comma.Release.sync_billing_catalog()
              end)
 
-    assert length(summary.local.packages) == 8
-    assert length(summary.local.versions) == 12
-    assert length(summary.provider_prices) == 12
+    catalog = Comma.Billing.PricingV1.catalog()
+    assert_local_catalog(summary.local, catalog)
 
-    lookup_keys = Comma.Billing.PricingV1.catalog().versions |> Enum.map(& &1.provider_lookup_key)
+    lookup_keys = Enum.map(catalog.versions, & &1.provider_lookup_key)
+
+    assert Enum.sort(Enum.map(summary.provider_prices, & &1.provider_lookup_key)) ==
+             Enum.sort(lookup_keys)
 
     with_billing_repo(fn repo ->
       for lookup_key <- lookup_keys do
@@ -72,8 +74,7 @@ defmodule CommaWeb.CommaReleaseTest do
                Comma.Release.sync_billing_catalog(provider_sync: false)
              end)
 
-    assert length(summary.local.packages) == 8
-    assert length(summary.local.versions) == 12
+    assert_local_catalog(summary.local, Comma.Billing.PricingV1.catalog())
     assert summary.provider_prices == []
     assert summary.provider_sync == :skipped
     assert stripe_calls() == []
@@ -104,7 +105,8 @@ defmodule CommaWeb.CommaReleaseTest do
 
         IO.puts("stripe-transport-started=\#{:ets.whereis(:hackney_pool) != :undefined}")
         IO.puts("billing-stripe-started=\#{Application.started_applications() |> Enum.any?(&(elem(&1, 0) == :billing_stripe))}")
-        IO.puts("provider-plan-size=\#{length(summary.provider_plan)}")
+        keys = Enum.map(summary.provider_plan, & &1.provider_lookup_key)
+        IO.puts("provider-plan=\#{keys |> Enum.sort() |> Enum.join(",")}")
         """,
         release_env()
       )
@@ -112,7 +114,14 @@ defmodule CommaWeb.CommaReleaseTest do
     assert status == 0, output
     assert output =~ "stripe-transport-started=true"
     assert output =~ "billing-stripe-started=false"
-    assert output =~ "provider-plan-size=12"
+
+    keys =
+      Comma.Billing.PricingV1.catalog().versions
+      |> Enum.map(& &1.provider_lookup_key)
+      |> Enum.sort()
+      |> Enum.join(",")
+
+    assert ("provider-plan=" <> keys) in String.split(output, "\n")
   end
 
   test "release artifact validation can load production config without a serving subsystem" do
@@ -519,5 +528,16 @@ defmodule CommaWeb.CommaReleaseTest do
       {"BRIDGE_TEST_DB_PORT", System.get_env("BRIDGE_TEST_DB_PORT", "5432")},
       {"REDIS_URL", System.get_env("REDIS_URL", "redis://127.0.0.1:6379/15")}
     ]
+  end
+
+  defp assert_local_catalog(local, catalog) do
+    assert Enum.map(local.packages, & &1.code) == Enum.map(catalog.packages, & &1.code)
+
+    assert Enum.map(local.versions, &{&1.package_code, &1.version}) ==
+             Enum.map(catalog.versions, &{&1.package_code, &1.version})
+
+    for {actual, expected} <- Enum.zip(local.versions, catalog.versions) do
+      assert BillingCommerce.PackageCatalog.version_terms_match?(actual, expected)
+    end
   end
 end

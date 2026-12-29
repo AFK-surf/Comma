@@ -215,3 +215,92 @@ test "Quick Chat draft epoch bump is scoped by ws_id so stale workspace read cal
   )))
   debug_assert(m.quick_chat.draft_epoch == epoch_before + 1, "active ws_b callback must bump draft epoch")
 }
+
+test "tray chat front state counts as router_chat_shown and clears router_unread" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::SignedIn)
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Tasks)))
+  debug_assert(!m.tray_chat_front() && !m.router_chat_shown(), "on Tasks with floating Router closed and tray chat compact/closed: not shown")
+  m.router_unread.set(3L)
+  let hands = fn() -> Int { m.ui.router_interact_rev.get() }
+  let before = hands()
+
+  // Expanded key tray chat counts as Router Chat shown and clears unread immediately.
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TrayChatFront(true)))
+  debug_assert(m.tray_chat_front(), "tray_chat_front is true when expanded key tray chat is front")
+  debug_assert(m.router_chat_shown(), "front tray chat counts as router_chat_shown")
+  debug_assert(m.router_unread.get() == 0L, "tray chat front clears router_unread")
+  // Coming to the front is the person coming to Router Chat (`router_interact_rev`: its newest reply is read), once.
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TrayChatFront(true)))
+  debug_assert(hands() == before + 1, "tray chat come to the front tells Router Chat's hand once")
+
+  // Collapsing back to compact, losing focus, or closing stops counting as front/shown.
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TrayChatFront(false)))
+  debug_assert(!m.tray_chat_front() && !m.router_chat_shown(), "compact/unfocused/closed tray chat does not count as front or shown")
+  debug_assert(hands() == before + 1, "leaving the front tells nothing")
+
+  // Sign-out clears tray_chat_front.
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TrayChatFront(true)))
+  debug_assert(m.tray_chat_front() && m.router_chat_shown(), "front again")
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(!m.ui.tray_chat_front.get() && !m.tray_chat_front() && !m.router_chat_shown(), "sign-out clears tray_chat_front")
+}
+
+test "E1 R: TrayChatFront(true) while signed out or guest leaves flag, router_interact_rev, and router_unread unchanged" {
+  // Signed out (on Login): floating_router_on() is false.
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::SignedOut)
+  m.router_unread.set(4L)
+  let rev0 = m.ui.router_interact_rev.get()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TrayChatFront(true)))
+  debug_assert(!m.ui.tray_chat_front.get(), "signed out: ui.tray_chat_front stays false")
+  debug_assert(m.ui.router_interact_rev.get() == rev0, "signed out: router_interact_rev unchanged")
+  debug_assert(m.router_unread.get() == 4L, "signed out: router_unread unchanged")
+
+  // Guest session: floating_router_on() is false even when signed in on Tasks.
+  let mg = AppModel::new()
+  let _ = mg.dispatch(AppAction::SignedIn)
+  let _ = mg.dispatch(AppAction::Navigate(Route::Place(Nav::Tasks)))
+  mg.more.guest_session.set(true)
+  mg.router_unread.set(2L)
+  let revg0 = mg.ui.router_interact_rev.get()
+  let _ = mg.dispatch(AppAction::Surface(SurfaceAct::TrayChatFront(true)))
+  debug_assert(!mg.ui.tray_chat_front.get(), "guest: ui.tray_chat_front stays false")
+  debug_assert(mg.ui.router_interact_rev.get() == revg0, "guest: router_interact_rev unchanged")
+  debug_assert(mg.router_unread.get() == 2L, "guest: router_unread unchanged")
+}
+
+test "E1 R: tray_chat_front() and router_chat_shown() turn false when guest session turns on while front" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::SignedIn)
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Tasks)))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TrayChatFront(true)))
+  debug_assert(m.tray_chat_front() && m.router_chat_shown(), "precondition: front and shown")
+  m.more.guest_session.set(true)
+  debug_assert(m.ui.tray_chat_front.get(), "stored flag still true")
+  debug_assert(!m.tray_chat_front() && !m.router_chat_shown(), "getter gate floating_router_on() makes both false for guest")
+  // Leaving guest re-enables the gate; stored flag is still true, so tray_chat_front() returns true.
+  m.more.guest_session.set(false)
+  debug_assert(m.tray_chat_front() && m.router_chat_shown(), "leaving guest restores tray_chat_front() and router_chat_shown()")
+}
+
+test "E1 R2: AccountSwitched to another user clears tray_chat_front; initial fill keeps it; next TrayChatFront(true) bumps hand" {
+  let m = AppModel::new()
+  let _ = m.dispatch(AppAction::SignedIn)
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Tasks)))
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TrayChatFront(true)))
+  debug_assert(m.tray_chat_front() && m.router_chat_shown(), "precondition: front before initial uid")
+
+  // Initial uid fill (empty -> u_1) keeps tray_chat_front.
+  let _ = m.dispatch(AppAction::AccountSwitched("u_1"))
+  debug_assert(m.tray_chat_front() && m.router_chat_shown(), "initial uid fill must keep tray_chat_front")
+
+  // Switching to a different user (u_1 -> u_2) clears tray_chat_front.
+  let _ = m.dispatch(AppAction::AccountSwitched("u_2"))
+  debug_assert(!m.ui.tray_chat_front.get() && !m.tray_chat_front() && !m.router_chat_shown(), "switching account must clear tray_chat_front")
+
+  // Coming to front again for u_2 sets true and bumps router_interact_rev +1.
+  let rev0 = m.ui.router_interact_rev.get()
+  let _ = m.dispatch(AppAction::Surface(SurfaceAct::TrayChatFront(true)))
+  debug_assert(m.tray_chat_front() && m.ui.router_interact_rev.get() == rev0 + 1, "re-entering front after account switch sets true and bumps hand +1")
+}

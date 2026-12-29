@@ -200,7 +200,8 @@ defmodule SalixAgent.Tools.Browser do
       "max_chars" => %{"type" => "integer", "minimum" => 500, "maximum" => 40_000},
       "steps" => %{"type" => "array", "minItems" => 1, "maxItems" => 20, "items" => @step_schema},
       "action" => %{"type" => "string", "enum" => ~w(accept dismiss)},
-      "prompt_text" => %{"type" => "string", "maxLength" => 4096}
+      "prompt_text" => %{"type" => "string", "maxLength" => 4096},
+      "dialog_id" => %{"type" => "string", "maxLength" => 128}
     }
 
     keys =
@@ -215,7 +216,7 @@ defmodule SalixAgent.Tools.Browser do
         "select" -> ~w(tab_id ref target value diff observe)
         "wait" -> ~w(tab_id text selector url_contains negate timeout_ms diff observe)
         "actions" -> ~w(tab_id steps diff observe)
-        "dialog" -> ~w(tab_id action prompt_text)
+        "dialog" -> ~w(tab_id action prompt_text dialog_id)
         _ -> ~w(tab_id)
       end
 

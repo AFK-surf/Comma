@@ -92,5 +92,33 @@ ends quietly.
 On a standby or handoff request, call `loop.pause`. On a request to continue,
 call `loop.resume`.
 
+## Monitoring Home Widgets (Stateful Diff & 3-Level Notification Contract)
+
+When a Worker receives `target_widget_id` for a Home monitoring widget:
+1. Build `/.runtime/skills/loop-tasks/scripts/widget_watch.c` (or custom C)
+   with `loop.build` and create the Loop with `target_widget_id: target_widget_id`
+   on `loop.create` (or `schedule.create` for a widget-owned Schedule) so the
+   server authoritatively stamps `owned_by_widget_id`.
+2. Bind the Loop to the card via `ui.create(..., pin: %{widget_id: target_widget_id, loop_id: <loop_id>, owns_source: true})`
+   or `home.widget.update(widget_id: target_widget_id, loop_id: <loop_id>, owns_source: true)`
+   (`owns_source: true` asserts server-stamped ownership; independent/shared
+   Loops cannot be claimed and stay active when a card is removed). Deleting the
+   last active widget referencing a widget-owned source atomically pauses it
+   (with a 10-minute Undo grace period before Reconciler reaping).
+3. Inside the eBPF Loop, call `home.widget.read_state` (`{}`) to read user-saved
+   `state_json` and `records` (watch targets, filters, thresholds, `_notify_mode`).
+   Keep `{key -> {hash, summary}}` in `loop.state` so unchanged polls do zero writes.
+
+Follow the unified 3-level notification contract for monitoring widgets:
+- **Level 0 — Quiet in-place refresh (default)**: Routine data updates call
+  `home.widget.refresh` directly from the Loop (0 tokens, zero messages in main
+  Chat). When a Worker runs a routine refresh, finish with
+  `end_turn(outcome: "done", no_reply: true)` (or `loop.quiet` on external runtimes).
+- **Level 1 — Main Chat single-line heads-up**: Only notify main Chat when a
+  change hits a user-configured watch target or threshold, deduplicated by
+  `(widget_id, change_fingerprint)`, with one concise summary line plus card preview.
+- **Level 2 — `To decide`**: Escalate to `To decide` only when human approval is
+  required for external side effects or re-authorization.
+
 For event-driven work, read `loop.sdk`. Subscribe to a product event such as
 `meeting.completed` with `loop.subscribe` in a normal Worker turn.

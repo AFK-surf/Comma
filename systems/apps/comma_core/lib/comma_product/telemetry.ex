@@ -83,6 +83,31 @@ defmodule CommaProduct.Telemetry do
   @client_session_platforms ~w(windows macos linux ios android watchos other)
   @client_session_kinds ~w(session activity other)
 
+  @mesh_variants ~w(pion electron unknown other)
+  @mesh_platforms ~w(macos windows linux ios android web unknown other)
+  @station_mesh_kinds ~w(credential relay_ticket stations_me)
+  @station_mesh_outcomes ~w(ok rate_limited unavailable error)
+  # A ticket that does not redeem names no client.
+  @client_relay_refusals ~w(invalid_ticket unavailable)
+  @client_relay_socket_outcomes ~w(
+    registered registration_refused closed_silent closed_renew closed_not_member closed_peer other
+  )
+  @client_relay_outcomes @client_relay_refusals ++ @client_relay_socket_outcomes
+  @client_relay_drop_reasons ~w(rate_limit node_budget mailbox_full)
+
+  # The clients that exist, for the series that start at zero; the labels allow
+  # more combinations than are ever sent.
+  @mesh_clients for(
+                  variant <- ~w(pion electron),
+                  platform <- ~w(macos windows linux),
+                  do: %{variant: variant, platform: platform}
+                ) ++
+                  for(
+                    platform <- ~w(ios android web),
+                    do: %{variant: "other", platform: platform}
+                  ) ++
+                  [%{variant: "unknown", platform: "unknown"}]
+
   def metrics do
     operation_options = [
       event_name: [:comma_product, :operation, :stop],
@@ -243,6 +268,52 @@ defmodule CommaProduct.Telemetry do
         event_name: [:comma_product, :imessage_group_reply, :outcome],
         tags: [:outcome],
         tag_values: &imessage_group_reply_tags/1
+      ),
+      # Can clients get what they need to reach a station? A client whose share of
+      # outcome!="ok" rises cannot open its mesh.
+      counter("comma.product.station_mesh.requests.total",
+        event_name: [:comma_product, :station_mesh, :request],
+        tags: [:kind, :variant, :platform, :outcome],
+        tag_values: &station_mesh_request_tags/1,
+        reporter_options: [
+          zero_series:
+            for(
+              client <- @mesh_clients,
+              kind <- @station_mesh_kinds,
+              outcome <- @station_mesh_outcomes,
+              do: Map.merge(client, %{kind: kind, outcome: outcome})
+            )
+        ]
+      ),
+      # Do client relay sockets open, register and stay? A socket that opened counts
+      # one end (`registration_refused` or `closed_*`; `other` when the server stops or
+      # refuses a frame).
+      counter("comma.product.client_relay.sessions.total",
+        event_name: [:comma_product, :client_relay, :session],
+        tags: [:variant, :platform, :outcome],
+        tag_values: &client_relay_session_tags/1,
+        reporter_options: [
+          zero_series:
+            for(
+              client <- @mesh_clients,
+              outcome <- @client_relay_socket_outcomes,
+              do: Map.put(client, :outcome, outcome)
+            ) ++
+              for(
+                outcome <- @client_relay_refusals,
+                do: %{variant: "unknown", platform: "unknown", outcome: outcome}
+              )
+        ]
+      ),
+      # Which limit of Salix's relay loses packets? Emitted by `SalixWeb.StationRelay`,
+      # which cannot tell a station's packets from a client's: both count here.
+      counter("comma.product.client_relay.drops.total",
+        event_name: [:comma_product, :client_relay, :drop],
+        tags: [:reason],
+        tag_values: &client_relay_drop_tags/1,
+        reporter_options: [
+          zero_series: for(reason <- @client_relay_drop_reasons, do: %{reason: reason})
+        ]
       )
     ]
   end
@@ -297,6 +368,72 @@ defmodule CommaProduct.Telemetry do
       kind: finite(metadata[:kind], @client_session_kinds)
     }
   end
+
+  @doc """
+  The client of a mesh request or relay socket as its two bounded labels, from its
+  `x-comma-client` header. No header is `unknown`; one that names no known client or
+  platform is `other`. A browser is `web` whatever system it runs on.
+  """
+  def mesh_client(header) when header in [nil, ""],
+    do: %{variant: "unknown", platform: "unknown"}
+
+  def mesh_client(header) do
+    caps = Comma.ClientCapabilities.from_headers(header, nil)
+
+    variant =
+      case client_variant(caps) do
+        "unknown" -> "other"
+        variant -> variant
+      end
+
+    platform = if caps.kind == "web", do: "web", else: caps.platform
+    %{variant: variant, platform: finite(platform, @mesh_platforms)}
+  end
+
+  def emit_station_mesh_request(kind, client, outcome) do
+    SystemsRuntime.Telemetry.execute(
+      [:comma_product, :station_mesh, :request],
+      %{count: 1},
+      station_mesh_request_tags(Map.merge(client, %{kind: kind, outcome: outcome}))
+    )
+  catch
+    _, _ -> :ok
+  end
+
+  def emit_client_relay_session(client, outcome) do
+    SystemsRuntime.Telemetry.execute(
+      [:comma_product, :client_relay, :session],
+      %{count: 1},
+      client_relay_session_tags(Map.put(client, :outcome, outcome))
+    )
+  catch
+    _, _ -> :ok
+  end
+
+  defp station_mesh_request_tags(metadata) do
+    metadata
+    |> mesh_client_tags()
+    |> Map.merge(%{
+      kind: finite(metadata[:kind], @station_mesh_kinds),
+      outcome: finite(metadata[:outcome], @station_mesh_outcomes)
+    })
+  end
+
+  defp client_relay_session_tags(metadata) do
+    metadata
+    |> mesh_client_tags()
+    |> Map.put(:outcome, finite(metadata[:outcome], @client_relay_outcomes))
+  end
+
+  defp mesh_client_tags(metadata) do
+    %{
+      variant: finite(metadata[:variant] || "unknown", @mesh_variants),
+      platform: finite(metadata[:platform] || "unknown", @mesh_platforms)
+    }
+  end
+
+  defp client_relay_drop_tags(metadata),
+    do: %{reason: finite(metadata[:reason], @client_relay_drop_reasons)}
 
   def emit_proactive_tr_outcome(lane, outcome) do
     SystemsRuntime.Telemetry.execute([:comma_product, :proactive_tr, :outcome], %{count: 1}, %{

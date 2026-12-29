@@ -86,13 +86,29 @@ defmodule BridgeForTeams.ProjectOAuthConnections do
   provider account, scopes, status). Returns `{:error, :group_not_ready}` until
   the project's Salix group id is assigned.
   """
-  @spec list_connections(Ecto.UUID.t(), Ecto.UUID.t()) :: {:ok, [map()]} | {:error, term()}
-  def list_connections(org_id, project_id) do
+  @spec list_connections(Ecto.UUID.t(), Ecto.UUID.t(), keyword()) ::
+          {:ok, [map()]} | {:error, term()}
+  def list_connections(org_id, project_id, opts \\ []) do
     with {:ok, org, project} <- fetch_org_project(org_id, project_id),
          :ok <- ensure_group_ready(project) do
       result = project |> list_from_salix() |> hide_privacy_sign_ins(project)
-      maybe_record_project_oauth_list_diagnostic(org, project, result)
+
+      if Keyword.get(opts, :record_diagnostics, true) do
+        maybe_record_project_oauth_list_diagnostic(org, project, result)
+      end
+
       result
+    end
+  end
+
+  @doc """
+  Strictly read-only listing for an already-loaded `project`, skipping both
+  database lookups and observability diagnostic writes.
+  """
+  @spec list_connections_read_only(Project.t()) :: {:ok, [map()]} | {:error, term()}
+  def list_connections_read_only(%Project{} = project) do
+    with :ok <- ensure_group_ready(project) do
+      project |> list_from_salix() |> hide_privacy_sign_ins(project)
     end
   end
 

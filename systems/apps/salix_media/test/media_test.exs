@@ -8,11 +8,11 @@ defmodule SalixMediaTest do
 
   alias SalixMedia.{ImageGen, VideoGen, Vision}
 
-  test "subscription image edits on gpt-image-2 omit input_fidelity while keeping images, background, output_format, and size" do
+  test "subscription image edits on gpt-image-2 omit input_fidelity and transparent background while keeping images, output_format, and size" do
     transport = fn url, opts ->
       assert url == "subscription://worker/v1/images/edits"
       assert opts[:json]["images"] == [%{"image_url" => "data:image/png;base64,aW1hZ2U="}]
-      assert opts[:json]["background"] == "transparent"
+      refute Map.has_key?(opts[:json], "background")
       assert opts[:json]["output_format"] == "png"
       assert opts[:json]["size"] == "1024x1536"
       refute Map.has_key?(opts[:json], "input_fidelity")
@@ -36,26 +36,49 @@ defmodule SalixMediaTest do
 
     assert {:error, :subscription_transport_required} = ImageGen.generate("edit", config: cfg)
 
-    assert {:ok, %{b64: "ZWRpdGVk", mime_type: "image/png"}} =
-             ImageGen.generate("edit",
-               config: cfg,
-               transport: transport,
-               format: "png",
-               size: "1024x1536",
-               background: "transparent",
-               input_fidelity: "high",
-               input_images: [%{mime_type: "image/png", data: "image"}]
-             )
+    opts = [
+      config: cfg,
+      transport: transport,
+      format: "png",
+      size: "1024x1536",
+      background: "transparent",
+      input_fidelity: "high",
+      input_images: [%{mime_type: "image/png", data: "image"}]
+    ]
+
+    assert {:ok, %{b64: "ZWRpdGVk", mime_type: "image/png"}} = ImageGen.generate("edit", opts)
+
+    effective = ImageGen.effective_image_options("openai", "gpt-image-2", opts)
+    assert effective == %{format: "png", size: "1024x1536"}
+
+    opaque_effective =
+      ImageGen.effective_image_options("openai", "gpt-image-2",
+        format: "png",
+        size: "1024x1024",
+        background: "opaque"
+      )
+
+    assert opaque_effective == %{format: "png", size: "1024x1024", background: "opaque"}
   end
 
-  test "subscription image edits send input_fidelity only for gpt-image-1 and gpt-image-1.5" do
-    for model <- ["gpt-image-1", "gpt-image-1.5", "gpt-image-1.5-2025-12-16"] do
+  test "subscription image edits send transparent background for gpt-image-1, gpt-image-1.5, and gpt-image-1-mini" do
+    for {model, expects_fidelity?} <- [
+          {"gpt-image-1", true},
+          {"gpt-image-1.5", true},
+          {"gpt-image-1.5-2025-12-16", true},
+          {"gpt-image-1-mini", false}
+        ] do
       transport = fn url, opts ->
         assert url == "subscription://worker/v1/images/edits"
         assert opts[:json]["model"] == model
-        assert opts[:json]["input_fidelity"] == "high"
         assert opts[:json]["background"] == "transparent"
         assert opts[:json]["output_format"] == "png"
+
+        if expects_fidelity? do
+          assert opts[:json]["input_fidelity"] == "high"
+        else
+          refute Map.has_key?(opts[:json], "input_fidelity")
+        end
 
         {:ok,
          Req.Response.new(
@@ -89,7 +112,7 @@ defmodule SalixMediaTest do
     end
   end
 
-  test "OpenAI model capability predicates are safe-by-default" do
+  test "OpenAI and Gemini model capability predicates and effective_image_options are safe-by-default" do
     for model <- [
           "gpt-image-1",
           " GPT-Image-1 ",
@@ -98,18 +121,83 @@ defmodule SalixMediaTest do
           "gpt-image-1.5-2025-12-16"
         ] do
       assert ImageGen.supports_input_fidelity?(model)
+      assert ImageGen.supports_input_fidelity?("openai", model)
+      assert ImageGen.supports_input_fidelity?(%{"provider" => "openai", "model" => model})
+      assert ImageGen.supports_transparent_background?(model)
+      assert ImageGen.supports_transparent_background?("openai", model)
+
+      assert ImageGen.supports_transparent_background?(%{
+               "provider" => "openai",
+               "model" => model
+             })
+
       assert ImageGen.gpt_image_model?(model)
     end
 
-    for model <- ["gpt-image-2", "gpt-image-1-mini", "gpt-image-1-mini-2025-10-06", "gpt-image-3"] do
+    for model <- ["gpt-image-1-mini", "gpt-image-1-mini-2025-10-06"] do
       refute ImageGen.supports_input_fidelity?(model)
+      refute ImageGen.supports_input_fidelity?("openai", model)
+      assert ImageGen.supports_transparent_background?(model)
+      assert ImageGen.supports_transparent_background?("openai", model)
+      assert ImageGen.supports_transparent_background?(%{provider: "openai", model: model})
+      assert ImageGen.gpt_image_model?(model)
+    end
+
+    for model <- ["gpt-image-2", "gpt-image-2-2026-01-01", "gpt-image-3"] do
+      refute ImageGen.supports_input_fidelity?(model)
+      refute ImageGen.supports_transparent_background?(model)
+      refute ImageGen.supports_transparent_background?("openai", model)
+
+      refute ImageGen.supports_transparent_background?(%{
+               "provider" => "openai",
+               "model" => model
+             })
+
       assert ImageGen.gpt_image_model?(model)
     end
 
     for model <- ["dall-e-2", "dall-e-3", "", nil, :gpt_image_1] do
       refute ImageGen.supports_input_fidelity?(model)
+      refute ImageGen.supports_transparent_background?(model)
       refute ImageGen.gpt_image_model?(model)
     end
+
+    # Provider-aware checks reject non-OpenAI providers even with a gpt-image-* model name
+    refute ImageGen.supports_transparent_background?("gemini", "gpt-image-1")
+
+    refute ImageGen.supports_transparent_background?(%{
+             "provider" => "gemini",
+             "model" => "gemini-2.5-flash-image-preview"
+           })
+
+    refute ImageGen.supports_input_fidelity?("gemini", "gpt-image-1")
+    assert ImageGen.supports_size?(%{"provider" => "openai"})
+    refute ImageGen.supports_size?(%{"provider" => "gemini"})
+
+    # effective_image_options aligns archived fields with each provider's actual wire contract
+    gemini_opts =
+      ImageGen.effective_image_options("gemini", "gemini-2.5-flash-image-preview",
+        format: "png",
+        size: "1024x1536",
+        background: "transparent",
+        input_fidelity: "high",
+        aspect_ratio: "4:5",
+        image_size: "2K"
+      )
+
+    assert gemini_opts == %{aspect_ratio: "4:5", image_size: "2K"}
+
+    openai_opts =
+      ImageGen.effective_image_options("openai", "gpt-image-2",
+        format: "png",
+        size: "1024x1536",
+        background: "transparent",
+        input_fidelity: "high",
+        aspect_ratio: "4:5",
+        image_size: "2K"
+      )
+
+    assert openai_opts == %{format: "png", size: "1024x1536"}
   end
 
   describe "OpenAICompat.put_chat_max_tokens/3" do
@@ -142,6 +230,76 @@ defmodule SalixMediaTest do
       end)
 
       :ok
+    end
+
+    test "VideoGen submits once and status reads the provider job without downloading it" do
+      opts = [
+        config: %{
+          "provider" => "ark",
+          "model" => "seedance-test",
+          "provider_config" => %{"base_url" => SystemsRuntime.get_env(:salix_media, :base_url)}
+        }
+      ]
+
+      tasks = "/contents/generations/tasks"
+      task = tasks <> "/job-1"
+      SalixMedia.MockMedia.set(tasks, %{"id" => "job-1"})
+
+      assert {:ok, %{provider_task_id: "job-1"}} = VideoGen.submit("make a video", opts)
+      assert SalixMedia.MockMedia.last_path() == tasks
+
+      assert %{"model" => "seedance-test", "content" => [%{"text" => "make a video"}]} =
+               SalixMedia.MockMedia.last_request()
+
+      SalixMedia.MockMedia.set(task, %{"status" => "running"})
+      assert :pending = VideoGen.status("job-1", opts)
+      assert SalixMedia.MockMedia.last_path() == task
+
+      url = "https://cdn.example.com/video.mp4"
+      usage = %{"total_tokens" => 42}
+
+      SalixMedia.MockMedia.set(task, %{
+        "status" => "succeeded",
+        "content" => %{"video_url" => url},
+        "usage" => usage
+      })
+
+      assert {:succeeded, %{url: ^url, usage: ^usage, mime_type: "video/mp4"}} =
+               VideoGen.status("job-1", opts)
+
+      SalixMedia.MockMedia.set(task, %{"status" => "succeeded"})
+      assert {:error, :missing_video_url} = VideoGen.status("job-1", opts)
+
+      SalixMedia.MockMedia.set(task, %{
+        "status" => "failed",
+        "error" => %{"message" => "job rejected"}
+      })
+
+      assert {:failed, {:provider, "job rejected"}} = VideoGen.status("job-1", opts)
+
+      unavailable = %{"error" => "service unavailable"}
+      SalixMedia.MockMedia.set(task, unavailable, 503)
+      assert {:error, {:http, 503, ^unavailable}} = VideoGen.status("job-1", opts)
+    end
+
+    test "ImageGen returns decoded bytes and normalized usage on request" do
+      usage = %{"input_tokens" => 2, "output_tokens" => 4, "total_tokens" => 6}
+      b64 = Base.encode64("image-bytes")
+
+      SalixMedia.MockMedia.set("/v1/images/generations", %{
+        "data" => [%{"b64_json" => b64}],
+        "usage" => usage
+      })
+
+      assert {:ok, %{b64: ^b64, usage: ^usage}} = ImageGen.generate("image")
+
+      assert {:ok,
+              %{
+                bytes: "image-bytes",
+                mime_type: "image/png",
+                usage: %{input_tokens: 2, output_tokens: 4, total_tokens: 6},
+                provider_usage: ^usage
+              }} = ImageGen.generate_bytes("image", [])
     end
 
     test "ImageGen posts a well-formed request and parses a url response" do
@@ -289,6 +447,23 @@ defmodule SalixMediaTest do
       refute body_mini =~ ~s(name="input_fidelity")
       assert body_mini =~ ~s(name="background"\r\n\r\ntransparent\r\n)
       assert body_mini =~ ~s(name="output_format"\r\n\r\npng\r\n)
+
+      # gpt-image-2 omits input_fidelity and transparent background while keeping output_format and size
+      assert {:ok, _} =
+               ImageGen.generate(
+                 "edit",
+                 Keyword.put(edit_opts, :config, %{
+                   "provider" => "openai",
+                   "model" => "gpt-image-2",
+                   "provider_config" => base_provider
+                 })
+               )
+
+      body_gpt2 = SalixMedia.MockMedia.last_raw_body()
+      refute body_gpt2 =~ ~s(name="input_fidelity")
+      refute body_gpt2 =~ ~s(name="background")
+      assert body_gpt2 =~ ~s(name="output_format"\r\n\r\npng\r\n)
+      assert body_gpt2 =~ ~s(name="size"\r\n\r\n1024x1536\r\n)
 
       # dall-e-2 omits input_fidelity, background, and output_format on both edits and generations
       dalle_cfg = %{
@@ -566,6 +741,84 @@ defmodule SalixMediaTest do
              ] = SalixMedia.MockMedia.last_request()["messages"]
 
       assert is_binary(fallback_query) and byte_size(fallback_query) > 0
+    end
+
+    test "Vision describe accepts multiple labeled keyframes in one request" do
+      SalixMedia.MockMedia.set("/chat/completions", %{
+        "choices" => [%{"message" => %{"content" => "A car enters an intersection."}}]
+      })
+
+      cfg = %{
+        "endpoint" => SystemsRuntime.get_env(:salix_media, :base_url),
+        "model" => "gpt-5.6-luna"
+      }
+
+      frames = [
+        %{label: "Frame 1/2 (1.0s)", url: "data:image/jpeg;base64,Zmlyc3Q="},
+        %{label: "Frame 2/2 (3.0s)", url: "data:image/jpeg;base64,c2Vjb25k"}
+      ]
+
+      assert {:ok, %{description: "A car enters an intersection."}} =
+               Vision.describe(frames, question: "What happens in this clip?", config: cfg)
+
+      assert [
+               %{"role" => "system"},
+               %{
+                 "role" => "user",
+                 "content" => [
+                   %{"type" => "text", "text" => "What happens in this clip?"},
+                   %{"type" => "text", "text" => "Frame 1/2 (1.0s)"},
+                   %{
+                     "type" => "image_url",
+                     "image_url" => %{"url" => "data:image/jpeg;base64,Zmlyc3Q="}
+                   },
+                   %{"type" => "text", "text" => "Frame 2/2 (3.0s)"},
+                   %{
+                     "type" => "image_url",
+                     "image_url" => %{"url" => "data:image/jpeg;base64,c2Vjb25k"}
+                   }
+                 ]
+               }
+             ] = SalixMedia.MockMedia.last_request()["messages"]
+    end
+  end
+
+  describe "gpt-image-2 size normalization" do
+    test "snaps invalid WxH to multiples of 16 within pixel/side/aspect bounds while keeping valid sizes untouched" do
+      # Valid sizes preserved verbatim
+      for valid <- ["1024x640", "816x816", "1024x1024", "1024x1536", "1536x1024", "3840x2160"] do
+        assert ImageGen.normalize_gpt_image_2_size(valid) == valid
+      end
+
+      assert ImageGen.normalize_gpt_image_2_size("auto") == "auto"
+      assert ImageGen.normalize_gpt_image_2_size("1920x1080") == "1920x1088"
+      assert ImageGen.normalize_gpt_image_2_size("1500x2100") == "1504x2096"
+      assert ImageGen.normalize_gpt_image_2_size("512x512") == "816x816"
+      assert ImageGen.normalize_gpt_image_2_size("3840x3840") == "2880x2880"
+      assert ImageGen.normalize_gpt_image_2_size("4096x2048") == "3840x1920"
+
+      # Extreme aspect ratio clamped to <= 3:1
+      snapped = ImageGen.normalize_gpt_image_2_size("4000x500")
+      [w, h] = snapped |> String.split("x") |> Enum.map(&String.to_integer/1)
+      assert rem(w, 16) == 0 and rem(h, 16) == 0
+      assert w <= 3840 and h <= 3840
+      assert w * h >= 655_360 and w * h <= 8_294_400
+      assert max(w, h) <= 3 * min(w, h)
+
+      # Only applies to gpt-image-2 and dated snapshots, never gpt-image-1* or gpt-image-2.5
+      assert Keyword.get(ImageGen.sanitize_openai_opts("gpt-image-2", size: "1920x1080"), :size) ==
+               "1920x1088"
+
+      assert Keyword.get(
+               ImageGen.sanitize_openai_opts("gpt-image-2-2026-01-01", size: "512x512"),
+               :size
+             ) == "816x816"
+
+      assert Keyword.get(ImageGen.sanitize_openai_opts("gpt-image-1", size: "512x512"), :size) ==
+               "512x512"
+
+      assert Keyword.get(ImageGen.sanitize_openai_opts("gpt-image-2.5", size: "512x512"), :size) ==
+               "512x512"
     end
   end
 end

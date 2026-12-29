@@ -1,0 +1,2617 @@
+import "base64"
+import "crypto"
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "rand"
+import "station_fs_ops"
+
+pub let CLIENT_MCP_TIMEOUT_MS : Int64 = 30000L
+pub let CLIENT_MCP_MAX_BYTES : Int = 1048576
+let MACHINE_LOGIN_CLI_TIMEOUT_MS : Int64 = 15000L
+
+// ---------------------------------------------------------------------------
+// Process-wide per-`<data>` hub (P1-04 shared `config_lock`, P1-07 config-change
+// sibling notification, P1-09 `StationKey` + `DeviceMeshAdmissions`).
+// ---------------------------------------------------------------------------
+
+/// Ed25519 station identity stored as a 32-byte seed in `<data>/mesh/secret.key`
+/// (mirroring `systems/station/src/cloud/key.ts` and `mesh/salix-relay.ts`).
+pub struct StationKey {
+  seed : ImmBytes
+  pub endpoint_id : String
+}
+
+pub fn station_key_from_seed(seed : Bytes) -> Result[StationKey, String] {
+  if seed.length() != 32 {
+    return Err("station key seed must be 32 bytes")
+  }
+  let pub_bytes = match crypto::ed25519_public_key(seed) {
+    Ok(pk) => pk
+    Err(_) => return Err("ed25519 public key failed")
+  }
+  Ok(StationKey::{ seed: seed.to_imm(), endpoint_id: bytes_to_hex_lower(pub_bytes) })
+}
+
+pub fn StationKey::sign_base64(self : StationKey, msg : String) -> Result[String, String] {
+  match crypto::ed25519_sign(self.seed.to_bytes(), msg.to_bytes()) {
+    Ok(sig) => Ok(base64::encode(sig))
+    Err(_) => Err("ed25519 sign failed")
+  }
+}
+
+/// Exact relay challenge payload mirroring `systems/station/src/mesh/salix-relay.ts:16`.
+pub fn relay_challenge_message(run_id : String, challenge : String) -> String {
+  "comma-salix-relay-v1:" + run_id + ":" + challenge
+}
+
+/// Outbound `relay_register` request frame mirroring `systems/station/src/connector/connector.ts:1265-1284`.
+pub fn build_relay_register_message(
+  req_id : String,
+  endpoint_id : String,
+  signature : String,
+  mesh_asked : Bool,
+) -> host_runtime::ConnectorMessage {
+  let params_fields : Array[json::JsonField] = [
+    json::field("endpoint_id", json::JsonValue::JStr(endpoint_id)),
+    json::field("signature", json::JsonValue::JStr(signature)),
+  ]
+  if mesh_asked {
+    params_fields.push(json::field("mesh", json::JsonValue::JBool(true)))
+  }
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(req_id)),
+      json::field("type", json::JsonValue::JStr("request")),
+      json::field("method", json::JsonValue::JStr("relay_register")),
+      json::field("params", json::JsonValue::JObj(params_fields)),
+    ],
+    Option::None,
+  )
+}
+
+fn load_or_create_station_key(w : World, data_dir : String) -> Result[StationKey, String] {
+  if data_dir != "" {
+    let key_dir = fs::join(data_dir, "mesh")
+    let key_path = fs::join(key_dir, "secret.key")
+    match fs::read_file(w, key_path) {
+      Ok(raw) if raw.length() == 32 => return station_key_from_seed(raw)
+      _ => ()
+    }
+    let seed = match rand::random_bytes(w, 32) {
+      Ok(b) => b
+      Err(e) => return Err("generate station key failed: " + e.to_string())
+    }
+    let key = station_key_from_seed(seed)?
+    match fs::create_dir_all(w, key_dir) {
+      Ok(()) => {
+        let _ = fs::set_permissions(w, key_dir, 448)
+        match write_atomic_retry_win(w, key_path, seed) {
+          Ok(()) => {
+            let _ = fs::set_permissions(w, key_path, 384)
+          }
+          Err(_) => ()
+        }
+      }
+      Err(_) => ()
+    }
+    Ok(key)
+  } else {
+    let seed = match rand::random_bytes(w, 32) {
+      Ok(b) => b
+      Err(e) => return Err("generate ephemeral station key failed: " + e.to_string())
+    }
+    station_key_from_seed(seed)
+  }
+}
+
+fn normalize_data_hub_key(raw : String) -> String {
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    return ""
+  }
+  if fs::is_windows() {
+    let mut s = trimmed.replace("/", "\\")
+    while s.length() > 3 && s.ends_with("\\") {
+      s = s.slice(0, s.length() - 1)
+    }
+    ascii_lower(s)
+  } else {
+    normalize_posix_path(trimmed)
+  }
+}
+
+pub struct TaskRunnerTestOverrides {
+  pub claude_bin : Option[String]
+  pub codex_bin : Option[String]
+  pub machine_home : Option[String]
+  pub claude_token_url : Option[String]
+  pub claude_keychain : Option[ClaudeKeychainRead]
+}
+
+fn empty_task_runner_test_overrides() -> TaskRunnerTestOverrides {
+  TaskRunnerTestOverrides::{
+    claude_bin: None,
+    codex_bin: None,
+    machine_home: None,
+    claude_token_url: None,
+    claude_keychain: None,
+  }
+}
+
+/// Process-wide per-`<data>` state shared across own direct/workload connectors and all
+/// desktop instances pointing at the same `<data>` directory (P1-04, P1-07, P1-09).
+pub struct StationDataHub {
+  pub data_dir : String
+  pub config_lock : Mutex[Unit]
+  pub admissions : DeviceMeshAdmissions
+  pub config_epoch : AtomicInt
+  config_listeners : Mutex[Map[Int64, InstanceLiveControl]]
+  next_listener_id : AtomicInt
+  station_key : Mutex[Option[StationKey]]
+  tasks_runtime : Mutex[StationTasksSlot]
+  posts : TaskOutboundBridge
+  pub logins : TaskLoginsManager
+  pub coding : CodingManager
+  test_overrides : Mutex[TaskRunnerTestOverrides]
+}
+
+fn station_data_hub_new(data_dir : String) -> StationDataHub {
+  StationDataHub::{
+    data_dir: data_dir,
+    config_lock: Mutex::new(()),
+    admissions: device_mesh_admissions_new(),
+    config_epoch: AtomicInt::new(0),
+    config_listeners: Mutex::new(Map::new()),
+    next_listener_id: AtomicInt::new(0),
+    station_key: Mutex::new(None),
+    tasks_runtime: Mutex::new(station_tasks_slot_empty()),
+    posts: task_bridge(),
+    logins: task_logins_manager_new(),
+    coding: coding_manager_new(),
+    test_overrides: Mutex::new(empty_task_runner_test_overrides()),
+  }
+}
+
+pub fn StationDataHub::set_test_claude_bin(self : StationDataHub, path : Option[String]) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, claude_bin: path }, ()) })
+}
+
+pub fn StationDataHub::set_test_codex_bin(self : StationDataHub, path : Option[String]) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, codex_bin: path }, ()) })
+}
+
+pub fn StationDataHub::set_test_machine_home(self : StationDataHub, path : Option[String]) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, machine_home: path }, ()) })
+}
+
+pub fn StationDataHub::set_test_claude_token_url(self : StationDataHub, url : Option[String]) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, claude_token_url: url }, ()) })
+}
+
+pub fn StationDataHub::set_test_claude_keychain(self : StationDataHub, kc : Option[ClaudeKeychainRead]) -> Unit {
+  let _ = self.test_overrides.replace_with(fn(cur) { (TaskRunnerTestOverrides::{ ..cur, claude_keychain: kc }, ()) })
+}
+
+let STATION_DATA_HUBS : Mutex[Map[String, StationDataHub]] = Mutex::new(Map::new())
+
+/// Acquire the process-wide `StationDataHub` for `data_dir`. Empty `data_dir` returns
+/// an isolated private hub so unrelated no-data instances never contend.
+pub fn acquire_station_data_hub(data_dir : String) -> StationDataHub {
+  let key = normalize_data_hub_key(data_dir)
+  if key == "" {
+    return station_data_hub_new("")
+  }
+  STATION_DATA_HUBS.with_lock(fn(m) {
+    match m.get(key) {
+      Some(existing) => existing
+      None => {
+        let created = station_data_hub_new(key)
+        m.set(key, created)
+        created
+      }
+    }
+  })
+}
+
+fn StationDataHub::register_config_listener(
+  self : StationDataHub,
+  ctl : InstanceLiveControl,
+) -> Int64 {
+  let id = (self.next_listener_id.fetch_add(1) + 1).to_int64()
+  self.config_listeners.with_lock(fn(m) { m.set(id, ctl) })
+  id
+}
+
+fn StationDataHub::unregister_config_listener(self : StationDataHub, id : Int64) -> Unit {
+  if id <= 0L {
+    return
+  }
+  self.config_listeners.with_lock(fn(m) { m.remove(id) })
+}
+
+/// Bump `config_epoch` and wake all connected instances sharing this `<data>` directory
+/// so siblings re-evaluate `capabilities.task_models` and publish fresh `metadata` iff changed.
+pub fn StationDataHub::notify_config_changed(self : StationDataHub) -> Unit {
+  let _ = self.config_epoch.fetch_add(1)
+  let targets : Array[InstanceLiveControl] = []
+  self.config_listeners.with_lock(fn(m) {
+    for k in m.keys() {
+      match m.get(k) {
+        Some(ctl) => targets.push(ctl)
+        None => ()
+      }
+    }
+  })
+  for ctl in targets {
+    let _ = ctl.wake_connected()
+  }
+}
+
+pub fn StationDataHub::acquire_station_key(self : StationDataHub, w : World) -> Result[StationKey, String] {
+  let mut cached : Option[StationKey] = None
+  self.station_key.with_lock(fn(cur) { cached = cur })
+  match cached {
+    Some(k) => Ok(k)
+    None =>
+    self.station_key.replace_with(fn(cur) {
+      match cur {
+        Some(k) => (Some(k), Ok(k))
+        None =>
+        match load_or_create_station_key(w, self.data_dir) {
+          Ok(k) => (Some(k), Ok(k))
+          Err(e) => (None, Err(e))
+        }
+      }
+    })
+  }
+}
+
+/// Exact `CLIENT_MCP_SERVERS` list from `systems/station/src/connector/connector.ts:92`.
+/// Exposed when `device_mode && config_path != ""` (mirrors Node `clientMcpServers()`).
+pub fn client_mcp_servers(cfg : ConnectorConfig) -> Array[String] {
+  if cfg.device_mode && cfg.config_path != "" {
+    ["mac-apps", "blender"]
+  } else {
+    []
+  }
+}
+
+pub fn client_mcp_servers_json(cfg : ConnectorConfig) -> json::JsonValue {
+  let out : Array[json::JsonValue] = []
+  for s in client_mcp_servers(cfg) {
+    out.push(json::JsonValue::JStr(s))
+  }
+  json::JsonValue::JArr(out)
+}
+
+/// True iff this connector represents a supervised desktop workspace instance whose
+/// account source Salix may set (`service.ts:203`, `connector.ts:1010`).
+/// Never guesses from `config_path != ""` (P1-05).
+pub fn has_account_source_for_config(cfg : ConnectorConfig) -> Bool {
+  cfg.is_desktop_instance && cfg.device_mode && cfg.workload_credential == ""
+}
+
+/// True iff this connector accepts `station_profiles` placement: any supervised desktop
+/// instance (`device: true` OR `device: false`) or a managed workload station
+/// (`connector.ts:499`, `service.ts:167-170`, P1-05).
+pub fn takes_profiles_for_config(cfg : ConnectorConfig) -> Bool {
+  cfg.is_desktop_instance || cfg.workload_credential != ""
+}
+
+/// Extract desktop instance file stem from `<data>/connector/instances/<id>.json`.
+pub fn desktop_instance_id_from_config_path(config_path : String) -> String {
+  let trimmed = config_path.trim()
+  if trimmed == "" {
+    return ""
+  }
+  let base = basename_for_platform(trimmed, fs::is_windows())
+  match parse_instance_filename(base) {
+    Some(id) => id
+    None =>
+    if base.ends_with(".json") && base.length() > 5 {
+      base.slice(0, base.length() - 5)
+    } else {
+      base
+    }
+  }
+}
+
+/// Derive `<data>` root directory from `<data>/connector/instances/<id>.json` when
+/// `station_config_path` / `device_state_root` were not explicitly supplied.
+fn derive_data_dir_from_instance_config_path(config_path : String) -> String {
+  let trimmed = config_path.trim()
+  if trimmed == "" {
+    return ""
+  }
+  let is_win = fs::is_windows()
+  let d1 = dirname_for_platform(trimmed, is_win)
+  if d1 == "" || d1 == "." {
+    return ""
+  }
+  if basename_for_platform(d1, is_win) == "instances" {
+    let d2 = dirname_for_platform(d1, is_win)
+    if basename_for_platform(d2, is_win) == "connector" {
+      let d3 = dirname_for_platform(d2, is_win)
+      if d3 != "" && d3 != "." {
+        return d3
+      }
+    }
+  }
+  d1
+}
+
+/// Resolve station `<data>` directory for `config.json` / `share/state.json` / `homes/<id>`.
+pub fn resolve_station_data_dir(cfg : ConnectorConfig) -> String {
+  let is_win = fs::is_windows()
+  if cfg.station_config_path.trim() != "" {
+    let d = dirname_for_platform(cfg.station_config_path.trim(), is_win)
+    if d != "" && d != "." {
+      return d
+    }
+  }
+  if cfg.device_state_root.trim() != "" {
+    return cfg.device_state_root.trim()
+  }
+  derive_data_dir_from_instance_config_path(cfg.config_path)
+}
+
+/// Resolve `<data>/config.json` path for persisting `accountSources` and `profiles`.
+pub fn resolve_station_config_path(cfg : ConnectorConfig) -> String {
+  if cfg.station_config_path.trim() != "" {
+    return cfg.station_config_path.trim()
+  }
+  let data_dir = resolve_station_data_dir(cfg)
+  if data_dir != "" {
+    fs::join(data_dir, "config.json")
+  } else {
+    ""
+  }
+}
+
+/// Resolve the share host key: `"salix:<id>"` for supervised desktop instances (whether
+/// `device: true` or `device: false`), `"salix"` for workloads/own connections.
+/// Mirrors `systems/station/src/connector/service.ts:167-170` (P1-05).
+pub fn resolve_profile_host_id(cfg : ConnectorConfig) -> String {
+  if cfg.is_desktop_instance && cfg.workload_credential == "" {
+    let id = desktop_instance_id_from_config_path(cfg.config_path)
+    if id != "" {
+      return "salix:" + id
+    }
+  }
+  "salix"
+}
+
+fn js_error_value_str(v : Option[json::JsonValue]) -> String {
+  match v {
+    None => "undefined"
+    Some(json::JsonValue::JNull) => "null"
+    Some(json::JsonValue::JStr(s)) => s
+    Some(json::JsonValue::JBool(b)) => if b { "true" } else { "false" }
+    Some(json::JsonValue::JInt(n)) => n.to_string()
+    Some(json::JsonValue::JFloat(_)) => host_runtime::stringify_ecma_json(match v { Some(x) => x None => json::JsonValue::JNull })
+    Some(other) => host_runtime::stringify_ecma_json(other)
+  }
+}
+
+/// Look up an environment variable in `cfg.instance_env` first, then process `os::environ(w)`.
+fn resolve_cfg_env(w : World, cfg : ConnectorConfig, key : String) -> String {
+  let is_win = fs::is_windows()
+  let target_upper = ascii_upper(key)
+  let mut found : Option[String] = None
+  for pair in cfg.instance_env {
+    if is_win {
+      if ascii_upper(pair.0) == target_upper {
+        found = Some(pair.1)
+      }
+    } else if pair.0 == key {
+      found = Some(pair.1)
+    }
+  }
+  match found {
+    Some(v) => v
+    None =>
+    match env_get(w, key) {
+      Some(v) => v
+      None => ""
+    }
+  }
+}
+
+fn build_merged_cfg_env(w : World, cfg : ConnectorConfig) -> Map[String, String] {
+  let is_win = fs::is_windows()
+  let env : Map[String, String] = Map::new()
+  let upper_to_key : Map[String, String] = Map::new()
+  for pair in os::environ(w) {
+    env_set_with_platform_case(env, upper_to_key, pair.0, pair.1, is_win)
+  }
+  for pair in cfg.instance_env {
+    env_set_with_platform_case(env, upper_to_key, pair.0, pair.1, is_win)
+  }
+  env
+}
+
+/// Truncate UTF-8 string to at most `max_units` UTF-16 code units without splitting multi-byte
+/// code points.
+pub fn truncate_utf16_prefix(s : String, max_units : Int) -> String {
+  if max_units <= 0 {
+    return ""
+  }
+  let n = s.length()
+  let mut pos = 0
+  let mut units = 0
+  while pos < n {
+    let lead = s.code_unit_at(pos) & 0xFF
+    let (seq_len, step_units) = if lead < 0x80 {
+      (1, 1)
+    } else if lead >= 0xC0 && lead < 0xE0 {
+      (2, 1)
+    } else if lead >= 0xE0 && lead < 0xF0 {
+      (3, 1)
+    } else if lead >= 0xF0 && lead < 0xF8 {
+      (4, 2)
+    } else {
+      (1, 1)
+    }
+    let step = if pos + seq_len <= n { seq_len } else { n - pos }
+    if units + step_units > max_units {
+      return s.slice(0, pos)
+    }
+    units = units + step_units
+    pos = pos + step
+  }
+  s
+}
+
+// ---------------------------------------------------------------------------
+// 1. `client_mcp`
+// ---------------------------------------------------------------------------
+
+fn strip_trailing_slashes(s : String) -> String {
+  let mut out = s
+  while out.ends_with("/") {
+    out = out.slice(0, out.length() - 1)
+  }
+  out
+}
+
+fn format_client_mcp_timeout_msg(timeout_ms : Int64) -> String {
+  let secs = if timeout_ms <= 0L {
+    0L
+  } else if timeout_ms % 1000L == 0L {
+    timeout_ms / 1000L
+  } else {
+    (timeout_ms + 999L) / 1000L
+  }
+  "the Comma app did not answer in " +
+  secs.to_string() +
+  " seconds; a change it was making may or may not have been made"
+}
+
+/// Execute `client_mcp` with an explicit millisecond timeout and TLS verification flag
+/// (production calls `execute_client_mcp` with `CLIENT_MCP_TIMEOUT_MS = 30000L` and `verify_tls = true`).
+/// Mirrors `systems/station/src/connector/connector.ts:1146-1177` and `comma-client-cli.ts:48-77`.
+pub fn execute_client_mcp_with_timeout(
+  w : World,
+  cfg : ConnectorConfig,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+  timeout_ms : Int64,
+  verify_tls : Bool,
+) -> Result[json::JsonValue, String] {
+  let raw_server = json_get_field(params, "server")
+  let allowed = client_mcp_servers(cfg)
+  let server = match raw_server {
+    Some(json::JsonValue::JStr(s)) => {
+      let mut ok = false
+      for cand in allowed {
+        if cand == s {
+          ok = true
+          break
+        }
+      }
+      if !ok {
+        return Err("client MCP server \"" + s + "\" is not served by this device")
+      }
+      s
+    }
+    _ => return Err("client MCP server \"" + js_error_value_str(raw_server) + "\" is not served by this device")
+  }
+
+  let message = match json_get_field(params, "message") {
+    Some(json::JsonValue::JObj(entries)) => json::JsonValue::JObj(entries)
+    _ => return Err("message must be a JSON-RPC object")
+  }
+
+  let endpoint = strip_trailing_slashes(resolve_cfg_env(w, cfg, "COMMA_CLIENT_CONTROL_URL").trim())
+  let token = resolve_cfg_env(w, cfg, "COMMA_CLIENT_CONTROL_TOKEN")
+  if endpoint == "" || token == "" {
+    return Err("the Comma app is not running on this device")
+  }
+
+  let target_url = endpoint + "/v1/mcp/" + url_encode_component(server)
+  let body_str = host_runtime::stringify_ecma_json(message)
+  let effective_timeout_ms = if timeout_ms > 0L { timeout_ms } else { CLIENT_MCP_TIMEOUT_MS }
+  let timeout_secs_ceil = ((effective_timeout_ms + 999L) / 1000L).to_int()
+  let outer_deadline_ms = proc::monotonic_ms(w) + effective_timeout_ms
+
+  let http_params = json::JsonValue::JObj([
+    json::field("method", json::JsonValue::JStr("POST")),
+    json::field("url", json::JsonValue::JStr(target_url)),
+    json::field(
+      "headers",
+      json::JsonValue::JObj([
+        json::field("Authorization", json::JsonValue::JStr("Bearer " + token)),
+        json::field("Content-Type", json::JsonValue::JStr("application/json")),
+        json::field("Accept", json::JsonValue::JStr("application/json, text/event-stream")),
+      ]),
+    ),
+    json::field("body", json::JsonValue::JStr(body_str)),
+    json::field("timeout_seconds", json::JsonValue::JInt(timeout_secs_ceil.to_int64())),
+    json::field("max_bytes", json::JsonValue::JInt(CLIENT_MCP_MAX_BYTES.to_int64())),
+  ])
+
+  let res = match perform_http_request_impl_with_cancel(
+    w,
+    http_params,
+    HttpLimits::{
+      default_timeout_seconds: timeout_secs_ceil,
+      max_timeout_seconds: 0,
+      max_bytes: CLIENT_MCP_MAX_BYTES,
+      lan_only: false,
+    },
+    stop,
+    cancels,
+    outer_deadline_ms,
+    None,
+    verify_tls,
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      if stop.load() != 0 {
+        return Err("request aborted")
+      }
+      if e.starts_with("request timed out after ") || remaining_ms_mon(w, outer_deadline_ms) <= 0 {
+        return Err(format_client_mcp_timeout_msg(effective_timeout_ms))
+      }
+      return Err(e)
+    }
+  }
+
+  let truncated = match json_get_field(res, "truncated") {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+  if truncated {
+    return Err("Comma client response exceeds limit")
+  }
+  let status = match json_get_field(res, "status") {
+    Some(json::JsonValue::JInt(n)) => n.to_int()
+    _ => 0
+  }
+  if status >= 400 {
+    return Err("Comma client API returned HTTP " + status.to_string())
+  }
+  let raw_body = match json_get_field(res, "body") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  let reply = if raw_body.length() == 0 {
+    json::JsonValue::JNull
+  } else {
+    match json::parse(raw_body) {
+      Ok(v) => v
+      Err(e) => return Err("invalid JSON response from Comma client: " + e)
+    }
+  }
+  Ok(json::JsonValue::JObj([json::field("message", reply)]))
+}
+
+pub fn execute_client_mcp(
+  w : World,
+  cfg : ConnectorConfig,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+) -> Result[json::JsonValue, String] {
+  execute_client_mcp_with_timeout(w, cfg, params, stop, cancels, CLIENT_MCP_TIMEOUT_MS, true)
+}
+
+// ---------------------------------------------------------------------------
+// 2. `account_source`
+// ---------------------------------------------------------------------------
+
+/// Exact `RUNTIME_KINDS` allowlist from `systems/station/src/agents/runtime.ts`.
+pub fn is_valid_runtime_kind(rt : String) -> Bool {
+  rt == "claude" ||
+  rt == "codex" ||
+  rt == "agy" ||
+  rt == "grok" ||
+  rt == "devin" ||
+  rt == "hermes" ||
+  rt == "kiro" ||
+  rt == "dsh" ||
+  rt == "pi" ||
+  rt == "cursor" ||
+  rt == "copilot"
+}
+
+fn runtime_display_name(rt : String) -> String {
+  if rt == "claude" {
+    "Claude Code"
+  } else if rt == "codex" {
+    "Codex"
+  } else if rt == "agy" {
+    "Antigravity CLI"
+  } else if rt == "grok" {
+    "Grok Build"
+  } else if rt == "devin" {
+    "Devin"
+  } else if rt == "hermes" {
+    "Hermes Agent"
+  } else if rt == "kiro" {
+    "Kiro"
+  } else if rt == "dsh" {
+    "DeepSeek Harness"
+  } else if rt == "pi" {
+    "Pi"
+  } else if rt == "cursor" {
+    "Cursor"
+  } else if rt == "copilot" {
+    "GitHub Copilot"
+  } else {
+    rt
+  }
+}
+
+fn non_empty_file_exists(w : World, path : String) -> Bool {
+  match fs::read_to_string(w, path) {
+    Ok(s) => s.trim() != ""
+    Err(_) => false
+  }
+}
+
+fn env_map_get(env : Map[String, String], key : String) -> String {
+  match env_get_ci(env, key) {
+    Some(v) => v
+    None => ""
+  }
+}
+
+fn home_dir_from_env(env : Map[String, String]) -> String {
+  let h = env_map_get(env, "HOME").trim()
+  if h != "" {
+    return h
+  }
+  env_map_get(env, "USERPROFILE").trim()
+}
+
+fn codex_home_from_env(env : Map[String, String]) -> String {
+  let explicit = env_map_get(env, "CODEX_HOME").trim()
+  if explicit != "" {
+    return explicit
+  }
+  let home = home_dir_from_env(env)
+  if home != "" {
+    fs::join(home, ".codex")
+  } else {
+    ""
+  }
+}
+
+fn machine_env_drop(env : Map[String, String], drops : Array[String]) -> Map[String, String] {
+  let is_win = fs::is_windows()
+  let out : Map[String, String] = Map::new()
+  for k in env.keys() {
+    let mut skip = false
+    for d in drops {
+      if is_win {
+        if ascii_upper(k) == ascii_upper(d) {
+          skip = true
+          break
+        }
+      } else if k == d {
+        skip = true
+        break
+      }
+    }
+    if !skip {
+      match env.get(k) {
+        Some(v) => out.set(k, v)
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+fn resolve_command_in_env(w : World, name : String, env : Map[String, String]) -> Option[String] {
+  if fs::is_windows() {
+    return find_win_command(w, name, env)
+  }
+  let path_val = env_map_get(env, "PATH")
+  if path_val == "" {
+    return None
+  }
+  for dir in split_env_path_list(path_val, 58) {
+    if dir == "" {
+      continue
+    }
+    let cand = fs::join(dir, name)
+    if is_posix_executable(w, cand) {
+      return Some(cand)
+    }
+  }
+  None
+}
+
+struct CliRunResult {
+  exit_code : Int
+  stdout : String
+  stderr : String
+}
+
+/// Run an external CLI probe with bounded timeout and cancellation, capturing up to 64 KiB
+/// of stdout and stderr without spawning extra threads. Returns `None` if command cannot start
+/// or timed out / aborted.
+fn run_cli_probe(
+  w : World,
+  cmd_name : String,
+  args : Array[String],
+  env : Map[String, String],
+  timeout_ms : Int64,
+  stop : AtomicInt,
+) -> Option[CliRunResult] {
+  let exe = match resolve_command_in_env(w, cmd_name, env) {
+    Some(p) => p
+    None => return None
+  }
+  let argv : Array[String] = [exe]
+  for a in args {
+    argv.push(a)
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    clear_env: true,
+    env_set: env,
+    new_process_group: true,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(_) => return None
+  }
+  let deadline_ms = proc::monotonic_ms(w) + timeout_ms
+  let out_sb = StringBuilder::new()
+  let err_sb = StringBuilder::new()
+  let mut out_kept = 0
+  let mut err_kept = 0
+  let mut out_eof = false
+  let mut err_eof = false
+  let mut exited : Option[Int] = None
+  let mut timed_out = false
+  let limit = 65536
+
+  while !(out_eof && err_eof && exited is Some(_)) {
+    if stop.load() != 0 || proc::monotonic_ms(w) >= deadline_ms {
+      timed_out = true
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 500)
+      break
+    }
+    if !out_eof {
+      match proc::child_read_stdout_timeout(w, child, 8192, 15) {
+        Ok(proc::ReadChunk::Data(chunk)) => {
+          let rem = limit - out_kept
+          if rem > 0 {
+            if chunk.length() <= rem {
+              out_sb.write_bytes(chunk)
+              out_kept = out_kept + chunk.length()
+            } else {
+              out_sb.write_bytes(chunk.slice(0, rem))
+              out_kept = limit
+            }
+          }
+        }
+        Ok(proc::ReadChunk::Eof) => out_eof = true
+        Ok(proc::ReadChunk::Timeout) => ()
+        Err(_) => out_eof = true
+      }
+    }
+    if !err_eof {
+      match proc::child_read_stderr_timeout(w, child, 8192, 15) {
+        Ok(proc::ReadChunk::Data(chunk)) => {
+          let rem = limit - err_kept
+          if rem > 0 {
+            if chunk.length() <= rem {
+              err_sb.write_bytes(chunk)
+              err_kept = err_kept + chunk.length()
+            } else {
+              err_sb.write_bytes(chunk.slice(0, rem))
+              err_kept = limit
+            }
+          }
+        }
+        Ok(proc::ReadChunk::Eof) => err_eof = true
+        Ok(proc::ReadChunk::Timeout) => ()
+        Err(_) => err_eof = true
+      }
+    }
+    if exited is None {
+      match proc::child_wait_timeout(w, child, if out_eof && err_eof { 25 } else { 0 }) {
+        Ok(Some(proc::ExitStatus::Exited(c))) => exited = Some(c)
+        Ok(Some(_)) => exited = Some(-1)
+        Ok(None) => ()
+        Err(_) => exited = Some(-1)
+      }
+    }
+  }
+  proc::child_close(w, child)
+  if timed_out {
+    return None
+  }
+  let code = match exited {
+    Some(c) => c
+    None => -1
+  }
+  Some(CliRunResult::{
+    exit_code: code,
+    stdout: station_fs_ops::lossy(out_sb.to_string().to_bytes()),
+    stderr: station_fs_ops::lossy(err_sb.to_string().to_bytes()),
+  })
+}
+
+fn contains_signed_out_phrase(lower : String) -> Bool {
+  lower.contains("not logged in") || lower.contains("not authenticated") || lower.contains("sign in")
+}
+
+pub struct LocalLoginProbe {
+  pub signed_in : Bool
+  pub email : Option[String]
+  pub models : Array[String]
+}
+
+fn is_ascii_ws_byte(b : Byte) -> Bool {
+  let c = b.to_int()
+  c == 32 || c == 9 || c == 13 || c == 11 || c == 12
+}
+
+/// Mirror `systems/station/src/agents/grok.ts:grokModels`: lines matching `/^\s*[*-]\s+(\S+)/`.
+pub fn parse_grok_models(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let bytes = text.to_bytes()
+  let n = bytes.length()
+  let mut line_start = 0
+  let mut idx = 0
+  while idx <= n {
+    if idx == n || bytes[idx].to_int() == 10 {
+      let mut p = line_start
+      while p < idx && is_ascii_ws_byte(bytes[p]) {
+        p = p + 1
+      }
+      if p < idx && (bytes[p].to_int() == 42 || bytes[p].to_int() == 45) {
+        p = p + 1
+        let ws_start = p
+        while p < idx && is_ascii_ws_byte(bytes[p]) {
+          p = p + 1
+        }
+        if p > ws_start && p < idx {
+          let tok_start = p
+          while p < idx && !is_ascii_ws_byte(bytes[p]) {
+            p = p + 1
+          }
+          let model = text.slice(tok_start, p)
+          if model != "" && !arr_contains_str(out, model) {
+            out.push(model)
+          }
+        }
+      }
+      line_start = idx + 1
+    }
+    idx = idx + 1
+  }
+  out
+}
+
+fn grok_machine_email(w : World, env : Map[String, String]) -> Option[String] {
+  let gh = env_map_get(env, "GROK_HOME").trim()
+  let home = home_dir_from_env(env)
+  let base = if gh != "" { gh } else if home != "" { fs::join(home, ".grok") } else { "" }
+  if base == "" {
+    return None
+  }
+  match fs::read_to_string(w, fs::join(base, "auth.json")) {
+    Ok(raw) =>
+    match json::parse(raw) {
+      Ok(json::JsonValue::JObj(entries)) => {
+        for f in entries {
+          match json_get_field(f.value, "email") {
+            Some(json::JsonValue::JStr(em)) if em != "" => return Some(em)
+            _ => ()
+          }
+        }
+        None
+      }
+      _ => None
+    }
+    Err(_) => None
+  }
+}
+
+/// Mirror `systems/station/src/agents/devin.ts:devinCatalog` (model list).
+pub fn parse_devin_models(stdout : String) -> Array[String] {
+  let out : Array[String] = []
+  let doc = match json::parse(stdout) {
+    Ok(v) => v
+    Err(_) => return out
+  }
+  let families = match json_get_field(doc, "families") {
+    Some(json::JsonValue::JArr(arr)) => arr
+    _ => return out
+  }
+  let levels : Array[String] = ["low", "medium", "high", "xhigh", "max"]
+  for family in families {
+    let variants = match json_get_field(family, "variants") {
+      Some(json::JsonValue::JArr(arr)) => arr
+      _ => continue
+    }
+    let seen : Array[String] = []
+    for v in variants {
+      let uid = match json_get_field(v, "model_uid") {
+        Some(json::JsonValue::JStr(s)) => s
+        _ => ""
+      }
+      if uid == "" ||
+      uid.ends_with("-fast") ||
+      uid.ends_with("-priority") ||
+      uid.ends_with("-lightning") ||
+      uid.contains("-sidekick-") {
+        continue
+      }
+      let mut base = uid
+      for lvl in levels {
+        let suffix = "-" + lvl
+        if uid.ends_with(suffix) {
+          base = uid.slice(0, uid.length() - suffix.length())
+          break
+        }
+      }
+      seen.push(base)
+    }
+    let mut best = ""
+    let mut best_cnt = 0
+    for candidate in seen {
+      let mut cnt = 0
+      for s in seen {
+        if s == candidate {
+          cnt = cnt + 1
+        }
+      }
+      if best == "" || cnt > best_cnt {
+        best = candidate
+        best_cnt = cnt
+      }
+    }
+    if best != "" && !arr_contains_str(out, best) {
+      out.push(best)
+    }
+  }
+  out
+}
+
+/// Mirror `systems/station/src/agents/kiro.ts:kiroListedModels`.
+pub fn parse_kiro_listed_models(stdout : String) -> Array[String] {
+  let out : Array[String] = []
+  let doc = match json::parse(stdout) {
+    Ok(v) => v
+    Err(_) => return out
+  }
+  match json_get_field(doc, "models") {
+    Some(json::JsonValue::JArr(arr)) => {
+      for m in arr {
+        let id = match json_get_field(m, "model_id") {
+          Some(json::JsonValue::JStr(s)) => s.trim()
+          _ =>
+          match json_get_field(m, "modelId") {
+            Some(json::JsonValue::JStr(s)) => s.trim()
+            _ =>
+            match json_get_field(m, "id") {
+              Some(json::JsonValue::JStr(s)) => s.trim()
+              _ => ""
+            }
+          }
+        }
+        if id != "" && !arr_contains_str(out, id) {
+          out.push(id)
+        }
+      }
+    }
+    _ => ()
+  }
+  let def_id = match json_get_field(doc, "default_model") {
+    Some(json::JsonValue::JStr(s)) => s.trim()
+    _ =>
+    match json_get_field(doc, "defaultModel") {
+      Some(json::JsonValue::JStr(s)) => s.trim()
+      _ => ""
+    }
+  }
+  if def_id != "" && !arr_contains_str(out, def_id) {
+    out.push(def_id)
+  }
+  out
+}
+
+fn read_claude_credentials_file_ok(w : World, env : Map[String, String]) -> Bool {
+  let home = home_dir_from_env(env)
+  if home == "" {
+    return false
+  }
+  let cred_path = fs::join(fs::join(home, ".claude"), ".credentials.json")
+  match fs::read_to_string(w, cred_path) {
+    Ok(raw) =>
+    match json::parse(raw) {
+      Ok(doc) =>
+      match json_get_field(doc, "claudeAiOauth") {
+        Some(oauth) =>
+        match json_get_field(oauth, "accessToken") {
+          Some(json::JsonValue::JStr(t)) if t.trim() != "" => true
+          _ => false
+        }
+        None => false
+      }
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+/// Real CLI + credential login check mirroring `systems/station/src/accounts/machine.ts` (P1-07).
+/// A synthetic auth file alone without the runtime's CLI reporting logged-in returns `signed_in = false`.
+pub fn probe_local_runtime_login(
+  w : World,
+  cfg : ConnectorConfig,
+  runtime : String,
+  stop : AtomicInt,
+) -> LocalLoginProbe {
+  let env = build_merged_cfg_env(w, cfg)
+  let home = home_dir_from_env(env)
+  if runtime == "codex" {
+    let codex_home = codex_home_from_env(env)
+    let probe_env = machine_env_drop(env, ["OPENAI_API_KEY", "CODEX_API_KEY"])
+    if codex_home != "" {
+      probe_env.set("CODEX_HOME", codex_home)
+    }
+    let ran = match run_cli_probe(w, "codex", ["login", "status"], probe_env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(r) => r
+      None => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+    let lower = ascii_lower(ran.stdout + ran.stderr)
+    if !lower.contains("logged in") || lower.contains("not logged in") {
+      return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+    if codex_home == "" {
+      return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+    let auth_path = fs::join(codex_home, "auth.json")
+    let usable = match fs::try_exists(w, auth_path) {
+      Ok(true) => true
+      _ => false
+    }
+    return LocalLoginProbe::{ signed_in: usable, email: None, models: [] }
+  }
+  if runtime == "claude" {
+    let probe_env = machine_env_drop(
+      env,
+      ["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
+    )
+    let ran = match run_cli_probe(w, "claude", ["auth", "status"], probe_env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(r) => r
+      None => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+    match json::parse(ran.stdout) {
+      Ok(doc) => {
+        let logged_in = match json_get_field(doc, "loggedIn") {
+          Some(json::JsonValue::JBool(true)) => true
+          _ => false
+        }
+        if !logged_in {
+          return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+        }
+        let email = match json_get_field(doc, "email") {
+          Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+          _ => None
+        }
+        let usable = read_claude_credentials_file_ok(w, env)
+        return LocalLoginProbe::{ signed_in: usable, email: email, models: [] }
+      }
+      Err(_) => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+  }
+  if runtime == "grok" {
+    let probe_env = machine_env_drop(env, ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_AUTH", "GROK_AUTH_PATH"])
+    probe_env.set("GROK_DISABLE_AUTOUPDATER", "1")
+    match run_cli_probe(w, "grok", ["models"], probe_env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(ran) => {
+        let text = ran.stdout + ran.stderr
+        let lower = ascii_lower(text)
+        let ok = ran.exit_code == 0 && !contains_signed_out_phrase(lower)
+        let models = if ok { parse_grok_models(text) } else { [] }
+        let email = if ok { grok_machine_email(w, probe_env) } else { None }
+        return LocalLoginProbe::{ signed_in: ok, email: email, models: models }
+      }
+      None => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+  }
+  if runtime == "devin" {
+    let probe_env = machine_env_drop(env, ["WINDSURF_API_KEY", "DEVIN_API_URL", "DEVIN_WEBAPP_URL"])
+    match run_cli_probe(w, "devin", ["auth", "status"], probe_env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(ran) => {
+        let lower = ascii_lower(ran.stdout + ran.stderr)
+        let ok = ran.exit_code == 0 && !contains_signed_out_phrase(lower)
+        let models = if ok {
+          match run_cli_probe(w, "devin", ["models", "list", "--format", "json"], probe_env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+            Some(listed) if listed.exit_code == 0 => parse_devin_models(listed.stdout)
+            _ => []
+          }
+        } else {
+          []
+        }
+        return LocalLoginProbe::{ signed_in: ok, email: None, models: models }
+      }
+      None => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+  }
+  if runtime == "kiro" {
+    let probe_env = machine_env_drop(env, [])
+    probe_env.set("KIRO_NO_AUTO_UPDATE", "1")
+    probe_env.set("KIRO_DISABLE_TELEMETRY", "1")
+    match run_cli_probe(w, "kiro-cli", ["whoami", "--format", "json"], probe_env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(ran) => {
+        match json::parse(ran.stdout) {
+          Ok(doc) => {
+            let logged = match json_get_field(doc, "loggedIn") {
+              Some(json::JsonValue::JBool(true)) => true
+              _ =>
+              match json_get_field(doc, "email") {
+                Some(json::JsonValue::JStr(s)) if s != "" => true
+                _ => false
+              }
+            }
+            let email = match json_get_field(doc, "email") {
+              Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+              _ => None
+            }
+            let models = if logged {
+              match run_cli_probe(w, "kiro-cli", ["chat", "--list-models", "--format", "json"], probe_env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+                Some(listed) if listed.exit_code == 0 => parse_kiro_listed_models(listed.stdout)
+                _ => []
+              }
+            } else {
+              []
+            }
+            return LocalLoginProbe::{ signed_in: logged, email: email, models: models }
+          }
+          Err(_) => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+        }
+      }
+      None => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+  }
+  if runtime == "agy" {
+    if home == "" {
+      return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+    match run_cli_probe(w, "agy", ["--version"], env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(ran) if ran.exit_code == 0 => {
+        let tok = fs::join(fs::join(fs::join(home, ".gemini"), "antigravity-cli"), "antigravity-oauth-token")
+        return LocalLoginProbe::{ signed_in: non_empty_file_exists(w, tok), email: None, models: [] }
+      }
+      _ => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+  }
+  if runtime == "hermes" {
+    match run_cli_probe(w, "hermes", ["--version"], env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(ran) if ran.exit_code == 0 => {
+        let hh = env_map_get(env, "HERMES_HOME").trim()
+        let dir = if hh != "" { hh } else if home != "" { fs::join(home, ".hermes") } else { "" }
+        if dir == "" {
+          return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+        }
+        let ok = non_empty_file_exists(w, fs::join(dir, "auth.json")) ||
+        non_empty_file_exists(w, fs::join(dir, ".env")) ||
+        non_empty_file_exists(w, fs::join(dir, "config.yaml"))
+        return LocalLoginProbe::{ signed_in: ok, email: None, models: [] }
+      }
+      _ => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+  }
+  if runtime == "dsh" {
+    match run_cli_probe(w, "dsh", ["--version"], env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(ran) if ran.exit_code == 0 => {
+        let dh = env_map_get(env, "DSH_HOME").trim()
+        let dir = if dh != "" { dh } else if home != "" { fs::join(home, ".dsh") } else { "" }
+        if dir == "" {
+          return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+        }
+        return LocalLoginProbe::{ signed_in: non_empty_file_exists(w, fs::join(dir, "auth.json")), email: None, models: [] }
+      }
+      _ => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+  }
+  if runtime == "pi" {
+    match run_cli_probe(w, "pi", ["--version"], env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(ran) if ran.exit_code == 0 => {
+        let ph = env_map_get(env, "PI_CODING_AGENT_DIR").trim()
+        let dir = if ph != "" { ph } else if home != "" { fs::join(fs::join(home, ".pi"), "agent") } else { "" }
+        if dir == "" {
+          return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+        }
+        let ok = non_empty_file_exists(w, fs::join(dir, "auth.json")) ||
+        non_empty_file_exists(w, fs::join(dir, "models.json"))
+        return LocalLoginProbe::{ signed_in: ok, email: None, models: [] }
+      }
+      _ => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+  }
+  if runtime == "cursor" {
+    if home == "" || resolve_command_in_env(w, "cursor", env) is None {
+      return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+    let xdg = env_map_get(env, "XDG_CONFIG_HOME").trim()
+    let cfg_base = if xdg != "" { xdg } else { fs::join(home, ".config") }
+    let ok = non_empty_file_exists(w, fs::join(fs::join(home, ".cursor"), "auth.json")) ||
+    non_empty_file_exists(w, fs::join(fs::join(cfg_base, "cursor"), "auth.json"))
+    return LocalLoginProbe::{ signed_in: ok, email: None, models: [] }
+  }
+  if runtime == "copilot" {
+    if home == "" || resolve_command_in_env(w, "copilot", env) is None {
+      return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+    let xdg = env_map_get(env, "XDG_CONFIG_HOME").trim()
+    let cfg_base = if xdg != "" { xdg } else { fs::join(home, ".config") }
+    let gh_cfg = fs::join(cfg_base, "github-copilot")
+    if non_empty_file_exists(w, fs::join(gh_cfg, "hosts.json")) ||
+    non_empty_file_exists(w, fs::join(gh_cfg, "apps.json")) {
+      return LocalLoginProbe::{ signed_in: true, email: None, models: [] }
+    }
+    match run_cli_probe(w, "gh", ["auth", "token"], env, MACHINE_LOGIN_CLI_TIMEOUT_MS, stop) {
+      Some(ran) if ran.exit_code == 0 && ran.stdout.trim() != "" =>
+      return LocalLoginProbe::{ signed_in: true, email: None, models: [] }
+      _ => return LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+    }
+  }
+  LocalLoginProbe::{ signed_in: false, email: None, models: [] }
+}
+
+/// Public helper for tests/callers probing local CLI login state.
+pub fn detect_local_runtime_signed_in(w : World, cfg : ConnectorConfig, runtime : String) -> Bool {
+  probe_local_runtime_login(w, cfg, runtime, AtomicInt::new(0)).signed_in
+}
+
+fn json_value_to_js_string(v : json::JsonValue) -> String {
+  match v {
+    json::JsonValue::JStr(s) => s
+    json::JsonValue::JInt(n) => n.to_string()
+    json::JsonValue::JFloat(d) => d.to_string()
+    json::JsonValue::JBool(true) => "true"
+    json::JsonValue::JBool(false) => "false"
+    json::JsonValue::JNull => ""
+    other => host_runtime::stringify_ecma_json(other)
+  }
+}
+
+fn ecma_ws_len_at(bytes : Bytes, pos : Int, end : Int) -> Int {
+  if pos >= end {
+    return 0
+  }
+  let b0 = bytes[pos].to_int()
+  if (b0 >= 0x09 && b0 <= 0x0D) || b0 == 0x20 {
+    return 1
+  }
+  if b0 == 0xC2 && pos + 1 < end && bytes[pos + 1].to_int() == 0xA0 {
+    return 2
+  }
+  if pos + 2 < end {
+    let b1 = bytes[pos + 1].to_int()
+    let b2 = bytes[pos + 2].to_int()
+    if b0 == 0xE1 && b1 == 0x9A && b2 == 0x80 {
+      return 3
+    }
+    if b0 == 0xE2 && b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) {
+      return 3
+    }
+    if b0 == 0xE2 && b1 == 0x81 && b2 == 0x9F {
+      return 3
+    }
+    if b0 == 0xE3 && b1 == 0x80 && b2 == 0x80 {
+      return 3
+    }
+    if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
+      return 3
+    }
+  }
+  0
+}
+
+/// Mirror ECMAScript `String.prototype.trim()` (all 25 WhiteSpace + LineTerminator code points:
+/// U+0009..U+000D, U+0020, U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF).
+pub fn ecma_trim_ws(s : String) -> String {
+  let bytes = s.to_bytes()
+  let mut start = 0
+  let mut end = bytes.length()
+  while start < end {
+    let step = ecma_ws_len_at(bytes, start, end)
+    if step == 0 {
+      break
+    }
+    start = start + step
+  }
+  while end > start {
+    if ecma_ws_len_at(bytes, end - 1, end) == 1 {
+      end = end - 1
+    } else if end - start >= 2 && ecma_ws_len_at(bytes, end - 2, end) == 2 {
+      end = end - 2
+    } else if end - start >= 3 && ecma_ws_len_at(bytes, end - 3, end) == 3 {
+      end = end - 3
+    } else {
+      break
+    }
+  }
+  if start == 0 && end == bytes.length() {
+    s
+  } else {
+    s.slice(start, end)
+  }
+}
+
+/// Exact nullish-coalescing extraction mirroring `accounts/sources.ts:86`:
+/// `String(file?.comma?.workspace_id ?? file?.connector?.workspace_id ?? "").trim()`.
+/// Only falls back to `connector.workspace_id` when `comma.workspace_id` is absent or `null`.
+pub fn extract_workspace_id_from_instance_doc(doc : json::JsonValue) -> String {
+  let comma_ws = match json_get_field(doc, "comma") {
+    Some(comma_obj) => json_get_field(comma_obj, "workspace_id")
+    None => None
+  }
+  let chosen = match comma_ws {
+    Some(json::JsonValue::JNull) | None =>
+    match json_get_field(doc, "connector") {
+      Some(conn_obj) => json_get_field(conn_obj, "workspace_id")
+      None => None
+    }
+    Some(v) => Some(v)
+  }
+  match chosen {
+    Some(json::JsonValue::JNull) | None => ""
+    Some(v) => ecma_trim_ws(json_value_to_js_string(v))
+  }
+}
+
+/// Resolve workspace id by reading `cfg.config_path` fresh with `comma.workspace_id ?? connector.workspace_id`
+/// priority (mirroring `systems/station/src/accounts/sources.ts:84-87,103-107`, P1-06).
+pub fn resolve_workspace_for_account_source(w : World, cfg : ConnectorConfig) -> String {
+  let p = cfg.config_path.trim()
+  if p != "" {
+    match fs::read_to_string(w, p) {
+      Ok(raw) =>
+      match json::parse(raw) {
+        Ok(doc) => return extract_workspace_id_from_instance_doc(doc)
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+  }
+  ecma_trim_ws(cfg.device_workspace_id)
+}
+
+fn codex_same_path(a : String, b : String) -> Bool {
+  if fs::is_windows() {
+    ascii_lower(a.replace("\\", "/")) == ascii_lower(b.replace("\\", "/"))
+  } else {
+    a == b
+  }
+}
+
+fn codex_same_file(src : String, dst : String) -> Bool {
+  if codex_same_path(src, dst) {
+    return true
+  }
+  match (station_sys::realpath(src), station_sys::realpath(dst)) {
+    (Some(rs), Some(rd)) if codex_same_path(rs, rd) => return true
+    _ => ()
+  }
+  if !fs::is_windows() {
+    match (claude_lstat_dev_ino_mtime(src), claude_lstat_dev_ino_mtime(dst)) {
+      (Some((ds, _)), Some((dd, _))) if ds == dd && ds != "0:0" => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+let CODEX_AUTH_LINK_LOCK : Mutex[Unit] = Mutex::new(())
+
+fn codex_dst_links_to_src(w : World, src : String, dst : String) -> Bool {
+  match fs::lstat(w, dst) {
+    Ok(dst_st) => {
+      if dst_st.kind == fs::FileKind::Symlink {
+        match (station_sys::realpath(src), station_sys::realpath(dst)) {
+          (Some(rs), Some(rd)) if codex_same_path(rs, rd) => true
+          _ => false
+        }
+      } else {
+        codex_same_file(src, dst)
+      }
+    }
+    Err(_) => false
+  }
+}
+
+/// Ensures `<home_abs>/auth.json` is linked to the machine's `<CODEX_HOME>/auth.json`
+/// (aligned with Node `platform/unix.ts:shareFile` and `platform/windows.ts:shareFile`).
+/// Serializes concurrent launches targeting the same home, protects the source file when
+/// paths alias, preserves an already-valid symlink/hardlink, and fails closed on errors.
+fn link_codex_auth_file(w : World, env : Map[String, String], home_abs : String) -> Result[Unit, String] {
+  station_sys::set_world(w)
+  let codex_home = codex_home_from_env(env)
+  if codex_home == "" {
+    return Err("machine codex home is not configured")
+  }
+  CODEX_AUTH_LINK_LOCK.with_lock(fn(_) {
+    let src = fs::join(codex_home, "auth.json")
+    match fs::stat(w, src) {
+      Ok(st) if st.kind == fs::FileKind::File => ()
+      _ => return Err("machine codex auth.json not found at " + src)
+    }
+    let dst = fs::join(home_abs, "auth.json")
+    // Protect source if codex_home and home_abs resolve to the same directory.
+    match (station_sys::realpath(codex_home), station_sys::realpath(home_abs)) {
+      (Some(rc), Some(rh)) if codex_same_path(rc, rh) => return Ok(())
+      _ => ()
+    }
+    if codex_same_path(src, dst) {
+      return Ok(())
+    }
+    // If dst already exists and is a valid symlink or hardlink to src, reuse it untouched.
+    if codex_dst_links_to_src(w, src, dst) {
+      return Ok(())
+    }
+    if fs::lstat(w, dst) is Ok(_) {
+      match fs::remove_file(w, dst) {
+        Ok(()) => ()
+        Err(e) => {
+          if codex_dst_links_to_src(w, src, dst) {
+            return Ok(())
+          }
+          return Err("remove stale codex auth.json: " + e.to_string())
+        }
+      }
+    }
+    match fs::symlink_file(w, src, dst) {
+      Ok(()) => Ok(())
+      Err(sym_err) => {
+        if codex_dst_links_to_src(w, src, dst) {
+          return Ok(())
+        }
+        match fs::hard_link(w, src, dst) {
+          Ok(()) => Ok(())
+          Err(hl_err) => {
+            if codex_dst_links_to_src(w, src, dst) {
+              return Ok(())
+            }
+            Err("link codex auth.json failed: symlink(" + sym_err.to_string() + "), hard_link(" + hl_err.to_string() + ")")
+          }
+        }
+      }
+    }
+  })
+}
+
+fn write_station_config_doc_atomic(w : World, path : String, doc : json::JsonValue) -> Result[Unit, String] {
+  let dir = dirname_for_platform(path, fs::is_windows())
+  if dir != "" && dir != "." {
+    match fs::create_dir_all(w, dir) {
+      Ok(()) => ()
+      Err(e) => return Err("create config dir: " + e.to_string())
+    }
+  }
+  let body = (host_runtime::stringify_ecma_json(doc) + "\n").to_bytes()
+  match write_atomic_retry_win(w, path, body) {
+    Ok(()) => ()
+    Err(e) => return Err("write station config.json: " + e)
+  }
+  let _ = fs::set_permissions(w, path, 384)
+  Ok(())
+}
+
+pub struct AccountSourceOutcome {
+  pub snapshot : ScopeSnapshot
+  pub result_json : json::JsonValue
+}
+
+/// Execute `account_source` RPC mirroring `connector.ts:1130-1143`, `accounts/index.ts:768-784,837-853`,
+/// and `accounts/sources.ts` (P1-05, P1-06, P1-07).
+pub fn execute_account_source_with_stop(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  stop : AtomicInt,
+  params : json::JsonValue,
+) -> Result[AccountSourceOutcome, String] {
+  if !cfg.device_mode || !has_account_source_for_config(cfg) {
+    return Err("this connection has no Workspace whose account source Salix may set")
+  }
+  match json_get_field(params, "source") {
+    Some(json::JsonValue::JStr(s)) if s == "local" => ()
+    _ => return Err("only the local sign-in can be chosen from Salix")
+  }
+  let raw_rt = json_get_field(params, "runtime")
+  let runtime = match raw_rt {
+    Some(json::JsonValue::JStr(rt)) if is_valid_runtime_kind(rt) => rt
+    _ => return Err("unknown runtime " + js_error_value_str(raw_rt))
+  }
+  let workspace = resolve_workspace_for_account_source(w, cfg)
+  if workspace == "" {
+    return Err("This computer is in no workspace, so its local sign-in cannot be used")
+  }
+  let by = match json_get_field(params, "by") {
+    Some(json::JsonValue::JStr(s)) => truncate_utf16_prefix(s, 256)
+    _ => ""
+  }
+  let config_path = resolve_station_config_path(cfg)
+  let data_dir = resolve_station_data_dir(cfg)
+  if config_path == "" || data_dir == "" {
+    return Err("this connection has no Workspace whose account source Salix may set")
+  }
+
+  let now_ms = clock_now_ms(w)
+  let choice_val = json::JsonValue::JObj([
+    json::field("source", json::JsonValue::JStr("local")),
+    json::field("by", json::JsonValue::JStr(by)),
+    json::field("at", json::JsonValue::JInt(now_ms)),
+  ])
+
+  let persist_res = scope_state.config_lock.with_lock(fn(_) -> Result[Unit, String] {
+    let doc = read_config_doc(w, config_path)?
+    let top_fields = match doc {
+      json::JsonValue::JObj(entries) => entries
+      _ => []
+    }
+    let existing_sources = match json_get_field(doc, "accountSources") {
+      Some(json::JsonValue::JObj(entries)) => entries
+      _ => []
+    }
+    let existing_ws = match json_get_field(json::JsonValue::JObj(existing_sources), workspace) {
+      Some(json::JsonValue::JObj(entries)) => entries
+      _ => []
+    }
+    let merged_ws = upsert_json_fields(existing_ws, [json::field(runtime, choice_val)])
+    let merged_sources = upsert_json_fields(
+      existing_sources,
+      [json::field(workspace, json::JsonValue::JObj(merged_ws))],
+    )
+    let merged_top = upsert_json_fields(
+      top_fields,
+      [json::field("accountSources", json::JsonValue::JObj(merged_sources))],
+    )
+    write_station_config_doc_atomic(w, config_path, json::JsonValue::JObj(merged_top))
+  })
+  match persist_res {
+    Ok(()) => ()
+    Err(e) => return Err(e)
+  }
+
+  let probe = probe_local_runtime_login(w, cfg, runtime, stop)
+  if probe.signed_in {
+    let machine_id = "machine-" + runtime
+    let home_rel = "homes/" + machine_id
+    let home_abs = fs::join(data_dir, home_rel)
+    let profile_name = match probe.email {
+      Some(em) if em != "" => em + " (local)"
+      _ => "Local " + runtime_display_name(runtime)
+    }
+    let env = build_merged_cfg_env(w, cfg)
+    let save_res = scope_state.config_lock.with_lock(fn(_) -> Result[Unit, String] {
+      let doc = read_config_doc(w, config_path)?
+      let top_fields = match doc {
+        json::JsonValue::JObj(entries) => entries
+        _ => []
+      }
+      let profiles : Array[json::JsonValue] = []
+      let mut found_idx = -1
+      match json_get_field(doc, "profiles") {
+        Some(json::JsonValue::JArr(arr)) => {
+          let mut idx = 0
+          for p in arr {
+            match json_get_field(p, "id") {
+              Some(json::JsonValue::JStr(id)) if id == machine_id => found_idx = idx
+              _ => ()
+            }
+            profiles.push(p)
+            idx = idx + 1
+          }
+        }
+        _ => ()
+      }
+      let mut changed = false
+      if found_idx < 0 {
+        match fs::create_dir_all(w, home_abs) {
+          Ok(()) => {
+            let _ = fs::set_permissions(w, home_abs, 448)
+          }
+          Err(e) => return Err("create machine profile home: " + e.to_string())
+        }
+        if runtime == "codex" {
+          let _ = link_codex_auth_file(w, env, home_abs)
+        }
+        let made_fields : Array[json::JsonField] = [
+          json::field("id", json::JsonValue::JStr(machine_id)),
+          json::field("name", json::JsonValue::JStr(profile_name)),
+          json::field("runtime", json::JsonValue::JStr(runtime)),
+          json::field("credential", json::JsonValue::JStr("machine")),
+          json::field("source", json::JsonValue::JStr(runtime)),
+          json::field("home", json::JsonValue::JStr(home_rel)),
+          json::field("env", json::JsonValue::JObj([])),
+        ]
+        if probe.models.length() > 0 {
+          let mvals : Array[json::JsonValue] = []
+          for m in probe.models {
+            mvals.push(json::JsonValue::JStr(m))
+          }
+          made_fields.push(json::field("models", json::JsonValue::JArr(mvals)))
+        }
+        profiles.push(json::JsonValue::JObj(made_fields))
+        changed = true
+      } else if probe.models.length() > 0 {
+        // Mirror `accounts/index.ts:enableFound`: merge newly discovered models into existing machine profile.
+        let existing_p = profiles[found_idx]
+        let existing_models : Array[String] = []
+        match json_get_field(existing_p, "models") {
+          Some(json::JsonValue::JArr(arr)) => {
+            for mv in arr {
+              match mv {
+                json::JsonValue::JStr(s) => existing_models.push(s)
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        let mut added_any = false
+        for m in probe.models {
+          if !arr_contains_str(existing_models, m) {
+            existing_models.push(m)
+            added_any = true
+          }
+        }
+        if added_any {
+          let mvals : Array[json::JsonValue] = []
+          for m in existing_models {
+            mvals.push(json::JsonValue::JStr(m))
+          }
+          let pfields = match existing_p {
+            json::JsonValue::JObj(es) => es
+            _ => []
+          }
+          profiles[found_idx] = json::JsonValue::JObj(
+            upsert_json_fields(pfields, [json::field("models", json::JsonValue::JArr(mvals))]),
+          )
+          changed = true
+        }
+      }
+      if changed {
+        let merged_doc = json::JsonValue::JObj(
+          upsert_json_fields(top_fields, [json::field("profiles", json::JsonValue::JArr(profiles))]),
+        )
+        check_station_config(merged_doc)?
+        write_station_config_doc_atomic(w, config_path, merged_doc)?
+      }
+      Ok(())
+    })
+    match save_res {
+      Ok(()) => ()
+      Err(e) => return Err(e)
+    }
+  }
+
+  let data_hub = acquire_station_data_hub(data_dir)
+  data_hub.notify_config_changed()
+
+  let updated_snap = scope_state.bump_version()
+  let res = json::JsonValue::JObj([
+    json::field("workspace", json::JsonValue::JStr(workspace)),
+    json::field("runtime", json::JsonValue::JStr(runtime)),
+    json::field("source", json::JsonValue::JStr("local")),
+    json::field("signed_in", json::JsonValue::JBool(probe.signed_in)),
+  ])
+  Ok(AccountSourceOutcome::{ snapshot: updated_snap, result_json: res })
+}
+
+pub fn execute_account_source(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  params : json::JsonValue,
+) -> Result[AccountSourceOutcome, String] {
+  execute_account_source_with_stop(w, cfg, scope_state, AtomicInt::new(0), params)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `station_profiles`
+// ---------------------------------------------------------------------------
+
+/// Validate `^sh-[0-9a-z]{10,40}$` matching `systems/station/src/share/index.ts`.
+pub fn is_valid_share_id(id : String) -> Bool {
+  if !id.starts_with("sh-") {
+    return false
+  }
+  let tail_len = id.length() - 3
+  if tail_len < 10 || tail_len > 40 {
+    return false
+  }
+  let mut i = 3
+  while i < id.length() {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 122)
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_portable_profile_key(k : String) -> Bool {
+  k == "name" ||
+  k == "runtime" ||
+  k == "credential" ||
+  k == "source" ||
+  k == "endpoint" ||
+  k == "protocol" ||
+  k == "key" ||
+  k == "env" ||
+  k == "model" ||
+  k == "models" ||
+  k == "disabled_models" ||
+  k == "background_on_message" ||
+  k == "fast"
+}
+
+/// Sanitize a received profile object matching `systems/station/src/share/index.ts:portable`.
+pub fn sanitize_portable_profile(entries : Array[json::JsonField]) -> Array[json::JsonField] {
+  let kept : Array[json::JsonField] = []
+  let mut cred = ""
+  let mut has_env = false
+  for f in entries {
+    if !is_portable_profile_key(f.key) {
+      continue
+    }
+    if f.key == "credential" {
+      match f.value {
+        json::JsonValue::JStr(s) => {
+          let mapped = if s == "machine" { "subscription" } else { s }
+          cred = mapped
+          kept.push(json::field("credential", json::JsonValue::JStr(mapped)))
+        }
+        other => kept.push(json::field("credential", other))
+      }
+    } else if f.key == "env" {
+      match f.value {
+        json::JsonValue::JNull => ()
+        _ => {
+          has_env = true
+          kept.push(f)
+        }
+      }
+    } else {
+      kept.push(f)
+    }
+  }
+  let out : Array[json::JsonField] = []
+  for f in kept {
+    if f.key == "key" && cred != "api_key" {
+      continue
+    }
+    out.push(f)
+  }
+  if !has_env {
+    out.push(json::field("env", json::JsonValue::JObj([])))
+  }
+  out
+}
+
+fn read_share_state_doc(w : World, path : String) -> Result[json::JsonValue, String] {
+  match fs::read_to_string(w, path) {
+    Ok(raw) =>
+    match json::parse(raw) {
+      Ok(json::JsonValue::JObj(entries)) => Ok(json::JsonValue::JObj(entries))
+      Ok(_) => Ok(json::JsonValue::JObj([]))
+      Err(_) => Ok(json::JsonValue::JObj([]))
+    }
+    Err(e) =>
+    if e.kind == ioerr::ErrorKind::NotFound {
+      Ok(json::JsonValue::JObj([]))
+    } else {
+      Err("read share state.json: " + e.to_string())
+    }
+  }
+}
+
+fn write_share_state_doc_atomic(w : World, path : String, doc : json::JsonValue) -> Result[Unit, String] {
+  let dir = dirname_for_platform(path, fs::is_windows())
+  if dir != "" && dir != "." {
+    match fs::create_dir_all(w, dir) {
+      Ok(()) => ()
+      Err(e) => return Err("create share dir: " + e.to_string())
+    }
+    let _ = fs::set_permissions(w, dir, 448)
+  }
+  let body = (host_runtime::stringify_ecma_json(doc) + "\n").to_bytes()
+  match write_atomic_retry_win(w, path, body) {
+    Ok(()) => ()
+    Err(e) => return Err("write share state.json: " + e)
+  }
+  let _ = fs::set_permissions(w, path, 384)
+  Ok(())
+}
+
+fn extract_share_version(share : json::JsonValue) -> Int64 {
+  match json_get_field(share, "version") {
+    Some(json::JsonValue::JInt(n)) => n
+    Some(json::JsonValue::JFloat(d)) => d.to_int64()
+    _ => 0L
+  }
+}
+
+fn profile_entry_share_id(entry : json::JsonValue) -> String {
+  match json_get_field(entry, "share") {
+    Some(sh) =>
+    match json_get_field(sh, "id") {
+      Some(json::JsonValue::JStr(s)) => s
+      _ => ""
+    }
+    None => ""
+  }
+}
+
+fn profile_entry_is_borrowed(entry : json::JsonValue) -> Bool {
+  match json_get_field(entry, "share") {
+    Some(sh) =>
+    match json_get_field(sh, "borrowed") {
+      Some(json::JsonValue::JBool(true)) => true
+      _ => false
+    }
+    None => false
+  }
+}
+
+pub struct StationProfilesOutcome {
+  pub result_json : json::JsonValue
+  pub metadata_update : Option[ScopeSnapshot]
+}
+
+/// Execute `station_profiles` RPC mirroring `connector.ts:499-505` and `share/index.ts:223-259, 530-585`.
+/// Fixes P0-01 (`hosted/borrowed/moved` preservation), P1-02 (`config.json` written before
+/// `share/state.json`), P1-03 (full `check_station_config` before any FS write), and P1-07
+/// (`task_models` metadata notification on change).
+pub fn execute_station_profiles_with_outcome(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  params : json::JsonValue,
+) -> Result[StationProfilesOutcome, String] {
+  if !takes_profiles_for_config(cfg) {
+    return Err("not a managed runtime station")
+  }
+  let items = match json_get_field(params, "profiles") {
+    Some(json::JsonValue::JArr(arr)) => arr
+    _ => return Err("profiles must be a list")
+  }
+  let data_dir = resolve_station_data_dir(cfg)
+  if data_dir == "" {
+    return Err("not a managed runtime station")
+  }
+  let host = resolve_profile_host_id(cfg)
+  let config_path = resolve_station_config_path(cfg)
+  let state_path = fs::join(fs::join(data_dir, "share"), "state.json")
+  let ws = if cfg.is_desktop_instance { resolve_workspace_for_account_source(w, cfg) } else { "" }
+  let is_workload = cfg.workload_credential != ""
+
+  let res = scope_state.config_lock.with_lock(fn(_) -> Result[Bool, String] {
+    let state_doc = read_share_state_doc(w, state_path)?
+    let state_top_fields = match state_doc {
+      json::JsonValue::JObj(entries) => entries
+      _ => []
+    }
+    let hosted_val = match json_get_field(state_doc, "hosted") {
+      Some(json::JsonValue::JObj(entries)) => json::JsonValue::JObj(entries)
+      _ => json::JsonValue::JObj([])
+    }
+    let moved_val = match json_get_field(state_doc, "moved") {
+      Some(json::JsonValue::JObj(entries)) => json::JsonValue::JObj(entries)
+      _ => json::JsonValue::JObj([])
+    }
+    let borrowed_fields = match json_get_field(state_doc, "borrowed") {
+      Some(json::JsonValue::JObj(entries)) => entries
+      _ => []
+    }
+    let borrowed_map : Map[String, json::JsonValue] = Map::new()
+    let borrowed_order : Array[String] = []
+    for f in borrowed_fields {
+      if borrowed_map.get(f.key) is None {
+        borrowed_order.push(f.key)
+      }
+      borrowed_map.set(f.key, f.value)
+    }
+
+    let cfg_doc = read_config_doc(w, config_path)?
+    let before_models_json = host_runtime::stringify_ecma_json(
+      compute_task_models_from_doc(cfg_doc, is_workload, cfg.is_desktop_instance, host, ws),
+    )
+    let cfg_top_fields = match cfg_doc {
+      json::JsonValue::JObj(entries) => entries
+      _ => []
+    }
+    let profiles : Array[json::JsonValue] = []
+    match json_get_field(cfg_doc, "profiles") {
+      Some(json::JsonValue::JArr(arr)) => {
+        for p in arr {
+          profiles.push(p)
+        }
+      }
+      _ => ()
+    }
+
+    let seen_ids : Map[String, Bool] = Map::new()
+    let dirs_to_create : Array[String] = []
+
+    for item in items {
+      let id = match json_get_field(item, "id") {
+        Some(json::JsonValue::JStr(s)) if is_valid_share_id(s) => s
+        _ => return Err("bad share id")
+      }
+      seen_ids.set(id, true)
+
+      let ver = extract_share_version(item)
+      let mut skip_place = false
+      match borrowed_map.get(id) {
+        Some(had) => {
+          let had_host = match json_get_field(had, "host") {
+            Some(json::JsonValue::JStr(h)) => h
+            _ => ""
+          }
+          if had_host != host {
+            return Err("that share is another station's")
+          }
+          let had_ver = extract_share_version(had)
+          if had_ver == ver {
+            skip_place = true
+          }
+        }
+        None => ()
+      }
+
+      if !skip_place {
+        let raw_profile_fields = match json_get_field(item, "profile") {
+          Some(json::JsonValue::JObj(pfields)) => pfields
+          _ => return Err("the host sent no profile")
+        }
+        let portable = sanitize_portable_profile(raw_profile_fields)
+
+        let mut existing_idx = -1
+        let mut idx = 0
+        while idx < profiles.length() {
+          if profile_entry_share_id(profiles[idx]) == id {
+            existing_idx = idx
+            break
+          }
+          idx = idx + 1
+        }
+        let profile_id = if existing_idx >= 0 {
+          match json_get_field(profiles[existing_idx], "id") {
+            Some(json::JsonValue::JStr(s)) if s != "" => s
+            _ => id
+          }
+        } else {
+          id
+        }
+        let profile_home = if existing_idx >= 0 {
+          match json_get_field(profiles[existing_idx], "home") {
+            Some(json::JsonValue::JStr(s)) if s != "" => s
+            _ => "homes/" + id
+          }
+        } else {
+          "homes/" + id
+        }
+
+        let share_meta : Array[json::JsonField] = [
+          json::field("id", json::JsonValue::JStr(id)),
+          json::field("borrowed", json::JsonValue::JBool(true)),
+          json::field("host", json::JsonValue::JStr(host)),
+        ]
+        match json_get_field(item, "email") {
+          Some(json::JsonValue::JStr(em)) if em != "" => {
+            share_meta.push(json::field("email", json::JsonValue::JStr(em)))
+          }
+          _ => ()
+        }
+
+        let placed_fields = upsert_json_fields(
+          portable,
+          [
+            json::field("id", json::JsonValue::JStr(profile_id)),
+            json::field("home", json::JsonValue::JStr(profile_home)),
+            json::field("share", json::JsonValue::JObj(share_meta)),
+          ],
+        )
+        let placed_val = json::JsonValue::JObj(placed_fields)
+        if existing_idx >= 0 {
+          profiles[existing_idx] = placed_val
+        } else {
+          profiles.push(placed_val)
+        }
+        dirs_to_create.push(fs::join(data_dir, profile_home))
+
+        let share_name = match json_get_field(item, "name") {
+          Some(json::JsonValue::JStr(nm)) if nm != "" => nm
+          _ => id
+        }
+        let borrowed_entry = json::JsonValue::JObj([
+          json::field("version", json::JsonValue::JInt(ver)),
+          json::field("hash", json::JsonValue::JStr("")),
+          json::field("kind", json::JsonValue::JStr("profile")),
+          json::field("name", json::JsonValue::JStr(share_name)),
+          json::field("host", json::JsonValue::JStr(host)),
+          json::field("allow", json::JsonValue::JNull),
+        ])
+        if borrowed_map.get(id) is None {
+          borrowed_order.push(id)
+        }
+        borrowed_map.set(id, borrowed_entry)
+      }
+    }
+
+    // Drop any borrowed shares owned by `host` that are no longer in `items`.
+    let dropped_ids : Map[String, Bool] = Map::new()
+    let next_borrowed_fields : Array[json::JsonField] = []
+    for bid in borrowed_order {
+      match borrowed_map.get(bid) {
+        Some(entry) => {
+          let entry_host = match json_get_field(entry, "host") {
+            Some(json::JsonValue::JStr(h)) => h
+            _ => ""
+          }
+          if entry_host == host && !(seen_ids.get(bid) is Some(true)) {
+            dropped_ids.set(bid, true)
+          } else {
+            next_borrowed_fields.push(json::field(bid, entry))
+          }
+        }
+        None => ()
+      }
+    }
+
+    let final_profiles : Array[json::JsonValue] = []
+    for p in profiles {
+      let sid = profile_entry_share_id(p)
+      if sid != "" && profile_entry_is_borrowed(p) && (dropped_ids.get(sid) is Some(true)) {
+        continue
+      }
+      final_profiles.push(p)
+    }
+
+    let merged_cfg_doc = json::JsonValue::JObj(
+      upsert_json_fields(
+        cfg_top_fields,
+        [json::field("profiles", json::JsonValue::JArr(final_profiles))],
+      ),
+    )
+    // P1-03: Validate merged config BEFORE creating any profile home dir or writing either file.
+    check_station_config(merged_cfg_doc)?
+
+    for home_dir in dirs_to_create {
+      match fs::create_dir_all(w, home_dir) {
+        Ok(()) => {
+          let _ = fs::set_permissions(w, home_dir, 448)
+        }
+        Err(e) => return Err("create profile home dir: " + e.to_string())
+      }
+    }
+
+    // P1-02: Persist `config.json` BEFORE advancing `share/state.json`, so a read-only `<data>`
+    // failure leaves `share/state.json` untouched and same-version retries persist cleanly.
+    write_station_config_doc_atomic(w, config_path, merged_cfg_doc)?
+
+    // P0-01: Preserve Node's `{hosted, borrowed, moved}` schema and any unrelated top-level keys.
+    let next_state_fields = upsert_json_fields(
+      state_top_fields,
+      [
+        json::field("hosted", hosted_val),
+        json::field("borrowed", json::JsonValue::JObj(next_borrowed_fields)),
+        json::field("moved", moved_val),
+      ],
+    )
+    write_share_state_doc_atomic(w, state_path, json::JsonValue::JObj(next_state_fields))?
+
+    let after_models_json = host_runtime::stringify_ecma_json(
+      compute_task_models_from_doc(merged_cfg_doc, is_workload, cfg.is_desktop_instance, host, ws),
+    )
+    Ok(after_models_json != before_models_json)
+  })
+  match res {
+    Ok(models_changed) => {
+      let data_hub = acquire_station_data_hub(data_dir)
+      data_hub.notify_config_changed()
+      let meta_upd = if models_changed {
+        Some(scope_state.bump_version())
+      } else {
+        None
+      }
+      Ok(StationProfilesOutcome::{
+        result_json: json::JsonValue::JObj([json::field("received", json::JsonValue::JBool(true))]),
+        metadata_update: meta_upd,
+      })
+    }
+    Err(e) => Err(e)
+  }
+}
+
+pub fn execute_station_profiles(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  match execute_station_profiles_with_outcome(w, cfg, scope_state, params) {
+    Ok(outcome) => Ok(outcome.result_json)
+    Err(e) => Err(e)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `station_mesh` & `DeviceMeshAdmissions` (P1-08, P1-09)
+// ---------------------------------------------------------------------------
+
+/// Revocation record mirroring `systems/station/src/mesh/credential.ts:11`.
+pub struct MeshRevocation {
+  pub kind : String
+  pub id : String
+  pub at : Int64
+}
+
+/// Parsed Salix mesh admission facts mirroring `systems/station/src/mesh/device-mesh.ts:deviceMeshFacts`.
+/// `workspace_was` is `Option[ImmArray[String]]` (`None` when absent/empty, `Some(prior)` when non-empty),
+/// `grant_keys_json` retains the raw JWK set object JSON while `grant_keys` exposes each JWK entry,
+/// and `revocations` retains `{kind, id, at}` revocation objects.
+pub struct DeviceMeshFacts {
+  pub workspace : String
+  pub workspace_was : Option[ImmArray[String]]
+  pub grant_keys_json : String
+  pub grant_keys : ImmArray[String]
+  pub revocations : ImmArray[MeshRevocation]
+  pub owner : String
+  pub relay_urls : ImmArray[String]
+  pub route_policy : String
+}
+
+fn json_string_array_strict(v : Option[json::JsonValue]) -> ImmArray[String] {
+  let out : Array[String] = []
+  match v {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        match item {
+          json::JsonValue::JStr(s) if s != "" => out.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out.to_imm()
+}
+
+fn parse_workspace_was(v : Option[json::JsonValue]) -> Option[ImmArray[String]] {
+  match v {
+    Some(json::JsonValue::JArr(items)) => {
+      let out : Array[String] = []
+      for item in items {
+        match item {
+          json::JsonValue::JStr(s) if s != "" => out.push(s)
+          _ => ()
+        }
+      }
+      if out.length() > 0 { Some(out.to_imm()) } else { None }
+    }
+    Some(json::JsonValue::JStr(s)) if s != "" => Some([s].to_imm())
+    _ => None
+  }
+}
+
+fn parse_grant_keys(v : Option[json::JsonValue]) -> (String, ImmArray[String]) {
+  match v {
+    None => ("", [].to_imm())
+    Some(json::JsonValue::JNull) => ("", [].to_imm())
+    Some(gv) => {
+      let raw_json = host_runtime::stringify_ecma_json(gv)
+      let out : Array[String] = []
+      match gv {
+        json::JsonValue::JObj(_) =>
+        match json_get_field(gv, "keys") {
+          Some(json::JsonValue::JArr(items)) => {
+            for item in items {
+              out.push(host_runtime::stringify_ecma_json(item))
+            }
+          }
+          _ => ()
+        }
+        json::JsonValue::JArr(items) => {
+          for item in items {
+            match item {
+              json::JsonValue::JStr(s) if s != "" => out.push(s)
+              json::JsonValue::JObj(_) => out.push(host_runtime::stringify_ecma_json(item))
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      (raw_json, out.to_imm())
+    }
+  }
+}
+
+fn parse_mesh_revocations(v : Option[json::JsonValue]) -> ImmArray[MeshRevocation] {
+  let out : Array[MeshRevocation] = []
+  match v {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        match item {
+          json::JsonValue::JObj(_) => {
+            let kind = match json_get_field(item, "kind") {
+              Some(json::JsonValue::JStr(s)) if s != "" => s
+              _ => continue
+            }
+            let id = match json_get_field(item, "id") {
+              Some(json::JsonValue::JStr(s)) if s != "" => s
+              _ => continue
+            }
+            let at = match json_get_field(item, "at") {
+              Some(json::JsonValue::JInt(n)) => n
+              Some(json::JsonValue::JFloat(d)) => d.to_int64()
+              _ => 0L
+            }
+            out.push(MeshRevocation::{ kind: kind, id: id, at: at })
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out.to_imm()
+}
+
+/// Parse raw `mesh` payload into `DeviceMeshFacts`, returning `None` if null or malformed
+/// (`workspace` and `owner` must both be non-empty strings).
+/// Mirrors `systems/station/src/mesh/device-mesh.ts:33-59`.
+pub fn parse_device_mesh_facts(raw : json::JsonValue) -> Option[DeviceMeshFacts] {
+  match raw {
+    json::JsonValue::JObj(_) => ()
+    _ => return None
+  }
+  let workspace = match json_get_field(raw, "workspace") {
+    Some(json::JsonValue::JStr(s)) if s != "" => s
+    _ => return None
+  }
+  let owner = match json_get_field(raw, "owner") {
+    Some(json::JsonValue::JStr(s)) if s != "" => s
+    _ => return None
+  }
+  let workspace_was = parse_workspace_was(json_get_field(raw, "workspace_was"))
+  let (grant_keys_json, grant_keys) = parse_grant_keys(json_get_field(raw, "grant_keys"))
+  let revocations = parse_mesh_revocations(json_get_field(raw, "revocations"))
+  let route_policy = match json_get_field(raw, "route_policy") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  Some(DeviceMeshFacts::{
+    workspace: workspace,
+    workspace_was: workspace_was,
+    grant_keys_json: grant_keys_json,
+    grant_keys: grant_keys,
+    revocations: revocations,
+    owner: owner,
+    relay_urls: json_string_array_strict(json_get_field(raw, "relay_urls")),
+    route_policy: route_policy,
+  })
+}
+
+/// Production consumer of admitted device mesh facts across all connections under one `<data>`
+/// directory, mirroring `systems/station/src/mesh/device-mesh.ts:DeviceMeshAdmissions`.
+pub struct DeviceMeshAdmissions {
+  by_host : Mutex[Map[String, DeviceMeshFacts]]
+}
+
+pub fn device_mesh_admissions_new() -> DeviceMeshAdmissions {
+  DeviceMeshAdmissions::{ by_host: Mutex::new(Map::new()) }
+}
+
+pub fn DeviceMeshAdmissions::set(self : DeviceMeshAdmissions, host : String, facts : DeviceMeshFacts) -> Unit {
+  self.by_host.with_lock(fn(m) { m.set(host, facts) })
+}
+
+pub fn DeviceMeshAdmissions::dropped(self : DeviceMeshAdmissions, host : String) -> Unit {
+  self.by_host.with_lock(fn(m) { m.remove(host) })
+}
+
+pub fn DeviceMeshAdmissions::active(self : DeviceMeshAdmissions) -> Bool {
+  self.by_host.with_lock(fn(m) {
+    let mut any = false
+    for _ in m.keys() {
+      any = true
+      break
+    }
+    any
+  })
+}
+
+pub fn DeviceMeshAdmissions::facts_for_host(self : DeviceMeshAdmissions, host : String) -> Option[DeviceMeshFacts] {
+  self.by_host.with_lock(fn(m) { m.get(host) })
+}
+
+/// Deduplicated union of admitted relay URLs across all admitted hosts.
+pub fn DeviceMeshAdmissions::relays(self : DeviceMeshAdmissions) -> Array[String] {
+  self.by_host.with_lock(fn(m) {
+    let out : Array[String] = []
+    for host in m.keys() {
+      match m.get(host) {
+        Some(facts) => {
+          let mut i = 0
+          while i < facts.relay_urls.length() {
+            let u = facts.relay_urls[i]
+            if !arr_contains_str(out, u) {
+              out.push(u)
+            }
+            i = i + 1
+          }
+        }
+        None => ()
+      }
+    }
+    out
+  })
+}
+
+/// Resolve the admitting host (`"salix:<id>"` or `"salix"`) for a current OR prior workspace ID.
+pub fn DeviceMeshAdmissions::host_of(self : DeviceMeshAdmissions, workspace : String) -> Option[String] {
+  if workspace == "" {
+    return None
+  }
+  self.by_host.with_lock(fn(m) {
+    for host in m.keys() {
+      match m.get(host) {
+        Some(facts) => {
+          if facts.workspace == workspace {
+            return Some(host)
+          }
+          match facts.workspace_was {
+            Some(priors) => {
+              let mut i = 0
+              while i < priors.length() {
+                if priors[i] == workspace {
+                  return Some(host)
+                }
+                i = i + 1
+              }
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+    None
+  })
+}
+
+pub fn DeviceMeshAdmissions::route_policy(self : DeviceMeshAdmissions) -> String {
+  self.by_host.with_lock(fn(m) {
+    for host in m.keys() {
+      match m.get(host) {
+        Some(facts) if facts.route_policy == "relay_only" => return "relay_only"
+        _ => ()
+      }
+    }
+    "direct"
+  })
+}
+
+struct MeshTurnInner {
+  mut current_gen : Option[Int64]
+  mut seq : Double
+  mut told_gen : Option[Int64]
+  admitted : Map[Int64, DeviceMeshFacts]
+}
+
+/// Connection-generation-fenced mesh admission state machine mirroring
+/// `systems/station/src/connector/mesh-turn.ts` and `device-mesh.ts`.
+pub struct MeshTurnState {
+  inner : Mutex[MeshTurnInner]
+  admissions : DeviceMeshAdmissions
+  host : String
+}
+
+pub fn mesh_turn_state_with_admissions(
+  admissions : DeviceMeshAdmissions,
+  host : String,
+) -> MeshTurnState {
+  MeshTurnState::{
+    inner: Mutex::new(
+      MeshTurnInner::{
+        current_gen: None,
+        seq: -1.0,
+        told_gen: None,
+        admitted: Map::new(),
+      },
+    ),
+    admissions: admissions,
+    host: host,
+  }
+}
+
+pub fn mesh_turn_state_new() -> MeshTurnState {
+  mesh_turn_state_with_admissions(device_mesh_admissions_new(), "salix")
+}
+
+pub fn MeshTurnState::admissions(self : MeshTurnState) -> DeviceMeshAdmissions {
+  self.admissions
+}
+
+/// New connection generation opened (`meshConnected`): resets `seq` to `-1` while keeping
+/// any prior generation's admitted facts intact until the new generation speaks or ends.
+pub fn MeshTurnState::begin_connection(self : MeshTurnState, conn_gen : Int64) -> Unit {
+  self.inner.with_lock(fn(st) {
+    st.current_gen = Some(conn_gen)
+    st.seq = -1.0
+  })
+}
+
+/// Connection generation closed: clear `current_gen` if it matches `conn_gen` so late packets
+/// on the closed generation are ignored, while keeping `told_gen` during transient reconnect.
+pub fn MeshTurnState::disconnect_generation(self : MeshTurnState, conn_gen : Int64) -> Unit {
+  self.inner.with_lock(fn(st) {
+    match st.current_gen {
+      Some(g) if g == conn_gen => st.current_gen = None
+      _ => ()
+    }
+  })
+}
+
+/// Deliberate end (`meshEnded`): immediately revoke any admitted facts from `told_gen`
+/// while holding `self.inner` so internal state and shared `admissions` stay strictly ordered (P1-09).
+pub fn MeshTurnState::ended(self : MeshTurnState) -> Unit {
+  self.inner.with_lock(fn(st) {
+    match st.told_gen {
+      Some(g) => {
+        let _ = st.admitted.remove(g)
+        st.told_gen = None
+        self.admissions.dropped(self.host)
+      }
+      None => ()
+    }
+  })
+}
+
+/// Process a `station_mesh` word (`meshHeard`): fenced to `current_gen`, strictly monotonic `seq`.
+/// Updates `self.admissions` under `self.inner` (`MeshTurnState.inner -> DeviceMeshAdmissions.by_host`
+/// leaf lock order) so concurrent calls cannot publish a stale `seq` after a newer one (P1-09).
+pub fn MeshTurnState::heard(
+  self : MeshTurnState,
+  conn_gen : Int64,
+  seq : Double,
+  mesh_val : json::JsonValue,
+  enabled : Bool,
+) -> Unit {
+  self.inner.with_lock(fn(st) {
+    if !enabled {
+      match st.told_gen {
+        Some(g) => {
+          let _ = st.admitted.remove(g)
+          st.told_gen = None
+          self.admissions.dropped(self.host)
+        }
+        None => ()
+      }
+      return
+    }
+    match st.current_gen {
+      Some(cur) if cur == conn_gen => ()
+      _ => return
+    }
+    if seq <= st.seq {
+      return
+    }
+    st.seq = seq
+    match parse_device_mesh_facts(mesh_val) {
+      Some(facts) => {
+        match st.told_gen {
+          Some(prev) if prev != conn_gen => {
+            let _ = st.admitted.remove(prev)
+          }
+          _ => ()
+        }
+        st.told_gen = Some(conn_gen)
+        st.admitted.set(conn_gen, facts)
+        self.admissions.set(self.host, facts)
+      }
+      None => {
+        match st.told_gen {
+          Some(prev) if prev != conn_gen => {
+            let _ = st.admitted.remove(prev)
+          }
+          _ => ()
+        }
+        let _ = st.admitted.remove(conn_gen)
+        st.told_gen = None
+        self.admissions.dropped(self.host)
+      }
+    }
+  })
+}
+
+pub fn MeshTurnState::told_generation(self : MeshTurnState) -> Option[Int64] {
+  self.inner.with_lock(fn(st) { st.told_gen })
+}
+
+pub fn MeshTurnState::current_seq(self : MeshTurnState) -> Double {
+  self.inner.with_lock(fn(st) { st.seq })
+}
+
+pub fn MeshTurnState::active_facts(self : MeshTurnState) -> Option[DeviceMeshFacts] {
+  self.inner.with_lock(fn(st) {
+    match st.told_gen {
+      Some(g) => st.admitted.get(g)
+      None => None
+    }
+  })
+}
+
+/// Execute `station_mesh` RPC with an explicit per-instance `enabled` flag (`snap.device_mode && cfg.device_mesh`).
+/// Mirrors `systems/station/src/connector/connector.ts:638-642` (P1-08).
+pub fn execute_station_mesh_for_flag(
+  mesh_turn : MeshTurnState,
+  enabled : Bool,
+  conn_gen : Int64,
+  params : json::JsonValue,
+) -> json::JsonValue {
+  let seq_opt : Option[Double] = match json_get_field(params, "seq") {
+    Some(json::JsonValue::JInt(n)) => Some(n.to_double())
+    Some(json::JsonValue::JFloat(d)) => if d == d { Some(d) } else { None }
+    _ => None
+  }
+  let mesh_val = match json_get_field(params, "mesh") {
+    Some(v) => v
+    None => json::JsonValue::JNull
+  }
+  match seq_opt {
+    Some(seq) => mesh_turn.heard(conn_gen, seq, mesh_val, enabled)
+    None => ()
+  }
+  json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))])
+}
+
+/// Execute `station_mesh` RPC using `snap.device_mode && snap.device_mesh`.
+pub fn execute_station_mesh(
+  mesh_turn : MeshTurnState,
+  snap : ScopeSnapshot,
+  conn_gen : Int64,
+  params : json::JsonValue,
+) -> json::JsonValue {
+  execute_station_mesh_for_flag(mesh_turn, snap.device_mode && snap.device_mesh, conn_gen, params)
+}

@@ -573,4 +573,70 @@ describe("DeclarativeUiView in a Home tile", () => {
     fireEvent.click(screen.getByRole("button", { name: "Page" }));
     expect(onOpenLink).toHaveBeenCalledWith("https://example.com/");
   });
+
+  it("renders validated https App Logo left of tile title with graceful error fallback and rejects private URLs", () => {
+    const logoUrl =
+      "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/aa/bb/cc/AppIcon.png" as const;
+    const { container, unmount } = render(
+      drawAt(
+        {
+          version: 5,
+          summary: "App Store",
+          view: {
+            type: "surface",
+            title: "App Store",
+            icon: logoUrl,
+            children: [{ type: "metric", value: "42" }],
+          },
+        },
+        "regular"
+      )
+    );
+    const header = container.querySelector("header")!;
+    const img = header.querySelector("img")!;
+    const heading = header.querySelector("h3")!;
+    expect(img).toBeTruthy();
+    expect(img.getAttribute("src")).toBe(logoUrl);
+    expect(img.getAttribute("referrerpolicy")).toBe("no-referrer");
+    expect(img.getAttribute("decoding")).toBe("async");
+    // Logo appears before title in DOM order ([logo] TITLE)
+    expect(
+      img.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+
+    // Error event falls back gracefully without removing the fixed-size icon slot
+    fireEvent.error(img);
+    expect(header.querySelector("img")).toBeNull();
+    expect(header.querySelector('[data-widget-icon-url="fallback"]')).toBeTruthy();
+    unmount();
+
+    // Private, trailing-dot, non-4-part IPv4, and backslash URLs are rejected
+    for (const badIcon of [
+      "https://127.0.0.1/logo.png",
+      "https://localhost./logo.png",
+      "https://foo.local./logo.png",
+      "https://127.1/logo.png",
+      "https://0177.0.0.1/logo.png",
+      "https://0x7f.0.0.1/logo.png",
+      "https://example.com\\@127.0.0.1/logo.png",
+    ] as const) {
+      const { container: badContainer, unmount: unmountBad } = render(
+        drawAt(
+          {
+            version: 5,
+            summary: "Bad",
+            view: {
+              type: "surface",
+              title: "Bad",
+              icon: badIcon,
+              children: [{ type: "text", text: "ok" }],
+            },
+          },
+          "regular"
+        )
+      );
+      expect(badContainer.querySelector("img")).toBeNull();
+      unmountBad();
+    }
+  });
 });

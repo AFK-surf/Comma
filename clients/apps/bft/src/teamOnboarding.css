@@ -1,0 +1,1846 @@
+/*
+ * /onboarding/team: Slack-only setup, five stages on one surface.
+ *
+ * Structure: words sit on the canvas (.to-head, .to-alt); controls sit on one
+ * floating panel (.to-panel) that is only as tall as its content. The rail
+ * (.to-rail) runs from Comma to Slack across both columns, fills as the stages
+ * advance and closes up on S5.
+ *
+ * Desktop (>=1024px): two columns, 352 + 48 + 560.
+ * Tablet (769-1023px): the same parts in one 560px column.
+ * Mobile (<=768px): panels dissolve (display: contents); inset groups sit on
+ * the canvas, the primary action docks to the thumb zone, menus become sheets.
+ *
+ * Stacking (one context, the document's): row controls 2 < dock 10 < top bar 20
+ * < scrim 30 < popover / sheet 40. Nothing between .to-root and a popover may
+ * keep a transform, filter, containment or a forwards-filled animation.
+ */
+.to-root {
+  color-scheme: light;
+
+  /* Surfaces: window < panel < popup, fills are ink at low alpha */
+  --to-window: #f5f5f5;
+  --to-panel: #ffffff;
+  --to-popup: #ffffff;
+  --to-fill: rgb(26 27 30 / 0.045);
+  --to-fill-on: rgb(26 27 30 / 0.075);
+  --to-line: #dfe0e2;
+  --to-line-strong: #c8cacd;
+
+  --to-ink: #1a1b1e;
+  --to-ink-hover: #343538;
+  --to-ink-2: #4a4c50;
+  --to-ink-3: #5b5e63;
+  --to-on-ink: #ffffff;
+  --to-bad: #b42318;
+  --to-bad-wash: color-mix(in srgb, #f04438 8%, transparent);
+  --to-ok: #085d3a;
+
+  /* Hairline, shadows, focus */
+  --to-hair: 0.5px;
+  --to-xs: 0 1px 2px 0 rgb(16 24 40 / 0.05);
+  --to-lift:
+    0 0 0 var(--to-hair) var(--to-line), var(--to-xs),
+    0 12px 24px -12px rgb(16 24 40 / 0.08);
+  --to-float:
+    0 0 0 var(--to-hair) var(--to-line), 0 2px 4px -2px rgb(16 24 40 / 0.06),
+    0 12px 24px -4px rgb(16 24 40 / 0.12);
+  --to-ink-edge: inset 0 1px 0 0 rgb(255 255 255 / 0.12);
+  --to-focus: 0 0 0 1.5px var(--to-ink-3), 0 0 0 4px rgb(152 162 179 / 0.2);
+
+  /* Spacing */
+  --to-s2: 2px;
+  --to-s4: 4px;
+  --to-s6: 6px;
+  --to-s8: 8px;
+  --to-s12: 12px;
+  --to-s16: 16px;
+  --to-s20: 20px;
+  --to-s24: 24px;
+  --to-s28: 28px;
+  --to-s32: 32px;
+  --to-s40: 40px;
+  --to-s48: 48px;
+
+  /* Radii: panel 20 > well / popover 12 > row / button 8 > nested option 6 */
+  --to-r-panel: 20px;
+  --to-r-well: 12px;
+  --to-r-row: 8px;
+  --to-r-opt: 6px;
+  --to-r-xs: 4px;
+  --to-full: 999px;
+
+  /* Type: title / lead / body. Notes share the body size, one ink lighter */
+  --to-t-title: 28px;
+  --to-l-title: 36px;
+  --to-t-lead: 15px;
+  --to-l-lead: 24px;
+  --to-t-body: 13px;
+  --to-l-body: 20px;
+  --to-t-note: 13px;
+  --to-l-note: 20px;
+
+  /* Controls */
+  --to-h-btn: 36px;
+  --to-h-sm: 28px;
+  --to-h-row: 44px;
+  --to-h-well: 48px;
+  --to-icon: 16px;
+  --to-mark: 24px;
+
+  /* Motion: leave faster than enter, press faster than release */
+  --to-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --to-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --to-recoil: cubic-bezier(0.34, 1.36, 0.64, 1);
+  --to-fast: 0.12s;
+  --to-base: 0.2s;
+  --to-slow: 0.4s;
+
+  --to-mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  display: flex;
+  height: 100dvh;
+  flex-direction: column;
+  overflow: hidden auto;
+  background: var(--to-window);
+  color: var(--to-ink);
+  font:
+    450 var(--to-t-body) / var(--to-l-body) "Inter Variable",
+    Inter,
+    "PingFang SC",
+    "Noto Sans CJK SC",
+    "Microsoft YaHei",
+    system-ui,
+    sans-serif;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Dark lifts one step per layer and lights each top edge */
+.to-root[data-theme="dark"] {
+  color-scheme: dark;
+  --to-window: #0f0f10;
+  --to-panel: #18191b;
+  --to-popup: #27282b;
+  --to-fill: rgb(255 255 255 / 0.055);
+  --to-fill-on: rgb(255 255 255 / 0.09);
+  --to-line: #343538;
+  --to-line-strong: #46484d;
+  --to-ink: #f6f6f6;
+  --to-ink-hover: #dfe0e2;
+  --to-ink-2: #d1d1d1;
+  --to-ink-3: #a4a5a9;
+  --to-on-ink: #18191b;
+  --to-bad: #fda29b;
+  --to-bad-wash: color-mix(in srgb, #f04438 13%, transparent);
+  --to-ok: #abefc6;
+  --to-sheen: inset 0 0.5px 0 0 rgb(255 255 255 / 0.1);
+  --to-xs: 0 1px 2px 0 rgb(0 0 0 / 0.32);
+  --to-lift: var(--to-sheen), 0 0 0 var(--to-hair) var(--to-line), var(--to-xs);
+  --to-float:
+    var(--to-sheen), 0 0 0 var(--to-hair) var(--to-line-strong),
+    0 12px 24px -4px rgb(0 0 0 / 0.5);
+  --to-ink-edge: inset 0 0 0 0 transparent;
+}
+
+@media (resolution < 2dppx) {
+  .to-root {
+    --to-hair: 1px;
+  }
+}
+
+.to-root *,
+.to-root *::before,
+.to-root *::after {
+  box-sizing: border-box;
+}
+
+:where(.to-root) :is(h1, h2, p, ul) {
+  margin: 0;
+  padding: 0;
+  font: inherit;
+}
+
+:where(.to-root) ul {
+  list-style: none;
+}
+
+:where(.to-root) :is(b, em, small) {
+  font: inherit;
+}
+
+:where(.to-root) a {
+  color: inherit;
+  text-decoration: none;
+}
+
+:where(.to-root) :is(button, input) {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  outline: none;
+}
+
+:where(.to-root) button {
+  cursor: pointer;
+}
+
+:where(.to-root) :is(button, input):disabled {
+  cursor: default;
+}
+
+.to-root code {
+  font-family: var(--to-mono);
+  letter-spacing: 0;
+}
+
+.to-i,
+.to-logo {
+  display: block;
+  width: var(--to-icon);
+  height: var(--to-icon);
+  flex: none;
+}
+
+.to-i {
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.5;
+}
+
+.to-i-sm {
+  width: 12px;
+  height: 12px;
+}
+
+.to-spin {
+  display: block;
+  width: var(--to-icon);
+  height: var(--to-icon);
+  flex: none;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: to-spin 0.8s steps(48, end) infinite;
+}
+
+@keyframes to-spin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+/* Opacity only and backwards only: see Stacking above */
+@keyframes to-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* ---- Frame ---- */
+.to-bar {
+  display: flex;
+  height: 48px;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--to-s16);
+  padding: 0 var(--to-s12) 0 var(--to-s20);
+}
+
+.to-org {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--to-ink-2);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.to-app {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  padding: 0 var(--to-s32) var(--to-s48);
+}
+
+.to-app > .bft-flash {
+  max-width: 960px;
+  padding: var(--to-s8) 0 0;
+}
+
+.to-root .bft-flash-notice {
+  color: var(--to-ink-2);
+}
+
+.to-stage {
+  display: grid;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  padding-top: clamp(32px, 22dvh, 240px);
+  grid-template:
+    "rail rail" auto
+    "head work" auto
+    "alt work" 1fr / 352px minmax(0, 1fr);
+  column-gap: var(--to-s48);
+}
+
+/* System states: no panel to balance, so one narrow column */
+.to-stage[data-solo] {
+  max-width: 440px;
+  grid-template:
+    "rail" auto
+    "head" auto
+    "work" auto
+    "alt" auto / minmax(0, 1fr);
+}
+
+/* A quick load never flashes its placeholder */
+.to-stage[aria-busy="true"] {
+  animation: to-fade var(--to-base) var(--to-out) 0.25s backwards;
+}
+
+.to-in {
+  animation: to-fade var(--to-base) var(--to-out) backwards;
+}
+
+/* ---- Rail: Comma to Slack ---- */
+.to-rail {
+  position: relative;
+  display: flex;
+  height: var(--to-h-sm);
+  align-items: center;
+  grid-area: rail;
+  margin-bottom: var(--to-s32);
+}
+
+.to-rail > .to-logo,
+.to-rail-end > .to-logo {
+  width: var(--to-mark);
+  height: var(--to-mark);
+}
+
+.to-rail-line {
+  position: absolute;
+  inset: calc(50% - 1px) 0 auto calc(var(--to-mark) + var(--to-s12));
+  height: 2px;
+  overflow: hidden;
+  border-radius: var(--to-full);
+  background: var(--to-line);
+  clip-path: inset(0 0 0 0);
+  transition: clip-path var(--to-slow) var(--to-drawer);
+}
+
+.to-rail-line::after {
+  position: absolute;
+  inset: 0;
+  background: var(--to-ink);
+  content: "";
+  transform: scaleX(var(--to-p, 0));
+  transform-origin: left;
+  transition: transform var(--to-slow) var(--to-drawer);
+}
+
+/* The track is as wide as the rail, so -100% is "all the way to Comma" */
+.to-rail-track {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: none;
+  transition: transform var(--to-slow) var(--to-drawer);
+}
+
+.to-rail-end {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding-left: var(--to-s12);
+  background: var(--to-window);
+  pointer-events: auto;
+}
+
+.to-rail[data-closed] .to-rail-line {
+  clip-path: inset(0 calc(100% - var(--to-s32)) 0 0);
+}
+
+.to-rail[data-closed] .to-rail-track {
+  transform: translateX(
+    calc(-100% + 2 * var(--to-mark) + var(--to-s32) + 2 * var(--to-s12))
+  );
+}
+
+/* S4: the Slack end carries the live connection state */
+.to-status {
+  display: flex;
+  height: var(--to-h-sm);
+  align-items: center;
+  gap: var(--to-s6);
+  border-radius: var(--to-r-row);
+  color: var(--to-ink-2);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color var(--to-fast) var(--to-out);
+}
+
+.to-status .to-logo {
+  width: 20px;
+  height: 20px;
+  color: var(--to-ink);
+}
+
+.to-status[data-tone="bad"] {
+  color: var(--to-bad);
+}
+
+.to-status:focus-visible {
+  box-shadow: var(--to-focus);
+}
+
+/* ---- Words on the canvas ---- */
+/* Title and first panel row share a centre line: 20 + 36/2 = 24 - 8 + 44/2 */
+.to-head {
+  grid-area: head;
+  padding-top: var(--to-s20);
+}
+
+.to-stage[data-solo] .to-head {
+  padding-top: 0;
+}
+
+.to-head h1 {
+  font-size: var(--to-t-title);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: var(--to-l-title);
+  outline: none;
+  text-wrap: balance;
+}
+
+.to-lead {
+  margin-top: var(--to-s8);
+  color: var(--to-ink-2);
+  font-size: var(--to-t-lead);
+  letter-spacing: 0;
+  line-height: var(--to-l-lead);
+  text-wrap: pretty;
+}
+
+.to-alt {
+  display: flex;
+  align-items: flex-start;
+  align-self: start;
+  flex-direction: column;
+  gap: var(--to-s8);
+  grid-area: alt;
+  margin-top: var(--to-s16);
+}
+
+.to-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--to-s4);
+  border-radius: var(--to-r-xs);
+  color: var(--to-ink-2);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--to-line-strong);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  transition:
+    color var(--to-fast) var(--to-out),
+    text-decoration-color var(--to-fast) var(--to-out);
+}
+
+.to-link:focus-visible {
+  box-shadow: var(--to-focus);
+}
+
+.to-note {
+  color: var(--to-ink-3);
+  font-size: var(--to-t-note);
+  line-height: var(--to-l-note);
+}
+
+.to-note code {
+  border-radius: var(--to-r-xs);
+  background: var(--to-fill);
+  padding: var(--to-s2) var(--to-s4);
+  white-space: nowrap;
+}
+
+/* ---- Controls on the panel ---- */
+.to-work {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--to-s12);
+  grid-area: work;
+}
+
+.to-stage[data-solo] .to-work {
+  margin-top: var(--to-s20);
+}
+
+.to-panel {
+  border-radius: var(--to-r-panel);
+  background: var(--to-panel);
+  box-shadow: var(--to-lift);
+}
+
+.to-body {
+  padding: var(--to-s24) var(--to-s28) 0;
+}
+
+.to-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--to-s12);
+  padding: var(--to-s20) var(--to-s28) var(--to-s28);
+}
+
+.to-stage[data-solo] .to-foot {
+  padding: 0;
+}
+
+/* S4 only: a long list scrolls with the page and the action stays in view */
+.to-foot[data-dock] {
+  position: sticky;
+  z-index: 10;
+  bottom: 0;
+  border-radius: 0 0 var(--to-r-panel) var(--to-r-panel);
+  background: var(--to-panel);
+}
+
+/* ---- Buttons: icon side is 3/4 of the text side ---- */
+.to-btn {
+  position: relative;
+  display: inline-flex;
+  height: var(--to-h-btn);
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--to-s6);
+  border-radius: var(--to-r-row);
+  padding: 0 var(--to-s16);
+  font-weight: 500;
+  touch-action: manipulation;
+  transition:
+    background-color var(--to-fast) var(--to-out),
+    color var(--to-fast) var(--to-out),
+    box-shadow var(--to-fast) var(--to-out),
+    transform 0.15s var(--to-recoil);
+  user-select: none;
+  white-space: nowrap;
+}
+
+.to-btn.to-li {
+  padding-left: var(--to-s12);
+}
+
+.to-btn.to-ri {
+  padding-right: var(--to-s12);
+}
+
+.to-btn.to-sm {
+  height: var(--to-h-sm);
+  padding: 0 var(--to-s12);
+}
+
+.to-btn.to-ic {
+  width: var(--to-h-sm);
+  height: var(--to-h-sm);
+  padding: 0;
+}
+
+.to-btn:active:not(:disabled) {
+  transform: scale(0.98);
+  transition-duration: 0.05s;
+}
+
+.to-pri {
+  background: var(--to-ink);
+  box-shadow: var(--to-ink-edge), var(--to-xs);
+  color: var(--to-on-ink);
+}
+
+.to-se {
+  background: var(--to-panel);
+  box-shadow:
+    0 0 0 var(--to-hair) var(--to-line-strong),
+    var(--to-xs);
+}
+
+.to-root[data-theme="dark"] .to-se {
+  background: var(--to-popup);
+  box-shadow:
+    var(--to-sheen),
+    0 0 0 var(--to-hair) var(--to-line-strong),
+    var(--to-xs);
+}
+
+.to-gh {
+  color: var(--to-ink-2);
+}
+
+.to-btn:disabled {
+  background: var(--to-fill);
+  box-shadow: none;
+  color: var(--to-ink-3);
+}
+
+.to-btn.to-gh:disabled {
+  background: none;
+}
+
+.to-root .to-btn:focus-visible {
+  box-shadow: var(--to-focus);
+}
+
+/* ---- S1a / S1b: bot name + one-time code ---- */
+.to-body:last-child {
+  padding-bottom: var(--to-s28);
+}
+
+.to-label {
+  display: block;
+  margin-bottom: var(--to-s8);
+  font-weight: 500;
+  line-height: 24px;
+}
+
+.to-well {
+  display: flex;
+  height: var(--to-h-well);
+  align-items: center;
+  gap: var(--to-s8);
+  border-radius: var(--to-r-well);
+  background: var(--to-fill);
+  padding: 0 var(--to-s12) 0 var(--to-s16);
+  transition:
+    background-color var(--to-fast) var(--to-out),
+    box-shadow var(--to-fast) var(--to-out);
+}
+
+.to-well input {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  flex: 1;
+  text-overflow: ellipsis;
+}
+
+.to-token input,
+.to-cred input {
+  font-family: var(--to-mono);
+  letter-spacing: 0;
+}
+
+.to-well input::placeholder,
+.to-cred input::placeholder {
+  color: var(--to-ink-3);
+  font-family: Inter, system-ui, sans-serif;
+  opacity: 0.8;
+}
+
+.to-well:has(input:focus) {
+  box-shadow: var(--to-focus);
+}
+
+.to-well[data-s="bad"] {
+  background: var(--to-bad-wash);
+}
+
+/* One slot under the well: the promise, or the error in its place */
+.to-slot {
+  min-height: var(--to-l-note);
+  margin-top: var(--to-s8);
+}
+
+/* ---- Message: note or error, icon on the first line ---- */
+.to-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--to-s6);
+  color: var(--to-ink-2);
+  font-size: var(--to-t-note);
+  line-height: var(--to-l-note);
+}
+
+.to-msg[data-tone="bad"] {
+  color: var(--to-bad);
+}
+
+.to-msg > .to-i {
+  margin-top: calc((var(--to-l-note) - var(--to-icon)) / 2);
+}
+
+.to-msg > span {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.to-msg :is(a, button) {
+  flex: none;
+  border-radius: var(--to-r-xs);
+  color: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.to-msg :is(a, button):focus-visible {
+  box-shadow: var(--to-focus);
+}
+
+.to-msg button:disabled {
+  text-decoration: none;
+}
+
+.to-msg:not(.to-slot > *) {
+  margin-top: var(--to-s16);
+}
+
+.to-body > .to-msg:first-child {
+  margin-top: 0;
+}
+
+.to-stage[data-solo] .to-work > .to-msg {
+  margin: 0 0 var(--to-s8);
+}
+
+/* ---- Rows: one ledger for credentials, scopes, channels and tools ---- */
+.to-group {
+  margin: calc(-1 * var(--to-s8)) calc(-1 * var(--to-s12)) 0;
+}
+
+.to-row,
+.to-cred {
+  position: relative;
+  display: grid;
+  min-height: var(--to-h-row);
+  align-items: center;
+  border-radius: var(--to-r-row);
+  column-gap: var(--to-s8);
+  grid-template-columns: var(--to-icon) minmax(0, 1fr) auto;
+  padding: 0 var(--to-s12);
+}
+
+/* Hairline between ledger rows, starting at the text; none first or last */
+.to-ledger > * {
+  position: relative;
+}
+
+.to-ledger > * + *::before {
+  position: absolute;
+  height: var(--to-hair);
+  background: var(--to-line);
+  content: "";
+  inset: 0 var(--to-s12) auto;
+}
+
+.to-row > .to-i {
+  color: var(--to-ink-3);
+}
+
+.to-row[data-s="ok"] > .to-i {
+  color: var(--to-ok);
+}
+
+.to-row[data-s="bad"] > .to-i,
+.to-row[data-s="bad"] > .to-value {
+  color: var(--to-bad);
+}
+
+.to-row > .to-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.to-name b {
+  display: block;
+  font-weight: 500;
+}
+
+.to-name small {
+  display: block;
+  color: var(--to-ink-3);
+  font-size: var(--to-t-note);
+  line-height: var(--to-l-note);
+}
+
+.to-row:has(small) {
+  padding-block: var(--to-s8);
+}
+
+.to-value {
+  color: var(--to-ink-3);
+  white-space: nowrap;
+}
+
+/* Label and value, no icon */
+.to-row[data-pair] {
+  grid-template-columns: 112px minmax(0, 1fr);
+  padding-block: var(--to-s8);
+}
+
+.to-row[data-pair] > :first-child {
+  color: var(--to-ink-3);
+}
+
+.to-row[data-pair] > :last-child {
+  overflow-wrap: anywhere;
+}
+
+/* A whole row that is a button */
+.to-row-btn {
+  width: 100%;
+  color: var(--to-ink-2);
+  font-weight: 500;
+  text-align: left;
+  transition: background-color var(--to-fast) var(--to-out);
+}
+
+.to-row-btn:focus-visible {
+  box-shadow: var(--to-focus);
+}
+
+.to-row-btn > .to-i-sm {
+  transition: rotate var(--to-base) var(--to-out);
+}
+
+.to-row-btn[aria-expanded="true"] > .to-i-sm {
+  rotate: 0.5turn;
+}
+
+.to-fold-btn {
+  grid-template-columns: minmax(0, 1fr) auto 12px;
+}
+
+/* ---- S2b: four credentials ---- */
+.to-cred {
+  min-height: var(--to-h-well);
+  cursor: text;
+  grid-template-columns: 112px minmax(0, 1fr) var(--to-icon);
+  transition: background-color var(--to-fast) var(--to-out);
+}
+
+.to-cred > b {
+  font-weight: 500;
+}
+
+.to-cred > input {
+  width: 100%;
+  min-width: 0;
+  height: var(--to-h-well);
+  text-overflow: ellipsis;
+}
+
+.to-cred > input:read-only {
+  color: var(--to-ink-3);
+}
+
+.to-cred > .to-i {
+  color: var(--to-ink-3);
+  opacity: 0;
+  transition: opacity var(--to-fast) var(--to-out);
+}
+
+.to-cred:is([data-s="ok"], [data-s="bad"]) > .to-i {
+  opacity: 1;
+}
+
+.to-cred > small {
+  color: var(--to-ink-3);
+  font-size: var(--to-t-note);
+  grid-column: 2 / -1;
+  line-height: var(--to-l-note);
+  padding-bottom: var(--to-s12);
+}
+
+.to-cred > small:empty {
+  display: none;
+}
+
+.to-cred[data-s="bad"] > :is(.to-i, small) {
+  color: var(--to-bad);
+}
+
+.to-cred:focus-within {
+  background: var(--to-fill);
+}
+
+.to-cred:focus-within::before,
+.to-cred:focus-within + *::before {
+  opacity: 0;
+}
+
+/* ---- S4: channels ---- */
+.to-find {
+  height: var(--to-h-btn);
+  margin-bottom: var(--to-s20);
+  border-radius: var(--to-r-row);
+  color: var(--to-ink-3);
+  padding: 0 var(--to-s12) 0 var(--to-s8);
+}
+
+.to-find input {
+  color: var(--to-ink);
+}
+
+.to-chs {
+  display: grid;
+  gap: var(--to-s2);
+}
+
+.to-ch {
+  position: relative;
+  display: grid;
+  min-height: var(--to-h-row);
+  align-items: center;
+  border-radius: var(--to-r-row);
+  column-gap: var(--to-s8);
+  grid-template:
+    "box glyph name tail" auto / var(--to-icon) var(--to-icon) minmax(0, 1fr)
+    auto;
+  padding: 0 var(--to-s12);
+  transition: background-color var(--to-fast) var(--to-out);
+}
+
+.to-ch[data-on="true"] {
+  background: var(--to-fill-on);
+}
+
+.to-hit {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  appearance: none;
+  border-radius: inherit;
+  cursor: pointer;
+  inset: 0;
+}
+
+.to-hit:focus-visible {
+  box-shadow: var(--to-focus);
+}
+
+.to-box {
+  display: grid;
+  width: var(--to-icon);
+  height: var(--to-icon);
+  border-radius: var(--to-r-xs);
+  box-shadow: inset 0 0 0 1px var(--to-line-strong);
+  color: var(--to-on-ink);
+  grid-area: box;
+  place-items: center;
+  transition:
+    background-color var(--to-fast) var(--to-out),
+    box-shadow var(--to-fast) var(--to-out);
+}
+
+.to-box .to-i {
+  opacity: 0;
+  scale: 0.8;
+  transition:
+    opacity var(--to-fast) var(--to-out),
+    scale var(--to-fast) var(--to-recoil);
+}
+
+.to-ch[data-on="true"] .to-box {
+  background: var(--to-ink);
+  box-shadow: none;
+}
+
+.to-ch[data-on="true"] .to-box .to-i {
+  opacity: 1;
+  scale: 1;
+}
+
+.to-glyph {
+  display: grid;
+  color: var(--to-ink-3);
+  grid-area: glyph;
+}
+
+.to-glyph > .to-i {
+  grid-area: 1 / 1;
+}
+
+/* Mobile only: the hash itself turns into the check, and + says "add" */
+.to-glyph > .to-i + .to-i,
+.to-add {
+  display: none;
+}
+
+.to-add {
+  pointer-events: none;
+}
+
+.to-cn {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: var(--to-s8);
+  grid-area: name;
+}
+
+.to-cn b {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.to-cn small {
+  flex: none;
+  color: var(--to-ink-3);
+  font-size: var(--to-t-note);
+}
+
+.to-ch[data-member="true"] b {
+  color: var(--to-ink-3);
+}
+
+.to-tail {
+  position: relative;
+  display: flex;
+  align-items: center;
+  color: var(--to-ink-3);
+  grid-area: tail;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.to-mode,
+.to-lock {
+  display: flex;
+  height: var(--to-h-sm);
+  align-items: center;
+  gap: var(--to-s4);
+  font-weight: 500;
+}
+
+/* Above .to-hit, so the menu never toggles the row */
+.to-mode {
+  position: relative;
+  z-index: 2;
+  margin-right: calc(-1 * var(--to-s6));
+  border-radius: var(--to-r-opt);
+  color: var(--to-ink-2);
+  padding: 0 var(--to-s6) 0 var(--to-s8);
+  pointer-events: auto;
+  transition: background-color var(--to-fast) var(--to-out);
+}
+
+.to-mode:focus-visible {
+  box-shadow: var(--to-focus);
+}
+
+.to-list-note {
+  margin-top: var(--to-s12);
+}
+
+/* ---- Popover (desktop) ---- */
+.to-scrim {
+  position: fixed;
+  z-index: 30;
+  width: 100%;
+  height: 100%;
+  cursor: default;
+  inset: 0;
+  pointer-events: auto;
+}
+
+.to-popover {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 4px);
+  right: 0;
+  left: auto;
+  display: block;
+  width: 264px;
+  margin: 0;
+  border: 0;
+  border-radius: var(--to-r-well);
+  animation: to-pop var(--to-fast) var(--to-out) backwards;
+  background: var(--to-popup);
+  box-shadow: var(--to-float);
+  color: var(--to-ink);
+  padding: var(--to-s6);
+  pointer-events: auto;
+  transform-origin: top right;
+  white-space: normal;
+}
+
+@keyframes to-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+/* The last rows open upwards, clear of the panel edge and the dock */
+.to-ch:nth-child(n + 3):nth-last-child(-n + 2) .to-popover {
+  top: auto;
+  bottom: calc(100% + 4px);
+  transform-origin: bottom right;
+}
+
+.to-sheet-title {
+  display: none;
+}
+
+.to-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 500;
+  padding: 0 0 0 var(--to-s8);
+}
+
+.to-gates .to-row {
+  min-height: 32px;
+  padding: 0 var(--to-s8);
+}
+
+.to-opt {
+  display: grid;
+  width: 100%;
+  align-items: start;
+  border-radius: var(--to-r-opt);
+  column-gap: var(--to-s8);
+  grid-template-columns: minmax(0, 1fr) var(--to-icon);
+  padding: var(--to-s6) var(--to-s8);
+  text-align: left;
+  transition: background-color var(--to-fast) var(--to-out);
+}
+
+.to-opt > .to-i {
+  margin-top: var(--to-s2);
+}
+
+.to-opt:focus-visible {
+  box-shadow: var(--to-focus);
+}
+
+/* ---- Diagnosis: all four checks, folded ---- */
+.to-fold .to-gates {
+  animation: to-fade var(--to-base) var(--to-out) backwards;
+}
+
+.to-fold .to-gates .to-row {
+  min-height: 36px;
+  padding: 0 var(--to-s12);
+}
+
+/* ---- S5: tools, a panel of their own ---- */
+.to-tools {
+  --to-r-row: 12px;
+  margin: 0;
+  padding: var(--to-s8);
+}
+
+.to-tools .to-row {
+  padding-inline: var(--to-s20);
+}
+
+.to-tools > li + li::before {
+  inset-inline: var(--to-s20);
+}
+
+.to-tools > ul {
+  animation: to-fade var(--to-base) var(--to-out) backwards;
+}
+
+.to-row > .to-logo {
+  align-self: start;
+  margin-top: var(--to-s2);
+}
+
+.to-ok {
+  display: flex;
+  align-items: center;
+  gap: var(--to-s4);
+  color: var(--to-ink-2);
+}
+
+.to-ok .to-i {
+  color: var(--to-ok);
+}
+
+/* ---- Hover, where a pointer can hover ---- */
+@media (hover: hover) {
+  .to-pri:hover:not(:disabled) {
+    background: var(--to-ink-hover);
+  }
+  .to-se:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--to-panel), var(--to-ink) 4%);
+  }
+  .to-root[data-theme="dark"] .to-se:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--to-popup), var(--to-ink) 6%);
+  }
+  .to-gh:hover:not(:disabled),
+  .to-row-btn:hover,
+  .to-opt:hover,
+  .to-ch:not([data-on="true"], [data-member="true"]):hover {
+    background: var(--to-fill);
+  }
+  .to-mode:hover:not(:disabled) {
+    background: var(--to-fill-on);
+    color: var(--to-ink);
+  }
+  .to-link:hover {
+    color: var(--to-ink);
+    text-decoration-color: currentColor;
+  }
+  button.to-status:hover {
+    color: var(--to-ink);
+  }
+  button.to-status[data-tone="bad"]:hover {
+    color: var(--to-bad);
+  }
+}
+
+/* ---- Tablet: the same parts, one column ---- */
+@media (max-width: 1023px) {
+  .to-stage {
+    max-width: 560px;
+    grid-template:
+      "rail" auto
+      "head" auto
+      "work" auto
+      "alt" auto / minmax(0, 1fr);
+    padding-top: var(--to-s40);
+  }
+  .to-head {
+    padding-top: 0;
+  }
+  .to-work {
+    margin-top: var(--to-s24);
+  }
+  .to-alt {
+    margin-top: var(--to-s20);
+  }
+}
+
+/* ---- Mobile: inset groups on the canvas, thumb-zone dock, sheets ---- */
+@media (max-width: 768px) {
+  .to-root {
+    --to-r-panel: 24px;
+    --to-r-well: 16px;
+    --to-r-row: 16px;
+    --to-r-opt: 12px;
+    --to-l-title: 34px;
+    --to-t-lead: 16px;
+    --to-t-body: 16px;
+    --to-l-body: 22px;
+    --to-t-note: 14px;
+    --to-h-btn: 52px;
+    --to-h-sm: 36px;
+    --to-h-row: 56px;
+    --to-h-well: 52px;
+    --to-icon: 20px;
+    --to-lift: 0 0 0 var(--to-hair) rgb(16 24 40 / 0.06), var(--to-xs);
+  }
+
+  .to-root[data-theme="dark"] {
+    --to-lift: var(--to-sheen), var(--to-xs);
+  }
+
+  .to-bar {
+    position: sticky;
+    z-index: 20;
+    top: 0;
+    height: 52px;
+    background: var(--to-window);
+    padding: 0 var(--to-s8) 0 var(--to-s20);
+  }
+
+  .to-app {
+    padding: 0 var(--to-s16) max(env(safe-area-inset-bottom), var(--to-s16));
+  }
+
+  .to-stage,
+  .to-stage[data-solo] {
+    display: flex;
+    max-width: none;
+    flex: 1;
+    flex-direction: column;
+    padding-top: var(--to-s12);
+  }
+
+  .to-rail,
+  .to-head,
+  .to-alt {
+    margin-inline: var(--to-s4);
+  }
+
+  .to-rail {
+    margin-bottom: var(--to-s20);
+  }
+
+  .to-work,
+  .to-stage[data-solo] .to-work {
+    flex: 1 0 auto;
+    gap: var(--to-s16);
+    margin-top: var(--to-s24);
+  }
+
+  /* Nothing docked: what follows the buttons stays right under them */
+  .to-work:not(:has(> .to-panel > .to-foot[data-dock])) {
+    flex: none;
+  }
+
+  /* No boxes in boxes: the panel goes, its groups stay */
+  .to-panel,
+  .to-body {
+    display: contents;
+  }
+
+  .to-group {
+    margin: 0;
+    border-radius: var(--to-r-panel);
+    background: var(--to-panel);
+    box-shadow: var(--to-lift);
+    padding: var(--to-s8);
+  }
+
+  .to-foot,
+  .to-stage[data-solo] .to-foot {
+    align-items: stretch;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    gap: var(--to-s8);
+    order: 1;
+    padding: 0;
+  }
+
+  /* Stages with no text field: the action waits under the thumb */
+  .to-foot[data-dock] {
+    bottom: max(env(safe-area-inset-bottom), var(--to-s16));
+    margin-top: auto;
+    border-radius: 0;
+    background: none;
+  }
+
+  .to-foot[data-dock]::before {
+    position: absolute;
+    background: linear-gradient(
+      to top,
+      var(--to-window) 72%,
+      color-mix(in srgb, var(--to-window) 74%, transparent) 82%,
+      color-mix(in srgb, var(--to-window) 26%, transparent) 93%,
+      transparent
+    );
+    content: "";
+    inset: calc(-1 * var(--to-s24)) calc(-1 * var(--to-s16)) calc(-1 * var(--to-s16));
+    pointer-events: none;
+  }
+
+  /* The other way follows the buttons, not the title */
+  .to-alt {
+    align-items: center;
+    align-self: stretch;
+    gap: 0;
+    margin-top: var(--to-s8);
+  }
+
+  .to-link {
+    min-height: 44px;
+    text-decoration: none;
+  }
+
+  .to-btn {
+    border-radius: var(--to-full);
+    padding: 0 var(--to-s20);
+    font-size: 16px;
+  }
+
+  .to-btn.to-li {
+    padding-left: var(--to-s16);
+  }
+
+  .to-btn.to-ri {
+    padding-right: var(--to-s16);
+  }
+
+  .to-btn.to-sm {
+    padding: 0 var(--to-s16);
+    font-size: 15px;
+  }
+
+  .to-btn.to-ic {
+    width: 44px;
+    height: 44px;
+  }
+
+  .to-btn.to-sm::after,
+  .to-mode::after,
+  button.to-status::after {
+    position: absolute;
+    content: "";
+    inset: calc(-1 * var(--to-s4));
+  }
+
+  .to-msg :is(a, button)::after {
+    position: absolute;
+    content: "";
+    inset: calc(-1 * var(--to-s12));
+  }
+
+  button.to-status,
+  .to-msg :is(a, button) {
+    position: relative;
+  }
+
+  /* Pressed stands in for hover */
+  .to-ch:not([data-member="true"]):has(.to-hit:active),
+  .to-row-btn:active,
+  .to-opt:active {
+    background: var(--to-fill-on);
+  }
+
+  .to-label {
+    margin: 0 var(--to-s4) calc(-1 * var(--to-s8));
+  }
+
+  .to-token {
+    background: var(--to-panel);
+    box-shadow: var(--to-lift);
+  }
+
+  .to-token {
+    padding-right: var(--to-s4);
+  }
+
+  .to-token[data-s="bad"] {
+    background:
+      linear-gradient(var(--to-bad-wash), var(--to-bad-wash)), var(--to-panel);
+  }
+
+  .to-slot {
+    margin: calc(-1 * var(--to-s8)) var(--to-s4) 0;
+  }
+
+  .to-msg:not(.to-slot > *) {
+    margin: 0 var(--to-s4);
+  }
+
+  .to-row,
+  .to-cred,
+  .to-ch {
+    column-gap: var(--to-s12);
+  }
+
+  .to-find {
+    height: 44px;
+    margin: 0;
+    border-radius: var(--to-full);
+    background: var(--to-fill);
+  }
+
+  /* No checkbox: the hash becomes the check, + becomes the reply mode */
+  .to-ch {
+    min-height: 60px;
+    grid-template: "glyph name tail" auto / var(--to-icon) minmax(0, 1fr) auto;
+  }
+
+  .to-box {
+    display: none;
+  }
+
+  .to-glyph > .to-i,
+  .to-glyph > .to-i + .to-i {
+    display: block;
+    transition:
+      opacity var(--to-fast) var(--to-out),
+      scale var(--to-fast) var(--to-recoil);
+  }
+
+  .to-ch:not([data-on="true"]) .to-glyph > .to-i + .to-i,
+  .to-ch[data-on="true"] .to-glyph > .to-i:first-child {
+    opacity: 0;
+    scale: 0.8;
+  }
+
+  .to-ch[data-on="true"] .to-glyph {
+    color: var(--to-ink);
+  }
+
+  .to-cn {
+    display: block;
+  }
+
+  .to-cn > * {
+    display: block;
+  }
+
+  .to-cn small {
+    line-height: var(--to-l-note);
+  }
+
+  .to-add {
+    display: block;
+  }
+
+  .to-tail {
+    gap: var(--to-s12);
+    font-size: 15px;
+  }
+
+  .to-list-note {
+    margin: calc(-1 * var(--to-s4)) var(--to-s16) 0;
+  }
+
+  .to-gates .to-row,
+  .to-fold .to-gates .to-row {
+    min-height: 44px;
+    padding: 0 var(--to-s12);
+  }
+
+  /* Popovers become bottom sheets */
+  .to-scrim {
+    animation: to-fade var(--to-base) var(--to-out) backwards;
+    background: rgb(0 0 0 / 0.4);
+  }
+
+  .to-popover,
+  .to-ch:nth-child(n + 3):nth-last-child(-n + 2) .to-popover {
+    position: fixed;
+    top: auto;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    width: 100%;
+    max-height: 80dvh;
+    overflow-y: auto;
+    border-radius: var(--to-r-panel) var(--to-r-panel) 0 0;
+    animation: to-sheet 0.25s var(--to-drawer) backwards;
+    padding: var(--to-s24) var(--to-s12) max(env(safe-area-inset-bottom), var(--to-s24));
+    transform-origin: bottom;
+  }
+
+  @keyframes to-sheet {
+    from {
+      transform: translateY(100%);
+    }
+  }
+
+  .to-popover::before {
+    position: absolute;
+    top: 6px;
+    left: calc(50% - 18px);
+    width: 36px;
+    height: 4px;
+    border-radius: var(--to-full);
+    background: var(--to-line-strong);
+    content: "";
+  }
+
+  .to-sheet-title {
+    display: block;
+    font-weight: 600;
+    padding: 0 var(--to-s12) var(--to-s8);
+  }
+
+  .to-pop-head {
+    font-weight: 600;
+    padding-left: var(--to-s12);
+  }
+
+  .to-opt {
+    min-height: 56px;
+    align-items: center;
+    padding: var(--to-s8) var(--to-s12);
+  }
+
+  .to-opt > .to-i {
+    margin-top: 0;
+  }
+
+  .to-tools {
+    --to-r-row: 16px;
+  }
+
+  .to-tools .to-row {
+    padding-inline: var(--to-s12);
+  }
+
+  .to-tools > li + li::before {
+    inset-inline: var(--to-s12);
+  }
+}
+
+/*
+ * ---- S1a / S1b: the name, then the one-time code ----
+ * S1a  The panel is a nameplate. The name is set in the title's own type on the
+ *      title's own centre line, so the two columns read as a question and its
+ *      answer. Under it, the handle as Slack draws a mention.
+ * S1b  Two places, one code. Slack's mark is where the code comes from, Comma's
+ *      is where it goes: the rail's two ends, stood on end. The ink button is
+ *      whichever step is next.
+ */
+
+/* ---- S1a: nameplate ---- */
+/* 20 + 36/2 = 38: the centre line the title sits on (see .to-head) */
+.to-body.to-id-body {
+  padding-top: var(--to-s20);
+}
+
+.to-id {
+  display: grid;
+  cursor: text;
+  row-gap: var(--to-s8);
+}
+
+/* Bleeds 8px each side so the hover fill clears the glyphs; the text stays on the 28px axis */
+.to-id-name {
+  width: calc(100% + 2 * var(--to-s8));
+  min-width: 0;
+  height: var(--to-l-title);
+  margin-inline: calc(-1 * var(--to-s8));
+  border-radius: var(--to-r-row);
+  caret-color: var(--to-ink);
+  font-size: var(--to-t-title);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: var(--to-l-title);
+  padding-inline: var(--to-s8);
+  text-overflow: ellipsis;
+  transition: background-color var(--to-fast) var(--to-out);
+}
+
+.to-id-name::placeholder {
+  color: var(--to-ink-3);
+  opacity: 0.56;
+}
+
+/* The default name arrives selected: type to replace, Enter to keep. Neutral, not system blue */
+.to-id-name::selection {
+  background: color-mix(in srgb, var(--to-ink) 12%, transparent);
+}
+
+/* The handle, drawn the way Slack draws a mention */
+.to-id-as {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: var(--to-s8);
+  color: var(--to-ink-3);
+  font-size: var(--to-t-note);
+  line-height: var(--to-l-note);
+}
+
+.to-id-as[data-s="fallback"] {
+  color: var(--to-ink-2);
+}
+
+.to-at {
+  max-width: 100%;
+  flex: none;
+  overflow: hidden;
+  border-radius: var(--to-r-opt);
+  background: var(--to-fill-on);
+  color: var(--to-ink);
+  font-weight: 500;
+  padding: 1px var(--to-s6);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.to-id-as > span {
+  min-width: 0;
+}
+
+/* Return-key hint on the primary button: only where there is a keyboard */
+.to-key {
+  opacity: 0.64;
+}
+
+/* ---- S1b: get the code in Slack, bring it back to Comma ---- */
+/* 28 + 20/2 = 38: first line on the title's centre line */
+.to-body.to-ways-body {
+  padding-top: var(--to-s28);
+}
+
+.to-ways {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.to-way {
+  position: relative;
+  display: grid;
+  align-items: start;
+  column-gap: var(--to-s12);
+  grid-template-columns: var(--to-s20) minmax(0, 1fr);
+  row-gap: var(--to-s12);
+}
+
+.to-way + .to-way {
+  margin-top: var(--to-s20);
+  padding-top: var(--to-s20);
+}
+
+/* Hairline between the two places, starting at the text */
+.to-way + .to-way::before {
+  position: absolute;
+  height: var(--to-hair);
+  background: var(--to-line);
+  content: "";
+  inset: 0 0 auto var(--to-s32);
+}
+
+.to-way > .to-logo {
+  width: var(--to-s20);
+  height: var(--to-s20);
+}
+
+.to-way > :not(.to-logo) {
+  min-width: 0;
+  grid-column: 2;
+}
+
+.to-way-say b {
+  display: block;
+  font-weight: 500;
+}
+
+.to-way-say small {
+  display: block;
+  color: var(--to-ink-3);
+  font-size: var(--to-t-note);
+  line-height: var(--to-l-note);
+}
+
+.to-way .to-label {
+  margin: 0;
+  line-height: var(--to-l-body);
+}
+
+.to-way > .to-btn {
+  justify-self: start;
+}
+
+/* 12 row gap - 4 = the usual 8 under a well */
+.to-way .to-slot {
+  margin-top: calc(-1 * var(--to-s4));
+}
+
+/* The error sits one level down, inside the live region; it is still the slot's own line */
+.to-way .to-slot .to-msg {
+  margin: 0;
+}
+
+/* The spinner centres on the first line, as the icons do */
+.to-way .to-msg > .to-spin {
+  margin-top: calc((var(--to-l-note) - var(--to-icon)) / 2);
+}
+
+.to-way-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--to-s12);
+}
+
+/* "Rename" while the bot is being created */
+.to-link:disabled {
+  color: var(--to-ink-3);
+  text-decoration-color: transparent;
+}
+
+@media (hover: hover) {
+  .to-id:hover .to-id-name:not(:focus) {
+    background: var(--to-fill);
+  }
+}
+
+/* ---- Mobile: the nameplate is the one inset group; the two places sit on the canvas ---- */
+@media (max-width: 768px) {
+  .to-id {
+    border-radius: var(--to-r-panel);
+    background: var(--to-panel);
+    box-shadow: var(--to-lift);
+    padding: var(--to-s20);
+    row-gap: var(--to-s12);
+  }
+
+  /* No keyboard to hint at; the button goes back to symmetric sides */
+  .to-key {
+    display: none;
+  }
+
+  .to-btn:has(> .to-key) {
+    padding-right: var(--to-s20);
+  }
+
+  .to-ways {
+    display: grid;
+    gap: var(--to-s28);
+  }
+
+  /* Mark and words share the title's 4px inset; controls run edge to edge */
+  .to-way {
+    column-gap: var(--to-s8);
+    grid-template-columns: var(--to-s24) minmax(0, 1fr);
+  }
+
+  .to-way + .to-way {
+    margin-top: 0;
+    padding-top: 0;
+  }
+
+  .to-way + .to-way::before {
+    display: none;
+  }
+
+  .to-way > .to-logo {
+    margin: 1px 0 0 var(--to-s4);
+  }
+
+  .to-way > :is(.to-way-say, .to-label) {
+    margin-right: var(--to-s4);
+  }
+
+  .to-way > :not(.to-logo, .to-way-say, .to-label) {
+    grid-column: 1 / -1;
+  }
+
+  .to-way > .to-btn {
+    justify-self: stretch;
+  }
+
+  .to-way .to-slot {
+    margin: calc(-1 * var(--to-s4)) var(--to-s4) 0;
+  }
+
+  .to-way-acts {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    gap: var(--to-s8);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .to-root *,
+  .to-root *::before,
+  .to-root *::after {
+    animation-duration: 0.01ms !important;
+    transition-property: opacity, color, background-color !important;
+  }
+}

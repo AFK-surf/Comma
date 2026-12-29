@@ -51,7 +51,8 @@ final class PhoneUsageModel {
     var creditPacks: [NSDictionary] { storePlans("payment") }
     var showPlansSection: Bool { !managedByOrg && (managedElsewhere || provider == "apple" || !subscriptionPlans.isEmpty) }
     var showCreditPacksSection: Bool { !managedByOrg && !creditPacks.isEmpty }
-    var showStoreSection: Bool { !managedByOrg && storePrices != nil && (showPlansSection || showCreditPacksSection || notice != nil) }
+    var showStoreSection: Bool { !managedByOrg && storePrices != nil && (showPlansSection || showCreditPacksSection) }
+    var showRestorePurchases: Bool { !managedByOrg && !managedElsewhere }
 
     private func storePlans(_ mode: String) -> [NSDictionary] {
         guard let storePrices else { return [] }

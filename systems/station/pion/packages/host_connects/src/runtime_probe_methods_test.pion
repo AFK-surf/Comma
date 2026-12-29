@@ -1,0 +1,852 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+
+// Pure deterministic unit tests for Wave S5b `runtime_probe` (`runtime_probe_methods.pion`).
+// Zero calls to wall clocks, sleep, or OS randomness. All temporary paths use `fs::temp_dir(w)`
+// and all JSON-embedded paths are escaped via `host_runtime::stringify_ecma_json`.
+
+fn rp_parse(raw : String) -> json::JsonValue {
+  match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid test JSON: " + e)
+  }
+}
+
+fn rp_ok(r : Result[json::JsonValue, String]) -> json::JsonValue {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("expected Ok, got Err: " + e)
+  }
+}
+
+fn rp_err(r : Result[json::JsonValue, String]) -> String {
+  match r {
+    Ok(v) => panic("expected Err, got Ok: " + host_runtime::stringify_ecma_json(v))
+    Err(e) => e
+  }
+}
+
+test "runtime_probe parameter validation enforces unsupported provider before pair check" {
+  // Invalid provider without identity_material must return "unsupported runtime provider".
+  let inv = runtime_inventory_new()
+  let e_bad = rp_err(
+    execute_runtime_probe_with_deps(
+      inv,
+      rp_parse("{\"provider\":\"nonexistent-provider\"}"),
+      "operator",
+      fn() { 1750000000000L },
+      fn() { [] },
+      fn(_) { panic("must not probe") },
+    ),
+  )
+  assert(e_bad.contains("unsupported runtime provider"), "unexpected bad provider err: " + e_bad)
+
+  let e_gemini = rp_err(
+    execute_runtime_probe_with_deps(
+      inv,
+      rp_parse("{\"provider\":\"gemini\",\"identity_material\":\"/usr/bin/gemini\"}"),
+      "operator",
+      fn() { 1750000000000L },
+      fn() { [] },
+      fn(_) { panic("must not probe") },
+    ),
+  )
+  assert(e_gemini.contains("unsupported runtime provider"), "gemini must be rejected: " + e_gemini)
+
+  // Missing pair: provider without identity_material.
+  let e_only_p = rp_err(
+    execute_runtime_probe_with_deps(
+      inv,
+      rp_parse("{\"provider\":\"codex\"}"),
+      "operator",
+      fn() { 1750000000000L },
+      fn() { [] },
+      fn(_) { panic("must not probe") },
+    ),
+  )
+  assert(e_only_p.contains("must be provided together"), "expected pair error: " + e_only_p)
+
+  // Missing pair: identity_material without provider.
+  let e_only_id = rp_err(
+    execute_runtime_probe_with_deps(
+      inv,
+      rp_parse("{\"identity_material\":\"/usr/local/bin/codex\"}"),
+      "operator",
+      fn() { 1750000000000L },
+      fn() { [] },
+      fn(_) { panic("must not probe") },
+    ),
+  )
+  assert(e_only_id.contains("must be provided together"), "expected pair error: " + e_only_id)
+
+  // Single-target probe for a target absent from inventory must fail closed.
+  let e_absent = rp_err(
+    execute_runtime_probe_with_deps(
+      inv,
+      rp_parse("{\"provider\":\"codex\",\"identity_material\":\"/usr/local/bin/codex\"}"),
+      "operator",
+      fn() { 1750000000000L },
+      fn() { [] },
+      fn(_) { panic("must not probe absent target") },
+    ),
+  )
+  assert(e_absent.contains("not present in the current inventory"), "expected absent error: " + e_absent)
+
+  // Verify all 12 supported providers are accepted by validation.
+  for p in ["codex", "pi", "kimi", "claude", "agy", "grok", "devin", "hermes", "kiro", "dsh", "cursor", "copilot"] {
+    assert(is_supported_runtime_provider(p), "missing supported provider: " + p)
+  }
+}
+
+test "runtime_probe observation shape, inventory caching, stale pruning, and single-target re-probe" {
+  let inv = runtime_inventory_new()
+  let mut fake_now = 1750000000000L
+  let t_claude = RuntimeTarget::{ provider: "claude", identity_material: "/opt/bin/claude" }
+  let t_codex = RuntimeTarget::{ provider: "codex", identity_material: "/opt/bin/codex" }
+
+  let res1 = rp_ok(
+    execute_runtime_probe_with_deps(
+      inv,
+      rp_parse("{}"),
+      "operator",
+      fn() {
+        fake_now = fake_now + 15L
+        fake_now
+      },
+      fn() { [t_codex, t_claude] },
+      fn(target) {
+        if target.provider == "claude" {
+          build_runtime_observation_json(
+            target,
+            "2.1.276 (Claude Code)",
+            None,
+            RuntimeAuth::{ status: "authenticated", mode: "" },
+            1750000000000L,
+          )
+        } else {
+          build_runtime_observation_json(
+            target,
+            "codex-cli 0.162.1",
+            None,
+            RuntimeAuth::{ status: "unauthenticated", mode: "" },
+            1750000000000L,
+          )
+        }
+      },
+    ),
+  )
+
+  match json_get_field(res1, "runtimes") {
+    Some(json::JsonValue::JArr(items)) => {
+      assert(items.length() == 2, "expected 2 runtimes")
+      // Sorted by provider\0identity_material: claude before codex.
+      assert(extract_string_param(items[0], "provider") == "claude", "first must be claude")
+      assert(extract_string_param(items[0], "version") == "2.1.276 (Claude Code)", "claude version")
+      assert(extract_bool_param(items[0], "ready"), "claude ready")
+      assert(extract_bool_param(items[0], "auth_ready"), "claude auth_ready")
+      assert(extract_bool_param(items[0], "native_server_startable"), "claude startable")
+      assert(extract_string_param(items[0], "status") == "available", "claude status")
+      assert(extract_string_param(items[0], "probe_trigger") == "operator", "probe_trigger")
+      assert(json_get_field(items[0], "readiness_issue") is None, "claude has no readiness_issue")
+
+      assert(extract_string_param(items[1], "provider") == "codex", "second must be codex")
+      assert(!extract_bool_param(items[1], "ready"), "codex not ready")
+      assert(!extract_bool_param(items[1], "auth_ready"), "codex not auth_ready")
+      assert(extract_bool_param(items[1], "native_server_startable"), "codex startable")
+      assert(extract_string_param(items[1], "status") == "unavailable", "codex unavailable")
+      assert(extract_string_param(items[1], "readiness_issue") == "authentication_required", "codex auth issue")
+    }
+    _ => panic("missing runtimes array")
+  }
+
+  // Cached snapshot must NOT retain transient probe_trigger / probe_duration_ms.
+  let snap = inv.snapshot_json()
+  assert(snap.length() == 2, "inventory snapshot length")
+  assert(json_get_field(snap[0], "probe_trigger") is None, "cache must not store probe_trigger")
+  assert(json_get_field(snap[0], "kind") is Some(json::JsonValue::JStr("external")), "cache keeps kind=external")
+
+  // Single-target re-probe succeeds for present target and updates cache.
+  let single_params = json::JsonValue::JObj([
+    json::field("provider", json::JsonValue::JStr("codex")),
+    json::field("identity_material", json::JsonValue::JStr("/opt/bin/codex")),
+  ])
+  let res2 = rp_ok(
+    execute_runtime_probe_with_deps(
+      inv,
+      single_params,
+      "operator",
+      fn() { 1750000001000L },
+      fn() { [] },
+      fn(target) {
+        build_runtime_observation_json(
+          target,
+          "codex-cli 0.163.0",
+          None,
+          RuntimeAuth::{ status: "authenticated", mode: "chatgpt" },
+          1750000001000L,
+        )
+      },
+    ),
+  )
+  match json_get_field(res2, "runtimes") {
+    Some(json::JsonValue::JArr(items)) => {
+      assert(items.length() == 1, "single target returns 1 runtime")
+      assert(extract_string_param(items[0], "version") == "codex-cli 0.163.0", "updated version")
+      assert(extract_bool_param(items[0], "ready"), "updated ready")
+      match json_get_field(items[0], "auth") {
+        Some(auth_obj) => assert(extract_string_param(auth_obj, "mode") == "chatgpt", "chatgpt auth mode")
+        None => panic("missing auth object")
+      }
+    }
+    _ => panic("missing runtimes array")
+  }
+
+  // Full probe with only claude discovered drops stale codex from inventory.
+  let res3 = rp_ok(
+    execute_runtime_probe_with_deps(
+      inv,
+      rp_parse("{}"),
+      "operator",
+      fn() { 1750000002000L },
+      fn() { [t_claude] },
+      fn(target) {
+        build_runtime_observation_json(
+          target,
+          "2.1.276 (Claude Code)",
+          None,
+          RuntimeAuth::{ status: "authenticated", mode: "" },
+          1750000002000L,
+        )
+      },
+    ),
+  )
+  match json_get_field(res3, "runtimes") {
+    Some(json::JsonValue::JArr(items)) => assert(items.length() == 1 && extract_string_param(items[0], "provider") == "claude", "stale codex must be pruned")
+    _ => panic("missing runtimes array")
+  }
+  assert(!inv.has(t_codex), "codex must be removed from cache")
+}
+
+test "runtime_probe auth parsers match Node claude, codex, grok, devin, kiro, and agy rules" {
+  let c_ok = classify_cli_auth_output("claude", 0, "{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}", "")
+  assert(c_ok.status == "authenticated", "claude loggedIn true")
+  let c_no = classify_cli_auth_output("claude", 1, "{\"loggedIn\":false}", "")
+  assert(c_no.status == "unauthenticated", "claude loggedIn false")
+  let c_bad = classify_cli_auth_output("claude", 1, "not json", "")
+  assert(c_bad.status == "unknown", "claude invalid json")
+
+  let x_cg = classify_cli_auth_output("codex", 0, "", "Logged in using ChatGPT")
+  assert(x_cg.status == "authenticated" && x_cg.mode == "chatgpt", "codex chatgpt")
+  let x_ak = classify_cli_auth_output("codex", 0, "", "Logged in with API key")
+  assert(x_ak.status == "authenticated" && x_ak.mode == "api_key", "codex api_key")
+  let x_no = classify_cli_auth_output("codex", 1, "", "Not logged in")
+  assert(x_no.status == "unauthenticated", "codex not logged in")
+
+  let g_no = classify_cli_auth_output("grok", 1, "", "Please sign in first")
+  assert(g_no.status == "unauthenticated", "grok sign in")
+  let g_ok = classify_cli_auth_output("grok", 0, "", "grok-4")
+  assert(g_ok.status == "authenticated", "grok ok")
+
+  let k_ok = classify_cli_auth_output("kiro", 0, "{\"email\":\"lin@example.com\",\"accountType\":\"google\"}", "")
+  assert(k_ok.status == "authenticated", "kiro ok")
+  let k_no = classify_cli_auth_output("kiro", 1, "{\"account\":null}", "")
+  assert(k_no.status == "unauthenticated", "kiro null account")
+
+  assert(
+    agy_credential_valid("{\"token\":{\"access_token\":\"tok\",\"refresh_token\":\"ref\"}}", 1750000000000L),
+    "agy refresh_token valid",
+  )
+  assert(
+    agy_credential_valid("{\"token\":{\"access_token\":\"tok\",\"expiry\":\"0001-01-01T00:00:00Z\"}}", 1750000000000L),
+    "agy go zero expiry valid",
+  )
+  assert(
+    !agy_credential_valid("{\"token\":{\"access_token\":\"tok\",\"expiry\":\"1970-01-01T00:00:00Z\"}}", 1750000000000L),
+    "agy epoch expiry expired",
+  )
+}
+
+test "runtime_probe scope gate, metadata refresh flag, and SDK discovery work cross-platform" (w : World) {
+  let root = fs::join(fs::temp_dir(w), "pion-rp-scope-test")
+  let _ = fs::remove_all(w, root)
+  let _ = fs::create_dir_all(w, root)
+
+  // Scoped (local_file_read) refuses runtime_probe on both device read/off and non-device.
+  for pair in [(true, AccessLevel::Read), (true, AccessLevel::Off), (false, AccessLevel::Read)] {
+    let cfg_s = ConnectorConfig::{
+      ..default_connector_config(),
+      root: root,
+      device_mode: pair.0,
+      device_access: pair.1,
+      conn_scope: SCOPE_LOCAL_FILE_READ,
+    }
+    let reply = dispatch_request(w, cfg_s, "rp-scoped", "runtime_probe", rp_parse("{}"))
+    assert(msg_get_str(reply, "type") == "error", "scoped runtime_probe must fail")
+    assert(msg_get_str(reply, "error").contains("not permitted"), "scoped runtime_probe error: " + msg_get_str(reply, "error"))
+  }
+
+  // Full mode with empty PATH + fake Cursor SDK discovers cursor SDK without spawning shell binaries,
+  // succeeds, and requests a metadata refresh broadcast.
+  let empty_bin = fs::join(root, "empty-bin")
+  let sdk_dir = fs::join(root, "cursor-sdk")
+  let _ = fs::create_dir_all(w, empty_bin)
+  let _ = fs::create_dir_all(w, sdk_dir)
+  let pkg_json = host_runtime::stringify_ecma_json(
+    json::JsonValue::JObj([json::field("version", json::JsonValue::JStr("1.2.3"))]),
+  )
+  let _ = fs::write_atomic(w, fs::join(sdk_dir, "package.json"), pkg_json.to_bytes())
+
+  let cfg_full = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    instance_env: [
+      ("PATH", empty_bin),
+      ("HOME", root),
+      ("COMMA_CURSOR_SDK", sdk_dir),
+      ("CURSOR_API_KEY", "test-cursor-key"),
+    ].to_imm(),
+  }
+  let state = init_runtime_scope_state(w, cfg_full)
+  let outcome = dispatch_request_with_state(w, cfg_full, state, "rp-ok", "runtime_probe", rp_parse("{}"))
+  assert(msg_get_str(outcome.reply, "type") == "response", "full runtime_probe must succeed: " + host_runtime::encode_message_json(outcome.reply))
+  assert(outcome.force_metadata_refresh, "runtime_probe success must trigger metadata refresh frame")
+  match msg_get_field(outcome.reply, "result") {
+    Some(res) => {
+      match json_get_field(res, "runtimes") {
+        Some(json::JsonValue::JArr(items)) => {
+          assert(items.length() == 1, "expected 1 cursor SDK runtime, got " + items.length().to_string())
+          assert(extract_string_param(items[0], "provider") == "cursor", "expected cursor provider")
+          assert(extract_string_param(items[0], "version") == "1.2.3", "expected cursor SDK version 1.2.3")
+          assert(extract_bool_param(items[0], "ready"), "cursor with CURSOR_API_KEY must be ready")
+        }
+        _ => panic("missing runtimes array")
+      }
+    }
+    None => panic("missing result")
+  }
+
+  // On POSIX, also verify real PATH executable discovery + version + auth check (claude + codex).
+  if !fs::is_windows() {
+    let fake_bin = fs::join(root, "fake-bin")
+    let _ = fs::create_dir_all(w, fake_bin)
+    let claude_path = fs::join(fake_bin, "claude")
+    let codex_path = fs::join(fake_bin, "codex")
+    let claude_sh = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.276 (Claude Code)'; exit 0; fi\necho '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}'\nexit 0\n"
+    let codex_sh = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.162.1'; exit 0; fi\necho 'Not logged in'\nexit 1\n"
+    let _ = fs::write_atomic(w, claude_path, claude_sh.to_bytes())
+    let _ = fs::write_atomic(w, codex_path, codex_sh.to_bytes())
+    let _ = fs::set_permissions(w, claude_path, 493)
+    let _ = fs::set_permissions(w, codex_path, 493)
+
+    let cfg_posix = ConnectorConfig::{
+      ..default_connector_config(),
+      root: root,
+      device_mode: true,
+      device_access: AccessLevel::Full,
+      conn_scope: "",
+      instance_env: [("PATH", fake_bin), ("HOME", root), ("COMMA_CURSOR_SDK", ""), ("COMMA_COPILOT_SDK", "")].to_imm(),
+    }
+    let st_p = init_runtime_scope_state(w, cfg_posix)
+    let out_p = dispatch_request_with_state(w, cfg_posix, st_p, "rp-posix", "runtime_probe", rp_parse("{}"))
+    assert(msg_get_str(out_p.reply, "type") == "response", "posix runtime_probe failed: " + host_runtime::encode_message_json(out_p.reply))
+    match msg_get_field(out_p.reply, "result") {
+      Some(res) => {
+        match json_get_field(res, "runtimes") {
+          Some(json::JsonValue::JArr(items)) => {
+            assert(items.length() == 2, "expected claude + codex, got " + items.length().to_string())
+            assert(extract_string_param(items[0], "provider") == "claude" && extract_bool_param(items[0], "ready"), "claude ready")
+            assert(extract_string_param(items[1], "provider") == "codex" && !extract_bool_param(items[1], "ready"), "codex unauthenticated")
+            assert(extract_string_param(items[1], "readiness_issue") == "authentication_required", "codex issue")
+          }
+          _ => panic("missing runtimes")
+        }
+      }
+      None => panic("missing result")
+    }
+  }
+
+  let _ = fs::remove_all(w, root)
+}
+
+test "runtime_probe R1 P1-6 & P1-8: Linux AGY keyring priority and Unicode trim params" {
+  // P1-8: U+3000-padded provider & identity_material are accepted after JS-equivalent trim.
+  let p_uni = json::JsonValue::JObj([
+    json::field("provider", json::JsonValue::JStr("\u{3000}codex\u{3000}")),
+    json::field("identity_material", json::JsonValue::JStr("\u{00A0}/usr/bin/codex\u{3000}")),
+  ])
+  match parse_runtime_probe_params(p_uni) {
+    Ok((prov, ident)) => assert(prov == "codex" && ident == "/usr/bin/codex", "Unicode trim failed: " + prov)
+    Err(e) => panic("expected U+3000-padded codex to pass, got: " + e)
+  }
+
+  // P1-6 case 1: python3 returns 1 -> signed in without calling secret-tool.
+  let mut st_called_1 = false
+  let ok1 = agy_linux_keyring_with_runner(fn(cmd, _) {
+    if cmd == "python3" {
+      (true, "1\n")
+    } else {
+      st_called_1 = true
+      (true, "SHOULD_NOT_CALL")
+    }
+  })
+  assert(ok1 && !st_called_1, "python3 count=1 must return true without calling secret-tool")
+
+  // P1-6 case 2: python3 succeeds with 0 -> returns false and MUST NOT fall back to secret-tool.
+  let mut st_called_2 = false
+  let ok2 = agy_linux_keyring_with_runner(fn(cmd, _) {
+    if cmd == "python3" {
+      (true, "0\n")
+    } else {
+      st_called_2 = true
+      (true, "MOCK_SECRET")
+    }
+  })
+  assert(!ok2 && !st_called_2, "python3 count=0 must return false without calling secret-tool")
+
+  // P1-6 case 3: python3 fails (exit 3 / missing) -> falls back to secret-tool.
+  let mut st_called_3 = false
+  let ok3 = agy_linux_keyring_with_runner(fn(cmd, _) {
+    if cmd == "python3" {
+      (false, "")
+    } else {
+      st_called_3 = true
+      (true, "FOUND_SECRET")
+    }
+  })
+  assert(ok3 && st_called_3, "python3 failure must fall back to secret-tool")
+}
+
+test "runtime_probe R1 P1-2: monotonic cache prevents stale observation from overwriting newer one" {
+  let inv = runtime_inventory_new()
+  let target = RuntimeTarget::{ provider: "codex", identity_material: "/bin/codex" }
+  let newer = build_runtime_observation_json(
+    target,
+    "newer",
+    None,
+    RuntimeAuth::{ status: "authenticated", mode: "chatgpt" },
+    2000L,
+  )
+  inv.set_for_test([(target, newer)])
+  // Probe returning an older timestamp (1500 < 2000) must NOT regress the cached entry.
+  let res = rp_ok(
+    execute_runtime_probe_with_deps(
+      inv,
+      rp_parse("{\"provider\":\"codex\",\"identity_material\":\"/bin/codex\"}"),
+      "operator",
+      fn() { 1500L },
+      fn() { [target] },
+      fn(t) {
+        build_runtime_observation_json(
+          t,
+          "older",
+          None,
+          RuntimeAuth::{ status: "authenticated", mode: "chatgpt" },
+          1500L,
+        )
+      },
+    ),
+  )
+  match json_get_field(res, "runtimes") {
+    Some(json::JsonValue::JArr(items)) => {
+      assert(items.length() == 1, "expected 1 runtime")
+      assert(extract_string_param(items[0], "version") == "newer", "stale older observation must not overwrite newer")
+    }
+    _ => panic("missing runtimes")
+  }
+  let snap = inv.snapshot_json()
+  assert(snap.length() == 1 && extract_string_param(snap[0], "version") == "newer", "inventory cache must retain newer")
+}
+
+test "runtime_probe R1 P1-1/2/3/4/5: connect probe, coalescing, combined 64 KiB cap, and pgrp reap" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-rp-r1-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let bin_dir = fs::join(root, "bin")
+  let _ = fs::create_dir_all(w, bin_dir)
+  let codex_path = fs::join(bin_dir, "codex")
+  let log_path = fs::join(root, "log")
+
+  // P1-1 + P1-2: probe_connect_runtimes discovers codex and 4 concurrent probe_one_live calls coalesce to 1 run.
+  let coalesce_sh = "#!/bin/sh\n" +
+  "if [ \"$1\" = \"--version\" ]; then\n" +
+  "  echo V >> \"$HOME/log\"\n" +
+  "  if [ -f \"$HOME/delay\" ]; then /bin/sleep 0.25; fi\n" +
+  "  echo 'fixture 1'\n" +
+  "else\n" +
+  "  echo A >> \"$HOME/log\"\n" +
+  "  echo 'Logged in using ChatGPT'\n" +
+  "fi\n"
+  let _ = fs::write_atomic(w, codex_path, coalesce_sh.to_bytes())
+  let _ = fs::set_permissions(w, codex_path, 493)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    instance_env: [("PATH", bin_dir), ("HOME", root), ("COMMA_CURSOR_SDK", ""), ("COMMA_COPILOT_SDK", "")].to_imm(),
+  }
+  let stop = AtomicInt::new(0)
+  let inv = runtime_inventory_new_with_stop(stop)
+  let gen_stop = AtomicInt::new(0)
+  assert(probe_connect_runtimes(w, cfg, inv, gen_stop), "connect probe must succeed")
+  let target = RuntimeTarget::{ provider: "codex", identity_material: codex_path }
+  assert(inv.has(target), "connect probe must populate codex in inventory")
+
+  // Now enable delay and fire 4 concurrent targeted runtime_probe calls on the same inventory.
+  let _ = fs::write_atomic(w, log_path, "".to_bytes())
+  let _ = fs::write_atomic(w, fs::join(root, "delay"), "1".to_bytes())
+  let params_json = host_runtime::stringify_ecma_json(
+    json::JsonValue::JObj([
+      json::field("provider", json::JsonValue::JStr("codex")),
+      json::field("identity_material", json::JsonValue::JStr(codex_path)),
+    ]),
+  )
+  let res_ch : Channel[Result[String, String]] = Channel::new(4)
+  let threads : Array[thread::Thread] = []
+  let mut idx = 0
+  while idx < 4 {
+    let w_c = w
+    let cfg_c = cfg
+    let inv_c = inv
+    let stop_c = stop
+    let pj = params_json
+    let rch = res_ch
+    let job = fn() {
+      let p = match json::parse(pj) {
+        Ok(v) => v
+        Err(_) => json::JsonValue::JNull
+      }
+      let out = match execute_runtime_probe_with_stop(w_c, cfg_c, inv_c, p, stop_c) {
+        Ok(v) => Ok(host_runtime::stringify_ecma_json(v))
+        Err(e) => Err(e)
+      }
+      let _ = rch.send(out)
+    }
+    match thread::start(move job) {
+      Ok(th) => threads.push(th)
+      Err(e) => panic("spawn concurrent probe: " + e.to_string())
+    }
+    idx = idx + 1
+  }
+  for th in threads {
+    th.join()
+  }
+  let mut first_ts = ""
+  let mut k = 0
+  while k < 4 {
+    match res_ch.recv() {
+      Some(Ok(s)) => {
+        match json::parse(s) {
+          Ok(doc) =>
+          match json_get_field(doc, "runtimes") {
+            Some(json::JsonValue::JArr(rts)) => {
+              let ts_str = match json_get_field(rts[0], "readiness_checked_at") {
+                Some(json::JsonValue::JInt(v)) => v.to_string()
+                _ => ""
+              }
+              assert(ts_str != "", "expected readiness_checked_at")
+              if first_ts == "" {
+                first_ts = ts_str
+              } else {
+                assert(ts_str == first_ts, "coalesced callers must share identical readiness_checked_at")
+              }
+            }
+            _ => panic("missing runtimes")
+          }
+          Err(e) => panic("bad json: " + e)
+        }
+      }
+      Some(Err(e)) => panic("concurrent probe failed: " + e)
+      None => panic("missing result")
+    }
+    k = k + 1
+  }
+  let log_text = match fs::read_to_string(w, log_path) {
+    Ok(s) => s.trim()
+    Err(_) => ""
+  }
+  assert(log_text == "V\nA", "expected single coalesced V/A run, got: " + log_text)
+
+  // P1-3: elapsed deadline returns station request timed out and never commits aborted target.
+  let env_m = build_connector_runtime_env(w, cfg)
+  let expired_dl = proc::monotonic_ms(w) - 1L
+  match probe_one_live(w, inv, env_m, RuntimeTarget::{ provider: "claude", identity_material: "/nope" }, "operator", expired_dl, stop) {
+    Ok(_) => panic("expired deadline must fail")
+    Err(e) => assert(e == "station request timed out", "expected station request timed out, got: " + e)
+  }
+  assert(!inv.has(RuntimeTarget::{ provider: "claude", identity_material: "/nope" }), "timed out target must not enter cache")
+
+  // P1-5: combined stdout + stderr > 65536 bytes kills child immediately and reports overflow -> runtime_probe_failed.
+  let overflow_sh = "#!/bin/sh\n" +
+  "if [ \"$1\" != \"--version\" ]; then echo 'Logged in using ChatGPT'; exit 0; fi\n" +
+  "s='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'\n" +
+  "s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"\n" +
+  "s=\"$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s$s\"\n" +
+  "printf '%s%s%s' \"$s\" \"$s\" \"$s\"\n" +
+  "printf '%s%s%s' \"$s\" \"$s\" \"$s\" >&2\n" +
+  "/bin/sleep 1\n"
+  let _ = fs::write_atomic(w, codex_path, overflow_sh.to_bytes())
+  let _ = fs::set_permissions(w, codex_path, 493)
+  let ov_obs = probe_runtime_observation(w, target, env_m, 0L, stop)
+  assert(!extract_bool_param(ov_obs, "ready"), "combined 80 KiB overflow must not be ready")
+  assert(extract_string_param(ov_obs, "readiness_issue") == "runtime_probe_failed", "overflow must report runtime_probe_failed")
+  assert(extract_string_param(ov_obs, "version").length() <= 65536, "overflow output must be bounded to 65536 bytes")
+
+  // P1-4: normal exit 0 kills same-pgrp detached descendant via kill_group_on_reap before it can write marker.
+  let marker_path = fs::join(root, "descendant-marker")
+  let pgrp_sh = "#!/bin/sh\n" +
+  "(/bin/sleep 0.4; echo survived > \"$HOME/descendant-marker\") </dev/null >/dev/null 2>&1 &\n" +
+  "echo 'fixture version'\n"
+  let _ = fs::write_atomic(w, codex_path, pgrp_sh.to_bytes())
+  let _ = fs::set_permissions(w, codex_path, 493)
+  let r_pgrp = run_bounded_runtime_cmd_opts(w, codex_path, ["--version"], env_m, 5000L, 65536, true, stop, AtomicInt::new(0))
+  assert(r_pgrp.exit_code == 0 && !r_pgrp.timed_out && !r_pgrp.overflow, "pgrp wrapper must exit 0")
+  let _ = os::wait_terminated(w, 600)
+  let marker_exists = match fs::try_exists(w, marker_path) {
+    Ok(b) => b
+    Err(_) => false
+  }
+  assert(!marker_exists, "same-pgrp descendant must be killed on normal exit reap")
+
+  inv.shutdown()
+  let _ = fs::remove_all(w, root)
+}
+
+test "runtime_probe R2 P1-2: coalescing preserves initiator probe_trigger and includes slot queue wait in duration" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-rp-r2-p12-") {
+    Ok(p) => p
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let bin_dir = fs::join(root, "bin")
+  let _ = fs::create_dir_all(w, bin_dir)
+  let codex_path = fs::join(bin_dir, "codex")
+  let log_path = fs::join(root, "log")
+
+  let delayed_sh = "#!/bin/sh\n" +
+  "if [ \"$1\" = \"--version\" ]; then\n" +
+  "  echo V >> \"$HOME/log\"\n" +
+  "  /bin/sleep 0.35\n" +
+  "  echo 'fixture-r2 1'\n" +
+  "else\n" +
+  "  echo A >> \"$HOME/log\"\n" +
+  "  echo 'Logged in using ChatGPT'\n" +
+  "fi\n"
+  let _ = fs::write_atomic(w, codex_path, delayed_sh.to_bytes())
+  let _ = fs::set_permissions(w, codex_path, 493)
+  let _ = fs::write_atomic(w, log_path, "".to_bytes())
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: root,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    instance_env: [("PATH", bin_dir), ("HOME", root), ("COMMA_CURSOR_SDK", ""), ("COMMA_COPILOT_SDK", "")].to_imm(),
+  }
+  let stop = AtomicInt::new(0)
+  let inv = runtime_inventory_new_with_stop(stop)
+  let gen_stop = AtomicInt::new(0)
+
+  // Case 1: connect probe starts first; two concurrent empty-param runtime_probe calls join it
+  // and must observe probe_trigger="connect" with only 1 V/A run, and cache must NOT store probe_trigger.
+  let w_bg = w
+  let cfg_bg = cfg
+  let inv_bg = inv
+  let gstop_bg = gen_stop
+  let bg_job = fn() {
+    let _ = probe_connect_runtimes(w_bg, cfg_bg, inv_bg, gstop_bg)
+  }
+  let bg_th = match thread::start(move bg_job) {
+    Ok(th) => th
+    Err(e) => panic("spawn connect probe: " + e.to_string())
+  }
+  let _ = os::wait_terminated(w, 80)
+
+  let res_ch : Channel[Result[String, String]] = Channel::new(2)
+  let op_threads : Array[thread::Thread] = []
+  let mut i = 0
+  while i < 2 {
+    let w_c = w
+    let cfg_c = cfg
+    let inv_c = inv
+    let stop_c = stop
+    let rch = res_ch
+    let job = fn() {
+      let out = match execute_runtime_probe_with_stop(w_c, cfg_c, inv_c, rp_parse("{}"), stop_c) {
+        Ok(v) => Ok(host_runtime::stringify_ecma_json(v))
+        Err(e) => Err(e)
+      }
+      let _ = rch.send(out)
+    }
+    match thread::start(move job) {
+      Ok(th) => op_threads.push(th)
+      Err(e) => panic("spawn operator probe: " + e.to_string())
+    }
+    i = i + 1
+  }
+  bg_th.join()
+  for th in op_threads {
+    th.join()
+  }
+  let mut k = 0
+  while k < 2 {
+    match res_ch.recv() {
+      Some(Ok(s)) => {
+        match json::parse(s) {
+          Ok(doc) =>
+          match json_get_field(doc, "runtimes") {
+            Some(json::JsonValue::JArr(rts)) => {
+              assert(rts.length() == 1, "expected 1 runtime")
+              assert(
+                extract_string_param(rts[0], "probe_trigger") == "connect",
+                "coalesced waiter must preserve initiator trigger 'connect', got: " + s,
+              )
+            }
+            _ => panic("missing runtimes")
+          }
+          Err(e) => panic("bad json: " + e)
+        }
+      }
+      Some(Err(e)) => panic("operator probe failed: " + e)
+      None => panic("missing result")
+    }
+    k = k + 1
+  }
+  let log_text = match fs::read_to_string(w, log_path) {
+    Ok(s) => s.trim()
+    Err(_) => ""
+  }
+  assert(log_text == "V\nA", "expected single coalesced V/A run, got: " + log_text)
+  // Persistent inventory cache must never store transient probe_trigger/probe_duration_ms.
+  let cached_snap = inv.snapshot_json()
+  assert(cached_snap.length() == 1, "expected 1 cached entry")
+  assert(json_get_field(cached_snap[0], "probe_trigger") is None, "cache must not persist probe_trigger")
+  assert(json_get_field(cached_snap[0], "probe_duration_ms") is None, "cache must not persist probe_duration_ms")
+
+  // Subsequent independent operator probe must report probe_trigger="operator".
+  let fresh_op = match execute_runtime_probe_with_stop(w, cfg, inv, rp_parse("{}"), stop) {
+    Ok(v) => v
+    Err(e) => panic("fresh operator probe failed: " + e)
+  }
+  match json_get_field(fresh_op, "runtimes") {
+    Some(json::JsonValue::JArr(rts)) => {
+      assert(extract_string_param(rts[0], "probe_trigger") == "operator", "independent probe must report 'operator'")
+    }
+    _ => panic("missing runtimes")
+  }
+
+  // Case 2: 4 distinct targets each sleeping 300ms concurrently under 2-slot limiter ->
+  // later two must include slot-queue wait time in probe_duration_ms (>= 550ms).
+  let managed_root = fs::join(root, "managed")
+  let targets : Array[RuntimeTarget] = []
+  let seed : Array[(RuntimeTarget, json::JsonValue)] = []
+  let mut t_idx = 0
+  while t_idx < 4 {
+    let t_bin = fs::join(fs::join(managed_root, "r0" + t_idx.to_string()), "bin")
+    let _ = fs::create_dir_all(w, t_bin)
+    let p = fs::join(t_bin, "codex")
+    let sh = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then /bin/sleep 0.3; echo 'm " + t_idx.to_string() + "'; else echo 'Logged in using ChatGPT'; fi\n"
+    let _ = fs::write_atomic(w, p, sh.to_bytes())
+    let _ = fs::set_permissions(w, p, 493)
+    let tgt = RuntimeTarget::{ provider: "codex", identity_material: p }
+    targets.push(tgt)
+    seed.push(
+      (
+        tgt,
+        build_runtime_observation_json(tgt, "seed", None, RuntimeAuth::{ status: "authenticated", mode: "chatgpt" }, 1L),
+      ),
+    )
+    t_idx = t_idx + 1
+  }
+  let inv2 = runtime_inventory_new_with_stop(stop)
+  inv2.set_for_test(seed)
+  let cfg2 = ConnectorConfig::{
+    ..cfg,
+    instance_env: [("PATH", bin_dir), ("HOME", root), ("SALIX_MANAGED_RUNTIME_ROOT", managed_root), ("COMMA_CURSOR_SDK", ""), ("COMMA_COPILOT_SDK", "")].to_imm(),
+  }
+  let dur_ch : Channel[Int64] = Channel::new(4)
+  let q_threads : Array[thread::Thread] = []
+  for tgt in targets {
+    let w_c = w
+    let cfg_c = cfg2
+    let inv_c = inv2
+    let stop_c = stop
+    let dch = dur_ch
+    let pj = host_runtime::stringify_ecma_json(
+      json::JsonValue::JObj([
+        json::field("provider", json::JsonValue::JStr(tgt.provider)),
+        json::field("identity_material", json::JsonValue::JStr(tgt.identity_material)),
+      ]),
+    )
+    let job = fn() {
+      let p = match json::parse(pj) {
+        Ok(v) => v
+        Err(_) => json::JsonValue::JNull
+      }
+      let out = match execute_runtime_probe_with_stop(w_c, cfg_c, inv_c, p, stop_c) {
+        Ok(v) => v
+        Err(e) => panic("4-target probe failed: " + e)
+      }
+      let d_ms = match json_get_field(out, "runtimes") {
+        Some(json::JsonValue::JArr(rts)) =>
+        match json_get_field(rts[0], "probe_duration_ms") {
+          Some(json::JsonValue::JInt(d)) => d
+          _ => -1L
+        }
+        _ => -1L
+      }
+      let _ = dch.send(d_ms)
+    }
+    match thread::start(move job) {
+      Ok(th) => q_threads.push(th)
+      Err(e) => panic("spawn 4-target probe: " + e.to_string())
+    }
+  }
+  for th in q_threads {
+    th.join()
+  }
+  let durs : Array[Int64] = []
+  let mut j = 0
+  while j < 4 {
+    match dur_ch.recv() {
+      Some(d) => durs.push(d)
+      None => panic("missing duration")
+    }
+    j = j + 1
+  }
+  // Sort ascending: first 2 ran immediately (~300ms), last 2 queued behind 2-slot limiter (>= 550ms).
+  let mut a = 1
+  while a < durs.length() {
+    let key_d = durs[a]
+    let mut b = a - 1
+    while b >= 0 && durs[b] > key_d {
+      durs[b + 1] = durs[b]
+      b = b - 1
+    }
+    durs[b + 1] = key_d
+    a = a + 1
+  }
+  assert(
+    durs[0] >= 250L && durs[2] >= 550L && durs[3] >= 550L,
+    "expected 2-slot pre-slot timing (~300ms x2, ~600ms x2), got: " +
+    durs[0].to_string() + "," + durs[1].to_string() + "," + durs[2].to_string() + "," + durs[3].to_string(),
+  )
+
+  inv.shutdown()
+  inv2.shutdown()
+  let _ = fs::remove_all(w, root)
+}

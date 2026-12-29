@@ -1,0 +1,697 @@
+// What of the day stands in Home's Spaces: the meetings, the Tasks that run, the Loops, the Collaborations, and the ways in
+// from elsewhere. The same day under the greeting is held by the greeting's own tests.
+
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "Home Spaces: Home: the empty chat, greeting rail and the task panel's running popover (two-column Home without docked right deck)" {
+  let m = comma_app_state::AppModel::new()
+  spaces_on(m)
+  let t = page(m)
+  t.run_for(800.0)
+  debug_assert(shows(t, msg("chat_empty_title")), "the empty chat's words")
+  // (the line under the greeting names the decisions, once; no rail of them beside the chat)
+  debug_assert(hb_times(drawn_words(t), decide_words(m)) == 1 && !shows(t, "Running"), "Home keeps two-column layout without permanently docked To decide rail: \{joined(drawn_words(t))}")
+  // (the Tasks Router Chat made run in the task panel's "N running" popover: ChatTaskDock's, never the workspace's)
+  debug_assert(!shows(t, "2 in progress"), "nothing made here yet: nothing running in its dock")
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "m-made", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TaskCard("t-q4"), comma_app_state::Part::TaskCard("t-trip")] }]))
+  t.run_for(300.0)
+  t.tap_text("2 in progress")
+  t.run_for(400.0)
+  debug_assert(shows(t, "整理 Q4 季度报告"), "the running popover lists in-progress tasks: \{joined(drawn_words(t))}")
+  // (the row in the popover, not the Task's card in the thread above it)
+  let press_row = fn() {
+    let (px, py, pw, ph) = t.get(view::Role::Region, label=msg("chat_dock_active_title")).rect
+    for d in t.drawn() {
+      if d.words == "整理 Q4 季度报告" && d.x >= px && d.y >= py && d.x < px + pw && d.y < py + ph {
+        t.tap(d.x + d.w / 2.0, d.y + d.h / 2.0)
+        break
+      }
+    }
+    t.run_for(400.0)
+  }
+  let home = m.route.get()
+  press_row()
+  debug_assert(m.route.get() == home && t.query(view::Role::Button, label=msg("chat_task_open")) is Some(_), "tapping a running task in the popover opens it beside Home: \{joined(drawn_words(t))}")
+  if t.query(view::Role::Region, label=msg("chat_dock_active_title")) is None {
+    t.tap_text("2 in progress")
+    t.run_for(400.0)
+  }
+  t.hold_mods(ui::mod_cmd)
+  press_row()
+  t.hold_mods(0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), "with Cmd held, its own page")
+  t.dispose()
+}
+
+test "Home Spaces: home desk: two columns at 1440 (greeting + Router Chat); the day's meetings and the Tasks running" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-run-1", title: "Draft the release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Writing the highlights" },
+    comma_app_state::TaskItem::{ id: "t-run-2", title: "Book the venue", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-rev", title: "Smoke review", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  let t = fr_page(m)
+  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "googlecalendar",
+    source_name: "Google Calendar",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+  })
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
+  t.run_for(400.0)
+  debug_assert(fr_shows(t, "Wed, Jul 3") && fr_shows(t, "Good morning, Lin.") && fr_shows(t, decide_words(m)), "the greeting: " + fr_words(t).join(" | "))
+  debug_assert(fr_shows(t, "3:00 PM") && fr_shows(t, msg("home_daily_meetings")), "the meeting at 3 PM")
+  let (_x1, y1, _w1, _h1) = fr_at(t, "Draft the release notes")
+  let (_x2, y2, _w2, _h2) = fr_at(t, "Book the venue")
+  let (rx, _ry, _rw, _rh) = fr_at(t, "Smoke review")
+  let (gx0, _gy0, gw0, _gh0) = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  debug_assert(y1 < y2 && rx > gx0 + gw0 && fr_composer(t), "running Tasks in order; NeedsReview task stays in Router dock")
+  t.tap_text("Book the venue")
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-run-2")), "the Task opened")
+  t.dispose()
+  let m2 = comma_app_state::AppModel::new(tasks~, w=820.0 + comma_app_state::left_rail_width + 4.0, h=900.0)
+  spaces_on(m2)
+  // (apps connected, and no calendar among them)
+  m2.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed([]), sources: [comma_app_state::RoutineSource::named("Linear")] }))
+  let t2 = fr_page(m2, w=820.0 + comma_app_state::left_rail_width + 4.0)
+  debug_assert(fr_shows(t2, msg("home_daily_meetings_connect")) && fr_composer(t2) && hb_times(fr_words(t2), decide_words(m2)) == 1, "narrow route keeps greeting + Router Chat: " + fr_words(t2).join(" | "))
+  t2.dispose()
+}
+
+test "Home Spaces: meetingR3 first Team meeting arrives after Home mounted" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-run-1", title: "Draft the release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Writing the highlights" },
+    comma_app_state::TaskItem::{ id: "t-run-2", title: "Book the venue", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-rev", title: "Smoke review", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  m.workspace_team.set(true)
+  let t = fr_page(m)
+  debug_assert(!fr_shows(t, "Design review at 3pm"), "initially no meeting")
+  debug_assert(fr_shows(t, "Draft the release notes"), "day list mounted")
+  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "googlecalendar",
+    source_name: "Google Calendar",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+  })
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
+  t.run_for(400.0)
+  debug_assert(fr_shows(t, msg("home_daily_meetings")) && fr_shows(t, "3:00 PM"), "NEW_TEAM_MEETING_NOT_SHOWN")
+  t.dispose()
+}
+
+test "Home Spaces: home desk greeting subtitle uses singular for one item and plural for multiple" {
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    fr_row("r-1", "Answer Kai", "https://acme.slack.com/archives/C1/p1", comma_app_state::routine_detail_none),
+  ])))
+  debug_assert(decide_words(m) == "1 item to decide", "singular: " + decide_words(m))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    fr_row("r-1", "Answer Kai", "https://acme.slack.com/archives/C1/p1", comma_app_state::routine_detail_none),
+    fr_row("r-2", "Review launch checklist", "https://acme.slack.com/archives/C1/p2", comma_app_state::routine_detail_none),
+  ])))
+  debug_assert(decide_words(m) == "2 items to decide", "plural: " + decide_words(m))
+}
+
+test "home desk: each Loop is a widget under In progress, the newest first, that says when it runs or why it stopped and opens its Task" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-run", title: "Ship release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Drafting summary" },
+    comma_app_state::TaskItem::{ id: "t-loop-cron", title: "Morning PR triage digest", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-loop-watch", title: "Watch crash alerts", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+    comma_app_state::TaskItem::{ id: "t-loop-paused", title: "Weekly billing check", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 500L, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-cron"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * 1-5", "UTC"), next_run_ms: 0L }) },
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-watch"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Events("On new GitHub issues"), next_run_ms: 0L }) },
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-paused"), repeats: Some(comma_app_state::TaskLoop::{ state: "paused", reason: "waiting", cadence: comma_app_state::LoopCadence::EveryMinutes(60), next_run_ms: 0L }) },
+  ]))))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), sources: [comma_app_state::RoutineSource::named("GitHub"), comma_app_state::RoutineSource::named("Gmail"), comma_app_state::RoutineSource::named("Google Calendar")] }))
+  let t = fr_page(m)
+  t.run_for(400.0)
+  let (_tx, ty, _tw, _th) = fr_at(t, msg("home_daily_todos"))
+  let (x1, y1, _w1, _h1) = fr_at(t, "Watch crash alerts")
+  let (x2, y2, _w2, _h2) = fr_at(t, "Weekly billing check")
+  let (_x3, y3, _w3, _h3) = fr_at(t, "Morning PR triage digest")
+  debug_assert(ty < y1 && (y1 - y2).abs() < 0.5 && x1 < x2 && y2 < y3, "two to a row, the newest first: \{x1},\{y1} \{x2},\{y2} \{y3}")
+  debug_assert(fr_shows(t, "On new GitHub issues") && fr_shows(t, msg("task_loop_paused_waiting")) && fr_shows(t, "Every weekday at 9:00 AM"), "loop cadence and stop meta shown: " + fr_words(t).join(" | "))
+  // (tapping a loop row opens that task)
+  t.tap_text("Morning PR triage digest")
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-loop-cron")), "loop row opens task")
+  t.dispose()
+}
+
+test "home desk: the widgets scroll under the greeting and what runs, which stay" {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  let metas : Array[comma_app_state::TaskMeta] = []
+  for i in 0..<5 {
+    let tid = "t-run-\{i}"
+    tasks.push(comma_app_state::TaskItem::{ id: tid, title: "Running task \{i + 1}", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 1000L, report: "Working on step \{i + 1}" })
+    let lid = "t-loop-\{i}"
+    tasks.push(comma_app_state::TaskItem::{ id: lid, title: "Scheduled loop \{i + 1}", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 1000L, report: "" })
+    metas.push(comma_app_state::TaskMeta::{ ..tbp_meta(lid), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * 1-5", "UTC"), next_run_ms: 0L }) })
+  }
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms, w=1440.0, h=720.0)
+  spaces_on(m)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta(metas))))
+  let meetings : Array[comma_app_state::RoutineItem] = []
+  for i in 0..<4 {
+    meetings.push(fr_row("r-m-\{i}", "Sync \{i + 1} at \{10 + i}:00", "https://calendar.google.com/calendar/event?eid=m\{i}", comma_app_state::RoutineDetail::{
+      ..comma_app_state::routine_detail_none,
+      app_id: "googlecalendar",
+      source_name: "Google Calendar",
+      origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+    }))
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed(meetings), sources: [comma_app_state::RoutineSource::named("Google Calendar"), comma_app_state::RoutineSource::named("GitHub")] }))
+  let t = fr_page(m, w=1440.0, h=720.0)
+  t.run_for(400.0)
+  let (_gx0, gy0, _gw0, _gh0) = fr_at(t, "Good morning, Lin.")
+  let (_rx0, ry0, _rw0, _rh0) = fr_at(t, msg("home_daily_todos"))
+  let (mx0, my0, _mw0, _mh0) = fr_at(t, "Sync 1 at 10:00")
+  // (scroll down inside the middle lists)
+  t.wheel(mx0 + 40.0, my0 + 40.0, 1200.0)
+  t.run_for(300.0)
+  let (_gx1, gy1, _gw1, _gh1) = fr_at(t, "Good morning, Lin.")
+  let (_rx1, ry1, _rw1, _rh1) = fr_at(t, msg("home_daily_todos"))
+  let (_lx1, ly1, _lw1, _lh1) = fr_at(t, "Scheduled loop 5")
+  debug_assert((gy1 - gy0).abs() < 0.5, "greeting stayed pinned while scrolling: \{gy0} -> \{gy1}")
+  debug_assert((ry1 - ry0).abs() < 0.5, "what runs stayed: \{ry0} -> \{ry1}")
+  debug_assert(ly1 < 720.0 && ly1 > ry1, "the last widget in sight under what runs: \{ly1}")
+  let (_mx1, my1, _mw1, _mh1) = fr_at(t, "Sync 1 at 10:00")
+  debug_assert(my1 < my0 - 200.0 && my1 < gy1, "top meeting scrolled up above the middle viewport: \{my0} -> \{my1} (greeting=\{gy1})")
+  t.dispose()
+}
+
+test "home desk: Collaborations is a widget of its own, disjoint from In progress, its rows opening the Inbox or the Task" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-solo", title: "Solo running task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "Working" },
+    comma_app_state::TaskItem::{ id: "t-loop", title: "Daily status digest", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 500L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-host-collab", title: "Launch deck together", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Syncing slides" },
+    comma_app_state::TaskItem::{ id: "t-host-done", title: "Finished collab", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms + 1000L, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-host-collab"), together: ["u-me", "u-alice"] },
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-host-done"), together: ["u-alice"] },
+  ]))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    people: Some([
+      comma_app_state::PersonRow::{ id: "u-alice", name: "Alice", email: "alice@example.com", sends: None, receives: "", blocked: false, avatar: "" },
+      comma_app_state::PersonRow::{ id: "u-bob", name: "Bob", email: "bob@example.com", sends: None, receives: "", blocked: false, avatar: "" },
+    ]),
+    collabs: Some([
+      comma_app_state::CollabRow::{ id: "c-active", invited: false, title: "Mobile release checklist", task: "t-member", group: "g-alice", workspace: "ws-alice", host: "u-alice", host_name: "Alice", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "")], at_ms: comma_app_state::fixture_now_ms - 2000L, task_status: "" },
+      comma_app_state::CollabRow::{ id: "c-inv", invited: true, title: "Review onboarding copy", task: "t-inv", group: "g-bob", workspace: "ws-bob", host: "u-bob", host_name: "Bob", host_avatar: "", members: [], member_people: [], at_ms: comma_app_state::fixture_now_ms - 5000L, task_status: "" },
+    ]),
+  })))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Me("u-me")))))
+  let t = fr_page(m, w=1440.0, h=960.0)
+  t.run_for(400.0)
+  debug_assert(fr_shows(t, msg("home_daily_collabs")), "Collaborations heading shown: " + fr_words(t).join(" | "))
+  let (_cx, cy, _cw, _ch) = fr_at(t, msg("home_daily_collabs"))
+  let (_ix, iy, _iw, _ih) = fr_at(t, "Review onboarding copy")
+  let (_hx, hy, _hw, _hh) = fr_at(t, "Launch deck together")
+  let (_ax, ay, _aw, _ah) = fr_at(t, "Mobile release checklist")
+  debug_assert(iy < hy && hy < ay, "invited first, then newest active: \{iy}, \{hy}, \{ay}")
+  debug_assert(hy > cy, "hosted collab sits under Collaborations, not duplicated in In progress: \{hy} > \{cy}")
+  debug_assert(!fr_shows(t, "Finished collab"), "done hosted collab excluded")
+  debug_assert(fr_shows(t, msg("collab_guest_invited_title", args=[("host", "Bob")])), "invited meta shown")
+  debug_assert(fr_shows(t, "Alice, Bob"), "active member collab participants shown")
+  // Single collaborator (hosted row: Alice), invited collaborator (Bob), and multi-collaborator stack (Alice + Bob)
+  let alice_nodes = t.all(view::Role::Image, label="Alice")
+  let bob_nodes = t.all(view::Role::Image, label="Bob")
+  let alice_imgs = alice_nodes.length()
+  let bob_imgs = bob_nodes.length()
+  let mut stack_alice_x = -1.0
+  let mut stack_alice_w = 0.0
+  let mut stack_bob_x = -1.0
+  for img in alice_nodes {
+    if img.rect.1 > ay && img.rect.1 < ay + 48.0 {
+      stack_alice_x = img.rect.0
+      stack_alice_w = img.rect.2
+    }
+  }
+  for img in bob_nodes {
+    if img.rect.1 > ay && img.rect.1 < ay + 48.0 {
+      stack_bob_x = img.rect.0
+    }
+  }
+  debug_assert(alice_imgs >= 2 && bob_imgs >= 2, "collab avatar images shown for single and multi-person rows: alice=\{alice_imgs} bob=\{bob_imgs}")
+  debug_assert(stack_alice_x >= 0.0 && stack_bob_x > stack_alice_x && stack_bob_x < stack_alice_x + stack_alice_w, "multi-person avatars overlap horizontally: alice=(\{stack_alice_x}, \{stack_alice_w}) bob=\{stack_bob_x}")
+  t.tap_text("Review onboarding copy")
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "tapping invited collab opens Inbox")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_for(300.0)
+  t.tap_text("Mobile release checklist")
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-member")), "tapping active member collab opens its Task")
+  t.dispose()
+}
+
+test "home desk: In progress and Collaborations are not there while empty; a Loop's widget goes with it, and Meetings once the day has none" {
+  let loop_task = comma_app_state::TaskItem::{ id: "t-loop-only", title: "Daily 8am: PR status briefing", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+  let m = comma_app_state::AppModel::new(tasks=[loop_task], clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-only"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 8 * * *", "UTC"), next_run_ms: 0L }) },
+  ]))))
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..m.recommendations.get(),
+    sources: [comma_app_state::RoutineSource::named("GitHub"), comma_app_state::RoutineSource::named("Google Calendar")],
+  }))
+  let t = fr_page(m)
+  t.run_for(400.0)
+  debug_assert(fr_shows(t, "Daily 8am: PR status briefing"), "the Loop's widget: " + fr_words(t).join(" | "))
+  debug_assert(!fr_shows(t, msg("home_daily_todos")) && !fr_shows(t, msg("home_daily_collabs")), "nothing runs, nobody works with them: " + fr_words(t).join(" | "))
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  m.upcoming_meetings.set(comma_app_state::UpcomingMeetingsFeed::{ ..m.upcoming_meetings.get(), calendar_connected: true, loading: false, error: false, meetings: [] })
+  t.run_for(500.0)
+  debug_assert(!fr_shows(t, "Daily 8am: PR status briefing") && !fr_shows(t, msg("home_daily_meetings")), "the Loop gone, the day clear: " + fr_words(t).join(" | "))
+  t.dispose()
+}
+
+test "focused context menu: a widget's menu has the link of the meeting in focus among several, wherever the pointer is" {
+  for by_f10 in [true, false] {
+    let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+    spaces_on(m)
+    let t = fr_page(m)
+    let meeting = comma_app_state::RoutineDetail::{
+      ..comma_app_state::routine_detail_none,
+      app_id: "googlecalendar",
+      source_name: "Google Calendar",
+      origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+    }
+    let a = fr_row("a", "Design review at 10:00", "https://calendar.google.com/calendar/event?eid=a", meeting)
+    let b = fr_row("b", "Planning at 11:00", "https://calendar.google.com/calendar/event?eid=b", meeting)
+    m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([a, b])))
+    t.run_for(400.0)
+    let first = t.get(view::Role::Button, label=menu_button_with(t, a.title)).rect
+    for of in [a, b] {
+      t.move_to(first.0 + first.2 / 2.0, first.1 + first.3 / 2.0)
+      focus_menu_button(t, menu_button_with(t, of.title))
+      press_menu_key(t, by_f10)
+      debug_assert(t.query(view::Role::Menu, label=msg("home_widget_menu")) is Some(_), "the widget's menu on " + of.title + ": " + drive_menu_names(t))
+      ui::clipboard_set("")
+      t.click(view::Role::MenuItem, label=msg("chat_copy_link"))
+      t.run_for(300.0)
+      debug_assert(t.clipboard() == of.source_url, "link on " + of.title + ": " + t.clipboard())
+    }
+    home_menu_url(t, decide_words(m), by_f10, "")
+    debug_assert(t.query(view::Role::Menu, label=msg("home_widget_menu")) is None, "no widget's menu on the greeting")
+    t.dispose()
+  }
+}
+
+test "Home Spaces: Today's meetings on Home: a summary's meeting is a row that opens beside Home; one dismissed from the deck leaves the day" {
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = hd_page(m)
+  let url = "https://calendar.google.com/calendar/event?eid=row"
+  let row = comma_app_state::RoutineItem::{ ..hd_row("r-cal", "Vendor call", url), detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "googlecalendar", source_name: "Google Calendar", link_href: url } }
+  let summary_url = "https://calendar.google.com/calendar/event?eid=sum"
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..hd_feed([hd_card("c", "text-list@1", [row])]), summary_links: [hb_link(1, "Budget sync", summary_url, "", " at 3pm")] }))
+  t.run_for(500.0)
+  debug_assert(hd_shows(t, "Budget sync") && hd_shows(t, "Vendor call"), "both: " + hd_words(t).join(" | "))
+  t.tap_text("Budget sync")
+  t.run_for(300.0)
+  let pages = m.ui.browser_tabs.get()
+  debug_assert(pages.length() == 1 && pages[0].url == summary_url && m.right_sidebar_open.get() && !hb_opened_outside(fx), "opened beside Home")
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck("r-cal", "Vendor call")))
+  t.run_for(500.0)
+  debug_assert(!hd_shows(t, "Vendor call") && hd_shows(t, "Budget sync"), "the dismissed one gone: " + hd_words(t).join(" | "))
+  t.dispose()
+}
+
+test "Home Spaces: Home calendar: the connect button offers the calendars, and installs the one picked in the workspace" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = hc_page(m)
+  fr_press(t, msg("home_daily_meetings_connect"))
+  debug_assert(t.query(view::Role::Menu, label=msg("home_daily_meetings_connect")) is Some(_), "the menu says what it is for")
+  debug_assert(hc_items(t) == [msg("home_daily_calendar_google"), msg("home_daily_calendar_outlook"), msg("home_daily_calendar_other")], "Google Calendar, Outlook, Don't see your mailbox?: " + hc_items(t).join(" | "))
+  hc_pick(t, msg("home_daily_calendar_outlook"))
+  t.run_for(300.0)
+  fr_press(t, msg("home_daily_meetings_connect"))
+  hc_pick(t, msg("home_daily_calendar_google"))
+  t.run_for(300.0)
+  let installs : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::InstallPlugin(id, _, ws) => installs.push(id + "@" + ws)
+      _ => ()
+    }
+  }
+  debug_assert(installs == ["outlook@w", "google@w"], "installed as picked, in the workspace it was picked in: " + installs.join(","))
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "Plugins not opened")
+  t.dispose()
+}
+
+test "Team Workspace Home (#6904): its briefing read with no app connected offers to connect one, not All cleared; once one is, no more" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  hr_spaces_read(m)
+  m.workspace_team.set(true)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w-team", state: "empty" }))
+  let t = fr_page(m)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_widget_new")) is Some(_), "New widget card shown in place of legacy starters: " + fr_words(t).join(" | "))
+  debug_assert(!fr_shows(t, msg("recommendations_status_cleared")), "no All cleared before any briefing was made")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), sources: [comma_app_state::RoutineSource::named("GitHub"), comma_app_state::RoutineSource::named("Slack")] }))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_daily_connect_action")) is None, "legacy Connect apps starter stays absent: " + fr_words(t).join(" | "))
+  // (they are managed from the menu of the Space's own blank room)
+  let (x, y, w, h) = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  t.right_click(x + w / 2.0, y + h - 90.0)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("home_space_apps"))
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins), "Connected apps opens Plugins")
+  t.dispose()
+}
+
+test "Home Spaces: direct daily calendar row opens in-app browser while briefing calendar row focuses deck card inside Home" {
+  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = fr_page(m)
+  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "googlecalendar",
+    source_name: "Google Calendar",
+    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+  })
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
+  t.run_for(400.0)
+  let tabs_before = m.ui.browser_tabs.get().length()
+  t.tap_text("Design review at 3pm")
+  t.run_for(200.0)
+  debug_assert(m.ui.browser_tabs.get().length() == tabs_before, "briefing calendar row does not open browser tab")
+  debug_assert(m.ui.deck_focus_id.get().1 == "r-meet", "briefing calendar row focuses its review card in Home")
+  // (back from the decisions it opened)
+  t.key(ui::key_escape)
+  t.run_for(500.0)
+
+  // Direct calendar-only row opens in-app browser
+  let now = m.clock.get()
+  let href = "https://calendar.google.com/calendar/event?eid=abc"
+  let direct = comma_app_state::UpcomingMeetingItem::{ id: "ev", occurrence_key: "ev:a", title: "Calendar link probe", start_ms: now, end_ms: now + 600000L, meeting_url: "", meeting_platform: "", html_link: href, source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0, attendees: [] }
+  m.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [direct], loading: false, error: false }))
+  t.run_for(400.0)
+  debug_assert(shows(t, "Calendar link probe"), "calendar row rendered")
+  t.tap_text("Calendar link probe")
+  t.run_for(300.0)
+  let external = fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(href)))
+  debug_assert(!external, "clicked calendar row must not emit host OpenUrl")
+  debug_assert(m.right_sidebar_open.get(), "clicked calendar row opens in-app browser sidebar")
+  t.dispose()
+}
+
+test "Home Spaces: parity gate: Connect apps opens Plugins; Invite member sends the core's invite" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  hr_spaces_read(m)
+  let t = gate_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "empty" }))
+  t.run_for(400.0)
+  let (gx, gy, gw, gh) = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
+  t.right_click(gx + gw / 2.0, gy + gh - 90.0)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("home_space_apps"))
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins), "Connected apps menu opens Plugins")
+  t.dispose()
+  let n = comma_app_state::AppModel::new()
+  spaces_on(n)
+  let fx : Array[comma_app_state::Effect] = []
+  n.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  n.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  n.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::TeamMembers))
+  let u = gate_page(n)
+  gate_more(n, comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{ ..comma_app_state::team_none, workspace: "ws-team", name: "Acme Studio", slug: "acme", role: "owner", can_manage: true, member_count: 1, seat_limit: 10 }))
+  u.run_for(400.0)
+  u.click(view::Role::Button, label=msg("team_settings_invite"))
+  u.run_for(400.0)
+  debug_assert(u.query(view::Role::Button, label=msg("team_settings_invite_send"), disabled=true) is Some(_), "nothing to send yet:\n\{gate_dump(u)}")
+  u.click(view::Role::TextField, label=msg("team_settings_invite_email"))
+  u.type_text("kai@example.com")
+  u.run_for(200.0)
+  u.click(view::Role::Button, label=msg("team_settings_invite_send"))
+  u.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Invite("kai@example.com", "member"))), "the core's invite sent")
+  u.dispose()
+}
+
+test "Home Spaces: route split: the app's dark is the canvas's alone, the Space's the chrome's alone" {
+  let m = rsp_model()
+  spaces_on(m)
+  themed_home(m)
+  let t = page(m)
+  t.run_shown(400.0)
+  let ground = fn() { comma_ui::in_chrome(fn() { comma_ui::window_ground() }) }
+  let canvas = fn() { comma_ui::in_app_theme(fn() { comma_ui::colors().main_panel_bg }) }
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeLight)
+  t.run_shown(100.0)
+  let (g0, c0) = (ground(), canvas())
+  comma_ui::set_dark(Some(true))
+  t.run_shown(100.0)
+  let (g1, c1) = (ground(), canvas())
+  debug_assert(g1 == g0 && c1 != c0, "dark in the app: the chrome as it was, the canvas turned")
+  // (as drawn too: the canvas's ground is on its card, the chrome's words over the light ground stay dark)
+  let mut on_card = false
+  let card = split_cards(t)
+  for d in t.drawn() {
+    if d.ground == c1 && d.w > 800.0 { on_card = true }
+  }
+  debug_assert(on_card && card.length() == 1, "drawn on the card")
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeDark)
+  comma_ui::set_dark(Some(false))
+  t.run_shown(100.0)
+  debug_assert(ground() != g0 && canvas() == c0, "dark in the Space: the chrome alone")
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  t.dispose()
+}
+
+test "Home Spaces: alignment gate 4: dropdown and action menus" {
+  // 4a. People add menu
+  let m4a = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::People))
+  spaces_on(m4a)
+  let _ = m4a.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m4a.settings_feed.get(), people: Some([]) })))
+  let t4a = page(m4a)
+  t4a.run_for(600.0)
+  t4a.click(view::Role::Button, label=msg("people_add"))
+  t4a.run_for(400.0)
+  t4a.assert_audit_with(ag_policy(), label="4a-people-add-menu")
+  let p_items : Array[(String, (Double, Double, Double, Double))] = []
+  for mi in t4a.all(view::Role::MenuItem) {
+    p_items.push((mi.label, mi.rect))
+  }
+  debug_assert(p_items.length() >= 3, "4a-people-add-menu has >= 3 items")
+  ag_assert_left_aligned("4a-people-add-menu", p_items)
+  ag_assert_right_aligned("4a-people-add-menu", p_items)
+  t4a.dispose()
+
+  // 4b. Plugins skill menu
+  let m4b = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  spaces_on(m4b)
+  ag_setup_skills(m4b)
+  let t4b = page(m4b)
+  t4b.run_for(600.0)
+  t4b.click(view::Role::Tab, label=msg("plugins_skills"))
+  t4b.run_for(400.0)
+  t4b.click(view::Role::Button, label="View Release notes skill details")
+  t4b.run_for(400.0)
+  t4b.click(view::Role::Button, label=msg("plugins_skills_actions"))
+  t4b.run_for(600.0)
+  t4b.assert_audit_with(ag_policy(), label="4b-plugins-skill-menu")
+  let s_items : Array[(String, (Double, Double, Double, Double))] = []
+  for mi in t4b.all(view::Role::MenuItem) {
+    s_items.push((mi.label, mi.rect))
+  }
+  debug_assert(s_items.length() >= 2, "4b-plugins-skill-menu has >= 2 items")
+  ag_assert_left_aligned("4b-plugins-skill-menu", s_items)
+  ag_assert_right_aligned("4b-plugins-skill-menu", s_items)
+  t4b.dispose()
+
+  // 4c. Home calendar menu (an app is connected and no calendar is)
+  let m4c = comma_app_state::AppModel::new()
+  spaces_on(m4c)
+  ag_setup_account_menu(m4c)
+  ag_setup_home_desk(m4c)
+  m4c.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m4c.recommendations.get(), sources: [comma_app_state::RoutineSource::named("Linear")] }))
+  let t4c = page(m4c)
+  t4c.run_for(600.0)
+  t4c.click(view::Role::Button, label=msg("home_daily_meetings_connect"))
+  t4c.run_for(600.0)
+  t4c.assert_audit_with(ag_policy(), label="4c-home-calendar-menu")
+  let c_items : Array[(String, (Double, Double, Double, Double))] = []
+  for mi in t4c.all(view::Role::MenuItem) {
+    c_items.push((mi.label, mi.rect))
+  }
+  debug_assert(c_items.length() >= 2, "4c-home-calendar-menu has >= 2 items")
+  ag_assert_left_aligned("4c-home-calendar-menu", c_items)
+  ag_assert_right_aligned("4c-home-calendar-menu", c_items)
+  t4c.dispose()
+}
+
+test "Home Spaces: window backdrop: supported host gates UnderWindow on actual translucency, paints translucent shell rect, handles mismatch/0%/100%, and debounces slider keys" {
+  reset_backdrop_test_state()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  themed_home(m)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    follow_device_prefs(root, m)
+    app_frame(root, m, route_page)
+  }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_window_backdrop_supported(true)
+  // Re-open Appearance so it mounts under the supported desktop host, and press its switch to exercise follow_device_prefs.
+  m.act(comma_app_state::AppAction::CloseSettings)
+  t.run_shown(400.0)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  t.run_shown(400.0)
+  // (the Window translucency switch, on by default, turned off by a press on it, as a person does)
+  debug_assert(t.query(view::Role::Switch, label=msg("settings_window_translucency"), checked=view::Check::On) is Some(_), "Window translucency starts on")
+  t.click(view::Role::Switch, label=msg("settings_window_translucency"))
+  t.run_shown(400.0)
+  debug_assert(m.pref("windowTranslucency", "true") == "false", "pressing the switch turns windowTranslucency off")
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "turning windowTranslucency off sets WindowBackdrop::None")
+  let off_drawn = shell_ground_rect_colors(t, 1280.0, 820.0)
+  debug_assert(off_drawn.length() > 0 && (off_drawn[0] & 0xFFL) == 0xFFL, "rendered shell ground is opaque when translucency off")
+  debug_assert(shows(t, msg("settings_window_translucency")), "Appearance shows Window translucency toggle on supported host")
+  debug_assert(!shows(t, msg("settings_window_transparency")), "slider is hidden while Window translucency is off")
+
+  // Turn translucency ON (default 50% transparency, system_dark == false, Comma theme == light -> matching appearance).
+  t.click(view::Role::Switch, label=msg("settings_window_translucency"))
+  t.run_shown(400.0)
+  debug_assert(m.pref("windowTranslucency", "false") == "true", "pressing the switch again turns windowTranslucency on")
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::UnderWindow, "turning windowTranslucency on requests WindowBackdrop::UnderWindow")
+  let d50 = shell_ground_rect_colors(t, 1280.0, 820.0)
+  debug_assert(d50.length() > 0, "rendered shell ground rect present at 50%")
+  let a50 = d50[0] & 0xFFL
+  debug_assert(a50 >= 0x7EL && a50 <= 0x81L, "rendered shell ground at 50% has ~50% alpha: \{a50}")
+  debug_assert(shows(t, msg("settings_window_transparency")), "slider is visible while Window translucency is on")
+  debug_assert(shows(t, "50%"), "slider readout shows 50%")
+
+  // Windows Acrylic contrast boost activates when translucent + matching appearance.
+  comma_ui::set_window_acrylic_contrast(true)
+  debug_assert(comma_ui::in_chrome(fn() { comma_ui::window_acrylic_active() }), "Windows acrylic contrast active when translucent and appearance matches")
+
+  // The app's own Dark mode is no mismatch: the ground is the shell's chrome, which goes by the Space.
+  comma_ui::set_dark(Some(true))
+  t.run_shown(200.0)
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::UnderWindow, "Dark mode leaves the chrome's ground translucent")
+  comma_ui::set_dark(Some(false))
+  // Theme / system appearance mismatch: a dark Space while system is light -> falls back to opaque ground AND releases UnderWindow backdrop.
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeDark)
+  t.run_shown(200.0)
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "appearance mismatch releases native UnderWindow backdrop to keep partial damage fast")
+  let mm_drawn = shell_ground_rect_colors(t, 1280.0, 820.0)
+  debug_assert(mm_drawn.length() > 0 && (mm_drawn[0] & 0xFFL) == 0xFFL, "rendered shell ground falls back to opaque on mismatch")
+  debug_assert(!comma_ui::in_chrome(fn() { comma_ui::window_acrylic_active() }), "acrylic contrast disabled when ground falls back to opaque")
+
+  // Restore matching light theme and change transparency to 80% -> re-enables UnderWindow and paints ~20% alpha (~51 / 0x33).
+  comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("windowTransparency", "80"))))
+  t.run_shown(300.0)
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::UnderWindow, "restoring matching appearance re-enables UnderWindow")
+  let d80 = shell_ground_rect_colors(t, 1280.0, 820.0)
+  debug_assert(d80.length() > 0, "rendered shell ground rect present at 80%")
+  let a80 = d80[0] & 0xFFL
+  debug_assert(a80 >= 0x32L && a80 <= 0x34L, "rendered shell ground at 80% has ~20% alpha: \{a80}")
+  debug_assert(shows(t, "80%"), "slider readout updates to 80%")
+
+  // Click Reset button -> restores 50%.
+  t.click(view::Role::Button, label=msg("settings_window_transparency_reset"))
+  t.run_shown(350.0)
+  debug_assert(m.pref("windowTransparency", "50") == "50", "reset button restores windowTransparency to 50")
+  debug_assert(shows(t, "50%"), "slider readout returns to 50% after reset")
+
+  // Keyboard stepping on the real Appearance slider (key_step=1 matching WindowTransparencySetting.tsx) persists to m.pref after 400ms.
+  t.click(view::Role::Slider, label=msg("settings_window_transparency"))
+  t.run_shown(100.0)
+  let before_keys = m.pref("windowTransparency", "50").to_int().unwrap_or(50)
+  t.key(4)
+  t.run_shown(100.0)
+  t.key(4)
+  t.run_shown(200.0)
+  debug_assert(m.pref("windowTransparency", "50") == "\{before_keys}", "Appearance slider defers pref commit during 400ms debounce")
+  t.run_shown(500.0)
+  let after_keys = before_keys + 2
+  let got_pref = m.pref("windowTransparency", "50")
+  debug_assert(got_pref == "\{after_keys}", "Appearance slider persists keyboard step (+2) to pref: got \{got_pref}")
+
+  // 0% transparency -> 100% opaque ground AND releases native UnderWindow backdrop.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("windowTransparency", "0"))))
+  t.run_shown(300.0)
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::None, "0% transparency releases UnderWindow backdrop")
+  let d0 = shell_ground_rect_colors(t, 1280.0, 820.0)
+  debug_assert(d0.length() > 0 && (d0[0] & 0xFFL) == 0xFFL, "rendered shell ground at 0% is opaque")
+  debug_assert(!comma_ui::in_chrome(fn() { comma_ui::window_acrylic_active() }), "0% transparency disables acrylic contrast")
+
+  // 100% transparency -> UnderWindow re-enabled, fully clear ground (0L).
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("windowTransparency", "100"))))
+  t.run_shown(300.0)
+  debug_assert(t.window_backdrop() == hostapi::WindowBackdrop::UnderWindow, "100% transparency re-enables UnderWindow")
+  debug_assert(comma_ui::window_ground() == 0L, "100% transparency paints fully clear ground (0L)")
+
+  t.dispose()
+  reset_backdrop_test_state()
+}
+
+test "Home Spaces: running tasks render as separate cards with secondary-ink icon and exact slot height" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-run-1", title: "Draft the release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+    comma_app_state::TaskItem::{ id: "t-run-2", title: "Book the venue", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
+  spaces_on(m)
+  let t = fr_page(m)
+  t.run_for(400.0)
+  let card_pad = comma_tokens::space_sm
+  let card_gap = comma_tokens::space_sm
+  let card_h = widget_row_height + 2.0 * card_pad
+  let g = t.get(view::Role::Group, label=msg("home_daily_todos")).rect
+  let expected_h2 = 2.0 * comma_tokens::space_lg + comma_tokens::type_scale_text_xs.line + comma_tokens::space_sm + 2.0 * card_h + card_gap + comma_tokens::border_width_0_5
+  debug_assert((g.3 - expected_h2).abs() < 0.5, "slot height matches 2 separate cards: got=" + g.3.to_string() + " want=" + expected_h2.to_string())
+  let b1 = t.get(view::Role::Button, label="Draft the release notes").rect
+  let b2 = t.get(view::Role::Button, label="Book the venue").rect
+  let row_gap = b2.1 - (b1.1 + b1.3)
+  let expected_row_gap = 2.0 * card_pad + card_gap
+  debug_assert((row_gap - expected_row_gap).abs() < 0.5, "running tasks stand in separate cards: row_gap=" + row_gap.to_string() + " want=" + expected_row_gap.to_string())
+  let ink = SpaceInk::{ tokens: space_tokens(fn() { home_theme_shown(m, m.spaces_home.active.untracked()) }) }
+  let want_icon = ink.secondary()
+  let blue_icon = ink.tone(WidgetTone::ToneNext)
+  let mut saw_icon = false
+  let mut saw_blue = false
+  for d in t.drawn() {
+    if d.image is Some(_) && d.x >= b1.0 - 0.5 && d.x + d.w <= b1.0 + b1.2 + 0.5 && d.y >= b1.1 - 0.5 && d.y + d.h <= b1.1 + b1.3 + 0.5 && (d.w - comma_tokens::space_xl).abs() < 0.5 {
+      if d.tint == want_icon {
+        saw_icon = true
+      }
+      if d.tint == blue_icon {
+        saw_blue = true
+      }
+    }
+  }
+  debug_assert(saw_icon && !saw_blue, "running task icon uses ink.secondary() instead of ToneNext")
+  t.dispose()
+}

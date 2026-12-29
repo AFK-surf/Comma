@@ -174,9 +174,9 @@ defmodule BillingCommerce.Subscriptions do
     source_type = required(attrs, :source_type)
 
     with :ok <- validate_source(source_type, @purchase_sources),
-         {:ok, period} <- explicit_period(attrs),
          {:ok, package_version} <-
            PackageCatalog.get_package_version(package_lookup(attrs, repo, sql)),
+         {:ok, period} <- explicit_period(attrs, package_version),
          :ok <- validate_package_surface(package_version, required(attrs, :surface)),
          :ok <- ensure_account(repo, sql, account_id, attrs),
          :ok <- PackageCatalog.ensure_issuable(package_version, period.valid_from),
@@ -568,7 +568,7 @@ defmodule BillingCommerce.Subscriptions do
          :ok <-
            validate_account_surface(repo, sql, cycle.billing_account_id, package_version.surface),
          :ok <- PackageCatalog.ensure_issuable(package_version, cycle.valid_from),
-         {:ok, policy} <- Policy.normalize(package_version.usage_policy) do
+         {:ok, policy} <- Policy.normalize(PackageCatalog.effective_usage_policy(package_version)) do
       repo.transaction(fn ->
         locked = lock_cycle!(repo, sql, cycle.id)
 
@@ -999,7 +999,14 @@ defmodule BillingCommerce.Subscriptions do
     end
   end
 
-  defp explicit_period(attrs) do
+  defp explicit_period(attrs, %{kind: "one_time", grant_period: "permanent"}) do
+    case attrs[:valid_from] || attrs["valid_from"] do
+      %DateTime{} = valid_from -> {:ok, %{valid_from: valid_from, expires_at: nil}}
+      _ -> {:error, :explicit_valid_from_required}
+    end
+  end
+
+  defp explicit_period(attrs, _package_version) do
     valid_from = attrs[:valid_from] || attrs["valid_from"]
     expires_at = attrs[:expires_at] || attrs["expires_at"]
 

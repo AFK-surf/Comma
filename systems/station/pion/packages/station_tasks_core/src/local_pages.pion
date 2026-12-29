@@ -1,0 +1,722 @@
+// Local ember-page `task.read` & `task.say` plus coding-slot workspace lookup
+// over single authoritative `<data_dir>/station.db` v12.
+//
+// Mirrors `systems/station/src/tasks/tasks.ts`:
+// - `ownTask`: `threads WHERE surface = 'ember' AND channel = ? AND thread_ts = ?`
+// - `readHere`: `after` (>=0 default 0), `limit` (0..=100 default 100; 0 returns `[]`),
+//   returns `{ task, title, messages, through }`
+// - `sayHere`: `text` 1..=200_000 Unicode scalar code points, `key` 1..=128 JS UTF-16 code units,
+//   idempotent via `task_posts (thread, station, session='task.say', key)`, delivers & wakes
+//   real subscriber sessions in `thread_sessions`.
+// - `resolve_coding_workspace`: specified active slot -> primary slot -> first active slot.
+
+import "base_codec"
+import "sql_db"
+
+pub let COMMA_STATION_SURFACE : String = "ember"
+pub let LOCAL_READ_LIMIT : Int = 100
+pub let LOCAL_SAY_MAX_CODEPOINTS : Int = 200000
+pub let LOCAL_SAY_MAX_KEY_UTF16 : Int = 128
+
+fn is_ascii_upper_or_digit(b : Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+}
+
+fn is_ascii_digit(b : Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+fn all_bytes_match(s : String, pred : (Int) -> Bool) -> Bool {
+  let b = s.to_bytes()
+  if b.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < b.length() {
+    if !pred(b[i].to_int() & 0xFF) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Parses a thread address `CHANNEL/SECS.MICROS` matching `instructions.ts:parseThreadAddress`.
+pub fn parse_thread_address(value : String) -> Option[(String, String)] {
+  let v = value.trim().to_string()
+  let b = v.to_bytes()
+  let mut slash = -1
+  let mut i = 0
+  while i < b.length() {
+    if (b[i].to_int() & 0xFF) == 47 {
+      slash = i
+      break
+    }
+    i = i + 1
+  }
+  if slash <= 0 || slash + 1 >= b.length() {
+    return None
+  }
+  let channel = v.slice(0, slash).to_string()
+  let ts = v.slice(slash + 1, v.length()).to_string()
+  let tb = ts.to_bytes()
+  let mut dot = -1
+  let mut j = 0
+  while j < tb.length() {
+    if (tb[j].to_int() & 0xFF) == 46 {
+      dot = j
+      break
+    }
+    j = j + 1
+  }
+  if dot <= 0 || dot + 1 >= tb.length() {
+    return None
+  }
+  let secs = ts.slice(0, dot).to_string()
+  let micros = ts.slice(dot + 1, ts.length()).to_string()
+  if all_bytes_match(channel, is_ascii_upper_or_digit) &&
+  all_bytes_match(secs, is_ascii_digit) &&
+  all_bytes_match(micros, is_ascii_digit) {
+    Some((channel, ts))
+  } else {
+    None
+  }
+}
+
+/// Counts Unicode scalar code points in a UTF-8 string (matches JS `Array.from(s).length`).
+pub fn unicode_code_point_count(s : String) -> Int {
+  let b = s.to_bytes()
+  let n = b.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n {
+    let c0 = b[i].to_int() & 0xFF
+    let step = if c0 < 0x80 {
+      1
+    } else if c0 >= 0xC2 && c0 <= 0xDF && i + 1 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      if (c1 & 0xC0) == 0x80 { 2 } else { 1 }
+    } else if c0 >= 0xE0 && c0 <= 0xEF && i + 2 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      if (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 { 3 } else { 1 }
+    } else if c0 >= 0xF0 && c0 <= 0xF4 && i + 3 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      let c3 = b[i + 3].to_int() & 0xFF
+      if (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 { 4 } else { 1 }
+    } else {
+      1
+    }
+    count = count + 1
+    i = i + step
+  }
+  count
+}
+
+/// Counts JavaScript UTF-16 code units in a UTF-8 string (matches JS `s.length`).
+/// Non-BMP scalar values (> U+FFFF) occupy 2 UTF-16 code units (surrogate pair).
+pub fn js_utf16_code_unit_len(s : String) -> Int {
+  let b = s.to_bytes()
+  let n = b.length()
+  let mut i = 0
+  let mut units = 0
+  while i < n {
+    let c0 = b[i].to_int() & 0xFF
+    if c0 < 0x80 {
+      units = units + 1
+      i = i + 1
+    } else if c0 >= 0xC2 && c0 <= 0xDF && i + 1 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      if (c1 & 0xC0) == 0x80 {
+        units = units + 1
+        i = i + 2
+      } else {
+        units = units + 1
+        i = i + 1
+      }
+    } else if c0 >= 0xE0 && c0 <= 0xEF && i + 2 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      if (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 {
+        units = units + 1
+        i = i + 3
+      } else {
+        units = units + 1
+        i = i + 1
+      }
+    } else if c0 >= 0xF0 && c0 <= 0xF4 && i + 3 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      let c3 = b[i + 3].to_int() & 0xFF
+      if (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 {
+        units = units + 2
+        i = i + 4
+      } else {
+        units = units + 1
+        i = i + 1
+      }
+    } else {
+      units = units + 1
+      i = i + 1
+    }
+  }
+  units
+}
+
+fn find_local_ember_thread(
+  d : sql_db::Db,
+  task : String,
+) -> Result[(Int64, Option[String], Option[String]), TaskError] {
+  let (channel, thread_ts) = match parse_thread_address(task) {
+    Some(pair) => pair
+    None => return Err(task_err("unknown_task", "no Task " + task + " of this station"))
+  }
+  let mut found : Option[(Int64, Option[String], Option[String])] = None
+  match d.each_row_args(
+    "SELECT id, title, auto_title FROM threads WHERE surface = ? AND channel = ? AND thread_ts = ?",
+    [
+      sql_db::SqlArg::Str(COMMA_STATION_SURFACE),
+      sql_db::SqlArg::Str(channel),
+      sql_db::SqlArg::Str(thread_ts),
+    ],
+    fn(cur : sql_db::RowCursor) {
+      found = Some((cur.raw_i64(0), cur.opt_str(1), cur.opt_str(2)))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  match found {
+    Some(row) => Ok(row)
+    None => Err(task_err("unknown_task", "no Task " + task + " of this station"))
+  }
+}
+
+fn parse_optional_milestones(raw : Option[String]) -> Option[Array[String]] {
+  match raw {
+    None => None
+    Some(s) =>
+    match base_codec::json_parse(s) {
+      Ok(base_codec::Json::Arr(items)) => {
+        let out : Array[String] = []
+        for item in items {
+          match item {
+            base_codec::Json::Str(v) => out.push(v)
+            _ => ()
+          }
+        }
+        Some(out)
+      }
+      _ => None
+    }
+  }
+}
+
+fn next_unique_entry_ts(d : sql_db::Db, thread_id : Int64, now_ms : Int64) -> Result[String, TaskError] {
+  let mut micros = now_ms * 1000L
+  while true {
+    let fraction = (1000000L + micros % 1000000L).to_string()
+    let ts = (micros / 1000000L).to_string() + "." + fraction.slice(1, 7).to_string()
+    if !task_row_exists(
+      d,
+      "SELECT 1 FROM entries WHERE thread = ? AND ts = ?",
+      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts)],
+    )? {
+      return Ok(ts)
+    }
+    micros = micros + 1L
+  }
+  Err(task_err("storage_error", "failed to allocate entry ts"))
+}
+
+/// Creates (or reuses) a real local ember page (`surface = 'ember'`) and optionally subscribes
+/// a session in `sessions` + `thread_sessions` + `pion_turn_sessions`.
+pub fn TaskEngine::open_local_page(
+  self : TaskEngine,
+  channel : String,
+  thread_ts : String,
+  title : Option[String] = None,
+  auto_title : Option[String] = None,
+  created_by : Option[String] = None,
+  session_key : Option[String] = None,
+  runtime : String = "codex",
+  model : String = "default",
+  workspace : String = "",
+) -> Result[Int64, TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  let now = (self.clock)()
+  let addr = channel + "/" + thread_ts
+  self.db.tx_task(fn(d : sql_db::Db) -> Result[Int64, TaskError] {
+    match d.run_args(
+      "INSERT OR IGNORE INTO threads (surface, channel, thread_ts, title, auto_title, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        sql_db::SqlArg::Str(COMMA_STATION_SURFACE),
+        sql_db::SqlArg::Str(channel),
+        sql_db::SqlArg::Str(thread_ts),
+        sql_opt_str(title),
+        sql_opt_str(auto_title),
+        sql_opt_str(created_by),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    let mut tid = 0L
+    match d.each_row_args(
+      "SELECT id FROM threads WHERE surface = ? AND channel = ? AND thread_ts = ?",
+      [
+        sql_db::SqlArg::Str(COMMA_STATION_SURFACE),
+        sql_db::SqlArg::Str(channel),
+        sql_db::SqlArg::Str(thread_ts),
+      ],
+      fn(cur : sql_db::RowCursor) { tid = cur.raw_i64(0) },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    if tid <= 0L {
+      return Err(task_err("storage_error", "failed to open local ember page"))
+    }
+    match session_key {
+      Some(skey) if skey.trim().to_string() != "" => {
+        let sk = skey.trim().to_string()
+        match d.run_args(
+          "INSERT OR IGNORE INTO sessions (key, connect, host, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at, told_notes) VALUES (?, 'ember', ?, 'thread', ?, NULL, ?, 'default', 0, ?, NULL, ?, NULL, NULL, ?, 0, ?, ?, ?)",
+          [
+            sql_db::SqlArg::Str(sk),
+            sql_db::SqlArg::Str(COMMA_STATION_SURFACE),
+            sql_opt_str(title),
+            sql_db::SqlArg::Str(runtime),
+            sql_db::SqlArg::Str(model),
+            sql_db::SqlArg::Str(workspace),
+            sql_db::SqlArg::Str("tok:" + sk),
+            sql_db::SqlArg::I64(now),
+            sql_db::SqlArg::I64(now),
+            sql_db::SqlArg::Str(""),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+        match d.run_args(
+          "INSERT OR IGNORE INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, ?, 'ember', ?)",
+          [sql_db::SqlArg::I64(tid), sql_db::SqlArg::Str(sk), sql_db::SqlArg::I64(now)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+        match d.run_args(
+          "INSERT OR IGNORE INTO pion_turn_sessions (session_key, peer, task, slot, is_primary, state, turn_phase, generation, updated_at) VALUES (?, '', ?, 'lead', 1, 'idle', 'idle', 1, ?)",
+          [
+            sql_db::SqlArg::Str(sk),
+            sql_db::SqlArg::Str(addr),
+            sql_db::SqlArg::I64(now),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+      }
+      _ => ()
+    }
+    Ok(tid)
+  })
+}
+
+/// Appends a message or milestone entry directly to a local ember page (for seeding/tests).
+pub fn TaskEngine::append_local_page_entry(
+  self : TaskEngine,
+  thread_id : Int64,
+  kind : String,
+  author_kind : String,
+  author : String,
+  text : Option[String],
+  declared : Option[String] = None,
+  milestones : Option[Array[String]] = None,
+) -> Result[Int64, TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  let now = (self.clock)()
+  let ms_json : Option[String] = match milestones {
+    Some(arr) => Some(base_codec::json_stringify(jstr_arr(arr)))
+    None => None
+  }
+  self.db.tx_task(fn(d : sql_db::Db) -> Result[Int64, TaskError] {
+    let n = next_entry_n(d, thread_id)?
+    let ts = next_unique_entry_ts(d, thread_id, now)?
+    match d.run_args(
+      "INSERT INTO entries (thread, n, ts, kind, author_kind, author, text, at, declared, milestones) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(n),
+        sql_db::SqlArg::Str(ts),
+        sql_db::SqlArg::Str(kind),
+        sql_db::SqlArg::Str(author_kind),
+        sql_db::SqlArg::Str(author),
+        sql_opt_str(text),
+        sql_db::SqlArg::I64(now),
+        sql_opt_str(declared),
+        sql_opt_str(ms_json),
+      ],
+    ) {
+      Ok(_) => Ok(n)
+      Err(e) => Err(task_err("storage_error", e.message))
+    }
+  })
+}
+
+/// `task.read` over a real local ember page (`surface = 'ember'`).
+/// Mirrors `Cue/systems/station/src/tasks/tasks.ts:2013-2038`.
+/// `limit == 0` strictly returns `messages: []`.
+pub fn TaskEngine::local_task_read(
+  self : TaskEngine,
+  params : base_codec::Json,
+) -> Result[base_codec::Json, TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  let task = jget_trimmed_str(params, "task")
+  let d = self.db.db()
+  let (thread_id, title_opt, auto_title_opt) = find_local_ember_thread(d, task)?
+  let after = match jget_nonneg_int64(params, "after") {
+    Some(n) => n
+    None => 0L
+  }
+  let raw_limit = match jget_nonneg_int64(params, "limit") {
+    Some(n) =>
+    if n > LOCAL_READ_LIMIT.to_int64() {
+      LOCAL_READ_LIMIT
+    } else {
+      n.to_int()
+    }
+    None => LOCAL_READ_LIMIT
+  }
+  let messages : Array[base_codec::Json] = []
+  if raw_limit > 0 {
+    match d.each_row_args(
+      "SELECT n, author_kind, author, text, at, declared, milestones FROM entries WHERE thread = ? AND n > ? AND ((kind = 'message' AND text IS NOT NULL) OR kind = 'milestone') ORDER BY n ASC LIMIT ?",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(after),
+        sql_db::SqlArg::I64(raw_limit.to_int64()),
+      ],
+      fn(cur : sql_db::RowCursor) {
+        let fields : Array[(String, base_codec::Json)] = [
+          ("seq", base_codec::json_int64(cur.raw_i64(0))),
+          ("author_kind", base_codec::json_str(cur.str(1))),
+          ("author", base_codec::json_str(cur.str(2))),
+          ("text", base_codec::json_str(cur.opt_str(3).unwrap_or(""))),
+          ("at", base_codec::json_int64(cur.raw_i64(4))),
+          ("declared", jopt_str(cur.opt_str(5))),
+        ]
+        match parse_optional_milestones(cur.opt_str(6)) {
+          Some(ms) => fields.push(("milestones", jstr_arr(ms)))
+          None => ()
+        }
+        messages.push(base_codec::json_obj(fields))
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+  }
+  let mut through = 0L
+  match d.each_row_args(
+    "SELECT COALESCE(MAX(n), 0) FROM entries WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) { through = cur.raw_i64(0) },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  let effective_title = match title_opt {
+    Some(t) => Some(t)
+    None => auto_title_opt
+  }
+  Ok(base_codec::json_obj([
+    ("task", base_codec::json_str(task)),
+    ("title", jopt_str(effective_title)),
+    ("messages", base_codec::json_arr(messages)),
+    ("through", base_codec::json_int64(through)),
+  ]))
+}
+
+/// `task.say` over a real local ember page (`surface = 'ember'`).
+/// Mirrors `Cue/systems/station/src/tasks/tasks.ts:2040-2055`.
+/// Validates `text` in Unicode scalar code points (1..=200_000) and `key` in JS UTF-16
+/// code units (1..=128), enforces idempotency via `task_posts`, and delivers to all
+/// `thread_sessions` so the runner wakes real subscriber sessions.
+pub fn TaskEngine::local_task_say(
+  self : TaskEngine,
+  peer : String,
+  params : base_codec::Json,
+) -> Result[base_codec::Json, TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  let task = jget_trimmed_str(params, "task")
+  let said = jget_trimmed_str(params, "text")
+  let key = jget_trimmed_str(params, "key")
+  let req_raw = jget_trimmed_str(params, "requester")
+  let requester = if req_raw == "" { "Router" } else { req_raw }
+  let now = (self.clock)()
+  let author = peer + "/" + requester
+
+  self.db.tx_task(fn(d : sql_db::Db) -> Result[base_codec::Json, TaskError] {
+    let (thread_id, _, _) = find_local_ember_thread(d, task)?
+    if said == "" || unicode_code_point_count(said) > LOCAL_SAY_MAX_CODEPOINTS {
+      return Err(
+        task_err(
+          "invalid_params",
+          "text is required (at most " + LOCAL_SAY_MAX_CODEPOINTS.to_string() + " characters)",
+        ),
+      )
+    }
+    if key == "" || js_utf16_code_unit_len(key) > LOCAL_SAY_MAX_KEY_UTF16 {
+      return Err(
+        task_err(
+          "invalid_params",
+          "key is required (at most " + LOCAL_SAY_MAX_KEY_UTF16.to_string() + " characters)",
+        ),
+      )
+    }
+    let mut existing : Option[Int64] = None
+    match d.each_row_args(
+      "SELECT n FROM task_posts WHERE thread = ? AND station = ? AND session = 'task.say' AND key = ?",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::Str(peer),
+        sql_db::SqlArg::Str(key),
+      ],
+      fn(cur : sql_db::RowCursor) { existing = Some(cur.raw_i64(0)) },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match existing {
+      Some(n) => return Ok(base_codec::json_obj([("seq", base_codec::json_int64(n))]))
+      None => ()
+    }
+    let n = next_entry_n(d, thread_id)?
+    let ts = next_unique_entry_ts(d, thread_id, now)?
+    match d.run_args(
+      "INSERT INTO entries (thread, n, ts, kind, author_kind, author, text, at) VALUES (?, ?, ?, 'message', 'agent', ?, ?, ?)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(n),
+        sql_db::SqlArg::Str(ts),
+        sql_db::SqlArg::Str(author),
+        sql_db::SqlArg::Str(said),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO task_posts (thread, station, session, key, n) VALUES (?, ?, 'task.say', ?, ?)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::Str(peer),
+        sql_db::SqlArg::Str(key),
+        sql_db::SqlArg::I64(n),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    let subscribers : Array[String] = []
+    match d.each_row_args(
+      "SELECT session FROM thread_sessions WHERE thread = ? ORDER BY joined_at ASC, rowid ASC",
+      [sql_db::SqlArg::I64(thread_id)],
+      fn(cur : sql_db::RowCursor) { subscribers.push(cur.str(0)) },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    for skey in subscribers {
+      match d.run_args(
+        "INSERT OR IGNORE INTO pion_turn_sessions (session_key, peer, task, slot, is_primary, state, turn_phase, generation, updated_at) VALUES (?, '', ?, 'lead', 1, 'idle', 'idle', 1, ?)",
+        [
+          sql_db::SqlArg::Str(skey),
+          sql_db::SqlArg::Str(task),
+          sql_db::SqlArg::I64(now),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(task_err("storage_error", e.message))
+      }
+      match d.run_args(
+        "INSERT OR IGNORE INTO deliveries (session, thread, n, delivered_at) VALUES (?, ?, ?, NULL)",
+        [
+          sql_db::SqlArg::Str(skey),
+          sql_db::SqlArg::I64(thread_id),
+          sql_db::SqlArg::I64(n),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(task_err("storage_error", e.message))
+      }
+      match d.run_args(
+        "INSERT OR IGNORE INTO pion_turn_delivery_meta (session_key, thread, n, in_flight_gen, auto_run) VALUES (?, ?, ?, NULL, 1)",
+        [
+          sql_db::SqlArg::Str(skey),
+          sql_db::SqlArg::I64(thread_id),
+          sql_db::SqlArg::I64(n),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(task_err("storage_error", e.message))
+      }
+    }
+    Ok(base_codec::json_obj([("seq", base_codec::json_int64(n))]))
+  })
+}
+
+/// Resolves the workspace directory of the coding session taking part in `(peer, task)`
+/// following `Cue/systems/station/src/tasks/tasks.ts:1958-1977` slot resolution order:
+/// specified active slot -> primary active slot -> first active slot.
+/// Returns `Ok(None)` when no active session exists for `(peer, task)`.
+pub fn TaskEngine::resolve_coding_workspace(
+  self : TaskEngine,
+  peer : String,
+  task : String,
+  asked_slot : String,
+) -> Result[Option[String], TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  let t = task.trim().to_string()
+  if t == "" {
+    return Ok(None)
+  }
+  let d = self.db.db()
+  let tid = match find_task_thread(d, peer, t)? {
+    Some((id, _, _)) => id
+    None => return Ok(None)
+  }
+  let active : Array[(String, String, Bool)] = []
+  match d.each_row_args(
+    "SELECT ts.slot, ts.session, ts.is_primary FROM task_session_slots ts JOIN thread_sessions m ON m.thread = ts.thread AND m.session = ts.session WHERE ts.thread = ? ORDER BY ts.is_primary DESC, ts.slot ASC",
+    [sql_db::SqlArg::I64(tid)],
+    fn(cur : sql_db::RowCursor) {
+      active.push((cur.str(0), cur.str(1), cur.raw_i64(2) != 0L))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  // Fallback mirroring Node `tasks.ts:1331-1343`: if no explicit `task_session_slots` rows exist,
+  // derive legacy slots (`lead`, `slot-1`, ...) from `thread_sessions` in join order.
+  if active.length() == 0 {
+    let mut idx = 0
+    match d.each_row_args(
+      "SELECT session FROM thread_sessions WHERE thread = ? ORDER BY joined_at ASC, rowid ASC",
+      [sql_db::SqlArg::I64(tid)],
+      fn(cur : sql_db::RowCursor) {
+        let slot_name = if idx == 0 { "lead" } else { "slot-" + idx.to_string() }
+        active.push((slot_name, cur.str(0), idx == 0))
+        idx = idx + 1
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+  }
+  if active.length() == 0 {
+    return Ok(None)
+  }
+  let asked = asked_slot.trim().to_string()
+  let mut chosen_session : Option[String] = None
+  if asked != "" {
+    for item in active {
+      if item.0 == asked {
+        chosen_session = Some(item.1)
+        break
+      }
+    }
+  }
+  if chosen_session is None {
+    for item in active {
+      if item.2 {
+        chosen_session = Some(item.1)
+        break
+      }
+    }
+  }
+  if chosen_session is None {
+    chosen_session = Some(active[0].1)
+  }
+  let skey = match chosen_session {
+    Some(k) => k
+    None => return Ok(None)
+  }
+  let mut workspace : Option[String] = None
+  match d.each_row_args(
+    "SELECT workspace FROM sessions WHERE key = ?",
+    [sql_db::SqlArg::Str(skey)],
+    fn(cur : sql_db::RowCursor) {
+      let ws = cur.str(0)
+      if ws != "" {
+        workspace = Some(ws)
+      }
+    },
+  ) {
+    Ok(_) => Ok(workspace)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+/// Reads `sessions.workspace` for `session_key` (returns `""` if unknown or empty).
+pub fn TaskEngine::session_workspace(self : TaskEngine, session_key : String) -> String {
+  if self.db.is_closed() {
+    return ""
+  }
+  let mut ws = ""
+  let _ = self.db.db().each_row_args(
+    "SELECT IFNULL(workspace, '') FROM sessions WHERE key = ?",
+    [sql_db::SqlArg::Str(session_key)],
+    fn(cur : sql_db::RowCursor) { ws = cur.str(0) },
+  )
+  ws
+}
+
+/// Ensures `sessions.workspace` is populated with a controlled non-empty path
+/// (persisting `default_workspace` when empty or when `force_controlled` is set)
+/// and returns the authoritative workspace.
+pub fn TaskEngine::ensure_session_workspace(
+  self : TaskEngine,
+  session_key : String,
+  default_workspace : String,
+  force_controlled : Bool = false,
+) -> Result[String, TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  self.db.tx_task(fn(d : sql_db::Db) -> Result[String, TaskError] {
+    let mut existing = ""
+    match d.each_row_args(
+      "SELECT IFNULL(workspace, '') FROM sessions WHERE key = ?",
+      [sql_db::SqlArg::Str(session_key)],
+      fn(cur : sql_db::RowCursor) { existing = cur.str(0) },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    if !force_controlled && existing.trim().to_string() != "" {
+      return Ok(existing)
+    }
+    match d.run_args(
+      "UPDATE sessions SET workspace = ?, cwd = NULL WHERE key = ?",
+      [sql_db::SqlArg::Str(default_workspace), sql_db::SqlArg::Str(session_key)],
+    ) {
+      Ok(_) => Ok(default_workspace)
+      Err(e) => Err(task_err("storage_error", e.message))
+    }
+  })
+}

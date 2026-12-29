@@ -207,6 +207,9 @@ defmodule SalixAgent.LoopsRuntimeTest do
     assert {:ok, _} = Loops.end_owned(ctx.agent_id, id)
     assert {:ok, :unchanged} = install.()
     assert {:ok, %{"status" => "ended"}} = Store.get(id)
+
+    assert {:error, {:unsupported_cadence, "daily"}} =
+             Loops.install_preset_task_loop(group, task, "daily", "Daily reflection")
   end
 
   test "a compiled Loop selects and checkpoints a source without requesting a model decision", %{
@@ -823,6 +826,58 @@ defmodule SalixAgent.LoopsRuntimeTest do
     assert {:ok, %{"accepted" => true}} = Loops.send_event(ctx.agent_id, loop_id, event)
     assert await(fn -> message_with_source(ctx, "loop:#{loop_id}:evt") end, &(&1 != nil))
     refute message_with_source(ctx, "loop:#{loop_id}:lifecycle:undeliverable")
+  end
+
+  test "do_adopt evicts a stale-incarnation resident object and loads the new incarnation", %{
+    ctx: ctx
+  } do
+    elf = SpinfoamFixture.compile!(SalixAgent.Loops.Reflection.program())
+    path = "/loops/reflect-evict-#{SystemsRuntime.Proc.unique_integer([:positive])}.elf"
+    {:ok, event} = AgentWorkspace.prepare_write(ctx.agent_id, path, elf)
+    {:ok, _} = AgentWorkspace.seed_operation(ctx.agent_id, "runtime-test:" <> path, %{}, [event])
+
+    {:ok, created} =
+      Loops.create(ctx, %{
+        "path" => path,
+        "name" => "reflection evict test",
+        "every_minutes" => 120
+      })
+
+    loop_id = created["loop_id"]
+
+    obj1 = await(fn -> Host.object_for_loop(loop_id) end, &is_binary/1)
+    {:ok, row1} = Store.get(loop_id)
+    inc1 = row1["incarnation"]
+
+    # Simulate a cross-node update_trigger (DB bumps incarnation without local release_loop).
+    now = SystemsClock.system_time(:millisecond)
+
+    {:ok, _} =
+      Store.update(loop_id, fn row ->
+        {:ok,
+         Map.merge(row, %{
+           "trigger" => %{"every_minutes" => 30},
+           "next_run_at" => now + 30 * 60_000,
+           "incarnation" => inc1 + 1,
+           "object_id" => nil,
+           "updated_at" => now
+         })}
+      end)
+
+    SalixAgent.Loops.Reconciler.adopt(ctx.agent_id)
+
+    assert_object_unloaded(obj1)
+
+    obj2 =
+      await(
+        fn -> Host.object_for_loop(loop_id) end,
+        &(is_binary(&1) and &1 != obj1)
+      )
+
+    assert obj2 != obj1
+    {:ok, row2} = Store.get(loop_id)
+    assert row2["incarnation"] > inc1
+    assert row2["object_id"] == obj2
   end
 
   # An Agent Server gone with its node, as during a Pod replacement.

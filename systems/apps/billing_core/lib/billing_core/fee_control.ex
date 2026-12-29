@@ -1,47 +1,25 @@
 defmodule BillingCore.FeeControl do
   @moduledoc """
-  Fee-control checks with an explicit cache.
+  Hard fee availability checks before paid work starts.
 
-  `authorize/1` is the typed hard availability API. `check_cached/2` remains as
-  the migration wrapper for product/runtime callers still passing maps; owner:
-  billing platform, delete when Comma/BFT/Salix have all moved to typed requests.
+  `authorize/1` reads PostgreSQL in the calling process on every call and keeps
+  no state. A check that cannot be read in `@check_timeout_ms`, or whose
+  configured Repo is down, answers `{:error, :fee_control_check_failed}`; it
+  never allows the work.
+
+  Do not call it inside a `BillingCore.Repo` transaction: a Team Workspace
+  check would hold its `FOR SHARE` cap lock until that transaction ends.
   """
 
-  alias BillingCore.{Credits, State, TeamWorkspacePools}
+  require Logger
+
+  alias BillingCore.{Credits, Pricing, TeamWorkspacePools}
   alias BillingCore.Entitlements.Policy
   alias BillingCore.FeeControl.{Decision, Request}
 
-  @default_ttl_ms 60_000
-
-  @spec check(State.t(), map()) :: {:ok, map(), State.t()}
-  def check(%State{} = state, attrs) when is_map(attrs) do
-    now = Map.get(attrs, :now, SystemsClock.system_time(:millisecond))
-    ttl_ms = Map.get(attrs, :cache_ttl_ms) || @default_ttl_ms
-
-    key =
-      cache_key(attrs)
-
-    if enforce_mode?(attrs) do
-      refresh(state, attrs, key, now, ttl_ms, false, nil)
-    else
-      case fresh_cache(state.fee_control_cache, key, now, ttl_ms) do
-        {:ok, cached, age_ms} ->
-          if refresh_probe?(attrs) do
-            refresh(state, attrs, key, now, ttl_ms, true, age_ms)
-          else
-            {:ok, result(attrs, cached, true, false, 0, age_ms, ttl_ms), state}
-          end
-
-        :miss ->
-          refresh(state, attrs, key, now, ttl_ms, false, nil)
-      end
-    end
-  end
-
-  @spec check_cached(map(), keyword()) :: {:ok, map()} | {:error, term()}
-  def check_cached(attrs, opts \\ []) when is_map(attrs) do
-    BillingCore.FeeControl.Server.check(attrs, opts)
-  end
+  # Bounds the whole check: the wait for a connection and every query on it.
+  # `decide/1` also refuses an answer that arrives later, whatever its source.
+  @check_timeout_ms 5_000
 
   @spec authorize(Request.t() | map()) :: {:ok, Decision.t()} | {:error, term()}
   def authorize(%Request{} = request), do: authorize(Map.from_struct(request))
@@ -62,66 +40,158 @@ defmodule BillingCore.FeeControl do
     end)
   end
 
-  defp do_authorize(attrs) do
-    account_id = attrs[:billing_account_id] || attrs["billing_account_id"]
+  @doc "Estimate the list credits for one metering step from the active prices."
+  def estimate_list_credits(_attrs, []), do: 1
 
-    attrs =
-      if TeamWorkspacePools.team_workspace_account?(account_id) do
-        Map.put(attrs, :mode, :enforce)
-      else
+  def estimate_list_credits(attrs, components) do
+    at = attrs[:at] || SystemsClock.utc_now()
+    event = Map.put(attrs, :meter_components, components)
+
+    components
+    |> Enum.reduce_while(Decimal.new(0), fn component, total ->
+      lookup =
         attrs
+        |> Map.take([:provider, :sku, :resource_kind])
+        |> Map.merge(component)
+        |> then(&Pricing.lookup_component(event, &1))
+
+      case estimate_price(attrs, lookup, at) do
+        {:ok, %{usd_micros_per_unit: rate}} ->
+          {:ok, rate} = Decimal.cast(rate)
+          cost = Pricing.multiply_decimal(rate, Decimal.new(component.quantity))
+          {:cont, Pricing.add_decimal(total, cost)}
+
+        _missing ->
+          {:halt, Decimal.new(1)}
       end
-
-    state = attrs[:state]
-
-    if match?(%State{}, state) do
-      {:ok, decision, _state} = check(state, attrs)
-      {:ok, decision}
-    else
-      attrs
-      |> Map.put_new(:mode, :enforce)
-      |> check_cached()
-    end
+    end)
+    |> Decimal.round(0, :ceiling)
+    |> Decimal.to_integer()
+    |> max(1)
+  rescue
+    _exception -> 1
+  catch
+    :exit, _reason -> 1
   end
 
-  defp fresh_cache(cache, key, now, ttl_ms) do
-    case Map.fetch(cache, key) do
-      {:ok, %{snapshot: snapshot, cached_at_ms: cached_at}} when now - cached_at <= ttl_ms ->
-        {:ok, snapshot, now - cached_at}
+  defp estimate_price(%{catalog: catalog} = attrs, component, at) when is_list(catalog),
+    do: Pricing.resolve_component(catalog, attrs[:billing_account_id] || "", component, at)
 
-      _ ->
-        :miss
-    end
+  defp estimate_price(attrs, component, at) do
+    repo = attrs[:repo] || SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
+    sql = attrs[:sql_runner] || Ecto.Adapters.SQL
+
+    Enum.find_value(Pricing.component_candidates(component), :missing_pricing, fn
+      {provider, sku, name} ->
+        case sql.query!(
+               repo,
+               """
+               SELECT usd_micros_per_unit
+               FROM meter_pricing_catalog
+               WHERE resource_kind = $1 AND provider = $2 AND sku = $3
+                 AND component = $4 AND meter_unit = $5
+                 AND effective_at <= $6 AND (expires_at IS NULL OR expires_at > $6)
+               ORDER BY effective_at DESC, version DESC
+               LIMIT 1
+               """,
+               [
+                 to_string(component.resource_kind),
+                 provider,
+                 sku,
+                 to_string(name),
+                 to_string(component.meter_unit),
+                 at
+               ],
+               timeout: 1_000
+             ).rows do
+          [[rate]] -> {:ok, %{usd_micros_per_unit: rate}}
+          [] -> nil
+        end
+    end)
   end
 
-  defp refresh(state, attrs, key, now, ttl_ms, cache_hit, age_ms) do
+  defp do_authorize(attrs) do
+    started = SystemsClock.monotonic_time()
+    result = decide(attrs)
+    outcome = if match?({:ok, _}, result), do: "ok", else: "error"
+
+    BillingTelemetry.emit_operation(
+      :fee_control,
+      telemetry_surface(attrs),
+      outcome,
+      SystemsClock.monotonic_time() - started
+    )
+
+    with {:ok, decision} <- result, do: write_check(decision, attrs)
+    result
+  end
+
+  defp decide(attrs) do
     started = SystemsClock.monotonic_time(:millisecond)
     {snapshot, query_performed} = perform_query(attrs)
     duration = max(SystemsClock.monotonic_time(:millisecond) - started, 0)
-    cache_entry = %{snapshot: snapshot, cached_at_ms: now}
 
-    next_state = %{
-      state
-      | fee_control_cache: Map.put(state.fee_control_cache, key, cache_entry)
-    }
-
-    {:ok, result(attrs, snapshot, cache_hit, query_performed, duration, age_ms, ttl_ms),
-     next_state}
+    if duration > @check_timeout_ms do
+      Logger.error("fee control check failed: answered after #{duration} ms")
+      {:error, :fee_control_check_failed}
+    else
+      {:ok, result(attrs, snapshot, query_performed, duration)}
+    end
+  catch
+    kind, reason ->
+      Logger.error("fee control check failed: " <> Exception.format(kind, reason, __STACKTRACE__))
+      {:error, :fee_control_check_failed}
   end
 
-  defp refresh_probe?(attrs) do
-    attrs[:force_refresh] == true or attrs["force_refresh"] == true or attrs[:probe] == true or
-      attrs["probe"] == true or sampled_probe?(attrs)
+  defp telemetry_surface(attrs) do
+    context = attrs[:row_context] || attrs["row_context"] || %{}
+    attrs[:surface] || attrs["surface"] || context[:surface] || context["surface"] || "other"
   end
 
-  defp sampled_probe?(attrs) do
-    rate = attrs[:probe_rate] || attrs["probe_rate"] || 0
-    is_number(rate) and rate > 0 and SystemsRuntime.Proc.uniform() <= rate
+  # Best effort: a lost analytics row never changes the decision.
+  defp write_check(decision, attrs) do
+    with sink when not is_nil(sink) <-
+           attrs[:typed_sink] || SystemsRuntime.get_env(:billing_core, :fee_control_typed_sink),
+         context when is_map(context) <- attrs[:row_context] do
+      row =
+        context
+        |> Map.merge(%{
+          source: attrs[:source] || "fee_control",
+          source_key:
+            attrs[:source_key] ||
+              "fee:#{context["billing_account_id"] || context[:billing_account_id]}:#{SystemsRuntime.Proc.unique_integer([:positive])}",
+          resource_kind: :fee_control,
+          provider: attrs[:provider],
+          sku: attrs[:sku],
+          mode: decision.mode,
+          action: decision.action,
+          target_resource_kind: decision.resource_kind,
+          allowed: decision.allowed?,
+          reason: decision.reason,
+          entitlement_mode: Atom.to_string(decision.entitlement_mode),
+          decision_id: decision.decision_id,
+          cache_hit: decision.cache_hit,
+          cache_age_ms: decision.cache_age_ms,
+          cache_ttl_ms: decision.cache_ttl_ms,
+          query_performed: decision.query_performed,
+          query_duration_ms: decision.query_duration_ms,
+          result_source: if(decision.query_performed, do: "pg", else: "cache"),
+          would_block: decision.would_block,
+          would_exceed: decision.would_block,
+          balance_snapshot: decision.balance_snapshot
+        })
+        |> SalixAnalytics.FeeControlCheck.build()
+
+      sink.enqueue([row], server: SalixAnalytics.AgentObservabilitySinkWorker)
+    end
+
+    :ok
+  catch
+    _, _ -> :ok
   end
 
   defp perform_query(attrs) do
     query_fun = Map.get(attrs, :query_fun)
-    balance_snapshot = Map.get(attrs, :balance_snapshot, 0)
 
     cond do
       is_function(query_fun, 0) ->
@@ -130,38 +200,38 @@ defmodule BillingCore.FeeControl do
       repo_query?(attrs) ->
         {repo_availability(attrs), true}
 
-      Map.has_key?(attrs, :state) ->
-        {state_availability(attrs), true}
-
       true ->
-        if enforce_mode?(attrs) do
-          {%{
-             balance_snapshot: 0,
-             account_status: "missing",
-             entitlement_mode: :metered,
-             entitlement_policy: Policy.default()
-           }, false}
-        else
-          {%{
-             balance_snapshot: balance_snapshot,
-             account_status: "active",
-             entitlement_mode: :metered,
-             entitlement_policy: Policy.default()
-           }, false}
-        end
+        {%{
+           balance_snapshot: 0,
+           account_status: "missing",
+           entitlement_mode: :metered,
+           entitlement_policy: Policy.default()
+         }, false}
     end
   end
 
-  defp enforce_mode?(attrs), do: normalize_mode(Map.get(attrs, :mode, :shadow)) == :enforce
-
+  # A node with `start_repo` runs the Repo, so there a Repo that is down is a
+  # failed check, not a missing account. Without it, no process of that name
+  # means that the node has no query source.
   defp repo_query?(attrs) do
     repo = attrs[:repo] || SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
-    attrs[:repo] || (is_atom(repo) and SystemsRuntime.Proc.whereis(repo) != nil)
+
+    attrs[:repo] != nil or SystemsRuntime.get_env(:billing_core, :start_repo, false) or
+      (is_atom(repo) and SystemsRuntime.Proc.whereis(repo) != nil)
   end
 
   defp repo_availability(attrs) do
     repo = attrs[:repo] || SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
     sql = attrs[:sql_runner] || Ecto.Adapters.SQL
+
+    if sql == Ecto.Adapters.SQL do
+      repo.checkout(fn -> read_availability(repo, sql, attrs) end, timeout: @check_timeout_ms)
+    else
+      read_availability(repo, sql, attrs)
+    end
+  end
+
+  defp read_availability(repo, sql, attrs) do
     account_id = Map.fetch!(attrs, :billing_account_id)
 
     if TeamWorkspacePools.team_workspace_account?(account_id) do
@@ -172,8 +242,7 @@ defmodule BillingCore.FeeControl do
         sql,
         account_id,
         explicit_checked_at,
-        attrs[:resource_kind],
-        estimated_credits(attrs)
+        attrs
       )
     else
       checked_at = checked_at(attrs)
@@ -183,8 +252,7 @@ defmodule BillingCore.FeeControl do
         sql,
         account_id,
         checked_at,
-        attrs[:resource_kind],
-        estimated_credits(attrs)
+        attrs
       )
     end
   end
@@ -205,39 +273,22 @@ defmodule BillingCore.FeeControl do
   # between the first read and the planned read shows in the second, so an
   # empty pool is decided only on a balance read after its grant was not
   # planned.
-  defp pool_turn(repo, sql, org_id, pool_id, pool_remaining, estimated, at, resource_kind) do
+  defp pool_turn(repo, sql, org_id, pool_id, pool, at, attrs) do
     cond do
-      pool_remaining >= max(estimated, 1) ->
-        {pool_remaining, false}
+      pool.power >= max(estimated_credits(attrs), 1) ->
+        {pool, false}
 
       BillingCore.RepoCharges.pool_window_grant_pending?(repo, sql, org_id, at) ->
-        {pool_remaining, true}
+        {pool, true}
 
       true ->
-        {pool_balance(repo, sql, pool_id, at, resource_kind), false}
+        {active_grants(repo, sql, pool_id, at, attrs), false}
     end
   end
 
-  defp pool_balance(repo, sql, pool_id, at, resource_kind) do
-    [[pool_balance]] =
-      sql.query!(
-        repo,
-        """
-        SELECT COALESCE(SUM(GREATEST(g.remaining_credits, 0)), 0)
-        FROM credit_grants g
-        WHERE g.billing_account_id = $1
-          AND g.status = 'active'
-          AND g.valid_from <= $2
-          AND (g.expires_at IS NULL OR g.expires_at > $2)
-          AND #{Credits.pays_for_sql("$3")}
-        """,
-        [pool_id, at, to_string(resource_kind)]
-      ).rows
+  defp team_workspace_availability(repo, sql, account_id, checked_at, attrs) do
+    estimated = estimated_credits(attrs)
 
-    to_int(pool_balance)
-  end
-
-  defp team_workspace_availability(repo, sql, account_id, checked_at, resource_kind, estimated) do
     account_status =
       sql.query!(
         repo,
@@ -340,7 +391,7 @@ defmodule BillingCore.FeeControl do
                 checked_at: effective_checked_at
               }
             else
-              [[used_credits, pool_balance]] =
+              [[used_credits | grant_row]] =
                 sql.query!(
                   repo,
                   """
@@ -363,48 +414,34 @@ defmodule BillingCore.FeeControl do
                     ) ELSE (
                       SELECT used_credits
                       FROM (#{TeamWorkspacePools.calendar_month_usage_sql("$1", "$2", "caps.bft_user_id = $3")}) usage
-                    ) END,
-                    COALESCE(
-                      (SELECT SUM(GREATEST(g.remaining_credits, 0))
-                       FROM credit_grants g
-                       WHERE g.billing_account_id = $4
-                         AND g.status = 'active'
-                         AND g.valid_from <= $2
-                         AND (g.expires_at IS NULL OR g.expires_at > $2)
-                         AND #{Credits.pays_for_sql("$5")}),
-                      0
-                    )
+                    ) END, grants.*
+                  FROM (#{active_grant_query("$4", "$2", "$5", attrs[:channel])}) grants
                   """,
-                  [org_id, effective_checked_at, bft_user_id, pool_id, to_string(resource_kind)]
+                  [
+                    org_id,
+                    effective_checked_at,
+                    bft_user_id,
+                    pool_id,
+                    to_string(attrs[:resource_kind])
+                  ]
                 ).rows
 
               cap_i = to_int(cap_credits)
               used_i = to_int(used_credits)
               member_rem = max(cap_i - used_i, 0)
 
-              # A member's own cap is decided whatever the pool waits for:
-              # when both are short and the pool's grant is only planned, the
-              # cap is what blocks.
-              {pool_rem, pool_grant_pending, member_cap_blocks} =
-                if member_rem >= max(estimated, 1) do
-                  {pool_rem, pending} =
-                    pool_turn(
-                      repo,
-                      sql,
-                      org_id,
-                      pool_id,
-                      to_int(pool_balance),
-                      estimated,
-                      effective_checked_at,
-                      resource_kind
-                    )
+              pool = grant_availability([grant_row], attrs)
+              member_power = cap_purchasing_power(member_rem, pool.grants)
 
-                  {pool_rem, pending, false}
+              {pool, pool_grant_pending, member_cap_blocks} =
+                if member_power >= max(estimated, 1) do
+                  {pool, pending} =
+                    pool_turn(repo, sql, org_id, pool_id, pool, effective_checked_at, attrs)
+
+                  {pool, pending, false}
                 else
-                  pool_rem = to_int(pool_balance)
-
-                  {pool_rem, false,
-                   pool_rem < max(estimated, 1) and
+                  {pool, false,
+                   pool.power < max(estimated, 1) and
                      BillingCore.RepoCharges.pool_window_grant_pending?(
                        repo,
                        sql,
@@ -413,20 +450,17 @@ defmodule BillingCore.FeeControl do
                      )}
                 end
 
-              effective_rem = min(pool_rem, member_rem)
-
               %{
-                balance_snapshot: effective_rem,
+                balance_snapshot: min(pool.balance, member_rem),
+                purchasing_power: min(pool.power, cap_purchasing_power(member_rem, pool.grants)),
                 account_status: "active",
                 entitlement_mode: :metered,
                 entitlement_policy: Policy.default(),
                 team_workspace: true,
-                org_spend_caps:
-                  TeamWorkspacePools.org_spend_caps(repo, sql, org_id, effective_checked_at),
-                pool_remaining: pool_rem,
+                org_spend_caps: org_spend_caps(repo, sql, org_id, effective_checked_at, pool),
+                pool_purchasing_power: pool.power,
                 pool_grant_pending: pool_grant_pending,
                 member_cap_blocks: member_cap_blocks,
-                member_remaining: member_rem,
                 binding_version: to_int(binding_version),
                 checked_at: effective_checked_at
               }
@@ -443,7 +477,7 @@ defmodule BillingCore.FeeControl do
     end
   end
 
-  defp standard_repo_availability(repo, sql, account_id, checked_at, resource_kind, estimated) do
+  defp standard_repo_availability(repo, sql, account_id, checked_at, attrs) do
     account_status =
       sql.query!(
         repo,
@@ -460,39 +494,8 @@ defmodule BillingCore.FeeControl do
         _ -> "missing"
       end
 
-    result =
-      sql.query!(
-        repo,
-        """
-        SELECT
-          COALESCE(SUM(GREATEST(remaining_credits, 0)), 0),
-          COALESCE(jsonb_agg(policy_snapshot) FILTER (WHERE policy_snapshot IS NOT NULL), '[]'::jsonb)
-        FROM credit_grants
-        WHERE billing_account_id = $1
-          AND status = 'active'
-          AND valid_from <= $2
-          AND (expires_at IS NULL OR expires_at > $2)
-          AND #{Credits.pays_for_sql("$3")}
-        """,
-        [account_id, checked_at, to_string(resource_kind)]
-      )
-
-    balance =
-      case result.rows do
-        [[balance, _policies] | _] -> normalize_number(balance)
-        [[balance] | _] -> normalize_number(balance)
-        [] -> 0
-        _ -> 0
-      end
-
-    policies =
-      case result.rows do
-        [[_balance, policies] | _] when is_list(policies) -> normalize_policies(policies)
-        [[_balance, policies] | _] when is_binary(policies) -> decode_policies(policies)
-        _ -> []
-      end
-
-    entitlement_policy = Policy.merge_active(policies)
+    grants = active_grants(repo, sql, account_id, checked_at, attrs)
+    entitlement_policy = Policy.merge_active(grants.policies)
     entitlement_mode = Policy.usage_mode(entitlement_policy)
 
     if account_status == "active" and entitlement_mode != :unlimited_metered and
@@ -505,13 +508,13 @@ defmodule BillingCore.FeeControl do
             org_id,
             pool_id,
             checked_at,
-            resource_kind,
-            estimated
+            attrs
           )
 
         :not_shared ->
           %{
-            balance_snapshot: balance,
+            balance_snapshot: grants.balance,
+            purchasing_power: grants.power,
             account_status: account_status,
             entitlement_mode: entitlement_mode,
             entitlement_policy: entitlement_policy
@@ -519,7 +522,8 @@ defmodule BillingCore.FeeControl do
       end
     else
       %{
-        balance_snapshot: balance,
+        balance_snapshot: grants.balance,
+        purchasing_power: grants.power,
         account_status: account_status,
         entitlement_mode: entitlement_mode,
         entitlement_policy: entitlement_policy
@@ -527,14 +531,114 @@ defmodule BillingCore.FeeControl do
     end
   end
 
+  defp active_grants(repo, sql, account_id, at, attrs) do
+    repo
+    |> sql.query!(active_grant_query("$1", "$2", "$3", attrs[:channel]), [
+      account_id,
+      at,
+      to_string(attrs[:resource_kind])
+    ])
+    |> Map.fetch!(:rows)
+    |> grant_availability(attrs)
+  end
+
+  # Credits held for media jobs (`BillingCore.MediaJobs`) buy nothing else.
+  defp active_grant_query(account, at, resource, channel) do
+    """
+    SELECT
+      COALESCE(SUM(GREATEST(remaining_credits - held_credits, 0)), 0),
+      COALESCE(jsonb_agg(policy_snapshot) FILTER (WHERE policy_snapshot IS NOT NULL), '[]'::jsonb),
+      COALESCE(
+        jsonb_agg(jsonb_build_array(remaining_credits - held_credits, policy_snapshot)
+                  ORDER BY expires_at NULLS LAST, priority, valid_from, id)
+          FILTER (WHERE remaining_credits > held_credits),
+        '[]'::jsonb
+      )
+    FROM credit_grants
+    WHERE billing_account_id = #{account}
+      AND status = 'active'
+      AND valid_from <= #{at}
+      AND (expires_at IS NULL OR expires_at > #{at})
+      AND #{Credits.pays_for_sql(resource, channel)}
+    """
+  end
+
+  defp grant_availability(result_rows, attrs) do
+    {balance, policies, rows} =
+      case result_rows do
+        [[balance, policies, rows]] when is_list(rows) ->
+          {normalize_number(balance), policies, rows}
+
+        [[balance, policies | _]] ->
+          {normalize_number(balance), policies, []}
+
+        _ ->
+          {0, [], []}
+      end
+
+    grants =
+      Enum.map(rows, fn [remaining, policy] ->
+        multiplier =
+          Policy.credit_multiplier(
+            policy,
+            attrs[:resource_kind],
+            attrs[:sku],
+            attrs[:catalog_model],
+            channel: attrs[:channel]
+          )
+
+        {remaining, multiplier}
+      end)
+
+    %{
+      balance: balance,
+      policies:
+        if(is_binary(policies), do: decode_policies(policies), else: normalize_policies(policies)),
+      grants: grants,
+      power:
+        Enum.reduce(grants, balance, fn {remaining, multiplier}, total ->
+          total - remaining + list_credits(remaining, multiplier)
+        end)
+    }
+  end
+
+  # Allocate face-value cap credits in settlement order. Any cap beyond
+  # the pool balance stays at face value so the pool can report exhaustion.
+  defp cap_purchasing_power(cap, grants) do
+    {power, unused_cap} =
+      Enum.reduce_while(grants, {0, cap}, fn
+        _grant, {power, 0} ->
+          {:halt, {power, 0}}
+
+        {remaining, multiplier}, {power, cap} ->
+          usable = min(remaining, cap)
+          {:cont, {power + list_credits(usable, multiplier), cap - usable}}
+      end)
+
+    power + unused_cap
+  end
+
+  defp org_spend_caps(repo, sql, org_id, at, pool) do
+    TeamWorkspacePools.org_spend_caps(repo, sql, org_id, at)
+    |> Enum.map(fn {period, remaining} ->
+      {{period, remaining}, cap_purchasing_power(remaining, pool.grants)}
+    end)
+  end
+
+  # `floor(remaining / multiplier)` in integers, so that no precision limits it.
+  defp list_credits(remaining, %Decimal{coef: coefficient, exp: exponent}) when exponent >= 0,
+    do: div(remaining, coefficient * Integer.pow(10, exponent))
+
+  defp list_credits(remaining, %Decimal{coef: coefficient, exp: exponent}),
+    do: div(remaining * Integer.pow(10, -exponent), coefficient)
+
   defp shared_org_pool_availability(
          repo,
          sql,
          org_id,
          pool_id,
          checked_at,
-         resource_kind,
-         estimated
+         attrs
        ) do
     pool_status =
       sql.query!(
@@ -558,38 +662,30 @@ defmodule BillingCore.FeeControl do
         checked_at: checked_at
       }
     else
-      {pool_rem, pool_grant_pending} =
-        pool_turn(
-          repo,
-          sql,
-          org_id,
-          pool_id,
-          pool_balance(repo, sql, pool_id, checked_at, resource_kind),
-          estimated,
-          checked_at,
-          resource_kind
-        )
+      pool = active_grants(repo, sql, pool_id, checked_at, attrs)
+      {pool, pool_grant_pending} = pool_turn(repo, sql, org_id, pool_id, pool, checked_at, attrs)
 
       %{
-        balance_snapshot: pool_rem,
+        balance_snapshot: pool.balance,
+        purchasing_power: pool.power,
         account_status: "active",
         entitlement_mode: :metered,
         entitlement_policy: Policy.default(),
         shared_team_pool: true,
-        org_spend_caps: TeamWorkspacePools.org_spend_caps(repo, sql, org_id, checked_at),
-        pool_remaining: pool_rem,
+        org_spend_caps: org_spend_caps(repo, sql, org_id, checked_at, pool),
         pool_grant_pending: pool_grant_pending,
         checked_at: checked_at
       }
     end
   end
 
-  defp result(attrs, snapshot, cache_hit, query_performed, duration, age_ms, ttl_ms) do
+  defp result(attrs, snapshot, query_performed, duration) do
     estimated_credits = Map.get(attrs, :estimated_credits, 0)
-    mode = normalize_mode(Map.get(attrs, :mode, :shadow))
 
     balance_snapshot =
       Map.get(snapshot, :balance_snapshot, Map.get(snapshot, "balance_snapshot", 0))
+
+    purchasing_power = Map.get(snapshot, :purchasing_power, balance_snapshot)
 
     account_status =
       Map.get(snapshot, :account_status, Map.get(snapshot, "account_status", "active"))
@@ -616,18 +712,25 @@ defmodule BillingCore.FeeControl do
     cap_exceeded =
       if account_status == "active" and entitlement_mode != :unlimited_metered and
            estimated_credits > 0 do
-        Enum.find(Map.get(snapshot, :org_spend_caps, []), fn {_period, remaining} ->
-          estimated_credits > remaining
+        Enum.find_value(Map.get(snapshot, :org_spend_caps, []), fn
+          {{period, remaining}, power} when estimated_credits > power ->
+            {period, remaining}
+
+          {period, remaining} when is_integer(remaining) and estimated_credits > remaining ->
+            {period, remaining}
+
+          _cap ->
+            nil
         end)
       end
 
     reason =
       if cap_exceeded,
         do: "insufficient_credits",
-        else: reason(account_status, entitlement_mode, balance_snapshot, estimated_credits)
+        else: reason(account_status, entitlement_mode, purchasing_power, estimated_credits)
 
     would_block = reason in ["missing_account", "account_inactive", "insufficient_credits"]
-    allowed? = mode == :shadow or not would_block
+    allowed? = not would_block
     checked_at_val = Map.get(snapshot, :checked_at) || checked_at(attrs)
 
     team_workspace? = Map.get(snapshot, :team_workspace) == true
@@ -639,9 +742,10 @@ defmodule BillingCore.FeeControl do
           :org_spend_cap_exceeded
 
         reason == "insufficient_credits" and team_workspace? ->
-          pool_remaining = Map.get(snapshot, :pool_remaining, 0)
+          pool_power =
+            Map.get(snapshot, :pool_purchasing_power, Map.get(snapshot, :pool_remaining, 0))
 
-          if estimated_credits > pool_remaining and Map.get(snapshot, :member_cap_blocks) != true do
+          if estimated_credits > pool_power and Map.get(snapshot, :member_cap_blocks) != true do
             :team_pool_exhausted
           else
             :team_member_cap
@@ -657,15 +761,12 @@ defmodule BillingCore.FeeControl do
     %Decision{
       decision_id: Map.get(attrs, :decision_id) || id("decision"),
       billing_account_id: Map.get(attrs, :billing_account_id),
-      mode: mode,
+      mode: :enforce,
       allowed?: allowed?,
       would_block: would_block,
       reason: reason,
       resource_kind: Map.get(attrs, :resource_kind),
       action: Map.get(attrs, :action),
-      cache_hit: cache_hit,
-      cache_age_ms: age_ms,
-      cache_ttl_ms: ttl_ms,
       query_performed: query_performed,
       query_duration_ms: duration,
       balance_snapshot: balance_snapshot,
@@ -706,46 +807,6 @@ defmodule BillingCore.FeeControl do
     end
   end
 
-  @doc false
-  def cache_key(attrs) do
-    key =
-      if Map.has_key?(attrs, :resource_kind) or Map.has_key?(attrs, :action) or
-           Map.has_key?(attrs, :mode) do
-        {
-          Map.fetch!(attrs, :billing_account_id),
-          Map.get(attrs, :resource_kind, :unknown),
-          Map.get(attrs, :action, :unknown),
-          Map.get(attrs, :provider),
-          Map.get(attrs, :sku),
-          normalize_mode(Map.get(attrs, :mode, :shadow)),
-          Map.get(attrs, :policy_cache_version, 0)
-        }
-      else
-        {Map.fetch!(attrs, :billing_account_id), Map.get(attrs, :provider), Map.get(attrs, :sku)}
-      end
-
-    # A settled call never shares a cache entry with the account's own mode.
-    case settlement(attrs) do
-      nil -> key
-      settlement -> {key, {:settlement, settlement}}
-    end
-  end
-
-  defp state_availability(%{state: %State{} = state} = attrs) do
-    account_id = Map.fetch!(attrs, :billing_account_id)
-    at = checked_at(attrs)
-    resource_kind = attrs[:resource_kind]
-
-    %{
-      balance_snapshot: Credits.available_credits(state.grants, account_id, at, resource_kind),
-      account_status: Map.get(attrs, :account_status, "active"),
-      entitlement_policy:
-        state.grants
-        |> Credits.active_policies(account_id, at, resource_kind)
-        |> Policy.merge_active()
-    }
-  end
-
   defp reason("missing", _entitlement_mode, _balance, _estimated), do: "missing_account"
 
   defp reason(status, _entitlement_mode, _balance, _estimated) when status != "active",
@@ -753,7 +814,7 @@ defmodule BillingCore.FeeControl do
 
   defp reason(_status, :unlimited_metered, _balance, _estimated), do: "allowed_unlimited"
 
-  defp reason(_status, _entitlement_mode, balance, estimated) when estimated > balance,
+  defp reason(_status, _entitlement_mode, affordable, estimated) when estimated > affordable,
     do: "insufficient_credits"
 
   defp reason(_status, _entitlement_mode, _balance, _estimated), do: "allowed"
@@ -761,10 +822,6 @@ defmodule BillingCore.FeeControl do
   defp checked_at(attrs) do
     attrs[:checked_at] || attrs[:metered_at] || SystemsClock.utc_now()
   end
-
-  defp normalize_mode(:enforce), do: :enforce
-  defp normalize_mode("enforce"), do: :enforce
-  defp normalize_mode(_mode), do: :shadow
 
   defp normalize_entitlement_mode(:unlimited_metered), do: :unlimited_metered
   defp normalize_entitlement_mode("unlimited_metered"), do: :unlimited_metered

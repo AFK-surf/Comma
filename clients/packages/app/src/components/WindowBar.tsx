@@ -28,12 +28,9 @@ import { useSettingsPageHistory } from "./settingsOverlay";
  * row itself is the window's drag surface; every control in it opts out.
  */
 export function WindowBar() {
-  const messages = useCommaMessages();
-  const { canGoBack, canGoForward, goBack, goForward } = useWindowHistory();
-  const backShortcut = useAppShortcutBinding("history-back");
-  const forwardShortcut = useAppShortcutBinding("history-forward");
   const hasTrafficLights = useHasTrafficLights();
   const bridge = getNativeBridge();
+  const showHistory = bridge.platform === "electron";
   const hasWindowButtons = bridge.platform === "electron" && bridge.os === "windows";
   const guest = useIsGuestSession();
   const homeSpaces = useHomeSpacesEnabled();
@@ -62,36 +59,16 @@ export function WindowBar() {
       >
         {hasTrafficLights ? (
           // macOS paints the traffic lights into this slot (window-options.ts
-          // centres them on the row).
+          // centres them on the row); w-18 leaves comfortable breathing room
+          // before the first toolbar button.
           <div
             aria-hidden="true"
-            className="comma-native-window-controls h-8 w-16 shrink-0"
+            className="comma-native-window-controls h-8 w-18 shrink-0"
             data-testid="comma-native-window-controls"
           />
         ) : null}
         {homeSpaces ? <PageSidebarToggle /> : null}
-        <div className="comma-window-history flex shrink-0 items-center gap-xs">
-          <ShellIconButton
-            className="comma-icon-press"
-            disabled={!canGoBack}
-            icon="arrow-left"
-            iconClassName="comma-icon-press-back"
-            label={messages.shell_back()}
-            onClick={goBack}
-            {...(backShortcut ? { shortcut: appKeybindingKeycaps(backShortcut) } : {})}
-          />
-          <ShellIconButton
-            className="comma-icon-press"
-            disabled={!canGoForward}
-            icon="arrow-right"
-            iconClassName="comma-icon-press-forward"
-            label={messages.shell_forward()}
-            onClick={goForward}
-            {...(forwardShortcut
-              ? { shortcut: appKeybindingKeycaps(forwardShortcut) }
-              : {})}
-          />
-        </div>
+        {showHistory ? <WindowHistoryButtons /> : null}
       </div>
       {guest ? <GuestSignUpBanner /> : <WindowBarSearch />}
       <div
@@ -192,6 +169,39 @@ export function WindowButtons() {
   );
 }
 
+/** Desktop history arrows; web browsers provide their own navigation buttons. */
+function WindowHistoryButtons() {
+  const messages = useCommaMessages();
+  const { canGoBack, canGoForward, goBack, goForward } = useWindowHistory();
+  const backShortcut = useAppShortcutBinding("history-back");
+  const forwardShortcut = useAppShortcutBinding("history-forward");
+
+  return (
+    <div className="comma-window-history flex shrink-0 items-center gap-xs">
+      <ShellIconButton
+        className="comma-icon-press"
+        disabled={!canGoBack}
+        icon="arrow-left"
+        iconClassName="comma-icon-press-back"
+        label={messages.shell_back()}
+        onClick={goBack}
+        {...(backShortcut ? { shortcut: appKeybindingKeycaps(backShortcut) } : {})}
+      />
+      <ShellIconButton
+        className="comma-icon-press"
+        disabled={!canGoForward}
+        icon="arrow-right"
+        iconClassName="comma-icon-press-forward"
+        label={messages.shell_forward()}
+        onClick={goForward}
+        {...(forwardShortcut
+          ? { shortcut: appKeybindingKeycaps(forwardShortcut) }
+          : {})}
+      />
+    </div>
+  );
+}
+
 /** Folds and brings back the page's sidebar; only a page that has one shows it. */
 function PageSidebarToggle() {
   const messages = useCommaMessages();
@@ -203,6 +213,7 @@ function PageSidebarToggle() {
       controls={sidebar.controls}
       disabled={sidebar.crowded}
       expanded={sidebar.shown}
+      expandedIcon="sidebar-left-filled"
       icon="layout-left"
       label={
         sidebar.shown

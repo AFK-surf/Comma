@@ -154,6 +154,7 @@ internal class MiniAppChatRow(context: Context) : FrameLayout(context) {
 
 /**
  * Dedicated building placeholder shown under a Router Chat Task card while a Comma App's first version is building.
+ * Matches Desktop's `MiniAppBuildingCard` geometry: 240dp stage with a flush-bottom 234dp phone silhouette and a 64dp footer.
  */
 internal class MiniAppBuildingCardRenderer(override val viewType: Int) : ChatCardRenderer {
     override val kind = LiveRowKinds.MINI_APP_BUILDING
@@ -165,18 +166,28 @@ internal class MiniAppBuildingCardRenderer(override val viewType: Int) : ChatCar
     override fun bind(view: View, item: PreparedChatMessage) = (view as MiniAppBuildingChatRow).bind(item)
 
     private companion object {
-        const val CARD_HEIGHT_DP = 264f
+        const val CARD_HEIGHT_DP = 304f
     }
 }
 
 internal class MiniAppBuildingChatRow(context: Context) : FrameLayout(context) {
+    private val borderWidthPx = context.dp(1).coerceAtLeast(1)
+    private val cardRadiusPx = context.dp(16).toFloat()
+
     private val card = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        background = roundRect(context.color(R.color.token_bg_tertiary), context.dp(20).toFloat())
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = cardRadiusPx
+            setColor(context.color(R.color.token_bg_primary))
+            setStroke(borderWidthPx, context.color(R.color.token_border_primary))
+        }
         clipToOutline = true
+        isClickable = true
+        tactile()
     }
     private val sheen = View(context)
-    private val name = context.text(Level.REGULAR, R.color.token_text_primary, DesignFonts.semibold).apply {
+    private val name = context.text(Level.REGULAR, R.color.token_text_primary, DesignFonts.medium).apply {
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }
@@ -185,40 +196,89 @@ internal class MiniAppBuildingChatRow(context: Context) : FrameLayout(context) {
         ellipsize = TextUtils.TruncateAt.END
     }
     private var item: PreparedChatMessage? = null
+    private var taskId: String? = null
     private var animator: ValueAnimator? = null
 
     init {
         val dark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val stage = FrameLayout(context).apply {
-            setBackgroundColor(context.color(R.color.token_bg_secondary))
+        val stageBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            val r = (cardRadiusPx - borderWidthPx).coerceAtLeast(0f)
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            setColor(context.color(R.color.token_bg_tertiary))
         }
-        val phoneWidth = context.dp(200)
-        val phoneHeight = context.dp(172)
+        val stage = FrameLayout(context).apply {
+            background = stageBg
+            setPadding(0, context.dp(16), 0, 0)
+            clipChildren = true
+            clipToPadding = false
+        }
+        val phoneWidth = context.dp(234)
+        val phoneHeight = context.dp(224)
         val phone = FrameLayout(context).apply {
-            background = roundRect(context.color(R.color.token_bg_primary), context.dp(20).toFloat())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                val r = context.dp(16).toFloat()
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                setColor(context.color(R.color.token_bg_primary))
+                setStroke(borderWidthPx, context.color(R.color.token_border_primary))
+            }
             clipToOutline = true
         }
         val skeleton = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(context.dp(14), context.dp(10), context.dp(14), context.dp(10))
-            val barColor = context.color(R.color.token_bg_quaternary)
-            val blockColor = context.color(R.color.token_bg_tertiary)
-            addView(View(context).apply { background = roundRect(barColor, context.dp(2).toFloat()) },
-                LinearLayout.LayoutParams(context.dp(44), context.dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
-            addView(View(context).apply { background = roundRect(barColor, context.dp(4).toFloat()) },
-                LinearLayout.LayoutParams(context.dp(88), context.dp(9)).apply { topMargin = context.dp(10) })
-            addView(View(context).apply { background = roundRect(blockColor, context.dp(8).toFloat()) },
-                LinearLayout.LayoutParams(-1, context.dp(48)).apply { topMargin = context.dp(10) })
-            val row = LinearLayout(context).apply {
+            setPadding(context.dp(12), context.dp(12), context.dp(12), 0)
+            val barColor = context.color(R.color.token_bg_tertiary)
+            val blockColor = context.color(R.color.token_bg_secondary)
+
+            // Top bar: left pill + right circle
+            val topBar = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
-                addView(View(context).apply { background = roundRect(blockColor, context.dp(8).toFloat()) },
-                    LinearLayout.LayoutParams(0, context.dp(38), 1f))
-                addView(View(context).apply { background = roundRect(blockColor, context.dp(8).toFloat()) },
-                    LinearLayout.LayoutParams(0, context.dp(38), 1f).apply { marginStart = context.dp(8) })
+                gravity = Gravity.CENTER_VERTICAL
+                addView(View(context).apply { background = roundRect(barColor, context.dp(4).toFloat()) },
+                    LinearLayout.LayoutParams(context.dp(48), context.dp(8)))
+                addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
+                addView(View(context).apply { background = roundRect(barColor, context.dp(8).toFloat()) },
+                    LinearLayout.LayoutParams(context.dp(16), context.dp(16)))
             }
-            addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(8) })
-            addView(View(context).apply { background = roundRect(barColor, context.dp(4).toFloat()) },
-                LinearLayout.LayoutParams(context.dp(120), context.dp(8)).apply { topMargin = context.dp(10) })
+            addView(topBar, LinearLayout.LayoutParams(-1, -2))
+
+            // Centered hero: 40dp icon tile + two centered skeleton bars
+            val hero = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, context.dp(16), 0, context.dp(8))
+                val heroIcon = ImageView(context).apply {
+                    background = roundRect(barColor, context.dp(12).toFloat())
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    setImageResource(R.drawable.ic_tab_apps)
+                    imageTintList = android.content.res.ColorStateList.valueOf(context.color(R.color.token_fg_quaternary))
+                    setPadding(context.dp(10), context.dp(10), context.dp(10), context.dp(10))
+                    importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                addView(heroIcon, LinearLayout.LayoutParams(context.dp(40), context.dp(40)))
+                addView(View(context).apply { background = roundRect(barColor, context.dp(5).toFloat()) },
+                    LinearLayout.LayoutParams(context.dp(96), context.dp(10)).apply { topMargin = context.dp(6) })
+                addView(View(context).apply { background = roundRect(blockColor, context.dp(4).toFloat()) },
+                    LinearLayout.LayoutParams(context.dp(64), context.dp(8)).apply { topMargin = context.dp(6) })
+            }
+            addView(hero, LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(8) })
+
+            // Bottom cards: full-width block + 2-column row
+            val cards = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(View(context).apply { background = roundRect(blockColor, context.dp(12).toFloat()) },
+                    LinearLayout.LayoutParams(-1, context.dp(40)))
+                val pair = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(View(context).apply { background = roundRect(blockColor, context.dp(8).toFloat()) },
+                        LinearLayout.LayoutParams(0, context.dp(32), 1f))
+                    addView(View(context).apply { background = roundRect(blockColor, context.dp(8).toFloat()) },
+                        LinearLayout.LayoutParams(0, context.dp(32), 1f).apply { marginStart = context.dp(6) })
+                }
+                addView(pair, LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(6) })
+            }
+            addView(cards, LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(8) })
         }
         phone.addView(skeleton, FrameLayout.LayoutParams(-1, -1))
         val sheenPeak = if (dark) Color.argb(20, 255, 255, 255) else Color.argb(153, 255, 255, 255)
@@ -228,39 +288,51 @@ internal class MiniAppBuildingChatRow(context: Context) : FrameLayout(context) {
         )
         sheen.rotation = 14f
         sheen.translationX = -phoneWidth.toFloat()
-        phone.addView(sheen, FrameLayout.LayoutParams(context.dp(110), phoneHeight + context.dp(32)).apply {
+        phone.addView(sheen, FrameLayout.LayoutParams(context.dp(120), phoneHeight + context.dp(32)).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
         })
-        stage.addView(phone, FrameLayout.LayoutParams(phoneWidth, phoneHeight, Gravity.CENTER))
-        card.addView(stage, LinearLayout.LayoutParams(-1, context.dp(196)))
+        stage.addView(phone, FrameLayout.LayoutParams(phoneWidth, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM))
+        card.addView(stage, LinearLayout.LayoutParams(-1, context.dp(240)).apply {
+            setMargins(borderWidthPx, borderWidthPx, borderWidthPx, 0)
+        })
+
+        // Top hairline divider above footer
+        card.addView(View(context).apply {
+            setBackgroundColor(context.color(R.color.token_border_primary))
+        }, LinearLayout.LayoutParams(-1, borderWidthPx))
 
         val footer = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(context.dp(14), context.dp(12), context.dp(14), context.dp(12))
+            setPadding(context.dp(12), 0, context.dp(12), 0)
             val badge = ImageView(context).apply {
-                background = roundRect(context.color(R.color.token_bg_secondary), context.dp(8).toFloat())
+                background = roundRect(context.color(R.color.token_bg_tertiary), context.dp(12).toFloat())
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
                 setImageResource(R.drawable.ic_tab_apps)
-                imageTintList = android.content.res.ColorStateList.valueOf(context.color(R.color.token_text_tertiary))
-                setPadding(context.dp(8), context.dp(8), context.dp(8), context.dp(8))
+                imageTintList = android.content.res.ColorStateList.valueOf(context.color(R.color.token_fg_quaternary))
+                setPadding(context.dp(12), context.dp(12), context.dp(12), context.dp(12))
                 importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
             }
-            addView(badge, LinearLayout.LayoutParams(context.dp(34), context.dp(34)))
+            addView(badge, LinearLayout.LayoutParams(context.dp(40), context.dp(40)))
             val texts = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(name, LinearLayout.LayoutParams(-1, -2))
                 addView(status, LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(2) })
             }
-            addView(texts, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = context.dp(10) })
+            addView(texts, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = context.dp(8) })
         }
-        card.addView(footer, LinearLayout.LayoutParams(-1, -2))
+        card.addView(footer, LinearLayout.LayoutParams(-1, context.dp(64) - borderWidthPx))
+        card.setOnClickListener {
+            val id = taskId?.takeIf { it.isNotBlank() } ?: return@setOnClickListener
+            surf.comma.android.tasks.ui.TaskRefDirectory.find(this)?.open(id)
+        }
         addView(card)
     }
 
     fun bind(item: PreparedChatMessage) {
         this.item = item
         val json = runCatching { JSONObject(item.message.cardPayload.orEmpty()) }.getOrNull()
+        this.taskId = json?.optString("taskId")?.takeIf { it.isNotBlank() }
         val appName = json?.optString("name")?.takeIf { it.isNotBlank() } ?: context.getString(R.string.mini_apps_app)
         val statusText = json?.optString("status")?.takeIf { it.isNotBlank() }
             ?: context.getString(R.string.mini_app_building_status)

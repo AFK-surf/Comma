@@ -66,11 +66,13 @@ import {
   DynamicUiLinkMenuContext,
 } from "../dynamic-ui/DynamicUiWidget";
 import { HomeLayout } from "../../home/HomeRailFolds";
+import { isHomeWidgetAssistantTurn } from "../../home/spaces/widgetRequest";
 import { ConversationParticipants } from "../session-history/SessionHistory";
 import {
   useOptionalChatSidebarActions,
   type ChatSidebarHost,
 } from "../../chat-sidebar/ChatSidebarContext";
+import { useOptionalRouterChatFloatingActions } from "../../router-floating/RouterChatFloatingContext";
 import { getNativeBridge } from "@comma/native-bridge";
 import { CodingPullRequestPrompt } from "../tasks/CodingPullRequestPrompt";
 import {
@@ -96,6 +98,8 @@ import type {
 } from "../composer/conversationDraft";
 import { useTaskSummary } from "../../tasks/useTaskArchive";
 import {
+  ComposerDocksVeiledContext,
+  ThreadRequestMessageIdContext,
   ThreadWhiteboardOpenContext,
   type ThreadWhiteboardMediaCheckTarget,
   type ThreadWhiteboardOpenFn,
@@ -158,18 +162,22 @@ import { createConversationAnalytics } from "../../../analytics/experience";
 import { beginCommaMessageSend } from "../../../analytics/client";
 import { FocusComputerUseScreens } from "../../remote-screen/WorkerComputerUseScreen";
 import { CodingScreenInline } from "../tasks/CodingScreenInline";
+import { useChatCreatedTasks } from "../tasks/useChatCreatedTasks";
 import { useCodingScreenLive } from "../tasks/useCodingScreenLive";
 import { ParticipantStatusSlot } from "../thread/activity/ActivityLine";
-import { ChatImageGeneratingCard } from "../thread/activity/ChatImageGeneratingCard";
+import { ChatMediaGeneratingCard } from "../thread/activity/ChatMediaGeneratingCard";
 import {
-  ChatImageRevealContext,
-  useChatImageGenerationLifecycle,
-} from "../thread/activity/chatImageGenerationLifecycle";
+  MediaLandingContext,
+  useMediaGeneration,
+} from "../thread/activity/chatMediaGeneration";
 import { ShellIconButton } from "../../ShellIconButton";
 import { TaskRunDialog } from "../tasks/TaskRunDialog";
 import { TaskRunSwitchContext, TaskTurnFailureContext } from "../tasks/taskRunSwitch";
 import type { ActivityFocusTask } from "../thread/activity/activityFocus";
-import { useActivityFocus } from "../thread/activity/useActivityFocus";
+import {
+  useActivityFocus,
+  useDelegatedMediaGeneration,
+} from "../thread/activity/useActivityFocus";
 import {
   ThreadWorkerNameContext,
   ThreadWorkerSessionsContext,
@@ -217,6 +225,12 @@ import {
 } from "../tasks/TaskPanelFold";
 import { useTaskActivity } from "../tasks/useTaskActivity";
 import { Composer } from "../composer/Composer";
+import {
+  useWidgetMode,
+  useWidgetModeActive,
+  type WidgetModeScope,
+} from "../composer/useWidgetMode";
+import { HomeWidgetAnswers } from "../../home/spaces/HomeWidgetAnswers";
 import { attachTransferredFiles } from "../composer/fileIntake";
 import { createChatDraftQuote, type ChatDraftQuote } from "../composer/draftQuotes";
 import {
@@ -263,6 +277,7 @@ import {
 import type {
   AttachmentUploadInput,
   ChatImagePreviewRef,
+  ChatMessage,
   ResolvedConversationRef,
   ChatParticipantStatus,
   ChatWorkerSession,
@@ -347,6 +362,8 @@ export type ConversationViewActions = {
   send: (
     text: string,
     options?: {
+      /** The id the message goes under; a send under one fails where nothing went. */
+      clientRequestId?: string;
       consumeDraft?: boolean;
       /** Files that go with this message alone, apart from the draft. */
       files?: { bytes: Uint8Array; name: string; size: number }[];
@@ -380,6 +397,7 @@ export type ConversationComposerPresentation = {
 };
 
 /** Delay before showing the centered loading mark so fast local IPC transitions do not flash a spinner. */
+const NO_MESSAGES: readonly ChatMessage[] = [];
 const LOADING_SPINNER_DELAY_MS = 150;
 
 export const ConversationView = memo(function ConversationView({
@@ -397,6 +415,7 @@ export const ConversationView = memo(function ConversationView({
   surfaceActive = true,
   trailingPanel,
   variant = "route",
+  homeWorkspaceId,
   workspaceId,
   skills = [],
   onOpenConversationRef,
@@ -446,6 +465,8 @@ export const ConversationView = memo(function ConversationView({
   skills?: CommaSkill[];
   trailingPanel?: ReactNode;
   variant?: "home" | "route" | "rail";
+  /** The workspace of the Home whose left side stands beside this, known before its chat is. */
+  homeWorkspaceId?: string | undefined;
   workspaceId?: string | undefined;
 }) {
   const observeAnalytics = useMemo(
@@ -466,6 +487,16 @@ export const ConversationView = memo(function ConversationView({
   const router = useRouter({ warn: false });
   const { openSettings } = useCommaSettingsOverlay();
   const routeRef = useRef<HTMLElement | null>(null);
+  const [composerModeHost, setComposerModeHost] = useState<HTMLDivElement | null>(null);
+  const threadMessagesRef = useRef(state.messages);
+  threadMessagesRef.current = state.messages;
+  const findRequestMessageId = useCallback(
+    (clientRequestId: string) =>
+      threadMessagesRef.current.find(
+        (m) => m.role === "user" && m.clientRequestId === clientRequestId
+      )?.messageId,
+    []
+  );
   const [chatPane, setChatPane] = useState<HTMLDivElement | null>(null);
   const messages = useCommaMessages();
   const locale = useCommaLocale();
@@ -611,6 +642,7 @@ export const ConversationView = memo(function ConversationView({
   const browserPanelId = useId();
   const syncWarningToastId = `chat-sync-warning-${useId()}`;
   const heicToastId = `chat-heic-unsupported-${useId()}`;
+  const optionalFloatingRouterActions = useOptionalRouterChatFloatingActions();
   const resolvedInlineTaskLinkAdapter = useMemo<InlineTaskLinkAdapter>(() => {
     if (inlineTaskLinkAdapter) return inlineTaskLinkAdapter;
     return {
@@ -618,6 +650,9 @@ export const ConversationView = memo(function ConversationView({
       previewBoundaryRef: routeRef,
       openTask: router
         ? (target) => {
+            if (variant === "home") {
+              optionalFloatingRouterActions?.close();
+            }
             void router.navigate({
               params: {
                 conversationId: target.conversationId,
@@ -638,7 +673,13 @@ export const ConversationView = memo(function ConversationView({
             })
         : undefined,
     };
-  }, [inlineTaskLinkAdapter, onOpenConversationRef, router]);
+  }, [
+    inlineTaskLinkAdapter,
+    onOpenConversationRef,
+    optionalFloatingRouterActions,
+    router,
+    variant,
+  ]);
   const mountedRef = useRef(false);
   const previousAssistantMessageId = useRef<string | undefined>(undefined);
   const [replyAnnouncementId, setReplyAnnouncementId] = useState(0);
@@ -1079,6 +1120,7 @@ export const ConversationView = memo(function ConversationView({
         }
       );
       if (isRouterRedirect && router) {
+        optionalFloatingRouterActions?.close();
         void router.navigate({
           params: {
             conversationId: targetConversationId,
@@ -1278,6 +1320,7 @@ export const ConversationView = memo(function ConversationView({
       membership,
       messages,
       onOpenPage,
+      optionalFloatingRouterActions,
       optionalSidebarActions,
       router,
       whiteboardConversationId,
@@ -1369,6 +1412,10 @@ export const ConversationView = memo(function ConversationView({
     (
       text: string,
       options: {
+        attachedTexts?:
+          | readonly { readonly source?: string; readonly text: string }[]
+          | undefined;
+        clientRequestId?: string | undefined;
         consumeDraft?: boolean;
         /** The message's own files, apart from the draft's (staged selections' pictures). */
         files?: { bytes: Uint8Array; name: string; size: number }[];
@@ -1417,6 +1464,17 @@ export const ConversationView = memo(function ConversationView({
       try {
         result = actions.send(text, {
           skills: options.skills,
+          ...(options.attachedTexts?.length
+            ? {
+                attachedTexts: options.attachedTexts.map((item) => ({
+                  ...(item.source ? { source: item.source } : {}),
+                  text: item.text,
+                })),
+              }
+            : {}),
+          ...(options.clientRequestId
+            ? { clientRequestId: options.clientRequestId }
+            : {}),
           ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(options.consumeDraft === false ? { consumeDraft: false } : {}),
           ...(options.files?.length ? { files: options.files } : {}),
@@ -1517,6 +1575,34 @@ export const ConversationView = memo(function ConversationView({
     [
       conversationId,
       surfaceActive,
+      threadGroupId,
+      threadWorkspaceId,
+      togetherRole,
+      variant,
+    ]
+  );
+
+  const widgetMode = useMemo<WidgetModeScope>(
+    () => ({
+      home: homeWorkspaceId !== undefined,
+      conversationId,
+      enabled: live && !togetherRole && !isArchived,
+      onShow:
+        router && variant !== "home"
+          ? () => void router.navigate({ to: "/" })
+          : undefined,
+      taskConversationId: isTask ? taskConversationId : undefined,
+      taskGroupId: isTask ? threadGroupId || undefined : undefined,
+      workspaceId: homeWorkspaceId ?? (threadWorkspaceId || undefined),
+    }),
+    [
+      conversationId,
+      homeWorkspaceId,
+      isArchived,
+      isTask,
+      live,
+      router,
+      taskConversationId,
       threadGroupId,
       threadWorkspaceId,
       togetherRole,
@@ -1849,7 +1935,17 @@ export const ConversationView = memo(function ConversationView({
   );
 
   const handleSend = useCallback(
-    (text: string, options: { skills: { location: string }[] }) => {
+    (
+      text: string,
+      options: {
+        attachedTexts?:
+          | readonly { readonly source?: string; readonly text: string }[]
+          | undefined;
+        clientRequestId?: string;
+        targetWidgetId?: string | undefined;
+        skills: { location: string }[];
+      }
+    ) => {
       // A message takes its composer's files and its selections' together. With more than that nothing goes, and
       // all of it stays for the person to take some off: the core would leave the files over the limit out unsaid.
       if (
@@ -1862,6 +1958,7 @@ export const ConversationView = memo(function ConversationView({
         toast.warning(messages.chat_attachments_over(), {
           id: "comma-chat-attachments-over",
         });
+        if (options.clientRequestId) throw new Error(messages.chat_attachments_over());
         return undefined;
       }
       const submittedConversationId = conversationIdRef.current;
@@ -1990,6 +2087,8 @@ export const ConversationView = memo(function ConversationView({
       let result: unknown;
       try {
         result = launchOutgoing(quoted, {
+          attachedTexts: options.attachedTexts,
+          clientRequestId: options.clientRequestId,
           files: selectionFiles(submittedSelections),
           onAdmissionRejected: restoreSubmitted,
           skills: options.skills,
@@ -2979,12 +3078,20 @@ export const ConversationView = memo(function ConversationView({
       return;
     const place = { groupId: threadGroupId, conversationId: taskConversationId };
     const host = getSidebarHost?.() ?? { workspaceId, ...place };
-    for (const message of state.serverMessages) {
+    for (let i = 0; i < state.serverMessages.length; i += 1) {
+      const message = state.serverMessages[i]!;
       if (
         (message.seq ?? 0) <= since.seq ||
         (message.role !== "assistant" && message.role !== "user")
       )
         continue;
+      // Never auto-pop the right document sidebar on Home Widget request turns.
+      if (
+        message.role === "assistant" &&
+        isHomeWidgetAssistantTurn(state.serverMessages, i)
+      ) {
+        continue;
+      }
       for (const attachment of message.attachments) {
         if (
           attachment.attachmentIndex === undefined ||
@@ -3607,8 +3714,15 @@ export const ConversationView = memo(function ConversationView({
   // Task work behind the Router's status, or this chat's Workers while the
   // Router is idle. A Task view lists its own Participants instead, and a
   // retained surface that is not shown follows no Task.
+  const followsTasks = surfaceActive && !isTask && Boolean(threadGroupId) && live;
+  // A view that follows no Task reads no Task rows, so their changes do not render it.
+  const createdTasks = useChatCreatedTasks({
+    groupId: threadGroupId,
+    messages: followsTasks ? state.messages : NO_MESSAGES,
+  });
   const activityFocus = useActivityFocus({
-    enabled: surfaceActive && !isTask && Boolean(threadGroupId) && live,
+    createdTasks,
+    enabled: followsTasks,
     groupId: threadGroupId,
     messages: state.messages,
     participantStatus: state.participantStatus,
@@ -3645,16 +3759,22 @@ export const ConversationView = memo(function ConversationView({
     [runPlace]
   );
   const screenLive = useCodingScreenLive(sandboxScreen !== undefined, state.messages);
-  const {
-    showSkeleton: showImageGeneratingCard,
-    revealContextValue: imageRevealContext,
-  } = useChatImageGenerationLifecycle({
+  const delegatedMedia = useDelegatedMediaGeneration({
+    createdTasks,
+    enabled: followsTasks,
+    groupId: threadGroupId,
+    messages: state.messages,
+    participantStatus: state.participantStatus,
+    activityFocus,
+  });
+  const { awaited: awaitedMedia, landings: mediaLandings } = useMediaGeneration({
     conversationKey: selectedConversationId ?? state.conversation?.id ?? "",
     messages: state.messages,
     activity: state.activity,
     participantStatus: state.participantStatus,
     participantStatuses: state.participantStatuses,
     streaming: state.reply?.streaming === true,
+    delegated: delegatedMedia,
   });
   const responseFeedback = useCallback(
     ({ hasResponse }: { hasResponse: boolean }) => (
@@ -3675,8 +3795,10 @@ export const ConversationView = memo(function ConversationView({
           workerStarting={taskStarting}
           liveMilestone={isTask ? state.taskActivity?.liveMilestone : undefined}
         />
-        {showImageGeneratingCard ? (
-          <ChatImageGeneratingCard
+        {awaitedMedia.map((kind) => (
+          <ChatMediaGeneratingCard
+            key={kind}
+            kind={kind}
             nodeId={
               selectedConversationId ??
               state.conversation?.id ??
@@ -3684,7 +3806,7 @@ export const ConversationView = memo(function ConversationView({
             }
             surfaceActive={surfaceActive}
           />
-        ) : null}
+        ))}
         <FocusComputerUseScreens
           activeParticipant={
             threadGroupId &&
@@ -3714,7 +3836,7 @@ export const ConversationView = memo(function ConversationView({
       openRunSwitch,
       isTask,
       state.taskActivity?.liveMilestone,
-      showImageGeneratingCard,
+      awaitedMedia,
       selectedConversationId,
       state.conversation?.id,
       surfaceActive,
@@ -4142,8 +4264,8 @@ export const ConversationView = memo(function ConversationView({
                                                 <RouterThreadBarContext.Provider
                                                   value={threadBar}
                                                 >
-                                                  <ChatImageRevealContext.Provider
-                                                    value={imageRevealContext}
+                                                  <MediaLandingContext.Provider
+                                                    value={mediaLandings}
                                                   >
                                                     <ConversationThread
                                                       live={live}
@@ -4217,7 +4339,7 @@ export const ConversationView = memo(function ConversationView({
                                                       }
                                                       workspaceId={threadWorkspaceId}
                                                     />
-                                                  </ChatImageRevealContext.Provider>
+                                                  </MediaLandingContext.Provider>
                                                 </RouterThreadBarContext.Provider>
                                                 {threadHost?.kind === "home" ? (
                                                   <HomeRouterThreadSidebar
@@ -4253,58 +4375,61 @@ export const ConversationView = memo(function ConversationView({
               ? { "aria-label": messages.shell_ai_input(), role: "group" }
               : {})}
           >
-            {showTaskDock ? (
-              <ChatTaskDock
-                closeReplyThread={closeReplyThread}
-                conversationId={conversationId}
-                groupId={threadGroupId}
-                includeWorkspaceReviewTasks={variant === "home"}
-                labelCatalog={isTask ? undefined : labelCatalog}
-                messages={state.messages}
-                onDismissQuestion={handleDismissQuestion}
-                openReplyThread={openMessageReplyThread}
-                replyRootId={threadHost ? hostRootId : replyThread?.rootId}
-                replyTouched={
-                  threadHost
-                    ? hostSeq !== undefined && hostTouched === hostSeq
-                    : replyThreadTouched
-                }
-                requests={allLiveAgentRequests}
-                revealMessageHandle={revealMessageHandleRef}
-                revealTurnHandle={revealTurnHandleRef}
-                surfaceActive={surfaceActive}
-                taskLinkAdapter={resolvedInlineTaskLinkAdapter}
-                threadsEnabled={threadHost !== undefined}
-                threadsFolded={threadHost?.folded === true}
-                workspaceId={threadWorkspaceId}
+            <div className="comma-composer-mode-slot" ref={setComposerModeHost} />
+            <ComposerDocks widgetMode={widgetMode}>
+              {showTaskDock ? (
+                <ChatTaskDock
+                  closeReplyThread={closeReplyThread}
+                  conversationId={conversationId}
+                  groupId={threadGroupId}
+                  includeWorkspaceReviewTasks={variant === "home"}
+                  labelCatalog={isTask ? undefined : labelCatalog}
+                  messages={state.messages}
+                  onDismissQuestion={handleDismissQuestion}
+                  openReplyThread={openMessageReplyThread}
+                  replyRootId={threadHost ? hostRootId : replyThread?.rootId}
+                  replyTouched={
+                    threadHost
+                      ? hostSeq !== undefined && hostTouched === hostSeq
+                      : replyThreadTouched
+                  }
+                  requests={allLiveAgentRequests}
+                  revealMessageHandle={revealMessageHandleRef}
+                  revealTurnHandle={revealTurnHandleRef}
+                  surfaceActive={surfaceActive}
+                  taskLinkAdapter={resolvedInlineTaskLinkAdapter}
+                  threadsEnabled={threadHost !== undefined}
+                  threadsFolded={threadHost?.folded === true}
+                  workspaceId={threadWorkspaceId}
+                />
+              ) : null}
+              <CreditWarningToast
+                workspaceId={workspaceId}
+                active={surfaceActive && !isArchived}
               />
-            ) : null}
-            <CreditWarningToast
-              workspaceId={workspaceId}
-              active={surfaceActive && !isArchived}
-            />
-            {codingTarget ? (
-              <CodingPullRequestPrompt
-                branch={sandboxBranch}
-                coding={codingTarget}
-                due={pullRequestDue}
-                // Another Task's changes never show while this one's are read.
-                key={codingTarget.taskId}
-                working={taskAgentWorking}
-              />
-            ) : null}
-            {draftDocLink.link && taskGroupId && taskConversationId ? (
-              <DocImportPrompt
-                conversationId={taskConversationId}
-                groupId={taskGroupId}
-                key={draftDocLink.link.url}
-                link={draftDocLink.link}
-                onDismiss={draftDocLink.dismiss}
-                onImported={() =>
-                  noteDocSnapshotChange(taskGroupId, taskConversationId)
-                }
-              />
-            ) : null}
+              {codingTarget ? (
+                <CodingPullRequestPrompt
+                  branch={sandboxBranch}
+                  coding={codingTarget}
+                  due={pullRequestDue}
+                  // Another Task's changes never show while this one's are read.
+                  key={codingTarget.taskId}
+                  working={taskAgentWorking}
+                />
+              ) : null}
+              {draftDocLink.link && taskGroupId && taskConversationId ? (
+                <DocImportPrompt
+                  conversationId={taskConversationId}
+                  groupId={taskGroupId}
+                  key={draftDocLink.link.url}
+                  link={draftDocLink.link}
+                  onDismiss={draftDocLink.dismiss}
+                  onImported={() =>
+                    noteDocSnapshotChange(taskGroupId, taskConversationId)
+                  }
+                />
+              ) : null}
+            </ComposerDocks>
             <SourcedComposer
               controlCommandsEnabled={state.conversation?.kind === "user_chat"}
               dictationScopeKey={conversationId}
@@ -4326,6 +4451,8 @@ export const ConversationView = memo(function ConversationView({
                 ? { onPreviewLocalFile: actions.previewLocalFile }
                 : {})}
               mentionScope={mentionScope}
+              modeHost={composerModeHost}
+              widgetMode={widgetMode}
               workerMention={togetherRole !== undefined}
               onDraftChange={actions.setDraft}
               onRemoveAttachment={actions.removeAttachment}
@@ -4437,188 +4564,198 @@ export const ConversationView = memo(function ConversationView({
 
   return (
     <MediaMenuContext.Provider value={openImageMenu}>
-      <ThreadWhiteboardOpenContext.Provider value={handleOpenMediaInWhiteboard}>
-        <section
-          aria-label={homeSurfaceLabel ?? messages.chat_region()}
-          className="comma-chat-route relative flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"
-          data-variant={variant}
-          onClickCapture={handleClickCapture}
-          onContextMenuCapture={handleContextMenuCapture}
-          onPointerCancel={longPress.onPointerCancel}
-          onPointerDown={longPress.onPointerDown}
-          onPointerMove={longPress.onPointerMove}
-          onPointerUp={longPress.onPointerUp}
-          ref={routeRef}
-        >
-          <OverlayBoundaryProvider boundaryRef={routeRef}>
-            {variant === "home" ? null : (
-              <ContentHeader aria-busy={connecting} className="comma-chat-header">
-                <div
-                  className="flex min-w-0 flex-1 items-center gap-sm"
-                  data-task-header={isTask ? "true" : undefined}
-                >
-                  {showTitleSkeleton ? (
-                    <span
-                      aria-hidden="true"
-                      className="h-4 w-32 max-w-full rounded-md bg-quaternary motion-safe:animate-pulse"
-                      data-testid="chat-title-loading"
-                    />
-                  ) : (
-                    <h1 className="comma-chat-title">
-                      {/* The placeholder giving way to the first title is no rename. */}
-                      <TitleSwap
-                        identity={resolvedTitle ? selectedConversationId : undefined}
-                        text={title}
+      <ThreadRequestMessageIdContext.Provider value={findRequestMessageId}>
+        <ThreadWhiteboardOpenContext.Provider value={handleOpenMediaInWhiteboard}>
+          <section
+            aria-label={homeSurfaceLabel ?? messages.chat_region()}
+            className="comma-chat-route relative flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"
+            data-variant={variant}
+            onClickCapture={handleClickCapture}
+            onContextMenuCapture={handleContextMenuCapture}
+            onPointerCancel={longPress.onPointerCancel}
+            onPointerDown={longPress.onPointerDown}
+            onPointerMove={longPress.onPointerMove}
+            onPointerUp={longPress.onPointerUp}
+            ref={routeRef}
+          >
+            <OverlayBoundaryProvider boundaryRef={routeRef}>
+              {live && variant !== "home" && threadGroupId && threadWorkspaceId ? (
+                <HomeWidgetAnswers
+                  conversationId={widgetMode.taskConversationId}
+                  groupId={threadGroupId}
+                  state={state}
+                  workspaceId={threadWorkspaceId}
+                />
+              ) : null}
+              {variant === "home" ? null : (
+                <ContentHeader aria-busy={connecting} className="comma-chat-header">
+                  <div
+                    className="flex min-w-0 flex-1 items-center gap-sm"
+                    data-task-header={isTask ? "true" : undefined}
+                  >
+                    {showTitleSkeleton ? (
+                      <span
+                        aria-hidden="true"
+                        className="h-4 w-32 max-w-full rounded-md bg-quaternary motion-safe:animate-pulse"
+                        data-testid="chat-title-loading"
                       />
-                    </h1>
-                  )}
-                  {syncPausedStatus}
-                  {isTask &&
-                  !connecting &&
-                  variant === "route" &&
-                  live &&
-                  groupId &&
-                  selectedConversationId &&
-                  // A Task together is not shared publicly: it holds its members' words, which they did not publish.
-                  !togetherTask &&
-                  !togetherRole &&
-                  !state.unsupported?.includes("share") ? (
-                    <TaskShareButton
-                      conversationId={selectedConversationId}
-                      groupId={groupId}
-                      status={taskStatus}
-                      title={title}
-                      updatedAt={presentation?.updated_at}
-                      workspaceId={threadWorkspaceId}
-                    />
-                  ) : null}
-                  {isTask && !showTaskPanel ? (
-                    <div
-                      className="comma-chat-task-meta flex shrink-0 items-center"
-                      data-testid="task-conversation-meta"
-                    >
-                      {headerTaskStatus && taskStatusLabel ? (
-                        <Badge
-                          className="shrink-0 whitespace-nowrap border-0 bg-quaternary py-xxs pl-xs pr-md text-primary"
-                          data-testid="task-conversation-status"
-                          size="sm"
-                        >
-                          <span
-                            aria-hidden
-                            className="comma-icon-slot size-4 shrink-0 [&_svg]:size-4"
+                    ) : (
+                      <h1 className="comma-chat-title">
+                        {/* The placeholder giving way to the first title is no rename. */}
+                        <TitleSwap
+                          identity={resolvedTitle ? selectedConversationId : undefined}
+                          text={title}
+                        />
+                      </h1>
+                    )}
+                    {syncPausedStatus}
+                    {isTask &&
+                    !connecting &&
+                    variant === "route" &&
+                    live &&
+                    groupId &&
+                    selectedConversationId &&
+                    // A Task together is not shared publicly: it holds its members' words, which they did not publish.
+                    !togetherTask &&
+                    !togetherRole &&
+                    !state.unsupported?.includes("share") ? (
+                      <TaskShareButton
+                        conversationId={selectedConversationId}
+                        groupId={groupId}
+                        status={taskStatus}
+                        title={title}
+                        updatedAt={presentation?.updated_at}
+                        workspaceId={threadWorkspaceId}
+                      />
+                    ) : null}
+                    {isTask && !showTaskPanel ? (
+                      <div
+                        className="comma-chat-task-meta flex shrink-0 items-center"
+                        data-testid="task-conversation-meta"
+                      >
+                        {headerTaskStatus && taskStatusLabel ? (
+                          <Badge
+                            className="shrink-0 whitespace-nowrap border-0 bg-quaternary py-xxs pl-xs pr-md text-primary"
+                            data-testid="task-conversation-status"
+                            size="sm"
                           >
-                            {taskStatusIcon(headerTaskStatus, {
-                              loopStop: taskStop,
-                              loopStanding: taskStanding,
-                            })}
-                          </span>
-                          {taskStatusLabel}
-                        </Badge>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-                {headerTrailing}
-                {!taskPanelProps ? browserTrigger : null}
-                {variant !== "rail" && taskPanelProps ? (
-                  <TaskPanelToggle
-                    fold={taskPanelFold}
-                    panel={taskPanelProps}
-                    panelId={taskPanelId}
-                  />
-                ) : null}
-              </ContentHeader>
-            )}
-
-            {browserPanel}
-
-            {variant === "home" ? (
-              <HomeLayout>
-                {leadingPanel}
-                <div className="comma-home-chat">
-                  {browserTrigger || syncPausedStatus ? (
-                    <div
-                      data-agent-browser-header=""
-                      className="flex h-11 shrink-0 items-center justify-end gap-sm px-xl"
-                    >
-                      {syncPausedStatus}
-                      {browserTrigger}
-                    </div>
-                  ) : null}
-                  {conversationContent}
-                </div>
-                {trailingPanel}
-              </HomeLayout>
-            ) : (
-              <TaskPanelBody
-                floatingActions={
-                  variant === "rail" && onOpenPage ? (
-                    <ShellIconButton
-                      icon="expand"
-                      label={messages.chat_task_open()}
-                      onClick={onOpenPage}
-                      testId="chat-open-page"
+                            <span
+                              aria-hidden
+                              className="comma-icon-slot size-4 shrink-0 [&_svg]:size-4"
+                            >
+                              {taskStatusIcon(headerTaskStatus, {
+                                loopStop: taskStop,
+                                loopStanding: taskStanding,
+                              })}
+                            </span>
+                            {taskStatusLabel}
+                          </Badge>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                  {headerTrailing}
+                  {!taskPanelProps ? browserTrigger : null}
+                  {variant !== "rail" && taskPanelProps ? (
+                    <TaskPanelToggle
+                      fold={taskPanelFold}
+                      panel={taskPanelProps}
+                      panelId={taskPanelId}
                     />
-                  ) : undefined
-                }
-                floatingTrigger={variant === "rail"}
-                fold={taskPanelFold}
-                panel={taskPanelProps}
-                panelId={taskPanelId}
-              >
-                {conversationContent}
-              </TaskPanelBody>
-            )}
-            {switchingRun && actions.setTaskRun ? (
-              <TaskRunDialog
-                unsupported={state.unsupported}
-                onClose={() => setSwitchingRun(false)}
-                onSwitch={actions.setTaskRun}
-                run={state.taskRun}
-                workspaceId={threadWorkspaceId}
+                  ) : null}
+                </ContentHeader>
+              )}
+
+              {browserPanel}
+
+              {variant === "home" ? (
+                <HomeLayout>
+                  {leadingPanel}
+                  <div className="comma-home-chat">
+                    {browserTrigger || syncPausedStatus ? (
+                      <div
+                        data-agent-browser-header=""
+                        className="flex h-11 shrink-0 items-center justify-end gap-sm px-xl"
+                      >
+                        {syncPausedStatus}
+                        {browserTrigger}
+                      </div>
+                    ) : null}
+                    {conversationContent}
+                  </div>
+                  {trailingPanel}
+                </HomeLayout>
+              ) : (
+                <TaskPanelBody
+                  floatingActions={
+                    variant === "rail" && onOpenPage ? (
+                      <ShellIconButton
+                        icon="expand"
+                        label={messages.chat_task_open()}
+                        onClick={onOpenPage}
+                        testId="chat-open-page"
+                      />
+                    ) : undefined
+                  }
+                  floatingTrigger={variant === "rail"}
+                  fold={taskPanelFold}
+                  panel={taskPanelProps}
+                  panelId={taskPanelId}
+                >
+                  {conversationContent}
+                </TaskPanelBody>
+              )}
+              {switchingRun && actions.setTaskRun ? (
+                <TaskRunDialog
+                  unsupported={state.unsupported}
+                  onClose={() => setSwitchingRun(false)}
+                  onSwitch={actions.setTaskRun}
+                  run={state.taskRun}
+                  workspaceId={threadWorkspaceId}
+                />
+              ) : null}
+              <LinkContextMenu
+                disabledActions={linkMenuDisabledActions}
+                isOpen={isLinkMenuOpen}
+                labels={linkMenuLabels}
+                onAction={handleLinkMenuAction}
+                onOpenChange={handleLinkMenuOpenChange}
+                pointerOffsets={linkMenuPointerOffsets}
+                triggerRef={routeRef}
               />
-            ) : null}
-            <LinkContextMenu
-              disabledActions={linkMenuDisabledActions}
-              isOpen={isLinkMenuOpen}
-              labels={linkMenuLabels}
-              onAction={handleLinkMenuAction}
-              onOpenChange={handleLinkMenuOpenChange}
-              pointerOffsets={linkMenuPointerOffsets}
-              triggerRef={routeRef}
-            />
-            <SelectionActionBar
-              actions={selectionActions}
-              anchor={
-                isCopyMenuOpen || shareImageState.isOpen
-                  ? null
-                  : (selectionQuote?.anchor ?? null)
-              }
-              ariaLabel={messages.chat_selection_menu()}
-              direction={selectionQuote?.direction ?? "none"}
-              {...(selectionReply ? { reply: selectionReply } : {})}
-            />
-            <CopyContextMenu
-              isOpen={isCopyMenuOpen}
-              disabledActions={copyMenuDisabledActions}
-              labels={copyMenuLabels}
-              onAction={handleCopyMenuAction}
-              onOpenChange={handleCopyMenuOpenChange}
-              pointerOffsets={copyMenuPointerOffsets}
-              triggerRef={routeRef}
-            />
-            <TextShareImageDialog
-              isOpen={shareImageState.isOpen}
-              onClose={() =>
-                setShareImageState((current) => ({ ...current, isOpen: false }))
-              }
-              payload={shareImageState.payload}
-              sourceTitle={shareSourceTitle}
-            />
-            {imageMenu}
-          </OverlayBoundaryProvider>
-        </section>
-      </ThreadWhiteboardOpenContext.Provider>
+              <SelectionActionBar
+                actions={selectionActions}
+                anchor={
+                  isCopyMenuOpen || shareImageState.isOpen
+                    ? null
+                    : (selectionQuote?.anchor ?? null)
+                }
+                ariaLabel={messages.chat_selection_menu()}
+                direction={selectionQuote?.direction ?? "none"}
+                {...(selectionReply ? { reply: selectionReply } : {})}
+              />
+              <CopyContextMenu
+                isOpen={isCopyMenuOpen}
+                disabledActions={copyMenuDisabledActions}
+                labels={copyMenuLabels}
+                onAction={handleCopyMenuAction}
+                onOpenChange={handleCopyMenuOpenChange}
+                pointerOffsets={copyMenuPointerOffsets}
+                triggerRef={routeRef}
+              />
+              <TextShareImageDialog
+                isOpen={shareImageState.isOpen}
+                onClose={() =>
+                  setShareImageState((current) => ({ ...current, isOpen: false }))
+                }
+                payload={shareImageState.payload}
+                sourceTitle={shareSourceTitle}
+              />
+              {imageMenu}
+            </OverlayBoundaryProvider>
+          </section>
+        </ThreadWhiteboardOpenContext.Provider>
+      </ThreadRequestMessageIdContext.Provider>
     </MediaMenuContext.Provider>
   );
 });
@@ -4628,14 +4765,66 @@ export const ConversationView = memo(function ConversationView({
  * it subscribes to them itself: a Task list that moves renders the composer,
  * not the conversation around it.
  */
+export const ComposerDocks = memo(function ComposerDocks({
+  children,
+  widgetMode,
+}: {
+  children: ReactNode;
+  widgetMode: WidgetModeScope;
+}) {
+  const active = useWidgetModeActive(widgetMode);
+  const [prevActive, setPrevActive] = useState(active);
+  const [clipping, setClipping] = useState(active);
+
+  if (prevActive !== active) {
+    setPrevActive(active);
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    setClipping(active || !reducedMotion);
+  }
+
+  const handleTransitionEnd = useCallback(
+    (event: React.TransitionEvent<HTMLDivElement>) => {
+      if (event.target !== event.currentTarget) return;
+      if (event.propertyName !== "grid-template-rows") return;
+      if (!active) setClipping(false);
+    },
+    [active]
+  );
+
+  useEffect(() => {
+    if (active || !clipping) return undefined;
+    return uiClock.after(260, () => setClipping(false));
+  }, [active, clipping]);
+
+  return (
+    <ComposerDocksVeiledContext.Provider value={active}>
+      <div
+        className="comma-chat-composer-docks"
+        data-clipped={active || clipping ? "true" : undefined}
+        data-veiled={active ? "true" : undefined}
+        inert={active || undefined}
+        onTransitionEnd={handleTransitionEnd}
+      >
+        <div className="comma-chat-composer-docks-inner">{children}</div>
+      </div>
+    </ComposerDocksVeiledContext.Provider>
+  );
+});
+
 const SourcedComposer = memo(function SourcedComposer({
   mentionScope,
+  widgetMode,
   ...props
-}: Omit<ComponentProps<typeof Composer>, "mentionSources"> & {
+}: Omit<ComponentProps<typeof Composer>, "command" | "mentionSources" | "mode"> & {
   mentionScope: Parameters<typeof useComposerMentionSources>[0];
+  widgetMode: WidgetModeScope;
 }) {
   const mentionSources = useComposerMentionSources(mentionScope);
-  return <Composer {...props} mentionSources={mentionSources} />;
+  const widget = useWidgetMode(widgetMode, props);
+  return <Composer {...props} {...widget} mentionSources={mentionSources} />;
 });
 
 /** The waiting card's share: the proposals of a reply it watches for, none yet. */

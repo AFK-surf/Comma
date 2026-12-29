@@ -3,7 +3,12 @@
 import { readFile } from "node:fs/promises";
 import { join, normalize, resolve } from "node:path";
 import { Duration, Effect } from "effect";
-import { computerUseSocketPathForRuntime, defaultComputerUseHelperAppPath } from "./computer-use-paths.ts";
+import {
+  computerUseSocketPathForRuntime,
+  defaultComputerUseHelperAppPath,
+  windowsLiveControlPipePathForRuntime,
+} from "./computer-use-paths.ts";
+import { platform } from "../platform/index.ts";
 import { machineName } from "./system-info.ts";
 
 export const SCOPE_LOCAL_FILE_READ = "local_file_read";
@@ -42,6 +47,8 @@ export type ConnectorConfig = {
   computerUseHelperApp: string;
   computerUseSocketPath: string;
   computerUseRuntimePath: string;
+  liveControlDriverPath: string;
+  liveControlPipePath: string;
   meetUrl: string;
   meetCallbackHost: string;
   meetCallbackPort: number;
@@ -97,6 +104,8 @@ export function defaultConfig(env: Record<string, string | undefined> = process.
     computerUseHelperApp: "",
     computerUseSocketPath: "",
     computerUseRuntimePath: "",
+    liveControlDriverPath: "",
+    liveControlPipePath: "",
     meetUrl: "",
     meetCallbackHost: "",
     meetCallbackPort: 0,
@@ -267,6 +276,12 @@ export function normalizeConfig(cfg: ConnectorConfig): void {
   cfg.computerUseSocketPath = cfg.computerUseSocketPath.trim() || computerUseSocketPathForRuntime(cfg.runtimeNamespace, cfg.runtimeRoot);
   cfg.computerUseRuntimePath = cfg.computerUseRuntimePath.trim();
   if (!cfg.computerUseRuntimePath && cfg.runtimeRoot) cfg.computerUseRuntimePath = join(cfg.runtimeRoot, "computer-use");
+  cfg.liveControlDriverPath = cfg.liveControlDriverPath.trim() || (cfg.env.COMMA_QCC_DRIVER ?? "").trim();
+  cfg.liveControlPipePath = cfg.liveControlPipePath.trim() || (cfg.env.COMMA_QCC_PIPE ?? "").trim();
+  if (!cfg.liveControlPipePath && platform.liveControlTransport === "named_pipe") {
+    // Uses explicit COMMA_QCC_USER_SID when set; otherwise falls back to USERDOMAIN/USERNAME/USERPROFILE.
+    cfg.liveControlPipePath = windowsLiveControlPipePathForRuntime(cfg.runtimeNamespace, cfg.runtimeRoot, cfg.env.COMMA_QCC_USER_SID ?? "", cfg.env);
+  }
   cfg.localFileIndexRoot = cfg.localFileIndexRoot.trim();
   if (cfg.localFileIndexRoot) cfg.localFileIndexRoot = normalize(resolve(cfg.localFileIndexRoot));
 }

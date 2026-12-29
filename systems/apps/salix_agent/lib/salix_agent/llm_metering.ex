@@ -16,9 +16,10 @@ defmodule SalixAgent.LLMMetering do
   billing, which asks no fee check.
   """
   @callback admit_model(map()) :: :ok | {:error, term()}
-  @optional_callbacks admit_model: 1
+  @callback check_route_pricing(map()) :: :ok | {:error, term()}
+  @optional_callbacks admit_model: 1, check_route_pricing: 1
 
-  def before_llm_call(fact), do: safe_call(:before_llm_call, fact)
+  def before_llm_call(fact), do: safe_call(:before_llm_call, with_catalog_id(fact))
 
   @doc """
   The fee check before a proxied LLM call (the site LLM proxy and
@@ -215,6 +216,7 @@ defmodule SalixAgent.LLMMetering do
       |> Map.merge(%{
         credential_scope: "platform",
         tenant_account_pool: false,
+        platform_route: true,
         source_key: "#{fact[:request_id] || fact[:source_key]}:platform"
       })
       |> then(fn map ->
@@ -264,13 +266,42 @@ defmodule SalixAgent.LLMMetering do
 
     result =
       if SystemsRuntime.Proc.ensure_loaded?(impl) and function_exported?(impl, :admit_model, 1),
-        do: safe_call(:admit_model, fact),
+        do: safe_call(:admit_model, with_catalog_id(fact)),
         else: :ok
 
     case result do
       :ok -> :ok
       {:error, {:billing_unavailable, decision}} -> {:error, decision}
       _failed -> {:error, %{reason: "hosted_model_policy_unavailable"}}
+    end
+  end
+
+  @doc """
+  Checks whether an outbound platform route `(provider, sku)` has complete
+  active token pricing coverage (`BillingCore.LLMMetering.check_route_pricing/1`).
+  Returns `:ok` or `{:error, decision}` for `SalixAgent.AccountPool`.
+  """
+  @spec check_platform_route_pricing(map()) :: :ok | {:error, map()}
+  def check_platform_route_pricing(route) when is_map(route) do
+    impl = impl()
+
+    if SystemsRuntime.Proc.ensure_loaded?(impl) and
+         function_exported?(impl, :check_route_pricing, 1) do
+      case safe_call(:check_route_pricing, route) do
+        :ok ->
+          :ok
+
+        {:error, {:billing_unavailable, decision}} when is_map(decision) ->
+          {:error, decision}
+
+        {:error, decision} when is_map(decision) ->
+          {:error, decision}
+
+        _other ->
+          {:error, %{reason: "pricing_lookup_unavailable"}}
+      end
+    else
+      :ok
     end
   end
 
@@ -304,8 +335,8 @@ defmodule SalixAgent.LLMMetering do
   a platform Router's route (response meta `"funding"` scope `platform`) is
   platform-funded and settled by the Router's billing (`record` or `deduct`).
   `"model_account_id"` in the meta names the Tenant's account that served it.
-  `"served_route"` carries the actual serving provider, request model/SKU and
-  protocol so cross-provider failover bills against the route that answered.
+  `"served_route"` carries the actual serving provider, model and protocol
+  for internal metering, together with the logical model for billing.
   """
   def served_by(fact, %{"model_account_id" => account} = meta) when is_binary(account),
     do:
@@ -350,6 +381,8 @@ defmodule SalixAgent.LLMMetering do
     model = route["model"] || route[:model]
 
     fact
+    |> with_catalog_id()
+    |> put_served_route_field(:catalog_id, route["catalog_id"] || route[:catalog_id])
     |> put_served_route_field(:provider, route["provider"] || route[:provider])
     |> put_served_route_field(:model, model)
     |> put_served_sku(model)
@@ -375,8 +408,22 @@ defmodule SalixAgent.LLMMetering do
     SystemsObservability.Trace.with_span(
       :salix_round_metering,
       %{component: "salix_agent", surface: SystemsObservability.Context.current_surface()},
-      fn -> safe_call(:after_llm_call, fact) end
+      fn -> safe_call(:after_llm_call, with_catalog_id(fact)) end
     )
+  end
+
+  defp with_catalog_id(fact) do
+    id = fact[:catalog_id] || fact["catalog_id"] || fact[:catalog_model] || fact["catalog_model"]
+
+    case id ||
+           SalixAgent.Models.catalog_id(
+             fact[:provider] || fact["provider"],
+             fact[:model] || fact["model"] || fact[:sku] || fact["sku"]
+           ) do
+      {:ok, id} -> Map.put(fact, :catalog_id, id)
+      id when is_binary(id) -> Map.put(fact, :catalog_id, id)
+      _ -> fact
+    end
   end
 
   defp impl, do: SystemsRuntime.get_env(:salix_agent, :llm_metering_mod, __MODULE__.Noop)

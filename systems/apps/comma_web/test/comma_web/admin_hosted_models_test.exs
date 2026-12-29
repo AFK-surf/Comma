@@ -16,17 +16,35 @@ defmodule CommaWeb.AdminHostedModelsTest do
   @opts CommaWeb.Router.init([])
   @ops_token "test-token"
   @admin_origin "http://127.0.0.1:4175"
-  # Inside the seeded DeepSeek Flash price window.
-  @now ~U[2026-12-16 10:00:00Z]
+  @now ~U[2026-12-29 10:00:00Z]
   @path "/v1/comma/admin/billing/hosted-models"
   @key "package:comma_personal"
 
-  setup do
-    SystemsClock.manual(epoch: @now)
+  setup context do
+    SystemsClock.manual(epoch: Map.get(context, :epoch, @now))
     comma_owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
     unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
     billing_owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: true)
     bft_owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BridgeForTeams.Repo, shared: true)
+
+    %{"entries" => entries} = manifest = JSON.decode!(BillingCore.PriceCatalog.contents!())
+
+    models =
+      ~w(deepseek-flash deepseek-v4.1-flash deepseek-v4-1-flash-1017 deepseek-v4.1-flash-1214 gpt-6.1-terra gpt-6.2-sol gpt-6.2-astra gpt-6.3-astra claude-opus-5-6 claude-sonnet-5-6)
+
+    entries =
+      Enum.filter(entries, fn row ->
+        row["sku"] in models and
+          (row["sku"] != "deepseek-flash" or
+             (row["effective_at"] <= "2026-12-29T10:00:00Z" and
+                row["expires_at"] > "2026-12-29T10:00:00Z"))
+      end)
+
+    assert :ok =
+             BillingCore.PriceCatalog.project(
+               BillingCore.Repo,
+               JSON.encode!(%{manifest | "entries" => entries})
+             )
 
     if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
       do: SalixStore.S3.Fake.reset(),
@@ -76,7 +94,8 @@ defmodule CommaWeb.AdminHostedModelsTest do
     overview = get!(admin, @path)
 
     assert Enum.map(overview["policies"], & &1["key"]) ==
-             ~w(package:comma_personal class:team_workspace class:personal_free class:cft)
+             ~w(package:comma_personal package:comma_plus package:comma_pro package:comma_ultra
+                class:team_workspace class:personal_free class:cft)
 
     assert overview["preset"]["default_model"] == "deepseek-flash"
 
@@ -138,22 +157,34 @@ defmodule CommaWeb.AdminHostedModelsTest do
     assert %{"error" => "invalid_hosted_model_policy"} =
              put!(admin, @path, body.(%{preset | "models" => []}, "hm-bad-3"), 422)
 
-    {:ok, openrouter} =
-      AccountPool.create(platform, %{
-        "credential_kind" => "provider_api_key",
-        "source" => "openrouter",
-        "api_key" => "sk-or-platform-0123456789"
-      })
+    assert {:ok, _} =
+             AccountPool.create(platform, %{
+               "credential_kind" => "provider_api_key",
+               "source" => "openrouter",
+               "api_key" => "sk-or-platform-0123456789",
+               "route_overrides" => %{
+                 "deepseek-flash" => %{
+                   "request" => "custom/DeepSeek-Deployment",
+                   "protocol" => "chat_completions"
+                 }
+               }
+             })
 
-    assert %{"error" => "hosted_model_pricing_missing", "details" => %{"routes" => routes}} =
-             put!(admin, @path, body.(preset, "hm-bad-4"), 422)
+    preview = post!(admin, @path <> "/preview", %{"policy" => preset}, 200)
+    assert preview["errors"] == []
+    flash = Enum.find(preview["models"], &(&1["id"] == "deepseek-flash"))
 
     assert Enum.any?(
-             routes,
-             &match?(%{"provider" => "openrouter", "model" => "deepseek-flash"}, &1)
+             flash["routes"],
+             &match?(
+               %{
+                 "provider" => "openrouter",
+                 "sku" => "custom/deepseek-deployment",
+                 "missing_components" => []
+               },
+               &1
+             )
            )
-
-    SubscriptionStore.query("DELETE FROM subscription_accounts WHERE id=$1", [openrouter["id"]])
 
     # A valid save writes the row and names the command.
     saved = put!(admin, @path, body.(preset, "hm-save-1"), 200)
@@ -185,13 +216,15 @@ defmodule CommaWeb.AdminHostedModelsTest do
         )
       )
 
-    assert Enum.any?(refused, &(&1.error_code == "hosted_model_pricing_missing"))
+    assert Enum.any?(refused, &(&1.error_code == "unknown_hosted_models"))
   end
 
   test "a route without a cache_read price is refused, naming what it lacks",
        %{admin: admin, platform: platform} do
-    # A second platform key serves deepseek-flash through OpenRouter, whose
-    # billing key has input and output prices but no cache_read price.
+    SystemsClock.reset()
+    SystemsClock.manual(epoch: ~U[2026-09-07 10:00:00Z])
+
+    # The logical model has input and output prices but no cache_read price.
     {:ok, _} =
       AccountPool.create(platform, %{
         "credential_kind" => "provider_api_key",
@@ -205,10 +238,15 @@ defmodule CommaWeb.AdminHostedModelsTest do
     # Bare input and output; cache_read only by context tier, which this
     # untiered route never looks up.
     for component <- ~w(input output cache_read:short_context cache_read:long_context) do
-      price!(openrouter_route["provider"], openrouter_route["sku"], component)
+      price!("catalog", "deepseek-flash", component)
     end
 
-    preset = BillingCore.HostedModels.default_dsf_4_1_policy()
+    preset = %{
+      "mode" => "allowlist",
+      "models" => ["deepseek-flash"],
+      "default_model" => "deepseek-flash"
+    }
+
     preview = post!(admin, @path <> "/preview", %{"policy" => preset}, 200)
 
     assert [%{"code" => "hosted_model_pricing_missing", "routes" => missing}] = preview["errors"]
@@ -216,8 +254,8 @@ defmodule CommaWeb.AdminHostedModelsTest do
     assert %{"model" => "deepseek-flash", "missing_components" => ["cache_read"]} =
              Enum.find(missing, &(&1["sku"] == openrouter_route["sku"]))
 
-    # The direct route has every component it needs.
-    refute Enum.any?(missing, &(&1["provider"] == "deepseek"))
+    assert Enum.sort(Enum.map(missing, & &1["provider"])) == ~w(deepseek openrouter)
+    assert Enum.all?(missing, &(&1["missing_components"] == ["cache_read"]))
 
     {:ok, %{revision: revision}} = BillingCore.HostedModels.get(@key)
 
@@ -252,7 +290,7 @@ defmodule CommaWeb.AdminHostedModelsTest do
 
     {:ok, [route | _]} = AccountPool.platform_routes("gpt-6.1-sol")
     assert {route["provider"], route["sku"]} == {"openai", "gpt-6.1-sol"}
-    assert BillingCore.Pricing.context_tiered?("openai", "gpt-6.1-sol")
+    assert BillingCore.Pricing.context_tiered?("catalog", "gpt-6.1-sol")
 
     policy = %{
       "mode" => "allowlist",
@@ -264,13 +302,13 @@ defmodule CommaWeb.AdminHostedModelsTest do
 
     for component <- components,
         name <- [component, component <> ":short_context"],
-        do: price!("openai", "gpt-6.1-sol", name, ~U[2026-09-28 00:00:00Z])
+        do: price!("catalog", "gpt-6.1-sol", name, ~U[2026-09-28 00:00:00Z])
 
     # Bare and short prices, no long ones: an overlong prompt would go unpriced.
     assert [%{"code" => "hosted_model_pricing_missing", "routes" => [missing]}] =
              post!(admin, @path <> "/preview", %{"policy" => policy}, 200)["errors"]
 
-    assert missing["missing_components"] == components
+    assert missing["missing_components"] == Enum.map(components, &(&1 <> ":long_context"))
 
     {:ok, %{revision: revision}} = BillingCore.HostedModels.get(@key)
 
@@ -290,7 +328,7 @@ defmodule CommaWeb.AdminHostedModelsTest do
 
     for component <- components,
         do:
-          price!("openai", "gpt-6.1-sol", component <> ":long_context", ~U[2026-09-28 00:00:00Z])
+          price!("catalog", "gpt-6.1-sol", component <> ":long_context", ~U[2026-09-28 00:00:00Z])
 
     assert post!(admin, @path <> "/preview", %{"policy" => policy}, 200)["errors"] == []
 
@@ -440,6 +478,410 @@ defmodule CommaWeb.AdminHostedModelsTest do
       )
 
     assert saved["policy"] == policy
+  end
+
+  test "both Anthropic routes require an explicit logical cache_write_1h price",
+       %{admin: admin, platform: platform} do
+    # Use a window before Claude 5.6 prices take effect so only our test rows apply.
+    SystemsClock.reset()
+    SystemsClock.manual(epoch: ~U[2026-12-16 10:00:00Z])
+    clear_platform_keys(platform)
+
+    {:ok, _} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "anthropic",
+        "api_key" => "sk-ant-platform-0123456789"
+      })
+
+    {:ok, _} =
+      AccountPool.create(platform, %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openrouter",
+        "api_key" => "sk-or-platform-0123456789"
+      })
+
+    # Seed logical prices without cache_write_1h.
+    for comp <- ~w(input output cache_read cache_write) do
+      price!("catalog", "claude-opus-5-6", comp, ~U[2026-12-20 00:00:00Z])
+    end
+
+    claude_policy = %{
+      "mode" => "allowlist",
+      "models" => ["claude-opus-5-6"],
+      "families" => [],
+      "default_model" => "claude-opus-5-6"
+    }
+
+    preview = post!(admin, @path <> "/preview", %{"policy" => claude_policy}, 200)
+    assert [%{"code" => "hosted_model_pricing_missing", "routes" => missing}] = preview["errors"]
+
+    # Both routes report the missing logical price.
+    assert Enum.sort(Enum.map(missing, & &1["provider"])) == ~w(anthropic openrouter)
+    assert Enum.all?(missing, &(&1["missing_components"] == ["cache_write_1h"]))
+
+    # One additional component covers both routes.
+    price!("catalog", "claude-opus-5-6", "cache_write_1h", ~U[2026-12-20 00:00:00Z])
+
+    preview_ok = post!(admin, @path <> "/preview", %{"policy" => claude_policy}, 200)
+    assert preview_ok["errors"] == []
+
+    SystemsClock.advance(13 * 86_400_000)
+
+    # The OpenRouter route can also use the published Terra price.
+    terra_policy = %{
+      "mode" => "allowlist",
+      "models" => ["gpt-6.1-terra"],
+      "families" => [],
+      "default_model" => "gpt-6.1-terra"
+    }
+
+    terra_preview = post!(admin, @path <> "/preview", %{"policy" => terra_policy}, 200)
+    assert terra_preview["errors"] == []
+    assert terra_preview["served"] == ["gpt-6.1-terra"]
+  end
+
+  test "GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.3 Astra preview and allowlist save succeed with all paid platform keys configured",
+       %{admin: admin, platform: platform} do
+    clear_platform_keys(platform)
+
+    for attrs <- [
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "openai",
+            "api_key" => "sk-platform-openai-0123456789"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "openrouter",
+            "api_key" => "sk-or-platform-0123456789"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "vercel-ai-gateway",
+            "api_key" => "sk-vercel-platform-0123456789"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "cloudflare-ai-gateway",
+            "api_key" => "sk-cf-platform-0123456789",
+            "base_url" => "https://gateway.ai.cloudflare.com/v1/acct/gw/openai",
+            "protocol" => "responses"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "opencode",
+            "api_key" => "sk-opencode-platform-0123456789"
+          },
+          %{
+            "credential_kind" => "provider_api_key",
+            "source" => "azure-openai",
+            "api_key" => "sk-azure-platform-0123456789",
+            "base_url" => "https://example.openai.azure.com/openai/v1",
+            "protocol" => "responses"
+          }
+        ] do
+      assert {:ok, _} = AccountPool.create(platform, attrs)
+    end
+
+    policy = %{
+      "mode" => "allowlist",
+      "models" => ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"],
+      "families" => [],
+      "default_model" => "gpt-6.2-sol"
+    }
+
+    preview = post!(admin, @path <> "/preview", %{"policy" => policy}, 200)
+    assert preview["errors"] == []
+    assert Enum.sort(preview["served"]) == ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"]
+
+    for {model_id, expected_providers} <- [
+          {"gpt-6.2-sol",
+           ~w(azure-openai cloudflare-ai-gateway openai opencode openrouter vercel-ai-gateway)},
+          {"gpt-6.2-astra",
+           ~w(azure-openai cloudflare-ai-gateway openai opencode openrouter vercel-ai-gateway)},
+          {"gpt-6.3-astra",
+           ~w(cloudflare-ai-gateway openai opencode openrouter vercel-ai-gateway)}
+        ] do
+      model_entry = Enum.find(preview["models"], &(&1["id"] == model_id))
+      routes = model_entry["routes"]
+
+      assert Enum.sort(Enum.map(routes, & &1["provider"])) == expected_providers
+      assert Enum.all?(routes, &(&1["missing_components"] == []))
+    end
+
+    overview = get!(admin, @path)
+    personal = Enum.find(overview["policies"], &(&1["key"] == @key))
+
+    saved =
+      put!(
+        admin,
+        @path,
+        %{
+          "key" => @key,
+          "policy" => policy,
+          "expected_revision" => personal["revision"],
+          "reason" => "Enable GPT-6.2 and GPT-6.3",
+          "idempotency_key" => "hm-gpt62-gpt63-save-1",
+          "confirmation" => "update-hosted-models:#{@key}"
+        },
+        200
+      )
+
+    assert saved["policy"] == policy
+  end
+
+  @tag epoch: ~U[2027-01-02 00:00:00Z]
+  test "package multiplier writes validate commercial terms and replay the audited revision", %{
+    admin: admin
+  } do
+    catalog = Comma.Billing.PricingV1.catalog()
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(catalog)
+
+    path = "/v1/comma/admin/billing/package-multipliers"
+    code = "comma_personal"
+    version = "2026-12-29-monthly"
+    assert %{"data" => rows} = get!(admin, path)
+    assert Enum.any?(rows, &(&1["package_code"] == "comma_credits" and not &1["editable"]))
+
+    attrs = fn code, version, multiplier ->
+      %{
+        "package_code" => code,
+        "version" => version,
+        "credit_multipliers_override" => multiplier,
+        "expected_revision" => 0,
+        "reason" => "Test current multiplier",
+        "confirmation" => "update-package-multipliers:#{code}:#{version}",
+        "idempotency_key" => "multiplier-#{n()}"
+      }
+    end
+
+    for {package, target, override, reason} <- [
+          {code, version, %{"llm:*" => 0.3}, "invalid_multiplier_value"},
+          {"comma_credits", "2027-01-10", %{"llm:*" => 0.5}, "one_time_package"},
+          {code, version, %{"audio:*" => 0.5}, "invalid_multiplier_wildcard"},
+          {code, version, %{"vm:cpu" => 0.5}, "protected_resource_multiplier"},
+          {code, version, %{"storage:bytes" => 0.5}, "protected_resource_multiplier"},
+          {code, "2026-12-monthly", %{"llm:*" => 0.5}, "historical_package_version"}
+        ] do
+      assert %{"error" => ^reason} = put!(admin, path, attrs.(package, target, override), 422)
+    end
+
+    body = attrs.(code, version, %{"llm:*" => 0.5})
+
+    assert %{"override_revision" => 1, "credit_multipliers_override" => %{"llm:*" => "0.5"}} =
+             saved = put!(admin, path, body, 200)
+
+    assert saved == put!(admin, path, body, 200)
+    assert %{"error" => "revision_conflict"} = put!(admin, path, attrs.(code, version, %{}), 409)
+    assert {:ok, _} = BillingCommerce.sync_local_pricing_catalog(catalog)
+  end
+
+  test "provider route overrides resolve in order and a pinned Profile cannot be disabled or deleted",
+       %{admin: admin} do
+    path = "/v1/comma/admin/models"
+    providers = path <> "/providers"
+
+    body = fn attrs, confirmation ->
+      Map.merge(attrs, %{
+        "reason" => "Test platform model control",
+        "idempotency_key" => "platform-model-#{n()}",
+        "confirmation" => confirmation
+      })
+    end
+
+    created =
+      post!(
+        admin,
+        providers,
+        body.(
+          %{
+            "source" => "deepseek",
+            "priority" => 49,
+            "api_key" => "sk-test-provider-key"
+          },
+          "create-provider:platform"
+        ),
+        200
+      )
+
+    id = created["id"]
+    refute Map.has_key?(created, "credentials")
+
+    override = %{
+      "deepseek-flash" => %{"request" => "test-route", "protocol" => "chat_completions"}
+    }
+
+    changed =
+      send!(
+        :patch,
+        admin,
+        providers <> "/" <> id,
+        body.(
+          %{
+            "version" => created["version"],
+            "route_overrides" => override
+          },
+          "update-provider:#{id}"
+        ),
+        200
+      )
+
+    assert changed["route_overrides"] == override
+    assert get!(admin, providers <> "/" <> id)["route_overrides"] == override
+
+    {:ok, model} = SalixAgent.Models.get("deepseek-flash")
+
+    for component <-
+          BillingCore.PricingCoverage.required_components("catalog", "deepseek-flash", model) do
+      price!("catalog", "deepseek-flash", component)
+    end
+
+    assert %{
+             "admitted" => true,
+             "credit_multiplier" => "1",
+             "prices" => prices,
+             "provider_chain" => [%{"key_id" => ^id, "request_model" => "test-route"} | _]
+           } =
+             post!(
+               admin,
+               path <> "/preview",
+               %{
+                 "plan_code" => "free",
+                 "logical_model_id" => "deepseek-flash"
+               },
+               200
+             )
+
+    assert [%{"provider" => "catalog", "sku" => "deepseek-flash"} | _] = prices
+
+    assert %{"tiers" => %{"router" => %{"profile_id" => ^id}}} =
+             defaults =
+             put!(
+               admin,
+               path <> "/platform-defaults",
+               body.(
+                 %{
+                   "tiers" => %{"router" => %{"profile_id" => id, "model" => "deepseek-flash"}}
+                 },
+                 "update-platform-defaults:platform"
+               ),
+               200
+             )
+
+    assert defaults == get!(admin, path <> "/platform-defaults")
+
+    for edit <- [%{"disabled" => true}, %{"disabled_models" => ["deepseek-flash"]}] do
+      assert %{"error" => "model_in_use"} =
+               send!(
+                 :patch,
+                 admin,
+                 providers <> "/" <> id,
+                 body.(Map.put(edit, "version", changed["version"]), "update-provider:#{id}"),
+                 409
+               )
+    end
+
+    assert %{"error" => "model_in_use"} =
+             delete!(
+               admin,
+               providers <> "/" <> id,
+               body.(%{"version" => changed["version"]}, "delete-provider:#{id}"),
+               409
+             )
+  end
+
+  test "an unprotected Profile delete returns and replays its receipt", %{
+    admin: admin,
+    platform: platform
+  } do
+    assert {:ok, %{"id" => id, "version" => version}} =
+             AccountPool.create(platform, %{
+               "credential_kind" => "provider_api_key",
+               "source" => "deepseek",
+               "api_key" => "sk-delete-test-provider"
+             })
+
+    path = "/v1/comma/admin/models/providers/" <> id
+
+    body = %{
+      "version" => version,
+      "reason" => "Remove unused Profile",
+      "idempotency_key" => "delete-test-profile",
+      "confirmation" => "delete-provider:#{id}"
+    }
+
+    assert %{"id" => ^id, "deleted" => true} = result = delete!(admin, path, body, 200)
+    assert %{"error" => "not_found"} = get!(admin, path, 404)
+    assert result == delete!(admin, path, body, 200)
+  end
+
+  test "model preview excludes an unpriced route for an unrestricted plan", %{
+    admin: admin,
+    platform: platform
+  } do
+    model = "gpt-daybreak-blue-latest"
+
+    assert {:ok, %{"id" => id}} =
+             AccountPool.create(platform, %{
+               "credential_kind" => "provider_api_key",
+               "source" => "deepseek",
+               "api_key" => "sk-preview-test-provider",
+               "route_overrides" => %{
+                 model => %{
+                   "request" => "unpriced-preview-test",
+                   "protocol" => "chat_completions"
+                 }
+               }
+             })
+
+    assert {:ok, [%{"key_id" => ^id}]} = AccountPool.platform_routes(model)
+
+    assert %{"allowed" => true, "admitted" => false, "provider_chain" => []} =
+             post!(
+               admin,
+               "/v1/comma/admin/models/preview",
+               %{
+                 "plan_code" => "free",
+                 "logical_model_id" => model
+               },
+               200
+             )
+  end
+
+  test "platform defaults return the read shape and reject invalid voice IDs", %{admin: admin} do
+    path = "/v1/comma/admin/models/platform-defaults"
+
+    write = fn attrs, status ->
+      put!(
+        admin,
+        path,
+        Map.merge(attrs, %{
+          "reason" => "Update platform test defaults",
+          "idempotency_key" => "platform-defaults-#{n()}",
+          "confirmation" => "update-platform-defaults:platform"
+        }),
+        status
+      )
+    end
+
+    for voice <- ["   ", String.duplicate("x", 257)] do
+      assert %{"error" => "invalid_platform_models"} =
+               write.(%{"media_defaults" => %{"voice" => voice}}, 422)
+    end
+
+    assert %{"media_defaults" => %{"voice" => "test-live-voice"}} =
+             defaults = write.(%{"media_defaults" => %{"voice" => "test-live-voice"}}, 200)
+
+    assert defaults == get!(admin, path)
+
+    free = defaults["free_router_models"]
+
+    assert %{"free_router_models" => %{"revision" => revision}} =
+             defaults = write.(%{"free_router_models" => free}, 200)
+
+    assert revision == free["revision"] + 1
+    assert defaults == get!(admin, path)
   end
 
   defp price!(provider, sku, component, expires_at \\ nil) do

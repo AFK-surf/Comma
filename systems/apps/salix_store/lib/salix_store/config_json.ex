@@ -14,6 +14,7 @@ defmodule SalixStore.ConfigJson do
 
       storage    endpoint, region, bucket, access_key_id, secret_access_key,
                  timeouts.{fast_recv_ms,bulk_recv_ms,budget_ms} (positive ms),
+                 finch.{size,count} (positive integers; fail-closed),
                  conditional_delete ("native" | "emulate"),
                  atomic_operations ("s3" | "gcp")
       log        file (JSONL diagnostic log path; default disabled)
@@ -80,8 +81,9 @@ defmodule SalixStore.ConfigJson do
   `app_env/1` returns the `{app, key, value}` assignments for
   `config/runtime.exs` to apply. Unknown sections/keys are ignored so configs
   can carry forward-compatible entries — EXCEPT inside sections documented as
-  fail-closed (`storage.timeouts`, `team_memory_view`): `storage.timeouts`
-  refuses the load on any unknown or malformed field; `team_memory_view`
+  fail-closed (`storage.timeouts`, `storage.finch`, `team_memory_view`):
+  `storage.timeouts` and `storage.finch` refuse the load on any unknown or
+  malformed field; `team_memory_view`
   accepts only `max_bytes` (`0..24_576`), `organization`, and `max_entries`
   (`1..99`), failing closed to `[max_bytes: 0]` on any unknown key (e.g.
   `"kinds"`) or invalid value (absent/`nil`/`{}` omits override vs explicit `0`).
@@ -158,6 +160,7 @@ defmodule SalixStore.ConfigJson do
            nil -> nil
          end},
         {:salix_store, :s3_timeouts, s3_timeouts(json)},
+        {:salix_store, :finch_pool, finch_pool_config(json)},
         {:salix_agent, :decide, decide_config(json)},
         {:comma_core, :apns, apns_config(json)},
 
@@ -354,6 +357,56 @@ defmodule SalixStore.ConfigJson do
     end
   end
 
+  @salix_repo_pool_size_default 8
+  @salix_repo_release_pool_size 3
+  @salix_repo_release_timeout_ms 120_000
+  @salix_repo_queue_target_default 150
+  @salix_repo_queue_interval_default 2_000
+  @salix_repo_pool_size_max 256
+  @salix_repo_queue_target_max 60_000
+  @salix_repo_queue_interval_max 600_000
+
+  @doc """
+  Builds the `SalixStore.Repo` pool and queue options from `salix.database`.
+
+  Release jobs keep a small pool (`pool_size: 3`) and a 120s query timeout.
+  Serving nodes default `pool_size` to 8 and widen DBConnection's CoDel
+  defaults (`queue_target: 150`, `queue_interval: 2_000`) so short bursts do
+  not drop checkouts at ~100ms, while letting `salix.database.{pool_size,
+  queue_target,queue_interval}` override each setting. Malformed values fail
+  closed at boot.
+  """
+  @spec salix_repo_opts(map(), boolean()) :: keyword()
+  def salix_repo_opts(json, release_job? \\ false) when is_boolean(release_job?) do
+    if release_job? do
+      [pool_size: @salix_repo_release_pool_size, timeout: @salix_repo_release_timeout_ms]
+    else
+      [
+        pool_size:
+          bounded_positive_int!(
+            json,
+            ~w(salix database pool_size),
+            @salix_repo_pool_size_default,
+            @salix_repo_pool_size_max
+          ),
+        queue_target:
+          bounded_positive_int!(
+            json,
+            ~w(salix database queue_target),
+            @salix_repo_queue_target_default,
+            @salix_repo_queue_target_max
+          ),
+        queue_interval:
+          bounded_positive_int!(
+            json,
+            ~w(salix database queue_interval),
+            @salix_repo_queue_interval_default,
+            @salix_repo_queue_interval_max
+          )
+      ]
+    end
+  end
+
   @synchronicity_fields ~w(base_url provisioning_secret)
 
   @doc """
@@ -516,6 +569,81 @@ defmodule SalixStore.ConfigJson do
     case timeouts do
       [] -> nil
       keyword -> keyword
+    end
+  end
+
+  @finch_pool_fields %{
+    "size" => {:size, 2_048},
+    "count" => {:count, 64}
+  }
+
+  defp finch_pool_config(json) do
+    storage = json_get(json, ~w(storage))
+
+    if is_map(storage) and Map.has_key?(storage, "finch") do
+      validate_finch_pool!(Map.fetch!(storage, "finch"))
+    end
+  end
+
+  defp validate_finch_pool!(section) when not is_map(section) do
+    raise ArgumentError,
+          "storage.finch must be an object with positive integer fields (size, count), " <>
+            "got: #{inspect(section)}"
+  end
+
+  defp validate_finch_pool!(section) do
+    case Map.keys(section) -- Map.keys(@finch_pool_fields) do
+      [] ->
+        :ok
+
+      unknown ->
+        raise ArgumentError,
+              "storage.finch contains unknown fields #{inspect(Enum.sort(unknown))}; " <>
+                "known fields: #{Enum.join(Enum.sort(Map.keys(@finch_pool_fields)), ", ")}"
+    end
+
+    opts =
+      for {name, {key, max}} <- @finch_pool_fields, Map.has_key?(section, name) do
+        value = Map.fetch!(section, name)
+
+        unless is_integer(value) and value > 0 and value <= max do
+          raise ArgumentError,
+                "storage.finch.#{name} must be a positive integer (at most #{max}), " <>
+                  "got: #{inspect(value)}"
+        end
+
+        {key, value}
+      end
+
+    case opts do
+      [] -> nil
+      keyword -> Enum.sort(keyword)
+    end
+  end
+
+  defp bounded_positive_int!(json, path, default, max) do
+    case json_get(json, path) do
+      nil ->
+        default
+
+      v when is_integer(v) and v > 0 and v <= max ->
+        v
+
+      v when is_binary(v) ->
+        case Integer.parse(String.trim(v)) do
+          {parsed, ""} when parsed > 0 and parsed <= max ->
+            parsed
+
+          _ ->
+            raise ArgumentError,
+                  "#{Enum.join(path, ".")} must be a positive integer (at most #{max}), " <>
+                    "got: #{inspect(v)}"
+        end
+
+      other ->
+        raise ArgumentError,
+              "#{Enum.join(path, ".")} must be a positive integer (at most #{max}), " <>
+                "got: #{inspect(other)}"
     end
   end
 

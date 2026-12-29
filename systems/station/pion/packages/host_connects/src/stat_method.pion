@@ -1,0 +1,905 @@
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+import "os"
+
+fn is_win_drive_abs(path : String) -> Bool {
+  if path.length() < 3 {
+    return false
+  }
+  let c0 = path.code_unit_at(0)
+  let is_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+  let c1 = path.code_unit_at(1)
+  let c2 = path.code_unit_at(2)
+  is_alpha && c1 == 58 && (c2 == 92 || c2 == 47)
+}
+
+fn is_abs_path(path : String, is_win : Bool) -> Bool {
+  if path.length() == 0 {
+    return false
+  }
+  if is_win {
+    is_win_drive_abs(path) || path.starts_with("\\\\") || path.starts_with("/")
+  } else {
+    path.starts_with("/")
+  }
+}
+
+/// Normalize path `.` and `..` segments cleanly, matching Node `path.resolve`.
+pub fn normalize_posix_path(path : String) -> String {
+  let abs = path.starts_with("/")
+  let parts = path.split("/")
+  let stack : Array[String] = []
+  for part in parts {
+    if part == "" || part == "." {
+      continue
+    }
+    if part == ".." {
+      if stack.length() > 0 && stack[stack.length() - 1] != ".." {
+        let _ = stack.pop()
+      } else if !abs {
+        stack.push("..")
+      }
+    } else {
+      stack.push(part)
+    }
+  }
+  let joined = stack.join("/")
+  if abs {
+    "/" + joined
+  } else if joined == "" {
+    "."
+  } else {
+    joined
+  }
+}
+
+fn stat_hex_upper_char(v : Int) -> Char {
+  if v < 10 {
+    (48 + v).unsafe_to_char()
+  } else {
+    (65 + (v - 10)).unsafe_to_char()
+  }
+}
+
+fn write_hex_escape_upper(sb : StringBuilder, byte_val : Int) -> Unit {
+  sb.write_string("\\x")
+  sb.write_char(stat_hex_upper_char((byte_val >> 4) & 15))
+  sb.write_char(stat_hex_upper_char(byte_val & 15))
+}
+
+/// Format a string identically to Node 24.22.1's `ERR_INVALID_ARG_VALUE` /
+/// `util.inspect` string formatting: quote choice (`'` -> `"` -> `` ` `` -> `'`),
+/// control-char escaping (`\b`, `\t`, `\n`, `\f`, `\r`, `\x00`..`\x1F`, `\x7F`,
+/// C1 `\x80`..`\x9F`), and 128 UTF-16 code unit truncation with `...`.
+pub fn format_node_invalid_arg_string(s : String) -> String {
+  let has_single = s.contains("'")
+  let has_double = s.contains("\"")
+  let has_backtick = s.contains("`")
+  let has_template = s.contains("${")
+  let quote_code = if !has_single {
+    39 // '\''
+  } else if !has_double {
+    34 // '"'
+  } else if !has_backtick && !has_template {
+    96 // '`'
+  } else {
+    39 // '\''
+  }
+
+  let sb = StringBuilder::new()
+  sb.write_byte(quote_code.to_byte())
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i) & 0xFF
+    if b == 92 {
+      sb.write_string("\\\\")
+      i = i + 1
+    } else if b == quote_code {
+      sb.write_char('\\')
+      sb.write_byte(quote_code.to_byte())
+      i = i + 1
+    } else if b == 8 {
+      sb.write_string("\\b")
+      i = i + 1
+    } else if b == 9 {
+      sb.write_string("\\t")
+      i = i + 1
+    } else if b == 10 {
+      sb.write_string("\\n")
+      i = i + 1
+    } else if b == 12 {
+      sb.write_string("\\f")
+      i = i + 1
+    } else if b == 13 {
+      sb.write_string("\\r")
+      i = i + 1
+    } else if b < 32 || b == 127 {
+      write_hex_escape_upper(sb, b)
+      i = i + 1
+    } else if b == 0xC2 && i + 1 < n {
+      let b2 = s.code_unit_at(i + 1) & 0xFF
+      if b2 >= 0x80 && b2 <= 0x9F {
+        write_hex_escape_upper(sb, b2)
+        i = i + 2
+      } else {
+        sb.write_byte(b.to_byte())
+        sb.write_byte(b2.to_byte())
+        i = i + 2
+      }
+    } else {
+      sb.write_byte(b.to_byte())
+      i = i + 1
+    }
+  }
+  sb.write_byte(quote_code.to_byte())
+  let inspected = sb.to_string()
+
+  // Truncate at 128 UTF-16 code units + "..." matching Node's `ERR_INVALID_ARG_VALUE`.
+  let total_bytes = inspected.length()
+  let mut pos = 0
+  let mut utf16_units = 0
+  let mut cut_byte = -1
+  while pos < total_bytes {
+    let lead = inspected.code_unit_at(pos) & 0xFF
+    let (seq_len, units) = if lead < 0x80 {
+      (1, 1)
+    } else if lead >= 0xC0 && lead < 0xE0 {
+      (2, 1)
+    } else if lead >= 0xE0 && lead < 0xF0 {
+      (3, 1)
+    } else if lead >= 0xF0 && lead < 0xF8 {
+      (4, 2)
+    } else {
+      (1, 1)
+    }
+    let step = if pos + seq_len <= total_bytes { seq_len } else { total_bytes - pos }
+    if utf16_units + units > 128 {
+      if cut_byte < 0 {
+        cut_byte = pos
+      }
+      return inspected.slice(0, cut_byte) + "..."
+    }
+    utf16_units = utf16_units + units
+    pos = pos + step
+    if utf16_units == 128 && cut_byte < 0 {
+      cut_byte = pos
+    }
+  }
+  inspected
+}
+
+/// Resolve `raw_path` relative to `root`, mirroring `fs-methods.ts:resolvePath`.
+/// Rejects embedded NUL bytes fail-closed with Node-aligned error text.
+pub fn resolve_stat_path(w : World, root : String, raw_path : String) -> Result[String, String] {
+  let is_win = fs::is_windows()
+  let base_root = if is_abs_path(root, is_win) {
+    root
+  } else {
+    let cwd_str = match os::cwd(w) {
+      Ok(c) => c
+      Err(_) => "."
+    }
+    fs::join(cwd_str, root)
+  }
+  let full = if raw_path == "" {
+    base_root
+  } else if is_abs_path(raw_path, is_win) {
+    raw_path
+  } else {
+    fs::join(base_root, raw_path)
+  }
+  let normalized = if is_win { full } else { normalize_posix_path(full) }
+  if normalized.contains("\u{0}") {
+    return Err(
+      "The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received " +
+      format_node_invalid_arg_string(normalized),
+    )
+  }
+  Ok(normalized)
+}
+
+/// Format POSIX permission bits `(mode & 0o777)` as `"0" + octal`, matching Node
+/// `` `0${(info.mode & 0o777).toString(8)}` ``.
+pub fn format_octal_mode(mode : Int) -> String {
+  let masked = mode & 511
+  if masked == 0 {
+    return "00"
+  }
+  let digits : Array[Int] = []
+  let mut v = masked
+  while v > 0 {
+    digits.push(v & 7)
+    v = v >> 3
+  }
+  let sb = StringBuilder::new()
+  sb.write_char('0')
+  let mut i = digits.length() - 1
+  while i >= 0 {
+    sb.write_char((48 + digits[i]).unsafe_to_char())
+    i = i - 1
+  }
+  sb.to_string()
+}
+
+pub fn floor_div_1000(ms : Int64) -> Int64 {
+  if ms >= 0L {
+    ms / 1000L
+  } else {
+    let q = ms / 1000L
+    let r = ms % 1000L
+    if r == 0L { q } else { q - 1L }
+  }
+}
+
+pub fn stat_io_error_message_for_platform(
+  e : ioerr::IoError,
+  resolved_path : String,
+  is_windows : Bool,
+) -> String {
+  io_error_message_for_platform(e, "stat", resolved_path, is_windows)
+}
+
+fn stat_io_error_message(e : ioerr::IoError, resolved_path : String) -> String {
+  stat_io_error_message_for_platform(e, resolved_path, fs::is_windows())
+}
+
+/// Convert any JSON value to string matching `systems/station/src/connector/message.ts:stringFromAny`.
+pub fn json_value_to_string_param(v : json::JsonValue) -> String {
+  match v {
+    json::JsonValue::JNull => ""
+    json::JsonValue::JStr(s) => s
+    json::JsonValue::JBool(b) => if b { "true" } else { "false" }
+    json::JsonValue::JInt(n) => n.to_string()
+    json::JsonValue::JFloat(_) => host_runtime::stringify_ecma_json(v)
+    json::JsonValue::JArr(_) => host_runtime::stringify_ecma_json(v)
+    json::JsonValue::JObj(_) => host_runtime::stringify_ecma_json(v)
+  }
+}
+
+/// Execute `stat` returning the exact Node `fs-methods.ts:165-177` result object.
+pub fn execute_stat(w : World, root : String, params : json::JsonValue) -> Result[json::JsonValue, String] {
+  let raw_path = extract_string_param(params, "path")
+  let resolved = resolve_stat_path(w, root, raw_path)?
+  let info = match fs::stat(w, resolved) {
+    Ok(m) => m
+    Err(e) => return Err(stat_io_error_message(e, resolved))
+  }
+  let kind_str = match info.kind {
+    fs::FileKind::Dir => "dir"
+    _ => "file"
+  }
+  Ok(
+    json::JsonValue::JObj([
+      json::field("path", json::JsonValue::JStr(raw_path)),
+      json::field("kind", json::JsonValue::JStr(kind_str)),
+      json::field("size", json::JsonValue::JInt(info.size)),
+      json::field("mode", json::JsonValue::JStr(format_octal_mode(info.mode))),
+      json::field("modified_at", json::JsonValue::JInt(floor_div_1000(info.mtime_ms))),
+    ]),
+  )
+}
+
+pub struct DispatchOutcome {
+  pub reply : host_runtime::ConnectorMessage
+  pub metadata_update : Option[ScopeSnapshot]
+  pub force_metadata_refresh : Bool
+  pub dial_tunnel_token : Option[UInt64]
+}
+
+/// Dispatch an incoming Salix request (`method`, `params`) under the live access/scope gate,
+/// shared managed process table, generation-fenced stream session, and optional per-request
+/// cancellation registry.
+/// Returns the reply message plus an optional updated `ScopeSnapshot` when `device_access`
+/// mutated access state and requires a live `metadata` broadcast before the reply.
+pub fn dispatch_request_with_stream_and_cancel(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  proc_table : ProcessTable,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  stop : AtomicInt,
+  req_cancels : Option[RequestCancelRegistry],
+  id : String,
+  method : String,
+  params : json::JsonValue,
+) -> DispatchOutcome {
+  dispatch_request_with_stream_and_cancel_and_prereserved(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    stream_session,
+    conn_gen,
+    stop,
+    req_cancels,
+    id,
+    method,
+    params,
+    None,
+  )
+}
+
+pub fn dispatch_request_with_stream_and_cancel_and_prereserved(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  proc_table : ProcessTable,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  stop : AtomicInt,
+  req_cancels : Option[RequestCancelRegistry],
+  id : String,
+  method : String,
+  params : json::JsonValue,
+  prereserved_tunnel : Option[(LanTunnel, UInt64)],
+) -> DispatchOutcome {
+  let snap = scope_state.snapshot()
+  match check_method_access_with_mesh(
+    snap.device_mode,
+    snap.device_access,
+    snap.conn_scope,
+    cfg.device_mesh,
+    method,
+  ) {
+    Err(msg) => {
+      match prereserved_tunnel {
+        Some((t, _)) => release_prereserved_tunnel(stream_session, t)
+        None => ()
+      }
+      return DispatchOutcome::{
+        reply: host_runtime::error_message(id, method + ": " + msg),
+        metadata_update: None,
+        force_metadata_refresh: false,
+        dial_tunnel_token: None,
+      }
+    }
+    Ok(()) => ()
+  }
+  if method == "read_stream" {
+    let reply = match execute_read_stream(w, cfg.root, stream_session, conn_gen, id, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "read_stream: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "write_stream" {
+    let reply = match execute_prepare_write_stream(w, cfg.root, scope_state, stream_session, conn_gen, id, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "write_stream: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "read_ref" {
+    let reply = match execute_read_ref(w, cfg.local_file_index_root, stream_session, conn_gen, id, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "read_ref: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "exec" {
+    let reply = match execute_exec_with_stop(w, cfg.root, params, stop) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "exec: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "process_start" {
+    let reply = match execute_process_start(w, cfg.root, scope_state, proc_table, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "process_start: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "process_list" {
+    let reply = match execute_process_list(proc_table) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "process_list: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "process_write" {
+    let reply = match execute_process_write(w, proc_table, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "process_write: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "process_tail" {
+    let reply = match execute_process_tail(w, proc_table, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "process_tail: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "process_stop" {
+    let reply = match execute_process_stop(w, proc_table, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "process_stop: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "http_request" {
+    let reply = match execute_http_request_with_cancel(w, params, stop, req_cancels) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "http_request: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "lan_http_request" {
+    let reply = match execute_lan_http_request_with_cancel(w, params, stop, req_cancels) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "lan_http_request: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "udp_request" {
+    let reply = match execute_udp_request_with_cancel(w, params, stop, req_cancels) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "udp_request: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "lan_script" {
+    let reply = match execute_lan_script_with_cancel(w, params, stop, req_cancels) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "lan_script: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "lan_tcp_dial" {
+    return match execute_lan_tcp_dial_with_token_and_prereserved(
+      w,
+      scope_state,
+      stream_session,
+      conn_gen,
+      stop,
+      req_cancels,
+      id,
+      params,
+      prereserved_tunnel,
+    ) {
+      Ok((res, token)) =>
+      DispatchOutcome::{
+        reply: host_runtime::response_message(id, res),
+        metadata_update: None,
+        force_metadata_refresh: false,
+        dial_tunnel_token: Some(token),
+      }
+      Err(msg) =>
+      DispatchOutcome::{
+        reply: host_runtime::error_message(id, "lan_tcp_dial: " + msg),
+        metadata_update: None,
+        force_metadata_refresh: false,
+        dial_tunnel_token: None,
+      }
+    }
+  }
+  if method == "live_control" {
+    let res = execute_live_control_with_context(w, cfg, proc_table.live_control, Some(scope_state), stop, conn_gen, params)
+    return DispatchOutcome::{
+      reply: host_runtime::response_message(id, res),
+      metadata_update: None,
+      force_metadata_refresh: false,
+      dial_tunnel_token: None,
+    }
+  }
+  if method == "meeting_join" {
+    let reply = match execute_meeting_join(w, cfg, proc_table.meeting, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "meeting_join: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "meeting_leave" {
+    let reply = match execute_meeting_leave(w, cfg, proc_table.meeting, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "meeting_leave: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "meeting_send_chat" {
+    let reply = match execute_meeting_send_chat(w, cfg, proc_table.meeting, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "meeting_send_chat: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "meeting_session_status" {
+    let reply = match execute_meeting_session_status(w, cfg, proc_table.meeting, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "meeting_session_status: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "meeting_artifact_read" {
+    let reply = match execute_meeting_artifact_read(w, proc_table.meeting, stream_session, conn_gen, id, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "meeting_artifact_read: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "find_files" {
+    let reply = match execute_find_files_with_stop(w, cfg, params, stop) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "find_files: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "runtime_probe" {
+    match execute_runtime_probe_with_stop(w, cfg, proc_table.runtime_inventory, params, stop) {
+      Ok(res) => {
+        return DispatchOutcome::{
+          reply: host_runtime::response_message(id, res),
+          metadata_update: None,
+          force_metadata_refresh: true,
+          dial_tunnel_token: None,
+        }
+      }
+      Err(msg) => {
+        return DispatchOutcome::{
+          reply: host_runtime::error_message(id, "runtime_probe: " + msg),
+          metadata_update: None,
+          force_metadata_refresh: false,
+          dial_tunnel_token: None,
+        }
+      }
+    }
+  }
+  if method == "computer_use" {
+    let outer_timeout_ms = if cfg.request_execution_timeout_ms > 0L {
+      cfg.request_execution_timeout_ms
+    } else {
+      DEFAULT_REQUEST_EXECUTION_TIMEOUT_MS
+    }
+    let outer_deadline_ms = proc::monotonic_ms(w) + outer_timeout_ms
+    let reply = match execute_computer_use_with_deadline(
+      w,
+      cfg,
+      proc_table.computer_use,
+      Some(scope_state),
+      stop,
+      req_cancels,
+      conn_gen,
+      Some(outer_deadline_ms),
+      params,
+    ) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(err_msg) => host_runtime::error_message(id, "computer_use: " + err_msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "screen_links" {
+    let reply = match execute_screen_links(scope_state, stream_session, proc_table.screen_device) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "screen_links: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "screen" {
+    let reply = match execute_screen_with_conn_gen(w, cfg, scope_state, proc_table.screen_device, stop, conn_gen, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "screen: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "android" {
+    let reply = match execute_android_with_conn_gen(w, cfg, scope_state, proc_table.android_device, stop, conn_gen, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "android: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "client_mcp" {
+    let reply = match execute_client_mcp(w, cfg, params, stop, req_cancels) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "client_mcp: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "account_source" {
+    match execute_account_source_with_stop(w, cfg, scope_state, stop, params) {
+      Ok(outcome) => {
+        return DispatchOutcome::{
+          reply: host_runtime::response_message(id, outcome.result_json),
+          metadata_update: Some(outcome.snapshot),
+          force_metadata_refresh: false,
+          dial_tunnel_token: None,
+        }
+      }
+      Err(msg) => {
+        return DispatchOutcome::{
+          reply: host_runtime::error_message(id, "account_source: " + msg),
+          metadata_update: None,
+          force_metadata_refresh: false,
+          dial_tunnel_token: None,
+        }
+      }
+    }
+  }
+  if method == "station_profiles" {
+    match execute_station_profiles_with_outcome(w, cfg, scope_state, params) {
+      Ok(outcome) => {
+        return DispatchOutcome::{
+          reply: host_runtime::response_message(id, outcome.result_json),
+          metadata_update: outcome.metadata_update,
+          force_metadata_refresh: false,
+          dial_tunnel_token: None,
+        }
+      }
+      Err(msg) => {
+        return DispatchOutcome::{
+          reply: host_runtime::error_message(id, "station_profiles: " + msg),
+          metadata_update: None,
+          force_metadata_refresh: false,
+          dial_tunnel_token: None,
+        }
+      }
+    }
+  }
+  if method == "station_mesh" {
+    let res = execute_station_mesh_for_flag(proc_table.mesh_turn, snap.device_mode && cfg.device_mesh, conn_gen, params)
+    return DispatchOutcome::{
+      reply: host_runtime::response_message(id, res),
+      metadata_update: None,
+      force_metadata_refresh: false,
+      dial_tunnel_token: None,
+    }
+  }
+  if is_sp5a_task_method(method) ||
+  method == "task.posted_file" ||
+  method == "task.read" ||
+  method == "task.say" ||
+  method == "task.diff" ||
+  method == "task.pull_request" ||
+  method == "task.login_answer" {
+    let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+    let peer = resolve_profile_host_id(cfg)
+    let reply = if method == "task.posted_file" {
+      host_runtime::response_message(id, data_hub.posts.posted_file(peer, params))
+    } else if method == "task.login_answer" {
+      host_runtime::response_message(id, data_hub.logins.answer_rpc(w, params))
+    } else if method == "task.diff" || method == "task.pull_request" {
+      match dispatch_task_coding(w, data_hub, peer, method, params, stop) {
+        Ok(res) => host_runtime::response_message(id, res)
+        Err(msg) => host_runtime::error_message(id, msg)
+      }
+    } else {
+      match data_hub.dispatch_task(
+        peer,
+        method,
+        params,
+        account_workspace = if method == "task.invite" && cfg.is_desktop_instance { resolve_workspace_for_account_source(w, cfg) } else { "" },
+        managed = cfg.workload_credential != "",
+      ) {
+        Ok(res) => host_runtime::response_message(id, res)
+        Err(msg) => host_runtime::error_message(id, msg)
+      }
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "stat" {
+    let reply = match execute_stat(w, cfg.root, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "stat: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "read" {
+    let reply = match execute_read(w, cfg.root, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "read: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "write" {
+    let reply = match execute_write(w, cfg.root, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "write: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "delete" {
+    let reply = match execute_delete(w, cfg.root, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "delete: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "list" {
+    let reply = match execute_list(w, cfg.root, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "list: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "glob" {
+    let reply = match execute_glob(w, cfg.root, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "glob: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "grep" {
+    let reply = match execute_grep(w, cfg.root, params) {
+      Ok(res) => host_runtime::response_message(id, res)
+      Err(msg) => host_runtime::error_message(id, "grep: " + msg)
+    }
+    return DispatchOutcome::{ reply: reply, metadata_update: None, force_metadata_refresh: false, dial_tunnel_token: None }
+  }
+  if method == "device_access" {
+    match execute_device_access(w, scope_state, params) {
+      Ok(outcome) => {
+        if outcome.snapshot.conn_scope == SCOPE_LOCAL_FILE_READ ||
+        (outcome.snapshot.device_mode && outcome.snapshot.device_access != AccessLevel::Full) {
+          proc_table.kill_all_for_scope_downgrade(w)
+          stream_session.abort_pending_writes_for_scope(w, SCOPE_ABORT_WRITE_REASON)
+        } else {
+          let _ = proc_table.meeting.reopen_after_widen(w, cfg)
+        }
+        return DispatchOutcome::{
+          reply: host_runtime::response_message(id, outcome.result_json),
+          metadata_update: Some(outcome.snapshot),
+          force_metadata_refresh: false,
+          dial_tunnel_token: None,
+        }
+      }
+      Err(msg) => {
+        return DispatchOutcome::{
+          reply: host_runtime::error_message(id, "device_access: " + msg),
+          metadata_update: None,
+          force_metadata_refresh: false,
+          dial_tunnel_token: None,
+        }
+      }
+    }
+  }
+  if is_known_salix_method(method) {
+    return DispatchOutcome::{
+      reply: host_runtime::error_message(id, method + ": method not implemented in Pion station"),
+      metadata_update: None,
+      force_metadata_refresh: false,
+      dial_tunnel_token: None,
+    }
+  }
+  DispatchOutcome::{
+    reply: host_runtime::error_message(id, method + ": unknown method: " + method),
+    metadata_update: None,
+    force_metadata_refresh: false,
+    dial_tunnel_token: None,
+  }
+}
+
+/// Dispatch an incoming Salix request (`method`, `params`) with an explicit stream session.
+pub fn dispatch_request_with_stream(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  proc_table : ProcessTable,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  stop : AtomicInt,
+  id : String,
+  method : String,
+  params : json::JsonValue,
+) -> DispatchOutcome {
+  dispatch_request_with_stream_and_cancel(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    stream_session,
+    conn_gen,
+    stop,
+    None,
+    id,
+    method,
+    params,
+  )
+}
+
+/// Dispatch an incoming Salix request (`method`, `params`) with an explicit connection generation.
+pub fn dispatch_request_with_cancel_gen(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  proc_table : ProcessTable,
+  stop : AtomicInt,
+  req_cancels : Option[RequestCancelRegistry],
+  origin_gen : Int64,
+  id : String,
+  method : String,
+  params : json::JsonValue,
+) -> DispatchOutcome {
+  let stream_session = stream_session_new(stop, Mutex::new([]), Mutex::new(None))
+  let out = dispatch_request_with_stream_and_cancel(
+    w,
+    cfg,
+    scope_state,
+    proc_table,
+    stream_session,
+    origin_gen,
+    stop,
+    req_cancels,
+    id,
+    method,
+    params,
+  )
+  stream_session.abort_pending_transfers(w, "dispatch finished")
+  out
+}
+
+pub fn dispatch_request_with_runtime_gen(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  proc_table : ProcessTable,
+  stop : AtomicInt,
+  origin_gen : Int64,
+  id : String,
+  method : String,
+  params : json::JsonValue,
+) -> DispatchOutcome {
+  dispatch_request_with_cancel_gen(w, cfg, scope_state, proc_table, stop, None, origin_gen, id, method, params)
+}
+
+/// Dispatch an incoming Salix request (`method`, `params`) with an optional cancel registry.
+pub fn dispatch_request_with_cancel(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  proc_table : ProcessTable,
+  stop : AtomicInt,
+  req_cancels : Option[RequestCancelRegistry],
+  id : String,
+  method : String,
+  params : json::JsonValue,
+) -> DispatchOutcome {
+  dispatch_request_with_cancel_gen(w, cfg, scope_state, proc_table, stop, req_cancels, 0L, id, method, params)
+}
+
+/// Dispatch an incoming Salix request (`method`, `params`) under the live access/scope gate
+/// and shared managed process table.
+pub fn dispatch_request_with_runtime(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  proc_table : ProcessTable,
+  stop : AtomicInt,
+  id : String,
+  method : String,
+  params : json::JsonValue,
+) -> DispatchOutcome {
+  dispatch_request_with_cancel(w, cfg, scope_state, proc_table, stop, None, id, method, params)
+}
+
+/// Dispatch an incoming Salix request (`method`, `params`) under the live access/scope gate.
+pub fn dispatch_request_with_state(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  id : String,
+  method : String,
+  params : json::JsonValue,
+) -> DispatchOutcome {
+  let stop = AtomicInt::new(0)
+  let proc_table = process_table_new(stop)
+  let out = dispatch_request_with_runtime(w, cfg, scope_state, proc_table, stop, id, method, params)
+  proc_table.shutdown(w)
+  out
+}
+
+/// Dispatch an incoming Salix request (`method`, `params`) under a static `ConnectorConfig`.
+pub fn dispatch_request(
+  w : World,
+  cfg : ConnectorConfig,
+  id : String,
+  method : String,
+  params : json::JsonValue,
+) -> host_runtime::ConnectorMessage {
+  let state = init_runtime_scope_state(w, cfg)
+  dispatch_request_with_state(w, cfg, state, id, method, params).reply
+}

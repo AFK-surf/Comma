@@ -1,0 +1,94 @@
+import "sql_db"
+import "base_codec"
+
+// All three projections change in the same transaction as fetched or delivery.
+fn enqueue_arrival(d : sql_db::Db, thread : Int64, m : PutMessageInput) -> Result[Unit,TaskError] {
+  let t = sql_db::SqlArg::I64(thread)
+  let n = sql_db::SqlArg::I64(m.host_seq)
+  if task_row_exists(d,"SELECT 1 FROM task_arrivals WHERE thread=? AND seq=?",[t,n])? { return Ok(()) }
+  task_write(d,"INSERT INTO task_arrivals(thread,seq,message) VALUES(?,?,?)",[t,n,sql_db::SqlArg::Str(base_codec::json_stringify(m.raw))])?
+  let seen : Array[String] = []
+  for slot in m.deliver_to_slots.unwrap_or(m.visible_to_slots.unwrap_or(["*"])) {
+    if slot == "" || str_list_contains(seen,slot) || !str_list_contains(m.visible_to_slots.unwrap_or([slot]),slot) { continue }
+    seen.push(slot)
+    let s = sql_db::SqlArg::Str(slot)
+    task_write(d,"INSERT INTO task_arrival_slots(thread,seq,slot) VALUES(?,?,?)",[t,n,s])?
+    task_write(d,"INSERT INTO task_arrival_counts(thread,slot,pending_count) VALUES(?,?,1) ON CONFLICT(thread,slot) DO UPDATE SET pending_count=pending_count+1",[t,s])?
+  }
+  Ok(())
+}
+
+fn clear_arrivals(d : sql_db::Db, thread : Int64, seq : Int64, slot : Option[String], exact : Bool = false) -> Result[Unit,TaskError] {
+  let t = sql_db::SqlArg::I64(thread)
+  let args = [t,sql_db::SqlArg::I64(seq)]
+  let pred = "thread=? AND seq"+(if exact { "=" } else { "<=" })+"?"+(if slot is Some(_) { " AND slot=?" } else { "" })
+  if slot is Some(_) { args.push(sql_db::SqlArg::Str(slot.unwrap_or(""))) }
+  let removed : Array[(String,Int64)] = []
+  match d.each_row_args("SELECT slot,COUNT(*) FROM task_arrival_slots WHERE "+pred+" GROUP BY slot",args,fn(c : sql_db::RowCursor){ removed.push((c.str(0),c.raw_i64(1))) }) {
+    Err(e) => return Err(task_err("storage_error",e.message))
+    Ok(_) => ()
+  }
+  if removed.length()>0 {
+    task_write(d,"DELETE FROM task_arrival_slots WHERE "+pred,args)?
+    for row in removed {
+      task_write(d,"UPDATE task_arrival_counts SET pending_count=MAX(0,pending_count-?) WHERE thread=? AND slot=?",[sql_db::SqlArg::I64(row.1),t,sql_db::SqlArg::Str(row.0)])?
+    }
+    task_write(d,"DELETE FROM task_arrival_counts WHERE thread=? AND pending_count=0",[t])?
+  }
+  if exact { task_write(d,"DELETE FROM task_arrivals WHERE thread=? AND seq=?",args)? }
+  Ok(())
+}
+
+pub struct Arrival {
+  pub tid : Int64
+  pub peer : String
+  pub task : String
+  pub session : String
+  pub seq : Int64
+  pub raw : String
+  pub targets : ImmArray[(String,String)]
+}
+
+pub fn TaskEngine::arrivals(self : TaskEngine) -> Result[Array[Arrival],TaskError] {
+  let d = self.db.db()
+  let rows : Array[(Int64,String,String,Int64,String)] = []
+  // Seek across the (thread,seq) primary key. A large backlog behind
+  // one stalled file must not make each wake read the entire queue.
+  let sql = "WITH RECURSIVE heads(tid) AS (" +
+  "SELECT MIN(thread) FROM task_arrivals UNION ALL " +
+  "SELECT (SELECT MIN(thread) FROM task_arrivals WHERE thread>tid) FROM heads WHERE tid IS NOT NULL) " +
+  "SELECT a.thread,t.station,t.task,a.seq,a.message FROM heads h " +
+  "JOIN tasks_elsewhere t ON t.thread=h.tid JOIN task_arrivals a ON a.thread=h.tid " +
+  "AND a.seq=(SELECT MIN(b.seq) FROM task_arrivals b WHERE b.thread=h.tid)"
+  match d.each_row_args(sql,[],fn(c : sql_db::RowCursor){
+    rows.push((c.raw_i64(0),c.str(1),c.str(2),c.raw_i64(3),c.str(4)))
+  }) {
+    Err(e) => return Err(task_err("storage_error",e.message))
+    Ok(_) => ()
+  }
+  let out : Array[Arrival] = []
+  for row in rows {
+    let (tid,peer,task,seq,raw) = row
+    let msg = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => continue }
+    let slots = load_task_slots(d,tid)?
+    if slots.length()==0 { continue }
+    let targets : Array[(String,String)] = []
+    let own = jget_str(base_codec::json_get(msg,"author").unwrap_or(base_codec::json_null()),"session")
+    for s in slots {
+      if s.answered_host_seq>=seq || own == Some(s.session_key) || !str_list_contains(jget_str_array(msg,"deliver_to_slots").unwrap_or([s.slot]),s.slot) || !str_list_contains(jget_str_array(msg,"visible_to_slots").unwrap_or([s.slot]),s.slot) { continue }
+      match d.each_row_args("SELECT workspace FROM sessions WHERE key=?",[sql_db::SqlArg::Str(s.session_key)],fn(c : sql_db::RowCursor){ targets.push((s.session_key,c.str(0))) }) {
+        Err(e) => return Err(task_err("storage_error",e.message))
+        Ok(_) => ()
+      }
+    }
+    out.push(Arrival::{tid,peer,task,session:slots[0].session_key,seq,raw,targets:targets.to_imm()})
+  }
+  Ok(out)
+}
+
+fn drop_arrivals(d : sql_db::Db, thread : Int64) -> Result[Unit, TaskError] {
+  let args = [sql_db::SqlArg::I64(thread)]
+  task_write(d, "DELETE FROM task_arrival_slots WHERE thread=?", args)?
+  task_write(d, "DELETE FROM task_arrival_counts WHERE thread=?", args)?
+  task_write(d, "DELETE FROM task_arrivals WHERE thread=?", args)
+}

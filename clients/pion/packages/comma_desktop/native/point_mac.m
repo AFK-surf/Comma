@@ -2608,6 +2608,12 @@ char *comma_point_fill_back(int gen, int pid_in, unsigned int wid_in,
   }
 }
 void comma_point_free(void *p) { free(p); }
+void comma_point_bind_screen(int kind, int wid, double x, double y, double w, double h) {
+  (void)kind; (void)wid; (void)x; (void)y; (void)w; (void)h;
+}
+void comma_point_prepare_region(int gen, double x, double y, double w, double h) {
+  (void)gen; (void)x; (void)y; (void)w; (void)h;
+}
 
 // Global AX coordinates have their origin at the primary display's top left.
 int comma_point_display(double x, double y, double *out) {

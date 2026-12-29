@@ -68,7 +68,7 @@ fn main() -> Unit {
   ui::run(
     title,
     fn(root : view::View) {
-      comma_bridge::render_app(root, b)
+      comma_bridge::render_app(root, b, show_history=false)
       let _ = install_web_drops(root, b)
       install_web_keys(root, b, clip)
     },

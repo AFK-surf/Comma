@@ -493,3 +493,20 @@ test "P-616 Invite meeting bot chosen: the palette closed, the join dialog open;
   let again = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteMeetingBot))
   debug_assert(m.settings_dialog.get() == SettingsDialog::MeetingBotJoin && !again.contains(Effect::Settings(SettingsCmd::OpenArea("meeting"))), "read already: not asked again")
 }
+
+test "what Home's left side does is found in the palette by either title, before the menu's, and goes to Home to do it" {
+  let menus = [(MenuCommand::RecordStart, "开始录制", "Start Recording")]
+  let home = [(HomeCommand::HomeNewSpace, "新建空间", "New Space"), (HomeCommand::HomeEditLayout, "编辑布局", "Edit Layout")]
+  let all = palette_groups("", [], [], en_title, menus~, home~)
+  let rows = all[all.length() - 1].entries
+  let n = rows.length()
+  debug_assert(n > 3 && rows[n - 1] == PaletteEntry::PaletteMenu(MenuCommand::RecordStart) && rows[n - 2] == PaletteEntry::PaletteHome(HomeCommand::HomeEditLayout) && rows[n - 3] == PaletteEntry::PaletteHome(HomeCommand::HomeNewSpace), "its place among the Actions")
+  for q in ["layout", "布局"] {
+    let found = palette_groups(q, [], [], en_title, home~)
+    debug_assert(found.length() == 1 && found[0].entries == [PaletteEntry::PaletteHome(HomeCommand::HomeEditLayout)], "found by " + q)
+  }
+  let m = AppModel::new(tasks=[], chat=[])
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Plugins)))
+  let _ = m.dispatch(AppAction::PaletteChoose(PaletteEntry::PaletteHome(HomeCommand::HomeNewSpace)))
+  debug_assert(m.route.get() == Route::Home && m.spaces_home.asked.get() == Some(HomeCommand::HomeNewSpace), "Home, and it is to do it")
+}

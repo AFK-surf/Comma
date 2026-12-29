@@ -1,7 +1,8 @@
 defmodule BridgeForTeams.ProactiveReflection.Worker do
   @moduledoc """
-  Periodically checks a bounded batch of active standard Agent Swarms for due
-  proactive reflection slots (`BridgeForTeams.ProactiveReflection.run_due/1`).
+  Periodically ensures a bounded batch of active standard Agent Swarms have
+  their persistent 2-hour proactive reflection Loop seeded
+  (`BridgeForTeams.PresetReflectionLoops.ensure_seeded/1`).
 
   Each tick inspects at most `@default_batch` (10) Swarms in `project.id` order
   using a rotating cursor, so per-Pod work stays bounded regardless of tenant
@@ -11,7 +12,7 @@ defmodule BridgeForTeams.ProactiveReflection.Worker do
 
   require Logger
 
-  alias BridgeForTeams.ProactiveReflection
+  alias BridgeForTeams.PresetReflectionLoops
 
   @default_interval_ms 60_000
 
@@ -53,15 +54,17 @@ defmodule BridgeForTeams.ProactiveReflection.Worker do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  def presets? do
-    cfg = SystemsRuntime.get_env(:bridge_for_teams_core, __MODULE__, [])
-    cfg[:enabled] == true and cfg[:mode] == :preset_loops
+  def enabled? do
+    SystemsRuntime.get_env(:bridge_for_teams_core, __MODULE__, [])
+    |> Keyword.get(:enabled, false) == true
   end
 
-  def tick(opts) do
-    if presets?(),
-      do: BridgeForTeams.PresetReflectionLoops.ensure_seeded(opts),
-      else: ProactiveReflection.run_due(opts)
+  def tick(opts \\ []) do
+    if enabled?() do
+      PresetReflectionLoops.ensure_seeded(opts)
+    else
+      {:ok, %{checked: 0, started: 0, next_cursor: nil, results: []}}
+    end
   end
 
   defp schedule(interval_ms),

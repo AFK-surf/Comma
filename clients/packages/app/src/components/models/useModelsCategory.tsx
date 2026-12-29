@@ -48,7 +48,6 @@ import {
 } from "../../nativePlatformActions";
 import { useWorkspacePreference } from "../activeWorkspace";
 import { CommaProductMark } from "../CommaProductMark";
-import { useCommaClientSettings } from "../commaClientSettings";
 import { ProviderMark, QuotaMeters } from "./ProviderMarks";
 import { useRouterRenamed } from "../router-identity/RouterIdentityProvider";
 import { useSubscriptionSignIn } from "./useSubscriptionSignIn";
@@ -309,12 +308,6 @@ export function useModelsCategory(enabled: boolean): {
     runtime: LocalModelRuntime;
     busy: boolean;
   }>();
-  /**
-   * A profile the reader turns on, or one just added (on already), waiting for
-   * them to read what that lets the Router do.
-   */
-  const [enabling, setEnabling] = useState<{ id: string; added: boolean }>();
-  const clientSettings = useCommaClientSettings();
   /** A name being edited in the rename dialog: an Agent's or a profile's. */
   const [rename, setRename] = useState<{
     kind: "agent" | "profile";
@@ -423,13 +416,10 @@ export function useModelsCategory(enabled: boolean): {
   };
 
   // A subscription is named for its account; the reader may rename it later.
-  const signIn = useSubscriptionSignIn(workspace, (account) => {
+  const signIn = useSubscriptionSignIn(workspace, () => {
     setActionError(undefined);
     const connect = view?.kind === "connect" ? view : undefined;
-    if (!connect?.reconnect) {
-      if (firstProfile.current) confirmFirstProfile();
-      if (account) askAfterAdding(account);
-    }
+    if (!connect?.reconnect && firstProfile.current) confirmFirstProfile();
     setView(undefined);
   });
 
@@ -437,10 +427,9 @@ export function useModelsCategory(enabled: boolean): {
   const confirmFirstProfile = () => toast.success(m.settings_providers_first_added());
 
   // The core saved the key as a profile and read the profiles again.
-  const tokenDance = useTokenDanceConnect(workspace, tokenDanceName, (profile) => {
+  const tokenDance = useTokenDanceConnect(workspace, tokenDanceName, () => {
     setActionError(undefined);
     if (firstProfile.current) confirmFirstProfile();
-    askAfterAdding(profile);
     setView(undefined);
   });
 
@@ -527,7 +516,6 @@ export function useModelsCategory(enabled: boolean): {
       })
     );
   };
-  // The first one the reader turns on waits for them to agree the Router may use it.
   // A ChatGPT plan going on with its credits once its quota runs out.
   const setUseCredits = (account: ShownProfile, on: boolean) => {
     if (!workspace) return;
@@ -535,21 +523,6 @@ export function useModelsCategory(enabled: boolean): {
       call("models.updateProfile", { workspace, profile: account.id, use_credits: on })
     );
   };
-  const toggleProfile = (account: ShownProfile) => {
-    if (account.disabled && !clientSettings.settings.routerProfileNoticeSeen)
-      setEnabling({ id: account.id, added: false });
-    else setProfileOn(account, account.disabled);
-  };
-  // A profile is on as it is added: Not now turns it off again.
-  const askAfterAdding = (profile: { id: string }) => {
-    if (!clientSettings.settings.routerProfileNoticeSeen)
-      setEnabling({ id: profile.id, added: true });
-  };
-  const notNow = (account: ShownProfile) => {
-    setEnabling(undefined);
-    if (enabling?.added) setProfileOn(account, false);
-  };
-
   /** Turns models on or off for a profile: shown at once, saved in order by the core. */
   const offerModels = (account: ShownProfile, ids: string[], on: boolean) => {
     if (!workspace) return;
@@ -1305,9 +1278,6 @@ export function useModelsCategory(enabled: boolean): {
 
   const removingProfile =
     removing && profiles.find((entry) => entry.id === removing.id);
-  const enablingProfile = profiles.find(
-    (entry) => entry.id === enabling?.id && entry.disabled !== enabling.added
-  );
   const resettingProfile =
     resetting && profiles.find((entry) => entry.id === resetting.id);
   const resetPickId = `models-reset-kind-${resetting?.id ?? ""}`;
@@ -1575,86 +1545,55 @@ export function useModelsCategory(enabled: boolean): {
                 </Dialog>
               ),
             }
-          : enablingProfile
+          : rename && nameBefore !== undefined
             ? {
                 overlay: (
                   <Dialog
                     isOpen
+                    isDismissable={!rename.busy}
                     onOpenChange={(open) => {
-                      if (!open) notNow(enablingProfile);
+                      if (!open && !rename.busy) setRename(undefined);
                     }}
-                    title={m.settings_providers_enable_title({
-                      name: profileName(enablingProfile),
-                    })}
-                    description={m.settings_providers_enable_hint()}
+                    title={
+                      rename.kind === "agent"
+                        ? m.settings_providers_rename_agent()
+                        : m.settings_providers_rename_title()
+                    }
+                    variant="input"
+                    input={{
+                      label:
+                        rename.kind === "agent"
+                          ? m.settings_providers_agent_name()
+                          : m.settings_providers_profile_name(),
+                      autoFocus: true,
+                      value: rename.name,
+                      disabled: rename.busy,
+                      ...(rename.error ? { errorMessage: rename.error } : {}),
+                      onChange: (event) =>
+                        setRename({
+                          ...rename,
+                          name: event.target.value,
+                          error: undefined,
+                        }),
+                    }}
                     actions={[
                       {
-                        label: m.settings_providers_not_now(),
+                        label: m.settings_providers_cancel(),
                         hierarchy: "secondary-gray",
-                        onPress: () => notNow(enablingProfile),
+                        disabled: rename.busy,
+                        onPress: () => setRename(undefined),
                       },
                       {
-                        label: m.settings_providers_continue(),
+                        label: m.settings_providers_save(),
                         hierarchy: "primary",
-                        onPress: () => {
-                          setEnabling(undefined);
-                          void clientSettings.update({ routerProfileNoticeSeen: true });
-                          if (!enabling?.added) setProfileOn(enablingProfile, true);
-                        },
+                        disabled: !canRename,
+                        onPress: saveRename,
                       },
                     ]}
                   />
                 ),
               }
-            : rename && nameBefore !== undefined
-              ? {
-                  overlay: (
-                    <Dialog
-                      isOpen
-                      isDismissable={!rename.busy}
-                      onOpenChange={(open) => {
-                        if (!open && !rename.busy) setRename(undefined);
-                      }}
-                      title={
-                        rename.kind === "agent"
-                          ? m.settings_providers_rename_agent()
-                          : m.settings_providers_rename_title()
-                      }
-                      variant="input"
-                      input={{
-                        label:
-                          rename.kind === "agent"
-                            ? m.settings_providers_agent_name()
-                            : m.settings_providers_profile_name(),
-                        autoFocus: true,
-                        value: rename.name,
-                        disabled: rename.busy,
-                        ...(rename.error ? { errorMessage: rename.error } : {}),
-                        onChange: (event) =>
-                          setRename({
-                            ...rename,
-                            name: event.target.value,
-                            error: undefined,
-                          }),
-                      }}
-                      actions={[
-                        {
-                          label: m.settings_providers_cancel(),
-                          hierarchy: "secondary-gray",
-                          disabled: rename.busy,
-                          onPress: () => setRename(undefined),
-                        },
-                        {
-                          label: m.settings_providers_save(),
-                          hierarchy: "primary",
-                          disabled: !canRename,
-                          onPress: saveRename,
-                        },
-                      ]}
-                    />
-                  ),
-                }
-              : {}),
+            : {}),
   };
 
   const openProfile = (id: string) => {
@@ -1783,7 +1722,10 @@ export function useModelsCategory(enabled: boolean): {
       return {
         id: "models.pick",
         title: m.settings_providers_pick(),
-        description: m.settings_providers_pick_hint(),
+        description: [
+          m.settings_providers_pick_hint(),
+          m.settings_providers_enable_hint(),
+        ].join(" "),
         backLabel: back,
         onBack: close,
         sections: shelves
@@ -1802,7 +1744,10 @@ export function useModelsCategory(enabled: boolean): {
       return {
         id: "models.tokendance",
         title: m.settings_providers_connect_title({ name: tokenDanceName }),
-        description: m.settings_providers_tokendance_hint(),
+        description: [
+          m.settings_providers_tokendance_hint(),
+          m.settings_providers_enable_hint(),
+        ].join(" "),
         backLabel: m.settings_providers_pick(),
         onBack: () => {
           tokenDance.reset();
@@ -1848,6 +1793,7 @@ export function useModelsCategory(enabled: boolean): {
         return {
           id: `models.connect.${entry.id}`,
           title: m.settings_providers_connect_title({ name }),
+          description: m.settings_providers_enable_hint(),
           backLabel: m.settings_providers_pick(),
           onBack: () => setView({ kind: "pick" }),
           // The two ways in, as the same tiles as the providers on the page before.
@@ -2080,11 +2026,10 @@ export function useModelsCategory(enabled: boolean): {
           // profile serves those ids.
           ...(entry.discover && protocol ? { discover: true } : {}),
         }).then(
-          (created) => {
+          () => {
             if (requested !== generation.current) return;
             setActionError(undefined);
             if (first) confirmFirstProfile();
-            askAfterAdding(created);
             settleForm(current, undefined);
           },
           (reason: unknown) => {
@@ -2117,9 +2062,12 @@ export function useModelsCategory(enabled: boolean): {
           : m.settings_providers_connect_title({ name }),
         description: current.reconnect
           ? m.settings_providers_reauth_hint()
-          : isKey
-            ? m.settings_providers_connect_hint()
-            : m.settings_providers_signin_hint(),
+          : [
+              isKey
+                ? m.settings_providers_connect_hint()
+                : m.settings_providers_signin_hint(),
+              m.settings_providers_enable_hint(),
+            ].join(" "),
         backLabel: current.reconnect ? back : m.settings_providers_pick(),
         onBack: () => {
           signIn.reset();
@@ -2803,7 +2751,7 @@ export function useModelsCategory(enabled: boolean): {
               type: "toggle" as const,
               checked: !account.disabled && !expired,
               disabled: expired,
-              onChange: () => toggleProfile(account),
+              onChange: () => setProfileOn(account, account.disabled),
             },
           },
           {

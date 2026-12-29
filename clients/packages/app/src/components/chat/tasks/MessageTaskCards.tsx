@@ -255,12 +255,18 @@ function usePresentedTaskViewModel(
       }
     : undefined;
 
+  const imageGeneration =
+    canonical?.image_generation === true ||
+    projected?.imageGeneration === true ||
+    preview?.image_generation === true;
+
   return {
     adapter,
     archiveAction,
     badges,
     canonical,
     conversationId,
+    imageGeneration,
     interactive,
     link,
     loopStanding,

@@ -5,10 +5,12 @@ defmodule SalixIM.Ports.GroupTriageIntakeGate do
   Runs before the full evaluator or CMFT Router handoff so obvious ambient
   chatter, peer coordination, and exchanges with other bots settle directly as
   `{:silence, reason_code}`. Any actionable signal, uncertainty, missing
-  configuration, timeout, or failure fails open to `:investigate`.
+  configuration, timeout, or failure fails open to `:investigate`. Only an
+  account that cannot pay for the call answers `:billing_unavailable`: the
+  batch ends there, since every later step costs more.
   """
 
-  @type verdict :: {:silence, reason :: String.t()} | :investigate
+  @type verdict :: {:silence, reason :: String.t()} | :investigate | :billing_unavailable
 
   @callback evaluate(request :: map(), identity :: map(), opts :: keyword()) :: verdict()
 

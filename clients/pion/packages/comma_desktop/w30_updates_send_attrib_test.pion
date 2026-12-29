@@ -190,7 +190,7 @@ test "w30 desktop P-467: auto-first dedupe, same-file skip, real hostapi polling
   debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("0.2.0"), "v1 stays ready while joined")
 
   // FeedFailed preserves v1 and clears checking
-  shell.feed_said(UpdateEv::FeedFailed("offline"))
+  shell.feed_said(UpdateEv::FeedFailed(comma_app_state::UpdateView::UpdateNetworkError))
   debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("0.2.0"), "FeedFailed keeps v1")
   debug_assert(!signals::untracked(fn() { m.update_checking.get() }), "FeedFailed clears checking")
 
@@ -255,7 +255,7 @@ test "w30 desktop P-467: auto-first dedupe, same-file skip, real hostapi polling
   host_state.v = "{\"phase\":\"failed\",\"error\":\"disk full\",\"percent\":12}"
   t.frame(ms=16.0)
   debug_assert(shell.fetching == "", "failed download clears fetching")
-  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpdateFailed("disk full"), "failed download clears v1 via frame poll")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpdateStorageError, "failed download clears v1 via frame poll")
   debug_assert(m.dispatch(comma_app_state::AppAction::RestartToUpdate).length() == 0, "no ApplyUpdate after failed download")
 
   // Different basename: real frame poll observes Ready(v2) -> upgrades to ReadyOnRestart(v2) and ApplyUpdate runs
@@ -319,7 +319,7 @@ test "w30 desktop P-467: auto-first dedupe, same-file skip, real hostapi polling
   shell.feed_said(UpdateEv::VeloProgress("2.0.0-pion.3", 60))
   debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::Downloading("2.0.0-pion.3", 60), "downloading v2")
   shell.feed_said(UpdateEv::VeloDone(VeloOutcome::VeloError("disk full")))
-  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpdateFailed("disk full"), "VeloError after download clears v1")
+  debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::UpdateStorageError, "VeloError after download clears v1")
   shell.feed_said(UpdateEv::VeloDone(VeloOutcome::VeloReadyAt("2.0.0-pion.3")))
   debug_assert(signals::untracked(fn() { m.update.get() }) == comma_app_state::UpdateView::ReadyOnRestart("2.0.0-pion.3"), "VeloReadyAt(v2) upgrades to v2")
 

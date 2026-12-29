@@ -15,7 +15,7 @@
  */
 
 import { useCall, type FileSource } from "@comma/core-client";
-import { useCommaMessages } from "@comma/i18n/react";
+import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { Button } from "@comma/ui/components/Button";
 import {
@@ -37,11 +37,13 @@ import {
   useRef,
   useState,
   type DragEvent,
+  useId,
 } from "react";
 import { useOptionalChatRegistry } from "../chat/ChatProvider";
 import { useStageDraftSelection } from "../chat/composer/draftSelections";
 import { useCommaUiThemeName } from "../commaUiTheme";
 import { useMembershipResolution } from "../people/TaskMembers";
+import { downloadFile } from "../../runtime-files/fileDownloads";
 import { readFileBlob } from "../../runtime-files/fileSources";
 import { copyImageBlob } from "../../runtime-files/imageClipboard";
 import {
@@ -572,31 +574,91 @@ function canRetryFailedNode(
   );
 }
 
-function Keycap({ children }: { children: string }) {
-  return (
-    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded-sm border-[length:var(--border-width-0-5)] border-primary bg-popup-primary px-xs font-sans text-xs leading-none font-medium text-secondary shadow-xs">
-      {children}
-    </kbd>
-  );
-}
-
-function triggerBrowserDownload(blob: Blob, fileName: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = fileName;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
-}
-
 /** Stops an offscreen player and frees its decoder and object URL. */
 function disposeVideoEntry(entry: { video: HTMLVideoElement; url: string }): void {
   entry.video.pause();
   entry.video.removeAttribute("src");
   entry.video.load();
   URL.revokeObjectURL(entry.url);
+}
+
+function matchesFocusVisible(el: HTMLElement): boolean {
+  try {
+    return el.matches(":focus-visible");
+  } catch {
+    return false;
+  }
+}
+
+function requiredSlotsForEditAction(
+  action: WhiteboardEditAction,
+  isRetry: boolean
+): number {
+  if (action === "split_layers") return isRetry ? 1 : 2;
+  return isRetry ? 0 : 1;
+}
+
+function videoExtensionFromMimeOrPath(mimeType: string, filePath: string): string {
+  const normalized = mimeType.toLowerCase().split(";")[0]?.trim() ?? "";
+  if (normalized === "video/quicktime") return "mov";
+  if (normalized === "video/webm") return "webm";
+  if (normalized === "video/x-m4v") return "m4v";
+  if (normalized === "video/mp4") return "mp4";
+  const match = /\.([a-z0-9]+)$/i.exec(filePath.split("?")[0] ?? "");
+  return match?.[1]?.toLowerCase() || "mp4";
+}
+
+function imageExtensionFromMime(mimeType: string | undefined): string {
+  const normalized = (mimeType ?? "").toLowerCase().split(";")[0]?.trim() ?? "";
+  if (normalized === "image/jpeg") return "jpg";
+  if (normalized === "image/webp") return "webp";
+  if (normalized === "image/gif") return "gif";
+  return "png";
+}
+
+const WHITEBOARD_DOWNLOAD_MAX_FILENAME_BYTES = 200;
+
+function formatWhiteboardDownloadFileName(
+  title: string | undefined,
+  fallbackStem: string,
+  ext: string
+): string {
+  const normalizedExt = ext.replace(/^\.+/, "").toLowerCase() || "png";
+  const suffix = `.${normalizedExt}`;
+  const rawStem = (title ?? "")
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, "_")
+    .replace(/\.(png|jpe?g|webp|gif|heic|heif|mp4|mov|m4v|webm)$/i, "")
+    .trim();
+  const stem = rawStem || fallbackStem;
+  const encoder = new TextEncoder();
+  const suffixBytes = encoder.encode(suffix).byteLength;
+  const maxStemBytes = Math.max(
+    1,
+    WHITEBOARD_DOWNLOAD_MAX_FILENAME_BYTES - suffixBytes
+  );
+  if (encoder.encode(stem).byteLength <= maxStemBytes) {
+    return `${stem}${suffix}`;
+  }
+  let truncated = "";
+  let usedBytes = 0;
+  for (const ch of stem) {
+    const chBytes = encoder.encode(ch).byteLength;
+    if (usedBytes + chBytes > maxStemBytes) break;
+    truncated += ch;
+    usedBytes += chBytes;
+  }
+  return `${truncated.trim() || fallbackStem}${suffix}`;
+}
+
+function isTextControl(el: Element | null): boolean {
+  return (
+    el instanceof HTMLElement &&
+    (el.tagName === "INPUT" ||
+      el.tagName === "TEXTAREA" ||
+      el.isContentEditable ||
+      Boolean(el.closest('[contenteditable="true"]')))
+  );
 }
 
 export function WhiteboardPanel({
@@ -618,6 +680,7 @@ export function WhiteboardPanel({
   onPinnedMediaKeysChange,
 }: WhiteboardPanelProps) {
   const messages = useCommaMessages();
+  const locale = useCommaLocale();
   const callCore = useCall();
   const chatRegistry = useOptionalChatRegistry();
   const stageSelection = useStageDraftSelection();
@@ -668,7 +731,25 @@ export function WhiteboardPanel({
     };
   }, [boardId, groupId, isActive]);
 
+  const portalScopeId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const hadPanelFocusRef = useRef(false);
+  const pointerHoveredRef = useRef(false);
+  const isWithinWhiteboard = useCallback(
+    (node: Node | null): boolean => {
+      if (!node) return false;
+      if (panelRef.current?.contains(node)) return true;
+      return (
+        node instanceof Element &&
+        Boolean(node.closest(`[data-whiteboard-portal="${portalScopeId}"]`))
+      );
+    },
+    [portalScopeId]
+  );
+  const focusPanel = useCallback(() => {
+    hadPanelFocusRef.current = true;
+    panelRef.current?.focus({ preventScroll: true });
+  }, []);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -1478,9 +1559,16 @@ export function WhiteboardPanel({
         pending_task: null,
         updated_at_ms: nowMs,
       };
+      if (!engine.hasCapacityFor(1)) {
+        toast.error(messagesRef.current.whiteboard_error_pin());
+        return;
+      }
       // Before the card is on the canvas, so no frame shows it twice
       whiteboardFly.claim(incoming.flightId, node.id);
-      engine.addNode(node, nowMs, true);
+      if (!engine.addNode(node, nowMs, true)) {
+        toast.error(messagesRef.current.whiteboard_error_pin());
+        return;
+      }
       if (
         incoming.asset.source_message_id != null &&
         incoming.asset.source_attachment_index != null
@@ -1655,7 +1743,10 @@ export function WhiteboardPanel({
       }
 
       // Single atomic commit -> single undo entry + single PUT .cboard.json.
-      engine.addNodes(createdNodes, nowMs, true);
+      if (!engine.addNodes(createdNodes, nowMs, true)) {
+        toast.error(messagesRef.current.whiteboard_error_pin());
+        return;
+      }
       syncLoadedWhiteboardIndex(
         groupId,
         boardId,
@@ -2271,7 +2362,7 @@ export function WhiteboardPanel({
         };
       });
 
-      engine.completePlaceholderNode(
+      const completed = engine.completePlaceholderNode(
         update.nodeId,
         (node) => ({
           ...node,
@@ -2285,11 +2376,30 @@ export function WhiteboardPanel({
         siblings,
         nowMs
       );
+      if (!completed) {
+        if (engine.getDocument().nodes.some((n) => n.id === update.nodeId)) {
+          const errMsg = messagesRef.current.whiteboard_error_pin();
+          engine.updateNode(
+            update.nodeId,
+            (node) => ({
+              ...node,
+              pending_task: node.pending_task
+                ? { ...node.pending_task, status: "failed", error: errMsg }
+                : null,
+            }),
+            nowMs,
+            false
+          );
+          toast.error(errMsg);
+        }
+        return false;
+      }
       const reducedMotion = isReducedMotionEnabled();
       engine.startNodeRevealAnimation(update.nodeId, nowMs, reducedMotion);
       for (const sib of siblings) {
         engine.startNodeRevealAnimation(sib.id, nowMs, reducedMotion);
       }
+      return true;
     },
     [conversationId, engine, isStillPending, lodCache]
   );
@@ -2836,7 +2946,10 @@ export function WhiteboardPanel({
           updated_at_ms: nowMs,
         };
 
-        engine.addNode(frameNode, nowMs, true);
+        if (!engine.addNode(frameNode, nowMs, true)) {
+          toast.error(messages.whiteboard_error_pin());
+          return;
+        }
         const reducedMotion = isReducedMotionEnabled();
         engine.startNodeBirthAnimation(frameNode.id, node, nowMs, reducedMotion);
         engine.startNodeRevealAnimation(frameNode.id, nowMs, reducedMotion);
@@ -2873,22 +2986,24 @@ export function WhiteboardPanel({
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
+      if (e.isComposing || e.keyCode === 229) {
         return;
       }
 
+      const panel = panelRef.current;
       const activeEl = document.activeElement;
+      if (!panel || !activeEl || !panel.contains(activeEl)) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      if (isTextControl(target) || isTextControl(activeEl)) {
+        return;
+      }
+
       if (
-        activeEl &&
-        activeEl !== document.body &&
-        activeEl !== document.documentElement &&
-        !panelRef.current?.contains(activeEl)
+        target?.closest?.('[data-whiteboard-quick-edit="true"]') ||
+        activeEl.closest('[data-whiteboard-quick-edit="true"]')
       ) {
         return;
       }
@@ -2903,7 +3018,7 @@ export function WhiteboardPanel({
         engine.setModifiers({ shiftKey: true }, nowMs);
       } else if (e.key === "Meta" || e.key === "Control") {
         engine.setModifiers({ metaOrCtrlKey: true }, nowMs);
-      } else if (e.code === "Space") {
+      } else if (e.code === "Space" && !mod && !e.altKey) {
         const sel = engine.getSelectedNodes();
         if (sel.length === 1 && sel[0]?.kind === "video" && !sel[0].pending_task) {
           // Space is play/pause here, even over a focused button of the toolbar or editor
@@ -2912,8 +3027,18 @@ export function WhiteboardPanel({
           e.stopPropagation();
           if (!e.repeat) void handleToggleVideoPlay(sel[0]);
         } else {
-          engine.setModifiers({ spaceKey: true }, nowMs);
-          syncCanvasCursor();
+          const isKeyboardFocusedButton =
+            activeEl instanceof HTMLElement &&
+            (activeEl.tagName === "BUTTON" ||
+              activeEl.getAttribute("role") === "button") &&
+            (activeEl.hasAttribute("data-focus-visible") ||
+              (!activeEl.hasAttribute("data-rac") && matchesFocusVisible(activeEl)));
+          if (!isKeyboardFocusedButton) {
+            e.preventDefault();
+            e.stopPropagation();
+            engine.setModifiers({ spaceKey: true }, nowMs);
+            syncCanvasCursor();
+          }
         }
       } else if (e.key === "Escape" && videoEditorIdRef.current) {
         e.preventDefault();
@@ -3031,13 +3156,31 @@ export function WhiteboardPanel({
       syncCanvasCursor();
     };
 
+    const onWindowPointerDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (target instanceof Node && !isWithinWhiteboard(target)) {
+        hadPanelFocusRef.current = false;
+      }
+    };
+
+    const onWindowFocusIn = (e: FocusEvent) => {
+      const target = e.target;
+      if (target instanceof Node) {
+        hadPanelFocusRef.current = isWithinWhiteboard(target);
+      }
+    };
+
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("pointerdown", onWindowPointerDown, true);
+    window.addEventListener("focusin", onWindowFocusIn, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pointerdown", onWindowPointerDown, true);
+      window.removeEventListener("focusin", onWindowFocusIn, true);
     };
   }, [
     boardReady,
@@ -3048,6 +3191,7 @@ export function WhiteboardPanel({
     handleToggleVideoMute,
     handleToggleVideoPlay,
     isActive,
+    isWithinWhiteboard,
     syncCanvasCursor,
   ]);
 
@@ -3162,33 +3306,56 @@ export function WhiteboardPanel({
                   mime_type: res.mime_type,
                   name: res.name,
                   size: res.size,
+                  natural_w: res.natural_w,
+                  natural_h: res.natural_h,
                 },
               ];
-        const outputs: WorkerImageOutput[] = [];
-        for (const layer of rawLayers) {
-          const blob = await boardClient.fetchGroupFileBlob(groupId, layer.file_path);
-          if (controller.signal.aborted) return;
-          const dims = blob
-            ? await measureImageBlobDimensions(blob)
-            : { width: source.natural_w, height: source.natural_h };
-          if (controller.signal.aborted) return;
-          outputs.push({
-            filePath: layer.file_path,
-            mimeType: layer.mime_type || "image/png",
-            sourceMessageId: "",
-            sourceAttachmentIndex: 0,
-            naturalWidth: dims.width,
-            naturalHeight: dims.height,
-            blob: blob ?? undefined,
-          });
-        }
-        collabRef.current?.finishOptimisticAiActivity(taskId, "done");
-        retrySourceByNodeIdRef.current.delete(nodeId);
-        completePlaceholder({
+        const outputs: WorkerImageOutput[] = await Promise.all(
+          rawLayers.map(async (layer) => {
+            const blob = await boardClient.fetchGroupFileBlob(groupId, layer.file_path);
+            if (controller.signal.aborted) {
+              return {
+                filePath: layer.file_path,
+                mimeType: layer.mime_type || "image/png",
+                sourceMessageId: "",
+                sourceAttachmentIndex: 0,
+                naturalWidth: source.natural_w,
+                naturalHeight: source.natural_h,
+              };
+            }
+            const hasServerDims =
+              typeof layer.natural_w === "number" &&
+              layer.natural_w > 0 &&
+              typeof layer.natural_h === "number" &&
+              layer.natural_h > 0;
+            const dims = hasServerDims
+              ? { width: layer.natural_w!, height: layer.natural_h! }
+              : blob
+                ? await measureImageBlobDimensions(blob)
+                : { width: source.natural_w, height: source.natural_h };
+            return {
+              filePath: layer.file_path,
+              mimeType: layer.mime_type || "image/png",
+              sourceMessageId: "",
+              sourceAttachmentIndex: 0,
+              naturalWidth: dims.width,
+              naturalHeight: dims.height,
+              blob: blob ?? undefined,
+            };
+          })
+        );
+        if (controller.signal.aborted) return;
+        const completed = completePlaceholder({
           nodeId,
           taskId,
           outputs,
         });
+        if (completed) {
+          collabRef.current?.finishOptimisticAiActivity(taskId, "done");
+          retrySourceByNodeIdRef.current.delete(nodeId);
+        } else {
+          collabRef.current?.finishOptimisticAiActivity(taskId, "failed");
+        }
       } catch {
         if (controller.signal.aborted) {
           collabRef.current?.finishOptimisticAiActivity(taskId, "canceled");
@@ -3310,6 +3477,12 @@ export function WhiteboardPanel({
       }
 
       if (!isDirectImageOpAction(action)) return;
+
+      const neededSlots = requiredSlotsForEditAction(action, Boolean(retryNode));
+      if (!engine.hasCapacityFor(neededSlots)) {
+        toast.error(messages.whiteboard_error_pin());
+        return;
+      }
 
       setBusyAction(true);
       let placeholderId: string | undefined = retryNode?.id;
@@ -3440,7 +3613,14 @@ export function WhiteboardPanel({
             pending_task: pendingTask,
             updated_at_ms: nowMs,
           };
-          engine.addNode(placeholder, nowMs, true);
+          if (
+            !engine.hasCapacityFor(neededSlots) ||
+            !engine.addNode(placeholder, nowMs, true)
+          ) {
+            placeholderId = undefined;
+            toast.error(messages.whiteboard_error_pin());
+            return;
+          }
           const reducedMotion = isReducedMotionEnabled();
           engine.startNodeBirthAnimation(
             placeholderId,
@@ -3559,20 +3739,32 @@ export function WhiteboardPanel({
         if (node.kind === "video") {
           const out = await resolveVideoOutputFile(node);
           if (!out) continue;
-          const blob =
-            lodCache.getBlob(out.filePath) ??
-            (await boardClient.fetchGroupFileBlob(groupId, out.filePath));
-          if (blob) {
-            const ext =
-              out.mimeType === "video/quicktime"
-                ? "mov"
-                : out.mimeType === "video/x-m4v"
-                  ? "m4v"
-                  : out.mimeType === "video/webm"
-                    ? "webm"
-                    : "mp4";
-            triggerBrowserDownload(blob, `${node.title || "whiteboard-video"}.${ext}`);
-          }
+          const ext =
+            out.mimeType === "video/quicktime"
+              ? "mov"
+              : out.mimeType === "video/x-m4v"
+                ? "m4v"
+                : out.mimeType === "video/webm"
+                  ? "webm"
+                  : "mp4";
+          const fileName = formatWhiteboardDownloadFileName(
+            node.title,
+            "whiteboard-video",
+            ext
+          );
+          await downloadFile(
+            {
+              fileName,
+              resolve: async () => {
+                const blob =
+                  lodCache.getBlob(out.filePath) ??
+                  (await boardClient.fetchGroupFileBlob(groupId, out.filePath));
+                if (!blob) throw new Error("Failed to fetch video file");
+                return blob;
+              },
+            },
+            { locale }
+          );
           continue;
         }
         if (node.kind === "image" && !isFullCrop(node.crop)) {
@@ -3583,9 +3775,17 @@ export function WhiteboardPanel({
               continue;
             }
             const exported = await rasterizeCropToPng(decoded, node.crop);
-            triggerBrowserDownload(
-              exported.blob,
-              `${node.title || "whiteboard-crop"}.png`
+            const fileName = formatWhiteboardDownloadFileName(
+              node.title,
+              "whiteboard-crop",
+              "png"
+            );
+            await downloadFile(
+              {
+                fileName,
+                resolve: async () => exported.blob,
+              },
+              { locale }
             );
           } catch {
             toast.error(messages.whiteboard_error_crop());
@@ -3593,13 +3793,25 @@ export function WhiteboardPanel({
           continue;
         }
         const key = node.asset.file_path || node.id;
-        const blob =
-          lodCache.getBlob(key) ??
-          (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
-        if (blob) {
-          const ext = node.asset.mime_type === "image/jpeg" ? "jpg" : "png";
-          triggerBrowserDownload(blob, `${node.title || "whiteboard-image"}.${ext}`);
-        }
+        const ext = imageExtensionFromMime(node.asset.mime_type);
+        const fileName = formatWhiteboardDownloadFileName(
+          node.title,
+          "whiteboard-image",
+          ext
+        );
+        await downloadFile(
+          {
+            fileName,
+            resolve: async () => {
+              const blob =
+                lodCache.getBlob(key) ??
+                (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
+              if (!blob) throw new Error("Failed to fetch image file");
+              return blob;
+            },
+          },
+          { locale }
+        );
       }
     } finally {
       outputBusyRef.current = false;
@@ -3609,6 +3821,7 @@ export function WhiteboardPanel({
     boardClient,
     engine,
     groupId,
+    locale,
     lodCache,
     messages,
     resolveNodeImageSource,
@@ -3622,9 +3835,13 @@ export function WhiteboardPanel({
     setBusyAction(true);
     try {
       let stagedCount = 0;
+      let failedCount = 0;
       for (const node of selected) {
         let picture:
           | { bytes: Uint8Array; type: "image/png" | "image/jpeg" | "image/webp" }
+          | undefined;
+        let mediaFile:
+          | { bytes: Uint8Array; name: string; size: number; type?: string | undefined }
           | undefined;
         let thumbnail: string | undefined;
 
@@ -3633,58 +3850,93 @@ export function WhiteboardPanel({
 
         if (node.kind === "video") {
           const out = await resolveVideoOutputFile(node);
-          if (!out) continue;
+          if (!out) {
+            failedCount += 1;
+            continue;
+          }
           resolvedFilePath = out.filePath;
           resolvedDurationMs = out.durationMs;
+          const videoBlob =
+            lodCache.getBlob(resolvedFilePath) ??
+            (await boardClient.fetchGroupFileBlob(groupId, resolvedFilePath));
+          if (!videoBlob) {
+            failedCount += 1;
+            continue;
+          }
+          const videoBytes = new Uint8Array(await videoBlob.arrayBuffer());
+          const videoMime =
+            out.mimeType || videoBlob.type || node.asset.mime_type || "video/mp4";
+          const videoExt = videoExtensionFromMimeOrPath(videoMime, resolvedFilePath);
+          const safeTitle =
+            (node.title || "Video")
+              .trim()
+              .replace(/[\\/:*?"<>|]+/g, "_")
+              .replace(/\.[a-z0-9]+$/i, "") || "whiteboard-video";
+          mediaFile = {
+            bytes: videoBytes,
+            name: `${safeTitle}.${videoExt}`,
+            size: videoBytes.byteLength,
+            type: videoMime,
+          };
           const posterPath = node.video?.poster_path;
           if (posterPath) {
             const posterBlob =
               lodCache.getBlob(posterPath) ??
               (await boardClient.fetchGroupFileBlob(groupId, posterPath));
             if (posterBlob) {
-              const decodedPoster = await decodeBlobToImage(posterBlob);
-              thumbnail = createThumbnailDataUrl(decodedPoster, FULL_CROP, 48);
-              const bytes = new Uint8Array(await posterBlob.arrayBuffer());
-              const detectedPoster = detectImageMimeFromBytes(bytes);
-              const posterType: "image/png" | "image/jpeg" | "image/webp" =
-                detectedPoster === "image/jpeg" || detectedPoster === "image/webp"
-                  ? detectedPoster
-                  : "image/png";
-              picture = { bytes, type: posterType };
+              const decodedPoster = await decodeBlobToImage(posterBlob).catch(
+                () => null
+              );
+              if (decodedPoster) {
+                thumbnail = createThumbnailDataUrl(decodedPoster, FULL_CROP, 48);
+              }
             }
           }
-        } else {
-          const decoded = await resolveNodeImageSource(node);
-          if (!isFullCrop(node.crop) && decoded) {
+        } else if (!isFullCrop(node.crop)) {
+          const decoded = await resolveNodeImageSource(node).catch(() => null);
+          if (!decoded) {
+            failedCount += 1;
+            continue;
+          }
+          try {
             const exported = await rasterizeCropToPng(decoded, node.crop);
             picture = { bytes: exported.bytes, type: "image/png" };
             thumbnail = createThumbnailDataUrl(decoded, node.crop, 48);
-          } else {
-            const key = node.asset.file_path || node.id;
-            const blob =
-              lodCache.getBlob(key) ??
-              (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
-            if (blob) {
-              const bytes = new Uint8Array(await blob.arrayBuffer());
-              const detected = detectImageMimeFromBytes(bytes);
-              const mime: "image/png" | "image/jpeg" | "image/webp" =
-                detected === "image/jpeg" || detected === "image/webp"
-                  ? detected
-                  : detected === "image/png"
-                    ? "image/png"
-                    : node.asset.mime_type === "image/jpeg" ||
-                        node.asset.mime_type === "image/webp"
-                      ? node.asset.mime_type
-                      : "image/png";
-              picture = { bytes, type: mime };
-            }
-            thumbnail = createThumbnailDataUrl(decoded, node.crop, 48);
+          } catch {
+            failedCount += 1;
+            continue;
           }
+        } else {
+          const key = node.asset.file_path || node.id;
+          const blob =
+            lodCache.getBlob(key) ??
+            (await boardClient.fetchGroupFileBlob(groupId, node.asset.file_path));
+          if (!blob) {
+            failedCount += 1;
+            continue;
+          }
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          const detected = detectImageMimeFromBytes(bytes);
+          const mime: "image/png" | "image/jpeg" | "image/webp" =
+            detected === "image/jpeg" || detected === "image/webp"
+              ? detected
+              : detected === "image/png"
+                ? "image/png"
+                : node.asset.mime_type === "image/jpeg" ||
+                    node.asset.mime_type === "image/webp"
+                  ? node.asset.mime_type
+                  : "image/png";
+          picture = { bytes, type: mime };
+          const decoded = await resolveNodeImageSource(node).catch(() => null);
+          thumbnail = decoded
+            ? createThumbnailDataUrl(decoded, node.crop, 48)
+            : undefined;
         }
 
         const ok = stageSelection(conversationId, {
           note: node.title || (node.kind === "video" ? "Video" : "Image"),
           picture,
+          mediaFile,
           thumbnail,
           about: {
             kind: "whiteboard",
@@ -3705,7 +3957,9 @@ export function WhiteboardPanel({
         if (ok) stagedCount += 1;
       }
 
-      if (stagedCount === 0) {
+      if (failedCount > 0) {
+        toast.error(messages.whiteboard_error_load());
+      } else if (stagedCount === 0) {
         toast.warning(messages.chat_attachments_over());
       }
     } finally {
@@ -3975,6 +4229,10 @@ export function WhiteboardPanel({
         dims: { width: number; height: number } | null;
       }> = [];
 
+      if (!engine.hasCapacityFor(validEntries.length)) {
+        toast.error(messages.whiteboard_error_pin());
+        return;
+      }
       for (let i = 0; i < validEntries.length; i += 1) {
         const entry = validEntries[i]!;
         const pos = positions[i]!;
@@ -4325,22 +4583,41 @@ export function WhiteboardPanel({
   useEffect(() => {
     if (!isActive || !boardReady) return undefined;
     const onPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
       if (!capabilitiesRef.current.canUploadMedia) return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const activeEl = document.activeElement;
       const target = e.target as HTMLElement | null;
+      const focusedInPanel = Boolean(activeEl && panel.contains(activeEl));
+      let matchesHover = false;
+      try {
+        matchesHover = panel.matches(":hover");
+      } catch {
+        matchesHover = false;
+      }
+      const hoveredInPanel = pointerHoveredRef.current || matchesHover;
+      if (!focusedInPanel && !hoveredInPanel) {
+        return;
+      }
       if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
+        !focusedInPanel &&
+        hoveredInPanel &&
+        activeEl?.closest?.(
+          '[data-testid="floating-router-window"], dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="menu"], [role="listbox"]'
+        )
       ) {
         return;
       }
-      const activeEl = document.activeElement as HTMLElement | null;
       if (
-        activeEl &&
-        (activeEl.tagName === "INPUT" ||
-          activeEl.tagName === "TEXTAREA" ||
-          activeEl.isContentEditable)
+        (target instanceof Node &&
+          isWithinWhiteboard(target) &&
+          isTextControl(target)) ||
+        (activeEl instanceof Node &&
+          isWithinWhiteboard(activeEl) &&
+          isTextControl(activeEl)) ||
+        target?.closest?.('[data-whiteboard-quick-edit="true"]') ||
+        activeEl?.closest?.('[data-whiteboard-quick-edit="true"]')
       ) {
         return;
       }
@@ -4354,7 +4631,17 @@ export function WhiteboardPanel({
         }
       }
       if (files.length === 0) return;
+      if (
+        !focusedInPanel &&
+        !files.every((file) => classifyWhiteboardFile(file) !== "unsupported")
+      ) {
+        return;
+      }
       e.preventDefault();
+      if (!focusedInPanel) {
+        e.stopPropagation();
+        panel.focus({ preventScroll: true });
+      }
       const centerWorld = screenToWorld(
         engine.getCamera(),
         viewportSizeRef.current.w * 0.5,
@@ -4362,9 +4649,27 @@ export function WhiteboardPanel({
       );
       void ingestFilesAtWorld(files, centerWorld);
     };
-    window.addEventListener("paste", onPaste);
-    return () => window.removeEventListener("paste", onPaste);
-  }, [boardReady, engine, ingestFilesAtWorld, isActive]);
+    const onWindowBlur = () => {
+      pointerHoveredRef.current = false;
+    };
+    const onPointerOutside = (ev: PointerEvent) => {
+      const panel = panelRef.current;
+      if (panel && ev.target instanceof Node && !panel.contains(ev.target)) {
+        pointerHoveredRef.current = false;
+      }
+    };
+    window.addEventListener("paste", onPaste, true);
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("pointerover", onPointerOutside, true);
+    window.addEventListener("pointerdown", onPointerOutside, true);
+    return () => {
+      pointerHoveredRef.current = false;
+      window.removeEventListener("paste", onPaste, true);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("pointerover", onPointerOutside, true);
+      window.removeEventListener("pointerdown", onPointerOutside, true);
+    };
+  }, [boardReady, engine, ingestFilesAtWorld, isActive, isWithinWhiteboard]);
 
   // Drag-and-drop OS images/videos (incl. Apple HEIC/HEIF/TIFF & MOV/M4V) + in-app chat media
   const handleDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
@@ -4417,6 +4722,10 @@ export function WhiteboardPanel({
       const chatMedia = parseDraggedChatMedia(e.dataTransfer);
       if (chatMedia) {
         if (!capabilitiesRef.current.canPinAttachment) return;
+        if (!engine.hasCapacityFor(1)) {
+          toast.error(messages.whiteboard_error_pin());
+          return;
+        }
         const initSize =
           chatMedia.kind === "video" ? { w: 320, h: 180 } : { w: 280, h: 210 };
         const [initPos] = placeDroppedBatch(
@@ -4700,7 +5009,6 @@ export function WhiteboardPanel({
   const zoomPercent = Math.round(cam.zoom * 100);
   const canvasSettings = engine.getCanvasSettings();
   const canvasBg = resolveCanvasBackground(canvasSettings.background, theme);
-  const canvasIsDark = isDarkCanvasBackground(canvasBg);
   const singleSelected = selectedNodes.length === 1 ? selectedNodes[0] : undefined;
   const singleSelectedVideo =
     singleSelected?.kind === "video" && singleSelected.pending_task === null
@@ -4901,9 +5209,11 @@ export function WhiteboardPanel({
     .filter(
       (n): n is WhiteboardNode => n !== undefined && n.pending_task?.status === "failed"
     );
-  const failedToastCanRetry = failedToastNodes.some((node) =>
-    canRetryFailedNode(node, docSnapshot.nodes, retrySourceByNodeIdRef.current)
-  );
+  const failedToastCanRetry =
+    capabilities.canRunAiOps &&
+    failedToastNodes.some((node) =>
+      canRetryFailedNode(node, docSnapshot.nodes, retrySourceByNodeIdRef.current)
+    );
   const failedToastLabel =
     failedToastNodes.length > 1
       ? `${messages.whiteboard_status_failed()} (${failedToastNodes.length})`
@@ -4936,6 +5246,30 @@ export function WhiteboardPanel({
         }
       : null;
 
+  const hasToolbar = Boolean(toolbarAnchor);
+  // Reclaim panel focus when an internal toolbar/editor button becomes disabled or unmounts
+  useEffect(() => {
+    if (!isActive || !boardReady || !hadPanelFocusRef.current) return;
+    const activeEl = document.activeElement;
+    if (
+      !activeEl ||
+      activeEl === document.body ||
+      activeEl === document.documentElement
+    ) {
+      panelRef.current?.focus({ preventScroll: true });
+    }
+  }, [
+    boardReady,
+    busyAction,
+    cardMenuState.isOpen,
+    cropSession,
+    editorNode,
+    hasToolbar,
+    isActive,
+    isExportingVideo,
+    selectedNodes.length,
+  ]);
+
   const runningNodes = docSnapshot.nodes.filter(
     (n) => n.pending_task?.status === "running"
   );
@@ -4955,10 +5289,45 @@ export function WhiteboardPanel({
   return (
     <div
       ref={panelRef}
-      className="relative size-full min-h-0 min-w-0 overflow-hidden text-primary select-none"
+      tabIndex={-1}
+      className="relative size-full min-h-0 min-w-0 overflow-hidden text-primary select-none outline-none"
       style={{ backgroundColor: canvasBg }}
       data-testid="whiteboard-panel"
+      data-board-ready={boardReady ? "true" : undefined}
       data-canvas-background={canvasBg}
+      onPointerEnter={() => {
+        pointerHoveredRef.current = true;
+      }}
+      onPointerLeave={() => {
+        pointerHoveredRef.current = false;
+      }}
+      onFocus={() => {
+        hadPanelFocusRef.current = true;
+      }}
+      onBlur={(e) => {
+        const next = e.relatedTarget;
+        if (next instanceof Node && isWithinWhiteboard(next)) {
+          return;
+        }
+        if (next instanceof Node) {
+          hadPanelFocusRef.current = false;
+          engine.handleWindowBlur();
+          syncCanvasCursor();
+          return;
+        }
+        if (hadPanelFocusRef.current) {
+          queueMicrotask(() => {
+            if (!hadPanelFocusRef.current) return;
+            const cur = document.activeElement;
+            if (!cur || cur === document.body || cur === document.documentElement) {
+              panelRef.current?.focus({ preventScroll: true });
+            }
+          });
+        } else {
+          engine.handleWindowBlur();
+          syncCanvasCursor();
+        }
+      }}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -4974,6 +5343,7 @@ export function WhiteboardPanel({
             e.preventDefault();
             e.stopPropagation();
             if (!boardReadyRef.current) return;
+            focusPanel();
             const rect = e.currentTarget.getBoundingClientRect();
             const sx = e.clientX - rect.left;
             const sy = e.clientY - rect.top;
@@ -4995,6 +5365,7 @@ export function WhiteboardPanel({
           }}
           onPointerDown={(e) => {
             if (!boardReadyRef.current) return;
+            focusPanel();
             if (e.button === 0 || e.button === 1) {
               cardMenuState.handleOpenChange(false);
             }
@@ -5133,6 +5504,7 @@ export function WhiteboardPanel({
             isPlaying={playingVideoId === cardPlayerNode.id}
             muted={Boolean(cardPlayerNode.video?.muted)}
             onActivate={() => {
+              focusPanel();
               if (singleSelectedVideoId !== cardPlayerNode.id) {
                 engine.selectNodes([cardPlayerNode.id]);
               }
@@ -5148,46 +5520,6 @@ export function WhiteboardPanel({
           />
         ) : null}
       </div>
-
-      {/* Empty state: quiet type plus the canvas shortcuts, inked for the canvas tone */}
-      {!loadError && boardReady && !flightInbound && docSnapshot.nodes.length === 0 ? (
-        <div
-          className="pointer-events-none absolute inset-0 flex items-center justify-center"
-          data-theme={canvasIsDark ? "Dark mode" : "Light mode"}
-          data-testid="whiteboard-empty-state"
-        >
-          <div className="flex max-w-80 flex-col items-center gap-xl px-xl text-center">
-            <div className="flex flex-col items-center gap-xs">
-              <p className="text-sm font-medium text-primary">
-                {messages.whiteboard_empty_title()}
-              </p>
-              <p className="text-xs text-tertiary">
-                {messages.whiteboard_empty_hint()}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-x-lg gap-y-sm text-xs text-secondary">
-              <span className="inline-flex items-center gap-sm">
-                <Keycap>G</Keycap>
-                {gridLabel}
-              </span>
-              <span className="inline-flex items-center gap-sm">
-                <span className="inline-flex gap-xxs">
-                  <Keycap>{modKey}</Keycap>
-                  <Keycap>Z</Keycap>
-                </span>
-                {messages.whiteboard_undo()}
-              </span>
-              <span className="inline-flex items-center gap-sm">
-                <span className="inline-flex gap-xxs">
-                  <Keycap>{modKey}</Keycap>
-                  <Keycap>D</Keycap>
-                </span>
-                {messages.whiteboard_duplicate_node()}
-              </span>
-            </div>
-          </div>
-        </div>
-      ) : null}
 
       {/* Visually hidden status announcements for pure skeleton cards (no visible pill/text) */}
       {runningNodes.map((node) => (
@@ -5260,6 +5592,7 @@ export function WhiteboardPanel({
       {/* Floating selection toolbar (dedicated video toolbar for single video node) */}
       {!effectiveReadOnly && toolbarAnchor && singleSelectedVideo ? (
         <VideoToolbar
+          portalScopeId={portalScopeId}
           outerRef={toolbarOuterRef}
           anchor={toolbarAnchor}
           isPlaying={playingVideoId === singleSelectedVideo.id}
@@ -5279,6 +5612,7 @@ export function WhiteboardPanel({
             setVideoEditorId((cur) => (cur ? null : singleSelectedVideo.id))
           }
           onExtractFrame={() => void handleExtractVideoFrame(singleSelectedVideo)}
+          onQuickEditClose={focusPanel}
           onQuickEdit={(prompt) => void handleEditAction("quick_edit", prompt)}
           onDownload={() => void handleDownload()}
           onSendToChat={() => void handleSendToChat()}
@@ -5292,6 +5626,7 @@ export function WhiteboardPanel({
         />
       ) : !effectiveReadOnly && toolbarAnchor ? (
         <FloatingToolbar
+          portalScopeId={portalScopeId}
           outerRef={toolbarOuterRef}
           anchor={toolbarAnchor}
           selectedCount={selectedNodes.length}
@@ -5305,6 +5640,7 @@ export function WhiteboardPanel({
           canSendToChat={capabilities.canSendToChat}
           isBusy={busyAction}
           quickEditRequestToken={quickEditRequestToken}
+          onQuickEditClose={focusPanel}
           onBarWidthChange={(w) => {
             toolbarWidthRef.current = w;
           }}
@@ -5328,9 +5664,22 @@ export function WhiteboardPanel({
 
       {/* Figma-aligned canvas card right-click context menu */}
       <WhiteboardCardContextMenu
+        portalScopeId={portalScopeId}
         triggerRef={cardMenuTriggerRef}
         isOpen={cardMenuState.isOpen}
-        onOpenChange={cardMenuState.handleOpenChange}
+        onOpenChange={(open) => {
+          cardMenuState.handleOpenChange(open);
+          if (!open && hadPanelFocusRef.current) {
+            focusPanel();
+            queueMicrotask(() => {
+              if (!hadPanelFocusRef.current) return;
+              const cur = document.activeElement;
+              if (!cur || cur === document.body || cur === document.documentElement) {
+                focusPanel();
+              }
+            });
+          }
+        }}
         pointerOffsets={cardMenuState.pointerOffsets}
         selectedNodes={selectedNodes}
         capabilities={capabilities}
@@ -5341,19 +5690,15 @@ export function WhiteboardPanel({
           back: engine.canReorderNodes(engine.getSelectedIds(), "back"),
         }}
         canRetryFailed={
-          singleSelected?.pending_task?.status === "failed" &&
-          !singleSelected.pending_task.task_id.startsWith("wb-drop-") &&
-          (Boolean(
-            singleSelected.lineage.parent_node_id &&
-            docSnapshot.nodes.some(
-              (n) =>
-                n.id === singleSelected.lineage.parent_node_id &&
-                Boolean(n.asset.file_path)
+          capabilities.canRunAiOps &&
+          Boolean(
+            singleSelected &&
+            canRetryFailedNode(
+              singleSelected,
+              docSnapshot.nodes,
+              retrySourceByNodeIdRef.current
             )
-          ) ||
-            Boolean(
-              retrySourceByNodeIdRef.current.get(singleSelected.id)?.sourceFilePath
-            ))
+          )
         }
         isBusy={busyAction}
         onAction={handleCardContextMenuAction}
@@ -5362,6 +5707,7 @@ export function WhiteboardPanel({
       {/* Bottom Video Editor Bar: takes the Canvas Dock's place while open */}
       {editorNode ? (
         <VideoEditorBar
+          portalScopeId={portalScopeId}
           handleRef={videoEditorBarRef}
           title={editorNode.title || "Video"}
           barWidth={videoEditorBarWidth(viewportSize.w)}
@@ -5393,7 +5739,10 @@ export function WhiteboardPanel({
           onSetSpeed={(rate) => handleSetVideoSpeed(editorNode, rate)}
           onToggleLoop={() => handleToggleVideoLoop(editorNode)}
           onToggleMute={() => handleToggleVideoMute(editorNode)}
-          onClose={() => setVideoEditorId(null)}
+          onClose={() => {
+            setVideoEditorId(null);
+            focusPanel();
+          }}
         />
       ) : null}
 
@@ -5404,6 +5753,7 @@ export function WhiteboardPanel({
           canRetry={failedToastCanRetry}
           bottomPx={editorNode ? editorBarBottomClearPx : FAILED_TOAST_DOCK_BOTTOM_PX}
           onRetry={() => {
+            if (!capabilitiesRef.current.canRunAiOps) return;
             const retryable = failedToastNodes.filter((node) =>
               canRetryFailedNode(
                 node,
@@ -5447,7 +5797,10 @@ export function WhiteboardPanel({
             size="normal"
             className="rounded-lg"
             data-testid="whiteboard-crop-cancel"
-            onPress={() => engine.cancelCrop()}
+            onPress={() => {
+              engine.cancelCrop();
+              focusPanel();
+            }}
           >
             {messages.whiteboard_crop_cancel()}
           </Button>
@@ -5456,7 +5809,10 @@ export function WhiteboardPanel({
             size="normal"
             className="rounded-lg"
             data-testid="whiteboard-crop-confirm"
-            onPress={() => engine.commitCrop(uiClock.now())}
+            onPress={() => {
+              engine.commitCrop(uiClock.now());
+              focusPanel();
+            }}
           >
             {messages.whiteboard_crop_apply()}
           </Button>
@@ -5514,6 +5870,7 @@ export function WhiteboardPanel({
                 }
               />
               <CanvasBackgroundPicker
+                portalScopeId={portalScopeId}
                 background={canvasSettings.background}
                 theme={theme}
                 onChange={(bg) => engine.setCanvasBackground(bg, uiClock.now())}
@@ -5523,6 +5880,7 @@ export function WhiteboardPanel({
           ) : null}
           <HudDivider />
           <ZoomMenuButton
+            portalScopeId={portalScopeId}
             zoomPercent={zoomPercent}
             labelRef={zoomLabelRef}
             onZoomIn={() => handleZoomTo(nextZoomStop(engine.getCamera().zoom, 1))}

@@ -88,6 +88,14 @@ TABLE = """| Port | Tide | Boat | Mast | Crew | Fuel | Dock | Flag |
 | Oslo | Low | Pearl | White | Four | Half | East | Gold |
 | Lima | High | Shell | Green | Five | Full | West | Blue |
 """
+HTML_PREVIEW = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Harbor WebView2</title></head>
+<body style="margin:0;padding:24px;background:#1e88e5;color:#ffffff;font-family:Segoe UI,sans-serif;">
+<h1 style="margin:0;font-size:28px;">Harbor Preview</h1>
+</body>
+</html>
+"""
 
 
 def png(width, height, rgb):
@@ -103,7 +111,16 @@ def png(width, height, rgb):
 PICTURES = {name: png(*spec) for name, spec in IMAGES.items()}
 
 
-DOCUMENTS = {"report.md": DOCUMENT.encode(), "berths.md": TABLE.encode(), "sample.md": TEXT["code"].encode()}
+DOCUMENTS = {
+    "report.md": DOCUMENT.encode(),
+    "berths.md": TABLE.encode(),
+    "sample.md": TEXT["code"].encode(),
+    "preview.html": HTML_PREVIEW.encode(),
+}
+
+
+def document_mime(filename):
+    return "text/html; charset=utf-8" if filename.endswith(".html") else "text/markdown"
 
 
 def seed(drive, data, base):
@@ -150,7 +167,7 @@ def task(name, now):
 def message(name):
     if name == "docs":
         msg = stub.msg("m_docs", 1, "agent", "")
-        msg["content"] = [{"type": "file", "mime_type": "text/markdown", "file_name": filename,
+        msg["content"] = [{"type": "file", "mime_type": document_mime(filename), "file_name": filename,
                            "size": len(content)} for filename, content in DOCUMENTS.items()]
         return msg
     if name in TEXT:
@@ -205,7 +222,7 @@ class Handler(stub.Handler):
             for index, (filename, content) in enumerate(DOCUMENTS.items()):
                 if path == TASKS + "/vm_docs/messages/m_docs/attachments/" + str(index):
                     self.count(filename)
-                    return self.blob("text/markdown", content)
+                    return self.blob(document_mime(filename), content)
             for name in NAMES:
                 conv = TASKS + "/vm_" + name
                 if path in (conv, conv + "/messages"):

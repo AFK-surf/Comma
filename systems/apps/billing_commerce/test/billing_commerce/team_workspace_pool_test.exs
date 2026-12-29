@@ -12,7 +12,7 @@ defmodule BillingCommerce.TeamWorkspacePoolTest do
   }
 
   alias BillingCommerce.TeamWorkspacePool.MonthlyWindows
-  alias BillingCore.{Accounts, Credits, TeamWorkspacePools}
+  alias BillingCore.{Accounts, Credits, MediaJobs, TeamWorkspacePools}
 
   setup do
     :ok = Ecto.Adapters.SQL.Sandbox.checkout(BillingCore.Repo)
@@ -884,6 +884,69 @@ defmodule BillingCommerce.TeamWorkspacePoolTest do
              ).rows
 
     assert [12_000_000_000, 12_000_000_000, 12_000_000_000] = window_totals(org_b)
+  end
+
+  describe "a media job that holds credits of a disputed payment" do
+    # 150 seats are entitled to 12B and the 100 seats below them to 8B. The job
+    # holds 10B of the 150-seat grant when the dispute opens.
+    @held 10_000_000_000
+
+    for {finish, used} <- [cancel: 0, partial: 4_000_000_000, full: @held] do
+      test "#{finish} after the dispute is won keeps the pool within 150 seats" do
+        %{org: org, pool: pool, job: job, dispute: dispute} = held_job!("won_#{unquote(finish)}")
+
+        dispute.("under_review")
+        assert spendable(pool) == 0
+        dispute.("won")
+        assert spendable(pool) == 2_000_000_000
+
+        finish_job!(job, unquote(used))
+        assert spendable(pool) == 12_000_000_000 - unquote(used)
+        assert hd(window_totals(org)) == 12_000_000_000
+      end
+
+      test "#{finish} during the dispute keeps the pool within 100, then 150 seats" do
+        %{org: org, pool: pool, job: job, dispute: dispute} = held_job!("open_#{unquote(finish)}")
+
+        dispute.("under_review")
+        finish_job!(job, unquote(used))
+        assert spendable(pool) == max(8_000_000_000 - unquote(used), 0)
+
+        dispute.("won")
+        assert spendable(pool) == 12_000_000_000 - unquote(used)
+        assert hd(window_totals(org)) == 12_000_000_000
+      end
+
+      test "#{finish} after the dispute is lost keeps the pool within 100 seats" do
+        %{pool: pool, job: job, dispute: dispute} = held_job!("lost_#{unquote(finish)}")
+
+        dispute.("under_review")
+        dispute.("lost")
+        assert spendable(pool) == 0
+
+        finish_job!(job, unquote(used))
+        assert spendable(pool) == max(8_000_000_000 - unquote(used), 0)
+      end
+    end
+
+    test "credits that could not be trimmed under the hold are trimmed when it ends" do
+      %{org: org, pool: pool, job: job, dispute: dispute} = held_job!("late_trim")
+
+      dispute.("under_review")
+
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "UPDATE team_workspace_pools SET credits_per_seat = credits_per_seat / 2 WHERE org_id = $1",
+        [org]
+      )
+
+      dispute.("won")
+      assert spendable(pool) == 0
+
+      finish_job!(job, 0)
+      assert spendable(pool) == 6_000_000_000
+      assert hd(window_totals(org)) == 6_000_000_000
+    end
   end
 
   test "scheduler revokes planned allocations whose cycle was replaced and isolates per-allocation failures across orgs" do
@@ -2893,6 +2956,101 @@ defmodule BillingCommerce.TeamWorkspacePoolTest do
         status: status
       }
     end)
+  end
+
+  defp held_job!(name) do
+    now = SystemsClock.utc_now() |> DateTime.truncate(:second)
+    q_start = DateTime.add(now, -5 * 86_400, :second)
+    q_end = DateTime.shift(q_start, month: 3)
+    org = "org_held_" <> name
+    account = "ba_teams_" <> org
+    pool = "ba_team_pool_" <> org
+    {sub, _} = seed_teams_subscription!(org, account, q_start, q_end)
+
+    for seats <- [150, 100] do
+      assert {:ok, _} =
+               PaidCycles.record_invoice(
+                 sub,
+                 %{package_code: "teams_seat_qtr", version: "v1", grant_credits: 0},
+                 "in_#{name}_#{seats}",
+                 %{
+                   provider: "stripe",
+                   payment_intent_id: "pi_#{name}_#{seats}",
+                   valid_from: q_start,
+                   expires_at: q_end,
+                   fully_refunded: false,
+                   disputes: %{},
+                   teams_seats: seats
+                 },
+                 now
+               )
+    end
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      """
+      INSERT INTO meter_pricing_catalog (
+        id, resource_kind, provider, sku, component, meter_unit,
+        usd_micros_per_unit, version, effective_at, inserted_at
+      ) VALUES ('price_held_media', 'media', 'media-test', 'video', 'output', 'unit', 1, 1,
+                '2026-01-01T00:00:00Z', now())
+      """,
+      []
+    )
+
+    assert {:ok, %{payer_billing_account_id: ^pool} = job} =
+             MediaJobs.acquire(%{
+               repo: BillingCore.Repo,
+               billing_account_id: account,
+               idempotency_key: name,
+               resource_kind: "media",
+               provider: "media-test",
+               sku: "video",
+               list_credits: 10_000_000_000,
+               deadline_at: DateTime.add(now, 1, :day)
+             })
+
+    dispute = fn status ->
+      assert {:ok, _} =
+               PaymentRights.apply("pi_#{name}_150", "evt_#{name}_#{status}", fn ->
+                 {:ok, %{type: :dispute, id: "dp_#{name}", status: status}}
+               end)
+    end
+
+    %{org: org, pool: pool, job: job, dispute: dispute}
+  end
+
+  defp finish_job!(job, 0),
+    do: assert({:ok, %{status: "failed"}} = MediaJobs.cancel(job.id, %{repo: BillingCore.Repo}))
+
+  defp finish_job!(job, used) do
+    assert {:ok, %{status: "succeeded", settled_credits: ^used}} =
+             MediaJobs.settle(job.id, %{
+               repo: BillingCore.Repo,
+               surface: "bridge",
+               typed_sink: false,
+               meter_components: [%{component: :output, meter_unit: :unit, quantity: used}]
+             })
+  end
+
+  # What the pool's grants can pay now, which its projected balance must equal.
+  defp spendable(pool) do
+    [[balance]] =
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "SELECT balance_credits FROM credit_balances WHERE billing_account_id = $1",
+        [pool]
+      ).rows
+
+    assert balance ==
+             TeamWorkspacePools.pool_balance_at(
+               BillingCore.Repo,
+               Ecto.Adapters.SQL,
+               pool,
+               SystemsClock.utc_now()
+             )
+
+    balance
   end
 
   defp window_totals(org_id) do

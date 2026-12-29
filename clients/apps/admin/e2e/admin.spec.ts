@@ -66,9 +66,10 @@ test("Free Router models saves the edited list after review and reloads it", asy
     writes,
   });
   await page.goto("/");
-  await page.getByRole("button", { name: "Free Router models", exact: true }).click();
-  await expect(page).toHaveURL(/\?section=free-models$/);
-  const panel = page.getByRole("region", { name: "Free Router models", exact: true });
+  await page.getByRole("button", { name: "Models & Providers", exact: true }).click();
+  await page.getByRole("tab", { name: "Platform Defaults" }).click();
+  await page.getByRole("button", { name: "Edit Free Router models" }).click();
+  const panel = page.getByRole("dialog", { name: "Free Router models", exact: true });
   const saveBar = page.getByRole("region", { name: "Unsaved changes" });
   await expect(panel.getByText("No models are free under this policy.")).toBeVisible();
   await expect(saveBar).toHaveCount(0);
@@ -87,18 +88,23 @@ test("Free Router models saves the edited list after review and reloads it", asy
     "free models"
   );
   await expect(panel).toContainText("Saved. New Router calls use this policy.");
+  await expect(page.getByText("1 free model", { exact: true })).toBeVisible();
   await expect(saveBar).toHaveCount(0);
   expect(writes.at(-1)).toMatchObject({
     method: "PUT",
-    path: "/v1/comma/admin/billing/free-router-models",
+    path: "/v1/comma/admin/models/platform-defaults",
     body: {
-      models: [{ provider: "openai", sku: "gpt-5.6-luna" }],
-      revision: 0,
+      free_router_models: {
+        models: [{ provider: "openai", sku: "gpt-5.6-luna" }],
+        revision: 0,
+      },
       reason: "Offer free Router calls",
-      confirmation: "update-free-router-models:comma",
+      confirmation: "update-platform-defaults:platform",
     },
   });
   await page.reload();
+  await page.getByRole("tab", { name: "Platform Defaults" }).click();
+  await page.getByRole("button", { name: "Edit Free Router models" }).click();
   await panel.getByRole("button", { name: "Remove gpt-5.6-luna" }).click();
   await expect(saveBar).toContainText("1 unsaved change");
   await saveBar.getByRole("button", { name: "Discard" }).click();
@@ -113,8 +119,9 @@ test("Free Router models saves the edited list after review and reloads it", asy
     "End free Router offer",
     "free models"
   );
-  expect(writes.at(-1)).toMatchObject({ body: { models: [], revision: 1 } });
-  await page.getByRole("button", { name: "Reload", exact: true }).click();
+  expect(writes.at(-1)).toMatchObject({
+    body: { free_router_models: { models: [], revision: 1 } },
+  });
   await expect(panel.getByText("No models are free under this policy.")).toBeVisible();
 });
 
@@ -210,8 +217,12 @@ test("Guest mode creates a guest tenant, then enables and persists the policy", 
     policy.getByRole("spinbutton", { name: "Proof-of-work difficulty (bits)" })
   ).toHaveValue("16");
   await policy.getByRole("button", { name: "Open Free Router models" }).click();
+  await expect(page.getByRole("tab", { name: "Platform Defaults" })).toHaveAttribute(
+    "aria-selected",
+    "true"
+  );
   await expect(
-    page.getByRole("region", { name: "Free Router models", exact: true })
+    page.getByRole("button", { name: "Edit Free Router models" })
   ).toBeVisible();
 });
 
@@ -280,18 +291,22 @@ test("a long Free Router models list scrolls while the save bar stays in view", 
     writes: [],
   });
   await page.setViewportSize({ width: 1280, height: 600 });
-  await page.goto("/?section=free-models");
+  await page.goto("/?section=models-providers&model_tab=defaults");
+  await page.getByRole("button", { name: "Edit Free Router models" }).click();
 
-  const panel = page.getByRole("region", { name: "Free Router models", exact: true });
+  const panel = page.getByRole("dialog", { name: "Free Router models", exact: true });
   const last = panel.getByRole("button", {
     name: "Remove gpt-e2e-model-with-a-long-name-79",
   });
   await last.scrollIntoViewIfNeeded();
   await last.click();
   const saveBar = page.getByRole("region", { name: "Unsaved changes" });
+  await saveBar.scrollIntoViewIfNeeded();
   await expect(saveBar).toBeInViewport();
   await expect(
-    page.getByRole("heading", { name: "Free Router models", level: 1 })
+    page
+      .getByRole("dialog", { name: "Free Router models" })
+      .getByRole("heading", { name: "Free Router models", level: 2 })
   ).toBeInViewport();
 });
 
@@ -2344,16 +2359,87 @@ async function installSignedInAdmin(
       return;
     }
 
-    if (url.pathname === "/v1/comma/admin/billing/free-router-models") {
+    if (url.pathname === "/v1/comma/admin/models/providers") {
+      await fulfillJson(
+        route,
+        {
+          profiles: [
+            {
+              id: "profile-example-with-a-long-identifier",
+              version: "profile-v1",
+              name: "Example Provider for Managed Models",
+              source: "custom",
+              priority: 10,
+              disabled: false,
+              disabled_models: [],
+              connection: {},
+              served_models: ["model-example-with-a-long-identifier"],
+            },
+          ],
+          truncated: false,
+        },
+        200,
+        headers
+      );
+      return;
+    }
+    if (url.pathname === "/v1/comma/admin/models/catalog") {
+      await fulfillJson(
+        route,
+        {
+          data: [
+            {
+              logical_model_id: "model-example-with-a-long-identifier",
+              name: "Example Model with a Long Name",
+              output: ["text"],
+              prices: [
+                {
+                  provider: "example",
+                  component: "input",
+                  meter_unit: "token",
+                  usd_micros_per_unit: "1.25",
+                },
+              ],
+              routes: [],
+            },
+          ],
+          truncated: false,
+        },
+        200,
+        headers
+      );
+      return;
+    }
+    if (url.pathname === "/v1/comma/admin/billing/package-multipliers") {
+      await fulfillJson(route, { data: [] }, 200, headers);
+      return;
+    }
+    if (url.pathname === "/v1/comma/admin/billing/hosted-models") {
+      await fulfillJson(
+        route,
+        { policies: [], preset: { mode: "unrestricted" }, catalog: [] },
+        200,
+        headers
+      );
+      return;
+    }
+    if (url.pathname === "/v1/comma/admin/models/platform-defaults") {
       if (method === "PUT") {
-        const body = request.postDataJSON() as typeof freeRouterPolicy;
+        const body = (
+          request.postDataJSON() as { free_router_models: typeof freeRouterPolicy }
+        ).free_router_models;
         if (body.revision !== freeRouterPolicy.revision) {
           await fulfillJson(route, { error: "billing_policy_conflict" }, 409, headers);
           return;
         }
         freeRouterPolicy = { models: body.models, revision: body.revision + 1 };
       }
-      await fulfillJson(route, freeRouterPolicy, 200, headers);
+      await fulfillJson(
+        route,
+        { tiers: {}, media_defaults: {}, free_router_models: freeRouterPolicy },
+        200,
+        headers
+      );
       return;
     }
 
@@ -2620,5 +2706,44 @@ async function fulfillJson(
     body: JSON.stringify(body),
     headers,
     status,
+  });
+}
+
+for (const width of [1280, 360]) {
+  test(`model controls fit a ${width}px viewport`, async ({ page }) => {
+    await installSignedInAdmin(page, {
+      adminRequestHeaders: [],
+      forbidden: false,
+      writes: [],
+    });
+    await page.setViewportSize({ width, height: 850 });
+    await page.goto("/?section=models-providers");
+    await expect(
+      page.getByRole("heading", { name: "Models & Providers" })
+    ).toBeVisible();
+    for (const tab of ["Providers", "Models & Pricing", "Plans", "Platform Defaults"]) {
+      await page.getByRole("tab", { name: tab }).click();
+      const panel = page.getByRole("tabpanel");
+      await expect(panel).toBeVisible();
+      const bounds = await panel.boundingBox();
+      expect(bounds?.x).toBeGreaterThanOrEqual(0);
+      expect((bounds?.x ?? 0) + (bounds?.width ?? 0)).toBeLessThanOrEqual(width);
+      expect(
+        await panel.evaluate((element) => element.scrollWidth - element.clientWidth)
+      ).toBeLessThanOrEqual(1);
+    }
+    await page.getByRole("button", { name: "Resolution Preview" }).click();
+    const drawer = page.getByRole("dialog", { name: "Resolution Preview" });
+    await expect(drawer.getByRole("button", { name: "Run preview" })).toBeVisible();
+    const heading = drawer.getByRole("heading", { name: "Resolution Preview" });
+    const dimensions = await heading.evaluate(async (element) => {
+      const section = element.closest("section")!;
+      await Promise.all(section.getAnimations().map((animation) => animation.finished));
+      const { left, right } = section.getBoundingClientRect();
+      return { left, right, overflow: section.scrollWidth - section.clientWidth };
+    });
+    expect(dimensions.left).toBeGreaterThanOrEqual(0);
+    expect(dimensions.right).toBeLessThanOrEqual(width);
+    expect(dimensions.overflow).toBeLessThanOrEqual(1);
   });
 }

@@ -339,6 +339,8 @@ pub struct WhiteboardImageOpLayer {
   pub mime_type : String
   pub name : String
   pub size : Int64
+  pub natural_w : Int
+  pub natural_h : Int
 }
 
 ///|
@@ -349,6 +351,8 @@ pub struct WhiteboardImageOpReply {
   pub mime_type : String
   pub name : String
   pub size : Int64
+  pub natural_w : Int
+  pub natural_h : Int
   pub action : String
   pub source_node_id : String
   pub task_conversation_id : String
@@ -362,6 +366,14 @@ pub fn decode_whiteboard_image_op_reply(v : json::Json) -> Result[WhiteboardImag
     Some(json::Json::Int(n)) => n.to_int64()
     _ => 0L
   }
+  let natural_w = match v.get("natural_w") {
+    Some(json::Json::Int(n)) if n > 0L && n <= 65535L => n.to_int()
+    _ => 0
+  }
+  let natural_h = match v.get("natural_h") {
+    Some(json::Json::Int(n)) if n > 0L && n <= 65535L => n.to_int()
+    _ => 0
+  }
   let layers : Array[WhiteboardImageOpLayer] = []
   match v.get("layers") {
     Some(json::Json::Array(xs)) => {
@@ -372,11 +384,21 @@ pub fn decode_whiteboard_image_op_reply(v : json::Json) -> Result[WhiteboardImag
               Some(json::Json::Int(n)) => n.to_int64()
               _ => 0L
             }
+            let lnw = match item.get("natural_w") {
+              Some(json::Json::Int(n)) if n > 0L && n <= 65535L => n.to_int()
+              _ => 0
+            }
+            let lnh = match item.get("natural_h") {
+              Some(json::Json::Int(n)) if n > 0L && n <= 65535L => n.to_int()
+              _ => 0
+            }
             layers.push(WhiteboardImageOpLayer::{
               file_path: fp,
               mime_type: item.get_str("mime_type").unwrap_or("image/png"),
               name: item.get_str("name").unwrap_or(""),
               size: lsize,
+              natural_w: lnw,
+              natural_h: lnh,
             })
           }
           _ => ()
@@ -390,6 +412,8 @@ pub fn decode_whiteboard_image_op_reply(v : json::Json) -> Result[WhiteboardImag
     mime_type: v.get_str("mime_type").unwrap_or(""),
     name: v.get_str("name").unwrap_or(""),
     size,
+    natural_w,
+    natural_h,
     action: v.get_str("action").unwrap_or(""),
     source_node_id: v.get_str("source_node_id").unwrap_or(""),
     task_conversation_id: v.get_str("task_conversation_id").unwrap_or(""),

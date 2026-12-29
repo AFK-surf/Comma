@@ -25,17 +25,7 @@ export const monthFormat = new Intl.DateTimeFormat(language, {
   month: "short",
   timeZone: "UTC",
 });
-const cents = new Intl.NumberFormat(language, {
-  style: "currency",
-  currency: "USD",
-  currencyDisplay: "narrowSymbol",
-});
-const dollars = new Intl.NumberFormat(language, {
-  style: "currency",
-  currency: "USD",
-  currencyDisplay: "narrowSymbol",
-  maximumFractionDigits: 0,
-});
+const credits = new Intl.NumberFormat(language, { maximumFractionDigits: 3 });
 export const percentFormat = new Intl.NumberFormat(language, {
   style: "percent",
   maximumFractionDigits: 0,
@@ -54,8 +44,8 @@ export const tokens = (sum: UsageSum) => sum.input + sum.output;
 export const ratio = (part: number, whole: number) => (whole > 0 ? part / whole : 0);
 
 export function money(value: number) {
-  if (value > 0 && value < 0.01) return `<${cents.format(0.01)}`;
-  return value >= 100 ? dollars.format(value) : cents.format(value);
+  if (value > 0 && value < 0.000001) return "<0.001 credits";
+  return `${credits.format(value * 1_000)} credits`;
 }
 
 /** A sum's cost; `≥` when some of its calls have no price, a dash when none has. */
@@ -185,8 +175,7 @@ export function rangeLabel(daily: Usage["daily"]) {
 export const seriesTotals = ({ series, daily }: UsageBreakdown) =>
   series.map((_, part) => daily.reduce((sum, day) => sum + (day[part] ?? 0), 0));
 
-export const axisLabel = (value: number) =>
-  Number.isInteger(value) ? dollars.format(value) : cents.format(value);
+export const axisLabel = (value: number) => money(value);
 
 /** The gap between the year's first day and the Sunday its week starts on, and its weeks. */
 export function yearGrid({ from, to }: Usage["year"]) {

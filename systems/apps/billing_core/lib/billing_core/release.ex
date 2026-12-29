@@ -19,7 +19,7 @@ defmodule BillingCore.Release do
     :ok
   end
 
-  @doc "Replay pending charges after pricing catalog or metering normalization changes."
+  @doc "Replay pool_window_grant_pending charges and waive legacy unpriced pending rows."
   @spec replay_pending_charges(keyword()) :: [map()]
   def replay_pending_charges(opts \\ []) do
     load_app()
@@ -27,29 +27,11 @@ defmodule BillingCore.Release do
     for repo <- repos() do
       {:ok, summary, _started} =
         Ecto.Migrator.with_repo(repo, fn started_repo ->
-          # PricingBackfill.run/1 only accepts a map; a keyword list would
-          # fall through to the {:error, :missing_state} clause.
+          # PricingBackfill.run/1 only accepts a map.
           opts
           |> Map.new()
           |> Map.put(:repo, started_repo)
           |> BillingCore.Metering.PricingBackfill.run()
-        end)
-
-      summary
-    end
-  end
-
-  @doc "Backfill historical LLM provider/sku data for at most the last seven days."
-  @spec backfill_historical_llm(keyword()) :: [map()]
-  def backfill_historical_llm(opts \\ []) do
-    load_app()
-
-    for repo <- repos() do
-      {:ok, summary, _started} =
-        Ecto.Migrator.with_repo(repo, fn started_repo ->
-          opts
-          |> Keyword.put(:repo, started_repo)
-          |> BillingCore.Metering.HistoricalLLMBackfill.run()
         end)
 
       summary

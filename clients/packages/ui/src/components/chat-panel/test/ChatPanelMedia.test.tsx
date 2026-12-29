@@ -3,7 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { act, fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
 import { useState } from "react";
 import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { testEpoch } from "@comma/test-utils/test-clock";
+import { installUiClock } from "../../../clock";
+import { createVirtualUiClock } from "../../../clock/virtual";
 import {
   ChatPanelAudio,
   ChatPanelFile,
@@ -743,6 +746,91 @@ describe("ChatPanel generated media", () => {
     expect(
       screen.getByRole("button", { name: "Play detached media" })
     ).toBeInTheDocument();
+  });
+
+  describe("a player that waits for its data", () => {
+    let clock: ReturnType<typeof createVirtualUiClock>;
+    let uninstall: () => void;
+    beforeEach(() => {
+      clock = createVirtualUiClock({ start: testEpoch });
+      uninstall = installUiClock(clock);
+      // The browser holds the request until it has the data, as it says with `playing`.
+      vi.spyOn(HTMLMediaElement.prototype, "play").mockReturnValue(
+        new Promise(() => {})
+      );
+      vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined);
+    });
+    afterEach(() => uninstall());
+
+    const show = () => {
+      const { container } = render(<ChatPanelAudio duration={19} src={audioSource} />);
+      return {
+        audio: container.querySelector("audio")!,
+        loads: () => container.querySelector("[data-loading]") !== null,
+        wait: (ms: number) => act(() => clock.advance(ms)),
+      };
+    };
+
+    it("says so on Play, and stops saying so when it plays", () => {
+      const { audio, loads, wait } = show();
+      fireEvent.click(screen.getByRole("button", { name: "Play audio" }));
+      fireEvent.play(audio);
+      fireEvent.waiting(audio);
+      wait(1_000);
+      expect(loads()).toBe(true);
+      // Pressed again, it is stopped.
+      expect(screen.getByRole("button", { name: "Pause audio" })).toBeEnabled();
+      fireEvent.playing(audio);
+      expect(loads()).toBe(false);
+
+      // It runs dry halfway through.
+      fireEvent.waiting(audio);
+      wait(1_000);
+      expect(loads()).toBe(true);
+      fireEvent.click(screen.getByRole("button", { name: "Pause audio" }));
+      expect(loads()).toBe(false);
+      wait(1_000);
+      expect(clock.pending()).toBe(0);
+    });
+
+    it("does not blink for a wait too short to see", () => {
+      const { audio, loads, wait } = show();
+      fireEvent.click(screen.getByRole("button", { name: "Play audio" }));
+      wait(100);
+      expect(loads()).toBe(false);
+      fireEvent.playing(audio);
+      wait(1_000);
+      expect(loads()).toBe(false);
+    });
+  });
+
+  it("offers Play again once its file fails", () => {
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined);
+    const { container } = render(<ChatPanelAudio src={audioSource} />);
+    fireEvent.click(screen.getByRole("button", { name: "Play audio" }));
+    expect(screen.getByRole("button", { name: "Pause audio" })).toBeEnabled();
+    fireEvent.error(container.querySelector("audio")!);
+    expect(screen.getByRole("button", { name: "Play audio" })).toBeEnabled();
+  });
+
+  it("holds on to a Play pressed before the sound's URL was open", () => {
+    // The browser holds the request too, and plays once it has the data.
+    const play = vi
+      .spyOn(HTMLMediaElement.prototype, "play")
+      .mockReturnValue(new Promise(() => {}));
+    const pause = vi
+      .spyOn(HTMLMediaElement.prototype, "pause")
+      .mockImplementation(() => undefined);
+    const { container, rerender } = render(<ChatPanelAudio sourceKey="a" />);
+    const element = container.querySelector("audio");
+    fireEvent.click(screen.getByRole("button", { name: "Play audio" }));
+    expect(play).toHaveBeenCalledTimes(1);
+    pause.mockClear();
+    rerender(<ChatPanelAudio sourceKey="a" src={audioSource} />);
+    expect(container.querySelector("audio")).toBe(element);
+    expect(pause).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Pause audio" })).toBeEnabled();
   });
 
   it("returns to the paused state when the current play request rejects", async () => {

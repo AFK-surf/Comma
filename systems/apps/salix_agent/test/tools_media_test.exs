@@ -26,8 +26,15 @@ defmodule SalixAgent.ToolsMediaTest do
     @impl true
     def transcribe(agent_id, path, opts) do
       owner = SystemsRuntime.fetch_env!(:salix_agent, :tools_media_test_pid)
-      SystemsRuntime.Proc.send(owner, {:audio_transcribe_opts, opts})
-      transcribe(agent_id, path)
+      public_opts = Keyword.delete(opts, :media_billing_context)
+
+      if public_opts != [],
+        do: SystemsRuntime.Proc.send(owner, {:audio_transcribe_opts, public_opts})
+
+      case transcribe(agent_id, path) do
+        {:ok, result} -> {:ok, Map.put(result, :media_job, :exempt)}
+        error -> error
+      end
     end
 
     defp transcribe_result("/uploads/silence.mp4"), do: {:error, :asr_empty_transcript}
@@ -53,6 +60,20 @@ defmodule SalixAgent.ToolsMediaTest do
     end
   end
 
+  defmodule LegacyAudioTranscriber do
+    def transcribe(_agent_id, _path), do: raise("paid audio invoked the two-argument adapter")
+  end
+
+  defmodule BillingAwareAudioTranscriber do
+    def transcribe(_agent_id, _path), do: raise("paid audio invoked the two-argument adapter")
+
+    def transcribe(agent_id, path, opts) do
+      owner = SystemsRuntime.fetch_env!(:salix_agent, :tools_media_test_pid)
+      SystemsRuntime.Proc.send(owner, {:paid_audio, agent_id, path, opts[:media_billing_context]})
+      {:ok, %{transcript: "words", duration_seconds: 1, chunks: []}}
+    end
+  end
+
   defmodule MockResolver do
     @behaviour SalixAgent.MediaResolver
 
@@ -61,6 +82,19 @@ defmodule SalixAgent.ToolsMediaTest do
     @impl true
     def resolve(_agent_id),
       do: {:ok, SystemsRuntime.PersistentTerm.get({__MODULE__, :config}, nil)}
+  end
+
+  defmodule MediaPolicy do
+    @behaviour SalixAgent.HostedModelPolicy
+
+    @impl true
+    def policy("media-test-account") do
+      {:ok, %{"mode" => "allowlist", "models" => ["gpt-6.1-terra"], "families" => []}}
+    end
+
+    def get(_group_id, _tenant_id) do
+      {:ok, %{"billing_owner" => %{"billing_account_id" => "media-test-account"}}}
+    end
   end
 
   defmodule MockMedia do
@@ -135,12 +169,17 @@ defmodule SalixAgent.ToolsMediaTest do
 
     MockResolver.set(%{
       "image_config" => %{
-        "provider" => "legacy",
+        "provider" => "openai",
+        "credential_scope" => "tenant",
         "model" => "mock-image",
-        "provider_config" => %{"base_url" => "http://127.0.0.1:#{port}", "api_key" => "test-key"}
+        "provider_config" => %{
+          "base_url" => "http://127.0.0.1:#{port}/v1",
+          "api_key" => "test-key"
+        }
       },
       "video_config" => %{
         "provider" => "legacy",
+        "credential_scope" => "tenant",
         "model" => "mock-video",
         "provider_config" => %{"base_url" => "http://127.0.0.1:#{port}", "api_key" => "test-key"}
       }
@@ -157,7 +196,7 @@ defmodule SalixAgent.ToolsMediaTest do
     end)
 
     agent = SalixAgent.TestSupport.new_agent_id()
-    {:ok, agent: agent, ctx: %{agent_id: agent}}
+    {:ok, agent: agent, ctx: %{agent_id: agent}, port: port}
   end
 
   describe "image.generate" do
@@ -188,6 +227,120 @@ defmodule SalixAgent.ToolsMediaTest do
       assert "[Generated image available at: https://cdn/img-1.png]" =
                Media.generate_image(%{"prompt" => "a red fox"}, ctx)
     end
+
+    test "defs set extended auto_wait_seconds for image and video generation" do
+      waits =
+        Map.new(Media.defs(), fn
+          {name, _desc, _fun, wait} -> {name, wait}
+          {name, _desc, _fun, wait, _opts} -> {name, wait}
+        end)
+
+      assert waits["image.generate"] == 60
+      assert waits["video.generate"] == 120
+    end
+
+    test "maps 400 errors to closed local messages without echoing upstream text and keeps 401/quota masked",
+         %{ctx: ctx} do
+      MockMedia.set(
+        "/v1/images/generations",
+        %{
+          "error" => %{
+            "code" => "invalid_value",
+            "param" => "size",
+            "message" => "Invalid size 512x512 for sk-proj-secret123456"
+          }
+        },
+        400
+      )
+
+      err =
+        assert_raise RuntimeError, fn ->
+          Media.generate_image(%{"prompt" => "a red fox"}, ctx)
+        end
+
+      assert err.message =~ "invalid image dimensions or aspect ratio (HTTP 400)"
+      refute err.message =~ "sk-proj-secret123456"
+      refute err.message =~ "512x512"
+
+      MockMedia.set(
+        "/v1/images/generations",
+        %{
+          "error" => %{
+            "code" => "insufficient_quota",
+            "message" => "Account org-secret exceeded billing limit"
+          }
+        },
+        400
+      )
+
+      err_quota =
+        assert_raise RuntimeError, fn ->
+          Media.generate_image(%{"prompt" => "a red fox"}, ctx)
+        end
+
+      assert err_quota.message == "image generation failed"
+
+      MockMedia.set(
+        "/v1/images/generations",
+        %{"error" => %{"message" => "Incorrect API key provided: sk-proj-secret123456"}},
+        401
+      )
+
+      err401 =
+        assert_raise RuntimeError, fn ->
+          Media.generate_image(%{"prompt" => "a red fox"}, ctx)
+        end
+
+      assert err401.message == "image generation failed"
+    end
+  end
+
+  test "platform media requires allowance membership and tenant credentials pass through",
+       %{ctx: ctx, port: port} do
+    for key <- [:hosted_model_policy_mod, :group_context_mod] do
+      previous = SystemsRuntime.get_env(:salix_agent, key)
+      on_exit(fn -> restore_env(key, previous) end)
+      SystemsRuntime.put_env(:salix_agent, key, MediaPolicy)
+    end
+
+    config = %{
+      "provider" => "openai",
+      "model" => "gpt-6.1-terra",
+      "provider_config" => %{"base_url" => "http://127.0.0.1:#{port}/v1", "api_key" => "test-key"}
+    }
+
+    args = %{"prompt" => "a red fox"}
+    denied = Map.put(config, "model", "gpt-image-2")
+    MockResolver.set(%{"image_config" => denied, "video_config" => denied})
+
+    assert_raise RuntimeError, ~r/image generation is not included/, fn ->
+      Media.generate_image(args, ctx)
+    end
+
+    assert_raise RuntimeError, ~r/video generation is not included/, fn ->
+      Media.generate_video(args, ctx)
+    end
+
+    assert MockMedia.last_path() == nil
+
+    MockMedia.set("/v1/images/generations", %{
+      "data" => [%{"url" => "https://example.test/fox.png"}]
+    })
+
+    MockResolver.set(%{"image_config" => config})
+
+    assert_raise RuntimeError, ~r/platform image billing is unavailable/, fn ->
+      Media.generate_image(args, ctx)
+    end
+
+    assert MockMedia.last_path() == nil
+
+    MockResolver.set(%{"image_config" => Map.put(denied, "credential_scope", "tenant")})
+
+    assert Media.generate_image(args, ctx) ==
+             "[Generated image available at: https://example.test/fox.png]"
+
+    assert MockMedia.last_request()["model"] == "gpt-image-2"
   end
 
   defp restore_env(key, nil), do: SystemsRuntime.delete_env(:salix_agent, key)
@@ -201,18 +354,39 @@ defmodule SalixAgent.ToolsMediaTest do
   end
 
   describe "video.generate" do
-    test "a url-only response returns the URL as text with no events", %{ctx: ctx} do
-      MockMedia.set("/v1/videos/generations", %{"video" => %{"url" => "https://cdn/clip-1.mp4"}})
+    test "does not call a platform provider when billing is unavailable", %{ctx: ctx} do
+      {:ok, config} = MockResolver.resolve(ctx.agent_id)
+      MockResolver.set(update_in(config, ["video_config"], &Map.delete(&1, "credential_scope")))
 
-      assert "[Generated video available at: https://cdn/clip-1.mp4]" =
-               Media.generate_video(%{"prompt" => "waves at dusk"}, ctx)
+      assert_raise RuntimeError, ~r/platform video billing is unavailable/, fn ->
+        Media.generate_video(%{"prompt" => "waves at dusk"}, ctx)
+      end
 
-      assert MockMedia.last_path() == "/v1/videos/generations"
-      assert MockMedia.last_request()["prompt"] == "waves at dusk"
+      assert MockMedia.last_path() == nil
     end
   end
 
   describe "audio.transcribe" do
+    test "requires the billing-aware adapter and rejects success with no billing result", %{
+      agent: agent,
+      ctx: ctx
+    } do
+      path = "/uploads/interview.m4a"
+      SystemsRuntime.put_env(:salix_agent, :audio_transcriber_mod, LegacyAudioTranscriber)
+
+      assert {:error, {:asr_billing, :unsupported_transcriber}} =
+               SalixAgent.AudioTranscriber.transcribe(agent, path, media_billing_context: ctx)
+
+      SystemsRuntime.put_env(:salix_agent, :audio_transcriber_mod, BillingAwareAudioTranscriber)
+
+      assert_raise RuntimeError, ~r/did not return a billing result/, fn ->
+        Media.transcribe_audio(%{"path" => path, "output_path" => "/transcript.txt"}, ctx)
+      end
+
+      assert_received {:paid_audio, ^agent, ^path, ^ctx}
+      assert {:error, :not_found} = AgentWorkspace.read(agent, "/transcript.txt")
+    end
+
     test "uses the current agent scope and writes the complete transcript to VFS", %{
       agent: agent,
       ctx: ctx
@@ -386,6 +560,113 @@ defmodule SalixAgent.ToolsMediaTest do
                    end
 
       assert_received {:asr_failed, %{operation: "audio_transcribe", reason: "timeout"}}
+    end
+  end
+
+  describe "proactive image billing gate" do
+    test "blocks unapproved tenant subscription pools during background proactive_handoff turns while allowing platform, opted-in, and human turns",
+         %{ctx: ctx} do
+      base_url = SystemsRuntime.get_env(:salix_media, :base_url)
+      tenant_id = SalixStore.Ids.new_tenant_id()
+
+      tenant_codex_cfg = %{
+        "provider" => "openai",
+        "model" => "gpt-image-2",
+        "credential_scope" => "tenant",
+        "provider_config" => %{"account_pool" => "codex"},
+        "account_pool_tenant" => tenant_id
+      }
+
+      MockResolver.set(%{"image_config" => tenant_codex_cfg})
+
+      proactive_ctx =
+        Map.put(ctx, :trusted_origins, [
+          %{
+            "provider" => "internal",
+            "source_actor_type" => "system",
+            "proactive_handoff" => true
+          }
+        ])
+
+      assert_raise RuntimeError,
+                   ~r/proactive image generation is not enabled for tenant subscription pools/,
+                   fn ->
+                     Media.generate_image(%{"prompt" => "Warm birthday card"}, proactive_ctx)
+                   end
+
+      # Platform credentials remain allowed on background proactive handoff turns.
+      MockResolver.set(%{
+        "image_config" => %{
+          "provider" => "legacy",
+          "model" => "mock-image",
+          "credential_scope" => "platform",
+          "provider_config" => %{
+            "base_url" => base_url,
+            "api_key" => "test-key"
+          }
+        }
+      })
+
+      MockMedia.set("/v1/images/generations", %{
+        "data" => [%{"url" => "https://cdn.example.test/birthday-card.jpg"}]
+      })
+
+      assert_raise RuntimeError, ~r/platform image billing is unavailable/, fn ->
+        Media.generate_image(%{"prompt" => "Warm birthday card"}, proactive_ctx)
+      end
+
+      # Server-sealed proactive_image_allowed on trusted_origin also permits generation,
+      # and a real human user origin in the batch is never blocked.
+      tenant_http_cfg = %{
+        "provider" => "openai",
+        "model" => "gpt-image-1",
+        "credential_scope" => "tenant",
+        "provider_config" => %{
+          "base_url" => base_url,
+          "api_key" => "test-key"
+        }
+      }
+
+      MockMedia.set("/images/generations", %{
+        "data" => [%{"url" => "https://cdn.example.test/birthday-card.jpg"}]
+      })
+
+      MockResolver.set(%{"image_config" => tenant_http_cfg})
+
+      assert_raise RuntimeError,
+                   ~r/proactive image generation is not enabled for tenant subscription pools/,
+                   fn ->
+                     Media.generate_image(%{"prompt" => "Warm birthday card"}, proactive_ctx)
+                   end
+
+      approved_origin_ctx =
+        Map.put(ctx, :trusted_origins, [
+          %{
+            "provider" => "internal",
+            "source_actor_type" => "system",
+            "proactive_handoff" => true,
+            "proactive_image_allowed" => true
+          }
+        ])
+
+      assert "[Generated image available at: https://cdn.example.test/birthday-card.jpg]" ==
+               Media.generate_image(%{"prompt" => "Warm birthday card"}, approved_origin_ctx)
+
+      human_batched_ctx =
+        Map.put(ctx, :trusted_origins, [
+          %{
+            "provider" => "internal",
+            "source_actor_type" => "system",
+            "proactive_handoff" => true
+          },
+          %{
+            "provider" => "internal",
+            "source_actor_type" => "user"
+          }
+        ])
+
+      assert "[Generated image available at: https://cdn.example.test/birthday-card.jpg]" ==
+               Media.generate_image(%{"prompt" => "Draw me a birthday card"}, human_batched_ctx)
     end
   end
 end

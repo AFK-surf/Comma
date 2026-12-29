@@ -1,0 +1,333 @@
+// Changing files: `fs.put`, `fs.write`, `fs.mkdir`, `fs.remove`, `fs.rename`, `fs.copy`, `fs.symlink`, `fs.chmod`
+// and `fs.link`.
+
+import "base_codec"
+import "crypto_accel"
+import "fs"
+import "ioerr"
+import "os"
+import "rand"
+
+/// `path`'s parent as Rust's `Path::parent` gives it ("" for a bare name, none at a root).
+pub fn parent_of(path : String) -> Option[String] {
+  let b = path.to_bytes()
+  let mut end = b.length()
+  while end > 1 && is_sep_byte(b[end - 1].to_int()) {
+    end = end - 1
+  }
+  if end == 0 || (end == 1 && is_sep_byte(b[0].to_int())) {
+    return None
+  }
+  let mut i = end - 1
+  while i >= 0 && !is_sep_byte(b[i].to_int()) {
+    i = i - 1
+  }
+  if i < 0 {
+    return Some("")
+  }
+  let mut cut = i
+  while cut > 0 && is_sep_byte(b[cut - 1].to_int()) {
+    cut = cut - 1
+  }
+  if cut == 0 {
+    return Some(b.slice(0, 1).to_string())
+  }
+  Some(b.slice(0, cut).to_string())
+}
+
+fn is_sep_byte(c : Int) -> Bool {
+  c == 47 || (is_win() && c == 92)
+}
+
+/// Errors a directory's fsync may give where it means nothing (read-only, unsupported, not ours): ignored once
+/// the rename it follows is done; real storage errors (EIO, ENOSPC, EDQUOT) still fail.
+fn sync_ignorable(e : ioerr::IoError) -> Bool {
+  let c = e.code
+  if c == 22 || c == 30 || c == 9 || c == 1 || c == 13 {
+    return true
+  }
+  if os::os_name() == "macos" || os::os_name() == "ios" {
+    c == 45 || c == 102 || c == 78
+  } else {
+    c == 95 || c == 38
+  }
+}
+
+/// `path`'s directory fsynced so a rename into it survives power loss (Unix; nothing elsewhere).
+pub fn sync_parent_dir(w : World, path : String) -> Result[Unit, String] {
+  if is_win() {
+    return Ok(())
+  }
+  let dir = match parent_of(path) {
+    Some(p) => if p.length() == 0 { "." } else { p }
+    None => "."
+  }
+  match fs::sync_dir(w, dir) {
+    Ok(_) => Ok(())
+    Err(e) => if sync_ignorable(e) { Ok(()) } else { Err(ioe(e)) }
+  }
+}
+
+fn write_fully(w : World, f : fs::File, at : Int64, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let mut off = 0
+  while off < data.length() {
+    let part = if off == 0 { data } else { data.slice(off, data.length()) }
+    let n = fs::write_at(w, f, at + off.to_int64(), part)?
+    if n <= 0 {
+      return Err(ioerr::new(ioerr::ErrorKind::Other, "failed to write whole buffer"))
+    }
+    off = off + n
+  }
+  Ok(())
+}
+
+/// `bytes` written into the file at `path`: at `offset` (none: appended), made where it is not (`exclusive`:
+/// refused where it is), never through a link (`nofollow`), cut to what ends there (`truncate`), synced (`sync`);
+/// a regular file only. {size}: how long it is then.
+pub fn op_put(w : World, a : base_codec::Json, bytes : Option[Bytes]) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let input = bytes.unwrap_or(Bytes::new(0))
+  let offset = match u64_arg(a, "offset") {
+    U64::Missing => None
+    U64::Int(n) => Some(n)
+    _ => return Err("offset must be an unsigned integer within 0..=9223372036854775807")
+  }
+  let exclusive = bool_or(a, "exclusive", false)
+  let nofollow = bool_or(a, "nofollow", false)
+  let truncate = bool_or(a, "truncate", false)
+  let sync = bool_or(a, "sync", false)
+  let mode = optional_mode(a)?.unwrap_or(438)
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    create: !exclusive,
+    create_new: exclusive,
+    mode,
+    nofollow,
+    nonblock: nofollow && !is_win(),
+  }
+  let f = match fs::open(w, path, opts) {
+    Ok(f) => f
+    Err(e) => return Err(ioe(e))
+  }
+  let done = put_into(w, f, input, offset, truncate, sync)
+  let _ = fs::close(w, f)
+  let size = done?
+  Ok(base_codec::json_obj([("size", jint(size))]))
+}
+
+fn put_into(w : World, f : fs::File, input : Bytes, offset : Option[Int64], truncate : Bool, sync : Bool) -> Result[Int64, String] {
+  let m = match fs::file_metadata(w, f) {
+    Ok(m) => m
+    Err(e) => return Err(ioe(e))
+  }
+  if m.kind != fs::FileKind::File {
+    return Err("only regular files can be transferred")
+  }
+  let at = match offset {
+    Some(at) => at
+    None => m.size
+  }
+  match write_fully(w, f, at, input) {
+    Ok(_) => ()
+    Err(e) => return Err(ioe(e))
+  }
+  let end = at + input.length().to_int64()
+  if truncate {
+    match fs::set_len(w, f, end) {
+      Ok(_) => ()
+      Err(e) => return Err(ioe(e))
+    }
+  }
+  if sync {
+    match fs::sync(w, f) {
+      Ok(_) => ()
+      Err(e) => return Err(ioe(e))
+    }
+  }
+  match fs::file_metadata(w, f) {
+    Ok(m2) => Ok(m2.size)
+    Err(e) => Err(ioe(e))
+  }
+}
+
+/// `tmp` made exclusively (`mode` applied where given), `bytes` written and synced; removed again only where it was
+/// made here and a later step failed.
+pub fn write_temp_exclusive(w : World, tmp : String, bytes : Bytes, mode : Option[Int]) -> Result[Unit, ioerr::IoError] {
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    create_new: true,
+    mode: mode.unwrap_or(438),
+  }
+  let f = fs::open(w, tmp, opts)?
+  let res = temp_body(w, f, bytes, mode)
+  let closed = fs::close(w, f)
+  match res {
+    Err(e) => {
+      let _ = fs::remove_file(w, tmp)
+      Err(e)
+    }
+    Ok(_) =>
+    match closed {
+      Err(e) => {
+        let _ = fs::remove_file(w, tmp)
+        Err(e)
+      }
+      Ok(_) => Ok(())
+    }
+  }
+}
+
+fn temp_body(w : World, f : fs::File, bytes : Bytes, mode : Option[Int]) -> Result[Unit, ioerr::IoError] {
+  match mode {
+    Some(m) => if !is_win() {
+      fs::file_set_permissions(w, f, m)?
+    }
+    None => ()
+  }
+  write_fully(w, f, 0L, bytes)?
+  fs::sync(w, f)
+}
+
+/// `text` (zstd's frame of it with `zstd`) as a whole file at `path`: written beside it, synced, renamed into place,
+/// its folders made, its directory synced (`syncDir`, default true). {sha256, size} of the bytes written.
+pub fn op_write(w : World, z : Codec, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let text = str_of(a, "text")?
+  let mode = optional_mode(a)?
+  let sync_dir = optional_bool(a, "syncDir", true)?
+  let bytes = if bool_or(a, "zstd", false) { (z.compress)(text.to_bytes())? } else { text.to_bytes() }
+  match parent_of(path) {
+    Some(dir) => if dir.length() > 0 {
+      match fs::create_dir_all(w, dir) {
+        Ok(_) => ()
+        Err(e) => return Err(ioe(e))
+      }
+    }
+    None => ()
+  }
+  let random = match rand::random_hex(w, 4) {
+    Ok(h) => h
+    Err(e) => return Err(ioe(e))
+  }
+  let tmp = path + "." + os::pid(w).to_string() + "." + random + ".tmp"
+  match write_temp_exclusive(w, tmp, bytes, mode) {
+    Ok(_) => ()
+    Err(e) => return Err(ioe(e))
+  }
+  match fs::rename(w, tmp, path) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::remove_file(w, tmp)
+      return Err(ioe(e))
+    }
+  }
+  if sync_dir {
+    sync_parent_dir(w, path)?
+  }
+  Ok(base_codec::json_obj([("sha256", jstr(hex(crypto_accel::sha256(bytes)))), ("size", jint(bytes.length().to_int64()))]))
+}
+
+/// A folder made; with `recursive` (default true) its parents too, else one already there is refused as Node says it.
+pub fn op_mkdir(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  if bool_or(a, "recursive", true) {
+    match fs::create_dir_all(w, path) {
+      Ok(_) => Ok(base_codec::Json::Null)
+      Err(e) => Err(ioe(e))
+    }
+  } else {
+    let exists = "EEXIST: file already exists, mkdir '" + path + "'"
+    match fs::create_dir(w, path) {
+      Ok(true) => Ok(base_codec::Json::Null)
+      Ok(false) => Err(exists)
+      Err(e) => if ioerr::is_already_exists(e) { Err(exists) } else { Err(ioe(e)) }
+    }
+  }
+}
+
+/// What is at `path` let go (a folder with all it holds with `recursive`); nothing there is no failure.
+pub fn op_remove(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let recursive = bool_or(a, "recursive", false)
+  let m = match fs::lstat(w, path) {
+    Ok(m) => m
+    Err(e) => return if ioerr::is_not_found(e) { Ok(base_codec::Json::Null) } else { Err(ioe(e)) }
+  }
+  let gone = if m.kind == fs::FileKind::Dir {
+    if recursive { fs::remove_all(w, path) } else { fs::remove_dir(w, path) }
+  } else {
+    fs::remove_file(w, path)
+  }
+  match gone {
+    Ok(_) => Ok(base_codec::Json::Null)
+    Err(e) => Err(ioe(e))
+  }
+}
+
+/// `from` renamed to `to`, the directories synced with `syncDir` (default false).
+pub fn op_rename(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let from = str_of(a, "from")?
+  let to = str_of(a, "to")?
+  let sync_dir = optional_bool(a, "syncDir", false)?
+  match fs::rename(w, from, to) {
+    Ok(_) => ()
+    Err(e) => return Err(ioe(e))
+  }
+  if sync_dir {
+    sync_parent_dir(w, to)?
+    if parent_of(from) != parent_of(to) {
+      sync_parent_dir(w, from)?
+    }
+  }
+  Ok(base_codec::Json::Null)
+}
+
+pub fn op_copy(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let from = str_of(a, "from")?
+  let to = str_of(a, "to")?
+  match fs::copy_file(w, from, to) {
+    Ok(_) => Ok(base_codec::Json::Null)
+    Err(e) => Err(ioe(e))
+  }
+}
+
+/// A symbolic link at `path` naming `target`. (On Windows std/fs makes a directory link where `target` is a
+/// directory there, as Go's `os.Symlink` does, where the shell made a file link whatever it named.)
+pub fn op_symlink(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let target = str_of(a, "target")?
+  let path = str_of(a, "path")?
+  match fs::symlink(w, target, path) {
+    Ok(_) => Ok(base_codec::Json::Null)
+    Err(e) => Err(ioe(e))
+  }
+}
+
+/// The permission bits of `path` set to `mode`; nothing where the system has none.
+pub fn op_chmod(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  if is_win() {
+    return Ok(base_codec::Json::Null)
+  }
+  let mode = match u64_of(a, "mode") {
+    Some(m) => m
+    None => return Err("mode is required")
+  }
+  let path = str_of(a, "path")?
+  match fs::set_permissions(w, path, (mode & 4294967295L).to_int()) {
+    Ok(_) => Ok(base_codec::Json::Null)
+    Err(e) => Err(ioe(e))
+  }
+}
+
+/// A hard link `to` of `from`: false where `to` is there already, true once made.
+pub fn op_link(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let from = str_of(a, "from")?
+  let to = str_of(a, "to")?
+  match fs::hard_link(w, from, to) {
+    Ok(_) => Ok(base_codec::Json::Bool(true))
+    Err(e) => if ioerr::is_already_exists(e) { Ok(base_codec::Json::Bool(false)) } else { Err(ioe(e)) }
+  }
+}

@@ -157,6 +157,8 @@ data class TaskSummary(
     val latestAgentText: String? = null,
     /** The Comma App linked to this build Task, when active and visible to the member. */
     val miniApp: TaskMiniApp? = null,
+    /** True when this Task's primary deliverable is generating or editing an image. */
+    val imageGeneration: Boolean = false,
 ) {
     val isArchived: Boolean get() = bucket == TaskStatusBucket.ARCHIVED || archivedAt > 0
 

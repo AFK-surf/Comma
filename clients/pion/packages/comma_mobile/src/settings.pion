@@ -145,15 +145,6 @@ fn ios_switch(parent : view::View, on : () -> Bool) -> view::View {
 /// Settings in `parent` for `m`, `nav` holding its stack (its pages pushed over it).
 pub fn settings_page(parent : view::View, m : comma_app_state::AppModel, nav : MobileNav) -> Unit {
   let top_of = fn() { let p = nav.settings_path.get(); if p.length() == 0 { None } else { Some(p[p.length() - 1]) } }
-  // (a category shown is the model's Settings category, so the bridge reads its area from the core; none, closed)
-  parent.reacts(fn() { match top_of() { Some(SettingsPage::Category(t)) => Some(t); _ => None } }, fn(want : Option[comma_app_state::SettingsTab]) {
-    if signals::untracked(fn() { m.settings.get() }) != want {
-      match want {
-        Some(t) => m.act(comma_app_state::AppAction::OpenSettings(t))
-        None => m.act(comma_app_state::AppAction::CloseSettings)
-      }
-    }
-  })
   // (a page pushed slides in from the trailing edge over the list on the iOS drawer curve, the list moving back a
   // third of the way and dimming under it; back, the same way out: UINavigationController's push and pop)
   let pushed = fn() { top_of() != None }
@@ -299,7 +290,15 @@ fn category_page(holder : view::View, m : comma_app_state::AppModel, nav : Mobil
     let _ = page_shell(p, fn() { title }, fn(body : view::View) {
       let _ = body.padding(view::Live::Is((grouped_margin, comma_tokens::space_md, grouped_margin, settings_gap)))
       comma_app::settings_category(body, m, tab, layer)
-    }, leading=fn(l : view::View) { let _ = back_button(l, fn() { let _ = nav.pop() }) }, label=title)
+    }, leading=fn(l : view::View) {
+      let _ = back_button(l, fn() {
+        if tab == .UsageBilling && comma_app::settings_subpage_now(tab) is Some(_) {
+          let _ = comma_app::settings_pop_subpage()
+        } else {
+          let _ = nav.pop()
+        }
+      })
+    }, label=title)
   })
 }
 

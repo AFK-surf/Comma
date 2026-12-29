@@ -6,8 +6,7 @@ export type AdminSection =
   | "compute"
   | "cmft"
   | "billing"
-  | "free-models"
-  | "hosted-models"
+  | "models-providers"
   | "guest"
   | "audit";
 
@@ -22,18 +21,20 @@ const viewParams = [
   "cmft_tab",
   "cmft_org",
   "project",
+  "model_tab",
 ];
 
 export function adminSectionFromSearch(search: string): AdminSection {
   const section = new URLSearchParams(search).get(sectionParam);
+  if (section === "free-models" || section === "hosted-models")
+    return "models-providers";
   return section === "overview" ||
     section === "organizations" ||
     section === "oauth" ||
     section === "compute" ||
     section === "cmft" ||
     section === "billing" ||
-    section === "free-models" ||
-    section === "hosted-models" ||
+    section === "models-providers" ||
     section === "guest" ||
     section === "audit"
     ? section

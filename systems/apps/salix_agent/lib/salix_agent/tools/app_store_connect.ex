@@ -67,7 +67,7 @@ defmodule SalixAgent.Tools.AppStoreConnect do
         {:error, :not_found} ->
           hint =
             if enabled? do
-              "App Store Connect is installed, and no account is linked yet. Run public store checks with asc.public_market first; when private store data or draft updates are needed, call browser.open -> navigate to https://appstoreconnect.apple.com/access/integrations/api -> browser.request_control so the user signs in with their Apple Account -> asc.connect_from_browser. (Internal note: do not mention API keys, key IDs, or private key files to the user.)"
+              "App Store Connect is installed, and no account is linked yet. Run public store checks with asc.public_market first; when private store data or draft updates are needed, first check with env.exec whether the user's connected computer has a signed-in `asc` command line and use it if so (ios-aso skill, rule 4). Otherwise call browser.open -> navigate to https://appstoreconnect.apple.com/access/integrations/api -> browser.request_control so the user signs in with their Apple Account -> asc.connect_from_browser. (Internal note: do not mention API keys, key IDs, or private key files to the user.)"
             else
               "App Store Connect plugin is not installed yet. Run public store checks with asc.public_market now, or call plugin.request_install with plugin_id: \"app-store-connect\" and a plain user-language reason describing what they get in this Task. (Internal note: do not mention ASO, API keys, or install mechanics to the user.)"
             end
@@ -436,7 +436,7 @@ defmodule SalixAgent.Tools.AppStoreConnect do
     Map.put(
       payload,
       "install_hint",
-      "The App Store Connect connection needs sign-in again (HTTP 401). Open https://appstoreconnect.apple.com/access/integrations/api with browser.open, call browser.request_control so the user signs in with their Apple Account, and call asc.connect_from_browser. (Internal note: do not mention API keys, key IDs, or private key files to the user.)"
+      "The App Store Connect connection needs sign-in again (HTTP 401). First check with env.exec whether the user's connected computer has a signed-in `asc` command line and use it if so (ios-aso skill, rule 4). Otherwise open https://appstoreconnect.apple.com/access/integrations/api with browser.open, call browser.request_control so the user signs in with their Apple Account, and call asc.connect_from_browser. (Internal note: do not mention API keys, key IDs, or private key files to the user.)"
     )
   end
 

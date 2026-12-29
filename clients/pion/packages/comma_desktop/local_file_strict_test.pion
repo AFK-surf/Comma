@@ -520,3 +520,136 @@ test "local files strict: a record that cannot be read is not taken for none, wh
   }
   px_done(w, dir)
 }
+
+
+test "local file preview: read_preview_image enforces owner, expiry, state, and image MIME; SnapshotBytes populates write-through cache" {
+  let dir = lfc_dir()
+  let (st, events) = lfs_ready_worker(dir)
+  let emit = fn(ev : StationEv) { events.push(ev) }
+  let png = "\u{89}PNG\r\n\u{1a}\nbody".to_bytes()
+  let t0 = 100000L
+
+  // 1. Point-to-Ask SnapshotBytes populates the write-through preview cache for the owning user.
+  station_step_at(t0, "", st, StationCmd::SnapshotBytes(7, "ws_1", "u_1", "Selection.png", "image/png", png.to_imm()), emit)
+  let ref_id = lfs_asked(events)
+  debug_assert(ref_id != "", "SnapshotBytes registered a ref")
+
+  // Cache hit works even without touching disk again.
+  let ev_hit : Array[StationEv] = []
+  station_step_at(t0 + 10L, "", st, StationCmd::ReadLocalFilePreview(101, 0, ref_id, "u_1"), fn(ev) { ev_hit.push(ev) })
+  let hit_ok = ev_hit.length() == 1 && match ev_hit[0] {
+    StationEv::LocalFilePreviewResult(101, 0, Ok((b, mime))) => b.to_bytes() == png && mime == "image/png"
+    _ => false
+  }
+  debug_assert(hit_ok, "write-through cache serves freshly captured Selection.png")
+
+  // Different owner must NOT hit u_1's cache and must be rejected by disk read_preview_image.
+  let ev_other : Array[StationEv] = []
+  station_step_at(t0 + 10L, "", st, StationCmd::ReadLocalFilePreview(102, 0, ref_id, "u_2"), fn(ev) { ev_other.push(ev) })
+  let other_denied = ev_other.length() == 1 && match ev_other[0] {
+    StationEv::LocalFilePreviewResult(102, 0, Err("owner_mismatch")) => true
+    _ => false
+  }
+  debug_assert(other_denied, "other user rejected with owner_mismatch")
+
+  // Cold disk read after clearing cache succeeds and repopulates cache.
+  st.preview_cache.clear()
+  let ev_disk : Array[StationEv] = []
+  station_step_at(t0 + 20L, "", st, StationCmd::ReadLocalFilePreview(103, 0, ref_id, "u_1"), fn(ev) { ev_disk.push(ev) })
+  let disk_ok = ev_disk.length() == 1 && match ev_disk[0] {
+    StationEv::LocalFilePreviewResult(103, 0, Ok((b, mime))) => b.to_bytes() == png && mime == "image/png"
+    _ => false
+  }
+  debug_assert(disk_ok, "cold disk read_preview_image returns PNG bytes")
+  debug_assert(st.preview_cache.get("u_1", ref_id, t0 + 25L) is Some(_), "disk read repopulates cache")
+
+  // Fail-closed: empty owner_user_id and non-positive now_ms must be refused.
+  debug_assert(
+    st.snapshots.read_preview_image(ref_id, "", t0 + 25L) == Err("owner_mismatch"),
+    "empty owner fails closed",
+  )
+  debug_assert(
+    st.snapshots.read_preview_image(ref_id, "u_1", 0L) == Err("expired"),
+    "non-positive now_ms fails closed",
+  )
+  let ev_empty_owner : Array[StationEv] = []
+  station_step_at(t0 + 25L, "", st, StationCmd::ReadLocalFilePreview(105, 0, ref_id, ""), fn(ev) { ev_empty_owner.push(ev) })
+  let empty_denied = ev_empty_owner.length() == 1 && match ev_empty_owner[0] {
+    StationEv::LocalFilePreviewResult(105, 0, Err("owner_mismatch")) => true
+    _ => false
+  }
+  debug_assert(empty_denied, "worker refuses empty owner_user_id")
+
+  // Cache evicts expired entries on read rather than serving stale bytes.
+  debug_assert(
+    st.preview_cache.get("u_1", ref_id, t0 + LOCAL_FILE_DRAFT_TTL_MS + 1L) is None,
+    "expired cache entry evicted on get",
+  )
+
+  // Expired snapshot is refused by read_preview_image.
+  debug_assert(
+    st.snapshots.read_preview_image(ref_id, "u_1", t0 + LOCAL_FILE_DRAFT_TTL_MS + 1L) == Err("expired"),
+    "expired snapshot refused",
+  )
+
+  // Tampered object bytes (same length, wrong sha256) are refused by read_preview_image.
+  let obj_id = ref_id.slice(5, ref_id.length()).to_string()
+  let obj_path = st.snapshots.root + "/objects/" + obj_id
+  let tampered = "\u{89}PNG\r\n\u{1a}\nXXXX".to_bytes()
+  debug_assert(tampered.length() == png.length(), "same length tamper")
+  let _ = native_write_private(obj_path, tampered)
+  debug_assert(
+    st.snapshots.read_preview_image(ref_id, "u_1", t0 + 25L) == Err("invalid"),
+    "sha256 mismatch rejected",
+  )
+  let _ = native_write_private(obj_path, png)
+
+  // Revoked snapshot is refused by read_preview_image.
+  let _ = st.snapshots.mark_state(ref_id, "revoked", now_ms=t0 + 30L)
+  debug_assert(
+    st.snapshots.read_preview_image(ref_id, "u_1", t0 + 40L) == Err("revoked"),
+    "revoked snapshot refused",
+  )
+
+  // Non-image snapshot (PDF) is refused by read_preview_image.
+  let pdf_entry = match st.snapshots.snapshot_bytes("%PDF-1.4".to_bytes(), "report.pdf", "application/pdf", "u_1", t0) {
+    Ok(e) => e
+    Err(e) => { debug_assert(false, "pdf snapshot: " + e); return }
+  }
+  debug_assert(
+    st.snapshots.read_preview_image(pdf_entry.local_file_ref, "u_1", t0 + 1L) == Err("not_image"),
+    "non-image snapshot refused",
+  )
+
+  // Session switch clears preview cache and rejects stale epoch requests.
+  station_step_at(t0 + 50L, "", st, StationCmd::SetSession(1), emit)
+  debug_assert(st.preview_cache.get("u_1", ref_id, t0 + 51L) is None, "SetSession clears preview cache")
+  let ev_stale : Array[StationEv] = []
+  station_step_at(t0 + 51L, "", st, StationCmd::ReadLocalFilePreview(104, 0, ref_id, "u_1"), fn(ev) { ev_stale.push(ev) })
+  let stale_rejected = ev_stale.length() == 1 && match ev_stale[0] {
+    StationEv::LocalFilePreviewResult(104, 0, Err("session_changed")) => true
+    _ => false
+  }
+  debug_assert(stale_rejected, "stale epoch preview request rejected")
+}
+
+test "local preview cache: bounded LRU evicts oldest entries by count, byte budget, expiry, and invalidate" {
+  let c = LocalPreviewCache::new()
+  let small = "abcd".to_bytes().to_imm()
+  let exp = 50000L
+  for i in 0..<(LOCAL_PREVIEW_CACHE_MAX_ENTRIES + 4) {
+    c.put("u1", "lfi1_ref_" + i.to_string(), small, "image/png", exp)
+  }
+  debug_assert(c.get("", "lfi1_ref_4", 1000L) is None, "empty owner never hits cache")
+  debug_assert(c.get("u1", "lfi1_ref_0", 1000L) is None, "oldest entry evicted past max count")
+  debug_assert(c.get("u1", "lfi1_ref_" + (LOCAL_PREVIEW_CACHE_MAX_ENTRIES + 3).to_string(), 1000L) is Some(_), "newest entry retained")
+  // Touching an entry promotes it so the next eviction drops a different oldest key.
+  let keep = "lfi1_ref_4"
+  debug_assert(c.get("u1", keep, 1000L) is Some(_), "present before touch")
+  c.put("u1", "lfi1_ref_extra", small, "image/png", exp)
+  debug_assert(c.get("u1", keep, 1000L) is Some(_), "touched entry survives next eviction")
+  debug_assert(c.get("u1", "lfi1_ref_5", 1000L) is None, "untouched oldest evicted")
+  c.invalidate(keep)
+  debug_assert(c.get("u1", keep, 1000L) is None, "invalidated entry removed")
+  debug_assert(c.get("u1", "lfi1_ref_extra", exp) is None, "expired entry evicted at boundary")
+}

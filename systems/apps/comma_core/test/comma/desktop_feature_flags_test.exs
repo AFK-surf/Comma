@@ -214,7 +214,7 @@ defmodule Comma.DesktopFeatureFlagsTest do
     assert :counters.get(counter, 1) == after_refill
   end
 
-  test "home_spaces_enabled defaults false, supports personal/global/admin override, and resolves owner_user_id via group_id" do
+  test "home_spaces_enabled is always enabled (GA) regardless of config, personal, or admin overrides" do
     uid = Comma.Accounts.User.new_id()
     user = %{"id" => uid, "kind" => "registered"}
 
@@ -244,39 +244,124 @@ defmodule Comma.DesktopFeatureFlagsTest do
       status: "active"
     })
 
-    # Default off
-    refute HomeSpaces.enabled_for?(user)
-    refute Flags.home_spaces_enabled?(user)
-    refute HomeSpaces.enabled_for_ctx?(%{group_id: group_id})
-    assert {:error, :home_spaces_unavailable} = HomeSpaces.check(user)
-
-    # Personal opt-in turns it on for user and for ctx carrying only group_id
-    assert :ok = Flags.update_personal(user, %{"home_spaces_enabled" => true})
+    # Always enabled by default
     assert HomeSpaces.enabled_for?(user)
     assert Flags.home_spaces_enabled?(user)
-    assert :ok = HomeSpaces.check(user)
     assert HomeSpaces.enabled_for_ctx?(%{group_id: group_id})
-    refute HomeSpaces.enabled_for_ctx?(%{group_id: "grp1_other_unknown"})
+    assert HomeSpaces.enabled_for_ctx?(%{group_id: "grp1_other_unknown"})
+    assert :ok = HomeSpaces.check(user)
+    assert Flags.group_owner_id(group_id) == uid
 
-    # Admin explicit false suspends personal opt-in
+    # Rolling compatibility: old clients writing personal/policy home_spaces_enabled=false still see GA enabled
+    assert :ok = Flags.update_personal(user, %{"home_spaces_enabled" => false})
+    assert HomeSpaces.enabled_for?(user)
+
     assert {:ok, _} =
              Flags.update_policy(%{
                "expected_revision" => 0,
                "overrides" => %{"home_spaces_enabled" => false}
              })
 
-    refute HomeSpaces.enabled_for?(user)
-    refute HomeSpaces.enabled_for_ctx?(%{group_id: group_id})
+    assert HomeSpaces.enabled_for?(user)
+    assert HomeSpaces.enabled_for_ctx?(%{group_id: group_id})
+  end
 
-    # Admin global true enables for everyone
-    assert {:ok, _} =
-             Flags.update_policy(%{
-               "expected_revision" => 1,
-               "overrides" => %{"home_spaces_enabled" => true}
-             })
+  @tag sandbox: false
+  test "does not cache DBConnection.OwnershipError for policy or personal flags" do
+    SystemsClock.manual(epoch: ~U[2026-12-12 00:00:00Z])
+    on_exit(&SystemsClock.reset/0)
 
-    assert HomeSpaces.enabled_for?("any-other-user")
-    assert HomeSpaces.enabled_for_ctx?(%{group_id: "grp1_other_unknown"})
+    uid = Comma.Accounts.User.new_id()
+    user = %{"id" => uid, "kind" => "registered"}
+    personal_base = %{proactivity_enabled: nil, home_spaces_enabled: nil}
+
+    # Confirm Repo is in :manual sandbox without an owner.
+    assert_raise DBConnection.OwnershipError, fn -> Repo.get(Flags, 1) end
+
+    # Public policy read stays fail-closed with the existing error tuple.
+    assert {:error, :desktop_flags_unavailable} = Flags.get_policy()
+
+    # Policy and personal paths both fail closed without caching OwnershipError.
+    refute Proactivity.enabled_for?(user)
+    assert HomeSpaces.enabled_for?(user)
+
+    refute Flags.enabled_for?(
+             personal_base,
+             uid,
+             :proactivity_enabled,
+             :proactivity_user_ids
+           )
+
+    refute Flags.enabled_for?(
+             personal_base,
+             uid,
+             :home_spaces_enabled,
+             :home_spaces_user_ids
+           )
+
+    # Restore an owner without calling Flags.invalidate() or advancing the clock.
+    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Repo, shared: true)
+    on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
+
+    Repo.insert!(%Comma.Accounts.User{
+      id: uid,
+      kind: "registered",
+      status: "active",
+      email: String.downcase("ownership-flags-#{uid}@example.com")
+    })
+
+    # Write directly so update_personal/update_policy cache invalidation does not mask a stale miss.
+    {1, _} =
+      Repo.insert_all("comma_user_desktop_flags", [
+        %{
+          user_id: uid,
+          proactivity_enabled: true,
+          point_to_ask_enabled: false,
+          home_spaces_enabled: true,
+          updated_at: SystemsClock.timestamp(:utc_datetime_usec)
+        }
+      ])
+
+    assert Flags.enabled_for?(
+             personal_base,
+             uid,
+             :proactivity_enabled,
+             :proactivity_user_ids
+           )
+
+    assert Flags.enabled_for?(
+             personal_base,
+             uid,
+             :home_spaces_enabled,
+             :home_spaces_user_ids
+           )
+
+    assert Proactivity.enabled_for?(user)
+    assert HomeSpaces.enabled_for?(user)
+  end
+
+  @tag sandbox: false
+  test "does not cache DBConnection.OwnershipError for policy overrides" do
+    SystemsClock.manual(epoch: ~U[2026-12-12 00:00:00Z])
+    on_exit(&SystemsClock.reset/0)
+
+    assert_raise DBConnection.OwnershipError, fn -> Repo.get(Flags, 1) end
+
+    refute Proactivity.enabled_for?("member")
+    assert HomeSpaces.enabled_for?("member")
+
+    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Repo, shared: true)
+    on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
+
+    # Write directly so update_policy publication does not mask a negative-cached policy.
+    {1, _} =
+      Repo.update_all(Flags,
+        set: [proactivity_enabled: true, home_spaces_enabled: true, revision: 1]
+      )
+
+    assert {:ok, _} = Flags.get_policy()
+    assert Proactivity.enabled_for?("member")
+    assert HomeSpaces.enabled_for?("member")
   end
 
   def count_personal_flag_query(_event, _measurements, metadata, counter) do

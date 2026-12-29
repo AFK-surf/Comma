@@ -1009,8 +1009,8 @@ test "tray_seam (b): followed_thread_node tray_mention_route provides None in tr
   debug_assert(got_mr.v && mr_seen.v is None, "m020 followed_thread_node in tray must provide None for mention_route")
 }
 
-// m024, m025: thread_scroller skips computer_use_inline and ChatImageSkelTracker in tray
-test "tray_seam (b): thread_scroller skips computer_use_inline and ChatImageSkelTracker in tray" {
+// m024, m025: thread_scroller skips computer_use_inline and ChatMediaTracker in tray
+test "tray_seam (b): thread_scroller skips computer_use_inline and ChatMediaTracker in tray" {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let now = comma_app_state::fixture_now_ms
@@ -1023,19 +1023,19 @@ test "tray_seam (b): thread_scroller skips computer_use_inline and ChatImageSkel
     m
   }
 
-  // Control: non-tray thread_scroller mounts computer_use_inline (clears stale computer_use_following) and provides chat_image_skel_ctx
+  // Control: non-tray thread_scroller mounts computer_use_inline (clears stale computer_use_following) and provides chat_media_ctx
   let m_ctrl = make_m()
   let ctrl_tracker = signals::ref_new(false)
   let t_ctrl = ui::Tester::tree(fn(root : view::View) {
     let _ = root.fill()
     let area = thread_scroller(root, fn() { m_ctrl.chat.get() }, m_ctrl.tasks.untracked(), model=m_ctrl, thread="home", follows=true)
-    ctrl_tracker.v = chat_image_skel_ctx.untracked(area) is Some(_)
+    ctrl_tracker.v = chat_media_ctx.untracked(area) is Some(_)
   }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
   t_ctrl.run_for(200.0)
-  debug_assert(ctrl_tracker.v, "m025 control: non-tray thread_scroller must provide chat_image_skel_ctx")
+  debug_assert(ctrl_tracker.v, "m025 control: non-tray thread_scroller must provide chat_media_ctx")
   debug_assert(m_ctrl.more.computer_use_following.get() is None, "m024 control: non-tray thread_scroller must run computer_use_inline")
 
-  // Tray: neither computer_use_inline nor chat_image_skel_ctx
+  // Tray: neither computer_use_inline nor chat_media_ctx
   let m = make_m()
   let (ctx, _spy) = seam_make_ctx(m)
   let tray_tracker = signals::ref_new(true)
@@ -1043,10 +1043,10 @@ test "tray_seam (b): thread_scroller skips computer_use_inline and ChatImageSkel
     chat_tray.provide_is(root, Some(ctx))
     let _ = root.fill()
     let area = thread_scroller(root, fn() { m.chat.get() }, m.tasks.untracked(), model=m, thread="home", follows=true)
-    tray_tracker.v = chat_image_skel_ctx.untracked(area) is Some(_)
+    tray_tracker.v = chat_media_ctx.untracked(area) is Some(_)
   }, w=400.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(200.0)
-  debug_assert(!tray_tracker.v, "m025 thread_scroller in tray must NOT provide chat_image_skel_ctx")
+  debug_assert(!tray_tracker.v, "m025 thread_scroller in tray must NOT provide chat_media_ctx")
   debug_assert(m.more.computer_use_following.get() == Some(("stale", "p")), "m024 thread_scroller in tray must NOT mount computer_use_inline")
 }
 
@@ -2618,4 +2618,425 @@ test "tray_seam (b): router_thread_ui thread_reply_bar_node calls shown_in_main_
   t.tap(btns[0].rect.0 + btns[0].rect.2 / 2.0, btns[0].rect.1 + btns[0].rect.3 / 2.0)
   t.run_for(200.0)
   debug_assert(spy.to_main_n.v == 1, "m093 thread_reply_bar_node click in tray must call to_main=1")
+}
+
+test "tray_seam D1-3: card and task-card doorways sit space_sm apart within a message, normal message gap across messages, and text-to-doorway gap_before(0,0)" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let mini = comma_app_state::MiniAppCard::{
+    id: "mc-d1", app_id: "a-d1", version: 1L, name: "Launch Tracker", summary: "Tracker",
+    conversation_id: "c-1", group_id: "g-1", review_version: 0L, collab_group: "", collab_task: "", gone: "",
+  }
+  let ask = comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask("rq-d1", comma_app_state::AskKind::AskLocation, "Share location now"),
+    expires_at: Some(now + 3600000L),
+  }
+  let widget = comma_app_state::UiWidget::{
+    id: "wg-d1", message_id: "m-widget", thread: "home", title: "Release Widget",
+    summary: "Summary", content_id: "cnt-d1", state_key: "sk-d1", payload_json: "{}", origin_task_id: "",
+  }
+  let mac_ev = comma_app_state::MacAppItemCard::{
+    id: "mac:d1", app: "calendar", item_id: "ev-d1", title: "Sync Event",
+    start: "2026-12-10T10:00:00Z", end: "2026-12-10T11:00:00Z", all_day: false,
+    calendar: "Work", color: "#3b82f6", location: "Room 4",
+    due: "", completed: false, list: "", folder: "", detail: "", address: "",
+    latitude: None, longitude: None, category: "",
+  }
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-d1-1", title: "Task One", state: comma_app_state::TaskState::InProgress, assignee: "p-1", priority: 1, updated_ms: now, report: "" },
+    comma_app_state::TaskItem::{ id: "t-d1-2", title: "Task Two", state: comma_app_state::TaskState::NeedsReview, assignee: "p-1", priority: 1, updated_ms: now, report: "" },
+    comma_app_state::TaskItem::{ id: "t-d1-3", title: "Task Three", state: comma_app_state::TaskState::Done, assignee: "p-1", priority: 1, updated_ms: now, report: "" },
+  ]
+  let msgs = [
+    comma_app_state::Message::{ id: "m-p1", from: "Comma", at_ms: now - 300000L, parts: [comma_app_state::Part::Markdown("Plain one")] },
+    comma_app_state::Message::{ id: "m-p2", from: "Comma", at_ms: now - 240000L, parts: [comma_app_state::Part::Markdown("Plain two")] },
+    comma_app_state::Message::{ id: "m-tasks", from: "Comma", at_ms: now - 180000L, parts: [
+      comma_app_state::Part::TaskCard("t-d1-1"),
+      comma_app_state::Part::TaskCard("t-d1-2"),
+      comma_app_state::Part::TaskCard("t-d1-3"),
+    ] },
+    comma_app_state::Message::{ id: "m-mini", from: "Comma", at_ms: now - 120000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mini))] },
+    comma_app_state::Message::{ id: "m-ask", from: "Comma", at_ms: now - 60000L, parts: [
+      comma_app_state::Part::Card(comma_app_state::Card::Agent(ask)),
+      comma_app_state::Part::Card(comma_app_state::Card::UiWidget(widget)),
+      comma_app_state::Part::Card(comma_app_state::Card::MacAppItem(mac_ev)),
+    ] },
+  ]
+
+  let m = seam_model(chat=msgs)
+  m.act(comma_app_state::AppAction::TasksLoaded(tasks))
+  let (ctx, spy) = seam_make_ctx(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let ts = thread_scroll()
+    followed_thread_node(root, fn() { m.chat.get() }, m, "home", ts)
+  }, w=340.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+
+  let find_text_rect = fn(tr : view::Tree, s : String) -> (Double, Double, Double, Double) {
+    let mut got : Option[(Double, Double, Double, Double)] = None
+    tr.each_drawn(fn(c, x, y, a) {
+      if a > 0.5 && c.words == s && got is None {
+        got = Some((x, y, c.w, c.h))
+      }
+    })
+    match got { Some(r) => r; None => panic("D1-3: text '\{s}' not found") }
+  }
+  let find_tile_rect = fn(tr : view::Tree, s : String) -> (Double, Double, Double, Double) {
+    let r = find_text_rect(tr, s)
+    let mut best : Option[(Double, Double, Double, Double)] = None
+    tr.each_drawn(fn(c, x, y, a) {
+      if a > 0.5 && c.radius > 4.0 && x <= r.0 && y <= r.1 && x + c.w >= r.0 + r.2 && y + c.h >= r.1 + r.3 {
+        match best {
+          None => best = Some((x, y, c.w, c.h))
+          Some(b) => if c.w * c.h < b.2 * b.3 { best = Some((x, y, c.w, c.h)) }
+        }
+      }
+    })
+    match best { Some(b) => b; None => panic("D1-3: tile for '\{s}' not found") }
+  }
+  let near = fn(a : Double, b : Double) -> Bool {
+    let d = a - b
+    d >= -0.6 && d <= 0.6
+  }
+
+  // Measure cross-message gap between two consecutive plain replies in this same list (outer tile rects).
+  let tr = match ui::view_tree() { Some(x) => x; None => panic("D1-3: no view_tree") }
+  let r_p1 = find_tile_rect(tr, "Plain one")
+  let r_p2 = find_tile_rect(tr, "Plain two")
+  let msg_gap = r_p2.1 - (r_p1.1 + r_p1.3)
+
+  let r_t1 = t.get(view::Role::Button, label="Task One").rect
+  let r_t2 = t.get(view::Role::Button, label="Task Two").rect
+  let r_t3 = t.get(view::Role::Button, label="Task Three").rect
+  let r_mini = t.get(view::Role::Button, label="Launch Tracker").rect
+  let r_ask = t.get(view::Role::Button, label="Share location now").rect
+  let r_wg = t.get(view::Role::Button, label="Release Widget").rect
+
+  let g12 = r_t2.1 - (r_t1.1 + r_t1.3)
+  let g23 = r_t3.1 - (r_t2.1 + r_t2.3)
+  let g34 = r_mini.1 - (r_t3.1 + r_t3.3)
+  let g45 = r_ask.1 - (r_mini.1 + r_mini.3)
+  let g56 = r_wg.1 - (r_ask.1 + r_ask.3)
+  debug_assert(near(g12, comma_tokens::space_sm), "D1-3: task1->task2 gap must be space_sm (\{comma_tokens::space_sm}), got \{g12}")
+  debug_assert(near(g23, comma_tokens::space_sm), "D1-3: task2->task3 gap must be space_sm (\{comma_tokens::space_sm}), got \{g23}")
+  debug_assert(near(g34, msg_gap), "D1-3: task3->miniapp cross-message gap must match plain msg_gap (\{msg_gap}), got \{g34}")
+  debug_assert(near(g45, msg_gap), "D1-3: miniapp->ask cross-message gap must match plain msg_gap (\{msg_gap}), got \{g45}")
+  debug_assert(near(g56, comma_tokens::space_sm), "D1-3: ask->widget same-message gap must be space_sm (\{comma_tokens::space_sm}), got \{g56}")
+  let mac_btns = t.all(view::Role::Button, label="Sync Event")
+  debug_assert(mac_btns.length() == 1, "D1-3: MacAppItem must render once via tray_mac_doorways (not duplicated by tray_part_doorway), got \{mac_btns.length()}")
+
+  // Single-card message doorway click still hands off.
+  t.tap(r_mini.0 + r_mini.2 * 0.5, r_mini.1 + r_mini.3 * 0.5)
+  t.run_for(100.0)
+  debug_assert(spy.to_main_n.v == 1, "D1-3: clicking single-card doorway must still call to_main=1, got \{spy.to_main_n.v}")
+  t.dispose()
+
+  // 2. Text + doorway + text in one message: gap_before(0, 0) both above and below.
+  let mixed_msgs = [
+    comma_app_state::Message::{ id: "m-mix", from: "Comma", at_ms: now, parts: [
+      comma_app_state::Part::Markdown("Before card"),
+      comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mini)),
+      comma_app_state::Part::Markdown("After card"),
+    ] },
+  ]
+  let m_mix = seam_model(chat=mixed_msgs)
+  let (ctx_mix, _) = seam_make_ctx(m_mix)
+  let t_mix = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx_mix))
+    let ts = thread_scroll()
+    followed_thread_node(root, fn() { m_mix.chat.get() }, m_mix, "home", ts)
+  }, w=340.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t_mix.set_a11y(true)
+  t_mix.run_for(200.0)
+  let tr_mix = match ui::view_tree() { Some(x) => x; None => panic("D1-3 mix: no view_tree") }
+  let r_before = find_tile_rect(tr_mix, "Before card")
+  let r_door = t_mix.get(view::Role::Button, label="Launch Tracker").rect
+  let r_after = find_tile_rect(tr_mix, "After card")
+  let g_top = r_door.1 - (r_before.1 + r_before.3)
+  let g_bot = r_after.1 - (r_door.1 + r_door.3)
+  let want_mix = gap_before(0, 0)
+  debug_assert(near(g_top, want_mix), "D1-3 mix: text->doorway gap must be gap_before(0,0) (\{want_mix}), got \{g_top}")
+  debug_assert(near(g_bot, want_mix), "D1-3 mix: doorway->text gap must be gap_before(0,0) (\{want_mix}), got \{g_bot}")
+  t_mix.dispose()
+
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray_seam D1-3m: main window card slot keeps its exact baseline gaps" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_layer = chat_layer_ref.v
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let now = comma_app_state::fixture_now_ms
+  let mini = comma_app_state::MiniAppCard::{
+    id: "mc-d1m", app_id: "a-d1m", version: 1L, name: "Launch Tracker", summary: "Tracker",
+    conversation_id: "c-1", group_id: "g-1", review_version: 0L, collab_group: "", collab_task: "", gone: "",
+  }
+  let mixed_msgs = [
+    comma_app_state::Message::{ id: "m-mix-main", from: "Comma", at_ms: now, parts: [
+      comma_app_state::Part::Markdown("Before card"),
+      comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mini)),
+      comma_app_state::Part::Markdown("After card"),
+    ] },
+  ]
+  let m_main = seam_model(chat=mixed_msgs)
+  let t_main = ui::Tester::tree(fn(root : view::View) {
+    let layer = own_layer(root, None)
+    set_chat_layer(layer)
+    let ts = thread_scroll()
+    followed_thread_node(root, fn() { m_main.chat.get() }, m_main, "home", ts)
+  }, w=640.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t_main.set_a11y(true)
+  t_main.run_for(200.0)
+  let tr_main = match ui::view_tree() { Some(x) => x; None => panic("D1-3m: no view_tree") }
+  let find_text = fn(s : String) -> (Double, Double, Double, Double) {
+    let mut got : Option[(Double, Double, Double, Double)] = None
+    tr_main.each_drawn(fn(c, x, y, a) {
+      if a > 0.5 && c.words == s && got is None { got = Some((x, y, c.w, c.h)) }
+    })
+    match got { Some(r) => r; None => panic("D1-3m: text '\{s}' not found") }
+  }
+  let near = fn(a : Double, b : Double) -> Bool {
+    let d = a - b
+    d >= -0.6 && d <= 0.6
+  }
+  let r_mb = find_text("Before card")
+  let r_mc = t_main.get(view::Role::Group, label="Launch Tracker").rect
+  let r_ma = find_text("After card")
+  let g_main_top = r_mc.1 - (r_mb.1 + r_mb.3)
+  let g_main_bot = r_ma.1 - (r_mc.1 + r_mc.3)
+  // Exact baseline gaps measured on 8563009f (card slot has top=0, bottom=space_lg-space_sm=6; After card adds
+  // gap_before(0,0)=12; Markdown text glyph box sits 10pt inside its row padding).
+  debug_assert(near(g_main_top, 10.0), "D1-3m: main text->card gap must equal baseline 10.0pt, got \{g_main_top}")
+  debug_assert(near(g_main_bot, 28.0), "D1-3m: main card->text gap must equal baseline 28.0pt, got \{g_main_bot}")
+  t_main.dispose()
+  chat_layer_ref.v = prev_layer
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray_seam D1-3w: hidden Home-pinned UiWidget renders no doorway and 0 gap before next doorway, visible gives space_sm, live pinning collapses gap" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let near = fn(a : Double, b : Double) -> Bool {
+    let d = a - b
+    d >= -0.6 && d <= 0.6
+  }
+  let now = comma_app_state::fixture_now_ms
+  let w_pinned = comma_app_state::UiWidget::{
+    id: "wg-p1", message_id: "m-hw-1", thread: "home", title: "Pinned Weather",
+    summary: "Weather", content_id: "cid-pinned-1", state_key: "sk-p1", payload_json: "{}", origin_task_id: "",
+  }
+  let w_live = comma_app_state::UiWidget::{
+    id: "wg-p2", message_id: "m-hw-2", thread: "home", title: "Live Metrics",
+    summary: "Metrics", content_id: "cid-live-2", state_key: "sk-p2", payload_json: "{}", origin_task_id: "",
+  }
+  let w_only = comma_app_state::UiWidget::{
+    id: "wg-p3", message_id: "m-hw-3", thread: "home", title: "Solo Pinned Widget",
+    summary: "Solo", content_id: "cid-only-3", state_key: "sk-p3", payload_json: "{}", origin_task_id: "",
+  }
+  let mini1 = comma_app_state::MiniAppCard::{
+    id: "ma-hw-1", app_id: "a-hw-1", version: 1L, name: "Doorway After Hidden", summary: "s",
+    conversation_id: "c-1", group_id: "g-1", review_version: 0L, collab_group: "", collab_task: "", gone: "",
+  }
+  let mini2 = comma_app_state::MiniAppCard::{
+    id: "ma-hw-2", app_id: "a-hw-2", version: 1L, name: "Doorway After Live", summary: "s",
+    conversation_id: "c-1", group_id: "g-1", review_version: 0L, collab_group: "", collab_task: "", gone: "",
+  }
+  let msgs = [
+    comma_app_state::Message::{ id: "m-hw-1", from: "Comma", at_ms: now - 3000L, parts: [
+      comma_app_state::Part::Card(comma_app_state::Card::UiWidget(w_pinned)),
+      comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mini1)),
+    ] },
+    comma_app_state::Message::{ id: "m-hw-3", from: "Comma", at_ms: now - 2000L, parts: [
+      comma_app_state::Part::Card(comma_app_state::Card::UiWidget(w_only)),
+    ] },
+    comma_app_state::Message::{ id: "m-hw-2", from: "Comma", at_ms: now - 1000L, parts: [
+      comma_app_state::Part::Card(comma_app_state::Card::UiWidget(w_live)),
+      comma_app_state::Part::Card(comma_app_state::Card::MiniApp(mini2)),
+    ] },
+  ]
+  let m = seam_model(chat=msgs)
+  let base_layout = m.spaces_home.layout.untracked()
+  let widgets0 = base_layout.widgets.copy()
+  widgets0.push(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("hwg-p1", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title="Pinned Weather"),
+    page: Some(w_pinned),
+    source: "m-hw-1",
+    kept: true,
+  })
+  widgets0.push(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("hwg-p3", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title="Solo Pinned Widget"),
+    page: Some(w_only),
+    source: "m-hw-3",
+    kept: true,
+  })
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..base_layout, widgets: widgets0 }, true, 1, "rev1")))
+
+  let (ctx, _) = seam_make_ctx(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let ts = thread_scroll()
+    followed_thread_node(root, fn() { m.chat.get() }, m, "home", ts)
+  }, w=340.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+
+  // (1) Pinned UiWidget must NOT render a doorway row in panel; solo pinned message also absent.
+  debug_assert(t.query(view::Role::Button, label="Pinned Weather") is None, "D1-3w(1): hidden Home-pinned UiWidget must NOT render a doorway row in panel")
+  debug_assert(t.query(view::Role::Button, label="Solo Pinned Widget") is None, "D1-3w(1f): message with only hidden Home-pinned UiWidget must render no doorway row in panel")
+
+  // (2) Visible UiWidget followed by doorway -> space_sm apart; hidden UiWidget followed by doorway -> 0 top margin (aligns with top of its message).
+  let r_after_hidden = t.get(view::Role::Button, label="Doorway After Hidden").rect
+  let r_live = t.get(view::Role::Button, label="Live Metrics").rect
+  let r_after_live = t.get(view::Role::Button, label="Doorway After Live").rect
+  let gap_vis = r_after_live.1 - (r_live.1 + r_live.3)
+  debug_assert(near(gap_vis, comma_tokens::space_sm), "D1-3w(2): visible UiWidget -> doorway gap must be space_sm (\{comma_tokens::space_sm}), got \{gap_vis}")
+  let gap_msg_before = r_live.1 - (r_after_hidden.1 + r_after_hidden.3)
+
+  // (3) Live transition: pin `w_live` to Home -> its doorway disappears and `Doorway After Live` moves up to sit at the exact message gap below `Doorway After Hidden` (0 top margin).
+  let widgets1 = widgets0.copy()
+  widgets1.push(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("hwg-p2", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title="Live Metrics"),
+    page: Some(w_live),
+    source: "m-hw-2",
+    kept: true,
+  })
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..base_layout, widgets: widgets1 }, true, 2, "rev2")))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label="Live Metrics") is None, "D1-3w(3): pinning UiWidget to Home must hide its doorway row live")
+  let r_after_hidden2 = t.get(view::Role::Button, label="Doorway After Hidden").rect
+  let r_after_live2 = t.get(view::Role::Button, label="Doorway After Live").rect
+  let gap_after_pin = r_after_live2.1 - (r_after_hidden2.1 + r_after_hidden2.3)
+  debug_assert(near(gap_after_pin, gap_msg_before), "D1-3w(3): after pinning preceding UiWidget, Doorway After Live must have 0 top margin (cross-message gap \{gap_msg_before}), got \{gap_after_pin}")
+
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray_seam D1-4: WidgetReply thumbnail card in panel calls to_main once on live page/loop click, 0 on making/deleted, and main window unchanged" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let now = comma_app_state::fixture_now_ms
+  let m = hsp_model()
+  m.tasks.set([comma_app_state::TaskItem::{ id: "t-loop-d1", title: "Morning Brief Loop", state: comma_app_state::TaskState::Loops, assignee: "", priority: 3, updated_ms: now, report: "All clear" }])
+  let base_layout = m.spaces_home.layout.untracked()
+  let widgets = base_layout.widgets.copy()
+  let loop_wid = "hwg-loop-d1"
+  let making_wid = "hwg-making-d1"
+  widgets.push(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(loop_wid, "trip", comma_app_state::HomeWidgetKind::HomeLoop("t-loop-d1", true), comma_app_state::WidgetSize::Regular, title="Old Loop"),
+    loop_id: "t-loop-d1",
+    kept: true,
+  })
+  widgets.push(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(making_wid, "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Building Widget"),
+    phase: "working",
+    kept: true,
+  })
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..base_layout, widgets }, true, 1, "rev-d1-4")))
+  let msgs = [
+    comma_app_state::Message::{ id: "m-wr-1", from: "", at_ms: now - 4000L, parts: [
+      comma_app_state::Part::WidgetReply("stand", "Old Standup", "custom_ui", "Home", comma_app_state::WidgetSize::Regular),
+      comma_app_state::Part::Said("Check standup"),
+    ] },
+    comma_app_state::Message::{ id: "m-wr-2", from: "", at_ms: now - 3000L, parts: [
+      comma_app_state::Part::WidgetReply(loop_wid, "Old Loop", "loop", "Home", comma_app_state::WidgetSize::Regular),
+      comma_app_state::Part::Said("Check loop"),
+    ] },
+    comma_app_state::Message::{ id: "m-wr-3", from: "", at_ms: now - 2000L, parts: [
+      comma_app_state::Part::WidgetReply(making_wid, "Building Widget", "custom_ui", "Home", comma_app_state::WidgetSize::Regular),
+      comma_app_state::Part::Said("Still making"),
+    ] },
+    comma_app_state::Message::{ id: "m-wr-4", from: "", at_ms: now - 1000L, parts: [
+      comma_app_state::Part::WidgetReply("hwg-deleted-d1", "Deleted Widget", "custom_ui", "Home", comma_app_state::WidgetSize::Regular),
+      comma_app_state::Part::Said("Already gone"),
+    ] },
+  ]
+  m.act(comma_app_state::AppAction::ChatLoaded("home", msgs))
+
+  // (1) In panel: live page widget -> to_main=1, SpacesOpen + SpacesExpand (sidebar opens Widget("stand")).
+  let (ctx, spy) = seam_make_ctx(m)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    chat_tray.provide_is(root, Some(ctx))
+    let ts = thread_scroll()
+    followed_thread_node(root, fn() { m.chat.get() }, m, "home", ts)
+  }, w=340.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(200.0)
+
+  let page_label = "Standup, " + msg("nav_home")
+  let loop_label = "Morning Brief Loop, Kyoto trip"
+  let making_label = "Building Widget, Home"
+  let deleted_label = "Deleted Widget, Home"
+
+  let tm0 = spy.to_main_n.v
+  t.click(view::Role::Button, label=page_label)
+  t.run_for(100.0)
+  debug_assert(spy.to_main_n.v - tm0 == 1, "D1-4(1): clicking live WidgetReply in panel must call to_main once, got \{spy.to_main_n.v - tm0}")
+  debug_assert(m.right_sidebar_open.get(), "D1-4(1): clicking live WidgetReply opens sidebar widget")
+
+  // (2) In panel: live loop widget -> to_main=1, SpacesOpen("trip") + opens Task t-loop-d1.
+  let tm1 = spy.to_main_n.v
+  t.click(view::Role::Button, label=loop_label)
+  t.run_for(100.0)
+  debug_assert(spy.to_main_n.v - tm1 == 1, "D1-4(2): clicking live Loop WidgetReply in panel must call to_main once, got \{spy.to_main_n.v - tm1}")
+  debug_assert(m.spaces_home.active.get() == "trip", "D1-4(2): clicking live Loop WidgetReply switches to trip Space")
+  debug_assert(m.route.get().open_task_id() == Some("t-loop-d1"), "D1-4(2): clicking live Loop WidgetReply opens task t-loop-d1")
+
+  // (3) In panel: making and deleted widgets -> disabled, to_main=0.
+  let tm2 = spy.to_main_n.v
+  match t.query(view::Role::Button, label=making_label) {
+    Some(hit) => t.tap(hit.rect.0 + hit.rect.2 * 0.5, hit.rect.1 + hit.rect.3 * 0.5)
+    None => ()
+  }
+  match t.query(view::Role::Button, label=deleted_label) {
+    Some(hit) => t.tap(hit.rect.0 + hit.rect.2 * 0.5, hit.rect.1 + hit.rect.3 * 0.5)
+    None => ()
+  }
+  t.run_for(100.0)
+  debug_assert(spy.to_main_n.v - tm2 == 0, "D1-4(3): clicking making or deleted WidgetReply in panel must NOT call to_main, got \{spy.to_main_n.v - tm2}")
+  t.dispose()
+
+  // (4) Main window (in_tray == false): clicking live WidgetReply still works without panel context.
+  let m_main = hsp_model()
+  m_main.act(comma_app_state::AppAction::ChatLoaded("home", [msgs[0]]))
+  let t_main = hsp_app(m_main)
+  t_main.click(view::Role::Button, label=page_label)
+  t_main.run_for(100.0)
+  debug_assert(m_main.right_sidebar_open.get(), "D1-4(4): main window live WidgetReply still opens sidebar widget")
+  t_main.dispose()
+
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "tray_seam D1-3p: tray_doorway_top_margin truth table" {
+  // Above is a visible doorway -> always space_sm regardless of before/agent/prev_widget_reply.
+  debug_assert(tray_doorway_top_margin(-1, true, true, false) == comma_tokens::space_sm, "D1-3p: above_door before=-1 -> space_sm")
+  debug_assert(tray_doorway_top_margin(0, true, true, false) == comma_tokens::space_sm, "D1-3p: above_door before=0 agent -> space_sm")
+  debug_assert(tray_doorway_top_margin(0, true, false, true) == comma_tokens::space_sm, "D1-3p: above_door user prev_wr -> space_sm")
+  // First visible part in message (before < 0, no visible doorway above) -> 0.
+  debug_assert(tray_doorway_top_margin(-1, false, true, false) == 0.0, "D1-3p: first visible agent -> 0")
+  debug_assert(tray_doorway_top_margin(-1, false, false, false) == 0.0, "D1-3p: first visible user -> 0")
+  debug_assert(tray_doorway_top_margin(-1, false, false, true) == 0.0, "D1-3p: first visible user prev_wr -> 0")
+  // After non-doorway part: user message -> space_md (space_xs after WidgetReply); Router -> gap_before(before, 0).
+  debug_assert(tray_doorway_top_margin(0, false, false, false) == comma_tokens::space_md, "D1-3p: user after normal part -> space_md")
+  debug_assert(tray_doorway_top_margin(0, false, false, true) == comma_tokens::space_xs, "D1-3p: user after WidgetReply -> space_xs")
+  debug_assert(tray_doorway_top_margin(0, false, true, false) == gap_before(0, 0), "D1-3p: agent after prose -> gap_before(0, 0)")
+  debug_assert(tray_doorway_top_margin(1, false, true, false) == gap_before(1, 0), "D1-3p: agent after code -> gap_before(1, 0)")
 }

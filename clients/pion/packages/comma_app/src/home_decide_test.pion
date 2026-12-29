@@ -1,0 +1,497 @@
+// To decide in Home's left column (home_decide.pion): every card waiting, one under another; the keys, the drafts, what
+// is settled and put back, the briefing read again, and the last one cleared.
+
+fn decide_row(id : String, title : String, understanding : String, body : String, url : String) -> comma_app_state::RoutineItem {
+  let detail = comma_app_state::RoutineDetail::{
+    ..comma_app_state::routine_detail_none,
+    app_id: "slack",
+    source_name: "Slack",
+    link_href: url,
+    quote: body,
+    brief: Some(comma_app_state::RoutineBrief::{
+      delivery_mode: "send",
+      understanding,
+      options: [
+        comma_app_state::RoutineBriefOption::{
+          label: "Send reply",
+          effect: "reply",
+          draft: "Sounds good, will ship today.",
+        },
+        comma_app_state::RoutineBriefOption::{
+          label: "Ask Comma",
+          effect: "ask",
+          draft: "",
+        },
+      ],
+    }),
+  }
+  comma_app_state::RoutineItem::{
+    ..fr_row(id, title, url, detail),
+    text: body,
+  }
+}
+
+// (Home with its Spaces on)
+fn spaces_on(m : comma_app_state::AppModel) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.untracked(), home_spaces_enabled: true })))
+}
+
+fn decide_page(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(600.0)
+  t
+}
+
+// (whether Home's left column shows the decisions)
+fn decides(t : ui::Tester) -> Bool {
+  t.query(view::Role::Button, label=msg("home_review_refresh_briefing")) is Some(_)
+}
+
+fn three() -> Array[comma_app_state::RoutineItem] {
+  [
+    decide_row("r-1", "Alpha", "A summary", "A original", "https://example.com/a"),
+    decide_row("r-2", "Beta", "B summary", "B original", "https://example.com/b"),
+    decide_row("r-3", "Gamma", "C summary", "C original", "https://example.com/c"),
+  ]
+}
+
+fn decide_shown(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.contains(words) {
+      return true
+    }
+  }
+  false
+}
+
+test "decisions: the last card cleared is said once as it goes; reading the briefing again or opening them again never replays it" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = fr_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed([
+    decide_row("only", "Final decision", "Summary", "Original", "https://example.com/only"),
+  ]), sources: [comma_app_state::RoutineSource::named("Slack")] }))
+  t.run_shown(400.0)
+  fr_press(t, decide_words(m))
+  t.run_shown(400.0)
+  hd_leave(t)
+  let rose = hd_rises(t, 300.0)
+  debug_assert(fr_shows(t, msg("home_deck_cleared_title")), "cleared is said")
+  debug_assert(rose, "it comes in once")
+  debug_assert(!hd_rises(t, 3200.0), "it settles")
+  // The briefing read again while they are open
+  fr_press(t, msg("home_review_refresh_briefing"))
+  t.run_shown(150.0)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([])))
+  debug_assert(!hd_rises(t, 300.0), "reading the briefing again does not replay it")
+  // Left and opened again with nothing waiting: said, never coming in again
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  debug_assert(!decides(t), "Escape goes back")
+  fr_press(t, decide_words(m))
+  t.run_shown(600.0)
+  debug_assert(decides(t) && fr_shows(t, msg("home_deck_cleared_title")), "nothing waiting still opens them")
+  debug_assert(!hd_rises(t, 100.0), "opening them again does not replay it")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "decisions: D on a Task opens what its Worker did beside Home where there is a workspace, else the Task in Tasks" {
+  let task = comma_app_state::TaskItem::{ id: "tk-1", title: "Review deploy", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "Deploy ready." }
+  // 1. With workspace context: D stays on Home and opens Worker task in right sidebar
+  let m1 = comma_app_state::AppModel::new(tasks=[task])
+  spaces_on(m1)
+  m1.workspace_team.set(true)
+  m1.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "active", org_status: None }], "ws-team")))
+  let t1 = fr_page(m1)
+  fr_press(t1, decide_words(m1))
+  t1.run_for(300.0)
+  t1.key(1100) // 'd'
+  t1.run_for(300.0)
+  debug_assert(m1.route.get() == comma_app_state::Route::Home, "with workspace context, stays on Home")
+  debug_assert(m1.right_sidebar_open.get(), "with workspace context, opens Worker task beside Home")
+  t1.dispose()
+
+  // 2. Without workspace context: D navigates to Tasks
+  let m2 = comma_app_state::AppModel::new(tasks=[task])
+  spaces_on(m2)
+  m2.workspace_team.set(true)
+  let t2 = fr_page(m2)
+  fr_press(t2, decide_words(m2))
+  t2.run_for(300.0)
+  t2.key(1100) // 'd'
+  t2.run_for(300.0)
+  debug_assert(m2.route.get() == comma_app_state::Route::Tasks(m2.tasks_view.get(), None, Some("tk-1")), "without workspace context, navigates to Tasks")
+  t2.dispose()
+}
+
+test "decisions: same-ID refresh keeps inline Tell Comma text/focus and updates option content" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = fr_page(m)
+  let base_items = fn() {
+    [
+      decide_row("r-1", "Alpha", "A summary", "A original", "https://example.com/a"),
+      decide_row("r-2", "Beta", "B summary", "B original", "https://example.com/b"),
+      decide_row("r-3", "Gamma", "C summary", "C original", "https://example.com/c"),
+    ]
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(base_items())))
+  t.run_for(400.0)
+  fr_press(t, decide_words(m))
+  t.run_for(400.0)
+  // 1. Focus Tell Comma, type text, refresh same card with new title & URL, press Enter -> sends inline text with new context, does not execute primary
+  t.key(1100) // 'd'
+  t.run_for(80.0)
+  t.type_text("Please wait until Friday")
+  t.run_for(100.0)
+  let fresh1 = fr_feed(base_items())
+  fresh1.cards[0].items[0] = decide_row("r-1", "Alpha revised", "A summary", "A original", "https://example.com/revised")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh1))
+  t.run_for(500.0)
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  let mut sent_count = 0
+  let mut last_sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, body) => {
+        sent_count += 1
+        last_sent = body
+      }
+      _ => ()
+    }
+  }
+  debug_assert(deck_count(m) == 3, "same-ID refresh while writing must not execute primary; count=\{deck_count(m)}")
+  debug_assert(sent_count == 1, "expected exactly 1 SendMessage, got \{sent_count}")
+  debug_assert(last_sent.contains("Please wait until Friday") && last_sent.contains("Alpha revised") && last_sent.contains("https://example.com/revised"), "expected inline text + latest title/url, got: " + last_sent)
+
+  // 2. Equal-option-count refresh changes option[0] label & draft -> blur/step-back or direct Enter executes updated draft
+  let fresh2 = fr_feed(base_items())
+  match fresh2.cards[0].items[0].detail.brief {
+    Some(b) => b.options[0] = comma_app_state::RoutineBriefOption::{ label: "Send revision", effect: "reply", draft: "Revision 98765" }
+    None => debug_assert(false, "fixture has brief")
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh2))
+  t.run_for(400.0)
+  debug_assert(fr_shows(t, "Send revision"), "updated primary option label must render on equal-option-count refresh")
+  // Escape leaves Tell Comma without closing the deck, then press Enter
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  let mut reply_sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, body) => reply_sent = body
+      _ => ()
+    }
+  }
+  debug_assert(reply_sent.contains("Revision 98765"), "Enter must execute refreshed draft, got: " + reply_sent)
+  t.dispose()
+}
+
+test "decisions: same-ID refresh keeps body reply draft focus so Enter inserts newline and does not trigger primary" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = fr_page(m)
+  let base = [
+    decide_row("r-1", "Alpha", "A summary", "A original", "https://example.com/a"),
+    decide_row("r-2", "Beta", "B summary", "B original", "https://example.com/b"),
+    decide_row("r-3", "Gamma", "C summary", "C original", "https://example.com/c"),
+  ]
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(base)))
+  t.run_for(400.0)
+  fr_press(t, decide_words(m))
+  t.run_for(400.0)
+  let label = msg("home_review_brief_draft_label")
+  match t.query(view::Role::TextField, label~) {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+    }
+    None => debug_assert(false, "missing body reply draft")
+  }
+  t.type_text("Friday")
+  t.run_for(100.0)
+  debug_assert(td_field(t, label).unwrap_or("").contains("Friday"), "body draft edited")
+  let fresh = fr_feed(base)
+  fresh.cards[0].items[0] = decide_row("r-1", "Alpha revised", "A summary", "A original", "https://example.com/revised")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh))
+  t.run_for(500.0)
+  debug_assert(td_field(t, label).unwrap_or("").contains("Friday"), "body draft text retained across same-ID refresh")
+  t.key(ui::key_enter)
+  t.run_for(450.0)
+  let mut sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, body) => sent = body
+      _ => ()
+    }
+  }
+  debug_assert(sent == "" && deck_count(m) == 3, "Enter inside refreshed body draft must not fire primary; count=\{deck_count(m)} sent=" + sent)
+  t.dispose()
+}
+
+test "decisions: same-ID refresh updates context menu URL (including empty to URL) and keeps draft Enter on reply->task" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = fr_page(m)
+  let base = fn() {
+    [
+      decide_row("r-1", "Alpha", "Initial summary", "A original", ""),
+      decide_row("r-2", "Beta", "B summary", "B original", "https://example.com/b"),
+      decide_row("r-3", "Gamma", "C summary", "C original", "https://example.com/c"),
+    ]
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(base())))
+  t.run_for(400.0)
+  fr_press(t, decide_words(m))
+  t.run_for(400.0)
+  // 1. URL transitions from empty "" -> https://example.com/revised; right-click Copy link copies latest URL
+  let fresh1 = fr_feed(base())
+  fresh1.cards[0].items[0] = decide_row("r-1", "Alpha revised", "Updated summary", "A original", "https://example.com/revised")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh1))
+  t.run_for(500.0)
+  let (ux, uy) = td_at(t, "Updated summary")
+  ui::clipboard_set("")
+  t.right_click(ux, uy)
+  t.run_for(200.0)
+  t.tap_text(msg("chat_copy_link"))
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == "https://example.com/revised", "context menu must copy latest URL, got: " + t.clipboard())
+
+  // 2. Focus body draft, type "Friday", refresh same option from reply -> task, press Enter -> stays inside editor
+  match t.query(view::Role::TextField, label=msg("home_review_brief_draft_label")) {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      t.tap(x + w / 2.0, y + h / 2.0)
+    }
+    None => debug_assert(false, "missing draft editor")
+  }
+  t.type_text("Friday")
+  t.run_for(100.0)
+  let fresh2 = fr_feed(base())
+  match fresh2.cards[0].items[0].detail.brief {
+    Some(b) => {
+      b.options[0] = comma_app_state::RoutineBriefOption::{ label: "Start task", effect: "task", draft: "Review proposal" }
+      b.options[1] = comma_app_state::RoutineBriefOption::{ label: "Reply", effect: "reply", draft: "Wait" }
+    }
+    None => debug_assert(false, "fixture has brief")
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fresh2))
+  t.run_for(500.0)
+  t.key(ui::key_enter)
+  t.run_for(450.0)
+  let mut sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, body) => sent = body
+      _ => ()
+    }
+  }
+  debug_assert(sent == "" && deck_count(m) == 3, "reply->task refresh must keep Enter inside editor; count=\{deck_count(m)} sent=" + sent)
+  t.dispose()
+}
+
+fn decide_kai() -> comma_app_state::RoutineItem {
+  fr_row("r-1", "Answer Kai about the launch", "https://acme.slack.com/archives/C1/p1", comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, app_id: "slack", source_name: "Slack" })
+}
+
+test "decisions: a draft edited on a card is there after leaving them and coming back" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = fr_page(m)
+  let brief_row = comma_app_state::RoutineItem::{
+    ..decide_kai(),
+    detail: comma_app_state::RoutineDetail::{
+      ..comma_app_state::routine_detail_none,
+      app_id: "slack",
+      source_name: "Slack",
+      link_href: "https://acme.slack.com/archives/C1/p1",
+      brief: Some(comma_app_state::RoutineBrief::{
+        delivery_mode: "send",
+        understanding: "Kai asked about launch timing.",
+        options: [comma_app_state::RoutineBriefOption::{ label: "Reply", effect: "reply", draft: "On track." }],
+      }),
+    },
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([brief_row])))
+  t.run_for(400.0)
+  fr_press(t, decide_words(m))
+  t.run_for(400.0)
+  t.click(view::Role::TextField, label=msg("home_review_brief_draft_label"))
+  t.type_text(" Updated.")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("home_space_back"), within=t.get(view::Role::Group, label=decide_words(m)))
+  t.run_for(600.0)
+  debug_assert(!decides(t), "gone back")
+  fr_press(t, decide_words(m))
+  t.run_for(400.0)
+  let draft_val = match t.query(view::Role::TextField, label=msg("home_review_brief_draft_label")) {
+    Some(n) => n.value
+    None => ""
+  }
+  debug_assert(draft_val.contains("Updated."), "edited draft preserved across close and reopen: [\{draft_val}]")
+  t.dispose()
+}
+
+test "Home Spaces: P-491 failed Home attachment preserves review and inline follow-up" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = decide_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(three())))
+  t.run_for(400.0)
+  fr_press(t, decide_words(m))
+  t.run_for(600.0)
+  let fx = effects_of(m)
+  let (draft, _) = comma_app_state::Attachments::new().add([("bad", "report.pdf", 4L)], false)
+  more_fed(m, comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", draft.uploaded("bad", Err("failed")))))
+  t.run_for(200.0)
+  t.key(1100)
+  t.run_for(80.0)
+  t.type_text("Hold until Friday")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(t.field_words() == "Hold until Friday", "blocked follow-up stays editable")
+  debug_assert(m.ui.notice.get().is_some(), "blocked follow-up explains how to resume")
+  // First Escape blurs Tell Comma without closing the Deck; second Escape closes the Deck.
+  t.key(ui::key_escape)
+  t.run_for(120.0)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  fr_press(t, decide_words(m))
+  let focus_before = m.ui.router_focus_req.get()
+  t.run_for(400.0)
+  t.key(ui::key_enter)
+  t.run_for(500.0)
+  debug_assert(m.ui.router_focus_req.get() > focus_before && deck_count(m) == 3, "Home Router refocused without settling the review")
+  for e in fx {
+    if e is comma_app_state::Effect::SendMessage(_, _) { panic("partial send") }
+    if e is comma_app_state::Effect::HandleRecommendation(_, _) { panic("review marked handled") }
+  }
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "decisions: what is asked of Comma about a card names it and its link" {
+  debug_assert(decide_ask_about("Ship Q4", "https://example.com/q4", "Wait until Friday", false) == "Wait until Friday\n\n(About “Ship Q4” https://example.com/q4)", "in English")
+  debug_assert(decide_ask_about("发版", "https://example.com/q4", "改到周五", true) == "改到周五\n\n（关于待拍板「发版」 https://example.com/q4）", "in Chinese")
+}
+
+test "decisions: the arrows move from card to card, E leaves the one they are on, Undo puts it back under them, and a card asked for is brought to the top" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = decide_page(m)
+  // Calendar connected so Home's Meetings card stays quiet when verifying Decisions/Undo exit settles to 0 FPS.
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed(three()), sources: [comma_app_state::RoutineSource::named("Google Calendar")] }))
+  t.run_for(400.0)
+  fr_press(t, decide_words(m))
+  t.run_for(800.0)
+  debug_assert(decides(t) && decide_shown(t, "Alpha"), "the first card")
+  let left = fn(m : comma_app_state::AppModel) -> String { let out : Array[String] = []; for r in signals::untracked(fn() { deck_routines(m) }) { out.push(r.1.id) }; out.join(",") }
+  t.key(ui::key_code_down)
+  t.run_for(600.0)
+  t.key(1101)
+  t.run_for(600.0)
+  debug_assert(left(m) == "r-1,r-3", "E left Beta: " + left(m))
+  fr_press(t, msg("home_review_undo"))
+  t.run_for(600.0)
+  debug_assert(deck_count(m) == 3, "Undo put it back")
+  t.key(1101)
+  t.run_for(600.0)
+  debug_assert(left(m) == "r-1,r-3", "and the keys are on it again: " + left(m))
+  // (the one after it is next)
+  t.key(1101)
+  t.run_for(600.0)
+  debug_assert(left(m) == "r-1", "then the one after: " + left(m))
+  t.key(ui::key_escape)
+  // (what was settled takes its Undo with it)
+  t.run_for(8000.0)
+  debug_assert(!decides(t) && !t.wanted_after().is_finite(), "Escape goes back, and nothing moves after: " + t.wanted_why())
+  t.dispose()
+  // Asked for from elsewhere on Home: opened on that card.
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m2)
+  let t2 = decide_page(m2, h=620.0)
+  m2.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(three())))
+  t2.run_for(400.0)
+  m2.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem("r-3")))
+  t2.run_for(1500.0)
+  debug_assert(decides(t2) && decide_shown(t2, "Gamma"), "the card asked for shows")
+  t2.key(1101)
+  t2.run_for(600.0)
+  debug_assert(left(m2) == "r-1,r-2", "and the keys are on it: " + left(m2))
+  t2.dispose()
+}
+
+test "decisions: the hour's briefings used up are said, and the briefing is not asked for while it is being read" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let fx = effects_of(m)
+  let t = decide_page(m)
+  let feed = comma_app_state::RoutinesFeed::{ ..fr_feed(three()), sources: [comma_app_state::RoutineSource::named("Slack")] }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..feed, failure: "rate_limited" }))
+  t.run_for(400.0)
+  fr_press(t, decide_words(m))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Status, label=msg("recommendations_rate_limited")) is Some(_), "said")
+  let asks = fn() { let mut n = 0; for e in fx { if e is comma_app_state::Effect::RefreshRecommendations { n += 1 } }; n }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..feed, refreshing: true }))
+  t.run_for(300.0)
+  let before = asks()
+  t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
+  t.run_for(100.0)
+  debug_assert(asks() == before, "not while it is being read")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(feed))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Status, label=msg("recommendations_rate_limited")) is None, "no longer said")
+  t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
+  t.run_for(100.0)
+  debug_assert(asks() == before + 1, "asked for once")
+  t.dispose()
+}
+
+test "decisions: unified back button includes title text in hit target" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  spaces_on(m)
+  let t = decide_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    fr_row("rec-1", "Confirm launch date", "https://acme.slack.com/archives/C1/p1", comma_app_state::routine_detail_none),
+  ])))
+  t.run_for(400.0)
+  fr_press(t, decide_words(m))
+  t.run_for(400.0)
+  let backs = t.all(view::Role::Button, label=msg("home_space_back"))
+  let mut pane_rect : Option[(Double, Double, Double, Double)] = None
+  for b in backs {
+    if !b.disabled {
+      pane_rect = Some(b.rect)
+    }
+  }
+  debug_assert(pane_rect is Some(_), "enabled unified pane back button present")
+  let r = pane_rect.unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(r.2 > 80.0, "unified back button spans arrow + title text")
+  // Click near the right side of the unified button (over the title text, well past the 28px arrow area)
+  let tx = r.0 + r.2 - 12.0
+  let ty = r.1 + r.3 * 0.5
+  t.press_at(tx, ty)
+  t.release(tx, ty)
+  t.run_for(400.0)
+  let mut still_open = false
+  for b in t.all(view::Role::Button, label=msg("home_space_back")) {
+    if !b.disabled {
+      still_open = true
+    }
+  }
+  debug_assert(!still_open, "clicking title text closes decide pane")
+  t.dispose()
+}

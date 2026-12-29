@@ -39,7 +39,9 @@ fn team_page(col : view::View, phone : Phone, body : (view::View) -> Unit) -> Un
     }
     reading(s, if k.1 == "" { "" } else { comma_app::msg(if comma_app::team_load_forbidden(k.1) { "team_settings_load_forbidden" } else { "team_settings_load_failed" }) }, fn() {
       set_do(m, comma_app_state::SettingsCmd::RefreshTeam)
-      more_do(m, comma_app_state::MoreCmd::OpenTeam(""))
+      if signals::untracked(fn() { m.settings.get() != Some(comma_app_state::SettingsTab::TeamUsage) }) {
+        more_do(m, comma_app_state::MoreCmd::OpenTeam(""))
+      }
     })
   })
 }

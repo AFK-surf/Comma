@@ -820,11 +820,12 @@ defmodule SalixStore.ProactiveKernel do
     cancelled? = status == "cancelled" or event_field(event, "isCancelled", :isCancelled) == true
     declined? = event_field(event, "responseStatus", :responseStatus) == "declined"
 
-    all_day? =
+    non_meeting_event? =
       event_field(event, "allDay", :allDay) == true or
-        event_field(event, "isAllDay", :isAllDay) == true
+        event_field(event, "isAllDay", :isAllDay) == true or
+        event_field(event, "eventType", :eventType) in ~w(birthday outOfOffice)
 
-    with false <- cancelled? or declined? or all_day?,
+    with false <- cancelled? or declined? or non_meeting_event?,
          false <- solo_event?(event),
          {:ok, start_ms} <- parse_calendar_bound(event_field(event, "start", :start)),
          {:ok, end_ms} <- parse_calendar_bound(event_field(event, "end", :end)),
@@ -856,11 +857,12 @@ defmodule SalixStore.ProactiveKernel do
     cancelled? = status == "cancelled" or event_field(event, "isCancelled", :isCancelled) == true
     declined? = event_field(event, "responseStatus", :responseStatus) == "declined"
 
-    all_day? =
+    non_meeting_event? =
       event_field(event, "allDay", :allDay) == true or
-        event_field(event, "isAllDay", :isAllDay) == true
+        event_field(event, "isAllDay", :isAllDay) == true or
+        event_field(event, "eventType", :eventType) in ~w(birthday outOfOffice)
 
-    with false <- cancelled? or declined? or all_day?,
+    with false <- cancelled? or declined? or non_meeting_event?,
          {:ok, start_ms} <- parse_calendar_bound(event_field(event, "start", :start)),
          {:ok, end_ms} <- parse_calendar_bound(event_field(event, "end", :end)),
          duration_ms = end_ms - start_ms,

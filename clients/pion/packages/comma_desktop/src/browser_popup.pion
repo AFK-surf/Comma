@@ -1,0 +1,262 @@
+// The windows the sidebar browser's pages open (`window.open`, `target="_blank"`), as the Electron app's
+// `installBrowserSidebarSecurity` (browser-sidebar/index.ts) decides them: a sign-in's page needs a real window, whose
+// `opener`, `postMessage` and `close` tie it to the page that opened it (Invar's `WindowAnswer::Popup`), in the tab's own
+// partition, closed with the tab. A popup's own windows are asked the same.
+//
+// - A Mini App's run address opens the app here, whoever asked, and no window: a page nobody touches three times on end
+//   at most (`browser_app_spent`), so that none can keep taking the person to an App.
+// - Only an http(s) address, and only by a person's press or key in that very page at most `browser_popup_input_ms`
+//   before: one press, one window. The press is the host's word (`WindowRequest`'s `input_age_ms` and `input_seq`),
+//   never the page's. A tab has `browser_popups_max` popups at a time, theirs among them.
+// - A host with no popups (Linux) follows the window's address in the tab, as it always did.
+//
+// A popup runs its tab's preload but for the agent's part: a page of the tab's own site can alter a popup's window
+// before any script runs in it, and would read the tab's nonce there. What it says is heard here, apart from the tab's
+// (`PopupSpec`'s `said`): Mini Apps' links alone. The agent, the element picker and phone passkeys are the tab's own, as
+// the Electron app's are, whatever a popup's page says. Its microphone and camera are refused, as the Electron app's (no
+// tab of its is registered with the site permissions). Its downloads are the tab's.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "json"
+import "signals"
+import "ui"
+
+/// `BROWSER_SIDEBAR_USER_ACTIVATION_TIMEOUT_MS`.
+pub let browser_popup_input_ms : Double = 5000.0
+
+// (a popup's asks (media, dialog, download) are told under ids from here up: Invar's browser_popup.pion)
+let browser_popup_ask_first : Int = 0x40000000
+
+// (Electron's own window size, where the page asks for none)
+let browser_popup_w : Double = 800.0
+
+let browser_popup_h : Double = 600.0
+
+// (a press later than a landing is one by more than a step of the host's clock)
+let browser_step_ms : Double = 50.0
+
+// (how many windows a tab's pages may have open at a time, and how many of their dialogs wait for the agent)
+let browser_popups_max : Int = 8
+
+// (how many times on end a page nobody touched may have an App opened, going to its address, asking for a window at it or
+// by a link of its own)
+let browser_landings_max : Int = 3
+
+// (the page's own way to a blank one: a host loads only http(s) addresses for the app)
+let browser_blank : String = "location.replace(\"about:blank\")"
+
+// What is kept of one web view's page, a tab's or a popup's (`view` its id), times on `browser_page_clock`.
+struct BrowserPage {
+  tab : Int
+  view : Int
+  // (a popup, given to the app)
+  mut popup : Bool
+  // (its last window opened, and which of a person's presses it was for; the agent's last click or key in it)
+  mut window_at : Double
+  mut spent : Int64
+  mut agent_at : Double
+  // (when it last asked for an App, and how many times on end)
+  mut landed_at : Double
+  mut landings : Int
+}
+
+let browser_pages : Array[BrowserPage] = []
+
+// (slots reserved synchronously when `browser_window_asked` returns `Popup`, before `opened` fires,
+// released on `opened`, `closed` (including `Failed`/`Unsupported`/pre-`opened`), or tab close: prevents same-frame >8 bursts)
+let browser_popup_reserved : Map[Int, Int] = Map::new()
+
+fn browser_popup_reserve(tab : Int) -> Unit {
+  browser_popup_reserved.set(tab, browser_popup_reserved.get(tab).unwrap_or(0) + 1)
+}
+
+fn browser_popup_release(tab : Int) -> Unit {
+  let n = browser_popup_reserved.get(tab).unwrap_or(0)
+  if n <= 1 {
+    let _ = browser_popup_reserved.remove(tab)
+  } else {
+    browser_popup_reserved.set(tab, n - 1)
+  }
+}
+
+// (a clock that goes on between frames: `ui::clock_now` is the last frame's, and an idle window has had none for long)
+fn browser_page_time() -> Double { clock_monotonic_us().to_double() / 1000.0 }
+
+let browser_page_clock : signals::Ref[() -> Double] = signals::ref_new(browser_page_time)
+
+let browser_never : Double = -1.0e15
+
+fn browser_page_of(tab : Int, view : Int) -> BrowserPage {
+  for p in browser_pages {
+    if p.view == view {
+      return p
+    }
+  }
+  let p = BrowserPage::{ tab, view, popup: false, window_at: browser_never, spent: 0L, agent_at: browser_never, landed_at: browser_never, landings: 0 }
+  browser_pages.push(p)
+  p
+}
+
+fn browser_pages_drop(gone : (BrowserPage) -> Bool) -> Unit {
+  let keep : Array[BrowserPage] = []
+  for p in browser_pages {
+    if !gone(p) {
+      keep.push(p)
+    }
+  }
+  browser_pages.clear()
+  browser_pages.extend(keep)
+}
+
+// (tab `tab` closed, its popups with it)
+fn browser_pages_forget(tab : Int) -> Unit {
+  browser_pages_drop(fn(p) { p.tab == tab })
+  let _ = browser_popup_reserved.remove(tab)
+}
+
+/// The agent's click or key in tab `tab`'s page: the page's own input events, which no host takes for a person's. The
+/// Electron app's are the web view's input, a press as any.
+pub fn browser_agent_pressed(tab : Int) -> Unit {
+  match browser_view_of(tab) {
+    Some(v) => browser_page_of(tab, v.view.id()).agent_at = (browser_page_clock.v)()
+    None => ()
+  }
+}
+
+// (when page `p` was last pressed, by a person `age` ms ago (-1 never) or by the agent)
+fn BrowserPage::pressed_at(self : BrowserPage, now : Double, age : Double) -> Double {
+  let person = if age >= 0.0 { now - age } else { browser_never }
+  if person > self.agent_at { person } else { self.agent_at }
+}
+
+// (whether the page that asks may open a window now, its press spent if so)
+fn browser_press_spent(tab : Int, asked : ui::WindowRequest, platform : Int) -> Bool {
+  let now = (browser_page_clock.v)()
+  let p = browser_page_of(tab, asked.from.id())
+  // (which press it is goes by its number: two windows asked for within one ms are told one age)
+  let person = asked.input_seq > p.spent && asked.user_activated(window_ms=browser_popup_input_ms)
+  let agent = p.agent_at > p.window_at && now - p.agent_at <= browser_popup_input_ms
+  // (WebView2 tells its host of no plain character key, Enter on a link among them: there its own word of a gesture
+  // stands for one, no more often than a press lasts)
+  let key = platform == 3 && asked.gesture && now - p.window_at > browser_popup_input_ms
+  if person || agent || key {
+    p.window_at = now
+    p.spent = asked.input_seq
+    return true
+  }
+  false
+}
+
+fn browser_popups_open(tab : Int) -> Int {
+  let mut n = browser_popup_reserved.get(tab).unwrap_or(0)
+  for p in browser_pages {
+    if p.tab == tab && p.popup { n += 1 }
+  }
+  n
+}
+
+// (whether the page of view `view`, of tab `tab`, last pressed `age` ms ago (-1 never), may have an App opened once more.
+// Each time takes one of `browser_landings_max`, which only a press in the page (the host's word with what it asked, or
+// the agent's) or an address given to the tab gives back; a frame, whose site the person never went to, has one only of a
+// press as recent as a window's.)
+fn browser_app_spent(tab : Int, view : Int, age : Double, main_frame : Bool) -> Bool {
+  let now = (browser_page_clock.v)()
+  let p = browser_page_of(tab, view)
+  let pressed = p.pressed_at(now, age)
+  if !main_frame && now - pressed > browser_popup_input_ms {
+    return false
+  }
+  if pressed > p.landed_at + browser_step_ms {
+    p.landings = 0
+  }
+  p.landed_at = now
+  p.landings += 1
+  p.landings <= browser_landings_max
+}
+
+// (what becomes of the window a page of tab `tab` asks for)
+fn browser_window_asked(bridge : comma_bridge::Bridge, tab : Int, asked : ui::WindowRequest, platform : Int) -> ui::WindowAnswer {
+  match comma_app_state::parse_mini_app_run_link(asked.url) {
+    Some(link) => {
+      if browser_app_spent(tab, asked.from.id(), asked.input_age_ms, true) {
+        browser_app_link_opens(bridge, link, asked.url)
+      }
+      return ui::WindowAnswer::Deny
+    }
+    None => ()
+  }
+  let lower = comma_host::ascii_lower(asked.url)
+  if !ui::browser_isolated_world_supported() || !(lower.starts_with("https://") || lower.starts_with("http://")) || browser_popups_open(tab) >= browser_popups_max || !browser_press_spent(tab, asked, platform) {
+    return ui::WindowAnswer::Deny
+  }
+  if !ui::browser_popup_supported() {
+    return ui::WindowAnswer::Link
+  }
+  ui::WindowAnswer::Popup(browser_popup_spec(bridge, tab, asked.w, asked.h, platform))
+}
+
+// (a popup of tab `tab`, as large as its page asked: isolated world left empty/unbridged, page-world preload/said explicit)
+fn browser_popup_spec(bridge : comma_bridge::Bridge, tab : Int, w : Option[Double], h : Option[Double], platform : Int) -> ui::PopupSpec {
+  browser_popup_reserve(tab)
+  let pending = signals::ref_new(true)
+  let view = signals::ref_new(0)
+  ui::PopupSpec::new(
+    w=w.unwrap_or(browser_popup_w),
+    h=h.unwrap_or(browser_popup_h),
+    opened=fn(v : ui::NativeView) {
+      if pending.v {
+        pending.v = false
+        browser_popup_release(tab)
+      }
+      view.v = v.id()
+      browser_page_of(tab, v.id()).popup = true
+    },
+    // (closed before the app was given it, its page may have asked for a window already: known by being neither the tab's
+    // own nor a popup the app was given)
+    closed=fn(_ : ui::PopupClosed) {
+      if pending.v {
+        pending.v = false
+        browser_popup_release(tab)
+      }
+      let own = match browser_view_of(tab) { Some(v) => v.view.id(); None => 0 }
+      browser_pages_drop(fn(p) { if view.v != 0 { p.view == view.v } else { p.tab == tab && !p.popup && p.view != own } })
+    },
+    said=fn(v : ui::NativeView, words : String) { browser_popup_heard(bridge, tab, v, words) },
+    preload=browser_page_preload(platform),
+    isolated_preload="",
+  )
+}
+
+// (what the page of popup `v` of tab `tab` says: a Mini App's link; a passkey asked for on the tab's phone, which has
+// none for it: told so, and its guard goes on with the security key's; nothing else is a popup's to say)
+fn browser_popup_heard(bridge : comma_bridge::Bridge, tab : Int, v : ui::NativeView, words : String) -> Unit {
+  if browser_app_link_heard(bridge, tab, v, words, v.said_main_frame()) || !v.said_main_frame() || words.length() > passkey_said_max {
+    return
+  }
+  match json::parse(words) {
+    Ok(e) =>
+      match (e.get_str("type"), e.get_str("document")) {
+        (Some("document"), Some(d)) | (Some("request"), Some(d)) if passkey_document_ok(d) => v.script("window.__commaPasskeys?.unserved(\"" + d + "\")")
+        _ => ()
+      }
+    Err(_) => ()
+  }
+}
+
+// (the page of `view`, of tab `tab`, got to a run address by a redirect or a script: back where it came from, or a
+// blank page, and whether the app is to open: `browser_app_spent`. The blank page after the last time goes nowhere: a page
+// that comes here again by itself as it is gone back to ends there.)
+fn browser_landed(tab : Int, view : ui::NativeView) -> Bool {
+  if !browser_app_spent(tab, view.id(), view.last_input_age_ms(), true) {
+    view.script(browser_blank)
+    return false
+  }
+  // (once the frame is over: Invar tells what a page says before how it now stands, this page's way back among it)
+  ui::after_frame_app(fn() {
+    let (_, can_back, _, _, _) = signals::untracked(fn() { view.page_at() })
+    if can_back { view.go_back() } else { view.script(browser_blank) }
+  })
+  true
+}

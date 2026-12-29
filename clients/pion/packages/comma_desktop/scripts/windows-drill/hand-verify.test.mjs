@@ -17,7 +17,7 @@ test("lsun-batch-verify: nothing not seen is said to have passed, and whatever g
 });
 
 test("lsun-batch-verify: a run that cannot begin ends with 2 and says why", { skip }, () => {
-  const run = pwsh("lsun-batch-verify.ps1", "-CheckKit");
+  const run = pwsh("lsun-batch-verify.ps1", "-CheckKit", "-NoAutoDownload");
   assert.equal(run.status, 2);
   assert.match(run.stdout, /NOT RUN: -CandidatePackage: no file/);
 });

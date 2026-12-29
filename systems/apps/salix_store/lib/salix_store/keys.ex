@@ -100,6 +100,10 @@ defmodule SalixStore.Keys do
 
   def blob(uuid), do: "blobs/#{uuid}"
 
+  def intelligent_ui_cas_media(digest, ext)
+      when is_binary(digest) and is_binary(ext),
+      do: "cas/intelligent_ui/#{digest}.#{ext}"
+
   # Prepared meeting-artifact bodies are owned by this durable cleanup record
   # until an agent workspace manifest commits their ref.  The record lives
   # outside the blob namespace so listing cleanup work never scans user data.
@@ -656,6 +660,17 @@ defmodule SalixStore.Keys do
 
   # Where the idle sweep of a privacy Group's bindings goes on from.
   def ctl_privacy_cft_sweep(group_id), do: "ctl/privacy_cft_sweeps/#{group_id}.json"
+
+  # The external group triage batches of a Group in the current window
+  # (`SalixStore.GroupTriageBurst`).
+  def ctl_group_triage_burst(group_id), do: "ctl/group_triage_bursts/#{group_id}.json"
+
+  # The bot-only group triage batches of one internal chat in its sliding
+  # window (`SalixStore.GroupTriageBotLimit`).
+  def ctl_group_triage_bot_limit(group_id, connect_id, chat_id) do
+    identity = Enum.join([connect_id, chat_id], ":")
+    "ctl/group_triage_bot_limits/#{group_id}/#{Crypto.hex(identity)}.json"
+  end
 
   # The one chat a privacy Worker may read and answer (`SalixAgent.PrivacyCftPolicy`).
   def ctl_privacy_cft_worker(agent_id), do: "ctl/privacy_cft_workers/#{agent_id}.json"

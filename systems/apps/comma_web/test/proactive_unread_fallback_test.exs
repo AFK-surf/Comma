@@ -124,6 +124,286 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
     }
   end
 
+  @tag :slice2_r1
+  test "muting after the automatic handoff blocks its notify", c do
+    {key, entry, ctx, guard, mute} = notify_guard(c)
+    assert {:ok, _} = mute.()
+    assert_raise RuntimeError, ~r/proactive_disabled/, guard
+
+    assert {:error, :proactive_disabled} =
+             Proactive.act(
+               %{
+                 "action" => "notify",
+                 "key" => key,
+                 "generation" => entry["generation"],
+                 "request_id" => "notify"
+               },
+               ctx
+             )
+
+    assert fallback_jobs() == []
+  end
+
+  @tag :slice2_r2
+  test "the same implicit notify receipt cannot authorize a visible retry after mute", c do
+    {key, _, _, guard, mute} = notify_guard(c)
+    assert :ok = guard.()
+    {:ok, before} = SalixIM.Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+    receipt = MailInteraction.entries(before)[key]
+    assert receipt["decision"]["decision"] == "notify"
+    assert {:ok, _} = mute.()
+    assert_raise RuntimeError, ~r/proactive_disabled/, guard
+
+    {:ok, after_mute} =
+      SalixIM.Conversations.get_group_conversation_record(c.ctx.group_id, c.home)
+
+    assert MailInteraction.entries(after_mute)[key] == receipt
+  end
+
+  @tag :slice2_r3
+  test "clearing a mute cannot replay an implicit notify already committed before mute", c do
+    {_, _, _, guard, mute} = notify_guard(c)
+    assert :ok = guard.()
+    assert {:ok, _} = mute.()
+    SystemsClock.advance(1)
+
+    assert {:ok, _} =
+             Proactive.act(
+               %{
+                 "action" => "scope_rule",
+                 "key" => "github_repo:org/review",
+                 "scope_mode" => "clear",
+                 "request_id" => "clear"
+               },
+               c.ctx
+             )
+
+    assert_raise RuntimeError, ~r/proactive_disabled/, guard
+  end
+
+  @tag :slice2_r3
+  test "disabling automatic reminders blocks a committed implicit notify retry", c do
+    {_, _, _, guard, _} = notify_guard(c)
+    assert :ok = guard.()
+
+    assert {:ok, %{"enabled" => false}} =
+             Proactive.configure(c.user, %{}, c.ctx.group_id, %{
+               "enabled" => false,
+               "request_id" => "off"
+             })
+
+    assert_raise RuntimeError, ~r/proactive_disabled/, guard
+  end
+
+  defp notify_guard(c) do
+    group = c.ctx.group_id
+    key = MailInteraction.key("work", "approval")
+
+    assert {:ok, entry} =
+             ConversationServer.mail_interaction(group, c.home, c.user["id"], c.ctx.agent_id, %{
+               "action" => "present",
+               "automatic" => true,
+               "account_id" => "work",
+               "key" => key,
+               "thread_id" => "approval",
+               "message_id" => "a",
+               "subject" => "Approval",
+               "text" => "Approval",
+               "request_id" => "hand",
+               "source_url" => "https://github.com/org/review/pull/9"
+             })
+
+    ctx = CommaWeb.ProactiveTurn.handoff(c.ctx, key)
+
+    mute = fn ->
+      Proactive.act(
+        %{
+          "action" => "scope_rule",
+          "key" => "github_repo:org/review",
+          "scope_mode" => "muted",
+          "request_id" => "mute"
+        },
+        c.ctx
+      )
+    end
+
+    terminal =
+      Map.merge(ctx, %{
+        proactive_implicit_notify: %{
+          key: key,
+          generation: entry["generation"],
+          conversation_id: c.home
+        },
+        terminal_decision_outcome: "done",
+        terminal_reply_binding: %{"kind" => "internal_system"},
+        tool_call_id: "implicit"
+      })
+
+    guard = fn ->
+      SalixAgent.ProactiveHandoffGuard.commit_before_terminal_reply!(
+        "im_api.internal.send_message",
+        %{"conversation_id" => c.home, "connect_id" => "internal"},
+        terminal
+      )
+    end
+
+    {key, entry, ctx, guard, mute}
+  end
+
+  @tag :slice2_r1
+  test "link_task after two clears cannot revive an old fallback", c do
+    {key, _, entry} =
+      present_and_notify!(c, "old-link", url: "https://github.com/org/review/pull/9")
+
+    [job] = fallback_jobs()
+    append_router_reply!(c, "old notice")
+
+    for i <- 1..2, mode <- ~w(muted clear) do
+      SystemsClock.advance(1)
+
+      assert {:ok, _} =
+               Proactive.act(
+                 %{
+                   "action" => "scope_rule",
+                   "key" => "github_repo:org/review",
+                   "scope_mode" => mode,
+                   "request_id" => "#{mode}-#{i}"
+                 },
+                 c.ctx
+               )
+    end
+
+    SystemsClock.advance(1)
+
+    assert {:ok, _} =
+             ConversationServer.mail_interaction(
+               c.ctx.group_id,
+               c.home,
+               c.user["id"],
+               c.ctx.agent_id,
+               %{
+                 "action" => "link_task",
+                 "key" => key,
+                 "generation" => entry["generation"],
+                 "request_id" => "link",
+                 "task_id" => "tsk_link"
+               }
+             )
+
+    legacy = %{
+      job
+      | args: Map.delete(job.args, "queued_at_ms"),
+        inserted_at: DateTime.from_unix!(job.args["queued_at_ms"], :millisecond)
+    }
+
+    assert :ok = ProactiveUnreadFallback.perform(legacy)
+    assert :ok = ProactiveUnreadFallback.perform(job)
+    settle()
+    refute_received {:telegram_sent, _}
+    present_and_notify!(c, "new-link", url: "https://github.com/org/review/pull/10")
+    [_, fresh] = fallback_jobs()
+    append_router_reply!(c, "new notice")
+    assert :ok = ProactiveUnreadFallback.perform(fresh)
+    settle_receive({:telegram_sent, %{"text" => "new notice"}})
+  end
+
+  for mode <- ~w(muted brief_only) do
+    @tag :boundary
+    test "a new #{mode} rule stops queued unread fallback but not a different repo", c do
+      present_and_notify!(c, "scope", url: "https://github.com/org/review/pull/9")
+      [job] = fallback_jobs()
+      append_router_reply!(c, "Approve the release now.")
+
+      for repo <- ~w(review other) do
+        assert {:ok, _} =
+                 Proactive.act(
+                   %{
+                     "action" => "scope_rule",
+                     "key" => "github_repo:org/" <> repo,
+                     "scope_mode" => unquote(mode),
+                     "request_id" => "scope-" <> repo
+                   },
+                   c.ctx
+                 )
+      end
+
+      assert :ok = ProactiveUnreadFallback.perform(job)
+      settle()
+      refute_received {:telegram_sent, _}
+
+      assert {:ok, _} =
+               Proactive.act(
+                 %{
+                   "action" => "scope_rule",
+                   "key" => "github_repo:org/review",
+                   "scope_mode" => "clear",
+                   "request_id" => "clear"
+                 },
+                 c.ctx
+               )
+
+      assert :ok = ProactiveUnreadFallback.perform(job)
+      settle()
+      refute_received {:telegram_sent, _}
+      SystemsClock.advance(1)
+      present_and_notify!(c, "fresh", url: "https://github.com/org/review/pull/10")
+      [_, fresh] = fallback_jobs()
+      append_router_reply!(c, "New escalation")
+      assert :ok = ProactiveUnreadFallback.perform(fresh)
+      settle_receive({:telegram_sent, %{"text" => "New escalation"}})
+    end
+  end
+
+  @tag :boundary
+  test "closure notices recheck scope after queueing even when only the URL remains", c do
+    group = c.workspace["default_group_id"]
+
+    args = %{
+      "group_id" => group,
+      "workspace_id" => c.workspace["id"],
+      "home_id" => c.home,
+      "owner_id" => c.user["id"],
+      "router_agent_id" => c.ctx.agent_id,
+      "key" => "evicted",
+      "url" => "https://github.com/org/review/pull/9",
+      "subject" => "Review"
+    }
+
+    worker = CommaWeb.ProactiveDeferredDelivery
+
+    {:ok, old} =
+      worker.enqueue_close_advice(
+        Map.put(args, "obs", "old"),
+        SystemsClock.system_time(:millisecond) + 3_600_000
+      )
+
+    SystemsClock.advance(1)
+
+    for mode <- ~w(muted brief_only clear) do
+      assert {:ok, _} =
+               Proactive.act(
+                 %{
+                   "action" => "scope_rule",
+                   "key" => "github_repo:org/review",
+                   "scope_mode" => mode,
+                   "request_id" => "scope-#{mode}"
+                 },
+                 c.ctx
+               )
+
+      assert :ok = worker.perform(old)
+      SystemsClock.advance(1)
+      assert :ok = worker.deliver_close_advice(Map.put(args, "obs", mode))
+
+      {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
+
+      assert Enum.count(
+               messages,
+               &(get_in(&1, ["metadata", "message_type"]) == "proactive_close_advice")
+             ) == if(mode == "clear", do: 1, else: 0)
+    end
+  end
+
   test "unread automatic reminder delivers exact Router text after 3 minutes without duplicating Home",
        c do
     assert Accounts.present?(c.user["id"])
@@ -380,6 +660,45 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
     refute log =~ "Please approve"
     assert_received {:dispatched, "telegram", "Please approve the staging deploy."}
     assert_received {:dispatched, "wechat", "Please approve the staging deploy."}
+  end
+
+  test "proactive_unread_fallback sent logs attach opaque delivery metadata without body text",
+       c do
+    parent = SystemsRuntime.Proc.self()
+    handler_id = :"fallback_sent_obs_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :logger.add_handler(handler_id, __MODULE__.FallbackLogCollector, %{
+        parent: parent
+      })
+
+    on_exit(fn -> :logger.remove_handler(handler_id) end)
+
+    {_key, _req, _notified} = present_and_notify!(c, "sent-obs")
+    [job] = fallback_jobs()
+    _reminder = append_router_reply!(c, "Private reminder body must not appear in metadata.")
+
+    assert :ok =
+             ProactiveUnreadFallback.deliver(job.args,
+               dispatch: fn _router, _provider, _api, _args ->
+                 {:ok,
+                  %{
+                    "id" => "pho_msg_obs_1",
+                    "message_id" => "pho_msg_obs_1",
+                    "status" => "dispatched",
+                    "space" => %{"id" => "pho_spc_obs_1"}
+                  }}
+               end
+             )
+
+    assert_received {:fallback_log, :info,
+                     "proactive_unread_fallback provider=telegram outcome=sent", meta}
+
+    assert is_binary(meta[:connect_id]) and meta[:connect_id] != ""
+    assert meta[:message_id] == "pho_msg_obs_1"
+    assert meta[:space_id] == "pho_spc_obs_1"
+    assert meta[:message_status] == "dispatched"
+    refute inspect(meta) =~ "Private reminder body"
   end
 
   test "multi-handoff batch delivers combined Router reply exactly once across sibling jobs", c do
@@ -2017,7 +2336,7 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
                "account_id" => "slack",
                "thread_id" => thread_id,
                "message_id" => "v1",
-               "source_url" => ""
+               "source_url" => Keyword.get(opts, :url, "")
              })
 
     notify_req = "notify-#{thread_id}"
@@ -2057,5 +2376,22 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
         order_by: [asc: j.id]
       )
     )
+  end
+
+  defmodule FallbackLogCollector do
+    def log(%{level: level, msg: msg, meta: meta}, %{parent: parent}) do
+      text =
+        case msg do
+          {:string, chardata} -> IO.iodata_to_binary(chardata)
+          {:report, report} -> inspect(report)
+          {format, args} -> :io_lib.format(format, args) |> IO.iodata_to_binary()
+        end
+
+      if String.starts_with?(text, "proactive_unread_fallback provider=telegram outcome=sent") do
+        SystemsRuntime.Proc.send(parent, {:fallback_log, level, text, meta})
+      end
+
+      :ok
+    end
   end
 end

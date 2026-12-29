@@ -108,6 +108,7 @@ function page({ topFrame = true, systemDialog = false, bridged = true, bridgeNam
       },
     };
   }
+  realm.window = realm;
   realm.self = realm;
   realm.top = topFrame ? realm : {};
   const context = createContext(realm);
@@ -118,10 +119,9 @@ function page({ topFrame = true, systemDialog = false, bridged = true, bridgeNam
     );
   }
   // (as browser_passkey_preload: the guard called with the tab's waits, Windows' dialog or not)
-  runInContext(`"use strict";(${guard}\n)(${JSON.stringify(shortWait)}, undefined, ${systemDialog});\n`, context);
+  runInContext(`"use strict";(${guard}\n)(${JSON.stringify(shortWait)}, undefined, ${systemDialog}, window.invarHost || window.mbuiHost);\n`, context);
   return {
     broker: runInContext("globalThis.__commaPasskeys", context),
-    hostLeft: runInContext("typeof globalThis.invarHost + ' ' + typeof globalThis.mbuiHost", context),
     credentialType: FakePublicKeyCredential,
     credentials: new FakeCredentialsContainer(),
     nativeCreate,
@@ -144,9 +144,8 @@ const pageTimeout = (ms) => Object.fromEntries([["timeout", ms]]);
 // (the page's realm makes its own objects: compared by their values, not their prototypes)
 const rejectsWith = async (promise, name) => assert.equal((await promise.then(() => undefined, (e) => e))?.name, name);
 
-test("takes the host's bridge from the page and says each document's beginning", async () => {
+test("says each document's beginning", async () => {
   const p = page();
-  assert.equal(p.hostLeft, "undefined undefined");
   assert.equal(p.said.length, 1);
   assert.equal(p.said[0].type, "document");
   assert.match(p.said[0].document, /^[0-9a-f-]{36}$/u);
@@ -160,10 +159,9 @@ test("takes the host's bridge from the page and says each document's beginning",
   });
 });
 
-test("speaks through the bridge by either name and leaves the page neither", () => {
+test("speaks through the bridge by either name", () => {
   for (const bridgeName of ["invarHost", "mbuiHost", "alias"]) {
     const p = page({ bridgeName });
-    assert.equal(p.hostLeft, "undefined undefined", bridgeName);
     sameValues(p.said.map((e) => e.type), ["document"], bridgeName);
     assert.notEqual(p.broker, undefined, bridgeName);
   }
@@ -209,6 +207,13 @@ test("ends a request at once when only this computer or a phone could answer it,
     "NotAllowedError"
   );
   assert.equal(p.nativeGet.calls.length + p.nativeCreate.calls.length, 0);
+});
+
+test("ends a passkey asked for in passing at once, with no bridge", async () => {
+  const p = page({ bridged: false });
+  const asked = p.credentials.create({ mediation: "conditional", publicKey: creation });
+  assert.equal(p.nativeCreate.calls.length, 0);
+  await rejectsWith(asked, "NotAllowedError");
 });
 
 test("gives a security key a bounded wait and keeps the page's own abort reason", async () => {
@@ -335,7 +340,6 @@ test("leaves options with a non-buffer value, and options the app leaves to the 
 test("keeps an iframe on the security key path, even with the host's bridge", async () => {
   const p = page({ topFrame: false });
   assert.equal(p.broker, undefined);
-  assert.equal(p.hostLeft, "undefined undefined");
   sameValues(p.said, []);
   assert.equal((await p.credentialType.getClientCapabilities()).hybridTransport, false);
   await rejectsWith(
@@ -373,7 +377,6 @@ test("leaves password and other non-WebAuthn requests unchanged", async () => {
 
 test("a page with no WebAuthn and no randomUUID (not secure) still takes the bridge and says it began, a UUID v4", () => {
   const p = page({ secure: false });
-  assert.equal(p.hostLeft, "undefined undefined");
   assert.equal(p.said.length, 1);
   assert.equal(p.said[0].type, "document");
   assert.match(p.said[0].document, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
@@ -395,4 +398,26 @@ test("leaving for the back-forward cache ends the request in flight, so the page
   sameValues(p.said.map(({ type }) => type), ["document", "request", "cancel", "document", "request"]);
   p.broker.settle(asked.document, asked.id, { error: { message: "x", name: "NotAllowedError" } });
   await rejectsWith(again, "NotAllowedError");
+});
+
+test("a page the app answers not (a popup's) goes on with the security key alone, what it had asked too", async () => {
+  const p = page();
+  assert.equal((await p.credentialType.getClientCapabilities()).hybridTransport, true);
+  const asked = p.credentials.create({ publicKey: creation });
+  const phoneOnly = { publicKey: { challenge, allowCredentials: [{ id: new Uint8Array([1]), type: "public-key", transports: ["hybrid"] }] } };
+  const document = p.said[0].document;
+  sameValues(p.said.map(({ type }) => type), ["document", "request"]);
+  // (another document's word, run here)
+  p.broker.unserved("another");
+  assert.equal(p.nativeCreate.calls.length, 1);
+  p.broker.unserved(document);
+  assert.equal(p.nativeCreate.calls[0].signal.aborted, true);
+  assert.equal(p.nativeCreate.calls.length, 2);
+  assert.equal(p.nativeCreate.calls[1].signal.aborted, false);
+  // (its wait the security key's, not the phone's)
+  p.timeouts.at(-1).expire();
+  await rejectsWith(asked, "NotAllowedError");
+  assert.equal((await p.credentialType.getClientCapabilities()).hybridTransport, false);
+  await rejectsWith(p.credentials.get(phoneOnly), "NotAllowedError");
+  sameValues(p.said.map(({ type }) => type), ["document", "request"]);
 });

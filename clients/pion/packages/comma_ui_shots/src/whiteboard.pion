@@ -74,6 +74,7 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
     video: None,
     lineage: comma_board::BoardLineage::empty(),
     pending_task: None,
+    source_file_path: None,
     hlc: "",
     field_hlcs: [],
     updated_at_ms: 1000L,
@@ -102,6 +103,7 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
     video: None,
     lineage: comma_board::BoardLineage::empty(),
     pending_task: None,
+    source_file_path: None,
     hlc: "",
     field_hlcs: [],
     updated_at_ms: 1001L,
@@ -227,7 +229,9 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
         status: "running",
         prompt: None,
         error: None,
+        source_cropped: false,
       }),
+      source_file_path: None,
       hlc: "",
       field_hlcs: [],
       updated_at_ms: 1002L,
@@ -279,6 +283,7 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
         status: "running",
         prompt: None,
         error: None,
+        source_cropped: false,
       }),
     }
     let _ = slot.engine.add_node(v2, select=false, 1002L)
@@ -303,6 +308,7 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
           status: "running",
           prompt: None,
           error: None,
+          source_cropped: false,
         }),
       }
     } else {
@@ -360,6 +366,7 @@ fn wb_shot_page(root : view::View, dark : Bool, background : String, show_grid :
         status: "running",
         prompt: Some("换夜景"),
         error: None,
+        source_cropped: false,
       }),
     }
     let hero_only = comma_board::BoardNode::{ ..slot.engine.doc.nodes[0], x: 24.0, y: 156.0, w: 204.0, h: 126.0 }
@@ -677,7 +684,9 @@ fn wb_skel_page(root : view::View, dark : Bool, cards : Int, resolve_ms : Double
         status: "running",
         prompt: None,
         error: None,
+        source_cropped: false,
       }),
+      source_file_path: None,
       hlc: "",
       field_hlcs: [],
       updated_at_ms: 1000L,
@@ -942,6 +951,7 @@ fn whiteboard_normal_skeleton_shots(dir : String, wanted : (String) -> Bool) -> 
               status: "running",
               prompt: None,
               error: None,
+              source_cropped: false,
             }),
           }
         }

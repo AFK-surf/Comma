@@ -1,0 +1,1216 @@
+// Unit and fake-process E2E tests for:
+// - Claude machine OAuth credential reading (keychain hook + ~/.claude/.credentials.json)
+// - Dual-lock (.oauth_refresh.lock + <realpath>.lock) loopback HTTP refresh & atomic write-back
+// - External concurrent update protection (never overwrites newer credentials)
+// - TaskRunner E2E: profile.env forwarding + dangerous var filtering (claude & codex)
+// - TaskRunner E2E: machine-claude valid token, expiring token refresh, missing credentials fail-closed
+// - TaskRunner E2E: machine-codex auth.json link re-verification before launch
+
+import "base_codec"
+import "fs"
+import "host_runtime"
+import "json"
+import "net"
+import "proc"
+import "sql_db"
+import "station_sys"
+import "station_tasks_core"
+import "thread"
+
+fn stage0c_paths_equal(a : String, b : String) -> Bool {
+  if fs::is_windows() {
+    ascii_lower(a.replace("\\", "/")) == ascii_lower(b.replace("\\", "/"))
+  } else {
+    a == b
+  }
+}
+
+struct LoopbackOAuthServer {
+  url : String
+  stop : AtomicInt
+  worker : thread::Thread
+  hits : AtomicInt
+  saw_both_locks : AtomicInt
+  last_body : Mutex[String]
+}
+
+fn start_loopback_oauth_server(
+  w : World,
+  status : Int,
+  resp_body : String,
+  check_lock_a : String = "",
+  check_lock_b : String = "",
+  overwrite_path : String = "",
+  overwrite_content : String = "",
+  entered : Option[Channel[Bool]] = None,
+  release : Option[Channel[Bool]] = None,
+) -> LoopbackOAuthServer {
+  let fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(fd >= 0, "bind loopback oauth server")
+  let port = tcp_local_port(w, fd)
+  assert(port > 0 && tcp_set_nonblock(w, fd, true), "configure loopback oauth server")
+  let stop = AtomicInt::new(0)
+  let hits = AtomicInt::new(0)
+  let saw_both_locks = AtomicInt::new(0)
+  let last_body = Mutex::new("")
+  let ready : Channel[Bool] = Channel::new(1)
+  let job = fn() {
+    station_sys::set_world(w)
+    let poller = match net::poller_new(w) {
+      Ok(p) => p
+      Err(_) => {
+        tcp_close(w, fd)
+        let _ = ready.send(false)
+        return
+      }
+    }
+    if !net::poller_add(w, poller, fd, net::EV_READ) {
+      net::poller_close(w, poller)
+      tcp_close(w, fd)
+      let _ = ready.send(false)
+      return
+    }
+    let _ = ready.send(true)
+    while stop.load() == 0 {
+      let _ = net::poller_wait(w, poller, 25)
+      let client = tcp_accept_nb(w, fd)
+      if client < 0 {
+        continue
+      }
+      serve_loopback_request(
+        w,
+        stop,
+        65536,
+        fn(req) {
+          let _ = hits.fetch_add(1)
+          let req_text = req.body.to_string()
+          let _ = last_body.replace_with(fn(_) { (req_text, ()) })
+          if check_lock_a != "" && check_lock_b != "" {
+            if station_sys::lstat_raw(check_lock_a).is_some() && station_sys::lstat_raw(check_lock_b).is_some() {
+              saw_both_locks.store(1)
+            }
+          }
+          if overwrite_path != "" {
+            let _ = station_sys::write_file_atomic(overwrite_path, overwrite_content.to_bytes(), mode = 384)
+          }
+          match entered {
+            Some(ch) => { let _ = ch.send(true) }
+            None => ()
+          }
+          match release {
+            Some(ch) => { let _ = ch.recv_timeout(10000L) }
+            None => ()
+          }
+          MeetingHttpResp::{
+            status: status,
+            headers: [("Content-Type", "application/json")],
+            body: resp_body.to_bytes(),
+          }
+        },
+        client,
+        stop,
+      )
+    }
+    net::poller_close(w, poller)
+    tcp_close(w, fd)
+  }
+  let worker = match thread::start(move job) {
+    Ok(th) => th
+    Err(e) => panic("start oauth server thread failed: " + e.to_string())
+  }
+  assert(ready.recv() == Some(true), "loopback oauth server ready")
+  LoopbackOAuthServer::{
+    url: "http://127.0.0.1:" + port.to_string() + "/v1/oauth/token",
+    stop,
+    worker,
+    hits,
+    saw_both_locks,
+    last_body,
+  }
+}
+
+fn LoopbackOAuthServer::close(self : LoopbackOAuthServer) -> Unit {
+  self.stop.store(1)
+  self.worker.join()
+}
+
+fn stage0c_set_session_profile(data_dir : String, skey : String, profile : String) -> Unit {
+  let db_path = coding_join(data_dir, "station.db")
+  let db = match sql_db::Db::create_isolated(db_path, wait_ms = 2000) {
+    Ok(d) => d
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  match db.run_args("UPDATE sessions SET profile = ? WHERE key = ?", [sql_db::SqlArg::Str(profile), sql_db::SqlArg::Str(skey)]) {
+    Ok(_) => ()
+    Err(e) => panic("update session profile failed: " + e.message)
+  }
+  let _ = db.close()
+}
+
+test "claude_oauth: keychain hook precedence, fail-closed unreadable keychain, and keychain save script" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "coauth-kc-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let claude_dir = fs::join(tmp, ".claude")
+  assert(station_sys::mkdir_p(claude_dir), "mkdir .claude")
+  let file_creds = "{\"claudeAiOauth\":{\"accessToken\":\"file-tok\",\"refreshToken\":\"file-ref\",\"expiresAt\":2000000000000}}"
+  assert(station_sys::write_file_atomic(fs::join(claude_dir, ".credentials.json"), file_creds.to_bytes(), mode = 384), "write file creds")
+  let env : Map[String, String] = Map::new()
+  let stop = AtomicInt::new(0)
+  let now_fn = fn() { 1_700_000_000_000L }
+
+  // 1. Keychain Found wins over file.
+  let kc_creds = "{\"claudeAiOauth\":{\"accessToken\":\"kc-tok\",\"refreshToken\":\"kc-ref\",\"expiresAt\":2000000000000}}"
+  let got_kc = claude_oauth_token_with_hooks(
+    w,
+    stop,
+    env,
+    "http://127.0.0.1:1/unused",
+    claude_dir,
+    true,
+    "",
+    CLAUDE_TOKEN_MARGIN_MS,
+    now_fn,
+    fn(_) { Some(ClaudeKeychainRead::Found(kc_creds)) },
+  )
+  assert(got_kc == Ok("kc-tok"), "keychain entry must take precedence over file")
+
+  // 2. Keychain Unreadable fails closed (must NOT fall back to file).
+  let got_unreadable = claude_oauth_token_with_hooks(
+    w,
+    stop,
+    env,
+    "http://127.0.0.1:1/unused",
+    claude_dir,
+    true,
+    "",
+    CLAUDE_TOKEN_MARGIN_MS,
+    now_fn,
+    fn(_) { Some(ClaudeKeychainRead::Unreadable) },
+  )
+  assert(got_unreadable is Err(_), "unreadable keychain must fail closed")
+
+  // 3. Keychain Found with malformed JSON fails closed (must NOT fall back to file).
+  let got_bad_json = claude_oauth_token_with_hooks(
+    w,
+    stop,
+    env,
+    "http://127.0.0.1:1/unused",
+    claude_dir,
+    true,
+    "",
+    CLAUDE_TOKEN_MARGIN_MS,
+    now_fn,
+    fn(_) { Some(ClaudeKeychainRead::Found("{broken")) },
+  )
+  assert(got_bad_json is Err(_), "malformed keychain JSON must fail closed")
+
+  // 4. Keychain Missing falls back to .credentials.json.
+  let got_fallback = claude_oauth_token_with_hooks(
+    w,
+    stop,
+    env,
+    "http://127.0.0.1:1/unused",
+    claude_dir,
+    true,
+    "",
+    CLAUDE_TOKEN_MARGIN_MS,
+    now_fn,
+    fn(_) { Some(ClaudeKeychainRead::Missing) },
+  )
+  assert(got_fallback == Ok("file-tok"), "missing keychain must fall back to file")
+
+  // 5. Keychain save keeps secret off argv and leaves .credentials.json untouched (POSIX).
+  if !fs::is_windows() {
+    let args_out = fs::join(tmp, "sec_args")
+    let stdin_out = fs::join(tmp, "sec_stdin")
+    let fake_sec = fs::join(tmp, "fake-security")
+    let body = "#!/bin/sh\necho \"$@\" > '" + args_out + "'\n/bin/cat > '" + stdin_out + "'\n"
+    assert(station_sys::write_file_atomic(fake_sec, body.to_bytes(), mode = 448), "write fake security")
+    let payload = "{\"other\":1,\"claudeAiOauth\":{\"accessToken\":\"new-kc\",\"refreshToken\":\"new-ref\"}}"
+    let saved = claude_creds_save(w, stop, env, claude_dir, true, payload, security_bin = fake_sec)
+    assert(saved is Ok(()), "keychain save succeeded")
+    let given_args = match fs::read_to_string(w, args_out) { Ok(s) => s.trim(); Err(_) => "" }
+    let given_stdin = match fs::read_to_string(w, stdin_out) { Ok(s) => s; Err(_) => "" }
+    assert(given_args == "-i", "security must receive only -i on argv, got: " + given_args)
+    assert(
+      given_stdin.starts_with("add-generic-password -U -a \"") &&
+      given_stdin.contains("-s \"Claude Code-credentials\"") &&
+      given_stdin.ends_with("-X \"" + base_codec::hex_encode(payload.to_bytes()) + "\"\n"),
+      "security stdin must carry hex-encoded payload: " + given_stdin,
+    )
+    let file_after = match fs::read_to_string(w, fs::join(claude_dir, ".credentials.json")) { Ok(s) => s; Err(_) => "" }
+    assert(file_after == file_creds, "keychain save must not modify .credentials.json")
+
+    let fail_sec = fs::join(tmp, "fake-security-refuse")
+    assert(station_sys::write_file_atomic(fail_sec, "#!/bin/sh\n/bin/cat > /dev/null\nexit 36\n".to_bytes(), mode = 448), "write refusing security")
+    let refused = claude_creds_save(w, stop, env, claude_dir, true, payload, security_bin = fail_sec)
+    assert(refused is Err(_), "refusing security must fail keychain save")
+    let file_after_refuse = match fs::read_to_string(w, fs::join(claude_dir, ".credentials.json")) { Ok(s) => s; Err(_) => "" }
+    assert(file_after_refuse == file_creds, "refused keychain save must not touch .credentials.json")
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "claude_oauth: expiring token acquires dual locks, refreshes over loopback HTTP, and writes atomically" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "coauth-refresh-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let claude_dir = fs::join(tmp, ".claude")
+  assert(station_sys::mkdir_p(claude_dir), "mkdir .claude")
+  let now : Int64 = 1_700_000_000_000L
+  // Expires in 2 minutes (<= 5 minute margin) -> must trigger renewal.
+  let initial = "{\"extraKey\":\"keep-me\",\"claudeAiOauth\":{\"accessToken\":\"old-tok\",\"refreshToken\":\"old-ref\",\"expiresAt\":1700000120000,\"scopes\":[\"user:inference\"]}}"
+  let creds_path = fs::join(claude_dir, ".credentials.json")
+  assert(station_sys::write_file_atomic(creds_path, initial.to_bytes(), mode = 384), "write expiring creds")
+
+  let current_lock = fs::join(claude_dir, ".oauth_refresh.lock")
+  let legacy_lock = station_sys::realpath(claude_dir).unwrap_or(claude_dir) + ".lock"
+  let srv = start_loopback_oauth_server(
+    w,
+    200,
+    "{\"access_token\":\"fresh-tok-99\",\"expires_in\":7200,\"refresh_token\":\"fresh-ref-99\"}",
+    check_lock_a = current_lock,
+    check_lock_b = legacy_lock,
+  )
+
+  let env : Map[String, String] = Map::new()
+  let got = claude_oauth_token_with_hooks(
+    w,
+    AtomicInt::new(0),
+    env,
+    srv.url,
+    claude_dir,
+    true,
+    "",
+    CLAUDE_TOKEN_MARGIN_MS,
+    fn() { now },
+    fn(_) { None },
+  )
+  srv.close()
+
+  assert(got == Ok("fresh-tok-99"), "expected refreshed token, got: " + match got { Ok(t) => t; Err(e) => "ERR:" + e })
+  assert(srv.hits.load() == 1, "expected exactly 1 OAuth POST")
+  assert(srv.saw_both_locks.load() == 1, "both .oauth_refresh.lock and <realpath>.lock must be held during refresh")
+  assert(station_sys::lstat_raw(current_lock).is_none(), "current lock must be released after refresh")
+  assert(station_sys::lstat_raw(legacy_lock).is_none(), "legacy lock must be released after refresh")
+  let req_body = srv.last_body.with_lock(fn(s) { s })
+  assert(req_body.contains("\"grant_type\":\"refresh_token\"") && req_body.contains("\"refresh_token\":\"old-ref\""), "request body must send refresh_token: " + req_body)
+
+  let persisted = match fs::read_to_string(w, creds_path) { Ok(s) => s; Err(e) => panic("read updated creds: " + e.to_string()) }
+  let parsed = match base_codec::json_parse(persisted) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("parse updated creds: " + e)
+  }
+  assert(claude_json_str(parsed, "extraKey") == "keep-me", "unrelated top-level fields must be preserved")
+  let oauth = claude_json_prop(parsed, "claudeAiOauth")
+  assert(claude_json_str(oauth, "accessToken") == "fresh-tok-99", "accessToken updated on disk")
+  assert(claude_json_str(oauth, "refreshToken") == "fresh-ref-99", "refreshToken updated on disk")
+  match claude_json_prop(oauth, "expiresAt") {
+    base_codec::Json::Num(n, _) => assert(n.to_int64() == now + 7200000L, "expiresAt updated on disk")
+    _ => panic("expected numeric expiresAt")
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "claude_oauth: external credential update during refresh wins and is not overwritten" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "coauth-race-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let claude_dir = fs::join(tmp, ".claude")
+  assert(station_sys::mkdir_p(claude_dir), "mkdir .claude")
+  let now : Int64 = 1_700_000_000_000L
+  let creds_path = fs::join(claude_dir, ".credentials.json")
+  let initial = "{\"claudeAiOauth\":{\"accessToken\":\"old-tok\",\"refreshToken\":\"old-ref\",\"expiresAt\":1700000060000}}"
+  let external = "{\"claudeAiOauth\":{\"accessToken\":\"external-winner-tok\",\"refreshToken\":\"external-new-ref\",\"expiresAt\":1700009999000}}"
+  assert(station_sys::write_file_atomic(creds_path, initial.to_bytes(), mode = 384), "write initial creds")
+
+  let srv = start_loopback_oauth_server(
+    w,
+    200,
+    "{\"access_token\":\"stale-refresh-tok\",\"expires_in\":3600,\"refresh_token\":\"stale-refresh-ref\"}",
+    overwrite_path = creds_path,
+    overwrite_content = external,
+  )
+
+  let env : Map[String, String] = Map::new()
+  let got = claude_oauth_token_with_hooks(
+    w,
+    AtomicInt::new(0),
+    env,
+    srv.url,
+    claude_dir,
+    true,
+    "",
+    CLAUDE_TOKEN_MARGIN_MS,
+    fn() { now },
+    fn(_) { None },
+  )
+  srv.close()
+
+  assert(got == Ok("external-winner-tok"), "external newer token must win, got: " + match got { Ok(t) => t; Err(e) => "ERR:" + e })
+  let on_disk = match fs::read_to_string(w, creds_path) { Ok(s) => s; Err(_) => "" }
+  assert(on_disk == external, "external credentials on disk must NOT be overwritten: " + on_disk)
+
+  // Case 2 (P1-5): same refreshToken, external update changed accessToken & expiresAt (far future).
+  let initial2 = "{\"claudeAiOauth\":{\"accessToken\":\"old-tok-2\",\"refreshToken\":\"same-ref\",\"expiresAt\":1700000060000}}"
+  let external_same_ref = "{\"claudeAiOauth\":{\"accessToken\":\"ext-same-ref-tok\",\"refreshToken\":\"same-ref\",\"expiresAt\":1700009999000}}"
+  assert(station_sys::write_file_atomic(creds_path, initial2.to_bytes(), mode = 384), "write initial2")
+  let srv2 = start_loopback_oauth_server(
+    w,
+    200,
+    "{\"access_token\":\"stale-2\",\"expires_in\":3600,\"refresh_token\":\"stale-ref-2\"}",
+    overwrite_path = creds_path,
+    overwrite_content = external_same_ref,
+  )
+  let got2 = claude_oauth_token_with_hooks(
+    w,
+    AtomicInt::new(0),
+    env,
+    srv2.url,
+    claude_dir,
+    true,
+    "",
+    CLAUDE_TOKEN_MARGIN_MS,
+    fn() { now },
+    fn(_) { None },
+  )
+  srv2.close()
+  assert(got2 == Ok("ext-same-ref-tok"), "same-refreshToken external accessToken update must win")
+  let on_disk2 = match fs::read_to_string(w, creds_path) { Ok(s) => s; Err(_) => "" }
+  assert(on_disk2 == external_same_ref, "same-refreshToken external update must NOT be overwritten")
+
+  // Case 3 (P1-5): external login expiring in 60s (within 5-minute CLAUDE_TOKEN_MARGIN_MS) is NOT usable.
+  let external_expiring_60s = "{\"claudeAiOauth\":{\"accessToken\":\"ext-short-tok\",\"refreshToken\":\"ext-short-ref\",\"expiresAt\":1700000060000}}"
+  assert(station_sys::write_file_atomic(creds_path, initial.to_bytes(), mode = 384), "write initial3")
+  let srv3 = start_loopback_oauth_server(
+    w,
+    200,
+    "{\"access_token\":\"stale-3\",\"expires_in\":3600,\"refresh_token\":\"stale-ref-3\"}",
+    overwrite_path = creds_path,
+    overwrite_content = external_expiring_60s,
+  )
+  let got3 = claude_oauth_token_with_hooks(
+    w,
+    AtomicInt::new(0),
+    env,
+    srv3.url,
+    claude_dir,
+    true,
+    "",
+    CLAUDE_TOKEN_MARGIN_MS,
+    fn() { now },
+    fn(_) { None },
+  )
+  srv3.close()
+  assert(got3 is Err(_), "60s-expiring external login must fail under 5-minute margin")
+  let on_disk3 = match fs::read_to_string(w, creds_path) { Ok(s) => s; Err(_) => "" }
+  assert(on_disk3 == external_expiring_60s, "60s-expiring external login must NOT be overwritten")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "claude_oauth: missing credentials returns explicit error" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "coauth-miss-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let env : Map[String, String] = Map::new()
+  env.set("HOME", tmp)
+  if fs::is_windows() {
+    env.set("USERPROFILE", tmp)
+  }
+  let res = claude_oauth_token_with_hooks(
+    w,
+    AtomicInt::new(0),
+    env,
+    "http://127.0.0.1:1/unused",
+    fs::join(tmp, ".claude"),
+    true,
+    "",
+    CLAUDE_TOKEN_MARGIN_MS,
+    fn() { 1_700_000_000_000L },
+    fn(_) { None },
+  )
+  assert(res is Err(_), "missing credentials must fail explicitly")
+  let _ = fs::remove_all(w, tmp)
+}
+
+/// Fake Claude CLI that dumps ONLY the specific asserted environment variables to `env_dump`
+/// (never full `os.environ`) and immediately completes the turn via `chat_post(kind="all_done")`.
+fn stage0c_write_fake_claude_env_dump(w : World, dir : String, name : String, env_dump : String) -> String {
+  let py_body =
+  "import json, os, re, sys, urllib.request\n" +
+  "KEYS = ['ANTHROPIC_API_KEY', 'CUSTOM_SAFE', 'LD_PRELOAD', 'HTTP_PROXY', 'CLAUDE_CONFIG_DIR', 'PATH', 'CLAUDE_CODE_OAUTH_TOKEN']\n" +
+  "captured = {k: os.environ[k] for k in KEYS if k in os.environ}\n" +
+  "with open(" + json::stringify(json::JsonValue::JStr(env_dump)) + ", 'w', encoding='utf-8') as f:\n" +
+  "    json.dump(captured, f)\n" +
+  "sid = ''\n" +
+  "mcp_file = ''\n" +
+  "args = sys.argv[1:]\n" +
+  "i = 0\n" +
+  "while i < len(args):\n" +
+  "    if args[i].startswith('--session-id='): sid = args[i][len('--session-id='):]\n" +
+  "    elif args[i].startswith('--resume='): sid = args[i][len('--resume='):]\n" +
+  "    elif args[i] == '--mcp-config' and i + 1 < len(args):\n" +
+  "        i += 1; mcp_file = args[i]\n" +
+  "    i += 1\n" +
+  "with open(mcp_file, 'r', encoding='utf-8') as f: cfg = json.load(f)\n" +
+  "srv = next(iter(cfg['mcpServers'].values()))\n" +
+  "headers = {'Content-Type': 'application/json'}\n" +
+  "for k, v in srv.get('headers', {}).items():\n" +
+  "    headers[k] = re.sub(r'\\$\\{([^}]+)\\}', lambda m: os.environ.get(m.group(1), ''), v)\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line: continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    if msg.get('type') != 'user': continue\n" +
+  "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)\n" +
+  "    req_body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'chat_post', 'arguments': {'text': 'done', 'kind': 'all_done', 'done': 'Finished claude env capture with evidence'}}}).encode('utf-8')\n" +
+  "    req = urllib.request.Request(srv['url'], data=req_body, headers=headers, method='POST')\n" +
+  "    urllib.request.urlopen(req, timeout=10).read()\n" +
+  "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': sid, 'result': 'ok'}), flush=True)\n" +
+  "sys.exit(0)\n"
+  sp5c_write_py_script(w, dir, name, py_body)[0]
+}
+
+/// Fake Codex app-server CLI (`codex app-server --listen stdio://`) that dumps ONLY the specific
+/// asserted environment keys, `sys.argv[1:]`, and `<CODEX_HOME>/auth.json` contents to `capture_path`,
+/// then completes one turn via MCP `chat_post`.
+fn stage0c_write_fake_codex_capture(w : World, dir : String, name : String, capture_path : String) -> String {
+  let py_body =
+  "import json, os, sys, urllib.request\n" +
+  "KEYS = ['EMBER_API_KEY', 'CODEX_SAFE', 'LD_PRELOAD', 'CODEX_HOME', 'PATH']\n" +
+  "captured_env = {k: os.environ[k] for k in KEYS if k in os.environ}\n" +
+  "codex_home = os.environ.get('CODEX_HOME', '')\n" +
+  "auth_path = os.path.join(codex_home, 'auth.json') if codex_home else ''\n" +
+  "auth_text = ''\n" +
+  "auth_is_link = os.path.islink(auth_path) if auth_path else False\n" +
+  "if auth_path and os.path.exists(auth_path):\n" +
+  "    with open(auth_path, 'r', encoding='utf-8') as af:\n" +
+  "        auth_text = af.read()\n" +
+  "with open(" + json::stringify(json::JsonValue::JStr(capture_path)) + ", 'w', encoding='utf-8') as f:\n" +
+  "    json.dump({'env': captured_env, 'argv': sys.argv[1:], 'auth_text': auth_text, 'auth_is_link': auth_is_link}, f)\n" +
+  "mcp_url = ''\n" +
+  "mcp_auth = ''\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line: continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    m = msg.get('method', '')\n" +
+  "    rid = msg.get('id')\n" +
+  "    if m == 'initialize':\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n" +
+  "    elif m == 'thread/start':\n" +
+  "        cfg = msg.get('params', {}).get('config', {})\n" +
+  "        comma = cfg.get('mcp_servers', {}).get('comma', {})\n" +
+  "        mcp_url = comma.get('url', '')\n" +
+  "        mcp_auth = comma.get('http_headers', {}).get('Authorization', '')\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'thread': {'id': 'thr-codex-1'}}}), flush=True)\n" +
+  "    elif m == 'turn/start':\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'turn': {'id': 'turn-1'}}}), flush=True)\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/started', 'params': {'threadId': 'thr-codex-1', 'turn': {'id': 'turn-1'}}}), flush=True)\n" +
+  "        if mcp_url:\n" +
+  "            req_body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'chat_post', 'arguments': {'text': 'codex done', 'kind': 'all_done', 'done': 'Finished codex env capture with evidence'}}}).encode('utf-8')\n" +
+  "            req = urllib.request.Request(mcp_url, data=req_body, headers={'Content-Type': 'application/json', 'Authorization': mcp_auth}, method='POST')\n" +
+  "            urllib.request.urlopen(req, timeout=10).read()\n" +
+  "        print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'threadId': 'thr-codex-1', 'turn': {'id': 'turn-1', 'status': 'completed'}}}), flush=True)\n" +
+  "sys.exit(0)\n"
+  sp5c_write_py_script(w, dir, name, py_body)[0]
+}
+
+test "task_runner E2E: profile.env forwards api_key & custom vars to claude and codex while filtering dangerous vars" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "tr-prof-env-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  let cfg_json =
+  "{\"profiles\":[" +
+  "{\"id\":\"anth-prof\",\"runtime\":\"claude\",\"credential\":\"api_key\",\"source\":\"anthropic\",\"key\":\"sk-ant-e2e\",\"home\":\"homes/anth-prof\",\"env\":{\"CUSTOM_SAFE\":\"from-profile\",\"LD_PRELOAD\":\"/evil.so\",\"PATH\":\"/evil\",\"CLAUDE_CONFIG_DIR\":\"/evil-dir\",\"HTTP_PROXY\":\"http://evil:9\"}}," +
+  "{\"id\":\"codex-prof\",\"runtime\":\"codex\",\"credential\":\"api_key\",\"source\":\"openai\",\"key\":\"sk-oai-e2e\",\"home\":\"homes/codex-prof\",\"env\":{\"CODEX_SAFE\":\"codex-ok\",\"CODEX_HOME\":\"/evil-codex\",\"LD_PRELOAD\":\"/evil.so\",\"PATH\":\"/evil\"}}" +
+  "]}"
+  assert(station_sys::write_file_atomic(coding_join(data_dir, "config.json"), cfg_json.to_bytes(), mode = 384), "write config.json")
+
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_100_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(
+    seed.open_local_page("EMBER", "1700000100.000001", session_key = Some("sess-env-claude"), runtime = "claude", workspace = coding_join(tmp, "ws-c")) is Ok(_),
+    "open claude local page",
+  )
+  assert(
+    seed.open_local_page("EMBER", "1700000100.000002", session_key = Some("sess-env-codex"), runtime = "codex", workspace = coding_join(tmp, "ws-x")) is Ok(_),
+    "open codex local page",
+  )
+  let _ = seed.close()
+  stage0c_set_session_profile(data_dir, "sess-env-claude", "anth-prof")
+  stage0c_set_session_profile(data_dir, "sess-env-codex", "codex-prof")
+
+  let claude_dump = coding_join(tmp, "claude_env.json")
+  let codex_dump = coding_join(tmp, "codex_capture.json")
+  let fake_claude = stage0c_write_fake_claude_env_dump(w, tmp, "fake_claude_env", claude_dump)
+  let fake_codex = stage0c_write_fake_codex_capture(w, tmp, "fake_codex_env", codex_dump)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.set_test_claude_bin(Some(fake_claude))
+  data_hub.set_test_codex_bin(Some(fake_codex))
+  data_hub.set_test_claude_keychain(Some(ClaudeKeychainRead::Missing))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  let say_c = dispatch_request(
+    w,
+    cfg,
+    "say-env-c",
+    "task.say",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("EMBER/1700000100.000001")),
+      json::field("text", json::JsonValue::JStr("check claude env")),
+      json::field("key", json::JsonValue::JStr("k-env-c")),
+    ]),
+  )
+  assert(msg_get_str(say_c, "error") == "", "task.say claude failed")
+  let (oc, dc, detc) = task_runner_wait_turn_done(w, data_dir, "sess-env-claude", 15000L)
+  assert(oc == "completed" && dc == "all_done", "claude turn failed: " + oc + " " + detc)
+
+  let say_x = dispatch_request(
+    w,
+    cfg,
+    "say-env-x",
+    "task.say",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("EMBER/1700000100.000002")),
+      json::field("text", json::JsonValue::JStr("check codex env")),
+      json::field("key", json::JsonValue::JStr("k-env-x")),
+    ]),
+  )
+  assert(msg_get_str(say_x, "error") == "", "task.say codex failed")
+  let (ox, dx, detx) = task_runner_wait_turn_done(w, data_dir, "sess-env-codex", 15000L)
+  assert(ox == "completed" && dx == "all_done", "codex turn failed: " + ox + " " + detx)
+
+  let c_env = match json::parse(match fs::read_to_string(w, claude_dump) { Ok(s) => s; Err(_) => "" }) {
+    Ok(v) => v
+    Err(e) => panic("parse claude env dump: " + e)
+  }
+  assert(json_get_str(c_env, "ANTHROPIC_API_KEY") == Some("sk-ant-e2e"), "claude received ANTHROPIC_API_KEY")
+  assert(json_get_str(c_env, "CUSTOM_SAFE") == Some("from-profile"), "claude received CUSTOM_SAFE")
+  assert(json_get_str(c_env, "LD_PRELOAD") is None, "claude filtered LD_PRELOAD")
+  assert(json_get_str(c_env, "HTTP_PROXY") != Some("http://evil:9"), "claude filtered HTTP_PROXY")
+  assert(stage0c_paths_equal(json_get_str(c_env, "CLAUDE_CONFIG_DIR").unwrap_or(""), fs::join(data_dir, "homes/anth-prof")), "claude kept profile home")
+  assert(json_get_str(c_env, "PATH").unwrap_or("") != "/evil", "claude filtered evil PATH")
+
+  let x_cap = match json::parse(match fs::read_to_string(w, codex_dump) { Ok(s) => s; Err(_) => "" }) {
+    Ok(v) => v
+    Err(e) => panic("parse codex capture: " + e)
+  }
+  let x_env = match json_get_field(x_cap, "env") { Some(v) => v; None => json::JsonValue::JNull }
+  assert(json_get_str(x_env, "EMBER_API_KEY") == Some("sk-oai-e2e"), "codex received EMBER_API_KEY")
+  assert(json_get_str(x_env, "CODEX_SAFE") == Some("codex-ok"), "codex received CODEX_SAFE")
+  assert(json_get_str(x_env, "LD_PRELOAD") is None, "codex filtered LD_PRELOAD")
+  assert(stage0c_paths_equal(json_get_str(x_env, "CODEX_HOME").unwrap_or(""), fs::join(data_dir, "homes/codex-prof")), "codex kept profile home")
+  assert(json_get_str(x_env, "PATH").unwrap_or("") != "/evil", "codex filtered evil PATH")
+  // P1-6: assert Codex argv carries custom provider -c overrides.
+  let x_argv : Array[String] = []
+  match json_get_field(x_cap, "argv") {
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        match item {
+          json::JsonValue::JStr(s) => x_argv.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  assert(arr_contains_str(x_argv, "model_provider='api'"), "codex argv must include model_provider=api")
+  assert(arr_contains_str(x_argv, "model_providers.api.base_url='https://api.openai.com/v1'"), "codex argv must include base_url")
+  assert(arr_contains_str(x_argv, "model_providers.api.env_key='EMBER_API_KEY'"), "codex argv must include env_key")
+
+  hub_guard.stop_and_join()
+  data_hub.set_test_claude_bin(None)
+  data_hub.set_test_codex_bin(None)
+  data_hub.set_test_claude_keychain(None)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "task_runner E2E: machine-claude injects valid token, refreshes expiring token, and fails clearly when missing" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "tr-mach-claude-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let fake_home = coding_join(tmp, "home")
+  let fake_claude_dir = coding_join(fake_home, ".claude")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()) && coding_mkdir_p(w, fake_claude_dir) is Ok(()), "mkdirs")
+  let cfg_json = "{\"profiles\":[{\"id\":\"machine-claude\",\"runtime\":\"claude\",\"credential\":\"machine\",\"source\":\"claude\",\"home\":\"homes/machine-claude\",\"env\":{}}]}"
+  assert(station_sys::write_file_atomic(coding_join(data_dir, "config.json"), cfg_json.to_bytes(), mode = 384), "write config.json")
+
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_200_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(seed.open_local_page("EMBER", "1700000200.000001", session_key = Some("sess-mc-valid"), runtime = "claude", workspace = coding_join(tmp, "ws-1")) is Ok(_), "open page 1")
+  assert(seed.open_local_page("EMBER", "1700000200.000002", session_key = Some("sess-mc-refresh"), runtime = "claude", workspace = coding_join(tmp, "ws-2")) is Ok(_), "open page 2")
+  assert(seed.open_local_page("EMBER", "1700000200.000003", session_key = Some("sess-mc-missing"), runtime = "claude", workspace = coding_join(tmp, "ws-3")) is Ok(_), "open page 3")
+  let _ = seed.close()
+  stage0c_set_session_profile(data_dir, "sess-mc-valid", "machine-claude")
+  stage0c_set_session_profile(data_dir, "sess-mc-refresh", "machine-claude")
+  stage0c_set_session_profile(data_dir, "sess-mc-missing", "machine-claude")
+
+  let env_dump = coding_join(tmp, "mc_env.json")
+  let fake_claude = stage0c_write_fake_claude_env_dump(w, tmp, "fake_mc_claude", env_dump)
+  let srv = start_loopback_oauth_server(
+    w,
+    200,
+    "{\"access_token\":\"refreshed-e2e-tok\",\"expires_in\":7200,\"refresh_token\":\"refreshed-e2e-ref\"}",
+  )
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.set_test_claude_bin(Some(fake_claude))
+  data_hub.set_test_machine_home(Some(fake_home))
+  data_hub.set_test_claude_token_url(Some(srv.url))
+  data_hub.set_test_claude_keychain(Some(ClaudeKeychainRead::Missing))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  // Case A: valid non-expiring token (expiresAt in year 2100).
+  let creds_path = coding_join(fake_claude_dir, ".credentials.json")
+  assert(
+    station_sys::write_file_atomic(
+      creds_path,
+      "{\"claudeAiOauth\":{\"accessToken\":\"valid-machine-tok\",\"refreshToken\":\"r1\",\"expiresAt\":4102444800000}}".to_bytes(),
+      mode = 384,
+    ),
+    "write valid creds",
+  )
+  let say1 = dispatch_request(w, cfg, "say-mc-1", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000200.000001")),
+    json::field("text", json::JsonValue::JStr("run valid")),
+    json::field("key", json::JsonValue::JStr("k-mc-1")),
+  ]))
+  assert(msg_get_str(say1, "error") == "", "say1 failed")
+  let (o1, d1, det1) = task_runner_wait_turn_done(w, data_dir, "sess-mc-valid", 15000L)
+  assert(o1 == "completed" && d1 == "all_done", "case A failed: " + o1 + " " + det1)
+  let e1 = match json::parse(match fs::read_to_string(w, env_dump) { Ok(s) => s; Err(_) => "" }) { Ok(v) => v; Err(e) => panic(e) }
+  assert(json_get_str(e1, "CLAUDE_CODE_OAUTH_TOKEN") == Some("valid-machine-tok"), "case A injected CLAUDE_CODE_OAUTH_TOKEN")
+  assert(stage0c_paths_equal(json_get_str(e1, "CLAUDE_CONFIG_DIR").unwrap_or(""), fs::join(data_dir, "homes/machine-claude")), "case A kept CLAUDE_CONFIG_DIR")
+  assert(srv.hits.load() == 0, "valid token must not call OAuth refresh")
+
+  // Case B: expiring token (expiresAt = 1000 -> already expired) refreshes via loopback OAuth and persists.
+  assert(
+    station_sys::write_file_atomic(
+      creds_path,
+      "{\"claudeAiOauth\":{\"accessToken\":\"expired-tok\",\"refreshToken\":\"r2\",\"expiresAt\":1000}}".to_bytes(),
+      mode = 384,
+    ),
+    "write expired creds",
+  )
+  let say2 = dispatch_request(w, cfg, "say-mc-2", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000200.000002")),
+    json::field("text", json::JsonValue::JStr("run refresh")),
+    json::field("key", json::JsonValue::JStr("k-mc-2")),
+  ]))
+  assert(msg_get_str(say2, "error") == "", "say2 failed")
+  let (o2, d2, det2) = task_runner_wait_turn_done(w, data_dir, "sess-mc-refresh", 15000L)
+  assert(o2 == "completed" && d2 == "all_done", "case B failed: " + o2 + " " + det2)
+  let e2 = match json::parse(match fs::read_to_string(w, env_dump) { Ok(s) => s; Err(_) => "" }) { Ok(v) => v; Err(e) => panic(e) }
+  assert(json_get_str(e2, "CLAUDE_CODE_OAUTH_TOKEN") == Some("refreshed-e2e-tok"), "case B injected refreshed token")
+  assert(srv.hits.load() == 1, "expired token must call OAuth refresh once")
+  let persisted = match fs::read_to_string(w, creds_path) { Ok(s) => s; Err(_) => "" }
+  assert(persisted.contains("\"refreshed-e2e-tok\"") && persisted.contains("\"refreshed-e2e-ref\""), "refreshed token persisted to .credentials.json")
+
+  // Case C: missing credentials fails clearly as cannot_start and does NOT run fake claude.
+  let _ = fs::remove_file(w, creds_path)
+  let _ = fs::remove_file(w, env_dump)
+  let say3 = dispatch_request(w, cfg, "say-mc-3", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000200.000003")),
+    json::field("text", json::JsonValue::JStr("run missing")),
+    json::field("key", json::JsonValue::JStr("k-mc-3")),
+  ]))
+  assert(msg_get_str(say3, "error") == "", "say3 failed")
+  let (o3, _, det3) = task_runner_wait_turn_done(w, data_dir, "sess-mc-missing", 15000L)
+  assert(o3 == "cannot_start", "missing creds must fail as cannot_start, got: " + o3 + " " + det3)
+  assert(det3.contains("machine claude login unavailable"), "clear error detail expected, got: " + det3)
+  assert(match fs::try_exists(w, env_dump) { Ok(false) => true; _ => false }, "fake claude must not be spawned when credentials are missing")
+
+  hub_guard.stop_and_join()
+  srv.close()
+  data_hub.set_test_claude_bin(None)
+  data_hub.set_test_machine_home(None)
+  data_hub.set_test_claude_token_url(None)
+  data_hub.set_test_claude_keychain(None)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "task_runner E2E: machine-codex re-links auth.json before launch when deleted or replaced" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "tr-mach-codex-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let fake_home = coding_join(tmp, "home")
+  let codex_src_dir = coding_join(fake_home, ".codex")
+  let mach_codex_home = coding_join(coding_join(data_dir, "homes"), "machine-codex")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()) && coding_mkdir_p(w, codex_src_dir) is Ok(()) && coding_mkdir_p(w, mach_codex_home) is Ok(()), "mkdirs")
+  let real_auth = "{\"tokens\":{\"access_token\":\"machine-codex-real-tok\"}}"
+  assert(station_sys::write_file_atomic(coding_join(codex_src_dir, "auth.json"), real_auth.to_bytes(), mode = 384), "write machine auth.json")
+  // Replace homes/machine-codex/auth.json with a stale regular file before launch.
+  assert(station_sys::write_file_atomic(coding_join(mach_codex_home, "auth.json"), "{\"stale\":true}".to_bytes(), mode = 384), "write stale auth.json")
+
+  let cfg_json = "{\"profiles\":[{\"id\":\"machine-codex\",\"runtime\":\"codex\",\"credential\":\"machine\",\"source\":\"codex\",\"home\":\"homes/machine-codex\",\"env\":{}}]}"
+  assert(station_sys::write_file_atomic(coding_join(data_dir, "config.json"), cfg_json.to_bytes(), mode = 384), "write config.json")
+
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_300_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(seed.open_local_page("EMBER", "1700000300.000001", session_key = Some("sess-mx-1"), runtime = "codex", workspace = coding_join(tmp, "ws-1")) is Ok(_), "open page 1")
+  assert(seed.open_local_page("EMBER", "1700000300.000002", session_key = Some("sess-mx-2"), runtime = "codex", workspace = coding_join(tmp, "ws-2")) is Ok(_), "open page 2")
+  assert(seed.open_local_page("EMBER", "1700000300.000003", session_key = Some("sess-mx-3"), runtime = "codex", workspace = coding_join(tmp, "ws-3")) is Ok(_), "open page 3")
+  let _ = seed.close()
+  stage0c_set_session_profile(data_dir, "sess-mx-1", "machine-codex")
+  stage0c_set_session_profile(data_dir, "sess-mx-2", "machine-codex")
+  stage0c_set_session_profile(data_dir, "sess-mx-3", "machine-codex")
+
+  let capture_path = coding_join(tmp, "codex_mach_capture.json")
+  let fake_codex = stage0c_write_fake_codex_capture(w, tmp, "fake_mc_codex", capture_path)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.set_test_codex_bin(Some(fake_codex))
+  data_hub.set_test_machine_home(Some(fake_home))
+  data_hub.set_test_claude_keychain(Some(ClaudeKeychainRead::Missing))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  // Run 1: stale regular file gets replaced by link to machine's real auth.json.
+  let say1 = dispatch_request(w, cfg, "say-mx-1", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000300.000001")),
+    json::field("text", json::JsonValue::JStr("check replaced auth")),
+    json::field("key", json::JsonValue::JStr("k-mx-1")),
+  ]))
+  assert(msg_get_str(say1, "error") == "", "say1 failed")
+  let (o1, d1, det1) = task_runner_wait_turn_done(w, data_dir, "sess-mx-1", 15000L)
+  assert(o1 == "completed" && d1 == "all_done", "run 1 failed: " + o1 + " " + det1)
+  let cap1 = match json::parse(match fs::read_to_string(w, capture_path) { Ok(s) => s; Err(_) => "" }) { Ok(v) => v; Err(e) => panic(e) }
+  assert(json_get_str(cap1, "auth_text") == Some(real_auth), "replaced auth.json must be re-linked to machine auth.json")
+
+  // P1-3: Mutate source auth.json in place and verify target reads the updated content immediately (real link, not copy).
+  let live_updated_auth = "{\"tokens\":{\"access_token\":\"machine-codex-live-updated\"}}"
+  assert(fs::write_file(w, coding_join(codex_src_dir, "auth.json"), live_updated_auth.to_bytes()) is Ok(()), "mutate source auth.json in place")
+  let read_via_target = match fs::read_to_string(w, coding_join(mach_codex_home, "auth.json")) { Ok(s) => s; Err(_) => "" }
+  assert(read_via_target == live_updated_auth, "target auth.json must reflect live source edits via symlink/hardlink")
+
+  // Run 2: deleted auth.json gets recreated before launch.
+  let _ = fs::remove_file(w, coding_join(mach_codex_home, "auth.json"))
+  let _ = fs::remove_file(w, capture_path)
+  let say2 = dispatch_request(w, cfg, "say-mx-2", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000300.000002")),
+    json::field("text", json::JsonValue::JStr("check deleted auth")),
+    json::field("key", json::JsonValue::JStr("k-mx-2")),
+  ]))
+  assert(msg_get_str(say2, "error") == "", "say2 failed")
+  let (o2, d2, det2) = task_runner_wait_turn_done(w, data_dir, "sess-mx-2", 15000L)
+  assert(o2 == "completed" && d2 == "all_done", "run 2 failed: " + o2 + " " + det2)
+  let cap2 = match json::parse(match fs::read_to_string(w, capture_path) { Ok(s) => s; Err(_) => "" }) { Ok(v) => v; Err(e) => panic(e) }
+  assert(json_get_str(cap2, "auth_text") == Some(live_updated_auth), "deleted auth.json must be re-linked to machine auth.json")
+
+  // Run 3 (P1-3 fail-closed): when source auth.json is missing, fail closed instead of launching with stale file.
+  let _ = fs::remove_file(w, coding_join(codex_src_dir, "auth.json"))
+  let _ = fs::remove_file(w, coding_join(mach_codex_home, "auth.json"))
+  assert(station_sys::write_file_atomic(coding_join(mach_codex_home, "auth.json"), "{\"stale\":true}".to_bytes(), mode = 384), "write stale fallback")
+  let _ = fs::remove_file(w, capture_path)
+  let say3 = dispatch_request(w, cfg, "say-mx-3", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000300.000003")),
+    json::field("text", json::JsonValue::JStr("check missing source")),
+    json::field("key", json::JsonValue::JStr("k-mx-3")),
+  ]))
+  assert(msg_get_str(say3, "error") == "", "say3 failed")
+  let (o3, _, det3) = task_runner_wait_turn_done(w, data_dir, "sess-mx-3", 15000L)
+  assert(o3 == "cannot_start", "missing source auth.json must fail closed as cannot_start, got: " + o3 + " " + det3)
+  assert(det3.contains("machine codex login unavailable"), "clear error expected, got: " + det3)
+  assert(match fs::try_exists(w, capture_path) { Ok(false) => true; _ => false }, "fake codex must not launch when source auth.json is missing")
+
+  hub_guard.stop_and_join()
+  data_hub.set_test_codex_bin(None)
+  data_hub.set_test_machine_home(None)
+  data_hub.set_test_claude_keychain(None)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "task_runner E2E: in-flight OAuth refresh finishes persisting rotated token on cancel and does not block concurrent task" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "tr-oauth-async-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let fake_home = coding_join(tmp, "home")
+  let fake_claude_dir = coding_join(fake_home, ".claude")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()) && coding_mkdir_p(w, fake_claude_dir) is Ok(()), "mkdirs")
+  let cfg_json =
+  "{\"profiles\":[" +
+  "{\"id\":\"machine-claude\",\"runtime\":\"claude\",\"credential\":\"machine\",\"source\":\"claude\",\"home\":\"homes/machine-claude\",\"env\":{}}," +
+  "{\"id\":\"anth-fast\",\"runtime\":\"claude\",\"credential\":\"api_key\",\"source\":\"anthropic\",\"key\":\"sk-ant-fast\",\"home\":\"homes/anth-fast\",\"env\":{}}" +
+  "]}"
+  assert(station_sys::write_file_atomic(coding_join(data_dir, "config.json"), cfg_json.to_bytes(), mode = 384), "write config.json")
+  let creds_path = coding_join(fake_claude_dir, ".credentials.json")
+  assert(
+    station_sys::write_file_atomic(
+      creds_path,
+      "{\"claudeAiOauth\":{\"accessToken\":\"exp-tok\",\"refreshToken\":\"exp-ref\",\"expiresAt\":1000}}".to_bytes(),
+      mode = 384,
+    ),
+    "write expired creds",
+  )
+
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_400_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(seed.open_local_page("EMBER", "1700000400.000001", session_key = Some("sess-slow-mc"), runtime = "claude", workspace = coding_join(tmp, "ws-slow")) is Ok(_), "open slow page")
+  assert(seed.open_local_page("EMBER", "1700000400.000002", session_key = Some("sess-fast-other"), runtime = "claude", workspace = coding_join(tmp, "ws-fast")) is Ok(_), "open fast page")
+  assert(seed.open_local_page("EMBER", "1700000400.000003", session_key = Some("sess-deleted-prof"), runtime = "claude", workspace = coding_join(tmp, "ws-del")) is Ok(_), "open deleted-profile page")
+  let _ = seed.close()
+  stage0c_set_session_profile(data_dir, "sess-slow-mc", "machine-claude")
+  stage0c_set_session_profile(data_dir, "sess-fast-other", "anth-fast")
+  stage0c_set_session_profile(data_dir, "sess-deleted-prof", "deleted-profile-id")
+
+  let fast_dump = coding_join(tmp, "fast_env.json")
+  let fake_claude = stage0c_write_fake_claude_env_dump(w, tmp, "fake_async_claude", fast_dump)
+  let entered : Channel[Bool] = Channel::new(1)
+  let release : Channel[Bool] = Channel::new(1)
+  let srv = start_loopback_oauth_server(
+    w,
+    200,
+    "{\"access_token\":\"rotated-after-cancel-tok\",\"expires_in\":7200,\"refresh_token\":\"rotated-after-cancel-ref\"}",
+    entered = Some(entered),
+    release = Some(release),
+  )
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.set_test_claude_bin(Some(fake_claude))
+  data_hub.set_test_machine_home(Some(fake_home))
+  data_hub.set_test_claude_token_url(Some(srv.url))
+  data_hub.set_test_claude_keychain(Some(ClaudeKeychainRead::Missing))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  // 1. Trigger machine-claude whose OAuth refresh will block in the loopback server.
+  let say_slow = dispatch_request(w, cfg, "say-slow", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000400.000001")),
+    json::field("text", json::JsonValue::JStr("trigger blocked refresh")),
+    json::field("key", json::JsonValue::JStr("k-slow")),
+  ]))
+  assert(msg_get_str(say_slow, "error") == "", "say_slow failed")
+  assert(entered.recv_timeout(10000L) == Ok(Some(true)), "oauth refresh request entered loopback server")
+
+  // 2. P1-2: While machine-claude's OAuth refresh is blocked, a concurrent local task MUST finish in < 2s.
+  let t0 = proc::monotonic_ms(w)
+  let say_fast = dispatch_request(w, cfg, "say-fast", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000400.000002")),
+    json::field("text", json::JsonValue::JStr("run concurrent fast task")),
+    json::field("key", json::JsonValue::JStr("k-fast")),
+  ]))
+  assert(msg_get_str(say_fast, "error") == "", "say_fast failed")
+  let (ofast, dfast, detfast) = task_runner_wait_turn_done(w, data_dir, "sess-fast-other", 5000L)
+  let elapsed = proc::monotonic_ms(w) - t0
+  assert(ofast == "completed" && dfast == "all_done", "concurrent fast task failed: " + ofast + " " + detfast)
+  assert(elapsed < 2000L, "concurrent local task must not be blocked by OAuth refresh, took " + elapsed.to_string() + "ms")
+
+  // Remove fast_dump so we can prove the cancelled slow task never spawns fake_claude.
+  let _ = fs::remove_file(w, fast_dump)
+
+  // 3. P1-1: Cancel the slow task while its OAuth refresh POST is in-flight, synchronize with
+  // the engine actor via a FIFO RPC barrier, then release the server.
+  let rt_opt = data_hub.tasks_runtime.with_lock(fn(slot) { slot.runtime })
+  match rt_opt {
+    Some(rt) => { let _ = rt.cmd_ch.send(TasksRuntimeCmd::CancelPeer("")) }
+    None => panic("tasks runtime missing")
+  }
+  let _ = dispatch_request(w, cfg, "sync-after-cancel", "task.status", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000400.000001")),
+  ]))
+  let _ = release.send(true)
+
+  let (oslow, _, detslow) = task_runner_wait_turn_done(w, data_dir, "sess-slow-mc", 5000L)
+  assert(oslow == "aborted", "cancelled slow task must finish as aborted, got: " + oslow + " " + detslow)
+  let persisted_after_cancel = match fs::read_to_string(w, creds_path) { Ok(s) => s; Err(_) => "" }
+  assert(
+    persisted_after_cancel.contains("\"rotated-after-cancel-tok\"") &&
+    persisted_after_cancel.contains("\"rotated-after-cancel-ref\""),
+    "in-flight OAuth refresh must finish persisting rotated token even after task cancel",
+  )
+  assert(match fs::try_exists(w, fast_dump) { Ok(false) => true; _ => false }, "cancelled task must NOT spawn child process after refresh completes")
+
+  // 4. P1-4: Deleted profile ID in non-empty profiles config fails closed as cannot_start.
+  let say_del = dispatch_request(w, cfg, "say-del", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000400.000003")),
+    json::field("text", json::JsonValue::JStr("run deleted profile")),
+    json::field("key", json::JsonValue::JStr("k-del")),
+  ]))
+  assert(msg_get_str(say_del, "error") == "", "say_del failed")
+  let (odel, _, detdel) = task_runner_wait_turn_done(w, data_dir, "sess-deleted-prof", 5000L)
+  assert(odel == "cannot_start", "deleted profile must fail as cannot_start, got: " + odel + " " + detdel)
+  assert(detdel.contains("is not configured"), "deleted profile error must be explicit, got: " + detdel)
+
+  hub_guard.stop_and_join()
+  srv.close()
+  data_hub.set_test_claude_bin(None)
+  data_hub.set_test_machine_home(None)
+  data_hub.set_test_claude_token_url(None)
+  data_hub.set_test_claude_keychain(None)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "claude_oauth R2 P1-1: cancelling during in-flight POST still re-reads Keychain and persists rotated token" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "coauth-kc-cancel-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let claude_dir = fs::join(tmp, ".claude")
+  assert(station_sys::mkdir_p(claude_dir), "mkdir .claude")
+  let stdin_out = fs::join(tmp, "kc_save_stdin")
+  let fake_sec = fs::join(tmp, "fake-security")
+  assert(
+    station_sys::write_file_atomic(
+      fake_sec,
+      ("#!/bin/sh\n/bin/cat > '" + stdin_out + "'\n").to_bytes(),
+      mode = 448,
+    ),
+    "write fake security",
+  )
+
+  let entered : Channel[Bool] = Channel::new(1)
+  let release : Channel[Bool] = Channel::new(1)
+  let srv = start_loopback_oauth_server(
+    w,
+    200,
+    "{\"access_token\":\"kc-rotated-tok\",\"expires_in\":7200,\"refresh_token\":\"kc-rotated-ref\"}",
+    entered = Some(entered),
+    release = Some(release),
+  )
+
+  let task_stop = AtomicInt::new(0)
+  let initial_kc = "{\"claudeAiOauth\":{\"accessToken\":\"kc-old-tok\",\"refreshToken\":\"kc-old-ref\",\"expiresAt\":1000}}"
+  let res_ch : Channel[Result[String, String]] = Channel::new(1)
+  let url = srv.url
+  let job = fn() {
+    station_sys::set_world(w)
+    let env : Map[String, String] = Map::new()
+    let got = claude_oauth_token_with_hooks(
+      w,
+      task_stop,
+      env,
+      url,
+      claude_dir,
+      true,
+      "",
+      CLAUDE_TOKEN_MARGIN_MS,
+      fn() { 1_700_000_000_000L },
+      fn(read_stop : AtomicInt) {
+        if read_stop.load() != 0 {
+          Some(ClaudeKeychainRead::Unreadable)
+        } else {
+          Some(ClaudeKeychainRead::Found(initial_kc))
+        }
+      },
+      security_bin = fake_sec,
+    )
+    let _ = res_ch.send(got)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("start keychain refresh thread failed: " + e.to_string())
+  }
+  assert(entered.recv_timeout(10000L) == Ok(Some(true)), "keychain oauth POST entered server")
+  task_stop.store(1)
+  let _ = release.send(true)
+  let got = match res_ch.recv_timeout(10000L) {
+    Ok(Some(v)) => v
+    _ => panic("keychain refresh thread timed out")
+  }
+  th.join()
+  srv.close()
+
+  assert(got == Ok("kc-rotated-tok"), "post-POST keychain re-read must use in_flight_stop and return rotated token")
+  let saved_stdin = match fs::read_to_string(w, stdin_out) { Ok(s) => s; Err(_) => "" }
+  assert(
+    saved_stdin.contains(base_codec::hex_encode("kc-rotated-tok".to_bytes())) &&
+    saved_stdin.contains(base_codec::hex_encode("kc-rotated-ref".to_bytes())),
+    "rotated keychain credentials must be persisted even after task cancel",
+  )
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "task_runner R2 P1-2: explicit profile ID fails closed even when config.json has empty profiles array" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "tr-empty-prof-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(station_sys::write_file_atomic(coding_join(data_dir, "config.json"), "{\"profiles\":[]}".to_bytes(), mode = 384), "write empty profiles config")
+
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_500_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(seed.open_local_page("EMBER", "1700000500.000001", session_key = Some("sess-last-deleted"), runtime = "claude", workspace = coding_join(tmp, "ws-1")) is Ok(_), "open page")
+  let _ = seed.close()
+  stage0c_set_session_profile(data_dir, "sess-last-deleted", "machine-claude")
+
+  let env_dump = coding_join(tmp, "empty_prof_env.json")
+  let fake_claude = stage0c_write_fake_claude_env_dump(w, tmp, "fake_empty_prof", env_dump)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.set_test_claude_bin(Some(fake_claude))
+  data_hub.set_test_claude_keychain(Some(ClaudeKeychainRead::Missing))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  let say = dispatch_request(w, cfg, "say-empty-prof", "task.say", json::JsonValue::JObj([
+    json::field("task", json::JsonValue::JStr("EMBER/1700000500.000001")),
+    json::field("text", json::JsonValue::JStr("run after last profile deleted")),
+    json::field("key", json::JsonValue::JStr("k-empty-prof")),
+  ]))
+  assert(msg_get_str(say, "error") == "", "say failed")
+  let (out, _, det) = task_runner_wait_turn_done(w, data_dir, "sess-last-deleted", 5000L)
+  assert(out == "cannot_start", "explicit profile on empty profiles[] must fail as cannot_start, got: " + out + " " + det)
+  assert(det.contains("is not configured"), "error must state profile is not configured, got: " + det)
+  assert(match fs::try_exists(w, env_dump) { Ok(false) => true; _ => false }, "child must not spawn when explicit profile is missing")
+
+  hub_guard.stop_and_join()
+  data_hub.set_test_claude_bin(None)
+  data_hub.set_test_claude_keychain(None)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "codex R2 P1-3: concurrent link_codex_auth_file on same home succeeds without EEXIST" (w : World) {
+  station_sys::set_world(w)
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "codex-conc-link-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let src_dir = coding_join(tmp, "src_codex")
+  let dst_dir = coding_join(tmp, "dst_home")
+  assert(coding_mkdir_p(w, src_dir) is Ok(()) && coding_mkdir_p(w, dst_dir) is Ok(()), "mkdirs")
+  let src_auth = coding_join(src_dir, "auth.json")
+  let dst_auth = coding_join(dst_dir, "auth.json")
+  assert(station_sys::write_file_atomic(src_auth, "{\"tok\":\"v1\"}".to_bytes(), mode = 384), "write src auth")
+  assert(station_sys::write_file_atomic(dst_auth, "{\"stale\":true}".to_bytes(), mode = 384), "write stale dst")
+
+  let results : Channel[Result[Unit, String]] = Channel::new(4)
+  let workers : Array[thread::Thread] = []
+  for _ in 0..<4 {
+    let ch = results
+    let sd = src_dir
+    let dd = dst_dir
+    let job = fn() {
+      station_sys::set_world(w)
+      let env : Map[String, String] = Map::new()
+      env.set("CODEX_HOME", sd)
+      let _ = ch.send(link_codex_auth_file(w, env, dd))
+    }
+    match thread::start(move job) {
+      Ok(th) => workers.push(th)
+      Err(e) => panic("start link worker failed: " + e.to_string())
+    }
+  }
+  for th in workers {
+    th.join()
+  }
+  for _ in 0..<4 {
+    match results.recv_timeout(5000L) {
+      Ok(Some(Ok(()))) => ()
+      Ok(Some(Err(e))) => panic("concurrent link_codex_auth_file failed: " + e)
+      _ => panic("missing link result")
+    }
+  }
+  assert(fs::write_file(w, src_auth, "{\"tok\":\"v2-live\"}".to_bytes()) is Ok(()), "update src in place")
+  let got = match fs::read_to_string(w, dst_auth) { Ok(s) => s; Err(_) => "" }
+  assert(got == "{\"tok\":\"v2-live\"}", "concurrent link must leave a live link to source")
+  let _ = fs::remove_all(w, tmp)
+}

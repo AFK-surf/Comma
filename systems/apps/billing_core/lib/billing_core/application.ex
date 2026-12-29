@@ -14,10 +14,7 @@ defmodule BillingCore.Application do
 
     children =
       repo_children
-      |> maybe_add(
-        SystemsRuntime.get_env(:billing_core, :fee_control_server, true),
-        BillingCore.FeeControl.Server
-      )
+      |> Kernel.++([BillingCore.PricingCoverage.Cache])
       |> maybe_add(
         SystemsRuntime.get_env(
           :billing_core,
@@ -26,21 +23,34 @@ defmodule BillingCore.Application do
         ),
         BillingCore.Metering.PendingChargeWorker
       )
+      |> maybe_add(
+        SystemsRuntime.get_env(:billing_core, :media_job_sweeper_enabled, repo_children != []),
+        BillingCore.MediaJobs.Sweeper
+      )
 
     children =
       maybe_add(
         children,
         SystemsRuntime.get_env(:billing_core, :llm_usage_worker_enabled, true),
-        {SalixAnalytics.TypedSinkWorker,
-         name: BillingCore.Metering.LLMUsageWorker,
-         sink: BillingCore.Metering.LLMUsageSink,
-         sink_name: "llm_usage",
-         retry_on_error: true}
+        {SalixAnalytics.TypedSinkWorker, llm_usage_worker_opts()}
       )
 
     SystemsRuntime.Supervisor.start_link(children,
       strategy: :one_for_one,
       name: BillingCore.Supervisor
+    )
+  end
+
+  @doc false
+  def llm_usage_worker_opts(overrides \\ %{}) do
+    Keyword.merge(
+      [
+        name: BillingCore.Metering.LLMUsageWorker,
+        sink: BillingCore.Metering.LLMUsageSink,
+        sink_name: "llm_usage",
+        retry_on_error: true
+      ],
+      Enum.to_list(overrides)
     )
   end
 

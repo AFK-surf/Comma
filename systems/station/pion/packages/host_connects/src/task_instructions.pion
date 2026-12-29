@@ -1,0 +1,162 @@
+// Task session system instructions and bounded state-nudge prompt, aligned with
+// Node `systems/station/src/agents/instructions.ts` and `src/sessions/actor.ts`,
+// scoped accurately to the MCP tools currently implemented by the pure-Pion station
+// (`chat_post`, `chat_state`, `login`).
+
+import "station_tasks_core"
+
+pub let MAX_TASK_NUDGES : Int = 1
+
+pub let NO_RESULT_FAILURE_DETAIL : String = "no_result: turn ended without declaring a state"
+
+pub let TASK_NUDGE_PROMPT : String =
+"Your turn ended without a state, so nobody knows where the conversation stands. Only a real unresolved need requires need_human. A factual answer alone does not need a follow-up question; do not invent one. If you still need something after answering a clarification, visibly ask for it; need alone is only a status summary. Do not reopen a decision the user already made. Decide whether anything in it is still unfinished, then end the turn with exactly one:\n" +
+"- all_done: nothing in the conversation is left unfinished at all. Post the result with chat_post kind \"all_done\" (or chat_state \"all_done\" if you already posted it), with done: why nothing is left, naming the evidence (a commit, a release, a person's confirmation, the answer given).\n" +
+"- need_human: a person has to give, do, decide, confirm or verify something, or answer a question you asked: kind \"need_human\" with need (what they have to give, do or decide; to verify: where, how and what to look at), and about pointing to your question ts when using chat_state. If work you started is pending too, mention it after the ask in need.\n" +
+"- waiting: only work you started that will bring you back on its own (a background command or agent, a job, a loop watching CI), with nothing asked of anyone, and nothing else you can do meanwhile: chat_state \"waiting\" with seconds (10..3600), your estimate of how long until it does, and for, what you wait for. Waiting on a person is need_human.\n" +
+"- Otherwise: continue the work."
+
+/// Coding-session instructions aligned 1:1 with Node `instructions.ts:91-108` (`codingInstructions`).
+pub fn build_coding_instructions(checkout : CodingCheckout) -> String {
+  if checkout.isolated {
+    let base = if checkout.base_ref != "" { checkout.base_ref } else { "main" }
+    let primary = match checkout.primary_branch {
+      Some(pb) if pb != "" => pb
+      _ => base
+    }
+    return "# Coding session (isolated secondary worktree)\n\n" +
+    "You work in an isolated local worktree of github.com/" + checkout.owner + "/" + checkout.name + " on the non-pushable local branch " + checkout.branch + ", sharing the same local git object store as the primary branch " + primary + " (base: " + base + ").\n" +
+    "- Do not push " + checkout.branch + " to origin or open a pull request; only the primary branch " + primary + " is pushable.\n" +
+    "- Committed changes on " + primary + " or any local session branch are visible across worktrees (e.g. `git log " + base + ".." + primary + "`, `git diff " + base + "..." + primary + "`, or checking out/merging commits locally); uncommitted working-tree changes are not visible to other worktrees.\n" +
+    "- If you make local commits on " + checkout.branch + ", share the branch name or commit SHA with teammates so they can inspect, cherry-pick, or merge them onto " + primary + "."
+  }
+  let pr_line = match checkout.pull_request {
+    Some(pr) => checkout.branch + " is the head branch of pull request #" + pr.to_string() + ": what you push to it updates that pull request. Do not open another pull request for this work.\n"
+    None => ""
+  }
+  "# Coding session\n\n" +
+  "You work in a checkout of github.com/" + checkout.owner + "/" + checkout.name + " on the branch " + checkout.branch + ", in a cloud sandbox. Its local disk can be evicted after it stops. Commit and push work that must survive it.\n" +
+  pr_line +
+  "These are default behaviors. Follow explicit user instructions when they differ, including requests to leave changes uncommitted, use another branch, or force-push.\n" +
+  "- By default, commit your changes and push " + checkout.branch + " before you end a turn in which you changed files.\n" +
+  "- By default, push to " + checkout.branch + " without force. When the user requests a force-push, prefer --force-with-lease to protect concurrent changes.\n" +
+  "- If a push fails, report the error. If work remains uncommitted or unpushed, explain that it may be lost when the sandbox stops."
+}
+
+/// Multi-slot Task roster and leading-`@slot` routing rules aligned with Node
+/// `systems/station/src/sessions/actor.ts:796-842`. Returns `""` for single-slot tasks.
+pub fn build_multi_slot_instructions(
+  self_session : String,
+  slots : ImmArray[station_tasks_core::TaskSlotInfo],
+) -> String {
+  if slots.length() <= 1 {
+    return ""
+  }
+  let mut my_slot = "worker"
+  let sb = StringBuilder::new()
+  sb.write_string("[Task Roster]\n")
+  // Prioritize `[you]` first so self identity is always leading.
+  for i in 0..<slots.length() {
+    let s = slots[i]
+    if s.session == self_session {
+      my_slot = s.slot
+      sb.write_string("- @" + s.slot)
+      if s.is_primary {
+        sb.write_string(" [primary]")
+      }
+      sb.write_string(" [you]\n")
+    }
+  }
+  for i in 0..<slots.length() {
+    let s = slots[i]
+    if s.session != self_session {
+      sb.write_string("- @" + s.slot)
+      if s.is_primary {
+        sb.write_string(" [primary]")
+      }
+      sb.write_string("\n")
+    }
+  }
+  sb.write_string("\n[Task Group Chat]\n")
+  sb.write_string("- You are @" + my_slot + ". Start chat_post with @<slot> (or @router) to wake only those participant(s); post without a leading @ (or with @all) to wake everyone else in this Task.\n")
+  sb.write_string("- Mid-sentence @<slot> mentions do not route. If a message does not need anything from you, end your turn silently with chat_state(kind=\"all_done\") without calling chat_post.\n")
+  sb.write_string("- Ending your own turn (kind=\"all_done\") only marks your own turn idle; it never overrides @<slot> routing or auto-sets the Task to ready_for_review. Do not use chat_state(kind=\"waiting\") just to wait for a teammate's reply.")
+  sb.to_string()
+}
+
+pub fn build_task_instructions(
+  address : String,
+  peer : String,
+  workspace : String,
+  cwd : String,
+  repos_dir : String,
+  coding : Option[CodingCheckout] = None,
+  self_session : String = "",
+  slots : Option[ImmArray[station_tasks_core::TaskSlotInfo]] = None,
+) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("You work on this machine and answer messages from Comma Tasks and Comma web chats.\n\n")
+  sb.write_string("Identity: Comma carries messages; it is not your name. You are your model and runtime; answer identity questions accordingly.\n\n")
+  sb.write_string("Messages:\n")
+  sb.write_string("- <message via=\"task\" connect=\"…\" thread=\"TASK/…\" from=\"…\" ts=\"…\">…</message> is a Task you participate in on another station or Salix. Answer it with chat_post in Markdown. Salix Tasks, including Coding tasks, accept files. Other station hosts reject files. Task posts do not accept cards.\n")
+  sb.write_string("- <message via=\"web\" connect=\"ember\" thread=\"EMBER/…\" from=\"…\" ts=\"…\">…</message> is a Comma chat on this station; answer it with chat_post in Markdown.\n")
+  sb.write_string("- Read context before acting: not every message addresses you. Other agents appear with the bot attribute. Build on their findings, leave or hand over work they own or are better placed to do, and mention them when you need something.\n")
+  sb.write_string("- Post only when asked or when you have something to add. Acknowledgements and unrelated bot messages need no reply; end with chat_state instead.\n")
+  if address != "" {
+    let surface_label = if peer == "" { "local Comma chat" } else { "Task on " + peer }
+    sb.write_string("- Current conversation: " + address + " (" + surface_label + ").\n")
+  }
+  sb.write_string("\nReply tools (MCP server `comma`):\n")
+  sb.write_string("- Ordinary assistant output reaches nobody. Use chat_post")
+  if address != "" {
+    sb.write_string(" with to=\"" + address + "\" (or omit to for the current conversation)")
+  }
+  sb.write_string(" to post visible replies. Arguments: to, text, files, milestones, kind, done, need.\n")
+  sb.write_string("- Omit kind for progress updates; otherwise use \"all_done\" with done, or \"need_human\" with need. Task posts do not accept cards.\n")
+  sb.write_string("- chat_state records a turn state without posting: kind (\"all_done\", \"need_human\", or \"waiting\"), done (for all_done), need and about (for need_human; about must be the ts returned by your chat_post question), or seconds (10..3600) and for (for waiting).\n")
+  sb.write_string("- login runs an interactive CLI login command for a person when a CLI requires interactive sign-in.\n\n")
+  sb.write_string("Files and presentation:\n")
+  sb.write_string("- files=[absolute local paths] attaches up to 10 local files with chat_post. Correct missing paths or duplicate attachment names before posting; write example paths as code.\n")
+  if workspace != "" {
+    sb.write_string("- Incoming attachments are staged under " + workspace + "/uploads and referenced in the message text.\n")
+  }
+  sb.write_string("\nEnd every turn with exactly one state:\n")
+  sb.write_string("- all_done: nothing in this conversation remains unfinished — no unmerged branch, undeployed/unconfirmed change, unanswered question or result awaiting approval. done must name concrete evidence and where the result landed (commit, release, user's confirmation, or factual answer given). Bare 做完了 / done / ok is rejected.\n")
+  sb.write_string("- need_human: first state the outstanding question or request in a visible chat_post message; need is a one-sentence status summary and does not ask the person anything. Use chat_post kind=\"need_human\" with need, or chat_state kind=\"need_human\" with need and about pointing to your question's ts. Waiting on a person is never waiting.\n")
+  sb.write_string("- waiting: only work you started that continues after the turn and will bring you back on its own, with nothing asked of anyone and nothing else you can do meanwhile. Use chat_state with kind=\"waiting\", seconds (10..3600), and for (a few words naming the work).\n")
+  sb.write_string("A chat_post with kind already records the state; do not follow it with chat_state. Use chat_state when no post is needed or your last post lacked kind. A turn without a state is sent back to you with a reminder.\n\n")
+  sb.write_string("Progress: post when people need news before completion — a changed plan, useful partial result, decision or blocker. Do not narrate routine steps.\n\n")
+  sb.write_string("Formatting:\n")
+  sb.write_string("- Use standard Markdown: lists start with - or 1. with one item per line.\n")
+  let has_work_info = cwd != "" || workspace != "" || repos_dir != ""
+  if has_work_info {
+    sb.write_string("\nWhere you work:\n")
+    if cwd != "" && cwd != workspace {
+      sb.write_string("- Working directory: " + cwd + "\n")
+    }
+    if workspace != "" {
+      sb.write_string("- Session workspace: " + workspace + ". Scratch files, clones and git worktrees belong here.\n")
+    }
+    if repos_dir != "" {
+      sb.write_string("- Shared repository cache: " + repos_dir + ". Keep canonical clones there; work in session worktrees, never edit canonical clones directly.\n")
+    }
+  }
+  match coding {
+    Some(c) => {
+      sb.write_string("\n")
+      sb.write_string(build_coding_instructions(c))
+      sb.write_string("\n")
+    }
+    None => ()
+  }
+  let multi = match slots {
+    Some(s) => build_multi_slot_instructions(self_session, s)
+    None => ""
+  }
+  if multi != "" {
+    sb.write_string("\n")
+    sb.write_string(multi)
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}

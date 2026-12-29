@@ -10,8 +10,8 @@ import {
 import { getNativeBridge, type NativeInfo } from "@comma/native-bridge";
 import { shellLayout } from "@comma/ui/tokens";
 import {
-  ChatPanelVideoPictureInPictureProvider,
-  ChatPanelVideoSurfaceProvider,
+  ChatPanelPictureInPictureProvider,
+  ChatPanelMediaSurfaceProvider,
 } from "@comma/ui/components/chat-panel";
 import {
   OverlayBoundaryProvider,
@@ -37,6 +37,7 @@ import { useCommaWindowTransparencyTarget } from "./commaAppearance";
 import { finishHiddenSurfaceMotion } from "./commaSurfaceMotion";
 import { useSelectionAsideWhilePaused } from "./commaSurfacePause";
 import { CanvasSlide } from "./shell/CanvasSlide";
+import { SpaceChromeFrame } from "./shell/SpaceChrome";
 import { WindowBar } from "./WindowBar";
 import { MiniAppFrameKeeper } from "./apps/MiniAppFrame";
 import { ChatConsumerBoundary, ChatSessionProvider } from "./chat/ChatProvider";
@@ -49,7 +50,12 @@ import {
   useChatSidebarActions,
   useChatSidebarOpen,
 } from "./chat-sidebar/ChatSidebarContext";
-import { SpaceChromeGround } from "./shell/SpaceChrome";
+import {
+  ActiveSpaceTheme,
+  SpaceGroundLayer,
+  WornSpaceChrome,
+} from "./home/spaces/spaceWorn";
+import { SpaceThemeGround } from "./home/theme/SpaceThemeGround";
 import { CommaSidebarPanel } from "./sidebar/SidebarPanel";
 import {
   CommaSettingsOverlayProvider,
@@ -290,20 +296,30 @@ function CommaProductLayoutFrame({ nativeInfo }: { nativeInfo: NativeInfo }) {
   const homeSpaces = useHomeSpacesEnabled();
 
   return (
-    <main
-      className={cx(
-        "comma-app-shell flex h-screen min-h-0 w-full min-w-0 pb-(--comma-window-gutter) pr-(--comma-window-gutter) text-primary",
-        homeSpaces ? "relative" : "bg-window"
-      )}
-      data-os={nativeInfo.os}
-      data-platform={nativeInfo.platform}
-      ref={homeSpaces ? undefined : windowTransparencyRef}
-    >
-      {homeSpaces ? <SpaceChromeGround ref={windowTransparencyRef} /> : null}
-      <CommaSettingsOverlayProvider>
-        <CommaProductFrame />
-      </CommaSettingsOverlayProvider>
-    </main>
+    <WornSpaceChrome>
+      <SpaceChromeFrame
+        className={cx(
+          "comma-app-shell flex h-screen min-h-0 w-full min-w-0 pb-(--comma-window-gutter) pr-(--comma-window-gutter) text-primary",
+          homeSpaces ? "relative" : "bg-window"
+        )}
+        data-os={nativeInfo.os}
+        data-platform={nativeInfo.platform}
+        enabled={homeSpaces}
+        ref={homeSpaces ? undefined : windowTransparencyRef}
+      >
+        {homeSpaces ? (
+          <>
+            <ActiveSpaceTheme />
+            <SpaceThemeGround ref={windowTransparencyRef}>
+              <SpaceGroundLayer />
+            </SpaceThemeGround>
+          </>
+        ) : null}
+        <CommaSettingsOverlayProvider>
+          <CommaProductFrame />
+        </CommaSettingsOverlayProvider>
+      </SpaceChromeFrame>
+    </WornSpaceChrome>
   );
 }
 
@@ -492,9 +508,9 @@ function CommaContent({
       ref={rootRef}
     >
       <CanvasSlide enabled={cardSlides} open={chatSidebarOpen} root={rootRef}>
-        {/* A playing video keeps playing in a floating window, held in the route
+        {/* A playing video or sound keeps playing in a floating window, held in the route
           area like the recorder: native browser views paint above the DOM. */}
-        <ChatPanelVideoPictureInPictureProvider containment={recorderArea}>
+        <ChatPanelPictureInPictureProvider containment={recorderArea}>
           <div
             className="comma-route-outlet relative flex min-h-0 min-w-0 flex-1 overflow-clip bg-main-panel-bg"
             data-floating-router={showFloatingRouter ? "true" : undefined}
@@ -511,7 +527,7 @@ function CommaContent({
                     ref={homeSurfaceRef}
                     style={homeVisible ? undefined : { contentVisibility: "hidden" }}
                   >
-                    <ChatPanelVideoSurfaceProvider
+                    <ChatPanelMediaSurfaceProvider
                       reveal={revealHome}
                       visible={homeVisible}
                     >
@@ -522,7 +538,7 @@ function CommaContent({
                         requestedDraft={homeVisible ? routeDraft : undefined}
                         surfaceActive={homeVisible}
                       />
-                    </ChatPanelVideoSurfaceProvider>
+                    </ChatPanelMediaSurfaceProvider>
                   </div>
                 ) : null}
                 {showProductRoute ? (
@@ -548,7 +564,7 @@ function CommaContent({
               frameElement={frameElement}
             />
           </ChatConsumerBoundary>
-        </ChatPanelVideoPictureInPictureProvider>
+        </ChatPanelPictureInPictureProvider>
       </CanvasSlide>
     </section>
   );

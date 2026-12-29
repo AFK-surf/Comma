@@ -157,8 +157,14 @@ test "tooltip: press dismisses immediately, adjacent handoff swaps cleanly, supp
   debug_assert(t.query(view::Role::Tooltip, label="Back") is None, "previous tooltip disappears on first frame of handoff")
   let mut back_ghost = false
   for d in t.drawn() {
-    if d.words == "Return to previous page" && d.alpha > 0.01 {
-      back_ghost = true
+    if d.words == "Return to previous page" {
+      let mut opacity = d.alpha
+      if ui::view_tree() is Some(tree) {
+        tree.group_alpha_bound_each(fn(id, ga) { if id == d.id || tree.holds(id, d.id) { opacity = opacity * ga } })
+      }
+      if opacity > 0.01 {
+        back_ghost = true
+      }
     }
   }
   debug_assert(!back_ghost, "previous tooltip leaves no fading ghost during hot-handoff")

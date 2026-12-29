@@ -1,0 +1,59 @@
+// JSON Merge Patch (RFC 7396): what turns one value into another, said as an object of what moved alone.
+
+/// The merge patch turning `from` into `to`, none where they are the same. A null can not be said by a merge patch
+/// (it takes a field out), so `to` holds none in an object; a list that moved is said whole.
+pub fn json_merge_diff(from : Json, to : Json) -> Option[Json] {
+  match (from, to) {
+    (Json::Obj(was), Json::Obj(now)) => {
+      if physical_equal(was, now) { return None }
+      let had = obj_places(was)
+      let has = obj_places(now)
+      let out : Array[(String, Json)] = []
+      for f in was {
+        if !has.contains(f.0) { out.push((f.0, Json::Null)) }
+      }
+      for f in now {
+        match had.get(f.0) {
+          Some(i) => match json_merge_diff(was[i].1, f.1) {
+            Some(d) => out.push((f.0, d))
+            None => ()
+          }
+          // (an object new here holds no null, so it is its own patch)
+          None => out.push(f)
+        }
+      }
+      if out.length() == 0 { None } else { Some(Json::Obj(out)) }
+    }
+    _ => if json_eq(from, to) { None } else { Some(to) }
+  }
+}
+
+/// `target` with `patch` merged in: RFC 7396's `MergePatch`. Neither is written to.
+pub fn json_merge_patch(target : Json, patch : Json) -> Json {
+  let ps = match patch {
+    Json::Obj(fs) => fs
+    _ => return patch
+  }
+  let was = match target {
+    Json::Obj(fs) => fs
+    _ => []
+  }
+  let said = obj_places(ps)
+  let had = obj_places(was)
+  let out : Array[(String, Json)] = []
+  for f in was {
+    match said.get(f.0) {
+      None => out.push(f)
+      Some(i) => match ps[i].1 {
+        Json::Null => ()
+        p => out.push((f.0, json_merge_patch(f.1, p)))
+      }
+    }
+  }
+  for f in ps {
+    if !had.contains(f.0) && !(f.1 is Json::Null) {
+      out.push((f.0, json_merge_patch(Json::Null, f.1)))
+    }
+  }
+  Json::Obj(out)
+}

@@ -457,7 +457,8 @@ defmodule SalixIM.TaskPlacement do
     do: SalixIM.TaskModelSelection.builtin()
 
   @doc """
-  Create the Task of one chat of a `privacy` Group (`SalixIM.PrivacyCftRouter`).
+  Create the Task of one chat of a `privacy` Group, or of one external chat of
+  a `"standard"` Group (no `project_kind`) (`SalixIM.PrivacyCftRouter`).
   Its own Worker `worker_agent_id` runs it inside Salix on the Group's default
   Task model. The Group's Router `router_agent_id` is its delegator in name
   only: it receives no message and no status of it (`SalixIM.TaskConversationInput`)
@@ -472,7 +473,8 @@ defmodule SalixIM.TaskPlacement do
 
     with %{} = chat when map_size(chat) > 0 <-
            get_in(attrs, ["conversation_metadata", "privacy_cft"]),
-         {:ok, %{"project_kind" => "privacy"} = group} <- group(group_id),
+         {:ok, group} <- group(group_id),
+         :ok <- own_task_group(group["project_kind"], chat),
          :ok <- router(group, router_agent_id),
          false <- worker_agent_id == group["task_agent_id"],
          scope = %{
@@ -492,11 +494,15 @@ defmodule SalixIM.TaskPlacement do
       )
     else
       true -> {:error, :task_agent_not_isolated}
-      {:ok, _group} -> {:error, :not_a_privacy_group}
       {:error, _} = error -> error
       _ -> {:error, :invalid_privacy_task}
     end
   end
+
+  defp own_task_group("privacy", _chat), do: :ok
+
+  defp own_task_group(kind, %{"external" => true}) when kind in [nil, "standard"], do: :ok
+  defp own_task_group(_kind, _chat), do: {:error, :not_a_privacy_group}
 
   @doc """
   Create the Task of one cross-Swarm ask (`BridgeForTeams.CrossSwarmAsks`) in
@@ -649,7 +655,8 @@ defmodule SalixIM.TaskPlacement do
           external: external
         }
       )
-      when is_map(attrs) and provider in ["feishu", "lark", "slack"] and is_binary(batch_id) and
+      when is_map(attrs) and provider in ["feishu", "lark", "slack", "telegram"] and
+             is_binary(batch_id) and
              byte_size(batch_id) in 1..64 and is_binary(connect_id) and connect_id != "" and
              is_binary(chat_id) and chat_id != "" and is_binary(thread_key) and
              is_boolean(external) do
@@ -1077,23 +1084,26 @@ defmodule SalixIM.TaskPlacement do
   defp runs_on_refusal({:computer_choice_required, computers}, source),
     do:
       "this person has more than one computer connected (#{computer_list(computers)}) and has " <>
-        "not said which to use. Do not choose for them. Ask with a question card in this " <>
-        "conversation (im_api.internal.send_message), one choice per computer labelled with " <>
-        "its name as written here#{automatic_choice_hint(source)}, then end the turn blocked " <>
-        "and create the Task on the place they pick. The Task was not made."
+        "not said which to use. Do not choose for them. Ask in this conversation which computer " <>
+        "to use, naming each computer as written here#{automatic_choice_hint(source)}, " <>
+        "and create the Task on the place they pick. " <>
+        "If using choices, put each computer's exact name in its own choice label. " <>
+        "The Task was not made."
 
   defp runs_on_refusal({:computer_choice_required, computers, provider}, source),
     do:
       "this person has more than one computer connected (#{computer_list(computers)}) and has " <>
         "not said which to use. Do not choose for them. Ask in this #{provider} conversation " <>
         "which computer to use, naming each computer as written here#{automatic_choice_hint(source)}, " <>
-        "then end the turn blocked and create the Task on the place they pick. The Task was not made."
+        "and create the Task on the place they pick. " <>
+        "If using choices, put each computer's exact name in its own choice label. " <>
+        "The Task was not made."
 
   defp runs_on_refusal({:computer_choice_other, named}, _source),
     do:
       "this person chose #{computer_list(named)} in this conversation, not the computer this " <>
-        "Task is aimed at. Create the Task on the computer they chose, or ask again with a " <>
-        "question card if they changed their mind. The Task was not made."
+        "Task is aimed at. Create the Task on the computer they chose, or ask again in this " <>
+        "conversation if they changed their mind. The Task was not made."
 
   defp runs_on_refusal({:computer_choice_other, named, provider}, _source),
     do:

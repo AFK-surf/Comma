@@ -5,14 +5,10 @@ defmodule SalixIM.GroupTriage.Adapter do
   what differs by platform.
 
   `capabilities/0` declares how the platform escalates a message that needs
-  more than one reply (`thread_escalation`):
-
-  * `:task_thread`: a private, read-only investigation Task
-    (`SalixIM.GroupTriageTask`); nothing is written to the chat until its
-    result comes back to the batch. `escalate/4` answers
-    `{:ok, task_conversation_id}`.
-  * `:router_reply`: the Router gets the message and answers with its own
-    tools. `escalate/4` answers `:ok`.
+  more than one reply (`thread_escalation`): always `:task_thread`, a private,
+  read-only investigation Task (`SalixIM.GroupTriageTask`). Nothing is written
+  to the chat until its result comes back to the batch, and `escalate/4`
+  answers `{:ok, task_conversation_id}`.
 
   The admin callbacks (`list_chats/1`, `one_chat/2`, `chat_name/2`,
   `valid_chat_id?/2`, `bot_identity/1`, `overview_fields/1`) back
@@ -23,7 +19,7 @@ defmodule SalixIM.GroupTriage.Adapter do
   @type connect :: map()
   @type chat :: %{chat_id: String.t(), chat_name: String.t()}
 
-  @callback capabilities() :: %{thread_escalation: :task_thread | :router_reply}
+  @callback capabilities() :: %{thread_escalation: :task_thread}
 
   @doc "The batch with each message's `sender_name` filled in where the platform can tell."
   @callback sender_names(batch(), connect(), keyword()) :: batch()
@@ -92,10 +88,14 @@ defmodule SalixIM.GroupTriage.Adapter do
   @doc "Formats message text for Router display only without mutating stored or queried text."
   @callback format_display_text(batch(), connect(), String.t(), [map()]) :: String.t()
 
+  @doc "Provider attachment descriptors staged when handing a batch to the Router."
+  @callback router_attachments(batch(), connect(), [map()], keyword()) :: [map()]
+
   @optional_callbacks coordination: 3,
                       wants_router_thread_context?: 2,
                       router_thread_pre_delivery: 4,
-                      format_display_text: 4
+                      format_display_text: 4,
+                      router_attachments: 4
 
   @doc "Whether the Router may still answer in the batch's chat (a Telegram connect's allowed chats)."
   @callback router_allowed?(batch(), connect()) :: boolean()

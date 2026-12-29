@@ -1,4 +1,4 @@
-// Which attachments play in their message (runtime-files/inlineMedia.ts `inlineMediaTypeOf`, useInlineVideos.ts), and
+// Which attachments play in their message (runtime-files/inlineMedia.ts `inlineMediaTypeOf`, useInlineMedia.ts), and
 // the parts a player streams kept only until it takes them.
 
 test "inline video: mp4 and webm play in place, by their name or their declared type, never when the two disagree" {
@@ -9,13 +9,37 @@ test "inline video: mp4 and webm play in place, by their name or their declared 
   debug_assert(inline_video_type("clip.mp4?sig=abc", "") == "video/mp4", "a locator's query is not its type")
   debug_assert(inline_video_type("clip.mov", "video/quicktime") == "", "QuickTime: a file card")
   debug_assert(inline_video_type("clip.mp4", "video/webm") == "", "name and type disagree: a file card")
-  debug_assert(inline_video_type("call.mp3", "audio/mpeg") == "", "audio: a file card")
+  debug_assert(inline_video_type("call.mp3", "audio/mpeg") == "", "a sound is no video")
   debug_assert(inline_video_type("chart.png", "image/png") == "", "a picture is not played")
   debug_assert(inline_video_type("notes", "") == "", "nothing said: a file card")
   let f = ChatFile::{ message: "m1", index: 1, name: "talk.mp4", mime: "video/mp4", kind: "video", path: "", size: 451694249L, local: false, hosted: false }
-  debug_assert(chat_file_plays_inline(f), "an agent's attachment plays")
-  debug_assert(!chat_file_plays_inline(ChatFile::{ ..f, index: -1, path: "/uploads/talk.mp4" }), "a path named in a message's words does not")
-  debug_assert(!chat_file_plays_inline(ChatFile::{ ..f, local: true }), "a path on the sender's machine does not")
+  debug_assert(chat_file_plays_as(f) == Some(ChatMediaKind::Video), "an agent's attachment plays")
+  debug_assert(chat_file_plays_as(ChatFile::{ ..f, index: -1, path: "/uploads/talk.mp4" }) is None, "a path named in a message's words does not")
+  debug_assert(chat_file_plays_as(ChatFile::{ ..f, local: true }) is None, "a path on the sender's machine does not")
+}
+
+test "inline sound: what every client decodes plays in place, any other sound is a file card" {
+  let plays = fn(name : String, mime : String) -> Bool {
+    chat_file_plays_as(ChatFile::{ message: "m1", index: 0, name, mime, kind: "file", path: "", size: 4096L, local: false, hosted: false }) == Some(ChatMediaKind::Audio)
+  }
+  for x in [("intro.mp3", "audio/mpeg"), ("intro.MP3", ""), ("intro.mp3", "audio/mp3"), ("take.m4a", "audio/x-m4a"), ("take.wav", "audio/x-wav"), ("take.wav", "audio/vnd.wave"), ("take.aac", "audio/aac"), ("take.flac", "audio/x-flac"), ("take", "audio/mpeg; codecs=mp3")] {
+    debug_assert(plays(x.0, x.1), "\{x.0} \{x.1}")
+  }
+  for x in [("take.ogg", "audio/ogg"), ("take.opus", ""), ("take.mp3", "audio/wav"), ("clip.mp4", "video/mp4"), ("take", "")] {
+    debug_assert(!plays(x.0, x.1), "not \{x.0} \{x.1}")
+  }
+}
+
+test "what an agent made: a file card is still that picture, video or sound" {
+  let kind = fn(name : String, mime : String) {
+    chat_file_media_kind(ChatFile::{ message: "m1", index: 0, name, mime, kind: "file", path: "", size: 4096L, local: false, hosted: false })
+  }
+  for x in [("poster.tiff", "image/tiff"), ("photo.HEIC", ""), ("logo", "image/svg+xml"), ("art.avif", "application/octet-stream")] {
+    debug_assert(kind(x.0, x.1) == Some(ChatMediaKind::Image), "\{x.0} \{x.1}")
+  }
+  debug_assert(kind("clip.mov", "video/quicktime") == Some(ChatMediaKind::Video), "a video no client plays in place")
+  debug_assert(kind("take.ogg", "audio/ogg") == Some(ChatMediaKind::Audio), "a sound none does")
+  debug_assert(kind("main.ts", "video/mp2t") is None && kind("notes.txt", "text/plain") is None, "source code is no video")
 }
 
 test "inline video: a part is kept until its player takes it, asked anew clears an older answer, at most a few kept" {

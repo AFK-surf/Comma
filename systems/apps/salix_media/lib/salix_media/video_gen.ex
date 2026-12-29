@@ -5,7 +5,7 @@ defmodule SalixMedia.VideoGen do
   A missing/unknown provider preserves the old Salix mock endpoint
   (`/v1/videos/generations`). `seedance`/`ark` providers use
   `/contents/generations/tasks`, poll to completion, then download the mp4 and
-  return it as base64 for the agent VFS writer.
+  return its raw bytes for the agent VFS writer.
   """
 
   @behaviour SalixMedia
@@ -20,7 +20,7 @@ defmodule SalixMedia.VideoGen do
 
     case normalize_provider(provider.provider) do
       "seedance" ->
-        seedance(prompt, opts, provider)
+        seedance(prompt, opts)
 
       _ when provider.credential_scope == "tenant" ->
         {:error, :unsupported_private_media_provider}
@@ -37,13 +37,34 @@ defmodule SalixMedia.VideoGen do
       |> put_if("resolution", Keyword.get(opts, :resolution))
       |> put_if("model", Keyword.get(opts, :model))
 
-    with {:ok, resp} <-
-           HTTP.post("/v1/videos/generations", body, receive_timeout: @video_receive_timeout_ms) do
+    request_opts =
+      opts
+      |> Keyword.take([:max_response_bytes, :receive_timeout, :retry, :return_error_body])
+      |> Keyword.put_new(:receive_timeout, @video_receive_timeout_ms)
+      |> Keyword.put_new(:retry, false)
+
+    with {:ok, resp} <- HTTP.post("/v1/videos/generations", body, request_opts) do
       parse_legacy(resp)
     end
   end
 
-  defp seedance(prompt, opts, provider) do
+  @doc "Whether the configured provider exposes submit and status operations."
+  def asynchronous?(opts) do
+    opts |> HTTP.provider_config() |> async_provider() == :ok
+  end
+
+  @doc "Submits an asynchronous Seedance job and returns its provider task ID."
+  @spec submit(String.t(), keyword()) :: {:ok, %{provider_task_id: String.t()}} | {:error, term()}
+  def submit(prompt, opts) do
+    provider = HTTP.provider_config(opts)
+
+    case async_provider(provider) do
+      :ok -> submit_seedance(prompt, opts, provider)
+      {:error, _} = error -> error
+    end
+  end
+
+  defp submit_seedance(prompt, opts, provider) do
     body =
       %{
         "model" => provider.model,
@@ -56,55 +77,140 @@ defmodule SalixMedia.VideoGen do
       |> put_if("generate_audio", Keyword.get(opts, :generate_audio))
       |> put_if("watermark", Keyword.get(opts, :watermark))
 
-    base = String.trim_trailing(provider.base_url, "/")
+    case HTTP.post(tasks_url(provider), body,
+           provider: provider,
+           receive_timeout: opts[:receive_timeout] || @video_receive_timeout_ms,
+           retry: Keyword.get(opts, :retry, false)
+         ) do
+      {:ok, %{"id" => id}} when is_binary(id) and byte_size(id) > 0 ->
+        {:ok, %{provider_task_id: id}}
 
-    with {:ok, %{"id" => task_id}} <-
-           HTTP.post(base <> "/contents/generations/tasks", body,
-             provider: provider,
-             receive_timeout: @video_receive_timeout_ms
-           ),
-         {:ok, task} <- poll_seedance(base, task_id, provider),
-         {:ok, bytes, mime} <- HTTP.download(get_in(task, ["content", "video_url"])) do
-      {:ok,
-       %{
-         b64: Base.encode64(bytes),
-         mime_type: if(mime == "", do: "video/mp4", else: mime),
-         task_id: task_id,
-         resolution: task["resolution"],
-         ratio: task["ratio"],
-         duration: task["duration"],
-         seed: task["seed"],
-         usage: task["usage"]
-       }}
-    else
-      {:ok, %{"error" => %{"message" => msg}}} -> {:error, {:provider, msg}}
-      other -> other
+      {:ok, %{"error" => %{"message" => msg}}} ->
+        {:error, {:provider, msg}}
+
+      {:ok, other} ->
+        {:error, {:bad_response, other}}
+
+      {:error, _} = error ->
+        error
     end
   end
 
-  defp poll_seedance(base, task_id, provider) do
-    deadline = SystemsClock.monotonic_time(:millisecond) + poll_deadline_ms()
-    do_poll_seedance(base, task_id, provider, deadline)
+  @doc """
+  Reads a Seedance job once using the same provider config as `submit/2`.
+  Returns `{:failed, reason}` when the provider reports a terminal failure.
+  Query failures and unusable responses return `{:error, reason}`.
+  """
+  @spec status(String.t(), keyword()) ::
+          :pending | {:succeeded, map()} | {:failed, term()} | {:error, term()}
+  def status(task_id, opts) when is_binary(task_id) and byte_size(task_id) > 0 do
+    provider = HTTP.provider_config(opts)
+    url = tasks_url(provider) <> "/" <> URI.encode(task_id, &URI.char_unreserved?/1)
+
+    with :ok <- async_provider(provider),
+         {:ok, task} <-
+           HTTP.get(url,
+             provider: provider,
+             receive_timeout: opts[:receive_timeout],
+             retry: false
+           ) do
+      task_status(task)
+    end
   end
 
-  defp do_poll_seedance(base, task_id, provider, deadline) do
-    with {:ok, task} <-
-           HTTP.get(base <> "/contents/generations/tasks/" <> task_id, provider: provider) do
-      case task["status"] |> to_string() |> String.downcase() do
-        "succeeded" ->
-          {:ok, task}
+  def status(_task_id, _opts), do: {:error, :invalid_provider_task_id}
 
-        status when status in ["failed", "expired", "cancelled"] ->
-          {:error, {:provider, get_in(task, ["error", "message"]) || status}}
+  defp task_status(%{"status" => status} = task) when is_binary(status) do
+    case String.downcase(status) do
+      "succeeded" ->
+        case task["content"] do
+          %{"video_url" => url} when is_binary(url) and url != "" ->
+            {:succeeded,
+             %{
+               url: url,
+               mime_type: "video/mp4",
+               resolution: task["resolution"],
+               ratio: task["ratio"],
+               duration: task["duration"],
+               seed: task["seed"],
+               usage: task["usage"]
+             }}
 
-        _ ->
-          if SystemsClock.monotonic_time(:millisecond) >= deadline do
-            {:error, {:timeout, task_id}}
-          else
-            SystemsClock.sleep(poll_interval_ms())
-            do_poll_seedance(base, task_id, provider, deadline)
+          _ ->
+            {:error, :missing_video_url}
+        end
+
+      status when status in ["failed", "expired", "cancelled"] ->
+        message =
+          case task["error"] do
+            %{"message" => message} -> message
+            _ -> nil
           end
-      end
+
+        {:failed, {:provider, message || status}}
+
+      _ ->
+        :pending
+    end
+  end
+
+  defp task_status(other), do: {:error, {:bad_response, other}}
+
+  @doc "Streams a completed job's video URL. See `SalixMedia.HTTP.download_stream/2`."
+  @spec download_stream(String.t(), keyword()) :: Enumerable.t()
+  defdelegate download_stream(url, opts), to: HTTP
+
+  defp async_provider(provider) do
+    case normalize_provider(provider.provider) do
+      "seedance" ->
+        :ok
+
+      _ when provider.credential_scope == "tenant" ->
+        {:error, :unsupported_private_media_provider}
+
+      _ ->
+        {:error, :unsupported_async_video_provider}
+    end
+  end
+
+  defp tasks_url(provider) do
+    String.trim_trailing(provider.base_url, "/") <> "/contents/generations/tasks"
+  end
+
+  defp seedance(prompt, opts) do
+    with {:ok, %{provider_task_id: task_id}} <- submit(prompt, opts),
+         deadline = SystemsClock.monotonic_time(:millisecond) + poll_deadline_ms(),
+         {:ok, task} <- poll_seedance(task_id, opts, deadline),
+         {:ok, bytes, mime} <- HTTP.download(task.url) do
+      {:ok,
+       task
+       |> Map.delete(:url)
+       |> Map.merge(%{
+         bytes: bytes,
+         mime_type: if(mime == "", do: task.mime_type, else: mime),
+         task_id: task_id
+       })}
+    end
+  end
+
+  defp poll_seedance(task_id, opts, deadline) do
+    case status(task_id, opts) do
+      {:succeeded, task} ->
+        {:ok, task}
+
+      {:failed, reason} ->
+        {:error, reason}
+
+      {:error, _} = error ->
+        error
+
+      :pending ->
+        if SystemsClock.monotonic_time(:millisecond) >= deadline do
+          {:error, {:timeout, task_id}}
+        else
+          SystemsClock.sleep(poll_interval_ms())
+          poll_seedance(task_id, opts, deadline)
+        end
     end
   end
 
@@ -160,7 +266,7 @@ defmodule SalixMedia.VideoGen do
     end
   end
 
-  defp poll_interval_ms, do: SystemsRuntime.get_env(:salix_media, :video_poll_interval_ms, 5_000)
+  def poll_interval_ms, do: SystemsRuntime.get_env(:salix_media, :video_poll_interval_ms, 5_000)
 
   defp poll_deadline_ms,
     do: SystemsRuntime.get_env(:salix_media, :video_poll_deadline_ms, 900_000)

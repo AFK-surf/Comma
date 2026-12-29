@@ -11,8 +11,21 @@ test "inline images agree with the name and the declared type" {
   debug_assert(chat_file_previews_as_image(f) && chat_file_key(f) == "att:m:2", "extensionless file with a message slot")
   debug_assert(chat_file_previews_as_image(ChatFile::{ ..f, kind: "image", size: 10000000L }), "inclusive size limit")
   debug_assert(!chat_file_previews_as_image(ChatFile::{ ..f, size: 10000001L }), "too big")
-  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..f, local: true }), "local file")
+  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..f, local: true }), "plain local path stays a file pill")
   debug_assert(!chat_file_previews_as_image(ChatFile::{ ..f, kind: "image", mime: "image/svg+xml" }), "block type cannot override MIME")
+  let lref = "lfi1_096VZ8JYQxvfeSTEtQdwHNqSRFTQr3W60vNringWGLw"
+  let snap = ChatFile::{ message: "m", index: 0, name: "Selection.png", mime: "image/png", kind: "file", path: lref, size: 42700L, local: true, hosted: true }
+  debug_assert(chat_file_local_ref(snap) == lref, "valid lfi1_ ref recognized")
+  debug_assert(chat_file_display_path(snap) == "", "opaque lfi1_ ref never exposed as user filesystem path")
+  debug_assert(chat_file_display_path(ChatFile::{ ..f, local: true }) == "/uploads/scan", "real local path stays displayable")
+  debug_assert(chat_file_previews_as_image(snap), "opaque local snapshot image previews inline")
+  debug_assert(chat_file_key(snap) == "local:" + lref, "local snapshot uses content-addressed local: key")
+  debug_assert(picture_key(snap) == "local:" + lref, "local snapshot never uses remote thumb: prefix")
+  debug_assert(local_file_ref_of_key("local:" + lref) == Some(lref), "round-trip local: key")
+  debug_assert(local_file_ref_of_key("local:bad_ref") is None, "invalid local: ref rejected")
+  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..snap, name: "doc.pdf", mime: "application/pdf" }), "non-image local snapshot stays a file")
+  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..snap, name: "vec.svg", mime: "image/svg+xml" }), "svg local snapshot stays a file")
+  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..snap, size: 10000001L }), "oversized local snapshot stays a file")
 }
 
 test "inline media reads the type from the path's last segment only" {

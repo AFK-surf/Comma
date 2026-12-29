@@ -1,0 +1,152 @@
+// Core domain types for Comma Station's pure-Pion agent process supervisor
+// and Claude/Codex/Agy runtime protocol adapters.
+// Aligned with `systems/station/src/agents/{runtime,process,runner,claude,codex,agy}.ts`.
+
+import "station_sys"
+
+pub let DEFAULT_GRACE_MS : Int64 = 5000L
+pub let DEFAULT_KILL_WAIT_MS : Int64 = 1000L
+
+pub enum RuntimeKind {
+  Claude
+  Codex
+  Agy
+}
+
+pub fn runtime_kind_str(kind : RuntimeKind) -> String {
+  match kind {
+    RuntimeKind::Claude => "claude"
+    RuntimeKind::Codex => "codex"
+    RuntimeKind::Agy => "agy"
+  }
+}
+
+pub fn runtime_default_command(kind : RuntimeKind) -> String {
+  match kind {
+    RuntimeKind::Claude => "claude"
+    RuntimeKind::Codex => "codex"
+    RuntimeKind::Agy => "agy"
+  }
+}
+
+pub enum FailureReason {
+  Auth
+  RateLimit
+  Model
+  Exited
+  Other
+}
+
+pub fn failure_reason_str(reason : FailureReason) -> String {
+  match reason {
+    FailureReason::Auth => "auth"
+    FailureReason::RateLimit => "rate_limit"
+    FailureReason::Model => "model"
+    FailureReason::Exited => "exited"
+    FailureReason::Other => "other"
+  }
+}
+
+pub enum TurnOutcome {
+  Completed
+  Aborted
+  Failed(FailureReason, String)
+}
+
+pub enum LiveEvent {
+  Start(String, String, Option[String], Option[String])
+  Delta(String, String, String)
+  End(String)
+  Phase(String)
+}
+
+pub enum RuntimeEvent {
+  SessionReady(String)
+  OpenFailed(FailureReason, String)
+  TurnStarted
+  TurnEnded(TurnOutcome)
+  Live(LiveEvent)
+  ProtocolError(String)
+  Closed(String)
+}
+
+pub struct OpenOptions {
+  pub key : String
+  pub runtime : RuntimeKind
+  pub program : String
+  pub cwd : String
+  pub profile_home : String
+  pub resume : Option[String]
+  pub session_id : Option[String]
+  pub model : Option[String]
+  pub effort : Option[String]
+  pub instructions : String
+  pub mcp_url : String
+  pub mcp_token : String
+  pub route : String
+  pub profile_env : Array[(String, String)]
+  pub extra_args : Array[String]
+}
+
+pub fn default_open_options(
+  key : String,
+  runtime : RuntimeKind,
+  cwd : String,
+  profile_home : String,
+  mcp_url : String,
+  mcp_token : String,
+) -> OpenOptions {
+  OpenOptions::{
+    key: key,
+    runtime: runtime,
+    program: runtime_default_command(runtime),
+    cwd: cwd,
+    profile_home: profile_home,
+    resume: None,
+    session_id: None,
+    model: None,
+    effort: None,
+    instructions: "",
+    mcp_url: mcp_url,
+    mcp_token: mcp_token,
+    route: key,
+    profile_env: [],
+    extra_args: [],
+  }
+}
+
+pub struct LaunchSpec {
+  pub runtime : RuntimeKind
+  pub program : String
+  pub args : Array[String]
+  pub env : Array[String]
+  pub cwd : String
+  pub session_id : Option[String]
+  pub temp_files : Array[String]
+}
+
+pub enum CancelOutcome {
+  ExitedGracefully(station_sys::ExitStatus)
+  KilledAfterGrace(station_sys::ExitStatus)
+  TimedOutAfterKill
+}
+
+pub enum SupervisorError {
+  InvalidOption(String)
+  SpawnFailed(String)
+  Timeout(String)
+  Closed(String)
+  WriteFailed(String)
+  AlreadyBusy
+}
+
+pub fn supervisor_error_message(err : SupervisorError) -> String {
+  match err {
+    SupervisorError::InvalidOption(msg) => "invalid option: " + msg
+    SupervisorError::SpawnFailed(msg) => "spawn failed: " + msg
+    SupervisorError::Timeout(msg) => "timeout: " + msg
+    SupervisorError::Closed(msg) => "closed: " + msg
+    SupervisorError::WriteFailed(msg) => "write failed: " + msg
+    SupervisorError::AlreadyBusy => "session is already busy with an active turn"
+  }
+}

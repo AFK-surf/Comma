@@ -10,13 +10,15 @@ final class CoreRuntime: Sendable {
     let host: CoreHost
     let custody: SessionCustody
     let apple: AppleSignInSheet
+    let videoCovers: VideoCoverCache
 
     /// The core's script as the app carries it: Hermes bytecode, compiled by the Comma target's "Bundle the client
     /// core" build phase (packages/core/scripts/mobile-bundle.ts).
     static let script = "core.hbc"
 
-    private init(core: CoreClient, host: CoreHost, custody: SessionCustody, apple: AppleSignInSheet) {
-        self.core = core; self.host = host; self.custody = custody; self.apple = apple
+    private init(core: CoreClient, host: CoreHost, custody: SessionCustody, apple: AppleSignInSheet,
+                 videoCovers: VideoCoverCache) {
+        self.core = core; self.host = host; self.custody = custody; self.apple = apple; self.videoCovers = videoCovers
     }
 
     /**
@@ -40,18 +42,23 @@ final class CoreRuntime: Sendable {
         let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         return try make(custody: custody, dataDirectory: support.appendingPathComponent("core" + storageSuffix, isDirectory: true),
                         downloadRoot: downloadRoot, store: StoreKitPurchases(),
-                        localFilesRoot: caches.appendingPathComponent("core-local-files" + storageSuffix, isDirectory: true))
+                        localFilesRoot: caches.appendingPathComponent("core-local-files" + storageSuffix, isDirectory: true),
+                        videoCoversRoot: caches.appendingPathComponent("core-video-covers" + storageSuffix, isDirectory: true))
     }
 
     /// The client core with the credential store, directories and URL loading given (the app's, or a test's).
     static func make(custody: SessionCustody, dataDirectory: URL, downloadRoot: URL, store: StoreKitPurchases? = nil,
-                     localFilesRoot: URL? = nil, configuration: URLSessionConfiguration = .default,
-                     google: any GoogleIdentityTokens = GoogleSignInSheet()) throws -> CoreRuntime {
-        let apple = AppleSignInSheet()
+                     localFilesRoot: URL? = nil, videoCoversRoot: URL? = nil,
+                     configuration: URLSessionConfiguration = .default,
+                     google: any GoogleIdentityTokens = GoogleSignInSheet(),
+                     apple: (any AppleIdentityTokens)? = nil) throws -> CoreRuntime {
+        let appleSheet = (apple as? AppleSignInSheet) ?? AppleSignInSheet()
+        let appleTokens: any AppleIdentityTokens = apple ?? appleSheet
         // Picked files wait here to upload; by default beside the core's data (a test's own directory).
         let localFiles = HostLocalFiles(root: localFilesRoot ?? dataDirectory.appendingPathComponent("local-files"))
+        let videoCovers = VideoCoverCache(root: videoCoversRoot ?? dataDirectory.appendingPathComponent("video-covers", isDirectory: true))
         let host = CoreHost(custody: custody, dataDirectory: dataDirectory, downloads: HostDownloads(root: downloadRoot),
-                            localFiles: localFiles, store: store, apple: apple, google: google, configuration: configuration)
+                            localFiles: localFiles, store: store, apple: appleTokens, google: google, configuration: configuration)
         guard let url = Bundle.main.url(forResource: "core", withExtension: "hbc") else {
             throw HostFailure(message: "The app carries no client core (\(script)).")
         }
@@ -61,7 +68,7 @@ final class CoreRuntime: Sendable {
             engines: { config, engineHost in HermesCoreEngine(script: script, config: config, host: engineHost) },
             host: host,
             onFault: { reason in log.error("\(reason, privacy: .public)") })
-        return CoreRuntime(core: core, host: host, custody: custody, apple: apple)
+        return CoreRuntime(core: core, host: host, custody: custody, apple: appleSheet, videoCovers: videoCovers)
     }
 
     /// The session an earlier version kept in its Keychain item becomes the credential store's; that item is deleted

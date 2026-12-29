@@ -29,11 +29,38 @@ enum SaidPiece {
   SaidTask(String, String)
 }
 
+// Normalize historical New widget wire text (`"New widget for {space}: {text}"` or
+// Chinese `"新建小组件，放在「{space}」：{text}"`) into the canonical `"/new-widget {text}"`
+// command tag so legacy and new messages render identically inside the user bubble.
+fn normalize_legacy_new_widget(raw : String) -> String {
+  let nl = raw.index_of("\n")
+  let first = if nl >= 0 { raw.slice(0, nl).to_string() } else { raw }
+  let tail = if nl >= 0 { raw.slice(nl, raw.length()).to_string() } else { "" }
+  if first.starts_with("New widget for ") || first.starts_with("new widget for ") {
+    let rest = first.slice(15, first.length())
+    let idx = rest.index_of(": ")
+    if idx >= 0 {
+      return "/new-widget " + rest.slice(idx + 2, rest.length()).to_string() + tail
+    }
+    let idx2 = rest.index_of(":")
+    if idx2 >= 0 {
+      return "/new-widget " + rest.slice(idx2 + 1, rest.length()).trim(" ").to_string() + tail
+    }
+  }
+  if first.starts_with("新建小组件，放在「") {
+    let idx = first.index_of("」：")
+    if idx >= 0 {
+      return "/new-widget " + first.slice(idx + 6, first.length()).trim(" ").to_string() + tail
+    }
+  }
+  raw
+}
+
 // Whether what a message was written with names anything its bubble may draw as a mention
 // (`hasUserMessageMentionCandidates`).
 fn names_anyone(raw : Option[String]) -> Bool {
   match raw {
-    Some(w) => !comma_protocol::user_mentions(w).is_empty()
+    Some(w) => !comma_protocol::user_mentions(normalize_legacy_new_widget(w)).is_empty()
     None => false
   }
 }
@@ -58,7 +85,8 @@ fn push_said_pieces(out : Array[SaidPiece], written : String) -> Unit {
 // people, skills and ordinary links in each interval independently.
 fn said_pieces(raw : String) -> Array[SaidPiece] {
   let out : Array[SaidPiece] = []
-  for s in comma_protocol::split_user_task_mentions(without_screen_links(raw)) {
+  let normalized = normalize_legacy_new_widget(without_screen_links(raw))
+  for s in comma_protocol::split_user_task_mentions(normalized) {
     match s {
       comma_protocol::UserTextSegment::Plain(w) => push_said_pieces(out, w)
       comma_protocol::UserTextSegment::TaskRef(title, id) => out.push(SaidPiece::SaidTask(title, id))
@@ -90,6 +118,7 @@ fn tool_mention(skill : String) -> Option[(String, String)] {
     "browser-use" => Some(("Browser use", "WindowAppIcon"))
     "new-task" => Some(("New task", "ListChecksIcon"))
     "mini-app-builder" => Some(("New app", "SquareGridCircleIcon"))
+    "new-widget" => Some(("New widget", "SquareGridCircleIcon"))
     _ => None
   }
 }
@@ -128,6 +157,10 @@ fn pieces_shown(pieces : Array[SaidPiece], model : Option[comma_app_state::AppMo
   out
 }
 
+fn is_tool_command_mention(m : comma_protocol::UserMention) -> Bool {
+  m.kind == comma_protocol::UserMentionKind::NamedSkill && tool_mention(m.id) is Some(_)
+}
+
 // (the room an icon takes before its name, `padding-inline-start: calc(16px + var(--spacing-xxs))`, on the name's first
 // line alone and never parted from it: a ground of no colour, its room taken back at the name's end)
 fn mention_ground() -> text::Ground {
@@ -138,17 +171,50 @@ fn mention_ground() -> text::Ground {
 // (white at no opacity: a ground of no colour at all has no room)
 let mention_no_colour : Int64 = 0xFFFFFF00L
 
+let command_icon_side : Double = 13.0
+
 // The runs of `pieces` as they show: words with their plain addresses links, a mention its name
-// (`.comma-chat-user-mention-label`: semibold).
-fn said_runs(pieces : Array[SaidPiece], task? : (Int, String, String) -> text::Run) -> Array[text::Run] {
+// (`.comma-chat-user-mention-label`: semibold), and a built-in slash command as a single neutral soft pill
+// (`.comma-chat-user-mention--command`: 6px soft corner, 12px medium, 13px inline icon + label sharing one ground).
+fn said_runs(pieces : Array[SaidPiece], task? : (Int, String, String) -> text::Run, ink? : Int64, other~ : Bool = false) -> Array[text::Run] {
   let out : Array[text::Run] = []
   let mut index = 0
+  let mut cmd_index = 0
   for p in pieces {
     match p {
       SaidPiece::SaidWords(w) => { for r in plain_url_runs(w) { out.push(r) } }
       SaidPiece::SaidTask(title, id) => {
         out.push(match task { Some(f) => f(index, title, id); None => text::plain(title) })
         index += 1
+      }
+      SaidPiece::SaidMention(m) if is_tool_command_mention(m) => {
+        let size = comma_tokens::type_mini.size
+        let base_size = comma_tokens::type_small.size
+        let scale = size / base_size
+        let c = comma_ui::colors()
+        let dark = comma_ui::is_dark()
+        let bubble_ink = match ink { Some(v) => v; None => if other { c.text_primary } else { c.text_white } }
+        let icon_ink = if other {
+          if dark { c.text_tertiary } else { c.text_secondary }
+        } else {
+          bubble_ink
+        }
+        let cmd_bg = comma_ui::alpha(bubble_ink, if other { if dark { 0.10 } else { 0.07 } } else { 0.19 })
+        let cmd_edge = comma_ui::alpha(bubble_ink, if other { if dark { 0.13 } else { 0.08 } } else { 0.24 })
+        let cmd_ground = Some(text::ground(
+          room=6.0 / size,
+          after=2.0 / size,
+          height=comma_tokens::type_small.line / size,
+          corner=comma_tokens::radius_sm / size,
+          edge_w=comma_tokens::border_width_0_5,
+          edge_color=cmd_edge,
+        ))
+        let cmd_link = "comma:cmd/" + m.id + "#" + cmd_index.to_string()
+        cmd_index += 1
+        let icon = match tool_mention(m.id) { Some((_, icon)) => icon; None => "CubeIcon" }
+        let glyph = comma_ui::icon_inline_run(ic(icon), command_icon_side, base_size, icon_ink, gap=comma_tokens::space_xs)
+        out.push(text::Run::{ ..glyph, bg: cmd_bg, ground: cmd_ground, link: cmd_link })
+        out.push(text::span(m.label, weight=comma_tokens::weight_medium, scale~, color=bubble_ink, bg=cmd_bg, ground=cmd_ground, link=cmd_link))
       }
       SaidPiece::SaidMention(m) => out.push(text::span(m.label, weight=comma_tokens::weight_semibold, bg=mention_no_colour, ground=Some(mention_ground())))
     }
@@ -217,14 +283,15 @@ fn mention_starts(runs : Array[text::Run]) -> Array[(Int, Int)] {
 }
 
 ///|
-/// What draws the icons of the mentions `shown` (as `pieces_shown` gives them, in the order of the words) over the
-/// bubble's words `words`, a child of `parent` as they are, whose runs are `runs`; `ink` the bubble's.
-fn mention_icons(parent : view::View, words : view::View, shown : () -> Array[SaidPiece], runs : () -> Array[text::Run], model : Option[comma_app_state::AppModel], ink : () -> Int64) -> Unit {
+/// What draws the icons of the non-command mentions `shown` (as `pieces_shown` gives them, in the order of the words)
+/// over the bubble's words `words`, a child of `parent` as they are, whose runs are `runs`; `ink` the bubble's.
+fn mention_icons(parent : view::View, words : view::View, shown : () -> Array[SaidPiece], runs : () -> Array[text::Run], model : Option[comma_app_state::AppModel], ink : () -> Int64, other~ : Bool = false) -> Unit {
+  let _ = other
   let named = parent.memo_by(fn() {
     let out : Array[comma_protocol::UserMention] = []
     for p in shown() {
       match p {
-        SaidPiece::SaidMention(m) => out.push(m)
+        SaidPiece::SaidMention(m) if !is_tool_command_mention(m) => out.push(m)
         _ => ()
       }
     }
@@ -270,8 +337,7 @@ fn mention_icons(parent : view::View, words : view::View, shown : () -> Array[Sa
 }
 
 // One mention's icon in `v`, in the words' ink (chat-messages.css: "Brand marks take the text color too").
-fn mention_icon(v : view::View, m : comma_protocol::UserMention, model : Option[comma_app_state::AppModel], ink : () -> Int64) -> Unit {
-  let side = mention_icon_side
+fn mention_icon(v : view::View, m : comma_protocol::UserMention, model : Option[comma_app_state::AppModel], ink : () -> Int64, side~ : Double = mention_icon_side) -> Unit {
   match m.kind {
     comma_protocol::UserMentionKind::NamedModel =>
       // (`ModelMention`: the vendor the catalog names, the sparkles until it does or where it does not)

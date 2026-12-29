@@ -1,0 +1,720 @@
+// Direct SQLite FFI wrapper calling `sqlite3_*` exported by `libstillfail_shell.a`
+// through generation-checked C handle tables (`packages/sqlite_ffi/native/station_sqlite.c`).
+
+extern "C" fn stq_file_id(path : Ptr, dev : Ptr, ino : Ptr) -> Int
+extern "C" fn stq_file_stat(path : Ptr, dev : Ptr, ino : Ptr, size : Ptr, mtime_ns : Ptr) -> Int
+extern "C" fn stq_unlink_file(path : Ptr) -> Int
+extern "C" fn stq_fsync_file(path : Ptr) -> Int
+extern "C" fn stq_read_small_file(path : Ptr, buf : Ptr, cap : Int) -> Int
+extern "C" fn stq_write_file_atomic(path : Ptr, buf : Ptr, len : Int) -> Int
+extern "C" fn stq_file_stamp(path : Ptr, w0 : Ptr, w1 : Ptr, w2 : Ptr, w3 : Ptr) -> Int
+
+pub fn file_id(path : String) -> Option[String] {
+  if path == "" || path.contains("\u{0}") { return None }
+  let out = unsafe { ptr_alloc(16L) }
+  let ok = unsafe { stq_file_id(path.as_cstr(), out, ptr_offset(out, 8L)) }
+  let _ = path.length()
+  if ok == 0 {
+    unsafe { ptr_free(out) }
+    return None
+  }
+  let dev = unsafe { ptr_read_i64(out, 0L) }
+  let ino = unsafe { ptr_read_i64(out, 8L) }
+  unsafe { ptr_free(out) }
+  Some("file:" + dev.to_string() + ":" + ino.to_string())
+}
+
+/// Returns `(file_id, file_size, mtime_ns)` for a regular file, or `None` if missing/non-regular.
+pub fn file_stat(path : String) -> Option[(String, Int64, Int64)] {
+  if path == "" || path.contains("\u{0}") { return None }
+  let out = unsafe { ptr_alloc(32L) }
+  let ok = unsafe { stq_file_stat(
+    path.as_cstr(),
+    out,
+    ptr_offset(out, 8L),
+    ptr_offset(out, 16L),
+    ptr_offset(out, 24L),
+  ) }
+  let _ = path.length()
+  if ok == 0 {
+    unsafe { ptr_free(out) }
+    return None
+  }
+  let dev = unsafe { ptr_read_i64(out, 0L) }
+  let ino = unsafe { ptr_read_i64(out, 8L) }
+  let size = unsafe { ptr_read_i64(out, 16L) }
+  let mtime_ns = unsafe { ptr_read_i64(out, 24L) }
+  unsafe { ptr_free(out) }
+  Some(("file:" + dev.to_string() + ":" + ino.to_string(), size, mtime_ns))
+}
+
+/// Removes a file if present; returns `true` when deleted or already absent.
+pub fn unlink_file(path : String) -> Bool {
+  if path == "" || path.contains("\u{0}") { return false }
+  let ok = unsafe { stq_unlink_file(path.as_cstr()) }
+  let _ = path.length()
+  ok != 0
+}
+
+/// Flushes a file's data and metadata to durable storage (`fsync` / `FlushFileBuffers`).
+pub fn fsync_file(path : String) -> Bool {
+  if path == "" || path.contains("\u{0}") { return false }
+  let ok = unsafe { stq_fsync_file(path.as_cstr()) }
+  let _ = path.length()
+  ok != 0
+}
+
+/// Strictly reads a small regular file up to `max_bytes`; returns `None` if missing, non-regular, or larger.
+pub fn read_small_file(path : String, max_bytes : Int) -> Option[String] {
+  if path == "" || path.contains("\u{0}") || max_bytes <= 0 { return None }
+  let buf = unsafe { ptr_alloc(max_bytes.to_int64()) }
+  let got = unsafe { stq_read_small_file(path.as_cstr(), buf, max_bytes) }
+  let _ = path.length()
+  if got < 0 {
+    unsafe { ptr_free(buf) }
+    return None
+  }
+  let out = unsafe { bytes_from_ptr(buf, got) }
+  unsafe { ptr_free(buf) }
+  Some(out.to_string())
+}
+
+/// Atomically writes UTF-8 text via temp file + fsync + rename.
+pub fn write_file_atomic(path : String, content : String) -> Bool {
+  if path == "" || path.contains("\u{0}") { return false }
+  let raw = content.to_bytes()
+  let n = raw.length()
+  let buf = unsafe { ptr_alloc(if n > 0 { n.to_int64() } else { 1L }) }
+  for i in 0..<n {
+    unsafe { ptr_write_u8(buf, i.to_int64(), raw[i].to_int()) }
+  }
+  let ok = unsafe { stq_write_file_atomic(path.as_cstr(), buf, n) }
+  let _ = path.length()
+  unsafe { ptr_free(buf) }
+  ok != 0
+}
+
+pub fn file_stamp(path : String) -> Option[(Int64, Int64, Int64, Int64)] {
+  if path == "" || path.contains("\u{0}") { return None }
+  let out = unsafe { ptr_alloc(32L) }
+  let ok = unsafe { stq_file_stamp(
+    path.as_cstr(),
+    out,
+    ptr_offset(out, 8L),
+    ptr_offset(out, 16L),
+    ptr_offset(out, 24L),
+  ) }
+  let _ = path.length()
+  if ok == 0 {
+    unsafe { ptr_free(out) }
+    return None
+  }
+  let w0 = unsafe { ptr_read_i64(out, 0L) }
+  let w1 = unsafe { ptr_read_i64(out, 8L) }
+  let w2 = unsafe { ptr_read_i64(out, 16L) }
+  let w3 = unsafe { ptr_read_i64(out, 24L) }
+  unsafe { ptr_free(out) }
+  Some((w0, w1, w2, w3))
+}
+
+extern "C" fn stq_disable_memstatus() -> Int
+
+/// Call before SQLite initializes and before starting threads.
+pub fn disable_memstatus() -> Int {
+  unsafe { stq_disable_memstatus() }
+}
+
+extern "C" fn stq_has_search_match() -> Int
+
+pub fn has_search_match() -> Bool { unsafe { stq_has_search_match() } != 0 }
+
+extern "C" fn stq_open(path : Ptr, flags : Int, busy_timeout_ms : Int) -> Int64
+extern "C" fn stq_let_go(db : Int64) -> Int64
+extern "C" fn stq_take_over(db : Int64, busy_timeout_ms : Int) -> Int
+extern "C" fn stq_set_no_ckpt_on_close_all(enable : Int) -> Unit
+extern "C" fn stq_set_no_ckpt_on_close(db : Int64, enable : Int) -> Int
+extern "C" fn stq_set_qpsg(db : Int64, enable : Int) -> Int
+extern "C" fn stq_close(db : Int64) -> Int
+extern "C" fn stq_table_use(what : Int) -> Int64
+extern "C" fn stq_errmsg(db : Int64, out_len : Ptr) -> Ptr
+extern "C" fn stq_errstr(rc : Int, out_len : Ptr) -> Ptr
+extern "C" fn stq_exec(db : Int64, sql : Ptr) -> Int
+extern "C" fn stq_changes(db : Int64) -> Int
+extern "C" fn stq_total_changes(db : Int64) -> Int64
+extern "C" fn stq_autocommit(db : Int64) -> Int
+extern "C" fn stq_backup(dst : Int64, src : Int64) -> Int
+extern "C" fn stq_wal_checkpoint(db : Int64, mode : Int, out_log : Ptr, out_ckpt : Ptr) -> Int
+extern "C" fn stq_wal_checkpoint_hard(
+  db : Int64,
+  mode : Int,
+  temp_busy_ms : Int,
+  out_log : Ptr,
+  out_ckpt : Ptr,
+) -> Int
+extern "C" fn stq_libversion_number() -> Int
+extern "C" fn stq_has_vfs(name : Ptr) -> Int
+extern "C" fn stq_wal_hook_set(db : Int64, cb : Ptr, arg : Ptr) -> Int
+extern "C" fn stq_prepare(db : Int64, sql : Ptr, sql_len : Int, out_rc : Ptr) -> Int64
+extern "C" fn stq_finalize(stmt : Int64) -> Int
+extern "C" fn stq_reset(stmt : Int64) -> Int
+extern "C" fn stq_clear_bindings(stmt : Int64) -> Int
+extern "C" fn stq_step(stmt : Int64) -> Int
+extern "C" fn stq_stmt_readonly(stmt : Int64) -> Int
+extern "C" fn stq_stmt_status(stmt : Int64, op : Int, reset : Int) -> Int
+extern "C" fn stq_bind_parameter_count(stmt : Int64) -> Int
+extern "C" fn stq_budget_arm(db : Int64, steps : Int64, ms : Int64, give_way : Int) -> Int
+extern "C" fn stq_budget_disarm(db : Int64) -> Int
+extern "C" fn stq_budget_by(db : Int64) -> Int
+extern "C" fn stq_budget_steps(db : Int64) -> Int64
+extern "C" fn stq_stop_on(db : Int64, word : Ptr) -> Int
+extern "C" fn stq_word_store(word : Ptr, v : Int64) -> Unit
+extern "C" fn stq_word_load(word : Ptr) -> Int64
+extern "C" fn stq_set_waiting(word : Ptr) -> Unit
+extern "C" fn stq_waiting_now() -> Int
+extern "C" fn stq_set_strict(steps : Int64) -> Unit
+extern "C" fn stq_strict() -> Int64
+extern "C" fn stq_set_meter_off(off : Int) -> Unit
+extern "C" fn stq_meter_off() -> Int
+extern "C" fn stq_cache_writes(db : Int64) -> Int64
+
+extern "C" fn stq_cache_misses(db : Int64) -> Int64
+extern "C" fn stq_memory_used() -> Int64
+extern "C" fn stq_memory_highwater(reset : Int) -> Int64
+extern "C" fn stq_db_memory_used() -> Int64
+extern "C" fn stq_db_release_memory(db : Int64) -> Int
+extern "C" fn stq_db_rest(db : Int64) -> Int
+extern "C" fn stq_meter_entry(db : Int64, hash : Int64, text : Ptr, len : Int) -> Int
+extern "C" fn stq_meter_note(stmt : Int64, db : Int64, idx : Int, us : Int64, ended_us : Int64, preempted : Int) -> Int64
+extern "C" fn stq_meter_note_exec(db : Int64, idx : Int, steps : Int64, us : Int64, ended_us : Int64, preempted : Int) -> Int
+extern "C" fn stq_meter_take(take : Int, out_len : Ptr) -> Ptr
+extern "C" fn stq_meter_turn(db : Int64, since_us : Int64, most : Int, out_len : Ptr) -> Ptr
+extern "C" fn stq_meter_last(db : Int64, n : Int64, most : Int, out_len : Ptr) -> Ptr
+extern "C" fn stq_meter_noted(db : Int64) -> Int64
+extern "C" fn stq_thread_cpu_ns() -> Int64
+extern "C" fn stq_bind_null(stmt : Int64, index : Int) -> Int
+extern "C" fn stq_bind_int64(stmt : Int64, index : Int, value : Int64) -> Int
+extern "C" fn stq_bind_double(stmt : Int64, index : Int, value : Double) -> Int
+extern "C" fn stq_bind_text(stmt : Int64, index : Int, data : Ptr, len : Int) -> Int
+extern "C" fn stq_bind_blob(stmt : Int64, index : Int, data : Ptr, len : Int) -> Int
+extern "C" fn stq_column_count(stmt : Int64) -> Int
+extern "C" fn stq_column_name(stmt : Int64, index : Int, out_len : Ptr) -> Ptr
+extern "C" fn stq_column_type(stmt : Int64, index : Int) -> Int
+extern "C" fn stq_column_int64(stmt : Int64, index : Int) -> Int64
+extern "C" fn stq_column_double(stmt : Int64, index : Int) -> Double
+extern "C" fn stq_column_text(stmt : Int64, index : Int, out_len : Ptr) -> Ptr
+extern "C" fn stq_column_text_borrowed(stmt : Int64, index : Int, out_len : Ptr) -> Ptr
+extern "C" fn stq_column_blob(stmt : Int64, index : Int, out_len : Ptr) -> Ptr
+extern "C" fn stq_column_blob_borrowed(stmt : Int64, index : Int, out_len : Ptr) -> Ptr
+extern "C" fn stq_format_js_double(value : Double, out_len : Ptr) -> Ptr
+extern "C" fn stq_free(ptr : Ptr) -> Unit
+
+pub let SQLITE_OK : Int = 0
+pub let SQLITE_BUSY : Int = 5
+pub let SQLITE_INTERRUPT : Int = 9
+pub let SQLITE_MISUSE : Int = 21
+pub let SQLITE_ROW : Int = 100
+pub let SQLITE_DONE : Int = 101
+
+pub let OPEN_READONLY : Int = 1
+pub let OPEN_READWRITE : Int = 2
+pub let OPEN_CREATE : Int = 4
+pub let OPEN_URI : Int = 64
+pub let OPEN_NO_MUTEX : Int = 32768
+pub let OPEN_FULLMUTEX : Int = 65536
+
+pub let COL_INTEGER : Int = 1
+pub let COL_FLOAT : Int = 2
+pub let COL_TEXT : Int = 3
+pub let COL_BLOB : Int = 4
+pub let COL_NULL : Int = 5
+
+pub let CKPT_PASSIVE : Int = 0
+pub let CKPT_FULL : Int = 1
+pub let CKPT_RESTART : Int = 2
+pub let CKPT_TRUNCATE : Int = 3
+
+pub struct SqliteError {
+  pub code : Int
+  pub message : String
+}
+
+pub struct CheckpointResult {
+  pub rc : Int
+  pub log_frames : Int
+  pub checkpointed_frames : Int
+}
+
+pub struct Db {
+  pub handle : Int64
+}
+
+pub struct Stmt {
+  pub handle : Int64
+}
+
+pub fn default_rw_flags() -> Int {
+  OPEN_READWRITE | OPEN_CREATE | OPEN_FULLMUTEX
+}
+
+pub fn is_valid_checkpoint_mode(mode : Int) -> Bool {
+  mode >= CKPT_PASSIVE && mode <= CKPT_TRUNCATE
+}
+
+fn bytes_to_str(b : Bytes) -> String {
+  b.to_string()
+}
+
+unsafe fn take_c_bytes(p : Ptr, out_len : Ptr) -> Bytes {
+  let n = ptr_read_i64(out_len, 0.to_int64())
+  stq_free(out_len)
+  if ptr_is_null(p) || n <= 0.to_int64() {
+    if !ptr_is_null(p) {
+      stq_free(p)
+    }
+    return Bytes::new(0)
+  }
+  let out = bytes_from_ptr(p, n.to_int())
+  stq_free(p)
+  out
+}
+
+pub fn alloc_len_buf() -> Ptr {
+  let buf = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(buf, 0.to_int64(), 0.to_int64()) }
+  buf
+}
+
+pub unsafe fn free_ptr(p : Ptr) -> Unit {
+  stq_free(p)
+}
+
+unsafe fn copy_borrowed_bytes(p : Ptr, out_len : Ptr) -> Bytes {
+  let n = ptr_read_i64(out_len, 0L)
+  if ptr_is_null(p) || n <= 0L {
+    return Bytes::new(0)
+  }
+  bytes_from_ptr(p, n.to_int())
+}
+
+pub fn format_js_double(value : Double) -> String {
+  if value == 0.0 {
+    return "0"
+  }
+  if value >= -9007199254740991.0 && value <= 9007199254740991.0 {
+    let iv = value.to_int64()
+    if iv.to_double() == value {
+      return iv.to_string()
+    }
+  }
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), 0.to_int64()) }
+  let p = unsafe { stq_format_js_double(value, out_len) }
+  unsafe { take_c_bytes(p, out_len) }.to_string()
+}
+
+pub fn errstr_bytes(rc : Int) -> Bytes {
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), 0.to_int64()) }
+  let p = unsafe { stq_errstr(rc, out_len) }
+  unsafe { take_c_bytes(p, out_len) }
+}
+
+pub fn errstr(rc : Int) -> String {
+  bytes_to_str(errstr_bytes(rc))
+}
+
+pub fn Db::open(path : String, flags : Int, busy_timeout_ms : Int = 5000) -> Result[Db, SqliteError] {
+  let h = unsafe { stq_open(path.as_cstr(), flags, busy_timeout_ms) }
+  let _ = path.length()
+  if h <= 0.to_int64() {
+    let rc = (0.to_int64() - h).to_int()
+    return Err(SqliteError::{ code: rc, message: errstr(rc) })
+  }
+  Ok(Db::{ handle: h })
+}
+
+/// This idle connection let go of by its thread for another to `take_over`, instead of closed: known by another handle
+/// from now on, the one it had refused as a closed one's. None where a statement, a transaction, a budget or a stop word
+/// is still on it.
+pub fn Db::let_go(self : Db) -> Option[Db] {
+  let next = unsafe { stq_let_go(self.handle) }
+  if next > 0L { Some(Db::{ handle: next }) } else { None }
+}
+
+/// The calling thread holds this connection from now on (`let_go`), waiting `busy_timeout_ms` for another's lock. The
+/// two threads pass it on under one lock.
+pub fn Db::take_over(self : Db, busy_timeout_ms : Int) -> Bool {
+  unsafe { stq_take_over(self.handle, busy_timeout_ms) } == 0
+}
+
+/// No stop word on this connection any more (`stop_on`), its own busy timeout back.
+pub fn Db::stop_off(self : Db) -> Bool {
+  unsafe { stq_stop_on(self.handle, ptr_null()) } == 0
+}
+
+pub fn set_no_ckpt_on_close_all(enable : Bool) -> Unit {
+  unsafe { stq_set_no_ckpt_on_close_all(if enable { 1 } else { 0 }) }
+}
+
+pub fn Db::set_no_ckpt_on_close(self : Db, enable : Bool) -> Bool {
+  unsafe { stq_set_no_ckpt_on_close(self.handle, if enable { 1 } else { 0 }) } == 0
+}
+
+pub fn Db::set_qpsg(self : Db, enable : Bool) -> Bool {
+  unsafe { stq_set_qpsg(self.handle, if enable { 1 } else { 0 }) } == 0
+}
+
+pub fn Db::close(self : Db) -> Int {
+  unsafe { stq_close(self.handle) }
+}
+
+pub fn Db::errmsg_bytes(self : Db) -> Bytes {
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), 0.to_int64()) }
+  let p = unsafe { stq_errmsg(self.handle, out_len) }
+  unsafe { take_c_bytes(p, out_len) }
+}
+
+pub fn Db::errmsg(self : Db) -> String {
+  bytes_to_str(self.errmsg_bytes())
+}
+
+pub fn Db::exec(self : Db, sql : String) -> Result[Unit, SqliteError] {
+  let rc = unsafe { stq_exec(self.handle, sql.as_cstr()) }
+  let _ = sql.length()
+  if rc != SQLITE_OK {
+    return Err(SqliteError::{ code: rc, message: self.errmsg() })
+  }
+  Ok(())
+}
+
+pub fn Db::changes(self : Db) -> Int {
+  unsafe { stq_changes(self.handle) }
+}
+
+pub fn Db::total_changes(self : Db) -> Int64 {
+  unsafe { stq_total_changes(self.handle) }
+}
+
+pub fn Db::autocommit(self : Db) -> Bool {
+  unsafe { stq_autocommit(self.handle) } != 0
+}
+
+/// Every page of `src`'s main database copied over this one's in one step (SQLite's backup): whole or, failing,
+/// nothing of this one changed. Neither may have a transaction open.
+pub fn Db::backup_from(self : Db, src : Db) -> Result[Unit, SqliteError] {
+  let rc = unsafe { stq_backup(self.handle, src.handle) }
+  if rc != SQLITE_OK {
+    return Err(SqliteError::{ code: rc, message: self.errmsg() })
+  }
+  Ok(())
+}
+
+/// Why a budget ran out (`Db::budget_disarm`): its steps, its time, something waiting (`set_waiting`), or its
+/// connection's stop word (`Db::stop_on`).
+pub let BY_STEPS : Int = 1
+pub let BY_MS : Int = 2
+pub let BY_YIELD : Int = 3
+pub let BY_STOP : Int = 4
+
+/// A budget on this connection till `budget_disarm`: at most `steps` VM steps (< 0: none), `ms` milliseconds from now
+/// (< 0: none), and (`give_way`) none while the process's waiting word is above 0 (`set_waiting`). A statement over it
+/// fails SQLITE_INTERRUPT (what it wrote rolled back; the whole transaction, when it wrote inside one).
+pub fn Db::budget_arm(self : Db, steps : Int64, ms : Int64, give_way : Bool) -> Int {
+  unsafe { stq_budget_arm(self.handle, steps, ms, if give_way { 1 } else { 0 }) }
+}
+
+/// The budget let go of: why it ran out (`BY_*`), or 0.
+pub fn Db::budget_disarm(self : Db) -> Int {
+  unsafe { stq_budget_disarm(self.handle) }
+}
+
+/// Why the armed budget ran out (`BY_*`), or 0.
+pub fn Db::budget_by(self : Db) -> Int {
+  unsafe { stq_budget_by(self.handle) }
+}
+
+/// The VM steps the armed (or last) budget has seen, to within its look interval.
+pub fn Db::budget_steps(self : Db) -> Int64 {
+  unsafe { stq_budget_steps(self.handle) }
+}
+
+/// A word (`alloc_len_buf`, living as long as the connection) that stops this connection: while it is above 0 every
+/// statement fails SQLITE_INTERRUPT and every wait for another's lock gives up, a budget armed or not (`BY_STOP`).
+/// Called by the connection's thread with no budget armed; the word is set from any thread (`word_store`).
+pub unsafe fn Db::stop_on(self : Db, word : Ptr) -> Int {
+  stq_stop_on(self.handle, word)
+}
+
+/// `word` set to `v`, atomically (any thread).
+pub unsafe fn word_store(word : Ptr, v : Int64) -> Unit {
+  stq_word_store(word, v)
+}
+
+/// `word`, read atomically (any thread).
+pub unsafe fn word_load(word : Ptr) -> Int64 {
+  stq_word_load(word)
+}
+
+/// Pages written by this connection, negative on error or counter overflow.
+pub fn Db::cache_writes(self : Db) -> Int64 {
+  unsafe { stq_cache_writes(self.handle) }
+}
+
+/// The connection's page cache misses so far (`SQLITE_DBSTATUS_CACHE_MISS`).
+pub fn Db::cache_misses(self : Db) -> Int64 {
+  unsafe { stq_cache_misses(self.handle) }
+}
+
+/// The bytes SQLite's allocator holds now, the whole process's (`sqlite3_memory_used`; where it keeps no count, as the
+/// bundled SQLite, `db_memory_used`): any thread, no lock.
+pub fn memory_used() -> Int64 {
+  unsafe { stq_memory_used() }
+}
+
+/// What the open connections hold (page caches, schemas, statements), as each one's holder last read it: any thread,
+/// no lock.
+pub fn db_memory_used() -> Int64 {
+  unsafe { stq_db_memory_used() }
+}
+
+/// The most bytes SQLite's allocator has held (`sqlite3_memory_highwater`), set to what it holds now when `reset`.
+pub fn memory_highwater(reset~ : Bool = false) -> Int64 {
+  unsafe { stq_memory_highwater(if reset { 1 } else { 0 }) }
+}
+
+/// Lets go of the clean pages the connection's caches keep (`sqlite3_db_release_memory`), on the thread holding it:
+/// `SQLITE_OK`, or `SQLITE_MISUSE` for a connection closed.
+pub fn Db::release_memory(self : Db) -> Int {
+  unsafe { stq_db_release_memory(self.handle) }
+}
+
+/// Lets go of the connection's parsed schema too (`stq_db_rest`), on the thread holding it, none of its statements
+/// stepping: it stays open as it was set, and its next statement reads the schema again.
+pub fn Db::rest(self : Db) -> Int {
+  unsafe { stq_db_rest(self.handle) }
+}
+
+/// Where the process counts what waits for it: an aligned 64-bit word read atomically, alive while any budget is.
+pub unsafe fn set_waiting(word : Ptr) -> Unit {
+  stq_set_waiting(word)
+}
+
+/// Whether the app's messages wait now (`set_waiting`'s word above 0).
+pub fn waiting_now() -> Bool {
+  unsafe { stq_waiting_now() } != 0
+}
+
+pub fn Db::wal_checkpoint(self : Db, mode : Int) -> CheckpointResult {
+  let log_buf = unsafe { ptr_alloc(4.to_int64()) }
+  let ckpt_buf = unsafe { ptr_alloc(4.to_int64()) }
+  unsafe { ptr_write_i32(log_buf, 0.to_int64(), -1) }
+  unsafe { ptr_write_i32(ckpt_buf, 0.to_int64(), -1) }
+  let rc = unsafe { stq_wal_checkpoint(self.handle, mode, log_buf, ckpt_buf) }
+  let log_frames = unsafe { ptr_read_i32(log_buf, 0.to_int64()) }
+  let ckpt_frames = unsafe { ptr_read_i32(ckpt_buf, 0.to_int64()) }
+  unsafe { stq_free(log_buf) }
+  unsafe { stq_free(ckpt_buf) }
+  CheckpointResult::{
+    rc: rc,
+    log_frames: log_frames,
+    checkpointed_frames: ckpt_frames,
+  }
+}
+
+/// The SQLite linked, as `sqlite3_libversion_number` says it (3051003 for 3.51.3).
+pub fn libversion_number() -> Int {
+  unsafe { stq_libversion_number() }
+}
+
+/// Whether the SQLite linked has VFS `name` (`unix-excl` on Unix systems).
+pub fn has_vfs(name : String) -> Bool {
+  let ok = unsafe { stq_has_vfs(name.as_cstr()) } != 0
+  let _ = name.length()
+  ok
+}
+
+/// The connection's WAL hook let go of (SQLite's own checkpoint after commits stays off till a `PRAGMA
+/// wal_autocheckpoint`): 0, or `SQLITE_MISUSE` for a closed handle. A hook is set only by native code beside it.
+pub fn Db::wal_hook_clear(self : Db) -> Int {
+  unsafe { stq_wal_hook_set(self.handle, ptr_null(), ptr_null()) }
+}
+
+/// Hard checkpoint with temporary busy timeout (restores original busy timeout on return).
+pub fn Db::wal_checkpoint_hard(
+  self : Db,
+  mode : Int,
+  temp_busy_ms : Int = 1000,
+) -> CheckpointResult {
+  let log_buf = unsafe { ptr_alloc(4.to_int64()) }
+  let ckpt_buf = unsafe { ptr_alloc(4.to_int64()) }
+  unsafe { ptr_write_i32(log_buf, 0.to_int64(), -1) }
+  unsafe { ptr_write_i32(ckpt_buf, 0.to_int64(), -1) }
+  let rc = unsafe { stq_wal_checkpoint_hard(self.handle, mode, temp_busy_ms, log_buf, ckpt_buf) }
+  let log_frames = unsafe { ptr_read_i32(log_buf, 0.to_int64()) }
+  let ckpt_frames = unsafe { ptr_read_i32(ckpt_buf, 0.to_int64()) }
+  unsafe { stq_free(log_buf) }
+  unsafe { stq_free(ckpt_buf) }
+  CheckpointResult::{
+    rc: rc,
+    log_frames: log_frames,
+    checkpointed_frames: ckpt_frames,
+  }
+}
+
+pub fn Db::prepare(self : Db, sql : String) -> Result[Stmt, SqliteError] {
+  let sbytes = sql.to_bytes()
+  let rc_buf = unsafe { ptr_alloc(4.to_int64()) }
+  unsafe { ptr_write_i32(rc_buf, 0.to_int64(), 0) }
+  let h = unsafe { stq_prepare(self.handle, bytes_data_ptr(sbytes), sbytes.length(), rc_buf) }
+  let _ = sbytes.length()
+  let rc = unsafe { ptr_read_i32(rc_buf, 0.to_int64()) }
+  unsafe { stq_free(rc_buf) }
+  if h == 0.to_int64() {
+    return Err(SqliteError::{ code: rc, message: self.errmsg() })
+  }
+  Ok(Stmt::{ handle: h })
+}
+
+pub fn Stmt::finalize(self : Stmt) -> Int {
+  unsafe { stq_finalize(self.handle) }
+}
+
+/// Reset prepared statement state only (bindings are preserved; call `clear_bindings` explicitly).
+pub fn Stmt::reset(self : Stmt) -> Int {
+  unsafe { stq_reset(self.handle) }
+}
+
+pub fn Stmt::clear_bindings(self : Stmt) -> Int {
+  unsafe { stq_clear_bindings(self.handle) }
+}
+
+pub fn Stmt::step(self : Stmt) -> Int {
+  unsafe { stq_step(self.handle) }
+}
+
+pub let SQLITE_STMTSTATUS_FULLSCAN_STEP : Int = 1
+
+pub let SQLITE_STMTSTATUS_SORT : Int = 2
+
+pub let SQLITE_STMTSTATUS_AUTOINDEX : Int = 3
+
+pub let SQLITE_STMTSTATUS_VM_STEP : Int = 4
+
+pub let SQLITE_STMTSTATUS_REPREPARE : Int = 5
+
+pub fn Stmt::readonly(self : Stmt) -> Bool {
+  unsafe { stq_stmt_readonly(self.handle) } != 0
+}
+
+pub fn Stmt::status(self : Stmt, op : Int, reset : Bool) -> Int {
+  unsafe { stq_stmt_status(self.handle, op, if reset { 1 } else { 0 }) }
+}
+
+pub fn Stmt::bind_parameter_count(self : Stmt) -> Int {
+  unsafe { stq_bind_parameter_count(self.handle) }
+}
+
+pub fn Stmt::bind_null(self : Stmt, index : Int) -> Int {
+  unsafe { stq_bind_null(self.handle, index) }
+}
+
+pub fn Stmt::bind_int64(self : Stmt, index : Int, value : Int64) -> Int {
+  unsafe { stq_bind_int64(self.handle, index, value) }
+}
+
+pub fn Stmt::bind_double(self : Stmt, index : Int, value : Double) -> Int {
+  unsafe { stq_bind_double(self.handle, index, value) }
+}
+
+pub fn Stmt::bind_text(self : Stmt, index : Int, value : String) -> Int {
+  let b = value.to_bytes()
+  let rc = unsafe { stq_bind_text(self.handle, index, bytes_data_ptr(b), b.length()) }
+  let _ = b.length()
+  rc
+}
+
+pub fn Stmt::bind_text_bytes(self : Stmt, index : Int, value : Bytes) -> Int {
+  let rc = unsafe { stq_bind_text(self.handle, index, bytes_data_ptr(value), value.length()) }
+  let _ = value.length()
+  rc
+}
+
+pub fn Stmt::bind_blob(self : Stmt, index : Int, value : Bytes) -> Int {
+  let rc = unsafe { stq_bind_blob(self.handle, index, bytes_data_ptr(value), value.length()) }
+  let _ = value.length()
+  rc
+}
+
+pub fn Stmt::column_count(self : Stmt) -> Int {
+  unsafe { stq_column_count(self.handle) }
+}
+
+pub fn Stmt::column_name_bytes(self : Stmt, index : Int) -> Bytes {
+  let out_len = unsafe { ptr_alloc(8.to_int64()) }
+  unsafe { ptr_write_i64(out_len, 0.to_int64(), 0.to_int64()) }
+  let p = unsafe { stq_column_name(self.handle, index, out_len) }
+  unsafe { take_c_bytes(p, out_len) }
+}
+
+pub fn Stmt::column_type(self : Stmt, index : Int) -> Int {
+  unsafe { stq_column_type(self.handle, index) }
+}
+
+pub fn Stmt::column_int64(self : Stmt, index : Int) -> Int64 {
+  unsafe { stq_column_int64(self.handle, index) }
+}
+
+pub fn Stmt::column_double(self : Stmt, index : Int) -> Double {
+  unsafe { stq_column_double(self.handle, index) }
+}
+
+pub fn Stmt::column_text(self : Stmt, index : Int) -> String {
+  let out_len = alloc_len_buf()
+  let s = unsafe { self.column_text_with(index, out_len) }
+  unsafe { ptr_free(out_len) }
+  s
+}
+
+/// Copy the borrowed bytes before the next step or reset. The caller owns the eight-byte length buffer.
+pub unsafe fn Stmt::column_text_with(self : Stmt, index : Int, out_len : Ptr) -> String {
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = stq_column_text_borrowed(self.handle, index, out_len)
+  let n = ptr_read_i64(out_len, 0L)
+  if ptr_is_null(p) || n <= 0L { return "" }
+  bytes_from_ptr(p, n.to_int()).to_string()
+}
+
+pub fn Stmt::column_text_bytes(self : Stmt, index : Int) -> Bytes {
+  let out_len = alloc_len_buf()
+  let b = unsafe { self.column_text_bytes_with(index, out_len) }
+  unsafe { ptr_free(out_len) }
+  b
+}
+
+/// Copy the borrowed bytes before the next step or reset. The caller owns the eight-byte length buffer.
+pub unsafe fn Stmt::column_text_bytes_with(self : Stmt, index : Int, out_len : Ptr) -> Bytes {
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = stq_column_text_borrowed(self.handle, index, out_len)
+  copy_borrowed_bytes(p, out_len)
+}
+
+pub fn Stmt::column_blob(self : Stmt, index : Int) -> Bytes {
+  let out_len = alloc_len_buf()
+  let b = unsafe { self.column_blob_with(index, out_len) }
+  unsafe { ptr_free(out_len) }
+  b
+}
+
+/// Copy the borrowed bytes before the next step or reset. The caller owns the eight-byte length buffer.
+pub unsafe fn Stmt::column_blob_with(self : Stmt, index : Int, out_len : Ptr) -> Bytes {
+  ptr_write_i64(out_len, 0L, 0L)
+  let p = stq_column_blob_borrowed(self.handle, index, out_len)
+  copy_borrowed_bytes(p, out_len)
+}
+
+/// The handle tables' use: connections open now and the most at once, statements prepared now and the most at once
+/// (`STQ_MAX_DBS` 256 and `STQ_MAX_STMTS` 4096 slots, the whole process's).
+pub fn table_use() -> (Int64, Int64, Int64, Int64) {
+  (unsafe { stq_table_use(0) }, unsafe { stq_table_use(1) }, unsafe { stq_table_use(2) }, unsafe { stq_table_use(3) })
+}

@@ -3,13 +3,18 @@
 //   server capabilities, model policy, usage period/exhaustion, console URL, Team › MCP and Team › Plugins read states,
 //   and the status of Settings' writes) into `settings_net.team_admin`;
 // - model → core: Team › MCP opens → `TeamCmd::ReadTeamMcp`, Team › Plugins opens → `CoreCmd::OpenPlugins`, Team ›
-//   Permissions opens (for editors) → `ExtraCmd::Open("models")`; Settings' team writes (`SaveTeamName/Slug/Locale/Icon/
-//   Models`, `InviteTeamMember`, `ReadTeamMcp`, `RefreshTeam`, `RefreshTeamPlugins`) → `TeamCmd` / `CoreCmd`.
+//   Permissions opens (for editors) → `ExtraCmd::Open("models")`, Team › Usage opens (or regains window focus while
+//   open) → `TeamCmd::RefreshTeamOverview` (5 s cooldown, overview only); Settings' team writes (`SaveTeamName/Slug/
+//   Locale/Icon/Models`, `InviteTeamMember`, `ReadTeamMcp`, `RefreshTeam`, `RefreshTeamPlugins`) → `TeamCmd` / `CoreCmd`.
 
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
+import "comma_workspace"
 import "json"
+import "signals"
+
+let TEAM_USAGE_REFRESH_MIN_INTERVAL_MS : Int64 = comma_core::TEAM_OVERVIEW_MIN_INTERVAL_MS
 
 ///|
 /// What the bridge last saw of Settings › Team Workspace.
@@ -18,6 +23,8 @@ pub struct TeamSettingsBridge {
   mut mcp_open : Bool
   mut plugins_open : Bool
   mut perms_open : Bool
+  mut usage_open : Bool
+  mut usage_ws : String
   mut icon_asked : String
   writes : Array[String]
 }
@@ -28,6 +35,8 @@ pub fn TeamSettingsBridge::new() -> TeamSettingsBridge {
     mcp_open: false,
     plugins_open: false,
     perms_open: false,
+    usage_open: false,
+    usage_ws: "",
     icon_asked: "",
     writes: [],
   }
@@ -38,6 +47,8 @@ fn TeamSettingsBridge::forget(self : TeamSettingsBridge) -> Unit {
   self.mcp_open = false
   self.plugins_open = false
   self.perms_open = false
+  self.usage_open = false
+  self.usage_ws = ""
   self.icon_asked = ""
   self.writes.clear()
 }
@@ -360,6 +371,32 @@ fn Bridge::team_admin_from_model(self : Bridge, tab : Option[comma_app_state::Se
       (self.ports.dispatch)(extra(comma_core::ExtraCmd::Close("models")))
     }
   }
+  let usage_open = tab == Some(comma_app_state::SettingsTab::TeamUsage)
+  let prev_ws = x.usage_ws
+  let was_open = x.usage_open
+  let entered_usage = usage_open && (!was_open || ws != prev_ws)
+  let left_prev = was_open && prev_ws != "" && (!usage_open || ws != prev_ws)
+  x.usage_open = usage_open
+  x.usage_ws = if usage_open { ws } else { "" }
+  if left_prev {
+    (self.ports.dispatch)(comma_core::CoreCmd::Team(comma_core::TeamCmd::CancelTeamOverviewRefresh(prev_ws)))
+  }
+  if entered_usage && ws != "" && comma_workspace::is_team(self.ports.core.workspace_kind(ws)) {
+    (self.ports.dispatch)(comma_core::CoreCmd::Team(comma_core::TeamCmd::RefreshTeamOverview(ws, TEAM_USAGE_REFRESH_MIN_INTERVAL_MS)))
+  }
+}
+
+///|
+/// Called by `Bridge::follow_model` on direct window focus return (`false -> true`), even when no model revision
+/// changed while unfocused: refreshes the overview only while `TeamUsage` is actively open on a team workspace.
+fn Bridge::refresh_team_usage_on_focus(self : Bridge) -> Unit {
+  if signals::untracked(fn() { self.model.settings.get() }) != Some(comma_app_state::SettingsTab::TeamUsage) {
+    return
+  }
+  let ws = self.ws_group().0
+  if ws != "" && comma_workspace::is_team(self.ports.core.workspace_kind(ws)) {
+    (self.ports.dispatch)(comma_core::CoreCmd::Team(comma_core::TeamCmd::RefreshTeamOverview(ws, TEAM_USAGE_REFRESH_MIN_INTERVAL_MS)))
+  }
 }
 
 fn Bridge::team_admin_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> Unit {
@@ -402,7 +439,7 @@ fn Bridge::team_admin_effect(self : Bridge, c : comma_app_state::SettingsCmd) ->
     comma_app_state::SettingsCmd::ReadTeamMcp =>
       send(comma_core::TeamCmd::ReadTeamMcp(ws))
     comma_app_state::SettingsCmd::RefreshTeam =>
-      send(comma_core::TeamCmd::OpenTeamAdmin(ws, 50, 0, ""))
+      send(comma_core::TeamCmd::RefreshTeamOverview(ws, 0L))
     comma_app_state::SettingsCmd::RefreshTeamPlugins =>
       (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
     _ => ()

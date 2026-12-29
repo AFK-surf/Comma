@@ -454,31 +454,6 @@ defmodule BillingCore.HostedModels do
     {:error, :hosted_model_policy_missing}
   end
 
-  @doc """
-  The LLM price components of `(provider, sku)` with a price in effect at
-  `at`. The admin console requires the components of a model's
-  outbound route before it saves a policy that names the model.
-  """
-  @spec priced_components(String.t(), String.t(), DateTime.t(), keyword()) ::
-          {:ok, [String.t()]} | {:error, :hosted_model_policy_unavailable}
-  def priced_components(provider, sku, at \\ SystemsClock.utc_now(), opts \\ [])
-      when is_binary(provider) and is_binary(sku) do
-    case query(
-           opts,
-           """
-           SELECT DISTINCT component
-           FROM meter_pricing_catalog
-           WHERE resource_kind = 'llm' AND provider = $1 AND sku = $2
-             AND effective_at <= $3 AND (expires_at IS NULL OR expires_at > $3)
-           ORDER BY component
-           """,
-           [provider, sku, at]
-         ) do
-      {:ok, rows} -> {:ok, Enum.map(rows, fn [component] -> component end)}
-      {:error, _} -> {:error, :hosted_model_policy_unavailable}
-    end
-  end
-
   defp record([key, policy, revision, updated_at, command_id]) do
     %{
       key: key,

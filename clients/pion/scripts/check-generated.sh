@@ -28,6 +28,7 @@ node clients/pion/scripts/gen-code-theme.mjs --central "$central" --check
 node clients/pion/scripts/gen-file-type-icons.mjs --check
 node clients/pion/scripts/gen-app-icon.mjs --check
 node clients/pion/scripts/gen-whiteboard-normal-map.mjs --check
+node clients/pion/scripts/gen-media-placeholder-shader.mjs --check
 # comma_host's bundled frame host (dynamic_ui_host.js, from chat-contract's pion-host.ts) needs esbuild from the clients'
 # install; client-checks.yml's typecheck runs the same check where it is installed.
 if node -e "require.resolve('esbuild', { paths: ['clients/packages/core'] })" 2>/dev/null; then

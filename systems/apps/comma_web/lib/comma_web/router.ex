@@ -845,7 +845,7 @@ defmodule CommaWeb.Router do
             ok: true,
             proactivity_enabled: Comma.Proactivity.Availability.enabled_for?(user),
             point_to_ask_enabled: Comma.PointToAsk.Availability.enabled_for?(user),
-            home_spaces_enabled: Comma.HomeSpaces.Availability.enabled_for?(user)
+            home_spaces_enabled: true
           })
 
         {:error, :forbidden} ->
@@ -2740,6 +2740,54 @@ defmodule CommaWeb.Router do
     end
   end
 
+  get "/v1/comma/admin/billing/package-multipliers" do
+    with_admin_query(conn, fn ->
+      admin_models_result(conn, CommaWeb.AdminPackageMultipliers.list())
+    end)
+  end
+
+  put "/v1/comma/admin/billing/package-multipliers" do
+    admin_models_result(conn, CommaWeb.AdminPackageMultipliers.put(conn))
+  end
+
+  get "/v1/comma/admin/models/providers" do
+    with_admin_query(conn, fn -> admin_models_result(conn, CommaWeb.AdminModels.providers()) end)
+  end
+
+  get "/v1/comma/admin/models/providers/:id" do
+    with_admin_query(conn, fn -> admin_models_result(conn, CommaWeb.AdminModels.provider(id)) end)
+  end
+
+  post "/v1/comma/admin/models/providers" do
+    admin_models_result(conn, CommaWeb.AdminModels.write_provider(conn, :create))
+  end
+
+  patch "/v1/comma/admin/models/providers/:id" do
+    admin_models_result(conn, CommaWeb.AdminModels.write_provider(conn, :update, id))
+  end
+
+  delete "/v1/comma/admin/models/providers/:id" do
+    admin_models_result(conn, CommaWeb.AdminModels.write_provider(conn, :delete, id))
+  end
+
+  get "/v1/comma/admin/models/catalog" do
+    with_admin_query(conn, fn -> admin_models_result(conn, CommaWeb.AdminModels.catalog()) end)
+  end
+
+  get "/v1/comma/admin/models/platform-defaults" do
+    with_admin_query(conn, fn -> admin_models_result(conn, CommaWeb.AdminModels.defaults()) end)
+  end
+
+  put "/v1/comma/admin/models/platform-defaults" do
+    admin_models_result(conn, CommaWeb.AdminModels.put_defaults(conn))
+  end
+
+  post "/v1/comma/admin/models/preview" do
+    with_admin_query(conn, fn ->
+      admin_models_result(conn, CommaWeb.AdminModels.preview(conn.body_params || %{}))
+    end)
+  end
+
   get "/v1/comma/admin/billing/package-versions" do
     with_admin_query(conn, fn ->
       surface = conn.query_params["surface"] || "comma"
@@ -3880,7 +3928,7 @@ defmodule CommaWeb.Router do
             # this User's clients offer Proactivity at all.
             "proactivity_enabled" => Comma.Proactivity.Availability.enabled_for?(user),
             "point_to_ask_enabled" => Comma.PointToAsk.Availability.enabled_for?(user),
-            "home_spaces_enabled" => Comma.HomeSpaces.Availability.enabled_for?(user)
+            "home_spaces_enabled" => true
           })
 
         {:error, reason} ->
@@ -6053,6 +6101,35 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  # Short-lived signed CAS avatar/media for Intelligent UI cards.
+  get "/v1/comma/cas/ui/:token" do
+    with_user(conn, fn _user, session ->
+      with :ok <- full_workspace_session(session),
+           {:ok, media_type, body, remaining_ttl} <-
+             SalixStore.IntelligentUI.MediaCAS.fetch_signed_token(token) do
+        conn
+        |> put_resp_header("cache-control", "private, max-age=#{remaining_ttl}")
+        |> put_resp_header("content-type", media_type)
+        |> put_resp_header("content-security-policy", "default-src 'none'; sandbox")
+        |> put_resp_header("x-content-type-options", "nosniff")
+        |> send_resp(200, body)
+      else
+        {:error, reason}
+        when reason in [:invalid_signature, :expired, :invalid_asset, :not_found] ->
+          comma_error(conn, :not_found)
+
+        {:error, reason} when reason in [:signing_not_configured, :service_unavailable] ->
+          comma_error(conn, {:unavailable, :media_cas_unavailable})
+
+        {:error, {:storage_error, _reason}} ->
+          comma_error(conn, {:unavailable, :media_cas_unavailable})
+
+        {:error, reason} ->
+          comma_error(conn, reason)
+      end
+    end)
+  end
+
   post "/v1/comma/workspaces/:workspace_id/recommendations/refresh",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
@@ -6101,10 +6178,9 @@ defmodule CommaWeb.Router do
   get "/v1/comma/workspaces/:workspace_id/home/layout",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
-        CommaWeb.HomeLayoutEndpoints.get_layout(conn, workspace)
+        CommaWeb.HomeLayoutEndpoints.get_layout(conn, workspace, user)
       else
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -6114,8 +6190,7 @@ defmodule CommaWeb.Router do
   get "/v1/comma/workspaces/:workspace_id/home/events",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         CommaWeb.HomeLayoutEndpoints.events(conn, user, session, workspace)
       else
@@ -6127,8 +6202,7 @@ defmodule CommaWeb.Router do
   post "/v1/comma/workspaces/:workspace_id/home/spaces/reorder",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         CommaWeb.HomeLayoutEndpoints.reorder_spaces(conn, workspace, conn.body_params)
       else
@@ -6140,8 +6214,7 @@ defmodule CommaWeb.Router do
   post "/v1/comma/workspaces/:workspace_id/home/spaces",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         CommaWeb.HomeLayoutEndpoints.create_space(conn, workspace, conn.body_params)
       else
@@ -6153,8 +6226,7 @@ defmodule CommaWeb.Router do
   patch "/v1/comma/workspaces/:workspace_id/home/spaces/:space_id",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         CommaWeb.HomeLayoutEndpoints.update_space(conn, workspace, space_id, conn.body_params)
       else
@@ -6166,8 +6238,7 @@ defmodule CommaWeb.Router do
   delete "/v1/comma/workspaces/:workspace_id/home/spaces/:space_id",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         CommaWeb.HomeLayoutEndpoints.delete_space(conn, workspace, space_id)
       else
@@ -6179,8 +6250,7 @@ defmodule CommaWeb.Router do
   post "/v1/comma/workspaces/:workspace_id/home/widgets/reorder",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         CommaWeb.HomeLayoutEndpoints.reorder_widgets(conn, workspace, conn.body_params)
       else
@@ -6192,8 +6262,7 @@ defmodule CommaWeb.Router do
   post "/v1/comma/workspaces/:workspace_id/home/widgets",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         CommaWeb.HomeLayoutEndpoints.create_widget(conn, workspace, conn.body_params)
       else
@@ -6205,8 +6274,7 @@ defmodule CommaWeb.Router do
   patch "/v1/comma/workspaces/:workspace_id/home/widgets/:widget_id",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         CommaWeb.HomeLayoutEndpoints.update_widget(conn, workspace, widget_id, conn.body_params)
       else
@@ -6218,8 +6286,7 @@ defmodule CommaWeb.Router do
   put "/v1/comma/workspaces/:workspace_id/home/widgets/:widget_id/records",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
-      with :ok <- Comma.HomeSpaces.Availability.check(user),
-           :ok <- full_workspace_session(session),
+      with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
         CommaWeb.HomeLayoutEndpoints.upsert_widget_records(
           conn,
@@ -6237,10 +6304,22 @@ defmodule CommaWeb.Router do
   delete "/v1/comma/workspaces/:workspace_id/home/widgets/:widget_id",
     private: %{workspace_capability: :workspace} do
     with_user(conn, fn user, session ->
+      with :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.delete_widget(conn, workspace, widget_id)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/home/widgets/:widget_id/refresh",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
       with :ok <- Comma.HomeSpaces.Availability.check(user),
            :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
-        CommaWeb.HomeLayoutEndpoints.delete_widget(conn, workspace, widget_id)
+        CommaWeb.HomeLayoutEndpoints.refresh_widget(conn, user, workspace, widget_id)
       else
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -6764,7 +6843,7 @@ defmodule CommaWeb.Router do
       conn
       |> put_resp_header("cache-control", "no-store")
       |> send_json(200, %{
-        "data" => Enum.map(plans, &public_billing_plan/1),
+        "data" => Enum.map(plans, &public_sale_billing_plan/1),
         "signup_credits" => Comma.Billing.SignupCredits.public_policy()
       })
     else
@@ -6792,6 +6871,43 @@ defmodule CommaWeb.Router do
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            {:ok, checkout} <- observed_checkout(workspace, user, attrs) do
         send_json(conn, 201, public_billing_session(checkout))
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/billing/auto-topup",
+    private: %{workspace_capability: :personal_billing} do
+    with_user(conn, fn user, session ->
+      with :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
+           {:ok, worker} <- auto_topup_worker() do
+        send_json(conn, 200, worker.personal_settings(workspace["billing_account_id"]))
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/workspaces/:workspace_id/billing/auto-topup",
+    private: %{workspace_capability: :personal_billing} do
+    with_user(conn, fn user, session ->
+      body = conn.body_params || %{}
+
+      attrs = %{
+        enabled: body["enabled"],
+        threshold_credits: body["threshold_credits"],
+        pack_version: body["pack_version"],
+        monthly_cap_credits: body["monthly_cap_credits"]
+      }
+
+      with :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
+           {:ok, worker} <- auto_topup_worker(),
+           {:ok, settings} <-
+             worker.update_personal_settings(workspace["billing_account_id"], attrs) do
+        send_json(conn, 200, settings)
       else
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -8653,6 +8769,40 @@ defmodule CommaWeb.Router do
     end
   end
 
+  defp admin_models_result(conn, {:ok, body}) do
+    conn |> put_resp_header("cache-control", "no-store") |> send_json(200, body)
+  end
+
+  defp admin_models_result(conn, {:error, reason})
+       when reason in [:model_in_use, :revision_conflict, :conflict, :billing_policy_conflict],
+       do: send_error(conn, 409, reason)
+
+  defp admin_models_result(conn, {:error, reason})
+       when reason in [
+              :invalid_package_multiplier_override,
+              :invalid_multiplier_value,
+              :invalid_multiplier_wildcard,
+              :protected_resource_multiplier,
+              :one_time_package,
+              :historical_package_version,
+              :invalid_input,
+              :invalid_billing_policy,
+              :invalid_platform_models,
+              :invalid_media_settings
+            ],
+       do: send_error(conn, 422, reason)
+
+  defp admin_models_result(conn, {:error, reason})
+       when reason in [
+              :hosted_model_policy_unavailable,
+              :billing_policy_unavailable,
+              :pricing_lookup_unavailable,
+              :not_configured
+            ],
+       do: send_error(conn, 503, reason)
+
+  defp admin_models_result(conn, {:error, reason}), do: admin_command_error(conn, reason)
+
   defp admin_command_error(conn, %Ecto.Changeset{}),
     do: send_error(conn, 400, :validation_failed)
 
@@ -10375,6 +10525,17 @@ defmodule CommaWeb.Router do
     result
   end
 
+  defp auto_topup_worker do
+    worker = SystemsRuntime.get_env(:billing_core, :org_auto_topup_callback)
+
+    if is_atom(worker) and Code.ensure_loaded?(worker) and
+         function_exported?(worker, :personal_settings, 1) do
+      {:ok, worker}
+    else
+      {:error, :billing_unavailable}
+    end
+  end
+
   defp create_checkout(workspace, user, attrs) do
     with {:ok, plan} <- purchase_plan(attrs, :stripe),
          {:ok, customer} <-
@@ -10434,6 +10595,7 @@ defmodule CommaWeb.Router do
         Map.merge(command, %{
           provider_price_id: plan.provider_price_id,
           purchasable_keys: current_billing_keys(),
+          changeable_keys: Comma.Billing.PricingV1.changeable_keys(),
           success_url: attrs["success_url"],
           current_price_id: attrs["current_price_id"],
           period_end: attrs["period_end"],
@@ -10452,7 +10614,7 @@ defmodule CommaWeb.Router do
   defp subscription_provider_attrs(workspace, user, attrs) do
     account_id = workspace["billing_account_id"]
 
-    with {:ok, subscription} <- active_billing_subscription(account_id),
+    with {:ok, subscription} <- Comma.Billing.active_subscription(account_id),
          :ok <- stripe_managed(subscription),
          {:ok, customer} <-
            BillingCommerce.get_active_provider_customer(%{
@@ -10464,7 +10626,7 @@ defmodule CommaWeb.Router do
        %{
          billing_account_id: account_id,
          customer_id: customer.provider_customer_id,
-         subscription_id: subscription["source_id"],
+         subscription_id: subscription.source_id,
          idempotency_key:
            "comma:subscription-change:#{workspace["id"]}:#{user["id"]}:#{required_body(attrs, "client_request_id")}"
        }}
@@ -10477,9 +10639,9 @@ defmodule CommaWeb.Router do
   end
 
   # The App Store and Google Play own changes and cancellation of their subscriptions.
-  defp stripe_managed(%{"provider" => "stripe"}), do: :ok
+  defp stripe_managed(%{provider: "stripe"}), do: :ok
 
-  defp stripe_managed(%{"provider" => provider}) when provider in ["apple", "google"],
+  defp stripe_managed(%{provider: provider}) when provider in ["apple", "google"],
     do: {:error, :subscription_managed_by_store}
 
   defp stripe_managed(_subscription), do: {:error, :active_subscription_not_found}
@@ -10573,8 +10735,8 @@ defmodule CommaWeb.Router do
   # An App Store subscription changes through StoreKit. Another channel's
   # running subscription blocks it.
   defp store_subscription_allowed(workspace, %{mode: "subscription"}) do
-    case active_billing_subscription(workspace["billing_account_id"]) do
-      {:ok, %{"provider" => provider}} when provider in ["stripe", "google"] ->
+    case Comma.Billing.active_subscription(workspace["billing_account_id"]) do
+      {:ok, %{provider: provider}} when provider in ["stripe", "google"] ->
         {:error, :subscription_active_elsewhere}
 
       _ ->
@@ -10634,6 +10796,16 @@ defmodule CommaWeb.Router do
   defp store_unavailable(conn, reason) do
     Logger.error("store transaction not recorded: #{inspect(reason)}")
     send_error(conn, 502, :store_unavailable)
+  end
+
+  defp public_sale_billing_plan(plan) do
+    policy = BillingCommerce.PackageCatalog.effective_usage_policy(plan)
+
+    Map.put(
+      public_billing_plan(plan),
+      "credit_multipliers",
+      CommaWeb.AdminPackageMultipliers.multipliers(policy)
+    )
   end
 
   defp public_billing_plan(plan) do
@@ -11025,194 +11197,33 @@ defmodule CommaWeb.Router do
 
   defp personal_billing_summary(workspace) do
     account_id = workspace["billing_account_id"]
-    now = SystemsClock.utc_now()
-
-    # `current_credits` and `active_grants` hold what pays for hosted models.
-    # Grants that pay only for listed resource kinds are the separate non-LLM balance.
-    %{rows: [[credits, non_llm_credits, non_llm_expires_at]]} =
-      Ecto.Adapters.SQL.query!(
-        BillingCore.Repo,
-        """
-        SELECT
-          COALESCE(SUM(remaining_credits) FILTER (WHERE #{BillingCore.Credits.pays_for_sql("'llm'")}), 0)::bigint,
-          COALESCE(SUM(remaining_credits) FILTER (WHERE NOT #{BillingCore.Credits.pays_for_sql("'llm'")}), 0)::bigint,
-          MIN(expires_at) FILTER (WHERE NOT #{BillingCore.Credits.pays_for_sql("'llm'")})
-        FROM credit_grants
-        WHERE billing_account_id = $1
-          AND status = 'active'
-          AND remaining_credits > 0
-          AND valid_from <= $2
-          AND (expires_at IS NULL OR expires_at > $2)
-        """,
-        [account_id, now]
-      )
-
-    %{rows: rows} =
-      Ecto.Adapters.SQL.query!(
-        BillingCore.Repo,
-        """
-        SELECT g.id, g.package_code, g.package_version, g.original_credits, g.remaining_credits,
-               g.valid_from, g.expires_at, g.source_type, g.source_id,
-               cycle_info.has_next_cycle
-        FROM credit_grants g
-        LEFT JOIN LATERAL (
-          SELECT EXISTS (
-            SELECT 1
-            FROM billing_subscription_cycles next_c
-            JOIN billing_subscriptions s ON s.id = next_c.subscription_id
-            WHERE next_c.subscription_id = c.subscription_id
-              AND s.status IN ('active', 'trialing', 'past_due', 'unpaid', 'paused')
-              AND next_c.status IN ('pending', 'issued', 'failed')
-              AND next_c.period_start >= COALESCE(c.period_end, g.expires_at)
-              AND next_c.id <> c.id
-          ) AS has_next_cycle
-          FROM billing_subscription_cycles c
-          WHERE g.source_type = 'redeem_subscription_cycle'
-            AND c.billing_account_id = g.billing_account_id
-            AND (c.credit_grant_id = g.id OR c.id = g.source_id)
-          ORDER BY (c.credit_grant_id = g.id) DESC, c.id ASC
-          LIMIT 1
-        ) cycle_info ON true
-        WHERE g.billing_account_id = $1
-          AND g.status = 'active'
-          AND g.valid_from <= $2
-          AND (g.expires_at IS NULL OR g.expires_at > $2)
-          AND #{BillingCore.Credits.pays_for_sql("'llm'")}
-        ORDER BY g.expires_at NULLS LAST, g.id
-        """,
-        [account_id, now]
-      )
-
-    active_subscription =
-      case active_billing_subscription(account_id) do
-        {:ok, subscription} ->
-          subscription
-
-        {:error, :not_found} ->
-          nil
-      end
+    summary = Comma.Billing.personal_summary(account_id, &BillingCommerce.get_provider_plan/1)
 
     %{
-      "billing_account_id" => account_id,
-      "workspace_kind" => workspace["kind"] || "standard",
-      "org_id" => nil,
-      "org_name" => nil,
-      "managed_by_org" => false,
-      "team_pool" => nil,
-      "current_credits" => credits,
-      "non_llm_credits" => non_llm_credits,
-      "non_llm_credits_expires_at" =>
-        if(non_llm_expires_at, do: DateTime.to_iso8601(non_llm_expires_at)),
-      "active_subscription" => active_subscription,
-      "active_grants" =>
-        Enum.map(rows, fn [
-                            id,
-                            package_code,
-                            package_version,
-                            original,
-                            remaining,
-                            valid_from,
-                            expires_at,
-                            source_type,
-                            source_id,
-                            has_next_cycle
-                          ] ->
-          grant = %{
-            "id" => id,
-            "package_code" => package_code,
-            "package_version" => package_version,
-            "original_credits" => original,
-            "remaining_credits" => remaining,
-            "valid_from" => DateTime.to_iso8601(valid_from),
-            "expires_at" => if(expires_at, do: DateTime.to_iso8601(expires_at)),
-            "source_type" => source_type,
-            "source_id" => source_id
-          }
-
-          if is_boolean(has_next_cycle),
-            do: Map.put(grant, "has_next_cycle", has_next_cycle),
-            else: grant
+      billing_account_id: account_id,
+      workspace_kind: workspace["kind"] || "standard",
+      org_id: nil,
+      org_name: nil,
+      managed_by_org: false,
+      team_pool: nil,
+      current_credits: summary.current_credits,
+      non_llm_credits: summary.non_llm_credits,
+      non_llm_credits_expires_at: summary.non_llm_credits_expires_at,
+      active_subscription: public_active_subscription(summary.active_subscription),
+      active_grants:
+        Enum.map(summary.active_grants, fn grant ->
+          grant
+          |> stringify_datetime(:valid_from)
+          |> stringify_datetime(:expires_at)
         end)
     }
+    |> stringify_datetime(:non_llm_credits_expires_at)
   end
 
-  defp current_subscription_plan(metadata, package_code, package_version) do
-    query =
-      case metadata["provider_price_id"] do
-        price_id when is_binary(price_id) and price_id != "" ->
-          %{
-            surface: "comma",
-            provider: "stripe",
-            provider_price_id: price_id
-          }
+  defp public_active_subscription(nil), do: nil
 
-        _ ->
-          %{
-            surface: "comma",
-            provider: "stripe",
-            package_code: package_code,
-            package_version: package_version
-          }
-      end
-
-    case BillingCommerce.get_provider_plan(query) do
-      {:ok, plan} -> public_billing_plan(plan)
-      {:error, :not_found} -> nil
-    end
-  end
-
-  defp subscription_provider("stripe_subscription"), do: "stripe"
-  defp subscription_provider("apple_subscription"), do: "apple"
-  defp subscription_provider("google_subscription"), do: "google"
-  defp subscription_provider(_source_type), do: "comma"
-
-  defp active_billing_subscription(account_id) do
-    %{rows: rows} =
-      Ecto.Adapters.SQL.query!(
-        BillingCore.Repo,
-        """
-        SELECT s.package_code, s.package_version, s.status, s.source_id, s.source_metadata, s.source_type
-        FROM billing_subscriptions s
-        WHERE s.billing_account_id = $1
-          AND s.status IN ('active', 'trialing', 'past_due', 'unpaid', 'paused')
-          AND (
-            s.source_type IN ('stripe_subscription', 'apple_subscription', 'google_subscription')
-            OR EXISTS (
-              SELECT 1 FROM billing_subscription_cycles c
-              WHERE c.subscription_id = s.id
-                AND c.status <> 'replaced'
-                AND c.period_start <= $2 AND c.period_end > $2
-            )
-          )
-        ORDER BY s.inserted_at DESC, s.id DESC
-        LIMIT 1
-        """,
-        [account_id, SystemsClock.utc_now()]
-      )
-
-    case rows do
-      [[package_code, package_version, status, source_id, metadata, source_type]] ->
-        metadata = BillingCore.Metadata.object(metadata)
-
-        {:ok,
-         %{
-           "package_code" => package_code,
-           "package_version" => package_version,
-           "status" => status,
-           "source_id" => source_id,
-           "provider" => subscription_provider(source_type),
-           "plan" => current_subscription_plan(metadata, package_code, package_version),
-           "source_metadata" =>
-             Map.take(metadata, [
-               "cancel_at_period_end",
-               "current_period_end",
-               "scheduled_plan"
-             ])
-         }}
-
-      [] ->
-        {:error, :not_found}
-    end
+  defp public_active_subscription(%{plan: plan} = subscription) do
+    %{subscription | plan: if(plan, do: public_billing_plan(plan))}
   end
 
   defp send_comma_sse(
@@ -12389,7 +12400,7 @@ defmodule CommaWeb.Router do
           next.revision <= current.revision ->
             {:ok, conn, current}
 
-          next.text == current.text ->
+          next.text == current.text and next.ui == current.ui ->
             {:ok, conn, next}
 
           true ->
@@ -12490,6 +12501,7 @@ defmodule CommaWeb.Router do
         revision: revision,
         source_message_ids: canonical_source_message_ids,
         text: text,
+        ui: if(is_map(draft["ui"]), do: draft["ui"], else: nil),
         thread_root_message_id: thread_root_message_id
       }
     end
@@ -12504,6 +12516,7 @@ defmodule CommaWeb.Router do
       "revision" => draft_state[:revision],
       "status" => status,
       "text" => draft_state[:text],
+      "ui" => draft_state[:ui],
       "delta" => delta,
       "source_message_ids" => draft_state[:source_message_ids],
       "thread_root_message_id" => draft_state[:thread_root_message_id]

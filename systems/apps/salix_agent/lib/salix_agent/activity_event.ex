@@ -212,7 +212,8 @@ defmodule SalixAgent.ActivityEvent do
   (Claude Code's or Codex's, an MCP tool as `mcp__<server>__<tool>`), by the
   kind of work it does: `env.exec`, `fs.read_file`, `fs.list_files`,
   `fs.edit_file`, `fs.write_file`, `web.search`, `web.read_pages`,
-  `runtime.delegate`, `runtime.plan`, else `runtime.tool`. Nil for no name.
+  `image.generate`, `video.generate`, `audio.generate`, `runtime.delegate`,
+  `runtime.plan`, else `runtime.tool`. Nil for no name.
   """
   @spec external_tool_name(term()) :: String.t() | nil
   def external_tool_name(raw) when is_binary(raw) do
@@ -227,21 +228,106 @@ defmodule SalixAgent.ActivityEvent do
     starts = fn prefixes -> String.starts_with?(name, prefixes) end
 
     cond do
-      name == "" -> nil
-      starts.(~w(grep glob ls list search_files)) -> "fs.list_files"
-      starts.(~w(read view stat)) -> "fs.read_file"
-      starts.(~w(write)) -> "fs.write_file"
-      starts.(~w(edit multiedit apply_patch notebookedit delete copy)) -> "fs.edit_file"
-      starts.(~w(bash shell exec local_shell unified_exec run)) -> "env.exec"
-      starts.(~w(websearch web_search search_query image_query)) -> "web.search"
-      starts.(~w(webfetch fetch browse)) -> "web.read_pages"
-      starts.(~w(task agent spawn)) -> "runtime.delegate"
-      starts.(~w(todowrite update_plan plan)) -> "runtime.plan"
-      true -> "runtime.tool"
+      name == "" ->
+        nil
+
+      # Before the prefixes: a server's own name may begin with one (`runway`).
+      media = media_tool_name(lower) ->
+        media
+
+      starts.(~w(grep glob ls list search_files)) ->
+        "fs.list_files"
+
+      starts.(~w(read view stat)) ->
+        "fs.read_file"
+
+      starts.(~w(write)) ->
+        "fs.write_file"
+
+      starts.(~w(edit multiedit apply_patch notebookedit delete copy)) ->
+        "fs.edit_file"
+
+      starts.(~w(bash shell exec local_shell unified_exec run)) ->
+        "env.exec"
+
+      starts.(~w(websearch web_search search_query image_query)) ->
+        "web.search"
+
+      starts.(~w(webfetch fetch browse)) ->
+        "web.read_pages"
+
+      starts.(~w(task agent spawn)) ->
+        "runtime.delegate"
+
+      starts.(~w(todowrite update_plan plan)) ->
+        "runtime.plan"
+
+      true ->
+        "runtime.tool"
     end
   end
 
   def external_tool_name(_raw), do: nil
+
+  # What makes an image, a video or a sound, by the last part of its name:
+  # a reader waits for the thing made, whichever server or plugin makes it.
+  # The whole of that part: what only asks after one (`generate_video_status`)
+  # or writes words for one (`generate_image_prompt`) brings none.
+  @media_makers [
+    {"image.generate",
+     ~w(image_generate generate_image create_image image_generation text_to_image
+        image_to_image)},
+    {"video.generate",
+     ~w(video_generate generate_video create_video video_generation text_to_video
+        image_to_video)},
+    {"audio.generate",
+     ~w(audio_generate generate_audio create_audio audio_generation text_to_audio
+        text_to_speech speech_to_speech text_to_dialogue generate_speech create_speech
+        synthesize_speech text_to_sound text_to_sound_effect generate_sound
+        generate_sound_effect create_sound_effect generate_music create_music
+        music_generate music_generation text_to_music compose_music)}
+  ]
+
+  defp media_tool_name(name) do
+    lower = String.downcase(name)
+    [leaf | servers] = lower |> String.split([".", "__"]) |> Enum.reverse()
+    leaf = String.replace(leaf, "-", "_")
+
+    # Many servers put their own name before each of their tools.
+    own =
+      with [vendor, rest] <- String.split(leaf, "_", parts: 2),
+           true <- Enum.any?(servers, &String.contains?(&1, vendor)) do
+        rest
+      else
+        _other -> leaf
+      end
+
+    Enum.find_value(@media_makers, fn {tool, makers} ->
+      if lower == tool or
+           Enum.any?(makers, &(names_maker?(leaf, &1) or names_maker?(own, &1))),
+         do: tool
+    end)
+  end
+
+  # `maker` itself, of many, from or with something, or of a version.
+  defp names_maker?(leaf, maker) do
+    case String.replace_prefix(leaf, maker, "") do
+      ^leaf -> false
+      rest -> rest |> drop_version() |> names_no_other_work?()
+    end
+  end
+
+  defp drop_version("_v" <> version = rest) do
+    case Integer.parse(version) do
+      {_number, rest} -> rest
+      :error -> rest
+    end
+  end
+
+  defp drop_version(rest), do: rest
+
+  defp names_no_other_work?(rest),
+    do: rest in ["", "s"] or String.starts_with?(rest, ~w(_from_ _with_ _using_))
 
   @doc """
   Emit an "execution" running activity for each non-reply tool about to run.
@@ -472,8 +558,10 @@ defmodule SalixAgent.ActivityEvent do
   defp call_target("web.search", call), do: bounded_target(call_args(call)["query"])
 
   defp call_target("web.read_pages", call) do
-    with [url | _] when is_binary(url) <- call_args(call)["urls"],
-         %URI{host: host} when is_binary(host) and host != "" <- URI.parse(String.trim(url)) do
+    args = call_args(call)
+
+    with url when is_binary(url) <- first_read_pages_url(args),
+         %URI{host: host} when is_binary(host) and host != "" <- URI.parse(url) do
       host |> String.replace_prefix("www.", "") |> bounded_target()
     else
       _other -> nil
@@ -492,6 +580,27 @@ defmodule SalixAgent.ActivityEvent do
     do: bounded_target(call_args(call)["title"])
 
   defp call_target(_name, _call), do: nil
+
+  defp first_read_pages_url(args) do
+    from_urls =
+      case args["urls"] do
+        urls when is_list(urls) ->
+          Enum.find_value(urls, fn
+            u when is_binary(u) -> present(u)
+            _ -> nil
+          end)
+
+        urls when is_binary(urls) ->
+          urls
+          |> String.split(",")
+          |> Enum.find_value(&present/1)
+
+        _ ->
+          nil
+      end
+
+    from_urls || present(args["url"])
+  end
 
   defp bounded_target(value) do
     case present(value) do
@@ -559,22 +668,29 @@ defmodule SalixAgent.ActivityEvent do
     case call_name(call) do
       "call" ->
         args = call[:args] || call["args"] || %{}
-        present(args[:tool] || args["tool"]) || "call"
+        plugin_media_name(present(args[:tool] || args["tool"])) || "call"
 
       other ->
-        other
+        plugin_media_name(other)
     end
   end
 
   defp activity_tool_name(_), do: nil
+
+  # A plugin's tool that makes media reads as the media it makes.
+  defp plugin_media_name("mcp." <> _ = name), do: media_tool_name(name) || name
+  defp plugin_media_name(name), do: name
 
   defp call_id(call) when is_map(call),
     do: present(call[:id] || call["id"] || call[:tool_call_id] || call["tool_call_id"])
 
   defp call_id(_), do: nil
 
-  defp result_name(result) when is_map(result),
-    do: present(result[:name] || result["name"] || result[:tool_name] || result["tool_name"])
+  defp result_name(result) when is_map(result) do
+    plugin_media_name(
+      present(result[:name] || result["name"] || result[:tool_name] || result["tool_name"])
+    )
+  end
 
   defp result_name(_), do: nil
 

@@ -376,18 +376,7 @@ test "parity gate: the browser's sign-in is LegacyLoginScreen's: Sign in to Comm
   td.dispose()
 }
 
-test "parity gate: Connect apps opens Plugins; Invite member sends the core's invite" {
-  let m = comma_app_state::AppModel::new(tasks=[])
-  let t = gate_page(m)
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "empty" }))
-  t.run_for(400.0)
-  let connect_btns = t.all(view::Role::Button, label=msg("home_daily_connect_action"))
-  debug_assert(connect_btns.length() >= 1, "Connect apps button present")
-  let (cbx, cby, cbw, cbh) = connect_btns[connect_btns.length() - 1].rect
-  t.tap(cbx + cbw / 2.0, cby + cbh / 2.0)
-  t.run_for(300.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins), "Connect apps opens Plugins")
-  t.dispose()
+test "parity gate: Invite member sends the core's invite" {
   let n = comma_app_state::AppModel::new()
   let fx : Array[comma_app_state::Effect] = []
   n.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })

@@ -529,6 +529,7 @@ export function ZoomMenuButton({
   onZoomOut,
   onZoomReset,
   onFit,
+  portalScopeId,
 }: {
   zoomPercent: number;
   labelRef: { current: HTMLSpanElement | null };
@@ -536,6 +537,7 @@ export function ZoomMenuButton({
   onZoomOut: () => void;
   onZoomReset: () => void;
   onFit: () => void;
+  portalScopeId?: string | undefined;
 }) {
   const messages = useCommaMessages();
   return (
@@ -550,7 +552,12 @@ export function ZoomMenuButton({
       >
         <span ref={labelRef}>{zoomPercent}%</span>
       </Button>
-      <MenuPopover placement="top end" offset={10} data-theme={NAV_THEME}>
+      <MenuPopover
+        placement="top end"
+        offset={10}
+        data-theme={NAV_THEME}
+        data-whiteboard-portal={portalScopeId}
+      >
         <Menu
           aria-label={messages.whiteboard_zoom_reset()}
           className="w-44"
@@ -716,15 +723,17 @@ export function CanvasBackgroundPicker({
   theme,
   onChange,
   onPreview,
+  portalScopeId,
 }: {
   background: WhiteboardBackground;
   theme: "light" | "dark";
   onChange: (background: WhiteboardBackground) => void;
   /** Draws a color without saving it while a control is dragged; `null` drops it. */
   onPreview: (background: string | null) => void;
+  portalScopeId?: string | undefined;
 }) {
   const messages = useCommaMessages();
-  const resolved = resolveCanvasBackground(background, theme);
+  const resolved = resolveCanvasBackground(background, theme).toUpperCase();
   const [draft, setDraft] = useState(resolved);
   const [hovered, setHovered] = useState<WhiteboardBackgroundPreset | null>(null);
   const [hsv, setHsv] = useState<HsvColor>(() => hexToHsv(resolved));
@@ -805,17 +814,18 @@ export function CanvasBackgroundPicker({
         />
       </Tooltip>
       <MenuPopover
-        className={cx(menuSurfaceClasses, "p-md")}
+        className={cx(menuSurfaceClasses, "p-lg")}
         placement="top"
         offset={10}
         data-theme={NAV_THEME}
+        data-whiteboard-portal={portalScopeId}
       >
         <AriaDialog
           aria-label={messages.whiteboard_bg_title()}
           className="flex flex-col gap-md outline-none"
           data-testid="whiteboard-bg-picker"
         >
-          <div className="flex h-4 items-center justify-between gap-md px-xxs">
+          <div className="flex h-4 items-center justify-between gap-md">
             <span className="text-xs font-medium text-primary">
               {messages.whiteboard_bg_title()}
             </span>
@@ -828,7 +838,7 @@ export function CanvasBackgroundPicker({
           </div>
           <RadioGroup
             aria-label={messages.whiteboard_bg_title()}
-            className="flex items-center gap-md px-xxs"
+            className="flex w-full items-center justify-between gap-md"
             orientation="horizontal"
             value={selectedPreset ?? ""}
             onChange={(next) => {
@@ -852,7 +862,7 @@ export function CanvasBackgroundPicker({
               );
             })}
           </RadioGroup>
-          <div className="flex flex-col gap-md px-xxs">
+          <div className="flex flex-col gap-md">
             <div
               className="relative h-[116px] w-full cursor-crosshair touch-none"
               data-testid="whiteboard-bg-sv"

@@ -1,0 +1,2339 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "proc"
+import "station_fs_ops"
+import "thread"
+
+// Agent runtime discovery, readiness probing, and inventory caching (`runtime_probe`),
+// 1:1 with `systems/station/src/connector/runtime-discovery.ts`,
+// `systems/station/src/connector/runtime-inventory.ts`, and
+// `systems/station/src/connector/connector.ts:probeRuntimes`.
+
+pub let MAX_RUNTIME_TARGETS : Int = 32
+pub let RUNTIME_READINESS_VALIDITY_MS : Int64 = 600000L
+pub let RUNTIME_PROBE_REQUEST_TIMEOUT_MS : Int64 = 30000L
+pub let RUNTIME_VERSION_TIMEOUT_MS : Int64 = 5000L
+pub let RUNTIME_AUTH_TIMEOUT_MS : Int64 = 10000L
+pub let RUNTIME_PROBE_CONCURRENCY : Int = 2
+let RUNTIME_PROBE_MAX_OUTPUT_BYTES : Int = 65536
+let GO_ZERO_TIME : String = "0001-01-01T00:00:00Z"
+
+pub struct RuntimeTarget {
+  pub provider : String
+  pub identity_material : String
+}
+
+pub fn runtime_target_key(target : RuntimeTarget) -> String {
+  target.provider + "\u{0}" + target.identity_material
+}
+
+pub struct RuntimeAuth {
+  pub status : String
+  pub mode : String
+}
+
+pub struct BoundedCmdResult {
+  pub stdout : String
+  pub stderr : String
+  pub exit_code : Int
+  pub timed_out : Bool
+  pub overflow : Bool
+  pub spawn_error : String
+}
+
+struct CachedRuntimeEntry {
+  target : RuntimeTarget
+  cached_json_text : String
+  checked_at : Int64
+}
+
+struct InflightProbeResult {
+  obs_json_text : String
+  probe_trigger : String
+  duration_ms : Int64
+  error : Option[String]
+}
+
+struct InflightProbeState {
+  mut done : Bool
+  mut result : Option[InflightProbeResult]
+  waiters : Array[Channel[Int]]
+  mut active_waiters : Int
+}
+
+struct InflightProbe {
+  id : Int64
+  call_stop : AtomicInt
+  state : Mutex[InflightProbeState]
+}
+
+struct TrackedProbeThread {
+  done : AtomicInt
+  handle : thread::Thread
+}
+
+struct RuntimeInventoryInner {
+  runtimes : Map[String, CachedRuntimeEntry]
+  inflight : Map[String, InflightProbe]
+  mut next_call_id : Int64
+}
+
+pub struct RuntimeInventoryState {
+  inner : Mutex[RuntimeInventoryInner]
+  slots : Channel[Int]
+  instance_stop : AtomicInt
+  threads : Mutex[Array[TrackedProbeThread]]
+}
+
+pub fn runtime_inventory_new_with_stop(stop : AtomicInt) -> RuntimeInventoryState {
+  let slots : Channel[Int] = Channel::new(RUNTIME_PROBE_CONCURRENCY)
+  let mut i = 0
+  while i < RUNTIME_PROBE_CONCURRENCY {
+    let _ = slots.send(1)
+    i = i + 1
+  }
+  RuntimeInventoryState::{
+    inner: Mutex::new(
+      RuntimeInventoryInner::{
+        runtimes: Map::new(),
+        inflight: Map::new(),
+        next_call_id: 1L,
+      },
+    ),
+    slots: slots,
+    instance_stop: stop,
+    threads: Mutex::new([]),
+  }
+}
+
+pub fn runtime_inventory_new() -> RuntimeInventoryState {
+  runtime_inventory_new_with_stop(AtomicInt::new(0))
+}
+
+fn extract_observation_checked_at(obs : json::JsonValue) -> Int64 {
+  match json_get_field(obs, "readiness_checked_at") {
+    Some(json::JsonValue::JInt(v)) => v
+    Some(json::JsonValue::JFloat(d)) => d.to_int64()
+    _ => 0L
+  }
+}
+
+fn commit_cached_entry_locked(
+  runtimes : Map[String, CachedRuntimeEntry],
+  key : String,
+  entry : CachedRuntimeEntry,
+) -> CachedRuntimeEntry {
+  match runtimes.get(key) {
+    Some(existing) if existing.checked_at > entry.checked_at => existing
+    _ => {
+      runtimes.set(key, entry)
+      entry
+    }
+  }
+}
+
+pub fn RuntimeInventoryState::reap_finished_threads(self : RuntimeInventoryState) -> Unit {
+  let finished = self.threads.replace_with(fn(arr) {
+    let keep : Array[TrackedProbeThread] = []
+    let done_handles : Array[thread::Thread] = []
+    for t in arr {
+      if t.done.load() != 0 {
+        done_handles.push(t.handle)
+      } else {
+        keep.push(t)
+      }
+    }
+    (move keep, done_handles.to_imm())
+  })
+  for th in finished {
+    th.join()
+  }
+}
+
+pub fn RuntimeInventoryState::shutdown(self : RuntimeInventoryState) -> Unit {
+  self.instance_stop.store(1)
+  let inflight_calls : Array[InflightProbe] = self.inner.with_lock(fn(st) {
+    let out : Array[InflightProbe] = []
+    for k in st.inflight.keys() {
+      match st.inflight.get(k) {
+        Some(c) => out.push(c)
+        None => ()
+      }
+    }
+    out
+  })
+  for c in inflight_calls {
+    c.call_stop.store(1)
+  }
+  let all_threads = self.threads.replace_with(fn(arr) { ([], arr) })
+  for t in all_threads {
+    t.handle.join()
+  }
+}
+
+pub fn RuntimeInventoryState::has(self : RuntimeInventoryState, target : RuntimeTarget) -> Bool {
+  let key = runtime_target_key(target)
+  self.inner.with_lock(fn(st) { st.runtimes.get(key).is_some() })
+}
+
+pub fn RuntimeInventoryState::set_for_test(
+  self : RuntimeInventoryState,
+  entries : Array[(RuntimeTarget, json::JsonValue)],
+) -> Unit {
+  let encoded : Array[(String, CachedRuntimeEntry)] = []
+  for pair in entries {
+    encoded.push(
+      (
+        runtime_target_key(pair.0),
+        CachedRuntimeEntry::{
+          target: pair.0,
+          cached_json_text: host_runtime::stringify_ecma_json(pair.1),
+          checked_at: extract_observation_checked_at(pair.1),
+        },
+      ),
+    )
+  }
+  self.inner.with_lock(fn(st) {
+    st.runtimes.clear()
+    for pair in encoded {
+      st.runtimes.set(pair.0, pair.1)
+    }
+  })
+}
+
+fn RuntimeInventoryState::prune_not_in(self : RuntimeInventoryState, discovered : Map[String, Bool]) -> Unit {
+  self.inner.with_lock(fn(st) {
+    let stale : Array[String] = []
+    for k in st.runtimes.keys() {
+      if !(discovered.get(k) is Some(true)) {
+        stale.push(k)
+      }
+    }
+    for k in stale {
+      let _ = st.runtimes.remove(k)
+    }
+  })
+}
+
+fn sort_cached_entries(entries : Array[CachedRuntimeEntry]) -> Unit {
+  let n = entries.length()
+  let mut i = 1
+  while i < n {
+    let key = entries[i]
+    let key_k = runtime_target_key(key.target)
+    let mut j = i - 1
+    while j >= 0 {
+      if runtime_target_key(entries[j].target) <= key_k {
+        break
+      }
+      entries[j + 1] = entries[j]
+      j = j - 1
+    }
+    entries[j + 1] = key
+    i = i + 1
+  }
+}
+
+fn RuntimeInventoryState::snapshot_entries(self : RuntimeInventoryState) -> Array[CachedRuntimeEntry] {
+  let entries : Array[CachedRuntimeEntry] = []
+  self.inner.with_lock(fn(st) {
+    for k in st.runtimes.keys() {
+      match st.runtimes.get(k) {
+        Some(e) => entries.push(e)
+        None => ()
+      }
+    }
+  })
+  sort_cached_entries(entries)
+  entries
+}
+
+pub fn RuntimeInventoryState::snapshot_json(self : RuntimeInventoryState) -> Array[json::JsonValue] {
+  let entries = self.snapshot_entries()
+  let out : Array[json::JsonValue] = []
+  for e in entries {
+    match json::parse(e.cached_json_text) {
+      Ok(v) => out.push(v)
+      Err(_) => ()
+    }
+  }
+  out
+}
+
+/// Allowed `provider` values accepted by `runtime_probe` (`connector.ts:577`).
+pub fn is_supported_runtime_provider(provider : String) -> Bool {
+  provider == "codex" ||
+  provider == "pi" ||
+  provider == "kimi" ||
+  provider == "claude" ||
+  provider == "agy" ||
+  provider == "grok" ||
+  provider == "devin" ||
+  provider == "hermes" ||
+  provider == "kiro" ||
+  provider == "dsh" ||
+  provider == "cursor" ||
+  provider == "copilot"
+}
+
+/// CLI binary name on PATH for a runtime (`agents/runtime.ts:runtimeCommand`).
+pub fn runtime_command_name(provider : String) -> String {
+  if provider == "kiro" {
+    "kiro-cli"
+  } else if provider == "cursor" {
+    "cursor-agent"
+  } else {
+    provider
+  }
+}
+
+pub fn normalize_probe_trigger(trigger : String) -> String {
+  if trigger == "connect" || trigger == "periodic" || trigger == "operator" {
+    trigger
+  } else {
+    "other"
+  }
+}
+
+fn is_valid_managed_install_id(name : String) -> Bool {
+  let n = name.length()
+  if n == 0 || n > 64 {
+    return false
+  }
+  let c0 = name.code_unit_at(0)
+  let first_ok = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57)
+  if !first_ok {
+    return false
+  }
+  let mut i = 1
+  while i < n {
+    let c = name.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c == 95 ||
+    c == 45
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn env_lookup(env : Map[String, String], key : String, is_win : Bool) -> String {
+  if is_win {
+    match env_get_ci(env, ascii_upper(key)) {
+      Some(v) => v
+      None => ""
+    }
+  } else {
+    match env.get(key) {
+      Some(v) => v
+      None => ""
+    }
+  }
+}
+
+/// Build the connector's effective environment (host `os::environ` overlaid with `cfg.instance_env`).
+pub fn build_connector_runtime_env(w : World, cfg : ConnectorConfig) -> Map[String, String] {
+  let is_win = fs::is_windows()
+  let env : Map[String, String] = Map::new()
+  let upper_to_key : Map[String, String] = Map::new()
+  for pair in os::environ(w) {
+    env_set_with_platform_case(env, upper_to_key, pair.0, pair.1, is_win)
+  }
+  for pair in cfg.instance_env {
+    env_set_with_platform_case(env, upper_to_key, pair.0, pair.1, is_win)
+  }
+  env
+}
+
+pub fn resolve_connector_data_dir(cfg : ConnectorConfig) -> String {
+  if cfg.station_config_path != "" {
+    dirname_for_platform(cfg.station_config_path, fs::is_windows())
+  } else {
+    ""
+  }
+}
+
+fn home_of_env(env : Map[String, String], is_win : Bool) -> String {
+  let h = env_lookup(env, "HOME", is_win).trim()
+  if h != "" {
+    return h
+  }
+  if is_win {
+    let up = env_lookup(env, "USERPROFILE", true).trim()
+    if up != "" {
+      return up
+    }
+    let hd = env_lookup(env, "HOMEDRIVE", true).trim()
+    let hp = env_lookup(env, "HOMEPATH", true).trim()
+    if hd != "" && hp != "" {
+      return hd + hp
+    }
+  }
+  "."
+}
+
+fn is_file_non_dir(w : World, path : String) -> Bool {
+  match fs::stat(w, path) {
+    Ok(info) => info.kind == fs::FileKind::File
+    Err(_) => false
+  }
+}
+
+/// Cloud VM installations under `SALIX_MANAGED_RUNTIME_ROOT` (`runtime-discovery.ts:38-58`).
+pub fn managed_runtime_commands(w : World, provider : String, env : Map[String, String]) -> Array[String] {
+  let is_win = fs::is_windows()
+  let root = env_lookup(env, "SALIX_MANAGED_RUNTIME_ROOT", is_win)
+  if root == "" || (provider != "codex" && provider != "claude") {
+    return []
+  }
+  let entries = match fs::read_dir(w, root) {
+    Ok(es) => es
+    Err(_) => return []
+  }
+  if entries.length() > 16 {
+    return []
+  }
+  let names : Array[String] = []
+  for e in entries {
+    names.push(e.name)
+  }
+  names.sort()
+  let out : Array[String] = []
+  for name in names {
+    if !is_valid_managed_install_id(name) {
+      continue
+    }
+    let p = join_for_platform(join_for_platform(join_for_platform(root, name, is_win), "bin", is_win), provider, is_win)
+    match fs::lstat(w, p) {
+      Ok(info) => {
+        if info.kind == fs::FileKind::Symlink ||
+        (info.kind == fs::FileKind::File && (is_win || (info.mode & 73) != 0)) {
+          out.push(p)
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  out
+}
+
+fn look_path_abs(w : World, name : String, env : Map[String, String]) -> Option[String] {
+  let is_win = fs::is_windows()
+  let found = if is_win {
+    find_win_command(w, name, env)
+  } else {
+    find_posix_command(w, name, env)
+  }
+  match found {
+    Some(p) if is_abs_path(p, is_win) => Some(p)
+    _ => None
+  }
+}
+
+fn append_unique_abs_path(
+  paths : Array[String],
+  seen : Map[String, Bool],
+  raw : Option[String],
+  is_win : Bool,
+) -> Unit {
+  let p = match raw {
+    Some(s) => s.trim()
+    None => ""
+  }
+  if p == "" || !is_abs_path(p, is_win) {
+    return
+  }
+  let clean = normalize_path_for_platform(p, is_win)
+  if seen.get(clean) is Some(true) {
+    return
+  }
+  seen.set(clean, true)
+  paths.push(clean)
+}
+
+/// Detect commands for `name` (managed installs first, then host PATH), never resolving symlinks.
+pub fn detect_runtime_commands(w : World, name : String, env : Map[String, String]) -> Array[String] {
+  let is_win = fs::is_windows()
+  let paths : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for p in managed_runtime_commands(w, name, env) {
+    append_unique_abs_path(paths, seen, Some(p), is_win)
+  }
+  append_unique_abs_path(paths, seen, look_path_abs(w, name, env), is_win)
+  paths
+}
+
+fn find_sdk_dir(
+  w : World,
+  env_override : String,
+  data_dir : String,
+  runtime_sub : String,
+  pkg_scope : String,
+  pkg_name : String,
+  is_win : Bool,
+) -> Option[String] {
+  let cands : Array[String] = []
+  let ov = env_override.trim()
+  if ov != "" {
+    cands.push(ov)
+  }
+  if data_dir != "" {
+    let prefix = join_for_platform(join_for_platform(data_dir, "runtimes", is_win), runtime_sub, is_win)
+    let lib_nm = join_for_platform(join_for_platform(prefix, "lib", is_win), "node_modules", is_win)
+    let direct_nm = join_for_platform(prefix, "node_modules", is_win)
+    cands.push(join_for_platform(join_for_platform(lib_nm, pkg_scope, is_win), pkg_name, is_win))
+    cands.push(join_for_platform(join_for_platform(direct_nm, pkg_scope, is_win), pkg_name, is_win))
+  }
+  for dir in cands {
+    if is_file_non_dir(w, join_for_platform(dir, "package.json", is_win)) {
+      return Some(normalize_path_for_platform(dir, is_win))
+    }
+  }
+  None
+}
+
+fn sort_runtime_targets(targets : Array[RuntimeTarget]) -> Unit {
+  let n = targets.length()
+  let mut i = 1
+  while i < n {
+    let key = targets[i]
+    let kk = runtime_target_key(key)
+    let mut j = i - 1
+    while j >= 0 {
+      if runtime_target_key(targets[j]) <= kk {
+        break
+      }
+      targets[j + 1] = targets[j]
+      j = j - 1
+    }
+    targets[j + 1] = key
+    i = i + 1
+  }
+}
+
+/// Discover all local agent runtime targets ordered by key and bounded to `MAX_RUNTIME_TARGETS`.
+/// Mirrors `runtime-discovery.ts:discoverAgentRuntimeTargets`.
+pub fn discover_agent_runtime_targets(
+  w : World,
+  env : Map[String, String],
+  data_dir : String,
+) -> Array[RuntimeTarget] {
+  let is_win = fs::is_windows()
+  let cli_providers = ["codex", "claude", "agy", "grok", "devin", "hermes", "kiro", "dsh", "pi"]
+  let targets : Array[RuntimeTarget] = []
+  for provider in cli_providers {
+    let cmd = runtime_command_name(provider)
+    for id_mat in detect_runtime_commands(w, cmd, env) {
+      targets.push(RuntimeTarget::{ provider: provider, identity_material: id_mat })
+    }
+  }
+  match find_sdk_dir(w, env_lookup(env, "COMMA_CURSOR_SDK", is_win), data_dir, "cursor", "@cursor", "sdk", is_win) {
+    Some(sdk) => targets.push(RuntimeTarget::{ provider: "cursor", identity_material: sdk })
+    None => ()
+  }
+  match find_sdk_dir(w, env_lookup(env, "COMMA_COPILOT_SDK", is_win), data_dir, "copilot", "@microsoft", "copilot-sdk", is_win) {
+    Some(sdk) => targets.push(RuntimeTarget::{ provider: "copilot", identity_material: sdk })
+    None => ()
+  }
+  sort_runtime_targets(targets)
+  if targets.length() > MAX_RUNTIME_TARGETS {
+    let bounded : Array[RuntimeTarget] = []
+    let mut i = 0
+    while i < MAX_RUNTIME_TARGETS {
+      bounded.push(targets[i])
+      i = i + 1
+    }
+    bounded
+  } else {
+    targets
+  }
+}
+
+/// Discovery-only entry for read-only device connections (never executes any runtime binary).
+/// Mirrors `connector.ts:permissionRequired`.
+pub fn permission_required_runtime_json(target : RuntimeTarget) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("kind", json::JsonValue::JStr("external")),
+    json::field("provider", json::JsonValue::JStr(target.provider)),
+    json::field("command", json::JsonValue::JStr(target.identity_material)),
+    json::field("identity_material", json::JsonValue::JStr(target.identity_material)),
+    json::field("ready", json::JsonValue::JBool(false)),
+    json::field("status", json::JsonValue::JStr("unavailable")),
+    json::field("readiness_issue", json::JsonValue::JStr("permission_required")),
+    json::field("readiness_message", json::JsonValue::JStr("Set Access to Full in Comma Settings > Devices to use this agent.")),
+  ])
+}
+
+/// Compute `PATH` for running a discovered runtime command (`runtime-discovery.ts:runtimeCommandPath`).
+pub fn runtime_command_path(command : String, env : Map[String, String]) -> String {
+  let is_win = fs::is_windows()
+  let is_macos = os::os_name() == "macos"
+  let delim = if is_win { ";" } else { ":" }
+  let delim_code = if is_win { 59 } else { 58 }
+  let dirs : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add = fn(dir : String) {
+    let t = dir.trim()
+    if t == "" || seen.get(t) is Some(true) {
+      return
+    }
+    seen.set(t, true)
+    dirs.push(t)
+  }
+  if is_abs_path(command, is_win) {
+    add(dirname_for_platform(command, is_win))
+  }
+  if is_macos {
+    add("/opt/homebrew/bin")
+    add("/usr/local/bin")
+  }
+  let host_path = env_lookup(env, "PATH", is_win)
+  for d in split_env_path_list(host_path, delim_code) {
+    add(d)
+  }
+  dirs.join(delim)
+}
+
+fn clone_env_map(src : Map[String, String]) -> Map[String, String] {
+  let dst : Map[String, String] = Map::new()
+  for k in src.keys() {
+    match src.get(k) {
+      Some(v) => dst.set(k, v)
+      None => ()
+    }
+  }
+  dst
+}
+
+fn set_env_key(env : Map[String, String], key : String, value : String, is_win : Bool) -> Unit {
+  if is_win {
+    let uk = ascii_upper(key)
+    let to_remove : Array[String] = []
+    for k in env.keys() {
+      if ascii_upper(k) == uk && k != key {
+        to_remove.push(k)
+      }
+    }
+    for k in to_remove {
+      let _ = env.remove(k)
+    }
+  }
+  env.set(key, value)
+}
+
+fn remove_env_keys(env : Map[String, String], keys : Array[String], is_win : Bool) -> Unit {
+  for target in keys {
+    if is_win {
+      let ut = ascii_upper(target)
+      let to_remove : Array[String] = []
+      for k in env.keys() {
+        if ascii_upper(k) == ut {
+          to_remove.push(k)
+        }
+      }
+      for k in to_remove {
+        let _ = env.remove(k)
+      }
+    } else {
+      let _ = env.remove(target)
+    }
+  }
+}
+
+fn apply_claude_privacy_env(env : Map[String, String], is_win : Bool) -> Unit {
+  let defaults = [
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("BUN_ENABLE_CRASH_REPORTING", "0"),
+    ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+    ("DISABLE_BUG_COMMAND", "1"),
+    ("DISABLE_FEEDBACK_COMMAND", "1"),
+    ("CLAUDE_CODE_DISABLE_VITALS_EMITTER", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DO_NOT_TRACK", "1"),
+  ]
+  for pair in defaults {
+    if env_lookup(env, pair.0, is_win) == "" {
+      set_env_key(env, pair.0, pair.1, is_win)
+    }
+  }
+}
+
+struct SharedBoundedBuf {
+  chunks : Array[ImmBytes]
+  mut kept : Int
+  mut overflow : Bool
+}
+
+fn push_shared_bounded_chunk(buf : Mutex[SharedBoundedBuf], chunk : Bytes, limit : Int) -> Bool {
+  buf.with_lock(fn(st) {
+    let room = limit - st.kept
+    if chunk.length() > room {
+      st.overflow = true
+      if room > 0 {
+        st.chunks.push(chunk.slice(0, room).to_imm())
+        st.kept = limit
+      }
+      true
+    } else {
+      st.chunks.push(chunk.to_imm())
+      st.kept = st.kept + chunk.length()
+      false
+    }
+  })
+}
+
+fn materialize_shared_bounded_buf(buf : Mutex[SharedBoundedBuf]) -> (String, Bool) {
+  let (chunks, overflow) = buf.with_lock(fn(st) {
+    let copy : Array[ImmBytes] = []
+    for c in st.chunks {
+      copy.push(c)
+    }
+    (copy.to_imm(), st.overflow)
+  })
+  let sb = StringBuilder::new()
+  for c in chunks {
+    sb.write_bytes(c.to_bytes())
+  }
+  (station_fs_ops::lossy(sb.to_string().to_bytes()), overflow)
+}
+
+fn drain_cmd_stream_shared(
+  w : World,
+  child : proc::Child,
+  is_stderr : Bool,
+  cancel : AtomicInt,
+  overflow_flag : AtomicInt,
+  target_buf : Mutex[SharedBoundedBuf],
+  limit : Int,
+  kill_on_overflow : Bool,
+) -> Unit {
+  while cancel.load() == 0 {
+    let step = if is_stderr {
+      proc::child_read_stderr_timeout(w, child, 16384, 50)
+    } else {
+      proc::child_read_stdout_timeout(w, child, 16384, 50)
+    }
+    match step {
+      Ok(proc::ReadChunk::Data(chunk)) => {
+        if push_shared_bounded_chunk(target_buf, chunk, limit) && kill_on_overflow {
+          if overflow_flag.fetch_add(1) == 0 {
+            cancel.store(1)
+            kill_child_tree_force(w, child)
+          }
+          break
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => break
+      Err(_) => break
+    }
+  }
+}
+
+/// Run a bounded subprocess mirroring `systems/station/src/connector/child.ts:runBounded`:
+/// - `new_process_group: true` + `kill_group_on_reap: true` so every exit (including normal exit 0)
+///   kills any lingering same-group descendants before reap completes;
+/// - When `combine == true`, stdout and stderr share a single `max_bytes` (64 KiB) budget and
+///   exceeding it immediately kills the process group and sets `overflow: true`;
+/// - Monitored against both `stop` and `stop2` plus `timeout_ms`.
+pub fn run_bounded_runtime_cmd_opts(
+  w : World,
+  command : String,
+  args : Array[String],
+  env : Map[String, String],
+  timeout_ms : Int64,
+  max_bytes : Int,
+  combine : Bool,
+  stop : AtomicInt,
+  stop2 : AtomicInt,
+) -> BoundedCmdResult {
+  if stop.load() != 0 || stop2.load() != 0 || timeout_ms <= 0L {
+    return BoundedCmdResult::{
+      stdout: "",
+      stderr: "",
+      exit_code: -1,
+      timed_out: true,
+      overflow: false,
+      spawn_error: "",
+    }
+  }
+  let argv : Array[String] = [command]
+  for a in args {
+    argv.push(a)
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    env_set: env,
+    clear_env: true,
+    new_process_group: true,
+    kill_group_on_reap: true,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => {
+      return BoundedCmdResult::{
+        stdout: "",
+        stderr: "",
+        exit_code: -1,
+        timed_out: false,
+        overflow: false,
+        spawn_error: spawn_io_error_message(e, command),
+      }
+    }
+  }
+
+  let cancel = AtomicInt::new(0)
+  let overflow_flag = AtomicInt::new(0)
+  let out_buf : Mutex[SharedBoundedBuf] = Mutex::new(
+    SharedBoundedBuf::{ chunks: [], kept: 0, overflow: false },
+  )
+  let err_buf : Mutex[SharedBoundedBuf] = Mutex::new(
+    SharedBoundedBuf::{ chunks: [], kept: 0, overflow: false },
+  )
+  let out_done_ch : Channel[Int] = Channel::new(1)
+  let err_done_ch : Channel[Int] = Channel::new(1)
+
+  let w_out = w
+  let c_out = child
+  let cancel_out = cancel
+  let ov_out = overflow_flag
+  let buf_out = out_buf
+  let ch_out = out_done_ch
+  let lim_out = max_bytes
+  let out_job = fn() {
+    drain_cmd_stream_shared(w_out, c_out, false, cancel_out, ov_out, buf_out, lim_out, true)
+    let _ = ch_out.send(1)
+  }
+  let out_th = match thread::start(move out_job) {
+    Ok(th) => th
+    Err(e) => {
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      proc::child_close(w, child)
+      return BoundedCmdResult::{
+        stdout: "",
+        stderr: "",
+        exit_code: -1,
+        timed_out: false,
+        overflow: false,
+        spawn_error: "spawn stdout reader failed: " + e.to_string(),
+      }
+    }
+  }
+
+  let w_err = w
+  let c_err = child
+  let cancel_err = cancel
+  let ov_err = overflow_flag
+  let buf_err = if combine { out_buf } else { err_buf }
+  let ch_err = err_done_ch
+  let lim_err = if combine { max_bytes } else { 32768 }
+  let kill_err_ov = combine
+  let err_job = fn() {
+    drain_cmd_stream_shared(w_err, c_err, true, cancel_err, ov_err, buf_err, lim_err, kill_err_ov)
+    let _ = ch_err.send(1)
+  }
+  let err_th = match thread::start(move err_job) {
+    Ok(th) => th
+    Err(e) => {
+      cancel.store(1)
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      out_th.join()
+      proc::child_close(w, child)
+      return BoundedCmdResult::{
+        stdout: "",
+        stderr: "",
+        exit_code: -1,
+        timed_out: false,
+        overflow: false,
+        spawn_error: "spawn stderr reader failed: " + e.to_string(),
+      }
+    }
+  }
+
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  let mut exit_status : Option[proc::ExitStatus] = None
+  let mut out_done = false
+  let mut err_done = false
+  let mut timed_out = false
+  let mut overflowed = false
+
+  while exit_status.is_none() || !out_done || !err_done {
+    if !out_done {
+      match out_done_ch.recv_timeout(0L) {
+        Ok(_) => out_done = true
+        Err(_) => ()
+      }
+    }
+    if !err_done {
+      match err_done_ch.recv_timeout(0L) {
+        Ok(_) => err_done = true
+        Err(_) => ()
+      }
+    }
+    if overflow_flag.load() != 0 {
+      overflowed = true
+      break
+    }
+    if exit_status.is_some() && out_done && err_done {
+      break
+    }
+    let now = proc::monotonic_ms(w)
+    if stop.load() != 0 || stop2.load() != 0 || now >= deadline {
+      timed_out = true
+      break
+    }
+    let left = deadline - now
+    let slice_ms = if left > 25L { 25 } else { left.to_int() }
+    if exit_status.is_none() {
+      match proc::child_wait_timeout(w, child, slice_ms) {
+        Ok(Some(st)) => exit_status = Some(st)
+        Ok(None) => ()
+        Err(_) => exit_status = Some(proc::ExitStatus::Exited(-1))
+      }
+    } else if !out_done {
+      match out_done_ch.recv_timeout(slice_ms.to_int64()) {
+        Ok(_) => out_done = true
+        Err(_) => ()
+      }
+    } else if !err_done {
+      match err_done_ch.recv_timeout(slice_ms.to_int64()) {
+        Ok(_) => err_done = true
+        Err(_) => ()
+      }
+    }
+  }
+
+  if overflowed {
+    cancel.store(1)
+    kill_child_tree_force(w, child)
+    let _ = proc::child_wait_timeout(w, child, 2000)
+    out_th.join()
+    err_th.join()
+    proc::child_close(w, child)
+    let (out_text, _) = materialize_shared_bounded_buf(out_buf)
+    let (err_text, _) = materialize_shared_bounded_buf(err_buf)
+    return BoundedCmdResult::{
+      stdout: out_text,
+      stderr: if combine { "" } else { err_text },
+      exit_code: -1,
+      timed_out: false,
+      overflow: true,
+      spawn_error: "",
+    }
+  }
+
+  if timed_out {
+    cancel.store(1)
+    kill_child_tree_force(w, child)
+    let _ = proc::child_wait_timeout(w, child, 2000)
+    out_th.join()
+    err_th.join()
+    proc::child_close(w, child)
+    return BoundedCmdResult::{
+      stdout: "",
+      stderr: "",
+      exit_code: -1,
+      timed_out: true,
+      overflow: false,
+      spawn_error: "",
+    }
+  }
+
+  out_th.join()
+  err_th.join()
+  // Reap above already killed any remaining process-group descendants via `kill_group_on_reap: true`.
+  proc::child_close(w, child)
+
+  let (out_text, out_ov) = materialize_shared_bounded_buf(out_buf)
+  let (err_text, _) = materialize_shared_bounded_buf(err_buf)
+  let code = match exit_status {
+    Some(proc::ExitStatus::Exited(c)) => c
+    Some(proc::ExitStatus::Signaled(_)) => -1
+    None => -1
+  }
+  BoundedCmdResult::{
+    stdout: out_text,
+    stderr: if combine { "" } else { err_text },
+    exit_code: if out_ov { -1 } else { code },
+    timed_out: false,
+    overflow: out_ov,
+    spawn_error: "",
+  }
+}
+
+/// Run a bounded subprocess (stdin null, process-group kill on exit/timeout/stop).
+pub fn run_bounded_runtime_cmd(
+  w : World,
+  command : String,
+  args : Array[String],
+  env : Map[String, String],
+  timeout_ms : Int64,
+  max_bytes : Int,
+  stop : AtomicInt,
+) -> BoundedCmdResult {
+  run_bounded_runtime_cmd_opts(w, command, args, env, timeout_ms, max_bytes, false, stop, AtomicInt::new(0))
+}
+
+fn combine_cmd_output(r : BoundedCmdResult) -> String {
+  if r.stderr == "" {
+    r.stdout
+  } else if r.stdout == "" {
+    r.stderr
+  } else {
+    r.stdout + r.stderr
+  }
+}
+
+// ---------------------------------------------------------------------------
+// File/credential auth helpers mirroring `agents/{agy,hermes,dsh,pi,cursor,copilot,kiro}.ts`.
+
+/// Parse an agy OAuth token file (`agents/agy.ts:agyCredentialIn`).
+pub fn agy_credential_valid(text : String, now_ms : Int64) -> Bool {
+  let doc = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  let tok = match json_get_field(doc, "token") {
+    Some(json::JsonValue::JObj(entries)) => json::JsonValue::JObj(entries)
+    _ => return false
+  }
+  let access_tok = match json_get_field(tok, "access_token") {
+    Some(json::JsonValue::JStr(s)) => s.trim()
+    _ => ""
+  }
+  if access_tok == "" {
+    return false
+  }
+  match json_get_field(tok, "refresh_token") {
+    Some(json::JsonValue::JStr(s)) if s.trim() != "" => return true
+    _ => ()
+  }
+  match json_get_field(tok, "expiry") {
+    None => true
+    Some(json::JsonValue::JNull) => true
+    Some(json::JsonValue::JStr(exp)) => {
+      if exp == "" || exp == GO_ZERO_TIME {
+        true
+      } else {
+        match parse_spotlight_date_ms(exp) {
+          Some(at) => at > now_ms
+          None => false
+        }
+      }
+    }
+    Some(_) => false
+  }
+}
+
+/// PyGObject Secret Service query script mirroring `systems/station/src/agents/agy.ts:154-166`.
+pub fn agy_linux_keyring_py() -> String {
+  "import sys\n" +
+  "try:\n" +
+  "    from gi.repository import Gio, GLib\n" +
+  "    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)\n" +
+  "    svc = Gio.DBusProxy.new_sync(bus, 0, None, 'org.freedesktop.secrets', '/org/freedesktop/secrets', 'org.freedesktop.Secret.Service', None)\n" +
+  "    unlocked, locked = svc.call_sync('SearchItems', GLib.Variant('(a{ss})', ({'service': 'gemini', 'username': 'antigravity'},)), Gio.DBusCallFlags.NONE, 3000, None).unpack()\n" +
+  "except Exception:\n" +
+  "    sys.exit(3)\n" +
+  "print(len(unlocked) + len(locked))"
+}
+
+fn parse_positive_decimal_count(raw : String) -> Bool {
+  let s = ecma_trim(raw)
+  if s == "" {
+    return false
+  }
+  let mut i = 0
+  let mut val_n = 0L
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    if val_n < 1000000000L {
+      val_n = val_n * 10L + (c - 48).to_int64()
+    }
+    i = i + 1
+  }
+  val_n > 0L
+}
+
+/// Linux Secret Service check 1:1 with `systems/station/src/agents/agy.ts:agyLinuxKeyring`:
+/// runs D-Bus `python3` count first; if `python3` succeeds (exit 0), returns `Number(stdout.trim()) > 0`
+/// WITHOUT falling back to `secret-tool`. Only falls back to `secret-tool` if `python3` fails/missing.
+pub fn agy_linux_keyring_with_runner(run : (String, Array[String]) -> (Bool, String)) -> Bool {
+  let (py_ok, py_out) = run("python3", ["-c", agy_linux_keyring_py()])
+  if py_ok {
+    return parse_positive_decimal_count(py_out)
+  }
+  let (st_ok, st_out) = run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"])
+  st_ok && st_out != ""
+}
+
+fn check_agy_signed_in(
+  w : World,
+  env : Map[String, String],
+  now_ms : Int64,
+  stop : AtomicInt,
+  stop2 : AtomicInt,
+) -> Bool {
+  let is_win = fs::is_windows()
+  let home = home_of_env(env, is_win)
+  let tok_file = join_for_platform(
+    join_for_platform(join_for_platform(home, ".gemini", is_win), "antigravity-cli", is_win),
+    "antigravity-oauth-token",
+    is_win,
+  )
+  match fs::read_to_string(w, tok_file) {
+    Ok(text) => {
+      if agy_credential_valid(text, now_ms) {
+        return true
+      }
+    }
+    Err(_) => ()
+  }
+  let os_n = os::os_name()
+  if os_n == "macos" {
+    let r = run_bounded_runtime_cmd_opts(
+      w,
+      "/usr/bin/security",
+      ["find-generic-password", "-s", "gemini", "-a", "antigravity"],
+      clone_env_map(env),
+      5000L,
+      4096,
+      false,
+      stop,
+      stop2,
+    )
+    return !r.timed_out && !r.overflow && r.spawn_error == "" && r.exit_code == 0
+  }
+  if os_n == "linux" {
+    return agy_linux_keyring_with_runner(fn(cmd, args) {
+      match look_path_abs(w, cmd, env) {
+        Some(abs_cmd) => {
+          let r = run_bounded_runtime_cmd_opts(
+            w,
+            abs_cmd,
+            args,
+            clone_env_map(env),
+            5000L,
+            65536,
+            false,
+            stop,
+            stop2,
+          )
+          let ok = !r.timed_out && !r.overflow && r.spawn_error == "" && r.exit_code == 0
+          (ok, r.stdout)
+        }
+        None => (false, "")
+      }
+    })
+  }
+  false
+}
+
+fn json_is_non_empty_obj(v : json::JsonValue) -> Bool {
+  match v {
+    json::JsonValue::JObj(entries) => entries.length() > 0
+    _ => false
+  }
+}
+
+fn check_dsh_signed_in(w : World, env : Map[String, String]) -> Bool {
+  let is_win = fs::is_windows()
+  if env_lookup(env, "DEEPSEEK_API_KEY", is_win).trim() != "" {
+    return true
+  }
+  let dsh_home = {
+    let custom = env_lookup(env, "DSH_HOME", is_win).trim()
+    if custom != "" { custom } else { join_for_platform(home_of_env(env, is_win), ".dsh", is_win) }
+  }
+  for name in ["auth.json", "credentials.json", "config.json"] {
+    match fs::read_to_string(w, join_for_platform(dsh_home, name, is_win)) {
+      Ok(raw) => {
+        match json::parse(raw) {
+          Ok(v) if json_is_non_empty_obj(v) => return true
+          _ => ()
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  for name in ["config.yml", "config.yaml", ".env"] {
+    match fs::read_to_string(w, join_for_platform(dsh_home, name, is_win)) {
+      Ok(text) => {
+        let low = ascii_lower(text)
+        if low.contains("api_key") || low.contains("apikey") || low.contains("token") || low.contains("deepseek_api_key") {
+          return true
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  false
+}
+
+fn check_pi_signed_in(w : World, env : Map[String, String]) -> Bool {
+  let is_win = fs::is_windows()
+  let pi_home = {
+    let custom = env_lookup(env, "PI_CODING_AGENT_DIR", is_win).trim()
+    if custom != "" {
+      custom
+    } else {
+      join_for_platform(join_for_platform(home_of_env(env, is_win), ".pi", is_win), "agent", is_win)
+    }
+  }
+  for name in ["auth.json", "models.json"] {
+    match fs::read_to_string(w, join_for_platform(pi_home, name, is_win)) {
+      Ok(raw) => {
+        match json::parse(raw) {
+          Ok(v) if json_is_non_empty_obj(v) => return true
+          _ => ()
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  let keys = [
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY", "XAI_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY",
+  ]
+  for k in keys {
+    if env_lookup(env, k, is_win).trim() != "" {
+      return true
+    }
+  }
+  false
+}
+
+fn is_hermes_provider_env_var(upper_key : String) -> Bool {
+  upper_key == "OPENROUTER_API_KEY" ||
+  upper_key == "OPENAI_API_KEY" ||
+  upper_key == "OPENAI_BASE_URL" ||
+  upper_key == "ANTHROPIC_API_KEY" ||
+  upper_key == "ANTHROPIC_TOKEN" ||
+  upper_key == "CLAUDE_CODE_OAUTH_TOKEN" ||
+  upper_key == "NOUS_API_KEY" ||
+  upper_key == "GOOGLE_API_KEY" ||
+  upper_key == "GEMINI_API_KEY" ||
+  upper_key == "LM_API_KEY" ||
+  upper_key == "GLM_API_KEY" ||
+  upper_key == "ZAI_API_KEY" ||
+  upper_key == "Z_AI_API_KEY" ||
+  upper_key == "KIMI_API_KEY" ||
+  upper_key == "KIMI_CODING_API_KEY" ||
+  upper_key == "KIMI_CN_API_KEY" ||
+  upper_key == "STEPFUN_API_KEY" ||
+  upper_key == "ARCEEAI_API_KEY" ||
+  upper_key == "GMI_API_KEY" ||
+  upper_key == "ACTUAL_API_KEY" ||
+  upper_key == "MINIMAX_API_KEY" ||
+  upper_key == "MINIMAX_CN_API_KEY" ||
+  upper_key == "DASHSCOPE_API_KEY" ||
+  upper_key == "ALIBABA_CODING_PLAN_API_KEY" ||
+  upper_key == "DEEPSEEK_API_KEY" ||
+  upper_key == "DEEPINFRA_API_KEY" ||
+  upper_key == "XAI_API_KEY" ||
+  upper_key == "NVIDIA_API_KEY" ||
+  upper_key == "AI_GATEWAY_API_KEY" ||
+  upper_key == "OPENCODE_ZEN_API_KEY" ||
+  upper_key == "OPENCODE_GO_API_KEY" ||
+  upper_key == "KILOCODE_API_KEY" ||
+  upper_key == "HF_TOKEN" ||
+  upper_key == "XIAOMI_API_KEY" ||
+  upper_key == "TOKENHUB_API_KEY" ||
+  upper_key == "TOKENPLAN_API_KEY" ||
+  upper_key == "OLLAMA_API_KEY" ||
+  upper_key == "AWS_BEARER_TOKEN_BEDROCK" ||
+  upper_key == "AZURE_FOUNDRY_API_KEY"
+}
+
+fn unquote_simple(raw : String) -> String {
+  let t = raw.trim()
+  if t == "" || t.starts_with("#") {
+    return ""
+  }
+  if t.starts_with("\"") || t.starts_with("'") {
+    let q = t.code_unit_at(0)
+    let mut i = 1
+    while i < t.length() {
+      if t.code_unit_at(i) == q {
+        return t.slice(1, i).trim()
+      }
+      i = i + 1
+    }
+  }
+  let cidx = t.index_of(" #")
+  if cidx >= 0 { t.slice(0, cidx).trim() } else { t }
+}
+
+fn check_hermes_signed_in(w : World, env : Map[String, String]) -> Bool {
+  let is_win = fs::is_windows()
+  let h_home = {
+    let custom = env_lookup(env, "HERMES_HOME", is_win).trim()
+    if custom != "" { custom } else { join_for_platform(home_of_env(env, is_win), ".hermes", is_win) }
+  }
+  match fs::read_to_string(w, join_for_platform(h_home, "auth.json", is_win)) {
+    Ok(raw) => {
+      match json::parse(raw) {
+        Ok(json::JsonValue::JObj(entries)) => {
+          let doc = json::JsonValue::JObj(entries)
+          match json_get_field(doc, "active_provider") {
+            Some(json::JsonValue::JStr(s)) if s.trim() != "" => return true
+            _ => ()
+          }
+          match json_get_field(doc, "providers") {
+            Some(json::JsonValue::JObj(ps)) => {
+              for pe in ps {
+                if json_is_non_empty_obj(pe.value) {
+                  return true
+                }
+              }
+            }
+            _ => ()
+          }
+          for k in ["token", "access_token", "api_key", "apiKey", "refresh_token"] {
+            match json_get_field(doc, k) {
+              Some(json::JsonValue::JStr(s)) if s.trim() != "" => return true
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    Err(_) => ()
+  }
+  match fs::read_to_string(w, join_for_platform(h_home, ".env", is_win)) {
+    Ok(raw) => {
+      for line in raw.split("\n") {
+        let mut s = strip_trailing_cr(line).trim()
+        if s.starts_with("export ") {
+          s = s.slice(7, s.length()).trim()
+        }
+        let eq = s.index_of("=")
+        if eq <= 0 {
+          continue
+        }
+        let k = ascii_upper(s.slice(0, eq).trim())
+        let v = unquote_simple(s.slice(eq + 1, s.length()))
+        if is_hermes_provider_env_var(k) && v != "" {
+          return true
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  false
+}
+
+fn check_cursor_signed_in(w : World, env : Map[String, String]) -> Bool {
+  let is_win = fs::is_windows()
+  if env_lookup(env, "CURSOR_API_KEY", is_win).trim() != "" {
+    return true
+  }
+  let home = home_of_env(env, is_win)
+  let xdg = {
+    let x = env_lookup(env, "XDG_CONFIG_HOME", is_win).trim()
+    if x != "" { x } else { join_for_platform(home, ".config", is_win) }
+  }
+  let files = [
+    join_for_platform(join_for_platform(home, ".cursor", is_win), "auth.json", is_win),
+    join_for_platform(join_for_platform(xdg, "cursor", is_win), "auth.json", is_win),
+  ]
+  for file in files {
+    match fs::read_to_string(w, file) {
+      Ok(raw) => {
+        match json::parse(raw) {
+          Ok(doc) => {
+            match json_get_field(doc, "apiKey") {
+              Some(json::JsonValue::JStr(s)) if s.trim() != "" => return true
+              _ => ()
+            }
+          }
+          Err(_) => ()
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  false
+}
+
+fn is_gh_token_prefix(s : String) -> Bool {
+  s.starts_with("gho_") || s.starts_with("ghu_") || s.starts_with("github_pat_")
+}
+
+fn check_copilot_signed_in(
+  w : World,
+  env : Map[String, String],
+  stop : AtomicInt,
+  stop2 : AtomicInt,
+) -> Bool {
+  let is_win = fs::is_windows()
+  for k in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
+    if is_gh_token_prefix(env_lookup(env, k, is_win).trim()) {
+      return true
+    }
+  }
+  let home = home_of_env(env, is_win)
+  let copilot_dir = {
+    let c = env_lookup(env, "COPILOT_HOME", is_win).trim()
+    if c != "" { c } else { join_for_platform(home, ".copilot", is_win) }
+  }
+  match fs::read_to_string(w, join_for_platform(copilot_dir, "github-token", is_win)) {
+    Ok(raw) if raw.trim() != "" => return true
+    _ => ()
+  }
+  let xdg = {
+    let x = env_lookup(env, "XDG_CONFIG_HOME", is_win).trim()
+    if x != "" { x } else { join_for_platform(home, ".config", is_win) }
+  }
+  let cfg_dir = join_for_platform(xdg, "github-copilot", is_win)
+  for name in ["hosts.json", "apps.json"] {
+    match fs::read_to_string(w, join_for_platform(cfg_dir, name, is_win)) {
+      Ok(raw) => {
+        match json::parse(raw) {
+          Ok(json::JsonValue::JObj(entries)) => {
+            for entry in entries {
+              match json_get_field(entry.value, "oauth_token") {
+                Some(json::JsonValue::JStr(t)) if t.trim() != "" => return true
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  match look_path_abs(w, "gh", env) {
+    Some(gh_path) => {
+      let run_env = clone_env_map(env)
+      set_env_key(run_env, "PATH", runtime_command_path(gh_path, env), is_win)
+      let r = run_bounded_runtime_cmd_opts(w, gh_path, ["auth", "token"], run_env, 5000L, 4096, false, stop, stop2)
+      !r.timed_out && !r.overflow && r.spawn_error == "" && r.exit_code == 0 && ecma_trim(r.stdout) != ""
+    }
+    None => false
+  }
+}
+
+/// Parse `kiro-cli whoami --format json` output (`agents/kiro.ts:kiroWhoami`).
+pub fn parse_kiro_whoami(stdout : String) -> (Bool, Bool) {
+  let start = stdout.index_of("{")
+  if start < 0 {
+    return (false, false)
+  }
+  let doc = match json::parse(stdout.slice(start, stdout.length())) {
+    Ok(json::JsonValue::JObj(entries)) => json::JsonValue::JObj(entries)
+    _ => return (false, false)
+  }
+  let email = match json_get_field(doc, "email") {
+    Some(json::JsonValue::JStr(s)) if s.trim() != "" => s.trim()
+    _ =>
+    match json_get_field(doc, "account") {
+      Some(acc) =>
+      match json_get_field(acc, "email") {
+        Some(json::JsonValue::JStr(s)) if s.trim() != "" => s.trim()
+        _ => ""
+      }
+      None => ""
+    }
+  }
+  let has_account_type = match json_get_field(doc, "accountType") {
+    Some(json::JsonValue::JStr(s)) if s.trim() != "" => true
+    _ => false
+  }
+  let account_is_null = match json_get_field(doc, "account") {
+    Some(json::JsonValue::JNull) => true
+    _ => false
+  }
+  if account_is_null && !has_account_type && email == "" {
+    return (false, true)
+  }
+  let account_is_obj = match json_get_field(doc, "account") {
+    Some(json::JsonValue::JObj(_)) => true
+    _ => false
+  }
+  let logged_in = has_account_type || email != "" || account_is_obj
+  let recognized = logged_in ||
+  json_has_field(doc, "account") ||
+  json_has_field(doc, "accountType") ||
+  json_has_field(doc, "email")
+  (logged_in, recognized)
+}
+
+/// Parse CLI auth command output (`runtime-discovery.ts:207-236`).
+pub fn classify_cli_auth_output(
+  provider : String,
+  exit_code : Int,
+  stdout : String,
+  combined : String,
+) -> RuntimeAuth {
+  if provider == "claude" {
+    match json::parse(stdout) {
+      Ok(doc) =>
+      match json_get_field(doc, "loggedIn") {
+        Some(json::JsonValue::JBool(true)) => RuntimeAuth::{ status: "authenticated", mode: "" }
+        Some(json::JsonValue::JBool(false)) => RuntimeAuth::{ status: "unauthenticated", mode: "" }
+        _ => RuntimeAuth::{ status: "unknown", mode: "" }
+      }
+      Err(_) => RuntimeAuth::{ status: "unknown", mode: "" }
+    }
+  } else if provider == "grok" || provider == "devin" {
+    let low = ascii_lower(combined)
+    if low.contains("not authenticated") || low.contains("not logged in") || low.contains("sign in") {
+      RuntimeAuth::{ status: "unauthenticated", mode: "" }
+    } else if exit_code == 0 {
+      RuntimeAuth::{ status: "authenticated", mode: "" }
+    } else {
+      RuntimeAuth::{ status: "unknown", mode: "" }
+    }
+  } else if provider == "kiro" {
+    let (logged_in, recognized) = parse_kiro_whoami(stdout)
+    if logged_in {
+      RuntimeAuth::{ status: "authenticated", mode: "" }
+    } else {
+      let low = ascii_lower(stdout)
+      if recognized || exit_code == 0 || low.contains("not logged in") || low.contains("not authenticated") || low.contains("sign in") {
+        RuntimeAuth::{ status: "unauthenticated", mode: "" }
+      } else {
+        RuntimeAuth::{ status: "unknown", mode: "" }
+      }
+    }
+  } else if provider == "codex" {
+    let low = ascii_lower(combined)
+    if low.contains("not logged in") {
+      RuntimeAuth::{ status: "unauthenticated", mode: "" }
+    } else if exit_code != 0 || !low.contains("logged in") {
+      RuntimeAuth::{ status: "unknown", mode: "" }
+    } else {
+      let mode = if low.contains("chatgpt") {
+        "chatgpt"
+      } else if low.contains("api key") {
+        "api_key"
+      } else {
+        ""
+      }
+      RuntimeAuth::{ status: "authenticated", mode: mode }
+    }
+  } else {
+    RuntimeAuth::{ status: "unknown", mode: "" }
+  }
+}
+
+fn probe_command_auth(
+  w : World,
+  provider : String,
+  command : String,
+  env : Map[String, String],
+  now_ms : Int64,
+  stop : AtomicInt,
+  stop2 : AtomicInt,
+) -> RuntimeAuth {
+  if provider == "agy" {
+    return if check_agy_signed_in(w, env, now_ms, stop, stop2) {
+      RuntimeAuth::{ status: "authenticated", mode: "" }
+    } else {
+      RuntimeAuth::{ status: "unauthenticated", mode: "" }
+    }
+  }
+  if provider == "hermes" {
+    return if check_hermes_signed_in(w, env) {
+      RuntimeAuth::{ status: "authenticated", mode: "" }
+    } else {
+      RuntimeAuth::{ status: "unauthenticated", mode: "" }
+    }
+  }
+  if provider == "dsh" {
+    return if check_dsh_signed_in(w, env) {
+      RuntimeAuth::{ status: "authenticated", mode: "" }
+    } else {
+      RuntimeAuth::{ status: "unauthenticated", mode: "" }
+    }
+  }
+  if provider == "pi" {
+    return if check_pi_signed_in(w, env) {
+      RuntimeAuth::{ status: "authenticated", mode: "" }
+    } else {
+      RuntimeAuth::{ status: "unauthenticated", mode: "" }
+    }
+  }
+  if provider == "cursor" {
+    return if check_cursor_signed_in(w, env) {
+      RuntimeAuth::{ status: "authenticated", mode: "" }
+    } else {
+      RuntimeAuth::{ status: "unauthenticated", mode: "" }
+    }
+  }
+  if provider == "copilot" {
+    return if check_copilot_signed_in(w, env, stop, stop2) {
+      RuntimeAuth::{ status: "authenticated", mode: "" }
+    } else {
+      RuntimeAuth::{ status: "unauthenticated", mode: "" }
+    }
+  }
+  let args : Array[String] = if provider == "claude" {
+    ["auth", "status"]
+  } else if provider == "codex" {
+    ["login", "status"]
+  } else if provider == "grok" {
+    ["models"]
+  } else if provider == "devin" {
+    ["auth", "status"]
+  } else if provider == "kiro" {
+    ["whoami", "--format", "json"]
+  } else {
+    return RuntimeAuth::{ status: "unknown", mode: "" }
+  }
+  let is_win = fs::is_windows()
+  let run_env = clone_env_map(env)
+  if provider == "claude" {
+    remove_env_keys(run_env, ["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"], is_win)
+    apply_claude_privacy_env(run_env, is_win)
+  } else if provider == "codex" {
+    remove_env_keys(run_env, ["OPENAI_API_KEY", "CODEX_API_KEY"], is_win)
+  } else if provider == "grok" {
+    remove_env_keys(run_env, ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_AUTH", "GROK_AUTH_PATH"], is_win)
+    set_env_key(run_env, "GROK_DISABLE_AUTOUPDATER", "1", is_win)
+  } else if provider == "devin" {
+    remove_env_keys(run_env, ["WINDSURF_API_KEY", "DEVIN_API_URL", "DEVIN_WEBAPP_URL"], is_win)
+  } else if provider == "kiro" {
+    set_env_key(run_env, "KIRO_NO_AUTO_UPDATE", "1", is_win)
+    set_env_key(run_env, "KIRO_DISABLE_TELEMETRY", "1", is_win)
+  }
+  set_env_key(run_env, "PATH", runtime_command_path(command, env), is_win)
+  let combine = provider == "codex" || provider == "grok" || provider == "devin"
+  let r = run_bounded_runtime_cmd_opts(
+    w,
+    command,
+    args,
+    run_env,
+    RUNTIME_AUTH_TIMEOUT_MS,
+    RUNTIME_PROBE_MAX_OUTPUT_BYTES,
+    combine,
+    stop,
+    stop2,
+  )
+  if r.timed_out || r.overflow || r.spawn_error != "" {
+    return RuntimeAuth::{ status: "unknown", mode: "" }
+  }
+  classify_cli_auth_output(provider, r.exit_code, r.stdout, combine_cmd_output(r))
+}
+
+fn read_sdk_package_version(w : World, sdk_dir : String) -> Option[String] {
+  let pkg_path = join_for_platform(sdk_dir, "package.json", fs::is_windows())
+  let raw = match fs::read_to_string(w, pkg_path) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  match json::parse(raw) {
+    Ok(doc) =>
+    match json_get_field(doc, "version") {
+      Some(json::JsonValue::JStr(v)) if v != "" => Some(v)
+      _ => None
+    }
+    Err(_) => None
+  }
+}
+
+/// Build the full cached runtime observation JSON object (`runtime-discovery.ts:242-289`).
+pub fn build_runtime_observation_json(
+  target : RuntimeTarget,
+  version : String,
+  probe_error : Option[String],
+  auth : RuntimeAuth,
+  checked_at : Int64,
+) -> json::JsonValue {
+  let answers = probe_error.is_none()
+  let auth_ready = answers && auth.status == "authenticated"
+  let ready = answers && auth_ready
+  let auth_fields : Array[json::JsonField] = [
+    json::field("schema_version", json::JsonValue::JInt(1L)),
+    json::field("status", json::JsonValue::JStr(if answers { auth.status } else { "unknown" })),
+    json::field("requires_openai_auth", json::JsonValue::JBool(false)),
+    json::field("observed_at", json::JsonValue::JInt(checked_at)),
+  ]
+  if answers && auth.mode != "" {
+    auth_fields.push(json::field("mode", json::JsonValue::JStr(auth.mode)))
+  }
+  let fields : Array[json::JsonField] = [
+    json::field("kind", json::JsonValue::JStr("external")),
+    json::field("provider", json::JsonValue::JStr(target.provider)),
+    json::field("command", json::JsonValue::JStr(target.identity_material)),
+    json::field("identity_material", json::JsonValue::JStr(target.identity_material)),
+    json::field("version", json::JsonValue::JStr(version)),
+    json::field("version_detected", json::JsonValue::JBool(answers)),
+    json::field("auth_ready", json::JsonValue::JBool(auth_ready)),
+    json::field("native_server_startable", json::JsonValue::JBool(answers)),
+    json::field("ready", json::JsonValue::JBool(ready)),
+    json::field("status", json::JsonValue::JStr(if ready { "available" } else { "unavailable" })),
+    json::field("readiness_checked_at", json::JsonValue::JInt(checked_at)),
+    json::field("readiness_valid_until", json::JsonValue::JInt(checked_at + RUNTIME_READINESS_VALIDITY_MS)),
+    json::field("transports", json::JsonValue::JArr([json::JsonValue::JStr("station-chat")])),
+    json::field("auth", json::JsonValue::JObj(auth_fields)),
+  ]
+  match probe_error {
+    Some(err_msg) => {
+      fields.push(json::field("last_error", json::JsonValue::JStr(err_msg)))
+      fields.push(json::field("readiness_issue", json::JsonValue::JStr("runtime_probe_failed")))
+    }
+    None => {
+      if auth.status == "unauthenticated" {
+        fields.push(json::field("readiness_issue", json::JsonValue::JStr("authentication_required")))
+      } else if auth.status == "unknown" {
+        fields.push(json::field("readiness_issue", json::JsonValue::JStr("runtime_probe_failed")))
+        fields.push(
+          json::field(
+            "readiness_message",
+            json::JsonValue::JStr("Could not read whether this runtime is signed in."),
+          ),
+        )
+      }
+    }
+  }
+  json::JsonValue::JObj(fields)
+}
+
+/// Probe a single runtime target live on this host (`runtime-discovery.ts:runtimeObservation`),
+/// using per-command deadlines (5s version, 10s auth) distinct from the 30s RPC deadline.
+fn probe_runtime_observation_with_stops(
+  w : World,
+  target : RuntimeTarget,
+  env : Map[String, String],
+  stop : AtomicInt,
+  stop2 : AtomicInt,
+) -> json::JsonValue {
+  let checked_at = clock_now_ms(w)
+  let is_win = fs::is_windows()
+  let is_sdk_dir = (target.provider == "cursor" || target.provider == "copilot") &&
+  is_file_non_dir(w, join_for_platform(target.identity_material, "package.json", is_win))
+  let (version, probe_err) = if is_sdk_dir {
+    match read_sdk_package_version(w, target.identity_material) {
+      Some(v) => (v, None)
+      None => ("", Some("SDK package.json has no version"))
+    }
+  } else {
+    let ver_env = clone_env_map(env)
+    set_env_key(ver_env, "PATH", runtime_command_path(target.identity_material, env), is_win)
+    let r = run_bounded_runtime_cmd_opts(
+      w,
+      target.identity_material,
+      ["--version"],
+      ver_env,
+      RUNTIME_VERSION_TIMEOUT_MS,
+      RUNTIME_PROBE_MAX_OUTPUT_BYTES,
+      true,
+      stop,
+      stop2,
+    )
+    let out = ecma_trim(combine_cmd_output(r))
+    if r.timed_out || r.overflow {
+      (out, Some("signal: killed"))
+    } else if r.spawn_error != "" {
+      (out, Some(r.spawn_error))
+    } else if r.exit_code != 0 {
+      (out, Some("exit status " + r.exit_code.to_string()))
+    } else {
+      (out, None)
+    }
+  }
+  let auth = match probe_err {
+    None => probe_command_auth(w, target.provider, target.identity_material, env, checked_at, stop, stop2)
+    Some(_) => RuntimeAuth::{ status: "unknown", mode: "" }
+  }
+  build_runtime_observation_json(target, version, probe_err, auth, checked_at)
+}
+
+/// Probe a single runtime target live on this host (`runtime-discovery.ts:runtimeObservation`).
+pub fn probe_runtime_observation(
+  w : World,
+  target : RuntimeTarget,
+  env : Map[String, String],
+  _deadline_ms : Int64,
+  stop : AtomicInt,
+) -> json::JsonValue {
+  probe_runtime_observation_with_stops(w, target, env, stop, AtomicInt::new(0))
+}
+
+/// Filter a runtime observation to the exact wire summary keys of `connector.ts:581-582`,
+/// attaching `probe_trigger` and `probe_duration_ms` and omitting empty-string/null fields.
+pub fn summarize_runtime_probe_entry(
+  obs : json::JsonValue,
+  probe_trigger : Option[String],
+  probe_duration_ms : Option[Int64],
+) -> json::JsonValue {
+  let keys = [
+    "provider", "identity_material", "model", "model_provider", "reasoning_effort",
+    "version", "version_detected", "auth_ready", "auth", "native_server_startable",
+    "ready", "status", "readiness_issue", "readiness_message",
+    "readiness_checked_at", "readiness_valid_until", "probe_trigger", "probe_duration_ms",
+  ]
+  let out : Array[json::JsonField] = []
+  for k in keys {
+    let val_opt : Option[json::JsonValue] = if k == "probe_trigger" {
+      match probe_trigger {
+        Some(t) => Some(json::JsonValue::JStr(t))
+        None => json_get_field(obs, k)
+      }
+    } else if k == "probe_duration_ms" {
+      match probe_duration_ms {
+        Some(d) => Some(json::JsonValue::JInt(d))
+        None => json_get_field(obs, k)
+      }
+    } else {
+      json_get_field(obs, k)
+    }
+    match val_opt {
+      None => ()
+      Some(json::JsonValue::JNull) => ()
+      Some(json::JsonValue::JStr("")) => ()
+      Some(v) => out.push(json::field(k, v))
+    }
+  }
+  json::JsonValue::JObj(out)
+}
+
+/// Parse & validate `runtime_probe` params 1:1 with `connector.ts:576-578` & `runtime-inventory.ts:107-110`.
+/// Note: provider allowlist is checked BEFORE pair check (matching `scenarios.ts:1228`), and both
+/// fields use JS-equivalent Unicode `trim()` (including `U+3000`).
+pub fn parse_runtime_probe_params(params : json::JsonValue) -> Result[(String, String), String] {
+  let provider = match json_get_field(params, "provider") {
+    Some(json::JsonValue::JStr(s)) => ecma_trim(s)
+    _ => ""
+  }
+  if provider != "" && !is_supported_runtime_provider(provider) {
+    return Err("unsupported runtime provider")
+  }
+  let identity_material = match json_get_field(params, "identity_material") {
+    Some(json::JsonValue::JStr(s)) => ecma_trim(s)
+    _ => ""
+  }
+  if (provider == "") != (identity_material == "") {
+    return Err("provider and identity_material must be provided together")
+  }
+  Ok((provider, identity_material))
+}
+
+fn env_map_to_imm(env : Map[String, String]) -> ImmArray[(String, String)] {
+  let pairs : Array[(String, String)] = []
+  for k in env.keys() {
+    match env.get(k) {
+      Some(v) => pairs.push((k, v))
+      None => ()
+    }
+  }
+  pairs.to_imm()
+}
+
+fn env_map_from_imm(pairs : ImmArray[(String, String)]) -> Map[String, String] {
+  let m : Map[String, String] = Map::new()
+  for pair in pairs {
+    m.set(pair.0, pair.1)
+  }
+  m
+}
+
+/// Core deterministic `runtime_probe` execution with injectable discovery, clock, and probe runner.
+pub fn execute_runtime_probe_with_deps(
+  inventory : RuntimeInventoryState,
+  params : json::JsonValue,
+  trigger : String,
+  now_ms : () -> Int64,
+  discover : () -> Array[RuntimeTarget],
+  run_probe : (RuntimeTarget) -> json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let (provider, identity_material) = parse_runtime_probe_params(params)?
+  let norm_trigger = normalize_probe_trigger(trigger)
+  if provider != "" {
+    let target = RuntimeTarget::{ provider: provider, identity_material: identity_material }
+    if !inventory.has(target) {
+      return Err("runtime target is not present in the current inventory")
+    }
+    let t0 = now_ms()
+    let obs = run_probe(target)
+    let dur = {
+      let d = now_ms() - t0
+      if d < 0L { 0L } else { d }
+    }
+    let key = runtime_target_key(target)
+    let obs_text = host_runtime::stringify_ecma_json(obs)
+    let checked_at = extract_observation_checked_at(obs)
+    let committed = inventory.inner.with_lock(fn(st) {
+      commit_cached_entry_locked(
+        st.runtimes,
+        key,
+        CachedRuntimeEntry::{ target: target, cached_json_text: obs_text, checked_at: checked_at },
+      )
+    })
+    let committed_obs = match json::parse(committed.cached_json_text) {
+      Ok(v) => v
+      Err(_) => obs
+    }
+    let summary = summarize_runtime_probe_entry(committed_obs, Some(norm_trigger), Some(dur))
+    return Ok(json::JsonValue::JObj([json::field("runtimes", json::JsonValue::JArr([summary]))]))
+  }
+
+  let targets = discover()
+  let discovered : Map[String, Bool] = Map::new()
+  let evidence : Map[String, Int64] = Map::new()
+  for target in targets {
+    let k = runtime_target_key(target)
+    discovered.set(k, true)
+    let t0 = now_ms()
+    let obs = run_probe(target)
+    let dur = {
+      let d = now_ms() - t0
+      if d < 0L { 0L } else { d }
+    }
+    evidence.set(k, dur)
+    let obs_text = host_runtime::stringify_ecma_json(obs)
+    let checked_at = extract_observation_checked_at(obs)
+    inventory.inner.with_lock(fn(st) {
+      let _ = commit_cached_entry_locked(
+        st.runtimes,
+        k,
+        CachedRuntimeEntry::{ target: target, cached_json_text: obs_text, checked_at: checked_at },
+      )
+    })
+  }
+  // Drop cached targets that are no longer present in the discovered set.
+  inventory.prune_not_in(discovered)
+  let entries = inventory.snapshot_entries()
+  let summaries : Array[json::JsonValue] = []
+  for e in entries {
+    let obs = match json::parse(e.cached_json_text) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    let k = runtime_target_key(e.target)
+    match evidence.get(k) {
+      Some(dur) => summaries.push(summarize_runtime_probe_entry(obs, Some(norm_trigger), Some(dur)))
+      None => summaries.push(summarize_runtime_probe_entry(obs, None, None))
+    }
+  }
+  Ok(json::JsonValue::JObj([json::field("runtimes", json::JsonValue::JArr(summaries))]))
+}
+
+fn acquire_inventory_slot(
+  slots : Channel[Int],
+  stop1 : AtomicInt,
+  stop2 : AtomicInt,
+) -> Bool {
+  while stop1.load() == 0 && stop2.load() == 0 {
+    match slots.recv_timeout(25L) {
+      Ok(Some(_)) => return true
+      Ok(None) => return false
+      Err(_) => ()
+    }
+  }
+  false
+}
+
+fn finish_inflight_call(
+  inventory : RuntimeInventoryState,
+  key : String,
+  call : InflightProbe,
+  res : InflightProbeResult,
+) -> Unit {
+  inventory.inner.with_lock(fn(st) {
+    match st.inflight.get(key) {
+      Some(cur) if cur.id == call.id => {
+        let _ = st.inflight.remove(key)
+      }
+      _ => ()
+    }
+  })
+  let waiters = call.state.with_lock(fn(cs) {
+    cs.done = true
+    cs.result = Some(res)
+    let ws : Array[Channel[Int]] = []
+    for ch in cs.waiters {
+      ws.push(ch)
+    }
+    cs.waiters.clear()
+    ws.to_imm()
+  })
+  for ch in waiters {
+    let _ = ch.send(1)
+    ch.close()
+  }
+}
+
+/// Probe one target with instance-level in-flight coalescing (`runtime-inventory.ts:144-171`),
+/// shared `RUNTIME_PROBE_CONCURRENCY` (2) slot limiting, monotonic cache commit, and caller
+/// deadline/cancellation enforcement (`caller_deadline_ms <= 0` disables the RPC deadline).
+/// Preserves the initiating caller's normalized `probe_trigger` for all coalesced waiters and
+/// starts timing BEFORE acquiring the 2-slot limiter (`runtime-inventory.ts:169-177`).
+fn probe_one_live(
+  w : World,
+  inventory : RuntimeInventoryState,
+  env : Map[String, String],
+  target : RuntimeTarget,
+  trigger : String,
+  caller_deadline_ms : Int64,
+  caller_stop : AtomicInt,
+) -> Result[(String, String, Int64), String] {
+  if caller_stop.load() != 0 || inventory.instance_stop.load() != 0 {
+    return Err("station request timed out")
+  }
+  if caller_deadline_ms > 0L && proc::monotonic_ms(w) >= caller_deadline_ms {
+    return Err("station request timed out")
+  }
+  inventory.reap_finished_threads()
+  let norm_trigger = normalize_probe_trigger(trigger)
+  let key = runtime_target_key(target)
+  let my_ch : Channel[Int] = Channel::new(1)
+
+  let (call, is_leader) = inventory.inner.with_lock(fn(st) {
+    let mut joined : Option[InflightProbe] = None
+    match st.inflight.get(key) {
+      Some(existing) if existing.call_stop.load() == 0 => {
+        let ok_join = existing.state.with_lock(fn(cs) {
+          if cs.done || existing.call_stop.load() != 0 {
+            false
+          } else {
+            cs.active_waiters = cs.active_waiters + 1
+            cs.waiters.push(my_ch)
+            true
+          }
+        })
+        if ok_join {
+          joined = Some(existing)
+        }
+      }
+      _ => ()
+    }
+    match joined {
+      Some(existing) => (existing, false)
+      None => {
+        let cid = st.next_call_id
+        st.next_call_id = st.next_call_id + 1L
+        let fresh = InflightProbe::{
+          id: cid,
+          call_stop: AtomicInt::new(0),
+          state: Mutex::new(
+            InflightProbeState::{
+              done: false,
+              result: None,
+              waiters: [my_ch],
+              active_waiters: 1,
+            },
+          ),
+        }
+        st.inflight.set(key, fresh)
+        (fresh, true)
+      }
+    }
+  })
+
+  if is_leader {
+    let started_ms = proc::monotonic_ms(w)
+    let w_c = w
+    let inv_c = inventory
+    let env_c = env_map_to_imm(env)
+    let target_c = target
+    let key_c = key
+    let call_c = call
+    let trig_c = norm_trigger
+    let th_done = AtomicInt::new(0)
+    let th_done_c = th_done
+    let probe_job = fn() {
+      let local_env = env_map_from_imm(env_c)
+      if !acquire_inventory_slot(inv_c.slots, inv_c.instance_stop, call_c.call_stop) {
+        let dur_abort = {
+          let d = proc::monotonic_ms(w_c) - started_ms
+          if d < 0L { 0L } else { d }
+        }
+        finish_inflight_call(
+          inv_c,
+          key_c,
+          call_c,
+          InflightProbeResult::{
+            obs_json_text: "",
+            probe_trigger: trig_c,
+            duration_ms: dur_abort,
+            error: Some("station request timed out"),
+          },
+        )
+        th_done_c.store(1)
+        return
+      }
+      let obs = probe_runtime_observation_with_stops(w_c, target_c, local_env, inv_c.instance_stop, call_c.call_stop)
+      let dur = {
+        let d = proc::monotonic_ms(w_c) - started_ms
+        if d < 0L { 0L } else { d }
+      }
+      let _ = inv_c.slots.send(1)
+      if inv_c.instance_stop.load() != 0 || call_c.call_stop.load() != 0 {
+        // Never commit an aborted/timed-out probe to cache.
+        finish_inflight_call(
+          inv_c,
+          key_c,
+          call_c,
+          InflightProbeResult::{
+            obs_json_text: "",
+            probe_trigger: trig_c,
+            duration_ms: dur,
+            error: Some("station request timed out"),
+          },
+        )
+        th_done_c.store(1)
+        return
+      }
+      let obs_text = host_runtime::stringify_ecma_json(obs)
+      let checked_at = extract_observation_checked_at(obs)
+      let committed = inv_c.inner.with_lock(fn(st) {
+        let c = commit_cached_entry_locked(
+          st.runtimes,
+          key_c,
+          CachedRuntimeEntry::{ target: target_c, cached_json_text: obs_text, checked_at: checked_at },
+        )
+        match st.inflight.get(key_c) {
+          Some(cur) if cur.id == call_c.id => {
+            let _ = st.inflight.remove(key_c)
+          }
+          _ => ()
+        }
+        c
+      })
+      let waiters = call_c.state.with_lock(fn(cs) {
+        cs.done = true
+        cs.result = Some(
+          InflightProbeResult::{
+            obs_json_text: committed.cached_json_text,
+            probe_trigger: trig_c,
+            duration_ms: dur,
+            error: None,
+          },
+        )
+        let ws : Array[Channel[Int]] = []
+        for ch in cs.waiters {
+          ws.push(ch)
+        }
+        cs.waiters.clear()
+        ws.to_imm()
+      })
+      for ch in waiters {
+        let _ = ch.send(1)
+        ch.close()
+      }
+      th_done_c.store(1)
+    }
+    match thread::start(move probe_job) {
+      Ok(th) => {
+        inventory.threads.with_lock(fn(arr) {
+          arr.push(TrackedProbeThread::{ done: th_done, handle: th })
+        })
+      }
+      Err(e) => {
+        finish_inflight_call(
+          inventory,
+          key,
+          call,
+          InflightProbeResult::{
+            obs_json_text: "",
+            probe_trigger: norm_trigger,
+            duration_ms: 0L,
+            error: Some("spawn runtime probe worker failed: " + e.to_string()),
+          },
+        )
+      }
+    }
+  }
+
+  let mut timed_out = false
+  while true {
+    if caller_stop.load() != 0 || inventory.instance_stop.load() != 0 {
+      timed_out = true
+      break
+    }
+    if caller_deadline_ms > 0L && proc::monotonic_ms(w) >= caller_deadline_ms {
+      timed_out = true
+      break
+    }
+    let slice = if caller_deadline_ms > 0L {
+      let left = caller_deadline_ms - proc::monotonic_ms(w)
+      if left <= 0L {
+        timed_out = true
+        break
+      } else if left > 25L {
+        25L
+      } else {
+        left
+      }
+    } else {
+      25L
+    }
+    match my_ch.recv_timeout(slice) {
+      Ok(_) => break
+      Err(_) => ()
+    }
+  }
+
+  if timed_out {
+    inventory.inner.with_lock(fn(st) {
+      call.state.with_lock(fn(cs) {
+        if cs.active_waiters > 0 {
+          cs.active_waiters = cs.active_waiters - 1
+        }
+        if cs.active_waiters <= 0 && !cs.done {
+          call.call_stop.store(1)
+          match st.inflight.get(key) {
+            Some(cur) if cur.id == call.id => {
+              let _ = st.inflight.remove(key)
+            }
+            _ => ()
+          }
+        }
+      })
+    })
+    return Err("station request timed out")
+  }
+
+  let outcome = call.state.with_lock(fn(cs) {
+    if cs.active_waiters > 0 {
+      cs.active_waiters = cs.active_waiters - 1
+    }
+    cs.result
+  })
+  match outcome {
+    Some(res) =>
+    match res.error {
+      Some(e) => Err(e)
+      None => Ok((res.obs_json_text, res.probe_trigger, res.duration_ms))
+    }
+    None => Err("station request timed out")
+  }
+}
+
+/// Async post-connect / reconnect background runtime probe (`connector.ts:1047-1069,1353-1361`).
+/// Shares the instance's `RuntimeInventoryState` (coalescing + 2-slot limiter), respects
+/// `gen_stop` and `inventory.instance_stop`, and returns `true` iff it completed without cancellation.
+pub fn probe_connect_runtimes(
+  w : World,
+  cfg : ConnectorConfig,
+  inventory : RuntimeInventoryState,
+  gen_stop : AtomicInt,
+) -> Bool {
+  if gen_stop.load() != 0 || inventory.instance_stop.load() != 0 {
+    return false
+  }
+  let env = build_connector_runtime_env(w, cfg)
+  let data_dir = resolve_connector_data_dir(cfg)
+  let targets = discover_agent_runtime_targets(w, env, data_dir)
+  let discovered : Map[String, Bool] = Map::new()
+  for t in targets {
+    discovered.set(runtime_target_key(t), true)
+  }
+  for t in targets {
+    if gen_stop.load() != 0 || inventory.instance_stop.load() != 0 {
+      return false
+    }
+    match probe_one_live(w, inventory, env, t, "connect", 0L, gen_stop) {
+      Ok(_) => ()
+      Err(_) => return false
+    }
+  }
+  if gen_stop.load() != 0 || inventory.instance_stop.load() != 0 {
+    return false
+  }
+  inventory.prune_not_in(discovered)
+  true
+}
+
+/// Execute `runtime_probe` RPC live against the host, updating `inventory` so the
+/// caller broadcasts a fresh `metadata` frame strictly before the RPC reply.
+/// Enforces the strict 30s request deadline (`RUNTIME_PROBE_REQUEST_TIMEOUT_MS`), aborting
+/// uncompleted probes and returning `Err("station request timed out")` without committing
+/// fake/unexecuted records or broadcasting metadata.
+pub fn execute_runtime_probe_with_stop(
+  w : World,
+  cfg : ConnectorConfig,
+  inventory : RuntimeInventoryState,
+  params : json::JsonValue,
+  stop : AtomicInt,
+) -> Result[json::JsonValue, String] {
+  let (provider, identity_material) = parse_runtime_probe_params(params)?
+  let env = build_connector_runtime_env(w, cfg)
+  let data_dir = resolve_connector_data_dir(cfg)
+  let deadline_ms = proc::monotonic_ms(w) + RUNTIME_PROBE_REQUEST_TIMEOUT_MS
+  if provider != "" {
+    let target = RuntimeTarget::{ provider: provider, identity_material: identity_material }
+    if !inventory.has(target) {
+      return Err("runtime target is not present in the current inventory")
+    }
+    let (obs_text, trig, dur) = probe_one_live(w, inventory, env, target, "operator", deadline_ms, stop)?
+    let obs = match json::parse(obs_text) {
+      Ok(v) => v
+      Err(_) => return Err("failed to decode runtime observation")
+    }
+    let summary = summarize_runtime_probe_entry(obs, Some(trig), Some(dur))
+    return Ok(json::JsonValue::JObj([json::field("runtimes", json::JsonValue::JArr([summary]))]))
+  }
+
+  let targets = discover_agent_runtime_targets(w, env, data_dir)
+  let discovered : Map[String, Bool] = Map::new()
+  let evidence : Map[String, (String, Int64)] = Map::new()
+  for t in targets {
+    discovered.set(runtime_target_key(t), true)
+  }
+  for t in targets {
+    if stop.load() != 0 || proc::monotonic_ms(w) >= deadline_ms {
+      return Err("station request timed out")
+    }
+    let (_, trig, dur) = probe_one_live(w, inventory, env, t, "operator", deadline_ms, stop)?
+    evidence.set(runtime_target_key(t), (trig, dur))
+  }
+  inventory.prune_not_in(discovered)
+  let entries = inventory.snapshot_entries()
+  let summaries : Array[json::JsonValue] = []
+  for e in entries {
+    let obs = match json::parse(e.cached_json_text) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    let k = runtime_target_key(e.target)
+    match evidence.get(k) {
+      Some(ev) => summaries.push(summarize_runtime_probe_entry(obs, Some(ev.0), Some(ev.1)))
+      None => summaries.push(summarize_runtime_probe_entry(obs, None, None))
+    }
+  }
+  Ok(json::JsonValue::JObj([json::field("runtimes", json::JsonValue::JArr(summaries))]))
+}
+
+/// Build `agent_runtimes` array for `metadata.capabilities`, matching `connector.ts:893-896`:
+/// - On a read-only device (`device_mode && conn_scope == local_file_read`): discovery-only
+///   `permission_required` entries without executing any runtime binary.
+/// - Otherwise: cached snapshot from `inventory`.
+pub fn metadata_agent_runtimes_json(
+  w : World,
+  cfg : ConnectorConfig,
+  device_mode : Bool,
+  conn_scope : String,
+  inventory : RuntimeInventoryState,
+) -> Array[json::JsonValue] {
+  if device_mode && conn_scope == SCOPE_LOCAL_FILE_READ {
+    let env = build_connector_runtime_env(w, cfg)
+    let data_dir = resolve_connector_data_dir(cfg)
+    let targets = discover_agent_runtime_targets(w, env, data_dir)
+    let out : Array[json::JsonValue] = []
+    for t in targets {
+      out.push(permission_required_runtime_json(t))
+    }
+    return out
+  }
+  inventory.snapshot_json()
+}

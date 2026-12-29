@@ -45,7 +45,7 @@ defmodule BillingStripe.FinancialLifecycleTest do
     :ok
   end
 
-  test "retired prices still renew and the new paid personal period issues 80M" do
+  test "historical prices still renew and issue their original credits" do
     for {key, months, amount, credits} <- [
           {"comma_value_v1", 1, 2_000, 20_000_000},
           {"comma_value_annual_v1", 12, 20_000, 20_000_000},
@@ -82,6 +82,92 @@ defmodule BillingStripe.FinancialLifecycleTest do
                  [account, renews]
                ).rows
     end
+  end
+
+  test "paid Personal v1 and v2 grants charge usage at their own rates" do
+    account = "ba_paid_personal_versions"
+    v1_start = ~U[2026-12-01 00:00:00Z]
+    v2_start = ~U[2026-12-29 00:00:00Z]
+
+    v1 =
+      invoice(
+        account,
+        "in_personal_v1",
+        "pi_personal_v1",
+        "comma_personal_monthly_v1",
+        v1_start,
+        ~U[2027-01-01 00:00:00Z]
+      )
+
+    v2 =
+      invoice(
+        account,
+        "in_personal_v2",
+        "pi_personal_v2",
+        "comma_personal_monthly_v2",
+        v2_start,
+        ~U[2027-01-29 00:00:00Z]
+      )
+      |> Map.put("subscription", "sub_personal_v2")
+
+    assert {:ok, _} = deliver("evt_personal_v1", "invoice.paid", v1, v1_start)
+    assert {:ok, _} = deliver("evt_personal_v2", "invoice.paid", v2, v2_start)
+
+    repo = BillingCore.Repo
+
+    grants = fn ->
+      Ecto.Adapters.SQL.query!(
+        repo,
+        """
+        SELECT original_credits, remaining_credits, policy_snapshot
+        FROM credit_grants WHERE billing_account_id = $1 ORDER BY valid_from
+        """,
+        [account]
+      ).rows
+    end
+
+    assert [[80_000_000, 80_000_000, v1_policy], [10_000_000, 10_000_000, v2_policy]] =
+             grants.()
+
+    refute Map.has_key?(v1_policy["usage_credits"], "credit_multipliers")
+    assert v2_policy["usage_credits"]["credit_multipliers"]["llm:deepseek-flash"] == "0.125"
+
+    Ecto.Adapters.SQL.query!(
+      repo,
+      """
+      INSERT INTO meter_pricing_catalog
+        (id, resource_kind, provider, sku, component, meter_unit,
+         usd_micros_per_unit, effective_at, version)
+      VALUES ('personal-v2-test', 'llm', 'fireworks', 'test-dsf-route',
+              'input', 'token', 1, $1, 'personal-v2-test')
+      """,
+      [v2_start]
+    )
+
+    assert {:ok, %{charged_credits: 80_000_001, grace_credits: 0}} =
+             BillingCore.RepoCharges.charge_meter_event(%{
+               repo: repo,
+               billing_account_id: account,
+               resource_kind: "llm",
+               provider: "fireworks",
+               sku: "test-dsf-route",
+               catalog_model:
+                 Comma.Billing.HostedModels.catalog_model(
+                   "fireworks",
+                   "accounts/fireworks/routers/deepseek-flash-latest"
+                 ),
+               metered_at: v2_start,
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: "wsp_" <> account,
+               source_key: "paid-personal-versions",
+               typed_sink: false,
+               meter_components: [
+                 %{component: :input, meter_unit: :token, quantity: Decimal.new(80_000_008)}
+               ]
+             })
+
+    assert [[80_000_000, 0, ^v1_policy], [10_000_000, 9_999_999, ^v2_policy]] = grants.()
   end
 
   test "annual paid upgrades retain invoice attribution and refund only the upgrade's unspent rights" do

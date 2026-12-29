@@ -27,8 +27,72 @@ defmodule BridgeForTeamsWeb.DashboardSwarmLoops do
     end
   end
 
+  @doc "Update the timed trigger of one Loop."
+  def update_trigger(org, user, project, role, loop_id, params) when is_map(params) do
+    if role == "admin" do
+      with {:ok, trigger_attrs} <- parse_loop_trigger(params) do
+        case Loops.update_project_loop_trigger(project, loop_id, trigger_attrs, audit_opts(user)) do
+          :ok -> {:ok, %{"status" => "ok"}}
+          {:error, reason} -> manage_error(reason)
+        end
+      end
+    else
+      record_denied(org, user, project, Loops.audit_action(:update_trigger), loop_id)
+      {:error, 403, "forbidden", gettext("Only Agent Swarm admins can manage Loops."), %{}}
+    end
+  end
+
+  defp parse_loop_trigger(%{"mode" => "once"}),
+    do:
+      {:error, 422, "invalid_schedule",
+       gettext("Loops repeat on an interval or cron schedule and cannot run once."), %{}}
+
+  defp parse_loop_trigger(params) do
+    form =
+      params
+      |> Map.take(~w(mode interval_value interval_unit cron timezone))
+      |> Map.new(fn {key, value} -> {key, if(is_binary(value), do: value, else: "")} end)
+
+    case SchedulePresentation.to_recurrence(form) do
+      {:ok, %{"interval_minutes" => minutes}} when minutes in 5..1440 ->
+        {:ok, %{"every_minutes" => minutes}}
+
+      {:ok, %{"interval_minutes" => _minutes}} ->
+        {:error, 422, "invalid_schedule",
+         gettext("Loop intervals must be between 5 minutes and 24 hours."), %{}}
+
+      {:ok, %{"cron" => cron, "timezone" => timezone}} ->
+        case DateTime.now(timezone) do
+          {:ok, _} ->
+            {:ok, %{"cron" => cron, "timezone" => timezone}}
+
+          {:error, _} ->
+            {:error, 422, "invalid_schedule", gettext("Pick a valid time zone."), %{}}
+        end
+
+      {:error, _reason} ->
+        {:error, 422, "invalid_schedule", gettext("Set a valid schedule."), %{}}
+    end
+  end
+
   defp manage_error(:not_found),
     do: {:error, 404, "loop_not_found", gettext("That Loop no longer exists."), %{}}
+
+  defp manage_error(:no_timed_trigger),
+    do:
+      {:error, 422, "invalid_schedule", gettext("This Loop is not driven by a timed schedule."),
+       %{}}
+
+  defp manage_error({:invalid, "every_minutes"}),
+    do:
+      {:error, 422, "invalid_schedule",
+       gettext("Loop intervals must be between 5 minutes and 24 hours."), %{}}
+
+  defp manage_error({:invalid, _field}),
+    do: {:error, 422, "invalid_schedule", gettext("Set a valid schedule."), %{}}
+
+  defp manage_error({:missing, _field}),
+    do: {:error, 422, "invalid_schedule", gettext("Set a valid schedule."), %{}}
 
   defp manage_error({:not_active, "ended"}),
     do: conflict(gettext("This Loop has ended."))
@@ -71,6 +135,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmLoops do
       "task_title" => task && titles[task],
       "prompt" => text(loop["name"]),
       "recurrence" => trigger_label(loop),
+      "form" => loop_form(loop),
       "once" => false,
       "source" => "loop",
       "kind" => kind(loop),
@@ -112,6 +177,20 @@ defmodule BridgeForTeamsWeb.DashboardSwarmLoops do
     do: %{"provider" => provider, "private" => chat["private"]}
 
   defp created_in(_chat), do: nil
+
+  defp loop_form(%{"trigger" => %{"every_minutes" => minutes}})
+       when is_integer(minutes) and minutes > 0,
+       do: SchedulePresentation.form_values(%{"interval_minutes" => minutes})
+
+  defp loop_form(%{"trigger" => %{"cron" => cron} = trigger})
+       when is_binary(cron) and cron != "",
+       do:
+         SchedulePresentation.form_values(%{
+           "cron" => cron,
+           "timezone" => trigger["timezone"] || "UTC"
+         })
+
+  defp loop_form(_loop), do: nil
 
   defp trigger_label(loop) do
     case trigger(loop) do

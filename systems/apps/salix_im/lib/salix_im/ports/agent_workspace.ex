@@ -25,6 +25,9 @@ defmodule SalixIM.Ports.AgentWorkspace do
   @callback write(agent_id :: String.t(), path :: String.t(), body :: binary()) ::
               {:ok, %{path: String.t(), size: non_neg_integer()}} | {:error, term()}
 
+  @callback write_stream(agent_id :: String.t(), path :: String.t(), stream :: Enumerable.t()) ::
+              {:ok, map()} | {:error, term()}
+
   @doc "The adapter preserves storage/control error terms; the dispatcher owns display formatting."
   @callback put_ref(agent_id :: String.t(), path :: String.t(), ref :: map()) ::
               {:ok, %{path: String.t(), size: non_neg_integer()}} | {:error, term()}
@@ -54,7 +57,7 @@ defmodule SalixIM.Ports.AgentWorkspace do
   @callback entries(agent_id :: String.t(), prefix :: String.t()) ::
               {:ok, [{String.t(), non_neg_integer()}]} | {:error, term()}
 
-  @optional_callbacks read_ref_stream: 4, entries: 2, delete: 2
+  @optional_callbacks read_ref_stream: 4, entries: 2, delete: 2, write_stream: 3
 
   @spec read_upload(String.t() | nil, term(), term()) :: {:ok, map()} | {:error, term()}
   def read_upload(agent_id, path, title \\ "") do
@@ -82,6 +85,17 @@ defmodule SalixIM.Ports.AgentWorkspace do
   @spec write(String.t() | nil, term(), binary()) :: {:ok, map()} | {:error, term()}
   def write(agent_id, path, body) when is_binary(body) do
     impl().write(to_string(agent_id || ""), to_string(path || ""), body)
+  end
+
+  @spec write_stream(String.t() | nil, term(), Enumerable.t()) :: {:ok, map()} | {:error, term()}
+  def write_stream(agent_id, path, stream) do
+    mod = impl()
+
+    if function_exported?(mod, :write_stream, 3) do
+      mod.write_stream(to_string(agent_id || ""), to_string(path || ""), stream)
+    else
+      {:error, :unsupported}
+    end
   end
 
   @doc """

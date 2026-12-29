@@ -360,17 +360,21 @@ defmodule SalixIM.GroupTriageDbErrorTest do
       store_ambient(ctx.connects["lark"], "alert", %{sender_id: "cli_alert", sender_type: "app"})
 
     {batch, now} = claim()
-    lose_db_at_voice(:router, 0, ctx.down)
+    SystemsRuntime.put_env(:salix_im, :db_error_test_voice, fn -> :router end)
+    test = SystemsRuntime.Proc.self()
 
-    # The gate is the last step before the wakes are counted.
     gate = fn _request, _identity ->
-      Repo.put_dynamic_repo(ctx.down)
+      SystemsRuntime.Proc.send(test, :gated)
       :investigate
     end
 
+    limit = Keys.ctl_group_triage_bot_limit(batch.group_id, batch.connect_id, batch.chat_id)
+    :ok = SalixStore.S3.Fake.set_fault({:fail, 503, :get, limit})
     {outcome, log} = process(batch, opts(now, intake_gate: gate), ctx.live)
+
+    refute_received :gated
     assert outcome == %{state: "retry", reason_code: "bot_rate_limit_check_failed"}
-    assert log =~ "stage=bot_rate_limit_check_failed reason=queue_timeout"
+    assert log =~ "stage=bot_rate_limit_check_failed"
     refute_received :handed_off
 
     after_lease = DateTime.add(now, 121, :second)

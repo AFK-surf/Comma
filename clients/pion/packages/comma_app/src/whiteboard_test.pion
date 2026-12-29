@@ -73,6 +73,7 @@ fn wb_test_node(id : String, title : String, x : Double, y : Double, w : Double,
     video: None,
     lineage: comma_board::BoardLineage::empty(),
     pending_task: None,
+    source_file_path: None,
     hlc: "",
     field_hlcs: [],
     updated_at_ms: 1000L,
@@ -420,7 +421,7 @@ test "whiteboard: wb_load fails orphaned running placeholder without in-flight r
     ..wb_test_node("ph_run", "scene.png · Upscale", 290.0, 100.0, 200.0, 160.0),
     asset: comma_board::BoardAsset::{ ..src_node.asset, file_path: "" },
     lineage: comma_board::BoardLineage::{ parent_node_id: Some("src_1"), source_task_id: Some("c1"), action: Some("upscale"), prompt: None },
-    pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-stale-1", action: "upscale", status: "running", prompt: None, error: None }),
+    pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-stale-1", action: "upscale", status: "running", prompt: None, error: None, source_cropped: false }),
     updated_at_ms: stale_ts,
   }
   let remote_doc = comma_board::BoardDoc::{ ..comma_board::BoardDoc::new("wb_reload", "Reload", "c1", 1000L), nodes: [src_node, run_placeholder] }
@@ -1023,6 +1024,23 @@ test "whiteboard: the colour plane and hue rail preview the ground by paint, sav
   // (the hue tap's save may still be in flight: this one then waits its turn in the single-flight queue)
   debug_assert(wb_saw_save(cmds, "wb_hsv") || slot.save_pending, "letting go saves the ground")
   debug_assert(!comma_board::is_light_color(comma_board::resolve_canvas_bg(bg, false)), "a half-value green is dark: the grid turns light")
+
+  // Consecutive 2nd drag: hex_field stayed empty on 1st release so live placeholder_by stays active with zero layout.
+  debug_assert(t.get(view::Role::TextField, label=msg("whiteboard_bg_title")).value == "", "hex input stays empty after 1st drag release so live placeholder_by remains active")
+  t.press_at(plane.0 + plane.2 * 0.8, plane.1 + plane.3 * 0.5)
+  t.frame()
+  t.tree_frames_from_now()
+  t.move_to(plane.0 + plane.2 * 0.3, plane.1 + plane.3 * 0.7)
+  t.frame()
+  t.move_to(plane.0 + plane.2 * 0.2, plane.1 + plane.3 * 0.8)
+  t.frame()
+  debug_assert(wb_laid_total(t) == 0, "2nd consecutive drag lays nothing out, got \{wb_laid_total(t)}")
+  debug_assert(t.get(view::Role::TextField, label=msg("whiteboard_bg_title")).value == "", "hex input stays empty during 2nd drag")
+  t.release(plane.0 + plane.2 * 0.2, plane.1 + plane.3 * 0.8)
+  t.run_for(200.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("whiteboard_bg_title")).value == "", "hex input stays empty after 2nd drag release")
+  let bg2 = slot.engine.doc.canvas.background
+  debug_assert(bg2 != bg && comma_board::is_canvas_hex(bg2), "2nd consecutive drag saves new hex background: \{bg2}")
 
   // A swatch moves the handles back: white has no saturation and full value.
   wb_tap_button(t, msg("whiteboard_bg_white"))
@@ -2036,7 +2054,7 @@ test "whiteboard: video editor speed menu opens via comma_ui menu_node, checks a
   t.dispose()
 }
 
-test "whiteboard staging fix 1 & 2: Home sidebar Task opens whiteboard by navigating to Route::Chat(task) and strictly deduplicates by (source_message_id, source_attachment_index)" {
+test "whiteboard staging fix 1 & 2: Home sidebar Task opens whiteboard by navigating to Route::Tasks(..., Some(task)) and strictly deduplicates by (source_message_id, source_attachment_index)" {
   let (m, cmds) = wb_test_model()
   // Start on Home with SideTab::Task("t_home_side") open in the right sidebar
   let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
@@ -2044,7 +2062,7 @@ test "whiteboard staging fix 1 & 2: Home sidebar Task opens whiteboard by naviga
   debug_assert(wb_route_task_id(m) == "", "main route is Home")
   debug_assert(wb_active_task_id(m) == "t_home_side", "wb_active_task_id resolves active sidebar SideTab::Task on Home")
 
-  // Opening media from that sidebar Task navigates main route to Route::Chat("t_home_side") + opens SideTab::Board
+  // Opening media from that sidebar Task navigates main route to Route::Tasks(..., None, Some("t_home_side")) + opens SideTab::Board
   let bid = comma_app_state::default_conversation_board_id("t_home_side")
   let slot = m.board_slot(bid, title="Whiteboard", conversation_id="t_home_side")
   slot.load_state = comma_app_state::BoardLoadState::Loaded
@@ -2053,7 +2071,7 @@ test "whiteboard staging fix 1 & 2: Home sidebar Task opens whiteboard by naviga
   let p1 = "/uploads/aaaaaaaaaaaaaaaaaaaaaa-shot.png"
   let ret_bid = m.open_or_focus_media_in_board("t_home_side", "shot.png", p1, "att:m1:0", "image/png", 800, 600, "m1", 0, false, 0, 1000L)
   debug_assert(ret_bid == bid, "uses task default board id")
-  debug_assert(m.route.get() == comma_app_state::Route::Chat("t_home_side"), "navigated to Route::Chat(task)")
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(m.tasks_view.untracked(), None, Some("t_home_side")), "navigated to Route::Tasks(..., None, Some(task))")
   debug_assert(m.right_sidebar_open.get(), "right sidebar open beside Task")
   debug_assert(m.sidebar_view().active() == "board:" + bid, "SideTab::Board active in Task sidebar")
   debug_assert(slot.engine.doc.nodes.length() == 1, "inserted 1 card")
@@ -2367,7 +2385,7 @@ test "whiteboard: failed generation toast floats centred above bottom dock acros
     ..wb_test_node("ph_fail", "poster.png · Upscale", 320.0, 60.0, 780.0, 1688.0),
     asset: comma_board::BoardAsset::{ ..src.asset, file_path: "" },
     lineage: comma_board::BoardLineage::{ parent_node_id: Some("src_z"), source_task_id: Some("t_toast"), action: Some("upscale"), prompt: None },
-    pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-toast-1", action: "upscale", status: "failed", prompt: None, error: Some("timeout") }),
+    pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-toast-1", action: "upscale", status: "failed", prompt: None, error: Some("timeout"), source_cropped: false }),
     updated_at_ms: 1000L,
   }
   let _ = slot.engine.add_node(src, select=false, 1000L)
@@ -2542,4 +2560,99 @@ test "whiteboard: failed generation toast floats centred above bottom dock acros
   debug_assert(slot.engine.find_node("ph_fail") is None, "Delete removes failed card")
   debug_assert(t.query(view::Role::Button, label=msg("whiteboard_retry")) is None, "toast closes after failed card is deleted")
   t.dispose()
+}
+
+test "dragging bottom-right corner handle scales image card live 2x with zero gray gap and laid == 0" {
+  let m = comma_app_state::AppModel::new()
+  let bid = "wb_live_resize"
+  let slot = m.board_slot(bid, title="Live Resize")
+  let img_path = "/uploads/0123456789012345678901-resize.png"
+  let png_bytes = png_of(4, 4, fn(_x : Int, _y : Int) { 0x3B82F6 })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(
+    "file:" + img_path,
+    comma_app_state::MediaState::MediaHere(png_bytes, "image/png"),
+  ))))
+  let node = comma_board::BoardNode::new_image(
+    "n_img", "Resize Card", 100.0, 100.0, 200.0, 150.0, 200, 150, 0,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: img_path, mime_type: "image/png" },
+    1000L,
+  )
+  slot.engine.doc = comma_board::BoardDoc::{
+    ..slot.engine.doc,
+    camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 },
+    nodes: [node],
+  }
+  slot.engine.selected = ["n_img"]
+  slot.engine.rebuild_grid()
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.bump_chrome()
+
+  let t = wb_mount_panel(m, bid, w=960.0, h=640.0)
+  t.run_for(120.0)
+  let canvas_r = t.get(view::Role::Group, label="whiteboard-canvas:" + bid).rect
+
+  // Grab bottom-right corner handle at world (300, 250) and drag +200pt right, +150pt down (2x scale) WITHOUT releasing.
+  let br_x = canvas_r.0 + 300.0
+  let br_y = canvas_r.1 + 250.0
+  t.tree_frames_from_now()
+  t.press_at(br_x, br_y)
+  t.move_to(br_x + 200.0, br_y + 150.0)
+  t.frame()
+
+  debug_assert(wb_laid_total(t) == 0, "live corner resize must keep laid == 0, got \{wb_laid_total(t)}")
+  let eff = match slot.engine.find_node("n_img") {
+    Some(n) => slot.engine.effective_rect(n)
+    None => abort("n_img missing")
+  }
+  debug_assert((eff.x - 100.0).abs() <= 1.0 && (eff.y - 100.0).abs() <= 1.0 && (eff.w - 400.0).abs() <= 1.0 && (eff.h - 300.0).abs() <= 1.0, "effective_rect scaled 2x: (\{eff.x}, \{eff.y}, \{eff.w}, \{eff.h})")
+
+  // Verify the drawn image node fills the entire enlarged 400x300 rect (no unscaled 200x150 image leaving a gray gap).
+  let want_x = canvas_r.0 + eff.x
+  let want_y = canvas_r.1 + eff.y
+  let mut matched_img = false
+  for d in t.drawn() {
+    if d.image is Some(_) && (d.x - want_x).abs() <= 2.0 && (d.y - want_y).abs() <= 2.0 && (d.w - eff.w).abs() <= 2.0 && (d.h - eff.h).abs() <= 2.0 {
+      matched_img = true
+      break
+    }
+  }
+  debug_assert(matched_img, "drawn image must match enlarged effective_rect (\{want_x}, \{want_y}, \{eff.w}, \{eff.h}) with zero gray gap")
+
+  t.release(br_x + 200.0, br_y + 150.0)
+  t.frame()
+  t.dispose()
+}
+
+test "shrinking wide 4:1 and tall 1:4 cards to 24pt minimum strictly preserves aspect ratio" {
+  // 1) Wide 4:1 card (400x100) dragged down past minimum -> clamps to 96x24 (exact 4:1).
+  let doc_w = comma_board::BoardDoc::{
+    ..comma_board::BoardDoc::new("b_aspect_w", "Wide", "t1", 1000L),
+    camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 },
+    nodes: [wb_test_node("nw", "Wide", 100.0, 100.0, 400.0, 100.0)],
+  }
+  let ew = comma_board::BoardEngine::new(doc_w)
+  ew.selected = ["nw"]
+  ew.pointer_down(500.0, 200.0, false, 1000L)
+  ew.pointer_move(105.0, 105.0, 1016L)
+  let rw = match ew.find_node("nw") { Some(n) => ew.effective_rect(n); None => abort("nw missing") }
+  debug_assert((rw.w - 96.0).abs() <= 0.1 && (rw.h - 24.0).abs() <= 0.1, "4:1 wide clamp must be 96x24, got \{rw.w}x\{rw.h}")
+  let _ = ew.pointer_up(1032L)
+  let cw = match ew.find_node("nw") { Some(n) => n; None => abort("nw missing after up") }
+  debug_assert((cw.w / cw.h - 4.0).abs() <= 0.01, "4:1 aspect preserved on release: \{cw.w}x\{cw.h}")
+
+  // 2) Tall 1:4 card (100x400) dragged down past minimum -> clamps to 24x96 (exact 1:4).
+  let doc_t = comma_board::BoardDoc::{
+    ..comma_board::BoardDoc::new("b_aspect_t", "Tall", "t1", 1000L),
+    camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 },
+    nodes: [wb_test_node("nt", "Tall", 100.0, 100.0, 100.0, 400.0)],
+  }
+  let et = comma_board::BoardEngine::new(doc_t)
+  et.selected = ["nt"]
+  et.pointer_down(200.0, 500.0, false, 1000L)
+  et.pointer_move(105.0, 105.0, 1016L)
+  let rt = match et.find_node("nt") { Some(n) => et.effective_rect(n); None => abort("nt missing") }
+  debug_assert((rt.w - 24.0).abs() <= 0.1 && (rt.h - 96.0).abs() <= 0.1, "1:4 tall clamp must be 24x96, got \{rt.w}x\{rt.h}")
+  let _ = et.pointer_up(1032L)
+  let ct = match et.find_node("nt") { Some(n) => n; None => abort("nt missing after up") }
+  debug_assert((ct.w / ct.h - 0.25).abs() <= 0.01, "1:4 aspect preserved on release: \{ct.w}x\{ct.h}")
 }

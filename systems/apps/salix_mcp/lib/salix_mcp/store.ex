@@ -3,7 +3,7 @@ defmodule SalixMCP.Store do
   Durable MCP definition, binding and connection projection store.
   """
 
-  alias SalixMCP.{Gateway, Install, URLPolicy}
+  alias SalixMCP.{ExternalAccess, Gateway, Install, URLPolicy}
   alias SalixStore.{AgentPGStore, Ids, Keys, Repo, S3}
 
   @oauth_ref_secret_keys ~w(value token access_token refresh_token id_token secret client_secret password api_key authorization)
@@ -684,6 +684,7 @@ defmodule SalixMCP.Store do
          {:ok, definition} <- get_definition(current["mcp_id"], current["tenant_id"]),
          :ok <- validate_alias_update(tenant_id, group_id, current, attrs),
          {:ok, oauth_binding_refs_update} <- normalize_oauth_binding_refs_update(attrs),
+         {:ok, external_access} <- ExternalAccess.update(attrs, current["external_access"]),
          {:ok, update} <- normalize_binding_update(definition, current, attrs) do
       target_changed? = binding_target_changed?(current, binding_update_target(update))
 
@@ -705,6 +706,7 @@ defmodule SalixMCP.Store do
                |> maybe_put("root_grants", attrs["root_grants"])
                |> maybe_put("owner_user_id", attrs["owner_user_id"])
                |> maybe_put_enabled(attrs)
+               |> put_external_access(external_access, target_changed?)
                |> maybe_clear_remote_oauth_binding(current)
                |> Map.update("revision", 1, &(int(&1, 1) + 1))
                |> Map.put("updated_at", now())
@@ -726,6 +728,15 @@ defmodule SalixMCP.Store do
       end
     end
   end
+
+  # Another server is marked for external chats again, or not at all.
+  defp put_external_access(rec, :unchanged, false), do: rec
+
+  defp put_external_access(rec, %{} = access, _target_changed?),
+    do: Map.put(rec, "external_access", access)
+
+  defp put_external_access(rec, _removed, _target_changed?),
+    do: Map.delete(rec, "external_access")
 
   def delete_binding(tenant_id, group_id, binding_id) do
     tenant_id = trim(tenant_id)
@@ -876,6 +887,7 @@ defmodule SalixMCP.Store do
   def public_binding(binding) do
     binding
     |> Map.drop(["config_values"])
+    |> ExternalAccess.public()
     |> Map.update("oauth_binding_refs", %{}, &public_oauth_refs/1)
     |> Map.put("config_configured", config_configured?(binding))
   end

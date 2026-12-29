@@ -1,0 +1,587 @@
+import "agent_supervisor"
+import "station_sys"
+import "station_tasks_core"
+import "thread"
+import "fs"
+import "rand"
+import "crypto"
+import "json"
+import "host_runtime"
+
+struct TaskBinding {
+  workspace : String
+  launch : station_tasks_core::TaskLaunch
+  token : String
+  cancel : AtomicInt
+  posted : AtomicInt
+  declared : AtomicInt
+}
+
+struct PreparedAgentLaunch {
+  program : String
+  profile_home : String
+  model : String
+  cwd : String
+  profile_env : ImmArray[(String, String)]
+  extra_args : ImmArray[String]
+  env_raw : ImmArray[String]
+}
+
+struct AgentWork {
+  world : World
+  binding : TaskBinding
+  data : String
+  url : String
+  commands : Channel[TasksRuntimeCmd]
+  test_overrides : TaskRunnerTestOverrides
+  prepared : PreparedAgentLaunch
+}
+
+struct LiveAgent {
+  work : AgentWork
+  mut handle : agent_supervisor::AgentSessionHandle
+  mut deadline : Int64
+  mut prompted : Bool
+  mut pending_prompt : String
+  mut nudges : Int
+}
+
+struct AgentPump {
+  inbox : Channel[AgentWork]
+  worker : thread::Thread
+  refs : AtomicInt
+}
+
+// host_shim has one process-wide event queue, even for multiple data dirs.
+// Only this thread ever consumes it. Idle pumps sleep until a launch or close.
+let TASK_PUMP : Mutex[Option[AgentPump]] = Mutex::new(None)
+
+fn acquire_pump(w : World) -> Result[AgentPump, String] {
+  TASK_PUMP.replace_with(fn(slot) {
+    match slot {
+      Some(p) => {
+        let _ = p.refs.fetch_add(1)
+        (slot, Ok(p))
+      }
+      None => {
+        let inbox : Channel[AgentWork] = Channel::new(64)
+        let rx = inbox
+        let job = fn() { station_sys::set_world(w); pump_agents(rx) }
+        match thread::start(move job) {
+          Ok(worker) => {
+            let p = AgentPump::{ inbox, worker, refs: AtomicInt::new(1) }
+            (Some(p), Ok(p))
+          }
+          Err(e) => (None, Err(e.to_string()))
+        }
+      }
+    }
+  })
+}
+
+fn release_pump() -> Unit {
+  TASK_PUMP.replace_with(fn(slot) {
+    match slot {
+      Some(p) if p.refs.fetch_add(-1) == 1 => {
+        p.inbox.close()
+        p.worker.join()
+        (None, ())
+      }
+      _ => (slot, ())
+    }
+  })
+}
+
+/// Prepares profile home, sanitized profile env, Codex `-c` overrides, machine-codex auth link,
+/// and machine-claude OAuth token OFF the process-wide `pump_agents` thread so blocking OAuth
+/// lock waits or HTTP refreshes never stall unrelated sessions.
+fn prepare_agent_launch(
+  w : World,
+  data : String,
+  binding : TaskBinding,
+  overrides : TaskRunnerTestOverrides,
+) -> Result[PreparedAgentLaunch, String] {
+  let l = binding.launch
+  if l.runtime != "claude" && l.runtime != "codex" {
+    return Err("unsupported runtime")
+  }
+  let bin = if l.runtime == "claude" { "COMMA_STATION_TEST_CLAUDE_BIN" } else { "COMMA_STATION_TEST_CODEX_BIN" }
+  let program = match (l.runtime, overrides.claude_bin, overrides.codex_bin) {
+    ("claude", Some(p), _) if p != "" => p
+    ("codex", _, Some(p)) if p != "" => p
+    _ => station_sys::env_get(bin).unwrap_or(l.runtime)
+  }
+  if l.profile == ".." || l.profile.contains("/") || l.profile.contains("\\") { return Err("invalid profile") }
+  let profiles = task_profiles(read_config_doc(w, fs::join(data, "config.json"))?)
+  let profile_doc = task_profile_by_id(profiles, l.profile)
+  let explicit_profile = l.profile != "" && l.profile != "default"
+  if profile_doc is None && (profiles.length() > 0 || explicit_profile) {
+    return Err("profile " + l.profile + " is not configured")
+  }
+  let home = task_profile_home(data, profiles, l.profile)
+  let mut model = l.model.unwrap_or("")
+  if model != "" && model != "default" {
+    match profile_doc {
+      Some(p) => {
+        let spelling = task_model_spelling(p, model)
+        if spelling != "" { model = spelling }
+      }
+      None => ()
+    }
+  }
+  let cwd = if l.cwd == "" { fs::join(fs::join(data, "workspaces"), crypto::sha256_hex(l.session.to_bytes())) } else { l.cwd }
+  if !station_sys::mkdir_p(home) || !station_sys::mkdir_p(cwd) { return Err("cannot open session directories") }
+  let env_raw = station_sys::env_all()
+  let env_map : Map[String, String] = Map::new()
+  let is_win = fs::is_windows()
+  let upper_to_key : Map[String, String] = Map::new()
+  for entry in env_raw {
+    match agent_supervisor::parse_env_pair(entry) {
+      Some((k, v)) => env_set_with_platform_case(env_map, upper_to_key, k, v, is_win)
+      None => ()
+    }
+  }
+  match overrides.machine_home {
+    Some(h) if h != "" => {
+      env_set_with_platform_case(env_map, upper_to_key, "HOME", h, is_win)
+      if is_win {
+        env_set_with_platform_case(env_map, upper_to_key, "USERPROFILE", h, is_win)
+      }
+      let _ = env_map.remove("CODEX_HOME")
+    }
+    _ => ()
+  }
+  let route = if l.runtime == "codex" { l.profile } else { l.session }
+  let profile_env : Array[(String, String)] = match profile_doc {
+    Some(p) => task_profile_env(p, l.runtime, route)
+    None => []
+  }
+  let extra_args : Array[String] = if l.runtime == "codex" {
+    match profile_doc {
+      Some(p) => task_codex_extra_args(p)
+      None => []
+    }
+  } else {
+    []
+  }
+  if is_machine_profile(profile_doc) {
+    if l.runtime == "codex" {
+      match link_codex_auth_file(w, env_map, home) {
+        Ok(()) => ()
+        Err(e) => return Err("machine codex login unavailable: " + e)
+      }
+    } else if l.runtime == "claude" {
+      let token = match claude_machine_oauth_token(
+        w,
+        binding.cancel,
+        env_map,
+        token_url_override = overrides.claude_token_url,
+        keychain_override = overrides.claude_keychain,
+      ) {
+        Ok(t) => t
+        Err(e) => return Err("machine claude login unavailable: " + e)
+      }
+      upsert_env_pair(profile_env, "CLAUDE_CODE_OAUTH_TOKEN", token)
+    }
+  }
+  Ok(PreparedAgentLaunch::{
+    program,
+    profile_home: home,
+    model,
+    cwd,
+    profile_env: profile_env.to_imm(),
+    extra_args: extra_args.to_imm(),
+    env_raw: env_raw.to_imm(),
+  })
+}
+
+fn open_agent_handle(
+  sup : agent_supervisor::Supervisor,
+  work : AgentWork,
+  resume_override : Option[String],
+) -> Result[agent_supervisor::AgentSessionHandle, String] {
+  let l = work.binding.launch
+  let runtime = match l.runtime {
+    "claude" => agent_supervisor::RuntimeKind::Claude
+    "codex" => agent_supervisor::RuntimeKind::Codex
+    _ => return Err("unsupported runtime")
+  }
+  let p = work.prepared
+  let resume = match resume_override {
+    Some(sid) if sid != "" => Some(sid)
+    _ => l.resume
+  }
+  let coding = read_coding_checkout(work.world, work.binding.workspace)
+  let instructions = build_task_instructions(
+    l.address,
+    l.peer,
+    work.binding.workspace,
+    p.cwd,
+    fs::join(work.data, "repos"),
+    coding = coding,
+    self_session = l.session,
+    slots = Some(l.slots),
+  )
+  let profile_env : Array[(String, String)] = []
+  for pair in p.profile_env {
+    profile_env.push(pair)
+  }
+  let extra_args : Array[String] = []
+  for arg in p.extra_args {
+    extra_args.push(arg)
+  }
+  let env_raw : Array[String] = []
+  for item in p.env_raw {
+    env_raw.push(item)
+  }
+  let opts = agent_supervisor::OpenOptions::{
+    ..agent_supervisor::default_open_options(l.session, runtime, p.cwd, p.profile_home, work.url, work.binding.token),
+    program: p.program,
+    model: if p.model == "default" || p.model == "" { None } else { Some(p.model) },
+    effort: l.effort,
+    resume,
+    instructions,
+    profile_env,
+    extra_args,
+  }
+  let env = ensure_comma_on_path(work.world, work.data, env_raw)
+  match agent_supervisor::AgentSessionHandle::open(sup, opts, env) {
+    Ok(handle) => Ok(handle)
+    Err(e) => Err(agent_supervisor::supervisor_error_message(e))
+  }
+}
+
+fn start_agent(sup : agent_supervisor::Supervisor, work : AgentWork) -> Result[LiveAgent, String] {
+  let handle = open_agent_handle(sup, work, None)?
+  Ok(LiveAgent::{
+    work,
+    handle,
+    deadline: clock_monotonic_us() + 30000000L,
+    prompted: false,
+    pending_prompt: work.binding.launch.prompt,
+    nudges: 0,
+  })
+}
+
+fn step_agent(sup : agent_supervisor::Supervisor, a : LiveAgent) -> Option[station_tasks_core::TurnExecOutcome] {
+  let b = a.work.binding
+  if b.cancel.load() != 0 {
+    let _ = a.handle.cancel(sup, agent_supervisor::DEFAULT_GRACE_MS, agent_supervisor::DEFAULT_KILL_WAIT_MS)
+    return Some(station_tasks_core::TurnExecOutcome::Cancelled)
+  }
+  for ev in a.handle.step(sup, 0L) {
+    match ev {
+      // Claude reports its session id after the first prompt. Codex can
+      // report it before the prompt, in which case Started below carries it.
+      agent_supervisor::RuntimeEvent::SessionReady(sid) if a.prompted => {
+        let _ = a.work.commands.send(TasksRuntimeCmd::Started(b.token, Some(sid)))
+      }
+      agent_supervisor::RuntimeEvent::TurnEnded(out) => {
+        match out {
+          agent_supervisor::TurnOutcome::Completed => {
+            if b.cancel.load() != 0 {
+              let _ = a.handle.cancel(sup, agent_supervisor::DEFAULT_GRACE_MS, agent_supervisor::DEFAULT_KILL_WAIT_MS)
+              return Some(station_tasks_core::TurnExecOutcome::Cancelled)
+            }
+            if b.declared.load() != 0 {
+              return Some(station_tasks_core::TurnExecOutcome::Completed(None))
+            }
+            if a.nudges < MAX_TASK_NUDGES {
+              a.nudges = a.nudges + 1
+              a.pending_prompt = TASK_NUDGE_PROMPT
+              match a.handle.prompt(sup, TASK_NUDGE_PROMPT) {
+                Ok(_) => {
+                  a.prompted = true
+                  return None
+                }
+                Err(_) => {
+                  // Runtime exited or closed between turns: reopen once with resume if available (aligned with actor.ts).
+                  let resume_sid = match a.handle.session_id() {
+                    Some(sid) => Some(sid)
+                    None => b.launch.resume
+                  }
+                  a.handle.close(sup)
+                  match open_agent_handle(sup, a.work, resume_sid) {
+                    Ok(next_handle) => {
+                      a.handle = next_handle
+                      a.prompted = false
+                      a.deadline = clock_monotonic_us() + 30000000L
+                      return None
+                    }
+                    Err(e) => return Some(station_tasks_core::TurnExecOutcome::Failed("nudge reopen failed: " + e))
+                  }
+                }
+              }
+            }
+            return Some(station_tasks_core::TurnExecOutcome::Failed(NO_RESULT_FAILURE_DETAIL))
+          }
+          agent_supervisor::TurnOutcome::Aborted => return Some(station_tasks_core::TurnExecOutcome::Cancelled)
+          agent_supervisor::TurnOutcome::Failed(_, why) => return Some(station_tasks_core::TurnExecOutcome::Failed(why))
+        }
+      }
+      agent_supervisor::RuntimeEvent::OpenFailed(_, why) =>
+      return Some(if a.nudges > 0 { station_tasks_core::TurnExecOutcome::Failed(why) } else { station_tasks_core::TurnExecOutcome::CannotStart(why) })
+      agent_supervisor::RuntimeEvent::ProtocolError(why) | agent_supervisor::RuntimeEvent::Closed(why) =>
+      return Some(if a.prompted || a.nudges > 0 { station_tasks_core::TurnExecOutcome::Failed(why) } else { station_tasks_core::TurnExecOutcome::CannotStart(why) })
+      _ => ()
+    }
+  }
+  if !a.prompted {
+    if clock_monotonic_us() > a.deadline {
+      return Some(if a.nudges > 0 {
+        station_tasks_core::TurnExecOutcome::Failed("nudge startup timed out")
+      } else {
+        station_tasks_core::TurnExecOutcome::CannotStart("agent startup timed out")
+      })
+    }
+    if b.launch.runtime == "codex" && a.handle.session_id() is None { return None }
+    match a.handle.prompt(sup, a.pending_prompt) {
+      Err(e) => return Some(if a.nudges > 0 {
+        station_tasks_core::TurnExecOutcome::Failed(agent_supervisor::supervisor_error_message(e))
+      } else {
+        station_tasks_core::TurnExecOutcome::CannotStart(agent_supervisor::supervisor_error_message(e))
+      })
+      Ok(_) => {
+        a.prompted = true
+        let _ = a.work.commands.send(TasksRuntimeCmd::Started(b.token, a.handle.session_id()))
+      }
+    }
+  }
+  None
+}
+
+fn pump_agents(rx : Channel[AgentWork]) -> Unit {
+  let sup = agent_supervisor::Supervisor::new()
+  let live : Map[String, LiveAgent] = Map::new()
+  while true {
+    let next = if live.length() == 0 {
+      match rx.recv() { Some(v) => Some(v); None => return }
+    } else {
+      let _ = sup.poll_once(20L)
+      let _ = sup.drain_ready()
+      match rx.recv_timeout(0L) {
+        Ok(Some(v)) => Some(v)
+        Err(_) => None
+        Ok(None) => {
+          for id in live.keys() {
+            match live.get(id) {
+              Some(a) => {
+                let _ = a.handle.cancel(sup, agent_supervisor::DEFAULT_GRACE_MS, agent_supervisor::DEFAULT_KILL_WAIT_MS)
+                a.handle.close(sup)
+              }
+              None => ()
+            }
+          }
+          return
+        }
+      }
+    }
+    match next {
+      Some(work) => {
+        let b = work.binding
+        if b.cancel.load() != 0 {
+          let _ = work.commands.send(TasksRuntimeCmd::Finished(b.token, station_tasks_core::TurnExecOutcome::Cancelled))
+        } else {
+          match start_agent(sup, work) {
+            Ok(a) => live.set(b.token, a)
+            Err(e) => { let _ = work.commands.send(TasksRuntimeCmd::Finished(b.token, station_tasks_core::TurnExecOutcome::CannotStart(e))) }
+          }
+        }
+      }
+      None => ()
+    }
+    for id in live.keys() {
+      match live.get(id) {
+        Some(a) => match step_agent(sup, a) {
+          Some(out) => {
+            a.handle.close(sup)
+            let _ = live.remove(id)
+            let _ = a.work.commands.send(TasksRuntimeCmd::Finished(id, out))
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+struct ClaimedTask {
+  begun : station_tasks_core::BegunTurn
+  binding : TaskBinding
+  mut declared : Option[station_tasks_core::DeclaredState]
+}
+
+struct TaskRunner {
+  world : World
+  pump : AgentPump
+  bindings : Mutex[Map[String, TaskBinding]]
+  prep_threads : Mutex[Array[TrackedCallbackHandler]]
+  posts : TaskOutboundBridge
+  coding : CodingManager
+  logins : TaskLoginsManager
+  test_overrides : Mutex[TaskRunnerTestOverrides]
+  url : String
+  stop : AtomicInt
+}
+
+fn TaskRunner::reap_prep_threads(self : TaskRunner) -> Unit {
+  let finished : Array[thread::Thread] = []
+  self.prep_threads.with_lock(fn(list) {
+    let mut i = list.length()
+    while i > 0 {
+      i = i - 1
+      if list[i].done.load() != 0 {
+        finished.push(list[i].handle)
+        list[i] = list[list.length() - 1]
+        let _ = list.pop()
+      }
+    }
+  })
+  for th in finished {
+    th.join()
+  }
+}
+
+fn TaskRunner::join_all_prep_threads(self : TaskRunner) -> Unit {
+  let all : Array[thread::Thread] = []
+  self.prep_threads.with_lock(fn(list) {
+    while list.length() > 0 {
+      match list.pop() {
+        Some(h) => all.push(h.handle)
+        None => ()
+      }
+    }
+  })
+  for th in all {
+    th.join()
+  }
+}
+
+fn TaskRunner::wake(self : TaskRunner, w : World, data : String, cmd : Channel[TasksRuntimeCmd], engine : station_tasks_core::TaskEngine, active : Map[String, ClaimedTask]) -> Unit {
+  if self.stop.load() != 0 { return }
+  for item in engine.sessions_pending_auto_run().unwrap_or([]) {
+    // Leave room for the pump to send Started and Finished while this actor claims work.
+    if active.length() >= 16 { break }
+    let (peer, _, key) = item
+    // Local ember pages (`peer == ""`) do not require a remote outbound route.
+    if peer != "" && !self.posts.routes.with_lock(fn(m) { m.get(peer) is Some(_) }) { continue }
+    let prep_err : Option[String] = match self.coding.ensure_pending_from_disk(w, data, key, engine.session_workspace(key), cmd) {
+      CodingPrepareState::Pending => continue
+      CodingPrepareState::Failed(msg) => {
+        self.coding.clear_failed(key)
+        Some(msg)
+      }
+      _ => None
+    }
+    let token = match rand::random_hex(w, 32) { Ok(s) => s; Err(_) => continue }
+    let begun = match engine.hub().begin_turn(key, require_auto_run = true) {
+      Ok(Some(b)) => b
+      _ => continue
+    }
+    let l = match engine.launch_data(begun) {
+      Ok(v) => v
+      Err(e) => {
+        let _ = engine.hub().finish_turn(key, begun.req.generation, begun.turn_token, station_tasks_core::TurnExecOutcome::CannotStart(e))
+        continue
+      }
+    }
+    let b = TaskBinding::{ workspace: if l.workspace == "" { fs::join(fs::join(data,"workspaces"),crypto::sha256_hex(l.session.to_bytes())) } else { l.workspace }, launch: l, token, cancel: AtomicInt::new(0), posted: AtomicInt::new(0), declared: AtomicInt::new(0) }
+    active.set(token, ClaimedTask::{ begun, binding: b, declared: None })
+    match prep_err {
+      Some(msg) => {
+        let _ = cmd.send(TasksRuntimeCmd::Finished(token, station_tasks_core::TurnExecOutcome::CannotStart("coding checkout failed: " + msg)))
+        continue
+      }
+      None => ()
+    }
+    self.bindings.with_lock(fn(m) { m.set(token, b) })
+    self.reap_prep_threads()
+    let overrides = self.test_overrides.with_lock(fn(v) { v })
+    let done = AtomicInt::new(0)
+    let pump_inbox = self.pump.inbox
+    let runner_stop = self.stop
+    let url = self.url
+    let prep_job = fn() {
+      station_sys::set_world(w)
+      let prepared = prepare_agent_launch(w, data, b, overrides)
+      if b.cancel.load() != 0 || runner_stop.load() != 0 {
+        let _ = cmd.send(TasksRuntimeCmd::Finished(b.token, station_tasks_core::TurnExecOutcome::Cancelled))
+      } else {
+        match prepared {
+          Ok(p) => {
+            let _ = pump_inbox.send(AgentWork::{ world: w, binding: b, data, url, commands: cmd, test_overrides: overrides, prepared: p })
+          }
+          Err(e) => {
+            let _ = cmd.send(TasksRuntimeCmd::Finished(b.token, station_tasks_core::TurnExecOutcome::CannotStart(e)))
+          }
+        }
+      }
+      done.store(1)
+    }
+    match thread::start(move prep_job) {
+      Ok(th) => {
+        self.prep_threads.with_lock(fn(list) { list.push(TrackedCallbackHandler::{ done, handle: th }) })
+      }
+      Err(e) => {
+        let _ = cmd.send(TasksRuntimeCmd::Finished(b.token, station_tasks_core::TurnExecOutcome::CannotStart("cannot start launch prep thread: " + e.to_string())))
+      }
+    }
+  }
+}
+
+fn TaskBinding::post(self : TaskBinding, posts : TaskOutboundBridge, args : json::JsonValue, files : Array[TaskFile] = []) -> Result[Int64, String] {
+  let l = self.launch
+  let text = json_get_str(args, "text").unwrap_or("").trim().to_string()
+  let fields = [
+    json::field("task", json::JsonValue::JStr(l.task)),
+    json::field("session", json::JsonValue::JStr(l.session)),
+    json::field("text", json::JsonValue::JStr(text)),
+    json::field("declared", json_get_field(args, "kind").unwrap_or(json::JsonValue::JNull)),
+  ]
+  if files.length()>0 { fields.push(json::field("files",task_file_json(files,false))) }
+  if (text != "" || files.length()>0) && !json_has_field(args, "cannot_start") { fields.push(json::field("answered_through_seq", json::JsonValue::JInt(l.through))) }
+  for k in ["milestones", "cannot_start", "turn_failed", "station_notice"] {
+    match json_get_field(args, k) { Some(v) => fields.push(json::field(k, v)); None => () }
+  }
+  posts.post_task(l.peer, fields, self.cancel,l.task,l.session,files)
+}
+
+fn send_notice(posts : TaskOutboundBridge, b : TaskBinding, start : Bool, cmd : Channel[TasksRuntimeCmd], out : station_tasks_core::TurnExecOutcome) -> Unit {
+  let is_no_result = match out {
+    station_tasks_core::TurnExecOutcome::Failed(why) => why.starts_with("no_result:")
+    _ => false
+  }
+  let text = if start {
+    "The station could not start the agent."
+  } else if is_no_result {
+    "The agent ended its turn without declaring a state."
+  } else {
+    "The agent turn failed."
+  }
+  let field = if start {
+    json::field("cannot_start", json::JsonValue::JObj([json::field("error", json::JsonValue::JStr(text))]))
+  } else if is_no_result {
+    json::field("turn_failed", json::JsonValue::JStr("no_result"))
+  } else {
+    json::field("turn_failed", json::JsonValue::JStr("other"))
+  }
+  let args = json::JsonValue::JObj([json::field("text", json::JsonValue::JStr(text)), field])
+  if b.launch.peer == "" {
+    let reply : Channel[Result[Option[String], String]] = Channel::new(1)
+    if cmd.send(TasksRuntimeCmd::Record(b.token, host_runtime::stringify_ecma_json(args), true, None, reply)) {
+      let _ = reply.recv()
+    }
+  } else {
+    match b.post(posts, args) {
+      Ok(n) => {
+        let reply : Channel[Result[Option[String], String]] = Channel::new(1)
+        if cmd.send(TasksRuntimeCmd::Record(b.token, host_runtime::stringify_ecma_json(args), true, Some(n), reply)) {
+          let _ = reply.recv()
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  let _ = cmd.send(TasksRuntimeCmd::Finished(b.token, out))
+}

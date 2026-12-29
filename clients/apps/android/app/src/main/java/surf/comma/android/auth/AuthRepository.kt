@@ -464,7 +464,7 @@ class AuthRepository internal constructor(
             form = if (error == null) form.copy(busy = false, problem = null) else form.copy(busy = false,
                 problem = when {
                     error.code == "invalid_challenge" || error.code == "challenge_expired" -> AuthProblem.INVALID_CODE
-                    attempt.linkingGoogle && error.code == "conflict" -> AuthProblem.GOOGLE_CONFLICT
+                    attempt.linkingGoogle && error.code == "provider_already_linked" -> AuthProblem.GOOGLE_CONFLICT
                     else -> problem(error)
                 },
                 verifyAtMillis = if (error.code == "rate_limited") deadline(error.retryAfterSeconds ?: 60) else 0)
@@ -508,7 +508,7 @@ class AuthRepository internal constructor(
                         else AuthProblem.EMAIL_UNAVAILABLE
                     "invalid_challenge", "challenge_expired", "unknown" -> AuthProblem.GOOGLE_REJECTED
                     "account_disabled" -> AuthProblem.ACCOUNT_DISABLED
-                    "conflict" -> AuthProblem.GOOGLE_CONFLICT
+                    "provider_already_linked" -> AuthProblem.GOOGLE_CONFLICT
                     // The Google button has no countdown of its own, so a rate limit reads as "try again later".
                     "rate_limited" -> AuthProblem.EMAIL_UNAVAILABLE
                     else -> problem(error)

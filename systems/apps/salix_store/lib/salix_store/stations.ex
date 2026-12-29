@@ -482,6 +482,7 @@ defmodule SalixStore.Stations do
                 index_through = NULL,
                 stats_epoch = NULL,
                 stats_through = NULL,
+                stats_row_count = NULL,
                 removed_at = COALESCE(removed_at, $3),
                 updated_at = $3
             WHERE tenant_id = $1 AND group_id = $2

@@ -11,25 +11,11 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 import { Button as AriaButton } from "react-aria-components";
 import { uiClock, type CancelUiTimer } from "../../clock";
-import {
-  cssTimeMs,
-  isReducedMotionEnabled,
-  motionDuration,
-  motionEasing,
-  spacing,
-  subscribeToReducedMotion,
-} from "../../tokens";
-import {
-  CheckIcon,
-  MediaDownloadIcon,
-  MediaExpandIcon,
-  PauseIcon,
-  PlayIcon,
-} from "../icons";
+import { cssTimeMs, motionDuration, motionEasing, spacing } from "../../tokens";
+import { CheckIcon, MediaDownloadIcon, MediaExpandIcon } from "../icons";
 import { Menu, MenuItem, MenuPopover, MenuTrigger } from "../menu";
 import {
   detectAppKeybindingPlatform,
@@ -46,8 +32,10 @@ import {
   mediaVolumeLevel,
   MediaVolumeControl,
 } from "./MediaVolumeControl";
+import { PlayPauseIcon } from "./PlayPauseIcon";
 import { useKeyboardFocusMotion } from "./useKeyboardFocusMotion";
 import { usePointerPressFeedback } from "./usePointerPressFeedback";
+import { usePrefersReducedMotion } from "./usePrefersReducedMotion";
 
 const playbackRates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 const maximumTransientPlayRetries = 2;
@@ -80,12 +68,18 @@ export interface MediaPlaybackController {
   handleDurationChange: ReactEventHandler<MediaElement>;
   handleEmptied: ReactEventHandler<MediaElement>;
   handleEnded: ReactEventHandler<MediaElement>;
+  handleError: ReactEventHandler<MediaElement>;
   handleLoadedMetadata: ReactEventHandler<MediaElement>;
   handlePause: ReactEventHandler<MediaElement>;
   handlePlay: ReactEventHandler<MediaElement>;
+  handlePlaying: ReactEventHandler<MediaElement>;
   handleRateChange: ReactEventHandler<MediaElement>;
   handleTimeUpdate: ReactEventHandler<MediaElement>;
+  handleWaiting: ReactEventHandler<MediaElement>;
+  /** It was asked to play and was not stopped since, whether or not it has the data to. */
   isPlaying: boolean;
+  /** It would play, but waits for data. */
+  isWaiting: boolean;
   pause: () => void;
   playbackRate: number;
   setCurrentTime: (value: number) => void;
@@ -101,7 +95,11 @@ export interface ChatPanelMediaPlayerProps {
   controller: MediaPlaybackController;
   downloadController?: ChatPanelMediaDownloadController;
   kind: "audio" | "video";
+  /** What it plays, read out in place of the kind's name. */
+  label?: string | undefined;
   onExpand?: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  /** There is nothing to play yet: Play shows the loading ring, and nothing takes a press. */
+  pending?: boolean;
   tone?: MediaTone;
 }
 
@@ -110,15 +108,6 @@ const clamp = (value: number, minimum: number, maximum: number) =>
 
 const normalizeMediaDuration = (value: number | undefined) =>
   value !== undefined && Number.isFinite(value) && value >= 0 ? value : undefined;
-
-const getReducedMotionServerSnapshot = () => false;
-
-const usePrefersReducedMotion = () =>
-  useSyncExternalStore(
-    subscribeToReducedMotion,
-    isReducedMotionEnabled,
-    getReducedMotionServerSnapshot
-  );
 
 export const formatMediaTime = (seconds: number | undefined) => {
   if (seconds === undefined) return "--:--";
@@ -169,6 +158,7 @@ export const useMediaPlaybackController = ({
   );
   const [duration, setDuration] = useState(durationFallback);
   const [isPlaying, setIsPlaying] = useState(defaultPlaying);
+  const [isWaiting, setIsWaiting] = useState(defaultPlaying);
   const [playbackRate, setPlaybackRateState] = useState(1);
   const [volume, setVolumeState] = useState(1);
   const mediaElementRef = useRef<MediaElement | null>(null);
@@ -220,6 +210,8 @@ export const useMediaPlaybackController = ({
     const nextIsPlaying = phase !== "paused";
     latestStateRef.current.isPlaying = nextIsPlaying;
     setIsPlaying(nextIsPlaying);
+    // Playing may still be waiting: only the element's own word ends that.
+    if (phase !== "playing") setIsWaiting(phase === "requesting");
   }, []);
 
   const requestPlay = useCallback(
@@ -271,6 +263,7 @@ export const useMediaPlaybackController = ({
           if (playRequestGenerationRef.current === requestGeneration) {
             transientPlayRetryCountRef.current = 0;
             setPlaybackPhase("playing");
+            setIsWaiting(false);
           }
         })
         .catch((error: unknown) => {
@@ -393,6 +386,8 @@ export const useMediaPlaybackController = ({
     },
     [invalidatePlayRequests, setPlaybackPhase]
   );
+
+  const pause = useCallback(() => pausePlayback(), [pausePlayback]);
 
   const beginScrubbing = useCallback(() => {
     if (isScrubbingRef.current) return;
@@ -558,6 +553,11 @@ export const useMediaPlaybackController = ({
       setCurrentTimeState(endedAt);
       setPlaybackPhase("paused");
     },
+    handleError: (event) => {
+      // Nothing more comes from it: it neither plays nor waits.
+      if (event.currentTarget === mediaElementRef.current)
+        pausePlayback(event.currentTarget);
+    },
     handleLoadedMetadata: (event) => {
       const element = event.currentTarget;
       if (element !== mediaElementRef.current) return;
@@ -603,6 +603,9 @@ export const useMediaPlaybackController = ({
       }
       setPlaybackPhase("playing");
     },
+    handlePlaying: (event) => {
+      if (event.currentTarget === mediaElementRef.current) setIsWaiting(false);
+    },
     handleRateChange: (event) => {
       if (event.currentTarget !== mediaElementRef.current) return;
       const nextPlaybackRate = event.currentTarget.playbackRate;
@@ -619,8 +622,13 @@ export const useMediaPlaybackController = ({
         setCurrentTimeState(event.currentTarget.currentTime);
       }
     },
+    handleWaiting: (event) => {
+      if (event.currentTarget !== mediaElementRef.current) return;
+      if (desiredPlayingRef.current) setIsWaiting(true);
+    },
     isPlaying,
-    pause: () => pausePlayback(),
+    isWaiting,
+    pause,
     playbackRate,
     setCurrentTime,
     setPlaybackRate,
@@ -659,21 +667,6 @@ const useInstantInteractionMotion = () => {
 
   return { instant, run };
 };
-
-const PlayPauseIcon = ({ isPlaying }: { isPlaying: boolean }) => (
-  <span
-    aria-hidden="true"
-    className="t-icon-swap size-2xl"
-    data-state={isPlaying ? "b" : "a"}
-  >
-    <span className="t-icon inline-flex size-2xl" data-icon="a">
-      <PlayIcon className="size-2xl" />
-    </span>
-    <span className="t-icon inline-flex size-2xl" data-icon="b">
-      <PauseIcon className="size-2xl" />
-    </span>
-  </span>
-);
 
 const PlaybackRateValue = ({ animate, rate }: { animate: boolean; rate: number }) => {
   const label = formatPlaybackRate(rate);
@@ -765,7 +758,9 @@ export const ChatPanelMediaPlayer = ({
   controller,
   downloadController,
   kind,
+  label,
   onExpand,
+  pending = false,
   tone = "light",
 }: ChatPanelMediaPlayerProps) => {
   const { instant, run } = useInstantInteractionMotion();
@@ -980,7 +975,8 @@ export const ChatPanelMediaPlayer = ({
   return (
     // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Shortcut keys bubble from focusable controls inside this playback group.
     <fieldset
-      aria-label={`${mediaLabel} playback controls`}
+      aria-busy={pending || undefined}
+      aria-label={label ?? `${mediaLabel} playback controls`}
       className="chat-panel-media-player @container"
       data-controls-pinned={controlsPinned ? "true" : "false"}
       data-instant-motion={instant ? "true" : "false"}
@@ -988,15 +984,22 @@ export const ChatPanelMediaPlayer = ({
       data-playing={controller.isPlaying ? "true" : "false"}
       data-rate-popover-present={ratePopoverPresent ? "true" : "false"}
       data-tone={tone}
+      disabled={pending}
       {...keyboardFocusMotion}
       onKeyDown={handlePlayerKeyDown}
     >
-      <div className="chat-panel-media-controls @max-xs:gap-xs @max-xs:px-md">
+      <div
+        className={cx(
+          "chat-panel-media-controls @max-xs:px-md",
+          kind === "audio" ? "@max-xs:gap-md" : "@max-xs:gap-xs"
+        )}
+      >
         <MediaControlTooltip
           content={controller.isPlaying ? "Pause" : "Play"}
           shortcut={mediaControlShortcuts.play}
         >
           <button
+            aria-busy={pending || undefined}
             aria-keyshortcuts="Space"
             aria-label={controller.isPlaying ? `Pause ${kind}` : `Play ${kind}`}
             className={mediaControlClassName}
@@ -1006,7 +1009,11 @@ export const ChatPanelMediaPlayer = ({
             }
             type="button"
           >
-            <PlayPauseIcon isPlaying={controller.isPlaying} />
+            <PlayPauseIcon
+              isPlaying={controller.isPlaying}
+              isWaiting={controller.isWaiting}
+              pending={pending}
+            />
           </button>
         </MediaControlTooltip>
         <MediaVolumeControl
@@ -1172,7 +1179,12 @@ export const ChatPanelMediaPlayer = ({
           <ChatPanelMediaDownloadControl
             buttonClassName={mediaControlClassName}
             controller={downloadController}
-            icon={<MediaDownloadIcon className="size-2xl" />}
+            // Its glyph fills its box more than the ones beside it in a sound's bar.
+            icon={
+              <MediaDownloadIcon
+                className={kind === "audio" ? "size-4.5" : "size-2xl"}
+              />
+            }
             kind={kind}
           />
         ) : null}

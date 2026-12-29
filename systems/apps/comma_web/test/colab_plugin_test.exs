@@ -631,6 +631,45 @@ defmodule CommaWeb.ColabPluginTest do
              Account.get_group_install_state(tenant_id, group_id)
   end
 
+  test "ColabInstallReconciler backs off on DB unavailability and resets on recovery" do
+    live = SalixStore.Repo.get_dynamic_repo()
+
+    down =
+      start_supervised!(
+        {SalixStore.Repo,
+         name: nil, port: 1, pool_size: 1, queue_target: 1, queue_interval: 1, log: false},
+        id: :colab_reconciler_unreachable_repo
+      )
+
+    {:ok, state, {:continue, :startup_sweep}} =
+      CommaWeb.ColabInstallReconciler.init(
+        interval_ms: 30_000,
+        max_backoff_ms: 300_000,
+        limit: 16
+      )
+
+    SalixStore.Repo.put_dynamic_repo(down)
+
+    try do
+      {:noreply, state_after_err_1} =
+        CommaWeb.ColabInstallReconciler.handle_info(:sweep, state)
+
+      assert state_after_err_1.consecutive_errors == 1
+
+      {:noreply, state_after_err_2} =
+        CommaWeb.ColabInstallReconciler.handle_info(:sweep, state_after_err_1)
+
+      assert state_after_err_2.consecutive_errors == 2
+    after
+      SalixStore.Repo.put_dynamic_repo(live)
+    end
+
+    {:noreply, state_recovered} =
+      CommaWeb.ColabInstallReconciler.handle_info(:sweep, %{state | consecutive_errors: 2})
+
+    assert state_recovered.consecutive_errors == 0
+  end
+
   test "maps missing_colaboratory_scope retry message, 503 platform_unavailable, and 409 already_connected",
        ctx do
     wid = ctx.workspace["id"]

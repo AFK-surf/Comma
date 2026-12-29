@@ -35,6 +35,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -104,6 +105,9 @@ export interface FloatingToolbarProps {
   isBusy?: boolean | undefined;
   /** Monotonic token incremented when an external trigger (e.g. context menu) opens Quick edit. */
   quickEditRequestToken?: number | undefined;
+  /** Called when Quick Edit closes via Escape or submit so the panel can reclaim keyboard focus. */
+  onQuickEditClose?: (() => void) | undefined;
+  portalScopeId?: string | undefined;
   outerRef?: RefObject<HTMLDivElement | null> | undefined;
   onBarWidthChange?: ((width: number) => void) | undefined;
   onEditAction: (action: WhiteboardEditAction, prompt?: string) => void;
@@ -208,6 +212,8 @@ export const FloatingToolbar = memo(function FloatingToolbar({
   canSendToChat = true,
   isBusy = false,
   quickEditRequestToken,
+  onQuickEditClose,
+  portalScopeId,
   outerRef,
   onBarWidthChange,
   onEditAction,
@@ -273,13 +279,27 @@ export const FloatingToolbar = memo(function FloatingToolbar({
     }
   }, [quickEditRequestToken]);
 
+  const closeQuickEdit = (restoreFocus: boolean) => {
+    setQuickEditOpen(false);
+    if (restoreFocus) onQuickEditClose?.();
+  };
+
+  const handleQuickEditKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.key === "Escape") {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeQuickEdit(true);
+    }
+  };
+
   const handleQuickEditSubmit = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = prompt.trim();
     if (!trimmed) return;
     onEditAction("quick_edit", trimmed);
     setPrompt("");
-    setQuickEditOpen(false);
+    closeQuickEdit(true);
   };
 
   const { left: clampedLeft, top: clampedTop } = computeFloatingToolbarPosition(
@@ -396,7 +416,11 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                   data-testid="whiteboard-action-more"
                 />
               </Tooltip>
-              <MenuPopover placement="bottom end" offset={8}>
+              <MenuPopover
+                placement="bottom end"
+                offset={8}
+                data-whiteboard-portal={portalScopeId}
+              >
                 <Menu
                   aria-label={messages.whiteboard_more_actions()}
                   className={menuCompactClasses}
@@ -461,6 +485,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
         <form
           className={`absolute left-1/2 flex w-80 max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-xs rounded-xl p-xs group-data-[quick-edit=above]:bottom-full group-data-[quick-edit=above]:mb-md group-data-[quick-edit=below]:top-full group-data-[quick-edit=below]:mt-md ${whiteboardFloatingSurfaceClasses} ${whiteboardRaisedShadowClasses}`}
           data-testid="whiteboard-quick-edit-form"
+          data-whiteboard-quick-edit="true"
           onSubmit={handleQuickEditSubmit}
         >
           <input
@@ -468,17 +493,13 @@ export const FloatingToolbar = memo(function FloatingToolbar({
             type="text"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                setQuickEditOpen(false);
-              }
-            }}
+            onKeyDown={handleQuickEditKeyDown}
             placeholder={messages.whiteboard_quick_edit_placeholder()}
             className="h-8 min-w-0 flex-1 rounded-lg bg-transparent px-md text-sm text-primary outline-none placeholder:text-placeholder"
           />
           <Button
             type="submit"
+            onKeyDown={handleQuickEditKeyDown}
             hierarchy="primary-gray"
             size="normal"
             className="rounded-lg"

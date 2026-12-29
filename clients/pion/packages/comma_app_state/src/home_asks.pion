@@ -1,0 +1,138 @@
+// The widgets asked for whose page is not there yet, as this device keeps them (`home/spaces/askedWidgets.ts`): each at
+// its place among its Space's others, so a window opened again shows them where they stood and still takes their pages.
+// The server has none of them until its page comes.
+
+import "json"
+
+///|
+/// The widgets asked for in each Home: a JSON object of its key -> its list.
+pub let home_asked_pref : String = "homeAskedWidgets"
+
+// (as many Homes keep theirs, the one shown last first)
+let asked_homes : Int = 8
+
+fn ha_text(v : json::Json, key : String) -> String {
+  match v.get(key) { Some(json::Json::Str(s)) => s; _ => "" }
+}
+
+fn ha_number(v : json::Json, key : String) -> Int64 {
+  match v.get(key) { Some(json::Json::Int(i)) => i; _ => 0L }
+}
+
+fn ha_all(raw : String) -> Array[(String, json::Json)] {
+  let out : Array[(String, json::Json)] = []
+  if raw == "" {
+    return out
+  }
+  match json::parse(raw) {
+    Ok(json::Json::Object(o)) => {
+      for key in o.keys() {
+        out.push((key, o.get(key).unwrap_or(json::Json::Null)))
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// The widgets of `l` still being made, each with how many of its Space's stand before it, as they are kept.
+fn asked_json(l : HomeLayout) -> json::Json {
+  let count : Map[String, Int] = Map::new()
+  let out : Array[json::Json] = []
+  for w in l.widgets {
+    if w.removed_ms != 0L {
+      continue
+    }
+    let at = count.get(w.space).unwrap_or(0)
+    count.set(w.space, at + 1)
+    match w.asked {
+      Some(a) if w.making() =>
+        out.push(json::Json::obj([
+          ("at", json::Json::Int(at.to_int64())),
+          ("id", json::Json::Str(w.id)),
+          ("space", json::Json::Str(w.space)),
+          ("size", json::Json::Str(if w.size == WidgetSize::Regular { "regular" } else { "large" })),
+          ("title", json::Json::Str(w.title)),
+          ("source", json::Json::Str(w.source)),
+          ("text", json::Json::Str(a.text)),
+          ("sent", json::Json::Str(a.sent)),
+          ("asked_at", json::Json::Int(a.at_ms)),
+          ("failed", json::Json::Bool(a.failed)),
+          ("thread", json::Json::Str(a.thread)),
+        ]))
+      _ => ()
+    }
+  }
+  json::Json::Array(out)
+}
+
+///|
+/// `raw`, with the widgets of `l` still being made in place of what it had of that Home.
+fn asked_kept(raw : String, l : HomeLayout) -> String {
+  let mine = asked_json(l)
+  let out : Array[(String, json::Json)] = []
+  if !(mine is json::Json::Array(xs) && xs.length() == 0) {
+    out.push((l.key, mine))
+  }
+  for kv in ha_all(raw) {
+    if kv.0 != l.key && out.length() < asked_homes {
+      out.push(kv)
+    }
+  }
+  if out.length() == 0 { "" } else { json_text(json::Json::obj(out)) }
+}
+
+///|
+/// `kept` with the widgets `raw` says were being made in it, each where it stood; one whose Space is gone stands in the
+/// first.
+fn with_asked(kept : HomeLayout, raw : String) -> HomeLayout {
+  let widgets = kept.widgets.copy()
+  for kv in ha_all(raw) {
+    let list = match kv.1 {
+      json::Json::Array(xs) if kv.0 == kept.key => xs
+      _ => continue
+    }
+    for x in list {
+      let id = ha_text(x, "id")
+      let sent = ha_text(x, "sent")
+      if id == "" || sent == "" || widget_at(widgets, id) >= 0 || widgets.length() >= home_space_limit * home_space_widget_limit {
+        continue
+      }
+      let space = if space_at(kept.spaces, ha_text(x, "space")) >= 0 { ha_text(x, "space") } else { kept.home().id }
+      let thread = ha_text(x, "thread")
+      if ha_text(x, "needs") != "" {
+        continue
+      }
+      let asked = HomeWidgetAsk::{
+        text: ha_text(x, "text"),
+        sent,
+        at_ms: ha_number(x, "asked_at"),
+        failed: x.get("failed") is Some(json::Json::Bool(true)),
+        thread: if thread == "" { "home" } else { thread },
+      }
+      let size = if ha_text(x, "size") == "regular" { WidgetSize::Regular } else { WidgetSize::Large }
+      let w = HomeWidget::{ ..HomeWidget::new(id, space, HomeWidgetKind::HomePage, size, title=ha_text(x, "title")), asked: Some(asked), source: ha_text(x, "source"), kept: true }
+      let mut before = ha_number(x, "at").to_int()
+      let mut at = 0
+      let mut end = -1
+      while at < widgets.length() {
+        if widgets[at].stands(space) {
+          if before == 0 {
+            break
+          }
+          before -= 1
+          end = at + 1
+        }
+        at += 1
+      }
+      let mut to = if at < widgets.length() { at } else if end >= 0 { end } else { widgets.length() }
+      // (never between two that stand side by side)
+      while to < widgets.length() && widgets[to].space == space && widgets[to].beside {
+        to += 1
+      }
+      widgets.insert(to, w)
+    }
+  }
+  if widgets.length() == kept.widgets.length() { kept } else { HomeLayout::{ ..kept, widgets } }
+}

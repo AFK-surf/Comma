@@ -4,7 +4,7 @@ defmodule CommaWeb.ClientRelaySocket do
   a relay between a member's device and the Workspace's
   stations, as `SalixWeb.StationRelay` is between stations. The device asks for
   a one-minute, single-use ticket with its session
-  (`POST /v1/comma/workspaces/:id/station-relay`, `Comma.Stations.relay_ticket/3`);
+  (`POST /v1/comma/workspaces/:id/station-relay`, `Comma.Stations.relay_ticket/4`);
   a ticket that does not redeem gets HTTP 401 before the upgrade.
 
   On connect the socket sends `{"type":"challenge","challenge"}`. The device
@@ -20,12 +20,17 @@ defmodule CommaWeb.ClientRelaySocket do
   Group (checked every minute), 4008 silent for three minutes, 4010 the socket
   is an hour old (the device asks for another ticket). The registration lives
   with the socket.
+
+  `comma.product.client_relay.sessions.total` counts a refused ticket, a
+  registration, and one end for each socket that opened. The client it names is
+  the one that asked for the ticket, never what the socket's URL says.
   """
   @behaviour WebSock
 
   import Plug.Conn
 
   alias Comma.Stations
+  alias CommaProduct.Telemetry
   alias SalixWeb.StationRelay
 
   @check_ms 60_000
@@ -55,9 +60,11 @@ defmodule CommaWeb.ClientRelaySocket do
         reply(conn, 426, error)
 
       {:error, :stations_unavailable} ->
+        Telemetry.emit_client_relay_session(%{}, "unavailable")
         reply(conn, 503, "stations_unavailable")
 
       {:error, _} ->
+        Telemetry.emit_client_relay_session(%{}, "invalid_ticket")
         reply(conn, 401, "invalid_ticket")
     end
   end
@@ -80,7 +87,7 @@ defmodule CommaWeb.ClientRelaySocket do
     SystemsClock.send_after(self(), :lifetime, @lifetime_ms)
 
     state =
-      Map.merge(member, %{challenge: challenge, relay: nil, last_heard: now_ms()})
+      Map.merge(member, %{challenge: challenge, relay: nil, last_heard: now_ms(), ending: nil})
 
     {:push, {:text, Jason.encode!(%{"type" => "challenge", "challenge" => challenge})}, state}
   end
@@ -98,10 +105,11 @@ defmodule CommaWeb.ClientRelaySocket do
              params,
              {state.tenant_id, state.group_id}
            ) do
+      count(state, "registered")
       {:push, {:text, Jason.encode!(%{"type" => "registered"})}, %{heard(state) | relay: relay}}
     else
       {:error, :relay_registration_refused} ->
-        {:stop, :normal, {4003, "registration_refused"}, state}
+        stop(4003, "registration_refused", "registration_refused", state)
 
       _ ->
         {:ok, heard(state)}
@@ -124,10 +132,10 @@ defmodule CommaWeb.ClientRelaySocket do
   def handle_info(:check, state) do
     cond do
       not Stations.relay_member?(state) ->
-        {:stop, :normal, {4004, "not_a_member"}, state}
+        stop(4004, "not_a_member", "closed_not_member", state)
 
       now_ms() - state.last_heard > @silent_ms ->
-        {:stop, :normal, {4008, "silent"}, state}
+        stop(4008, "silent", "closed_silent", state)
 
       true ->
         SystemsClock.send_after(self(), :check, @check_ms)
@@ -135,12 +143,32 @@ defmodule CommaWeb.ClientRelaySocket do
     end
   end
 
-  def handle_info(:lifetime, state), do: {:stop, :normal, {4010, "renew"}, state}
+  def handle_info(:lifetime, state), do: stop(4010, "renew", "closed_renew", state)
 
   def handle_info(_message, state), do: {:ok, state}
 
   @impl WebSock
-  def terminate(_reason, _state), do: :ok
+  def terminate(reason, state), do: count(state, state.ending || ending(reason))
+
+  # The socket's end is counted once, in `terminate/2`, whoever closed it.
+  defp stop(code, detail, ending, state),
+    do: {:stop, :normal, {code, detail}, %{state | ending: ending}}
+
+  # The connection is lost without a close frame. Bandit names a frame it refuses
+  # with an atom too (`:client_frame_without_mask`): that is not the peer closing.
+  @lost_connection ~w(
+    closed econnreset enetreset econnaborted epipe enotconn etimedout ehostunreach enetunreach
+  )a
+
+  defp ending(:remote), do: "closed_peer"
+  defp ending({:error, reason}) when reason in @lost_connection, do: "closed_peer"
+  # The server's own read timeout: nothing came from the device.
+  defp ending(:timeout), do: "closed_silent"
+  # The server stops, or refuses a frame.
+  defp ending(_reason), do: "other"
+
+  defp count(state, outcome),
+    do: Telemetry.emit_client_relay_session(Map.take(state, [:variant, :platform]), outcome)
 
   defp heard(state), do: %{state | last_heard: now_ms()}
 

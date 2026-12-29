@@ -27,10 +27,15 @@ afterEach(() => {
   analytics.capture.mockReset();
 });
 
-/** The category as Settings renders it: its rows through the shared panel. */
+/** Render the category's settings panel and overlay. */
 function UsageBilling() {
   const category = useUsageBillingCategory(true);
-  return <SettingsPanel sections={[...category.sections]} title={category.label} />;
+  return (
+    <>
+      <SettingsPanel sections={[...category.sections]} title={category.label} />
+      {category.overlay}
+    </>
+  );
 }
 
 type Summary = ReturnType<typeof billingSummary>;
@@ -138,14 +143,19 @@ describe("useUsageBillingCategory", () => {
       )
     );
     expect(await screen.findByText("12")).toBeVisible();
-    expect(screen.getByText("4,500")).toBeVisible();
-    expect(
-      screen.getByText(/For cloud sandboxes and storage only, not hosted models/)
-    ).toBeVisible();
+    expect(screen.queryByText(/4,500 credits/)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "View details" }));
+    const details = within(
+      await screen.findByRole("dialog", { name: "Credit balance details" })
+    );
+    expect(details.getByText("Cloud sandboxes and storage")).toBeVisible();
+    expect(details.getByText(/^4,500 credits/)).toBeVisible();
     act(() =>
       page.core.emit("billing", ready(billingSummary({ current_credits: 12_000 })))
     );
-    await waitFor(() => expect(screen.queryByText("4,500")).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(details.queryByText("Cloud sandboxes and storage")).not.toBeInTheDocument()
+    );
   });
 
   it("says billing is unavailable when the core could read nothing, and reads again on entering", async () => {
@@ -309,7 +319,7 @@ describe("useUsageBillingCategory", () => {
     expect(await screen.findByText("712")).toBeVisible();
   });
 
-  it("lists plans and packs as rows of the page and redeems a code", async () => {
+  it("lists subscription plans, opens the pack picker, and redeems a code", async () => {
     const page = renderUsageBilling(
       ready(billingSummary({ current_credits: 12_000 }), [
         valuePlan,
@@ -321,7 +331,7 @@ describe("useUsageBillingCategory", () => {
     );
 
     expect(await screen.findByText("12")).toBeInTheDocument();
-    expect(screen.getByText("Personal · Current balance")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Credits balance" })).toBeVisible();
 
     expect(screen.getByRole("heading", { name: "Subscription plans" })).toBeVisible();
     expect(screen.getByText("Comma Value")).toBeInTheDocument();
@@ -335,14 +345,17 @@ describe("useUsageBillingCategory", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Subscribe" })).toBeInTheDocument();
 
-    // A credit pack is a settings row of its own in the Buy credits card.
     expect(screen.getByRole("heading", { name: "Buy credits" })).toBeVisible();
-    const pack = screen.getByText("700 credits").closest("[data-setting-id]");
-    expect(pack).toHaveAttribute("data-setting-id", "billing.packs.comma_topup_700");
-    expect(
-      screen.getByText(/One-time · 700 credits · Estimated expiry/)
-    ).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "$9.00" }));
+    await userEvent.click(screen.getByRole("button", { name: "View credit packs" }));
+    const packs = within(
+      await screen.findByRole("dialog", { name: "View credit packs" })
+    );
+    expect(packs.getByRole("button", { name: "$9.00 · 700 credits" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    expect(packs.getByText(/Estimated expiry:/)).toBeVisible();
+    await userEvent.click(packs.getByRole("button", { name: "Pay $9.00" }));
     await waitFor(() => {
       expect(page.named("billing.checkout")).toEqual([
         {
@@ -354,7 +367,9 @@ describe("useUsageBillingCategory", () => {
     });
 
     // Redeeming has a section of its own.
-    expect(screen.getByRole("heading", { name: "Redeem credits" })).toBeVisible();
+    expect(
+      await screen.findByRole("heading", { name: "Redeem credits" })
+    ).toBeVisible();
     const codeInput = screen.getByPlaceholderText("Enter redeem code");
     await userEvent.type(codeInput, " AB ");
     expect(screen.getByRole("button", { name: "Redeem" })).toBeDisabled();
@@ -455,7 +470,7 @@ describe("useUsageBillingCategory", () => {
     expect(
       screen.queryByRole("button", { name: "Current plan" })
     ).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Upgrade to Comma Pro" }));
+    await userEvent.click(screen.getByRole("button", { name: "Change plan" }));
 
     expect(
       await screen.findByRole("dialog", { name: "Confirm plan change" })
@@ -568,7 +583,7 @@ describe("useUsageBillingCategory", () => {
     );
   });
 
-  it("measures active grants and separates credit expiry from billing status", async () => {
+  it("shows subscription credit expiry in balance details and keeps billing status on the page", async () => {
     renderUsageBilling(
       ready(
         {
@@ -594,22 +609,20 @@ describe("useUsageBillingCategory", () => {
             },
           ],
         } as unknown as Summary,
-        [valuePlan],
-        { percent: 60, total: 20_000_000 }
+        [valuePlan]
       )
     );
 
-    const bar = await screen.findByRole("progressbar", {
-      name: "Credits remaining",
-    });
-    expect(bar).toHaveAttribute("value", "60");
-    expect(screen.getByText("60% left")).toBeVisible();
-    expect(
-      screen.getByText(
-        "Personal · 20,000 original credits across active grants · Subscription credits expire Oct 1, 2026"
-      )
-    ).toBeVisible();
+    expect(await screen.findByText("12,000")).toBeVisible();
     expect(screen.getByText("$20.00 / month · Active")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "View details" }));
+    const details = within(
+      await screen.findByRole("dialog", { name: "Credit balance details" })
+    );
+    expect(details.getByText("Subscription credits")).toBeVisible();
+    expect(
+      details.getByText("12,000 credits · Subscription credits expire Oct 1, 2026")
+    ).toBeVisible();
   });
 });
 

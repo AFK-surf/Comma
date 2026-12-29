@@ -58,18 +58,19 @@ fn attend_run(route : comma_app_state::Route, over~ : (view::View) -> Unit = fn(
   AttendRun::{ app, b, t, reads, refuse, came: 0 }
 }
 
-// (a new reply from the Router; its id)
+// (a new reply from the Router; its id — takes baseline before pushing so any premature MarkHomeRead is caught)
 fn AttendRun::reply(self : AttendRun) -> String {
   self.came = self.came + 1
   let id = "m-new-" + self.came.to_string()
+  let before = self.reads.length()
   debug_assert(self.app.host.stream_push("/v1/comma/groups/g_demo/conversations/r-demo/events", "data: {\"type\":\"message\",\"message\":{\"message_id\":\"" + id + "\",\"seq\":" + (100 + self.came).to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"News " + self.came.to_string() + "\"}]}}\n\n"), "pushed")
   self.app.settle()
   self.b.sync()
   self.t.run_shown(300.0)
   debug_assert(self.t.find_last("News " + self.came.to_string()) is Some(_) || self.b.model.settings.untracked() != None, "the reply is on screen")
-  self.reads.clear()
   self.t.run_shown(300.0)
-  debug_assert(self.reads.length() == 0, "left alone it stays unread")
+  debug_assert(self.reads.length() == before, "left alone it stays unread (no premature MarkHomeRead), got \{self.reads.length() - before} new reads")
+  self.reads.clear()
   id
 }
 

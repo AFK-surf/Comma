@@ -17,6 +17,8 @@ export type ForwardPreview = {
 
 // As the server cuts them (`Comma.CollaborationForwards.clean/2`).
 const COMMA_FENCE = /(```|~~~)comma:[\s\S]*?(?:\1|$(?![\s\S]))/gu;
+const HOME_WIDGET_ATTACHED_BLOCK =
+  /(?:^|\r?\n)Attached text from home_widget:[ \t]*\r?\n(?:>[^\n]*(?:\r?\n|$))+/gu;
 const FILE_LINE = /^- .+ \((?:workspace file|local path): .+\)[ \t]*$/gmu;
 const INTERNAL_LINK = /\[([^\]\n]*)\]\((?:comma:|\/)[^)\s]*\)/gu;
 const COMMA_URI = /<?\bcomma:[^\s)\]>]*>?/gu;
@@ -35,6 +37,7 @@ const basename = (path: string) =>
 export function forwardedText(text: string): string {
   return text
     .replace(COMMA_FENCE, "")
+    .replace(HOME_WIDGET_ATTACHED_BLOCK, "\n")
     .replace(FILE_LINE, "")
     .replace(INTERNAL_LINK, "$1")
     .replace(COMMA_URI, "")

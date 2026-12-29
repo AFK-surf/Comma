@@ -1,0 +1,50 @@
+// Invar's update helper: each command is `updater_cli`'s, whose README says what it does. Invar's host runs them; a
+// drill signs its feed with `sign-manifest`. (No `make-delta`: Comma's feed carries whole archives.)
+
+import "updater_cli"
+import "updater_sys"
+
+fn main() -> Unit {
+  let args = updater_sys::argv()
+  if args.length() < 2 {
+    updater_sys::write_stderr(updater_cli::usage_line() + "\n")
+    updater_sys::exit_process(2)
+  }
+  let cmd = args[1]
+  let sub : Array[String] = []
+  for i in 2..<args.length() {
+    sub.push(args[i])
+  }
+  let rc = if cmd == "--version" || cmd == "version" {
+    updater_sys::write_stdout(updater_cli::version_line() + "\n")
+    0
+  } else if cmd == "verify-manifest" {
+    updater_cli::cmd_verify_manifest(sub)
+  } else if cmd == "stage" {
+    updater_cli::cmd_stage(sub)
+  } else if cmd == "stage-slot" {
+    updater_cli::cmd_stage_slot(sub)
+  } else if cmd == "apply-mac" {
+    updater_cli::cmd_apply_mac(sub)
+  } else if cmd == "apply-win" {
+    updater_cli::cmd_apply_win(sub)
+  } else if cmd == "launch-slot" {
+    updater_cli::cmd_launch_slot(sub)
+  } else if cmd == "commit-health" {
+    updater_cli::cmd_commit_health(sub)
+  } else if cmd == "migration-barrier" {
+    updater_cli::cmd_migration_barrier(sub)
+  } else if cmd == "managed-env" {
+    updater_cli::cmd_managed_env(sub)
+  } else if cmd == "recover" {
+    updater_cli::cmd_recover(sub)
+  } else if cmd == "sign-manifest" {
+    updater_cli::cmd_sign_manifest(sub)
+  } else {
+    updater_sys::write_stderr("unknown command: " + cmd + "\n" + updater_cli::usage_line() + "\n")
+    2
+  }
+  if rc != 0 {
+    updater_sys::exit_process(rc)
+  }
+}

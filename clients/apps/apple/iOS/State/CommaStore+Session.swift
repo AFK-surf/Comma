@@ -62,7 +62,8 @@ enum SignInProblem: Equatable {
         case "network_unavailable", "session_probe_unavailable": self = .network
         case "account_disabled": self = .accountDisabled
         case "credential_store_unavailable", "credential_store_unreadable", "credential_mutation_uncertain": self = .storage
-        case "conflict": self = apple ? .appleLinked : google ? .googleLinked : .server
+        case "provider_already_linked": self = apple ? .appleLinked : google ? .googleLinked : .server
+        case "conflict": self = .server
         default: self = .server
         }
     }
@@ -75,8 +76,8 @@ enum SignInProblem: Equatable {
         case .network: String(localized: "You’re offline. Check your connection and try again.")
         case .accountDisabled: String(localized: "This account is disabled.")
         case .storage: String(localized: "Comma could not keep your sign-in on this iPhone.")
-        case .appleLinked: String(localized: "This Apple ID is already linked to another account.")
-        case .googleLinked: String(localized: "This Google account is already linked to another account.")
+        case .appleLinked: String(localized: "Couldn’t sign in with this Apple ID. Sign in with email instead.")
+        case .googleLinked: String(localized: "Couldn’t sign in with this Google account. Sign in with email instead.")
         case .server: String(localized: "Something went wrong. Try again.")
         }
     }
@@ -100,6 +101,13 @@ extension CommaStore {
             return nil
         }()
         if next.phase == "initializing" && shown == nil && !initialized { return }
+        if next.phase == "signed_in" || next.phase == "signed_out" || next.phase == "authenticating", let videoCovers {
+            var kept = Set(next.kept.map(\.id))
+            if let active = shown?.user.id { kept.insert(active) }
+            videoCoverRetainGeneration += 1
+            let generation = videoCoverRetainGeneration
+            Task(priority: .userInitiated) { await videoCovers.retainAccounts(kept, generation: generation) }
+        }
         if shown?.id != session?.id || shown?.user.id != session?.user.id {
             let accountChanged = shown?.user.id != session?.user.id || shown == nil
             if session != nil && accountChanged {
@@ -121,7 +129,20 @@ extension CommaStore {
         } else if shown == nil {
             connected = nil
         }
+        let wasInitialized = initialized
         initialized = true
+        if !wasInitialized {
+            let shouldRecover = needsForegroundRecovery && foreground && next.phase == "indeterminate" && !foregroundRecoveryAttempted
+            needsForegroundRecovery = false
+            if shouldRecover {
+                foregroundRecoveryAttempted = true
+                foregroundRecoveryTask?.cancel()
+                foregroundRecoveryTask = Task { [weak self] in
+                    guard let self, !Task.isCancelled, self.foreground, self.lifecycle?.phase == "indeterminate" else { return }
+                    await self.retrySession()
+                }
+            }
+        }
     }
 
     /// An Apple ID that signed this session in and was revoked since ends the session.
@@ -138,16 +159,21 @@ extension CommaStore {
 
     /// Emails a sign-in code: nil once it is sent, else why not.
     func requestEmailCode(email: String) async -> SignInProblem? {
+        guard !loading else { return nil }
+        if lifecycle?.phase == "indeterminate" || sessionProblem != nil { return nil }
         guard let expected = absence() else { return .server }
         if let resendAt, resendAt > Date() { return .rateLimited }
         loading = true
         defer { loading = false }
         let result = await SessionOperation.run(core, "session.email.request", ["email": email, "expected": expected])
         if let code = result.code {
+            if sessionProblem != nil || lifecycle?.phase == "indeterminate" { return nil }
+            let problem = SignInProblem(code: code)
+            if problem == .storage { return nil }
             if code == "rate_limited" || code == "provider_unavailable" {
                 resendAt = Date().addingTimeInterval(TimeInterval(result.retryAfterSeconds ?? 60))
             }
-            return SignInProblem(code: code)
+            return problem
         }
         let after = result.value?.object?.int("resendAfterSeconds") ?? 60
         resendAt = Date().addingTimeInterval(TimeInterval(after))
@@ -156,6 +182,8 @@ extension CommaStore {
 
     /// Signs in with the emailed code (or links the Apple ID with it): nil once signed in, else why not.
     func verify(code: String) async -> SignInProblem? {
+        guard !loading else { return nil }
+        if lifecycle?.phase == "indeterminate" || sessionProblem != nil { return nil }
         guard let attempt = signIn, let challenge = attempt.challengeID,
               let ref = try? JSONSerialization.jsonObject(with: Data(attempt.ref.utf8)) else { return .invalidCode }
         loading = true
@@ -163,8 +191,11 @@ extension CommaStore {
         let result = await SessionOperation.run(core, attempt.linkingApple ? "session.apple.linkVerify" : attempt.linkingGoogle ? "session.google.linkVerify" : "session.email.verify",
                                                 ["attempt": ref, "challengeId": challenge, "code": code])
         if let failure = result.code {
+            if sessionProblem != nil || lifecycle?.phase == "indeterminate" { return nil }
+            let problem = SignInProblem(code: failure, apple: attempt.linkingApple, google: attempt.linkingGoogle)
+            if problem == .storage { return nil }
             if failure == "rate_limited" { resendAt = Date().addingTimeInterval(TimeInterval(result.retryAfterSeconds ?? 60)) }
-            return SignInProblem(code: failure, apple: attempt.linkingApple, google: attempt.linkingGoogle)
+            return problem
         }
         return nil
     }
@@ -175,6 +206,8 @@ extension CommaStore {
      * (`signIn.linkingApple`). Nil once signed in or a code is on its way; closing the sheet is no problem.
      */
     func signInWithApple() async -> SignInProblem? {
+        guard !loading else { return nil }
+        if lifecycle?.phase == "indeterminate" || sessionProblem != nil { return nil }
         guard let expected = absence() else { return .server }
         loading = true
         defer { loading = false }
@@ -190,24 +223,38 @@ extension CommaStore {
             }
             return nil
         }
+        if sessionProblem != nil || lifecycle?.phase == "indeterminate" { return nil }
         switch code {
         case "cancelled": return nil
         case "unsupported": return .unavailable
-        default: return SignInProblem(code: code, apple: true)
+        case "conflict":
+            guard lifecycle?.phase == "signed_out" || lifecycle?.phase == "authenticating" else { return nil }
+            return .server
+        default:
+            let problem = SignInProblem(code: code, apple: true)
+            return problem == .storage ? nil : problem
         }
     }
 
     func signInWithGoogle() async -> SignInProblem? {
+        guard !loading else { return nil }
+        if lifecycle?.phase == "indeterminate" || sessionProblem != nil { return nil }
         guard let expected = absence() else { return .server }
         loading = true
         defer { loading = false }
         AppleCredentialMonitor.pendingSubject = nil
         let result = await SessionOperation.run(core, "session.google.desktop", ["expected": expected])
         guard let code = result.code else { return nil }
+        if sessionProblem != nil || lifecycle?.phase == "indeterminate" { return nil }
         switch code {
         case "cancelled": return nil
         case "unsupported": return .unavailable
-        default: return SignInProblem(code: code, google: true)
+        case "conflict":
+            guard lifecycle?.phase == "signed_out" || lifecycle?.phase == "authenticating" else { return nil }
+            return .server
+        default:
+            let problem = SignInProblem(code: code, google: true)
+            return problem == .storage ? nil : problem
         }
     }
 
@@ -288,7 +335,9 @@ extension CommaStore {
 
     /// What a sign-in expects of the session: nobody signed in, at this authority's generation.
     private func absence() -> [String: Any]? {
-        guard let current = lifecycle, !current.authority.isEmpty else { return nil }
+        guard let current = lifecycle,
+              (current.phase == "signed_out" || current.phase == "authenticating"),
+              !current.authority.isEmpty else { return nil }
         return ["authorityInstanceId": current.authority, "generation": current.generation, "expectedSessionId": NSNull()]
     }
 

@@ -1,4 +1,5 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createBftApi,
@@ -61,10 +62,16 @@ function page({
   });
 }
 
-function renderPage(data: BftSwarmConnections) {
+function renderPage(data: BftSwarmConnections, fetchImpl?: typeof globalThis.fetch) {
   const onReread = vi.fn(() => Promise.resolve());
   render(
-    <ApiContext value={createBftApi()}>
+    <ApiContext
+      value={
+        fetchImpl
+          ? createBftApi({ fetch: fetchImpl, csrfToken: () => "test-csrf" })
+          : createBftApi()
+      }
+    >
       <SwarmConnectionsPage
         first={{ state: "ready", data }}
         onReread={onReread}
@@ -94,5 +101,56 @@ describe("Swarm Connections page", () => {
     expect(screen.getByRole("link", { name: t.openInstall })).toBeTruthy();
     expect(within(section(t.qqTitle)!).getByText(t.qqNote)).toBeTruthy();
     expect(screen.getByRole("button", { name: t.addQq })).toBeTruthy();
+  });
+
+  it("normalizes Slack credentials via slackSetup while keeping member_scope and inbound_agent_id", async () => {
+    const user = userEvent.setup();
+    let postedBody: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/connections/slack") && init?.method === "POST") {
+        postedBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({ ok: true, data: { notice: "Slack app connected." } }),
+          { status: 201, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    });
+
+    renderPage(page({ slack: [] }), fetchMock);
+    await user.click(screen.getByRole("button", { name: t.addSlack }));
+    const dialog = screen.getByRole("dialog", { name: t.addSlack });
+
+    await user.type(
+      within(dialog).getByLabelText(new RegExp(t.appId), { selector: "input" }),
+      " A08K2M4QX7T "
+    );
+    await user.type(
+      within(dialog).getByLabelText(new RegExp(t.clientId), { selector: "input" }),
+      " 7031946258.9184403172655 "
+    );
+    await user.type(
+      within(dialog).getByLabelText(new RegExp(t.clientSecret), { selector: "input" }),
+      " 4e1b7c90d2a85f36c1e70b94a8d3f512 "
+    );
+    await user.type(
+      within(dialog).getByLabelText(new RegExp(t.signingSecret), { selector: "input" }),
+      " b86f02d7e95a413c8d0f7a21c4e69b35 "
+    );
+
+    await user.click(within(dialog).getByRole("button", { name: t.connect }));
+
+    await waitFor(() => {
+      expect(postedBody).toEqual({
+        app_name: "Lin",
+        app_id: "A08K2M4QX7T",
+        client_id: "7031946258.9184403172655",
+        client_secret: "4e1b7c90d2a85f36c1e70b94a8d3f512",
+        signing_secret: "b86f02d7e95a413c8d0f7a21c4e69b35",
+        inbound_agent_id: null,
+        member_scope: "organization",
+      });
+    });
   });
 });

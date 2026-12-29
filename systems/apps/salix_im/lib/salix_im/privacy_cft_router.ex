@@ -1,11 +1,21 @@
 defmodule SalixIM.PrivacyCftRouter do
   @moduledoc """
-  Inbound routing of the global privacy Feishu / Lark bot: the connects of a
-  `privacy` Group (`SalixIM.LarkSuiteInboundGate` answers `{:privacy, _}`).
-  `SalixIM.ProviderHTTP` (Feishu) and `SalixIM.LarkInbound` (Lark) hand it the
-  same events on the request URL and the long connection.
+  Inbound routing of the chats that are answered on their own, never by a
+  Group's Router:
 
-  Each `(group, connect, chat)` has its own binding
+    * `handle/3`: every chat of the global privacy Feishu / Lark bot, the
+      connects of a `privacy` Group (`SalixIM.LarkSuiteInboundGate` answers
+      `{:privacy, _}`). `SalixIM.ProviderHTTP` (Feishu) and
+      `SalixIM.LarkInbound` (Lark) hand it the same events on the request URL
+      and the long connection.
+    * `take/4`: the external Feishu, Lark and Telegram chats of any other
+      Group. `SalixIM.ProviderConnects.enqueue_group_router_im_provider_message/5`
+      asks it before a control command or the Router can take an input, so what
+      an external chat says never enters the Router's Session and the Router's
+      memory never answers there.
+
+  Each `(group, connect, chat)`, and in Telegram each forum topic of a chat,
+  has its own binding
   (`SalixStore.PrivacyCftBindings`): one Worker (`purpose`
   `privacy_cft_worker`, `SalixAgent.PrivacyCftPolicy`) and one Task. Two chats
   never share a Worker, a Task or a Session. The Group's Router is never an
@@ -31,11 +41,41 @@ defmodule SalixIM.PrivacyCftRouter do
   internal only when Feishu or Lark says `external: false` for it; a private
   chat only when its sender is of the app's own tenant. Anything else,
   including a failed read, is external.
+
+  ## External chats of other Groups
+
+  `take/4` decides again for each input. A Feishu or Lark group is internal
+  only when a live read says `external: false`; a private chat when its sender
+  is of the app's own tenant, or the live read says so. A Telegram group is
+  always external, and a private Telegram chat too, unless an admin named it in
+  the connect's `allowed_chat_ids`. Internal chats go on to the Router.
+
+  An external chat's message goes to that chat's own binding, always an
+  `external` one. Context that asks for no answer, a bot-join event and a menu
+  tap that names no chat are ignored, and so is everything external in a Group
+  of another kind (`"cxo"`). Attachments are not read. Not taken: a personal
+  connect (`owner_only`, or managed by the Comma product), an AI colleague's
+  Group, whose senders `SalixIM.OperatorAudience` decides, and the server's own
+  inputs (`source_actor_type` `provider_system`, and the `meeting.*` events).
+
+  `authorize_delivery/1` checks each send, and each retry of one: an answer
+  leaves only while its Task is still the chat's active binding, and an
+  internal binding's only while the chat has not turned external. A shared
+  Task's answer to a Feishu or Lark group leaves only while that group is
+  inside (`shared_chat/2`).
   """
 
   require Logger
 
-  alias SalixIM.{ConversationServer, GroupDirectory, ProviderConversationInput, TaskPlacement}
+  alias SalixIM.{
+    ConversationServer,
+    GroupDirectory,
+    LarkAudience,
+    ProviderConnects,
+    ProviderConversationInput,
+    TaskPlacement
+  }
+
   alias SalixIM.Ports.PrivacyCftWorkers
   alias SalixIM.Provider.LarkSuite.{Addressee, Message}
   alias SalixIM.ProviderRecipientIdentity
@@ -44,6 +84,9 @@ defmodule SalixIM.PrivacyCftRouter do
   @idle_ms 7 * 24 * 60 * 60 * 1000
   @touch_ms 60 * 60 * 1000
   @sweep_retire_limit 5
+  @attachment_only "[a message with an attachment]"
+  @no_text "[a message with no text]"
+  @max_quoted_bytes 2_000
 
   @type result :: {:ok, atom()} | {:ignored, atom()} | {:error, term()}
 
@@ -71,6 +114,263 @@ defmodule SalixIM.PrivacyCftRouter do
     end
   end
 
+  # ---- external chats of other Groups ----
+
+  @doc """
+  Decides one Router input of a Group that is not `privacy`. `:none` means it
+  goes on to the Router; `{:ok, :queued}` that the external chat's own Task took
+  it; `{:error, {:ignored, :external_chat}}` that nobody does. Any other error
+  took nothing, and the provider's own retry sends it again.
+
+  `opts` are those of the funnel: `:trusted_source_text` is what the person
+  wrote, and `:sender_tenant_key` the Feishu or Lark tenant of the sender.
+  """
+  @spec take(map(), map(), String.t(), keyword()) :: :none | {:ok, :queued} | {:error, term()}
+  def take(group, metadata, source_message_id, opts \\ [])
+
+  def take(%{"operator" => true}, _metadata, _source_message_id, _opts), do: :none
+
+  def take(group, %{"provider" => provider} = metadata, source_message_id, opts)
+      when provider in ["feishu", "lark", "telegram"] do
+    if chat_input?(metadata) do
+      with {:ok, connect} <-
+             ProviderConnects.get_active_connect_by_id(
+               group["group_id"],
+               text(metadata["connect_id"]),
+               provider
+             ) do
+        if personal_connect?(connect) or internal_input?(provider, connect, metadata, opts),
+          do: :none,
+          else: take_external(group, provider, connect, metadata, source_message_id, opts)
+      end
+    else
+      :none
+    end
+  end
+
+  def take(_group, _metadata, _source_message_id, _opts), do: :none
+
+  # What someone of a chat did: it names the chat, or it is a menu tap, which
+  # names only the person.
+  defp chat_input?(metadata) do
+    metadata["source_actor_type"] != "provider_system" and
+      not String.starts_with?(text(metadata["event_type"]), "meeting.") and
+      (text(metadata["chat_id"]) != "" or menu_tap?(metadata))
+  end
+
+  defp menu_tap?(metadata), do: text(metadata["menu_event_key"]) != ""
+
+  defp personal_connect?(connect),
+    do: connect["owner_only"] == true or connect["managed_by"] == "comma_product"
+
+  defp internal_input?("telegram", connect, metadata, _opts) do
+    allowed = connect["allowed_chat_ids"]
+
+    text(metadata["chat_type"]) == "private" and is_list(allowed) and
+      text(metadata["chat_id"]) in allowed
+  end
+
+  defp internal_input?(_provider, connect, metadata, opts) do
+    chat_id = text(metadata["chat_id"])
+    home = text(metadata["tenant_key"])
+
+    cond do
+      chat_id == "" ->
+        LarkAudience.reader().person_external(connect, text(metadata["sender_open_id"])) == false
+
+      text(metadata["chat_type"]) == "p2p" and home != "" and
+          text(opts[:sender_tenant_key]) == home ->
+        true
+
+      true ->
+        LarkAudience.reader().chat_external(connect, chat_id) == false
+    end
+  end
+
+  defp take_external(group, provider, connect, metadata, source_message_id, opts) do
+    if group["project_kind"] in [nil, "standard"] and message_for_bot?(metadata) do
+      chat = %{
+        "chat_id" => text(metadata["chat_id"]),
+        "chat_type" => if(private?(metadata), do: "p2p", else: "group"),
+        "message_thread_id" => text(get_in(opts, [:thread_context, :topic_id]))
+      }
+
+      sender = Enum.find_value(~w(sender_open_id from_user_id), "", &present(metadata[&1]))
+
+      with {:ok, binding} <- ensure_binding(provider, connect, chat, fn -> true end),
+           {:ok, _appended} <-
+             append(provider, connect, binding, %{
+               "chat_type" => chat["chat_type"],
+               "message_id" => text(metadata["message_id"]),
+               "source_message_id" => source_message_id,
+               "sender_id" => sender,
+               "text" => external_text(opts),
+               "created_at" => metadata["source_sent_at_ms"] || now()
+             }) do
+        {:ok, :queued}
+      end
+    else
+      {:error, {:ignored, :external_chat}}
+    end
+  end
+
+  defp private?(metadata), do: text(metadata["chat_type"]) in ["p2p", "private"]
+
+  # An input that asks the bot for an answer in a chat it names. Ambient text,
+  # the bot's own joining and a triage batch ask for none.
+  defp message_for_bot?(metadata) do
+    text(metadata["chat_id"]) != "" and text(metadata["message_id"]) != "" and
+      metadata["router_activation_mode"] != "context_only" and
+      not Map.has_key?(metadata, "triage_contains_app")
+  end
+
+  # What the person wrote, and what they quote: nobody but them can read back
+  # a Telegram chat.
+  defp external_text(opts) do
+    written =
+      case text(opts[:trusted_source_text]) do
+        "" -> if List.wrap(opts[:attachments]) == [], do: @no_text, else: @attachment_only
+        written -> written
+      end
+
+    case get_in(opts, [:thread_context, :quoted]) do
+      %{text: quoted, sender_name: name} ->
+        reply_to = %{"text" => quoted, "sender_name" => name}
+        written <> SalixIM.GroupTriage.quoted_line(%{"reply_to" => reply_to}, @max_quoted_bytes)
+
+      _none ->
+        written
+    end
+  end
+
+  defp present(value), do: if(text(value) != "", do: text(value))
+
+  @doc """
+  Forgets a chat of a Group that is not `privacy` when the bot leaves it: its
+  external binding is retired. The Group's other state is not touched. A
+  failure is logged; the idle sweep finishes it.
+  """
+  @spec forget(map(), map()) :: :ok
+  def forget(connect, envelope) do
+    case left(connect, text(at(envelope, ["event", "chat_id"])), event_ms(envelope)) do
+      {:error, reason} when reason != :invalid_envelope ->
+        Logger.warning("external chat binding not retired", reason: inspect(reason))
+
+      _done ->
+        :ok
+    end
+
+    :ok
+  end
+
+  # ---- sending ----
+
+  @doc """
+  Whether a delivery of a bound chat's Task may still go out. `:ok` for any
+  other delivery. `{:error, reason, false}` ends it; `true` tries it again.
+  """
+  @spec authorize_delivery(map()) :: :ok | {:error, term(), boolean()}
+  def authorize_delivery(
+        %{"conversation_privacy_cft" => %{"connect_id" => connect_id, "chat_id" => _} = chat} =
+          rec
+      ) do
+    conversation_id = rec["conversation_id"]
+
+    case PrivacyCftBindings.get(
+           rec["agent_group_id"],
+           connect_id,
+           PrivacyCftBindings.place(chat)
+         ) do
+      {:ok, %{"status" => "active", "conversation_id" => ^conversation_id} = binding} ->
+        still_internal(binding)
+
+      {:error, reason} ->
+        {:error, reason, true}
+
+      _retired_or_replaced ->
+        {:error, :chat_binding_retired, false}
+    end
+  end
+
+  def authorize_delivery(%{"participant_provider" => provider} = rec)
+      when provider in ["feishu", "lark"] do
+    payload = rec["participant_payload"] || %{}
+    chat_id = text(payload["chat_id"])
+
+    if chat_id == "" or private?(payload) do
+      :ok
+    else
+      case ProviderConnects.get_active_connect_by_id(
+             rec["agent_group_id"],
+             text(payload["connect_id"]),
+             provider
+           ) do
+        {:ok, connect} ->
+          case shared_chat(connect, chat_id) do
+            :ok -> :ok
+            {:error, :external_chat} -> {:error, :external_chat, false}
+            {:error, reason} -> {:error, reason, reason != :not_found}
+          end
+
+        # The send itself refuses a connect that is gone.
+        {:error, _reason} ->
+          :ok
+      end
+    end
+  end
+
+  def authorize_delivery(_rec), do: :ok
+
+  @doc """
+  Whether a Feishu or Lark group chat may still share a Task of its Group, in
+  either direction: `:ok` while a live read says the chat is inside,
+  `{:error, :external_chat}` once it has outside members, and
+  `{:error, :audience_unknown}` when it cannot be read. A thread bound to a
+  Task (`SalixIM.ProviderThreadTaskBinding`) and a Task's Participants outlive
+  the audience they were made for, so each message and each send asks again.
+
+  `:ok` without a read for the chats `take/4` leaves to the Group: those of a
+  personal connect, of an AI colleague's Group and of a Group of another kind.
+  """
+  @spec shared_chat(map(), String.t()) :: :ok | {:error, term()}
+  def shared_chat(connect, chat_id) do
+    if personal_connect?(connect) do
+      :ok
+    else
+      case GroupDirectory.get_group(connect["group_id"]) do
+        {:ok, %{"operator" => true}} -> :ok
+        {:ok, %{"project_kind" => kind}} when kind not in [nil, "standard"] -> :ok
+        {:ok, _standard} -> inside(LarkAudience.reader().chat_external(connect, chat_id))
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
+  defp inside(false), do: :ok
+  defp inside(true), do: {:error, :external_chat}
+  defp inside(_unknown), do: {:error, :audience_unknown}
+
+  defp still_internal(%{"external" => false, "chat_type" => "group"} = binding) do
+    case ProviderConnects.get_active_connect_by_id(
+           binding["group_id"],
+           binding["connect_id"],
+           binding["provider"]
+         ) do
+      {:ok, connect} ->
+        if turned_external?(connect, binding),
+          do: {:error, :external_chat, false},
+          else: :ok
+
+      {:error, :not_found} ->
+        {:error, :connect_not_found, false}
+
+      {:error, reason} ->
+        {:error, reason, true}
+    end
+  end
+
+  defp still_internal(_binding), do: :ok
+
   # ---- messages ----
 
   defp message(provider, connect, envelope) do
@@ -93,8 +393,20 @@ defmodule SalixIM.PrivacyCftRouter do
         {:ignored, :not_for_bot}
 
       true ->
-        with {:ok, binding} <- ensure_binding(provider, connect, envelope, message, sender),
-             {:ok, _appended} <- append(provider, connect, binding, message, sender) do
+        external? = fn -> external?(provider, connect, envelope, message, sender) end
+
+        with {:ok, binding} <- ensure_binding(provider, connect, message, external?),
+             {:ok, _appended} <-
+               append(provider, connect, binding, %{
+                 "chat_type" => text(message["chat_type"]),
+                 "message_id" => message_id,
+                 # Feishu or Lark sends an event again when it got no answer;
+                 # the Task takes one message ID once.
+                 "source_message_id" => message_id,
+                 "sender_id" => text(at(sender, ["sender_id", "open_id"])),
+                 "text" => message_text(connect, message),
+                 "created_at" => created_at(message)
+               }) do
           {:ok, :queued}
         end
     end
@@ -144,8 +456,8 @@ defmodule SalixIM.PrivacyCftRouter do
     end
   end
 
-  defp append(provider, connect, binding, message, sender) do
-    open_id = text(at(sender, ["sender_id", "open_id"]))
+  defp append(provider, connect, binding, message) do
+    sender_key = if provider == "telegram", do: "from_user_id", else: "sender_open_id"
 
     with {:ok, participant} <- ensure_participant(provider, connect, binding) do
       ConversationServer.append_group_conversation_message(
@@ -156,26 +468,26 @@ defmodule SalixIM.PrivacyCftRouter do
           "participant_id" => participant["participant_id"],
           "actor_type" => "provider_user",
           "provider" => provider,
-          "user_id" => open_id,
+          "user_id" => message["sender_id"],
           "role_label" => provider <> "_user",
           "content" =>
             ProviderConversationInput.content_with_attachments(
               [],
-              message_text(connect, message),
+              message["text"],
               []
             ),
-          "metadata" => %{
-            "provider" => provider,
-            "connect_id" => binding["connect_id"],
-            "chat_id" => binding["chat_id"],
-            "chat_type" => text(message["chat_type"]),
-            "message_id" => text(message["message_id"]),
-            "sender_open_id" => open_id
-          },
-          # Feishu or Lark sends an event again when it got no answer; the
-          # Task takes one message ID once.
-          "source_message_id" => text(message["message_id"]),
-          "created_at" => created_at(message)
+          "metadata" =>
+            %{
+              "provider" => provider,
+              "connect_id" => binding["connect_id"],
+              "chat_id" => binding["chat_id"],
+              "chat_type" => message["chat_type"],
+              "message_id" => message["message_id"],
+              sender_key => message["sender_id"]
+            }
+            |> Map.merge(Map.take(binding, ["message_thread_id"])),
+          "source_message_id" => message["source_message_id"],
+          "created_at" => message["created_at"]
         }
         |> ProviderRecipientIdentity.mark_trusted_provider_message()
       )
@@ -190,6 +502,9 @@ defmodule SalixIM.PrivacyCftRouter do
       "connect_id" => text(connect["connect_id"]),
       "chat_id" => binding["chat_id"]
     }
+
+    # The answer goes back to the topic the Task is of.
+    target = Map.merge(target, Map.take(binding, ["message_thread_id"]))
 
     attrs =
       ProviderConversationInput.provider_participant(target, %{
@@ -224,8 +539,8 @@ defmodule SalixIM.PrivacyCftRouter do
 
     cond do
       rendered != "" -> rendered
-      Message.attachments(message) != [] -> "[a message with an attachment]"
-      true -> "[a message with no text]"
+      Message.attachments(message) != [] -> @attachment_only
+      true -> @no_text
     end
   end
 
@@ -238,18 +553,19 @@ defmodule SalixIM.PrivacyCftRouter do
 
   # ---- bindings ----
 
-  defp ensure_binding(provider, connect, envelope, message, sender) do
+  # `external?` is asked only when the chat has no binding yet.
+  defp ensure_binding(provider, connect, message, external?) do
     group_id = text(connect["group_id"])
     connect_id = text(connect["connect_id"])
-    chat_id = text(message["chat_id"])
+    place = PrivacyCftBindings.place(message)
 
-    case PrivacyCftBindings.get(group_id, connect_id, chat_id) do
+    case PrivacyCftBindings.get(group_id, connect_id, place) do
       {:ok, %{"status" => status} = binding} when status in ["active", "provisioning"] ->
         # An internal group that turned external is forgotten before its next
         # message: its Session may hold what it read of `/org`.
-        if turned_external?(provider, connect, binding) do
+        if turned_external?(connect, binding) do
           with :ok <- retire(binding),
-               do: ensure_binding(provider, connect, envelope, message, sender)
+               do: ensure_binding(provider, connect, message, external?)
         else
           if status == "active",
             do: with({:ok, binding} <- touch(binding), do: refresh_scope(binding)),
@@ -258,18 +574,18 @@ defmodule SalixIM.PrivacyCftRouter do
 
       {:ok, %{"status" => "retiring"} = binding} ->
         with :ok <- retire(binding),
-             do: ensure_binding(provider, connect, envelope, message, sender)
+             do: ensure_binding(provider, connect, message, external?)
 
       {:ok, _invalid} ->
         {:error, :invalid_privacy_binding}
 
       :none ->
-        external = external?(provider, connect, envelope, message, sender)
+        external = external?.()
 
         with {:ok, binding} <-
-               PrivacyCftBindings.update(group_id, connect_id, chat_id, fn
+               PrivacyCftBindings.update(group_id, connect_id, place, fn
                  nil ->
-                   new_binding(provider, group_id, connect_id, chat_id, message, external)
+                   new_binding(provider, group_id, connect_id, message, external)
 
                  current ->
                    {:unchanged, current}
@@ -284,7 +600,7 @@ defmodule SalixIM.PrivacyCftRouter do
     end
   end
 
-  defp new_binding(provider, group_id, connect_id, chat_id, message, external) do
+  defp new_binding(provider, group_id, connect_id, message, external) do
     timestamp = now()
 
     %{
@@ -293,14 +609,22 @@ defmodule SalixIM.PrivacyCftRouter do
       "provider" => provider,
       "group_id" => group_id,
       "connect_id" => connect_id,
-      "chat_id" => chat_id,
+      "chat_id" => text(message["chat_id"]),
       "chat_type" => if(text(message["chat_type"]) == "p2p", do: "p2p", else: "group"),
       "external" => external,
       "nonce" => Base.url_encode64(SystemsRuntime.Proc.random_bytes(12), padding: false),
       "created_at" => timestamp,
       "last_active_at" => timestamp
     }
+    |> Map.merge(topic(message))
   end
+
+  # Only a message of a Telegram forum topic names one (`take_external/6`): a
+  # Feishu or Lark event's own `message` has no such field.
+  defp topic(%{"message_thread_id" => topic}) when is_binary(topic) and topic != "",
+    do: %{"message_thread_id" => topic}
+
+  defp topic(_message), do: %{}
 
   # Every step is idempotent: the Worker and Task IDs follow from the binding's
   # nonce, so two deliveries at once make one Worker and one Task.
@@ -333,26 +657,32 @@ defmodule SalixIM.PrivacyCftRouter do
                "title" => worker_name(binding),
                "content" => opening(binding),
                "conversation_metadata" => %{
-                 "privacy_cft" => Map.take(binding, ~w(provider connect_id chat_id))
+                 "privacy_cft" =>
+                   Map.take(binding, ~w(provider connect_id chat_id message_thread_id external))
                }
              }
            ),
          conversation_id when conversation_id != "" <- text(created["conversation_id"]) do
       nonce = binding["nonce"]
 
-      PrivacyCftBindings.update(binding["group_id"], binding["connect_id"], binding["chat_id"], fn
-        %{"nonce" => ^nonce, "status" => "provisioning"} = current ->
-          current
-          |> Map.put("status", "active")
-          |> Map.put("worker_agent_id", worker_agent_id)
-          |> Map.put("conversation_id", conversation_id)
+      PrivacyCftBindings.update(
+        binding["group_id"],
+        binding["connect_id"],
+        PrivacyCftBindings.place(binding),
+        fn
+          %{"nonce" => ^nonce, "status" => "provisioning"} = current ->
+            current
+            |> Map.put("status", "active")
+            |> Map.put("worker_agent_id", worker_agent_id)
+            |> Map.put("conversation_id", conversation_id)
 
-        %{"nonce" => ^nonce} = current ->
-          {:unchanged, current}
+          %{"nonce" => ^nonce} = current ->
+            {:unchanged, current}
 
-        _replaced ->
-          {:error, :privacy_binding_replaced}
-      end)
+          _replaced ->
+            {:error, :privacy_binding_replaced}
+        end
+      )
     else
       "" -> {:error, :privacy_router_missing}
       {:error, _reason} = error -> error
@@ -411,7 +741,7 @@ defmodule SalixIM.PrivacyCftRouter do
       case PrivacyCftBindings.update(
              binding["group_id"],
              binding["connect_id"],
-             binding["chat_id"],
+             PrivacyCftBindings.place(binding),
              fn
                %{"nonce" => ^nonce} = current -> Map.put(current, "last_active_at", now())
                _other -> {:error, :privacy_binding_replaced}
@@ -439,16 +769,21 @@ defmodule SalixIM.PrivacyCftRouter do
   defp worker_name(%{"chat_type" => "p2p"}), do: "Privacy chat (private)"
   defp worker_name(_binding), do: "Privacy chat (group)"
 
-  defp worker_prompt(binding) do
-    read_tool = "im_api.#{binding["provider"]}.get_chat_history"
+  # Telegram has no chat history to read.
+  defp history_prompt(%{"provider" => "telegram"}), do: ""
 
+  defp history_prompt(binding),
+    do:
+      "To read earlier messages of this chat, call im_api.#{binding["provider"]}.get_chat_history with this connect_id and chat_id."
+
+  defp worker_prompt(binding) do
     """
     You are the organization's privacy assistant in one #{label(binding)} chat.
     You serve this chat only: connect_id #{binding["connect_id"]}, chat_id #{binding["chat_id"]}.
     Each message of this chat that is for you comes into your Task; your answer in the Task goes back to the chat.
     You keep no long-term memory, and nothing of this chat reaches any other chat or Agent.
-    To read earlier messages of this chat, call #{read_tool} with this connect_id and chat_id.
-    #{if binding["external"] == false, do: "This is an internal chat: you may read the organization's public files under /org.", else: "This chat may include people outside the organization: you have no organization files."}
+    #{history_prompt(binding)}
+    #{if binding["external"] == false, do: "This is an internal chat: you may read the organization's public files under /org.", else: "This chat may include people outside the organization: of the organization's files, you may read only those under /org/external."}
     """ <> personal_docs_prompt(binding)
   end
 
@@ -472,6 +807,7 @@ defmodule SalixIM.PrivacyCftRouter do
   end
 
   defp label(%{"provider" => "feishu"}), do: "Feishu"
+  defp label(%{"provider" => "telegram"}), do: "Telegram"
   defp label(_binding), do: "Lark"
 
   # ---- external ----
@@ -482,24 +818,15 @@ defmodule SalixIM.PrivacyCftRouter do
     not (app_tenant != "" and sender_tenant == app_tenant)
   end
 
-  defp external?(provider, connect, _envelope, message, _sender),
-    do: chat_external(provider, connect, text(message["chat_id"])) != false
-
-  # `true`, `false`, or `:unknown` when the chat cannot be read.
-  defp chat_external(provider, connect, chat_id) do
-    case api(provider).get(connect, "/im/v1/chats/#{URI.encode_www_form(chat_id)}") do
-      {:ok, %{"external" => false}} -> false
-      {:ok, %{"external" => true}} -> true
-      _unreadable -> :unknown
-    end
-  end
+  defp external?(_provider, connect, _envelope, message, _sender),
+    do: LarkAudience.reader().chat_external(connect, text(message["chat_id"])) != false
 
   # Read again for each taken message of an internal group. A read that fails
   # keeps the last answer: a passing error never downgrades a group for good.
-  defp turned_external?(provider, connect, %{"chat_type" => "group", "external" => false} = b),
-    do: chat_external(provider, connect, b["chat_id"]) == true
+  defp turned_external?(connect, %{"chat_type" => "group", "external" => false} = binding),
+    do: LarkAudience.reader().chat_external(connect, binding["chat_id"]) == true
 
-  defp turned_external?(_provider, _connect, _binding), do: false
+  defp turned_external?(_connect, _binding), do: false
 
   # ---- leaving ----
 
@@ -544,24 +871,33 @@ defmodule SalixIM.PrivacyCftRouter do
         else: worker_agent_id
 
     with {:ok, _marked} <-
-           PrivacyCftBindings.update(group_id, binding["connect_id"], binding["chat_id"], fn
-             %{"nonce" => ^nonce} = current ->
-               # The sweep read an idle binding; a message since then keeps it.
-               if is_integer(idle_before) and current["status"] != "retiring" and
-                    (current["last_active_at"] || 0) >= idle_before,
-                  do: {:error, :active},
-                  else: Map.put(current, "status", "retiring")
+           PrivacyCftBindings.update(
+             group_id,
+             binding["connect_id"],
+             PrivacyCftBindings.place(binding),
+             fn
+               %{"nonce" => ^nonce} = current ->
+                 # The sweep read an idle binding; a message since then keeps it.
+                 if is_integer(idle_before) and current["status"] != "retiring" and
+                      (current["last_active_at"] || 0) >= idle_before,
+                    do: {:error, :active},
+                    else: Map.put(current, "status", "retiring")
 
-             nil ->
-               {:error, :gone}
+               nil ->
+                 {:error, :gone}
 
-             _other ->
-               {:error, :privacy_binding_replaced}
-           end),
+               _other ->
+                 {:error, :privacy_binding_replaced}
+             end
+           ),
          :ok <- delete_task(group_id, text(binding["conversation_id"])),
          :ok <- PrivacyCftWorkers.archive_worker(worker_agent_id),
          :ok <- PrivacyCftBindings.delete_worker_scope(worker_agent_id) do
-      PrivacyCftBindings.delete(group_id, binding["connect_id"], binding["chat_id"])
+      PrivacyCftBindings.delete(
+        group_id,
+        binding["connect_id"],
+        PrivacyCftBindings.place(binding)
+      )
     else
       {:error, :gone} -> :ok
       {:error, _reason} = error -> error

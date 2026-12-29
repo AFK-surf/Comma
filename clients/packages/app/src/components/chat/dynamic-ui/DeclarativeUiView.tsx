@@ -1,11 +1,28 @@
 import {
-  applyViewAction,
+  CIR_MAX_LIST_ITEMS,
+  CIR_MAX_RENDERED_NODES,
+  cirToBool,
+  cirToNum,
+  cirToStr,
+  evalCirExpr,
+  initCirState,
+  isCirStateWithinBudget,
+  isValidCirStateKey,
+  normalizeToCir,
+  persistableCirState,
+  runCirHandler,
+  validateCirPayload,
+  type CirEnv,
+  type CirExprRef,
+  type CirNode,
+  type CirPayload,
+  type CirState,
+  type CirSvgShape,
+  type CirValue,
   chartDomain,
   chartTicks,
   dotRows,
-  checkViewBudget,
   emphasisRuns,
-  evaluateWhen,
   facePile,
   figureSize,
   figureWords,
@@ -14,34 +31,22 @@ import {
   gaugePath,
   gaugeTall,
   iconTone,
-  interpolateTemplate,
-  isSafeHttpsUrl,
-  monotonePath,
   isCurrencySign,
   isMicroChart,
-  isSafeSvgShape,
+  isPublicHttpsIconUrl,
   isTileSize,
-  isTruthyScalar,
-  levelFigures,
-  liesUnderWords,
   microChart,
-  parseViewBox,
+  monotonePath,
   partTone,
-  readState,
   resolveNumericValue,
-  restoreState,
   rowMarks,
-  sanitizeState,
   segmentShares,
-  showsAction,
   stacksValues,
   stepNumber,
   textLines,
   tightUnit,
-  tileParts,
   VIEW_ROOM,
   type DeclarativeUiPayload,
-  type ViewAction,
   type ViewBrand,
   type ViewGlyph,
   type ViewIcon,
@@ -53,6 +58,17 @@ import {
   type ViewTableCell,
   type ViewTone,
 } from "@comma/chat-contract/dynamic-ui-view";
+import {
+  CirActionButton,
+  CirClockView,
+  CirInputView,
+  CirLinkCardView,
+  CirMediaView,
+  CirSplitOrSwipeDiff,
+  CirStreamingTail,
+  CirSvgView,
+  useCirClock,
+} from "./CirUiPrimitives";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Avatar } from "@comma/ui/components/avatar";
 import { Badge, type BadgeColor } from "@comma/ui/components/Badge";
@@ -61,7 +77,6 @@ import { Checkbox } from "@comma/ui/components/checkbox";
 import { Collapse, CollapseContent } from "@comma/ui/components/collapse";
 import {
   AirplaneIcon,
-  ArrowUpRightIcon,
   BellIcon,
   CalendarIcon,
   CarIcon,
@@ -93,7 +108,9 @@ import { Toggle } from "@comma/ui/components/toggle";
 import { cx } from "@comma/ui/components/utils";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import {
+  Component,
   createContext,
+  memo,
   useCallback,
   useContext,
   useEffect,
@@ -103,11 +120,45 @@ import {
   useRef,
   useState,
   type ComponentType,
+  type ReactNode,
 } from "react";
+
+class CirErrorBoundary extends Component<
+  {
+    summary: string;
+    resetKey: unknown;
+    onError?: (reason: string) => void;
+    children: ReactNode;
+  },
+  { failed: boolean; lastKey: unknown }
+> {
+  state = { failed: false, lastKey: this.props.resetKey };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  static getDerivedStateFromProps(
+    props: { resetKey: unknown },
+    state: { failed: boolean; lastKey: unknown }
+  ) {
+    if (props.resetKey !== state.lastKey) {
+      return { failed: false, lastKey: props.resetKey };
+    }
+    return null;
+  }
+  componentDidCatch(err: Error) {
+    this.props.onError?.(err?.message || "CIR render error");
+  }
+  render() {
+    if (this.state.failed) {
+      return <span className="text-sm text-secondary">{this.props.summary}</span>;
+    }
+    return this.props.children;
+  }
+}
 import { workspaceTint } from "../../TeamWorkspaceAvatar";
 
 type Props = {
-  payload: DeclarativeUiPayload;
+  payload: CirPayload | DeclarativeUiPayload;
   savedStateJson?: string | null | undefined;
   /** Where the view is drawn. In a tile (`regular`, `large`) it fills the host's box. */
   size?: ViewSize | undefined;
@@ -287,8 +338,44 @@ function StatusBadge({
   );
 }
 
-/** An `icon`: a service's logo in its own colours, or a glyph in the part's tone. */
-function ViewMark({ icon, tone }: { icon: ViewIcon; tone: ViewTone | undefined }) {
+/** An `icon`: a public `https://` App Logo, a service's logo in its own colours, or a glyph in the part's tone. */
+function ViewMark({
+  icon,
+  tone,
+  size = "tile",
+}: {
+  icon: ViewIcon;
+  tone: ViewTone | undefined;
+  size?: "tile" | "card";
+}) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  if (isPublicHttpsIconUrl(icon)) {
+    const box = size === "card" ? "size-5 rounded-[5px]" : "size-4 rounded-[4px]";
+    const failed = failedUrl === icon;
+    return (
+      <span
+        aria-hidden
+        data-widget-icon-url={failed ? "fallback" : icon}
+        className={cx(
+          "inline-flex shrink-0 items-center justify-center overflow-hidden bg-tertiary ring-[0.5px] ring-inset ring-black/10 dark:ring-white/10",
+          box
+        )}
+      >
+        {failed ? (
+          <CircleInfoIcon className="size-3.5 text-fg-tertiary" />
+        ) : (
+          <img
+            src={icon}
+            alt=""
+            referrerPolicy="no-referrer"
+            decoding="async"
+            className="size-full object-cover"
+            onError={() => setFailedUrl(icon)}
+          />
+        )}
+      </span>
+    );
+  }
   const Logo = Object.hasOwn(LOGOS, icon) ? LOGOS[icon as ViewBrand] : undefined;
   const Icon = Logo ?? ICONS[icon as ViewGlyph];
   if (!Icon) return null;
@@ -439,16 +526,36 @@ function formatObservedAt(
   }
 }
 
-function parseSavedState(raw: string | null | undefined): ViewState | undefined {
+function parseSavedState(
+  raw: string | null | undefined
+): Record<string, unknown> | undefined {
   if (!raw) return undefined;
   try {
-    return sanitizeState(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
   } catch {
     return undefined;
   }
 }
 
-export function DeclarativeUiView({
+function toViewState(state: CirState): ViewState {
+  const out: ViewState = {};
+  for (const [k, v] of Object.entries(state)) {
+    if (
+      v === null ||
+      typeof v === "boolean" ||
+      typeof v === "string" ||
+      (typeof v === "number" && Number.isFinite(v))
+    ) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export const DeclarativeUiView = memo(function DeclarativeUiView({
   payload,
   savedStateJson,
   size = "chat",
@@ -462,40 +569,53 @@ export function DeclarativeUiView({
   onError,
 }: Props) {
   const tile = isTileSize(size);
-  const budget = useMemo(() => checkViewBudget(payload.view), [payload.view]);
+  const cir = useMemo(() => normalizeToCir(payload), [payload]);
+  const validation = useMemo(
+    () =>
+      cir
+        ? validateCirPayload(cir)
+        : ({ ok: false, reason: "Invalid UI payload" } as const),
+    [cir]
+  );
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
   const onSaveRef = useRef(onSaveState);
   onSaveRef.current = onSaveState;
 
   useEffect(() => {
-    if (!budget.ok) onErrorRef.current(budget.reason);
-  }, [budget]);
+    if (!validation.ok) onErrorRef.current(validation.reason);
+  }, [validation]);
 
-  // The view's own `state` under what was answered or kept: a view written anew over
-  // the same saved state keeps the answers, and each control its element.
-  const base = useMemo(() => sanitizeState(payload.state), [payload.state]);
-  const [held, setState] = useState<ViewState>(
+  const nowMs = useCirClock(cir?.clock, payload);
+
+  const [savedOverrides, setSavedOverrides] = useState<Record<string, unknown>>(
     () => parseSavedState(savedStateJson) ?? {}
   );
-  const state = useMemo(() => restoreState(base, held), [base, held]);
-  const stateRef = useRef(state);
+  const [localOverrides, setLocalOverrides] = useState<CirState>({});
+  const state = useMemo<CirState>(
+    () => (cir ? { ...initCirState(cir, savedOverrides), ...localOverrides } : {}),
+    [cir, savedOverrides, localOverrides]
+  );
+  const stateRef = useRef<CirState>(state);
   stateRef.current = state;
-  // Saves this view sent whose echo has not come back yet, oldest first.
+  const cirRef = useRef(cir);
+  cirRef.current = cir;
+
   const sent = useRef<string[]>([]);
   const settle = useRef<CancelUiTimer | undefined>(undefined);
 
   const flush = useCallback(() => {
     settle.current?.();
     settle.current = undefined;
-    const text = JSON.stringify(stateRef.current);
+    const currentCir = cirRef.current;
+    const toPersist = currentCir
+      ? persistableCirState(currentCir, stateRef.current)
+      : stateRef.current;
+    const text = JSON.stringify(toPersist);
     sent.current = [...sent.current.slice(-15), text];
-    onSaveRef.current(stateRef.current);
+    onSaveRef.current(toPersist as unknown as ViewState);
   }, []);
 
-  // What another window saved, or what was kept from before. This view's own
-  // saves come back here too: those, and any older one still on its way, are
-  // already shown or overtaken, so they never pull the view back.
   useEffect(() => {
     if (!savedStateJson) return;
     const own = sent.current.indexOf(savedStateJson);
@@ -503,31 +623,55 @@ export function DeclarativeUiView({
       sent.current = sent.current.slice(own + 1);
       return;
     }
-    if (savedStateJson === JSON.stringify(stateRef.current)) return;
+    const currentCir = cirRef.current;
+    const currentPersistable = currentCir
+      ? persistableCirState(currentCir, stateRef.current)
+      : stateRef.current;
+    if (savedStateJson === JSON.stringify(currentPersistable)) return;
     const restored = parseSavedState(savedStateJson);
     if (!restored) return;
-    const next = { ...stateRef.current, ...restored };
-    stateRef.current = next;
-    setState(next);
+    setSavedOverrides((prev) => ({ ...prev, ...restored }));
+    setLocalOverrides((prev) => {
+      const next = { ...prev };
+      for (const k of Object.keys(restored)) delete next[k];
+      return next;
+    });
   }, [savedStateJson]);
 
-  // A change still settling is saved when the view goes.
   useEffect(() => () => (settle.current ? flush() : undefined), [flush]);
 
   const updateState = useCallback(
-    (updater: (prev: ViewState) => ViewState) => {
+    (updater: (prev: CirState) => CirState) => {
       const prev = stateRef.current;
       const next = updater(prev);
       if (next === prev) return;
       stateRef.current = next;
-      setState(next);
+      setLocalOverrides((prevLocal) => ({ ...prevLocal, ...next }));
       settle.current?.();
       settle.current = uiClock.after(SAVE_SETTLE_MS, flush);
     },
     [flush]
   );
 
-  if (!budget.ok) return null;
+  const [localUi, setLocalUi] = useState<Record<string, string | boolean>>({});
+  const onSetLocalUi = useCallback((path: string, val: string | boolean) => {
+    setLocalUi((prev) => (prev[path] === val ? prev : { ...prev, [path]: val }));
+  }, []);
+
+  const env: CirEnv = useMemo(
+    () => ({ size, now: nowMs, state }),
+    [size, nowMs, state]
+  );
+
+  const visibleBudget = useMemo(
+    () =>
+      cir && validation.ok
+        ? computeCirVisibleBudget(cir, env, localUi)
+        : EMPTY_VISIBLE_BUDGET,
+    [cir, validation.ok, env, localUi]
+  );
+
+  if (!cir || !validation.ok) return null;
 
   return (
     <div
@@ -543,149 +687,545 @@ export function DeclarativeUiView({
       <Themed.Provider value={themed}>
         <Compact.Provider value={tile}>
           <Room.Provider value={VIEW_ROOM[size]}>
-            <RenderNode
-              node={payload.view}
-              state={state}
-              size={size}
-              locale={locale}
-              timeZone={timeZone}
-              onUpdateState={updateState}
-              onRequest={onRequest}
-              onOpenLink={onOpenLink}
-              onExpand={onExpand}
-            />
+            <CirErrorBoundary
+              summary={cir.summary}
+              resetKey={payload}
+              onError={onError}
+            >
+              <RenderCirNode
+                cir={cir}
+                nodeIdx={cir.root}
+                nodePath="0"
+                env={env}
+                locale={locale}
+                timeZone={timeZone}
+                onUpdateState={updateState}
+                onRequest={onRequest}
+                onOpenLink={onOpenLink}
+                onExpand={onExpand}
+                visibleBudget={visibleBudget}
+                localUi={localUi}
+                onSetLocalUi={onSetLocalUi}
+              />
+              {cir.streaming ? <CirStreamingTail /> : null}
+            </CirErrorBoundary>
           </Room.Provider>
         </Compact.Provider>
       </Themed.Provider>
     </div>
   );
+});
+
+const EMPTY_VISIBLE_BUDGET = new Set<string>();
+
+function computeCirVisibleBudget(
+  cir: CirPayload,
+  rootEnv: CirEnv,
+  localUi: Record<string, string | boolean>
+): Set<string> {
+  const allowed = new Set<string>();
+  let count = 0;
+
+  const walkChildren = (node: CirNode, env: CirEnv, path: string) => {
+    if (node.each) {
+      const listVal = evalCirExpr(cir, node.each.listExpr, env).value;
+      if (!Array.isArray(listVal)) return;
+      const lim = Math.min(listVal.length, CIR_MAX_LIST_ITEMS);
+      const tplIdx = node.each.templateNode;
+      for (let i = 0; i < lim; i++) {
+        if (count >= CIR_MAX_RENDERED_NODES) return;
+        walk(tplIdx, { ...env, item: listVal[i]!, index: i }, `${path}#${i}`);
+      }
+      return;
+    }
+    const kids = node.children ?? [];
+    for (let i = 0; i < kids.length; i++) {
+      if (count >= CIR_MAX_RENDERED_NODES) return;
+      walk(kids[i]!, env, `${path}.${i}`);
+    }
+  };
+
+  const walk = (nodeIdx: number, env: CirEnv, path: string) => {
+    if (count >= CIR_MAX_RENDERED_NODES) return;
+    const node = cir.nodes[nodeIdx];
+    if (!node || !cirWhen(cir, env, node)) return;
+    count += 1;
+    allowed.add(path);
+    const p = node.props ?? {};
+
+    if (node.type === "Match") {
+      const target = node.cases?.[env.size] ?? node.cases?.default;
+      if (target === undefined) return;
+      const list = Array.isArray(target) ? target : [target];
+      for (let i = 0; i < list.length; i++) {
+        walk(list[i]!, env, `${path}.m${i}`);
+      }
+      return;
+    }
+
+    if (node.type === "Tabs") {
+      const tabNodes = (node.children ?? [])
+        .map((idx) => ({ idx, tab: cir.nodes[idx] }))
+        .filter((e): e is { idx: number; tab: CirNode } => Boolean(e.tab));
+      const firstId = tabNodes[0] ? cirTabIdOf(tabNodes[0].tab, 0) : "";
+      const defaultId =
+        typeof p.active === "string" &&
+        tabNodes.some((e, i) => cirTabIdOf(e.tab, i) === p.active)
+          ? p.active
+          : firstId;
+      const bind = typeof p.bind === "string" ? p.bind : undefined;
+      const boundRaw = bind ? env.state[bind] : undefined;
+      const bound = typeof boundRaw === "string" ? boundRaw : undefined;
+      const localVal = localUi[path];
+      const localActive = typeof localVal === "string" ? localVal : defaultId;
+      const activeId =
+        bound && tabNodes.some((e, i) => cirTabIdOf(e.tab, i) === bound)
+          ? bound
+          : localActive;
+      const activeEntry =
+        tabNodes.find((e, i) => cirTabIdOf(e.tab, i) === activeId) ?? tabNodes[0];
+      if (activeEntry) {
+        const activeIdx = tabNodes.indexOf(activeEntry);
+        walkChildren(activeEntry.tab, env, `${path}.t${activeIdx}`);
+      }
+      return;
+    }
+
+    if (node.type === "Collapse") {
+      const bind = typeof p.bind === "string" ? p.bind : undefined;
+      const bound = bind ? env.state[bind] : undefined;
+      const localVal = localUi[path];
+      const localOpen = typeof localVal === "boolean" ? localVal : Boolean(p.open);
+      const open = bound !== undefined ? cirToBool(bound) : localOpen;
+      if (open) {
+        walkChildren(node, env, path);
+      }
+      return;
+    }
+
+    if (node.type === "Diff" && (p.mode === "split" || p.mode === "swipe")) {
+      const kids = node.children ?? [];
+      if (kids[0] !== undefined) walk(kids[0], env, `${path}.d0`);
+      if (kids[1] !== undefined) walk(kids[1], env, `${path}.d1`);
+      return;
+    }
+
+    if (node.type === "Surface" && !node.each && isTileSize(env.size)) {
+      const kids = node.children ?? [];
+      const rawShown = kids.filter((idx) => {
+        const c = cir.nodes[idx];
+        return c && cirWhen(cir, env, c);
+      });
+      if (rawShown.length === 1) {
+        const only = cir.nodes[rawShown[0]!];
+        if (
+          only?.type === "Stack" &&
+          !only.each &&
+          only.when === undefined &&
+          (!only.props?.align || only.props.align === "stretch")
+        ) {
+          const stackKids = only.children ?? [];
+          for (let i = 0; i < stackKids.length; i++) {
+            walk(stackKids[i]!, env, `${path}.s${i}`);
+          }
+          return;
+        }
+      }
+    }
+
+    walkChildren(node, env, path);
+  };
+
+  walk(cir.root, rootEnv, "0");
+  return allowed;
 }
 
-type NodeProps = {
-  node: ViewNode;
-  state: ViewState;
-  size: ViewSize;
+type CirNodeProps = {
+  cir: CirPayload;
+  nodeIdx: number;
+  nodePath: string;
+  env: CirEnv;
   locale: string;
   timeZone?: string | undefined;
-  onUpdateState: (updater: (prev: ViewState) => ViewState) => void;
+  onUpdateState: (updater: (prev: CirState) => CirState) => void;
   onRequest: (proposal: string) => void;
   onOpenLink: (url: string) => void;
   onExpand?: (() => void) | undefined;
+  visibleBudget: Set<string>;
+  localUi: Record<string, string | boolean>;
+  onSetLocalUi: (path: string, val: string | boolean) => void;
 };
 
-/** Carries out an action; undefined where it has nowhere to go here. */
-function runAction(
-  action: ViewAction | undefined,
-  { state, size, onUpdateState, onRequest, onOpenLink, onExpand }: NodeProps
-): (() => void) | undefined {
-  if (!action || !showsAction(action, size) || ("expand" in action && !onExpand))
-    return undefined;
-  return () => {
-    const outcome = applyViewAction(action, state);
-    if (outcome.stateChanged) onUpdateState(() => outcome.nextState);
-    if (outcome.request) onRequest(outcome.request);
-    if (outcome.openUrl) onOpenLink(outcome.openUrl);
-    if (outcome.expand) onExpand?.();
-  };
+function isExprBox(v: unknown): v is { $expr: CirExprRef } {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    !Array.isArray(v) &&
+    Object.prototype.hasOwnProperty.call(v, "$expr")
+  );
 }
 
-function Children(props: NodeProps & { nodes: readonly ViewNode[] }) {
-  const { nodes, ...rest } = props;
+function cirVal(cir: CirPayload, env: CirEnv, raw: unknown): CirValue {
+  if (isExprBox(raw)) {
+    return evalCirExpr(cir, raw.$expr, env).value;
+  }
+  if (
+    raw === null ||
+    typeof raw === "boolean" ||
+    typeof raw === "number" ||
+    typeof raw === "string"
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+function cirStr(cir: CirPayload, env: CirEnv, raw: unknown): string {
+  if (raw === undefined || raw === null) return "";
+  if (isExprBox(raw)) return cirToStr(evalCirExpr(cir, raw.$expr, env).value);
+  return cirToStr(raw as CirValue);
+}
+
+function cirNum(cir: CirPayload, env: CirEnv, raw: unknown, fallback = 0): number {
+  if (raw === undefined || raw === null) return fallback;
+  if (isExprBox(raw)) return cirToNum(evalCirExpr(cir, raw.$expr, env).value);
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  return cirToNum(raw as CirValue);
+}
+
+function cirWhen(cir: CirPayload, env: CirEnv, node: CirNode): boolean {
+  if (node.when === undefined) return true;
+  return cirToBool(evalCirExpr(cir, node.when, env).value);
+}
+
+function cirShowsHandler(
+  cir: CirPayload,
+  handlerIdx: number | undefined,
+  size: ViewSize,
+  onExpand: (() => void) | undefined
+): boolean {
+  if (handlerIdx === undefined) return false;
+  const ops = cir.handlers[handlerIdx];
+  if (!ops || ops.length === 0) return false;
+  const onlyExpand = ops.every((op) => op[0] === "expand");
+  if (onlyExpand && (!isTileSize(size) || !onExpand)) return false;
+  return true;
+}
+
+function invokeCirHandler(
+  handlerIdx: number | undefined,
+  props: CirNodeProps,
+  eventValue?: CirValue
+): Promise<boolean> | boolean {
+  if (handlerIdx === undefined) return false;
+  const { cir, env, onUpdateState, onRequest, onOpenLink, onExpand } = props;
+  let copiedText: string | undefined;
+  let reqText: string | undefined;
+  let openUrlStr: string | undefined;
+  let shouldExpand = false;
+
+  onUpdateState((prev) => {
+    const runEnv: CirEnv = {
+      ...env,
+      state: prev,
+      ...(eventValue !== undefined ? { eventValue } : {}),
+    };
+    const outcome = runCirHandler(cir, handlerIdx, runEnv);
+    copiedText = outcome.copied;
+    reqText = outcome.request;
+    openUrlStr = outcome.openUrl;
+    shouldExpand = Boolean(outcome.expand);
+    return outcome.stateChanged ? outcome.nextState : prev;
+  });
+
+  if (reqText) onRequest(reqText);
+  if (openUrlStr) onOpenLink(openUrlStr);
+  if (shouldExpand && isTileSize(env.size)) onExpand?.();
+  if (copiedText) {
+    const clip = navigator.clipboard;
+    if (clip && typeof clip.writeText === "function") {
+      return clip.writeText(copiedText).then(
+        () => true,
+        () => false
+      );
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Atomically updates a bound state slot and runs `onChange` against the post-bind state,
+ * preventing stale-state overwrites and enforcing `isValidCirStateKey`.
+ */
+function applyBindAndChange(
+  bindKey: string,
+  nextVal: CirValue | ((prev: CirState) => CirValue),
+  handlerIdx: number | undefined,
+  props: CirNodeProps
+) {
+  const { cir, env, onUpdateState, onRequest, onOpenLink, onExpand } = props;
+  const validKey = bindKey && isValidCirStateKey(bindKey) ? bindKey : "";
+  if (!validKey && handlerIdx === undefined) return;
+  let copiedText: string | undefined;
+  let reqText: string | undefined;
+  let openUrlStr: string | undefined;
+  let shouldExpand = false;
+
+  onUpdateState((prev) => {
+    const resolved = typeof nextVal === "function" ? nextVal(prev) : nextVal;
+    let afterBind = prev;
+    if (validKey) {
+      const cand = { ...prev, [validKey]: resolved };
+      if (isCirStateWithinBudget(cand)) {
+        afterBind = cand;
+      }
+    }
+    if (handlerIdx === undefined) return afterBind;
+    const outcome = runCirHandler(cir, handlerIdx, {
+      ...env,
+      state: afterBind,
+      eventValue: resolved,
+    });
+    copiedText = outcome.copied;
+    reqText = outcome.request;
+    openUrlStr = outcome.openUrl;
+    shouldExpand = Boolean(outcome.expand);
+    return outcome.stateChanged ? outcome.nextState : afterBind;
+  });
+
+  if (reqText) onRequest(reqText);
+  if (openUrlStr) onOpenLink(openUrlStr);
+  if (shouldExpand && isTileSize(env.size)) onExpand?.();
+  if (copiedText) {
+    const clip = navigator.clipboard;
+    if (clip && typeof clip.writeText === "function") {
+      void clip.writeText(copiedText).catch(() => {});
+    }
+  }
+}
+
+function CirChildren({
+  cir,
+  node,
+  nodePath,
+  env,
+  locale,
+  timeZone,
+  onUpdateState,
+  onRequest,
+  onOpenLink,
+  onExpand,
+  visibleBudget,
+  localUi,
+  onSetLocalUi,
+}: Omit<CirNodeProps, "nodeIdx"> & { node: CirNode }) {
+  if (node.each) {
+    const listVal = evalCirExpr(cir, node.each.listExpr, env).value;
+    if (!Array.isArray(listVal)) return null;
+    const lim = Math.min(listVal.length, CIR_MAX_LIST_ITEMS);
+    const tplIdx = node.each.templateNode;
+    return (
+      <>
+        {listVal.slice(0, lim).map((item, idx) => (
+          <RenderCirNode
+            key={idx}
+            cir={cir}
+            nodeIdx={tplIdx}
+            nodePath={`${nodePath}#${idx}`}
+            env={{ ...env, item, index: idx }}
+            locale={locale}
+            timeZone={timeZone}
+            onUpdateState={onUpdateState}
+            onRequest={onRequest}
+            onOpenLink={onOpenLink}
+            onExpand={onExpand}
+            visibleBudget={visibleBudget}
+            localUi={localUi}
+            onSetLocalUi={onSetLocalUi}
+          />
+        ))}
+      </>
+    );
+  }
+  const kids = node.children ?? [];
   return (
     <>
-      {nodes.map((child, idx) => (
-        <RenderNode key={idx} {...rest} node={child} />
+      {kids.map((childIdx, i) => (
+        <RenderCirNode
+          key={`${childIdx}-${i}`}
+          cir={cir}
+          nodeIdx={childIdx}
+          nodePath={`${nodePath}.${i}`}
+          env={env}
+          locale={locale}
+          timeZone={timeZone}
+          onUpdateState={onUpdateState}
+          onRequest={onRequest}
+          onOpenLink={onOpenLink}
+          onExpand={onExpand}
+          visibleBudget={visibleBudget}
+          localUi={localUi}
+          onSetLocalUi={onSetLocalUi}
+        />
       ))}
     </>
   );
 }
 
-function RenderNode(props: NodeProps) {
-  const { node, state, size, onUpdateState, onOpenLink } = props;
-  if (!evaluateWhen(node.when, state, size)) return null;
-  const text = (template: string) => interpolateTemplate(template, state);
+function cirHoldsList(cir: CirPayload, nodeIdx: number, env: CirEnv): boolean {
+  const node = cir.nodes[nodeIdx];
+  if (!node || !cirWhen(cir, env, node)) return false;
+  if (node.type === "List") {
+    if (node.each) {
+      const v = evalCirExpr(cir, node.each.listExpr, env).value;
+      return Array.isArray(v) && v.length > 1;
+    }
+    if (Array.isArray(node.props?.items)) {
+      return (node.props.items as unknown[]).length > 1;
+    }
+    const visible = (node.children ?? []).filter((idx) => {
+      const child = cir.nodes[idx];
+      return child && cirWhen(cir, env, child);
+    });
+    return visible.length > 1;
+  }
+  if (node.type === "Inset" || node.type === "Stack") {
+    return (node.children ?? []).some((idx) => cirHoldsList(cir, idx, env));
+  }
+  return false;
+}
+
+const textIdentity = (val: string) => val;
+
+function RenderCirNode(props: CirNodeProps) {
+  const { cir, nodeIdx, nodePath, env, locale, timeZone, onOpenLink, visibleBudget } =
+    props;
+  if (!visibleBudget.has(nodePath)) return null;
+  const node = cir.nodes[nodeIdx];
+  if (!node || !cirWhen(cir, env, node)) return null;
+  const p = node.props ?? {};
+  const s = (raw: unknown) => cirStr(cir, env, raw);
+  const n = (raw: unknown, fb = 0) => cirNum(cir, env, raw, fb);
+  const viewState = toViewState(env.state);
 
   switch (node.type) {
-    case "stack":
+    case "Match": {
+      const target = node.cases?.[env.size] ?? node.cases?.default;
+      if (target === undefined) return null;
+      const list = Array.isArray(target) ? target : [target];
+      return (
+        <>
+          {list.map((idx, i) => (
+            <RenderCirNode
+              key={`${idx}-${i}`}
+              {...props}
+              nodeIdx={idx}
+              nodePath={`${nodePath}.m${i}`}
+            />
+          ))}
+        </>
+      );
+    }
+
+    case "Stack": {
+      const gap = typeof p.gap === "string" ? p.gap : "md";
+      const align = typeof p.align === "string" ? p.align : undefined;
       return (
         <div
-          data-stack={!node.align || node.align === "stretch" || undefined}
+          data-stack={!align || align === "stretch" || undefined}
           className={cx(
             "flex min-w-0 flex-col",
-            isTileSize(size) && holdsList(node, state, size) && "min-h-0",
-            GAP[node.gap ?? "md"],
-            node.align === "center" && "items-center",
-            node.align === "end" && "items-end",
-            node.align === "start" && "items-start"
+            isTileSize(env.size) && cirHoldsList(cir, nodeIdx, env) && "min-h-0",
+            GAP[gap] ?? GAP.md,
+            align === "center" && "items-center",
+            align === "end" && "items-end",
+            align === "start" && "items-start"
           )}
         >
-          <Children {...props} nodes={node.children} />
+          <CirChildren {...props} node={node} />
         </div>
       );
+    }
 
-    case "row":
+    case "Row": {
+      const gap = typeof p.gap === "string" ? p.gap : "md";
+      const align = typeof p.align === "string" ? p.align : "center";
+      const justify = typeof p.justify === "string" ? p.justify : undefined;
       return (
         <div
           className={cx(
             "flex min-w-0 flex-row",
-            GAP[node.gap ?? "md"],
-            node.wrap === false ? "flex-nowrap" : "flex-wrap",
-            node.align === "start"
+            GAP[gap] ?? GAP.md,
+            p.wrap === false ? "flex-nowrap" : "flex-wrap",
+            align === "start"
               ? "items-start"
-              : node.align === "end"
+              : align === "end"
                 ? "items-end"
                 : "items-center",
-            node.justify === "between" && "justify-between",
-            node.justify === "end" && "justify-end"
+            justify === "between" && "justify-between",
+            justify === "end" && "justify-end"
           )}
         >
-          <Children {...props} nodes={node.children} />
+          <CirChildren {...props} node={node} />
         </div>
       );
+    }
 
-    case "grid":
-      return <DeclarativeGrid {...props} node={node} />;
+    case "Grid":
+      return <CirGrid {...props} node={node} />;
 
-    case "surface":
-      return <DeclarativeSurface {...props} node={node} />;
+    case "Surface":
+      return <CirSurface {...props} node={node} />;
 
-    case "inset":
-      return <DeclarativeInset {...props} node={node} />;
+    case "Inset":
+      return <CirInset {...props} node={node} />;
 
-    case "list":
-      return <DeclarativeList {...props} node={node} />;
+    case "List":
+      return <CirList {...props} node={node} />;
 
-    case "divider":
+    case "Item":
+      return <CirStandaloneItem {...props} />;
+
+    case "Divider":
       return <hr className={cx("m-0 border-0 border-t-[0.5px]", RULE)} />;
 
-    case "text": {
+    case "Text": {
+      const roleName = typeof p.role === "string" ? p.role : "body";
       const role =
-        node.role === "title"
+        roleName === "title"
           ? "text-md font-semibold text-primary"
-          : node.role === "heading"
+          : roleName === "heading"
             ? "text-sm font-semibold text-primary"
-            : node.role === "label"
+            : roleName === "label"
               ? LABEL
-              : node.role === "caption"
+              : roleName === "caption"
                 ? "text-xs text-tertiary"
-                : node.role === "mono"
+                : roleName === "mono"
                   ? "font-mono text-xs text-secondary"
                   : "text-sm text-secondary";
-      const lines = textLines(node.lines, size);
-      const words = text(node.text);
+      const lines = textLines(
+        typeof p.lines === "number" ? p.lines : undefined,
+        env.size
+      );
+      const words = s(p.text);
+      const tone = p.tone as ViewTone | undefined;
+      const emphasis = Array.isArray(p.emphasis)
+        ? p.emphasis.map((e) => s(e))
+        : undefined;
       return (
         <p
           className={cx(
             "m-0 shrink-0 whitespace-pre-wrap break-words",
             lines ? CLAMP[lines] : undefined,
             role,
-            node.bold && "font-semibold text-primary",
-            node.tone && node.tone !== "neutral" && TONE_TEXT[node.tone],
-            node.muted && "text-tertiary"
+            p.bold === true && "font-semibold text-primary",
+            tone && tone !== "neutral" && TONE_TEXT[tone],
+            p.muted === true && "text-tertiary"
           )}
         >
-          {node.emphasis
-            ? emphasisRuns(words, node.emphasis.map(text)).map((run, idx) =>
+          {emphasis
+            ? emphasisRuns(words, emphasis).map((run, idx) =>
                 run.strong ? (
                   <strong key={idx} className="font-medium text-primary">
                     {run.text}
@@ -699,28 +1239,117 @@ function RenderNode(props: NodeProps) {
       );
     }
 
-    case "metric":
-      return <DeclarativeMetric node={node} text={text} size={size} />;
-
-    case "badge":
+    case "Metric": {
+      const rawVal = cirVal(cir, env, p.value);
+      const metricNode: Extract<ViewNode, { type: "metric" }> = {
+        type: "metric",
+        ...(p.label !== undefined ? { label: s(p.label) } : {}),
+        value: typeof rawVal === "number" ? rawVal : cirToStr(rawVal),
+        ...(p.unit !== undefined ? { unit: s(p.unit) } : {}),
+        ...(p.delta && typeof p.delta === "object"
+          ? {
+              delta: {
+                ...(p.delta as { direction?: "up" | "down" | "flat"; good?: boolean }),
+                value: s((p.delta as { value?: unknown }).value),
+              },
+            }
+          : {}),
+        ...(p.caption !== undefined ? { caption: s(p.caption) } : {}),
+      };
       return (
-        <StatusBadge part={node} className="self-start">
-          {text(node.label)}
+        <DeclarativeMetric node={metricNode} text={textIdentity} size={env.size} />
+      );
+    }
+
+    case "Badge":
+      return (
+        <StatusBadge
+          part={{
+            ...(p.tone ? { tone: p.tone as ViewTone } : {}),
+            ...(p.status ? { status: p.status as ViewStatus } : {}),
+          }}
+          className="self-start"
+        >
+          {s(p.label ?? p.text)}
         </StatusBadge>
       );
 
-    case "progress":
-      return <DeclarativeProgress node={node} state={state} size={size} text={text} />;
+    case "Progress": {
+      const segments = Array.isArray(p.segments)
+        ? (p.segments as Array<Record<string, unknown>>).map((seg) => ({
+            label: s(seg?.label),
+            value: n(seg?.value, 0),
+            ...(seg?.valueText !== undefined ? { valueText: s(seg.valueText) } : {}),
+            ...(seg?.tone ? { tone: seg.tone as ViewTone } : {}),
+          }))
+        : undefined;
+      const progressNode: Extract<ViewNode, { type: "progress" }> = {
+        type: "progress",
+        ...(p.label !== undefined ? { label: s(p.label) } : {}),
+        ...(p.value !== undefined ? { value: n(p.value, 0) } : {}),
+        ...(typeof p.max === "number" ? { max: p.max } : {}),
+        ...(p.valueText !== undefined ? { valueText: s(p.valueText) } : {}),
+        ...(p.tone ? { tone: p.tone as ViewTone } : {}),
+        ...(typeof p.steps === "number" ? { steps: p.steps } : {}),
+        ...(segments ? { segments } : {}),
+      };
+      return (
+        <DeclarativeProgress
+          node={progressNode}
+          state={viewState}
+          size={env.size}
+          text={textIdentity}
+        />
+      );
+    }
 
-    case "gauge":
-      return <DeclarativeGauge node={node} state={state} size={size} text={text} />;
+    case "Gauge": {
+      const gaugeNode: Extract<ViewNode, { type: "gauge" }> = {
+        type: "gauge",
+        value: n(p.value, 0),
+        ...(typeof p.min === "number" ? { min: p.min } : {}),
+        ...(typeof p.max === "number" ? { max: p.max } : {}),
+        ...(p.valueText !== undefined ? { valueText: s(p.valueText) } : {}),
+        ...(p.label !== undefined ? { label: s(p.label) } : {}),
+        ...(Array.isArray(p.ends) ? { ends: p.ends.map((e) => s(e)) } : {}),
+        ...(p.style === "arc" || p.style === "ring" ? { style: p.style } : {}),
+        ...(p.tone ? { tone: p.tone as ViewTone } : {}),
+      };
+      return (
+        <DeclarativeGauge
+          node={gaugeNode}
+          state={viewState}
+          size={env.size}
+          text={textIdentity}
+        />
+      );
+    }
 
-    case "kv": {
-      const tile = isTileSize(size);
-      const stacked = !tile && stacksValues(node.items);
+    case "Kv": {
+      const items = (Array.isArray(p.items) ? p.items : []) as Array<{
+        label: unknown;
+        value: unknown;
+        mono?: boolean;
+        tone?: ViewTone;
+        badge?: unknown;
+      }>;
+      const resolvedItems: Extract<ViewNode, { type: "kv" }>["items"] = items.map(
+        (it) => {
+          const val = cirVal(cir, env, it.value);
+          return {
+            label: s(it.label),
+            value: typeof val === "number" ? val : cirToStr(val),
+            ...(it.mono !== undefined ? { mono: it.mono } : {}),
+            ...(it.tone !== undefined ? { tone: it.tone } : {}),
+            ...(it.badge !== undefined ? { badge: s(it.badge) } : {}),
+          };
+        }
+      );
+      const tile = isTileSize(env.size);
+      const stacked = !tile && stacksValues(resolvedItems);
       return (
         <dl className="m-0 flex min-w-0 shrink-0 flex-col">
-          {node.items.map((item, idx) => (
+          {resolvedItems.map((item, idx) => (
             <div
               key={idx}
               className={cx(
@@ -730,7 +1359,7 @@ function RenderNode(props: NodeProps) {
                 tile ? "py-xs" : "py-md",
                 idx > 0 && cx("border-t-[0.5px]", RULE),
                 idx === 0 && "pt-xs",
-                idx === node.items.length - 1 && "pb-xs"
+                idx === resolvedItems.length - 1 && "pb-xs"
               )}
             >
               <dt
@@ -740,7 +1369,7 @@ function RenderNode(props: NodeProps) {
                   tile && "truncate"
                 )}
               >
-                {text(item.label)}
+                {item.label}
               </dt>
               <dd
                 className={cx(
@@ -762,7 +1391,7 @@ function RenderNode(props: NodeProps) {
                 >
                   {typeof item.value === "number"
                     ? formatFiniteNumber(item.value)
-                    : text(item.value)}
+                    : item.value}
                 </span>
                 {item.badge ? (
                   <Badge color={TONE_BADGE[item.tone ?? "neutral"]} size="sm">
@@ -776,101 +1405,307 @@ function RenderNode(props: NodeProps) {
       );
     }
 
-    case "table":
-      return <DeclarativeTable node={node} state={state} />;
+    case "Table": {
+      const rawRows = Array.isArray(p.rows) ? p.rows : [];
+      const rows: ViewTableCell[][] = rawRows
+        .filter((r): r is unknown[] => Array.isArray(r))
+        .map((r) =>
+          r.map((cell): ViewTableCell => {
+            if (cell === null || cell === undefined) return null;
+            if (isExprBox(cell)) {
+              const v = cirVal(cir, env, cell);
+              if (v === null || v === undefined) return null;
+              if (typeof v === "boolean") return v;
+              return typeof v === "number" ? v : cirToStr(v);
+            }
+            if (cell && typeof cell === "object" && !Array.isArray(cell)) {
+              const c = cell as Record<string, unknown>;
+              return {
+                text: s(c.text),
+                ...(c.mono !== undefined ? { mono: Boolean(c.mono) } : {}),
+                ...(c.tone ? { tone: c.tone as ViewTone } : {}),
+                ...(c.badge !== undefined ? { badge: s(c.badge) } : {}),
+              };
+            }
+            if (typeof cell === "boolean") return cell;
+            if (typeof cell === "number" && Number.isFinite(cell)) return cell;
+            return s(cell);
+          })
+        );
+      const tableNode: Extract<ViewNode, { type: "table" }> = {
+        type: "table",
+        columns: Array.isArray(p.columns) ? p.columns.map((c) => s(c)) : [],
+        rows,
+        ...(Array.isArray(p.align)
+          ? { align: p.align as Array<"left" | "center" | "right"> }
+          : {}),
+      };
+      return <DeclarativeTable node={tableNode} />;
+    }
 
-    case "chart":
-      return isMicroChart(node, size) ? (
-        <DeclarativeMicroChart node={node} size={size} />
+    case "Chart": {
+      const values = Array.isArray(p.values) ? p.values.map((v) => n(v, 0)) : undefined;
+      const from = Array.isArray(p.from) ? p.from.map((v) => n(v, 0)) : undefined;
+      const series = Array.isArray(p.series)
+        ? (p.series as Array<Record<string, unknown>>).map((sr) => ({
+            name: s(sr?.name ?? sr?.label),
+            values: Array.isArray(sr?.values)
+              ? (sr.values as unknown[]).map((v) => n(v, 0))
+              : [],
+            ...(sr?.tone ? { tone: sr.tone as ViewTone } : {}),
+          }))
+        : undefined;
+      const chartNode: Extract<ViewNode, { type: "chart" }> = {
+        type: "chart",
+        chart: (p.chart === "line" || p.chart === "dots" ? p.chart : "bar") as
+          | "bar"
+          | "line"
+          | "dots",
+        ...(p.title !== undefined ? { title: s(p.title) } : {}),
+        ...(p.unit !== undefined ? { unit: s(p.unit) } : {}),
+        labels: Array.isArray(p.labels) ? p.labels.map((l) => s(l)) : [],
+        ...(values ? { values } : {}),
+        ...(from ? { from } : {}),
+        ...(typeof p.max === "number" ? { max: p.max } : {}),
+        ...(typeof p.highlight === "string" ? { highlight: p.highlight } : {}),
+        ...(p.tone ? { tone: p.tone as ViewTone } : {}),
+        ...(series ? { series } : {}),
+      };
+      return isMicroChart(chartNode, env.size) ? (
+        <DeclarativeMicroChart node={chartNode} size={env.size} />
       ) : (
-        <DeclarativeChart node={node} />
+        <DeclarativeChart node={chartNode} />
+      );
+    }
+
+    case "RangeBar": {
+      const ranges = Array.isArray(p.ranges)
+        ? (p.ranges as Array<Record<string, unknown>>).map((rg) => ({
+            label: s(rg?.label),
+            start: n(rg?.start ?? rg?.from, 0),
+            end: n(rg?.end ?? rg?.to, 0),
+            ...(rg?.tone ? { tone: rg.tone as ViewTone } : {}),
+            ...(rg?.meta !== undefined ? { meta: s(rg.meta) } : {}),
+          }))
+        : [];
+      const rangeNode: Extract<ViewNode, { type: "range_bar" }> = {
+        type: "range_bar",
+        ...(p.label !== undefined ? { label: s(p.label) } : {}),
+        min: typeof p.min === "number" ? p.min : 0,
+        max: typeof p.max === "number" ? p.max : 100,
+        ...(Array.isArray(p.ticks) ? { ticks: p.ticks.map((t) => s(t)) } : {}),
+        ranges,
+      };
+      return <DeclarativeRangeBar node={rangeNode} text={textIdentity} />;
+    }
+
+    case "Clock": {
+      const timeVal = p.time !== undefined ? n(p.time, env.now) : env.now;
+      return (
+        <CirClockView
+          nowMs={timeVal}
+          locale={locale}
+          timeZone={timeZone}
+          showSeconds={p.showSeconds === true || cir.clock === "1s"}
+          label={p.label !== undefined ? s(p.label) : undefined}
+        />
+      );
+    }
+
+    case "Svg":
+      return (
+        <CirSvgView
+          viewBox={typeof p.viewBox === "string" ? p.viewBox : "0 0 24 24"}
+          width={typeof p.width === "number" ? p.width : undefined}
+          height={typeof p.height === "number" ? p.height : undefined}
+          ariaLabel={typeof p.ariaLabel === "string" ? p.ariaLabel : undefined}
+          shapes={(Array.isArray(p.shapes) ? p.shapes : []) as CirSvgShape[]}
+        />
       );
 
-    case "tabs":
-      return <DeclarativeTabs {...props} node={node} />;
+    case "Media":
+      return (
+        <CirMediaView
+          src={p.src !== undefined ? s(p.src) : undefined}
+          alt={p.alt !== undefined ? s(p.alt) : undefined}
+          caption={p.caption !== undefined ? s(p.caption) : undefined}
+          width={typeof p.width === "number" ? p.width : undefined}
+          height={typeof p.height === "number" ? p.height : undefined}
+          aspectRatio={typeof p.aspectRatio === "string" ? p.aspectRatio : undefined}
+        />
+      );
 
-    case "collapse":
-      return <DeclarativeCollapse {...props} node={node} />;
+    case "LinkCard":
+      return (
+        <CirLinkCardView
+          title={s(p.title ?? p.label)}
+          href={s(p.href ?? p.url)}
+          detail={p.detail !== undefined ? s(p.detail) : undefined}
+          domain={p.domain !== undefined ? s(p.domain) : undefined}
+          favicon={p.favicon !== undefined ? s(p.favicon) : undefined}
+          ogImage={
+            p.ogImage !== undefined
+              ? s(p.ogImage)
+              : p.image !== undefined
+                ? s(p.image)
+                : undefined
+          }
+          compact={p.compact === true}
+          onOpenLink={onOpenLink}
+        />
+      );
 
-    case "toggle": {
-      const checked = isTruthyScalar(readState(state, node.bind));
-      const key = node.bind;
-      const change = (next: boolean) =>
-        onUpdateState((prev) => ({ ...prev, [key]: next }));
-      return node.style === "check" ? (
+    case "Diff": {
+      const mode = p.mode === "split" || p.mode === "swipe" ? p.mode : "text";
+      if (mode === "split" || mode === "swipe") {
+        const kids = node.children ?? [];
+        const beforeNode =
+          kids[0] !== undefined ? (
+            <RenderCirNode {...props} nodeIdx={kids[0]} nodePath={`${nodePath}.d0`} />
+          ) : (
+            <p className="m-0 text-sm text-secondary">{s(p.before)}</p>
+          );
+        const afterNode =
+          kids[1] !== undefined ? (
+            <RenderCirNode {...props} nodeIdx={kids[1]} nodePath={`${nodePath}.d1`} />
+          ) : (
+            <p className="m-0 text-sm text-secondary">{s(p.after)}</p>
+          );
+        const bindKey = typeof p.bind === "string" ? p.bind : undefined;
+        const boundVal =
+          bindKey !== undefined && typeof env.state[bindKey] === "number"
+            ? (env.state[bindKey] as number)
+            : undefined;
+        return (
+          <CirSplitOrSwipeDiff
+            mode={mode}
+            title={p.title !== undefined ? s(p.title) : undefined}
+            beforeLabel={p.beforeLabel !== undefined ? s(p.beforeLabel) : undefined}
+            afterLabel={p.afterLabel !== undefined ? s(p.afterLabel) : undefined}
+            beforeNode={beforeNode}
+            afterNode={afterNode}
+            initial={typeof p.initial === "number" ? p.initial : undefined}
+            value={boundVal}
+            onChange={(ratio) => {
+              applyBindAndChange(bindKey ?? "", ratio, node.onChange, props);
+            }}
+          />
+        );
+      }
+      const segments = Array.isArray(p.segments)
+        ? (p.segments as Array<Record<string, unknown>>).map((seg) => ({
+            text: s(seg?.text),
+            kind: (seg?.kind === "add" || seg?.kind === "del" ? seg.kind : "same") as
+              | "add"
+              | "del"
+              | "same",
+          }))
+        : [];
+      const diffNode: Extract<ViewNode, { type: "diff" }> = {
+        type: "diff",
+        ...(p.title !== undefined ? { title: s(p.title) } : {}),
+        segments,
+      };
+      return <DeclarativeDiff node={diffNode} text={textIdentity} />;
+    }
+
+    case "Tabs":
+      return <CirTabs {...props} node={node} />;
+
+    case "Tab":
+      return <CirChildren {...props} node={node} />;
+
+    case "Collapse":
+      return <CirCollapse {...props} node={node} />;
+
+    case "Toggle": {
+      const key = typeof p.bind === "string" ? p.bind : "";
+      const checked = key ? cirToBool(env.state[key] ?? false) : false;
+      const label = s(p.label);
+      const note = p.note !== undefined ? s(p.note) : undefined;
+      const change = (next: boolean) => {
+        applyBindAndChange(key, next, node.onChange, props);
+      };
+      return p.style === "check" ? (
         <Checkbox
           size="sm"
-          label={text(node.label)}
-          {...(node.note ? { hint: text(node.note) } : {})}
+          label={label}
+          {...(note ? { hint: note } : {})}
           checked={checked}
           onChange={(e) => change(e.target.checked)}
         />
       ) : (
         <Toggle
           size="sm"
-          label={text(node.label)}
-          {...(node.note ? { hint: text(node.note) } : {})}
+          label={label}
+          {...(note ? { hint: note } : {})}
           checked={checked}
           onChange={(e) => change(e.target.checked)}
         />
       );
     }
 
-    case "slider": {
-      const raw = readState(state, node.bind);
-      const num = typeof raw === "number" ? raw : Number(raw);
-      const current = Number.isFinite(num)
-        ? Math.max(node.min, Math.min(node.max, num))
-        : node.min;
-      const step = typeof node.step === "number" && node.step > 0 ? node.step : 1;
-      const key = node.bind;
-      const label = text(node.label);
+    case "Slider": {
+      const key = typeof p.bind === "string" ? p.bind : "";
+      const min = typeof p.min === "number" ? p.min : 0;
+      const max = typeof p.max === "number" ? p.max : 100;
+      const step = typeof p.step === "number" && p.step > 0 ? p.step : 1;
+      const raw = key ? env.state[key] : undefined;
+      const num = typeof raw === "number" ? raw : cirToNum(raw ?? min);
+      const current = Number.isFinite(num) ? Math.max(min, Math.min(max, num)) : min;
+      const label = s(p.label);
+      const unit = p.unit !== undefined ? s(p.unit) : undefined;
       return (
         <div className="flex min-w-0 flex-col">
           <div className="flex items-baseline justify-between gap-md text-sm">
             <span className="text-secondary">{label}</span>
             <span className="font-medium text-primary">
               {formatFiniteNumber(current)}
-              {node.unit ? (
-                <span className="ml-xs text-tertiary">{node.unit}</span>
-              ) : null}
+              {unit ? <span className="ml-xs text-tertiary">{unit}</span> : null}
             </span>
           </div>
           <Slider
             className="w-full"
-            min={node.min}
-            max={node.max}
+            min={min}
+            max={max}
             step={step}
             value={current}
             ariaLabel={label}
             formatValue={formatFiniteNumber}
             onValueChange={(next) => {
-              if (Number.isFinite(next))
-                onUpdateState((prev) => ({ ...prev, [key]: next }));
+              if (!Number.isFinite(next)) return;
+              applyBindAndChange(key, next, node.onChange, props);
             }}
           />
         </div>
       );
     }
 
-    case "stepper": {
-      const raw = readState(state, node.bind);
-      const num = typeof raw === "number" ? raw : Number(raw);
-      const current = Number.isFinite(num)
-        ? Math.max(node.min, Math.min(node.max, num))
-        : node.min;
-      const step = typeof node.step === "number" && node.step > 0 ? node.step : 1;
-      const key = node.bind;
-      const label = text(node.label);
-      const move = (by: number) =>
-        onUpdateState((prev) => {
-          const prevRaw = readState(prev, key);
-          const from = typeof prevRaw === "number" ? prevRaw : current;
-          const next = stepNumber(from, by, node.min, node.max);
-          return next === prevRaw ? prev : { ...prev, [key]: next };
-        });
-      // On the widget's face: the label, then two round tactile keys around the
-      // figure, `−` soft and `+` solid in the ink. Pion: `stepper`.
+    case "Stepper": {
+      const key = typeof p.bind === "string" ? p.bind : "";
+      const min = typeof p.min === "number" ? p.min : 0;
+      const max = typeof p.max === "number" ? p.max : 100;
+      const step = typeof p.step === "number" && p.step > 0 ? p.step : 1;
+      const raw = key ? env.state[key] : undefined;
+      const num = typeof raw === "number" ? raw : cirToNum(raw ?? min);
+      const current = Number.isFinite(num) ? Math.max(min, Math.min(max, num)) : min;
+      const label = s(p.label);
+      const unit = p.unit !== undefined ? s(p.unit) : undefined;
+      const move = (by: number) => {
+        applyBindAndChange(
+          key,
+          (prev) => {
+            const pRaw = key ? prev[key] : undefined;
+            const pNum = typeof pRaw === "number" ? pRaw : cirToNum(pRaw ?? min);
+            const cur = Number.isFinite(pNum)
+              ? Math.max(min, Math.min(max, pNum))
+              : min;
+            return stepNumber(cur, by, min, max);
+          },
+          node.onChange,
+          props
+        );
+      };
       const keyShape =
         "size-8 rounded-full border-0 p-0 shadow-none disabled:opacity-40";
       return (
@@ -887,7 +1722,7 @@ function RenderNode(props: NodeProps) {
               )}
               iconLeading={<MinusIcon aria-hidden />}
               aria-label={`${label} −`}
-              disabled={current <= node.min}
+              disabled={current <= min}
               onPress={() => move(-step)}
             />
             <output
@@ -895,8 +1730,8 @@ function RenderNode(props: NodeProps) {
               className="flex min-w-12 items-baseline justify-center gap-xxs text-title-3 font-semibold text-primary tabular-nums"
             >
               {formatFiniteNumber(current)}
-              {node.unit ? (
-                <span className="text-sm font-normal text-tertiary">{node.unit}</span>
+              {unit ? (
+                <span className="text-sm font-normal text-tertiary">{unit}</span>
               ) : null}
             </output>
             <Button
@@ -906,7 +1741,7 @@ function RenderNode(props: NodeProps) {
               className={cx(keyShape, PILL.primary, "px-0")}
               iconLeading={<PlusIcon aria-hidden />}
               aria-label={`${label} +`}
-              disabled={current >= node.max}
+              disabled={current >= max}
               onPress={() => move(step)}
             />
           </div>
@@ -914,30 +1749,36 @@ function RenderNode(props: NodeProps) {
       );
     }
 
-    case "segmented": {
-      const raw = readState(state, node.bind);
+    case "Segmented": {
+      const key = typeof p.bind === "string" ? p.bind : "";
+      const options = (Array.isArray(p.options) ? p.options : []) as Array<{
+        value: string;
+        label: unknown;
+      }>;
+      const raw = key ? env.state[key] : undefined;
       const value =
-        typeof raw === "string" && node.options.some((o) => o.value === raw)
+        typeof raw === "string" && options.some((o) => o.value === raw)
           ? raw
-          : // (an empty answer is one not given yet: nothing is chosen)
-            raw === ""
+          : raw === ""
             ? ""
-            : (node.options[0]?.value ?? "");
-      const key = node.bind;
+            : (options[0]?.value ?? "");
+      const label = p.label !== undefined ? s(p.label) : undefined;
       const control = (
         <ButtonGroup
           variant="segmented"
           shape="pill"
           size="medium"
-          aria-label={node.label ? text(node.label) : key}
-          items={node.options.map((o) => ({ id: o.value, label: text(o.label) }))}
+          aria-label={label ?? key}
+          items={options.map((o) => ({ id: o.value, label: s(o.label) }))}
           value={value}
-          onChange={(id) => onUpdateState((prev) => ({ ...prev, [key]: id }))}
+          onChange={(id) => {
+            applyBindAndChange(key, id, node.onChange, props);
+          }}
         />
       );
-      return node.label ? (
+      return label ? (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-md">
-          <span className="text-sm text-secondary">{text(node.label)}</span>
+          <span className="text-sm text-secondary">{label}</span>
           {control}
         </div>
       ) : (
@@ -945,203 +1786,93 @@ function RenderNode(props: NodeProps) {
       );
     }
 
-    case "diff":
-      return <DeclarativeDiff node={node} text={text} />;
-
-    case "range_bar":
-      return <DeclarativeRangeBar node={node} text={text} />;
-
-    case "svg": {
-      const box = parseViewBox(node.viewBox);
-      if (!box) return null;
+    case "Input": {
+      const key = typeof p.bind === "string" ? p.bind : "";
+      const value = key ? cirToStr(env.state[key] ?? "") : "";
       return (
-        <div>
-          <svg
-            viewBox={box.join(" ")}
-            // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- a drawing made of shapes, read out by its label.
-            role="img"
-            aria-label={node.ariaLabel}
-            className="h-auto max-h-72 w-full overflow-visible"
-            style={{ aspectRatio: `${box[2]} / ${box[3]}` }}
-          >
-            {node.shapes
-              .slice(0, 64)
-              .filter(isSafeSvgShape)
-              .map((shape, idx) => {
-                const shapeInk = SVG_INK[shape.tone ?? "neutral"]!;
-                const paint = {
-                  fill: liesUnderWords(shape, node.shapes)
-                    ? thin(shapeInk, 10)
-                    : shape.fill || shape.type === "text"
-                      ? shapeInk
-                      : "none",
-                  stroke: shape.fill || shape.type === "text" ? "none" : shapeInk,
-                  strokeWidth: shape.strokeWidth ?? 1.5,
-                  strokeDasharray: shape.dash ? "4 3" : undefined,
-                  strokeLinecap: "round" as const,
-                  strokeLinejoin: "round" as const,
-                  vectorEffect: "non-scaling-stroke",
-                  opacity: shape.opacity,
-                };
-                switch (shape.type) {
-                  case "path":
-                    return <path key={idx} d={shape.d} {...paint} />;
-                  case "circle":
-                    return (
-                      <circle
-                        key={idx}
-                        cx={shape.cx}
-                        cy={shape.cy}
-                        r={shape.r}
-                        {...paint}
-                      />
-                    );
-                  case "line":
-                    return (
-                      <line
-                        key={idx}
-                        x1={shape.x1}
-                        y1={shape.y1}
-                        x2={shape.x2}
-                        y2={shape.y2}
-                        {...paint}
-                      />
-                    );
-                  case "rect":
-                    return (
-                      <rect
-                        key={idx}
-                        x={shape.x}
-                        y={shape.y}
-                        width={shape.width}
-                        height={shape.height}
-                        rx={shape.rx}
-                        {...paint}
-                      />
-                    );
-                  case "polyline":
-                    return <polyline key={idx} points={shape.points} {...paint} />;
-                  case "polygon":
-                    return <polygon key={idx} points={shape.points} {...paint} />;
-                  case "text":
-                    return (
-                      <text
-                        key={idx}
-                        x={shape.x}
-                        y={shape.y}
-                        textAnchor={shape.anchor ?? "start"}
-                        fontSize={shape.size ?? 10}
-                        fill={shapeInk}
-                        opacity={shape.opacity}
-                        className="font-sans tabular-nums"
-                      >
-                        {shape.text}
-                      </text>
-                    );
-                }
-              })}
-          </svg>
-        </div>
-      );
-    }
-
-    case "button": {
-      const press = runAction(node.action, props);
-      return press ? (
-        <Button
-          hierarchy="secondary-gray"
-          size="medium"
-          className={cx(
-            "shrink-0",
-            PILL[node.variant ?? "secondary"] ?? PILL.secondary
-          )}
-          onPress={press}
-        >
-          {text(node.label)}
-        </Button>
-      ) : null;
-    }
-
-    case "link": {
-      if (!isSafeHttpsUrl(node.href)) return null;
-      const href = node.href;
-      return (
-        <a
-          href={href}
-          onClick={(e) => {
-            e.preventDefault();
-            onOpenLink(href);
+        <CirInputView
+          value={value}
+          placeholder={p.placeholder !== undefined ? s(p.placeholder) : undefined}
+          label={p.label !== undefined ? s(p.label) : undefined}
+          clearable={p.clearable !== false}
+          onChange={(next) => {
+            applyBindAndChange(key, next, node.onChange, props);
           }}
-          className="-mx-sm flex min-h-11 items-center justify-between gap-md rounded-lg px-sm py-xs text-primary no-underline hover:bg-secondary"
-        >
-          <span className="flex min-w-0 flex-col">
-            <span className="text-sm font-medium">{text(node.label)}</span>
-            {node.detail ? (
-              <span className="text-xs text-tertiary">{text(node.detail)}</span>
-            ) : null}
-          </span>
-          <ArrowUpRightIcon
-            aria-hidden
-            className="size-4 shrink-0 text-fg-quaternary"
-          />
-        </a>
+        />
       );
     }
 
-    default: {
-      // Forward-compatible graceful fallback for unknown future node types.
-      const unknown = node as { children?: ViewNode[] };
-      return Array.isArray(unknown.children) ? (
+    case "Button": {
+      if (!cirShowsHandler(cir, node.onPress, env.size, props.onExpand)) return null;
+      const variant = typeof p.variant === "string" ? p.variant : "secondary";
+      return (
+        <CirActionButton
+          label={s(p.label)}
+          className={cx("shrink-0", PILL[variant] ?? PILL.secondary)}
+          onPress={() => invokeCirHandler(node.onPress, props)}
+        />
+      );
+    }
+
+    default:
+      return node.children?.length ? (
         <div className="flex min-w-0 flex-col gap-md">
-          <Children {...props} nodes={unknown.children} />
+          <CirChildren {...props} node={node} />
         </div>
       ) : null;
-    }
   }
 }
 
-function DeclarativeGrid(
-  props: NodeProps & { node: Extract<ViewNode, { type: "grid" }> }
-) {
-  const { node, state, size } = props;
-  const cols = Math.min(4, Math.max(1, node.cols ?? 2));
-  const seen = (child: ViewNode) => evaluateWhen(child.when, state, size);
-  const shown = node.children.filter(seen);
-  // Tiles of insets stand as close on both axes, and share a tile's spare height.
-  const wells = shown.some((child) => child.type === "inset");
-  const tile = isTileSize(size);
+function CirGrid(props: CirNodeProps & { node: CirNode }) {
+  const { cir, node, env } = props;
+  const p = node.props ?? {};
+  const cols = Math.min(
+    8,
+    Math.max(1, typeof p.cols === "number" ? Math.trunc(p.cols) : 2)
+  );
+  const kids = node.children ?? [];
+  const shownNodes = kids
+    .map((idx) => cir.nodes[idx])
+    .filter((child): child is CirNode => Boolean(child && cirWhen(cir, env, child)));
+  const wells = shownNodes.some((child) => child.type === "Inset");
+  const tile = isTileSize(env.size);
   const room = (useContext(Room) - (cols - 1) * (wells ? 8 : 16)) / cols;
   const around = useContext(FigureCap);
   const cap = around || (cols >= 3 || (tile && wells) ? 24 : tile ? 36 : 30);
-  // Figures side by side are one size: the one the longest of them takes.
-  const figures = shown
+  const figures = shownNodes
     .flatMap((child) =>
-      child.type === "inset" ? child.children.filter(seen) : [child]
+      child.type === "Inset"
+        ? (child.children ?? [])
+            .map((idx) => cir.nodes[idx])
+            .filter((c): c is CirNode => Boolean(c && cirWhen(cir, env, c)))
+        : [child]
     )
-    .filter((child) => child.type === "metric")
+    .filter((child) => child.type === "Metric")
     .map((child) => {
-      const { value, unit } = metricWords(child, (template) =>
-        interpolateTemplate(template, state)
-      );
-      return figureSize(value, unit, room - (wells ? 16 : 0), cap);
+      const cp = child.props ?? {};
+      const rv = cirVal(cir, env, cp.value);
+      const val = typeof rv === "number" ? rv : cirToStr(rv);
+      const unit = cp.unit !== undefined ? cirStr(cir, env, cp.unit) : "";
+      const words = figureWords(val, unit);
+      return figureSize(words.value, words.unit, room - (wells ? 16 : 0), cap);
     });
   const same = figures.length > 0 ? (Math.min(...figures) as FigureSize) : cap;
-  const level = levelFigures(node.children, seen);
+  const level = shownNodes.length > 1 && shownNodes.every((c) => c.type === "Metric");
   return (
     <div
       data-well={wells || undefined}
       className={cx(
         "grid min-w-0",
         wells
-          ? cx(GAP[node.gap ?? "sm"], size === "large" && "shrink-0 grow")
-          : cx("gap-x-xl", GAP[node.gap ?? "lg"])
+          ? cx(GAP[(p.gap as string) ?? "sm"], env.size === "large" && "shrink-0 grow")
+          : cx("gap-x-xl", GAP[(p.gap as string) ?? "lg"])
       )}
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
     >
       <Room.Provider value={room}>
         <FigureCap.Provider value={same}>
           <Level.Provider value={level}>
-            <Children {...props} nodes={node.children} />
+            <CirChildren {...props} node={node} />
           </Level.Provider>
         </FigureCap.Provider>
       </Room.Provider>
@@ -1149,19 +1880,10 @@ function DeclarativeGrid(
   );
 }
 
-/** Sub-cards straight in the body stand out toward the edge, their words under the head's. */
 const WELLS_OUT =
   "[&>[data-stack]>[data-well]]:-mx-md [&>[data-well]]:-mx-md [&>[data-well]]:w-[calc(100%+2*var(--spacing-md))]";
-
-/** What `useCut` put out of reach is out of sight too. */
 const CUT = "[&>[inert]]:invisible";
 
-/**
- * A tile's column that wraps what it has no room for into a next column, out of
- * the clip. What stands there takes no focus and no press: a control nobody sees
- * is no control. Laid out sizes say which, so it looks after each render and
- * each change of size.
- */
 function useCut<T extends HTMLElement>(wraps: boolean) {
   const ref = useRef<T>(null);
   useLayoutEffect(() => {
@@ -1188,48 +1910,98 @@ function useCut<T extends HTMLElement>(wraps: boolean) {
   return ref;
 }
 
-/**
- * The widget's one frame. In a tile it is the tile: its title is one quiet line
- * with its icon at the end. `regular` fills the host's square, its first part
- * at the top and its last at the foot; `large` is as tall as what it holds,
- * within the host's bounds. Pion: `duv_surface_node`.
- */
-function DeclarativeSurface(
-  props: NodeProps & { node: Extract<ViewNode, { type: "surface" }> }
-) {
-  const { node, state, size, locale, timeZone } = props;
-  const text = (template: string) => interpolateTemplate(template, state);
-  const tile = isTileSize(size);
-  const regular = size === "regular";
-  const compact = node.density ? node.density === "compact" : tile;
-  const observed = formatObservedAt(node.observedAt, locale, timeZone);
-  const subtitle = tile ? undefined : node.subtitle;
-  const meta = regular ? undefined : node.meta;
-  const badge = regular ? undefined : node.badge;
-  const tone = partTone(node);
-  const people = regular || !node.people?.length ? undefined : node.people;
-  const mark = node.icon ? <ViewMark icon={node.icon} tone={tone} /> : null;
-  const sided = Boolean(meta || badge || node.status || people);
-  const foot = (node.source || observed) && !regular;
+function CirSurface(props: CirNodeProps & { node: CirNode }) {
+  const { cir, node, env, locale, timeZone } = props;
+  const p = node.props ?? {};
+  const s = (raw: unknown) => cirStr(cir, env, raw);
+  const tile = isTileSize(env.size);
+  const regular = env.size === "regular";
+  const compact = typeof p.density === "string" ? p.density === "compact" : tile;
+  const observedAt =
+    typeof p.observedAt === "string"
+      ? p.observedAt
+      : typeof cir.observedAt === "string"
+        ? cir.observedAt
+        : undefined;
+  const observed = formatObservedAt(observedAt, locale, timeZone);
+  const title =
+    p.title !== undefined
+      ? s(p.title)
+      : cir.title && node === cir.nodes[cir.root]
+        ? cir.title
+        : undefined;
+  const subtitle = tile || p.subtitle === undefined ? undefined : s(p.subtitle);
+  const meta = regular || p.meta === undefined ? undefined : s(p.meta);
+  const badge = regular || p.badge === undefined ? undefined : s(p.badge);
+  const status = p.status as ViewStatus | undefined;
+  const surfacePart: { tone?: ViewTone; status?: ViewStatus } = {
+    ...(p.tone ? { tone: p.tone as ViewTone } : {}),
+    ...(status ? { status } : {}),
+  };
+  const tone = partTone(surfacePart);
+  const people =
+    regular || !Array.isArray(p.people) || p.people.length === 0
+      ? undefined
+      : p.people.map((person) => s(person));
+  const icon = (p.icon ?? (node === cir.nodes[cir.root] ? cir.icon : undefined)) as
+    | ViewIcon
+    | undefined;
+  const source =
+    p.source !== undefined
+      ? s(p.source)
+      : cir.source && node === cir.nodes[cir.root]
+        ? cir.source
+        : undefined;
+  const mark = icon ? (
+    <ViewMark icon={icon} tone={tone} size={tile ? "tile" : "card"} />
+  ) : null;
+  const sided = Boolean(meta || badge || status || people);
+  const foot = (source || observed) && !regular;
   const side = (
     <>
-      {meta ? <span className="text-xs text-tertiary">{text(meta)}</span> : null}
+      {meta ? <span className="text-xs text-tertiary">{meta}</span> : null}
       {badge ? (
-        <StatusBadge part={node}>{text(badge)}</StatusBadge>
-      ) : node.status ? (
-        <StatusGlyph status={node.status} />
+        <StatusBadge part={surfacePart}>{badge}</StatusBadge>
+      ) : status ? (
+        <StatusGlyph status={status} />
       ) : null}
-      {people ? <Faces people={people.map(text)} /> : null}
+      {people ? <Faces people={people} /> : null}
     </>
   );
-  const parts = tile ? tileParts(node.children, size) : node.children;
-  const shown = parts.filter((child) => evaluateWhen(child.when, state, size));
-  const wraps = tile && !shown.some((child) => holdsList(child, state, size));
-  // A figure under a label of its own leaves the square's other part its room.
+  const kids = node.children ?? [];
+  const rawShown = kids.filter((idx) => {
+    const child = cir.nodes[idx];
+    return child && cirWhen(cir, env, child);
+  });
+  const unwrappedStack =
+    !node.each && tile && rawShown.length === 1
+      ? (() => {
+          const only = cir.nodes[rawShown[0]!];
+          if (
+            only?.type === "Stack" &&
+            !only.each &&
+            only.when === undefined &&
+            (!only.props?.align || only.props.align === "stretch")
+          ) {
+            return only.children ?? [];
+          }
+          return null;
+        })()
+      : null;
+  const shown = unwrappedStack
+    ? unwrappedStack.filter((idx) => {
+        const c = cir.nodes[idx];
+        return c && cirWhen(cir, env, c);
+      })
+    : rawShown;
+  const wraps = tile && !shown.some((idx) => cirHoldsList(cir, idx, env));
   const cap =
     regular &&
     shown.length > 1 &&
-    shown.some((child) => child.type === "metric" && child.label)
+    shown.some((idx) => {
+      const child = cir.nodes[idx];
+      return child?.type === "Metric" && child.props?.label !== undefined;
+    })
       ? 30
       : 0;
   const body = useCut<HTMLDivElement>(wraps);
@@ -1238,27 +2010,27 @@ function DeclarativeSurface(
       className={cx(
         "flex min-w-0 flex-col border-[0.5px] border-primary bg-popup-secondary shadow-xs dark:inset-shadow-[0_0.5px_0_color-mix(in_srgb,var(--color-text-primary)_6%,transparent)]",
         tile
-          ? // (the hairline counts in the padding: a tile holds as much here as in Pion)
-            "min-h-0 flex-1 gap-sm overflow-clip rounded-3xl p-[calc(var(--spacing-xl)-1px)]"
+          ? "min-h-0 flex-1 gap-sm overflow-clip rounded-3xl p-[calc(var(--spacing-xl)-1px)]"
           : compact
             ? "gap-lg rounded-4xl p-xl"
             : "gap-xl rounded-4xl p-2xl"
       )}
-      aria-label={node.title}
+      aria-label={title}
     >
-      {tile && (mark || node.title || sided) ? (
-        // (as tall as its line whatever stands in it, so heads side by side line up)
-        <header className="flex h-4 shrink-0 items-center justify-between gap-sm">
-          <h3 className={cx("m-0 min-w-0 truncate", LABEL)}>
-            {node.title ? text(node.title) : null}
-          </h3>
-          <div className="flex shrink-0 items-center gap-sm">
-            {side}
-            {mark ? <span className="flex [&_svg]:size-4">{mark}</span> : null}
-          </div>
+      {tile && (mark || title || sided) ? (
+        <header className="flex h-4 shrink-0 items-center gap-sm">
+          {mark ? <span className="flex shrink-0 [&_svg]:size-4">{mark}</span> : null}
+          {title ? (
+            <h3 className="m-0 min-w-0 truncate text-xs font-semibold text-secondary">
+              {title}
+            </h3>
+          ) : null}
+          {sided ? (
+            <div className="flex shrink-0 items-center gap-sm">{side}</div>
+          ) : null}
         </header>
       ) : null}
-      {!tile && (mark || node.title || subtitle || sided) ? (
+      {!tile && (mark || title || subtitle || sided) ? (
         <header className="flex shrink-0 items-start justify-between gap-md">
           <div className="flex min-w-0 gap-md">
             {mark ? (
@@ -1267,13 +2039,13 @@ function DeclarativeSurface(
               </span>
             ) : null}
             <div className="flex min-w-0 flex-col gap-xxs">
-              {node.title ? (
+              {title ? (
                 <h3 className="m-0 text-title-3 font-semibold tracking-tight text-primary">
-                  {text(node.title)}
+                  {title}
                 </h3>
               ) : null}
               {subtitle ? (
-                <p className="m-0 text-sm text-tertiary">{text(subtitle)}</p>
+                <p className="m-0 text-sm text-tertiary">{subtitle}</p>
               ) : null}
             </div>
           </div>
@@ -1291,13 +2063,11 @@ function DeclarativeSurface(
           WELLS_OUT,
           tile
             ? cx(
-                // (a sub-card and a pressable row's ground reach past the words)
                 "-mx-md min-h-0 flex-1 overflow-clip px-md",
                 CUT,
                 regular ? "gap-sm" : "gap-lg",
                 !foot && "-mb-md pb-md [&>[data-well]:last-child]:-mb-md",
-                // What the tile has no room for goes whole: past the first column.
-                wraps && "flex-wrap content-start *:w-full"
+                wraps && "flex-wrap content-start gap-x-xl *:w-full"
               )
             : compact
               ? "gap-lg"
@@ -1307,48 +2077,40 @@ function DeclarativeSurface(
       >
         <Compact.Provider value={compact}>
           <FigureCap.Provider value={cap}>
-            <Children {...props} nodes={parts} />
+            {unwrappedStack ? (
+              unwrappedStack.map((idx, i) => (
+                <RenderCirNode
+                  key={`${idx}-${i}`}
+                  {...props}
+                  nodeIdx={idx}
+                  nodePath={`${props.nodePath}.s${i}`}
+                />
+              ))
+            ) : (
+              <CirChildren {...props} node={node} />
+            )}
           </FigureCap.Provider>
         </Compact.Provider>
       </div>
       {foot ? (
         <footer className="flex shrink-0 flex-wrap items-center justify-between gap-x-md gap-y-xxs text-xs text-quaternary">
-          {node.source ? <span>{text(node.source)}</span> : <span />}
-          {observed ? <time dateTime={node.observedAt}>{observed}</time> : null}
+          {source ? <span>{source}</span> : <span />}
+          {observed ? <time dateTime={observedAt}>{observed}</time> : null}
         </footer>
       ) : null}
     </section>
   );
 }
 
-/**
- * Whether a list of several rows stands in it: in a tile it gives way, and the
- * list drops the rows it has no room for. One row stands whole.
- */
-function holdsList(node: ViewNode, state: ViewState, size: ViewSize): boolean {
-  if (!evaluateWhen(node.when, state, size)) return false;
-  return (
-    (node.type === "list" &&
-      node.items.filter((item) => evaluateWhen(item.when, state, size)).length > 1) ||
-    ((node.type === "inset" || node.type === "stack") &&
-      node.children.some((child) => holdsList(child, state, size)))
-  );
-}
-
-/**
- * A sub-card on the surface, its corner running along the frame's own: a well
- * of faint ink. Pion: `inset`.
- */
-function DeclarativeInset(
-  props: NodeProps & { node: Extract<ViewNode, { type: "inset" }> }
-) {
-  const { node, state, size } = props;
+function CirInset(props: CirNodeProps & { node: CirNode }) {
+  const { cir, node, nodeIdx, env } = props;
+  const p = node.props ?? {};
   const compact = useContext(Compact);
-  const cap = useContext(FigureCap) || (isTileSize(size) ? 24 : 0);
+  const cap = useContext(FigureCap) || (isTileSize(env.size) ? 24 : 0);
   const room = useContext(Room) - 16;
-  const yields = isTileSize(size) && holdsList(node, state, size);
-  // A list's rows bring their own room.
-  const rows = node.children.length === 1 && node.children[0]!.type === "list";
+  const yields = isTileSize(env.size) && cirHoldsList(cir, nodeIdx, env);
+  const kids = node.children ?? [];
+  const rows = kids.length === 1 && cir.nodes[kids[0]!]?.type === "List";
   return (
     <div
       data-well
@@ -1356,25 +2118,24 @@ function DeclarativeInset(
         "flex min-w-0 flex-col rounded-xl bg-[color-mix(in_srgb,var(--color-text-primary)_5%,transparent)] px-md",
         yields ? "min-h-0" : "[&>:only-child]:flex-1",
         rows ? (compact ? "py-xxs" : "py-xs") : compact ? "py-md" : "py-lg",
-        GAP[node.gap ?? "sm"]
+        GAP[(p.gap as string) ?? "sm"]
       )}
     >
       <FigureCap.Provider value={cap}>
         <Room.Provider value={room}>
-          <Children {...props} nodes={node.children} />
+          <CirChildren {...props} node={node} />
         </Room.Provider>
       </FigureCap.Provider>
     </div>
   );
 }
 
-/** How long ago `iso` was, as the app's rows say it; a time ahead is a date. */
-function useSince(locale: string, timeZone: string | undefined) {
+function useSince(locale: string, timeZone: string | undefined, nowMs: number) {
   const messages = useCommaMessages();
   return (iso: string | undefined): string | undefined => {
     const ms = iso ? Date.parse(iso) : Number.NaN;
     if (!Number.isFinite(ms)) return undefined;
-    const seconds = Math.round((uiClock.now() - ms) / 1000);
+    const seconds = Math.round((nowMs - ms) / 1000);
     if (seconds <= -60) return formatObservedAt(iso, locale, timeZone);
     if (seconds < 60) return messages.inbox_time_now();
     const minutes = Math.round(seconds / 60);
@@ -1388,148 +2149,194 @@ function useSince(locale: string, timeZone: string | undefined) {
   };
 }
 
-/** The time a span of time starts at, all the square has width for. */
 const spanStart = (lead: string) =>
   /^(\d{1,2}:\d{2})\s*[-–—~～至]/.exec(lead)?.[1] ?? lead;
 
-/**
- * Things of one kind, a row each: one mark that leads it (`rowMarks`), the title
- * over a quiet line, and a short text, time, faces or badge at its end. A row with an
- * action is a button as wide as the list. Pion: `duv_list_node`.
- */
-function DeclarativeList(
-  props: NodeProps & { node: Extract<ViewNode, { type: "list" }> }
-) {
-  const { node, state, size, locale, timeZone } = props;
-  const text = (template: string) => interpolateTemplate(template, state);
+function CirList(props: CirNodeProps & { node: CirNode }) {
+  const { cir, node, env, locale, timeZone } = props;
+  const p = node.props ?? {};
+  const marker = p.marker as "dot" | "bar" | "number" | undefined;
   const compact = useContext(Compact);
-  const tile = isTileSize(size);
-  const since = useSince(locale, timeZone);
-  const items = node.items.filter((item) => evaluateWhen(item.when, state, size));
-  const yields = tile && items.length > 1;
-  const rows = useCut<HTMLUListElement>(yields);
-  const row = (item: ViewListItem, idx: number) => {
-    const tone = partTone(item);
-    const people = item.people?.map(text) ?? [];
-    const { lead, numbered, endStatus, ...marks } = rowMarks(item, node.marker);
-    // Beside a time the square has width for the title alone: the faces wait for
-    // a larger size.
-    const square = size === "regular";
-    const endFaces = marks.endFaces && !(square && item.lead);
-    const end = item.meta ? text(item.meta) : since(item.at);
-    return (
-      <>
-        {numbered ? (
-          <span
-            aria-hidden
-            className="flex size-5 shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--color-text-primary)_7%,transparent)] text-micro font-medium text-secondary tabular-nums"
-          >
-            {idx + 1}
-          </span>
-        ) : null}
-        {item.lead ? (
-          <span className="flex h-(--text-sm--line-height) min-w-10 shrink-0 items-center text-xs text-tertiary tabular-nums">
-            {square ? spanStart(text(item.lead)) : text(item.lead)}
-          </span>
-        ) : null}
-        {node.marker === "bar" ? (
-          <span
-            aria-hidden
-            className="w-[3px] shrink-0 self-stretch rounded-full"
-            style={{
-              background: tone && tone !== "neutral" ? SVG_INK[tone] : ink(20),
-            }}
-          />
-        ) : null}
-        {lead ? (
-          <span className="flex h-(--text-sm--line-height) shrink-0 items-center [&_svg]:size-4">
-            {lead === "icon" ? (
-              <ViewMark icon={item.icon!} tone={tone} />
-            ) : lead === "status" ? (
-              <StatusGlyph status={item.status!} />
-            ) : lead === "face" ? (
-              <Faces people={people} />
-            ) : (
-              <span
-                aria-hidden
-                className={cx(
-                  "mx-xxs size-1.5 rounded-full bg-current",
-                  ICON_INK[tone ?? "neutral"]
-                )}
-              />
-            )}
-          </span>
-        ) : null}
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span
-            className={cx(
-              "text-sm break-words text-primary",
-              // (a step said in one sentence is read, not scanned)
-              node.marker === "number" && !item.subtitle ? undefined : "font-medium",
-              compact && "line-clamp-1"
-            )}
-          >
-            {text(item.title)}
-          </span>
-          {item.subtitle ? (
-            <span
-              className={cx(
-                "text-xs text-tertiary",
-                compact ? "truncate" : "break-words"
-              )}
-            >
-              {text(item.subtitle)}
-            </span>
-          ) : null}
-        </span>
-        {end || item.badge || endStatus || endFaces ? (
-          <span className="flex h-(--text-sm--line-height) shrink-0 items-center gap-sm text-xs text-tertiary">
-            {end}
-            {endFaces ? <Faces people={people} /> : null}
-            {item.badge ? (
-              <StatusBadge part={endStatus ? item : { tone: tone ?? "neutral" }}>
-                {text(item.badge)}
-              </StatusBadge>
-            ) : endStatus ? (
-              <StatusGlyph status={item.status!} />
-            ) : null}
-          </span>
-        ) : null}
-      </>
-    );
-  };
+  const tile = isTileSize(env.size);
+  const since = useSince(locale, timeZone, env.now);
+
+  const entries: Array<{ itemNode: CirNode; itemEnv: CirEnv }> = [];
+  if (node.each) {
+    const listVal = evalCirExpr(cir, node.each.listExpr, env).value;
+    const tpl = cir.nodes[node.each.templateNode];
+    if (Array.isArray(listVal) && tpl) {
+      const lim = Math.min(listVal.length, CIR_MAX_LIST_ITEMS);
+      for (let i = 0; i < lim; i++) {
+        const itemEnv: CirEnv = { ...env, item: listVal[i] ?? null, index: i };
+        if (cirWhen(cir, itemEnv, tpl)) {
+          entries.push({ itemNode: tpl, itemEnv });
+        }
+      }
+    }
+  } else if (Array.isArray(p.items)) {
+    for (const rawItem of p.items as Array<Record<string, unknown>>) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const synthetic: CirNode = {
+        type: "Item",
+        props: rawItem,
+        ...(typeof rawItem.when === "number" ? { when: rawItem.when } : {}),
+        ...(typeof rawItem.onPress === "number" ? { onPress: rawItem.onPress } : {}),
+      };
+      if (cirWhen(cir, env, synthetic)) {
+        entries.push({ itemNode: synthetic, itemEnv: env });
+      }
+    }
+  } else {
+    for (const childIdx of node.children ?? []) {
+      const child = cir.nodes[childIdx];
+      if (child && cirWhen(cir, env, child)) {
+        entries.push({ itemNode: child, itemEnv: env });
+      }
+    }
+  }
+
+  const yields = tile && entries.length > 1;
+  const rowsRef = useCut<HTMLUListElement>(yields);
+
   return (
     <div className={cx("flex min-w-0 flex-col", yields ? "min-h-0" : "shrink-0")}>
       <ul
-        ref={rows}
+        ref={rowsRef}
         className={cx(
           "-mx-sm my-0 flex min-w-0 list-none flex-col p-0",
-          // A row a tile has no room for goes whole: past the first column.
           yields && cx("min-h-0 flex-wrap content-start overflow-clip", CUT)
         )}
       >
-        {items.map((item, idx) => {
-          const press = runAction(item.action, props);
+        {entries.map(({ itemNode, itemEnv }, idx) => {
+          const ip = itemNode.props ?? {};
+          const s = (raw: unknown) => cirStr(cir, itemEnv, raw);
+          const item: ViewListItem = {
+            title: s(ip.title),
+            ...(ip.subtitle !== undefined ? { subtitle: s(ip.subtitle) } : {}),
+            ...(ip.lead !== undefined ? { lead: s(ip.lead) } : {}),
+            ...(ip.icon ? { icon: ip.icon as ViewIcon } : {}),
+            ...(ip.status ? { status: ip.status as ViewStatus } : {}),
+            ...(Array.isArray(ip.people)
+              ? { people: ip.people.map((person) => s(person)) }
+              : {}),
+            ...(ip.tone ? { tone: ip.tone as ViewTone } : {}),
+            ...(ip.meta !== undefined ? { meta: s(ip.meta) } : {}),
+            ...(typeof ip.at === "string" ? { at: ip.at } : {}),
+            ...(ip.badge !== undefined ? { badge: s(ip.badge) } : {}),
+          };
+          const tone = partTone(item);
+          const people = item.people ?? [];
+          const { lead, numbered, endStatus, ...marks } = rowMarks(item, marker);
+          const square = env.size === "regular";
+          const endFaces = marks.endFaces && !(square && item.lead);
+          const end = item.meta ?? since(item.at);
+          const hasPress = cirShowsHandler(
+            cir,
+            itemNode.onPress,
+            env.size,
+            props.onExpand
+          );
           const shape = cx(
             "flex min-w-0 items-start gap-md px-sm text-left",
-            size === "regular" ? "py-xs" : compact ? "py-sm" : "py-md"
+            env.size === "regular" ? "py-xs" : compact ? "py-sm" : "py-md"
+          );
+          const content = (
+            <>
+              {numbered ? (
+                <span
+                  aria-hidden
+                  className="flex size-5 shrink-0 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--color-text-primary)_7%,transparent)] text-micro font-medium text-secondary tabular-nums"
+                >
+                  {idx + 1}
+                </span>
+              ) : null}
+              {item.lead ? (
+                <span className="flex h-(--text-sm--line-height) min-w-10 shrink-0 items-center text-xs text-tertiary tabular-nums">
+                  {square ? spanStart(item.lead) : item.lead}
+                </span>
+              ) : null}
+              {marker === "bar" ? (
+                <span
+                  aria-hidden
+                  className="w-[3px] shrink-0 self-stretch rounded-full"
+                  style={{
+                    background: tone && tone !== "neutral" ? SVG_INK[tone] : ink(20),
+                  }}
+                />
+              ) : null}
+              {lead ? (
+                <span className="flex h-(--text-sm--line-height) shrink-0 items-center [&_svg]:size-4">
+                  {lead === "icon" ? (
+                    <ViewMark icon={item.icon!} tone={tone} />
+                  ) : lead === "status" ? (
+                    <StatusGlyph status={item.status!} />
+                  ) : lead === "face" ? (
+                    <Faces people={people} />
+                  ) : (
+                    <span
+                      aria-hidden
+                      className={cx(
+                        "mx-xxs size-1.5 rounded-full bg-current",
+                        ICON_INK[tone ?? "neutral"]
+                      )}
+                    />
+                  )}
+                </span>
+              ) : null}
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span
+                  className={cx(
+                    "text-sm break-words text-primary",
+                    marker === "number" && !item.subtitle ? undefined : "font-medium",
+                    compact && "line-clamp-1"
+                  )}
+                >
+                  {item.title}
+                </span>
+                {item.subtitle ? (
+                  <span
+                    className={cx(
+                      "text-xs text-tertiary",
+                      compact ? "truncate" : "break-words"
+                    )}
+                  >
+                    {item.subtitle}
+                  </span>
+                ) : null}
+              </span>
+              {end || item.badge || endStatus || endFaces ? (
+                <span className="flex h-(--text-sm--line-height) shrink-0 items-center gap-sm text-xs text-tertiary">
+                  {end}
+                  {endFaces ? <Faces people={people} /> : null}
+                  {item.badge ? (
+                    <StatusBadge part={endStatus ? item : { tone: tone ?? "neutral" }}>
+                      {item.badge}
+                    </StatusBadge>
+                  ) : endStatus ? (
+                    <StatusGlyph status={item.status!} />
+                  ) : null}
+                </span>
+              ) : null}
+            </>
           );
           return (
             <li key={idx} className="w-full min-w-0 shrink-0">
               {idx > 0 ? <div className={cx("mx-sm border-t-[0.5px]", RULE)} /> : null}
-              {press ? (
+              {hasPress ? (
                 <button
                   type="button"
-                  onClick={press}
+                  onClick={() =>
+                    invokeCirHandler(itemNode.onPress, { ...props, env: itemEnv })
+                  }
                   className={cx(
                     shape,
                     "w-full cursor-pointer rounded-sm border-0 bg-transparent hover:bg-[color-mix(in_srgb,var(--color-text-primary)_5%,transparent)]"
                   )}
                 >
-                  {row(item, idx)}
+                  {content}
                 </button>
               ) : (
-                <div className={shape}>{row(item, idx)}</div>
+                <div className={shape}>{content}</div>
               )}
             </li>
           );
@@ -1539,12 +2346,18 @@ function DeclarativeList(
   );
 }
 
-function cellText(cell: ViewTableCell, state: ViewState): string {
+/** An `Item` with no `List` around it is a list of one. */
+function CirStandaloneItem(props: CirNodeProps) {
+  const list = { type: "List", props: {}, children: [props.nodeIdx] } as CirNode;
+  return <CirList {...props} node={list} />;
+}
+
+function cellText(cell: ViewTableCell): string {
   if (cell === null) return "—";
-  if (typeof cell === "object") return interpolateTemplate(cell.text, state);
+  if (typeof cell === "object") return cell.text;
   if (typeof cell === "number") return formatFiniteNumber(cell);
   if (typeof cell === "boolean") return String(cell);
-  return interpolateTemplate(cell, state);
+  return cell;
 }
 
 const NUMERIC_CELL = /^[-+−]?[$€£¥]?\d[\d,.\s]*(%|[a-zA-Z°]{0,4})$/;
@@ -1552,14 +2365,7 @@ const NUMERIC_CELL = /^[-+−]?[$€£¥]?\d[\d,.\s]*(%|[a-zA-Z°]{0,4})$/;
 const alignClass = (a: string) =>
   a === "right" ? "text-right" : a === "center" ? "text-center" : "text-left";
 
-function DeclarativeTable({
-  node,
-  state,
-}: {
-  node: Extract<ViewNode, { type: "table" }>;
-  state: ViewState;
-}) {
-  // A column of figures lines up on the right unless the author aligns it.
+function DeclarativeTable({ node }: { node: Extract<ViewNode, { type: "table" }> }) {
   const align = node.columns.map((_, col) => {
     const given = node.align?.[col];
     if (given) return given;
@@ -1588,7 +2394,7 @@ function DeclarativeTable({
                   alignClass(align[idx] ?? "left")
                 )}
               >
-                {interpolateTemplate(col, state)}
+                {col}
               </th>
             ))}
           </tr>
@@ -1616,7 +2422,7 @@ function DeclarativeTable({
                     )}
                   >
                     <span className="inline-flex items-center gap-sm">
-                      {cellText(cell, state)}
+                      {cellText(cell)}
                       {obj?.badge ? (
                         <Badge color={TONE_BADGE[obj.tone ?? "neutral"]} size="sm">
                           {obj.badge}
@@ -1634,58 +2440,77 @@ function DeclarativeTable({
   );
 }
 
-function DeclarativeTabs(
-  props: NodeProps & { node: Extract<ViewNode, { type: "tabs" }> }
-) {
-  const { node, state, onUpdateState } = props;
-  const firstId = node.items[0]?.id ?? "";
+const cirTabIdOf = (t: CirNode, i: number) =>
+  typeof t.props?.id === "string" ? t.props.id : String(i);
+
+function CirTabs(props: CirNodeProps & { node: CirNode }) {
+  const { cir, node, nodePath, env, localUi, onSetLocalUi } = props;
+  const p = node.props ?? {};
+  const tabNodes = (node.children ?? [])
+    .map((idx) => ({ idx, tab: cir.nodes[idx] }))
+    .filter((entry): entry is { idx: number; tab: CirNode } => Boolean(entry.tab));
+  const idOf = cirTabIdOf;
+  const firstId = tabNodes[0] ? idOf(tabNodes[0].tab, 0) : "";
   const defaultId =
-    node.active && node.items.some((it) => it.id === node.active)
-      ? node.active
+    typeof p.active === "string" &&
+    tabNodes.some((entry, i) => idOf(entry.tab, i) === p.active)
+      ? p.active
       : firstId;
-  const [localActive, setLocalActive] = useState(defaultId);
-  const boundRaw = node.bind ? readState(state, node.bind) : undefined;
+  const localVal = localUi[nodePath];
+  const localActive = typeof localVal === "string" ? localVal : defaultId;
+  const bind = typeof p.bind === "string" ? p.bind : undefined;
+  const boundRaw = bind ? env.state[bind] : undefined;
   const bound = typeof boundRaw === "string" ? boundRaw : undefined;
   const activeId =
-    bound && node.items.some((it) => it.id === bound) ? bound : localActive;
-  const activeTab = node.items.find((it) => it.id === activeId) ?? node.items[0];
+    bound && tabNodes.some((entry, i) => idOf(entry.tab, i) === bound)
+      ? bound
+      : localActive;
+  const activeEntry =
+    tabNodes.find((entry, i) => idOf(entry.tab, i) === activeId) ?? tabNodes[0];
 
   return (
     <div className="flex min-w-0 flex-col gap-lg">
       <ButtonGroup
         variant="segmented"
         size="medium"
-        aria-label={node.id}
+        aria-label={typeof p.id === "string" ? p.id : "Tabs"}
         className="self-start"
-        items={node.items.map((item) => ({
-          id: item.id,
-          label: `${interpolateTemplate(item.label, state)}${item.badge ? ` ${item.badge}` : ""}`,
-        }))}
-        value={activeTab?.id ?? firstId}
+        items={tabNodes.map(({ tab }, i) => {
+          const label = cirStr(cir, env, tab.props?.label);
+          const badge =
+            tab.props?.badge !== undefined ? cirStr(cir, env, tab.props.badge) : "";
+          return { id: idOf(tab, i), label: badge ? `${label} ${badge}` : label };
+        })}
+        value={
+          activeEntry ? idOf(activeEntry.tab, tabNodes.indexOf(activeEntry)) : firstId
+        }
         onChange={(id) => {
-          setLocalActive(id);
-          if (node.bind) {
-            const key = node.bind;
-            onUpdateState((prev) => ({ ...prev, [key]: id }));
-          }
+          onSetLocalUi(nodePath, id);
+          applyBindAndChange(bind ?? "", id, node.onChange, props);
         }}
       />
-      {activeTab ? (
+      {activeEntry ? (
         <div role="tabpanel" className="flex min-w-0 flex-col gap-lg">
-          <Children key={activeTab.id} {...props} nodes={activeTab.body} />
+          <CirChildren
+            key={idOf(activeEntry.tab, tabNodes.indexOf(activeEntry))}
+            {...props}
+            nodePath={`${nodePath}.t${tabNodes.indexOf(activeEntry)}`}
+            node={activeEntry.tab}
+          />
         </div>
       ) : null}
     </div>
   );
 }
 
-function DeclarativeCollapse(
-  props: NodeProps & { node: Extract<ViewNode, { type: "collapse" }> }
-) {
-  const { node, state, onUpdateState } = props;
-  const [localOpen, setLocalOpen] = useState(Boolean(node.open));
-  const bound = node.bind ? readState(state, node.bind) : undefined;
-  const open = bound !== undefined ? isTruthyScalar(bound) : localOpen;
+function CirCollapse(props: CirNodeProps & { node: CirNode }) {
+  const { cir, node, nodePath, env, localUi, onSetLocalUi } = props;
+  const p = node.props ?? {};
+  const localVal = localUi[nodePath];
+  const localOpen = typeof localVal === "boolean" ? localVal : Boolean(p.open);
+  const bind = typeof p.bind === "string" ? p.bind : undefined;
+  const bound = bind ? env.state[bind] : undefined;
+  const open = bound !== undefined ? cirToBool(bound) : localOpen;
 
   return (
     <Collapse open={open} className="flex min-w-0 flex-col">
@@ -1694,21 +2519,18 @@ function DeclarativeCollapse(
         aria-expanded={open}
         onClick={() => {
           const next = !open;
-          setLocalOpen(next);
-          if (node.bind) {
-            const key = node.bind;
-            onUpdateState((prev) => ({ ...prev, [key]: next }));
-          }
+          onSetLocalUi(nodePath, next);
+          applyBindAndChange(bind ?? "", next, node.onChange, props);
         }}
         className="flex w-full cursor-pointer items-center justify-between gap-md border-0 bg-transparent p-0 py-xs text-left"
       >
         <span className="flex min-w-0 flex-col gap-xxs">
           <span className="text-sm font-medium text-primary">
-            {interpolateTemplate(node.title, state)}
+            {cirStr(cir, env, p.title)}
           </span>
-          {node.subtitle ? (
+          {p.subtitle !== undefined ? (
             <span className="text-xs text-tertiary">
-              {interpolateTemplate(node.subtitle, state)}
+              {cirStr(cir, env, p.subtitle)}
             </span>
           ) : null}
         </span>
@@ -1721,7 +2543,7 @@ function DeclarativeCollapse(
         />
       </button>
       <CollapseContent className="flex min-w-0 flex-col gap-lg pt-md">
-        <Children {...props} nodes={node.body} />
+        <CirChildren {...props} node={node} />
       </CollapseContent>
     </Collapse>
   );

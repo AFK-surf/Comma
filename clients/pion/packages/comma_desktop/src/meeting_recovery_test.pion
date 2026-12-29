@@ -267,3 +267,1208 @@ test "M9: swallowed repair and inspect replies time out once, late duplicates ca
   debug_assert(x.entry(next).capture_path == live && x.mh.meeting && x.audio.active_path == live && recorder(x.b) is comma_app_state::MeetingRecorder::Recording(_, _), "later meeting unaffected")
   x.t.dispose()
 }
+
+test "R2 (B30): explicit discard stops capture, waits for durable journal commit before confirming NotRecording, and restart never recovers or uploads delayed WAV" (w : World) {
+  let dir = sv_dir(w)
+  let (app, b, a, mh, _, t) = lane_rig(Map::new(), [], dir=dir)
+  mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+  let occ = mo_begun(app, b, a, mh)
+  let path = a.active_path
+  // Write a real valid WAV on disk so any accidental recovery on restart WOULD recover/upload it.
+  let sink = mr_sink(w, path)
+  debug_assert(sink.finalize_file() is Ok(_), "valid WAV on disk")
+  debug_assert(fs_size(w, path) == 32044L, "real PCM present")
+
+  // Decouple journal commit (held) and WAV deletion (audio worker never emits Cancelled, file stays on disk).
+  app.host.store_keep_held = true
+  mo_do(b, comma_app_state::MeetingEvent::Discard)
+  frames(t)
+  debug_assert(a.ctl.load() == 3, "capture stopped immediately")
+  debug_assert(mh.discarding.is_some() && mh.waits(), "discard awaits durable journal commit")
+  debug_assert(recorder(b) != comma_app_state::MeetingRecorder::NotRecording, "UI must NOT confirm NotRecording before durable discard commit")
+
+  // Release journal commit while WAV is STILL on disk (delayed deletion).
+  app.host.answer_kept()
+  mh.sync_lane()
+  frames(t)
+  debug_assert(mh.discarding.is_none() && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "UI confirms NotRecording once discard is durable")
+  let journal = app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  debug_assert(journal != "" && fs_exists(w, path), "journal committed while WAV still on disk")
+
+  // Simulate hard kill + restart right after confirmed discard with WAV still on disk.
+  let (host2, b3, sigs3) = sv_core()
+  host2.store.set(comma_protocol::MEETING_JOURNAL_KEY, journal)
+  host2.files.set(path, 32044L)
+  host2.start()
+  dl_sign_in(host2, "u_1", "lin@example.com")
+  let _ = sigs3.apply(host2.core)
+  b3.sync()
+  debug_assert(host2.core.meeting_interrupted().length() == 0, "confirmed discard never appears as interrupted recording after restart")
+  let e_after = host2.core.meeting_entries()[0]
+  debug_assert(e_after.occurrence_id == occ && e_after.action == "discard" && e_after.capture_path == "" && e_after.final_.is_none(), "discard state durable across restart")
+  // Verify no upload is ever initiated for the discarded recording.
+  let mut uploads = 0
+  for r in host2.sent {
+    if r.req.method == "POST" && r.req.path.contains("/uploads") {
+      uploads = uploads + 1
+    }
+  }
+  debug_assert(uploads == 0, "discarded WAV is never uploaded after restart")
+
+  // Subcase: failed store write during discard must NOT confirm NotRecording; retrying discard after store recovers confirms.
+  let (app_f, b_f, a_f, mh_f, _, t_f) = lane_rig(Map::new(), [], dir=dir)
+  mo_do(b_f, comma_app_state::MeetingEvent::StartManual(5000L))
+  let occ_f = mo_begun(app_f, b_f, a_f, mh_f)
+  let path_f = a_f.active_path
+  app_f.host.store_fails = true
+  mo_do(b_f, comma_app_state::MeetingEvent::Discard)
+  frames(t_f)
+  debug_assert(recorder(b_f) is comma_app_state::MeetingRecorder::UploadFailed(_, _), "failed discard write surfaces UploadFailed, not NotRecording")
+  debug_assert(mo_entry(b_f, occ_f).capture_path == path_f && mo_entry(b_f, occ_f).action == "recording", "uncommitted discard leaves entry intact")
+  app_f.host.store_fails = false
+  mo_do(b_f, comma_app_state::MeetingEvent::Discard)
+  frames(t_f)
+  debug_assert(recorder(b_f) == comma_app_state::MeetingRecorder::NotRecording, "retry discard after store recovers confirms NotRecording")
+  debug_assert(mo_entry(b_f, occ_f).action == "discard" && mo_entry(b_f, occ_f).capture_path == "", "retried discard committed")
+  t_f.dispose()
+  t.dispose()
+  sv_done(w, dir)
+}
+
+fn r2_count_method_path(app : comma_bridge::DemoApp, method : String, substr : String) -> Int {
+  let mut n = 0
+  for r in app.host.sent {
+    if r.req.method == method && r.req.path.contains(substr) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn r2_count_action_post(app : comma_bridge::DemoApp, occ : String, action : String) -> Int {
+  let mut n = 0
+  for r in app.host.sent {
+    if r.req.method == "POST" && r.req.path == "/v1/comma/groups/g_demo/meeting-tasks/" + occ &&
+      r.req.body.unwrap_or("").contains("\"action\":\"" + action + "\"") {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "R2 (B30) v3 P1-1: 7-case discard-vs-recovery matrix blocks M4A/Drive/upload across delayed SavedInterrupted, logout, re-login, timeout, and failure, plus stale M4A reclaim and Stop control" (w : World) {
+  let cases = [
+    "cancel_before_audio_end",
+    "ack_before_logout",
+    "ack_after_relogin",
+    "initial_timeout_then_clear_ok",
+    "first_fail_relogin_clear_ok",
+    "first_fail_relogin_clear_timeout",
+    "first_fail_relogin_clear_refused",
+  ]
+  for mode in cases {
+    let dir = sv_dir(w)
+    let drive_dir = dir + "/drive"
+    let (app, b, a, mh, _, t) = lane_rig(Map::new(), [], dir=dir)
+    let asks : Array[(MeetingSaveAsk, AtomicInt, (MeetingSaveEv) -> Unit)] = []
+    let discarded : Array[String] = []
+    let took : Array[String] = []
+    sv_wire(mh, asks, discarded, took, signals::ref_new(RecordingDriveAt::DriveAt("comma-drive", drive_dir)), [])
+    mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+    let occ = mo_begun(app, b, a, mh)
+    let key = mh.meeting_key
+    let path = a.active_path
+    let acct = b.ports.core.meeting_account()
+    let sink = mr_sink(w, path)
+    app.host.files.set(path, 32044L)
+
+    // Produce delayed SavedInterrupted on input interruption (then ctl=4 as audio_host.pion:1019-1022).
+    let delayed : Array[AudioEv] = []
+    if mode != "cancel_before_audio_end" {
+      finish_meeting(w, sink, AtomicInt::new(0), "audio input lost", fn(ev : AudioEv) { delayed.push(ev) })
+      a.ctl.store(4)
+      debug_assert(delayed.length() == 1 && delayed[0] is AudioEv::SavedInterrupted(_, _, _, _), mode + ": delayed SavedInterrupted created")
+      debug_assert(fs_exists(w, path) && fs_size(w, path) == 32044L, mode + ": real 32044B WAV on disk")
+    }
+
+    if mode == "cancel_before_audio_end" {
+      mo_do(b, comma_app_state::MeetingEvent::Discard)
+      finish_meeting(w, sink, a.ctl, "", fn(ev : AudioEv) { a.heard(ev) })
+      frames(t)
+      debug_assert(!fs_exists(w, path), mode + ": real cancel removed WAV")
+    } else if mode == "ack_before_logout" {
+      mo_do(b, comma_app_state::MeetingEvent::Discard)
+      a.heard(delayed[0])
+      frames(t)
+      b.act(comma_app_state::AppAction::SignOut)
+      mh.check_session_isolation()
+      mr_login(b, mh, t)
+    } else if mode == "ack_after_relogin" {
+      app.host.store_keep_held = true
+      mo_do(b, comma_app_state::MeetingEvent::Discard)
+      a.heard(delayed[0])
+      frames(t)
+      b.act(comma_app_state::AppAction::SignOut)
+      mh.check_session_isolation()
+      mr_login(b, mh, t)
+      app.host.store_keep_held = false
+      app.host.answer_kept()
+      mh.sync_lane()
+      frames(t)
+    } else if mode == "initial_timeout_then_clear_ok" {
+      app.host.store_keep_held = true
+      mo_do(b, comma_app_state::MeetingEvent::Discard)
+      a.heard(delayed[0])
+      frames(t)
+      b.act(comma_app_state::AppAction::SignOut)
+      mh.check_session_isolation()
+      mr_login(b, mh, t)
+      app.host.store_keep_held = false
+      app.host.advance(comma_core::KEEP_ANSWER_MS + 1L)
+      mh.sync_lane()
+      frames(t)
+    } else if mode == "first_fail_relogin_clear_ok" {
+      app.host.store_fails = true
+      mo_do(b, comma_app_state::MeetingEvent::Discard)
+      app.host.store_fails = false
+      a.heard(delayed[0])
+      frames(t)
+      b.act(comma_app_state::AppAction::SignOut)
+      mh.check_session_isolation()
+      mr_login(b, mh, t)
+      mh.sync_lane()
+      frames(t)
+    } else if mode == "first_fail_relogin_clear_timeout" {
+      app.host.store_fails = true
+      mo_do(b, comma_app_state::MeetingEvent::Discard)
+      app.host.store_fails = false
+      a.heard(delayed[0])
+      frames(t)
+      b.act(comma_app_state::AppAction::SignOut)
+      mh.check_session_isolation()
+      app.host.store_keep_held = true
+      mr_login(b, mh, t)
+      app.host.store_keep_held = false
+      app.host.advance(comma_core::KEEP_ANSWER_MS + 1L)
+      mh.sync_lane()
+      frames(t)
+    } else {
+      // first_fail_relogin_clear_refused
+      app.host.store_fails = true
+      mo_do(b, comma_app_state::MeetingEvent::Discard)
+      a.heard(delayed[0])
+      frames(t)
+      b.act(comma_app_state::AppAction::SignOut)
+      mh.check_session_isolation()
+      mr_login(b, mh, t)
+      app.host.store_fails = false
+      mh.sync_lane()
+      frames(t)
+    }
+
+    mh.look_keeping(1000L)
+    frames(t)
+    // Run any queued save ask through real meeting_save_step (must be 0 asks!).
+    let mut m4a_created = 0
+    for item in asks {
+      let (ask, stop, emit) = item
+      meeting_save_step(w, MeetingSaveCmd::Save(ask, stop), fn(ev : MeetingSaveEv) {
+        match ev {
+          MeetingSaveEv::Kept(_, out_path, _, _, _) => if fs_exists(w, out_path) { m4a_created = m4a_created + 1 }
+          _ => ()
+        }
+        emit(ev)
+      }, now_ms=fn() { 1000L })
+      frames(t)
+    }
+    debug_assert(asks.length() == 0, mode + ": zero save asks: " + asks.length().to_string())
+    debug_assert(m4a_created == 0, mode + ": zero M4A files generated: " + m4a_created.to_string())
+    debug_assert(took.length() == 0, mode + ": zero Drive took notifications: " + took.length().to_string())
+    debug_assert(r2_count_method_path(app, "POST", "/uploads") == 0 && r2_count_method_path(app, "PUT", "/parts/") == 0, mode + ": zero upload POST/PUT")
+    let e = mo_entry(b, occ)
+    if mode == "first_fail_relogin_clear_timeout" || mode == "first_fail_relogin_clear_refused" {
+      debug_assert(e.action != "finalize" && e.final_.is_none(), mode + ": failed clear never converts to finalize")
+      debug_assert(b.ports.core.meeting_discard_ready(acct, key, path) is Err(_), mode + ": failed/timed-out clear keeps ready=Err (never Ok(true))")
+    } else {
+      debug_assert(e.action == "discard" && e.capture_path == "" && e.final_.is_none(), mode + ": durable discard preserved (action=" + e.action + ")")
+      debug_assert(b.ports.core.meeting_discard_ready(acct, key, path) == Ok(true), mode + ": ready=Ok(true)")
+      debug_assert(r2_count_action_post(app, occ, "discard") >= 1, mode + ": terminating discard POST sent")
+    }
+    t.dispose()
+    sv_done(w, dir)
+  }
+
+  // Subcase: stale in-flight meeting_save_step callback arriving AFTER Discard must NOT call Drive.took
+  // or Recover, and must reclaim the newly produced M4A file via MeetingSaveCmd::Discard.
+  {
+    let dir = sv_dir(w)
+    let drive_dir = dir + "/drive"
+    let (app, b, a, mh, _, t) = lane_rig(Map::new(), [], dir=dir)
+    let asks : Array[(MeetingSaveAsk, AtomicInt, (MeetingSaveEv) -> Unit)] = []
+    let discarded : Array[String] = []
+    let took : Array[String] = []
+    sv_wire(mh, asks, discarded, took, signals::ref_new(RecordingDriveAt::DriveAt("comma-drive", drive_dir)), [])
+    mo_do(b, comma_app_state::MeetingEvent::StartManual(2000L))
+    let occ = mo_begun(app, b, a, mh)
+    let path = a.active_path
+    let sink = mr_sink(w, path)
+    debug_assert(sink.finalize_file() is Ok(_), "stale-m4a: real WAV")
+    // Queue a save ask as if background encoding started before Discard arrived.
+    mh.keep_recording(mh.meeting_key, path, true, 32044L, 1000L, 1, 16000, false)
+    mh.look_keeping(1000L)
+    debug_assert(asks.length() == 1, "stale-m4a: save ask dispatched")
+    let (ask, stop, emit) = asks[0]
+    let mut produced = ""
+    let mut produced_ev : Option[MeetingSaveEv] = None
+    meeting_save_step(w, MeetingSaveCmd::Save(ask, stop), fn(ev : MeetingSaveEv) {
+      match ev {
+        MeetingSaveEv::Kept(_, out_path, _, _, _) => produced = out_path
+        _ => ()
+      }
+      produced_ev = Some(ev)
+    }, now_ms=fn() { 1000L })
+    debug_assert(produced != "" && fs_exists(w, produced), "stale-m4a: background encoder wrote file before discard")
+    // User discards BEFORE the background save callback reaches MoreHost::kept.
+    mo_do(b, comma_app_state::MeetingEvent::Discard)
+    frames(t)
+    match produced_ev {
+      Some(ev) => emit(ev)
+      None => debug_assert(false, "stale-m4a: expected ev")
+    }
+    frames(t)
+    debug_assert(took.length() == 0, "stale-m4a: zero Drive took notifications")
+    debug_assert(discarded.contains(produced), "stale-m4a: stale encoded file reclaimed via Discard")
+    debug_assert(mo_entry(b, occ).action == "discard" && mo_entry(b, occ).final_.is_none(), "stale-m4a: never finalized")
+    debug_assert(r2_count_method_path(app, "POST", "/uploads") == 0, "stale-m4a: zero uploads")
+    t.dispose()
+    sv_done(w, dir)
+  }
+
+  // Positive control: a normal Stop recording that logs out before recovery STILL recovers normally on re-login.
+  {
+    let dir = sv_dir(w)
+    let drive_dir = dir + "/drive"
+    let files : Map[String, Int64] = Map::new()
+    let (app, b, a, mh, _, t) = lane_rig(files, [], dir=dir)
+    let asks : Array[(MeetingSaveAsk, AtomicInt, (MeetingSaveEv) -> Unit)] = []
+    let discarded : Array[String] = []
+    let took : Array[String] = []
+    sv_wire(mh, asks, discarded, took, signals::ref_new(RecordingDriveAt::DriveAt("comma-drive", drive_dir)), [])
+    mo_do(b, comma_app_state::MeetingEvent::StartManual(3000L))
+    let occ = mo_begun(app, b, a, mh)
+    let path = a.active_path
+    let sink = mr_sink(w, path)
+    files.set(path, 32044L)
+    app.host.files.set(path, 32044L)
+    mo_do(b, comma_app_state::MeetingEvent::StopRecording(4000L))
+    b.act(comma_app_state::AppAction::SignOut)
+    mh.tick_meeting()
+    mh.check_session_isolation()
+    finish_meeting(w, sink, a.ctl, "", fn(ev : AudioEv) { a.heard(ev) })
+    mr_login(b, mh, t)
+    mh.look_keeping(1000L)
+    frames(t)
+    debug_assert(asks.length() == 1, "stop-ctrl: normal Stop recording still queued for recovery save")
+    let (ask, stop, emit) = asks[0]
+    meeting_save_step(w, MeetingSaveCmd::Save(ask, stop), fn(ev : MeetingSaveEv) {
+      match ev {
+        MeetingSaveEv::Kept(_, out_path, _, sz, _) => app.host.files.set(out_path, sz)
+        _ => ()
+      }
+      emit(ev)
+    }, now_ms=fn() { 1000L })
+    frames(t)
+    mh.sync_lane()
+    debug_assert(took.length() == 1, "stop-ctrl: normal Stop notifies Drive once")
+    debug_assert(mo_entry(b, occ).final_.is_some(), "stop-ctrl: normal Stop recovered into finalize")
+    t.dispose()
+    sv_done(w, dir)
+  }
+}
+
+test "R2 (B30) v3 P1-3: server-tracked recording preserves discard action, incremented version, and discard POST across failed discard, re-login auto-clear (immediate & delayed ACK), and cold restart" (w : World) {
+  for delayed_ack in [false, true] {
+    let tag = "p1-3 delayed_ack=\{delayed_ack}"
+    let dir = sv_dir(w)
+    let (app, b, a, mh, _, t) = lane_rig(Map::new(), [], dir=dir)
+    mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+    let occ = mo_begun(app, b, a, mh)
+    let key = mh.meeting_key
+    let path = a.active_path
+    let acct = b.ports.core.meeting_account()
+    debug_assert(mo_entry(b, occ).receipt is Some(r) && r.phase == "recording" && r.version == 1, tag + ": server recording v1 receipt")
+
+    // First discard fails on disk.
+    app.host.store_fails = true
+    mo_do(b, comma_app_state::MeetingEvent::Discard)
+    app.host.store_fails = false
+    frames(t)
+    debug_assert(b.ports.core.meeting_discard_ready(acct, key, path) is Err(_), tag + ": Err on first discard failure")
+    debug_assert(r2_count_action_post(app, occ, "discard") == 0, tag + ": no discard POST before commit")
+
+    // Same-account re-login triggers automatic Clear.
+    b.act(comma_app_state::AppAction::SignOut)
+    mh.check_session_isolation()
+    if delayed_ack {
+      app.host.store_keep_held = true
+    }
+    mr_login(b, mh, t)
+    if delayed_ack {
+      debug_assert(b.ports.core.meeting_discard_ready(acct, key, path) == Ok(false), tag + ": Ok(false) while auto-clear ACK held")
+      debug_assert(r2_count_action_post(app, occ, "discard") == 0, tag + ": no discard POST before auto-clear ACK")
+      app.host.store_keep_held = false
+      app.host.answer_kept()
+    }
+    mh.sync_lane()
+    frames(t)
+
+    let e = mo_entry(b, occ)
+    debug_assert(e.action == "discard" && e.version == 2 && e.capture_path == "" && e.final_.is_none(), tag + ": row preserved as discard v2")
+    debug_assert(b.ports.core.meeting_discard_ready(acct, key, path) == Ok(true), tag + ": ready=Ok(true) after auto-clear commit")
+    debug_assert(r2_count_action_post(app, occ, "discard") == 1, tag + ": terminating discard POST sent once")
+    debug_assert(r2_count_method_path(app, "POST", "/uploads") == 0, tag + ": zero audio uploads")
+
+    // Cold restart before server answers discard POST -> fresh Core retains discard v2 and resends discard POST.
+    let journal = app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+    let (host2, b2, sigs2) = sv_core()
+    host2.store.set(comma_protocol::MEETING_JOURNAL_KEY, journal)
+    host2.start()
+    host2.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+    debug_assert(host2.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_cold\",\"expires_in\":600}"), tag + ": cold login")
+    host2.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+    debug_assert(host2.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_cold\",\"token\":\"tok_cold\",\"user\":{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), tag + ": cold verify")
+    let _ = host2.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_demo\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+    let _ = host2.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_demo\",\"group_id\":\"g_demo\",\"name\":\"Demo\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+    let _ = sigs2.apply(host2.core)
+    b2.sync()
+    let e2 = host2.core.meeting_entries()[0]
+    debug_assert(e2.occurrence_id == occ && e2.action == "discard" && e2.version == 2 && e2.capture_path == "", tag + ": cold restart preserves discard v2")
+    host2.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Retry(false, "", false)))
+    let mut cold_discards = 0
+    let mut cold_uploads = 0
+    for req in host2.sent {
+      if req.req.method == "POST" && req.req.path == "/v1/comma/groups/g_demo/meeting-tasks/" + occ &&
+        req.req.body.unwrap_or("").contains("\"action\":\"discard\"") {
+        cold_discards = cold_discards + 1
+      }
+      if req.req.method == "POST" && req.req.path.contains("/uploads") {
+        cold_uploads = cold_uploads + 1
+      }
+    }
+    debug_assert(cold_discards == 1 && cold_uploads == 0, tag + ": cold restart resends discard POST with zero uploads")
+    t.dispose()
+    sv_done(w, dir)
+  }
+}
+
+fn r2_v4_login_host(h : comma_core::FakeHost, b : comma_bridge::Bridge, uid : String) -> Unit {
+  let mail = if uid == "u_demo" { "lin@example.com" } else { "other@example.com" }
+  h.cmd(comma_core::CoreCmd::RequestEmailCode(mail))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"cx_" + uid + "\",\"expires_in\":600}")
+  h.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + uid + "\",\"token\":\"tok_" + uid + "\",\"user\":{\"id\":\"" + uid + "\",\"email\":\"" + mail + "\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + uid + "\",\"email\":\"" + mail + "\",\"name\":\"Lin\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_demo\",\"group_id\":\"g_demo\",\"name\":\"Demo\",\"kind\":\"standard\",\"status\":\"ready\"}]}")
+  b.sync()
+}
+
+fn r2_v4_counts(h : comma_core::FakeHost, occ : String) -> (Int, Int, Int) {
+  let mut discards = 0
+  let mut uploads = 0
+  let mut puts = 0
+  for sent in h.sent {
+    let req = sent.req
+    if req.method == "POST" && req.path.ends_with("/meeting-tasks/" + occ) && req.body.unwrap_or("").contains("\"action\":\"discard\"") {
+      discards = discards + 1
+    }
+    if req.method == "POST" && req.path.ends_with("/uploads") {
+      uploads = uploads + 1
+    }
+    if req.method == "PUT" && req.path.contains("/parts/") {
+      puts = puts + 1
+    }
+  }
+  (discards, uploads, puts)
+}
+
+fn r2_v4_store_step(effects : Array[comma_core::Effect]) -> (Int, String) {
+  for ef in effects {
+    if ef is comma_core::Effect::StoreKeep(id, ops) {
+      for op in ops.to_array() {
+        if op is comma_core::StoreOp::Put(key, value) && key == comma_protocol::MEETING_JOURNAL_KEY {
+          return (id, value)
+        }
+      }
+    }
+  }
+  (-1, "")
+}
+
+test "R2 (B30) v4 Defect 1: pre-checkpoint / deferred / unacked server task receipts preserve discard v2 across online retry, relogin, and cold restart (plus M8 control)" (_w : World) {
+  let url = "/v1/comma/groups/g_demo/meeting-tasks"
+  let j = comma_protocol::MEETING_JOURNAL_KEY
+  for mode in ["ack_durable", "ack_held", "ack_checkpoint_refused", "ack_deferred", "none"] {
+    for retry in ["online", "relogin"] {
+      let tag = "v4-d1 mode=\{mode} retry=\{retry}"
+      let (app, b, a, mh, _, t) = lane_rig(Map::new(), [])
+      let h = app.host
+      let c = b.ports.core
+      mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+      let occ = mo_begun(app, b, a, mh, behind=true)
+      let path = a.active_path
+      let key = mh.meeting_key
+      let account = c.meeting_account()
+      debug_assert(h.has_request("POST", url), tag + ": initial Enter POST sent")
+      let body = lane_receipt(occ, "awaiting_recording", 0)
+      if mode.starts_with("ack_") && mode != "ack_deferred" {
+        h.store_keep_held = mode == "ack_held"
+        h.store_fails = mode == "ack_checkpoint_refused"
+        debug_assert(h.respond("POST", url, 200, body), tag + ": Enter HTTP 200 delivered")
+        h.store_fails = false
+      }
+      h.store_keep_held = mode == "ack_deferred" || mode == "ack_held"
+      h.store_fails = true
+      mo_do(b, comma_app_state::MeetingEvent::Discard)
+      h.store_fails = false
+      if mode == "ack_deferred" {
+        debug_assert(h.respond("POST", url, 200, body), tag + ": deferred Enter HTTP 200 delivered while keep in flight")
+      }
+      a.heard(AudioEv::Cancelled)
+      frames(t)
+      if retry == "online" {
+        if mode == "ack_held" {
+          h.store_fails = true
+          h.answer_kept()
+          h.store_fails = false
+        } else {
+          h.answer_kept()
+        }
+        mh.sync_lane()
+        frames(t)
+        mo_do(b, comma_app_state::MeetingEvent::Discard)
+      } else {
+        h.cmd(comma_core::CoreCmd::SignOut)
+        b.sync()
+        mh.check_session_isolation()
+        frames(t)
+        r2_v4_login_host(h, b, "u_demo")
+        mh.check_session_isolation()
+        mh.sync_lane()
+        frames(t)
+        h.answer_kept()
+      }
+      frames(t)
+      mh.sync_lane()
+      frames(t)
+
+      let mut found : Option[comma_protocol::MeetingEntry] = None
+      for e in c.meeting_entries() {
+        if e.occurrence_id == occ { found = Some(e) }
+      }
+      let e = match found {
+        Some(e) => e
+        None => abort(tag + ": row was unexpectedly deleted")
+      }
+      debug_assert(e.action == "discard" && e.version == 2 && e.capture_path == "" && e.final_.is_none(), tag + ": row preserved as discard v2 with empty capture_path")
+      debug_assert(c.meeting_discard_ready(account, key, path) == Ok(true), tag + ": discard_ready == Ok(true)")
+      let disk = h.store.get(j).unwrap_or("")
+      debug_assert(disk.contains(occ), tag + ": same occurrence preserved on disk")
+
+      // If Enter was re-sent idempotently (because receipt wasn't durably checkpointed), answer only exact
+      // waiting Enter POSTs by id (avoiding FakeHost::respond prefix-matching `/meeting-tasks/<occ>`).
+      let enter_ids : Array[Int] = []
+      let mut controls_waiting = 0
+      for sent in h.waiting() {
+        if sent.req.method == "POST" && sent.req.path == url { enter_ids.push(sent.id) }
+        if sent.req.method == "POST" && sent.req.path == url + "/" + occ { controls_waiting = controls_waiting + 1 }
+      }
+      for id in enter_ids {
+        h.answer_id(id, 200, [], body.to_bytes())
+      }
+      // If an earlier recording v1 control was still waiting in-flight (online retry after durable receipt), answer it so discard v2 POST fires.
+      let (discards0, _, _) = r2_v4_counts(h, occ)
+      if discards0 == 0 && controls_waiting > 0 {
+        let _ = h.respond("POST", url + "/" + occ, 200, lane_receipt(occ, "recording", 1))
+      }
+      let (discards, uploads, puts) = r2_v4_counts(h, occ)
+      debug_assert(discards == 1 && uploads == 0 && puts == 0, tag + ": exactly 1 discard POST, 0 uploads, 0 PUTs")
+      t.dispose()
+
+      // Cold restart must also retain discard v2 and send discard POST with 0 uploads.
+      let r = ask_app("auto", disk, occ)
+      let mut cold_enter = false
+      for sent in r.app.host.waiting() {
+        if sent.req.method == "POST" && sent.req.path == url { cold_enter = true }
+      }
+      if cold_enter {
+        debug_assert(r.app.host.respond("POST", url, 200, body), tag + ": cold idempotent Enter answered")
+      }
+      let (cold_discards, cold_uploads, cold_puts) = r2_v4_counts(r.app.host, occ)
+      debug_assert(cold_discards == 1 && cold_uploads == 0 && cold_puts == 0, tag + ": cold restart sends discard POST with 0 uploads")
+      r.t.dispose()
+    }
+  }
+
+  // M8 positive control: pure SignOut + worker Cancelled with NO explicit Discard and NO HTTP 200 receipt
+  // still removes the unstarted LocalSlot row cleanly.
+  {
+    let (app, b, a, mh, _, t) = lane_rig(Map::new(), [])
+    let h = app.host
+    let c = b.ports.core
+    mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+    let occ = mo_begun(app, b, a, mh, behind=true)
+    let path = a.active_path
+    let account = c.meeting_account()
+    debug_assert(c.meeting_entries().length() == 1 && mo_entry(b, occ).receipt.is_none(), "m8-ctrl: unacked local slot")
+    h.cmd(comma_core::CoreCmd::SignOut)
+    b.sync()
+    mh.check_session_isolation()
+    r2_v4_login_host(h, b, "u_other")
+    mh.check_session_isolation()
+    h.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Cancelled(account, path)))
+    b.sync()
+    frames(t)
+    debug_assert(c.meeting_entries().length() == 0, "m8-ctrl: pure worker Cancelled removes unacked LocalSlot across accounts")
+    let (discards, uploads, puts) = r2_v4_counts(h, occ)
+    debug_assert(discards == 0 && uploads == 0 && puts == 0, "m8-ctrl: zero discard/upload requests")
+    t.dispose()
+  }
+}
+
+test "R2 (B30) v4 Defect 2: terminal write vs queued cancellation converges in 1 ACK without StoreKeep spin or upload starvation (plus failed-write takeover control)" (_w : World) {
+  // 12-case matrix: pause / finalize / recover / recover_m4a × none / change / cancelled
+  for mode in ["pause", "finalize", "recover", "recover_m4a"] {
+    for action in ["none", "change", "cancelled"] {
+      let tag = "v4-d2 write=\{mode} incoming=\{action}"
+      let (app, b, a, mh, _, t) = lane_rig(Map::new(), [])
+      let h = app.host
+      let c = b.ports.core
+      mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+      let occ = mo_begun(app, b, a, mh)
+      let path = a.active_path
+      let acct = c.meeting_account()
+      let key = mh.meeting_key
+      let cmd = if mode == "pause" {
+        comma_core::MeetingCmd::Change(key, "paused", "")
+      } else if mode == "finalize" {
+        comma_core::MeetingCmd::Finalize(key, path, "clip.wav", 32044L, 1000L, 1, 16000, false, "")
+      } else {
+        let src = if mode == "recover" { path } else { "/data/done.m4a" }
+        comma_core::MeetingCmd::Recover(src, base_name(src), 32044L, 1000L, 1, 16000, false, "", path)
+      }
+      let (first, snapshot) = r2_v4_store_step(c.step(h.now, comma_core::Input::Cmd(comma_core::CoreCmd::Meeting(cmd))))
+      debug_assert(first >= 0 && snapshot != "", tag + ": first StoreKeep emitted")
+      if action != "none" {
+        let cancel = if action == "change" {
+          comma_core::MeetingCmd::Change(key, "discard", "")
+        } else {
+          comma_core::MeetingCmd::Cancelled(acct, path)
+        }
+        let _ = c.step(h.now, comma_core::Input::Cmd(comma_core::CoreCmd::Meeting(cancel)))
+        debug_assert(c.meeting_path_blocked_from_recovery(acct, path), tag + ": marked blocked at request")
+      }
+      let mut batch = first
+      let mut last_snapshot = snapshot
+      let mut repeated = 0
+      let mut acks = 0
+      let mut uploads = 0
+      for _ in 0..<16 {
+        if batch < 0 { break }
+        let effects = c.step(h.now, comma_core::Input::StoreKept(batch, true))
+        acks = acks + 1
+        let (next, bytes) = r2_v4_store_step(effects)
+        if next >= 0 && bytes == last_snapshot && bytes != "" {
+          repeated = repeated + 1
+        }
+        for ef in effects {
+          if ef is comma_core::Effect::Http(_, req, _) && req.path.ends_with("/uploads") {
+            uploads = uploads + 1
+          }
+        }
+        batch = next
+        last_snapshot = bytes
+      }
+      let e = mo_entry(b, occ)
+      debug_assert(batch < 0, tag + ": still_waiting == false")
+      debug_assert(repeated == 0, tag + ": identical_followups == 0")
+      if mode == "pause" {
+        if action == "none" {
+          debug_assert(acks == 1 && uploads == 0 && e.action == "paused" && e.version == 2, tag + ": pause alone")
+        } else {
+          debug_assert(acks == 2 && uploads == 0, tag + ": pause+cancel takes 2 ACKs, 0 uploads")
+          debug_assert(c.meeting_discard_ready(acct, key, path) == Ok(true), tag + ": pause+cancel ready=Ok(true)")
+          debug_assert(e.action == "discard" && e.version == 3 && e.capture_path == "" && e.final_.is_none(), tag + ": pause+cancel -> discard_v3")
+        }
+      } else {
+        debug_assert(acks == 1 && uploads == 1 && e.final_.is_some(), tag + ": terminal write converges in 1 ACK and starts upload")
+        if action != "none" {
+          debug_assert(c.meeting_discard_ready(acct, key, path) is Err(_), tag + ": terminal+cancel reports Err (never Ok(true) or Ok(false))")
+        }
+      }
+      t.dispose()
+    }
+  }
+
+  // Negative control: when the in-flight terminal write FAILS (StoreKept(..., false)), the queued
+  // Change("discard") / Cancelled takes over, commits discard_v2, reports ready=Ok(true), and starts 0 uploads.
+  for mode in ["finalize", "recover", "recover_m4a"] {
+    for action in ["change", "cancelled"] {
+      let tag = "v4-d2-fail write=\{mode} incoming=\{action}"
+      let (app, b, a, mh, _, t) = lane_rig(Map::new(), [])
+      let h = app.host
+      let c = b.ports.core
+      mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+      let occ = mo_begun(app, b, a, mh)
+      let path = a.active_path
+      let acct = c.meeting_account()
+      let key = mh.meeting_key
+      let cmd = if mode == "finalize" {
+        comma_core::MeetingCmd::Finalize(key, path, "clip.wav", 32044L, 1000L, 1, 16000, false, "")
+      } else {
+        let src = if mode == "recover" { path } else { "/data/done.m4a" }
+        comma_core::MeetingCmd::Recover(src, base_name(src), 32044L, 1000L, 1, 16000, false, "", path)
+      }
+      let (first, _) = r2_v4_store_step(c.step(h.now, comma_core::Input::Cmd(comma_core::CoreCmd::Meeting(cmd))))
+      debug_assert(first >= 0, tag + ": first StoreKeep emitted")
+      let cancel = if action == "change" {
+        comma_core::MeetingCmd::Change(key, "discard", "")
+      } else {
+        comma_core::MeetingCmd::Cancelled(acct, path)
+      }
+      let _ = c.step(h.now, comma_core::Input::Cmd(comma_core::CoreCmd::Meeting(cancel)))
+
+      // Terminal write FAILS -> queued cancel takes over and emits second StoreKeep.
+      let eff1 = c.step(h.now, comma_core::Input::StoreKept(first, false))
+      let (second, _) = r2_v4_store_step(eff1)
+      debug_assert(second >= 0, tag + ": queued cancel emitted takeover StoreKeep after failed terminal write")
+      let mut uploads = 0
+      let mut discards = 0
+      for ef in eff1 {
+        if ef is comma_core::Effect::Http(_, req, _) && req.path.ends_with("/uploads") { uploads = uploads + 1 }
+      }
+      let eff2 = c.step(h.now, comma_core::Input::StoreKept(second, true))
+      let (third, _) = r2_v4_store_step(eff2)
+      for ef in eff2 {
+        if ef is comma_core::Effect::Http(_, req, _) {
+          if req.path.ends_with("/uploads") { uploads = uploads + 1 }
+          if req.method == "POST" && req.path.ends_with("/meeting-tasks/" + occ) && req.body.unwrap_or("").contains("\"action\":\"discard\"") {
+            discards = discards + 1
+          }
+        }
+      }
+      let e = mo_entry(b, occ)
+      debug_assert(third < 0, tag + ": no third StoreKeep")
+      debug_assert(e.action == "discard" && e.version == 2 && e.capture_path == "" && e.final_.is_none(), tag + ": converged to discard_v2")
+      debug_assert(c.meeting_discard_ready(acct, key, path) == Ok(true), tag + ": ready == Ok(true)")
+      debug_assert(uploads == 0 && discards == 1, tag + ": 0 uploads, 1 discard POST")
+      debug_assert(c.meeting_pending().length() == 0, tag + ": failed unsaved finalize cleared from pending list")
+      t.dispose()
+    }
+  }
+}
+
+test "R2 (B30) v5: 30-case cross-task delayed receipt during next Capture write preserves old meeting A and cleanly discards B" (_w : World) {
+  let j = comma_protocol::MEETING_JOURNAL_KEY
+  let url = "/v1/comma/groups/g_demo/meeting-tasks"
+  for old in ["stop_failed", "paused", "stop_ok"] {
+    for end in ["discard", "logout"] {
+      let mut baseline_sig = ""
+      for when in ["before", "during", "after", "invalid", "no_answer"] {
+        let tag = "v5-overlap old=\{old} ack=\{when} end=\{end}"
+        let files : Map[String, Int64] = Map::new()
+        let (app, b, a, mh, _, t) = lane_rig(files, [])
+        let h = app.host
+        let c = b.ports.core
+        let account = c.meeting_account()
+        let mut first = ""
+        let mut p1 = "/data/recordings/paused.wav"
+        let mut first_key = "us.zoom.xos:1"
+        if old == "paused" {
+          h.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Enter(first_key, "Zoom", 0, false)))
+          first = c.meeting_occurrence(first_key)
+          h.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Change(first_key, "recording", p1)))
+          h.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Change(first_key, "paused", "")))
+        } else {
+          mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+          first = mo_begun(app, b, a, mh, behind=true)
+          first_key = mh.meeting_key
+          p1 = a.active_path
+          files.set(p1, 1000044L)
+          h.files.set(p1, 1000044L)
+          mo_do(b, comma_app_state::MeetingEvent::StopRecording(61000L))
+          h.store_fails = old == "stop_failed"
+          mo_saved(a, mh, t, p1)
+          h.store_fails = false
+          mh.sync_lane()
+          frames(t)
+        }
+        let task = lane_receipt(first, "awaiting_recording", 0)
+        if when == "before" {
+          let _ = h.respond("POST", url, 200, task)
+        }
+        h.store_keep_held = true
+        mo_do(b, comma_app_state::MeetingEvent::StartManual(65000L))
+        let p2 = a.active_path
+        let key2 = mh.meeting_key
+        debug_assert(mh.meeting && mh.starting && p2 != "" && p2 != p1 && key2 != first_key, tag + ": B reserved distinct slot")
+        if when == "during" {
+          let _ = h.respond("POST", url, 200, task)
+        } else if when == "invalid" {
+          let _ = h.respond("POST", url, 200, lane_receipt("wrong_occurrence_1234", "awaiting_recording", 0))
+        }
+        if end == "discard" {
+          mo_do(b, comma_app_state::MeetingEvent::Discard)
+        } else {
+          h.cmd(comma_core::CoreCmd::SignOut)
+          b.sync()
+          mh.check_session_isolation()
+        }
+        if when == "after" {
+          let _ = h.respond("POST", url, 200, task)
+        }
+        h.answer_kept()
+        if end == "logout" {
+          r2_v4_login_host(h, b, "u_demo")
+          mh.check_session_isolation()
+        }
+        mh.sync_lane()
+        frames(t)
+
+        let bytes = h.store.get(j).unwrap_or("")
+        debug_assert(bytes == comma_protocol::encode_meeting_journal(c.meeting_entries()), tag + ": disk matches memory exactly")
+        debug_assert(!bytes.contains(p2), tag + ": B capture path absent from disk")
+        debug_assert(c.meeting_discard_ready(account, key2, p2) == Ok(true), tag + ": B discard ready == Ok(true)")
+        let mut b_present = false
+        for e in c.meeting_entries() {
+          if e.key == key2 { b_present = true }
+        }
+        debug_assert(!b_present, tag + ": B row absent")
+        debug_assert(c.meeting_entries().length() == 1, tag + ": only A remains in journal")
+        let (a_discards, _, _) = r2_v4_counts(h, first)
+        let ea = mo_entry(b, first)
+        let sig = ea.action + ":" + ea.version.to_string() + ":" + ea.final_.is_some().to_string() + ":" + bytes.contains(p1).to_string() + ":" + c.meeting_pending().length().to_string()
+        if when == "before" {
+          baseline_sig = sig
+        } else if when == "during" {
+          debug_assert(sig == baseline_sig, tag + ": ack=during must match ack=before baseline (" + sig + " vs " + baseline_sig + ")")
+        }
+        if old == "stop_failed" {
+          debug_assert(a_discards == 0, tag + ": zero discard POST on A")
+          if end == "discard" {
+            debug_assert(ea.action == "recording" && ea.version == 1 && ea.final_.is_none(), tag + ": A stays recording_v1")
+            debug_assert(bytes.contains(p1), tag + ": A path preserved on disk")
+            debug_assert(c.meeting_pending().length() == 1, tag + ": A remains in pending syncs")
+            mh.effect(comma_app_state::MoreCmd::RetryPendingSync(first, false))
+            mh.sync_lane()
+            frames(t)
+            let ea_retried = mo_entry(b, first)
+            debug_assert(ea_retried.action == "finalize" && ea_retried.version == 2 && ea_retried.final_.is_some(), tag + ": RetryPendingSync finalizes A cleanly")
+          } else {
+            // Re-login after failed StopRecording recovers A's valid WAV into finalize_v2 (never discarded by B).
+            debug_assert(ea.action == "finalize" && ea.version == 2 && ea.final_.is_some(), tag + ": relogin recovers A into finalize_v2")
+          }
+        } else if old == "paused" {
+          if end == "discard" {
+            debug_assert(ea.action == "paused" && ea.version == 2 && ea.final_.is_none(), tag + ": A stays paused_v2")
+            debug_assert(a_discards == 0, tag + ": zero discard POST on paused A")
+          }
+        } else {
+          // stop_ok
+          debug_assert(ea.action == "finalize" && ea.final_.is_some(), tag + ": finalized A stays finalized")
+          debug_assert(a_discards == 0, tag + ": zero discard POST on finalized A")
+        }
+        t.dispose()
+      }
+    }
+  }
+}
+
+test "R2 (B30) v5: same-session and relogin Discard(e) during 2xx Enter receipt restores discard_v2 and syncs discard POST (plus M8 & timeout controls)" (_w : World) {
+  let url = "/v1/comma/groups/g_demo/meeting-tasks"
+  let journal = comma_protocol::MEETING_JOURNAL_KEY
+  for source in ["host", "core"] {
+    for when in ["before", "during", "none", "old", "invalid", "during_201", "during_timeout"] {
+      if source == "core" && when == "old" { continue }
+      let tag = "v5-sameack source=\{source} timing=\{when}"
+      let (app, b, a, mh, _, t) = lane_rig(Map::new(), [])
+      let h = app.host
+      let c = b.ports.core
+      mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+      let occ = mo_begun(app, b, a, mh, behind=true)
+      let account = c.meeting_account()
+      let path = a.active_path
+      let key = mh.meeting_key
+      let mut oldid = -1
+      for s in h.waiting() {
+        if s.req.method == "POST" && s.req.path == url { oldid = s.id }
+      }
+      if source == "host" {
+        b.act(comma_app_state::AppAction::SignOut)
+        mh.check_session_isolation()
+        mr_login(b, mh, t)
+      }
+      let mut live = -1
+      for s in h.waiting() {
+        if s.req.method == "POST" && s.req.path == url && (source == "core" || oldid != s.id) {
+          live = s.id
+        }
+      }
+      let body = lane_receipt(occ, "awaiting_recording", 0)
+      if when == "before" && live >= 0 {
+        h.answer_id(live, 200, [], body.to_bytes())
+      }
+      h.store_keep_held = true
+      if source == "host" {
+        a.heard(AudioEv::Cancelled)
+      } else {
+        h.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Cancelled(account, path)))
+      }
+      debug_assert(c.meeting_discard_ready(account, key, path) == Ok(false), tag + ": Ok(false) while Discard in flight")
+      if live >= 0 && (when.starts_with("during") || when == "invalid") {
+        let payload = if when == "invalid" { lane_receipt("other_occurrence_123", "awaiting_recording", 0) } else { body }
+        h.answer_id(live, if when == "during_201" { 201 } else { 200 }, [], payload.to_bytes())
+      }
+      if when == "old" {
+        for s in h.waiting() {
+          if s.id == oldid { h.answer_id(oldid, 200, [], body.to_bytes()) }
+        }
+      }
+      if when == "during_timeout" {
+        h.store_keep_held = false
+        h.advance(comma_core::KEEP_ANSWER_MS + 1L)
+      }
+      h.answer_kept()
+      mh.sync_lane()
+      frames(t)
+
+      // Answer any earlier in-flight recording v1 control (from `before` timing) so discard v2 POST can proceed.
+      for s in h.waiting() {
+        if s.req.path == url + "/" + occ && s.req.body.unwrap_or("").contains("\"action\":\"recording\"") {
+          h.answer_id(s.id, 200, [], lane_receipt(occ, "recording", 1).to_bytes())
+        }
+      }
+
+      let disk = h.store.get(journal).unwrap_or("")
+      let (discards, uploads, puts) = r2_v4_counts(h, occ)
+      let mut found : Option[comma_protocol::MeetingEntry] = None
+      for e in c.meeting_entries() {
+        if e.occurrence_id == occ { found = Some(e) }
+      }
+
+      if when == "during" || when == "during_201" || when == "before" {
+        let e = match found { Some(e) => e; None => abort(tag + ": server-tracked row was deleted") }
+        debug_assert(e.action == "discard" && e.version == 2 && e.capture_path == "" && e.final_.is_none(), tag + ": row restored/preserved as discard_v2")
+        match e.receipt {
+          Some(r) => debug_assert(r.phase == "awaiting_recording" || r.phase == "recording", tag + ": receipt retained")
+          None => debug_assert(false, tag + ": expected receipt on discard_v2")
+        }
+        debug_assert(c.meeting_discard_ready(account, key, path) == Ok(true), tag + ": ready == Ok(true)")
+        debug_assert(disk.contains(occ) && !disk.contains(path), tag + ": disk keeps occ without capture_path")
+        debug_assert(discards == 1 && uploads == 0 && puts == 0, tag + ": exactly 1 discard POST, 0 uploads, 0 PUTs")
+
+        // Cold restart keeps discard_v2 and sends 1 discard POST with 0 uploads.
+        let r = ask_app("auto", disk, occ)
+        for s in r.app.host.waiting() {
+          if s.req.method == "POST" && s.req.path == url && s.req.body.unwrap_or("").contains(occ) {
+            r.app.host.answer_id(s.id, 200, [], body.to_bytes())
+          }
+        }
+        let (cold_discards, cold_uploads, cold_puts) = r2_v4_counts(r.app.host, occ)
+        debug_assert(cold_discards == 1 && cold_uploads == 0 && cold_puts == 0, tag + ": cold restart sends discard POST with 0 uploads")
+        r.t.dispose()
+      } else if when == "none" || when == "old" || when == "invalid" {
+        debug_assert(found.is_none(), tag + ": unacked M8 LocalSlot deleted cleanly")
+        debug_assert(c.meeting_discard_ready(account, key, path) == Ok(true), tag + ": ready == Ok(true)")
+        debug_assert(!disk.contains(occ) && !disk.contains(path), tag + ": disk cleared")
+        debug_assert(discards == 0 && uploads == 0 && puts == 0, tag + ": zero discard/upload POSTs")
+      } else {
+        // during_timeout: must NOT falsely report Ok(true); subsequent relogin converges cleanly to discard_v2 + Ok(true).
+        debug_assert(c.meeting_discard_ready(account, key, path) is Err(_), tag + ": timeout keeps ready == Err")
+        debug_assert(uploads == 0 && puts == 0, tag + ": zero uploads on timeout")
+        b.act(comma_app_state::AppAction::SignOut)
+        mh.check_session_isolation()
+        mr_login(b, mh, t)
+        mh.sync_lane()
+        frames(t)
+        for s in h.waiting() {
+          if s.req.path == url + "/" + occ && s.req.body.unwrap_or("").contains("\"action\":\"recording\"") {
+            h.answer_id(s.id, 200, [], lane_receipt(occ, "recording", 1).to_bytes())
+          }
+        }
+        let e2 = mo_entry(b, occ)
+        debug_assert(e2.action == "discard" && e2.version == 2 && e2.capture_path == "" && e2.final_.is_none(), tag + ": relogin after timeout converges to discard_v2")
+        debug_assert(c.meeting_discard_ready(account, key, path) == Ok(true), tag + ": relogin after timeout ready == Ok(true)")
+        let (d2, u2, p2) = r2_v4_counts(h, occ)
+        debug_assert(d2 == 1 && u2 == 0 && p2 == 0, tag + ": relogin after timeout sends 1 discard POST, 0 uploads")
+      }
+      t.dispose()
+    }
+  }
+}
+
+test "R2 (B30) v6: hostfollow second-write rejection recovery (200/201 vs M8 controls) and M2 transfercold (same=false 20-case matrix + same=true 3-case control)" (_w : World) {
+  let url = "/v1/comma/groups/g_demo/meeting-tasks"
+  let journal = comma_protocol::MEETING_JOURNAL_KEY
+
+  // 1. hostfollow: Discard(e, true) succeeds after 200/201 arrived, follow-up Clear is REJECTED on disk ->
+  //    relogin or explicit Retry recovers discard_v2 and sends 1 discard POST (plus cold restart 1 discard POST),
+  //    while none/invalid controls stay M8 row=absent & discard=0.
+  for timing in ["during", "during_201", "none", "invalid"] {
+    for recover_via in ["relogin", "retry"] {
+      if (timing == "none" || timing == "invalid") && recover_via == "retry" { continue }
+      let tag = "v6-hostfollow timing=\{timing} recover=\{recover_via}"
+      let (app, b, a, mh, _, t) = lane_rig(Map::new(), [])
+      let h = app.host
+      let c = b.ports.core
+      mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+      let occ = mo_begun(app, b, a, mh, behind=true)
+      let account = c.meeting_account()
+      let path = a.active_path
+      let key = mh.meeting_key
+      let mut oldid = -1
+      for s in h.waiting() { if s.req.method == "POST" && s.req.path == url { oldid = s.id } }
+      b.act(comma_app_state::AppAction::SignOut)
+      mh.check_session_isolation()
+      mr_login(b, mh, t)
+      let mut live = -1
+      for s in h.waiting() {
+        if s.req.method == "POST" && s.req.path == url && s.id != oldid { live = s.id }
+      }
+      let body = lane_receipt(occ, "awaiting_recording", 0)
+      h.store_keep_held = true
+      a.heard(AudioEv::Cancelled)
+      if live >= 0 && (timing == "during" || timing == "during_201" || timing == "invalid") {
+        let payload = if timing == "invalid" { lane_receipt("other_occurrence_999", "awaiting_recording", 0) } else { body }
+        h.answer_id(live, if timing == "during_201" { 201 } else { 200 }, [], payload.to_bytes())
+      }
+      // Reject the follow-up Clear write (while letting the held Discard(e, true) commit).
+      h.store_fails = true
+      h.answer_kept()
+      h.store_fails = false
+      mh.sync_lane()
+      frames(t)
+
+      if timing == "none" || timing == "invalid" {
+        let mut present = false
+        for e in c.meeting_entries() { if e.occurrence_id == occ { present = true } }
+        debug_assert(!present, tag + ": M8 control row absent")
+        debug_assert(c.meeting_discard_ready(account, key, path) == Ok(true), tag + ": M8 control ready=Ok(true)")
+        let (d0, u0, p0) = r2_v4_counts(h, occ)
+        debug_assert(d0 == 0 && u0 == 0 && p0 == 0, tag + ": M8 control 0 discards/uploads")
+      } else {
+        debug_assert(c.meeting_discard_ready(account, key, path) is Err(_), tag + ": ready=Err while follow-up Clear rejected")
+        if recover_via == "relogin" {
+          b.act(comma_app_state::AppAction::SignOut)
+          mh.check_session_isolation()
+          mr_login(b, mh, t)
+        } else {
+          h.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Retry(true, occ, false)))
+          b.sync()
+        }
+        mh.sync_lane()
+        frames(t)
+        for s in h.waiting() {
+          if s.req.method == "POST" && s.req.path == url && s.req.body.unwrap_or("").contains(occ) {
+            h.answer_id(s.id, 200, [], body.to_bytes())
+          }
+        }
+        let e = mo_entry(b, occ)
+        debug_assert(e.action == "discard" && e.version == 2 && e.capture_path == "" && e.final_.is_none(), tag + ": recovered discard_v2")
+        debug_assert(c.meeting_discard_ready(account, key, path) == Ok(true), tag + ": ready=Ok(true) after recovery")
+        let (discards, uploads, puts) = r2_v4_counts(h, occ)
+        debug_assert(discards == 1 && uploads == 0 && puts == 0, tag + ": 1 discard POST, 0 uploads")
+        let disk = h.store.get(journal).unwrap_or("")
+        let r = ask_app("auto", disk, occ)
+        for s in r.app.host.waiting() {
+          if s.req.method == "POST" && s.req.path == url && s.req.body.unwrap_or("").contains(occ) {
+            r.app.host.answer_id(s.id, 200, [], body.to_bytes())
+          }
+        }
+        let (cd, cu, cp) = r2_v4_counts(r.app.host, occ)
+        debug_assert(cd == 1 && cu == 0 && cp == 0, tag + ": cold restart 1 discard POST, 0 uploads")
+        r.t.dispose()
+      }
+      t.dispose()
+    }
+  }
+
+  // 2. transfercold: M2 Continue(false) 20-case matrix + Continue(true) 3-case control.
+  //    Seed a real paused(v2, receipt=paused_2) Zoom prior row on disk, restart, auto-start recording
+  //    borrowing prior under M2 ask, answer Continue(same), race Discard + Cancelled + session transitions,
+  //    and verify cold restart with a real readable WAV on disk never uploads or finalizes discarded audio.
+  let seed_paused = fn() -> (String, String) {
+    let (app0, b0, _, mh0, _, t0) = lane_rig(Map::new(), [])
+    let h0 = app0.host
+    let c0 = b0.ports.core
+    h0.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Enter("us.zoom.xos:1", "Zoom", 0, false)))
+    let prior = c0.meeting_occurrence("us.zoom.xos:1")
+    let _ = h0.respond("POST", url, 200, lane_receipt(prior, "awaiting_recording", 0))
+    h0.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Change("us.zoom.xos:1", "recording", "")))
+    let _ = h0.respond("POST", url + "/" + prior, 200, lane_receipt(prior, "recording", 1))
+    h0.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Change("us.zoom.xos:1", "paused", "")))
+    let _ = h0.respond("POST", url + "/" + prior, 200, lane_receipt(prior, "paused", 2))
+    let _ = mh0
+    let snap = h0.store.get(journal).unwrap_or("")
+    t0.dispose()
+    (prior, snap)
+  }
+  let (prior_occ, paused_journal) = seed_paused()
+
+  // 2A. same = false (20 cases: 5 session flows x 4 Continue outcomes).
+  for flow in ["online", "relogin_seen", "relogin_unseen", "other_seen", "other_unseen"] {
+    for outcome in ["after", "during", "refused", "timeout"] {
+      let tag = "v6-transfercold same=false flow=\{flow} outcome=\{outcome}"
+      let r = ask_app("auto", paused_journal, prior_occ)
+      let rh = r.app.host
+      let rc = r.b.ports.core
+      let acct1 = rc.meeting_account()
+      // Detect new Zoom meeting -> auto-recording borrows prior row under M2 ask.
+      r.see(80000L, mpd_zoom())
+      let key2 = r.mh.meeting_key
+      let path = r.audio.active_path
+      let ask_id = match rc.meeting_ask() { Some((id, _)) => id; None => abort(tag + ": expected M2 ask") }
+      rh.files.set(path, 1000044L)
+
+      if outcome == "after" {
+        rh.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Continue(ask_id, false)))
+        r.b.sync()
+        r.mh.sync_lane()
+        frames(r.t)
+        mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+        r.audio.heard(AudioEv::Cancelled)
+        frames(r.t)
+      } else {
+        rh.store_keep_held = true
+        rh.store_fails = outcome == "refused"
+        rh.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Continue(ask_id, false)))
+        rh.store_fails = false
+        r.b.sync()
+        mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+        r.audio.heard(AudioEv::Cancelled)
+        frames(r.t)
+      }
+
+      if flow == "relogin_seen" || flow == "relogin_unseen" {
+        rh.cmd(comma_core::CoreCmd::SignOut)
+        r.b.sync()
+        if flow == "relogin_seen" { r.mh.check_session_isolation(); frames(r.t) }
+        r2_v4_login_host(rh, r.b, "u_demo")
+        r.mh.check_session_isolation()
+        frames(r.t)
+      } else if flow == "other_seen" || flow == "other_unseen" {
+        rh.cmd(comma_core::CoreCmd::SignOut)
+        r.b.sync()
+        if flow == "other_seen" { r.mh.check_session_isolation(); frames(r.t) }
+        r2_v4_login_host(rh, r.b, "u_2")
+        r.mh.check_session_isolation()
+        frames(r.t)
+      }
+
+      if outcome == "timeout" {
+        rh.store_keep_held = false
+        rh.advance(comma_core::KEEP_ANSWER_MS + 1L)
+      } else if outcome != "after" {
+        rh.answer_kept()
+      }
+      r.b.sync()
+      r.mh.sync_lane()
+      frames(r.t)
+
+      if flow == "other_seen" || flow == "other_unseen" {
+        rh.cmd(comma_core::CoreCmd::SignOut)
+        r.b.sync()
+        r.mh.check_session_isolation()
+        r2_v4_login_host(rh, r.b, "u_demo")
+        r.mh.check_session_isolation()
+        r.mh.sync_lane()
+        frames(r.t)
+      }
+
+      let disk = rh.store.get(journal).unwrap_or("")
+      debug_assert(rc.meeting_discard_ready(acct1, key2, path) == Ok(true), tag + ": ready == Ok(true)")
+      debug_assert(!disk.contains(path), tag + ": discarded WAV path absent from disk")
+      let prior_e = mo_entry(r.b, prior_occ)
+      debug_assert(prior_e.action == "paused" && prior_e.version == 2 && prior_e.capture_path == "" && prior_e.final_.is_none(), tag + ": prior paused_v2 preserved")
+      match prior_e.receipt {
+        Some(rec) => debug_assert(rec.phase == "paused" && rec.version == 2, tag + ": prior receipt preserved")
+        None => debug_assert(false, tag + ": prior receipt lost")
+      }
+      let (old_discards, _, _) = r2_v4_counts(rh, prior_occ)
+      debug_assert(old_discards == 0, tag + ": zero discard POST on prior")
+
+      // Cold restart with readable WAV (`ask_app` returns Valid(1000044L) for any inspected path) ->
+      // zero interrupted recordings, zero uploads/PUTs/finalizes!
+      let cold_r = ask_app("auto", disk, prior_occ)
+      cold_r.app.host.files.set(path, 1000044L)
+      debug_assert(cold_r.b.ports.core.meeting_interrupted().length() == 0, tag + ": cold restart sees 0 interrupted recordings")
+      cold_r.mh.recover_meetings()
+      cold_r.mh.sync_lane()
+      frames(cold_r.t)
+      let mut cold_ups = 0
+      let mut cold_puts = 0
+      let mut cold_finalize = false
+      for s in cold_r.app.host.sent {
+        if s.req.method == "POST" && s.req.path.ends_with("/uploads") { cold_ups = cold_ups + 1 }
+        if s.req.method == "PUT" && s.req.path.contains("/parts/") { cold_puts = cold_puts + 1 }
+        if s.req.method == "POST" && s.req.body.unwrap_or("").contains("\"action\":\"finalize\"") { cold_finalize = true }
+      }
+      debug_assert(cold_ups == 0 && cold_puts == 0 && !cold_finalize, tag + ": cold restart 0 uploads, 0 PUTs, 0 finalize POSTs")
+      cold_r.t.dispose()
+      r.t.dispose()
+    }
+  }
+
+  // 2B. same = true (3 cases: after, during, refused).
+  for outcome in ["after", "during", "refused"] {
+    let tag = "v6-transfercold same=true outcome=\{outcome}"
+    let r = ask_app("auto", paused_journal, prior_occ)
+    let rh = r.app.host
+    let rc = r.b.ports.core
+    let acct1 = rc.meeting_account()
+    r.see(80000L, mpd_zoom())
+    let key2 = r.mh.meeting_key
+    let path = r.audio.active_path
+    let ask_id = match rc.meeting_ask() { Some((id, _)) => id; None => abort(tag + ": expected M2 ask") }
+    if outcome == "after" {
+      rh.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Continue(ask_id, true)))
+      r.b.sync()
+      r.mh.sync_lane()
+      frames(r.t)
+      mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+      r.audio.heard(AudioEv::Cancelled)
+    } else {
+      rh.store_keep_held = true
+      rh.store_fails = outcome == "refused"
+      rh.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Continue(ask_id, true)))
+      rh.store_fails = false
+      r.b.sync()
+      mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+      r.audio.heard(AudioEv::Cancelled)
+      rh.answer_kept()
+    }
+    r.b.sync()
+    r.mh.sync_lane()
+    frames(r.t)
+    // Answer any intermediate recording control on prior (replayed after Continue(true)) so discard POST fires.
+    for s in rh.waiting() {
+      if s.req.path == url + "/" + prior_occ && s.req.body.unwrap_or("").contains("\"action\":\"recording\"") {
+        rh.answer_id(s.id, 200, [], lane_receipt(prior_occ, "recording", 3).to_bytes())
+      }
+    }
+    let disk = rh.store.get(journal).unwrap_or("")
+    debug_assert(rc.meeting_discard_ready(acct1, key2, path) == Ok(true), tag + ": ready == Ok(true)")
+    debug_assert(!disk.contains(path), tag + ": path absent from disk")
+    let prior_e = mo_entry(r.b, prior_occ)
+    let (prior_discards, uploads, _) = r2_v4_counts(rh, prior_occ)
+    if outcome == "refused" {
+      // Continue(true) failed -> prior stays protected by borrowed_captures (paused_v2, capture_path="", 0 discard POST).
+      debug_assert(prior_e.action == "paused" && prior_e.version == 2 && prior_e.capture_path == "", tag + ": refused Continue(true) preserves prior paused_v2")
+      debug_assert(prior_discards == 0 && uploads == 0, tag + ": refused Continue(true) sends 0 discard/upload POSTs")
+    } else {
+      // Continue(true) committed -> prior officially owns recording -> explicit Discard transitions prior to discard (version >= 3).
+      debug_assert(prior_e.action == "discard" && prior_e.version >= 3 && prior_e.capture_path == "" && prior_e.final_.is_none(), tag + ": committed Continue(true) + Discard -> prior discard")
+      debug_assert(prior_discards == 1 && uploads == 0, tag + ": committed Continue(true) + Discard sends 1 discard POST, 0 uploads")
+    }
+    r.t.dispose()
+  }
+}

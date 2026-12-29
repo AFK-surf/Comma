@@ -5,6 +5,7 @@ import {
 } from "@comma/core/chat";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { uiClock } from "@comma/ui/clock";
+import { ChatPanelMediaSurfaceProvider } from "@comma/ui/components/chat-panel";
 import { CommaLogoAnimation } from "@comma/ui/components/comma-mascot";
 import { Expand45Icon, Minimize45Icon, MinusIcon } from "@comma/ui/components/icons";
 import {
@@ -887,6 +888,9 @@ export const FloatingRouterChatHost = memo(function FloatingRouterChatHost({
     return () => window.removeEventListener("keydown", onKeyDown, closeTooltipOpen);
   }, [actions, closeTooltipOpen, isOpen, settingsOpen]);
 
+  // The way back to a player in it: the keys go to its message, not the composer.
+  const revealWindow = useCallback(() => actions?.open({ focus: false }), [actions]);
+
   const windowTitle = messages.router_floating_title();
   const triggerLabel =
     unreadCount > 0 && !isOpen
@@ -1026,14 +1030,16 @@ export const FloatingRouterChatHost = memo(function FloatingRouterChatHost({
 
           <div className="comma-router-popover-body">
             {hasMountedPanel ? (
-              <FloatingRouterChatSession
-                focusRequest={focusRequest}
-                isOpen={isOpen}
-                onRequestedDraftTaken={onRequestedDraftTaken}
-                requestedDraft={requestedDraft}
-                routeWorkspaceId={routeWorkspaceId}
-                settingsOpen={settingsOpen}
-              />
+              <ChatPanelMediaSurfaceProvider reveal={revealWindow} visible={isOpen}>
+                <FloatingRouterChatSession
+                  focusRequest={focusRequest}
+                  isOpen={isOpen}
+                  onRequestedDraftTaken={onRequestedDraftTaken}
+                  requestedDraft={requestedDraft}
+                  routeWorkspaceId={routeWorkspaceId}
+                  settingsOpen={settingsOpen}
+                />
+              </ChatPanelMediaSurfaceProvider>
             ) : null}
           </div>
         </div>

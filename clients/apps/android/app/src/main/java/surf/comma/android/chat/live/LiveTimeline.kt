@@ -60,6 +60,7 @@ object LiveRowKinds {
 
     /** Dedicated building placeholder under a Router Chat Task card while a Comma App's first version is building. */
     const val MINI_APP_BUILDING = "mini.app.building"
+    const val IMAGE_GENERATING = "image.generating"
 
     /**
      * Under a Router Chat root whose replies fold out of the main chat: the thread's bar, which opens the thread. The
@@ -259,6 +260,16 @@ fun mapConversation(
         threadReplying -> Unit
         // Waiting for a reply is shown as the typing bubble alone; the status text is not used.
         reply.pending -> builder.typing()
+    }
+    if (!writers.task && !reply.failed && !isCutOff(state) && !threadReplying) {
+        val imageGenTaskId = activeImageGeneratingTaskId(
+            timeline = state.timeline,
+            tasks = tasks,
+            replyPending = reply.pending || state.participant?.state == "active",
+        )
+        if (imageGenTaskId != null) {
+            builder.imageGenerating(imageGenTaskId)
+        }
     }
     markSpeakerRuns(builder.rows)
     return LiveTimeline(builder.rows, builder.retryTargets, builder.entryRows, builder.rowEntries, builder.messageEntries)
@@ -626,7 +637,9 @@ private class RowBuilder(
             }
             extraInlineCards.forEachIndexed { index, task ->
                 add("$key#ri$index", role, "", createdAt, LiveRowKinds.TASK_REF, LiveRowKinds.encode(task))
-                task.conversationId?.let { taskMiniAppRow("$key#rim$index", it, role, createdAt, existingMiniAppIds) }
+                task.conversationId?.let {
+                    taskMiniAppRow("$key#rim$index", it, role, createdAt, existingMiniAppIds)
+                }
             }
         }
     }
@@ -639,24 +652,28 @@ private class RowBuilder(
         existingMiniAppIds: MutableSet<String>,
     ) {
         val summary = tasks.summary(conversationId) ?: return
-        val miniApp = summary.miniApp ?: return
-        if (!existingMiniAppIds.add(miniApp.appId)) return
-        if (miniApp.latestVersion > 0) {
-            val card = surf.comma.android.miniapps.MiniAppCardValue(
-                appId = miniApp.appId,
-                version = miniApp.latestVersion,
-                name = miniApp.name,
-                summary = "",
-                conversationId = conversationId,
-            )
-            add(rowKey, role, card.name, createdAt, LiveRowKinds.MINI_APP, card.json().toString())
-        } else if (summary.bucket == surf.comma.android.tasks.TaskStatusBucket.IN_PROGRESS) {
-            val payload = JSONObject()
-                .put("appId", miniApp.appId)
-                .put("name", miniApp.name)
-                .put("status", summary.progress.orEmpty())
-                .toString()
-            add(rowKey, role, miniApp.name, createdAt, LiveRowKinds.MINI_APP_BUILDING, payload)
+        val miniApp = summary.miniApp
+        if (miniApp != null) {
+            if (!existingMiniAppIds.add(miniApp.appId)) return
+            if (miniApp.latestVersion > 0) {
+                val card = surf.comma.android.miniapps.MiniAppCardValue(
+                    appId = miniApp.appId,
+                    version = miniApp.latestVersion,
+                    name = miniApp.name,
+                    summary = "",
+                    conversationId = conversationId,
+                )
+                add(rowKey, role, card.name, createdAt, LiveRowKinds.MINI_APP, card.json().toString())
+            } else if (summary.bucket == surf.comma.android.tasks.TaskStatusBucket.IN_PROGRESS) {
+                val payload = JSONObject()
+                    .put("appId", miniApp.appId)
+                    .put("taskId", conversationId)
+                    .put("name", miniApp.name)
+                    .put("status", summary.progress.orEmpty())
+                    .toString()
+                add(rowKey, role, miniApp.name, createdAt, LiveRowKinds.MINI_APP_BUILDING, payload)
+            }
+            return
         }
     }
 
@@ -705,6 +722,11 @@ private class RowBuilder(
     /** The typing bubble: a status row without text. */
     fun typing() {
         add(STATUS_KEY, ChatRole.AGENT, "", 0L, TimelineBlockKinds.LIVE_STATUS)
+    }
+
+    fun imageGenerating(taskId: String) {
+        val payload = JSONObject().put("taskId", taskId).toString()
+        add("$STATUS_KEY#img", ChatRole.AGENT, "", 0L, LiveRowKinds.IMAGE_GENERATING, payload)
     }
 
     /** Replying failed. There is no way to ask for the reply again yet, so no retry control. */
@@ -1267,6 +1289,51 @@ internal fun WorkspaceFile.toChatAttachment(groupId: String? = null): ChatAttach
     val source = path.takeIf(::validUploadedPath)?.let { MediaSource.UploadedFile(it, ownerGroup) }
     val dimensions = if (width != null && height != null && width > 0 && height > 0) ImageDimensions(width, height) else null
     return ChatAttachment(MediaAttachment(name, mimeType, size, source), dimensions)
+}
+
+/**
+ * Returns the active delegated image-generation Task ID to show in the unified bottom reply slot:
+ * walks backwards from the end of the timeline, stopping as soon as a newer assistant image message
+ * is encountered, and only considers messages that announce Tasks (never ordinary user messages).
+ * Stays alive across `NEEDS_REVIEW` while the Router reply is pending delivery.
+ */
+private fun activeImageGeneratingTaskId(
+    timeline: List<TimelineEntry>,
+    tasks: KnownTasks,
+    replyPending: Boolean,
+): String? {
+    for (i in timeline.lastIndex downTo 0) {
+        val raw = timeline[i]
+        if (raw is TimelineEntry.Pending) return null
+        val entry = raw as? TimelineEntry.Message ?: continue
+        val message = entry.message
+        val isAssistant = message.role != surf.comma.android.conversation.ChatRole.USER
+        if (isAssistant) {
+            val hasImage = message.attachments.any {
+                it.blockType == "image" || (it.mimeType?.startsWith("image/") == true)
+            }
+            if (hasImage) return null
+        }
+        // Stop scanning at ordinary user turns so prior-turn tasks never leak into later plain-text turns.
+        if (!announcesTasks(message)) return null
+        for (ref in message.refs) {
+            val summary = tasks.summary(ref.conversationId) ?: continue
+            if (summary.miniApp != null || !summary.imageGeneration) continue
+            val alive = summary.bucket == surf.comma.android.tasks.TaskStatusBucket.IN_PROGRESS ||
+                (summary.bucket == surf.comma.android.tasks.TaskStatusBucket.NEEDS_REVIEW && replyPending)
+            if (alive) return ref.conversationId
+        }
+        for (part in message.parts) {
+            val chip = part as? MessagePart.TaskChip ?: continue
+            val cid = chip.conversationId ?: continue
+            val summary = tasks.summary(cid) ?: continue
+            if (summary.miniApp != null || !summary.imageGeneration) continue
+            val alive = summary.bucket == surf.comma.android.tasks.TaskStatusBucket.IN_PROGRESS ||
+                (summary.bucket == surf.comma.android.tasks.TaskStatusBucket.NEEDS_REVIEW && replyPending)
+            if (alive) return cid
+        }
+    }
+    return null
 }
 
 /** 64-bit FNV-1a of a row key: the list's stable id. */

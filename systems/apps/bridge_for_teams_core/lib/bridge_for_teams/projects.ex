@@ -55,7 +55,6 @@ defmodule BridgeForTeams.Projects do
   `create_approved_project/4`, never through this function: an
   `opts[:approved_by]` given here is dropped.
 
-  No Project is created as an AI colleague: an `:operator` option is ignored.
   Two more options: `:router_system_prompt` (the default Router's initial
   instructions) and
   `:after_create`, a function of the new Project and its Router that runs in

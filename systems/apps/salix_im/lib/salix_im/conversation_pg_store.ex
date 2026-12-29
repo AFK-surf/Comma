@@ -2032,6 +2032,24 @@ defmodule SalixIM.ConversationPGStore do
     end
   end
 
+  def recent_messages(%__MODULE__{} = scope, max_seq, limit, opts \\ [])
+      when is_integer(max_seq) and max_seq >= 0 and is_integer(limit) and limit in 0..1_000 and
+             is_list(opts) do
+    if max_seq == 0 or limit == 0 do
+      {:ok, []}
+    else
+      with {:ok, snapshots} <-
+             message_snapshots(
+               scope,
+               "m.seq IS NOT NULL AND m.seq <= $3 AND NOT m.tombstone ORDER BY m.seq DESC LIMIT $4",
+               [max_seq, limit]
+             ),
+           {:ok, messages} <- ConversationArchive.hydrate_many(snapshots, opts) do
+        {:ok, Enum.reverse(messages)}
+      end
+    end
+  end
+
   def messages_by_ids(%__MODULE__{} = scope, message_ids) when is_list(message_ids) do
     ids =
       message_ids

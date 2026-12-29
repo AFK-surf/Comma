@@ -1,0 +1,222 @@
+fn round_trip_once(w : World, listener : LocalIpcListener, addr : String, req : String, resp : String) -> (String, String) {
+  let server_ch : Channel[String] = Channel::new(1)
+  let mut got_client = ""
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // Skip any empty EOF connection (e.g. an active-listener probe on POSIX) and handle the real client.
+      let mut done = false
+      for _ in 0..4 {
+        if done {
+          break
+        }
+        match listener.accept(3000) {
+          Ok(Some(conn)) => {
+            match conn.read(1024, 3000) {
+              Ok(b) => {
+                if b.length() == 0 {
+                  conn.close()
+                  continue
+                }
+                server_ch.send(b.to_string())
+                let _ = conn.write_bytes(resp.to_bytes(), 3000)
+                conn.close()
+                done = true
+              }
+              Err(_) => {
+                conn.close()
+                server_ch.send("")
+                done = true
+              }
+            }
+          }
+          _ => {
+            server_ch.send("")
+            done = true
+          }
+        }
+      }
+      if !done {
+        server_ch.send("")
+      }
+    })
+    match local_ipc_connect(addr, 3000) {
+      Ok(client) => {
+        debug_assert(client.write_bytes(req.to_bytes(), 3000) is Ok(_), "client write")
+        match client.read(1024, 3000) {
+          Ok(b) => got_client = b.to_string()
+          Err(_) => ()
+        }
+        client.close()
+      }
+      Err(e) => debug_assert(false, "connect failed: " + e)
+    }
+  })
+  let got_server = match server_ch.recv_timeout(1000L) {
+    Ok(Some(v)) => v
+    _ => ""
+  }
+  (got_server, got_client)
+}
+
+test "local_ipc_listen_private: rejects empty address and enforces private permissions on round-trip" (w : World) {
+  debug_assert(local_ipc_listen_private("") is Err("listen_failed"), "empty address fails closed")
+  let is_win = secure_backend().contains("Schannel")
+  let base = test_local_ipc_temp_dir()
+  debug_assert(base != "", "temp ipc base created")
+  let addr = if is_win { base + "-rt" } else { base + "/priv.sock" }
+  let listener = match local_ipc_listen_private(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "listen_private failed: " + e)
+      return
+    }
+  }
+  if !is_win {
+    // Owner-only 0o600 (384) enforced before listen()
+    debug_assert(test_local_ipc_path_mode(addr) == 384, "unix socket mode must be 0600")
+  }
+  let (got_server, got_client) = round_trip_once(
+    w,
+    listener,
+    addr,
+    "{\"control\":\"live.control\"}\n",
+    "{\"ok\":true,\"type\":\"ack\"}\n",
+  )
+  debug_assert(got_server == "{\"control\":\"live.control\"}\n", "server received handshake line")
+  debug_assert(got_client == "{\"ok\":true,\"type\":\"ack\"}\n", "client received ack line")
+  listener.close()
+
+  if !is_win {
+    // Refuses to unlink or overwrite an existing non-socket file
+    let reg = base + "/not-a-socket"
+    debug_assert(test_local_ipc_touch_file(reg), "touch regular file")
+    debug_assert(local_ipc_listen_private(reg) is Err("listen_failed"), "refuses regular file path")
+    test_local_ipc_cleanup(reg)
+    test_local_ipc_cleanup(addr)
+    test_local_ipc_cleanup(base)
+  }
+}
+
+test "local_ipc_listen_private: refuses active duplicate listener and preserves original listener" (w : World) {
+  let is_win = secure_backend().contains("Schannel")
+  let base = test_local_ipc_temp_dir()
+  debug_assert(base != "", "temp ipc base created")
+  let addr = if is_win { base + "-dup" } else { base + "/dup.sock" }
+  let listener_a = match local_ipc_listen_private(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "first listen_private failed: " + e)
+      return
+    }
+  }
+
+  // Both Windows (FILE_FLAG_FIRST_PIPE_INSTANCE) and POSIX (active connect probe) must refuse squatting.
+  debug_assert(
+    local_ipc_listen_private(addr) is Err("listen_failed"),
+    "second private listener on active endpoint must fail closed",
+  )
+
+  // Original listener must remain intact and continue serving real clients.
+  let (got_server, got_client) = round_trip_once(w, listener_a, addr, "ping\n", "pong\n")
+  debug_assert(got_server == "ping\n", "original listener still receives after refused duplicate")
+  debug_assert(got_client == "pong\n", "client still receives reply from original listener")
+
+  if !is_win {
+    // Verify inode-checked close: if the path is externally replaced by a newer socket, closing A does not unlink B.
+    test_local_ipc_cleanup(addr)
+    let listener_b = match local_ipc_listen_private(addr) {
+      Ok(l) => l
+      Err(e) => {
+        listener_a.close()
+        debug_assert(false, "replacement listen_private failed: " + e)
+        return
+      }
+    }
+    listener_a.close()
+    let (got_b_srv, got_b_cli) = round_trip_once(w, listener_b, addr, "still-b\n", "ok-b\n")
+    debug_assert(got_b_srv == "still-b\n", "closing old listener A must not unlink replacement listener B")
+    debug_assert(got_b_cli == "ok-b\n", "client still reaches replacement listener B")
+    listener_b.close()
+    test_local_ipc_cleanup(addr)
+    test_local_ipc_cleanup(base)
+  } else {
+    listener_a.close()
+  }
+}
+
+test "local_ipc_listen_private: supports sequential connections, read timeout reconnect, and relisten after close" (
+  w : World,
+) {
+  let is_win = secure_backend().contains("Schannel")
+  let base = test_local_ipc_temp_dir()
+  debug_assert(base != "", "temp ipc base created")
+  let addr = if is_win { base + "-seq" } else { base + "/seq.sock" }
+  let listener = match local_ipc_listen_private(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "listen_private failed: " + e)
+      return
+    }
+  }
+
+  // 1. Multiple consecutive connections on the same private listener.
+  let (s1, c1) = round_trip_once(w, listener, addr, "req-1\n", "resp-1\n")
+  let (s2, c2) = round_trip_once(w, listener, addr, "req-2\n", "resp-2\n")
+  let (s3, c3) = round_trip_once(w, listener, addr, "req-3\n", "resp-3\n")
+  debug_assert(s1 == "req-1\n" && c1 == "resp-1\n", "sequential conn 1")
+  debug_assert(s2 == "req-2\n" && c2 == "resp-2\n", "sequential conn 2")
+  debug_assert(s3 == "req-3\n" && c3 == "resp-3\n", "sequential conn 3")
+
+  // 2. Read timeout on an idle connection, followed by clean reconnect on the same listener.
+  let timeout_ch : Channel[String] = Channel::new(1)
+  let release_ch : Channel[Int] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      match listener.accept(3000) {
+        Ok(Some(conn)) => {
+          let res = match conn.read(64, 80) {
+            Err(e) => e
+            Ok(_) => "unexpected_ok"
+          }
+          conn.close()
+          timeout_ch.send(res)
+        }
+        _ => timeout_ch.send("accept_err")
+      }
+    })
+    match local_ipc_connect(addr, 3000) {
+      Ok(silent_client) => {
+        let res = match timeout_ch.recv_timeout(3000L) {
+          Ok(Some(v)) => v
+          _ => "channel_timeout"
+        }
+        debug_assert(res == "timeout", "idle peer read must time out, got: " + res)
+        silent_client.close()
+        release_ch.send(1)
+      }
+      Err(e) => debug_assert(false, "silent connect failed: " + e)
+    }
+  })
+  let _ = release_ch.recv_timeout(1000L)
+
+  let (sa, ca) = round_trip_once(w, listener, addr, "after-timeout\n", "ok-after-timeout\n")
+  debug_assert(sa == "after-timeout\n" && ca == "ok-after-timeout\n", "reconnect after read timeout succeeds")
+
+  // 3. Close listener and re-listen on the exact same address.
+  listener.close()
+  let listener2 = match local_ipc_listen_private(addr) {
+    Ok(l) => l
+    Err(e) => {
+      debug_assert(false, "relisten after close failed: " + e)
+      return
+    }
+  }
+  let (sr, cr) = round_trip_once(w, listener2, addr, "rebound\n", "ok-rebound\n")
+  debug_assert(sr == "rebound\n" && cr == "ok-rebound\n", "relisten round-trip succeeds")
+  listener2.close()
+
+  if !is_win {
+    test_local_ipc_cleanup(addr)
+    test_local_ipc_cleanup(base)
+  }
+}

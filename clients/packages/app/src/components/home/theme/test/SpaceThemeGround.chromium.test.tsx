@@ -3,7 +3,11 @@ import { act, cleanup, render } from "@comma/test-utils/render";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cdp, page } from "vitest/browser";
 
-import { SpaceChrome, SpaceChromeProvider } from "../../../shell/SpaceChrome";
+import {
+  SpaceChrome,
+  SpaceChromeFrame,
+  SpaceChromeProvider,
+} from "../../../shell/SpaceChrome";
 import { paintSpaceChrome, SpaceThemeGround } from "../SpaceThemeGround";
 import {
   deriveSpaceChromeTokens,
@@ -28,12 +32,14 @@ const tokensOf = (theme: SpaceTheme) => deriveSpaceChromeTokens(theme, "dark");
 const show = (theme: SpaceTheme) =>
   render(
     <SpaceChromeProvider value={spaceChromeOf(tokensOf(theme))}>
-      <SpaceThemeGround />
-      <SpaceChrome data-testid="sidebar">
-        Inbox
-        <hr style={{ borderColor: "var(--color-border-primary)" }} />
-        <article style={{ background: "var(--comma-chrome-surface)" }}>Today</article>
-      </SpaceChrome>
+      <SpaceChromeFrame data-testid="frame">
+        <SpaceThemeGround />
+        <SpaceChrome data-testid="sidebar">
+          Inbox
+          <hr style={{ borderColor: "var(--color-border-primary)" }} />
+          <article style={{ background: "var(--comma-chrome-surface)" }}>Today</article>
+        </SpaceChrome>
+      </SpaceChromeFrame>
     </SpaceChromeProvider>
   );
 const element = (id: string) => page.getByTestId(id).element();
@@ -100,7 +106,7 @@ describe("a Space's ground", () => {
     expect(seen()).not.toEqual(wanted);
     await cdp().send("Performance.enable");
     const before = await layouts();
-    paintSpaceChrome(document, tokensOf(to));
+    paintSpaceChrome(element("frame") as HTMLElement, tokensOf(to));
     expect(seen()).toEqual(wanted);
     expect(await layouts()).toBe(before);
   });

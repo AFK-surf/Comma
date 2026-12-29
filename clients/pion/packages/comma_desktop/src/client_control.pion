@@ -139,7 +139,7 @@ fn cc_client_patch_schema() -> json::Json {
   props.push(("quickControlComputerEngine", cs_enum(["live_control", "skydive"])))
   props.push(("computerMesh", cs_enum(["off", "on", "salix"])))
   props.push(("meetingStartRecording", cs_enum(["reminder", "auto"])))
-  for k in ["meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember"] { props.push((k, cs_t("boolean"))) }
+  for k in ["meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "spaceIconsFilled"] { props.push((k, cs_t("boolean"))) }
   props.push(("openCommaShortcut", cs_null(cs_global_shortcut())))
   props.push(("pointToAskShortcut", cs_null(cs_global_shortcut())))
   props.push(("quickControlComputerShortcut", cs_null(cs_global_shortcut())))

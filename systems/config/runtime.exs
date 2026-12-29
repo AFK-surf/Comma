@@ -184,7 +184,7 @@ end
 # authorized stage. Domain convergence remains owned by serving workers; do not
 # start another worker copy as a side effect of a release command.
 if System.get_env("COMMA_RELEASE_JOB") == "1" do
-  config :billing_core, pending_charge_worker_enabled: false
+  config :billing_core, pending_charge_worker_enabled: false, media_job_sweeper_enabled: false
 end
 
 # One release-owned trace SDK. Development/test stays no-op unless an explicit
@@ -265,14 +265,7 @@ if config_env() != :test do
     end
 
   config :bridge_for_teams_core, BridgeForTeams.ProactiveReflection.Worker,
-    enabled: proactive_reflection_enabled,
-    mode:
-      (case System.get_env("CFT_PROACTIVE_REFLECTION_MODE") do
-         "preset_loops" -> :preset_loops
-         "legacy" -> :legacy
-         nil when comma_environment == "staging" -> :preset_loops
-         _ -> :legacy
-       end)
+    enabled: proactive_reflection_enabled
 end
 
 # The local Electron launcher persists this bearer in a gitignored file so
@@ -1240,8 +1233,7 @@ config :comma_core,
 config :comma_core,
   proactivity_enabled:
     SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactivity_enabled)) == true,
-  home_spaces_enabled:
-    SalixStore.ConfigJson.boolean(salix_config, ~w(comma home_spaces_enabled)) == true,
+  home_spaces_enabled: true,
   home_spaces_user_ids:
     SalixStore.ConfigJson.get(salix_config, ~w(comma home_spaces_user_ids))
     |> List.wrap()
@@ -1786,6 +1778,7 @@ if is_binary(billing_database_url) do
 
   config :salix_agent,
     llm_metering_mod: BillingCore.LLMMetering,
+    media_billing_mod: Comma.Billing.AgentMedia,
     # The hosted model allowance the runtime chooses models under
     # (docs/billing-models.md#hosted-model-allowance).
     hosted_model_policy_mod: Comma.Billing.HostedModels
@@ -1866,24 +1859,18 @@ if :salix in enabled do
     end
 
   if is_binary(salix_database_url) do
-    salix_pool_size =
-      if System.get_env("COMMA_RELEASE_JOB") == "1" do
-        3
-      else
-        SalixStore.ConfigJson.integer(salix_config, ~w(salix database pool_size)) || 8
-      end
+    release_job? = System.get_env("COMMA_RELEASE_JOB") == "1"
 
     config :salix_store,
       ecto_repos: [SalixStore.Repo],
       start_repo: true
 
-    config :salix_store, SalixStore.Repo,
-      url: salix_database_url,
-      pool_size: salix_pool_size
-
-    if System.get_env("COMMA_RELEASE_JOB") == "1" do
-      config :salix_store, SalixStore.Repo, timeout: 120_000
-    end
+    config :salix_store,
+           SalixStore.Repo,
+           Keyword.merge(
+             [url: salix_database_url],
+             SalixStore.ConfigJson.salix_repo_opts(salix_config, release_job?)
+           )
   end
 
   # Browser OAuth starts in the Bridge for Teams dashboard but completes on

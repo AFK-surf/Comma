@@ -50,6 +50,21 @@ cp "$mesh" "$runner" "$out/station/"
 if [ "$platform" = win32-x64 ]; then
   desktop_screen="$(native desktop-screen)"
   cp "$desktop_screen" "$out/station/"
+  # Opt-in Windows staging binaries (keep unset for shared Prod/Staging cache bundles).
+  if [ -n "${COMMA_QCC_DRIVER_BIN:-}" ]; then
+    [ -f "$COMMA_QCC_DRIVER_BIN" ] && [ -s "$COMMA_QCC_DRIVER_BIN" ] || {
+      echo "bundle.sh: COMMA_QCC_DRIVER_BIN missing or empty: $COMMA_QCC_DRIVER_BIN" >&2
+      exit 1
+    }
+    cp "$COMMA_QCC_DRIVER_BIN" "$out/station/comma-qcc-driver.exe"
+  fi
+  if [ -n "${COMMA_STATION_PION_BIN:-}" ]; then
+    [ -f "$COMMA_STATION_PION_BIN" ] && [ -s "$COMMA_STATION_PION_BIN" ] || {
+      echo "bundle.sh: COMMA_STATION_PION_BIN missing or empty: $COMMA_STATION_PION_BIN" >&2
+      exit 1
+    }
+    cp "$COMMA_STATION_PION_BIN" "$out/station/comma-station-pion.exe"
+  fi
 fi
 # Beside main.js, where src/screens/android.ts finds it, with its license (docs/android-screen.md).
 scrcpy_server="$(native scrcpy-server)"

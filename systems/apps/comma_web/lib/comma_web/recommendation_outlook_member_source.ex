@@ -177,7 +177,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
                "$top" => 40,
                "$orderby" => "start/dateTime",
                "$select" =>
-                 "id,subject,start,end,webLink,organizer,attendees,isCancelled,bodyPreview,location,onlineMeeting,onlineMeetingUrl"
+                 "id,subject,start,end,isAllDay,webLink,organizer,attendees,isCancelled,bodyPreview,location,onlineMeeting,onlineMeetingUrl"
              }), []},
           {mail_url.("junkemail"), mail_opts},
           {unread_all_url, mail_opts},
@@ -778,6 +778,12 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
         |> Map.put("webUrl", event["webLink"])
         |> Map.put("attendeeCount", attendee_count)
         |> Map.put("organizerSelf", organizer_self)
+        |> then(
+          &if(event["isAllDay"] == true,
+            do: Map.put(&1, "isAllDay", true),
+            else: Map.delete(&1, "isAllDay")
+          )
+        )
         |> then(&if(summary != "", do: Map.put(&1, "attendeesSummary", summary), else: &1))
         |> then(
           &if(structured_attendees != [],
@@ -796,7 +802,7 @@ defmodule CommaWeb.RecommendationOutlookMemberSource do
         )
         |> RecommendationSourceContext.attach(~w(bodyPreview location))
         |> Map.take(
-          ~w(id subject start end webUrl attendeeCount attendeesSummary attendees meetingUrl meetingPlatform organizerSelf context)
+          ~w(id subject start end isAllDay webUrl attendeeCount attendeesSummary attendees meetingUrl meetingPlatform organizerSelf context)
         )
         |> RecommendationSourceQuote.put(
           title: event["subject"],

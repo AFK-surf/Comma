@@ -892,7 +892,7 @@ defmodule SalixIM.GroupTriage.LarkSuite do
 
   defmodule TaskDelegator do
     @moduledoc """
-    Hands a triage investigation (Feishu, Lark or Slack) to the Group's
+    Hands a triage investigation to the Group's
     read-only triage Worker in a private Task (`SalixIM.TaskPlacement.create_group_triage_task_conversation/4`).
     Nothing is written to the chat: no receipt, no card, no thread binding.
     The Task carries the chat scope the Worker's tools are held to, with
@@ -905,9 +905,10 @@ defmodule SalixIM.GroupTriage.LarkSuite do
 
     import SalixIM.GroupTriage, only: [text: 1, bounded: 2]
 
-    alias SalixIM.TaskPlacement
+    alias SalixIM.{GroupTriage, TaskPlacement}
 
     @max_content_bytes 12_000
+    @max_quoted_bytes 1_000
 
     @spec delegate(map(), map(), map(), keyword()) :: {:ok, String.t()} | {:error, term()}
     def delegate(batch, connect, decision, opts \\ []) do
@@ -952,7 +953,15 @@ defmodule SalixIM.GroupTriage.LarkSuite do
     @doc false
     def source(batch) do
       platform =
-        Map.fetch!(%{"feishu" => "Feishu", "lark" => "Lark", "slack" => "Slack"}, batch.provider)
+        Map.fetch!(
+          %{
+            "feishu" => "Feishu",
+            "lark" => "Lark",
+            "slack" => "Slack",
+            "telegram" => "Telegram"
+          },
+          batch.provider
+        )
 
       [
         "Source: #{platform} #{if(batch.provider == "slack", do: "channel", else: "group chat")}",
@@ -970,7 +979,9 @@ defmodule SalixIM.GroupTriage.LarkSuite do
       lines =
         Enum.map_join(batch.messages_json, "\n", fn message ->
           sender = text(message["sender_name"])
-          "- #{if(sender == "", do: "someone", else: sender)}: #{text(message["text"])}"
+
+          "- #{if(sender == "", do: "someone", else: sender)}: #{text(message["text"])}" <>
+            GroupTriage.quoted_line(message, @max_quoted_bytes)
         end)
 
       "Messages, oldest first:\n" <> lines

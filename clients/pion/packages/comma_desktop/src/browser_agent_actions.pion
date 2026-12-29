@@ -351,7 +351,7 @@ fn BrowserAgentHost::act(self : BrowserAgentHost, t : AgentTab, op : AgentOp, v 
     }
   }
   // (settled: a dialog, or no load under way and no new document still coming; at 5 s one still loading is said so)
-  let navigating = loading || (t.docs != op.mark && !t.ready)
+  let navigating = loading || (t.docs != op.mark && !t.ready && !t.doc_invalidated)
   if op.phase == 3 && (t.dialog is Some(_) || !navigating || now >= op.until) {
     if navigating && t.dialog is None {
       self.done(t, op, self.page(t, v, [("loading", json::Json::bool(true))]))
@@ -422,7 +422,7 @@ fn BrowserAgentHost::act_step(self : BrowserAgentHost, t : AgentTab, op : AgentO
     if now < op.wake { return Ok(false) }
     // (the address first, then the page's text or selector, while no load is under way)
     let holds = match step.get_str("urlContains") { Some(u) => url.contains(u); None => true }
-    if holds && !loading {
+    if holds && !loading && !t.doc_invalidated {
       if step.get("text") is None && step.get("selector") is None { return Ok(true) }
       self.act_post(t, op, v, kind, step, now)
       return Ok(false)
@@ -438,9 +438,12 @@ fn BrowserAgentHost::act_step(self : BrowserAgentHost, t : AgentTab, op : AgentO
     }
     if !needs || (kind == "press" && ba_parse_chord(step.get_str("key").unwrap_or(""), desktop_os() == DesktopOs::MacOS) is Err(_)) { return ba_err("invalid_input", []) }
     match target {
-      Some(x) if x.get("ref") is Some(_) && t.refs_doc != t.doc => return ba_err("stale_element", [])
+      Some(x) if x.get("ref") is Some(_) && (t.refs_doc == "" || t.refs_doc != t.doc) => return ba_err("stale_element", [])
       Some(x) => op.lookup = x
       None => ()
+    }
+    if t.doc_invalidated {
+      return ba_err("document_changed", [("message", json::Json::str("The page navigated to a new document that is not ready."))])
     }
     op.until = now + ba_min(BA_RETRY_MS, remaining)
     self.act_post(t, op, v, kind, step, now)
@@ -450,6 +453,9 @@ fn BrowserAgentHost::act_step(self : BrowserAgentHost, t : AgentTab, op : AgentO
   if op.sub == 2 {
     if dialog.length() > 0 { return ba_err("dialog_open", dialog) }
     if now >= op.batch_end || now >= op.expires { return time_up() }
+    if t.doc_invalidated {
+      return ba_err("document_changed", [("message", json::Json::str("The page navigated to a new document that is not ready."))])
+    }
     if op.why == "target_not_found" && now >= op.until { return ba_err("target_not_found", []) }
     if now >= op.wake { self.act_post(t, op, v, kind, step, now) }
     return Ok(false)
@@ -560,11 +566,11 @@ fn BrowserAgentHost::control(self : BrowserAgentHost, t : AgentTab, now : Int64)
   let busy = match t.op { Some(op) => op.api != "close-tab"; None => false }
   if busy && t.dialog is None {
     if who() != Some(comma_app_state::BrowserControl::ByAgent) { act(comma_app_state::SidebarAct::PageControl(t.tab, Some(comma_app_state::BrowserControl::ByAgent))) }
-    if !t.present || t.present_doc != t.doc || now - t.present_at >= BA_PRESENCE_REFRESH_MS { presence(true, if t.present { "steady" } else { "enter" }, false) }
+    if !t.doc_invalidated && (!t.present || t.present_doc != t.doc || now - t.present_at >= BA_PRESENCE_REFRESH_MS) { presence(true, if t.present { "steady" } else { "enter" }, false) }
     t.lease = now + BA_PRESENCE_MS
   } else if t.op is None {
     // (its hold restarted as the command ends, and on each new document while it lasts)
-    if t.present && (t.busy || t.present_doc != t.doc) { presence(true, "steady", false) }
+    if !t.doc_invalidated && t.present && (t.busy || t.present_doc != t.doc) { presence(true, "steady", false) }
     if t.lease > 0L && now >= t.lease {
       t.lease = 0L
       if t.present { presence(false, "", false) }

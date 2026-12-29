@@ -33,6 +33,8 @@ pub struct UpcomingMeetingItem {
   pub bot_eligible : Bool
   /// How many are invited (UpcomingMeetingItem.attendeeCount): the card says it after the countdown.
   pub attendee_count : Int
+  /// The first of them, where the calendar names them: (name, email), either "" where it is not known.
+  pub attendees : Array[(String, String)]
 }
 
 ///|
@@ -602,6 +604,15 @@ fn AppModel::suggestion(self : AppModel, thread : String, id : String) -> Option
   None
 }
 
+///|
+/// Current prompt text for suggestion `id` in `thread` (read untracked), or `None` if gone.
+pub fn AppModel::suggestion_prompt(self : AppModel, thread : String, id : String) -> Option[String] {
+  match self.suggestion(thread, id) {
+    Some(s) => Some(s.prompt)
+    None => None
+  }
+}
+
 // `thread`'s suggestions set to `items` under `turn` (a thread with none and no turn leaves the list).
 fn AppModel::set_suggestions(self : AppModel, thread : String, turn : String, items : Array[ChatSuggestion]) -> Unit {
   let now = signals::untracked(fn() { self.suggestions.get() })
@@ -672,6 +683,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       match self.suggestion(thread, id) {
         Some(s) => {
           self.clear_suggestions(thread)
+          self.direct_send_clear_nothing(key)
           self.direct_send_set(key, 0, "")
           [Effect::SendDirect(thread, s.prompt, key, "")]
         }
@@ -2172,6 +2184,44 @@ pub fn review_execute_prompt(r : RoutineReview, edited : String, option : Int, z
       append_url_once(lead, u)
     }
     _ => append_url_once(if trimmed != "" { trimmed } else { r.discuss_prompt }, u)
+  }
+}
+
+///|
+/// `words` of a card where they say more than its title, "" where they are the title again (with a verb before it, its
+/// source after it) or an address alone (`beyondTitle`).
+pub fn beyond_title(r : RoutineReview, words : String) -> String {
+  let said = clean_recommendation_text(words, r.title)
+  let mut bare = normalize_comparable(said)
+  for lead in ["help me with:", "帮我处理："] {
+    if bare.starts_with(lead) {
+      bare = ecma_string::trim(bare.slice(lead.length(), bare.length()))
+    }
+  }
+  let title = normalize_comparable(r.title)
+  if title != "" && bare.starts_with(title) {
+    let where_ = normalize_comparable(origin_where(r))
+    let rest = ecma_string::trim(bare.slice(title.length(), bare.length()))
+    for tail in ["", ".", "。", "(" + where_ + ")", "（来源：" + where_ + "）"] {
+      if rest == tail {
+        return ""
+      }
+    }
+  }
+  said
+}
+
+///|
+/// What a card's main action asks of Comma that the card does not already say, "" nothing (`reviewAskWords`).
+pub fn review_ask_words(r : RoutineReview) -> String {
+  let asks = beyond_title(r, match r.primary {
+    ReviewPrimary::PrimaryStartTask(prompt) => prompt
+    _ => r.discuss_prompt
+  })
+  match r.body {
+    // (someone's own words are quoted under their name)
+    ReviewBody::BodyTaskAction(quote) if r.origin.author != "" && normalize_comparable(quote) == normalize_comparable(asks) => ""
+    _ => asks
   }
 }
 

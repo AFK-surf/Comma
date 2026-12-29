@@ -633,8 +633,8 @@ describe("Settings › Team Workspace › Members", () => {
         .getAllByRole("columnheader")
         .map((column) => column.textContent)
     ).toEqual(["Name", "Role", "Monthly usage", "Actions"]);
-    expect(memberRow("Lin").getByText("$12.50 / $50")).toBeVisible();
-    expect(memberRow("Bo").getByText("$4.00 / $20")).toBeVisible();
+    expect(memberRow("Lin").getByText("12,500 credits / 50,000 credits")).toBeVisible();
+    expect(memberRow("Bo").getByText("4,000 credits / 20,000 credits")).toBeVisible();
     expect(memberRow("Lin").queryByText("Custom")).toBeNull();
     expect(memberRow("Ada").getByText("Custom")).toBeVisible();
   });
@@ -655,7 +655,7 @@ describe("Settings › Team Workspace › Members", () => {
       page: adminPage("owner"),
     });
     await openMembers(user);
-    expect(memberRow("Lin").getByText("$12.50 / $50")).toBeVisible();
+    expect(memberRow("Lin").getByText("12,500 credits / 50,000 credits")).toBeVisible();
     expect(screen.queryByText(/ of \d+ seats$/u)).toBeNull();
     expect(screen.getByRole("button", { name: /Invite/ })).toBeVisible();
   });
@@ -1184,8 +1184,8 @@ describe("Settings › Team Workspace › Members", () => {
     );
     await user.click(within(dialog).getByRole("button", { name: "Admin" }));
     await user.type(
-      within(dialog).getByRole("textbox", { name: "Monthly limit (USD)" }),
-      "25.5"
+      within(dialog).getByRole("textbox", { name: "Monthly limit (credits)" }),
+      "25500"
     );
     await user.click(within(dialog).getByRole("button", { name: /Send invitation/ }));
     await flush();
@@ -1288,13 +1288,13 @@ describe("Settings › Team Workspace › Members", () => {
     await memberMenu(user, "Bo");
     await user.click(screen.getByRole("menuitem", { name: "Edit monthly limit…" }));
     let dialog = await screen.findByRole("dialog");
-    const amount = within(dialog).getByRole("textbox", { name: "Amount (USD)" });
-    expect(amount).toHaveValue("20");
+    const amount = within(dialog).getByRole("textbox", { name: "Amount (credits)" });
+    expect(amount).toHaveValue("20000");
     await user.clear(amount);
-    await user.type(amount, "12.5x");
+    await user.type(amount, "12500x");
     await user.click(within(dialog).getByRole("button", { name: /^Save/ }));
     expect(
-      within(dialog).getByText("Enter an amount such as 50 or 12.50.")
+      within(dialog).getByText("Enter a credit amount such as 50000 or 12500.")
     ).toBeVisible();
     await user.type(amount, "{Backspace}");
     await user.click(within(dialog).getByRole("button", { name: /^Save/ }));

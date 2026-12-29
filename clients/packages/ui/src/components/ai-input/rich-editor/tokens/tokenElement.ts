@@ -18,6 +18,9 @@ export function createTokenElement(
   element.dataset.aiInputToken = token.instanceId;
   element.dataset.menuId = token.menuId;
   element.dataset.itemId = token.itemId;
+  if (token.variant && token.variant !== "default") {
+    element.dataset.variant = token.variant;
+  }
   element.disabled = disabled;
   element.setAttribute("aria-pressed", "false");
   element.setAttribute("type", "button");

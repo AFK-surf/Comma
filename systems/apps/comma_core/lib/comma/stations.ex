@@ -869,8 +869,10 @@ defmodule Comma.Stations do
   (`CommaWeb.ClientRelaySocket`): Salix carries the iroh packets of the
   member's device to the Workspace's stations, as it does between stations.
   Any member may have one, for a session that may act in the Workspace.
+  `client` is the asking client's telemetry labels
+  (`CommaProduct.Telemetry.mesh_client/1`): the ticket carries them to the socket.
   """
-  def relay_ticket(user, session, workspace_id) do
+  def relay_ticket(user, session, workspace_id, client \\ %{}) do
     with :ok <- available(),
          {:ok, workspace, _role} <- member(user, session, workspace_id),
          {:ok, grant} <-
@@ -879,7 +881,9 @@ defmodule Comma.Stations do
              %{
                "tenant_id" => workspace.salix_tenant_id,
                "group_id" => workspace.salix_group_id,
-               "user_id" => user["id"]
+               "user_id" => user["id"],
+               "variant" => client[:variant] || "unknown",
+               "platform" => client[:platform] || "unknown"
              },
              @relay_ttl_seconds,
              user["id"]
@@ -894,10 +898,20 @@ defmodule Comma.Stations do
   """
   def redeem_relay_ticket(ticket) when is_binary(ticket) do
     with [id, secret] <- String.split(ticket, ".", parts: 2),
-         {:ok, %{"tenant_id" => tenant_id, "group_id" => group_id, "user_id" => user_id}} <-
+         {:ok,
+          %{"tenant_id" => tenant_id, "group_id" => group_id, "user_id" => user_id} = granted} <-
            OneTimeCredentials.consume(@relay_purpose, id, secret),
          {:ok, _role} <- StationMembers.role(tenant_id, group_id, user_id) do
-      {:ok, %{tenant_id: tenant_id, group_id: group_id, user_id: user_id, ticket_id: id}}
+      {:ok,
+       %{
+         tenant_id: tenant_id,
+         group_id: group_id,
+         user_id: user_id,
+         ticket_id: id,
+         # A ticket from a server of the release before names no client.
+         variant: granted["variant"] || "unknown",
+         platform: granted["platform"] || "unknown"
+       }}
     else
       {:error, :auth_unavailable} -> {:error, :stations_unavailable}
       _ -> {:error, :invalid_ticket}

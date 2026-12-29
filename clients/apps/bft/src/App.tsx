@@ -30,6 +30,7 @@ import { MembersPage } from "./MembersPage";
 import { messages } from "./messages";
 import { orgHref, projectHref, settingsPaths, triagePaths } from "./navSpec";
 import { OnboardingWizard } from "./OnboardingWizard";
+import { TeamOnboardingPage } from "./TeamOnboardingPage";
 import { GroupCoveragePage } from "./GroupCoveragePage";
 import { OverviewPage } from "./OverviewPage";
 import { PluginsPage } from "./PluginsPage";
@@ -96,6 +97,8 @@ export function App() {
       return (
         <CliLoginPage code={route.code} key={route.code ?? ""} pathname={pathname} />
       );
+    case "team-onboarding":
+      return <TeamOnboardingPage pathname={pathname} />;
     case "onboarding":
       // Outside any organization: a new user may have none yet.
       return <OnboardingWizard pathname={pathname} step={route.step} />;
@@ -109,7 +112,15 @@ export function App() {
 
 type OrgPageRoute = Exclude<
   BftRoute,
-  { name: "root" | "cli-login" | "onboarding" | "unknown" | "personal-link" }
+  {
+    name:
+      | "root"
+      | "cli-login"
+      | "onboarding"
+      | "team-onboarding"
+      | "unknown"
+      | "personal-link";
+  }
 >;
 
 /** The page inside the organization's shell for `route`. */

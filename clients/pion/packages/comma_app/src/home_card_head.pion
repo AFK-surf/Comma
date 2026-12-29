@@ -11,6 +11,128 @@ import "signals"
 import "ui"
 import "view"
 
+// Shared decision-card & backdrop motion tokens.
+let reel_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
+let reel_scrim_ms : Double = 160.0
+let reel_close_ms : Double = 140.0
+let reel_backdrop_saturate : Double = 0.6
+let reel_card_radius : Double = 20.0
+let reel_card_shadow : Array[comma_tokens::ShadowLayer] = [
+  comma_tokens::ShadowLayer::{ x: 0.0, y: 32.0, blur: 80.0, spread: 0.0, color: 0x00000080L },
+]
+
+///|
+/// Inline line at a card's foot to tell Comma something about it (`HomeFirstPrinciples.tsx` `HomeCardAsk`):
+/// `Enter` sends to Router Chat with the card's title and link while the card stays.
+fn home_card_ask_node(
+  parent : view::View,
+  on_send : (String) -> Bool,
+  field_ref? : signals::Ref[Option[ui::Field]],
+  view_ref? : signals::Ref[Option[view::View]],
+) -> view::View {
+  let field = ui::Field::new()
+  match field_ref {
+    Some(r) => r.v = Some(field)
+    None => ()
+  }
+  let text_sig = signals::signal("")
+  let sent_sig = signals::signal(false)
+  let typed_view : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let submit = fn() {
+    let words = signals::untracked(fn() { text_sig.get() }).trim(" ").to_string()
+    if words == "" {
+      return
+    }
+    if !on_send(words) {
+      return
+    }
+    field.set("")
+    comma_ui::cause(fn() {
+      text_sig.set("")
+      sent_sig.set(true)
+    })
+  }
+  parent.box(fn(pill : view::View) -> Unit {
+    let focused = fn() {
+      match typed_view.v {
+        Some(v) => v.focused()
+        None => false
+      }
+    }
+    let _ = pill
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xs))
+    .grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+    .shrink(view::Live::Is(1.0))
+    .min_width(view::Live::Is(Some(0.0)))
+    .height(view::Live::Is(Some(comma_tokens::space_5xl)))
+    .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_xs, 0.0)))
+    comma_ui::face(
+      pill,
+      fn() { comma_tokens::radius_full },
+      fn() { comma_ui::colors().bg_primary },
+      edge=fn() {
+        let c = comma_ui::colors()
+        (comma_tokens::border_width_0_5, if focused() { c.border_brand } else { c.border_primary })
+      },
+    )
+    let t = ui::field(
+      pill,
+      field,
+      label=msg("home_reel_tell_comma"),
+      placeholder_by=fn() {
+        if sent_sig.get() {
+          msg("home_reel_sent_to_comma")
+        } else {
+          msg("home_reel_tell_comma")
+        }
+      },
+      min_lines=1,
+      max_lines=1,
+      enter_sends=true,
+      edited=fn(s : String) {
+        comma_ui::cause(fn() {
+          text_sig.set(s)
+          if s != "" {
+            sent_sig.set(false)
+          }
+        })
+      },
+      submitted=fn(_s : String) { submit() },
+      size_by=fn() { comma_tokens::type_scale_text_sm.size },
+      line=comma_tokens::type_scale_text_sm.line,
+      colors_by=fn() {
+        let c = comma_ui::colors()
+        (c.text_primary, c.text_tertiary, c.fg_brand_primary)
+      },
+    )
+    let _ = t.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).focusable(view::Live::Is(true), keys=0).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+    typed_view.v = Some(t)
+    match view_ref {
+      Some(r) => r.v = Some(t)
+      None => ()
+    }
+    let has_words = fn() { text_sig.get().trim(" ").to_string() != "" }
+    let _ = plain_button(pill, fn() { msg("home_review_send_to_comma") }, submit, fn(b : view::View) {
+      let show_k = comma_ui::eased_by(b, has_words, 150.0, reel_ease_out)
+      let _ = b
+      .width(view::Live::Is(Some(comma_tokens::space_4xl)))
+      .height(view::Live::Is(Some(comma_tokens::space_4xl)))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .points(view::Live::By(has_words))
+      .alpha(view::Live::By(fn() { show_k.shown(b) }))
+      .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.9 + 0.1 * show_k.shown(b) } }))
+      let hand = comma_ui::hand(b, on=has_words)
+      comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); hand.ground(c.bg_brand_solid, c.bg_brand_solid_hover, c.bg_brand_solid_hover) }, insets=fn() { hand.sink(surface=comma_ui::Surface::Lit) })
+      comma_ui::press_scale(b, 0.95)
+      let _ = comma_ui::icon_node(b, ic("ArrowUpIcon"), 16.0, fn() { 0xFFFFFFFFL })
+    })
+  })
+}
+
 // (home-reel.css `.comma-ig-reel-card .comma-fp-feed-card-sections`: text-sm on 1.65)
 fn card_words() -> comma_tokens::TypeRole {
   comma_ui::with_line(comma_tokens::type_scale_text_sm, comma_tokens::type_scale_text_sm.size * 1.65)

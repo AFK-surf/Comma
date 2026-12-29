@@ -190,15 +190,15 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
     assert lark_prompt =~ "expression_context.allowed_emojis"
   end
 
-  defmodule WakeModel do
+  defmodule BudgetCaptureModel do
     @moduledoc false
     def complete(messages, _tools, opts) do
       SystemsRuntime.Proc.send(
         SystemsRuntime.get_env(:salix_agent, :archive_test_pid),
-        {:wake_call, messages, opts}
+        {:budget_call, messages, opts}
       )
 
-      {:final, ~s({"kind":"wake"})}
+      {:final, ~s({"kind":"silence","reason_code":"ambient_chatter"})}
     end
   end
 
@@ -212,44 +212,32 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
     def resolve(_agent_id), do: {:ok, %{"max_tokens" => 4_000}}
   end
 
-  test "an AI colleague's wake-up uses the short prompt and keeps default or configured max_tokens" do
-    SystemsRuntime.put_env(:salix_agent, :llm, WakeModel)
+  test "keeps default or configured max_tokens" do
+    SystemsRuntime.put_env(:salix_agent, :llm, BudgetCaptureModel)
 
     identity =
       SalixIM.GroupTriage.identity(%{
-        id: "ltb_wake",
+        id: "ltb_budget",
         tenant_id: SalixStore.Ids.tenant_id_from_agent!(@agent),
         group_id: "grp",
         connect_id: "con_lark",
         router_agent_id: @agent
       })
 
-    request = %{"mode" => "operator_wake", "messages" => [%{"text" => "谁能看下部署？"}]}
+    request = %{"messages" => [%{"text" => "部署好了"}]}
 
     # Unconfigured max_tokens defaults to 1_600 so reasoning models are not truncated.
-    assert {:ok, %{"kind" => "wake"}} =
+    assert {:ok, %{"kind" => "silence"}} =
              GroupTriageEvaluator.evaluate(request, identity, analyze_llm: DefaultBudgetLLM)
 
-    assert_received {:wake_call, [%{role: "system", content: system}, _user], default_opts}
+    assert_received {:budget_call, _messages, default_opts}
     assert default_opts["max_tokens"] == 1_600
-    assert system == GroupTriageEvaluator.system_prompt(request)
-    refute system == GroupTriageEvaluator.system_prompt(%{"messages" => []})
 
     # Configured max_tokens is preserved as-is rather than capped down.
-    assert {:ok, %{"kind" => "wake"}} =
+    assert {:ok, %{"kind" => "silence"}} =
              GroupTriageEvaluator.evaluate(request, identity, analyze_llm: LargeBudgetLLM)
 
-    assert_received {:wake_call, _messages, %{"max_tokens" => 4_000}}
-
-    # Group triage's own call keeps the configured budget.
-    assert {:ok, _decision} =
-             GroupTriageEvaluator.evaluate(
-               %{"messages" => [%{"text" => "部署好了"}]},
-               identity,
-               analyze_llm: LargeBudgetLLM
-             )
-
-    assert_received {:wake_call, _messages, %{"max_tokens" => 4_000}}
+    assert_received {:budget_call, _messages, %{"max_tokens" => 4_000}}
   end
 
   defmodule TextModel do
@@ -260,41 +248,32 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
       do: SystemsRuntime.get_env(:salix_agent, :text_model_answer)
   end
 
-  test "a wake-up answer counts only when the whole text is one JSON object" do
+  test "extracts the JSON object from surrounding text and rejects non-object or failed answers" do
     SystemsRuntime.put_env(:salix_agent, :llm, TextModel)
     on_exit(fn -> SystemsRuntime.delete_env(:salix_agent, :text_model_answer) end)
 
     identity =
       SalixIM.GroupTriage.identity(%{
-        id: "ltb_wake_text",
+        id: "ltb_text",
         tenant_id: SalixStore.Ids.tenant_id_from_agent!(@agent),
         group_id: "grp",
         connect_id: "con_lark",
         router_agent_id: @agent
       })
 
-    wake = %{"mode" => "operator_wake", "messages" => [%{"text" => "谁能看下部署？"}]}
-
-    answer = fn model_result, request ->
+    answer = fn model_result ->
       SystemsRuntime.put_env(:salix_agent, :text_model_answer, model_result)
-      GroupTriageEvaluator.evaluate(request, identity, analyze_llm: TextModel)
+      GroupTriageEvaluator.evaluate(%{"messages" => []}, identity, analyze_llm: TextModel)
     end
 
-    assert answer.({:final, ~s(\n {"kind":"wake"} \n)}, wake) == {:ok, %{"kind" => "wake"}}
-
-    for text <- [~s(decision: {"kind":"wake"}), ~s({"kind":"wake"} done), "non-json", "[]"],
-        do: assert(answer.({:final, text}, wake) == {:error, :invalid_model_answer})
-
-    # A failed call is no answer at all.
-    assert answer.({:error, %{}}, wake) == {:error, :model_failed}
-
-    # Group triage's own call still takes the object out of surrounding text.
-    assert answer.({:final, ~s(decision: {"kind":"silence"})}, %{"messages" => []}) ==
-             {:ok, %{"kind" => "silence"}}
+    assert answer.({:final, ~s(decision: {"kind":"silence"})}) == {:ok, %{"kind" => "silence"}}
+    assert answer.({:final, "non-json"}) == {:error, :invalid_model_answer}
+    assert answer.({:final, "[]"}) == {:error, :invalid_model_answer}
+    assert answer.({:error, %{}}) == {:error, :model_failed}
   end
 
   test "attributes platform calls to the group billing_owner, fails closed when missing, and allows tenant-funded routes" do
-    SystemsRuntime.put_env(:salix_agent, :llm, WakeModel)
+    SystemsRuntime.put_env(:salix_agent, :llm, BudgetCaptureModel)
 
     identity =
       SalixIM.GroupTriage.identity(%{
@@ -305,12 +284,12 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
         router_agent_id: @agent
       })
 
-    request = %{"mode" => "operator_wake", "messages" => [%{"text" => "谁能看下部署？"}]}
+    request = %{"messages" => [%{"text" => "谁能看下部署？"}]}
 
-    assert {:ok, %{"kind" => "wake"}} =
+    assert {:ok, %{"kind" => "silence"}} =
              GroupTriageEvaluator.evaluate(request, identity, analyze_llm: DefaultBudgetLLM)
 
-    assert_received {:wake_call, _messages,
+    assert_received {:budget_call, _messages,
                      %{"billing_context" => %{"billing_account_id" => "ba-triage"}}}
 
     SystemsRuntime.delete_env(:salix_agent, :triage_eval_test_owner)
@@ -318,12 +297,12 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
     assert {:error, :billing_owner_missing} =
              GroupTriageEvaluator.evaluate(request, identity, analyze_llm: DefaultBudgetLLM)
 
-    refute_received {:wake_call, _, _}
+    refute_received {:budget_call, _, _}
 
-    assert {:ok, %{"kind" => "wake"}} =
+    assert {:ok, %{"kind" => "silence"}} =
              GroupTriageEvaluator.evaluate(request, identity, analyze_llm: TenantBudgetLLM)
 
-    assert_received {:wake_call, _messages, %{"billing_context" => billing_context}}
+    assert_received {:budget_call, _messages, %{"billing_context" => billing_context}}
     refute Map.has_key?(billing_context, "billing_account_id")
   end
 end

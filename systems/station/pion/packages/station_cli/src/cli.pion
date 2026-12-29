@@ -1,0 +1,637 @@
+// Station CLI entrypoint, argument parsing, common formatting helpers, and ports.
+// Direct port of `AFK-surf/monoid` `pion/station-main/packages/station_cli/src/cli.pion`
+// adapted to Cue's 6 non-`run` CLI commands: `enroll`, `status`, `id`, `channel`, `comma-client`, `computer-use`.
+
+import "base_codec"
+import "fs"
+import "os"
+import "proc"
+import "rand"
+import "station_sys"
+
+pub struct CliResult {
+  pub exit_code : Int
+  pub stdout : String
+  pub stderr : String
+}
+
+pub fn CliResult::ok(stdout : String) -> CliResult {
+  CliResult::{ exit_code: 0, stdout: stdout, stderr: "" }
+}
+
+pub fn CliResult::err(exit_code : Int, stderr : String) -> CliResult {
+  CliResult::{ exit_code: exit_code, stdout: "", stderr: stderr }
+}
+
+pub struct CliPorts {
+  pub http : (CliHttpRequest) -> Result[CliHttpResponse, String]
+  pub random_bytes : (Int) -> Result[Bytes, String]
+  pub pid_alive : (Int) -> Bool
+  pub is_launcher : (Int) -> Bool
+  pub ask_launcher_hup : (Int) -> Result[Unit, String]
+  pub wait_for_file : (String, Int64) -> Option[String]
+  pub default_app : String
+  pub cwd : String
+}
+
+/// Returns whether an executable path belongs to the station launcher
+/// (`^(comma|stillfail|ember)-station(-w)?$` ignoring case and optional `.exe` suffix,
+/// aligned with `systems/station/src/platform/windows.ts:412`).
+pub fn is_launcher_exe_name(exe : String) -> Bool {
+  let mut start = 0
+  for i in 0..<exe.length() {
+    let c = exe.code_unit_at(i) & 0xFF
+    if c == 47 || c == 92 {
+      start = i + 1
+    }
+  }
+  let base = ascii_lower_str(exe.slice(start, exe.length()))
+  let stem = if base.ends_with(".exe") {
+    base.slice(0, base.length() - 4)
+  } else {
+    base
+  }
+  stem == "comma-station" ||
+  stem == "comma-station-w" ||
+  stem == "stillfail-station" ||
+  stem == "stillfail-station-w" ||
+  stem == "ember-station" ||
+  stem == "ember-station-w"
+}
+
+/// Named pipe path used by the Windows station launcher to receive HUP requests
+/// (aligned with `systems/station/native/launcher/src/run_windows.rs:62-64` and `platform/windows.ts:419`).
+pub fn windows_launcher_pipe_name(pid : Int) -> String {
+  "\\\\.\\pipe\\comma-station-launcher-" + pid.to_string()
+}
+
+fn send_windows_launcher_hup(w : World, pid : Int) -> Result[Unit, String] {
+  let pipe = windows_launcher_pipe_name(pid)
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, write: true }
+  let f = match fs::open(w, pipe, opts) {
+    Ok(file) => file
+    Err(e) => return Err(e.to_string())
+  }
+  let wr = fs::write_str(w, f, "{\"op\":\"hup\"}\n")
+  let _ = fs::close(w, f)
+  match wr {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.to_string())
+  }
+}
+
+pub fn default_cli_ports(w : World) -> CliPorts {
+  let real_cwd = match os::cwd(w) {
+    Ok(d) if d != "" => d
+    _ => "."
+  }
+  CliPorts::{
+    http: fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] { live_http_request(w, req) },
+    random_bytes: fn(n : Int) -> Result[Bytes, String] {
+      match rand::random_bytes(w, n) {
+        Ok(b) => Ok(b)
+        Err(e) => Err("random_bytes failed: " + e.to_string())
+      }
+    },
+    pid_alive: fn(pid : Int) -> Bool {
+      if pid <= 0 {
+        false
+      } else {
+        proc::pid_alive(w, pid)
+      }
+    },
+    is_launcher: fn(pid : Int) -> Bool {
+      if pid <= 0 {
+        return false
+      }
+      match proc::pid_exe(w, pid) {
+        Ok(exe) => is_launcher_exe_name(exe)
+        Err(_) => false
+      }
+    },
+    ask_launcher_hup: fn(pid : Int) -> Result[Unit, String] {
+      if fs::is_windows() {
+        send_windows_launcher_hup(w, pid)
+      } else {
+        match proc::pid_signal(w, pid, os::SIGHUP) {
+          Ok(_) => Ok(())
+          Err(e) => Err(e.to_string())
+        }
+      }
+    },
+    wait_for_file: fn(path : String, wait_ms : Int64) -> Option[String] {
+      let deadline = proc::monotonic_ms(w) + wait_ms
+      let idle_ch : Channel[Int] = Channel::new()
+      while true {
+        match fs::read_to_string(w, path) {
+          Ok(text) => return Some(text)
+          Err(_) => ()
+        }
+        if proc::monotonic_ms(w) >= deadline {
+          return None
+        }
+        let _ = idle_ch.recv_timeout(50L)
+      }
+      None
+    },
+    default_app: "",
+    cwd: real_cwd,
+  }
+}
+
+pub fn is_cli_command(cmd : String) -> Bool {
+  cmd == "enroll" ||
+  cmd == "status" ||
+  cmd == "id" ||
+  cmd == "channel" ||
+  cmd == "comma-client" ||
+  cmd == "computer-use"
+}
+
+pub fn cli_usage() -> String {
+  "usage: comma-station run --app DIR [--port N] [--data DIR] [-- CONNECTOR FLAGS] | comma-client ... | computer-use ACTION [--config PATH] [--json OBJECT] | enroll <cloud> <token> [--provider stillfail|comma] | status | id"
+}
+
+// ── Shared string / byte / JSON helpers ──
+
+pub fn ascii_lower_str(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i) & 0xFF
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+pub fn strip_trailing_slashes(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && (s.code_unit_at(end - 1) & 0xFF) == 47 {
+    end = end - 1
+  }
+  s.slice(0, end)
+}
+
+pub fn bytes_to_raw_string(b : Bytes) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    sb.write_byte(b[i])
+  }
+  sb.to_string()
+}
+
+pub fn bytes_to_utf8_string(b : Bytes) -> String {
+  bytes_to_raw_string(b)
+}
+
+pub fn concat_bytes(a : Bytes, b : Bytes) -> Bytes {
+  let sb = StringBuilder::new()
+  for i in 0..<a.length() {
+    sb.write_byte(a[i])
+  }
+  for i in 0..<b.length() {
+    sb.write_byte(b[i])
+  }
+  sb.to_string().to_bytes()
+}
+
+pub fn parse_positive_int(raw : String) -> Option[Int] {
+  let s = raw.trim()
+  if s == "" {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+    if v > 2147483647L {
+      return None
+    }
+  }
+  if v <= 0L { None } else { Some(v.to_int()) }
+}
+
+pub fn parse_nonneg_int64(raw : String) -> Option[Int64] {
+  let s = raw.trim()
+  if s == "" {
+    return None
+  }
+  let mut v = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    if v > 900719925474099L {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+  }
+  Some(v)
+}
+
+pub fn cli_json_str(j : Option[base_codec::Json], fallback : String) -> String {
+  match j {
+    Some(base_codec::Json::Str(s)) => s
+    _ => fallback
+  }
+}
+
+pub fn cli_json_bool(j : Option[base_codec::Json], fallback : Bool) -> Bool {
+  match j {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => fallback
+  }
+}
+
+pub fn cli_json_i64(j : Option[base_codec::Json]) -> Option[Int64] {
+  match j {
+    Some(base_codec::Json::Num(d, _)) => {
+      let n = d.to_int64()
+      if n.to_double() == d { Some(n) } else { None }
+    }
+    _ => None
+  }
+}
+
+pub fn cli_json_int(j : Option[base_codec::Json]) -> Option[Int] {
+  match j {
+    Some(base_codec::Json::Num(d, _)) => {
+      let n = d.to_int()
+      if n.to_double() == d { Some(n) } else { None }
+    }
+    _ => None
+  }
+}
+
+pub fn cli_set_json_field(
+  obj : base_codec::Json,
+  key : String,
+  value : base_codec::Json,
+) -> base_codec::Json {
+  let out : Array[(String, base_codec::Json)] = []
+  let mut replaced = false
+  match obj {
+    base_codec::Json::Obj(fields) => {
+      for i in 0..<fields.length() {
+        let (k, v) = fields[i]
+        if k == key {
+          out.push((key, value))
+          replaced = true
+        } else {
+          out.push((k, v))
+        }
+      }
+    }
+    _ => ()
+  }
+  if !replaced {
+    out.push((key, value))
+  }
+  base_codec::json_obj(out)
+}
+
+fn write_indent(sb : StringBuilder, depth : Int) -> Unit {
+  for _ in 0..<(depth * 2) {
+    sb.write_byte(32.to_byte())
+  }
+}
+
+pub fn format_pretty_json(j : base_codec::Json, depth : Int) -> String {
+  let sb = StringBuilder::new()
+  write_pretty_json(sb, j, depth)
+  sb.to_string()
+}
+
+fn write_pretty_json(sb : StringBuilder, j : base_codec::Json, depth : Int) -> Unit {
+  match j {
+    base_codec::Json::Null => sb.write_string("null")
+    base_codec::Json::Bool(b) => sb.write_string(if b { "true" } else { "false" })
+    base_codec::Json::Num(n, repr) => sb.write_string(base_codec::json_num_repr(n, repr))
+    base_codec::Json::Str(s) => base_codec::json_write_string_to(sb, s)
+    base_codec::Json::Arr(items) => {
+      if items.length() == 0 {
+        sb.write_string("[]")
+      } else {
+        sb.write_string("[\n")
+        for i in 0..<items.length() {
+          write_indent(sb, depth + 1)
+          write_pretty_json(sb, items[i], depth + 1)
+          if i + 1 < items.length() {
+            sb.write_string(",")
+          }
+          sb.write_string("\n")
+        }
+        write_indent(sb, depth)
+        sb.write_string("]")
+      }
+    }
+    base_codec::Json::Obj(fields) => {
+      if fields.length() == 0 {
+        sb.write_string("{}")
+      } else {
+        sb.write_string("{\n")
+        for i in 0..<fields.length() {
+          let (k, v) = fields[i]
+          write_indent(sb, depth + 1)
+          base_codec::json_write_string_to(sb, k)
+          sb.write_string(": ")
+          write_pretty_json(sb, v, depth + 1)
+          if i + 1 < fields.length() {
+            sb.write_string(",")
+          }
+          sb.write_string("\n")
+        }
+        write_indent(sb, depth)
+        sb.write_string("}")
+      }
+    }
+  }
+}
+
+// ── Date formatting (Howard Hinnant's civil-from-days, ported from monoid `cli.pion`) ──
+
+fn pad2(n : Int) -> String {
+  if n < 10 { "0" + n.to_string() } else { n.to_string() }
+}
+
+fn pad4(n : Int) -> String {
+  if n < 10 {
+    "000" + n.to_string()
+  } else if n < 100 {
+    "00" + n.to_string()
+  } else if n < 1000 {
+    "0" + n.to_string()
+  } else {
+    n.to_string()
+  }
+}
+
+fn civil_from_days(z_in : Int64) -> (Int, Int, Int) {
+  let z = z_in + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = mp + (if mp < 10L { 3L } else { -9L })
+  let year = y + (if m <= 2L { 1L } else { 0L })
+  (year.to_int(), m.to_int(), d.to_int())
+}
+
+/// Format Unix seconds as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.000Z`, matching `new Date(secs * 1000).toISOString()`).
+pub fn format_iso_utc(secs : Int64) -> String {
+  let day_sec = 86400L
+  let mut days = secs / day_sec
+  let mut rem = secs % day_sec
+  if rem < 0L {
+    rem = rem + day_sec
+    days = days - 1L
+  }
+  let (year, month, day) = civil_from_days(days)
+  let hour = (rem / 3600L).to_int()
+  let minute = ((rem % 3600L) / 60L).to_int()
+  let second = (rem % 60L).to_int()
+  pad4(year) + "-" + pad2(month) + "-" + pad2(day) + "T" + pad2(hour) + ":" + pad2(minute) + ":" + pad2(second) + ".000Z"
+}
+
+// ── CLI arg & path helpers (ported from monoid `cli.pion` + Cue `ops/files.ts`) ──
+
+pub fn flag_value(args : Array[String], name : String) -> Option[String] {
+  for i in 0..<args.length() {
+    if args[i] == name && i + 1 < args.length() {
+      return Some(args[i + 1])
+    }
+  }
+  None
+}
+
+pub fn home_of(env : Map[String, String]) -> String {
+  match env.get("HOME") {
+    Some(h) if h != "" => return h
+    _ => ()
+  }
+  match env.get("USERPROFILE") {
+    Some(h) if h != "" => return h
+    _ => ()
+  }
+  let sys_home = station_sys::homedir()
+  if sys_home != "" { sys_home } else { "." }
+}
+
+pub fn data_dir(args : Array[String], env : Map[String, String]) -> String {
+  match flag_value(args, "--data") {
+    Some(d) if d != "" => return d
+    _ => ()
+  }
+  match env.get("COMMA_STATION_DATA") {
+    Some(d) if d != "" => return d
+    _ => ()
+  }
+  match env.get("EMBER_DATA") {
+    Some(d) if d != "" => return d
+    _ => ()
+  }
+  fs::join(home_of(env), ".comma-station")
+}
+
+pub fn config_path_of(data : String, env : Map[String, String]) -> String {
+  match env.get("COMMA_STATION_CONFIG") {
+    Some(p) if p != "" => return p
+    _ => ()
+  }
+  match env.get("EMBER_CONFIG") {
+    Some(p) if p != "" => return p
+    _ => ()
+  }
+  fs::join(data, "config.json")
+}
+
+pub fn resolve_lang(w : World, data : String, env : Map[String, String]) -> CliLang {
+  let cfg_path = config_path_of(data, env)
+  match fs::read_to_string(w, cfg_path) {
+    Ok(text) => match base_codec::json_parse(text) {
+      base_codec::JsonParseResult::Ok(j) => match base_codec::json_get(j, "language") {
+        Some(base_codec::Json::Str(lang)) => lang_of(Some(lang))
+        _ => CliLang::Zh
+      }
+      _ => CliLang::Zh
+    }
+    Err(_) => CliLang::Zh
+  }
+}
+
+pub fn station_version_in(w : World, app : String) -> Option[String] {
+  if app == "" {
+    return None
+  }
+  match fs::read_to_string(w, fs::join(app, "BUILD")) {
+    Ok(raw) => {
+      let build = raw.trim()
+      if build == "" {
+        return None
+      }
+      for i in 0..<build.length() {
+        let c = build.code_unit_at(i)
+        if c < 48 || c > 57 {
+          return None
+        }
+      }
+      Some("0.1." + build)
+    }
+    Err(_) => None
+  }
+}
+
+pub fn resolve_version(w : World, args : Array[String], default_app : String) -> String {
+  match flag_value(args, "--app") {
+    Some(app) => match station_version_in(w, app) {
+      Some(v) => return v
+      None => ()
+    }
+    None => ()
+  }
+  match station_version_in(w, default_app) {
+    Some(v) => v
+    None => "0.1.0"
+  }
+}
+
+/// Find the subcommand in `argv` (exact 1:1 with `monoid/pion/station-main/packages/station_cli/src/cli.pion:458`).
+pub fn find_command(argv : Array[String]) -> Option[(String, Int)] {
+  for i in 0..<argv.length() {
+    let a = argv[i]
+    if !a.starts_with("--") {
+      let prev_is_flag = i > 0 && argv[i - 1].starts_with("--") && argv[i - 1] != "--with-parent"
+      if !prev_is_flag {
+        return Some((a, i))
+      }
+    }
+  }
+  None
+}
+
+/// Strip a standalone boolean flag like `--json` from `argv` (preserving everything after `--`).
+pub fn strip_bool_flag(argv : Array[String], flag_name : String) -> (Array[String], Bool) {
+  let out : Array[String] = []
+  let mut found = false
+  let mut after_sep = false
+  for i in 0..<argv.length() {
+    let a = argv[i]
+    if a == "--" {
+      after_sep = true
+      out.push(a)
+    } else if !after_sep && a == flag_name {
+      found = true
+    } else {
+      out.push(a)
+    }
+  }
+  (out, found)
+}
+
+fn slice_after(args : Array[String], idx : Int) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = idx + 1
+  while i < args.length() {
+    out.push(args[i])
+    i = i + 1
+  }
+  out
+}
+
+/// Returns true iff `args` invokes a CLI subcommand that reads script input from stdin
+/// (specifically `comma-client run` with `-` and no `--code`/`-e`, matching `parse_run_args`).
+/// All other CLI commands must never block reading stdin.
+pub fn needs_stdin(args : Array[String]) -> Bool {
+  match find_command(args) {
+    Some((cmd, cmd_idx)) if cmd == "comma-client" => {
+      let sub = slice_after(args, cmd_idx)
+      if sub.length() < 2 || sub[0] != "run" {
+        return false
+      }
+      let mut has_code = false
+      let mut from_stdin = false
+      let mut has_file = false
+      let mut i = 1
+      while i < sub.length() {
+        let a = sub[i]
+        if a == "--code" || a == "-e" {
+          if i + 1 >= sub.length() {
+            return false
+          }
+          has_code = true
+          i = i + 2
+        } else if a == "--timeout" {
+          if i + 1 >= sub.length() {
+            return false
+          }
+          if parse_positive_int(sub[i + 1]).is_none() {
+            return false
+          }
+          i = i + 2
+        } else if a == "-" {
+          from_stdin = true
+          i = i + 1
+        } else if !a.starts_with("-") && !has_file && !has_code {
+          has_file = true
+          i = i + 1
+        } else {
+          return false
+        }
+      }
+      !has_code && from_stdin
+    }
+    _ => false
+  }
+}
+
+pub fn dispatch_cli(
+  w : World,
+  args : Array[String],
+  env : Map[String, String],
+  stdin_text : String,
+) -> CliResult {
+  dispatch_cli_with_ports(w, args, env, stdin_text, default_cli_ports(w))
+}
+
+pub fn dispatch_cli_with_ports(
+  w : World,
+  args : Array[String],
+  env : Map[String, String],
+  stdin_text : String,
+  ports : CliPorts,
+) -> CliResult {
+  match find_command(args) {
+    None => CliResult::err(2, cli_usage() + "\n")
+    Some((cmd, cmd_idx)) => {
+      if cmd == "comma-client" {
+        return run_comma_client_with_ports(w, slice_after(args, cmd_idx), env, stdin_text, ports)
+      }
+      if cmd == "computer-use" {
+        return run_computer_use(w, slice_after(args, cmd_idx), env)
+      }
+      let (clean_argv, as_json) = strip_bool_flag(args, "--json")
+      let data = data_dir(clean_argv, env)
+      if cmd == "id" {
+        run_id_with_ports(w, data, as_json, ports)
+      } else if cmd == "channel" {
+        run_channel_with_ports(w, data, clean_argv, env, as_json, ports)
+      } else if cmd == "status" {
+        run_status_with_ports(w, data, env, as_json, ports)
+      } else if cmd == "enroll" {
+        run_enroll_with_ports(w, data, clean_argv, env, as_json, ports)
+      } else {
+        CliResult::err(2, cli_usage() + "\n")
+      }
+    }
+  }
+}

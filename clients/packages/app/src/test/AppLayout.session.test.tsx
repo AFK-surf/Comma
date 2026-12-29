@@ -592,35 +592,7 @@ describe("authenticated session layout", () => {
     expect(routeErrors).toEqual([]);
   });
 
-  it("keeps the Three-Column Home deck narrow-folding live after a same-session lease remount", async () => {
-    const observers = new Set<ResizeObserverProbe>();
-    class ResizeObserverProbe {
-      targets = new Set<Element>();
-      constructor(readonly callback: ResizeObserverCallback) {
-        observers.add(this);
-      }
-      observe(target: Element) {
-        this.targets.add(target);
-      }
-      unobserve(target: Element) {
-        this.targets.delete(target);
-      }
-      disconnect() {
-        this.targets.clear();
-        observers.delete(this);
-      }
-    }
-    vi.stubGlobal("ResizeObserver", ResizeObserverProbe);
-    const deliverResize = (target: Element) => {
-      for (const observer of observers) {
-        if (observer.targets.has(target)) {
-          observer.callback(
-            [{ target } as ResizeObserverEntry],
-            observer as unknown as ResizeObserver
-          );
-        }
-      }
-    };
+  it("keeps the Home Spaces layout live after a same-session lease remount", async () => {
     const routeErrors: string[] = [];
     const controller = createTestSessionHostController({
       apiBaseUrl: "https://api.example",
@@ -635,52 +607,20 @@ describe("authenticated session layout", () => {
     renderSessionApp(controller, router);
     await flush();
     const original = screen.getByTestId("home-first-principles");
-    Object.defineProperty(original, "clientWidth", { configurable: true, value: 600 });
-    act(() => deliverResize(original));
-    expect(screen.getByTestId("home-greet-rail")).toHaveAttribute(
-      "data-folded",
-      "true"
-    );
+    expect(screen.getByTestId("home-sidebar")).toBeVisible();
 
     await act(() => controller.lifecycle.reconcile({ reason: "manual_retry" }));
     await flush();
     const replacement = screen.getByTestId("home-first-principles");
     expect(replacement).not.toBe(original);
-    Object.defineProperty(replacement, "clientWidth", {
-      configurable: true,
-      value: 600,
-    });
-    act(() => deliverResize(replacement));
-    expect(screen.getByTestId("home-greet-rail")).toHaveAttribute(
-      "data-folded",
-      "true"
-    );
+    expect(screen.getByTestId("home-sidebar")).toBeVisible();
 
-    Object.defineProperty(replacement, "clientWidth", {
-      configurable: true,
-      value: 1400,
-    });
-    act(() => deliverResize(replacement));
-    expect(screen.getByTestId("home-greet-rail")).toHaveAttribute(
-      "data-folded",
-      "false"
-    );
-
-    // A paused Home can remount while Settings is open. The first measurement
-    // on return must replace the retained fold state.
+    // A paused Home can remount while Settings is open and return cleanly.
     await act(() => router.navigate({ to: "/settings" }));
     await act(() => controller.lifecycle.reconcile({ reason: "manual_retry" }));
     await flush();
-    const pausedDesk = screen.getByTestId("home-first-principles");
-    Object.defineProperty(pausedDesk, "clientWidth", {
-      configurable: true,
-      value: 1400,
-    });
     await act(() => router.navigate({ to: "/" }));
-    expect(screen.getByTestId("home-greet-rail")).toHaveAttribute(
-      "data-folded",
-      "false"
-    );
+    expect(screen.getByTestId("home-sidebar")).toBeVisible();
     expect(routeErrors).toEqual([]);
   });
 

@@ -1264,14 +1264,22 @@
 
 @media (hover: hover) and (pointer: fine) {
   .comma-fp-feed-card[data-clickable="true"]:hover:not(
-      :has(.comma-fp-card-footer:hover, .comma-fp-editable:hover)
+      :has(
+        .comma-fp-card-footer:hover,
+        .comma-fp-editable:hover,
+        .comma-fp-card-head-leave:hover
+      )
     )
     .comma-fp-card-source-btn {
     color: var(--color-text-primary);
   }
 
   .comma-fp-feed-card[data-clickable="true"]:hover:not(
-      :has(.comma-fp-card-footer:hover, .comma-fp-editable:hover)
+      :has(
+        .comma-fp-card-footer:hover,
+        .comma-fp-editable:hover,
+        .comma-fp-card-head-leave:hover
+      )
     )
     .comma-fp-card-source-btn
     .comma-fp-card-ref-arrow {
@@ -2215,7 +2223,9 @@ ol.comma-fp-prose-list {
 }
 
 .comma-fp-card-reset-btn {
+  flex-shrink: 0;
   height: var(--spacing-4xl);
+  white-space: nowrap;
   padding: 0 var(--spacing-lg);
   border: 0;
   border-radius: var(--radius-lg);

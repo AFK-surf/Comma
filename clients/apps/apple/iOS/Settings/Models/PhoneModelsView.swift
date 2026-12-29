@@ -49,11 +49,26 @@ struct PhoneModelSelectionView: View {
     let model: PhoneModelsModel
     let task: Bool
     @State private var selection: PhoneModelSelection
+    @State private var autoPaid = false
     @Environment(\.dismiss) private var dismiss
 
     init(model: PhoneModelsModel, task: Bool) {
         self.model = model; self.task = task
         _selection = State(initialValue: task ? model.taskSelection : model.routerSelection)
+    }
+
+    private var accountPicker: some View {
+        Picker("Account", selection: Binding(get: { selection.profile ?? "" }, set: { value in
+            let picked = value.isEmpty ? nil : value
+            selection.profile = picked
+            if picked != nil { autoPaid = false }
+        })) {
+            Text("Automatic").tag("")
+            ForEach(model.profiles.filter { option?.serving.contains($0.string("id") ?? "") == true }, id: \.self) { profile in
+                Text(profile.string("name") ?? profile.string("email") ?? profile.string("source") ?? "")
+                    .tag(profile.string("id") ?? "")
+            }
+        }.labelsHidden().settingsPickerRow("Account")
     }
 
     private var option: PhoneModelOption? { model.models.first { $0.id == selection.model } }
@@ -63,9 +78,9 @@ struct PhoneModelSelectionView: View {
         SettingsPage {
             SettingsSection(Text("Model")) {
                 Picker("Model", selection: Binding(get: { selection.model ?? "" }, set: { id in
-                    selection.kind = id.isEmpty ? "builtin" : "catalog"
-                    selection.model = id.isEmpty ? nil : id
-                    selection.effort = nil; selection.profile = nil
+                    let next = model.pickModel(id, from: selection, autoPaid: autoPaid)
+                    selection = next.selection
+                    autoPaid = next.autoPaid
                 })) {
                     Text("Comma default").tag("")
                     ForEach(Array(Set(offered.map(\.vendor))).sorted(), id: \.self) { vendor in
@@ -83,15 +98,20 @@ struct PhoneModelSelectionView: View {
                 }
             }
             if selection.kind == "catalog" {
-                SettingsSection(Text("Account"), footer: Text("Allow paid API accounts only if you want this model to use them when subscriptions run out.")) {
-                    Picker("Account", selection: Binding(get: { selection.profile ?? "" }, set: { selection.profile = $0.isEmpty ? nil : $0 })) {
-                        Text("Automatic").tag("")
-                        ForEach(model.profiles.filter { option?.serving.contains($0.string("id") ?? "") == true }, id: \.self) { profile in
-                            Text(profile.string("name") ?? profile.string("email") ?? profile.string("source") ?? "")
-                                .tag(profile.string("id") ?? "")
-                        }
-                    }.labelsHidden().settingsPickerRow("Account")
-                    SettingsToggle(title: Text("Allow paid API accounts"), isOn: $selection.allowPaid)
+                if selection.profile == nil {
+                    SettingsSection(Text("Account"), footer: Text(autoPaid
+                        ? "Pay-per-use is on because only API keys serve this model."
+                        : "Allow paid API accounts only if you want this model to use them when subscriptions run out.")) {
+                        accountPicker
+                        SettingsToggle(title: Text("Allow paid API accounts"), isOn: Binding(get: { selection.allowPaid }, set: { value in
+                            selection.allowPaid = value
+                            autoPaid = false
+                        }))
+                    }
+                } else {
+                    SettingsSection(Text("Account")) {
+                        accountPicker
+                    }
                 }
                 if option?.serving.isEmpty != false {
                     InlineError(message: String(localized: "No connected account can serve this model. Add or enable an account first."))

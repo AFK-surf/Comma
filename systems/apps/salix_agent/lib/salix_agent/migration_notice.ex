@@ -1,10 +1,12 @@
 defmodule SalixAgent.MigrationNotice do
   @moduledoc false
 
-  @version 80
+  @version 84
   @superseded_versions [
     71,
     73,
+    75,
+    81,
     11,
     18,
     19,
@@ -35,6 +37,7 @@ defmodule SalixAgent.MigrationNotice do
     41,
     42,
     43,
+    44,
     47,
     49,
     51,
@@ -46,7 +49,8 @@ defmodule SalixAgent.MigrationNotice do
     60,
     61,
     63,
-    64
+    64,
+    80
   ]
 
   @doc false
@@ -94,9 +98,20 @@ defmodule SalixAgent.MigrationNotice do
     }
   end
 
-  defp summary(80),
+  defp summary(84),
     do:
-      "Routers may directly call declarative ui.create for lightweight structured answers in Comma"
+      "Cross-channel presentation and blocking decision prompts follow shared capability discovery; ambiguous Task/Worker placement still asks first"
+
+  defp summary(83),
+    do:
+      "Routers may handle bounded read-only cross-source synthesis directly and skip duplicate text acks when native Task cards post"
+
+  defp summary(82),
+    do:
+      "Pass image_generation: true on im_api.internal.task.create when delegating image generation"
+
+  defp summary(81),
+    do: "Structured, visual and interactive answers in Comma are ui.create views by default"
 
   defp summary(79),
     do:
@@ -195,8 +210,6 @@ defmodule SalixAgent.MigrationNotice do
 
   defp summary(39), do: "IM and Comma final replies settle without another model request"
 
-  defp summary(44), do: "Workers deliver structured results as UI within the existing Task"
-
   defp summary(43), do: "Restore original Router routing and restrict UI creation to Workers"
 
   defp summary(46), do: "Slack text sends split into thread replies and new channel topics"
@@ -209,9 +222,21 @@ defmodule SalixAgent.MigrationNotice do
 
   defp summary(_version), do: "migration notice changed"
 
-  defp content(80),
+  defp content(84),
     do:
-      "Version 80 supersedes the Worker-only ui.create restriction in notices 43 and 45. When ui.create is callable in the current session's Tool Disclosure, Routers may call declarative ui.create directly (view, optional flat scalar state, and summary; no html, script, or data) for lightweight structured answers in Comma and send the returned content block unchanged in im_api.internal.send_message alongside a brief conclusion. Follow the current session's routing and delegation rules for heavy work (coding, tests, builds, PR/repo review, multi-source research, local files, or browser/computer work); simple answers, missing data, and explicit text-only requests stay plain text. Worker ui.create and existing Task widget forwarding rules remain unchanged. Continue silently; this notice requests no new work."
+      "Version 84 supersedes versions 75 and 81. Cross-channel output format and blocking decision prompts follow the shared capability-discovery rules: inspect the target channel send-tool schema (or disclosed manual) and connected workspace tools to choose native views for tables/comparisons, connected publishing tools for long deliverables, and one native decision card only when 2–6 concrete user-only choices block progress with no independent work left (internal runtime Routers send via end_turn(outcome=blocked, reply=...); Workers send in Task and end blocked); keep simple facts, notices, and open choices in plain text.\nPlacement: before creating a Task (im_api.internal.task.create) or creating or rebinding a Worker (agent.create_worker, agent.rebind_runtime), unless the request, an attached local file, a configured Group default or Worker binding, or one unambiguous environment clearly settles both where to run and how to run, ask the user first instead of guessing. Automatic and explicit placement onto one of several connected personal computers is refused on external IMs as well as in Comma chat until the person chooses.\nComma generative UI: when ui.create is callable in the current session's Tool Disclosure, #{SalixAgent.Tools.DynamicUI.when_to_show()} Routers build declarative ui.create views directly from known facts, existing context, or bounded read-only lookups and forward a Worker's widget unchanged (or build one from its facts); Workers deliver the returned dynamic_ui block unchanged in the current Task without re-fetching unchanged facts, and after one failed repair send text. Name other channels on Tasks so the Worker matches their output or connected publishing tools. Routing and delegation rules for heavy work are unchanged. Continue silently; this notice requests no new work."
+
+  defp content(83),
+    do:
+      "Version 83 supersedes the single-lookup Router cap in versions 37 and 81. Routers may directly handle bounded read-only lookups and cross-source synthesis across channels, knowledge/memory, and read-only external MCP tools in one activation (including declarative ui.create views built from bounded read-only lookups) without creating a Task. Hard delegation rules for heavy work remain unchanged: delegate coding, reviews, tests, local files/repos/shell, browser/device ops, artifact/app creation/edits, deep research, and multi-step external writes via im_api.internal.task.create. All other non-routing contracts in versions 37 and 81 remain in force. After im_api.internal.task.create succeeds, when task_card.status is queued or delivered (Slack, Feishu, Lark), the native Task card is the acknowledgment—skip a duplicate text ack; for failed or manual_required, follow card recovery first and send a brief text ack only if no Task card is published (or in Comma user_chat, not_applicable, not_auto_published). Continue silently; this notice requests no new work."
+
+  defp content(82),
+    do:
+      "Routers: when delegating image generation or image editing to a Task via im_api.internal.task.create, pass image_generation: true so Comma chat displays the dedicated image-generation placeholder immediately while the Task generates and delivers the image. Continue silently; this notice requests no new work."
+
+  defp content(81),
+    do:
+      "Applies to answers in Comma chats when ui.create is callable in the current session's Tool Disclosure, for Routers and Workers. Slack, Feishu, voice and other channels keep their own reply formats. This replaces earlier guidance that limited ui.create to Workers or to a few lightweight answer types. #{SalixAgent.Tools.DynamicUI.when_to_show()}\nRouters: call declarative ui.create directly (view, optional flat scalar state, and summary; no html, script, or data) from known facts, existing context or one allowed lookup, and send the returned content block unchanged in im_api.internal.send_message with one short conclusion line; reply length limits cover that line, not the view. Change a view you built yourself; a Worker's widget still goes back to its Worker for changes. Forward a Worker's widget unchanged; when its result has one of these shapes but no widget, build the view from its facts. In a Task for another channel, name the channel and ask for a text result. Routing and delegation rules for heavy work (coding, tests, reviews, multi-source research, local files, browser or computer work) are unchanged. Workers: deliver the returned dynamic_ui block unchanged in the current Task, preserving sources and uncertainty, without fetching existing facts again. A delegated list or table describes information, not a text-only restriction unless the original user requested text only. A Task whose reply source is another channel gets a text result. After one failed repair, send text. Continue silently; this notice requests no new work."
 
   defp content(79),
     do:
@@ -352,10 +377,6 @@ defmodule SalixAgent.MigrationNotice do
 
   defp content(45) do
     "A dynamic_ui block is part of the answer, including when reusing earlier Task results. Forward the relevant block proactively with a short summary through rich internal.send_message instead of reducing it to plain text. For a requested redesign or interaction change, ask the original Worker in the same Task for a new ui.create version using existing facts. Re-sending the old block does not fulfill redesign. Widgets created before this notice used an older visual contract. On the next user request that would reuse one, ask its original Worker to regenerate its presentation once with current ui.create guidance and existing facts: choose a composition for the actual subject within Comma widget constraints, using the theme-aware card surface unless the user explicitly requests another treatment. Do not rewrite stored messages or regenerate merely because history is loaded. After that, reuse the new block normally. Research delegation rules remain unchanged."
-  end
-
-  defp content(44) do
-    "For Workers with ui.create available, weather forecasts, transport options, comparisons, trends and interactive results use ui.create and deliver its returned dynamic_ui block unchanged in the current Task. A delegated list/table describes information, not a plain-text restriction unless the original user requested text only. Preserve sources and uncertainty. Use existing facts without fetching again. Simple answers, code, unavailable data and explicit text-only requests remain text. After one failed repair, deliver the text result. This changes only Worker result presentation; Router routing remains unchanged."
   end
 
   defp content(43) do

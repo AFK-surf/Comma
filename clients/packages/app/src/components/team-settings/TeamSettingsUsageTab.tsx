@@ -1,9 +1,10 @@
-import type { TeamAdminPool } from "@comma/core-client";
+import { useCall, type TeamAdminPool } from "@comma/core-client";
 import type { SettingsCategoryDefinition } from "@comma/ui/components/settings";
 import type {
   SettingsPanelItem,
   SettingsPanelSection,
 } from "@comma/ui/components/settings-panel";
+import { useCallback, useEffect, useRef } from "react";
 import {
   factItem,
   formatCredits,
@@ -14,6 +15,9 @@ import {
   teamStateSections,
   type TeamSettingsContext,
 } from "./teamSettingsPrimitives";
+
+/** Minimum interval between automatic Usage-tab overview refreshes (deduplicated and throttled in core). */
+export const TEAM_USAGE_REFRESH_MIN_INTERVAL_MS = 5_000;
 
 function billingConsoleUrl(url: string | null, slug: string) {
   if (!url || !URL.canParse(url)) return undefined;
@@ -120,9 +124,82 @@ function organizationPool(
 }
 
 export function useTeamSettingsUsageTab(
-  ctx: TeamSettingsContext
+  ctx: TeamSettingsContext,
+  shown: boolean,
+  reuseColdStart = false
 ): SettingsCategoryDefinition {
-  const { m, locale } = ctx;
+  const { m, locale, workspace } = ctx;
+  const call = useCall();
+  const refreshUsage = useCallback(
+    (opts?: { reuseColdStart?: boolean }) => {
+      if (!workspace) return;
+      void call("teamAdmin.refresh", {
+        workspace,
+        overviewOnly: true,
+        minIntervalMs: TEAM_USAGE_REFRESH_MIN_INTERVAL_MS,
+        ...(opts?.reuseColdStart ? { reuseColdStart: true } : {}),
+      }).catch(() => undefined);
+    },
+    [call, workspace]
+  );
+
+  // Refresh the overview once on entering Usage (or switching workspaces while on Usage).
+  // Pass `reuseColdStart` when entering directly onto Usage opened a fresh client subscription so core
+  // joins its cold `start()` read (1 GET total) while still refreshing immediately if Store replayed a
+  // warm 30–90 s cached entry. Leaving Usage cancels any pending trailing refresh so hidden tabs never fire.
+  const enteredWorkspace = useRef<string | null>(null);
+  const reuseColdStartRef = useRef(reuseColdStart);
+  reuseColdStartRef.current = reuseColdStart;
+  useEffect(() => {
+    if (!shown || !workspace) {
+      enteredWorkspace.current = null;
+      return undefined;
+    }
+    if (enteredWorkspace.current !== workspace) {
+      enteredWorkspace.current = workspace;
+      refreshUsage({ reuseColdStart: reuseColdStartRef.current });
+    }
+    const activeWorkspace = workspace;
+    return () => {
+      enteredWorkspace.current = null;
+      void call("teamAdmin.refresh", {
+        workspace: activeWorkspace,
+        overviewOnly: true,
+        cancel: true,
+      }).catch(() => undefined);
+    };
+  }, [shown, workspace, refreshUsage, call]);
+
+  // Coming back to the window while on Usage (e.g. after raising a cap in CFT) refreshes under the same cooldown.
+  // Track foreground transitions so a paired visibilitychange + focus on one return dispatches a single refresh.
+  useEffect(() => {
+    if (!shown || !workspace || typeof window === "undefined") return undefined;
+    let away = document.visibilityState === "hidden" || !document.hasFocus();
+    const onAway = () => {
+      away = true;
+    };
+    const onReturn = () => {
+      if (document.visibilityState === "hidden" || !away) return;
+      away = false;
+      refreshUsage();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        away = true;
+      } else {
+        onReturn();
+      }
+    };
+    window.addEventListener("blur", onAway);
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", onAway);
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [shown, workspace, refreshUsage]);
+
   const base = {
     compact: true,
     id: teamCategoryIds.usage,
@@ -136,7 +213,7 @@ export function useTeamSettingsUsageTab(
 
   const { general, usage } = overview;
   const { me } = usage;
-  const usd = (credits: number) => formatCredits(locale, credits);
+  const creditsText = (credits: number) => formatCredits(locale, credits);
   const meItems: SettingsPanelItem[] = [];
   // The month a cap counts in: when it started and when it resets, so a member knows when the cap frees up.
   const periodStart = formatDay(locale, usage.pool?.period_start ?? null);
@@ -161,8 +238,8 @@ export function useTeamSettingsUsageTab(
         "team.usage.me.used",
         m.team_settings_my_used(),
         m.team_settings_amount_of({
-          used: usd(me.monthly_used_credits),
-          total: usd(me.cap_credits),
+          used: creditsText(me.monthly_used_credits),
+          total: creditsText(me.cap_credits),
         }),
         me.monthly_used_credits,
         me.cap_credits,
@@ -179,7 +256,7 @@ export function useTeamSettingsUsageTab(
         factItem(
           "team.usage.me.over",
           m.team_settings_my_over(),
-          usd(me.monthly_used_credits - me.cap_credits)
+          creditsText(me.monthly_used_credits - me.cap_credits)
         )
       );
     }
@@ -188,14 +265,14 @@ export function useTeamSettingsUsageTab(
       factItem(
         "team.usage.me.used",
         m.team_settings_my_used(),
-        usd(me.monthly_used_credits)
+        creditsText(me.monthly_used_credits)
       ),
       factItem(
         "team.usage.me.cap",
         m.team_settings_my_cap(),
         me.cap_credits === null
           ? m.team_settings_my_usage_no_cap()
-          : usd(me.cap_credits)
+          : creditsText(me.cap_credits)
       )
     );
   }

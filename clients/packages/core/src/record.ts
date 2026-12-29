@@ -822,9 +822,16 @@ export class Recorder {
     const downloads = host.downloads;
     if (downloads) {
       this.input({ kind: "downloads" });
+      const openUrl = downloads.openUrl?.bind(downloads);
       (recorded as { downloads?: DownloadPorts }).downloads = {
         open: (request, path) =>
           port("HOST", "downloads.open", downloads.open(request, path)),
+        ...(openUrl
+          ? {
+              openUrl: (url, path, lease) =>
+                port("HOST", "downloads.openUrl", openUrl(url, path, lease)),
+            }
+          : {}),
         step: (id) => port("HOST", "downloads.step", downloads.step(id)),
         close: (id) => port("HOST", "downloads.close", downloads.close(id)),
         create: (path) => port("HOST", "downloads.create", downloads.create(path)),

@@ -45,18 +45,6 @@ fn spg_tap(t : ui::Tester, n : ui::SemNode) -> Unit {
   t.tap(x, y)
 }
 
-// (Appearance with Theme Studio open on `st`, Custom chosen)
-fn spg_studio(st : comma_app_state::Studio) -> (comma_app_state::AppModel, ui::Tester) {
-  let (m, t) = ssa_page(comma_app_state::SettingsTab::Appearance, before=fn(m) { m.act(comma_app_state::AppAction::SetStudio(st)) })
-  t.click(view::Role::Button, label=spg_trigger())
-  t.run_for(800.0)
-  (m, t)
-}
-
-fn spg_trigger() -> String {
-  msg("settings_theme_select") + ": " + msg("settings_theme_custom")
-}
-
 test "P2-045: in Chinese a provider profile's row says no English count of its models" {
   let m = comma_app_state::AppModel::new(tasks=[])
   spg_feed(m, comma_app_state::SettingsFeed::{
@@ -109,8 +97,8 @@ test "P2-053: About is Version and the version it runs; a check speaks in one to
   debug_assert(shows(t, "You’re up to date") && spg_toasts(t) == 1, "up to date")
   // (each outcome of a check asked for: asked again, this one fails)
   press()
-  comes(comma_app_state::UpdateView::UpdateFailed("timeout"))
-  debug_assert(shows(t, "Could not check for updates") && shows(t, "Check your connection and try again.") && !shows(t, "timeout"), "failed: \{joined(drawn_words(t))}")
+  comes(comma_app_state::UpdateView::UpdateNetworkError)
+  debug_assert(shows(t, "Could not check for updates") && shows(t, "Check your connection and try again."), "network failure: \{joined(drawn_words(t))}")
   comes(comma_app_state::UpdateView::ReadyOnRestart("0.2.0"))
   debug_assert(shows(t, msg("update_ready_title")) && shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.2.0")])), "ready")
   debug_assert(shows(t, msg("settings_about_check_updates")), "About's button stays Check for Updates")
@@ -181,162 +169,6 @@ test "P2-053: a build with no release feed says so in a toast, its button not of
   t.run_for(500.0)
   debug_assert(shows(t, "Updates are not configured for this build"), "said: \{joined(drawn_words(t))}")
   t.dispose()
-}
-
-test "P2-054: the pad: the indicators' places, size, fills and glyphs, its dots, and the readout a pill in the middle of its foot" {
-  let half = comma_tokens::theme_chroma_gain_max / 2.0
-  // (the sample in the middle of all three planes: every indicator at the pad's middle)
-  let mid = comma_app_state::Studio::{ hue: 180.0, chroma: half, lightness: 0.5, scheme: comma_app_state::Scheme::Light }
-  for ch in [channel_lightness, channel_chroma, channel_hue] {
-    debug_assert(channel_center(ch, mid, 304.0, 256.0) == (152.0, 128.0), "channel \{ch} in the middle")
-  }
-  // (a darker one, each where its own plane has it)
-  let st = comma_app_state::Studio::{ ..mid, lightness: 0.43 }
-  let (_m, t) = spg_studio(st)
-  let (px, py, pw, ph) = ssa_node(t, view::Role::Group, msg("settings_theme_custom_canvas")).rect
-  let c = comma_ui::colors()
-  let (hx, hy) = ssa_center(ssa_node(t, view::Role::Slider, msg("settings_theme_custom_hue")))
-  let (lx, ly) = ssa_center(ssa_node(t, view::Role::Slider, msg("settings_theme_custom_lightness")))
-  let (cx, cy) = ssa_center(ssa_node(t, view::Role::Slider, msg("settings_theme_custom_chroma")))
-  let near = fn(a : Double, b : Double) { (a - b).abs() <= 0.5 }
-  let down = (1.0 - half * 4.0 * 0.43 * 0.57 / comma_tokens::theme_chroma_gain_max) * ph
-  debug_assert(near(hx, px + pw / 2.0) && near(hy, py + down), "H at hue × chroma: (\{hx - px}, \{hy - py}) of \{pw}×\{ph}")
-  debug_assert(near(lx, px + pw / 2.0) && near(ly, py + ph * 0.75), "L at hue × lightness: (\{lx - px}, \{ly - py})")
-  debug_assert(near(cx, px + pw * 0.25) && near(cy, py + down), "C at lightness × chroma: (\{cx - px}, \{cy - py})")
-  // (each whole circle, 22 × 1.728 across, in its own fill)
-  for ch in [channel_lightness, channel_chroma, channel_hue] {
-    let fill = channel_fill(ch, st)
-    let mut side = 0.0
-    for d in t.drawn() {
-      if d.ground == fill && near(d.w, d.h) && d.w > 30.0 && d.w < 50.0 {
-        side = d.w
-      }
-    }
-    debug_assert((side - 38.0).abs() <= 0.5, "channel \{ch} across: \{side}")
-  }
-  let grey = channel_fill(channel_lightness, st)
-  debug_assert(((grey >> 24) & 0xFFL) == ((grey >> 16) & 0xFFL) && ((grey >> 16) & 0xFFL) == ((grey >> 8) & 0xFFL), "L is grey: \{grey}")
-  debug_assert(channel_fill(channel_hue, comma_app_state::Studio::{ ..st, chroma: 0.0 }) != channel_fill(channel_lightness, st), "H keeps 0.1 of chroma")
-  let mut glyphs = 0
-  let mut dots = 0
-  let mut pill : Option[(Double, Double, Double, Double)] = None
-  for d in t.drawn() {
-    // (the channels' glyphs, not the rail's workspace face, which shows the person's initials)
-    if (d.words == "L" || d.words == "C" || d.words == "H") && d.x > comma_ui::left_rail_width {
-      glyphs += 1
-      debug_assert(d.ink == channel_glyph_ink(st.lightness) && d.words_look.size == comma_tokens::type_micro.size, "\{d.words}'s ink and size")
-    }
-    if d.rects.length() > 100 {
-      dots = d.rects.length()
-      debug_assert(d.rects[0].color == comma_ui::alpha(c.border_primary, 0.7) && d.rects[1].x - d.rects[0].x == 12.0 && d.rects[0].w == 2.0, "a dot every 12")
-    }
-    if d.ground == comma_ui::alpha(c.bg_primary, 0.72) && d.w > 60.0 {
-      pill = Some((d.x, d.y, d.w, d.h))
-    }
-  }
-  debug_assert(glyphs == 3 && dots > 0, "three glyphs, the dots")
-  match pill {
-    Some((x, y, w, h)) => {
-      debug_assert(near(x + w / 2.0, px + pw / 2.0), "the readout in the middle: \{x + w / 2.0 - px} of \{pw}")
-      debug_assert(near(py + ph - (y + h), 12.0), "12 above the pad's foot: \{py + ph - (y + h)}")
-    }
-    None => debug_assert(false, "the readout's pill")
-  }
-  debug_assert(shows(t, "43") && shows(t, "50") && shows(t, "180°"), "its values")
-  for d in t.drawn() {
-    if d.words == "180°" {
-      debug_assert(d.ink == c.text_secondary, "a value's ink")
-    }
-  }
-  let hue = ssa_node(t, view::Role::Slider, msg("settings_theme_custom_hue"))
-  debug_assert(hue.value == "180°", "said with its value: \{hue.value}")
-  // (the header's words wrap inside the panel)
-  let (wx, _, ww, _) = ssa_node(t, view::Role::Dialog, msg("settings_theme_custom")).rect
-  for d in t.drawn() {
-    if d.words == msg("settings_theme_custom_studio_description") {
-      debug_assert(d.x >= wx && d.x + d.w <= wx + ww - 8.0 + 0.5, "the description in the panel: \{d.x}+\{d.w} in \{wx}+\{ww}")
-    }
-  }
-  // (a light sample's glyphs are dark)
-  debug_assert(channel_glyph_ink(0.62) != channel_glyph_ink(0.5), "the glyph's ink by lightness")
-  t.dispose()
-  ssa_end()
-}
-
-test "P2-055: seven presets, 40 across with a 22 chip; pressed, its hue at the default chroma and a border-brand ring" {
-  let (m, t) = spg_studio(comma_app_state::Studio::{ hue: 10.0, chroma: 0.12, lightness: 0.5, scheme: comma_app_state::Scheme::Light })
-  let group = ssa_node(t, view::Role::Group, msg("settings_theme_custom_swatches"))
-  let buttons = t.all(view::Role::Button, within=group)
-  let hues = ["263", "300", "348", "22", "48", "145", "188"]
-  debug_assert(buttons.length() == 7, "seven: \{buttons.length()}")
-  let (gx, gy, gw, gh) = group.rect
-  for i, b in buttons {
-    debug_assert(b.label.contains(hues[i]), "\{i}: \{b.label}")
-    let (x, _, w, h) = b.rect
-    debug_assert(w == 40.0 && h == 40.0, "its target 40: \{w}×\{h}")
-    if i == 0 {
-      debug_assert((x - gx).abs() < 0.5, "from the pad's start")
-    }
-    if i == 6 {
-      debug_assert((x + w - gx - gw).abs() < 0.5, "to its end")
-    }
-  }
-  let rings = fn() -> Array[(Double, Double, Int64, Double, Double)] {
-    let out : Array[(Double, Double, Int64, Double, Double)] = []
-    for d in t.drawn() {
-      if d.ring.0 == 1.5 && d.y >= gy && d.y + d.h <= gy + gh {
-        out.push((d.ring.0, d.ring.1, d.ring.2, d.x + d.w / 2.0, d.w))
-      }
-    }
-    out
-  }
-  debug_assert(rings().length() == 0, "none chosen")
-  spg_tap(t, buttons[5])
-  t.run_for(500.0)
-  debug_assert(m.studio.get().hue == 145.0 && (m.studio.get().chroma - 0.025416).abs() <= 0.000001, "145 at the default chroma: \{m.studio.get().chroma}")
-  debug_assert(m.studio.get().lightness == 0.5, "the lightness kept")
-  let rs = rings()
-  debug_assert(rs.length() == 1, "one ringed: \{rs.length()}")
-  let (bx, _) = ssa_center(ssa_node(t, view::Role::Button, msg("settings_theme_custom_swatch", args=[("hue", "145")])))
-  debug_assert(rs[0].1 == 2.0 && rs[0].2 == comma_ui::colors().border_brand && (rs[0].3 - bx).abs() < 0.5 && rs[0].4 == 22.0, "its 22 chip ringed border-brand, 2 off it")
-  t.dispose()
-  ssa_end()
-}
-
-test "P2-123: Theme Studio hangs under its trigger; a press beside it closes it alone, Back opens the themes again, Escape closes it alone" {
-  let (m, t) = spg_studio(comma_app_state::Studio::{ hue: 180.0, chroma: 0.08, lightness: 0.43, scheme: comma_app_state::Scheme::Light })
-  let up = fn() { t.query(view::Role::Group, label=msg("settings_theme_custom_canvas")) is Some(_) }
-  let opened = fn() {
-    t.click(view::Role::Button, label=spg_trigger())
-    t.run_for(600.0)
-    debug_assert(up(), "open")
-  }
-  debug_assert(up(), "open")
-  let (tx, ty, tw, th) = ssa_node(t, view::Role::Button, spg_trigger()).rect
-  let (px, py, pw, _) = ssa_node(t, view::Role::Dialog, msg("settings_theme_custom")).rect
-  debug_assert((px + pw - (tx + tw)).abs() <= 1.0, "its end at the trigger's: \{px + pw} \{tx + tw}")
-  debug_assert((py - (ty + th) - 4.0).abs() <= 1.0, "4 under it: \{py - (ty + th)}")
-  // (the content's own ground, beside the panel)
-  let (cx, cy, _, ch) = ssa_node(t, view::Role::ScrollArea, msg("nav_settings")).rect
-  t.tap(cx + 20.0, cy + ch - 20.0)
-  t.run_for(600.0)
-  debug_assert(!up() && m.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "closed, Settings still open")
-  opened()
-  // (Settings' scrim: the studio alone)
-  t.tap(4.0, 450.0)
-  t.run_for(600.0)
-  debug_assert(!up() && m.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "the scrim closes only it")
-  opened()
-  t.key(ui::key_escape)
-  t.run_for(600.0)
-  debug_assert(!up() && m.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "Escape closes only it")
-  opened()
-  t.click(view::Role::Button, label=msg("settings_theme_custom_back"))
-  t.run_for(800.0)
-  debug_assert(!up(), "Back closes it")
-  debug_assert(t.query(view::Role::Listbox, label=msg("settings_theme_select")) is Some(_), "the themes again")
-  t.dispose()
-  ssa_end()
 }
 
 test "P2-228: the default Home view offers People only where it is; kept as People elsewhere, it reads Home" {
@@ -495,14 +327,14 @@ test "P2-243: nothing found is a title and what to try, in the middle; a categor
     }
   }
   debug_assert(seen == 2, "both words: \{joined(drawn_words(t))}")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("theme")))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("font size")))
   t.run_for(400.0)
   debug_assert(shows(t, msg("settings_appearance")), "found under Appearance")
-  t.click(view::Role::Button, label=msg("settings_theme"))
+  t.click(view::Role::Button, label=msg("settings_font_size"))
   t.run_for(500.0)
   debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Appearance) && m.settings_query.get() == "", "Appearance, the search cleared")
   debug_assert(rail() == whole && whole > 10, "the whole rail again: \{rail()} of \{whole}")
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("theme")))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("font size")))
   t.run_for(300.0)
   m.act(comma_app_state::AppAction::CloseSettings)
   t.run_for(500.0)

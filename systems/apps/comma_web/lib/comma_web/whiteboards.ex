@@ -35,6 +35,16 @@ defmodule CommaWeb.Whiteboards do
   @min_trim_span_ms 200
   @video_export_timeout_ms 60_000
   @media_normalize_timeout_ms 30_000
+  @max_chroma_key_dimension 8_192
+  @max_chroma_key_pixels 67_108_864
+  @chroma_key_lut_g "if(gte(y,165),0,if(lte(y,22),x,clip(round(x/(1-y/255)),0,255)))"
+  @chroma_key_lut_rb "if(gte(y,165),0,if(lte(y,22),x,clip(round((x-y)/(1-y/255)),0,255)))"
+  @chroma_key_lut_a "round(x*clip((165-y)/143,0,1))"
+  @chroma_key_vf "format=rgba,format=gbrap,split[orig][calc];" <>
+                   "[calc]extractplanes=r+g+b[r][g][b];" <>
+                   "[r][b]lut2=c0='max(0,min(x,y)-abs(x-y))'[rb];" <>
+                   "[rb][g]blend=all_mode=subtract,mergeplanes=format=gbrap[mask];" <>
+                   "[orig][mask]lut2=c0='#{@chroma_key_lut_g}':c1='#{@chroma_key_lut_rb}':c2='#{@chroma_key_lut_rb}':c3='#{@chroma_key_lut_a}',format=rgba"
   @heif_mimes ~w(image/heic image/heif)
   @tiff_mimes ~w(image/tiff)
   @heif_extensions ~w(.heic .heif)
@@ -1176,7 +1186,7 @@ defmodule CommaWeb.Whiteboards do
         end
 
       %{"content_base64" => b64} when is_binary(b64) ->
-        case Base.decode64(String.replace(b64, ~r/\s+/, "")) do
+        case decode_base64_tolerant(b64) do
           {:ok, ""} ->
             {:error, {:bad_request, "content_base64 is empty"}}
 
@@ -1491,7 +1501,7 @@ defmodule CommaWeb.Whiteboards do
       result =
         with {:ok, source_mime, source_bytes} <- read_source_image(group_scope, source_file_path),
              {:ok, router_agent_id} <- resolve_image_op_router(workspace, group_scope),
-             {:ok, image_config} <- resolve_hosted_image_config(router_agent_id),
+             {:ok, image_config} <- resolve_hosted_image_config(router_agent_id, action),
              _ =
                CommaWeb.WhiteboardAiActivity.update_phase(
                  group_id,
@@ -1721,38 +1731,19 @@ defmodule CommaWeb.Whiteboards do
     end
   end
 
-  defp resolve_hosted_image_config(router_agent_id) do
+  defp resolve_hosted_image_config(router_agent_id, action) do
     case SalixAgent.HostedModelPolicy.for_agent(router_agent_id) do
       {:ok, policy} ->
-        if SalixAgent.HostedModelPolicy.restricted?(policy) do
-          case SalixAgent.MediaResolver.resolve(router_agent_id) do
-            {:ok, %{} = media} ->
-              cfg = media["image_config"] || %{}
+        restricted? = SalixAgent.HostedModelPolicy.restricted?(policy)
+        not_configured_error = if restricted?, do: :image_not_in_plan, else: :image_unconfigured
 
-              if cfg["credential_scope"] == "tenant" and
-                   SalixAgent.MediaResolver.generation_configured?(cfg) do
-                {:ok, cfg}
-              else
-                {:error, :image_not_in_plan}
-              end
+        case SalixAgent.MediaResolver.resolve(router_agent_id) do
+          {:ok, %{} = media} ->
+            effective_media = if restricted?, do: filter_tenant_media(media), else: media
+            resolve_action_image_config(effective_media, action, not_configured_error)
 
-            _ ->
-              {:error, :image_not_in_plan}
-          end
-        else
-          case SalixAgent.MediaResolver.resolve(router_agent_id) do
-            {:ok, %{} = media} ->
-              cfg = media["image_config"] || %{}
-
-              if SalixAgent.MediaResolver.generation_configured?(cfg) do
-                {:ok, cfg}
-              else
-                {:error, :image_unconfigured}
-              end
-
-            _ ->
-              {:error, :image_unconfigured}
-          end
+          _ ->
+            {:error, not_configured_error}
         end
 
       {:error, _reason} ->
@@ -1760,18 +1751,79 @@ defmodule CommaWeb.Whiteboards do
     end
   end
 
+  defp filter_tenant_media(media) do
+    image_config =
+      case media["image_config"] do
+        %{"credential_scope" => "tenant"} = cfg -> cfg
+        _ -> %{}
+      end
+
+    # Platform image_ops_config is never tenant-billed; clear it under restricted plans
+    # so requests fall back only to a trusted tenant-scoped image_config (e.g. Codex).
+    media
+    |> Map.put("image_config", image_config)
+    |> Map.put("image_ops_config", %{})
+  end
+
+  defp resolve_action_image_config(media, "split_layers", not_configured_error) do
+    fg_cfg = SalixAgent.MediaResolver.image_op_config(media, "split_layers_foreground")
+    bg_cfg = SalixAgent.MediaResolver.image_op_config(media, "split_layers_background")
+
+    if SalixAgent.MediaResolver.generation_configured?(fg_cfg) and
+         SalixAgent.MediaResolver.generation_configured?(bg_cfg) do
+      {:ok, %{foreground: fg_cfg, background: bg_cfg}}
+    else
+      {:error, not_configured_error}
+    end
+  end
+
+  defp resolve_action_image_config(media, action, not_configured_error) do
+    cfg = SalixAgent.MediaResolver.image_op_config(media, action)
+
+    if SalixAgent.MediaResolver.generation_configured?(cfg) do
+      {:ok, cfg}
+    else
+      {:error, not_configured_error}
+    end
+  end
+
   defp image_op_response_body(stored, output_mime, layers, action, source_node_id, task_id) do
-    base = %{
-      "file_path" => stored["path"],
-      "mime_type" => output_mime,
-      "name" => stored["name"],
-      "size" => stored["size"],
-      "action" => action,
-      "source_node_id" => source_node_id,
-      "task_conversation_id" => task_id
-    }
+    base =
+      %{
+        "file_path" => stored["path"],
+        "mime_type" => output_mime,
+        "name" => stored["name"],
+        "size" => stored["size"],
+        "action" => action,
+        "source_node_id" => source_node_id,
+        "task_conversation_id" => task_id
+      }
+      |> maybe_put_dimensions_from_map(stored)
 
     if is_list(layers), do: Map.put(base, "layers", layers), else: base
+  end
+
+  defp maybe_put_dimensions_from_map(map, %{"natural_w" => w, "natural_h" => h})
+       when is_integer(w) and w > 0 and w <= @max_chroma_key_dimension and
+              is_integer(h) and h > 0 and h <= @max_chroma_key_dimension do
+    map
+    |> Map.put("natural_w", w)
+    |> Map.put("natural_h", h)
+  end
+
+  defp maybe_put_dimensions_from_map(map, _), do: map
+
+  defp maybe_put_dimensions(map, bytes) when is_binary(bytes) do
+    case parse_image_dimensions(bytes) do
+      {:ok, w, h}
+      when w > 0 and w <= @max_chroma_key_dimension and h > 0 and h <= @max_chroma_key_dimension ->
+        map
+        |> Map.put("natural_w", w)
+        |> Map.put("natural_h", h)
+
+      _ ->
+        map
+    end
   end
 
   @split_layers_timeout_ms 115_000
@@ -1791,91 +1843,125 @@ defmodule CommaWeb.Whiteboards do
          source_mime,
          source_bytes
        ) do
-    layer_specs = [
-      {:foreground, "split_layers_foreground", request_id <> ":foreground"},
-      {:background, "split_layers_background", request_id <> ":background"}
-    ]
+    {fg_config, bg_config} =
+      case image_config do
+        %{foreground: fg, background: bg} -> {fg, bg}
+        single -> {single, single}
+      end
 
-    parallel_result =
-      layer_specs
-      |> SystemsClock.async_stream_nolink(
-        fn {layer_key, layer_action, layer_request_id} ->
-          {layer_key,
-           execute_image_op(
-             layer_action,
-             user_prompt,
-             image_config,
-             workspace,
-             router_agent_id,
-             user,
-             layer_request_id,
-             source_file_path,
-             source_mime,
-             source_bytes
-           )}
-        end,
-        max_concurrency: 2,
-        ordered: false,
-        timeout: @split_layers_timeout_ms,
-        on_timeout: :kill_task
-      )
-      |> Enum.reduce_while(%{}, fn
-        {:ok, {layer_key, {:ok, bytes, mime}}}, acc ->
-          {:cont, Map.put(acc, layer_key, {bytes, mime})}
+    native_transparent? = SalixMedia.ImageGen.supports_transparent_background?(fg_config)
 
-        {:ok, {_layer_key, {:error, _} = error}}, _acc ->
-          {:halt, error}
+    with {:ok, fg_chroma_ffmpeg} <- preflight_chroma_key_ffmpeg(not native_transparent?) do
+      billing_owner = fetch_billing_owner(workspace)
+      source_dimensions = parse_image_dimensions(source_bytes)
 
-        {:exit, :timeout}, _acc ->
-          {:halt, {:error, {:image_op_failed, :timeout}}}
-
-        {:exit, reason}, _acc ->
-          {:halt, {:error, {:image_op_failed, reason}}}
-      end)
-
-    with %{foreground: {fg_bytes, fg_mime}, background: {bg_bytes, bg_mime}} <- parallel_result,
-         fg_display_name =
-           build_image_op_filename(
-             source_title,
-             source_file_path,
-             "split_layers_foreground",
-             fg_mime
-           ),
-         bg_display_name =
-           build_image_op_filename(
-             source_title,
-             source_file_path,
-             "split_layers_background",
-             bg_mime
-           ),
-         {:ok, fg_stored} <-
-           Comma.GroupFiles.store(group_scope, "wb-op-#{board_id}-" <> fg_display_name, fg_bytes),
-         {:ok, bg_stored} <-
-           Comma.GroupFiles.store(group_scope, "wb-op-#{board_id}-" <> bg_display_name, bg_bytes) do
-      fg_stored = Map.put(fg_stored, "name", fg_display_name)
-      bg_stored = Map.put(bg_stored, "name", bg_display_name)
-
-      layers = [
-        %{
-          "label" => "foreground",
-          "file_path" => fg_stored["path"],
-          "mime_type" => fg_mime,
-          "name" => fg_stored["name"],
-          "size" => fg_stored["size"]
-        },
-        %{
-          "label" => "background",
-          "file_path" => bg_stored["path"],
-          "mime_type" => bg_mime,
-          "name" => bg_stored["name"],
-          "size" => bg_stored["size"]
-        }
+      layer_specs = [
+        {:foreground, "split_layers_foreground", fg_config, request_id <> ":foreground",
+         fg_chroma_ffmpeg},
+        {:background, "split_layers_background", bg_config, request_id <> ":background", nil}
       ]
 
-      {:ok, fg_stored, fg_mime, layers}
-    else
-      {:error, _} = error -> error
-      other -> {:error, {:image_op_failed, other}}
+      parallel_result =
+        layer_specs
+        |> SystemsClock.async_stream_nolink(
+          fn {layer_key, layer_action, layer_config, layer_request_id, layer_chroma_ffmpeg} ->
+            {layer_key,
+             execute_image_op(
+               layer_action,
+               user_prompt,
+               layer_config,
+               workspace,
+               router_agent_id,
+               user,
+               layer_request_id,
+               source_file_path,
+               source_mime,
+               source_bytes,
+               chroma_ffmpeg: layer_chroma_ffmpeg,
+               billing_owner: billing_owner,
+               source_dimensions: source_dimensions
+             )}
+          end,
+          max_concurrency: 2,
+          ordered: false,
+          timeout: @split_layers_timeout_ms,
+          on_timeout: :kill_task
+        )
+        |> Enum.reduce_while(%{}, fn
+          {:ok, {layer_key, {:ok, bytes, mime}}}, acc ->
+            {:cont, Map.put(acc, layer_key, {bytes, mime})}
+
+          {:ok, {_layer_key, {:error, _} = error}}, _acc ->
+            {:halt, error}
+
+          {:exit, :timeout}, _acc ->
+            {:halt, {:error, {:image_op_failed, :timeout}}}
+
+          {:exit, reason}, _acc ->
+            {:halt, {:error, {:image_op_failed, reason}}}
+        end)
+
+      with %{foreground: {fg_bytes, fg_mime}, background: {bg_bytes, bg_mime}} <- parallel_result,
+           fg_display_name =
+             build_image_op_filename(
+               source_title,
+               source_file_path,
+               "split_layers_foreground",
+               fg_mime
+             ),
+           bg_display_name =
+             build_image_op_filename(
+               source_title,
+               source_file_path,
+               "split_layers_background",
+               bg_mime
+             ),
+           {:ok, fg_stored} <-
+             Comma.GroupFiles.store(
+               group_scope,
+               "wb-op-#{board_id}-" <> fg_display_name,
+               fg_bytes
+             ),
+           {:ok, bg_stored} <-
+             Comma.GroupFiles.store(
+               group_scope,
+               "wb-op-#{board_id}-" <> bg_display_name,
+               bg_bytes
+             ) do
+        fg_stored =
+          fg_stored
+          |> Map.put("name", fg_display_name)
+          |> maybe_put_dimensions(fg_bytes)
+
+        bg_stored =
+          bg_stored
+          |> Map.put("name", bg_display_name)
+          |> maybe_put_dimensions(bg_bytes)
+
+        layers = [
+          %{
+            "label" => "foreground",
+            "file_path" => fg_stored["path"],
+            "mime_type" => fg_mime,
+            "name" => fg_stored["name"],
+            "size" => fg_stored["size"]
+          }
+          |> maybe_put_dimensions_from_map(fg_stored),
+          %{
+            "label" => "background",
+            "file_path" => bg_stored["path"],
+            "mime_type" => bg_mime,
+            "name" => bg_stored["name"],
+            "size" => bg_stored["size"]
+          }
+          |> maybe_put_dimensions_from_map(bg_stored)
+        ]
+
+        {:ok, fg_stored, fg_mime, layers}
+      else
+        {:error, _} = error -> error
+        other -> {:error, {:image_op_failed, other}}
+      end
     end
   end
 
@@ -1915,7 +2001,19 @@ defmodule CommaWeb.Whiteboards do
              "wb-op-#{board_id}-" <> display_name,
              output_bytes
            ) do
-      {:ok, Map.put(stored, "name", display_name), output_mime, nil}
+      stored =
+        stored
+        |> Map.put("name", display_name)
+        |> maybe_put_dimensions(output_bytes)
+
+      {:ok, stored, output_mime, nil}
+    end
+  end
+
+  defp fetch_billing_owner(workspace) do
+    case SalixAgent.GroupContext.get(workspace.salix_group_id, workspace.salix_tenant_id) do
+      {:ok, %{"billing_owner" => %{} = bo}} -> bo
+      _ -> %{}
     end
   end
 
@@ -1929,98 +2027,178 @@ defmodule CommaWeb.Whiteboards do
          request_id,
          source_file_path,
          source_mime,
-         source_bytes
+         source_bytes,
+         exec_opts \\ []
        ) do
-    provider = image_config_provider(image_config)
-    prompt = image_op_prompt(action, user_prompt, provider)
+    native_transparent? = SalixMedia.ImageGen.supports_transparent_background?(image_config)
 
-    input_images = [
-      %{
-        data: source_bytes,
-        mime_type: source_mime,
-        filename: image_input_filename(source_file_path, source_mime),
-        size: byte_size(source_bytes)
-      }
-    ]
+    needs_chroma_key? =
+      not native_transparent? and action in ["remove_bg", "split_layers_foreground"]
 
-    billing_owner =
-      case SalixAgent.GroupContext.get(workspace.salix_group_id, workspace.salix_tenant_id) do
-        {:ok, %{"billing_owner" => %{} = bo}} -> bo
-        _ -> %{}
+    source_dims =
+      case Keyword.fetch(exec_opts, :source_dimensions) do
+        {:ok, dims} -> dims
+        :error -> parse_image_dimensions(source_bytes)
       end
 
-    billing_context =
-      Map.merge(billing_owner, %{
-        "salix_tenant_id" => workspace.salix_tenant_id,
-        "entrypoint" => "whiteboard_image_op",
-        "owner_user_id" => user["id"],
-        "workspace_id" => workspace.id
-      })
+    with {:ok, chroma_ffmpeg} <- resolve_chroma_key_ffmpeg(needs_chroma_key?, exec_opts),
+         {:ok, gemini_upscale_size} <-
+           resolve_gemini_upscale_size(action, image_config, source_dims) do
+      prompt = image_op_prompt(action, user_prompt, native_transparent?)
 
-    dimension_opts =
-      case parse_image_dimensions(source_bytes) do
-        {:ok, width, height} ->
-          base = [aspect_ratio: aspect_ratio_for_dimensions(width, height)]
+      input_images = [
+        %{
+          data: source_bytes,
+          mime_type: source_mime,
+          filename: image_input_filename(source_file_path, source_mime),
+          size: byte_size(source_bytes)
+        }
+      ]
 
-          if provider == "openai",
-            do: Keyword.put(base, :size, openai_size_for_dimensions(width, height)),
-            else: base
+      billing_owner =
+        case Keyword.fetch(exec_opts, :billing_owner) do
+          {:ok, %{} = bo} -> bo
+          _ -> fetch_billing_owner(workspace)
+        end
+
+      billing_context =
+        Map.merge(billing_owner, %{
+          "salix_tenant_id" => workspace.salix_tenant_id,
+          "entrypoint" => "whiteboard_image_op",
+          "owner_user_id" => user["id"],
+          "workspace_id" => workspace.id
+        })
+
+      dimension_opts =
+        case source_dims do
+          {:ok, width, height} ->
+            base = [aspect_ratio: aspect_ratio_for_dimensions(width, height)]
+
+            if SalixMedia.ImageGen.supports_size?(image_config),
+              do: Keyword.put(base, :size, openai_size_for_dimensions(width, height)),
+              else: base
+
+          :error ->
+            []
+        end
+
+      capability_opts =
+        []
+        |> then(fn acc ->
+          if SalixMedia.ImageGen.supports_input_fidelity?(image_config),
+            do: Keyword.put(acc, :input_fidelity, "high"),
+            else: acc
+        end)
+        |> then(fn acc ->
+          if native_transparent? and action in ["remove_bg", "split_layers_foreground"],
+            do: Keyword.put(acc, :background, "transparent"),
+            else: acc
+        end)
+        |> then(fn acc ->
+          if is_binary(gemini_upscale_size),
+            do: Keyword.put(acc, :image_size, gemini_upscale_size),
+            else: acc
+        end)
+
+      output_format = image_op_output_format(action, native_transparent?, source_bytes)
+
+      opts =
+        [
+          config: image_config,
+          format: output_format,
+          input_images: input_images,
+          allow_api_key: true,
+          entrypoint: "whiteboard_image_op",
+          model_purpose: :image_generation,
+          settlement: "record"
+        ] ++ dimension_opts ++ capability_opts
+
+      identity = [
+        agent_id: router_agent_id,
+        tenant_id: workspace.salix_tenant_id,
+        round_id: "whiteboard_image_op:" <> request_id,
+        billing_context: billing_context
+      ]
+
+      result = dispatch_image_op(prompt, opts, identity)
+
+      case result do
+        {:ok, %{b64: b64}} when is_binary(b64) ->
+          with {:ok, bytes, output_mime} <- decode_image_op_result(b64),
+               :ok <-
+                 validate_gemini_upscale_output(bytes, source_dims, gemini_upscale_size) do
+            maybe_chroma_key_transparency(bytes, output_mime, chroma_ffmpeg)
+          end
+
+        {:ok, %{"b64" => b64}} when is_binary(b64) ->
+          with {:ok, bytes, output_mime} <- decode_image_op_result(b64),
+               :ok <-
+                 validate_gemini_upscale_output(bytes, source_dims, gemini_upscale_size) do
+            maybe_chroma_key_transparency(bytes, output_mime, chroma_ffmpeg)
+          end
+
+        {:error, reason} ->
+          {:error, {:image_op_failed, reason}}
+
+        other ->
+          {:error, {:image_op_failed, other}}
+      end
+    end
+  end
+
+  defp resolve_gemini_upscale_size("upscale", image_config, source_dims) do
+    if SalixMedia.ImageGen.supports_image_size?(image_config) do
+      case source_dims do
+        {:ok, width, height} when max(width, height) >= 4096 ->
+          {:error, {:bad_request, "source image is already at or above 4K upscale limit"}}
+
+        {:ok, width, height} when max(width, height) > 1024 ->
+          {:ok, "4K"}
+
+        {:ok, _width, _height} ->
+          {:ok, "2K"}
 
         :error ->
-          []
+          {:error, {:bad_request, "could not determine source image dimensions for upscale"}}
       end
+    else
+      {:ok, nil}
+    end
+  end
 
-    provider_opts =
-      case provider do
-        "openai" ->
-          base = [input_fidelity: "high"]
+  defp resolve_gemini_upscale_size(_action, _image_config, _source_dims), do: {:ok, nil}
 
-          if action in ["remove_bg", "split_layers_foreground"],
-            do: Keyword.put(base, :background, "transparent"),
-            else: base
+  defp validate_gemini_upscale_output(_bytes, _source_dims, nil), do: :ok
 
-        _ ->
-          []
-      end
+  defp validate_gemini_upscale_output(bytes, {:ok, src_w, src_h}, _tier) do
+    case parse_image_dimensions(bytes) do
+      {:ok, out_w, out_h}
+      when out_w >= src_w and out_h >= src_h and (out_w > src_w or out_h > src_h) ->
+        :ok
 
-    opts =
-      [
-        config: image_config,
-        format: "png",
-        input_images: input_images,
-        allow_api_key: true,
-        entrypoint: "whiteboard_image_op",
-        model_purpose: :image_generation,
-        settlement: "record"
-      ] ++ dimension_opts ++ provider_opts
+      _ ->
+        {:error, {:image_op_failed, :upscale_not_enlarged}}
+    end
+  end
 
-    identity = [
-      agent_id: router_agent_id,
-      tenant_id: workspace.salix_tenant_id,
-      round_id: "whiteboard_image_op:" <> request_id,
-      billing_context: billing_context
-    ]
+  defp validate_gemini_upscale_output(_bytes, _source_dims, _tier),
+    do: {:error, {:image_op_failed, :upscale_not_enlarged}}
 
-    result = dispatch_image_op(prompt, opts, identity)
+  defp resolve_chroma_key_ffmpeg(false, _exec_opts), do: {:ok, nil}
 
-    case result do
-      {:ok, %{b64: b64} = resp} when is_binary(b64) ->
-        with {:ok, bytes, output_mime} <-
-               decode_image_op_result(b64, resp[:mime_type] || resp["mime_type"]) do
-          maybe_chroma_key_transparency(bytes, output_mime, provider, action)
-        end
+  defp resolve_chroma_key_ffmpeg(true, exec_opts) do
+    case Keyword.fetch(exec_opts, :chroma_ffmpeg) do
+      {:ok, ffmpeg} when is_binary(ffmpeg) and ffmpeg != "" -> {:ok, ffmpeg}
+      _ -> preflight_chroma_key_ffmpeg(true)
+    end
+  end
 
-      {:ok, %{"b64" => b64} = resp} when is_binary(b64) ->
-        with {:ok, bytes, output_mime} <-
-               decode_image_op_result(b64, resp["mime_type"] || resp[:mime_type]) do
-          maybe_chroma_key_transparency(bytes, output_mime, provider, action)
-        end
+  defp preflight_chroma_key_ffmpeg(false), do: {:ok, nil}
 
-      {:error, reason} ->
-        {:error, {:image_op_failed, reason}}
-
-      other ->
-        {:error, {:image_op_failed, other}}
+  defp preflight_chroma_key_ffmpeg(true) do
+    case find_ffmpeg() do
+      {:ok, ffmpeg} -> {:ok, ffmpeg}
+      {:error, _} -> {:error, {:image_op_failed, :ffmpeg_unavailable}}
     end
   end
 
@@ -2037,31 +2215,34 @@ defmodule CommaWeb.Whiteboards do
     end
   end
 
-  defp decode_image_op_result(b64, raw_mime) do
-    case Base.decode64(String.replace(b64, ~r/\s+/, "")) do
-      {:ok, bytes} when byte_size(bytes) > 0 ->
-        {:ok, bytes, normalize_output_mime(raw_mime)}
+  defp image_op_output_format(action, _native_transparent?, _source_bytes)
+       when action in ["remove_bg", "split_layers_foreground"],
+       do: "png"
 
-      _ ->
-        {:error, {:image_op_failed, :invalid_base64}}
+  defp image_op_output_format("split_layers_background", _native_transparent?, _source_bytes),
+    do: "jpeg"
+
+  # Only request JPEG for quick_edit/upscale when the source is provably opaque (JPEG),
+  # preserving PNG for RGBA PNG, indexed PNG with tRNS, and transparent WebP inputs.
+  defp image_op_output_format(_action, _native_transparent?, <<0xFF, 0xD8, _::binary>>),
+    do: "jpeg"
+
+  defp image_op_output_format(_action, _native_transparent?, _source_bytes), do: "png"
+
+  defp decode_base64_tolerant(b64) when is_binary(b64) do
+    case Base.decode64(b64) do
+      {:ok, _} = ok -> ok
+      :error -> Base.decode64(String.replace(b64, ~r/\s+/, ""))
     end
   end
 
-  defp normalize_output_mime("image/png"), do: "image/png"
-  defp normalize_output_mime("image/webp"), do: "image/webp"
-  defp normalize_output_mime("image/jpeg"), do: "image/jpeg"
-  defp normalize_output_mime("image/jpg"), do: "image/jpeg"
-  defp normalize_output_mime(_), do: "image/png"
-
-  defp image_config_provider(%{"provider" => provider}), do: normalize_image_provider(provider)
-  defp image_config_provider(%{provider: provider}), do: normalize_image_provider(provider)
-  defp image_config_provider(_), do: ""
-
-  defp normalize_image_provider(provider) do
-    case provider |> to_string() |> String.downcase() |> String.trim() do
-      p when p in ["openai", "openai_images", "openai-images"] -> "openai"
-      p when p in ["gemini", "google", "google_gemini", "nano_banana", "nano-banana"] -> "gemini"
-      _ -> ""
+  defp decode_image_op_result(b64) do
+    with {:ok, bytes} when byte_size(bytes) > 0 <- decode_base64_tolerant(b64),
+         mime when is_binary(mime) <- detect_image_mime(bytes) do
+      {:ok, bytes, mime}
+    else
+      nil -> {:error, {:image_op_failed, :invalid_output_image}}
+      _ -> {:error, {:image_op_failed, :invalid_base64}}
     end
   end
 
@@ -2133,25 +2314,35 @@ defmodule CommaWeb.Whiteboards do
     best
   end
 
-  defp maybe_chroma_key_transparency(bytes, output_mime, "gemini", action)
-       when action in ["remove_bg", "split_layers_foreground"] do
-    case find_ffmpeg() do
-      {:ok, ffmpeg} ->
-        apply_chroma_key_ffmpeg(ffmpeg, bytes, output_mime)
+  defp maybe_chroma_key_transparency(bytes, output_mime, nil), do: {:ok, bytes, output_mime}
 
-      {:error, _} ->
-        {:ok, bytes, output_mime}
+  defp maybe_chroma_key_transparency(bytes, output_mime, ffmpeg) when is_binary(ffmpeg) do
+    with :ok <- validate_chroma_key_dimensions(bytes) do
+      apply_chroma_key_ffmpeg(ffmpeg, bytes, output_mime)
     end
   end
 
-  defp maybe_chroma_key_transparency(bytes, output_mime, _provider, _action),
-    do: {:ok, bytes, output_mime}
+  defp validate_chroma_key_dimensions(bytes) do
+    case parse_image_dimensions(bytes) do
+      {:ok, width, height}
+      when width <= @max_chroma_key_dimension and height <= @max_chroma_key_dimension and
+             width * height <= @max_chroma_key_pixels ->
+        :ok
+
+      {:ok, _width, _height} ->
+        {:error, {:image_op_failed, :image_dimensions_exceeded}}
+
+      :error ->
+        {:error, {:image_op_failed, :invalid_output_image}}
+    end
+  end
 
   defp apply_chroma_key_ffmpeg(ffmpeg, bytes, output_mime) do
     ext =
       case output_mime do
         "image/jpeg" -> ".jpg"
         "image/webp" -> ".webp"
+        "image/gif" -> ".gif"
         _ -> ".png"
       end
 
@@ -2173,62 +2364,63 @@ defmodule CommaWeb.Whiteboards do
         "-frames:v",
         "1",
         "-vf",
-        "format=rgba,colorkey=0xFF00FF:0.22:0.08",
+        @chroma_key_vf,
         output_path
       ]
 
       with :ok <- run_port_command(ffmpeg, args, @media_normalize_timeout_ms),
-           {:ok, out_bytes} when byte_size(out_bytes) > 0 and out_bytes != bytes <-
-             File.read(output_path) do
+           {:ok, out_bytes} when byte_size(out_bytes) > 0 <- File.read(output_path),
+           "image/png" <- detect_image_mime(out_bytes) do
         {:ok, out_bytes, "image/png"}
       else
         reason ->
-          Logger.warning("whiteboard chroma-key fallback reason=#{inspect(reason)}")
-          {:ok, bytes, output_mime}
+          Logger.warning("whiteboard chroma-key failed reason=#{inspect(reason)}")
+          {:error, {:image_op_failed, {:chroma_key_failed, reason}}}
       end
     end)
   end
 
-  defp image_op_prompt("remove_bg", _user_prompt, "gemini"),
+  defp image_op_prompt("remove_bg", _user_prompt, false),
     do:
-      "Keep the exact foreground subject from the input image unchanged in position, pose, proportions, colors, lighting, hair, fur, and fine edge details. Replace only the background with a completely flat, solid, uniform pure magenta (#FF00FF) chroma-key backdrop with zero shadows, gradients, reflections, or patterns."
+      "Keep the exact foreground subject from the input image unchanged in position, pose, proportions, colors, lighting, hair, fur, and fine edge details. Replace only the background with a completely flat, solid, uniform pure magenta (#FF00FF) chroma-key backdrop with zero shadows, gradients, reflections, patterns, or magenta spill or tint on subject fur or edges."
 
-  defp image_op_prompt("remove_bg", _user_prompt, _provider),
+  defp image_op_prompt("remove_bg", _user_prompt, true),
     do:
       "Remove the background cleanly and output a transparent PNG preserving the exact foreground subject, crisp edges, proportions, colors, and fine details without cropping or altering the subject."
 
-  defp image_op_prompt("upscale", _user_prompt, _provider),
+  defp image_op_prompt("upscale", _user_prompt, _native_transparent?),
     do:
       "Upscale this image to high resolution with crisp, faithful fine details while preserving the exact composition, colors, typography, and subject without inventing new elements."
 
-  defp image_op_prompt("quick_edit", user_prompt, _provider) when is_binary(user_prompt),
-    do:
-      "Edit the attached input image precisely according to the user's request. Strictly preserve the original subject's identity, pose, framing, composition, aspect ratio, lighting, and unedited details, applying only the requested change:\n" <>
-        user_prompt
+  defp image_op_prompt("quick_edit", user_prompt, _native_transparent?)
+       when is_binary(user_prompt),
+       do:
+         "Edit the attached input image precisely according to the user's request. Strictly preserve the original subject's identity, pose, framing, composition, aspect ratio, lighting, and unedited details, applying only the requested change:\n" <>
+           user_prompt
 
-  defp image_op_prompt("split_layers_foreground", user_prompt, "gemini") do
+  defp image_op_prompt("split_layers_foreground", user_prompt, false) do
     base =
-      "Isolate the exact foreground subject from the input image without changing its position, pose, proportions, colors, lighting, or fine edge details. Replace only the background with a completely flat, solid, uniform pure magenta (#FF00FF) chroma-key backdrop with zero shadows, gradients, reflections, or patterns."
+      "Isolate the exact foreground subject from the input image without changing its position, pose, proportions, colors, lighting, or fine edge details. Replace only the background with a completely flat, solid, uniform pure magenta (#FF00FF) chroma-key backdrop with zero shadows, gradients, reflections, patterns, or magenta spill or tint on subject fur or edges."
 
     append_extra_prompt(base, user_prompt)
   end
 
-  defp image_op_prompt("split_layers_foreground", user_prompt, _provider) do
+  defp image_op_prompt("split_layers_foreground", user_prompt, true) do
     base =
       "Separate the source image cleanly into an isolated foreground subject layer on a transparent PNG background, preserving crisp subject edges, proportions, colors, and fine details."
 
     append_extra_prompt(base, user_prompt)
   end
 
-  defp image_op_prompt("split_layers_background", user_prompt, _provider) do
+  defp image_op_prompt("split_layers_background", user_prompt, _native_transparent?) do
     base =
-      "Remove the foreground subject cleanly from the source image and reconstruct a clean, seamless background-only PNG layer preserving the exact original composition, lighting, perspective, and textures."
+      "Remove the foreground subject cleanly from the source image and reconstruct a clean, seamless background-only layer preserving the exact original composition, lighting, perspective, and textures."
 
     append_extra_prompt(base, user_prompt)
   end
 
-  defp image_op_prompt("split_layers", user_prompt, provider),
-    do: image_op_prompt("split_layers_foreground", user_prompt, provider)
+  defp image_op_prompt("split_layers", user_prompt, native_transparent?),
+    do: image_op_prompt("split_layers_foreground", user_prompt, native_transparent?)
 
   defp build_image_op_filename(source_title, source_file_path, action, output_mime) do
     suffix =

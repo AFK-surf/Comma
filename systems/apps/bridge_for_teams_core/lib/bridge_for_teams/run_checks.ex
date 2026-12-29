@@ -11,6 +11,7 @@ defmodule BridgeForTeams.RunChecks do
   alias BridgeForTeams.{
     Agents,
     FeishuScopes,
+    OnboardingStatus,
     Orgs,
     ProjectIMConnects,
     Projects
@@ -22,6 +23,7 @@ defmodule BridgeForTeams.RunChecks do
 
   @sso_gate_ids ~w(sso.credentials sso.redirect_uri)
   @bot_gate_ids ~w(bot.credentials bot.callback bot.chat_access bot.calendar bot.first_message bot.manual)
+  @slack_bot_gate_ids ~w(credentials token_live scopes channels_joined)
   @statuses ~w(ok fail needs_manual skipped)a
 
   @doc "Canonical SSO gate IDs in display order."
@@ -29,6 +31,12 @@ defmodule BridgeForTeams.RunChecks do
 
   @doc "Canonical bot gate IDs in display order."
   def bot_gate_ids, do: @bot_gate_ids
+
+  @doc "Canonical Slack bot self-check gate IDs in display order."
+  def slack_bot_gate_ids, do: @slack_bot_gate_ids
+
+  @doc "Canonical Slack bot OAuth scopes required for CFT onboarding self-checks."
+  def required_slack_bot_scopes, do: OnboardingStatus.required_slack_bot_scopes()
 
   @doc "Run the Feishu SSO checks for an org."
   @spec run_sso(Ecto.UUID.t() | Organization.t(), keyword()) ::
@@ -81,6 +89,44 @@ defmodule BridgeForTeams.RunChecks do
              bot_calendar_gate(project, connect, list_error),
              bot_first_message_gate(connect, list_error),
              bot_manual_gate(org, connect)
+           ]
+         }}
+      end
+    end
+  end
+
+  @doc "Run the Slack bot connectivity self-checks for an org project."
+  @spec run_slack_bot(
+          Ecto.UUID.t() | Organization.t(),
+          Ecto.UUID.t() | Project.t(),
+          keyword()
+        ) :: {:ok, map()} | {:error, term()}
+  def run_slack_bot(org_or_id, project_or_id, opts \\ []) do
+    with {:ok, %Organization{} = org} <- fetch_org(org_or_id),
+         {:ok, %Project{} = project} <- fetch_project(project_or_id),
+         :ok <- ensure_project_in_org(project, org) do
+      {connects, list_error} = list_connects(org, project, "slack")
+      requested_connect_id = opts |> Keyword.get(:connect_id) |> trim()
+      connect = preferred_connect(connects, requested_connect_id)
+
+      if requested_connect_id != "" and is_nil(list_error) and is_nil(connect) do
+        {:error, :connect_not_found}
+      else
+        credentials_gate = slack_bot_credentials_gate(connect, list_error)
+        health_probe = probe_slack_bot_health(org, project, connect, credentials_gate)
+
+        {:ok,
+         %{
+           surface: "slack_bot",
+           org_ref: org.id,
+           project_ref: project.id,
+           connect_ref: connect && connect["connect_id"],
+           ran_at: ran_at(opts),
+           gates: [
+             credentials_gate,
+             slack_bot_token_live_gate(connect, credentials_gate, health_probe),
+             slack_bot_scopes_gate(connect, credentials_gate),
+             slack_bot_channels_joined_gate(connect, credentials_gate, health_probe)
            ]
          }}
       end
@@ -275,6 +321,357 @@ defmodule BridgeForTeams.RunChecks do
       reason_class: :missing_redirect_uri,
       next_action: "Pass a public dashboard redirect URI before sharing SSO setup evidence.",
       evidence: %{}
+    })
+  end
+
+  defp slack_bot_credentials_gate(_connect, list_error) when not is_nil(list_error) do
+    gate(%{
+      gate_id: "credentials",
+      label: "Slack app credentials & OAuth install",
+      status: :skipped,
+      reason_class: list_error,
+      next_action: "Could not load Slack connects. Re-run checks after Salix is available.",
+      evidence: %{"list_error" => reason_to_string(list_error)}
+    })
+  end
+
+  defp slack_bot_credentials_gate(nil, _list_error) do
+    gate(%{
+      gate_id: "credentials",
+      label: "Slack app credentials & OAuth install",
+      status: :fail,
+      reason_class: :not_connected,
+      next_action: "Create and install a Slack app connection first, then re-run checks.",
+      evidence: %{"configured" => false}
+    })
+  end
+
+  defp slack_bot_credentials_gate(connect, _list_error) do
+    app_id_present? = present?(connect["app_id"])
+    signing_secret_configured? = truthy?(connect["signing_secret_configured"])
+    oauth_completed_at = connect["oauth_completed_at"] || 0
+    oauth_complete? = is_integer(oauth_completed_at) and oauth_completed_at > 0
+
+    evidence = %{
+      "connect_id" => connect["connect_id"],
+      "app_id" => connect["app_id"],
+      "signing_secret_configured" => signing_secret_configured?,
+      "oauth_completed_at" => oauth_completed_at
+    }
+
+    cond do
+      app_id_present? and signing_secret_configured? and oauth_complete? ->
+        gate(%{
+          gate_id: "credentials",
+          label: "Slack app credentials & OAuth install",
+          status: :ok,
+          reason_class: :configured,
+          next_action: "Slack app credentials and OAuth installation are complete.",
+          evidence: evidence
+        })
+
+      not app_id_present? or not signing_secret_configured? ->
+        gate(%{
+          gate_id: "credentials",
+          label: "Slack app credentials & OAuth install",
+          status: :fail,
+          reason_class: :credentials_incomplete,
+          next_action: "Configure the Slack App ID and Signing Secret, then re-run checks.",
+          evidence: evidence
+        })
+
+      true ->
+        gate(%{
+          gate_id: "credentials",
+          label: "Slack app credentials & OAuth install",
+          status: :fail,
+          reason_class: :oauth_incomplete,
+          next_action: "Open the Slack install URL to complete OAuth before running bot checks.",
+          evidence: evidence
+        })
+    end
+  end
+
+  defp probe_slack_bot_health(_org, _project, _connect, %{status: status}) when status != :ok,
+    do: :not_run
+
+  defp probe_slack_bot_health(org, project, connect, _credentials_gate) do
+    client = client()
+
+    if function_exported?(client, :slack_bot_health, 1) do
+      client.slack_bot_health(%{
+        "tenant_id" => org.salix_tenant_id,
+        "group_id" => project.salix_group_id,
+        "connect_id" => connect["connect_id"]
+      })
+    else
+      {:error, :backend_missing}
+    end
+  end
+
+  defp slack_bot_token_live_gate(_connect, %{status: status}, _probe) when status != :ok do
+    gate(%{
+      gate_id: "token_live",
+      label: "Bot token live (Slack auth.test)",
+      status: :skipped,
+      reason_class: :credentials_not_ready,
+      next_action: "Complete Slack credentials and OAuth install before testing the bot token.",
+      evidence: %{}
+    })
+  end
+
+  defp slack_bot_token_live_gate(
+         connect,
+         _credentials_gate,
+         {:ok, %{"token_live" => true} = probe}
+       ) do
+    gate(%{
+      gate_id: "token_live",
+      label: "Bot token live (Slack auth.test)",
+      status: :ok,
+      reason_class: :token_valid,
+      next_action: "Slack auth.test confirmed the bot token is active.",
+      evidence: %{
+        "connect_id" => connect["connect_id"],
+        "app_id" => connect["app_id"],
+        "bot_id" => probe["bot_id"],
+        "workspace_id" => probe["workspace_id"],
+        "checked_at" => probe["checked_at"]
+      }
+    })
+  end
+
+  defp slack_bot_token_live_gate(connect, _credentials_gate, {:error, reason})
+       when reason in [:backend_missing, :unavailable, :timeout] do
+    gate(%{
+      gate_id: "token_live",
+      label: "Bot token live (Slack auth.test)",
+      status: :skipped,
+      reason_class: reason,
+      next_action:
+        "Slack health check backend is temporarily unavailable. Re-run checks shortly.",
+      evidence: %{"connect_id" => connect["connect_id"]}
+    })
+  end
+
+  defp slack_bot_token_live_gate(connect, _credentials_gate, {:error, {:slack_api_error, msg}}) do
+    gate(%{
+      gate_id: "token_live",
+      label: "Bot token live (Slack auth.test)",
+      status: :fail,
+      reason_class: :slack_api_error,
+      next_action:
+        "Slack auth.test returned an API error (#{msg}). Check Slack app configuration or Slack status and re-run checks.",
+      evidence: %{
+        "connect_id" => connect["connect_id"],
+        "failure" => to_string(msg)
+      }
+    })
+  end
+
+  defp slack_bot_token_live_gate(connect, _credentials_gate, probe_error) do
+    reason =
+      case probe_error do
+        {:error, :token_invalid} -> :token_invalid
+        {:error, :token_missing} -> :token_missing
+        {:error, r} when is_atom(r) -> r
+        _other -> :token_invalid
+      end
+
+    gate(%{
+      gate_id: "token_live",
+      label: "Bot token live (Slack auth.test)",
+      status: :fail,
+      reason_class: reason,
+      next_action:
+        "Slack auth.test rejected the bot token. Reinstall the Slack app via OAuth and re-run checks.",
+      evidence: %{
+        "connect_id" => connect["connect_id"],
+        "failure" => reason_to_string(probe_error)
+      }
+    })
+  end
+
+  defp slack_bot_scopes_gate(_connect, %{status: status}) when status != :ok do
+    gate(%{
+      gate_id: "scopes",
+      label: "Required Slack bot scopes granted",
+      status: :skipped,
+      reason_class: :credentials_not_ready,
+      next_action: "Complete Slack OAuth install before verifying granted bot scopes.",
+      evidence: %{"required_scopes" => required_slack_bot_scopes()}
+    })
+  end
+
+  defp slack_bot_scopes_gate(connect, _credentials_gate) do
+    required = required_slack_bot_scopes()
+    {known?, granted} = extract_slack_granted_scopes(connect["oauth_bot_scopes"])
+
+    if not known? do
+      gate(%{
+        gate_id: "scopes",
+        label: "Required Slack bot scopes granted",
+        status: :fail,
+        reason_class: :scopes_unknown,
+        next_action:
+          "Granted bot scopes were not recorded for this installation. Reinstall the Slack app via OAuth so scopes can be verified.",
+        evidence: %{
+          "connect_id" => connect["connect_id"],
+          "required_scopes" => required,
+          "missing_scopes" => []
+        }
+      })
+    else
+      missing = Enum.reject(required, &(&1 in granted))
+
+      if missing == [] do
+        gate(%{
+          gate_id: "scopes",
+          label: "Required Slack bot scopes granted",
+          status: :ok,
+          reason_class: :scopes_complete,
+          next_action: "All core Slack bot scopes are granted.",
+          evidence: %{
+            "connect_id" => connect["connect_id"],
+            "required_scopes" => required,
+            "granted_count" => length(granted),
+            "missing_scopes" => []
+          }
+        })
+      else
+        gate(%{
+          gate_id: "scopes",
+          label: "Required Slack bot scopes granted",
+          status: :fail,
+          reason_class: :missing_scopes,
+          next_action:
+            "Missing required Slack bot scopes: #{Enum.join(missing, ", ")}. Add them in the Slack app manifest and reinstall via OAuth.",
+          evidence: %{
+            "connect_id" => connect["connect_id"],
+            "required_scopes" => required,
+            "granted_count" => length(granted),
+            "missing_scopes" => missing
+          }
+        })
+      end
+    end
+  end
+
+  defp extract_slack_granted_scopes(%{"status" => "known", "scopes" => scopes})
+       when is_list(scopes),
+       do: {true, Enum.map(scopes, &trim/1) |> Enum.reject(&(&1 == ""))}
+
+  defp extract_slack_granted_scopes(scopes) when is_list(scopes),
+    do: {true, Enum.map(scopes, &trim/1) |> Enum.reject(&(&1 == ""))}
+
+  defp extract_slack_granted_scopes(_other), do: {false, []}
+
+  defp slack_bot_channels_joined_gate(_connect, %{status: status}, _probe) when status != :ok do
+    gate(%{
+      gate_id: "channels_joined",
+      label: "Bot joined at least one channel",
+      status: :skipped,
+      reason_class: :credentials_not_ready,
+      next_action: "Complete Slack OAuth install before checking joined channels.",
+      evidence: %{}
+    })
+  end
+
+  defp slack_bot_channels_joined_gate(
+         connect,
+         _credentials_gate,
+         {:ok, %{"token_live" => true, "channels_joined" => count} = probe}
+       )
+       when is_integer(count) and count > 0 do
+    truncated? = probe["channels_truncated"] == true
+
+    next_action =
+      if truncated?,
+        do: "Bot is a member of at least #{count} channel(s).",
+        else: "Bot is a member of #{count} channel(s)."
+
+    gate(%{
+      gate_id: "channels_joined",
+      label: "Bot joined at least one channel",
+      status: :ok,
+      reason_class: :channels_joined,
+      next_action: next_action,
+      evidence: %{
+        "connect_id" => connect["connect_id"],
+        "channels_joined" => count,
+        "truncated" => truncated?
+      }
+    })
+  end
+
+  defp slack_bot_channels_joined_gate(
+         connect,
+         _credentials_gate,
+         {:ok, %{"token_live" => true, "channels_joined" => 0, "channels_truncated" => true}}
+       ) do
+    gate(%{
+      gate_id: "channels_joined",
+      label: "Bot joined at least one channel",
+      status: :skipped,
+      reason_class: :channels_list_truncated,
+      next_action:
+        "Slack paginated past the bounded channel check without returning joined channels. Re-run checks or verify channel membership in Slack.",
+      evidence: %{
+        "connect_id" => connect["connect_id"],
+        "channels_joined" => 0,
+        "truncated" => true
+      }
+    })
+  end
+
+  defp slack_bot_channels_joined_gate(
+         connect,
+         _credentials_gate,
+         {:ok, %{"token_live" => true, "channels_joined" => 0}}
+       ) do
+    gate(%{
+      gate_id: "channels_joined",
+      label: "Bot joined at least one channel",
+      status: :needs_manual,
+      reason_class: :no_channels_joined,
+      next_action:
+        "The bot is not in any Slack channels yet. Select public channels to join here or run /invite @Comma in a private channel.",
+      evidence: %{
+        "connect_id" => connect["connect_id"],
+        "channels_joined" => 0,
+        "truncated" => false
+      }
+    })
+  end
+
+  defp slack_bot_channels_joined_gate(
+         connect,
+         _credentials_gate,
+         {:ok, %{"token_live" => true, "channels_error" => error}}
+       )
+       when is_binary(error) and error != "" do
+    gate(%{
+      gate_id: "channels_joined",
+      label: "Bot joined at least one channel",
+      status: :fail,
+      reason_class: :channels_probe_failed,
+      next_action:
+        "Could not list channels the bot has joined. Verify channels:read and groups:read scopes, then re-run checks.",
+      evidence: %{
+        "connect_id" => connect["connect_id"],
+        "failure" => error
+      }
+    })
+  end
+
+  defp slack_bot_channels_joined_gate(connect, _credentials_gate, _probe) do
+    gate(%{
+      gate_id: "channels_joined",
+      label: "Bot joined at least one channel",
+      status: :skipped,
+      reason_class: :token_not_verified,
+      next_action: "Fix the bot token check before inspecting joined channels.",
+      evidence: %{"connect_id" => connect["connect_id"]}
     })
   end
 

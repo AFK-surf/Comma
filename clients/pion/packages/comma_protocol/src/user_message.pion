@@ -340,6 +340,70 @@ pub fn SalixMessage::shown_in_transcript(self : SalixMessage) -> Bool {
 }
 
 ///|
+/// Whether a SalixMessage projects into a visible transcript row (matches `comma_bridge` `thread_rows_of`): rejects
+/// hidden messages as well as empty/whitespace/null/protocol-only messages without attachments, while preserving
+/// attachment-only messages, member changes, turn failures, task refs, and structured cards.
+pub fn SalixMessage::has_visible_transcript_row(self : SalixMessage) -> Bool {
+  if !self.shown_in_transcript() {
+    return false
+  }
+  if member_change_of(self).is_some() {
+    return true
+  }
+  for p in self.content {
+    match p {
+      ContentPart::Attachment(_, _) => return true
+      _ => ()
+    }
+  }
+  if self.is_effective_user() {
+    let raw_text = self.visible_text()
+    if self.from_platform() {
+      return raw_text.trim().to_string() != ""
+    }
+    let stripped = strip_comma_protocol_markers(raw_text)
+    let decoded = decode_user_message(stripped)
+    if decoded.quotes.length() > 0 || decoded.texts.length() > 0 || decoded.files.length() > 0 || decoded.command.is_some() || decoded.body.trim().to_string() != "" {
+      return true
+    }
+    if message_type(self) == Some("quick_chat") {
+      for b in self.conversation_refs() {
+        if task_ref_id(b) != "" {
+          return true
+        }
+      }
+    }
+    return false
+  }
+  if parse_salix_turn_failure(self).is_some() {
+    return true
+  }
+  let words = StringBuilder::new()
+  for p in self.agent_pieces() {
+    match p {
+      MessagePiece::Words(t) => words.write_string(t)
+      MessagePiece::InlineTask(_, _) | MessagePiece::SetupOffer(_) => return true
+    }
+  }
+  if words.to_string().trim().to_string() != "" {
+    return true
+  }
+  for b in self.conversation_refs() {
+    if task_ref_id(b) != "" {
+      return true
+    }
+  }
+  for p in self.content {
+    match p {
+      ContentPart::Other("mini_app", _) => return true
+      ContentPart::Other("mac_app_item", block) => if decode_mac_app_item(block).is_some() { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
 /// Whether a SalixMessage is no message of the conversation's at all (hidden for what it is, not for only recording
 /// milestones): what `is_hidden_in_chat` hides but a milestone-only message.
 pub fn SalixMessage::is_runtime_hidden(self : SalixMessage) -> Bool {

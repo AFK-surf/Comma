@@ -1,0 +1,178 @@
+import "fs"
+import "ioerr"
+
+pub fn set_world(w : World) -> Unit { host_shim::set_world(w) }
+
+fn require_world() -> World {
+  match host_shim::world() {
+    Some(w) => w
+    None => panic("call station_sys::set_world(w) before filesystem access")
+  }
+}
+
+fn fs_code(e : ioerr::IoError) -> Int {
+  match e.kind {
+    ioerr::ErrorKind::NotFound | ioerr::ErrorKind::NotADirectory => -2
+    ioerr::ErrorKind::PermissionDenied | ioerr::ErrorKind::ReadOnlyFilesystem => -3
+    ioerr::ErrorKind::IsADirectory => -4
+    ioerr::ErrorKind::FilesystemLoop => -5
+    ioerr::ErrorKind::InvalidInput | ioerr::ErrorKind::FileTooLarge => -6
+    ioerr::ErrorKind::AlreadyExists => -7
+    ioerr::ErrorKind::Unsupported | ioerr::ErrorKind::CrossesDevices => -8
+    _ => if !fs::is_windows() && e.code == 6 { -5 } else { -1 }
+  }
+}
+
+fn checked[T](r : Result[T, ioerr::IoError]) -> Result[T, Int] {
+  match r { Ok(v) => Ok(v); Err(e) => Err(fs_code(e)) }
+}
+
+fn maybe[T, E](r : Result[T, E]) -> Option[T] {
+  match r { Ok(v) => Some(v); Err(_) => None }
+}
+
+struct FlockMap {
+  mut next_id : Int64
+  slots : Map[Int64, Mutex[fs::File]]
+}
+
+let FLOCKS : Mutex[FlockMap] = Mutex::new(FlockMap::{ next_id: 1L, slots: Map::new() })
+
+fn take_lock(path : String, create : Bool, nofollow : Bool, shared : Bool) -> FlockTryResult {
+  let w = require_world()
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: !shared, create, mode: 384, nofollow, nonblock: true }
+  let f = match fs::open(w, path, opts) {
+    Ok(v) => v
+    Err(e) => return if !create && fs_code(e) == -2 { FlockTryResult::Missing } else { FlockTryResult::Error }
+  }
+  if nofollow && regular(w, f).is_err() {
+    let _ = fs::close(w, f)
+    return FlockTryResult::Error
+  }
+  let locked = if shared { fs::try_lock_shared_whole(w, f) } else { fs::try_lock_whole(w, f) }
+  match locked {
+    Ok(true) => {
+      let id = FLOCKS.with_lock(fn(t) {
+        let id = t.next_id
+        t.next_id = id + 1L
+        t.slots.set(id, Mutex::new(f))
+        id
+      })
+      FlockTryResult::Acquired(FlockHandle::{ handle: id })
+    }
+    _ => {
+      let _ = fs::close(w, f)
+      if locked.is_ok() { FlockTryResult::Busy } else { FlockTryResult::Error }
+    }
+  }
+}
+
+pub fn flock_try(path : String) -> FlockResult {
+  match take_lock(path, true, false, false) {
+    FlockTryResult::Acquired(h) => FlockResult::Acquired(h)
+    FlockTryResult::Busy => FlockResult::Busy
+    _ => FlockResult::Error
+  }
+}
+
+pub fn flock_try_nofollow(path : String, create : Bool) -> FlockTryResult { take_lock(path, create, true, false) }
+
+pub fn FlockHandle::unlock(self : FlockHandle) -> Bool {
+  let slot = FLOCKS.with_lock(fn(t) {
+    let v = t.slots.get(self.handle)
+    t.slots.remove(self.handle)
+    v
+  })
+  match slot { Some(io) => close_io(io); None => false }
+}
+
+fn close_io(io : Mutex[fs::File]) -> Bool {
+  let w = require_world()
+  io.with_lock(fn(f) { fs::close(w, f).is_ok() })
+}
+
+// Use the opening World for all operations on the same stream.
+struct Stream {
+  world : World
+  file : fs::File
+}
+
+// A File has mutable state even on POSIX. Only its mutex may leave the
+// table lock. The slot stays reserved until the last borrower returns.
+struct FileSlot {
+  mut id : Int64
+  mut stream : Option[Mutex[Stream]]
+  mut writable : Bool
+  mut users : Int
+  mut removed : Bool
+  mut next_free : Int
+}
+
+struct StreamTable {
+  slots : Array[FileSlot]
+  mut free : Int
+}
+
+let STREAMS : Mutex[StreamTable] = Mutex::new(StreamTable::{ slots: [], free: -1 })
+
+// The low 31 bits index the slot. Increment the generation on reuse so a
+// stale handle can neither access nor close the next file in the slot.
+fn register_file(w : World, f : fs::File, writable : Bool) -> Int64 {
+  let stream = Some(Mutex::new(Stream::{ world: w, file: f }))
+  STREAMS.with_lock(fn(t) {
+    let index = t.free
+    if index < 0 {
+      let id = 2147483648L + t.slots.length().to_int64()
+      t.slots.push(FileSlot::{ id, stream, writable, users: 0, removed: false, next_free: -1 })
+      return id
+    }
+    let s = t.slots[index]
+    t.free = s.next_free
+    s.id = s.id + 2147483648L
+    s.stream = stream
+    s.writable = writable
+    s.removed = false
+    s.id
+  })
+}
+
+fn borrow_file(id : Int64, writable : Bool) -> Option[Mutex[Stream]] {
+  let index = (id & 2147483647L).to_int()
+  STREAMS.with_lock(fn(t) {
+    if index >= t.slots.length() { return None }
+    let s = t.slots[index]
+    if s.id != id || s.removed || s.writable != writable { return None }
+    s.users = s.users + 1
+    s.stream
+  })
+}
+
+enum Release {
+  Invalid
+  Pending
+  Last(Mutex[Stream])
+}
+
+fn release_file(id : Int64, writable : Bool, remove : Bool) -> Bool {
+  let index = (id & 2147483647L).to_int()
+  let result = STREAMS.with_lock(fn(t) {
+    if index >= t.slots.length() { return Release::Invalid }
+    let s = t.slots[index]
+    if s.id != id || s.writable != writable || (remove && s.removed) { return Release::Invalid }
+    if remove { s.removed = true } else { s.users = s.users - 1 }
+    if !s.removed || s.users > 0 { return Release::Pending }
+    let io = s.stream
+    s.stream = None
+    // Retire the slot instead of wrapping a generation.
+    if s.id <= 9223372036854775807L - 2147483648L {
+      s.next_free = t.free
+      t.free = index
+    }
+    match io { Some(v) => Release::Last(v); None => Release::Invalid }
+  })
+  match result {
+    Release::Invalid => false
+    Release::Pending => true
+    Release::Last(stream) => stream.with_lock(fn(s) { fs::close(s.world, s.file).is_ok() })
+  }
+}

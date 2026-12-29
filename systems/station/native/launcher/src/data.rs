@@ -40,6 +40,26 @@ pub fn data_dir(home: &Path, given: Option<PathBuf>) -> PathBuf {
     }
 }
 
+/// Read-only counterpart to `data_dir` for non-`run` CLI commands: resolves the active data directory without
+/// renaming `~/.ember`, creating symlinks, or modifying the filesystem.
+pub fn peek_data_dir(home: &Path, given: Option<PathBuf>) -> PathBuf {
+    let (new, old) = (home.join(DATA_DIR), home.join(FORMER_DATA_DIR));
+    match given {
+        Some(dir) if !dir.as_os_str().is_empty() && !same(&dir, &new) && !same(&dir, &old) => dir,
+        _ => {
+            let empty = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) && std::fs::read_dir(p).is_ok_and(|mut e| e.next().is_none());
+            let linked = std::fs::read_link(&old).is_ok_and(|to| same(&to, &new));
+            if exists(&new) && !empty(&new) {
+                new
+            } else if exists(&old) && !linked {
+                old
+            } else {
+                new
+            }
+        }
+    }
+}
+
 fn same(a: &Path, b: &Path) -> bool {
     a.components().eq(b.components())
 }
@@ -193,6 +213,32 @@ mod tests {
         assert!(home.join(".comma-station/config.json").exists());
         assert_eq!(std::fs::read_link(home.join(".ember")).unwrap(), home.join(".comma-station"));
         assert_eq!(data_dir(&home, None), home.join(".comma-station"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn peek_data_dir_reads_ember_without_moving_it() {
+        let home = temp("peek");
+        assert_eq!(peek_data_dir(&home, Some("/elsewhere".into())), PathBuf::from("/elsewhere"));
+        assert_eq!(peek_data_dir(&home, Some(PathBuf::new())), home.join(".comma-station"));
+        assert_eq!(peek_data_dir(&home, None), home.join(".comma-station"));
+
+        std::fs::create_dir_all(home.join(".ember")).unwrap();
+        std::fs::write(home.join(".ember/config.json"), r#"{"engine":"node"}"#).unwrap();
+        assert_eq!(peek_data_dir(&home, None), home.join(".ember"));
+        assert_eq!(peek_data_dir(&home, Some(home.join(".ember"))), home.join(".ember"));
+        let meta = std::fs::symlink_metadata(home.join(".ember")).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink(), ".ember must remain a real directory");
+        assert!(!home.join(".comma-station").exists(), ".comma-station must not be created");
+
+        // An empty .comma-station still prefers existing .ember without deleting the empty directory.
+        std::fs::create_dir_all(home.join(".comma-station")).unwrap();
+        assert_eq!(peek_data_dir(&home, None), home.join(".ember"));
+        assert!(home.join(".comma-station").is_dir());
+
+        // Non-empty .comma-station takes precedence.
+        std::fs::write(home.join(".comma-station/config.json"), "{}").unwrap();
+        assert_eq!(peek_data_dir(&home, None), home.join(".comma-station"));
         std::fs::remove_dir_all(&home).unwrap();
     }
 

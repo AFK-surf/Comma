@@ -1,0 +1,1809 @@
+// Pure Pion CIR v1 (Compact Instruction Representation v1) static validator,
+// fuel-bounded reactive VM (`CIR_MAX_FUEL = 4096`), handler executor, and
+// safe paint/SVG/URL/key guards.
+//
+// Byte-level parity with `clients/packages/chat-contract/src/dynamic-ui/cirVm.ts`.
+
+import "comma_protocol"
+import "json"
+import "signals"
+
+pub let CIR_FORMAT : String = "cir/1"
+pub let CIR_VERSION : Int64 = 6L
+pub let CIR_MAX_FUEL : Int = 4096
+pub let CIR_MAX_NODES : Int = 500
+pub let CIR_MAX_DEPTH : Int = 20
+pub let CIR_MAX_LIST_ITEMS : Int = 256
+pub let CIR_MAX_SVG_SHAPES : Int = 64
+pub let CIR_MAX_STATE_KEYS : Int = 128
+pub let CIR_MAX_STATE_BYTES : Int = 32768
+pub let CIR_MAX_CONSTS_DATA_BYTES : Int = 131072
+pub let CIR_MAX_RENDERED_NODES : Int = 2048
+pub let CIR_MAX_EXPRS : Int = 1024
+pub let CIR_MAX_EXPR_DEPTH : Int = 24
+pub let CIR_MAX_HANDLERS : Int = 256
+pub let CIR_MAX_HANDLER_OPS : Int = 32
+pub let CIR_MAX_CONSTS : Int = 1024
+pub let CIR_MAX_CONCAT_CHARS : Int = 16384
+
+pub struct CirEnv {
+  pub size : ViewSize
+  pub now_ms : Int64
+  pub state : Array[(String, json::Json)]
+  pub item : json::Json
+  pub index : Int
+  pub event_value : json::Json
+}
+
+pub struct CirEvalResult {
+  pub value : json::Json
+  pub fuel_used : Int
+  pub exhausted : Bool
+}
+
+pub struct CirHandlerOutcome {
+  pub next_state : Array[(String, json::Json)]
+  pub state_changed : Bool
+  pub copied : Option[String]
+  pub request : Option[String]
+  pub open_url : Option[String]
+  pub expand : Bool
+  pub fuel_used : Int
+  pub exhausted : Bool
+}
+
+pub fn cir_is_forbidden_key(k : String) -> Bool {
+  k == "__proto__" || k == "constructor" || k == "prototype"
+}
+
+pub fn cir_valid_state_key(key : String) -> Bool {
+  if cir_is_forbidden_key(key) { return false }
+  duv_valid_state_key(key)
+}
+
+fn cir_get_bool(j : json::Json, k : String) -> Option[Bool] {
+  match j.get(k) {
+    Some(json::Json::Bool(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn cir_ascii_lower(s : String) -> String {
+  let lo = "abcdefghijklmnopqrstuvwxyz"
+  let sb = StringBuilder::new()
+  let n = s.length()
+  for i in 0..<n {
+    let c = s.code_unit_at(i).to_int()
+    if c >= 65 && c <= 90 {
+      let idx = c - 65
+      sb.write_string(lo.slice(idx, idx + 1).to_string())
+    } else {
+      sb.write_string(s.slice(i, i + 1).to_string())
+    }
+  }
+  sb.to_string()
+}
+
+fn cir_ascii_upper(s : String) -> String {
+  let hi = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  let sb = StringBuilder::new()
+  let n = s.length()
+  for i in 0..<n {
+    let c = s.code_unit_at(i).to_int()
+    if c >= 97 && c <= 122 {
+      let idx = c - 97
+      sb.write_string(hi.slice(idx, idx + 1).to_string())
+    } else {
+      sb.write_string(s.slice(i, i + 1).to_string())
+    }
+  }
+  sb.to_string()
+}
+
+fn cir_is_hex_digit(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+pub fn cir_is_safe_paint(paint : String) -> Bool {
+  let n = paint.length()
+  if n == 0 || n > 32 { return false }
+  let lo = cir_ascii_lower(paint)
+  if lo.contains("url(") || lo.contains("script") || lo.contains("expression") {
+    return false
+  }
+  for tok in ["none", "neutral", "muted", "brand", "info", "success", "warning", "error", "fg", "fg-primary", "fg-secondary", "fg-muted", "fg-tertiary", "bg", "bg-primary", "bg-secondary", "accent"] {
+    if paint == tok { return true }
+  }
+  if paint.starts_with("#") && (n == 7 || n == 9) {
+    for i in 1..<n {
+      if !cir_is_hex_digit(paint.code_unit_at(i).to_int()) { return false }
+    }
+    return true
+  }
+  false
+}
+
+fn cir_decode_utf8(s : String, i : Int, n : Int) -> (Int, Int) {
+  let b0 = s.code_unit_at(i)
+  if b0 < 0x80 { return (b0, 1) }
+  if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n {
+    let b1 = s.code_unit_at(i + 1)
+    if b1 >= 0x80 && b1 <= 0xBF {
+      return (((b0 & 0x1F) << 6) | (b1 & 0x3F), 2)
+    }
+  } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n {
+    let b1 = s.code_unit_at(i + 1)
+    let b2 = s.code_unit_at(i + 2)
+    if b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF {
+      return (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), 3)
+    }
+  } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n {
+    let b1 = s.code_unit_at(i + 1)
+    let b2 = s.code_unit_at(i + 2)
+    let b3 = s.code_unit_at(i + 3)
+    if b1 >= 0x80 && b1 <= 0xBF && b2 >= 0x80 && b2 <= 0xBF && b3 >= 0x80 && b3 <= 0xBF {
+      return (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), 4)
+    }
+  }
+  (0xFFFD, 1)
+}
+
+fn cir_write_utf8(sb : StringBuilder, cp : Int) -> Unit {
+  if cp < 0x80 {
+    sb.write_byte(cp.to_byte())
+  } else if cp < 0x800 {
+    sb.write_byte((0xC0 | (cp >> 6)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    sb.write_byte((0xE0 | (cp >> 12)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    sb.write_byte((0xF0 | (cp >> 18)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+fn cir_unicode_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let (cp, w) = cir_decode_utf8(s, i, n)
+    if cp >= 97 && cp <= 122 {
+      cir_write_utf8(sb, cp - 32)
+    } else if cp == 0x00DF {
+      sb.write_string("SS")
+    } else if cp == 0x0131 {
+      sb.write_char('I')
+    } else if cp >= 0x00E0 && cp <= 0x00F6 {
+      cir_write_utf8(sb, cp - 32)
+    } else if cp >= 0x00F8 && cp <= 0x00FE {
+      cir_write_utf8(sb, cp - 32)
+    } else if cp == 0x00FF {
+      cir_write_utf8(sb, 0x0178)
+    } else if cp >= 0x0101 && cp <= 0x012F && (cp & 1) == 1 {
+      cir_write_utf8(sb, cp - 1)
+    } else if cp >= 0x0133 && cp <= 0x0137 && (cp & 1) == 1 {
+      cir_write_utf8(sb, cp - 1)
+    } else if cp >= 0x013A && cp <= 0x0148 && (cp & 1) == 0 {
+      cir_write_utf8(sb, cp - 1)
+    } else if cp >= 0x014B && cp <= 0x0177 && (cp & 1) == 1 {
+      cir_write_utf8(sb, cp - 1)
+    } else if cp >= 0x017A && cp <= 0x017E && (cp & 1) == 0 {
+      cir_write_utf8(sb, cp - 1)
+    } else if cp == 0x017F {
+      sb.write_char('S')
+    } else if cp >= 0x03B1 && cp <= 0x03CB && cp != 0x03C2 {
+      cir_write_utf8(sb, cp - 32)
+    } else if cp == 0x03C2 {
+      cir_write_utf8(sb, 0x03A3)
+    } else if cp >= 0x0430 && cp <= 0x044F {
+      cir_write_utf8(sb, cp - 32)
+    } else if cp >= 0x0450 && cp <= 0x045F {
+      cir_write_utf8(sb, cp - 80)
+    } else {
+      for j in 0..<w { sb.write_byte(s.code_unit_at(i + j).to_byte()) }
+    }
+    i = i + w
+  }
+  sb.to_string()
+}
+
+fn cir_unicode_trim(s : String) -> String {
+  comma_protocol::trim_es_whitespace(s)
+}
+
+pub fn cir_is_safe_media_src(src : String) -> Bool {
+  let n = src.length()
+  if n == 0 || n > 2048 { return false }
+  if src.starts_with("https://") {
+    return comma_app_state::dynamic_ui_link_ok(src)
+  }
+  if src.contains("..") || src.contains("%") || src.contains("\\") || src.contains(" ") { return false }
+  if src.starts_with("cas:") && n >= 8 && n <= 260 {
+    for i in 4..<n {
+      let c = src.code_unit_at(i).to_int()
+      let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 47 || c == 95
+      if !ok { return false }
+    }
+    return true
+  }
+  if src.starts_with("/cas/") || src.starts_with("/blobs/") || src.starts_with("/media/") {
+    for i in 1..<n {
+      let c = src.code_unit_at(i).to_int()
+      let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 47 || c == 95
+      if !ok { return false }
+    }
+    return true
+  }
+  comma_app_state::dynamic_ui_link_ok(src)
+}
+
+fn cir_is_safe_dasharray(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 || n > 64 { return false }
+  for i in 0..<n {
+    let c = s.code_unit_at(i).to_int()
+    let ok = (c >= 48 && c <= 57) || c == 46 || c == 44 || c == 32
+    if !ok { return false }
+  }
+  true
+}
+
+fn cir_is_safe_svg_transform(s : String) -> Bool {
+  let n = s.length()
+  if n == 0 || n > 128 { return false }
+  let lo = cir_ascii_lower(s)
+  if lo.contains("url(") || lo.contains("script") || lo.contains("expression") || s.contains("\"") || s.contains("<") || s.contains(">") {
+    return false
+  }
+  // Only allow translate/scale/rotate with numeric/punctuation chars
+  for i in 0..<n {
+    let c = s.code_unit_at(i).to_int()
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 40 || c == 41 || c == 44 || c == 45 || c == 46 || c == 32
+    if !ok { return false }
+  }
+  lo.starts_with("translate(") || lo.starts_with("scale(") || lo.starts_with("rotate(")
+}
+
+fn cir_is_finite_json_num(v : Option[json::Json]) -> Bool {
+  match v {
+    Some(json::Json::Int(_)) => true
+    Some(json::Json::Float(d)) => duv_is_finite(d)
+    Some(json::Json::BigNum(s)) => duv_is_finite(cir_bignum_to_double(s))
+    _ => false
+  }
+}
+
+fn cir_is_safe_svg_path(d : String) -> Bool {
+  let n = d.length()
+  if n == 0 || n > 4000 { return false }
+  for i in 0..<n {
+    let c = d.code_unit_at(i).to_int()
+    let ok = (c >= 48 && c <= 57) || c == 32 || c == 9 || c == 10 || c == 13 || c == 43 || c == 44 || c == 45 || c == 46 ||
+      c == 77 || c == 109 || c == 76 || c == 108 || c == 72 || c == 104 || c == 86 || c == 118 ||
+      c == 67 || c == 99 || c == 83 || c == 115 || c == 81 || c == 113 || c == 84 || c == 116 ||
+      c == 65 || c == 97 || c == 90 || c == 122 || c == 69 || c == 101
+    if !ok { return false }
+  }
+  true
+}
+
+fn cir_is_safe_svg_points(pts : String) -> Bool {
+  let n = pts.length()
+  if n == 0 || n > 4000 { return false }
+  for i in 0..<n {
+    let c = pts.code_unit_at(i).to_int()
+    let ok = (c >= 48 && c <= 57) || c == 32 || c == 9 || c == 10 || c == 13 || c == 43 || c == 44 || c == 45 || c == 46 || c == 69 || c == 101
+    if !ok { return false }
+  }
+  true
+}
+
+pub fn cir_is_safe_svg_shape(shape : json::Json, budget : signals::Ref[Int], depth : Int) -> Bool {
+  if depth > 6 { return false }
+  budget.v = budget.v + 1
+  if budget.v > CIR_MAX_SVG_SHAPES { return false }
+  let kind = match shape.get_str("type") { Some(k) => k; None => return false }
+  let lo = cir_ascii_lower(kind)
+  if lo == "foreignobject" || lo == "script" || lo == "image" || lo == "use" {
+    return false
+  }
+  for pk in ["fill", "stroke", "darkFill", "darkStroke"] {
+    match shape.get(pk) {
+      Some(json::Json::Str(p)) => if !cir_is_safe_paint(p) { return false }
+      Some(_) => return false
+      None => ()
+    }
+  }
+  match shape.get("fillRule") {
+    Some(json::Json::Str(fr)) => if fr != "nonzero" && fr != "evenodd" { return false }
+    Some(_) => return false
+    None => ()
+  }
+  match shape.get("strokeWidth") {
+    Some(sw) => if !cir_is_finite_json_num(Some(sw)) { return false } else { let v = cir_to_num(sw); if v < 0.0 || v > 64.0 { return false } }
+    None => ()
+  }
+  match shape.get("strokeDasharray") {
+    Some(json::Json::Str(da)) => if !cir_is_safe_dasharray(da) { return false }
+    Some(_) => return false
+    None => ()
+  }
+  match shape.get("strokeLinecap") {
+    Some(json::Json::Str(lc)) => if lc != "butt" && lc != "round" && lc != "square" { return false }
+    Some(_) => return false
+    None => ()
+  }
+  match shape.get("strokeLinejoin") {
+    Some(json::Json::Str(lj)) => if lj != "miter" && lj != "round" && lj != "bevel" { return false }
+    Some(_) => return false
+    None => ()
+  }
+  match shape.get("opacity") {
+    Some(op) => if !cir_is_finite_json_num(Some(op)) { return false } else { let v = cir_to_num(op); if v < 0.0 || v > 1.0 { return false } }
+    None => ()
+  }
+  if kind == "G" {
+    match shape.get("transform") {
+      Some(json::Json::Str(tr)) => if !cir_is_safe_svg_transform(tr) { return false }
+      Some(_) => return false
+      None => ()
+    }
+    match shape.get("children") {
+      Some(json::Json::Array(xs)) => {
+        for c in xs {
+          if !cir_is_safe_svg_shape(c, budget, depth + 1) { return false }
+        }
+        return true
+      }
+      _ => return false
+    }
+  }
+  if kind == "Path" {
+    match shape.get_str("d") { Some(d) => cir_is_safe_svg_path(d); None => false }
+  } else if kind == "Circle" {
+    cir_is_finite_json_num(shape.get("cx")) && cir_is_finite_json_num(shape.get("cy")) && cir_is_finite_json_num(shape.get("r")) && cir_to_num(shape.get("r").unwrap_or(json::Json::Int(0L))) >= 0.0
+  } else if kind == "Rect" {
+    let ok_dims = cir_is_finite_json_num(shape.get("x")) && cir_is_finite_json_num(shape.get("y")) &&
+      cir_is_finite_json_num(shape.get("width")) && cir_is_finite_json_num(shape.get("height")) &&
+      cir_to_num(shape.get("width").unwrap_or(json::Json::Int(0L))) >= 0.0 &&
+      cir_to_num(shape.get("height").unwrap_or(json::Json::Int(0L))) >= 0.0
+    let ok_rx = match shape.get("rx") {
+      Some(v) => cir_is_finite_json_num(Some(v)) && cir_to_num(v) >= 0.0
+      None => true
+    }
+    let ok_ry = match shape.get("ry") {
+      Some(v) => cir_is_finite_json_num(Some(v)) && cir_to_num(v) >= 0.0
+      None => true
+    }
+    ok_dims && ok_rx && ok_ry
+  } else if kind == "Line" {
+    cir_is_finite_json_num(shape.get("x1")) && cir_is_finite_json_num(shape.get("y1")) && cir_is_finite_json_num(shape.get("x2")) && cir_is_finite_json_num(shape.get("y2"))
+  } else if kind == "Polyline" || kind == "Polygon" {
+    match shape.get_str("points") { Some(p) => cir_is_safe_svg_points(p); None => false }
+  } else if kind == "Text" {
+    let ok_xy = cir_is_finite_json_num(shape.get("x")) && cir_is_finite_json_num(shape.get("y"))
+    let ok_sz = match shape.get("size") {
+      Some(v) => cir_is_finite_json_num(Some(v)) && cir_to_num(v) >= 0.0
+      None => true
+    }
+    ok_xy && ok_sz && (match shape.get_str("text") { Some(t) => t.length() <= 200; None => false })
+  } else {
+    false
+  }
+}
+
+pub fn cir_is_payload(doc : json::Json) -> Bool {
+  doc.get_str("format") == Some(CIR_FORMAT) && doc.get_i64("version") == Some(CIR_VERSION) &&
+  doc.get("nodes") is Some(json::Json::Array(_)) && doc.get_i64("root") is Some(_)
+}
+
+fn cir_valid_node_kind(k : String) -> Bool {
+  for name in ["Surface", "Inset", "Stack", "Row", "Grid", "Divider", "Match", "Text", "Metric", "Badge", "Progress", "Gauge", "Kv", "Table", "List", "Item", "Chart", "RangeBar", "Clock", "Svg", "Media", "LinkCard", "Diff", "Tabs", "Tab", "Collapse", "Slider", "Stepper", "Segmented", "Toggle", "Input", "Button"] {
+    if k == name { return true }
+  }
+  false
+}
+
+fn cir_check_expr_acyclic(expr : json::Json, current_idx : Int, expr_len : Int, depth : Int) -> Bool {
+  if depth > CIR_MAX_EXPR_DEPTH { return false }
+  match expr {
+    json::Json::Array(xs) => {
+      if xs.length() == 0 { return false }
+      let op = match xs[0] { json::Json::Str(s) => s; _ => return false }
+      if op == "ref" {
+        if xs.length() < 2 { return false }
+        let target = match xs[1] { json::Json::Int(i) => i.to_int(); _ => return false }
+        if target < 0 || target >= expr_len { return false }
+        if current_idx >= 0 && target >= current_idx { return false }
+        return true
+      }
+      if op == "state" || op == "hasState" || op == "data" {
+        for i in 1..<xs.length() {
+          match xs[i] { json::Json::Str(k) => if cir_is_forbidden_key(k) { return false }; _ => () }
+        }
+      }
+      for i in 1..<xs.length() {
+        match xs[i] {
+          json::Json::Array(_) => if !cir_check_expr_acyclic(xs[i], current_idx, expr_len, depth + 1) { return false }
+          json::Json::Int(t) if i == 2 && (op == "filter" || op == "map" || op == "sortBy") => {
+            let ti = t.to_int()
+            if ti < 0 || ti >= expr_len || (current_idx >= 0 && ti >= current_idx) { return false }
+          }
+          _ => ()
+        }
+      }
+      true
+    }
+    _ => true
+  }
+}
+
+fn cir_check_expr_ref(ref_v : json::Json, expr_len : Int) -> Bool {
+  match ref_v {
+    json::Json::Int(i) => { let t = i.to_int(); t >= 0 && t < expr_len }
+    json::Json::Array(_) => cir_check_expr_acyclic(ref_v, -1, expr_len, 0)
+    _ => true
+  }
+}
+
+fn cir_check_prop_exprs(v : json::Json, expr_len : Int, depth : Int) -> Bool {
+  if depth > 8 { return false }
+  match v {
+    json::Json::Array(xs) => {
+      for el in xs { if !cir_check_prop_exprs(el, expr_len, depth + 1) { return false } }
+      true
+    }
+    _ => match v.as_obj() {
+      Some(o) => {
+        match v.get("$expr") {
+          Some(er) => return cir_check_expr_ref(er, expr_len)
+          None => ()
+        }
+        for e in o.entries() {
+          if !cir_check_prop_exprs(e.1, expr_len, depth + 1) { return false }
+        }
+        true
+      }
+      None => true
+    }
+  }
+}
+
+fn cir_walk_node(nodes : Array[json::Json], idx : Int, depth : Int, count : signals::Ref[Int], stack : Array[Int], expr_len : Int, in_each : Bool) -> Bool {
+  if depth > CIR_MAX_DEPTH || idx < 0 || idx >= nodes.length() { return false }
+  for s in stack { if s == idx { return false } }
+  count.v = count.v + 1
+  if count.v > CIR_MAX_NODES { return false }
+  let node = nodes[idx]
+  let kind = match node.get_str("type") { Some(k) => k; None => return false }
+  if !cir_valid_node_kind(kind) { return false }
+  match node.get("when") {
+    Some(w) => if !cir_check_expr_ref(w, expr_len) { return false }
+    None => ()
+  }
+  match node.get("props") {
+    Some(p) => {
+      match p.get("bind") {
+        Some(json::Json::Str(bk)) => if !cir_valid_state_key(bk) { return false }
+        Some(_) => return false
+        None => ()
+      }
+      if !cir_check_prop_exprs(p, expr_len, 0) { return false }
+      if kind == "Media" {
+        match p.get("src") {
+          Some(json::Json::Str(s)) => if !cir_is_safe_media_src(s) { return false }
+          Some(_) => return false
+          None => ()
+        }
+      }
+      if kind == "LinkCard" {
+        match p.get("favicon") {
+          Some(json::Json::Str(s)) => if !comma_app_state::dynamic_ui_link_ok(s) { return false }
+          Some(_) => return false
+          None => ()
+        }
+        match p.get("ogImage") {
+          Some(json::Json::Str(s)) => if !comma_app_state::dynamic_ui_link_ok(s) { return false }
+          Some(_) => return false
+          None => ()
+        }
+      }
+      if kind == "Diff" {
+        if !(p.get("beforeNode") is None) || !(p.get("afterNode") is None) { return false }
+      }
+    }
+    None => ()
+  }
+  if kind == "Diff" {
+    if !(node.get("beforeNode") is None) || !(node.get("afterNode") is None) { return false }
+  }
+  if kind == "Svg" {
+    match node.get("props") {
+      Some(p) => {
+        match p.get("viewBox") {
+          Some(json::Json::Str(vb)) => if duv_svg_box(vb) is None { return false }
+          Some(_) => return false
+          None => ()
+        }
+        match p.get("shapes") {
+          Some(json::Json::Array(xs)) => {
+            let b = signals::ref_new(0)
+            for sh in xs {
+              if !cir_is_safe_svg_shape(sh, b, 0) { return false }
+            }
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+  }
+  stack.push(idx)
+  match node.get("children") {
+    Some(json::Json::Array(xs)) => {
+      for c in xs {
+        let ci = match c { json::Json::Int(i) => i.to_int(); _ => { let _ = stack.pop(); return false } }
+        if !cir_walk_node(nodes, ci, depth + 1, count, stack, expr_len, in_each) { let _ = stack.pop(); return false }
+      }
+    }
+    _ => ()
+  }
+  match node.get("each") {
+    Some(each_obj) => {
+      if in_each { let _ = stack.pop(); return false }
+      match each_obj.get("listExpr") {
+        Some(le) => if !cir_check_expr_ref(le, expr_len) { let _ = stack.pop(); return false }
+        None => ()
+      }
+      let ti = match each_obj.get_i64("templateNode") { Some(i) => i.to_int(); None => { let _ = stack.pop(); return false } }
+      if !cir_walk_node(nodes, ti, depth + 1, count, stack, expr_len, true) { let _ = stack.pop(); return false }
+    }
+    None => ()
+  }
+  match node.get("cases") {
+    Some(cases) => match cases.as_obj() {
+      Some(o) => {
+        for e in o.entries() {
+          match e.1 {
+            json::Json::Int(i) => if !cir_walk_node(nodes, i.to_int(), depth + 1, count, stack, expr_len, in_each) { let _ = stack.pop(); return false }
+            json::Json::Array(xs) => {
+              for x in xs {
+                let xi = match x { json::Json::Int(i) => i.to_int(); _ => { let _ = stack.pop(); return false } }
+                if !cir_walk_node(nodes, xi, depth + 1, count, stack, expr_len, in_each) { let _ = stack.pop(); return false }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  let _ = stack.pop()
+  true
+}
+
+///|
+/// Static validator for a CIR v1 payload. Returns `Ok(node_count)` or `Err(reason)`.
+pub fn cir_validate(doc : json::Json) -> Result[Int, String] {
+  if !cir_is_payload(doc) { return Err("Invalid CIR v1 payload header") }
+  if doc.get_str("summary") is None { return Err("CIR payload missing summary") }
+  match doc.get("clock") {
+    Some(json::Json::Str(c)) => if c != "none" && c != "1m" && c != "1s" { return Err("Invalid CIR clock") }
+    Some(_) => return Err("Invalid CIR clock")
+    None => ()
+  }
+  let consts = match doc.get("consts") { Some(json::Json::Array(xs)) => xs; _ => return Err("Invalid consts") }
+  if consts.length() > CIR_MAX_CONSTS { return Err("Consts exceeds budget") }
+  let exprs = match doc.get("exprs") { Some(json::Json::Array(xs)) => xs; _ => return Err("Invalid exprs") }
+  if exprs.length() > CIR_MAX_EXPRS { return Err("Exprs exceeds budget") }
+  let handlers = match doc.get("handlers") { Some(json::Json::Array(xs)) => xs; _ => return Err("Invalid handlers") }
+  if handlers.length() > CIR_MAX_HANDLERS { return Err("Handlers exceeds budget") }
+  let nodes = match doc.get("nodes") { Some(json::Json::Array(xs)) => xs; _ => return Err("Invalid nodes") }
+  if nodes.length() == 0 || nodes.length() > CIR_MAX_NODES { return Err("Nodes exceeds budget") }
+  let root = match doc.get_i64("root") { Some(i) => i.to_int(); None => return Err("Invalid root") }
+  if root < 0 || root >= nodes.length() { return Err("Root out of bounds") }
+  let data_v = match doc.get("data") {
+    Some(d) => { if d.as_obj() is None { return Err("Data must be object") }; d }
+    None => return Err("Missing data")
+  }
+  let c_bytes = match json::stringify(json::Json::Array(consts)) { Ok(s) => s.to_bytes().length(); Err(_) => CIR_MAX_CONSTS_DATA_BYTES + 1 }
+  let d_bytes = match json::stringify(data_v) { Ok(s) => s.to_bytes().length(); Err(_) => CIR_MAX_CONSTS_DATA_BYTES + 1 }
+  if c_bytes + d_bytes > CIR_MAX_CONSTS_DATA_BYTES { return Err("Consts/data exceeds byte budget") }
+  match doc.get("state") {
+    Some(st) => match st.as_obj() {
+      Some(o) => {
+        if o.entries().length() > CIR_MAX_STATE_KEYS { return Err("State exceeds key budget") }
+        for e in o.entries() {
+          if !cir_valid_state_key(e.0) { return Err("Invalid CIR state key") }
+        }
+        match json::stringify(st) {
+          Ok(ss) => if ss.to_bytes().length() > CIR_MAX_STATE_BYTES { return Err("State exceeds 32 KiB budget") }
+          Err(_) => return Err("State not serializable")
+        }
+      }
+      None => return Err("State must be object")
+    }
+    None => return Err("Missing state")
+  }
+  for i, ex in exprs {
+    if !cir_check_expr_acyclic(ex, i, exprs.length(), 0) {
+      return Err("CIR expression invalid or cyclic")
+    }
+  }
+  for h in handlers {
+    match h {
+      json::Json::Array(ops) => {
+        if ops.length() > CIR_MAX_HANDLER_OPS { return Err("Handler exceeds op budget") }
+        for op in ops {
+          match op {
+            json::Json::Array(parts) if parts.length() > 0 => {
+              let op_name = match parts[0] {
+                json::Json::Str(name) => name
+                _ => return Err("Invalid handler op")
+              }
+              if op_name == "set" || op_name == "toggle" || op_name == "inc" {
+                if parts.length() < 2 { return Err("Handler op missing key") }
+                match parts[1] {
+                  json::Json::Str(k) if cir_valid_state_key(k) => ()
+                  _ => return Err("Handler targets invalid state key")
+                }
+              }
+              let start_arg = if op_name == "set" || op_name == "inc" { 2 } else { 1 }
+              for ai in start_arg..<parts.length() {
+                if !cir_check_expr_ref(parts[ai], exprs.length()) {
+                  return Err("Handler expr invalid")
+                }
+              }
+            }
+            _ => return Err("Invalid handler op")
+          }
+        }
+      }
+      _ => return Err("Invalid handler")
+    }
+  }
+  let count = signals::ref_new(0)
+  let stack : Array[Int] = []
+  if !cir_walk_node(nodes, root, 0, count, stack, exprs.length(), false) {
+    return Err("CIR tree invalid or exceeds budget")
+  }
+  Ok(count.v)
+}
+
+// --- Value conversions & helpers ---------------------------------------------------------------------------------
+
+pub fn cir_clean_num(n : Double) -> Double {
+  if !duv_is_finite(n) { return 0.0 }
+  let r = n.round()
+  if n == r && n.abs() < 9.0e15 {
+    return if n == 0.0 { 0.0 } else { n }
+  }
+  let c = if n.abs() < 1.0e12 { duv_sig12(n) } else { n }
+  if c == 0.0 { 0.0 } else { c }
+}
+
+fn cir_num_json(d : Double) -> json::Json {
+  let c = cir_clean_num(d)
+  let r = c.round()
+  if c == r && r < 9.0e15 && r > -9.0e15 {
+    json::Json::Int(r.to_int64())
+  } else {
+    json::Json::Float(c)
+  }
+}
+
+fn cir_bignum_to_double(s : String) -> Double {
+  let with_dot = if s.contains(".") || s.contains("e") || s.contains("E") { s } else { s + ".0" }
+  match json::parse(with_dot) {
+    Ok(json::Json::Float(dv)) if duv_is_finite(dv) => dv
+    Ok(json::Json::Int(iv)) => iv.to_double()
+    _ => 0.0
+  }
+}
+
+fn cir_parse_strict_dec_str(raw : String) -> Double {
+  let t = raw.trim().to_string()
+  let n = t.length()
+  if n == 0 { return 0.0 }
+  let mut i = 0
+  let mut neg = false
+  let first = t.code_unit_at(0).to_int()
+  if first == 43 { i = 1 } else if first == 45 { neg = true; i = 1 }
+  if i >= n { return 0.0 }
+  // Reject 0x / hex or non-decimal prefixes; strip leading zeros before integer digits
+  let mut start = i
+  while start + 1 < n && t.code_unit_at(start).to_int() == 48 {
+    let nxt = t.code_unit_at(start + 1).to_int()
+    if nxt >= 48 && nxt <= 57 { start = start + 1 } else { break }
+  }
+  let mut body = t.slice(start, n).to_string()
+  if body.starts_with(".") { body = "0" + body }
+  if body.ends_with(".") { body = body + "0" }
+  body = body.replace(".e", ".0e").replace(".E", ".0E")
+  // Verify only decimal number chars
+  for j in 0..<body.length() {
+    let c = body.code_unit_at(j).to_int()
+    let ok = (c >= 48 && c <= 57) || c == 46 || c == 101 || c == 69 || c == 43 || c == 45
+    if !ok { return 0.0 }
+  }
+  let norm = (if neg { "-" } else { "" }) + body
+  match json::parse(norm) {
+    Ok(json::Json::Int(iv)) => iv.to_double()
+    Ok(json::Json::Float(dv)) if duv_is_finite(dv) => dv
+    Ok(json::Json::BigNum(bs)) => cir_bignum_to_double(bs)
+    _ => 0.0
+  }
+}
+
+pub fn cir_to_num(v : json::Json) -> Double {
+  match v {
+    json::Json::Int(i) => i.to_double()
+    json::Json::Float(d) => if duv_is_finite(d) { d } else { 0.0 }
+    json::Json::BigNum(s) => cir_bignum_to_double(s)
+    json::Json::Bool(b) => if b { 1.0 } else { 0.0 }
+    json::Json::Str(s) => cir_parse_strict_dec_str(s)
+    _ => 0.0
+  }
+}
+
+pub fn cir_to_bool(v : json::Json) -> Bool {
+  match v {
+    json::Json::Null => false
+    json::Json::Bool(b) => b
+    json::Json::Int(i) => i != 0L
+    json::Json::Float(d) => duv_is_finite(d) && d != 0.0
+    json::Json::BigNum(s) => { let d = cir_bignum_to_double(s); duv_is_finite(d) && d != 0.0 }
+    json::Json::Str(s) => s.length() > 0
+    json::Json::Array(xs) => xs.length() > 0
+    _ => match v.as_obj() { Some(o) => o.entries().length() > 0; None => false }
+  }
+}
+
+pub fn cir_to_str(v : json::Json) -> String {
+  match v {
+    json::Json::Null => ""
+    json::Json::Bool(b) => if b { "true" } else { "false" }
+    json::Json::Int(i) => i.to_string()
+    json::Json::Float(d) => duv_format_double(d)
+    json::Json::BigNum(s) => duv_format_double(cir_bignum_to_double(s))
+    json::Json::Str(s) => s
+    _ => ""
+  }
+}
+
+fn cir_deep_eq_d(a : json::Json, b : json::Json, depth : Int) -> Bool {
+  if depth > 16 { return false }
+  match (a, b) {
+    (json::Json::Null, json::Json::Null) => true
+    (json::Json::Bool(x), json::Json::Bool(y)) => x == y
+    (json::Json::Int(x), json::Json::Int(y)) => x == y
+    (json::Json::Float(x), json::Json::Float(y)) => x == y
+    (json::Json::Int(x), json::Json::Float(y)) => x.to_double() == y
+    (json::Json::Float(x), json::Json::Int(y)) => x == y.to_double()
+    (json::Json::BigNum(x), json::Json::BigNum(y)) => cir_bignum_to_double(x) == cir_bignum_to_double(y)
+    (json::Json::BigNum(x), json::Json::Float(y)) => cir_bignum_to_double(x) == y
+    (json::Json::Float(x), json::Json::BigNum(y)) => x == cir_bignum_to_double(y)
+    (json::Json::BigNum(x), json::Json::Int(y)) => cir_bignum_to_double(x) == y.to_double()
+    (json::Json::Int(x), json::Json::BigNum(y)) => x.to_double() == cir_bignum_to_double(y)
+    (json::Json::Str(x), json::Json::Str(y)) => x == y
+    (json::Json::Array(xs), json::Json::Array(ys)) => {
+      if xs.length() != ys.length() { return false }
+      for i in 0..<xs.length() {
+        if !cir_deep_eq_d(xs[i], ys[i], depth + 1) { return false }
+      }
+      true
+    }
+    _ => match (a.as_obj(), b.as_obj()) {
+      (Some(oa), Some(ob)) => {
+        let ea = oa.entries()
+        let eb = ob.entries()
+        if ea.length() != eb.length() { return false }
+        for pair in ea {
+          match b.get(pair.0) {
+            Some(bv) => if !cir_deep_eq_d(pair.1, bv, depth + 1) { return false }
+            None => return false
+          }
+        }
+        true
+      }
+      _ => false
+    }
+  }
+}
+
+pub fn cir_deep_eq(a : json::Json, b : json::Json) -> Bool {
+  cir_deep_eq_d(a, b, 0)
+}
+
+fn cir_compare(a : json::Json, b : json::Json) -> Int {
+  if cir_deep_eq(a, b) { return 0 }
+  match (a, b) {
+    (json::Json::Null, _) => -1
+    (_, json::Json::Null) => 1
+    (json::Json::Int(x), json::Json::Int(y)) => if x < y { -1 } else if x > y { 1 } else { 0 }
+    (json::Json::Float(x), json::Json::Float(y)) => if x < y { -1 } else if x > y { 1 } else { 0 }
+    (json::Json::Int(x), json::Json::Float(y)) => { let xd = x.to_double(); if xd < y { -1 } else if xd > y { 1 } else { 0 } }
+    (json::Json::Float(x), json::Json::Int(y)) => { let yd = y.to_double(); if x < yd { -1 } else if x > yd { 1 } else { 0 } }
+    (json::Json::BigNum(x), json::Json::BigNum(y)) => { let xd = cir_bignum_to_double(x); let yd = cir_bignum_to_double(y); if xd < yd { -1 } else if xd > yd { 1 } else { 0 } }
+    (json::Json::BigNum(x), json::Json::Float(y)) => { let xd = cir_bignum_to_double(x); if xd < y { -1 } else if xd > y { 1 } else { 0 } }
+    (json::Json::Float(x), json::Json::BigNum(y)) => { let yd = cir_bignum_to_double(y); if x < yd { -1 } else if x > yd { 1 } else { 0 } }
+    (json::Json::BigNum(x), json::Json::Int(y)) => { let xd = cir_bignum_to_double(x); let yd = y.to_double(); if xd < yd { -1 } else if xd > yd { 1 } else { 0 } }
+    (json::Json::Int(x), json::Json::BigNum(y)) => { let xd = x.to_double(); let yd = cir_bignum_to_double(y); if xd < yd { -1 } else if xd > yd { 1 } else { 0 } }
+    (json::Json::Str(x), json::Json::Str(y)) => if x < y { -1 } else if x > y { 1 } else { 0 }
+    (json::Json::Bool(x), json::Json::Bool(y)) => if x == y { 0 } else if x { 1 } else { -1 }
+    _ => {
+      let sa = cir_to_str(a)
+      let sb = cir_to_str(b)
+      if sa < sb { -1 } else if sa > sb { 1 } else { 0 }
+    }
+  }
+}
+
+fn cir_safe_get(target : json::Json, key : json::Json) -> json::Json {
+  match target {
+    json::Json::Array(xs) => {
+      let idx = cir_to_num(key).to_int()
+      if idx < 0 || idx >= xs.length() { json::Json::Null } else { xs[idx] }
+    }
+    _ => match target.as_obj() {
+      Some(_) => {
+        let k = cir_to_str(key)
+        if k == "" || cir_is_forbidden_key(k) { return json::Json::Null }
+        target.get(k).unwrap_or(json::Json::Null)
+      }
+      None => json::Json::Null
+    }
+  }
+}
+
+fn cir_state_lookup(st : Array[(String, json::Json)], key : String) -> Option[json::Json] {
+  for e in st { if e.0 == key { return Some(e.1) } }
+  None
+}
+
+pub fn cir_state_put(st : Array[(String, json::Json)], key : String, v : json::Json) -> Array[(String, json::Json)] {
+  let out : Array[(String, json::Json)] = []
+  let mut replaced = false
+  for e in st {
+    if e.0 == key {
+      out.push((key, v))
+      replaced = true
+    } else {
+      out.push(e)
+    }
+  }
+  if !replaced && out.length() < CIR_MAX_STATE_KEYS {
+    out.push((key, v))
+  }
+  out
+}
+
+fn cir_parse_digits(s : String, start : Int, len : Int) -> Option[Int64] {
+  if start + len > s.length() { return None }
+  let mut acc = 0L
+  for i in start..<(start + len) {
+    let c = s.code_unit_at(i).to_int()
+    if c < 48 || c > 57 { return None }
+    acc = acc * 10L + (c - 48).to_int64()
+  }
+  Some(acc)
+}
+
+fn cir_utf8_len(s : String) -> Int {
+  let n = s.length()
+  let mut count = 0
+  for i in 0..<n {
+    if (s.code_unit_at(i).to_int() & 0xC0) != 0x80 {
+      count = count + 1
+    }
+  }
+  count
+}
+
+fn cir_utf8_byte_at_cp(s : String, target_cp : Int) -> Int {
+  let n = s.length()
+  let mut cp = 0
+  for i in 0..<n {
+    if (s.code_unit_at(i).to_int() & 0xC0) != 0x80 {
+      if cp == target_cp { return i }
+      cp = cp + 1
+    }
+  }
+  n
+}
+
+fn cir_utf8_slice(s : String, start0 : Int, end_opt : Option[Int]) -> String {
+  let total = cir_utf8_len(s)
+  let a = if start0 < 0 { let k = total + start0; if k < 0 { 0 } else { k } } else if start0 > total { total } else { start0 }
+  let b = match end_opt {
+    None => total
+    Some(e0) => if e0 < 0 { let k = total + e0; if k < 0 { 0 } else { k } } else if e0 > total { total } else { e0 }
+  }
+  if b <= a { return "" }
+  let ba = cir_utf8_byte_at_cp(s, a)
+  let bb = cir_utf8_byte_at_cp(s, b)
+  s.slice(ba, bb).to_string()
+}
+
+fn cir_js_round(x : Double) -> Double {
+  if !duv_is_finite(x) { return 0.0 }
+  if x.abs() >= 4503599627370496.0 { return x }
+  let f = x.floor()
+  let r = if x - f >= 0.5 { f + 1.0 } else { f }
+  if r == 0.0 { 0.0 } else { r }
+}
+
+fn cir_days_in_month(y : Int64, m : Int64) -> Int64 {
+  if m == 1L || m == 3L || m == 5L || m == 7L || m == 8L || m == 10L || m == 12L { return 31L }
+  if m == 4L || m == 6L || m == 9L || m == 11L { return 30L }
+  if m == 2L {
+    let leap = (y % 4L == 0L && y % 100L != 0L) || y % 400L == 0L
+    return if leap { 29L } else { 28L }
+  }
+  0L
+}
+
+fn cir_parse_iso_ms(s : String) -> Option[Int64] {
+  let t = cir_unicode_trim(s)
+  let n = t.length()
+  if n < 10 { return None }
+  if t.code_unit_at(4).to_int() != 45 || t.code_unit_at(7).to_int() != 45 { return None }
+  let y = cir_parse_digits(t, 0, 4)?
+  let m = cir_parse_digits(t, 5, 2)?
+  let d = cir_parse_digits(t, 8, 2)?
+  let max_d = cir_days_in_month(y, m)
+  if m < 1L || m > 12L || d < 1L || d > max_d { return None }
+  let mut hh = 0L
+  let mut mm = 0L
+  let mut ss = 0L
+  let mut frac_ms = 0L
+  let mut tz_off_ms = 0L
+  if n > 10 {
+    let sep = t.code_unit_at(10).to_int()
+    if (sep != 84 && sep != 32) || n < 16 { return None }
+    if t.code_unit_at(13).to_int() != 58 { return None }
+    hh = cir_parse_digits(t, 11, 2)?
+    mm = cir_parse_digits(t, 14, 2)?
+    let mut pos = 16
+    if pos < n && t.code_unit_at(pos).to_int() == 58 {
+      if pos + 3 > n { return None }
+      ss = cir_parse_digits(t, pos + 1, 2)?
+      pos = pos + 3
+      if pos < n && t.code_unit_at(pos).to_int() == 46 {
+        pos = pos + 1
+        let mut mul = 100L
+        let mut digits = 0
+        while pos < n {
+          let c = t.code_unit_at(pos).to_int()
+          if c >= 48 && c <= 57 {
+            if mul > 0L {
+              frac_ms = frac_ms + (c - 48).to_int64() * mul
+              mul = mul / 10L
+            }
+            digits = digits + 1
+            pos = pos + 1
+          } else {
+            break
+          }
+        }
+        if digits == 0 { return None }
+      }
+    }
+    if hh > 23L || mm > 59L || ss > 59L { return None }
+    if pos < n {
+      let tz = t.code_unit_at(pos).to_int()
+      if tz == 90 {
+        if pos + 1 != n { return None }
+      } else if tz == 43 || tz == 45 {
+        let sign = if tz == 43 { 1L } else { -1L }
+        let tzh = cir_parse_digits(t, pos + 1, 2)?
+        let (tzm, end_p) = if pos + 3 < n && t.code_unit_at(pos + 3).to_int() == 58 {
+          (cir_parse_digits(t, pos + 4, 2)?, pos + 6)
+        } else if pos + 5 <= n {
+          (cir_parse_digits(t, pos + 3, 2)?, pos + 5)
+        } else {
+          return None
+        }
+        if end_p != n || tzh > 23L || tzm > 59L { return None }
+        tz_off_ms = sign * (tzh * 3600L + tzm * 60L) * 1000L
+      } else {
+        return None
+      }
+    }
+  }
+  // Civil days since 1970-01-01 (Howard Hinnant algorithm)
+  let yr = if m <= 2L { y - 1L } else { y }
+  let era = (if yr >= 0L { yr } else { yr - 399L }) / 400L
+  let yoe = yr - era * 400L
+  let mp = if m > 2L { m - 3L } else { m + 9L }
+  let doy = (153L * mp + 2L) / 5L + d - 1L
+  let doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+  let days = era * 146097L + doe - 719468L
+  Some((days * 86400L + hh * 3600L + mm * 60L + ss) * 1000L + frac_ms - tz_off_ms)
+}
+
+pub fn cir_format_rel_time(target : json::Json, now_ms : Int64) -> String {
+  let target_ms : Option[Int64] = match target {
+    json::Json::Int(i) => Some(i)
+    json::Json::Float(d) if duv_is_finite(d) => Some(d.to_int64())
+    json::Json::Str(s) => cir_parse_iso_ms(s)
+    _ => None
+  }
+  match target_ms {
+    None => ""
+    Some(tms) => {
+      let diff_sec = (now_ms - tms) / 1000L
+      if diff_sec >= 0L {
+        if diff_sec < 60L { "just now" }
+        else if diff_sec < 3600L { (diff_sec / 60L).to_string() + "m ago" }
+        else if diff_sec < 86400L { (diff_sec / 3600L).to_string() + "h ago" }
+        else { (diff_sec / 86400L).to_string() + "d ago" }
+      } else {
+        let ahead = -diff_sec
+        if ahead < 60L { "in <1m" }
+        else if ahead < 3600L { "in " + (ahead / 60L).to_string() + "m" }
+        else if ahead < 86400L { "in " + (ahead / 3600L).to_string() + "h" }
+        else { "in " + (ahead / 86400L).to_string() + "d" }
+      }
+    }
+  }
+}
+
+pub fn cir_format_num_fixed(v : json::Json, decimals : Option[json::Json]) -> String {
+  let n = cir_clean_num(cir_to_num(v))
+  match decimals {
+    Some(dv) if !(dv is json::Json::Null) => {
+      let d_raw = cir_to_num(dv).to_int()
+      let d = if d_raw < 0 { 0 } else if d_raw > 6 { 6 } else { d_raw }
+      let f = duv_pow10(d)
+      let scaled = cir_js_round(n * f)
+      if scaled.abs() >= 9.0e15 {
+        if n.abs() < 9.0e18 {
+          let iv = cir_js_round(n).to_int64()
+          if d == 0 { return iv.to_string() }
+          let z = StringBuilder::new()
+          for _ in 0..<d { z.write_char('0') }
+          return iv.to_string() + "." + z.to_string()
+        }
+        return duv_format_double(n)
+      }
+      let neg = scaled < 0.0
+      let abs_i = scaled.abs().to_int64()
+      if d == 0 {
+        return (if neg && abs_i != 0L { "-" } else { "" }) + abs_i.to_string()
+      }
+      let p10 = f.to_int64()
+      let whole = abs_i / p10
+      let frac = (abs_i % p10).to_string()
+      let pad = StringBuilder::new()
+      for _ in 0..<(d - frac.length()) { pad.write_char('0') }
+      pad.write_string(frac)
+      (if neg && abs_i != 0L { "-" } else { "" }) + whole.to_string() + "." + pad.to_string()
+    }
+    _ => duv_format_double(n)
+  }
+}
+
+// --- Core fuel-bounded evaluator ---------------------------------------------------------------------------------
+
+struct CirEvalState {
+  consts : Array[json::Json]
+  data : json::Json
+  exprs : Array[json::Json]
+  env : CirEnv
+  mut fuel : Int
+  max_fuel : Int
+  mut exhausted : Bool
+}
+
+fn cir_tick(ctx : CirEvalState, cost : Int) -> Bool {
+  ctx.fuel = ctx.fuel + cost
+  if ctx.fuel > ctx.max_fuel {
+    ctx.exhausted = true
+    return false
+  }
+  true
+}
+
+fn cir_eval_node(ctx : CirEvalState, expr : json::Json, item : json::Json, index : Int, depth : Int, active_refs : Array[Int]) -> json::Json {
+  if !cir_tick(ctx, 1) || depth > CIR_MAX_EXPR_DEPTH { return json::Json::Null }
+  match expr {
+    json::Json::Null | json::Json::Bool(_) | json::Json::Str(_) | json::Json::Int(_) => expr
+    json::Json::Float(d) => if duv_is_finite(d) { expr } else { json::Json::Int(0L) }
+    json::Json::BigNum(s) => cir_num_json(cir_bignum_to_double(s))
+    json::Json::Array(xs) => {
+      if xs.length() == 0 { return json::Json::Null }
+      let op = match xs[0] { json::Json::Str(s) => s; _ => return json::Json::Null }
+      let ev = fn(arg : json::Json) -> json::Json {
+        if ctx.exhausted { return json::Json::Null }
+        cir_eval_node(ctx, arg, item, index, depth + 1, active_refs)
+      }
+      let eval_cb = fn(ref_or_expr : json::Json, sub_item : json::Json, sub_idx : Int) -> json::Json {
+        if ctx.exhausted { return json::Json::Null }
+        match ref_or_expr {
+          json::Json::Int(id64) => {
+            let id = id64.to_int()
+            if id < 0 || id >= ctx.exprs.length() { return json::Json::Null }
+            for r in active_refs { if r == id { return json::Json::Null } }
+            active_refs.push(id)
+            let out = cir_eval_node(ctx, ctx.exprs[id], sub_item, sub_idx, depth + 1, active_refs)
+            let _ = active_refs.pop()
+            out
+          }
+          _ => cir_eval_node(ctx, ref_or_expr, sub_item, sub_idx, depth + 1, active_refs)
+        }
+      }
+      if op == "const" {
+        if xs.length() < 2 { return json::Json::Null }
+        let idx = match xs[1] {
+          json::Json::Int(i) => i.to_int()
+          json::Json::Float(d) if duv_is_finite(d) && d == d.trunc() => d.to_int()
+          _ => return json::Json::Null
+        }
+        return if idx >= 0 && idx < ctx.consts.length() { ctx.consts[idx] } else { json::Json::Null }
+      }
+      if op == "ref" {
+        if xs.length() < 2 { return json::Json::Null }
+        match xs[1] {
+          json::Json::Int(_) => return eval_cb(xs[1], item, index)
+          json::Json::Float(d) if duv_is_finite(d) && d == d.trunc() => return eval_cb(json::Json::Int(d.to_int64()), item, index)
+          _ => return json::Json::Null
+        }
+      }
+      if op == "state" {
+        if xs.length() < 2 { return json::Json::Null }
+        let k = match xs[1] { json::Json::Str(s) => s; _ => return json::Json::Null }
+        if !cir_valid_state_key(k) { return json::Json::Null }
+        return cir_state_lookup(ctx.env.state, k).unwrap_or(json::Json::Null)
+      }
+      if op == "hasState" {
+        if xs.length() < 2 { return json::Json::Bool(false) }
+        let k = match xs[1] { json::Json::Str(s) => s; _ => return json::Json::Bool(false) }
+        if !cir_valid_state_key(k) { return json::Json::Bool(false) }
+        return json::Json::Bool(!(cir_state_lookup(ctx.env.state, k) is None))
+      }
+      if op == "data" {
+        let mut cur = ctx.data
+        for i in 1..<xs.length() {
+          let seg = match xs[i] { json::Json::Array(_) => ev(xs[i]); _ => xs[i] }
+          if ctx.exhausted { return json::Json::Null }
+          match seg { json::Json::Str(k) => if cir_is_forbidden_key(k) { return json::Json::Null }; _ => () }
+          cur = cir_safe_get(cur, seg)
+          if cur is json::Json::Null { return json::Json::Null }
+        }
+        return cur
+      }
+      if op == "env" {
+        if xs.length() < 2 { return json::Json::Null }
+        let w = match xs[1] { json::Json::Str(s) => s; _ => "" }
+        if w == "size" { return json::Json::Str(ctx.env.size.name()) }
+        if w == "now" { return json::Json::Int(ctx.env.now_ms) }
+        if w == "event" { return ctx.env.event_value }
+        return json::Json::Null
+      }
+      if op == "item" { return item }
+      if op == "index" { return json::Json::Int(index.to_int64()) }
+      if op == "plus" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let b = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        if a is json::Json::Str(_) || b is json::Json::Str(_) {
+          let sa = cir_to_str(a)
+          let sb = cir_to_str(b)
+          let ca = cir_utf8_len(sa)
+          let cb = cir_utf8_len(sb)
+          let total = ca + cb
+          let cost = (total + 255) / 256
+          if !cir_tick(ctx, if cost < 1 { 1 } else { cost }) { return json::Json::Null }
+          if total > CIR_MAX_CONCAT_CHARS {
+            let take_a = if ca < CIR_MAX_CONCAT_CHARS { ca } else { CIR_MAX_CONCAT_CHARS }
+            let take_b = CIR_MAX_CONCAT_CHARS - take_a
+            let pa = if take_a == ca { sa } else { cir_utf8_slice(sa, 0, Some(take_a)) }
+            let pb = if take_b <= 0 { "" } else if take_b >= cb { sb } else { cir_utf8_slice(sb, 0, Some(take_b)) }
+            return json::Json::Str(pa + pb)
+          }
+          return json::Json::Str(sa + sb)
+        }
+        return cir_num_json(cir_clean_num(cir_to_num(a) + cir_to_num(b)))
+      }
+      if op == "orVal" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        return if cir_to_bool(a) { a } else if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+      }
+      if op == "andVal" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        return if cir_to_bool(a) { if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null } } else { a }
+      }
+      if op == "add" {
+        let mut acc = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        for i in 2..<xs.length() { acc = cir_clean_num(acc + cir_to_num(ev(xs[i]))) }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(acc) }
+      }
+      if op == "sub" {
+        let a = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        let b = if xs.length() > 2 { cir_to_num(ev(xs[2])) } else { 0.0 }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(a - b) }
+      }
+      if op == "mul" {
+        let mut acc = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        for i in 2..<xs.length() { acc = cir_clean_num(acc * cir_to_num(ev(xs[i]))) }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(acc) }
+      }
+      if op == "div" {
+        let a = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        let b = if xs.length() > 2 { cir_to_num(ev(xs[2])) } else { 0.0 }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(if b == 0.0 { 0.0 } else { a / b }) }
+      }
+      if op == "mod" {
+        let a = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        let b = if xs.length() > 2 { cir_to_num(ev(xs[2])) } else { 0.0 }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(if b == 0.0 { 0.0 } else { a - (a / b).trunc() * b }) }
+      }
+      if op == "neg" {
+        let a = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(-a) }
+      }
+      if op == "abs" {
+        let a = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(a.abs()) }
+      }
+      if op == "floor" {
+        let a = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(a.floor()) }
+      }
+      if op == "ceil" {
+        let a = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(a.ceil()) }
+      }
+      if op == "round" {
+        let a = if xs.length() > 1 { cir_to_num(ev(xs[1])) } else { 0.0 }
+        if xs.length() >= 3 {
+          let f = duv_pow10(cir_to_num(ev(xs[2])).to_int())
+          return if ctx.exhausted { json::Json::Null } else { cir_num_json(cir_js_round(a * f) / f) }
+        }
+        return if ctx.exhausted { json::Json::Null } else { cir_num_json(cir_js_round(a)) }
+      }
+      if op == "eq" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let b = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(cir_deep_eq(a, b)) }
+      }
+      if op == "neq" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let b = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(!cir_deep_eq(a, b)) }
+      }
+      if op == "lt" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let b = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(cir_compare(a, b) < 0) }
+      }
+      if op == "lte" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let b = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(cir_compare(a, b) <= 0) }
+      }
+      if op == "gt" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let b = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(cir_compare(a, b) > 0) }
+      }
+      if op == "gte" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let b = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(cir_compare(a, b) >= 0) }
+      }
+      if op == "not" {
+        let a = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Bool(!cir_to_bool(a)) }
+      }
+      if op == "and" {
+        for i in 1..<xs.length() {
+          let v = ev(xs[i])
+          if ctx.exhausted { return json::Json::Null }
+          if !cir_to_bool(v) { return json::Json::Bool(false) }
+        }
+        return json::Json::Bool(true)
+      }
+      if op == "or" {
+        for i in 1..<xs.length() {
+          let v = ev(xs[i])
+          if ctx.exhausted { return json::Json::Null }
+          if cir_to_bool(v) { return json::Json::Bool(true) }
+        }
+        return json::Json::Bool(false)
+      }
+      if op == "if" {
+        let cond = if xs.length() > 1 { cir_to_bool(ev(xs[1])) } else { false }
+        if ctx.exhausted { return json::Json::Null }
+        return if cond {
+          if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        } else {
+          if xs.length() > 3 { ev(xs[3]) } else { json::Json::Null }
+        }
+      }
+      if op == "coalesce" {
+        for i in 1..<xs.length() {
+          let v = ev(xs[i])
+          if ctx.exhausted { return json::Json::Null }
+          if !(v is json::Json::Null) { return v }
+        }
+        return json::Json::Null
+      }
+      if op == "concat" {
+        let sb = StringBuilder::new()
+        let mut total_cps = 0
+        for i in 1..<xs.length() {
+          let v = ev(xs[i])
+          if ctx.exhausted { return json::Json::Null }
+          let piece = cir_to_str(v)
+          let pcps = cir_utf8_len(piece)
+          if pcps > 0 {
+            let cost = (pcps + 255) / 256
+            if !cir_tick(ctx, if cost < 1 { 1 } else { cost }) { return json::Json::Null }
+            if total_cps + pcps > CIR_MAX_CONCAT_CHARS {
+              let take = CIR_MAX_CONCAT_CHARS - total_cps
+              if take > 0 { sb.write_string(cir_utf8_slice(piece, 0, Some(take))) }
+              return json::Json::Str(sb.to_string())
+            }
+            sb.write_string(piece)
+            total_cps = total_cps + pcps
+          }
+        }
+        return json::Json::Str(sb.to_string())
+      }
+      if op == "lower" {
+        let v = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Str(comma_protocol::unicode_lower(cir_to_str(v))) }
+      }
+      if op == "upper" {
+        let v = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Str(cir_unicode_upper(cir_to_str(v))) }
+      }
+      if op == "trim" {
+        let v = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Str(cir_unicode_trim(cir_to_str(v))) }
+      }
+      if op == "includes" {
+        let hay = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let needle = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        match hay {
+          json::Json::Array(arr) => {
+            let lim = if arr.length() < CIR_MAX_LIST_ITEMS { arr.length() } else { CIR_MAX_LIST_ITEMS }
+            for i in 0..<lim {
+              if !cir_tick(ctx, 1) { return json::Json::Null }
+              if cir_deep_eq(arr[i], needle) { return json::Json::Bool(true) }
+            }
+            return json::Json::Bool(false)
+          }
+          _ => return json::Json::Bool(cir_to_str(hay).contains(cir_to_str(needle)))
+        }
+      }
+      if op == "len" {
+        let t = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        match t {
+          json::Json::Str(s) => return json::Json::Int(cir_utf8_len(s).to_int64())
+          json::Json::Array(arr) => return json::Json::Int(arr.length().to_int64())
+          _ => match t.as_obj() { Some(o) => return json::Json::Int(o.entries().length().to_int64()); None => return json::Json::Int(0L) }
+        }
+      }
+      if op == "relTime" {
+        let t = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Str(cir_format_rel_time(t, ctx.env.now_ms)) }
+      }
+      if op == "fmtNum" {
+        let v = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let dec = if xs.length() >= 3 { Some(ev(xs[2])) } else { None }
+        return if ctx.exhausted { json::Json::Null } else { json::Json::Str(cir_format_num_fixed(v, dec)) }
+      }
+      if op == "slice" {
+        let target = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let start0 = if xs.length() > 2 { cir_to_num(ev(xs[2])).to_int() } else { 0 }
+        let end_v = if xs.length() >= 4 { ev(xs[3]) } else { json::Json::Null }
+        let end_opt : Option[Int] = match end_v {
+          json::Json::Null => None
+          _ => Some(cir_to_num(end_v).to_int())
+        }
+        if ctx.exhausted { return json::Json::Null }
+        match target {
+          json::Json::Str(s) => return json::Json::Str(cir_utf8_slice(s, start0, end_opt))
+          json::Json::Array(arr) => {
+            let n = arr.length()
+            let a = if start0 < 0 { let k = n + start0; if k < 0 { 0 } else { k } } else if start0 > n { n } else { start0 }
+            let b = match end_opt {
+              None => n
+              Some(end0) => if end0 < 0 { let k = n + end0; if k < 0 { 0 } else { k } } else if end0 > n { n } else { end0 }
+            }
+            let out : Array[json::Json] = []
+            for i in a..<b {
+              if out.length() >= CIR_MAX_LIST_ITEMS { break }
+              out.push(arr[i])
+            }
+            return json::Json::Array(out)
+          }
+          _ => return json::Json::Str("")
+        }
+      }
+      if op == "get" {
+        let target = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        let key = if xs.length() > 2 { ev(xs[2]) } else { json::Json::Null }
+        return if ctx.exhausted { json::Json::Null } else { cir_safe_get(target, key) }
+      }
+      if op == "count" {
+        let t = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        match t {
+          json::Json::Array(arr) => {
+            let lim = if arr.length() < CIR_MAX_LIST_ITEMS { arr.length() } else { CIR_MAX_LIST_ITEMS }
+            return json::Json::Int(lim.to_int64())
+          }
+          json::Json::Str(s) => return json::Json::Int(cir_utf8_len(s).to_int64())
+          _ => return json::Json::Int(0L)
+        }
+      }
+      if op == "sum" {
+        let t = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        match t {
+          json::Json::Array(arr) => {
+            let lim = if arr.length() < CIR_MAX_LIST_ITEMS { arr.length() } else { CIR_MAX_LIST_ITEMS }
+            let mut total = 0.0
+            for i in 0..<lim {
+              if !cir_tick(ctx, 1) { return json::Json::Null }
+              total = cir_clean_num(total + cir_to_num(arr[i]))
+            }
+            return cir_num_json(total)
+          }
+          _ => return json::Json::Int(0L)
+        }
+      }
+      if op == "min" {
+        if xs.length() >= 3 {
+          let a = cir_to_num(ev(xs[1]))
+          let b = cir_to_num(ev(xs[2]))
+          return if ctx.exhausted { json::Json::Null } else { cir_num_json(if a < b { a } else { b }) }
+        }
+        let t = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        match t {
+          json::Json::Array(arr) if arr.length() > 0 => {
+            let lim = if arr.length() < CIR_MAX_LIST_ITEMS { arr.length() } else { CIR_MAX_LIST_ITEMS }
+            let mut best = cir_to_num(arr[0])
+            for i in 1..<lim {
+              if !cir_tick(ctx, 1) { return json::Json::Null }
+              let c = cir_to_num(arr[i])
+              if c < best { best = c }
+            }
+            return cir_num_json(best)
+          }
+          _ => return json::Json::Null
+        }
+      }
+      if op == "max" {
+        if xs.length() >= 3 {
+          let a = cir_to_num(ev(xs[1]))
+          let b = cir_to_num(ev(xs[2]))
+          return if ctx.exhausted { json::Json::Null } else { cir_num_json(if a > b { a } else { b }) }
+        }
+        let t = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        match t {
+          json::Json::Array(arr) if arr.length() > 0 => {
+            let lim = if arr.length() < CIR_MAX_LIST_ITEMS { arr.length() } else { CIR_MAX_LIST_ITEMS }
+            let mut best = cir_to_num(arr[0])
+            for i in 1..<lim {
+              if !cir_tick(ctx, 1) { return json::Json::Null }
+              let c = cir_to_num(arr[i])
+              if c > best { best = c }
+            }
+            return cir_num_json(best)
+          }
+          _ => return json::Json::Null
+        }
+      }
+      if op == "filter" {
+        let list = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        let pred = if xs.length() > 2 { xs[2] } else { json::Json::Bool(false) }
+        match list {
+          json::Json::Array(arr) => {
+            let lim = if arr.length() < CIR_MAX_LIST_ITEMS { arr.length() } else { CIR_MAX_LIST_ITEMS }
+            let out : Array[json::Json] = []
+            for i in 0..<lim {
+              if !cir_tick(ctx, 1) { return json::Json::Null }
+              if cir_to_bool(eval_cb(pred, arr[i], i)) {
+                if ctx.exhausted { return json::Json::Null }
+                out.push(arr[i])
+              }
+            }
+            return json::Json::Array(out)
+          }
+          _ => return json::Json::Array([])
+        }
+      }
+      if op == "map" {
+        let list = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        let mapper = if xs.length() > 2 { xs[2] } else { json::Json::Null }
+        match list {
+          json::Json::Array(arr) => {
+            let lim = if arr.length() < CIR_MAX_LIST_ITEMS { arr.length() } else { CIR_MAX_LIST_ITEMS }
+            let out : Array[json::Json] = []
+            for i in 0..<lim {
+              if !cir_tick(ctx, 1) { return json::Json::Null }
+              let v = eval_cb(mapper, arr[i], i)
+              if ctx.exhausted { return json::Json::Null }
+              out.push(v)
+            }
+            return json::Json::Array(out)
+          }
+          _ => return json::Json::Array([])
+        }
+      }
+      if op == "sortBy" {
+        let list = if xs.length() > 1 { ev(xs[1]) } else { json::Json::Null }
+        if ctx.exhausted { return json::Json::Null }
+        let key_expr = if xs.length() > 2 { xs[2] } else { json::Json::Null }
+        let desc = if xs.length() >= 4 { cir_to_str(ev(xs[3])) == "desc" } else { false }
+        if ctx.exhausted { return json::Json::Null }
+        match list {
+          json::Json::Array(arr) => {
+            let lim = if arr.length() < CIR_MAX_LIST_ITEMS { arr.length() } else { CIR_MAX_LIST_ITEMS }
+            let keyed : Array[(json::Json, json::Json, Int)] = []
+            for i in 0..<lim {
+              if !cir_tick(ctx, 1) { return json::Json::Null }
+              let k = eval_cb(key_expr, arr[i], i)
+              if ctx.exhausted { return json::Json::Null }
+              keyed.push((arr[i], k, i))
+            }
+            // Stable insertion sort (lim <= 256)
+            for i in 1..<keyed.length() {
+              let cur = keyed[i]
+              let mut j = i - 1
+              while j >= 0 {
+                let cmp0 = cir_compare(keyed[j].1, cur.1)
+                let cmp = if desc { -cmp0 } else { cmp0 }
+                if cmp > 0 || (cmp == 0 && keyed[j].2 > cur.2) {
+                  keyed[j + 1] = keyed[j]
+                  j = j - 1
+                } else {
+                  break
+                }
+              }
+              keyed[j + 1] = cur
+            }
+            let out : Array[json::Json] = []
+            for entry in keyed { out.push(entry.0) }
+            return json::Json::Array(out)
+          }
+          _ => return json::Json::Array([])
+        }
+      }
+      json::Json::Null
+    }
+    _ => json::Json::Null
+  }
+}
+
+pub fn cir_eval_expr(doc : json::Json, expr_or_id : json::Json, env : CirEnv, max_fuel~ : Int = CIR_MAX_FUEL) -> CirEvalResult {
+  let consts = match doc.get("consts") { Some(json::Json::Array(xs)) => xs; _ => [] }
+  let data = doc.get("data").unwrap_or(json::Json::obj([]))
+  let exprs = match doc.get("exprs") { Some(json::Json::Array(xs)) => xs; _ => [] }
+  let ctx = CirEvalState::{ consts, data, exprs, env, fuel: 0, max_fuel, exhausted: false }
+  let active_refs : Array[Int] = []
+  let target = match expr_or_id {
+    json::Json::Int(id64) => {
+      let id = id64.to_int()
+      if id < 0 || id >= exprs.length() {
+        return CirEvalResult::{ value: json::Json::Null, fuel_used: 1, exhausted: false }
+      }
+      active_refs.push(id)
+      exprs[id]
+    }
+    _ => expr_or_id
+  }
+  let out_v = cir_eval_node(ctx, target, env.item, env.index, 0, active_refs)
+  CirEvalResult::{ value: if ctx.exhausted { json::Json::Null } else { out_v }, fuel_used: ctx.fuel, exhausted: ctx.exhausted }
+}
+
+pub fn cir_run_handler(doc : json::Json, handler_idx : Int, env : CirEnv, max_fuel~ : Int = CIR_MAX_FUEL) -> CirHandlerOutcome {
+  let handlers = match doc.get("handlers") { Some(json::Json::Array(xs)) => xs; _ => [] }
+  if handler_idx < 0 || handler_idx >= handlers.length() {
+    return CirHandlerOutcome::{ next_state: env.state, state_changed: false, copied: None, request: None, open_url: None, expand: false, fuel_used: 0, exhausted: false }
+  }
+  let ops = match handlers[handler_idx] { json::Json::Array(xs) => xs; _ => [] }
+  let mut cur_state = env.state
+  let mut state_changed = false
+  let mut copied : Option[String] = None
+  let mut request : Option[String] = None
+  let mut open_url : Option[String] = None
+  let mut expand = false
+  let mut fuel_used = 0
+
+  let abort = fn(used : Int) -> CirHandlerOutcome {
+    CirHandlerOutcome::{ next_state: env.state, state_changed: false, copied: None, request: None, open_url: None, expand: false, fuel_used: used, exhausted: true }
+  }
+
+  for op in ops {
+    let parts = match op { json::Json::Array(xs) if xs.length() > 0 => xs; _ => continue }
+    let name = match parts[0] { json::Json::Str(s) => s; _ => continue }
+    if max_fuel - fuel_used <= 0 { return abort(fuel_used) }
+    let step_env = CirEnv::{ ..env, state: cur_state }
+    if name == "set" && parts.length() >= 3 {
+      let key = match parts[1] { json::Json::Str(k) => k; _ => continue }
+      if !cir_valid_state_key(key) { continue }
+      let res = cir_eval_expr(doc, parts[2], step_env, max_fuel=max_fuel - fuel_used)
+      fuel_used = fuel_used + res.fuel_used
+      if res.exhausted { return abort(fuel_used) }
+      let changed = match cir_state_lookup(cur_state, key) {
+        None => true
+        Some(prev) => !cir_deep_eq(prev, res.value)
+      }
+      if changed {
+        let cand = cir_state_put(cur_state, key, res.value)
+        if !cir_state_within_budget(cand) { return abort(fuel_used) }
+        cur_state = cand
+        state_changed = true
+      }
+    } else if name == "toggle" && parts.length() >= 2 {
+      let key = match parts[1] { json::Json::Str(k) => k; _ => continue }
+      if !cir_valid_state_key(key) { continue }
+      fuel_used = fuel_used + 1
+      if fuel_used > max_fuel { return abort(fuel_used) }
+      let prev = cir_state_lookup(cur_state, key).unwrap_or(json::Json::Bool(false))
+      let cand = cir_state_put(cur_state, key, json::Json::Bool(!cir_to_bool(prev)))
+      if !cir_state_within_budget(cand) { return abort(fuel_used) }
+      cur_state = cand
+      state_changed = true
+    } else if name == "inc" && parts.length() >= 3 {
+      let key = match parts[1] { json::Json::Str(k) => k; _ => continue }
+      if !cir_valid_state_key(key) { continue }
+      let d_res = cir_eval_expr(doc, parts[2], step_env, max_fuel=max_fuel - fuel_used)
+      fuel_used = fuel_used + d_res.fuel_used
+      if d_res.exhausted { return abort(fuel_used) }
+      let cur = cir_to_num(cir_state_lookup(cur_state, key).unwrap_or(json::Json::Int(0L)))
+      let mut next_v = cir_clean_num(cur + cir_to_num(d_res.value))
+      if parts.length() >= 4 && !(parts[3] is json::Json::Null) {
+        let lo_res = cir_eval_expr(doc, parts[3], step_env, max_fuel=max_fuel - fuel_used)
+        fuel_used = fuel_used + lo_res.fuel_used
+        if lo_res.exhausted { return abort(fuel_used) }
+        if !(lo_res.value is json::Json::Null) {
+          let lo = cir_to_num(lo_res.value)
+          if next_v < lo { next_v = lo }
+        }
+      }
+      if parts.length() >= 5 && !(parts[4] is json::Json::Null) {
+        let hi_res = cir_eval_expr(doc, parts[4], step_env, max_fuel=max_fuel - fuel_used)
+        fuel_used = fuel_used + hi_res.fuel_used
+        if hi_res.exhausted { return abort(fuel_used) }
+        if !(hi_res.value is json::Json::Null) {
+          let hi = cir_to_num(hi_res.value)
+          if next_v > hi { next_v = hi }
+        }
+      }
+      let next_json = cir_num_json(next_v)
+      let prev = cir_state_lookup(cur_state, key).unwrap_or(json::Json::Null)
+      if !cir_deep_eq(prev, next_json) {
+        let cand = cir_state_put(cur_state, key, next_json)
+        if !cir_state_within_budget(cand) { return abort(fuel_used) }
+        cur_state = cand
+        state_changed = true
+      }
+    } else if name == "copy" && parts.length() >= 2 {
+      let res = cir_eval_expr(doc, parts[1], step_env, max_fuel=max_fuel - fuel_used)
+      fuel_used = fuel_used + res.fuel_used
+      if res.exhausted { return abort(fuel_used) }
+      let txt = cir_to_str(res.value)
+      if txt.length() > 0 { copied = Some(cir_utf8_slice(txt, 0, Some(4000))) }
+    } else if name == "request" && parts.length() >= 2 {
+      let res = cir_eval_expr(doc, parts[1], step_env, max_fuel=max_fuel - fuel_used)
+      fuel_used = fuel_used + res.fuel_used
+      if res.exhausted { return abort(fuel_used) }
+      let txt = cir_to_str(res.value).trim().to_string()
+      if txt.length() > 0 { request = Some(cir_utf8_slice(txt, 0, Some(4000))) }
+    } else if name == "openUrl" && parts.length() >= 2 {
+      let res = cir_eval_expr(doc, parts[1], step_env, max_fuel=max_fuel - fuel_used)
+      fuel_used = fuel_used + res.fuel_used
+      if res.exhausted { return abort(fuel_used) }
+      let url = cir_to_str(res.value)
+      if comma_app_state::dynamic_ui_link_ok(url) { open_url = Some(url) }
+    } else if name == "expand" {
+      fuel_used = fuel_used + 1
+      if fuel_used > max_fuel { return abort(fuel_used) }
+      expand = true
+    }
+  }
+  CirHandlerOutcome::{ next_state: cur_state, state_changed, copied, request, open_url, expand, fuel_used, exhausted: false }
+}
+
+fn cir_matches_slot_type(v : json::Json, slot_type : String) -> Bool {
+  if slot_type == "any" { return true }
+  match v {
+    json::Json::Null => true
+    json::Json::Str(_) => slot_type == "string"
+    json::Json::Int(_) | json::Json::Float(_) | json::Json::BigNum(_) => slot_type == "number"
+    json::Json::Bool(_) => slot_type == "boolean"
+    json::Json::Array(_) => slot_type == "array"
+    _ => slot_type == "object"
+  }
+}
+
+pub fn cir_state_within_budget(state : Array[(String, json::Json)]) -> Bool {
+  match json::stringify(json::Json::obj(state)) {
+    Ok(s) => s.to_bytes().length() <= CIR_MAX_STATE_BYTES
+    Err(_) => false
+  }
+}
+
+pub fn cir_init_state(doc : json::Json, saved : Option[json::Json]) -> Array[(String, json::Json)] {
+  let mut out : Array[(String, json::Json)] = []
+  match doc.get("state") {
+    Some(st) => match st.as_obj() {
+      Some(o) => {
+        for e in o.entries() {
+          if out.length() >= CIR_MAX_STATE_KEYS { break }
+          if cir_valid_state_key(e.0) {
+            match e.1.get("init") {
+              Some(init_v) => out.push((e.0, init_v))
+              None => ()
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  match saved {
+    Some(sj) => match sj.as_obj() {
+      Some(so) => {
+        let slots = doc.get("state")
+        for e in so.entries() {
+          if !cir_valid_state_key(e.0) { continue }
+          let slot_opt = match slots { Some(s) => s.get(e.0); None => None }
+          match slot_opt {
+            Some(slot) => {
+              if cir_get_bool(slot, "persist") == Some(false) { continue }
+              let stype = slot.get_str("type").unwrap_or("string")
+              if cir_matches_slot_type(e.1, stype) {
+                out = cir_state_put(out, e.0, e.1)
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
+pub fn cir_persistable_state_json(doc : json::Json, state : Array[(String, json::Json)]) -> String {
+  let pairs : Array[(String, json::Json)] = []
+  let slots = doc.get("state")
+  for e in state {
+    if !cir_valid_state_key(e.0) { continue }
+    let slot_opt = match slots { Some(s) => s.get(e.0); None => None }
+    match slot_opt {
+      Some(slot) if cir_get_bool(slot, "persist") == Some(false) => continue
+      _ => pairs.push(e)
+    }
+  }
+  match json::stringify(json::Json::obj(pairs)) {
+    Ok(s) => s
+    Err(_) => "{}"
+  }
+}

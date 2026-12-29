@@ -190,7 +190,8 @@ test "P-664 a document's page: a list's items close together, a deeper list's ma
     if d.ground == comma_ui::colors().markdown_text_primary && dpg_near(d.w, comma_tokens::space_xxs * 1.5) && dpg_near(d.y, qy) && dpg_near(d.h, qh) && dpg_near(d.x, left) {
       bar = true
     }
-    if d.ground == comma_ui::colors().markdown_bg_tool && d.w > 200.0 && d.radius > round {
+    // (under the quote: the window's own search field is a rounded one)
+    if d.ground == comma_ui::colors().markdown_bg_tool && d.w > 200.0 && d.y > qy && d.radius > round {
       round = d.radius
     }
   }

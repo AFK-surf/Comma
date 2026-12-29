@@ -93,6 +93,7 @@ fn Bridge::publish_task_mention_facts(self : Bridge) -> Unit {
   }
   self.fed(comma_app_state::MoreFeed::TaskMentionFacts(out))
   self.publish_task_mini_apps()
+  self.publish_task_media_gen()
 }
 
 // Publishes the task_id -> TaskMiniApp projection from the main task list, fetched task_summaries
@@ -151,6 +152,55 @@ fn Bridge::publish_task_mini_apps(self : Bridge) -> Unit {
   if mini_apps != f.mini_apps_seen {
     f.mini_apps_seen = mini_apps
     self.fed(comma_app_state::MoreFeed::TaskMiniApps(mini_apps))
+  }
+}
+
+// Publishes the Tasks that make media, by kind, then by id: those whose Worker runs a tool that does, and those marked
+// `image_generation: true` in the task list, the summaries or the previews.
+fn Bridge::publish_task_media_gen(self : Bridge) -> Unit {
+  let f = self.follow
+  let core = self.ports.core
+  let tools = core.worker_tools()
+  let out : Array[(comma_app_state::ChatMediaKind, String)] = []
+  for kind in comma_app_state::chat_media_kinds {
+    let ids : Array[String] = []
+    let add = fn(id : String) {
+      if id != "" && !ids.contains(id) {
+        ids.push(id)
+      }
+    }
+    for x in tools {
+      if comma_app_state::media_kind_of_tool(x.1) == Some(kind) {
+        add(x.0)
+      }
+    }
+    if kind == comma_app_state::ChatMediaKind::Image {
+      for t in self.tasks_seen {
+        if t.image_generation && t.mini_app is None {
+          add(t.id)
+        }
+      }
+      for id in self.task_refs.known.keys() {
+        match self.task_refs.known.get(id) {
+          Some(t) if t.image_generation && t.mini_app is None => add(id)
+          _ => ()
+        }
+      }
+      for x in core.task_ref_previews() {
+        match x.2 {
+          comma_core::RefPreview::Ready(p) if p.image_generation && p.mini_app is None => add(x.1)
+          _ => ()
+        }
+      }
+    }
+    ids.sort()
+    for id in ids {
+      out.push((kind, id))
+    }
+  }
+  if out != f.media_gen_seen {
+    f.media_gen_seen = out
+    self.fed(comma_app_state::MoreFeed::TaskMediaGen(out))
   }
 }
 

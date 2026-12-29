@@ -1,0 +1,843 @@
+// Salix connector wire frames: JSON envelope omitempty encoding, ECMA-262 number formatting,
+// binary stream framing (0x02), and Salix relay framing (0x01).
+//
+// Upstream AFK-surf/monoid@ce3420a43c1b975fbaf02c1c25611b2db55774a3 references:
+// - Big-endian u32 read/write and wide-int bounds guard adapted from
+//   pion/station-main/packages/station_mesh/src/hub_stream_frame.pion:62-75,83-92
+//   (without base_codec, hub id, 32 KiB chunk or 64 KiB header caps).
+// - Response/error envelope builder shape adapted from
+//   pion/station-host/host_connects/src/comma_proto_io.pion:222-243.
+// - Standard padded RFC 4648 base64 via base64-v0.1.2 (same pin as
+//   pion/station/packages/pieces and clients/pion/pion.lock).
+
+import "base64"
+import "json"
+
+pub let RELAY_FRAME : Int = 1
+pub let STREAM_FRAME : Int = 2
+pub let RELAY_PEER_LEN : Int = 32
+pub let STREAM_FRAMES_HEADER : String = "X-Salix-Connector-Stream-Frames"
+
+/// Three-state stream payload data: absent, text (e.g. `done` JSON or base64 text),
+/// or raw bytes (distinct from absent/text even when empty).
+pub enum StreamData {
+  Absent
+  Text(String)
+  RawBytes(Bytes)
+}
+
+/// Lossless JSON numeric value for `stream.seq`: distinguishes absent from explicit 0,
+/// preserves exact 64-bit integers and fractional/large finite IEEE-754 floats without
+/// silent truncation or clamping.
+pub enum StreamSeq {
+  Absent
+  Int(Int64)
+  Float(Double)
+}
+
+/// Decoded or outgoing `stream` object.
+/// - Receive paths (`decode_binary` / `decode_text`) preserve explicit field presence
+///   (`Some("")`, `Some(false)`, `Int(0)`, `Float(1.5)`, etc.) and unknown `extra` fields.
+/// - Send paths (`encode_message` / `binary_stream_frame`) apply Go/`message.ts` omitempty
+///   and canonical-field filtering (`channel`, `data`, `eof`, `seq` only).
+pub struct StreamPayload {
+  pub channel : Option[String]
+  pub data : StreamData
+  pub eof : Option[Bool]
+  pub seq : StreamSeq
+  pub extra : Array[json::JsonField]
+}
+
+pub struct ConnectorMessage {
+  pub fields : Array[json::JsonField]
+  pub stream : Option[StreamPayload]
+}
+
+pub enum OutgoingFrame {
+  Text(String)
+  Binary(Bytes)
+}
+
+pub enum BinaryDecodeResult {
+  Stream(ConnectorMessage)
+  Relay(Bytes, Bytes)
+  Ignored(String)
+  InvalidJson(String)
+}
+
+pub fn empty_stream() -> StreamPayload {
+  StreamPayload::{
+    channel: Option::None,
+    data: StreamData::Absent,
+    eof: Option::None,
+    seq: StreamSeq::Absent,
+    extra: [],
+  }
+}
+
+pub fn connector_message(
+  fields : Array[json::JsonField],
+  stream : Option[StreamPayload],
+) -> ConnectorMessage {
+  ConnectorMessage::{ fields: fields, stream: stream }
+}
+
+pub fn heartbeat_message() -> ConnectorMessage {
+  ConnectorMessage::{
+    fields: [json::field("type", json::JsonValue::JStr("heartbeat"))],
+    stream: Option::None,
+  }
+}
+
+pub fn response_message(id : String, result : json::JsonValue) -> ConnectorMessage {
+  ConnectorMessage::{
+    fields: [
+      json::field("type", json::JsonValue::JStr("response")),
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("result", result),
+    ],
+    stream: Option::None,
+  }
+}
+
+pub fn error_message(id : String, message : String) -> ConnectorMessage {
+  ConnectorMessage::{
+    fields: [
+      json::field("type", json::JsonValue::JStr("error")),
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("error", json::JsonValue::JStr(message)),
+    ],
+    stream: Option::None,
+  }
+}
+
+pub fn stream_message(id : String, stream : StreamPayload) -> ConnectorMessage {
+  ConnectorMessage::{
+    fields: [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+    ],
+    stream: Option::Some(stream),
+  }
+}
+
+fn read_u32_be(bytes : Bytes, start : Int) -> Int64 {
+  let mut v = 0L
+  let mut i = 0
+  while i < 4 {
+    v = (v << 8) | (bytes[start + i].to_int() & 0xFF).to_int64()
+    i = i + 1
+  }
+  v
+}
+
+fn write_u32_be(bytes : Bytes, start : Int, value : Int64) -> Unit {
+  bytes[start] = ((value >> 24) & 255L).to_int().to_byte()
+  bytes[start + 1] = ((value >> 16) & 255L).to_int().to_byte()
+  bytes[start + 2] = ((value >> 8) & 255L).to_int().to_byte()
+  bytes[start + 3] = (value & 255L).to_int().to_byte()
+}
+
+fn copy_slice(src : Bytes, start : Int, len : Int) -> Bytes {
+  let out = Bytes::new(len)
+  let mut i = 0
+  while i < len {
+    out[i] = src[start + i]
+    i = i + 1
+  }
+  out
+}
+
+/// Formats an IEEE-754 `Double` according to ECMA-262 §6.1.6.1.20 (`Number::toString`)
+/// so JSON header lengths match Node 24 (`JSON.stringify`) byte-for-byte.
+fn write_ecma_double(sb : StringBuilder, d : Double) -> Unit {
+  let bits = d.to_bits()
+  let ab = bits & 0x7FFFFFFFFFFFFFFFL
+  if ab >= 0x7FF0000000000000L {
+    sb.write_string("null")
+    return
+  }
+  if ab == 0L {
+    sb.write_char('0')
+    return
+  }
+  let neg = bits < 0L
+  let pos = if neg { -d } else { d }
+  if neg {
+    sb.write_char('-')
+  }
+  let raw_sb = StringBuilder::new()
+  raw_sb.write_double(pos)
+  let raw = raw_sb.to_string()
+  let raw_len = raw.length()
+
+  // Parse shortest decimal representation emitted by write_double into
+  // significant digits (no leading/trailing zeros) and decimal point position `n`
+  // such that pos = 0.<digits> * 10^n.
+  let mut e_pos = raw_len
+  let mut i = 0
+  while i < raw_len {
+    let c = raw.code_unit_at(i)
+    if c == 101 || c == 69 {
+      e_pos = i
+      break
+    }
+    i = i + 1
+  }
+
+  let mut exp_val = 0
+  if e_pos < raw_len {
+    let mut ei = e_pos + 1
+    let mut exp_neg = false
+    if ei < raw_len {
+      let sc = raw.code_unit_at(ei)
+      if sc == 45 {
+        exp_neg = true
+        ei = ei + 1
+      } else if sc == 43 {
+        ei = ei + 1
+      }
+    }
+    while ei < raw_len {
+      let dc = raw.code_unit_at(ei) - 48
+      if dc >= 0 && dc <= 9 {
+        exp_val = exp_val * 10 + dc
+      }
+      ei = ei + 1
+    }
+    if exp_neg {
+      exp_val = 0 - exp_val
+    }
+  }
+
+  let all_digits : Array[Byte] = []
+  let mut int_digits = 0
+  let mut seen_dot = false
+  let mut first_nz = -1
+  let mut last_nz = -1
+  let mut mi = 0
+  while mi < e_pos {
+    let c = raw.code_unit_at(mi)
+    if c == 46 {
+      seen_dot = true
+    } else if c >= 48 && c <= 57 {
+      let idx = all_digits.length()
+      all_digits.push(c.to_byte())
+      if !seen_dot {
+        int_digits = int_digits + 1
+      }
+      if c != 48 {
+        if first_nz < 0 {
+          first_nz = idx
+        }
+        last_nz = idx
+      }
+    }
+    mi = mi + 1
+  }
+
+  if first_nz < 0 {
+    sb.write_char('0')
+    return
+  }
+
+  let k = last_nz - first_nz + 1
+  let n = int_digits - first_nz + exp_val
+
+  if k <= n && n <= 21 {
+    let mut di = first_nz
+    while di <= last_nz {
+      sb.write_byte(all_digits[di])
+      di = di + 1
+    }
+    let mut z = 0
+    while z < n - k {
+      sb.write_char('0')
+      z = z + 1
+    }
+  } else if 0 < n && n <= 21 {
+    let mut di = 0
+    while di < n {
+      sb.write_byte(all_digits[first_nz + di])
+      di = di + 1
+    }
+    sb.write_char('.')
+    while di < k {
+      sb.write_byte(all_digits[first_nz + di])
+      di = di + 1
+    }
+  } else if -6 < n && n <= 0 {
+    sb.write_string("0.")
+    let mut z = 0
+    while z < 0 - n {
+      sb.write_char('0')
+      z = z + 1
+    }
+    let mut di = first_nz
+    while di <= last_nz {
+      sb.write_byte(all_digits[di])
+      di = di + 1
+    }
+  } else {
+    sb.write_byte(all_digits[first_nz])
+    if k > 1 {
+      sb.write_char('.')
+      let mut di = first_nz + 1
+      while di <= last_nz {
+        sb.write_byte(all_digits[di])
+        di = di + 1
+      }
+    }
+    sb.write_char('e')
+    let exp_out = n - 1
+    if exp_out >= 0 {
+      sb.write_char('+')
+      sb.write_string(exp_out.to_string())
+    } else {
+      sb.write_char('-')
+      sb.write_string((0 - exp_out).to_string())
+    }
+  }
+}
+
+fn write_ecma_json(sb : StringBuilder, v : json::JsonValue) -> Unit {
+  match v {
+    json::JsonValue::JNull => sb.write_string("null")
+    json::JsonValue::JBool(b) => sb.write_string(if b { "true" } else { "false" })
+    json::JsonValue::JInt(n) => sb.write_string(n.to_string())
+    json::JsonValue::JFloat(d) => write_ecma_double(sb, d)
+    json::JsonValue::JStr(s) => json::write_json_string(sb, s)
+    json::JsonValue::JArr(items) => {
+      sb.write_char('[')
+      let mut i = 0
+      while i < items.length() {
+        if i > 0 {
+          sb.write_char(',')
+        }
+        write_ecma_json(sb, items[i])
+        i = i + 1
+      }
+      sb.write_char(']')
+    }
+    json::JsonValue::JObj(fields) => {
+      sb.write_char('{')
+      let mut i = 0
+      while i < fields.length() {
+        if i > 0 {
+          sb.write_char(',')
+        }
+        json::write_json_string(sb, fields[i].key)
+        sb.write_char(':')
+        write_ecma_json(sb, fields[i].value)
+        i = i + 1
+      }
+      sb.write_char('}')
+    }
+  }
+}
+
+/// Compact JSON serialization with ECMA-262 number formatting matching Node `JSON.stringify`.
+pub fn stringify_ecma_json(v : json::JsonValue) -> String {
+  let sb = StringBuilder::new()
+  write_ecma_json(sb, v)
+  sb.to_string()
+}
+
+/// Collapses duplicate keys in a JSON object tree (last key wins, matching JS `JSON.parse`
+/// and Elixir `Jason.decode`).
+fn dedup_object_fields(fields : Array[json::JsonField]) -> Array[json::JsonField] {
+  let out : Array[json::JsonField] = []
+  let mut i = 0
+  while i < fields.length() {
+    let f = json::field(fields[i].key, dedup_json_value(fields[i].value))
+    let mut found = -1
+    let mut j = 0
+    while j < out.length() {
+      if out[j].key == f.key {
+        found = j
+        break
+      }
+      j = j + 1
+    }
+    if found >= 0 {
+      out[found] = f
+    } else {
+      out.push(f)
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn dedup_json_value(v : json::JsonValue) -> json::JsonValue {
+  match v {
+    json::JsonValue::JObj(fs) => json::JsonValue::JObj(dedup_object_fields(fs))
+    json::JsonValue::JArr(items) => {
+      let out : Array[json::JsonValue] = []
+      let mut i = 0
+      while i < items.length() {
+        out.push(dedup_json_value(items[i]))
+        i = i + 1
+      }
+      json::JsonValue::JArr(out)
+    }
+    _ => v
+  }
+}
+
+fn is_omitted_top_level(v : json::JsonValue) -> Bool {
+  match v {
+    json::JsonValue::JNull => true
+    json::JsonValue::JBool(b) => !b
+    json::JsonValue::JInt(n) => n == 0L
+    json::JsonValue::JFloat(f) => f == 0.0
+    json::JsonValue::JStr(s) => s.length() == 0
+    _ => false
+  }
+}
+
+fn upsert_extra(extra : Array[json::JsonField], key : String, v : json::JsonValue) -> Unit {
+  let mut i = 0
+  while i < extra.length() {
+    if extra[i].key == key {
+      extra[i] = json::field(key, v)
+      return
+    }
+    i = i + 1
+  }
+  extra.push(json::field(key, v))
+}
+
+fn remove_extra(extra : Array[json::JsonField], key : String) -> Unit {
+  let mut i = 0
+  while i < extra.length() {
+    if extra[i].key == key {
+      let next : Array[json::JsonField] = []
+      let mut j = 0
+      while j < extra.length() {
+        if j != i {
+          next.push(extra[j])
+        }
+        j = j + 1
+      }
+      extra.clear()
+      let mut k = 0
+      while k < next.length() {
+        extra.push(next[k])
+        k = k + 1
+      }
+      return
+    }
+    i = i + 1
+  }
+}
+
+fn parse_stream_fields(
+  fields : Array[json::JsonField],
+  override_bytes : Option[Bytes],
+) -> StreamPayload {
+  let deduped = dedup_object_fields(fields)
+  let mut channel : Option[String] = Option::None
+  let mut data = StreamData::Absent
+  let mut eof : Option[Bool] = Option::None
+  let mut seq = StreamSeq::Absent
+  let extra : Array[json::JsonField] = []
+  let mut i = 0
+  while i < deduped.length() {
+    let f = deduped[i]
+    if f.key == "channel" {
+      match f.value {
+        json::JsonValue::JStr(s) => {
+          channel = Option::Some(s)
+          remove_extra(extra, "channel")
+        }
+        _ => {
+          channel = Option::None
+          upsert_extra(extra, "channel", f.value)
+        }
+      }
+    } else if f.key == "data" {
+      match f.value {
+        json::JsonValue::JStr(s) => {
+          data = StreamData::Text(s)
+          remove_extra(extra, "data")
+        }
+        _ => {
+          data = StreamData::Absent
+          upsert_extra(extra, "data", f.value)
+        }
+      }
+    } else if f.key == "eof" {
+      match f.value {
+        json::JsonValue::JBool(b) => {
+          eof = Option::Some(b)
+          remove_extra(extra, "eof")
+        }
+        _ => {
+          eof = Option::None
+          upsert_extra(extra, "eof", f.value)
+        }
+      }
+    } else if f.key == "seq" {
+      match f.value {
+        json::JsonValue::JInt(n) => {
+          seq = StreamSeq::Int(n)
+          remove_extra(extra, "seq")
+        }
+        json::JsonValue::JFloat(v) => {
+          seq = StreamSeq::Float(v)
+          remove_extra(extra, "seq")
+        }
+        _ => {
+          seq = StreamSeq::Absent
+          upsert_extra(extra, "seq", f.value)
+        }
+      }
+    } else {
+      upsert_extra(extra, f.key, f.value)
+    }
+    i = i + 1
+  }
+  match override_bytes {
+    Option::Some(raw) => {
+      data = StreamData::RawBytes(raw)
+      remove_extra(extra, "data")
+    }
+    Option::None => ()
+  }
+  StreamPayload::{ channel: channel, data: data, eof: eof, seq: seq, extra: extra }
+}
+
+fn encode_stream_obj(stream : StreamPayload, include_data : Bool) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  match stream.channel {
+    Option::Some(ch) =>
+    if ch.length() > 0 {
+      out.push(json::field("channel", json::JsonValue::JStr(ch)))
+    }
+    Option::None => ()
+  }
+  if include_data {
+    match stream.data {
+      StreamData::Absent => ()
+      StreamData::Text(s) =>
+      if s.length() > 0 {
+        out.push(json::field("data", json::JsonValue::JStr(s)))
+      }
+      StreamData::RawBytes(b) =>
+      if b.length() > 0 {
+        out.push(json::field("data", json::JsonValue::JStr(base64::encode(b))))
+      }
+    }
+  }
+  match stream.eof {
+    Option::Some(true) => out.push(json::field("eof", json::JsonValue::JBool(true)))
+    _ => ()
+  }
+  match stream.seq {
+    StreamSeq::Absent => ()
+    StreamSeq::Int(n) =>
+    if n != 0L {
+      out.push(json::field("seq", json::JsonValue::JInt(n)))
+    }
+    StreamSeq::Float(d) => {
+      let ab = d.to_bits() & 0x7FFFFFFFFFFFFFFFL
+      if ab != 0L && ab < 0x7FF0000000000000L {
+        out.push(json::field("seq", json::JsonValue::JFloat(d)))
+      }
+    }
+  }
+  json::JsonValue::JObj(out)
+}
+
+fn encode_message_inner(msg : ConnectorMessage, include_stream_data : Bool) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  let mut emitted_stream = false
+  let mut i = 0
+  while i < msg.fields.length() {
+    let f = msg.fields[i]
+    if f.key == "stream" {
+      match msg.stream {
+        Option::Some(s) => {
+          out.push(json::field("stream", encode_stream_obj(s, include_stream_data)))
+          emitted_stream = true
+        }
+        Option::None =>
+        if !is_omitted_top_level(f.value) {
+          match f.value {
+            json::JsonValue::JObj(sf) => {
+              let parsed = parse_stream_fields(sf, Option::None)
+              out.push(json::field("stream", encode_stream_obj(parsed, include_stream_data)))
+            }
+            _ => out.push(f)
+          }
+        }
+      }
+      i = i + 1
+      continue
+    }
+    if !is_omitted_top_level(f.value) {
+      out.push(f)
+    }
+    i = i + 1
+  }
+  if !emitted_stream {
+    match msg.stream {
+      Option::Some(s) => out.push(json::field("stream", encode_stream_obj(s, include_stream_data)))
+      Option::None => ()
+    }
+  }
+  json::JsonValue::JObj(out)
+}
+
+/// Drops empty top-level fields (null/false/0/"") matching Go omitempty and `message.ts:37-60`,
+/// preserving empty objects/arrays (including `skills: []`) and nested values verbatim.
+pub fn encode_message(msg : ConnectorMessage) -> json::JsonValue {
+  encode_message_inner(msg, true)
+}
+
+pub fn encode_message_json(msg : ConnectorMessage) -> String {
+  stringify_ecma_json(encode_message(msg))
+}
+
+/// Encodes `msg` as a `0x02` binary stream frame when `msg.stream.data` is `RawBytes`;
+/// returns `None` otherwise without mutating `msg`.
+pub fn binary_stream_frame(msg : ConnectorMessage) -> Option[Bytes] {
+  let raw = match msg.stream {
+    Option::Some(s) =>
+    match s.data {
+      StreamData::RawBytes(b) => b
+      _ => return Option::None
+    }
+    Option::None => return Option::None
+  }
+  let head_json = stringify_ecma_json(encode_message_inner(msg, false))
+  let head_bytes = head_json.to_bytes()
+  let head_len = head_bytes.length()
+  let raw_len = raw.length()
+  let out = Bytes::new(5 + head_len + raw_len)
+  out[0] = STREAM_FRAME.to_byte()
+  write_u32_be(out, 1, head_len.to_int64())
+  let mut i = 0
+  while i < head_len {
+    out[5 + i] = head_bytes[i]
+    i = i + 1
+  }
+  let mut j = 0
+  while j < raw_len {
+    out[5 + head_len + j] = raw[j]
+    j = j + 1
+  }
+  Option::Some(out)
+}
+
+/// Negotiates outgoing wire format: binary `0x02` only when `can_send_binary`,
+/// `peer_binary_streams`, and `stream.data` is `RawBytes`; otherwise text JSON.
+pub fn encode_outgoing(
+  msg : ConnectorMessage,
+  can_send_binary : Bool,
+  peer_binary_streams : Bool,
+) -> OutgoingFrame {
+  if can_send_binary && peer_binary_streams {
+    match binary_stream_frame(msg) {
+      Option::Some(frame) => return OutgoingFrame::Binary(frame)
+      Option::None => ()
+    }
+  }
+  OutgoingFrame::Text(encode_message_json(msg))
+}
+
+/// Encodes a `0x01` relay binary frame: `[0x01][peer32][payload]`.
+/// Rejects peer ids whose length is not exactly 32 bytes; allows empty payloads (total 33 B).
+pub fn encode_relay(peer : Bytes, payload : Bytes) -> Result[Bytes, String] {
+  if peer.length() != RELAY_PEER_LEN {
+    return Err("relay peer id must be 32 bytes")
+  }
+  let plen = payload.length()
+  let out = Bytes::new(1 + RELAY_PEER_LEN + plen)
+  out[0] = RELAY_FRAME.to_byte()
+  let mut i = 0
+  while i < RELAY_PEER_LEN {
+    out[1 + i] = peer[i]
+    i = i + 1
+  }
+  let mut j = 0
+  while j < plen {
+    out[1 + RELAY_PEER_LEN + j] = payload[j]
+    j = j + 1
+  }
+  Ok(out)
+}
+
+/// Returns stream chunk bytes directly when `RawBytes`, or decodes standard base64 text.
+/// Callers reading non-byte text payloads (such as `done` JSON) read `StreamData::Text` directly.
+pub fn stream_bytes(stream : StreamPayload) -> Result[Bytes, String] {
+  match stream.data {
+    StreamData::RawBytes(b) => Ok(b)
+    StreamData::Absent => Ok(Bytes::new(0))
+    StreamData::Text(s) => {
+      if s.length() == 0 {
+        return Ok(Bytes::new(0))
+      }
+      match base64::decode(s) {
+        Ok(b) => Ok(b)
+        Err(_) => Err("invalid base64 in stream.data")
+      }
+    }
+  }
+}
+
+/// Decodes one complete binary WebSocket message (`0x02` stream frame or `0x01` relay frame).
+/// Checks length bounds with wide `Int64` before slicing, preserves explicit decoded stream
+/// fields and extension keys, overwrites `stream.data` with trailing bytes, and distinguishes
+/// JSON parse failures from ignored frames.
+pub fn decode_binary(frame : Bytes) -> BinaryDecodeResult {
+  let total = frame.length()
+  if total == 0 {
+    return BinaryDecodeResult::Ignored("empty_frame")
+  }
+  let kind = frame[0].to_int() & 0xFF
+  if kind == RELAY_FRAME {
+    if total < 1 + RELAY_PEER_LEN {
+      return BinaryDecodeResult::Ignored("relay_short_frame")
+    }
+    let peer = copy_slice(frame, 1, RELAY_PEER_LEN)
+    let payload = copy_slice(frame, 1 + RELAY_PEER_LEN, total - 1 - RELAY_PEER_LEN)
+    return BinaryDecodeResult::Relay(peer, payload)
+  }
+  if kind != STREAM_FRAME {
+    return BinaryDecodeResult::Ignored("unknown_binary_frame_kind")
+  }
+  if total < 5 {
+    return BinaryDecodeResult::Ignored("stream_short_frame")
+  }
+  let head_len_i64 = read_u32_be(frame, 1)
+  let remaining_i64 = (total - 5).to_int64()
+  if head_len_i64 > remaining_i64 {
+    return BinaryDecodeResult::Ignored("stream_length_out_of_bounds")
+  }
+  let head_len = head_len_i64.to_int()
+  let head_bytes = copy_slice(frame, 5, head_len)
+  if !is_valid_utf8(head_bytes) {
+    return BinaryDecodeResult::InvalidJson("invalid utf-8 in stream header")
+  }
+  let head_str = head_bytes.view(0, head_len).to_string()
+  let parsed = match json::parse(head_str) {
+    Ok(v) => v
+    Err(e) => return BinaryDecodeResult::InvalidJson(e)
+  }
+  let raw_top_fields = match parsed {
+    json::JsonValue::JObj(fs) => fs
+    _ => return BinaryDecodeResult::Ignored("stream_head_not_object")
+  }
+  let top_fields = dedup_object_fields(raw_top_fields)
+  let tail = copy_slice(frame, 5 + head_len, total - 5 - head_len)
+  let mut found_stream = false
+  let mut stream_payload = empty_stream()
+  let out_fields : Array[json::JsonField] = []
+  let mut i = 0
+  while i < top_fields.length() {
+    let f = top_fields[i]
+    if f.key == "stream" {
+      match f.value {
+        json::JsonValue::JObj(sf) => {
+          stream_payload = parse_stream_fields(sf, Option::Some(tail))
+          found_stream = true
+        }
+        json::JsonValue::JArr(_) => return BinaryDecodeResult::Ignored("stream_field_is_array")
+        _ => return BinaryDecodeResult::Ignored("stream_field_not_object")
+      }
+    } else {
+      out_fields.push(f)
+    }
+    i = i + 1
+  }
+  if !found_stream {
+    return BinaryDecodeResult::Ignored("stream_field_missing")
+  }
+  BinaryDecodeResult::Stream(ConnectorMessage::{
+    fields: out_fields,
+    stream: Option::Some(stream_payload),
+  })
+}
+
+/// Decodes one text JSON WebSocket envelope, preserving unknown top-level keys,
+/// explicit stream fields, stream extension fields, and keeping `stream.data` as text.
+pub fn decode_text(raw : String) -> Result[ConnectorMessage, String] {
+  let parsed = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let raw_top_fields = match parsed {
+    json::JsonValue::JObj(fs) => fs
+    _ => return Err("connector message must be a JSON object")
+  }
+  let top_fields = dedup_object_fields(raw_top_fields)
+  let mut stream_opt : Option[StreamPayload] = Option::None
+  let out_fields : Array[json::JsonField] = []
+  let mut i = 0
+  while i < top_fields.length() {
+    let f = top_fields[i]
+    if f.key == "stream" {
+      match f.value {
+        json::JsonValue::JObj(sf) => stream_opt = Option::Some(parse_stream_fields(sf, Option::None))
+        _ => out_fields.push(f)
+      }
+    } else {
+      out_fields.push(f)
+    }
+    i = i + 1
+  }
+  Ok(ConnectorMessage::{ fields: out_fields, stream: stream_opt })
+}
+
+fn decoded_stream_json(stream : StreamPayload, include_text_data : Bool) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  match stream.channel {
+    Option::Some(ch) => out.push(json::field("channel", json::JsonValue::JStr(ch)))
+    Option::None => ()
+  }
+  if include_text_data {
+    match stream.data {
+      StreamData::Text(s) => out.push(json::field("data", json::JsonValue::JStr(s)))
+      _ => ()
+    }
+  }
+  match stream.eof {
+    Option::Some(b) => out.push(json::field("eof", json::JsonValue::JBool(b)))
+    Option::None => ()
+  }
+  match stream.seq {
+    StreamSeq::Absent => ()
+    StreamSeq::Int(n) => out.push(json::field("seq", json::JsonValue::JInt(n)))
+    StreamSeq::Float(d) => out.push(json::field("seq", json::JsonValue::JFloat(d)))
+  }
+  let mut i = 0
+  while i < stream.extra.length() {
+    out.push(stream.extra[i])
+    i = i + 1
+  }
+  json::JsonValue::JObj(out)
+}
+
+/// Renders a decoded `ConnectorMessage` into a JSON object preserving explicit stream field
+/// presence and extension keys (omitting raw binary `stream.data`, preserving text `stream.data`).
+pub fn decoded_head_json(msg : ConnectorMessage) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  let mut i = 0
+  while i < msg.fields.length() {
+    out.push(msg.fields[i])
+    i = i + 1
+  }
+  match msg.stream {
+    Option::Some(s) => {
+      let include_text_data = match s.data {
+        StreamData::Text(_) => true
+        _ => false
+      }
+      out.push(json::field("stream", decoded_stream_json(s, include_text_data)))
+    }
+    Option::None => ()
+  }
+  json::JsonValue::JObj(out)
+}

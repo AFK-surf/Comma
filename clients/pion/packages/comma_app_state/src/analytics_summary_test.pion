@@ -1,0 +1,162 @@
+// Strict 3-way allowlist and isolation tests for `comma_mesh_summary`,
+// `comma_crash_summary`, and `comma_frame_summary`.
+
+import "json"
+
+test "analytics_summary: comma_mesh_summary recognized and allows all 33 int metrics plus mesh_impl/window_kind" {
+  debug_assert(analytics_is_summary("comma_mesh_summary"), "is summary")
+  debug_assert(analytics_is_summary("comma_crash_summary"), "crash still summary")
+  debug_assert(analytics_is_summary("comma_frame_summary"), "frame still summary")
+  for kind in ["periodic", "quit", "recovered"] {
+    let props : Array[(String, json::Json)] = [
+      ("runtime", json::Json::Str("electron")),
+      ("client_engine", json::Json::Str("pion")),
+      ("window_role", json::Json::Str("main-window")),
+      ("channel", json::Json::Str("prod")),
+      ("app_version", json::Json::Str("2.0.0-pion.613")),
+      ("build_sha", json::Json::Str("unknown")),
+      ("$lib", json::Json::Str("web")),
+      ("$device_type", json::Json::Str("Desktop")),
+      ("$os", json::Json::Str("Mac OS X")),
+      ("$os_version", json::Json::Str("10.15.7")),
+      ("$process_person_profile", json::Json::Bool(false)),
+      ("mesh_impl", json::Json::Str("pion")),
+      ("window_kind", json::Json::Str(kind)),
+      ("window_ms", json::Json::Int(600000L)),
+      ("bind_ok", json::Json::Int(1L)),
+      ("bind_err", json::Json::Int(0L)),
+      ("net_changes", json::Json::Int(2L)),
+      ("conn_ok", json::Json::Int(3L)),
+      ("conn_err_timeout", json::Json::Int(1L)),
+      ("conn_err_unreachable", json::Json::Int(0L)),
+      ("conn_err_refused", json::Json::Int(1L)),
+      ("conn_err_protocol", json::Json::Int(0L)),
+      ("conn_ms_p50", json::Json::Int(100L)),
+      ("conn_ms_p95", json::Json::Int(500L)),
+      ("conn_ms_max", json::Json::Int(750L)),
+      ("ask_ok", json::Json::Int(42L)),
+      ("ask_err_timeout", json::Json::Int(1L)),
+      ("ask_err_disconnected", json::Json::Int(2L)),
+      ("ask_err_unreachable", json::Json::Int(0L)),
+      ("ask_err_other", json::Json::Int(1L)),
+      ("ask_ms_p95", json::Json::Int(250L)),
+      ("stream_open_ok", json::Json::Int(45L)),
+      ("stream_limit_hits", json::Json::Int(1L)),
+      ("stream_stalls", json::Json::Int(2L)),
+      ("via_direct_ms", json::Json::Int(400000L)),
+      ("via_relay_ms", json::Json::Int(150000L)),
+      ("via_salix_ms", json::Json::Int(50000L)),
+      ("via_switches", json::Json::Int(3L)),
+      ("carry_ok", json::Json::Int(4L)),
+      ("carry_err", json::Json::Int(1L)),
+      ("pkt_drops_udp_stuck", json::Json::Int(2L)),
+      ("pkt_drops_home_relay", json::Json::Int(3L)),
+      ("pkt_drops_salix_unsent", json::Json::Int(4L)),
+      ("open_fds_max", json::Json::Int(128L)),
+      ("mesh_items_max", json::Json::Int(16L)),
+      ("poller_table_full", json::Json::Int(0L)),
+    ]
+    let clean = match analytics_sanitize(AnalyticsEvent::{ name: "comma_mesh_summary", props }) {
+      Some(e) => json::Json::obj(e.props)
+      None => abort("valid comma_mesh_summary rejected: " + kind)
+    }
+    debug_assert(clean.get_str("mesh_impl") == Some("pion"), "mesh_impl")
+    debug_assert(clean.get_str("window_kind") == Some(kind), "window_kind")
+    debug_assert(clean.get_i64("window_ms") == Some(600000L), "window_ms")
+    debug_assert(clean.get_i64("ask_ok") == Some(42L), "ask_ok")
+    debug_assert(clean.get_i64("pkt_drops_salix_unsent") == Some(4L), "pkt_drops_salix_unsent")
+    debug_assert(clean.get_i64("open_fds_max") == Some(128L), "open_fds_max")
+    debug_assert(clean.get_i64("poller_table_full") == Some(0L), "poller_table_full")
+  }
+}
+
+test "analytics_summary: comma_mesh_summary rejects missing/invalid required fields, negative/overflow ints, unknown keys, PII, and cross-event keys" {
+  // Missing mesh_impl or window_kind -> None.
+  debug_assert(analytics_sanitize(AnalyticsEvent::{ name: "comma_mesh_summary", props: [("window_kind", json::Json::Str("periodic"))] }) is None, "missing mesh_impl")
+  debug_assert(analytics_sanitize(AnalyticsEvent::{ name: "comma_mesh_summary", props: [("mesh_impl", json::Json::Str("pion"))] }) is None, "missing window_kind")
+  debug_assert(analytics_sanitize(AnalyticsEvent::{ name: "comma_mesh_summary", props: [("mesh_impl", json::Json::Str("rust")), ("window_kind", json::Json::Str("periodic"))] }) is None, "bad mesh_impl")
+  debug_assert(analytics_sanitize(AnalyticsEvent::{ name: "comma_mesh_summary", props: [("mesh_impl", json::Json::Str("pion")), ("window_kind", json::Json::Str("adhoc"))] }) is None, "bad window_kind")
+
+  // Strip unknown, negative, overflow, PII, and crash/frame-only keys.
+  let dirty = AnalyticsEvent::{
+    name: "comma_mesh_summary",
+    props: [
+      ("mesh_impl", json::Json::Str("pion")),
+      ("window_kind", json::Json::Str("periodic")),
+      ("conn_ok", json::Json::Int(5L)),
+      ("ask_ok", json::Json::Int(-1L)),
+      ("bind_ok", json::Json::Int(2147483648L)),
+      ("station_id", json::Json::Str("st_secret")),
+      ("workspace_id", json::Json::Str("ws_secret")),
+      ("email", json::Json::Str("lin@example.com")),
+      ("$ip", json::Json::Str("192.0.2.1")),
+      ("url", json::Json::Str("https://example.test/secret")),
+      ("error", json::Json::Str("dial tcp 192.0.2.1:443 refused")),
+      ("unknown_metric", json::Json::Int(9L)),
+      ("route", json::Json::Str("chat")),
+      ("long_frames_50ms", json::Json::Int(3L)),
+      ("crash_kind", json::Json::Str("sigsegv")),
+      ("last_breadcrumb", json::Json::Str("boot")),
+    ],
+  }
+  let clean = match analytics_sanitize(dirty) {
+    Some(e) => json::Json::obj(e.props)
+    None => abort("valid mesh summary with dirty extra keys should sanitize")
+  }
+  debug_assert(clean.get_str("mesh_impl") == Some("pion"), "mesh_impl kept")
+  debug_assert(clean.get_str("window_kind") == Some("periodic"), "window_kind kept")
+  debug_assert(clean.get_i64("conn_ok") == Some(5L), "conn_ok kept")
+  for dropped in [
+    "ask_ok", "bind_ok", "station_id", "workspace_id", "email", "$ip", "url", "error",
+    "unknown_metric", "route", "long_frames_50ms", "crash_kind", "last_breadcrumb",
+  ] {
+    debug_assert(clean.get(dropped) is None, "must drop: " + dropped)
+  }
+}
+
+test "analytics_summary: strict 3-way dispatch blocks mesh keys from leaking into crash and frame summaries" {
+  let crash = AnalyticsEvent::{
+    name: "comma_crash_summary",
+    props: [
+      ("crash_kind", json::Json::Str("sigsegv")),
+      ("last_breadcrumb", json::Json::Str("route:chat")),
+      ("mesh_impl", json::Json::Str("pion")),
+      ("window_kind", json::Json::Str("periodic")),
+      ("conn_ok", json::Json::Int(3L)),
+      ("window_ms", json::Json::Int(600000L)),
+      ("route", json::Json::Str("chat")),
+      ("long_frames_50ms", json::Json::Int(2L)),
+    ],
+  }
+  let clean_crash = match analytics_sanitize(crash) {
+    Some(e) => json::Json::obj(e.props)
+    None => abort("valid crash summary")
+  }
+  debug_assert(clean_crash.get_str("crash_kind") == Some("sigsegv"), "crash_kind")
+  debug_assert(clean_crash.get_str("last_breadcrumb") == Some("route:chat"), "last_breadcrumb")
+  for blocked in ["mesh_impl", "window_kind", "conn_ok", "window_ms", "route", "long_frames_50ms"] {
+    debug_assert(clean_crash.get(blocked) is None, "crash must block: " + blocked)
+  }
+
+  let frame = AnalyticsEvent::{
+    name: "comma_frame_summary",
+    props: [
+      ("route", json::Json::Str("chat")),
+      ("long_frames_50ms", json::Json::Int(4L)),
+      ("mesh_impl", json::Json::Str("pion")),
+      ("window_kind", json::Json::Str("periodic")),
+      ("ask_ok", json::Json::Int(10L)),
+      ("open_fds_max", json::Json::Int(64L)),
+      ("crash_kind", json::Json::Str("sigsegv")),
+    ],
+  }
+  let clean_frame = match analytics_sanitize(frame) {
+    Some(e) => json::Json::obj(e.props)
+    None => abort("valid frame summary")
+  }
+  debug_assert(clean_frame.get_str("route") == Some("chat"), "route")
+  debug_assert(clean_frame.get_i64("long_frames_50ms") == Some(4L), "long_frames_50ms")
+  for blocked in ["mesh_impl", "window_kind", "ask_ok", "open_fds_max", "crash_kind"] {
+    debug_assert(clean_frame.get(blocked) is None, "frame must block: " + blocked)
+  }
+}

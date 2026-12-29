@@ -431,6 +431,8 @@ export const taskConversationSchema = lazySchema(() =>
       runs_on: taskRunsOnSchema,
       /** Set when this Task builds a Comma Mini App. */
       mini_app: taskMiniAppSchema,
+      /** Set when this Task's primary deliverable is generating or editing an image. */
+      image_generation: z.boolean().optional().catch(undefined),
       labels: z.array(z.string()).optional(),
       /** A coding Task's pull request, as last read from GitHub. */
       pull_request: taskPullRequestSchema,
@@ -629,6 +631,7 @@ export const taskSummarySchema = lazySchema(() =>
       origin: z.string().max(256).optional(),
       runs_on: taskRunsOnSchema,
       mini_app: taskMiniAppSchema,
+      image_generation: z.boolean().optional().catch(undefined),
       loop: z.unknown().transform(taskLoop).optional(),
       /** The model the Task runs on, when known. */
       model: taskModelSummarySchema,

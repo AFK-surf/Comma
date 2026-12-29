@@ -973,6 +973,12 @@ pub let media_part_max : Int = 8388608
 /// A message attachment's inline type (inlineMedia.ts `inlineMediaTypeOf`), else a file card. Name and MIME must agree
 /// where both are said; an undeclared type (`""`, `application/octet-stream`) goes by the name alone.
 pub fn inline_media_type(name : String, mime : String) -> String {
+  let (bare, dot) = media_name_dot(name)
+  media_type_for_suffix(bare, dot, mime)
+}
+
+// (a name without its query, and where its suffix's dot is, -1 without one)
+fn media_name_dot(name : String) -> (String, Int) {
   // (`inlineMediaName`: a locator-shaped name keeps its type in the path, not the query)
   let mut cut = name.length()
   for i in 0..<name.length() {
@@ -995,7 +1001,7 @@ pub fn inline_media_type(name : String, mime : String) -> String {
       dot = i
     }
   }
-  media_type_for_suffix(bare, if dot > base { dot } else { -1 }, mime)
+  (bare, if dot > base { dot } else { -1 })
 }
 
 fn media_type_for_suffix(bare : String, dot : Int, mime : String) -> String {
@@ -1007,6 +1013,11 @@ fn media_type_for_suffix(bare : String, dot : Int, mime : String) -> String {
       "jpg" | "jpeg" => "image/jpeg"
       "gif" => "image/gif"
       "webp" => "image/webp"
+      "mp3" => "audio/mpeg"
+      "m4a" => "audio/mp4"
+      "wav" => "audio/wav"
+      "aac" => "audio/aac"
+      "flac" => "audio/flac"
       _ => ""
     }
   } else {
@@ -1017,10 +1028,83 @@ fn media_type_for_suffix(bare : String, dot : Int, mime : String) -> String {
     "" | "application/octet-stream" => by_ext
     "video/x-m4v" => "video/mp4"
     "image/jpg" => "image/jpeg"
+    "audio/mp3" | "audio/x-mp3" => "audio/mpeg"
+    "audio/m4a" | "audio/x-m4a" => "audio/mp4"
+    "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => "audio/wav"
+    "audio/x-aac" => "audio/aac"
+    "audio/x-flac" => "audio/flac"
     "video/mp4" | "video/webm" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" => declared
+    "audio/mpeg" | "audio/mp4" | "audio/wav" | "audio/aac" | "audio/flac" => declared
     _ => ""
   }
   if dot >= 0 && by_ext != typed { "" } else { typed }
+}
+
+///|
+/// The media an Agent makes and a chat shows as such (inlineMedia.ts `ChatMediaKind`).
+#derive(Eq)
+pub enum ChatMediaKind {
+  Image
+  Video
+  Audio
+}
+
+pub let chat_media_kinds : Array[ChatMediaKind] = [ChatMediaKind::Image, ChatMediaKind::Video, ChatMediaKind::Audio]
+
+///|
+/// The kind's name, as its tool and its test labels say it.
+pub fn chat_media_word(kind : ChatMediaKind) -> String {
+  match kind {
+    ChatMediaKind::Image => "image"
+    ChatMediaKind::Video => "video"
+    ChatMediaKind::Audio => "audio"
+  }
+}
+
+///|
+/// What the tool makes, if it makes media (chatMediaGeneration.ts `generatedMediaKindOf`).
+pub fn media_kind_of_tool(tool : String) -> Option[ChatMediaKind] {
+  match tool {
+    "image.generate" => Some(ChatMediaKind::Image)
+    "video.generate" => Some(ChatMediaKind::Video)
+    "audio.generate" => Some(ChatMediaKind::Audio)
+    _ => None
+  }
+}
+
+///|
+/// What medium a file is, whether it shows in place or as a file card (inlineMedia.ts `attachmentMediaKindOf`).
+pub fn chat_file_media_kind(f : ChatFile) -> Option[ChatMediaKind] {
+  if f.kind == "image" {
+    return Some(ChatMediaKind::Image)
+  }
+  let declared = ascii_lower(comma_protocol::trim_es_whitespace(cut_at(f.mime, 0x3B).0.to_string()))
+  // (the type a server gives every `.ts` file by its name: source code far more often than a stream)
+  if declared == "video/mp2t" {
+    return None
+  }
+  if declared.starts_with("image/") {
+    return Some(ChatMediaKind::Image)
+  }
+  if declared.starts_with("video/") {
+    return Some(ChatMediaKind::Video)
+  }
+  if declared.starts_with("audio/") {
+    return Some(ChatMediaKind::Audio)
+  }
+  if declared != "" && declared != "application/octet-stream" {
+    return None
+  }
+  let (bare, dot) = media_name_dot(f.name)
+  if dot < 0 {
+    return None
+  }
+  match ascii_lower(bare.slice(dot + 1, bare.length())) {
+    "avif" | "bmp" | "gif" | "heic" | "heif" | "jpeg" | "jpg" | "png" | "svg" | "tif" | "tiff" | "webp" => Some(ChatMediaKind::Image)
+    "avi" | "m4v" | "mkv" | "mov" | "mp4" | "webm" => Some(ChatMediaKind::Video)
+    "aac" | "aif" | "aiff" | "flac" | "m4a" | "mp3" | "oga" | "ogg" | "opus" | "wav" => Some(ChatMediaKind::Audio)
+    _ => None
+  }
 }
 
 pub fn inline_video_type(name : String, mime : String) -> String {
@@ -1033,10 +1117,37 @@ pub fn inline_image_type(name : String, mime : String) -> String {
   if t.starts_with("image/") { t } else { "" }
 }
 
-// Both file and image blocks can carry a picture (imagePreviewRefs.ts `eligibleRemoteImage`): a name, a size of 0
-// (unknown) or 1..=`attachment_max_bytes` (a negative one is a declared empty or invalid size), an allowed type.
+///|
+/// The opaque local-file snapshot ref (`lfi1_<43-char>`) carried by `f`, if any.
+pub fn chat_file_local_ref(f : ChatFile) -> String {
+  if f.local && comma_protocol::is_valid_local_file_ref(f.path) { f.path } else { "" }
+}
+
+///|
+/// The sender's human-readable filesystem path for a local file, or `""` when `f.path` holds an opaque `lfi1_` token.
+pub fn chat_file_display_path(f : ChatFile) -> String {
+  if f.local && !comma_protocol::is_valid_local_file_ref(f.path) { f.path } else { "" }
+}
+
+pub fn local_file_media_key(ref_id : String) -> String {
+  "local:" + ref_id
+}
+
+pub fn local_file_ref_of_key(key : String) -> Option[String] {
+  if key.starts_with("local:") {
+    let ref_id = key.slice(6, key.length()).to_string()
+    if comma_protocol::is_valid_local_file_ref(ref_id) {
+      return Some(ref_id)
+    }
+  }
+  None
+}
+
+// Both file and image blocks can carry a picture (imagePreviewRefs.ts `eligibleRemoteImage`, `useImagePreviewTargets`):
+// a remote attachment or an opaque local snapshot (`lfi1_…`) with a name, size 0..=`attachment_max_bytes`, and an
+// allowed image MIME/extension. Arbitrary local filesystem paths are never previewed as inline images.
 pub fn chat_file_previews_as_image(f : ChatFile) -> Bool {
-  !f.local && f.name != "" && f.size >= 0L && f.size <= attachment_max_bytes && inline_image_type(f.name, f.mime) != ""
+  (!f.local || chat_file_local_ref(f) != "") && f.name != "" && f.size >= 0L && f.size <= attachment_max_bytes && inline_image_type(f.name, f.mime) != ""
 }
 
 // A picture's bytes as they came (Chat.#readMessageImage `inlineImageMediaTypeOf`): held to its name and the type the
@@ -1046,10 +1157,15 @@ pub fn chat_image_response_valid(name : String, bytes_len : Int, response_mime :
 }
 
 ///|
-/// Whether a message's file plays in its message (useInlineVideos.ts): an attachment of the message's own (`file` block,
-/// an `attachmentIndex`), not a path on the sender's machine, of a type `inline_video_type` admits.
-pub fn chat_file_plays_inline(f : ChatFile) -> Bool {
-  f.kind != "image" && f.index >= 0 && !f.local && inline_video_type(f.name, f.mime) != ""
+/// What a message's file plays as in its message, if it does (useInlineMedia.ts): an attachment of the message's own
+/// (`file` block, an `attachmentIndex`), not a path on the sender's machine, of a video's or a sound's type
+/// `inline_media_type` admits.
+pub fn chat_file_plays_as(f : ChatFile) -> Option[ChatMediaKind] {
+  if f.kind == "image" || f.index < 0 || f.local {
+    return None
+  }
+  let t = inline_media_type(f.name, f.mime)
+  if t.starts_with("video/") { Some(ChatMediaKind::Video) } else if t.starts_with("audio/") { Some(ChatMediaKind::Audio) } else { None }
 }
 
 ///|
@@ -1129,7 +1245,7 @@ pub fn is_thumbnail(key : String) -> Bool { key.starts_with("thumb:att:") }
 
 pub fn picture_key(f : ChatFile) -> String {
   let key = chat_file_key(f)
-  if f.hosted && f.index >= 0 { "thumb:" + key } else { key }
+  if f.hosted && f.index >= 0 && chat_file_local_ref(f) == "" { "thumb:" + key } else { key }
 }
 
 pub fn original_key(key : String) -> String {
@@ -1137,7 +1253,10 @@ pub fn original_key(key : String) -> String {
 }
 
 pub fn chat_file_key(f : ChatFile) -> String {
-  if f.index >= 0 {
+  let lref = chat_file_local_ref(f)
+  if lref != "" {
+    local_file_media_key(lref)
+  } else if f.index >= 0 {
     "att:" + f.message + ":" + f.index.to_string()
   } else if f.path != "" && !f.local {
     path_media_key(f.path)
@@ -1307,6 +1426,11 @@ pub let loopback_sign_in : String = "loopback_sign_in"
 /// The ability a host tells the model whose window can fill the display: the desktop's, and a browser that offers its
 /// page to. No phone's does, nor an iPhone's browser.
 pub let full_screen : String = "full_screen"
+
+///|
+/// The ability the desktop host tells the model when Live Control is available on this host
+/// (on Windows, requires Live Control enabled for the channel/env, Node station engine, and a QCC driver/pipe ready).
+pub let live_control_host : String = "live_control"
 
 ///|
 /// The app's release channel ("dev", "staging", or "prod"), fed from `CommaChannel` via `MoreFeed::Channel`.
@@ -1513,6 +1637,9 @@ pub enum MoreFeed {
   TaskMeta(Array[TaskMeta])
   // Comma Mini App build Tasks: `(task_id, mini_app)`.
   TaskMiniApps(Array[(String, TaskMiniApp)])
+  // The Tasks that make media: those whose Worker runs a tool that does now, and those made for an image
+  // (`image_generation: true`) from their start.
+  TaskMediaGen(Array[(ChatMediaKind, String)])
   // The Tasks listed that may not be archived, each with why (`not_finished`, or `unavailable` for anything else).
   TaskArchiveBans(Array[(String, String)])
   // Snapshots carried on `conversation_ref` message blocks, used when a referenced Task is not in `tasks`.
@@ -2476,6 +2603,8 @@ pub struct MoreState {
   // The names of the files opened from the palette, by their preview tab's key, before their Task's files are read.
   preview_names : signals::Signal[Array[(String, String)]]
   media : signals::Signal[Array[(String, MediaState)]]
+  // Per-key fine-grained reactive media cells so updating one image wakes only its own subscribers.
+  media_cells : Map[String, signals::Signal[Option[MediaState]]]
   // The parts read for players (media key, offset, the part) until each is taken (`MoreCmd::ForgetMediaSpan`).
   media_spans : signals::Signal[Array[(String, Int64, SpanRead)]]
   // The chat files' downloads asked since the session began (media key, how it stands).
@@ -2621,6 +2750,7 @@ pub struct MoreState {
   task_orders : signals::Signal[Array[(String, Array[String])]]
   task_meta : signals::Signal[Array[TaskMeta]]
   task_mini_apps : signals::Signal[Array[(String, TaskMiniApp)]]
+  task_media_gen : signals::Signal[Array[(ChatMediaKind, String)]]
   // (`TaskArchiveBans`; None: no host has said, a Task's own state tells)
   task_archive_bans : signals::Signal[Option[Array[(String, String)]]]
   task_ref_misses : signals::Signal[Array[String]]
@@ -2727,15 +2857,15 @@ pub fn AppModel::uploads_count(self : AppModel, thread : String) -> Int {
 }
 
 // Restoring or adding uploads must not spend a slot on an intake error.
-pub fn Attachments::add_uploads(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES, disk~ : Bool = false) -> (Attachments, Array[String]) {
-  if self.attachment_count() == self.items.length() { return self.add(files, pasted, max_bytes~, disk~) }
+pub fn Attachments::add_uploads(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES, disk~ : Bool = false, local_flags~ : Option[Array[Bool]] = None) -> (Attachments, Array[String]) {
+  if self.attachment_count() == self.items.length() { return self.add(files, pasted, max_bytes~, disk~, local_flags~) }
   let items : Array[DraftAttachment] = []
   let rejected : Array[DraftAttachment] = []
   for d in self.items {
     if d.key.starts_with(intake_failure_prefix) { rejected.push(d) } else { items.push(d) }
   }
   let uploads = Attachments::{ items, refused: None }
-  let (next, start) = uploads.add(files, pasted, max_bytes~, disk~)
+  let (next, start) = uploads.add(files, pasted, max_bytes~, disk~, local_flags~)
   next.items.extend(rejected)
   (next, start)
 }
@@ -3304,6 +3434,7 @@ pub fn MoreState::new() -> MoreState {
     thread_groups: signals::signal([]),
     preview_names: signals::signal([]),
     media: signals::signal([]),
+    media_cells: Map::new(),
     media_spans: signals::signal([]),
     chat_downloads: signals::signal([]),
     file_opens: signals::signal([]),
@@ -3407,6 +3538,7 @@ pub fn MoreState::new() -> MoreState {
     task_orders: signals::signal([]),
     task_meta: signals::signal([]),
     task_mini_apps: signals::signal([]),
+    task_media_gen: signals::signal([]),
     task_archive_bans: signals::signal(None),
     task_ref_misses: signals::signal([]),
     task_ref_archived: signals::signal([]),
@@ -3496,7 +3628,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.task_groups.set([])
   self.thread_groups.set([])
   self.preview_names.set([])
-  self.media.set([])
+  self.clear_media()
   self.chat_downloads.set([])
   self.attach_failed.clear()
   self.file_opens.set([])
@@ -3543,6 +3675,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.task_orders.set([])
   self.task_meta.set([])
   self.task_mini_apps.set([])
+  self.task_media_gen.set([])
   self.task_archive_bans.set(None)
   self.task_ref_snapshots.set([])
   self.task_ref_facts.set([])
@@ -3698,15 +3831,97 @@ pub fn AppModel::share_of(self : AppModel, task : String, file~ : String = "") -
   None
 }
 
+pub fn media_state_same(a : MediaState, b : MediaState) -> Bool {
+  match (a, b) {
+    (MediaState::MediaAsked, MediaState::MediaAsked) => true
+    (MediaState::MediaRefused(x), MediaState::MediaRefused(y)) => x == y
+    (MediaState::MediaHere(bx, mx), MediaState::MediaHere(by, my)) =>
+      mx == my && physical_equal(bx, by)
+    _ => false
+  }
+}
+
+fn media_opt_same(a : Option[MediaState], b : Option[MediaState]) -> Bool {
+  match (a, b) {
+    (Some(x), Some(y)) => media_state_same(x, y)
+    (None, None) => true
+    _ => false
+  }
+}
+
 ///|
-/// A media file's bytes as read (None: never asked).
-pub fn AppModel::media_of(self : AppModel, key : String) -> Option[MediaState] {
-  for m in self.more.media.get() {
-    if m.0 == key {
-      return Some(m.1)
+/// Clear all cached media entries, notify active per-key subscribers, and drop all cell entries
+/// so no prior account or session keys remain resident in memory.
+pub fn MoreState::clear_media(self : MoreState) -> Unit {
+  self.media.set([])
+  for k in self.media_cells.keys() {
+    match self.media_cells.get(k) {
+      Some(cell) =>
+        if signals::untracked(fn() { cell.get() }).is_some() {
+          cell.set(None)
+        }
+      None => ()
     }
   }
-  None
+  self.media_cells.clear()
+}
+
+fn MoreState::set_media_cell(self : MoreState, key : String, next : Option[MediaState]) -> Unit {
+  match self.media_cells.get(key) {
+    Some(cell) => {
+      let prev = signals::untracked(fn() { cell.get() })
+      if !media_opt_same(prev, next) {
+        cell.set(next)
+      }
+    }
+    None =>
+      if next.is_some() {
+        self.media_cells.set(key, signals::signal(next))
+      }
+  }
+}
+
+///|
+/// Non-reactive read-only lookup of a media entry: never allocates a per-key signal cell.
+pub fn AppModel::media_peek(self : AppModel, key : String) -> Option[MediaState] {
+  if key == "" {
+    return None
+  }
+  match self.more.media_cells.get(key) {
+    Some(cell) => signals::untracked(fn() { cell.get() })
+    None => {
+      for m in signals::untracked(fn() { self.more.media.get() }) {
+        if m.0 == key {
+          return Some(m.1)
+        }
+      }
+      None
+    }
+  }
+}
+
+///|
+/// A media file's bytes as read (None: never asked).
+/// Subscribes only to this single key's fine-grained signal so unrelated media updates never wake this reader.
+pub fn AppModel::media_of(self : AppModel, key : String) -> Option[MediaState] {
+  if key == "" {
+    return None
+  }
+  match self.more.media_cells.get(key) {
+    Some(cell) => cell.get()
+    None => {
+      let mut initial : Option[MediaState] = None
+      for m in signals::untracked(fn() { self.more.media.get() }) {
+        if m.0 == key {
+          initial = Some(m.1)
+          break
+        }
+      }
+      let cell = signals::signal(initial)
+      self.more.media_cells.set(key, cell)
+      cell.get()
+    }
+  }
 }
 
 ///|
@@ -4115,7 +4330,8 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::ThreadGroups(x) => if signals::untracked(fn() { s.thread_groups.get() }) != x { s.thread_groups.set(x) }
     MoreFeed::ConnectionBack(n) => s.connection_back.set(n)
     MoreFeed::Media(key, st) => {
-      let now = with_pair(signals::untracked(fn() { s.media.get() }), key, st)
+      let prev = signals::untracked(fn() { s.media.get() })
+      let now = with_pair(prev, key, st)
       // (a file a preview shows is kept whatever comes after it, and takes no room from the rest: up to 64 MB of an Office
       // file is read for it, more than all of them may hold)
       let open = signals::untracked(fn() { s.preview_tabs.get() }).active.unwrap_or("")
@@ -4129,9 +4345,11 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       }
       let last = now.length() - 1
       let kept : Array[(String, MediaState)] = []
+      let kept_keys : Map[String, Bool] = Map::new()
       for i, m in now {
         if stays(m.0) {
           kept.push(m)
+          kept_keys.set(m.0, true)
           continue
         }
         if i < drop {
@@ -4143,8 +4361,15 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
           continue
         }
         kept.push(m)
+        kept_keys.set(m.0, true)
       }
       s.media.set(kept)
+      s.set_media_cell(key, Some(st))
+      for m in prev {
+        if !kept_keys.contains(m.0) {
+          s.set_media_cell(m.0, None)
+        }
+      }
       if st != MediaState::MediaAsked { self.doc_read(key) }
     }
     MoreFeed::MediaSpan(key, offset, r) =>
@@ -4307,8 +4532,15 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::SessionHistoryPreview(h) => s.session_history_preview.set(h)
     MoreFeed::PublicShare(ps) => s.public_share.set(ps)
     MoreFeed::ParticipantStatus(ps) => s.participant_status.set(ps)
-    MoreFeed::ChatLive(xs) => if signals::untracked(fn() { s.chat_live.get() }) != xs { s.chat_live.set(xs) }
-    MoreFeed::TaskLines(xs) => if signals::untracked(fn() { s.task_lines.get() }) != xs { s.task_lines.set(xs) }
+    MoreFeed::ChatLive(xs) => if signals::untracked(fn() { s.chat_live.get() }) != xs {
+      s.chat_live.set(xs)
+      // (a reply ended may be one to a widget asked for)
+      return self.follow_asks()
+    }
+    MoreFeed::TaskLines(xs) => if signals::untracked(fn() { s.task_lines.get() }) != xs {
+      s.task_lines.set(xs)
+      return self.follow_asks()
+    }
     MoreFeed::TaskParticipants(ps) => s.task_participants.set(ps)
     MoreFeed::MeetingLocalPath(p) => s.meeting_local_path.set(p)
     MoreFeed::MeetingPendingSyncs(items) => s.meeting_pending_syncs.set(items)
@@ -4350,6 +4582,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::TaskOrders(to) => s.task_orders.set(to)
     MoreFeed::TaskMeta(ms) => if signals::untracked(fn() { s.task_meta.get() }) != ms { s.task_meta.set(ms) }
     MoreFeed::TaskMiniApps(xs) => if signals::untracked(fn() { s.task_mini_apps.get() }) != xs { s.task_mini_apps.set(xs) }
+    MoreFeed::TaskMediaGen(xs) => if signals::untracked(fn() { s.task_media_gen.get() }) != xs { s.task_media_gen.set(xs) }
     MoreFeed::TaskArchiveBans(bans) => if s.task_archive_bans.untracked() != Some(bans) { s.task_archive_bans.set(Some(bans)) }
     MoreFeed::TaskRefArchived(ids) => if signals::untracked(fn() { s.task_ref_archived.get() }) != ids { s.task_ref_archived.set(ids) }
     MoreFeed::TaskMentionFacts(xs) => if s.task_mention_facts.untracked() != xs { s.task_mention_facts.set(xs) }
@@ -4464,13 +4697,21 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
     // (what is not here is as never asked: a file opened again is read anew, one refused as well)
     MoreCmd::CancelPreview(key) => {
       let keep : Array[(String, MediaState)] = []
+      let mut dropped = false
       for m in signals::untracked(fn() { s.media.get() }) {
-        if m.0 != key || m.1 is MediaState::MediaHere(_, _) { keep.push(m) }
+        if m.0 != key || m.1 is MediaState::MediaHere(_, _) {
+          keep.push(m)
+        } else {
+          dropped = true
+        }
       }
       s.media.set(keep)
+      if dropped {
+        s.set_media_cell(key, None)
+      }
     }
     MoreCmd::LoadMedia(key) =>
-      match signals::untracked(fn() { self.media_of(key) }) {
+      match self.media_peek(key) {
         // (an avatar's failed read, or a Feed media key's refusal / empty bytes on visibility re-entry, is read anew)
         Some(MediaState::MediaRefused(_)) if avatar_media_key(key) || key.starts_with("feedatt:") => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
         Some(MediaState::MediaHere(bytes, _)) if bytes.length() == 0 && key.starts_with("feedatt:") => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
@@ -4479,7 +4720,7 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
         None => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
       }
     MoreCmd::ReadMediaAgain(key) =>
-      match signals::untracked(fn() { self.media_of(key) }) {
+      match self.media_peek(key) {
         // (here, or a read of it under way)
         Some(MediaState::MediaHere(_, _)) | Some(MediaState::MediaAsked) => return []
         _ => { let _ = self.more_fed(MoreFeed::Media(key, MediaState::MediaAsked)) }
@@ -4637,6 +4878,9 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       let now = signals::untracked(fn() { s.drafts.get() })
       if draft_in(now, thread) != words {
         s.drafts.set(with_draft(now, thread, words))
+      }
+      if words != "" {
+        self.message_written(thread)
       }
     }
     MoreCmd::ForwardTargets(_) => {
@@ -5599,6 +5843,10 @@ fn AppModel::desktop_call_act(self : AppModel, act : DesktopCallAct) -> Array[Ef
       if cur.media_error != msg {
         s.desktop_call.set(DesktopCallState::{ ..cur, media_error: msg })
       }
+      []
+    }
+    DesktopCallAct::FedEndFailed => {
+      s.desktop_call.set(DesktopCallState::{ ..cur, end_failed: cur.end_failed + 1 })
       []
     }
   }

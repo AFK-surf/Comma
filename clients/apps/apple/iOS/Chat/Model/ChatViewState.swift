@@ -7,6 +7,11 @@ enum ChatConnection: Sendable { case idle, connecting, live, reconnecting, pause
 
 enum ChatProblem: Sendable { case network, unauthorized, forbidden, notFound, server }
 
+enum ChatSyncWarning: String, Sendable, Equatable {
+    case stale
+    case suspectEmpty = "suspect-empty"
+}
+
 struct ChatViewState: Sendable {
     /// The server's conversation as the core holds it (its title, status, review version, labels).
     var conversation: CoreJSON?
@@ -23,6 +28,10 @@ struct ChatViewState: Sendable {
     var activity: ChatActivity?
     var connection: ChatConnection = .idle
     var problem: ChatProblem?
+    /// Core's sync warning (`stale` past silent reconnect window, or `suspect-empty` if server snapshot looked empty).
+    var syncWarning: ChatSyncWarning?
+    /// `true` once consecutive reconnect retries passed Core's silent recovery window (`syncWarning == "stale"`).
+    var stale: Bool { syncWarning == .stale }
     /// What the device kept shows before the server answered; an empty conversation is known once it did.
     var loaded = false
     var hasOlder = false
@@ -499,6 +508,7 @@ final class ChatViewReader: @unchecked Sendable {
         case "not-found": .notFound
         default: status == "error" ? .server : nil
         }
+        state.syncWarning = json.string("syncWarning").flatMap(ChatSyncWarning.init(rawValue:))
         state.loaded = !rows.isEmpty || status == "ready" || status == "error"
         state.hasOlder = history?.bool("hasOlder") == true
         state.loadingOlder = history?.bool("loadingOlder") == true

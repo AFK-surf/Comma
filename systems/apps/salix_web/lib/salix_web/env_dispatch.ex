@@ -275,7 +275,7 @@ defmodule SalixWeb.EnvDispatch do
     action_type = is_map(action) and (Map.get(action, "type") || Map.get(action, :type))
 
     cond do
-      op in ["close", "heartbeat"] -> 1_800
+      op in ["close", "heartbeat", "cancel_act"] -> 1_800
       op == "act" and action_type in ["batch", :batch] -> 16_000
       true -> 9_000
     end

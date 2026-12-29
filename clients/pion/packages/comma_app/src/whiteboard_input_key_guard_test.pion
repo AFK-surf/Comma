@@ -1,0 +1,1533 @@
+// Regression tests for whiteboard text-input keyboard guard:
+// - Quick Edit field (and bg color picker hex field) must yield all canvas shortcuts
+//   (Backspace, Delete, empty Backspace, Space, g, [, ], arrows, Cmd+D, Cmd+Z) so typing/editing
+//   never deletes, nudges, duplicates, reorders, or toggles grid on the canvas.
+// - Quick Edit open with focus on Apply button still guards Delete/Backspace and closes on Escape
+//   without deselecting the image.
+// - IME composing Escape does not close Quick Edit; non-composing Escape closes it and restores
+//   canvas shortcut handling (Backspace deletes the selected image).
+// - Quick Edit cleanly resets on selection change, read-only transition, and Crop mode so canvas
+//   shortcuts can never be permanently locked.
+
+import "comma_app_state"
+import "comma_board"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn wb_ikg_setup(bid : String) -> (comma_app_state::AppModel, comma_app_state::BoardSlot, comma_board::BoardNode, comma_board::BoardNode) {
+  let (m, _) = wb_test_model()
+  let slot = m.board_slot(bid, title="Input Guard Board", conversation_id="t_ikg")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let img_a = comma_board::BoardNode::new_image(
+    "a",
+    "A.png",
+    60.0,
+    120.0,
+    140.0,
+    100.0,
+    140,
+    100,
+    1,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-a.png" },
+    1000L,
+  )
+  let img_b = comma_board::BoardNode::new_image(
+    "b",
+    "B.png",
+    280.0,
+    120.0,
+    140.0,
+    100.0,
+    140,
+    100,
+    2,
+    comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/bbbbbbbbbbbbbbbbbbbbbb-b.png" },
+    1000L,
+  )
+  let _ = slot.engine.add_nodes_batch([img_a, img_b], select=false, 1000L)
+  slot.engine.doc = comma_board::BoardDoc::{
+    ..slot.engine.doc,
+    camera: comma_board::BoardCamera::{ x: 0.0, y: 0.0, zoom: 1.0 },
+    canvas: comma_board::BoardCanvas::{ ..slot.engine.doc.canvas, show_grid: true },
+  }
+  slot.bump_chrome()
+  (m, slot, img_a, img_b)
+}
+
+test "whiteboard quick edit input yields canvas shortcuts and edits text normally" {
+  let (m, slot, img_a, _img_b) = wb_ikg_setup("wb_ikg_typing")
+  let t = wb_mount_panel(m, "wb_ikg_typing", w=820.0, h=560.0)
+  t.run_for(200.0)
+
+  // Select image A and open Quick Edit
+  t.tap(130.0, 170.0)
+  t.run_for(80.0)
+  debug_assert(slot.engine.selected == ["a"], "tapping image A selects it")
+  t.click(view::Role::Button, label=msg("whiteboard_quick_edit"))
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is Some(_), "Quick Edit row is open")
+  debug_assert(t.get(view::Role::TextField, label=msg("whiteboard_quick_edit")).focused, "Quick Edit input is focused")
+
+  // Type text, press Backspace, Left, Delete, Backspace to empty, and Backspace again on empty input
+  t.type_text("abc")
+  t.run_for(40.0)
+  t.key(ui::key_code_backspace)
+  t.run_for(40.0)
+  t.key(ui::key_code_left)
+  t.run_for(40.0)
+  t.key(ui::key_code_delete)
+  t.run_for(40.0)
+  t.key(ui::key_code_backspace)
+  t.run_for(40.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("whiteboard_quick_edit")).value == "", "Backspace/Left/Delete edited text to empty")
+  // Empty input Backspace must still not delete the selected image
+  t.key(ui::key_code_backspace)
+  t.run_for(40.0)
+  t.key(ui::key_code_delete)
+  t.run_for(40.0)
+
+  // Canvas single-key & modifier shortcuts while typing in Quick Edit
+  t.type_text("warm")
+  t.key(ui::key_space)
+  t.key(ui::key_of_char('g'))
+  t.key(ui::key_of_char('['))
+  t.key(ui::key_of_char(']'))
+  t.key(ui::key_code_left)
+  t.key(ui::key_of_char('d'), mods=ui::mod_cmd)
+  t.run_for(80.0)
+
+  debug_assert(slot.engine.doc.nodes.length() == 2, "image A was neither deleted nor duplicated while editing Quick Edit")
+  let cur_a = slot.engine.find_node("a").unwrap_or(img_a)
+  debug_assert(slot.engine.find_node("a") is Some(_), "image A still exists")
+  debug_assert((cur_a.x - 60.0).abs() < 0.01 && (cur_a.y - 120.0).abs() < 0.01, "image A was not nudged by Left arrow")
+  debug_assert(cur_a.z_index == 1, "image A was not reordered by [ or ]")
+  debug_assert(slot.engine.doc.canvas.show_grid, "grid was not toggled by g")
+  debug_assert(slot.engine.selected == ["a"], "image A remains selected")
+  debug_assert(t.get(view::Role::TextField, label=msg("whiteboard_quick_edit")).value == "warm", "typed text preserved in Quick Edit field")
+
+  t.dispose()
+}
+
+test "whiteboard quick edit guards Delete/Backspace while Apply button is focused and Escape closes without deselecting" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_ikg_apply_focus")
+  let t = wb_mount_panel(m, "wb_ikg_apply_focus", w=820.0, h=560.0)
+  t.run_for(200.0)
+
+  t.tap(130.0, 170.0)
+  t.run_for(80.0)
+  t.click(view::Role::Button, label=msg("whiteboard_quick_edit"))
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is Some(_), "Quick Edit opened")
+
+  // Move focus from the text field to the Apply button
+  t.key(ui::key_tab)
+  t.run_for(60.0)
+  let on_apply = match t.focused() {
+    Some(n) => n.role == view::Role::Button && n.label == msg("whiteboard_apply")
+    None => false
+  }
+  debug_assert(on_apply, "Tab moved focus to Apply button")
+
+  // Backspace, Delete, g, Cmd+D while Quick Edit is open (focus on Apply button) must not mutate canvas
+  t.key(ui::key_code_backspace)
+  t.key(ui::key_code_delete)
+  t.key(ui::key_of_char('g'))
+  t.key(ui::key_of_char('d'), mods=ui::mod_cmd)
+  t.run_for(80.0)
+  debug_assert(slot.engine.doc.nodes.length() == 2 && slot.engine.find_node("a") is Some(_), "image A preserved when Apply button focused")
+  debug_assert(slot.engine.doc.canvas.show_grid, "grid unchanged when Apply button focused")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is Some(_), "Quick Edit still open")
+
+  // Escape closes Quick Edit without deselecting image A
+  t.key(ui::key_escape)
+  t.run_for(80.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is None, "Escape closed Quick Edit")
+  debug_assert(slot.engine.selected == ["a"], "Escape kept image A selected")
+
+  t.dispose()
+}
+
+test "whiteboard quick edit IME composing Escape stays open; non-composing Escape closes and Backspace then deletes node" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_ikg_ime_and_delete")
+  let t = wb_mount_panel(m, "wb_ikg_ime_and_delete", w=820.0, h=560.0)
+  t.run_for(200.0)
+
+  t.tap(130.0, 170.0)
+  t.run_for(80.0)
+  t.click(view::Role::Button, label=msg("whiteboard_quick_edit"))
+  t.run_for(120.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("whiteboard_quick_edit")).focused, "Quick Edit field focused")
+
+  // While IME is composing, Escape must NOT close Quick Edit
+  t.ime_state("ni", 2, 2, ca=0, cb=2)
+  t.run_for(40.0)
+  t.key(ui::key_escape)
+  t.run_for(60.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is Some(_), "IME composing Escape keeps Quick Edit open")
+  debug_assert(slot.engine.find_node("a") is Some(_) && slot.engine.selected == ["a"], "image A intact during IME Escape")
+
+  // Finish IME, then Escape closes Quick Edit without deselecting image A
+  t.ime_finish()
+  t.run_for(40.0)
+  t.key(ui::key_escape)
+  t.run_for(80.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is None, "non-composing Escape closes Quick Edit")
+  debug_assert(slot.engine.selected == ["a"], "image A remains selected after closing Quick Edit")
+
+  // Now Backspace deletes selected image A (no over-blocking)
+  t.key(ui::key_code_backspace)
+  t.run_for(80.0)
+  debug_assert(slot.engine.find_node("a") is None, "Backspace deletes selected image A once Quick Edit is closed")
+  debug_assert(slot.engine.doc.nodes.length() == 1, "only image B remains")
+
+  t.dispose()
+}
+
+test "whiteboard quick edit resets on selection change, read-only transition, and crop mode" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_ikg_lifecycle")
+  let t = wb_mount_panel(m, "wb_ikg_lifecycle", w=820.0, h=560.0)
+  t.run_for(200.0)
+
+  // 1) Open Quick Edit on A, then click B -> Quick Edit closes and Backspace deletes B
+  t.tap(130.0, 170.0)
+  t.run_for(80.0)
+  t.click(view::Role::Button, label=msg("whiteboard_quick_edit"))
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is Some(_), "Quick Edit opened on A")
+  t.tap(350.0, 170.0)
+  t.run_for(100.0)
+  debug_assert(slot.engine.selected == ["b"], "selection moved to B")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is None, "Quick Edit reset on selection change")
+  t.key(ui::key_code_backspace)
+  t.run_for(80.0)
+  debug_assert(slot.engine.find_node("b") is None, "Backspace works after Quick Edit reset on selection change")
+
+  // 2) Re-select A, open Quick Edit, transition board to read-only -> Quick Edit closes cleanly
+  t.tap(130.0, 170.0)
+  t.run_for(80.0)
+  t.click(view::Role::Button, label=msg("whiteboard_quick_edit"))
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is Some(_), "Quick Edit opened before read-only")
+  slot.collab.conn_state = comma_board::CollabConnState::ReadOnlyEnded
+  slot.bump_collab()
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is None, "Quick Edit reset when board became read-only")
+
+  // 3) Restore writable, open Quick Edit, enter Crop mode -> Quick Edit closes cleanly
+  slot.collab.conn_state = comma_board::CollabConnState::Connected
+  slot.bump_collab()
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("whiteboard_quick_edit"))
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is Some(_), "Quick Edit opened before Crop")
+  t.click(view::Role::Button, label=msg("whiteboard_crop"))
+  t.run_for(100.0)
+  debug_assert(slot.engine.mode is comma_board::TransientMode::Crop(_, _, _), "entered Crop mode")
+  debug_assert(t.query(view::Role::Button, label=msg("whiteboard_apply")) is None, "Quick Edit reset on entering Crop mode")
+
+  t.dispose()
+}
+
+test "whiteboard background color picker hex field focused does not delete selected image on Backspace/Delete" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_ikg_bg_hex")
+  let t = wb_mount_panel(m, "wb_ikg_bg_hex", w=820.0, h=560.0)
+  t.run_for(200.0)
+
+  t.tap(130.0, 170.0)
+  t.run_for(80.0)
+  debug_assert(slot.engine.selected == ["a"], "image A selected")
+
+  // Open canvas background color picker and focus its hex field
+  wb_tap_button(t, msg("whiteboard_bg_title"))
+  t.run_for(150.0)
+  let hex_rect = t.get(view::Role::TextField, label=msg("whiteboard_bg_title")).rect
+  t.tap(hex_rect.0 + hex_rect.2 * 0.5, hex_rect.1 + hex_rect.3 * 0.5)
+  t.run_for(80.0)
+  debug_assert(t.get(view::Role::TextField, label=msg("whiteboard_bg_title")).focused, "bg hex field is focused")
+
+  t.type_text("#112233")
+  t.key(ui::key_code_backspace)
+  t.key(ui::key_code_delete)
+  t.run_for(80.0)
+  debug_assert(slot.engine.doc.nodes.length() == 2 && slot.engine.find_node("a") is Some(_), "image A preserved while editing bg hex field")
+
+  t.dispose()
+}
+
+test "whiteboard same-tree sibling chat input never triggers canvas shortcuts; returning focus to canvas restores Delete" {
+  let (m, slot, img_a, _img_b) = wb_ikg_setup("wb_ikg_cross_panel")
+  let left_field = ui::Field::new(text="")
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      let _ = root.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).fill()
+        let _ = row.box(fn(left : view::View) -> Unit {
+          let _ = left.width(view::Live::Is(Some(280.0))).height(view::Live::Is(Some(560.0))).padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+          let _ = ui::field(left, left_field, placeholder="Message...", label="Left Chat Input", min_lines=1, max_lines=1)
+        })
+        let _ = row.box(fn(right : view::View) -> Unit {
+          let _ = right.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).fill()
+          whiteboard_panel_node(right, Frame::{ layer, model: m }, comma_app_state::BoardTab::{ board_id: "wb_ikg_cross_panel", title: "Cross Panel" })
+        })
+      })
+    },
+    w=1080.0,
+    h=560.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_for(200.0)
+
+  // 1) Click image A in the right whiteboard (x = 280 + 130 = 410, y = 170)
+  t.tap(410.0, 170.0)
+  t.run_for(80.0)
+  debug_assert(slot.engine.selected == ["a"], "tapping image A on right whiteboard selects it")
+
+  // 2) Focus the left sibling chat input and type/edit + press canvas shortcuts
+  t.click(view::Role::TextField, label="Left Chat Input")
+  t.run_for(80.0)
+  debug_assert(t.get(view::Role::TextField, label="Left Chat Input").focused, "left chat input is focused")
+
+  t.type_text("hello")
+  t.key(ui::key_code_backspace)
+  t.run_for(40.0)
+  debug_assert(signals::untracked(fn() { left_field.text() }) == "hell", "left chat input received typing and Backspace")
+  t.key(ui::key_code_delete)
+  t.key(ui::key_space)
+  t.key(ui::key_code_left)
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.key(ui::key_of_char('d'), mods=ui::mod_cmd)
+  t.key(ui::key_of_char('g'))
+  t.run_for(80.0)
+
+  debug_assert(slot.engine.doc.nodes.length() == 2, "right whiteboard image A was neither deleted nor duplicated")
+  let cur_a = slot.engine.find_node("a").unwrap_or(img_a)
+  debug_assert(slot.engine.find_node("a") is Some(_), "right whiteboard image A still exists")
+  debug_assert((cur_a.x - 60.0).abs() < 0.01 && (cur_a.y - 120.0).abs() < 0.01, "right whiteboard image A was not nudged")
+  debug_assert(slot.engine.doc.canvas.show_grid, "right whiteboard grid was not toggled")
+
+  // 3) Click back into right whiteboard and press Backspace -> image A is deleted
+  t.tap(410.0, 170.0)
+  t.run_for(80.0)
+  t.key(ui::key_code_backspace)
+  t.run_for(80.0)
+  debug_assert(slot.engine.find_node("a") is None, "Backspace deletes image A after returning focus to whiteboard")
+  debug_assert(slot.engine.doc.nodes.length() == 1, "only image B remains")
+
+  t.dispose()
+}
+
+test "whiteboard bg popover and context menu Escape close overlay without deselecting and Backspace does not delete" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_ikg_overlay")
+  let t = wb_mount_panel(m, "wb_ikg_overlay", w=820.0, h=560.0)
+  t.run_for(200.0)
+
+  t.tap(130.0, 170.0)
+  t.run_for(80.0)
+  debug_assert(slot.engine.selected == ["a"], "image A selected")
+
+  // 1) Open canvas background popover (in f.layer, outside canvas subtree)
+  wb_tap_button(t, msg("whiteboard_bg_title"))
+  t.run_for(150.0)
+  debug_assert(t.query(view::Role::TextField, label=msg("whiteboard_bg_title")) is Some(_), "bg popover is open")
+
+  // Backspace while popover is open must not delete image A
+  t.key(ui::key_code_backspace)
+  t.run_for(60.0)
+  debug_assert(slot.engine.doc.nodes.length() == 2 && slot.engine.find_node("a") is Some(_), "Backspace with bg popover open does not delete image A")
+
+  // Escape closes popover without deselecting image A
+  t.key(ui::key_escape)
+  t.run_for(120.0)
+  debug_assert(t.query(view::Role::TextField, label=msg("whiteboard_bg_title")) is None, "Escape closed bg popover")
+  debug_assert(slot.engine.selected == ["a"], "image A remains selected after closing bg popover")
+
+  // 2) Right-click context menu on image A: Escape closes menu without deselecting image A
+  t.right_click(130.0, 170.0)
+  t.run_for(150.0)
+  debug_assert(t.all(view::Role::MenuItem).length() > 0, "card context menu opened")
+  t.key(ui::key_escape)
+  t.run_for(120.0)
+  debug_assert(t.all(view::Role::MenuItem).length() == 0, "Escape closed card context menu")
+  debug_assert(slot.engine.selected == ["a"], "image A remains selected after closing card context menu")
+
+  t.dispose()
+}
+
+test "whiteboard Space hold enters grab hand mode and resets cleanly on key_release or focus loss" {
+  let (m, _slot, _img_a, _img_b) = wb_ikg_setup("wb_ikg_space_hold")
+  let left_field = ui::Field::new(text="")
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      let _ = root.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).fill()
+        let _ = row.box(fn(left : view::View) -> Unit {
+          let _ = left.width(view::Live::Is(Some(240.0))).height(view::Live::Is(Some(560.0))).padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+          let _ = ui::field(left, left_field, placeholder="Message...", label="Left Space Input", min_lines=1, max_lines=1)
+        })
+        let _ = row.box(fn(right : view::View) -> Unit {
+          let _ = right.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).fill()
+          whiteboard_panel_node(right, Frame::{ layer, model: m }, comma_app_state::BoardTab::{ board_id: "wb_ikg_space_hold", title: "Space Hold" })
+        })
+      })
+    },
+    w=1040.0,
+    h=560.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_for(200.0)
+
+  // Focus empty canvas area on right whiteboard (x = 240 + 500 = 740, y = 400)
+  t.tap(740.0, 400.0)
+  t.move_to(740.0, 400.0)
+  t.run_for(60.0)
+  debug_assert(t.cursor() == view::Cursor::Arrow, "empty canvas cursor starts as Arrow")
+
+  // Hold Space -> Grab cursor; release Space -> returns to Arrow
+  t.key(ui::key_space)
+  t.run_for(60.0)
+  t.move_to(740.0, 400.0)
+  t.frame()
+  debug_assert(t.cursor() == view::Cursor::Grab, "pressing Space enters Grab hand cursor")
+  t.key_release(ui::key_space, mods=0)
+  t.run_for(60.0)
+  t.move_to(740.0, 400.0)
+  t.frame()
+  debug_assert(t.cursor() == view::Cursor::Arrow, "releasing Space exits Grab hand cursor")
+
+  // Hold Space again, then move focus out of canvas to left input -> exits Grab cursor automatically
+  t.key(ui::key_space)
+  t.run_for(60.0)
+  t.move_to(740.0, 400.0)
+  t.frame()
+  debug_assert(t.cursor() == view::Cursor::Grab, "pressing Space again enters Grab hand cursor")
+  t.click(view::Role::TextField, label="Left Space Input")
+  t.run_for(60.0)
+  t.move_to(740.0, 400.0)
+  t.frame()
+  debug_assert(t.cursor() == view::Cursor::Arrow, "losing focus from canvas resets Space Grab hand cursor")
+
+  t.dispose()
+}
+
+test "whiteboard toolbar and dock clicks restore canvas focus for immediate shortcuts" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_ikg_toolbar_dock_refocus")
+  let t = wb_mount_panel(m, "wb_ikg_toolbar_dock_refocus", w=860.0, h=560.0)
+  t.run_for(200.0)
+
+  // Select image A
+  t.tap(130.0, 170.0)
+  t.run_for(120.0)
+  debug_assert(slot.engine.selected == ["a"], "image A selected")
+
+  // 1) Click Dock button (Fit View), then immediately hold Space without clicking canvas
+  wb_tap_button(t, msg("whiteboard_fit_view"))
+  t.run_for(120.0)
+  t.key(ui::key_space)
+  t.run_for(60.0)
+  t.move_to(20.0, 400.0)
+  t.frame()
+  debug_assert(t.cursor() == view::Cursor::Grab, "Space works immediately after clicking Dock Fit View")
+  t.key_release(ui::key_space, mods=0)
+  t.run_for(60.0)
+
+  // 2) Click Toolbar Crop -> click Cancel, then immediately press Backspace & Cmd+Z without clicking canvas
+  wb_tap_button(t, msg("whiteboard_crop"))
+  t.run_for(120.0)
+  debug_assert(slot.engine.mode is comma_board::TransientMode::Crop(_, _, _), "entered Crop mode from toolbar")
+  wb_tap_button(t, msg("whiteboard_crop_cancel"))
+  t.run_for(120.0)
+  debug_assert(!(slot.engine.mode is comma_board::TransientMode::Crop(_, _, _)), "cancelled Crop mode")
+
+  t.key(ui::key_code_backspace)
+  t.run_for(80.0)
+  debug_assert(slot.engine.find_node("a") is None, "Backspace immediately deletes image A after Crop Cancel")
+
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.run_for(80.0)
+  debug_assert(slot.engine.find_node("a") is Some(_), "Cmd+Z immediately restores image A without re-clicking canvas")
+
+  t.dispose()
+}
+
+test "whiteboard card context menu pick restores canvas focus for immediate shortcuts" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_ikg_ctx_pick_refocus")
+  let t = wb_mount_panel(m, "wb_ikg_ctx_pick_refocus", w=860.0, h=560.0)
+  t.run_for(200.0)
+
+  // Right-click image A and pick Duplicate from the layer-hosted context menu
+  t.right_click(130.0, 170.0)
+  t.run_for(150.0)
+  t.click(view::Role::MenuItem, label=msg("whiteboard_duplicate_node"))
+  t.run_for(120.0)
+  debug_assert(slot.engine.doc.nodes.length() == 3, "Duplicate created 3rd node")
+
+  // Immediately press Cmd+Z without clicking canvas -> undoes duplication back to 2 nodes
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.run_for(80.0)
+  debug_assert(slot.engine.doc.nodes.length() == 2, "Cmd+Z immediately undoes menu Duplicate")
+
+  // Immediately press Backspace without clicking canvas -> deletes selected image A
+  t.key(ui::key_code_backspace)
+  t.run_for(80.0)
+  debug_assert(slot.engine.find_node("a") is None, "Backspace immediately deletes image A after context menu pick")
+
+  t.dispose()
+}
+
+test "whiteboard card context menu dismissed by clicking left chat does not steal focus back" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_ikg_ctx_outside_left_chat")
+  let left_field = ui::Field::new(text="")
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      let _ = root.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).fill()
+        let _ = row.box(fn(left : view::View) -> Unit {
+          let _ = left.width(view::Live::Is(Some(240.0))).height(view::Live::Is(Some(560.0))).padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+          let _ = ui::field(left, left_field, placeholder="Message...", label="Left Chat Dismiss Input", min_lines=1, max_lines=1)
+        })
+        let _ = row.box(fn(right : view::View) -> Unit {
+          let _ = right.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).fill()
+          whiteboard_panel_node(right, Frame::{ layer, model: m }, comma_app_state::BoardTab::{ board_id: "wb_ikg_ctx_outside_left_chat", title: "Right Board" })
+        })
+      })
+    },
+    w=1040.0,
+    h=560.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_for(200.0)
+
+  // 1) Select image A on right whiteboard (x = 240 + 130 = 370, y = 170), then click empty non-input left Chat body (x=120, y=400):
+  //    down_in_canvas == false must NOT steal focus back to whiteboard canvas even with no text field focused
+  t.tap(370.0, 170.0)
+  t.run_for(120.0)
+  debug_assert(slot.engine.selected == ["a"], "image A selected")
+  t.tap(120.0, 400.0)
+  t.run_for(120.0)
+  debug_assert(t.focused() is None, "clicking left Chat body clears focus without refocusing whiteboard canvas")
+  t.key(ui::key_code_backspace)
+  t.run_for(80.0)
+  debug_assert(slot.engine.find_node("a") is Some(_), "Backspace after clicking left Chat body must not delete image A")
+
+  // 2) Right-click context menu dismissed by clicking left Chat input -> focusing left Chat edits cleanly without deleting image A
+  t.right_click(370.0, 170.0)
+  t.run_for(150.0)
+  debug_assert(t.all(view::Role::MenuItem).length() > 0, "context menu opened")
+  t.click(view::Role::TextField, label="Left Chat Dismiss Input")
+  t.run_for(120.0)
+  debug_assert(t.all(view::Role::MenuItem).length() == 0, "clicking left Chat dismissed context menu")
+  if !left_field.focused() {
+    t.click(view::Role::TextField, label="Left Chat Dismiss Input")
+    t.run_for(120.0)
+  }
+  debug_assert(left_field.focused(), "left Chat input holds focus after context menu dismissal")
+  t.type_text("hi")
+  t.key(ui::key_code_backspace)
+  t.run_for(80.0)
+  debug_assert(left_field.text() == "h", "Backspace edited left Chat input")
+  debug_assert(slot.engine.find_node("a") is Some(_), "image A NOT deleted by Backspace in left Chat")
+
+  // 3) Clicking left Chat body from focused left Chat input blurs without refocusing whiteboard canvas
+  t.tap(120.0, 400.0)
+  t.run_for(120.0)
+  debug_assert(t.focused() is None, "clicking left Chat body leaves focus unfocused")
+  t.key(ui::key_code_backspace)
+  t.run_for(80.0)
+  debug_assert(slot.engine.find_node("a") is Some(_), "image A still preserved when left Chat body is clicked")
+
+  t.dispose()
+}
+
+test "Astra P1-3: cropped AI edit Retry keeps uploaded wb-crop path after parent delete and never falls back to uncropped original" {
+  let (m, cmds) = wb_test_model()
+  let bid = "wb_astra_p1_3_crop_retry"
+  let slot = m.board_slot(bid, title="Crop Retry Board", conversation_id="t-crop-retry")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let orig_path = "/uploads/0123456789012345678901-orig-uncropped.png"
+  let src_node = comma_board::BoardNode::{
+    ..comma_board::BoardNode::new_image(
+      "n_crop",
+      "Portrait.png",
+      40.0,
+      40.0,
+      200.0,
+      200.0,
+      400,
+      400,
+      1,
+      comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: orig_path, mime_type: "image/png" },
+      1000L,
+    ),
+    crop: comma_board::BoardCrop::{ u0: 0.1, v0: 0.1, u1: 0.8, v1: 0.8 },
+  }
+  debug_assert(slot.engine.add_node(src_node, select=true, 1000L), "add cropped source")
+  let crop_png = png_of(2, 2, fn(_x : Int, _y : Int) { 0x3B82F6 })
+
+  // Case 1: Crop upload succeeds with wb-crop path, parent card is deleted while generating, then op fails -> Retry MUST use wb-crop path
+  let pid = match m.start_board_edit_task(bid, "n_crop", "remove_bg", "", 1100L, crop_bytes=Some(crop_png)) {
+    Some(id) => id
+    None => panic("cropped edit should start")
+  }
+  let mut up_key = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::UploadBoardFile(k, _, _, _) => up_key = k
+      _ => ()
+    }
+  }
+  debug_assert(up_key != "", "crop upload command emitted")
+  let crop_uploaded_path = "/uploads/0123456789012345678902-wb-crop-" + bid + "-n_crop.png"
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_upload",
+    task: bid,
+    key: up_key,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("path", crop_uploaded_path)],
+    words: "",
+  })))))
+
+  let mut first_op_path = ""
+  let mut first_task_id = ""
+  for c in cmds {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp(_, nid, tid, _, _, _, fp, _, _) if nid == pid => {
+        first_op_path = fp
+        first_task_id = tid
+      }
+      _ => ()
+    }
+  }
+  debug_assert(first_op_path == crop_uploaded_path, "first op uses uploaded crop path")
+
+  // Delete parent card while generating, then fail the edit
+  slot.engine.selected = ["n_crop"]
+  let removed = slot.engine.delete_selected_ids(1150L)
+  m.remove_board_task_watches(bid, removed)
+  debug_assert(slot.engine.find_node("n_crop") is None, "parent deleted during generation")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: bid,
+    key: first_task_id,
+    ok: false,
+    code: "err",
+    status: 500,
+    says: [],
+    words: "",
+  })))))
+
+  // Retry must succeed and dispatch the immutable uploaded crop path (NEVER orig_path)
+  debug_assert(m.can_retry_board_node(bid, pid), "can retry using persisted wb-crop path after parent delete")
+  let cmds_before_retry = cmds.length()
+  debug_assert(m.retry_board_edit_task(bid, pid, 1200L), "retry succeeds")
+  let mut retry_op_path = ""
+  for i in cmds_before_retry..<cmds.length() {
+    match cmds[i] {
+      comma_app_state::WorkCmd::BoardImageOp(_, nid, _, _, _, _, fp, _, _) if nid == pid =>
+        retry_op_path = fp
+      _ => ()
+    }
+  }
+  debug_assert(retry_op_path == crop_uploaded_path, "Retry MUST use uploaded wb-crop path, got: \{retry_op_path}")
+  debug_assert(retry_op_path != orig_path, "Retry MUST never fall back to uncropped original")
+
+  // Case 2: Crop upload itself fails AND parent card is deleted -> Retry MUST be disabled and NEVER fall back to uncropped original
+  let src2 = comma_board::BoardNode::{ ..src_node, id: "n_crop2" }
+  debug_assert(slot.engine.add_node(src2, select=false, 1250L), "add second cropped source")
+  let cmds_before_case2 = cmds.length()
+  let pid2 = match m.start_board_edit_task(bid, "n_crop2", "remove_bg", "", 1300L, crop_bytes=Some(crop_png)) {
+    Some(id) => id
+    None => panic("second cropped edit should start")
+  }
+  let mut up_key2 = ""
+  for i in cmds_before_case2..<cmds.length() {
+    match cmds[i] {
+      comma_app_state::WorkCmd::UploadBoardFile(k, _, _, _) => up_key2 = k
+      _ => ()
+    }
+  }
+  debug_assert(up_key2 != "", "second crop upload emitted")
+  slot.engine.selected = ["n_crop2"]
+  let removed2 = slot.engine.delete_selected_ids(1350L)
+  m.remove_board_task_watches(bid, removed2)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_upload",
+    task: bid,
+    key: up_key2,
+    ok: false,
+    code: "err",
+    status: 500,
+    says: [],
+    words: "",
+  })))))
+
+  debug_assert(!m.can_retry_board_node(bid, pid2), "Retry disabled when crop upload never landed and parent is deleted")
+  let cmds_before_bad_retry = cmds.length()
+  debug_assert(!m.retry_board_edit_task(bid, pid2, 1400L), "retry_board_edit_task returns false instead of falling back")
+  debug_assert(slot.error == "whiteboard_error_crop", "clear crop error surfaced on blocked retry")
+  let mut emitted_bad_op = false
+  for i in cmds_before_bad_retry..<cmds.length() {
+    match cmds[i] {
+      comma_app_state::WorkCmd::BoardImageOp(_, _, _, _, _, _, _, _, _) => emitted_bad_op = true
+      _ => ()
+    }
+  }
+  debug_assert(!emitted_bad_op, "zero BoardImageOp emitted when cropped retry is blocked")
+}
+
+test "Astra P1-4: 2000-card capacity preflight blocks single-image and split_layers edits before placeholder or BoardImageOp" {
+  let (m, cmds) = wb_test_model()
+  let fx = effects_of(m)
+  let bid = "wb_astra_p1_4_capacity"
+  let slot = m.board_slot(bid, title="Full Board", conversation_id="t-cap")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let nodes : Array[comma_board::BoardNode] = []
+  for i in 0..<1999 {
+    nodes.push(comma_board::BoardNode::new_image(
+      "n_" + i.to_string(),
+      "Card " + i.to_string(),
+      (i % 40).to_double() * 20.0,
+      (i / 40).to_double() * 20.0,
+      100.0,
+      100.0,
+      100,
+      100,
+      i + 1,
+      comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/0123456789012345678901-c" + i.to_string() + ".png", mime_type: "image/png" },
+      1000L,
+    ))
+  }
+  let added = slot.engine.add_nodes_batch(nodes, select=false, 1000L)
+  debug_assert(added.length() == 1999, "seeded 1999 cards")
+
+  // At 1999 cards: split_layers needs 2 slots -> rejected atomically (0 BoardImageOp, 0 placeholder, 0 SendMessage)
+  debug_assert(slot.engine.has_capacity_for(1), "1999 cards has capacity for 1")
+  debug_assert(!slot.engine.has_capacity_for(2), "1999 cards lacks capacity for 2 (split_layers)")
+  let cmds0 = cmds.length()
+  let fx0 = fx.length()
+  let split_res = m.start_board_edit_task(bid, "n_0", "split_layers", "", 1100L)
+  debug_assert(split_res is None, "split_layers rejected at 1999 cards")
+  debug_assert(slot.engine.doc.nodes.length() == 1999, "1999 cards untouched after split_layers rejection")
+  debug_assert(slot.error == "whiteboard_error_capacity", "capacity error surfaced for split_layers")
+  for i in cmds0..<cmds.length() {
+    match cmds[i] {
+      comma_app_state::WorkCmd::BoardImageOp(_, _, _, _, _, _, _, _, _) => panic("must not emit BoardImageOp")
+      comma_app_state::WorkCmd::UploadBoardFile(_, _, _, _) => panic("must not upload crop")
+      _ => ()
+    }
+  }
+  for i in fx0..<fx.length() {
+    match fx[i] {
+      comma_app_state::Effect::SendMessage(_, _) => panic("must not send split_layers message")
+      _ => ()
+    }
+  }
+
+  // At 1999 cards: single-image remove_bg needs 1 slot -> succeeds (reaches 2000 cards)
+  let ok_res = m.start_board_edit_task(bid, "n_0", "remove_bg", "", 1200L)
+  debug_assert(ok_res is Some(_), "single-image edit succeeds at 1999 -> 2000")
+  debug_assert(slot.engine.doc.nodes.length() == 2000, "board now at 2000 cards")
+
+  // At 2000 cards: single-image edit rejected atomically (0 BoardImageOp, 0 UploadBoardFile, 2000 cards untouched)
+  debug_assert(!slot.engine.has_capacity_for(1), "2000 cards lacks capacity for 1")
+  let cmds1 = cmds.length()
+  let full_res = m.start_board_edit_task(bid, "n_0", "quick_edit", "brighten", 1300L, crop_bytes=Some(png_of(2, 2, fn(_x : Int, _y : Int) { 0x10B981 })))
+  debug_assert(full_res is None, "quick_edit rejected at 2000 cards")
+  debug_assert(slot.engine.doc.nodes.length() == 2000, "all 2000 cards untouched")
+  debug_assert(slot.error == "whiteboard_error_capacity", "capacity error surfaced at 2000 cards")
+  for i in cmds1..<cmds.length() {
+    match cmds[i] {
+      comma_app_state::WorkCmd::BoardImageOp(_, _, _, _, _, _, _, _, _) => panic("must not emit BoardImageOp at 2000")
+      comma_app_state::WorkCmd::UploadBoardFile(_, _, _, _) => panic("must not upload crop at 2000")
+      _ => ()
+    }
+  }
+}
+
+test "Astra P1-5: collaborative task Send-Video-to-Chat uploads real video file for both postered and poster-less videos" {
+  let video_bytes = "FAKE_MP4_VIDEO_BYTES_12345".to_bytes()
+  let poster_bytes = png_of(2, 2, fn(_x : Int, _y : Int) { 0xEF4444 })
+  for poster_path in ["/uploads/poster-preview.png", ""] {
+    let thread = if poster_path != "" { "t_collab_vid_poster" } else { "t_collab_vid_noposter" }
+    let m = comma_app_state::AppModel::new(
+      route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(thread)),
+      tasks=[comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: thread, title: "Collab Video Task" }],
+      threads=[(thread, [])],
+    )
+    let fx = effects_of(m)
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Together([thread]))))
+    let vid_path = "/uploads/clip-demo.mp4"
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(
+      "file:" + vid_path,
+      comma_app_state::MediaState::MediaHere(video_bytes, "video/mp4"),
+    ))))
+    if poster_path != "" {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(
+        "file:" + poster_path,
+        comma_app_state::MediaState::MediaHere(poster_bytes, "image/png"),
+      ))))
+    }
+    m.stage_board_selection(comma_app_state::DraftBoardSelection::{
+      thread,
+      board_id: "wb_collab_vid",
+      board_title: "Collab Video Board",
+      node_id: "v_1",
+      title: "Launch Clip.mp4",
+      file_path: vid_path,
+      media_key: poster_path,
+      natural_w: 1280,
+      natural_h: 720,
+      crop: comma_board::BoardCrop::full(),
+      crop_pending: false,
+    })
+
+    let t = page(m, w=1280.0, h=800.0)
+    t.run_for(200.0)
+    t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    t.run_for(50.0)
+    t.type_text("Check this clip")
+    t.key(ui::key_enter)
+    t.run_for(300.0)
+    t.dispose()
+
+    let mut uploaded_video = false
+    let mut uploaded_name = ""
+    let mut saw_have_uploaded = false
+    for e in fx {
+      match e {
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::UploadCarried(th, files)) if th == thread =>
+          if files.length() == 1 && files[0].2 == video_bytes {
+            uploaded_video = true
+            uploaded_name = files[0].1
+          }
+        comma_app_state::Effect::More(comma_app_state::MoreCmd::HaveUploaded(_)) => saw_have_uploaded = true
+        _ => ()
+      }
+    }
+    debug_assert(uploaded_video, "collab task MUST upload real video bytes (poster='\{poster_path}')")
+    debug_assert(uploaded_name == "Launch Clip.mp4", "collab video upload preserves .mp4 extension, got '\{uploaded_name}'")
+    debug_assert(!saw_have_uploaded, "collab task must not reuse raw host path via HaveUploaded")
+  }
+}
+
+test "Astra P2: Cmd+A selects all canvas nodes when canvas focused and stays isolated from left Chat input" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_astra_p2_cmd_a")
+  let left_field = ui::Field::new(text="")
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      let _ = root.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).fill()
+        let _ = row.box(fn(left : view::View) -> Unit {
+          let _ = left.width(view::Live::Is(Some(240.0))).height(view::Live::Is(Some(560.0))).padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+          let _ = ui::field(left, left_field, placeholder="Message...", label="Left Chat CmdA Input", min_lines=1, max_lines=1)
+        })
+        let _ = row.box(fn(right : view::View) -> Unit {
+          let _ = right.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).fill()
+          whiteboard_panel_node(right, Frame::{ layer, model: m }, comma_app_state::BoardTab::{ board_id: "wb_astra_p2_cmd_a", title: "CmdA Board" })
+        })
+      })
+    },
+    w=1040.0,
+    h=560.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_for(200.0)
+
+  // Focus right whiteboard canvas by clicking image A (x=370, y=170) -> Cmd+A selects all nodes ["a", "b"]
+  t.tap(370.0, 170.0)
+  t.run_for(120.0)
+  debug_assert(slot.engine.selected == ["a"], "single image selected before Cmd+A")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.run_for(80.0)
+  debug_assert(slot.engine.selected.length() == 2 && slot.engine.selected.contains("a") && slot.engine.selected.contains("b"), "Cmd+A selects all canvas nodes")
+
+  // Clear selection via Escape, focus left Chat input, press Cmd+A -> must NOT select canvas nodes
+  t.key(ui::key_escape)
+  t.run_for(80.0)
+  debug_assert(slot.engine.selected.length() == 0, "selection cleared")
+  t.click(view::Role::TextField, label="Left Chat CmdA Input")
+  t.run_for(100.0)
+  t.type_text("hello")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.run_for(80.0)
+  debug_assert(slot.engine.selected.length() == 0, "Cmd+A in left Chat input must NOT select canvas nodes")
+
+  t.dispose()
+}
+
+test "Astra P2: middle-mouse-button drag pans canvas smoothly over empty canvas and cards without altering selection" {
+  let (m, slot, _img_a, _img_b) = wb_ikg_setup("wb_astra_p2_middle_pan")
+  let t = wb_mount_panel(m, "wb_astra_p2_middle_pan", w=640.0, h=560.0)
+  t.run_for(200.0)
+
+  // Select image A (center at 130, 170)
+  t.tap(130.0, 170.0)
+  t.run_for(120.0)
+  debug_assert(slot.engine.selected == ["a"], "image A selected")
+
+  // 1) Middle-button drag over empty canvas (500, 400 -> 580, 450)
+  let cam0_x = slot.engine.doc.camera.x
+  let cam0_y = slot.engine.doc.camera.y
+  t.button_down(500.0, 400.0, 3)
+  t.move_to(580.0, 450.0)
+  t.button_up(580.0, 450.0, 3)
+  t.run_for(80.0)
+  debug_assert((slot.engine.doc.camera.x - (cam0_x + 80.0)).abs() < 1.0, "middle drag over empty canvas panned X by +80")
+  debug_assert((slot.engine.doc.camera.y - (cam0_y + 50.0)).abs() < 1.0, "middle drag over empty canvas panned Y by +50")
+  debug_assert(slot.engine.selected == ["a"], "middle drag over empty canvas preserves selection")
+
+  // 2) Middle-button drag directly over unselected image B (world 260..420, 100..240 -> screen +cam)
+  let cam1_x = slot.engine.doc.camera.x
+  let cam1_y = slot.engine.doc.camera.y
+  let card_b_sx = 340.0 + cam1_x
+  let card_b_sy = 170.0 + cam1_y
+  let b_before_x = match slot.engine.find_node("b") { Some(n) => n.x; None => 0.0 }
+  t.button_down(card_b_sx, card_b_sy, 3)
+  t.move_to(card_b_sx - 60.0, card_b_sy + 40.0)
+  t.button_up(card_b_sx - 60.0, card_b_sy + 40.0, 3)
+  t.run_for(80.0)
+  debug_assert((slot.engine.doc.camera.x - (cam1_x - 60.0)).abs() < 1.0, "middle drag over card panned X by -60")
+  debug_assert((slot.engine.doc.camera.y - (cam1_y + 40.0)).abs() < 1.0, "middle drag over card panned Y by +40")
+  debug_assert(slot.engine.selected == ["a"], "middle drag over card B did NOT alter selection")
+  let b_after_x = match slot.engine.find_node("b") { Some(n) => n.x; None => 0.0 }
+  debug_assert((b_after_x - b_before_x).abs() < 0.01, "middle drag over card B did NOT move card B")
+
+  t.dispose()
+}
+
+test "Astra R2 P1-A: concurrent split_layers reserves extra slot at 1998 cards, blocks Remove BG, then lands fg and bg at 2000" {
+  let (m, cmds) = wb_test_model()
+  let bid = "wb_astra_r2_p1a_concurrent_split"
+  let slot = m.board_slot(bid, title="Concurrent Split Board", conversation_id="t-r2-split")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  let nodes : Array[comma_board::BoardNode] = []
+  for i in 0..<1998 {
+    nodes.push(comma_board::BoardNode::new_image(
+      "n_" + i.to_string(),
+      "Card " + i.to_string(),
+      (i % 40).to_double() * 20.0,
+      (i / 40).to_double() * 20.0,
+      100.0,
+      100.0,
+      100,
+      100,
+      i + 1,
+      comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: "/uploads/0123456789012345678901-c" + i.to_string() + ".png", mime_type: "image/png" },
+      1000L,
+    ))
+  }
+  let added = slot.engine.add_nodes_batch(nodes, select=false, 1000L)
+  debug_assert(added.length() == 1998, "seeded 1998 cards")
+
+  // 1) Start split_layers at 1998 cards -> inserts 1 running split_layers placeholder (1999 nodes + 1 reserved = 2000)
+  let split_pid = match m.start_board_edit_task(bid, "n_0", "split_layers", "", 1100L) {
+    Some(id) => id
+    None => panic("split_layers should start at 1998 cards")
+  }
+  debug_assert(slot.engine.doc.nodes.length() == 1999, "1999 nodes with running split_layers placeholder")
+  debug_assert(slot.engine.reserved_extra_slots() == 1, "1 extra slot reserved while split_layers is running")
+  debug_assert(!slot.engine.has_capacity_for(1), "effective capacity full (1999 + 1 + 1 > 2000)")
+
+  // 2) Concurrent Remove BG while split_layers is running -> MUST be rejected with 0 BoardImageOp emitted
+  let cmds_before_bg = cmds.length()
+  let rm_res = m.start_board_edit_task(bid, "n_0", "remove_bg", "", 1150L)
+  debug_assert(rm_res is None, "concurrent remove_bg rejected while split_layers reserves last slot")
+  debug_assert(slot.error == "whiteboard_error_capacity", "capacity error surfaced for concurrent remove_bg")
+  debug_assert(slot.engine.doc.nodes.length() == 1999, "node count unchanged at 1999")
+  for i in cmds_before_bg..<cmds.length() {
+    match cmds[i] {
+      comma_app_state::WorkCmd::BoardImageOp(_, _, _, _, _, _, _, _, _) => panic("must not emit second BoardImageOp")
+      _ => ()
+    }
+  }
+
+  // 3) split_layers resolves with fg + bg -> fg clears pending_task (releasing reservation), then bg lands at slot 2000
+  let split_task_id = m.more.whiteboard.pending_tasks.get()[0].task_id
+  let fg_path = "/uploads/0123456789012345678911-fg.png"
+  let bg_path = "/uploads/0123456789012345678912-bg.png"
+  let layers_json = "[{\"file_path\":\"" + fg_path + "\",\"mime_type\":\"image/png\",\"name\":\"fg\"},{\"file_path\":\"" + bg_path + "\",\"mime_type\":\"image/png\",\"name\":\"bg\"}]"
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: bid,
+    key: split_task_id,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("layers_json", layers_json)],
+    words: "",
+  })))))
+
+  debug_assert(slot.engine.reserved_extra_slots() == 0, "reservation released after split_layers resolves")
+  debug_assert(slot.engine.doc.nodes.length() == 2000, "exact 2000 cards after fg + bg land")
+  let mut has_fg = false
+  let mut has_bg = false
+  for n in slot.engine.doc.nodes {
+    if n.id == split_pid && n.asset.file_path == fg_path { has_fg = true }
+    if n.asset.file_path == bg_path { has_bg = true }
+  }
+  debug_assert(has_fg && has_bg, "both fg (\{has_fg}) and bg (\{has_bg}) landed at 2000 cards")
+}
+
+test "Astra R2 P1-B: cold-loaded cropped edit Retry replays persisted wb-crop path and fail-closes legacy node without media bytes" {
+  let (m1, cmds1) = wb_test_model()
+  let bid = "wb_astra_r2_p1b_cold_crop"
+  let slot1 = m1.board_slot(bid, title="Cold Crop Board", conversation_id="t-r2-cold")
+  slot1.load_state = comma_app_state::BoardLoadState::Loaded
+  let orig_path = "/uploads/0123456789012345678921-orig.png"
+  let src_node = comma_board::BoardNode::{
+    ..comma_board::BoardNode::new_image(
+      "n_parent",
+      "Photo.png",
+      40.0,
+      40.0,
+      200.0,
+      200.0,
+      400,
+      400,
+      1,
+      comma_board::BoardAsset::{ ..comma_board::BoardAsset::empty(), file_path: orig_path, mime_type: "image/png" },
+      1000L,
+    ),
+    crop: comma_board::BoardCrop::{ u0: 0.5, v0: 0.0, u1: 1.0, v1: 1.0 },
+  }
+  debug_assert(slot1.engine.add_node(src_node, select=true, 1000L), "add cropped parent")
+  let crop_png = png_of(2, 2, fn(_x : Int, _y : Int) { 0x10B981 })
+
+  // Start cropped Remove BG -> wb_upload succeeds with wb-crop path -> edit fails (parent kept!)
+  let pid = match m1.start_board_edit_task(bid, "n_parent", "remove_bg", "", 1100L, crop_bytes=Some(crop_png)) {
+    Some(id) => id
+    None => panic("cropped edit should start")
+  }
+  let mut up_key = ""
+  for c in cmds1 {
+    match c {
+      comma_app_state::WorkCmd::UploadBoardFile(k, _, _, _) => up_key = k
+      _ => ()
+    }
+  }
+  let crop_uploaded_path = "/uploads/0123456789012345678922-wb-crop-right.png"
+  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_upload",
+    task: bid,
+    key: up_key,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("path", crop_uploaded_path)],
+    words: "",
+  })))))
+  let mut task_id = ""
+  for c in cmds1 {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp(_, nid, tid, _, _, _, _, _, _) if nid == pid => task_id = tid
+      _ => ()
+    }
+  }
+  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: bid,
+    key: task_id,
+    ok: false,
+    code: "err",
+    status: 500,
+    says: [],
+    words: "",
+  })))))
+
+  // Cold reload via encode_board -> decode_board into a brand-new AppModel (empty memory caches, no media bytes loaded!)
+  let encoded = comma_board::encode_board(slot1.engine.doc)
+  let decoded = match comma_board::decode_board(encoded) {
+    Ok(d) => d
+    Err(e) => panic("decode_board failed: \{e}")
+  }
+  // Sub-case 1: Persisted `source_file_path` survives encode/decode -> Retry replays exact `wb-crop-*` without media bytes!
+  let (m2, cmds2) = wb_test_model()
+  let slot2 = m2.board_slot(bid, title="Cold Crop Board", conversation_id="t-r2-cold")
+  slot2.engine.doc = decoded
+  slot2.load_state = comma_app_state::BoardLoadState::Loaded
+  debug_assert(slot2.cropped_edit_nodes.is_empty() && slot2.failed_edit_sources.is_empty(), "cold model has empty memory caches")
+  debug_assert(m2.can_retry_board_node(bid, pid), "cold-loaded cropped placeholder with persisted source_file_path can retry")
+  debug_assert(m2.retry_board_edit_task(bid, pid, 2000L, crop_bytes=None), "cold retry succeeds using persisted wb-crop path")
+  let mut cold_retry_path = ""
+  for c in cmds2 {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp(_, nid, _, _, _, _, fp, _, _) if nid == pid => cold_retry_path = fp
+      _ => ()
+    }
+  }
+  debug_assert(cold_retry_path == crop_uploaded_path, "cold retry MUST replay persisted wb-crop path, got: \{cold_retry_path}")
+  debug_assert(cold_retry_path != orig_path, "cold retry MUST never send uncropped original")
+
+  // Sub-case 2: Legacy doc without `source_file_path` + parent cropped + media bytes not yet loaded -> fail-closed with whiteboard_error_crop!
+  let (m3, cmds3) = wb_test_model()
+  let slot3 = m3.board_slot(bid, title="Legacy Cold Board", conversation_id="t-r2-cold")
+  let legacy_nodes : Array[comma_board::BoardNode] = []
+  for n in decoded.nodes {
+    legacy_nodes.push(if n.id == pid { comma_board::BoardNode::{ ..n, source_file_path: None } } else { n })
+  }
+  slot3.engine.doc = comma_board::BoardDoc::{ ..decoded, nodes: legacy_nodes }
+  slot3.load_state = comma_app_state::BoardLoadState::Loaded
+  debug_assert(!m3.retry_board_edit_task(bid, pid, 2100L, crop_bytes=None), "legacy cropped retry without crop_bytes MUST fail closed")
+  debug_assert(slot3.error == "whiteboard_error_crop", "legacy fail-closed retry surfaces whiteboard_error_crop")
+  let mut legacy_sent_op = false
+  for c in cmds3 {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp(_, _, _, _, _, _, _, _, _) => legacy_sent_op = true
+      _ => ()
+    }
+  }
+  debug_assert(!legacy_sent_op, "legacy fail-closed retry MUST emit zero BoardImageOp (never send uncropped original)")
+}
+
+test "Astra R3 P1-1: remote merge filling to 2000 cards causes split_layers multi-layer reply to fail atomically without dropping bg" {
+  let (m, _cmds) = wb_test_model()
+  let bid = "b-r3-p1-1"
+  let slot = m.board_slot(bid, title="Remote Split Cap Board", conversation_id="t-r3-p1-1")
+  let nodes : Array[comma_board::BoardNode] = []
+  for i in 0..<1998 {
+    let asset = comma_board::BoardAsset::{
+      ..comma_board::BoardAsset::empty(),
+      file_path: "/uploads/0123456789012345678901-n\{i}.png",
+      mime_type: "image/png",
+    }
+    nodes.push(comma_board::BoardNode::new_image("n_\{i}", "img-\{i}.png", 0.0, 0.0, 120.0, 90.0, 120, 90, i + 1, asset, 100L))
+  }
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes }
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+
+  let pid = match m.start_board_edit_task(bid, "n_0", "split_layers", "", 200L) {
+    Some(id) => id
+    None => panic("expected split_layers to start at 1998 cards")
+  }
+  debug_assert(slot.engine.doc.nodes.length() == 1999, "1998 + 1 placeholder = 1999")
+  let task_id = match slot.engine.find_node(pid) {
+    Some(n) => match n.pending_task { Some(pt) => pt.task_id; None => panic("missing pending_task") }
+    None => panic("missing placeholder")
+  }
+
+  // Simulate remote collaborator merging 1 extra card while split_layers is in-flight -> total 2000 cards
+  let remote_asset = comma_board::BoardAsset::{
+    ..comma_board::BoardAsset::empty(),
+    file_path: "/uploads/0123456789012345678901-remote.png",
+    mime_type: "image/png",
+  }
+  let remote_node = comma_board::BoardNode::new_image("n_remote", "remote.png", 40.0, 40.0, 120.0, 90.0, 120, 90, 2000, remote_asset, 250L)
+  let merged_nodes = slot.engine.doc.nodes.copy()
+  merged_nodes.push(remote_node)
+  slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: merged_nodes }
+  debug_assert(slot.engine.doc.nodes.length() == 2000, "remote merge pushed board to 2000 cards")
+  debug_assert(!slot.engine.can_complete_split_layers(pid, 1), "cannot complete split_layers with 1 extra sibling at 2000 cards")
+
+  // Deliver split_layers 2-layer reply -> MUST fail atomically (no half-committed fg, no silently dropped bg)
+  let layers_json = "[{\"file_path\":\"/uploads/0123456789012345678901-fg.png\",\"mime_type\":\"image/png\",\"name\":\"fg.png\"},{\"file_path\":\"/uploads/0123456789012345678901-bg.png\",\"mime_type\":\"image/png\",\"name\":\"bg.png\"}]"
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_image_op",
+    task: bid,
+    key: task_id,
+    ok: true,
+    code: "",
+    status: 200,
+    says: [("layers_json", layers_json)],
+    words: "",
+  })))))
+
+  debug_assert(slot.engine.doc.nodes.length() <= 2000, "total card count stays <= 2000")
+  debug_assert(slot.error == "whiteboard_error_capacity", "slot surfaces whiteboard_error_capacity")
+  debug_assert(slot.engine.reserved_extra_slots() == 0, "failed placeholder releases reserved extra slot")
+  match slot.engine.find_node(pid) {
+    Some(n) => {
+      debug_assert(n.asset.file_path == "", "placeholder MUST NOT commit half-finished fg asset")
+      match n.pending_task {
+        Some(pt) => {
+          debug_assert(pt.status == "failed", "placeholder transitions to failed status")
+          debug_assert(pt.error == Some("whiteboard_error_capacity"), "placeholder records whiteboard_error_capacity")
+        }
+        None => panic("placeholder pending_task MUST stay in failed state, not cleared")
+      }
+    }
+    None => panic("placeholder node should remain in failed state")
+  }
+}
+
+test "Astra R3 P1-2: cropped wb_upload failure + parent Reset Crop + cold reload fails closed on Retry with zero BoardImageOp" {
+  let (m1, cmds1) = wb_test_model()
+  let bid = "b-r3-p1-2"
+  let orig_path = "/uploads/0123456789012345678901-orig-r3.png"
+  let slot1 = m1.board_slot(bid, title="Crop Reset Cold Board", conversation_id="t-r3-p1-2")
+  let orig_asset = comma_board::BoardAsset::{
+    ..comma_board::BoardAsset::empty(),
+    file_path: orig_path,
+    mime_type: "image/png",
+  }
+  let base = comma_board::BoardNode::new_image("n_ref", "orig-r3.png", 0.0, 0.0, 200.0, 150.0, 200, 150, 1, orig_asset, 100L)
+  let cropped_parent = comma_board::BoardNode::{
+    ..base,
+    crop: comma_board::BoardCrop::{ u0: 0.1, v0: 0.1, u1: 0.6, v1: 0.6 },
+  }
+  slot1.engine.doc = comma_board::BoardDoc::{ ..slot1.engine.doc, nodes: [cropped_parent] }
+  slot1.load_state = comma_app_state::BoardLoadState::Loaded
+
+  let crop_png = png_of(2, 2, fn(_x : Int, _y : Int) { 0x10B981 })
+  let pid = match m1.start_board_edit_task(bid, "n_ref", "remove_bg", "", 200L, crop_bytes=Some(crop_png)) {
+    Some(id) => id
+    None => panic("expected cropped remove_bg to start")
+  }
+  // Verify PendingTask.source_cropped is true right after start
+  match slot1.engine.find_node(pid) {
+    Some(n) => match n.pending_task {
+      Some(pt) => debug_assert(pt.source_cropped, "cropped edit MUST mark PendingTask.source_cropped = true")
+      None => panic("missing pending_task")
+    }
+    None => panic("missing placeholder")
+  }
+  // Fail wb_upload (no source_file_path persisted!)
+  let mut upload_key = ""
+  for c in cmds1 {
+    match c {
+      comma_app_state::WorkCmd::UploadBoardFile(key, _, _, _) => upload_key = key
+      _ => ()
+    }
+  }
+  debug_assert(upload_key != "", "expected UploadBoardFile for cropped bytes")
+  m1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{
+    op: "wb_upload",
+    task: bid,
+    key: upload_key,
+    ok: false,
+    code: "err",
+    status: 500,
+    says: [],
+    words: "",
+  })))))
+
+  // User resets crop on parent card (parent.crop.is_full() == true)
+  let reset_nodes : Array[comma_board::BoardNode] = []
+  for n in slot1.engine.doc.nodes {
+    reset_nodes.push(if n.id == "n_ref" { comma_board::BoardNode::{ ..n, crop: comma_board::BoardCrop::full() } } else { n })
+  }
+  slot1.engine.doc = comma_board::BoardDoc::{ ..slot1.engine.doc, nodes: reset_nodes }
+
+  // Cold reload via encode_board -> decode_board into fresh AppModel
+  let encoded = comma_board::encode_board(slot1.engine.doc)
+  let decoded = match comma_board::decode_board(encoded) {
+    Ok(d) => d
+    Err(e) => panic("decode_board failed: \{e}")
+  }
+  let (m2, cmds2) = wb_test_model()
+  let slot2 = m2.board_slot(bid, title="Crop Reset Cold Board", conversation_id="t-r3-p1-2")
+  slot2.engine.doc = decoded
+  slot2.load_state = comma_app_state::BoardLoadState::Loaded
+  debug_assert(slot2.cropped_edit_nodes.is_empty() && slot2.failed_edit_sources.is_empty(), "cold model has empty caches")
+  debug_assert(!m2.can_retry_board_node(bid, pid), "can_retry_board_node MUST be false after crop upload fail + parent Reset Crop + cold reload")
+  debug_assert(!m2.retry_board_edit_task(bid, pid, 500L, crop_bytes=None), "retry_board_edit_task MUST return false (fail closed)")
+  debug_assert(slot2.error == "whiteboard_error_crop", "fail-closed retry sets whiteboard_error_crop")
+  let mut sent_op = false
+  for c in cmds2 {
+    match c {
+      comma_app_state::WorkCmd::BoardImageOp(_, _, _, _, _, _, _, _, _) => sent_op = true
+      _ => ()
+    }
+  }
+  debug_assert(!sent_op, "fail-closed retry MUST emit zero BoardImageOp (never send uncropped original)")
+}
+
+test "Astra R3 P2-5: add_node rejects running split_layers placeholder at 1999 cards" {
+  let (m, _cmds) = wb_test_model()
+  let slot = m.board_slot("b-r3-p2-5", title="Split Reserve Board", conversation_id="t-r3-p2-5")
+  let eng = slot.engine
+  let nodes : Array[comma_board::BoardNode] = []
+  for i in 0..<1999 {
+    let asset = comma_board::BoardAsset::{
+      ..comma_board::BoardAsset::empty(),
+      file_path: "/uploads/0123456789012345678901-c\{i}.png",
+      mime_type: "image/png",
+    }
+    nodes.push(comma_board::BoardNode::new_image("c_\{i}", "c-\{i}.png", 0.0, 0.0, 100.0, 100.0, 100, 100, i + 1, asset, 100L))
+  }
+  eng.doc = comma_board::BoardDoc::{ ..eng.doc, nodes }
+  let split_placeholder = comma_board::BoardNode::{
+    ..comma_board::BoardNode::new_image("p_split", "split.png", 0.0, 0.0, 100.0, 100.0, 100, 100, 2000, comma_board::BoardAsset::empty(), 200L),
+    pending_task: Some(comma_board::PendingTask::{
+      task_id: "t-split-1999",
+      action: "split_layers",
+      status: "running",
+      prompt: None,
+      error: None,
+      source_cropped: false,
+    }),
+  }
+  debug_assert(!eng.add_node(split_placeholder, select=false, 200L), "add_node MUST reject running split_layers at 1999 cards (needs 1 + 1 extra slot)")
+  debug_assert(eng.doc.nodes.length() == 1999, "node count remains 1999")
+  let batch_added = eng.add_nodes_batch([split_placeholder], select=false, 200L)
+  debug_assert(batch_added.length() == 0, "add_nodes_batch MUST also reject running split_layers at 1999 cards")
+}
+
+
+test "whiteboard Cmd+V with pointer over canvas pastes into whiteboard even when sibling chat input holds focus" {
+  let (m, _cmds) = wb_test_model()
+  let bid = "wb_ikg_hover_paste"
+  let slot = m.board_slot(bid, title="Hover Paste Board", conversation_id="t_hp")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.bump_chrome()
+  let chat_field = ui::Field::new(text="draft")
+  let left_pasted = signals::ref_new(0)
+  let fake_png : Bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89".to_bytes()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(row : view::View) -> Unit {
+      let _ = row.fill().row(view::Live::Is(true))
+      let _ = row.box(fn(left : view::View) -> Unit {
+        let _ = left.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(560.0))).padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+        register_composer_field(left, "home", chat_field)
+        let _ = comma_ui::input_node(
+          left,
+          chat_field,
+          label="Sibling chat input",
+          pasted=fn(_s : String) { left_pasted.v = left_pasted.v + 1 },
+        )
+      })
+      let _ = row.box(fn(right : view::View) -> Unit {
+        let _ = right.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(560.0)))
+        let f = Frame::{ model: m, layer }
+        whiteboard_panel_node(right, f, comma_app_state::BoardTab::{ board_id: bid, title: "Hover Paste Board" })
+      })
+    })
+  }, w=960.0, h=560.0, theme=comma_ui::ui_theme)
+  t.run_for(200.0)
+
+  // Empty board must NOT render "Whiteboard is empty" text
+  debug_assert(t.query(view::Role::Text, label=msg("whiteboard_empty_title")) is None, "empty board must not show empty-state title")
+
+  // Focus left sibling chat input
+  let left_r = t.get(view::Role::TextField, label="Sibling chat input").rect
+  t.tap(left_r.0 + left_r.2 * 0.5, left_r.1 + left_r.3 * 0.5)
+  t.run_for(80.0)
+  debug_assert(chat_field.focused(), "left sibling chat input holds focus")
+
+  // Case A: Pointer stays on left chat area -> Cmd+V must NOT paste into right whiteboard
+  t.move_to(left_r.0 + left_r.2 * 0.5, left_r.1 + left_r.3 * 0.5)
+  t.frame()
+  t.clipboard_gives_files([("pasted.png", fake_png)], text="")
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.run_for(160.0)
+  debug_assert(slot.engine.doc.nodes.length() == 0, "Cmd+V with pointer on left chat must not add nodes to whiteboard")
+
+  // Case B: Pointer moves onto right whiteboard canvas while left chat input STILL holds focus -> Cmd+V pastes into right whiteboard and focuses it
+  let canvas_r = t.get(view::Role::Group, label="whiteboard-canvas:\{bid}").rect
+  t.move_to(canvas_r.0 + canvas_r.2 * 0.5, canvas_r.1 + canvas_r.3 * 0.5)
+  t.frame()
+  debug_assert(chat_field.focused(), "left chat input still focused before Cmd+V")
+  t.clipboard_gives_files([("pasted.png", fake_png)], text="")
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.run_for(200.0)
+  debug_assert(slot.engine.doc.nodes.length() == 1, "Cmd+V with pointer over right whiteboard must paste 1 image card, got \{slot.engine.doc.nodes.length()}")
+  debug_assert(!chat_field.focused(), "right whiteboard takes focus after hover Cmd+V")
+  debug_assert(left_pasted.v == 0, "left sibling chat input must not receive paste")
+
+  t.dispose()
+}
+
+test "whiteboard from Router into Task detail: task_details_toggle_in shows sidebar_bg_item on hover in Light and Dark" {
+  for dark in [false, true] {
+    let (m, _fx) = tfd_model(comma_app_state::Route::Home)
+    let t = page(m, w=1440.0, h=900.0)
+    comma_ui::set_dark(Some(dark))
+    t.run_for(200.0)
+
+    // Reproduce entering Task detail + Whiteboard from Router image Whiteboard pill
+    let bid = comma_app_state::default_conversation_board_id("t-q4")
+    let slot = m.board_slot(bid, title="Whiteboard", conversation_id="t-q4")
+    slot.load_state = comma_app_state::BoardLoadState::Loaded
+    slot.viewport_w = 520.0
+    slot.viewport_h = 760.0
+    let _ = m.open_or_focus_media_in_board(
+      "t-q4",
+      "router-shot.png",
+      "/uploads/router-shot.png",
+      "att:router-m1:0",
+      "image/png",
+      800,
+      600,
+      "router-m1",
+      0,
+      false,
+      0,
+      1000L,
+    )
+    t.run_for(400.0)
+
+    // Confirm we landed on Route::Tasks(..., Some("t-q4")) with right whiteboard open
+    debug_assert(m.route.get() == comma_app_state::Route::Tasks(m.tasks_view.untracked(), None, Some("t-q4")), "navigated to task detail")
+    debug_assert(m.right_sidebar_open.get(), "whiteboard sidebar open")
+
+    // Hover task_details_toggle_in while whiteboard is open (folded/popover mode -> !shown())
+    let btn = t.get(view::Role::Button, label=msg("task_panel_toggle"))
+    let r = btn.rect
+    debug_assert(r.2 >= 24.0 && r.3 >= 24.0, "task_details_toggle_in visible: \{r.2}x\{r.3}")
+    let expected = comma_ui::colors().sidebar_bg_item
+
+    t.move_to(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+    t.run_for(250.0)
+    let hovered_bg = ssa_ground_at(t, r)
+    debug_assert(hovered_bg == expected, "dark=\{dark} (board open): hover ground must be sidebar_bg_item (\{expected}), got \{hovered_bg}")
+
+    // Clicking must open the Task details popover (no blocking overlay)
+    t.click(view::Role::Button, label=msg("task_panel_toggle"))
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Dialog, label=msg("task_panel_toggle")) is Some(_), "dark=\{dark}: clicking task_details_toggle_in opens popover")
+
+    // Dismiss popover via toggle button and move mouse away -> returns to unhovered ground
+    t.click(view::Role::Button, label=msg("task_panel_hide"))
+    t.run_for(250.0)
+    t.move_to(8.0, 8.0)
+    t.run_for(250.0)
+    let left_bg = ssa_ground_at(t, r)
+    debug_assert(left_bg != expected, "dark=\{dark}: unhovered ground must not stay sidebar_bg_item")
+
+    // Close whiteboard sidebar and verify hover still works on the task detail header
+    m.right_sidebar_open.set(false)
+    t.run_for(350.0)
+    let btn2 = match t.query(view::Role::Button, label=msg("task_panel_toggle")) {
+      Some(n) => n
+      None => t.get(view::Role::Button, label=msg("task_panel_hide"))
+    }
+    let r2 = btn2.rect
+    t.move_to(r2.0 + r2.2 * 0.5, r2.1 + r2.3 * 0.5)
+    t.run_for(250.0)
+    let hovered_bg2 = ssa_ground_at(t, r2)
+    debug_assert(hovered_bg2 == expected, "dark=\{dark} (board closed): hover ground must be sidebar_bg_item (\{expected}), got \{hovered_bg2}")
+
+    t.dispose()
+  }
+  comma_ui::set_dark(None)
+}
+
+
+
+test "whiteboard hover Cmd+V forwards non-media file (spec.pdf) to focused left chat composer without stealing focus" {
+  let (m, _cmds) = wb_test_model()
+  let attached : Array[(String, Array[String])] = []
+  let _ = m.on_effect(fn(fx : comma_app_state::Effect) {
+    match fx {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(thread, items, _pasted)) => {
+        let names : Array[String] = []
+        for it in items { names.push(it.1) }
+        attached.push((thread, names))
+      }
+      _ => ()
+    }
+  })
+  let bid = "wb_hover_pdf"
+  let slot = m.board_slot(bid, title="Hover PDF Board", conversation_id="t_hp_pdf")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.bump_chrome()
+
+  let chat_field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(row : view::View) -> Unit {
+      let _ = row.fill().row(view::Live::Is(true))
+      let _ = row.box(fn(left : view::View) -> Unit {
+        let _ = left.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(560.0))).padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+        register_composer_field(left, "home", chat_field)
+        let _ = comma_ui::input_node(left, chat_field, label="Left chat composer")
+      })
+      let _ = row.box(fn(right : view::View) -> Unit {
+        let _ = right.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(560.0)))
+        whiteboard_panel_node(right, Frame::{ model: m, layer }, comma_app_state::BoardTab::{ board_id: bid, title: "Hover PDF Board" })
+      })
+    })
+  }, w=960.0, h=560.0, theme=comma_ui::ui_theme)
+  t.run_for(200.0)
+
+  let left_r = t.get(view::Role::TextField, label="Left chat composer").rect
+  t.tap(left_r.0 + left_r.2 * 0.5, left_r.1 + left_r.3 * 0.5)
+  t.run_for(80.0)
+  debug_assert(chat_field.focused(), "left chat composer holds focus")
+
+  let canvas_r = t.get(view::Role::Group, label="whiteboard-canvas:\{bid}").rect
+  t.move_to(canvas_r.0 + canvas_r.2 * 0.5, canvas_r.1 + canvas_r.3 * 0.5)
+  t.frame()
+  t.clipboard_gives_files([("spec.pdf", "%PDF-1.4\n".to_bytes())], text="")
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.run_for(200.0)
+
+  debug_assert(slot.engine.doc.nodes.length() == 0, "spec.pdf must not add nodes to whiteboard")
+  debug_assert(chat_field.focused(), "whiteboard must not steal focus for non-media file")
+  debug_assert(attached.length() == 1 && attached[0].0 == "home" && attached[0].1 == ["spec.pdf"], "spec.pdf must forward to focused left chat composer, got \{attached.length()}")
+  t.dispose()
+}
+
+test "whiteboard hover Cmd+V forwards mixed clipboard (spec.pdf + chart.png) to focused left chat composer without splitting" {
+  let (m, _cmds) = wb_test_model()
+  let attached : Array[(String, Array[String])] = []
+  let _ = m.on_effect(fn(fx : comma_app_state::Effect) {
+    match fx {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(thread, items, _pasted)) => {
+        let names : Array[String] = []
+        for it in items { names.push(it.1) }
+        attached.push((thread, names))
+      }
+      _ => ()
+    }
+  })
+  let bid = "wb_hover_mixed"
+  let slot = m.board_slot(bid, title="Hover Mixed Board", conversation_id="t_hp_mix")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.bump_chrome()
+
+  let fake_png : Bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89".to_bytes()
+  let chat_field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    let _ = root.box(fn(row : view::View) -> Unit {
+      let _ = row.fill().row(view::Live::Is(true))
+      let _ = row.box(fn(left : view::View) -> Unit {
+        let _ = left.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(560.0))).padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+        register_composer_field(left, "home", chat_field)
+        let _ = comma_ui::input_node(left, chat_field, label="Left chat composer")
+      })
+      let _ = row.box(fn(right : view::View) -> Unit {
+        let _ = right.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(560.0)))
+        whiteboard_panel_node(right, Frame::{ model: m, layer }, comma_app_state::BoardTab::{ board_id: bid, title: "Hover Mixed Board" })
+      })
+    })
+  }, w=960.0, h=560.0, theme=comma_ui::ui_theme)
+  t.run_for(200.0)
+
+  let left_r = t.get(view::Role::TextField, label="Left chat composer").rect
+  t.tap(left_r.0 + left_r.2 * 0.5, left_r.1 + left_r.3 * 0.5)
+  t.run_for(80.0)
+  debug_assert(chat_field.focused(), "left chat composer holds focus")
+
+  let canvas_r = t.get(view::Role::Group, label="whiteboard-canvas:\{bid}").rect
+  t.move_to(canvas_r.0 + canvas_r.2 * 0.5, canvas_r.1 + canvas_r.3 * 0.5)
+  t.frame()
+  t.clipboard_gives_files([("spec.pdf", "%PDF-1.4\n".to_bytes()), ("chart.png", fake_png)], text="")
+  t.key(ui::key_of_char('v'), mods=ui::mod_cmd)
+  t.run_for(200.0)
+
+  debug_assert(slot.engine.doc.nodes.length() == 0, "mixed clipboard must not split onto whiteboard")
+  debug_assert(chat_field.focused(), "whiteboard must not steal focus for mixed clipboard")
+  debug_assert(attached.length() == 1 && attached[0].0 == "home" && attached[0].1 == ["spec.pdf", "chart.png"], "mixed clipboard must forward all files to left chat composer, got \{attached.length()}")
+  t.dispose()
+}

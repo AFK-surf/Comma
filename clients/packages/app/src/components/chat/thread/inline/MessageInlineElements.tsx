@@ -3,6 +3,7 @@ import {
   stripRedundantInlineTaskLists,
   type TaskRef,
 } from "@comma/core/chat";
+import { HomeDynamicUiSlot } from "../../../home/spaces/AddToHome";
 import { DynamicUiWidget } from "../../dynamic-ui/DynamicUiWidget";
 import { useTaskSummary, useArchiveAction } from "../../../tasks/useTaskArchive";
 import { taskOriginKey } from "../../../tasks/taskOrigin";
@@ -48,7 +49,9 @@ import {
   fromMarkdownTree,
   markdownTreeElements,
   partsDocument,
+  trustedInlineTag,
   type MarkdownTree,
+  type MarkdownTreeNode,
 } from "@comma/core/markdown";
 import { withoutAttachedImages } from "../rows/assistant/messageMarkdownImages";
 import { MessageVerificationCode } from "./MessageVerificationCode";
@@ -177,6 +180,10 @@ type InlineElementRenderContext = {
   screenCards?: boolean | undefined;
   /** Task IDs shown in the message's Task list view below the prose, used to suppress duplicate bare bullet lists. */
   listedTaskIds?: ReadonlySet<string> | undefined;
+  /** Part indices of `dynamic-ui` parts hidden in chat (already pinned or being made for Home). */
+  hiddenDynamicUiIndices?: ReadonlySet<number> | undefined;
+  /** Enclosing message, for turn/reply matching inside HomeDynamicUiSlot. */
+  message?: ChatMessage | undefined;
 };
 
 type InlineElementRendererAdapter<Kind extends ChatInlineMessagePartKind> = {
@@ -198,12 +205,20 @@ type InlineElementRendererRegistry = {
 const inlineElementRenderers = {
   "dynamic-ui": {
     render: (part, context) => (
-      <DynamicUiWidget
-        part={part}
-        live={context.live === true}
+      <HomeDynamicUiSlot
         groupId={context.groupId}
+        live={context.live === true}
+        message={context.message}
+        part={part}
         workspaceId={context.workspaceId}
-      />
+      >
+        <DynamicUiWidget
+          part={part}
+          live={context.live === true}
+          groupId={context.groupId}
+          workspaceId={context.workspaceId}
+        />
+      </HomeDynamicUiSlot>
     ),
   },
   // Drawn after the message's text by its row (MessageMiniAppCards), outside the Markdown renderer.
@@ -290,20 +305,64 @@ export function userMessageContentWithMentions(
  * it (`ChatMessage.markdown`) as the renderer's nodes, and each Task chip or
  * card the tree names drawn in its place. The message is never parsed here.
  */
+function withoutHiddenInlineElements(
+  tree: MarkdownTree,
+  hiddenKeys: ReadonlySet<string>
+): MarkdownTree {
+  if (hiddenKeys.size === 0) return tree;
+  const keep = (nodes: MarkdownTreeNode[]): MarkdownTreeNode[] =>
+    nodes.flatMap((node): MarkdownTreeNode[] => {
+      if (typeof node === "string") return [node];
+      const [kind, first, second] = node;
+      const attributes = (Array.isArray(first) ? second : first) ?? {};
+      if (
+        kind === trustedInlineTag &&
+        typeof attributes.key === "string" &&
+        hiddenKeys.has(attributes.key)
+      ) {
+        return [];
+      }
+      if (!Array.isArray(first)) return [node];
+      const children = keep(first);
+      if (
+        children.length === first.length &&
+        children.every((child, i) => child === first[i])
+      ) {
+        return [node];
+      }
+      if (
+        kind === "p" &&
+        children.every((child) => typeof child === "string" && !child.trim())
+      ) {
+        return [];
+      }
+      return [second ? [kind, children, second] : [kind, children]];
+    });
+  return keep(tree);
+}
+
 export function messageMarkdownElements(
   message: ChatMessage,
   context: InlineElementRenderContext
 ): CompiledTrustedInlineDocument | undefined {
   if (!message.markdown) return undefined;
+  const hiddenKeys = new Set<string>();
+  if (context.hiddenDynamicUiIndices && context.hiddenDynamicUiIndices.size > 0) {
+    for (const idx of context.hiddenDynamicUiIndices) {
+      hiddenKeys.add(elementKey(idx));
+    }
+  }
   // Only the elements the parse kept: one inside a private fence is not shown.
   const shown = markdownTreeElements(message.markdown as MarkdownTree);
   const inlineElements = new Map<string, ReactNode>();
+  const renderContext = context.message ? context : { ...context, message };
   (message.parts ?? []).forEach((part, index) => {
-    if (part.kind !== "markdown" && shown.has(elementKey(index)))
-      inlineElements.set(elementKey(index), renderInlineMessagePart(part, context));
+    const key = elementKey(index);
+    if (part.kind !== "markdown" && shown.has(key) && !hiddenKeys.has(key))
+      inlineElements.set(key, renderInlineMessagePart(part, renderContext));
   });
   const rawTree = withoutAttachedImages(
-    message.markdown as MarkdownTree,
+    withoutHiddenInlineElements(message.markdown as MarkdownTree, hiddenKeys),
     message.attachments
   );
   const tree = context.listedTaskIds

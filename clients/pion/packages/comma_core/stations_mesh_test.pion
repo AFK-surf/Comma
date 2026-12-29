@@ -321,7 +321,7 @@ test "stations: reading older messages keeps an edit already held for a message 
   let h = station_chat_with(sb.to_string())
   h.cmd(CoreCmd::LoadOlder("station:mac-1:7"))
   debug_assert(last_ask(h).1.path == "/threads/7/entries?before=2&limit=50", "older page requested")
-  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"entries\":[{\"n\":1,\"kind\":\"message\",\"text\":\"original\"}]}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"last\":51,\"entries\":[{\"n\":1,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"original\"}]}".to_bytes()))
   let words = station_chat_words(h)
   debug_assert(words.length() == 50 && words[0] == "corrected", "displayed: " + words[0])
 }
@@ -1159,7 +1159,7 @@ test "stations: an agent's post answering a message on a page not read yet is in
   for n in 10..<40 {
     older.push(station_reply_entry(n, "person", if n == 20 { "\"quotes\":[{\"ts\":\"t15\",\"text\":\"part\"}]" } else { "" }))
   }
-  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"entries\":[" + older.join(",") + "]}").to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":51,\"entries\":[" + older.join(",") + "]}").to_bytes()))
   debug_assert(at(20).thread_root_message_id == Some("station:mac-1:7:15"), "20 answers 15")
   debug_assert(at(45).reply_to_message_id == Some("station:mac-1:7:20") && at(45).thread_root_message_id == Some("station:mac-1:7:15"), "45 in the thread 20 is in: " + at(45).thread_root_message_id.unwrap_or(""))
 }
@@ -1188,7 +1188,7 @@ test "stations: a person's message quoting one on a page not read yet answers it
   for n in 1..<40 {
     older.push(station_reply_entry(n, "person", ""))
   }
-  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"entries\":[" + older.join(",") + "]}").to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":51,\"entries\":[" + older.join(",") + "]}").to_bytes()))
   debug_assert(at(45).reply_to_message_id == Some("station:mac-1:7:15") && at(45).thread_root_message_id == Some("station:mac-1:7:15"), "the message quoted, once held: " + at(45).thread_root_message_id.unwrap_or(""))
   debug_assert(at(46).thread_root_message_id == Some("station:mac-1:7:15"), "and what answers it")
 }

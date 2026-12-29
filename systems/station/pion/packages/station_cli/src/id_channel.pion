@@ -1,0 +1,236 @@
+// `id` and `channel` subcommands.
+// Ported 1:1 from `AFK-surf/monoid` `station_cli/src/id_channel.pion` + Cue `systems/station/src/updates/channel.ts`.
+
+import "base_codec"
+import "fs"
+
+pub let CHANNEL_ASK : String = "channel-ask"
+pub let CHANNEL_ANSWER : String = "channel-answer"
+
+/// Parse `"stable"` or `"beta"` (trimmed); `None` otherwise.
+pub fn channel_of_id(id : String) -> Option[String] {
+  let t = id.trim()
+  if t == "stable" || t == "beta" {
+    Some(t)
+  } else {
+    None
+  }
+}
+
+/// Read `<app>/CHANNEL` (`"stable"` or `"beta"`), or `None`.
+pub fn release_channel(w : World, app : String) -> Option[String] {
+  if app == "" {
+    return None
+  }
+  match fs::read_to_string(w, fs::join(app, "CHANNEL")) {
+    Ok(raw) => channel_of_id(raw)
+    Err(_) => None
+  }
+}
+
+/// Effective update channel: `config.updateChannel`, else `<app>/CHANNEL`, else `"stable"`.
+pub fn channel_of(w : World, raw : base_codec::Json, app : String) -> String {
+  match base_codec::json_get(raw, "updateChannel") {
+    Some(base_codec::Json::Str(s)) => match channel_of_id(s) {
+      Some(ch) => return ch
+      None => ()
+    }
+    _ => ()
+  }
+  release_channel(w, app).unwrap_or("stable")
+}
+
+/// `comma-station id [--data DIR] [--json]`
+pub fn run_id(w : World, data_dir : String) -> CliResult {
+  run_id_with_ports(w, data_dir, false, default_cli_ports(w))
+}
+
+pub fn run_id_with_ports(
+  w : World,
+  data_dir : String,
+  as_json : Bool,
+  ports : CliPorts,
+) -> CliResult {
+  match load_key(w, data_dir, ports.random_bytes) {
+    Ok(key) => {
+      if as_json {
+        let out = base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_str(key.id))]))
+        CliResult::ok(out + "\n")
+      } else {
+        CliResult::ok(key.id + "\n")
+      }
+    }
+    Err(e) => CliResult::err(1, "Error: " + e + "\n")
+  }
+}
+
+/// Write `updateChannel` directly to `config.json` (refusing malformed JSON).
+pub fn set_channel_in(
+  w : World,
+  data : String,
+  channel : String,
+  env : Map[String, String],
+) -> Result[Unit, String] {
+  let cfg_path = config_path_of(data, env)
+  let raw : base_codec::Json = match fs::try_exists(w, cfg_path) {
+    Ok(true) => match fs::read_to_string(w, cfg_path) {
+      Ok(text) => match base_codec::json_parse(text) {
+        base_codec::JsonParseResult::Ok(j) => j
+        base_codec::JsonParseResult::Err(e) => return Err("invalid JSON in " + cfg_path + ": " + e)
+      }
+      Err(e) => return Err("cannot read " + cfg_path + ": " + e.to_string())
+    }
+    Ok(false) => base_codec::json_obj([])
+    Err(e) => return Err("cannot stat " + cfg_path + ": " + e.to_string())
+  }
+  let updated = cli_set_json_field(raw, "updateChannel", base_codec::json_str(channel))
+  write_private_text(w, cfg_path, format_pretty_json(updated, 0) + "\n")
+}
+
+/// Put the station of `data` on `channel`: ask running station via `channel-ask` + HUP when running
+/// and accepting channel asks (`channel: 1`), otherwise write `config.json` directly.
+pub fn set_channel(
+  w : World,
+  data : String,
+  channel : String,
+  wait_ms : Int64,
+  env : Map[String, String],
+  lang : CliLang,
+  ports : CliPorts,
+) -> Result[Unit, String] {
+  let run_dir = fs::join(data, "run")
+  let _ = fs::create_dir_all(w, run_dir)
+  let said = read_json_silent(w, fs::join(run_dir, "station.json"))
+  let pid_opt : Option[Int] = match said {
+    Some(j) => match cli_json_int(base_codec::json_get(j, "pid")) {
+      Some(p) if p > 0 => Some(p)
+      _ => None
+    }
+    None => None
+  }
+  let takes_ask = match said {
+    Some(j) => match cli_json_int(base_codec::json_get(j, "channel")) {
+      Some(1) => true
+      _ => false
+    }
+    None => false
+  }
+  let pid = match pid_opt {
+    Some(p) if takes_ask && (ports.pid_alive)(p) && (ports.is_launcher)(p) => p
+    _ => return set_channel_in(w, data, channel, env)
+  }
+  let ask_path = fs::join(run_dir, CHANNEL_ASK)
+  let answer_path = fs::join(run_dir, CHANNEL_ANSWER)
+  let _ = fs::remove_file(w, answer_path)
+  write_private_text(w, ask_path, channel)?
+  match (ports.ask_launcher_hup)(pid) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::remove_file(w, ask_path)
+      return Err(tr(lang, "station.cli.signalFailed", [("pid", pid.to_string()), ("error", e)]))
+    }
+  }
+  match (ports.wait_for_file)(answer_path, wait_ms) {
+    Some(text) => {
+      let _ = fs::remove_file(w, answer_path)
+      let t = text.trim()
+      if t.starts_with("ok") {
+        Ok(())
+      } else if t.starts_with("error ") {
+        Err(t.slice(6, t.length()))
+      } else {
+        Err(t)
+      }
+    }
+    None => {
+      let _ = fs::remove_file(w, ask_path)
+      Err(tr(lang, "station.cli.noAnswer"))
+    }
+  }
+}
+
+fn channel_positionals(args : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<args.length() {
+    let a = args[i]
+    let skip_val = if i > 0 {
+      let p = args[i - 1]
+      p == "--app" || p == "--data" || p == "--port" || p == "--handoff" || p == "--node"
+    } else {
+      false
+    }
+    if !a.starts_with("--") && !skip_val {
+      out.push(a)
+    }
+  }
+  out
+}
+
+/// `comma-station channel [stable|beta] [--app DIR] [--data DIR] [--json]`
+pub fn run_channel(w : World, data_dir : String, args : Array[String]) -> CliResult {
+  let env : Map[String, String] = Map::new()
+  let (clean, as_json) = strip_bool_flag(args, "--json")
+  run_channel_with_ports(w, data_dir, clean, env, as_json, default_cli_ports(w))
+}
+
+pub fn run_channel_with_ports(
+  w : World,
+  data_dir : String,
+  args : Array[String],
+  env : Map[String, String],
+  as_json : Bool,
+  ports : CliPorts,
+) -> CliResult {
+  let lang = resolve_lang(w, data_dir, env)
+  let app = flag_value(args, "--app").unwrap_or("")
+  let pos = channel_positionals(args)
+  let mut cmd_idx = -1
+  for i in 0..<pos.length() {
+    if pos[i] == "channel" {
+      cmd_idx = i
+      break
+    }
+  }
+  let named : Array[String] = []
+  let start = if cmd_idx >= 0 { cmd_idx + 1 } else { 0 }
+  let mut j = start
+  while j < pos.length() {
+    named.push(pos[j])
+    j = j + 1
+  }
+  if named.length() > 1 {
+    return CliResult::err(2, cli_usage() + "\n")
+  }
+  if named.length() == 1 {
+    let ch = match channel_of_id(named[0]) {
+      Some(c) => c
+      None => {
+        let msg = tr(lang, "station.cli.badChannel", [("channel", named[0])])
+        return CliResult::err(1, "Error: " + msg + "\n")
+      }
+    }
+    match set_channel(w, data_dir, ch, 10000L, env, lang, ports) {
+      Ok(_) => ()
+      Err(e) => return CliResult::err(1, "Error: " + e + "\n")
+    }
+  }
+  let cfg_path = config_path_of(data_dir, env)
+  let raw : base_codec::Json = match fs::try_exists(w, cfg_path) {
+    Ok(true) => match fs::read_to_string(w, cfg_path) {
+      Ok(text) => match base_codec::json_parse(text) {
+        base_codec::JsonParseResult::Ok(v) => v
+        base_codec::JsonParseResult::Err(e) => return CliResult::err(1, "Error: invalid JSON in " + cfg_path + ": " + e + "\n")
+      }
+      Err(e) => return CliResult::err(1, "Error: cannot read " + cfg_path + ": " + e.to_string() + "\n")
+    }
+    Ok(false) => base_codec::json_obj([])
+    Err(e) => return CliResult::err(1, "Error: cannot stat " + cfg_path + ": " + e.to_string() + "\n")
+  }
+  let ch = channel_of(w, raw, app)
+  if as_json {
+    let out = base_codec::json_stringify(base_codec::json_obj([("channel", base_codec::json_str(ch))]))
+    CliResult::ok(out + "\n")
+  } else {
+    CliResult::ok(ch + "\n")
+  }
+}

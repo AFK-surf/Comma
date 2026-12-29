@@ -111,11 +111,53 @@ defmodule BridgeForTeams.Loops do
     end
   end
 
+  @doc """
+  Update the timed trigger of the Loop `loop_id` of the project.
+  """
+  @spec update_project_loop_trigger(Project.t(), String.t(), map(), keyword()) ::
+          :ok | {:error, term()}
+  def update_project_loop_trigger(%Project{} = project, loop_id, trigger_attrs, opts \\ [])
+      when is_binary(loop_id) and is_map(trigger_attrs) do
+    audit_action = audit_action(:update_trigger)
+
+    result =
+      with {:ok, loop} <- find_project_loop(project, loop_id) do
+        case Client.call_optional(:update_loop_trigger, [
+               loop["agent_id"],
+               loop_id,
+               trigger_attrs
+             ]) do
+          {:ok, view} -> {:ok, loop, view}
+          {:error, reason} -> {:error, reason, loop}
+        end
+      end
+
+    case result do
+      {:ok, loop, view} ->
+        extra = %{
+          "previous_trigger" => Map.get(view, "previous_trigger", loop["trigger"]),
+          "trigger" => Map.get(view, "trigger", trigger_attrs)
+        }
+
+        record_audit(project, audit_action, loop_id, loop, opts, extra)
+        :ok
+
+      {:error, reason, loop} ->
+        record_write_attempt(project, audit_action, loop_id, loop, reason, opts)
+        {:error, reason}
+
+      {:error, reason} ->
+        record_write_attempt(project, audit_action, loop_id, nil, reason, opts)
+        {:error, reason}
+    end
+  end
+
   @doc "The audit action of a Loop write."
-  @spec audit_action(:pause | :resume | :end) :: String.t()
+  @spec audit_action(:pause | :resume | :end | :update_trigger) :: String.t()
   def audit_action(:pause), do: "project_loop.paused"
   def audit_action(:resume), do: "project_loop.resumed"
   def audit_action(:end), do: "project_loop.ended"
+  def audit_action(:update_trigger), do: "project_loop.trigger_updated"
 
   defp find_project_loop(project, loop_id) do
     with {:ok, loops} <- list_project_loops(project) do
@@ -126,7 +168,7 @@ defmodule BridgeForTeams.Loops do
     end
   end
 
-  defp record_audit(project, action, loop_id, loop, opts) do
+  defp record_audit(project, action, loop_id, loop, opts, extra_metadata \\ %{}) do
     case Observability.record_audit(%{
            org_id: project.org_id,
            actor_user_id: Keyword.get(opts, :actor_user_id),
@@ -137,7 +179,7 @@ defmodule BridgeForTeams.Loops do
            resource_label: label(loop_id, loop),
            result: "ok",
            request_id: Keyword.get(opts, :request_id, SystemsRuntime.Proc.uuid()),
-           metadata: metadata(project, loop_id, loop)
+           metadata: Map.merge(metadata(project, loop_id, loop), extra_metadata)
          }) do
       {:ok, _audit} ->
         :ok

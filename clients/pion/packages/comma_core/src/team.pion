@@ -13,11 +13,16 @@
 //   instructions and the workspace's skills), read, written and deleted under the hash read; a file made by its path
 //   only where none is: what is there is read first and opened, never replaced by an empty file.
 //
-// Bounds: each change one request, then at most one read of what it changed; a page of members at a time; a System
-// Files load at most `SYSTEM_FILES_MAX_PAGES` pages per root, the instructions and the skills read once.
+// Bounds: each change one request, then at most one read of what it changed; a page of members at a time; Usage-tab
+// refreshes (`RefreshTeamOverview`) read only `overview` with in-flight deduplication and a 5 s cooldown per workspace;
+// a System Files load at most `SYSTEM_FILES_MAX_PAGES` pages per root, the instructions and the skills read once.
 
 import "comma_protocol"
 import "json"
+
+///|
+/// Minimum interval between automatic team-admin overview refreshes per workspace (5 s).
+pub let TEAM_OVERVIEW_MIN_INTERVAL_MS : Int64 = 5000L
 
 ///|
 /// What sharing, Team Workspaces, a Task's sandbox and System Files ask of the core.
@@ -43,6 +48,12 @@ pub enum TeamCmd {
   DeclineInvitation(String, Int64)
   // Settings › Team Workspace (workspace, members' limit, offset, query).
   OpenTeamAdmin(String, Int, Int, String)
+  // Settings › Team Workspace › Usage (workspace, min_interval_ms): refreshes only the overview when no read is in flight
+  // and at least `min_interval_ms` passed since the last settled read; requests within the cooldown coalesce into one
+  // trailing refresh at the earliest allowed instant unless cancelled by `CancelTeamOverviewRefresh` (0L forces a read).
+  RefreshTeamOverview(String, Int64)
+  // Cancels any pending coalesced trailing overview refresh for `workspace` (e.g. when leaving Usage).
+  CancelTeamOverviewRefresh(String)
   // A page of the member directory alone (workspace, limit, offset, query): a search or another page.
   ReadTeamMembers(String, Int, Int, String)
   SaveTeamName(String, String)
@@ -129,7 +140,7 @@ enum TeamReq {
   Create(String)
   Invitations
   Invitation(String, String)
-  Overview(String)
+  Overview(String, Int)
   // (workspace) the MCP servers' read for Team › MCP
   TeamMcp(String)
   // (workspace, the page asked: limit, offset, query, write_gen, read_seq)
@@ -190,6 +201,13 @@ struct TeamState {
   mut invitations_degraded : Bool
   accepted_ws : Map[String, String]
   overviews : Map[String, comma_protocol::TeamOverview]
+  mut overview_seq : Int
+  overview_latest_seq : Map[String, Int]
+  overview_in_flight : Map[String, Int]
+  overview_read_at : Map[String, Int64]
+  overview_ok_at : Map[String, Int64]
+  overview_retry_timer : Map[String, Int]
+  overview_pending_min : Map[String, Int64]
   members : Map[String, comma_protocol::TeamMemberPage]
   members_write_gen : Map[String, Int]
   members_read_seq : Map[String, Int]
@@ -247,6 +265,13 @@ fn new_team_state() -> TeamState {
     invitations_degraded: false,
     accepted_ws: Map::new(),
     overviews: Map::new(),
+    overview_seq: 0,
+    overview_latest_seq: Map::new(),
+    overview_in_flight: Map::new(),
+    overview_read_at: Map::new(),
+    overview_ok_at: Map::new(),
+    overview_retry_timer: Map::new(),
+    overview_pending_min: Map::new(),
     members: Map::new(),
     members_write_gen: Map::new(),
     members_read_seq: Map::new(),
@@ -288,7 +313,68 @@ fn Core::bump_team(self : Core) -> Unit {
   self.team.ver = self.team.ver + 1
 }
 
+fn Core::cancel_all_team_overview_timers(self : Core) -> Unit {
+  for ws in self.team.overview_retry_timer.keys() {
+    match self.team.overview_retry_timer.get(ws) {
+      Some(tid) => self.cancel_timer(tid)
+      None => ()
+    }
+  }
+  self.team.overview_retry_timer.clear()
+  self.team.overview_pending_min.clear()
+}
+
+fn Core::cancel_team_overview_trailing(self : Core, ws : String) -> Unit {
+  self.team.overview_pending_min.remove(ws)
+  match self.team.overview_retry_timer.get(ws) {
+    Some(tid) => {
+      self.team.overview_retry_timer.remove(ws)
+      self.cancel_timer(tid)
+    }
+    None => ()
+  }
+}
+
+fn Core::schedule_team_overview_trailing(self : Core, ws : String, min_interval_ms : Int64) -> Unit {
+  let t = self.team
+  let delay = match t.overview_read_at.get(ws) {
+    Some(at) => {
+      let elapsed = self.now_ms() - at
+      if elapsed >= min_interval_ms { 0L } else { min_interval_ms - elapsed }
+    }
+    None => 0L
+  }
+  if delay <= 0L {
+    self.cancel_team_overview_trailing(ws)
+    if t.overview_in_flight.get(ws).unwrap_or(0) == 0 {
+      self.read_team_overview(ws)
+    }
+    return
+  }
+  match t.overview_retry_timer.get(ws) {
+    Some(tid) => {
+      t.overview_retry_timer.remove(ws)
+      self.cancel_timer(tid)
+    }
+    None => ()
+  }
+  let tid = self.set_timer(Timer::TeamOverviewRefresh(t.epoch, ws), delay)
+  t.overview_retry_timer.set(ws, tid)
+}
+
+fn Core::on_team_overview_timer(self : Core, epoch : Int, ws : String) -> Unit {
+  let t = self.team
+  if epoch != t.epoch || !t.overview_retry_timer.contains(ws) {
+    return
+  }
+  t.overview_retry_timer.remove(ws)
+  if t.overview_in_flight.get(ws).unwrap_or(0) == 0 {
+    self.read_team_overview(ws)
+  }
+}
+
 fn Core::forget_team(self : Core) -> Unit {
+  self.cancel_all_team_overview_timers()
   let e = self.team.epoch
   let v = self.team.ver
   // (the seat pages' number keeps growing: the host has opened those it has seen, and opens only a later one)
@@ -325,7 +411,11 @@ fn Core::forget_team_files(self : Core) -> Unit {
 }
 
 fn Core::close_team(self : Core) -> Unit {
+  self.cancel_all_team_overview_timers()
   self.team.epoch = self.team.epoch + 1
+  self.team.overview_in_flight.clear()
+  self.team.overview_read_at.clear()
+  self.team.overview_ok_at.clear()
   // (the answers of a System Files load under way are dropped with the old epoch: it waits on none of them and is said
   // to have failed for the connection, so its page offers Try again and is never left loading)
   if self.team.sys_waiting > 0 {
@@ -392,6 +482,10 @@ pub fn Core::accepted_invitation_workspace(self : Core, binding : String) -> Opt
 
 pub fn Core::team_overview(self : Core, ws : String) -> Option[comma_protocol::TeamOverview] {
   self.team.overviews.get(ws)
+}
+
+pub fn Core::team_overview_in_flight(self : Core, ws : String) -> Bool {
+  self.team.overview_in_flight.get(ws).unwrap_or(0) > 0
 }
 
 pub fn Core::team_members(self : Core, ws : String) -> Option[comma_protocol::TeamMemberPage] {
@@ -762,15 +856,25 @@ fn parse_json_or(s : String) -> Option[json::Json] {
   }
 }
 
-fn Core::read_team_admin(self : Core, ws : String) -> Unit {
+fn Core::read_team_overview(self : Core, ws : String) -> Unit {
+  self.cancel_team_overview_trailing(ws)
+  let t = self.team
+  t.overview_seq = t.overview_seq + 1
+  let seq = t.overview_seq
   // (a read under way is no failure: a Retry's page says it loads until the answer)
-  if self.team_request("GET", comma_protocol::team_admin_path(ws) + "/overview", None, TeamReq::Overview(ws)) {
-    match self.team.changes.get("overview:" + ws) {
-      Some(SendState::SendFailed(_)) => self.team.changes.set("overview:" + ws, SendState::Sending)
+  if self.team_request("GET", comma_protocol::team_admin_path(ws) + "/overview", None, TeamReq::Overview(ws, seq)) {
+    t.overview_latest_seq.set(ws, seq)
+    t.overview_in_flight.set(ws, t.overview_in_flight.get(ws).unwrap_or(0) + 1)
+    match t.changes.get("overview:" + ws) {
+      Some(SendState::SendFailed(_)) => t.changes.set("overview:" + ws, SendState::Sending)
       _ => ()
     }
     self.bump_team()
   }
+}
+
+fn Core::read_team_admin(self : Core, ws : String) -> Unit {
+  self.read_team_overview(ws)
   self.read_team_members(ws)
 }
 
@@ -871,8 +975,33 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
       }
     TeamCmd::OpenTeamAdmin(ws, limit, offset, query) => {
       t.pages.set(ws, (limit, offset, query))
-      self.read_team_admin(ws)
+      let recent_ok = t.overviews.contains(ws) && match t.overview_ok_at.get(ws) {
+        Some(at) => self.now_ms() - at < TEAM_OVERVIEW_MIN_INTERVAL_MS
+        None => false
+      }
+      if t.overview_in_flight.get(ws).unwrap_or(0) == 0 && !recent_ok {
+        self.read_team_overview(ws)
+      }
+      self.read_team_members(ws)
     }
+    TeamCmd::RefreshTeamOverview(ws, min_interval_ms) => {
+      if min_interval_ms > 0L {
+        if t.overview_in_flight.get(ws).unwrap_or(0) > 0 {
+          t.overview_pending_min.set(ws, min_interval_ms)
+          return
+        }
+        match t.overview_read_at.get(ws) {
+          Some(at) if self.now_ms() - at < min_interval_ms => {
+            t.overview_pending_min.remove(ws)
+            self.schedule_team_overview_trailing(ws, min_interval_ms)
+            return
+          }
+          _ => ()
+        }
+      }
+      self.read_team_overview(ws)
+    }
+    TeamCmd::CancelTeamOverviewRefresh(ws) => self.cancel_team_overview_trailing(ws)
     TeamCmd::ReadTeamMembers(ws, limit, offset, query) => {
       t.pages.set(ws, (limit, offset, query))
       self.read_team_members(ws)
@@ -1053,6 +1182,17 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
 fn Core::on_team_http(self : Core, gen : Int, epoch : Int, req : TeamReq, r : HttpResult, timed_out : Bool) -> Unit {
   if epoch != self.team.epoch {
     return
+  }
+  match req {
+    TeamReq::Overview(ws, _) => {
+      let left = self.team.overview_in_flight.get(ws).unwrap_or(1) - 1
+      if left > 0 {
+        self.team.overview_in_flight.set(ws, left)
+      } else {
+        self.team.overview_in_flight.remove(ws)
+      }
+    }
+    _ => ()
   }
   self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_team_answer(req, Ok(v)) }, fn(e : comma_protocol::ApiError) {
     self.on_team_answer(req, Err((e.code, e.status.unwrap_or(0))))
@@ -1264,19 +1404,39 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
         Err(_) => ()
       }
     }
-    TeamReq::Overview(ws) =>
-      match r {
-        Ok(v) =>
-          match comma_protocol::decode_team_overview(v, "$") {
-            Ok(o) => {
-              t.overviews.set(ws, o)
-              t.changes.set("overview:" + ws, SendState::Sent)
+    TeamReq::Overview(ws, seq) => {
+      if t.overview_latest_seq.get(ws).unwrap_or(0) == seq {
+        t.overview_read_at.set(ws, self.now_ms())
+        match r {
+          Ok(v) =>
+            match comma_protocol::decode_team_overview(v, "$") {
+              Ok(o) => {
+                t.overviews.set(ws, o)
+                t.overview_ok_at.set(ws, self.now_ms())
+                t.changes.set("overview:" + ws, SendState::Sent)
+              }
+              Err(_) => {
+                t.overview_ok_at.remove(ws)
+                t.changes.set("overview:" + ws, SendState::SendFailed("bad_response"))
+              }
             }
-            Err(_) => t.changes.set("overview:" + ws, SendState::SendFailed("bad_response"))
+          // (what was read stays shown; record failure so loading surfaces can offer retry)
+          Err((c, _)) => {
+            t.overview_ok_at.remove(ws)
+            t.changes.set("overview:" + ws, SendState::SendFailed(c))
           }
-        // (what was read stays shown; record failure so loading surfaces can offer retry)
-        Err((c, _)) => t.changes.set("overview:" + ws, SendState::SendFailed(c))
+        }
       }
+      if t.overview_in_flight.get(ws).unwrap_or(0) == 0 {
+        match t.overview_pending_min.get(ws) {
+          Some(min_ms) => {
+            t.overview_pending_min.remove(ws)
+            self.schedule_team_overview_trailing(ws, min_ms)
+          }
+          None => ()
+        }
+      }
+    }
     TeamReq::TeamMcp(ws) =>
       match r {
         Ok(v) =>

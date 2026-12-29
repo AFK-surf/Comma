@@ -222,6 +222,82 @@ test "Home video survives Tasks and jump returns to Home" {
   }
 }
 
+fn sound_title() -> String { pip_labels("intro.mp3", chat=true, audio=true).title }
+
+fn sound_mini(t : ui::Tester) -> Bool { t.query(view::Role::Region, label=sound_title()) is Some(_) }
+
+fn sound_home() -> (comma_app_state::AppModel, ui::Tester, Int) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, tasks=comma_app_state::fixture_tasks(), chat=cof_messages(60, agent_only=true))
+  let t = page(m)
+  t.run_for(500.0)
+  ui::sizes_across_known([("", 8)])
+  let f = comma_app_state::ChatFile::{ message: "a-59", index: 2, name: "intro.mp3", mime: "audio/mpeg", kind: "file", path: "", size: 0L, local: false, hosted: false }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([f]))
+  t.run_for(800.0)
+  let id = w45_video(t)
+  t.set_player(id, duration=60000.0, playing=true)
+  t.run_for(300.0)
+  debug_assert(!sound_mini(t), "plays in its message")
+  (m, t, id)
+}
+
+test "a sound scrolled out of view plays on in its mini player, gone once its message is back" {
+  let (_m, t, id) = sound_home()
+  let bar = t.get(view::Role::Group, label="intro.mp3").rect
+  t.wheel(bar.0 + 40.0, bar.1 + 20.0, -20000.0)
+  t.run_for(900.0)
+  debug_assert(sound_mini(t), "floats")
+  t.wheel(bar.0 + 40.0, bar.1 + 20.0, 20000.0)
+  t.run_for(1200.0)
+  debug_assert(!sound_mini(t) && t.query(view::Role::Group, label="intro.mp3") is Some(_), "back in its message")
+  debug_assert(!t.views().contains("control \{id} 2 0") && !t.views().contains("close \{id}"), "the same sound, never stopped")
+  t.dispose()
+}
+
+test "a sound plays on over another page and jumps back to its message" {
+  for scrolled in [false, true] {
+    let (m, t, id) = sound_home()
+    if scrolled {
+      let bar = t.get(view::Role::Group, label="intro.mp3").rect
+      t.wheel(bar.0 + 40.0, bar.1 + 20.0, -20000.0)
+      t.run_for(900.0)
+    }
+    pip_navigate(m, pip_board())
+    t.run_for(1000.0)
+    debug_assert(sound_mini(t), "over Tasks")
+    t.click(view::Role::Button, label=msg("chat_video_jump_to_message"), within=t.get(view::Role::Region, label=sound_title()))
+    t.run_for(1500.0)
+    let bar = t.get(view::Role::Group, label="intro.mp3").rect
+    debug_assert(m.route.untracked() == comma_app_state::Route::Home && bar.1 + bar.3 > 0.0 && bar.1 < 900.0, "back at its message")
+    debug_assert(!sound_mini(t) && !t.views().contains("control \{id} 2 0") && !t.views().contains("close \{id}"), "the same sound, never stopped")
+    t.dispose()
+  }
+}
+
+test "a sound plays on over the reply thread that covers its message, and the way back closes the thread" {
+  let (m, t, id) = sound_home()
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "home", message_id: "a-59", from: "Comma", excerpt: "Here" }))
+  t.run_for(1200.0)
+  debug_assert(m.reply_thread_root("home") is Some(_) && sound_mini(t), "over the thread")
+  debug_assert(!t.views().contains("control \{id} 2 0") && !t.views().contains("close \{id}"), "the same sound, never stopped")
+  t.click(view::Role::Button, label=msg("chat_video_jump_to_message"), within=t.get(view::Role::Region, label=sound_title()))
+  t.run_for(1500.0)
+  debug_assert(m.reply_thread_root("home") is None && !sound_mini(t), "the thread closed, the sound in its message")
+  debug_assert(!t.views().contains("control \{id} 2 0") && !t.views().contains("close \{id}"), "still playing")
+  t.dispose()
+}
+
+test "closing a sound's mini player over another page stops it" {
+  let (m, t, id) = sound_home()
+  pip_navigate(m, pip_board())
+  t.run_for(1000.0)
+  t.click(view::Role::Button, label=msg("ui_video_picture_in_picture_close"), within=t.get(view::Role::Region, label=sound_title()))
+  t.set_player(id, playing=false)
+  t.run_for(1000.0)
+  debug_assert(!sound_mini(t) && t.views().contains("control \{id} 2 0"), "stopped")
+  t.dispose()
+}
+
 test "leaving a task disposes its floating player" {
   let (m, t, id, s) = pip_task()
   t.wheel(s.0 + 40.0, s.1 + 40.0, -20000.0)
@@ -543,7 +619,7 @@ test "P-380 retention: paused jump holds its row until the navigation deadline" 
   let returning = signals::signal(false)
   let held = signals::ref_new(false)
   let t = ui::Tester::tree(fn(root : view::View) {
-    retain_video(root, fn(on : Bool) { held.v = on }, signals::signal(false), returning, fn() { false })
+    retain_player(root, fn(on : Bool) { held.v = on }, signals::signal(false), returning, fn() { false })
   })
   returning.set(true)
   t.run_for(1000.0)
@@ -560,7 +636,7 @@ test "P-380 retention: a new hold cancels pending release and a late native resu
   let pending = signals::ref_new(fn() { 0 })
   let t = ui::Tester::tree(fn(root : view::View) {
     pending.v = fn() { root.tree.subtree_timeline_count(root) }
-    retain_video(root, fn(on : Bool) { held.v = on }, pip, signals::signal(false), fn() { native.v })
+    retain_player(root, fn(on : Bool) { held.v = on }, pip, signals::signal(false), fn() { native.v })
   })
   let base = (pending.v)()
   pip.set(false)
@@ -578,8 +654,8 @@ test "P-380 retention: a new hold cancels pending release and a late native resu
 test "P-380 retention: reveal requests the virtual row before measuring the attachment" {
   let place : view::ListPlace[String] = view::ListPlace::new()
   let t = ui::Tester::tree(fn(root : view::View) {
-    provide_video_row(root, root, "clip", place, signals::signal([]))
-    match video_row.get(root) {
+    provide_player_row(root, root, "clip", place, signals::signal([]))
+    match player_row.get(root) {
       Some(row) => (row.reveal)(root)
       None => abort("missing row")
     }
@@ -734,7 +810,7 @@ test "P-380 playback: inactive surface floats before its geometry changes" {
     let layer = comma_ui::Layer::new()
     comma_ui::layer_node(root, layer)
     set_chat_layer(layer)
-    video_surface.provide_is(root, VideoSurface::{ active: fn() { active.get() }, return_to_surface: Some(fn() { active.set(true) }) })
+    player_surface.provide_is(root, PlayerSurface::{ active: fn() { active.get() }, return_to_surface: fn() { Some(fn() { active.set(true) }) } })
     inline_video_node(root, m, file)
   }, w=800.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
   t.run_for(300.0)

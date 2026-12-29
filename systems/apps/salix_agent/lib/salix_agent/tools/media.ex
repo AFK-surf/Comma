@@ -7,22 +7,31 @@ defmodule SalixAgent.Tools.Media do
     AudioTranscriber,
     DriveMount,
     FileBackend,
+    HostedModelPolicy,
+    MediaBilling,
     MediaResolver,
     RuntimeFiles,
     SkillProjection
   }
 
   @image_desc """
-  Generate or edit an image using the agent template's configured image model and save it into the agent-visible filesystem.
+  Generate or edit an image using the agent template's configured image model and save it into the agent-visible filesystem. Platform-paid output must use a workspace path.
 
   Params: prompt (required), input_image_paths (optional array of absolute visible file paths), output_path (absolute visible file path; defaults to /artifacts/generated-image-<id>.jpg), size, aspect_ratio, quality, format, image_size.
   """
 
   @video_desc """
-  Generate a video using the agent template's configured video model and save it into the agent-visible filesystem.
+  Generate a video using the agent template's configured video model and save it into the agent-visible filesystem. Platform-paid output must use a workspace path.
 
   Params: prompt (required unless input_image_paths is provided), input_image_paths (optional one or two absolute visible file paths), output_path (absolute visible file path; defaults to /artifacts/generated-video-<id>.mp4), resolution, ratio, duration, seed, generate_audio, watermark.
   """
+
+  alias SalixMedia.{HTTP, ImageGen, VideoGen}
+  alias SalixStore.Blob
+
+  @image_timeout_ms 120_000
+  @video_timeout_ms 600_000
+  @max_video_bytes 1024 * 1024 * 1024
 
   @router_max_audio_duration_seconds 120
   @router_max_audio_bytes 25 * 1024 * 1024
@@ -50,6 +59,10 @@ defmodule SalixAgent.Tools.Media do
   """
 
   @normal_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
+  @image_auto_wait_seconds 60
+  @video_auto_wait_seconds 120
+  @client_error_statuses [400, 413, 415, 422]
+  @video_stream_chunk_bytes 262_144
 
   @spec defs() :: [
           {String.t(), String.t(), (map(), map() -> term()), pos_integer()}
@@ -58,9 +71,9 @@ defmodule SalixAgent.Tools.Media do
   def defs do
     [
       {"image.generate", String.trim(@image_desc), &__MODULE__.generate_image/2,
-       @normal_auto_wait_seconds},
+       @image_auto_wait_seconds},
       {"video.generate", String.trim(@video_desc), &__MODULE__.generate_video/2,
-       @normal_auto_wait_seconds},
+       @video_auto_wait_seconds},
       {"audio.transcribe", String.trim(@audio_transcribe_desc), &__MODULE__.transcribe_audio/2,
        @normal_auto_wait_seconds, safety: "write"}
     ]
@@ -75,7 +88,11 @@ defmodule SalixAgent.Tools.Media do
 
     reject_runtime_output!(output)
 
+    maybe_mark_task_image_generation(ctx)
+
     cfg = hosted_config!(ctx, "image_config")
+    require_workspace_output!(cfg, output)
+    enforce_proactive_image_gate!(ctx, cfg)
 
     inputs = read_input_images(ctx, args["input_image_paths"] || args[:input_image_paths] || [])
 
@@ -93,31 +110,61 @@ defmodule SalixAgent.Tools.Media do
 
     subscription? = match?(%{"provider_config" => %{"account_pool" => "codex"}}, cfg)
 
-    result =
-      if subscription? do
-        SalixAgent.LLM.generate_image(prompt, opts, ctx)
-      else
-        SalixMedia.ImageGen.generate(prompt, opts)
+    job = acquire_media!(ctx, cfg, "image", "image", "image", 1, @image_timeout_ms)
+
+    finish_media!(job, fn ->
+      result =
+        if subscription? do
+          SalixAgent.LLM.generate_image(prompt, opts, ctx)
+        else
+          ImageGen.generate_bytes(
+            prompt,
+            Keyword.merge(opts,
+              stream_url: true,
+              retry: false,
+              return_error_body: true,
+              max_response_bytes: 2 * Blob.max_bytes()
+            )
+          )
+        end
+
+      case result do
+        {:ok, %{url: url}} when job == :exempt ->
+          {"[Generated image available at: #{url}]", 1}
+
+        {:ok, result} ->
+          mime = result[:mime_type] || result["mime_type"] || mime_for_image_path(output)
+          output = ensure_ext(output, image_ext(mime))
+          {write_result(ctx, "image", output, cfg, prompt, result, Blob.max_bytes()), 1}
+
+        {:error, {:http, status, body} = reason} when status in @client_error_statuses ->
+          unless subscription?, do: report_media_refusal(cfg, reason)
+
+          if billing_or_quota_refusal?(status, body) do
+            raise "image generation failed"
+          else
+            raise "image generation failed: #{safe_client_error_message(body, status)}"
+          end
+
+        {:error, %{"status" => status, "body" => body} = meta}
+        when status in @client_error_statuses ->
+          if subscription_quota_or_billing_error?(meta) or billing_or_quota_refusal?(status, body) do
+            raise "Codex image generation failed. Check the template's subscription accounts and quota."
+          else
+            raise "image generation failed: #{safe_client_error_message(body, status)}"
+          end
+
+        {:error, reason} ->
+          unless subscription?, do: report_media_refusal(cfg, reason)
+
+          if subscription?,
+            do:
+              raise(
+                "Codex image generation failed. Check the template's subscription accounts and quota."
+              ),
+            else: raise("image generation failed")
       end
-
-    case result do
-      {:ok, %{b64: b64} = result} ->
-        bytes = decode_b64!(b64, "image generation failed")
-        mime = result[:mime_type] || result["mime_type"] || mime_for_image_path(output)
-        output = ensure_ext(output, image_ext(mime))
-        write_result(ctx, "image", output, bytes, cfg, prompt, result)
-
-      {:ok, %{url: url}} ->
-        "[Generated image available at: #{url}]"
-
-      {:error, _reason} ->
-        if subscription?,
-          do:
-            raise(
-              "Codex image generation failed. Check the template's subscription accounts and quota."
-            ),
-          else: raise("image generation failed")
-    end
+    end)
   end
 
   def generate_video(args, ctx) do
@@ -135,6 +182,7 @@ defmodule SalixAgent.Tools.Media do
     reject_runtime_output!(output)
 
     cfg = hosted_config!(ctx, "video_config")
+    require_workspace_output!(cfg, output)
 
     inputs = read_input_images(ctx, input_paths)
 
@@ -151,22 +199,147 @@ defmodule SalixAgent.Tools.Media do
       ]
       |> Enum.reject(fn {_k, v} -> is_nil(v) end)
 
-    case SalixMedia.VideoGen.generate(prompt, opts) do
-      {:ok, %{b64: b64} = result} ->
-        bytes = decode_b64!(b64, "video generation failed")
-        mime = result[:mime_type] || result["mime_type"] || "video/mp4"
-        output = ensure_ext(output, video_ext(mime))
-        write_result(ctx, "video", output, bytes, cfg, prompt, result)
+    duration = opts[:duration] || 5
+    unless duration > 0, do: raise("video duration must be positive")
+    opts = Keyword.put(opts, :duration, duration)
+    job = acquire_media!(ctx, cfg, "video", "video_second", "second", duration, @video_timeout_ms)
 
-      {:ok, %{url: url}} ->
+    async? = VideoGen.asynchronous?(opts)
+
+    result =
+      if async? do
+        generate_async_video(job, prompt, opts)
+      else
+        protect_media!(job, fn ->
+          VideoGen.generate(
+            prompt,
+            Keyword.merge(opts,
+              retry: false,
+              return_error_body: true,
+              max_response_bytes: 2 * Blob.max_bytes()
+            )
+          )
+        end)
+      end
+
+    case result do
+      {:pending, _reason} ->
+        raise "video generation status is temporarily unavailable"
+
+      {:ok, %{url: url}} when job == :exempt and not async? ->
         "[Generated video available at: #{url}]"
 
-      {:error, {:http, status, body}} when status in 400..499 ->
-        raise "video generation failed: #{client_error_message(body)}"
+      {:ok, video} ->
+        actual = video[:duration] || duration
+
+        if not (is_integer(actual) and actual > 0 and actual <= duration) do
+          MediaBilling.fail(job)
+          raise "video provider returned a duration outside the requested limit"
+        end
+
+        output = ensure_ext(output, ".mp4")
+
+        prepare = fn ->
+          {write_result(ctx, "video", output, cfg, prompt, video, @max_video_bytes), actual}
+        end
+
+        if async?, do: settle_media!(job, prepare), else: finish_media!(job, prepare)
+
+      {:error, {:http, status, body} = reason} when status in @client_error_statuses ->
+        MediaBilling.fail(job)
+        report_media_refusal(cfg, reason)
+
+        if billing_or_quota_refusal?(status, body) do
+          raise "video generation failed"
+        else
+          raise "video generation failed: #{safe_client_error_message(body, status)}"
+        end
+
+      {:error, {:http, status, _body} = reason} when status in 400..499 ->
+        MediaBilling.fail(job)
+        report_media_refusal(cfg, reason)
+        raise "video generation failed"
 
       {:error, _reason} ->
+        MediaBilling.fail(job)
         raise "video generation failed"
     end
+  end
+
+  defp generate_async_video(%{provider_job_id: id} = job, _prompt, opts) when is_binary(id) do
+    poll_video(job, id, opts, video_poll_deadline())
+  end
+
+  defp generate_async_video(job, prompt, opts) do
+    case VideoGen.submit(prompt, Keyword.merge(opts, receive_timeout: 30_000, retry: false)) do
+      {:ok, %{provider_task_id: id}} ->
+        poll_video(job, id, opts, video_poll_deadline())
+
+      {:error, {:http, status, _}} = error when status in 400..499 ->
+        error
+
+      {:error, {:provider, _}} = error ->
+        error
+
+      {:error, reason} ->
+        {:pending, reason}
+    end
+  end
+
+  defp video_poll_deadline, do: SystemsClock.monotonic_time(:millisecond) + @video_timeout_ms
+
+  defp poll_video(job, id, opts, deadline) do
+    with :ok <- MediaBilling.submitted(job, id) do
+      case VideoGen.status(id, Keyword.put(opts, :receive_timeout, 15_000)) do
+        {:succeeded, result} ->
+          {:ok, result}
+
+        {:failed, reason} ->
+          {:error, reason}
+
+        status ->
+          if SystemsClock.monotonic_time(:millisecond) + VideoGen.poll_interval_ms() >= deadline do
+            {:pending, status}
+          else
+            SystemsClock.sleep(VideoGen.poll_interval_ms())
+            poll_video(job, id, opts, deadline)
+          end
+      end
+    else
+      {:error, _} = error -> {:pending, error}
+    end
+  end
+
+  defp acquire_media!(ctx, cfg, kind, component, unit, quantity, timeout_ms) do
+    case MediaBilling.acquire(ctx, cfg, kind, component, unit, quantity, timeout_ms) do
+      {:ok, %{idempotent: true, status: "submitted"} = job} -> job
+      {:ok, %{idempotent: true}} -> raise "media tool call has already been started"
+      {:ok, job} -> job
+      {:error, :missing_pricing} -> raise "platform #{kind} pricing is unavailable for this model"
+      {:error, :insufficient_credits} -> raise "insufficient credits for #{kind} generation"
+      {:error, _} -> raise "platform #{kind} billing is unavailable"
+    end
+  end
+
+  defp finish_media!(job, generate) do
+    protect_media!(job, fn -> settle_media!(job, generate) end)
+  end
+
+  defp settle_media!(job, generate) do
+    {result, quantity} = generate.()
+
+    case MediaBilling.settle(job, quantity) do
+      :ok -> result
+      {:error, _} -> raise "media billing settlement failed"
+    end
+  end
+
+  defp protect_media!(job, run) do
+    run.()
+  catch
+    kind, reason ->
+      MediaBilling.fail(job)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   def transcribe_audio(args, ctx) do
@@ -202,18 +375,46 @@ defmodule SalixAgent.Tools.Media do
     router_limited? = router_short_audio_only?(ctx)
 
     opts =
-      glossary_opts(ctx) ++
+      [media_billing_context: ctx] ++
+        glossary_opts(ctx) ++
         if(locale, do: [locale: locale], else: []) ++
         router_audio_opts(router_limited?)
 
     case AudioTranscriber.transcribe(ctx.agent_id, path, opts) do
-      {:ok, %{transcript: transcript, duration_seconds: duration_seconds, chunks: chunks}}
+      {:ok,
+       %{
+         transcript: transcript,
+         duration_seconds: duration_seconds,
+         chunks: chunks,
+         media_job: job
+       }}
       when is_binary(transcript) and transcript != "" and is_integer(duration_seconds) and
-             duration_seconds > 0 and is_list(chunks) ->
-        write_transcript_result(ctx, path, transcript, duration_seconds, chunks, output)
+             duration_seconds > 0 and is_list(chunks) and
+             (job == :exempt or is_map_key(job, :id)) ->
+        finish_media!(job, fn ->
+          if (job != :exempt and output) && not FileBackend.normal_path?(output) do
+            raise "paid media output must use a workspace path"
+          end
+
+          {write_transcript_result(ctx, path, transcript, duration_seconds, chunks, output),
+           duration_seconds}
+        end)
+
+      {:ok, %{media_job: %{id: _} = job}} ->
+        MediaBilling.fail(job)
+        raise "audio transcription failed"
 
       {:ok, _invalid_result} ->
-        raise "audio transcription failed"
+        raise "audio transcription did not return a billing result"
+
+      {:error, {:asr_billing, :missing_pricing}} ->
+        raise "platform audio pricing is unavailable for this model"
+
+      {:error, {:asr_billing, :insufficient_credits}} ->
+        raise "insufficient credits for audio transcription"
+
+      {:error, {:asr_billing, _}} ->
+        raise "platform audio billing is unavailable"
 
       {:error, :asr_not_configured} ->
         raise "audio transcription is not configured"
@@ -256,6 +457,62 @@ defmodule SalixAgent.Tools.Media do
       {:error, reason} ->
         log_transcription_failure(ctx, reason)
         raise "audio transcription failed"
+    end
+  end
+
+  defp maybe_mark_task_image_generation(ctx) when is_map(ctx) do
+    group_id = Map.get(ctx, :group_id) || Map.get(ctx, "group_id")
+    conv_id = resolve_task_conversation_id(ctx)
+    mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+
+    if is_binary(group_id) and group_id != "" and is_binary(conv_id) and conv_id != "" and
+         is_atom(mod) and not is_nil(mod) and
+         function_exported?(mod, :mark_task_image_generation, 2) do
+      try do
+        mod.mark_task_image_generation(group_id, conv_id)
+      catch
+        _, _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp maybe_mark_task_image_generation(_ctx), do: :ok
+
+  defp resolve_task_conversation_id(ctx) when is_map(ctx) do
+    case Map.get(ctx, :task_conversation_id) || Map.get(ctx, "task_conversation_id") do
+      id when is_binary(id) and id != "" ->
+        id
+
+      _ ->
+        role = Map.get(ctx, :role) || Map.get(ctx, "role")
+
+        # Never backfill a Task from a Router/delegator tool call (e.g. a mixed batch
+        # containing a Home image request and a code Task report).
+        if role in ["router", :router, "delegator", :delegator] do
+          nil
+        else
+          raw = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
+          origins = if is_map(raw), do: Map.values(raw), else: List.wrap(raw)
+
+          scoped =
+            origins
+            |> Enum.filter(&is_map/1)
+            |> Enum.map(fn o ->
+              {
+                Map.get(o, "conversation_kind") || Map.get(o, :conversation_kind),
+                Map.get(o, "conversation_id") || Map.get(o, :conversation_id)
+              }
+            end)
+            |> Enum.filter(fn {_kind, id} -> is_binary(id) and id != "" end)
+            |> Enum.uniq()
+
+          case scoped do
+            [{"agent_task", single}] -> single
+            _ -> nil
+          end
+        end
     end
   end
 
@@ -379,26 +636,22 @@ defmodule SalixAgent.Tools.Media do
     end
   end
 
-  # Image and video generation on platform credentials is not in a restricted
-  # hosted model allowance (docs/billing-models.md#hosted-model-allowance).
-  # Generation on the Tenant's own Codex subscription stays.
   defp hosted_config!(ctx, key) do
-    case SalixAgent.HostedModelPolicy.for_agent(ctx.agent_id) do
+    case HostedModelPolicy.for_agent(ctx.agent_id) do
       {:ok, policy} ->
-        if SalixAgent.HostedModelPolicy.restricted?(policy) do
-          case MediaResolver.resolve(ctx.agent_id) do
-            {:ok, %{} = media} ->
-              cfg = media[key] || %{}
+        cfg = config!(ctx, key, policy)
 
-              if cfg["credential_scope"] == "tenant" and MediaResolver.generation_configured?(cfg),
-                do: cfg,
-                else: raise(not_in_plan(key))
+        cond do
+          MediaResolver.generation_configured?(cfg) and
+              (cfg["credential_scope"] == "tenant" or
+                 HostedModelPolicy.allows_config?(policy, cfg)) ->
+            cfg
 
-            _ ->
-              raise not_in_plan(key)
-          end
-        else
-          config!(ctx, key)
+          HostedModelPolicy.restricted?(policy) ->
+            raise not_in_plan(key)
+
+          true ->
+            raise "#{key} is not configured for this agent"
         end
 
       {:error, _reason} ->
@@ -413,17 +666,76 @@ defmodule SalixAgent.Tools.Media do
     do:
       "image generation is not included in your plan; connect your own Codex subscription to generate images"
 
-  defp config!(ctx, key) do
-    cfg =
-      case MediaResolver.resolve(ctx.agent_id) do
-        {:ok, nil} -> %{}
-        {:ok, media} -> media[key] || %{}
-        {:error, reason} -> raise "resolve media config failed: #{inspect(reason)}"
-      end
+  # Generation on the platform's media credentials stops for every member
+  # when that account runs out or its key is rejected; a Tenant's own key is
+  # theirs.
+  defp report_media_refusal(%{"credential_scope" => "tenant"}, _reason), do: :ok
 
-    if MediaResolver.generation_configured?(cfg),
-      do: cfg,
-      else: raise("#{key} is not configured for this agent")
+  defp report_media_refusal(_cfg, {:http, status, body}),
+    do: SalixAgent.PlatformServiceAccount.report("media", status, body)
+
+  defp report_media_refusal(_cfg, _reason), do: :ok
+
+  defp config!(ctx, key, policy) do
+    case MediaResolver.resolve(ctx.agent_id) do
+      {:ok, nil} ->
+        %{}
+
+      {:ok, media} ->
+        media[key] || %{}
+
+      {:error, reason} ->
+        if HostedModelPolicy.restricted?(policy),
+          do: raise(not_in_plan(key)),
+          else: raise("resolve media config failed: #{inspect(reason)}")
+    end
+  end
+
+  defp enforce_proactive_image_gate!(ctx, cfg) when is_map(ctx) and is_map(cfg) do
+    origins = trusted_origins(ctx)
+    proactive_handoff? = Enum.any?(origins, &proactive_handoff_origin?/1)
+
+    human_turn? =
+      Enum.any?(origins, fn origin ->
+        not proactive_handoff_origin?(origin) and SalixAgent.Principal.human_authored?(origin)
+      end)
+
+    if proactive_handoff? and not human_turn? and not proactive_image_approved?(origins, cfg) do
+      raise "proactive image generation is not enabled for tenant subscription pools"
+    end
+
+    :ok
+  end
+
+  defp enforce_proactive_image_gate!(_ctx, _cfg), do: :ok
+
+  defp trusted_origins(ctx) when is_map(ctx) do
+    raw = Map.get(ctx, :trusted_origins) || Map.get(ctx, "trusted_origins") || []
+
+    raw
+    |> then(fn
+      map when is_map(map) -> Map.values(map)
+      other -> List.wrap(other)
+    end)
+    |> Enum.filter(&is_map/1)
+  end
+
+  defp proactive_handoff_origin?(origin) when is_map(origin) do
+    Map.get(origin, "proactive_handoff") == true or Map.get(origin, :proactive_handoff) == true
+  end
+
+  defp proactive_image_allowed_origin?(origin) when is_map(origin) do
+    Map.get(origin, "proactive_image_allowed") == true or
+      Map.get(origin, :proactive_image_allowed) == true
+  end
+
+  defp proactive_image_approved?(origins, cfg) when is_map(cfg) do
+    cfg["credential_scope"] == "platform" or
+      (get_in(cfg, ["provider_config", "account_pool"]) == "codex" and
+         SalixAgent.AccountPool.platform_route?(cfg)) or
+      cfg["proactive_image_enabled"] == true or
+      get_in(cfg, ["provider_config", "proactive_image_enabled"]) == true or
+      Enum.any?(origins, &proactive_image_allowed_origin?/1)
   end
 
   defp read_input_images(ctx, paths) when is_list(paths) do
@@ -456,20 +768,53 @@ defmodule SalixAgent.Tools.Media do
 
   defp read_input_images(_ctx, _), do: raise("input_image_paths must be an array")
 
-  defp write_result(ctx, kind, path, bytes, cfg, prompt, provider_result) do
-    case FileBackend.prepare_write(ctx, path, bytes) do
+  defp write_result(ctx, kind, path, cfg, prompt, result, max_bytes) do
+    stream =
+      case result do
+        %{url: url} ->
+          HTTP.download_stream(url, max_bytes: max_bytes)
+
+        %{bytes: bytes} when byte_size(bytes) <= max_bytes ->
+          chunk_binary(bytes, @video_stream_chunk_bytes)
+
+        %{b64: b64} when byte_size(b64) <= 4 * div(max_bytes + 2, 3) ->
+          bytes = decode_b64!(b64, "#{kind} generation failed")
+          if byte_size(bytes) > max_bytes, do: raise("generated #{kind} exceeds the size limit")
+          chunk_binary(bytes, @video_stream_chunk_bytes)
+
+        _ ->
+          raise "generated #{kind} exceeds the size limit"
+      end
+
+    case FileBackend.prepare_write_stream(ctx, path, stream) do
       {:ok, event} ->
         model = cfg["model"] || cfg[:model] || ""
-        text = "[Generated #{kind}: #{path}, #{byte_size(bytes)} bytes, model: #{model}]"
-        text = append_revised_prompt(text, provider_result)
-        {text <> "\nGeneration prompt: " <> prompt, [event]}
+        size = if event, do: ", #{event["size"]} bytes", else: ""
+        text = "[Generated #{kind}: #{path}#{size}, model: #{model}]"
+        text = append_revised_prompt(text, result)
+        {text <> "\nGeneration prompt: " <> prompt, List.wrap(event)}
 
       {:error, :too_large} ->
-        raise "generated #{kind} exceeds the 10MB cap"
+        raise "generated #{kind} exceeds the size limit"
 
-      {:error, reason} ->
-        raise "write generated #{kind} failed: #{inspect(reason)}"
+      {:error, _reason} ->
+        raise "write generated #{kind} failed"
     end
+  rescue
+    _ in HTTP.DownloadError -> raise "download generated #{kind} failed"
+  end
+
+  defp chunk_binary(bytes, chunk_size) when is_binary(bytes) and chunk_size > 0 do
+    Stream.unfold(0, fn offset ->
+      remaining = byte_size(bytes) - offset
+
+      if remaining <= 0 do
+        nil
+      else
+        len = min(remaining, chunk_size)
+        {binary_part(bytes, offset, len), offset + len}
+      end
+    end)
   end
 
   defp append_revised_prompt(text, result) do
@@ -495,6 +840,12 @@ defmodule SalixAgent.Tools.Media do
     end
   end
 
+  defp require_workspace_output!(cfg, path) do
+    unless FileBackend.normal_path?(path) or MediaBilling.tenant_funded?(cfg) do
+      raise "paid media output must use a workspace path"
+    end
+  end
+
   defp reject_runtime_output!(path) do
     if RuntimeFiles.matches?(path) and not SkillProjection.matches?(path),
       do: raise("#{RuntimeFiles.prefix()} is read-only")
@@ -513,7 +864,6 @@ defmodule SalixAgent.Tools.Media do
   defp image_ext("image/png"), do: ".png"
   defp image_ext("image/webp"), do: ".webp"
   defp image_ext(_), do: ".jpg"
-  defp video_ext(_), do: ".mp4"
 
   defp mime_for_image_path(path) do
     case String.downcase(Path.extname(path)) do
@@ -524,10 +874,114 @@ defmodule SalixAgent.Tools.Media do
     end
   end
 
-  defp client_error_message(%{"error" => %{"message" => msg}}) when is_binary(msg), do: msg
-  defp client_error_message(%{"message" => msg}) when is_binary(msg), do: msg
-  defp client_error_message(body) when is_binary(body), do: body
-  defp client_error_message(body), do: inspect(body)
+  defp subscription_quota_or_billing_error?(meta) when is_map(meta) do
+    meta["error_class"] == "billing_unavailable" or
+      SalixAgent.LLM.Error.provider_quota_exhausted?(meta)
+  end
+
+  defp billing_or_quota_refusal?(status, body) do
+    case SalixAgent.PlatformServiceAccount.reason(status, body) do
+      nil ->
+        case extract_error_fields(body) do
+          {code, _param, _msg}
+          when code in [
+                 "insufficient_quota",
+                 "billing_hard_limit_reached",
+                 "billing_not_active",
+                 "account_deactivated",
+                 "quota_exceeded"
+               ] ->
+            true
+
+          _ ->
+            false
+        end
+
+      _ ->
+        true
+    end
+  end
+
+  # Closed-allowlist local error mapping: never echoes arbitrary upstream text,
+  # keys, URLs, or prompts back to the model or user.
+  defp safe_client_error_message(:redacted, status), do: "request rejected (HTTP #{status})"
+
+  defp safe_client_error_message(_body, 413),
+    do: "input payload too large (HTTP 413); reduce input image size"
+
+  defp safe_client_error_message(_body, 415),
+    do: "unsupported input media type (HTTP 415); use PNG, JPEG, or WebP"
+
+  defp safe_client_error_message(body, status) do
+    {code, param, msg} = extract_error_fields(body)
+    lower_msg = String.downcase(msg || "")
+
+    cond do
+      code in ["content_policy_violation", "moderation_blocked", "safety_violation"] or
+        String.contains?(lower_msg, "safety system") or
+          String.contains?(lower_msg, "content policy") ->
+        "request blocked by provider content policy (HTTP #{status}); revise the prompt rather than retrying unchanged"
+
+      param == "size" or code in ["invalid_size"] or String.contains?(lower_msg, "size") or
+        String.contains?(lower_msg, "aspect ratio") or
+          String.contains?(lower_msg, "multiple of 16") ->
+        "invalid image dimensions or aspect ratio (HTTP #{status}); adjust size/aspect_ratio and retry"
+
+      param in ["output_format", "format", "image", "images"] or
+        code in ["invalid_image_format", "invalid_image"] or
+          String.contains?(lower_msg, "image format") ->
+        "invalid input image or output format (HTTP #{status}); check format and input image encoding"
+
+      param in ["duration", "resolution", "ratio"] ->
+        "invalid parameter '#{param}' (HTTP #{status}); use a supported value"
+
+      param in ["prompt", "quality", "background", "n", "model"] ->
+        "invalid parameter '#{param}' (HTTP #{status}); adjust the parameter before retrying"
+
+      code == "invalid_value" ->
+        "invalid request parameter (HTTP #{status}); check size, format, and prompt arguments"
+
+      true ->
+        "request rejected (HTTP #{status})"
+    end
+  end
+
+  defp extract_error_fields(%{"error" => %{} = err}) do
+    {
+      normalize_error_field(err["code"] || err["type"]),
+      normalize_error_field(err["param"]),
+      if(is_binary(err["message"]), do: err["message"], else: nil)
+    }
+  end
+
+  defp extract_error_fields(%{"message" => msg} = map) when is_binary(msg) do
+    {
+      normalize_error_field(map["code"] || map["type"]),
+      normalize_error_field(map["param"]),
+      msg
+    }
+  end
+
+  defp extract_error_fields(body) when is_binary(body) do
+    trimmed = String.trim(body)
+
+    if String.starts_with?(trimmed, "{") do
+      case Jason.decode(trimmed) do
+        {:ok, decoded} when is_map(decoded) -> extract_error_fields(decoded)
+        _ -> {nil, nil, nil}
+      end
+    else
+      {nil, nil, nil}
+    end
+  end
+
+  defp extract_error_fields(_), do: {nil, nil, nil}
+
+  defp normalize_error_field(val) when is_binary(val) do
+    val |> String.trim() |> String.downcase()
+  end
+
+  defp normalize_error_field(_), do: nil
 
   defp blank_nil(v), do: if(String.trim(to_string(v || "")) == "", do: nil, else: to_string(v))
   defp int_or_nil(v) when is_integer(v), do: v

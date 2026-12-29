@@ -11,6 +11,10 @@
       "fast_recv_ms": 10000,
       "bulk_recv_ms": 30000,
       "budget_ms": 20000
+    },
+    "finch": {
+      "size": 64,
+      "count": 2
     }
   },
   "log": {
@@ -172,7 +176,9 @@
   "salix": {
     "database": {
       "url": "ecto://salix:password@127.0.0.1:5432/salix?ssl=false",
-      "pool_size": 8
+      "pool_size": 8,
+      "queue_target": 150,
+      "queue_interval": 2000
     }
   },
   "comma": {

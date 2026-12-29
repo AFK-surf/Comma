@@ -26,7 +26,15 @@ struct AgentMorph {
   words : () -> Double
 }
 
+let agent_enter_ms : Double = comma_tokens::ms_spatial_move
+
+let agent_enter_rise : Double = 5.0
+
 let agent_exit_ms : Double = 130.0
+
+let agent_exit_scale : Double = 0.985
+
+let agent_fold_ms : Double = 240.0
 
 // Invar removes the leaving subtree from hit testing and focus immediately.
 // The old content keeps its top edge as the measured receipt takes its place.
@@ -35,9 +43,140 @@ fn AgentMorph::panel(self : AgentMorph, open : () -> Bool, make : (view::View) -
     let _ = v.points(view::Live::By(open))
     .over(view::Live::By(fn() { !open() }), edges=(Some(0.0), Some(0.0), Some(0.0), None))
     .group_alpha(view::Live::By(self.ghost))
-    .scale(view::Live::By(fn() { 0.985 + 0.015 * (self.ghost)() }), about=view::Pivot::At(0.5, 0.0))
+    .scale(view::Live::By(fn() { agent_exit_scale + (1.0 - agent_exit_scale) * (self.ghost)() }), about=view::Pivot::At(0.5, 0.0))
     make(v)
   }, leave=if signals::untracked(ui::reduced_motion) { 0.0 } else { agent_exit_ms }, at_once=true)
+}
+
+/// Shared Question / AgentCard surface enter, exit, and continuous height-fold primitive.
+/// Reused 1:1 by Composer widget_mode (New widget & Reply docked card) so closing smoothly
+/// folds its footprint over `agent_fold_ms` (`ease_drawer`) while fading content out over
+/// `agent_exit_ms` (`ease_sharp_in`, scale `1.0 -> 0.985`), preventing siblings like Task/Loop
+/// bars from snapping downward on unmount.
+fn agent_surface_fold(slot : view::View, open : () -> Bool, make : (view::View) -> Unit) -> Unit {
+  let reduced = signals::untracked(ui::reduced_motion)
+  let moving = signals::signal(false)
+  let height = signals::ref_new(comma_ui::Eased::new(0.0))
+  let last = signals::ref_new(0.0)
+  let enter = comma_ui::Eased::new(if reduced { 1.0 } else { 0.0 })
+  let ghost = comma_ui::Eased::new(1.0)
+  let changes = signals::signal(0)
+  let cancel = signals::ref_new(fn() { () })
+  slot.owns(fn() { (cancel.v)() })
+
+  let _ = slot
+  .clips(view::Live::By(fn() { moving.get() || (ui::reduced_motion() && !open()) }))
+  .height(view::Live::By(fn() {
+    let _ = changes.get()
+    if ui::reduced_motion() {
+      if open() { None } else { Some(0.0) }
+    } else if !moving.get() {
+      None
+    } else {
+      Some(height.v.shown(slot))
+    }
+  }))
+
+  let body = slot.box(fn(v : view::View) {
+    let _ = v
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::By(open))
+    .group_alpha(view::Live::By(fn() {
+      if ui::reduced_motion() {
+        if open() { 1.0 } else { 0.0 }
+      } else {
+        let a = if open() { enter.shown(v) } else { ghost.shown(v) }
+        if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+      }
+    }))
+    .scale(view::Live::By(fn() {
+      if ui::reduced_motion() || open() {
+        1.0
+      } else {
+        agent_exit_scale + (1.0 - agent_exit_scale) * ghost.shown(v)
+      }
+    }), about=view::Pivot::At(0.5, 0.0))
+    .offset(view::Live::By(fn() {
+      if ui::reduced_motion() || !open() {
+        (0.0, 0.0)
+      } else {
+        (0.0, agent_enter_rise * (1.0 - enter.shown(v)))
+      }
+    }))
+    make(v)
+  })
+
+  // First mount stays at natural height (matching AgentMorph and Web .comma-composer-mode:
+  // opacity + 5px rise only, zero 0->h height pulse). Subsequent height changes while open
+  // (e.g. Reply A -> Reply B in-place swap) or reopening mid-exit fold smoothly.
+  body.reacts(fn() { body.laid_size_told() }, fn(size : Option[(Double, Double)]) {
+    let h = match size { Some((_, h)) => h; None => return }
+    let prev = last.v
+    last.v = h
+    if prev <= 0.0 || h <= 0.0 || prev == h || !signals::untracked(open) || ui::reduced_motion() {
+      return
+    }
+    (cancel.v)()
+    let gen = signals::untracked(fn() { changes.get() }) + 1
+    let from_h = if signals::untracked(fn() { moving.get() }) { height.v.shown(slot) } else { prev }
+    height.v = comma_ui::Eased::new(from_h)
+    comma_ui::cause(fn() {
+      height.v.go(slot, h, agent_fold_ms, comma_tokens::ease_drawer)
+      moving.set(true)
+    })
+    changes.set(gen)
+    cancel.v = slot.at_moment(height.v.end(), fn() {
+      if signals::untracked(fn() { changes.get() }) == gen { moving.set(false) }
+    })
+  })
+
+  slot.reacts(open, fn(now : Bool) -> Unit {
+    (cancel.v)()
+    let gen = signals::untracked(fn() { changes.get() }) + 1
+    if now {
+      if ui::reduced_motion() {
+        enter.put(1.0)
+        ghost.put(1.0)
+        moving.set(false)
+      } else {
+        let was_moving = signals::untracked(fn() { moving.get() })
+        if was_moving {
+          let cur_a = ghost.shown(slot)
+          enter.put(if cur_a < 0.0 { 0.0 } else if cur_a > 1.0 { 1.0 } else { cur_a })
+        }
+        ghost.put(1.0)
+        comma_ui::cause(fn() {
+          enter.go(slot, 1.0, agent_enter_ms, comma_tokens::ease_surface_smooth_out)
+        })
+        if last.v > 0.0 && was_moving {
+          let cur = height.v.shown(slot)
+          height.v = comma_ui::Eased::new(cur)
+          comma_ui::cause(fn() {
+            height.v.go(slot, last.v, agent_fold_ms, comma_tokens::ease_drawer)
+          })
+          cancel.v = slot.at_moment(height.v.end(), fn() {
+            if signals::untracked(fn() { changes.get() }) == gen { moving.set(false) }
+          })
+        }
+      }
+    } else if ui::reduced_motion() {
+      ghost.put(0.0)
+      moving.set(false)
+    } else {
+      let cur_a = enter.shown(slot)
+      ghost.put(if cur_a < 0.0 { 0.0 } else if cur_a > 1.0 { 1.0 } else { cur_a })
+      let from_h = if signals::untracked(fn() { moving.get() }) { height.v.shown(slot) } else { last.v }
+      comma_ui::cause(fn() {
+        ghost.go(slot, 0.0, agent_exit_ms, comma_tokens::ease_sharp_in)
+        if from_h > 0.0 {
+          height.v = comma_ui::Eased::new(from_h)
+          height.v.go(slot, 0.0, agent_fold_ms, comma_tokens::ease_drawer)
+          moving.set(true)
+        }
+      })
+    }
+    changes.set(gen)
+  })
 }
 
 // (cardStyles.ts `.wc-card`: `max-width: container-md`, `padding xl`, `radius-2xl`, `bg-popup-secondary`, the 1px
@@ -683,6 +822,12 @@ pub fn question_card(parent : view::View, m : comma_app_state::AppModel, c : com
           drop()
           if !card.alive() {
             return
+          }
+          // Only steal focus and scroll into sight when the thread is at/following its foot; mounting a historical
+          // open QuestionCard while scrolling up must never hijack focus or jump the viewport.
+          match card.scroll_holding() {
+            Some(sc) if !sc.follows_now() && !sc.at_foot_now() => return
+            _ => ()
           }
           let from = match came.v {
             Some(fid) if card.tree.focused_now().0 == Some(fid) && text_field_at(card.tree, fid) => Some(fid)
@@ -1729,7 +1874,7 @@ pub fn card_node(parent : view::View, m : comma_app_state::AppModel, c : comma_a
     comma_app_state::Card::MiniApp(mc) => mini_app_message_card(parent, m, mc)
     comma_app_state::Card::MacAppItem(mi) => mac_app_item_card(parent, m, mi)
     comma_app_state::Card::UiFailed(_, kind) => ui_failed_card(parent, m, c, kind == "load")
-    comma_app_state::Card::UiWidget(w) => ui_widget_node(parent, m, w)
+    comma_app_state::Card::UiWidget(w) => ui_widget_card(parent, m, w)
   }
 }
 
@@ -3368,7 +3513,7 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
                 let _ = comma_ui::button_node(r, fn() { msg("task_share_create") }, fn() {
                   share_creating.v = (t, f)
                   publish()
-                }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic("ChainLinkIcon"), disabled=fn() { busy })
+                }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Normal, leading=ic("ChainLinkIcon"), disabled=fn() { busy })
               })
             }
             comma_app_state::LinkState::LinkShared(url, _, _) | comma_app_state::LinkState::LinkDocument(url, _, _) => {
@@ -3388,21 +3533,21 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
                     let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
                     let _ = words_node(w, fn() { if f == "" { msg("task_share_newer") } else { msg("document_share_other_version") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
                   })
-                  let _ = comma_ui::button_node(r, fn() { msg("task_share_update") }, publish, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { busy })
+                  let _ = comma_ui::button_node(r, fn() { msg("task_share_update") }, publish, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Normal, disabled=fn() { busy })
                 })
               }
-              // (`flex items-center gap-sm`: the link, the link's less frequent actions one press away in its menu, and
-              // Copy link the row's one primary action)
+              // (`flex min-h-4xl items-center gap-sm`: 32px controls matching LinkReading's h-4xl skeleton and
+              // TaskShareButton.tsx `h-4xl` input + `size-8` actions + `dialogActionButton` Copy link, zero height jump)
               let field = ui::Field::new(text=url)
               let actions_open : signals::Signal[Bool] = signals::signal(false)
               let _ = l.box(fn(r : view::View) -> Unit {
-                let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+                let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_height(view::Live::Is(Some(comma_tokens::space_4xl)))
                 // (the field takes what the row leaves: its own box grows and shrinks, the field fills it)
                 let _ = r.box(fn(grow_slot : view::View) -> Unit {
                   let _ = grow_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                  let _ = comma_ui::input_node(grow_slot, field, label=msg("task_share_link_label"), size=comma_ui::ControlSize::ControlSm, leading=ic("GlobeIcon"))
+                  let _ = comma_ui::input_node(grow_slot, field, label=msg("task_share_link_label"), size=comma_ui::ControlSize::ControlMd, leading=ic("GlobeIcon"))
                 })
-                let actions = comma_ui::button_node(r, fn() { msg("task_share_actions") }, fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=fn() { busy })
+                let actions = comma_ui::button_node(r, fn() { msg("task_share_actions") }, fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Normal, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=fn() { busy })
                 // (Open link; Reset link, `taskShare.reset`: the old link stops working and a new one is issued; then
                 // Stop sharing, destructive, under a separator; made the first time it opens, the dialog's layer made by then)
                 let made = [false]
@@ -3422,13 +3567,13 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
                 // copied)
                 r.switch_by(fn() { share_copied.get() == url }, fn(cs : view::View, copied : Bool) -> Unit {
                   let _ = cs.shrink(view::Live::Is(0.0))
-                  let _ = comma_ui::button_node(cs, fn() { msg(if copied { "task_share_copied" } else { "task_share_copy" }) }, fn() { copy_share(m, url) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic(if copied { "CheckIcon" } else { "ChainLinkIcon" }))
+                  let _ = comma_ui::button_node(cs, fn() { msg(if copied { "task_share_copied" } else { "task_share_copy" }) }, fn() { copy_share(m, url) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Normal, leading=ic(if copied { "CheckIcon" } else { "ChainLinkIcon" }))
                 })
               })
             }
             comma_app_state::LinkState::LinkRefused(_) => {
               link_row(fn() { msg("task_share_load_failed") }, fn() { comma_ui::colors().text_error_primary }, fn(r : view::View) {
-                let _ = comma_ui::button_node(r, fn() { msg("share_view_retry") }, fn() { more(comma_app_state::MoreCmd::ReadShare(t, f)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+                let _ = comma_ui::button_node(r, fn() { msg("share_view_retry") }, fn() { more(comma_app_state::MoreCmd::ReadShare(t, f)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Normal)
               })
             }
           }
@@ -3511,7 +3656,7 @@ fn forward_people_picker(parent : view::View, layer : comma_ui::Layer, m : comma
 // Swap the text in one tree; a receipt never paints over a live question.
 // `compact` (`.comma-agent-card[data-compact]`: `width: container-xs`): narrower while open, its receipt as wide as any.
 fn agent_morph(slot : view::View, open : () -> Bool, compact~ : Bool = false) -> AgentMorph {
-  let surface = comma_ui::eased_by(slot, open, 240.0, comma_tokens::Bezier::{ x1: 0.32, y1: 0.72, x2: 0.0, y2: 1.0 })
+  let surface = comma_ui::eased_by(slot, open, agent_fold_ms, comma_tokens::ease_drawer)
   let share = fn() { if ui::reduced_motion() { if open() { 1.0 } else { 0.0 } } else { surface.shown(slot) } }
   let wide = fn() { Some(if compact && open() { comma_tokens::width_xs } else { comma_tokens::width_md }) }
   let _ = slot.width(view::Live::By(wide)).max_width(view::Live::By(wide), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -3562,7 +3707,7 @@ fn agent_morph(slot : view::View, open : () -> Bool, compact~ : Bool = false) ->
     let gen = signals::untracked(fn() { changes.get() })
     if !signals::untracked(fn() { moving.get() }) { height.v = comma_ui::Eased::new(before) }
     comma_ui::cause(fn() {
-      height.v.go(slot, h, 240.0, comma_tokens::Bezier::{ x1: 0.32, y1: 0.72, x2: 0.0, y2: 1.0 })
+      height.v.go(slot, h, agent_fold_ms, comma_tokens::ease_drawer)
       moving.set(true)
     })
     cancel.v = slot.at_moment(height.v.end(), fn() {
@@ -3587,7 +3732,7 @@ fn agent_morph(slot : view::View, open : () -> Bool, compact~ : Bool = false) ->
       icon.v = comma_ui::Eased::new(0.0)
       words.v = comma_ui::Eased::new(0.0)
       comma_ui::cause(fn() {
-        ghost.v.go(slot, 0.0, agent_exit_ms, comma_tokens::Bezier::{ x1: 0.4, y1: 0.0, x2: 1.0, y2: 1.0 })
+        ghost.v.go(slot, 0.0, agent_exit_ms, comma_tokens::ease_sharp_in)
         icon.v.go(slot, 1.0, 205.0, comma_tokens::Bezier::{ x1: 0.25, y1: 0.3, x2: 0.25, y2: 1.32 }, delay=35.0)
         words.v.go(slot, 1.0, 205.0, comma_tokens::Bezier::{ x1: 0.22, y1: 1.0, x2: 0.36, y2: 1.0 }, delay=35.0)
       })

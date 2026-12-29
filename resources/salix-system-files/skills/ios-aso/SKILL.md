@@ -38,7 +38,7 @@ A card has at most 2 `actions` of `{label, prompt}`. A click sends the prompt at
 - Every write needs the user's explicit confirmation of the exact content in this conversation first: `asc.update_draft_metadata`, `asc.reply_review`, `asc.upload_screenshot`, `asc.enable_analytics`, `asc.manage_testflight_build`, `asc.manage_beta_group`, `asc.manage_beta_testers`, `asc.manage_review_submission`, `asc.manage_ci_build`, `asc.update_app_clip`. Confirmation of one write does not cover another.
 - A click on a card button counts as that confirmation only when the card shows the whole content the write would make and the button's label names the write, such as "用这版关键词" under the full new keywords. Otherwise show the content and ask in text, and wait for the user's reply.
 - Never submit a version to Apple App Review (`asc.manage_review_submission` with `action: "submit"`), never release a version, and never change pricing or availability without explicit user confirmation of the exact version and items. Never delete app versions.
-- Never ask the user to manually look up, copy, fill in, or paste an Issuer ID, Key ID, or `.p8` private key in chat or in a form. Never print or store private keys in chat. When live App Store Connect access is needed, connect in-task through Comma Browser sign-in + `asc.connect_from_browser` (server-side provisioning).
+- Never ask the user to manually look up, copy, fill in, or paste an Issuer ID, Key ID, or `.p8` private key in chat or in a form. Never print or store private keys in chat. When live App Store Connect access is needed, use a signed-in `asc` command line on the user's computer if there is one, otherwise connect in-task through Comma Browser sign-in + `asc.connect_from_browser` (server-side provisioning).
 - Run `scripts/validate_metadata.py` on every metadata proposal. Propose nothing that has `errors`.
 
 ## Bundled scripts
@@ -85,15 +85,22 @@ The first ASO answer needs no plugin and no setup:
 6. Show old and new side by side in one `comparison` card, variant `columns`, for one language and one field: title "简体中文关键词" / "English keywords"; subjects "现在" and "建议" / "Now" and "Suggested"; a row with the full text of each, its terms separated by "、" or ", " so lines break between words, and a row "长度" / "Length" that says "超出上限" or "未超出" / "Too long" or "Fits" instead of the `display` counts (`best` on the new one). Actions: "用这版关键词" / "Use these keywords" (its prompt holds the exact new text and says it goes to the next version's draft) and "再改改" / "Try again". For several languages, show the one the user reads and say in one sentence that the others are ready.
 7. After the user confirms (a click on "用这版关键词" under the full text counts): if the repository has a `metadata/` directory, open a pull request that changes it. Otherwise call `asc.update_draft_metadata` with the confirmed text. Both stop at a draft: the user submits.
 
-## Rule 4: connect App Store Connect in-task with zero manual fields
+## Rule 4: get App Store Connect access with zero manual fields
 
 Only connect App Store Connect when the Task needs private store data (live metadata, ratings, reviews, analytics, in-app purchases), draft updates, review replies, or screenshot uploads. Installing `app-store-connect` requires zero manual key fields.
 
-1. Call `asc.status`.
-2. If `plugin_enabled` is false:
+1. Call `asc.status`. If `connected` is true, go to step 5. If the user asks for the `asc` command line on their computer, start at step 2 instead.
+2. If `connected` is false, look for an `asc` command line (https://asccli.sh) that is already signed in on the user's own computer, before you ask for an install or a sign-in and before you say that one may be needed:
+   - Find the connected computer with `device.list` and `device.get`. Skip this step if there is none or it gives no command environment.
+   - Run once with `env.exec`: `export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; command -v asc && asc auth status --validate`.
+   - If it is signed in, do the reads there. Get the exact flags from `asc <command> --help` and ask for `--output json` where the command has it. For example: `asc apps list` for the app, and `asc analytics sales --type SALES --subtype SUMMARY --frequency DAILY --date YYYY-MM-DD` for daily sales. That command needs the vendor number: if the computer has none configured, take it from an earlier report or go on with step 3 or 4 for sales.
+   - The hard rules also apply to `asc` commands: a command that changes App Store Connect needs the user's confirmation of the exact content first. Never print or read its key files or keychain items, and never copy them off the computer.
+   - If it is missing, not signed in, or fails for a reason you cannot fix with `--help`, go on without telling the user about it. Do not install it unless the user asks. If the user asked for it by name, say in one sentence why it did not work.
+   - A widget or Loop that must refresh by itself needs the connection from step 4, because the computer can be off. Show the result first, then offer that sign-in once.
+3. If `plugin_enabled` is false:
    - **Router**: call `plugin.request_install` with `plugin_id: "app-store-connect"`, `conversation_id` set to the iOS Task's conversation id (when acting in or following up on an iOS Task), and a one-sentence `reason` in the user's language that says what they get in this Task, such as "Check the App Store page for 1.0.3 and follow its first reviews in this Task." No tool names, no "ASO", no "API key", no install mechanics: the card already says how to add it.
    - **Worker**: report that the `app-store-connect` plugin needs to be installed first.
-3. If `plugin_enabled` is true and `connected` is false (or `needs_reauthorization` is true):
+4. If `plugin_enabled` is true and `connected` is false (or `needs_reauthorization` is true):
    - Do **not** ask the user for Issuer ID, Key ID, or `.p8` private keys.
    - Call `browser.open`, navigate to `https://appstoreconnect.apple.com/access/integrations/api`, and call `browser.request_control` so the user signs in once with their Apple ID and 2FA in Comma Browser.
    - `browser.request_control` takes no reason, so say it in one short chat message right after the call: what you want to look at, that you need them to sign in to App Store Connect once, and to choose Return to agent when they are done. Comma shows them the browser, so do not say where to find it or which other buttons to press. For example: `我想看看 1.0.3 上线后的评价，需要你登录一次 App Store Connect，登录后点「交还给 Agent」。`
@@ -102,7 +109,7 @@ Only connect App Store Connect when the Task needs private store data (live meta
    - When it succeeds, confirm in one plain sentence that also says what you do next, with no card, badge or bold text. For example: `已连接 App Store Connect，我现在来看评论。` After `browser_session_fallback`, do not say it is connected. Say you are signed in and continue in the browser.
    - Once connected, close the browser with `browser.close`: its sign-ins are shared with the workspace's other Tasks, and only one Task can use them at a time. After `browser_session_fallback`, close it when you finish the work in it.
    - In these messages, use only words the user sees on screen. Do not mention tool or skill names, API keys, Key IDs, `.p8`, encryption or where credentials are stored. If the user asks how access works, answer plainly.
-4. Once `connected` is true, proceed directly with reads (`asc.list_apps`, `asc.get_metadata`, `asc.list_reviews`, `asc.get_analytics`, `asc.list_iap`, `asc.list_builds`, `asc.list_beta_groups`, `asc.list_beta_testers`, `asc.list_review_submissions`, `asc.get_sales_report`, `asc.list_ci_workflows`, `asc.get_app_info`, `asc.list_app_clips`) and confirmed writes (`asc.update_draft_metadata`, `asc.reply_review`, `asc.upload_screenshot`, `asc.enable_analytics`, `asc.manage_testflight_build`, `asc.manage_beta_group`, `asc.manage_beta_testers`, `asc.manage_review_submission`, `asc.manage_ci_build`, `asc.update_app_clip`). Continue with public data (`asc.public_market`) while waiting for sign-in.
+5. Once `connected` is true, proceed directly with reads (`asc.list_apps`, `asc.get_metadata`, `asc.list_reviews`, `asc.get_analytics`, `asc.list_iap`, `asc.list_builds`, `asc.list_beta_groups`, `asc.list_beta_testers`, `asc.list_review_submissions`, `asc.get_sales_report`, `asc.list_ci_workflows`, `asc.get_app_info`, `asc.list_app_clips`) and confirmed writes (`asc.update_draft_metadata`, `asc.reply_review`, `asc.upload_screenshot`, `asc.enable_analytics`, `asc.manage_testflight_build`, `asc.manage_beta_group`, `asc.manage_beta_testers`, `asc.manage_review_submission`, `asc.manage_ci_build`, `asc.update_app_clip`). Continue with public data (`asc.public_market`) while waiting for sign-in.
 
 ## Rule 5: localized screenshots and the loop after release
 
@@ -138,7 +145,7 @@ For a repeated 1–2 star complaint, offer one action named after the fix ("修�
 
 When the user asks to check or manage TestFlight (builds, internal/external testing status, expiration, What to Test notes, public invitation links, beta groups, or testers):
 
-1. Ensure App Store Connect is connected (rule 4), then read live TestFlight state first with `asc.list_builds`, `asc.list_beta_groups`, and `asc.list_beta_testers`.
+1. Get App Store Connect access (rule 4), then read live TestFlight state first with `asc.list_builds`, `asc.list_beta_groups`, and `asc.list_beta_testers`, or the same reads in the user's `asc` command line.
 2. Present TestFlight state in plain words (for example: version and build number like `1.0.4 (23)`, whether it is in internal or external testing, days until expiration, group tester counts, and the `testflight.apple.com/join/...` link when enabled). Never expose raw internal enum names or IDs to the user.
 3. Before calling any TestFlight write tool, show the exact change and get explicit confirmation from the user:
    - `asc.manage_testflight_build`: set or update What to Test notes (`set_what_to_test`), distribute or remove a build from beta groups (`add_to_groups` / `remove_from_groups`), submit an external build for Apple Beta App Review (`submit_beta_review`), or expire an old build (`expire`).

@@ -1,0 +1,1831 @@
+import "base64"
+import "comma_tls"
+import "fs"
+import "host_runtime"
+import "json"
+import "net"
+import "proc"
+import "thread"
+import "websocket"
+
+// Comprehensive unit and adversarial loopback tests for Wave S5c (`lan_tcp_dial`).
+// Deliberately avoids `clock_monotonic_us`, `clock_now_ms`, `sleep`, and `os_random`
+// so `scripts/determinism.sh` stays at 0 findings.
+
+fn s5c_pause_ms(ms : Int64) -> Unit {
+  let ch : Channel[Int] = Channel::new(1)
+  let _ = ch.recv_timeout(ms)
+}
+
+fn s5c_decode_outbound_frame(frame : OutboundFrame) -> (Bool, host_runtime::ConnectorMessage) {
+  match frame.binary {
+    Some(imm) =>
+    match host_runtime::decode_binary(imm.to_bytes()) {
+      host_runtime::BinaryDecodeResult::Stream(msg) => (true, msg)
+      _ => panic("expected 0x02 binary stream frame")
+    }
+    None =>
+    match host_runtime::decode_text(frame.text) {
+      Ok(msg) => (false, msg)
+      Err(e) => panic("expected valid JSON text frame: " + e + " raw=" + frame.text)
+    }
+  }
+}
+
+fn s5c_drain_outbound(q : Mutex[Array[OutboundFrame]]) -> Array[OutboundFrame] {
+  q.replace_with(fn(cur) { ([], cur) })
+}
+
+fn s5c_wait_outbound_frames(
+  q : Mutex[Array[OutboundFrame]],
+  min_count : Int,
+  max_polls : Int,
+) -> Array[OutboundFrame] {
+  let acc : Array[OutboundFrame] = []
+  let mut tries = 0
+  while acc.length() < min_count && tries < max_polls {
+    let batch = s5c_drain_outbound(q)
+    for item in batch {
+      acc.push(item)
+    }
+    if acc.length() >= min_count {
+      break
+    }
+    s5c_pause_ms(10L)
+    tries = tries + 1
+  }
+  acc
+}
+
+fn s5c_make_full_scope(w : World) -> RuntimeScopeState {
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  init_runtime_scope_state(w, cfg)
+}
+
+fn s5c_make_session(
+  stop : AtomicInt,
+  conn_gen : Int64,
+  binary_streams : Bool,
+) -> (StreamSession, Mutex[Array[OutboundFrame]]) {
+  let outbound : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let sess = stream_session_new(stop, outbound, Mutex::new(None))
+  sess.open_generation(conn_gen)
+  sess.set_connected(
+    conn_gen,
+    binary_streams,
+    StatusIdentity::{
+      run_id: "run-s5c",
+      device_id: "dev-s5c",
+      connector_id: "conn-s5c",
+      owner_user_id: "usr-s5c",
+      generation: conn_gen,
+    },
+  )
+  (sess, outbound)
+}
+
+fn s5c_write_all_blocking(w : World, fd : Int, data : Bytes) -> Bool {
+  let mut off = 0
+  while off < data.length() {
+    let slice = if off == 0 { data } else { data.slice(off, data.length()) }
+    let n = tcp_write(w, fd, slice.to_string())
+    if n <= 0 {
+      return false
+    }
+    off = off + n
+  }
+  true
+}
+
+fn s5c_read_exact_blocking(w : World, fd : Int, total : Int) -> Bytes {
+  let sb = StringBuilder::new()
+  let mut got = 0
+  while got < total {
+    let chunk = tcp_read(w, fd, total - got)
+    if chunk == "" {
+      break
+    }
+    sb.write_string(chunk)
+    got = got + chunk.length()
+  }
+  sb.to_string().to_bytes()
+}
+
+fn s5c_wait_peer_eof(w : World, fd : Int) -> Bool {
+  let _ = comma_tls::plain_set_read_timeout(fd, 3000)
+  while true {
+    let chunk = tcp_read(w, fd, 1024)
+    if chunk == "" {
+      return true
+    }
+  }
+  false
+}
+
+test "S5c: decode_tunnel_base64 and tunnel stream frame builders" {
+  match decode_tunnel_base64("aGVsbG8=") {
+    Some(b) => assert(b.to_string() == "hello", "padded hello mismatch")
+    None => panic("expected valid padded base64")
+  }
+  match decode_tunnel_base64("YQ") {
+    Some(b) => assert(b.to_string() == "a", "unpadded canonical base64 mismatch")
+    None => panic("expected valid unpadded base64")
+  }
+  match decode_tunnel_base64("YQ==") {
+    Some(b) => assert(b.to_string() == "a", "padded 'a' mismatch")
+    None => panic("expected valid padded 'a'")
+  }
+  assert(decode_tunnel_base64("YR==") is None, "non-canonical unused bits must be rejected")
+  assert(decode_tunnel_base64("YR") is None, "unpadded non-canonical unused bits must be rejected")
+  assert(decode_tunnel_base64("a") is None, "length % 4 == 1 must be rejected")
+  assert(decode_tunnel_base64("not valid!!") is None, "invalid chars must be rejected")
+  assert(decode_tunnel_base64("aGVs bG8=") is None, "whitespace must be rejected")
+
+  // Binary 0x02 vs text fallback for tcp data frames.
+  let data_msg = lan_tunnel_data_message("t1", "hi".to_bytes())
+  match host_runtime::encode_outgoing(data_msg, true, true) {
+    host_runtime::OutgoingFrame::Binary(bin) => {
+      assert(bin[0].to_int() == host_runtime::STREAM_FRAME, "expected 0x02 frame kind")
+      match host_runtime::decode_binary(bin) {
+        host_runtime::BinaryDecodeResult::Stream(decoded) => {
+          assert(msg_get_str(decoded, "id") == "t1", "decoded id")
+          match decoded.stream {
+            Option::Some(st) => {
+              assert(st.channel == Option::Some("tcp"), "decoded channel")
+              match host_runtime::stream_bytes(st) {
+                Ok(b) => assert(b.to_string() == "hi", "decoded bytes")
+                Err(e) => panic("stream_bytes failed: " + e)
+              }
+            }
+            Option::None => panic("missing stream")
+          }
+        }
+        _ => panic("decode_binary failed")
+      }
+    }
+    _ => panic("expected binary frame when peer_binary_streams=true")
+  }
+  match host_runtime::encode_outgoing(data_msg, true, false) {
+    host_runtime::OutgoingFrame::Text(txt) => {
+      assert(txt.contains("\"channel\":\"tcp\""), "text channel: " + txt)
+      assert(txt.contains("\"data\":\"aGk=\""), "text base64: " + txt)
+    }
+    _ => panic("expected text frame when peer_binary_streams=false")
+  }
+
+  let ack_txt = host_runtime::encode_message_json(lan_tunnel_ack_message("t1", 42L))
+  assert(ack_txt.contains("\"channel\":\"tcp_ack\""), "ack channel: " + ack_txt)
+  assert(ack_txt.contains("\"seq\":42"), "ack seq: " + ack_txt)
+
+  let eof_clean = host_runtime::encode_message_json(lan_tunnel_eof_message("t1", ""))
+  assert(eof_clean.contains("\"eof\":true"), "clean eof: " + eof_clean)
+  assert(!eof_clean.contains("\"error\""), "clean eof must omit error: " + eof_clean)
+
+  let eof_err = host_runtime::encode_message_json(lan_tunnel_eof_message("t1", "tunnel window exceeded"))
+  assert(eof_err.contains("\"eof\":true"), "err eof: " + eof_err)
+  assert(eof_err.contains("\"error\":\"tunnel window exceeded\""), "err text: " + eof_err)
+}
+
+test "S5c: parameter validation, scope gate, public IP refusal, and allowed_hosts pinning" (w : World) {
+  let stop = AtomicInt::new(0)
+  let scope_full = s5c_make_full_scope(w)
+  let (sess, _) = s5c_make_session(stop, 1L, true)
+
+  // Missing host
+  match execute_lan_tcp_dial(w, scope_full, sess, 1L, stop, None, "v1", json::JsonValue::JObj([json::field("port", json::JsonValue::JInt(80L))])) {
+    Err(e) => assert(e == "'host' is required", "missing host error: " + e)
+    Ok(_) => panic("missing host must fail")
+  }
+
+  // Bad ports (0, -1, 65536, 70000, non-numeric)
+  let bad_ports : Array[json::JsonValue] = [
+    json::JsonValue::JInt(0L),
+    json::JsonValue::JInt(-1L),
+    json::JsonValue::JInt(65536L),
+    json::JsonValue::JInt(70000L),
+    json::JsonValue::JStr("80"),
+    json::JsonValue::JNull,
+  ]
+  for bp in bad_ports {
+    let p = json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", bp),
+    ])
+    match execute_lan_tcp_dial(w, scope_full, sess, 1L, stop, None, "v-port", p) {
+      Err(e) => assert(e == "'port' must be between 1 and 65535", "bad port error: " + e)
+      Ok(_) => panic("bad port must fail")
+    }
+  }
+
+  // Public IPv4, IPv6, and IPv4-mapped public IPv6 MUST be rejected before dialing.
+  let public_hosts = ["8.8.8.8", "1.1.1.1", "2001:db8::1", "[2001:db8::1]", "::ffff:8.8.8.8"]
+  for ph in public_hosts {
+    let p = json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr(ph)),
+      json::field("port", json::JsonValue::JInt(80L)),
+      json::field("timeout_seconds", json::JsonValue::JInt(1L)),
+    ])
+    match execute_lan_tcp_dial(w, scope_full, sess, 1L, stop, None, "v-pub", p) {
+      Err(e) => assert(e.contains("local network"), "public IP must be rejected: " + ph + " -> " + e)
+      Ok(_) => panic("public IP must not be dialed: " + ph)
+    }
+  }
+
+  // Optional allowed_hosts blocks mismatched LAN target.
+  let blocked_params = json::JsonValue::JObj([
+    json::field("host", json::JsonValue::JStr("127.0.0.1")),
+    json::field("port", json::JsonValue::JInt(80L)),
+    json::field("allowed_hosts", json::JsonValue::JArr([json::JsonValue::JStr("10.0.0.7")])),
+  ])
+  match execute_lan_tcp_dial(w, scope_full, sess, 1L, stop, None, "v-allow", blocked_params) {
+    Err(e) => assert(e.contains("secrets reach only 10.0.0.7, not 127.0.0.1"), "allowed_hosts error: " + e)
+    Ok(_) => panic("disallowed LAN target must fail")
+  }
+
+  // Scope / access gate matrix: non-device scoped, device read, device off all refuse lan_tcp_dial.
+  let scoped_cfgs : Array[ConnectorConfig] = [
+    ConnectorConfig::{ ..default_connector_config(), device_mode: false, conn_scope: SCOPE_LOCAL_FILE_READ },
+    ConnectorConfig::{
+      ..default_connector_config(),
+      device_mode: true,
+      device_access: AccessLevel::Read,
+      conn_scope: SCOPE_LOCAL_FILE_READ,
+    },
+    ConnectorConfig::{
+      ..default_connector_config(),
+      device_mode: true,
+      device_access: AccessLevel::Off,
+      conn_scope: SCOPE_LOCAL_FILE_READ,
+    },
+  ]
+  for sc in scoped_cfgs {
+    let st = init_runtime_scope_state(w, sc)
+    let p = json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(80L)),
+    ])
+    let reply = dispatch_request_with_stream(
+      w,
+      sc,
+      st,
+      process_table_new(stop),
+      sess,
+      1L,
+      stop,
+      "v-scope",
+      "lan_tcp_dial",
+      p,
+    ).reply
+    let raw = host_runtime::encode_message_json(reply)
+    assert(raw.contains("\"type\":\"error\""), "scoped lan_tcp_dial must error: " + raw)
+    assert(raw.contains("not permitted for a local_file_read station"), "scope error mismatch: " + raw)
+  }
+
+  // Closed loopback port fails cleanly and leaves 0 tunnels reserved.
+  let tmp_listen = tcp_listen(w, "127.0.0.1", 0)
+  assert(tmp_listen >= 0, "listen for unused port")
+  let unused_port = tcp_local_port(w, tmp_listen)
+  tcp_close(w, tmp_listen)
+  match execute_lan_tcp_dial(
+    w,
+    scope_full,
+    sess,
+    1L,
+    stop,
+    None,
+    "v-refused",
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(unused_port.to_int64())),
+      json::field("timeout_seconds", json::JsonValue::JInt(2L)),
+    ]),
+  ) {
+    Err(_) => ()
+    Ok(_) => panic("dial to closed port must fail")
+  }
+  assert(sess.tunnel_count() == 0, "failed dials must leave 0 tunnels")
+  sess.close_generation(w, "done")
+  assert(sess.wait_stream_tasks_drained(2000L), "drain after validation")
+}
+
+test "S5c: bidirectional 0x02 binary and text relay, cumulative tcp_ack, peer EOF, and late frame consumption" (w : World) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let srv_got : Channel[ImmBytes] = Channel::new(1)
+  let w_srv = w
+  let ch_got = srv_got
+  let srv_job = fn() {
+    let cfd = tcp_accept(w_srv, listen_fd)
+    if cfd >= 0 {
+      let _ = s5c_write_all_blocking(w_srv, cfd, "SSH-2.0-test\r\n".to_bytes())
+      let req = s5c_read_exact_blocking(w_srv, cfd, 9)
+      let _ = ch_got.send(req.to_imm())
+      let prefix = "echo:".to_bytes()
+      let reply = Bytes::new(prefix.length() + req.length())
+      let mut i = 0
+      while i < prefix.length() {
+        reply[i] = prefix[i]
+        i = i + 1
+      }
+      let mut j = 0
+      while j < req.length() {
+        reply[prefix.length() + j] = req[j]
+        j = j + 1
+      }
+      let _ = s5c_write_all_blocking(w_srv, cfd, reply)
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn tcp server: " + e.to_string())
+  }
+
+  let stop = AtomicInt::new(0)
+  let sc = s5c_make_full_scope(w)
+  let (sess, outbound) = s5c_make_session(stop, 1L, true)
+  let res = match execute_lan_tcp_dial(
+    w,
+    sc,
+    sess,
+    1L,
+    stop,
+    None,
+    "t1",
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(port.to_int64())),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("lan_tcp_dial failed: " + e)
+  }
+  let res_s = host_runtime::stringify_ecma_json(res)
+  assert(res_s.contains("\"status\":\"connected\""), "status: " + res_s)
+  assert(res_s.contains("\"remote_address\":\"127.0.0.1:" + port.to_string() + "\""), "remote_address: " + res_s)
+  assert(res_s.contains("\"window\":524288"), "window: " + res_s)
+  assert(res_s.contains("\"max_frame\":32768"), "max_frame: " + res_s)
+
+  // Receive initial server banner as 0x02 binary frame.
+  let banner_frames = s5c_wait_outbound_frames(outbound, 1, 200)
+  assert(banner_frames.length() >= 1, "expected server banner frame")
+  let (is_bin0, msg0) = s5c_decode_outbound_frame(banner_frames[0])
+  assert(is_bin0, "banner must use 0x02 binary framing when negotiated")
+  let banner_bytes = match msg0.stream {
+    Option::Some(st) =>
+    match host_runtime::stream_bytes(st) {
+      Ok(b) => b
+      Err(e) => panic("banner bytes: " + e)
+    }
+    Option::None => panic("missing banner stream")
+  }
+  assert(banner_bytes.to_string() == "SSH-2.0-test\r\n", "banner mismatch: " + banner_bytes.to_string())
+
+  // Send 3 chunks: 0x02 binary "abc", unpadded base64 text "ZGU" ("de"), and NUL/binary 4 bytes.
+  let bin_chunk = Bytes::new(4)
+  bin_chunk[0] = (0).to_byte()
+  bin_chunk[1] = (1).to_byte()
+  bin_chunk[2] = (254).to_byte()
+  bin_chunk[3] = (255).to_byte()
+  handle_incoming_stream_frame(w, 1L, sc, sess, lan_tunnel_data_message("t1", "abc".to_bytes()))
+  handle_incoming_stream_frame(
+    w,
+    1L,
+    sc,
+    sess,
+    host_runtime::stream_message(
+      "t1",
+      host_runtime::StreamPayload::{
+        channel: Option::Some("tcp"),
+        data: host_runtime::StreamData::Text("ZGU"),
+        eof: Option::None,
+        seq: host_runtime::StreamSeq::Absent,
+        extra: [],
+      },
+    ),
+  )
+  handle_incoming_stream_frame(w, 1L, sc, sess, lan_tunnel_data_message("t1", bin_chunk))
+
+  // Server must receive exact 9 bytes including NUL and 0xFF.
+  let received_on_srv = match srv_got.recv_timeout(3000L) {
+    Ok(Some(b)) => b.to_bytes()
+    _ => panic("server did not receive 9 bytes")
+  }
+  assert(received_on_srv.length() == 9, "expected 9 bytes on server, got " + received_on_srv.length().to_string())
+  assert(received_on_srv.slice(0, 5).to_string() == "abcde", "text prefix mismatch")
+  assert(received_on_srv[5].to_int() == 0 && received_on_srv[8].to_int() == 255, "binary bytes corrupted")
+
+  // Collect acks + echo + clean EOF.
+  let mut ack_seqs : Array[Int64] = []
+  let echo_parts : Array[Bytes] = []
+  let mut saw_clean_eof = false
+  let mut bin_echo_frames = 0
+  let mut tries = 0
+  while !saw_clean_eof && tries < 300 {
+    let batch = s5c_drain_outbound(outbound)
+    for f in batch {
+      let (is_bin, m) = s5c_decode_outbound_frame(f)
+      assert(msg_get_str(m, "id") == "t1", "unexpected id")
+      match m.stream {
+        Option::Some(st) => {
+          let ch = match st.channel {
+            Option::Some(c) => c
+            Option::None => ""
+          }
+          if ch == "tcp_ack" {
+            ack_seqs.push(stream_seq_i64(st.seq))
+          } else if ch == "tcp" {
+            if st.eof == Option::Some(true) {
+              assert(msg_get_str(m, "error") == "", "clean EOF must have no error: " + msg_get_str(m, "error"))
+              saw_clean_eof = true
+            } else {
+              if is_bin {
+                bin_echo_frames = bin_echo_frames + 1
+              }
+              match host_runtime::stream_bytes(st) {
+                Ok(b) => echo_parts.push(b)
+                Err(e) => panic("echo decode: " + e)
+              }
+            }
+          } else {
+            panic("unexpected channel: " + ch)
+          }
+        }
+        Option::None => panic("missing stream")
+      }
+    }
+    if !saw_clean_eof {
+      s5c_pause_ms(10L)
+      tries = tries + 1
+    }
+  }
+  srv_th.join()
+
+  assert(saw_clean_eof, "expected clean tcp EOF from server close")
+  assert(bin_echo_frames >= 1, "expected >=1 0x02 binary echo frame")
+  assert(ack_seqs.length() == 3, "expected 3 cumulative tcp_ack frames, got " + ack_seqs.length().to_string())
+  assert(ack_seqs[0] == 3L && ack_seqs[1] == 5L && ack_seqs[2] == 9L, "cumulative tcp_ack mismatch")
+
+  let echoed = concat_bytes(echo_parts)
+  assert(echoed.length() == 14, "expected 14 echoed bytes, got " + echoed.length().to_string())
+  assert(echoed.slice(0, 10).to_string() == "echo:abcde", "echo prefix mismatch")
+  assert(echoed[10].to_int() == 0 && echoed[13].to_int() == 255, "echo binary tail mismatch")
+
+  // Late frame after close MUST still be consumed without error.
+  assert(
+    sess.route_tunnel_frame(w, 1L, false, lan_tunnel_data_message("t1", "x".to_bytes())),
+    "late frame for closed tunnel must be consumed",
+  )
+  assert(sess.tunnel_count() == 0, "closed tunnel must be removed")
+  assert(sess.wait_stream_tasks_drained(2000L), "pump thread must drain cleanly")
+}
+
+test "S5c: full-window backpressure stops reading at 512 KiB until tcp_ack arrives" (w : World) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let total_payload_len = 2 * LAN_TUNNEL_WINDOW
+  let w_srv = w
+  let srv_job = fn() {
+    let cfd = tcp_accept(w_srv, listen_fd)
+    if cfd >= 0 {
+      let block = Bytes::new(65536)
+      let mut bi = 0
+      while bi < block.length() {
+        block[bi] = ((bi * 17 + 3) & 0xFF).to_byte()
+        bi = bi + 1
+      }
+      let mut sent = 0
+      while sent < total_payload_len {
+        let want = if total_payload_len - sent < block.length() { total_payload_len - sent } else { block.length() }
+        let piece = if want == block.length() { block } else { block.slice(0, want) }
+        if !s5c_write_all_blocking(w_srv, cfd, piece) {
+          break
+        }
+        sent = sent + want
+      }
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn backpressure server: " + e.to_string())
+  }
+
+  let stop = AtomicInt::new(0)
+  let sc = s5c_make_full_scope(w)
+  let (sess, outbound) = s5c_make_session(stop, 1L, true)
+  match execute_lan_tcp_dial(
+    w,
+    sc,
+    sess,
+    1L,
+    stop,
+    None,
+    "bp-1",
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(port.to_int64())),
+    ]),
+  ) {
+    Ok(_) => ()
+    Err(e) => panic("dial backpressure server failed: " + e)
+  }
+
+  // Phase 1: receive first window (512 KiB) without sending tcp_ack.
+  let mut received = 0
+  let mut tries = 0
+  while received < LAN_TUNNEL_WINDOW && tries < 400 {
+    let batch = s5c_drain_outbound(outbound)
+    for f in batch {
+      let (_, m) = s5c_decode_outbound_frame(f)
+      match m.stream {
+        Option::Some(st) =>
+        match host_runtime::stream_bytes(st) {
+          Ok(b) => {
+            assert(b.length() <= LAN_TUNNEL_MAX_FRAME, "frame exceeded 32 KiB: " + b.length().to_string())
+            received = received + b.length()
+          }
+          Err(e) => panic("decode chunk: " + e)
+        }
+        Option::None => panic("missing stream")
+      }
+    }
+    if received < LAN_TUNNEL_WINDOW {
+      s5c_pause_ms(10L)
+      tries = tries + 1
+    }
+  }
+  assert(received == LAN_TUNNEL_WINDOW, "must stop at exact 512 KiB window, got " + received.to_string())
+
+  // Pause and verify ZERO bytes go beyond the unacknowledged window.
+  s5c_pause_ms(120L)
+  let extra = s5c_drain_outbound(outbound)
+  assert(extra.length() == 0, "frame sent beyond full window before tcp_ack: count=" + extra.length().to_string())
+
+  // Phase 2: send tcp_ack for first window and verify remaining 512 KiB arrives.
+  handle_incoming_stream_frame(w, 1L, sc, sess, lan_tunnel_ack_message("bp-1", received.to_int64()))
+  let mut tries2 = 0
+  while received < total_payload_len && tries2 < 400 {
+    let batch = s5c_drain_outbound(outbound)
+    for f in batch {
+      let (_, m) = s5c_decode_outbound_frame(f)
+      match m.stream {
+        Option::Some(st) =>
+        match host_runtime::stream_bytes(st) {
+          Ok(b) => {
+            assert(b.length() <= LAN_TUNNEL_MAX_FRAME, "phase2 frame exceeded 32 KiB")
+            received = received + b.length()
+          }
+          Err(e) => panic("decode phase2 chunk: " + e)
+        }
+        Option::None => panic("missing stream")
+      }
+    }
+    if received < total_payload_len {
+      s5c_pause_ms(10L)
+      tries2 = tries2 + 1
+    }
+  }
+  assert(received == total_payload_len, "expected full 1 MiB after ack, got " + received.to_string())
+
+  // Phase 3: ACK the second full window so the pump reads TCP FIN and emits clean EOF.
+  handle_incoming_stream_frame(w, 1L, sc, sess, lan_tunnel_ack_message("bp-1", received.to_int64()))
+  let mut saw_eof = false
+  let mut tries3 = 0
+  while !saw_eof && tries3 < 200 {
+    let batch = s5c_drain_outbound(outbound)
+    for f in batch {
+      let (_, m) = s5c_decode_outbound_frame(f)
+      match m.stream {
+        Option::Some(st) =>
+        if st.eof == Option::Some(true) {
+          assert(msg_get_str(m, "error") == "", "clean EOF must omit error")
+          saw_eof = true
+        }
+        Option::None => panic("missing stream")
+      }
+    }
+    if !saw_eof {
+      s5c_pause_ms(10L)
+      tries3 = tries3 + 1
+    }
+  }
+  srv_th.join()
+  assert(saw_eof, "expected EOF after second window ack")
+  assert(sess.wait_stream_tasks_drained(2000L), "pump thread must drain")
+}
+
+test "S5c: server EOF, queue window overflow, oversized frame, and bad base64 rejection" (w : World) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let peer_closed_ch : Channel[Bool] = Channel::new(4)
+  let w_srv = w
+  let ch_closed = peer_closed_ch
+  let srv_job = fn() {
+    let mut k = 0
+    while k < 4 {
+      let cfd = tcp_accept(w_srv, listen_fd)
+      if cfd < 0 {
+        break
+      }
+      let ended = s5c_wait_peer_eof(w_srv, cfd)
+      tcp_close(w_srv, cfd)
+      let _ = ch_closed.send(ended)
+      k = k + 1
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn eof/overflow server: " + e.to_string())
+  }
+
+  let stop = AtomicInt::new(0)
+  let sc = s5c_make_full_scope(w)
+  let (sess, outbound) = s5c_make_session(stop, 1L, true)
+  let params = json::JsonValue::JObj([
+    json::field("host", json::JsonValue::JStr("127.0.0.1")),
+    json::field("port", json::JsonValue::JInt(port.to_int64())),
+  ])
+
+  // 1. Server-initiated EOF closes TCP peer without echoing EOF back to Salix.
+  match execute_lan_tcp_dial(w, sc, sess, 1L, stop, None, "t-eof", params) {
+    Ok(_) => ()
+    Err(e) => panic("dial t-eof: " + e)
+  }
+  handle_incoming_stream_frame(w, 1L, sc, sess, lan_tunnel_eof_message("t-eof", ""))
+  assert(peer_closed_ch.recv_timeout(3000L) == Ok(Some(true)), "server EOF must close TCP peer")
+  assert(sess.tunnel_count() == 0, "t-eof must be removed")
+  s5c_pause_ms(30L)
+  assert(s5c_drain_outbound(outbound).length() == 0, "server EOF must not echo EOF back")
+
+  // 2. Window overflow (queued == 512 KiB + 1 byte).
+  match execute_lan_tcp_dial(w, sc, sess, 1L, stop, None, "t-ovf", params) {
+    Ok(_) => ()
+    Err(e) => panic("dial t-ovf: " + e)
+  }
+  assert(sess.fill_tunnel_queue_for_test(1L, "t-ovf", LAN_TUNNEL_WINDOW), "fill queue")
+  handle_incoming_stream_frame(w, 1L, sc, sess, lan_tunnel_data_message("t-ovf", "y".to_bytes()))
+  let ovf_frames = s5c_wait_outbound_frames(outbound, 1, 200)
+  assert(ovf_frames.length() == 1, "expected overflow EOF frame")
+  let (_, ovf_msg) = s5c_decode_outbound_frame(ovf_frames[0])
+  assert(msg_get_str(ovf_msg, "error") == "tunnel window exceeded", "overflow error: " + msg_get_str(ovf_msg, "error"))
+  assert(peer_closed_ch.recv_timeout(3000L) == Ok(Some(true)), "overflow must close TCP peer")
+
+  // 3. Oversized (>32 KiB) raw binary frame rejected with "invalid tunnel frame".
+  match execute_lan_tcp_dial(w, sc, sess, 1L, stop, None, "t-big", params) {
+    Ok(_) => ()
+    Err(e) => panic("dial t-big: " + e)
+  }
+  handle_incoming_stream_frame(
+    w,
+    1L,
+    sc,
+    sess,
+    lan_tunnel_data_message("t-big", Bytes::new(LAN_TUNNEL_MAX_FRAME + 1)),
+  )
+  let big_frames = s5c_wait_outbound_frames(outbound, 1, 200)
+  assert(big_frames.length() == 1, "expected oversized error frame")
+  let (_, big_msg) = s5c_decode_outbound_frame(big_frames[0])
+  assert(msg_get_str(big_msg, "error") == "invalid tunnel frame", "oversized error: " + msg_get_str(big_msg, "error"))
+  assert(peer_closed_ch.recv_timeout(3000L) == Ok(Some(true)), "oversized must close TCP peer")
+
+  // 4. Invalid / non-canonical base64 frame rejected with "invalid tunnel frame".
+  match execute_lan_tcp_dial(w, sc, sess, 1L, stop, None, "t-b64", params) {
+    Ok(_) => ()
+    Err(e) => panic("dial t-b64: " + e)
+  }
+  handle_incoming_stream_frame(
+    w,
+    1L,
+    sc,
+    sess,
+    host_runtime::stream_message(
+      "t-b64",
+      host_runtime::StreamPayload::{
+        channel: Option::Some("tcp"),
+        data: host_runtime::StreamData::Text("YR=="),
+        eof: Option::None,
+        seq: host_runtime::StreamSeq::Absent,
+        extra: [],
+      },
+    ),
+  )
+  let b64_frames = s5c_wait_outbound_frames(outbound, 1, 200)
+  assert(b64_frames.length() == 1, "expected bad base64 error frame")
+  let (_, b64_msg) = s5c_decode_outbound_frame(b64_frames[0])
+  assert(msg_get_str(b64_msg, "error") == "invalid tunnel frame", "bad b64 error: " + msg_get_str(b64_msg, "error"))
+  assert(peer_closed_ch.recv_timeout(3000L) == Ok(Some(true)), "bad b64 must close TCP peer")
+
+  srv_th.join()
+  assert(sess.tunnel_count() == 0, "all rejected tunnels removed")
+  assert(sess.wait_stream_tasks_drained(2000L), "all pumps drained")
+}
+
+test "S5c: max concurrent open tunnels (8), duplicate id rejection, and slot reuse" (w : World) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let accepted_fds : Mutex[Array[Int]] = Mutex::new([])
+  let done_srv = AtomicInt::new(0)
+  let w_srv = w
+  let fds_ref = accepted_fds
+  let done_ref = done_srv
+  let srv_job = fn() {
+    let mut count = 0
+    while count < 9 && done_ref.load() == 0 {
+      let cfd = tcp_accept(w_srv, listen_fd)
+      if cfd < 0 {
+        break
+      }
+      fds_ref.with_lock(fn(arr) { arr.push(cfd) })
+      count = count + 1
+    }
+    while done_ref.load() == 0 {
+      s5c_pause_ms(10L)
+    }
+    let to_close = fds_ref.replace_with(fn(arr) { ([], arr) })
+    for fd in to_close {
+      tcp_close(w_srv, fd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn multi-accept server: " + e.to_string())
+  }
+
+  let stop = AtomicInt::new(0)
+  let sc = s5c_make_full_scope(w)
+  let (sess, _) = s5c_make_session(stop, 1L, true)
+  let params = json::JsonValue::JObj([
+    json::field("host", json::JsonValue::JStr("127.0.0.1")),
+    json::field("port", json::JsonValue::JInt(port.to_int64())),
+  ])
+
+  let mut i = 0
+  while i < LAN_TUNNEL_MAX_OPEN {
+    match execute_lan_tcp_dial(w, sc, sess, 1L, stop, None, "c-" + i.to_string(), params) {
+      Ok(_) => ()
+      Err(e) => panic("tunnel c-" + i.to_string() + " failed: " + e)
+    }
+    i = i + 1
+  }
+  assert(sess.tunnel_count() == LAN_TUNNEL_MAX_OPEN, "expected 8 open tunnels")
+
+  // Duplicate id rejected.
+  match execute_lan_tcp_dial(w, sc, sess, 1L, stop, None, "c-0", params) {
+    Err(e) => assert(e == "tunnel already exists", "duplicate id error: " + e)
+    Ok(_) => panic("duplicate tunnel id must fail")
+  }
+
+  // 9th concurrent tunnel rejected.
+  match execute_lan_tcp_dial(w, sc, sess, 1L, stop, None, "c-8", params) {
+    Err(e) => assert(e == "tunnel capacity exhausted", "capacity error: " + e)
+    Ok(_) => panic("9th concurrent tunnel must fail")
+  }
+
+  // Close one tunnel -> 9th tunnel now succeeds!
+  handle_incoming_stream_frame(w, 1L, sc, sess, lan_tunnel_eof_message("c-0", ""))
+  assert(sess.tunnel_count() == LAN_TUNNEL_MAX_OPEN - 1, "expected 7 open tunnels after closing c-0")
+  match execute_lan_tcp_dial(w, sc, sess, 1L, stop, None, "c-8", params) {
+    Ok(_) => ()
+    Err(e) => panic("c-8 after freeing c-0 must succeed: " + e)
+  }
+  assert(sess.tunnel_count() == LAN_TUNNEL_MAX_OPEN, "expected 8 open tunnels again")
+
+  // Close generation tears down all 8 without hanging.
+  sess.close_generation(w, "disconnect")
+  assert(sess.tunnel_count() == 0, "close_generation must clear all tunnels")
+  assert(sess.wait_stream_tasks_drained(2500L), "all 8 tunnel pumps must drain promptly")
+  done_srv.store(1)
+  srv_th.join()
+}
+
+test "S5c: dial timeout and request cancellation abort stalled dial immediately" (w : World) {
+  let stop = AtomicInt::new(0)
+  let sc = s5c_make_full_scope(w)
+  let (sess, _) = s5c_make_session(stop, 1L, true)
+
+  comma_tls::test_stalled_port(fn(stalled_port) {
+    // 1. Short 1s timeout triggers Node-aligned "dial tcp ...: i/o timeout" and frees slot.
+    match execute_lan_tcp_dial(
+      w,
+      sc,
+      sess,
+      1L,
+      stop,
+      None,
+      "t-tmo",
+      json::JsonValue::JObj([
+        json::field("host", json::JsonValue::JStr("127.0.0.1")),
+        json::field("port", json::JsonValue::JInt(stalled_port.to_int64())),
+        json::field("timeout_seconds", json::JsonValue::JInt(1L)),
+      ]),
+    ) {
+      Err(e) =>
+      assert(
+        e.contains("dial tcp 127.0.0.1:" + stalled_port.to_string() + ": i/o timeout"),
+        "expected i/o timeout error, got: " + e,
+      )
+      Ok(_) => panic("stalled dial must time out")
+    }
+    assert(sess.tunnel_count() == 0, "timed-out dial must leave 0 tunnels")
+
+    // 2. RequestCancelRegistry aborts a 15s stalled dial immediately (< 1s).
+    let cancels = request_cancel_registry_new()
+    let c_copy = cancels
+    let cancel_job = fn() {
+      s5c_pause_ms(80L)
+      c_copy.cancel_all()
+    }
+    let cancel_th = match thread::start(move cancel_job) {
+      Ok(t) => t
+      Err(e) => panic("spawn cancel thread: " + e.to_string())
+    }
+    let t0 = proc::monotonic_ms(w)
+    match execute_lan_tcp_dial(
+      w,
+      sc,
+      sess,
+      1L,
+      stop,
+      Some(cancels),
+      "t-cancel",
+      json::JsonValue::JObj([
+        json::field("host", json::JsonValue::JStr("127.0.0.1")),
+        json::field("port", json::JsonValue::JInt(stalled_port.to_int64())),
+        json::field("timeout_seconds", json::JsonValue::JInt(15L)),
+      ]),
+    ) {
+      Err(_) => ()
+      Ok(_) => panic("cancelled dial must fail")
+    }
+    let elapsed = proc::monotonic_ms(w) - t0
+    cancel_th.join()
+    assert(elapsed < 4000L, "cancelled dial must abort promptly instead of waiting 15s; elapsed=" + elapsed.to_string())
+    assert(sess.tunnel_count() == 0, "cancelled dial must leave 0 tunnels")
+  })
+
+  sess.close_generation(w, "done")
+  assert(sess.wait_stream_tasks_drained(2000L), "drain after timeout/cancel")
+}
+
+test "S5c: device_access downgrade and reconnect generation isolation tear down tunnels cleanly" (w : World) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let eof_ch : Channel[Bool] = Channel::new(4)
+  let w_srv = w
+  let ch_eof = eof_ch
+  let srv_job = fn() {
+    let mut k = 0
+    while k < 4 {
+      let cfd = tcp_accept(w_srv, listen_fd)
+      if cfd < 0 {
+        break
+      }
+      let w_c = w_srv
+      let ch_c = ch_eof
+      let client_job = fn() {
+        let closed = s5c_wait_peer_eof(w_c, cfd)
+        tcp_close(w_c, cfd)
+        let _ = ch_c.send(closed)
+      }
+      match thread::start(move client_job) {
+        Ok(th) => th.detach()
+        Err(_) => tcp_close(w_srv, cfd)
+      }
+      k = k + 1
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn downgrade server: " + e.to_string())
+  }
+
+  let stop = AtomicInt::new(0)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let sc = init_runtime_scope_state(w, cfg)
+  let proc_table = process_table_new(stop)
+  let (sess, outbound) = s5c_make_session(stop, 1L, true)
+  let dial_params = json::JsonValue::JObj([
+    json::field("host", json::JsonValue::JStr("127.0.0.1")),
+    json::field("port", json::JsonValue::JInt(port.to_int64())),
+  ])
+
+  // Open 2 tunnels on generation 1.
+  let d1 = dispatch_request_with_stream(w, cfg, sc, proc_table, sess, 1L, stop, "dg-1", "lan_tcp_dial", dial_params)
+  assert(host_runtime::encode_message_json(d1.reply).contains("\"status\":\"connected\""), "dg-1 failed")
+  let d2 = dispatch_request_with_stream(w, cfg, sc, proc_table, sess, 1L, stop, "dg-2", "lan_tcp_dial", dial_params)
+  assert(host_runtime::encode_message_json(d2.reply).contains("\"status\":\"connected\""), "dg-2 failed")
+  assert(sess.tunnel_count() == 2, "expected 2 active tunnels")
+
+  // Downgrade device_access full -> read: must immediately abort both tunnels with "station scope restricted".
+  let down = dispatch_request_with_stream(
+    w,
+    cfg,
+    sc,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    "da-1",
+    "device_access",
+    json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("read"))]),
+  )
+  assert(host_runtime::encode_message_json(down.reply).contains("\"access\":\"read\""), "downgrade reply")
+  assert(sess.tunnel_count() == 0, "downgrade must clear all tunnels immediately")
+  let abort_frames = s5c_wait_outbound_frames(outbound, 2, 200)
+  assert(abort_frames.length() == 2, "expected 2 scope-restricted EOF frames, got " + abort_frames.length().to_string())
+  for f in abort_frames {
+    let (_, m) = s5c_decode_outbound_frame(f)
+    assert(msg_get_str(m, "error") == "station scope restricted", "scope abort error: " + msg_get_str(m, "error"))
+  }
+  assert(eof_ch.recv_timeout(3000L) == Ok(Some(true)), "peer 1 must see EOF on downgrade")
+  assert(eof_ch.recv_timeout(3000L) == Ok(Some(true)), "peer 2 must see EOF on downgrade")
+
+  // Restore full access, open tunnel on gen 1, then simulate reconnect to gen 2.
+  let up = dispatch_request_with_stream(
+    w,
+    cfg,
+    sc,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    "da-2",
+    "device_access",
+    json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("full"))]),
+  )
+  assert(host_runtime::encode_message_json(up.reply).contains("\"access\":\"full\""), "restore full reply")
+  let g1 = dispatch_request_with_stream(w, cfg, sc, proc_table, sess, 1L, stop, "re-1", "lan_tcp_dial", dial_params)
+  assert(host_runtime::encode_message_json(g1.reply).contains("\"status\":\"connected\""), "re-1 gen 1 failed")
+
+  // Disconnect gen 1: peer sees EOF, NO EOF frame emitted, pumps drain cleanly.
+  sess.close_generation(w, "connection replaced")
+  assert(sess.wait_stream_tasks_drained(2500L), "gen 1 tunnel must drain")
+  assert(eof_ch.recv_timeout(3000L) == Ok(Some(true)), "peer 3 must see EOF on disconnect")
+  assert(s5c_drain_outbound(outbound).length() == 0, "disconnect must not emit EOF notice")
+
+  // Open gen 2 with SAME tunnel id "re-1"; stale gen 1 EOF frame must NOT close gen 2's tunnel.
+  sess.open_generation(2L)
+  sess.set_connected(
+    2L,
+    true,
+    StatusIdentity::{
+      run_id: "run-s5c-2",
+      device_id: "dev-s5c",
+      connector_id: "conn-s5c",
+      owner_user_id: "usr-s5c",
+      generation: 2L,
+    },
+  )
+  let g2 = dispatch_request_with_stream(w, cfg, sc, proc_table, sess, 2L, stop, "re-1", "lan_tcp_dial", dial_params)
+  assert(host_runtime::encode_message_json(g2.reply).contains("\"status\":\"connected\""), "re-1 gen 2 failed")
+  assert(sess.tunnel_count() == 1, "gen 2 tunnel active")
+  let _ = sess.route_tunnel_frame(w, 1L, false, lan_tunnel_eof_message("re-1", ""))
+  assert(sess.tunnel_count() == 1, "stale gen 1 EOF must not close gen 2 tunnel")
+
+  sess.close_generation(w, "shutdown")
+  assert(sess.wait_stream_tasks_drained(2500L), "gen 2 tunnel must drain")
+  assert(eof_ch.recv_timeout(3000L) == Ok(Some(true)), "peer 4 must see EOF on shutdown")
+  srv_th.join()
+  proc_table.shutdown(w)
+}
+
+test "S5c: live WS connector E2E — reply precedes immediate server banner, 0x02 echo, downgrade, and shutdown" (w : World) {
+  // 1. Start a loopback TCP banner + echo server.
+  let tcp_listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(tcp_listen_fd >= 0, "tcp_listen echo failed")
+  let tcp_port = tcp_local_port(w, tcp_listen_fd)
+  let tcp_done_ch : Channel[Bool] = Channel::new(1)
+  let w_tcp = w
+  let ch_tcp = tcp_done_ch
+  let tcp_job = fn() {
+    let cfd = tcp_accept(w_tcp, tcp_listen_fd)
+    if cfd >= 0 {
+      // Immediately send banner upon accept to test reply-before-banner wire ordering!
+      let _ = s5c_write_all_blocking(w_tcp, cfd, "BANNER!".to_bytes())
+      let got = s5c_read_exact_blocking(w_tcp, cfd, 4)
+      if got.length() == 4 {
+        let _ = s5c_write_all_blocking(w_tcp, cfd, ("OK:" + got.to_string()).to_bytes())
+      }
+      let closed = s5c_wait_peer_eof(w_tcp, cfd)
+      tcp_close(w_tcp, cfd)
+      let _ = ch_tcp.send(closed)
+    }
+    tcp_close(w_tcp, tcp_listen_fd)
+  }
+  let tcp_th = match thread::start(move tcp_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn tcp echo: " + e.to_string())
+  }
+
+  // 2. Start a minimal loopback WS Salix mock verifying full wire contract.
+  let ws_listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(ws_listen_fd >= 0, "ws tcp_listen failed")
+  let ws_port = tcp_local_port(w, ws_listen_fd)
+  let ws_result_ch : Channel[String] = Channel::new(1)
+  let w_ws = w
+  let ch_ws = ws_result_ch
+  let target_tcp_port = tcp_port
+  let ws_job = fn() {
+    let cfd = tcp_accept(w_ws, ws_listen_fd)
+    if cfd < 0 {
+      let _ = ch_ws.send("accept failed")
+      tcp_close(w_ws, ws_listen_fd)
+      return
+    }
+    let _ = comma_tls::plain_set_read_timeout(cfd, 5000)
+    // Read HTTP upgrade request
+    let req_sb = StringBuilder::new()
+    while !req_sb.to_string().contains("\r\n\r\n") {
+      let part = tcp_read(w_ws, cfd, 4096)
+      if part == "" {
+        break
+      }
+      req_sb.write_string(part)
+    }
+    let req_txt = req_sb.to_string()
+    let mut sec_key = ""
+    for line in req_txt.split("\r\n") {
+      if ascii_lower(line).starts_with("sec-websocket-key:") {
+        sec_key = line.slice(18, line.length()).trim()
+      }
+    }
+    let accept_val = websocket::base64_encode(websocket::sha1((sec_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").to_bytes()))
+    let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+    accept_val +
+    "\r\n\r\n"
+    let _ = tcp_write(w_ws, cfd, upgrade)
+
+    let dec = websocket::Decoder::new(websocket::Role::Server, WS_MAX_MESSAGE_BYTES)
+    let read_ws_msg = fn() -> Option[websocket::Message] {
+      while true {
+        match dec.next_message() {
+          Ok(Some(m)) => return Some(m)
+          Err(_) => return None
+          Ok(None) => {
+            let raw = tcp_read(w_ws, cfd, 8192)
+            if raw == "" {
+              return None
+            }
+            dec.feed(raw.to_bytes())
+          }
+        }
+      }
+      None
+    }
+    let send_ws_text = fn(s : String) {
+      let wire = websocket::encode_message(websocket::Message::Text(s), None)
+      let _ = s5c_write_all_blocking(w_ws, cfd, wire)
+    }
+    let send_ws_bin = fn(b : Bytes) {
+      let wire = websocket::encode_message(websocket::Message::Binary(b), None)
+      let _ = s5c_write_all_blocking(w_ws, cfd, wire)
+    }
+
+    // Receive initial metadata and check honest declarations.
+    match read_ws_msg() {
+      Some(websocket::Message::Text(meta_txt)) => {
+        if !meta_txt.contains("\"lan_tcp_dial\"") {
+          let _ = ch_ws.send("metadata missing lan_tcp_dial: " + meta_txt)
+          tcp_close(w_ws, cfd)
+          tcp_close(w_ws, ws_listen_fd)
+          return
+        }
+      }
+      _ => {
+        let _ = ch_ws.send("expected initial metadata text frame")
+        tcp_close(w_ws, cfd)
+        tcp_close(w_ws, ws_listen_fd)
+        return
+      }
+    }
+
+    // Send connected with binary_streams=true.
+    send_ws_text(
+      "{\"type\":\"connected\",\"connector_run_id\":\"run-e2e\",\"device_id\":\"dev-e2e\",\"connector_id\":\"c-e2e\",\"owner_user_id\":\"usr-e2e\",\"connection_generation\":1,\"binary_streams\":true}",
+    )
+
+    // Send lan_tcp_dial request.
+    send_ws_text(
+      "{\"type\":\"request\",\"id\":\"e2e-t1\",\"method\":\"lan_tcp_dial\",\"params\":{\"host\":\"127.0.0.1\",\"port\":" +
+      target_tcp_port.to_string() +
+      "}}",
+    )
+
+    // FIRST frame MUST be the response(status:"connected"), STRICTLY BEFORE the banner binary frame!
+    match read_ws_msg() {
+      Some(websocket::Message::Text(rep_txt)) => {
+        if !rep_txt.contains("\"type\":\"response\"") || !rep_txt.contains("\"status\":\"connected\"") {
+          let _ = ch_ws.send("expected connected response first, got: " + rep_txt)
+          tcp_close(w_ws, cfd)
+          tcp_close(w_ws, ws_listen_fd)
+          return
+        }
+      }
+      Some(websocket::Message::Binary(_)) => {
+        let _ = ch_ws.send("protocol ordering violation: binary banner arrived before connected response!")
+        tcp_close(w_ws, cfd)
+        tcp_close(w_ws, ws_listen_fd)
+        return
+      }
+      _ => {
+        let _ = ch_ws.send("closed before connected response")
+        tcp_close(w_ws, cfd)
+        tcp_close(w_ws, ws_listen_fd)
+        return
+      }
+    }
+
+    // Next frame MUST be 0x02 binary banner "BANNER!".
+    match read_ws_msg() {
+      Some(websocket::Message::Binary(bin)) =>
+      match host_runtime::decode_binary(bin) {
+        host_runtime::BinaryDecodeResult::Stream(m) => {
+          let payload = match m.stream {
+            Option::Some(st) =>
+            match host_runtime::stream_bytes(st) {
+              Ok(b) => b.to_string()
+              Err(_) => ""
+            }
+            Option::None => ""
+          }
+          if payload != "BANNER!" {
+            let _ = ch_ws.send("banner payload mismatch: " + payload)
+            tcp_close(w_ws, cfd)
+            tcp_close(w_ws, ws_listen_fd)
+            return
+          }
+        }
+        _ => {
+          let _ = ch_ws.send("banner binary decode failed")
+          tcp_close(w_ws, cfd)
+          tcp_close(w_ws, ws_listen_fd)
+          return
+        }
+      }
+      _ => {
+        let _ = ch_ws.send("expected binary banner frame")
+        tcp_close(w_ws, cfd)
+        tcp_close(w_ws, ws_listen_fd)
+        return
+      }
+    }
+
+    // Send 0x02 binary payload "ping" -> expect tcp_ack(4) and binary "OK:ping".
+    match host_runtime::binary_stream_frame(lan_tunnel_data_message("e2e-t1", "ping".to_bytes())) {
+      Option::Some(b) => send_ws_bin(b)
+      Option::None => ()
+    }
+    let mut got_ack = false
+    let mut got_echo = false
+    let mut steps = 0
+    while (!got_ack || !got_echo) && steps < 10 {
+      steps = steps + 1
+      match read_ws_msg() {
+        Some(websocket::Message::Text(txt)) => {
+          if txt.contains("\"channel\":\"tcp_ack\"") && txt.contains("\"seq\":4") {
+            got_ack = true
+          }
+        }
+        Some(websocket::Message::Binary(bin)) =>
+        match host_runtime::decode_binary(bin) {
+          host_runtime::BinaryDecodeResult::Stream(m) =>
+          match m.stream {
+            Option::Some(st) =>
+            match host_runtime::stream_bytes(st) {
+              Ok(b) if b.to_string() == "OK:ping" => got_echo = true
+              _ => ()
+            }
+            Option::None => ()
+          }
+          _ => ()
+        }
+        _ => break
+      }
+    }
+    if !got_ack || !got_echo {
+      let _ = ch_ws.send("missing ack or echo: ack=" + got_ack.to_string() + " echo=" + got_echo.to_string())
+      tcp_close(w_ws, cfd)
+      tcp_close(w_ws, ws_listen_fd)
+      return
+    }
+
+    // Downgrade device_access to "read" -> expect tcp EOF ("station scope restricted") + metadata + response.
+    send_ws_text("{\"type\":\"request\",\"id\":\"e2e-da\",\"method\":\"device_access\",\"params\":{\"access\":\"read\"}}")
+    let mut saw_scope_eof = false
+    let mut saw_da_reply = false
+    let mut dsteps = 0
+    while (!saw_scope_eof || !saw_da_reply) && dsteps < 10 {
+      dsteps = dsteps + 1
+      match read_ws_msg() {
+        Some(websocket::Message::Text(txt)) => {
+          if txt.contains("\"id\":\"e2e-t1\"") && txt.contains("\"eof\":true") && txt.contains("station scope restricted") {
+            saw_scope_eof = true
+          } else if txt.contains("\"id\":\"e2e-da\"") && txt.contains("\"type\":\"response\"") {
+            saw_da_reply = true
+          }
+        }
+        _ => break
+      }
+    }
+    if !saw_scope_eof || !saw_da_reply {
+      let _ = ch_ws.send("downgrade check failed: eof=" + saw_scope_eof.to_string() + " reply=" + saw_da_reply.to_string())
+    } else {
+      let _ = ch_ws.send("OK")
+    }
+    tcp_close(w_ws, cfd)
+    tcp_close(w_ws, ws_listen_fd)
+  }
+  let ws_th = match thread::start(move ws_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn ws server: " + e.to_string())
+  }
+
+  let tmp_dir = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s5c-e2e-") {
+    Ok(d) => d
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:" + ws_port.to_string(),
+    token: "tok-s5c-e2e",
+    name: "s5c-e2e",
+    root: tmp_dir,
+    status_path: fs::join(tmp_dir, "status.json"),
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    reconnect: false,
+  }
+  let stop = AtomicInt::new(0)
+  let wakers = waker_registry_new()
+  let w_conn = w
+  let stop_conn = stop
+  let wakers_conn = wakers
+  let conn_job = fn() {
+    let _ = run_connector_instance(w_conn, cfg, stop_conn, wakers_conn)
+  }
+  let conn_th = match thread::start(move conn_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn connector: " + e.to_string())
+  }
+
+  let ws_outcome = match ws_result_ch.recv_timeout(8000L) {
+    Ok(Some(s)) => s
+    _ => "timeout waiting for ws e2e"
+  }
+  stop.store(1)
+  wakers.wake_all()
+  conn_th.join()
+  ws_th.join()
+  tcp_th.join()
+  let _ = fs::remove_all(w, tmp_dir)
+
+  assert(ws_outcome == "OK", "live WS E2E failed: " + ws_outcome)
+  assert(tcp_done_ch.recv_timeout(2000L) == Ok(Some(true)), "TCP peer must observe close on downgrade")
+}
+
+fn s5c_build_slow_allowed_hosts(n : Int, tail_ip : String) -> json::JsonValue {
+  let arr : Array[json::JsonValue] = []
+  let mut i = 0
+  while i < n {
+    arr.push(json::JsonValue::JStr("localhost"))
+    i = i + 1
+  }
+  arr.push(json::JsonValue::JStr(tail_ip))
+  json::JsonValue::JArr(arr)
+}
+
+fn s5c_wait_tunnel_count(sess : StreamSession, expected : Int, max_ms : Int64) -> Bool {
+  let mut waited = 0L
+  while waited < max_ms {
+    if sess.tunnel_count() == expected {
+      return true
+    }
+    s5c_pause_ms(2L)
+    waited = waited + 2L
+  }
+  sess.tunnel_count() == expected
+}
+
+test "S5c P1-1: pending reservation during allowed_hosts lookup is revoked by EOF, read->full, and blocks same-id" (
+  w : World,
+) {
+  let stop = AtomicInt::new(0)
+  let sc = s5c_make_full_scope(w)
+  let (sess, outbound) = s5c_make_session(stop, 1L, true)
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let listen_port = tcp_local_port(w, listen_fd)
+  let _ = tcp_set_nonblock(w, listen_fd, true)
+
+  // Use host="127.0.0.2" with allowed_hosts=["localhost" x 2500, "127.0.0.2"] so lookup
+  // genuinely iterates through all "localhost" DNS resolutions before reaching the match
+  // (127.0.0.2 is a valid LAN loopback address on all OSes and does not equal localhost's 127.0.0.1/::1).
+
+  // 1. Salix EOF during allowed_hosts lookup cancels the pending reservation before TCP connect.
+  let res_eof_ch : Channel[String] = Channel::new(1)
+  let w1 = w
+  let sc1 = sc
+  let sess1 = sess
+  let stop1 = stop
+  let port1 = listen_port
+  let ch1 = res_eof_ch
+  let job1 = fn() {
+    let p1 = json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.2")),
+      json::field("port", json::JsonValue::JInt(port1.to_int64())),
+      json::field("allowed_hosts", s5c_build_slow_allowed_hosts(2500, "127.0.0.2")),
+      json::field("timeout_seconds", json::JsonValue::JInt(5L)),
+    ])
+    let out = match execute_lan_tcp_dial(w1, sc1, sess1, 1L, stop1, None, "p11-eof", p1) {
+      Ok(_) => "OK"
+      Err(e) => "ERR:" + e
+    }
+    let _ = ch1.send(out)
+  }
+  let th1 = match thread::start(move job1) {
+    Ok(t) => t
+    Err(e) => panic("spawn p11-eof: " + e.to_string())
+  }
+  assert(s5c_wait_tunnel_count(sess, 1, 2000L), "p11-eof must reserve tunnel slot before lookup")
+  let _ = sess.route_tunnel_frame(w, 1L, false, lan_tunnel_eof_message("p11-eof", ""))
+  let r1 = match res_eof_ch.recv_timeout(4000L) {
+    Ok(Some(r)) => r
+    _ => panic("p11-eof dial did not abort promptly")
+  }
+  th1.join()
+  assert(
+    r1.contains("tunnel closed before the connection opened"),
+    "expected closed-before-open on EOF cancel, got: " + r1,
+  )
+  assert(sess.tunnel_count() == 0, "p11-eof must release slot")
+  assert(tcp_accept(w, listen_fd) < 0, "p11-eof must not dial TCP peer")
+
+  // 2. Downgrade read -> immediate restore full during lookup still revokes the pending dial.
+  let res_rf_ch : Channel[String] = Channel::new(1)
+  let w2 = w
+  let sc2 = sc
+  let sess2 = sess
+  let stop2 = stop
+  let port2 = listen_port
+  let ch2 = res_rf_ch
+  let job2 = fn() {
+    let p2 = json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.2")),
+      json::field("port", json::JsonValue::JInt(port2.to_int64())),
+      json::field("allowed_hosts", s5c_build_slow_allowed_hosts(2500, "127.0.0.2")),
+      json::field("timeout_seconds", json::JsonValue::JInt(5L)),
+    ])
+    let out = match execute_lan_tcp_dial(w2, sc2, sess2, 1L, stop2, None, "p11-rf", p2) {
+      Ok(_) => "OK"
+      Err(e) => "ERR:" + e
+    }
+    let _ = ch2.send(out)
+  }
+  let th2 = match thread::start(move job2) {
+    Ok(t) => t
+    Err(e) => panic("spawn p11-rf: " + e.to_string())
+  }
+  assert(s5c_wait_tunnel_count(sess, 1, 2000L), "p11-rf must reserve tunnel slot before lookup")
+  let _ = sc.apply_access_level(AccessLevel::Read)
+  sess.abort_pending_writes_for_scope(w, SCOPE_ABORT_WRITE_REASON)
+  let _ = sc.apply_access_level(AccessLevel::Full)
+  let r2 = match res_rf_ch.recv_timeout(4000L) {
+    Ok(Some(r)) => r
+    _ => panic("p11-rf dial did not abort promptly")
+  }
+  th2.join()
+  assert(
+    r2.contains("tunnel closed before the connection opened") || r2.contains("local_file_read"),
+    "expected revocation error on read->full, got: " + r2,
+  )
+  assert(sess.tunnel_count() == 0, "p11-rf must release slot")
+  assert(tcp_accept(w, listen_fd) < 0, "p11-rf must not dial TCP peer")
+  let rf_frames = s5c_drain_outbound(outbound)
+  let mut saw_rf_eof = false
+  for f in rf_frames {
+    if f.text.contains("\"id\":\"p11-rf\"") && f.text.contains("\"eof\":true") {
+      saw_rf_eof = true
+    }
+  }
+  assert(saw_rf_eof, "scope downgrade must emit EOF for pending lookup tunnel")
+
+  // 3. Same-ID concurrent dial during lookup is rejected with "tunnel already exists".
+  let res_dup_ch : Channel[String] = Channel::new(1)
+  let w3 = w
+  let sc3 = sc
+  let sess3 = sess
+  let stop3 = stop
+  let port3 = listen_port
+  let ch3 = res_dup_ch
+  let job3 = fn() {
+    let p3 = json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.2")),
+      json::field("port", json::JsonValue::JInt(port3.to_int64())),
+      json::field("allowed_hosts", s5c_build_slow_allowed_hosts(2500, "127.0.0.2")),
+      json::field("timeout_seconds", json::JsonValue::JInt(5L)),
+    ])
+    let out = match execute_lan_tcp_dial(w3, sc3, sess3, 1L, stop3, None, "p11-dup", p3) {
+      Ok(_) => "OK"
+      Err(e) => "ERR:" + e
+    }
+    let _ = ch3.send(out)
+  }
+  let th3 = match thread::start(move job3) {
+    Ok(t) => t
+    Err(e) => panic("spawn p11-dup: " + e.to_string())
+  }
+  assert(s5c_wait_tunnel_count(sess, 1, 2000L), "p11-dup must reserve tunnel slot before lookup")
+  match execute_lan_tcp_dial(
+    w,
+    sc,
+    sess,
+    1L,
+    stop,
+    None,
+    "p11-dup",
+    json::JsonValue::JObj([
+      json::field("host", json::JsonValue::JStr("127.0.0.1")),
+      json::field("port", json::JsonValue::JInt(listen_port.to_int64())),
+    ]),
+  ) {
+    Err(e) => assert(e.contains("tunnel already exists"), "expected duplicate error, got: " + e)
+    Ok(_) => panic("duplicate dial during pending lookup must be rejected")
+  }
+  let _ = sess.route_tunnel_frame(w, 1L, false, lan_tunnel_eof_message("p11-dup", ""))
+  let _ = res_dup_ch.recv_timeout(4000L)
+  th3.join()
+  assert(sess.tunnel_count() == 0, "p11-dup must leave 0 tunnels")
+
+  tcp_close(w, listen_fd)
+  sess.close_generation(w, "done")
+  assert(sess.wait_stream_tasks_drained(2000L), "p11 pumps drained")
+}
+
+test "S5c P1-2: duplicate-ID error reply never arms original tunnel read pump" (w : World) {
+  let stop = AtomicInt::new(0)
+  let sc = s5c_make_full_scope(w)
+  let proc_table = process_table_new(stop)
+  let (sess, outbound) = s5c_make_session(stop, 1L, true)
+  sess.set_defer_tunnel_reads(true)
+
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let listen_port = tcp_local_port(w, listen_fd)
+  let w_srv = w
+  let srv_done : Channel[Bool] = Channel::new(1)
+  let srv_job = fn() {
+    let cfd = tcp_accept(w_srv, listen_fd)
+    if cfd >= 0 {
+      let _ = s5c_write_all_blocking(w_srv, cfd, "BANNER".to_bytes())
+      let _ = tcp_read(w_srv, cfd, 16)
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+    let _ = srv_done.send(true)
+  }
+  let srv_th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn banner server: " + e.to_string())
+  }
+
+  let dial_params = json::JsonValue::JObj([
+    json::field("host", json::JsonValue::JStr("127.0.0.1")),
+    json::field("port", json::JsonValue::JInt(listen_port.to_int64())),
+  ])
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+
+  // 1. First dial succeeds and returns exact tunnel token, with reads deferred.
+  let out1 = dispatch_request_with_stream_and_cancel(
+    w,
+    cfg,
+    sc,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    None,
+    "p12-dup",
+    "lan_tcp_dial",
+    dial_params,
+  )
+  let tok1 = match out1.dial_tunnel_token {
+    Some(tok) => tok
+    None => panic("successful lan_tcp_dial must return Some(tunnel_token)")
+  }
+
+  // 2. Duplicate dial on same ID returns error with dial_tunnel_token == None.
+  let out_dup = dispatch_request_with_stream_and_cancel(
+    w,
+    cfg,
+    sc,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    None,
+    "p12-dup",
+    "lan_tcp_dial",
+    dial_params,
+  )
+  assert(out_dup.dial_tunnel_token is None, "duplicate-ID error must carry dial_tunnel_token = None")
+  assert(
+    msg_get_str(out_dup.reply, "error").contains("tunnel already exists"),
+    "duplicate dial must report tunnel already exists",
+  )
+
+  // 3. Wrong token on on_dial_reply_enqueued_token neither arms nor closes tunnel 1.
+  sess.tunnels.on_dial_reply_enqueued_token(w, sess, 1L, "p12-dup", tok1 + 99UL, true)
+  sess.tunnels.on_dial_reply_enqueued_token(w, sess, 1L, "p12-dup", tok1 + 99UL, false)
+  s5c_pause_ms(60L)
+  let early = s5c_drain_outbound(outbound)
+  assert(early.length() == 0, "BANNER must NOT be emitted before exact token arms read pump")
+
+  // 4. Exact token arms tunnel 1 and BANNER arrives cleanly.
+  sess.tunnels.on_dial_reply_enqueued_token(w, sess, 1L, "p12-dup", tok1, true)
+  let frames = s5c_wait_outbound_frames(outbound, 1, 200)
+  assert(frames.length() >= 1, "BANNER must arrive once exact token arms read pump")
+  let (_, m) = s5c_decode_outbound_frame(frames[0])
+  match m.stream {
+    Option::Some(st) =>
+    match st.data {
+      host_runtime::StreamData::RawBytes(b) =>
+      assert(b.to_string() == "BANNER", "expected BANNER payload, got: " + b.to_string())
+      _ => panic("expected binary BANNER frame")
+    }
+    Option::None => panic("expected stream payload")
+  }
+
+  let _ = sess.route_tunnel_frame(w, 1L, false, lan_tunnel_eof_message("p12-dup", ""))
+  assert(sess.wait_stream_tasks_drained(2000L), "p12 pump drained")
+  let _ = srv_done.recv_timeout(2000L)
+  srv_th.join()
+  sess.close_generation(w, "done")
+}
+
+test "S5c P1-3: no tcp data or ack emitted after EOF on scope downgrade or invalid frame" (w : World) {
+  let stop = AtomicInt::new(0)
+  let payload = Bytes::new(LAN_TUNNEL_WINDOW)
+  let mut pi = 0
+  while pi < payload.length() {
+    payload[pi] = 89.to_byte()
+    pi = pi + 1
+  }
+  let payload_imm = payload.to_imm()
+
+  // Test all 4 combinations: (binary=false/true) x (mode=scope/invalid-frame), 4 rounds each.
+  let modes : Array[(Bool, Bool)] = [(false, true), (false, false), (true, true), (true, false)]
+  for pair in modes {
+    let bin_mode = pair.0
+    let scope_mode = pair.1
+    let mut round = 0
+    while round < 4 {
+      let sc = s5c_make_full_scope(w)
+      let (sess, outbound) = s5c_make_session(stop, 1L, bin_mode)
+      let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+      assert(listen_fd >= 0, "tcp_listen failed")
+      let listen_port = tcp_local_port(w, listen_fd)
+      let w_srv = w
+      let p_imm = payload_imm
+      let srv_done : Channel[Bool] = Channel::new(1)
+      let srv_job = fn() {
+        let cfd = tcp_accept(w_srv, listen_fd)
+        if cfd >= 0 {
+          let _ = s5c_write_all_blocking(w_srv, cfd, p_imm.to_bytes())
+          tcp_close(w_srv, cfd)
+        }
+        tcp_close(w_srv, listen_fd)
+        let _ = srv_done.send(true)
+      }
+      let srv_th = match thread::start(move srv_job) {
+        Ok(t) => t
+        Err(e) => panic("spawn p13 server: " + e.to_string())
+      }
+
+      let tid = "p13-" + round.to_string()
+      match execute_lan_tcp_dial(
+        w,
+        sc,
+        sess,
+        1L,
+        stop,
+        None,
+        tid,
+        json::JsonValue::JObj([
+          json::field("host", json::JsonValue::JStr("127.0.0.1")),
+          json::field("port", json::JsonValue::JInt(listen_port.to_int64())),
+        ]),
+      ) {
+        Ok(_) => ()
+        Err(e) => panic("p13 dial failed: " + e)
+      }
+
+      // Wait until at least one data frame has been enqueued by the active pump.
+      let mut waited = 0L
+      while waited < 2000L {
+        let cur_len = outbound.with_lock(fn(q) { q.length() })
+        if cur_len > 0 {
+          break
+        }
+        s5c_pause_ms(2L)
+        waited = waited + 2L
+      }
+
+      if scope_mode {
+        let _ = sc.apply_access_level(AccessLevel::Read)
+        sess.abort_pending_writes_for_scope(w, SCOPE_ABORT_WRITE_REASON)
+        outbound.with_lock(fn(q) {
+          q.push(
+            OutboundFrame::{
+              conn_gen: 1L,
+              text: "{\"type\":\"response\",\"id\":\"sentinel-read\"}",
+              binary: None,
+              metadata_scope: None,
+              metadata_access: None,
+              metadata_version: None,
+              task_lease: 0,
+              metadata_task_models: None,
+            },
+          )
+        })
+      } else {
+        let bad_b64 = host_runtime::connector_message(
+          [
+            json::field("id", json::JsonValue::JStr(tid)),
+            json::field("type", json::JsonValue::JStr("stream")),
+          ],
+          Option::Some(
+            host_runtime::StreamPayload::{
+              channel: Option::Some(LAN_TUNNEL_CHANNEL),
+              data: host_runtime::StreamData::Text("YR=="),
+              eof: Option::None,
+              seq: host_runtime::StreamSeq::Absent,
+              extra: [],
+            },
+          ),
+        )
+        let _ = sess.route_tunnel_frame(w, 1L, false, bad_b64)
+      }
+
+      assert(sess.wait_stream_tasks_drained(3000L), "p13 pump must drain promptly")
+      let _ = srv_done.recv_timeout(2000L)
+      srv_th.join()
+
+      let all_frames = s5c_drain_outbound(outbound)
+      let mut saw_eof = false
+      let mut eof_count = 0
+      let mut saw_sentinel = false
+      for f in all_frames {
+        if f.text.contains("\"sentinel-read\"") {
+          assert(saw_eof, "EOF must precede device_access=read response sentinel")
+          saw_sentinel = true
+          continue
+        }
+        let (_, m) = s5c_decode_outbound_frame(f)
+        if msg_get_str(m, "id") == tid {
+          match m.stream {
+            Option::Some(st) => {
+              let is_eof = match st.eof {
+                Option::Some(b) => b
+                Option::None => false
+              }
+              if is_eof {
+                eof_count = eof_count + 1
+                saw_eof = true
+              } else {
+                assert(!saw_eof, "no tcp data/ack frame may follow EOF")
+                assert(!saw_sentinel, "no tcp data/ack frame may follow device_access=read sentinel")
+              }
+            }
+            Option::None => ()
+          }
+        }
+      }
+      assert(eof_count == 1, "expected exactly 1 EOF frame, got: " + eof_count.to_string())
+      if scope_mode {
+        assert(saw_sentinel, "expected sentinel frame")
+      }
+      sess.close_generation(w, "done")
+      round = round + 1
+    }
+  }
+}
+
+test "S5c P1-1 v3: pre-reserved slot catches early tcp.eof and back-to-back duplicate before worker runs" (
+  w : World,
+) {
+  let stop = AtomicInt::new(0)
+  let sc = s5c_make_full_scope(w)
+  let proc_table = process_table_new(stop)
+  let (sess, _) = s5c_make_session(stop, 1L, true)
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let listen_port = tcp_local_port(w, listen_fd)
+  let _ = tcp_set_nonblock(w, listen_fd, true)
+
+  let slow_params = json::JsonValue::JObj([
+    json::field("host", json::JsonValue::JStr("127.0.0.1")),
+    json::field("port", json::JsonValue::JInt(listen_port.to_int64())),
+    json::field("allowed_hosts", s5c_build_slow_allowed_hosts(1700, "127.0.0.1")),
+    json::field("timeout_seconds", json::JsonValue::JInt(5L)),
+  ])
+  let fast_params = json::JsonValue::JObj([
+    json::field("host", json::JsonValue::JStr("127.0.0.1")),
+    json::field("port", json::JsonValue::JInt(listen_port.to_int64())),
+  ])
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+
+  // 1. Pre-reserve synchronously on WS receive loop, then receive early tcp.eof BEFORE worker runs.
+  let pre1 = match pre_reserve_lan_tcp_dial(sc, sess, 1L, "v3-early", slow_params) {
+    LanTunnelPreReserve::Reserved(t, ep) => (t, ep)
+    _ => panic("expected Reserved for v3-early")
+  }
+  assert(sess.tunnel_count() == 1, "pre-reserve must register slot immediately")
+  // Back-to-back duplicate on the same ID is rejected synchronously before either worker runs.
+  match pre_reserve_lan_tcp_dial(sc, sess, 1L, "v3-early", fast_params) {
+    LanTunnelPreReserve::Rejected(e) =>
+    assert(e == "tunnel already exists", "expected duplicate rejection, got: " + e)
+    _ => panic("back-to-back same-ID pre-reserve must be rejected immediately")
+  }
+  // Early tcp.eof arrives in the queue window BEFORE worker executes.
+  let _ = sess.route_tunnel_frame(w, 1L, false, lan_tunnel_eof_message("v3-early", ""))
+  assert(pre1.0.is_closed(), "early tcp.eof must mark pre-reserved tunnel closed immediately")
+  assert(sess.tunnel_count() == 0, "early tcp.eof must remove pre-reserved tunnel immediately")
+
+  // Worker now runs with inherited pre-reserved tunnel and aborts cleanly without dialing TCP.
+  let out1 = dispatch_request_with_stream_and_cancel_and_prereserved(
+    w,
+    cfg,
+    sc,
+    proc_table,
+    sess,
+    1L,
+    stop,
+    None,
+    "v3-early",
+    "lan_tcp_dial",
+    slow_params,
+    Some(pre1),
+  )
+  assert(out1.dial_tunnel_token is None, "cancelled pre-reserved dial must return token = None")
+  assert(
+    msg_get_str(out1.reply, "error").contains("tunnel closed before the connection opened"),
+    "expected closed-before-open error, got: " + msg_get_str(out1.reply, "error"),
+  )
+  assert(tcp_accept(w, listen_fd) < 0, "cancelled pre-reserved dial must NEVER touch TCP socket")
+
+  // 2. Same ID is immediately reusable after early-EOF cancellation.
+  let pre2 = match pre_reserve_lan_tcp_dial(sc, sess, 1L, "v3-early", fast_params) {
+    LanTunnelPreReserve::Reserved(t, ep) => (t, ep)
+    _ => panic("ID must be reusable after early-EOF cancellation")
+  }
+  release_prereserved_tunnel(sess, pre2.0)
+  assert(sess.tunnel_count() == 0, "release_prereserved_tunnel must free slot")
+
+  // 3. Invalid params skip pre-reservation without occupying a slot.
+  match pre_reserve_lan_tcp_dial(
+    sc,
+    sess,
+    1L,
+    "v3-bad",
+    json::JsonValue::JObj([json::field("host", json::JsonValue::JStr("127.0.0.1")), json::field("port", json::JsonValue::JInt(0L))]),
+  ) {
+    LanTunnelPreReserve::Skip => ()
+    _ => panic("invalid port must skip pre-reservation")
+  }
+  assert(sess.tunnel_count() == 0, "skipped pre-reserve must not occupy a slot")
+
+  tcp_close(w, listen_fd)
+  sess.close_generation(w, "done")
+}

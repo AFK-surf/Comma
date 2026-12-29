@@ -70,7 +70,10 @@ function issueLabel(
     case "insufficient_credits":
       if (detail?.exhaustionScope === "team_member_cap")
         return messages.billing_team_member_cap_title();
-      if (detail?.exhaustionScope === "team_pool_exhausted")
+      if (
+        detail?.exhaustionScope === "team_pool_exhausted" ||
+        detail?.exhaustionScope === "org_spend_cap_exceeded"
+      )
         return messages.billing_team_pool_exhausted_title();
       return messages.chat_insufficient_credits();
     case "provider_quota_exhausted":

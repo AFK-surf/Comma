@@ -50,7 +50,7 @@ fn Rts::answer(self : Rts, latest : String, older : Option[String]) -> Unit {
   match older {
     Some(page) => {
       for id in self.waits {
-        h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], ("{\"entries\":[" + page + "]}").to_bytes()))
+        h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":150,\"entries\":[" + page + "]}").to_bytes()))
       }
       self.waits.clear()
     }

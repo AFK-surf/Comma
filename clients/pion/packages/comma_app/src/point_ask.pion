@@ -51,8 +51,28 @@ fn PointAskUiState::with_said(self : PointAskUiState, said : PointSaid) -> Array
 ///|
 /// The next question sent (point-to-ask.ts `submit`): it joins what was said before, which stays, and an answer to it is
 /// waited for. What was filled back is told no more.
-pub fn PointAskUiState::asks(self : PointAskUiState, text : String) -> PointAskUiState {
-  let said = PointSaid::{ id: "ask-" + self.messages.length().to_string(), mine: true, text }
+pub fn PointAskUiState::asks(self : PointAskUiState, text : String, id~ : String = "") -> PointAskUiState {
+  let ui_id = if id != "" {
+    id
+  } else {
+    let mut n = 0
+    for m in self.messages { if m.mine { n += 1 } }
+    let mut cand = "ask-" + n.to_string()
+    let mut taken = true
+    while taken {
+      taken = false
+      for m in self.messages {
+        if m.id == cand {
+          taken = true
+          n += 1
+          cand = "ask-" + n.to_string()
+          break
+        }
+      }
+    }
+    cand
+  }
+  let said = PointSaid::{ id: ui_id, mine: true, text }
   PointAskUiState::{ ..self, messages: self.with_said(said), awaiting: true, mixed_pending: false, failed: false, draft_text: "",
     activity_summary: None, notice: None, fill_back_msg_id: "", fill_back_status: "", fill_back_error: "" }
 }
@@ -90,25 +110,25 @@ pub fn PointAskUiState::last_answer(self : PointAskUiState) -> String {
 /// Shared Point-to-Ask `bundleId` -> brand key resolver (1:1 with `PointToAskSurface.tsx` `resolvePointToAskAppKey`).
 pub fn resolve_point_to_ask_app_key(bundle_id : String, app_name : String) -> String {
   match bundle_id {
-    "com.tinyspeck.slackmacgap" => "slack"
-    "com.github.GitHubClient" => "github"
-    "com.linear" => "linear"
-    "notion.id" => "notion"
-    "com.electron.lark" => "lark"
-    "com.bytedance.macos.feishu" => "feishu"
-    "ru.keepcoder.Telegram" => "telegram"
-    "com.tencent.xinWeChat" => "wechat"
-    "org.whispersystems.signal-desktop" => "signal"
+    "com.tinyspeck.slackmacgap" | "win.slack" => "slack"
+    "com.github.GitHubClient" | "win.githubdesktop" => "github"
+    "com.linear" | "win.linear" => "linear"
+    "notion.id" | "win.notion" => "notion"
+    "com.electron.lark" | "win.lark" => "lark"
+    "com.bytedance.macos.feishu" | "win.feishu" => "feishu"
+    "ru.keepcoder.Telegram" | "win.telegram" => "telegram"
+    "com.tencent.xinWeChat" | "win.wechat" | "win.weixin" => "wechat"
+    "org.whispersystems.signal-desktop" | "win.signal" => "signal"
     "com.apple.MobileSMS" | "com.apple.iChat" => "imessage"
-    "com.microsoft.Outlook" => "outlook"
-    "com.google.Chrome" => "chrome"
+    "com.microsoft.Outlook" | "win.olk" | "win.outlook" => "outlook"
+    "com.google.Chrome" | "win.chrome" => "chrome"
     "com.apple.Safari" => "safari"
-    "org.mozilla.firefox" => "firefox"
-    "com.figma.Desktop" => "figma"
-    "com.hnc.Discord" => "discord"
+    "org.mozilla.firefox" | "win.firefox" => "firefox"
+    "com.figma.Desktop" | "win.figma" => "figma"
+    "com.hnc.Discord" | "win.discord" => "discord"
     "com.apple.Notes" => "notes"
     "com.apple.mail" => "mail"
-    "com.microsoft.VSCode" => "vscode"
+    "com.microsoft.VSCode" | "win.code" | "win.code-insiders" => "vscode"
     _ =>
       if bundle_id.starts_with("com.larksuite.") {
         "lark"
@@ -1094,7 +1114,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     let body = content.box(fn(v) { let _ = v.padding(.Is((0.0,gap,0.0,gap))).gap(.Is(gap)).alpha(.By(fn() { c.words() })) })
     let show_thinking = fn() {
       let s = state.get()
-      s.awaiting && s.draft_text == ""
+      s.draft_text == "" && (s.awaiting || s.mixed_pending || s.activity_summary.is_some())
     }
     // (told to every answer, only as a question is asked, answered or filled back)
     let acts = signals::broadcast_computed(fn(_) -> PointActs { state.get().acts() })
@@ -1209,7 +1229,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
         let waited : signals::Ref[Bool] = signals::ref_new(false)
         port.reacts(fn() {
           let s = state.get()
-          (s.messages.length(), s.draft_text, s.activity_summary, s.awaiting, s.failed)
+          (s.messages.length(), s.draft_text, s.activity_summary, s.awaiting, s.failed, s.mixed_pending)
         }, fn(at) {
           let asks = at.3 && !waited.v
           waited.v = at.3

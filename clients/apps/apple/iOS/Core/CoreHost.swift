@@ -39,6 +39,10 @@ final class CoreHost: CoreHostOps, @unchecked Sendable {
     private static let leaseUnavailable = Data(#"{"error":{"code":"session_product_lease_unavailable"}}"#.utf8)
     /// The most of a file one `localFiles.read` gives: the core reads a station's part (4 MB) at a time.
     private static let maxLocalPart = 16 * 1024 * 1024
+    /// Defense-in-depth cap for direct `media.fetch` responses (core requests at most 10 MB + 1 byte).
+    private static let maxMediaBytes = 16 * 1024 * 1024
+    private static let mediaRequestHeaders: Set<String> = ["range"]
+    private static let mediaTooLargeError = "media_too_large"
 
     let custody: SessionCustody
     let downloads: HostDownloads
@@ -92,7 +96,7 @@ final class CoreHost: CoreHostOps, @unchecked Sendable {
     func startConfig() -> [String: Any] {
         var config: [String: Any] = ["platform": "ios", "apiOrigin": custody.audience, "resumed": custody.resume(),
                                      "uploadsLocalFiles": localFiles != nil, "readsLocalFiles": localFiles != nil,
-                                     "sellsInStore": store != nil]
+                                     "readsMediaUrls": true, "sellsInStore": store != nil]
         // The app's version, as the core's requests report it.
         if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String { config["version"] = version }
         return config
@@ -176,6 +180,7 @@ final class CoreHost: CoreHostOps, @unchecked Sendable {
                 if !Task.isCancelled { reply.ok(value) }
             }
         case "fetch": run(id, reply, box) { input in try await self.product(id, input, bytes, reply, stream: false) }
+        case "media.fetch": run(id, reply, box) { input in try await self.mediaFetch(id, input, reply) }
         case "localFiles.read": run(id, reply, box) { input in try self.readLocal(input, reply) }
         case "stream.open": run(id, reply, box) { input in try await self.product(id, input, bytes, reply, stream: true) }
         case "stream.read":
@@ -191,6 +196,7 @@ final class CoreHost: CoreHostOps, @unchecked Sendable {
             reply.ok()
         case "auth.fetch": run(id, reply, box) { input in try await self.auth(id, input, bytes, reply) }
         case "download.open": run(id, reply, box) { input in try await self.download(id, input, bytes, reply) }
+        case "download.openUrl": run(id, reply, box) { input in try await self.downloadUrl(id, input, reply) }
         case "download.step":
             let download = (input["id"] as? NSNumber)?.intValue ?? 0
             run(id, reply, box) { input in
@@ -366,6 +372,10 @@ final class CoreHost: CoreHostOps, @unchecked Sendable {
             throw error
         }
         untrack(id)
+        if Task.isCancelled {
+            stream.cancel()
+            throw CancellationError()
+        }
         if head.status >= 500 { networkFailure(head.status) }
         if head.status == 401 { unauthorized(leased) }
         guard head.status == 200, custody.isCurrent(leased) else {
@@ -380,7 +390,139 @@ final class CoreHost: CoreHostOps, @unchecked Sendable {
             stream.cancel()
             throw error
         }
-        lock.withLock { downloadLeases[download] = leased }
+        let registered = lock.withLock { () -> Bool in
+            guard tasks[id] != nil, !Task.isCancelled, custody.isCurrent(leased) else { return false }
+            downloadLeases[download] = leased
+            return true
+        }
+        guard registered else {
+            downloads.close(download)
+            throw CancellationError()
+        }
+        reply.ok(["id": download, "status": 200, "total": head.length.map { $0 as Any } ?? NSNull()])
+    }
+
+    private static func mediaURL(_ input: [String: Any]) throws -> URL {
+        let raw = try Self.string(input, "url")
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              url.host != nil else {
+            throw HostFailure(message: "Invalid media URL.")
+        }
+        return url
+    }
+
+    /// A direct credential-free GET of a signed media URL (`files.read` / `files.readRange`), bounded to `maxBytes`
+    /// with cookies disabled and HTTP redirects rejected.
+    private func mediaFetch(_ id: UInt64, _ input: [String: Any], _ reply: CoreReply) async throws {
+        let url = try Self.mediaURL(input)
+        let requestedMax = (input["maxBytes"] as? NSNumber)?.intValue ?? Self.maxMediaBytes
+        guard requestedMax > 0 else { throw HostFailure(message: "Invalid maxBytes.") }
+        let maxBytes = min(requestedMax, Self.maxMediaBytes)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        for case let pair as [Any] in input["headers"] as? [Any] ?? [] {
+            guard pair.count == 2, let name = (pair[0] as? String)?.lowercased(), let value = pair[1] as? String,
+                  Self.mediaRequestHeaders.contains(name) else { continue }
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        let stream = network.start(request)
+        track(id, stream)
+        let head: ResponseHead
+        do {
+            head = try await stream.response()
+        } catch {
+            untrack(id)
+            if Task.isCancelled { throw CancellationError() }
+            Self.logNetworkError(error, method: "GET", path: url.path)
+            throw HostFailure(message: Self.networkMessage(error, fallback: String(localized: "The request got no answer.")))
+        }
+        if (300...399).contains(head.status) {
+            untrack(id)
+            stream.cancel()
+            throw HostFailure(message: "upstream_redirect_blocked")
+        }
+        if head.status != 200 && head.status != 206 {
+            untrack(id)
+            stream.cancel()
+            reply.ok(head.json, Data())
+            return
+        }
+        if let declared = head.length, declared > Int64(maxBytes) {
+            untrack(id)
+            stream.cancel()
+            throw HostFailure(message: Self.mediaTooLargeError)
+        }
+        var out = Data()
+        do {
+            while let chunk = try await stream.read() {
+                if out.count + chunk.count > maxBytes {
+                    untrack(id)
+                    stream.cancel()
+                    throw HostFailure(message: Self.mediaTooLargeError)
+                }
+                out.append(chunk)
+            }
+        } catch {
+            untrack(id)
+            stream.cancel()
+            if error is HostFailure { throw error }
+            if Task.isCancelled { throw CancellationError() }
+            Self.logNetworkError(error, method: "GET", path: url.path)
+            throw HostFailure(message: Self.networkMessage(error, fallback: String(localized: "The answer broke off.")))
+        }
+        untrack(id)
+        reply.ok(head.json, out)
+    }
+
+    /// A direct credential-free GET of a signed media URL straight into the download directory, fenced by the session lease.
+    private func downloadUrl(_ id: UInt64, _ input: [String: Any], _ reply: CoreReply) async throws {
+        guard let leased = SessionLease(input["lease"]).flatMap(custody.acquire) else {
+            reply.ok(["id": 0, "status": 409, "total": NSNull()])
+            return
+        }
+        let url = try Self.mediaURL(input)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        let stream = network.start(request)
+        track(id, stream)
+        let head: ResponseHead
+        do {
+            head = try await stream.response()
+        } catch {
+            untrack(id)
+            if Task.isCancelled { throw CancellationError() }
+            throw error
+        }
+        untrack(id)
+        if Task.isCancelled {
+            stream.cancel()
+            throw CancellationError()
+        }
+        guard head.status == 200, custody.isCurrent(leased) else {
+            stream.cancel()
+            reply.ok(["id": 0, "status": head.status == 200 ? 409 : head.status, "total": NSNull()])
+            return
+        }
+        let download: Int
+        do {
+            download = try downloads.begin(stream, head: head, path: try Self.string(input, "target"))
+        } catch {
+            stream.cancel()
+            throw error
+        }
+        let registered = lock.withLock { () -> Bool in
+            guard tasks[id] != nil, !Task.isCancelled, custody.isCurrent(leased) else { return false }
+            downloadLeases[download] = leased
+            return true
+        }
+        guard registered else {
+            downloads.close(download)
+            throw CancellationError()
+        }
         reply.ok(["id": download, "status": 200, "total": head.length.map { $0 as Any } ?? NSNull()])
     }
 

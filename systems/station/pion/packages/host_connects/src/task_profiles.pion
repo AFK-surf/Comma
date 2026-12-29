@@ -1,0 +1,636 @@
+import "fs"
+import "json"
+import "station_tasks_core"
+
+fn task_profile_home(data : String, profiles : Array[json::JsonValue], id : String) -> String {
+  for p in profiles {
+    if profile_id_doc(p) != id { continue }
+    let home = json_get_str(p,"home").unwrap_or("")
+    if home == "" { break }
+    if home.starts_with("/") || split_win_root(home).0.ends_with("\\") { return home }
+    return fs::join(data,home)
+  }
+  fs::join(fs::join(data,"homes"),id)
+}
+
+// profiles/src/model.rs model_key keeps context sizes distinct.
+fn task_model_key(name : String) -> String {
+  let id = ascii_lower(name.trim().to_string())
+  let base = id.split("[")[0]
+  let context = id.slice(base.length(),id.length())
+  let parts = base.split("/")
+  let mut m = parts[parts.length()-1].split("@")[0]
+  while m.contains(".") {
+    let vendor = m.split(".")[0]
+    if vendor=="" || vendor.length()+1==m.length() { break }
+    let mut word = true
+    for i in 0..<vendor.length() {
+      if !is_ascii_alpha(vendor.code_unit_at(i)) { word=false; break }
+    }
+    if !word { break }
+    m=m.slice(vendor.length()+1,m.length())
+  }
+  let v = find_last_substring(m,"-v")
+  if v>=0 {
+    let stamp = m.slice(v+2,m.length()).split(":")
+    if stamp.length()==2 && stamp[0]!="" && stamp[1]!="" &&
+    parse_fixed_digits(stamp[0],0,stamp[0].length()) is Some(_) &&
+    parse_fixed_digits(stamp[1],0,stamp[1].length()) is Some(_) {
+      m=m.slice(0,v)
+    }
+  }
+  let n=m.length()
+  if n>=9 && m.code_unit_at(n-9)==45 && parse_fixed_digits(m,n-8,8) is Some(_) {
+    m=m.slice(0,n-9)
+  } else if n>=11 && m.code_unit_at(n-11)==45 && m.code_unit_at(n-6)==45 && m.code_unit_at(n-3)==45 &&
+  parse_fixed_digits(m,n-10,4) is Some(_) && parse_fixed_digits(m,n-5,2) is Some(_) && parse_fixed_digits(m,n-2,2) is Some(_) {
+    m=m.slice(0,n-11)
+  }
+  m+context
+}
+
+fn task_model_spelling(p : json::JsonValue, model : String) -> String {
+  if model == "" { return json_get_str(p,"model").unwrap_or("") }
+  let models : Array[String] = []
+  collect_profile_models(p,models)
+  if arr_contains_str(models,model) { return model }
+  for m in models {
+    if task_model_key(m) == task_model_key(model) { return m }
+  }
+  ""
+}
+
+fn task_cooldown(doc : json::JsonValue, now : Int64) -> Int64 {
+  let mut until = 0L
+  for key in ["cooldownUntil","cooldown_until"] {
+    match json_get_field(doc,key) {
+      Some(json::JsonValue::JInt(n)) if n>now && n>until => until=n
+      _ => ()
+    }
+  }
+  if json_has_field(doc,"state") && json_get_str(doc,"state") != Some("ok") { return until }
+  match json_get_field(doc,"windows") {
+    Some(json::JsonValue::JArr(items)) => { for item in items {
+      if json_get_int(item,"usedPercent").unwrap_or(0)<100 { continue }
+      match json_get_field(item,"resetsAt") {
+        Some(json::JsonValue::JInt(n)) => { if n>now && n>until { until=n } }
+        _ => return 9223372036854775807L
+      }
+    } }
+    _ => ()
+  }
+  until
+}
+
+fn task_rank(p : json::JsonValue, signals : Map[String,station_tasks_core::ProfileSignals], now : Int64) -> (Int64,Int64) {
+  let mut state = json_get_str(p,"status").unwrap_or("")
+  let mut until = task_cooldown(p,now)
+  let mut load = 0L
+  match signals.get(profile_id_doc(p)) {
+    Some(s) => {
+      load = s.load
+      for raw in [s.check_json,s.quota_json] {
+        match json::parse(raw) {
+          Ok(doc) => {
+            if raw == s.check_json { state = json_get_str(doc,"state").unwrap_or(state) }
+            let n = task_cooldown(doc,now)
+            if n>until { until=n }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+    None => ()
+  }
+  if json_get_bool(p,"disabled")==Some(true) || state=="failed" || state=="login" { until=9223372036854775807L }
+  (until,load)
+}
+
+fn resolve_task_profile_selection(w : World, data : String, peer : String, workspace : String, managed : Bool, req : station_tasks_core::TaskProfile, signals : Map[String,station_tasks_core::ProfileSignals]) -> Result[station_tasks_core::TaskProfile,String] {
+  let doc = read_config_doc(w,fs::join(data,"config.json"))?
+  choose_task_profile(doc,peer,workspace,managed,req,signals,clock_now_ms(w))
+}
+
+fn choose_task_profile(doc : json::JsonValue, peer : String, workspace : String, managed : Bool, req : station_tasks_core::TaskProfile, signals : Map[String,station_tasks_core::ProfileSignals], now : Int64) -> Result[station_tasks_core::TaskProfile,String] {
+  match json_get_field(doc,"profiles") {
+    None | Some(json::JsonValue::JArr(_)) => ()
+    _ => return Err("invalid station profiles")
+  }
+  let profiles = task_profiles(doc)
+  if profiles.length()==0 { return Ok(station_tasks_core::compatibility_profile(req)) }
+  let candidates = fn(rt : String) { eligible_task_profiles(doc,profiles,managed,peer.starts_with("salix:"),peer,workspace,rt) }
+  let mut runtime = req.runtime
+  if runtime=="" {
+    for rt in task_runtimes(profiles) {
+      if candidates(rt).length()==0 { continue }
+      if runtime=="" || rt=="claude" { runtime=rt }
+    }
+  }
+  if runtime=="" { return Err("this station runs no agents") }
+  let pool = candidates(runtime)
+  if pool.length()==0 { return Err("no "+runtime+" profile configured") }
+  let mut profile = ""
+  let mut model = ""
+  let mut best = (0L,0L)
+  for p in pool {
+    let id = profile_id_doc(p)
+    if req.profile!="" && req.profile!=id { continue }
+    let spelling = task_model_spelling(p,req.model)
+    if req.model!="" && spelling=="" {
+      if req.profile!="" { return Err("profile "+json_get_str(p,"name").unwrap_or(id)+" does not have model "+req.model+" enabled") }
+      continue
+    }
+    let rank = task_rank(p,signals,now)
+    if profile=="" || rank.0<best.0 || (rank.0==best.0 && rank.1<best.1) {
+      profile=id
+      // Keep the invite spelling for retries. Resolve the provider name at launch.
+      model=if req.model=="" { spelling } else { req.model }
+      best=rank
+    }
+  }
+  if profile=="" {
+    if req.profile!="" { return Err("no "+runtime+" profile "+req.profile) }
+    return Err("no profile has "+req.model+" enabled; enable it on a profile first")
+  }
+  let allowed = if runtime=="codex" { "minimal, low, medium, high, xhigh" } else { "low, medium, high, xhigh, max" }
+  if req.effort!="" && !arr_contains_str(allowed.split(", "),req.effort) { return Err("effort must be one of "+allowed) }
+  Ok(station_tasks_core::TaskProfile::{..req,runtime,profile,model})
+}
+
+pub fn task_profile_by_id(profiles : Array[json::JsonValue], id : String) -> Option[json::JsonValue] {
+  for p in profiles {
+    if profile_id_doc(p) == id {
+      return Some(p)
+    }
+  }
+  None
+}
+
+/// True iff this profile explicitly uses the machine's own local login (`credential == "machine"`),
+/// aligned 1:1 with Cue `systems/station/src/agents/profiles.ts:isMachine` and
+/// `station_config_check.pion:profile_is_machine_doc`.
+pub fn is_machine_profile(profile_doc : Option[json::JsonValue]) -> Bool {
+  match profile_doc {
+    Some(p) => json_get_str(p, "credential") == Some("machine")
+    None => false
+  }
+}
+
+/// Environment variable blacklist aligned 1:1 with `systems/station/src/agents/profiles.ts:dangerousEnvName`.
+/// On Windows, checks case-insensitively because Windows environment names are case-insensitive.
+pub fn is_dangerous_env_name(name : String) -> Bool {
+  if name == "" || name.contains("=") || name.contains("\x00") {
+    return true
+  }
+  let upper = ascii_upper(name)
+  if upper == "HTTP_PROXY" || upper == "HTTPS_PROXY" || upper == "ALL_PROXY" || upper == "NO_PROXY" {
+    return true
+  }
+  let check = if fs::is_windows() { upper } else { name }
+  if check.starts_with("DYLD_") || check.starts_with("LD_") {
+    return true
+  }
+  check == "NODE_OPTIONS" ||
+  check == "NODE_PATH" ||
+  check == "NODE_EXTRA_CA_CERTS" ||
+  check == "BASH_ENV" ||
+  check == "ENV" ||
+  check == "ENVIRONMENT" ||
+  check == "SHELLOPTS" ||
+  check == "IFS" ||
+  check == "PROMPT_COMMAND" ||
+  check == "PATH" ||
+  check == "PYTHONSTARTUP" ||
+  check == "PYTHONPATH" ||
+  check == "RUBYOPT" ||
+  check == "PERL5OPT" ||
+  check == "GIT_SSH_COMMAND" ||
+  check == "GIT_EXEC_PATH" ||
+  check == "ZDOTDIR" ||
+  check == "HOME" ||
+  check == "CLAUDE_CONFIG_DIR" ||
+  check == "CODEX_HOME" ||
+  check == "SSL_CERT_FILE"
+}
+
+let OPENCODE_GO_BASE : String = "https://opencode.ai/zen/go"
+let PROFILE_NO_KEY : String = "none"
+let PROFILE_CODEX_KEY : String = "EMBER_API_KEY"
+
+struct ProfileSourceSpec {
+  name : String
+  anthropic : Option[String]
+  responses : Option[String]
+  endpoint_required : Bool
+  protocols : Array[String]
+  auth : String
+  session_header : Bool
+}
+
+fn find_profile_source(id : String) -> Option[ProfileSourceSpec] {
+  if id == "openai" {
+    Some(ProfileSourceSpec::{ name: "OpenAI", anthropic: None, responses: Some("https://api.openai.com/v1"), endpoint_required: false, protocols: ["responses"], auth: "bearer", session_header: false })
+  } else if id == "anthropic" {
+    Some(ProfileSourceSpec::{ name: "Anthropic", anthropic: Some("https://api.anthropic.com"), responses: None, endpoint_required: false, protocols: ["anthropic"], auth: "api_key", session_header: false })
+  } else if id == "xai" {
+    Some(ProfileSourceSpec::{ name: "xAI", anthropic: None, responses: Some("https://api.x.ai/v1"), endpoint_required: false, protocols: ["responses"], auth: "bearer", session_header: false })
+  } else if id == "minimax" {
+    Some(ProfileSourceSpec::{ name: "MiniMax", anthropic: Some("https://api.minimax.io/anthropic"), responses: None, endpoint_required: false, protocols: ["anthropic"], auth: "bearer", session_header: false })
+  } else if id == "minimax-cn" {
+    Some(ProfileSourceSpec::{ name: "MiniMax (China)", anthropic: Some("https://api.minimaxi.com/anthropic"), responses: None, endpoint_required: false, protocols: ["anthropic"], auth: "bearer", session_header: false })
+  } else if id == "openrouter" {
+    Some(ProfileSourceSpec::{ name: "OpenRouter", anthropic: Some("https://openrouter.ai/api"), responses: None, endpoint_required: false, protocols: ["anthropic", "chat_completions"], auth: "bearer", session_header: false })
+  } else if id == "vercel-ai-gateway" {
+    Some(ProfileSourceSpec::{ name: "Vercel AI Gateway", anthropic: Some("https://ai-gateway.vercel.sh"), responses: None, endpoint_required: false, protocols: ["anthropic"], auth: "bearer", session_header: false })
+  } else if id == "opencode" {
+    Some(ProfileSourceSpec::{ name: "OpenCode Zen", anthropic: Some("https://opencode.ai/zen"), responses: Some("https://opencode.ai/zen/v1"), endpoint_required: false, protocols: ["anthropic", "chat_completions", "responses"], auth: "api_key", session_header: true })
+  } else if id == "opencode-go" {
+    Some(ProfileSourceSpec::{ name: "OpenCode Go", anthropic: Some(OPENCODE_GO_BASE), responses: Some(OPENCODE_GO_BASE + "/v1"), endpoint_required: false, protocols: ["anthropic", "chat_completions", "responses"], auth: "api_key", session_header: true })
+  } else if id == "fireworks" {
+    Some(ProfileSourceSpec::{ name: "Fireworks AI", anthropic: Some("https://api.fireworks.ai/inference"), responses: None, endpoint_required: false, protocols: ["anthropic", "chat_completions"], auth: "bearer", session_header: false })
+  } else if id == "cloudflare-ai-gateway" {
+    Some(ProfileSourceSpec::{ name: "Cloudflare AI Gateway", anthropic: None, responses: None, endpoint_required: true, protocols: ["anthropic", "chat_completions", "responses"], auth: "both", session_header: false })
+  } else if id == "azure-openai" {
+    Some(ProfileSourceSpec::{ name: "Azure OpenAI", anthropic: None, responses: None, endpoint_required: true, protocols: ["responses", "chat_completions"], auth: "bearer", session_header: false })
+  } else if id == "cloudflare-workers-ai" {
+    Some(ProfileSourceSpec::{ name: "Cloudflare Workers AI", anthropic: None, responses: None, endpoint_required: true, protocols: ["chat_completions"], auth: "bearer", session_header: false })
+  } else if id == "ollama" {
+    Some(ProfileSourceSpec::{ name: "Ollama", anthropic: None, responses: None, endpoint_required: true, protocols: ["chat_completions"], auth: "bearer", session_header: false })
+  } else if id == "custom" {
+    Some(ProfileSourceSpec::{ name: "Custom", anthropic: None, responses: None, endpoint_required: true, protocols: ["chat_completions", "responses", "anthropic"], auth: "both", session_header: false })
+  } else {
+    None
+  }
+}
+
+fn clean_profile_endpoint(raw : String) -> Option[String] {
+  let mut s = raw.trim()
+  while s.ends_with("/") {
+    s = s.slice(0, s.length() - 1)
+  }
+  let rest = if s.starts_with("https://") {
+    s.slice(8, s.length())
+  } else if s.starts_with("http://") {
+    s.slice(7, s.length())
+  } else {
+    return None
+  }
+  if rest == "" {
+    return None
+  }
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c <= 32 || c == 127 {
+      return None
+    }
+  }
+  Some(s)
+}
+
+fn strip_suffix_opt(s : String, suffix : String) -> Option[String] {
+  if s.ends_with(suffix) {
+    Some(s.slice(0, s.length() - suffix.length()))
+  } else {
+    None
+  }
+}
+
+fn resolve_profile_endpoints(
+  source_id : String,
+  spec : ProfileSourceSpec,
+  endpoint : Option[String],
+  protocol : Option[String],
+) -> Option[(Option[String], Option[String])] {
+  if !spec.endpoint_required {
+    return Some((spec.anthropic, spec.responses))
+  }
+  let raw_ep = match endpoint {
+    Some(e) => e
+    None => return None
+  }
+  let base = match clean_profile_endpoint(raw_ep) {
+    Some(b) => b
+    None => return None
+  }
+  match protocol {
+    Some(p) if !arr_contains_str(spec.protocols, p) => return None
+    _ => ()
+  }
+  if source_id == "cloudflare-ai-gateway" && base.contains("/google-vertex-ai/") {
+    return match protocol {
+      None | Some("anthropic") => Some((Some(base), None))
+      _ => None
+    }
+  }
+  if source_id == "cloudflare-ai-gateway" {
+    let root = match strip_suffix_opt(base, "/compat") {
+      Some(r) => r
+      None => match strip_suffix_opt(base, "/openai") {
+        Some(r) => r
+        None => match strip_suffix_opt(base, "/anthropic") {
+          Some(r) => r
+          None => base
+        }
+      }
+    }
+    return match protocol {
+      None => Some((Some(root + "/anthropic"), Some(root + "/openai")))
+      Some("anthropic") => Some((Some(root + "/anthropic"), None))
+      Some("responses") => Some((None, Some(root + "/openai")))
+      _ => Some((None, None))
+    }
+  }
+  if source_id == "azure-openai" {
+    return Some((None, Some(base)))
+  }
+  if source_id == "cloudflare-workers-ai" || source_id == "ollama" {
+    return Some((None, None))
+  }
+  match protocol {
+    Some("anthropic") => Some((Some(base), None))
+    Some("responses") => Some((None, Some(base)))
+    Some(_) => Some((None, None))
+    None => Some((strip_suffix_opt(base, "/v1"), Some(base)))
+  }
+}
+
+fn is_vertex_path(url : String) -> Bool {
+  url.contains("/google-vertex-ai/") || url.contains("aiplatform.googleapis.com")
+}
+
+fn parse_vertex_location(url : String) -> Option[(String, String, String)] {
+  let mut trimmed = url
+  while trimmed.ends_with("/") {
+    trimmed = trimmed.slice(0, trimmed.length() - 1)
+  }
+  let p_idx = find_last_substring(trimmed, "/projects/")
+  if p_idx < 0 {
+    return None
+  }
+  let base = trimmed.slice(0, p_idx)
+  let rest = trimmed.slice(p_idx + 10, trimmed.length())
+  let l_idx = rest.index_of("/locations/")
+  if l_idx < 0 {
+    return None
+  }
+  let project = rest.slice(0, l_idx)
+  let region = rest.slice(l_idx + 11, rest.length())
+  if project == "" || project.contains("/") || region == "" || region.contains("/") {
+    return None
+  }
+  Some((base, project, region))
+}
+
+pub fn upsert_env_pair(pairs : Array[(String, String)], key : String, value : String) -> Unit {
+  for i in 0..<pairs.length() {
+    if pairs[i].0 == key {
+      pairs[i] = (key, value)
+      return
+    }
+  }
+  pairs.push((key, value))
+}
+
+/// Computes the sanitized environment variables for launching `runtime` on `p`, aligned 1:1 with
+/// Cue `systems/station/src/agents/profiles.ts:profileEnv` + `expandRoute` + `dangerousEnvName`
+/// and `systems/profiles/src/runtime.rs:runtime_config`.
+pub fn task_profile_env(p : json::JsonValue, runtime : String, route : String) -> Array[(String, String)] {
+  if runtime != "claude" && runtime != "codex" {
+    return []
+  }
+  let credential = json_get_str(p, "credential").unwrap_or("env")
+  let source_id = json_get_str(p, "source").unwrap_or("custom")
+  let key = match json_get_str(p, "key") {
+    Some(k) if k.trim() != "" => k.trim()
+    _ => json_get_str(p, "api_key").unwrap_or("").trim()
+  }
+  let model = match json_get_str(p, "model") {
+    Some(m) if m != "" => Some(m)
+    _ => None
+  }
+  let endpoint = json_get_str(p, "endpoint")
+  let protocol = match json_get_str(p, "protocol") {
+    Some(pr) if pr == "chat_completions" || pr == "responses" || pr == "anthropic" => Some(pr)
+    _ => None
+  }
+  let auth_override = match json_get_str(p, "auth") {
+    Some(a) if a == "api_key" || a == "bearer" || a == "both" => Some(a)
+    _ => None
+  }
+
+  let derived : Array[(String, String)] = []
+  let mut runs = false
+  if credential == "api_key" {
+    if source_id == "opencode-go" {
+      runs = true
+      if runtime == "claude" {
+        let small = model.unwrap_or("deepseek-flash")
+        upsert_env_pair(derived, "ANTHROPIC_BASE_URL", OPENCODE_GO_BASE)
+        upsert_env_pair(derived, "ANTHROPIC_API_KEY", key)
+        upsert_env_pair(derived, "ANTHROPIC_CUSTOM_HEADERS", "x-opencode-session: {route}")
+        upsert_env_pair(derived, "ANTHROPIC_DEFAULT_HAIKU_MODEL", small)
+        upsert_env_pair(derived, "ANTHROPIC_SMALL_FAST_MODEL", small)
+        upsert_env_pair(derived, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+      } else {
+        upsert_env_pair(derived, "OPENCODE_GO_KEY", key)
+        upsert_env_pair(derived, "OPENCODE_SESSION", "ember-{route}")
+      }
+    } else if source_id == "anthropic" {
+      if runtime == "claude" {
+        runs = true
+        upsert_env_pair(derived, "ANTHROPIC_API_KEY", key)
+      }
+    } else {
+      match find_profile_source(source_id) {
+        Some(spec) => {
+          match resolve_profile_endpoints(source_id, spec, endpoint, protocol) {
+            Some((anth_opt, resp_opt)) => {
+              let effective_key = if key == "" { PROFILE_NO_KEY } else { key }
+              if runtime == "claude" {
+                match anth_opt {
+                  Some(base) => {
+                    if is_vertex_path(base) {
+                      match parse_vertex_location(base) {
+                        Some((vertex, project, region)) => {
+                          runs = true
+                          upsert_env_pair(derived, "CLAUDE_CODE_USE_VERTEX", "1")
+                          upsert_env_pair(derived, "CLAUDE_CODE_SKIP_VERTEX_AUTH", "1")
+                          upsert_env_pair(derived, "ANTHROPIC_VERTEX_BASE_URL", vertex)
+                          upsert_env_pair(derived, "ANTHROPIC_VERTEX_PROJECT_ID", project)
+                          upsert_env_pair(derived, "CLOUD_ML_REGION", region)
+                          if vertex.contains("://gateway.ai.cloudflare.com/") {
+                            upsert_env_pair(derived, "ANTHROPIC_CUSTOM_HEADERS", "cf-aig-authorization: Bearer " + effective_key)
+                          } else {
+                            upsert_env_pair(derived, "ANTHROPIC_AUTH_TOKEN", effective_key)
+                          }
+                        }
+                        None => ()
+                      }
+                    } else {
+                      runs = true
+                      upsert_env_pair(derived, "ANTHROPIC_BASE_URL", base)
+                      let auth_mode = auth_override.unwrap_or(spec.auth)
+                      if auth_mode == "api_key" {
+                        upsert_env_pair(derived, "ANTHROPIC_API_KEY", effective_key)
+                      } else if auth_mode == "bearer" {
+                        upsert_env_pair(derived, "ANTHROPIC_AUTH_TOKEN", effective_key)
+                        upsert_env_pair(derived, "ANTHROPIC_API_KEY", "")
+                      } else {
+                        upsert_env_pair(derived, "ANTHROPIC_AUTH_TOKEN", effective_key)
+                        upsert_env_pair(derived, "ANTHROPIC_API_KEY", effective_key)
+                      }
+                    }
+                    if runs {
+                      if spec.session_header {
+                        upsert_env_pair(derived, "ANTHROPIC_CUSTOM_HEADERS", "x-opencode-session: {route}")
+                      }
+                      match model {
+                        Some(m) => {
+                          upsert_env_pair(derived, "ANTHROPIC_DEFAULT_HAIKU_MODEL", m)
+                          upsert_env_pair(derived, "ANTHROPIC_SMALL_FAST_MODEL", m)
+                        }
+                        None => ()
+                      }
+                      upsert_env_pair(derived, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                    }
+                  }
+                  None => ()
+                }
+              } else {
+                match resp_opt {
+                  Some(_) => {
+                    runs = true
+                    upsert_env_pair(derived, PROFILE_CODEX_KEY, effective_key)
+                    if spec.session_header {
+                      upsert_env_pair(derived, "OPENCODE_SESSION", "ember-{route}")
+                    }
+                  }
+                  None => ()
+                }
+              }
+            }
+            None => ()
+          }
+        }
+        None => ()
+      }
+    }
+  } else {
+    match json_get_str(p, "runtime") {
+      Some(rt) if rt != "" => runs = rt == runtime
+      _ => runs = credential == "env"
+    }
+  }
+
+  if !runs {
+    return []
+  }
+
+  // Overlay explicit profile.env entries (profile's own variables win), filtering dangerous names.
+  match json_get_field(p, "env") {
+    Some(json::JsonValue::JObj(entries)) => {
+      for entry in entries {
+        match entry.value {
+          json::JsonValue::JStr(v) => {
+            if !is_dangerous_env_name(entry.key) && !v.contains("\x00") {
+              upsert_env_pair(derived, entry.key, v)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+
+  // Expand `{route}` in all values and filter any dangerous key defensively.
+  let out : Array[(String, String)] = []
+  for pair in derived {
+    if !is_dangerous_env_name(pair.0) && !pair.1.contains("\x00") {
+      out.push((pair.0, pair.1.replace("{route}", route)))
+    }
+  }
+  out
+}
+
+/// Encodes a TOML string value for `codex -c key=value`.
+/// Uses TOML literal single-quoted strings (`'...'`) whenever the value contains no `'` or
+/// control characters so Windows `.cmd`/`.bat` wrappers never receive unsafe `"` characters
+/// (BatBadBut / CVE-2024-24576 hygiene in `station_sys`).
+fn toml_codex_string(s : String) -> String {
+  let mut can_single = true
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 39 || c < 32 || c == 127 {
+      can_single = false
+      break
+    }
+  }
+  if can_single {
+    "'" + s + "'"
+  } else {
+    json::stringify(json::JsonValue::JStr(s))
+  }
+}
+
+/// Computes Codex `-c key=value` CLI arguments for `p`, aligned 1:1 with
+/// `systems/profiles/src/runtime.rs:codex_overrides` and `systems/station/src/agents/codex.ts:hostArgs`.
+pub fn task_codex_extra_args(p : json::JsonValue) -> Array[String] {
+  let pairs : Array[(String, String)] = [
+    ("features.apps", "false"),
+    ("features.plugins", "false"),
+    ("features.recommended_plugins", "false"),
+  ]
+  let credential = json_get_str(p, "credential").unwrap_or("env")
+  let source_id = json_get_str(p, "source").unwrap_or("custom")
+  let model = match json_get_str(p, "model") {
+    Some(m) if m != "" => Some(m)
+    _ => None
+  }
+  let endpoint = json_get_str(p, "endpoint")
+  let protocol = match json_get_str(p, "protocol") {
+    Some(pr) if pr == "chat_completions" || pr == "responses" || pr == "anthropic" => Some(pr)
+    _ => None
+  }
+  if credential == "api_key" && source_id == "opencode-go" {
+    match model {
+      Some(m) => upsert_env_pair(pairs, "model", toml_codex_string(m))
+      None => ()
+    }
+    upsert_env_pair(pairs, "model_provider", "'opencode-go'")
+    upsert_env_pair(pairs, "model_providers.opencode-go.base_url", toml_codex_string(OPENCODE_GO_BASE + "/v1"))
+    upsert_env_pair(pairs, "model_providers.opencode-go.env_http_headers", "{'x-opencode-session'='OPENCODE_SESSION'}")
+    upsert_env_pair(pairs, "model_providers.opencode-go.env_key", "'OPENCODE_GO_KEY'")
+    upsert_env_pair(pairs, "model_providers.opencode-go.name", "'OpenCode Go'")
+    upsert_env_pair(pairs, "model_providers.opencode-go.wire_api", "'responses'")
+  } else if credential == "api_key" && source_id != "anthropic" {
+    match find_profile_source(source_id) {
+      Some(spec) => {
+        match resolve_profile_endpoints(source_id, spec, endpoint, protocol) {
+          Some((_, Some(base))) => {
+            match model {
+              Some(m) => upsert_env_pair(pairs, "model", toml_codex_string(m))
+              None => ()
+            }
+            upsert_env_pair(pairs, "model_provider", "'api'")
+            upsert_env_pair(pairs, "model_providers.api.base_url", toml_codex_string(base))
+            if spec.session_header {
+              upsert_env_pair(pairs, "model_providers.api.env_http_headers", "{'x-opencode-session'='OPENCODE_SESSION'}")
+            }
+            upsert_env_pair(pairs, "model_providers.api.env_key", toml_codex_string(PROFILE_CODEX_KEY))
+            upsert_env_pair(pairs, "model_providers.api.name", toml_codex_string(spec.name))
+            upsert_env_pair(pairs, "model_providers.api.wire_api", "'responses'")
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+  }
+  let args : Array[String] = []
+  for pair in pairs {
+    args.push("-c")
+    args.push(pair.0 + "=" + pair.1)
+  }
+  args
+}

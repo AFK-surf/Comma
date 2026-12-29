@@ -1,0 +1,76 @@
+import "base64"
+import "crypto"
+import "updater"
+import "comma_app_state"
+
+fn assert_pinned_update(ev : UpdateEv) -> Unit {
+  match ev {
+    UpdateEv::Newer(v, url, _, _, _, _) =>
+      debug_assert(v == "2.4.0" && url == "https://updates.example.com/app.zip", "verified update candidate")
+    _ => debug_assert(false, "expected a verified update")
+  }
+}
+
+fn staging_build_update_keys(keys_json : String) -> BuildInfo {
+  parse_build_info("{\"version\":\"2.3.9\",\"versionCode\":239,\"channel\":\"staging\",\"updateKeys\":" + keys_json + "}").unwrap_or(dev_build())
+}
+
+fn update_test_feed(channel : String) -> String {
+  let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  "{\"version\":\"2.4.0\",\"file\":\"app.zip\",\"sha256\":\"" + sha + "\",\"size\":100,\"channel\":\"" + channel + "\""
+}
+
+fn signed_update_test_feed(seed : Bytes, channel : String) -> String {
+  sign_update_test_feed(seed, update_test_feed(channel))
+}
+
+// (`common`: the manifest's fields but the build, its object left open)
+fn sign_update_test_feed(seed : Bytes, common : String) -> String {
+  let payload = (common + ",\"kind\":\"" + feed_kind(desktop_os()) + "\",\"build\":240}").to_bytes()
+  let pk = crypto::ed25519_public_key(seed).unwrap_or("".to_bytes())
+  let sig = crypto::ed25519_sign(seed, payload).unwrap_or("".to_bytes())
+  common + ",\"versionCode\":240,\"signed\":{\"key\":\"" + updater::key_id(pk) + "\",\"release\":\"" + base64::encode(payload) + "\",\"signature\":\"" + base64::encode(sig) + "\"}}"
+}
+
+test "update feed accepts either pinned key without expiry and rejects an unsigned feed" {
+  // Fixed seeds for test signatures only.
+  let active = "11111111111111111111111111111111".to_bytes()
+  let next = "22222222222222222222222222222222".to_bytes()
+  let active_key = base64::encode(crypto::ed25519_public_key(active).unwrap_or("".to_bytes()))
+  let next_key = base64::encode(crypto::ed25519_public_key(next).unwrap_or("".to_bytes()))
+  let info = staging_build_update_keys("{\"active\":\"" + active_key + "\",\"next\":\"" + next_key + "\"}")
+  let url = "https://updates.example.com/release.json"
+  let unsigned = update_test_feed("staging") + ",\"versionCode\":240}"
+  for keys in [UpdateKeys::empty(), info.update_keys, UpdateKeys::{ active: active_key, next: "" }, UpdateKeys::{ active: "", next: next_key }] {
+    debug_assert(assess_update_feed(unsigned, url, 239, keys, feed_channel(info), 1900000000L) is UpdateEv::FeedFailed(comma_app_state::UpdateView::Untrusted), "unsigned metadata cannot reach the downloader")
+  }
+  for seed in [active, next] {
+    assert_pinned_update(assess_update_feed(signed_update_test_feed(seed, "staging"), url, 239, info.update_keys, feed_channel(info), 1900000000L))
+  }
+}
+
+test "a build that pins no key takes no feed, signed or not" {
+  let seed = "11111111111111111111111111111111".to_bytes()
+  let info = staging_build_update_keys("{}")
+  debug_assert(info.update_keys.active == "" && info.update_keys.next == "", "no key pinned")
+  for text in [update_test_feed("staging") + ",\"versionCode\":240}", signed_update_test_feed(seed, "staging")] {
+    debug_assert(assess_update_feed(text, "https://updates.example.com/release.json", 239, info.update_keys, feed_channel(info), 1900000000L) is UpdateEv::FeedFailed(comma_app_state::UpdateView::Untrusted), "refused: " + text)
+    debug_assert(check_feed(text, 239, channel="staging", now_unix=1900000000L) is Err(_), "--check-feed refuses it too")
+  }
+}
+
+test "update feed rejects malformed pins and a valid signature for another channel" {
+  let seed = "11111111111111111111111111111111".to_bytes()
+  let key = base64::encode(crypto::ed25519_public_key(seed).unwrap_or("".to_bytes()))
+  let info = staging_build_update_keys("{\"active\":\"" + key + "\"}")
+  let url = "https://updates.example.com/release.json"
+  let staging = signed_update_test_feed(seed, "staging")
+  assert_pinned_update(assess_update_feed(staging, url, 239, info.update_keys, feed_channel(info), 1900000000L))
+  for config in ["\"x\"", "{\"active\":1}", "{\"active\":\" \"}"] {
+    let malformed = staging_build_update_keys(config)
+    debug_assert(assess_update_feed(staging, url, 239, malformed.update_keys, feed_channel(malformed), 1900000000L) is UpdateEv::FeedFailed(comma_app_state::UpdateView::Untrusted), "malformed pins must refuse a signed update: " + config)
+  }
+  let prod = signed_update_test_feed(seed, "prod")
+  assert_pinned_update(assess_update_feed(prod, url, 239, info.update_keys, "prod", 1900000000L))
+  debug_assert(assess_update_feed(prod, url, 239, info.update_keys, feed_channel(info), 1900000000L) is UpdateEv::FeedFailed(comma_app_state::UpdateView::Untrusted), "a valid prod signature must not authorize staging")
+}

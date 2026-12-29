@@ -59,6 +59,10 @@ defmodule SalixAgent.ImageRefs.ScreenshotCache do
     end
   end
 
+  @doc "Looks up a cached result for `key` without computing on miss."
+  def lookup(nil), do: :miss
+  def lookup(key), do: ByteBudgetCache.lookup(@table, key)
+
   @doc "Stores a cacheable `result` for `key` under the shared byte budget."
   def put(nil, _result), do: :ok
 
@@ -80,6 +84,16 @@ defmodule SalixAgent.ImageRefs.ScreenshotCache do
         nil
     end
   end
+
+  @doc "The cache key of sampled keyframes for a VFS video at `path`, or nil."
+  def vfs_video_key(ctx, path, fingerprint) when is_binary(path) and not is_nil(fingerprint) do
+    case ctx_value(ctx, :agent_id) do
+      agent when is_binary(agent) and agent != "" -> {:vfs_video, agent, path, fingerprint}
+      _ -> nil
+    end
+  end
+
+  def vfs_video_key(_ctx, _path, _fingerprint), do: nil
 
   defp keep?({:ok, _blocks}), do: true
   defp keep?({:error, :screenshot_expired}), do: true

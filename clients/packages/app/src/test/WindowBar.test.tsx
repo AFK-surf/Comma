@@ -49,7 +49,11 @@ describe("WindowBar", () => {
     mocks.openCommandPalette.mockClear();
   });
 
-  it("enables history arrows only when navigation is available", async () => {
+  it("enables history arrows only when navigation is available on desktop", async () => {
+    installNativeBridgeMock({
+      os: "macos",
+      platform: "electron",
+    });
     const router = renderWindowBar();
     const back = await screen.findByRole("button", { name: "Back" });
     const forward = screen.getByRole("button", { name: "Forward" });
@@ -105,9 +109,32 @@ describe("WindowBar", () => {
     );
   });
 
+  it("omits history arrows on web while keeping the sidebar toggle and search bar", async () => {
+    renderWindowBar();
+    await screen.findByTestId("comma-window-bar-search");
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Forward" })).toBeNull();
+
+    const toggle = vi.fn();
+    onTestFinished(() => act(() => retractShownSidebar("home-list")));
+    act(() =>
+      publishShownSidebar({
+        controls: "home-list",
+        crowded: false,
+        label: "Home",
+        shown: true,
+        toggle,
+      })
+    );
+    const collapse = screen.getByRole("button", { name: "Collapse Home panel" });
+    await userEvent.click(collapse);
+    expect(toggle).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+  });
+
   it("folds and brings back the page's sidebar in Home Spaces, on a page that has one", async () => {
-    renderWindowBar({ homeSpaces: true });
-    await screen.findByRole("button", { name: "Back" });
+    renderWindowBar();
+    await screen.findByTestId("comma-window-bar-search");
     expect(screen.queryByRole("button", { name: /panel$/ })).toBeNull();
 
     const toggle = vi.fn();
@@ -188,7 +215,7 @@ function seedAppShortcutOverrides(appShortcutOverrides: Record<string, unknown>)
   );
 }
 
-function renderWindowBar({ homeSpaces = false } = {}) {
+function renderWindowBar() {
   const rootRoute = createRootRoute({
     component: () => (
       <>
@@ -221,7 +248,7 @@ function renderWindowBar({ homeSpaces = false } = {}) {
     <CommaWebClientSettingsProvider>
       <CommaAppShortcutsProvider>
         <ChatSidebarProvider>
-          <HomeSpacesScope enabled={homeSpaces}>
+          <HomeSpacesScope enabled>
             <RouterProvider router={router} />
           </HomeSpacesScope>
         </ChatSidebarProvider>

@@ -1,0 +1,489 @@
+// Claude Code (`claude -p --input-format stream-json --output-format stream-json`)
+// driver launch builder, wire encoders, failure classifier, and streaming JSONL parser.
+// Aligned with Cue `systems/station/src/agents/claude.ts` and `monoid` `parse_claude`.
+
+import "base_codec"
+import "station_sys"
+
+pub let CLAUDE_MCP_TOKEN_VAR : String = "COMMA_STATION_MCP_TOKEN"
+pub let CLAUDE_MCP_URL_VAR : String = "COMMA_STATION_MCP_URL"
+
+pub fn claude_scrubbed() -> Array[String] {
+  [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+  ]
+}
+
+pub fn claude_privacy_env() -> Array[(String, String)] {
+  [
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+  ]
+}
+
+fn join_temp_path(dir : String, name : String) -> String {
+  let clean_dir = if dir.ends_with("/") || dir.ends_with("\\") {
+    dir.slice(0, dir.length() - 1)
+  } else {
+    dir
+  }
+  clean_dir + "/" + name
+}
+
+/// Builds a `LaunchSpec` for Claude Code.
+/// - Generates a real RFC 4122 UUID v4 when neither `resume` nor `session_id` is supplied.
+/// - Passes `--resume=<uuid>` / `--session-id=<uuid>` to prevent flag injection.
+/// - Writes `--mcp-config` JSON and optional `--append-system-prompt-file` instructions to
+///   private `0600` temp files so Windows `.cmd` launches never pass raw `"` or newlines in argv
+///   (BatBadBut / CVE-2024-24576 hygiene). Returned `temp_files` are cleaned up on close/cancel.
+pub fn build_claude_launch(opts : OpenOptions, inherited_env : Array[String]) -> Result[LaunchSpec, String] {
+  match validate_open_options(opts) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  let sid = match opts.resume {
+    Some(r) => r
+    None => {
+      match opts.session_id {
+        Some(s) => s
+        None => {
+          match generate_uuid_v4() {
+            Ok(u) => u
+            Err(e) => return Err(e)
+          }
+        }
+      }
+    }
+  }
+  let mcp_config = base_codec::json_obj([
+    (
+      "mcpServers",
+      base_codec::json_obj([
+        (
+          "comma",
+          base_codec::json_obj([
+            ("type", base_codec::json_str("http")),
+            ("url", base_codec::json_str(opts.mcp_url)),
+            (
+              "headers",
+              base_codec::json_obj([
+                ("Authorization", base_codec::json_str("Bearer ${" + CLAUDE_MCP_TOKEN_VAR + "}")),
+              ]),
+            ),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+  let tmp_root = station_sys::tmpdir()
+  let nonce = match station_sys::random_hex(8) {
+    Ok(h) => h
+    Err(e) => return Err("failed to generate temp file nonce: " + e)
+  }
+  let temp_files : Array[String] = []
+  let mcp_file = join_temp_path(tmp_root, "comma-claude-mcp-" + nonce + ".json")
+  if !station_sys::write_file_atomic(mcp_file, base_codec::json_stringify(mcp_config).to_bytes(), sync=false) {
+    return Err("failed to write claude mcp-config temp file: " + mcp_file)
+  }
+  temp_files.push(mcp_file)
+
+  let args : Array[String] = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--dangerously-skip-permissions",
+  ]
+  match opts.resume {
+    Some(r) => args.push("--resume=" + r)
+    None => args.push("--session-id=" + sid)
+  }
+  match opts.model {
+    Some(m) => {
+      args.push("--model")
+      args.push(m)
+    }
+    None => ()
+  }
+  match opts.effort {
+    Some(e) => {
+      args.push("--effort")
+      args.push(e)
+    }
+    None => ()
+  }
+  if opts.instructions != "" {
+    let inst_file = join_temp_path(tmp_root, "comma-claude-inst-" + nonce + ".txt")
+    if !station_sys::write_file_atomic(inst_file, opts.instructions.to_bytes(), sync=false) {
+      let _ = station_sys::unlink(mcp_file)
+      return Err("failed to write claude instructions temp file: " + inst_file)
+    }
+    temp_files.push(inst_file)
+    args.push("--append-system-prompt-file")
+    args.push(inst_file)
+  }
+  args.push("--mcp-config")
+  args.push(mcp_file)
+  for i in 0..<opts.extra_args.length() {
+    args.push(opts.extra_args[i])
+  }
+
+  let mut env = env_merge(clean_env(inherited_env, claude_scrubbed()), opts.profile_env)
+  env = env_set(env, "CLAUDE_CONFIG_DIR", opts.profile_home)
+  env = env_set(env, CLAUDE_MCP_TOKEN_VAR, opts.mcp_token)
+  env = env_set(env, CLAUDE_MCP_URL_VAR, opts.mcp_url)
+  env = env_set(env, "COMMA_RUNTIME_SESSION_ID", sid)
+  env = env_set_default(env, "CLAUDE_CODE_CERT_STORE", "bundled")
+  env = env_set_default(env, "CLAUDE_CODE_SILENT_TURN_REMINDER", "0")
+  env = env_merge(env, claude_privacy_env())
+
+  Ok(LaunchSpec::{
+    runtime: RuntimeKind::Claude,
+    program: opts.program,
+    args: args,
+    env: env_to_pairs(env),
+    cwd: opts.cwd,
+    session_id: Some(sid),
+    temp_files: temp_files,
+  })
+}
+
+pub fn claude_user_message(text : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("type", base_codec::json_str("user")),
+      (
+        "message",
+        base_codec::json_obj([
+          ("role", base_codec::json_str("user")),
+          (
+            "content",
+            base_codec::json_arr([
+              base_codec::json_obj([
+                ("type", base_codec::json_str("text")),
+                ("text", base_codec::json_str(text)),
+              ]),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+}
+
+pub fn claude_interrupt_request(request_id : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("type", base_codec::json_str("control_request")),
+      ("request_id", base_codec::json_str(request_id)),
+      ("request", base_codec::json_obj([("subtype", base_codec::json_str("interrupt"))])),
+    ]),
+  )
+}
+
+fn has_ascii_word(lower : String, word : String) -> Bool {
+  let n = lower.length()
+  let w = word.length()
+  if w == 0 || w > n {
+    return false
+  }
+  for i in 0..<(n - w + 1) {
+    let mut matched = true
+    for j in 0..<w {
+      if lower.code_unit_at(i + j) != word.code_unit_at(j) {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      let left_ok = i == 0 || !is_ascii_alnum(lower.code_unit_at(i - 1))
+      let right_ok = (i + w == n) || !is_ascii_alnum(lower.code_unit_at(i + w))
+      if left_ok && right_ok {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn is_ascii_alnum(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+/// Classifies Claude error result text into `Auth` / `RateLimit` / `Model`.
+pub fn classify_claude_result(text : String) -> FailureReason {
+  let lower = ascii_lower(text)
+  if has_ascii_word(lower, "401") ||
+  has_ascii_word(lower, "403") ||
+  lower.contains("authenticat") ||
+  lower.contains("api key") {
+    return FailureReason::Auth
+  }
+  if has_ascii_word(lower, "429") ||
+  lower.contains("rate limit") ||
+  lower.contains("rate-limit") ||
+  lower.contains("rate_limit") ||
+  lower.contains("ratelimit") ||
+  lower.contains("usage limit") ||
+  lower.contains("overloaded") ||
+  lower.contains("hit your session limit") ||
+  lower.contains("hit your weekly limit") ||
+  lower.contains("hit your daily limit") ||
+  lower.contains("you've hit your limit") {
+    return FailureReason::RateLimit
+  }
+  FailureReason::Model
+}
+
+fn json_str_field(obj : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn json_bool_field(obj : base_codec::Json, key : String) -> Bool {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => false
+  }
+}
+
+fn json_int_field(obj : base_codec::Json, key : String) -> Option[Int] {
+  match base_codec::json_get(obj, key) {
+    Some(base_codec::Json::Num(d, _)) => Some(d.to_int())
+    _ => None
+  }
+}
+
+pub fn format_claude_error_result(text : String) -> String {
+  let trimmed = trim_ascii(text)
+  let mut json_start = -1
+  for i in 0..<trimmed.length() {
+    if trimmed.code_unit_at(i) == 123 {
+      json_start = i
+      break
+    }
+  }
+  if json_start >= 0 {
+    let prefix = trim_ascii(trimmed.slice(0, json_start))
+    let prefix_ok = prefix == "" || ascii_lower(prefix).starts_with("api error:")
+    if prefix_ok {
+      match base_codec::json_parse(trimmed.slice(json_start, trimmed.length())) {
+        base_codec::JsonParseResult::Ok(parsed) => {
+          match base_codec::json_get(parsed, "error") {
+            Some(err_obj) => {
+              match json_str_field(err_obj, "message") {
+                Some(m) if trim_ascii(m) != "" => return truncate_bytes_utf8(trim_ascii(m), 1000)
+                _ => ()
+              }
+            }
+            None => ()
+          }
+          match json_str_field(parsed, "message") {
+            Some(m) if trim_ascii(m) != "" => return truncate_bytes_utf8(trim_ascii(m), 1000)
+            _ => ()
+          }
+        }
+        base_codec::JsonParseResult::Err(_) => ()
+      }
+    }
+  }
+  truncate_bytes_utf8(text, 1000)
+}
+
+fn claude_result_text(frame : base_codec::Json, subtype : String) -> (String, String) {
+  match json_str_field(frame, "result") {
+    Some(r) if trim_ascii(r) != "" => return (r, format_claude_error_result(r))
+    _ => ()
+  }
+  let errs : Array[String] = []
+  let formatted : Array[String] = []
+  match base_codec::json_get(frame, "errors") {
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        match items[i] {
+          base_codec::Json::Str(s) => {
+            let t = trim_ascii(s)
+            if t != "" {
+              errs.push(t)
+              formatted.push(format_claude_error_result(t))
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  if errs.length() == 0 {
+    return (subtype, format_claude_error_result(subtype))
+  }
+  let head = if subtype == "" { "" } else { subtype + ": " }
+  (head + join_sep(errs, "; "), truncate_bytes_utf8(head + join_sep(formatted, "; "), 1000))
+}
+
+fn join_sep(parts : Array[String], sep : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<parts.length() {
+    if i > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(parts[i])
+  }
+  sb.to_string()
+}
+
+pub struct ClaudeParser {
+  pub mut session_id : Option[String]
+  pub mut busy : Bool
+  pub mut aborting : Bool
+  pub mut auth_failure : Option[String]
+  pub mut needs_interrupt : Bool
+}
+
+pub fn ClaudeParser::new(initial_session_id : Option[String]) -> ClaudeParser {
+  ClaudeParser::{
+    session_id: initial_session_id,
+    busy: false,
+    aborting: false,
+    auth_failure: None,
+    needs_interrupt: false,
+  }
+}
+
+pub fn ClaudeParser::feed_line(self : ClaudeParser, line : String) -> Array[RuntimeEvent] {
+  let out : Array[RuntimeEvent] = []
+  let trimmed = trim_ascii(line)
+  if trimmed == "" {
+    return out
+  }
+  let frame = match base_codec::json_parse(trimmed) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return out
+  }
+  let kind = json_str_field(frame, "type").unwrap_or("")
+  let subtype = json_str_field(frame, "subtype").unwrap_or("")
+
+  // Extract session_id from any frame carrying it (system/init, assistant, result).
+  match json_str_field(frame, "session_id") {
+    Some(sid) if sid != "" => {
+      let changed = match self.session_id {
+        Some(prev) => prev != sid
+        None => true
+      }
+      if changed {
+        self.session_id = Some(sid)
+        out.push(RuntimeEvent::SessionReady(sid))
+      }
+    }
+    _ => ()
+  }
+
+  if kind == "system" && subtype == "init" {
+    let was = self.busy
+    self.busy = true
+    if !was {
+      out.push(RuntimeEvent::TurnStarted)
+    }
+  } else if kind == "system" && subtype == "api_retry" {
+    let status = json_int_field(frame, "error_status").unwrap_or(0)
+    if (status == 401 || status == 403) && (self.auth_failure is None) {
+      let err_msg = match base_codec::json_get(frame, "error") {
+        Some(base_codec::Json::Str(s)) => s
+        Some(other) => base_codec::json_stringify(other)
+        None => "authentication failed"
+      }
+      self.auth_failure = Some(status.to_string() + " " + err_msg)
+      self.aborting = true
+      self.needs_interrupt = true
+    }
+  } else if kind == "stream_event" {
+    // Streaming text/thinking/tool deltas arrive via `--include-partial-messages` `stream_event` frames;
+    // the final consolidated `assistant` frame is intentionally NOT re-emitted as Live deltas
+    // (aligned with Cue `live.ts` / `claude.ts`) so text is never duplicated.
+    match base_codec::json_get(frame, "event") {
+      Some(ev) => {
+        let ev_type = json_str_field(ev, "type").unwrap_or("")
+        if ev_type == "content_block_delta" {
+          let idx = json_int_field(ev, "index").unwrap_or(0)
+          let step_id = "blk-" + idx.to_string()
+          match base_codec::json_get(ev, "delta") {
+            Some(delta) => {
+              let dtype = json_str_field(delta, "type").unwrap_or("")
+              if dtype == "text_delta" {
+                match json_str_field(delta, "text") {
+                  Some(t) if t != "" => out.push(RuntimeEvent::Live(LiveEvent::Delta(step_id, "text", t)))
+                  _ => ()
+                }
+              } else if dtype == "thinking_delta" {
+                match json_str_field(delta, "thinking") {
+                  Some(t) if t != "" => out.push(RuntimeEvent::Live(LiveEvent::Delta(step_id, "text", t)))
+                  _ => ()
+                }
+              } else if dtype == "input_json_delta" {
+                match json_str_field(delta, "partial_json") {
+                  Some(t) if t != "" => out.push(RuntimeEvent::Live(LiveEvent::Delta(step_id, "input", t)))
+                  _ => ()
+                }
+              }
+            }
+            None => ()
+          }
+        } else if ev_type == "content_block_start" {
+          let idx = json_int_field(ev, "index").unwrap_or(0)
+          let step_id = "blk-" + idx.to_string()
+          match base_codec::json_get(ev, "content_block") {
+            Some(cb) => {
+              let ctype = json_str_field(cb, "type").unwrap_or("")
+              if ctype == "text" {
+                out.push(RuntimeEvent::Live(LiveEvent::Start(step_id, "text", None, None)))
+              } else if ctype == "thinking" {
+                out.push(RuntimeEvent::Live(LiveEvent::Start(step_id, "thinking", None, None)))
+              } else if ctype == "tool_use" {
+                let tool = json_str_field(cb, "name")
+                out.push(RuntimeEvent::Live(LiveEvent::Start(step_id, "tool", tool, None)))
+              }
+            }
+            None => ()
+          }
+        } else if ev_type == "content_block_stop" {
+          let idx = json_int_field(ev, "index").unwrap_or(0)
+          out.push(RuntimeEvent::Live(LiveEvent::End("blk-" + idx.to_string())))
+        }
+      }
+      None => ()
+    }
+  } else if kind == "result" {
+    let (text, message) = claude_result_text(frame, subtype)
+    let outcome = match self.auth_failure {
+      Some(af) => TurnOutcome::Failed(FailureReason::Auth, af)
+      None => {
+        if self.aborting {
+          TurnOutcome::Aborted
+        } else if json_bool_field(frame, "is_error") {
+          TurnOutcome::Failed(classify_claude_result(text), message)
+        } else {
+          TurnOutcome::Completed
+        }
+      }
+    }
+    self.busy = false
+    self.aborting = false
+    self.auth_failure = None
+    self.needs_interrupt = false
+    out.push(RuntimeEvent::TurnEnded(outcome))
+  }
+  out
+}

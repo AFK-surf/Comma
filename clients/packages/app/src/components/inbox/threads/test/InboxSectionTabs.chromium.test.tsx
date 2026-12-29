@@ -4,21 +4,13 @@ import { CommaI18nProvider } from "@comma/i18n/react";
 import { Filter2Icon, InboxMarkUnreadIcon } from "@comma/ui/components/icons";
 import { cleanup, render, screen } from "@comma/test-utils/render";
 import { afterEach, describe, expect, it } from "vitest";
-import { commaInboxConversationRailWidth } from "../../../shellGeometry";
 import { shellLayout } from "@comma/ui/tokens";
 import { HomeSpacesScope } from "../../../homeSpacesFlag";
 import { SpaceChrome } from "../../../shell/SpaceChrome";
 import { InboxSectionTabs } from "../InboxSectionTabs";
 
-/** Where the bar stands in each shell, at its narrowest: the Inbox's own rail, the page's sidebar on the chrome. */
+/** Where the bar stands in the unified shell, at its narrowest: the page's sidebar on the chrome. */
 const shells = [
-  {
-    button: "comma-inbox-icon-button",
-    gutter: 16,
-    homeSpaces: false,
-    Rail: "aside" as const,
-    width: commaInboxConversationRailWidth,
-  },
   {
     button: "comma-chrome-icon-button",
     gutter: 0,

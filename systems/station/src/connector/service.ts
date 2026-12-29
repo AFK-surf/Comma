@@ -21,6 +21,7 @@ import { readState, writeState } from "../cloud/state.ts";
 import { version } from "../ops/version.ts";
 import { type ConnectorConfig, applyConfigFile, normalizeConfig, parseArgs, validateConfig } from "./config.ts";
 import { makeComputerUseDaemons } from "./computer-use.ts";
+import { makeWindowsLiveControlDaemons } from "./live-control-windows.ts";
 import { type StationProfiles, makeConnector, terminalConnectionError } from "./connector.ts";
 import { type ArchiveState, archiveName } from "./durable-archive.ts";
 import type { StationTaskIndex } from "./task-index.ts";
@@ -158,6 +159,7 @@ export const ConnectorLive = (argv: string[], workloadCredential: string, onOwnC
       // The computer's one access value, which every device connection of the station follows.
       const access = computerAccess(agents.config);
       const computerUseDaemons = makeComputerUseDaemons();
+      const windowsLiveControlDaemons = makeWindowsLiveControlDaemons();
       const index = stationTaskIndex(store);
       // The station's statistics, its own and those of outside sources brought in here (stats/module.ts).
       const stats = yield* statsLayer(store, data);
@@ -195,6 +197,7 @@ export const ConnectorLive = (argv: string[], workloadCredential: string, onOwnC
                 stats: stats.forHost(host),
                 screens,
                 computerUseDaemons,
+                windowsLiveControlDaemons,
                 android: android.agents,
                 // A desktop Workspace's connection: its owner may choose the local sign-in from a Comma conversation.
                 accounts: host.startsWith(INSTANCE_HOST) ? { chooseLocal: (runtime, by) => agents.accounts.chooseLocalForHost(host, runtime, by) } : undefined,

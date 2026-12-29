@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Security
 
 /// Where the credential store's one record lives (the app's: a Keychain item). Tests put memory in its place.
@@ -9,6 +10,10 @@ protocol CredentialRecord: Sendable {
     func write(_ data: Data) throws
     /// Removes the record; a record that is already gone is removed.
     func delete() throws
+}
+
+enum KeychainError: Error, Equatable {
+    case status(OSStatus)
 }
 
 /// The credential store's record as one Keychain item of this device only, never synced or backed up.
@@ -28,7 +33,7 @@ struct KeychainRecord: CredentialRecord {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw HostFailure(message: "The Keychain answered \(status).") }
+        guard status == errSecSuccess, let data = result as? Data else { throw KeychainError.status(status) }
         return data
     }
 
@@ -40,12 +45,12 @@ struct KeychainRecord: CredentialRecord {
             insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             status = SecItemAdd(insert as CFDictionary, nil)
         }
-        guard status == errSecSuccess else { throw HostFailure(message: "The Keychain answered \(status).") }
+        guard status == errSecSuccess else { throw KeychainError.status(status) }
     }
 
     func delete() throws {
         let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw HostFailure(message: "The Keychain answered \(status).") }
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError.status(status) }
     }
 }
 
@@ -154,6 +159,7 @@ final class SessionCustody: @unchecked Sendable {
     private var open: LeasedBearer?
     private var epoch: Int64 = 0
 
+    private static let log = Logger(subsystem: "surf.comma.ios", category: "session")
     private static let maxRecordBytes = 1_048_576
     /// The accounts kept signed in besides the one in use (the core's `MAX_KEPT_CREDENTIALS`).
     private static let maxKept = 7
@@ -166,6 +172,35 @@ final class SessionCustody: @unchecked Sendable {
 
     // MARK: The store
 
+    private enum DecodeFailure: Error {
+        case oversized
+        case invalidJSON
+        case invalidRecord
+
+        var label: String {
+            switch self {
+            case .oversized: "oversized"
+            case .invalidJSON: "invalid_json"
+            case .invalidRecord: "invalid_record"
+            }
+        }
+    }
+
+    private static func logFailure(operation: String, error: any Error, bytes: Int? = nil) {
+        if let keychain = error as? KeychainError, case .status(let status) = keychain {
+            Self.log.error("Credential store \(operation, privacy: .public) failed: keychain_status=\(status)")
+        } else if let decode = error as? DecodeFailure {
+            Self.log.error("Credential store \(operation, privacy: .public) failed: reason=\(decode.label, privacy: .public) bytes=\(bytes ?? 0)")
+        } else {
+            let code = (error as NSError).code
+            if let bytes {
+                Self.log.error("Credential store \(operation, privacy: .public) failed: ns_error_code=\(code) bytes=\(bytes)")
+            } else {
+                Self.log.error("Credential store \(operation, privacy: .public) failed: ns_error_code=\(code)")
+            }
+        }
+    }
+
     private func load() {
         guard !loaded else { return }
         loaded = true
@@ -173,22 +208,37 @@ final class SessionCustody: @unchecked Sendable {
         active = nil
         kept = []
         pending = []
+        let data: Data?
         do {
-            guard let data = try record.read() else { return }
-            guard data.count <= Self.maxRecordBytes,
-                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw HostFailure(message: "unreadable") }
+            data = try record.read()
+        } catch {
+            Self.logFailure(operation: "read", error: error)
+            unreadable = true
+            return
+        }
+        guard let data else { return }
+        do {
+            guard data.count <= Self.maxRecordBytes else { throw DecodeFailure.oversized }
+            let rawObject: Any
+            do {
+                rawObject = try JSONSerialization.jsonObject(with: data)
+            } catch {
+                throw DecodeFailure.invalidJSON
+            }
+            guard let json = rawObject as? [String: Any] else { throw DecodeFailure.invalidRecord }
             active = (json["active"] as? [String: Any]).flatMap(Self.credential)
             kept = try (json["kept"] as? [[String: Any]] ?? []).map { item in
-                guard let credential = Self.credential(item) else { throw HostFailure(message: "unreadable") }
+                guard let credential = Self.credential(item) else { throw DecodeFailure.invalidRecord }
                 return credential
             }
             pending = try (json["pending"] as? [[String: Any]] ?? []).map { item in
                 guard let token = item["token"] as? String, let audience = item["audience"] as? String else {
-                    throw HostFailure(message: "unreadable")
+                    throw DecodeFailure.invalidRecord
                 }
                 return PendingRevocation(token: token, audience: audience, sessionId: (item["sessionId"] as? String).flatMap { $0.isEmpty ? nil : $0 })
             }
         } catch {
+            Self.logFailure(operation: "decode", error: error, bytes: data.count)
             unreadable = true
             active = nil
             kept = []
@@ -220,9 +270,18 @@ final class SessionCustody: @unchecked Sendable {
             if let session = item.sessionId { out["sessionId"] = session }
             return out
         }
+        let encoded: Data
         do {
-            try record.write(try JSONSerialization.data(withJSONObject: json))
+            encoded = try JSONSerialization.data(withJSONObject: json)
         } catch {
+            Self.logFailure(operation: "encode", error: error)
+            loaded = false
+            throw error
+        }
+        do {
+            try record.write(encoded)
+        } catch {
+            Self.logFailure(operation: "write", error: error)
             loaded = false
             throw error
         }
@@ -297,8 +356,12 @@ final class SessionCustody: @unchecked Sendable {
      */
     func change(_ change: [String: Any]) throws -> Any? {
         try lock.withLock {
-            load()
             let kind = change["kind"] as? String
+            if kind == "quarantine" {
+                guard let ref = change["issued"] as? String else { return false }
+                return quarantine(ref)
+            }
+            load()
             if unreadable && kind != "release" { return nil }
             switch kind {
             case "commit":
@@ -356,9 +419,6 @@ final class SessionCustody: @unchecked Sendable {
                 try save(active, distinct(pending + [PendingRevocation(token: gone.token, audience: gone.audience, sessionId: gone.sessionId)]),
                          kept: kept.filter { $0.token != token })
                 return view()
-            case "quarantine":
-                guard let ref = change["issued"] as? String else { return false }
-                return quarantine(ref)
             case "release":
                 if let ref = change["issued"] as? String { issued[ref] = nil }
                 return true
@@ -382,6 +442,9 @@ final class SessionCustody: @unchecked Sendable {
      * probe that reflected it); any other is queued.
      */
     private func quarantine(_ ref: String) -> Bool {
+        if unreadable { loaded = false }
+        load()
+        if unreadable { return false }
         let known = issued[ref]
         guard let token = known?.token ?? tokenFor(ref) else { return false }
         let current = active
@@ -409,7 +472,6 @@ final class SessionCustody: @unchecked Sendable {
     /// The core never took the answer to request `request` (it gave the request up): what it carried is queued.
     func dropped(_ request: UInt64) {
         lock.withLock {
-            load()
             for (ref, value) in issued where value.request == request { _ = quarantine(ref) }
         }
     }
@@ -417,7 +479,6 @@ final class SessionCustody: @unchecked Sendable {
     /// The core went: every bearer it had not settled is queued for revocation.
     func coreExited() {
         lock.withLock {
-            load()
             for ref in Array(issued.keys) { _ = quarantine(ref) }
         }
     }

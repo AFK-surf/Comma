@@ -114,7 +114,7 @@ pub struct ComputeAction {
 pub fn expected_binding(s : Option[ComputeNodeState]) -> Option[ComputeExpectedBinding] {
   match s {
     Some(x) if x.binding_workspace_id != "" =>
-      Some(ComputeExpectedBinding::{ workspace_id: x.binding_workspace_id, registration_id: x.binding_registration_id, binding_revision: x.binding_revision, confirmation_id: x.confirmation_id })
+    Some(ComputeExpectedBinding::{ workspace_id: x.binding_workspace_id, registration_id: x.binding_registration_id, binding_revision: x.binding_revision, confirmation_id: x.confirmation_id })
     _ => None
   }
 }
@@ -500,16 +500,16 @@ fn describe_card(state : Option[ComputeNodeState], mt : Option[HostMaintenanceSt
   let installation = match mt { Some(h) => h.installation; None => "" }
   match (mt, op) {
     (Some(h), Some(o)) if force_available && !m_pending && h.force_recovery_recommended && o.outcome == "failed" =>
-      return { ..attention_card(force_recovery_reason(o), Some(("force_recovery", msg("compute_maintenance_force_action")))), notice: maintenance_failure_reason(o) }
+    return { ..attention_card(force_recovery_reason(o), Some(("force_recovery", msg("compute_maintenance_force_action")))), notice: maintenance_failure_reason(o) }
     (Some(h), _) if h.record_unreadable => return attention_card(msg("compute_reason_record_unreadable"), Some(("check_status", msg("compute_check_status"))))
     (_, Some(o)) if !m_pending && o.outcome == "failed" =>
-      return attention_card(maintenance_failure_reason(o), if maintenance_needs_reset(o) {
-        Some(("reinstall_reset", msg("compute_maintenance_action_reinstall_reset")))
-      } else if o.can_resume {
-        Some(("resume_maintenance", msg("compute_maintenance_continue")))
-      } else {
-        None
-      })
+    return attention_card(maintenance_failure_reason(o), if maintenance_needs_reset(o) {
+      Some(("reinstall_reset", msg("compute_maintenance_action_reinstall_reset")))
+    } else if o.can_resume {
+      Some(("resume_maintenance", msg("compute_maintenance_continue")))
+    } else {
+      None
+    })
     _ => ()
   }
   // (a request in flight or a receipt Main has not finished)
@@ -566,7 +566,7 @@ pub fn maintenance_title(h : Option[HostMaintenanceState], pending : Bool, unrea
     }
     _ if pending => msg("compute_maintenance_preparing")
     Some(o) if needs_install && o.action == "uninstall" =>
-      if o.data_policy == "reset" { msg("compute_maintenance_uninstalled_reset") } else { msg("compute_maintenance_uninstalled_preserve") }
+    if o.data_policy == "reset" { msg("compute_maintenance_uninstalled_reset") } else { msg("compute_maintenance_uninstalled_preserve") }
     _ if needs_install => msg("compute_maintenance_not_installed")
     _ if update_required || (match h { Some(x) => x.update_available; None => false }) => msg("compute_ui_update_available")
     _ => match h { Some(x) if x.installation == "installed" => msg("compute_maintenance_installed"); _ => msg("compute_maintenance_unknown") }
@@ -865,7 +865,10 @@ fn disk_usage(parent : view::View, d : ComputeDisk) -> Unit {
           let _ = part.clips(view::Live::Is(true))
           let _ = part.box(fn(s : view::View) -> Unit {
             let _ = s.over(view::Live::Is(true)).fill().points(view::Live::Is(false)).shapes(view::Live::By(fn() {
-              let (w, h) = s.laid_size()
+              let (w, h) = match s.laid_size_told() {
+                Some(sz) => sz
+                None => s.laid_size()
+              }
               disk_stripes(w, h, comma_ui::colors().fg_quaternary)
             }))
           })
@@ -1168,37 +1171,37 @@ pub fn compute_recovery_section(parent : view::View, port : ComputePort, r : Com
   }
   match (chosen, page) {
     (Some(c), Some(p)) =>
-      device_section(parent, "", fn(_a : view::View) { () }, fn(s : view::View) {
-        device_card(s, fn(card : view::View) {
-          let facts = [
-            (msg("compute_ui_account"), if p.account != "" { p.account } else { msg("compute_ui_account_unknown") }),
-            (msg("compute_ui_device"), c.label), (msg("compute_ui_workspace"), label(c.workspace_id)),
-            (msg("compute_ui_service"), msg("compute_activity_unknown")),
-          ]
-          for i, f in facts {
-            row(card, f.0, f.1, fn(_x : view::View) { () }, dense=true, last=i == facts.length() - 1, whole=true)
-          }
-        })
-        // (`compute-actions compute-note`: the actions a step below the facts)
-        let _ = s.box(fn(b : view::View) -> Unit {
-          let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, 0.0)))
-          compute_actions(b, fn(a : view::View) {
-            if rows.length() > 1 { compute_act(a, msg("settings_profile_cancel"), fn() { comma_ui::cause(fn() { r.pick.set("") }) }) }
-            compute_act(a, msg("compute_recovery_title"), fn() { (r.recover)(c.key, p.confirmation_id) }, disabled=pending, hierarchy=comma_ui::Hierarchy::Primary)
-          })
+    device_section(parent, "", fn(_a : view::View) { () }, fn(s : view::View) {
+      device_card(s, fn(card : view::View) {
+        let facts = [
+          (msg("compute_ui_account"), if p.account != "" { p.account } else { msg("compute_ui_account_unknown") }),
+          (msg("compute_ui_device"), c.label), (msg("compute_ui_workspace"), label(c.workspace_id)),
+          (msg("compute_ui_service"), msg("compute_activity_unknown")),
+        ]
+        for i, f in facts {
+          row(card, f.0, f.1, fn(_x : view::View) { () }, dense=true, last=i == facts.length() - 1, whole=true)
+        }
+      })
+      // (`compute-actions compute-note`: the actions a step below the facts)
+      let _ = s.box(fn(b : view::View) -> Unit {
+        let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, 0.0)))
+        compute_actions(b, fn(a : view::View) {
+          if rows.length() > 1 { compute_act(a, msg("settings_profile_cancel"), fn() { comma_ui::cause(fn() { r.pick.set("") }) }) }
+          compute_act(a, msg("compute_recovery_title"), fn() { (r.recover)(c.key, p.confirmation_id) }, disabled=pending, hierarchy=comma_ui::Hierarchy::Primary)
         })
       })
+    })
     _ =>
-      if rows.length() > 0 {
-        // (a card each, one right after the other)
-        for c in rows {
-          device_card(parent, fn(card : view::View) {
-            row(card, msg("compute_recovery_candidate", args=[("id", c.label)]), label(c.workspace_id), fn(x : view::View) {
-              compute_act(x, msg("compute_recovery_select"), fn() { comma_ui::cause(fn() { r.pick.set(c.key) }) }, disabled=pending)
-            }, last=true, whole=true)
-          })
-        }
+    if rows.length() > 0 {
+      // (a card each, one right after the other)
+      for c in rows {
+        device_card(parent, fn(card : view::View) {
+          row(card, msg("compute_recovery_candidate", args=[("id", c.label)]), label(c.workspace_id), fn(x : view::View) {
+            compute_act(x, msg("compute_recovery_select"), fn() { comma_ui::cause(fn() { r.pick.set(c.key) }) }, disabled=pending)
+          }, last=true, whole=true)
+        })
       }
+    }
   }
   if !pending && page.is_some() && rows.length() == 0 { compute_plain(parent, msg("compute_recovery_none")) }
   let next = match page { Some(p) if p.workspace_id == port.workspace_id => p.next_cursor; _ => "" }

@@ -132,7 +132,7 @@ Desktop voice calls send the caller's verified `local_device_id` on `session.sta
 
 ## Chat dynamic UI
 
-`dynamic_ui` is immutable Message content under [tool rules](../systems/apps/salix_agent/lib/salix_agent/tools/dynamic_ui.ex); reads need Conversation authorization. Routers emit declarative `view` widgets directly; Workers keep full `ui.create`.
+`dynamic_ui` is immutable Message content under [tool rules](../systems/apps/salix_agent/lib/salix_agent/tools/dynamic_ui.ex); reads need Conversation authorization. Structured or visual answers default to views (`when_to_show/0`). Routers emit only `view`.
 - Iframe: `comma-ui://runtime/`, `sandbox="allow-scripts"`, no preload, credentials, or same-origin. CSP blocks connections, nested frames, and forms; HTTPS images, styles, fonts, and scripts are allowed (no private data in URLs). Request hooks: `main/security.ts`.
 - Electron strips Cookie, Authorization, and Referer (8 concurrent, 128 req/10 s per window; no byte/memory quotas).
 - `comma.card` uses [card contract](../clients/packages/chat-contract/src/dynamic-ui/cardContract.ts). Mac and web run at most 3 frames.

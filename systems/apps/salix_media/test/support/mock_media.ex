@@ -25,8 +25,8 @@ defmodule SalixMedia.MockMedia do
       )
 
   @doc "Set the canned JSON response for a given request path."
-  def set(path, resp),
-    do: Agent.update(__MODULE__, fn s -> put_in(s, [:responses, path], resp) end)
+  def set(path, resp, status \\ 200),
+    do: Agent.update(__MODULE__, fn s -> put_in(s, [:responses, path], {status, resp}) end)
 
   def last_request, do: Agent.get(__MODULE__, & &1.last_request)
   def last_raw_body, do: Agent.get(__MODULE__, & &1.last_raw_body)
@@ -40,7 +40,7 @@ defmodule SalixMedia.MockMedia do
     content_type = conn |> get_req_header("content-type") |> List.first() || ""
 
     req =
-      if String.contains?(String.downcase(content_type), "multipart/form-data") do
+      if raw == "" or String.contains?(String.downcase(content_type), "multipart/form-data") do
         nil
       else
         Jason.decode!(raw)
@@ -58,10 +58,10 @@ defmodule SalixMedia.MockMedia do
       }
     end)
 
-    resp = Agent.get(__MODULE__, fn s -> s.responses[path] || %{} end)
+    {status, resp} = Agent.get(__MODULE__, fn s -> Map.get(s.responses, path, {200, %{}}) end)
 
     conn
     |> put_resp_content_type("application/json")
-    |> send_resp(200, Jason.encode!(resp))
+    |> send_resp(status, Jason.encode!(resp))
   end
 end

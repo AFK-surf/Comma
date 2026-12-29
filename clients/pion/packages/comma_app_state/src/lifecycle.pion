@@ -1210,6 +1210,14 @@ pub fn is_camera_photo(name : String) -> Bool {
 }
 
 ///|
+/// A picture name that is uploaded as an image rather than staged as a local-file snapshot
+/// (upload images, camera photos, and `.bmp`).
+pub fn is_local_image_name(name : String) -> Bool {
+  let n = ascii_lower(name)
+  n.ends_with(".png") || n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".gif") || n.ends_with(".webp") || n.ends_with(".heic") || n.ends_with(".heif") || n.ends_with(".bmp")
+}
+
+///|
 /// The most bytes a camera photo to be made a JPEG has (protocol.ts `MAX_ATTACHMENT_BYTES`).
 pub let CAMERA_PHOTO_MAX_BYTES : Int64 = 10000000L
 
@@ -1264,11 +1272,11 @@ pub fn Attachments::new() -> Attachments {
 /// Pasted bytes or dropped files (key, name, size each) added: each one at most `max_bytes`, `ATTACHMENTS_MAX` uploads
 /// and `LOCAL_FILES_MAX` files from this computer (`disk`, no picture); what would pass a bound is refused and said.
 /// Answers the keys to upload now.
-pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES, disk~ : Bool = false) -> (Attachments, Array[String]) {
+pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64)], pasted : Bool, max_bytes~ : Int64 = ATTACHMENT_MAX_BYTES, disk~ : Bool = false, local_flags~ : Option[Array[Bool]] = None) -> (Attachments, Array[String]) {
   let items = self.items.copy()
   let start : Array[String] = []
   let mut refused : Option[String] = None
-  for f in files {
+  for i, f in files {
     let mut known = false
     for it in items {
       if it.key == f.0 {
@@ -1282,7 +1290,10 @@ pub fn Attachments::add(self : Attachments, files : Array[(String, String, Int64
       refused = Some("too_large")
       continue
     }
-    let local = disk && !is_upload_image(f.1)
+    let local = match local_flags {
+      Some(flags) => i < flags.length() && flags[i]
+      None => disk && !is_local_image_name(f.1)
+    }
     let mut there = 0
     for it in items {
       if it.is_local() == local { there = there + 1 }
@@ -1494,6 +1505,9 @@ pub struct DesktopCallState {
   pub selected_speaker : String
   // Optional inline media error (e.g., mic permission denied / unavailable).
   pub media_error : String
+  // How many calls' ends were said as failures (each a toast, in the main window): what shows no toasts, the
+  // menu bar's chat panel, hands over to that window as this grows.
+  pub end_failed : Int
 }
 
 pub let desktop_call_idle : DesktopCallState = DesktopCallState::{
@@ -1519,6 +1533,7 @@ pub let desktop_call_idle : DesktopCallState = DesktopCallState::{
   selected_mic: "",
   selected_speaker: "",
   media_error: "",
+  end_failed: 0,
 }
 
 ///|
@@ -1590,4 +1605,6 @@ pub enum DesktopCallAct {
   FedLevels(Double, Double)
   FedDevices(Array[String], Array[String], String, String)
   FedMediaError(String)
+  // A call's end was said as a failure (`DesktopCallState.end_failed` counts them).
+  FedEndFailed
 }

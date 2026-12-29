@@ -32,6 +32,7 @@ export function useThreadTurnWindow({
   draftTimestamp,
   earlier,
   follow: { isFollowing, isRevealingMessage, scrollRootRef },
+  keptMessageIds,
   outgoing: { outgoingPresentations, outgoingTurnKeys },
   pendingUserMessage,
 }: {
@@ -42,6 +43,8 @@ export function useThreadTurnWindow({
   draftTimestamp: EntryTimestamp | undefined;
   earlier: EarlierHistory;
   follow: Pick<Follow, "isFollowing" | "isRevealingMessage" | "scrollRootRef">;
+  /** Messages something plays in. */
+  keptMessageIds: readonly string[];
   outgoing: Pick<OutgoingPresentations, "outgoingPresentations" | "outgoingTurnKeys">;
   pendingUserMessage: ChatMessage | undefined;
 }) {
@@ -74,18 +77,22 @@ export function useThreadTurnWindow({
     if (pendingUserMessage) keys.add(messageTurnKey(pendingUserMessage));
     return keys;
   }, [outgoingTurnKeys, pendingUserMessage]);
-  // Only a question holds its reply's turn mounted. A settled node shows when
-  // the reader reaches that turn, like the rest of the history, and a node
-  // with no reply is on the newest turn, which the window always holds.
+  // Only a question holds its reply's turn mounted, and what plays in a message
+  // holds that message's. A settled node shows when the reader reaches that
+  // turn, like the rest of the history, and a node with no reply is on the
+  // newest turn, which the window always holds.
   const heldTurnKeys = useMemo(() => {
     const keys = new Set<string>();
-    for (const tail of anchoredTails ?? []) {
-      if (!tail.awaitsDecision || tail.messageId === undefined) continue;
-      const key = windowKeyByMessage.get(tail.messageId);
+    const hold = (messageId: string) => {
+      const key = windowKeyByMessage.get(messageId);
       if (key) keys.add(key);
+    };
+    for (const tail of anchoredTails ?? []) {
+      if (tail.awaitsDecision && tail.messageId !== undefined) hold(tail.messageId);
     }
+    for (const messageId of keptMessageIds) hold(messageId);
     return keys;
-  }, [anchoredTails, windowKeyByMessage]);
+  }, [anchoredTails, keptMessageIds, windowKeyByMessage]);
   const getWindowViewport = useCallback(() => {
     const root = scrollRootRef.current;
     if (root?.getAttribute("data-slot") === "scroll-area-viewport") {

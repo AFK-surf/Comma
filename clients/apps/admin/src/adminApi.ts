@@ -1,3 +1,4 @@
+import * as Models from "./modelControlSchemas";
 // The Admin API as an Effect service. Each request is made for the signed-in lease (adminSession.ts): it carries the
 // lease's session headers and is stopped (failing `AdminSessionClosed`) when the lease ends. A refusal fails
 // `AdminApiError` with the server's status and code; a 401, or a 409 naming the session, also goes back to the auth
@@ -280,7 +281,7 @@ export interface UpdateCmftAccountInput {
 
 type Request<A> = Effect.Effect<A, AdminRequestError>;
 
-export interface AdminApiShape extends HostedModelsApiShape {
+export interface AdminApiShape extends HostedModelsApiShape, ModelControlApi {
   listCmftProjects(options?: { orgId?: string }): Request<ReadonlyArray<CmftProject>>;
   getCmftProject(projectId: string): Request<CmftProject>;
   setCmftProjectMode(
@@ -1238,6 +1239,7 @@ export const AdminApiLive = Layer.effect(
           method: "PATCH",
         }),
       ...hostedModelsApi(lenient),
+      ...modelControlApi(lenient),
     };
     return api;
   })
@@ -1551,5 +1553,92 @@ function hostedModelsApi(lenient: LenientRequest): HostedModelsApiShape {
         body: { ...commandBody(metadata), expected_revision: expectedRevision },
         method: "DELETE",
       }),
+  };
+}
+
+interface ModelControlApi {
+  readonly listProviderProfiles: Request<Models.Providers>;
+  getProviderProfile(id: string): Request<Models.Provider>;
+  readonly getModelCatalog: Request<Models.Catalog>;
+  readonly getPlatformDefaults: Request<Models.PlatformDefaults>;
+  readonly listPackageMultipliers: Request<typeof Models.PackageMultipliers.Type>;
+  resolveModel(plan: string, model: string): Request<Models.Resolution>;
+  writeModelControl(
+    command: ModelControlCommand,
+    metadata: AdminCommandMetadata
+  ): Request<unknown>;
+}
+
+export type ModelControlCommand =
+  | { kind: "provider-create"; payload: Record<string, unknown> }
+  | {
+      kind: "provider-update" | "provider-delete";
+      id: string;
+      payload: Record<string, unknown>;
+    }
+  | { kind: "defaults"; payload: Record<string, unknown> }
+  | {
+      kind: "multiplier";
+      row: Models.PackageMultiplier;
+      override: Record<string, string> | null;
+    };
+
+const modelControlBase = "/v1/comma/admin";
+const providerPath = (id: string) =>
+  `${modelControlBase}/models/providers/${encodeURIComponent(id)}`;
+
+function modelControlApi(request: LenientRequest): ModelControlApi {
+  const providers = `${modelControlBase}/models/providers`;
+  const defaults = `${modelControlBase}/models/platform-defaults`;
+  const multipliers = `${modelControlBase}/billing/package-multipliers`;
+  return {
+    listProviderProfiles: Effect.suspend(() => request(providers, Models.Providers)),
+    getProviderProfile: (id) => request(providerPath(id), Models.Provider),
+    getModelCatalog: Effect.suspend(() =>
+      request(`${modelControlBase}/models/catalog`, Models.Catalog)
+    ),
+    getPlatformDefaults: Effect.suspend(() =>
+      request(defaults, Models.PlatformDefaults)
+    ),
+    listPackageMultipliers: Effect.suspend(() =>
+      request(multipliers, Models.PackageMultipliers)
+    ),
+    resolveModel: (plan, model) =>
+      request(`${modelControlBase}/models/preview`, Models.Resolution, {
+        method: "POST",
+        body: { plan_code: plan, logical_model_id: model },
+      }),
+    writeModelControl: (command, metadata) => {
+      const envelope = commandBody(metadata);
+      switch (command.kind) {
+        case "provider-create":
+          return request(providers, Schema.Unknown, {
+            method: "POST",
+            body: { ...command.payload, ...envelope },
+          });
+        case "provider-update":
+        case "provider-delete":
+          return request(providerPath(command.id), Schema.Unknown, {
+            method: command.kind === "provider-update" ? "PATCH" : "DELETE",
+            body: { ...command.payload, ...envelope },
+          });
+        case "defaults":
+          return request(defaults, Schema.Unknown, {
+            method: "PUT",
+            body: { ...command.payload, ...envelope },
+          });
+        case "multiplier":
+          return request(multipliers, Schema.Unknown, {
+            method: "PUT",
+            body: {
+              ...envelope,
+              package_code: command.row.package_code,
+              version: command.row.version,
+              expected_revision: command.row.override_revision,
+              credit_multipliers_override: command.override,
+            },
+          });
+      }
+    },
   };
 }

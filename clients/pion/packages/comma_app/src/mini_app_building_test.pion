@@ -36,3 +36,65 @@ test "chat: Mini App build Task shows building placeholder before deploy and upg
   debug_assert(!shows(t, msg("mini_app_building_status")), "hides placeholder for non-Mini-App Task")
   t.dispose()
 }
+
+test "chat: delegated image-generation Task shows normal-map skeleton while in progress and hides once it ends" {
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "u-1", from: "", at_ms: now - 120000L, parts: [comma_app_state::Part::Said("生成一张猫猫图")] },
+    comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("在画了，好了发你"), comma_app_state::Part::TaskCard("t-q4")] },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Image, "t-q4")]))))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Status, label="chat-image-generating").length() == 1, "shows dedicated image-generation skeleton under delegated Task card")
+
+  // Wave animation must be paint-only (zero tree relayouts).
+  for i = 0; i < 8; i = i + 1 {
+    t.run_for(100.0)
+    let laid = t.frame_perf().tree_laid
+    debug_assert(laid == 0, "image skeleton frame \{i} must not relayout: tree_laid=\{laid}")
+  }
+
+  // Once the Task ends with no picture, the placeholder unmounts cleanly.
+  let over : Array[comma_app_state::TaskItem] = []
+  for x in m.tasks.untracked() {
+    over.push(if x.id == "t-q4" { comma_app_state::TaskItem::{ ..x, state: comma_app_state::TaskState::Cancelled } } else { x })
+  }
+  m.tasks.set(over)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMediaGen([]))))
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Status, label="chat-image-generating").length() == 0, "hides image-generation skeleton once the Task ends")
+  t.dispose()
+}
+
+test "chat: delegated image-generation Task shows unified bottom skeleton, survives NeedsReview handoff, and clears after grace" {
+  let now = comma_app_state::fixture_now_ms
+  let msgs = [
+    comma_app_state::Message::{ id: "u-1", from: "", at_ms: now - 120000L, parts: [comma_app_state::Part::Said("画一只橘猫")] },
+    comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: now - 60000L, parts: [comma_app_state::Part::Markdown("好的，正在生成"), comma_app_state::Part::TaskCard("t-q4")] },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMediaGen([(comma_app_state::ChatMediaKind::Image, "t-q4")]))))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(t.all(view::Role::Status, label="chat-image-generating").length() == 1, "shows bottom image-generation skeleton for delegated Task")
+
+  // Transition Task to NeedsReview (ready_for_review): skeleton must stay alive during handoff grace window.
+  let updated_tasks : Array[comma_app_state::TaskItem] = []
+  for item in m.tasks.untracked() {
+    if item.id == "t-q4" {
+      updated_tasks.push(comma_app_state::TaskItem::{ ..item, state: comma_app_state::TaskState::NeedsReview })
+    } else {
+      updated_tasks.push(item)
+    }
+  }
+  m.tasks.set(updated_tasks)
+  t.run_for(200.0)
+  debug_assert(t.all(view::Role::Status, label="chat-image-generating").length() == 1, "keeps image-generation skeleton alive during NeedsReview handoff")
+
+  // After the 15s handoff grace window expires with no image and Router idle, skeleton clears cleanly (no permanent lock-in).
+  t.run_for(16000.0)
+  debug_assert(t.all(view::Role::Status, label="chat-image-generating").length() == 0, "unmounts image-generation skeleton when NeedsReview handoff grace expires")
+  t.dispose()
+}

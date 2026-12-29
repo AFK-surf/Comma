@@ -207,6 +207,41 @@ defmodule CommaWeb.OrganizationDriveTest do
 
     for policy <- ["external", "unbound"], do: assert_denied(as.(policy), path)
 
+    # An external chat's Worker reads what is under /org/external, and only that.
+    outside = "/org/external/faq.md"
+    assert {:ok, nil} = FileBackend.prepare_write(a.tool, outside, "for customers")
+    assert {:ok, nil} = FileBackend.prepare_write(a.tool, "/org/external-prices.md", "internal")
+
+    triage =
+      swarm
+      |> Map.merge(%{group_triage_policy: :read_only})
+      |> Map.put(:trusted_origins, [
+        %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "conversation_id" => "cnv1_own",
+          "group_triage" => %{
+            "provider" => "telegram",
+            "connect_id" => "con_tg",
+            "chat_id" => "-1001",
+            "thread_key" => "",
+            "external" => true
+          }
+        }
+      ])
+
+    for external <- [as.("external"), triage] do
+      assert {:ok, "for customers", false} = FileBackend.read(external, outside)
+      assert FileBackend.list(external, "/org/external") == [outside]
+      assert {:error, :forbidden} = FileBackend.list(external, "/org")
+      assert {:error, :forbidden} = FileBackend.read(external, "/org/external-prices.md")
+      assert {:error, :forbidden} = FileBackend.prepare_write(external, outside, "changed")
+      assert {:error, :forbidden} = FileBackend.prepare_delete(external, outside)
+      assert_denied(external, path)
+    end
+
+    assert_denied(as.("unbound"), outside)
+
     assert {:ok, "public facts", false} = FileBackend.read(a.tool, path)
   end
 

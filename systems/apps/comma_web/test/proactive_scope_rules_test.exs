@@ -34,6 +34,548 @@ defmodule CommaWeb.ProactiveScopeRulesTest do
     :ok
   end
 
+  describe "Router closure authority" do
+    setup do
+      {:ok, owner} =
+        Accounts.create_user(%{
+          "email" => "boundary-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+        })
+
+      workspace = create_ready_workspace!(owner, %{"name" => "Router boundary"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
+      group = workspace["default_group_id"]
+      {:ok, _, ctx, home} = HomeMail.context(owner, %{}, group)
+      now = SystemsClock.utc_now()
+
+      items =
+        for {repo, n} <- Enum.with_index(~w(alpha beta beta beta beta monoid monoid), 1) do
+          account = if n == 7, do: "other", else: "work"
+          url = "https://github.com/example/#{repo}/pull/#{min(n, 6)}"
+
+          %{
+            "item_key" => "pr-#{n}",
+            "toolkit" => "github",
+            "app" => "GitHub",
+            "url" => url,
+            "title" => "Review #{min(n, 6)}",
+            "excerpt" => "Review today",
+            "relationship" => "assigned_to_you",
+            "facts" => %{},
+            "sourceId" => account
+          }
+        end
+
+      collected =
+        items
+        |> Enum.group_by(& &1["sourceId"])
+        |> Map.new(fn {id, group} ->
+          {id, %{"toolkit" => "github", "app" => "GitHub", "items" => group}}
+        end)
+
+      sources =
+        for id <- Map.keys(collected),
+            do: %{"connectionId" => id, "toolkit" => "github", "enabled" => true}
+
+      profile = Comma.Repo.update!(Ecto.Changeset.change(profile, sources: sources))
+
+      {:ok, _} =
+        Comma.MemberSourceItems.record(
+          profile.id,
+          %{collected: collected},
+          Map.keys(collected),
+          now
+        )
+
+      rows = Comma.MemberSourceItems.current(profile.id) |> Enum.flat_map(& &1.items)
+      assert length(rows) == 7
+
+      :ok =
+        Comma.MemberSourceItems.settle(rows, %{
+          "outcome" => "quiet",
+          "role" => "act",
+          "due_at" => DateTime.to_unix(now, :millisecond) + 86_400_000,
+          "at" => DateTime.to_unix(now, :millisecond)
+        })
+
+      cards =
+        for item <- items do
+          id = item["item_key"]
+
+          {:ok, :ok} =
+            Comma.OpenThreads.upsert_assigned(profile.id, %{
+              source_id: item["sourceId"],
+              toolkit: "github",
+              thread_key: id,
+              summary: item["title"],
+              url: item["url"],
+              due_on: Date.add(DateTime.to_date(now), 1),
+              evidence_at: now
+            })
+
+          msg =
+            deliver_direct_home!(
+              group,
+              home,
+              owner["id"],
+              ctx,
+              profile,
+              Map.merge(slack_item(id, item["url"], item["title"], now), item),
+              id
+            )
+
+          {msg["metadata"]["mail_source"], msg["message_id"]}
+        end
+
+      entries = fn ->
+        {:ok, conv} = Conversations.get_group_conversation_record(group, home)
+        MailInteraction.entries(conv)
+      end
+
+      debts = fn ->
+        {Enum.map(rows, &Comma.Repo.get!(Comma.Data.MemberSourceItem, &1.id).attention["due_at"]),
+         Comma.OpenThreads.list(profile.id) |> Enum.sort_by(& &1.id)}
+      end
+
+      %{owner: owner["id"], ctx: ctx, home: home, cards: cards, entries: entries, debts: debts}
+    end
+
+    for action <- ~w(snooze draft link_task resume) do
+      @tag :slice2_r1
+      test "unbound #{action} cannot change a reminder even when only one is open", c do
+        [card = {key, id} | rest] = c.cards
+
+        for other = {_, msg} <- rest do
+          assert {:ok, _} =
+                   close(CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "done", msg), other)
+        end
+
+        ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "别推 Monoid 任务了")
+        before = {c.entries.(), c.debts.()}
+
+        for supplied <- [%{}, %{"key" => key}] do
+          args =
+            Map.merge(supplied, %{
+              "action" => unquote(action),
+              "request_id" => SalixStore.Ids.new_message_id(),
+              "run_at" => SystemsClock.system_time(:millisecond) + 60000
+            })
+
+          assert {:error, :proactive_target_required} = Proactive.act(args, ctx)
+        end
+
+        assert {:ok, _} = mute(ctx, "github_repo:example/monoid")
+        assert {:error, :proactive_target_required} = close(ctx, card, unquote(action))
+        assert {c.entries.(), c.debts.()} == before
+        assert c.entries.()[key]["home_message_id"] == id
+      end
+    end
+
+    @tag :slice2_r1
+    test "clearing B from a reply to A grants no card or thread write", c do
+      [card = {_, id} | _] = c.cards
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "unmute beta", id)
+
+      assert {:ok, _} =
+               Proactive.act(
+                 %{
+                   "action" => "scope_rule",
+                   "scope_mode" => "clear",
+                   "key" => "github_repo:example/beta",
+                   "request_id" => "clear"
+                 },
+                 ctx
+               )
+
+      before = {c.entries.(), c.debts.()}
+      {_, threads} = c.debts.()
+      t = Enum.find(threads, &(&1.summary == "Review 1"))
+
+      assert {:error, :proactive_target_required} =
+               Proactive.thread(%{"id" => t.id, "status" => "resolved"}, ctx)
+
+      for action <- ~w(dismiss handled snooze draft link_task resume),
+          do: assert({:error, :proactive_target_required} = close(ctx, card, action))
+
+      assert {c.entries.(), c.debts.()} == before
+    end
+
+    @tag :slice2_r1
+    test "a card reply can snooze exactly the card it references", c do
+      [{key, id} | _] = c.cards
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "after lunch", id)
+      at = SystemsClock.system_time(:millisecond) + 60000
+
+      assert {:ok, %{"state" => "snoozed", "run_at" => ^at}} =
+               Proactive.act(
+                 %{"action" => "snooze", "request_id" => "later", "run_at" => at},
+                 ctx
+               )
+
+      assert is_binary(c.entries.()[key]["schedule_id"])
+    end
+
+    @tag :slice2_r1
+    test "standalone thread selection rejects suffixes and conflicting references", c do
+      {_, threads} = c.debts.()
+      a = Enum.find(threads, &(&1.summary == "Review 1"))
+      b = Enum.find(threads, &(&1.summary == "Review 2"))
+
+      for text <- [
+            a.id <> "x",
+            a.url <> " " <> b.url,
+            a.id <> " " <> b.url,
+            a.url <> " https://example.test/other"
+          ] do
+        ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, text)
+
+        assert {:error, :proactive_target_required} =
+                 Proactive.thread(%{"id" => a.id, "status" => "resolved"}, ctx)
+      end
+
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "Done " <> a.url)
+      assert {:ok, _} = Proactive.thread(%{"id" => a.id, "status" => "resolved"}, ctx)
+      assert Comma.Repo.reload!(a).status == "resolved"
+      assert Comma.Repo.reload!(b).status == "open"
+    end
+
+    @tag :boundary
+    test "the runtime cannot turn a free-form preference into a receipt with tool ids or a foreign source",
+         c do
+      [card = {key, id} | _] = c.cards
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "只放晨报")
+
+      for call <- ~w(first retry) do
+        assert_raise RuntimeError, ~r/proactive_target_required/, fn ->
+          SalixAgent.Tools.Proactive.act(
+            %{"action" => "handled", "key" => key, "generation" => 1},
+            Map.put(ctx, :tool_call_id, call)
+          )
+        end
+      end
+
+      done = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "这张办完了", id)
+
+      assert {:error, :proactive_target_required} =
+               close(%{done | source_message_ids: ctx.source_message_ids}, card)
+
+      assert {:error, :proactive_target_required} =
+               close(CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "这张办完了"), card)
+
+      assert {:error, :proactive_target_required} = close(c.ctx, card)
+      assert c.entries.()[key]["state"] == "active"
+    end
+
+    @tag :boundary
+    test "the reply selects a card independent of its language, and only the original turn is fenced",
+         c do
+      [first = {_, id}, second = {_, other}, third = {_, last} | _] = c.cards
+      original = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "mute it", id)
+      assert {:ok, _} = mute(original, "github_repo:example/alpha")
+      assert {:error, :proactive_target_required} = close(original, first)
+
+      assert {:ok, _} =
+               close(CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "我已经回给 Alice 了", id), first)
+
+      assert {:ok, _} =
+               close(
+                 CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "merged it, thanks", other),
+                 second
+               )
+
+      assert {:ok, _} =
+               close(
+                 CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "hide it", last),
+                 third,
+                 "dismiss"
+               )
+    end
+
+    @tag :boundary
+    test "a thread must match the account of the replied card or a literal unique reference", c do
+      [{_, id}, _] = Enum.drop(c.cards, 5)
+      {_, threads} = c.debts.()
+      work = Enum.find(threads, &(&1.summary == "Review 6" and &1.source_id == "work"))
+      other = Enum.find(threads, &(&1.source_id == "other"))
+
+      resolve = fn ctx, thread ->
+        Proactive.thread(%{"id" => thread.id, "status" => "resolved"}, ctx)
+      end
+
+      reply = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "merged it, thanks", id)
+      assert {:error, :proactive_target_required} = resolve.(reply, other)
+      assert {:ok, _} = mute(reply, "github_repo:example/monoid")
+      assert {:error, :proactive_target_required} = resolve.(reply, work)
+      assert {:ok, _} = resolve.(CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "我回过了", id), work)
+
+      assert {:error, :proactive_target_required} =
+               resolve.(CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "done " <> other.url), other)
+
+      assert {:ok, _} =
+               resolve.(CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "done " <> other.id), other)
+    end
+
+    @tag :boundary
+    test "URL targeting rejects prefixes, duplicate accounts and multiple cards", c do
+      for {index, url} <- [
+            {0, "alpha/pull/10"},
+            {5, "monoid/pull/6"},
+            {0, "alpha/pull/1 https://github.com/example/beta/pull/2"}
+          ] do
+        ctx =
+          CommaWeb.ProactiveTurn.owner(
+            c.ctx,
+            c.owner,
+            "merged https://github.com/example/" <> url
+          )
+
+        assert {:error, :proactive_target_required} = close(ctx, Enum.at(c.cards, index))
+      end
+    end
+
+    @tag :boundary
+    test "a grounded option permits a receipt only for its own card", c do
+      [card = {_, id}, other | _] = c.cards
+
+      answer = %{
+        "type" => "question_answer",
+        "question_message_id" => id,
+        "choice_ids" => ["action_1"]
+      }
+
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, [answer], id)
+      assert {:error, :proactive_target_required} = close(ctx, other)
+      assert {:ok, %{"state" => "handled"}} = close(ctx, card)
+    end
+
+    @tag :boundary
+    test "a new repo preference suppresses pending watch delivery and leaves a Slack escalation live",
+         c do
+      group = c.ctx.group_id
+      {:ok, workspace, _, _} = HomeMail.context(%{"id" => c.owner}, %{}, group)
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "别推这个仓")
+      assert {:ok, _} = mute(ctx, "github_repo:example/alpha")
+
+      for {source, url} <- [
+            {"github", "https://github.com/example/alpha/issues/9"},
+            {"slack", "https://acme.slack.com/archives/C0BEVT4QPC7/p1795000001000100"}
+          ] do
+        key = MailInteraction.key(source, "escalation")
+
+        command = %{
+          "action" => "present",
+          "automatic" => true,
+          "key" => key,
+          "account_id" => source,
+          "request_id" => "watch-" <> source,
+          "thread_id" => "escalation",
+          "subject" => "Approval due now",
+          "message_id" => "watch",
+          "source_url" => url,
+          "text" => "Approval due now"
+        }
+
+        args = %{
+          "workspace_id" => workspace["id"],
+          "owner_id" => c.owner,
+          "home_id" => c.home,
+          "group_id" => group,
+          "router_agent_id" => ctx.agent_id,
+          "command" => command
+        }
+
+        worker = CommaWeb.ProactiveDeferredDelivery
+
+        enqueue = fn payload ->
+          worker.enqueue_implicit_watch(
+            payload,
+            SystemsClock.system_time(:millisecond) + 3_600_000
+          )
+        end
+
+        {:ok, job} = enqueue.(args)
+        assert :ok = worker.perform(job)
+
+        if source == "github" do
+          refute c.entries.()[key]
+
+          assert {:error, :proactive_disabled} =
+                   ConversationServer.mail_interaction(
+                     group,
+                     c.home,
+                     c.owner,
+                     ctx.agent_id,
+                     command
+                   )
+
+          SystemsClock.advance(1)
+
+          assert {:ok, _} =
+                   Proactive.act(
+                     %{
+                       "action" => "scope_rule",
+                       "scope_mode" => "clear",
+                       "key" => "github_repo:example/alpha",
+                       "request_id" => "clear"
+                     },
+                     c.ctx
+                   )
+
+          assert :ok = worker.perform(job)
+          refute c.entries.()[key]
+          SystemsClock.advance(1)
+          fresh = Map.merge(command, %{"request_id" => "new", "message_id" => "watch-new"})
+          {:ok, new_job} = enqueue.(%{args | "command" => fresh})
+          assert :ok = worker.perform(new_job)
+          assert c.entries.()[key]["message_id"] == "watch-new"
+          assert {:ok, _} = mute(ctx, "github_repo:example/alpha")
+        else
+          assert c.entries.()[key]["state"] == "active"
+          assert {:error, :proactive_target_required} = close(ctx, {key, nil})
+        end
+      end
+    end
+
+    @tag :boundary
+    test "three foreign writes, mute, two more writes and retries cannot settle any debt", c do
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "别推 Monoid 任务了，我自己看")
+      cards = Enum.take(c.cards, 5)
+      before = {c.entries.(), c.debts.()}
+      {dues, threads} = c.debts.()
+      assert length(threads) == 7 and Enum.all?(dues, &is_integer/1)
+
+      for action <- ~w(quiet dismiss handled) do
+        assert {:error, :proactive_target_required} = close(ctx, hd(cards), action)
+      end
+
+      assert {:error, :proactive_target_required} =
+               Proactive.thread(%{"id" => hd(threads).id, "status" => "resolved"}, ctx)
+
+      first = for card <- Enum.take(cards, 3), do: close(ctx, card)
+      assert {:ok, _} = mute(ctx, "github_repo:example/monoid")
+      last = for card <- Enum.drop(cards, 3), do: close(ctx, card)
+
+      assert {:ok, %{"scope_rules" => %{"github_repo:example/monoid" => %{"mode" => "muted"}}}} =
+               Proactive.state(%{}, ctx)
+
+      assert first ++ last == List.duplicate({:error, :proactive_target_required}, 5)
+
+      for card <- c.cards, action <- ~w(handled quiet dismiss) do
+        assert {:error, :proactive_target_required} = close(ctx, card, action)
+      end
+
+      for status <- ~w(resolved dismissed open) do
+        assert {:error, :proactive_target_required} =
+                 Proactive.thread(%{"id" => hd(threads).id, "status" => status}, ctx)
+      end
+
+      assert {c.entries.(), c.debts.()} == before
+    end
+
+    @tag :boundary
+    test "a reply authorizes one current card, once, even for duplicate account URLs", c do
+      [card = {key, id}, other = {other_key, _}] = Enum.drop(c.cards, 5)
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "这张办完了", id)
+      assert {:error, :proactive_target_required} = close(ctx, other)
+
+      assert {:error, :proactive_target_required} =
+               close(CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "Review 6 办完了"), card)
+
+      assert {:error, :proactive_target_required} =
+               close(CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "以后别推这个仓"), card)
+
+      assert {:ok, %{"state" => "handled"}} = close(ctx, card)
+      assert {:error, _} = close(ctx, card)
+      assert c.entries.()[key]["generation"] == 2
+      assert c.entries.()[other_key]["state"] == "active"
+      {dues, threads} = c.debts.()
+      assert Enum.count(dues, &is_nil/1) == 1
+
+      assert [%{source_id: "work", summary: "Review 6"}] =
+               Enum.filter(threads, &(&1.status == "resolved"))
+    end
+
+    @tag :boundary
+    test "a named single card requires an unambiguous current observation", c do
+      [{key, _}, other | _] = c.cards
+
+      ctx =
+        CommaWeb.ProactiveTurn.owner(
+          c.ctx,
+          c.owner,
+          "merged https://github.com/example/alpha/pull/1 thanks"
+        )
+
+      assert {:error, :proactive_target_required} = close(ctx, other)
+
+      assert {:ok, %{"state" => "handled"}} =
+               Proactive.act(%{"action" => "handled", "request_id" => "named"}, ctx)
+
+      assert c.entries.()[key]["generation"] == 2
+    end
+
+    @tag :boundary
+    test "a new generation cannot inherit an old reply, even if the model supplies the new generation",
+         c do
+      card = {key, id} = hd(c.cards)
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "这张办完了", id)
+
+      assert {:ok, %{"generation" => 2}} =
+               ConversationServer.mail_interaction(ctx.group_id, c.home, c.owner, ctx.agent_id, %{
+                 "action" => "present",
+                 "key" => key,
+                 "generation" => 1,
+                 "message_id" => "next",
+                 "request_id" => "next",
+                 "text" => "new observation",
+                 "automatic" => true
+               })
+
+      for generation <- [1, 2] do
+        assert {:error, _} = close(ctx, card, "handled", generation)
+      end
+
+      assert c.entries.()[key]["state"] == "active"
+    end
+
+    @tag :boundary
+    test "mute and put away the quoted card leaves obligations intact", c do
+      card = {key, id} = hd(c.cards)
+      ctx = CommaWeb.ProactiveTurn.owner(c.ctx, c.owner, "以后别推这个仓，这张先收起", id)
+      before = c.debts.()
+      assert {:ok, _} = mute(ctx, "github_repo:example/beta")
+      assert {:error, _} = close(ctx, card, "dismiss")
+      assert {:ok, _} = mute(ctx, "github_repo:example/alpha")
+      assert {:error, :proactive_target_required} = close(ctx, card)
+      assert {:ok, _} = close(ctx, card, "dismiss")
+      assert MailInteraction.dismissed_resolution?(c.entries.()[key]["resolution"])
+      assert c.debts.() == before
+    end
+  end
+
+  defp close(ctx, {key, _}, action \\ "handled", generation \\ 1) do
+    Proactive.act(
+      %{
+        "action" => action,
+        "key" => key,
+        "generation" => generation,
+        "request_id" => SalixStore.Ids.new_message_id()
+      },
+      ctx
+    )
+  end
+
+  defp mute(ctx, scope) do
+    Proactive.act(
+      %{
+        "action" => "scope_rule",
+        "key" => scope,
+        "scope_mode" => "muted",
+        "request_id" => SalixStore.Ids.new_message_id()
+      },
+      ctx
+    )
+  end
+
   describe "2nd-dismiss scope mute prompt" do
     test "prompts on 2nd dismiss, applies mute/brief_only deterministically, enforces in Pipeline, and allows owner clear" do
       {:ok, owner} =
@@ -1549,7 +2091,7 @@ defmodule CommaWeb.ProactiveScopeRulesTest do
         locale: "zh-CN"
       })
 
-    key = MailInteraction.key("src_slack", "routine:" <> req_suffix)
+    key = MailInteraction.key(item["sourceId"], "routine:" <> req_suffix)
 
     {:ok, saved} =
       ConversationServer.mail_interaction(group_id, home, owner_id, ctx.agent_id, %{
@@ -1557,7 +2099,7 @@ defmodule CommaWeb.ProactiveScopeRulesTest do
         "automatic" => true,
         "key" => key,
         "request_id" => "present-" <> req_suffix,
-        "account_id" => "src_slack",
+        "account_id" => item["sourceId"],
         "thread_id" => "routine:" <> req_suffix,
         "message_id" => "obs-" <> req_suffix,
         "subject" => item["title"],

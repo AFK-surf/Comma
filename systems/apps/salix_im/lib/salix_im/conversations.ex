@@ -520,11 +520,10 @@ defmodule SalixIM.Conversations do
   def preset_reflection_task?(_), do: false
 
   @doc """
-  Whether `conversation` is a one-shot background proactive reflection Task
-  (`BridgeForTeams.ProactiveReflection`). Routine reflections exit quietly with
-  no task message so the Router stays undisturbed, and post back to the Router
-  only when they have verified findings, a 90%-ready draft, a targeted ask, or
-  a `knowledge.*` update to hand off.
+  Whether `conversation` is a legacy one-shot background proactive reflection
+  Task (`BridgeForTeams.ProactiveReflection`). Retained solely for passive quiet
+  settlement of in-flight historical one-shot reflection Tasks across rolling
+  upgrades without nudging or waking the Router.
   """
   def proactive_reflection_task?(%{
         "metadata" => %{"proactive_reflection" => %{"preset" => true}}

@@ -28,10 +28,10 @@ fn baa_chord(s : String, mac : Bool) -> String {
   }
 }
 
-// (what the page answers to the request under way, heard: two frames, the step after the hearing)
+// (what the isolated world answers to the request under way, heard: two frames, the step after the hearing)
 fn BaRig::says(self : BaRig, tab : Int, vid : Int, result : String) -> Unit {
   let (nonce, req) = ba_req(tab)
-  self.t.browser_page_says(vid, ba_word(nonce, req, result))
+  self.t.browser_isolated_says(vid, ba_word(nonce, req, result))
   self.t.frame()
   self.t.frame()
 }
@@ -40,10 +40,10 @@ fn baa_control(r : BaRig, tab : Int) -> Option[comma_app_state::BrowserControl] 
   signals::untracked(fn() { r.b.model.browser_control(tab) })
 }
 
-// (the presence scripts run in view `vid`'s page)
+// (the presence scripts run in view `vid`'s isolated world)
 fn baa_presence(r : BaRig, vid : Int) -> Array[String] {
   let out : Array[String] = []
-  for s in r.t.view_scripts(vid) {
+  for s in r.t.view_isolated_scripts(vid) {
     if s.contains(",0,\"presence\",") { out.push(s) }
   }
   out
@@ -284,13 +284,14 @@ test "browser agent actions: the person takes the tab from the strip or in the p
   let sid = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
   r.says(tab, vid, ba_shot_result)
   debug_assert(r.ok(sid, "snapshot").get_str("snapshot") is Some(_) && ba_refs_doc(tab) == Some("d1"), "snapshot again")
-  // (the person's own input in the page while the agent is present: theirs; a forged word from no nonce is not)
+  // (the person's own input in the page while the agent is present: theirs; a forged word from no nonce or page world is not)
   let p = r.call("press", "{\"tabId\":\"" + ts + "\",\"key\":\"Enter\"}")
-  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"0000\",\"doc\":\"d1\",\"takeover\":true}")
-  r.t.frame()
-  r.t.frame()
-  debug_assert(r.reply(p) is None && baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "a forged takeover not heard")
+  r.t.browser_isolated_says(vid, "{\"commaAgent\":1,\"nonce\":\"0000\",\"doc\":\"d1\",\"takeover\":true}")
   r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"d1\",\"takeover\":true}")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.reply(p) is None && baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "a forged or page-world takeover not heard")
+  r.t.browser_isolated_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"d1\",\"takeover\":true}")
   r.t.frame()
   r.t.frame()
   debug_assert(r.ok(p, "takeover").get_str("error") == Some("user_took_control") && baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByHuman), "taken in the page")
@@ -302,7 +303,7 @@ test "browser agent actions r2: an action let go of, out of time or taken is tol
   let (tab, vid, ts) = r.opened()
   let aborts = fn() {
     let out : Array[String] = []
-    for s in r.t.view_scripts(vid) { if s.contains(",0,\"abort\",") { out.push(s) } }
+    for s in r.t.view_isolated_scripts(vid) { if s.contains(",0,\"abort\",") { out.push(s) } }
     out
   }
   // (let go of by the serving thread while the page resolves its click)
@@ -367,8 +368,8 @@ test "browser agent actions r2: a document gone mid-step fails the batch; a link
   // (the click's answer, then its new document: done, the receipt of the new one)
   let c = r.call("click", "{\"tabId\":\"" + ts + "\",\"target\":\"text=Next\",\"observe\":false}")
   let (nonce, req) = ba_req(tab)
-  r.t.browser_page_says(vid, ba_word(nonce, req, "{\"ref\":\"e9\",\"next\":10,\"x\":1,\"y\":1}", doc="d2"))
-  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d3\",\"state\":\"start\"}")
+  r.t.browser_isolated_says(vid, ba_word(nonce, req, "{\"ref\":\"e9\",\"next\":10,\"x\":1,\"y\":1}", doc="d2"))
+  r.t.browser_isolated_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d3\",\"state\":\"start\"}")
   r.t.frame()
   r.t.frame()
   debug_assert(r.reply(c) is None, "settling while the new document comes")
@@ -441,8 +442,8 @@ test "browser agent actions r3: a wait's yes of a document gone never lets the n
   let (tab, vid, ts) = r.opened()
   let b = r.call("actions", "{\"tabId\":\"" + ts + "\",\"steps\":[{\"op\":\"wait\",\"text\":\"X\"},{\"op\":\"click\",\"target\":\"#go\"}],\"observe\":false}")
   let (nonce, req) = ba_req(tab)
-  r.t.browser_page_says(vid, ba_word(nonce, req, "true"))
-  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d2\",\"state\":\"start\"}")
+  r.t.browser_isolated_says(vid, ba_word(nonce, req, "true"))
+  r.t.browser_isolated_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d2\",\"state\":\"start\"}")
   r.t.frame()
   r.t.frame()
   debug_assert(!r.last_script(vid).contains(",\"click\","), "no click on the new document: " + r.last_script(vid))
@@ -452,7 +453,7 @@ test "browser agent actions r3: a wait's yes of a document gone never lets the n
   debug_assert(r.last_script(vid).contains(",\"check\",") && r.last_script(vid).contains("\"expectDoc\":\"d2\""), "checked again there: " + r.last_script(vid))
   let d2 = fn(result : String) {
     let (n2, q2) = ba_req(tab)
-    r.t.browser_page_says(vid, ba_word(n2, q2, result, doc="d2"))
+    r.t.browser_isolated_says(vid, ba_word(n2, q2, result, doc="d2"))
     r.t.frame()
     r.t.frame()
   }
@@ -515,13 +516,13 @@ test "browser agent actions r4: a takeover of this generation heard just after t
   debug_assert(baa_control(r, tab) is None && baa_presence(r, vid)[baa_presence(r, vid).length() - 1].contains("\"on\":false"), "the presence let go of")
   // (a takeover of another generation, or none said, is not this one's)
   let nonce = browser_agent_nonce(tab)
-  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true,\"controlGen\":7}")
+  r.t.browser_isolated_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true,\"controlGen\":7}")
   r.t.frame()
-  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true}")
+  r.t.browser_isolated_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true}")
   r.t.frame()
   debug_assert(baa_control(r, tab) is None, "not this generation's: not taken")
   // (the person pressed as it ran out: the page took this generation)
-  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true,\"controlGen\":1}")
+  r.t.browser_isolated_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true,\"controlGen\":1}")
   r.t.frame()
   r.t.frame()
   debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByHuman), "the person's")
@@ -551,7 +552,7 @@ test "browser agent actions r5: a takeover of an earlier generation, late after 
   debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "the agent's again, in generation 2")
   let nonce = browser_agent_nonce(tab)
   let took = fn(gen : Int) {
-    r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true,\"controlGen\":" + gen.to_string() + "}")
+    r.t.browser_isolated_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true,\"controlGen\":" + gen.to_string() + "}")
     r.t.frame()
     r.t.frame()
   }
@@ -573,7 +574,7 @@ test "browser agent actions r6: a takeover naming no generation the agent's whil
   let nonce = browser_agent_nonce(tab)
   let word = fn(gen : String) { "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"d1\",\"takeover\":true" + gen + "}" }
   for bad in [",\"controlGen\":0", ",\"controlGen\":-1", ",\"controlGen\":1.5", ",\"controlGen\":\"1\""] {
-    r.t.browser_page_says(vid, word(bad))
+    r.t.browser_isolated_says(vid, word(bad))
     r.t.frame()
     r.t.frame()
     debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByAgent), "not a generation: nothing taken: " + bad)
@@ -584,8 +585,8 @@ test "browser agent actions r6: a takeover naming no generation the agent's whil
   r.t.frame()
   act(comma_app_state::SidebarAct::ReturnControl(tab, "yours"))
   r.t.frame()
-  r.t.browser_page_says(vid, word(",\"controlGen\":2"))
-  r.t.browser_page_says(vid, word(",\"controlGen\":1"))
+  r.t.browser_isolated_says(vid, word(",\"controlGen\":2"))
+  r.t.browser_isolated_says(vid, word(",\"controlGen\":1"))
   r.t.frame()
   r.t.frame()
   debug_assert(baa_control(r, tab) == Some(comma_app_state::BrowserControl::ByHuman), "this generation's holds")
@@ -593,7 +594,7 @@ test "browser agent actions r6: a takeover naming no generation the agent's whil
   // (none named, the agent there: taken)
   let r2 = ba_rig()
   let (tab2, vid2, _t2) = r2.opened()
-  r2.t.browser_page_says(vid2, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab2) + "\",\"doc\":\"d1\",\"takeover\":true}")
+  r2.t.browser_isolated_says(vid2, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab2) + "\",\"doc\":\"d1\",\"takeover\":true}")
   r2.t.frame()
   r2.t.frame()
   debug_assert(baa_control(r2, tab2) == Some(comma_app_state::BrowserControl::ByHuman), "none named, present: taken")

@@ -21,7 +21,7 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": true,
-            "revDelta": 14
+            "revDelta": 13
           },
           "l1": {
             "home.headline": {
@@ -32,7 +32,7 @@
               "visible": false
             },
             "composer.input": {
-              "x": 600.5,
+              "x": 610.5,
               "y": 851.5,
               "w": 583.0,
               "h": 20.0,
@@ -134,14 +134,14 @@
               "visible": false
             },
             "composer.input": {
-              "x": 600.5,
+              "x": 610.5,
               "y": 851.5,
               "w": 583.0,
               "h": 20.0,
               "visible": true
             },
             "chat.draft": {
-              "x": 558.0,
+              "x": 568.0,
               "y": 194.0,
               "w": 132.18,
               "h": 40.0,
@@ -225,7 +225,7 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": true,
-            "revDelta": 24
+            "revDelta": 23
           },
           "l1": {
             "home.headline": {
@@ -236,7 +236,7 @@
               "visible": false
             },
             "composer.input": {
-              "x": 600.5,
+              "x": 610.5,
               "y": 851.5,
               "w": 583.0,
               "h": 20.0,
@@ -250,7 +250,7 @@
               "visible": false
             },
             "chat.reply": {
-              "x": 558.0,
+              "x": 568.0,
               "y": 194.0,
               "w": 200.14,
               "h": 40.0,
@@ -337,14 +337,14 @@
           },
           "l1": {
             "home.headline": {
-              "x": 761.29,
+              "x": 771.29,
               "y": 483.5,
               "w": 273.42,
               "h": 28.0,
               "visible": true
             },
             "composer.input": {
-              "x": 600.5,
+              "x": 610.5,
               "y": 851.5,
               "w": 583.0,
               "h": 20.0,
@@ -435,20 +435,20 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
-            "revDelta": 1
+            "revDelta": 8
           },
           "l1": {
             "home.headline": {
-              "x": 537.29,
+              "x": 547.79,
               "y": 483.5,
               "w": 273.42,
               "h": 28.0,
               "visible": true
             },
             "composer.input": {
-              "x": 474.5,
+              "x": 495.23,
               "y": 851.5,
-              "w": 387.0,
+              "w": 367.0,
               "h": 20.0,
               "visible": true
             },
@@ -529,7 +529,7 @@
             "replyCount": 0,
             "draftVisible": false,
             "sidebarOpen": false,
-            "headlineRestored": true,
+            "headlineRestored": false,
             "hoverCardVisible": false,
             "menuOpen": false,
             "route": "home",
@@ -537,7 +537,7 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
-            "revDelta": 2
+            "revDelta": 9
           },
           "l1": {
             "home.headline": {
@@ -548,7 +548,7 @@
               "visible": true
             },
             "composer.input": {
-              "x": 600.5,
+              "x": 600.71,
               "y": 851.5,
               "w": 583.0,
               "h": 20.0,
@@ -639,18 +639,18 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
-            "revDelta": 4
+            "revDelta": 11
           },
           "l1": {
             "home.headline": {
-              "x": 761.29,
+              "x": 771.29,
               "y": 483.5,
               "w": 273.42,
               "h": 28.0,
               "visible": true
             },
             "composer.input": {
-              "x": 600.5,
+              "x": 610.5,
               "y": 851.5,
               "w": 583.0,
               "h": 20.0,
@@ -909,14 +909,14 @@
             },
             "task.row": {
               "x": 104.0,
-              "y": 134.0,
-              "w": 244.0,
+              "y": 132.0,
+              "w": 252.0,
               "h": 20.0,
               "visible": true
             },
             "task.archive_menu": {
-              "x": 236.0,
-              "y": 222.5,
+              "x": 240.0,
+              "y": 220.5,
               "w": 228.0,
               "h": 32.0,
               "visible": true
@@ -963,7 +963,7 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
-            "revDelta": 2
+            "revDelta": 5
           },
           "l1": {
             "home.headline": {
@@ -1065,7 +1065,7 @@
             "browserInputs": 1,
             "browserControlling": true,
             "focusActive": true,
-            "revDelta": 6
+            "revDelta": 10
           },
           "l1": {
             "home.headline": {
@@ -1177,14 +1177,14 @@
           },
           "l1": {
             "home.headline": {
-              "x": 761.29,
+              "x": 771.29,
               "y": 483.5,
               "w": 273.42,
               "h": 28.0,
               "visible": true
             },
             "composer.input": {
-              "x": 600.5,
+              "x": 610.5,
               "y": 851.5,
               "w": 583.0,
               "h": 20.0,

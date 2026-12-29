@@ -1,0 +1,398 @@
+// Cross-platform HTTP/HTTPS 1.1 client for `station_cli` (`enroll` and `comma-client`).
+// Uses `comma_tls` + `http` stdlib with strict `max_bytes` enforcement and `redirect: "manual" | "follow"`.
+
+import "comma_tls"
+import "http"
+
+pub struct CliHttpRequest {
+  pub method : String
+  pub url : String
+  pub headers : Array[(String, String)]
+  pub body : Option[Bytes]
+  pub timeout_ms : Option[Int64]
+  pub redirect : String
+  pub max_bytes : Option[Int64]
+}
+
+pub struct CliHttpResponse {
+  pub status : Int
+  pub headers : Array[(String, String)]
+  pub body : Bytes
+}
+
+pub fn CliHttpResponse::header(self : CliHttpResponse, name : String) -> Option[String] {
+  let target = ascii_lower_str(name)
+  for i in 0..<self.headers.length() {
+    let (k, v) = self.headers[i]
+    if ascii_lower_str(k) == target {
+      return Some(v)
+    }
+  }
+  None
+}
+
+pub fn CliHttpResponse::body_text(self : CliHttpResponse) -> String {
+  bytes_to_utf8_string(self.body)
+}
+
+struct ParsedUrl {
+  scheme : String
+  host : String
+  port : Int
+  path : String
+  host_header : String
+}
+
+fn parse_http_url(raw : String) -> Result[ParsedUrl, String] {
+  let trimmed = raw.trim()
+  let (scheme, rest, default_port) = if trimmed.starts_with("http://") {
+    ("http", trimmed.slice(7, trimmed.length()), 80)
+  } else if trimmed.starts_with("https://") {
+    ("https", trimmed.slice(8, trimmed.length()), 443)
+  } else {
+    return Err("unsupported URL scheme: " + trimmed)
+  }
+  let slash_idx = rest.index_of("/")
+  let query_idx = rest.index_of("?")
+  let auth_end = if slash_idx >= 0 && query_idx >= 0 {
+    if slash_idx < query_idx { slash_idx } else { query_idx }
+  } else if slash_idx >= 0 {
+    slash_idx
+  } else if query_idx >= 0 {
+    query_idx
+  } else {
+    rest.length()
+  }
+  let authority = rest.slice(0, auth_end)
+  let raw_path = if auth_end < rest.length() {
+    let tail = rest.slice(auth_end, rest.length())
+    if tail.starts_with("?") { "/" + tail } else { tail }
+  } else {
+    "/"
+  }
+  if authority == "" {
+    return Err("empty host in URL: " + trimmed)
+  }
+  let mut host = authority
+  let mut port = default_port
+  if authority.starts_with("[") {
+    let close_idx = authority.index_of("]")
+    if close_idx < 0 {
+      return Err("malformed IPv6 host in URL: " + trimmed)
+    }
+    host = authority.slice(1, close_idx)
+    if close_idx + 1 < authority.length() {
+      if authority.code_unit_at(close_idx + 1) != 58 {
+        return Err("malformed port after IPv6 host: " + trimmed)
+      }
+      let p_str = authority.slice(close_idx + 2, authority.length())
+      match parse_positive_int(p_str) {
+        Some(p) if p > 0 && p <= 65535 => port = p
+        _ => return Err("invalid port in URL: " + trimmed)
+      }
+    }
+  } else {
+    let colon_idx = authority.index_of(":")
+    if colon_idx >= 0 {
+      host = authority.slice(0, colon_idx)
+      let p_str = authority.slice(colon_idx + 1, authority.length())
+      match parse_positive_int(p_str) {
+        Some(p) if p > 0 && p <= 65535 => port = p
+        _ => return Err("invalid port in URL: " + trimmed)
+      }
+    }
+  }
+  if host == "" {
+    return Err("empty host in URL: " + trimmed)
+  }
+  let host_header = if port == default_port {
+    if host.contains(":") { "[" + host + "]" } else { host }
+  } else if host.contains(":") {
+    "[" + host + "]:" + port.to_string()
+  } else {
+    host + ":" + port.to_string()
+  }
+  Ok(ParsedUrl::{ scheme: scheme, host: host, port: port, path: raw_path, host_header: host_header })
+}
+
+fn resolve_redirect_url(base : ParsedUrl, location : String) -> Result[String, String] {
+  let loc = location.trim()
+  if loc.starts_with("http://") || loc.starts_with("https://") {
+    return Ok(loc)
+  }
+  let origin = base.scheme + "://" + base.host_header
+  if loc.starts_with("/") {
+    Ok(origin + loc)
+  } else {
+    Ok(origin + "/" + loc)
+  }
+}
+
+fn has_header(headers : Array[(String, String)], name : String) -> Bool {
+  let target = ascii_lower_str(name)
+  for i in 0..<headers.length() {
+    let (k, _) = headers[i]
+    if ascii_lower_str(k) == target {
+      return true
+    }
+  }
+  false
+}
+
+fn build_http_request_bytes(parsed : ParsedUrl, req : CliHttpRequest) -> Bytes {
+  let sb = StringBuilder::new()
+  sb.write_string(req.method)
+  sb.write_string(" ")
+  sb.write_string(parsed.path)
+  sb.write_string(" HTTP/1.1\r\n")
+  if !has_header(req.headers, "host") {
+    sb.write_string("Host: ")
+    sb.write_string(parsed.host_header)
+    sb.write_string("\r\n")
+  }
+  if !has_header(req.headers, "connection") {
+    sb.write_string("Connection: close\r\n")
+  }
+  for i in 0..<req.headers.length() {
+    let (k, v) = req.headers[i]
+    sb.write_string(k)
+    sb.write_string(": ")
+    sb.write_string(v)
+    sb.write_string("\r\n")
+  }
+  let body_len = match req.body {
+    Some(b) => b.length()
+    None => 0
+  }
+  if req.body.is_some() && !has_header(req.headers, "content-length") {
+    sb.write_string("Content-Length: ")
+    sb.write_string(body_len.to_string())
+    sb.write_string("\r\n")
+  }
+  sb.write_string("\r\n")
+  let head_bytes = sb.to_string().to_bytes()
+  match req.body {
+    Some(b) if b.length() > 0 => concat_bytes(head_bytes, b)
+    _ => head_bytes
+  }
+}
+
+fn plain_write_all(w : World, fd : Int, data : Bytes) -> Result[Unit, String] {
+  let text = bytes_to_raw_string(data)
+  let mut off = 0
+  while off < text.length() {
+    let chunk = if off == 0 { text } else { text.slice(off, text.length()) }
+    let n = tcp_write(w, fd, chunk)
+    if n <= 0 {
+      return Err("failed to write HTTP request")
+    }
+    off = off + n
+  }
+  Ok(())
+}
+
+fn read_http_response_from_reader(
+  read_chunk : () -> Result[String, String],
+  max_bytes_opt : Option[Int64],
+) -> Result[CliHttpResponse, String] {
+  let max_head = 65536
+  let mut raw_buf = ""
+  let mut head_end = -1
+  while head_end < 0 {
+    let idx = raw_buf.index_of("\r\n\r\n")
+    if idx >= 0 {
+      head_end = idx
+      break
+    }
+    if raw_buf.length() > max_head {
+      return Err("HTTP response headers too large")
+    }
+    let chunk = read_chunk()?
+    if chunk == "" {
+      return Err("unexpected EOF while reading HTTP response headers")
+    }
+    raw_buf = raw_buf + chunk
+  }
+  let head_str = raw_buf.slice(0, head_end)
+  let mut rest = raw_buf.slice(head_end + 4, raw_buf.length())
+  let head = match http::parse_response_head(head_str) {
+    Ok(h) => h
+    Err(e) => return Err("malformed HTTP response head: " + e)
+  }
+  let headers : Array[(String, String)] = []
+  let mut is_chunked = false
+  let mut content_length : Option[Int64] = None
+  for i in 0..<head.names.length() {
+    let k = head.names[i]
+    let v = head.values[i]
+    headers.push((k, v))
+    let lk = ascii_lower_str(k)
+    if lk == "transfer-encoding" && ascii_lower_str(v).contains("chunked") {
+      is_chunked = true
+    } else if lk == "content-length" {
+      match parse_nonneg_int64(v.trim()) {
+        Some(cl) => content_length = Some(cl)
+        None => ()
+      }
+    }
+  }
+  let cap = max_bytes_opt.unwrap_or(8388608L)
+  let body_sb = StringBuilder::new()
+  let mut body_len = 0L
+  if is_chunked {
+    let dec = http::chunked_decoder_new()
+    let mut done = false
+    let mut pending = rest
+    while !done {
+      let chunk_out = StringBuilder::new()
+      let (st, consumed) = http::chunked_decoder_feed(dec, pending, 0, chunk_out)
+      let piece = chunk_out.to_string()
+      body_len = body_len + piece.length().to_int64()
+      if body_len > cap {
+        return Err("response exceeds limit")
+      }
+      body_sb.write_string(piece)
+      if st < 0 {
+        return Err("malformed chunked HTTP response")
+      }
+      if st == 1 {
+        done = true
+        break
+      }
+      pending = if consumed >= pending.length() { "" } else { pending.slice(consumed, pending.length()) }
+      let more = read_chunk()?
+      if more == "" {
+        return Err("unexpected EOF in chunked HTTP response")
+      }
+      pending = pending + more
+    }
+  } else {
+    match content_length {
+      Some(cl) => {
+        if cl > cap {
+          return Err("response exceeds limit")
+        }
+        if rest.length() > 0 {
+          let take = if rest.length().to_int64() > cl { cl.to_int() } else { rest.length() }
+          body_sb.write_string(rest.slice(0, take))
+          body_len = take.to_int64()
+        }
+        while body_len < cl {
+          let more = read_chunk()?
+          if more == "" {
+            return Err("unexpected EOF in HTTP response body")
+          }
+          let rem = cl - body_len
+          let take = if more.length().to_int64() > rem { rem.to_int() } else { more.length() }
+          body_sb.write_string(more.slice(0, take))
+          body_len = body_len + take.to_int64()
+        }
+      }
+      None => {
+        if rest.length() > 0 {
+          body_len = rest.length().to_int64()
+          if body_len > cap {
+            return Err("response exceeds limit")
+          }
+          body_sb.write_string(rest)
+        }
+        while true {
+          let more = read_chunk()?
+          if more == "" {
+            break
+          }
+          body_len = body_len + more.length().to_int64()
+          if body_len > cap {
+            return Err("response exceeds limit")
+          }
+          body_sb.write_string(more)
+        }
+      }
+    }
+  }
+  Ok(CliHttpResponse::{
+    status: head.status,
+    headers: headers,
+    body: body_sb.to_string().to_bytes(),
+  })
+}
+
+fn perform_single_http(w : World, req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+  let parsed = parse_http_url(req.url)?
+  let timeout_ms = match req.timeout_ms {
+    Some(ms) if ms > 0L => ms.to_int()
+    _ => 30000
+  }
+  let intr = comma_tls::Interrupt::new()
+  let fd = comma_tls::plain_connect_timeout(w, parsed.host, parsed.port, timeout_ms, intr)?
+  let wire = build_http_request_bytes(parsed, req)
+  if parsed.scheme == "https" {
+    let conn = match comma_tls::secure_over_timeout(w, fd, parsed.host, intr, timeout_ms) {
+      Ok(c) => c
+      Err(e) => {
+        comma_tls::plain_close(w, fd, intr)
+        return Err(e)
+      }
+    }
+    let _ = comma_tls::secure_set_write_timeout(conn, timeout_ms)
+    let _ = comma_tls::secure_set_read_timeout(conn, timeout_ms)
+    match comma_tls::secure_write_bytes(w, conn, wire) {
+      Ok(_) => ()
+      Err(e) => {
+        comma_tls::secure_close(w, conn)
+        return Err(e)
+      }
+    }
+    let resp = read_http_response_from_reader(
+      fn() -> Result[String, String] {
+        let b = comma_tls::secure_read(w, conn, cap=65536)
+        Ok(bytes_to_raw_string(b))
+      },
+      req.max_bytes,
+    )
+    comma_tls::secure_close(w, conn)
+    resp
+  } else {
+    let _ = comma_tls::plain_set_write_timeout(fd, timeout_ms)
+    let _ = comma_tls::plain_set_read_timeout(fd, timeout_ms)
+    match plain_write_all(w, fd, wire) {
+      Ok(_) => ()
+      Err(e) => {
+        comma_tls::plain_close(w, fd, intr)
+        return Err(e)
+      }
+    }
+    let resp = read_http_response_from_reader(
+      fn() -> Result[String, String] { Ok(tcp_read(w, fd, 65536)) },
+      req.max_bytes,
+    )
+    comma_tls::plain_close(w, fd, intr)
+    resp
+  }
+}
+
+pub fn live_http_request(w : World, req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+  let mut cur = req
+  let mut hops = 0
+  while true {
+    let resp = perform_single_http(w, cur)?
+    let is_redirect = resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308
+    if cur.redirect != "follow" || !is_redirect {
+      return Ok(resp)
+    }
+    if hops >= 5 {
+      return Err("too many HTTP redirects")
+    }
+    let loc = match resp.header("location") {
+      Some(l) if l.trim() != "" => l
+      _ => return Ok(resp)
+    }
+    let base = parse_http_url(cur.url)?
+    let next_url = resolve_redirect_url(base, loc)?
+    let next_method = if resp.status == 303 { "GET" } else { cur.method }
+    let next_body = if resp.status == 303 { None } else { cur.body }
+    cur = CliHttpRequest::{ ..cur, method: next_method, url: next_url, body: next_body }
+    hops = hops + 1
+  }
+  Err("unreachable")
+}

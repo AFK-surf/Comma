@@ -298,7 +298,7 @@ fn cfp_windows(n : Int, size : Int, rounds~ : Int = 30, lost~ : Bool = false) ->
     }
     // (another picture read meanwhile; `lost`: every file let go of under its preview)
     more_fed(m, comma_app_state::MoreFeed::Media("att:other:0", comma_app_state::MediaState::MediaHere(Bytes::new(1000), "")))
-    if lost { m.more.media.set([]) }
+    if lost { m.more.clear_media() }
   }
   let mut here = 0
   for i in 0..<n {

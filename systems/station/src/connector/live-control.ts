@@ -3,13 +3,48 @@ import { Clock, Duration, Effect, Exit } from "effect";
 import type { ComputerUseDesktopControl } from "./computer-use.ts";
 
 type Message = Record<string, unknown>;
-type Deps = {
+
+export type LiveControlTransportKind = "unix" | "named_pipe";
+
+export type LiveControlTransport = {
+  readonly kind: LiveControlTransportKind;
+  /** Canonical endpoint key for single-owner lease reservation (Unix socket path or Windows Named Pipe path). */
+  readonly endpoint: string;
+  /** Opens a duplex byte stream to the live-control daemon using the platform transport. */
+  connect: () => Socket;
+  /** Ensures the live-control daemon is running and accepting connections on `endpoint`. */
+  ensureDaemon: Effect.Effect<void, Error>;
+  /** Local handshake authentication token (sent only in the initial `live.control` line). */
+  authToken: () => string;
+};
+
+export type LiveControlDeps = {
+  /** Platform transport adapter; null means live control is unsupported or unavailable on this host. */
+  transport?: LiveControlTransport | null;
+  /** Independent platform capability flag (defaults to `Boolean(transport)` when `transport` is given, else `Boolean(macOS)`). */
+  hasLiveControl?: boolean;
+  desktopControl?: ComputerUseDesktopControl;
+  /** Legacy fields kept for direct Unix callers/tests. */
+  socketPath?: string;
+  macOS?: boolean;
+  ensureDaemon?: Effect.Effect<void, Error>;
+  authToken?: () => string;
+};
+
+export function makeUnixLiveControlTransport(opts: {
   socketPath: string;
-  macOS: boolean;
   ensureDaemon: Effect.Effect<void, Error>;
   authToken: () => string;
-  desktopControl?: ComputerUseDesktopControl;
-};
+}): LiveControlTransport {
+  return {
+    kind: "unix",
+    endpoint: opts.socketPath,
+    connect: () => createConnection({ path: opts.socketPath }),
+    ensureDaemon: opts.ensureDaemon,
+    authToken: opts.authToken,
+  };
+}
+
 type Session = {
   id: string;
   socket?: Socket;
@@ -20,7 +55,7 @@ type Session = {
   pending: Map<string, (reply?: Message) => void>;
 };
 
-// Workspace connectors in the same Station share a daemon. Reserve its socket before startup.
+// Workspace connectors in the same Station share a daemon. Reserve its endpoint before startup.
 const occupied = new Set<string>();
 const error = (code: string, message: string) => ({ ok: false, type: "error", code, message });
 const invalid = (field: string) => error("invalid_params", `invalid ${field}`);
@@ -35,7 +70,23 @@ const record = (value: unknown): value is Message => !!value && typeof value ===
 const nonNegInt = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const keyRepeat = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 20;
 
-export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, desktopControl }: Deps) {
+export function makeLiveControl(deps: LiveControlDeps) {
+  const { desktopControl } = deps;
+  const useExplicitTransport = deps.transport !== undefined;
+  const supported = useExplicitTransport
+    ? (deps.hasLiveControl ?? true) && deps.transport !== null
+    : (deps.hasLiveControl ?? Boolean(deps.macOS));
+  const endpoint = useExplicitTransport ? (deps.transport?.endpoint ?? "") : (deps.socketPath ?? "");
+  const dial = useExplicitTransport
+    ? (deps.transport?.connect ?? (() => createConnection({ path: endpoint })))
+    : () => createConnection({ path: endpoint });
+  const ensureDaemon = useExplicitTransport
+    ? (deps.transport?.ensureDaemon ?? Effect.fail(new Error("live control transport is not available")))
+    : (deps.ensureDaemon ?? Effect.fail(new Error("live control daemon is not available")));
+  const authToken = useExplicitTransport
+    ? (deps.transport?.authToken ?? (() => ""))
+    : (deps.authToken ?? (() => ""));
+
   let active: Session | undefined;
   let sequence = 0;
   const confirmed = new Set<string>();
@@ -44,7 +95,7 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
   function close(s: Session) {
     if (active !== s) return;
     active = undefined;
-    occupied.delete(socketPath);
+    occupied.delete(endpoint);
     s.unwatch?.();
     s.socket?.destroy();
     if (s.touched) desktopControl?.endAgent(s.id);
@@ -53,7 +104,7 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
   }
 
   function connect(s: Session) {
-    const socket = createConnection({ path: socketPath });
+    const socket = dial();
     s.socket = socket;
     const stop = () => close(s);
     socket.on("error", stop).once("end", stop).once("close", stop);
@@ -136,11 +187,40 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
     );
   }
 
+  function requestCancelAct(s: Session, action_id: string) {
+    const id = String(++sequence);
+    const failed = (message: string) => error("transport_error", message);
+    return Effect.callback<Message>((resume) => {
+      if (active !== s || !s.ready || s.closing) return resume(Effect.succeed({ ok: true, type: "ack" }));
+      s.pending.set(id, (reply) => {
+        if (!reply) return resume(Effect.succeed(failed("live-control cancel_act failed")));
+        if (reply.type === "error") return resume(Effect.succeed(reply));
+        if (reply.type === "ack" && reply.ok === true) return resume(Effect.succeed(reply));
+        return resume(Effect.succeed(failed("live-control cancel_act invalid reply")));
+      });
+      try {
+        s.socket!.write(JSON.stringify({ id, op: "cancel_act", action_id }) + "\n");
+      } catch {
+        s.pending.delete(id);
+        resume(Effect.succeed(failed("live-control cancel_act write failed")));
+      }
+      return Effect.sync(() => { s.pending.delete(id); });
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(1500),
+        orElse: () => Effect.sync(() => {
+          s.pending.delete(id);
+          return failed("live-control cancel_act timed out");
+        }),
+      }),
+    );
+  }
+
   function call(p: Message): Effect.Effect<Message, Error> {
     return Effect.gen(function* () {
       const { op, session_id, action_id, action } = p;
       if (!text(session_id)) return invalid("session_id");
-      if (!macOS) return error("unsupported_platform", "live control requires macOS");
+      if (!supported) return error("unsupported_platform", "live control is not supported on this platform");
       const s = active?.id === session_id ? active : undefined;
       if (op === "close") {
         if (!s) return confirmed.has(session_id) ? { ok: true, type: "ack" } : error("transport_error", "live-control release unconfirmed");
@@ -155,6 +235,11 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
           return { ok: true, type: "ack" };
         }
         return error("transport_error", "live-control close failed");
+      }
+      if (op === "cancel_act") {
+        if (!text(action_id)) return invalid("action_id");
+        if (!s?.ready || s.closing) return { ok: true, type: "ack" };
+        return yield* requestCancelAct(s, action_id);
       }
       if (op !== "open" && op !== "act" && op !== "frame_req" && op !== "heartbeat") return invalid("op");
       if (op === "act" && !text(action_id)) return invalid("action_id");
@@ -174,11 +259,11 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
       if (op === "open") {
         if (typeof watchdog_ms !== "number" || !Number.isSafeInteger(watchdog_ms) || watchdog_ms <= 0) return invalid("watchdog_ms");
         if (s?.ready) return { ok: true, type: "ack" };
-        if (occupied.has(socketPath)) return error("lease_lost", "another live-control session is active");
+        if (occupied.has(endpoint)) return error("lease_lost", "another live-control session is active");
         confirmed.delete(session_id);
         const next: Session = { id: session_id, pending: new Map(), ready: false };
         active = next;
-        occupied.add(socketPath);
+        occupied.add(endpoint);
         next.unwatch = desktopControl?.watchHold((held) => { if (held) close(next); });
         const options = {
           max_width: width ?? 1280, crop: crop ?? "active_window", watchdog_ms,

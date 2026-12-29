@@ -667,9 +667,7 @@ describe("CommaApp", () => {
     expect(screen.queryByTestId("floating-router-button")).toBeNull();
 
     const home = screen.getByTestId("home-desk-layout");
-    expect(home).toContainElement(screen.getByTestId("home-greet-rail"));
-    expect(home).toContainElement(screen.getByTestId("fp-greeting-column"));
-    expect(home).toContainElement(screen.getByTestId("fp-greeting-subtitle"));
+    expect(screen.getByTestId("home-sidebar")).toBeInTheDocument();
     expect(home).toContainElement(screen.getByTestId("fp-router-hemisphere"));
     expect(home).toContainElement(screen.getByTestId("chat-empty"));
     expect(screen.queryByTestId("home-tasks-rail")).toBeNull();
@@ -846,22 +844,13 @@ describe("CommaApp", () => {
     expect(screen.queryByRole("dialog", { name: "Search Comma" })).toBeNull();
   });
 
-  it("shows Home Spaces only to a person who has it on, live as the flag changes", async () => {
+  it("shows Home Spaces by default and folds the page sidebar with ⌘B", async () => {
     seedCommaSession();
     const list = { activeWorkspaceId: "wsp_personal", status: "ready", workspaces: [] };
-    let homeSpacesEnabled: true | undefined;
-    app.topic("workspaces", () => ({ ...list, homeSpacesEnabled }));
+    app.topic("workspaces", () => list);
     renderCommaApp();
     await settle();
 
-    const show = async (enabled: true | undefined) => {
-      homeSpacesEnabled = enabled;
-      act(() => app.changed("workspaces"));
-      await settle();
-    };
-    expectClassicHome();
-
-    await show(true);
     const homeSidebar = screen.getByRole("complementary", { name: "Greet" });
     expect(homeSidebar).toContainElement(screen.getByTestId("fp-greeting-column"));
     expect(screen.getByTestId("home-desk-layout")).not.toContainElement(homeSidebar);
@@ -870,11 +859,19 @@ describe("CommaApp", () => {
 
     // ⌘B folds the page's sidebar, but not while text is edited: there it is the editor's bold.
     const toggle = screen.getByTestId("comma-page-sidebar-toggle");
+    const swap = toggle.querySelector("[data-on]");
+    expect(swap).not.toBeNull();
+    const svgs = [...(swap?.querySelectorAll("svg") ?? [])];
+    expect(svgs).toHaveLength(2);
+    expect(svgs[0]?.innerHTML).not.toBe(svgs[1]?.innerHTML);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(swap).toHaveAttribute("data-on", "true");
     dispatchPrimaryChord("KeyB");
     expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(swap).toHaveAttribute("data-on", "false");
     dispatchPrimaryChord("KeyB");
     expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(swap).toHaveAttribute("data-on", "true");
     const field = document.createElement("textarea");
     document.body.append(field);
     try {
@@ -883,9 +880,6 @@ describe("CommaApp", () => {
     } finally {
       field.remove();
     }
-
-    await show(undefined);
-    expectClassicHome();
   });
 
   it("ignores the Chat Sidebar shortcut in a guest Session", async () => {
@@ -1823,7 +1817,8 @@ describe("CommaApp", () => {
     });
     expect(slot).toContainElement(sidebar);
     expect(content).toContainElement(outlet);
-    expect(screen.getByRole("button", { name: "Back" })).toBeInTheDocument();
+    expect(screen.getByTestId("comma-window-bar-search")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Back" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Home" })).toBeVisible();
   });
 
@@ -2014,7 +2009,7 @@ describe("CommaApp", () => {
     // The web shell has no traffic lights, so history leads the row.
     expect(screen.queryByTestId("comma-native-window-controls")).toBeNull();
     for (const name of ["Back", "Forward"]) {
-      expect(windowBar).toContainElement(screen.getByRole("button", { name }));
+      expect(screen.queryByRole("button", { name })).toBeNull();
     }
     expect(windowBar).toContainElement(chatToggle);
     expect(content).not.toContainElement(chatToggle);
@@ -2256,15 +2251,6 @@ const guestUser: TestUser = {
   email: "g-1@guest.comma.invalid",
   kind: "guest",
 };
-
-/** The Home and window from before Home Spaces. */
-function expectClassicHome() {
-  expect(screen.getByTestId("home-desk-layout")).toContainElement(
-    screen.getByTestId("home-greet-rail")
-  );
-  expect(screen.queryByTestId("home-sidebar")).toBeNull();
-  expect(screen.queryByTestId("comma-page-sidebar-toggle")).toBeNull();
-}
 
 function seedCommaSession(who: TestUser = person) {
   app.signIn(who);

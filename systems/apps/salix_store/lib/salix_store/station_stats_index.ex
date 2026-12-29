@@ -35,6 +35,7 @@ defmodule SalixStore.StationStatsIndex do
 
   @max_rows 100_000
   @max_stillfail_rows 500_000
+  @calibration_margin 2_000
   @keep_recent_tasks 1_000
   @max_page_rows 200
   @max_page_bytes 64 * 1024
@@ -103,9 +104,17 @@ defmodule SalixStore.StationStatsIndex do
           if page.reset,
             do: Repo.delete_all(from(r in Row, where: r.station_id == ^station_id))
 
-          write_rows(station, device_id, new_rows(station, page))
+          {inserted_count, deleted_count} =
+            write_rows(station, device_id, new_rows(station, page), page.reset)
 
-          enforce_row_limit!(station_id, station.group_id, max_rows_for(kind))
+          next_row_count =
+            maintain_row_limit!(
+              station,
+              max_rows_for(kind),
+              page.reset,
+              inserted_count,
+              deleted_count
+            )
 
           through =
             if page.reset,
@@ -113,7 +122,11 @@ defmodule SalixStore.StationStatsIndex do
               else: max(page.through, station.stats_through || 0)
 
           station
-          |> Ecto.Changeset.change(stats_epoch: page.epoch, stats_through: through)
+          |> Ecto.Changeset.change(
+            stats_epoch: page.epoch,
+            stats_through: through,
+            stats_row_count: next_row_count
+          )
           |> Repo.update!()
           |> held()
         else
@@ -130,7 +143,7 @@ defmodule SalixStore.StationStatsIndex do
     Repo.delete_all(from(r in Row, where: r.station_id == ^station_id))
 
     Repo.update_all(from(s in Station, where: s.id == ^station_id),
-      set: [stats_epoch: nil, stats_through: nil]
+      set: [stats_epoch: nil, stats_through: nil, stats_row_count: nil]
     )
 
     :ok
@@ -151,63 +164,162 @@ defmodule SalixStore.StationStatsIndex do
   defp new_rows(%{stats_through: held}, %{rows: rows}),
     do: Enum.filter(rows, &(&1.rev > (held || 0)))
 
-  defp write_rows(station, device_id, rows) do
+  defp write_rows(_station, _device_id, [], _reset?), do: {0, 0}
+
+  defp write_rows(station, device_id, rows, reset?) do
     {tombstones, live} = Enum.split_with(rows, & &1.removed)
 
-    for %{key: key, rev: rev} <- tombstones do
-      Repo.delete_all(
-        from(r in Row, where: r.station_id == ^station.id and r.key == ^key and r.rev < ^rev)
+    deleted_count =
+      if reset? or tombstones == [] do
+        0
+      else
+        delete_tombstones(station.id, tombstones)
+      end
+
+    inserted_count =
+      if live == [] do
+        0
+      else
+        upsert_live_rows(station, device_id, live)
+      end
+
+    {inserted_count, deleted_count}
+  end
+
+  defp delete_tombstones(station_id, tombstones) do
+    keys = Enum.map(tombstones, & &1.key)
+    revs = Enum.map(tombstones, & &1.rev)
+
+    %{rows: [[deleted]]} =
+      Repo.query!(
+        """
+        WITH deleted AS (
+          DELETE FROM salix_station_stats_index AS r
+          USING unnest($2::text[], $3::bigint[]) AS t(key, rev)
+          WHERE r.station_id = $1 AND r.key = t.key AND r.rev < t.rev
+          RETURNING 1
+        )
+        SELECT count(*)::bigint FROM deleted
+        """,
+        [station_id, keys, revs]
       )
-    end
 
-    if live != [] do
-      now = SystemsClock.timestamp(:utc_datetime_usec)
+    deleted
+  end
 
-      entries =
-        Enum.map(live, fn row ->
-          row
-          |> Map.drop([:removed])
-          |> Map.merge(%{
-            station_id: station.id,
-            tenant_id: station.tenant_id,
-            group_id: station.group_id,
-            device_id: device_id,
-            inserted_at: now,
-            updated_at: now
-          })
-        end)
+  defp upsert_live_rows(station, device_id, live) do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
 
-      Repo.insert_all(Row, entries,
-        conflict_target: [:station_id, :key],
-        on_conflict:
-          from(r in Row,
-            where: r.rev < fragment("EXCLUDED.rev"),
-            update: [
-              set: [
-                tenant_id: fragment("EXCLUDED.tenant_id"),
-                group_id: fragment("EXCLUDED.group_id"),
-                device_id: fragment("EXCLUDED.device_id"),
-                source: fragment("EXCLUDED.source"),
-                kind: fragment("EXCLUDED.kind"),
-                day: fragment("EXCLUDED.day"),
-                person: fragment("EXCLUDED.person"),
-                model: fragment("EXCLUDED.model"),
-                calls: fragment("EXCLUDED.calls"),
-                input: fragment("EXCLUDED.input"),
-                cache_read: fragment("EXCLUDED.cache_read"),
-                cache_write: fragment("EXCLUDED.cache_write"),
-                output: fragment("EXCLUDED.output"),
-                cost: fragment("EXCLUDED.cost"),
-                row: fragment("EXCLUDED.row"),
-                rev: fragment("EXCLUDED.rev"),
-                updated_at: fragment("EXCLUDED.updated_at")
-              ]
-            ]
+    payload =
+      Enum.map(live, fn row ->
+        %{
+          "key" => row.key,
+          "source" => row.source,
+          "kind" => row.kind,
+          "day" => row.day,
+          "person" => row.person,
+          "model" => row.model,
+          "calls" => row.calls,
+          "input" => row.input,
+          "cache_read" => row.cache_read,
+          "cache_write" => row.cache_write,
+          "output" => row.output,
+          "cost" => row.cost,
+          "row" => row.row,
+          "rev" => row.rev
+        }
+      end)
+
+    %{rows: [[inserted]]} =
+      Repo.query!(
+        """
+        WITH upserted AS (
+          INSERT INTO salix_station_stats_index (
+            station_id,
+            key,
+            tenant_id,
+            group_id,
+            device_id,
+            source,
+            kind,
+            day,
+            person,
+            model,
+            calls,
+            input,
+            cache_read,
+            cache_write,
+            output,
+            cost,
+            row,
+            rev,
+            inserted_at,
+            updated_at
           )
+          SELECT
+            $1::text,
+            r.key,
+            $2::text,
+            $3::text,
+            $4::text,
+            r.source,
+            r.kind,
+            r.day,
+            r.person,
+            r.model,
+            r.calls,
+            r.input,
+            r.cache_read,
+            r.cache_write,
+            r.output,
+            r.cost,
+            r.row,
+            r.rev,
+            $5,
+            $5
+          FROM jsonb_to_recordset($6::jsonb) AS r(
+            key text,
+            source text,
+            kind text,
+            day text,
+            person text,
+            model text,
+            calls bigint,
+            input bigint,
+            cache_read bigint,
+            cache_write bigint,
+            output bigint,
+            cost double precision,
+            row jsonb,
+            rev bigint
+          )
+          ON CONFLICT (station_id, key) DO UPDATE
+            SET tenant_id = EXCLUDED.tenant_id,
+                group_id = EXCLUDED.group_id,
+                device_id = EXCLUDED.device_id,
+                source = EXCLUDED.source,
+                kind = EXCLUDED.kind,
+                day = EXCLUDED.day,
+                person = EXCLUDED.person,
+                model = EXCLUDED.model,
+                calls = EXCLUDED.calls,
+                input = EXCLUDED.input,
+                cache_read = EXCLUDED.cache_read,
+                cache_write = EXCLUDED.cache_write,
+                output = EXCLUDED.output,
+                cost = EXCLUDED.cost,
+                row = EXCLUDED.row,
+                rev = EXCLUDED.rev,
+                updated_at = EXCLUDED.updated_at
+            WHERE salix_station_stats_index.rev < EXCLUDED.rev
+          RETURNING (xmax = 0) AS inserted
+        )
+        SELECT count(*) FILTER (WHERE inserted)::bigint FROM upserted
+        """,
+        [station.id, station.tenant_id, station.group_id, device_id, now, payload]
       )
-    end
 
-    :ok
+    inserted
   end
 
   defp count(station_id),
@@ -216,18 +328,51 @@ defmodule SalixStore.StationStatsIndex do
   defp max_rows_for(StillfailStations.Station), do: @max_stillfail_rows
   defp max_rows_for(Station), do: @max_rows
 
-  defp enforce_row_limit!(station_id, group_id, limit) do
-    total = count(station_id)
+  # Maintain the per-station row cap without running an unconditional full
+  # station `count(*)` on every page under the `FOR UPDATE` station lock:
+  #   * `reset: true` wiped all prior rows, so the new total is `inserted_count`
+  #     (bounded by `@max_page_rows` = 200 << cap).
+  #   * Pages with no net row growth (empty, tombstones, or pure `DO UPDATE`
+  #     backfill pages) cannot cross the cap and only adjust the cached count.
+  #   * Incremental pages with net growth update the cached count in O(1) while
+  #     comfortably below the cap, and calibrate with exact `count(*)` whenever
+  #     the cached count is uninitialized (nil) or within `@calibration_margin`
+  #     of the cap.
+  defp maintain_row_limit!(_station, _limit, true, inserted_count, _deleted_count),
+    do: inserted_count
 
-    if total > limit do
-      deleted = evict_oldest_rows(station_id, group_id, total - limit)
-      if total - deleted > limit, do: Repo.rollback(:too_many_rows)
+  defp maintain_row_limit!(station, _limit, false, 0, 0),
+    do: station.stats_row_count
+
+  defp maintain_row_limit!(station, _limit, false, inserted_count, deleted_count)
+       when inserted_count <= deleted_count do
+    case station.stats_row_count do
+      held when is_integer(held) -> max(held + inserted_count - deleted_count, 0)
+      nil -> nil
     end
-
-    :ok
   end
 
-  defp evict_oldest_rows(station_id, group_id, excess) when excess > 0 do
+  defp maintain_row_limit!(station, limit, false, inserted_count, deleted_count) do
+    delta = inserted_count - deleted_count
+
+    case station.stats_row_count do
+      held when is_integer(held) and held + delta <= limit - @calibration_margin ->
+        held + delta
+
+      _ ->
+        total = count(station.id)
+
+        if total > limit do
+          deleted = evict_oldest_rows(station.id, total - limit)
+          if total - deleted > limit, do: Repo.rollback(:too_many_rows)
+          total - deleted
+        else
+          total
+        end
+    end
+  end
+
+  defp evict_oldest_rows(station_id, excess) when excess > 0 do
     Enum.reduce_while(
       [:excess_tasks, :undated_usage, :dated_usage, :remaining_tasks],
       0,
@@ -237,85 +382,75 @@ defmodule SalixStore.StationStatsIndex do
         if remaining <= 0 do
           {:halt, deleted}
         else
-          {:cont, deleted + evict_step(step, station_id, group_id, remaining)}
+          {:cont, deleted + evict_step(step, station_id, remaining)}
         end
       end
     )
   end
 
-  defp evict_step(:excess_tasks, station_id, group_id, limit) do
+  defp evict_step(:excess_tasks, station_id, limit) do
     task_count =
       Repo.aggregate(
-        from(r in Row,
-          where: r.group_id == ^group_id and r.kind == "task" and r.station_id == ^station_id
-        ),
+        from(r in Row, where: r.station_id == ^station_id and r.kind == "task"),
         :count
       )
 
     evictable = min(limit, max(task_count - @keep_recent_tasks, 0))
 
     if evictable > 0 do
-      evict_step(:remaining_tasks, station_id, group_id, evictable)
+      evict_step(:remaining_tasks, station_id, evictable)
     else
       0
     end
   end
 
-  defp evict_step(:undated_usage, station_id, group_id, limit) do
+  defp evict_step(:undated_usage, station_id, limit) do
     keys =
       from(r in Row,
-        where:
-          r.group_id == ^group_id and r.kind == "usage" and is_nil(r.day) and
-            r.station_id == ^station_id,
+        where: r.station_id == ^station_id and r.kind == "usage" and is_nil(r.day),
+        order_by: [asc_nulls_first: r.day, asc: r.rev, asc: r.key],
+        limit: ^limit,
+        select: r.key
+      )
+      |> Repo.all()
+
+    delete_keys(station_id, keys)
+  end
+
+  defp evict_step(:dated_usage, station_id, limit) do
+    keys =
+      from(r in Row,
+        where: r.station_id == ^station_id and r.kind == "usage" and not is_nil(r.day),
+        order_by: [asc_nulls_first: r.day, asc: r.rev, asc: r.key],
+        limit: ^limit,
+        select: r.key
+      )
+      |> Repo.all()
+
+    delete_keys(station_id, keys)
+  end
+
+  defp evict_step(:remaining_tasks, station_id, limit) do
+    keys =
+      from(r in Row,
+        where: r.station_id == ^station_id and r.kind == "task",
         order_by: [asc: r.rev, asc: r.key],
         limit: ^limit,
         select: r.key
       )
       |> Repo.all()
 
-    delete_keys(station_id, group_id, keys)
+    delete_keys(station_id, keys)
   end
 
-  defp evict_step(:dated_usage, station_id, group_id, limit) do
-    keys =
-      from(r in Row,
-        where:
-          r.group_id == ^group_id and r.kind == "usage" and not is_nil(r.day) and
-            r.station_id == ^station_id,
-        order_by: [asc: r.day, asc: r.rev, asc: r.key],
-        limit: ^limit,
-        select: r.key
-      )
-      |> Repo.all()
+  defp delete_keys(_station_id, []), do: 0
 
-    delete_keys(station_id, group_id, keys)
-  end
-
-  defp evict_step(:remaining_tasks, station_id, group_id, limit) do
-    keys =
-      from(r in Row,
-        where: r.group_id == ^group_id and r.kind == "task" and r.station_id == ^station_id,
-        order_by: [asc: r.rev, asc: r.key],
-        limit: ^limit,
-        select: r.key
-      )
-      |> Repo.all()
-
-    delete_keys(station_id, group_id, keys)
-  end
-
-  defp delete_keys(_station_id, _group_id, []), do: 0
-
-  defp delete_keys(station_id, group_id, keys) do
+  defp delete_keys(station_id, keys) do
     keys
     |> Enum.chunk_every(1_000)
     |> Enum.reduce(0, fn chunk, acc ->
       {deleted, _} =
-        Repo.delete_all(
-          from(r in Row,
-            where: r.station_id == ^station_id and r.group_id == ^group_id and r.key in ^chunk
-          )
-        )
+        Repo.delete_all(from(r in Row, where: r.station_id == ^station_id and r.key in ^chunk))
 
       acc + deleted
     end)

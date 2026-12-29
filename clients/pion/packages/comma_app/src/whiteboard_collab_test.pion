@@ -118,7 +118,7 @@ test "whiteboard ai-native: 240Hz 24 AI cursors + 7-slot + provenance stays laid
     let done_f = wb_test_ai_frame(aid, 3, comma_board::AiPhase::Done, "n_hero", "", i, i % 8, "image_model", "Nano Banana", "", None, base_ms - 500L + i.to_int64() * 20L, base_ms + 90000L)
     let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(done_f), now_ms)
   }
-  let done_ms = now_ms + 1100L
+  let done_ms = slot.collab.last_now_ms + 1100L
   let _ = wb_collab_tick(m, board_id, done_ms, 0.016, 960.0, 640.0)
   debug_assert(!slot.collab.has_active_anim(done_ms), "all AI cursors pruned after 940ms done tail")
   let _ = t.advance(16.0)
@@ -375,6 +375,7 @@ test "P1-4: remote rev reload never kills collaborator running card; reconcile r
         status: "running",
         prompt: Some("make sunny"),
         error: None,
+        source_cropped: false,
       }),
       updated_at_ms: updated_at,
     }
@@ -757,7 +758,7 @@ test "R2 P1-10: 300s orphan grace window schedules single one-shot recheck timer
   let now0 = signals::untracked(fn() { m.ask_now() })
   let guarded_node = comma_board::BoardNode::{
     ..wb_test_node("n_orph", "Guarded", 0.0, 0.0, 200.0, 150.0),
-    pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-lost-1", action: "upscale", status: "running", prompt: None, error: None }),
+    pending_task: Some(comma_board::PendingTask::{ task_id: "wb-op-lost-1", action: "upscale", status: "running", prompt: None, error: None, source_cropped: false }),
     updated_at_ms: now0 - 299500L,
   }
   slot.engine.doc = comma_board::BoardDoc::{ ..slot.engine.doc, nodes: [guarded_node] }
@@ -1104,4 +1105,166 @@ test "Carbon R2 P1-3: Send to Chat in collaborative task uploads board picture v
   debug_assert(saw_upload_carried, "collaborative task uploads whiteboard selection bytes via UploadCarried")
   debug_assert(!saw_have_uploaded, "collaborative task must NOT reuse raw host path via HaveUploaded")
   debug_assert(saw_queue_send_context, "SendAfterUploads preserves <whiteboard_selection_context> with node_id")
+}
+
+test "concurrent Upscale AI cursors stay visible with frozen 60s m.clock, preserve Done 940ms tail, isolate collab_paint_rev, chunk dashed elbow <=32, and keep laid == 0 + idle_2s == 0" {
+  // 1) Dashed elbow chunks outlines into <= 32 per paint::Shape (hits Invar's shape_sparse_regions fast path).
+  let elbow_shapes : Array[paint::Shape] = []
+  wb_ai_provenance_dashed_elbow(elbow_shapes, 20.0, 20.0, 220.0, 420.0, 280.0, 0xFF3B82F6L, 1.5)
+  debug_assert(elbow_shapes.length() >= 1 && elbow_shapes.length() <= 4, "dashed elbow must be chunked into 1..4 shapes, got \{elbow_shapes.length()}")
+  for sh in elbow_shapes {
+    debug_assert(sh.outlines.length() <= 32, "each dashed elbow Shape must have <= 32 outlines, got \{sh.outlines.length()}")
+  }
+
+  // 2) Mount board with FROZEN m.clock (simulates production 60s clock cadence; NO manual m.clock.set!).
+  let frozen_ms : Int64 = 100000L
+  let m = comma_app_state::AppModel::new(clock=frozen_ms)
+  let board_id = "wb_upscale_4x"
+  let slot = m.board_slot(board_id, title="Upscale 4x")
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+  slot.collab.local_actor = comma_board::CollabPeerInfo::{ ..comma_board::CollabPeerInfo::empty(), user_id: "u_me", display_name: "Lin" }
+  slot.engine.doc = comma_board::BoardDoc::{
+    ..slot.engine.doc,
+    nodes: [
+      wb_test_node("n_src", "Source", 60.0, 120.0, 220.0, 160.0),
+      wb_test_node("n_up_0", "Upscale 0", 340.0, 60.0, 220.0, 160.0),
+      wb_test_node("n_up_1", "Upscale 1", 340.0, 240.0, 220.0, 160.0),
+      wb_test_node("n_up_2", "Upscale 2", 600.0, 60.0, 220.0, 160.0),
+      wb_test_node("n_up_3", "Upscale 3", 600.0, 240.0, 220.0, 160.0),
+    ],
+  }
+  slot.engine.rebuild_grid()
+  let req = Some(comma_board::AiRequesterInfo::{ user_id: "u_me", name: "Lin", avatar_url: "" })
+
+  // Start first Upscale at frozen_ms.
+  let f0 = wb_test_ai_frame("up_0", 1, comma_board::AiPhase::Working, "n_src", "n_up_0", 0, 0, "image_model", "Nano Banana", "Upscale", req, frozen_ms, frozen_ms + 90000L)
+  let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::Hello("c_me", frozen_ms, "rev_1", [f0]), frozen_ms)
+  slot.rt_ws_connected = true
+  slot.bump_collab()
+
+  let t = wb_mount_panel(m, board_id, w=960.0, h=640.0)
+  t.run_for(250.0)
+
+  // Stagger 3 more concurrent Upscale activities passing STALE m.ask_now() == frozen_ms (60s clock not ticked!).
+  let nids = ["n_up_1", "n_up_2", "n_up_3"]
+  for i in 0..<3 {
+    let stale_now = m.ask_now()
+    debug_assert(stale_now == frozen_ms, "m.clock stays frozen during 60s window")
+    let last_before = slot.collab.last_now_ms
+    let aid = "up_" + (i + 1).to_string()
+    let fi = wb_test_ai_frame(
+      aid,
+      1,
+      comma_board::AiPhase::Working,
+      "n_src",
+      nids[i],
+      i + 1,
+      i + 1,
+      "image_model",
+      "Nano Banana",
+      "Upscale",
+      req,
+      stale_now,
+      stale_now + 90000L,
+    )
+    let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(fi), stale_now)
+    // Newly arrived cursor MUST anchor born_ms at monotonic last_now_ms (NOT stale_now), so it plays full fade-in + flight!
+    match slot.collab.ai_activities.get(aid) {
+      Some(st) => debug_assert(st.born_ms == last_before && st.born_ms > frozen_ms, "cursor \{aid} anchored monotonically: born=\{st.born_ms}, last=\{last_before}")
+      None => abort("cursor \{aid} missing")
+    }
+    slot.bump_collab()
+    t.run_for(16.0)
+    let mid_placed = wb_collab_placed_ai_cursors(slot.engine, slot.collab, 960.0, 640.0, slot.collab.last_now_ms)
+    let mut mid_op = 1.0
+    for mp in mid_placed { if mp.id == aid { mid_op = mp.opacity } }
+    debug_assert(mid_op > 0.0 && mid_op < 0.9, "cursor \{aid} fades in smoothly instead of skipping or vanishing: op=\{mid_op}")
+    t.run_for(240.0)
+  }
+
+  // Verify collab_paint_rev isolation and laid == 0 while all 4 cursors animate.
+  let paint_before = signals::untracked(fn() { slot.paint_rev.get() })
+  let collab_paint_before = signals::untracked(fn() { slot.collab_paint_rev.get() })
+  let laid_before = wb_laid_total(t)
+  t.run_for(200.0)
+  let paint_after = signals::untracked(fn() { slot.paint_rev.get() })
+  let collab_paint_after = signals::untracked(fn() { slot.collab_paint_rev.get() })
+  debug_assert(paint_after == paint_before, "wb_collab_tick must NOT bump full-board paint_rev: \{paint_before} -> \{paint_after}")
+  debug_assert(collab_paint_after > collab_paint_before, "wb_collab_tick must bump collab_paint_rev: \{collab_paint_before} -> \{collab_paint_after}")
+  debug_assert(wb_laid_total(t) - laid_before == 0, "multi-cursor animation frames must stay laid == 0")
+
+  // All 4 concurrent Upscale cursors must be visible (opacity >= 0.99) and advancing.
+  let placed = wb_collab_placed_ai_cursors(slot.engine, slot.collab, 960.0, 640.0, slot.collab.last_now_ms)
+  debug_assert(placed.length() == 4, "expected 4 visible AI cursors, got \{placed.length()}")
+  for p in placed {
+    debug_assert(p.opacity >= 0.99, "cursor \{p.id} must be fully visible (opacity >= 0.99), got \{p.opacity}")
+  }
+  let ring_deg_0 = placed[3].ring_deg
+  t.run_for(120.0)
+  let placed2 = wb_collab_placed_ai_cursors(slot.engine, slot.collab, 960.0, 640.0, slot.collab.last_now_ms)
+  debug_assert(placed2.length() == 4 && placed2[3].ring_deg != ring_deg_0, "newest cursor progress ring keeps advancing")
+
+  // Engine birth/reveal/camera animations started with stale frozen_ms while anim_now_ms is ahead must NOT jump in 1 frame.
+  slot.engine.anim_now_ms = frozen_ms.to_double() + 5000.0
+  slot.engine.start_birth_anim("n_up_0", "n_src", 60.0, 120.0, frozen_ms.to_double())
+  debug_assert(slot.engine.birth_state("n_up_0") is Some(_), "birth_anim anchored monotonically, never skipped in 1 frame")
+  slot.engine.start_reveal_anim("n_up_1", frozen_ms.to_double())
+  debug_assert(slot.engine.reveal_state("n_up_1") is Some(_), "reveal_anim anchored monotonically, never skipped in 1 frame")
+  slot.engine.animate_camera_with_duration(10.0, 10.0, 1.0, frozen_ms.to_double(), 300.0)
+  debug_assert(match slot.engine.spring { Some(sp) => sp.start_ms >= frozen_ms.to_double() + 5000.0; None => false }, "camera spring anchored monotonically")
+  slot.engine.birth_anims = []
+  slot.engine.reveal_anims = []
+  slot.engine.spring = None
+
+  // Finish all 4 activities with STALE m.ask_now() == frozen_ms: Done 940ms green ring MUST survive at +220ms and +600ms!
+  for i in 0..<4 {
+    let df = wb_test_ai_frame("up_" + i.to_string(), 2, comma_board::AiPhase::Done, "n_src", "", i, i, "image_model", "Nano Banana", "Upscale", req, frozen_ms, frozen_ms + 90000L)
+    let _ = slot.collab.on_server_msg(comma_board::CollabServerMsg::AiActivity(df), m.ask_now())
+  }
+  slot.bump_collab()
+  t.run_for(220.0)
+  let done_220 = wb_collab_placed_ai_cursors(slot.engine, slot.collab, 960.0, 640.0, slot.collab.last_now_ms)
+  debug_assert(done_220.length() == 4, "Done 940ms tail must remain visible at +220ms (got \{done_220.length()})")
+  for p in done_220 {
+    debug_assert(p.ring_frac >= 0.90 && p.opacity >= 0.99, "Done cursor \{p.id} shows green ring at +220ms: frac=\{p.ring_frac}, op=\{p.opacity}")
+  }
+  t.run_for(380.0)
+  let done_600 = wb_collab_placed_ai_cursors(slot.engine, slot.collab, 960.0, 640.0, slot.collab.last_now_ms)
+  debug_assert(done_600.length() == 4, "Done 940ms tail must remain visible at +600ms (got \{done_600.length()})")
+
+  // Advance past 940ms done tail -> all 4 prune cleanly & hibernate (`idle_2s == 0`).
+  t.run_for(500.0)
+  debug_assert(!slot.collab.has_active_anim(slot.collab.last_now_ms), "all 4 AI cursors pruned after 940ms done tail")
+  let frames_before_idle = t.tree_frames().length()
+  t.run_for(2000.0)
+  let idle_frames = t.tree_frames().length() - frames_before_idle
+  debug_assert(idle_frames == 0, "idle_2s == 0 after concurrent Upscale cursors finish, got \{idle_frames}")
+
+  // Idle-wake test (P1-R2-1): after 2000ms idle hibernation with m.clock STILL frozen at 100_000L, inject a 5th
+  // Upscale (`up_4`), a remote Live drag, and a WS close (`4008`) via `WorkEnd("wb_ws")` -> unified `slot.now_ms`
+  // prevents +2000ms clock jump so fade-in/flight run smoothly, live drag stays active, and reconnect backoff >= 900ms!
+  let feed_ws = fn(task : String, status : Int, says : Array[(String, String)]) {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(
+      comma_app_state::WorkEnd::{ op: "wb_ws", task, key: board_id, ok: task == "frame", status, code: "", words: "", says },
+    )))))
+  }
+  let up4_json = "{\"t\":\"ai_activity\",\"id\":\"up_4\",\"seq\":1,\"phase\":\"working\",\"source_node_id\":\"n_src\",\"node_id\":\"n_up_0\",\"lane\":0,\"color_index\":0,\"worker\":{\"kind\":\"image_model\",\"label\":\"Nano Banana\"},\"action_label\":\"Upscale\",\"requester\":{\"user_id\":\"u_me\",\"name\":\"Lin\",\"avatar_url\":\"\"},\"started_at_ms\":100000,\"expires_at_ms\":190000}"
+  let live_json = "{\"t\":\"live\",\"conn_id\":\"c_peer\",\"ops\":[{\"id\":\"n_src\",\"x\":90,\"y\":140,\"w\":220,\"h\":160}]}"
+  feed_ws("frame", 0, [("frame", up4_json)])
+  feed_ws("frame", 0, [("frame", live_json)])
+  t.run_for(16.0)
+  match slot.collab.ai_activities.get("up_4") {
+    Some(st4) => {
+      let op4 = st4.cursor_opacity(slot.collab.last_now_ms)
+      let fp4 = st4.flight_progress(slot.collab.last_now_ms, false)
+      debug_assert(op4 > 0.0 && op4 < 0.9, "idle-wake up_4 fades in smoothly at +16ms, got op=\{op4}")
+      debug_assert(fp4 < 0.5, "idle-wake up_4 flight starts smoothly at +16ms, got fp=\{fp4}")
+    }
+    None => abort("idle-wake up_4 missing")
+  }
+  debug_assert(slot.collab.live_ops.length() == 1 && !slot.collab.live_ops[0].settling, "idle-wake remote live drag stays active (not immediately stale/settling)")
+  let before_close_now = slot.now_ms(frozen_ms)
+  feed_ws("close", 4008, [])
+  debug_assert(slot.rt_reconnect_at_ms >= before_close_now + 450L, "idle-wake WS close backoff must not collapse (attempt 1 = 500ms): reconnect_at=\{slot.rt_reconnect_at_ms}, now=\{before_close_now}")
+  t.dispose()
 }

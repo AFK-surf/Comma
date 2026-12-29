@@ -1,0 +1,535 @@
+// Cross-platform CIR v1 golden conformance tests (reads the exact shared
+// `cir-v1-vectors.json` via `cir_vm_vectors_json()`), performance gates
+// (`laid == 0`, `idle_2s == 0`), and 10,000-iteration adversarial bytecode fuzz test.
+
+import "comma_app_state"
+import "comma_ui"
+import "json"
+import "ui"
+import "view"
+
+fn cir_test_size(name : String) -> ViewSize {
+  if name == "regular" { ViewSize::Regular }
+  else if name == "large" { ViewSize::Large }
+  else if name == "expanded" { ViewSize::Expanded }
+  else { ViewSize::Chat }
+}
+
+fn cir_test_state_pairs(v : Option[json::Json]) -> Array[(String, json::Json)] {
+  let out : Array[(String, json::Json)] = []
+  match v {
+    Some(j) => match j.as_obj() {
+      Some(o) => { for e in o.entries() { out.push(e) } }
+      None => ()
+    }
+    None => ()
+  }
+  out
+}
+
+test "CIR v1 golden conformance vectors: 100% parity with TypeScript cirVm.ts" {
+  let doc = match json::parse(cir_vm_vectors_json()) {
+    Ok(j) => j
+    Err(_) => {
+      debug_assert(false, "failed to parse cir_vm_vectors_json")
+      json::Json::Null
+    }
+  }
+  let now_ms = doc.get_i64("nowMs").unwrap_or(1798500000000L)
+  let expr_vecs = match doc.get("exprVectors") { Some(json::Json::Array(xs)) => xs; _ => [] }
+  let handler_vecs = match doc.get("handlerVectors") { Some(json::Json::Array(xs)) => xs; _ => [] }
+  let v5_vecs = match doc.get("v5ToCirVectors") { Some(json::Json::Array(xs)) => xs; _ => [] }
+  let total = expr_vecs.length() + handler_vecs.length() + v5_vecs.length()
+  debug_assert(total >= 60, "expected >= 60 vectors, got \{total}")
+
+  for vec in expr_vecs {
+    let id = vec.get_str("id").unwrap_or("?")
+    let payload = json::Json::obj([
+      ("version", json::Json::Int(CIR_VERSION)),
+      ("format", json::Json::Str(CIR_FORMAT)),
+      ("summary", json::Json::Str("test")),
+      ("consts", vec.get("consts").unwrap_or(json::Json::Array([]))),
+      ("data", vec.get("data").unwrap_or(json::Json::obj([]))),
+      ("state", json::Json::obj([])),
+      ("exprs", vec.get("exprs").unwrap_or(json::Json::Array([]))),
+      ("handlers", json::Json::Array([])),
+      ("nodes", json::Json::Array([json::Json::obj([("type", json::Json::Str("Text"))])])),
+      ("root", json::Json::Int(0L)),
+    ])
+    let env = CirEnv::{
+      size: cir_test_size(vec.get_str("size").unwrap_or("chat")),
+      now_ms: vec.get_i64("now").unwrap_or(now_ms),
+      state: cir_test_state_pairs(vec.get("state")),
+      item: vec.get("item").unwrap_or(json::Json::Null),
+      index: vec.get_i64("index").unwrap_or(0L).to_int(),
+      event_value: json::Json::Null,
+    }
+    let target = match vec.get("exprId") { Some(eid) => eid; None => vec.get("expr").unwrap_or(json::Json::Null) }
+    let max_fuel = vec.get_i64("maxFuel").unwrap_or(CIR_MAX_FUEL.to_int64()).to_int()
+    let res = cir_eval_expr(payload, target, env, max_fuel~)
+    let expect_v = vec.get("expect").unwrap_or(json::Json::Null)
+    let expect_ex = cir_get_bool(vec, "expectExhausted") == Some(true)
+    debug_assert(cir_deep_eq(res.value, expect_v), "vector \{id} mismatch: got \{json::stringify(res.value).unwrap_or("?")} expected \{json::stringify(expect_v).unwrap_or("?")}")
+    debug_assert(res.exhausted == expect_ex, "vector \{id} exhausted mismatch")
+  }
+
+  for vec in handler_vecs {
+    let id = vec.get_str("id").unwrap_or("?")
+    let payload = json::Json::obj([
+      ("version", json::Json::Int(CIR_VERSION)),
+      ("format", json::Json::Str(CIR_FORMAT)),
+      ("summary", json::Json::Str("test")),
+      ("consts", vec.get("consts").unwrap_or(json::Json::Array([]))),
+      ("data", json::Json::obj([])),
+      ("state", json::Json::obj([])),
+      ("exprs", vec.get("exprs").unwrap_or(json::Json::Array([]))),
+      ("handlers", json::Json::Array([vec.get("handler").unwrap_or(json::Json::Array([]))])),
+      ("nodes", json::Json::Array([json::Json::obj([("type", json::Json::Str("Text"))])])),
+      ("root", json::Json::Int(0L)),
+    ])
+    let env = CirEnv::{
+      size: ViewSize::Chat,
+      now_ms,
+      state: cir_test_state_pairs(vec.get("state")),
+      item: json::Json::Null,
+      index: 0,
+      event_value: json::Json::Null,
+    }
+    let out = cir_run_handler(payload, 0, env)
+    let expect_changed = cir_get_bool(vec, "expectChanged") == Some(true)
+    debug_assert(out.state_changed == expect_changed, "handler \{id} stateChanged mismatch")
+    match vec.get("expectState") {
+      Some(es) => match es.as_obj() {
+        Some(o) => {
+          for e in o.entries() {
+            let got = cir_state_lookup(out.next_state, e.0).unwrap_or(json::Json::Null)
+            debug_assert(cir_deep_eq(got, e.1), "handler \{id} state[\{e.0}] mismatch")
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+    match vec.get_str("expectCopied") {
+      Some(ec) => debug_assert(out.copied == Some(ec), "handler \{id} copied mismatch")
+      None => ()
+    }
+    match vec.get_str("expectRequest") {
+      Some(er) => debug_assert(out.request == Some(er), "handler \{id} request mismatch")
+      None => ()
+    }
+  }
+
+  for vec in v5_vecs {
+    let id = vec.get_str("id").unwrap_or("?")
+    let v5 = vec.get("v5").unwrap_or(json::Json::Null)
+    let cir = v5_to_cir(v5)
+    debug_assert(cir_validate(cir) is Ok(_), "v5ToCir \{id} must produce valid CIR")
+    let nodes = match cir.get("nodes") { Some(json::Json::Array(xs)) => xs; _ => [] }
+    let root_idx = cir.get_i64("root").unwrap_or(0L).to_int()
+    let root = nodes[root_idx]
+    debug_assert(root.get_str("type") == vec.get_str("expectRootType"), "v5ToCir \{id} root type")
+    let st = cir_init_state(cir, None)
+    let env = CirEnv::{
+      size: cir_test_size(vec.get_str("size").unwrap_or("chat")),
+      now_ms,
+      state: st,
+      item: json::Json::Null,
+      index: 0,
+      event_value: json::Json::Null,
+    }
+    let kids = match root.get("children") { Some(json::Json::Array(xs)) => xs; _ => [] }
+    let text_idx = match kids[0] { json::Json::Int(i) => i.to_int(); _ => 0 }
+    let text_node = nodes[text_idx]
+    let when_v = cir_eval_expr(cir, text_node.get("when").unwrap_or(json::Json::Bool(true)), env)
+    debug_assert(cir_to_bool(when_v.value), "v5ToCir \{id} when should be true")
+    let text_expr = match text_node.get("props") {
+      Some(p) => match p.get("text") {
+        Some(t) => t.get("$expr").unwrap_or(json::Json::Null)
+        None => json::Json::Null
+      }
+      None => json::Json::Null
+    }
+    let text_res = cir_eval_expr(cir, text_expr, env)
+    debug_assert(cir_to_str(text_res.value) == vec.get_str("expectTotalText").unwrap_or(""), "v5ToCir \{id} total text")
+    let btn_idx = match kids[1] { json::Json::Int(i) => i.to_int(); _ => 0 }
+    let btn_node = nodes[btn_idx]
+    let h_idx = btn_node.get_i64("onPress").unwrap_or(-1L).to_int()
+    let out = cir_run_handler(cir, h_idx, env)
+    let days_v = cir_state_lookup(out.next_state, "days").unwrap_or(json::Json::Null)
+    debug_assert(cir_to_num(days_v) == vec.get_i64("expectDaysAfterInc").unwrap_or(0L).to_double(), "v5ToCir \{id} inc days")
+  }
+}
+
+test "CIR v1 perf gate: real per-frame hold_drag on Diff swipe (laid == 0) & Slider subscriber + clock 1s" {
+  let cir_json =
+    "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Interactive\",\"clock\":\"none\",\"consts\":[\"Bound=\"],\"data\":{},\"state\":{\"level\":{\"type\":\"number\",\"init\":30,\"persist\":true}},\"exprs\":[[\"concat\",[\"const\",0],[\"state\",\"level\"]]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Perf\"},\"children\":[1,2,3]},{\"type\":\"Slider\",\"props\":{\"bind\":\"level\",\"label\":\"Level\",\"min\":0,\"max\":100,\"step\":1}},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":0}}},{\"type\":\"Diff\",\"props\":{\"mode\":\"swipe\",\"title\":\"Compare\",\"before\":\"Old\",\"after\":\"New\"}}],\"root\":0}"
+  let w = comma_app_state::UiWidget::{
+    id: "ui:perf:0",
+    message_id: "m-perf",
+    thread: "t-perf",
+    title: "Perf",
+    summary: "Interactive",
+    content_id: "cir-perf-1",
+    state_key: "",
+    payload_json: cir_json,
+    origin_task_id: "",
+  }
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = ui_widget_node(root, m, w, size=ViewSize::Chat)
+  }, w=420.0, h=420.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  let has_word = fn(needle : String) -> Bool {
+    for d in t.words() { if d.0.contains(needle) { return true } }
+    false
+  }
+  debug_assert(has_word("Bound=30"), "initial bound subscriber text must show Bound=30")
+
+  // Real continuous hold_drag/hold_move on Slider -> verify bound subscriber value actually moves
+  match t.query(view::Role::Slider, label="Level") {
+    Some(sl) => {
+      let (x, y, sw, sh) = sl.rect
+      let cy = y + sh * 0.5
+      t.hold_drag(x + sw * 0.3, cy, x + sw * 0.35, cy)
+      for step in 2..<12 {
+        let px = x + sw * (0.3 + step.to_double() * 0.05)
+        t.hold_move(px, cy)
+        t.run_for(16.0)
+      }
+      t.release(x + sw * 0.85, cy)
+      t.run_for(32.0)
+      debug_assert(!has_word("Bound=30"), "Slider hold_drag must update bound subscriber text")
+    }
+    None => debug_assert(false, "Slider not found")
+  }
+
+  // Real continuous hold_drag/hold_move on Diff swipe -> check laid IMMEDIATELY after each hold_move
+  match t.query(view::Role::Slider, label="Compare") {
+    Some(df) => {
+      let (x, y, sw, sh) = df.rect
+      let cy = y + sh * 0.5
+      let _ = t.frame_perf()
+      t.hold_drag(x + sw * 0.25, cy, x + sw * 0.29, cy)
+      for step in 2..<15 {
+        let px = x + sw * (0.25 + step.to_double() * 0.04)
+        t.hold_move(px, cy)
+        let fp = t.frame_perf()
+        debug_assert(fp.tree_laid == 0, "Diff swipe hold_move step \{step} must have laid == 0, got \{fp.tree_laid}")
+      }
+      t.release(x + sw * 0.81, cy)
+    }
+    None => debug_assert(false, "Diff swipe not found")
+  }
+
+  // Idle 2s gate: static card has idle_2s == 0
+  t.advance(2000.0)
+  debug_assert(t.idle_said() is None, "static CIR card must have idle_2s == 0")
+  t.dispose()
+
+  // Minute-clock card also has idle_2s == 0 (next tick aligned to minute boundary)
+  let cir_1m =
+    "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Clock 1m\",\"clock\":\"1m\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Clock\",\"props\":{\"label\":\"UTC\"}}],\"root\":0}"
+  let w1m = comma_app_state::UiWidget::{ ..w, id: "ui:perf:1m", payload_json: cir_1m }
+  let t1m = ui::Tester::tree(fn(root : view::View) {
+    let _ = ui_widget_node(root, m, w1m, size=ViewSize::Chat)
+  }, w=420.0, h=120.0, theme=comma_ui::ui_theme, platform=0)
+  t1m.run_for(100.0)
+  t1m.advance(2000.0)
+  debug_assert(t1m.idle_said() is None, "1m clock CIR card must have idle_2s == 0")
+  t1m.dispose()
+
+  // Second-clock card ticks cleanly and stops on dispose
+  let cir_1s =
+    "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Clock 1s\",\"clock\":\"1s\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Clock\",\"props\":{\"label\":\"Live\",\"showSeconds\":true}}],\"root\":0}"
+  let w1s = comma_app_state::UiWidget::{ ..w, id: "ui:perf:1s", payload_json: cir_1s }
+  let t1s = ui::Tester::tree(fn(root : view::View) {
+    let _ = ui_widget_node(root, m, w1s, size=ViewSize::Chat)
+  }, w=420.0, h=120.0, theme=comma_ui::ui_theme, platform=0)
+  t1s.run_for(100.0)
+  t1s.advance(1200.0)
+  t1s.dispose()
+}
+
+test "CIR v1 R4 architecture: 60x tab/when toggles keep live budget, DuvKept.cir_state keeps array/object, v5 SVG & RangeBar" {
+  // 1a. Live mounted node budget (container when): `when` on a container Stack holding 100 child Text nodes,
+  // toggled 60 times (30 mounts * 101 = 3030 > CIR_MAX_RENDERED_NODES=2048). Must reclaim via parent.owns.
+  let container_children : Array[json::Json] = []
+  let nodes_arr : Array[json::Json] = [
+    json::Json::obj([("type", json::Json::Str("Stack")), ("children", json::Json::Array([json::Json::Int(1L), json::Json::Int(2L)]))]),
+    json::Json::obj([("type", json::Json::Str("Button")), ("props", json::Json::obj([("label", json::Json::Str("Flip"))])), ("onPress", json::Json::Int(0L))]),
+    json::Json::obj([("type", json::Json::Str("Stack")), ("when", json::Json::Int(0L)), ("children", json::Json::Array(container_children))]),
+  ]
+  for i in 0..<100 {
+    let idx = 3 + i
+    container_children.push(json::Json::Int(idx.to_int64()))
+    nodes_arr.push(json::Json::obj([
+      ("type", json::Json::Str("Text")),
+      ("props", json::Json::obj([("text", json::Json::Str("Row-\{i}"))])),
+    ]))
+  }
+  let toggle_doc = json::Json::obj([
+    ("version", json::Json::Int(CIR_VERSION)),
+    ("format", json::Json::Str(CIR_FORMAT)),
+    ("summary", json::Json::Str("Toggle 60x container")),
+    ("consts", json::Json::Array([])),
+    ("data", json::Json::obj([])),
+    ("state", json::Json::obj([("show", json::Json::obj([("type", json::Json::Str("boolean")), ("init", json::Json::Bool(true)), ("persist", json::Json::Bool(true))]))])),
+    ("exprs", json::Json::Array([json::Json::Array([json::Json::Str("state"), json::Json::Str("show")])])),
+    ("handlers", json::Json::Array([json::Json::Array([json::Json::Array([json::Json::Str("toggle"), json::Json::Str("show")])])])),
+    ("nodes", json::Json::Array(nodes_arr)),
+    ("root", json::Json::Int(0L)),
+  ])
+  let w_tog = comma_app_state::UiWidget::{
+    id: "ui:r4:toggle",
+    message_id: "m-r4-tog",
+    thread: "t-r4",
+    title: "Toggle",
+    summary: "Toggle 60x",
+    content_id: "cir-r4-tog",
+    state_key: "",
+    payload_json: json::stringify(toggle_doc).unwrap_or("{}"),
+    origin_task_id: "",
+  }
+  let m = comma_app_state::AppModel::new(tasks=[], threads=[])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = ui_widget_node(root, m, w_tog, size=ViewSize::Chat)
+  }, w=420.0, h=420.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  let has_w = fn(needle : String) -> Bool {
+    for d in t.words() { if d.0.contains(needle) { return true } }
+    false
+  }
+  debug_assert(has_w("Row-0") && has_w("Row-99"), "Row-0 and Row-99 visible initially")
+  for _ in 0..<60 {
+    match t.query(view::Role::Button, label="Flip") {
+      Some(b) => { t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); t.run_for(16.0) }
+      None => debug_assert(false, "Flip button missing")
+    }
+  }
+  debug_assert(has_w("Row-0") && has_w("Row-99"), "Row-0 and Row-99 must still render after 60 container toggles (live node budget reclaimed)")
+  t.dispose()
+
+  // 1b. Live mounted node budget (60-row `each` filter toggled 80 times = 40 active cycles * 60 = 2400 > 2048; stays under 64-subscriber FAN_OUT).
+  let each_items : Array[json::Json] = []
+  for i in 0..<60 {
+    each_items.push(json::Json::Str("Item-\{i}"))
+  }
+  let each_doc_with_const = json::Json::obj([
+    ("version", json::Json::Int(CIR_VERSION)),
+    ("format", json::Json::Str(CIR_FORMAT)),
+    ("summary", json::Json::Str("Each 60x")),
+    ("consts", json::Json::Array([json::Json::Array([])])),
+    ("data", json::Json::obj([("items", json::Json::Array(each_items))])),
+    ("state", json::Json::obj([("all", json::Json::obj([("type", json::Json::Str("boolean")), ("init", json::Json::Bool(true)), ("persist", json::Json::Bool(false))]))])),
+    ("exprs", json::Json::Array([
+      json::Json::Array([json::Json::Str("if"), json::Json::Array([json::Json::Str("state"), json::Json::Str("all")]), json::Json::Array([json::Json::Str("data"), json::Json::Str("items")]), json::Json::Array([json::Json::Str("const"), json::Json::Int(0L)])]),
+      json::Json::Array([json::Json::Str("item")]),
+    ])),
+    ("handlers", json::Json::Array([json::Json::Array([json::Json::Array([json::Json::Str("toggle"), json::Json::Str("all")])])])),
+    ("nodes", json::Json::Array([
+      json::Json::obj([("type", json::Json::Str("Stack")), ("children", json::Json::Array([json::Json::Int(1L), json::Json::Int(2L)]))]),
+      json::Json::obj([("type", json::Json::Str("Button")), ("props", json::Json::obj([("label", json::Json::Str("Filter"))])), ("onPress", json::Json::Int(0L))]),
+      json::Json::obj([("type", json::Json::Str("Stack")), ("each", json::Json::obj([("listExpr", json::Json::Int(0L)), ("templateNode", json::Json::Int(3L))]))]),
+      json::Json::obj([("type", json::Json::Str("Text")), ("props", json::Json::obj([("text", json::Json::obj([("$expr", json::Json::Int(1L))]))]))]),
+    ])),
+    ("root", json::Json::Int(0L)),
+  ])
+  let w_each = comma_app_state::UiWidget::{ ..w_tog, id: "ui:r5:each", payload_json: json::stringify(each_doc_with_const).unwrap_or("{}") }
+  let te = ui::Tester::tree(fn(root : view::View) {
+    let _ = ui_widget_node(root, m, w_each, size=ViewSize::Chat)
+  }, w=420.0, h=420.0, theme=comma_ui::ui_theme, platform=0)
+  te.run_for(100.0)
+  let has_we = fn(needle : String) -> Bool {
+    for d in te.words() { if d.0.contains(needle) { return true } }
+    false
+  }
+  debug_assert(has_we("Item-0") && has_we("Item-59"), "Item-0 and Item-59 visible initially")
+  for _ in 0..<80 {
+    match te.query(view::Role::Button, label="Filter") {
+      Some(b) => { te.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5); te.run_for(16.0) }
+      None => debug_assert(false, "Filter button missing")
+    }
+  }
+  debug_assert(has_we("Item-0") && has_we("Item-59"), "Item-0 and Item-59 must still render after 80 each filter toggles (40 active cycles * 60 = 2400 > 2048)")
+  te.dispose()
+
+  // 1c. Diff with omitted props + top-level beforeNode rejected
+  let bad_diff_noprops = match json::parse("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Diff\",\"beforeNode\":1},{\"type\":\"Text\",\"props\":{\"text\":\"a\"}}],\"root\":0}") { Ok(j) => j; Err(_) => json::Json::Null }
+  debug_assert(cir_validate(bad_diff_noprops) is Err(_), "Diff without props but top-level beforeNode must be rejected")
+
+  // 1d. v5 undeclared {choice} -> "0", declared null -> "", {$state} keeps cleared declared key
+  let eval_text_node = fn(cir_doc : json::Json) -> String {
+    match cir_doc.get("nodes") {
+      Some(json::Json::Array(ns)) => match ns[0].get("props") {
+        Some(p) => match p.get("text") {
+          Some(json::Json::Str(s)) => s
+          Some(t) => match t.get_i64("$expr") {
+            Some(ei) => {
+              let env = CirEnv::{ size: ViewSize::Chat, now_ms: 0L, state: cir_init_state(cir_doc, None), item: json::Json::Null, index: 0, event_value: json::Json::Null }
+              cir_to_str(cir_eval_expr(cir_doc, json::Json::Int(ei), env).value)
+            }
+            None => ""
+          }
+          None => ""
+        }
+        None => ""
+      }
+      _ => ""
+    }
+  }
+  let v5_undef = match json::parse("{\"version\":5,\"summary\":\"u\",\"view\":{\"type\":\"text\",\"text\":\"Hi {choice}\"}}") { Ok(j) => j; Err(_) => json::Json::Null }
+  let cir_undef = v5_to_cir(v5_undef)
+  let undef_text = eval_text_node(cir_undef)
+  debug_assert(undef_text == "Hi 0", "v5 undeclared key must interpolate as 0, got: " + undef_text)
+  let v5_null = match json::parse("{\"version\":5,\"summary\":\"n\",\"state\":{\"choice\":null},\"view\":{\"type\":\"text\",\"text\":\"Hi {choice}\"}}") { Ok(j) => j; Err(_) => json::Json::Null }
+  let cir_null = v5_to_cir(v5_null)
+  let null_text = eval_text_node(cir_null)
+  debug_assert(null_text == "Hi ", "v5 declared null key must interpolate as empty string, got: " + null_text)
+  let v5_dump = match json::parse("{\"version\":5,\"summary\":\"d\",\"state\":{\"checked\":0},\"view\":{\"type\":\"button\",\"label\":\"Go\",\"action\":{\"request\":\"State={$state}\"}}}") { Ok(j) => j; Err(_) => json::Json::Null }
+  let cir_dump = v5_to_cir(v5_dump)
+  let dump_res = cir_run_handler(cir_dump, 0, CirEnv::{ size: ViewSize::Chat, now_ms: 0L, state: [("checked", json::Json::Null)], item: json::Json::Null, index: 0, event_value: json::Json::Null })
+  debug_assert(dump_res.request == Some("State=checked:"), "v5 $state must keep cleared declared key")
+
+  // 1e. R6: v5 runtime key existence survives write -> clear to null -> reopen -> submit
+  let v5_dyn = match json::parse("{\"version\":5,\"summary\":\"dyn\",\"state\":{},\"view\":{\"type\":\"stack\",\"children\":[{\"type\":\"text\",\"text\":\"Hi {checked}\"},{\"type\":\"button\",\"label\":\"Set\",\"action\":{\"set\":{\"checked\":true}}},{\"type\":\"button\",\"label\":\"Clear\",\"action\":{\"set\":{\"checked\":null}}},{\"type\":\"button\",\"label\":\"Send\",\"action\":{\"request\":\"{$state}\"}}]}}") { Ok(j) => j; Err(_) => json::Json::Null }
+  let cir_dyn = v5_to_cir(v5_dyn)
+  debug_assert(cir_validate(cir_dyn) is Ok(_), "v5_dyn must validate")
+  let dyn_text_expr = match (cir_dyn.get("nodes"), cir_dyn.get_i64("root")) {
+    (Some(json::Json::Array(ns)), Some(ri)) => match ns[ri.to_int()].get("children") {
+      Some(json::Json::Array(cs)) => match cs[0] {
+        json::Json::Int(ci) => match ns[ci.to_int()].get("props") {
+          Some(p) => match p.get("text") { Some(t) => t.get_i64("$expr").unwrap_or(-1L); None => -1L }
+          None => -1L
+        }
+        _ => -1L
+      }
+      _ => -1L
+    }
+    _ => -1L
+  }
+  let eval_dyn = fn(st : Array[(String, json::Json)]) -> String {
+    cir_to_str(cir_eval_expr(cir_dyn, json::Json::Int(dyn_text_expr), CirEnv::{ size: ViewSize::Chat, now_ms: 0L, state: st, item: json::Json::Null, index: 0, event_value: json::Json::Null }).value)
+  }
+  let run_dyn = fn(h_idx : Int, st : Array[(String, json::Json)]) -> CirHandlerOutcome {
+    cir_run_handler(cir_dyn, h_idx, CirEnv::{ size: ViewSize::Chat, now_ms: 0L, state: st, item: json::Json::Null, index: 0, event_value: json::Json::Null })
+  }
+  let ds0 = cir_init_state(cir_dyn, None)
+  debug_assert(eval_dyn(ds0) == "Hi 0", "R6 absent key must interpolate as 0")
+  debug_assert(run_dyn(2, ds0).request is None, "R6 absent key must omit from $state")
+  let dr1 = run_dyn(0, ds0)
+  debug_assert(dr1.state_changed && eval_dyn(dr1.next_state) == "Hi true", "R6 set checked=true")
+  debug_assert(run_dyn(2, dr1.next_state).request == Some("checked: true"), "R6 $state after set")
+  let dr2 = run_dyn(1, dr1.next_state)
+  debug_assert(dr2.state_changed && eval_dyn(dr2.next_state) == "Hi ", "R6 cleared key must interpolate as empty string")
+  debug_assert(run_dyn(2, dr2.next_state).request == Some("checked:"), "R6 $state after clear to null")
+  let saved_json = match json::parse(cir_persistable_state_json(cir_dyn, dr2.next_state)) { Ok(j) => Some(j); Err(_) => None }
+  let reopened = cir_init_state(cir_dyn, saved_json)
+  debug_assert(eval_dyn(reopened) == "Hi ", "R6 reopened cleared key must still interpolate as empty string")
+  debug_assert(run_dyn(2, reopened).request == Some("checked:"), "R6 reopened $state must still emit checked:")
+
+  // 2. DuvKept.cir_state preserves array/object state natively
+  let kept = DuvKept::new()
+  kept.cir_state = Some([("tags", json::Json::Array([json::Json::Str("alpha"), json::Json::Str("beta")]))])
+  let obj_doc = match json::parse("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Keep\",\"consts\":[],\"data\":{},\"state\":{\"tags\":{\"type\":\"array\",\"init\":[],\"persist\":true}},\"exprs\":[[\"count\",[\"state\",\"tags\"]]],\"handlers\":[],\"nodes\":[{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":0}}}],\"root\":0}") { Ok(j) => j; Err(_) => json::Json::Null }
+  let w_k = comma_app_state::UiWidget::{ ..w_tog, id: "ui:r4:kept", payload_json: json::stringify(obj_doc).unwrap_or("{}") }
+  let tk = ui::Tester::tree(fn(root : view::View) {
+    let _ = ui_widget_kept_node(root, m, w_k, ViewSize::Chat, false, None, kept)
+  }, w=420.0, h=120.0, theme=comma_ui::ui_theme, platform=0)
+  tk.run_for(50.0)
+  let mut saw_two = false
+  for d in tk.words() { if d.0 == "2" { saw_two = true } }
+  debug_assert(saw_two, "DuvKept.cir_state must preserve array state across rebuild")
+  tk.dispose()
+
+  // 3. v5 SVG Sunset Bearing (fill, tone, dash) converts & validates cleanly
+  let v5_svg = match json::parse("{\"version\":5,\"summary\":\"Sunset Bearing\",\"view\":{\"type\":\"svg\",\"viewBox\":\"0 0 120 80\",\"shapes\":[{\"type\":\"circle\",\"cx\":60,\"cy\":40,\"r\":20,\"fill\":true,\"tone\":\"accent\"},{\"type\":\"line\",\"x1\":10,\"y1\":40,\"x2\":110,\"y2\":40,\"dash\":true,\"tone\":\"muted\"}]}}") { Ok(j) => j; Err(_) => json::Json::Null }
+  let cir_svg = v5_to_cir(v5_svg)
+  debug_assert(cir_validate(cir_svg) is Ok(_), "v5 Sunset Bearing SVG must convert and validate")
+
+  // 4. Unicode upper parity (łódź -> ŁÓDŹ)
+  debug_assert(cir_unicode_upper("łódź") == "ŁÓDŹ", "cir_unicode_upper must handle Latin Extended-A")
+}
+
+test "CIR v1 R3 security and v5 fidelity regressions" {
+  // 1. Diff beforeNode/afterNode rejected
+  let bad_diff = match json::parse("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Diff\",\"props\":{\"mode\":\"swipe\",\"beforeNode\":1,\"afterNode\":1}},{\"type\":\"Text\",\"props\":{\"text\":\"a\"}}],\"root\":0}") { Ok(j) => j; Err(_) => json::Json::Null }
+  debug_assert(cir_validate(bad_diff) is Err(_), "Diff beforeNode/afterNode must be rejected")
+
+  // 2. Media.src allows presigned https:// with % while rejecting traversal/percent in relative paths
+  debug_assert(cir_is_safe_media_src("https://cdn.example.com/img.png?sig=abc%2Fdef%3D1"), "presigned https URL allowed")
+  debug_assert(!cir_is_safe_media_src("/cas/../secret"), "relative traversal blocked")
+  debug_assert(!cir_is_safe_media_src("/cas/%2e%2e/secret"), "percent-encoded relative blocked")
+
+  // 3. LinkCard.favicon / ogImage forbid $expr
+  let bad_lc = match json::parse("{\"version\":6,\"format\":\"cir/1\",\"summary\":\"s\",\"consts\":[],\"data\":{},\"state\":{},\"exprs\":[[\"const\",0]],\"handlers\":[],\"nodes\":[{\"type\":\"LinkCard\",\"props\":{\"title\":\"x\",\"href\":\"https://example.com\",\"favicon\":{\"$expr\":0}}}],\"root\":0}") { Ok(j) => j; Err(_) => json::Json::Null }
+  debug_assert(cir_validate(bad_lc) is Err(_), "LinkCard.favicon $expr must be rejected")
+
+  // 4. v5 Collapse(open: true, bind: show) has no init:null shadowing default open
+  let v5_col = match json::parse("{\"version\":5,\"summary\":\"c\",\"view\":{\"type\":\"collapse\",\"title\":\"More\",\"open\":true,\"bind\":\"show\",\"body\":[{\"type\":\"text\",\"text\":\"Inside\"}]}}") { Ok(j) => j; Err(_) => json::Json::Null }
+  let cir_col = v5_to_cir(v5_col)
+  debug_assert(cir_validate(cir_col) is Ok(_), "v5 collapse compiles to valid CIR")
+  let st_col = cir_init_state(cir_col, None)
+  debug_assert(cir_state_lookup(st_col, "show") is None, "undeclared bind must not init to null")
+
+  // 5. v5 action set undeclared key survives save & restore
+  let v5_set = match json::parse("{\"version\":5,\"summary\":\"s\",\"view\":{\"type\":\"button\",\"label\":\"Go\",\"action\":{\"set\":{\"checked\":true}}}}") { Ok(j) => j; Err(_) => json::Json::Null }
+  let cir_set = v5_to_cir(v5_set)
+  let restored = cir_init_state(cir_set, Some(json::Json::obj([("checked", json::Json::Bool(true))])))
+  let checked_ok = match cir_state_lookup(restored, "checked") {
+    Some(json::Json::Bool(true)) => true
+    _ => false
+  }
+  debug_assert(checked_ok, "undeclared action key must restore")
+}
+
+test "CIR v1 adversarial bytecode fuzz: 10,000 iterations, 0 panic, bounded fuel" {
+  let payload = json::Json::obj([
+    ("version", json::Json::Int(CIR_VERSION)),
+    ("format", json::Json::Str(CIR_FORMAT)),
+    ("summary", json::Json::Str("fuzz")),
+    ("consts", json::Json::Array([json::Json::Int(1L), json::Json::Str("abc"), json::Json::Null])),
+    ("data", json::Json::obj([("xs", json::Json::Array([json::Json::Int(1L), json::Json::Int(2L), json::Json::Int(3L)]))])),
+    ("state", json::Json::obj([])),
+    ("exprs", json::Json::Array([json::Json::Array([json::Json::Str("ref"), json::Json::Int(0L)])])),
+    ("handlers", json::Json::Array([])),
+    ("nodes", json::Json::Array([json::Json::obj([("type", json::Json::Str("Text"))])])),
+    ("root", json::Json::Int(0L)),
+  ])
+  let env = CirEnv::{
+    size: ViewSize::Chat,
+    now_ms: 1798500000000L,
+    state: [("x", json::Json::Int(7L))],
+    item: json::Json::Null,
+    index: 0,
+    event_value: json::Json::Null,
+  }
+  let ops = ["add", "sub", "mul", "div", "mod", "neg", "eq", "lt", "and", "or", "not", "if", "concat", "lower", "upper", "trim", "includes", "len", "relTime", "fmtNum", "slice", "get", "count", "sum", "min", "max", "filter", "map", "sortBy", "state", "data", "const", "ref", "env", "unknown_op"]
+  let mut seed : Int64 = 0x5DEECE66DL
+  let next_rng = fn() -> Int {
+    seed = (seed * 25214903917L + 11L) & 0x7FFFFFFFL
+    seed.to_int()
+  }
+  let mut total_fuel = 0
+  for _ in 0..<10000 {
+    let op = ops[next_rng() % ops.length()]
+    let arg1 = match next_rng() % 5 {
+      0 => json::Json::Str("__proto__")
+      1 => json::Json::Int((next_rng() % 10 - 5).to_int64())
+      2 => json::Json::Array([json::Json::Str("data"), json::Json::Str("xs")])
+      3 => json::Json::Array([json::Json::Str("ref"), json::Json::Int(0L)])
+      _ => json::Json::Str("constructor")
+    }
+    let arg2 = match next_rng() % 4 {
+      0 => json::Json::Int(0L)
+      1 => json::Json::Str("prototype")
+      2 => json::Json::Array([json::Json::Str("item")])
+      _ => json::Json::Null
+    }
+    let expr = json::Json::Array([json::Json::Str(op), arg1, arg2])
+    let res = cir_eval_expr(payload, expr, env, max_fuel=128)
+    debug_assert(res.fuel_used <= 129, "fuel bounded")
+    total_fuel = total_fuel + res.fuel_used
+  }
+  debug_assert(total_fuel >= 10000, "all 10,000 adversarial evals completed without panic")
+}

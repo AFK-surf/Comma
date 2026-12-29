@@ -147,7 +147,10 @@ defmodule SalixCluster.Schedules do
           "origin_chat",
           # Where it posts, as the agent stated it.
           "deliver_to",
-          "meeting_preparation"
+          "meeting_preparation",
+          # Authoritative server-stamped widget ownership (set only after verifying target_widget_id).
+          "owned_by_widget_id",
+          "owned_by_workspace_id"
         ])
         |> Map.put_new("receiver", "agent")
         |> Map.merge(%{"id" => id, "created_at" => now, "last_run" => nil})

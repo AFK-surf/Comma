@@ -6,12 +6,17 @@ defmodule SalixIM.ConversationAttachments do
   tla/salix/AttachmentMaterialization.tla; ParticipantActor remains the owner.
   """
 
+  require Logger
+
   alias SalixIM.Conversations
   alias SalixIM.Ports.AgentWorkspace
+  alias SalixMedia.{VideoCompat, VideoInput}
 
   @max_download_bytes 10_000_000
   @max_file_name_bytes 1_024
   @max_user_uploads 64
+  @message_video_compat_budget_ms 90_000
+  @normalized_video_prefix "/.conversation-attachments/normalized/"
   @user_upload ~r/\(workspace file: (\/uploads\/[A-Za-z0-9_-]{22}-([A-Za-z0-9._-]{1,255}))\)/
   @upload_path ~r|\A/uploads/[A-Za-z0-9_-]{22}-[A-Za-z0-9._-]{1,255}\z|
 
@@ -212,6 +217,185 @@ defmodule SalixIM.ConversationAttachments do
     do: map(content, fn block, _index -> bind(agent_id, block) end)
 
   def bind_sender_files(_agent_id, content), do: {:ok, content}
+
+  @doc """
+  Deterministically normalizes incompatible video attachments (e.g. VP9-in-MP4, AV1, WebM/MKV)
+  to universally playable H.264/AAC MP4 blobs before persisting an Agent message.
+
+  Runs outside `ConversationActor` in the caller process and always fails open: already
+  compatible H.264/HEVC MP4s, oversized videos (> 50 MiB), non-video attachments, or any
+  `ffmpeg`/`ffprobe` error leave the original block and `blob_ref` untouched.
+  """
+  def normalize_video_attachments(agent_id, content, opts \\ [])
+
+  def normalize_video_attachments(agent_id, content, opts)
+      when is_binary(agent_id) and agent_id != "" and is_list(content) and is_list(opts) do
+    shared_opts =
+      Keyword.put_new_lazy(opts, :deadline_ms, fn ->
+        SystemsClock.monotonic_time(:millisecond) + @message_video_compat_budget_ms
+      end)
+
+    normalized = Enum.map(content, &normalize_video_block(agent_id, &1, shared_opts))
+    {:ok, normalized}
+  end
+
+  def normalize_video_attachments(_agent_id, content, _opts), do: {:ok, content}
+
+  defp normalize_video_block(
+         agent_id,
+         %{"type" => "file", "blob_ref" => %{"size" => size} = ref} = block,
+         opts
+       )
+       when is_integer(size) and size > 0 do
+    max_source_bytes = Keyword.get(opts, :max_source_bytes, VideoCompat.max_source_bytes())
+    name = file_name(block)
+
+    with true <- size <= max_source_bytes,
+         {:ok, mime} <- VideoInput.mime_for(block["mime_type"], name) do
+      normalized_path = normalized_video_path(ref)
+      file_ref = Keyword.get(opts, :file_ref, &AgentWorkspace.file_ref/2)
+
+      case file_ref.(agent_id, normalized_path) do
+        {:ok, %{"uuid" => _, "hash" => _, "size" => cached_size} = cached_ref}
+        when is_integer(cached_size) and cached_size > 0 ->
+          apply_normalized_video_block(block, name, normalize_blob_ref(cached_ref))
+
+        _miss ->
+          transcode_and_store_video_block(
+            agent_id,
+            block,
+            ref,
+            name,
+            mime,
+            normalized_path,
+            max_source_bytes,
+            opts
+          )
+      end
+    else
+      _ -> block
+    end
+  rescue
+    error ->
+      Logger.warning(
+        "video attachment compatibility check failed unexpectedly (fail-open): #{Exception.message(error)}"
+      )
+
+      block
+  end
+
+  defp normalize_video_block(_agent_id, block, _opts), do: block
+
+  defp transcode_and_store_video_block(
+         agent_id,
+         block,
+         ref,
+         name,
+         mime,
+         normalized_path,
+         max_source_bytes,
+         opts
+       ) do
+    read_stream = Keyword.get(opts, :read_ref_stream, &AgentWorkspace.read_ref_stream/3)
+    write_stream = Keyword.get(opts, :write_stream, &AgentWorkspace.write_stream/3)
+    ensure_playable = Keyword.get(opts, :ensure_playable, &VideoCompat.ensure_playable/4)
+
+    with {:ok, stream, actual_size, _filename} <- read_stream.(agent_id, ref, name),
+         true <- is_integer(actual_size) and actual_size > 0 and actual_size <= max_source_bytes do
+      store_fun = fn %{path: out_path} ->
+        case write_stream.(agent_id, normalized_path, File.stream!(out_path, 65_536)) do
+          {:ok, stored_ref} -> {:ok, normalize_blob_ref(stored_ref)}
+          {:error, reason} -> {:error, reason}
+        end
+      end
+
+      compat_opts =
+        Keyword.take(opts, [
+          :ffmpeg,
+          :ffprobe,
+          :max_source_bytes,
+          :max_output_bytes,
+          :probe_timeout_ms,
+          :transcode_timeout_ms,
+          :deadline_ms
+        ])
+
+      case ensure_playable.({:stream, stream, actual_size}, mime, store_fun, compat_opts) do
+        {:ok, {:transcoded, %{"uuid" => _, "hash" => _, "size" => new_size} = new_ref}}
+        when is_integer(new_size) and new_size > 0 ->
+          apply_normalized_video_block(block, name, new_ref)
+
+        {:ok, :unchanged} ->
+          block
+
+        {:error, reason} ->
+          Logger.warning(
+            "video attachment compatibility check skipped (fail-open): agent=#{agent_id} name=#{name} reason=#{inspect(reason)}"
+          )
+
+          block
+      end
+    else
+      _ -> block
+    end
+  end
+
+  defp apply_normalized_video_block(block, name, %{"size" => new_size} = new_ref) do
+    updated_name = mp4_file_name(name)
+
+    block
+    |> Map.put("blob_ref", new_ref)
+    |> Map.put("mime_type", "video/mp4")
+    |> Map.put("file_name", updated_name)
+    |> then(fn updated ->
+      if is_binary(updated["title"]) and updated["title"] != "" do
+        Map.put(updated, "title", mp4_file_name(updated["title"]))
+      else
+        updated
+      end
+    end)
+    |> then(fn updated ->
+      if Map.has_key?(updated, "size"),
+        do: Map.put(updated, "size", new_size),
+        else: updated
+    end)
+  end
+
+  defp normalized_video_path(%{} = ref) do
+    raw =
+      cond do
+        is_binary(ref["hash"]) and Regex.match?(~r/\A[0-9a-fA-F]{16,128}\z/, ref["hash"]) ->
+          String.downcase(ref["hash"])
+
+        is_binary(ref["uuid"]) and Regex.match?(~r/\A[A-Za-z0-9_-]{8,128}\z/, ref["uuid"]) ->
+          ref["uuid"]
+
+        true ->
+          :crypto.hash(:sha256, :erlang.term_to_binary(ref))
+          |> Base.encode16(case: :lower)
+      end
+
+    @normalized_video_prefix <> raw <> ".mp4"
+  end
+
+  defp normalize_blob_ref(%{kind: kind, uuid: uuid, size: size, hash: hash}) do
+    %{"kind" => kind, "uuid" => uuid, "size" => size, "hash" => hash}
+  end
+
+  defp normalize_blob_ref(%{"kind" => kind, "uuid" => uuid, "size" => size, "hash" => hash}) do
+    %{"kind" => kind, "uuid" => uuid, "size" => size, "hash" => hash}
+  end
+
+  defp mp4_file_name(name) when is_binary(name) do
+    ext = name |> Path.extname() |> String.downcase()
+
+    if ext in [".mp4", ".m4v"] do
+      name
+    else
+      stem = String.slice(name, 0, max(String.length(name) - String.length(ext), 0))
+      if stem == "", do: "video.mp4", else: stem <> ".mp4"
+    end
+  end
 
   def materialize_messages(agent_id, messages) when is_list(messages),
     do: map(messages, fn message, _index -> materialize_message(agent_id, message, :read) end)
@@ -555,10 +739,25 @@ defmodule SalixIM.ConversationAttachments do
       block
       |> file_name()
       |> String.replace(~r/[^\p{L}\p{N}._ -]+/u, "_")
-      |> String.slice(0, 120)
+      |> truncate_preserving_ext(120)
 
     filename = if filename == "", do: "attachment", else: filename
     "/.conversation-attachments/#{message_id}/#{index}-#{filename}"
+  end
+
+  defp truncate_preserving_ext(name, max_chars) do
+    if String.length(name) <= max_chars do
+      name
+    else
+      ext = Path.extname(name)
+
+      if ext != "" and String.length(ext) <= 16 and String.length(ext) < max_chars do
+        stem = String.slice(name, 0, max_chars - String.length(ext))
+        stem <> ext
+      else
+        String.slice(name, 0, max_chars)
+      end
+    end
   end
 
   @doc false

@@ -14,6 +14,7 @@ import "comma_ui"
 import "headless"
 import "markdown"
 import "hostapi"
+import "paint"
 import "qrcode"
 import "signals"
 import "text"
@@ -899,7 +900,15 @@ fn sh_rounded_square(x : Double, y : Double, side : Double, radius : Double) -> 
 /// The store code of `url` as an SVG in module units (`drawShareQr`): its data as round dots, its finders and
 /// alignment patterns as concentric rounded squares, its middle cleared for the platform's mark (`apple` or not:
 /// Android's), all in `color`; None where the address does not fit version 7.
+let sh_qr_svg_cache_max : Int = 16
+let sh_qr_svg_cache : Array[(String, Bool, String, String)] = []
+
 pub fn share_qr_svg(url : String, apple : Bool, color : String) -> Option[String] {
+  for entry in sh_qr_svg_cache {
+    if entry.0 == url && entry.1 == apple && entry.2 == color {
+      return Some(entry.3)
+    }
+  }
   let qr = match qrcode::encode_with_options(url.to_bytes(), qrcode::EncodeOptions::fixed(sh_share_qr_version, qrcode::EcLevel::H, -1)) {
     Ok(q) => q
     Err(_) => return None
@@ -961,7 +970,12 @@ pub fn share_qr_svg(url : String, apple : Bool, color : String) -> Option[String
     sb.write_string("<path d=\"\{sh_android_antennae_path}\" fill=\"none\" stroke=\"\{color}\" stroke-width=\"2\" stroke-linecap=\"round\"/>")
   }
   sb.write_string("</g></g></svg>")
-  Some(sb.to_string())
+  let svg = sb.to_string()
+  if sh_qr_svg_cache.length() >= sh_qr_svg_cache_max {
+    let _ = sh_qr_svg_cache.remove(0)
+  }
+  sh_qr_svg_cache.push((url, apple, color, svg))
+  Some(svg)
 }
 
 fn sh_hex6(c : Int64) -> String {
@@ -990,19 +1004,64 @@ fn sh_ease_in_out_cubic(t : Double) -> Double {
   if x < 0.5 { 4.0 * x * x * x } else { let y = -2.0 * x + 2.0; 1.0 - y * y * y / 2.0 }
 }
 
-///|
-/// The card's height in points for `s` (its body laid out, 560 at least).
-pub fn share_card_height(s : SharePayload) -> Double {
-  let (size, line, gap) = share_body_type(s.selected)
+struct ShareCardLayout {
+  size : Double
+  line_h : Double
+  gap : Double
+  lines : Array[ShareLine]
+  body_top : Double
+  shift : Double
+  height : Double
+}
+
+let sh_cached_ios_qr_svg : signals::Ref[Option[Option[String]]] = signals::ref_new(None)
+
+let sh_cached_android_qr_svg : signals::Ref[Option[Option[String]]] = signals::ref_new(None)
+
+let sh_cached_lockup_svg : signals::Ref[Option[String]] = signals::ref_new(None)
+
+fn sh_store_qr_svg(apple : Bool) -> Option[String] {
+  let slot = if apple { sh_cached_ios_qr_svg } else { sh_cached_android_qr_svg }
+  match slot.v {
+    Some(svg) => svg
+    None => {
+      let url = if apple { comma_ios_store_url } else { comma_android_store_url }
+      let built = share_qr_svg(url, apple, sh_hex6(sh_ink))
+      slot.v = Some(built)
+      built
+    }
+  }
+}
+
+fn sh_lockup_svg() -> String {
+  match sh_cached_lockup_svg.v {
+    Some(svg) => svg
+    None => {
+      let built = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1465 251\"><path fill=\"\{sh_hex6(sh_ink)}\" d=\"\{sh_comma_lockup_path}\"/></svg>"
+      sh_cached_lockup_svg.v = Some(built)
+      built
+    }
+  }
+}
+
+fn sh_card_layout(s : SharePayload) -> ShareCardLayout {
+  let (size, line_h, gap) = share_body_type(s.selected)
   let lines = layout_share_lines(s, sh_content_width, sh_body_measure(size))
   let mut body = 0.0
   for l in lines {
-    body += line + (if l.paragraph_end { gap } else { 0.0 })
+    body += line_h + (if l.paragraph_end { gap } else { 0.0 })
   }
   let body_top = sh_header_baseline + 4.0 + (if s.before != "" { 34.0 } else { 42.0 })
   let natural = body_top + body + 36.0 + sh_footer_chrome
-  let h = if natural > sh_min_page_height { natural } else { sh_min_page_height }
-  h.ceil()
+  let height = (if natural > sh_min_page_height { natural } else { sh_min_page_height }).ceil()
+  let shift = (height - natural) * 0.42
+  ShareCardLayout::{ size, line_h, gap, lines, body_top, shift, height }
+}
+
+///|
+/// The card's height in points for `s` (its body laid out, 560 at least).
+pub fn share_card_height(s : SharePayload) -> Double {
+  sh_card_layout(s).height
 }
 
 // (where the baseline of a line of the card's words, `size` on `line` in `weight`, falls from its top: by the ascent and
@@ -1042,24 +1101,23 @@ fn sh_card_words(parent : view::View, words : String, size : Double, weight : In
 /// The card of `s` in `parent` at `k` points a point (440·k wide): the page as renderShareCardToCanvas paints it, from
 /// the Task `title` ("" leaves its place blank) on `date`. The node.
 pub fn share_card_node(parent : view::View, s : SharePayload, title : String, date : String, k : Double) -> view::View {
-  let h = share_card_height(s)
-  let (size, line_h, gap) = share_body_type(s.selected)
-  let lines = layout_share_lines(s, sh_content_width, sh_body_measure(size))
+  share_card_node_laid(parent, s, sh_card_layout(s), title, date, k)
+}
+
+fn share_card_node_laid(parent : view::View, _s : SharePayload, lay : ShareCardLayout, title : String, date : String, k : Double) -> view::View {
+  let h = lay.height
+  let size = lay.size
+  let line_h = lay.line_h
+  let gap = lay.gap
+  let lines = lay.lines
   parent.box(fn(page : view::View) -> Unit {
     let _ = page.width(view::Live::Is(Some(sh_page_width * k))).height(view::Live::Is(Some(h * k))).shrink(view::Live::Is(0.0)).ground(view::Live::Is(sh_paper))
     // (the header on one baseline: the address on the left, the date on the right in Geist Mono, 0.4pt apart)
     sh_card_words(page, "comma.surf", 10.0, 500, sh_ink_secondary, sh_page_margin, sh_header_baseline, k)
     sh_card_words(page, date, 9.5, 500, sh_meta_ink, sh_page_margin + sh_content_width, sh_header_baseline, k, right=true, tracking=0.4, mono=true)
     // (the body, a short passage just above the optical centre of the space it leaves)
-    let mut body = 0.0
-    for l in lines {
-      body += line_h + (if l.paragraph_end { gap } else { 0.0 })
-    }
-    let body_top = sh_header_baseline + 4.0 + (if s.before != "" { 34.0 } else { 42.0 })
-    let natural = body_top + body + 36.0 + sh_footer_chrome
-    let shift = (h - natural) * 0.42
     let tops : Array[Double] = []
-    let mut y = body_top + shift
+    let mut y = lay.body_top + lay.shift
     for l in lines {
       tops.push(y)
       y += line_h + (if l.paragraph_end { gap } else { 0.0 })
@@ -1121,7 +1179,7 @@ pub fn share_card_node(parent : view::View, s : SharePayload, title : String, da
     let _ = page.box(fn(lk : view::View) -> Unit {
       let w = 1465.0 * lockup_h / 251.0
       let _ = lk.over(view::Live::Is(true), edges=(Some(sh_page_margin * k), Some((qr_y + sh_qr_side - lockup_h) * k), None, None)).width(view::Live::Is(Some(w * k))).height(view::Live::Is(Some(lockup_h * k)))
-      let _ = ui_svg::svg_node(lk, view::Live::Is("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1465 251\"><path fill=\"\{sh_hex6(sh_ink)}\" d=\"\{sh_comma_lockup_path}\"/></svg>"), width=w * k, height=lockup_h * k)
+      let _ = ui_svg::svg_node(lk, view::Live::Is(sh_lockup_svg()), width=w * k, height=lockup_h * k)
     })
     // (the codes' plate: white, rounded 6, a 0.5 hairline of sh_ink at 8%)
     let plate_x = sh_page_margin + sh_content_width - sh_plate_width
@@ -1130,7 +1188,7 @@ pub fn share_card_node(parent : view::View, s : SharePayload, title : String, da
     })
     for apple in [true, false] {
       let x = if apple { plate_x + sh_qr_plate_pad } else { sh_page_margin + sh_content_width - sh_qr_plate_pad - sh_qr_side }
-      match share_qr_svg(if apple { comma_ios_store_url } else { comma_android_store_url }, apple, sh_hex6(sh_ink)) {
+      match sh_store_qr_svg(apple) {
         Some(svg) => {
           let _ = page.box(fn(q : view::View) -> Unit {
             let _ = q.over(view::Live::Is(true), edges=(Some(x * k), Some(qr_y * k), None, None)).width(view::Live::Is(Some(sh_qr_side * k))).height(view::Live::Is(Some(sh_qr_side * k)))
@@ -1143,12 +1201,453 @@ pub fn share_card_node(parent : view::View, s : SharePayload, title : String, da
   })
 }
 
+// --- Home Widget Poster --------------------------------------------------------------------------------------------
+
+///|
+/// Snapshot of a ready Home widget to render as a Swiss Editorial visual poster.
+#derive(Eq)
+pub struct WidgetSharePayload {
+  widget : comma_app_state::HomeWidget
+  title : String
+  space_name : String
+  theme : comma_app_state::SpaceTheme
+  is_dark : Bool
+}
+
+#derive(Eq)
+enum ShareImageTarget {
+  ShareText(SharePayload, String, String)
+  ShareWidget(WidgetSharePayload, String)
+}
+
+let sh_widget_regular_side : Double = 248.0
+
+let sh_widget_large_height : Double = 268.0
+
+let sh_widget_card_corner : Double = 22.0
+
+///|
+/// Poster logical height in points for a Home widget (`Regular` 1x1 or `Large` 2x1).
+pub fn widget_share_poster_height(size : comma_app_state::WidgetSize) -> Double {
+  let card_h = if size == comma_app_state::WidgetSize::Regular { sh_widget_regular_side } else { sh_widget_large_height }
+  let natural = sh_header_baseline + 4.0 + 32.0 + card_h + 36.0 + sh_footer_chrome
+  if natural > 520.0 { natural.ceil() } else { 520.0 }
+}
+
+// (static, non-interactive real Home widget view tree shared between poster preview and 3x offscreen PNG export:
+// zero hover subscriptions, zero animations, zero corner menus, zero FAN_OUT leaks)
+fn sh_widget_static_face(
+  body : view::View,
+  m : comma_app_state::AppModel,
+  ink : SpaceInk,
+  w : comma_app_state::HomeWidget,
+  card_w : Double,
+  themed : Bool,
+) -> Unit {
+  let large = w.size == comma_app_state::WidgetSize::Large
+  let _ = body.fill().clips(view::Live::Is(true)).presses(view::Live::Is(false)).points(view::Live::Is(false))
+  if w.page is Some(p) {
+    let view_size = if large { ViewSize::Large } else { ViewSize::Regular }
+    let _ = duv_tile_part(body, view_size)
+    if !page_is_card(w) {
+      let _ = body.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad))).gap(view::Live::Is(comma_tokens::space_md))
+      widget_head(body, ink, widget_glyph("SparklesIcon", fn() { ink.tone(WidgetTone::ToneNext) }), fn() { widget_title(w) })
+    }
+    let at = body.box(fn(slot : view::View) -> Unit { let _ = duv_tile_part(slot, view_size) })
+    let _ = ui_widget_kept_node(at, m, p, view_size, themed, None, DuvKept::new(), static_preview=true)
+    return
+  }
+  match w.kind {
+    comma_app_state::HomeWidgetKind::HomeBuiltin("meetings") => {
+      let day = signals::untracked(fn() { compute_static_meetings_day(m) })
+      let card = MeetingsCard::new_static(m, ink, fn() { day })
+      if large {
+        card.large(body, fn() { card_w }, WidgetLinks::new(), fn() { 0.0 }, open=fn() { () })
+      } else {
+        card.regular(body, fn() { card_w }, WidgetLinks::new(), fn() { 0.0 })
+      }
+    }
+    comma_app_state::HomeWidgetKind::HomeBuiltin(_) => {
+      let rows = signals::untracked(fn() { compute_static_collabs(m) })
+      if large {
+        collabs_large_face(body, m, ink, fn() { rows }, fn() { 0.0 }, static_preview=true)
+      } else {
+        collabs_regular_face(body, m, ink, fn() { rows }, fn() { 0.0 }, static_preview=true)
+      }
+    }
+    comma_app_state::HomeWidgetKind::HomeLoop(task_id, _) => {
+      let snap_task = signals::untracked(fn() { comma_app_state::find_task(m.tasks.get(), task_id) })
+      loop_card_face(body, m, ink, task_id, w.title, large, fn() { 0.0 }, static_preview=true, task_override=fn() { snap_task })
+    }
+    comma_app_state::HomeWidgetKind::HomePage => ()
+  }
+}
+
+fn sh_poster_wheel(deg : Double, radius : Double) -> (Double, Double) {
+  comma_app_state::wheel_place(deg * 3.141592653589793 / 180.0, radius)
+}
+
+///|
+/// Curated poster background presets expressed strictly as SpaceTheme values (single source of truth).
+pub let sh_widget_poster_presets : Array[(String, comma_app_state::SpaceTheme)] = [
+  ("paper", comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeLight, points: [], intensity: 0.4, grain: 0.0 }),
+  ("ink", comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeDark, points: [], intensity: 0.4, grain: 0.0 }),
+  ("glacier", comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeLight, points: [sh_poster_wheel(205.0, 0.5), sh_poster_wheel(232.0, 0.14)], intensity: 0.38, grain: 0.0 }),
+  ("clay", comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeLight, points: [sh_poster_wheel(18.0, 0.55), sh_poster_wheel(38.0, 0.18)], intensity: 0.4, grain: 0.0 }),
+  ("wisteria", comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeLight, points: [sh_poster_wheel(272.0, 0.45), sh_poster_wheel(325.0, 0.36)], intensity: 0.4, grain: 0.0 }),
+  ("midnight", comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeDark, points: [sh_poster_wheel(224.0, 0.7), sh_poster_wheel(250.0, 0.4)], intensity: 0.46, grain: 0.0 }),
+  ("aurora", comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeDark, points: [sh_poster_wheel(165.0, 0.44), sh_poster_wheel(285.0, 0.42), sh_poster_wheel(215.0, 0.46)], intensity: 0.4, grain: 0.0 }),
+]
+
+fn sh_srgb_linear(c : Double) -> Double {
+  if c <= 0.04045 {
+    c / 12.92
+  } else {
+    ((c + 0.055) / 1.055).pow(2.4)
+  }
+}
+
+fn sh_is_custom_poster_theme(ov : Option[comma_app_state::SpaceTheme]) -> Bool {
+  match ov {
+    None => false
+    Some(cur) => {
+      for entry in sh_widget_poster_presets {
+        if cur.same(entry.1) {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+fn sh_poster_preset_label(id : String) -> String {
+  match id {
+    "paper" => msg("settings_appearance_light")
+    "ink" => msg("settings_appearance_dark")
+    "glacier" => msg("space_theme_preset_glacier")
+    "clay" => msg("space_theme_preset_clay")
+    "wisteria" => msg("space_theme_preset_wisteria")
+    "midnight" => msg("space_theme_preset_midnight")
+    "aurora" => msg("space_theme_preset_aurora")
+    _ => id
+  }
+}
+
+///|
+/// Convert any sRGB `(r, g, b)` byte triple into a contrast-safe `SpaceTheme` so `derive_space_chrome_tokens`
+/// automatically guarantees legible ink, lockup polarity, and nested card `theme_scope`.
+pub fn widget_poster_rgb_to_space_theme(r : Int, g : Int, b : Int) -> comma_app_state::SpaceTheme {
+  let rf = (if r < 0 { 0 } else if r > 255 { 255 } else { r }).to_double() / 255.0
+  let gf = (if g < 0 { 0 } else if g > 255 { 255 } else { g }).to_double() / 255.0
+  let bf = (if b < 0 { 0 } else if b > 255 { 255 } else { b }).to_double() / 255.0
+  let lum = 0.2126 * sh_srgb_linear(rf) + 0.7152 * sh_srgb_linear(gf) + 0.0722 * sh_srgb_linear(bf)
+  let mode = if lum < 0.22 { comma_app_state::SpaceThemeMode::ThemeDark } else { comma_app_state::SpaceThemeMode::ThemeLight }
+  let max_c = if rf >= gf && rf >= bf { rf } else if gf >= bf { gf } else { bf }
+  let min_c = if rf <= gf && rf <= bf { rf } else if gf <= bf { gf } else { bf }
+  let delta = max_c - min_c
+  let light = (max_c + min_c) / 2.0
+  let denom = 1.0 - (if 2.0 * light - 1.0 < 0.0 { 1.0 - 2.0 * light } else { 2.0 * light - 1.0 })
+  let sat = if delta == 0.0 || denom <= 0.0001 { 0.0 } else { delta / denom }
+  if sat < 0.06 {
+    return comma_app_state::SpaceTheme::{ mode, points: [], intensity: 0.4, grain: 0.0 }
+  }
+  let hue_deg = if max_c == rf {
+    ((gf - bf) / delta + (if gf < bf { 6.0 } else { 0.0 })) * 60.0
+  } else if max_c == gf {
+    ((bf - rf) / delta + 2.0) * 60.0
+  } else {
+    ((rf - gf) / delta + 4.0) * 60.0
+  }
+  let raw_r = 0.18 + sat * 0.68
+  let radius = if raw_r < 0.18 { 0.18 } else if raw_r > 0.86 { 0.86 } else { raw_r }
+  let raw_i = 0.32 + sat * 0.42
+  let intensity = if raw_i < 0.32 { 0.32 } else if raw_i > 0.74 { 0.74 } else { raw_i }
+  comma_app_state::SpaceTheme::{ mode, points: [sh_poster_wheel(hue_deg, radius)], intensity, grain: 0.0 }
+}
+
+// (dialog-scoped poster background override: None = follow widget's Space theme; never mutates Space)
+let sh_widget_poster_theme : signals::Signal[Option[comma_app_state::SpaceTheme]] = signals::signal(None)
+let sh_widget_custom_picker_open : signals::Signal[Bool] = signals::signal(false)
+let sh_widget_custom_dark : signals::Signal[Bool] = signals::signal(false)
+
+///|
+/// Set temporary dialog-scoped poster background override, cancelling any in-flight copy/save so stale colors are never exported.
+pub fn set_widget_poster_theme_override(next : Option[comma_app_state::SpaceTheme]) -> Unit {
+  sh_copy_gen.v = sh_copy_gen.v + 1
+  sh_save_gen.v = sh_save_gen.v + 1
+  sh_cancel_pending_copy()
+  sh_cancel_pending_save()
+  if signals::untracked(fn() { sh_share_image_copied.get() }) {
+    sh_share_image_copied.set(false)
+  }
+  if signals::untracked(fn() { sh_share_image_saving.get() }) {
+    sh_share_image_saving.set(false)
+  }
+  sh_widget_poster_theme.set(next)
+}
+
+///|
+/// Resolved poster background ground for `wp` (shared by poster page and dialog preview frame so dark posters never bleed a white edge).
+pub fn widget_share_poster_ground(wp : WidgetSharePayload) -> Int64 {
+  let tokens = comma_app_state::derive_space_chrome_tokens(wp.theme, wp.is_dark)
+  let themed = wp.theme.points.length() > 0
+  if themed && tokens.stops.length() > 0 {
+    tokens.stops[0]
+  } else if tokens.is_dark {
+    0x141518FFL
+  } else {
+    sh_paper
+  }
+}
+
+///|
+/// Isolated ThemeScope for `wp` so nested declarative/builtin widget subtrees follow the Space's resolved light/dark
+/// polarity and hue rather than leaking the enclosing App appearance.
+pub fn widget_share_poster_scope(wp : WidgetSharePayload) -> comma_ui::ThemeScope {
+  let tokens = comma_app_state::derive_space_chrome_tokens(wp.theme, wp.is_dark)
+  let themed = wp.theme.points.length() > 0
+  let card_ground : Int64 = if themed {
+    space_card_ground(tokens)
+  } else if tokens.is_dark {
+    0x1E2025FFL
+  } else {
+    0xFFFFFFFFL
+  }
+  let scope_mode = if tokens.is_dark { comma_ui::ScopeMode::ScopeDark } else { comma_ui::ScopeMode::ScopeLight }
+  let hue = wp.theme.hue()
+  comma_ui::ThemeScope::new(fn() { scope_mode }, hue=fn() { hue }, card=fn() { card_ground })
+}
+
+fn sh_card_words_live(
+  parent : view::View,
+  words : String,
+  size : Double,
+  weight : Int,
+  ink_fn : () -> Int64,
+  x : Double,
+  baseline : Double,
+  k : Double,
+  right~ : Bool = false,
+  tracking~ : Double = 0.0,
+  mono~ : Bool = false,
+) -> Unit {
+  let line = size * 1.4
+  let _ = parent.box(fn(w : view::View) -> Unit {
+    let _ = w.over_at(view::Live::By(fn() {
+      let top = baseline * k - sh_line_baseline(size * k, line * k, weight, mono~)
+      if right { (None, Some(top), Some(sh_page_width * k - x * k), None) } else { (Some(x * k), Some(top), None, None) }
+    }))
+    let look = view::WordsLook::{ size: size * k, weight, line: line * k, wrap: false, tracking: view::Spacing::Points(tracking * k), balance: false, max_lines: 1, tabular: None, diagonal_fractions: false, pretty: false }
+    if mono {
+      let _ = w.words_runs(view::Live::Is([text::span(words, mono=true)]), look~).ink(view::Live::By(ink_fn))
+    } else {
+      let _ = w.words(view::Live::Is(words), look~).ink(view::Live::By(ink_fn))
+    }
+  })
+}
+
+///|
+/// Swiss Editorial visual poster for a Home widget `wp` on `date`, scaled to `k` points a point (440*k wide).
+/// Shares header, footer, Comma lockup, cached dual store QR codes, and reactive Space theme tokens (laid == 0 on theme change).
+pub fn widget_share_poster_node(
+  parent : view::View,
+  m : comma_app_state::AppModel,
+  wp : WidgetSharePayload,
+  date : String,
+  k : Double,
+  theme_override~ : () -> Option[comma_app_state::SpaceTheme] = fn() { None },
+) -> view::View {
+  let h = widget_share_poster_height(wp.widget.size)
+  let eff_theme_sig = signals::broadcast_computed(fn(_was : Option[comma_app_state::SpaceTheme]) {
+    match theme_override() {
+      Some(ov) => ov
+      None => wp.theme
+    }
+  }, loc="share_image.pion:widget_poster_theme")
+  let tokens_sig = signals::broadcast_computed(fn(_was : Option[comma_app_state::SpaceChromeTokens]) {
+    comma_app_state::derive_space_chrome_tokens(eff_theme_sig.get(), wp.is_dark)
+  }, loc="share_image.pion:widget_poster_tokens")
+  let themed_fn = fn() -> Bool { eff_theme_sig.get().points.length() > 0 }
+  let is_dark_fn = fn() -> Bool { tokens_sig.get().is_dark }
+  let paper_ground_fn = fn() -> Int64 {
+    let tokens = tokens_sig.get()
+    if themed_fn() && tokens.stops.length() > 0 {
+      tokens.stops[0]
+    } else if tokens.is_dark {
+      0x141518FFL
+    } else {
+      sh_paper
+    }
+  }
+  let primary_ink_fn = fn() -> Int64 {
+    let tokens = tokens_sig.get()
+    if themed_fn() {
+      tokens.ink_at(tokens.primary)
+    } else if tokens.is_dark {
+      0xF4F5F7FFL
+    } else {
+      sh_ink
+    }
+  }
+  let secondary_ink_fn = fn() -> Int64 {
+    let tokens = tokens_sig.get()
+    if themed_fn() {
+      tokens.ink_at(tokens.secondary)
+    } else if tokens.is_dark {
+      0xB5B8BFFFL
+    } else {
+      sh_ink_secondary
+    }
+  }
+  let meta_ink_fn = fn() -> Int64 {
+    let tokens = tokens_sig.get()
+    if themed_fn() {
+      tokens.ink_at(tokens.tertiary)
+    } else if tokens.is_dark {
+      0x878B94FFL
+    } else {
+      sh_meta_ink
+    }
+  }
+  let card_ground_fn = fn() -> Int64 {
+    let tokens = tokens_sig.get()
+    if themed_fn() {
+      space_card_ground(tokens)
+    } else if tokens.is_dark {
+      0x1E2025FFL
+    } else {
+      0xFFFFFFFFL
+    }
+  }
+  let card_edge_fn = fn() -> Int64 {
+    let tokens = tokens_sig.get()
+    if themed_fn() {
+      tokens.line()
+    } else if tokens.is_dark {
+      0xFFFFFF1AL
+    } else {
+      0x1A1B1E14L
+    }
+  }
+  let card_ink = SpaceInk::{ tokens: fn() { comma_app_state::SpaceChromeTokens::{ ..tokens_sig.get(), card: card_ground_fn() } } }
+  let poster_scope = comma_ui::ThemeScope::new(
+    fn() -> comma_ui::ScopeMode {
+      if is_dark_fn() { comma_ui::ScopeMode::ScopeDark } else { comma_ui::ScopeMode::ScopeLight }
+    },
+    hue=fn() { eff_theme_sig.get().hue() },
+    card=card_ground_fn,
+  )
+  let initial_themed = wp.theme.points.length() > 0
+  let has_own_card = page_is_card(wp.widget)
+  let is_regular = wp.widget.size == comma_app_state::WidgetSize::Regular
+  let card_w = if is_regular { sh_widget_regular_side } else { sh_content_width }
+  let card_h = if is_regular { sh_widget_regular_side } else { sh_widget_large_height }
+  let card_x = (sh_page_width - card_w) / 2.0
+  let header_bottom = sh_header_baseline + 4.0
+  let natural = header_bottom + 32.0 + card_h + 36.0 + sh_footer_chrome
+  let card_y = header_bottom + 32.0 + (h - natural) * 0.44
+  parent.box(fn(outer : view::View) -> Unit {
+    let _ = outer.width(view::Live::Is(Some(sh_page_width * k))).height(view::Live::Is(Some(h * k))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).ground(view::Live::By(paper_ground_fn))
+    let _ = outer.box(fn(page : view::View) -> Unit {
+      let _ = page.over_xy(0.0, 0.0).width(view::Live::Is(Some(sh_page_width))).height(view::Live::Is(Some(h))).scale(view::Live::Is(k), about=view::Pivot::At(0.0, 0.0)).ground(view::Live::By(paper_ground_fn))
+      // (permanent multi-stop Space theme gradient washes: pure paint, zero layout on theme change)
+      let _ = page.box(fn(w : view::View) -> Unit {
+        let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).gradient(view::Live::By(fn() {
+          let tokens = tokens_sig.get()
+          if themed_fn() && tokens.stops.length() > 1 {
+            let right_stop = tokens.stops[tokens.stops.length() - 1]
+            Some(paint::linear_gradient(from=comma_ui::alpha(right_stop, 0.0), to=right_stop, angle=90.0))
+          } else {
+            None
+          }
+        }))
+      })
+      let _ = page.box(fn(w : view::View) -> Unit {
+        let _ = w.over(view::Live::Is(true)).points(view::Live::Is(false)).gradient(view::Live::By(fn() {
+          let tokens = tokens_sig.get()
+          if themed_fn() && tokens.stops.length() > 2 {
+            let mid_stop = tokens.stops[1]
+            Some(paint::linear_gradient(from=comma_ui::alpha(mid_stop, 0.0), to=mid_stop, angle=180.0))
+          } else {
+            None
+          }
+        }))
+      })
+      // (header: comma.surf left, YYYY.MM.DD mono right)
+      sh_card_words_live(page, "comma.surf", 10.0, 500, secondary_ink_fn, sh_page_margin, sh_header_baseline, 1.0)
+      sh_card_words_live(page, date, 9.5, 500, meta_ink_fn, sh_page_margin + sh_content_width, sh_header_baseline, 1.0, right=true, tracking=0.4, mono=true)
+      // (centered elevated widget card, strictly static, clipped, and isolated in reactive Space ThemeScope)
+      let _ = page.box(fn(card_frame : view::View) -> Unit {
+        let _ = card_frame.over(view::Live::Is(true), edges=(Some(card_x), Some(card_y), None, None)).width(view::Live::Is(Some(card_w))).height(view::Live::Is(Some(card_h)))
+        if has_own_card {
+          comma_ui::face(
+            card_frame,
+            fn() { sh_widget_card_corner },
+            card_ground_fn,
+            shadow=fn() { if is_dark_fn() { comma_tokens::shadow_dark_xl() } else { comma_tokens::shadow_xl() } },
+          )
+        } else {
+          comma_ui::face(
+            card_frame,
+            fn() { sh_widget_card_corner },
+            card_ground_fn,
+            edge=fn() { (comma_tokens::border_width_0_5, card_edge_fn()) },
+            shadow=fn() { if is_dark_fn() { comma_tokens::shadow_dark_xl() } else { comma_tokens::shadow_xl() } },
+          )
+        }
+        comma_ui::theme_scope(poster_scope, fn() {
+          let _ = card_frame.box(fn(inner : view::View) -> Unit {
+            let _ = inner.fill().radius(view::Live::Is(sh_widget_card_corner)).clips(view::Live::Is(true)).presses(view::Live::Is(false)).points(view::Live::Is(false))
+            sh_widget_static_face(inner, m, card_ink, wp.widget, card_w, initial_themed)
+          })
+        })
+      })
+      // (footer: widget title, Comma lockup, dual QR plate)
+      let footer_top = h - sh_footer_chrome + sh_footer_gap
+      let qr_y = footer_top + sh_qr_plate_pad
+      let brand = sh_column_width * 2.0 + sh_gutter
+      let ttl = wp.title.trim(" \t\r\n").to_string()
+      if ttl != "" {
+        let wrapped = wrap_title(ttl, brand, 2, fn(x : String) { ui::measure_text_width(x, 12.0, weight=500) })
+        let mut tb = footer_top + 12.0
+        for t in wrapped {
+          sh_card_words_live(page, t, 12.0, 500, primary_ink_fn, sh_page_margin, tb, 1.0)
+          tb += 17.0
+        }
+      }
+      let lockup_h = 16.0
+      let _ = page.box(fn(lk : view::View) -> Unit {
+        let w = 1465.0 * lockup_h / 251.0
+        let _ = lk.over(view::Live::Is(true), edges=(Some(sh_page_margin), Some(qr_y + sh_qr_side - lockup_h), None, None)).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(lockup_h)))
+        let _ = ui_svg::svg_node(lk, view::Live::By(fn() { "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1465 251\"><path fill=\"\{sh_hex6(primary_ink_fn())}\" d=\"\{sh_comma_lockup_path}\"/></svg>" }), width=w, height=lockup_h)
+      })
+      let plate_x = sh_page_margin + sh_content_width - sh_plate_width
+      let _ = page.box(fn(pl : view::View) -> Unit {
+        let _ = pl.over(view::Live::Is(true), edges=(Some(plate_x), Some(footer_top), None, None)).width(view::Live::Is(Some(sh_plate_width))).height(view::Live::Is(Some(sh_plate_height))).radius(view::Live::Is(6.0)).ground(view::Live::Is(0xFFFFFFFFL)).edge(view::Live::By(fn() { (0.5, if is_dark_fn() { 0xFFFFFF24L } else { 0x1A1B1E14L }) }))
+      })
+      for apple in [true, false] {
+        let x = if apple { plate_x + sh_qr_plate_pad } else { sh_page_margin + sh_content_width - sh_qr_plate_pad - sh_qr_side }
+        match share_qr_svg(if apple { comma_ios_store_url } else { comma_android_store_url }, apple, sh_hex6(sh_ink)) {
+          Some(svg) => {
+            let _ = page.box(fn(q : view::View) -> Unit {
+              let _ = q.over(view::Live::Is(true), edges=(Some(x), Some(qr_y), None, None)).width(view::Live::Is(Some(sh_qr_side))).height(view::Live::Is(Some(sh_qr_side)))
+              let _ = ui_svg::svg_node(q, view::Live::Is(svg), width=sh_qr_side, height=sh_qr_side)
+            })
+          }
+          None => ()
+        }
+      }
+    })
+  })
+}
+
 // --- The dialog ----------------------------------------------------------------------------------------------------
 
 let sh_share_image_open : signals::Signal[Bool] = signals::signal(false)
 
-// (what is shared, the Task's title and the day, kept through the dialog's way out)
-let sh_share_image_payload : signals::Signal[Option[(SharePayload, String, String)]] = signals::signal(None)
+// (what is shared — text excerpt or Home widget — kept through the dialog's way out)
+let sh_share_image_target : signals::Signal[Option[ShareImageTarget]] = signals::signal(None)
 
 // (Copy image said Copied (with its check) till this moment)
 let sh_share_image_copied : signals::Signal[Bool] = signals::signal(false)
@@ -1163,8 +1662,59 @@ pub fn open_share_image(m : comma_app_state::AppModel, p : SharePayload, title :
     m.say(msg("chat_share_image_too_long", args=[("max", max_share_chars.to_string())]), tone=comma_app_state::NoticeTone::NoticeWarning)
     return
   }
-  sh_share_image_payload.set(Some((plan_share_card(p), title, swiss_date(now_ms))))
+  sh_copy_gen.v = sh_copy_gen.v + 1
+  sh_save_gen.v = sh_save_gen.v + 1
+  sh_cancel_pending_copy()
+  sh_cancel_pending_save()
+  if signals::untracked(fn() { sh_widget_poster_theme.get() is Some(_) }) {
+    sh_widget_poster_theme.set(None)
+  }
+  if signals::untracked(fn() { sh_widget_custom_picker_open.get() }) {
+    sh_widget_custom_picker_open.set(false)
+  }
+  if signals::untracked(fn() { sh_widget_custom_dark.get() }) {
+    sh_widget_custom_dark.set(false)
+  }
+  sh_share_image_target.set(Some(ShareImageTarget::ShareText(plan_share_card(p), title, swiss_date(now_ms))))
   sh_share_image_copied.set(false)
+  sh_share_image_saving.set(false)
+  comma_ui::cause(fn() { sh_share_image_open.set(true) })
+}
+
+///|
+/// Share as Image opened for a ready Home widget `w` on the day of `now_ms`.
+pub fn open_widget_share_image(m : comma_app_state::AppModel, w : comma_app_state::HomeWidget, now_ms : Int64) -> Unit {
+  if w.making() {
+    return
+  }
+  let layout = m.spaces_home.layout.untracked()
+  let space = layout.space(w.space)
+  let theme = match space { Some(s) => s.theme; None => comma_app_state::SpaceTheme::plain() }
+  let sp_name = match space { Some(s) if !s.is_default => space_name(s); _ => "" }
+  let is_dark = ui::system_dark_now()
+  let payload = WidgetSharePayload::{
+    widget: w,
+    title: widget_title(w),
+    space_name: sp_name,
+    theme,
+    is_dark,
+  }
+  sh_copy_gen.v = sh_copy_gen.v + 1
+  sh_save_gen.v = sh_save_gen.v + 1
+  sh_cancel_pending_copy()
+  sh_cancel_pending_save()
+  if signals::untracked(fn() { sh_widget_poster_theme.get() is Some(_) }) {
+    sh_widget_poster_theme.set(None)
+  }
+  if signals::untracked(fn() { sh_widget_custom_picker_open.get() }) {
+    sh_widget_custom_picker_open.set(false)
+  }
+  if signals::untracked(fn() { sh_widget_custom_dark.get() }) {
+    sh_widget_custom_dark.set(false)
+  }
+  sh_share_image_target.set(Some(ShareImageTarget::ShareWidget(payload, swiss_date(now_ms))))
+  sh_share_image_copied.set(false)
+  sh_share_image_saving.set(false)
   comma_ui::cause(fn() { sh_share_image_open.set(true) })
 }
 
@@ -1183,6 +1733,18 @@ pub fn reset_share_image() -> Unit {
   }
   if signals::untracked(fn() { sh_share_image_open.get() }) {
     sh_share_image_open.set(false)
+  }
+  if signals::untracked(fn() { sh_share_image_target.get() is Some(_) }) {
+    sh_share_image_target.set(None)
+  }
+  if signals::untracked(fn() { sh_widget_poster_theme.get() is Some(_) }) {
+    sh_widget_poster_theme.set(None)
+  }
+  if signals::untracked(fn() { sh_widget_custom_picker_open.get() }) {
+    sh_widget_custom_picker_open.set(false)
+  }
+  if signals::untracked(fn() { sh_widget_custom_dark.get() }) {
+    sh_widget_custom_dark.set(false)
   }
 }
 
@@ -1229,16 +1791,36 @@ fn sh_cancel_pending_save() -> Unit {
 // (the least the preview is drawn at: a window shrunk to nothing still draws a card, and its export at 3 / k stays bounded)
 let sh_least_scale : Double = 0.05
 
-// (the card as a PNG at three times its size (1320 px wide), drawn off the screen from `card`: None where the host
+// (the card rendered off-screen at exact 3x logical scale (1320 px wide), isolated from dialog opacity/scale motion
+// and preview viewport scaling: None where the host does not support offscreen layers.)
+fn sh_capture_card_snapshot(
+  payload : SharePayload,
+  lay : ShareCardLayout,
+  title : String,
+  date : String,
+) -> Option[ui::FrameSnapshot] {
+  ui::capture_subtree_snapshot(
+    sh_page_width,
+    lay.height,
+    fn(paper : view::View) -> Unit {
+      let _ = share_card_node_laid(paper, payload, lay, title, date, 1.0)
+    },
+    scale=3.0,
+  )
+}
+
+// (the card as a PNG at three times its size (1320 px wide), drawn off the screen: None where the host
 // draws nothing off the screen or readback is cancelled. Releases the snapshot only after `encode_png_async` settles
 // so WebGPU never reads back a destroyed layer; sync hosts fall back synchronously inside `encode_png_async`.)
 fn sh_card_png_async(
-  card : view::View,
-  k : Double,
+  payload : SharePayload,
+  lay : ShareCardLayout,
+  title : String,
+  date : String,
   slot : signals::Ref[Option[ui::FrameSnapshot]],
   on_done : (Option[Bytes]) -> Unit,
 ) -> Unit {
-  match ui::capture_node_snapshot(card, scale=3.0 / k) {
+  match sh_capture_card_snapshot(payload, lay, title, date) {
     Some(snap) => {
       let done = [false]
       slot.v = Some(snap)
@@ -1265,9 +1847,11 @@ fn sh_card_png_async(
 /// (`mx-xl`, `rounded-lg`, the window's ground in dark) with the card fitted in it `2xl` in (at most 440 wide, its ring
 /// and shadows), then Copy image and Save image at its foot's end. Escape or a press round it closes it.
 pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> Unit {
-  let card_ref : signals::Ref[Option[(view::View, Double)]] = signals::ref_new(None)
+  let prepared_ref : signals::Ref[Option[(SharePayload, ShareCardLayout, String, String)]] = signals::ref_new(None)
+  let widget_card_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let close = fn() {
-    card_ref.v = None
+    prepared_ref.v = None
+    widget_card_ref.v = None
     sh_copy_gen.v = sh_copy_gen.v + 1
     sh_save_gen.v = sh_save_gen.v + 1
     sh_cancel_pending_copy()
@@ -1306,8 +1890,34 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
         let _ = wrap.over(view::Live::Is(true), edges=(Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), Some(comma_tokens::space_xl), Some(comma_tokens::space_xl))).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
         let _ = wrap.box(fn(surf : view::View) -> Unit {
           let _ = surf
-          .width(view::Live::By(fn() { let (ww, _) = s.window(); let room = ww - comma_tokens::space_xl * 2.0; Some(if room < 560.0 { room } else { 560.0 }) }))
-          .height(view::Live::By(fn() { let (_, wh) = s.window(); let room = wh - comma_tokens::space_xl * 2.0; Some(if room < 820.0 { room } else { 820.0 }) }))
+          .width(view::Live::By(fn() { let (ww, _) = s.window(); let room = ww - comma_tokens::space_xl * 2.0; let capped = if room < 560.0 { room } else { 560.0 }; Some(if capped > 0.0 { capped } else { 0.0 }) }))
+          .height(view::Live::By(fn() {
+            let (ww, wh) = s.window()
+            let room_w = ww - comma_tokens::space_xl * 2.0
+            let dw0 = if room_w < 560.0 { room_w } else { 560.0 }
+            let dw = if dw0 > 0.0 { dw0 } else { 0.0 }
+            let room_h = wh - comma_tokens::space_xl * 2.0
+            let max_h0 = if room_h < 820.0 { room_h } else { 820.0 }
+            let max_h = if max_h0 > 0.0 { max_h0 } else { 0.0 }
+            match sh_share_image_target.get() {
+              Some(ShareImageTarget::ShareWidget(wp, _)) => {
+                let ch = widget_share_poster_height(wp.widget.size)
+                // Header (~56) + stage vertical padding (16+20=36) + swatch bar (4+28+12=44) + footer (~60)
+                let chrome_h = 196.0
+                let rw0 = dw - comma_tokens::space_xl * 2.0 - comma_tokens::space_2xl * 2.0
+                let rw = if rw0 > 0.0 { rw0 } else { 0.0 }
+                let rh0 = max_h - chrome_h
+                let rh = if rh0 > 0.0 { rh0 } else { 0.0 }
+                let kw = if rw < sh_page_width { rw / sh_page_width } else { 1.0 }
+                let kh = if ch > 0.0 && rh < ch { rh / ch } else { 1.0 }
+                let k0 = if kw < kh { kw } else { kh }
+                let k = if k0 < sh_least_scale { sh_least_scale } else if k0 > 1.0 { 1.0 } else { k0 }
+                let tight_h = ch * k + chrome_h
+                Some(if tight_h < max_h { tight_h } else { max_h })
+              }
+              _ => Some(max_h)
+            }
+          }))
           .clips(view::Live::Is(true))
           .points(view::Live::Is(true))
           .on_press(fn() { () })
@@ -1332,24 +1942,246 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
             .edge(view::Live::By(fn() { if comma_ui::is_dark() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) } else { (0.0, 0L) } }))
             let _ = stage.by_room(fn(desk : view::View, room : view::Room) -> Unit {
               let _ = desk.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-              // (the card's scale as the room now is, drawn again as the window changes; never under the least)
-              let scale_of = fn(payload : SharePayload) -> Double {
-                let ch = share_card_height(payload)
-                let rw = room.width() - comma_tokens::space_2xl * 2.0
-                let rh = match room.height() { Some(v) => v - comma_tokens::space_2xl * 2.0; None => ch }
+              // (the card's GPU preview scale for the available room; never rebuilds the card subtree on resize)
+              let scale_of = fn(ch : Double) -> Double {
+                let rw_raw = room.width() - comma_tokens::space_2xl * 2.0
+                let rw = if rw_raw > 0.0 { rw_raw } else { 0.0 }
+                let pad_v = match sh_share_image_target.get() {
+                  Some(ShareImageTarget::ShareWidget(_, _)) => 36.0
+                  _ => comma_tokens::space_2xl * 2.0
+                }
+                let rh = match room.height() {
+                  Some(v) => {
+                    let raw = v - pad_v
+                    if raw > 0.0 { raw } else { 0.0 }
+                  }
+                  None => ch
+                }
                 let kw = if rw < sh_page_width { rw / sh_page_width } else { 1.0 }
-                let kh = if rh < ch { rh / ch } else { 1.0 }
+                let kh = if ch > 0.0 && rh < ch { rh / ch } else { 1.0 }
                 let k = if kw < kh { kw } else { kh }
-                if k > sh_least_scale { k } else { sh_least_scale }
+                if k < sh_least_scale { sh_least_scale } else if k > 1.0 { 1.0 } else { k }
               }
-              desk.switch_by(fn() { match sh_share_image_payload.get() { Some(p) => Some((p, scale_of(p.0))); None => None } }, fn(d : view::View, pk : Option[((SharePayload, String, String), Double)]) -> Unit {
-                let (pp, k) = match pk { Some(x) => x; None => return }
-                let (payload, title, date) = pp
-                let _ = d.box(fn(fr : view::View) -> Unit {
-                  let _ = fr.radius(view::Live::Is(comma_tokens::radius_xxs)).clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Image, label=msg("chat_share_image_preview_label")))))
-                  comma_ui::face(fr, fn() { comma_tokens::radius_xxs }, fn() { sh_paper }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_black10) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl) })
-                  let card = share_card_node(fr, payload, title, date, k)
-                  card_ref.v = Some((card, k))
+              desk.switch_by(fn() { sh_share_image_target.get() }, fn(d : view::View, target_opt : Option[ShareImageTarget]) -> Unit {
+                let target = match target_opt { Some(x) => x; None => return }
+                let (ch, text_lay_opt) = match target {
+                  ShareImageTarget::ShareText(payload, _, _) => {
+                    let lay = sh_card_layout(payload)
+                    (lay.height, Some(lay))
+                  }
+                  ShareImageTarget::ShareWidget(wp, _) => (widget_share_poster_height(wp.widget.size), None)
+                }
+                let k_now = fn() { scale_of(ch) }
+                let fr_ground_fn = fn() -> Int64 {
+                  match target {
+                    ShareImageTarget::ShareText(_, _, _) => sh_paper
+                    ShareImageTarget::ShareWidget(wp, _) => {
+                      let eff_wp = match sh_widget_poster_theme.get() {
+                        Some(ov) => WidgetSharePayload::{ ..wp, theme: ov }
+                        None => wp
+                      }
+                      widget_share_poster_ground(eff_wp)
+                    }
+                  }
+                }
+                let _ = d.box(fn(slot : view::View) -> Unit {
+                  let _ = slot
+                  .width(view::Live::By(fn() { Some(sh_page_width * k_now()) }))
+                  .height(view::Live::By(fn() { Some(ch * k_now()) }))
+                  .shrink(view::Live::Is(0.0))
+                  .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=msg("chat_share_image_preview_label"))) }))
+                  let _ = slot.box(fn(fr : view::View) -> Unit {
+                    let _ = fr
+                    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+                    .width(view::Live::Is(Some(sh_page_width)))
+                    .height(view::Live::Is(Some(ch)))
+                    .scale(view::Live::By(k_now), about=view::Pivot::At(0.0, 0.0))
+                    .radius(view::Live::Is(comma_tokens::radius_xxs))
+                    .clips(view::Live::Is(true))
+                    comma_ui::face(fr, fn() { comma_tokens::radius_xxs }, fr_ground_fn, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::palette_alpha_black10) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl) })
+                    match target {
+                      ShareImageTarget::ShareText(payload, title, date) => {
+                        let lay = match text_lay_opt { Some(l) => l; None => sh_card_layout(payload) }
+                        prepared_ref.v = Some((payload, lay, title, date))
+                        widget_card_ref.v = None
+                        let _ = share_card_node_laid(fr, payload, lay, title, date, 1.0)
+                      }
+                      ShareImageTarget::ShareWidget(wp, date) => {
+                        prepared_ref.v = None
+                        let card = widget_share_poster_node(fr, m, wp, date, 1.0, theme_override=fn() { sh_widget_poster_theme.get() })
+                        widget_card_ref.v = Some(card)
+                      }
+                    }
+                  })
+                })
+              })
+            }).fill()
+          })
+          // (widget poster background swatch bar: Follow Space + 7 curated SpaceTheme presets + custom hue strip)
+          surf.switch_by(fn() {
+            match sh_share_image_target.get() {
+              Some(ShareImageTarget::ShareWidget(wp, _)) => Some(wp)
+              _ => None
+            }
+          }, fn(host : view::View, wp_opt : Option[WidgetSharePayload]) -> Unit {
+            let wp = match wp_opt { Some(x) => x; None => return }
+            let _ = host.box(fn(wrap : view::View) -> Unit {
+              let _ = wrap.padding(view::Live::Is((comma_tokens::space_xl, 4.0, comma_tokens::space_xl, 12.0))).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+              let _ = wrap.box(fn(bar : view::View) -> Unit {
+                let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(8.0)).wraps(view::Live::Is(Some(8.0)))
+                let swatch_grad = fn(theme : comma_app_state::SpaceTheme) -> Option[paint::LinearGradient] {
+                  let tokens = comma_app_state::derive_space_chrome_tokens(theme, wp.is_dark)
+                  if theme.points.length() > 0 && tokens.stops.length() > 1 {
+                    Some(paint::linear_gradient(from=tokens.stops[0], to=tokens.stops[tokens.stops.length() - 1], angle=135.0))
+                  } else {
+                    None
+                  }
+                }
+                let swatch = fn(parent : view::View, label_fn : () -> String, ground : Int64, grad : Option[paint::LinearGradient], is_space : Bool, active : () -> Bool, on_pick : () -> Unit) {
+                  let _ = headless::button(parent, label_fn, fn(_b : view::View) { on_pick() }, fn(dot : view::View, _h : headless::Button) -> Unit {
+                    comma_ui::ring_node(dot, ink=comma_ui::focus_ink_gray())
+                    let _ = dot
+                      .width(view::Live::Is(Some(22.0)))
+                      .height(view::Live::Is(Some(22.0)))
+                      .radius(view::Live::Is(11.0))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .lies_along(view::Live::Is(view::Lies::Middle))
+                      .ground(view::Live::Is(ground))
+                      .gradient(view::Live::Is(grad))
+                      .edge(view::Live::By(fn() {
+                        if active() {
+                          (2.0, comma_ui::colors().text_primary)
+                        } else {
+                          (1.0, if comma_ui::is_dark() { 0xFFFFFF38L } else { 0x00000024L })
+                        }
+                      }))
+                      .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+                      .says(view::Live::By(fn() { Some(view::said(view::Role::Radio, label=label_fn(), selected=active())) }))
+                    if is_space {
+                      let _ = dot.box(fn(center : view::View) -> Unit {
+                        let _ = center.width(view::Live::Is(Some(6.0))).height(view::Live::Is(Some(6.0))).radius(view::Live::Is(3.0)).ground(view::Live::Is(0xFFFFFFD9L)).edge(view::Live::Is((1.0, 0x0000002EL))).points(view::Live::Is(false))
+                      })
+                    }
+                  })
+                }
+                // 1. Follow Space (None) with centered 6x6 indicator dot
+                swatch(bar, fn() { msg("space_theme_preset_plain") }, widget_share_poster_ground(wp), swatch_grad(wp.theme), true, fn() { sh_widget_poster_theme.get() is None }, fn() {
+                  sh_widget_custom_picker_open.set(false)
+                  set_widget_poster_theme_override(None)
+                })
+                // 2. Curated presets (with 135 deg linear gradient for multi-stop presets)
+                for entry in sh_widget_poster_presets {
+                  let preset_id = entry.0
+                  let preset_theme = entry.1
+                  let preset_ground = widget_share_poster_ground(WidgetSharePayload::{ ..wp, theme: preset_theme })
+                  swatch(bar, fn() { sh_poster_preset_label(preset_id) }, preset_ground, swatch_grad(preset_theme), false, fn() {
+                    match sh_widget_poster_theme.get() {
+                      Some(cur) => cur.same(preset_theme)
+                      None => false
+                    }
+                  }, fn() {
+                    sh_widget_custom_picker_open.set(false)
+                    set_widget_poster_theme_override(Some(preset_theme))
+                  })
+                }
+                // 3. Custom hue strip toggle (multi-hue gradient + active ring when custom color or picker open)
+                let custom_active = fn() -> Bool {
+                  sh_widget_custom_picker_open.get() || sh_is_custom_poster_theme(sh_widget_poster_theme.get())
+                }
+                let _ = headless::button(bar, fn() { msg("space_theme_custom") }, fn(_b : view::View) {
+                  sh_widget_custom_picker_open.set(!signals::untracked(fn() { sh_widget_custom_picker_open.get() }))
+                }, fn(dot : view::View, _h : headless::Button) -> Unit {
+                  comma_ui::ring_node(dot, ink=comma_ui::focus_ink_gray())
+                  let _ = dot
+                    .width(view::Live::Is(Some(22.0)))
+                    .height(view::Live::Is(Some(22.0)))
+                    .radius(view::Live::Is(11.0))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .lies_along(view::Live::Is(view::Lies::Middle))
+                    .ground(view::Live::Is(0x6366F1FFL))
+                    .gradient(view::Live::Is(Some(paint::linear_gradient(from=0xF97316FFL, to=0x6366F1FFL, angle=135.0))))
+                    .edge(view::Live::By(fn() {
+                      if custom_active() {
+                        (2.0, comma_ui::colors().text_primary)
+                      } else {
+                        (1.0, if comma_ui::is_dark() { 0xFFFFFF38L } else { 0x00000024L })
+                      }
+                    }))
+                    .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+                    .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("space_theme_custom"))) }))
+                  let _ = dot.box(fn(inner_dot : view::View) -> Unit {
+                    let _ = inner_dot
+                      .width(view::Live::Is(Some(10.0)))
+                      .height(view::Live::Is(Some(10.0)))
+                      .radius(view::Live::Is(5.0))
+                      .points(view::Live::Is(false))
+                      .ground(view::Live::By(fn() {
+                        match sh_widget_poster_theme.get() {
+                          Some(cur) if sh_is_custom_poster_theme(Some(cur)) => widget_share_poster_ground(WidgetSharePayload::{ ..wp, theme: cur })
+                          _ => 0x00000000L
+                        }
+                      }))
+                      .edge(view::Live::By(fn() {
+                        if sh_is_custom_poster_theme(sh_widget_poster_theme.get()) {
+                          (1.5, 0xFFFFFFEBL)
+                        } else {
+                          (0.0, 0x00000000L)
+                        }
+                      }))
+                  })
+                })
+              })
+              // Expandable compact custom hue + Light/Dark strip (10 wheel hues, wrapping cleanly on narrow viewports)
+              wrap.switch_by(fn() { sh_widget_custom_picker_open.get() }, fn(ph : view::View, open : Bool) -> Unit {
+                if !open { return }
+                let _ = ph.box(fn(strip : view::View) -> Unit {
+                  let _ = strip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(6.0)).wraps(view::Live::Is(Some(6.0)))
+                  for deg in [0.0, 36.0, 72.0, 120.0, 165.0, 205.0, 240.0, 275.0, 315.0, 345.0] {
+                    let pt = sh_poster_wheel(deg, 0.65)
+                    let col = comma_app_state::wheel_color_at(pt.0, pt.1)
+                    let _ = headless::button(strip, fn() { msg("space_theme_custom") }, fn(_b : view::View) {
+                      let mode = if signals::untracked(fn() { sh_widget_custom_dark.get() }) {
+                        comma_app_state::SpaceThemeMode::ThemeDark
+                      } else {
+                        comma_app_state::SpaceThemeMode::ThemeLight
+                      }
+                      set_widget_poster_theme_override(Some(comma_app_state::SpaceTheme::{ mode, points: [pt], intensity: 0.56, grain: 0.0 }))
+                    }, fn(hd : view::View, _h : headless::Button) -> Unit {
+                      comma_ui::ring_node(hd, ink=comma_ui::focus_ink_gray())
+                      let _ = hd
+                        .width(view::Live::Is(Some(18.0)))
+                        .height(view::Live::Is(Some(18.0)))
+                        .radius(view::Live::Is(9.0))
+                        .ground(view::Live::Is(col))
+                        .edge(view::Live::Is((1.0, 0x00000020L)))
+                        .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+                        .says(view::Live::By(fn() { Some(view::said(view::Role::Radio, label=msg("space_theme_custom"))) }))
+                    })
+                  }
+                  let pol_label = fn() -> String {
+                    if sh_widget_custom_dark.get() { msg("settings_appearance_dark") } else { msg("settings_appearance_light") }
+                  }
+                  let _ = headless::button(strip, pol_label, fn(_b : view::View) {
+                    let next_dark = !signals::untracked(fn() { sh_widget_custom_dark.get() })
+                    sh_widget_custom_dark.set(next_dark)
+                    match signals::untracked(fn() { sh_widget_poster_theme.get() }) {
+                      Some(cur) => {
+                        let mode = if next_dark { comma_app_state::SpaceThemeMode::ThemeDark } else { comma_app_state::SpaceThemeMode::ThemeLight }
+                        set_widget_poster_theme_override(Some(comma_app_state::SpaceTheme::{ ..cur, mode }))
+                      }
+                      None => ()
+                    }
+                  }, fn(pol : view::View, _h : headless::Button) -> Unit {
+                    comma_ui::ring_node(pol, ink=comma_ui::focus_ink_gray())
+                    let _ = pol
+                      .padding(view::Live::Is((8.0, 3.0, 8.0, 3.0)))
+                      .radius(view::Live::Is(999.0))
+                      .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+                      .edge(view::Live::By(fn() { (1.0, comma_ui::colors().border_secondary) }))
+                      .cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
+                      .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=pol_label())) }))
+                    let _ = words_node(pol, pol_label, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+                  })
                 })
               })
             })
@@ -1363,9 +2195,16 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
                 sh_copy_gen.v = sh_copy_gen.v + 1
                 let g = sh_copy_gen.v
                 sh_cancel_pending_copy()
-                match card_ref.v {
-                  Some((card, k)) =>
-                    match ui::capture_node_snapshot(card, scale=3.0 / k) {
+                let copy_snap = match prepared_ref.v {
+                  Some((payload, lay, title, date)) => sh_capture_card_snapshot(payload, lay, title, date)
+                  None => match widget_card_ref.v {
+                    Some(card) => ui::capture_node_snapshot(card, scale=3.0)
+                    None => None
+                  }
+                }
+                match Some(copy_snap) {
+                  Some(snap_res) =>
+                    match snap_res {
                       None => m.say(msg("chat_share_image_copy_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
                       Some(snap) => {
                         // Reserve the browser clipboard write synchronously inside the click gesture before async
@@ -1427,12 +2266,16 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
               sh_save_gen.v = sh_save_gen.v + 1
               let g = sh_save_gen.v
               sh_cancel_pending_save()
-              let date = match signals::untracked(fn() { sh_share_image_payload.get() }) { Some((_, _, d)) => d; None => "" }
-              let name = "comma-share-" + sh_without_dots(date) + ".png"
+              let (prefix, date) = match signals::untracked(fn() { sh_share_image_target.get() }) {
+                Some(ShareImageTarget::ShareText(_, _, d)) => ("comma-share-", d)
+                Some(ShareImageTarget::ShareWidget(_, d)) => ("comma-widget-", d)
+                None => ("comma-share-", "")
+              }
+              let name = prefix + sh_without_dots(date) + ".png"
               comma_ui::cause(fn() { sh_share_image_saving.set(true) })
-              match card_ref.v {
-                Some((card, k)) =>
-                  sh_card_png_async(card, k, sh_pending_save_snap, fn(png_opt : Option[Bytes]) -> Unit {
+              match prepared_ref.v {
+                Some((payload, lay, title, date)) =>
+                  sh_card_png_async(payload, lay, title, date, sh_pending_save_snap, fn(png_opt : Option[Bytes]) -> Unit {
                     if g != sh_save_gen.v {
                       return
                     }
@@ -1442,9 +2285,39 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
                       m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
                     }
                   })
-                None => {
-                  comma_ui::cause(fn() { sh_share_image_saving.set(false) })
-                  m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                None => match widget_card_ref.v {
+                  Some(card) => match ui::capture_node_snapshot(card, scale=3.0) {
+                    Some(snap) => {
+                      sh_pending_save_snap.v = Some(snap)
+                      let done = [false]
+                      snap.encode_png_async(fn(png_opt : Option[Bytes]) -> Unit {
+                        if done[0] {
+                          return
+                        }
+                        done[0] = true
+                        match sh_pending_save_snap.v {
+                          Some(cur) => if cur.layer_id() == snap.layer_id() { sh_pending_save_snap.v = None }
+                          None => ()
+                        }
+                        if g != sh_save_gen.v {
+                          return
+                        }
+                        let saved = match png_opt { Some(png) => hostapi::save_file(name, png); None => false }
+                        comma_ui::cause(fn() { sh_share_image_saving.set(false) })
+                        if !saved {
+                          m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                        }
+                      })
+                    }
+                    None => {
+                      comma_ui::cause(fn() { sh_share_image_saving.set(false) })
+                      m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                    }
+                  }
+                  None => {
+                    comma_ui::cause(fn() { sh_share_image_saving.set(false) })
+                    m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                  }
                 }
               }
             }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic("DownloadIcon"), disabled=fn() { sh_share_image_saving.get() })

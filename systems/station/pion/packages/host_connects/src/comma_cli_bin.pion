@@ -1,0 +1,181 @@
+// Writes `<data>/bin/comma` (Unix) or `<data>/bin/comma.cmd` (Windows) pointing back to this
+// station executable's `comma-client` subcommand and prepends `<data>/bin` to the agent
+// subprocess's `PATH` without mutating the station's own process environment.
+// Aligned with Node `systems/station/src/connector/comma-cli-bin.ts`.
+
+import "fs"
+import "os"
+import "station_sys"
+
+pub fn comma_shell_quote_unix(s : String) -> String {
+  "'" + s.replace("'", "'\\''") + "'"
+}
+
+pub fn render_comma_wrapper_unix(exe_path : String) -> Result[String, String] {
+  if exe_path == "" || exe_path.contains("\x00") {
+    return Err("invalid executable path")
+  }
+  Ok("#!/bin/sh\nexec " + comma_shell_quote_unix(exe_path) + " comma-client \"$@\"\n")
+}
+
+pub fn render_comma_wrapper_windows(exe_path : String) -> Result[String, String] {
+  if exe_path == "" ||
+  exe_path.contains("\x00") ||
+  exe_path.contains("\r") ||
+  exe_path.contains("\n") ||
+  exe_path.contains("\"") ||
+  exe_path.contains("%") {
+    return Err("unsafe windows executable path")
+  }
+  Ok("@echo off\r\n\"" + exe_path + "\" comma-client %*\r\n")
+}
+
+fn split_path_entries(raw : String, sep : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let n = raw.length()
+  let sep_code = sep.code_unit_at(0)
+  for i in 0..<n {
+    if raw.code_unit_at(i) == sep_code {
+      if i > start {
+        out.push(raw.slice(start, i))
+      }
+      start = i + 1
+    }
+  }
+  if n > start {
+    out.push(raw.slice(start, n))
+  }
+  out
+}
+
+fn join_path_entries(entries : Array[String], sep : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<entries.length() {
+    if i > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(entries[i])
+  }
+  sb.to_string()
+}
+
+fn path_entry_eq(a : String, b : String, is_win : Bool) -> Bool {
+  if is_win {
+    ascii_lower(a) == ascii_lower(b)
+  } else {
+    a == b
+  }
+}
+
+fn is_path_env_key(key : String, is_win : Bool) -> Bool {
+  if is_win {
+    ascii_lower(key) == "path"
+  } else {
+    key == "PATH"
+  }
+}
+
+pub fn prepend_dir_on_path_env(
+  env : Array[String],
+  bin_dir : String,
+  is_win : Bool,
+) -> Array[String] {
+  if bin_dir == "" {
+    let copy : Array[String] = []
+    for item in env {
+      copy.push(item)
+    }
+    return copy
+  }
+  let sep = if is_win { ";" } else { ":" }
+  let out : Array[String] = []
+  let existing_segments : Array[String] = []
+  let mut path_idx = -1
+  let mut path_key = "PATH"
+  for item in env {
+    let mut eq = -1
+    for j in 0..<item.length() {
+      if item.code_unit_at(j) == 61 {
+        eq = j
+        break
+      }
+    }
+    if eq > 0 {
+      let key = item.slice(0, eq)
+      if is_path_env_key(key, is_win) {
+        let raw_val = item.slice(eq + 1, item.length())
+        for seg in split_path_entries(raw_val, sep) {
+          if seg != "" && !path_entry_eq(seg, bin_dir, is_win) {
+            existing_segments.push(seg)
+          }
+        }
+        if path_idx < 0 {
+          path_idx = out.length()
+          path_key = key
+          out.push("")
+        }
+        continue
+      }
+    }
+    out.push(item)
+  }
+  let combined : Array[String] = [bin_dir]
+  for seg in existing_segments {
+    combined.push(seg)
+  }
+  let entry = path_key + "=" + join_path_entries(combined, sep)
+  if path_idx >= 0 {
+    out[path_idx] = entry
+  } else {
+    out.push(entry)
+  }
+  out
+}
+
+pub fn ensure_comma_on_path(
+  w : World,
+  data : String,
+  env : Array[String],
+  self_exe_override : Option[String] = None,
+) -> Array[String] {
+  if data == "" {
+    return env
+  }
+  let exe = match self_exe_override {
+    Some(p) if p != "" => p
+    Some(_) => return env
+    None => {
+      match os::current_exe(w) {
+        Ok(p) if p != "" => p
+        _ => return env
+      }
+    }
+  }
+  let is_win = fs::is_windows()
+  let script = match if is_win {
+    render_comma_wrapper_windows(exe)
+  } else {
+    render_comma_wrapper_unix(exe)
+  } {
+    Ok(s) => s
+    Err(_) => return env
+  }
+  let bin_dir = fs::join(data, "bin")
+  if fs::create_dir_all(w, bin_dir).is_err() {
+    return env
+  }
+  if !is_win {
+    let _ = fs::set_permissions(w, bin_dir, 448)
+  }
+  let wrapper_name = if is_win { "comma.cmd" } else { "comma" }
+  let wrapper_path = fs::join(bin_dir, wrapper_name)
+  station_sys::set_world(w)
+  if !station_sys::write_file_atomic(wrapper_path, script.to_bytes(), mode = 448, sync = false) {
+    return env
+  }
+  if !is_win {
+    let _ = fs::set_permissions(w, wrapper_path, 448)
+  }
+  prepend_dir_on_path_env(env, bin_dir, is_win)
+}

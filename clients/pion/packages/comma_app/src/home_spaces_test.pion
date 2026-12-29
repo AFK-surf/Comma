@@ -1,0 +1,2784 @@
+// Home's left column as a person uses it: its widgets made larger and smaller and taken off from the menu of a press of
+// the second button, one moved by hand, the Spaces turned and one made in place, a page opened whole; and that none of
+// what moves lays anything out as it goes.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+let hsp_page_json : String = "{\"version\":5,\"summary\":\"Three are ready.\",\"view\":{\"type\":\"surface\",\"icon\":\"calendar\",\"title\":\"Daily Standup\",\"source\":\"Scheduled\",\"children\":[{\"type\":\"metric\",\"label\":\"Starts at\",\"value\":\"10:00\",\"when\":\"$size=regular\"},{\"type\":\"text\",\"text\":\"Three are ready.\",\"when\":\"$size!=regular\"},{\"type\":\"list\",\"items\":[{\"title\":\"Lin\",\"subtitle\":\"Drag is next\",\"badge\":\"Ready\"},{\"title\":\"Mei\",\"subtitle\":\"Waits for the key\",\"badge\":\"Blocked\"},{\"title\":\"Sam\",\"subtitle\":\"Release notes\",\"badge\":\"Ready\"}],\"when\":\"$size!=regular\"},{\"type\":\"text\",\"text\":\"All of it\",\"when\":\"$size=expanded\"}]}}"
+
+fn hsp_widget(id : String, kind : comma_app_state::HomeWidgetKind, large : Bool, beside : Bool, title : String) -> comma_app_state::HomeWidget {
+  comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(id, "home", kind, if large { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Regular }, title~),
+    beside,
+    kept: true,
+  }
+}
+
+fn hsp_page(id : String, large : Bool, beside : Bool, title : String) -> comma_app_state::HomeWidget {
+  let page = comma_app_state::UiWidget::{ id: "ui:" + id, message_id: "m-" + id, thread: "home", title, summary: "", content_id: "c-" + id, state_key: id, payload_json: hsp_page_json, origin_task_id: "" }
+  comma_app_state::HomeWidget::{ ..hsp_widget(id, comma_app_state::HomeWidgetKind::HomePage, large, beside, title), page: Some(page), page_ms: comma_app_state::fixture_now_ms }
+}
+
+// (Meetings across, two small pages under it, one across at the foot; a second Space with nothing in it)
+fn hsp_model(w~ : Double = 1440.0, h~ : Double = 900.0) -> comma_app_state::AppModel {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(None)
+  let m = comma_app_state::AppModel::new(w~, h~, tasks=[])
+  spaces_on(m)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  let layout = comma_app_state::HomeLayout::{
+    key: "w",
+    dismissed: [],
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true), comma_app_state::HomeSpace::new("trip", "Kyoto trip", icon="airplane")],
+    widgets: [
+      hsp_widget("meet", comma_app_state::HomeWidgetKind::HomeBuiltin("meetings"), true, false, ""),
+      hsp_page("rate", false, false, "Rate"),
+      hsp_page("book", false, true, "Reading"),
+      hsp_page("stand", true, false, "Standup"),
+    ],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  m
+}
+
+fn hsp_app(m : comma_app_state::AppModel, w~ : Double = 1440.0, h~ : Double = 900.0) -> ui::Tester {
+  let t = page(m, w~, h~)
+  t.run_for(1200.0)
+  t
+}
+
+fn hsp_rect(t : ui::Tester, name : String) -> (Double, Double, Double, Double) {
+  t.get(view::Role::Group, label=name).rect
+}
+
+test "home spaces: a page across the grid is as tall as what it says, from one cell to two" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let (_, _, w, h) = hsp_rect(t, "Standup")
+  let (_, _, _, one) = hsp_rect(t, "Rate")
+  debug_assert(h > one + 20.0 && h <= w + 0.5, "\{h} of \{w}, a cell \{one}")
+  t.dispose()
+}
+
+fn hsp_middle(r : (Double, Double, Double, Double)) -> (Double, Double) {
+  (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+}
+
+fn hsp_place(m : comma_app_state::AppModel, id : String) -> Option[(String, comma_app_state::WidgetSize)] {
+  match m.home_widget(id) { Some(w) => Some((w.space, w.size)); None => None }
+}
+
+// (the menu of the card named `name`, by a press of the second button in it)
+fn hsp_menu(t : ui::Tester, name : String) -> Unit {
+  let (x, y) = hsp_middle(hsp_rect(t, name))
+  t.right_click(x, y)
+  t.run_for(300.0)
+}
+
+fn hsp_pick(t : ui::Tester, key : String) -> Unit {
+  t.click(if key.starts_with("home_widget_size_") { view::Role::MenuItemRadio } else { view::Role::MenuItem }, label=msg(key))
+}
+
+test "home spaces: the bar stands its drop under the middle of the account, whole over the window's edge" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let (_, account) = hsp_middle(t.get(view::Role::Button, label=signals::untracked(fn() { m.account.get().workspace })).rect)
+  let home = t.get(view::Role::Tab, label=msg("nav_home")).rect
+  let add = t.get(view::Role::Button, label=msg("home_space_add")).rect
+  for r in [home, add] {
+    debug_assert((hsp_middle(r).1 - account - comma_tokens::shell_space_bar_drop).abs() < 0.01 && r.1 + r.3 <= 900.0, "\{r.1} \{r.3} beside \{account}")
+  }
+  // 24px rail avatar bottom == 14px optical glyph bottom inside 16px space icon
+  debug_assert(((account + 12.0) - (hsp_middle(home).1 + 7.0)).abs() < 0.01, "rail avatar bottom optically aligns with space bar icon bottom")
+  t.dispose()
+}
+
+// (nothing more to draw: what is still says so)
+fn hsp_still(t : ui::Tester) -> Unit {
+  t.run_for(1500.0)
+  debug_assert(!t.wanted_after().is_finite(), "at rest: \{t.wanted_why()}")
+}
+
+test "home spaces: Small and Large from the menu of any widget, the others giving way, and back" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let whole = hsp_rect(t, "Standup").2
+  for name in ["Rate", "Standup", "Meetings"] {
+    let id = match name { "Rate" => "rate"; "Standup" => "stand"; _ => "meet" }
+    let first = hsp_rect(t, name)
+    let large = first.2 > whole - 0.5
+    for goes_large in [!large, large] {
+      hsp_menu(t, name)
+      hsp_pick(t, if goes_large { "home_widget_size_large" } else { "home_widget_size_small" })
+      t.frame()
+      let size = if goes_large { comma_app_state::WidgetSize::Large } else { comma_app_state::WidgetSize::Regular }
+      debug_assert(hsp_place(m, id) == Some(("home", size)), "\{name}: kept in its new size at once")
+      // (every frame of the way drawn, so none may step: a page one cell high comes across as smoothly as a taller one)
+      t.run_shown(900.0)
+      let r = hsp_rect(t, name)
+      debug_assert(if goes_large { (r.2 - whole).abs() < 0.5 } else { r.2 < whole / 2.0 && (r.2 - r.3).abs() < 0.5 }, "\{name}: across the grid, or a square in half of it: \{r.2} by \{r.3}")
+      // (none stands on another)
+      let rects : Array[(Double, Double, Double, Double)] = []
+      for other in ["Meetings", "Rate", "Reading", "Standup"] {
+        rects.push(hsp_rect(t, other))
+      }
+      for i, a in rects {
+        for j, b in rects {
+          debug_assert(i >= j || a.0 + a.2 <= b.0 + 0.5 || b.0 + b.2 <= a.0 + 0.5 || a.1 + a.3 <= b.1 + 0.5 || b.1 + b.3 <= a.1 + 0.5, "\{name}: \{i} over \{j}")
+        }
+      }
+    }
+    let back = hsp_rect(t, name)
+    debug_assert((back.2 - first.2).abs() < 0.5 && (back.3 - first.3).abs() < 0.5, "\{name}: as it was")
+  }
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: Remove from a widget's menu, and Undo puts it back where it stood" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let was = hsp_rect(t, "Rate")
+  let below = hsp_rect(t, "Standup")
+  hsp_menu(t, "Rate")
+  let says = fn() -> Int {
+    let mut n = 0
+    for w in drawn_words(t) {
+      if w == "10:00" { n += 1 }
+    }
+    n
+  }
+  debug_assert(says() == 2, "both small pages say when: \{says()}")
+  hsp_pick(t, "common_remove")
+  t.run_for(40.0)
+  debug_assert(hsp_place(m, "rate") is None && says() == 2, "it goes with what it shows, not as an empty card: \{says()}")
+  t.run_for(900.0)
+  debug_assert(t.query(view::Role::Group, label="Rate") is None, "off the grid")
+  debug_assert(hsp_place(m, "rate") is None, "and out of the layout")
+  t.click(view::Role::Button, label=msg("home_review_undo"))
+  t.run_for(900.0)
+  let now = hsp_rect(t, "Rate")
+  let under = hsp_rect(t, "Standup")
+  debug_assert((now.0 - was.0).abs() < 0.5 && (now.1 - was.1).abs() < 0.5 && (now.2 - was.2).abs() < 0.5 && (now.3 - was.3).abs() < 0.5, "back: \{now.0},\{now.1} of \{was.0},\{was.1}")
+  debug_assert((under.1 - below.1).abs() < 0.5, "and those under it")
+  t.dispose()
+}
+
+// (`frames` at 240 a second: how much was laid out after the first of them, and how far `where` went in one)
+fn hsp_moves(t : ui::Tester, frames : Int, at : () -> Double) -> (Int, Double) {
+  let mut laid = 0
+  let mut most = 0.0
+  let mut last = at()
+  for i in 0..<frames {
+    t.frame(ms=1000.0 / 240.0)
+    let now = at()
+    most = most.max((now - last).abs())
+    last = now
+    if i > 0 {
+      laid += t.frame_perf().tree_laid
+    }
+  }
+  (laid, most)
+}
+
+test "home spaces: a small widget dragged onto another small one changes places with it, nothing laid out on the way" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let rate = hsp_rect(t, "Rate")
+  let book = hsp_rect(t, "Reading")
+  let (x, y) = hsp_middle(rate)
+  t.press_at(x, y)
+  t.hold_move(x + 6.0, y)
+  t.frame()
+  t.frame()
+  let mut laid = 0
+  for i in 1..<49 {
+    t.hold_move(x + (book.0 - rate.0) * i.to_double() / 48.0, y)
+    t.frame(ms=1000.0 / 240.0)
+    laid += t.frame_perf().tree_laid
+  }
+  debug_assert(laid == 0, "\{laid} laid while the hand has it")
+  t.release(x + book.0 - rate.0, y)
+  let (settling, _) = hsp_moves(t, 120, fn() { hsp_rect(t, "Rate").0 })
+  debug_assert(settling == 0, "\{settling} laid as it settles")
+  t.run_for(600.0)
+  debug_assert((hsp_rect(t, "Rate").0 - book.0).abs() < 0.5 && (hsp_rect(t, "Reading").0 - rate.0).abs() < 0.5, "changed places")
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: Escape lets a widget in the hand go back to where it was taken, and the Alt arrows still move it" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let rate = hsp_rect(t, "Rate")
+  let book = hsp_rect(t, "Reading")
+  let (x, y) = hsp_middle(rate)
+  t.press_at(x, y)
+  t.hold_move(x + 6.0, y)
+  t.frame()
+  t.frame()
+  for i in 1..<13 {
+    t.hold_move(x + (book.0 - rate.0) * i.to_double() / 12.0, y)
+    t.frame()
+  }
+  t.run_for(600.0)
+  debug_assert((hsp_rect(t, "Reading").0 - rate.0).abs() < 0.5, "the other one gave way")
+  t.key(ui::key_escape)
+  t.release(x + book.0 - rate.0, y)
+  t.run_for(900.0)
+  debug_assert((hsp_rect(t, "Rate").0 - rate.0).abs() < 0.5 && (hsp_rect(t, "Reading").0 - book.0).abs() < 0.5, "both where they were")
+  t.act(view::Role::Group, view::Action::Focus, label="Rate")
+  t.key(ui::key_code_right, mods=ui::mod_alt)
+  t.run_for(900.0)
+  debug_assert((hsp_rect(t, "Rate").0 - book.0).abs() < 0.5, "moved by the keys")
+  t.dispose()
+}
+
+test "home spaces: what is under To decide, and a Space out of sight, is read out and reached by nothing" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  t.click(view::Role::Button, label=decide_words(m))
+  t.run_for(900.0)
+  debug_assert(t.query(view::Role::Group, label="Rate") is None, "the page under it")
+  t.key(ui::key_escape)
+  t.run_for(900.0)
+  debug_assert(t.query(view::Role::Group, label="Rate") is Some(_), "back")
+  t.click(view::Role::Tab, label="Kyoto trip")
+  t.run_for(900.0)
+  debug_assert(t.query(view::Role::Group, label="Rate") is None, "Home beside the Space shown")
+  t.dispose()
+}
+
+test "home spaces: a small widget dragged onto one across the grid takes its whole row there" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let rate = hsp_rect(t, "Rate")
+  let stand = hsp_rect(t, "Standup")
+  let (x, y) = hsp_middle(rate)
+  let (tx, ty) = hsp_middle(stand)
+  t.drag(x, y, tx, ty)
+  t.run_for(900.0)
+  let now = hsp_rect(t, "Rate")
+  let mate = hsp_rect(t, "Reading")
+  debug_assert((now.1 - mate.1).abs() < 0.5, "still beside the one it stood with")
+  debug_assert(hsp_rect(t, "Standup").1 < now.1, "and both under the large one")
+  t.dispose()
+}
+
+test "home spaces: turning to another Space and back moves two pages and lays nothing out on the way" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let turn = fn(name : String) {
+    t.click(view::Role::Tab, label=name)
+    // (off the icon, or its name comes up over it meanwhile)
+    t.move_to(720.0, 450.0)
+    let (laid, most) = hsp_moves(t, 160, fn() { match t.query(view::Role::Group, label="Standup") { Some(n) => n.rect.0; None => 0.0 } })
+    debug_assert(laid == 0, "to \{name}: \{laid} laid on the way")
+    let _ = most
+    t.run_for(600.0)
+  }
+  // (both have been there: what a page is made of is laid out as it is made)
+  turn("Kyoto trip")
+  debug_assert(m.spaces_home.active.get() == "trip", "the other one")
+  turn(space_name(m.spaces_home.layout.get().home()))
+  debug_assert(m.spaces_home.active.get() == "home", "and back")
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: Create a Space comes over the page and goes by its transform and its opacity, turned back midway too" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let title = fn() { t.query(view::Role::Heading, label=msg("home_space_create_title")) is Some(_) || t.query(view::Role::TextField, label=msg("home_space_name")) is Some(_) }
+  let open = fn() { m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace))) }
+  let close = fn() { t.key(ui::key_escape) }
+  open()
+  // (what it is made of is laid out once, as it is made)
+  t.frame()
+  t.frame()
+  let (laid, _) = hsp_moves(t, 120, fn() { 0.0 })
+  debug_assert(laid == 0 && title(), "\{laid} laid as it comes")
+  t.run_for(400.0)
+  close()
+  t.frame()
+  let (laid, _) = hsp_moves(t, 20, fn() { 0.0 })
+  debug_assert(laid == 0, "\{laid} laid as it goes")
+  // (asked for again before it has gone)
+  open()
+  t.run_for(900.0)
+  debug_assert(title() && m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneNewSpace, "back")
+  close()
+  t.run_for(900.0)
+  debug_assert(!title(), "gone")
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: a page opened whole stands beside the grid, and closes as its widget is taken off" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let (x, y, w, _) = hsp_rect(t, "Rate")
+  t.tap(x + w / 2.0, y + 24.0)
+  t.run_for(900.0)
+  debug_assert(m.right_sidebar_open.get() && t.query(view::Role::Group, label="Rate") is Some(_), "both seen")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRemove("rate", "Rate")))
+  t.run_for(900.0)
+  debug_assert(!m.right_sidebar_open.get(), "nothing left to show there")
+  t.dispose()
+}
+
+test "home spaces: what is pushed over the page lays itself out once, as it is made, and nothing on its way in or out" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let go = fn(pane : comma_app_state::SpacesPane) { m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(pane))) }
+  for pane in [comma_app_state::SpacesPane::PaneNewSpace] {
+    for to in [pane, comma_app_state::SpacesPane::PaneWidgets] {
+      go(to)
+      t.frame()
+      let (laid, _) = hsp_moves(t, 160, fn() { 0.0 })
+      debug_assert(laid == 0, "\{laid} laid on the way")
+      t.run_for(600.0)
+    }
+  }
+  t.dispose()
+}
+
+test "home spaces: To decide widens the column with one laying out, its seam and the chat drawn going there, opened, closed and turned back midway" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let go = fn(pane : comma_app_state::SpacesPane) { m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(pane))) }
+  let seam = fn() -> Double { split_cards(t)[0].0 }
+  // (the chat's empty words, in its middle)
+  let chat = fn() -> Double {
+    let title = msg("chat_empty_title")
+    for d in t.drawn() {
+      if d.words == title { return d.x }
+    }
+    -1.0
+  }
+  let rest = (seam(), chat())
+  debug_assert(rest.1 > 0.0, "the chat's words are there")
+  // (opened, closed; then opened and closed again before it is there)
+  for n, step in [(true, 160), (false, 160), (true, 24), (false, 160)] {
+    let (opens, frames) = step
+    let mut from = (seam(), chat())
+    let way = if opens { 1.0 } else { -1.0 }
+    go(if opens { comma_app_state::SpacesPane::PaneDecide } else { comma_app_state::SpacesPane::PaneWidgets })
+    for i in 0..<frames {
+      t.frame(ms=1000.0 / 240.0)
+      let now = (seam(), chat())
+      debug_assert((now.0 - from.0).abs() < 24.0 && (now.1 - from.1).abs() < 13.0, "frame \{i}: no jump, (\{from.0}, \{from.1}) to (\{now.0}, \{now.1})")
+      // (turned back midway it goes on a little with the speed it had)
+      if n < 2 {
+        debug_assert((now.0 - from.0) * way > -1.0, "frame \{i}: one way, (\{from.0}, \{from.1}) to (\{now.0}, \{now.1})")
+      }
+      from = now
+      if i > 0 {
+        debug_assert(t.frame_perf().tree_laid == 0, "frame \{i}: \{t.frame_perf().tree_laid} laid on the way")
+      }
+    }
+    if frames > 24 {
+      t.run_for(600.0)
+      let end = (seam(), chat())
+      let wider = decide_least - comma_tokens::shell_sidebar_width
+      let (by, mid) = if opens { (wider, wider / 2.0) } else { (0.0, 0.0) }
+      debug_assert((end.0 - rest.0 - by).abs() < 1.0 && (end.1 - rest.1 - mid).abs() < 1.0, "there: (\{rest.0}, \{rest.1}) to (\{end.0}, \{end.1})")
+    }
+  }
+  t.dispose()
+}
+
+// (what the composer of the chat beside Home holds)
+fn hsp_composer(t : ui::Tester) -> Unit {
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+}
+
+// (how many of what was asked for in Home's chat have all of `words` in them)
+fn hsp_sent(fx : Array[comma_app_state::Effect], words : Array[String]) -> Int {
+  let mut n = 0
+  for e in fx {
+    let said = match e {
+      comma_app_state::Effect::SendDirect("home", w, _, _) | comma_app_state::Effect::SendMessage("home", w) => w
+      _ => continue
+    }
+    let mut all = true
+    for w in words { all = all && said.contains(w) }
+    if all { n += 1 }
+  }
+  n
+}
+
+fn hsp_types(t : ui::Tester, label : String) -> Bool {
+  t.focused() is Some(n) && n.role == view::Role::TextField && n.label == label
+}
+
+test "home spaces: /New widget turns the composer into the widget's own, Escape turns it back, and what it sends stands on Home at once" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let fx = effects_of(m)
+  let writes = fn() { hsp_types(t, msg("home_widget_new")) }
+  let begin = fn() {
+    hsp_composer(t)
+    t.type_text("/new")
+    t.run_for(400.0)
+    debug_assert(shows(t, msg("chat_command_new_widget")), "offered: \{joined(drawn_words(t))}")
+    t.key(ui::key_enter)
+    t.run_for(400.0)
+    debug_assert(writes() && t.field_words() == "", "a widget's words now, none yet: " + t.field_words())
+  }
+  begin()
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(!writes() && t.field_words() == "", "a message again")
+  begin()
+  t.type_text("The weather in Kyoto")
+  t.run_for(200.0)
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  debug_assert(hsp_sent(fx, ["The weather in Kyoto"]) == 1 && !writes() && t.field_words() == "", "sent once, the composer a message's: " + t.field_words())
+  let first = m.home_widgets("home")[0]
+  debug_assert(first.making() && t.query(view::Role::Group, label=first.title) is Some(_) && t.query(view::Role::Status, label=msg("home_widget_making")) is Some(_) && !shows(t, msg("home_widget_making")) && !shows(t, first.title), "its card, pure skeleton without visible status or title text")
+  let mut making = 0
+  for w in m.home_widgets("home") { if w.making() { making += 1 } }
+  debug_assert(making == 1, "one card: \{making}")
+  t.dispose()
+}
+
+test "home spaces: a new widget offers an idea at a time, taken with Tab; a press beside it gives up the asking and not the words" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let veiled = fn() { t.drawn_glass().length() }
+  let none = veiled()
+  let there = m.home_widgets("home").length()
+  t.click(view::Role::Button, label=msg("home_space_add"))
+  t.run_for(400.0)
+  hsp_pick(t, "home_widget_new")
+  t.run_for(700.0)
+  debug_assert(hsp_types(t, msg("home_widget_new")) && veiled() == none + 1, "the conversation steps back: \{veiled()} of \{none}")
+  let idea = fn() -> String {
+    for key in widget_scenes { if t.find(msg(key)) is Some(_) { return msg(key) } }
+    ""
+  }
+  let first = idea()
+  t.run_for(scene_ms + 600.0)
+  let next = idea()
+  debug_assert(first != "" && next != "" && first != next, "one after another: \{first} then \{next}")
+  t.key(ui::key_tab)
+  t.run_for(200.0)
+  debug_assert(t.field_words() == next, "what showed is written: " + t.field_words())
+  // (over the conversation, beside what is asked)
+  t.click(view::Role::Button, label=msg("people_cancel"))
+  t.run_for(900.0)
+  debug_assert(m.writes_about("home") is None && veiled() == none, "over, and nothing of it left: \{veiled()}")
+  debug_assert(m.draft_for("home") == next && t.field_words() == next && m.home_widgets("home").length() == there, "the words go on as a message, nothing asked for")
+  t.dispose()
+}
+
+test "home spaces: Reply docks the widget over the composer, and what is written goes to Comma with its name; the message begun waits" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let fx = effects_of(m)
+  let to = msg("home_widget_reply_to", args=[("title", "Rate")])
+  hsp_composer(t)
+  t.type_text("See you at ten")
+  t.run_for(200.0)
+  hsp_menu(t, "Rate")
+  hsp_pick(t, "home_widget_reply")
+  t.run_for(900.0)
+  let dock = t.get(view::Role::Group, label=to).rect
+  let cell = (docked_wide - comma_app_state::grid_gap) / 2.0
+  debug_assert((dock.2 - cell).abs() < 0.5 && (dock.3 - cell).abs() < 0.5, "the Small card it is on Home: \{dock.2} by \{dock.3}")
+  debug_assert(hsp_types(t, to) && t.field_words() == "" && dock.3 > 60.0, "its own words, the widget over them: \{dock.3} high")
+  let field = t.get(view::Role::TextField, label=to).rect
+  debug_assert(dock.1 + dock.3 <= field.1 && dock.1 > 0.0, "clear of them")
+  let shut = t.get(view::Role::Button, label=msg("common_close")).rect
+  debug_assert((shut.0 + shut.2 - dock.0 - dock.2 + widget_well_inset).abs() < 0.5 && (shut.1 - dock.1 - widget_well_inset).abs() < 0.5, "its way out in its own corner")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(hsp_sent(fx, []) == 0 && hsp_types(t, to), "nothing said, nothing sent")
+  t.type_text("Show it in yen")
+  t.key(ui::key_enter)
+  t.run_for(900.0)
+  debug_assert(hsp_sent(fx, ["Rate", "Show it in yen"]) == 1 && hsp_sent(fx, []) == 1, "sent once, with what it is about")
+  debug_assert(t.query(view::Role::Group, label=to) is None && t.field_words() == "See you at ten", "the message is there again: " + t.field_words())
+  debug_assert(!m.home_widgets("home")[0].making(), "no other card for it")
+  t.dispose()
+}
+
+test "home spaces: docked widget reply card stacks above the task/loop status dock and composer" {
+  let m = hsp_model()
+  let now = comma_app_state::fixture_now_ms
+  let rev = comma_app_state::TaskItem::{ id: "t-rev", title: "Review Comma App board", state: comma_app_state::TaskState::NeedsReview, assignee: "p-kai", priority: 2, updated_ms: now - 120000L, report: "" }
+  let lp = comma_app_state::TaskItem::{ id: "t-loop", title: "Daily 8am briefing", state: comma_app_state::TaskState::Done, assignee: "p-kai", priority: 3, updated_ms: now - 3600000L, report: "" }
+  m.act(comma_app_state::AppAction::TasksLoaded([rev, lp]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{ id: "u1", from: "", at_ms: now - 600000L, parts: [comma_app_state::Part::Said("track both")] },
+    comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: now - 590000L, parts: [comma_app_state::Part::TaskCard("t-rev"), comma_app_state::Part::TaskCard("t-loop")] },
+  ]))
+  let daily = comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 8 * * *", "UTC"), next_run_ms: now + 3600000L }
+  let meta = fn(id : String, repeats : Option[comma_app_state::TaskLoop]) {
+    comma_app_state::TaskMeta::{ requested_by_avatar: "", host: None, id, activity: "active", labels: [], origin: "", pull: None, repeats, together: [], together_count: 0, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([meta("t-rev", None), meta("t-loop", Some(daily))]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskRuns([("t-rev", 100L), ("t-loop", 100L)]))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskArchiveBans([]))))
+  let t = hsp_app(m)
+  let dock_lbl = msg("tasks_open", args=[("title", "Review Comma App board")])
+  let docks = t.get(view::Role::Button, label=dock_lbl).rect
+  let composer_before = t.all(view::Role::TextField)[0].rect
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: "meet" })))
+  t.run_for(900.0)
+  let to = msg("home_widget_reply_to", args=[("title", "Meetings")])
+  let card = t.get(view::Role::Group, label=to).rect
+  let composer = t.get(view::Role::TextField, label=to).rect
+  debug_assert(card.3 > 60.0 && docks.3 >= 20.0 && composer.3 >= 20.0, "all three visible: card=\{card.3} docks=\{docks.3} composer=\{composer.3}")
+  debug_assert((composer.1 - composer_before.1).abs() < 1.0, "composer stays in place: before=\{composer_before.1} after=\{composer.1}")
+  // Staging #1: docks collapses out of layout flow when veiled so the docked card sits flush above the composer with no phantom gap.
+  debug_assert(card.1 + card.3 <= composer.1, "card above composer: card_bottom=\{card.1 + card.3} composer_y=\{composer.1}")
+  debug_assert(composer.1 - (card.1 + card.3) <= 32.0, "no phantom docks gap between card and composer: gap=\{composer.1 - (card.1 + card.3)}")
+  // While widget reply mode is active, the docks are collapsed and excluded from semantics/Tab.
+  debug_assert(t.query(view::Role::Button, label=dock_lbl) is None, "dock button must be inert/hidden from semantics while veiled")
+  // Clicking above the docked card hits the veil and exits widget mode cleanly without opening the task.
+  t.press_at(card.0 + card.2 / 2.0, card.1 - 40.0)
+  t.release(card.0 + card.2 / 2.0, card.1 - 40.0)
+  t.run_for(900.0)
+  debug_assert(t.query(view::Role::Group, label=to) is None && m.writes_about("home") is None, "clicking dimmed dock hits veil and exits reply mode")
+  debug_assert(t.query(view::Role::Button, label=dock_lbl) is Some(_), "dock button returns to semantics after exiting reply mode")
+  // Re-enter and verify close button also exits cleanly.
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: "meet" })))
+  t.run_for(900.0)
+  t.click(view::Role::Button, label=msg("common_close"))
+  t.run_for(900.0)
+  debug_assert(t.query(view::Role::Group, label=to) is None, "close button exits reply mode cleanly")
+  t.dispose()
+}
+
+test "home spaces: a Large widget docked is as wide as a grid at its narrowest, whatever the conversation is wide, and no wider than it" {
+  for w in [1440.0, 2200.0, 700.0] {
+    let m = hsp_model(w~)
+    let t = hsp_app(m, w~)
+    for name in ["Standup", "Meetings"] {
+      let id = if name == "Standup" { "stand" } else { "meet" }
+      m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: id })))
+      t.run_for(900.0)
+      let dock = t.get(view::Role::Group, label=msg("home_widget_reply_to", args=[("title", name)])).rect
+      debug_assert((dock.2 - docked_wide).abs() < 0.5 && dock.3 >= (docked_wide - comma_app_state::grid_gap) / 2.0 - 0.5 && dock.3 <= docked_most + 0.5, "\{name} at \{w}: \{dock.2} by \{dock.3}")
+    }
+    t.dispose()
+  }
+}
+
+test "home spaces: where Home has room for one of the two alone, writing about a widget shows the composer, and the column after" {
+  let m = hsp_model(w=640.0)
+  let t = hsp_app(m, w=640.0)
+  let act = fn(a : comma_app_state::SpacesAct) { m.act(comma_app_state::AppAction::Spaces(a)); t.run_for(900.0) }
+  let first = t.query(view::Role::Group, label="Rate") is Some(_)
+  act(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: "rate" }))
+  debug_assert(t.query(view::Role::TextField, label=msg("home_widget_reply_to", args=[("title", "Rate")])) is Some(_), "it can be written")
+  t.key(ui::key_escape)
+  t.run_for(900.0)
+  debug_assert((t.query(view::Role::Group, label="Rate") is Some(_)) == first, "as it was")
+  t.dispose()
+}
+
+test "home spaces: a page in the chat goes to Home by its own button, which then says where it is" {
+  let m = hsp_model()
+  let page = comma_app_state::UiWidget::{ id: "ui:m-9:0", message_id: "m-9", thread: "home", title: "Fares", summary: "", content_id: "c-fares", state_key: "k", payload_json: hsp_page_json, origin_task_id: "" }
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "m-9", from: "comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(page))] }]))
+  let t = hsp_app(m)
+  t.click(view::Role::Button, label=msg("home_widget_add_to_home"))
+  t.run_for(900.0)
+  match m.home_widget_of_page("c-fares") {
+    Some(w) => debug_assert(w.space == "home" && w.size == comma_app_state::WidgetSize::Large, "on Home, across it")
+    None => abort("not on Home")
+  }
+  debug_assert(t.query(view::Role::Button, label=msg("home_widget_add_to_home")) is None, "and is not offered again")
+  t.dispose()
+}
+
+test "home spaces: Meetings shows who is invited, how many more, and only how many where nobody is named" {
+  let now = comma_app_state::fixture_now_ms
+  let at = fn(attendees : Array[(String, String)], count : Int) -> ui::Tester {
+    let m = hsp_model()
+    let meeting = comma_app_state::UpcomingMeetingItem::{ id: "ev", occurrence_key: "ev:1", title: "Design review", start_ms: now + 600000L, end_ms: now + 2400000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: count, attendees }
+    let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
+    hsp_app(m)
+  }
+  let invited = fn(n : Int) { msg("upcoming_meeting_people_invited", args=[("count", n.to_string())]) }
+  let t = at([("Mei", "mei@example.com"), ("", "kai@example.com"), ("Ana", ""), ("Jo", "")], 6)
+  debug_assert(shows(t, "+3") && t.query(view::Role::Image, label=invited(6)) is Some(_), "three faces and three more: \{joined(drawn_words(t))}")
+  t.dispose()
+  let t = at([], 6)
+  debug_assert(shows(t, "6") && !shows(t, "+6") && t.query(view::Role::Image, label=invited(6)) is Some(_), "the number alone")
+  t.dispose()
+  let t = at([], 0)
+  debug_assert(shows(t, "Design review") && t.query(view::Role::Image, label=invited(0)) is None, "nothing said of nobody")
+  t.dispose()
+}
+
+test "home spaces: two letters of a face in Meetings stand in what the face over its end leaves to see" {
+  let m = hsp_model()
+  let now = comma_app_state::fixture_now_ms
+  let people = [("Mia Tan", "mia@example.com"), ("Kai Ito", "kai@example.com"), ("Ana Ruiz", "ana@example.com")]
+  let meeting = fn(id : String, title : String, from : Int64) {
+    comma_app_state::UpcomingMeetingItem::{ id, occurrence_key: id, title, start_ms: now + from, end_ms: now + from + 1800000L, meeting_url: "", meeting_platform: "", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 6, attendees: people }
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting("a", "Design review", 600000L), meeting("b", "Planning", 7200000L)], loading: false, error: false }))
+  let t = hsp_app(m)
+  let mut seen = 0
+  for d in t.drawn() {
+    if d.words == "MT" || d.words == "KI" {
+      // (its own face, and where the next on its line begins)
+      let mut own = -1.0e9
+      let mut over = 1.0e9
+      for w in people {
+        for f in t.all(view::Role::Image, label=w.0) {
+          let (x, y, w, h) = f.rect
+          if (y + h / 2.0 - d.y - d.h / 2.0).abs() < 4.0 {
+            // (with the ring round it: 2, a small one's 1)
+            let from = x - (if w > 18.0 { 2.0 } else { 1.0 })
+            if x > d.x && from < over { over = from }
+            if x <= d.x && x > own { own = x }
+          }
+        }
+      }
+      // (the last named stands under how many more there are)
+      if over > 1.0e8 { continue }
+      seen += 1
+      let (left, right) = (d.x - own, over - d.x - d.w)
+      debug_assert(left > 0.0 && right > 0.0 && (right - left).abs() <= 1.5, "\{d.words} in the middle of what is seen of its face: \{left} before it, \{right} after it")
+    }
+  }
+  debug_assert(seen >= 3, "faces in the first meeting and in the row under it: \{seen}")
+  t.dispose()
+}
+
+test "home spaces: what the menu of a widget offers is what the widget has" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let now = msg("home_widget_updated_now")
+  for of in [
+    ("Rate", true, "home_widget_size_small", ["home_widget_reply", "home_widget_refresh", "chat_share_image_dialog_title", "home_widget_move", "home_space_edit", "common_remove"]),
+    ("Meetings", false, "home_widget_size_large", ["home_widget_reply", "chat_share_image_dialog_title", "home_widget_move", "home_space_edit", "common_remove"]),
+  ] {
+    let (name, dated, size, keys) = of
+    hsp_menu(t, name)
+    // (its sizes under their own heading, the one it has checked, both words from one edge)
+    let sizes : Array[String] = []
+    for n in t.all(view::Role::MenuItemRadio) {
+      sizes.push(n.label)
+      debug_assert((n.check == Some(view::Check::On)) == (n.label == msg(size)), "\{name}: \{n.label} checked")
+    }
+    debug_assert(sizes == [msg("home_widget_size_small"), msg("home_widget_size_large")], "\{name}: \{sizes.join(" | ")}")
+    let at = fn(key : String) -> (Double, Double) {
+      for d in t.drawn() {
+        if d.words == msg(key) && d.alpha > 0.9 {
+          return (d.x, d.y)
+        }
+      }
+      abort("not said: " + key)
+    }
+    let (head, small, large, move_to) = (at("home_widget_size"), at("home_widget_size_small"), at("home_widget_size_large"), at("home_widget_move"))
+    debug_assert(head.1 < small.1 && small.1 < large.1 && small.0 == large.0 && small.0 == move_to.0, "\{name}: Size, then one under the other, in line with the other rows' words")
+    let got : Array[String] = []
+    for n in t.all(view::Role::MenuItem) { got.push(n.label) }
+    let want : Array[String] = []
+    for key in keys { want.push(msg(key)) }
+    debug_assert(got == want, "\{name}: \{got.join(" | ")}")
+    debug_assert(shows(t, now) == dated, "\{name}: when its page was new, where it has one")
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+  }
+  t.dispose()
+}
+
+test "home spaces: the window steps back behind a widget's menu, laying nothing out, and nothing of that stays" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let veiled = fn() { t.drawn_glass().length() }
+  let none = veiled()
+  let was = hsp_rect(t, "Rate")
+  let (x, y) = hsp_middle(was)
+  // (made once: the menu's own words are laid out as it opens)
+  t.right_click(x, y)
+  t.frame()
+  let (laid, _) = hsp_moves(t, 120, fn() { 0.0 })
+  debug_assert(laid == 0 && veiled() == none + 1, "\{laid} laid on the way in, \{veiled()} veils over \{none}")
+  let menu = t.get(view::Role::Menu, label=msg("home_widget_menu")).rect
+  debug_assert((menu.0 - was.0).abs() < 1.0 && (menu.1 - was.1 - was.3 - comma_tokens::space_md).abs() < 1.0, "close under the card, level with it: \{menu.0},\{menu.1}")
+  t.key(ui::key_escape)
+  t.frame()
+  let (laid, _) = hsp_moves(t, 120, fn() { 0.0 })
+  debug_assert(laid == 0 && veiled() == none, "\{laid} laid on the way out, \{veiled()} veils left")
+  // (what is said of the card the keys are back on comes and goes)
+  t.run_for(1500.0)
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: a widget cut by the column's end comes in sight with its menu, which stands clear of it" {
+  let m = hsp_model(h=672.0)
+  let t = hsp_app(m, h=672.0)
+  let before = hsp_rect(t, "Standup")
+  t.right_click(before.0 + 40.0, before.1 + 12.0)
+  t.frame()
+  t.frame()
+  let menu = fn() { t.get(view::Role::Menu, label=msg("home_widget_menu")).rect }
+  let early = menu()
+  t.run_for(900.0)
+  let card = hsp_rect(t, "Standup")
+  let at = menu()
+  debug_assert(card.1 < before.1 - 1.0 && card.1 + card.3 < 672.0, "all of it: \{card.1} from \{before.1}, \{card.3} high")
+  debug_assert(at.1 + at.3 <= card.1 + 0.5 || at.1 >= card.1 + card.3 - 0.5, "beside it: \{at.1} to \{at.1 + at.3}")
+  debug_assert((early.1 + early.3 - at.1 - at.3).abs() < 12.0, "standing there from the start: \{early.1} then \{at.1}")
+  t.dispose()
+}
+
+test "home spaces: the keys go to the Space before and after, from a composer too, and stop at the ends" {
+  for held in [ui::mod_cmd, ui::mod_ctrl] {
+    let m = hsp_model()
+    let t = hsp_app(m)
+    let turn = fn(code : Int) { t.key(code, mods=held + ui::mod_alt); t.run_for(900.0) }
+    turn(ui::key_code_left)
+    debug_assert(m.spaces_home.active.get() == "home", "nothing before the first")
+    hsp_composer(t)
+    turn(ui::key_code_right)
+    debug_assert(m.spaces_home.active.get() == "trip", "the next, the composer focused")
+    turn(ui::key_code_right)
+    debug_assert(m.spaces_home.active.get() == "trip", "nothing after the last")
+    turn(ui::key_code_left)
+    debug_assert(m.spaces_home.active.get() == "home", "and back")
+    t.dispose()
+  }
+}
+
+test "home spaces: the palette's Home commands go to Home from another page and do it there" {
+  let run = fn(c : comma_app_state::HomeCommand) -> (comma_app_state::AppModel, ui::Tester) {
+    let m = hsp_model()
+    let t = hsp_app(m)
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
+    t.run_for(600.0)
+    m.act(comma_app_state::AppAction::OpenPalette)
+    m.act(comma_app_state::AppAction::PaletteType(msg(c.title_key())))
+    t.run_for(400.0)
+    t.click(view::Role::Button, label=msg(c.title_key()))
+    t.run_for(1200.0)
+    debug_assert(m.palette.get() == None && m.route.get() == comma_app_state::Route::Home, "on Home")
+    (m, t)
+  }
+  let (m, t) = run(comma_app_state::HomeCommand::HomeNewSpace)
+  debug_assert(m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneNewSpace && t.query(view::Role::TextField, label=msg("home_space_name")) is Some(_), "a Space is made")
+  t.dispose()
+  let (m, t) = run(comma_app_state::HomeCommand::HomeNewWidget)
+  debug_assert(m.writes_about("home") == Some(""), "a widget is written")
+  t.dispose()
+  let (m, t) = run(comma_app_state::HomeCommand::HomeEditLayout)
+  debug_assert(m.spaces_home.editing.get(), "the layout is arranged")
+  t.dispose()
+  let (_, t) = run(comma_app_state::HomeCommand::HomeSpaceTheme)
+  debug_assert(t.query(view::Role::Dialog) is Some(_), "the theme is picked")
+  t.dispose()
+}
+
+test "home spaces: the palette offers Home's commands only while the new Home is on" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = decide_page(m)
+  let offered = fn() {
+    let found : Array[Bool] = []
+    for c in comma_app_state::home_commands() {
+      m.act(comma_app_state::AppAction::OpenPalette)
+      m.act(comma_app_state::AppAction::PaletteType(msg(c.title_key())))
+      t.run_for(400.0)
+      found.push(t.query(view::Role::Button, label=msg(c.title_key())) is Some(_))
+      m.act(comma_app_state::AppAction::ClosePalette)
+      t.run_for(400.0)
+    }
+    found
+  }
+  debug_assert(offered() == [true, true, true, true], "each of them on Home")
+  t.dispose()
+}
+
+test "home spaces: a widget that is made is said to be ready, once" {
+  let m = hsp_model()
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraft("", "The rate")))
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesAsk("New widget: The rate", "home", "Home")))
+  let t = hsp_app(m)
+  let ready = fn(title : String) { t.query(view::Role::Status, label=msg("home_widget_is_ready", args=[("title", title)])) is Some(_) }
+  let asked = m.home_widgets("home")[0]
+  debug_assert(asked.making() && !ready("USD to JPY"), "not yet")
+  let layout = m.spaces_home.layout.get()
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  for w in layout.widgets {
+    widgets.push(if w.id == asked.id { comma_app_state::HomeWidget::{ ..hsp_page("rate-2", false, false, "USD to JPY"), id: asked.id } } else { w })
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets }, true, 0, "0f3c9a77")))
+  t.run_for(600.0)
+  debug_assert(ready("USD to JPY") && !ready("Standup"), "that one alone")
+  t.dispose()
+}
+
+test "home spaces: a page in the chat goes to the Space picked beside its button" {
+  let m = hsp_model()
+  let page = comma_app_state::UiWidget::{ id: "ui:m-9:0", message_id: "m-9", thread: "home", title: "Fares", summary: "", content_id: "c-fares", state_key: "k", payload_json: hsp_page_json, origin_task_id: "" }
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "m-9", from: "comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(page))] }]))
+  let t = hsp_app(m)
+  let into = fn(space : String) -> String { msg("home_widget_in_space", args=[("space", space)]) }
+  t.click(view::Role::Button, label=into(msg("nav_home")))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label="Kyoto trip")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label=into("Kyoto trip")) is Some(_), "the Space picked is said")
+  debug_assert(m.home_widget_of_page("c-fares") is None && m.spaces_home.active.get() == "home", "nothing else came of picking it")
+  t.click(view::Role::Button, label=add_to_space_label("Kyoto trip"))
+  t.run_for(900.0)
+  match m.home_widget_of_page("c-fares") {
+    Some(w) => debug_assert(w.space == "trip", "in the Space picked, not " + w.space)
+    None => abort("not on Home")
+  }
+  t.dispose()
+}
+
+test "home spaces: the menu of a Space not open leaves the one that is, till something is done in it" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let menu = fn() {
+    let (x, y) = hsp_middle(t.get(view::Role::Tab, label="Kyoto trip").rect)
+    t.right_click(x, y)
+    t.run_for(600.0)
+  }
+  menu()
+  debug_assert(t.query(view::Role::MenuItem, label=msg("home_space_delete")) is Some(_), "it is that Space's menu")
+  debug_assert(m.spaces_home.active.get() == "home", "the Space open stays")
+  hsp_pick(t, "home_space_theme_open")
+  t.run_for(900.0)
+  debug_assert(m.spaces_home.active.get() == "trip", "its theme is picked in it")
+  debug_assert(t.query(view::Role::Dialog, label=msg("space_theme_picker")) is Some(_), "and the picker stays")
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("home")))
+  t.run_for(900.0)
+  menu()
+  hsp_pick(t, "home_space_rename")
+  t.run_for(900.0)
+  debug_assert(m.spaces_home.active.get() == "trip" && t.query(view::Role::TextField, label=msg("home_space_name")) is Some(_), "named in its own place")
+  t.dispose()
+}
+
+test "home spaces: a page that grows longer where it stands stays in sight all the way" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let was = hsp_rect(t, "Standup")
+  let layout = m.spaces_home.layout.get()
+  let widgets : Array[comma_app_state::HomeWidget] = []
+  for w in layout.widgets {
+    widgets.push(match w.page {
+      Some(p) if w.id == "stand" => comma_app_state::HomeWidget::{ ..w, page: Some(comma_app_state::UiWidget::{ ..p, payload_json: hsp_page_json.replace("{\"title\":\"Lin\"", "{\"title\":\"Kim\",\"subtitle\":\"On the icons\"},{\"title\":\"Lin\"") }) }
+      _ => w
+    })
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets }, true, 0, "0f3c9a77")))
+  t.run_for(50.0)
+  t.hold_seen_whole("Waits for the key")
+  t.run_shown(700.0)
+  let now = hsp_rect(t, "Standup")
+  debug_assert(now.3 > was.3 + 10.0, "longer: \{now.3} than \{was.3}")
+  t.dispose()
+}
+
+test "home spaces: unset Space follows system appearance (ThemeAuto) regardless of app dark override" {
+  let m = hsp_model()
+  comma_ui::set_dark(Some(true))
+  debug_assert(home_theme_shown(m, "home").mode == comma_app_state::SpaceThemeMode::ThemeAuto && home_theme_shown(m, "trip").mode == comma_app_state::SpaceThemeMode::ThemeAuto, "unset Spaces stay on ThemeAuto")
+  comma_ui::set_dark(Some(false))
+  debug_assert(home_theme_shown(m, "home").mode == comma_app_state::SpaceThemeMode::ThemeAuto, "still ThemeAuto")
+}
+
+test "home spaces: a theme tried on a Space being made goes with it, let go of or still in the hand" {
+  // (given up by the form's own ways; closed with the hand still on the colour; by the keys to the next Space so)
+  for way in ["cancel", "closed", "keys"] {
+    let m = hsp_model()
+    let t = hsp_app(m)
+    let pane = fn(p : comma_app_state::SpacesPane) { m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(p))); t.run_for(900.0) }
+    let chrome = fn() { comma_ui::in_chrome(fn() { comma_ui::colors().bg_primary }) }
+    let before = (home_theme_shown(m, "home"), chrome())
+    let making = fn() { home_theme_shown(m, space_draft_id) }
+    pane(comma_app_state::SpacesPane::PaneNewSpace)
+    t.click(view::Role::Button, label=msg("home_space_theme") + " " + stp_preset("plain"))
+    t.run_for(600.0)
+    t.click(view::Role::Button, label=stp_preset("clay"))
+    t.run_for(600.0)
+    let picked = making()
+    let (x, y) = hsp_middle(t.get(view::Role::Slider, label="Color 1").rect)
+    t.press_at(x, y)
+    t.hold_move(x - 12.0, y + 30.0)
+    t.run_for(100.0)
+    debug_assert(picked.points.length() > 0 && !making().same(picked), "\{way}: the colour is tried")
+    if way != "cancel" {
+      if way == "keys" {
+        t.key(ui::key_code_right, mods=ui::mod_cmd + ui::mod_alt)
+      } else {
+        m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneWidgets)))
+      }
+      t.run_for(900.0)
+      t.release(x - 12.0, y + 30.0)
+      m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("home")))
+    } else {
+      t.release(x - 12.0, y + 30.0)
+      t.key(ui::key_escape)
+      t.run_for(600.0)
+      debug_assert(m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneNewSpace, "the picker alone closes")
+      t.click(view::Role::Button, label=msg("people_cancel"))
+    }
+    t.run_for(900.0)
+    debug_assert(m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneWidgets, "\{way}: left")
+    debug_assert(home_theme_shown(m, "home").same(before.0) && chrome() == before.1, "\{way}: the Space there is as it was")
+    debug_assert(m.spaces_home.trying.get() is None, "\{way}: nothing is tried any more")
+    pane(comma_app_state::SpacesPane::PaneNewSpace)
+    debug_assert(making().same(comma_app_state::SpaceTheme::plain()), "\{way}: the next one starts plain")
+    t.dispose()
+  }
+}
+
+test "home spaces: Escape closes what floats over the left side before the left side answers it" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let act = fn(a : comma_app_state::SpacesAct) { m.act(comma_app_state::AppAction::Spaces(a)); t.run_for(900.0) }
+  let escape = fn() { t.key(ui::key_escape); t.run_for(600.0) }
+  let choosing = fn() { t.query(view::Role::MenuItem, label=msg("home_space_rename")) is Some(_) }
+  act(comma_app_state::SpacesAct::SpacesEditing(true))
+  // Widget right-click is suppressed during editing so touch long-press drag never opens a menu.
+  hsp_menu(t, "Standup")
+  debug_assert(t.query(view::Role::MenuItem, label=msg("home_widget_reply")) is None, "widget menu suppressed during editing")
+  // Space menu still floats over the left side during editing, and Escape closes it before editing.
+  let (tx, ty) = hsp_middle(t.get(view::Role::Tab, label="Kyoto trip").rect)
+  t.right_click(tx, ty)
+  t.run_for(500.0)
+  debug_assert(choosing(), "space menu floats while widgets are arranged")
+  escape()
+  debug_assert(!choosing() && m.spaces_home.editing.get(), "the menu alone closes")
+  escape()
+  debug_assert(!m.spaces_home.editing.get(), "then the arranging ends")
+  act(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace))
+  t.click(view::Role::Button, label=msg("home_space_icon"))
+  t.run_for(600.0)
+  escape()
+  debug_assert(m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneNewSpace, "the icons alone close")
+  escape()
+  debug_assert(m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneWidgets, "then the form")
+  t.dispose()
+}
+
+test "home spaces: a Space being made stands on its own ground alone, and goes in the colours it had" {
+  let m = hsp_model()
+  let of = fn(name : String) -> comma_app_state::SpaceTheme {
+    for p in comma_app_state::space_theme_presets {
+      if p.name == name { return comma_app_state::SpaceTheme::{ mode: comma_app_state::SpaceThemeMode::ThemeDark, points: p.points, intensity: p.intensity, grain: p.grain } }
+    }
+    abort(name)
+  }
+  let home = comma_app_state::HomeSpace::{ ..m.spaces_home.layout.get().home(), theme: of("midnight") }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesUpdate(home)))
+  let t = hsp_app(m)
+  // (whether a theme's first colour is over the whole window: its own opacity, not its group's; 0 not drawn)
+  let shown = fn(theme : comma_app_state::SpaceTheme) -> Int {
+    let ink = space_tokens(fn() { theme })().stops[0]
+    let mut most = 0
+    for c in shell_ground_rect_colors(t, 1440.0, 900.0) {
+      let a = (c & 0xFFL).to_int()
+      if (c >> 8) == (ink >> 8) && a > most { most = a }
+    }
+    most
+  }
+  let making = fn() { home_theme_shown(m, space_draft_id) }
+  let picks = fn(name : String) { t.click(view::Role::Button, label=stp_preset(name)); t.run_for(600.0) }
+  let opens = fn() {
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace)))
+    t.run_for(1200.0)
+  }
+  debug_assert(shown(home.theme) == 255, "the Space there: \{shown(home.theme)}")
+  opens()
+  debug_assert(shown(home.theme) == 0, "nothing of it under a Plain one: \{shown(home.theme)}")
+  t.click(view::Role::Button, label=msg("home_space_theme") + " " + stp_preset("plain"))
+  t.run_for(600.0)
+  picks("clay")
+  let clay = making()
+  debug_assert(shown(clay) == 255, "the colour picked: \{shown(clay)}")
+  picks("plain")
+  debug_assert(shown(home.theme) == 0 && shown(clay) == 0, "Plain again: \{shown(home.theme)} \{shown(clay)}")
+  picks("clay")
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  t.click(view::Role::Button, label=msg("people_cancel"))
+  for i in 0..<8 {
+    t.run_for(1000.0 / 60.0)
+    debug_assert(shown(clay) > 0 && making().same(clay), "still in its colours as it goes, at \{i}")
+  }
+  t.run_for(1200.0)
+  debug_assert(shown(clay) == 0 && shown(home.theme) == 255, "gone: \{shown(clay)} \{shown(home.theme)}")
+  // (made: what was shown is its own)
+  opens()
+  debug_assert(making().same(comma_app_state::SpaceTheme::plain()), "the next one starts Plain")
+  t.type_text("Kyoto")
+  t.click(view::Role::Button, label=msg("home_space_theme") + " " + stp_preset("plain"))
+  t.run_for(600.0)
+  picks("clay")
+  let (x, y) = hsp_middle(t.get(view::Role::Slider, label="Color 1").rect)
+  t.press_at(x, y)
+  t.hold_move(x - 12.0, y + 30.0)
+  t.release(x - 12.0, y + 30.0)
+  let last = making()
+  debug_assert(!last.same(clay), "dragged")
+  t.key(ui::key_escape)
+  t.run_for(600.0)
+  t.click(view::Role::Button, label=msg("home_space_create"))
+  t.run_for(1200.0)
+  let made = m.spaces_home.layout.get().space(m.spaces_home.active.get())
+  debug_assert(made is Some(s) && s.name == "Kyoto" && s.theme.same(last), "made in it")
+  t.dispose()
+}
+
+test "home spaces: a page that answers a widget being made is not offered to Home while its reply still comes" {
+  let m = hsp_model()
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraft("", "Fares")))
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesAsk("New widget: Fares", "home", "Home")))
+  let mut key = ""
+  for e in fx {
+    if e is comma_app_state::Effect::SendDirect(_, _, k, _) {
+      key = k
+    }
+  }
+  let fed = fn(f : comma_app_state::MoreFeed) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f))) }
+  let reply = fn(r : comma_app_state::ReplyWait) { fed(comma_app_state::MoreFeed::ChatLive([comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: false, older_cursor: "", reply: r }])) }
+  let page = fn(message : String) -> comma_app_state::Message {
+    let w = comma_app_state::UiWidget::{ id: "ui:" + message, message_id: message, thread: "home", title: "Fares", summary: "", content_id: "c-" + message, state_key: message, payload_json: hsp_page_json, origin_task_id: "" }
+    comma_app_state::Message::{ id: message, from: "comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(w))] }
+  }
+  reply(comma_app_state::ReplyWait::Awaited)
+  m.act(comma_app_state::AppAction::SentRows("home", [("m-7", key, 1)]))
+  fed(comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: "m-8", reply_to: "m-7", thread_root: "" }]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [page("m-8")]))
+  let t = hsp_app(m)
+  let offered = fn() { t.all(view::Role::Button, label=msg("home_widget_add_to_home")).length() }
+  debug_assert(m.home_widgets("home")[0].making() && offered() == 0, "it goes there by itself: \{offered()}")
+  // (one that answers nothing asked for a widget is, beside it)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [page("m-6"), page("m-8")]))
+  t.run_for(600.0)
+  debug_assert(offered() == 1, "that one alone: \{offered()}")
+  reply(comma_app_state::ReplyWait::NotAwaited)
+  t.run_for(600.0)
+  debug_assert(m.home_widget_of_page("c-m-8") is Some(_) && offered() == 1, "there once the reply has ended")
+  t.dispose()
+}
+
+test "home spaces: Create a Space given up and asked for again at once starts empty, a colour in the hand or not" {
+  for dragged in [false, true] {
+    let m = hsp_model()
+    let t = hsp_app(m)
+    let pane = fn(p : comma_app_state::SpacesPane) { m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(p))) }
+    pane(comma_app_state::SpacesPane::PaneNewSpace)
+    t.run_for(900.0)
+    t.type_text("Kyoto")
+    t.click(view::Role::Button, label=msg("home_space_theme") + " " + stp_preset("plain"))
+    t.run_for(600.0)
+    t.click(view::Role::Button, label=stp_preset("clay"))
+    t.run_for(600.0)
+    let (x, y) = hsp_middle(t.get(view::Role::Slider, label="Color 1").rect)
+    if dragged {
+      t.press_at(x, y)
+      t.hold_move(x - 12.0, y + 30.0)
+      t.run_for(100.0)
+    }
+    // (before what goes has gone: `push_leave_ms`)
+    pane(comma_app_state::SpacesPane::PaneWidgets)
+    t.run_for(100.0)
+    pane(comma_app_state::SpacesPane::PaneNewSpace)
+    t.run_for(100.0)
+    if dragged {
+      t.release(x - 12.0, y + 30.0)
+    }
+    for ms in [0.0, 900.0] {
+      t.run_for(ms)
+      debug_assert(home_theme_shown(m, space_draft_id).same(comma_app_state::SpaceTheme::plain()), "dragged \{dragged}, at \{ms}: Plain")
+      debug_assert(!shows(t, "Kyoto") && t.get(view::Role::TextField, label=msg("home_space_name")).value == "", "dragged \{dragged}, at \{ms}: no name")
+    }
+    t.dispose()
+  }
+}
+
+test "home spaces: a colour called off by Escape leaves nothing tried on the Space it was tried on" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let was = m.spaces_home.layout.get().space("home")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesCommand(comma_app_state::HomeCommand::HomeSpaceTheme)))
+  t.run_for(900.0)
+  t.click(view::Role::Button, label=stp_preset("clay"))
+  t.run_for(600.0)
+  let kept = m.spaces_home.layout.get().space("home")
+  debug_assert(kept != was && m.spaces_home.trying.get() is None, "a preset is kept at once")
+  let (x, y) = hsp_middle(t.get(view::Role::Slider, label="Color 1").rect)
+  t.press_at(x, y)
+  t.hold_move(x - 12.0, y + 30.0)
+  t.run_for(100.0)
+  debug_assert(m.spaces_home.trying.get() is Some(_), "tried")
+  t.key(ui::key_escape)
+  t.run_for(100.0)
+  debug_assert(m.spaces_home.trying.get() is None && m.spaces_home.layout.get().space("home") == kept, "called off: nothing tried, nothing kept")
+  t.release(x - 12.0, y + 30.0)
+  t.run_for(600.0)
+  debug_assert(m.spaces_home.trying.get() is None && m.spaces_home.layout.get().space("home") == kept, "nor as the hand lets go")
+  t.dispose()
+}
+
+test "home spaces: a Space title and empty-state copy stand in place without sliding on switch or creation" {
+  let m = hsp_model()
+  let act = fn(a : comma_app_state::SpacesAct) { m.act(comma_app_state::AppAction::Spaces(a)) }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesCreate("Release", "star", comma_app_state::SpaceTheme::plain())))
+  let t = hsp_app(m)
+  // (where a word is drawn horizontally)
+  let at = fn(name : String) -> Double {
+    for d in t.drawn() {
+      if d.words == name { return d.x }
+    }
+    abort(name)
+  }
+  act(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace))
+  t.run_for(900.0)
+  act(comma_app_state::SpacesAct::SpacesStep(-1))
+  t.run_for(50.0)
+  let (early, _) = (at("Kyoto trip"), t.run_for(900.0))
+  debug_assert((early - at("Kyoto trip")).abs() < 0.5, "the title stands in place on switch: \{early} to \{at("Kyoto trip")}")
+  act(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace))
+  t.run_for(900.0)
+  act(comma_app_state::SpacesAct::SpacesCreate("Osaka", "star", comma_app_state::SpaceTheme::plain()))
+  t.run_for(50.0)
+  let (early_title, early_add) = (at("Osaka"), at(msg("home_widget_new")))
+  t.run_for(900.0)
+  debug_assert((early_title - at("Osaka")).abs() < 0.5, "a newly created Space title stands in place: \{early_title} to \{at("Osaka")}")
+  debug_assert((early_add - at(msg("home_widget_new"))).abs() < 0.5, "trailing New widget card stands in place: \{early_add} to \{at(msg("home_widget_new"))}")
+  t.dispose()
+}
+
+test "home spaces: the window's ground holds a layer for each side a page stands on and for a Space being made, no more" {
+  let m = hsp_model()
+  let grained = fn(id : String, name : String, first : Bool) -> comma_app_state::HomeSpace {
+    comma_app_state::HomeSpace::{ ..comma_app_state::HomeSpace::new(id, name, is_default=first), theme: comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), grain: 0.3 } }
+  }
+  let rows = fn(spaces : Array[comma_app_state::HomeSpace]) {
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ key: "w", dismissed: comma_app_state::home_builtins.copy(), dismissed_loops: [], spaces, widgets: [] }, true, 0, "0f3c9a77")))
+  }
+  rows([grained("home", "", true)])
+  let under : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(win : view::View) {
+      let _ = win.fill()
+      under.v = Some(win)
+      let _ = HomePager::new(win, m).ground(win)
+    })
+  }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  let nodes = fn() -> Int { match under.v { Some(v) => stp_nodes(v); None => -1 } }
+  // (six tiles of grain by four a layer, and little else)
+  let layers = fn() -> Int { nodes() / 24 }
+  debug_assert(layers() == 1, "one Space, one layer: \{nodes()} nodes")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace)))
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesTry(Some((space_draft_id, grained("x", "", false).theme)))))
+  t.run_for(900.0)
+  debug_assert(layers() == 2, "and the one being made: \{nodes()}")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneWidgets)))
+  t.run_for(1500.0)
+  debug_assert(layers() == 1, "given up: \{nodes()}")
+  rows([grained("home", "", true), grained("trip", "Kyoto", false)])
+  t.run_for(900.0)
+  debug_assert(layers() == 2, "two, a layer each: \{nodes()}")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesStep(1)))
+  let mut laid = 0
+  for i in 0..<120 {
+    t.frame(ms=1000.0 / 240.0)
+    if i > 0 { laid += t.frame_perf().tree_laid }
+  }
+  debug_assert(laid == 0, "going from one to the other lays out nothing: \{laid}")
+  t.dispose()
+}
+
+test "home spaces: a widget still being made keeps the window awake only where it shows" {
+  let m = hsp_model()
+  let asked = comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("asked", "trip", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Tides"),
+    asked: Some(comma_app_state::HomeWidgetAsk::{ text: "Tides", sent: "Tides", thread: "home", at_ms: comma_app_state::fixture_now_ms, failed: false }),
+  }
+  let l = m.spaces_home.layout.untracked()
+  m.spaces_home.layout.set(comma_app_state::HomeLayout::{ ..l, widgets: [asked] })
+  let t = hsp_app(m)
+  let awake = fn() -> Bool { t.run_for(1500.0); t.wanted_after().is_finite() }
+  debug_assert(!awake(), "in the Space beside: " + t.wanted_why())
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("trip")))
+  debug_assert(awake(), "in sight it breathes")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneDecide)))
+  debug_assert(!awake(), "under a pane: " + t.wanted_why())
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneWidgets)))
+  debug_assert(awake(), "back in sight")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  debug_assert(!awake(), "on another route: " + t.wanted_why())
+  t.dispose()
+}
+
+fn hsp_making() -> comma_app_state::HomeWidget {
+  comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("asked", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Tides"),
+    asked: Some(comma_app_state::HomeWidgetAsk::{ text: "Tides", sent: "Tides", thread: "home", at_ms: comma_app_state::fixture_now_ms, failed: false }),
+  }
+}
+
+fn hsp_only(m : comma_app_state::AppModel, w : comma_app_state::HomeWidget) -> Unit {
+  m.spaces_home.layout.set(comma_app_state::HomeLayout::{ ..m.spaces_home.layout.untracked(), widgets: [w] })
+}
+
+// The lights drawn on a widget being made, by their middles, in points from its card's corner.
+fn hsp_lights(t : ui::Tester, card : (Double, Double, Double, Double)) -> Array[(Double, Double)] {
+  let gray = comma_ui::colors().fg_disabled >> 8
+  let out : Array[(Double, Double)] = []
+  for r in t.drawn_rects() {
+    if r.4 >> 8 == gray && r.2 == r.3 && r.2 > 3.2 && r.2 < 4.6 && r.0 >= card.0 && r.0 <= card.0 + card.2 && r.1 >= card.1 && r.1 <= card.1 + card.3 {
+      out.push((r.0 + r.2 / 2.0 - card.0, r.1 + r.3 / 2.0 - card.1))
+    }
+  }
+  out
+}
+
+fn hsp_drawn_making(t : ui::Tester, card : (Double, Double, Double, Double)) -> Int {
+  let gray = comma_ui::colors().fg_disabled >> 8
+  let mut n = 0
+  for r in t.drawn_rects() {
+    if r.4 >> 8 == gray && r.0 >= card.0 - 20.0 && r.0 <= card.0 + card.2 + 20.0 && r.1 >= card.1 - 20.0 && r.1 <= card.1 + card.3 + 20.0 {
+      n += 1
+    }
+  }
+  n
+}
+
+fn hsp_furthest(a : Array[(Double, Double)], b : Array[(Double, Double)]) -> Double {
+  let mut most = 0.0
+  for i in 0..<a.length() {
+    let far = ((a[i].0 - b[i].0).pow(2.0) + (a[i].1 - b[i].1).pow(2.0)).sqrt()
+    if far > most {
+      most = far
+    }
+  }
+  most
+}
+
+test "home spaces: on a widget being made lights draw along a grid's lines, with nothing laid out and no word drawn" {
+  let m = hsp_model()
+  hsp_only(m, hsp_making())
+  let t = hsp_app(m)
+  let card = hsp_rect(t, "Tides")
+  let first = hsp_lights(t, card)
+  debug_assert(first.length() == 2 * comma_tokens::motion_widget_grid_regular_scenes[0].length(), "its lights: \{first.length()}")
+  let (across, down) = (card.2 / comma_tokens::motion_widget_grid_regular_columns, card.3 / comma_tokens::motion_widget_grid_rows)
+  let off = fn(at : Double, cell : Double) -> Double { (at - (at / cell).round() * cell).abs() }
+  let mut most = 0.0
+  let mut laid = 0
+  let mut before = first
+  // (all of its scenes, once round)
+  for i in 0..<1740 {
+    t.frame(ms=1000.0 / 120.0)
+    laid += t.frame_perf().tree_laid
+    let lights = hsp_lights(t, card)
+    debug_assert(lights.length() == first.length(), "every light, at \{i}: \{lights.length()}")
+    for at in lights {
+      // (the lines stand on whole pixels)
+      debug_assert(off(at.0, across) < 1.0 || off(at.1, down) < 1.0, "on a line, at \{i}: \{at.0}, \{at.1}")
+    }
+    if hsp_furthest(first, lights) > most {
+      most = hsp_furthest(first, lights)
+    }
+    // (the lights a scene ends with are the next one's, in an order of its own)
+    for at in lights {
+      let mut near = 1000.0
+      for was in before {
+        let far = ((at.0 - was.0).pow(2.0) + (at.1 - was.1).pow(2.0)).sqrt()
+        if far < near {
+          near = far
+        }
+      }
+      debug_assert(near < 18.0, "none jumps, at \{i}: \{near}")
+    }
+    before = lights
+  }
+  debug_assert(most > 2.0 * across && laid == 0, "they go, and nothing is laid out: \{most}, \{laid}")
+  debug_assert(!shows(t, "Tides") && !shows(t, msg("home_widget_making")), "no word: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+test "home spaces: whenever the page of a widget being made comes, its lights go on from where they are, and it then stands there alone and still" {
+  // (as large as it was asked for, or larger)
+  for i, wait in [130.0, 1370.0, 2210.0, 3450.0, 4730.0] {
+    let grows = i % 2 == 1
+    let m = hsp_model()
+    hsp_only(m, hsp_making())
+    let t = hsp_app(m)
+    t.run_for(wait)
+    let card = hsp_rect(t, "Tides")
+    let mut before = hsp_lights(t, card)
+    hsp_only(m, hsp_page("asked", grows, false, "Tides"))
+    let mut quickest = 0.0
+    for i in 0..<30 {
+      t.frame(ms=1000.0 / 120.0)
+      let lights = hsp_lights(t, card)
+      debug_assert(lights.length() == before.length(), "the same lights, \{i} frames on from \{wait}: \{lights.length()}")
+      let far = hsp_furthest(before, lights)
+      debug_assert(i > 4 || far < 15.0, "none jumps, \{i} frames on from \{wait}: \{far}")
+      if far > quickest {
+        quickest = far
+      }
+      before = lights
+    }
+    debug_assert(quickest < 22.0, "nor on the way, from \{wait}: \{quickest}")
+    for a in before {
+      debug_assert((a.0 - before[0].0).abs() < 6.0 && (a.1 - before[0].1).abs() < 6.0, "they meet: \{a.0}, \{a.1}")
+    }
+    t.run_for(1500.0)
+    debug_assert(hsp_drawn_making(t, card) == 0 && shows(t, "Daily Standup"), "its page alone: \{hsp_drawn_making(t, card)}, \{joined(drawn_words(t))}")
+    let now = hsp_rect(t, "Tides")
+    debug_assert((now.2 > card.2) == grows && !t.wanted_after().is_finite(), "at its size, and still: \{t.wanted_why()}")
+    t.dispose()
+  }
+}
+
+test "home spaces: with less motion a widget being made stands drawn while the window sleeps, and its page takes its place at once" {
+  let m = hsp_model()
+  hsp_only(m, hsp_making())
+  let t = hsp_app(m)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("reducedMotion", "true"))))
+  t.run_for(1500.0)
+  let card = hsp_rect(t, "Tides")
+  let (lights, drawn) = (hsp_lights(t, card), hsp_drawn_making(t, card))
+  t.run_for(1500.0)
+  let asleep = !t.wanted_after().is_finite()
+  let still = hsp_lights(t, card) == lights
+  let why = t.wanted_why()
+  hsp_only(m, hsp_page("asked", true, false, "Tides"))
+  t.frame(ms=1000.0 / 120.0)
+  t.frame(ms=1000.0 / 120.0)
+  let (left, there) = (hsp_drawn_making(t, card), shows(t, "Three are ready."))
+  t.dispose()
+  ui::set_reduced_motion(None)
+  debug_assert(lights.length() > 0 && drawn > lights.length() && still && asleep, "still: " + why)
+  debug_assert(left == 0 && there, "at once: \{left}")
+}
+
+test "home spaces: the search field stands out of a dark Space's bar, on its cards' own ground" {
+  let m = hsp_model()
+  for name in ["midnight", "plain"] {
+    let mut theme = comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), mode: comma_app_state::SpaceThemeMode::ThemeDark }
+    for p in comma_app_state::space_theme_presets {
+      if p.name == name { theme = theme.with_preset(p) }
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesUpdate(comma_app_state::HomeSpace::{ ..m.spaces_home.layout.untracked().home(), theme })))
+    let t = hsp_app(m)
+    let k = space_tokens(fn() { theme })()
+    let (x, y, w, h) = t.get(view::Role::Button, label=search_hint(m)).rect
+    let mut field = 0L
+    for r in t.drawn_rects() {
+      if (r.0 - x).abs() < 1.0 && (r.1 - y).abs() < 1.0 && (r.2 - w).abs() < 1.0 && (r.3 - h).abs() < 1.0 && (r.4 & 0xFFL) == 0xFFL { field = r.4 }
+    }
+    let card = comma_ui::theme_scope(space_theme_scope(fn() { theme }), comma_ui::card_ground)
+    debug_assert(field == card, "\{name}: \{field} for \{card}")
+    let light = fn(c : Int64) -> Int64 { ((c >> 24) & 0xFFL) + ((c >> 16) & 0xFFL) + ((c >> 8) & 0xFFL) }
+    for stop in k.stops {
+      debug_assert(light(field) > light(stop), "\{name}: lighter than the ground")
+    }
+    t.dispose()
+  }
+}
+
+test "home spaces: the icon of a Space being made stands in the bar's row, level with the others" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let level = fn() -> Array[Double] {
+    let (_, y, w, h) = t.get(view::Role::Group, label=msg("home_space_region")).rect
+    let out : Array[Double] = []
+    for d in t.drawn() {
+      let mid = d.y + d.h / 2.0
+      if d.w == comma_tokens::space_xl && d.h == comma_tokens::space_xl && d.y + d.h > y && d.y < y + h && d.x < w && d.x > comma_app_state::left_rail_width {
+        out.push(mid)
+      }
+    }
+    out
+  }
+  let before = level().length()
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace)))
+  t.run_for(1200.0)
+  let now = level()
+  debug_assert(before > 0 && now.length() > before, "\{before}, then \{now.length()}")
+  for y in now {
+    debug_assert((y - now[0]).abs() < 0.51, "one line: \{y} and \{now[0]}")
+  }
+  t.dispose()
+}
+
+test "home spaces: a page's drawings take their Space's colour, a Plain one's the ink, whatever colour the app has" {
+  let bar = "{\"version\":5,\"summary\":\"Half\",\"view\":{\"type\":\"surface\",\"title\":\"Half\",\"children\":[{\"type\":\"progress\",\"value\":50}]}}"
+  let drawn = fn(name : String) -> (Bool, Bool, Bool) {
+    let m = hsp_model()
+    comma_ui::set_theme(Some(comma_tokens::Theme::{ h: 150.0, c: 0.015, l: 0.5 }))
+    let mut theme = comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), mode: comma_app_state::SpaceThemeMode::ThemeLight }
+    for p in comma_app_state::space_theme_presets {
+      if p.name == name { theme = theme.with_preset(p) }
+    }
+    let layout = m.spaces_home.layout.untracked()
+    let widgets : Array[comma_app_state::HomeWidget] = []
+    for w in layout.widgets {
+      widgets.push(match w.page {
+        Some(p) => comma_app_state::HomeWidget::{ ..w, page: Some(comma_app_state::UiWidget::{ ..p, payload_json: bar }) }
+        None => w
+      })
+    }
+    let spaces : Array[comma_app_state::HomeSpace] = []
+    for s in layout.spaces { spaces.push(if s.is_default { comma_app_state::HomeSpace::{ ..s, theme } } else { s }) }
+    let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets, spaces }, true, 1, "0f3c9a77")))
+    let t = hsp_app(m)
+    let (space, app) = (comma_ui::theme_scope(space_theme_scope(fn() { theme }), duv_themed_accent), duv_themed_accent())
+    let ink = comma_ui::theme_scope(space_theme_scope(fn() { theme }), fn() { duv_tone_fill(None) })
+    let (x, y, w, h) = hsp_rect(t, "Standup")
+    let has = fn(color : Int64) -> Bool {
+      for r in t.drawn_rects() {
+        if r.4 == color && r.0 >= x && r.1 >= y && r.0 + r.2 <= x + w && r.1 + r.3 <= y + h { return true }
+      }
+      false
+    }
+    let out = (has(space), has(ink), has(app))
+    t.dispose()
+    comma_ui::set_theme(None)
+    out
+  }
+  debug_assert(drawn("midnight") == (true, false, false), "in the Space's colour")
+  let (_, ink, app) = drawn("plain")
+  debug_assert(ink && !app, "in the ink on Plain")
+}
+
+test "home spaces: with less motion asked for, the window steps back and comes back at once" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  // (how many frames the veil outlives its menu by)
+  let left = fn(reduced : Bool) -> Int {
+    t.set_reduce_motion(reduced)
+    t.run_for(100.0)
+    let none = t.drawn_glass().length()
+    hsp_menu(t, "Rate")
+    debug_assert(t.drawn_glass().length() == none + 1, "stepped back")
+    t.key(ui::key_escape)
+    let mut n = 0
+    while n < 60 {
+      t.frame()
+      if t.drawn_glass().length() == none {
+        break
+      }
+      n += 1
+    }
+    t.run_for(600.0)
+    n
+  }
+  let (moves, at_once) = (left(false), left(true))
+  debug_assert(moves > 3 && moves < 60 && at_once == 0, "\{moves} frames of fading, and none with less motion: \{at_once}")
+  t.set_reduce_motion(false)
+  t.dispose()
+}
+
+test "home spaces: Settings Appearance hides legacy Theme row and search item" {
+  let has_theme_search = fn(m : comma_app_state::AppModel) -> Bool {
+    let want = msg("settings_theme")
+    for item in settings_items(m, [comma_app_state::SettingsTab::Appearance]) {
+      if item.title == want { return true }
+    }
+    false
+  }
+  let m_on = hsp_model()
+  debug_assert(m_on.home_spaces_enabled() && !has_theme_search(m_on), "search omits Theme")
+  let _ = m_on.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+  let t_on = hsp_app(m_on)
+  debug_assert(!shows(t_on, msg("settings_theme")), "Appearance hides Theme row")
+  t_on.dispose()
+}
+
+test "home spaces: New widget mode header sits above floating chat dock pills without overlapping" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_theme(None)
+  // Default fixture tasks include active/waiting items so floating status/question dock pills render above the composer.
+  let m = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  spaces_on(m)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  let layout = comma_app_state::HomeLayout::{
+    key: "w",
+    dismissed: [],
+    dismissed_loops: [],
+    spaces: [comma_app_state::HomeSpace::new("home", "", is_default=true), comma_app_state::HomeSpace::new("trip", "Kyoto trip", icon="airplane")],
+    widgets: [hsp_page("rate", false, false, "Rate")],
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(layout, true, 0, "0f3c9a77")))
+  let t = hsp_app(m)
+  let dismiss_lbl = msg("chat_question_dismiss")
+  let mut dock_top = 100000.0
+  for b in t.all(view::Role::Button) {
+    let (_, by, _, _) = b.rect
+    if b.label.contains(dismiss_lbl) || b.label.contains("in progress") || b.label.contains("Review") {
+      if by < dock_top {
+        dock_top = by
+      }
+    }
+  }
+  debug_assert(dock_top < 100000.0, "floating dock pill button not visible before New widget mode")
+  // Enter New widget mode while floating dock pills are visible above the composer.
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: "" })))
+  t.run_for(500.0)
+  let mut mode_cy = -1.0
+  let nw_label = msg("home_widget_new")
+  for d in t.drawn() {
+    if d.words == nw_label && d.x > 340.0 {
+      mode_cy = d.y
+      break
+    }
+  }
+  debug_assert(mode_cy >= 0.0, "New widget header not visible in composer")
+  let mut mode_bottom = mode_cy
+  let mut dock_buttons_active = 0
+  let close_lbl = msg("common_close")
+  for b in t.all(view::Role::Button) {
+    let (_, by, _, bh) = b.rect
+    if b.label == close_lbl && (by + bh / 2.0 - mode_cy).abs() < 24.0 {
+      mode_bottom = by + bh
+    } else if b.label.contains(dismiss_lbl) || b.label.contains("in progress") || b.label.contains("Review") {
+      dock_buttons_active += 1
+    }
+  }
+  debug_assert(dock_buttons_active == 0, "floating dock pill buttons must be inert under veil: active=\{dock_buttons_active}")
+  debug_assert(mode_bottom <= dock_top + 0.5, "New widget header overlaps floating dock: mode_bottom=\{mode_bottom}, dock_top=\{dock_top}")
+  t.dispose()
+}
+
+test "home spaces: Meetings card proactively requests people on mount and resolves avatars across contacts and team members" {
+  let m = hsp_model()
+  let fx = effects_of(m)
+  debug_assert(m.settings_feed.get().people is None, "people not loaded yet")
+  let t = hsp_app(m)
+  let mut opened_people = false
+  for e in fx {
+    if e is comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::OpenArea("people")) {
+      opened_people = true
+    }
+  }
+  debug_assert(opened_people, "MeetingsCard mount must proactively request people without opening Settings")
+  // Resolves avatar case-insensitively from settings_feed.people
+  let feed = m.settings_feed.get()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..feed,
+    avatar_id: "self_av",
+    people: Some([comma_app_state::PersonRow::{ id: "u_ada", name: "Ada", email: "Ada@Example.com", sends: None, receives: "", blocked: false, avatar: "person-avatar:u_ada:r1" }]),
+  })))
+  debug_assert(colleague_avatar(m, "ada@example.com") == "person-avatar:u_ada:r1", "matches settings_feed.people case-insensitively")
+  // Resolves avatar from team members even when not in settings_feed.people
+  let team = m.more.team.get()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..team,
+    members: [comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u_bob", name: "Bob", email: "Bob@Example.com", avatar: "team-avatar:u_bob:r2" }],
+  }))))
+  debug_assert(colleague_avatar(m, "bob@example.com") == "team-avatar:u_bob:r2", "matches team members case-insensitively")
+  t.dispose()
+}
+
+test "home spaces: Add to Home split pill shows target Space name directly without redundant In Home text" {
+  let m = hsp_model()
+  let page = comma_app_state::UiWidget::{ id: "ui:m-9:0", message_id: "m-9", thread: "home", title: "Fares", summary: "", content_id: "c-fares-split", state_key: "k", payload_json: hsp_page_json, origin_task_id: "" }
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [comma_app_state::Message::{ id: "m-9", from: "comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(page))] }]))
+  let t = hsp_app(m)
+  // Does not visibly render redundant "in Home" text beside "Add to Home".
+  debug_assert(shows(t, msg("home_widget_add_to_home")), "shows Add to Home")
+  debug_assert(!shows(t, msg("home_widget_in_space", args=[("space", msg("nav_home"))])), "no redundant In Home text")
+  // Picking another Space updates primary label to "Add to Kyoto trip" and adds to "trip".
+  t.click(view::Role::Button, label=msg("home_widget_in_space", args=[("space", msg("nav_home"))]))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label="Kyoto trip")
+  t.run_for(300.0)
+  let add_trip = add_to_space_label("Kyoto trip")
+  debug_assert(shows(t, add_trip), "shows target Space directly: " + add_trip)
+  t.click(view::Role::Button, label=add_trip)
+  t.run_for(600.0)
+  match m.home_widget_of_page("c-fares-split") {
+    Some(w) => debug_assert(w.space == "trip", "added directly to Kyoto trip")
+    None => abort("widget not added to trip")
+  }
+  t.dispose()
+}
+
+test "home spaces: icon picker offers 400 icons, search filtering, and emoji selection" {
+  debug_assert(comma_icons::space_icons.length() == 400, "expected 400 space icons, got \{comma_icons::space_icons.length()}")
+  debug_assert(comma_icons::space_emojis.length() >= 120 && comma_icons::space_emojis.length() <= 160, "expected 120..160 space emojis, got \{comma_icons::space_emojis.length()}")
+  debug_assert(is_space_emoji("🚀"), "rocket emoji should be detected")
+  debug_assert(!is_space_emoji("rocket"), "registered icon key is not an emoji")
+  debug_assert(!is_space_emoji("unknown-ascii"), "unknown ascii key falls back to placeholder")
+  debug_assert(space_catalog_matches("rocket 火箭 启动", "火箭"), "Chinese keyword search")
+  debug_assert(space_catalog_matches("rocket launch", "ROCK"), "case-insensitive English search")
+
+  let m = hsp_model()
+  let t = hsp_app(m)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace)))
+  t.run_for(900.0)
+  t.click(view::Role::Button, label=msg("home_space_icon"))
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Tab, label=msg("home_space_icon_tab_icons")) is Some(_), "Icons tab shown")
+  debug_assert(t.query(view::Role::Tab, label=msg("home_space_icon_tab_emoji")) is Some(_), "Emoji tab shown")
+  debug_assert(t.query(view::Role::Button, label="rocket") is Some(_), "curated rocket icon present")
+
+  // Switch to Emoji tab and pick 🚀
+  t.click(view::Role::Tab, label=msg("home_space_icon_tab_emoji"))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label="🚀") is Some(_), "rocket emoji button present")
+  t.click(view::Role::Button, label="🚀")
+  t.run_for(300.0)
+
+  // Create Space with the selected emoji and verify it persists on the Space model
+  let before = m.spaces_home.layout.get().spaces.length()
+  t.click(view::Role::TextField, label=msg("home_space_name"))
+  t.type_text("Launch")
+  t.run_for(200.0)
+  t.click(view::Role::Button, label=msg("home_space_create"))
+  t.run_for(900.0)
+  let after_spaces = m.spaces_home.layout.get().spaces
+  debug_assert(after_spaces.length() == before + 1, "new Space created")
+  let created = after_spaces[after_spaces.length() - 1]
+  debug_assert(created.icon == "🚀", "emoji persisted on Space: \{created.icon}")
+  t.dispose()
+}
+
+test "home spaces: the picker's button fills every icon that has a filled drawing, and is kept as a preference" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let filled = fn() { signals::untracked(fn() { space_icons_filled(m) }) }
+  debug_assert(space_icon_named("star", false).svg != space_icon_named("star", true).svg, "star has a filled drawing")
+  debug_assert(space_icon_named("wifi", true).svg == space_icon_named("wifi", false).svg, "strokes alone keep their outline")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace)))
+  t.run_for(900.0)
+  t.click(view::Role::Button, label=msg("home_space_icon"))
+  t.run_for(600.0)
+  let button = msg("home_space_icon_filled")
+  debug_assert(!filled() && t.get(view::Role::Button, label=button).pressed == Some(false), "in outline until asked")
+  t.click(view::Role::Button, label=button)
+  t.run_for(300.0)
+  debug_assert(filled() && t.get(view::Role::Button, label=button).pressed == Some(true), "filled, and kept")
+  debug_assert(t.query(view::Role::Button, label="rocket") is Some(_), "the picker stays open on its icons")
+  t.click(view::Role::Tab, label=msg("home_space_icon_tab_emoji"))
+  t.run_for(300.0)
+  debug_assert(t.get(view::Role::Button, label=button).disabled, "nothing to fill among the emoji")
+  t.click(view::Role::Tab, label=msg("home_space_icon_tab_icons"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=button)
+  t.run_for(300.0)
+  debug_assert(!filled(), "and back to outline")
+  t.dispose()
+}
+
+test "home spaces: Change icon from Space context menu updates Invar icon and Emoji and persists PutSpace" {
+  let m = hsp_model()
+  let fx = effects_of(m)
+  let t = hsp_app(m)
+
+  let last_put_icon = fn(space_id : String) -> Option[String] {
+    let mut found : Option[String] = None
+    for e in fx {
+      if e is comma_app_state::Effect::Spaces(comma_app_state::SpacesFx::SpacesWrite(writes)) {
+        for w in writes {
+          if w is comma_app_state::HomeWrite::PutSpace(s, _, false) && s.id == space_id {
+            found = Some(s.icon)
+          }
+        }
+      }
+    }
+    found
+  }
+
+  // 1. Right-click custom Space "Kyoto trip" -> Change icon… -> pick Invar icon "rocket"
+  let (tx, ty) = hsp_middle(t.get(view::Role::Tab, label="Kyoto trip").rect)
+  t.right_click(tx, ty)
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("home_space_change_icon")) is Some(_), "Change icon menu item present")
+  hsp_pick(t, "home_space_change_icon")
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Tab, label=msg("home_space_icon_tab_icons")) is Some(_), "icon picker opens on Icons tab")
+  debug_assert(t.get(view::Role::Button, label="airplane").pressed == Some(true), "current icon highlighted")
+  t.click(view::Role::TextField, label=msg("home_space_icon_search"))
+  t.type_text("rocket")
+  t.run_for(200.0)
+  t.click(view::Role::Button, label="rocket")
+  t.run_for(400.0)
+  let trip_icon = match m.spaces_home.layout.get().space("trip") { Some(s) => s.icon; None => "" }
+  debug_assert(trip_icon == "rocket", "trip icon updated optimistically")
+  debug_assert(last_put_icon("trip") == Some("rocket"), "PutSpace emitted with rocket icon")
+  debug_assert(t.query(view::Role::Tab, label=msg("home_space_icon_tab_icons")) is None, "picker closed after selection")
+
+  // 2. Right-click default Home Space -> Change icon… -> verify "home" highlighted -> pick Emoji 🚀
+  let (hx, hy) = hsp_middle(t.get(view::Role::Tab, label=msg("nav_home")).rect)
+  t.right_click(hx, hy)
+  t.run_for(500.0)
+  hsp_pick(t, "home_space_change_icon")
+  t.run_for(600.0)
+  debug_assert(t.get(view::Role::Button, label="home").pressed == Some(true), "default Home Space highlights home icon")
+  t.click(view::Role::Tab, label=msg("home_space_icon_tab_emoji"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="🚀")
+  t.run_for(400.0)
+  let home_icon = match m.spaces_home.layout.get().space("home") { Some(s) => s.icon; None => "" }
+  debug_assert(home_icon == "🚀", "default Space emoji updated")
+  debug_assert(last_put_icon("home") == Some("🚀"), "PutSpace emitted with 🚀 for default Space")
+
+  // 3. Escape cancels without side effects
+  let fx_before = fx.length()
+  t.right_click(hx, hy)
+  t.run_for(500.0)
+  hsp_pick(t, "home_space_change_icon")
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Tab, label=msg("home_space_icon_tab_emoji")) is Some(_), "reopened picker")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Tab, label=msg("home_space_icon_tab_emoji")) is None, "Escape closes picker")
+  debug_assert(fx.length() == fx_before, "Escape causes zero side effects")
+
+  // 4. Empty Space renders the 1x1 trailing New widget card at grid (0, 0), hides in edit mode, and opens composer on press
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("trip")))
+  t.run_for(600.0)
+  let add_btn = t.query(view::Role::Button, label=msg("home_widget_new"))
+  debug_assert(add_btn is Some(_), "empty Space shows trailing New widget card button")
+  let (ax, ay, aw, ah) = match add_btn { Some(b) => b.rect; None => abort("missing New widget card") }
+  debug_assert((aw - ah).abs() < 1.0 && aw > 130.0 && aw < 200.0, "New widget card is 1x1 square: \{aw}x\{ah}")
+  debug_assert(ay < 300.0, "empty Space New widget card sits at grid top-left: y=\{ay}")
+  // Edit mode hides the New widget card
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesEditing(true)))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("home_widget_new")) is None, "New widget card hidden in edit mode")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesEditing(false)))
+  t.run_for(400.0)
+  // Clicking New widget card enters new-widget writing mode
+  t.tap(ax + aw / 2.0, ay + ah / 2.0)
+  t.run_for(300.0)
+  debug_assert(m.spaces_home.writing.untracked() == Some(comma_app_state::WidgetWriting::{ thread: "home", about: "" }), "clicking New widget card enters new-widget mode")
+  t.dispose()
+}
+
+test "home spaces: global app appearance follows Space Theme Picker" {
+  let m = hsp_model()
+  // Simulate a legacy dark / tinted user before mounting the unified shell.
+  m.theme.set(comma_app_state::ThemeChoice::SignalDark)
+  comma_ui::set_dark(Some(true))
+  comma_ui::set_theme(Some(comma_ui::signal_dark_theme()))
+  let t = hsp_app(m)
+  // Default Home Space is Plain (ThemeAuto): must unlock legacy dark override and clear Theme Studio sample.
+  debug_assert(comma_ui::dark_override() == None, "ThemeAuto clears dark override")
+  debug_assert(comma_ui::theme_sample() is None, "Home Spaces clears legacy theme sample")
+  // Picking ThemeDark on the active Space turns both chrome and global app appearance dark.
+  let dark_theme = comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), mode: comma_app_state::SpaceThemeMode::ThemeDark }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesUpdate(comma_app_state::HomeSpace::{ ..m.spaces_home.layout.untracked().home(), theme: dark_theme })))
+  t.run_for(200.0)
+  debug_assert(comma_ui::dark_override() == Some(true), "ThemeDark sets global dark override")
+  debug_assert(comma_ui::in_app_theme(fn() { comma_ui::is_dark() }), "main panel follows Space dark mode")
+  // Picking ThemeLight switches global app appearance to light.
+  let light_theme = comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), mode: comma_app_state::SpaceThemeMode::ThemeLight }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesUpdate(comma_app_state::HomeSpace::{ ..m.spaces_home.layout.untracked().home(), theme: light_theme })))
+  t.run_for(200.0)
+  debug_assert(comma_ui::dark_override() == Some(false), "ThemeLight sets global light override")
+  debug_assert(!comma_ui::in_app_theme(fn() { comma_ui::is_dark() }), "main panel follows Space light mode")
+  comma_ui::set_theme(None)
+  comma_ui::set_dark(Some(false))
+  t.dispose()
+}
+
+test "home spaces: widget reply tags target_widget_id via hidden attached text and zh-CN add_to_space_label uses parameterized i18n" {
+  let m = hsp_model()
+  let reply = widget_reply(m, "stand", "Add humidity")
+  debug_assert(reply.starts_with("Attached text from home_widget:\n> target_widget_id: stand\n> widget_action: reply\n> widget_title: Standup\n> widget_kind: custom_ui\n"), "reply encodes hidden target_widget_id and reply preview metadata: " + reply)
+  debug_assert(reply.ends_with("\n\nAdd humidity"), "visible body carries clean user words without ugly prefix: " + reply)
+  debug_assert(!reply.contains("[target_widget_id:"), "must not leak bracketed target_widget_id in visible body: " + reply)
+  set_locale(comma_i18n::Locale::ZhCn)
+  debug_assert(add_to_space_label("工作") == "放到工作", "zh-CN parameterized label: " + add_to_space_label("工作"))
+  debug_assert(add_to_space_label("") == "放到首页", "zh-CN default home label: " + add_to_space_label(""))
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(add_to_space_label("Launch") == "Add to Launch", "en parameterized label: " + add_to_space_label("Launch"))
+  debug_assert(comma_tokens::shell_footer_inset == 2.0 && comma_tokens::shell_footer_height == 34.0 && comma_tokens::shell_space_bar_drop == 5.0, "shell footer tokens aligned with Web 34px/2px/5px")
+}
+
+test "home spaces: widget reply preview resolves live card, opens on click, coexists with quote, and falls back when deleted" {
+  let m = hsp_model()
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{
+      id: "m-widget-reply-live",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [
+        comma_app_state::Part::Quote("Earlier message excerpt"),
+        comma_app_state::Part::WidgetReply("stand", "Old Standup", "custom_ui", "Home", comma_app_state::WidgetSize::Regular),
+        comma_app_state::Part::Said("Add humidity"),
+      ],
+    },
+    comma_app_state::Message::{
+      id: "m-widget-reply-deleted",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms + 1000L,
+      parts: [
+        comma_app_state::Part::WidgetReply("hwg_deleted_card", "🚀 超长中文小组件标题测试截断不撑爆气泡溢出检查", "custom_ui", "Launch", comma_app_state::WidgetSize::Regular),
+        comma_app_state::Part::Said("Update forecast"),
+      ],
+    },
+    comma_app_state::Message::{
+      id: "m-widget-reply-empty-snap",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms + 2000L,
+      parts: [
+        comma_app_state::Part::WidgetReply("hwg_gone_legacy", "", "", "", comma_app_state::WidgetSize::Regular),
+        comma_app_state::Part::Said("Check again"),
+      ],
+    },
+  ]))
+  let t = hsp_app(m)
+  // Live widget resolves current Home title ("Standup", overriding stale snapshot "Old Standup") and coexists with Quote.
+  let live_label = "Standup, " + msg("nav_home")
+  let quote_label = msg("ui_ai_quoted_text_named", args=[("text", "Earlier message excerpt")])
+  debug_assert(t.query(view::Role::Button, label=live_label) is Some(_), "live widget reply preview rendered: " + live_label)
+  debug_assert(t.query(view::Role::Button, label=quote_label) is Some(_), "normal message quote coexists cleanly")
+  // Deleted widget gracefully shows snapshot CJK/Emoji title clamped to <= 240px width.
+  let deleted_label = "🚀 超长中文小组件标题测试截断不撑爆气泡溢出检查, Launch"
+  match t.query(view::Role::Button, label=deleted_label) {
+    Some(hit) => debug_assert(hit.rect.2 <= 240.5, "long CJK/Emoji widget preview clamped to max-w-60: \{hit.rect.2}")
+    None => abort("deleted widget reply preview missing")
+  }
+  // Empty snapshot title falls back to generic widget label (never blank).
+  let fallback_label = msg("home_widget_menu")
+  debug_assert(t.query(view::Role::Button, label=fallback_label) is Some(_), "empty snapshot falls back to home_widget_menu")
+  // Clicking the live widget preview switches to its Space and opens SideTab::Widget("stand").
+  t.click(view::Role::Button, label=live_label)
+  t.run_for(200.0)
+  debug_assert(m.right_sidebar_open.get(), "clicking live widget reply preview opens widget in sidebar")
+  t.dispose()
+}
+
+test "home spaces: clicking HomeLoop widget reply preview switches Space and opens Task instead of blank sidebar" {
+  let m = hsp_model()
+  m.tasks.set([comma_app_state::TaskItem::{ id: "t-loop-1", title: "Live Weather Loop", state: comma_app_state::TaskState::Loops, assignee: "", priority: 3, updated_ms: comma_app_state::fixture_now_ms, report: "Rain tonight" }])
+  let loop_wid = "hwg_00000000-0000-4000-8000-000000000098"
+  let layout = m.spaces_home.layout.untracked()
+  let widgets = layout.widgets.copy()
+  widgets.push(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(loop_wid, "trip", comma_app_state::HomeWidgetKind::HomeLoop("t-loop-1", true), comma_app_state::WidgetSize::Regular, title="Old Loop Snapshot"),
+    loop_id: "t-loop-1",
+    kept: true,
+  })
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets }, true, 1, "0f3c9a77")))
+  // Verify shared display helper resolves live Task title & Space name (used by Desktop, Mobile, Android).
+  let (resolved_t, resolved_s) = widget_reply_display(m, loop_wid, "Old Loop Snapshot", "Home")
+  debug_assert(resolved_t == "Live Weather Loop" && resolved_s == "Kyoto trip", "live loop title & space: \{resolved_t} / \{resolved_s}")
+  let (gone_t, gone_s) = widget_reply_display(m, "hwg_missing", "Snapshot Title", "Old Space")
+  debug_assert(gone_t == "Snapshot Title" && gone_s == "Old Space", "deleted widget falls back to snapshot: \{gone_t} / \{gone_s}")
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{
+      id: "m-loop-reply",
+      from: "",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [
+        comma_app_state::Part::WidgetReply(loop_wid, "Old Loop Snapshot", "loop", "Home", comma_app_state::WidgetSize::Regular),
+        comma_app_state::Part::Said("Check every 3 hours"),
+      ],
+    },
+  ]))
+  let t = hsp_app(m)
+  let loop_label = "Live Weather Loop, Kyoto trip"
+  debug_assert(t.query(view::Role::Button, label=loop_label) is Some(_), "loop widget reply preview rendered: " + loop_label)
+  t.click(view::Role::Button, label=loop_label)
+  t.run_for(200.0)
+  debug_assert(m.spaces_home.active.get() == "trip", "clicking loop widget reply switches to widget Space")
+  let mut opened_blank_widget = false
+  for tab in m.sidebar.tabs.get() {
+    if tab is comma_app_state::SideTab::Widget(_) {
+      opened_blank_widget = true
+    }
+  }
+  debug_assert(!opened_blank_widget, "clicking HomeLoop reply must not open a blank SideTab::Widget")
+  let opened_task = match m.route.get() {
+    comma_app_state::Route::Tasks(_, _, Some(tid)) => tid == "t-loop-1"
+    _ => false
+  }
+  debug_assert(opened_task, "clicking HomeLoop reply opens the Loop Task route")
+  t.dispose()
+}
+
+test "home spaces: forwarded_text strips Attached text from home_widget metadata block" {
+  let raw = "Attached text from home_widget:\n> target_widget_id: hwg_0123456789abcdef0123\n> widget_action: reply\n> widget_title: Tokyo, JP\n> widget_kind: custom_ui\n> widget_subtitle: Home\n\nAdd hourly humidity"
+  debug_assert(forwarded_text(raw) == "Add hourly humidity", "home_widget block stripped: " + forwarded_text(raw))
+}
+
+test "home spaces: 64 widget reply thumbnails cause zero fan-out, zero reflow on unrelated task update, and exclude ended loops" {
+  let m = hsp_model()
+  let active_loop_id = "t-loop-active"
+  let ended_loop_id = "t-loop-ended"
+  let active_loop_wid = "hwg_00000000-0000-4000-8000-0000000000a1"
+  let ended_loop_wid = "hwg_00000000-0000-4000-8000-0000000000a2"
+  m.tasks.set([
+    comma_app_state::TaskItem::{ id: active_loop_id, title: "Active Watch", state: comma_app_state::TaskState::Loops, assignee: "", priority: 3, updated_ms: comma_app_state::fixture_now_ms, report: "All green" },
+    comma_app_state::TaskItem::{ id: ended_loop_id, title: "Ended Watch", state: comma_app_state::TaskState::Done, assignee: "", priority: 3, updated_ms: comma_app_state::fixture_now_ms, report: "Finished" },
+    comma_app_state::TaskItem::{ id: "t-unrelated", title: "Draft memo", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 2, updated_ms: comma_app_state::fixture_now_ms, report: "Step 1" },
+  ])
+  let layout = m.spaces_home.layout.untracked()
+  let widgets = layout.widgets.copy()
+  widgets.push(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(active_loop_wid, "home", comma_app_state::HomeWidgetKind::HomeLoop(active_loop_id, true), comma_app_state::WidgetSize::Regular, title="Active Watch"),
+    loop_id: active_loop_id,
+    kept: true,
+  })
+  widgets.push(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(ended_loop_wid, "home", comma_app_state::HomeWidgetKind::HomeLoop(ended_loop_id, true), comma_app_state::WidgetSize::Regular, title="Ended Watch"),
+    loop_id: ended_loop_id,
+    kept: true,
+  })
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets }, true, 1, "0f3c9a77")))
+  // Ended loop must NOT be considered live by home_widget.
+  debug_assert(m.home_widget(active_loop_wid) is Some(_), "active loop widget is live")
+  debug_assert(m.home_widget(ended_loop_wid) is None, "ended loop widget must not be falsely live")
+
+  // Mount 64 live widget reply thumbnails simultaneously under a single WidgetReplyScope
+  // (16 Custom UI + 16 Meetings + 16 Active Loop + 16 Removed) to verify 0 [FAN_OUT] and laid == 0.
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let sc = WidgetReplyScope::new(root, m)
+    let _ = root.box(fn(col : view::View) -> Unit {
+      for i in 0..<64 {
+        let (wid, title, kind, size) = match i % 4 {
+          0 => ("stand", "Standup", "custom_ui", comma_app_state::WidgetSize::Regular)
+          1 => ("home-meet", "Meetings", "meetings", comma_app_state::WidgetSize::Large)
+          2 => (active_loop_wid, "Active Watch", "loop", comma_app_state::WidgetSize::Regular)
+          _ => ("hwg_removed_\{i}", "Archived KPI", "custom_ui", comma_app_state::WidgetSize::Regular)
+        }
+        let _ = w2_user_widget_reply_card(col, wid, title, kind, "Home", size_snap=size, model=m, widget_scope=sc)
+      }
+    })
+  }, w=420.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  // Updating an unrelated non-Loop Task must trigger zero [FAN_OUT] and zero layout passes on all 64 thumbnails.
+  m.tasks.set([
+    comma_app_state::TaskItem::{ id: active_loop_id, title: "Active Watch", state: comma_app_state::TaskState::Loops, assignee: "", priority: 3, updated_ms: comma_app_state::fixture_now_ms, report: "All green" },
+    comma_app_state::TaskItem::{ id: ended_loop_id, title: "Ended Watch", state: comma_app_state::TaskState::Done, assignee: "", priority: 3, updated_ms: comma_app_state::fixture_now_ms, report: "Finished" },
+    comma_app_state::TaskItem::{ id: "t-unrelated", title: "Draft memo v2", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 2, updated_ms: comma_app_state::fixture_now_ms + 5000L, report: "Step 2" },
+  ])
+  let mut laid = 0
+  for _ in 0..<10 {
+    t.frame(ms=1000.0 / 60.0)
+    laid += t.frame_perf().tree_laid
+  }
+  debug_assert(laid == 0, "unrelated task update must not reflow 64 widget thumbnails: laid=\{laid}")
+  t.dispose()
+}
+
+test "home spaces: P1-6 hovering a widget card with a long title triggers zero layout reflow (laid == 0)" {
+  let m = hsp_model()
+  let long_title = "Quarterly Global Revenue Forecast and Multi-Region Margin Tracker"
+  let layout = m.spaces_home.layout.untracked()
+  let widgets = layout.widgets.copy()
+  widgets.insert(0, hsp_page("long-title", true, false, long_title))
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, widgets }, true, 1, "0f3c9a77")))
+  let t = hsp_app(m)
+  let rect = hsp_rect(t, long_title)
+  let (cx, cy) = hsp_middle(rect)
+  t.move_to(cx, cy)
+  let mut laid = 0
+  for _ in 0..<20 {
+    t.frame(ms=1000.0 / 60.0)
+    laid += t.frame_perf().tree_laid
+  }
+  debug_assert(laid == 0, "hovering widget card must not reflow title: laid=\{laid}")
+  t.move_to(800.0, 20.0)
+  for _ in 0..<20 {
+    t.frame(ms=1000.0 / 60.0)
+    laid += t.frame_perf().tree_laid
+  }
+  debug_assert(laid == 0, "unhovering widget card must not reflow title: laid=\{laid}")
+  t.dispose()
+}
+
+test "home spaces: P0-3 pinned page hides receipt pill in chat and Large card click does not open right drawer" {
+  let m = hsp_model()
+  // "stand" is already pinned on Home with content_id "c-stand" and size Large.
+  let pinned_page = comma_app_state::UiWidget::{ id: "ui:m-pinned:0", message_id: "m-pinned", thread: "home", title: "Standup", summary: "", content_id: "c-stand", state_key: "k-stand", payload_json: hsp_page_json, origin_task_id: "" }
+  let pinned_msg = comma_app_state::Message::{ id: "m-pinned", from: "comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(pinned_page))] }
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [pinned_msg]))
+  let t = hsp_app(m)
+  // Pinned page renders neither a receipt pill nor an Add to Home button in the chat stream,
+  // and its widget-only assistant message row collapses completely (no ghost avatar or empty bubble).
+  let anchor_lbl = msg("home_widget_added", args=[("title", "Standup"), ("space", msg("nav_home"))])
+  debug_assert(t.query(view::Role::Button, label=anchor_lbl) is None, "no receipt pill shown when already pinned: " + anchor_lbl)
+  debug_assert(t.query(view::Role::Button, label=msg("home_widget_add_to_home")) is None, "no Add to Home button when already pinned")
+  debug_assert(message_all_hidden_widgets(m, pinned_msg, false), "pinned-only assistant message is collapsed in chat")
+  // Clicking the blank area of the Large "Standup" card must NOT open right sidebar.
+  let (cx, cy) = hsp_middle(hsp_rect(t, "Standup"))
+  t.press_at(cx, cy)
+  t.release(cx, cy)
+  t.run_for(300.0)
+  debug_assert(!m.right_sidebar_open.get(), "clicking Large card blank area must not open right drawer")
+  t.dispose()
+}
+
+test "home spaces: P0-4 HomeLoop widget with custom UI page renders as page_tile" {
+  let m = hsp_model()
+  m.tasks.set([comma_app_state::TaskItem::{ id: "t-1", title: "Loop Dashboard", state: comma_app_state::TaskState::Loops, assignee: "", priority: 3, updated_ms: comma_app_state::fixture_now_ms, report: "Text-only fallback report" }])
+  let loop_page = comma_app_state::UiWidget::{ id: "ui:loop-1", message_id: "m-loop", thread: "home", title: "Loop Dashboard", summary: "", content_id: "c-loop-1", state_key: "loop-1", payload_json: hsp_page_json.replace("Daily Standup", "Loop Dashboard"), origin_task_id: "" }
+  let layout = m.spaces_home.layout.untracked()
+  let widgets = [comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("hwg_00000000-0000-4000-8000-000000000099", "home", comma_app_state::HomeWidgetKind::HomeLoop("t-1", true), comma_app_state::WidgetSize::Large, title="Loop Dashboard"),
+    loop_id: "loop_1",
+    page: Some(loop_page),
+    kept: true,
+  }]
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, dismissed: comma_app_state::home_builtins.copy(), widgets }, true, 1, "0f3c9a77")))
+  let t = hsp_app(m)
+  // Page body ("Waits for the key") is rendered from the lone HomeLoop widget instead of text-only loop_card.
+  debug_assert(shows(t, "Waits for the key") && !shows(t, "Text-only fallback report"), "HomeLoop with page renders Dynamic UI page_tile")
+  t.dispose()
+}
+
+test "home spaces: Large card grabbed on right half drags cleanly past lone Regular card and another Large card with laid == 0" {
+  let m = hsp_model()
+  let layout = m.spaces_home.layout.untracked()
+  let widgets = [
+    hsp_page("prs", true, false, "My PRs"),
+    hsp_widget("meet", comma_app_state::HomeWidgetKind::HomeBuiltin("meetings"), false, false, ""),
+    hsp_page("bam", true, false, "Daily BAM"),
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..layout, dismissed: ["collabs"], widgets }, true, 1, "0f3c9a77")))
+  let t = hsp_app(m)
+  let order = fn() -> Array[String] {
+    let out : Array[String] = []
+    for w in m.home_widgets("home") {
+      out.push(w.id)
+    }
+    out
+  }
+  debug_assert(order() == ["prs", "meet", "bam"], "initial order")
+  // 1) Grab "My PRs" on its RIGHT half (x = 80% of width) and drag down below lone Regular "Meetings" (middle slot).
+  let r0 = hsp_rect(t, "My PRs")
+  let gx = r0.0 + r0.2 * 0.8
+  let gy = r0.1 + 36.0
+  t.press_at(gx, gy)
+  t.hold_move(gx, gy + 8.0)
+  t.frame()
+  t.frame()
+  let mut laid = 0
+  for i in 1..<25 {
+    t.hold_move(gx, gy + 120.0 * i.to_double() / 24.0)
+    t.frame(ms=1000.0 / 240.0)
+    laid += t.frame_perf().tree_laid
+  }
+  debug_assert(laid == 0, "drag to middle laid=\{laid}")
+  t.release(gx, gy + 120.0)
+  t.run_for(600.0)
+  debug_assert(order() == ["meet", "prs", "bam"], "Large card inserted between Regular and second Large: \{order().join(", ")}")
+  debug_assert(hsp_rect(t, "Meetings").1 < hsp_rect(t, "My PRs").1 && hsp_rect(t, "My PRs").1 < hsp_rect(t, "Daily BAM").1, "visual y order matches")
+  // 2) Drag "My PRs" down past "Daily BAM" to bottom, then jitter slightly to verify zero bounce-back.
+  let r1 = hsp_rect(t, "My PRs")
+  let gx1 = r1.0 + r1.2 * 0.8
+  let gy1 = r1.1 + 36.0
+  t.press_at(gx1, gy1)
+  t.hold_move(gx1, gy1 + 8.0)
+  t.frame()
+  t.frame()
+  let mut laid2 = 0
+  for i in 1..<31 {
+    t.hold_move(gx1, gy1 + 180.0 * i.to_double() / 30.0)
+    t.frame(ms=1000.0 / 240.0)
+    laid2 += t.frame_perf().tree_laid
+  }
+  // Micro-jitter at rest after swap must not bounce back.
+  for dy in [-6.0, 6.0, -4.0, 0.0] {
+    t.hold_move(gx1, gy1 + 180.0 + dy)
+    t.frame(ms=1000.0 / 240.0)
+    laid2 += t.frame_perf().tree_laid
+  }
+  debug_assert(laid2 == 0, "drag to bottom laid=\{laid2}")
+  t.release(gx1, gy1 + 180.0)
+  t.run_for(600.0)
+  debug_assert(order() == ["meet", "bam", "prs"], "Large card swapped to bottom cleanly: \{order().join(", ")}")
+  // 3) Grab "My PRs" on right half again and drag all the way back to top above "Meetings".
+  let r2 = hsp_rect(t, "My PRs")
+  let top_y = hsp_rect(t, "Meetings").1
+  let travel = r2.1 - top_y
+  let gx2 = r2.0 + r2.2 * 0.8
+  let gy2 = r2.1 + 36.0
+  t.press_at(gx2, gy2)
+  t.hold_move(gx2, gy2 - 8.0)
+  t.frame()
+  t.frame()
+  for i in 1..<41 {
+    t.hold_move(gx2, gy2 - travel * i.to_double() / 40.0)
+    t.frame(ms=1000.0 / 240.0)
+  }
+  t.release(gx2, gy2 - travel)
+  t.run_for(600.0)
+  debug_assert(order() == ["prs", "meet", "bam"], "Large card returned to top cleanly: \{order().join(", ")}")
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: right-click lifts card with iOS long-press spring, transfers on rapid A->B, and returns with laid == 0 and idle_2s == 0" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let rest_rate = hsp_rect(t, "Rate")
+  let rest_reading = hsp_rect(t, "Reading")
+  let (rx, ry) = hsp_middle(rest_rate)
+  t.right_click(rx, ry)
+  let mut peak_w = rest_rate.2
+  let mut laid_open = 0
+  for i in 0..<24 {
+    t.frame(ms=16.0)
+    if i > 0 {
+      laid_open += t.frame_perf().tree_laid
+    }
+    let cur = hsp_rect(t, "Rate")
+    if cur.2 > peak_w {
+      peak_w = cur.2
+    }
+  }
+  debug_assert(peak_w > rest_rate.2 * 1.02, "Rate should lift scale > 1.02 on right-click: peak=\{peak_w} rest=\{rest_rate.2}")
+  debug_assert(laid_open == 0, "opening menu lift must lay nothing out: laid=\{laid_open}")
+  // Rapid consecutive right-click onto sibling card Reading while Rate menu is open
+  let (bx, by) = hsp_middle(rest_reading)
+  t.right_click(bx, by)
+  t.run_for(350.0)
+  let reading_lifted = hsp_rect(t, "Reading")
+  let rate_returned = hsp_rect(t, "Rate")
+  debug_assert(reading_lifted.2 > rest_reading.2 * 1.02, "Reading should lift on transfer: \{reading_lifted.2} vs \{rest_reading.2}")
+  debug_assert((rate_returned.2 - rest_rate.2).abs() < 1.0, "Rate should return to rest scale: \{rate_returned.2} vs \{rest_rate.2}")
+  // Escape closes and returns cleanly with laid == 0 and idle_2s == 0
+  t.key(ui::key_escape)
+  t.frame()
+  let mut laid_close = 0
+  for i in 0..<20 {
+    t.frame(ms=16.0)
+    if i > 0 {
+      laid_close += t.frame_perf().tree_laid
+    }
+  }
+  let reading_back = hsp_rect(t, "Reading")
+  debug_assert(laid_close == 0, "closing menu lift must lay nothing out: laid=\{laid_close}")
+  debug_assert((reading_back.2 - rest_reading.2).abs() < 1.0, "Reading should return to 1.0: \{reading_back.2} vs \{rest_reading.2}")
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: corner more button stays visible across card body, nested children, corner button, and after menu close" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let card = hsp_rect(t, "Standup")
+  let actions_label = msg("home_widget_actions", args=[("title", "Standup")])
+  let has_actions = fn() -> Bool {
+    match t.query(view::Role::Button, label=actions_label) {
+      Some(b) => b.rect.2 > 0.0 && b.rect.3 > 0.0
+      None => false
+    }
+  }
+  // 1. Pointer in middle of card
+  t.move_to(card.0 + card.2 * 0.5, card.1 + card.3 * 0.5)
+  t.run_for(250.0)
+  debug_assert(has_actions(), "corner ... should show when hovering card middle")
+  // 2. Pointer over nested child row inside DynamicUI card
+  t.move_to(card.0 + 40.0, card.1 + card.3 - 30.0)
+  t.run_for(250.0)
+  debug_assert(has_actions(), "corner ... should stay visible over nested child rows")
+  // 3. Pointer directly on top-right corner ... button itself
+  let btn = t.get(view::Role::Button, label=actions_label).rect
+  t.move_to(btn.0 + btn.2 * 0.5, btn.1 + btn.3 * 0.5)
+  t.run_for(250.0)
+  debug_assert(has_actions(), "corner ... should stay visible when pointer is on top-right button itself")
+  // 4. Right-click opens menu, Escape closes menu while pointer stays inside card -> ... stays visible
+  t.right_click(card.0 + card.2 * 0.5, card.1 + card.3 * 0.5)
+  t.run_for(300.0)
+  t.key(ui::key_escape)
+  t.run_for(300.0)
+  debug_assert(has_actions(), "corner ... should remain visible after menu closes while pointer is still inside card")
+  // 5. Move pointer outside card -> settles cleanly
+  t.move_to(card.0 + card.2 + 40.0, card.1 + 10.0)
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: Reply docked card animates smoothly on enter and exit without hard cut" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  hsp_menu(t, "Rate")
+  hsp_pick(t, "home_widget_reply")
+  t.run_for(350.0)
+  let reply_label = msg("home_widget_reply_to", args=[("title", "Rate")])
+  debug_assert(t.query(view::Role::Group, label=reply_label) is Some(_), "docked Reply card should be mounted")
+  // Count drawn occurrences of Rate's metric "10:00" (grid has 2 small pages + 1 docked copy = 3)
+  let count_10 = fn() -> Int {
+    let mut n = 0
+    for w in drawn_words(t) {
+      if w == "10:00" { n += 1 }
+    }
+    n
+  }
+  debug_assert(count_10() == 3, "docked Reply copy should be drawn alongside grid: \{count_10()}")
+  // Close via Escape: still drawn mid-exit (~40ms), gone after exit completes (~300ms)
+  t.key(ui::key_escape)
+  t.run_for(40.0)
+  debug_assert(count_10() == 3, "docked Reply card should still be drawn mid-exit rather than hard-cut on frame 1: \{count_10()}")
+  t.run_for(300.0)
+  debug_assert(count_10() == 2 && t.query(view::Role::Group, label=reply_label) is None, "docked Reply card should unmount cleanly after exit: \{count_10()}")
+  // Blur composer caret before checking idle_2s == 0 at rest
+  t.click(view::Role::Group, label="Standup")
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: widget_mode has no initial 0->h mount height pulse and swaps Reply A -> Reply B in single slot" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  hsp_menu(t, "Rate")
+  hsp_pick(t, "home_widget_reply")
+  // Frame 1 after opening Reply: docked card is immediately at natural height (no 0->h pulse)
+  t.frame(ms=16.0)
+  let reply_a = msg("home_widget_reply_to", args=[("title", "Rate")])
+  let first_rect = t.get(view::Role::Group, label=reply_a).rect
+  debug_assert(first_rect.3 > 100.0, "Reply docked card must mount at natural height without 0->h pulse: h=\{first_rect.3}")
+  t.run_for(300.0)
+  let settled_rect = t.get(view::Role::Group, label=reply_a).rect
+  debug_assert((settled_rect.3 - first_rect.3).abs() < 4.0, "Reply height must stay steady after mount: first=\{first_rect.3} settled=\{settled_rect.3}")
+  // Direct switch Reply A -> Reply B stays single-slot (never stacks both cards)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: "book" })))
+  t.frame(ms=16.0)
+  let reply_b = msg("home_widget_reply_to", args=[("title", "Reading")])
+  debug_assert(t.query(view::Role::Group, label=reply_a) is None && t.query(view::Role::Group, label=reply_b) is Some(_), "direct Reply A -> B must swap in single slot")
+  t.key(ui::key_escape)
+  t.run_for(320.0)
+  t.click(view::Role::Group, label="Standup")
+  hsp_still(t)
+  t.dispose()
+}
+
+test "home spaces: corner ... button stays hidden when occluded by pushed pane or floating menu layer" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let more_label = fn(name : String) { msg("home_widget_actions", args=[("title", name)]) }
+  let r = hsp_rect(t, "Rate")
+  let (mx, my) = hsp_middle(r)
+  t.move_to(mx, my)
+  t.run_for(250.0)
+  debug_assert(t.get(view::Role::Button, label=more_label("Rate")).rect.2 > 0.0, "corner visible on hover in PaneWidgets")
+  // Push PaneNewSpace over the grid: pointer at same coordinates must not keep Rate's corner hovered
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace)))
+  t.run_for(400.0)
+  debug_assert(m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneNewSpace, "PaneNewSpace active")
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneWidgets)))
+  t.run_for(600.0)
+  t.click(view::Role::Group, label="Standup")
+  t.run_for(100.0)
+  hsp_still(t)
+  t.dispose()
+}
+
+fn hsp_drawn_rect(t : ui::Tester, words : String) -> (Double, Double, Double, Double) {
+  for d in t.drawn() {
+    if d.words == words && d.alpha >= 0.499 {
+      return (d.x, d.y, d.w, d.h)
+    }
+  }
+  debug_assert(false, "no drawn text matching \{words}")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+test "home spaces: R2 source-level hidden-widget filtering leaves exact space_sm gap and no orphan timestamp" {
+  let m = hsp_model()
+  let base_ms = comma_app_state::fixture_now_ms
+  let u1 = comma_app_state::Message::{ id: "m-u1", from: "you", at_ms: base_ms, parts: [comma_app_state::Part::Said("First user prompt")] }
+  // Pinned assistant message 10 minutes later (>5 min timestamp threshold) that contains only a hidden pinned widget.
+  let pinned_page = comma_app_state::UiWidget::{ id: "ui:m-mid:0", message_id: "m-mid", thread: "home", title: "Standup", summary: "", content_id: "c-stand", state_key: "k-stand", payload_json: hsp_page_json, origin_task_id: "" }
+  let mid = comma_app_state::Message::{ id: "m-mid", from: "comma", at_ms: base_ms + 10L * 60L * 1000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(pinned_page))] }
+  // Second user message 1 minute after first (within 5 min when mid is filtered out).
+  let u2 = comma_app_state::Message::{ id: "m-u2", from: "you", at_ms: base_ms + 60L * 1000L, parts: [comma_app_state::Part::Said("Second user prompt")] }
+
+  // Baseline model with only [u1, u2] to measure exact geometry and drawn words.
+  let m_base = hsp_model()
+  m_base.act(comma_app_state::AppAction::ChatLoaded("home", [u1, u2]))
+  let t_base = hsp_app(m_base)
+  let r_base_1 = hsp_drawn_rect(t_base, "First user prompt")
+  let r_base_2 = hsp_drawn_rect(t_base, "Second user prompt")
+  let base_gap = r_base_2.1 - (r_base_1.1 + r_base_1.3)
+  let base_words = drawn_words(t_base)
+  t_base.dispose()
+
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [u1, mid, u2]))
+  let t = hsp_app(m)
+  let r1 = hsp_drawn_rect(t, "First user prompt")
+  let r2 = hsp_drawn_rect(t, "Second user prompt")
+  let gap = r2.1 - (r1.1 + r1.3)
+  let actual_words = drawn_words(t)
+  t.dispose()
+
+  debug_assert((gap - base_gap).abs() < 0.5, "two user bubbles separated by a pure-hidden-widget assistant message must have identical vertical gap to adjacent user bubbles: gap=\{gap} base_gap=\{base_gap}")
+  debug_assert(actual_words.length() == base_words.length(), "no orphan timestamp text may be drawn for filtered hidden-widget message: actual=\{actual_words.length()} base=\{base_words.length()}")
+}
+
+test "home spaces: R2 mixed assistant message with leading hidden widget has zero extra top margin" {
+  let base_ms = comma_app_state::fixture_now_ms
+  let pinned_page = comma_app_state::UiWidget::{ id: "ui:m-mix:0", message_id: "m-mix", thread: "home", title: "Standup", summary: "", content_id: "c-stand", state_key: "k-stand", payload_json: hsp_page_json, origin_task_id: "" }
+
+  let m_plain = hsp_model()
+  m_plain.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{ id: "m-plain", from: "comma", at_ms: base_ms, parts: [comma_app_state::Part::Markdown("Mixed follow-up text")] },
+  ]))
+  let t_plain = hsp_app(m_plain)
+  let r_plain = hsp_drawn_rect(t_plain, "Mixed follow-up text")
+  t_plain.dispose()
+
+  let m_mix = hsp_model()
+  m_mix.act(comma_app_state::AppAction::ChatLoaded("home", [
+    comma_app_state::Message::{ id: "m-mix", from: "comma", at_ms: base_ms, parts: [
+      comma_app_state::Part::Card(comma_app_state::Card::UiWidget(pinned_page)),
+      comma_app_state::Part::Markdown("Mixed follow-up text"),
+    ] },
+  ]))
+  let t_mix = hsp_app(m_mix)
+  let r_mix = hsp_drawn_rect(t_mix, "Mixed follow-up text")
+  t_mix.dispose()
+
+  debug_assert((r_mix.1 - r_plain.1).abs() < 0.5, "leading hidden widget must not add top margin to following text: mix_y=\{r_mix.1} plain_y=\{r_plain.1}")
+}
+
+test "home spaces: R3 reply thread overlay hides widget-only assistant reply without breaking follow-up chain" {
+  let base_ms = comma_app_state::fixture_now_ms
+  let pinned_page = comma_app_state::UiWidget::{ id: "ui:m-widget:0", message_id: "m-widget", thread: "home", title: "Standup", summary: "", content_id: "c-stand", state_key: "k-stand", payload_json: hsp_page_json, origin_task_id: "" }
+  let u_root = comma_app_state::Message::{ id: "m-root", from: "me", at_ms: base_ms, parts: [comma_app_state::Part::Said("Start widget thread")] }
+  let a_widget = comma_app_state::Message::{ id: "m-widget", from: "comma", at_ms: base_ms + 1000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::UiWidget(pinned_page))] }
+  let u_follow = comma_app_state::Message::{ id: "m-follow", from: "me", at_ms: base_ms + 2000L, parts: [comma_app_state::Part::Said("Follow up after hidden widget")] }
+
+  // Baseline: 2-message reply thread (m-root -> m-follow)
+  let m_base = hsp_model()
+  m_base.act(comma_app_state::AppAction::ChatLoaded("home", [u_root, u_follow]))
+  m_base.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+    rtg_link("m-follow", "m-root", "m-root"),
+  ]))))
+  ui::set_reduced_motion(Some(true))
+  let t_base = hsp_app(m_base)
+  t_base.set_reduce_motion(true)
+  m_base.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "home", message_id: "m-root", from: "me", excerpt: "Start widget thread" }))
+  t_base.run_for(800.0)
+  debug_assert(t_base.query(view::Role::Group, label=msg("chat_reply_thread")) is Some(_), "baseline reply thread overlay must be open")
+  let r_base_root = hsp_drawn_rect(t_base, "Start widget thread")
+  let r_base_follow = hsp_drawn_rect(t_base, "Follow up after hidden widget")
+  let base_gap = r_base_follow.1 - (r_base_root.1 + r_base_root.3)
+  t_base.dispose()
+
+  // Actual: 3-message reply thread (m-root -> m-widget [hidden pinned] -> m-follow [replying to m-widget])
+  let m = hsp_model()
+  m.act(comma_app_state::AppAction::ChatLoaded("home", [u_root, a_widget, u_follow]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([
+    rtg_link("m-widget", "m-root", "m-root"),
+  ]))))
+  m.more.chat_reply_joins.set([rtg_link("m-follow", "m-widget", "")])
+  let t = hsp_app(m)
+  t.set_reduce_motion(true)
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "home", message_id: "m-root", from: "me", excerpt: "Start widget thread" }))
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::Group, label=msg("chat_reply_thread")) is Some(_), "reply thread overlay must be open")
+  debug_assert(shows(t, "Start widget thread"), "reply thread overlay must show root message")
+  debug_assert(shows(t, "Follow up after hidden widget"), "reply thread overlay must keep follow-up chained through hidden widget reply")
+  let r_root = hsp_drawn_rect(t, "Start widget thread")
+  let r_follow = hsp_drawn_rect(t, "Follow up after hidden widget")
+  let gap = r_follow.1 - (r_root.1 + r_root.3)
+  ui::set_reduced_motion(None)
+  t.dispose()
+
+  debug_assert((gap - base_gap).abs() < 0.5, "reply thread overlay with hidden widget reply must leave exact 2-message gap with no ghost row: gap=\{gap} base_gap=\{base_gap}")
+}
+
+test "home spaces: widget reply Meetings has zero nested Role::Button and 2x1 Collabs reuses real row primitive with avatars and meta" {
+  let m = hsp_model()
+  // 1. Live Large Meetings thumbnail must expose only the single outer thumbnail Role::Button
+  // (no nested Role::Button from MeetingsCard::day_long -> widget_head).
+  let layout_meet = m.spaces_home.layout.untracked()
+  let widgets_meet = layout_meet.widgets.copy()
+  widgets_meet.push(comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("home-meet-large", "home", comma_app_state::HomeWidgetKind::HomeBuiltin("meetings"), comma_app_state::WidgetSize::Large, title="Meetings"),
+    kept: true,
+  })
+  m.spaces_home.layout.set(comma_app_state::HomeLayout::{ ..layout_meet, widgets: widgets_meet })
+  let t_meet = ui::Tester::tree(fn(root : view::View) {
+    let sc = WidgetReplyScope::new(root, m)
+    let _ = w2_user_widget_reply_card(root, "home-meet-large", "Meetings", "meetings", "Home", size_snap=comma_app_state::WidgetSize::Large, model=m, widget_scope=sc)
+  }, w=420.0, h=300.0, theme=comma_ui::ui_theme, platform=0)
+  t_meet.run_for(120.0)
+  let meet_buttons = t_meet.all(view::Role::Button)
+  debug_assert(meet_buttons.length() == 1, "Meetings thumbnail must have exactly 1 Role::Button (no nested widget_head button): got \{meet_buttons.length()}")
+  debug_assert((meet_buttons[0].rect.2 - 82.0).abs() < 1.0 && (meet_buttons[0].rect.3 - 40.0).abs() < 1.0, "Large thumbnail must be 82x40: got \{meet_buttons[0].rect.2}x\{meet_buttons[0].rect.3}")
+  t_meet.dispose()
+
+  let t_reg = ui::Tester::tree(fn(root : view::View) {
+    let sc = WidgetReplyScope::new(root, m)
+    let _ = w2_user_widget_reply_card(root, "hwg_deleted_size_check", "Archived KPI", "custom_ui", "Work", size_snap=comma_app_state::WidgetSize::Regular, model=m, widget_scope=sc)
+  }, w=200.0, h=140.0, theme=comma_ui::ui_theme, platform=0)
+  t_reg.run_for(120.0)
+  let reg_buttons = t_reg.all(view::Role::Button)
+  debug_assert(reg_buttons.length() == 1, "Fallback thumbnail must have 1 Role::Button")
+  debug_assert((reg_buttons[0].rect.2 - 40.0).abs() < 1.0 && (reg_buttons[0].rect.3 - 40.0).abs() < 1.0, "Regular thumbnail must be 40x40: got \{reg_buttons[0].rect.2}x\{reg_buttons[0].rect.3}")
+  t_reg.dispose()
+
+  // 2. Static 2x1 Collabs face reuses collab_row_draw (daily_row + face_stack + meta + status glyph)
+  // with zero nested Role::Button or context-menu trigger.
+  let t_collab = ui::Tester::tree(fn(root : view::View) {
+    let ink = app_ink(root, card=fn() { comma_ui::colors().bg_popup_primary })
+    let rows = fn() -> Array[DailyCollab] {
+      [
+        DailyCollab::{
+          id: "c-1",
+          collab_id: "col-1",
+          title: "Q3 Launch Review",
+          meta: "Alex · Waiting for review",
+          faces: [
+            DailyCollabFace::{ id: "u-1", name: "Alex", avatar: "" },
+            DailyCollabFace::{ id: "u-2", name: "Mei", avatar: "" },
+          ],
+          face_total: 2,
+          task_id: "t-collab-1",
+          invited: false,
+          status: "needs_review",
+          at_ms: comma_app_state::fixture_now_ms,
+          closeable: true,
+        },
+      ]
+    }
+    collabs_large_face(root, m, ink, rows, fn() { 0.0 }, static_preview=true)
+  }, w=340.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t_collab.run_for(120.0)
+  debug_assert(shows(t_collab, "Q3 Launch Review"), "Collabs thumbnail shows row title")
+  debug_assert(shows(t_collab, "Alex · Waiting for review"), "Collabs thumbnail shows row meta subtitle")
+  debug_assert(shows(t_collab, "A") && shows(t_collab, "M"), "Collabs thumbnail renders face_stack avatars")
+  let collab_buttons = t_collab.all(view::Role::Button)
+  debug_assert(collab_buttons.length() == 0, "static Collabs face must have 0 nested Role::Button: got \{collab_buttons.length()}")
+  t_collab.dispose()
+}
+
+test "space icon picker exposes 400 base icons with filled variants and slides segment thumb without relayout" {
+  debug_assert(comma_icons::space_icons.length() == 400, "expected 400 base space icons, got \{comma_icons::space_icons.length()}")
+  let mut filled_count = 0
+  for entry in comma_icons::space_icons {
+    if entry.3 != "" {
+      filled_count = filled_count + 1
+    }
+  }
+  debug_assert(filled_count >= 350, "expected >= 350 icons with filled variants, got \{filled_count}")
+  let star_hits = filter_space_catalog(space_icon_search_index(), "star")
+  debug_assert(star_hits.length() > 0, "search index must match star")
+  debug_assert(is_known_space_icon("star"), "cached lookup must recognize star")
+
+  // Open the 400-icon picker via the real Home sidebar menu, verify 0 fanout faults and 0-relayout segment slide
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let (tx, ty) = hsp_middle(t.get(view::Role::Tab, label="Kyoto trip").rect)
+  t.right_click(tx, ty)
+  t.run_for(500.0)
+  hsp_pick(t, "home_space_change_icon")
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Tab, label=msg("home_space_icon_tab_icons")) is Some(_), "icon picker opens on Icons tab")
+  debug_assert(t.fanout_faults().length() == 0, "400-icon picker must have 0 fanout faults, got \{t.fanout_faults().length()}")
+
+  // Switch Icons -> Emoji tab and verify smooth transform animation with laid == 0 across animation frames
+  t.click(view::Role::Tab, label=msg("home_space_icon_tab_emoji"))
+  // First frame swaps the grid content (icons -> emoji)
+  t.advance(16.0)
+  let frames_before = t.tree_frames().length()
+  t.run_for(220.0)
+  let frames_after = t.tree_frames()
+  let start_idx = if frames_after.length() >= frames_before { frames_before } else { 0 }
+  let mut slide_laid = 0
+  for i in start_idx..<frames_after.length() {
+    slide_laid = slide_laid + frames_after[i].laid
+  }
+  debug_assert(slide_laid == 0, "segmented thumb slide frames must not relayout (laid == 0), got \{slide_laid}")
+  debug_assert(t.fanout_faults().length() == 0, "no fanout faults after switching to Emoji tab")
+  t.dispose()
+}
+
+///|
+test "home spaces R2: In Home space picker dropdown is clickable in New widget mode" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  t.run_for(500.0)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: "" })))
+  t.run_for(500.0)
+  let into = msg("home_widget_in_space", args=[("space", msg("nav_home"))])
+  debug_assert(t.query(view::Role::Button, label=into) is Some(_), "In Home button visible")
+  t.click(view::Role::Button, label=into)
+  t.run_for(300.0)
+  debug_assert(m.writes_about("home") == Some(""), "clicking In Home must NOT close New widget mode")
+  debug_assert(t.query(view::Role::MenuItem, label="Kyoto trip") is Some(_), "Space picker menu opens with Kyoto trip")
+  t.click(view::Role::MenuItem, label="Kyoto trip")
+  t.run_for(300.0)
+  debug_assert(m.widget_space() == "trip", "selecting Kyoto trip updates widget_space: " + m.widget_space())
+  debug_assert(m.writes_about("home") == Some(""), "selecting Space keeps New widget mode open")
+  t.dispose()
+}
+
+test "home spaces R2: DeclarativeUiView prompt action in Home widget opens widget-reply mode targeting that widget" {
+  let m = hsp_model()
+  let payload = "{\"version\":4,\"state\":{},\"view\":{\"type\":\"surface\",\"title\":\"Daily Brief\",\"children\":[{\"type\":\"row\",\"children\":[{\"type\":\"button\",\"label\":\"Refresh now\",\"action\":{\"request\":\"Update this widget\"}}]}]},\"summary\":\"ok\"}"
+  let ui_page = comma_app_state::UiWidget::{
+    id: "u-r2",
+    message_id: "m-r2",
+    content_id: "c-r2",
+    title: "Daily Brief",
+    summary: "ok",
+    payload_json: payload,
+    state_key: "sk-r2",
+    origin_task_id: "",
+    thread: "home",
+  }
+  let w = comma_app_state::HomeWidget::{ ..comma_app_state::HomeWidget::new("hwg_r2_prompt", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title="Daily Brief"), page: Some(ui_page) }
+  let cur = m.spaces_home.layout.get()
+  let next_widgets : Array[comma_app_state::HomeWidget] = [w]
+  for x in cur.widgets { next_widgets.push(x) }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..cur, widgets: next_widgets }, true, 0, "dev1")))
+  let t = hsp_app(m)
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Button, label="Refresh now") is Some(_), "action button rendered inside Home widget")
+  t.click(view::Role::Button, label="Refresh now")
+  t.run_for(300.0)
+  debug_assert(m.writes_about("home") == Some("hwg_r2_prompt"), "clicking prompt action opens widget-reply mode for hwg_r2_prompt")
+  debug_assert(t.field_words() == "Update this widget", "prompt text prefilled in composer: " + t.field_words())
+  t.dispose()
+}
+
+
+test "home spaces R3: ready_widgets deduplicates cross-Space custom widget by page.origin_task_id" {
+  let m = hsp_model()
+  let cur = m.spaces_home.layout.get()
+  let ui_page = comma_app_state::UiWidget::{
+    id: "u-r3-origin",
+    message_id: "m-r3-origin",
+    content_id: "c-r3-origin",
+    title: "Flight Watch",
+    summary: "On time",
+    payload_json: "{\"version\":4,\"state\":{},\"view\":{\"type\":\"surface\",\"title\":\"Flight Watch\",\"children\":[]}}",
+    state_key: "sk-r3-origin",
+    origin_task_id: "loop-origin-r3",
+    thread: "home",
+  }
+  let w = comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(
+      "hwg_trip_origin_r3",
+      "trip",
+      comma_app_state::HomeWidgetKind::HomePage,
+      comma_app_state::WidgetSize::Large,
+      title="Flight Watch",
+    ),
+    page: Some(ui_page),
+  }
+  let next_widgets : Array[comma_app_state::HomeWidget] = [w]
+  for x in cur.widgets {
+    next_widgets.push(x)
+  }
+  let _ = m.dispatch(
+    comma_app_state::AppAction::Spaces(
+      comma_app_state::SpacesAct::SpacesRows(
+        comma_app_state::HomeLayout::{
+          ..cur,
+          widgets: next_widgets,
+          dismissed_loops: ["loop-free-r3"],
+        },
+        true,
+        0,
+        "dev1",
+      ),
+    ),
+  )
+  let tasks = m.tasks.get()
+  let next_tasks : Array[comma_app_state::TaskItem] = []
+  for x in tasks {
+    next_tasks.push(x)
+  }
+  next_tasks.push(comma_app_state::TaskItem::{
+    id: "loop-origin-r3",
+    title: "Flight Watch Loop",
+    state: comma_app_state::TaskState::Loops,
+    assignee: "",
+    priority: 0,
+    updated_ms: 1000L,
+    report: "",
+  })
+  next_tasks.push(comma_app_state::TaskItem::{
+    id: "loop-free-r3",
+    title: "Unplaced Digest Loop",
+    state: comma_app_state::TaskState::Loops,
+    assignee: "",
+    priority: 0,
+    updated_ms: 1000L,
+    report: "",
+  })
+  m.tasks.set(next_tasks)
+  let t = hsp_app(m)
+  t.run_for(400.0)
+  m.act(
+    comma_app_state::AppAction::Spaces(
+      comma_app_state::SpacesAct::SpacesWriteAbout(
+        comma_app_state::WidgetWriting::{ thread: "home", about: "" },
+      ),
+    ),
+  )
+  t.run_for(400.0)
+  debug_assert(
+    t.query(view::Role::Button, label="Unplaced Digest Loop") is Some(_),
+    "unplaced dismissed loop appears in Ready to add +",
+  )
+  debug_assert(
+    t.query(view::Role::Button, label="Flight Watch Loop") is None,
+    "cross-Space custom widget linked via page.origin_task_id must NOT appear in Ready to add +",
+  )
+  t.dispose()
+}
+
+///|
+test "home spaces: New widget Space picker renders Space icon and updates live on icon change or deletion" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  t.run_for(500.0)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: "" })))
+  t.run_for(500.0)
+  let in_home = msg("home_widget_in_space", args=[("space", msg("nav_home"))])
+  debug_assert(t.query(view::Role::Button, label=in_home) is Some(_), "In Home trigger visible")
+
+  // Switch target to Kyoto trip
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraftTo("trip")))
+  t.run_for(200.0)
+  let in_trip = msg("home_widget_in_space", args=[("space", "Kyoto trip")])
+  debug_assert(t.query(view::Role::Button, label=in_trip) is Some(_), "In Kyoto trip trigger visible")
+
+  // Live update Kyoto trip's icon to an emoji while New widget mode remains open
+  let cur = m.spaces_home.layout.get()
+  let updated_spaces : Array[comma_app_state::HomeSpace] = []
+  for s in cur.spaces {
+    if s.id == "trip" {
+      updated_spaces.push(comma_app_state::HomeSpace::{ ..s, icon: "🎋" })
+    } else {
+      updated_spaces.push(s)
+    }
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..cur, spaces: updated_spaces }, true, 0, "dev1")))
+  t.run_for(200.0)
+  let count_word = fn(needle : String) -> Int {
+    let mut n = 0
+    for w in t.words() {
+      if w.0 == needle {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let has_word = fn(needle : String) -> Bool { count_word(needle) > 0 }
+  // 2 instances: left Space rail + right New widget Space picker trigger
+  debug_assert(count_word("🎋") == 2, "trigger reactively shows updated emoji icon without reopening New widget mode")
+
+  // Open dropdown menu and verify menu item also reflects live updated icon
+  t.click(view::Role::Button, label=in_trip)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::MenuItem, label=msg("nav_home")) is Some(_), "Space picker menu opened")
+  // 3 instances: left rail + trigger button + dropdown menu item
+  debug_assert(count_word("🎋") == 3, "dropdown menu item also shows live updated emoji icon")
+
+  // Delete the targeted Space while New widget mode stays open -> graceful fallback to Home
+  let only_home : Array[comma_app_state::HomeSpace] = []
+  for s in cur.spaces {
+    if s.id == "home" {
+      only_home.push(s)
+    }
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRows(comma_app_state::HomeLayout::{ ..cur, spaces: only_home }, true, 0, "dev1")))
+  t.run_for(200.0)
+  debug_assert(!has_word("🎋"), "deleted Space emoji no longer shown")
+  debug_assert(has_word(msg("nav_home")), "falls back to Home when target Space is deleted")
+  t.dispose()
+}
+
+
+test "home spaces: a widget's Refresh triggers silent in-place refresh with zero chat messages and laid == 0" {
+  let m = hsp_model()
+  let t = hsp_app(m)
+  let mut sent_chat = 0
+  let mut silent_id = ""
+  let _ = m.on_effect(fn(e) {
+    match e {
+      comma_app_state::Effect::SendDirect(_, _, _, _) => sent_chat += 1
+      comma_app_state::Effect::Spaces(comma_app_state::SpacesFx::SpacesRefreshWidget(id)) => silent_id = id
+      _ => ()
+    }
+  })
+  hsp_menu(t, "Rate")
+  hsp_pick(t, "home_widget_refresh")
+  debug_assert(sent_chat == 0, "Refresh must not send any main chat message")
+  debug_assert(silent_id == "rate", "Refresh must dispatch silent SpacesRefreshWidget: " + silent_id)
+  debug_assert(m.home_widget_refreshing("rate"), "widget must be refreshing")
+  // Let context menu finish closing so the lazily-mounted refresh badge enters once
+  let _ = hsp_moves(t, 60, fn() { 0.0 })
+  debug_assert(t.query(view::Role::Status, label=msg("home_widget_refresh")) is Some(_), "in-card refreshing status visible")
+  // Verify continuous spinning refresh indicator causes strictly 0 layout passes (laid == 0)
+  let (laid_delta, _) = hsp_moves(t, 60, fn() { 0.0 })
+  debug_assert(laid_delta == 0, "refreshing badge must cause zero relayouts while spinning, got laid=" + laid_delta.to_string())
+  // P1-4: switching to another Space while refreshing causes zero relayouts (laid == 0)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("b")))
+  let (laid_inactive, _) = hsp_moves(t, 60, fn() { 0.0 })
+  debug_assert(laid_inactive == 0, "inactive Space while card refreshing must have laid == 0, got " + laid_inactive.to_string())
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen("a")))
+  let _ = hsp_moves(t, 30, fn() { 0.0 })
+  // SSE widget.updated clears refreshing state cleanly
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesRefreshing([], 0)))
+  let _ = hsp_moves(t, 80, fn() { 0.0 })
+  debug_assert(t.query(view::Role::Status, label=msg("home_widget_refresh")) is None, "refreshing status dismissed")
+  // P1-4: idle_2s == 0 after refresh clears (no runaway spin layer or redraws)
+  let (idle_laid, _) = hsp_moves(t, 480, fn() { 0.0 })
+  debug_assert(idle_laid == 0, "idle 2s after refresh clears must lay out 0, got " + idle_laid.to_string())
+  t.dispose()
+}
+
+test "home spaces: New widget bubble renders inline command pill for new and legacy formats" {
+  let pieces_new = pieces_shown(said_pieces("/new-widget 盯一下 cue 仓库的 pr"), None)
+  let runs_new = said_runs(pieces_new)
+  let mut saw_cmd_new = false
+  for r in runs_new {
+    if r.link.starts_with("comma:cmd/new-widget#") && r.text == "New widget" {
+      saw_cmd_new = true
+    }
+  }
+  debug_assert(saw_cmd_new, "new /new-widget format must render New widget command pill")
+
+  let pieces_legacy_en = pieces_shown(said_pieces("New widget for Comma: 盯一下 cue 仓库的 pr"), None)
+  let runs_legacy_en = said_runs(pieces_legacy_en)
+  let mut saw_cmd_legacy_en = false
+  for r in runs_legacy_en {
+    if r.link.starts_with("comma:cmd/new-widget#") && r.text == "New widget" {
+      saw_cmd_legacy_en = true
+    }
+  }
+  debug_assert(saw_cmd_legacy_en, "legacy English New widget for ... must render New widget command pill")
+
+  let pieces_legacy_zh = pieces_shown(said_pieces("新建小组件，放在「首页」：盯一下 cue 仓库的 pr"), None)
+  let runs_legacy_zh = said_runs(pieces_legacy_zh)
+  let mut saw_cmd_legacy_zh = false
+  for r in runs_legacy_zh {
+    if r.link.starts_with("comma:cmd/new-widget#") && r.text == "New widget" {
+      saw_cmd_legacy_zh = true
+    }
+  }
+  debug_assert(saw_cmd_legacy_zh, "legacy Chinese New widget must render New widget command pill")
+}

@@ -24,6 +24,18 @@ body {
   overflow: hidden;
 }
 
+/* Clip off-screen shell slides (such as the closed right sidebar translated
+   past the right edge of .comma-content-split) at the viewport-sized app shell
+   without turning .comma-app-shell into a scroll container. Otherwise those
+   slides inflate document.body.scrollWidth and let Chromium programmatically
+   scroll document.body horizontally, firing ancestor scroll events that
+   dismiss open non-modal context menus. Keep body itself at overflow: hidden
+   so standalone test fixtures mounted directly in body retain vertical
+   programmatic scrolling. */
+.comma-app-shell {
+  overflow: clip;
+}
+
 #root {
   height: 100vh;
 }

@@ -1,0 +1,86 @@
+// What makes a window, or a part of it, step back while something else is asked: soft and tinted, what is asked over it
+// as sharp as ever (web `home-spaces.css` `.comma-widget-spotlight-veil`, `.comma-composer-veil`). Nothing is laid out
+// for it or drawn twice: it is one node, made as it opens and gone once it has faded.
+//
+// It is no surface of Comma's (those are solid): it is what is under it, blurred and tinted.
+
+import "comma_tokens"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Whether a veil is up, on its way in or out too, and its continuous fade level (0.0..1.0).
+pub struct Veil {
+  there : signals::Signal[Bool]
+  level : Fade
+}
+
+///|
+/// None up yet.
+pub fn Veil::new() -> Veil {
+  Veil::{ there: signals::broadcast_signal(false), level: Fade::new(0.0) }
+}
+
+///|
+/// Whether it is there, from as it opens until it has faded: what stands out of it is drawn over it for as long
+/// (`View::over_scrim`).
+pub fn Veil::up(self : Veil) -> Bool {
+  self.there.get()
+}
+
+///|
+/// Continuous veil progress in 0.0..1.0 so spotlighted cards smoothly interpolate elevation in lockstep with the blur.
+pub fn Veil::shown(self : Veil, v : view::View) -> Double {
+  if !self.there.get() {
+    0.0
+  } else {
+    self.level.shown(v)
+  }
+}
+
+///|
+/// The tint of a veil over the whole window (`color-mix(in srgb, var(--color-base-black) 14%, transparent)`, dark's 42%).
+pub fn window_veil_tint() -> Int64 {
+  alpha(comma_tokens::palette_base_black, if is_dark() { 0.42 } else { 0.14 })
+}
+
+///|
+/// It in `parent`, over all of what that holds by then, while `open` and until it has faded
+/// (`--motion-duration-state-change`): `tint` over what is under it, blurred by `--blur-md` while `blurs` (where the host
+/// blurs nothing, the tint alone). `press`: what a press on it does, as it is read out; none, it takes none.
+pub fn Veil::node(self : Veil, parent : view::View, open : () -> Bool, tint~ : () -> Int64 = window_veil_tint, blurs~ : () -> Bool = fn() { true }, press? : (() -> String, () -> Unit)) -> Unit {
+  parent.show(fn() { open() || self.there.get() }, at_once=true, fn(v : view::View) -> Unit {
+    let shown = self.level
+    let _ = v
+    .over(view::Live::Is(true))
+    .scrim_under()
+    .ground(view::Live::By(fn() {
+      let t = tint()
+      alpha(t, (t & 0xFFL).to_double() / 255.0 * shown.shown(v))
+    }))
+    .glass(view::Live::By(fn() { if blurs() { Some(paint::Glass::frosted(blur=comma_tokens::backdrop_blur_md, tint=0L, solid=0L, strength=shown.shown(v))) } else { None } }))
+    match press {
+      Some((label, act)) => { let _ = v.presses(view::Live::By(open)).on_press(act).says(view::Live::By(fn() { if open() { Some(view::said(view::Role::Button, label=label())) } else { None } })) }
+      None => { let _ = v.points(view::Live::Is(false)) }
+    }
+    let off : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    v.reacts(open, fn(now : Bool) -> Unit {
+      (off.v)()
+      off.v = fn() { () }
+      let ms = if now { comma_tokens::ms_state_change } else { comma_tokens::ms_menu_exit }
+      let curve = if now { comma_tokens::ease_surface_smooth_out } else { comma_tokens::ease_sharp_in }
+      shown.go(v, if now { 1.0 } else { 0.0 }, ms, curve)
+      if now {
+        self.there.set(true)
+      } else if ui::reduced_motion() {
+        self.there.set(false)
+      } else {
+        // (what stood out goes back under what is over it only once nothing veils it)
+        off.v = v.at_moment(v.cause_at() + ms, fn() { self.there.set(false) })
+      }
+    })
+    let _ = v.owns(fn() { self.there.set(false) })
+  })
+}

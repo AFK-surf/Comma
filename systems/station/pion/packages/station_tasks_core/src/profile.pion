@@ -1,0 +1,57 @@
+import "sql_db"
+
+pub struct TaskProfile {
+  pub runtime : String
+  pub profile : String
+  pub model : String
+  pub effort : String
+}
+
+pub fn compatibility_profile(req : TaskProfile) -> TaskProfile {
+  TaskProfile::{ ..req,
+    runtime: if req.runtime == "" { "codex" } else { req.runtime },
+    profile: if req.profile == "" { "default" } else { req.profile },
+    model: if req.model == "" { "default" } else { req.model },
+  }
+}
+
+pub struct ProfileSignals {
+  pub load : Int64
+  pub check_json : String
+  pub quota_json : String
+}
+
+fn profile_signals(d : sql_db::Db) -> Result[Map[String,ProfileSignals],TaskError] {
+  let signals : Map[String,ProfileSignals] = Map::new()
+  match d.each_row_args("WITH busy AS (SELECT profile, COUNT(*) AS n FROM sessions WHERE running=1 GROUP BY profile) SELECT COALESCE(b.profile,p.profile), IFNULL(n,0), p.check_json, p.quota_json FROM busy b FULL JOIN profile_status p USING(profile)", [], fn(c : sql_db::RowCursor) {
+    signals.set(c.str(0),ProfileSignals::{load:c.raw_i64(1),check_json:c.opt_str(2).unwrap_or(""),quota_json:c.opt_str(3).unwrap_or("")})
+  }) {
+    Err(e) => Err(task_err("storage_error",e.message))
+    Ok(_) => Ok(signals)
+  }
+}
+
+fn check_bound_profile(d : sql_db::Db, sl : SlotInfo, req : TaskProfile, invite : Option[String]) -> Result[Unit,TaskError] {
+  let mut conflict = ""
+  let mut pending = false
+  match d.each_row_args("SELECT s.runtime,s.profile,s.model,s.effort,t.invite_id FROM sessions s JOIN task_session_slots t ON t.session=s.key WHERE s.key=? AND t.slot=?", [sql_db::SqlArg::Str(sl.session_key),sql_db::SqlArg::Str(sl.slot)], fn(c : sql_db::RowCursor) {
+    let prior = c.opt_str(4).unwrap_or("")
+    pending = !sl.claim_committed && prior != "" && invite.unwrap_or(prior) != prior
+    let names = ["runtime","profile","model","effort"]
+    let values = [req.runtime,req.profile,req.model,req.effort]
+    for i in 0..<4 {
+      let bound = c.opt_str(i).unwrap_or("")
+      if values[i] != "" && values[i] != bound {
+        let displayed = if bound == "" { "default" } else { bound }
+        conflict = "slot_config_conflict: slot "+sl.slot+" already bound to "+names[i]+" "+displayed+", requested "+values[i]
+        break
+      }
+    }
+  }) {
+    Err(e) => return Err(task_err("storage_error",e.message))
+    Ok(_) => ()
+  }
+  if pending { return Err(task_err("slot_invite_pending","slot_invite_pending: slot "+sl.slot+" awaiting settlement")) }
+  if conflict != "" { return Err(task_err("slot_config_conflict",conflict)) }
+  Ok(())
+}

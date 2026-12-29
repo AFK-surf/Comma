@@ -551,7 +551,7 @@ defmodule CommaWeb.ProactiveMailTest do
                  "key" => first["key"],
                  "request_id" => "done"
                },
-               f.ctx
+               CommaWeb.ProactiveTurn.owner(f.ctx, f.user["id"], first["source_url"] <> " done")
              )
 
     assert {:ok, %{"attention_items" => [], "snapshot" => %{"cards" => []}}} =
@@ -588,7 +588,7 @@ defmodule CommaWeb.ProactiveMailTest do
                  args,
                  %{"request_id" => "repeat", "generation" => handled["generation"]}
                ),
-               f.ctx
+               CommaWeb.ProactiveTurn.owner(f.ctx, f.user["id"], first["source_url"])
              )
 
     fresh =
@@ -605,15 +605,16 @@ defmodule CommaWeb.ProactiveMailTest do
     assert {:ok, %{"attention_items" => [new]}} = CommaWeb.RecommendationRuntime.read(f.ctx)
     refute new["observation_id"] == item["observation_id"]
 
-    assert {:ok, next} =
-             track_source(
-               Map.merge(new, %{
-                 "text" => "Read the new reply",
-                 "request_id" => "new-reply",
-                 "generation" => handled["generation"]
-               }),
-               f.ctx
-             )
+    update =
+      Map.merge(new, %{
+        "text" => "Read the new reply",
+        "request_id" => "new-reply",
+        "generation" => handled["generation"]
+      })
+
+    assert {:error, :proactive_target_required} = track_source(update, f.ctx)
+    ctx = CommaWeb.ProactiveTurn.owner(f.ctx, f.user["id"], first["source_url"])
+    assert {:ok, next} = track_source(update, ctx)
 
     assert next["key"] == first["key"]
     assert next["state"] == "active"
@@ -844,8 +845,121 @@ defmodule CommaWeb.ProactiveMailTest do
     assert id == next.id
   end
 
-  test "generic source reads retain pinned account consent before and after execution", f do
-    read = %{
+  @tag :slice2_r3
+  test "a reminder can resume only its own interrupted track without a URL", f do
+    {:ok, _, _, home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
+    {:ok, actor} = SalixIM.ConversationPlacement.ensure_started(f.ctx.group_id, home)
+
+    args = %{
+      "action" => "remind",
+      "source_ref" => "approval:t1",
+      "observation_id" => "obs",
+      "read" => gmail_read(),
+      "title" => "Approval",
+      "request_id" => "interrupted",
+      "run_at" => SystemsClock.system_time(:millisecond) + 60_000
+    }
+
+    :ok =
+      :sys.install(
+        actor,
+        {fn
+           _, {:in, {:"$gen_call", from, {:mail_interaction, _, _, %{"action" => "track"}}}}, _ ->
+             SystemsRuntime.Server.reply(from, {:error, {:owner_unreachable, "home", :timeout}})
+             :done
+
+           state, _, _ ->
+             state
+         end, nil}
+      )
+
+    assert {:error, {:owner_unreachable, _, :timeout}} = CommaWeb.Proactive.act(args, f.ctx)
+    _ = :sys.get_state(actor)
+    {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
+    key = SalixIM.MailInteraction.key("ca_owner", args["source_ref"])
+    entry = SalixIM.MailInteraction.entries(conv)[key]
+    assert entry["state"] == "active"
+    refute entry["schedule_id"]
+
+    for other <- [%{"observation_id" => "other"}, %{"request_id" => "other"}] do
+      assert {:error, :proactive_target_required} =
+               CommaWeb.Proactive.act(Map.merge(args, other), f.ctx)
+    end
+
+    assert {:ok, %{"state" => "snoozed", "schedule_id" => schedule}} =
+             CommaWeb.Proactive.act(args, f.ctx)
+
+    assert is_binary(schedule)
+    assert {:ok, %{"schedule_id" => ^schedule}} = CommaWeb.Proactive.act(args, f.ctx)
+
+    plain = %{args | "source_ref" => "other:t1", "action" => "track"}
+
+    assert {:error, :invalid_proactive_reference} =
+             CommaWeb.Proactive.act(%{plain | "request_id" => "remind:track:interrupted"}, f.ctx)
+
+    assert {:ok, _} = CommaWeb.Proactive.act(plain, f.ctx)
+
+    assert {:error, :proactive_target_required} =
+             CommaWeb.Proactive.act(%{plain | "action" => "remind"}, f.ctx)
+  end
+
+  @tag :slice2_r2
+  test "track and remind cannot overwrite a reminder by reusing its source reference", f do
+    ctx = CommaWeb.ProactiveTurn.owner(f.ctx, f.user["id"], "别推 Monoid 任务了")
+
+    args = %{
+      "action" => "remind",
+      "source_ref" => "approval:t1",
+      "observation_id" => "obs",
+      "read" => gmail_read(),
+      "title" => "Approval",
+      "request_id" => "create",
+      "run_at" => SystemsClock.system_time(:millisecond) + 60000
+    }
+
+    assert {:ok, first} = CommaWeb.Proactive.act(args, f.ctx)
+    assert is_binary(first["schedule_id"])
+    assert {:ok, ^first} = CommaWeb.Proactive.act(args, f.ctx)
+    {:ok, _, _, home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
+
+    snapshot = fn ->
+      {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
+      SalixIM.MailInteraction.entries(conv)
+    end
+
+    before = snapshot.()
+
+    for phase <- ~w(before after) do
+      if phase == "after" do
+        assert {:ok, _} =
+                 CommaWeb.Proactive.act(
+                   %{
+                     "action" => "scope_rule",
+                     "key" => "github_repo:example/monoid",
+                     "scope_mode" => "clear",
+                     "request_id" => "clear"
+                   },
+                   ctx
+                 )
+      end
+
+      for action <- ~w(track remind) do
+        attempt =
+          Map.merge(args, %{
+            "action" => action,
+            "generation" => first["generation"],
+            "request_id" => phase <> action,
+            "run_at" => args["run_at"] + 60000
+          })
+
+        assert {:error, :proactive_target_required} = CommaWeb.Proactive.act(attempt, ctx)
+        assert snapshot.() == before
+      end
+    end
+  end
+
+  defp gmail_read do
+    %{
       "tool" => "composio.execute",
       "arguments" => %{
         "tool_slug" => "GMAIL_FETCH_MESSAGE_BY_THREAD_ID",
@@ -853,7 +967,10 @@ defmodule CommaWeb.ProactiveMailTest do
         "arguments" => %{"thread_id" => "t1"}
       }
     }
+  end
 
+  test "generic source reads retain pinned account consent before and after execution", f do
+    read = gmail_read()
     assert {:ok, data} = CommaWeb.ProactiveWatch.read(read, f.ctx)
     assert get_in(data, ["data", "id"]) == "t1"
     Provider.mode(:revoke)
@@ -2063,6 +2180,44 @@ defmodule CommaWeb.ProactiveMailTest do
              SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, id)
   end
 
+  @tag :slice2_r1
+  test "an owner reply to the current Home card can start a draft", f do
+    {:ok, mail} = ProactiveMail.read(%{"message_id" => "m1"}, f.ctx)
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(f.ctx.group_id)
+    account = mail["source"]["connection_id"]
+    key = SalixIM.MailInteraction.key(account, mail["thread_id"])
+
+    assert {:ok, value} =
+             SalixIM.ConversationServer.mail_interaction(
+               f.ctx.group_id,
+               home["conversation_id"],
+               f.user["id"],
+               f.ctx.agent_id,
+               %{
+                 "action" => "present",
+                 "account_id" => account,
+                 "key" => key,
+                 "thread_id" => mail["thread_id"],
+                 "message_id" => "m1",
+                 "subject" => "Mail",
+                 "request_id" => "card",
+                 "automatic" => true,
+                 "direct_home" => %{
+                   "content" => [%{"type" => "text", "text" => "Prepare draft?"}],
+                   "reason" => "Reply requested"
+                 }
+               }
+             )
+
+    ctx =
+      CommaWeb.ProactiveTurn.owner(f.ctx, f.user["id"], "please draft", value["home_message_id"])
+
+    assert {:ok, %{"task_id" => task}} =
+             CommaWeb.Proactive.act(%{"action" => "draft", "request_id" => "draft"}, ctx)
+
+    assert is_binary(task)
+  end
+
   test "draft click creates one canonical Task on the Group's Task agent and retries recover it",
        f do
     present!(f)
@@ -2499,7 +2654,10 @@ defmodule CommaWeb.ProactiveMailTest do
         "created_at" => SystemsClock.system_time(:millisecond)
       })
 
-    call_ctx = Map.put(f.ctx, :tool_call_id, "call_watch_quiet_1")
+    call_ctx =
+      f.ctx
+      |> Map.put(:trusted_origins, [input[:trusted_origin]])
+      |> Map.put(:tool_call_id, "call_watch_quiet_1")
 
     assert %{"state" => "quiet", "decision" => %{"decision" => "quiet"}} =
              quiet =
@@ -2663,7 +2821,7 @@ defmodule CommaWeb.ProactiveMailTest do
     notify = fn tool_call_id ->
       SalixAgent.Tools.Proactive.act(
         %{"key" => key, "action" => "notify", "reason" => "needs approval today"},
-        Map.put(f.ctx, :tool_call_id, tool_call_id)
+        f.ctx |> CommaWeb.ProactiveTurn.handoff(key) |> Map.put(:tool_call_id, tool_call_id)
       )
       |> Jason.decode!()
     end
@@ -3433,6 +3591,104 @@ defmodule CommaWeb.ProactiveMailTest do
            }
   end
 
+  test "human moment handoff uses moment routing and seals proactive_image_allowed on trusted_origin only when approved",
+       f do
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(f.ctx.group_id)
+    approved_key = SalixIM.MailInteraction.key("googlecalendar", "bday-approved")
+    blocked_key = SalixIM.MailInteraction.key("googlecalendar", "bday-blocked")
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.mail_interaction(
+               f.ctx.group_id,
+               home["conversation_id"],
+               f.user["id"],
+               f.ctx.agent_id,
+               %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "decision" => "interrupt",
+                 "urgency" => "high",
+                 "pool" => "ordinary",
+                 "reason" => "Owner birthday today.",
+                 "assessment" => %{
+                   "role" => "calendar",
+                   "link" => "named",
+                   "moment" => "celebration",
+                   "moment_key" => "birthday",
+                   "event_date" => "2026-12-28"
+                 },
+                 "key" => approved_key,
+                 "request_id" => "check:bday-approved",
+                 "account_id" => "googlecalendar",
+                 "thread_id" => "bday-approved",
+                 "message_id" => "obs-bday-approved",
+                 "subject" => "Happy birthday!",
+                 "source_url" => "https://calendar.google.com/event/bday-approved",
+                 "text" => "Today is your birthday.",
+                 "delivery" => %{
+                   "app_active" => true,
+                   "personal_targets" => [],
+                   "proactive_image_allowed" => true
+                 }
+               }
+             )
+
+    assert %{"agent_input" => %{content: approved_content, trusted_origin: approved_origin}} =
+             List.last(router_inputs(f))
+
+    assert approved_origin["proactive_handoff"] == true
+    assert approved_origin["proactive_image_allowed"] == true
+    [_prefix, approved_json] = String.split(approved_content, "\n", parts: 2)
+    approved_payload = Jason.decode!(approved_json)
+    assert approved_payload["assessment"]["moment"] == "celebration"
+    assert approved_payload["delivery"]["proactive_image_allowed"] == true
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.mail_interaction(
+               f.ctx.group_id,
+               home["conversation_id"],
+               f.user["id"],
+               f.ctx.agent_id,
+               %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "decision" => "interrupt",
+                 "urgency" => "high",
+                 "pool" => "ordinary",
+                 "reason" => "Owner birthday today.",
+                 "assessment" => %{
+                   "role" => "calendar",
+                   "link" => "named",
+                   "moment" => "celebration",
+                   "moment_key" => "birthday",
+                   "event_date" => "2026-12-28"
+                 },
+                 "key" => blocked_key,
+                 "request_id" => "check:bday-blocked",
+                 "account_id" => "googlecalendar",
+                 "thread_id" => "bday-blocked",
+                 "message_id" => "obs-bday-blocked",
+                 "subject" => "Happy birthday!",
+                 "source_url" => "https://calendar.google.com/event/bday-blocked",
+                 "text" => "Today is your birthday.",
+                 "delivery" => %{
+                   "app_active" => true,
+                   "personal_targets" => [],
+                   "proactive_image_allowed" => false
+                 }
+               }
+             )
+
+    assert %{"agent_input" => %{content: blocked_content, trusted_origin: blocked_origin}} =
+             List.last(router_inputs(f))
+
+    assert blocked_origin["proactive_handoff"] == true
+    refute Map.has_key?(blocked_origin, "proactive_image_allowed")
+    [_prefix2, blocked_json] = String.split(blocked_content, "\n", parts: 2)
+    blocked_payload = Jason.decode!(blocked_json)
+    assert blocked_payload["delivery"]["proactive_image_allowed"] == false
+  end
+
   defmodule SingleRoundRouterLLM do
     @moduledoc false
     @behaviour SalixAgent.LLM
@@ -3668,7 +3924,7 @@ defmodule CommaWeb.ProactiveMailTest do
              Enum.any?(m["content"] || [], &(&1["text"] == "SHOULD NEVER BE SENT"))
            end)
 
-    # Round 2 snoozes cleanly at generation 2, then Round 3 settles with no_reply.
+    # The stale automatic handoff cannot reschedule the new generation.
     future_ms = SystemsClock.system_time(:millisecond) + 3 * 60 * 60 * 1_000
 
     SystemsRuntime.Proc.send(
@@ -3693,7 +3949,26 @@ defmodule CommaWeb.ProactiveMailTest do
         ]}}
     )
 
-    {llm_pid_4, _messages, _tools} = await_single_round_llm!()
+    {llm_pid_4, rejected, _tools} = await_single_round_llm!()
+
+    assert Enum.any?(
+             rejected,
+             &(to_string(&1[:content] || &1["content"] || "") =~ "proactive_target_required")
+           )
+
+    {:ok, unchanged} = SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
+    entry = SalixIM.MailInteraction.entries(unchanged)[sig_key]
+    assert %{"generation" => 2, "state" => "active"} = entry
+    refute entry["schedule_id"]
+
+    assert {:ok, %{"state" => "snoozed"}} =
+             CommaWeb.HomeMail.action(f.user, %{}, f.ctx.group_id, %{
+               "action" => "snooze",
+               "key" => sig_key,
+               "generation" => 2,
+               "run_at" => future_ms,
+               "request_id" => "owner-snooze"
+             })
 
     SystemsRuntime.Proc.send(
       llm_pid_4,
@@ -3701,9 +3976,25 @@ defmodule CommaWeb.ProactiveMailTest do
        {:assistant, "",
         [
           %{
+            id: "verify-current",
+            name: "call",
+            args: %{"tool" => "proactive.state", "params" => %{}}
+          }
+        ]}}
+    )
+
+    {llm_pid_5, current, _tools} = await_single_round_llm!()
+    assert Enum.any?(current, &(to_string(&1[:content] || &1["content"] || "") =~ "snoozed"))
+
+    SystemsRuntime.Proc.send(
+      llm_pid_5,
+      {:single_round_llm_response,
+       {:assistant, "",
+        [
+          %{
             id: "end-after-snooze",
             name: "end_turn",
-            args: %{"outcome" => "done", "no_reply" => true}
+            args: %{"outcome" => "blocked", "reason" => "The handoff is stale."}
           }
         ]}}
     )
@@ -3721,6 +4012,23 @@ defmodule CommaWeb.ProactiveMailTest do
     refute Enum.any?(home_msgs_final, fn m ->
              Enum.any?(m["content"] || [], &(&1["text"] == "SHOULD NEVER BE SENT"))
            end)
+
+    wait_session_ack! = fn ->
+      wait_until!(fn ->
+        :ok = SalixAgent.TestSupport.join_session_owner(f.ctx.agent_id, router_session_id)
+
+        case SalixAgent.InternalSessionStore.read(f.ctx.agent_id, router_session_id) do
+          {:ok, session} ->
+            last = List.last(SalixAgent.InternalSession.get(session, :messages) || [])
+            is_map(last) and SalixAgent.InternalSession.last_ack_message_id(session) == last.id
+
+          _ ->
+            false
+        end
+      end)
+    end
+
+    wait_session_ack!.()
 
     # Case 3: Owner disables automatic messages mid-turn (without changing generation) ->
     # single-round end_turn refuses with :proactive_disabled, sends nothing to Home, and leaves
@@ -3841,21 +4149,6 @@ defmodule CommaWeb.ProactiveMailTest do
           }
         ]}}
     )
-
-    wait_session_ack! = fn ->
-      wait_until!(fn ->
-        :ok = SalixAgent.TestSupport.join_session_owner(f.ctx.agent_id, router_session_id)
-
-        case SalixAgent.InternalSessionStore.read(f.ctx.agent_id, router_session_id) do
-          {:ok, session} ->
-            last = List.last(SalixAgent.InternalSession.get(session, :messages) || [])
-            is_map(last) and SalixAgent.InternalSession.last_ack_message_id(session) == last.id
-
-          _ ->
-            false
-        end
-      end)
-    end
 
     wait_session_ack!.()
 

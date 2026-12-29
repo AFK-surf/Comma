@@ -171,6 +171,12 @@ defmodule SalixAgent.PlatformModelsTest do
   test "AgentControl rejects platform-specific models by default and allows them with platform_models: true",
        c do
     group_id = SalixStore.Ids.new_group_id(c.tenant)
+
+    SalixAgent.TestSupport.create_control_group!(group_id, %{
+      "tenant_id" => c.tenant,
+      "name" => "Platform models group"
+    })
+
     agent_id = SalixStore.Ids.new_agent_id(group_id)
     choice = %{"kind" => "platform", "tier" => "router", "model" => "gpt-6-sol"}
 
@@ -412,6 +418,7 @@ defmodule SalixAgent.PlatformModelsTest do
              AccountPool.dispatch(Map.put(llm, "platform_admit", admit), call_ant)
 
     assert meta["served_route"] == %{
+             "catalog_id" => choice["model"],
              "provider" => "anthropic",
              "model" => ant_route["sku"],
              "protocol" => ant_route["protocol"]

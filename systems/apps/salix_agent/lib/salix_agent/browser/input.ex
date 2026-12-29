@@ -13,25 +13,21 @@ defmodule SalixAgent.Browser.Input do
   def integer(value, min, max) when is_integer(value) and value >= min and value <= max, do: value
   def integer(_, _, _), do: invalid()
 
-  def dispatch(state, session, %{"type" => "text"} = event),
-    do: Commands.cdp(state, "Input.insertText", %{text: text(event["text"], 4096)}, session)
+  def validate(%{"type" => "text"} = event),
+    do: {"Input.insertText", %{text: text(event["text"], 4096)}}
 
-  def dispatch(state, session, %{"type" => type} = event) when type in ["keyDown", "keyUp"] do
-    Commands.cdp(
-      state,
-      "Input.dispatchKeyEvent",
-      %{
-        type: type,
-        key: text(event["key"], 128),
-        code: text(event["code"], 128),
-        modifiers: integer(event["modifiers"] || 0, 0, 15),
-        windowsVirtualKeyCode: integer(event["keyCode"] || 0, 0, 255)
-      },
-      session
-    )
+  def validate(%{"type" => type} = event) when type in ["keyDown", "keyUp"] do
+    {"Input.dispatchKeyEvent",
+     %{
+       type: type,
+       key: text(event["key"], 128),
+       code: text(event["code"], 128),
+       modifiers: integer(event["modifiers"] || 0, 0, 15),
+       windowsVirtualKeyCode: integer(event["keyCode"] || 0, 0, 255)
+     }}
   end
 
-  def dispatch(state, session, %{"type" => type} = event)
+  def validate(%{"type" => type} = event)
       when type in ~w(mousePressed mouseReleased mouseMoved mouseWheel) do
     button = event["button"] || "none"
     unless button in ~w(none left right middle), do: invalid()
@@ -59,10 +55,15 @@ defmodule SalixAgent.Browser.Input do
           }),
         else: params
 
-    Commands.cdp(state, "Input.dispatchMouseEvent", params, session)
+    {"Input.dispatchMouseEvent", params}
   end
 
-  def dispatch(_, _, _), do: invalid()
+  def validate(_), do: invalid()
+
+  def dispatch(state, session, event) do
+    {method, params} = validate(event)
+    Commands.cdp(state, method, params, session)
+  end
 
   def click(state, session, x, y) do
     for type <- ["mousePressed", "mouseReleased"],
@@ -177,19 +178,25 @@ defmodule SalixAgent.Browser.Input do
   end
 
   def release(state, session) do
-    Enum.each(~w(Shift Control Alt Meta), fn name ->
-      {key, code, value} = key(name)
-      key_event(state, session, "keyUp", key, code, value, 0)
-    end)
+    key_results =
+      Enum.map(~w(Shift Control Alt Meta), fn name ->
+        {key, code, value} = key(name)
+        key_event(state, session, "keyUp", key, code, value, 0)
+      end)
 
-    Enum.each(~w(left middle right), fn button ->
-      dispatch(state, session, %{
-        "type" => "mouseReleased",
-        "x" => 0,
-        "y" => 0,
-        "button" => button
-      })
-    end)
+    mouse_results =
+      Enum.map(~w(left middle right), fn button ->
+        dispatch(state, session, %{
+          "type" => "mouseReleased",
+          "x" => 0,
+          "y" => 0,
+          "button" => button
+        })
+      end)
+
+    if Enum.any?(key_results ++ mouse_results, &match?(%{"dialog" => true, "sent" => false}, &1)),
+      do: :deferred,
+      else: :ok
   end
 
   defp invalid, do: throw({:browser_error, "invalid_input"})

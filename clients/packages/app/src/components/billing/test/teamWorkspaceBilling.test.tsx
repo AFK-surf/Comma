@@ -54,6 +54,21 @@ describe("team workspace credits stop copy and actions", () => {
     expect(notice?.actions.map((a) => a.label)).toEqual(["View usage"]);
   });
 
+  it("shows organization pool copy and View usage for an organization spend cap", () => {
+    const status = creditsStopStatus({ exhaustionScope: "org_spend_cap_exceeded" });
+    const notice = stopNotice(status, "en");
+    expect(notice?.title).toBe(messages.billing_team_pool_exhausted_title());
+    expect(notice?.detail).toBe(messages.billing_team_pool_exhausted_detail());
+    expect(notice?.actions.map((a) => a.label)).toEqual(["View usage"]);
+    expect(
+      participantStatusLabel(
+        messages as unknown as Parameters<typeof participantStatusLabel>[0],
+        status,
+        "en"
+      )
+    ).toBe(messages.billing_team_pool_exhausted_title());
+  });
+
   it("falls back to generic team credits copy and View usage when team workspace has no exhaustionScope", () => {
     const notice = stopNotice(creditsStopStatus(), "en", {
       isTeamWorkspace: true,

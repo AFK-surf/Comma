@@ -10,47 +10,44 @@ const numberLocale = locale === "zh_Hans" ? "zh-CN" : "en-US";
 const dollars = new Intl.NumberFormat(numberLocale, {
   style: "currency",
   currency: "USD",
+  minimumFractionDigits: 0,
   maximumFractionDigits: 6,
 });
-const cents = new Intl.NumberFormat(numberLocale, {
-  style: "currency",
-  currency: "USD",
-});
-const wholeDollars = new Intl.NumberFormat(numberLocale, {
-  style: "currency",
-  currency: "USD",
-  maximumFractionDigits: 0,
+const displayCredits = new Intl.NumberFormat(numberLocale, {
+  maximumFractionDigits: 3,
 });
 
-export const creditsPerDollar = 1_000_000;
+const microCreditsPerCredit = 1_000;
+const microCreditsPerDollar = 1_000_000;
 export const creditsPerCent = 10_000;
 export const minTopupCents = 500;
 export const maxTopupCents = 5_000_000;
 
-export const formatUsd = (value: number) => dollars.format(value);
-export const usdCredits = (credits: number) => formatUsd(credits / creditsPerDollar);
-/** The dollar sign as the locale writes it (`$`, `US$`), for money fields. */
-export const usdSign =
-  cents.formatToParts(0).find((part) => part.type === "currency")?.value ?? "$";
-/** Whole dollars without cents (`$100`), otherwise every digit (`$27.15`). */
-export const usdAmount = (credits: number) =>
-  credits % creditsPerDollar === 0
-    ? wholeDollars.format(credits / creditsPerDollar)
-    : usdCredits(credits);
-/** Whole cents, rounded down so a balance never shows more than there is. */
-export const usdCents = (credits: number) =>
-  cents.format(Math.floor(credits / creditsPerCent) / 100);
-export const usdInput = (credits: number | null) =>
-  credits === null ? "" : (credits / creditsPerDollar).toFixed(6).replace(/\.?0+$/, "");
+export const usdCredits = (credits: number) =>
+  dollars.format(credits / microCreditsPerDollar);
 
-/** Parse a decimal amount without rounding it to the nearest cent or credit. */
-export function parseUsd(value: string, places: 2 | 6) {
+export const creditNumber = (credits: number) =>
+  displayCredits.format(credits / microCreditsPerCredit);
+export const creditAmount = (credits: number) => `${creditNumber(credits)} credits`;
+export const creditInput = (credits: number | null) =>
+  credits === null
+    ? ""
+    : (credits / microCreditsPerCredit).toFixed(3).replace(/\.?0+$/, "");
+
+/** Convert a displayed credit amount to the exact integer stored by the API. */
+export function parseCreditInput(value: string) {
   const text = value.trim();
   if (text === "") return null;
-  if (!new RegExp(`^\\d+(?:\\.\\d{1,${places}})?$`).test(text)) return undefined;
-  const [whole, fraction = ""] = text.split(".");
-  const units = Number(whole) * 10 ** places + Number(fraction.padEnd(places, "0"));
-  return Number.isSafeInteger(units) ? units : undefined;
+  const match = /^(\d+)(?:\.(\d{1,3}))?$/.exec(text);
+  if (!match) return undefined;
+  const units = BigInt(match[1]!) * 1_000n + BigInt((match[2] ?? "").padEnd(3, "0"));
+  return units <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(units) : undefined;
+}
+
+export function parseTopupCents(value: string) {
+  const credits = parseCreditInput(value);
+  if (typeof credits !== "number") return credits;
+  return credits % creditsPerCent === 0 ? credits / creditsPerCent : undefined;
 }
 
 const cardBrands: Record<string, string> = {

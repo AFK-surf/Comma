@@ -6,7 +6,7 @@ import { FileTypeIcon } from "@comma/ui/components/file-type-icon";
 import {
   CrossLargeIcon,
   MoreHorizontalIcon,
-  SquareGridCircleIcon,
+  ShapesPlusXSquareCircleIcon,
 } from "@comma/ui/components/icons";
 import {
   Menu,
@@ -445,7 +445,7 @@ export function CollabGuestWorkspace({
             aria-pressed={effectiveWhiteboardOpen}
             data-testid="collab-guest-whiteboard-toggle"
             hierarchy={effectiveWhiteboardOpen ? "secondary-gray" : "tertiary-gray"}
-            iconLeading={<SquareGridCircleIcon className="size-4" />}
+            iconLeading={<ShapesPlusXSquareCircleIcon className="size-4" />}
             onPress={() => setWhiteboardOpen((open) => !open)}
             size="small"
           >

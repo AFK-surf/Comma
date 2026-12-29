@@ -256,6 +256,19 @@ for (const name of ["motionLoginCodeError", "motionMascotElastic", "motionRailFo
 for (const [part, v] of Object.entries(motion.motionMessageSend)) {
   scalars(ident(["motion_message_send", part]), v, `motionMessageSend.${part}`);
 }
+// (a widget being made: its numbers, and by the card's size its columns and its scenes, each pen (path, to, bars))
+scalars("motion_widget_grid", motion.motionWidgetGrid, "motionWidgetGrid");
+scalars("motion_widget_cast", motion.motionWidgetCast, "motionWidgetCast");
+for (const size of ["regular", "large"]) {
+  const { columns, scenes } = motion.motionWidgetGrid[size];
+  const tuple = (v) => `(${v.map(dbl).join(", ")})`;
+  scalars(`motion_widget_grid_${size}`, { columns }, `motionWidgetGrid.${size}`);
+  doc(`motionWidgetGrid.${size} \`scenes\`: each its pens, a pen (path, to, bars).`);
+  say(`pub let motion_widget_grid_${size}_scenes : Array[Array[(Array[(Double, Double)], (Double, Double), Array[(Double, Double, Double)])]] = [`);
+  for (const pens of scenes) say(`  [${pens.map(({ path, to, bars }) => `([${path.map(tuple).join(", ")}], ${tuple(to)}, [${bars.map(tuple).join(", ")}])`).join(", ")}],`);
+  say("]");
+  count++;
+}
 // (the cleared deck's burst: its numbers, and its ranges as (least, most))
 scalars("motion_routine_cleared", motion.motionRoutineCleared, "motionRoutineCleared");
 for (const [k, v] of Object.entries(motion.motionRoutineCleared)) {

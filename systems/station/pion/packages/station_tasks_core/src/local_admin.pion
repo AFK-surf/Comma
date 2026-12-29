@@ -1,0 +1,1161 @@
+// LocalAdmin protocol layer (RFC43 §3.3 & REQ-GOV-05), aligned 1:1 with:
+//   - `systems/station/src/accounts/local-admin.ts`
+//   - `systems/station/src/tasks/proactive-local-cli.ts`
+//   - `clients/pion/packages/comma_desktop/src/local_station.pion`
+//
+// Proactive CLI preferences, choices, and confirmations are stored per-scope in
+// SQLite (`TaskDb`) and updated atomically inside `BEGIN IMMEDIATE ... COMMIT`
+// transactions so independent handles for different users/scopes never overwrite
+// each other and failed writes roll back cleanly.
+
+import "base_codec"
+import "crypto"
+import "fs"
+import "rand"
+import "sql_db"
+
+pub let LOCAL_ADMIN_MAX_BODY : Int = 65536
+pub let MAX_CONFIRMATION_MS : Int64 = 900000L
+let LOCAL_CLI_MAX_FIELD : Int = 512
+let LOCAL_CLI_MAX_DIR : Int = 4096
+
+// ── Bootstrap files: local-admin.token (0600) & run/local-admin.address ──────
+
+pub fn local_admin_token_path(data_dir : String) -> String {
+  path_join(data_dir, "local-admin.token")
+}
+
+pub fn local_admin_runtime_dir(data_dir : String) -> String {
+  path_join(data_dir, "run")
+}
+
+pub fn local_admin_socket_path(data_dir : String) -> String {
+  local_admin_address(data_dir, "unix")
+}
+
+pub fn local_admin_address_path(data_dir : String) -> String {
+  path_join(local_admin_runtime_dir(data_dir), "local-admin.address")
+}
+
+/// Exact address formula matching `local-admin.ts:53-56`:
+/// - Unix: `<data>/run/local-admin.sock`
+/// - Windows: `\\.\pipe\comma-station-local-admin-<sha256(data)[0..24]>`
+pub fn local_admin_address(data_dir : String, os_name : String) -> String {
+  if os_name != "windows" {
+    let mut root = data_dir
+    while root.ends_with("/") {
+      root = root.slice(0, root.length() - 1).to_string()
+    }
+    let preferred = root + "/run/local-admin.sock"
+    if preferred.to_bytes().length() <= 96 {
+      return preferred
+    }
+    let digest = crypto::sha256_hex(root.to_bytes())
+    return "/tmp/comma-la-" + digest.slice(0, 24).to_string() + ".sock"
+  }
+  let hash = crypto::sha256_hex(data_dir.to_bytes())
+  "\\\\.\\pipe\\comma-station-local-admin-" + hash.slice(0, 24).to_string()
+}
+
+fn atomic_write_small_file(w : World, path : String, data : Bytes, mode : Int) -> Result[Unit, String] {
+  let suffix = match rand::random_hex(w, 8) {
+    Ok(h) => h
+    Err(_) => "tmp"
+  }
+  let tmp = path + ".tmp." + suffix
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    create: true,
+    truncate: true,
+    mode,
+  }
+  let f = match fs::open(w, tmp, opts) {
+    Ok(fh) => fh
+    Err(e) => return Err("open tmp " + tmp + ": " + e.message)
+  }
+  let write_res = match fs::write_all(w, f, data) {
+    Ok(_) =>
+    match fs::sync(w, f) {
+      Ok(_) => Ok(())
+      Err(e) => Err("sync tmp: " + e.message)
+    }
+    Err(e) => Err("write tmp: " + e.message)
+  }
+  let _ = fs::close(w, f)
+  match write_res {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::remove_file(w, tmp)
+      return Err(e)
+    }
+  }
+  if !is_win() {
+    let _ = fs::set_permissions(w, tmp, mode)
+  }
+  match fs::rename(w, tmp, path) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      let _ = fs::remove_file(w, tmp)
+      Err("rename tmp -> " + path + ": " + e.message)
+    }
+  }
+}
+
+/// Atomically creates `<data_dir>/local-admin.token` with mode 0600 if absent,
+/// or returns the existing trimmed token. `token_gen` is injectable for deterministic tests.
+pub fn ensure_local_admin_token(
+  w : World,
+  data_dir : String,
+  token_gen : Option[() -> String],
+) -> Result[String, String] {
+  if data_dir.trim() == "" {
+    return Err("data_dir is required")
+  }
+  match fs::create_dir_all(w, data_dir) {
+    Ok(_) => ()
+    Err(e) => return Err("create data_dir: " + e.message)
+  }
+  let path = local_admin_token_path(data_dir)
+  match fs::read_file(w, path) {
+    Ok(existing) => {
+      if !is_win() {
+        let _ = fs::set_permissions(w, path, 384)
+      }
+      let trimmed = existing.to_string().trim().to_string()
+      if trimmed != "" {
+        return Ok(trimmed)
+      }
+    }
+    Err(_) => ()
+  }
+  let generated = match token_gen {
+    Some(f) => f()
+    None =>
+    match rand::random_hex(w, 32) {
+      Ok(h) => h
+      Err(e) => return Err("random token: " + e.message)
+    }
+  }
+  let trimmed = generated.trim().to_string()
+  if trimmed == "" {
+    return Err("generated token is empty")
+  }
+  let opts = fs::OpenOptions::{
+    ..fs::open_options(),
+    read: false,
+    write: true,
+    create: true,
+    create_new: true,
+    mode: 384,
+  }
+  match fs::open(w, path, opts) {
+    Ok(f) => {
+      let write_res = match fs::write_all(w, f, trimmed.to_bytes()) {
+        Ok(_) =>
+        match fs::sync(w, f) {
+          Ok(_) => Ok(())
+          Err(e) => Err("sync token: " + e.message)
+        }
+        Err(e) => Err("write token: " + e.message)
+      }
+      let _ = fs::close(w, f)
+      write_res?
+    }
+    Err(_) => ()
+  }
+  if !is_win() {
+    let _ = fs::set_permissions(w, path, 384)
+  }
+  match fs::read_file(w, path) {
+    Ok(bytes) => {
+      let existing_tok = bytes.to_string().trim().to_string()
+      if existing_tok != "" {
+        Ok(existing_tok)
+      } else {
+        // File was left empty by an interrupted first start; atomically replace with generated token.
+        atomic_write_small_file(w, path, trimmed.to_bytes(), 384)?
+        Ok(trimmed)
+      }
+    }
+    Err(e) => Err("read token: " + e.message)
+  }
+}
+
+/// Atomically writes `<data_dir>/run/local-admin.address` (mode 0600, `run/` mode 0700 on Unix).
+pub fn write_local_admin_address(w : World, data_dir : String, address : String) -> Result[String, String] {
+  if data_dir.trim() == "" || address.trim() == "" {
+    return Err("data_dir and address are required")
+  }
+  let rdir = local_admin_runtime_dir(data_dir)
+  match fs::create_dir_all(w, rdir) {
+    Ok(_) => ()
+    Err(e) => return Err("create run dir: " + e.message)
+  }
+  if !is_win() {
+    let _ = fs::set_permissions(w, rdir, 448)
+  }
+  let path = local_admin_address_path(data_dir)
+  atomic_write_small_file(w, path, address.to_bytes(), 384)?
+  Ok(path)
+}
+
+// ── Constant-time Bearer auth ────────────────────────────────────────────────
+
+pub fn constant_time_eq(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut diff = 0
+  for i in 0..<a.length() {
+    diff = diff | (a[i].to_int() ^ b[i].to_int())
+  }
+  diff == 0
+}
+
+pub fn local_admin_authorized(auth_header : Option[String], expected_token : String) -> Bool {
+  if expected_token == "" {
+    return false
+  }
+  match auth_header {
+    Some(given) => constant_time_eq(given.to_bytes(), ("Bearer " + expected_token).to_bytes())
+    None => false
+  }
+}
+
+// ── HTTP request/response types & URL helpers ────────────────────────────────
+
+pub struct LocalAdminRequest {
+  pub method : String
+  pub target : String
+  pub headers : Array[(String, String)]
+  pub body : String
+}
+
+pub struct LocalAdminResponse {
+  pub status : Int
+  pub body : String
+}
+
+fn ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(b[i])
+    }
+  }
+  sb.to_string()
+}
+
+fn header_get_ci(headers : Array[(String, String)], name_lower : String) -> Option[String] {
+  for pair in headers {
+    if ascii_lower(pair.0) == name_lower {
+      return Some(pair.1)
+    }
+  }
+  None
+}
+
+fn json_resp(status : Int, body : base_codec::Json) -> LocalAdminResponse {
+  LocalAdminResponse::{ status, body: base_codec::json_stringify(body) }
+}
+
+fn error_resp(status : Int, code : String, message : Option[String]) -> LocalAdminResponse {
+  let fields : Array[(String, base_codec::Json)] = [("error", base_codec::json_str(code))]
+  match message {
+    Some(m) => fields.push(("message", base_codec::json_str(m)))
+    None => ()
+  }
+  json_resp(status, base_codec::json_obj(fields))
+}
+
+fn hex_val(b : Int) -> Int {
+  if b >= 48 && b <= 57 {
+    b - 48
+  } else if b >= 65 && b <= 70 {
+    b - 55
+  } else if b >= 97 && b <= 102 {
+    b - 87
+  } else {
+    -1
+  }
+}
+
+pub fn url_decode(s : String) -> Option[String] {
+  let b = s.to_bytes()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c == 37 {
+      if i + 2 >= b.length() {
+        return None
+      }
+      let hi = hex_val(b[i + 1].to_int() & 0xFF)
+      let lo = hex_val(b[i + 2].to_int() & 0xFF)
+      if hi < 0 || lo < 0 {
+        return None
+      }
+      sb.write_byte(((hi << 4) | lo).to_byte())
+      i = i + 3
+    } else if c == 43 {
+      sb.write_byte((32).to_byte())
+      i = i + 1
+    } else {
+      sb.write_byte(b[i])
+      i = i + 1
+    }
+  }
+  Some(sb.to_string())
+}
+
+fn split_path_and_query(target : String) -> (String, String) {
+  let b = target.to_bytes()
+  for i in 0..<b.length() {
+    if b[i].to_int() == 63 {
+      return (b.slice(0, i).to_string(), b.slice(i + 1, b.length()).to_string())
+    }
+  }
+  (target, "")
+}
+
+fn parse_query_params(query : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  if query == "" {
+    return out
+  }
+  let b = query.to_bytes()
+  let mut start = 0
+  let mut i = 0
+  while i <= b.length() {
+    if i == b.length() || b[i].to_int() == 38 {
+      if i > start {
+        let part = b.slice(start, i)
+        let mut eq = -1
+        for j in 0..<part.length() {
+          if part[j].to_int() == 61 {
+            eq = j
+            break
+          }
+        }
+        if eq >= 0 {
+          let rk = part.slice(0, eq).to_string()
+          let rv = part.slice(eq + 1, part.length()).to_string()
+          match (url_decode(rk), url_decode(rv)) {
+            (Some(k), Some(v)) => out.set(k, v)
+            _ => ()
+          }
+        }
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn split_path_segments(path : String) -> Array[String] {
+  let out : Array[String] = []
+  let b = path.to_bytes()
+  let mut start = 0
+  let mut i = 0
+  while i <= b.length() {
+    if i == b.length() || b[i].to_int() == 47 {
+      if i > start {
+        out.push(b.slice(start, i).to_string())
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+fn parse_json_object_body(body : String) -> Result[base_codec::Json, LocalAdminResponse] {
+  if body.to_bytes().length() > LOCAL_ADMIN_MAX_BODY {
+    return Err(error_resp(413, "payload_too_large", Some("request body too large")))
+  }
+  match base_codec::json_parse(body) {
+    base_codec::JsonParseResult::Ok(j) =>
+    match j {
+      base_codec::Json::Obj(_) => Ok(j)
+      _ => Err(error_resp(400, "bad_request", Some("expected JSON object")))
+    }
+    base_codec::JsonParseResult::Err(_) => Err(error_resp(400, "bad_request", Some("invalid JSON")))
+  }
+}
+
+// ── Accounts state (`/local/accounts*`) ──────────────────────────────────────
+
+pub struct LocalEndpointView {
+  pub address : String
+  pub keyed : Bool
+  pub models : Array[String]
+  pub state : String
+  pub detail : String
+  pub checked_at : String
+}
+
+pub struct LocalAccountRuntimeState {
+  pub runtime : String
+  pub mut source : String
+  pub mut chosen : Bool
+  pub mut workspace_available : Bool
+  pub mut workspace_accounts : Int
+  pub mut local_signing_in : Bool
+  pub mut endpoint : Option[LocalEndpointView]
+}
+
+pub struct LocalWorkspaceState {
+  pub workspace_id : String
+  pub runtimes : Array[LocalAccountRuntimeState]
+}
+
+fn endpoint_to_json(ep : LocalEndpointView) -> base_codec::Json {
+  base_codec::json_obj([
+    ("address", base_codec::json_str(ep.address)),
+    ("keyed", base_codec::json_bool(ep.keyed)),
+    ("models", jstr_arr(ep.models)),
+    ("state", base_codec::json_str(ep.state)),
+    ("detail", base_codec::json_str(ep.detail)),
+    ("checked_at", base_codec::json_str(ep.checked_at)),
+  ])
+}
+
+fn accounts_view_json(workspaces : Array[LocalWorkspaceState]) -> base_codec::Json {
+  let ws_arr : Array[base_codec::Json] = []
+  for ws in workspaces {
+    let rt_fields : Array[(String, base_codec::Json)] = []
+    for rt in ws.runtimes {
+      let local_val = if rt.source == "local" {
+        base_codec::json_obj([("signingIn", base_codec::json_bool(rt.local_signing_in))])
+      } else {
+        base_codec::json_null()
+      }
+      let ep_val = match rt.endpoint {
+        Some(ep) => endpoint_to_json(ep)
+        None => base_codec::json_null()
+      }
+      rt_fields.push((
+        rt.runtime,
+        base_codec::json_obj([
+          ("source", base_codec::json_str(rt.source)),
+          ("chosen", base_codec::json_bool(rt.chosen)),
+          ("workspaceAvailable", base_codec::json_bool(rt.workspace_available)),
+          ("workspaceAccounts", base_codec::json_int(rt.workspace_accounts)),
+          ("local", local_val),
+          ("endpoint", ep_val),
+        ]),
+      ))
+    }
+    ws_arr.push(
+      base_codec::json_obj([
+        ("workspaceId", base_codec::json_str(ws.workspace_id)),
+        ("runtimes", base_codec::json_obj(rt_fields)),
+      ]),
+    )
+  }
+  base_codec::json_obj([("workspaces", base_codec::json_arr(ws_arr))])
+}
+
+// ── Proactive CLI SQLite helpers (`/local/proactive-cli/*`) ──────────────────
+
+fn all_local_cli_runtimes() -> Array[String] {
+  ["claude", "codex", "cursor", "dsh", "agy"]
+}
+
+fn legacy_local_cli_runtimes() -> Array[String] {
+  ["claude", "codex", "cursor", "dsh"]
+}
+
+fn is_known_local_cli_runtime(rt : String) -> Bool {
+  for r in all_local_cli_runtimes() {
+    if r == rt {
+      return true
+    }
+  }
+  false
+}
+
+fn valid_cli_field(raw : Option[String], max_len : Int) -> Option[String] {
+  match raw {
+    Some(s) => {
+      let t = s.trim().to_string()
+      if t == "" || t.to_bytes().length() > max_len {
+        None
+      } else {
+        Some(t)
+      }
+    }
+    None => None
+  }
+}
+
+fn scope_from_map(m : Map[String, String]) -> Option[(String,String,String)] {
+  let u = valid_cli_field(m.get("user_id"), LOCAL_CLI_MAX_FIELD)?
+  let w = valid_cli_field(m.get("workspace_id"), LOCAL_CLI_MAX_FIELD)?
+  let d = valid_cli_field(m.get("device_id"), LOCAL_CLI_MAX_FIELD)?
+  Some((u,w,d))
+}
+
+fn scope_from_json(j : base_codec::Json) -> Option[(String,String,String)] {
+  let u = valid_cli_field(jget_str(j, "user_id"), LOCAL_CLI_MAX_FIELD)?
+  let w = valid_cli_field(jget_str(j, "workspace_id"), LOCAL_CLI_MAX_FIELD)?
+  let d = valid_cli_field(jget_str(j, "device_id"), LOCAL_CLI_MAX_FIELD)?
+  Some((u,w,d))
+}
+
+struct CliScopeRow {
+  revision : Int64
+  choice_runtime : Option[String]
+  choice_target_dir : Option[String]
+  choice_updated_at : Option[Int64]
+  prefs : Map[String, (Bool, Int64)]
+}
+
+fn bump_cli_revision(d : sql_db::Db, skey : (String,String,String)) -> Result[Unit,String] {
+  match d.run_args("INSERT INTO proactive_local_cli_revisions(user_id,workspace_id,device_id,revision) VALUES(?,?,?,1) ON CONFLICT(user_id,workspace_id,device_id) DO UPDATE SET revision=revision+1",[sql_db::SqlArg::Str(skey.0),sql_db::SqlArg::Str(skey.1),sql_db::SqlArg::Str(skey.2)]) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message)
+  }
+}
+
+fn load_cli_scope(d : sql_db::Db, skey : (String,String,String)) -> Result[CliScopeRow, String] {
+  let mut revision = 0L
+  let mut choice_runtime : Option[String] = None
+  let mut choice_target_dir : Option[String] = None
+  let mut choice_updated_at : Option[Int64] = None
+  match d.each_row_args(
+    "SELECT r.revision,c.runtime,c.target_dir,c.updated_at FROM proactive_local_cli_revisions r LEFT JOIN proactive_local_cli_choices c USING(user_id,workspace_id,device_id) WHERE r.user_id=? AND r.workspace_id=? AND r.device_id=?",
+    [sql_db::SqlArg::Str(skey.0),sql_db::SqlArg::Str(skey.1),sql_db::SqlArg::Str(skey.2)],
+    fn(cur : sql_db::RowCursor) {
+      revision = cur.raw_i64(0)
+      choice_runtime = cur.opt_str(1)
+      choice_target_dir = cur.opt_str(2)
+      choice_updated_at = cur.opt_i64(3)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  let prefs : Map[String, (Bool, Int64)] = Map::new()
+  match d.each_row_args(
+    "SELECT runtime, enabled, updated_at FROM proactive_local_cli_preferences WHERE user_id=? AND workspace_id=? AND device_id=?",
+    [sql_db::SqlArg::Str(skey.0),sql_db::SqlArg::Str(skey.1),sql_db::SqlArg::Str(skey.2)],
+    fn(cur : sql_db::RowCursor) {
+      prefs.set(cur.str(0), (cur.is_one(1), cur.raw_i64(2)))
+    },
+  ) {
+    Ok(_) => Ok(CliScopeRow::{ revision, choice_runtime, choice_target_dir, choice_updated_at, prefs })
+    Err(e) => Err(e.message)
+  }
+}
+
+fn cli_scope_state_json(row : CliScopeRow, open_runtimes : Bool) -> base_codec::Json {
+  let runtimes = if open_runtimes { all_local_cli_runtimes() } else { legacy_local_cli_runtimes() }
+  let pref_items : Array[base_codec::Json] = []
+  for rt in runtimes {
+    let (en, upd) = match row.prefs.get(rt) {
+      Some((b, t)) => (b, Some(t))
+      None => (false, None)
+    }
+    pref_items.push(base_codec::json_obj([
+      ("runtime", base_codec::json_str(rt)),
+      ("enabled", base_codec::json_bool(en)),
+      ("updated_at_ms", jopt_int64(upd)),
+    ]))
+  }
+  let choice_j = match (row.choice_runtime, row.choice_target_dir) {
+    (Some(rt), Some(td)) =>
+    base_codec::json_obj([
+      ("runtime", base_codec::json_str(rt)),
+      ("target_dir", base_codec::json_str(td)),
+      ("updated_at_ms", jopt_int64(row.choice_updated_at)),
+    ])
+    _ => base_codec::json_null()
+  }
+  base_codec::json_obj([
+    ("revision", base_codec::json_int64(row.revision)),
+    ("preferences", base_codec::json_arr(pref_items)),
+    ("choice", choice_j),
+  ])
+}
+
+// ── LocalAdmin handler ───────────────────────────────────────────────────────
+
+pub struct LocalAdmin {
+  token : String
+  clock : () -> Int64
+  workspaces : Array[LocalWorkspaceState]
+  db : TaskDb
+  owns_db : Bool
+}
+
+pub fn LocalAdmin::new(
+  token : String,
+  clock : () -> Int64,
+  workspaces : Array[LocalWorkspaceState],
+  db : Option[TaskDb] = None,
+) -> Result[LocalAdmin, String] {
+  let (task_db, owns_db) = match db {
+    Some(d) => (d, false)
+    None => (TaskDb::open_memory()?, true)
+  }
+  Ok(LocalAdmin::{ token, clock, workspaces, db: task_db, owns_db })
+}
+
+/// Releases the owned in-memory SQLite database when `LocalAdmin` was created without an external `TaskDb`.
+pub fn LocalAdmin::close(self : LocalAdmin) -> Result[Unit, String] {
+  if self.owns_db {
+    self.db.close()
+  } else {
+    Ok(())
+  }
+}
+
+pub fn LocalAdmin::confirmation_count(self : LocalAdmin) -> Int {
+  if self.db.is_closed() {
+    return 0
+  }
+  let mut cnt = 0
+  let _ = self.db.db().each_row_args(
+    "SELECT COUNT(*) FROM proactive_local_cli_confirmations",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      cnt = cur.raw_i64(0).to_int()
+    },
+  )
+  cnt
+}
+
+pub fn LocalAdmin::handle(self : LocalAdmin, req : LocalAdminRequest) -> LocalAdminResponse {
+  if !local_admin_authorized(header_get_ci(req.headers, "authorization"), self.token) {
+    return error_resp(401, "unauthorized", None)
+  }
+  let (path, query) = split_path_and_query(req.target)
+  if path.starts_with("/local/proactive-cli/") {
+    return self.handle_proactive_cli(req, path, query)
+  }
+  if path == "/local/accounts" {
+    if req.method == "GET" {
+      return json_resp(200, accounts_view_json(self.workspaces))
+    }
+    return error_resp(405, "method_not_allowed", None)
+  }
+  let segs = split_path_segments(path)
+  if segs.length() >= 4 && segs.length() <= 5 && segs[0] == "local" && segs[1] == "accounts" {
+    let is_signin = segs.length() == 5
+    if is_signin && segs[4] != "sign-in" {
+      return error_resp(404, "not_found", None)
+    }
+    if url_decode(segs[2]).unwrap_or("") == "" || url_decode(segs[3]).unwrap_or("") == "" {
+      return error_resp(400,"bad_request",Some("invalid workspace or runtime"))
+    }
+    if (!is_signin && req.method == "PUT") || (is_signin && (req.method == "POST" || req.method == "DELETE")) {
+      return error_resp(501,"not_implemented",Some("account changes are not available on this host"))
+    }
+    return error_resp(405, "method_not_allowed", None)
+  }
+  error_resp(404, "not_found", None)
+}
+
+fn LocalAdmin::handle_proactive_cli(
+  self : LocalAdmin,
+  req : LocalAdminRequest,
+  path : String,
+  query : String,
+) -> LocalAdminResponse {
+  if self.db.is_closed() {
+    return error_resp(500, "closed", Some("local admin database is closed"))
+  }
+  let open_runtimes = match header_get_ci(req.headers, "x-comma-open-runtimes") {
+    Some(v) => v == "1"
+    None => false
+  }
+  if req.method == "GET" || req.method == "DELETE" {
+    let qmap = parse_query_params(query)
+    let skey = match scope_from_map(qmap) {
+      Some(s) => s
+      None => return error_resp(400, "bad_request", None)
+    }
+    if path == "/local/proactive-cli/preferences" && req.method == "GET" {
+      match load_cli_scope(self.db.db(), skey) {
+        Ok(row) => {
+          let state_j = cli_scope_state_json(row, open_runtimes)
+          let prefs_j = base_codec::json_get(state_j, "preferences").unwrap_or(base_codec::json_arr([]))
+          return json_resp(200, base_codec::json_obj([("preferences", prefs_j), ("state", state_j)]))
+        }
+        Err(e) => return error_resp(500, "storage_error", Some(e))
+      }
+    }
+    if path == "/local/proactive-cli/choice" && req.method == "GET" {
+      match load_cli_scope(self.db.db(), skey) {
+        Ok(row) => {
+          let state_j = cli_scope_state_json(row, open_runtimes)
+          let choice_j = base_codec::json_get(state_j, "choice").unwrap_or(base_codec::json_null())
+          return json_resp(200, base_codec::json_obj([("choice", choice_j), ("state", state_j)]))
+        }
+        Err(e) => return error_resp(500, "storage_error", Some(e))
+      }
+    }
+    if path == "/local/proactive-cli/choice" && req.method == "DELETE" {
+      let res = self.db.tx(fn(d : sql_db::Db) -> Result[LocalAdminResponse, String] {
+        bump_cli_revision(d,skey)?
+        match d.run_args("DELETE FROM proactive_local_cli_choices WHERE user_id=? AND workspace_id=? AND device_id=?", [sql_db::SqlArg::Str(skey.0),sql_db::SqlArg::Str(skey.1),sql_db::SqlArg::Str(skey.2)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+        let updated = load_cli_scope(d, skey)?
+        let state_j = cli_scope_state_json(updated, open_runtimes)
+        Ok(json_resp(200, base_codec::json_obj([("choice", base_codec::json_null()), ("state", state_j)])))
+      })
+      return match res {
+        Ok(r) => r
+        Err(e) => error_resp(500, "storage_error", Some(e))
+      }
+    }
+    return error_resp(404, "not_found", None)
+  }
+
+  let body = match parse_json_object_body(req.body) {
+    Ok(b) => b
+    Err(r) => return r
+  }
+  let now = (self.clock)()
+
+  if path == "/local/proactive-cli/preferences" && req.method == "PUT" {
+    let skey = match scope_from_json(body) {
+      Some(s) => s
+      None => return error_resp(400, "bad_request", Some("scope fields required"))
+    }
+    let runtime = jget_trimmed_str(body, "runtime")
+    let enabled = match jget_bool(body, "enabled") {
+      Some(b) => b
+      None => return error_resp(400, "bad_request", Some("enabled boolean required"))
+    }
+    let given_rev = jget_nonneg_int64(body, "revision")
+    let res = self.db.tx(fn(d : sql_db::Db) -> Result[LocalAdminResponse, String] {
+      let row = load_cli_scope(d, skey)?
+      if !is_known_local_cli_runtime(runtime) {
+        let state_j = cli_scope_state_json(row, open_runtimes)
+        return Ok(json_resp(
+          400,
+          base_codec::json_obj([
+            ("error", base_codec::json_str("bad_request")),
+            ("message", base_codec::json_str("unknown runtime")),
+            ("state", state_j),
+          ]),
+        ))
+      }
+      // Grants (enabled == true) require matching revision; revokes (enabled == false) never fail for stale revision.
+      if enabled {
+        match given_rev {
+          Some(r) if r == row.revision => ()
+          _ => {
+            let state_j = cli_scope_state_json(row, open_runtimes)
+            return Ok(json_resp(
+              409,
+              base_codec::json_obj([
+                ("error", base_codec::json_str("stale_write")),
+                ("message", base_codec::json_str("revision mismatch")),
+                ("state", state_j),
+              ]),
+            ))
+          }
+        }
+      }
+      bump_cli_revision(d,skey)?
+      if !enabled {
+        match d.run_args("DELETE FROM proactive_local_cli_choices WHERE user_id=? AND workspace_id=? AND device_id=? AND runtime=?", [sql_db::SqlArg::Str(skey.0),sql_db::SqlArg::Str(skey.1),sql_db::SqlArg::Str(skey.2),sql_db::SqlArg::Str(runtime)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      match d.run_args(
+        "INSERT INTO proactive_local_cli_preferences (user_id, workspace_id, device_id, runtime, enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, workspace_id, device_id, runtime) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+        [
+          sql_db::SqlArg::Str(skey.0),sql_db::SqlArg::Str(skey.1),sql_db::SqlArg::Str(skey.2),
+          sql_db::SqlArg::Str(runtime),
+          sql_bool(enabled),
+          sql_db::SqlArg::I64(now),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      if !enabled {
+        match d.run_args(
+          "DELETE FROM proactive_local_cli_confirmations WHERE user_id=? AND workspace_id=? AND device_id=? AND runtime = ?",
+          [sql_db::SqlArg::Str(skey.0),sql_db::SqlArg::Str(skey.1),sql_db::SqlArg::Str(skey.2), sql_db::SqlArg::Str(runtime)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      let updated = load_cli_scope(d, skey)?
+      let state_j = cli_scope_state_json(updated, open_runtimes)
+      Ok(json_resp(
+        200,
+        base_codec::json_obj([
+          ("runtime", base_codec::json_str(runtime)),
+          ("enabled", base_codec::json_bool(enabled)),
+          ("state", state_j),
+        ]),
+      ))
+    })
+    return match res {
+      Ok(r) => r
+      Err(e) => error_resp(500, "storage_error", Some(e))
+    }
+  }
+
+  if path == "/local/proactive-cli/choice" && req.method == "PUT" {
+    let skey = match scope_from_json(body) {
+      Some(s) => s
+      None => return error_resp(400, "bad_request", Some("scope fields required"))
+    }
+    let runtime = jget_trimmed_str(body, "runtime")
+    let target_dir = match valid_cli_field(jget_str(body, "target_dir"), LOCAL_CLI_MAX_DIR) {
+      Some(d) => d
+      None => return error_resp(400, "bad_request", Some("target_dir required"))
+    }
+    let given_rev = jget_nonneg_int64(body, "revision")
+    let res = self.db.tx(fn(d : sql_db::Db) -> Result[LocalAdminResponse, String] {
+      let row = load_cli_scope(d, skey)?
+      if !is_known_local_cli_runtime(runtime) {
+        let state_j = cli_scope_state_json(row, open_runtimes)
+        return Ok(json_resp(
+          400,
+          base_codec::json_obj([
+            ("error", base_codec::json_str("bad_request")),
+            ("message", base_codec::json_str("unknown runtime")),
+            ("state", state_j),
+          ]),
+        ))
+      }
+      match given_rev {
+        Some(r) if r == row.revision => ()
+        _ => {
+          let state_j = cli_scope_state_json(row, open_runtimes)
+          return Ok(json_resp(
+            409,
+            base_codec::json_obj([
+              ("error", base_codec::json_str("stale_write")),
+              ("message", base_codec::json_str("revision mismatch")),
+              ("state", state_j),
+            ]),
+          ))
+        }
+      }
+      let real_target_dir = match self.db.real_dir(target_dir) {
+        Some(dir) => dir
+        None => {
+          let state_j = cli_scope_state_json(row, open_runtimes)
+          return Ok(json_resp(
+            409,
+            base_codec::json_obj([
+              ("error", base_codec::json_str("target_dir_missing")),
+              ("message", base_codec::json_str("the working directory is not a directory")),
+              ("state", state_j),
+            ]),
+          ))
+        }
+      }
+      bump_cli_revision(d,skey)?
+      match d.run_args(
+        "INSERT INTO proactive_local_cli_choices(user_id,workspace_id,device_id,runtime,target_dir,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,workspace_id,device_id) DO UPDATE SET runtime=excluded.runtime,target_dir=excluded.target_dir,updated_at=excluded.updated_at",
+        [
+          sql_db::SqlArg::Str(skey.0),sql_db::SqlArg::Str(skey.1),sql_db::SqlArg::Str(skey.2),
+          sql_db::SqlArg::Str(runtime),
+          sql_db::SqlArg::Str(real_target_dir),
+          sql_db::SqlArg::I64(now),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      let updated = load_cli_scope(d, skey)?
+      let state_j = cli_scope_state_json(updated, open_runtimes)
+      let choice_j = base_codec::json_get(state_j, "choice").unwrap_or(base_codec::json_null())
+      Ok(json_resp(200, base_codec::json_obj([("choice", choice_j), ("state", state_j)])))
+    })
+    return match res {
+      Ok(r) => r
+      Err(e) => error_resp(500, "storage_error", Some(e))
+    }
+  }
+
+  if path == "/local/proactive-cli/confirmations" && req.method == "POST" {
+    let binding = match base_codec::json_get(body, "binding") {
+      Some(b) => b
+      None => return error_resp(400, "bad_request", Some("binding required"))
+    }
+    let skey = match scope_from_json(binding) {
+      Some(s) => s
+      None => return error_resp(400, "bad_request", Some("binding scope required"))
+    }
+    let action_gen = match valid_cli_field(jget_str(body, "action_generation"), LOCAL_CLI_MAX_FIELD) {
+      Some(g) => g
+      None => return error_resp(400, "bad_request", Some("action_generation required"))
+    }
+    let raw_expires = match jget_int64(body, "expires_at_ms") {
+      Some(e) => e
+      None => return error_resp(400, "bad_request", Some("expires_at_ms is required"))
+    }
+    let clamped_expires = if raw_expires > now + MAX_CONFIRMATION_MS { now + MAX_CONFIRMATION_MS } else { raw_expires }
+    let runtime = jget_trimmed_str(binding, "runtime")
+    let target_dir = match valid_cli_field(jget_str(binding, "target_dir"), LOCAL_CLI_MAX_DIR) {
+      Some(d) => d
+      None => return error_resp(400, "bad_request", Some("binding target_dir required"))
+    }
+    let remembered = jget_bool(body, "remembered").unwrap_or(false)
+    let resolved_dir = self.db.real_dir(target_dir)
+
+    let res = self.db.tx(fn(d : sql_db::Db) -> Result[LocalAdminResponse, String] {
+      let row = load_cli_scope(d, skey)?
+      let state_j = cli_scope_state_json(row, open_runtimes)
+      if !is_known_local_cli_runtime(runtime) {
+        return Ok(json_resp(
+          400,
+          base_codec::json_obj([
+            ("error", base_codec::json_str("bad_request")),
+            ("message", base_codec::json_str("unknown runtime")),
+            ("state", state_j),
+          ]),
+        ))
+      }
+      let enabled = match row.prefs.get(runtime) {
+        Some((true, _)) => true
+        _ => false
+      }
+      if !enabled {
+        return Ok(json_resp(
+          409,
+          base_codec::json_obj([
+            ("error", base_codec::json_str("local_cli_preference_disabled")),
+            ("message", base_codec::json_str("the runtime is not allowed on this computer")),
+            ("state", state_j),
+          ]),
+        ))
+      }
+      if raw_expires <= now {
+        return Ok(json_resp(
+          409,
+          base_codec::json_obj([
+            ("error", base_codec::json_str("expired")),
+            ("message", base_codec::json_str("the confirmation has already ended")),
+            ("state", state_j),
+          ]),
+        ))
+      }
+      let real_target_dir = match resolved_dir {
+        Some(dir) => dir
+        None => {
+          return Ok(json_resp(
+            409,
+            base_codec::json_obj([
+              ("error", base_codec::json_str("target_dir_missing")),
+              ("message", base_codec::json_str("the working directory is not a directory")),
+              ("state", state_j),
+            ]),
+          ))
+        }
+      }
+      if remembered {
+        let matches_remembered = match (row.choice_runtime, row.choice_target_dir) {
+          (Some(cr), Some(cd)) => cr == runtime && cd == real_target_dir
+          _ => false
+        }
+        if !matches_remembered {
+          return Ok(json_resp(
+            409,
+            base_codec::json_obj([
+              ("error", base_codec::json_str("confirmation_required")),
+              ("message", base_codec::json_str("the remembered choice does not hold as this one now")),
+              ("state", state_j),
+            ]),
+          ))
+        }
+      }
+      match d.run_args(
+        "DELETE FROM proactive_local_cli_confirmations WHERE expires_at <= ?",
+        [sql_db::SqlArg::I64(now)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      let mut consumed = false
+      match d.each_row_args("SELECT 1 FROM proactive_local_cli_consumed WHERE action_generation = ?",[sql_db::SqlArg::Str(action_gen)],fn(_c : sql_db::RowCursor) { consumed = true }) {
+        Err(e) => return Err(e.message)
+        Ok(_) => ()
+      }
+      if consumed { return Ok(error_resp(409,"generation_used",Some("the generation already started a launch"))) }
+      let mut existing : Option[((String,String,String), String, String)] = None
+      match d.each_row_args(
+        "SELECT user_id, workspace_id, device_id, runtime, target_dir FROM proactive_local_cli_confirmations WHERE action_generation = ?",
+        [sql_db::SqlArg::Str(action_gen)],
+        fn(cur : sql_db::RowCursor) {
+          existing = Some(((cur.str(0),cur.str(1),cur.str(2)),cur.str(3),cur.str(4)))
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      match existing {
+        Some((ex_skey, ex_rt, ex_dir)) =>
+        if !(ex_skey == skey && ex_rt == runtime && ex_dir == real_target_dir) {
+          return Ok(json_resp(
+            409,
+            base_codec::json_obj([
+              ("error", base_codec::json_str("generation_conflict")),
+              ("message", base_codec::json_str("the generation is recorded for another launch")),
+              ("state", state_j),
+            ]),
+          ))
+        }
+        None => {
+          match d.run_args(
+            "INSERT INTO proactive_local_cli_confirmations (action_generation, user_id, workspace_id, device_id, runtime, target_dir, expires_at, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+              sql_db::SqlArg::Str(action_gen),
+              sql_db::SqlArg::Str(skey.0),sql_db::SqlArg::Str(skey.1),sql_db::SqlArg::Str(skey.2),
+              sql_db::SqlArg::Str(runtime),
+              sql_db::SqlArg::Str(real_target_dir),
+              sql_db::SqlArg::I64(clamped_expires),
+              sql_db::SqlArg::I64(now),
+            ],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(e.message)
+          }
+        }
+      }
+      Ok(json_resp(
+        200,
+        base_codec::json_obj([
+          ("ok", base_codec::json_bool(true)),
+          ("action_generation", base_codec::json_str(action_gen)),
+          ("expires_at_ms", base_codec::json_int64(clamped_expires)),
+          ("state", state_j),
+        ]),
+      ))
+    })
+    return match res {
+      Ok(r) => r
+      Err(e) => error_resp(500, "storage_error", Some(e))
+    }
+  }
+
+  error_resp(404, "not_found", None)
+}
+
+// ── Minimal HTTP/1.1 wire framing helpers (parity with `local_station.pion`) ─
+
+fn find_crlf_crlf(b : Bytes) -> Int {
+  let n = b.length()
+  let mut i = 0
+  while i + 3 < n {
+    if b[i].to_int() == 13 && b[i + 1].to_int() == 10 && b[i + 2].to_int() == 13 && b[i + 3].to_int() == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn parse_http1_request(raw : String) -> Result[LocalAdminRequest, String] {
+  let bytes = raw.to_bytes()
+  let head_end = find_crlf_crlf(bytes)
+  if head_end < 0 {
+    return Err("incomplete http request")
+  }
+  let head_str = bytes.slice(0, head_end).to_string()
+  let body = bytes.slice(head_end + 4, bytes.length()).to_string()
+  let lines : Array[String] = []
+  let hb = head_str.to_bytes()
+  let mut start = 0
+  let mut i = 0
+  while i <= hb.length() {
+    if i == hb.length() || hb[i].to_int() == 10 {
+      let end = if i > start && hb[i - 1].to_int() == 13 { i - 1 } else { i }
+      lines.push(hb.slice(start, end).to_string())
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if lines.length() == 0 {
+    return Err("empty request line")
+  }
+  let req_line = lines[0]
+  let rb = req_line.to_bytes()
+  let mut sp1 = -1
+  let mut sp2 = -1
+  for k in 0..<rb.length() {
+    if rb[k].to_int() == 32 {
+      if sp1 < 0 {
+        sp1 = k
+      } else {
+        sp2 = k
+        break
+      }
+    }
+  }
+  if sp1 <= 0 || sp2 <= sp1 + 1 {
+    return Err("malformed request line")
+  }
+  let method = rb.slice(0, sp1).to_string()
+  let target = rb.slice(sp1 + 1, sp2).to_string()
+  let headers : Array[(String, String)] = []
+  for idx in 1..<lines.length() {
+    let lb = lines[idx].to_bytes()
+    let mut colon = -1
+    for j in 0..<lb.length() {
+      if lb[j].to_int() == 58 {
+        colon = j
+        break
+      }
+    }
+    if colon > 0 {
+      let name = lb.slice(0, colon).to_string().trim().to_string()
+      let val_s = lb.slice(colon + 1, lb.length()).to_string().trim().to_string()
+      headers.push((name, val_s))
+    }
+  }
+  Ok(LocalAdminRequest::{ method, target, headers, body })
+}
+
+fn http_status_reason(status : Int) -> String {
+  if status == 200 {
+    "OK"
+  } else if status == 400 {
+    "Bad Request"
+  } else if status == 401 {
+    "Unauthorized"
+  } else if status == 404 {
+    "Not Found"
+  } else if status == 405 {
+    "Method Not Allowed"
+  } else if status == 409 {
+    "Conflict"
+  } else if status == 413 {
+    "Payload Too Large"
+  } else if status == 501 {
+    "Not Implemented"
+  } else {
+    "Internal Server Error"
+  }
+}
+
+pub fn format_http1_response(resp : LocalAdminResponse) -> String {
+  let body_len = resp.body.to_bytes().length().to_string()
+  "HTTP/1.1 " + resp.status.to_string() + " " + http_status_reason(resp.status) + "\r\n" +
+  "Content-Type: application/json\r\n" +
+  "Content-Length: " + body_len + "\r\n" +
+  "Connection: close\r\n\r\n" +
+  resp.body
+}

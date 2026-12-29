@@ -1,0 +1,395 @@
+// REQ-GOV-05 proactive local CLI consent gate for pure-Pion `task.invite`, aligned 1:1 with
+// `systems/station/src/tasks/proactive-local-cli.ts` and `systems/station/src/tasks/tasks.ts`.
+
+import "base_codec"
+import "sql_db"
+
+pub let LOCAL_CLI_CONSENT_REQUIRED : String = "local_cli_consent_required"
+let LOCAL_CLI_MAX_GENERATION : Int = 256
+
+struct LocalCliBinding {
+  user_id : String
+  workspace_id : String
+  device_id : String
+  runtime : String
+  target_dir : String
+}
+
+struct LocalCliAdmission {
+  runtime : String
+  cwd : String
+  generation : String
+  binding : LocalCliBinding
+  replay_session_id : Option[String]
+}
+
+struct ConsumedLocalCliRow {
+  peer : String
+  task : String
+  binding : LocalCliBinding
+  session_id : String
+}
+
+struct ConfirmationLocalCliRow {
+  binding : LocalCliBinding
+  expires_at : Int64
+}
+
+fn local_cli_refuse[T](why : String) -> Result[T, TaskError] {
+  Err(task_err(LOCAL_CLI_CONSENT_REQUIRED, LOCAL_CLI_CONSENT_REQUIRED + ": " + why))
+}
+
+fn strict_cli_field(raw : Option[String], max_len : Int) -> Option[String] {
+  match raw {
+    Some(s) => {
+      if s == "" || s.to_bytes().length() > max_len || s.trim().to_string() != s {
+        None
+      } else {
+        Some(s)
+      }
+    }
+    None => None
+  }
+}
+
+fn same_local_cli_binding(a : LocalCliBinding, b : LocalCliBinding) -> Bool {
+  a.user_id == b.user_id &&
+  a.workspace_id == b.workspace_id &&
+  a.device_id == b.device_id &&
+  a.runtime == b.runtime &&
+  a.target_dir == b.target_dir
+}
+
+/// Whether `start` asks for a proactive local CLI launch at all (and so must pass the fail-closed gate).
+fn asks_for_local_cli(start : base_codec::Json) -> Bool {
+  if jget_bool(start, "proactive") == Some(true) {
+    return true
+  }
+  match base_codec::json_get(start, "proactive_local_cli") {
+    Some(_) => true
+    None => false
+  }
+}
+
+fn load_consumed_local_cli(d : sql_db::Db, generation : String) -> Result[Option[ConsumedLocalCliRow], TaskError] {
+  let mut found : Option[ConsumedLocalCliRow] = None
+  match d.each_row_args(
+    "SELECT peer, task, user_id, workspace_id, device_id, runtime, target_dir, session_id FROM proactive_local_cli_consumed WHERE action_generation = ?",
+    [sql_db::SqlArg::Str(generation)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(ConsumedLocalCliRow::{
+        peer: cur.str(0),
+        task: cur.str(1),
+        binding: LocalCliBinding::{
+          user_id: cur.str(2),
+          workspace_id: cur.str(3),
+          device_id: cur.str(4),
+          runtime: cur.str(5),
+          target_dir: cur.str(6),
+        },
+        session_id: cur.str(7),
+      })
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+fn load_confirmation_local_cli(
+  d : sql_db::Db,
+  generation : String,
+) -> Result[Option[ConfirmationLocalCliRow], TaskError] {
+  let mut found : Option[ConfirmationLocalCliRow] = None
+  match d.each_row_args(
+    "SELECT user_id, workspace_id, device_id, runtime, target_dir, expires_at FROM proactive_local_cli_confirmations WHERE action_generation = ?",
+    [sql_db::SqlArg::Str(generation)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(ConfirmationLocalCliRow::{
+        binding: LocalCliBinding::{
+          user_id: cur.str(0),
+          workspace_id: cur.str(1),
+          device_id: cur.str(2),
+          runtime: cur.str(3),
+          target_dir: cur.str(4),
+        },
+        expires_at: cur.raw_i64(5),
+      })
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+fn is_local_cli_enabled(d : sql_db::Db, b : LocalCliBinding) -> Result[Bool, TaskError] {
+  let mut enabled = false
+  match d.each_row_args(
+    "SELECT enabled FROM proactive_local_cli_preferences WHERE user_id = ? AND workspace_id = ? AND device_id = ? AND runtime = ?",
+    [
+      sql_db::SqlArg::Str(b.user_id),
+      sql_db::SqlArg::Str(b.workspace_id),
+      sql_db::SqlArg::Str(b.device_id),
+      sql_db::SqlArg::Str(b.runtime),
+    ],
+    fn(cur : sql_db::RowCursor) {
+      enabled = cur.is_one(0)
+    },
+  ) {
+    Ok(_) => Ok(enabled)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+/// Fail-closed read-only admission check for `task.invite` before any writes or `before_commit`.
+fn prepare_local_cli(
+  d : sql_db::Db,
+  task_db : TaskDb,
+  peer : String,
+  task : String,
+  start : base_codec::Json,
+  thread_sessions : Array[String],
+  now : Int64,
+) -> Result[Option[LocalCliAdmission], TaskError] {
+  if !asks_for_local_cli(start) {
+    return Ok(None)
+  }
+  let gate = match base_codec::json_get(start, "proactive_local_cli") {
+    Some(base_codec::Json::Obj(_)) => base_codec::json_get(start, "proactive_local_cli").unwrap_or(base_codec::json_null())
+    _ => return local_cli_refuse("the launch was not confirmed")
+  }
+  let generation = match strict_cli_field(jget_str(gate, "action_generation"), LOCAL_CLI_MAX_GENERATION) {
+    Some(g) => g
+    None => return local_cli_refuse("no action generation")
+  }
+  let user_id = match strict_cli_field(jget_str(gate, "user_id"), LOCAL_CLI_MAX_FIELD) {
+    Some(v) => v
+    None => return local_cli_refuse("the launch binding is incomplete")
+  }
+  let workspace_id = match strict_cli_field(jget_str(gate, "workspace_id"), LOCAL_CLI_MAX_FIELD) {
+    Some(v) => v
+    None => return local_cli_refuse("the launch binding is incomplete")
+  }
+  let device_id = match strict_cli_field(jget_str(gate, "device_id"), LOCAL_CLI_MAX_FIELD) {
+    Some(v) => v
+    None => return local_cli_refuse("the launch binding is incomplete")
+  }
+  let runtime = match jget_str(gate, "runtime") {
+    Some(rt) if is_known_local_cli_runtime(rt) => rt
+    _ => return local_cli_refuse("the launch binding is incomplete")
+  }
+  let raw_target_dir = match strict_cli_field(jget_str(gate, "target_dir"), LOCAL_CLI_MAX_DIR) {
+    Some(v) => v
+    None => return local_cli_refuse("the launch binding is incomplete")
+  }
+  let asked_runtime = match jget_str(start, "runtime") {
+    Some(rt) if rt != "" => rt
+    _ => runtime
+  }
+  if asked_runtime != runtime {
+    return local_cli_refuse("the runtime differs from the confirmed one")
+  }
+  let dir = match task_db.real_dir(raw_target_dir) {
+    Some(real) => real
+    None => return local_cli_refuse("the working directory is not a directory")
+  }
+  match jget_str(start, "cwd") {
+    Some(raw_cwd) if raw_cwd != "" => {
+      if task_db.real_dir(raw_cwd) != Some(dir) {
+        return local_cli_refuse("the working directory differs from the confirmed one")
+      }
+    }
+    _ => ()
+  }
+  let bound = LocalCliBinding::{ user_id, workspace_id, device_id, runtime, target_dir: dir }
+
+  match load_consumed_local_cli(d, generation)? {
+    Some(used) => {
+      if used.peer != peer || used.task != task || !same_local_cli_binding(used.binding, bound) {
+        return local_cli_refuse("the action generation was used for another launch")
+      }
+      if used.session_id != "" && str_list_contains(thread_sessions, used.session_id) {
+        return Ok(Some(LocalCliAdmission::{
+          runtime,
+          cwd: dir,
+          generation,
+          binding: bound,
+          replay_session_id: Some(used.session_id),
+        }))
+      }
+      return local_cli_refuse("the action generation was used, and its Session is gone: confirm the launch again")
+    }
+    None => ()
+  }
+
+  if !is_local_cli_enabled(d, bound)? {
+    return local_cli_refuse("the runtime is not allowed on this computer")
+  }
+  let confirmed = match load_confirmation_local_cli(d, generation)? {
+    Some(row) => row
+    None => return local_cli_refuse("the launch was not confirmed on this computer")
+  }
+  if !same_local_cli_binding(confirmed.binding, bound) {
+    return local_cli_refuse("the launch differs from the confirmed one")
+  }
+  if confirmed.expires_at <= now {
+    return local_cli_refuse("the confirmation has ended")
+  }
+  Ok(Some(LocalCliAdmission::{
+    runtime,
+    cwd: dir,
+    generation,
+    binding: bound,
+    replay_session_id: None,
+  }))
+}
+
+/// Verifies an existing session being reused (`!replace`) already matches the confirmed cwd and runtime.
+fn assert_local_cli_matches_session(
+  d : sql_db::Db,
+  admission : LocalCliAdmission,
+  session_key : String,
+) -> Result[Unit, TaskError] {
+  let mut found = false
+  let mut sess_runtime = ""
+  let mut sess_cwd : Option[String] = None
+  match d.each_row_args(
+    "SELECT runtime, cwd FROM sessions WHERE key = ?",
+    [sql_db::SqlArg::Str(session_key)],
+    fn(cur : sql_db::RowCursor) {
+      found = true
+      sess_runtime = cur.str(0)
+      sess_cwd = cur.opt_str(1)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  if !found || sess_runtime != admission.runtime || sess_cwd != Some(admission.cwd) {
+    return local_cli_refuse("the Task's Session here is not the confirmed launch's directory and runtime")
+  }
+  Ok(())
+}
+
+/// Atomically consumes a confirmed one-time `action_generation` inside the same `tx_task` transaction.
+fn commit_local_cli_in_tx(
+  d : sql_db::Db,
+  peer : String,
+  task : String,
+  admission : LocalCliAdmission,
+  session_id : String,
+  now : Int64,
+) -> Result[Unit, TaskError] {
+  if !(admission.replay_session_id is None) {
+    return Ok(())
+  }
+  if !(load_consumed_local_cli(d, admission.generation)? is None) {
+    return local_cli_refuse("the action generation was used for another launch")
+  }
+  let confirmed = match load_confirmation_local_cli(d, admission.generation)? {
+    Some(row) => row
+    None => return local_cli_refuse("the launch was not confirmed on this computer")
+  }
+  if !same_local_cli_binding(confirmed.binding, admission.binding) || confirmed.expires_at <= now {
+    return local_cli_refuse("the launch was not confirmed on this computer")
+  }
+  let b = admission.binding
+  task_write(
+    d,
+    "INSERT INTO proactive_local_cli_consumed (action_generation, peer, task, user_id, workspace_id, device_id, runtime, target_dir, session_id, consumed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::Str(admission.generation),
+      sql_db::SqlArg::Str(peer),
+      sql_db::SqlArg::Str(task),
+      sql_db::SqlArg::Str(b.user_id),
+      sql_db::SqlArg::Str(b.workspace_id),
+      sql_db::SqlArg::Str(b.device_id),
+      sql_db::SqlArg::Str(b.runtime),
+      sql_db::SqlArg::Str(b.target_dir),
+      sql_db::SqlArg::Str(session_id),
+      sql_db::SqlArg::I64(now),
+    ],
+  )?;
+  task_write(
+    d,
+    "DELETE FROM proactive_local_cli_confirmations WHERE action_generation = ?",
+    [sql_db::SqlArg::Str(admission.generation)],
+  )
+}
+
+fn is_permanent_invite_refusal(err : TaskError) -> Bool {
+  let msg = err.message
+  if msg == "" {
+    return false
+  }
+  if err.code == "no_active_primary" || err.code == "slot_invite_pending" || err.code == "closed" {
+    return false
+  }
+  if msg.contains("no_active_primary") ||
+  msg.contains("slot_invite_pending") ||
+  msg.contains("SQLITE_BUSY") ||
+  msg.contains("SQLITE_LOCKED") ||
+  msg.contains("database is locked") ||
+  msg.contains("database table is locked") ||
+  msg.contains("database is closed") {
+    return false
+  }
+  true
+}
+
+fn cached_refusal_code(reason : String) -> String {
+  if reason.starts_with(LOCAL_CLI_CONSENT_REQUIRED) {
+    LOCAL_CLI_CONSENT_REQUIRED
+  } else if reason.starts_with("claim_revoked") {
+    "claim_revoked"
+  } else if reason.starts_with("slot_config_conflict") {
+    "slot_config_conflict"
+  } else {
+    "invite_refused"
+  }
+}
+
+fn lookup_invite_decision(d : sql_db::Db, invite_id : String) -> Result[Option[TaskError], TaskError] {
+  let mut found : Option[TaskError] = None
+  match d.each_row_args(
+    "SELECT decision, reason FROM task_invite_decisions WHERE invite_id = ?",
+    [sql_db::SqlArg::Str(invite_id)],
+    fn(cur : sql_db::RowCursor) {
+      if cur.str(0) == "refused" {
+        let reason = cur.str(1)
+        found = Some(task_err(cached_refusal_code(reason), reason))
+      }
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+fn record_invite_refusal(
+  task_db : TaskDb,
+  invite_id : String,
+  peer : String,
+  task : String,
+  slot : String,
+  err : TaskError,
+  now : Int64,
+) -> Result[Unit, TaskError] {
+  match task_db.tx_task(fn(d : sql_db::Db) -> Result[Unit, TaskError] {
+    task_write(
+      d,
+      "INSERT OR IGNORE INTO task_invite_decisions (invite_id, group_id, conversation_id, slot, decision, reason, created_at) VALUES (?, ?, ?, ?, 'refused', ?, ?)",
+      [
+        sql_db::SqlArg::Str(invite_id),
+        sql_db::SqlArg::Str(peer),
+        sql_db::SqlArg::Str(task),
+        sql_db::SqlArg::Str(slot),
+        sql_db::SqlArg::Str(err.message),
+        sql_db::SqlArg::I64(now),
+      ],
+    )
+  }) {
+    Ok(_) => Ok(())
+    Err(persist_err) => Err(task_err("storage_error", "SQLITE_BUSY: failed to persist invite decision: " + persist_err.message))
+  }
+}

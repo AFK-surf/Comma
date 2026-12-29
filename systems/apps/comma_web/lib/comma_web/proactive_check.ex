@@ -1161,6 +1161,7 @@ defmodule CommaWeb.ProactiveCheck do
 
                 matters =
                   (fresh
+                   |> Closure.settle_suppressed(conversation, profile, now)
                    |> CommaWeb.ProactiveMatters.group()
                    |> SalixStore.ProactiveKernel.coalesce_bursts()) ++ prep_items
 

@@ -1,0 +1,436 @@
+// `computer-use` subcommand: thin CLI adapter over `host_connects::execute_computer_use`.
+// 1:1 with `systems/station/src/connector/cli.ts:40-75` + `systems/station/src/connector/config.ts:135,180-181,225-228,262-284`.
+// Loads `--config` / `SALIX_CONNECTOR_CONFIG` + `SALIX_CONNECTOR_*` / `COMMA_QCC_*` env without requiring `server`/`token`.
+
+import "fs"
+import "host_connects"
+import "host_runtime"
+import "json"
+
+fn cu_env_trim(env : Map[String, String], key : String) -> String {
+  match env.get(key) {
+    Some(v) => v.trim()
+    None => ""
+  }
+}
+
+fn cu_json_get(v : json::JsonValue, key : String) -> Option[json::JsonValue] {
+  match v {
+    json::JsonValue::JObj(fields) => {
+      for i in 0..<fields.length() {
+        if fields[i].key == key {
+          return Some(fields[i].value)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn cu_json_get_obj(v : json::JsonValue, key : String) -> Option[json::JsonValue] {
+  match cu_json_get(v, key) {
+    Some(json::JsonValue::JObj(fields)) => Some(json::JsonValue::JObj(fields))
+    _ => None
+  }
+}
+
+fn cu_json_get_str(v : json::JsonValue, key : String) -> Option[String] {
+  match cu_json_get(v, key) {
+    Some(json::JsonValue::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn cu_json_get_bool(v : json::JsonValue, key : String) -> Option[Bool] {
+  match cu_json_get(v, key) {
+    Some(json::JsonValue::JBool(b)) => Some(b)
+    _ => None
+  }
+}
+
+/// Load `ConnectorConfig` for `computer-use` CLI without requiring `connector.server` or `connector_token`.
+/// Precedence: explicit CLI flags > `--config` / `SALIX_CONNECTOR_CONFIG` JSON > `SALIX_CONNECTOR_*` env > defaults.
+pub fn load_computer_use_config(
+  w : World,
+  flags : Array[String],
+  env : Map[String, String],
+) -> Result[host_connects::ConnectorConfig, String] {
+  let base = host_connects::default_connector_config()
+  let explicit : Map[String, Bool] = Map::new()
+
+  let mut config_path = cu_env_trim(env, "SALIX_CONNECTOR_CONFIG")
+  let mut server = cu_env_trim(env, "SALIX_CONNECTOR_SERVER")
+  let mut token = cu_env_trim(env, "SALIX_CONNECTOR_TOKEN")
+  let mut workload_credential = cu_env_trim(env, "SALIX_CONNECTOR_WORKLOAD_CREDENTIAL")
+  let mut name = cu_env_trim(env, "SALIX_CONNECTOR_NAME")
+  if name == "" {
+    name = base.name
+  }
+  let mut alias = cu_env_trim(env, "SALIX_CONNECTOR_ALIAS")
+  let mut root = cu_env_trim(env, "SALIX_CONNECTOR_ROOT")
+  if root == "" {
+    root = base.root
+  }
+  let mut status_path = cu_env_trim(env, "SALIX_CONNECTOR_STATUS_FILE")
+  let mut conn_scope = cu_env_trim(env, "SALIX_CONNECTOR_SCOPE")
+  let mut device_mode = base.device_mode
+  let mut device_mesh = base.device_mesh
+  let mut device_access = base.device_access
+  let mut has_explicit_access = false
+  let mut device_state_root = base.device_state_root
+  let mut reconnect = base.reconnect
+  let mut proxy = base.proxy
+  let mut workspace_id = base.device_workspace_id
+  let mut station_config_path = cu_env_trim(env, "COMMA_STATION_CONFIG")
+  if station_config_path == "" {
+    station_config_path = cu_env_trim(env, "EMBER_CONFIG")
+  }
+  let mut local_file_index_root = cu_env_trim(env, "SALIX_LOCAL_FILE_INDEX")
+  let mut runtime_namespace = cu_env_trim(env, "SALIX_CONNECTOR_RUNTIME_NAMESPACE")
+  let mut runtime_root = cu_env_trim(env, "SALIX_CONNECTOR_RUNTIME_ROOT")
+  let mut computer_use_helper_app = cu_env_trim(env, "SALIX_CONNECTOR_COMPUTER_USE_HELPER_APP")
+  let mut computer_use_socket_path = cu_env_trim(env, "SALIX_CONNECTOR_COMPUTER_USE_SOCKET")
+  if computer_use_socket_path == "" {
+    computer_use_socket_path = cu_env_trim(env, "SALIX_CONNECTOR_COMPUTER_USE_SOCKET_PATH")
+  }
+  let mut computer_use_runtime_path = cu_env_trim(env, "SALIX_CONNECTOR_COMPUTER_USE_RUNTIME_PATH")
+  let mut live_control_driver_path = cu_env_trim(env, "COMMA_QCC_DRIVER")
+  let mut live_control_pipe_path = cu_env_trim(env, "COMMA_QCC_PIPE")
+
+  let mut i = 0
+  while i < flags.length() {
+    let f = flags[i]
+    if f == "--config" {
+      if i + 1 >= flags.length() {
+        return Err("--config requires a value")
+      }
+      config_path = flags[i + 1].trim()
+      explicit.set("config", true)
+      i = i + 2
+    } else if f == "--server" {
+      if i + 1 >= flags.length() {
+        return Err("--server requires a value")
+      }
+      server = flags[i + 1].trim()
+      explicit.set("server", true)
+      i = i + 2
+    } else if f == "--connector-token" {
+      if i + 1 >= flags.length() {
+        return Err("--connector-token requires a value")
+      }
+      token = flags[i + 1].trim()
+      explicit.set("connector-token", true)
+      i = i + 2
+    } else if f == "--workload-credential" {
+      if i + 1 >= flags.length() {
+        return Err("--workload-credential requires a value")
+      }
+      workload_credential = flags[i + 1].trim()
+      explicit.set("workload-credential", true)
+      i = i + 2
+    } else if f == "--name" {
+      if i + 1 >= flags.length() {
+        return Err("--name requires a value")
+      }
+      name = flags[i + 1].trim()
+      explicit.set("name", true)
+      i = i + 2
+    } else if f == "--alias" {
+      if i + 1 >= flags.length() {
+        return Err("--alias requires a value")
+      }
+      alias = flags[i + 1].trim()
+      explicit.set("alias", true)
+      i = i + 2
+    } else if f == "--root" {
+      if i + 1 >= flags.length() {
+        return Err("--root requires a value")
+      }
+      root = flags[i + 1].trim()
+      explicit.set("root", true)
+      i = i + 2
+    } else if f == "--scope" {
+      if i + 1 >= flags.length() {
+        return Err("--scope requires a value")
+      }
+      conn_scope = flags[i + 1].trim()
+      explicit.set("scope", true)
+      i = i + 2
+    } else if f == "--status-file" {
+      if i + 1 >= flags.length() {
+        return Err("--status-file requires a value")
+      }
+      status_path = flags[i + 1].trim()
+      explicit.set("status-file", true)
+      i = i + 2
+    } else if f == "--proxy" {
+      if i + 1 >= flags.length() {
+        return Err("--proxy requires a value")
+      }
+      proxy = flags[i + 1].trim()
+      explicit.set("proxy", true)
+      i = i + 2
+    } else if f == "--local-file-index" {
+      if i + 1 >= flags.length() {
+        return Err("--local-file-index requires a value")
+      }
+      local_file_index_root = flags[i + 1].trim()
+      explicit.set("local-file-index", true)
+      i = i + 2
+    } else if f == "--device-state-root" {
+      if i + 1 >= flags.length() {
+        return Err("--device-state-root requires a value")
+      }
+      device_state_root = flags[i + 1].trim()
+      explicit.set("device-state-root", true)
+      i = i + 2
+    } else if f == "--access" {
+      if i + 1 >= flags.length() {
+        return Err("--access requires a value")
+      }
+      device_access = host_connects::parse_access_level(flags[i + 1])?
+      has_explicit_access = true
+      explicit.set("access", true)
+      i = i + 2
+    } else if f == "--station-config" {
+      if i + 1 >= flags.length() {
+        return Err("--station-config requires a value")
+      }
+      station_config_path = flags[i + 1].trim()
+      explicit.set("station-config", true)
+      i = i + 2
+    } else if f == "--device" {
+      device_mode = true
+      explicit.set("device", true)
+      i = i + 1
+    } else if f == "--reconnect" {
+      reconnect = true
+      explicit.set("reconnect", true)
+      i = i + 1
+    } else if f == "--no-reconnect" {
+      reconnect = false
+      explicit.set("reconnect", true)
+      i = i + 1
+    } else if f == "--run-nonce" {
+      if i + 1 < flags.length() {
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+    } else {
+      return Err("unknown flag: " + f)
+    }
+  }
+
+  let env_merged : Array[(String, String)] = []
+  if config_path != "" {
+    let raw_cfg = match fs::read_to_string(w, config_path) {
+      Ok(s) => s
+      Err(e) => return Err("cannot read config " + config_path + ": " + e.to_string())
+    }
+    let parsed = match json::parse(raw_cfg) {
+      Ok(v) => v
+      Err(e) => return Err("decode --config: " + e)
+    }
+    match parsed {
+      json::JsonValue::JObj(_) => ()
+      _ => return Err("decode --config: top-level JSON must be an object")
+    }
+    let conn = cu_json_get_obj(parsed, "connector").unwrap_or(json::JsonValue::JObj([]))
+    let status_obj = cu_json_get_obj(parsed, "status").unwrap_or(json::JsonValue::JObj([]))
+    let electron_obj = cu_json_get_obj(parsed, "electron").unwrap_or(json::JsonValue::JObj([]))
+
+    match cu_json_get_str(status_obj, "path") {
+      Some(p) if p != "" && !(explicit.get("status-file") is Some(true)) => status_path = p
+      _ => ()
+    }
+    match cu_json_get_str(conn, "server") {
+      Some(s) if s != "" && !(explicit.get("server") is Some(true)) => server = s
+      _ => ()
+    }
+    match cu_json_get_str(conn, "proxy") {
+      Some(p) if p != "" && !(explicit.get("proxy") is Some(true)) => proxy = p
+      _ => ()
+    }
+    match cu_json_get_str(conn, "connector_token") {
+      Some(t) if t != "" && !(explicit.get("connector-token") is Some(true)) => token = t
+      _ => ()
+    }
+    match cu_json_get_str(conn, "name") {
+      Some(n) if n != "" && !(explicit.get("name") is Some(true)) => name = n
+      _ => ()
+    }
+    match cu_json_get_str(conn, "alias") {
+      Some(a) if a != "" && !(explicit.get("alias") is Some(true)) => alias = a
+      _ => ()
+    }
+    match cu_json_get_str(conn, "root") {
+      Some(r) if r != "" && !(explicit.get("root") is Some(true)) => root = r
+      _ => ()
+    }
+    match cu_json_get_bool(conn, "reconnect") {
+      Some(b) if !(explicit.get("reconnect") is Some(true)) => reconnect = b
+      _ => ()
+    }
+    match cu_json_get_str(conn, "scope") {
+      Some(sc) if !(explicit.get("scope") is Some(true)) => conn_scope = sc
+      _ => ()
+    }
+    match cu_json_get_bool(conn, "device") {
+      Some(d) if !(explicit.get("device") is Some(true)) => device_mode = d
+      _ => ()
+    }
+    match cu_json_get_bool(conn, "mesh") {
+      Some(m) => device_mesh = m
+      _ => ()
+    }
+    match cu_json_get_str(conn, "device_state_root") {
+      Some(r) if r != "" && !(explicit.get("device-state-root") is Some(true)) => device_state_root = r
+      _ => ()
+    }
+    match cu_json_get_str(conn, "access") {
+      Some(a) if a != "" && !has_explicit_access => {
+        device_access = host_connects::parse_access_level(a)?
+        has_explicit_access = true
+      }
+      _ => ()
+    }
+    match cu_json_get_str(conn, "workspace_id") {
+      Some(wid) if wid != "" => workspace_id = wid
+      _ => ()
+    }
+    match cu_json_get_str(electron_obj, "local_file_index_root") {
+      Some(r) if r != "" && !(explicit.get("local-file-index") is Some(true)) => local_file_index_root = r
+      _ => ()
+    }
+    match cu_json_get_str(electron_obj, "runtime_namespace") {
+      Some(s) if s != "" => runtime_namespace = s
+      _ => ()
+    }
+    match cu_json_get_str(electron_obj, "runtime_root") {
+      Some(s) if s != "" => runtime_root = s
+      _ => ()
+    }
+    match cu_json_get_str(electron_obj, "computer_use_helper_app") {
+      Some(s) if s != "" => computer_use_helper_app = s
+      _ => ()
+    }
+    match cu_json_get_str(electron_obj, "computer_use_socket_path") {
+      Some(s) if s != "" => computer_use_socket_path = s
+      _ => ()
+    }
+    match cu_json_get_str(electron_obj, "computer_use_runtime_path") {
+      Some(s) if s != "" => computer_use_runtime_path = s
+      _ => ()
+    }
+    match cu_json_get_obj(electron_obj, "env") {
+      Some(json::JsonValue::JObj(entries)) => {
+        for j in 0..<entries.length() {
+          match entries[j].value {
+            json::JsonValue::JStr(ev) => env_merged.push((entries[j].key, ev))
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+
+  let rt_ns = runtime_namespace.trim()
+  let rt_root = runtime_root.trim()
+  let cu_runtime = if computer_use_runtime_path.trim() != "" {
+    computer_use_runtime_path.trim()
+  } else if rt_root != "" {
+    fs::join(rt_root, "computer-use")
+  } else {
+    ""
+  }
+  if status_path.trim() == "" && config_path != "" {
+    status_path = config_path + ".status.json"
+  }
+
+  Ok(host_connects::ConnectorConfig::{
+    ..base,
+    config_path: config_path,
+    server: server.trim(),
+    token: token.trim(),
+    workload_credential: workload_credential.trim(),
+    name: name,
+    alias: alias,
+    root: root,
+    status_path: status_path.trim(),
+    conn_scope: conn_scope.trim(),
+    device_mode: device_mode,
+    device_mesh: device_mesh,
+    device_access: device_access,
+    has_explicit_access: has_explicit_access,
+    station_config_path: station_config_path.trim(),
+    device_state_root: device_state_root.trim(),
+    reconnect: reconnect,
+    proxy: proxy.trim(),
+    device_workspace_id: workspace_id,
+    runtime_namespace: rt_ns,
+    runtime_root: rt_root,
+    computer_use_helper_app: computer_use_helper_app.trim(),
+    computer_use_socket_path: computer_use_socket_path.trim(),
+    computer_use_runtime_path: cu_runtime,
+    live_control_driver_path: live_control_driver_path.trim(),
+    live_control_pipe_path: live_control_pipe_path.trim(),
+    instance_env: env_merged.to_imm(),
+    local_file_index_root: local_file_index_root.trim(),
+  })
+}
+
+/// `computer-use <action> [--config PATH] [--json OBJECT]`
+pub fn run_computer_use(
+  w : World,
+  args : Array[String],
+  env : Map[String, String],
+) -> CliResult {
+  let handle = host_connects::computer_use_handle_new()
+  run_computer_use_with_handle(w, args, env, handle)
+}
+
+pub fn run_computer_use_with_handle(
+  w : World,
+  args : Array[String],
+  env : Map[String, String],
+  handle : host_connects::ComputerUseHandle,
+) -> CliResult {
+  if args.length() == 0 || args[0] == "" || args[0].starts_with("-") {
+    return CliResult::err(2, "usage: computer-use <action> [--config path] [--json '{...}']\n")
+  }
+  let action = args[0]
+  let mut params_fields : Array[json::JsonField] = []
+  let flags : Array[String] = []
+  let mut i = 1
+  while i < args.length() {
+    if args[i] == "--json" {
+      let raw = if i + 1 < args.length() { args[i + 1] } else { "" }
+      i = i + 2
+      match json::parse(raw) {
+        Ok(json::JsonValue::JObj(fields)) => params_fields = fields
+        Ok(_) => return CliResult::err(2, "--json must be a JSON object: not an object\n")
+        Err(e) => return CliResult::err(2, "--json must be a JSON object: " + e + "\n")
+      }
+    } else {
+      flags.push(args[i])
+      i = i + 1
+    }
+  }
+  let cfg = match load_computer_use_config(w, flags, env) {
+    Ok(c) => c
+    Err(e) => return CliResult::err(2, e + "\n")
+  }
+
+  let merged : Array[json::JsonField] = []
+  for j in 0..<params_fields.length() {
+    if params_fields[j].key != "action" {
+      merged.push(params_fields[j])
+    }
+  }
+  merged.push(json::field("action", json::JsonValue::JStr(action)))
+  let result = host_connects::execute_computer_use(w, cfg, handle, json::JsonValue::JObj(merged))
+  CliResult::ok(host_runtime::stringify_ecma_json(result) + "\n")
+}

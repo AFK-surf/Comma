@@ -5,6 +5,7 @@ import { memo, useCallback, useContext, type Ref } from "react";
 import {
   QUICK_CHAT_MESSAGE_TYPE,
   TASK_TURN_FAILED,
+  type ChatAssistantDraft,
   type ResolvedConversationRef,
   type ChatImagePreviewRef,
   type ChatMessage,
@@ -32,6 +33,11 @@ import {
 import { FailedDeliveryNotice } from "./user/FailedDeliveryNotice";
 import { MessageAttachedTexts } from "./user/MessageAttachedTexts";
 import { MessageQuoteBlocks } from "./user/MessageQuoteBlocks";
+import { MessageWidgetReplyPreview } from "./user/MessageWidgetReplyPreview";
+import {
+  normalizeLegacyNewWidgetText,
+  parseHomeWidgetReplyAttachedText,
+} from "../../../home/spaces/widgetRequest";
 import {
   mergeMessageAttachments,
   textAttachmentsToPills,
@@ -57,6 +63,7 @@ export function messageRowRole(message: Pick<ChatMessage, "role">) {
 // callback props must stay identity-stable for these boundaries to hold.
 export const MessageRow = memo(function MessageRow({
   articleRef,
+  draft,
   groupId,
   live = false,
   message,
@@ -75,6 +82,7 @@ export const MessageRow = memo(function MessageRow({
 }: RowRelationshipProps & {
   articleRef?: Ref<HTMLElement> | undefined;
   chainState: ReplyChainState;
+  draft?: ChatAssistantDraft | undefined;
   groupId: string;
   /** The row shows the core's live data (inline Tasks, widgets); a static row does not. */
   live?: boolean;
@@ -97,7 +105,11 @@ export const MessageRow = memo(function MessageRow({
   const messagesApi = useCommaMessages();
   // The core reads a person's message out of its wire text; one from another platform is shown as it came.
   const parsed = message.display ?? { body: message.text, quotes: [], files: [] };
-  const displayBody = parsed.command ? `/${parsed.command}` : parsed.body;
+  const hasHomeWidgetAttached =
+    parsed.texts?.some((item) => item.source === "home_widget") === true;
+  const displayBody = parsed.command
+    ? `/${parsed.command}`
+    : normalizeLegacyNewWidgetText(parsed.body, hasHomeWidgetAttached);
   const defaultActorRole = useContext(ThreadDefaultActorRoleContext);
   // A chat platform, a Point-to-Ask screen app, or another Comma app the person sent it from.
   const screenApp = message.platformSource ? undefined : message.screenApp;
@@ -201,6 +213,7 @@ export const MessageRow = memo(function MessageRow({
         {...relationship}
         live={live}
         articleRef={articleRef}
+        draft={draft}
         groupId={groupId}
         message={message}
         onOpenConversationRef={onOpenConversationRef}
@@ -232,6 +245,10 @@ export const MessageRow = memo(function MessageRow({
     />
   ) : null;
 
+  const widgetReplies = (parsed.texts ?? [])
+    .map((item) => parseHomeWidgetReplyAttachedText(item))
+    .filter((item): item is NonNullable<typeof item> => item !== undefined);
+
   return (
     <article
       ref={articleRef}
@@ -242,6 +259,7 @@ export const MessageRow = memo(function MessageRow({
       )}
       data-delivery={message.delivery}
       data-message-id={message.messageId}
+      data-message-gap={relationship.messageGap}
       data-reply-chain-state={relationship.chainState}
       data-reply-preview={userReplyPreview ? true : undefined}
       data-slot="chat-user-output"
@@ -304,10 +322,18 @@ export const MessageRow = memo(function MessageRow({
         messageId={message.messageId}
         quotes={parsed.quotes}
       />
+      {widgetReplies.length > 0 ? (
+        <MessageWidgetReplyPreview
+          groupId={groupId}
+          messageId={message.messageId}
+          replies={widgetReplies}
+          workspaceId={workspaceId}
+        />
+      ) : null}
       <MessageAttachedTexts
         align={otherWriter ? "start" : "end"}
         messageId={message.messageId}
-        texts={parsed.texts ?? []}
+        texts={(parsed.texts ?? []).filter((item) => item.source !== "home_widget")}
       />
       <MessageBlockExtras
         groupId={groupId}

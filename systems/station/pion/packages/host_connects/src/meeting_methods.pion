@@ -1,0 +1,2566 @@
+import "base64"
+import "comma_tls"
+import "crypto"
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+import "net"
+import "proc"
+import "rand"
+import "station_fs_ops"
+import "thread"
+
+// Meeting runtime (`meeting_join`, `meeting_leave`, `meeting_send_chat`, `meeting_session_status`,
+// `meeting_artifact_read`), mirroring `systems/station/src/connector/meeting.ts` and
+// `systems/station/src/connector/runtime-transport.ts`:
+// - Join, chat, leave, and live-session probes go to meetnative over HTTP.
+// - A per-instance local HTTP callback listener serves `/meeting-events` and `/llm/chat`,
+//   authenticated via bearer tokens, sharing bounded admission slots, following the active
+//   Salix WebSocket connection generation, and turning artifact paths into opaque, immutable,
+//   meeting-bound, callback-scoped capabilities streamed over `0x02` binary read frames.
+
+pub let MEETING_ARTIFACT_TRANSPORT : String = "opaque-v1"
+pub let MAX_MEETING_ARTIFACTS : Int = 128
+pub let MAX_ARTIFACTS_PER_EVENT : Int = 2
+pub let MAX_MEETING_ARTIFACT_SIZE : Int = 30 * 1024 * 1024
+pub let MAX_MEETING_ARTIFACT_EVENT_SIZE : Int = 32 * 1024 * 1024
+pub let ARTIFACT_PROBE_TIMEOUT_MS : Int64 = 5000L
+pub let ARTIFACT_TTL_MS : Int64 = 2L * 60L * 60000L
+pub let ARTIFACT_FRAME_BYTES : Int = 65536
+pub let ARTIFACT_FRAME_BUDGET_MS : Int64 = 250L
+pub let ARTIFACT_SETUP_BUDGET_MS : Int64 = 30000L
+pub let MEETING_EVENT_FINALIZE_BUDGET_MS : Int64 = 30000L
+pub let EVENT_SERVER_SLOP_MS : Int64 = 30000L
+pub let EVENT_SERVER_FLOOR_MS : Int64 = 120000L
+pub let MEETING_OUTER_SLOP_MS : Int64 = 30000L
+pub let MEETING_DEFAULT_REQUEST_TIMEOUT_MS : Int64 = 120000L
+pub let MEETING_PROXY_TIMEOUT_MS : Int64 = 60000L
+pub let MEETING_PROXY_SLOTS : Int = MAX_CONCURRENT_REQUESTS
+let MEETING_CALLBACK_MAX_HANDLERS : Int = 64
+let MEETING_CALLBACK_HEAD_MAX_BYTES : Int = 65536
+let MEETING_CALLBACK_READ_TIMEOUT_MS : Int64 = 30000L
+let MEETING_CALLBACK_WRITE_TIMEOUT_MS : Int64 = 30000L
+
+// ---------------------------------------------------------------------------
+// Pure JS-aligned helpers & budget calculators.
+
+fn js_ws_len_at(b : Bytes, pos : Int) -> Int {
+  let n = b.length()
+  if pos < 0 || pos >= n {
+    return 0
+  }
+  let c0 = b[pos].to_int() & 0xFF
+  // ASCII WhiteSpace / LineTerminator: HT, LF, VT, FF, CR, SP
+  if c0 == 0x20 || (c0 >= 0x09 && c0 <= 0x0D) {
+    return 1
+  }
+  // U+00A0 (NO-BREAK SPACE): C2 A0
+  if c0 == 0xC2 && pos + 1 < n {
+    if (b[pos + 1].to_int() & 0xFF) == 0xA0 {
+      return 2
+    }
+    return 0
+  }
+  // U+1680 (OGHAM SPACE MARK): E1 9A 80
+  if c0 == 0xE1 && pos + 2 < n {
+    if (b[pos + 1].to_int() & 0xFF) == 0x9A && (b[pos + 2].to_int() & 0xFF) == 0x80 {
+      return 3
+    }
+    return 0
+  }
+  // U+2000..U+200A, U+2028, U+2029, U+202F, U+205F: E2 80 xx / E2 81 9F
+  if c0 == 0xE2 && pos + 2 < n {
+    let c1 = b[pos + 1].to_int() & 0xFF
+    let c2 = b[pos + 2].to_int() & 0xFF
+    if c1 == 0x80 &&
+    ((c2 >= 0x80 && c2 <= 0x8A) || c2 == 0xA8 || c2 == 0xA9 || c2 == 0xAF) {
+      return 3
+    }
+    if c1 == 0x81 && c2 == 0x9F {
+      return 3
+    }
+    return 0
+  }
+  // U+3000 (IDEOGRAPHIC SPACE): E3 80 80
+  if c0 == 0xE3 && pos + 2 < n {
+    if (b[pos + 1].to_int() & 0xFF) == 0x80 && (b[pos + 2].to_int() & 0xFF) == 0x80 {
+      return 3
+    }
+    return 0
+  }
+  // U+FEFF (BOM / ZWNBSP): EF BB BF
+  if c0 == 0xEF && pos + 2 < n {
+    if (b[pos + 1].to_int() & 0xFF) == 0xBB && (b[pos + 2].to_int() & 0xFF) == 0xBF {
+      return 3
+    }
+    return 0
+  }
+  0
+}
+
+fn js_ws_len_before(b : Bytes, end : Int) -> Int {
+  if end <= 0 {
+    return 0
+  }
+  if js_ws_len_at(b, end - 1) == 1 {
+    return 1
+  }
+  if end >= 2 && js_ws_len_at(b, end - 2) == 2 {
+    return 2
+  }
+  if end >= 3 && js_ws_len_at(b, end - 3) == 3 {
+    return 3
+  }
+  0
+}
+
+/// ECMAScript `String.prototype.trim()` equivalent (ASCII + Unicode WhiteSpace/LineTerminator/BOM).
+pub fn js_trim(s : String) -> String {
+  let b = s.to_bytes()
+  let n = b.length()
+  let mut start = 0
+  while start < n {
+    let step = js_ws_len_at(b, start)
+    if step == 0 {
+      break
+    }
+    start = start + step
+  }
+  let mut end = n
+  while end > start {
+    let step = js_ws_len_before(b, end)
+    if step == 0 {
+      break
+    }
+    end = end - step
+  }
+  if start == 0 && end == n {
+    s
+  } else if start >= end {
+    ""
+  } else {
+    s.slice(start, end)
+  }
+}
+
+/// Mirror `meeting.ts:meetingRuntimeConfigured`: true iff `meetUrl.trim() !== ""`.
+pub fn meeting_runtime_configured(meet_url : String) -> Bool {
+  js_trim(meet_url) != ""
+}
+
+/// Trim and strip trailing `/` from `meet_url` (matching `host.meetUrl.trim().replace(/\/+$/, "")`).
+pub fn meeting_base_url(meet_url : String) -> String {
+  let mut base = js_trim(meet_url)
+  while base.ends_with("/") {
+    base = base.slice(0, base.length() - 1)
+  }
+  base
+}
+
+/// Reject path traversal, path separators, query/fragment injection, whitespace, or control chars
+/// in meetnative session identifiers before interpolating into `/v1/meetings/<session>/{chat,leave}`.
+pub fn is_valid_meeting_session_id(session : String) -> Bool {
+  let n = session.length()
+  if n == 0 || n > 256 {
+    return false
+  }
+  if session == "." || session == ".." || session.contains("..") {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let c = session.code_unit_at(i) & 0xFF
+    if c <= 32 || c == 127 || c == 47 || c == 92 || c == 63 || c == 35 || c == 37 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Constant-time byte comparison for bearer tokens and SHA-256 digests.
+pub fn constant_time_eq(a : String, b : String) -> Bool {
+  let left = a.to_bytes()
+  let right = b.to_bytes()
+  if left.length() != right.length() {
+    return false
+  }
+  let mut diff = 0
+  let mut i = 0
+  while i < left.length() {
+    diff = diff | ((left[i].to_int() & 0xFF) ^ (right[i].to_int() & 0xFF))
+    i = i + 1
+  }
+  diff == 0
+}
+
+fn strict_str_or_empty(v : Option[json::JsonValue]) -> String {
+  match v {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn artifact_child_budget_ms(size : Int64) -> Int64 {
+  let frames = if size <= 0L {
+    0L
+  } else {
+    (size + ARTIFACT_FRAME_BYTES.to_int64() - 1L) / ARTIFACT_FRAME_BYTES.to_int64()
+  }
+  let calc = ARTIFACT_SETUP_BUDGET_MS + frames * ARTIFACT_FRAME_BUDGET_MS
+  if calc > 90000L { calc } else { 90000L }
+}
+
+fn bounded_artifact_sizes(event : json::JsonValue) -> Option[Array[Int64]] {
+  let values = match json_get_field(event, "artifacts") {
+    Some(json::JsonValue::JArr(items)) => items
+    _ => return Some([])
+  }
+  let sizes : Array[Int64] = []
+  let mut aggregate = 0L
+  for value in values {
+    match value {
+      json::JsonValue::JObj(_) => ()
+      _ => return None
+    }
+    let src_ref = js_trim(strict_str_or_empty(json_get_field(value, "source_ref")))
+    if src_ref == "" {
+      continue
+    }
+    if sizes.length() >= MAX_ARTIFACTS_PER_EVENT {
+      return None
+    }
+    let size_d = extract_js_int_param(value, "source_size", -1.0)
+    if size_d < 0.0 || size_d > MAX_MEETING_ARTIFACT_SIZE.to_double() {
+      return None
+    }
+    let size = size_d.to_int64()
+    if aggregate > MAX_MEETING_ARTIFACT_EVENT_SIZE.to_int64() - size {
+      return None
+    }
+    aggregate = aggregate + size
+    sizes.push(size)
+  }
+  Some(sizes)
+}
+
+/// Mirror `meeting.ts:meetingEventTimeoutMs`.
+pub fn meeting_event_timeout_ms(event : json::JsonValue) -> Int64 {
+  let sizes = match bounded_artifact_sizes(event) {
+    Some(s) => s
+    None => []
+  }
+  let mut server = MEETING_EVENT_FINALIZE_BUDGET_MS + EVENT_SERVER_SLOP_MS
+  for size in sizes {
+    server = server + artifact_child_budget_ms(size) + MEETING_OUTER_SLOP_MS
+  }
+  let floored = if server > EVENT_SERVER_FLOOR_MS { server } else { EVENT_SERVER_FLOOR_MS }
+  floored + MEETING_OUTER_SLOP_MS
+}
+
+/// Mirror `meeting.ts:meetingArtifactRequestTimeoutMs`.
+pub fn meeting_artifact_request_timeout_ms(params : json::JsonValue, general_ms : Int64) -> Int64 {
+  let size_d = extract_js_int_param(params, "expected_size", -1.0)
+  if size_d < 0.0 || size_d > MAX_MEETING_ARTIFACT_SIZE.to_double() {
+    return general_ms
+  }
+  artifact_child_budget_ms(size_d.to_int64()) + MEETING_OUTER_SLOP_MS
+}
+
+fn json_obj_set_field(obj : json::JsonValue, key : String, value : json::JsonValue) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  let mut replaced = false
+  match obj {
+    json::JsonValue::JObj(entries) => {
+      for e in entries {
+        if e.key == key {
+          if !replaced {
+            out.push(json::field(key, value))
+            replaced = true
+          }
+        } else {
+          out.push(e)
+        }
+      }
+    }
+    _ => ()
+  }
+  if !replaced {
+    out.push(json::field(key, value))
+  }
+  json::JsonValue::JObj(out)
+}
+
+fn json_obj_delete_field(obj : json::JsonValue, key : String) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  match obj {
+    json::JsonValue::JObj(entries) => {
+      for e in entries {
+        if e.key != key {
+          out.push(e)
+        }
+      }
+    }
+    _ => ()
+  }
+  json::JsonValue::JObj(out)
+}
+
+/// Stamp a stable deterministic `event_id` (`connector-<sha256>`) when absent/blank,
+/// matching `meeting.ts:ensureEventId` (`JSON.stringify({ meeting_id, event: sortKeys(event) })`).
+pub fn ensure_meeting_event_id(meeting_id : String, event : json::JsonValue) -> json::JsonValue {
+  let existing = js_trim(strict_str_or_empty(json_get_field(event, "event_id")))
+  if existing != "" {
+    return event
+  }
+  let preimage = "{\"meeting_id\":" +
+  host_runtime::stringify_ecma_json(json::JsonValue::JStr(meeting_id)) +
+  ",\"event\":" +
+  canonical_json(event) +
+  "}"
+  let digest = crypto::sha256_hex(preimage.to_bytes())
+  json_obj_set_field(event, "event_id", json::JsonValue::JStr("connector-" + digest))
+}
+
+/// Mirror `meeting.ts:hasLocalArtifacts`.
+pub fn has_local_artifacts(event : json::JsonValue) -> Bool {
+  let values = match json_get_field(event, "artifacts") {
+    Some(json::JsonValue::JArr(items)) => items
+    _ => return false
+  }
+  for value in values {
+    match value {
+      json::JsonValue::JObj(_) => {
+        let kind = js_trim(strict_str_or_empty(json_get_field(value, "kind")))
+        let src_path = js_trim(strict_str_or_empty(json_get_field(value, "src_path")))
+        if src_path != "" && (kind == "audio" || kind == "transcript") {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+/// Extract Bearer token from an HTTP Authorization header (`meeting.ts:bearer`).
+pub fn meeting_bearer_token(header : String) -> String {
+  if header.starts_with("Bearer ") {
+    js_trim(header.slice(7, header.length()))
+  } else {
+    ""
+  }
+}
+
+fn meeting_body_text(raw_body : String, parsed : Option[json::JsonValue]) -> String {
+  match parsed {
+    Some(json::JsonValue::JNull) => ""
+    Some(json::JsonValue::JStr(s)) => js_trim(s)
+    Some(v) => js_trim(host_runtime::stringify_ecma_json(v))
+    None => js_trim(raw_body)
+  }
+}
+
+fn meeting_status_text(status : Int) -> String {
+  if status == 200 {
+    "OK"
+  } else if status == 201 {
+    "Created"
+  } else if status == 202 {
+    "Accepted"
+  } else if status == 204 {
+    "No Content"
+  } else if status == 400 {
+    "Bad Request"
+  } else if status == 401 {
+    "Unauthorized"
+  } else if status == 404 {
+    "Not Found"
+  } else if status == 405 {
+    "Method Not Allowed"
+  } else if status == 413 {
+    "Payload Too Large"
+  } else if status == 500 {
+    "Internal Server Error"
+  } else if status == 502 {
+    "Bad Gateway"
+  } else if status == 503 {
+    "Service Unavailable"
+  } else {
+    "OK"
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-instance MeetingManager state & outbound Salix request bridge.
+
+pub struct MeetingArtifact {
+  pub meeting_id : String
+  pub path : String
+  pub size : Int64
+  pub mtime_ms : Int64
+  pub sha256_hex : String
+  pub registered_ms : Int64
+}
+
+pub enum ArtifactRegError {
+  Terminal(String)
+  Transient(String)
+}
+
+pub struct MeetingHttpResp {
+  pub status : Int
+  pub headers : Array[(String, String)]
+  pub body : Bytes
+}
+
+fn meeting_resp_empty(status : Int) -> MeetingHttpResp {
+  MeetingHttpResp::{ status: status, headers: [], body: Bytes::new(0) }
+}
+
+fn meeting_resp_text(status : Int, text : String) -> MeetingHttpResp {
+  MeetingHttpResp::{ status: status, headers: [], body: text.to_bytes() }
+}
+
+fn meeting_resp_json(status : Int, body : json::JsonValue) -> MeetingHttpResp {
+  MeetingHttpResp::{
+    status: status,
+    headers: [("content-type", "application/json")],
+    body: host_runtime::stringify_ecma_json(body).to_bytes(),
+  }
+}
+
+struct MeetingRuntimeConfig {
+  mut meet_url : String
+  mut callback_host : String
+  mut callback_port : Int
+}
+
+struct MeetingState {
+  tokens : Map[String, String]
+  sessions : Map[String, String]
+  artifacts : Map[String, MeetingArtifact]
+  mut closed : Bool
+}
+
+enum OutboundReply {
+  Ok(String)
+  Err(String)
+  Disconnected
+}
+
+struct PendingOutboundReq {
+  conn_gen : Int64
+  ch : Channel[OutboundReply]
+}
+
+struct MeetingCarrierState {
+  mut active_gen : Int64
+  mut connected : Bool
+  mut scope_restricted : Bool
+  pending : Map[String, PendingOutboundReq]
+  mut proxy_in_use : Int
+  mut proxy_capacity : Int
+  proxy_waiters : Array[Channel[Unit]]
+  mut seq : Int64
+}
+
+struct TrackedCallbackHandler {
+  done : AtomicInt
+  handle : thread::Thread
+}
+
+struct MeetingListenerState {
+  mut running : Bool
+  mut base_url : String
+  mut listener_stop : AtomicInt
+  mut listen_thread : Option[thread::Thread]
+  handlers : Array[TrackedCallbackHandler]
+}
+
+/// Per-connector-instance meeting runtime state, callback HTTP server, artifact capability table,
+/// and bounded outbound Salix request carrier.
+pub struct MeetingManager {
+  stop : AtomicInt
+  cfg : Mutex[MeetingRuntimeConfig]
+  outbound : Mutex[Option[Mutex[Array[OutboundFrame]]]]
+  active_waker : Mutex[Option[Mutex[Option[WsWaker]]]]
+  req_cancels : Mutex[Option[RequestCancelRegistry]]
+  meeting_cancels : Mutex[RequestCancelRegistry]
+  state : Mutex[MeetingState]
+  carrier : Mutex[MeetingCarrierState]
+  listener : Mutex[MeetingListenerState]
+}
+
+pub fn meeting_manager_new(stop : AtomicInt) -> MeetingManager {
+  MeetingManager::{
+    stop: stop,
+    cfg: Mutex::new(
+      MeetingRuntimeConfig::{
+        meet_url: "",
+        callback_host: "",
+        callback_port: 0,
+      },
+    ),
+    outbound: Mutex::new(None),
+    active_waker: Mutex::new(None),
+    req_cancels: Mutex::new(None),
+    meeting_cancels: Mutex::new(request_cancel_registry_new()),
+    state: Mutex::new(
+      MeetingState::{
+        tokens: Map::new(),
+        sessions: Map::new(),
+        artifacts: Map::new(),
+        closed: false,
+      },
+    ),
+    carrier: Mutex::new(
+      MeetingCarrierState::{
+        active_gen: 0L,
+        connected: false,
+        scope_restricted: false,
+        pending: Map::new(),
+        proxy_in_use: 0,
+        proxy_capacity: MEETING_PROXY_SLOTS,
+        proxy_waiters: [],
+        seq: 0L,
+      },
+    ),
+    listener: Mutex::new(
+      MeetingListenerState::{
+        running: false,
+        base_url: "",
+        listener_stop: AtomicInt::new(0),
+        listen_thread: None,
+        handlers: [],
+      },
+    ),
+  }
+}
+
+/// Attach connector instance config, shared single-writer outbound queue, active waker,
+/// and request cancellation registry to this instance's `MeetingManager`.
+pub fn MeetingManager::attach_runtime(
+  self : MeetingManager,
+  meet_url : String,
+  callback_host : String,
+  callback_port : Int,
+  outbound : Mutex[Array[OutboundFrame]],
+  active_waker : Mutex[Option[WsWaker]],
+  req_cancels : RequestCancelRegistry,
+) -> Unit {
+  self.cfg.with_lock(fn(c) {
+    c.meet_url = meet_url
+    c.callback_host = callback_host
+    c.callback_port = callback_port
+  })
+  self.outbound.set(Some(outbound))
+  self.active_waker.set(Some(active_waker))
+  self.req_cancels.set(Some(req_cancels))
+}
+
+/// Configure `MeetingManager` directly in unit tests with custom proxy slot capacity.
+pub fn MeetingManager::configure_for_test(
+  self : MeetingManager,
+  meet_url : String,
+  callback_host : String,
+  callback_port : Int,
+  outbound : Mutex[Array[OutboundFrame]],
+  active_waker : Mutex[Option[WsWaker]],
+  proxy_slots : Int,
+) -> Unit {
+  self.cfg.with_lock(fn(c) {
+    c.meet_url = meet_url
+    c.callback_host = callback_host
+    c.callback_port = callback_port
+  })
+  self.outbound.set(Some(outbound))
+  self.active_waker.set(Some(active_waker))
+  if proxy_slots > 0 {
+    self.carrier.with_lock(fn(cs) { cs.proxy_capacity = proxy_slots })
+  }
+}
+
+fn MeetingManager::effective_meet_url(self : MeetingManager, cfg : ConnectorConfig) -> String {
+  let attached = self.cfg.with_lock(fn(c) { c.meet_url })
+  if js_trim(attached) != "" {
+    attached
+  } else {
+    cfg.meet_url
+  }
+}
+
+fn MeetingManager::effective_callback_host(self : MeetingManager, cfg : ConnectorConfig) -> String {
+  let attached = self.cfg.with_lock(fn(c) { c.callback_host })
+  if js_trim(attached) != "" {
+    attached
+  } else {
+    cfg.meet_callback_host
+  }
+}
+
+fn MeetingManager::effective_callback_port(self : MeetingManager, cfg : ConnectorConfig) -> Int {
+  let attached = self.cfg.with_lock(fn(c) { c.callback_port })
+  if attached > 0 {
+    attached
+  } else {
+    cfg.meet_callback_port
+  }
+}
+
+fn MeetingManager::wake_active(self : MeetingManager) -> Unit {
+  let opt_wk = self.active_waker.with_lock(fn(w) { w })
+  match opt_wk {
+    Some(wk_mutex) =>
+    wk_mutex.with_lock(fn(cur) {
+      match cur {
+        Some(target) => target.wake_outbound()
+        None => ()
+      }
+    })
+    None => ()
+  }
+}
+
+/// Mark connection generation `conn_gen` active for outbound meeting callbacks and LLM proxy.
+pub fn MeetingManager::activate_connection(self : MeetingManager, conn_gen : Int64) -> Unit {
+  let fail_chs : Array[Channel[OutboundReply]] = []
+  self.carrier.with_lock(fn(cs) {
+    // Fail any stale pending requests belonging to an older generation.
+    let stale_ids : Array[String] = []
+    for id in cs.pending.keys() {
+      match cs.pending.get(id) {
+        Some(p) if p.conn_gen != conn_gen => {
+          stale_ids.push(id)
+          fail_chs.push(p.ch)
+        }
+        _ => ()
+      }
+    }
+    for id in stale_ids {
+      let _ = cs.pending.remove(id)
+    }
+    cs.active_gen = conn_gen
+    cs.connected = true
+  })
+  for ch in fail_chs {
+    let _ = ch.send(OutboundReply::Disconnected)
+  }
+}
+
+/// Whether callbacks are currently refused because station scope is restricted (`read`/`off`).
+pub fn MeetingManager::is_scope_restricted(self : MeetingManager) -> Bool {
+  self.carrier.with_lock(fn(cs) { cs.scope_restricted })
+}
+
+/// Clear the scope-restricted callback gate when access widens back to `full`.
+pub fn MeetingManager::clear_scope_restricted(self : MeetingManager) -> Unit {
+  self.carrier.with_lock(fn(cs) { cs.scope_restricted = false })
+}
+
+/// Mark scope restricted and atomically fail all currently pending outbound requests without
+/// clearing `cs.connected` or `cs.active_gen`. Used by scope downgrade (`device_access` -> `read`/`off`)
+/// so in-flight callbacks abort immediately while keeping the live WebSocket carrier usable if access
+/// widens back to `full`.
+fn MeetingManager::restrict_and_fail_pending_outbound(self : MeetingManager) -> Unit {
+  let fail_chs : Array[Channel[OutboundReply]] = []
+  self.carrier.with_lock(fn(cs) {
+    cs.scope_restricted = true
+    let ids : Array[String] = []
+    for id in cs.pending.keys() {
+      match cs.pending.get(id) {
+        Some(p) => {
+          ids.push(id)
+          fail_chs.push(p.ch)
+        }
+        None => ()
+      }
+    }
+    for id in ids {
+      let _ = cs.pending.remove(id)
+    }
+  })
+  for ch in fail_chs {
+    let _ = ch.send(OutboundReply::Disconnected)
+  }
+}
+
+/// Deactivate connection generation `conn_gen` (or all generations if `conn_gen <= 0`),
+/// immediately failing pending outbound requests on that generation so callbacks return 503.
+pub fn MeetingManager::deactivate_connection(self : MeetingManager, conn_gen : Int64) -> Unit {
+  let fail_chs : Array[Channel[OutboundReply]] = []
+  self.carrier.with_lock(fn(cs) {
+    if conn_gen <= 0L || cs.active_gen == conn_gen {
+      cs.connected = false
+    }
+    let stale_ids : Array[String] = []
+    for id in cs.pending.keys() {
+      match cs.pending.get(id) {
+        Some(p) if conn_gen <= 0L || p.conn_gen == conn_gen => {
+          stale_ids.push(id)
+          fail_chs.push(p.ch)
+        }
+        _ => ()
+      }
+    }
+    for id in stale_ids {
+      let _ = cs.pending.remove(id)
+    }
+  })
+  for ch in fail_chs {
+    let _ = ch.send(OutboundReply::Disconnected)
+  }
+}
+
+/// Complete a pending outbound Salix request (`meeting_runtime_capabilities`, `meeting_runtime_event`,
+/// or `runtime_proxy`) from an incoming `response` or `error` frame.
+pub fn MeetingManager::complete_outbound_reply(
+  self : MeetingManager,
+  msg : host_runtime::ConnectorMessage,
+) -> Bool {
+  let msg_id = msg_get_str(msg, "id")
+  if msg_id == "" {
+    return false
+  }
+  let found = self.carrier.with_lock(fn(cs) {
+    let entry = cs.pending.get(msg_id)
+    match entry {
+      Some(_) => {
+        let _ = cs.pending.remove(msg_id)
+      }
+      None => ()
+    }
+    entry
+  })
+  match found {
+    None => false
+    Some(p) => {
+      let mtype = msg_get_str(msg, "type")
+      let err_str = msg_get_str(msg, "error")
+      if mtype == "error" || err_str != "" {
+        let _ = p.ch.send(OutboundReply::Err(if err_str != "" { err_str } else { "request failed" }))
+      } else {
+        let res = match msg_get_field(msg, "result") {
+          Some(v) => host_runtime::stringify_ecma_json(v)
+          None => "null"
+        }
+        let _ = p.ch.send(OutboundReply::Ok(res))
+      }
+      true
+    }
+  }
+}
+
+fn MeetingManager::try_acquire_proxy_slot(self : MeetingManager) -> Bool {
+  self.carrier.with_lock(fn(cs) {
+    if cs.proxy_in_use >= cs.proxy_capacity {
+      false
+    } else {
+      cs.proxy_in_use = cs.proxy_in_use + 1
+      true
+    }
+  })
+}
+
+fn MeetingManager::acquire_proxy_slot_timeout(
+  self : MeetingManager,
+  timeout_ms : Int64,
+) -> Bool {
+  let deadline_us = clock_monotonic_us() + timeout_ms * 1000L
+  while true {
+    if self.stop.load() != 0 {
+      return false
+    }
+    let wait_ch : Option[Channel[Unit]] = self.carrier.with_lock(fn(cs) {
+      if cs.proxy_in_use < cs.proxy_capacity {
+        cs.proxy_in_use = cs.proxy_in_use + 1
+        None
+      } else {
+        let ch : Channel[Unit] = Channel::new(1)
+        cs.proxy_waiters.push(ch)
+        Some(ch)
+      }
+    })
+    match wait_ch {
+      None => return true
+      Some(ch) => {
+        let left_us = deadline_us - clock_monotonic_us()
+        if left_us <= 0L {
+          return false
+        }
+        let left_ms = (left_us + 999L) / 1000L
+        let slice = if left_ms > 50L { 50L } else { left_ms }
+        let _ = ch.recv_timeout(slice)
+      }
+    }
+  }
+  false
+}
+
+fn MeetingManager::release_proxy_slot(self : MeetingManager) -> Unit {
+  let wake = self.carrier.with_lock(fn(cs) {
+    if cs.proxy_in_use > 0 {
+      cs.proxy_in_use = cs.proxy_in_use - 1
+    }
+    if cs.proxy_waiters.length() > 0 {
+      let ch = cs.proxy_waiters[0]
+      let _ = cs.proxy_waiters.remove(0)
+      Some(ch)
+    } else {
+      None
+    }
+  })
+  match wake {
+    Some(ch) => {
+      let _ = ch.send(())
+    }
+    None => ()
+  }
+}
+
+/// Saturate all proxy admission slots for testing admission rejection; call `release_all_proxy_slots_for_test` to undo.
+pub fn MeetingManager::saturate_proxy_slots_for_test(self : MeetingManager) -> Int {
+  self.carrier.with_lock(fn(cs) {
+    let prev = cs.proxy_in_use
+    cs.proxy_in_use = cs.proxy_capacity
+    cs.proxy_capacity - prev
+  })
+}
+
+pub fn MeetingManager::release_proxy_slots_for_test(self : MeetingManager, count : Int) -> Unit {
+  let mut i = 0
+  while i < count {
+    self.release_proxy_slot()
+    i = i + 1
+  }
+}
+
+pub fn MeetingManager::pending_outbound_count(self : MeetingManager) -> Int {
+  self.carrier.with_lock(fn(cs) {
+    let mut n = 0
+    for _ in cs.pending.keys() {
+      n = n + 1
+    }
+    n
+  })
+}
+
+fn MeetingManager::send_outbound_request(
+  self : MeetingManager,
+  req_id : String,
+  method : String,
+  params : json::JsonValue,
+  timeout_ms : Int64,
+) -> Result[json::JsonValue, String] {
+  if self.stop.load() != 0 {
+    return Err("runtime transport unavailable")
+  }
+  let out_q = match self.outbound.with_lock(fn(o) { o }) {
+    Some(q) => q
+    None => return Err("runtime transport unavailable")
+  }
+  let ch : Channel[OutboundReply] = Channel::new(1)
+  let active_gen = self.carrier.with_lock(fn(cs) {
+    if cs.scope_restricted || !cs.connected || cs.active_gen <= 0L {
+      return 0L
+    }
+    cs.pending.set(req_id, PendingOutboundReq::{ conn_gen: cs.active_gen, ch: ch })
+    cs.active_gen
+  })
+  if active_gen <= 0L {
+    return Err("no active station connection")
+  }
+  let forget = fn() {
+    self.carrier.with_lock(fn(cs) {
+      let _ = cs.pending.remove(req_id)
+    })
+  }
+  let wire_msg = host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(req_id)),
+      json::field("type", json::JsonValue::JStr("request")),
+      json::field("method", json::JsonValue::JStr(method)),
+      json::field("params", params),
+    ],
+    Option::None,
+  )
+  let wire_text = host_runtime::encode_message_json(wire_msg)
+  out_q.with_lock(fn(q) {
+    q.push(
+      OutboundFrame::{
+        conn_gen: active_gen,
+        text: wire_text,
+        binary: None,
+        metadata_scope: None,
+        metadata_access: None,
+        metadata_version: None,
+        task_lease: 0,
+        metadata_task_models: None,
+      },
+    )
+  })
+  self.wake_active()
+
+  let deadline_us = clock_monotonic_us() + timeout_ms * 1000L
+  while true {
+    if self.stop.load() != 0 {
+      forget()
+      return Err("runtime transport unavailable")
+    }
+    let left_us = deadline_us - clock_monotonic_us()
+    if left_us <= 0L {
+      forget()
+      return Err("context deadline exceeded")
+    }
+    let left_ms = (left_us + 999L) / 1000L
+    let slice = if left_ms > 50L { 50L } else { left_ms }
+    match ch.recv_timeout(slice) {
+      Ok(Some(OutboundReply::Ok(raw_json))) => {
+        match json::parse(raw_json) {
+          Ok(v) => return Ok(v)
+          Err(_) => return Ok(json::JsonValue::JNull)
+        }
+      }
+      Ok(Some(OutboundReply::Err(e))) => return Err(e)
+      Ok(Some(OutboundReply::Disconnected)) => return Err("runtime transport unavailable")
+      Ok(None) => {
+        forget()
+        return Err("runtime transport unavailable")
+      }
+      Err(_) => ()
+    }
+  }
+  forget()
+  Err("context deadline exceeded")
+}
+
+fn MeetingManager::next_proxy_req_id(self : MeetingManager) -> String {
+  let n = self.carrier.with_lock(fn(cs) {
+    cs.seq = cs.seq + 1L
+    cs.seq
+  })
+  "runtime_" + int64_to_base36(n)
+}
+
+fn MeetingManager::random_prefixed_id(w : World, prefix : String, num_bytes : Int) -> String {
+  match rand::random_hex(w, num_bytes) {
+    Ok(h) => prefix + h
+    Err(_) => prefix + crypto::sha256_hex((prefix + clock_monotonic_us().to_string()).to_bytes()).slice(0, num_bytes * 2)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Artifact registration, authorization, pruning, and release.
+
+fn prune_artifacts_locked(st : MeetingState, now_ms : Int64) -> Unit {
+  let expired : Array[String] = []
+  for ref_id in st.artifacts.keys() {
+    match st.artifacts.get(ref_id) {
+      Some(art) if now_ms - art.registered_ms > ARTIFACT_TTL_MS => expired.push(ref_id)
+      _ => ()
+    }
+  }
+  for ref_id in expired {
+    let _ = st.artifacts.remove(ref_id)
+  }
+}
+
+fn hash_open_artifact_file(w : World, f : fs::File, expected_size : Int64) -> Result[String, ArtifactRegError] {
+  let hasher = crypto::Sha256::new()
+  let buf = Bytes::new(ARTIFACT_FRAME_BYTES)
+  let mut total = 0L
+  while true {
+    match fs::read_into(w, f, buf, 0, ARTIFACT_FRAME_BYTES) {
+      Ok(0) => break
+      Ok(n) if n > 0 => {
+        total = total + n.to_int64()
+        if total > MAX_MEETING_ARTIFACT_SIZE.to_int64() {
+          return Err(ArtifactRegError::Terminal("source exceeds the bounded upload size"))
+        }
+        let slice = if n == ARTIFACT_FRAME_BYTES { buf } else { buf.slice(0, n) }
+        hasher.update(slice)
+      }
+      Ok(_) => break
+      Err(e) => return Err(ArtifactRegError::Transient(io_error_message(e, "read", f.path)))
+    }
+  }
+  let _ = expected_size
+  Ok(hasher.finalize_hex())
+}
+
+/// Register a local artifact file as an opaque, meeting-bound, immutable capability (`mart_<48hex>`).
+/// Mirrors `meeting.ts:registerArtifact`.
+pub fn MeetingManager::register_artifact(
+  self : MeetingManager,
+  w : World,
+  meeting_id : String,
+  raw_path : String,
+) -> Result[(String, Int64), ArtifactRegError] {
+  if js_trim(meeting_id) == "" {
+    return Err(ArtifactRegError::Transient("meeting_id is required"))
+  }
+  if raw_path.contains("\u{0}") {
+    return Err(ArtifactRegError::Terminal("source path contains null byte"))
+  }
+  let full = resolve_path_raw(w, ".", raw_path)
+  let f = match fs::open_read(w, full) {
+    Ok(h) => h
+    Err(e) => return Err(ArtifactRegError::Transient(io_error_message(e, "open", full)))
+  }
+  let info = match fs::file_metadata(w, f) {
+    Ok(m) => m
+    Err(e) => {
+      let _ = fs::close(w, f)
+      return Err(ArtifactRegError::Transient(io_error_message(e, "fstat", full)))
+    }
+  }
+  if info.kind != fs::FileKind::File {
+    let _ = fs::close(w, f)
+    return Err(ArtifactRegError::Terminal("source is not a regular file"))
+  }
+  if info.size > MAX_MEETING_ARTIFACT_SIZE.to_int64() {
+    let _ = fs::close(w, f)
+    return Err(ArtifactRegError::Terminal("source exceeds the bounded upload size"))
+  }
+  let sha_hex = match hash_open_artifact_file(w, f, info.size) {
+    Ok(h) => {
+      let _ = fs::close(w, f)
+      h
+    }
+    Err(e) => {
+      let _ = fs::close(w, f)
+      return Err(e)
+    }
+  }
+  let now_ms = clock_now_ms(w)
+  let ref_id = MeetingManager::random_prefixed_id(w, "mart_", 24)
+  let art = MeetingArtifact::{
+    meeting_id: meeting_id,
+    path: full,
+    size: info.size,
+    mtime_ms: info.mtime_ms,
+    sha256_hex: sha_hex,
+    registered_ms: now_ms,
+  }
+  self.state.with_lock(fn(st) {
+    if st.closed {
+      return Err(ArtifactRegError::Transient("meeting manager closed"))
+    }
+    prune_artifacts_locked(st, now_ms)
+    let mut count = 0
+    for _ in st.artifacts.keys() {
+      count = count + 1
+    }
+    if count >= MAX_MEETING_ARTIFACTS {
+      return Err(ArtifactRegError::Transient("meeting artifact reference capacity exhausted"))
+    }
+    st.artifacts.set(ref_id, art)
+    Ok((ref_id, info.size))
+  })
+}
+
+pub fn MeetingManager::release_artifacts(self : MeetingManager, refs : Array[String]) -> Unit {
+  if refs.length() == 0 {
+    return
+  }
+  self.state.with_lock(fn(st) {
+    for ref_id in refs {
+      let _ = st.artifacts.remove(ref_id)
+    }
+  })
+}
+
+/// Replace local `audio`/`transcript` `src_path` fields with opaque `source_ref` + `source_size`
+/// capabilities (always deleting `src_path` so local paths never escape to Salix).
+/// Mirrors `meeting.ts:authorizeArtifacts`.
+pub fn MeetingManager::authorize_artifacts(
+  self : MeetingManager,
+  w : World,
+  meeting_id : String,
+  event : json::JsonValue,
+) -> Result[(json::JsonValue, Array[String]), String] {
+  let values = match json_get_field(event, "artifacts") {
+    Some(json::JsonValue::JArr(items)) => items
+    _ => return Ok((event, []))
+  }
+  let mut authorized = 0
+  let mut aggregate = 0L
+  let refs : Array[String] = []
+  let out_items : Array[json::JsonValue] = []
+  for value in values {
+    match value {
+      json::JsonValue::JObj(_) => {
+        let path = js_trim(strict_str_or_empty(json_get_field(value, "src_path")))
+        let kind = js_trim(strict_str_or_empty(json_get_field(value, "kind")))
+        if path == "" || (kind != "audio" && kind != "transcript") {
+          out_items.push(value)
+          continue
+        }
+        let cleaned = json_obj_delete_field(value, "src_path")
+        if authorized >= MAX_ARTIFACTS_PER_EVENT {
+          out_items.push(
+            json_obj_set_field(cleaned, "source_error", json::JsonValue::JStr("artifact_count_limit")),
+          )
+          continue
+        }
+        authorized = authorized + 1
+        match self.register_artifact(w, meeting_id, path) {
+          Err(ArtifactRegError::Terminal(_)) => {
+            out_items.push(
+              json_obj_set_field(cleaned, "source_error", json::JsonValue::JStr("unavailable")),
+            )
+            continue
+          }
+          Err(ArtifactRegError::Transient(msg)) => {
+            self.release_artifacts(refs)
+            return Err(msg)
+          }
+          Ok((ref_id, size)) => {
+            if aggregate + size > MAX_MEETING_ARTIFACT_EVENT_SIZE.to_int64() {
+              self.release_artifacts([ref_id])
+              out_items.push(
+                json_obj_set_field(cleaned, "source_error", json::JsonValue::JStr("artifact_event_size_limit")),
+              )
+              continue
+            }
+            aggregate = aggregate + size
+            refs.push(ref_id)
+            let with_ref = json_obj_set_field(cleaned, "source_ref", json::JsonValue::JStr(ref_id))
+            let with_size = json_obj_set_field(with_ref, "source_size", json::JsonValue::JInt(size))
+            out_items.push(with_size)
+          }
+        }
+      }
+      _ => out_items.push(value)
+    }
+  }
+  let next_event = json_obj_set_field(event, "artifacts", json::JsonValue::JArr(out_items))
+  Ok((next_event, refs))
+}
+
+pub fn MeetingManager::artifact_for_read(
+  self : MeetingManager,
+  w : World,
+  meeting_id : String,
+  ref_id : String,
+) -> Option[MeetingArtifact] {
+  if ref_id == "" {
+    return None
+  }
+  let now_ms = clock_now_ms(w)
+  self.state.with_lock(fn(st) {
+    prune_artifacts_locked(st, now_ms)
+    match st.artifacts.get(ref_id) {
+      Some(art) if art.meeting_id == meeting_id => Some(art)
+      _ => None
+    }
+  })
+}
+
+pub fn MeetingManager::artifact_count(self : MeetingManager) -> Int {
+  self.state.with_lock(fn(st) {
+    let mut n = 0
+    for _ in st.artifacts.keys() {
+      n = n + 1
+    }
+    n
+  })
+}
+
+pub fn MeetingManager::track_token(self : MeetingManager, meeting_id : String, token : String) -> Unit {
+  self.state.with_lock(fn(st) { st.tokens.set(meeting_id, token) })
+}
+
+pub fn MeetingManager::track_session(self : MeetingManager, meeting_id : String, session : String) -> Unit {
+  self.state.with_lock(fn(st) { st.sessions.set(meeting_id, session) })
+}
+
+pub fn MeetingManager::session_for(self : MeetingManager, meeting_id : String) -> String {
+  self.state.with_lock(fn(st) {
+    match st.sessions.get(meeting_id) {
+      Some(s) => s
+      None => ""
+    }
+  })
+}
+
+pub fn MeetingManager::callback_base_url(self : MeetingManager) -> String {
+  self.listener.with_lock(fn(ls) { ls.base_url })
+}
+
+// ---------------------------------------------------------------------------
+// Local HTTP callback server (`/meeting-events` and `/llm/chat`).
+
+fn MeetingManager::require_artifact_transport(self : MeetingManager, w : World) -> Result[Unit, String] {
+  let req_id = MeetingManager::random_prefixed_id(w, "meetcap_", 16)
+  let params = json::JsonValue::JObj([
+    json::field("artifact_transport", json::JsonValue::JStr(MEETING_ARTIFACT_TRANSPORT)),
+  ])
+  let result = match self.send_outbound_request(req_id, "meeting_runtime_capabilities", params, ARTIFACT_PROBE_TIMEOUT_MS) {
+    Ok(v) => v
+    Err(e) => return Err("server rejected meeting artifact transport: " + e)
+  }
+  match json_get_field(result, "artifact_transport_versions") {
+    Some(json::JsonValue::JArr(versions)) => {
+      for v in versions {
+        match v {
+          json::JsonValue::JStr(s) if s == MEETING_ARTIFACT_TRANSPORT => return Ok(())
+          _ => ()
+        }
+      }
+      Err("server does not advertise opaque meeting artifact transport")
+    }
+    _ => Err("server does not advertise opaque meeting artifact transport")
+  }
+}
+
+fn MeetingManager::forward_event(
+  self : MeetingManager,
+  w : World,
+  meeting_id : String,
+  runtime_token : String,
+  source : json::JsonValue,
+  timeout_ms : Int64,
+) -> Result[Unit, String] {
+  let mut ev = json_obj_set_field(source, "meeting_id", json::JsonValue::JStr(meeting_id))
+  if runtime_token != "" {
+    ev = json_obj_set_field(ev, "runtime_token", json::JsonValue::JStr(runtime_token))
+  }
+  if strict_str_or_empty(json_get_field(ev, "type")) == "" {
+    ev = json_obj_set_field(ev, "type", json::JsonValue::JStr("joiner_event"))
+  }
+  let req_id = MeetingManager::random_prefixed_id(w, "meeting_event_", 12)
+  let params = json::JsonValue::JObj([json::field("event", ev)])
+  match self.send_outbound_request(req_id, "meeting_runtime_event", params, timeout_ms) {
+    Ok(_) => Ok(())
+    Err(e) => Err(if e != "" { e } else { "meeting runtime event rejected" })
+  }
+}
+
+fn MeetingManager::handle_meeting_events_callback(
+  self : MeetingManager,
+  w : World,
+  headers : Map[String, String],
+  body : Bytes,
+) -> MeetingHttpResp {
+  if self.is_scope_restricted() {
+    return meeting_resp_json(
+      503,
+      json::JsonValue::JObj([
+        json::field("accepted", json::JsonValue::JBool(false)),
+        json::field("reason", json::JsonValue::JStr("station scope restricted")),
+      ]),
+    )
+  }
+  let raw_str = station_fs_ops::lossy(body)
+  let parsed = match json::parse(raw_str) {
+    Ok(v) => v
+    Err(_) => return meeting_resp_empty(400)
+  }
+  let raw_event = match json_get_field(parsed, "event") {
+    Some(json::JsonValue::JObj(es)) => json::JsonValue::JObj(es)
+    _ => return meeting_resp_empty(400)
+  }
+  let meeting_id = strict_str_or_empty(json_get_field(raw_event, "meeting_id"))
+  if js_trim(meeting_id) == "" {
+    return meeting_resp_empty(400)
+  }
+  let auth_hdr = match headers.get("authorization") {
+    Some(h) => h
+    None => ""
+  }
+  let presented = meeting_bearer_token(auth_hdr)
+  if presented == "" {
+    return meeting_resp_empty(401)
+  }
+  let known = self.state.with_lock(fn(st) {
+    match st.tokens.get(meeting_id) {
+      Some(t) => t
+      None => ""
+    }
+  })
+  if known != "" && !constant_time_eq(presented, known) {
+    return meeting_resp_empty(401)
+  }
+  if !self.try_acquire_proxy_slot() {
+    return meeting_resp_json(
+      503,
+      json::JsonValue::JObj([
+        json::field("accepted", json::JsonValue::JBool(false)),
+        json::field("reason", json::JsonValue::JStr("capacity exhausted")),
+      ]),
+    )
+  }
+  let ev_with_id = ensure_meeting_event_id(meeting_id, raw_event)
+  if has_local_artifacts(ev_with_id) {
+    match self.require_artifact_transport(w) {
+      Ok(()) => ()
+      Err(_) => {
+        self.release_proxy_slot()
+        return meeting_resp_json(
+          503,
+          json::JsonValue::JObj([
+            json::field("accepted", json::JsonValue::JBool(false)),
+            json::field("reason", json::JsonValue::JStr("artifact transport unavailable")),
+          ]),
+        )
+      }
+    }
+  }
+  let (auth_ev, refs) = match self.authorize_artifacts(w, meeting_id, ev_with_id) {
+    Ok(pair) => pair
+    Err(_) => {
+      self.release_proxy_slot()
+      return meeting_resp_json(
+        503,
+        json::JsonValue::JObj([
+          json::field("accepted", json::JsonValue::JBool(false)),
+          json::field("reason", json::JsonValue::JStr("artifact authorization failed")),
+        ]),
+      )
+    }
+  }
+  let timeout_ms = meeting_event_timeout_ms(auth_ev)
+  let fwd_res = self.forward_event(w, meeting_id, presented, auth_ev, timeout_ms)
+  self.release_artifacts(refs)
+  self.release_proxy_slot()
+  match fwd_res {
+    Ok(()) => meeting_resp_json(202, json::JsonValue::JObj([json::field("accepted", json::JsonValue::JBool(true))]))
+    Err(_) => meeting_resp_json(503, json::JsonValue::JObj([json::field("accepted", json::JsonValue::JBool(false))]))
+  }
+}
+
+fn proxy_response_from_result(result : json::JsonValue) -> MeetingHttpResp {
+  let headers : Array[(String, String)] = []
+  match json_get_field(result, "headers") {
+    Some(json::JsonValue::JObj(entries)) => {
+      for e in entries {
+        match e.value {
+          json::JsonValue::JNull => ()
+          _ => {
+            let v = json_value_to_string_param(e.value)
+            if v != "" && is_valid_http_header_name(e.key) && is_valid_http_header_val(v) {
+              let low = ascii_lower(e.key)
+              if low != "content-length" && low != "connection" && low != "transfer-encoding" {
+                headers.push((e.key, v))
+              }
+            }
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  let status_d = extract_js_int_param(result, "status", 200.0)
+  let status = if status_d < 200.0 || status_d > 599.0 { 200 } else { status_d.to_int() }
+  let body_bytes = match json_get_field(result, "body_base64") {
+    Some(json::JsonValue::JStr(b64)) if b64 != "" =>
+    match base64::decode(b64) {
+      Ok(b) => b
+      Err(_) => Bytes::new(0)
+    }
+    _ =>
+    match json_get_field(result, "body") {
+      Some(json::JsonValue::JStr(s)) if s != "" => s.to_bytes()
+      _ => Bytes::new(0)
+    }
+  }
+  MeetingHttpResp::{ status: status, headers: headers, body: body_bytes }
+}
+
+fn MeetingManager::handle_llm_chat_callback(
+  self : MeetingManager,
+  method : String,
+  headers : Map[String, String],
+  body : Bytes,
+) -> MeetingHttpResp {
+  if self.is_scope_restricted() {
+    return meeting_resp_text(503, "station scope restricted\n")
+  }
+  if method != "POST" {
+    return meeting_resp_text(405, "method not allowed\n")
+  }
+  let auth_hdr = match headers.get("authorization") {
+    Some(h) => h
+    None => ""
+  }
+  let token = meeting_bearer_token(auth_hdr)
+  if token == "" {
+    return meeting_resp_empty(401)
+  }
+  if body.length() > MAX_FILE_BYTES {
+    return meeting_resp_text(413, "request body exceeds 10MB cap\n")
+  }
+  let deadline_us = clock_monotonic_us() + MEETING_PROXY_TIMEOUT_MS * 1000L
+  if !self.acquire_proxy_slot_timeout(MEETING_PROXY_TIMEOUT_MS) {
+    return meeting_resp_text(502, "context deadline exceeded\n")
+  }
+  let left_ms = (deadline_us - clock_monotonic_us()) / 1000L
+  if left_ms <= 0L {
+    self.release_proxy_slot()
+    return meeting_resp_text(502, "context deadline exceeded\n")
+  }
+  let req_id = self.next_proxy_req_id()
+  let params = json::JsonValue::JObj([
+    json::field("capability_token", json::JsonValue::JStr(token)),
+    json::field("method", json::JsonValue::JStr("POST")),
+    json::field("route_path", json::JsonValue::JStr("/llm/chat")),
+    json::field("body_base64", json::JsonValue::JStr(base64::encode(body))),
+  ])
+  let res = self.send_outbound_request(req_id, "runtime_proxy", params, left_ms)
+  self.release_proxy_slot()
+  match res {
+    Ok(v) => proxy_response_from_result(v)
+    Err(e) => meeting_resp_text(502, e + "\n")
+  }
+}
+
+/// Dispatch a parsed local callback HTTP request (`/meeting-events`, `/llm/chat`, or 404).
+pub fn MeetingManager::handle_callback_request(
+  self : MeetingManager,
+  w : World,
+  method : String,
+  path : String,
+  headers : Map[String, String],
+  body : Bytes,
+) -> MeetingHttpResp {
+  if path == "/meeting-events" {
+    return self.handle_meeting_events_callback(w, headers, body)
+  }
+  if path == "/llm/chat" {
+    return self.handle_llm_chat_callback(method, headers, body)
+  }
+  meeting_resp_text(404, "404 page not found\n")
+}
+
+// ---------------------------------------------------------------------------
+// Bounded non-blocking HTTP/1.1 callback connection I/O (Linux / macOS / Windows).
+
+struct ParsedCallbackReq {
+  method : String
+  path : String
+  headers : Map[String, String]
+  body : Bytes
+}
+
+enum CallbackReadOutcome {
+  Parsed(ParsedCallbackReq)
+  PayloadTooLarge
+  BadRequest
+  Closed
+}
+
+fn cb_write_all_nb(
+  w : World,
+  fd : Int,
+  poller : net::Poller,
+  data : Bytes,
+  stop : AtomicInt,
+  lstop : AtomicInt,
+  deadline_ms : Int64,
+) -> Bool {
+  let mut off = 0
+  let total = data.length()
+  while off < total {
+    if stop.load() != 0 || lstop.load() != 0 {
+      return false
+    }
+    let rem = remaining_ms_mon(w, deadline_ms)
+    if rem <= 0 {
+      return false
+    }
+    match net::tcp_write_bytes_nb_result(w, fd, data, off) {
+      net::IoResult::Bytes(n) if n > 0 => off = off + n
+      net::IoResult::Bytes(_) => ()
+      net::IoResult::WouldBlock => {
+        let _ = net::poller_mod(w, poller, fd, net::EV_WRITE)
+        let slice = if rem > 50 { 50 } else { rem }
+        let _ = net::poller_wait_result(w, poller, slice)
+      }
+      _ => return false
+    }
+  }
+  let _ = net::poller_mod(w, poller, fd, net::EV_READ)
+  true
+}
+
+fn cb_read_some_nb(
+  w : World,
+  fd : Int,
+  poller : net::Poller,
+  max_bytes : Int,
+  stop : AtomicInt,
+  lstop : AtomicInt,
+  deadline_ms : Int64,
+) -> Option[Bytes] {
+  while true {
+    if stop.load() != 0 || lstop.load() != 0 {
+      return None
+    }
+    let rem = remaining_ms_mon(w, deadline_ms)
+    if rem <= 0 {
+      return None
+    }
+    let sb = StringBuilder::new()
+    match net::tcp_read_nb_result(w, fd, sb, max_bytes) {
+      net::IoResult::Bytes(n) if n > 0 => return Some(sb.to_string().to_bytes())
+      net::IoResult::Eof => return Some(Bytes::new(0))
+      net::IoResult::WouldBlock => {
+        let slice = if rem > 50 { 50 } else { rem }
+        let _ = net::poller_wait_result(w, poller, slice)
+      }
+      _ => return None
+    }
+  }
+  None
+}
+
+fn cb_find_crlf(buf : Array[Byte], from : Int) -> (Int, Int) {
+  let n = buf.length()
+  let mut i = from
+  while i < n {
+    let b = buf[i].to_int() & 0xFF
+    if b == 13 && i + 1 < n && (buf[i + 1].to_int() & 0xFF) == 10 {
+      return (i, 2)
+    }
+    if b == 10 {
+      return (i, 1)
+    }
+    i = i + 1
+  }
+  (-1, 0)
+}
+
+fn cb_parse_hex_len(line : String) -> Option[Int] {
+  let semi = line.index_of(";")
+  let raw = js_trim(if semi >= 0 { line.slice(0, semi) } else { line })
+  if raw.length() == 0 || raw.length() > 8 {
+    return None
+  }
+  let mut v = 0L
+  let mut i = 0
+  while i < raw.length() {
+    let c = raw.code_unit_at(i) & 0xFF
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      return None
+    }
+    v = (v << 4) | d.to_int64()
+    if v > 2147483647L {
+      return None
+    }
+    i = i + 1
+  }
+  Some(v.to_int())
+}
+
+fn cb_parse_nonneg_decimal(raw : String) -> Option[Int64] {
+  let s = js_trim(raw)
+  if s.length() == 0 || s.length() > 15 {
+    return None
+  }
+  let mut v = 0L
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i) & 0xFF
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+    i = i + 1
+  }
+  Some(v)
+}
+
+fn cb_read_request(
+  w : World,
+  fd : Int,
+  poller : net::Poller,
+  stop : AtomicInt,
+  lstop : AtomicInt,
+  deadline_ms : Int64,
+  body_limit : Int = MAX_FILE_BYTES,
+) -> CallbackReadOutcome {
+  let buf : Array[Byte] = []
+  let mut head_end = -1
+  let mut sep_len = 0
+  while head_end < 0 {
+    let (idx, sl) = find_crlf_crlf_in_arr(buf, 0)
+    if idx >= 0 {
+      head_end = idx
+      sep_len = sl
+      break
+    }
+    if buf.length() > MEETING_CALLBACK_HEAD_MAX_BYTES {
+      return CallbackReadOutcome::BadRequest
+    }
+    match cb_read_some_nb(w, fd, poller, 8192, stop, lstop, deadline_ms) {
+      None => return CallbackReadOutcome::Closed
+      Some(chunk) => {
+        if chunk.length() == 0 {
+          return CallbackReadOutcome::Closed
+        }
+        push_bytes_to_arr(buf, chunk)
+      }
+    }
+  }
+  let head_str = slice_arr_bytes(buf, 0, head_end).to_string()
+  let raw_lines = head_str.split("\n")
+  if raw_lines.length() == 0 {
+    return CallbackReadOutcome::BadRequest
+  }
+  let req_line = raw_lines[0].trim()
+  let parts = req_line.split(" ")
+  if parts.length() < 3 || parts[0] == "" || parts[1] == "" || !parts[2].starts_with("HTTP/1.") {
+    return CallbackReadOutcome::BadRequest
+  }
+  let method = parts[0]
+  let target = parts[1]
+  let q_idx = target.index_of("?")
+  let path = if q_idx >= 0 { target.slice(0, q_idx) } else { target }
+  let headers : Map[String, String] = Map::new()
+  let mut li = 1
+  while li < raw_lines.length() {
+    let mut ln = raw_lines[li]
+    if ln.length() > 0 && ln.code_unit_at(ln.length() - 1) == 13 {
+      ln = ln.slice(0, ln.length() - 1)
+    }
+    if ln.length() > 0 {
+      let colon = ln.index_of(":")
+      if colon <= 0 {
+        return CallbackReadOutcome::BadRequest
+      }
+      let k = ascii_lower(js_trim(ln.slice(0, colon)))
+      let v = js_trim(ln.slice(colon + 1, ln.length()))
+      match headers.get(k) {
+        Some(prev) => headers.set(k, prev + "," + v)
+        None => headers.set(k, v)
+      }
+    }
+    li = li + 1
+  }
+
+  // Handle `Expect: 100-continue` before reading body.
+  match headers.get("expect") {
+    Some(exp) if ascii_lower(exp).contains("100-continue") => {
+      let _ = cb_write_all_nb(w, fd, poller, "HTTP/1.1 100 Continue\r\n\r\n".to_bytes(), stop, lstop, deadline_ms)
+    }
+    _ => ()
+  }
+
+  let initial = slice_arr_bytes(buf, head_end + sep_len, buf.length())
+  if method == "GET" || method == "HEAD" {
+    return CallbackReadOutcome::Parsed(
+      ParsedCallbackReq::{ method: method, path: path, headers: headers, body: Bytes::new(0) },
+    )
+  }
+
+  let is_chunked = match headers.get("transfer-encoding") {
+    Some(te) => ascii_lower(te).contains("chunked")
+    None => false
+  }
+  if is_chunked {
+    let work : Array[Byte] = []
+    push_bytes_to_arr(work, initial)
+    let mut pos = 0
+    let body_out : Array[Byte] = []
+    while true {
+      let mut crlf_pos = -1
+      let mut crlf_len = 0
+      while crlf_pos < 0 {
+        let (idx, sl) = cb_find_crlf(work, pos)
+        if idx >= 0 {
+          crlf_pos = idx
+          crlf_len = sl
+          break
+        }
+        if work.length() - pos > 1024 {
+          return CallbackReadOutcome::BadRequest
+        }
+        match cb_read_some_nb(w, fd, poller, 16384, stop, lstop, deadline_ms) {
+          None => return CallbackReadOutcome::Closed
+          Some(c) if c.length() == 0 => return CallbackReadOutcome::BadRequest
+          Some(c) => push_bytes_to_arr(work, c)
+        }
+      }
+      let size_line = slice_arr_bytes(work, pos, crlf_pos).to_string()
+      let chunk_size = match cb_parse_hex_len(size_line) {
+        Some(n) => n
+        None => return CallbackReadOutcome::BadRequest
+      }
+      pos = crlf_pos + crlf_len
+      if chunk_size == 0 {
+        break
+      }
+      if chunk_size > body_limit - body_out.length() {
+        return CallbackReadOutcome::PayloadTooLarge
+      }
+      while work.length() - pos < chunk_size + 2 {
+        match cb_read_some_nb(w, fd, poller, 65536, stop, lstop, deadline_ms) {
+          None => return CallbackReadOutcome::Closed
+          Some(c) if c.length() == 0 => return CallbackReadOutcome::BadRequest
+          Some(c) => push_bytes_to_arr(work, c)
+        }
+      }
+      let mut k = 0
+      while k < chunk_size {
+        body_out.push(work[pos + k])
+        k = k + 1
+      }
+      pos = pos + chunk_size
+      if pos + 1 < work.length() &&
+      (work[pos].to_int() & 0xFF) == 13 &&
+      (work[pos + 1].to_int() & 0xFF) == 10 {
+        pos = pos + 2
+      } else if pos < work.length() && (work[pos].to_int() & 0xFF) == 10 {
+        pos = pos + 1
+      } else {
+        return CallbackReadOutcome::BadRequest
+      }
+    }
+    return CallbackReadOutcome::Parsed(
+      ParsedCallbackReq::{
+        method: method,
+        path: path,
+        headers: headers,
+        body: slice_arr_bytes(body_out, 0, body_out.length()),
+      },
+    )
+  }
+
+  let content_len = match headers.get("content-length") {
+    Some(cl) =>
+    match cb_parse_nonneg_decimal(cl) {
+      Some(n) => n
+      None => return CallbackReadOutcome::BadRequest
+    }
+    None => 0L
+  }
+  if content_len > body_limit.to_int64() {
+    return CallbackReadOutcome::PayloadTooLarge
+  }
+  let want = content_len.to_int()
+  let body_arr : Array[Byte] = []
+  let take_init = if initial.length() > want { want } else { initial.length() }
+  if take_init > 0 {
+    push_bytes_to_arr(body_arr, if take_init == initial.length() { initial } else { initial.slice(0, take_init) })
+  }
+  while body_arr.length() < want {
+    let rem_want = want - body_arr.length()
+    let cap = if rem_want > 65536 { 65536 } else { rem_want }
+    match cb_read_some_nb(w, fd, poller, cap, stop, lstop, deadline_ms) {
+      None => return CallbackReadOutcome::Closed
+      Some(c) if c.length() == 0 => return CallbackReadOutcome::BadRequest
+      Some(c) => {
+        let take = if c.length() > rem_want { rem_want } else { c.length() }
+        push_bytes_to_arr(body_arr, if take == c.length() { c } else { c.slice(0, take) })
+      }
+    }
+  }
+  CallbackReadOutcome::Parsed(
+    ParsedCallbackReq::{
+      method: method,
+      path: path,
+      headers: headers,
+      body: slice_arr_bytes(body_arr, 0, body_arr.length()),
+    },
+  )
+}
+
+fn format_callback_http_response(resp : MeetingHttpResp) -> Bytes {
+  let sb = StringBuilder::new()
+  sb.write_string("HTTP/1.1 ")
+  sb.write_string(resp.status.to_string())
+  sb.write_string(" ")
+  sb.write_string(meeting_status_text(resp.status))
+  sb.write_string("\r\nContent-Length: ")
+  sb.write_string(resp.body.length().to_string())
+  sb.write_string("\r\nConnection: close\r\n")
+  for pair in resp.headers {
+    sb.write_string(pair.0)
+    sb.write_string(": ")
+    sb.write_string(pair.1)
+    sb.write_string("\r\n")
+  }
+  sb.write_string("\r\n")
+  if resp.body.length() > 0 {
+    sb.write_bytes(resp.body)
+  }
+  sb.to_string().to_bytes()
+}
+
+fn serve_loopback_request(
+  w : World,
+  stop : AtomicInt,
+  body_limit : Int,
+  handle : (ParsedCallbackReq) -> MeetingHttpResp,
+  cfd : Int,
+  lstop : AtomicInt,
+) -> Unit {
+  if !tcp_set_nonblock(w, cfd, true) {
+    tcp_close(w, cfd)
+    return
+  }
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(_) => {
+      tcp_close(w, cfd)
+      return
+    }
+  }
+  if !net::poller_add(w, poller, cfd, net::EV_READ) {
+    net::poller_close(w, poller)
+    tcp_close(w, cfd)
+    return
+  }
+  let read_dl = proc::monotonic_ms(w) + MEETING_CALLBACK_READ_TIMEOUT_MS
+  let resp = match cb_read_request(w, cfd, poller, stop, lstop, read_dl, body_limit = body_limit) {
+    CallbackReadOutcome::Closed => {
+      let _ = net::poller_del(w, poller, cfd)
+      net::poller_close(w, poller)
+      tcp_close(w, cfd)
+      return
+    }
+    CallbackReadOutcome::BadRequest => meeting_resp_empty(400)
+    CallbackReadOutcome::PayloadTooLarge => if body_limit != MAX_FILE_BYTES { meeting_resp_json(413, json::JsonValue::JObj([json::field("error", json::JsonValue::JStr("length limit exceeded"))])) } else { meeting_resp_text(413, "request body exceeds 10MB cap\n") }
+    CallbackReadOutcome::Parsed(req) =>
+    handle(req)
+  }
+  let wire = format_callback_http_response(resp)
+  let write_dl = proc::monotonic_ms(w) + MEETING_CALLBACK_WRITE_TIMEOUT_MS
+  let _ = cb_write_all_nb(w, cfd, poller, wire, stop, lstop, write_dl)
+  let _ = net::poller_del(w, poller, cfd)
+  net::poller_close(w, poller)
+  tcp_close(w, cfd)
+}
+
+fn serve_callback_connection(w : World, manager : MeetingManager, cfd : Int, lstop : AtomicInt) -> Unit {
+  serve_loopback_request(w, manager.stop, MAX_FILE_BYTES, fn(req) { manager.handle_callback_request(w, req.method, req.path, req.headers, req.body) }, cfd, lstop)
+}
+
+fn MeetingManager::reap_callback_handlers(self : MeetingManager) -> Int {
+  let finished = self.listener.with_lock(fn(ls) {
+    let keep : Array[TrackedCallbackHandler] = []
+    let done : Array[thread::Thread] = []
+    for h in ls.handlers {
+      if h.done.load() != 0 {
+        done.push(h.handle)
+      } else {
+        keep.push(h)
+      }
+    }
+    while ls.handlers.length() > 0 {
+      let _ = ls.handlers.pop()
+    }
+    for h in keep {
+      ls.handlers.push(h)
+    }
+    done
+  })
+  for th in finished {
+    th.join()
+  }
+  self.listener.with_lock(fn(ls) { ls.handlers.length() })
+}
+
+/// Ensure the per-instance local callback HTTP server is listening; returns `<baseUrl>/meeting-events`.
+pub fn MeetingManager::ensure_callback_with_config(
+  self : MeetingManager,
+  w : World,
+  cfg : ConnectorConfig,
+) -> Result[String, String] {
+  let existing = self.listener.with_lock(fn(ls) {
+    if ls.running && ls.base_url != "" { ls.base_url } else { "" }
+  })
+  if existing != "" {
+    return Ok(existing + "/meeting-events")
+  }
+  if self.state.with_lock(fn(st) { st.closed }) || self.stop.load() != 0 {
+    return Err("meeting manager closed")
+  }
+  let cb_host = js_trim(self.effective_callback_host(cfg))
+  let cb_port = self.effective_callback_port(cfg)
+  let bind_addr = if cb_host != "" { "0.0.0.0" } else { "127.0.0.1" }
+  let lfd = tcp_listen(w, bind_addr, cb_port)
+  if lfd < 0 {
+    return Err("bind meeting callback port " + cb_port.to_string() + " failed")
+  }
+  let actual_port = tcp_local_port(w, lfd)
+  if actual_port <= 0 {
+    tcp_close(w, lfd)
+    return Err("resolve meeting callback port failed")
+  }
+  if !tcp_set_nonblock(w, lfd, true) {
+    tcp_close(w, lfd)
+    return Err("configure non-blocking meeting callback socket failed")
+  }
+  let url_host = if cb_host != "" { cb_host } else { "127.0.0.1" }
+  let base_url = "http://" + url_host + ":" + actual_port.to_string()
+  let lstop = AtomicInt::new(0)
+  let ready_ch : Channel[String] = Channel::new(1)
+  let w_acc = w
+  let mgr_acc = self
+  let lstop_acc = lstop
+  let ready_acc = ready_ch
+  let accept_job = fn() {
+    let poller = match net::poller_new(w_acc) {
+      Ok(p) => p
+      Err(e) => {
+        tcp_close(w_acc, lfd)
+        let _ = ready_acc.send("create meeting callback poller failed: " + e)
+        return
+      }
+    }
+    if !net::poller_add(w_acc, poller, lfd, net::EV_READ) {
+      net::poller_close(w_acc, poller)
+      tcp_close(w_acc, lfd)
+      let _ = ready_acc.send("register meeting callback listener failed")
+      return
+    }
+    let _ = ready_acc.send("")
+    while lstop_acc.load() == 0 && mgr_acc.stop.load() == 0 {
+      let _ = net::poller_wait(w_acc, poller, 50)
+      while lstop_acc.load() == 0 && mgr_acc.stop.load() == 0 {
+        let cfd = tcp_accept_nb(w_acc, lfd)
+        if cfd < 0 {
+          break
+        }
+        let active_handlers = mgr_acc.reap_callback_handlers()
+        if active_handlers >= MEETING_CALLBACK_MAX_HANDLERS {
+          let busy = format_callback_http_response(
+            meeting_resp_json(
+              503,
+              json::JsonValue::JObj([
+                json::field("accepted", json::JsonValue::JBool(false)),
+                json::field("reason", json::JsonValue::JStr("capacity exhausted")),
+              ]),
+            ),
+          )
+          let _ = tcp_write(w_acc, cfd, busy.to_string())
+          tcp_close(w_acc, cfd)
+          continue
+        }
+        let done = AtomicInt::new(0)
+        let w_h = w_acc
+        let mgr_h = mgr_acc
+        let lstop_h = lstop_acc
+        let done_h = done
+        let handle_job = fn() {
+          serve_callback_connection(w_h, mgr_h, cfd, lstop_h)
+          done_h.store(1)
+        }
+        match thread::start(move handle_job) {
+          Ok(th) => {
+            mgr_acc.listener.with_lock(fn(ls) {
+              ls.handlers.push(TrackedCallbackHandler::{ done: done, handle: th })
+            })
+          }
+          Err(_) => tcp_close(w_acc, cfd)
+        }
+      }
+    }
+    let _ = net::poller_del(w_acc, poller, lfd)
+    net::poller_close(w_acc, poller)
+    tcp_close(w_acc, lfd)
+  }
+  let th = match thread::start(move accept_job) {
+    Ok(t) => t
+    Err(e) => {
+      tcp_close(w, lfd)
+      return Err("spawn meeting callback listener failed: " + e.to_string())
+    }
+  }
+  match ready_ch.recv() {
+    Some("") => ()
+    Some(err_msg) => {
+      th.join()
+      return Err(err_msg)
+    }
+    None => {
+      th.join()
+      return Err("meeting callback listener stopped before ready")
+    }
+  }
+  let winner_url = self.listener.with_lock(fn(ls) {
+    if ls.running && ls.base_url != "" {
+      ls.base_url
+    } else {
+      ls.running = true
+      ls.base_url = base_url
+      ls.listener_stop = lstop
+      ls.listen_thread = Some(th)
+      ""
+    }
+  })
+  if winner_url != "" {
+    // Another worker won the bind race: stop our redundant listener cleanly.
+    lstop.store(1)
+    th.join()
+    return Ok(winner_url + "/meeting-events")
+  }
+  Ok(base_url + "/meeting-events")
+}
+
+/// At connector start: bind pinned callback port immediately when configured (`callback_port > 0`).
+/// Mirrors `meeting.ts:start` and `TestPinnedCallbackPortBindFailureIsFatalAtStartup`.
+pub fn MeetingManager::start_if_pinned(
+  self : MeetingManager,
+  w : World,
+  cfg : ConnectorConfig,
+  scoped : Bool,
+) -> Result[Unit, String] {
+  if scoped {
+    self.carrier.with_lock(fn(cs) { cs.scope_restricted = true })
+    return Ok(())
+  }
+  let meet_url = self.effective_meet_url(cfg)
+  let cb_port = self.effective_callback_port(cfg)
+  if !meeting_runtime_configured(meet_url) || cb_port <= 0 {
+    return Ok(())
+  }
+  match self.ensure_callback_with_config(w, cfg) {
+    Ok(_) => Ok(())
+    Err(e) => Err("bind pinned meeting callback port " + cb_port.to_string() + ": " + e)
+  }
+}
+
+/// Stop the callback TCP listener and join its accept thread and all active handler threads.
+pub fn MeetingManager::close_callback_server(self : MeetingManager) -> Unit {
+  let (lstop, listen_th) = self.listener.with_lock(fn(ls) {
+    let stop_flag = ls.listener_stop
+    let th = ls.listen_thread
+    ls.running = false
+    ls.base_url = ""
+    ls.listen_thread = None
+    (stop_flag, th)
+  })
+  lstop.store(1)
+  match listen_th {
+    Some(th) => th.join()
+    None => ()
+  }
+  let handlers = self.listener.with_lock(fn(ls) {
+    let out : Array[thread::Thread] = []
+    for h in ls.handlers {
+      out.push(h.handle)
+    }
+    while ls.handlers.length() > 0 {
+      let _ = ls.handlers.pop()
+    }
+    out
+  })
+  for th in handlers {
+    th.join()
+  }
+}
+
+fn MeetingManager::cancel_in_flight_http(self : MeetingManager, replace_fresh : Bool) -> Unit {
+  let old = self.meeting_cancels.replace_with(fn(cur) {
+    if replace_fresh {
+      (request_cancel_registry_new(), cur)
+    } else {
+      (cur, cur)
+    }
+  })
+  old.cancel_all()
+}
+
+/// Scope downgrade cleanup (`device_access` -> `read`/`off` or `local_file_read`):
+/// marks callbacks scope-restricted (refusing incoming `/meeting-events` and `/llm/chat` with 503),
+/// cancels in-flight meetnative HTTP calls, fails pending outbound callback requests immediately
+/// (without severing the still-open WS carrier), and clears active tokens/sessions/artifacts.
+/// Mirrors Node `connector.ts` + `meeting.ts` by keeping the bound callback listener socket open
+/// across downgrade (released on terminal `shutdown()`) so both pinned and dynamic callback ports
+/// remain reachable on the same published URL when access widens back to `full`.
+pub fn MeetingManager::close_for_downgrade(self : MeetingManager) -> Unit {
+  self.restrict_and_fail_pending_outbound()
+  self.cancel_in_flight_http(true)
+  self.state.with_lock(fn(st) {
+    st.tokens.clear()
+    st.sessions.clear()
+    st.artifacts.clear()
+  })
+}
+
+/// Reopen meeting callbacks after `device_access` or instance scope widens back to `full`:
+/// atomically clears the scope-restricted gate and, on a restricted -> full transition,
+/// ensures a pinned callback port is bound when configured.
+pub fn MeetingManager::reopen_after_widen(
+  self : MeetingManager,
+  w : World,
+  cfg : ConnectorConfig,
+) -> Result[Unit, String] {
+  let was_restricted = self.carrier.with_lock(fn(cs) {
+    let prev = cs.scope_restricted
+    cs.scope_restricted = false
+    prev
+  })
+  if !was_restricted {
+    return Ok(())
+  }
+  self.start_if_pinned(w, cfg, false)
+}
+
+/// Non-blocking first-phase shutdown: marks manager closed, immediately cancels in-flight
+/// meetnative HTTP calls, and fails pending outbound callback requests before joining worker pools.
+pub fn MeetingManager::begin_shutdown(self : MeetingManager) -> Unit {
+  self.state.with_lock(fn(st) { st.closed = true })
+  self.cancel_in_flight_http(false)
+  self.deactivate_connection(0L)
+}
+
+/// Terminal instance shutdown: cancels all in-flight HTTP & outbound requests, stops and joins
+/// the callback server and all handler threads, and clears all state with zero leaked fds.
+pub fn MeetingManager::shutdown(self : MeetingManager) -> Unit {
+  self.begin_shutdown()
+  self.close_callback_server()
+  self.state.with_lock(fn(st) {
+    st.tokens.clear()
+    st.sessions.clear()
+    st.artifacts.clear()
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Meetnative HTTP client helper (reuses `execute_http_request_with_cancel`).
+
+struct MeetHttpAnswer {
+  status : Int
+  raw_body : String
+  parsed_body : Option[json::JsonValue]
+}
+
+fn MeetingManager::meet_http_call(
+  self : MeetingManager,
+  w : World,
+  cfg : ConnectorConfig,
+  method : String,
+  path : String,
+  body : Option[json::JsonValue],
+  timeout_seconds : Int,
+) -> Result[MeetHttpAnswer, String] {
+  let base = meeting_base_url(self.effective_meet_url(cfg))
+  if base == "" {
+    return Err("meeting runtime not configured")
+  }
+  let url = base + path
+  let fields : Array[json::JsonField] = [
+    json::field("method", json::JsonValue::JStr(method)),
+    json::field("url", json::JsonValue::JStr(url)),
+    json::field("timeout_seconds", json::JsonValue::JInt(timeout_seconds.to_int64())),
+  ]
+  match body {
+    Some(b) => {
+      fields.push(json::field("body", json::JsonValue::JStr(host_runtime::stringify_ecma_json(b))))
+      fields.push(
+        json::field(
+          "headers",
+          json::JsonValue::JObj([json::field("content-type", json::JsonValue::JStr("application/json"))]),
+        ),
+      )
+    }
+    None => ()
+  }
+  let cancels = self.meeting_cancels.with_lock(fn(c) { c })
+  let res = execute_http_request_with_cancel(w, json::JsonValue::JObj(fields), self.stop, Some(cancels))?
+  let status = extract_js_int_param(res, "status", 0.0).to_int()
+  let raw_body = extract_string_param(res, "body")
+  let parsed_body = if raw_body != "" {
+    match json::parse(raw_body) {
+      Ok(v) => Some(v)
+      Err(_) => None
+    }
+  } else {
+    None
+  }
+  Ok(MeetHttpAnswer::{ status: status, raw_body: raw_body, parsed_body: parsed_body })
+}
+
+// ---------------------------------------------------------------------------
+// The 5 Salix RPC methods (1:1 with `systems/station/src/connector/meeting.ts`).
+
+fn attested_status_obj(fields : Array[json::JsonField]) -> json::JsonValue {
+  let out : Array[json::JsonField] = []
+  for f in fields {
+    out.push(f)
+  }
+  out.push(json::field("join_idempotent", json::JsonValue::JBool(true)))
+  json::JsonValue::JObj(out)
+}
+
+/// `meeting_session_status`: three-valued live probe (`live` / `none` / `unavailable`).
+pub fn execute_meeting_session_status(
+  w : World,
+  cfg : ConnectorConfig,
+  manager : MeetingManager,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let meeting_id = extract_string_param(params, "meeting_id")
+  if meeting_id == "" {
+    return Err("meeting_id is required")
+  }
+  if !meeting_runtime_configured(manager.effective_meet_url(cfg)) {
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("status", json::JsonValue::JStr("unavailable")),
+        json::field("reason", json::JsonValue::JStr("not_configured")),
+      ]),
+    )
+  }
+  let query_path = "/v1/meetings/status?meeting_id=" + url_encode_component(meeting_id)
+  let answer = match manager.meet_http_call(w, cfg, "GET", query_path, None, 10) {
+    Ok(a) => a
+    Err(_) =>
+    return Ok(
+      attested_status_obj([
+        json::field("status", json::JsonValue::JStr("unavailable")),
+        json::field("reason", json::JsonValue::JStr("runtime_unreachable")),
+      ]),
+    )
+  }
+  if answer.status < 200 || answer.status >= 300 {
+    return Ok(
+      attested_status_obj([
+        json::field("status", json::JsonValue::JStr("unavailable")),
+        json::field("reason", json::JsonValue::JStr("http_" + answer.status.to_string())),
+      ]),
+    )
+  }
+  let parsed = match answer.parsed_body {
+    Some(json::JsonValue::JObj(es)) => json::JsonValue::JObj(es)
+    _ =>
+    return Ok(
+      attested_status_obj([
+        json::field("status", json::JsonValue::JStr("unavailable")),
+        json::field("reason", json::JsonValue::JStr("malformed_runtime_answer")),
+      ]),
+    )
+  }
+  let active = match json_get_field(parsed, "active") {
+    Some(json::JsonValue::JBool(b)) => b
+    _ =>
+    return Ok(
+      attested_status_obj([
+        json::field("status", json::JsonValue::JStr("unavailable")),
+        json::field("reason", json::JsonValue::JStr("malformed_runtime_answer")),
+      ]),
+    )
+  }
+  let echoed_id = strict_str_or_empty(json_get_field(parsed, "meeting_id"))
+  if echoed_id != "" && echoed_id != meeting_id {
+    return Ok(
+      attested_status_obj([
+        json::field("status", json::JsonValue::JStr("unavailable")),
+        json::field("reason", json::JsonValue::JStr("meeting_id_mismatch")),
+      ]),
+    )
+  }
+  if !active {
+    return Ok(attested_status_obj([json::field("status", json::JsonValue::JStr("none"))]))
+  }
+  let out : Array[json::JsonField] = [json::field("status", json::JsonValue::JStr("live"))]
+  let sess = strict_str_or_empty(json_get_field(parsed, "session"))
+  if sess != "" {
+    out.push(json::field("session", json::JsonValue::JStr(sess)))
+  }
+  Ok(attested_status_obj(out))
+}
+
+/// `meeting_join`: idempotently adopts a live session or dispatches `/v1/meetings/join` with
+/// callback URL (and optional `/llm/chat` URL when `llm_capability_token` is supplied).
+pub fn execute_meeting_join(
+  w : World,
+  cfg : ConnectorConfig,
+  manager : MeetingManager,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let meeting_id = extract_string_param(params, "meeting_id")
+  if meeting_id == "" {
+    return Err("meeting_id is required")
+  }
+  if extract_string_param(params, "meet_url") == "" {
+    return Err("meet_url is required")
+  }
+  if !meeting_runtime_configured(manager.effective_meet_url(cfg)) {
+    return Err("meeting runtime not configured")
+  }
+  manager.clear_scope_restricted()
+  // Probe live session first: only a definite "live" adopts without re-dispatching.
+  let status_probe = execute_meeting_session_status(
+    w,
+    cfg,
+    manager,
+    json::JsonValue::JObj([json::field("meeting_id", json::JsonValue::JStr(meeting_id))]),
+  )
+  match status_probe {
+    Ok(st_val) if strict_str_or_empty(json_get_field(st_val, "status")) == "live" => {
+      let _ = manager.ensure_callback_with_config(w, cfg)?
+      let rt_tok = extract_string_param(params, "runtime_token")
+      manager.track_token(meeting_id, rt_tok)
+      let live_sess = strict_str_or_empty(json_get_field(st_val, "session"))
+      if live_sess != "" {
+        manager.track_session(meeting_id, live_sess)
+        return Ok(
+          json::JsonValue::JObj([
+            json::field("accepted", json::JsonValue::JBool(true)),
+            json::field("already", json::JsonValue::JBool(true)),
+            json::field("session", json::JsonValue::JStr(live_sess)),
+          ]),
+        )
+      }
+      return Ok(
+        json::JsonValue::JObj([
+          json::field("accepted", json::JsonValue::JBool(true)),
+          json::field("already", json::JsonValue::JBool(true)),
+        ]),
+      )
+    }
+    _ => ()
+  }
+  let rt_tok = extract_string_param(params, "runtime_token")
+  manager.track_token(meeting_id, rt_tok)
+  let callback_url = manager.ensure_callback_with_config(w, cfg)?
+  let mut req_body = json_obj_set_field(params, "callback_url", json::JsonValue::JStr(callback_url))
+  if extract_string_param(params, "llm_capability_token") != "" {
+    let base_url = manager.callback_base_url()
+    req_body = json_obj_set_field(req_body, "llm_url", json::JsonValue::JStr(base_url + "/llm/chat"))
+  }
+  let answer = manager.meet_http_call(w, cfg, "POST", "/v1/meetings/join", Some(req_body), 15)?
+  if answer.status < 200 || answer.status >= 300 {
+    return Err(
+      "meetnative join failed: HTTP " +
+      answer.status.to_string() +
+      " " +
+      meeting_body_text(answer.raw_body, answer.parsed_body),
+    )
+  }
+  let out = match answer.parsed_body {
+    Some(json::JsonValue::JObj(es)) => json::JsonValue::JObj(es)
+    _ => json::JsonValue::JObj([])
+  }
+  let returned_session = strict_str_or_empty(json_get_field(out, "session"))
+  if extract_bool_param(out, "reused") && returned_session != "" && returned_session != meeting_id {
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("accepted", json::JsonValue::JBool(false)),
+        json::field("reason_code", json::JsonValue::JStr("already_in_meeting")),
+        json::field("existing_meeting_id", json::JsonValue::JStr(returned_session)),
+      ]),
+    )
+  }
+  if returned_session != "" {
+    manager.track_session(meeting_id, returned_session)
+  }
+  Ok(json_obj_set_field(out, "accepted", json::JsonValue::JBool(true)))
+}
+
+/// `meeting_send_chat`: forward stable `message_id` and `text` to the active meetnative session.
+pub fn execute_meeting_send_chat(
+  w : World,
+  cfg : ConnectorConfig,
+  manager : MeetingManager,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let meeting_id = extract_string_param(params, "meeting_id")
+  let message_id = extract_string_param(params, "message_id")
+  let text_body = extract_string_param(params, "text")
+  if meeting_id == "" {
+    return Err("meeting_id is required")
+  }
+  if message_id == "" {
+    return Err("message_id is required")
+  }
+  if text_body == "" {
+    return Err("text is required")
+  }
+  if !meeting_runtime_configured(manager.effective_meet_url(cfg)) {
+    return Err("meeting runtime not configured")
+  }
+  let session = manager.session_for(meeting_id)
+  if session == "" {
+    return Err("no active meetnative session for meeting " + meeting_id)
+  }
+  if !is_valid_meeting_session_id(session) {
+    return Err("invalid meetnative session id")
+  }
+  let body = json::JsonValue::JObj([
+    json::field("message_id", json::JsonValue::JStr(message_id)),
+    json::field("text", json::JsonValue::JStr(text_body)),
+  ])
+  let answer = manager.meet_http_call(w, cfg, "POST", "/v1/meetings/" + session + "/chat", Some(body), 15)?
+  if answer.status < 200 || answer.status >= 300 {
+    return Err(
+      "meetnative chat failed: HTTP " +
+      answer.status.to_string() +
+      " " +
+      meeting_body_text(answer.raw_body, answer.parsed_body),
+    )
+  }
+  Ok(json::JsonValue::JObj([json::field("sent", json::JsonValue::JBool(true))]))
+}
+
+/// `meeting_leave`: leave the active meetnative session and clear tracked token & session mapping.
+pub fn execute_meeting_leave(
+  w : World,
+  cfg : ConnectorConfig,
+  manager : MeetingManager,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let meeting_id = extract_string_param(params, "meeting_id")
+  if meeting_id == "" {
+    return Err("meeting_id is required")
+  }
+  if !meeting_runtime_configured(manager.effective_meet_url(cfg)) {
+    return Err("meeting runtime not configured")
+  }
+  let session = manager.session_for(meeting_id)
+  if session == "" {
+    return Err("no active meetnative session for meeting " + meeting_id)
+  }
+  if !is_valid_meeting_session_id(session) {
+    return Err("invalid meetnative session id")
+  }
+  let answer = manager.meet_http_call(
+    w,
+    cfg,
+    "POST",
+    "/v1/meetings/" + session + "/leave",
+    Some(json::JsonValue::JObj([])),
+    15,
+  )?
+  if answer.status < 200 || answer.status >= 300 {
+    return Err("meetnative leave failed: HTTP " + answer.status.to_string())
+  }
+  manager.state.with_lock(fn(st) {
+    let _ = st.tokens.remove(meeting_id)
+    let _ = st.sessions.remove(meeting_id)
+  })
+  Ok(json::JsonValue::JNull)
+}
+
+fn artifact_fd_unchanged(w : World, f : fs::File, artifact : MeetingArtifact) -> Bool {
+  match fs::file_metadata(w, f) {
+    Ok(info) =>
+    info.kind == fs::FileKind::File &&
+    info.size == artifact.size &&
+    info.mtime_ms == artifact.mtime_ms
+    Err(_) => false
+  }
+}
+
+/// `meeting_artifact_read`: streams the exact authorized bytes in 64 KiB ACKed `0x02` binary
+/// frames, rejecting any post-authorization or mid-stream mutation before emitting EOF.
+pub fn execute_meeting_artifact_read(
+  w : World,
+  manager : MeetingManager,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  id : String,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let meeting_id = extract_string_param(params, "meeting_id")
+  let ref_id = extract_string_param(params, "source_ref")
+  if meeting_id == "" || ref_id == "" {
+    return Err("meeting_id and source_ref are required")
+  }
+  let now_ms = clock_now_ms(w)
+  let art_opt = manager.state.with_lock(fn(st) {
+    prune_artifacts_locked(st, now_ms)
+    st.artifacts.get(ref_id)
+  })
+  let artifact = match art_opt {
+    Some(a) => a
+    None => return Err("unknown or expired meeting artifact reference")
+  }
+  if artifact.meeting_id != meeting_id {
+    return Err("meeting artifact reference does not belong to this meeting")
+  }
+  let expected_d = extract_js_int_param(params, "expected_size", -1.0)
+  let max_bytes_d = extract_js_int_param(params, "max_bytes", -1.0)
+  if expected_d < 0.0 || expected_d != artifact.size.to_double() {
+    return Err("meeting artifact declared size mismatch")
+  }
+  if max_bytes_d < 0.0 ||
+  artifact.size.to_double() > max_bytes_d ||
+  max_bytes_d > MAX_MEETING_ARTIFACT_SIZE.to_double() {
+    return Err("meeting artifact exceeds server byte budget")
+  }
+  let f = match fs::open_read(w, artifact.path) {
+    Ok(h) => h
+    Err(e) => return Err(io_error_message(e, "open", artifact.path))
+  }
+  if !artifact_fd_unchanged(w, f, artifact) {
+    let _ = fs::close(w, f)
+    return Err("meeting artifact changed after authorization")
+  }
+  let changed_err = "meeting artifact changed while streaming"
+  let timeout_ms = meeting_artifact_request_timeout_ms(params, MEETING_DEFAULT_REQUEST_TIMEOUT_MS)
+  let deadline_us = clock_monotonic_us() + timeout_ms * 1000L
+  let hasher = crypto::Sha256::new()
+  let mut seq = 0L
+  let mut sent = 0L
+  while sent < artifact.size {
+    let rem = artifact.size - sent
+    let want = if rem < ARTIFACT_FRAME_BYTES.to_int64() { rem.to_int() } else { ARTIFACT_FRAME_BYTES }
+    let chunk_buf = Bytes::new(want)
+    let mut filled = 0
+    while filled < want {
+      let piece = if filled == 0 { chunk_buf } else { Bytes::new(want - filled) }
+      match fs::read_at(w, f, sent + filled.to_int64(), piece) {
+        Ok(0) => {
+          let _ = fs::close(w, f)
+          return Err(changed_err)
+        }
+        Ok(n) if n > 0 => {
+          if filled > 0 {
+            let mut k = 0
+            while k < n {
+              chunk_buf[filled + k] = piece[k]
+              k = k + 1
+            }
+          }
+          filled = filled + n
+        }
+        Ok(_) => {
+          let _ = fs::close(w, f)
+          return Err(changed_err)
+        }
+        Err(e) => {
+          let _ = fs::close(w, f)
+          return Err(io_error_message(e, "read", artifact.path))
+        }
+      }
+    }
+    seq = seq + 1L
+    sent = sent + want.to_int64()
+    hasher.update(chunk_buf)
+    let frame = stream_data_frame_message(id, chunk_buf, false, seq)
+    match stream_session.send_read_stream_frame_until(conn_gen, id, seq, frame, deadline_us, "read_stream ack timeout") {
+      Ok(()) => ()
+      Err(e) => {
+        let _ = fs::close(w, f)
+        return Err(e)
+      }
+    }
+  }
+  // Verify no growth, no metadata mutation, and exact SHA-256 digest before emitting EOF.
+  let extra = Bytes::new(1)
+  let extra_n = match fs::read_at(w, f, sent, extra) {
+    Ok(n) => n
+    Err(_) => -1
+  }
+  let still_unchanged = artifact_fd_unchanged(w, f, artifact)
+  let _ = fs::close(w, f)
+  let actual_sha = hasher.finalize_hex()
+  if extra_n != 0 || !still_unchanged || !constant_time_eq(actual_sha, artifact.sha256_hex) {
+    return Err(changed_err)
+  }
+  stream_session.send_stream_message(conn_gen, stream_eof_commit_message(id, seq + 1L))?
+  Ok(json::JsonValue::JObj([json::field("size", json::JsonValue::JInt(artifact.size))]))
+}

@@ -143,13 +143,13 @@ fn umt_asked(fx : Array[comma_app_state::Effect], c : comma_app_state::MoreCmd) 
   n
 }
 
-test "a bubble shows each thing named by its name and its icon, semibold, in the bubble's ink" {
+test "a bubble shows each thing named by its name and its icon, and slash commands as soft pills" {
   let m = mention_home()
   umt_skills(m, [("Release-Notes", "Release notes")], comma_app_state::SkillsStatus::SkillsReady)
-  let wants = [umt_vendor("anthropic"), umt_logo(), umt_glyph("WindowCursorIcon"), umt_glyph("WindowAppIcon"), umt_glyph("ListChecksIcon"), umt_glyph("CubeIcon")]
+  let wants = [umt_vendor("anthropic"), umt_logo(), umt_glyph("CubeIcon")]
   let t = umt_page(umt_said("Hi " + UMT_MIA + ", [Opus](comma:model/claude-opus-4) in " + UMT_OPS + " then /computer-use /browser-use /new-task /release-notes not /Users/lin"), m)
   debug_assert(umt_text(t) == "Hi Mia Chen, Opus in #ops then Computer use Browser use New task Release notes not /Users/lin", "their names among the words: \{umt_text(t)}")
-  debug_assert(umt_icons(t).length() == 7, "an icon each: \{umt_said_icons(t)}")
+  debug_assert(umt_icons(t).length() == 4, "an overlay icon for each non-command mention: \{umt_said_icons(t)}")
   for want in wants {
     debug_assert(umt_shows_picture(t, want), "its own icon: \{want}")
   }
@@ -158,13 +158,24 @@ test "a bubble shows each thing named by its name and its icon, semibold, in the
       debug_assert(d.tint == 0xFFFFFFFFL, "in the words' ink: \{d.tint}")
     }
   }
+  let mut cmd_glyphs = 0
+  let mut cmd_labels = 0
   for d in t.drawn() {
     for r in d.runs {
-      if ["Mia Chen", "Opus", "#ops", "Computer use", "Release notes"].contains(r.text) {
+      if ["Mia Chen", "Opus", "#ops", "Release notes"].contains(r.text) {
         debug_assert(r.weight == comma_tokens::weight_semibold, "semibold: \{r.text}")
+      }
+      if r.link.starts_with("comma:cmd/") && r.drawing is Some(_) {
+        debug_assert(r.bg % 256L != 0L && r.ground is Some(_), "command pill inline glyph: \{r.link}")
+        cmd_glyphs += 1
+      }
+      if ["Computer use", "Browser use", "New task"].contains(r.text) {
+        debug_assert(r.weight == comma_tokens::weight_medium && r.bg % 256L != 0L && r.ground is Some(_) && r.link.starts_with("comma:cmd/"), "command soft pill: \{r.text}")
+        cmd_labels += 1
       }
     }
   }
+  debug_assert(cmd_glyphs == 3 && cmd_labels == 3, "three merged command pills (glyph + label): \{cmd_glyphs}/\{cmd_labels}")
   t.dispose()
 }
 
@@ -242,10 +253,10 @@ fn umt_icon_at(t : ui::Tester, key : String, name : String) -> Unit {
 
 test "a late skill catalog wraps the next mention onto a new line in the same size bubble" {
   let cube = umt_glyph("CubeIcon")
-  let tool = umt_glyph("WindowCursorIcon")
+  let vendor = umt_vendor("anthropic")
   let m = mention_home()
   // The last line holds the bubble at its maximum width while the first two rewrap.
-  let msg_ = umt_said("Please check the latest desktop update with /release-notes and /computer-use before we share it.\nMake sure the desktop app runs smoothly on a clean device before sharing it.")
+  let msg_ = umt_said("Please check the latest desktop stage build with /release-notes and [Opus](comma:model/claude-opus-4) before we share it.\nMake sure the desktop app runs smoothly on a clean device before sharing it.")
   let mounted = signals::signal(false)
   let t = ui::Tester::tree(fn(root : view::View) {
     root.show(fn() { mounted.get() }, fn(slot : view::View) { let _ = message_node(slot, msg_, [], tail=false, model=m) }, at_once=true)
@@ -256,33 +267,32 @@ test "a late skill catalog wraps the next mention onto a new line in the same si
   let bubble = fn() { ctc_grounds(t, comma_ui::colors().bg_brand_solid)[0] }
   let before = bubble()
   let first = t.run_rects("/release-notes")[0].1
-  let was = t.run_rects("Computer use")[0]
-  debug_assert(umt_icons(t).length() == 1 && was.1 == first, "only the tool, on the first line: \{ctc_r(before)} \{umt_said_icons(t)}")
-  umt_icon_at(t, tool, "Computer use")
+  let was = t.run_rects("Opus")[0]
+  debug_assert(umt_icons(t).length() == 1 && was.1 == first, "only the model, on the first line: \{ctc_r(before)} \{umt_said_icons(t)}")
+  umt_icon_at(t, vendor, "Opus")
   umt_skills(m, [("release-notes", "Release notes")], comma_app_state::SkillsStatus::SkillsReady)
   t.draw()
   let now = bubble()
   let line = comma_tokens::type_small.line
   debug_assert(before.w == now.w && before.h == now.h && now.w >= chat_user_bubble_max_width - 1.0 && now.h == line * 3.0 + 2.0 * user_bubble_pad_y, "same three-line bubble: \{ctc_r(before)} to \{ctc_r(now)}")
-  debug_assert(t.run_rects("Release notes")[0].1 == first && t.run_rects("Computer use")[0].1 == first + line, "skill on line one, tool on line two")
+  debug_assert(t.run_rects("Release notes")[0].1 == first && t.run_rects("Opus")[0].1 == first + line, "skill on line one, model on line two")
   debug_assert(umt_icons(t).length() == 2, "both icons: \{umt_said_icons(t)}")
   umt_icon_at(t, cube, "Release notes")
-  umt_icon_at(t, tool, "Computer use")
+  umt_icon_at(t, vendor, "Opus")
   umt_skills(m, [("release-notes", "Notes")], comma_app_state::SkillsStatus::SkillsReady)
   t.draw()
-  debug_assert(bubble().w == before.w && bubble().h == before.h && t.run_rects("Computer use")[0].1 == first, "renaming brings the tool back to the first line")
+  debug_assert(bubble().w == before.w && bubble().h == before.h && t.run_rects("Opus")[0].1 == first, "renaming brings the model back to the first line")
   umt_icon_at(t, cube, "Notes")
-  umt_icon_at(t, tool, "Computer use")
+  umt_icon_at(t, vendor, "Opus")
   umt_skills(m, [], comma_app_state::SkillsStatus::SkillsReady)
   t.draw()
-  debug_assert(bubble().w == before.w && bubble().h == before.h && umt_icons(t).length() == 1 && t.run_rects("Computer use")[0] == was, "removing restores the original line")
-  umt_icon_at(t, tool, "Computer use")
+  debug_assert(bubble().w == before.w && bubble().h == before.h && umt_icons(t).length() == 1 && t.run_rects("Opus")[0] == was, "removing restores the original line")
+  umt_icon_at(t, vendor, "Opus")
   t.dispose()
 }
 
 test "a late skill catalog can resize the bubble, rename a skill and remove it before another mention" {
   let cube = umt_glyph("CubeIcon")
-  let tool = umt_glyph("WindowCursorIcon")
   let m = mention_home()
   let t = umt_page(umt_said("Run /release-notes then /computer-use"), m)
   let before = ctc_grounds(t, comma_ui::colors().bg_brand_solid)[0]
@@ -290,14 +300,12 @@ test "a late skill catalog can resize the bubble, rename a skill and remove it b
     umt_skills(m, [("release-notes", name)], comma_app_state::SkillsStatus::SkillsReady)
     t.draw()
     let now = ctc_grounds(t, comma_ui::colors().bg_brand_solid)[0]
-    debug_assert(now.w != before.w && umt_icons(t).length() == 2, "resized with both icons: \{ctc_r(before)} to \{ctc_r(now)}")
+    debug_assert(now.w != before.w && umt_icons(t).length() == 1, "resized with skill icon: \{ctc_r(before)} to \{ctc_r(now)}")
     umt_icon_at(t, cube, name)
-    umt_icon_at(t, tool, "Computer use")
   }
   umt_skills(m, [], comma_app_state::SkillsStatus::SkillsReady)
   t.draw()
-  debug_assert(umt_text(t).contains("/release-notes") && umt_icons(t).length() == 1, "only the tool remains: \{umt_said_icons(t)}")
-  umt_icon_at(t, tool, "Computer use")
+  debug_assert(umt_text(t).contains("/release-notes") && umt_icons(t).length() == 0, "only the inline command remains: \{umt_said_icons(t)}")
   t.dispose()
 }
 

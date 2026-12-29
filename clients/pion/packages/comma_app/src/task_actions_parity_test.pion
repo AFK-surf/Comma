@@ -82,17 +82,15 @@ test "Devices offers a remote display only to a connected screen station" {
   t.dispose()
 }
 
-test "Models waits for consent before enabling a disabled account" {
-  let (m, t) = sms_setup(comma_app_state::SettingsTab::Models)
+test "Models enables a disabled account from its switch" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Models)
   let p = comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Studio", source: "openai", disabled: true }
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sms_models_feed(profiles=[p]))))
   sms_go(m, comma_app_state::ModelsPage::ModelsProfile("p1"))
   t.run_for(400.0)
   t.click(view::Role::Switch, label=msg("settings_providers_enabled"))
   t.run_for(400.0)
-  debug_assert(shows(t, msg("settings_providers_enable_hint")), "quota notice")
-  t.click(view::Role::Button, label=msg("settings_providers_continue"))
-  debug_assert(m.pref("routerProfileNoticeSeen", "") == "true", "remember consent")
+  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ChangeProfile("p1", "disabled", "false"))), "the switch directly enables the account")
   t.dispose()
 }
 
@@ -153,17 +151,15 @@ test "Inbox can select a computer by its station" {
   t.dispose()
 }
 
-test "Not now disables only the account just added" {
+test "The first connected account returns to the list with a success notice" {
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Models)
   sms_go(m, comma_app_state::ModelsPage::ModelsConnect("openai", "api_key"))
   let p = comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p2", name: "New", source: "openai" }
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded({ ..sms_models_feed(), busy: ["model:profile"] })))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sms_models_feed(profiles=[p]))))
   t.run_for(400.0)
-  debug_assert(shows(t, msg("settings_providers_not_now")), "new account notice")
-  t.click(view::Role::Button, label=msg("settings_providers_not_now"))
-  debug_assert(fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ChangeProfile("p2", "disabled", "true"))), "roll back")
-  debug_assert(m.pref("routerProfileNoticeSeen", "") != "true", "still ask next time")
+  debug_assert(m.models_page.get() == comma_app_state::ModelsPage::ModelsRoot && shows(t, msg("settings_providers_first_added")), "connection succeeds and shows the first account notice")
+  debug_assert(!fx.contains(comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::ChangeProfile("p2", "disabled", "true"))), "the connected account stays enabled")
   t.dispose()
 }
 

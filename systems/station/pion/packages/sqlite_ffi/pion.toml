@@ -1,0 +1,14 @@
+[package]
+name = "sqlite_ffi"
+version = "0.1.0"
+
+[dependencies]
+
+[link]
+c_sources = ["native/station_sqlite.c", "native/sqlite3_bundled.c"]
+
+[link.linux]
+libs = ["m", "pthread"]
+
+[link.windows]
+libs = ["kernel32"]

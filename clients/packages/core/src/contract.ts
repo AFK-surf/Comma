@@ -276,7 +276,8 @@ export const TOPICS = {
   teamColleagues: { workspace: ["string", "def"] },
   /**
    * Settings › Team Workspace: the org overview of a Team Workspace the account works in (`GET …/team-admin/overview`).
-   * Read when first shown, on `teamAdmin.refresh`, and after each `teamAdmin.*` write.
+   * Read when first shown, on `teamAdmin.refresh` (including throttled refreshes when entering Usage), and after each
+   * `teamAdmin.*` write.
    */
   teamAdmin: { workspace: ["string", "req"] },
   /**
@@ -1536,6 +1537,8 @@ export interface ProductInboxItem extends TaskRef {
         latestVersion?: number | undefined;
       }
     | undefined;
+  /** Set when this Task's primary deliverable is generating or editing an image. */
+  imageGeneration?: boolean | undefined;
   labels?: string[] | undefined;
   /** A coding Task's pull request, as last read from GitHub; absent where it has none. */
   pullRequest?:
@@ -1877,6 +1880,26 @@ export interface CreditWarning {
   scope?: "team_pool_exhausted" | "team_member_cap" | undefined;
 }
 
+/**
+ * What a Team Workspace's member has run out of: the org's shared pool, else their own cap. A suspended pool (the
+ * member is no longer in the org) or one not read says nothing.
+ */
+export function teamExhaustion(summary: BillingSummary): CreditWarning["scope"] {
+  const pool = summary.team_pool;
+  if (!pool || pool.status === "suspended") return undefined;
+  if (
+    typeof pool.pool_remaining_credits === "number" &&
+    pool.pool_remaining_credits <= 0
+  )
+    return "team_pool_exhausted";
+  if (
+    typeof pool.member_remaining_credits === "number" &&
+    pool.member_remaining_credits <= 0
+  )
+    return "team_member_cap";
+  return undefined;
+}
+
 /** What changing to a plan would do, priced by Stripe. */
 export interface BillingChangePreview {
   amount_minor: number;
@@ -1888,6 +1911,20 @@ export interface BillingChangePreview {
 }
 
 /** Where Stripe sends the person back to: the API's return page, with the app's environment. */
+export interface BillingAutoTopupSettings {
+  enabled: boolean;
+  threshold_credits?: number;
+  pack_version?: string;
+  monthly_cap_credits?: number;
+  payment_method_id?: string;
+}
+
+export type BillingAutoTopupUpdate =
+  | { enabled: false }
+  | (Required<Omit<BillingAutoTopupSettings, "enabled" | "payment_method_id">> & {
+      enabled: true;
+    });
+
 export interface BillingReturn {
   apiBase: string;
   environment: string;
@@ -2103,6 +2140,12 @@ export interface LineValue {
   error: boolean;
   busy: boolean;
 }
+
+export type {
+  CreatedWorkspaceApiKey,
+  WorkspaceApiKey,
+  WorkspaceApiKeyDraft,
+} from "./workspace-api-keys.ts";
 
 /** A Router API key as listed: never its plaintext. */
 export interface RouterKey {
@@ -3741,6 +3784,8 @@ export interface TaskWorker {
   failed?: boolean;
   /** The maker of the model it runs (`comma` for Comma's own), whose mark stands for it; absent when not known. */
   vendor?: string;
+  /** The canonical tool the Worker is actively executing (e.g. `image.generate`), when active. */
+  toolName?: string;
 }
 
 /** `taskWorkers`' value, by Task id: its Worker, null when none is bound yet; absent before its feed said. */
@@ -4268,7 +4313,6 @@ export interface WorkspacesValue {
   /** Effective account flags from the workspace list or the last successful desktop settings update. */
   proactivityEnabled?: true;
   pointToAskEnabled?: true;
-  homeSpacesEnabled?: true;
 }
 
 export interface TeamWorkspaceInvitation {
@@ -4763,6 +4807,7 @@ export interface HomeWidget {
   loop_id?: string | null | undefined;
   schedule_id?: string | null | undefined;
   source_conversation_id?: string | null | undefined;
+  source_loop_task_id?: string | null | undefined;
   source_message_id?: string | null | undefined;
   builtin_type?: string | null | undefined;
   state_json: Record<string, unknown>;
@@ -4772,15 +4817,25 @@ export interface HomeWidget {
   updated_at: number;
 }
 
+export interface HomeWidgetRefreshResult {
+  status: "refreshed" | "queued" | "in_progress";
+  mode: "loop" | "onboarding" | "builtin" | "background";
+  deduped: boolean;
+  widget_id: string;
+  widget?: HomeWidget | undefined;
+}
+
 export interface HomeLayoutValue {
   workspace: string | null;
   loaded: boolean;
   spaces: HomeSpace[];
   widgets: HomeWidget[];
   dismissedBuiltinTypes: string[];
+  dismissedLoopConversationIds: string[];
   activeSpaceId: string | null;
   revision: number;
   failure: "unavailable" | null;
+  refreshingWidgetIds?: readonly string[] | undefined;
 }
 
 export type ProactiveValue =
@@ -5415,6 +5470,7 @@ export interface TaskSummary {
         latest_version?: number | undefined;
       }
     | undefined;
+  image_generation?: boolean | undefined;
   client_platform?: string | undefined;
   /** Who sent the Task Request this Task was accepted from (`origin` is `task_request`). */
   requested_by?: string | undefined;
@@ -6692,10 +6748,7 @@ export interface Calls {
    */
   "workspace.refresh": { params: { minIntervalMs?: number }; result: null };
   "workspace.updateDesktopFlags": {
-    params:
-      | { proactivity_enabled: boolean }
-      | { point_to_ask_enabled: boolean }
-      | { home_spaces_enabled: boolean };
+    params: { proactivity_enabled: boolean } | { point_to_ask_enabled: boolean };
     result: null;
   };
   /** Re-reads pending team workspace invitations. */
@@ -6713,8 +6766,24 @@ export interface Calls {
     params: { bindingId: string; bindingVersion: number };
     result: null;
   };
-  /** Reads every shown `teamAdmin` and `teamAdminMembers` of `workspace` again. */
-  "teamAdmin.refresh": { params: { workspace: string }; result: null };
+  /**
+   * Reads every shown `teamAdmin` (and, unless `overviewOnly`, `teamAdminMembers`) of `workspace` again.
+   * `minIntervalMs` enforces a cooldown window and in-flight coalescing, scheduling one trailing read at the
+   * earliest allowed instant unless cancelled with `cancel: true` (e.g. when leaving Usage).
+   * When `reuseColdStart` is true (a direct Usage entry that just opened a fresh client subscription), an
+   * overview read started by `teamAdmin`'s cold `start()` hook is reused once instead of scheduling a duplicate
+   * trailing read, while a warm Store-cached replay still refreshes immediately once past cooldown.
+   */
+  "teamAdmin.refresh": {
+    params: {
+      workspace: string;
+      overviewOnly?: boolean;
+      minIntervalMs?: number;
+      cancel?: boolean;
+      reuseColdStart?: boolean;
+    };
+    result: null;
+  };
   /**
    * Saves the org profile (owner or admin): only the given fields change. `icon`: an inline PNG, JPEG, GIF or WebP data
    * URL of at most 512,000 characters, or null to clear it. Fails with the server's code (`slug_taken`,
@@ -6854,6 +6923,14 @@ export interface Calls {
   "billing.checkout": {
     params: { workspace: string; plan: string; return: BillingReturn };
     result: { url: string };
+  };
+  "billing.getAutoTopup": {
+    params: { workspace: string };
+    result: BillingAutoTopupSettings;
+  };
+  "billing.setAutoTopup": {
+    params: { workspace: string; settings: BillingAutoTopupUpdate };
+    result: BillingAutoTopupSettings;
   };
   /** The Stripe customer portal; the UI opens `url`. */
   "billing.portal": {
@@ -7494,11 +7571,12 @@ export interface Calls {
       spaceId?: string | undefined;
       kind: HomeWidgetKind;
       size?: HomeWidgetSize | undefined;
+      /** Its place in the Space; under all of it without one. */
       sortOrder?: number | undefined;
       col?: number | undefined;
       title?: string | undefined;
       icon?: string | undefined;
-      phase?: "working" | "pinned" | "done" | undefined;
+      phase?: HomeWidgetPhase | undefined;
       uiRef?: string | undefined;
       uiPayload?: Record<string, unknown> | undefined;
       loopId?: string | undefined;
@@ -7517,12 +7595,13 @@ export interface Calls {
       patch: {
         title?: string | undefined;
         icon?: string | null | undefined;
-        phase?: "working" | "pinned" | "done" | undefined;
+        phase?: HomeWidgetPhase | undefined;
         size?: HomeWidgetSize | undefined;
         spaceId?: string | undefined;
         sortOrder?: number | undefined;
         col?: number | undefined;
         uiRef?: string | undefined;
+        uiPayload?: Record<string, unknown> | undefined;
         stateJson?: Record<string, unknown> | undefined;
         baseViewRev?: number | undefined;
       };
@@ -7532,6 +7611,10 @@ export interface Calls {
   "homeLayout.removeWidget": {
     params: { workspace: string; widgetId: string };
     result: null;
+  };
+  "homeLayout.refreshWidget": {
+    params: { workspace: string; widgetId: string };
+    result: HomeWidgetRefreshResult;
   };
   "homeLayout.reorderWidgets": {
     params: {
@@ -8302,6 +8385,20 @@ export interface Calls {
   };
   /** The node logs out and leaves the tailnet. */
   "tailnet.disconnect": { params: { workspace: string }; result: null };
+  "workspaceApiKeys.list": {
+    params: { workspace: string };
+    result: import("./workspace-api-keys.ts").WorkspaceApiKey[];
+  };
+  "workspaceApiKeys.create": {
+    params: {
+      workspace: string;
+    } & import("./workspace-api-keys.ts").WorkspaceApiKeyDraft;
+    result: import("./workspace-api-keys.ts").CreatedWorkspaceApiKey;
+  };
+  "workspaceApiKeys.delete": {
+    params: { workspace: string; keyId: string };
+    result: { deleted: true };
+  };
   "routerKeys.refresh": { params: Record<string, never>; result: null };
   /** A new key: its plaintext is in this answer only. */
   "routerKeys.create": {
@@ -10079,6 +10176,8 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
         item: { fields: { records: { key: ["key"] } } },
       },
       dismissedBuiltinTypes: byIndex,
+      dismissedLoopConversationIds: byIndex,
+      refreshingWidgetIds: byIndex,
     },
   },
   slackDirectory: { fields: { channels: byId, people: byId } },
@@ -10751,6 +10850,8 @@ export interface WhiteboardImageOpLayer {
   mime_type: string;
   name?: string;
   size?: number;
+  natural_w?: number;
+  natural_h?: number;
 }
 
 export interface WhiteboardImageOpResult {
@@ -10758,6 +10859,8 @@ export interface WhiteboardImageOpResult {
   mime_type: string;
   name: string;
   size?: number;
+  natural_w?: number;
+  natural_h?: number;
   action?: WhiteboardImageOpAction;
   source_node_id?: string;
   task_conversation_id?: string;

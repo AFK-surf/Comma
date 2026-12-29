@@ -1,0 +1,712 @@
+import "crypto"
+import "fs"
+import "host_runtime"
+import "json"
+import "station_fs_ops"
+
+pub let LOCAL_FILE_INDEX_RECORD_MAX_BYTES : Int = 16384
+pub let LOCAL_FILE_MAX_BYTES : Int64 = 536870912L
+pub let LOCAL_FILE_CHUNK_BYTES : Int = 262144
+pub let LOCAL_FILE_STREAM_LEASE_MS : Int64 = 60000L
+
+pub let ERR_LOCAL_FILE_REQUEST_REJECTED : String = "local attachment request rejected"
+pub let ERR_LOCAL_FILE_UNAVAILABLE : String = "local attachment unavailable"
+pub let ERR_LOCAL_FILE_CORRUPT : String = "local attachment snapshot is corrupt"
+pub let ERR_LOCAL_FILE_TIMEOUT : String = "station request timed out"
+
+pub struct LocalFileReadRequest {
+  pub local_file_ref : String
+  pub owner_user_id : String
+  pub stable_device_id : String
+  pub connector_run_id : String
+  pub connection_generation : Int64
+  pub canonical_message_id : String
+  pub expected_max_bytes : Int64
+  pub stream_lease_ms : Int64
+}
+
+pub struct LocalFileIndexRecord {
+  pub created_at_ms : Int64
+  pub display_name : String
+  pub local_file_ref : String
+  pub media_type : String
+  pub object_id : String
+  pub owner_user_id : String
+  pub sha256 : String
+  pub size : Int64
+  pub state : String
+  pub version : Int
+}
+
+fn is_lfi_token_char(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+}
+
+/// Validate `^[A-Za-z0-9_-]{43}$`.
+pub fn is_valid_lfi_token(s : String) -> Bool {
+  if s.length() != 43 {
+    return false
+  }
+  let mut i = 0
+  while i < 43 {
+    if !is_lfi_token_char(s.code_unit_at(i)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Validate `^lfi1_[A-Za-z0-9_-]{43}$`.
+pub fn is_valid_lfi_ref(s : String) -> Bool {
+  s.length() == 48 && s.starts_with("lfi1_") && is_valid_lfi_token(s.slice(5, 48))
+}
+
+/// Validate `^[a-f0-9]{64}$` (strict lowercase SHA-256 hex).
+pub fn is_valid_sha256_hex(s : String) -> Bool {
+  if s.length() != 64 {
+    return false
+  }
+  let mut i = 0
+  while i < 64 {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_valid_owner_user_id(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 160 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0 || c == 10 || c == 13 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn dedup_json_object_entries(entries : Array[json::JsonField]) -> Array[json::JsonField] {
+  let out : Array[json::JsonField] = []
+  for entry in entries {
+    let mut found = false
+    let mut i = 0
+    while i < out.length() {
+      if out[i].key == entry.key {
+        out[i] = entry
+        found = true
+        break
+      }
+      i = i + 1
+    }
+    if !found {
+      out.push(entry)
+    }
+  }
+  out
+}
+
+fn find_field(entries : Array[json::JsonField], key : String) -> Option[json::JsonValue] {
+  for entry in entries {
+    if entry.key == key {
+      return Some(entry.value)
+    }
+  }
+  None
+}
+
+fn exact_int_json(v : Option[json::JsonValue]) -> Option[Int64] {
+  match v {
+    Some(json::JsonValue::JInt(n)) => Some(n)
+    Some(json::JsonValue::JFloat(d)) => {
+      if d != d || (d - d) != 0.0 {
+        return None
+      }
+      if d < -9007199254740991.0 || d > 9007199254740991.0 {
+        return None
+      }
+      let n = d.to_int64()
+      if n.to_double() == d { Some(n) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn is_allowed_read_ref_param(k : String) -> Bool {
+  k == "canonical_message_id" ||
+  k == "connection_generation" ||
+  k == "connector_run_id" ||
+  k == "expected_max_bytes" ||
+  k == "local_file_ref" ||
+  k == "owner_user_id" ||
+  k == "stream_lease_ms" ||
+  k == "stable_device_id"
+}
+
+/// Strictly validate `read_ref` params (exact 8 keys, ref format, lease == 60_000 ms),
+/// mirroring `systems/station/src/connector/local-file-index.ts:parseLocalFileReadRequest`.
+pub fn parse_local_file_read_request(params : json::JsonValue) -> Result[LocalFileReadRequest, String] {
+  let raw_entries = match params {
+    json::JsonValue::JObj(es) => es
+    _ => return Err(ERR_LOCAL_FILE_REQUEST_REJECTED)
+  }
+  let entries = dedup_json_object_entries(raw_entries)
+  if entries.length() != 8 {
+    return Err(ERR_LOCAL_FILE_REQUEST_REJECTED)
+  }
+  for entry in entries {
+    if !is_allowed_read_ref_param(entry.key) {
+      return Err(ERR_LOCAL_FILE_REQUEST_REJECTED)
+    }
+  }
+  let local_file_ref = extract_string_param(params, "local_file_ref")
+  let owner_user_id = extract_string_param(params, "owner_user_id")
+  let stable_device_id = extract_string_param(params, "stable_device_id")
+  let connector_run_id = extract_string_param(params, "connector_run_id")
+  let canonical_message_id = extract_string_param(params, "canonical_message_id")
+  let expected_max_bytes = match exact_int_json(find_field(entries, "expected_max_bytes")) {
+    Some(n) => n
+    None => 0L
+  }
+  let stream_lease_ms = match exact_int_json(find_field(entries, "stream_lease_ms")) {
+    Some(n) => n
+    None => 0L
+  }
+  let connection_generation = match exact_int_json(find_field(entries, "connection_generation")) {
+    Some(n) => n
+    None => 0L
+  }
+  if !is_valid_lfi_ref(local_file_ref) ||
+  owner_user_id == "" ||
+  stable_device_id == "" ||
+  connector_run_id == "" ||
+  canonical_message_id == "" ||
+  canonical_message_id.length() > 160 ||
+  connection_generation <= 0L ||
+  expected_max_bytes < 0L ||
+  expected_max_bytes > LOCAL_FILE_MAX_BYTES ||
+  stream_lease_ms != LOCAL_FILE_STREAM_LEASE_MS {
+    return Err(ERR_LOCAL_FILE_REQUEST_REJECTED)
+  }
+  Ok(
+    LocalFileReadRequest::{
+      local_file_ref: local_file_ref,
+      owner_user_id: owner_user_id,
+      stable_device_id: stable_device_id,
+      connector_run_id: connector_run_id,
+      connection_generation: connection_generation,
+      canonical_message_id: canonical_message_id,
+      expected_max_bytes: expected_max_bytes,
+      stream_lease_ms: stream_lease_ms,
+    },
+  )
+}
+
+fn is_allowed_record_key(k : String, version : Int) -> Bool {
+  k == "created_at_ms" ||
+  k == "display_name" ||
+  k == "local_file_ref" ||
+  k == "media_type" ||
+  k == "object_id" ||
+  k == "sha256" ||
+  k == "size" ||
+  k == "state" ||
+  k == "version" ||
+  (version == 2 && k == "owner_user_id")
+}
+
+fn strict_str_field(entries : Array[json::JsonField], key : String) -> Result[String, String] {
+  match find_field(entries, key) {
+    Some(json::JsonValue::JStr(s)) => Ok(s)
+    _ => Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+}
+
+fn strict_int_field(entries : Array[json::JsonField], key : String) -> Result[Int64, String] {
+  match exact_int_json(find_field(entries, key)) {
+    Some(n) => Ok(n)
+    None => Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+}
+
+/// Strictly parse and validate a `entries/<object_id>.json` record (v1 or v2),
+/// mirroring `systems/station/src/connector/local-file-index.ts:parseRecord`.
+pub fn parse_local_file_index_record(
+  data : String,
+  expected_ref : String,
+  expected_object_id : String,
+) -> Result[LocalFileIndexRecord, String] {
+  let parsed = match json::parse(data) {
+    Ok(v) => v
+    Err(_) => return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  let raw_entries = match parsed {
+    json::JsonValue::JObj(es) => es
+    _ => return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  let entries = dedup_json_object_entries(raw_entries)
+  let version_i64 = strict_int_field(entries, "version")?
+  if version_i64 != 1L && version_i64 != 2L {
+    return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  let version = version_i64.to_int()
+  let expected_keys = if version == 2 { 10 } else { 9 }
+  if entries.length() != expected_keys {
+    return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  for entry in entries {
+    if !is_allowed_record_key(entry.key, version) {
+      return Err(ERR_LOCAL_FILE_CORRUPT)
+    }
+  }
+  let created_at_ms = strict_int_field(entries, "created_at_ms")?
+  let display_name = strict_str_field(entries, "display_name")?
+  let local_file_ref = strict_str_field(entries, "local_file_ref")?
+  let media_type = strict_str_field(entries, "media_type")?
+  let object_id = strict_str_field(entries, "object_id")?
+  let owner_user_id = if version == 2 {
+    strict_str_field(entries, "owner_user_id")?
+  } else {
+    ""
+  }
+  let sha256 = strict_str_field(entries, "sha256")?
+  let size = strict_int_field(entries, "size")?
+  let state = strict_str_field(entries, "state")?
+
+  let valid_state = state == "bound" || state == "draft" || state == "registered" || state == "revoked"
+  if local_file_ref != expected_ref ||
+  object_id != expected_object_id ||
+  created_at_ms <= 0L ||
+  size < 0L ||
+  size > LOCAL_FILE_MAX_BYTES ||
+  display_name == "" ||
+  display_name.length() > 255 ||
+  media_type == "" ||
+  media_type.length() > 255 ||
+  (version == 2 && !is_valid_owner_user_id(owner_user_id)) ||
+  !is_valid_sha256_hex(sha256) ||
+  !valid_state {
+    return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  Ok(
+    LocalFileIndexRecord::{
+      created_at_ms: created_at_ms,
+      display_name: display_name,
+      local_file_ref: local_file_ref,
+      media_type: media_type,
+      object_id: object_id,
+      owner_user_id: owner_user_id,
+      sha256: sha256,
+      size: size,
+      state: state,
+      version: version,
+    },
+  )
+}
+
+/// On POSIX, private index directories and files must have zero group/other bits (`(mode & 0o077) == 0`).
+/// On Windows, POSIX permission bits do not encode ACLs (matches `local-file-index.ts:privateMode`).
+pub fn is_private_lfi_mode(meta : fs::Metadata, is_win : Bool) -> Bool {
+  if is_win {
+    true
+  } else {
+    (meta.mode & 63) == 0
+  }
+}
+
+fn same_fs_identity(a : fs::Metadata, b : fs::Metadata, is_win : Bool) -> Bool {
+  if is_win && (a.ino == 0L || b.ino == 0L) {
+    return true
+  }
+  a.dev == b.dev && a.ino == b.ino
+}
+
+struct PinnedLocalFileIndex {
+  root_dir : fs::Dir
+  entries_dir : fs::Dir
+  objects_dir : fs::Dir
+}
+
+fn PinnedLocalFileIndex::close(self : PinnedLocalFileIndex, w : World) -> Unit {
+  let _ = fs::dir_close(w, self.objects_dir)
+  let _ = fs::dir_close(w, self.entries_dir)
+  let _ = fs::dir_close(w, self.root_dir)
+}
+
+/// Open and pin `<root>`, `<root>/entries`, and `<root>/objects` without following symlinks,
+/// verifying directory kind, identity stability, and private POSIX mode (`0o700`).
+fn open_pinned_local_file_index(w : World, root : String) -> Result[PinnedLocalFileIndex, String] {
+  let is_win = fs::is_windows()
+  let trimmed = root.trim()
+  if trimmed == "" {
+    return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  let absolute = resolve_path_raw(w, ".", trimmed)
+  if !is_abs_path(absolute, is_win) {
+    return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  let before = match fs::lstat(w, absolute) {
+    Ok(m) => m
+    Err(_) => return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  match before.kind {
+    fs::FileKind::Dir => ()
+    _ => return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  let canonical = match station_fs_ops::node_realpath(w, absolute) {
+    Ok(p) => normalize_path_for_platform(p, is_win)
+    Err(_) => return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  let root_dir = match fs::open_dir(w, canonical) {
+    Ok(d) => d
+    Err(_) => return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  let after = match fs::dir_metadata(w, root_dir) {
+    Ok(m) => m
+    Err(_) => {
+      let _ = fs::dir_close(w, root_dir)
+      return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+    }
+  }
+  if after.kind != fs::FileKind::Dir ||
+  !same_fs_identity(before, after, is_win) ||
+  !is_private_lfi_mode(after, is_win) {
+    let _ = fs::dir_close(w, root_dir)
+    return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  let entries_dir = match fs::open_subdir(w, root_dir, "entries") {
+    Ok(d) => d
+    Err(_) => {
+      let _ = fs::dir_close(w, root_dir)
+      return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+    }
+  }
+  let entries_meta = match fs::dir_metadata(w, entries_dir) {
+    Ok(m) => m
+    Err(_) => {
+      let _ = fs::dir_close(w, entries_dir)
+      let _ = fs::dir_close(w, root_dir)
+      return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+    }
+  }
+  if entries_meta.kind != fs::FileKind::Dir || !is_private_lfi_mode(entries_meta, is_win) {
+    let _ = fs::dir_close(w, entries_dir)
+    let _ = fs::dir_close(w, root_dir)
+    return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  let objects_dir = match fs::open_subdir(w, root_dir, "objects") {
+    Ok(d) => d
+    Err(_) => {
+      let _ = fs::dir_close(w, entries_dir)
+      let _ = fs::dir_close(w, root_dir)
+      return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+    }
+  }
+  let objects_meta = match fs::dir_metadata(w, objects_dir) {
+    Ok(m) => m
+    Err(_) => {
+      let _ = fs::dir_close(w, objects_dir)
+      let _ = fs::dir_close(w, entries_dir)
+      let _ = fs::dir_close(w, root_dir)
+      return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+    }
+  }
+  if objects_meta.kind != fs::FileKind::Dir || !is_private_lfi_mode(objects_meta, is_win) {
+    let _ = fs::dir_close(w, objects_dir)
+    let _ = fs::dir_close(w, entries_dir)
+    let _ = fs::dir_close(w, root_dir)
+    return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  Ok(
+    PinnedLocalFileIndex::{
+      root_dir: root_dir,
+      entries_dir: entries_dir,
+      objects_dir: objects_dir,
+    },
+  )
+}
+
+fn read_exact_at(w : World, f : fs::File, offset : Int64, want : Int) -> Result[Bytes, String] {
+  if want <= 0 {
+    return Ok(Bytes::new(0))
+  }
+  let out = Bytes::new(want)
+  let mut filled = 0
+  while filled < want {
+    let rem = want - filled
+    let chunk = if filled == 0 { out } else { Bytes::new(rem) }
+    let n = match fs::read_at(w, f, offset + filled.to_int64(), chunk) {
+      Ok(v) => v
+      Err(_) => return Err(ERR_LOCAL_FILE_CORRUPT)
+    }
+    if n <= 0 {
+      return Err(ERR_LOCAL_FILE_CORRUPT)
+    }
+    if filled > 0 {
+      let mut i = 0
+      while i < n {
+        out[filled + i] = chunk[i]
+        i = i + 1
+      }
+    }
+    filled = filled + n
+  }
+  Ok(out)
+}
+
+fn read_record_from_pinned(
+  w : World,
+  index : PinnedLocalFileIndex,
+  ref_id : String,
+) -> Result[LocalFileIndexRecord, String] {
+  if !is_valid_lfi_ref(ref_id) {
+    return Err(ERR_LOCAL_FILE_REQUEST_REJECTED)
+  }
+  let object_id = ref_id.slice(5, 48)
+  if !is_valid_lfi_token(object_id) {
+    return Err(ERR_LOCAL_FILE_REQUEST_REJECTED)
+  }
+  let opts = fs::OpenOptions::{ ..fs::open_options(), nofollow: true }
+  let entry_file = match fs::dir_open_file(w, index.entries_dir, object_id + ".json", opts) {
+    Ok(f) => f
+    Err(_) => return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  let is_win = fs::is_windows()
+  let info = match fs::file_metadata(w, entry_file) {
+    Ok(m) => m
+    Err(_) => {
+      let _ = fs::close(w, entry_file)
+      return Err(ERR_LOCAL_FILE_CORRUPT)
+    }
+  }
+  if info.kind != fs::FileKind::File ||
+  !is_private_lfi_mode(info, is_win) ||
+  info.size <= 0L ||
+  info.size > LOCAL_FILE_INDEX_RECORD_MAX_BYTES.to_int64() {
+    let _ = fs::close(w, entry_file)
+    return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  let buf = Bytes::new(LOCAL_FILE_INDEX_RECORD_MAX_BYTES + 1)
+  let sb = StringBuilder::new()
+  let mut total = 0
+  let mut read_ok = true
+  while total <= LOCAL_FILE_INDEX_RECORD_MAX_BYTES {
+    let want = LOCAL_FILE_INDEX_RECORD_MAX_BYTES + 1 - total
+    match fs::read_into(w, entry_file, buf, 0, want) {
+      Ok(n) => {
+        if n <= 0 {
+          break
+        }
+        sb.write_bytes(if n == buf.length() { buf } else { buf.slice(0, n) })
+        total = total + n
+      }
+      Err(_) => {
+        read_ok = false
+        break
+      }
+    }
+  }
+  let _ = fs::close(w, entry_file)
+  if !read_ok || total <= 0 || total > LOCAL_FILE_INDEX_RECORD_MAX_BYTES {
+    return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  let raw_bytes = sb.to_string().to_bytes()
+  if !host_runtime::is_valid_utf8(raw_bytes) {
+    return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  parse_local_file_index_record(raw_bytes.view(0, raw_bytes.length()).to_string(), ref_id, object_id)
+}
+
+fn hash_open_object_exact(w : World, f : fs::File, expected_size : Int64, deadline_us : Int64) -> Result[String, String] {
+  let hasher = crypto::Sha256::new()
+  let mut pos = 0L
+  let buf_size = 1048576
+  while pos < expected_size {
+    if clock_monotonic_us() >= deadline_us {
+      return Err(ERR_LOCAL_FILE_TIMEOUT)
+    }
+    let rem = expected_size - pos
+    let want = if rem < buf_size.to_int64() { rem.to_int() } else { buf_size }
+    let chunk = read_exact_at(w, f, pos, want)?
+    hasher.update(chunk)
+    pos = pos + want.to_int64()
+  }
+  if clock_monotonic_us() >= deadline_us {
+    return Err(ERR_LOCAL_FILE_TIMEOUT)
+  }
+  // Verify file did not grow past `expected_size`.
+  let extra = Bytes::new(1)
+  match fs::read_at(w, f, pos, extra) {
+    Ok(0) => ()
+    _ => return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  Ok(hasher.finalize_hex())
+}
+
+/// Execute `read_ref` under a single monotonic total deadline (`lease_override_ms > 0` for short
+/// deterministic tests; production passes `0` to enforce `req.stream_lease_ms == 60_000 ms`).
+pub fn execute_read_ref_with_lease_ms(
+  w : World,
+  local_file_index_root : String,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  id : String,
+  params : json::JsonValue,
+  lease_override_ms : Int64,
+) -> Result[json::JsonValue, String] {
+  let req = parse_local_file_read_request(params)?
+  let lease_ms = if lease_override_ms > 0L { lease_override_ms } else { req.stream_lease_ms }
+  let deadline_us = clock_monotonic_us() + lease_ms * 1000L
+  let identity_ok = fn() {
+    stream_session.identity_current(
+      conn_gen,
+      req.owner_user_id,
+      req.stable_device_id,
+      req.connector_run_id,
+      req.connection_generation,
+    )
+  }
+  if !identity_ok() || local_file_index_root.trim() == "" {
+    return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  if clock_monotonic_us() >= deadline_us {
+    return Err(ERR_LOCAL_FILE_TIMEOUT)
+  }
+  let index = open_pinned_local_file_index(w, local_file_index_root)?
+  let record = match read_record_from_pinned(w, index, req.local_file_ref) {
+    Ok(r) => r
+    Err(e) => {
+      index.close(w)
+      return Err(e)
+    }
+  }
+  if record.version == 2 && record.owner_user_id != req.owner_user_id {
+    index.close(w)
+    return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  if (record.state != "registered" && record.state != "bound") || record.size > req.expected_max_bytes {
+    index.close(w)
+    return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  if clock_monotonic_us() >= deadline_us {
+    index.close(w)
+    return Err(ERR_LOCAL_FILE_TIMEOUT)
+  }
+  let opts = fs::OpenOptions::{ ..fs::open_options(), nofollow: true }
+  let obj_file = match fs::dir_open_file(w, index.objects_dir, record.object_id, opts) {
+    Ok(f) => f
+    Err(_) => {
+      index.close(w)
+      return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+    }
+  }
+  let is_win = fs::is_windows()
+  let obj_info = match fs::file_metadata(w, obj_file) {
+    Ok(m) => m
+    Err(_) => {
+      let _ = fs::close(w, obj_file)
+      index.close(w)
+      return Err(ERR_LOCAL_FILE_CORRUPT)
+    }
+  }
+  if obj_info.kind != fs::FileKind::File ||
+  !is_private_lfi_mode(obj_info, is_win) ||
+  obj_info.size != record.size ||
+  obj_info.size > LOCAL_FILE_MAX_BYTES {
+    let _ = fs::close(w, obj_file)
+    index.close(w)
+    return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  let pre_hash = match hash_open_object_exact(w, obj_file, record.size, deadline_us) {
+    Ok(h) => h
+    Err(e) => {
+      let _ = fs::close(w, obj_file)
+      index.close(w)
+      return Err(e)
+    }
+  }
+  if pre_hash != record.sha256 {
+    let _ = fs::close(w, obj_file)
+    index.close(w)
+    return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+
+  let stream_hash = crypto::Sha256::new()
+  let mut sent = 0L
+  let mut seq = 0L
+  while sent < record.size {
+    if clock_monotonic_us() >= deadline_us {
+      let _ = fs::close(w, obj_file)
+      index.close(w)
+      return Err(ERR_LOCAL_FILE_TIMEOUT)
+    }
+    let rem = record.size - sent
+    let want = if rem < LOCAL_FILE_CHUNK_BYTES.to_int64() { rem.to_int() } else { LOCAL_FILE_CHUNK_BYTES }
+    let chunk = match read_exact_at(w, obj_file, sent, want) {
+      Ok(b) => b
+      Err(e) => {
+        let _ = fs::close(w, obj_file)
+        index.close(w)
+        return Err(e)
+      }
+    }
+    sent = sent + want.to_int64()
+    stream_hash.update(chunk)
+    seq = seq + 1L
+    let frame = stream_data_frame_message(id, chunk, false, seq)
+    match stream_session.send_read_stream_frame_until(conn_gen, id, seq, frame, deadline_us, ERR_LOCAL_FILE_TIMEOUT) {
+      Ok(()) => ()
+      Err(e) => {
+        let _ = fs::close(w, obj_file)
+        index.close(w)
+        return Err(e)
+      }
+    }
+  }
+  let _ = fs::close(w, obj_file)
+  index.close(w)
+
+  let actual_sha = stream_hash.finalize_hex()
+  if sent != record.size || actual_sha != record.sha256 {
+    return Err(ERR_LOCAL_FILE_CORRUPT)
+  }
+  if clock_monotonic_us() >= deadline_us {
+    return Err(ERR_LOCAL_FILE_TIMEOUT)
+  }
+  if !identity_ok() {
+    return Err(ERR_LOCAL_FILE_UNAVAILABLE)
+  }
+  stream_session.send_stream_message(conn_gen, stream_eof_commit_message(id, seq + 1L))?
+  Ok(
+    json::JsonValue::JObj([
+      json::field("local_file_ref", json::JsonValue::JStr(req.local_file_ref)),
+      json::field("canonical_message_id", json::JsonValue::JStr(req.canonical_message_id)),
+      json::field("size", json::JsonValue::JInt(sent)),
+      json::field("sha256", json::JsonValue::JStr(actual_sha)),
+    ]),
+  )
+}
+
+/// Execute `read_ref`, mirroring `systems/station/src/connector/local-file-index.ts:readRefFrames`
+/// and `streamObject`: strict 8-key param validation, live connection identity check, no-symlink
+/// pinned index open, record & pre-stream SHA-256 verification, 256 KiB ACKed `0x02` binary
+/// streaming under a single total monotonic `stream_lease_ms` deadline, post-stream SHA-256 +
+/// identity re-verification, and separate EOF commit frame.
+pub fn execute_read_ref(
+  w : World,
+  local_file_index_root : String,
+  stream_session : StreamSession,
+  conn_gen : Int64,
+  id : String,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  execute_read_ref_with_lease_ms(w, local_file_index_root, stream_session, conn_gen, id, params, 0L)
+}

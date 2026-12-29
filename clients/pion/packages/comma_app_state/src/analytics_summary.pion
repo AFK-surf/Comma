@@ -44,7 +44,34 @@ fn summary_version(s : String) -> Bool {
   true
 }
 
-fn summary_string(crash : Bool, key : String, s : String) -> Bool {
+enum SummaryKind {
+  Crash
+  Frame
+  Mesh
+}
+
+fn is_frame_int_key(k : String) -> Bool {
+  match k {
+    "long_frames_50ms" | "long_frames_100ms" | "max_frame_ms" | "idle_redraw_count" => true
+    _ => false
+  }
+}
+
+fn is_mesh_int_key(k : String) -> Bool {
+  match k {
+    "window_ms" | "bind_ok" | "bind_err" | "net_changes" |
+    "conn_ok" | "conn_err_timeout" | "conn_err_unreachable" | "conn_err_refused" | "conn_err_protocol" |
+    "conn_ms_p50" | "conn_ms_p95" | "conn_ms_max" |
+    "ask_ok" | "ask_err_timeout" | "ask_err_disconnected" | "ask_err_unreachable" | "ask_err_other" |
+    "ask_ms_p95" | "stream_open_ok" | "stream_limit_hits" | "stream_stalls" |
+    "via_direct_ms" | "via_relay_ms" | "via_salix_ms" | "via_switches" |
+    "carry_ok" | "carry_err" | "pkt_drops_udp_stuck" | "pkt_drops_home_relay" | "pkt_drops_salix_unsent" |
+    "open_fds_max" | "mesh_items_max" | "poller_table_full" => true
+    _ => false
+  }
+}
+
+fn summary_string(kind : SummaryKind, key : String, s : String) -> Bool {
   if s.length() > 40 { return false }
   match key {
     "runtime" => s == "electron"
@@ -57,32 +84,50 @@ fn summary_string(crash : Bool, key : String, s : String) -> Bool {
     "$device_type" => s == "Desktop"
     "$os" => ["Mac OS X", "Windows", "Linux"].contains(s)
     "$os_version" => s == "10" || s == "10.15.7"
-    "route" => !crash && summary_places.contains(s)
-    "crash_version" => crash && summary_version(s)
-    "crash_commit" => crash && s.length() == 40 && summary_hex(s, 0)
-    "crash_channel" => crash && ["prod", "staging", "dev"].contains(s)
-    "crash_kind" => crash && (["sigsegv", "sigabrt", "sigbus", "sigfpe", "sigill"].contains(s) ||
+    "route" => kind is SummaryKind::Frame && summary_places.contains(s)
+    "crash_version" => kind is SummaryKind::Crash && summary_version(s)
+    "crash_commit" => kind is SummaryKind::Crash && s.length() == 40 && summary_hex(s, 0)
+    "crash_channel" => kind is SummaryKind::Crash && ["prod", "staging", "dev"].contains(s)
+    "crash_kind" => kind is SummaryKind::Crash && (["sigsegv", "sigabrt", "sigbus", "sigfpe", "sigill"].contains(s) ||
       (s.starts_with("exception:0x") && s.length() >= 13 && s.length() <= 20 && summary_hex(s, 12)))
-    "last_breadcrumb" => crash && (["boot", "window:open", "shutdown"].contains(s) ||
+    "last_breadcrumb" => kind is SummaryKind::Crash && (["boot", "window:open", "shutdown"].contains(s) ||
       (s.starts_with("route:") && summary_places.contains(s.slice(6, s.length()).to_string())))
+    "mesh_impl" => kind is SummaryKind::Mesh && s == "pion"
+    "window_kind" => kind is SummaryKind::Mesh && ["periodic", "quit", "recovered"].contains(s)
     _ => false
   }
 }
 
 fn sanitize_summary(e : AnalyticsEvent) -> Option[AnalyticsEvent] {
-  let crash = e.name == "comma_crash_summary"
+  let kind = if e.name == "comma_crash_summary" {
+    SummaryKind::Crash
+  } else if e.name == "comma_frame_summary" {
+    SummaryKind::Frame
+  } else if e.name == "comma_mesh_summary" {
+    SummaryKind::Mesh
+  } else {
+    return None
+  }
   let props : Array[(String, json::Json)] = []
   for p in e.props {
     let valid = match p.1 {
-      json::Json::Str(s) => summary_string(crash, p.0, s)
+      json::Json::Str(s) => summary_string(kind, p.0, s)
       json::Json::Bool(_) => p.0 == "$process_person_profile"
-      json::Json::Int(n) => !crash && n >= 0L && n <= 2147483647L &&
-      ["long_frames_50ms", "long_frames_100ms", "max_frame_ms", "idle_redraw_count"].contains(p.0)
+      json::Json::Int(n) =>
+        n >= 0L && n <= 2147483647L && (match kind {
+          SummaryKind::Crash => false
+          SummaryKind::Frame => is_frame_int_key(p.0)
+          SummaryKind::Mesh => is_mesh_int_key(p.0)
+        })
       _ => false
     }
     if valid { an_set(props, p.0, p.1) }
   }
-  if crash && an_get(props, "crash_kind") is None { return None }
+  match kind {
+    SummaryKind::Crash => if an_get(props, "crash_kind") is None { return None }
+    SummaryKind::Mesh => if an_get(props, "mesh_impl") is None || an_get(props, "window_kind") is None { return None }
+    SummaryKind::Frame => ()
+  }
   Some(AnalyticsEvent::{ name: e.name, props })
 }
 

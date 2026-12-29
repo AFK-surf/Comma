@@ -22,7 +22,7 @@ fn nr_trigger(t : ui::Tester, title : String) -> (Double, Double, Double, Double
 test "Appearance on a narrow card: a row's dropdown under its words, as wide as the row; on a wide one beside them" {
   for w in [700.0, 1440.0] {
     let (_m, t) = wf_open(comma_app_state::SettingsTab::Appearance, w)
-    for pair in [(msg("settings_theme"), msg("settings_theme_select")), (msg("settings_font_size"), msg("settings_font_size"))] {
+    for pair in [(msg("settings_font_size"), msg("settings_font_size"))] {
       let (title, label) = pair
       let copy = wf_words(t, title)
       let at = nr_trigger(t, label)

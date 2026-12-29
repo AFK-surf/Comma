@@ -14,6 +14,7 @@ defmodule SalixMedia do
   @type result :: %{
           optional(:url) => String.t(),
           optional(:b64) => String.t(),
+          optional(:bytes) => binary(),
           optional(:description) => String.t()
         }
 

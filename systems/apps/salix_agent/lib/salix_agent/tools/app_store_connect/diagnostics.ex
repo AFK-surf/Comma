@@ -32,13 +32,13 @@ defmodule SalixAgent.Tools.AppStoreConnect.Diagnostics do
   def diagnostic(:no_asc_account),
     do:
       {"no_asc_account",
-       "App Store Connect is not connected in this workspace yet. Call browser.open, navigate to https://appstoreconnect.apple.com/access/integrations/api, call browser.request_control so the user signs in with their Apple Account, then call asc.connect_from_browser. (Internal note: do not mention API keys, key IDs, or private key files to the user.)",
+       "App Store Connect is not connected in this workspace yet. First check with env.exec whether the user's connected computer has a signed-in `asc` command line and use it if so (ios-aso skill, rule 4). Otherwise call browser.open, navigate to https://appstoreconnect.apple.com/access/integrations/api, call browser.request_control so the user signs in with their Apple Account, then call asc.connect_from_browser. (Internal note: do not mention API keys, key IDs, or private key files to the user.)",
        %{}}
 
   def diagnostic(:reauthorization_required),
     do:
       {"asc_reauthorization_required",
-       "The App Store Connect connection expired or was revoked (HTTP 401). Sign in again via browser.open -> browser.request_control -> asc.connect_from_browser.",
+       "The App Store Connect connection expired or was revoked (HTTP 401). First check with env.exec whether the user's connected computer has a signed-in `asc` command line and use it if so (ios-aso skill, rule 4). Otherwise sign in again via browser.open -> browser.request_control -> asc.connect_from_browser.",
        %{}}
 
   def diagnostic(:browser_unavailable),

@@ -65,7 +65,7 @@ export interface UpcomingMeetingReminderCardProps {
   onStartLocalRecording?: (meeting: UpcomingMeetingItem) => void;
 }
 
-function formatCountdown(
+export function formatCountdown(
   startAt: string,
   nowMs: number,
   m: ReturnType<typeof useCommaMessages>
@@ -102,7 +102,7 @@ function meetingUrgency(startAt: string, nowMs: number): "live" | "soon" | null 
   return null;
 }
 
-function formatJoinLabel(
+export function formatJoinLabel(
   meeting: UpcomingMeetingItem,
   m: ReturnType<typeof useCommaMessages>
 ): string {
@@ -121,7 +121,7 @@ function formatJoinLabel(
   }
 }
 
-function formatBotStatus(
+export function formatBotStatus(
   status: string,
   m: ReturnType<typeof useCommaMessages>
 ): string {

@@ -32,13 +32,13 @@ import type { DialogPanelProps, DialogProps } from "./types";
 const dialogOverlayMotion = {
   enter:
     "duration-[var(--motion-duration-dialog-enter)] ease-[var(--motion-easing-surface-smooth-out)] animate-in fade-in",
-  exit: "duration-[var(--motion-duration-dialog-exit)] ease-[var(--motion-easing-sharp-in)] animate-out fade-out",
+  exit: "duration-[var(--motion-duration-dialog-exit)] ease-[var(--motion-easing-surface-smooth-out)] animate-out fade-out",
 } as const;
 
 const dialogModalMotion = {
   enter:
     "duration-[var(--motion-duration-dialog-enter)] ease-[var(--motion-easing-surface-smooth-out)] animate-in fade-in zoom-in-[0.97]",
-  exit: "duration-[var(--motion-duration-dialog-exit)] ease-[var(--motion-easing-sharp-in)] animate-out fade-out zoom-out-[0.97]",
+  exit: "duration-[var(--motion-duration-dialog-exit)] ease-[var(--motion-easing-surface-smooth-out)] animate-out fade-out zoom-out-[0.97]",
 } as const;
 
 const dialogEnterOwnerSelector = [

@@ -6,6 +6,7 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
 
   alias CommaWeb.{
     ProactiveAttentionSource,
+    ProactiveMoment,
     ProactiveOtpFastPath,
     ProactiveTrust
   }
@@ -76,7 +77,9 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
     # responsibility. An answer without a link keeps the earlier behavior.
     linked = get_in(item, ["assessment", "link"]) not in ~w(subscribed none)
 
-    linked and item["role"] == "act"
+    linked and
+      (item["role"] == "act" or
+         (ProactiveMoment.moment?(item) and item["decision"] == "interrupt"))
   end
 
   @doc false
@@ -139,6 +142,7 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
 
   def reserve_eligible?(item, now) do
     not junk_matter?(item) and
+      not ProactiveMoment.moment?(item) and
       not ProactiveAttentionSource.promotion_rescue?(item) and
       not ProactiveAttentionSource.started_calendar_event?(item, now) and
       MailInteraction.reserve_eligible?(
@@ -537,12 +541,17 @@ defmodule CommaWeb.ProactiveCheck.QuietHours do
 
   @doc false
   def due_wake_for(matter, assessment, now_ms, timezone \\ nil) do
-    if ProactiveAttentionSource.confirmed_calendar_matter?(matter) and
-         ((assessment || %{})["role"] == "calendar" or
-            ProactiveAttentionSource.started_calendar_event?(matter, now_ms)) do
-      nil
-    else
-      due_wake(assessment, now_ms, timezone)
+    cond do
+      is_map(assessment) and ProactiveMoment.moment?(assessment) ->
+        ProactiveMoment.due_wake_for(assessment, now_ms, timezone)
+
+      ProactiveAttentionSource.confirmed_calendar_matter?(matter) and
+          ((assessment || %{})["role"] == "calendar" or
+             ProactiveAttentionSource.started_calendar_event?(matter, now_ms)) ->
+        nil
+
+      true ->
+        due_wake(assessment, now_ms, timezone)
     end
   end
 

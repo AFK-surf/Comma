@@ -44,6 +44,7 @@ fn nt_task(
     pull_request: None,
     runs_on: None,
     mini_app: None,
+    image_generation: false,
     station_host: None,
     archive_availability: None, run_started_at: None,
   }

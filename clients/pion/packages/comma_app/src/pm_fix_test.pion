@@ -1,6 +1,6 @@
 // Regression tests for Wave P-PM-FIX (D-17, D-18, D-19).
 
-test "D-17: Windows Debug QCC defaults to Skydive, disables Live Control, and aligns ChatGPT 4-state row" {
+test "D-17: Windows Debug QCC defaults to Skydive, gates Live Control by host ability, and aligns ChatGPT 4-state row" {
   set_locale(comma_i18n::Locale::En)
   let m = comma_app_state::AppModel::new(w=1280.0, h=840.0, platform=comma_app_state::Platform::Windows)
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat"]))))
@@ -16,9 +16,33 @@ test "D-17: Windows Debug QCC defaults to Skydive, disables Live Control, and al
   debug_assert(t.query(view::Role::Button, label=eng_label) is Some(_), "Windows defaults fallback engine to Skydive")
   t.act(view::Role::Button, view::Action::Activate, label=eng_label)
   t.run_for(200.0)
-  debug_assert(t.query(view::Role::Option, label=msg("settings_debug_quick_control_computer_engine_live_control"), disabled=true) is Some(_), "Live Control disabled on Windows")
-  // Close engine menu
+  // Without live_control_host ability (Prod / missing or rejected driver / offline explicit pipe): disabled on Windows.
+  debug_assert(t.query(view::Role::Option, label=msg("settings_debug_quick_control_computer_engine_live_control"), disabled=true) is Some(_), "Live Control disabled on Windows without host ability")
   t.key(ui::key_escape)
+  t.run_for(200.0)
+  // Stale live_control preference without host ability: preserves saved pref, displays effective Skydive + Skydive login row + unavailable hint.
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, "live_control"))
+  t.run_for(200.0)
+  debug_assert(signals::untracked(fn() { m.quick_cua_engine() }) == "live_control", "saved live_control pref preserved on disk")
+  debug_assert(t.query(view::Role::Button, label=eng_label) is Some(_), "effective engine dropdown shows Skydive when Live Control unavailable")
+  debug_assert(shows(t, msg("settings_debug_quick_control_computer_engine_macos_only")), "stale live_control shows unavailable hint without host ability")
+  debug_assert(shows(t, msg("settings_debug_skydive_account_signed_out")), "Skydive account row stays visible under effective Skydive fallback")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_debug_skydive_connect")) is Some(_), "Skydive Connect button stays visible under effective Skydive fallback")
+  // With live_control_host ability restored (Staging + QCC driver, Node or Pion station): preserved pref takes effect and normal description returns.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["quick_chat", comma_app_state::live_control_host]))))
+  t.run_for(200.0)
+  let lc_label = msg("settings_debug_quick_control_computer_engine") + ": " + msg("settings_debug_quick_control_computer_engine_live_control")
+  debug_assert(t.query(view::Role::Button, label=lc_label) is Some(_), "preserved live_control pref activates once host ability arrives")
+  debug_assert(shows(t, msg("settings_debug_quick_control_computer_engine_description")), "Windows Live Control keeps normal description")
+  debug_assert(!shows(t, msg("settings_debug_quick_control_computer_engine_macos_only")), "Windows Live Control omits unavailable hint")
+  t.act(view::Role::Button, view::Action::Activate, label=lc_label)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Option, label=msg("settings_debug_quick_control_computer_engine_live_control"), disabled=true) is None, "Live Control enabled on Windows with host ability")
+  debug_assert(t.query(view::Role::Option, label=msg("settings_debug_quick_control_computer_engine_live_control"), disabled=false) is Some(_), "Live Control selectable on Windows with host ability")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  // Switch back to Skydive for the Skydive account 4-state assertions below.
+  act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_engine_pref, "skydive"))
   t.run_for(200.0)
   // Error state: original signed-out description kept + independent error message + Failed badge + Connect/Import buttons
   debug_assert(shows(t, msg("settings_debug_skydive_account_signed_out")), "error state preserves signed-out description")

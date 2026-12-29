@@ -1,0 +1,1450 @@
+// Home's left column as the app holds it: the Spaces and widgets shown (home_layout.pion), which Space is open and what
+// stands in place of its widgets, what a composer writes about a widget, and what can be taken back.
+//
+// An edit shows at once and is written after (`SpacesFx::SpacesWrite`); once every write is in, what shows is what the
+// server has, so a refused one is taken back by itself. A widget being made is this device's alone until its page is
+// there: Comma pins the page as a widget of its own, and it takes the place of the one that waited.
+
+import "json"
+import "signals"
+
+///|
+/// The device's choice that every Space's icon is drawn filled, not in outline (`spaceIconsFilled`).
+pub let space_icons_filled_pref : String = "spaceIconsFilled"
+
+///|
+/// What the column shows in place of the open Space's widgets: the decisions, or making a Space.
+#derive(Eq)
+pub enum SpacesPane {
+  PaneWidgets
+  PaneDecide
+  PaneNewSpace
+}
+
+///|
+/// The composer of `thread` writes about the widget `about` in place of a message, or asks for a new one ("").
+#derive(Eq)
+pub struct WidgetWriting {
+  pub thread : String
+  pub about : String
+}
+
+// (the words begun about a widget, and the Space picked for a new one)
+#derive(Eq)
+struct WidgetDraft {
+  about : String
+  text : String
+  space : String
+}
+
+///|
+/// What changes Home's Spaces.
+#derive(Eq)
+pub enum SpacesAct {
+  // The server's layout (the host): the layout, whether every write is in it, how many were refused so far, and an id
+  // no other device has, to make ids from.
+  SpacesRows(HomeLayout, Bool, Int, String)
+  // The workspace has no layout yet (none read, or another workspace's being read).
+  SpacesNone
+  SpacesOpen(String)
+  // The next (1) or previous (-1) Space.
+  SpacesStep(Int)
+  SpacesPaneAct(SpacesPane)
+  SpacesEditing(Bool)
+  // A Space made (name, icon, theme) and opened.
+  SpacesCreate(String, String, SpaceTheme)
+  SpacesUpdate(HomeSpace)
+  SpacesMove(String, Int)
+  SpacesDelete(String)
+  // A theme tried on a Space, not kept yet; None: no more.
+  SpacesTry(Option[(String, SpaceTheme)])
+  // The widgets of a Space stand like this.
+  SpacesArrange(String, Array[WidgetPlace])
+  // A widget goes to another Space's top.
+  SpacesSend(String, String)
+  SpacesResize(String, WidgetSize)
+  // A widget put on top of a Space (one of Home's own, a Loop's, or a page of the chat); with the Space's name as
+  // shown, that is said, with its Undo ("" where the reader sees it come).
+  SpacesAdd(HomeWidget, String)
+  // A widget taken off Home (its title as shown, for the notice).
+  SpacesRemove(String, String)
+  // What was last removed or deleted, by its notice's number, comes back.
+  SpacesUndo(Int)
+  // A composer turns to a widget, or to a new one.
+  SpacesWriteAbout(WidgetWriting)
+  // It writes a message again.
+  SpacesWriteEnds
+  // The words about a widget ("" the new one).
+  SpacesDraft(String, String)
+  // The Space the new one goes to.
+  SpacesDraftTo(String)
+  // Comma is asked for the widget drafted (the chat message that asks for it), in this conversation (its Space as the
+  // reader knows it, for the notice where that is full).
+  SpacesAsk(String, String, String)
+  // Silent in-place refresh state from core (refreshing widget ids, refresh failure count).
+  SpacesRefreshing(Array[String], Int)
+  // Silent in-place refresh for a widget (no main chat message).
+  SpacesRefresh(String, String)
+  // The same asked again, or for the first time once what it waited for is there.
+  SpacesAskAgain(String)
+  // A widget opened whole beside the conversation (`SideTab::Widget`).
+  SpacesExpand(String)
+  // What was asked for by name is done, on Home's left side.
+  SpacesCommand(HomeCommand)
+}
+
+///|
+/// What Home's Spaces ask of the host: these writes, in this order.
+#derive(Eq)
+pub enum SpacesFx {
+  SpacesWrite(Array[HomeWrite])
+  SpacesRefreshWidget(String)
+}
+
+///|
+/// Home's Spaces in the model.
+pub struct HomeSpacesModel {
+  // Whether the server's layout is here: until then the first Space shows and nothing is edited.
+  pub ready : signals::Signal[Bool]
+  pub layout : signals::Signal[HomeLayout]
+  pub active : signals::Signal[String]
+  pub pane : signals::Signal[SpacesPane]
+  pub editing : signals::Signal[Bool]
+  pub trying : signals::Signal[Option[(String, SpaceTheme)]]
+  // What a composer writes in place of a message, one at a time. Its words are apart from the message's, which waits.
+  pub writing : signals::Signal[Option[WidgetWriting]]
+  drafts : signals::Signal[Array[WidgetDraft]]
+  // A widget Comma pinned -> the one that waited for it, whose place and card it keeps.
+  pub faces : signals::Signal[Array[(String, String)]]
+  // Asked for by name from elsewhere, till Home is there to do it.
+  pub asked : signals::Signal[Option[HomeCommand]]
+  // The open Space's theme is to be picked: the panel is the column's own.
+  pub theme_asked : signals::Signal[Bool]
+  // The Space made last from its form, till that is opened again: the page that comes in its place is its own.
+  pub mut created : String
+  mut kept : HomeLayout
+  // Whether every write is in `kept`.
+  mut settled : Bool
+  // The widgets whose page this device put on Home itself: one Comma pins of the same page takes their place.
+  mut ours : Array[String]
+  mut failures : Int
+  mut seed : String
+  mut made : Int
+  mut undo : Array[(Int, HomeEdit)]
+  // Widget ids currently refreshing silently in place.
+  pub refreshing : signals::Signal[Array[String]]
+  mut refresh_failures : Int
+  // The sends that asked for a widget to be brought up to date, till each is taken.
+  mut refreshes : Array[String]
+  // Working placeholder ids whose thread was observed replying at least once, for immediate turn-end convergence.
+  saw_replying : Map[String, Bool]
+  // O(1) standing widget lookup index cached by (layout, loop_sources).
+  standing_cache : signals::Ref[Option[(HomeLayout, Array[HomeLoopSource], Map[String, HomeWidget])]]
+}
+
+fn HomeSpacesModel::new() -> HomeSpacesModel {
+  // (written as a person acts or the server answers, and read by every card of a Space and every icon of the bar at
+  // once: up to 64 and 24 of them. Each card asks the layout for its own widget and stops there)
+  let layout = signals::broadcast_signal(HomeLayout::first())
+  HomeSpacesModel::{
+    ready: signals::broadcast_signal(false),
+    layout,
+    active: signals::broadcast_signal(home_default_space),
+    pane: signals::broadcast_signal(SpacesPane::PaneWidgets),
+    editing: signals::broadcast_signal(false),
+    trying: signals::broadcast_signal(None),
+    writing: signals::broadcast_signal(None),
+    drafts: signals::signal([]),
+    faces: signals::broadcast_signal([]),
+    asked: signals::signal(None),
+    theme_asked: signals::signal(false),
+    created: "",
+    kept: HomeLayout::first(),
+    settled: false,
+    ours: [],
+    failures: 0,
+    seed: "new",
+    made: 0,
+    undo: [],
+    refreshing: signals::broadcast_signal([]),
+    refresh_failures: 0,
+    refreshes: [],
+    saw_replying: Map::new(),
+    standing_cache: signals::ref_new(None),
+  }
+}
+
+///|
+/// The Space last open in each workspace (`<layout's key>=<Space>`, one to a line).
+pub let home_active_space_pref : String = "homeActiveSpace"
+
+// (how many widgets have words begun about them, the oldest going first)
+let widget_drafts_kept : Int = 8
+
+// (a request not answered for this long is said not to have been)
+let ask_limit_ms : Int64 = 900000L
+
+///|
+/// How many of the last things taken off Home can be put back.
+pub let undo_kept : Int = 8
+
+// (how many asks for a newer page are followed at once: past it the oldest is not told of if it could not be sent)
+let refreshes_kept : Int = 32
+
+fn now_of(m : AppModel) -> Int64 {
+  signals::untracked(fn() { m.clock.get() })
+}
+
+///|
+/// The Loops running, newest first: what Home places by itself. A station's own Tasks are on its page alone.
+pub fn AppModel::home_loop_sources(self : AppModel) -> Array[HomeLoopSource] {
+  let tasks : Array[TaskItem] = []
+  let metas = self.more.task_meta.get()
+  for t in self.salix_tasks() {
+    let meta = task_meta(metas, t.id)
+    if t.state != TaskState::Loops || meta is Some(x) && (x.together_count > 0 || x.together.length() > 0) {
+      continue
+    }
+    let mut at = tasks.length()
+    while at > 0 && tasks[at - 1].updated_ms < t.updated_ms {
+      at -= 1
+    }
+    tasks.insert(at, t)
+  }
+  let out : Array[HomeLoopSource] = []
+  for t in tasks {
+    let scheduled = match task_meta(metas, t.id) {
+      Some(x) => x.repeats is Some(l) && loop_trigger(l.cadence) == "scheduled"
+      None => false
+    }
+    out.push(HomeLoopSource::{ id: t.id, title: t.title, scheduled })
+  }
+  out
+}
+
+///|
+/// The widgets of the Space `space` as Home has them now, in order.
+pub fn AppModel::home_widgets(self : AppModel, space : String) -> Array[HomeWidget] {
+  self.spaces_home.layout.get().standing(space, self.home_loop_sources())
+}
+
+///|
+/// The theme the Space `id` shows in: the one tried on it, else its own. An unset Space always resolves to Plain
+/// (`ThemeAuto`, following the OS appearance) so Pion and Web share the exact same light/dark baseline.
+pub fn AppModel::home_theme(self : AppModel, id : String, app_dark~ : Option[Bool] = None) -> SpaceTheme {
+  let _ = app_dark
+  match self.spaces_home.trying.get() {
+    Some((space, theme)) if space == id => theme
+    _ =>
+      match self.spaces_home.layout.get().space(id) {
+        Some(s) if s.theme == SpaceTheme::unset() => SpaceTheme::plain()
+        Some(s) => s.theme
+        None => SpaceTheme::plain()
+      }
+  }
+}
+
+///|
+/// The card `widget` is drawn on: its own, or the one that stood in its place while it was made.
+pub fn AppModel::home_face(self : AppModel, widget : String) -> String {
+  for f in self.spaces_home.faces.get() {
+    if f.0 == widget {
+      return f.1
+    }
+  }
+  widget
+}
+
+fn hex_nibble(n : Int64) -> String {
+  let d = (n & 0xFL).to_int()
+  "0123456789abcdef".slice(d, d + 1)
+}
+
+fn hex_bytes(v : Int64, count : Int) -> String {
+  let out : Array[String] = []
+  let mut i = count - 1
+  while i >= 0 {
+    let b = (v >> (i * 8)) & 0xFFL
+    out.push(hex_nibble(b >> 4))
+    out.push(hex_nibble(b))
+    i -= 1
+  }
+  out.join("")
+}
+
+fn hash64(seed : Int64, s : String) -> Int64 {
+  let mut h = seed
+  for i in 0..<s.length() {
+    h = h ^ s.code_unit_at(i).to_int64()
+    h = h * 0x100000001B3L
+  }
+  h = (h ^ (h >> 30)) * 0x517CC1B727220A95L
+  h = (h ^ (h >> 27)) * 0x2545F4914F6CDD1DL
+  h ^ (h >> 31)
+}
+
+fn deterministic_uuid(seed : String, tag : String, n : Int) -> String {
+  let key = seed + ":" + tag + ":" + n.to_string()
+  let hi = hash64(0x4CF5AD432745937FL, key)
+  let lo = hash64(0x2545F4914F6CDD1DL, key + "#2")
+  let g0 = (hi >> 32) & 0xFFFFFFFFL
+  let g1 = (hi >> 16) & 0xFFFFL
+  let g2 = (hi & 0x0FFFL) | 0x4000L
+  let g3 = ((lo >> 48) & 0x3FFFL) | 0x8000L
+  let g4 = lo & 0xFFFFFFFFFFFFL
+  hex_bytes(g0, 4) + "-" + hex_bytes(g1, 2) + "-" + hex_bytes(g2, 2) + "-" + hex_bytes(g3, 2) + "-" + hex_bytes(g4, 6)
+}
+
+fn HomeSpacesModel::fresh_space_id(self : HomeSpacesModel) -> String {
+  self.made += 1
+  "hsp_" + deterministic_uuid(self.seed, "hsp", self.made)
+}
+
+fn HomeSpacesModel::fresh_widget_id(self : HomeSpacesModel) -> String {
+  self.made += 1
+  "hwg_" + deterministic_uuid(self.seed, "hwg", self.made)
+}
+
+pub fn ask_sent_with_target(sent : String, widget_id : String) -> String {
+  if widget_id == "" || sent.contains("target_widget_id: " + widget_id) {
+    sent
+  } else {
+    let trimmed = sent.trim(" \t\r\n").to_string()
+    let header = "Attached text from home_widget:\n> target_widget_id: " + widget_id
+    if trimmed == "" { header } else { header + "\n\n" + trimmed }
+  }
+}
+
+///|
+/// Tag a New widget request with hidden `home_widget` attached text carrying `target_widget_id`,
+/// `widget_action: create`, and target Space routing metadata (`target_space_id`, `target_space_name`).
+pub fn ask_sent_with_widget_create(
+  sent : String,
+  widget_id : String,
+  space_id : String,
+  space_name : String,
+) -> String {
+  if widget_id == "" || sent.contains("target_widget_id: " + widget_id) {
+    return sent
+  }
+  let trimmed = sent.trim(" \t\r\n").to_string()
+  let clean_space_id = widget_meta_line_value(space_id)
+  let clean_space_name = widget_meta_line_value(space_name)
+  let header = StringBuilder::new()
+  header.write_string("Attached text from home_widget:\n> target_widget_id: ")
+  header.write_string(widget_id)
+  header.write_string("\n> widget_action: create")
+  if clean_space_id != "" {
+    header.write_string("\n> target_space_id: ")
+    header.write_string(clean_space_id)
+  }
+  if clean_space_name != "" {
+    header.write_string("\n> target_space_name: ")
+    header.write_string(clean_space_name)
+  }
+  let h = header.to_string()
+  if trimmed == "" { h } else { h + "\n\n" + trimmed }
+}
+
+///|
+/// Whether the widget `id` is currently refreshing silently in place.
+pub fn AppModel::home_widget_refreshing(self : AppModel, id : String) -> Bool {
+  self.spaces_home.refreshing.get().contains(id)
+}
+
+fn widget_meta_line_value(raw : String) -> String {
+  raw.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim(" ").to_string()
+}
+
+///|
+/// Tag a widget reply message with hidden `home_widget` attached text carrying `target_widget_id`
+/// plus snapshot preview metadata (`widget_action: reply`, `widget_title`, `widget_kind`, optional
+/// `widget_subtitle`, optional `widget_size: large`) so the sent message renders a deterministic
+/// thumbnail preview before hydration, across reloads, and even if the widget is later removed.
+pub fn ask_sent_with_widget_reply(
+  sent : String,
+  widget_id : String,
+  title : String,
+  kind : String,
+  subtitle : String,
+  size~ : WidgetSize = WidgetSize::Regular,
+) -> String {
+  if widget_id == "" || sent.contains("target_widget_id: " + widget_id) {
+    return sent
+  }
+  let trimmed = sent.trim(" \t\r\n").to_string()
+  let clean_title = widget_meta_line_value(title)
+  let clean_kind = widget_meta_line_value(kind)
+  let clean_subtitle = widget_meta_line_value(subtitle)
+  let header = StringBuilder::new()
+  header.write_string("Attached text from home_widget:\n> target_widget_id: ")
+  header.write_string(widget_id)
+  header.write_string("\n> widget_action: reply")
+  if clean_title != "" {
+    header.write_string("\n> widget_title: ")
+    header.write_string(clean_title)
+  }
+  if clean_kind != "" {
+    header.write_string("\n> widget_kind: ")
+    header.write_string(clean_kind)
+  }
+  if clean_subtitle != "" {
+    header.write_string("\n> widget_subtitle: ")
+    header.write_string(clean_subtitle)
+  }
+  if size == WidgetSize::Large {
+    header.write_string("\n> widget_size: large")
+  }
+  let h = header.to_string()
+  if trimmed == "" { h } else { h + "\n\n" + trimmed }
+}
+
+///|
+/// Parse a `home_widget` attached text block into `(widget_id, title, kind, subtitle, size)` when it
+/// carries structured `widget_action: reply` metadata. Returns `None` for non-reply widget
+/// actions such as New widget or Refresh so their internal target marker stays hidden.
+pub fn parse_home_widget_reply(text : String) -> Option[(String, String, String, String, WidgetSize)] {
+  let mut widget_id = ""
+  let mut action = ""
+  let mut title = ""
+  let mut kind = ""
+  let mut subtitle = ""
+  let mut size = WidgetSize::Regular
+  for raw_line in text.split("\n") {
+    let line = raw_line.to_string().trim(" \t\r").to_string()
+    if line.starts_with("target_widget_id:") {
+      widget_id = line.slice(17, line.length()).trim(" \t").to_string()
+    } else if line.starts_with("widget_action:") {
+      action = line.slice(14, line.length()).trim(" \t").to_string()
+    } else if line.starts_with("widget_title:") {
+      title = line.slice(13, line.length()).trim(" \t").to_string()
+    } else if line.starts_with("widget_kind:") {
+      kind = line.slice(12, line.length()).trim(" \t").to_string()
+    } else if line.starts_with("widget_subtitle:") {
+      subtitle = line.slice(16, line.length()).trim(" \t").to_string()
+    } else if line.starts_with("widget_size:") {
+      if line.slice(12, line.length()).trim(" \t").to_string() == "large" {
+        size = WidgetSize::Large
+      }
+    }
+  }
+  if widget_id == "" || action != "reply" {
+    return None
+  }
+  Some((widget_id, title, kind, subtitle, size))
+}
+
+fn AppModel::apply_spaces(self : AppModel, a : SpacesAct) -> Array[Effect] {
+  signals::untracked(fn() {
+    let out = self.spaces_act(a)
+    out.extend(self.keep_asked())
+    out.extend(self.keep_writing())
+    out
+  })
+}
+
+// (what is still being made, kept as it changes)
+fn AppModel::keep_asked(self : AppModel) -> Array[Effect] {
+  let layout = self.spaces_home.layout.get()
+  if !self.spaces_home.ready.get() || layout.key == "" {
+    return []
+  }
+  let was = self.pref(home_asked_pref, "")
+  let mut making = was != ""
+  for w in layout.widgets {
+    making = making || w.making()
+  }
+  let now = if making { asked_kept(was, layout) } else { "" }
+  if now == was { [] } else { self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(home_asked_pref, now))) }
+}
+
+fn AppModel::spaces_act(self : AppModel, a : SpacesAct) -> Array[Effect] {
+  let h = self.spaces_home
+  let none : Array[Effect] = []
+  let layout = h.layout.get()
+  match a {
+    SpacesAct::SpacesRows(kept, settled, failures, seed) => {
+      if seed != "" {
+        h.seed = seed
+      }
+      if kept.key != layout.key || !h.ready.get() {
+        h.undo = []
+        h.faces.set([])
+        h.writing.set(None)
+        h.drafts.set([])
+        h.pane.set(SpacesPane::PaneWidgets)
+        h.failures = failures
+        h.kept = kept
+        h.settled = settled
+        h.ours = []
+        h.layout.set(with_asked(kept, self.pref(home_asked_pref, "")))
+        h.ready.set(true)
+        let out = self.open_space(self.space_left(kept))
+        if settled {
+          out.extend(self.take_kept())
+        }
+        return out
+      }
+      h.kept = kept
+      h.settled = settled
+      if failures > h.failures {
+        self.say("", said="home_layout_not_saved", tone=NoticeTone::NoticeFailed, key="home-space-save")
+      }
+      h.failures = failures
+      if settled { self.take_kept() } else { none }
+    }
+    SpacesAct::SpacesNone => {
+      if h.ready.get() {
+        h.ready.set(false)
+        h.kept = HomeLayout::first()
+        h.settled = false
+        h.ours = []
+        h.layout.set(h.kept)
+        h.active.set(home_default_space)
+        h.pane.set(SpacesPane::PaneWidgets)
+        h.editing.set(false)
+        h.trying.set(None)
+        h.writing.set(None)
+        h.drafts.set([])
+        h.undo = []
+        h.refreshes = []
+        return self.widget_tabs_kept()
+      }
+      none
+    }
+    SpacesAct::SpacesOpen(id) => {
+      if layout.space(id) is Some(_) {
+        h.pane.set(SpacesPane::PaneWidgets)
+        return self.open_space(id)
+      }
+      none
+    }
+    SpacesAct::SpacesStep(by) => {
+      let at = space_at(layout.spaces, h.active.get()) + by
+      if by != 0 && at >= 0 && at < layout.spaces.length() {
+        h.pane.set(SpacesPane::PaneWidgets)
+        return self.open_space(layout.spaces[at].id)
+      }
+      none
+    }
+    SpacesAct::SpacesPaneAct(p) => {
+      if p == SpacesPane::PaneNewSpace && !h.ready.get() {
+        return none
+      }
+      if h.pane.get() == p {
+        return none
+      }
+      if p != SpacesPane::PaneWidgets {
+        h.editing.set(false)
+      }
+      if p == SpacesPane::PaneNewSpace {
+        h.created = ""
+      }
+      h.pane.set(p)
+      none
+    }
+    SpacesAct::SpacesCommand(c) => {
+      h.asked.set(None)
+      match c {
+        HomeCommand::HomeNewSpace => self.spaces_act(SpacesAct::SpacesPaneAct(SpacesPane::PaneNewSpace))
+        HomeCommand::HomeNewWidget => self.spaces_act(SpacesAct::SpacesWriteAbout(WidgetWriting::{ thread: "home", about: "" }))
+        HomeCommand::HomeEditLayout => {
+          h.pane.set(SpacesPane::PaneWidgets)
+          self.spaces_act(SpacesAct::SpacesEditing(true))
+        }
+        HomeCommand::HomeSpaceTheme => {
+          h.pane.set(SpacesPane::PaneWidgets)
+          h.theme_asked.set(h.ready.get())
+          none
+        }
+      }
+    }
+    SpacesAct::SpacesEditing(on) => {
+      if h.editing.get() != (on && h.ready.get()) {
+        h.editing.set(on && h.ready.get())
+      }
+      none
+    }
+    SpacesAct::SpacesCreate(name, icon, theme) => {
+      let id = h.fresh_space_id()
+      let out = self.edit_spaces(HomeEdit::SpaceCreate(HomeSpace::{ id, name, icon, theme, is_default: false }))
+      if h.layout.get().space(id) is Some(_) {
+        h.created = id
+        h.pane.set(SpacesPane::PaneWidgets)
+        out.extend(self.open_space(id))
+      }
+      out
+    }
+    SpacesAct::SpacesUpdate(s) => {
+      if h.trying.get() is Some((id, _)) && id == s.id {
+        h.trying.set(None)
+      }
+      self.edit_spaces(HomeEdit::SpaceUpdate(s))
+    }
+    SpacesAct::SpacesMove(id, to) => self.edit_spaces(HomeEdit::SpaceMove(id, to))
+    SpacesAct::SpacesDelete(id) => {
+      let at = space_at(layout.spaces, id)
+      if at < 0 || layout.spaces[at].is_default {
+        return none
+      }
+      let s = layout.spaces[at]
+      let places : Array[WidgetPlace] = []
+      for w in layout.widgets {
+        if w.space == id && w.removed_ms == 0L {
+          places.push(WidgetPlace::{ id: w.id, size: w.size, beside: w.beside })
+        }
+      }
+      let was_open = h.active.get() == id
+      let out = self.edit_spaces(HomeEdit::SpaceDelete(id))
+      if h.layout.get().space(id) is None {
+        if was_open {
+          out.extend(self.open_space(layout.spaces[if at + 1 < layout.spaces.length() { at + 1 } else { at - 1 }].id))
+        }
+        self.say_undo("home_space_deleted", [("space", s.name)], HomeEdit::SpaceRestore(s, at, places))
+      }
+      out
+    }
+    SpacesAct::SpacesTry(t) => {
+      h.trying.set(t)
+      none
+    }
+    SpacesAct::SpacesArrange(space, places) => self.edit_spaces(HomeEdit::WidgetsArrange(space, places, self.home_widgets(space)))
+    SpacesAct::SpacesSend(id, to) => {
+      match self.standing_widget(id) {
+        Some(w) if w.space != to && layout.space(to) is Some(_) => {
+          if self.space_full(to, "") {
+            return none
+          }
+          let shown = self.home_widgets(to)
+          let known = shown.copy()
+          known.push(w)
+          self.edit_spaces(HomeEdit::WidgetsArrange(to, widget_places(widget_inserted(widgets_rows(shown), id, w.size)), known))
+        }
+        _ => none
+      }
+    }
+    SpacesAct::SpacesResize(id, size) => {
+      match self.standing_widget(id) {
+        Some(w) if w.size != size => {
+          let shown = self.home_widgets(w.space)
+          self.edit_spaces(HomeEdit::WidgetsArrange(w.space, widget_places(widget_resized(widgets_rows(shown), id, size)), shown))
+        }
+        _ => none
+      }
+    }
+    SpacesAct::SpacesAdd(w, said) => {
+      let space = if layout.space(w.space) is Some(_) { w.space } else { h.active.get() }
+      // (one that stands there already takes no more room)
+      if !(self.home_widget(w.id) is Some(x) && x.stands(space)) && self.space_full(space, said) {
+        return none
+      }
+      let id = if w.id == "" { h.fresh_widget_id() } else { w.id }
+      let page = match w.page { Some(p) => Some(UiWidget::{ ..p, state_key: id }); None => None }
+      let out = self.edit_spaces(HomeEdit::WidgetAdd(HomeWidget::{ ..w, id, space, page }, self.home_widgets(space), false))
+      // (a page of the chat: what the reader did in it there goes with it)
+      match w.page {
+        Some(p) if w.id == "" && p.state_key != id => {
+          let (state, _) = self.ui_saved_for(p.state_key)
+          if state != "" {
+            out.extend(self.ui_act(UiAct::UiSave(id, "state", state)))
+          }
+        }
+        _ => ()
+      }
+      h.pane.set(SpacesPane::PaneWidgets)
+      if said == "" {
+        out.extend(self.open_space(space))
+      } else if self.home_widget(id) is Some(_) {
+        self.say_undo("home_widget_added", [("title", w.title), ("space", said)], HomeEdit::WidgetRemove(id, now_of(self), []))
+      }
+      out
+    }
+    SpacesAct::SpacesRemove(id, title) => {
+      match self.standing_widget(id) {
+        Some(w) => {
+          let shown = self.home_widgets(w.space)
+          let places = widget_places(widgets_rows(shown))
+          let out = self.edit_spaces(HomeEdit::WidgetRemove(id, now_of(self), shown))
+          let tab = SideTab::Widget(id)
+          if self.sidebar.tabs.get().contains(tab) {
+            out.extend(self.sidebar_close([tab.id()]))
+          }
+          // (nothing was made yet to put back)
+          if !w.making() {
+            self.say_undo("home_widget_removed", [("title", title)], HomeEdit::WidgetsArrange(w.space, places, [w]))
+          }
+          out
+        }
+        None => none
+      }
+    }
+    SpacesAct::SpacesUndo(n) => {
+      for i in 0..<h.undo.length() {
+        if h.undo[i].0 == n {
+          let (_, raw) = h.undo.remove(i)
+          let e = match raw {
+            HomeEdit::WidgetsArrange(space, places, extra) => {
+              let live = self.home_widgets(space).copy()
+              for w in extra {
+                if widget_at(live, w.id) < 0 {
+                  live.push(w)
+                }
+              }
+              HomeEdit::WidgetsArrange(space, reconcile_places(places, live), extra)
+            }
+            HomeEdit::SpaceRestore(s, at, places) => {
+              let surviving : Array[WidgetPlace] = []
+              for p in places {
+                if h.layout.get().widget(p.id) is Some(w) && w.removed_ms == 0L {
+                  surviving.push(p)
+                }
+              }
+              HomeEdit::SpaceRestore(s, at, surviving)
+            }
+            other => other
+          }
+          let out = self.edit_spaces(e)
+          if e is HomeEdit::SpaceRestore(s, _, _) {
+            out.extend(self.open_space(s.id))
+          }
+          return out
+        }
+      }
+      none
+    }
+    SpacesAct::SpacesWriteAbout(w) => {
+      let there = w.about == "" || self.home_widget(w.about) is Some(x) && !x.making()
+      if !h.ready.get() || !there || h.writing.get() == Some(w) {
+        return none
+      }
+      let out = self.writing_ends()
+      h.editing.set(false)
+      h.writing.set(Some(w))
+      out
+    }
+    SpacesAct::SpacesWriteEnds => self.writing_ends()
+    SpacesAct::SpacesDraft(about, text) => {
+      if h.ready.get() {
+        h.put_draft(WidgetDraft::{ ..h.draft_about(about), text })
+      }
+      none
+    }
+    SpacesAct::SpacesDraftTo(space) => {
+      if h.ready.get() {
+        h.put_draft(WidgetDraft::{ ..h.draft_about(""), space })
+      }
+      none
+    }
+    SpacesAct::SpacesRefreshing(ids, failures) => {
+      if h.refreshing.untracked() != ids {
+        h.refreshing.set(ids)
+      }
+      if failures > h.refresh_failures {
+        h.refresh_failures = failures
+        self.say("", said="chat_failed", tone=NoticeTone::NoticeFailed, key="home-widget-refresh")
+      }
+      none
+    }
+    SpacesAct::SpacesRefresh(id, _sent) => {
+      match self.home_widget(id) {
+        Some(w) if !w.making() => {
+          let cur = h.refreshing.untracked()
+          if !cur.contains(id) {
+            let next = cur.copy()
+            next.push(id)
+            h.refreshing.set(next)
+          }
+          [Effect::Spaces(SpacesFx::SpacesRefreshWidget(id))]
+        }
+        _ => none
+      }
+    }
+    SpacesAct::SpacesAsk(sent, thread, space) => {
+      let words = self.widget_words("").trim(" \t\r\n").to_string()
+      if words == "" || !h.ready.get() {
+        return none
+      }
+      let to = self.widget_space()
+      match self.ask_for(to, words, HomeWidgetAsk::{ ..HomeWidgetAsk::new(words, sent, now_of(self)), thread: if thread == "" { "home" } else { thread } }, false, space_name=space) {
+        Some(out) => {
+          h.put_draft(WidgetDraft::{ about: "", text: "", space: "" })
+          h.writing.set(None)
+          h.pane.set(SpacesPane::PaneWidgets)
+          // (its card says it where Home shows)
+          if self.route.get() != Route::Home {
+            self.say("", said="home_widget_making", actions=[("common_open", AppAction::Navigate(Route::Home))], key="home-widget-asked")
+          }
+          out
+        }
+        // (nothing is asked for that has nowhere to stand; what was written stays)
+        None => {
+          self.say_space_full(to, space)
+          none
+        }
+      }
+    }
+    SpacesAct::SpacesAskAgain(id) => {
+      match layout.widget(id) {
+        Some(w) =>
+          match w.asked {
+            Some(asked) if w.making() && asked.failed => {
+              let again = HomeWidgetAsk::{ ..asked, failed: false, at_ms: now_of(self) }
+              let out = self.edit_spaces(HomeEdit::WidgetAsked(id, false, again.at_ms))
+              out.extend(self.dispatch(AppAction::SendDirect(asked.thread, ask_sent_with_target(asked.sent, id), ask_key(id, again), if asked.failed { ask_key(id, asked) } else { "" })))
+              out
+            }
+            _ => none
+          }
+        None => none
+      }
+    }
+    SpacesAct::SpacesExpand(id) => {
+      match self.standing_widget(id) {
+        // (one being made has nothing to open yet)
+        Some(w) if !w.making() => self.sidebar_open_tab(SideTab::Widget(id))
+        _ => none
+      }
+    }
+  }
+}
+
+///|
+/// What the composer of `thread` writes about in place of a message: a widget, or a new one (Some("")).
+pub fn AppModel::writes_about(self : AppModel, thread : String) -> Option[String] {
+  match self.spaces_home.writing.get() {
+    Some(w) if w.thread == thread => Some(w.about)
+    _ => None
+  }
+}
+
+fn HomeSpacesModel::draft_about(self : HomeSpacesModel, about : String) -> WidgetDraft {
+  for d in self.drafts.get() {
+    if d.about == about {
+      return d
+    }
+  }
+  WidgetDraft::{ about, text: "", space: "" }
+}
+
+///|
+/// The words begun about the widget `about` ("" the new one).
+pub fn AppModel::widget_words(self : AppModel, about : String) -> String {
+  self.spaces_home.draft_about(about).text
+}
+
+///|
+/// The Space the new widget goes to: the one picked, else the one open.
+pub fn AppModel::widget_space(self : AppModel) -> String {
+  let h = self.spaces_home
+  let to = h.draft_about("").space
+  if h.layout.get().space(to) is Some(_) { to } else { h.active.get() }
+}
+
+///|
+/// The words the composer of `thread` has: those about the widget it writes about, else its message's.
+pub fn AppModel::composer_words(self : AppModel, thread : String) -> String {
+  match self.writes_about(thread) {
+    Some(about) => self.widget_words(about)
+    None => self.draft_for(thread)
+  }
+}
+
+fn HomeSpacesModel::put_draft(self : HomeSpacesModel, d : WidgetDraft) -> Unit {
+  if self.draft_about(d.about) == d {
+    return
+  }
+  let out : Array[WidgetDraft] = []
+  for x in self.drafts.get() {
+    if x.about != d.about {
+      out.push(x)
+    }
+  }
+  if d.text != "" || d.space != "" {
+    out.push(d)
+  }
+  if out.length() > widget_drafts_kept {
+    let _ = out.remove(0)
+  }
+  self.drafts.set(out)
+}
+
+// The composer writes a message again. The words about the widget stay for the next time where a message waits; else
+// they are the message now: none is ever lost.
+fn AppModel::writing_ends(self : AppModel) -> Array[Effect] {
+  let h = self.spaces_home
+  let w = match h.writing.get() { Some(w) => w; None => return [] }
+  let words = self.widget_words(w.about)
+  let waits = self.draft_for(w.thread) != ""
+  let out = if words == "" || waits { [] } else { self.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft(w.thread, words)))) }
+  h.writing.set(None)
+  if words == "" || !waits {
+    h.put_draft(WidgetDraft::{ about: w.about, text: "", space: "" })
+  }
+  out
+}
+
+// (one taken off Home, here or elsewhere, is not there to write about)
+fn AppModel::keep_writing(self : AppModel) -> Array[Effect] {
+  match self.spaces_home.writing.get() {
+    Some(w) if w.about != "" && self.home_widget(w.about) is None => self.writing_ends()
+    _ => []
+  }
+}
+
+// The message of `thread` was written from elsewhere (a prompt taken in, one sent back): it shows.
+fn AppModel::message_written(self : AppModel, thread : String) -> Unit {
+  let h = self.spaces_home
+  if signals::untracked(fn() { h.writing.get() is Some(w) && w.thread == thread }) {
+    h.writing.set(None)
+  }
+}
+
+// (Comma could not be asked to bring a widget up to date: nothing on Home shows it, so it is said)
+fn AppModel::refresh_sent(self : AppModel, key : String, state : Int) -> Unit {
+  let h = self.spaces_home
+  for i in 0..<h.refreshes.length() {
+    if h.refreshes[i] == key {
+      if state != 0 {
+        let _ = h.refreshes.remove(i)
+      }
+      if state == 2 {
+        self.say("", said="chat_failed", tone=NoticeTone::NoticeFailed, key="home-widget-refresh")
+      }
+      return
+    }
+  }
+}
+
+// A widget asked for stands in `space` from now on, on top or under all of it (`last`), and its words are sent unless it
+// waits for an app; None where the Space takes no more.
+fn AppModel::ask_for(self : AppModel, space : String, title : String, asked : HomeWidgetAsk, last : Bool, space_name~ : String = "") -> Option[Array[Effect]] {
+  let id = self.spaces_home.fresh_widget_id()
+  let w = HomeWidget::{ ..HomeWidget::new(id, space, HomeWidgetKind::HomePage, WidgetSize::Large, title~), asked: Some(asked), phase: "working", placement_owner: "user" }
+  let out = self.edit_spaces(HomeEdit::WidgetAdd(w, self.home_widgets(space), last))
+  if self.spaces_home.layout.get().widget(id) is None {
+    return None
+  }
+  out.extend(self.open_space(space))
+  out.extend(self.dispatch(AppAction::SendDirect(asked.thread, ask_sent_with_widget_create(asked.sent, id, space, space_name), ask_key(id, asked), "")))
+  Some(out)
+}
+
+// (the send that asks for it: another each time it is asked)
+fn ask_key(id : String, asked : HomeWidgetAsk) -> String {
+  id + "-" + asked.at_ms.to_string()
+}
+
+///|
+/// The widget `id` standing on Home, one being made among them; None once it is taken off.
+pub fn AppModel::home_widget(self : AppModel, id : String) -> Option[HomeWidget] {
+  match self.standing_widget(id) {
+    Some(w) if w.removed_ms == 0L => Some(w)
+    _ => None
+  }
+}
+
+///|
+/// The widget the chat's page `content` is on Home; None where it is in the chat alone.
+pub fn AppModel::home_widget_of_page(self : AppModel, content : String) -> Option[HomeWidget] {
+  if content == "" {
+    return None
+  }
+  for w in self.spaces_home.layout.get().widgets {
+    if w.removed_ms == 0L && w.page is Some(p) && p.content_id == content {
+      return Some(w)
+    }
+  }
+  None
+}
+
+// (a widget this Home knows nothing of is open beside no conversation)
+fn AppModel::widget_tabs_kept(self : AppModel) -> Array[Effect] {
+  let gone : Array[String] = []
+  for t in self.sidebar.tabs.get() {
+    if t is SideTab::Widget(id) && self.standing_widget(id) is None {
+      gone.push(t.id())
+    }
+  }
+  if gone.length() == 0 { [] } else { self.sidebar_close(gone) }
+}
+
+///|
+/// Build an O(1) dictionary of every currently standing widget across all Spaces, plus any
+/// in-flight `making` placeholders. Ended Loops are excluded by `layout.standing`.
+pub fn standing_widgets_map(layout : HomeLayout, loops : Array[HomeLoopSource]) -> Map[String, HomeWidget] {
+  let map : Map[String, HomeWidget] = Map::new()
+  for s in layout.spaces {
+    for w in layout.standing(s.id, loops) {
+      map.set(w.id, w)
+    }
+  }
+  for w in layout.widgets {
+    if w.making() && w.removed_ms == 0L && !map.contains(w.id) {
+      map.set(w.id, w)
+    }
+  }
+  map
+}
+
+// (one Home places by itself is among a Space's widgets before it is kept)
+fn AppModel::standing_widget(self : AppModel, id : String) -> Option[HomeWidget] {
+  let layout = self.spaces_home.layout.get()
+  let loops = self.home_loop_sources()
+  let index = match self.spaces_home.standing_cache.v {
+    Some((cached_layout, cached_loops, cached_map)) if cached_layout == layout && cached_loops == loops => cached_map
+    _ => {
+      let map = standing_widgets_map(layout, loops)
+      self.spaces_home.standing_cache.v = Some((layout, loops, map))
+      map
+    }
+  }
+  index.get(id)
+}
+
+///|
+/// The message that names one of Home's own widgets.
+pub fn home_builtin_title(name : String) -> String {
+  if name == "collabs" { "home_daily_collabs" } else { "home_daily_meetings" }
+}
+
+fn AppModel::say_undo(self : AppModel, said : String, args : Array[(String, String)], e : HomeEdit) -> Unit {
+  let h = self.spaces_home
+  let n = self.ui.next()
+  h.undo.push((n, e))
+  if h.undo.length() > undo_kept {
+    let _ = h.undo.remove(0)
+  }
+  self.say("", said~, said_args=args, tone=NoticeTone::NoticeDone, actions=[("home_review_undo", AppAction::Spaces(SpacesAct::SpacesUndo(n)))], key="home-space-undo")
+}
+
+// (nothing more fits in the Space `id`: `words` its name where the reader was told one)
+fn AppModel::say_space_full(self : AppModel, id : String, words : String) -> Unit {
+  let name = match self.spaces_home.layout.get().space(id) { Some(s) if words == "" => s.name; _ => words }
+  self.say("", said="home_widget_space_full", said_args=[("space", if name == "" { "msg:nav_home" } else { name })], tone=NoticeTone::NoticeFailed, key="home-space-full")
+}
+
+// (whether the Space `id` holds all it can, said if so)
+fn AppModel::space_full(self : AppModel, id : String, words : String) -> Bool {
+  let full = self.spaces_home.ready.get() && self.home_widgets(id).length() >= home_space_widget_limit
+  if full {
+    self.say_space_full(id, words)
+  }
+  full
+}
+
+// An edit, shown now and written after; nothing before the server's layout is here.
+fn AppModel::edit_spaces(self : AppModel, e : HomeEdit) -> Array[Effect] {
+  let h = self.spaces_home
+  let was = h.layout.get()
+  if h.ready.get() { self.spaces_become(was, was.after(e)) } else { [] }
+}
+
+// (`now` shows; what the server lacks of it, beside what it was told of `was`, is written)
+fn AppModel::spaces_become(self : AppModel, was : HomeLayout, now : HomeLayout) -> Array[Effect] {
+  let h = self.spaces_home
+  if now != h.layout.get() {
+    h.layout.set(now)
+  }
+  let writes = home_writes(was, now)
+  if writes.length() == 0 {
+    return []
+  }
+  h.settled = false
+  [Effect::Spaces(SpacesFx::SpacesWrite(writes))]
+}
+
+fn AppModel::open_space(self : AppModel, id : String) -> Array[Effect] {
+  let h = self.spaces_home
+  if h.active.get() == id {
+    return []
+  }
+  h.active.set(id)
+  let key = h.layout.get().key
+  if key == "" {
+    return []
+  }
+  let lines : Array[String] = [key + "=" + id]
+  for line in self.pref(home_active_space_pref, "").split("\n") {
+    let line = line.to_string()
+    if line != "" && !line.starts_with(key + "=") && lines.length() < 32 {
+      lines.push(line)
+    }
+  }
+  self.apply_settings(SettingsAction::Do(SettingsCmd::SetPref(home_active_space_pref, lines.join("\n"))))
+}
+
+// (the Space `kept`'s reader left open here, else its first)
+fn AppModel::space_left(self : AppModel, kept : HomeLayout) -> String {
+  for line in self.pref(home_active_space_pref, "").split("\n") {
+    let line = line.to_string()
+    if line.starts_with(kept.key + "=") {
+      let id = line.slice(kept.key.length() + 1, line.length())
+      if kept.space(id) is Some(_) {
+        return id
+      }
+    }
+  }
+  kept.home().id
+}
+
+// (the page that answers a request, among those standing: come of the same message, or an agent-placed copy of the same
+// page; user-placed cards sharing `ui_ref` are never swallowed as duplicates)
+fn answer_at(widgets : Array[HomeWidget], source : String, content : String, but~ : Array[String] = []) -> Int {
+  for i, w in widgets {
+    if w.removed_ms != 0L || w.kind != HomeWidgetKind::HomePage || w.making() || but.contains(w.id) {
+      continue
+    }
+    if source != "" && w.source == source || (w.placement_owner != "user" && content != "" && w.page is Some(p) && p.content_id == content) {
+      return i
+    }
+  }
+  -1
+}
+
+// `layout` with the page `by` where `waited` stands in `shown`, in the size it stands in, and on its card; `waited` is
+// no more. One page is one widget, whichever of the two came first.
+fn AppModel::take_place(self : AppModel, layout : HomeLayout, shown : HomeLayout, waited : HomeWidget, by : String) -> HomeLayout {
+  let h = self.spaces_home
+  let faces = h.faces.get().copy()
+  faces.push((by, self.home_face(waited.id)))
+  h.faces.set(faces)
+  if h.writing.get() is Some(w) && w.about == waited.id {
+    h.put_draft(WidgetDraft::{ about: by, text: self.widget_words(waited.id), space: "" })
+    h.writing.set(Some(WidgetWriting::{ ..w, about: by }))
+    h.put_draft(WidgetDraft::{ about: waited.id, text: "", space: "" })
+  }
+  let places : Array[WidgetPlace] = []
+  for w in shown.widgets {
+    if w.stands(waited.space) && w.id != by {
+      places.push(WidgetPlace::{ id: if w.id == waited.id { by } else { w.id }, size: w.size, beside: w.beside })
+    }
+  }
+  let widgets : Array[HomeWidget] = []
+  for w in layout.widgets {
+    if w.id != waited.id {
+      widgets.push(w)
+    }
+  }
+  HomeLayout::{ ..layout, widgets }.after(HomeEdit::WidgetsArrange(waited.space, places, []))
+}
+
+// (what is known of a widget that is no more goes with it)
+fn AppModel::let_faces_go(self : AppModel, l : HomeLayout) -> Unit {
+  let h = self.spaces_home
+  let faces : Array[(String, String)] = []
+  for f in h.faces.get() {
+    if widget_at(l.widgets, f.0) >= 0 {
+      faces.push(f)
+    }
+  }
+  if faces.length() != h.faces.get().length() {
+    h.faces.set(faces)
+  }
+  let ours : Array[String] = []
+  for id in h.ours {
+    if widget_at(l.widgets, id) >= 0 {
+      ours.push(id)
+    }
+  }
+  h.ours = ours
+}
+
+// Every write is in: what the server has shows, with what is this device's alone in its place. A page Comma pinned for
+// one still being made, or for one this device had put there itself, takes its place and its card.
+fn AppModel::take_kept(self : AppModel) -> Array[Effect] {
+  let h = self.spaces_home
+  let shown = h.layout.get()
+  let next = with_making(h.kept, shown)
+  let mut now = next
+  for w in shown.widgets {
+    let ours = h.ours.contains(w.id) && w.removed_ms == 0L
+    if !w.making() && !ours {
+      continue
+    }
+    let content = match (w.page, w.asked) {
+      (Some(p), _) => p.content_id
+      (None, Some(a)) => match self.page_answering(a.thread, w.source) { Some(p) => p.content_id; None => "" }
+      _ => ""
+    }
+    let i = answer_at(h.kept.widgets, w.source, content, but=h.ours)
+    if i >= 0 {
+      now = self.take_place(now, shown, w, h.kept.widgets[i].id)
+    }
+  }
+  let out = self.spaces_become(next, now)
+  self.let_faces_go(now)
+  if now.space(h.active.get()) is None {
+    // (another device deleted it: select the next Space in prior order, else the previous, else Home)
+    let active_id = h.active.get()
+    let mut pick = now.home().id
+    let mut old_idx = -1
+    for i in 0..<shown.spaces.length() {
+      if shown.spaces[i].id == active_id {
+        old_idx = i
+        break
+      }
+    }
+    if old_idx >= 0 {
+      let mut found = false
+      for i in (old_idx + 1)..<shown.spaces.length() {
+        if now.space(shown.spaces[i].id) is Some(s) {
+          pick = s.id
+          found = true
+          break
+        }
+      }
+      if !found {
+        let mut i = old_idx - 1
+        while i >= 0 {
+          if now.space(shown.spaces[i].id) is Some(s) {
+            pick = s.id
+            break
+          }
+          i -= 1
+        }
+      }
+    }
+    out.extend(self.open_space(pick))
+  }
+  out.extend(self.widget_tabs_kept())
+  out
+}
+
+///|
+/// How the widgets being made stand with the chats they were asked in now: which message asked for each, whether it
+/// could be sent, whether too long has passed, and the page answered with where Comma did not pin it itself. One that
+/// waits for an app was not sent, so nothing answers it.
+fn AppModel::follow_asks(self : AppModel) -> Array[Effect] {
+  signals::untracked(fn() {
+    let h = self.spaces_home
+    let out : Array[Effect] = []
+    let mut asks = false
+    for w in h.layout.get().widgets {
+      let asked = match w.asked {
+        Some(a) if w.making() => a
+        _ => continue
+      }
+      asks = true
+      let key = ask_key(w.id, asked)
+      let mut source = w.source
+      for r in self.sent_rows_of(asked.thread) {
+        if r.1 == key && r.0 != key {
+          source = r.0
+        }
+      }
+      let now = h.layout.get()
+      let i = widget_at(now.widgets, w.id)
+      if i < 0 {
+        continue
+      }
+      if source != w.source {
+        h.layout.set(with_widget(now, i, HomeWidget::{ ..now.widgets[i], source }))
+      }
+      let (answers, derived_tasks) = self.answers_and_tasks(asked.thread, source)
+      let page = page_from_messages(answers)
+      let content = match page { Some(p) => p.content_id; None => "" }
+      // (it may be on Home before its request's own id was known, or by the chat's own button)
+      if answer_at(h.kept.widgets, source, content) >= 0 {
+        if h.settled {
+          out.extend(self.take_kept())
+        }
+        continue
+      }
+      let was = h.layout.get()
+      let by = answer_at(was.widgets, source, content)
+      if by >= 0 {
+        out.extend(self.spaces_become(was, self.take_place(was, was, was.widgets[i], was.widgets[by].id)))
+        continue
+      }
+      match page {
+        // (once Comma has ended its reply, or takes too long to: it pins the page itself before)
+        Some(page) => {
+          if !self.replying(asked.thread) || now_of(self) - asked.at_ms >= ask_limit_ms {
+            h.ours.push(w.id)
+            out.extend(self.edit_spaces(HomeEdit::WidgetMade(w.id, UiWidget::{ ..page, id: "ui:" + w.id, state_key: w.id })))
+          }
+          continue
+        }
+        None => ()
+      }
+      let replying_now = self.replying(asked.thread)
+      if replying_now {
+        h.saw_replying.set(w.id, true)
+      }
+      let turn_ended = source != "" && (answers.length() > 0 || h.saw_replying.contains(w.id)) && !replying_now && !self.any_task_running(derived_tasks)
+      if !asked.failed && (self.direct_send_state(key) is Some((2, _)) || turn_ended || now_of(self) - asked.at_ms >= ask_limit_ms) {
+        h.saw_replying.remove(w.id)
+        out.extend(self.edit_spaces(HomeEdit::WidgetAsked(w.id, true, now_of(self))))
+      }
+    }
+    if asks {
+      out.extend(self.keep_asked())
+    }
+    out.extend(self.keep_writing())
+    out
+  })
+}
+
+// (Comma is at a reply in `thread`: one is waited for, or someone in it works and waits on nothing)
+fn AppModel::replying(self : AppModel, thread : String) -> Bool {
+  let works = fn(p : ParticipantStatusFeed) -> Bool { p.state == "active" && !p.waiting }
+  for l in self.more.chat_live.get() {
+    if l.thread == thread {
+      if l.reply == ReplyWait::Awaited || l.reply == ReplyWait::AwaitedHere {
+        return true
+      }
+      if l.status is Some(p) && works(p) {
+        return true
+      }
+    }
+  }
+  for l in self.more.task_lines.get() {
+    if l.thread == thread && l.people is Some(people) {
+      for p in people {
+        if works(p.status) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn AppModel::any_task_running(self : AppModel, task_ids : Array[String]) -> Bool {
+  if task_ids.length() == 0 {
+    return false
+  }
+  let all = self.tasks.get()
+  for tid in task_ids {
+    if find_task(all, tid) is Some(t) && t.state == TaskState::InProgress {
+      return true
+    }
+    if self.replying(tid) {
+      return true
+    }
+  }
+  false
+}
+
+// The messages of `thread` that answer `source` (and any delegated Worker Task ids created in those answers):
+// direct replies, subsequent messages in a Task thread, and any later message whose `UiWidget.origin_task_id` matches a
+// delegated Worker Task (plus messages in those delegated tasks' own threads).
+fn AppModel::answers_and_tasks(self : AppModel, thread : String, source : String) -> (Array[Message], Array[String]) {
+  let out : Array[Message] = []
+  let task_ids : Array[String] = []
+  if source == "" {
+    return (out, task_ids)
+  }
+  let replies : Map[String, Bool] = Map::new()
+  for l in self.more.chat_replies.get() {
+    if l.reply_to == source || l.thread_root == source {
+      replies.set(l.message, true)
+    }
+  }
+  let tasks : Map[String, Bool] = Map::new()
+  let mut after = false
+  for m in self.thread_messages(thread) {
+    let direct = replies.contains(m.id) || (after && m.from != "")
+    if direct {
+      for p in m.parts {
+        if p is Part::TaskCard(tid) && tid != "" && !tasks.contains(tid) {
+          tasks.set(tid, true)
+          task_ids.push(tid)
+        }
+      }
+      out.push(m)
+    } else if m.from != "" && task_ids.length() > 0 {
+      let mut from_worker = false
+      for p in m.parts {
+        if p is Part::Card(Card::UiWidget(page)) && page.origin_task_id != "" && tasks.contains(page.origin_task_id) {
+          from_worker = true
+          break
+        }
+      }
+      if from_worker {
+        out.push(m)
+      }
+    }
+    after = after || (thread != "home" && m.id == source)
+  }
+  for tid in task_ids {
+    if tid != thread {
+      for m in self.thread_messages(tid) {
+        if m.from != "" {
+          out.push(m)
+        }
+      }
+    }
+  }
+  (out, task_ids)
+}
+
+fn AppModel::answers_to(self : AppModel, thread : String, source : String) -> Array[Message] {
+  self.answers_and_tasks(thread, source).0
+}
+
+fn page_from_messages(messages : Array[Message]) -> Option[UiWidget] {
+  for m in messages {
+    for p in m.parts {
+      match p {
+        Part::Card(Card::UiWidget(page)) => return Some(page)
+        _ => ()
+      }
+    }
+  }
+  None
+}
+
+// (the page in the first of them that has one)
+fn AppModel::page_answering(self : AppModel, thread : String, source : String) -> Option[UiWidget] {
+  page_from_messages(self.answers_to(thread, source))
+}
+
+///|
+/// Whether the chat message `message` answers a request of a widget still being made: its page goes to Home by itself.
+pub fn AppModel::home_awaits(self : AppModel, message : String) -> Bool {
+  for w in self.spaces_home.layout.get().widgets {
+    if w.making() && w.asked is Some(a) {
+      for m in self.answers_to(a.thread, w.source) {
+        if m.id == message {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Whether `message` belongs to a Home Widget request turn (either still awaited by a making widget,
+/// or already materialized onto a Home widget via `source` / `page.message_id`).
+pub fn AppModel::home_widget_turn(self : AppModel, message : String) -> Bool {
+  if message == "" {
+    return false
+  }
+  if self.home_awaits(message) {
+    return true
+  }
+  let replies = self.more.chat_replies.get()
+  let mut reply_to = ""
+  let mut thread_root = ""
+  for r in replies {
+    if r.message == message {
+      reply_to = r.reply_to
+      thread_root = r.thread_root
+      break
+    }
+  }
+  for w in self.spaces_home.layout.get().widgets {
+    if w.removed_ms == 0L {
+      if w.source != "" && (w.source == message || w.source == reply_to || w.source == thread_root) {
+        return true
+      }
+      match w.page {
+        Some(p) if p.message_id == message => return true
+        _ => ()
+      }
+    }
+  }
+  false
+}

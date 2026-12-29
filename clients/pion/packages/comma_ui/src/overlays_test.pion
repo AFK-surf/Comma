@@ -101,7 +101,7 @@ test "context menu: opened under a box it stands xs under it, level with its sta
     })
   })
   let (ax, ay, _, _) = rect_of(t, view::Role::Region, "Message")
-  cm.open_under((40.0, 30.0, 120.0, 22.0))
+  cm.open_under(fn() { (40.0, 30.0, 120.0, 22.0) })
   t.run_shown(400.0)
   let (mx, my, mw, _) = rect_of(t, view::Role::Menu, "Task")
   debug_assert((mx - (ax + 40.0)).abs() < 1.0 && (my - (ay + 52.0 + comma_tokens::space_xs)).abs() < 1.0 && (mw - tw(60.0)).abs() < 1.0, "bottom start of its box, w-60: \{mx},\{my} \{mw}")
@@ -770,5 +770,33 @@ test "menu headings: one of its own starts a section though the one before says 
   let said : Array[String] = []
   for d in t.drawn() { if d.words != "" { said.push(d.words) } }
   debug_assert(said == ["Mac", "A", "B", "Mac", "C", "PC", "D"], said.join("|"))
+  t.dispose()
+}
+
+test "veil: over what is there while it is asked for, a press on it told, and gone once it has faded" {
+  let veil = Veil::new()
+  let open = signals::signal(false)
+  let pressed = ui::ref_new(0)
+  let t = layered(fn(p : view::View, _layer : Layer) {
+    let _ = p.box(fn(room : view::View) -> Unit {
+      let _ = room.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).says(view::Live::Is(Some(view::said(view::Role::Region, label="Room"))))
+      veil.node(room, fn() { open.get() }, press=(fn() { "Leave" }, fn() { pressed.v += 1; cause(fn() { open.set(false) }) }))
+    })
+  })
+  let none = t.drawn_glass().length()
+  debug_assert(!veil.up(), "none yet")
+  cause(fn() { open.set(true) })
+  t.frame()
+  let mut laid = 0
+  for _i in 0..<60 {
+    t.frame(ms=1000.0 / 240.0)
+    laid += t.frame_perf().tree_laid
+  }
+  debug_assert(laid == 0 && veil.up() && t.drawn_glass().length() == none + 1, "one, \{laid} laid on its way")
+  t.click(view::Role::Button, label="Leave")
+  t.frame()
+  debug_assert(pressed.v == 1 && veil.up(), "told, and there till it has faded")
+  t.run_for(600.0)
+  debug_assert(!veil.up() && t.drawn_glass().length() == none, "gone")
   t.dispose()
 }

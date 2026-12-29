@@ -1,0 +1,82 @@
+// The dots under a Space's colours: quiet and even with none, swollen and dyed round one, never into one another however
+// many there are; and what a few of them are to the digit, as the web's tests hold them too (spaceThemeDots.test.ts).
+
+import "comma_app_state"
+
+fn stp_dots(places : Array[(Double, Double)], strength : Double, dark~ : Bool = false, lift~ : Double = 0.0) -> Array[LitDot] {
+  let lights : Array[DotLight] = []
+  for at in places {
+    let (x, y) = wheel_to_field(at)
+    lights.push(dot_light(x, y, comma_app_state::wheel_color_at(at.0, at.1), strength, lift~))
+  }
+  lit_dots(lights, dark)
+}
+
+test "space theme dots: with no colour they are eleven by eleven, quiet, a ring in the middle of the field" {
+  let dots = stp_dots([], 1.0)
+  debug_assert(dots.length() == 121, "\{dots.length()}")
+  for i in 0..<dots.length() {
+    let d = dots[i]
+    let (row, col) = (i / 11, i % 11)
+    debug_assert(d.share == 0.0, "dot \{i} is dyed \{d.share}")
+    debug_assert(d.ring == (i == 60), "dot \{i}")
+    let want = if i == 60 { 3.0 } else if row == 5 || col == 5 { 2.0 } else { 1.4 }
+    debug_assert(d.r == want, "dot \{i}: \{d.r}")
+  }
+  debug_assert(dots[60].x == field_w / 2.0 && dots[60].y == field_h / 2.0, "the ring is in the middle")
+}
+
+test "space theme dots: the nearer a colour the bigger and the more of it, and more so the stronger and in the hand" {
+  // (on the row of the middle, from the colour out to the left edge)
+  let at = [(0.5 + 48.0 / 192.0, 0.5)]
+  let dots = stp_dots(at, 0.5)
+  for col in 1..=7 {
+    let (far, near) = (dots[55 + col - 1], dots[55 + col])
+    if !far.ring && !near.ring {
+      debug_assert(near.r > far.r && near.share >= far.share, "column \{col}: \{far.r} then \{near.r}")
+    }
+  }
+  let near = 55 + 7
+  debug_assert(stp_dots(at, 1.0)[near].r > dots[near].r && dots[near].r > stp_dots(at, 0.0)[near].r, "stronger is bigger")
+  debug_assert(stp_dots(at, 0.5, lift=1.0)[near].r > dots[near].r, "in the hand is bigger")
+  debug_assert(dots[0].share < 0.01 && stp_near(dots[0].r, dot_rest, 0.05), "the far corner stays quiet")
+}
+
+test "space theme dots: no two run into one another, with three colours in one place at full strength" {
+  for i in 0..<11 {
+    for j in 0..<11 {
+      let at = (0.25 + 0.05 * i.to_double(), 0.25 + 0.05 * j.to_double())
+      let dots = stp_dots([at, at, at], 1.0, lift=1.0)
+      for k in 0..<dots.length() {
+        // (half the step down, less a half for the air between two)
+        debug_assert(dots[k].r <= dot_step_y / 2.0 - 0.4, "dot \{k} at \{i}, \{j}: \{dots[k].r}")
+      }
+    }
+  }
+}
+
+test "space theme dots: how big, how much dyed and in what, the same as the web's" {
+  let themes = [
+    [comma_app_state::wheel_place(0.3, 0.6)],
+    [comma_app_state::wheel_place(0.3, 0.6), comma_app_state::wheel_place(2.394395, 0.6), comma_app_state::wheel_place(4.48879, 0.6)],
+    [(0.5, 0.5), (0.6, 0.45)],
+  ]
+  // (whose colours, the strength, dark, the dot; its radius, its colour, and how much of that)
+  let want = [
+    (0, 0.4, true, 38, 2.081, 0xE28B68FFL, 0.042),
+    (0, 0.4, true, 62, 5.3118, 0xE28B68FFL, 0.8986),
+    (0, 0.4, true, 73, 5.7983, 0xE28B68FFL, 0.9538),
+    (1, 0.4, false, 38, 5.1793, 0x9D88E3FFL, 0.8855),
+    (1, 0.4, false, 62, 5.3588, 0xDF8968FFL, 0.903),
+    (1, 0.4, false, 73, 5.8253, 0xE08965FFL, 0.9551),
+    (2, 1.0, true, 38, 5.6411, 0xEABACEFFL, 0.9264),
+    (2, 1.0, true, 62, 5.7558, 0xF1B3CEFFL, 0.9345),
+    (2, 1.0, true, 73, 3.9984, 0xEFB5CEFFL, 0.7822),
+  ]
+  for w in want {
+    let d = stp_dots(themes[w.0], w.1, dark=w.2)[w.3]
+    debug_assert(stp_near(d.r, w.4, 0.0001), "dot \{w.3} of \{w.0} is \{d.r}, not \{w.4}")
+    debug_assert(d.tint == w.5, "dot \{w.3} of \{w.0} is dyed \{d.tint}, not \{w.5}")
+    debug_assert(stp_near(d.share, w.6, 0.0001), "dot \{w.3} of \{w.0} is dyed \{d.share}, not \{w.6}")
+  }
+}

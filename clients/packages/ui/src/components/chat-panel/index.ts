@@ -41,10 +41,10 @@ export type {
   MediaVolumeControlProps,
 } from "./MediaVolumeControl";
 export {
-  ChatPanelVideoPictureInPictureProvider,
-  ChatPanelVideoSurfaceProvider,
-} from "./ChatPanelVideoPictureInPicture";
-export type { ChatPanelVideoSurface } from "./ChatPanelVideoPictureInPicture";
+  ChatPanelPictureInPictureProvider,
+  ChatPanelMediaSurfaceProvider,
+} from "./ChatPanelPictureInPicture";
+export type { ChatPanelMediaSurface } from "./ChatPanelPictureInPicture";
 export {
   ChatPanelFileApplicationItems,
   ChatPanelFileOpenInMenu,

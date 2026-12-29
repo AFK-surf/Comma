@@ -80,10 +80,32 @@ pub fn AppModel::router_expanded(self : AppModel) -> Bool {
 }
 
 ///|
+/// Records a macOS menu bar chat panel tree mounting (`true`) or disposing (`false`);
+/// when none stands, the model and bridge skip panel-only bookkeeping.
+pub fn AppModel::tray_chat_mounted(self : AppModel, on : Bool) -> Unit {
+  let n = self.ui.tray_chat_trees.v
+  self.ui.tray_chat_trees.v = if on { n + 1 } else if n > 0 { n - 1 } else { 0 }
+}
+
+///|
+/// Whether at least one macOS menu bar chat panel tree stands on this model.
+pub fn AppModel::tray_chat_here(self : AppModel) -> Bool {
+  self.ui.tray_chat_trees.v > 0
+}
+
+///|
+/// Whether the macOS menu bar chat panel is open, expanded and the key window.
+pub fn AppModel::tray_chat_front(self : AppModel) -> Bool {
+  self.floating_router_on() && self.ui.tray_chat_front.get()
+}
+
+///|
 /// Whether Router Chat is in front of the person now, so its unread replies are read:
-/// either on Home (embedded center column) or in the open floating window on another route, with Settings closed.
+/// either on Home (embedded center column), in the open floating window on another route with Settings closed,
+/// or in the macOS menu bar chat panel while it is open, expanded and the key window.
 pub fn AppModel::router_chat_shown(self : AppModel) -> Bool {
-  self.settings.get() == None && (self.route.get() == Route::Home || self.router_open())
+  (self.settings.get() == None && (self.route.get() == Route::Home || self.router_open())) ||
+  self.tray_chat_front()
 }
 
 ///|

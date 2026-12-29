@@ -527,3 +527,117 @@ fn windows_pion_routes_drain_and_crash_fallback() {
         "fallback Node pid {node_pid} did not record stop command:\n{fake_log}"
     );
 }
+
+impl WinStation {
+    /// A release that has the Pion station and no Node: no station/main.js, and no engine asked for.
+    fn without_node(name: &str) -> Self {
+        let station = Self::new(name);
+        std::fs::remove_file(station.app.join("station/main.js")).unwrap();
+        std::fs::write(station.data.join("config.json"), r#"{"http":{"port":0}}"#).unwrap();
+        station
+    }
+}
+
+/// The pid of the `nth` station that has taken over, as the launcher logged it.
+fn taken_over(station: &WinStation, nth: usize) -> Option<u32> {
+    station.launcher_log().lines().filter_map(|l| l.strip_suffix(" has taken over")?.split_whitespace().last()?.parse().ok()).nth(nth)
+}
+
+#[test]
+#[ignore = "requires E1_BIN"]
+fn windows_pion_alone_in_the_release_serves_and_is_started_again() {
+    let mut station = WinStation::without_node("alone");
+    station.start();
+    assert_eq!(station.up()["version"], "0.1.0");
+    // Killed three times within the breaker's window: with no Node to switch to, Pion serves again each time.
+    for crash in 0..4 {
+        let pid = station.until("Pion took over", |s| taken_over(s, crash));
+        assert!(station.http("GET", "/healthz", "Host: localhost").starts_with("HTTP/1.1 200"));
+        if crash < 3 {
+            let kill = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status().unwrap();
+            assert!(kill.success(), "taskkill failed for pid {pid}");
+        }
+    }
+    assert!(station.file(BREAKER).is_none(), "no breaker: there is no Node to switch to");
+    let status = station.stop();
+    assert!(status.success(), "expected exit 0, got {status}\n{}", station.launcher_log());
+}
+
+#[test]
+#[ignore = "requires E1_BIN"]
+fn windows_pion_alone_in_the_release_routes_cli_commands() {
+    let station = WinStation::without_node("commands");
+    // The launcher where a release has it: without --app, the release is found above it.
+    let installed = station.app.join("mesh/target/release/comma-station.exe");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::copy(BUILT, &installed).unwrap();
+    // Missing Node path: any accidental Node dispatch fails loudly with exit 1.
+    let missing_node = station.dir.join("missing-node.exe");
+    let run_cli = |launcher: &Path, app: Option<&PathBuf>, extra: &[&str]| {
+        let mut command = Command::new(launcher);
+        command
+            .env("HOME", &station.dir)
+            .env("USERPROFILE", &station.dir)
+            .env("COMMA_STATION_NODE", &missing_node)
+            .env_remove("COMMA_STATION_DATA")
+            .env_remove("EMBER_DATA")
+            .env_remove("COMMA_STATION_CONFIG")
+            .env_remove("EMBER_CONFIG")
+            .env_remove("COMMA_STATION_ENGINE")
+            .env_remove("COMMA_STATION_PION")
+            .env_remove("COMMA_STATION_ENGINE_STRICT")
+            .args(extra)
+            .arg("--data")
+            .arg(&station.data);
+        if let Some(app) = app {
+            command.arg("--app").arg(app);
+        }
+        command.stdin(Stdio::null()).output().unwrap()
+    };
+
+    // 1. Real comma-station-pion.exe advertises all 6 commands and executes read-only CLI commands directly.
+    for (launcher, app) in [(Path::new(BUILT), Some(&station.app)), (installed.as_path(), None)] {
+        let out = run_cli(launcher, app, &["status", "--json"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "status failed: stdout={stdout} stderr={stderr}");
+        let status: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid status json: {e}\n{stdout}"));
+        assert_eq!(status["running"], false, "{status}");
+        assert_eq!(status["enrolled"], false, "{status}");
+        assert_eq!(status["channel"], "stable", "{status}");
+
+        let out = run_cli(launcher, app, &["id"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "id failed: stdout={stdout} stderr={stderr}");
+        assert!(!stdout.trim().is_empty(), "id stdout must be non-empty");
+
+        let out = run_cli(launcher, app, &["channel"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "channel failed: stdout={stdout} stderr={stderr}");
+        assert_eq!(stdout.trim(), "stable", "unexpected channel output: {stdout:?}");
+
+        // `enroll` without required arguments reaches Pion's CLI handler (usage error, not launcher's `not available`).
+        let out = run_cli(launcher, app, &["enroll"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "enroll with no args should fail");
+        assert!(
+            !stderr.starts_with("comma-station enroll: not available"),
+            "enroll should reach Pion instead of launcher fallback rejection: {stderr}"
+        );
+    }
+
+    // 2. When the Pion binary in a pion-only release is unusable (probe fails), all 6 commands exit 2 with
+    // `comma-station <cmd>: not available` and never look for Node.
+    std::fs::write(station.app.join("station/comma-station-pion.exe"), b"not-a-valid-pe-binary").unwrap();
+    for name in ["enroll", "status", "id", "channel", "comma-client", "computer-use"] {
+        for (launcher, app) in [(Path::new(BUILT), Some(&station.app)), (installed.as_path(), None)] {
+            let out = run_cli(launcher, app, &[name]);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{name}: {said}");
+            assert!(out.stdout.is_empty(), "{name}");
+            assert!(said.starts_with(&format!("comma-station {name}: not available")) && said.contains("Pion"), "{said}");
+        }
+    }
+}

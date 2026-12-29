@@ -580,6 +580,28 @@ export function buildReviewExecutePrompt(
 }
 
 /**
+ * What a card's main button asks of Comma, where that is more than its title or
+ * the words it already shows; its address stands in the card's header.
+ */
+export function reviewPromptBeyondTitle(item: HomeReviewItem): string {
+  if (
+    item.brief ||
+    item.body.kind !== "task_action" ||
+    item.primaryAction.kind !== "start_task"
+  )
+    return "";
+  const prompt = cleanRecommendationText(item.primaryAction.prompt, item.title);
+  const bare = prompt
+    .replace(/^(?:please )?(?:help me (?:with|handle)|请?帮我处理)\s*[:：]?\s*/i, "")
+    .replace(/\s*[(（][^()（）]*[)）]$/, "");
+  const said = [item.title, item.body.summary ?? ""].map(normalizeComparable);
+  return said.includes(normalizeComparable(prompt)) ||
+    said.includes(normalizeComparable(bare))
+    ? ""
+    : prompt;
+}
+
+/**
  * Extracts structured diff rows when a Worker message contains lines like
  * `Field: Old -> New` or `Field: Old → New`.
  */

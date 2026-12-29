@@ -1,0 +1,130 @@
+// Default CJK companion face: macOS PingFang SC with +25 weight offset so Comma's 450 regular weight resolves to
+// PingFang SC Medium (500), matching Electron/Chromium CSS font matching, while yielding to user-chosen font families.
+
+import "comma_tokens"
+import "hostapi"
+import "ui"
+import "view"
+
+test "apply_default_cjk_face routes CJK runs to PingFang SC with +25 weight offset when installed" {
+  let prev_back = app_face_back.v
+  let prev_fam = font_family_said.v
+  let shaped : Array[(String, Int, Int)] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = text_node(root, fn() { "Hello 中文测试" }, role=comma_tokens::type_small, weight=comma_tokens::weight_regular)
+  }, w=400.0, h=120.0, theme=ui_theme, platform=0, begun=fn() {
+    let h = hostapi::host()
+    h.face_add_family = fn(face : Int, family : String) -> Bool {
+      face == hostapi::face_ui_cjk && family == "PingFang SC"
+    }
+    let orig_shape = h.shape
+    h.shape = fn(s, size, weight, style, out) {
+      let face = (style >> 8) & 31
+      shaped.push((s, face, weight))
+      orig_shape(s, size, weight, style, out)
+    }
+    debug_assert(apply_default_cjk_face(), "PingFang SC companion bound")
+    debug_assert(ui::face_given(hostapi::face_ui_cjk), "face_ui_cjk marked given")
+  })
+  let mut saw_cjk = false
+  let mut saw_latin = false
+  for item in shaped {
+    if item.0.contains("中文") {
+      saw_cjk = true
+      debug_assert(item.1 == hostapi::face_ui_cjk, "CJK run uses face_ui_cjk, got \{item.1}")
+      debug_assert(item.2 == comma_tokens::weight_regular + 25, "CJK run weight is 475, got \{item.2}")
+    } else if item.0.contains("Hello") {
+      saw_latin = true
+      debug_assert(item.1 == 0, "Latin run stays in default face_ui, got \{item.1}")
+      debug_assert(item.2 == comma_tokens::weight_regular, "Latin run stays at 450, got \{item.2}")
+    }
+  }
+  debug_assert(saw_cjk && saw_latin, "both CJK and Latin runs shaped")
+  t.dispose()
+  app_face_back.v = prev_back
+  font_family_said.v = prev_fam
+}
+
+test "apply_default_cjk_face returns false and leaves CJK on default face when PingFang SC is absent" {
+  let prev_back = app_face_back.v
+  let prev_fam = font_family_said.v
+  let shaped : Array[(String, Int, Int)] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = text_node(root, fn() { "中文测试" }, role=comma_tokens::type_small, weight=comma_tokens::weight_regular)
+  }, w=400.0, h=120.0, theme=ui_theme, platform=0, begun=fn() {
+    let h = hostapi::host()
+    h.face_add_family = fn(_face : Int, _family : String) -> Bool { false }
+    let orig_shape = h.shape
+    h.shape = fn(s, size, weight, style, out) {
+      shaped.push((s, (style >> 8) & 31, weight))
+      orig_shape(s, size, weight, style, out)
+    }
+    debug_assert(!apply_default_cjk_face(), "absent PingFang SC returns false")
+  })
+  let mut saw_cjk = false
+  for item in shaped {
+    if item.0.contains("中文") {
+      saw_cjk = true
+      debug_assert(item.1 == 0, "CJK stays on default face when PingFang SC absent, got \{item.1}")
+      debug_assert(item.2 == comma_tokens::weight_regular, "weight unchanged at 450, got \{item.2}")
+    }
+  }
+  debug_assert(saw_cjk, "CJK run shaped")
+  t.dispose()
+  app_face_back.v = prev_back
+  font_family_said.v = prev_fam
+}
+
+test "set_font_family yields CJK companion to user-chosen font and restores it on default" {
+  let prev_back = app_face_back.v
+  let prev_fam = font_family_said.v
+  let shaped : Array[(String, Int, Int)] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = text_node(root, fn() { "中文测试" }, role=comma_tokens::type_small, weight=comma_tokens::weight_regular)
+  }, w=400.0, h=120.0, theme=ui_theme, platform=0, begun=fn() {
+    let h = hostapi::host()
+    h.face_add_family = fn(_face : Int, family : String) -> Bool {
+      family == "PingFang SC" || family == "Songti SC"
+    }
+    let orig_shape = h.shape
+    h.shape = fn(s, size, weight, style, out) {
+      shaped.push((s, (style >> 8) & 31, weight))
+      orig_shape(s, size, weight, style, out)
+    }
+    font_family_said.v = ""
+    keep_app_face(fn() {
+      ui::face_clear(hostapi::face_ui)
+      let _ = apply_default_cjk_face()
+    })
+    let _ = apply_default_cjk_face()
+  })
+  // Switch to custom family -> CJK companion must be cleared so Songti SC renders CJK.
+  shaped.clear()
+  set_font_family("Songti SC")
+  t.frame()
+  let mut saw_custom = false
+  for item in shaped {
+    if item.0.contains("中文") {
+      saw_custom = true
+      debug_assert(item.1 == 0, "custom font family renders CJK without PingFang companion, got \{item.1}")
+      debug_assert(item.2 == comma_tokens::weight_regular, "custom font keeps 450 weight, got \{item.2}")
+    }
+  }
+  debug_assert(saw_custom, "custom family shaped CJK")
+  // Reset to default -> keep_app_face restores PingFang SC companion.
+  shaped.clear()
+  set_font_family("")
+  t.frame()
+  let mut saw_restored = false
+  for item in shaped {
+    if item.0.contains("中文") {
+      saw_restored = true
+      debug_assert(item.1 == hostapi::face_ui_cjk, "default restored PingFang SC companion, got \{item.1}")
+      debug_assert(item.2 == comma_tokens::weight_regular + 25, "restored weight is 475, got \{item.2}")
+    }
+  }
+  debug_assert(saw_restored, "restored default shaped CJK")
+  t.dispose()
+  app_face_back.v = prev_back
+  font_family_said.v = prev_fam
+}

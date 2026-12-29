@@ -184,41 +184,6 @@ test "floating router: Home embeds Router Chat in two-column layout with no floa
   t.dispose()
 }
 
-test "home desk: two columns at 1440 (greeting + Router Chat); the day's meetings and the Tasks running" {
-  let tasks = [
-    comma_app_state::TaskItem::{ id: "t-run-1", title: "Draft the release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Writing the highlights" },
-    comma_app_state::TaskItem::{ id: "t-run-2", title: "Book the venue", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" },
-    comma_app_state::TaskItem::{ id: "t-rev", title: "Smoke review", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
-  ]
-  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
-  let t = fr_page(m)
-  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
-    ..comma_app_state::routine_detail_none,
-    app_id: "googlecalendar",
-    source_name: "Google Calendar",
-    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
-  })
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
-  t.run_for(400.0)
-  debug_assert(fr_shows(t, "Wed, Jul 3") && fr_shows(t, "Good morning, Lin.") && fr_shows(t, "1 item to decide"), "the greeting: " + fr_words(t).join(" | "))
-  let (_mx, my, _mw, _mh) = fr_at(t, msg("home_daily_sources_add"))
-  debug_assert(my > 700.0, "footer action pinned to column bottom at 1440x900: y=\{my}")
-  debug_assert(fr_shows(t, "15:00") && fr_shows(t, msg("home_daily_meetings")), "the meeting at 15:00")
-  let (_x1, y1, _w1, _h1) = fr_at(t, "Draft the release notes")
-  let (_x2, y2, _w2, _h2) = fr_at(t, "Book the venue")
-  let (rx, _ry, _rw, _rh) = fr_at(t, "Smoke review")
-  let (gx0, _gy0, gw0, _gh0) = t.get(view::Role::Group, label=msg("home_greet_panel")).rect
-  debug_assert(y1 < y2 && fr_shows(t, "Writing the highlights") && rx > gx0 + gw0 && fr_composer(t), "running Tasks in order; NeedsReview task stays in Router dock")
-  t.tap_text("Book the venue")
-  t.run_for(300.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-run-2")), "the Task opened")
-  t.dispose()
-  let m2 = comma_app_state::AppModel::new(tasks~, w=820.0 + comma_app_state::left_rail_width + 4.0, h=900.0)
-  let t2 = fr_page(m2, w=820.0 + comma_app_state::left_rail_width + 4.0)
-  debug_assert(fr_shows(t2, msg("home_daily_meetings")) && fr_composer(t2) && hb_times(fr_words(t2), "To decide") == 1, "narrow route keeps greeting + Router Chat")
-  t2.dispose()
-}
-
 test "home desk: times said in words, the date line, the greeting's hour" {
   debug_assert(clock_in_text("Sync at 3:30 PM") == Some(("15:30", 930)), "12-hour")
   debug_assert(clock_in_text("standup 9am") == Some(("09:00", 540)), "am")
@@ -371,29 +336,6 @@ test "auditR3Delta invalid leading zero restores reference geometry" {
   t.dispose()
 }
 
-test "meetingR3 first Team meeting arrives after Home mounted" {
-  let tasks = [
-    comma_app_state::TaskItem::{ id: "t-run-1", title: "Draft the release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Writing the highlights" },
-    comma_app_state::TaskItem::{ id: "t-run-2", title: "Book the venue", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 60000L, report: "" },
-    comma_app_state::TaskItem::{ id: "t-rev", title: "Smoke review", state: comma_app_state::TaskState::NeedsReview, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
-  ]
-  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
-  m.workspace_team.set(true)
-  let t = fr_page(m)
-  debug_assert(!fr_shows(t, "Design review at 3pm"), "initially no meeting")
-  debug_assert(fr_shows(t, "Draft the release notes"), "day list mounted")
-  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
-    ..comma_app_state::routine_detail_none,
-    app_id: "googlecalendar",
-    source_name: "Google Calendar",
-    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
-  })
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
-  t.run_for(400.0)
-  debug_assert(fr_shows(t, msg("home_daily_meetings")) && fr_shows(t, "15:00"), "NEW_TEAM_MEETING_NOT_SHOWN")
-  t.dispose()
-}
-
 test "home desk greeting subtitle uses singular for one item and plural for multiple" {
   let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
   m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
@@ -507,161 +449,6 @@ test "floating Router opened by hand on a turn this device sent before keeps to 
   t.dispose()
 }
 
-test "home desk: scheduled and loop tasks show under In progress and the entire connected apps footer opens Plugins" {
-  let tasks = [
-    comma_app_state::TaskItem::{ id: "t-run", title: "Ship release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Drafting summary" },
-    comma_app_state::TaskItem::{ id: "t-loop-cron", title: "Morning PR triage digest", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" },
-    comma_app_state::TaskItem::{ id: "t-loop-watch", title: "Watch crash alerts", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
-    comma_app_state::TaskItem::{ id: "t-loop-paused", title: "Weekly billing check", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 500L, report: "" },
-  ]
-  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
-    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-cron"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * 1-5", "UTC"), next_run_ms: 0L }) },
-    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-watch"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Events("On new GitHub issues"), next_run_ms: 0L }) },
-    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-paused"), repeats: Some(comma_app_state::TaskLoop::{ state: "paused", reason: "waiting", cadence: comma_app_state::LoopCadence::EveryMinutes(60), next_run_ms: 0L }) },
-  ]))))
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..m.recommendations.get(), sources: [comma_app_state::RoutineSource::named("GitHub"), comma_app_state::RoutineSource::named("Gmail"), comma_app_state::RoutineSource::named("Google Calendar")] }))
-  let t = fr_page(m)
-  t.run_for(400.0)
-  debug_assert(fr_shows(t, msg("home_daily_loops")), "Scheduled & Loops heading shown: " + fr_words(t).join(" | "))
-  let (_tx, ty, _tw, _th) = fr_at(t, msg("home_daily_todos"))
-  let (_lx, ly, _lw, _lh) = fr_at(t, msg("home_daily_loops"))
-  debug_assert(ly > ty, "Scheduled & Loops sits below In progress: \{ty} < \{ly}")
-  let (_x1, y1, _w1, _h1) = fr_at(t, "Watch crash alerts")
-  let (_x2, y2, _w2, _h2) = fr_at(t, "Weekly billing check")
-  let (_x3, y3, _w3, _h3) = fr_at(t, "Morning PR triage digest")
-  debug_assert(y1 < y2 && y2 < y3, "loops ordered newest first: \{y1}, \{y2}, \{y3}")
-  debug_assert(fr_shows(t, "On new GitHub issues") && fr_shows(t, msg("task_loop_paused_waiting")) && fr_shows(t, "Every weekday at 9:00 AM"), "loop cadence and stop meta shown: " + fr_words(t).join(" | "))
-  // (tapping a loop row opens that task)
-  t.tap_text("Morning PR triage digest")
-  t.run_for(300.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-loop-cron")), "loop row opens task")
-  // (go back home and verify the entire footer bar including the left logo area is one clickable button)
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  t.run_for(300.0)
-  let footer_btn = t.get(view::Role::Button, label=msg("home_daily_sources_manage"))
-  let (fx, fy, fw, fh) = footer_btn.rect
-  debug_assert(fw > 240.0, "footer button spans the entire column width, not just Manage: w=\{fw}")
-  // (tap near the left edge over the provider logos, far left of the Manage text)
-  t.tap(fx + 18.0, fy + fh / 2.0)
-  t.run_for(300.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins), "tapping the left logo area of the footer opens Plugins")
-  t.dispose()
-}
-
-test "home desk: two-column overflow scrolls only the middle reminder lists while greeting header and connected apps footer stay pinned" {
-  let tasks : Array[comma_app_state::TaskItem] = []
-  let metas : Array[comma_app_state::TaskMeta] = []
-  for i in 0..<5 {
-    let tid = "t-run-\{i}"
-    tasks.push(comma_app_state::TaskItem::{ id: tid, title: "Running task \{i + 1}", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 1000L, report: "Working on step \{i + 1}" })
-    let lid = "t-loop-\{i}"
-    tasks.push(comma_app_state::TaskItem::{ id: lid, title: "Scheduled loop \{i + 1}", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 1000L, report: "" })
-    metas.push(comma_app_state::TaskMeta::{ ..tbp_meta(lid), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * 1-5", "UTC"), next_run_ms: 0L }) })
-  }
-  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms, w=1440.0, h=720.0)
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta(metas))))
-  let meetings : Array[comma_app_state::RoutineItem] = []
-  for i in 0..<4 {
-    meetings.push(fr_row("r-m-\{i}", "Sync \{i + 1} at \{10 + i}:00", "https://calendar.google.com/calendar/event?eid=m\{i}", comma_app_state::RoutineDetail::{
-      ..comma_app_state::routine_detail_none,
-      app_id: "googlecalendar",
-      source_name: "Google Calendar",
-      origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
-    }))
-  }
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..fr_feed(meetings), sources: [comma_app_state::RoutineSource::named("Google Calendar"), comma_app_state::RoutineSource::named("GitHub")] }))
-  let t = fr_page(m, w=1440.0, h=720.0)
-  t.run_for(400.0)
-  let (_gx0, gy0, _gw0, _gh0) = fr_at(t, "Good morning, Lin.")
-  let (fx0, fy0, fw0, fh0) = t.get(view::Role::Button, label=msg("home_daily_sources_manage")).rect
-  let (mx0, my0, _mw0, _mh0) = fr_at(t, "Sync 1 at 10:00")
-  debug_assert(fy0 + fh0 <= 720.0 && fy0 > 600.0, "footer pinned inside 720px viewport despite 14 overflowing rows: y=\{fy0}, h=\{fh0}")
-  // (scroll down inside the middle lists)
-  t.wheel(mx0 + 40.0, my0 + 40.0, 1200.0)
-  t.run_for(300.0)
-  let (_gx1, gy1, _gw1, _gh1) = fr_at(t, "Good morning, Lin.")
-  let (_fx1, fy1, _fw1, _fh1) = t.get(view::Role::Button, label=msg("home_daily_sources_manage")).rect
-  let (_lx1, ly1, _lw1, _lh1) = fr_at(t, "Scheduled loop 5")
-  debug_assert((gy1 - gy0).abs() < 0.5, "greeting stayed pinned while scrolling: \{gy0} -> \{gy1}")
-  debug_assert((fy1 - fy0).abs() < 0.5 && fw0 > 240.0, "footer stayed pinned while scrolling: \{fy0} -> \{fy1}")
-  debug_assert(ly1 < fy1 && ly1 > gy1, "bottom loop item scrolled into view between greeting and footer: \{ly1} (greeting=\{gy1}, footer=\{fy1})")
-  let (_mx1, my1, _mw1, _mh1) = fr_at(t, "Sync 1 at 10:00")
-  debug_assert(my1 < my0 - 200.0 && my1 < gy1, "top meeting scrolled up above the middle viewport: \{my0} -> \{my1} (greeting=\{gy1})")
-  t.dispose()
-}
-
-test "home desk: People collaborations show under Scheduled & Loops, disjoint from In progress, and open Inbox or Task" {
-  let tasks = [
-    comma_app_state::TaskItem::{ id: "t-solo", title: "Solo running task", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "Working" },
-    comma_app_state::TaskItem::{ id: "t-loop", title: "Daily status digest", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 500L, report: "" },
-    comma_app_state::TaskItem::{ id: "t-host-collab", title: "Launch deck together", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Syncing slides" },
-    comma_app_state::TaskItem::{ id: "t-host-done", title: "Finished collab", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms + 1000L, report: "" },
-  ]
-  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
-    comma_app_state::TaskMeta::{ ..tbp_meta("t-host-collab"), together: ["u-me", "u-alice"] },
-    comma_app_state::TaskMeta::{ ..tbp_meta("t-host-done"), together: ["u-alice"] },
-  ]))))
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
-    ..m.settings_feed.get(),
-    people: Some([
-      comma_app_state::PersonRow::{ id: "u-alice", name: "Alice", email: "alice@example.com", sends: None, receives: "", blocked: false, avatar: "" },
-      comma_app_state::PersonRow::{ id: "u-bob", name: "Bob", email: "bob@example.com", sends: None, receives: "", blocked: false, avatar: "" },
-    ]),
-    collabs: Some([
-      comma_app_state::CollabRow::{ id: "c-active", invited: false, title: "Mobile release checklist", task: "t-member", group: "g-alice", workspace: "ws-alice", host: "u-alice", host_name: "Alice", host_avatar: "", members: ["u-me", "u-bob"], member_people: [("u-me", "Lin", ""), ("u-bob", "Bob", "")], at_ms: comma_app_state::fixture_now_ms - 2000L, task_status: "" },
-      comma_app_state::CollabRow::{ id: "c-inv", invited: true, title: "Review onboarding copy", task: "t-inv", group: "g-bob", workspace: "ws-bob", host: "u-bob", host_name: "Bob", host_avatar: "", members: [], member_people: [], at_ms: comma_app_state::fixture_now_ms - 5000L, task_status: "" },
-    ]),
-  })))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Me("u-me")))))
-  let t = fr_page(m, w=1440.0, h=960.0)
-  t.run_for(400.0)
-  debug_assert(fr_shows(t, msg("home_daily_collabs")), "Collaborations heading shown: " + fr_words(t).join(" | "))
-  let (_lx, ly, _lw, _lh) = fr_at(t, msg("home_daily_loops"))
-  let (_cx, cy, _cw, _ch) = fr_at(t, msg("home_daily_collabs"))
-  debug_assert(cy > ly, "Collaborations sits below Scheduled & Loops: \{ly} < \{cy}")
-  let (_ix, iy, _iw, _ih) = fr_at(t, "Review onboarding copy")
-  let (_hx, hy, _hw, _hh) = fr_at(t, "Launch deck together")
-  let (_ax, ay, _aw, _ah) = fr_at(t, "Mobile release checklist")
-  debug_assert(iy < hy && hy < ay, "invited first, then newest active: \{iy}, \{hy}, \{ay}")
-  debug_assert(hy > cy, "hosted collab sits under Collaborations, not duplicated in In progress: \{hy} > \{cy}")
-  debug_assert(!fr_shows(t, "Finished collab"), "done hosted collab excluded")
-  debug_assert(fr_shows(t, msg("collab_guest_invited_title", args=[("host", "Bob")])), "invited meta shown")
-  debug_assert(fr_shows(t, "Alice, Bob"), "active member collab participants shown")
-  // Single collaborator (hosted row: Alice), invited collaborator (Bob), and multi-collaborator stack (Alice + Bob)
-  let alice_nodes = t.all(view::Role::Image, label="Alice")
-  let bob_nodes = t.all(view::Role::Image, label="Bob")
-  let alice_imgs = alice_nodes.length()
-  let bob_imgs = bob_nodes.length()
-  let mut stack_alice_x = -1.0
-  let mut stack_alice_w = 0.0
-  let mut stack_bob_x = -1.0
-  for img in alice_nodes {
-    if img.rect.1 > ay && img.rect.1 < ay + 48.0 {
-      stack_alice_x = img.rect.0
-      stack_alice_w = img.rect.2
-    }
-  }
-  for img in bob_nodes {
-    if img.rect.1 > ay && img.rect.1 < ay + 48.0 {
-      stack_bob_x = img.rect.0
-    }
-  }
-  debug_assert(alice_imgs >= 2 && bob_imgs >= 2, "collab avatar images shown for single and multi-person rows: alice=\{alice_imgs} bob=\{bob_imgs}")
-  debug_assert(stack_alice_x >= 0.0 && stack_bob_x > stack_alice_x && stack_bob_x < stack_alice_x + stack_alice_w, "multi-person avatars overlap horizontally: alice=(\{stack_alice_x}, \{stack_alice_w}) bob=\{stack_bob_x}")
-  t.tap_text("Review onboarding copy")
-  t.run_for(300.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "tapping invited collab opens Inbox")
-  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-  t.run_for(300.0)
-  t.tap_text("Mobile release checklist")
-  t.run_for(300.0)
-  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-member")), "tapping active member collab opens its Task")
-  t.dispose()
-}
-
 test "home desk: multi-person collaboration shows overflow +N badge and collab_avatar_key round-trips" {
   debug_assert(collab_avatar_key("g1", "t1", "u1", "r1") == "collab-avatar:g1:t1:u1:r1", "collab_avatar_key format")
   debug_assert(collab_avatar_of_key("collab-avatar:g1:t1:u1:r1") == Some(("g1", "t1", "u1", "r1")), "collab_avatar_of_key round-trip")
@@ -718,34 +505,6 @@ test "home desk: a hosted row takes a collaborator's photo from a later collabor
     }
   }
   debug_assert(found, "hosted row present")
-}
-
-test "home desk: empty daily sections stay hidden and all-empty collapses into one quiet all-clear state" {
-  let loop_task = comma_app_state::TaskItem::{ id: "t-loop-only", title: "Daily 8am: PR status briefing", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
-  let m = comma_app_state::AppModel::new(tasks=[loop_task], clock=comma_app_state::fixture_now_ms)
-  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("peopleEnabled", "true"))))
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
-    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-only"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 8 * * *", "UTC"), next_run_ms: 0L }) },
-  ]))))
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
-    ..m.recommendations.get(),
-    sources: [comma_app_state::RoutineSource::named("GitHub"), comma_app_state::RoutineSource::named("Google Calendar")],
-  }))
-  let t = fr_page(m)
-  t.run_for(400.0)
-  debug_assert(fr_shows(t, msg("home_daily_loops")) && fr_shows(t, "Daily 8am: PR status briefing"), "only populated Scheduled & Loops shows: " + fr_words(t).join(" | "))
-  debug_assert(!fr_shows(t, msg("home_daily_meetings")) && !fr_shows(t, msg("home_daily_todos")) && !fr_shows(t, msg("home_daily_collabs")) && !fr_shows(t, msg("home_daily_all_clear_title")), "empty sections and all-clear hidden while loops exist: " + fr_words(t).join(" | "))
-  // (clear all tasks while upcoming meetings are still loading: stays quiet, no premature all-clear)
-  m.act(comma_app_state::AppAction::TasksLoaded([]))
-  m.upcoming_meetings.set(comma_app_state::UpcomingMeetingsFeed::{ ..m.upcoming_meetings.get(), calendar_connected: true, loading: true, error: false, meetings: [] })
-  t.run_for(200.0)
-  debug_assert(!fr_shows(t, msg("home_daily_all_clear_title")) && !fr_shows(t, msg("home_daily_meetings")), "quiet while upcoming meetings load: " + fr_words(t).join(" | "))
-  // (once settled with every group empty, one quiet all-clear state appears)
-  m.upcoming_meetings.set(comma_app_state::UpcomingMeetingsFeed::{ ..m.upcoming_meetings.get(), calendar_connected: true, loading: false, error: false, meetings: [] })
-  t.run_for(200.0)
-  debug_assert(fr_shows(t, msg("home_daily_all_clear_title")) && fr_shows(t, msg("home_daily_all_clear_body")), "single all-clear state shown when every group is empty: " + fr_words(t).join(" | "))
-  debug_assert(!fr_shows(t, msg("home_daily_meetings")) && !fr_shows(t, msg("home_daily_todos")) && !fr_shows(t, msg("home_daily_loops")) && !fr_shows(t, msg("home_daily_collabs")), "all four empty headings omitted: " + fr_words(t).join(" | "))
-  t.dispose()
 }
 
 test "CH1 Router controls stay inside Drive after a completed close" {

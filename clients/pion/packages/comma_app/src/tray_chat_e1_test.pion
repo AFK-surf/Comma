@@ -1,0 +1,859 @@
+// E1 panel hardening tests: S (refused sends restore only when made_nothing) and K (tray_dock_card threaded clears ask).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn e1_panel_field(t : ui::Tester, wid : Int) -> String {
+  let mut got = ""
+  ui::as_window(wid, fn() { got = t.get(view::Role::TextField, label=msg("chat_send_message")).value })
+  got
+}
+
+fn e1_alt_why(why : String) -> String {
+  if why == "refused" { "busy" } else { "refused" }
+}
+
+test "E1 S-1: bare DirectSendSaid(k, 2, refused|busy|signed_out) without DirectSendMadeNothing leaves composer empty" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_chat_mac_model()
+  let fx = cas_effects(m)
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("e1-s1")
+  t.run_for(500.0)
+
+  let reasons = ["refused", "busy", "signed_out"]
+  for why in reasons {
+    let f0 = fx.length()
+    let words = "row-failed-" + why
+    ui::as_window(wid, fn() {
+      t.click(view::Role::TextField, label=msg("chat_send_message"))
+      t.type_text(words)
+      t.key(ui::key_enter)
+    })
+    t.run_for(120.0)
+    let mut key = ""
+    for i in f0..<fx.length() {
+      match fx[i] {
+        comma_app_state::Effect::SendDirect("home", w, k, "") if w == words => key = k
+        _ => ()
+      }
+    }
+    debug_assert(key != "", "E1 S-1 (\{why}): expected SendDirect effect")
+    m.act(comma_app_state::AppAction::DirectSendSaid(key, 2, why))
+    t.run_for(120.0)
+    let got = e1_panel_field(t, wid)
+    debug_assert(got == "", "E1 S-1 (\{why}): bare DirectSendSaid without made-nothing must leave composer empty, got '\{got}'")
+    // Row-failed send must be dropped from pending_sends: re-delivering made-nothing + refused with a different `why` must NOT restore words.
+    m.act(comma_app_state::AppAction::DirectSendMadeNothing(key))
+    m.act(comma_app_state::AppAction::DirectSendSaid(key, 2, e1_alt_why(why)))
+    t.frame(ms=16.0)
+    debug_assert(e1_panel_field(t, wid) == "", "E1 S-1 (\{why}): row-failed key was dropped so later refusal must not restore, got '\{e1_panel_field(t, wid)}'")
+  }
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "E1 S-2: immediate refusal (sync inside m.act sink and next-frame) restores words into empty composer across all 5 reasons" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let reasons = ["refused", "busy", "signed_out", "not_found", "forbidden"]
+
+  // (a) Synchronous refusal inside m.on_effect sink during real typing + Enter.
+  let m_sync = tray_chat_mac_model()
+  let sync_why = signals::ref_new("refused")
+  let sync_count = signals::ref_new(0)
+  let sync_key = signals::ref_new("")
+  m_sync.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::SendDirect("home", _, key, "") => {
+        sync_count.v += 1
+        sync_key.v = key
+        let _ = m_sync.dispatch(comma_app_state::AppAction::DirectSendMadeNothing(key))
+        let _ = m_sync.dispatch(comma_app_state::AppAction::DirectSendSaid(key, 2, sync_why.v))
+      }
+      _ => ()
+    }
+  })
+  let open_a = signals::signal(true)
+  open_a.set_broadcast(true)
+  let rev_a = signals::signal(1)
+  rev_a.set_broadcast(true)
+  let place_a = signals::signal(tray_chat_placement_default)
+  place_a.set_broadcast(true)
+  let focus_a = signals::signal(true)
+  focus_a.set_broadcast(true)
+
+  let t_a = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host_a = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m_sync, fn() { open_a.get() }, fn() { rev_a.get() }, fn() { place_a.get() }, fn() { focus_a.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid_a = ui::window_open_here("e1-s2a")
+  t_a.run_for(500.0)
+
+  for why in reasons {
+    sync_why.v = why
+    let words = "sync-" + why
+    let c0 = sync_count.v
+    ui::as_window(wid_a, fn() {
+      t_a.click(view::Role::TextField, label=msg("chat_send_message"))
+      t_a.type_text(words)
+      t_a.key(ui::key_enter)
+    })
+    t_a.frame(ms=16.0)
+    debug_assert(sync_count.v - c0 == 1, "E1 S-2(a) (\{why}): expected 1 SendDirect")
+    let got = e1_panel_field(t_a, wid_a)
+    debug_assert(got == words, "E1 S-2(a) (\{why}): sync refusal inside m.act must restore '\{words}', got '\{got}'")
+    // Clear composer before next reason; must stay empty (restored once, not re-triggered).
+    ui::as_window(wid_a, fn() {
+      t_a.click(view::Role::TextField, label=msg("chat_send_message"))
+      t_a.key(ui::key_code_select_all)
+      t_a.key(ui::key_code_backspace)
+    })
+    t_a.frame(ms=16.0)
+    let after_clear = e1_panel_field(t_a, wid_a)
+    debug_assert(after_clear == "", "E1 S-2(a) (\{why}): clearing restored words must stay empty, got '\{after_clear}'")
+    // Re-delivering the same key's refusal with a different `why` causes 0 new writes (restored once, then dropped).
+    m_sync.act(comma_app_state::AppAction::DirectSendMadeNothing(sync_key.v))
+    m_sync.act(comma_app_state::AppAction::DirectSendSaid(sync_key.v, 2, e1_alt_why(why)))
+    t_a.frame(ms=16.0)
+    debug_assert(e1_panel_field(t_a, wid_a) == "", "E1 S-2(a) (\{why}): re-delivering same refusal must cause 0 new writes, got '\{e1_panel_field(t_a, wid_a)}'")
+  }
+  ui::window_close_here(wid_a)
+  hostapi::set_host(host_a.before)
+  t_a.dispose()
+
+  // (b) Deferred refusal arriving on next frame after send.
+  let m_def = tray_chat_mac_model()
+  let fx = cas_effects(m_def)
+  let open_b = signals::signal(true)
+  open_b.set_broadcast(true)
+  let rev_b = signals::signal(1)
+  rev_b.set_broadcast(true)
+  let place_b = signals::signal(tray_chat_placement_default)
+  place_b.set_broadcast(true)
+  let focus_b = signals::signal(true)
+  focus_b.set_broadcast(true)
+
+  let t_b = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host_b = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m_def, fn() { open_b.get() }, fn() { rev_b.get() }, fn() { place_b.get() }, fn() { focus_b.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid_b = ui::window_open_here("e1-s2b")
+  t_b.run_for(500.0)
+
+  for why in reasons {
+    let f0 = fx.length()
+    let words = "def-" + why
+    ui::as_window(wid_b, fn() {
+      t_b.click(view::Role::TextField, label=msg("chat_send_message"))
+      t_b.type_text(words)
+      t_b.key(ui::key_enter)
+    })
+    t_b.frame(ms=16.0)
+    let mut key = ""
+    let mut sent_n = 0
+    for i in f0..<fx.length() {
+      match fx[i] {
+        comma_app_state::Effect::SendDirect("home", w, k, "") if w == words => { key = k; sent_n += 1 }
+        _ => ()
+      }
+    }
+    debug_assert(sent_n == 1 && key != "", "E1 S-2(b) (\{why}): expected exactly 1 SendDirect, got \{sent_n}")
+    debug_assert(e1_panel_field(t_b, wid_b) == "", "E1 S-2(b) (\{why}): send must have cleared composer before deferred refusal, got '\{e1_panel_field(t_b, wid_b)}'")
+    m_def.act(comma_app_state::AppAction::DirectSendMadeNothing(key))
+    m_def.act(comma_app_state::AppAction::DirectSendSaid(key, 2, why))
+    t_b.frame(ms=16.0)
+    let got = e1_panel_field(t_b, wid_b)
+    debug_assert(got == words, "E1 S-2(b) (\{why}): deferred refusal must restore '\{words}', got '\{got}'")
+    ui::as_window(wid_b, fn() {
+      t_b.click(view::Role::TextField, label=msg("chat_send_message"))
+      t_b.key(ui::key_code_select_all)
+      t_b.key(ui::key_code_backspace)
+    })
+    t_b.frame(ms=16.0)
+    debug_assert(e1_panel_field(t_b, wid_b) == "", "E1 S-2(b) (\{why}): clearing must stay empty")
+    // Re-delivering the same key's refusal with a different `why` causes 0 new writes.
+    m_def.act(comma_app_state::AppAction::DirectSendMadeNothing(key))
+    m_def.act(comma_app_state::AppAction::DirectSendSaid(key, 2, e1_alt_why(why)))
+    t_b.frame(ms=16.0)
+    debug_assert(e1_panel_field(t_b, wid_b) == "", "E1 S-2(b) (\{why}): re-delivering same refusal must cause 0 new writes, got '\{e1_panel_field(t_b, wid_b)}'")
+  }
+  ui::window_close_here(wid_b)
+  hostapi::set_host(host_b.before)
+  t_b.dispose()
+
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "E1 S-3: refusal while composer holds user draft leaves draft intact and clearing later never resurrects refused words" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_chat_mac_model()
+  let fx = cas_effects(m)
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("e1-s3")
+  t.run_for(500.0)
+
+  let f0 = fx.length()
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.type_text("first words")
+    t.key(ui::key_enter)
+  })
+  t.frame(ms=16.0)
+  let mut key = ""
+  for i in f0..<fx.length() {
+    match fx[i] {
+      comma_app_state::Effect::SendDirect("home", "first words", k, "") => key = k
+      _ => ()
+    }
+  }
+  debug_assert(key != "", "E1 S-3: expected SendDirect")
+
+  // User starts typing a new draft before refusal arrives.
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.type_text("my new draft")
+  })
+  t.frame(ms=16.0)
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(key))
+  m.act(comma_app_state::AppAction::DirectSendSaid(key, 2, "not_found"))
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "my new draft", "E1 S-3: draft must remain untouched")
+
+  // Now clear the composer: refused words must NOT pop back.
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.key(ui::key_code_select_all)
+    t.key(ui::key_code_backspace)
+  })
+  t.frame(ms=16.0)
+  let after = e1_panel_field(t, wid)
+  debug_assert(after == "", "E1 S-3: clearing draft must not resurrect dropped refusal, got '\{after}'")
+  // Re-delivering made-nothing + refusal with a different `why` on the dropped key must still leave composer empty.
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(key))
+  m.act(comma_app_state::AppAction::DirectSendSaid(key, 2, "refused"))
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "", "E1 S-3: re-delivering dropped key must leave composer empty, got '\{e1_panel_field(t, wid)}'")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "E1 S-4: suggestion chip refusal (sync and deferred) restores prompt into empty composer, preserves draft, and ignores expired suggestion" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  // (a) Sync refusal inside m.on_effect when clicking a suggestion chip.
+  let m = tray_chat_mac_model()
+  let refuse_sync = signals::ref_new(true)
+  let send_direct_n = signals::ref_new(0)
+  let last_thread = signals::ref_new("")
+  let last_replaces = signals::ref_new("")
+  let last_key = signals::ref_new("")
+  let last_words = signals::ref_new("")
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::SendDirect(th, words, key, rep) => {
+        send_direct_n.v += 1
+        last_thread.v = th
+        last_replaces.v = rep
+        last_key.v = key
+        last_words.v = words
+        if refuse_sync.v {
+          let _ = m.dispatch(comma_app_state::AppAction::DirectSendMadeNothing(key))
+          let _ = m.dispatch(comma_app_state::AppAction::DirectSendSaid(key, 2, "not_found"))
+        }
+      }
+      _ => ()
+    }
+  })
+  let sug1 = comma_app_state::ChatSuggestion::{ id: "s1", label: "Check status", prompt: "Check the deploy status now" }
+  let sug2 = comma_app_state::ChatSuggestion::{ id: "s2", label: "Run audit", prompt: "Run the nightly audit" }
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("home", "turn-1", [sug1, sug2]))
+
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("e1-s4")
+  t.run_for(500.0)
+  ui::as_window(wid, fn() { t.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t.run_for(500.0)
+
+  let mut ctx_opt : Option[ChatTrayContext] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+        if ctx_opt is None {
+          ctx_opt = chat_tray.untracked(view::View::{ tree: tr, at: c.id.at, gen: c.id.gen })
+        }
+      })
+      None => ()
+    }
+  })
+  let ctx = match ctx_opt { Some(c) => c; None => panic("E1 S-4: chat_tray ctx not found") }
+
+  // Sync chip click on empty composer -> prompt restored, thread == "home", replaces == "".
+  (ctx.chip)("home", sug1)
+  t.frame(ms=16.0)
+  debug_assert(last_thread.v == "home" && last_replaces.v == "", "E1 S-4(a): SendDirect must target home with empty replaces, got thread='\{last_thread.v}' replaces='\{last_replaces.v}'")
+  debug_assert(e1_panel_field(t, wid) == sug1.prompt, "E1 S-4(a): sync chip refusal must restore prompt, got '\{e1_panel_field(t, wid)}'")
+
+  // With existing draft in composer, deferred chip refusal preserves draft.
+  refuse_sync.v = false
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("home", "turn-2", [sug2]))
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.key(ui::key_code_select_all)
+    t.type_text("keep draft")
+  })
+  t.frame(ms=16.0)
+  last_key.v = ""
+  (ctx.chip)("home", sug2)
+  t.frame(ms=16.0)
+  let k2 = last_key.v
+  debug_assert(k2 != "" && last_thread.v == "home" && last_replaces.v == "", "E1 S-4(b): chip emitted SendDirect to home with empty replaces, got thread='\{last_thread.v}' replaces='\{last_replaces.v}'")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(k2))
+  m.act(comma_app_state::AppAction::DirectSendSaid(k2, 2, "forbidden"))
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "keep draft", "E1 S-4(b): chip refusal with draft must keep draft, got '\{e1_panel_field(t, wid)}'")
+
+  // Clear composer; expired suggestion (not in model) -> chip checks suggestion_prompt -> None, does not allocate key or register.
+  ui::as_window(wid, fn() {
+    t.click(view::Role::TextField, label=msg("chat_send_message"))
+    t.key(ui::key_code_select_all)
+    t.key(ui::key_code_backspace)
+  })
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "", "E1 S-4(c): cleared before expired chip")
+  let seq_before = tray_direct_sends.v
+  let sd_before = send_direct_n.v
+  let empty_st_before = signals::untracked(fn() { m.direct_send_state("") })
+  let rev_before = signals::untracked(fn() { m.rev.get() })
+  last_key.v = ""
+  let expired = comma_app_state::ChatSuggestion::{ id: "s-gone", label: "Stale", prompt: "Should never restore" }
+  (ctx.chip)("home", expired)
+  t.frame(ms=16.0)
+  debug_assert(tray_direct_sends.v == seq_before, "E1 S-4(c): expired chip must not allocate a send key")
+  debug_assert(send_direct_n.v == sd_before, "E1 S-4(c): expired chip must emit 0 SendDirect effects (including empty-key), got \{send_direct_n.v - sd_before}")
+  debug_assert(signals::untracked(fn() { m.direct_send_state("") }) == empty_st_before, "E1 S-4(c): direct_send_state(\"\") must stay unchanged")
+  debug_assert(signals::untracked(fn() { m.rev.get() }) > rev_before, "E1 S-4(c): the chip press must still dispatch to the model (rev moves with every dispatch; which action is not observed here)")
+  let probe_key = "tray-chat-\{seq_before + 1}"
+  debug_assert(signals::untracked(fn() { m.direct_send_state(probe_key) }) is None, "E1 S-4(c): expired chip must not enter model direct_sends")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(probe_key))
+  m.act(comma_app_state::AppAction::DirectSendSaid(probe_key, 2, "refused"))
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "", "E1 S-4(c): expired chip was not registered so refusal must not restore, got '\{e1_panel_field(t, wid)}'")
+
+  // (d) Suggestion prompt updated in model after chip was rendered: restored words must match Effect::SendDirect's words (new prompt), not stale rendered prompt.
+  let sug_v1 = comma_app_state::ChatSuggestion::{ id: "s-mut", label: "Deploy", prompt: "stale prompt A" }
+  let sug_v2 = comma_app_state::ChatSuggestion::{ id: "s-mut", label: "Deploy", prompt: "fresh prompt B" }
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("home", "turn-3", [sug_v1]))
+  m.act(comma_app_state::AppAction::SuggestionsLoaded("home", "turn-4", [sug_v2]))
+  refuse_sync.v = true
+  last_words.v = ""
+  (ctx.chip)("home", sug_v1)
+  t.frame(ms=16.0)
+  debug_assert(last_words.v == "fresh prompt B" && last_thread.v == "home" && last_replaces.v == "", "E1 S-4(d): SendDirect must carry updated prompt to home with empty replaces, got words='\{last_words.v}' thread='\{last_thread.v}' replaces='\{last_replaces.v}'")
+  debug_assert(e1_panel_field(t, wid) == last_words.v, "E1 S-4(d): restored words must match Effect::SendDirect ('\{last_words.v}'), got '\{e1_panel_field(t, wid)}'")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "E1 S-5: accepted, lost, and unknown (None) keys are dropped without restoring words" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_chat_mac_model()
+  let fx = cas_effects(m)
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(true)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+    }
+  })
+  let wid = ui::window_open_here("e1-s5")
+  t.run_for(500.0)
+
+  let send_one = fn(words : String) -> String {
+    let f0 = fx.length()
+    ui::as_window(wid, fn() {
+      t.click(view::Role::TextField, label=msg("chat_send_message"))
+      t.type_text(words)
+      t.key(ui::key_enter)
+    })
+    t.frame(ms=16.0)
+    for i in f0..<fx.length() {
+      match fx[i] {
+        comma_app_state::Effect::SendDirect("home", w, k, "") if w == words => return k
+        _ => ()
+      }
+    }
+    panic("E1 S-5: expected SendDirect for '\{words}'")
+  }
+
+  // (1) Accepted (1, "") -> dropped, composer stays empty even on subsequent refusal re-delivery.
+  let k_ok = send_one("ok words")
+  m.act(comma_app_state::AppAction::DirectSendSaid(k_ok, 1, ""))
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "", "E1 S-5(ok): accepted must not restore")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(k_ok))
+  m.act(comma_app_state::AppAction::DirectSendSaid(k_ok, 2, "refused"))
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "", "E1 S-5(ok): re-delivering refusal after accepted must not restore, got '\{e1_panel_field(t, wid)}'")
+
+  // (2) Lost (2, "lost") without made_nothing -> dropped, composer stays empty even on subsequent refusal re-delivery.
+  let k_lost = send_one("lost words")
+  m.act(comma_app_state::AppAction::DirectSendSaid(k_lost, 2, "lost"))
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "", "E1 S-5(lost): lost must not restore")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(k_lost))
+  m.act(comma_app_state::AppAction::DirectSendSaid(k_lost, 2, "refused"))
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "", "E1 S-5(lost): re-delivering refusal after lost must not restore, got '\{e1_panel_field(t, wid)}'")
+
+  // (3) Unknown key (None in model): send a key, then in one batch evict it from model's 16-entry ended window so
+  // the panel reaction sees direct_send_state == None and drops it; later refusal on that key must NOT restore.
+  let seq0 = tray_direct_sends.v
+  let ghost_key = send_one("ghost words")
+  debug_assert(tray_direct_sends.v == seq0 + 1 && ghost_key == "tray-chat-\{seq0 + 1}", "E1 S-5(None): expected tray_direct_sends to advance by 1 to \{ghost_key}")
+  signals::batch(fn() {
+    m.act(comma_app_state::AppAction::DirectSendSaid(ghost_key, 1, ""))
+    for i in 0..<17 {
+      m.act(comma_app_state::AppAction::DirectSendSaid("evict-s5-\{i}", 1, ""))
+    }
+  })
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { m.direct_send_state(ghost_key) }) is None, "E1 S-5(None): model has None for evicted ghost_key")
+  m.act(comma_app_state::AppAction::DirectSendMadeNothing(ghost_key))
+  m.act(comma_app_state::AppAction::DirectSendSaid(ghost_key, 2, "refused"))
+  t.frame(ms=16.0)
+  debug_assert(e1_panel_field(t, wid) == "", "E1 S-5(None): key dropped on None must never restore on later refusal, got '\{e1_panel_field(t, wid)}'")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t.dispose()
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}
+
+test "E1 K: tray_dock_card threaded branch clears unclaimed tray_home_ask so Home does not reveal stale message" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_tray_on = tray_chat_on.v
+  let prev_home_seq = tray_home_seq.v
+  let prev_ask_slot = tray_home_ask.v
+  let prev_home_ask = match prev_ask_slot { Some(s) => signals::untracked(fn() { s.get() }); None => None }
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_tray_chat_on(true)
+
+  let folded_ask = comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask("rq-k1", comma_app_state::AskKind::AskLocation, "Share location in thread"),
+    expires_at: Some(comma_app_state::fixture_now_ms + 3600000L),
+  }
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Place(comma_app_state::Nav::Tasks),
+    chat=[
+      comma_app_state::Message::{ id: "m-old", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 180000L, parts: [comma_app_state::Part::Markdown("Old message")] },
+      comma_app_state::Message::{ id: "m-root", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Markdown("Thread root")] },
+    ],
+    tasks=[],
+    w=900.0,
+    h=600.0,
+    platform=comma_app_state::Platform::MacOS,
+    version="1.0.24",
+  )
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::FoldedCards(
+    [comma_app_state::Message::{ id: "m-root", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(folded_ask))] }],
+    [("m-root", "m-root")],
+  )))
+  debug_assert(signals::untracked(fn() { m.rt_enabled() }), "E1 K: rt_enabled must be true")
+
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let to_main = signals::ref_new(0)
+  let ask_at_to_main = signals::ref_new("unset")
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_to_main: fn() {
+      to_main.v += 1
+      ask_at_to_main.v = match tray_home_ask.v { Some(s) => match signals::untracked(fn() { s.get() }) { Some(a) => a.id; None => "" }; None => "" }
+    },
+  }
+  let t_panel = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("e1-k")
+  t_panel.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t_panel.run_for(500.0)
+  ui::as_window(wid, fn() { t_panel.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t_panel.run_for(500.0)
+
+  let mut ctx_opt : Option[ChatTrayContext] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+        if ctx_opt is None {
+          ctx_opt = chat_tray.untracked(view::View::{ tree: tr, at: c.id.at, gen: c.id.gen })
+        }
+      })
+      None => ()
+    }
+  })
+  let ctx = match ctx_opt { Some(c) => c; None => panic("E1 K: chat_tray ctx not found") }
+  tray_hand_to_home(ctx, m, "m-old")
+  let ask_before = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_before == "m-old", "E1 K: precondition tray_home_ask == m-old, got '\{ask_before}'")
+  // Reopen panel so handoff_to_main latch is fresh for the threaded dock card click.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t_panel.run_for(700.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t_panel.run_for(500.0)
+  ui::as_window(wid, fn() { t_panel.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t_panel.run_for(500.0)
+
+  let ask_before_click = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_before_click == "m-old", "E1 K: tray_home_ask must still be m-old right before click, got '\{ask_before_click}'")
+  let tm0 = to_main.v
+  ask_at_to_main.v = "unset"
+  ui::as_window(wid, fn() {
+    let dock = t_panel.get(view::Role::Group, label=msg("chat_task_panel_label"))
+    t_panel.click(view::Role::Button, label="Share location in thread", within=dock)
+  })
+  debug_assert(ask_at_to_main.v == "", "E1 K (N3): tray_home_ask must already be cleared before on_to_main fires, got '\{ask_at_to_main.v}'")
+  let ask_imm = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_imm == "", "E1 K: clicking threaded dock card must clear tray_home_ask immediately (before any frame), got '\{ask_imm}'")
+  debug_assert(to_main.v - tm0 == 1, "E1 K: clicking threaded dock card must fire to_main +1 immediately, got \{to_main.v - tm0}")
+  t_panel.run_for(200.0)
+  let ask_after = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_after == "", "E1 K: tray_home_ask must stay empty after 200ms, got '\{ask_after}'")
+  debug_assert(to_main.v - tm0 == 1, "E1 K: clicking threaded dock card must fire to_main +1, got \{to_main.v - tm0}")
+  debug_assert(m.rt_open_root() == "m-root", "E1 K: clicking threaded dock card must open its router thread, got '\{m.rt_open_root()}'")
+
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t_panel.dispose()
+
+  let rev_before = signals::untracked(fn() { m.more.step_reveal.get() })
+  let t_home = ui::Tester::tree(fn(r : view::View) {
+    let layer = own_layer(r, None)
+    let f = Frame::{ layer, model: m }
+    home_page(r, f, [], deck_viewport=900.0, live=true)
+  }, w=900.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t_home.run_for(300.0)
+  let rev_after = signals::untracked(fn() { m.more.step_reveal.get() })
+  t_home.dispose()
+
+  set_tray_chat_on(prev_tray_on)
+  tray_home_seq.v = prev_home_seq
+  tray_home_ask.v = prev_ask_slot
+  match prev_ask_slot { Some(s) => s.set(prev_home_ask); None => () }
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+  debug_assert(rev_after.2 == rev_before.2, "E1 K: Home must not reveal stale m-old after threaded dock card click, got step_reveal=(\{rev_after.0}, \{rev_after.1}, \{rev_after.2}) vs before=(\{rev_before.0}, \{rev_before.1}, \{rev_before.2})")
+}
+
+test "E1 K2: tray_dock_card threaded branch clears only its own model's tray_home_ask and leaves another model's ask intact" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  let prev_tray_on = tray_chat_on.v
+  let prev_home_seq = tray_home_seq.v
+  let prev_ask_slot = tray_home_ask.v
+  let prev_home_ask = match prev_ask_slot { Some(s) => signals::untracked(fn() { s.get() }); None => None }
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_tray_chat_on(true)
+
+  let folded_ask = comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask("rq-k2", comma_app_state::AskKind::AskLocation, "Share location in thread 2"),
+    expires_at: Some(comma_app_state::fixture_now_ms + 3600000L),
+  }
+  let m = comma_app_state::AppModel::new(
+    route=comma_app_state::Route::Place(comma_app_state::Nav::Tasks),
+    chat=[
+      comma_app_state::Message::{ id: "m-plain", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 120000L, parts: [comma_app_state::Part::Markdown("Plain message")] },
+      comma_app_state::Message::{ id: "m-root", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Markdown("Thread root")] },
+    ],
+    tasks=[],
+    w=900.0,
+    h=600.0,
+    platform=comma_app_state::Platform::MacOS,
+    version="1.0.24",
+  )
+  let m_other = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, chat=[], tasks=[], w=900.0, h=600.0, platform=comma_app_state::Platform::MacOS, version="1.0.24")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::FoldedCards(
+    [comma_app_state::Message::{ id: "m-root", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(folded_ask))] }],
+    [("m-root", "m-root")],
+  )))
+
+  let open_sig = signals::signal(false)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(0)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+  let to_main = signals::ref_new(0)
+  let ask_at_to_main = signals::ref_new("unset")
+  let cbs = TrayChatCallbacks::{
+    ..tray_chat_callbacks_noop,
+    on_to_main: fn() {
+      to_main.v += 1
+      ask_at_to_main.v = match tray_home_ask.v { Some(s) => match signals::untracked(fn() { s.get() }) { Some(a) => a.id; None => "" }; None => "" }
+    },
+  }
+  let t_panel = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  let host = TrayChatBackdropHost::install(false)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_chat_tree(root, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, cbs)
+    }
+  })
+  let wid = ui::window_open_here("e1-k2")
+  t_panel.frame(ms=16.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(1); open_sig.set(true) }) })
+  t_panel.run_for(500.0)
+  ui::as_window(wid, fn() { t_panel.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t_panel.run_for(500.0)
+
+  let mut ctx_opt : Option[ChatTrayContext] = None
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) {
+        if ctx_opt is None {
+          ctx_opt = chat_tray.untracked(view::View::{ tree: tr, at: c.id.at, gen: c.id.gen })
+        }
+      })
+      None => ()
+    }
+  })
+  let ctx = match ctx_opt { Some(c) => c; None => panic("E1 K2: chat_tray ctx not found") }
+
+  // Plant an ask belonging to `m_other`; clicking threaded card in `m`'s panel must NOT clear `m_other`'s ask.
+  tray_hand_to_home(ctx, m_other, "m-other-old")
+  // Reopen panel so handoff_to_main latch is fresh for this click.
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t_panel.run_for(700.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(2); open_sig.set(true) }) })
+  t_panel.run_for(500.0)
+  ui::as_window(wid, fn() { t_panel.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t_panel.run_for(500.0)
+  let ask_before_other = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_before_other == "m-other-old", "E1 K2: precondition m-other-old right before click, got '\{ask_before_other}'")
+  let tm0 = to_main.v
+  ask_at_to_main.v = "unset"
+  ui::as_window(wid, fn() {
+    let dock = t_panel.get(view::Role::Group, label=msg("chat_task_panel_label"))
+    t_panel.click(view::Role::Button, label="Share location in thread 2", within=dock)
+  })
+  debug_assert(ask_at_to_main.v == "m-other-old", "E1 K2 (N3): another model's ask must still be intact when on_to_main fires, got '\{ask_at_to_main.v}'")
+  let ask_other_imm = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_other_imm == "m-other-old", "E1 K2: another model's ask must stay intact immediately, got '\{ask_other_imm}'")
+  debug_assert(to_main.v - tm0 == 1, "E1 K2: threaded dock card click must fire to_main +1 immediately, got \{to_main.v - tm0}")
+  t_panel.run_for(200.0)
+  let ask_after_other = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_after_other == "m-other-old", "E1 K2: another model's ask must stay intact, got '\{ask_after_other}'")
+  debug_assert(to_main.v - tm0 == 1, "E1 K2: threaded dock card click must fire to_main +1, got \{to_main.v - tm0}")
+
+  // Now plant an ask belonging to `m` itself; clicking threaded card must clear it immediately and fire to_main +1.
+  tray_hand_to_home(ctx, m, "m-self-old")
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { open_sig.set(false) }) })
+  t_panel.run_for(700.0)
+  ui::as_window(wid, fn() { comma_ui::cause(fn() { rev_sig.set(3); open_sig.set(true) }) })
+  t_panel.run_for(500.0)
+  ui::as_window(wid, fn() { t_panel.click(view::Role::Button, label=msg("router_chat_expand")) })
+  t_panel.run_for(500.0)
+  let ask_before_self = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_before_self == "m-self-old", "E1 K2: precondition m-self-old right before click, got '\{ask_before_self}'")
+  let tm1 = to_main.v
+  ask_at_to_main.v = "unset"
+  ui::as_window(wid, fn() {
+    let dock = t_panel.get(view::Role::Group, label=msg("chat_task_panel_label"))
+    t_panel.click(view::Role::Button, label="Share location in thread 2", within=dock)
+  })
+  debug_assert(ask_at_to_main.v == "", "E1 K2 (N3): own model's ask must already be cleared before on_to_main fires, got '\{ask_at_to_main.v}'")
+  let ask_self_imm = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_self_imm == "", "E1 K2: own model's ask must be cleared immediately (before any frame), got '\{ask_self_imm}'")
+  debug_assert(to_main.v - tm1 == 1, "E1 K2: threaded dock card click must fire to_main +1 immediately for own model, got \{to_main.v - tm1}")
+  t_panel.run_for(200.0)
+  let ask_after_self = match tray_home_ask.v { Some(s) => match s.get() { Some(a) => a.id; None => "" }; None => "" }
+  debug_assert(ask_after_self == "", "E1 K2: own model's ask must stay empty after 200ms, got '\{ask_after_self}'")
+  debug_assert(to_main.v - tm1 == 1, "E1 K2: threaded dock card click must fire to_main +1 for own model, got \{to_main.v - tm1}")
+
+  // Positive control: a new valid non-threaded ask queued afterwards is still claimed by Home.
+  tray_hand_to_home(ctx, m, "m-plain")
+  ui::window_close_here(wid)
+  hostapi::set_host(host.before)
+  t_panel.dispose()
+  let rev_before = signals::untracked(fn() { m.more.step_reveal.get() })
+  let t_home = ui::Tester::tree(fn(r : view::View) {
+    let layer = own_layer(r, None)
+    let f = Frame::{ layer, model: m }
+    home_page(r, f, [], deck_viewport=900.0, live=true)
+  }, w=900.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t_home.run_for(300.0)
+  let rev_after = signals::untracked(fn() { m.more.step_reveal.get() })
+  t_home.dispose()
+
+  set_tray_chat_on(prev_tray_on)
+  tray_home_seq.v = prev_home_seq
+  tray_home_ask.v = prev_ask_slot
+  match prev_ask_slot { Some(s) => s.set(prev_home_ask); None => () }
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+  debug_assert(rev_after.2 == rev_before.2 + 1 && rev_after.1 == "m-plain", "E1 K2: positive control new valid ask must be claimed by Home, got (\{rev_after.0}, \{rev_after.1}, \{rev_after.2})")
+}
+
+test "E1 G4: tray_chat_tree tracks tray_chat_here refcount across mount, dispose, and two trees" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  let prev_dark = comma_ui::dark_override()
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  let m = tray_chat_mac_model()
+  debug_assert(!m.tray_chat_here(), "E1 G4: before any panel tree, tray_chat_here must be false")
+
+  let open_sig = signals::signal(true)
+  open_sig.set_broadcast(true)
+  let rev_sig = signals::signal(1)
+  rev_sig.set_broadcast(true)
+  let place_sig = signals::signal(tray_chat_placement_default)
+  place_sig.set_broadcast(true)
+  let focus_sig = signals::signal(true)
+  focus_sig.set_broadcast(true)
+
+  // Single tree: mount -> true, dispose -> false.
+  let t1 = ui::Tester::tree(fn(r : view::View) {
+    tray_chat_tree(r, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+  debug_assert(m.tray_chat_here(), "E1 G4: after building 1 panel tree, tray_chat_here must be true")
+  let _ = m.dispatch(comma_app_state::AppAction::SendDirect("home", "   ", "g4-mounted", ""))
+  debug_assert(signals::untracked(fn() { m.direct_send_made_nothing("g4-mounted") }), "E1 G4: while panel mounted, model self-refusal records made_nothing")
+  t1.dispose()
+  debug_assert(!m.tray_chat_here(), "E1 G4: after disposing the only panel tree, tray_chat_here must be false")
+  let _ = m.dispatch(comma_app_state::AppAction::SendDirect("home", "   ", "g4-disposed", ""))
+  debug_assert(!signals::untracked(fn() { m.direct_send_made_nothing("g4-disposed") }), "E1 G4: after panel disposed, model self-refusal returns to 0 made_nothing writes")
+
+  // Two trees on same model: disposing one keeps tray_chat_here true; disposing second clears it.
+  let t2a = ui::Tester::tree(fn(r : view::View) {
+    tray_chat_tree(r, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+  let t2b = ui::Tester::tree(fn(r : view::View) {
+    tray_chat_tree(r, m, fn() { open_sig.get() }, fn() { rev_sig.get() }, fn() { place_sig.get() }, fn() { focus_sig.get() }, tray_chat_callbacks_noop)
+  }, w=400.0, h=300.0, theme=comma_ui::ui_theme, platform=0, fanout_limit=0)
+  debug_assert(m.tray_chat_here(), "E1 G4: with 2 trees, tray_chat_here must be true")
+  t2a.dispose()
+  debug_assert(m.tray_chat_here(), "E1 G4: after disposing 1 of 2 trees, tray_chat_here must remain true")
+  t2b.dispose()
+  debug_assert(!m.tray_chat_here(), "E1 G4: after disposing 2nd tree, tray_chat_here must be false")
+
+  comma_ui::set_dark(prev_dark)
+  set_locale(prev_locale)
+}

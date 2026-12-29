@@ -383,12 +383,14 @@ pub fn AppModel::nearby_chat_thread(self : AppModel) -> String {
   if signals::untracked(fn() { self.settings.get() }) is Some(_) {
     return ""
   }
-  match signals::untracked(fn() { self.route.get() }) {
-    Route::Home => "home"
-    Route::Chat(id) => id
-    Route::Tasks(_, _, Some(id)) => id
-    Route::InboxOpen(id) => id
-    _ => if signals::untracked(fn() { self.router_open() }) { "home" } else { "" }
+  let r = signals::untracked(fn() { self.route.get() })
+  if r == Route::Home {
+    "home"
+  } else {
+    match r.open_task_id() {
+      Some(id) => id
+      None => if signals::untracked(fn() { self.router_open() }) { "home" } else { "" }
+    }
   }
 }
 

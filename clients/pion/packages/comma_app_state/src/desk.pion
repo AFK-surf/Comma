@@ -409,6 +409,9 @@ pub enum SurfaceAct {
   // (`toggle`: the launcher, ⌘J / Ctrl+J, the palette's Open Comma).
   RouterOpen(Bool)
   RouterToggle
+  // Whether the macOS menu bar chat panel is open, expanded and the key window (so Router Chat is actively being
+  // viewed and unread replies count as read).
+  TrayChatFront(Bool)
   // A press, a key or the wheel in Router Chat (useMarkHomeRouterRead.ts `acknowledgeOnInteraction`).
   RouterInteract
   // Desktop local Drive node (Synchronicity thin control-plane client).
@@ -583,6 +586,10 @@ pub struct SurfaceState {
   can_create_team : signals::Signal[Bool]
   // Whether the floating Router's window is open (in memory only: closed at each start).
   router_open : signals::Signal[Bool]
+  // Whether the macOS menu bar chat panel is open, expanded and the key window (in memory only: false at start).
+  tray_chat_front : signals::Signal[Bool]
+  // How many menu bar chat panel trees stand; plain: nothing follows it.
+  tray_chat_trees : signals::Ref[Int]
   // Incremented each time an entry asks to focus the floating Router's composer (even when already open).
   router_focus_req : signals::Signal[Int]
   // Incremented by a press, a key or the wheel in Router Chat, which reads its newest reply (useMarkHomeRouterRead.ts).
@@ -662,6 +669,8 @@ pub fn SurfaceState::new() -> SurfaceState {
     manage_members: signals::signal(false),
     can_create_team: signals::signal(false),
     router_open: signals::signal(false),
+    tray_chat_front: signals::signal(false),
+    tray_chat_trees: signals::ref_new(0),
     router_focus_req: signals::signal(0),
     router_interact_rev: signals::signal(0),
     key_hands: signals::ref_new([]),
@@ -829,12 +838,7 @@ pub fn AppModel::attachments_for(self : AppModel, thread : String) -> Array[Atta
 ///|
 /// The thread the composer of the route now sends to ("home" Home's Router chat).
 pub fn AppModel::thread_now(self : AppModel) -> String {
-  match signals::untracked(fn() { self.route.get() }) {
-    Route::Chat(id) => id
-    Route::Tasks(_, _, Some(id)) => id
-    Route::InboxOpen(id) => id
-    _ => "home"
-  }
+  signals::untracked(fn() { self.route.get() }).open_task_id().unwrap_or("home")
 }
 
 // What `Send` carries for `thread`: the words with the attachments uploaded listed after them; None while one still
@@ -1721,6 +1725,21 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         self.set_router_open(true)
       } else {
         self.set_router_open(!signals::untracked(fn() { ui.router_open.get() }))
+      }
+      none
+    }
+    SurfaceAct::TrayChatFront(on) => {
+      let next = on && signals::untracked(fn() { self.floating_router_on() })
+      if signals::untracked(fn() { ui.tray_chat_front.get() }) != next {
+        ui.tray_chat_front.set(next)
+        // (the panel come to the front is the person come to Router Chat: its newest reply is read as by a hand in it,
+        // whatever holds the main window's keyboard behind it)
+        if next {
+          ui.router_interact_rev.set(signals::untracked(fn() { ui.router_interact_rev.get() }) + 1)
+        }
+      }
+      if next && signals::untracked(fn() { self.router_unread.get() }) > 0L {
+        self.router_unread.set(0L)
       }
       none
     }

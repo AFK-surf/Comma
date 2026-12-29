@@ -3,7 +3,7 @@ defmodule BillingCore.GatewayAndFrontierPricingTest do
 
   use SystemsClock.Test, scope: ["Elixir.SalixStore", "Elixir.BillingCore"]
 
-  alias BillingCore.{Charges, Credits, Pricing, Repo, RepoCharges, State, TeamWorkspacePools}
+  alias BillingCore.{Credits, Pricing, Repo, RepoCharges, TeamWorkspacePools}
   alias BillingCore.Metering.PricingBackfill
 
   setup do
@@ -40,11 +40,143 @@ defmodule BillingCore.GatewayAndFrontierPricingTest do
                )
     end
 
-    # Before launch date stays pending even via pass-through gateway
-    assert {:pending, _} =
+    # Before launch date is waived with zero credits even via pass-through gateway
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0}} =
              charge_repo("openrouter", "openai/gpt-6.1-terra", ~U[2026-10-25 23:59:59Z],
                input: 1_000
              )
+  end
+
+  test "GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.3 Astra charge short and long context rates across all paid platform routes" do
+    sol_launch = ~U[2026-11-17 00:00:00Z]
+    astra63_launch = ~U[2026-12-11 00:00:00Z]
+
+    sol_routes = [
+      {"openai", "gpt-6.2-sol"},
+      {"openai", "openai/gpt-6.2-sol"},
+      {"openrouter", "openai/gpt-6.2-sol"},
+      {"cloudflare-ai-gateway", "gpt-6.2-sol"},
+      {"vercel-ai-gateway", "openai/gpt-6.2-sol"},
+      {"opencode", "gpt-6.2-sol"},
+      {"azure-openai", "gpt-6.2-sol"}
+    ]
+
+    for {provider, sku} <- sol_routes do
+      assert Pricing.context_tiered?(provider, sku), "#{provider}:#{sku}"
+
+      # Short context boundary at exact launch instant (<= 272_000): 272_000 * 2 + 100 * 10 = 545_000
+      assert {:ok, %{charged_credits: 545_000}} =
+               charge_repo(provider, sku, sol_launch, input: 272_000, output: 100)
+
+      # Long context boundary (> 272_000): 272_001 * 4 + 100 * 15 = 1_089_504
+      assert {:ok, %{charged_credits: 1_089_504}} =
+               charge_repo(provider, sku, sol_launch, input: 272_001, output: 100)
+
+      # Short-context cached tokens: 200_000 * 0.1 + 1_000 * 2.5 + 100 * 10 = 23_500
+      assert {:ok, %{charged_credits: 23_500}} =
+               charge_repo(provider, sku, sol_launch,
+                 cache_read: 200_000,
+                 cache_write: 1_000,
+                 output: 100
+               )
+
+      # Long-context crossed via prompt + cache tokens (> 272_000) with long cache rates:
+      # 270_001 * 4 + 1_000 * 0.2 + 1_000 * 5 + 100 * 15 = 1_086_704
+      assert {:ok, %{charged_credits: 1_086_704}} =
+               charge_repo(provider, sku, sol_launch,
+                 input: 270_001,
+                 cache_read: 1_000,
+                 cache_write: 1_000,
+                 output: 100
+               )
+    end
+
+    # Same source_key replay on the exact launch boundary is idempotent (charged once)
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+    replay_account = "acct_gpt62_replay_#{uniq}"
+    replay_source = "src_gpt62_replay_#{uniq}"
+
+    replay_opts = [
+      account_id: replay_account,
+      source_key: replay_source
+    ]
+
+    assert {:ok, %{charged_credits: 1_086_704, idempotent: false}} =
+             charge_repo(
+               "opencode",
+               "gpt-6.2-sol",
+               sol_launch,
+               [input: 270_001, cache_read: 1_000, cache_write: 1_000, output: 100],
+               replay_opts
+             )
+
+    assert {:ok, %{charged_credits: 1_086_704, idempotent: true}} =
+             charge_repo(
+               "opencode",
+               "gpt-6.2-sol",
+               sol_launch,
+               [input: 270_001, cache_read: 1_000, cache_write: 1_000, output: 100],
+               replay_opts
+             )
+
+    for {base, launch_at, before_launch, include_azure?} <- [
+          {"gpt-6.2-astra", sol_launch, ~U[2026-11-16 23:59:59Z], true},
+          {"gpt-6.3-astra", astra63_launch, ~U[2026-12-10 23:59:59Z], false}
+        ] do
+      routes =
+        [
+          {"openai", base},
+          {"openai", "openai/" <> base},
+          {"openrouter", "openai/" <> base},
+          {"cloudflare-ai-gateway", base},
+          {"vercel-ai-gateway", "openai/" <> base},
+          {"opencode", base}
+        ] ++ if(include_azure?, do: [{"azure-openai", base}], else: [])
+
+      for {provider, sku} <- routes do
+        assert Pricing.context_tiered?(provider, sku), "#{provider}:#{sku}"
+
+        # Short context boundary at exact launch instant (<= 272_000): 272_000 * 8 + 100 * 40 = 2_180_000
+        assert {:ok, %{charged_credits: 2_180_000}} =
+                 charge_repo(provider, sku, launch_at, input: 272_000, output: 100)
+
+        # Long context boundary (> 272_000): 272_001 * 16 + 100 * 60 = 4_358_016
+        assert {:ok, %{charged_credits: 4_358_016}} =
+                 charge_repo(provider, sku, launch_at, input: 272_001, output: 100)
+
+        # Short-context cached tokens: 200_000 * 0.4 + 1_000 * 10 + 100 * 40 = 94_000
+        assert {:ok, %{charged_credits: 94_000}} =
+                 charge_repo(provider, sku, launch_at,
+                   cache_read: 200_000,
+                   cache_write: 1_000,
+                   output: 100
+                 )
+
+        # Long-context cached tokens: 270_001 * 16 + 1_000 * 0.8 + 1_000 * 20 + 100 * 60 = 4_346_816
+        assert {:ok, %{charged_credits: 4_346_816}} =
+                 charge_repo(provider, sku, launch_at,
+                   input: 270_001,
+                   cache_read: 1_000,
+                   cache_write: 1_000,
+                   output: 100
+                 )
+      end
+
+      assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0}} =
+               charge_repo("openrouter", "openai/" <> base, before_launch, input: 1_000)
+
+      assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0}} =
+               charge_repo("opencode", base, before_launch, input: 1_000)
+    end
+
+    for {provider, sku} <- [
+          {"openrouter", "openai/gpt-6.2-sol"},
+          {"opencode", "gpt-6.2-sol"},
+          {"azure-openai", "gpt-6.2-sol"}
+        ] do
+      assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0}} =
+               charge_repo(provider, sku, ~U[2026-11-16 23:59:59Z], input: 1_000)
+    end
   end
 
   test "Claude Fable 5.1 and 5.2 (including 1h cache writes) charge across direct and gateway routes" do
@@ -78,7 +210,7 @@ defmodule BillingCore.GatewayAndFrontierPricingTest do
       assert {:ok, %{charged_credits: 14_800}} = charge_repo(provider, sku, at, usage)
     end
 
-    assert {:pending, _} =
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0}} =
              charge_repo("openrouter", "anthropic/claude-fable-5.2", ~U[2026-11-08 23:59:59Z],
                input: 100
              )
@@ -180,123 +312,54 @@ defmodule BillingCore.GatewayAndFrontierPricingTest do
              )
   end
 
-  test "explicit gateway prices outrank canonical vendor prices and non-pass-through SKUs do not fall back" do
+  test "explicit tiered gateway prices outrank tiered vendor prices" do
     at = ~U[2026-12-10 12:00:00Z]
 
-    catalog = [
-      %{
-        resource_kind: "llm",
-        provider: "openai",
-        sku: "gpt-6.1-terra",
-        component: "input:short_context",
-        meter_unit: "token",
-        usd_micros_per_unit: 1.0,
-        effective_at: ~U[2026-10-26 00:00:00Z]
-      },
-      %{
-        resource_kind: "llm",
-        provider: "openrouter",
-        sku: "openai/gpt-6.1-terra",
-        component: "input:short_context",
-        meter_unit: "token",
-        usd_micros_per_unit: 3.0,
-        effective_at: ~U[2026-10-26 00:00:00Z]
-      }
-    ]
+    # Seeded OpenAI rates are 1 for short context and 2 for long context.
+    # These OpenRouter fixtures live in this test's sandbox transaction.
+    insert_override("input:short_context", 3)
 
-    state = State.new(pricing_catalog: catalog)
+    event = repo_event("openrouter", "openai/gpt-6.1-terra", at, input: 1_000)
 
-    assert {:ok, %{charged_credits: 3_000}, _} =
-             Charges.charge_meter_event(%{
-               state: state,
-               billing_account_id: "acct_override",
-               source_key: "override:1",
-               resource_kind: "llm",
-               provider: "openrouter",
-               sku: "openai/gpt-6.1-terra",
-               metered_at: at,
-               quantity: 0,
-               typed_sink: false,
-               meter_components: [%{component: "input", quantity: 1_000, meter_unit: "token"}]
-             })
+    assert {:ok,
+            %{
+              id: id,
+              status: "grace",
+              charged_credits: 3_000,
+              pricing_components: [%{component: :input, calculated_credits: 3_000}]
+            }} = RepoCharges.charge_meter_event(event)
 
-    # Flat (non-tiered) gateway price must outrank tiered upstream vendor prices
-    # on BOTH short-context and long-context requests (in-memory and RepoCharges).
-    flat_catalog = [
-      %{
-        resource_kind: "llm",
-        provider: "openai",
-        sku: "gpt-6.1-terra",
-        component: "input:short_context",
-        meter_unit: "token",
-        usd_micros_per_unit: 1.0,
-        effective_at: ~U[2026-10-26 00:00:00Z]
-      },
-      %{
-        resource_kind: "llm",
-        provider: "openai",
-        sku: "gpt-6.1-terra",
-        component: "input:long_context",
-        meter_unit: "token",
-        usd_micros_per_unit: 2.0,
-        effective_at: ~U[2026-10-26 00:00:00Z]
-      },
-      %{
-        resource_kind: "llm",
-        provider: "openrouter",
-        sku: "openai/gpt-6.1-terra",
-        component: "input",
-        meter_unit: "token",
-        usd_micros_per_unit: 3.0,
-        effective_at: ~U[2026-10-26 00:00:00Z]
-      }
-    ]
+    assert {:ok, %{id: ^id, status: "grace", charged_credits: 3_000, idempotent: true}} =
+             RepoCharges.charge_meter_event(event)
+  end
 
-    flat_state = State.new(pricing_catalog: flat_catalog)
+  test "flat gateway prices outrank tiered vendor prices and non-pass-through SKUs do not fall back" do
+    at = ~U[2026-12-10 12:00:00Z]
 
-    for {qty, expected} <- [{272_000, 816_000}, {272_001, 816_003}] do
-      assert {:ok, %{charged_credits: ^expected}, _} =
-               Charges.charge_meter_event(%{
-                 state: flat_state,
-                 billing_account_id: "acct_flat_override",
-                 source_key: "flat_override:#{qty}",
-                 resource_kind: "llm",
-                 provider: "openrouter",
-                 sku: "openai/gpt-6.1-terra",
-                 metered_at: at,
-                 quantity: 0,
-                 typed_sink: false,
-                 meter_components: [%{component: "input", quantity: qty, meter_unit: "token"}]
-               })
+    insert_override("input", 3)
+    insert_override("output", 9)
+
+    # An explicit flat gateway price beats the tiered upstream price on both sides.
+    for {quantity, input_credits} <- [{272_000, 816_000}, {272_001, 816_003}] do
+      for usage <- [[input: quantity], [input: quantity, output: 100]] do
+        expected = input_credits + 9 * Keyword.get(usage, :output, 0)
+        event = repo_event("openrouter", "openai/gpt-6.1-terra", at, usage)
+
+        assert {:ok,
+                %{id: id, status: "grace", charged_credits: ^expected, pricing_components: priced}} =
+                 RepoCharges.charge_meter_event(event)
+
+        assert Enum.map(priced, &{&1.component, &1.quantity, &1.usd_micros_per_unit}) ==
+                 Enum.map(usage, fn {component, quantity} ->
+                   {component, quantity, %{input: 3, output: 9}[component]}
+                 end)
+
+        assert {:ok, %{id: ^id, status: "grace", charged_credits: ^expected, idempotent: true}} =
+                 RepoCharges.charge_meter_event(event)
+      end
     end
 
-    # Same flat-gateway vs tiered-upstream check through RepoCharges against Postgres
-    Repo.query!(
-      """
-      INSERT INTO meter_pricing_catalog
-        (id, resource_kind, provider, sku, component, meter_unit, usd_micros_per_unit,
-         credits_per_usd, effective_at, expires_at, version)
-      VALUES
-        ($1, 'llm', 'openrouter', 'openai/gpt-6.1-terra', 'input', 'token', 3.0, 1000000,
-         TIMESTAMPTZ '2026-10-26 00:00:00Z', NULL, 'test-flat-override'),
-        ($2, 'llm', 'openrouter', 'openai/gpt-6.1-terra', 'output', 'token', 9.0, 1000000,
-         TIMESTAMPTZ '2026-10-26 00:00:00Z', NULL, 'test-flat-override')
-      """,
-      [
-        "test-flat-override:input:#{SystemsRuntime.Proc.unique_integer([:positive])}",
-        "test-flat-override:output:#{SystemsRuntime.Proc.unique_integer([:positive])}"
-      ]
-    )
-
-    # Short (<= 272_000): 272_000*3 + 100*9 = 816_900
-    assert {:ok, %{charged_credits: 816_900}} =
-             charge_repo("openrouter", "openai/gpt-6.1-terra", at, input: 272_000, output: 100)
-
-    # Long (> 272_000): 272_001*3 + 100*9 = 816_903
-    assert {:ok, %{charged_credits: 816_903}} =
-             charge_repo("openrouter", "openai/gpt-6.1-terra", at, input: 272_001, output: 100)
-
-    # Workers AI, OpenRouter auto-aliases, and modifier-suffixed SKUs must stay pending
+    # Workers AI, OpenRouter auto-aliases, and modifier-suffixed SKUs must be waived (unpriced)
     for {provider, sku} <- [
           {"openrouter", "openai/gpt-6.1-terra:free"},
           {"openrouter", "openai/gpt-6.1-terra:nitro"},
@@ -304,7 +367,14 @@ defmodule BillingCore.GatewayAndFrontierPricingTest do
           {"cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.2"}
         ] do
       assert Pricing.catalog_identities(provider, sku) == [{provider, sku}]
-      assert {:pending, _} = charge_repo(provider, sku, at, input: 1_000)
+
+      event = repo_event(provider, sku, at, input: 1_000)
+
+      assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0}} =
+               RepoCharges.charge_meter_event(event)
+
+      assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: true}} =
+               RepoCharges.charge_meter_event(event)
     end
   end
 
@@ -379,6 +449,7 @@ defmodule BillingCore.GatewayAndFrontierPricingTest do
       "surface" => "comma",
       "product_owner_type" => "workspace",
       "product_owner_id" => ws_id,
+      "pending_reason" => "pool_window_grant_pending",
       "meter_components" => [
         %{"component" => "input", "meter_unit" => "token", "quantity" => 10_000},
         %{"component" => "cache_read", "meter_unit" => "token", "quantity" => 20_000},
@@ -451,12 +522,32 @@ defmodule BillingCore.GatewayAndFrontierPricingTest do
              ).rows
   end
 
-  defp charge_repo(provider, sku, at, usage) do
-    uniq = SystemsRuntime.Proc.unique_integer([:positive])
-    account_id = "acct_gw_#{uniq}"
-    source_key = "src_gw_#{uniq}"
+  defp insert_override(component, rate) do
+    Repo.query!(
+      """
+      INSERT INTO meter_pricing_catalog
+        (id, resource_kind, provider, sku, component, meter_unit, usd_micros_per_unit,
+         credits_per_usd, effective_at, expires_at, version)
+      VALUES
+        ($1, 'llm', 'openrouter', 'openai/gpt-6.1-terra', $2, 'token', $3::integer, 1000000,
+         TIMESTAMPTZ '2026-12-10 00:00:00Z', NULL, 'test-gateway-override')
+      """,
+      ["test-gateway-override:#{component}", component, rate]
+    )
+  end
 
-    RepoCharges.charge_meter_event(%{
+  defp charge_repo(provider, sku, at, usage, opts \\ []) do
+    provider
+    |> repo_event(sku, at, usage, opts)
+    |> RepoCharges.charge_meter_event()
+  end
+
+  defp repo_event(provider, sku, at, usage, opts \\ []) do
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+    account_id = Keyword.get(opts, :account_id, "acct_gw_#{uniq}")
+    source_key = Keyword.get(opts, :source_key, "src_gw_#{uniq}")
+
+    %{
       repo: Repo,
       billing_account_id: account_id,
       source_key: source_key,
@@ -472,6 +563,6 @@ defmodule BillingCore.GatewayAndFrontierPricingTest do
         Enum.map(usage, fn {component, qty} ->
           %{component: component, meter_unit: :token, quantity: qty}
         end)
-    })
+    }
   end
 end

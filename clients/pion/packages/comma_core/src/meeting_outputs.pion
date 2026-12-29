@@ -54,9 +54,11 @@ struct MeetingJob {
   title : String
   stem : String
   source_path : String
-  space : String
+  recording_space : String
+  mut space : String
   path : String
-  apart : Bool
+  mut apart : Bool
+  mut place_locked : Bool
   completed : Array[String]
   gen : Int
   mut held_through : Option[Int64]
@@ -166,8 +168,9 @@ fn Core::meeting_watch_outputs(self : Core, e : comma_protocol::MeetingEntry) ->
   if self.meeting_job_held(e.occurrence_id) {
     return
   }
+  let local_rec = f.recording.space.starts_with("local:")
   // (a recording in the person's Drive, sent on to a workspace without one: tasks.ts `isolatedSpace`)
-  let apart = !f.recording.space.starts_with("local:") && self.meeting_is_local_archive_target(e)
+  let apart = !local_rec && self.meeting_is_local_archive_target(e)
   let o = self.meeting.outputs
   o.seq = o.seq + 1
   let completed : Array[String] = []
@@ -184,9 +187,11 @@ fn Core::meeting_watch_outputs(self : Core, e : comma_protocol::MeetingEntry) ->
     title: e.name,
     stem: comma_protocol::meeting_recording_stem(f.recording.file_name),
     source_path: f.source_path,
-    space: if f.recording.space.starts_with("local:") || apart { "" } else { f.recording.space },
+    recording_space: f.recording.space,
+    space: if local_rec || apart { "" } else { f.recording.space },
     path: f.recording.path,
     apart,
+    place_locked: false,
     completed,
     gen: self.lease_gen(),
     held_through: None,
@@ -361,6 +366,28 @@ fn Core::meeting_job_attachment(self : Core, j : MeetingJob, ext : String, body 
         let _ = self.api_request("PATCH", comma_protocol::conversation_path(j.group_id, j.task_id), Some(comma_protocol::jobj([("title", comma_protocol::jstr(t))])), Pending::Meeting(j.gen, MeetingReq::Ignore))
       }
       None => ()
+    }
+  }
+  let local_rec = j.recording_space.starts_with("local:")
+  if local_rec {
+    j.apart = false
+    j.space = ""
+  } else {
+    let local_now = match self.meeting_find(j.id) {
+      Some(e) if e.account == j.account && e.workspace == Some((j.workspace_id, j.group_id)) =>
+        self.meeting_is_local_archive_target(e)
+      _ => true
+    }
+    if local_now {
+      j.apart = true
+      j.space = ""
+      j.place_locked = true
+    } else if !j.place_locked {
+      j.apart = false
+      j.space = j.recording_space
+    }
+    if j.apart {
+      j.place_locked = true
     }
   }
   let o = self.meeting.outputs

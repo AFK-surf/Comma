@@ -21,7 +21,6 @@ fn multi_tasks() -> Array[comma_app_state::TaskItem] {
 test "P-734: three capsules, member and skill icons share one right-aligned bubble and wrap without overlapping" {
   let m = mention_home()
   let row = multi_said()
-  let tool = umt_glyph("WindowCursorIcon")
   let t = umt_page(row, m)
   for width in [640.0, 224.0] {
     t.resize(width, 600.0)
@@ -31,10 +30,9 @@ test "P-734: three capsules, member and skill icons share one right-aligned bubb
     let b = bubbles[0]
     let shown = "Mia Chen Draft Computer use Check + Send."
     debug_assert(umt_text(t) == shown && message_shown_words(m, row) == shown, "all the words, once: \{umt_text(t)}")
-    debug_assert(umt_icons(t).length() == 2 && umt_icons(t)[0].x == t.run_rects("Mia Chen")[0].0, "member kept before the first capsule")
-    umt_icon_at(t, tool, "Computer use")
+    debug_assert(umt_icons(t).length() == 1 && umt_icons(t)[0].x == t.run_rects("Mia Chen")[0].0, "member kept before the first capsule")
     let chips : Array[(Double, Double, Double, Double)] = []
-    for label in ["Draft", "Check", "Send"] {
+    for label in ["Draft", "Computer use", "Check", "Send"] {
       let rs = t.run_rects(label)
       debug_assert(rs.length() == 1 && rs[0].2 > 0.0 && rs[0].3 > 0.0, "unbroken " + label)
       let (x, y, w, h) = rs[0]
@@ -43,7 +41,7 @@ test "P-734: three capsules, member and skill icons share one right-aligned bubb
       for d in umt_icons(t) { debug_assert(ctc_rects_disjoint(x, y, w, h, d.x, d.y, d.w, d.h), "an icon clears every capsule") }
       chips.push(rs[0])
     }
-    if width == 224.0 { debug_assert(chips[2].1 > chips[0].1, "wrap at narrow width") }
+    if width == 224.0 { debug_assert(chips[3].1 > chips[0].1, "wrap at narrow width") }
   }
   debug_assert(message_copy_words(row) == UMT_MIA + " [Draft](comma:task/t-a) /computer-use [Check](comma:task/t-b) + [Send](comma:task/t-c).", "Copy preserves every target")
   t.dispose()

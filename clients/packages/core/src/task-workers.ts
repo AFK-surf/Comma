@@ -165,7 +165,11 @@ function boundWorker(event: {
     | null
     | undefined;
   run?: CommaTaskRun | undefined;
-  participants: readonly { participant_id: string; state: string }[];
+  participants: readonly {
+    participant_id: string;
+    state: string;
+    tool_name?: string | undefined;
+  }[];
 }): TaskWorker | null {
   const bound = event.bound_worker;
   if (!bound) return null;
@@ -173,13 +177,16 @@ function boundWorker(event: {
     (candidate) => candidate.participant_id === bound.participant_id
   );
   const vendor = taskRun(event.run)?.vendor;
+  const active = participant?.state === "active";
+  const toolName = active ? participant?.tool_name : undefined;
   return {
     ...(vendor ? { vendor } : {}),
+    ...(toolName ? { toolName } : {}),
     avatarId: bound.actor_id ?? bound.participant_id,
     name: bound.name,
     participantId: bound.participant_id,
     // The feed omits a waiting Participant: listed and active means working.
-    active: participant?.state === "active",
+    active,
     failed: participant?.state === "error",
   };
 }

@@ -1,8 +1,9 @@
 import "@comma/ui/styles.css";
 
 import {
+  ChatPanelAudio,
+  ChatPanelPictureInPictureProvider,
   ChatPanelVideo,
-  ChatPanelVideoPictureInPictureProvider,
 } from "@comma/ui/components/chat-panel";
 import {
   DraggableRecorder,
@@ -16,13 +17,17 @@ const videoSource = new URL(
   "../../../../../packages/ui/src/components/chat-panel/assets/generated-video-preview.webm",
   import.meta.url
 ).href;
+const soundSource = new URL(
+  "../../../../../packages/ui/src/components/chat-panel/assets/generated-audio-preview.mp3",
+  import.meta.url
+).href;
 const poster =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1112' height='642'%3E%3Crect width='1112' height='642' fill='%230f40f2'/%3E%3C/svg%3E";
 
 const idle = () => undefined;
 
 /**
- * The app shell around a chat video and a live recording: a rail, then the
+ * The app shell around a chat's video and sound and a live recording: a rail, then the
  * content surface (its own stacking context, like `.comma-content`) holding the
  * route area and the recorder. Stop ends the recording like the host does.
  */
@@ -43,7 +48,7 @@ function VideoPictureInPictureRecorderFixture() {
           zIndex: 1,
         }}
       >
-        <ChatPanelVideoPictureInPictureProvider containment={area}>
+        <ChatPanelPictureInPictureProvider containment={area}>
           <div
             data-testid="route-area"
             ref={setArea}
@@ -57,6 +62,12 @@ function VideoPictureInPictureRecorderFixture() {
                   previewTitle="Walkthrough"
                   src={videoSource}
                 />
+                <div data-testid="sound" style={{ marginTop: 24 }}>
+                  <ChatPanelAudio
+                    label="launch-week-theme-final-mix.mp3"
+                    src={soundSource}
+                  />
+                </div>
               </div>
             </ScrollArea>
           </div>
@@ -71,7 +82,7 @@ function VideoPictureInPictureRecorderFixture() {
               />
             </DraggableRecorder>
           ) : null}
-        </ChatPanelVideoPictureInPictureProvider>
+        </ChatPanelPictureInPictureProvider>
       </section>
     </div>
   );

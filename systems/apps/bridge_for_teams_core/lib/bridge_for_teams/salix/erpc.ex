@@ -92,6 +92,8 @@ defmodule BridgeForTeams.Salix.Erpc do
   @provider_http SalixIM.ProviderHTTP
   @feishu_checks SalixIM.FeishuChecks
   @lark_checks SalixIM.LarkChecks
+  @slack_checks SalixIM.SlackChecks
+  @slack_onboarding SalixIM.SlackOnboarding
   @meeting_calendar_policy Salix.Bindings.MeetingCalendarPolicy
   @meeting_calendar_status Salix.Bindings.MeetingCalendarStatus
   @meeting_summary_replay Salix.Bindings.MeetingSummaryReplay
@@ -513,6 +515,21 @@ defmodule BridgeForTeams.Salix.Erpc do
       )
 
   @impl true
+  def create_slack_connect_from_config_token(tenant_id, group_id, attrs) do
+    call(
+      SalixIM.SlackAppProvisioner,
+      :create_connect_from_config_token,
+      [tenant_id, group_id, attrs],
+      timeout: 30_000,
+      hint: group_id
+    )
+    |> normalize_optional_rpc_error(
+      SalixIM.SlackAppProvisioner,
+      :create_connect_from_config_token
+    )
+  end
+
+  @impl true
   def update_slack_im_connect(tenant_id, group_id, connect_id, attrs),
     do:
       call(@provider_connects, :update_slack_im_connect, [tenant_id, group_id, connect_id, attrs],
@@ -696,6 +713,44 @@ defmodule BridgeForTeams.Salix.Erpc do
       call(@lark_checks, :bot_identity, [params],
         hint: params["connect_id"] || params[:connect_id]
       )
+
+  @impl true
+  def slack_bot_health(params) do
+    call(@slack_checks, :bot_health, [params], hint: params["connect_id"] || params[:connect_id])
+    |> normalize_optional_rpc_error(@slack_checks, :bot_health)
+  end
+
+  @impl true
+  def slack_public_channels(params) do
+    call(@slack_onboarding, :list_public_channels, [params],
+      hint: params["connect_id"] || params[:connect_id]
+    )
+    |> normalize_optional_rpc_error(@slack_onboarding, :list_public_channels)
+  end
+
+  @impl true
+  def slack_join_channels(params) do
+    call(@slack_onboarding, :join_channels, [params],
+      timeout: 30_000,
+      hint: params["connect_id"] || params[:connect_id]
+    )
+    |> normalize_optional_rpc_error(@slack_onboarding, :join_channels)
+  end
+
+  defp normalize_optional_rpc_error(
+         {:error, {:error, {:exception, :undef, [{mod, fun, _args, _loc} | _]}}},
+         mod,
+         fun
+       ),
+       do: {:error, :unavailable}
+
+  defp normalize_optional_rpc_error({:error, {:error, :undef}}, _mod, _fun),
+    do: {:error, :unavailable}
+
+  defp normalize_optional_rpc_error({:error, {:badrpc, _reason}}, _mod, _fun),
+    do: {:error, :unavailable}
+
+  defp normalize_optional_rpc_error(other, _mod, _fun), do: other
 
   @impl true
   def meeting_calendar_policy(params),
@@ -1831,6 +1886,10 @@ defmodule BridgeForTeams.Salix.Erpc do
     do: call(@loops, :end_owned, [agent_id, loop_id], hint: agent_id)
 
   @impl true
+  def update_loop_trigger(agent_id, loop_id, attrs) when is_map(attrs),
+    do: call(@loops, :update_trigger, [agent_id, loop_id, attrs], hint: agent_id)
+
+  @impl true
   def create_schedule(attrs) do
     with {:ok, id, attrs} <- pop_schedule_id(attrs) do
       call(@schedules, :create, [id, attrs], hint: id)
@@ -1959,6 +2018,22 @@ defmodule BridgeForTeams.Salix.Erpc do
       hint: tenant,
       timeout: timeout
     )
+  end
+
+  @impl true
+  def slack_activity_status(group_id, connect_id \\ nil, opts \\ [])
+      when is_binary(group_id) and is_list(opts) do
+    timeout = Keyword.get(opts, :timeout, 2_000)
+
+    case call(SalixIM.SlackActivity, :status, [group_id, connect_id, opts],
+           hint: group_id,
+           timeout: timeout
+         ) do
+      {:error, {:error, :undef}} -> {:error, :unavailable}
+      {:error, {:error, {:exception, :undef, _}}} -> {:error, :unavailable}
+      {:error, {:undef, _}} -> {:error, :unavailable}
+      other -> other
+    end
   end
 
   @doc """

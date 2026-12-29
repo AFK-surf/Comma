@@ -28,9 +28,9 @@ defmodule SalixStore.DynamicUIView do
   @sizes ~w(regular large expanded chat)
   @densities ~w(compact comfortable)
   # The glyphs every client draws (viewTree.ts `VIEW_ICONS`).
-  @glyphs ~w(sun moon cloud partly-cloudy rain snow clock calendar location bell check info tag train airplane car shopping-bag)
+  @glyphs ~w(sun moon cloud partly-cloudy rain snow clock calendar location bell check info tag train airplane car shopping-bag git-pr git-merge git-commit git-branch circle-dot file-text users message-square check-circle alert-circle)
   # The services every client draws as their own logos (viewTree.ts `VIEW_BRANDS`).
-  @brands ~w(github linear slack notion figma stripe google gmail google-calendar google-drive google-meet zoom microsoft-teams outlook telegram wechat feishu dropbox hubspot)
+  @brands ~w(github linear jira slack notion figma stripe google gmail google-calendar google-drive google-meet zoom microsoft-teams outlook telegram wechat feishu dropbox hubspot)
   @icons @glyphs ++ @brands
   @statuses ~w(done active waiting failed todo)
   @max_people 12
@@ -48,8 +48,16 @@ defmodule SalixStore.DynamicUIView do
 
   @type error :: {:error, String.t(), String.t(), String.t()}
 
+  alias SalixStore.IntelligentUI.Compiler
+
   @spec validate(term(), term(), :authored | :drawn) :: :ok | error()
   def validate(view, state, limits \\ :authored)
+
+  def validate(%{"format" => "cir/1"}, _state, _limits) do
+    {:error, "view",
+     "CIR v1 payloads must be validated via SalixStore.IntelligentUI.Compiler.validate_cir/1, not as a legacy declarative view",
+     "Pass CIR v1 payloads to SalixStore.IntelligentUI.Compiler.validate_cir/1 or use `code`"}
+  end
 
   def validate(view, state, limits) when is_map(view) do
     with :ok <- validate_state(state),
@@ -63,6 +71,17 @@ defmodule SalixStore.DynamicUIView do
     {:error, "view", "view must be a JSON object with a type field",
      "Pass a declarative view node such as {\"type\":\"surface\",\"children\":[...]}"}
   end
+
+  @doc """
+  Authoritative UI payload/view version level:
+  - `6` for CIR v1 (`format: "cir/1"`)
+  - `5` for level 5 declarative view trees (`level5?/1`)
+  - `4` for base declarative view trees
+  """
+  @spec level(map()) :: 4 | 5 | 6
+  def level(%{"format" => "cir/1"}), do: Compiler.version()
+  def level(%{"view" => %{} = view}), do: if(level5?(view), do: 5, else: 4)
+  def level(%{} = view), do: if(level5?(view), do: 5, else: 4)
 
   @doc """
   Whether the tree uses something a level 4 runtime cannot show or would show
@@ -113,15 +132,66 @@ defmodule SalixStore.DynamicUIView do
   - The title of an `inset`, which has no such field, becomes a label at its top.
   - A chat message shows what `expanded` shows when no condition names `chat`. Without this a
     view laid out only for Home is an empty card in the conversation that delivers it.
+  - Harmless presentation slips (unregistered string `icon` names, casing/whitespace on style
+    enums, `{label}` badge objects where a plain string badge is expected, padded timestamps) are
+    normalized so models do not burn a full rewrite round-trip on minor cosmetic typos.
   """
   @spec complete(term()) :: term()
   def complete(view) do
-    view = view |> fill_tab_ids() |> label_insets()
-
-    if Enum.any?(conditions(view), &("chat" in sizes(&1))),
-      do: view,
-      else: expanded_in_chat(view)
+    view
+    |> normalize_harmless()
+    |> fill_tab_ids()
+    |> label_insets()
+    |> expanded_in_chat()
   end
+
+  @normalizable_enum_keys ~w(tone gap align justify role variant direction density status marker style chart kind anchor)
+
+  defp normalize_harmless(%{} = node) do
+    node
+    |> Map.new(fn {key, value} -> {key, normalize_harmless_field(key, value, node)} end)
+    |> drop_unknown_string_icon()
+  end
+
+  defp normalize_harmless(nodes) when is_list(nodes), do: Enum.map(nodes, &normalize_harmless/1)
+  defp normalize_harmless(other), do: other
+
+  defp normalize_harmless_field("icon", value, _node) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if String.starts_with?(trimmed, "https://") or String.starts_with?(trimmed, "http://") do
+      trimmed
+    else
+      trimmed
+      |> String.downcase()
+      |> String.replace(~r/[\s_]+/, "-")
+    end
+  end
+
+  defp normalize_harmless_field("badge", %{"label" => label}, _node) when is_binary(label),
+    do: String.trim(label)
+
+  defp normalize_harmless_field(key, value, _node)
+       when key in @normalizable_enum_keys and is_binary(value) do
+    value |> String.trim() |> String.downcase()
+  end
+
+  defp normalize_harmless_field(key, value, _node)
+       when key in ["observedAt", "at"] and is_binary(value) do
+    String.trim(value)
+  end
+
+  defp normalize_harmless_field(_key, value, _node), do: normalize_harmless(value)
+
+  defp drop_unknown_string_icon(%{"icon" => icon} = node) when is_binary(icon) do
+    if icon in @icons or valid_public_https_icon_url?(icon) do
+      node
+    else
+      Map.delete(node, "icon")
+    end
+  end
+
+  defp drop_unknown_string_icon(node), do: node
 
   defp label_insets(%{"type" => "inset", "title" => title, "children" => children} = node)
        when is_binary(title) and is_list(children) do
@@ -138,32 +208,36 @@ defmodule SalixStore.DynamicUIView do
 
   defp label(text), do: %{"type" => "text", "role" => "label", "text" => text}
 
-  defp conditions(%{} = node) do
-    own = if is_binary(node["when"]), do: [node["when"]], else: []
-    own ++ Enum.flat_map(Map.values(node), &conditions/1)
-  end
-
-  defp conditions(nodes) when is_list(nodes), do: Enum.flat_map(nodes, &conditions/1)
-  defp conditions(_), do: []
-
-  defp sizes(condition) do
-    case size_condition(condition) do
-      {_operator, sizes} -> sizes
-      nil -> []
-    end
-  end
-
   defp expanded_in_chat(%{} = node) do
     node = Map.new(node, fn {key, value} -> {key, expanded_in_chat(value)} end)
 
     case size_condition(node["when"]) do
       {operator, sizes} ->
+        uniq_sizes = Enum.uniq(sizes)
+
         cond do
-          "expanded" not in sizes -> node
-          # Every other size is named already: the condition holds everywhere, or in chat alone.
-          length(sizes) + 1 < length(@sizes) -> %{node | "when" => node["when"] <> "|chat"}
-          operator == :eq -> Map.delete(node, "when")
-          true -> node
+          # This node explicitly names `chat`: keep its own condition untouched
+          # without suppressing completion on sibling or descendant nodes.
+          "chat" in uniq_sizes ->
+            node
+
+          # `$size=regular`, `$size=large`, `$size=regular|large`, `$size!=regular`,
+          # `$size!=large`, `$size!=regular|large` already evaluate identically in
+          # `chat` and `expanded`.
+          "expanded" not in uniq_sizes ->
+            node
+
+          # `$size=expanded`, `$size=large|expanded`, `$size!=expanded`, etc.
+          length(uniq_sizes) + 1 < length(@sizes) ->
+            %{node | "when" => node["when"] <> "|chat"}
+
+          # `$size=regular|large|expanded`: holds in every size including `chat`.
+          operator == :eq ->
+            Map.delete(node, "when")
+
+          # `$size!=regular|large|expanded`: excludes all Home sizes, i.e. chat-only.
+          operator == :neq ->
+            %{node | "when" => "$size=chat"}
         end
 
       nil ->
@@ -174,30 +248,97 @@ defmodule SalixStore.DynamicUIView do
   defp expanded_in_chat(nodes) when is_list(nodes), do: Enum.map(nodes, &expanded_in_chat/1)
   defp expanded_in_chat(other), do: other
 
-  defp fill_tab_ids(%{"type" => "tabs", "items" => [_ | _] = items} = node) do
-    taken = for %{"id" => id} <- items, do: id
-
-    items =
-      items
-      |> Enum.with_index(1)
-      |> Enum.map(fn
-        {%{} = item, n} -> item |> put_id(free_tab_id(n, taken)) |> fill_tab_ids()
-        {item, _n} -> item
-      end)
-
-    node |> Map.put("items", items) |> put_id("tabs")
+  defp fill_tab_ids(view) do
+    taken_tabs = collect_tabs_ids(view, MapSet.new())
+    {completed, _state} = do_fill_tab_ids(view, {1, taken_tabs})
+    completed
   end
 
-  defp fill_tab_ids(%{} = node) do
-    Enum.reduce(~w(children body), node, fn key, node ->
+  defp collect_tabs_ids(%{"type" => "tabs"} = node, acc) do
+    acc =
+      case node["id"] do
+        id when is_binary(id) and id != "" -> MapSet.put(acc, id)
+        _ -> acc
+      end
+
+    Enum.reduce(List.wrap(node["items"]), acc, fn
+      %{"body" => body}, acc when is_list(body) ->
+        Enum.reduce(body, acc, &collect_tabs_ids/2)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp collect_tabs_ids(%{} = node, acc) do
+    Enum.reduce(~w(children body), acc, fn key, acc ->
       case node do
-        %{^key => [_ | _] = nodes} -> %{node | key => Enum.map(nodes, &fill_tab_ids/1)}
-        _ -> node
+        %{^key => nodes} when is_list(nodes) -> Enum.reduce(nodes, acc, &collect_tabs_ids/2)
+        _ -> acc
       end
     end)
   end
 
-  defp fill_tab_ids(other), do: other
+  defp collect_tabs_ids(_, acc), do: acc
+
+  defp do_fill_tab_ids(%{"type" => "tabs", "items" => [_ | _] = items} = node, {next_idx, taken}) do
+    {node, state} =
+      case node["id"] do
+        id when not is_nil(id) ->
+          {node, {next_idx, taken}}
+
+        nil ->
+          {tabs_id, next_idx, taken} = alloc_tabs_id(next_idx, taken)
+          {Map.put(node, "id", tabs_id), {next_idx, taken}}
+      end
+
+    taken_items = for %{"id" => id} <- items, do: id
+
+    {rev_items, final_state} =
+      items
+      |> Enum.with_index(1)
+      |> Enum.reduce({[], state}, fn
+        {%{} = item, n}, {acc, st} ->
+          item = put_id(item, free_tab_id(n, taken_items))
+          {filled_item, next_st} = do_fill_tab_ids(item, st)
+          {[filled_item | acc], next_st}
+
+        {item, _n}, {acc, st} ->
+          {[item | acc], st}
+      end)
+
+    {Map.put(node, "items", Enum.reverse(rev_items)), final_state}
+  end
+
+  defp do_fill_tab_ids(%{} = node, state) do
+    Enum.reduce(~w(children body), {node, state}, fn key, {acc_node, acc_state} ->
+      case acc_node do
+        %{^key => [_ | _] = nodes} ->
+          {rev_nodes, next_state} =
+            Enum.reduce(nodes, {[], acc_state}, fn child, {list_acc, st} ->
+              {filled, next_st} = do_fill_tab_ids(child, st)
+              {[filled | list_acc], next_st}
+            end)
+
+          {%{acc_node | key => Enum.reverse(rev_nodes)}, next_state}
+
+        _ ->
+          {acc_node, acc_state}
+      end
+    end)
+  end
+
+  defp do_fill_tab_ids(other, state), do: {other, state}
+
+  defp alloc_tabs_id(n, taken) do
+    candidate = "tabs_#{n}"
+
+    if MapSet.member?(taken, candidate) do
+      alloc_tabs_id(n + 1, taken)
+    else
+      {candidate, n + 1, MapSet.put(taken, candidate)}
+    end
+  end
 
   defp put_id(%{"id" => id} = node, _) when not is_nil(id), do: node
   defp put_id(node, id), do: Map.put(node, "id", id)
@@ -256,6 +397,8 @@ defmodule SalixStore.DynamicUIView do
   defp level5_action?(_), do: false
 
   @spec extract_title(term()) :: String.t() | nil
+  def extract_title(%{"format" => "cir/1"} = cir), do: Compiler.extract_title(cir)
+
   def extract_title(%{"type" => "surface", "title" => title}) when is_binary(title) do
     normalize_title(title)
   end
@@ -391,7 +534,7 @@ defmodule SalixStore.DynamicUIView do
          :ok <- optional_enum(node["tone"], @tones, "surface.tone"),
          :ok <- optional_enum(node["status"], @statuses, "surface.status"),
          :ok <- optional_people(node["people"], "surface.people"),
-         :ok <- optional_enum(node["icon"], @icons, "surface.icon"),
+         :ok <- optional_icon(node["icon"], "surface.icon"),
          :ok <- optional_enum(node["density"], @densities, "surface.density"),
          :ok <- optional_text(node["source"], "surface.source", 120),
          :ok <- optional_iso_time(node["observedAt"], "surface.observedAt") do
@@ -1133,7 +1276,7 @@ defmodule SalixStore.DynamicUIView do
          :ok <- required_text(item["title"], "list.items[].title", 200),
          :ok <- optional_text(item["subtitle"], "list.items[].subtitle", 300),
          :ok <- optional_text(item["lead"], "list.items[].lead", 16),
-         :ok <- optional_enum(item["icon"], @icons, "list.items[].icon"),
+         :ok <- optional_icon(item["icon"], "list.items[].icon"),
          :ok <- optional_enum(item["status"], @statuses, "list.items[].status"),
          :ok <- optional_people(item["people"], "list.items[].people"),
          :ok <- optional_enum(item["tone"], @tones, "list.items[].tone"),
@@ -1380,6 +1523,86 @@ defmodule SalixStore.DynamicUIView do
   defp valid_scalar?(v) when is_nil(v) or is_boolean(v) or is_number(v), do: true
   defp valid_scalar?(v) when is_binary(v), do: String.length(v) <= @max_text
   defp valid_scalar?(_), do: false
+
+  defp optional_icon(nil, _field), do: :ok
+
+  defp optional_icon(val, field) when is_binary(val) do
+    if val in @icons or valid_public_https_icon_url?(val) do
+      :ok
+    else
+      {:error, "view", "#{field} must be a supported icon name or a public HTTPS URL",
+       "Use a built-in icon/brand name or a public https:// icon URL"}
+    end
+  end
+
+  defp optional_icon(_val, field) do
+    {:error, "view", "#{field} must be a supported icon name or a public HTTPS URL",
+     "Use a built-in icon/brand name or a public https:// icon URL"}
+  end
+
+  @doc "Returns true when `value` is a bounded, public HTTPS icon URL."
+  @spec valid_public_https_icon_url?(term()) :: boolean()
+  def valid_public_https_icon_url?(value) when is_binary(value) do
+    byte_size(value) <= 512 and
+      not String.contains?(value, "\\") and
+      not Regex.match?(~r/[\s\x00-\x1f\x7f]/, value) and
+      case URI.new(value) do
+        {:ok, %URI{scheme: "https", host: host, userinfo: nil}}
+        when is_binary(host) and host != "" ->
+          public_icon_host?(host)
+
+        _ ->
+          false
+      end
+  end
+
+  def valid_public_https_icon_url?(_), do: false
+
+  defp public_icon_host?(host) do
+    down = String.downcase(host)
+
+    cond do
+      down == "" or String.ends_with?(down, ".") ->
+        false
+
+      down == "localhost" or String.ends_with?(down, ".localhost") or
+        String.ends_with?(down, ".local") or String.ends_with?(down, ".internal") ->
+        false
+
+      true ->
+        case :inet.parse_strict_address(String.to_charlist(down)) do
+          {:ok, ip} ->
+            public_ip?(ip)
+
+          {:error, _} ->
+            last_label = down |> String.split(".") |> List.last()
+
+            if is_binary(last_label) and Regex.match?(~r/^(\d+|0x[0-9a-f]+)$/i, last_label) do
+              false
+            else
+              String.contains?(down, ".")
+            end
+        end
+    end
+  end
+
+  defp public_ip?({0, _, _, _}), do: false
+  defp public_ip?({10, _, _, _}), do: false
+  defp public_ip?({100, b, _, _}) when b >= 64 and b <= 127, do: false
+  defp public_ip?({127, _, _, _}), do: false
+  defp public_ip?({169, 254, _, _}), do: false
+  defp public_ip?({172, b, _, _}) when b >= 16 and b <= 31, do: false
+  defp public_ip?({192, 168, _, _}), do: false
+  defp public_ip?({a, _, _, _}) when a >= 224, do: false
+  defp public_ip?({_, _, _, _}), do: true
+  defp public_ip?({0, 0, 0, 0, 0, 0, 0, 0}), do: false
+  defp public_ip?({0, 0, 0, 0, 0, 0, 0, 1}), do: false
+  defp public_ip?({0, 0, 0, 0, 0, 0xFFFF, _, _}), do: false
+  defp public_ip?({a, _, _, _, _, _, _, _}) when a >= 0xFC00 and a <= 0xFDFF, do: false
+  defp public_ip?({a, _, _, _, _, _, _, _}) when a >= 0xFE80 and a <= 0xFEBF, do: false
+  defp public_ip?({a, _, _, _, _, _, _, _}) when a >= 0xFF00, do: false
+  defp public_ip?({_, _, _, _, _, _, _, _}), do: true
+  defp public_ip?(_), do: false
 
   defp https_resource?(value) when is_binary(value) do
     case URI.new(value) do

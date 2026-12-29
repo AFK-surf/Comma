@@ -38,6 +38,8 @@ export type ChatCreatedTask = TaskRef & {
   messageId: string | undefined;
   /** Needs review and unseen since it last updated; drives the blue dot. */
   needsAttention: boolean;
+  /** Set when this Task's primary deliverable is generating or editing an image. */
+  imageGeneration?: boolean | undefined;
   /**
    * The turn of the person's last request to the Router before the task was
    * announced; a Quick Chat's own task has the Quick Chat's turn. The reply
@@ -201,6 +203,7 @@ export function useChatCreatedTasks({
           before.requestTurnKey === candidate.requestTurnKey &&
           before.statusBucket === candidate.statusBucket &&
           before.needsInput === candidate.needsInput &&
+          before.imageGeneration === candidate.imageGeneration &&
           before.title === candidate.title &&
           before.turnKey === candidate.turnKey &&
           before.version === candidate.version
@@ -262,6 +265,12 @@ export function useChatCreatedTasks({
         statusBucket === "needs_review" &&
         taskReviewNeedsAttention(seenReviewMarks, ref.conversationId, updatedAt);
       const title = known?.title ?? projected?.title ?? ref.title ?? "";
+      const hasMiniApp = Boolean(known?.mini_app ?? projected?.miniApp);
+      const imageGeneration =
+        !hasMiniApp &&
+        (known?.image_generation === true || projected?.imageGeneration === true)
+          ? true
+          : undefined;
       const taskRef = resolveTaskRef(
         { ...ref, groupId: known?.group_id ?? projected?.groupId ?? ref.groupId },
         groupId
@@ -271,6 +280,7 @@ export function useChatCreatedTasks({
         ...taskRef,
         messageId: ref.messageId,
         needsAttention,
+        ...(imageGeneration ? { imageGeneration } : {}),
         loopStop,
         ...(loopStanding === undefined ? {} : { loopStanding }),
         requestTurnKey: ref.requestTurnKey,

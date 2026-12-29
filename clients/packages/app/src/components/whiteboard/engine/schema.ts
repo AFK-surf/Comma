@@ -79,6 +79,7 @@ export interface WhiteboardPendingTask {
   status: "running" | "failed";
   prompt: string | null;
   error: string | null;
+  source_cropped?: boolean | undefined;
 }
 
 export interface WhiteboardTombstone {
@@ -105,6 +106,7 @@ export interface WhiteboardNode {
   video?: WhiteboardVideoMeta | null | undefined;
   lineage: WhiteboardLineage;
   pending_task: WhiteboardPendingTask | null;
+  source_file_path?: string | undefined;
   updated_at_ms: number;
   hlc?: string | undefined;
   field_hlcs?: Record<string, string> | undefined;
@@ -600,6 +602,9 @@ export function cloneNode(node: WhiteboardNode): WhiteboardNode {
     ...(node.video ? { video: { ...node.video } } : {}),
     lineage: { ...node.lineage },
     pending_task: node.pending_task ? { ...node.pending_task } : null,
+    ...(node.source_file_path !== undefined
+      ? { source_file_path: node.source_file_path }
+      : {}),
     ...(node.hlc !== undefined ? { hlc: node.hlc } : {}),
     ...(node.field_hlcs ? { field_hlcs: { ...node.field_hlcs } } : {}),
   };
@@ -760,6 +765,9 @@ export function validateBoard(raw: unknown): ValidateBoardResult {
         status: pt.status,
         prompt: typeof pt.prompt === "string" ? pt.prompt : null,
         error: typeof pt.error === "string" ? pt.error : null,
+        ...(typeof pt.source_cropped === "boolean"
+          ? { source_cropped: pt.source_cropped }
+          : {}),
       };
     }
 
@@ -809,6 +817,9 @@ export function validateBoard(raw: unknown): ValidateBoardResult {
       ...(video ? { video } : {}),
       lineage,
       pending_task,
+      ...(typeof n.source_file_path === "string" && n.source_file_path.length > 0
+        ? { source_file_path: n.source_file_path }
+        : {}),
       updated_at_ms: n.updated_at_ms,
       ...(typeof n.hlc === "string" && n.hlc.length > 0 ? { hlc: n.hlc } : {}),
       ...(field_hlcs ? { field_hlcs } : {}),
@@ -942,6 +953,7 @@ export const MERGEABLE_NODE_FIELDS = [
   "video",
   "lineage",
   "pending_task",
+  "source_file_path",
 ] as const;
 
 export type MergeableNodeField = (typeof MERGEABLE_NODE_FIELDS)[number];
@@ -1007,6 +1019,9 @@ export function copyNodeField(
     else delete dst.video;
   } else if (field === "pending_task") {
     dst.pending_task = src.pending_task ? { ...src.pending_task } : null;
+  } else if (field === "source_file_path") {
+    if (src.source_file_path !== undefined) dst.source_file_path = src.source_file_path;
+    else delete dst.source_file_path;
   } else {
     (dst as unknown as Record<string, unknown>)[field] = src[field];
   }

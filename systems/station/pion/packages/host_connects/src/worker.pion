@@ -1,0 +1,1092 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "rand"
+import "thread"
+
+/// List all methods implemented by the binary. Scope and runtime availability
+/// determine which capabilities this connection advertises.
+pub fn build_metadata_message_full(
+  cfg : ConnectorConfig,
+  device_mode : Bool,
+  device_access : AccessLevel,
+  conn_scope : String,
+  dynamically_widened : Bool,
+  agent_runtimes : Option[Array[json::JsonValue]],
+  task_models : Option[json::JsonValue],
+) -> host_runtime::ConnectorMessage {
+  let scoped = conn_scope == SCOPE_LOCAL_FILE_READ
+  let boundary = if scoped {
+    "local-file-read-only"
+  } else {
+    "connector-direct"
+  }
+  let computer_use_tool = !scoped && host_computer_use_ready_for_config(cfg)
+  let live_control_tool = !scoped && host_live_control_ready_for_config(cfg)
+  let meeting_runtime = !scoped && meeting_runtime_configured(cfg.meet_url)
+  let android_device_tool = !scoped && device_mode
+  let screen_device_tool = !scoped && device_mode && host_has_simctl()
+  let local_file_import_v1 = cfg.local_file_index_root.trim() != ""
+  let runtime_probe_cap = !scoped && !dynamically_widened
+  let implemented : Array[json::JsonValue] = [
+    json::JsonValue::JStr("stat"),
+    json::JsonValue::JStr("read"),
+    json::JsonValue::JStr("write"),
+    json::JsonValue::JStr("delete"),
+    json::JsonValue::JStr("list"),
+    json::JsonValue::JStr("glob"),
+    json::JsonValue::JStr("grep"),
+    json::JsonValue::JStr("find_files"),
+    json::JsonValue::JStr("device_access"),
+    json::JsonValue::JStr("exec"),
+    json::JsonValue::JStr("process_start"),
+    json::JsonValue::JStr("process_list"),
+    json::JsonValue::JStr("process_write"),
+    json::JsonValue::JStr("process_tail"),
+    json::JsonValue::JStr("process_stop"),
+    json::JsonValue::JStr("http_request"),
+    json::JsonValue::JStr("lan_http_request"),
+    json::JsonValue::JStr("udp_request"),
+    json::JsonValue::JStr("lan_script"),
+    json::JsonValue::JStr("lan_tcp_dial"),
+    json::JsonValue::JStr("live_control"),
+    json::JsonValue::JStr("computer_use"),
+    json::JsonValue::JStr("meeting_join"),
+    json::JsonValue::JStr("meeting_leave"),
+    json::JsonValue::JStr("meeting_send_chat"),
+    json::JsonValue::JStr("meeting_session_status"),
+    json::JsonValue::JStr("meeting_artifact_read"),
+    json::JsonValue::JStr("android"),
+    json::JsonValue::JStr("screen_links"),
+    json::JsonValue::JStr("screen"),
+    json::JsonValue::JStr("read_stream"),
+    json::JsonValue::JStr("write_stream"),
+    json::JsonValue::JStr("read_ref"),
+    json::JsonValue::JStr("runtime_probe"),
+    json::JsonValue::JStr("account_source"),
+    json::JsonValue::JStr("client_mcp"),
+    json::JsonValue::JStr("station_profiles"),
+    json::JsonValue::JStr("station_mesh"),
+    json::JsonValue::JStr("task.invite"),
+    json::JsonValue::JStr("task.put"),
+    json::JsonValue::JStr("task.status"),
+    json::JsonValue::JStr("task.history"),
+    json::JsonValue::JStr("task.leave"),
+    json::JsonValue::JStr("task.posted_file"),
+    json::JsonValue::JStr("task.read"),
+    json::JsonValue::JStr("task.say"),
+    json::JsonValue::JStr("task.diff"),
+    json::JsonValue::JStr("task.pull_request"),
+    json::JsonValue::JStr("task.login_answer"),
+  ]
+  let caps : Array[json::JsonField] = [
+    json::field("scope", json::JsonValue::JStr(conn_scope)),
+    json::field("engine", json::JsonValue::JStr("pion")),
+    json::field("implemented_methods", json::JsonValue::JArr(implemented)),
+    json::field("persistent_processes", json::JsonValue::JBool(!scoped)),
+    json::field("computer_use_tool", json::JsonValue::JBool(computer_use_tool)),
+    json::field("live_control_tool", json::JsonValue::JBool(live_control_tool)),
+    json::field("android_device_tool", json::JsonValue::JBool(android_device_tool)),
+    json::field("screen_device_tool", json::JsonValue::JBool(screen_device_tool)),
+    json::field("host_access_required", json::JsonValue::JBool(false)),
+    json::field("execution_boundary", json::JsonValue::JStr(boundary)),
+    json::field("runtime_probe", json::JsonValue::JBool(runtime_probe_cap)),
+    json::field("meeting_runtime", json::JsonValue::JBool(meeting_runtime)),
+    json::field("local_file_import_v1", json::JsonValue::JBool(local_file_import_v1)),
+    json::field("local_file_index_version", json::JsonValue::JInt(LOCAL_FILE_INDEX_VERSION.to_int64())),
+  ]
+  if runtime_probe_cap || (scoped && device_mode) {
+    match agent_runtimes {
+      Some(rts) => caps.push(json::field("agent_runtimes", json::JsonValue::JArr(rts)))
+      None => ()
+    }
+  }
+  if android_device_tool {
+    caps.push(
+      json::field(
+        "android",
+        json::JsonValue::JObj([
+          json::field("protocol_version", json::JsonValue::JInt(3L)),
+          json::field("mode", json::JsonValue::JStr("device")),
+        ]),
+      ),
+    )
+  }
+  if !scoped {
+    if cfg.is_desktop_instance {
+      caps.push(json::field("tasks", json::JsonValue::JInt(2L)))
+      caps.push(json::field("multi_session_tasks", json::JsonValue::JBool(true)))
+    }
+    let tm_val = match task_models {
+      Some(v) => v
+      None => json::JsonValue::JObj([])
+    }
+    caps.push(json::field("task_models", tm_val))
+  }
+  if device_mode {
+    caps.push(json::field("device_access", json::JsonValue::JBool(true)))
+    if !scoped {
+      caps.push(json::field("client_mcp", client_mcp_servers_json(cfg)))
+    }
+    caps.push(json::field("access", json::JsonValue::JStr(access_to_string(device_access))))
+    if !scoped && has_account_source_for_config(cfg) {
+      caps.push(json::field("account_source", json::JsonValue::JInt(1L)))
+    }
+  }
+  if !scoped || device_mode {
+    caps.push(json::field("lan_gateway", lan_gateway_capability_json()))
+  }
+  host_runtime::connector_message(
+    [
+      json::field("type", json::JsonValue::JStr("metadata")),
+      json::field("capabilities", json::JsonValue::JObj(caps)),
+      json::field("skills", json::JsonValue::JArr([])),
+    ],
+    Option::None,
+  )
+}
+
+pub fn build_metadata_message_for_config_with_runtimes(
+  w : World,
+  cfg : ConnectorConfig,
+  snap : ScopeSnapshot,
+  inventory : RuntimeInventoryState,
+  task_models : Option[json::JsonValue],
+) -> host_runtime::ConnectorMessage {
+  let scoped = snap.conn_scope == SCOPE_LOCAL_FILE_READ
+  let include_runtimes = (!scoped && !snap.dynamically_widened) || (scoped && snap.device_mode)
+  let rts = if include_runtimes {
+    Some(metadata_agent_runtimes_json(w, cfg, snap.device_mode, snap.conn_scope, inventory))
+  } else {
+    None
+  }
+  build_metadata_message_full(
+    cfg,
+    snap.device_mode,
+    snap.device_access,
+    snap.conn_scope,
+    snap.dynamically_widened,
+    rts,
+    task_models,
+  )
+}
+
+pub fn build_metadata_message_for_config(
+  cfg : ConnectorConfig,
+  device_mode : Bool,
+  device_access : AccessLevel,
+  conn_scope : String,
+) -> host_runtime::ConnectorMessage {
+  build_metadata_message_full(cfg, device_mode, device_access, conn_scope, false, None, None)
+}
+
+pub fn build_metadata_message_for_scope(
+  device_mode : Bool,
+  device_access : AccessLevel,
+  conn_scope : String,
+) -> host_runtime::ConnectorMessage {
+  build_metadata_message_for_config(default_connector_config(), device_mode, device_access, conn_scope)
+}
+
+pub fn build_metadata_message(cfg : ConnectorConfig) -> host_runtime::ConnectorMessage {
+  build_metadata_message_for_config(cfg, cfg.device_mode, cfg.device_access, cfg.conn_scope)
+}
+
+fn msg_get_field(msg : host_runtime::ConnectorMessage, key : String) -> Option[json::JsonValue] {
+  for f in msg.fields {
+    if f.key == key {
+      return Some(f.value)
+    }
+  }
+  None
+}
+
+fn msg_get_str(msg : host_runtime::ConnectorMessage, key : String) -> String {
+  match msg_get_field(msg, key) {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn msg_get_bool(msg : host_runtime::ConnectorMessage, key : String) -> Bool {
+  match msg_get_field(msg, key) {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+}
+
+fn msg_get_i64(msg : host_runtime::ConnectorMessage, key : String) -> Int64 {
+  match msg_get_field(msg, key) {
+    Some(json::JsonValue::JInt(n)) => n
+    Some(json::JsonValue::JFloat(d)) => d.to_int64()
+    _ => 0L
+  }
+}
+
+/// Send-safe pre-encoded outbound text or `0x02` binary frame fenced to `conn_gen`.
+pub struct OutboundFrame {
+  pub task_lease : Int
+  pub conn_gen : Int64
+  pub text : String
+  pub binary : Option[ImmBytes]
+  pub metadata_scope : Option[String]
+  pub metadata_access : Option[AccessLevel]
+  pub metadata_version : Option[Int64]
+  pub metadata_task_models : Option[String]
+}
+
+/// Send-safe request work item processed by the bounded reusable worker pool.
+struct WorkItem {
+  origin_gen : Int64
+  op_key : String
+  req_id : String
+  method : String
+  params_json : String
+  prereserved_tunnel : Option[(LanTunnel, UInt64)]
+}
+
+/// Shared cross-thread state for a single connector instance.
+/// The connection loop is the SOLE writer to `WsConn`; reusable pool workers enqueue
+/// replies and stream chunks with their target `conn_gen` and wake the connection loop via `waker`.
+struct SharedConnectorState {
+  stop : AtomicInt
+  inflight : Mutex[InflightTable]
+  outbound : Mutex[Array[OutboundFrame]]
+  active_waker : Mutex[Option[WsWaker]]
+  scope_state : RuntimeScopeState
+  proc_table : ProcessTable
+  req_cancels : RequestCancelRegistry
+  stream_session : StreamSession
+}
+
+fn SharedConnectorState::wake_active(self : SharedConnectorState) -> Unit {
+  wake_outbound_queue(self.active_waker)
+}
+
+fn wake_outbound_queue(waker : Mutex[Option[WsWaker]]) -> Unit {
+  waker.with_lock(fn(cur) {
+    match cur {
+      Some(target) => target.wake_outbound()
+      None => ()
+    }
+  })
+}
+
+fn SharedConnectorState::set_active_waker(self : SharedConnectorState, wk : Option[WsWaker]) -> Unit {
+  self.active_waker.set(wk)
+}
+
+fn SharedConnectorState::enqueue_outbound(
+  self : SharedConnectorState,
+  conn_gen : Int64,
+  text : String,
+) -> Unit {
+  enqueue_text_frame(self.outbound, self.active_waker, conn_gen, text)
+}
+
+fn enqueue_text_frame(outbound : Mutex[Array[OutboundFrame]], waker : Mutex[Option[WsWaker]], conn_gen : Int64, text : String, task_lease : Int = 0) -> Unit {
+  outbound.with_lock(fn(q) {
+    q.push(
+      OutboundFrame::{
+        conn_gen: conn_gen,
+        text: text,
+        binary: None,
+        metadata_scope: None,
+        metadata_access: None,
+        metadata_version: None,
+        task_lease,
+        metadata_task_models: None,
+      },
+    )
+  })
+  wake_outbound_queue(waker)
+}
+
+/// Enqueue a standalone metadata update frame (e.g. post-connect background runtime probe).
+fn SharedConnectorState::enqueue_metadata_only(
+  self : SharedConnectorState,
+  conn_gen : Int64,
+  metadata_text : String,
+  metadata_scope : String,
+  metadata_access : AccessLevel,
+  metadata_version : Option[Int64],
+  metadata_task_models : Option[String],
+) -> Unit {
+  self.outbound.with_lock(fn(q) {
+    q.push(
+      OutboundFrame::{
+        conn_gen: conn_gen,
+        text: metadata_text,
+        binary: None,
+        metadata_scope: Some(metadata_scope),
+        metadata_access: Some(metadata_access),
+        metadata_version: metadata_version,
+        task_lease: 0,
+        metadata_task_models: metadata_task_models,
+      },
+    )
+  })
+  self.wake_active()
+}
+
+/// Atomically enqueue a metadata update frame strictly before its triggering RPC reply
+/// so Salix observes the new access/scope, runtime_probe, or task_models capabilities before the RPC response.
+fn SharedConnectorState::enqueue_metadata_then_reply(
+  self : SharedConnectorState,
+  conn_gen : Int64,
+  metadata_text : String,
+  metadata_scope : String,
+  metadata_access : AccessLevel,
+  metadata_version : Option[Int64],
+  metadata_task_models : Option[String],
+  reply_text : String,
+) -> Unit {
+  self.outbound.with_lock(fn(q) {
+    q.push(
+      OutboundFrame::{
+        conn_gen: conn_gen,
+        text: metadata_text,
+        binary: None,
+        metadata_scope: Some(metadata_scope),
+        metadata_access: Some(metadata_access),
+        metadata_version: metadata_version,
+        task_lease: 0,
+        metadata_task_models: metadata_task_models,
+      },
+    )
+    q.push(
+      OutboundFrame::{
+        conn_gen: conn_gen,
+        text: reply_text,
+        binary: None,
+        metadata_scope: None,
+        metadata_access: None,
+        metadata_version: None,
+        task_lease: 0,
+        metadata_task_models: None,
+      },
+    )
+  })
+  self.wake_active()
+}
+
+fn SharedConnectorState::drain_outbound(self : SharedConnectorState) -> Array[OutboundFrame] {
+  self.outbound.replace_with(fn(q) { ([], q) })
+}
+
+/// Jittered backoff matching Node `connector.ts:1458-1461`:
+/// `factor` in `[800, 1200]`, clamped to `[min_ms, max_ms]`.
+pub fn compute_jittered_backoff(base_ms : Int64, min_ms : Int64, max_ms : Int64, rand_0_400 : Int) -> Int64 {
+  let clamped_r = if rand_0_400 < 0 { 0 } else if rand_0_400 > 400 { 400 } else { rand_0_400 }
+  let factor = (800 + clamped_r).to_int64()
+  let scaled = (base_ms * factor) / 1000L
+  if scaled < min_ms {
+    min_ms
+  } else if scaled > max_ms {
+    max_ms
+  } else {
+    scaled
+  }
+}
+
+fn jitter_backoff(w : World, base_ms : Int64, min_ms : Int64, max_ms : Int64) -> Int64 {
+  let r = match rand::random_below(w, 401) {
+    Ok(v) => v
+    Err(_) => 200
+  }
+  compute_jittered_backoff(base_ms, min_ms, max_ms, r)
+}
+
+pub enum AuthRetryAction {
+  /// Stop permanently (non-reconnecting or scoped non-workload credential rejected).
+  Stop
+  /// Sleep `sleep_ms` and set next backoff base to `next_backoff_ms`.
+  Retry(Int64, Int64)
+}
+
+/// Auth failure retry decision mirroring `systems/station/src/connector/connector.ts:1487-1511`.
+pub fn decide_auth_retry(
+  reconnect : Bool,
+  has_workload_cred : Bool,
+  conn_scope : String,
+  cur_backoff_ms : Int64,
+  min_backoff_ms : Int64,
+  max_backoff_ms : Int64,
+  rand_0_400 : Int,
+) -> AuthRetryAction {
+  if !reconnect {
+    return AuthRetryAction::Stop
+  }
+  if has_workload_cred {
+    let sleep_ms = compute_jittered_backoff(max_backoff_ms, min_backoff_ms, max_backoff_ms, rand_0_400)
+    return AuthRetryAction::Retry(sleep_ms, max_backoff_ms)
+  }
+  if conn_scope == SCOPE_LOCAL_FILE_READ {
+    return AuthRetryAction::Stop
+  }
+  let sleep_ms = compute_jittered_backoff(cur_backoff_ms, min_backoff_ms, max_backoff_ms, rand_0_400)
+  let next_base = if min_backoff_ms * 2L <= max_backoff_ms { min_backoff_ms * 2L } else { max_backoff_ms }
+  AuthRetryAction::Retry(sleep_ms, next_base)
+}
+
+fn sleep_cancellable_ms(w : World, stop : AtomicInt, ms : Int64) -> Bool {
+  if ms <= 0L {
+    return stop.load() != 0
+  }
+  let end_us = clock_monotonic_us() + ms * 1000L
+  while true {
+    if stop.load() != 0 {
+      return true
+    }
+    let left_ms = (end_us - clock_monotonic_us()) / 1000L
+    if left_ms <= 0L {
+      return false
+    }
+    let slice = if left_ms > 25L { 25 } else { left_ms.to_int() }
+    let sig = os::wait_terminated(w, slice)
+    if sig != 0 {
+      stop.store(1)
+      return true
+    }
+  }
+  stop.load() != 0
+}
+
+fn send_connector_msg(
+  w : World,
+  ws : WsConn,
+  msg : host_runtime::ConnectorMessage,
+  peer_binary_streams : Bool,
+) -> Result[Unit, String] {
+  match host_runtime::encode_outgoing(msg, true, peer_binary_streams) {
+    host_runtime::OutgoingFrame::Text(txt) => ws.send_text(w, txt)
+    host_runtime::OutgoingFrame::Binary(bin) => ws.send_binary(w, bin)
+  }
+}
+
+fn build_dial_headers(cfg : ConnectorConfig, instance_id : String) -> Array[(String, String)] {
+  let headers : Array[(String, String)] = []
+  if cfg.workload_credential != "" {
+    headers.push(("Authorization", "Bearer " + cfg.workload_credential))
+    headers.push(("X-Salix-Credential-Kind", "workload"))
+  } else {
+    headers.push(("Authorization", "Bearer " + cfg.token))
+  }
+  headers.push(("X-Salix-Connector-Instance-ID", instance_id))
+  headers.push((host_runtime::STREAM_FRAMES_HEADER, "binary"))
+  headers.push(("User-Agent", "comma-station-pion/0.1.0"))
+  headers
+}
+
+fn run_worker_loop(
+  w_copy : World,
+  cfg_copy : ConnectorConfig,
+  shared_copy : SharedConnectorState,
+  ch_copy : Channel[WorkItem],
+) -> Unit {
+  while true {
+    match ch_copy.recv() {
+      None => break
+      Some(item) => {
+        // The parity harness can release a delayed stat after reconnect. Never
+        // report a successful release if the watchdog or shutdown ended the wait.
+        let mut released_gate = ""
+        if item.method == "stat" && cfg_copy.stat_delay_ms > 0 {
+          let delay = cfg_copy.stat_delay_ms.to_int64()
+          match env_get(w_copy, "COMMA_TEST_STAT_GATE") {
+            Some(gate) if gate != "" => {
+              let deadline = clock_monotonic_us() + delay * 1000L
+              let _ = fs::write_file(w_copy, gate + ".started", "true".to_bytes())
+              while clock_monotonic_us() < deadline && shared_copy.stop.load() == 0 {
+                if fs::stat(w_copy, gate + ".release") is Ok(_) {
+                  released_gate = gate
+                  break
+                }
+                let _ = sleep_cancellable_ms(w_copy, shared_copy.stop, 10L)
+              }
+            }
+            _ => {
+              let _ = sleep_cancellable_ms(w_copy, shared_copy.stop, delay)
+            }
+          }
+        }
+        let outcome = match item.prereserved_tunnel {
+          Some((t, _)) if t.is_closed() => {
+            release_prereserved_tunnel(shared_copy.stream_session, t)
+            DispatchOutcome::{
+              reply: host_runtime::error_message(
+                item.req_id,
+                "lan_tcp_dial: tunnel closed before the connection opened",
+              ),
+              metadata_update: None,
+              force_metadata_refresh: false,
+              dial_tunnel_token: None,
+            }
+          }
+          _ => {
+            let parsed_params = match json::parse(item.params_json) {
+              Ok(v) => v
+              Err(_) => json::JsonValue::JNull
+            }
+            dispatch_request_with_stream_and_cancel_and_prereserved(
+              w_copy,
+              cfg_copy,
+              shared_copy.scope_state,
+              shared_copy.proc_table,
+              shared_copy.stream_session,
+              item.origin_gen,
+              shared_copy.stop,
+              Some(shared_copy.req_cancels),
+              item.req_id,
+              item.method,
+              parsed_params,
+              item.prereserved_tunnel,
+            )
+          }
+        }
+        let reply_json = host_runtime::encode_message_json(outcome.reply)
+        let done_ms = clock_now_ms(w_copy)
+        let deliver = shared_copy.inflight.with_lock(fn(tbl) {
+          tbl.complete(item.op_key, item.origin_gen, item.method, reply_json, done_ms)
+        })
+        match deliver {
+          Some(out) => {
+            match outcome.metadata_update {
+              Some(snap) => {
+                let (tm_opt, tm_json) = if snap.conn_scope == SCOPE_LOCAL_FILE_READ {
+                  (None, "")
+                } else {
+                  let tm_val = compute_task_models_for_config(w_copy, cfg_copy, shared_copy.scope_state.config_lock)
+                  (Some(tm_val), host_runtime::stringify_ecma_json(tm_val))
+                }
+                let meta_msg = build_metadata_message_for_config_with_runtimes(
+                  w_copy,
+                  cfg_copy,
+                  snap,
+                  shared_copy.proc_table.runtime_inventory,
+                  tm_opt,
+                )
+                let meta_json = host_runtime::encode_message_json(meta_msg)
+                shared_copy.enqueue_metadata_then_reply(
+                  out.deliver_gen,
+                  meta_json,
+                  snap.conn_scope,
+                  snap.device_access,
+                  Some(snap.version),
+                  Some(tm_json),
+                  out.reply_json,
+                )
+              }
+              None =>
+              if outcome.force_metadata_refresh {
+                let snap = shared_copy.scope_state.snapshot()
+                let (tm_opt, tm_json) = if snap.conn_scope == SCOPE_LOCAL_FILE_READ {
+                  (None, "")
+                } else {
+                  let tm_val = compute_task_models_for_config(w_copy, cfg_copy, shared_copy.scope_state.config_lock)
+                  (Some(tm_val), host_runtime::stringify_ecma_json(tm_val))
+                }
+                let meta_msg = build_metadata_message_for_config_with_runtimes(
+                  w_copy,
+                  cfg_copy,
+                  snap,
+                  shared_copy.proc_table.runtime_inventory,
+                  tm_opt,
+                )
+                let meta_json = host_runtime::encode_message_json(meta_msg)
+                shared_copy.enqueue_metadata_then_reply(
+                  out.deliver_gen,
+                  meta_json,
+                  snap.conn_scope,
+                  snap.device_access,
+                  None,
+                  Some(tm_json),
+                  out.reply_json,
+                )
+              } else {
+                shared_copy.enqueue_outbound(out.deliver_gen, out.reply_json)
+              }
+            }
+            match outcome.dial_tunnel_token {
+              Some(token) =>
+              shared_copy.stream_session.tunnels.on_dial_reply_enqueued_token(
+                w_copy,
+                shared_copy.stream_session,
+                item.origin_gen,
+                item.req_id,
+                token,
+                true,
+              )
+              None => ()
+            }
+          }
+          None =>
+          match outcome.dial_tunnel_token {
+            Some(token) =>
+            shared_copy.stream_session.tunnels.on_dial_reply_enqueued_token(
+              w_copy,
+              shared_copy.stream_session,
+              item.origin_gen,
+              item.req_id,
+              token,
+              false,
+            )
+            None => ()
+          }
+        }
+        if released_gate != "" {
+          let _ = fs::write_file(w_copy, released_gate + ".done", "true".to_bytes())
+        }
+      }
+    }
+  }
+}
+
+fn start_worker_pool_with_count(
+  w : World,
+  cfg : ConnectorConfig,
+  shared : SharedConnectorState,
+  work_ch : Channel[WorkItem],
+  count : Int,
+) -> Result[Array[thread::Thread], String] {
+  let desired = if count <= 0 {
+    1
+  } else if count > 64 {
+    64
+  } else {
+    count
+  }
+  let pool : Array[thread::Thread] = []
+  let mut i = 0
+  while i < desired {
+    let w_copy = w
+    let cfg_copy = cfg
+    let shared_copy = shared
+    let ch_copy = work_ch
+    let job = fn() { run_worker_loop(w_copy, cfg_copy, shared_copy, ch_copy) }
+    match thread::start(move job) {
+      Ok(th) => pool.push(th)
+      Err(e) => {
+        stop_worker_pool(work_ch, pool)
+        return Err("spawn worker thread failed: " + e.to_string())
+      }
+    }
+    i = i + 1
+  }
+  Ok(pool)
+}
+
+fn start_worker_pool(
+  w : World,
+  cfg : ConnectorConfig,
+  shared : SharedConnectorState,
+  work_ch : Channel[WorkItem],
+) -> Result[Array[thread::Thread], String] {
+  // Match worker thread count to `max_concurrent_requests` (default 16) so every admitted
+  // request slot has an active worker thread and slow ACK-waiting reads cannot starve peers.
+  let desired = if cfg.max_concurrent_requests <= 0 {
+    MAX_CONCURRENT_REQUESTS
+  } else {
+    cfg.max_concurrent_requests
+  }
+  start_worker_pool_with_count(w, cfg, shared, work_ch, desired)
+}
+
+/// Start a dedicated 1-thread control lane (`device_access`) so scope downgrades cannot be
+/// starved even if all general request workers are blocked waiting for stream ACKs.
+fn start_control_worker(
+  w : World,
+  cfg : ConnectorConfig,
+  shared : SharedConnectorState,
+  ctrl_ch : Channel[WorkItem],
+) -> Result[Array[thread::Thread], String] {
+  start_worker_pool_with_count(w, cfg, shared, ctrl_ch, 1)
+}
+
+fn stop_worker_pool(work_ch : Channel[WorkItem], pool : Array[thread::Thread]) -> Unit {
+  work_ch.close()
+  for t in pool {
+    t.join()
+  }
+  pool.clear()
+}
+
+struct CliInstanceCancelSlot {
+  id : Int
+  local_stop : AtomicInt
+  local_cancels : RequestCancelRegistry
+}
+
+struct CliInstanceHubState {
+  mut stopped : Bool
+  slots : Array[CliInstanceCancelSlot]
+}
+
+/// Process-level registry mapping each CLI connector instance to its own isolated
+/// `(local_stop, local_cancels)` handles. A single instance exiting tears down only its
+/// own handles, while SIGTERM/SIGINT or fatal startup errors broadcast to every live instance.
+struct CliInstanceHub {
+  proc_stop : AtomicInt
+  next_id : AtomicInt
+  state : Mutex[CliInstanceHubState]
+}
+
+fn cli_instance_hub_new(proc_stop : AtomicInt) -> CliInstanceHub {
+  CliInstanceHub::{
+    proc_stop: proc_stop,
+    next_id: AtomicInt::new(1),
+    state: Mutex::new(CliInstanceHubState::{ stopped: false, slots: [] }),
+  }
+}
+
+fn CliInstanceHub::register(
+  self : CliInstanceHub,
+  local_stop : AtomicInt,
+  local_cancels : RequestCancelRegistry,
+) -> Int {
+  let id = self.next_id.fetch_add(1)
+  let mut already = false
+  self.state.with_lock(fn(st) {
+    if st.stopped || self.proc_stop.load() != 0 {
+      already = true
+    } else {
+      st.slots.push(
+        CliInstanceCancelSlot::{
+          id: id,
+          local_stop: local_stop,
+          local_cancels: local_cancels,
+        },
+      )
+    }
+  })
+  if already {
+    local_stop.store(1)
+    local_cancels.cancel_all()
+    0
+  } else {
+    id
+  }
+}
+
+fn CliInstanceHub::unregister(self : CliInstanceHub, id : Int) -> Unit {
+  if id <= 0 {
+    return
+  }
+  self.state.with_lock(fn(st) {
+    let mut i = 0
+    while i < st.slots.length() {
+      if st.slots[i].id == id {
+        let _ = st.slots.remove(i)
+        break
+      }
+      i = i + 1
+    }
+  })
+}
+
+fn CliInstanceHub::stop_all(self : CliInstanceHub) -> Unit {
+  self.proc_stop.store(1)
+  let targets : Array[CliInstanceCancelSlot] = []
+  self.state.with_lock(fn(st) {
+    st.stopped = true
+    for slot in st.slots {
+      targets.push(slot)
+    }
+  })
+  for slot in targets {
+    slot.local_stop.store(1)
+    slot.local_cancels.cancel_all()
+  }
+}
+
+fn run_connector_instance_isolated_with_desktop_control(
+  w : World,
+  cfg : ConnectorConfig,
+  proc_stop : AtomicInt,
+  local_stop : AtomicInt,
+  wakers : WakerRegistry,
+  local_cancels : RequestCancelRegistry,
+  desktop_control : DesktopControlHandle,
+) -> Int {
+  let control = instance_live_control_shared_isolated(proc_stop, local_stop, wakers, local_cancels)
+  run_managed_connector_instance(
+    w,
+    cfg,
+    CREDENTIAL_RENEW_TIMEOUT_DEFAULT_MS,
+    control,
+    shared_device_scope_hub_new(),
+    desktop_control,
+  )
+}
+
+fn run_connector_instance_isolated(
+  w : World,
+  cfg : ConnectorConfig,
+  proc_stop : AtomicInt,
+  local_stop : AtomicInt,
+  wakers : WakerRegistry,
+  local_cancels : RequestCancelRegistry,
+) -> Int {
+  run_connector_instance_isolated_with_desktop_control(
+    w,
+    cfg,
+    proc_stop,
+    local_stop,
+    wakers,
+    local_cancels,
+    default_desktop_control(),
+  )
+}
+
+/// Run one Salix connector instance using an explicit shared `DesktopControlHandle`.
+pub fn run_connector_instance_with_desktop_control(
+  w : World,
+  cfg : ConnectorConfig,
+  stop : AtomicInt,
+  wakers : WakerRegistry,
+  desktop_control : DesktopControlHandle,
+) -> Int {
+  run_connector_instance_isolated_with_desktop_control(
+    w,
+    cfg,
+    stop,
+    AtomicInt::new(0),
+    wakers,
+    request_cancel_registry_new(),
+    desktop_control,
+  )
+}
+
+/// Run one Salix connector instance until `stop` is signaled, a terminal auth failure occurs,
+/// or `cfg.reconnect == false` finishes. Returns `0` on graceful stop / clean exit,
+/// or non-zero on configuration / fatal startup error.
+/// Thin wrapper reusing the unified connector loop in `instances.pion`.
+pub fn run_connector_instance(
+  w : World,
+  cfg : ConnectorConfig,
+  stop : AtomicInt,
+  wakers : WakerRegistry,
+) -> Int {
+  run_connector_instance_with_desktop_control(w, cfg, stop, wakers, default_desktop_control())
+}
+
+/// CLI entry point for `host_main connect ...`.
+/// Installs cross-platform SIGTERM/SIGINT handler, wakes all active dial/handshake/connected
+/// WebSocket readers and in-flight requests immediately on signal, joins all threads cleanly, and exits with 0.
+pub fn run_connect_cli(w : World, args : Array[String]) -> Int {
+  let parsed = match parse_connect_args(w, args, 2) {
+    Ok(p) => p
+    Err(e) => {
+      io_eprintln(w, "comma-station connect: " + e)
+      return 2
+    }
+  }
+  let _ = take_and_scrub_workload_credential(w)
+  match os::install_terminate_handler(w) {
+    Ok(()) => ()
+    Err(e) => {
+      io_eprintln(w, "comma-station connect: install terminate handler failed: " + e.to_string())
+      return 1
+    }
+  }
+  let proc_stop = AtomicInt::new(0)
+  let done = AtomicInt::new(0)
+  let wakers = waker_registry_new()
+  let inst_hub = cli_instance_hub_new(proc_stop)
+
+  let w_sig = w
+  let done_sig = done
+  let wakers_sig = wakers
+  let hub_sig = inst_hub
+  let sig_job = fn() {
+    while done_sig.load() == 0 {
+      let sig = os::wait_terminated(w_sig, 50)
+      if sig != 0 {
+        hub_sig.stop_all()
+        wakers_sig.wake_all()
+        break
+      }
+    }
+  }
+  let sig_thread = match thread::start(move sig_job) {
+    Ok(th) => th
+    Err(e) => {
+      io_eprintln(w, "comma-station connect: spawn signal thread failed: " + e.to_string())
+      return 1
+    }
+  }
+
+  let desktop_control = default_desktop_control()
+  let rc = if parsed.instances_dir != "" {
+    let default_name = match os::hostname(w) {
+      Ok(h) if h != "" => h
+      _ => "comma-station"
+    }
+    let env_meet_url = match env_get(w, "SALIX_MEET_URL") {
+      Some(v) => v
+      None => ""
+    }
+    let env_meet_host = match env_get(w, "SALIX_MEET_CALLBACK_HOST") {
+      Some(v) => v
+      None => ""
+    }
+    let env_meet_port = match env_get(w, "SALIX_MEET_CALLBACK_PORT") {
+      Some(v) =>
+      match parse_listen_port(v) {
+        Ok(p) => p
+        Err(_) => 0
+      }
+      None => 0
+    }
+    let base_defaults = ConnectorConfig::{
+      ..default_connector_config(),
+      name: default_name,
+      meet_url: env_meet_url,
+      meet_callback_host: env_meet_host,
+      meet_callback_port: env_meet_port,
+    }
+    match scan_instances_dir(w, parsed.instances_dir, base_defaults) {
+      Err(e) => {
+        io_eprintln(w, "comma-station connect: " + e)
+        1
+      }
+      Ok(scan) => {
+        for bad in scan.invalid {
+          io_eprintln(w, "comma-station connect: ignoring malformed instance " + bad.id + " (" + bad.path + "): " + bad.error)
+        }
+        if scan.valid.length() == 0 {
+          io_eprintln(w, "comma-station connect: no valid workspace instances in " + parsed.instances_dir)
+          1
+        } else {
+          let inst_threads : Array[thread::Thread] = []
+          let any_err = AtomicInt::new(0)
+          let mut spawn_failed = false
+          for entry in scan.valid {
+            let local_stop = AtomicInt::new(0)
+            let local_cancels = request_cancel_registry_new()
+            let reg_id = inst_hub.register(local_stop, local_cancels)
+            let w_i = w
+            let cfg_i = entry.config
+            let proc_stop_i = proc_stop
+            let local_stop_i = local_stop
+            let wakers_i = wakers
+            let cancels_i = local_cancels
+            let hub_i = inst_hub
+            let err_i = any_err
+            let dc_i = desktop_control
+            let inst_job = fn() {
+              let code = run_connector_instance_isolated_with_desktop_control(
+                w_i,
+                cfg_i,
+                proc_stop_i,
+                local_stop_i,
+                wakers_i,
+                cancels_i,
+                dc_i,
+              )
+              hub_i.unregister(reg_id)
+              if code != 0 {
+                err_i.store(code)
+              }
+            }
+            match thread::start(move inst_job) {
+              Ok(th) => inst_threads.push(th)
+              Err(e) => {
+                inst_hub.unregister(reg_id)
+                io_eprintln(w, "comma-station connect: spawn instance " + entry.id + " failed: " + e.to_string())
+                spawn_failed = true
+                any_err.store(1)
+                inst_hub.stop_all()
+                wakers.wake_all()
+                break
+              }
+            }
+          }
+          for th in inst_threads {
+            th.join()
+          }
+          if spawn_failed { 1 } else if proc_stop.load() != 0 { 0 } else { any_err.load() }
+        }
+      }
+    }
+  } else {
+    match parsed.config {
+      Some(cfg) => {
+        let local_stop = AtomicInt::new(0)
+        let local_cancels = request_cancel_registry_new()
+        let reg_id = inst_hub.register(local_stop, local_cancels)
+        let code = run_connector_instance_isolated_with_desktop_control(
+          w,
+          cfg,
+          proc_stop,
+          local_stop,
+          wakers,
+          local_cancels,
+          desktop_control,
+        )
+        inst_hub.unregister(reg_id)
+        code
+      }
+      None => 2
+    }
+  }
+
+  done.store(1)
+  sig_thread.join()
+  rc
+}
+
+/// Install the process termination signal handler (`SIGTERM`/`SIGINT`) for standalone `run`.
+pub fn install_terminate_handler(w : World) -> Result[Unit, String] {
+  match os::install_terminate_handler(w) {
+    Ok(()) => Ok(())
+    Err(e) => Err("install terminate handler failed: " + e.to_string())
+  }
+}
+
+/// Non-blocking check whether a termination signal (`SIGTERM`/`SIGINT`) has been received.
+pub fn is_terminated(w : World) -> Bool {
+  os::wait_terminated(w, 0) != 0
+}
+
+/// Handle to the station's own direct connector thread started by `host_main run ... -- <flags>`.
+pub struct OwnConnectorHandle {
+  stop : AtomicInt
+  wakers : WakerRegistry
+  thread : thread::Thread
+}
+
+/// Start the station's own direct Salix connector in a background thread using an explicit shared `DesktopControlHandle`.
+pub fn start_own_connector_with_desktop_control(
+  w : World,
+  cfg : ConnectorConfig,
+  desktop_control : DesktopControlHandle,
+) -> Result[OwnConnectorHandle, String] {
+  let stop = AtomicInt::new(0)
+  let wakers = waker_registry_new()
+  let w_c = w
+  let cfg_c = cfg
+  let stop_c = stop
+  let wakers_c = wakers
+  let dc_c = desktop_control
+  let job = fn() {
+    let _ = run_connector_instance_with_desktop_control(w_c, cfg_c, stop_c, wakers_c, dc_c)
+  }
+  match thread::start(move job) {
+    Ok(th) => Ok(OwnConnectorHandle::{ stop: stop, wakers: wakers, thread: th })
+    Err(e) => Err("spawn own connector thread failed: " + e.to_string())
+  }
+}
+
+/// Start the station's own direct Salix connector in a background thread.
+pub fn start_own_connector(w : World, cfg : ConnectorConfig) -> Result[OwnConnectorHandle, String] {
+  start_own_connector_with_desktop_control(w, cfg, default_desktop_control())
+}
+
+/// Signal the own direct connector thread to stop cleanly, wake any blocked socket/dial, and join it.
+pub fn OwnConnectorHandle::stop_and_join(self : OwnConnectorHandle) -> Unit {
+  self.stop.store(1)
+  self.wakers.wake_all()
+  self.thread.join()
+}

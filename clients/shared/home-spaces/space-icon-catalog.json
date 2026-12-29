@@ -1,0 +1,3134 @@
+{
+  "icons": [
+    {
+      "key": "home",
+      "invar": "home-eaves",
+      "exportName": "HomeIcon",
+      "filledExportName": "HomeFilledIcon",
+      "keywords": "home home eaves 首页 主页 家 默认"
+    },
+    {
+      "key": "star",
+      "invar": "star",
+      "exportName": "StarIcon",
+      "filledExportName": "StarFilledIcon",
+      "keywords": "star star 星标 收藏 重要 星星"
+    },
+    {
+      "key": "sparkles",
+      "invar": "sparkles",
+      "exportName": "SparklesIcon",
+      "filledExportName": "SparklesFilledIcon",
+      "keywords": "sparkles sparkles 灵感 魔法 闪亮 AI"
+    },
+    {
+      "key": "zap",
+      "invar": "zap",
+      "exportName": "ZapIcon",
+      "filledExportName": "ZapFilledIcon",
+      "keywords": "zap zap 闪电 快速 效率 能量"
+    },
+    {
+      "key": "book",
+      "invar": "book-text",
+      "exportName": "BookIcon",
+      "filledExportName": "BookFilledIcon",
+      "keywords": "book book text 书籍 阅读 笔记 知识"
+    },
+    {
+      "key": "calendar",
+      "invar": "calendar-days",
+      "exportName": "CalendarIcon",
+      "filledExportName": "CalendarFilledIcon",
+      "keywords": "calendar calendar days 日历 日程 计划 排期"
+    },
+    {
+      "key": "tasks",
+      "invar": "list-todo",
+      "exportName": "ListChecksIcon",
+      "filledExportName": "ListChecksFilledIcon",
+      "keywords": "tasks list todo 任务 清单 待办 列表"
+    },
+    {
+      "key": "people",
+      "invar": "users",
+      "exportName": "PeopleGroupIcon",
+      "filledExportName": "PeopleGroupFilledIcon",
+      "keywords": "people users 团队 成员 联系人 协作"
+    },
+    {
+      "key": "code",
+      "invar": "code",
+      "exportName": "CodeIcon",
+      "keywords": "code code 代码 开发 编程 工程"
+    },
+    {
+      "key": "brush",
+      "invar": "paintbrush",
+      "exportName": "PaintBrushIcon",
+      "keywords": "brush paintbrush 画笔 设计 创作 美术"
+    },
+    {
+      "key": "table",
+      "invar": "table",
+      "exportName": "TableIcon",
+      "filledExportName": "TableFilledIcon",
+      "keywords": "table table 表格 数据 统计 矩阵"
+    },
+    {
+      "key": "coins",
+      "invar": "coins",
+      "exportName": "CoinsIcon",
+      "filledExportName": "CoinsFilledIcon",
+      "keywords": "coins coins 金币 财务 预算 账单"
+    },
+    {
+      "key": "cube",
+      "invar": "cube",
+      "exportName": "CubeIcon",
+      "filledExportName": "CubeFilledIcon",
+      "keywords": "cube cube 立方体 模块 产品 3D"
+    },
+    {
+      "key": "folder",
+      "invar": "folder-front",
+      "exportName": "FolderIcon",
+      "filledExportName": "Folder2FilledIcon",
+      "keywords": "folder folder front 文件夹 项目 归档 目录"
+    },
+    {
+      "key": "globe",
+      "invar": "globe",
+      "exportName": "GlobeIcon",
+      "filledExportName": "GlobeFilledIcon",
+      "keywords": "globe globe 地球 全球 网络 国际"
+    },
+    {
+      "key": "airplane",
+      "invar": "plane",
+      "exportName": "AirplaneIcon",
+      "filledExportName": "AirplaneFilledIcon",
+      "keywords": "airplane plane 飞机 出差 旅行 航班"
+    },
+    {
+      "key": "car",
+      "invar": "car",
+      "exportName": "CarIcon",
+      "filledExportName": "CarFilledIcon",
+      "keywords": "car car 汽车 通勤 出行 交通"
+    },
+    {
+      "key": "camera",
+      "invar": "camera",
+      "exportName": "CameraIcon",
+      "filledExportName": "CameraFilledIcon",
+      "keywords": "camera camera 相机 摄影 拍照 影像"
+    },
+    {
+      "key": "cards",
+      "invar": "flashcards",
+      "exportName": "FlashcardsIcon",
+      "filledExportName": "FlashcardsFilledIcon",
+      "keywords": "cards flashcards 卡片 复习 记忆 学习"
+    },
+    {
+      "key": "bag",
+      "invar": "shopping-bag",
+      "exportName": "ShoppingBagIcon",
+      "filledExportName": "ShoppingBagFilledIcon",
+      "keywords": "bag shopping bag 购物袋 消费 采购 电商"
+    },
+    {
+      "key": "celebrate",
+      "invar": "party",
+      "exportName": "CelebrateIcon",
+      "filledExportName": "CelebrateFilledIcon",
+      "keywords": "celebrate party 庆祝 派对 活动 里程碑"
+    },
+    {
+      "key": "sun",
+      "invar": "sun",
+      "exportName": "SunIcon",
+      "filledExportName": "SunFilledIcon",
+      "keywords": "sun sun 太阳 白天 晴朗 每日"
+    },
+    {
+      "key": "moon",
+      "invar": "moon",
+      "exportName": "MoonIcon",
+      "filledExportName": "MoonFilledIcon",
+      "keywords": "moon moon 月亮 夜晚 休息 夜间"
+    },
+    {
+      "key": "briefcase",
+      "invar": "briefcase",
+      "exportName": "BriefcaseIcon",
+      "filledExportName": "BriefcaseFilledIcon",
+      "keywords": "briefcase briefcase 公文包 工作 职场 商务"
+    },
+    {
+      "key": "inbox",
+      "invar": "inbox",
+      "exportName": "SpaceInboxIcon",
+      "filledExportName": "SpaceInboxFilledIcon",
+      "keywords": "inbox inbox 收件箱 邮件 待处理 汇总"
+    },
+    {
+      "key": "mail",
+      "invar": "mail",
+      "exportName": "MailIcon",
+      "filledExportName": "MailFilledIcon",
+      "keywords": "mail mail 邮件 邮箱 通信 信件"
+    },
+    {
+      "key": "send",
+      "invar": "send",
+      "exportName": "SendIcon",
+      "filledExportName": "SendFilledIcon",
+      "keywords": "send send 发送 纸飞机 投递 推送"
+    },
+    {
+      "key": "check-circle",
+      "invar": "check-circle",
+      "exportName": "CircleCheckIcon",
+      "filledExportName": "CircleCheckFilledIcon",
+      "keywords": "check-circle check circle 完成 勾选 确认 达标"
+    },
+    {
+      "key": "target",
+      "invar": "target",
+      "exportName": "TargetIcon",
+      "filledExportName": "TargetFilledIcon",
+      "keywords": "target target 目标 靶心 OKR 聚焦"
+    },
+    {
+      "key": "flag",
+      "invar": "flag",
+      "exportName": "FlagIcon",
+      "filledExportName": "FlagFilledIcon",
+      "keywords": "flag flag 旗帜 标记 里程碑 重点"
+    },
+    {
+      "key": "bookmark",
+      "invar": "bookmark",
+      "exportName": "BookmarkIcon",
+      "filledExportName": "BookmarkFilledIcon",
+      "keywords": "bookmark bookmark 书签 收藏 稍后阅读 标记"
+    },
+    {
+      "key": "pin",
+      "invar": "pin",
+      "exportName": "PinIcon",
+      "filledExportName": "PinFilledIcon",
+      "keywords": "pin pin 图钉 置顶 固定 备忘"
+    },
+    {
+      "key": "tag",
+      "invar": "tag",
+      "exportName": "TagLabelIcon",
+      "filledExportName": "TagLabelFilledIcon",
+      "keywords": "tag tag 标签 分类 价格 属性"
+    },
+    {
+      "key": "clock",
+      "invar": "clock",
+      "exportName": "ClockIcon",
+      "filledExportName": "ClockFilledIcon",
+      "keywords": "clock clock 时钟 时间 排期 提醒"
+    },
+    {
+      "key": "timer",
+      "invar": "timer",
+      "exportName": "TimerIcon",
+      "filledExportName": "TimerFilledIcon",
+      "keywords": "timer timer 计时器 专注 番茄钟 倒计时"
+    },
+    {
+      "key": "bell",
+      "invar": "bell",
+      "exportName": "BellIcon",
+      "filledExportName": "BellFilledIcon",
+      "keywords": "bell bell 铃铛 通知 提醒 警报"
+    },
+    {
+      "key": "kanban",
+      "invar": "kanban",
+      "exportName": "KanbanIcon",
+      "keywords": "kanban kanban 看板 进度 敏捷 流程"
+    },
+    {
+      "key": "layout-grid",
+      "invar": "layout-grid",
+      "exportName": "LayoutGridIcon",
+      "filledExportName": "LayoutGridFilledIcon",
+      "keywords": "layout-grid layout grid 网格 仪表盘 布局 概览"
+    },
+    {
+      "key": "layers",
+      "invar": "layers",
+      "exportName": "LayersTwoIcon",
+      "filledExportName": "LayersTwoFilledIcon",
+      "keywords": "layers layers 图层 架构 分层 叠层"
+    },
+    {
+      "key": "archive",
+      "invar": "archive",
+      "exportName": "ArchiveIcon",
+      "filledExportName": "ArchiveFilledIcon",
+      "keywords": "archive archive 归档 盒子 历史 收纳"
+    },
+    {
+      "key": "clipboard",
+      "invar": "clipboard",
+      "exportName": "ClipboardIcon",
+      "filledExportName": "ClipboardFilledIcon",
+      "keywords": "clipboard clipboard 剪贴板 备忘 记录 表单"
+    },
+    {
+      "key": "notebook",
+      "invar": "notebook",
+      "exportName": "NotebookIcon",
+      "filledExportName": "NotebookFilledIcon",
+      "keywords": "notebook notebook 笔记本 日记 手账 笔记"
+    },
+    {
+      "key": "file-text",
+      "invar": "file-text",
+      "exportName": "FileTextIcon",
+      "filledExportName": "FileTextFilledIcon",
+      "keywords": "file-text file text 文档 文本 文章 报告"
+    },
+    {
+      "key": "file-code",
+      "invar": "file-code",
+      "exportName": "FileCodeIcon",
+      "filledExportName": "FileCodeFilledIcon",
+      "keywords": "file-code file code 代码文件 脚本 源码 配置"
+    },
+    {
+      "key": "folder-open",
+      "invar": "folder-open",
+      "exportName": "FolderOpenIcon",
+      "filledExportName": "FolderOpenFilledIcon",
+      "keywords": "folder-open folder open 打开文件夹 资料 空间 项目"
+    },
+    {
+      "key": "search",
+      "invar": "search",
+      "exportName": "SearchIcon",
+      "filledExportName": "SearchFilledIcon",
+      "keywords": "search search 搜索 查找 检索 探索"
+    },
+    {
+      "key": "filter",
+      "invar": "filter",
+      "exportName": "FilterIcon",
+      "keywords": "filter filter function filter() { [native code] } 筛选 过滤 漏斗 条件"
+    },
+    {
+      "key": "sliders",
+      "invar": "sliders",
+      "exportName": "SettingsSliderHorizontalIcon",
+      "filledExportName": "SettingsSliderHorizontalFilledIcon",
+      "keywords": "sliders sliders 调节 参数 偏好 控制"
+    },
+    {
+      "key": "settings",
+      "invar": "settings",
+      "exportName": "SettingsIcon",
+      "filledExportName": "SettingsFilledIcon",
+      "keywords": "settings settings 设置 齿轮 配置 系统"
+    },
+    {
+      "key": "wrench",
+      "invar": "wrench",
+      "exportName": "WrenchIcon",
+      "filledExportName": "WrenchFilledIcon",
+      "keywords": "wrench wrench 扳手 维修 运维 工具"
+    },
+    {
+      "key": "hammer",
+      "invar": "hammer",
+      "exportName": "HammerIcon",
+      "filledExportName": "HammerFilledIcon",
+      "keywords": "hammer hammer 锤子 构建 打造 工程"
+    },
+    {
+      "key": "key",
+      "invar": "key",
+      "exportName": "SignInKeyIcon",
+      "filledExportName": "SignInKeyFilledIcon",
+      "keywords": "key key 钥匙 权限 密钥 认证"
+    },
+    {
+      "key": "lock",
+      "invar": "lock",
+      "exportName": "LockIcon",
+      "filledExportName": "LockFilledIcon",
+      "keywords": "lock lock 锁 安全 隐私 加密"
+    },
+    {
+      "key": "shield",
+      "invar": "shield",
+      "exportName": "ShieldIcon",
+      "filledExportName": "ShieldFilledIcon",
+      "keywords": "shield shield 盾牌 安全 防护 合规"
+    },
+    {
+      "key": "shield-check",
+      "invar": "shield-check",
+      "exportName": "ShieldCheckIcon",
+      "filledExportName": "ShieldCheckFilledIcon",
+      "keywords": "shield-check shield check 安全验证 信任 保护 审核"
+    },
+    {
+      "key": "fingerprint",
+      "invar": "fingerprint",
+      "exportName": "FingerprintIcon",
+      "keywords": "fingerprint fingerprint 指纹 身份 生物识别 安全"
+    },
+    {
+      "key": "scan",
+      "invar": "scan",
+      "exportName": "ScanIcon",
+      "keywords": "scan scan 扫描 识别 二维码 检查"
+    },
+    {
+      "key": "compass",
+      "invar": "compass",
+      "exportName": "CompassIcon",
+      "filledExportName": "CompassFilledIcon",
+      "keywords": "compass compass 指南针 方向 导航 探索"
+    },
+    {
+      "key": "map",
+      "invar": "map",
+      "exportName": "MapIcon",
+      "filledExportName": "MapFilledIcon",
+      "keywords": "map map function map() { [native code] } 地图 路线 规划 区域"
+    },
+    {
+      "key": "map-pin",
+      "invar": "map-pin",
+      "exportName": "MapPinIcon",
+      "filledExportName": "MapPinFilledIcon",
+      "keywords": "map-pin map pin 定位 地点 坐标 场所"
+    },
+    {
+      "key": "terminal",
+      "invar": "terminal",
+      "exportName": "ConsoleSimpleIcon",
+      "filledExportName": "ConsoleSimpleFilledIcon",
+      "keywords": "terminal terminal 终端 命令行 控制台 开发"
+    },
+    {
+      "key": "git-branch",
+      "invar": "git-branch",
+      "exportName": "BranchIcon",
+      "filledExportName": "BranchFilledIcon",
+      "keywords": "git-branch git branch 分支 Git 版本 协作"
+    },
+    {
+      "key": "git-commit",
+      "invar": "git-commit",
+      "exportName": "GitCommitIcon",
+      "filledExportName": "GitCommitFilledIcon",
+      "keywords": "git-commit git commit 提交 Commit 变更 记录"
+    },
+    {
+      "key": "git-merge",
+      "invar": "git-merge",
+      "exportName": "MergedIcon",
+      "filledExportName": "MergedFilledIcon",
+      "keywords": "git-merge git merge 合并 Merge 集成 发布"
+    },
+    {
+      "key": "git-pull-request",
+      "invar": "git-pull-request",
+      "exportName": "PullRequestIcon",
+      "filledExportName": "PullRequestFilledIcon",
+      "keywords": "git-pull-request git pull request 拉取请求 PR 评审 合并"
+    },
+    {
+      "key": "bug",
+      "invar": "bug",
+      "exportName": "BugIcon",
+      "filledExportName": "BugFilledIcon",
+      "keywords": "bug bug 缺陷 Bug 调试 排查"
+    },
+    {
+      "key": "cpu",
+      "invar": "cpu",
+      "exportName": "CpuIcon",
+      "filledExportName": "CpuFilledIcon",
+      "keywords": "cpu cpu 处理器 芯片 算力 性能"
+    },
+    {
+      "key": "server",
+      "invar": "server",
+      "exportName": "ServerIcon",
+      "filledExportName": "ServerFilledIcon",
+      "keywords": "server server 服务器 后端 节点 运维"
+    },
+    {
+      "key": "database",
+      "invar": "database",
+      "exportName": "DatabaseIcon",
+      "filledExportName": "DatabaseFilledIcon",
+      "keywords": "database database 数据库 存储 数据 仓库"
+    },
+    {
+      "key": "hard-drive",
+      "invar": "hard-drive",
+      "exportName": "HardDriveIcon",
+      "filledExportName": "HardDriveFilledIcon",
+      "keywords": "hard-drive hard drive 硬盘 磁盘 存储 设备"
+    },
+    {
+      "key": "cloud",
+      "invar": "cloud",
+      "exportName": "CloudIcon",
+      "filledExportName": "CloudFilledIcon",
+      "keywords": "cloud cloud 云端 云计算 同步 服务"
+    },
+    {
+      "key": "wifi",
+      "invar": "wifi",
+      "exportName": "WifiIcon",
+      "keywords": "wifi wifi 无线 网络 连接 信号"
+    },
+    {
+      "key": "bluetooth",
+      "invar": "bluetooth",
+      "exportName": "BluetoothIcon",
+      "keywords": "bluetooth bluetooth 蓝牙 设备 无线 外设"
+    },
+    {
+      "key": "radio",
+      "invar": "radio",
+      "exportName": "RadioIcon",
+      "filledExportName": "RadioFilledIcon",
+      "keywords": "radio radio 电台 信号 广播 频率"
+    },
+    {
+      "key": "antenna",
+      "invar": "antenna",
+      "exportName": "AntennaIcon",
+      "keywords": "antenna antenna 天线 基站 信号 通信"
+    },
+    {
+      "key": "rocket",
+      "invar": "rocket",
+      "exportName": "RocketIcon",
+      "filledExportName": "RocketFilledIcon",
+      "keywords": "rocket rocket 火箭 启动 发布 增长"
+    },
+    {
+      "key": "satellite",
+      "invar": "satellite",
+      "exportName": "SatelliteIcon",
+      "filledExportName": "SatelliteFilledIcon",
+      "keywords": "satellite satellite 卫星 遥感 通信 太空"
+    },
+    {
+      "key": "bot",
+      "invar": "bot",
+      "exportName": "BotIcon",
+      "filledExportName": "BotFilledIcon",
+      "keywords": "bot bot 机器人 智能体 Agent 自动化"
+    },
+    {
+      "key": "brain",
+      "invar": "brain",
+      "exportName": "BrainIcon",
+      "filledExportName": "BrainFilledIcon",
+      "keywords": "brain brain 大脑 思考 AI 创意"
+    },
+    {
+      "key": "plug",
+      "invar": "plug",
+      "exportName": "ApiConnectionIcon",
+      "filledExportName": "ApiConnectionFilledIcon",
+      "keywords": "plug plug 插头 插件 集成 接口"
+    },
+    {
+      "key": "battery",
+      "invar": "battery",
+      "exportName": "BatteryIcon",
+      "filledExportName": "BatteryFilledIcon",
+      "keywords": "battery battery 电池 电量 续航 能源"
+    },
+    {
+      "key": "power",
+      "invar": "power",
+      "exportName": "PowerIcon",
+      "keywords": "power power 电源 开关 启动 能源"
+    },
+    {
+      "key": "laptop",
+      "invar": "laptop",
+      "exportName": "MacbookIcon",
+      "filledExportName": "MacbookFilledIcon",
+      "keywords": "laptop laptop 笔记本电脑 办公 移动 开发"
+    },
+    {
+      "key": "monitor",
+      "invar": "monitor",
+      "exportName": "MonitorIcon",
+      "filledExportName": "MonitorFilledIcon",
+      "keywords": "monitor monitor 显示器 桌面 屏幕 大屏"
+    },
+    {
+      "key": "smartphone",
+      "invar": "smartphone",
+      "exportName": "SmartphoneIcon",
+      "filledExportName": "SmartphoneFilledIcon",
+      "keywords": "smartphone smartphone 手机 移动端 通讯 App"
+    },
+    {
+      "key": "tablet",
+      "invar": "tablet",
+      "exportName": "TabletIcon",
+      "filledExportName": "TabletFilledIcon",
+      "keywords": "tablet tablet 平板 电子书 绘图 设备"
+    },
+    {
+      "key": "watch",
+      "invar": "watch",
+      "exportName": "WatchIcon",
+      "filledExportName": "WatchFilledIcon",
+      "keywords": "watch watch 手表 穿戴 运动 时间"
+    },
+    {
+      "key": "headphones",
+      "invar": "headphones",
+      "exportName": "HeadphonesIcon",
+      "keywords": "headphones headphones 耳机 音乐 专注 音频"
+    },
+    {
+      "key": "keyboard",
+      "invar": "keyboard",
+      "exportName": "KeyboardIcon",
+      "filledExportName": "KeyboardFilledIcon",
+      "keywords": "keyboard keyboard 键盘 输入 写作 快捷键"
+    },
+    {
+      "key": "mouse",
+      "invar": "mouse",
+      "exportName": "MouseIcon",
+      "filledExportName": "MouseFilledIcon",
+      "keywords": "mouse mouse 鼠标 点击 交互 桌面"
+    },
+    {
+      "key": "printer",
+      "invar": "printer",
+      "exportName": "PrinterIcon",
+      "filledExportName": "PrinterFilledIcon",
+      "keywords": "printer printer 打印机 打印 办公 纸质"
+    },
+    {
+      "key": "usb",
+      "invar": "usb",
+      "exportName": "UsbIcon",
+      "keywords": "usb usb U盘 接口 传输 硬件"
+    },
+    {
+      "key": "palette",
+      "invar": "palette",
+      "exportName": "PaletteIcon",
+      "filledExportName": "PaletteFilledIcon",
+      "keywords": "palette palette 调色板 配色 艺术 设计"
+    },
+    {
+      "key": "pen",
+      "invar": "pen",
+      "exportName": "PenIcon",
+      "filledExportName": "PenFilledIcon",
+      "keywords": "pen pen 钢笔 写作 签名 创作"
+    },
+    {
+      "key": "pencil",
+      "invar": "pencil",
+      "exportName": "PencilIcon",
+      "filledExportName": "PencilFilledIcon",
+      "keywords": "pencil pencil 铅笔 编辑 草稿 修改"
+    },
+    {
+      "key": "feather",
+      "invar": "feather",
+      "exportName": "FeatherIcon",
+      "filledExportName": "FeatherFilledIcon",
+      "keywords": "feather feather 羽毛 轻量 文学 写作"
+    },
+    {
+      "key": "eraser",
+      "invar": "eraser",
+      "exportName": "EraserIcon",
+      "filledExportName": "EraserFilledIcon",
+      "keywords": "eraser eraser 橡皮 清除 修改 绘图"
+    },
+    {
+      "key": "ruler",
+      "invar": "ruler",
+      "exportName": "RulerIcon",
+      "filledExportName": "RulerFilledIcon",
+      "keywords": "ruler ruler 尺子 规范 度量 排版"
+    },
+    {
+      "key": "scissors",
+      "invar": "scissors",
+      "exportName": "ScissorsIcon",
+      "filledExportName": "ScissorsFilledIcon",
+      "keywords": "scissors scissors 剪刀 剪辑 裁剪 编辑"
+    },
+    {
+      "key": "crop",
+      "invar": "crop",
+      "exportName": "CropIcon",
+      "keywords": "crop crop 裁剪 构图 图片 设计"
+    },
+    {
+      "key": "eye",
+      "invar": "eye",
+      "exportName": "EyeIcon",
+      "filledExportName": "EyeFilledIcon",
+      "keywords": "eye eye 眼睛 预览 观察 视觉"
+    },
+    {
+      "key": "image",
+      "invar": "image",
+      "exportName": "ImageIcon",
+      "filledExportName": "ImageFilledIcon",
+      "keywords": "image image 图片 相册 视觉 素材"
+    },
+    {
+      "key": "film",
+      "invar": "film",
+      "exportName": "FilmIcon",
+      "filledExportName": "FilmFilledIcon",
+      "keywords": "film film 胶片 电影 视频 剪辑"
+    },
+    {
+      "key": "video",
+      "invar": "video",
+      "exportName": "VideoIcon",
+      "filledExportName": "VideoFilledIcon",
+      "keywords": "video video 视频 录像 会议 媒体"
+    },
+    {
+      "key": "music",
+      "invar": "music",
+      "exportName": "AudioIcon",
+      "keywords": "music music 音乐 旋律 歌单 音频"
+    },
+    {
+      "key": "mic",
+      "invar": "mic",
+      "exportName": "MicrophoneIcon",
+      "filledExportName": "MicrophoneFilledIcon",
+      "keywords": "mic mic 麦克风 语音 播客 录音"
+    },
+    {
+      "key": "speaker",
+      "invar": "speaker",
+      "exportName": "SpeakerIcon",
+      "filledExportName": "SpeakerFilledIcon",
+      "keywords": "speaker speaker 扬声器 音响 播报 声音"
+    },
+    {
+      "key": "volume-high",
+      "invar": "volume-high",
+      "exportName": "VolumeHighIcon",
+      "filledExportName": "VolumeFullIcon",
+      "keywords": "volume-high volume high 音量 音频 播放 声音"
+    },
+    {
+      "key": "play",
+      "invar": "play",
+      "exportName": "SpacePlayIcon",
+      "filledExportName": "PlayIcon",
+      "keywords": "play play 播放 媒体 视频 启动"
+    },
+    {
+      "key": "gamepad",
+      "invar": "gamepad",
+      "exportName": "GamepadIcon",
+      "filledExportName": "GamepadFilledIcon",
+      "keywords": "gamepad gamepad 手柄 游戏 娱乐 休闲"
+    },
+    {
+      "key": "puzzle",
+      "invar": "puzzle-square",
+      "exportName": "PuzzleIcon",
+      "filledExportName": "PuzzleFilledIcon",
+      "keywords": "puzzle puzzle square 拼图 插件 逻辑 解谜"
+    },
+    {
+      "key": "dice",
+      "invar": "dice",
+      "exportName": "DiceIcon",
+      "filledExportName": "DiceFilledIcon",
+      "keywords": "dice dice 骰子 随机 桌游 概率"
+    },
+    {
+      "key": "trophy",
+      "invar": "trophy",
+      "exportName": "TrophyIcon",
+      "filledExportName": "TrophyFilledIcon",
+      "keywords": "trophy trophy 奖杯 冠军 成就 荣誉"
+    },
+    {
+      "key": "medal",
+      "invar": "medal",
+      "exportName": "MedalIcon",
+      "filledExportName": "MedalFilledIcon",
+      "keywords": "medal medal 奖牌 荣誉 认证 排名"
+    },
+    {
+      "key": "crown",
+      "invar": "crown",
+      "exportName": "CrownIcon",
+      "filledExportName": "CrownFilledIcon",
+      "keywords": "crown crown 皇冠 顶级 会员 领导"
+    },
+    {
+      "key": "gem",
+      "invar": "gem",
+      "exportName": "GemIcon",
+      "filledExportName": "GemFilledIcon",
+      "keywords": "gem gem 宝石 珍藏 精品 价值"
+    },
+    {
+      "key": "diamond",
+      "invar": "diamond",
+      "exportName": "DiamondIcon",
+      "filledExportName": "DiamondFilledIcon",
+      "keywords": "diamond diamond 菱形 钻石 精选 几何"
+    },
+    {
+      "key": "heart",
+      "invar": "heart",
+      "exportName": "HeartIcon",
+      "filledExportName": "HeartFilledIcon",
+      "keywords": "heart heart 爱心 喜欢 收藏 健康"
+    },
+    {
+      "key": "flame",
+      "invar": "flame",
+      "exportName": "FlameIcon",
+      "filledExportName": "FlameFilledIcon",
+      "keywords": "flame flame 火焰 热门 趋势 激情"
+    },
+    {
+      "key": "circle",
+      "invar": "circle",
+      "exportName": "CircleIcon",
+      "filledExportName": "StatusDot",
+      "keywords": "circle circle 圆形 几何 节点 基础"
+    },
+    {
+      "key": "square",
+      "invar": "square",
+      "exportName": "WindowMaximizeIcon",
+      "filledExportName": "WindowMaximizeFilledIcon",
+      "keywords": "square square 方形 几何 模块 框架"
+    },
+    {
+      "key": "triangle",
+      "invar": "triangle",
+      "exportName": "TriangleIcon",
+      "filledExportName": "TriangleFilledIcon",
+      "keywords": "triangle triangle 三角形 几何 警示 图形"
+    },
+    {
+      "key": "hexagon",
+      "invar": "hexagon",
+      "exportName": "HexagonIcon",
+      "filledExportName": "HexagonFilledIcon",
+      "keywords": "hexagon hexagon 六边形 蜂窝 结构 工程"
+    },
+    {
+      "key": "octagon",
+      "invar": "octagon",
+      "exportName": "OctagonIcon",
+      "filledExportName": "OctagonFilledIcon",
+      "keywords": "octagon octagon 八边形 徽章 边界 图形"
+    },
+    {
+      "key": "pentagon",
+      "invar": "pentagon",
+      "exportName": "PentagonIcon",
+      "filledExportName": "PentagonFilledIcon",
+      "keywords": "pentagon pentagon 五边形 几何 徽章 图形"
+    },
+    {
+      "key": "asterisk",
+      "invar": "asterisk",
+      "exportName": "AsteriskIcon",
+      "keywords": "asterisk asterisk 星号 重点 备注 符号"
+    },
+    {
+      "key": "wallet",
+      "invar": "wallet",
+      "exportName": "WalletIcon",
+      "filledExportName": "WalletFilledIcon",
+      "keywords": "wallet wallet 钱包 支付 账户 资金"
+    },
+    {
+      "key": "credit-card",
+      "invar": "credit-card",
+      "exportName": "CreditCard2Icon",
+      "filledExportName": "CreditCard2FilledIcon",
+      "keywords": "credit-card credit card 信用卡 账单 消费 支付"
+    },
+    {
+      "key": "bank",
+      "invar": "bank",
+      "exportName": "BankIcon",
+      "filledExportName": "BankFilledIcon",
+      "keywords": "bank bank 银行 金融 资产 机构"
+    },
+    {
+      "key": "chart-bar",
+      "invar": "chart-bar",
+      "exportName": "ChartBarIcon",
+      "filledExportName": "ChartBarFilledIcon",
+      "keywords": "chart-bar chart bar 柱状图 数据 分析 报表"
+    },
+    {
+      "key": "chart-line",
+      "invar": "chart-line",
+      "exportName": "ChartLineIcon",
+      "keywords": "chart-line chart line 折线图 趋势 指标 监控"
+    },
+    {
+      "key": "chart-pie",
+      "invar": "chart-pie",
+      "exportName": "ChartPieIcon",
+      "filledExportName": "ChartPieFilledIcon",
+      "keywords": "chart-pie chart pie 饼图 占比 分布 统计"
+    },
+    {
+      "key": "trending-up",
+      "invar": "trending-up",
+      "exportName": "TrendingUpIcon",
+      "keywords": "trending-up trending up 增长 上升 收益 趋势"
+    },
+    {
+      "key": "percent",
+      "invar": "percent",
+      "exportName": "PercentIcon",
+      "keywords": "percent percent 百分比 折扣 利率 比例"
+    },
+    {
+      "key": "receipt",
+      "invar": "receipt",
+      "exportName": "ReceiptIcon",
+      "filledExportName": "ReceiptFilledIcon",
+      "keywords": "receipt receipt 收据 发票 报销 账单"
+    },
+    {
+      "key": "shopping-cart",
+      "invar": "shopping-cart",
+      "exportName": "ShoppingCartIcon",
+      "filledExportName": "ShoppingCartFilledIcon",
+      "keywords": "shopping-cart shopping cart 购物车 采买 订单 消费"
+    },
+    {
+      "key": "store",
+      "invar": "store",
+      "exportName": "StoreIcon",
+      "filledExportName": "StoreFilledIcon",
+      "keywords": "store store 商店 门店 商业 零售"
+    },
+    {
+      "key": "gift",
+      "invar": "gift",
+      "exportName": "GiftIcon",
+      "filledExportName": "GiftFilledIcon",
+      "keywords": "gift gift 礼物 惊喜 福利 赠送"
+    },
+    {
+      "key": "package",
+      "invar": "package",
+      "exportName": "PackageIcon",
+      "filledExportName": "PackageFilledIcon",
+      "keywords": "package package 包裹 物流 交付 版本"
+    },
+    {
+      "key": "truck",
+      "invar": "truck",
+      "exportName": "TruckIcon",
+      "filledExportName": "TruckFilledIcon",
+      "keywords": "truck truck 卡车 配送 供应链 物流"
+    },
+    {
+      "key": "ticket",
+      "invar": "ticket",
+      "exportName": "TicketIcon",
+      "filledExportName": "TicketFilledIcon",
+      "keywords": "ticket ticket 票务 工单 门票 行程"
+    },
+    {
+      "key": "chat",
+      "invar": "chat",
+      "exportName": "ChatBubbleIcon",
+      "filledExportName": "ChatBubbleFilledIcon",
+      "keywords": "chat chat 聊天 消息 对话 沟通"
+    },
+    {
+      "key": "chats",
+      "invar": "chats",
+      "exportName": "BubblesIcon",
+      "filledExportName": "BubblesFilledIcon",
+      "keywords": "chats chats 群聊 讨论 社区 沟通"
+    },
+    {
+      "key": "message-circle",
+      "invar": "message-circle",
+      "exportName": "MessageCircleIcon",
+      "filledExportName": "MessageCircleFilledIcon",
+      "keywords": "message-circle message circle 消息 评论 反馈 问答"
+    },
+    {
+      "key": "phone",
+      "invar": "phone",
+      "exportName": "CallIcon",
+      "filledExportName": "CallFilledIcon",
+      "keywords": "phone phone 电话 通话 联系 客服"
+    },
+    {
+      "key": "user",
+      "invar": "user",
+      "exportName": "UserIcon",
+      "filledExportName": "UserFilledIcon",
+      "keywords": "user user 个人 档案 用户 我的"
+    },
+    {
+      "key": "user-check",
+      "invar": "user-check",
+      "exportName": "UserCheckIcon",
+      "filledExportName": "UserCheckFilledIcon",
+      "keywords": "user-check user check 认证 审核 审批 人员"
+    },
+    {
+      "key": "handshake",
+      "invar": "handshake",
+      "exportName": "HandshakeIcon",
+      "filledExportName": "HandshakeFilledIcon",
+      "keywords": "handshake handshake 合作 伙伴 商务 签约"
+    },
+    {
+      "key": "megaphone",
+      "invar": "megaphone",
+      "exportName": "MegaphoneIcon",
+      "filledExportName": "MegaphoneFilledIcon",
+      "keywords": "megaphone megaphone 喇叭 公告 营销 宣发"
+    },
+    {
+      "key": "rss",
+      "invar": "rss",
+      "exportName": "RssIcon",
+      "keywords": "rss rss 订阅 资讯 新闻 推送"
+    },
+    {
+      "key": "at-sign",
+      "invar": "at-sign",
+      "exportName": "AtSignIcon",
+      "keywords": "at-sign at sign 提及 联系 账号 邮件"
+    },
+    {
+      "key": "hash",
+      "invar": "hash",
+      "exportName": "HashIcon",
+      "keywords": "hash hash 频道 话题 标签 编号"
+    },
+    {
+      "key": "link",
+      "invar": "link",
+      "exportName": "ChainLink3Icon",
+      "keywords": "link link 链接 关联 网址 书签"
+    },
+    {
+      "key": "paperclip",
+      "invar": "paperclip",
+      "exportName": "PaperclipIcon",
+      "keywords": "paperclip paperclip 回形针 附件 文档 资料"
+    },
+    {
+      "key": "share",
+      "invar": "share",
+      "exportName": "ShareIcon",
+      "keywords": "share share 分享 转发 协作 发布"
+    },
+    {
+      "key": "broadcast",
+      "invar": "broadcast",
+      "exportName": "BroadcastIcon",
+      "keywords": "broadcast broadcast 直播 广播 发布 信号"
+    },
+    {
+      "key": "podcast",
+      "invar": "podcast",
+      "exportName": "PodcastIcon",
+      "keywords": "podcast podcast 播客 音频 节目 专栏"
+    },
+    {
+      "key": "newspaper",
+      "invar": "newspaper",
+      "exportName": "NewspaperIcon",
+      "filledExportName": "NewspaperFilledIcon",
+      "keywords": "newspaper newspaper 报纸 新闻 日报 资讯"
+    },
+    {
+      "key": "book-open",
+      "invar": "book-open",
+      "exportName": "BookOpenIcon",
+      "filledExportName": "BookOpenFilledIcon",
+      "keywords": "book-open book open 翻开书 学习 手册 文档"
+    },
+    {
+      "key": "graduation-cap",
+      "invar": "graduation-cap",
+      "exportName": "GraduationCapIcon",
+      "filledExportName": "GraduationCapFilledIcon",
+      "keywords": "graduation-cap graduation cap 学士帽 教育 课程 培训"
+    },
+    {
+      "key": "navigation",
+      "invar": "navigation",
+      "exportName": "NavigationIcon",
+      "filledExportName": "NavigationFilledIcon",
+      "keywords": "navigation navigation 导航 方向 路线 出行"
+    },
+    {
+      "key": "anchor",
+      "invar": "anchor",
+      "exportName": "AnchorIcon",
+      "filledExportName": "AnchorFilledIcon",
+      "keywords": "anchor anchor 船锚 航海 稳定 港口"
+    },
+    {
+      "key": "ship",
+      "invar": "ship",
+      "exportName": "ShipIcon",
+      "filledExportName": "ShipFilledIcon",
+      "keywords": "ship ship 轮船 航运 旅行 海洋"
+    },
+    {
+      "key": "train",
+      "invar": "train",
+      "exportName": "TrainIcon",
+      "filledExportName": "TrainFilledIcon",
+      "keywords": "train train 火车 高铁 铁路 出行"
+    },
+    {
+      "key": "bus",
+      "invar": "bus",
+      "exportName": "BusIcon",
+      "filledExportName": "BusFilledIcon",
+      "keywords": "bus bus 公交 巴士 通勤 交通"
+    },
+    {
+      "key": "bike",
+      "invar": "bike",
+      "exportName": "BikeIcon",
+      "filledExportName": "BikeFilledIcon",
+      "keywords": "bike bike 自行车 骑行 运动 通勤"
+    },
+    {
+      "key": "tent",
+      "invar": "tent",
+      "exportName": "TentIcon",
+      "filledExportName": "TentFilledIcon",
+      "keywords": "tent tent 帐篷 露营 户外 旅行"
+    },
+    {
+      "key": "mountain",
+      "invar": "mountain",
+      "exportName": "MountainIcon",
+      "filledExportName": "MountainFilledIcon",
+      "keywords": "mountain mountain 山峰 徒步 户外 目标"
+    },
+    {
+      "key": "luggage",
+      "invar": "luggage",
+      "exportName": "LuggageIcon",
+      "filledExportName": "LuggageFilledIcon",
+      "keywords": "luggage luggage 行李箱 旅游 出差 度假"
+    },
+    {
+      "key": "building",
+      "invar": "building",
+      "exportName": "BuildingIcon",
+      "filledExportName": "BuildingFilledIcon",
+      "keywords": "building building 大楼 公司 办公 建筑"
+    },
+    {
+      "key": "leaf",
+      "invar": "leaf",
+      "exportName": "LeafIcon",
+      "filledExportName": "LeafFilledIcon",
+      "keywords": "leaf leaf 树叶 环保 自然 植物"
+    },
+    {
+      "key": "tree",
+      "invar": "tree",
+      "exportName": "TreeIcon",
+      "filledExportName": "TreeFilledIcon",
+      "keywords": "tree tree 大树 森林 成长 生态"
+    },
+    {
+      "key": "flower",
+      "invar": "flower",
+      "exportName": "FlowerIcon",
+      "filledExportName": "FlowerFilledIcon",
+      "keywords": "flower flower 花朵 植物 美好 生活"
+    },
+    {
+      "key": "sprout",
+      "invar": "sprout",
+      "exportName": "SproutIcon",
+      "filledExportName": "SproutFilledIcon",
+      "keywords": "sprout sprout 嫩芽 新生 成长 孵化"
+    },
+    {
+      "key": "cactus",
+      "invar": "cactus",
+      "exportName": "CactusIcon",
+      "filledExportName": "CactusFilledIcon",
+      "keywords": "cactus cactus 仙人掌 绿植 桌面 沙漠"
+    },
+    {
+      "key": "paw",
+      "invar": "paw",
+      "exportName": "PawIcon",
+      "filledExportName": "PawFilledIcon",
+      "keywords": "paw paw 爪印 宠物 猫狗 动物"
+    },
+    {
+      "key": "bird",
+      "invar": "bird",
+      "exportName": "BirdIcon",
+      "filledExportName": "BirdFilledIcon",
+      "keywords": "bird bird 小鸟 自由 自然 消息"
+    },
+    {
+      "key": "fish",
+      "invar": "fish",
+      "exportName": "FishIcon",
+      "filledExportName": "FishFilledIcon",
+      "keywords": "fish fish 小鱼 海洋 宠物 美食"
+    },
+    {
+      "key": "butterfly",
+      "invar": "butterfly",
+      "exportName": "ButterflyIcon",
+      "filledExportName": "ButterflyFilledIcon",
+      "keywords": "butterfly butterfly 蝴蝶 蜕变 自然 轻盈"
+    },
+    {
+      "key": "cloud-sun",
+      "invar": "cloud-sun",
+      "exportName": "CloudySunIcon",
+      "filledExportName": "CloudySunFilledIcon",
+      "keywords": "cloud-sun cloud sun 多云 天气 晴转多云 日常"
+    },
+    {
+      "key": "cloud-rain",
+      "invar": "cloud-rain",
+      "exportName": "RainIcon",
+      "filledExportName": "RainFilledIcon",
+      "keywords": "cloud-rain cloud rain 下雨 雨天 天气 降水"
+    },
+    {
+      "key": "snowflake",
+      "invar": "snowflake",
+      "exportName": "SnowIcon",
+      "keywords": "snowflake snowflake 雪花 冬天 寒冷 天气"
+    },
+    {
+      "key": "wind",
+      "invar": "wind",
+      "exportName": "WindIcon",
+      "keywords": "wind wind 微风 空气 天气 速度"
+    },
+    {
+      "key": "rainbow",
+      "invar": "rainbow",
+      "exportName": "RainbowIcon",
+      "keywords": "rainbow rainbow 彩虹 心情 多彩 天气"
+    },
+    {
+      "key": "umbrella",
+      "invar": "umbrella",
+      "exportName": "UmbrellaIcon",
+      "filledExportName": "UmbrellaFilledIcon",
+      "keywords": "umbrella umbrella 雨伞 防护 天气 保险"
+    },
+    {
+      "key": "droplet",
+      "invar": "droplet",
+      "exportName": "DropletIcon",
+      "filledExportName": "DropletFilledIcon",
+      "keywords": "droplet droplet 水滴 饮水 液体 纯净"
+    },
+    {
+      "key": "waves",
+      "invar": "waves",
+      "exportName": "WavesIcon",
+      "keywords": "waves waves 海浪 海洋 假期 放松"
+    },
+    {
+      "key": "coffee",
+      "invar": "coffee",
+      "exportName": "CoffeeIcon",
+      "filledExportName": "CoffeeFilledIcon",
+      "keywords": "coffee coffee 咖啡 提神 休息 日常"
+    },
+    {
+      "key": "utensils",
+      "invar": "utensils",
+      "exportName": "UtensilsIcon",
+      "filledExportName": "UtensilsFilledIcon",
+      "keywords": "utensils utensils 餐具 美食 餐厅 饮食"
+    },
+    {
+      "key": "pizza",
+      "invar": "pizza",
+      "exportName": "PizzaIcon",
+      "filledExportName": "PizzaFilledIcon",
+      "keywords": "pizza pizza 披萨 快餐 聚餐 美食"
+    },
+    {
+      "key": "cake",
+      "invar": "cake",
+      "exportName": "CakeIcon",
+      "filledExportName": "CakeFilledIcon",
+      "keywords": "cake cake 蛋糕 生日 甜品 庆祝"
+    },
+    {
+      "key": "cherry",
+      "invar": "cherry",
+      "exportName": "CherryIcon",
+      "filledExportName": "CherryFilledIcon",
+      "keywords": "cherry cherry 樱桃 水果 健康 饮食"
+    },
+    {
+      "key": "wine",
+      "invar": "wine",
+      "exportName": "WineIcon",
+      "filledExportName": "WineFilledIcon",
+      "keywords": "wine wine 红酒 聚会 品味 餐饮"
+    },
+    {
+      "key": "bed",
+      "invar": "bed",
+      "exportName": "BedIcon",
+      "filledExportName": "BedFilledIcon",
+      "keywords": "bed bed 床 睡眠 休息 酒店"
+    },
+    {
+      "key": "sofa",
+      "invar": "sofa",
+      "exportName": "SofaIcon",
+      "filledExportName": "SofaFilledIcon",
+      "keywords": "sofa sofa 沙发 客厅 休闲 居家"
+    },
+    {
+      "key": "lamp",
+      "invar": "lamp",
+      "exportName": "LampIcon",
+      "filledExportName": "LampFilledIcon",
+      "keywords": "lamp lamp 台灯 照明 书房 灵感"
+    },
+    {
+      "key": "dumbbell",
+      "invar": "dumbbell",
+      "exportName": "DumbbellIcon",
+      "keywords": "dumbbell dumbbell 哑铃 健身 运动 锻炼"
+    },
+    {
+      "key": "heart-pulse",
+      "invar": "heart-pulse",
+      "exportName": "HeartPulseIcon",
+      "filledExportName": "HeartPulseFilledIcon",
+      "keywords": "heart-pulse heart pulse 心率 健康 医疗 监测"
+    },
+    {
+      "key": "stethoscope",
+      "invar": "stethoscope",
+      "exportName": "StethoscopeIcon",
+      "keywords": "stethoscope stethoscope 听诊器 医疗 体检 健康"
+    },
+    {
+      "key": "atom",
+      "invar": "atom",
+      "exportName": "AtomIcon",
+      "filledExportName": "AtomFilledIcon",
+      "keywords": "atom atom 原子 科学 物理 研究"
+    },
+    {
+      "key": "alarm-clock",
+      "exportName": "AlarmClockIcon",
+      "keywords": "alarm clock wake reminder morning 闹钟 提醒 早起",
+      "filledExportName": "AlarmClockFilledIcon"
+    },
+    {
+      "key": "hourglass",
+      "exportName": "HourglassIcon",
+      "keywords": "hourglass timer waiting deadline 沙漏 计时 截止",
+      "filledExportName": "HourglassFilledIcon"
+    },
+    {
+      "key": "presentation",
+      "exportName": "PresentationIcon",
+      "keywords": "presentation slides deck pitch 演示 幻灯片 汇报",
+      "filledExportName": "PresentationFilledIcon"
+    },
+    {
+      "key": "whiteboard",
+      "exportName": "WhiteboardIcon",
+      "keywords": "whiteboard brainstorm diagram sketch 白板 头脑风暴 画板",
+      "filledExportName": "WhiteboardFilledIcon"
+    },
+    {
+      "key": "projector",
+      "exportName": "ProjectorIcon",
+      "keywords": "projector meeting cinema slides 投影仪 会议 演示",
+      "filledExportName": "ProjectorFilledIcon"
+    },
+    {
+      "key": "stamp",
+      "exportName": "StampIcon",
+      "keywords": "stamp approve seal official 印章 审批 盖章",
+      "filledExportName": "StampFilledIcon"
+    },
+    {
+      "key": "mailbox",
+      "exportName": "MailboxIcon",
+      "keywords": "mailbox post mail letters 邮箱 信箱 邮递",
+      "filledExportName": "MailboxFilledIcon"
+    },
+    {
+      "key": "sticky-note",
+      "exportName": "NoteTextIcon",
+      "keywords": "sticky note memo postit reminder 便签 备忘 贴纸",
+      "filledExportName": "NoteTextFilledIcon"
+    },
+    {
+      "key": "binder",
+      "exportName": "BinderIcon",
+      "keywords": "binder folder docs archive 活页夹 档案 资料",
+      "filledExportName": "BinderFilledIcon"
+    },
+    {
+      "key": "id-card",
+      "exportName": "IdCardIcon",
+      "keywords": "id card badge identity pass 工牌 证件 身份",
+      "filledExportName": "IdCardFilledIcon"
+    },
+    {
+      "key": "certificate",
+      "exportName": "CertificateIcon",
+      "keywords": "certificate award diploma license 证书 执照 荣誉",
+      "filledExportName": "CertificateFilledIcon"
+    },
+    {
+      "key": "scroll",
+      "exportName": "ScrollIcon",
+      "keywords": "scroll document script history 卷轴 文档 历史",
+      "filledExportName": "ScrollFilledIcon"
+    },
+    {
+      "key": "calculator",
+      "exportName": "CalculatorIcon",
+      "keywords": "calculator math finance numbers 计算器 算账 数学",
+      "filledExportName": "CalculatorFilledIcon"
+    },
+    {
+      "key": "abacus",
+      "exportName": "AbacusIcon",
+      "keywords": "abacus count math accounting 算盘 计数 财务",
+      "filledExportName": "AbacusFilledIcon"
+    },
+    {
+      "key": "magnet",
+      "exportName": "MagnetIcon",
+      "keywords": "magnet attract focus pull 磁铁 吸引 聚焦",
+      "filledExportName": "MagnetFilledIcon"
+    },
+    {
+      "key": "router",
+      "exportName": "RouterIcon",
+      "keywords": "router wifi network internet 路由器 网络 无线",
+      "filledExportName": "RouterFilledIcon"
+    },
+    {
+      "key": "radar",
+      "exportName": "RadarIcon",
+      "keywords": "radar scan detect monitor 雷达 扫描 监测",
+      "filledExportName": "RadarFilledIcon"
+    },
+    {
+      "key": "telescope",
+      "exportName": "TelescopeIcon",
+      "keywords": "telescope astronomy space stars 望远镜 天文 探索",
+      "filledExportName": "TelescopeFilledIcon"
+    },
+    {
+      "key": "microscope",
+      "exportName": "MicroscopeIcon",
+      "keywords": "microscope lab science research 显微镜 实验 科研"
+    },
+    {
+      "key": "flask",
+      "exportName": "FlaskIcon",
+      "keywords": "flask lab chemistry experiment 烧瓶 化学 实验",
+      "filledExportName": "FlaskFilledIcon"
+    },
+    {
+      "key": "beaker",
+      "exportName": "BeakerIcon",
+      "keywords": "beaker lab science potion 烧杯 实验 科学",
+      "filledExportName": "BeakerFilledIcon"
+    },
+    {
+      "key": "dna",
+      "exportName": "DnaIcon",
+      "keywords": "dna genetics biology health 基因 生物 生命"
+    },
+    {
+      "key": "molecule",
+      "exportName": "MoleculeIcon",
+      "keywords": "molecule chemistry science structure 分子 化学 科学",
+      "filledExportName": "MoleculeFilledIcon"
+    },
+    {
+      "key": "planet",
+      "exportName": "PlanetIcon",
+      "keywords": "planet space cosmos universe 行星 宇宙 太空",
+      "filledExportName": "PlanetFilledIcon"
+    },
+    {
+      "key": "comet",
+      "exportName": "CometIcon",
+      "keywords": "comet meteor space fast 彗星 流星 太空",
+      "filledExportName": "CometFilledIcon"
+    },
+    {
+      "key": "ufo",
+      "exportName": "UfoIcon",
+      "keywords": "ufo alien space sci-fi 飞碟 外星 科幻",
+      "filledExportName": "UfoFilledIcon"
+    },
+    {
+      "key": "drone",
+      "exportName": "DroneIcon",
+      "keywords": "drone quadcopter fly aerial 无人机 航拍 飞行",
+      "filledExportName": "DroneFilledIcon"
+    },
+    {
+      "key": "qr-code",
+      "exportName": "QrCodeIcon",
+      "keywords": "qr code scan link share 二维码 扫码 链接",
+      "filledExportName": "QrCodeFilledIcon"
+    },
+    {
+      "key": "smartwatch",
+      "exportName": "Smartwatch2Icon",
+      "keywords": "smartwatch wearable fitness clock 智能手表 穿戴 运动",
+      "filledExportName": "Smartwatch2FilledIcon"
+    },
+    {
+      "key": "solar-panel",
+      "exportName": "SolarPanelIcon",
+      "keywords": "solar panel energy green eco 太阳能 能源 环保",
+      "filledExportName": "SolarPanelFilledIcon"
+    },
+    {
+      "key": "piggy-bank",
+      "exportName": "PiggyBankIcon",
+      "keywords": "piggy bank savings money budget 存钱罐 储蓄 理财",
+      "filledExportName": "PiggyBankFilledIcon"
+    },
+    {
+      "key": "safe",
+      "exportName": "SafeIcon",
+      "keywords": "safe vault security money 保险箱 金库 安全",
+      "filledExportName": "SafeFilledIcon"
+    },
+    {
+      "key": "scale",
+      "exportName": "ScaleIcon",
+      "keywords": "scale balance law justice weight 天平 法律 公正 平衡"
+    },
+    {
+      "key": "gavel",
+      "exportName": "GavelIcon",
+      "keywords": "gavel law court judge legal 法槌 法律 裁决",
+      "filledExportName": "GavelFilledIcon"
+    },
+    {
+      "key": "contract",
+      "exportName": "ContractIcon",
+      "keywords": "contract agreement legal sign 合同 协议 签约",
+      "filledExportName": "ContractFilledIcon"
+    },
+    {
+      "key": "signature",
+      "exportName": "SignatureIcon",
+      "keywords": "signature sign autograph approve 签名 签署 认证"
+    },
+    {
+      "key": "basket",
+      "exportName": "BasketIcon",
+      "keywords": "basket shopping groceries market 购物篮 买菜 市场",
+      "filledExportName": "BasketFilledIcon"
+    },
+    {
+      "key": "warehouse",
+      "exportName": "WarehouseIcon",
+      "keywords": "warehouse logistics storage inventory 仓库 物流 库存",
+      "filledExportName": "WarehouseFilledIcon"
+    },
+    {
+      "key": "guitar",
+      "exportName": "GuitarIcon",
+      "keywords": "guitar music rock band instrument 吉他 音乐 乐器",
+      "filledExportName": "GuitarFilledIcon"
+    },
+    {
+      "key": "piano",
+      "exportName": "PianoIcon",
+      "keywords": "piano keys music classical instrument 钢琴 音乐 乐器",
+      "filledExportName": "PianoFilledIcon"
+    },
+    {
+      "key": "drum",
+      "exportName": "DrumIcon",
+      "keywords": "drum beat rhythm percussion music 鼓 节奏 打击乐",
+      "filledExportName": "DrumFilledIcon"
+    },
+    {
+      "key": "violin",
+      "exportName": "ViolinIcon",
+      "keywords": "violin strings classical music instrument 小提琴 古典 乐器",
+      "filledExportName": "ViolinFilledIcon"
+    },
+    {
+      "key": "saxophone",
+      "exportName": "SaxophoneIcon",
+      "keywords": "saxophone jazz music brass instrument 萨克斯 爵士 音乐",
+      "filledExportName": "SaxophoneFilledIcon"
+    },
+    {
+      "key": "boombox",
+      "exportName": "BoomboxIcon",
+      "keywords": "boombox stereo music audio radio 音响 音乐 复古",
+      "filledExportName": "BoomboxFilledIcon"
+    },
+    {
+      "key": "cassette",
+      "exportName": "CassetteIcon",
+      "keywords": "cassette tape retro audio music 磁带 复古 音频",
+      "filledExportName": "CassetteFilledIcon"
+    },
+    {
+      "key": "clapperboard",
+      "exportName": "ClapperboardIcon",
+      "keywords": "clapperboard film movie action video 场记板 电影 拍摄",
+      "filledExportName": "ClapperboardFilledIcon"
+    },
+    {
+      "key": "theater",
+      "exportName": "TheaterIcon",
+      "keywords": "theater drama stage comedy masks 戏剧 舞台 演出",
+      "filledExportName": "TheaterFilledIcon"
+    },
+    {
+      "key": "easel",
+      "exportName": "EaselIcon",
+      "keywords": "easel painting canvas art studio 画架 绘画 艺术",
+      "filledExportName": "EaselFilledIcon"
+    },
+    {
+      "key": "crystal-ball",
+      "exportName": "CrystalBallIcon",
+      "keywords": "crystal ball magic fortune predict 水晶球 占卜 预测",
+      "filledExportName": "CrystalBallFilledIcon"
+    },
+    {
+      "key": "turntable",
+      "exportName": "TurntableIcon",
+      "keywords": "turntable dj music mix vinyl 唱机 打碟 音乐",
+      "filledExportName": "TurntableFilledIcon"
+    },
+    {
+      "key": "lemon",
+      "exportName": "LemonIcon",
+      "keywords": "lemon citrus fruit fresh sour 柠檬 水果 清新",
+      "filledExportName": "LemonFilledIcon"
+    },
+    {
+      "key": "avocado",
+      "exportName": "AvocadoIcon",
+      "keywords": "avocado fruit healthy brunch 牛油果 轻食 健康",
+      "filledExportName": "AvocadoFilledIcon"
+    },
+    {
+      "key": "banana",
+      "exportName": "BananaIcon",
+      "keywords": "banana fruit tropical snack 香蕉 水果",
+      "filledExportName": "BananaFilledIcon"
+    },
+    {
+      "key": "strawberry",
+      "exportName": "StrawberryIcon",
+      "keywords": "strawberry berry fruit sweet 草莓 水果 甜品",
+      "filledExportName": "StrawberryFilledIcon"
+    },
+    {
+      "key": "watermelon",
+      "exportName": "WatermelonIcon",
+      "keywords": "watermelon summer fruit fresh 西瓜 夏天 水果"
+    },
+    {
+      "key": "mushroom",
+      "exportName": "MushroomIcon",
+      "keywords": "mushroom fungi nature food 蘑菇 菌菇 自然",
+      "filledExportName": "MushroomFilledIcon"
+    },
+    {
+      "key": "croissant",
+      "exportName": "CroissantIcon",
+      "keywords": "croissant bakery breakfast pastry 可颂 面包 早餐",
+      "filledExportName": "CroissantFilledIcon"
+    },
+    {
+      "key": "burger",
+      "exportName": "BurgerIcon",
+      "keywords": "burger fast food lunch meal 汉堡 快餐 美食",
+      "filledExportName": "BurgerFilledIcon"
+    },
+    {
+      "key": "sushi",
+      "exportName": "SushiIcon",
+      "keywords": "sushi japanese food dining 寿司 日料 美食"
+    },
+    {
+      "key": "noodles",
+      "exportName": "NoodlesIcon",
+      "keywords": "noodles ramen pasta food 面条 拉面 美食",
+      "filledExportName": "NoodlesFilledIcon"
+    },
+    {
+      "key": "soup",
+      "exportName": "SoupIcon",
+      "keywords": "soup bowl warm food meal 热汤 美食 暖胃",
+      "filledExportName": "SoupFilledIcon"
+    },
+    {
+      "key": "cookie",
+      "exportName": "CookieIcon",
+      "keywords": "cookie biscuit snack sweet 饼干 曲奇 零食",
+      "filledExportName": "CookieFilledIcon"
+    },
+    {
+      "key": "cupcake",
+      "exportName": "CupcakeIcon",
+      "keywords": "cupcake dessert bakery sweet 纸杯蛋糕 甜品",
+      "filledExportName": "CupcakeFilledIcon"
+    },
+    {
+      "key": "donut",
+      "exportName": "DonutIcon",
+      "keywords": "donut pastry sweet snack 甜甜圈 甜点",
+      "filledExportName": "DonutFilledIcon"
+    },
+    {
+      "key": "ice-cream",
+      "exportName": "IceCreamIcon",
+      "keywords": "ice cream gelato summer dessert 冰淇淋 甜品 夏天",
+      "filledExportName": "IceCreamFilledIcon"
+    },
+    {
+      "key": "cocktail",
+      "exportName": "CocktailIcon",
+      "keywords": "cocktail drink bar party 鸡尾酒 酒吧 派对",
+      "filledExportName": "CocktailFilledIcon"
+    },
+    {
+      "key": "armchair",
+      "exportName": "ArmchairIcon",
+      "keywords": "armchair lounge relax home 扶手椅 沙发 休闲",
+      "filledExportName": "ArmchairFilledIcon"
+    },
+    {
+      "key": "bookshelf",
+      "exportName": "BookshelfIcon",
+      "keywords": "bookshelf library books study 书架 藏书 书房"
+    },
+    {
+      "key": "bathtub",
+      "exportName": "BathtubIcon",
+      "keywords": "bathtub bath spa relax home 浴缸 泡澡 放松",
+      "filledExportName": "BathtubFilledIcon"
+    },
+    {
+      "key": "kettle",
+      "exportName": "KettleIcon",
+      "keywords": "kettle tea boil kitchen drink 水壶 烧水 泡茶",
+      "filledExportName": "KettleFilledIcon"
+    },
+    {
+      "key": "candle",
+      "exportName": "CandleIcon",
+      "keywords": "candle light cozy aroma calm 蜡烛 香薰 温馨",
+      "filledExportName": "CandleFilledIcon"
+    },
+    {
+      "key": "lantern",
+      "exportName": "LanternIcon",
+      "keywords": "lantern light camp festival night 灯笼 露营 照明",
+      "filledExportName": "LanternFilledIcon"
+    },
+    {
+      "key": "flashlight",
+      "exportName": "FlashlightIcon",
+      "keywords": "flashlight torch beam explore 手电筒 照明 探索",
+      "filledExportName": "FlashlightFilledIcon"
+    },
+    {
+      "key": "backpack",
+      "exportName": "BackpackIcon",
+      "keywords": "backpack bag school travel hike 背包 书包 出行",
+      "filledExportName": "BackpackFilledIcon"
+    },
+    {
+      "key": "glasses",
+      "exportName": "GlassesIcon",
+      "keywords": "glasses reading vision study 眼镜 阅读 视野",
+      "filledExportName": "GlassesFilledIcon"
+    },
+    {
+      "key": "sunglasses",
+      "exportName": "SunglassesIcon",
+      "keywords": "sunglasses summer cool vacation 墨镜 太阳镜 度假"
+    },
+    {
+      "key": "shirt",
+      "exportName": "ShirtIcon",
+      "keywords": "shirt clothes fashion wardrobe 衬衫 穿搭 服装",
+      "filledExportName": "ShirtFilledIcon"
+    },
+    {
+      "key": "sneaker",
+      "exportName": "SneakerIcon",
+      "keywords": "sneaker shoe run sport fashion 运动鞋 球鞋 跑步",
+      "filledExportName": "SneakerFilledIcon"
+    },
+    {
+      "key": "cat",
+      "exportName": "CatIcon",
+      "keywords": "cat kitty pet animal feline 猫咪 宠物 动物",
+      "filledExportName": "CatFilledIcon"
+    },
+    {
+      "key": "dog",
+      "exportName": "DogIcon",
+      "keywords": "dog puppy pet animal canine 小狗 宠物 动物",
+      "filledExportName": "DogFilledIcon"
+    },
+    {
+      "key": "rabbit",
+      "exportName": "RabbitIcon",
+      "keywords": "rabbit bunny pet animal cute 兔子 宠物 可爱",
+      "filledExportName": "RabbitFilledIcon"
+    },
+    {
+      "key": "panda",
+      "exportName": "PandaIcon",
+      "keywords": "panda bear animal cute china 熊猫 可爱 动物",
+      "filledExportName": "PandaFilledIcon"
+    },
+    {
+      "key": "fox",
+      "exportName": "FoxIcon",
+      "keywords": "fox animal clever wild nature 狐狸 动物 自然",
+      "filledExportName": "FoxFilledIcon"
+    },
+    {
+      "key": "owl",
+      "exportName": "OwlIcon",
+      "keywords": "owl bird wisdom night nature 猫头鹰 智慧 夜晚",
+      "filledExportName": "OwlFilledIcon"
+    },
+    {
+      "key": "whale",
+      "exportName": "WhaleIcon",
+      "keywords": "whale ocean sea giant nature 鲸鱼 海洋 自然",
+      "filledExportName": "WhaleFilledIcon"
+    },
+    {
+      "key": "dolphin",
+      "exportName": "DolphinIcon",
+      "keywords": "dolphin ocean sea smart nature 海豚 海洋 自然",
+      "filledExportName": "DolphinFilledIcon"
+    },
+    {
+      "key": "turtle",
+      "exportName": "TurtleIcon",
+      "keywords": "turtle sea slow steady nature 乌龟 海龟 稳步",
+      "filledExportName": "TurtleFilledIcon"
+    },
+    {
+      "key": "bee",
+      "exportName": "BeeIcon",
+      "keywords": "bee honey busy nature insect 蜜蜂 勤劳 自然",
+      "filledExportName": "BeeFilledIcon"
+    },
+    {
+      "key": "acorn",
+      "exportName": "AcornIcon",
+      "keywords": "acorn oak nut autumn nature 橡果 秋天 自然",
+      "filledExportName": "AcornFilledIcon"
+    },
+    {
+      "key": "clover",
+      "exportName": "CloverIcon",
+      "keywords": "clover luck shamrock green plant 四叶草 幸运 植物",
+      "filledExportName": "CloverFilledIcon"
+    },
+    {
+      "key": "palm-tree",
+      "exportName": "PalmTreeIcon",
+      "keywords": "palm tree beach tropical vacation 棕榈树 海滩 度假"
+    },
+    {
+      "key": "volcano",
+      "exportName": "VolcanoIcon",
+      "keywords": "volcano lava mountain eruption nature 火山 能量 自然",
+      "filledExportName": "VolcanoFilledIcon"
+    },
+    {
+      "key": "island",
+      "exportName": "IslandIcon",
+      "keywords": "island beach tropical getaway 岛屿 海岛 度假"
+    },
+    {
+      "key": "sunrise",
+      "exportName": "SunriseIcon",
+      "keywords": "sunrise morning dawn new day 日出 早晨 晨光",
+      "filledExportName": "SunriseFilledIcon"
+    },
+    {
+      "key": "basketball",
+      "exportName": "BasketballIcon",
+      "keywords": "basketball hoop sport game 篮球 运动 球类",
+      "filledExportName": "BasketballFilledIcon"
+    },
+    {
+      "key": "soccer",
+      "exportName": "SoccerIcon",
+      "keywords": "soccer football sport match 足球 运动 比赛",
+      "filledExportName": "SoccerFilledIcon"
+    },
+    {
+      "key": "tennis",
+      "exportName": "TennisIcon",
+      "keywords": "tennis racket sport court 网球 运动 球拍",
+      "filledExportName": "TennisFilledIcon"
+    },
+    {
+      "key": "baseball",
+      "exportName": "BaseballIcon",
+      "keywords": "baseball sport bat ball 棒球 运动",
+      "filledExportName": "BaseballFilledIcon"
+    },
+    {
+      "key": "golf",
+      "exportName": "GolfIcon",
+      "keywords": "golf club course sport 高尔夫 运动",
+      "filledExportName": "GolfFilledIcon"
+    },
+    {
+      "key": "bowling",
+      "exportName": "BowlingIcon",
+      "keywords": "bowling pins game fun 保龄球 游戏 运动",
+      "filledExportName": "BowlingFilledIcon"
+    },
+    {
+      "key": "chess",
+      "exportName": "ChessIcon",
+      "keywords": "chess strategy board game 国际象棋 棋类 策略",
+      "filledExportName": "ChessFilledIcon"
+    },
+    {
+      "key": "kite",
+      "exportName": "KiteIcon",
+      "keywords": "kite wind fly outdoor park 风筝 户外 放飞",
+      "filledExportName": "KiteFilledIcon"
+    },
+    {
+      "key": "skateboard",
+      "exportName": "SkateboardIcon",
+      "keywords": "skateboard street skate sport 滑板 街头 运动"
+    },
+    {
+      "key": "surfboard",
+      "exportName": "SurfboardIcon",
+      "keywords": "surfboard wave ocean beach sport 冲浪板 海浪 冲浪",
+      "filledExportName": "SurfboardFilledIcon"
+    },
+    {
+      "key": "sailboat",
+      "exportName": "SailboatIcon",
+      "keywords": "sailboat yacht sail sea wind 帆船 航海 海洋",
+      "filledExportName": "SailboatFilledIcon"
+    },
+    {
+      "key": "campfire",
+      "exportName": "CampfireIcon",
+      "keywords": "campfire fire camp outdoor night 篝火 露营 户外",
+      "filledExportName": "CampfireFilledIcon"
+    },
+    {
+      "key": "scooter",
+      "exportName": "ScooterIcon",
+      "keywords": "scooter commute city ride 滑板车 通勤 骑行"
+    },
+    {
+      "key": "helicopter",
+      "exportName": "HelicopterIcon",
+      "keywords": "helicopter fly air rescue 直升机 飞行 航空",
+      "filledExportName": "HelicopterFilledIcon"
+    },
+    {
+      "key": "hot-air-balloon",
+      "exportName": "HotAirBalloonIcon",
+      "keywords": "hot air balloon travel sky dream 热气球 旅行 天空",
+      "filledExportName": "HotAirBalloonFilledIcon"
+    },
+    {
+      "key": "submarine",
+      "exportName": "SubmarineIcon",
+      "keywords": "submarine deep ocean explore 潜水艇 深海 探索",
+      "filledExportName": "SubmarineFilledIcon"
+    },
+    {
+      "key": "lighthouse",
+      "exportName": "LighthouseIcon",
+      "keywords": "lighthouse beacon guide coast 灯塔 指引 海岸",
+      "filledExportName": "LighthouseFilledIcon"
+    },
+    {
+      "key": "castle",
+      "exportName": "CastleIcon",
+      "keywords": "castle palace fantasy kingdom 城堡 王国 建筑",
+      "filledExportName": "CastleFilledIcon"
+    },
+    {
+      "key": "bridge",
+      "exportName": "BridgeIcon",
+      "keywords": "bridge connect river city 桥梁 连接 城市"
+    },
+    {
+      "key": "torii",
+      "exportName": "ToriiIcon",
+      "keywords": "torii japan shrine gate travel 鸟居 日本 旅行"
+    },
+    {
+      "key": "ferris-wheel",
+      "exportName": "FerrisWheelIcon",
+      "keywords": "ferris wheel carnival park fun 摩天轮 游乐园"
+    },
+    {
+      "key": "stadium",
+      "exportName": "StadiumIcon",
+      "keywords": "stadium arena sports concert 体育场 演出 赛事",
+      "filledExportName": "StadiumFilledIcon"
+    },
+    {
+      "key": "infinity",
+      "exportName": "InfinityIcon",
+      "keywords": "infinity loop endless forever 无限 循环 永恒"
+    },
+    {
+      "key": "yin-yang",
+      "exportName": "YinYangIcon",
+      "keywords": "yin yang balance harmony zen 阴阳 太极 平衡",
+      "filledExportName": "YinYangFilledIcon"
+    },
+    {
+      "key": "peace",
+      "exportName": "PeaceIcon",
+      "keywords": "peace harmony calm symbol 和平 宁静 符号",
+      "filledExportName": "PeaceFilledIcon"
+    },
+    {
+      "key": "rosette",
+      "exportName": "RosetteIcon",
+      "keywords": "rosette badge award quality 徽章 认证 荣誉",
+      "filledExportName": "RosetteFilledIcon"
+    },
+    {
+      "key": "calendar-check",
+      "exportName": "CalendarCheckIcon",
+      "keywords": "calendar check schedule done event 日历 完成 日程 打卡",
+      "filledExportName": "CalendarCheckFilledIcon"
+    },
+    {
+      "key": "clipboard-check",
+      "exportName": "ClipboardCheckIcon",
+      "keywords": "clipboard check done task checklist 剪贴板 完成 清单 检查",
+      "filledExportName": "ClipboardCheckFilledIcon"
+    },
+    {
+      "key": "clipboard-list",
+      "exportName": "ClipboardListIcon",
+      "keywords": "clipboard list checklist tasks todo 剪贴板 列表 待办 清单",
+      "filledExportName": "ClipboardListFilledIcon"
+    },
+    {
+      "key": "bookmark-check",
+      "exportName": "BookmarkCheckIcon",
+      "keywords": "bookmark check saved reading done 书签 收藏 已读 标记",
+      "filledExportName": "BookmarkCheckFilledIcon"
+    },
+    {
+      "key": "folder-code",
+      "exportName": "FolderCodeIcon",
+      "keywords": "folder code repo project dev 代码文件夹 仓库 项目 开发",
+      "filledExportName": "FolderCodeFilledIcon"
+    },
+    {
+      "key": "folder-heart",
+      "exportName": "FolderHeartIcon",
+      "keywords": "folder heart favorite loved collection 收藏夹 喜欢 心形 文件夹",
+      "filledExportName": "FolderHeartFilledIcon"
+    },
+    {
+      "key": "folder-lock",
+      "exportName": "FolderLockIcon",
+      "keywords": "folder lock private secure secret 加密文件夹 私密 安全 锁定",
+      "filledExportName": "FolderLockFilledIcon"
+    },
+    {
+      "key": "file-image",
+      "exportName": "FileImageIcon",
+      "keywords": "file image photo picture media 图片文件 照片 素材 图像",
+      "filledExportName": "FileImageFilledIcon"
+    },
+    {
+      "key": "file-video",
+      "exportName": "FileVideoIcon",
+      "keywords": "file video movie clip media 视频文件 影片 剪辑 媒体",
+      "filledExportName": "FileVideoFilledIcon"
+    },
+    {
+      "key": "blocks",
+      "exportName": "BlocksIcon",
+      "keywords": "blocks modular components build lego 模块 组件 积木 搭建",
+      "filledExportName": "BlocksFilledIcon"
+    },
+    {
+      "key": "columns",
+      "exportName": "ColumnsIcon",
+      "keywords": "columns layout board kanban grid 分栏 布局 看板 表格",
+      "filledExportName": "ColumnsFilledIcon"
+    },
+    {
+      "key": "desk",
+      "exportName": "DeskIcon",
+      "keywords": "desk workspace office table study 书桌 办公桌 工位 学习",
+      "filledExportName": "DeskFilledIcon"
+    },
+    {
+      "key": "stapler",
+      "exportName": "StaplerIcon",
+      "keywords": "stapler office stationery bind paper 订书机 办公 文具 装订",
+      "filledExportName": "StaplerFilledIcon"
+    },
+    {
+      "key": "toolbox",
+      "exportName": "ToolboxIcon",
+      "keywords": "toolbox tools repair kit utility 工具箱 维修 工具 装备",
+      "filledExportName": "ToolboxFilledIcon"
+    },
+    {
+      "key": "brain-circuit",
+      "exportName": "BrainCircuitIcon",
+      "keywords": "brain circuit ai neural smart tech 人工智能 神经网络 大脑 科技",
+      "filledExportName": "BrainCircuitFilledIcon"
+    },
+    {
+      "key": "memory",
+      "exportName": "MemoryIcon",
+      "keywords": "memory ram chip hardware computer 内存 芯片 硬件 电脑",
+      "filledExportName": "MemoryFilledIcon"
+    },
+    {
+      "key": "scanner",
+      "exportName": "ScannerIcon",
+      "keywords": "scanner scan document ocr device 扫描仪 扫描 文档 设备",
+      "filledExportName": "ScannerFilledIcon"
+    },
+    {
+      "key": "sim-card",
+      "exportName": "SimCardIcon",
+      "keywords": "sim card mobile cellular network 手机卡 通信 移动 网络",
+      "filledExportName": "SimCardFilledIcon"
+    },
+    {
+      "key": "webcam",
+      "exportName": "WebcamIcon",
+      "keywords": "webcam camera video call stream 摄像头 视频 通话 直播",
+      "filledExportName": "WebcamFilledIcon"
+    },
+    {
+      "key": "remote",
+      "exportName": "RemoteIcon",
+      "keywords": "remote control tv smart device 遥控器 控制 智能 设备",
+      "filledExportName": "RemoteFilledIcon"
+    },
+    {
+      "key": "joystick",
+      "exportName": "JoystickIcon",
+      "keywords": "joystick game arcade play controller 摇杆 游戏 街机 手柄",
+      "filledExportName": "JoystickFilledIcon"
+    },
+    {
+      "key": "toggle",
+      "exportName": "ToggleIcon",
+      "keywords": "toggle switch setting option control 开关 切换 设置 选项",
+      "filledExportName": "ToggleFilledIcon"
+    },
+    {
+      "key": "vector",
+      "exportName": "VectorIcon",
+      "keywords": "vector design bezier svg graphics 矢量 设计 图形 绘图",
+      "filledExportName": "VectorFilledIcon"
+    },
+    {
+      "key": "drill",
+      "exportName": "DrillIcon",
+      "keywords": "drill tool workshop diy build 电钻 工具 施工 装修",
+      "filledExportName": "DrillFilledIcon"
+    },
+    {
+      "key": "screwdriver",
+      "exportName": "ScrewdriverIcon",
+      "keywords": "screwdriver tool fix repair hardware 螺丝刀 工具 维修 硬件",
+      "filledExportName": "ScrewdriverFilledIcon"
+    },
+    {
+      "key": "saw",
+      "exportName": "SawIcon",
+      "keywords": "saw tool wood craft carpenter 锯子 工具 木工 手工",
+      "filledExportName": "SawFilledIcon"
+    },
+    {
+      "key": "library",
+      "exportName": "LibraryIcon",
+      "keywords": "library books study reading knowledge 图书馆 书籍 学习 知识",
+      "filledExportName": "LibraryFilledIcon"
+    },
+    {
+      "key": "school",
+      "exportName": "SchoolIcon",
+      "keywords": "school education campus study class 学校 教育 校园 学习",
+      "filledExportName": "SchoolFilledIcon"
+    },
+    {
+      "key": "hospital",
+      "exportName": "HospitalIcon",
+      "keywords": "hospital medical clinic health care 医院 医疗 诊所 健康",
+      "filledExportName": "HospitalFilledIcon"
+    },
+    {
+      "key": "factory",
+      "exportName": "FactoryIcon",
+      "keywords": "factory industry manufacture plant 工厂 工业 制造 生产",
+      "filledExportName": "FactoryFilledIcon"
+    },
+    {
+      "key": "church",
+      "exportName": "ChurchIcon",
+      "keywords": "church chapel architecture landmark 教堂 建筑 地标 礼拜",
+      "filledExportName": "ChurchFilledIcon"
+    },
+    {
+      "key": "monument",
+      "exportName": "MonumentIcon",
+      "keywords": "monument memorial landmark history 纪念碑 地标 历史 建筑",
+      "filledExportName": "MonumentFilledIcon"
+    },
+    {
+      "key": "skyscraper",
+      "exportName": "SkyscraperIcon",
+      "keywords": "skyscraper tower city office building 摩天大楼 城市 写字楼 高楼",
+      "filledExportName": "SkyscraperFilledIcon"
+    },
+    {
+      "key": "park",
+      "exportName": "ParkIcon",
+      "keywords": "park garden outdoor nature trees 公园 花园 户外 自然",
+      "filledExportName": "ParkFilledIcon"
+    },
+    {
+      "key": "passport",
+      "exportName": "PassportIcon",
+      "keywords": "passport travel visa border trip 护照 旅行 签证 出行",
+      "filledExportName": "PassportFilledIcon"
+    },
+    {
+      "key": "suitcase",
+      "exportName": "SuitcaseIcon",
+      "keywords": "suitcase luggage travel trip vacation 行李箱 旅行 出差 度假",
+      "filledExportName": "SuitcaseFilledIcon"
+    },
+    {
+      "key": "subway",
+      "exportName": "SubwayIcon",
+      "keywords": "subway metro train transit commute 地铁 轨道交通 通勤 列车",
+      "filledExportName": "SubwayFilledIcon"
+    },
+    {
+      "key": "taxi",
+      "exportName": "TaxiIcon",
+      "keywords": "taxi cab car ride transport 出租车 打车 交通 出行",
+      "filledExportName": "TaxiFilledIcon"
+    },
+    {
+      "key": "test-tube",
+      "exportName": "TestTubeIcon",
+      "keywords": "test tube lab chemistry experiment 试管 实验 化学 实验室",
+      "filledExportName": "TestTubeFilledIcon"
+    },
+    {
+      "key": "vial",
+      "exportName": "VialIcon",
+      "keywords": "vial lab potion sample medicine 药瓶 样本 实验 医疗",
+      "filledExportName": "VialFilledIcon"
+    },
+    {
+      "key": "thermometer",
+      "exportName": "ThermometerIcon",
+      "keywords": "thermometer temperature weather fever 温度计 气温 天气 体温",
+      "filledExportName": "ThermometerFilledIcon"
+    },
+    {
+      "key": "syringe",
+      "exportName": "SyringeIcon",
+      "keywords": "syringe vaccine medical injection 注射器 疫苗 医疗 打针",
+      "filledExportName": "SyringeFilledIcon"
+    },
+    {
+      "key": "pill",
+      "exportName": "PillIcon",
+      "keywords": "pill medicine health pharmacy drug 药丸 药物 健康 医疗",
+      "filledExportName": "PillFilledIcon"
+    },
+    {
+      "key": "first-aid",
+      "exportName": "FirstAidIcon",
+      "keywords": "first aid medical emergency kit 急救箱 医疗 紧急 健康",
+      "filledExportName": "FirstAidFilledIcon"
+    },
+    {
+      "key": "virus",
+      "exportName": "VirusIcon",
+      "keywords": "virus biology bug security health 病毒 生物 安全 健康",
+      "filledExportName": "VirusFilledIcon"
+    },
+    {
+      "key": "prism",
+      "exportName": "PrismIcon",
+      "keywords": "prism optics light spectrum rainbow 棱镜 光学 光谱 折射",
+      "filledExportName": "PrismFilledIcon"
+    },
+    {
+      "key": "cloud-lightning",
+      "exportName": "CloudLightningIcon",
+      "keywords": "cloud lightning storm thunder weather 雷阵雨 闪电 暴风雨 天气",
+      "filledExportName": "CloudLightningFilledIcon"
+    },
+    {
+      "key": "cloud-snow",
+      "exportName": "CloudSnowIcon",
+      "keywords": "cloud snow winter blizzard weather 下雪 暴雪 冬天 天气",
+      "filledExportName": "CloudSnowFilledIcon"
+    },
+    {
+      "key": "sunset",
+      "exportName": "SunsetIcon",
+      "keywords": "sunset dusk evening horizon sun 日落 黄昏 夕阳 地平线",
+      "filledExportName": "SunsetFilledIcon"
+    },
+    {
+      "key": "sunflower",
+      "exportName": "SunflowerIcon",
+      "keywords": "sunflower flower bloom summer nature 向日葵 花朵 夏天 自然",
+      "filledExportName": "SunflowerFilledIcon"
+    },
+    {
+      "key": "tulip",
+      "exportName": "TulipIcon",
+      "keywords": "tulip flower spring bloom garden 郁金香 花朵 春天 花园",
+      "filledExportName": "TulipFilledIcon"
+    },
+    {
+      "key": "rose",
+      "exportName": "RoseIcon",
+      "keywords": "rose flower love romance garden 玫瑰 花朵 浪漫 爱情",
+      "filledExportName": "RoseFilledIcon"
+    },
+    {
+      "key": "lotus",
+      "exportName": "LotusIcon",
+      "keywords": "lotus flower zen calm meditation 莲花 禅意 平静 冥想",
+      "filledExportName": "LotusFilledIcon"
+    },
+    {
+      "key": "pine",
+      "exportName": "PineIcon",
+      "keywords": "pine tree forest evergreen nature 松树 森林 常青 自然",
+      "filledExportName": "PineFilledIcon"
+    },
+    {
+      "key": "windmill",
+      "exportName": "WindmillIcon",
+      "keywords": "windmill energy farm wind power 风车 能源 农场 风力",
+      "filledExportName": "WindmillFilledIcon"
+    },
+    {
+      "key": "igloo",
+      "exportName": "IglooIcon",
+      "keywords": "igloo ice snow arctic winter 冰屋 雪屋 极地 冬天",
+      "filledExportName": "IglooFilledIcon"
+    },
+    {
+      "key": "bear",
+      "exportName": "BearIcon",
+      "keywords": "bear animal wildlife forest cute 熊 动物 野生 森林",
+      "filledExportName": "BearFilledIcon"
+    },
+    {
+      "key": "lion",
+      "exportName": "LionIcon",
+      "keywords": "lion animal king safari wild 狮子 动物 草原 野生",
+      "filledExportName": "LionFilledIcon"
+    },
+    {
+      "key": "elephant",
+      "exportName": "ElephantIcon",
+      "keywords": "elephant animal safari big wildlife 大象 动物 草原 野生",
+      "filledExportName": "ElephantFilledIcon"
+    },
+    {
+      "key": "penguin",
+      "exportName": "PenguinIcon",
+      "keywords": "penguin bird arctic snow animal 企鹅 极地 动物 可爱",
+      "filledExportName": "PenguinFilledIcon"
+    },
+    {
+      "key": "horse",
+      "exportName": "HorseIcon",
+      "keywords": "horse animal ride farm racing 马 动物 骑行 奔跑",
+      "filledExportName": "HorseFilledIcon"
+    },
+    {
+      "key": "duck",
+      "exportName": "DuckIcon",
+      "keywords": "duck bird animal pond cute 鸭子 动物 池塘 可爱",
+      "filledExportName": "DuckFilledIcon"
+    },
+    {
+      "key": "frog",
+      "exportName": "FrogIcon",
+      "keywords": "frog animal pond nature green 青蛙 动物 池塘 自然",
+      "filledExportName": "FrogFilledIcon"
+    },
+    {
+      "key": "octopus",
+      "exportName": "OctopusIcon",
+      "keywords": "octopus sea ocean animal marine 章鱼 海洋 动物 深海",
+      "filledExportName": "OctopusFilledIcon"
+    },
+    {
+      "key": "shark",
+      "exportName": "SharkIcon",
+      "keywords": "shark ocean sea fish predator 鲨鱼 海洋 鱼 动物",
+      "filledExportName": "SharkFilledIcon"
+    },
+    {
+      "key": "unicorn",
+      "exportName": "UnicornIcon",
+      "keywords": "unicorn magic fantasy mythical horse 独角兽 魔法 奇幻 神话",
+      "filledExportName": "UnicornFilledIcon"
+    },
+    {
+      "key": "pear",
+      "exportName": "PearIcon",
+      "keywords": "pear fruit food fresh green 梨 水果 食物 清新",
+      "filledExportName": "PearFilledIcon"
+    },
+    {
+      "key": "orange",
+      "exportName": "OrangeIcon",
+      "keywords": "orange citrus fruit food vitamin 橙子 橘子 水果 维C",
+      "filledExportName": "OrangeFilledIcon"
+    },
+    {
+      "key": "peach",
+      "exportName": "PeachIcon",
+      "keywords": "peach fruit sweet summer food 桃子 水果 甜蜜 夏天",
+      "filledExportName": "PeachFilledIcon"
+    },
+    {
+      "key": "pineapple",
+      "exportName": "PineappleIcon",
+      "keywords": "pineapple tropical fruit summer food 菠萝 热带 水果 夏天",
+      "filledExportName": "PineappleFilledIcon"
+    },
+    {
+      "key": "cheese",
+      "exportName": "CheeseIcon",
+      "keywords": "cheese dairy food snack cooking 奶酪 芝士 食物 零食",
+      "filledExportName": "CheeseFilledIcon"
+    },
+    {
+      "key": "sandwich",
+      "exportName": "SandwichIcon",
+      "keywords": "sandwich lunch food bread snack 三明治 午餐 食物 简餐",
+      "filledExportName": "SandwichFilledIcon"
+    },
+    {
+      "key": "taco",
+      "exportName": "TacoIcon",
+      "keywords": "taco mexican food snack meal 玉米卷 美食 小吃 餐饮",
+      "filledExportName": "TacoFilledIcon"
+    },
+    {
+      "key": "popcorn",
+      "exportName": "PopcornIcon",
+      "keywords": "popcorn movie cinema snack food 爆米花 电影 零食 影院",
+      "filledExportName": "PopcornFilledIcon"
+    },
+    {
+      "key": "honey",
+      "exportName": "HoneyIcon",
+      "keywords": "honey sweet bee jar natural 蜂蜜 甜蜜 蜜蜂 天然",
+      "filledExportName": "HoneyFilledIcon"
+    },
+    {
+      "key": "teapot",
+      "exportName": "TeapotIcon",
+      "keywords": "teapot tea drink brew cafe 茶壶 喝茶 饮品 下午茶",
+      "filledExportName": "TeapotFilledIcon"
+    },
+    {
+      "key": "paint-bucket",
+      "exportName": "PaintBucketIcon",
+      "keywords": "paint bucket fill color art design 油漆桶 填充 颜色 艺术 设计",
+      "filledExportName": "PaintBucketFilledIcon"
+    },
+    {
+      "key": "quill",
+      "exportName": "QuillIcon",
+      "keywords": "quill feather pen write story 羽毛笔 写作 文学 创作",
+      "filledExportName": "QuillFilledIcon"
+    },
+    {
+      "key": "sword",
+      "exportName": "SwordIcon",
+      "keywords": "sword knight game rpg battle 宝剑 骑士 游戏 战斗",
+      "filledExportName": "SwordFilledIcon"
+    },
+    {
+      "key": "balloon",
+      "exportName": "BalloonIcon",
+      "keywords": "balloon party celebrate birthday fun 气球 派对 庆祝 生日",
+      "filledExportName": "BalloonFilledIcon"
+    }
+  ],
+  "emojis": [
+    {
+      "emoji": "🏠",
+      "keywords": "home house default 首页 家 主页"
+    },
+    {
+      "emoji": "💼",
+      "keywords": "briefcase work business office 工作 商务 办公"
+    },
+    {
+      "emoji": "📌",
+      "keywords": "pin pushpin important 置顶 图钉 重点"
+    },
+    {
+      "emoji": "📍",
+      "keywords": "location pin map 定位 地点 坐标"
+    },
+    {
+      "emoji": "📅",
+      "keywords": "calendar schedule date 日历 日程 排期"
+    },
+    {
+      "emoji": "⏰",
+      "keywords": "alarm clock time 闹钟 时间 提醒"
+    },
+    {
+      "emoji": "⏳",
+      "keywords": "hourglass timer focus 沙漏 计时 专注"
+    },
+    {
+      "emoji": "✅",
+      "keywords": "check done complete tasks 完成 待办 勾选"
+    },
+    {
+      "emoji": "📋",
+      "keywords": "clipboard checklist notes 清单 剪贴板 备忘"
+    },
+    {
+      "emoji": "📝",
+      "keywords": "memo note write doc 笔记 文档 写作"
+    },
+    {
+      "emoji": "📁",
+      "keywords": "folder project files 文件夹 项目 目录"
+    },
+    {
+      "emoji": "📂",
+      "keywords": "open folder files 资料 文件夹 空间"
+    },
+    {
+      "emoji": "📊",
+      "keywords": "chart bar analytics data 图表 数据 报表"
+    },
+    {
+      "emoji": "📈",
+      "keywords": "trending up growth chart 增长 趋势 上升"
+    },
+    {
+      "emoji": "📉",
+      "keywords": "trending down chart 下降 趋势 分析"
+    },
+    {
+      "emoji": "🗂️",
+      "keywords": "dividers archive index 归档 分类 索引"
+    },
+    {
+      "emoji": "🔖",
+      "keywords": "bookmark tag save 书签 收藏 标记"
+    },
+    {
+      "emoji": "🏷️",
+      "keywords": "label tag price 标签 分类 属性"
+    },
+    {
+      "emoji": "📬",
+      "keywords": "mailbox inbox mail 邮箱 收件箱 邮件"
+    },
+    {
+      "emoji": "📨",
+      "keywords": "envelope message send 信件 邮件 发送"
+    },
+    {
+      "emoji": "📣",
+      "keywords": "megaphone announce marketing 公告 宣发 喇叭"
+    },
+    {
+      "emoji": "🔔",
+      "keywords": "bell notification alert 通知 铃铛 提醒"
+    },
+    {
+      "emoji": "🧭",
+      "keywords": "compass explore guide 指南针 探索 方向"
+    },
+    {
+      "emoji": "🎯",
+      "keywords": "target goal okr focus 目标 靶心 聚焦"
+    },
+    {
+      "emoji": "🚀",
+      "keywords": "rocket launch ship startup 火箭 发射 启动 发布"
+    },
+    {
+      "emoji": "⚡",
+      "keywords": "zap lightning fast energy 闪电 快速 效率"
+    },
+    {
+      "emoji": "💻",
+      "keywords": "laptop computer code dev 电脑 开发 编程"
+    },
+    {
+      "emoji": "🖥️",
+      "keywords": "desktop monitor screen 显示器 桌面 屏幕"
+    },
+    {
+      "emoji": "⌨️",
+      "keywords": "keyboard typing code 键盘 输入 编程"
+    },
+    {
+      "emoji": "📱",
+      "keywords": "phone mobile app 手机 移动 客户端"
+    },
+    {
+      "emoji": "🤖",
+      "keywords": "robot bot ai agent 机器人 智能体 自动化"
+    },
+    {
+      "emoji": "🧠",
+      "keywords": "brain think ai idea 大脑 思考 灵感"
+    },
+    {
+      "emoji": "💡",
+      "keywords": "bulb idea light tip 灯泡 想法 灵感 创意"
+    },
+    {
+      "emoji": "🔧",
+      "keywords": "wrench tool fix devops 扳手 工具 维修"
+    },
+    {
+      "emoji": "🛠️",
+      "keywords": "tools build engineering 工具 构建 工程"
+    },
+    {
+      "emoji": "⚙️",
+      "keywords": "gear settings config 设置 齿轮 配置"
+    },
+    {
+      "emoji": "🔬",
+      "keywords": "microscope science research 显微镜 研究 科学"
+    },
+    {
+      "emoji": "🧪",
+      "keywords": "test tube lab experiment 实验 测试 研发"
+    },
+    {
+      "emoji": "🧬",
+      "keywords": "dna genetics science 基因 生物 科学"
+    },
+    {
+      "emoji": "🛰️",
+      "keywords": "satellite space signal 卫星 信号 太空"
+    },
+    {
+      "emoji": "🌐",
+      "keywords": "globe web internet world 全球 网络 互联网"
+    },
+    {
+      "emoji": "☁️",
+      "keywords": "cloud sync server 云端 同步 服务器"
+    },
+    {
+      "emoji": "🔐",
+      "keywords": "lock security key private 安全 加密 权限"
+    },
+    {
+      "emoji": "🔑",
+      "keywords": "key access secret 钥匙 密钥 权限"
+    },
+    {
+      "emoji": "🛡️",
+      "keywords": "shield protect security 盾牌 防护 安全"
+    },
+    {
+      "emoji": "🐛",
+      "keywords": "bug debug issue 缺陷 调试 排查"
+    },
+    {
+      "emoji": "🧩",
+      "keywords": "puzzle plugin module 拼图 插件 模块"
+    },
+    {
+      "emoji": "📡",
+      "keywords": "antenna broadcast signal 天线 信号 通信"
+    },
+    {
+      "emoji": "🎨",
+      "keywords": "palette art design color 调色板 设计 艺术"
+    },
+    {
+      "emoji": "🖌️",
+      "keywords": "paintbrush draw design 画笔 绘图 设计"
+    },
+    {
+      "emoji": "✏️",
+      "keywords": "pencil edit draft 铅笔 编辑 草稿"
+    },
+    {
+      "emoji": "✒️",
+      "keywords": "pen write ink 钢笔 写作 文学"
+    },
+    {
+      "emoji": "📐",
+      "keywords": "ruler layout design 尺子 排版 规范"
+    },
+    {
+      "emoji": "📷",
+      "keywords": "camera photo shoot 相机 摄影 拍照"
+    },
+    {
+      "emoji": "🎬",
+      "keywords": "clapper video film movie 电影 视频 剪辑"
+    },
+    {
+      "emoji": "🎵",
+      "keywords": "music note song audio 音乐 旋律 歌单"
+    },
+    {
+      "emoji": "🎧",
+      "keywords": "headphones audio focus 耳机 音频 专注"
+    },
+    {
+      "emoji": "🎙️",
+      "keywords": "microphone podcast voice 麦克风 播客 录音"
+    },
+    {
+      "emoji": "🎮",
+      "keywords": "gamepad game play 游戏 娱乐 手柄"
+    },
+    {
+      "emoji": "🎲",
+      "keywords": "dice random game 骰子 桌游 随机"
+    },
+    {
+      "emoji": "📚",
+      "keywords": "books library study read 书籍 阅读 学习"
+    },
+    {
+      "emoji": "📖",
+      "keywords": "book open reading doc 翻开书 阅读 文档"
+    },
+    {
+      "emoji": "📰",
+      "keywords": "newspaper news daily 新闻 日报 资讯"
+    },
+    {
+      "emoji": "🎓",
+      "keywords": "graduation learn school 教育 课程 学习"
+    },
+    {
+      "emoji": "🏆",
+      "keywords": "trophy award win champion 奖杯 成就 冠军"
+    },
+    {
+      "emoji": "🥇",
+      "keywords": "medal first gold 奖牌 第一 荣誉"
+    },
+    {
+      "emoji": "👑",
+      "keywords": "crown king vip top 皇冠 顶级 会员"
+    },
+    {
+      "emoji": "💎",
+      "keywords": "gem diamond value 宝石 钻石 精品"
+    },
+    {
+      "emoji": "✨",
+      "keywords": "sparkles magic ai new 闪亮 灵感 魔法"
+    },
+    {
+      "emoji": "🌟",
+      "keywords": "star glow favorite 星星 收藏 精选"
+    },
+    {
+      "emoji": "🔥",
+      "keywords": "fire hot trend flame 火焰 热门 趋势"
+    },
+    {
+      "emoji": "🎉",
+      "keywords": "party celebrate confetti 庆祝 派对 里程碑"
+    },
+    {
+      "emoji": "💰",
+      "keywords": "money bag finance wealth 金钱 财务 预算"
+    },
+    {
+      "emoji": "💳",
+      "keywords": "credit card pay bill 信用卡 账单 支付"
+    },
+    {
+      "emoji": "🏦",
+      "keywords": "bank finance building 银行 金融 资产"
+    },
+    {
+      "emoji": "🧾",
+      "keywords": "receipt invoice expense 收据 发票 报销"
+    },
+    {
+      "emoji": "🛍️",
+      "keywords": "shopping bag retail 购物袋 采购 消费"
+    },
+    {
+      "emoji": "🛒",
+      "keywords": "cart shopping store 购物车 电商 订单"
+    },
+    {
+      "emoji": "📦",
+      "keywords": "package box delivery 包裹 交付 物流"
+    },
+    {
+      "emoji": "🎁",
+      "keywords": "gift present reward 礼物 福利 惊喜"
+    },
+    {
+      "emoji": "👥",
+      "keywords": "people team group 团队 成员 协作"
+    },
+    {
+      "emoji": "🤝",
+      "keywords": "handshake partner deal 合作 伙伴 签约"
+    },
+    {
+      "emoji": "💬",
+      "keywords": "speech chat message 聊天 消息 讨论"
+    },
+    {
+      "emoji": "📞",
+      "keywords": "phone call contact 电话 通话 联系"
+    },
+    {
+      "emoji": "❤️",
+      "keywords": "heart love favorite 爱心 喜欢 收藏"
+    },
+    {
+      "emoji": "🧡",
+      "keywords": "orange heart warm 橙心 温暖 喜欢"
+    },
+    {
+      "emoji": "💙",
+      "keywords": "blue heart calm 蓝心 冷静 信任"
+    },
+    {
+      "emoji": "💜",
+      "keywords": "purple heart creative 紫心 创意 优雅"
+    },
+    {
+      "emoji": "😊",
+      "keywords": "smile happy face 微笑 开心 愉快"
+    },
+    {
+      "emoji": "😎",
+      "keywords": "cool sunglasses face 酷 墨镜 自信"
+    },
+    {
+      "emoji": "🤓",
+      "keywords": "nerd study geek 书呆子 学习 极客"
+    },
+    {
+      "emoji": "🤔",
+      "keywords": "thinking ponder idea 思考 琢磨 问题"
+    },
+    {
+      "emoji": "🥳",
+      "keywords": "party face celebrate 庆祝 开心 派对"
+    },
+    {
+      "emoji": "😌",
+      "keywords": "relieved calm peace 平静 放松 舒心"
+    },
+    {
+      "emoji": "🤩",
+      "keywords": "star struck excited 崇拜 惊喜 精彩"
+    },
+    {
+      "emoji": "😴",
+      "keywords": "sleep rest night 睡觉 休息 晚安"
+    },
+    {
+      "emoji": "👋",
+      "keywords": "wave hello hi 打招呼 你好 欢迎"
+    },
+    {
+      "emoji": "👍",
+      "keywords": "thumbs up good ok 点赞 好 认可"
+    },
+    {
+      "emoji": "👏",
+      "keywords": "clap applause bravo 鼓掌 赞赏 祝贺"
+    },
+    {
+      "emoji": "🙌",
+      "keywords": "hands celebrate yay 举手 欢呼 太棒了"
+    },
+    {
+      "emoji": "🙏",
+      "keywords": "pray thanks please 感谢 拜托 祈愿"
+    },
+    {
+      "emoji": "💪",
+      "keywords": "muscle strong fitness 加油 力量 健身"
+    },
+    {
+      "emoji": "👀",
+      "keywords": "eyes watch look review 关注 查看 观察"
+    },
+    {
+      "emoji": "🫶",
+      "keywords": "heart hands care love 比心 关爱 感谢"
+    },
+    {
+      "emoji": "☀️",
+      "keywords": "sun sunny day bright 太阳 晴天 白天"
+    },
+    {
+      "emoji": "🌙",
+      "keywords": "moon night dark sleep 月亮 夜晚 夜间"
+    },
+    {
+      "emoji": "🌈",
+      "keywords": "rainbow color sky 彩虹 多彩 心情"
+    },
+    {
+      "emoji": "⛅",
+      "keywords": "partly cloudy weather 多云 天气 日常"
+    },
+    {
+      "emoji": "🌧️",
+      "keywords": "rain cloud weather 下雨 雨天 天气"
+    },
+    {
+      "emoji": "❄️",
+      "keywords": "snowflake winter cold 雪花 冬天 寒冷"
+    },
+    {
+      "emoji": "🌊",
+      "keywords": "wave ocean sea water 海浪 海洋 度假"
+    },
+    {
+      "emoji": "🌱",
+      "keywords": "seedling sprout grow 嫩芽 成长 新生"
+    },
+    {
+      "emoji": "🌿",
+      "keywords": "herb leaf nature green 绿叶 自然 植物"
+    },
+    {
+      "emoji": "🍀",
+      "keywords": "clover lucky four leaf 四叶草 幸运 植物"
+    },
+    {
+      "emoji": "🌸",
+      "keywords": "cherry blossom flower 樱花 花朵 春天"
+    },
+    {
+      "emoji": "🌻",
+      "keywords": "sunflower bright flower 向日葵 阳光 花朵"
+    },
+    {
+      "emoji": "🌵",
+      "keywords": "cactus plant desert 仙人掌 绿植 桌面"
+    },
+    {
+      "emoji": "🐱",
+      "keywords": "cat pet animal 猫咪 宠物 动物"
+    },
+    {
+      "emoji": "🐶",
+      "keywords": "dog pet animal 小狗 宠物 动物"
+    },
+    {
+      "emoji": "🦊",
+      "keywords": "fox animal clever 狐狸 动物 机灵"
+    },
+    {
+      "emoji": "✈️",
+      "keywords": "airplane flight travel 飞机 旅行 出差"
+    },
+    {
+      "emoji": "🚗",
+      "keywords": "car drive commute 汽车 通勤 出行"
+    },
+    {
+      "emoji": "🚆",
+      "keywords": "train rail commute 火车 高铁 铁路"
+    },
+    {
+      "emoji": "🚲",
+      "keywords": "bicycle bike ride 自行车 骑行 运动"
+    },
+    {
+      "emoji": "⛵",
+      "keywords": "sailboat sea travel 帆船 航海 旅行"
+    },
+    {
+      "emoji": "🗺️",
+      "keywords": "world map travel plan 地图 旅行 规划"
+    },
+    {
+      "emoji": "🧳",
+      "keywords": "luggage suitcase trip 行李箱 旅游 度假"
+    },
+    {
+      "emoji": "🏕️",
+      "keywords": "camping tent outdoor 露营 帐篷 户外"
+    },
+    {
+      "emoji": "🏔️",
+      "keywords": "mountain snow peak 雪山 徒步 户外"
+    },
+    {
+      "emoji": "🏖️",
+      "keywords": "beach vacation island 海滩 度假 假期"
+    },
+    {
+      "emoji": "🏙️",
+      "keywords": "city skyline urban 城市 都市 建筑"
+    },
+    {
+      "emoji": "🏡",
+      "keywords": "house garden home 房子 居家 生活"
+    },
+    {
+      "emoji": "☕",
+      "keywords": "coffee cafe morning 咖啡 提神 早晨"
+    },
+    {
+      "emoji": "🍵",
+      "keywords": "tea matcha drink 茶 抹茶 饮品"
+    },
+    {
+      "emoji": "🍺",
+      "keywords": "beer drink pub 啤酒 聚会 放松"
+    },
+    {
+      "emoji": "🍷",
+      "keywords": "wine glass dinner 红酒 晚餐 品味"
+    },
+    {
+      "emoji": "🍕",
+      "keywords": "pizza food lunch 披萨 美食 聚餐"
+    },
+    {
+      "emoji": "🍔",
+      "keywords": "burger food fast 汉堡 美食 快餐"
+    },
+    {
+      "emoji": "🍜",
+      "keywords": "noodles ramen food 面条 拉面 美食"
+    },
+    {
+      "emoji": "🍣",
+      "keywords": "sushi japanese food 寿司 日料 美食"
+    },
+    {
+      "emoji": "🍰",
+      "keywords": "cake dessert sweet 蛋糕 甜品 生日"
+    },
+    {
+      "emoji": "🍎",
+      "keywords": "apple fruit health 苹果 水果 健康"
+    },
+    {
+      "emoji": "🏋️",
+      "keywords": "gym workout fitness 健身 锻炼 运动"
+    },
+    {
+      "emoji": "🧘",
+      "keywords": "yoga meditate calm 瑜伽 冥想 放松"
+    }
+  ]
+}

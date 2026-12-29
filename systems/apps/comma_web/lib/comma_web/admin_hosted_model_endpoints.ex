@@ -29,30 +29,24 @@ defmodule CommaWeb.AdminHostedModelEndpoints do
   An allowlist saves only when it can serve: its models and families name
   catalog models, at least one of them a platform key serves, its
   `default_model` is one of those, and each `(provider, sku)` a platform key
-  sends for them (`SalixAgent.AccountPool.platform_routes/1`) has a token
-  price in effect for every component metering charges and the model's
-  catalog price names: `input`, `output`, and `cache_read`, `cache_write`
-  where named. A `(provider, sku)` that metering prices by context tier
-  (`BillingCore.Pricing.context_tiered?/2`) needs both tiers of each; any
-  other needs the bare component. A route or price
+  sends for them (`SalixAgent.AccountPool.platform_routes/1`) has complete
+  public pricing for its model. `BillingCore.PricingCoverage.check_llm_route/3` checks
+  `cache_write_1h` on Anthropic routes with `cache_write`, and both context
+  tiers when `BillingCore.Pricing.context_tiered?/2` is true. A route or price
   that cannot be read refuses the save (`hosted_model_routes_unavailable`),
   apart from a model no platform key serves, which stays in the list and is
   not offered until one does.
   """
 
-  alias BillingCore.HostedModels
+  alias BillingCore.{HostedModels, Pricing, PricingCoverage}
   alias Comma.Ports.CftBridge
   alias SalixAgent.{AccountPool, Models}
 
-  @action "update_model_selection_policy"
-  @plan_keys ~w(package:comma_personal class:team_workspace class:personal_free class:cft)
+  @plan_keys ~w(package:comma_personal package:comma_plus package:comma_pro package:comma_ultra
+                class:team_workspace class:personal_free class:cft)
   @plan_fields ~w(key policy expected_revision reason idempotency_key confirmation)
   @org_fields ~w(policy expected_revision reason idempotency_key confirmation)
   @delete_fields ~w(expected_revision reason idempotency_key confirmation)
-  # Token components metering prices (`BillingCore.LLMMetering`); a model
-  # needs a price for each its catalog price names, at least input and output.
-  @token_components ~w(input output cache_read cache_write cache_write_1h)
-  @context_tiers ~w(short_context long_context)
 
   @doc "The plan rows, the preset, and the catalog."
   @spec list() :: {:ok, map()} | {:error, term()}
@@ -64,6 +58,13 @@ defmodule CommaWeb.AdminHostedModelEndpoints do
          "preset" => HostedModels.default_dsf_4_1_policy(),
          "catalog" => catalog()
        }}
+    end
+  end
+
+  @doc false
+  def default_models do
+    with {:ok, rows} <- read_rows(@plan_keys) do
+      {:ok, for(%{"policy" => %{"default_model" => id}} <- rows, uniq: true, do: id)}
     end
   end
 
@@ -201,27 +202,7 @@ defmodule CommaWeb.AdminHostedModelEndpoints do
   # ── commands ─────────────────────────────────────────────────────────
 
   defp run(conn, attrs, target_type, target_id, prepare) do
-    case {conn.assigns[:admin_actor], conn.assigns[:comma_user]} do
-      {:comma_user, actor} when is_map(actor) ->
-        Comma.Admin.run_human_receipted_external_command(
-          actor,
-          @action,
-          attrs,
-          target_type,
-          target_id,
-          fn attrs, _actor, _contract -> prepare.(attrs) end,
-          &execute/2,
-          fn command_id, _command ->
-            case Comma.Admin.receipt_result(command_id) do
-              {:ok, result} -> {:already_applied, result}
-              {:error, _reason} = error -> error
-            end
-          end
-        )
-
-      _ ->
-        {:error, :forbidden}
-    end
+    CommaWeb.AdminModelCommand.run(conn, attrs, target_type, target_id, prepare, &execute/2)
   end
 
   defp prepared(command, target_type, target_id, confirmation) do
@@ -390,30 +371,25 @@ defmodule CommaWeb.AdminHostedModelEndpoints do
   end
 
   # Each platform key that serves the model, with the token components its
-  # billing `(provider, sku)` has a price for now (`priced?/3`). Answers `{routes, nil}`, or `{[], reason}` when
-  # the keys or the prices cannot be read.
+  # billing `(provider, sku)` resolves at `now` (`BillingCore.PricingCoverage`).
+  # Answers `{routes, nil}`, or `{[], reason}` when the keys or the prices
+  # cannot be read.
   defp routes(model) do
-    required = required_components(model)
     now = SystemsClock.utc_now()
 
     with {:ok, routes} <- AccountPool.platform_routes(model["id"]) do
       Enum.reduce_while(routes, {[], nil}, fn route, {acc, nil} ->
-        case token_prices(route["provider"], route["sku"], now) do
-          {:ok, priced} ->
+        {provider, sku, _vendor} =
+          Pricing.llm_identity(model["id"], route["provider"], route["sku"])
+
+        case PricingCoverage.check_llm_route(provider, sku, at: now, model_meta: model) do
+          {:ok, %{priced_components: priced, missing_components: missing}} ->
             entry = %{
               "provider" => route["provider"],
               "sku" => route["sku"],
               "source" => route["source"],
               "priced_components" => priced,
-              "missing_components" =>
-                Enum.reject(
-                  required,
-                  &priced?(
-                    &1,
-                    priced,
-                    BillingCore.Pricing.context_tiered?(route["provider"], route["sku"])
-                  )
-                )
+              "missing_components" => missing
             }
 
             {:cont, {acc ++ [entry], nil}}
@@ -424,39 +400,6 @@ defmodule CommaWeb.AdminHostedModelEndpoints do
       end)
     else
       {:error, _reason} -> {[], "routes_unavailable"}
-    end
-  end
-
-  defp required_components(model) do
-    named = (model["price"] || %{}) |> Map.keys() |> Enum.filter(&(&1 in @token_components))
-    Enum.uniq(~w(input output) ++ named)
-  end
-
-  # A context-tiered `(provider, sku)` needs both tiers, whatever bare price
-  # it has; any other needs the bare component (`BillingCore.Pricing`).
-  defp priced?(component, priced, true),
-    do: Enum.all?(@context_tiers, &((component <> ":" <> &1) in priced))
-
-  defp priced?(component, priced, false), do: component in priced
-
-  # The token components of `(provider, sku)` with a price in effect at `at`.
-  defp token_prices(provider, sku, at) do
-    repo = SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
-
-    case Ecto.Adapters.SQL.query(
-           repo,
-           """
-           SELECT DISTINCT component
-           FROM meter_pricing_catalog
-           WHERE resource_kind = 'llm' AND provider = $1 AND sku = $2 AND meter_unit = 'token'
-             AND effective_at <= $3 AND (expires_at IS NULL OR expires_at > $3)
-           ORDER BY component
-           """,
-           [provider, sku, at],
-           timeout: 1_000
-         ) do
-      {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, fn [component] -> component end)}
-      {:error, _reason} -> {:error, :hosted_model_policy_unavailable}
     end
   end
 

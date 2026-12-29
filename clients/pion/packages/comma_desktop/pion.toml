@@ -68,12 +68,13 @@ utf16 = { workspace = true }
 # hostapi::preferred_languages); the applications that open a file (native/open_with.c,
 # open_with.pion: Launch Services, GIO loaded at run time, the shell's handlers); a camera's photo as a JPEG
 # (native/photo_jpeg.c, photo_jpeg.pion: ImageIO on macOS, none elsewhere); a meeting's recording as the file it is
-# kept as (native/meeting_audio.c, meeting_save.pion: AudioToolbox's AAC on macOS, the WAV elsewhere).
+# kept as (native/meeting_audio.c, meeting_save.pion: AudioToolbox's AAC on macOS, the WAV elsewhere); a temporary
+# stand-in for the host view's `-windowLevel` on elevated macOS windows (native/ime_level_mac.m).
 [link.macos]
 # Keep the linker's signature identifier independent of -o. Small Objective-C stubs
 # share one dispatch stub, so their branch targets do not depend on linker order.
 flags = ["-Wl,-final_output,comma_desktop", "-Wl,-objc_stubs_small"]
-c_sources = ["native/crash_diag.c", "native/audio_mac.c", "native/locale_mac.c", "native/browser_import_native.c", "native/user_home.c", "native/realpath_within.c", "native/open_with.c", "native/photo_jpeg.c", "native/meeting_audio.c", "native/page_keys.c", "native/velopack.c", "native/host_data.c", "native/point_ipc.c", "native/point_mac.m", "native/cua_cursor_mac.m", "native/darwin/open_with_icon_mac.m", "native/darwin/open_with_open_mac.m", "native/darwin/bluetooth_mac.m", "native/darwin/cable_scanner_mac.m"]
+c_sources = ["native/crash_diag.c", "native/audio_mac.c", "native/locale_mac.c", "native/browser_import_native.c", "native/user_home.c", "native/realpath_within.c", "native/open_with.c", "native/photo_jpeg.c", "native/meeting_audio.c", "native/page_keys.c", "native/velopack.c", "native/host_data.c", "native/point_ipc.c", "native/point_mac.m", "native/cua_cursor_mac.m", "native/darwin/open_with_icon_mac.m", "native/darwin/open_with_open_mac.m", "native/darwin/bluetooth_mac.m", "native/darwin/cable_scanner_mac.m", "native/ime_level_mac.m"]
 frameworks = ["Foundation", "Cocoa", "CoreBluetooth", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit", "AudioToolbox", "CoreAudio", "CoreServices", "ApplicationServices"]
 
 # Linux: PulseAudio's simple API, loaded at run time (dlopen): the program needs no audio library to start.
@@ -84,6 +85,6 @@ c_sources = ["native/crash_diag.c", "native/audio_linux.c", "native/locale_linux
 # program (no console) with the app icon and the host's settings as resources (assets/comma.rc).
 [link.windows]
 rc_sources = ["assets/comma.rc"]
-c_sources = ["native/crash_diag.c", "native/audio_win.c", "native/locale_win.c", "native/browser_import_native.c", "native/user_home.c", "native/realpath_within.c", "native/open_with.c", "native/photo_jpeg.c", "native/meeting_audio.c", "native/page_keys.c", "native/velopack.c", "native/host_data.c", "native/point_ipc.c", "native/point_stub.c", "native/cua_cursor_stub.c", "native/bluetooth_stub.c", "native/cable_scanner_stub.c"]
-libs = ["winmm", "advapi32", "ole32", "shell32", "shlwapi", "uuid", "ws2_32"]
+c_sources = ["native/crash_diag.c", "native/audio_win.c", "native/locale_win.c", "native/browser_import_native.c", "native/user_home.c", "native/realpath_within.c", "native/open_with.c", "native/photo_jpeg.c", "native/meeting_audio.c", "native/page_keys.c", "native/velopack.c", "native/host_data.c", "native/point_ipc.c", "native/point_win.cpp", "native/cua_cursor_stub.c", "native/bluetooth_stub.c", "native/cable_scanner_stub.c"]
+libs = ["winmm", "advapi32", "ole32", "oleaut32", "shell32", "shlwapi", "uuid", "ws2_32", "user32", "gdi32", "dwmapi", "wtsapi32", "version", "windowscodecs", "uiautomationcore", "d3d11", "dxgi", "runtimeobject"]
 flags = ["-mwindows", "-Wl,/Brepro"]

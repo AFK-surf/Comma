@@ -1483,6 +1483,8 @@ export const commaClientSettingsSchema = z
     // `/new-task` makes the Task with the choices remembered on this device (`comma.newTaskChoice`) instead of asking
     // on its card each time; the card asks again when a remembered choice is gone.
     slashNewTaskRemember: z.boolean().default(false),
+    // Draws Home's Space icons filled, not in outline.
+    spaceIconsFilled: z.boolean().default(false),
     openCommaShortcut: globalShortcutBindingSchema.default(defaultOpenCommaShortcut),
     pointToAskShortcut: globalShortcutBindingSchema.default(defaultPointToAskShortcut),
     quickControlComputerShortcut: globalShortcutBindingSchema.default(
@@ -1546,6 +1548,7 @@ export const commaClientSettingsPatchSchema = z
     meetingSmartSummary: z.boolean().optional(),
     requestSound: z.boolean().optional(),
     slashNewTaskRemember: z.boolean().optional(),
+    spaceIconsFilled: z.boolean().optional(),
     openCommaShortcut: globalShortcutBindingSchema.optional(),
     pointToAskShortcut: globalShortcutBindingSchema.optional(),
     quickControlComputerShortcut: globalShortcutBindingSchema.optional(),

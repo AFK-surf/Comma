@@ -1,0 +1,34 @@
+[package]
+name = "station_tasks_core"
+version = "0.1.0"
+
+[dependencies]
+base_codec = { workspace = true }
+crypto = { workspace = true }
+sql_db = { workspace = true }
+sqlite_ffi = { workspace = true }
+station_store = { path = "../station_store" }
+host_shim = { workspace = true }
+fs = { workspace = true }
+ioerr = { workspace = true }
+os = { workspace = true }
+proc = { workspace = true }
+rand = { workspace = true }
+thread = { workspace = true }
+
+[link.linux]
+c_sources = ["native/local_admin_transport.c"]
+
+[link.macos]
+c_sources = ["native/local_admin_transport.c"]
+
+[link.windows]
+c_sources = ["native/local_admin_transport.c"]
+libs = ["kernel32", "advapi32"]
+
+[link.test.windows]
+c_sources = [
+  "../host_shim/native/station_host.c",
+  "../host_shim/native/host_shell_test_stub.c",
+]
+libs = ["shell32", "kernel32"]

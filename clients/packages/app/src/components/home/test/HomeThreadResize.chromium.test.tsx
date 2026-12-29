@@ -21,7 +21,6 @@ import {
 } from "../../router-threads/routerThreadHost";
 import { HOME_THREAD_WIDTH_KEY } from "../../router-threads/homeThreadWidth";
 import { HomeDesk } from "../HomeDesk";
-import { HomeFirstPrinciples } from "../HomeFirstPrinciples";
 import { HomeSpacesScope } from "../../homeSpacesFlag";
 import { RouterThreadsOn } from "../../../test/routerThreadsOn";
 
@@ -58,20 +57,8 @@ function ThreadButtons() {
   );
 }
 
-const desk = () => document.querySelector<HTMLElement>(".comma-fp-desk")!;
-const layout = () => document.querySelector<HTMLElement>(".comma-home-layout")!;
-
-const classicGreetFolded = () => layout().getAttribute("data-greet-folded") === "true";
-
-/** Each Home: whether Greeting has given way, and what it leaves the chat and the thread. */
+/** Unified Home: whether Greeting has given way, and what it leaves the chat and the thread. */
 const homes = [
-  {
-    chatRoom: () => desk().clientWidth - (classicGreetFolded() ? 0 : 300 + 16),
-    drawerRoom: () => desk().clientWidth,
-    greetFolded: classicGreetFolded,
-    Home: HomeFirstPrinciples,
-    homeSpaces: false,
-  },
   {
     chatRoom: () => screen.getByTestId("home-canvas").clientWidth,
     drawerRoom: () => screen.getByTestId("home-canvas").clientWidth,

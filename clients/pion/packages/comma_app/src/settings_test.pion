@@ -114,7 +114,7 @@ test "Settings: Language lists English and Chinese; choosing Chinese speaks it a
   debug_assert(zh && said != "Reply style", "Chinese words")
 }
 
-test "Settings: Appearance's font size, pointer cursors and Theme Studio's back button work" {
+test "Settings: Appearance's font size and pointer cursors work" {
   let (m, t, fx) = opened(comma_app_state::SettingsTab::Appearance)
   t.click(view::Role::Button, label=msg("settings_font_size") + ": " + msg("settings_default"))
   t.run_for(400.0)
@@ -131,19 +131,7 @@ test "Settings: Appearance's font size, pointer cursors and Theme Studio's back 
   t.click(view::Role::Switch, label=msg("settings_pointer_cursors"))
   t.run_for(400.0)
   debug_assert(m.pref_on("pointerCursors", false), "pointer cursors on")
-  // (the theme picker's Custom opens the studio: ThemePicker)
-  t.click(view::Role::Button, label=msg("settings_theme_select") + ": " + msg("settings_theme_default"))
-  t.run_for(400.0)
-  t.click(view::Role::Option, label=msg("settings_theme_custom"))
-  t.run_for(600.0)
-  debug_assert(shows(t, msg("settings_theme_custom_hue")), "the studio")
-  t.click(view::Role::Button, label=msg("settings_theme_custom_back"))
-  t.run_for(600.0)
-  debug_assert(!shows(t, msg("settings_theme_custom_hue")), "back closes it")
   t.dispose()
-  // (Custom chosen drew the app in its sample: Comma's own again for the tests after)
-  comma_ui::set_theme(None)
-  comma_ui::set_dark(Some(false))
 }
 
 test "Settings: Task labels list the host's labels with their filter; New label sends what was typed; a label is deleted" {
@@ -230,7 +218,7 @@ test "Settings: Privacy holds its two rows, Usage & billing's portal and Profile
   debug_assert(shows(t, msg("settings_share_location")) && shows(t, msg("settings_usage_analytics")) && t.query(view::Role::Button, label=msg("settings_delete_account")) is None, "Privacy's two rows: \{joined(drawn_words(t))}")
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
   t.run_for(600.0)
-  debug_assert(shows(t, "Pro") && shows(t, "12,840"), "plan and balance: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, "Pro") && shows(t, "12,840 credits"), "plan and balance: \{joined(drawn_words(t))}")
   t.tap_text(msg("settings_manage"))
   t.run_for(200.0)
   debug_assert(sent(fx, comma_app_state::SettingsCmd::OpenBillingPortal), "the portal")
@@ -1029,16 +1017,12 @@ test "desktop flags: Debug shows the account switches to members and hides them 
   t.wheel(760.0, 480.0, 1200.0)
   t.run_for(600.0)
   let pro = msg("settings_debug_proactivity")
-  let hs = msg("settings_debug_home_spaces")
   debug_assert(t.get(view::Role::Switch, label=pro).disabled, "wait for list")
-  debug_assert(t.get(view::Role::Switch, label=hs).disabled, "home spaces waits for list")
   let feed = comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), desktop_flags_ready: true }
   m.act(.Settings(.Loaded(feed)))
   t.run_for(300.0)
   t.click(view::Role::Switch, label=pro)
   debug_assert(sent(fx, .SetDesktopFlag("proactivity_enabled", true)), "only ask for proactivity")
-  t.click(view::Role::Switch, label=hs)
-  debug_assert(sent(fx, .SetDesktopFlag("home_spaces_enabled", true)), "ask for home_spaces_enabled")
   m.act(.Settings(.Loaded(comma_app_state::SettingsFeed::{ ..feed, busy: ["proactivity_enabled"] })))
   t.run_for(300.0)
   debug_assert(t.get(view::Role::Switch, label=pro).disabled, "busy")
@@ -1049,7 +1033,6 @@ test "desktop flags: Debug shows the account switches to members and hides them 
   m.act(.More(.Fed(.GuestState(true, true, false))))
   t.run_for(500.0)
   debug_assert(!shows(t, msg("settings_debug_proactivity")), "guest")
-  debug_assert(!shows(t, msg("settings_debug_home_spaces")), "guest hides home_spaces")
   t.dispose()
 }
 

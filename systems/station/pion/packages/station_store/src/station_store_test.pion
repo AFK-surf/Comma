@@ -1,0 +1,633 @@
+// Deterministic unit tests for `station_store` (zero wall clock, sleep, or os_random).
+
+import "base_codec"
+import "fs"
+import "sql_db"
+import "zstd"
+
+fn fail_w(w : World, msg : String) -> Unit {
+  io_eprintln(w, "station_store_test FAIL: " + msg)
+  panic("station_store_test: " + msg)
+}
+
+fn expect(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("station_store_test: " + msg)
+  }
+}
+
+fn expect_w(w : World, cond : Bool, msg : String) -> Unit {
+  if !cond {
+    fail_w(w, msg)
+  }
+}
+
+fn unwrap_ok[T](r : Result[T, StoreError], msg : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("station_store_test: " + msg + ": " + e.code + ": " + e.message)
+  }
+}
+
+fn unwrap_open(w : World, r : Result[Store, StoreError], msg : String) -> Store {
+  match r {
+    Ok(s) => s
+    Err(e) => {
+      let full = msg + ": " + e.code + ": " + e.message
+      io_eprintln(w, "station_store_test FAIL: " + full)
+      panic("station_store_test: " + full)
+    }
+  }
+}
+
+fn unwrap_db(w : World, r : Result[sql_db::Db, sql_db::SqlError], msg : String) -> sql_db::Db {
+  match r {
+    Ok(d) => d
+    Err(e) => {
+      let full = msg + ": code=" + e.code.to_string() + " " + e.message
+      io_eprintln(w, "station_store_test FAIL: " + full)
+      panic("station_store_test: " + full)
+    }
+  }
+}
+
+fn path_exists(w : World, path : String) -> Bool {
+  match fs::try_stat(w, path) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn fresh_test_dir(w : World, name : String) -> String {
+  let dir = fs::join(fs::temp_dir(w), "comma-station-store-s2b-" + name)
+  let _ = fs::remove_all(w, dir)
+  match fs::create_dir_all(w, dir) {
+    Ok(_) => dir
+    Err(e) => panic("create_dir_all failed: " + e.message)
+  }
+}
+
+fn make_session(key : String, token : String, at : Int64) -> NewSession {
+  NewSession::{
+    key: key,
+    connect: "ember",
+    session_scope: Some("thread"),
+    title: Some("Session " + key),
+    created_by: Some("lin@example.com"),
+    runtime: "claude",
+    profile: "default",
+    profile_pinned: false,
+    model: Some("claude-sonnet-4-6"),
+    effort: Some("high"),
+    fast: Some(true),
+    workspace: "/tmp/ws-" + key,
+    cwd: Some("/tmp/ws-" + key),
+    runtime_session_id: Some("rt-" + key),
+    token: token,
+    created_at: at,
+    last_active_at: at,
+    host: Some("salix:host-1"),
+  }
+}
+
+test "schema initializes user_version 12 with merged view and all required tables" (w : World) {
+  let dir = fresh_test_dir(w, "schema-init")
+  let db_path = fs::join(dir, "station.db")
+  let store = unwrap_open(w, Store::open(w, db_path, None, fn() -> Int64 { 1700000000000L }), "Store::open failed")
+  expect(store.archive_dir() == fs::join(dir, "archive"), "default archive dir beside db")
+  let mut ver : Int64 = -1L
+  match store.db().each_row_args("PRAGMA user_version", [], fn(cur : sql_db::RowCursor) {
+    ver = cur.raw_i64(0)
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("user_version query failed: " + e.message)
+  }
+  expect(ver == 12L, "user_version must be 12")
+  let mut journal = ""
+  match store.db().each_row_args("PRAGMA journal_mode", [], fn(cur : sql_db::RowCursor) {
+    journal = cur.str(0)
+  }) {
+    Ok(_) => ()
+    Err(e) => panic("journal_mode query failed: " + e.message)
+  }
+  expect(journal == "wal", "journal_mode must be wal, got " + journal)
+  match store.db().has_schema("view", "merged") {
+    Ok(b) => expect(b, "merged view exists")
+    Err(e) => panic("has_schema merged failed: " + e.message)
+  }
+  match store.db().has_column("merged", "agent_identity") {
+    Ok(b) => expect(b, "merged has agent_identity")
+    Err(e) => panic("has_column merged.agent_identity failed: " + e.message)
+  }
+  match store.db().has_column("entries", "visible_to_slots") {
+    Ok(b) => expect(b, "entries has visible_to_slots")
+    Err(e) => panic("has_column entries.visible_to_slots failed: " + e.message)
+  }
+  match store.db().has_column("sessions", "told_notes") {
+    Ok(b) => expect(b, "sessions has told_notes")
+    Err(e) => panic("has_column sessions.told_notes failed: " + e.message)
+  }
+  store.close(w)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "version guard refuses user_version 11 and 13 without mutating database" (w : World) {
+  let dir = fresh_test_dir(w, "version-guard")
+  let bad_versions : Array[Int64] = [11L, 13L]
+  for i in 0..<bad_versions.length() {
+    let v = bad_versions[i]
+    let p = fs::join(dir, "bad-" + v.to_string() + ".db")
+    let raw = unwrap_db(w, sql_db::Db::create(p, wait_ms=5000), "create raw db failed")
+    match raw.exec("CREATE TABLE sessions (key TEXT PRIMARY KEY); PRAGMA user_version = " + v.to_string() + ";") {
+      Ok(_) => ()
+      Err(e) => fail_w(w, "seed bad version failed: " + e.message)
+    }
+    raw.close()
+    let before_bytes = match fs::read_file(w, p) {
+      Ok(b) => b
+      Err(e) => {
+        fail_w(w, "read raw db before open failed: " + e.message)
+        Bytes::new(0)
+      }
+    }
+    match Store::open(w, p, None, fn() -> Int64 { 1000L }) {
+      Ok(s) => {
+        s.close(w)
+        fail_w(w, "expected Store::open to refuse user_version " + v.to_string())
+      }
+      Err(e) => {
+        expect_w(w, e.code == "schema_version_mismatch", "expected schema_version_mismatch, got " + e.code)
+        expect_w(w, e.message.contains("schema version " + v.to_string()), "error mentions version")
+      }
+    }
+    let after_bytes = match fs::read_file(w, p) {
+      Ok(b) => b
+      Err(e) => {
+        fail_w(w, "read raw db after rejected open failed: " + e.message)
+        Bytes::new(0)
+      }
+    }
+    expect_w(w, before_bytes == after_bytes, "rejected Store::open must leave db bytes untouched for v" + v.to_string())
+    expect_w(w, !path_exists(w, p + "-wal"), "rejected Store::open must not create -wal sidecar")
+    expect_w(w, !path_exists(w, p + "-shm"), "rejected Store::open must not create -shm sidecar")
+    let check = unwrap_db(w, sql_db::Db::attach(p, wait_ms=5000), "reattach failed")
+    let mut got : Int64 = -1L
+    let _ = check.each_row_args("PRAGMA user_version", [], fn(cur : sql_db::RowCursor) {
+      got = cur.raw_i64(0)
+    })
+    check.close()
+    expect(got == v, "user_version remained " + v.to_string())
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "legacy v12 db missing post-v12 columns upgrades in place and rebuilds task_arrival_counts" (w : World) {
+  let dir = fresh_test_dir(w, "legacy-upgrade")
+  let p = fs::join(dir, "legacy.db")
+  let raw = unwrap_db(w, sql_db::Db::create(p, wait_ms=5000), "create legacy db failed")
+  // Minimal old v12 tables missing later add_*_columns additions.
+  let legacy_sql =
+  "CREATE TABLE sessions (key TEXT PRIMARY KEY, connect TEXT NOT NULL, scope TEXT NOT NULL, title TEXT, created_by TEXT, runtime TEXT NOT NULL, profile TEXT NOT NULL, profile_pinned INTEGER NOT NULL DEFAULT 0, model TEXT, effort TEXT, runtime_session_id TEXT, workspace TEXT NOT NULL, token TEXT NOT NULL UNIQUE, running INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, archived_at INTEGER);" +
+  "CREATE TABLE threads (id INTEGER PRIMARY KEY AUTOINCREMENT, surface TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, title TEXT, created_by TEXT, created_at INTEGER NOT NULL, archived_at INTEGER, UNIQUE (surface, channel, thread_ts));" +
+  "CREATE TABLE thread_sessions (thread INTEGER NOT NULL, session TEXT NOT NULL, connect TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (thread, session));" +
+  "CREATE TABLE entries (thread INTEGER NOT NULL, n INTEGER NOT NULL, kind TEXT NOT NULL, target INTEGER, ts TEXT, author_kind TEXT NOT NULL, author TEXT NOT NULL, text TEXT, attachments TEXT, quotes TEXT, declared TEXT, at INTEGER NOT NULL, PRIMARY KEY (thread, n));" +
+  "CREATE VIEW merged AS SELECT thread, n, ts, author_kind, author, text, attachments, quotes, declared, at AS created_at, NULL AS edited_at FROM entries WHERE kind = 'message';" +
+  "CREATE TABLE task_slot_deliveries (thread INTEGER NOT NULL, seq INTEGER NOT NULL, slot TEXT NOT NULL, delivered_at INTEGER NOT NULL, PRIMARY KEY (thread, seq, slot));" +
+  "CREATE TABLE task_session_slots (thread INTEGER NOT NULL, slot TEXT NOT NULL, session TEXT NOT NULL, is_primary INTEGER NOT NULL DEFAULT 0, answered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (thread, slot));" +
+  "CREATE TABLE task_arrivals (thread INTEGER NOT NULL, seq INTEGER NOT NULL, message TEXT NOT NULL, PRIMARY KEY (thread, seq));" +
+  "INSERT INTO sessions (key, connect, scope, runtime, profile, workspace, token, created_at, last_active_at, archived_at) VALUES ('s-old', 'ember', 'thread', 'claude', 'default', '/w', 'tok-old', 100, 100, 200);" +
+  "INSERT INTO threads (id, surface, channel, thread_ts, created_at) VALUES (1, 'ember', 'CHAT', '1.1', 100);" +
+  "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, 's-old', 'ember', 100);" +
+  "INSERT INTO task_session_slots (thread, slot, session, is_primary, answered) VALUES (1, 'lead', 's-old', 1, 1);" +
+  "INSERT INTO task_session_slots (thread, slot, session, is_primary, answered) VALUES (1, 'worker', 's-w', 0, 0);" +
+  "INSERT INTO task_slot_deliveries (thread, seq, slot, delivered_at) VALUES (1, 2, 'worker', 150);" +
+  "INSERT INTO task_arrivals (thread, seq, message) VALUES (1, 1, '{\"text\":\"already answered for lead\"}');" +
+  "INSERT INTO task_arrivals (thread, seq, message) VALUES (1, 2, '{\"deliver_to_slots\":[\"lead\",\"worker\"],\"visible_to_slots\":[\"lead\",\"worker\"]}');" +
+  "INSERT INTO task_arrivals (thread, seq, message) VALUES (1, 3, '{\"deliver_to_slots\":[\"lead\",\"worker\"],\"visible_to_slots\":[\"worker\"]}');" +
+  "PRAGMA user_version = 12;"
+  match raw.exec(legacy_sql) {
+    Ok(_) => ()
+    Err(e) => panic("seed legacy db failed: " + e.message)
+  }
+  raw.close()
+
+  let store = unwrap_open(w, Store::open(w, p, None, fn() -> Int64 { 500L }), "Store::open on legacy db failed")
+  // Verify addArchiveColumns backfilled home & hidden_by='manual' and archived_by='manual'.
+  let s_old = match store.get_session("s-old") {
+    Ok(Some(s)) => s
+    _ => panic("missing s-old")
+  }
+  expect(s_old.archived_by == Some("manual"), "archived_by backfilled to manual")
+  let t1 = match store.get_thread(1L) {
+    Ok(Some(t)) => t
+    _ => panic("missing thread 1")
+  }
+  expect(t1.home == Some("s-old"), "threads.home backfilled")
+  expect(t1.hidden_at == Some(200L) && t1.hidden_by == Some("manual"), "threads.hidden_at/by backfilled")
+  // Verify merged view rebuilt with client & agent_identity.
+  match store.db().has_column("merged", "client") {
+    Ok(b) => expect(b, "merged rebuilt with client")
+    Err(e) => panic(e.message)
+  }
+  match store.db().has_column("task_slot_deliveries", "session") {
+    Ok(b) => expect(b, "task_slot_deliveries migrated with session")
+    Err(e) => panic(e.message)
+  }
+  // Verify task_arrival_counts rebuilt accurately:
+  // seq 1: lead answered=1 (skip lead), worker answered=0 -> worker +1
+  // seq 2: lead -> lead +1; worker delivered with session='' (different from 's-w') -> worker +1
+  // seq 3: intersection(['lead','worker'], ['worker']) = ['worker'] -> worker +1
+  let counts : Map[String, Int64] = Map::new()
+  match store.db().each_row_args(
+    "SELECT slot, pending_count FROM task_arrival_counts WHERE thread = 1",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      counts.set(cur.str(0), cur.raw_i64(1))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+  expect(counts.get("lead") == Some(1L), "lead pending_count == 1")
+  expect(counts.get("worker") == Some(3L), "worker pending_count == 3")
+  store.close(w)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "arrival_target_slots covers wildcard, union, intersection, dedup, and empty array" {
+  let a0 = arrival_target_slots(None)
+  expect(a0.length() == 1 && a0[0] == "*", "none -> [*]")
+  let p1 = match base_codec::json_parse("{}") {
+    base_codec::JsonParseResult::Ok(j) => arrival_target_slots(Some(j))
+    _ => panic("parse")
+  }
+  expect(p1.length() == 1 && p1[0] == "*", "empty obj -> [*]")
+  let p2 = match base_codec::json_parse("{\"deliver_to_slots\":[\"a\",\"\",\"b\",\"a\"]}") {
+    base_codec::JsonParseResult::Ok(j) => arrival_target_slots(Some(j))
+    _ => panic("parse")
+  }
+  expect(p2.length() == 2 && p2[0] == "a" && p2[1] == "b", "dedup & drop empty")
+  let p3 = match base_codec::json_parse("{\"deliver_to_slots\":[\"a\",\"b\",\"c\"],\"visible_to_slots\":[\"c\",\"a\",\"x\"]}") {
+    base_codec::JsonParseResult::Ok(j) => arrival_target_slots(Some(j))
+    _ => panic("parse")
+  }
+  expect(p3.length() == 2 && p3[0] == "a" && p3[1] == "c", "intersection preserves deliver order")
+  let p4 = match base_codec::json_parse("{\"visible_to_slots\":[]}") {
+    base_codec::JsonParseResult::Ok(j) => arrival_target_slots(Some(j))
+    _ => panic("parse")
+  }
+  expect(p4.length() == 0, "empty visible_to_slots -> []")
+}
+
+test "archive zstd write/read, exact key order, validation, and reverse pagination" (w : World) {
+  let dir = fresh_test_dir(w, "archive-roundtrip")
+  let path = thread_file(dir, 42L)
+  let e1 = EntryRow::{
+    agent_identity: Some(base_codec::json_obj([("model", base_codec::json_str("m1")), ("effort", base_codec::json_str("high"))])),
+    thread: 42L,
+    n: 1L,
+    kind: "message",
+    target: None,
+    ts: Some("1000.001"),
+    author_kind: "agent",
+    author: "sess-1",
+    text: Some("hello archive"),
+    attachments: [
+      Attachment::{
+        name: "a.png",
+        path: "/tmp/a.png",
+        size: 123L,
+        width: Some(640L),
+        height: Some(480L),
+        thumbhash: Some("abc"),
+      },
+    ],
+    quotes: [
+      Quote::{
+        author: "lin@example.com",
+        text: "orig",
+        comment: "note",
+        ts: Some("999.001"),
+        role: Some("person"),
+        file: None,
+      },
+    ],
+    declared: Some("all_done"),
+    client: Some("desktop"),
+    profile: Some("p1"),
+    options: Some(base_codec::json_arr([base_codec::json_str("Yes")])),
+    card: Some(options_card(base_codec::json_arr([base_codec::json_str("Yes")]))),
+    at: 1700000001000L,
+    milestones: Some(["step 1"]),
+    deliver_to_slots: Some(["lead"]),
+    visible_to_slots: Some([]),
+  }
+  let e2 = EntryRow::{
+    agent_identity: None,
+    thread: 42L,
+    n: 2L,
+    kind: "edit",
+    target: Some(1L),
+    ts: None,
+    author_kind: "agent",
+    author: "sess-1",
+    text: Some("hello archive edited"),
+    attachments: [],
+    quotes: [],
+    declared: None,
+    client: None,
+    profile: None,
+    options: None,
+    card: None,
+    at: 1700000002000L,
+    milestones: None,
+    deliver_to_slots: None,
+    visible_to_slots: None,
+  }
+  let txt = archive_text([e1, e2])
+  // Verify exact field order and optional omission: deliverToSlots absent, visibleToSlots=[] kept, e2 omits optional keys.
+  expect(txt.contains("{\"agentIdentity\":{\"model\":\"m1\",\"effort\":\"high\"},\"thread\":42,\"n\":1,\"kind\":\"message\""), "e1 prefix order")
+  expect(txt.contains("\"at\":1700000001000,\"milestones\":[\"step 1\"],\"visibleToSlots\":[]}"), "e1 suffix order")
+  expect(!txt.contains("deliverToSlots"), "deliverToSlots omitted from archive")
+  expect(txt.contains("\n{\"thread\":42,\"n\":2,\"kind\":\"edit\",\"target\":1,\"ts\":null,"), "e2 omits agentIdentity")
+
+  match write_compressed(w, path, txt) {
+    Ok(_) => ()
+    Err(e) => panic("write_compressed failed: " + e.message)
+  }
+  // Verify RFC 8878 zstd magic header (28 b5 2f fd).
+  let raw = match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(e) => panic("read raw failed: " + e.message)
+  }
+  expect(raw.length() >= 4, "zstd non-empty")
+  expect(
+    (raw[0].to_int() & 0xFF) == 0x28 &&
+    (raw[1].to_int() & 0xFF) == 0xB5 &&
+    (raw[2].to_int() & 0xFF) == 0x2F &&
+    (raw[3].to_int() & 0xFF) == 0xFD,
+    "zstd magic bytes",
+  )
+  let read_back = match read_archive(w, path) {
+    Ok(xs) => xs
+    Err(e) => panic("read_archive failed: " + e.message)
+  }
+  expect(read_back.length() == 2, "2 entries read back")
+  expect(archive_text(read_back) == txt, "re-serialized archive text byte-for-byte identical")
+  let merged = merge_entries(read_back)
+  expect(merged.length() == 1, "1 merged message")
+  expect(merged[0].text == "hello archive edited", "edit applied")
+  expect(merged[0].edited_at == Some(1700000002000L), "edited_at set")
+
+  // Bounded reverse read (explicit before_n and JS MAX_SAFE_INTEGER fast path).
+  let page = match read_archive_backwards(w, path, 2L, 10) {
+    Ok(p) => p
+    Err(e) => panic("read_archive_backwards failed: " + e.message)
+  }
+  expect(page.entries.length() == 1 && page.entries[0].n == 1L, "reverse page before 2 returns entry 1")
+  let page_max_safe = match read_archive_backwards(w, path, 9007199254740991L, 1) {
+    Ok(p) => p
+    Err(e) => panic("read_archive_backwards MAX_SAFE_INTEGER failed: " + e.message)
+  }
+  expect(
+    page_max_safe.entries.length() == 1 &&
+    page_max_safe.entries[0].n == 2L &&
+    page_max_safe.decoded == 1 &&
+    !page_max_safe.exhausted,
+    "reverse page with MAX_SAFE_INTEGER and max_decode=1 decodes exactly 1 line",
+  )
+
+  // Corrupt zstd must fail cleanly.
+  let bad_path = thread_file(dir, 99L)
+  let bad_bytes = Bytes::new(8)
+  bad_bytes[0] = 0x28 as Byte
+  bad_bytes[1] = 0xB5 as Byte
+  bad_bytes[2] = 0x2F as Byte
+  bad_bytes[3] = 0xFD as Byte
+  bad_bytes[4] = 0xFF as Byte
+  let _ = fs::write_file(w, bad_path, bad_bytes)
+  match read_archive(w, bad_path) {
+    Ok(_) => panic("expected corrupt zstd to fail")
+    Err(e) => expect(e.code == "zstd_decompress_error", "corrupt zstd returns zstd_decompress_error")
+  }
+  // Invalid entry kind rejected.
+  match base_codec::json_parse("{\"thread\":1,\"n\":1,\"kind\":\"bogus\",\"authorKind\":\"person\",\"author\":\"a\",\"at\":1}") {
+    base_codec::JsonParseResult::Ok(j) =>
+    match archived_entry(j) {
+      Ok(_) => panic("expected invalid kind error")
+      Err(e) => expect(e.code == "invalid_archive_entry", "invalid kind error code")
+    }
+    _ => panic("parse")
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+test "core CRUD: sessions, threads, entries, archive/restore, deliveries, reads" (w : World) {
+  let dir = fresh_test_dir(w, "core-crud")
+  let db_path = fs::join(dir, "station.db")
+  let mut now_ms : Int64 = 1700000100000L
+  let store = unwrap_open(w, Store::open(w, db_path, None, fn() -> Int64 { now_ms }), "open failed")
+  // Sessions CRUD.
+  match store.insert_session(make_session("s1", "tok-1", now_ms)) {
+    Ok(_) => ()
+    Err(e) => panic("insert_session s1 failed: " + e.message)
+  }
+  now_ms = now_ms + 1000L
+  match store.insert_session(make_session("s2", "tok-2", now_ms)) {
+    Ok(_) => ()
+    Err(e) => panic("insert_session s2 failed: " + e.message)
+  }
+  let listed = match store.list_sessions() {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  expect(listed.length() == 2 && listed[0].key == "s2" && listed[1].key == "s1", "list_sessions DESC by last_active_at")
+  let _ = store.set_session_profile("s1", "work", true)
+  let _ = store.set_session_model("s1", Some("gpt-5"), Some("medium"))
+  let _ = store.set_session_fast("s1", Some(false))
+  let _ = store.set_title("s1", Some("Renamed"))
+  let _ = store.set_running("s1", true)
+  let s1 = match store.session_by_token("tok-1") {
+    Ok(Some(s)) => s
+    _ => panic("session_by_token failed")
+  }
+  expect(s1.profile == "work" && s1.profile_pinned, "profile updated")
+  expect(s1.model == Some("gpt-5") && s1.effort == Some("medium"), "model/effort updated")
+  expect(s1.fast == Some(false) && s1.running, "fast/running updated")
+
+  // Threads & memberships.
+  let t = match store.open_thread_of("ember", "CHAT", "t.1", Some("My Chat"), Some("lin@example.com"), Some("s1")) {
+    Ok(row) => row
+    Err(e) => panic(e.message)
+  }
+  expect(t.home == Some("s1"), "thread home set")
+  expect(unwrap_ok(store.join_thread(t.id, "s1", "ember"), "first join"), "first join true")
+  expect(!unwrap_ok(store.join_thread(t.id, "s1", "ember"), "dup join"), "duplicate join false")
+
+  // Entries: person message, duplicate ts, agent message (mirrors options<->card & captures agentIdentity), edit, milestone-only.
+  now_ms = now_ms + 1000L
+  let m1 = new_message(t.id, "ts.1", "person", "lin@example.com", "hi there")
+  match store.insert_message(w, m1) {
+    Ok((n, fresh)) => expect(n == 1L && fresh, "m1 inserted as n=1")
+    Err(e) => panic(e.message)
+  }
+  match store.insert_message(w, new_message(t.id, "ts.1", "person", "lin@example.com", "dup")) {
+    Ok((n, fresh)) => expect(n == 1L && !fresh, "dup ts returns (1, false)")
+    Err(e) => panic(e.message)
+  }
+  now_ms = now_ms + 1000L
+  let m2 = NewMessage::{
+    thread: t.id,
+    ts: "ts.2",
+    author_kind: "agent",
+    author: "s1",
+    text: "choose one",
+    attachments: [],
+    quotes: [],
+    declared: Some("need_help"),
+    client: Some("web"),
+    profile: Some("work"),
+    card: None,
+    options: Some(base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("Go"))])])),
+    at: None,
+    milestones: Some(["drafted"]),
+    deliver_to_slots: Some(["lead"]),
+    visible_to_slots: Some(["lead", "qa"]),
+  }
+  match store.insert_message(w, m2) {
+    Ok((n, fresh)) => expect(n == 2L && fresh, "m2 inserted as n=2")
+    Err(e) => panic(e.message)
+  }
+  now_ms = now_ms + 1000L
+  match store.edit_message(w, "ember", "CHAT", "t.1", "ts.1", "hi there edited") {
+    Ok(Some(tid)) => expect(tid == t.id, "edit_message returned thread id")
+    _ => panic("edit_message failed")
+  }
+  now_ms = now_ms + 1000L
+  let ms_only = NewMessage::{
+    thread: t.id,
+    ts: "ts.3",
+    author_kind: "agent",
+    author: "s1",
+    text: "",
+    attachments: [],
+    quotes: [],
+    declared: None,
+    client: None,
+    profile: None,
+    card: None,
+    options: None,
+    at: None,
+    milestones: Some(["finished step"]),
+    deliver_to_slots: None,
+    visible_to_slots: None,
+  }
+  match store.insert_message(w, ms_only) {
+    Ok((n, fresh)) => expect(n == 4L && fresh, "milestone-only inserted as n=4")
+    Err(e) => panic(e.message)
+  }
+  let entries = match store.entries_after(w, t.id, 0L) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  expect(entries.length() == 4, "4 entries")
+  expect(entries[1].agent_identity is Some(_), "agent message captured agent_identity")
+  expect(entries[1].card is Some(_), "options mirrored to card")
+  expect(entries[2].kind == "edit" && entries[2].target == Some(1L), "entry 3 is edit of 1")
+  expect(entries[3].kind == "milestone" && entries[3].text is None, "entry 4 is milestone with null text")
+
+  // Deliveries & reads.
+  match store.deliver(t.id, 1L, ["s1"]) {
+    Ok(added) => expect(added.length() == 1 && added[0] == "s1", "delivered once")
+    Err(e) => panic(e.message)
+  }
+  match store.deliver(t.id, 1L, ["s1"]) {
+    Ok(added) => expect(added.length() == 0, "second deliver idempotent")
+    Err(e) => panic(e.message)
+  }
+  let pend = match store.pending_messages("s1") {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  expect(pend.length() == 1 && pend[0].message.text == "hi there edited", "pending uses merged view")
+  let _ = store.mark_delivered("s1", [(t.id, 1L)])
+  expect(unwrap_ok(store.pending_messages("s1"), "pending after mark").length() == 0, "pending empty after mark_delivered")
+  let _ = store.mark_undelivered("s1", [(t.id, 1L)])
+  match store.pending_messages("s1") {
+    Ok(xs) => expect(xs.length() == 1, "pending restored after mark_undelivered")
+    Err(e) => panic(e.message)
+  }
+  expect(unwrap_ok(store.read_position("lin@example.com", t.id), "init read") == 0L, "initial read pos 0")
+  expect(unwrap_ok(store.set_read("lin@example.com", t.id, 2L), "set_read 2") == 2L, "set_read -> 2")
+  expect(unwrap_ok(store.set_read("lin@example.com", t.id, 1L), "set_read 1") == 2L, "set_read monotonic stays 2")
+
+  // Archive session -> archives home thread to .jsonl.zst -> reads still work -> new message restores & brings back!
+  now_ms = now_ms + 1000L
+  match store.set_archived(w, "s1", true, MANUAL) {
+    Ok(_) => ()
+    Err(e) => panic("set_archived failed: " + e.message)
+  }
+  expect(unwrap_ok(store.is_thread_archived(t.id), "is_thread_archived"), "thread archived to disk")
+  expect(unwrap_ok(store.entry_n_by_ts(w, t.id, "ts.2"), "entry_n_by_ts") == Some(2L), "entry_n_by_ts works while archived")
+  let arch_msgs = match store.messages_before(w, t.id, None, 10) {
+    Ok(xs) => xs
+    Err(e) => panic(e.message)
+  }
+  expect(arch_msgs.length() == 2 && arch_msgs[0].text == "hi there edited", "merged reads work from archive")
+  now_ms = now_ms + 1000L
+  match store.insert_message(w, new_message(t.id, "ts.4", "person", "lin@example.com", "wake up")) {
+    Ok((n, fresh)) => expect(n == 5L && fresh, "new message in archived thread restores it")
+    Err(e) => panic(e.message)
+  }
+  expect(!unwrap_ok(store.is_thread_archived(t.id), "restored"), "thread restored from archive")
+  let s1_back = match store.get_session("s1") {
+    Ok(Some(s)) => s
+    _ => panic("missing s1")
+  }
+  expect(s1_back.archived_at is None, "bring_back unarchived session")
+  store.close(w)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "dual :memory: stores isolate archives and clean up only owned temp dirs on close" (w : World) {
+  let store_a = unwrap_open(w, Store::open(w, ":memory:", None, fn() -> Int64 { 1700000200000L }), "open :memory: A")
+  let store_b = unwrap_open(w, Store::open(w, ":memory:", None, fn() -> Int64 { 1700000200000L }), "open :memory: B")
+  let dir_a = store_a.archive_dir()
+  let dir_b = store_b.archive_dir()
+  expect_w(w, dir_a != dir_b, "two :memory: stores must use distinct archive dirs")
+  expect_w(w, path_exists(w, dir_a), "dir_a exists while store_a open")
+  expect_w(w, path_exists(w, dir_b), "dir_b exists while store_b open")
+
+  let _ = unwrap_ok(store_a.insert_session(make_session("sa", "tok-a", 1700000200000L)), "insert sa")
+  let _ = unwrap_ok(store_b.insert_session(make_session("sb", "tok-b", 1700000200000L)), "insert sb")
+  let ta = unwrap_ok(store_a.open_thread_of("ember", "CHAT", "mem.a", Some("A"), Some("lin@example.com"), Some("sa")), "open ta")
+  let tb = unwrap_ok(store_b.open_thread_of("ember", "CHAT", "mem.b", Some("B"), Some("lin@example.com"), Some("sb")), "open tb")
+  expect_w(w, ta.id == 1L && tb.id == 1L, "both :memory: stores allocate thread id 1")
+  let _ = unwrap_ok(store_a.join_thread(ta.id, "sa", "ember"), "join ta")
+  let _ = unwrap_ok(store_b.join_thread(tb.id, "sb", "ember"), "join tb")
+  let _ = unwrap_ok(store_a.insert_message(w, new_message(ta.id, "ts.a", "person", "lin@example.com", "alpha")), "msg alpha")
+  let _ = unwrap_ok(store_b.insert_message(w, new_message(tb.id, "ts.b", "person", "lin@example.com", "beta")), "msg beta")
+  let _ = unwrap_ok(store_a.set_archived(w, "sa", true, MANUAL), "archive sa")
+  let _ = unwrap_ok(store_b.set_archived(w, "sb", true, MANUAL), "archive sb")
+
+  let ea = unwrap_ok(store_a.entries_after(w, ta.id, 0L), "read archive A")
+  let eb = unwrap_ok(store_b.entries_after(w, tb.id, 0L), "read archive B")
+  expect_w(w, ea.length() == 1 && ea[0].text == Some("alpha"), "store_a reads alpha without contamination")
+  expect_w(w, eb.length() == 1 && eb[0].text == Some("beta"), "store_b reads beta without contamination")
+
+  store_a.close(w)
+  expect_w(w, !path_exists(w, dir_a), "store_a temp archive dir deleted on close")
+  expect_w(w, path_exists(w, dir_b), "store_b temp archive dir still exists after store_a closes")
+  let eb2 = unwrap_ok(store_b.entries_after(w, tb.id, 0L), "read archive B after A closed")
+  expect_w(w, eb2.length() == 1 && eb2[0].text == Some("beta"), "store_b still reads beta after store_a closes")
+
+  store_b.close(w)
+  expect_w(w, !path_exists(w, dir_b), "store_b temp archive dir deleted on close")
+
+  // Caller-supplied archive directory must NEVER be deleted on close.
+  let caller_dir = fresh_test_dir(w, "caller-archive")
+  let store_c = unwrap_open(w, Store::open(w, ":memory:", Some(caller_dir), fn() -> Int64 { 1700000200000L }), "open :memory: with explicit archive")
+  store_c.close(w)
+  expect_w(w, path_exists(w, caller_dir), "caller-owned archive dir preserved on close")
+  let _ = fs::remove_all(w, caller_dir)
+}

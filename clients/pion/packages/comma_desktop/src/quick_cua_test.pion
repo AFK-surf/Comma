@@ -167,6 +167,7 @@ test "an open Quick CUA window replaces its stop shortcut when the engine change
 test "quick cua excludes only its own capture through the entire session" {
   let spec = quick_cua_window_spec((120.0, 30.0, 1440.0, 900.0))
   debug_assert(spec.contains("\"excludeFromOwnCapture\":true") && !spec.contains("\"excludeFromCapture\""), "system screenshots stay available")
+  debug_assert(spec.contains("\"level\":\"floating\"") && !spec.contains("\"level\":\"status\""), "quick cua uses floating level below IME")
 }
 
 test "QCC: host registration follows the selected engine and platform availability" {
@@ -213,4 +214,170 @@ test "quick cua frame grows up on the same screen, leaving the capsule anchored"
   let small = quick_cua_frame(work, 82.0)
   let tall = quick_cua_frame(work, 288.0)
   debug_assert(small.0 == tall.0 && small.1 + small.3 == tall.1 + tall.3 && small.1 > tall.1, "bottom fixed")
+}
+
+test "QCC: Windows live_control gate unlocks only when enabled and explicitly selected, keeping Skydive default" {
+  // Windows default engine remains Skydive.
+  let r = cc_rig(platform=comma_app_state::Platform::Windows)
+  debug_assert(signals::untracked(fn() { r.b.model.quick_cua_engine() }) == "skydive", "Windows default engine stays skydive")
+  r.t.dispose()
+
+  // Windows + Skydive engine: unchanged (depends on skydive_ready, unaffected by live_control_ready).
+  debug_assert(quick_cua_runs(DesktopOs::Windows, false, true, true, true, live_control_ready=false), "Windows Skydive ready runs")
+  debug_assert(!quick_cua_runs(DesktopOs::Windows, false, true, true, false, live_control_ready=true), "Windows Skydive missing stays off")
+
+  // Windows + live_control engine: runs only when live_control_ready=true and pref_on=true.
+  debug_assert(quick_cua_runs(DesktopOs::Windows, false, true, false, false, live_control_ready=true), "Windows live_control enabled runs without Skydive")
+  debug_assert(!quick_cua_runs(DesktopOs::Windows, false, true, false, true, live_control_ready=false), "Windows live_control disabled stays off")
+  debug_assert(!quick_cua_runs(DesktopOs::Windows, false, false, false, false, live_control_ready=true), "Windows live_control pref off stays off")
+
+  // Linux remains unsupported even with live_control_ready=true.
+  debug_assert(!quick_cua_runs(DesktopOs::Linux, true, true, false, false, live_control_ready=true), "Linux stays unsupported")
+
+  // Stale "live_control" preference on Windows with !live_control_ready falls back to Skydive so hotkey is preserved.
+  debug_assert(quick_cua_use_skydive(DesktopOs::Windows, "live_control", false), "Windows stale live_control falls back to Skydive when host lacks LC")
+  debug_assert(!quick_cua_use_skydive(DesktopOs::Windows, "live_control", true), "Windows live_control stays LC when host ready")
+  debug_assert(quick_cua_use_skydive(DesktopOs::Windows, "skydive", true), "Windows skydive stays Skydive")
+  debug_assert(!quick_cua_use_skydive(DesktopOs::MacOS, "live_control", false), "macOS live_control preference unchanged")
+}
+
+test "QCC: windows_qcc_driver_ready validates pipe, filters cua companions, unlocks pion station with S6 parity, and binds identity station_dir" {
+  let own_dir = packaged_station_dir("C:\\app\\resources", DesktopOs::Windows, false)
+  let inherit_dir = packaged_station_dir("C:\\app\\resources", DesktopOs::Windows, true)
+  let own_station_only = fn(p : String) -> Bool { p == "C:\\app\\resources\\station\\comma-qcc-driver.exe" }
+  let own_node_only = fn(p : String) -> Bool { p == "C:\\app\\resources\\node\\native\\windows\\comma-qcc-driver.exe" }
+  let inherit_station_only = fn(p : String) -> Bool { p == "C:\\app\\resources\\native\\station\\station\\comma-qcc-driver.exe" }
+  let inherit_node_only = fn(p : String) -> Bool { p == "C:\\app\\resources\\native\\station\\node\\native\\windows\\comma-qcc-driver.exe" }
+  let wrong_native_only = fn(p : String) -> Bool { p == "C:\\app\\resources\\native\\windows\\comma-qcc-driver.exe" }
+  let none_exist = fn(_p : String) -> Bool { false }
+  let explicit_ok = fn(p : String) -> Bool { p == "C:\\tools\\comma-qcc-driver.exe" }
+  let all_exist = fn(_p : String) -> Bool { true }
+
+  // Prod / missing bundled driver fails closed.
+  debug_assert(!windows_qcc_driver_ready("", "", own_dir, none_exist), "missing driver fails closed")
+  debug_assert(!windows_qcc_driver_ready("", "", "", all_exist), "empty station_dir fails closed")
+
+  // Strict identity isolation: own vs inherit only inspect their own station/ and node/native/windows/ candidates.
+  debug_assert(windows_qcc_driver_ready("", "", own_dir, own_station_only), "own identity finds own station/")
+  debug_assert(windows_qcc_driver_ready("", "", own_dir, own_node_only), "own identity finds own node/native/windows/")
+  debug_assert(!windows_qcc_driver_ready("", "", own_dir, inherit_station_only), "own identity rejects misplaced inherit station/")
+  debug_assert(!windows_qcc_driver_ready("", "", own_dir, wrong_native_only), "own identity rejects resources/native/windows/")
+  debug_assert(windows_qcc_driver_ready("", "", inherit_dir, inherit_station_only), "inherit identity finds inherit station/")
+  debug_assert(windows_qcc_driver_ready("", "", inherit_dir, inherit_node_only), "inherit identity finds inherit node/native/windows/")
+  debug_assert(!windows_qcc_driver_ready("", "", inherit_dir, own_station_only), "inherit identity rejects misplaced own station/")
+  debug_assert(!windows_qcc_driver_ready("", "", inherit_dir, wrong_native_only), "inherit identity rejects resources/native/windows/")
+
+  // Trailing slash normalization (both Unix and Windows separators).
+  debug_assert(windows_qcc_driver_ready("", "", own_dir + "\\", own_station_only), "trailing backslash trimmed")
+  debug_assert(windows_qcc_driver_ready("", "", "/app/resources/", fn(p : String) -> Bool { p == "/app/resources/station/comma-qcc-driver.exe" }), "trailing slash trimmed")
+
+  // COMMA_QCC_PIPE: invalid pipe fails closed BEFORE driver lookup; valid pipe syntax alone without driver returns false;
+  // valid pipe + present driver returns true.
+  debug_assert(!is_windows_named_pipe_path("not-a-pipe"), "not-a-pipe rejected")
+  debug_assert(!is_windows_named_pipe_path("\\\\server\\pipe\\comma-qcc-1"), "remote UNC pipe rejected")
+  debug_assert(!is_windows_named_pipe_path("\\\\.\\pipe\\"), "empty pipe name rejected")
+  debug_assert(!is_windows_named_pipe_path("\\\\.\\pipe\\bad/name"), "slash in pipe name rejected")
+  debug_assert(is_windows_named_pipe_path("\\\\.\\pipe\\comma-qcc-test_1.0"), "valid local pipe accepted")
+  debug_assert(!windows_qcc_driver_ready("", "not-a-pipe", own_dir, own_station_only), "invalid pipe rejects even with bundled driver")
+  debug_assert(!windows_qcc_driver_ready("C:\\tools\\comma-qcc-driver.exe", "not-a-pipe", own_dir, explicit_ok), "invalid pipe rejects even with valid explicit driver")
+  debug_assert(!windows_qcc_driver_ready("", "\\\\.\\pipe\\comma-qcc-test", own_dir, none_exist), "valid pipe syntax alone without driver returns false")
+  debug_assert(!windows_qcc_driver_ready("", "\\\\.\\pipe\\comma-qcc-test", "", none_exist), "valid pipe syntax alone with empty station_dir returns false")
+  debug_assert(windows_qcc_driver_ready("", "\\\\.\\pipe\\comma-qcc-test", own_dir, own_station_only), "valid pipe with bundled driver returns true")
+  debug_assert(windows_qcc_driver_ready("C:\\tools\\comma-qcc-driver.exe", "\\\\.\\pipe\\comma-qcc-test", "", explicit_ok), "valid pipe with explicit driver returns true")
+
+  // Explicit COMMA_QCC_DRIVER rejects cua-driver.exe and companion executables (case-insensitive) without fallback.
+  debug_assert(!windows_qcc_driver_ready("C:\\foo\\cua-driver.exe", "", own_dir, all_exist), "cua-driver.exe rejected")
+  debug_assert(!windows_qcc_driver_ready("C:\\foo\\CUA-DRIVER.EXE", "", own_dir, all_exist), "uppercase CUA-DRIVER.EXE rejected")
+  debug_assert(!windows_qcc_driver_ready("C:\\foo\\cua-driver-uia.exe", "", own_dir, all_exist), "cua-driver-uia.exe rejected")
+  debug_assert(!windows_qcc_driver_ready("C:\\foo\\CUA-CURSOR-THEME.EXE", "", own_dir, all_exist), "cua-cursor-theme.exe rejected")
+  debug_assert(!windows_qcc_driver_ready("C:\\missing\\comma-qcc-driver.exe", "", own_dir, own_station_only), "missing explicit driver fails closed without fallback")
+  debug_assert(windows_qcc_driver_ready("C:\\tools\\comma-qcc-driver.exe", "", "", explicit_ok), "existing explicit driver ready")
+
+  // Node engine preserves existing explicit-driver semantics (non-cua custom filename still accepted when existing).
+  debug_assert(windows_qcc_driver_ready("C:\\tools\\not-qcc.exe", "", own_dir, all_exist), "node engine preserves non-cua explicit driver")
+
+  // Pion station Wave S6: standard Staging own/inherit layouts unlock Live Control; node/native/windows-only and missing stay fail-closed.
+  let own_pion_with_driver = fn(p : String) -> Bool {
+    p == "C:\\app\\resources\\station\\comma-station-pion.exe" ||
+    p == "C:\\app\\resources\\station\\comma-qcc-driver.exe"
+  }
+  let own_pion_native_sub = fn(p : String) -> Bool {
+    p == "C:\\app\\resources\\station\\native\\windows\\comma-qcc-driver.exe"
+  }
+  let own_pion_only = fn(p : String) -> Bool { p == "C:\\app\\resources\\station\\comma-station-pion.exe" }
+  let inherit_pion_with_driver = fn(p : String) -> Bool {
+    p == "C:\\app\\resources\\native\\station\\station\\comma-station-pion.exe" ||
+    p == "C:\\app\\resources\\native\\station\\station\\comma-qcc-driver.exe"
+  }
+  let pipe_live = fn(_p : String) -> Bool { true }
+  let pipe_offline = fn(_p : String) -> Bool { false }
+  debug_assert(windows_qcc_driver_ready("", "", own_dir, own_pion_with_driver, station_engine_pion=true), "pion own layout with co-located driver unlocks")
+  debug_assert(windows_qcc_driver_ready("", "", own_dir, own_pion_native_sub, station_engine_pion=true), "pion own layout with station/native/windows/ driver unlocks")
+  debug_assert(windows_qcc_driver_ready("", "", inherit_dir, inherit_pion_with_driver, station_engine_pion=true), "pion inherit layout with co-located driver unlocks")
+  debug_assert(!windows_qcc_driver_ready("", "", own_dir, own_node_only, station_engine_pion=true), "pion ignores node/native/windows-only driver")
+  debug_assert(!windows_qcc_driver_ready("", "", own_dir, own_pion_only, station_engine_pion=true), "pion without qcc driver stays fail-closed")
+  debug_assert(!windows_qcc_driver_ready("", "", "", all_exist, station_engine_pion=true), "pion with empty station_dir fails closed")
+
+  // P1-1: Pion Wave S6 strictly requires canonical `comma-qcc-driver.exe` (case-insensitive) for explicit COMMA_QCC_DRIVER,
+  // rejecting suffixed cua-driver variants and arbitrary binaries without fallback, preserving Skydive fallback.
+  debug_assert(is_allowed_windows_qcc_driver_basename("C:\\tools\\comma-qcc-driver.exe"), "canonical lowercase allowed")
+  debug_assert(is_allowed_windows_qcc_driver_basename("C:\\tools\\COMMA-QCC-DRIVER.EXE"), "canonical uppercase allowed")
+  debug_assert(!is_allowed_windows_qcc_driver_basename("C:\\tools\\CUA-DRIVER-x64.EXE"), "CUA-DRIVER-x64.EXE rejected")
+  debug_assert(!is_allowed_windows_qcc_driver_basename("C:\\tools\\cua-cursor-theme-v2.exe"), "cua-cursor-theme-v2.exe rejected")
+  debug_assert(!is_allowed_windows_qcc_driver_basename("C:\\tools\\not-qcc.exe"), "not-qcc.exe rejected")
+  debug_assert(!is_allowed_windows_qcc_driver_basename("C:\\tools\\"), "trailing separator rejected")
+  let pion_bad_cua_x64 = windows_qcc_driver_ready("C:\\tools\\CUA-DRIVER-x64.EXE", "", own_dir, all_exist, station_engine_pion=true, probe_pipe=pipe_live)
+  let pion_bad_other = windows_qcc_driver_ready("C:\\tools\\not-qcc.exe", "", own_dir, all_exist, station_engine_pion=true, probe_pipe=pipe_live)
+  debug_assert(!pion_bad_cua_x64, "pion rejects CUA-DRIVER-x64.EXE even with bundled driver")
+  debug_assert(!pion_bad_other, "pion rejects not-qcc.exe even with bundled driver")
+  debug_assert(quick_cua_use_skydive(DesktopOs::Windows, "live_control", pion_bad_cua_x64), "rejected explicit driver preserves Skydive fallback")
+  debug_assert(quick_cua_use_skydive(DesktopOs::Windows, "live_control", pion_bad_other), "non-canonical explicit driver preserves Skydive fallback")
+  debug_assert(!windows_qcc_driver_ready("C:\\tools\\CUA-DRIVER-x64.EXE", "\\\\.\\pipe\\comma-qcc-test", own_dir, all_exist, station_engine_pion=true, probe_pipe=pipe_live), "rejected explicit driver fails closed even if explicit pipe is live")
+  debug_assert(!windows_qcc_driver_ready("C:\\missing\\comma-qcc-driver.exe", "\\\\.\\pipe\\comma-qcc-test", own_dir, own_pion_with_driver, station_engine_pion=true, probe_pipe=pipe_live), "missing explicit driver fails closed even if explicit pipe is live")
+  debug_assert(windows_qcc_driver_ready("C:\\tools\\COMMA-QCC-DRIVER.EXE", "", "", fn(p : String) -> Bool { p == "C:\\tools\\COMMA-QCC-DRIVER.EXE" }, station_engine_pion=true), "existing canonical uppercase explicit driver ready")
+
+  // P1-2: Pion Wave S6 requires live-probing explicit COMMA_QCC_PIPE:
+  // - offline pipe fails closed even with bundled or explicit driver (preserving Skydive fallback);
+  // - live external pipe succeeds even without bundled/explicit driver;
+  // - invalid pipe syntax fails closed without invoking probe_pipe.
+  let pion_offline_pipe_bundled = windows_qcc_driver_ready("", "\\\\.\\pipe\\comma-qcc-offline", own_dir, own_pion_with_driver, station_engine_pion=true, probe_pipe=pipe_offline)
+  let pion_offline_pipe_explicit = windows_qcc_driver_ready("C:\\tools\\comma-qcc-driver.exe", "\\\\.\\pipe\\comma-qcc-offline", own_dir, explicit_ok, station_engine_pion=true, probe_pipe=pipe_offline)
+  debug_assert(!pion_offline_pipe_bundled, "pion offline explicit pipe fails closed even with bundled driver")
+  debug_assert(!pion_offline_pipe_explicit, "pion offline explicit pipe fails closed even with valid explicit driver")
+  debug_assert(quick_cua_use_skydive(DesktopOs::Windows, "live_control", pion_offline_pipe_bundled), "offline explicit pipe preserves Skydive fallback for saved live_control pref")
+  let pion_live_external_pipe = windows_qcc_driver_ready("", "\\\\.\\pipe\\comma-qcc-external", "", none_exist, station_engine_pion=true, probe_pipe=pipe_live)
+  debug_assert(pion_live_external_pipe, "pion live external pipe succeeds without explicit or bundled driver")
+  debug_assert(!quick_cua_use_skydive(DesktopOs::Windows, "live_control", pion_live_external_pipe), "live external pipe unlocks Live Control")
+  debug_assert(windows_qcc_driver_ready("C:\\tools\\comma-qcc-driver.exe", "\\\\.\\pipe\\comma-qcc-live", "", explicit_ok, station_engine_pion=true, probe_pipe=pipe_live), "pion live explicit pipe with valid explicit driver ready")
+  let mut invalid_pipe_probed = false
+  let track_probe = fn(_p : String) -> Bool {
+    invalid_pipe_probed = true
+    true
+  }
+  debug_assert(!windows_qcc_driver_ready("", "not-a-pipe", own_dir, own_pion_with_driver, station_engine_pion=true, probe_pipe=track_probe), "pion invalid pipe syntax fails closed")
+  debug_assert(!invalid_pipe_probed, "invalid pipe syntax never calls probe_pipe")
+  // Verify native pipe probe FFI stub safely returns false for non-existent/non-Windows pipes.
+  debug_assert(!win_named_pipe_live("not-a-pipe"), "win_named_pipe_live rejects invalid syntax")
+  debug_assert(!win_named_pipe_live("\\\\.\\pipe\\comma-qcc-nonexistent-test", timeout_ms=5), "win_named_pipe_live returns false when unreachable")
+
+  // resolve_station_config_path resolves relative paths against station_data_dir (Launcher cwd).
+  debug_assert(resolve_station_config_path("C:\\data\\station", "", "") == "C:\\data\\station\\config.json", "default config.json under station_data_dir")
+  debug_assert(resolve_station_config_path("C:\\data\\station\\", "config.json", "") == "C:\\data\\station\\config.json", "relative COMMA_STATION_CONFIG resolves against station_data_dir")
+  debug_assert(resolve_station_config_path("/data/station", "", "sub/custom.json") == "/data/station/sub/custom.json", "relative EMBER_CONFIG resolves against station_data_dir")
+  debug_assert(resolve_station_config_path("C:\\data\\station", "D:\\abs\\cfg.json", "ignored.json") == "D:\\abs\\cfg.json", "absolute Windows drive path kept as-is")
+  debug_assert(resolve_station_config_path("/data/station", "/etc/comma.json", "") == "/etc/comma.json", "absolute POSIX path kept as-is")
+
+  // station_engine_is_pion mirrors engine.rs (env > config.json > default node).
+  let cfg_pion = fn(_p : String) -> Option[String] { Some("{\"engine\": \"pion\"}") }
+  let cfg_node = fn(_p : String) -> Option[String] { Some("{\"engine\": \"node\"}") }
+  let cfg_bad = fn(_p : String) -> Option[String] { Some("not-json") }
+  let cfg_none = fn(_p : String) -> Option[String] { None }
+  debug_assert(station_engine_is_pion("pion", "", cfg_none), "COMMA_STATION_ENGINE=pion")
+  debug_assert(station_engine_is_pion(" PION ", "", cfg_none), "COMMA_STATION_ENGINE=PION trimmed")
+  debug_assert(!station_engine_is_pion("node", "/data/config.json", cfg_pion), "COMMA_STATION_ENGINE=node overrides config.json")
+  debug_assert(!station_engine_is_pion("invalid", "/data/config.json", cfg_pion), "invalid env falls back to node")
+  debug_assert(station_engine_is_pion("", "/data/config.json", cfg_pion), "config.json engine=pion detected")
+  debug_assert(!station_engine_is_pion("", "/data/config.json", cfg_node), "config.json engine=node stays false")
+  debug_assert(!station_engine_is_pion("", "/data/config.json", cfg_bad), "malformed config.json stays false")
+  debug_assert(!station_engine_is_pion("", "/data/config.json", cfg_none), "missing config.json defaults to node")
 }

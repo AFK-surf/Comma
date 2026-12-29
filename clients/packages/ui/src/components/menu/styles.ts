@@ -1,9 +1,9 @@
 export const menuSurfaceClasses =
   "rounded-xl border-[length:var(--border-width-0-5)] border-primary bg-popup-secondary text-sm text-secondary shadow-lg outline-none";
 
-export const menuClasses = `w-60 py-xs ${menuSurfaceClasses}`;
+export const menuClasses = `w-60 py-sm ${menuSurfaceClasses}`;
 /** Compact surface for short edit actions (Cut/Copy/Paste) — hug content instead of the task-menu width. */
-export const menuCompactClasses = `w-fit min-w-44 py-xs ${menuSurfaceClasses}`;
+export const menuCompactClasses = `w-fit min-w-44 py-sm ${menuSurfaceClasses}`;
 export const menuEmbeddedClasses = "w-full outline-none";
 
 export const menuItemGutterClasses = "px-sm";

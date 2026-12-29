@@ -19,6 +19,7 @@ import type {
 } from "../../api";
 import { CommaApiError } from "../../api";
 import {
+  commaConversationEventSchema,
   commaThreadsPageSchema,
   type CommaGroupFile,
 } from "../../../comma/api-schemas";
@@ -2881,7 +2882,8 @@ describe("ConversationChannel", () => {
     );
     await expect(capSend).rejects.toThrow("billing_unavailable");
     expect(teamChannel.getSnapshot().pending[0]).toMatchObject({
-      error: "你在该公司工作空间的个人当月限额已用完，请联系组织管理员调整额度。",
+      error:
+        "你在该公司工作空间的个人当月限额已用完，新请求已暂停，进行中的调用仍会结算。请联系组织管理员调整额度。",
       failureAction: "billing",
       status: "failed",
     });
@@ -2897,7 +2899,8 @@ describe("ConversationChannel", () => {
     );
     await expect(poolSend).rejects.toThrow("billing_unavailable");
     expect(teamChannel.getSnapshot().pending[1]).toMatchObject({
-      error: "本周期公司工作空间共享额度池已用完，请联系组织管理员。",
+      error:
+        "本周期公司工作空间共享额度池已用完，新请求已暂停，进行中的调用仍会结算。请联系组织管理员。",
       failureAction: "billing",
       status: "failed",
     });
@@ -4330,6 +4333,35 @@ describe("ConversationChannel", () => {
     expect(channel.getSnapshot()).toMatchObject({
       participantStatus: undefined,
       activity: undefined,
+    });
+  });
+
+  it("preserves an organization spend-cap stop from a wire snapshot", () => {
+    const api = createConversationApi();
+    const channel = createChannel(api);
+
+    channel.start();
+    const event = commaConversationEventSchema.parse({
+      type: "snapshot",
+      messages: [],
+      participant_status: {
+        conversation_id: "cnv_1",
+        participant_id: "ptp_1",
+        issue: "insufficient_credits",
+        issue_detail: {
+          exhaustion_scope: "org_spend_cap_exceeded",
+          workspace_id: "ws_team",
+        },
+        state: "error",
+        status: "error: stopped",
+        updated_at: 1_780_000_000_123,
+      },
+    });
+    api.emit(0, event, "snapshot");
+
+    expect(channel.getSnapshot().participantStatus?.issueDetail).toEqual({
+      exhaustionScope: "org_spend_cap_exceeded",
+      workspaceId: "ws_team",
     });
   });
 
@@ -6686,6 +6718,57 @@ describe("ConversationChannel", () => {
         connection: "paused",
         errorKind: "forbidden",
       });
+      expect(channel.getSnapshot().syncWarning).toBeUndefined();
+    } finally {
+      channel.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears errorKind and stale warning once the event stream reconnects and delivers live events", async () => {
+    vi.useFakeTimers();
+    const api = createConversationApi();
+    const channel = createChannel(api);
+    try {
+      channel.start();
+      api.emit(
+        0,
+        {
+          type: "snapshot",
+          title: "Open",
+          messages: [message("msg_1", "assistant", "held")],
+        } as CommaConversationEvent,
+        "snapshot"
+      );
+      await flushMicrotasks();
+
+      // Transient network error marks reconnecting + network errorKind while keeping status ready.
+      api.rejectStream(0, new TypeError("Failed to fetch"));
+      await flushMicrotasks();
+      expect(channel.getSnapshot()).toMatchObject({
+        connection: "reconnecting",
+        errorKind: "network",
+        status: "ready",
+      });
+
+      // Reconnecting stream delivers an event: both errorKind and stale warning clear immediately.
+      await vi.advanceTimersByTimeAsync(1_000);
+      api.emit(
+        1,
+        {
+          type: "snapshot",
+          title: "Open",
+          messages: [message("msg_1", "assistant", "held")],
+        } as CommaConversationEvent,
+        "snapshot"
+      );
+      await flushMicrotasks();
+      expect(channel.getSnapshot()).toMatchObject({
+        connection: "live",
+        status: "ready",
+        lastBackoffMs: 0,
+      });
+      expect(channel.getSnapshot().errorKind).toBeUndefined();
       expect(channel.getSnapshot().syncWarning).toBeUndefined();
     } finally {
       channel.stop();

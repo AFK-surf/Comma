@@ -24,6 +24,7 @@ pixels = { workspace = true }
 hostapi = { workspace = true }
 host = { workspace = true }
 film = { workspace = true }
+player = { workspace = true }
 
 [link.macos]
 frameworks = ["Foundation", "Cocoa", "Metal", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO", "AVFoundation", "CoreMedia", "CoreVideo", "WebKit"]

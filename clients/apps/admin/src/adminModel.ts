@@ -19,6 +19,7 @@ export class AdminShellLinks extends Context.Service<
   {
     /** The server refused the operator Admin access: the whole dashboard is replaced. */
     readonly denyAccess: Effect.Effect<void>;
+    readonly openFreeRouterModels: Effect.Effect<void>;
     readonly select: (section: AdminSection) => Effect.Effect<void>;
     /** Opens Redeem codes with a code application prepared for `target`. */
     readonly applyRedeemCode: (target: AdminRedeemTarget) => Effect.Effect<void>;

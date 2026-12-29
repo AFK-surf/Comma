@@ -1,0 +1,1648 @@
+import "fs"
+import "json"
+import "os"
+import "proc"
+import "station_fs_ops"
+import "thread"
+
+// Fast read-only metadata file search (`find_files`), 1:1 with
+// `systems/station/src/connector/find-files.ts`. Never reads file contents, OCR, or clipboard.
+// On macOS, queries Spotlight via `/usr/bin/mdfind -onlyin <home>` without passing protected
+// folders (Desktop/Documents/Downloads) to avoid remote TCC prompts.
+// On Linux and Windows, returns `{ ok: true, files: [], truncated: false, timed_out: false,
+// source: "unsupported", note: "fast metadata file search is not supported on <platform>" }`.
+
+pub let FIND_FILES_MAX_QUERY_BYTES : Int = 160
+pub let FIND_FILES_DEFAULT_LIMIT : Int = 8
+pub let FIND_FILES_MAX_LIMIT : Int = 20
+pub let FIND_FILES_MAX_RECENT_HOURS : Int = 8760
+pub let FIND_FILES_TIMEOUT_MS : Int64 = 2000L
+pub let FIND_FILES_MAX_STAT_CANDIDATES : Int = 80
+let FIND_FILES_STAT_CONCURRENCY : Int = 12
+let FIND_FILES_SPOTLIGHT_MAX_BUFFER_BYTES : Int = 524288
+let FIND_FILES_DEFAULT_RECENT_DAYS_SECONDS : Int = 2592000
+let FIND_FILES_ATTR_SEP : String = "   kMDItemFSContentChangeDate = "
+
+pub struct FindFilesParams {
+  pub query : String
+  pub kind : String
+  pub recent_hours : Option[Int]
+  pub limit : Int
+}
+
+pub struct FindFilesStat {
+  pub is_file : Bool
+  pub is_symlink : Bool
+  pub size : Int64
+  pub mtime_ms : Int64
+  pub real_path : Option[String]
+}
+
+pub struct SpotlightRunResult {
+  pub stdout : String
+  pub truncated : Bool
+  pub timed_out : Bool
+}
+
+struct SpotlightLine {
+  path : String
+  changed_ms : Int64
+}
+
+struct MatchedCandidate {
+  path : String
+  name : String
+  ext : String
+  file_kind : String
+  changed_ms : Int64
+  score : Int
+}
+
+struct FindFileEntry {
+  path : String
+  name : String
+  size_bytes : Int64
+  modified_at_ms : Int64
+  ext : String
+  kind : String
+  score : Int
+}
+
+pub fn node_platform_name() -> String {
+  let n = os::os_name()
+  if n == "macos" {
+    "darwin"
+  } else if n == "windows" {
+    "win32"
+  } else {
+    n
+  }
+}
+
+fn is_valid_find_files_kind(kind : String) -> Bool {
+  kind == "any" ||
+  kind == "image" ||
+  kind == "document" ||
+  kind == "screenshot" ||
+  kind == "video" ||
+  kind == "audio"
+}
+
+fn find_files_int_in_range(
+  params : json::JsonValue,
+  name : String,
+  min : Int,
+  max : Int,
+) -> Result[Option[Int], String] {
+  match json_get_field(params, name) {
+    None => Ok(None)
+    Some(json::JsonValue::JNull) => Ok(None)
+    Some(json::JsonValue::JInt(n)) => {
+      if n < min.to_int64() || n > max.to_int64() {
+        Err(name + " must be an integer between " + min.to_string() + " and " + max.to_string())
+      } else {
+        Ok(Some(n.to_int()))
+      }
+    }
+    Some(json::JsonValue::JFloat(d)) => {
+      let finite = d == d && (d - d) == 0.0
+      if !finite || d < -4503599627370496.0 || d > 4503599627370496.0 {
+        return Err(name + " must be an integer between " + min.to_string() + " and " + max.to_string())
+      }
+      let n = d.to_int64()
+      if n.to_double() != d || n < min.to_int64() || n > max.to_int64() {
+        Err(name + " must be an integer between " + min.to_string() + " and " + max.to_string())
+      } else {
+        Ok(Some(n.to_int()))
+      }
+    }
+    Some(_) => Err(name + " must be an integer between " + min.to_string() + " and " + max.to_string())
+  }
+}
+
+/// ECMAScript `WhiteSpace` and `LineTerminator` code points stripped by `String.prototype.trim()`.
+pub fn is_ecma_whitespace(cp : Int) -> Bool {
+  cp == 0x09 ||
+  cp == 0x0A ||
+  cp == 0x0B ||
+  cp == 0x0C ||
+  cp == 0x0D ||
+  cp == 0x20 ||
+  cp == 0x00A0 ||
+  cp == 0x1680 ||
+  (cp >= 0x2000 && cp <= 0x200A) ||
+  cp == 0x2028 ||
+  cp == 0x2029 ||
+  cp == 0x202F ||
+  cp == 0x205F ||
+  cp == 0x3000 ||
+  cp == 0xFEFF
+}
+
+/// JS-equivalent `String.prototype.trim()` over full UTF-8 code points (including `U+3000`, `U+00A0`, etc.).
+pub fn ecma_trim(s : String) -> String {
+  let b = s.to_bytes()
+  let n = b.length()
+  let mut i = 0
+  let mut first_non_ws = -1
+  let mut last_non_ws_end = 0
+  while i < n {
+    let start = i
+    let b0 = b[i].to_int() & 0xFF
+    let (cp, next_i) = if b0 < 0x80 {
+      (b0, i + 1)
+    } else if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n {
+      let b1 = b[i + 1].to_int() & 0xFF
+      (((b0 & 0x1F) << 6) | (b1 & 0x3F), i + 2)
+    } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n {
+      let b1 = b[i + 1].to_int() & 0xFF
+      let b2 = b[i + 2].to_int() & 0xFF
+      (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), i + 3)
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n {
+      let b1 = b[i + 1].to_int() & 0xFF
+      let b2 = b[i + 2].to_int() & 0xFF
+      let b3 = b[i + 3].to_int() & 0xFF
+      (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), i + 4)
+    } else {
+      (b0, i + 1)
+    }
+    if !is_ecma_whitespace(cp) {
+      if first_non_ws < 0 {
+        first_non_ws = start
+      }
+      last_non_ws_end = next_i
+    }
+    i = next_i
+  }
+  if first_non_ws < 0 {
+    ""
+  } else {
+    s.slice(first_non_ws, last_non_ws_end)
+  }
+}
+
+fn push_utf8_cp_ff(sb : StringBuilder, cp : Int) -> Unit {
+  if cp < 0x80 {
+    sb.write_byte(cp.to_byte())
+  } else if cp < 0x800 {
+    sb.write_byte((0xC0 | (cp >> 6)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    sb.write_byte((0xE0 | (cp >> 12)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    sb.write_byte((0xF0 | (cp >> 18)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+// Generated from Node v24 (Unicode 17.0) String.prototype.toLowerCase() / \p{Cased} / \p{Case_Ignorable}.
+// Verified 0 discrepancies across all 1,112,064 non-surrogate Unicode scalar values.
+// Stride 4: (start, end, step, delta).
+let UNICODE_LOWER_RUNS : ImmArray[Int] = [
+  0x41, 0x5A, 1, 32, 0xC0, 0xD6, 1, 32, 0xD8, 0xDE, 1, 32, 0x100, 0x12E, 2, 1,
+  0x132, 0x136, 2, 1, 0x139, 0x147, 2, 1, 0x14A, 0x176, 2, 1, 0x178, 0x178, 1, -121,
+  0x179, 0x17D, 2, 1, 0x181, 0x181, 1, 210, 0x182, 0x184, 2, 1, 0x186, 0x186, 1, 206,
+  0x187, 0x187, 1, 1, 0x189, 0x18A, 1, 205, 0x18B, 0x18B, 1, 1, 0x18E, 0x18E, 1, 79,
+  0x18F, 0x18F, 1, 202, 0x190, 0x190, 1, 203, 0x191, 0x191, 1, 1, 0x193, 0x193, 1, 205,
+  0x194, 0x194, 1, 207, 0x196, 0x196, 1, 211, 0x197, 0x197, 1, 209, 0x198, 0x198, 1, 1,
+  0x19C, 0x19C, 1, 211, 0x19D, 0x19D, 1, 213, 0x19F, 0x19F, 1, 214, 0x1A0, 0x1A4, 2, 1,
+  0x1A6, 0x1A6, 1, 218, 0x1A7, 0x1A7, 1, 1, 0x1A9, 0x1A9, 1, 218, 0x1AC, 0x1AC, 1, 1,
+  0x1AE, 0x1AE, 1, 218, 0x1AF, 0x1AF, 1, 1, 0x1B1, 0x1B2, 1, 217, 0x1B3, 0x1B5, 2, 1,
+  0x1B7, 0x1B7, 1, 219, 0x1B8, 0x1B8, 1, 1, 0x1BC, 0x1BC, 1, 1, 0x1C4, 0x1C4, 1, 2,
+  0x1C5, 0x1C5, 1, 1, 0x1C7, 0x1C7, 1, 2, 0x1C8, 0x1C8, 1, 1, 0x1CA, 0x1CA, 1, 2,
+  0x1CB, 0x1DB, 2, 1, 0x1DE, 0x1EE, 2, 1, 0x1F1, 0x1F1, 1, 2, 0x1F2, 0x1F4, 2, 1,
+  0x1F6, 0x1F6, 1, -97, 0x1F7, 0x1F7, 1, -56, 0x1F8, 0x21E, 2, 1, 0x220, 0x220, 1, -130,
+  0x222, 0x232, 2, 1, 0x23A, 0x23A, 1, 10795, 0x23B, 0x23B, 1, 1, 0x23D, 0x23D, 1, -163,
+  0x23E, 0x23E, 1, 10792, 0x241, 0x241, 1, 1, 0x243, 0x243, 1, -195, 0x244, 0x244, 1, 69,
+  0x245, 0x245, 1, 71, 0x246, 0x24E, 2, 1, 0x370, 0x372, 2, 1, 0x376, 0x376, 1, 1,
+  0x37F, 0x37F, 1, 116, 0x386, 0x386, 1, 38, 0x388, 0x38A, 1, 37, 0x38C, 0x38C, 1, 64,
+  0x38E, 0x38F, 1, 63, 0x391, 0x3A1, 1, 32, 0x3A3, 0x3AB, 1, 32, 0x3CF, 0x3CF, 1, 8,
+  0x3D8, 0x3EE, 2, 1, 0x3F4, 0x3F4, 1, -60, 0x3F7, 0x3F7, 1, 1, 0x3F9, 0x3F9, 1, -7,
+  0x3FA, 0x3FA, 1, 1, 0x3FD, 0x3FF, 1, -130, 0x400, 0x40F, 1, 80, 0x410, 0x42F, 1, 32,
+  0x460, 0x480, 2, 1, 0x48A, 0x4BE, 2, 1, 0x4C0, 0x4C0, 1, 15, 0x4C1, 0x4CD, 2, 1,
+  0x4D0, 0x52E, 2, 1, 0x531, 0x556, 1, 48, 0x10A0, 0x10C5, 1, 7264, 0x10C7, 0x10C7, 1, 7264,
+  0x10CD, 0x10CD, 1, 7264, 0x13A0, 0x13EF, 1, 38864, 0x13F0, 0x13F5, 1, 8, 0x1C89, 0x1C89, 1, 1,
+  0x1C90, 0x1CBA, 1, -3008, 0x1CBD, 0x1CBF, 1, -3008, 0x1E00, 0x1E94, 2, 1, 0x1E9E, 0x1E9E, 1, -7615,
+  0x1EA0, 0x1EFE, 2, 1, 0x1F08, 0x1F0F, 1, -8, 0x1F18, 0x1F1D, 1, -8, 0x1F28, 0x1F2F, 1, -8,
+  0x1F38, 0x1F3F, 1, -8, 0x1F48, 0x1F4D, 1, -8, 0x1F59, 0x1F5F, 2, -8, 0x1F68, 0x1F6F, 1, -8,
+  0x1F88, 0x1F8F, 1, -8, 0x1F98, 0x1F9F, 1, -8, 0x1FA8, 0x1FAF, 1, -8, 0x1FB8, 0x1FB9, 1, -8,
+  0x1FBA, 0x1FBB, 1, -74, 0x1FBC, 0x1FBC, 1, -9, 0x1FC8, 0x1FCB, 1, -86, 0x1FCC, 0x1FCC, 1, -9,
+  0x1FD8, 0x1FD9, 1, -8, 0x1FDA, 0x1FDB, 1, -100, 0x1FE8, 0x1FE9, 1, -8, 0x1FEA, 0x1FEB, 1, -112,
+  0x1FEC, 0x1FEC, 1, -7, 0x1FF8, 0x1FF9, 1, -128, 0x1FFA, 0x1FFB, 1, -126, 0x1FFC, 0x1FFC, 1, -9,
+  0x2126, 0x2126, 1, -7517, 0x212A, 0x212A, 1, -8383, 0x212B, 0x212B, 1, -8262, 0x2132, 0x2132, 1, 28,
+  0x2160, 0x216F, 1, 16, 0x2183, 0x2183, 1, 1, 0x24B6, 0x24CF, 1, 26, 0x2C00, 0x2C2F, 1, 48,
+  0x2C60, 0x2C60, 1, 1, 0x2C62, 0x2C62, 1, -10743, 0x2C63, 0x2C63, 1, -3814, 0x2C64, 0x2C64, 1, -10727,
+  0x2C67, 0x2C6B, 2, 1, 0x2C6D, 0x2C6D, 1, -10780, 0x2C6E, 0x2C6E, 1, -10749, 0x2C6F, 0x2C6F, 1, -10783,
+  0x2C70, 0x2C70, 1, -10782, 0x2C72, 0x2C72, 1, 1, 0x2C75, 0x2C75, 1, 1, 0x2C7E, 0x2C7F, 1, -10815,
+  0x2C80, 0x2CE2, 2, 1, 0x2CEB, 0x2CED, 2, 1, 0x2CF2, 0x2CF2, 1, 1, 0xA640, 0xA66C, 2, 1,
+  0xA680, 0xA69A, 2, 1, 0xA722, 0xA72E, 2, 1, 0xA732, 0xA76E, 2, 1, 0xA779, 0xA77B, 2, 1,
+  0xA77D, 0xA77D, 1, -35332, 0xA77E, 0xA786, 2, 1, 0xA78B, 0xA78B, 1, 1, 0xA78D, 0xA78D, 1, -42280,
+  0xA790, 0xA792, 2, 1, 0xA796, 0xA7A8, 2, 1, 0xA7AA, 0xA7AA, 1, -42308, 0xA7AB, 0xA7AB, 1, -42319,
+  0xA7AC, 0xA7AC, 1, -42315, 0xA7AD, 0xA7AD, 1, -42305, 0xA7AE, 0xA7AE, 1, -42308, 0xA7B0, 0xA7B0, 1, -42258,
+  0xA7B1, 0xA7B1, 1, -42282, 0xA7B2, 0xA7B2, 1, -42261, 0xA7B3, 0xA7B3, 1, 928, 0xA7B4, 0xA7C2, 2, 1,
+  0xA7C4, 0xA7C4, 1, -48, 0xA7C5, 0xA7C5, 1, -42307, 0xA7C6, 0xA7C6, 1, -35384, 0xA7C7, 0xA7C9, 2, 1,
+  0xA7CB, 0xA7CB, 1, -42343, 0xA7CC, 0xA7DA, 2, 1, 0xA7DC, 0xA7DC, 1, -42561, 0xA7F5, 0xA7F5, 1, 1,
+  0xFF21, 0xFF3A, 1, 32, 0x10400, 0x10427, 1, 40, 0x104B0, 0x104D3, 1, 40, 0x10570, 0x1057A, 1, 39,
+  0x1057C, 0x1058A, 1, 39, 0x1058C, 0x10592, 1, 39, 0x10594, 0x10595, 1, 39, 0x10C80, 0x10CB2, 1, 64,
+  0x10D50, 0x10D65, 1, 32, 0x118A0, 0x118BF, 1, 32, 0x16E40, 0x16E5F, 1, 32, 0x16EA0, 0x16EB8, 1, 27,
+  0x1E900, 0x1E921, 1, 34,
+]
+
+// Stride 2: inclusive (start, end) ranges for Unicode \p{Cased}.
+let UNICODE_CASED_RANGES : ImmArray[Int] = [
+  0x41, 0x5A, 0x61, 0x7A, 0xAA, 0xAA, 0xB5, 0xB5, 0xBA, 0xBA, 0xC0, 0xD6, 0xD8, 0xF6, 0xF8, 0x1BA,
+  0x1BC, 0x1BF, 0x1C4, 0x293, 0x296, 0x2B8, 0x2C0, 0x2C1, 0x2E0, 0x2E4, 0x345, 0x345, 0x370, 0x373, 0x376, 0x377,
+  0x37A, 0x37D, 0x37F, 0x37F, 0x386, 0x386, 0x388, 0x38A, 0x38C, 0x38C, 0x38E, 0x3A1, 0x3A3, 0x3F5, 0x3F7, 0x481,
+  0x48A, 0x52F, 0x531, 0x556, 0x560, 0x588, 0x10A0, 0x10C5, 0x10C7, 0x10C7, 0x10CD, 0x10CD, 0x10D0, 0x10FA, 0x10FC, 0x10FF,
+  0x13A0, 0x13F5, 0x13F8, 0x13FD, 0x1C80, 0x1C8A, 0x1C90, 0x1CBA, 0x1CBD, 0x1CBF, 0x1D00, 0x1DBF, 0x1E00, 0x1F15, 0x1F18, 0x1F1D,
+  0x1F20, 0x1F45, 0x1F48, 0x1F4D, 0x1F50, 0x1F57, 0x1F59, 0x1F59, 0x1F5B, 0x1F5B, 0x1F5D, 0x1F5D, 0x1F5F, 0x1F7D, 0x1F80, 0x1FB4,
+  0x1FB6, 0x1FBC, 0x1FBE, 0x1FBE, 0x1FC2, 0x1FC4, 0x1FC6, 0x1FCC, 0x1FD0, 0x1FD3, 0x1FD6, 0x1FDB, 0x1FE0, 0x1FEC, 0x1FF2, 0x1FF4,
+  0x1FF6, 0x1FFC, 0x2071, 0x2071, 0x207F, 0x207F, 0x2090, 0x209C, 0x2102, 0x2102, 0x2107, 0x2107, 0x210A, 0x2113, 0x2115, 0x2115,
+  0x2119, 0x211D, 0x2124, 0x2124, 0x2126, 0x2126, 0x2128, 0x2128, 0x212A, 0x212D, 0x212F, 0x2134, 0x2139, 0x2139, 0x213C, 0x213F,
+  0x2145, 0x2149, 0x214E, 0x214E, 0x2160, 0x217F, 0x2183, 0x2184, 0x24B6, 0x24E9, 0x2C00, 0x2CE4, 0x2CEB, 0x2CEE, 0x2CF2, 0x2CF3,
+  0x2D00, 0x2D25, 0x2D27, 0x2D27, 0x2D2D, 0x2D2D, 0xA640, 0xA66D, 0xA680, 0xA69D, 0xA722, 0xA787, 0xA78B, 0xA78E, 0xA790, 0xA7DC,
+  0xA7F1, 0xA7F6, 0xA7F8, 0xA7FA, 0xAB30, 0xAB5A, 0xAB5C, 0xAB69, 0xAB70, 0xABBF, 0xFB00, 0xFB06, 0xFB13, 0xFB17, 0xFF21, 0xFF3A,
+  0xFF41, 0xFF5A, 0x10400, 0x1044F, 0x104B0, 0x104D3, 0x104D8, 0x104FB, 0x10570, 0x1057A, 0x1057C, 0x1058A, 0x1058C, 0x10592, 0x10594, 0x10595,
+  0x10597, 0x105A1, 0x105A3, 0x105B1, 0x105B3, 0x105B9, 0x105BB, 0x105BC, 0x10780, 0x10780, 0x10783, 0x10785, 0x10787, 0x107B0, 0x107B2, 0x107BA,
+  0x10C80, 0x10CB2, 0x10CC0, 0x10CF2, 0x10D50, 0x10D65, 0x10D70, 0x10D85, 0x118A0, 0x118DF, 0x16E40, 0x16E7F, 0x16EA0, 0x16EB8, 0x16EBB, 0x16ED3,
+  0x1D400, 0x1D454, 0x1D456, 0x1D49C, 0x1D49E, 0x1D49F, 0x1D4A2, 0x1D4A2, 0x1D4A5, 0x1D4A6, 0x1D4A9, 0x1D4AC, 0x1D4AE, 0x1D4B9, 0x1D4BB, 0x1D4BB,
+  0x1D4BD, 0x1D4C3, 0x1D4C5, 0x1D505, 0x1D507, 0x1D50A, 0x1D50D, 0x1D514, 0x1D516, 0x1D51C, 0x1D51E, 0x1D539, 0x1D53B, 0x1D53E, 0x1D540, 0x1D544,
+  0x1D546, 0x1D546, 0x1D54A, 0x1D550, 0x1D552, 0x1D6A5, 0x1D6A8, 0x1D6C0, 0x1D6C2, 0x1D6DA, 0x1D6DC, 0x1D6FA, 0x1D6FC, 0x1D714, 0x1D716, 0x1D734,
+  0x1D736, 0x1D74E, 0x1D750, 0x1D76E, 0x1D770, 0x1D788, 0x1D78A, 0x1D7A8, 0x1D7AA, 0x1D7C2, 0x1D7C4, 0x1D7CB, 0x1DF00, 0x1DF09, 0x1DF0B, 0x1DF1E,
+  0x1DF25, 0x1DF2A, 0x1E030, 0x1E06D, 0x1E900, 0x1E943, 0x1F130, 0x1F149, 0x1F150, 0x1F169, 0x1F170, 0x1F189,
+]
+
+// Stride 2: inclusive (start, end) ranges for Unicode \p{Case_Ignorable}.
+let UNICODE_CASE_IGNORABLE_RANGES : ImmArray[Int] = [
+  0x27, 0x27, 0x2E, 0x2E, 0x3A, 0x3A, 0x5E, 0x5E, 0x60, 0x60, 0xA8, 0xA8, 0xAD, 0xAD, 0xAF, 0xAF,
+  0xB4, 0xB4, 0xB7, 0xB8, 0x2B0, 0x36F, 0x374, 0x375, 0x37A, 0x37A, 0x384, 0x385, 0x387, 0x387, 0x483, 0x489,
+  0x559, 0x559, 0x55F, 0x55F, 0x591, 0x5BD, 0x5BF, 0x5BF, 0x5C1, 0x5C2, 0x5C4, 0x5C5, 0x5C7, 0x5C7, 0x5F4, 0x5F4,
+  0x600, 0x605, 0x610, 0x61A, 0x61C, 0x61C, 0x640, 0x640, 0x64B, 0x65F, 0x670, 0x670, 0x6D6, 0x6DD, 0x6DF, 0x6E8,
+  0x6EA, 0x6ED, 0x70F, 0x70F, 0x711, 0x711, 0x730, 0x74A, 0x7A6, 0x7B0, 0x7EB, 0x7F5, 0x7FA, 0x7FA, 0x7FD, 0x7FD,
+  0x816, 0x82D, 0x859, 0x85B, 0x888, 0x888, 0x890, 0x891, 0x897, 0x89F, 0x8C9, 0x902, 0x93A, 0x93A, 0x93C, 0x93C,
+  0x941, 0x948, 0x94D, 0x94D, 0x951, 0x957, 0x962, 0x963, 0x971, 0x971, 0x981, 0x981, 0x9BC, 0x9BC, 0x9C1, 0x9C4,
+  0x9CD, 0x9CD, 0x9E2, 0x9E3, 0x9FE, 0x9FE, 0xA01, 0xA02, 0xA3C, 0xA3C, 0xA41, 0xA42, 0xA47, 0xA48, 0xA4B, 0xA4D,
+  0xA51, 0xA51, 0xA70, 0xA71, 0xA75, 0xA75, 0xA81, 0xA82, 0xABC, 0xABC, 0xAC1, 0xAC5, 0xAC7, 0xAC8, 0xACD, 0xACD,
+  0xAE2, 0xAE3, 0xAFA, 0xAFF, 0xB01, 0xB01, 0xB3C, 0xB3C, 0xB3F, 0xB3F, 0xB41, 0xB44, 0xB4D, 0xB4D, 0xB55, 0xB56,
+  0xB62, 0xB63, 0xB82, 0xB82, 0xBC0, 0xBC0, 0xBCD, 0xBCD, 0xC00, 0xC00, 0xC04, 0xC04, 0xC3C, 0xC3C, 0xC3E, 0xC40,
+  0xC46, 0xC48, 0xC4A, 0xC4D, 0xC55, 0xC56, 0xC62, 0xC63, 0xC81, 0xC81, 0xCBC, 0xCBC, 0xCBF, 0xCBF, 0xCC6, 0xCC6,
+  0xCCC, 0xCCD, 0xCE2, 0xCE3, 0xD00, 0xD01, 0xD3B, 0xD3C, 0xD41, 0xD44, 0xD4D, 0xD4D, 0xD62, 0xD63, 0xD81, 0xD81,
+  0xDCA, 0xDCA, 0xDD2, 0xDD4, 0xDD6, 0xDD6, 0xE31, 0xE31, 0xE34, 0xE3A, 0xE46, 0xE4E, 0xEB1, 0xEB1, 0xEB4, 0xEBC,
+  0xEC6, 0xEC6, 0xEC8, 0xECE, 0xF18, 0xF19, 0xF35, 0xF35, 0xF37, 0xF37, 0xF39, 0xF39, 0xF71, 0xF7E, 0xF80, 0xF84,
+  0xF86, 0xF87, 0xF8D, 0xF97, 0xF99, 0xFBC, 0xFC6, 0xFC6, 0x102D, 0x1030, 0x1032, 0x1037, 0x1039, 0x103A, 0x103D, 0x103E,
+  0x1058, 0x1059, 0x105E, 0x1060, 0x1071, 0x1074, 0x1082, 0x1082, 0x1085, 0x1086, 0x108D, 0x108D, 0x109D, 0x109D, 0x10FC, 0x10FC,
+  0x135D, 0x135F, 0x1712, 0x1714, 0x1732, 0x1733, 0x1752, 0x1753, 0x1772, 0x1773, 0x17B4, 0x17B5, 0x17B7, 0x17BD, 0x17C6, 0x17C6,
+  0x17C9, 0x17D3, 0x17D7, 0x17D7, 0x17DD, 0x17DD, 0x180B, 0x180F, 0x1843, 0x1843, 0x1885, 0x1886, 0x18A9, 0x18A9, 0x1920, 0x1922,
+  0x1927, 0x1928, 0x1932, 0x1932, 0x1939, 0x193B, 0x1A17, 0x1A18, 0x1A1B, 0x1A1B, 0x1A56, 0x1A56, 0x1A58, 0x1A5E, 0x1A60, 0x1A60,
+  0x1A62, 0x1A62, 0x1A65, 0x1A6C, 0x1A73, 0x1A7C, 0x1A7F, 0x1A7F, 0x1AA7, 0x1AA7, 0x1AB0, 0x1ADD, 0x1AE0, 0x1AEB, 0x1B00, 0x1B03,
+  0x1B34, 0x1B34, 0x1B36, 0x1B3A, 0x1B3C, 0x1B3C, 0x1B42, 0x1B42, 0x1B6B, 0x1B73, 0x1B80, 0x1B81, 0x1BA2, 0x1BA5, 0x1BA8, 0x1BA9,
+  0x1BAB, 0x1BAD, 0x1BE6, 0x1BE6, 0x1BE8, 0x1BE9, 0x1BED, 0x1BED, 0x1BEF, 0x1BF1, 0x1C2C, 0x1C33, 0x1C36, 0x1C37, 0x1C78, 0x1C7D,
+  0x1CD0, 0x1CD2, 0x1CD4, 0x1CE0, 0x1CE2, 0x1CE8, 0x1CED, 0x1CED, 0x1CF4, 0x1CF4, 0x1CF8, 0x1CF9, 0x1D2C, 0x1D6A, 0x1D78, 0x1D78,
+  0x1D9B, 0x1DFF, 0x1FBD, 0x1FBD, 0x1FBF, 0x1FC1, 0x1FCD, 0x1FCF, 0x1FDD, 0x1FDF, 0x1FED, 0x1FEF, 0x1FFD, 0x1FFE, 0x200B, 0x200F,
+  0x2018, 0x2019, 0x2024, 0x2024, 0x2027, 0x2027, 0x202A, 0x202E, 0x2060, 0x2064, 0x2066, 0x206F, 0x2071, 0x2071, 0x207F, 0x207F,
+  0x2090, 0x209C, 0x20D0, 0x20F0, 0x2C7C, 0x2C7D, 0x2CEF, 0x2CF1, 0x2D6F, 0x2D6F, 0x2D7F, 0x2D7F, 0x2DE0, 0x2DFF, 0x2E2F, 0x2E2F,
+  0x3005, 0x3005, 0x302A, 0x302D, 0x3031, 0x3035, 0x303B, 0x303B, 0x3099, 0x309E, 0x30FC, 0x30FE, 0xA015, 0xA015, 0xA4F8, 0xA4FD,
+  0xA60C, 0xA60C, 0xA66F, 0xA672, 0xA674, 0xA67D, 0xA67F, 0xA67F, 0xA69C, 0xA69F, 0xA6F0, 0xA6F1, 0xA700, 0xA721, 0xA770, 0xA770,
+  0xA788, 0xA78A, 0xA7F1, 0xA7F4, 0xA7F8, 0xA7F9, 0xA802, 0xA802, 0xA806, 0xA806, 0xA80B, 0xA80B, 0xA825, 0xA826, 0xA82C, 0xA82C,
+  0xA8C4, 0xA8C5, 0xA8E0, 0xA8F1, 0xA8FF, 0xA8FF, 0xA926, 0xA92D, 0xA947, 0xA951, 0xA980, 0xA982, 0xA9B3, 0xA9B3, 0xA9B6, 0xA9B9,
+  0xA9BC, 0xA9BD, 0xA9CF, 0xA9CF, 0xA9E5, 0xA9E6, 0xAA29, 0xAA2E, 0xAA31, 0xAA32, 0xAA35, 0xAA36, 0xAA43, 0xAA43, 0xAA4C, 0xAA4C,
+  0xAA70, 0xAA70, 0xAA7C, 0xAA7C, 0xAAB0, 0xAAB0, 0xAAB2, 0xAAB4, 0xAAB7, 0xAAB8, 0xAABE, 0xAABF, 0xAAC1, 0xAAC1, 0xAADD, 0xAADD,
+  0xAAEC, 0xAAED, 0xAAF3, 0xAAF4, 0xAAF6, 0xAAF6, 0xAB5B, 0xAB5F, 0xAB69, 0xAB6B, 0xABE5, 0xABE5, 0xABE8, 0xABE8, 0xABED, 0xABED,
+  0xFB1E, 0xFB1E, 0xFBB2, 0xFBC2, 0xFE00, 0xFE0F, 0xFE13, 0xFE13, 0xFE20, 0xFE2F, 0xFE52, 0xFE52, 0xFE55, 0xFE55, 0xFEFF, 0xFEFF,
+  0xFF07, 0xFF07, 0xFF0E, 0xFF0E, 0xFF1A, 0xFF1A, 0xFF3E, 0xFF3E, 0xFF40, 0xFF40, 0xFF70, 0xFF70, 0xFF9E, 0xFF9F, 0xFFE3, 0xFFE3,
+  0xFFF9, 0xFFFB, 0x101FD, 0x101FD, 0x102E0, 0x102E0, 0x10376, 0x1037A, 0x10780, 0x10785, 0x10787, 0x107B0, 0x107B2, 0x107BA, 0x10A01, 0x10A03,
+  0x10A05, 0x10A06, 0x10A0C, 0x10A0F, 0x10A38, 0x10A3A, 0x10A3F, 0x10A3F, 0x10AE5, 0x10AE6, 0x10D24, 0x10D27, 0x10D4E, 0x10D4E, 0x10D69, 0x10D6D,
+  0x10D6F, 0x10D6F, 0x10EAB, 0x10EAC, 0x10EC5, 0x10EC5, 0x10EFA, 0x10EFF, 0x10F46, 0x10F50, 0x10F82, 0x10F85, 0x11001, 0x11001, 0x11038, 0x11046,
+  0x11070, 0x11070, 0x11073, 0x11074, 0x1107F, 0x11081, 0x110B3, 0x110B6, 0x110B9, 0x110BA, 0x110BD, 0x110BD, 0x110C2, 0x110C2, 0x110CD, 0x110CD,
+  0x11100, 0x11102, 0x11127, 0x1112B, 0x1112D, 0x11134, 0x11173, 0x11173, 0x11180, 0x11181, 0x111B6, 0x111BE, 0x111C9, 0x111CC, 0x111CF, 0x111CF,
+  0x1122F, 0x11231, 0x11234, 0x11234, 0x11236, 0x11237, 0x1123E, 0x1123E, 0x11241, 0x11241, 0x112DF, 0x112DF, 0x112E3, 0x112EA, 0x11300, 0x11301,
+  0x1133B, 0x1133C, 0x11340, 0x11340, 0x11366, 0x1136C, 0x11370, 0x11374, 0x113BB, 0x113C0, 0x113CE, 0x113CE, 0x113D0, 0x113D0, 0x113D2, 0x113D2,
+  0x113E1, 0x113E2, 0x11438, 0x1143F, 0x11442, 0x11444, 0x11446, 0x11446, 0x1145E, 0x1145E, 0x114B3, 0x114B8, 0x114BA, 0x114BA, 0x114BF, 0x114C0,
+  0x114C2, 0x114C3, 0x115B2, 0x115B5, 0x115BC, 0x115BD, 0x115BF, 0x115C0, 0x115DC, 0x115DD, 0x11633, 0x1163A, 0x1163D, 0x1163D, 0x1163F, 0x11640,
+  0x116AB, 0x116AB, 0x116AD, 0x116AD, 0x116B0, 0x116B5, 0x116B7, 0x116B7, 0x1171D, 0x1171D, 0x1171F, 0x1171F, 0x11722, 0x11725, 0x11727, 0x1172B,
+  0x1182F, 0x11837, 0x11839, 0x1183A, 0x1193B, 0x1193C, 0x1193E, 0x1193E, 0x11943, 0x11943, 0x119D4, 0x119D7, 0x119DA, 0x119DB, 0x119E0, 0x119E0,
+  0x11A01, 0x11A0A, 0x11A33, 0x11A38, 0x11A3B, 0x11A3E, 0x11A47, 0x11A47, 0x11A51, 0x11A56, 0x11A59, 0x11A5B, 0x11A8A, 0x11A96, 0x11A98, 0x11A99,
+  0x11B60, 0x11B60, 0x11B62, 0x11B64, 0x11B66, 0x11B66, 0x11C30, 0x11C36, 0x11C38, 0x11C3D, 0x11C3F, 0x11C3F, 0x11C92, 0x11CA7, 0x11CAA, 0x11CB0,
+  0x11CB2, 0x11CB3, 0x11CB5, 0x11CB6, 0x11D31, 0x11D36, 0x11D3A, 0x11D3A, 0x11D3C, 0x11D3D, 0x11D3F, 0x11D45, 0x11D47, 0x11D47, 0x11D90, 0x11D91,
+  0x11D95, 0x11D95, 0x11D97, 0x11D97, 0x11DD9, 0x11DD9, 0x11EF3, 0x11EF4, 0x11F00, 0x11F01, 0x11F36, 0x11F3A, 0x11F40, 0x11F40, 0x11F42, 0x11F42,
+  0x11F5A, 0x11F5A, 0x13430, 0x13440, 0x13447, 0x13455, 0x1611E, 0x16129, 0x1612D, 0x1612F, 0x16AF0, 0x16AF4, 0x16B30, 0x16B36, 0x16B40, 0x16B43,
+  0x16D40, 0x16D42, 0x16D6B, 0x16D6C, 0x16F4F, 0x16F4F, 0x16F8F, 0x16F9F, 0x16FE0, 0x16FE1, 0x16FE3, 0x16FE4, 0x16FF2, 0x16FF3, 0x1AFF0, 0x1AFF3,
+  0x1AFF5, 0x1AFFB, 0x1AFFD, 0x1AFFE, 0x1BC9D, 0x1BC9E, 0x1BCA0, 0x1BCA3, 0x1CF00, 0x1CF2D, 0x1CF30, 0x1CF46, 0x1D167, 0x1D169, 0x1D173, 0x1D182,
+  0x1D185, 0x1D18B, 0x1D1AA, 0x1D1AD, 0x1D242, 0x1D244, 0x1DA00, 0x1DA36, 0x1DA3B, 0x1DA6C, 0x1DA75, 0x1DA75, 0x1DA84, 0x1DA84, 0x1DA9B, 0x1DA9F,
+  0x1DAA1, 0x1DAAF, 0x1E000, 0x1E006, 0x1E008, 0x1E018, 0x1E01B, 0x1E021, 0x1E023, 0x1E024, 0x1E026, 0x1E02A, 0x1E030, 0x1E06D, 0x1E08F, 0x1E08F,
+  0x1E130, 0x1E13D, 0x1E2AE, 0x1E2AE, 0x1E2EC, 0x1E2EF, 0x1E4EB, 0x1E4EF, 0x1E5EE, 0x1E5EF, 0x1E6E3, 0x1E6E3, 0x1E6E6, 0x1E6E6, 0x1E6EE, 0x1E6EF,
+  0x1E6F5, 0x1E6F5, 0x1E6FF, 0x1E6FF, 0x1E8D0, 0x1E8D6, 0x1E944, 0x1E94B, 0x1F3FB, 0x1F3FF, 0xE0001, 0xE0001, 0xE0020, 0xE007F, 0xE0100, 0xE01EF,
+]
+
+fn unicode_in_ranges(ranges : ImmArray[Int], cp : Int) -> Bool {
+  let mut lo = 0
+  let mut hi = (ranges.length() >> 1) - 1
+  while lo <= hi {
+    let mid = (lo + hi) >> 1
+    let idx = mid << 1
+    let s = ranges[idx]
+    let e = ranges[idx + 1]
+    if cp < s {
+      hi = mid - 1
+    } else if cp > e {
+      lo = mid + 1
+    } else {
+      return true
+    }
+  }
+  false
+}
+
+fn unicode_lower_cp(cp : Int) -> Int {
+  if cp >= 0x41 && cp <= 0x5A {
+    return cp + 32
+  }
+  if cp < 0xC0 {
+    return cp
+  }
+  let mut lo = 0
+  let mut hi = (UNICODE_LOWER_RUNS.length() >> 2) - 1
+  while lo <= hi {
+    let mid = (lo + hi) >> 1
+    let idx = mid << 2
+    let s = UNICODE_LOWER_RUNS[idx]
+    let e = UNICODE_LOWER_RUNS[idx + 1]
+    if cp < s {
+      hi = mid - 1
+    } else if cp > e {
+      lo = mid + 1
+    } else {
+      let step = UNICODE_LOWER_RUNS[idx + 2]
+      let delta = UNICODE_LOWER_RUNS[idx + 3]
+      if step == 1 || ((cp - s) & 1) == 0 {
+        return cp + delta
+      }
+      return cp
+    }
+  }
+  cp
+}
+
+/// JS-equivalent Unicode `String.prototype.toLowerCase()` over full UTF-8 scalar values
+/// (BMP + astral planes, `U+0130 -> i\u0307`, and Unicode `Final_Sigma` context rule for `U+03A3`).
+pub fn unicode_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let n = b.length()
+  let mut has_non_ascii = false
+  let mut i = 0
+  while i < n {
+    if (b[i].to_int() & 0x80) != 0 {
+      has_non_ascii = true
+      break
+    }
+    i = i + 1
+  }
+  if !has_non_ascii {
+    let sb = StringBuilder::new()
+    i = 0
+    while i < n {
+      let c = b[i].to_int() & 0xFF
+      if c >= 65 && c <= 90 {
+        sb.write_byte((c + 32).to_byte())
+      } else {
+        sb.write_byte(b[i])
+      }
+      i = i + 1
+    }
+    return sb.to_string()
+  }
+
+  // Decode UTF-8 into scalar values (`>= 0`) or raw invalid bytes (`-(byte + 1)`).
+  let cps : Array[Int] = []
+  i = 0
+  while i < n {
+    let b0 = b[i].to_int() & 0xFF
+    if b0 < 0x80 {
+      cps.push(b0)
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n {
+      let b1 = b[i + 1].to_int() & 0xFF
+      cps.push(((b0 & 0x1F) << 6) | (b1 & 0x3F))
+      i = i + 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n {
+      let b1 = b[i + 1].to_int() & 0xFF
+      let b2 = b[i + 2].to_int() & 0xFF
+      cps.push(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
+      i = i + 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n {
+      let b1 = b[i + 1].to_int() & 0xFF
+      let b2 = b[i + 2].to_int() & 0xFF
+      let b3 = b[i + 3].to_int() & 0xFF
+      cps.push(((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F))
+      i = i + 4
+    } else {
+      cps.push(-(b0 + 1))
+      i = i + 1
+    }
+  }
+
+  let sb = StringBuilder::new()
+  let count = cps.length()
+  let mut idx = 0
+  while idx < count {
+    let cp = cps[idx]
+    if cp < 0 {
+      sb.write_byte((-(cp + 1)).to_byte())
+    } else if cp == 0x0130 {
+      sb.write_byte(105.to_byte())
+      push_utf8_cp_ff(sb, 0x0307)
+    } else if cp == 0x03A3 {
+      // Unicode SpecialCasing Final_Sigma: before Cased (across Case_Ignorable) and not before Cased after.
+      let mut before_cased = false
+      let mut bi = idx - 1
+      while bi >= 0 {
+        let bcp = cps[bi]
+        if bcp >= 0 && unicode_in_ranges(UNICODE_CASE_IGNORABLE_RANGES, bcp) {
+          bi = bi - 1
+          continue
+        }
+        before_cased = bcp >= 0 && unicode_in_ranges(UNICODE_CASED_RANGES, bcp)
+        break
+      }
+      let mut after_cased = false
+      let mut fi = idx + 1
+      while fi < count {
+        let fcp = cps[fi]
+        if fcp >= 0 && unicode_in_ranges(UNICODE_CASE_IGNORABLE_RANGES, fcp) {
+          fi = fi + 1
+          continue
+        }
+        after_cased = fcp >= 0 && unicode_in_ranges(UNICODE_CASED_RANGES, fcp)
+        break
+      }
+      push_utf8_cp_ff(sb, if before_cased && !after_cased { 0x03C2 } else { 0x03C3 })
+    } else {
+      push_utf8_cp_ff(sb, unicode_lower_cp(cp))
+    }
+    idx = idx + 1
+  }
+  sb.to_string()
+}
+
+/// Validate `find_files` parameters 1:1 with `find-files.ts:parseParams`.
+pub fn parse_find_files_params(params : json::JsonValue) -> Result[FindFilesParams, String] {
+  let mut query = ""
+  match json_get_field(params, "query") {
+    None => ()
+    Some(json::JsonValue::JNull) => ()
+    Some(json::JsonValue::JStr(raw)) => {
+      if raw.contains("\u{0}") {
+        return Err("query must not contain NUL bytes")
+      }
+      query = ecma_trim(raw)
+      if query.to_bytes().length() > FIND_FILES_MAX_QUERY_BYTES {
+        return Err("query exceeds " + FIND_FILES_MAX_QUERY_BYTES.to_string() + " bytes")
+      }
+    }
+    Some(_) => return Err("query must be a string")
+  }
+  let mut kind = "any"
+  match json_get_field(params, "kind") {
+    None => ()
+    Some(json::JsonValue::JNull) => ()
+    Some(json::JsonValue::JStr(s)) => {
+      if s != "" {
+        if !is_valid_find_files_kind(s) {
+          return Err("kind must be one of: any, image, document, screenshot, video, audio")
+        }
+        kind = s
+      }
+    }
+    Some(_) => return Err("kind must be one of: any, image, document, screenshot, video, audio")
+  }
+  let recent_hours = find_files_int_in_range(params, "recent_hours", 1, FIND_FILES_MAX_RECENT_HOURS)?
+  let limit = match find_files_int_in_range(params, "limit", 1, FIND_FILES_MAX_LIMIT)? {
+    Some(v) => v
+    None => FIND_FILES_DEFAULT_LIMIT
+  }
+  Ok(FindFilesParams::{
+    query: query,
+    kind: kind,
+    recent_hours: recent_hours,
+    limit: limit,
+  })
+}
+
+/// Escape a literal for a Spotlight double-quoted wildcard value to prevent predicate injection.
+/// Mirrors `find-files.ts:escapeSpotlightLiteral`.
+pub fn escape_spotlight_literal(raw : String) -> String {
+  let b = raw.to_bytes()
+  let n = b.length()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int() & 0xFF
+    if c < 32 || c == 127 {
+      sb.write_byte(32.to_byte())
+    } else if c == 92 || c == 34 || c == 42 || c == 63 {
+      // '\', '"', '*', '?'
+      sb.write_byte(92.to_byte())
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn find_files_image_exts() -> Array[String] {
+  ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tiff", "tif", "svg", "avif"]
+}
+
+fn find_files_doc_exts() -> Array[String] {
+  [
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "markdown", "rtf", "csv",
+    "pages", "numbers", "key", "epub", "odt", "ods", "odp",
+  ]
+}
+
+fn find_files_video_exts() -> Array[String] {
+  ["mp4", "mov", "m4v", "mkv", "webm", "avi", "flv", "wmv"]
+}
+
+fn find_files_audio_exts() -> Array[String] {
+  ["mp3", "m4a", "wav", "aac", "flac", "ogg", "opus", "aiff"]
+}
+
+fn str_in_list(s : String, list : Array[String]) -> Bool {
+  for item in list {
+    if item == s {
+      return true
+    }
+  }
+  false
+}
+
+fn spotlight_ext_clause(exts : Array[String]) -> String {
+  let parts : Array[String] = []
+  for ext in exts {
+    parts.push("kMDItemFSName == \"*." + ext + "\"c")
+  }
+  "(" + parts.join(" || ") + ")"
+}
+
+fn spotlight_kind_predicate(kind : String) -> String {
+  if kind == "image" {
+    spotlight_ext_clause(find_files_image_exts())
+  } else if kind == "screenshot" {
+    "(" +
+    spotlight_ext_clause(find_files_image_exts()) +
+    " && (kMDItemIsScreenCapture == 1 || kMDItemFSName == \"*screenshot*\"cd || kMDItemFSName == \"*screen shot*\"cd || kMDItemFSName == \"*截屏*\"cd || kMDItemDisplayName == \"*截屏*\"cd || kMDItemFSName == \"*屏幕快照*\"cd || kMDItemDisplayName == \"*屏幕快照*\"cd))"
+  } else if kind == "document" {
+    spotlight_ext_clause(find_files_doc_exts())
+  } else if kind == "video" {
+    spotlight_ext_clause(find_files_video_exts())
+  } else if kind == "audio" {
+    spotlight_ext_clause(find_files_audio_exts())
+  } else {
+    ""
+  }
+}
+
+/// Build `/usr/bin/mdfind` arguments 1:1 with `find-files.ts:buildSpotlightArgs`.
+pub fn build_spotlight_args(
+  home_dir : String,
+  query : String,
+  kind : String,
+  recent_hours : Option[Int],
+) -> Array[String] {
+  let clauses : Array[String] = ["kMDItemContentTypeTree != \"public.folder\""]
+  if query != "" {
+    let escaped = escape_spotlight_literal(query)
+    clauses.push("(kMDItemFSName == \"*" + escaped + "*\"cd || kMDItemDisplayName == \"*" + escaped + "*\"cd)")
+  }
+  if kind != "any" {
+    let pred = spotlight_kind_predicate(kind)
+    if pred != "" {
+      clauses.push(pred)
+    }
+  }
+  match recent_hours {
+    Some(h) => {
+      let secs = h.to_int64() * 3600L
+      clauses.push("kMDItemFSContentChangeDate >= $time.now(-" + secs.to_string() + ")")
+    }
+    None => {
+      if query == "" && kind == "any" {
+        clauses.push(
+          "kMDItemFSContentChangeDate >= $time.now(-" + FIND_FILES_DEFAULT_RECENT_DAYS_SECONDS.to_string() + ")",
+        )
+      }
+    }
+  }
+  ["-onlyin", home_dir, "-attr", "kMDItemFSContentChangeDate", clauses.join(" && ")]
+}
+
+fn find_last_substring(haystack : String, needle : String) -> Int {
+  let hlen = haystack.length()
+  let nlen = needle.length()
+  if nlen == 0 {
+    return hlen
+  }
+  if nlen > hlen {
+    return -1
+  }
+  let mut i = hlen - nlen
+  while i >= 0 {
+    let mut j = 0
+    let mut matched = true
+    while j < nlen {
+      if haystack.code_unit_at(i + j) != needle.code_unit_at(j) {
+        matched = false
+        break
+      }
+      j = j + 1
+    }
+    if matched {
+      return i
+    }
+    i = i - 1
+  }
+  -1
+}
+
+fn parse_fixed_digits(s : String, start : Int, count : Int) -> Option[Int] {
+  if start < 0 || start + count > s.length() {
+    return None
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < count {
+    let c = s.code_unit_at(start + i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  Some(v)
+}
+
+fn is_leap_year(year : Int) -> Bool {
+  (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year : Int, month : Int) -> Int {
+  if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+    31
+  } else if month == 4 || month == 6 || month == 9 || month == 11 {
+    30
+  } else if month == 2 {
+    if is_leap_year(year) { 29 } else { 28 }
+  } else {
+    0
+  }
+}
+
+/// Convert civil date (proleptic Gregorian) to days since 1970-01-01 (Howard Hinnant algorithm).
+fn days_from_civil(year : Int, month : Int, day : Int) -> Int64 {
+  let y = (if month <= 2 { year - 1 } else { year }).to_int64()
+  let era = (if y >= 0L { y } else { y - 399L }) / 400L
+  let yoe = y - era * 400L
+  let m = month.to_int64()
+  let d = day.to_int64()
+  let doy = (153L * (if m > 2L { m - 3L } else { m + 9L }) + 2L) / 5L + d - 1L
+  let doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+  era * 146097L + doe - 719468L
+}
+
+/// Parse Spotlight / ISO-8601 timestamp (`YYYY-MM-DD HH:MM:SS +0000` or `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`).
+pub fn parse_spotlight_date_ms(raw : String) -> Option[Int64] {
+  let s = raw.trim()
+  if s == "" || s == "(null)" || s.length() < 19 {
+    return None
+  }
+  let year = parse_fixed_digits(s, 0, 4)?
+  if s.code_unit_at(4) != 45 {
+    return None
+  }
+  let month = parse_fixed_digits(s, 5, 2)?
+  if s.code_unit_at(7) != 45 {
+    return None
+  }
+  let day = parse_fixed_digits(s, 8, 2)?
+  let sep = s.code_unit_at(10)
+  if sep != 32 && sep != 84 && sep != 116 {
+    // ' ', 'T', 't'
+    return None
+  }
+  let hour = parse_fixed_digits(s, 11, 2)?
+  if s.code_unit_at(13) != 58 {
+    return None
+  }
+  let minute = parse_fixed_digits(s, 14, 2)?
+  if s.code_unit_at(16) != 58 {
+    return None
+  }
+  let second = parse_fixed_digits(s, 17, 2)?
+  let dim = days_in_month(year, month)
+  if dim == 0 || day < 1 || day > dim || hour > 23 || minute > 59 || second > 59 {
+    return None
+  }
+  let mut idx = 19
+  let mut ms = 0L
+  if idx < s.length() && s.code_unit_at(idx) == 46 {
+    // fractional seconds
+    idx = idx + 1
+    let mut digits = 0
+    let mut frac = 0
+    while idx < s.length() {
+      let c = s.code_unit_at(idx)
+      if c >= 48 && c <= 57 {
+        if digits < 3 {
+          frac = frac * 10 + (c - 48)
+        }
+        digits = digits + 1
+        idx = idx + 1
+      } else {
+        break
+      }
+    }
+    if digits == 0 {
+      return None
+    }
+    while digits < 3 {
+      frac = frac * 10
+      digits = digits + 1
+    }
+    ms = frac.to_int64()
+  }
+  while idx < s.length() && s.code_unit_at(idx) == 32 {
+    idx = idx + 1
+  }
+  let mut offset_ms = 0L
+  if idx < s.length() {
+    let tz = s.code_unit_at(idx)
+    if tz == 90 || tz == 122 {
+      // 'Z' or 'z'
+      idx = idx + 1
+    } else if tz == 43 || tz == 45 {
+      let sign = if tz == 45 { -1L } else { 1L }
+      idx = idx + 1
+      let oh = parse_fixed_digits(s, idx, 2)?
+      idx = idx + 2
+      if idx < s.length() && s.code_unit_at(idx) == 58 {
+        idx = idx + 1
+      }
+      let om = parse_fixed_digits(s, idx, 2)?
+      idx = idx + 2
+      if oh > 23 || om > 59 {
+        return None
+      }
+      offset_ms = sign * (oh.to_int64() * 60L + om.to_int64()) * 60000L
+    } else {
+      return None
+    }
+  }
+  if idx != s.length() {
+    return None
+  }
+  let days = days_from_civil(year, month, day)
+  let total_secs = days * 86400L + hour.to_int64() * 3600L + minute.to_int64() * 60L + second.to_int64()
+  Some(total_secs * 1000L + ms - offset_ms)
+}
+
+fn parse_spotlight_line(line : String) -> Option[SpotlightLine] {
+  let idx = find_last_substring(line, FIND_FILES_ATTR_SEP)
+  if idx < 0 {
+    let trimmed = line.trim()
+    if trimmed == "" {
+      return None
+    }
+    return Some(SpotlightLine::{ path: trimmed, changed_ms: 0L })
+  }
+  let raw_path = line.slice(0, idx).trim()
+  if raw_path == "" {
+    return None
+  }
+  let raw_date = line.slice(idx + FIND_FILES_ATTR_SEP.length(), line.length()).trim()
+  let changed_ms = match parse_spotlight_date_ms(raw_date) {
+    Some(v) => v
+    None => 0L
+  }
+  Some(SpotlightLine::{ path: raw_path, changed_ms: changed_ms })
+}
+
+pub fn find_files_normalized_ext(name : String) -> String {
+  let n = name.length()
+  let mut dot = -1
+  let mut i = n - 1
+  while i >= 0 {
+    if name.code_unit_at(i) == 46 {
+      dot = i
+      break
+    }
+    i = i - 1
+  }
+  if dot <= 0 || dot == n - 1 {
+    return ""
+  }
+  ascii_lower(name.slice(dot + 1, n))
+}
+
+fn is_screenshot_filename(name : String) -> Bool {
+  let low = ascii_lower(name)
+  low.contains("screenshot") ||
+  low.contains("screen shot") ||
+  name.contains("截屏") ||
+  name.contains("屏幕快照")
+}
+
+pub fn classify_find_files_kind(name : String, ext : String, filter : String) -> String {
+  if str_in_list(ext, find_files_image_exts()) {
+    if filter == "screenshot" || is_screenshot_filename(name) {
+      "screenshot"
+    } else {
+      "image"
+    }
+  } else if str_in_list(ext, find_files_doc_exts()) {
+    "document"
+  } else if str_in_list(ext, find_files_video_exts()) {
+    "video"
+  } else if str_in_list(ext, find_files_audio_exts()) {
+    "audio"
+  } else {
+    "other"
+  }
+}
+
+fn matches_find_files_kind(file_kind : String, filter : String) -> Bool {
+  filter == "any" ||
+  (if filter == "image" {
+    file_kind == "image" || file_kind == "screenshot"
+  } else {
+    file_kind == filter
+  })
+}
+
+fn is_excluded_segment(part : String) -> Bool {
+  part.starts_with(".") ||
+  part == ".git" ||
+  part == "node_modules" ||
+  part == "DerivedData" ||
+  part == "tmp"
+}
+
+fn is_temp_extension(ext : String) -> Bool {
+  ext == "crdownload" || ext == "part" || ext == "download" || ext == "tmp"
+}
+
+/// Filter a Spotlight candidate path against `home_dir` 1:1 with `find-files.ts:isAllowedCandidate`.
+pub fn is_allowed_find_files_candidate(home_dir : String, raw_path : String) -> Option[String] {
+  let nh = normalize_posix_path(home_dir)
+  let resolved = normalize_posix_path(raw_path)
+  if resolved == nh {
+    return None
+  }
+  let rel = match relative_if_inside_for_platform(nh, resolved, false) {
+    Some(r) if r != "" => r
+    _ => return None
+  }
+  let parts = split_segments_for_platform(rel, false)
+  if parts.length() == 0 {
+    return None
+  }
+  if parts[0] == "Library" {
+    let allowed_lib = parts.length() >= 2 && (parts[1] == "Mobile Documents" || parts[1] == "CloudStorage")
+    if !allowed_lib {
+      return None
+    }
+  }
+  for part in parts {
+    if is_excluded_segment(part) {
+      return None
+    }
+  }
+  let last_name = parts[parts.length() - 1]
+  if is_temp_extension(find_files_normalized_ext(last_name)) {
+    return None
+  }
+  Some(resolved)
+}
+
+pub fn find_files_relevance_score(name : String, query : String) -> Int {
+  if query == "" {
+    return 0
+  }
+  let n = unicode_lower(name)
+  let q = unicode_lower(query)
+  if n == q {
+    3
+  } else if n.starts_with(q) {
+    2
+  } else if n.contains(q) {
+    1
+  } else {
+    0
+  }
+}
+
+fn sort_matched_candidates(items : Array[MatchedCandidate]) -> Unit {
+  // Stable insertion/merge-style sort: relevance desc, changed_ms desc.
+  let n = items.length()
+  let mut i = 1
+  while i < n {
+    let key = items[i]
+    let mut j = i - 1
+    while j >= 0 {
+      let cur = items[j]
+      let should_move = key.score > cur.score || (key.score == cur.score && key.changed_ms > cur.changed_ms)
+      if !should_move {
+        break
+      }
+      items[j + 1] = cur
+      j = j - 1
+    }
+    items[j + 1] = key
+    i = i + 1
+  }
+}
+
+fn sort_find_file_entries(entries : Array[FindFileEntry]) -> Unit {
+  // Relevance desc, modified_at_ms desc, path asc.
+  let n = entries.length()
+  let mut i = 1
+  while i < n {
+    let key = entries[i]
+    let mut j = i - 1
+    while j >= 0 {
+      let cur = entries[j]
+      let should_move = key.score > cur.score ||
+      (key.score == cur.score &&
+        (key.modified_at_ms > cur.modified_at_ms ||
+          (key.modified_at_ms == cur.modified_at_ms && key.path < cur.path)))
+      if !should_move {
+        break
+      }
+      entries[j + 1] = cur
+      j = j - 1
+    }
+    entries[j + 1] = key
+    i = i + 1
+  }
+}
+
+fn build_find_files_result_json(
+  entries : Array[FindFileEntry],
+  limit : Int,
+  truncated : Bool,
+  timed_out : Bool,
+  source : String,
+  note : Option[String],
+) -> json::JsonValue {
+  let count = if entries.length() > limit { limit } else { entries.length() }
+  let arr : Array[json::JsonValue] = []
+  let mut i = 0
+  while i < count {
+    let e = entries[i]
+    arr.push(
+      json::JsonValue::JObj([
+        json::field("path", json::JsonValue::JStr(e.path)),
+        json::field("name", json::JsonValue::JStr(e.name)),
+        json::field("size_bytes", json::JsonValue::JInt(e.size_bytes)),
+        json::field("modified_at_ms", json::JsonValue::JInt(e.modified_at_ms)),
+        json::field("ext", json::JsonValue::JStr(e.ext)),
+        json::field("kind", json::JsonValue::JStr(e.kind)),
+      ]),
+    )
+    i = i + 1
+  }
+  let fields : Array[json::JsonField] = [
+    json::field("ok", json::JsonValue::JBool(true)),
+    json::field("files", json::JsonValue::JArr(arr)),
+    json::field("truncated", json::JsonValue::JBool(truncated)),
+    json::field("timed_out", json::JsonValue::JBool(timed_out)),
+    json::field("source", json::JsonValue::JStr(source)),
+  ]
+  match note {
+    Some(msg) => fields.push(json::field("note", json::JsonValue::JStr(msg)))
+    None => ()
+  }
+  json::JsonValue::JObj(fields)
+}
+
+struct SpotlightCapture {
+  text : String
+  overflow : Bool
+}
+
+fn drain_spotlight_stdout(
+  w : World,
+  child : proc::Child,
+  cancel : AtomicInt,
+  max_bytes : Int,
+) -> SpotlightCapture {
+  let sb = StringBuilder::new()
+  let mut total = 0
+  let mut overflow = false
+  while cancel.load() == 0 {
+    match proc::child_read_stdout_timeout(w, child, 65536, 50) {
+      Ok(proc::ReadChunk::Data(chunk)) => {
+        let rem = max_bytes - total
+        if chunk.length() <= rem {
+          sb.write_bytes(chunk)
+          total = total + chunk.length()
+        } else {
+          if rem > 0 {
+            sb.write_bytes(chunk.slice(0, rem))
+            total = max_bytes
+          }
+          overflow = true
+          break
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => break
+      Err(_) => break
+    }
+  }
+  SpotlightCapture::{
+    text: station_fs_ops::lossy(sb.to_string().to_bytes()),
+    overflow: overflow,
+  }
+}
+
+fn drain_bounded_stderr(w : World, child : proc::Child, cancel : AtomicInt, max_bytes : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut total = 0
+  while cancel.load() == 0 {
+    match proc::child_read_stderr_timeout(w, child, 4096, 50) {
+      Ok(proc::ReadChunk::Data(chunk)) => {
+        let rem = max_bytes - total
+        if rem > 0 {
+          if chunk.length() <= rem {
+            sb.write_bytes(chunk)
+            total = total + chunk.length()
+          } else {
+            sb.write_bytes(chunk.slice(0, rem))
+            total = max_bytes
+          }
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => break
+      Err(_) => break
+    }
+  }
+  station_fs_ops::lossy(sb.to_string().to_bytes())
+}
+
+fn run_spotlight_mdfind(
+  w : World,
+  args : Array[String],
+  deadline_ms : Int64,
+  stop : AtomicInt,
+) -> Result[SpotlightRunResult, String] {
+  let argv : Array[String] = ["/usr/bin/mdfind"]
+  for a in args {
+    argv.push(a)
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    clear_env: false,
+    new_process_group: true,
+    kill_group_on_reap: true,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => return Err(spawn_io_error_message(e, "/usr/bin/mdfind"))
+  }
+
+  let cancel = AtomicInt::new(0)
+  let out_ch : Channel[SpotlightCapture] = Channel::new(1)
+  let err_ch : Channel[String] = Channel::new(1)
+
+  let w_out = w
+  let c_out = child
+  let cancel_out = cancel
+  let ch_out = out_ch
+  let out_job = fn() {
+    let cap = drain_spotlight_stdout(w_out, c_out, cancel_out, FIND_FILES_SPOTLIGHT_MAX_BUFFER_BYTES)
+    let _ = ch_out.send(cap)
+  }
+  let out_th = match thread::start(move out_job) {
+    Ok(th) => th
+    Err(e) => {
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      proc::child_close(w, child)
+      return Err("find_files: spawn mdfind stdout reader failed: " + e.to_string())
+    }
+  }
+
+  let w_err = w
+  let c_err = child
+  let cancel_err = cancel
+  let ch_err = err_ch
+  let err_job = fn() {
+    let text = drain_bounded_stderr(w_err, c_err, cancel_err, 8192)
+    let _ = ch_err.send(text)
+  }
+  let err_th = match thread::start(move err_job) {
+    Ok(th) => th
+    Err(e) => {
+      cancel.store(1)
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      out_th.join()
+      proc::child_close(w, child)
+      return Err("find_files: spawn mdfind stderr reader failed: " + e.to_string())
+    }
+  }
+
+  let mut exit_status : Option[proc::ExitStatus] = None
+  let mut stdout_cap : Option[SpotlightCapture] = None
+  let mut stderr_cap : Option[String] = None
+  let mut timed_out = false
+  let mut max_buf_hit = false
+
+  while exit_status.is_none() || stdout_cap.is_none() || stderr_cap.is_none() {
+    if stdout_cap.is_none() {
+      match out_ch.recv_timeout(0L) {
+        Ok(Some(cap)) => {
+          stdout_cap = Some(cap)
+          if cap.overflow {
+            max_buf_hit = true
+            break
+          }
+        }
+        Ok(None) => stdout_cap = Some(SpotlightCapture::{ text: "", overflow: false })
+        Err(_) => ()
+      }
+    }
+    if stderr_cap.is_none() {
+      match err_ch.recv_timeout(0L) {
+        Ok(Some(txt)) => stderr_cap = Some(txt)
+        Ok(None) => stderr_cap = Some("")
+        Err(_) => ()
+      }
+    }
+    if exit_status.is_some() && stdout_cap.is_some() && stderr_cap.is_some() {
+      break
+    }
+    let now = proc::monotonic_ms(w)
+    if stop.load() != 0 || now >= deadline_ms {
+      timed_out = true
+      break
+    }
+    let left = deadline_ms - now
+    let slice_ms = if left > 25L { 25 } else { left.to_int() }
+    if exit_status.is_none() {
+      match proc::child_wait_timeout(w, child, slice_ms) {
+        Ok(Some(st)) => exit_status = Some(st)
+        Ok(None) => ()
+        Err(_) => exit_status = Some(proc::ExitStatus::Exited(-1))
+      }
+    } else if stdout_cap.is_none() {
+      match out_ch.recv_timeout(slice_ms.to_int64()) {
+        Ok(Some(cap)) => {
+          stdout_cap = Some(cap)
+          if cap.overflow {
+            max_buf_hit = true
+            break
+          }
+        }
+        Ok(None) => stdout_cap = Some(SpotlightCapture::{ text: "", overflow: false })
+        Err(_) => ()
+      }
+    } else if stderr_cap.is_none() {
+      match err_ch.recv_timeout(slice_ms.to_int64()) {
+        Ok(Some(txt)) => stderr_cap = Some(txt)
+        Ok(None) => stderr_cap = Some("")
+        Err(_) => ()
+      }
+    }
+  }
+
+  if max_buf_hit {
+    cancel.store(1)
+    kill_child_tree_force(w, child)
+    let _ = proc::child_wait_timeout(w, child, 2000)
+    out_th.join()
+    err_th.join()
+    proc::child_close(w, child)
+    let txt = match stdout_cap {
+      Some(c) => c.text
+      None => ""
+    }
+    return Ok(SpotlightRunResult::{ stdout: txt, truncated: true, timed_out: false })
+  }
+
+  if timed_out {
+    cancel.store(1)
+    kill_child_tree_force(w, child)
+    let _ = proc::child_wait_timeout(w, child, 2000)
+    out_th.join()
+    err_th.join()
+    proc::child_close(w, child)
+    return Ok(SpotlightRunResult::{ stdout: "", truncated: true, timed_out: true })
+  }
+
+  out_th.join()
+  err_th.join()
+  proc::child_close(w, child)
+
+  let cap = match stdout_cap {
+    Some(c) => c
+    None => SpotlightCapture::{ text: "", overflow: false }
+  }
+  let err_txt = match stderr_cap {
+    Some(t) => t.trim()
+    None => ""
+  }
+  match exit_status {
+    Some(proc::ExitStatus::Exited(0)) => Ok(SpotlightRunResult::{ stdout: cap.text, truncated: false, timed_out: false })
+    Some(proc::ExitStatus::Exited(code)) => {
+      if err_txt != "" {
+        Err("mdfind failed (exit " + code.to_string() + "): " + err_txt)
+      } else {
+        Err("mdfind failed with exit code " + code.to_string())
+      }
+    }
+    Some(proc::ExitStatus::Signaled(sig)) => Err("mdfind killed by signal " + sig.to_string())
+    None => Err("mdfind exited unexpectedly")
+  }
+}
+
+fn default_stat_find_file(w : World, path : String) -> Option[FindFilesStat] {
+  let info = match fs::lstat(w, path) {
+    Ok(m) => m
+    Err(_) => return None
+  }
+  if info.kind == fs::FileKind::Symlink {
+    return Some(FindFilesStat::{
+      is_file: false,
+      is_symlink: true,
+      size: info.size,
+      mtime_ms: info.mtime_ms,
+      real_path: None,
+    })
+  }
+  if info.kind != fs::FileKind::File {
+    return Some(FindFilesStat::{
+      is_file: false,
+      is_symlink: false,
+      size: info.size,
+      mtime_ms: info.mtime_ms,
+      real_path: None,
+    })
+  }
+  let real = match station_fs_ops::node_realpath(w, path) {
+    Ok(r) => r
+    Err(_) => return None
+  }
+  Some(FindFilesStat::{
+    is_file: true,
+    is_symlink: false,
+    size: info.size,
+    mtime_ms: info.mtime_ms,
+    real_path: Some(real),
+  })
+}
+
+/// Bounded-wait batch stat runner (`find-files.ts:140-146,229-235`): executes a batch of up to
+/// `FIND_FILES_STAT_CONCURRENCY` candidates on a worker thread and races completion against
+/// `deadline_ms` and `stop`. On timeout, detaches the stalled worker and returns `None` immediately
+/// so a hung OS `lstat`/`realpath` never blocks past the request deadline.
+fn stat_find_files_batch_bounded(
+  w : World,
+  paths : Array[String],
+  deadline_ms : Int64,
+  stop : AtomicInt,
+) -> Option[Array[Option[FindFilesStat]]] {
+  if stop.load() != 0 || proc::monotonic_ms(w) >= deadline_ms {
+    return None
+  }
+  let paths_imm = paths.to_imm()
+  let res_ch : Channel[ImmArray[Option[FindFilesStat]]] = Channel::new(1)
+  let cancel = AtomicInt::new(0)
+  let w_c = w
+  let ch_c = res_ch
+  let cancel_c = cancel
+  let stop_c = stop
+  let stat_job = fn() {
+    let out : Array[Option[FindFilesStat]] = []
+    for p in paths_imm {
+      if cancel_c.load() != 0 || stop_c.load() != 0 {
+        return
+      }
+      out.push(default_stat_find_file(w_c, p))
+    }
+    if cancel_c.load() == 0 && stop_c.load() == 0 {
+      let _ = ch_c.send(out.to_imm())
+    }
+  }
+  let th = match thread::start(move stat_job) {
+    Ok(t) => t
+    Err(_) => {
+      // Fallback to synchronous stat with deadline check before and after each file.
+      let out : Array[Option[FindFilesStat]] = []
+      for p in paths {
+        if stop.load() != 0 || proc::monotonic_ms(w) >= deadline_ms {
+          return None
+        }
+        let info = default_stat_find_file(w, p)
+        if stop.load() != 0 || proc::monotonic_ms(w) >= deadline_ms {
+          return None
+        }
+        out.push(info)
+      }
+      return Some(out)
+    }
+  }
+
+  while true {
+    let now = proc::monotonic_ms(w)
+    if stop.load() != 0 || now >= deadline_ms {
+      cancel.store(1)
+      th.detach()
+      return None
+    }
+    let left = deadline_ms - now
+    let slice_ms = if left > 25L { 25L } else { left }
+    match res_ch.recv_timeout(slice_ms) {
+      Ok(Some(batch_res)) => {
+        th.join()
+        if stop.load() != 0 || proc::monotonic_ms(w) >= deadline_ms {
+          return None
+        }
+        let out : Array[Option[FindFilesStat]] = []
+        for item in batch_res {
+          out.push(item)
+        }
+        return Some(out)
+      }
+      Ok(None) => {
+        th.join()
+        return None
+      }
+      Err(_) => ()
+    }
+  }
+  None
+}
+
+/// Core `find_files` pipeline with batch-level stat racing (`stat_batch` returns `None` on timeout).
+pub fn execute_find_files_with_stat_batch(
+  params : json::JsonValue,
+  platform_name : String,
+  home_dir : String,
+  now_ms : () -> Int64,
+  run_spotlight : (Array[String]) -> Result[SpotlightRunResult, String],
+  stat_batch : (Array[String]) -> Option[Array[Option[FindFilesStat]]],
+) -> Result[json::JsonValue, String] {
+  let parsed = parse_find_files_params(params)?
+  if platform_name != "darwin" {
+    return Ok(
+      build_find_files_result_json(
+        [],
+        parsed.limit,
+        false,
+        false,
+        "unsupported",
+        Some("fast metadata file search is not supported on " + platform_name),
+      ),
+    )
+  }
+
+  let norm_home = normalize_posix_path(home_dir)
+  let args = build_spotlight_args(norm_home, parsed.query, parsed.kind, parsed.recent_hours)
+  let run = run_spotlight(args)?
+  if run.timed_out {
+    return Ok(build_find_files_result_json([], parsed.limit, true, true, "spotlight", None))
+  }
+
+  let mut truncated = run.truncated
+  let stdout = if run.truncated {
+    let last_nl = find_last_substring(run.stdout, "\n")
+    if last_nl >= 0 {
+      run.stdout.slice(0, last_nl + 1)
+    } else {
+      ""
+    }
+  } else {
+    run.stdout
+  }
+
+  let seen : Map[String, Bool] = Map::new()
+  let matched : Array[MatchedCandidate] = []
+  for line in stdout.split("\n") {
+    let sl = match parse_spotlight_line(line) {
+      Some(v) => v
+      None => continue
+    }
+    let allowed = match is_allowed_find_files_candidate(norm_home, sl.path) {
+      Some(p) => p
+      None => continue
+    }
+    if seen.get(allowed) is Some(true) {
+      continue
+    }
+    seen.set(allowed, true)
+    let name = basename_for_platform(allowed, false)
+    let ext = find_files_normalized_ext(name)
+    let file_kind = classify_find_files_kind(name, ext, parsed.kind)
+    if !matches_find_files_kind(file_kind, parsed.kind) {
+      continue
+    }
+    matched.push(
+      MatchedCandidate::{
+        path: allowed,
+        name: name,
+        ext: ext,
+        file_kind: file_kind,
+        changed_ms: sl.changed_ms,
+        score: find_files_relevance_score(name, parsed.query),
+      },
+    )
+  }
+
+  sort_matched_candidates(matched)
+  if matched.length() > FIND_FILES_MAX_STAT_CANDIDATES {
+    truncated = true
+  }
+  let stat_count = if matched.length() > FIND_FILES_MAX_STAT_CANDIDATES {
+    FIND_FILES_MAX_STAT_CANDIDATES
+  } else {
+    matched.length()
+  }
+
+  let cutoff_ms : Option[Int64] = match parsed.recent_hours {
+    Some(h) => Some(now_ms() - h.to_int64() * 3600000L)
+    None => None
+  }
+  let mut timed_out = false
+  let entries : Array[FindFileEntry] = []
+  let mut i = 0
+  while i < stat_count {
+    let batch_end = if i + FIND_FILES_STAT_CONCURRENCY < stat_count {
+      i + FIND_FILES_STAT_CONCURRENCY
+    } else {
+      stat_count
+    }
+    let batch_paths : Array[String] = []
+    let mut k = i
+    while k < batch_end {
+      batch_paths.push(matched[k].path)
+      k = k + 1
+    }
+    let batch_infos = match stat_batch(batch_paths) {
+      None => {
+        timed_out = true
+        truncated = true
+        break
+      }
+      Some(res) => res
+    }
+    let mut j = 0
+    while j < batch_infos.length() && i + j < batch_end {
+      let item = matched[i + j]
+      match batch_infos[j] {
+        None => ()
+        Some(info) => {
+          if !info.is_symlink && info.is_file {
+            let real_ok = match info.real_path {
+              Some(rp) => path_inside_root_for_platform(norm_home, normalize_posix_path(rp), false)
+              None => true
+            }
+            let time_ok = match cutoff_ms {
+              Some(cut) => info.mtime_ms >= cut
+              None => true
+            }
+            if real_ok && time_ok {
+              let safe_size = if info.size < 0L { 0L } else { info.size }
+              entries.push(
+                FindFileEntry::{
+                  path: item.path,
+                  name: item.name,
+                  size_bytes: safe_size,
+                  modified_at_ms: info.mtime_ms,
+                  ext: item.ext,
+                  kind: item.file_kind,
+                  score: item.score,
+                },
+              )
+            }
+          }
+        }
+      }
+      j = j + 1
+    }
+    i = batch_end
+  }
+
+  sort_find_file_entries(entries)
+  if entries.length() > parsed.limit {
+    truncated = true
+  }
+  Ok(build_find_files_result_json(entries, parsed.limit, truncated, timed_out, "spotlight", None))
+}
+
+/// Core deterministic `find_files` pipeline with injectable dependencies (platform, home dir,
+/// clock, Spotlight runner, and file stat) for 1:1 Node parity and deterministic unit tests.
+pub fn execute_find_files_with_deps(
+  params : json::JsonValue,
+  platform_name : String,
+  home_dir : String,
+  now_ms : () -> Int64,
+  deadline_exceeded : () -> Bool,
+  run_spotlight : (Array[String]) -> Result[SpotlightRunResult, String],
+  stat_file : (String) -> Option[FindFilesStat],
+) -> Result[json::JsonValue, String] {
+  execute_find_files_with_stat_batch(
+    params,
+    platform_name,
+    home_dir,
+    now_ms,
+    run_spotlight,
+    fn(batch_paths) {
+      let out : Array[Option[FindFilesStat]] = []
+      for p in batch_paths {
+        if deadline_exceeded() {
+          return None
+        }
+        let info = stat_file(p)
+        if deadline_exceeded() {
+          return None
+        }
+        out.push(info)
+      }
+      Some(out)
+    },
+  )
+}
+
+/// Resolve the connector's effective home directory from `cfg.instance_env` then process env.
+pub fn resolve_connector_home_dir(w : World, cfg : ConnectorConfig) -> String {
+  let is_win = fs::is_windows()
+  for pair in cfg.instance_env {
+    if pair.0 == "HOME" && pair.1.trim() != "" {
+      return pair.1.trim()
+    }
+    if is_win && ascii_upper(pair.0) == "USERPROFILE" && pair.1.trim() != "" {
+      return pair.1.trim()
+    }
+  }
+  let env_home = lookup_env(w, "HOME").trim()
+  if env_home != "" {
+    return env_home
+  }
+  if is_win {
+    let up = lookup_env(w, "USERPROFILE").trim()
+    if up != "" {
+      return up
+    }
+  }
+  match os::cwd(w) {
+    Ok(c) if c != "" => c
+    _ => "."
+  }
+}
+
+/// Execute `find_files` RPC against the live host OS, bounded by `FIND_FILES_TIMEOUT_MS`
+/// and cancellable via `stop`.
+pub fn execute_find_files_with_stop(
+  w : World,
+  cfg : ConnectorConfig,
+  params : json::JsonValue,
+  stop : AtomicInt,
+) -> Result[json::JsonValue, String] {
+  let plat = node_platform_name()
+  let mut home_dir = resolve_path_raw(w, ".", resolve_connector_home_dir(w, cfg))
+  if plat == "darwin" {
+    match station_fs_ops::node_realpath(w, home_dir) {
+      Ok(real) if real != "" => home_dir = real
+      _ => ()
+    }
+  }
+  let deadline_ms = proc::monotonic_ms(w) + FIND_FILES_TIMEOUT_MS
+  execute_find_files_with_stat_batch(
+    params,
+    plat,
+    home_dir,
+    fn() { clock_now_ms(w) },
+    fn(args) { run_spotlight_mdfind(w, args, deadline_ms, stop) },
+    fn(batch_paths) { stat_find_files_batch_bounded(w, batch_paths, deadline_ms, stop) },
+  )
+}
+
+pub fn execute_find_files(
+  w : World,
+  cfg : ConnectorConfig,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  execute_find_files_with_stop(w, cfg, params, AtomicInt::new(0))
+}

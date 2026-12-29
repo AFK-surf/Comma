@@ -11,6 +11,7 @@ defmodule SalixWeb.Dashboard.MediaSettingsLive do
 
   @labels %{
     "image_config" => "Image generation",
+    "image_ops_config" => "Whiteboard image ops",
     "video_config" => "Video",
     "vision_describer_config" => "Vision describer",
     "analyze_config" => "Analysis"

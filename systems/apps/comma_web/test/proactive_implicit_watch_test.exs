@@ -309,6 +309,74 @@ defmodule CommaWeb.ProactiveImplicitWatchTest do
   end
 
   describe "implicit watch delivery, kill-switch, and Benchmark A lifecycle" do
+    for deferred <- [false, true] do
+      @tag :slice2_r1
+      test "first verified web watch respects a muted repo, deferred=#{deferred}", f do
+        source = %{
+          "tool" => "web.read_pages",
+          "arguments" => %{
+            "urls" => [
+              "https://github.com/example/other",
+              "https://github.com/example/alpha/pull/1"
+            ]
+          }
+        }
+
+        assert {:ok, _} =
+                 ProactiveWatch.source_binding(source, %{"id" => f.workspace.id}, f.user["id"])
+
+        row = insert_watch!(f, "repo-watch", source: source)
+        before = router_inputs(f)
+        now = SystemsClock.system_time(:millisecond)
+
+        mute = fn ->
+          ConversationServer.configure_proactive_scope_rule(
+            f.ctx.group_id,
+            f.home,
+            f.user["id"],
+            "github_repo:example/alpha",
+            "muted",
+            "alpha",
+            "mute",
+            ack: false
+          )
+        end
+
+        if unquote(deferred) do
+          assert {:ok, _} =
+                   ConversationServer.configure_proactive_quiet_window(
+                     f.ctx.group_id,
+                     f.home,
+                     f.user["id"],
+                     %{"from_ms" => now - 1, "until_ms" => now + 60000, "request_id" => "window"}
+                   )
+        else
+          assert {:ok, _} = mute.()
+        end
+
+        assert {:ok, _} =
+                 SalixAgent.Loops.Capabilities.deliver_notification(row, "New revision", "first")
+
+        if unquote(deferred) do
+          import Ecto.Query
+
+          [job] =
+            Comma.Repo.all(
+              from(j in Oban.Job,
+                where:
+                  j.worker == "CommaWeb.ProactiveDeferredDelivery" and
+                    fragment("?->>'group_id' = ?", j.args, ^f.ctx.group_id)
+              )
+            )
+
+          assert {:ok, _} = mute.()
+          assert :ok = CommaWeb.ProactiveDeferredDelivery.perform(job)
+        end
+
+        assert router_inputs(f) == before
+      end
+    end
+
     test "hands off with automatic: true and proactive_handoff: true and respects kill-switch",
          f do
       implicit_row = insert_watch!(f, "hz-housing-watch", implicit: true)
@@ -378,6 +446,41 @@ defmodule CommaWeb.ProactiveImplicitWatchTest do
 
       assert [%{"agent_input" => explicit_input}] = Enum.drop(router_inputs(f), inputs_while_off)
       refute explicit_input[:trusted_origin]["proactive_handoff"] == true
+    end
+
+    @tag :slice2_r2
+    test "a verified Loop handoff can schedule a milestone after notifying", f do
+      row = insert_watch!(f, "milestone", implicit: true)
+
+      assert {:ok, _} =
+               SalixAgent.Loops.Capabilities.deliver_notification(row, "Deadline posted", "wake")
+
+      key = MailInteraction.key("web", "hz-housing:milestone")
+      ctx = CommaWeb.ProactiveTurn.handoff(f.ctx, key)
+
+      assert {:ok, entry} =
+               CommaWeb.Proactive.act(
+                 %{"action" => "notify", "key" => key, "request_id" => "notify"},
+                 ctx
+               )
+
+      at = SystemsClock.system_time(:millisecond) + @day_ms
+
+      args = %{
+        "action" => "snooze",
+        "key" => key,
+        "generation" => entry["generation"],
+        "run_at" => at,
+        "request_id" => "later"
+      }
+
+      user = CommaWeb.ProactiveTurn.owner(f.ctx, f.user["id"], "别推 Monoid 任务了")
+      assert {:error, :proactive_target_required} = CommaWeb.Proactive.act(args, user)
+
+      assert {:ok, %{"state" => "snoozed", "run_at" => ^at, "schedule_id" => schedule}} =
+               CommaWeb.Proactive.act(args, ctx)
+
+      assert is_binary(schedule)
     end
 
     test "renders implicit watches distinctly with expiry in Notebook.md and supports milestone remind + user cancellation",

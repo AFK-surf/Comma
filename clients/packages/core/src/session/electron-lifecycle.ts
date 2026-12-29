@@ -253,7 +253,11 @@ export class ElectronSessionLifecycle extends SessionLifecycle<ElectronAttempt> 
     });
   }
 
-  #reconcile(epoch: number): Effect.Effect<ReconcileResult> {
+  #reconcile(
+    epoch: number,
+    options: { allowReplacementReconcile?: boolean } = {}
+  ): Effect.Effect<ReconcileResult> {
+    const allowReplacementReconcile = options.allowReplacementReconcile ?? true;
     const operation = "reconcile" as const;
     const stale = () => !this.isCurrentEpoch(epoch) || this.closed;
     return Effect.gen({ self: this }, function* () {
@@ -365,19 +369,21 @@ export class ElectronSessionLifecycle extends SessionLifecycle<ElectronAttempt> 
             return this.#problem(operation, probe.code, "reconcile");
           }
           if (probe.kind === "unauthorized") {
-            const removed = yield* Effect.result(
-              this.#ports.change({ kind: "invalidate", active: active.ref })
-            );
-            if (stale()) return this.failure(operation, "conflict");
-            if (Result.isFailure(removed))
-              return this.#problem(
-                operation,
-                "credential_mutation_uncertain",
-                "reconcile"
-              );
-            this.#took(removed.success);
+            // Close the product gate and move to `invalidating` before store I/O so a concurrent
+            // `productUnauthorized` does not advance the epoch and enqueue a second `invalidate`.
             this.#activeRef = null;
-            return { ok: true as const, value: this.publishSignedOut("unauthorized") };
+            this.publishTransient("invalidating");
+            const outcome = yield* this.#invalidateActive(
+              active.ref,
+              stale,
+              "reconcile",
+              allowReplacementReconcile
+            );
+            if (outcome.kind === "stale" || outcome.kind === "conflict")
+              return this.failure(operation, "conflict");
+            if (outcome.kind === "problem")
+              return this.failureOrUnknown(operation, outcome.code);
+            return { ok: true as const, value: outcome.snapshot };
           }
           const projection = probe.value;
           const adopted = yield* Effect.result(
@@ -999,19 +1005,101 @@ export class ElectronSessionLifecycle extends SessionLifecycle<ElectronAttempt> 
             this.publishIndeterminate("credential_mutation_uncertain", "invalidate");
             return;
           }
-          const removed = yield* Effect.result(
-            this.#ports.change({ kind: "invalidate", active: ref })
-          );
-          if (stale()) return;
-          if (Result.isFailure(removed) || !isVault(removed.success)) {
-            this.publishIndeterminate("credential_mutation_uncertain", "invalidate");
-            return;
-          }
-          this.#took(removed.success);
-          this.publishSignedOut("unauthorized");
+          yield* this.#invalidateActive(ref, stale, "invalidate");
         })
       )
     );
+  }
+
+  /**
+   * Clears `ref` from the credential store after a 401. If `change("invalidate")` returns `null` (because the store
+   * already changed underneath), re-reads `vault` once to distinguish an already-cleared store (`signed_out`), a
+   * replacement session (never overwrite; trigger re-reconcile), and an unreadable or still-present credential
+   * (`indeterminate`).
+   */
+  #invalidateActive(
+    ref: CredentialRef,
+    stale: () => boolean,
+    problemOperation: "reconcile" | "invalidate",
+    allowReplacementReconcile = true
+  ): Effect.Effect<
+    | { kind: "stale" }
+    | { kind: "conflict" }
+    | { kind: "problem"; code: ProblemCode }
+    | { kind: "signed_out"; snapshot: SignedOutSessionSnapshot }
+  > {
+    return Effect.gen({ self: this }, function* () {
+      const removed = yield* Effect.result(
+        this.#ports.change({ kind: "invalidate", active: ref })
+      );
+      if (stale()) return { kind: "stale" as const };
+      if (Result.isFailure(removed)) {
+        this.publishIndeterminate("credential_mutation_uncertain", problemOperation);
+        return {
+          kind: "problem" as const,
+          code: "credential_mutation_uncertain" as const,
+        };
+      }
+      if (isVault(removed.success)) {
+        if (removed.success.status !== "readable") {
+          this.publishIndeterminate("credential_mutation_uncertain", problemOperation);
+          return {
+            kind: "problem" as const,
+            code: "credential_mutation_uncertain" as const,
+          };
+        }
+        this.#took(removed.success);
+        this.#activeRef = null;
+        return {
+          kind: "signed_out" as const,
+          snapshot: this.publishSignedOut("unauthorized"),
+        };
+      }
+      const read = yield* Effect.result(this.#ports.vault);
+      if (stale()) return { kind: "stale" as const };
+      if (Result.isSuccess(read) && read.success.status === "readable") {
+        if (read.success.active === null) {
+          this.#took(read.success);
+          this.#activeRef = null;
+          return {
+            kind: "signed_out" as const,
+            snapshot: this.publishSignedOut("unauthorized"),
+          };
+        }
+        if (read.success.active.ref !== ref && allowReplacementReconcile) {
+          const nextEpoch = this.nextEpoch();
+          this.fork(
+            Effect.gen({ self: this }, function* () {
+              const result = yield* this.#reconcile(nextEpoch, {
+                allowReplacementReconcile: false,
+              });
+              if (!result.ok) {
+                yield* this.#fenced(
+                  Effect.sync(() => {
+                    if (
+                      this.isCurrentEpoch(nextEpoch) &&
+                      !this.closed &&
+                      this.current.phase === "invalidating"
+                    ) {
+                      this.publishIndeterminate(
+                        "credential_mutation_uncertain",
+                        problemOperation
+                      );
+                    }
+                  })
+                );
+              }
+            })
+          );
+          return { kind: "conflict" as const };
+        }
+      }
+      this.publishIndeterminate("credential_mutation_uncertain", problemOperation);
+      return {
+        kind: "problem" as const,
+        code: "credential_mutation_uncertain" as const,
+      };
+    });
   }
 
   /** The server answered 409 (another session) to a product request made with `lease`. */
@@ -1558,12 +1646,9 @@ function remoteError(
     code === "apple_provider_unavailable"
   )
     return new RemoteError("provider_unavailable", retryAfterMs);
-  if (
-    code === "google_link_changed" ||
-    code === "apple_link_changed" ||
-    code === "identity_conflict" ||
-    code === "provider_already_linked"
-  )
+  if (code === "identity_conflict" || code === "provider_already_linked")
+    return new RemoteError("provider_already_linked");
+  if (code === "google_link_changed" || code === "apple_link_changed")
     return new RemoteError("conflict");
   if (response.status === 401) return new RemoteError("unauthorized");
   if (response.status === 403) return new RemoteError("account_disabled");

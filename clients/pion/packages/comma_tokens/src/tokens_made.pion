@@ -3171,11 +3171,15 @@ pub let shell_single_page_width : Double = 772.0
 
 ///|
 /// shellLayout `footerHeight`.
-pub let shell_footer_height : Double = 38.0
+pub let shell_footer_height : Double = 34.0
 
 ///|
 /// shellLayout `footerInset`.
-pub let shell_footer_inset : Double = 16.0
+pub let shell_footer_inset : Double = 2.0
+
+///|
+/// shellLayout `spaceBarDrop`.
+pub let shell_space_bar_drop : Double = 5.0
 
 ///|
 /// taskWorkspaceLayout `filterMenuWidth`.
@@ -3438,11 +3442,11 @@ pub let ms_icon_swap : Double = 250.0
 
 ///|
 /// motionDuration (ms) `dialogEnter`.
-pub let ms_dialog_enter : Double = 250.0
+pub let ms_dialog_enter : Double = 180.0
 
 ///|
 /// motionDuration (ms) `dialogExit`.
-pub let ms_dialog_exit : Double = 200.0
+pub let ms_dialog_exit : Double = 130.0
 
 ///|
 /// motionDuration (ms) `imageFilmstrip`.
@@ -3623,6 +3627,10 @@ pub let ms_onboarding_shortcut_beat : Double = 3500.0
 ///|
 /// motionDuration (ms) `onboardingSweep`.
 pub let ms_onboarding_sweep : Double = 1000.0
+
+///|
+/// motionDuration (ms) `onboardingFlash`.
+pub let ms_onboarding_flash : Double = 450.0
 
 ///|
 /// motionDuration (ms) `onboardingExit`.
@@ -3951,6 +3959,74 @@ pub let motion_message_send_height_delay_ms : Double = 0.0
 ///|
 /// motionMessageSend.height `maxOvershootPx`.
 pub let motion_message_send_height_max_overshoot_px : Double = 4.0
+
+///|
+/// motionWidgetGrid `beat`.
+pub let motion_widget_grid_beat : Double = 420.0
+
+///|
+/// motionWidgetGrid `scene`.
+pub let motion_widget_grid_scene : Double = 8.0
+
+///|
+/// motionWidgetGrid `stagger`.
+pub let motion_widget_grid_stagger : Double = 0.25
+
+///|
+/// motionWidgetGrid `dim`.
+pub let motion_widget_grid_dim : Double = 0.5
+
+///|
+/// motionWidgetGrid `small`.
+pub let motion_widget_grid_small : Double = 0.8
+
+///|
+/// motionWidgetGrid `rows`.
+pub let motion_widget_grid_rows : Double = 7.0
+
+///|
+/// motionWidgetCast `gather`.
+pub let motion_widget_cast_gather : Double = 190.0
+
+///|
+/// motionWidgetCast `duration`.
+pub let motion_widget_cast_duration : Double = 700.0
+
+///|
+/// motionWidgetCast `from`.
+pub let motion_widget_cast_from : Double = 0.965
+
+///|
+/// motionWidgetCast `response`.
+pub let motion_widget_cast_response : Double = 300.0
+
+///|
+/// motionWidgetCast `damping`.
+pub let motion_widget_cast_damping : Double = 0.5
+
+///|
+/// motionWidgetGrid.regular `columns`.
+pub let motion_widget_grid_regular_columns : Double = 7.0
+
+///|
+/// motionWidgetGrid.regular `scenes`: each its pens, a pen (path, to, bars).
+pub let motion_widget_grid_regular_scenes : Array[Array[(Array[(Double, Double)], (Double, Double), Array[(Double, Double, Double)])]] = [
+  [([(1.0, 5.0), (1.0, 1.0)], (6.0, 2.0), []), ([(6.0, 4.0), (6.0, 6.0)], (1.0, 3.0), [(2.0, 6.0, 1.0), (3.0, 6.0, 1.0), (4.0, 6.0, 2.0)])],
+  [([(1.0, 3.0), (1.0, 6.0)], (3.0, 1.0), []), ([(6.0, 2.0), (6.0, 1.0)], (4.0, 6.0), [])],
+  [([(3.0, 1.0), (1.0, 1.0)], (6.0, 4.0), [(2.0, 4.0, 1.0), (3.0, 4.0, 2.0), (4.0, 4.0, 1.0)]), ([(4.0, 6.0), (6.0, 6.0)], (1.0, 5.0), [])],
+]
+
+///|
+/// motionWidgetGrid.large `columns`.
+pub let motion_widget_grid_large_columns : Double = 14.0
+
+///|
+/// motionWidgetGrid.large `scenes`: each its pens, a pen (path, to, bars).
+pub let motion_widget_grid_large_scenes : Array[Array[(Array[(Double, Double)], (Double, Double), Array[(Double, Double, Double)])]] = [
+  [([(1.0, 3.0), (1.0, 1.0), (5.0, 1.0)], (1.0, 4.0), []), ([(7.0, 4.0), (6.0, 4.0)], (13.0, 1.0), [(7.0, 4.0, 1.0), (8.0, 4.0, 1.0), (9.0, 4.0, 2.0), (10.0, 4.0, 1.0), (11.0, 4.0, 2.0)]), ([(1.0, 4.0), (1.0, 5.0)], (13.0, 6.0), [])],
+  [([(1.0, 4.0), (1.0, 1.0)], (8.0, 6.0), [(2.0, 6.0, 1.0), (3.0, 6.0, 2.0), (4.0, 6.0, 2.0), (5.0, 6.0, 3.0), (6.0, 6.0, 4.0)]), ([(13.0, 1.0), (9.0, 1.0)], (13.0, 3.0), []), ([(13.0, 6.0), (9.0, 6.0)], (13.0, 4.0), [])],
+  [([(13.0, 3.0), (13.0, 1.0)], (1.0, 3.0), []), ([(8.0, 6.0), (6.0, 6.0)], (1.0, 4.0), []), ([(13.0, 4.0), (13.0, 6.0)], (7.0, 4.0), [])],
+]
 
 ///|
 /// motionRoutineCleared `pieces`.

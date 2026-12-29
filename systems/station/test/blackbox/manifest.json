@@ -1,0 +1,846 @@
+{
+  "schema_version": 1,
+  "baseline_commit": "737be8c378de88af1c37cc291391d6f35731fbf4",
+  "source_reference": "systems/station/src/connector/connector.ts:554-632",
+  "total_methods": 57,
+  "workload_only_count": 8,
+  "methods": [
+    {
+      "method": "exec",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "command": "string (required)", "working_dir?": "string", "timeout?": "int seconds", "env?": "Record<string, string>", "shell?": "'sh' | 'powershell'" },
+      "preconditions": ["authenticated WS connection", "scope != local_file_read", "workspace root dir"],
+      "expected_ok": { "exit_code": "number", "stdout": "string", "stderr": "string", "truncated": "boolean", "status": "'completed' | 'timeout'" },
+      "expected_errors": [
+        { "case": "missing command", "match": "'command' is required" },
+        { "case": "unsupported shell", "match": "'shell' is sh or powershell" },
+        { "case": "read-only scope", "match": "not permitted for a local_file_read station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "read",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "path": "string", "offset?": "int line offset", "limit?": "int line limit" },
+      "preconditions": ["authenticated WS connection", "fixture file in workspace root"],
+      "expected_ok": { "content": "string", "size": "number", "truncated": "boolean" },
+      "expected_errors": [
+        { "case": "missing file", "match": "ENOENT" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "write",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "path": "string", "content": "string (<=10MB)", "mode?": "'overwrite' | 'append'" },
+      "preconditions": ["authenticated WS connection", "scope != local_file_read", "writable workspace root"],
+      "expected_ok": { "size": "number" },
+      "expected_errors": [
+        { "case": "read-only scope", "match": "not permitted for a local_file_read station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "delete",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "path": "string", "recursive?": "boolean" },
+      "preconditions": ["authenticated WS connection", "scope != local_file_read", "fixture file and dir"],
+      "expected_ok": { "deleted": true },
+      "expected_errors": [
+        { "case": "non-existent non-recursive", "match": "ENOENT" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "stat",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "path": "string" },
+      "preconditions": ["authenticated WS connection", "fixture file and dir"],
+      "expected_ok": { "path": "string", "kind": "'file' | 'dir'", "size": "number", "mode": "string", "modified_at": "number" },
+      "expected_errors": [
+        { "case": "missing path", "match": "ENOENT" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "list",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "path?": "string (default '.')" },
+      "preconditions": ["authenticated WS connection", "fixture directory"],
+      "expected_ok": { "entries": "[{ name, kind, size, modified_at }]" },
+      "expected_errors": [
+        { "case": "missing directory", "match": "ENOENT" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "glob",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "path?": "string", "pattern?": "string" },
+      "preconditions": ["authenticated WS connection", "fixture files in root and subdir"],
+      "expected_ok": { "matches": "string[]", "truncated": "boolean" },
+      "expected_errors": [
+        { "case": "read-only scope", "match": "not permitted for a local_file_read station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "grep",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "path?": "string", "pattern": "regex string", "glob?": "string" },
+      "preconditions": ["authenticated WS connection", "fixture text files"],
+      "expected_ok": { "matches": "[{ path, line, text }]", "truncated": "boolean" },
+      "expected_errors": [
+        { "case": "invalid regex", "match": "Invalid regular expression" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "find_files",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "query?": "string", "kind?": "'any'|'image'|'document'|'screenshot'|'video'|'audio'", "recent_hours?": "int 1..8760", "limit?": "int 1..20" },
+      "preconditions": ["authenticated WS connection", "macOS Spotlight (/usr/bin/mdfind) for full search; Linux returns source=unsupported"],
+      "expected_ok": { "ok": true, "files": "FindFileEntry[]", "truncated": "boolean", "timed_out": "boolean", "source": "'spotlight' | 'unsupported'" },
+      "expected_errors": [
+        { "case": "invalid kind", "match": "kind must be one of" },
+        { "case": "limit out of range", "match": "limit must be an integer between 1 and 20" }
+      ],
+      "env_gate": { "platform": "darwin", "reason": "Spotlight mdfind search only executes on macOS; Linux returns deterministic source=unsupported fallback" }
+    },
+    {
+      "method": "read_stream",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": true,
+      "input_shape": { "path": "string" },
+      "preconditions": ["authenticated WS connection with binary_streams=true", "multi-chunk (>256KB) and empty fixture files"],
+      "expected_ok": { "result": { "size": "number" }, "stream_frames": "0x02 binary data chunks + ACK flow control" },
+      "expected_errors": [
+        { "case": "missing file", "match": "ENOENT" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "write_stream",
+      "group": "exec_fs",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": true,
+      "input_shape": { "path": "string", "mode?": "'overwrite' | 'append'" },
+      "preconditions": ["authenticated WS connection with binary_streams=true", "scope != local_file_read"],
+      "expected_ok": { "initial_reply": { "status": "ready" }, "done_frame": { "channel": "done", "eof": true, "data": "{\"size\":N}" } },
+      "expected_errors": [
+        { "case": "read-only scope", "match": "not permitted for a local_file_read station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "process_start",
+      "group": "processes",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "process_name?": "string", "command": "string (required)", "args?": "string[]", "working_dir?": "string", "env?": "Record<string, string>", "enforce_root?": "boolean", "root_grants?": "string[]" },
+      "preconditions": ["authenticated WS connection", "scope != local_file_read"],
+      "expected_ok": { "process_name": "string", "status": "'running'", "started_at": "number", "pid": "number" },
+      "expected_errors": [
+        { "case": "missing command", "match": "'command' is required" },
+        { "case": "duplicate running process", "match": "is already running" },
+        { "case": "working_dir outside root_grants", "match": "outside root_grants" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "process_list",
+      "group": "processes",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": {},
+      "preconditions": ["authenticated WS connection", "scope != local_file_read"],
+      "expected_ok": { "processes": "[{ process_name, status, started_at, pid? }]" },
+      "expected_errors": [
+        { "case": "read-only scope", "match": "not permitted for a local_file_read station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "process_write",
+      "group": "processes",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "process_name": "string (required)", "data": "string", "append_newline?": "boolean" },
+      "preconditions": ["running managed process started via process_start"],
+      "expected_ok": { "bytes_written": "number" },
+      "expected_errors": [
+        { "case": "unknown process", "match": "not found" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "process_tail",
+      "group": "processes",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "process_name": "string (required)", "stream?": "'stdout'|'stderr'", "from_offset?": "int", "max_bytes?": "int", "tail_bytes?": "int", "wait_seconds?": "int" },
+      "preconditions": ["managed process started via process_start"],
+      "expected_ok": { "process_name": "string", "stream": "'stdout'|'stderr'", "offset": "number", "next_offset": "number", "data": "string", "truncated": "boolean" },
+      "expected_errors": [
+        { "case": "invalid stream name", "match": "'stream' must be stdout or stderr" },
+        { "case": "unknown process", "match": "not found" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "process_stop",
+      "group": "processes",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "process_name": "string (required)" },
+      "preconditions": ["running managed process started via process_start"],
+      "expected_ok": { "process_name": "string", "status": "'exited'|'failed'", "exit_code": "number" },
+      "expected_errors": [
+        { "case": "unknown process", "match": "not found" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "http_request",
+      "group": "network_lan",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "url": "http(s) URL (required)", "method?": "'GET'|'POST'|'PUT'|'PATCH'|'DELETE'", "headers?": "Record<string, string>", "body?": "string", "timeout_seconds?": "int", "max_bytes?": "int" },
+      "preconditions": ["authenticated WS connection", "local loopback HTTP echo fixture"],
+      "expected_ok": { "status": "number", "headers": "Record<string, string[]>", "body": "string", "truncated": "boolean", "final_url": "string", "method": "string", "body_bytes": "number" },
+      "expected_errors": [
+        { "case": "missing url", "match": "'url' is required" },
+        { "case": "unsupported method", "match": "unsupported HTTP method" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "lan_http_request",
+      "group": "network_lan",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "url": "LAN/loopback http(s) URL", "method?": "string", "headers?": "Record<string, string>", "body?": "string", "timeout_seconds?": "int <=30", "max_bytes?": "int <=65536" },
+      "preconditions": ["authenticated WS connection", "local 127.0.0.1 HTTP echo fixture"],
+      "expected_ok": { "status": "number", "headers": "Record<string, string[]>", "body": "string", "truncated": "boolean", "final_url": "string", "method": "string", "body_bytes": "number" },
+      "expected_errors": [
+        { "case": "public non-LAN IP rejected", "match": "local network" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "udp_request",
+      "group": "network_lan",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "host": "LAN IP/host (required)", "port": "int 1..65535 (required)", "payload_b64": "non-empty base64 (required)", "timeout_ms?": "int", "max_responses?": "int" },
+      "preconditions": ["authenticated WS connection", "local 127.0.0.1 UDP echo fixture"],
+      "expected_ok": { "responses": "[{ from, payload_b64 }]", "timed_out": "boolean" },
+      "expected_errors": [
+        { "case": "invalid base64", "match": "'payload_b64' must be non-empty base64" },
+        { "case": "non-LAN host rejected", "match": "local network" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "lan_script",
+      "group": "network_lan",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "source": "JS source string (required)", "args?": "any", "timeout_ms?": "int 1000..30000", "allowed_hosts?": "string[]" },
+      "preconditions": ["authenticated WS connection", "comma-runner binary available", "local HTTP/UDP fixture"],
+      "expected_ok": { "result": "any", "logs": "string[]" },
+      "expected_errors": [
+        { "case": "missing source", "match": "'source' is required" },
+        { "case": "host outside allowed_hosts", "match": "secrets reach only" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "lan_tcp_dial",
+      "group": "network_lan",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": true,
+      "input_shape": { "host": "string (required)", "port": "int 1..65535 (required)", "timeout_seconds?": "int 1..15" },
+      "preconditions": ["authenticated WS connection with binary_streams=true", "local 127.0.0.1 TCP echo fixture"],
+      "expected_ok": { "status": "connected", "remote_address": "string", "window": "number", "max_frame": "number", "stream_echo": "bidirectional tcp/tcp_ack frames" },
+      "expected_errors": [
+        { "case": "invalid port", "match": "'port' must be between 1 and 65535" },
+        { "case": "missing host", "match": "'host' is required" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "computer_use",
+      "group": "screen_device",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "action": "string (mode_help|status|start|get_app_state|...)", "session_id?": "string", "args?": "Record<string, unknown>" },
+      "preconditions": ["macOS/Windows native Computer Use helper app for GUI actions; mode_help works cross-platform"],
+      "expected_ok": { "ok": true, "mode": "string", "help": "string" },
+      "expected_errors": [
+        { "case": "missing helper for daemon action", "match": "ok:false" }
+      ],
+      "env_gate": { "platform": "darwin|win32", "reason": "Native Computer Use helper app/daemon is not installed or unsupported on this host; mode_help and missing-helper refusal verified live" }
+    },
+    {
+      "method": "live_control",
+      "group": "screen_device",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "op": "'open'|'act'|'frame_req'|'heartbeat'|'cancel_act'|'close'", "session_id": "string (required)", "action_id?": "string", "action?": "object" },
+      "preconditions": ["macOS or Windows native live-control helper daemon"],
+      "expected_ok": { "ok": true, "type": "'ack'|'frame'|'act_receipt'" },
+      "expected_errors": [
+        { "case": "missing session_id", "match": "invalid_params" },
+        { "case": "unsupported platform", "match": "unsupported_platform" },
+        { "case": "missing helper daemon", "match": "transport_error" }
+      ],
+      "env_gate": { "platform": "darwin|win32", "reason": "live_control requires macOS or Windows with an installed helper daemon; invalid_params and platform/missing-daemon error contracts verified live" }
+    },
+    {
+      "method": "android",
+      "group": "screen_device",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "action": "'status'|'start'|'observe'|'tap'|'swipe'|'type'|'key'|'end'", "target?": "string", "lease_id?": "string" },
+      "preconditions": ["--device mode", "adb + connected Android device or emulator for lease/observe/act"],
+      "expected_ok": { "ok": true, "mode": "device", "devices": "array" },
+      "expected_errors": [
+        { "case": "unknown lease_id", "match": "android_lease_unknown" },
+        { "case": "non-device connection", "match": "this computer offers no Android devices" }
+      ],
+      "env_gate": { "platform": "adb-device", "reason": "Requires adb and a connected Android phone/emulator for lease & interaction; status, invalid-lease, and non-device refusal verified live" }
+    },
+    {
+      "method": "screen_links",
+      "group": "screen_device",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": {},
+      "preconditions": ["--device mode", "connected handshake with device_id"],
+      "expected_ok": { "device_id": "string", "screens": "LinkedScreen[]", "bootable_simulators": "array", "startable_avds": "string[]" },
+      "expected_errors": [
+        { "case": "non-device connection", "match": "not a computer's own" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "screen",
+      "group": "screen_device",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "action": "'status'|'start'|'observe'|'tap'|...", "target?": "string", "lease_id?": "string" },
+      "preconditions": ["--device mode", "macOS with Xcode simctl iOS Simulators"],
+      "expected_ok": { "ok": true, "devices": "array" },
+      "expected_errors": [
+        { "case": "Linux or macOS without CoreSimulator simctl", "match": "this computer offers no simulators" }
+      ],
+      "env_gate": { "platform": "darwin-simctl", "reason": "iOS Simulator control requires macOS with Xcode CoreSimulator simctl; capability advertisement and deterministic refusal verified live" }
+    },
+    {
+      "method": "cloud_runtime_quiesce",
+      "group": "workload_lifecycle",
+      "workload_only": true,
+      "profile": "workload",
+      "binary_frames": false,
+      "input_shape": { "token": "string 1..128 (required)", "timeout_ms?": "int" },
+      "preconditions": ["SALIX_WORKLOAD_CREDENTIAL set", "station idle (no active processes/agents)"],
+      "expected_ok": { "quiet": true, "continued": "boolean" },
+      "expected_errors": [
+        { "case": "non-workload station", "match": "not a managed runtime station" },
+        { "case": "missing token", "match": "invalid idle request" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "cloud_runtime_resume",
+      "group": "workload_lifecycle",
+      "workload_only": true,
+      "profile": "workload",
+      "binary_frames": false,
+      "input_shape": { "token": "string matching active quiesce token (required)" },
+      "preconditions": ["SALIX_WORKLOAD_CREDENTIAL set", "station currently quiesced (not released)"],
+      "expected_ok": { "resumed": true },
+      "expected_errors": [
+        { "case": "non-workload station", "match": "not a managed runtime station" },
+        { "case": "wrong token or not parked", "match": "runtime is not quiet" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "cloud_runtime_release",
+      "group": "workload_lifecycle",
+      "workload_only": true,
+      "profile": "workload",
+      "binary_frames": false,
+      "input_shape": { "token": "string matching active quiesce token (required)" },
+      "preconditions": ["SALIX_WORKLOAD_CREDENTIAL set", "station currently quiesced"],
+      "expected_ok": { "released": true },
+      "expected_errors": [
+        { "case": "non-workload station", "match": "not a managed runtime station" },
+        { "case": "wrong token", "match": "runtime is not quiet" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "archive_export",
+      "group": "durable_archive",
+      "workload_only": true,
+      "profile": "workload",
+      "binary_frames": false,
+      "input_shape": { "operation": "string [a-zA-Z0-9_-]{1,128}", "scope?": "'full'", "transfers": "[{ put_url, get_url }] (HTTPS *.r2.cloudflarestorage.com)" },
+      "preconditions": ["SALIX_WORKLOAD_CREDENTIAL set", "station quiesced", "signed R2 HTTPS URLs (*.r2.cloudflarestorage.com; archiveHostSuffix has no CLI override)"],
+      "expected_ok": { "operation": "string", "phase": "'preparing'|'exported'" },
+      "expected_errors": [
+        { "case": "non-workload station", "match": "not a managed runtime station" },
+        { "case": "not quiesced", "match": "managed archive requires quiescence" },
+        { "case": "non-R2 local URL rejected", "match": "invalid signed archive upload URL" },
+        { "case": "invalid operation id", "match": "invalid archive operation" }
+      ],
+      "env_gate": { "platform": "cloudflare-r2", "reason": "Production binary enforces *.r2.cloudflarestorage.com signed HTTPS URLs with no CLI flag override; all guard/validation/quiescence errors verified live" }
+    },
+    {
+      "method": "archive_status",
+      "group": "durable_archive",
+      "workload_only": true,
+      "profile": "workload",
+      "binary_frames": false,
+      "input_shape": { "operation": "string", "kind?": "'export' | 'import'" },
+      "preconditions": ["SALIX_WORKLOAD_CREDENTIAL set", "durable-archive/import.json receipt or active export"],
+      "expected_ok": { "operation": "string", "phase": "string", "bytes": "number" },
+      "expected_errors": [
+        { "case": "non-workload station", "match": "not a managed runtime station" },
+        { "case": "unknown export operation", "match": "archive export unavailable" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "archive_cancel",
+      "group": "durable_archive",
+      "workload_only": true,
+      "profile": "workload",
+      "binary_frames": false,
+      "input_shape": { "operation": "string" },
+      "preconditions": ["SALIX_WORKLOAD_CREDENTIAL set"],
+      "expected_ok": { "operation": "string", "phase": "'cancelling'|'cancelled'|'exported'" },
+      "expected_errors": [
+        { "case": "non-workload station", "match": "not a managed runtime station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "station_profiles",
+      "group": "station_placement",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "profiles": "Profile[]" },
+      "preconditions": ["desktop instance connection (profiles.device=true) OR SALIX_WORKLOAD_CREDENTIAL"],
+      "expected_ok": { "received": true },
+      "expected_errors": [
+        { "case": "standalone non-workload non-instance station", "match": "not a managed runtime station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "station_identity",
+      "group": "station_placement",
+      "workload_only": true,
+      "profile": "workload",
+      "binary_frames": false,
+      "input_shape": {},
+      "preconditions": ["SALIX_WORKLOAD_CREDENTIAL set"],
+      "expected_ok": { "station": "64-char hex key id", "version": "string" },
+      "expected_errors": [
+        { "case": "non-workload station", "match": "not a managed runtime station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "station_place",
+      "group": "station_placement",
+      "workload_only": true,
+      "profile": "workload",
+      "binary_frames": false,
+      "input_shape": { "station": "matching station key id", "origin": "string URL", "workspace": "string" },
+      "preconditions": ["SALIX_WORKLOAD_CREDENTIAL set", "station id obtained from station_identity"],
+      "expected_ok": { "placed": true },
+      "expected_errors": [
+        { "case": "non-workload station", "match": "not a managed runtime station" },
+        { "case": "mismatched station id", "match": "the place names another station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "station_mesh",
+      "group": "station_placement",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "seq": "number", "mesh": "object | null" },
+      "preconditions": ["authenticated WS connection"],
+      "expected_ok": { "ok": true },
+      "expected_errors": [
+        { "case": "read-only non-mesh scope", "match": "not permitted for a local_file_read station" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "task.invite",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string (required)", "start": "{ requester, runtime?, model?, title? }", "slot?": "string", "join?": "boolean", "replace?": "boolean", "answered?": "int" },
+      "preconditions": ["authenticated WS connection", "at least one enabled agent profile via station_profiles or config"],
+      "expected_ok": { "session": "string", "slot": "string", "thread": "string" },
+      "expected_errors": [
+        { "case": "missing task", "match": "task is required" },
+        { "case": "missing start", "match": "start is required" },
+        { "case": "join without primary", "match": "no_active_primary" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "task.login_answer",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "login": "string", "value?": "string", "cancel?": "boolean" },
+      "preconditions": ["authenticated WS connection", "active PTY login request from a running agent turn for ok:true path"],
+      "expected_ok": { "ok": true },
+      "expected_errors": [
+        { "case": "no active login", "match": "no_such_login" }
+      ],
+      "env_gate": { "platform": "active-agent-login", "reason": "Positive answer requires an in-flight interactive CLI login started by an agent turn; deterministic {error:'no_such_login'} response contract verified live" }
+    },
+    {
+      "method": "task.put",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string (required)", "messages?": "TaskMessage[]", "through?": "int", "answered?": "int" },
+      "preconditions": ["authenticated WS connection", "active task invited via task.invite"],
+      "expected_ok": { "through": "number|null", "present_slots": "array", "committed_slots": "array", "confirmed_claims": "array" },
+      "expected_errors": [
+        { "case": "unknown task returns unknown+gone", "match": "unknown:true" },
+        { "case": "missing task", "match": "task is required" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "task.read",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string thread address (required)", "after?": "int", "limit?": "int" },
+      "preconditions": ["authenticated WS connection", "Station-owned local page task thread (created via iroh mesh admin API)"],
+      "expected_ok": { "task": "string", "title": "string|null", "messages": "array", "through": "number" },
+      "expected_errors": [
+        { "case": "unknown local task", "match": "no Task" }
+      ],
+      "env_gate": { "platform": "station-owned-page-task", "reason": "Reads a Station-owned local page task thread (created over iroh admin API, not WS); deterministic missing-task refusal verified live" }
+    },
+    {
+      "method": "task.say",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string thread address (required)", "text": "string (required)", "key": "string idempotency key (required)", "requester?": "string" },
+      "preconditions": ["authenticated WS connection", "Station-owned local page task thread (created via iroh mesh admin API)"],
+      "expected_ok": { "seq": "number" },
+      "expected_errors": [
+        { "case": "unknown local task", "match": "no Task" }
+      ],
+      "env_gate": { "platform": "station-owned-page-task", "reason": "Posts into a Station-owned local page task thread (created over iroh admin API, not WS); deterministic missing-task refusal verified live" }
+    },
+    {
+      "method": "task.status",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string (required)", "all?": "boolean", "slot?": "string", "session?": "string" },
+      "preconditions": ["authenticated WS connection", "active task invited via task.invite"],
+      "expected_ok": { "state": "'idle'|'running'|'waiting'|'cannot_start'|'gone'", "pending": "number" },
+      "expected_errors": [
+        { "case": "missing task", "match": "task is required" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "task.diff",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string (required)", "slot?": "string", "commit?": "40-hex sha", "uncommitted?": "boolean" },
+      "preconditions": ["authenticated WS connection", "coding task with checked-out git repository workspace"],
+      "expected_ok": { "diff": "string" },
+      "expected_errors": [
+        { "case": "non-coding task", "match": "no coding session takes part in this task here" }
+      ],
+      "env_gate": { "platform": "coding-repo-checkout", "reason": "Requires a coding task backed by a checked-out remote git repository; deterministic non-coding-session refusal verified live" }
+    },
+    {
+      "method": "task.pull_request",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string (required)", "slot?": "string", "title?": "string", "body?": "string", "draft?": "boolean" },
+      "preconditions": ["authenticated WS connection", "coding task with git checkout + GitHub auth"],
+      "expected_ok": { "url": "string" },
+      "expected_errors": [
+        { "case": "non-coding task", "match": "no coding session takes part in this task here" }
+      ],
+      "env_gate": { "platform": "github-pr", "reason": "Requires a coding repository checkout and remote GitHub PR API; deterministic non-coding-session refusal verified live" }
+    },
+    {
+      "method": "task.history",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string (required)", "slot?": "string", "session?": "string", "before?": "int", "limit?": "int" },
+      "preconditions": ["authenticated WS connection", "active task invited via task.invite"],
+      "expected_ok": { "start": "number", "total": "number", "entries": "array", "usage": "object|null" },
+      "expected_errors": [],
+      "env_gate": null
+    },
+    {
+      "method": "task.leave",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string (required)", "slot?": "string", "session?": "string", "claim_token?": "string", "release_worktree?": "boolean" },
+      "preconditions": ["authenticated WS connection", "active task invited via task.invite"],
+      "expected_ok": { "ok_or_empty": "object" },
+      "expected_errors": [
+        { "case": "missing task", "match": "task is required" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "task.posted_file",
+      "group": "tasks",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "task": "string", "key": "string post key", "index": "int", "offset?": "int" },
+      "preconditions": ["authenticated WS connection", "in-flight task.post with file attachments from an active agent turn"],
+      "expected_ok": { "size": "number", "offset": "number", "data": "base64 string" },
+      "expected_errors": [
+        { "case": "no in-flight post", "match": "no such post" }
+      ],
+      "env_gate": { "platform": "in-flight-agent-post", "reason": "Streams attachment bytes during an in-flight agent task.post; deterministic {missing:'no such post'} response contract verified live" }
+    },
+    {
+      "method": "device_access",
+      "group": "device_client",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "access?": "'off'|'read'|'full'", "allow_operations?": "boolean" },
+      "preconditions": ["--device mode"],
+      "expected_ok": { "access": "'off'|'read'|'full'", "allows_operations": "boolean" },
+      "expected_errors": [
+        { "case": "non-device connection", "match": "restart this station with --device to manage its access" },
+        { "case": "invalid access value", "match": "access" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "account_source",
+      "group": "device_client",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "runtime": "Runtime string", "source": "'local'", "by?": "string" },
+      "preconditions": ["desktop instance connection (<data>/connector/instances/<id>.json with workspace_id)", "--device mode"],
+      "expected_ok": { "workspace": "string", "runtime": "string", "source": "local", "signed_in": "boolean" },
+      "expected_errors": [
+        { "case": "non-local source rejected", "match": "only the local sign-in can be chosen from Salix" },
+        { "case": "unknown runtime rejected", "match": "unknown runtime" },
+        { "case": "non-instance connection", "match": "no Workspace whose account source" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "client_mcp",
+      "group": "device_client",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "server": "'mac-apps'|'blender'", "message": "JSON-RPC object" },
+      "preconditions": ["desktop instance (--device + --config)", "COMMA_CLIENT_CONTROL_URL & COMMA_CLIENT_CONTROL_TOKEN pointing to Main HTTP MCP server"],
+      "expected_ok": { "message": "JSON-RPC response object | null" },
+      "expected_errors": [
+        { "case": "unknown MCP server", "match": "is not served by this device" },
+        { "case": "non-object message", "match": "message must be a JSON-RPC object" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "runtime_probe",
+      "group": "runtime_probe",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "provider?": "'codex'|'pi'|'kimi'|'claude'|'agy'|'grok'|'devin'|'hermes'|'kiro'|'dsh'|'cursor'|'copilot'", "identity_material?": "string" },
+      "preconditions": ["authenticated WS connection", "external runtimes enabled"],
+      "expected_ok": { "runtimes": "array" },
+      "expected_errors": [
+        { "case": "provider without identity_material", "match": "must be provided together" },
+        { "case": "unsupported provider", "match": "unsupported runtime provider" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "meeting_join",
+      "group": "meeting",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "meeting_id": "string (required)", "meet_url": "string (required)", "runtime_token?": "string" },
+      "preconditions": ["SALIX_MEET_URL / --meet-url pointing to local fake meetnative HTTP server"],
+      "expected_ok": { "accepted": true, "session": "string" },
+      "expected_errors": [
+        { "case": "missing meet_url", "match": "meet_url is required" },
+        { "case": "missing meeting_id", "match": "meeting_id is required" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "meeting_leave",
+      "group": "meeting",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "meeting_id": "string (required)" },
+      "preconditions": ["active joined meeting session via meeting_join"],
+      "expected_ok": { "result": "undefined/null (no error)" },
+      "expected_errors": [
+        { "case": "unknown meeting session", "match": "no active meetnative session" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "meeting_send_chat",
+      "group": "meeting",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "meeting_id": "string (required)", "message_id": "string (required)", "text": "string (required)" },
+      "preconditions": ["active joined meeting session via meeting_join"],
+      "expected_ok": { "sent": true },
+      "expected_errors": [
+        { "case": "unknown meeting session", "match": "no active meetnative session" },
+        { "case": "missing text", "match": "text is required" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "meeting_session_status",
+      "group": "meeting",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": false,
+      "input_shape": { "meeting_id": "string (required)" },
+      "preconditions": ["SALIX_MEET_URL pointing to fake meetnative (or unset for status=unavailable)"],
+      "expected_ok": { "status": "'none'|'live'|'unavailable'", "join_idempotent?": true },
+      "expected_errors": [
+        { "case": "missing meeting_id", "match": "meeting_id is required" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "meeting_artifact_read",
+      "group": "meeting",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": true,
+      "input_shape": { "meeting_id": "string", "source_ref": "opaque mart_* capability", "expected_size": "int", "max_bytes": "int" },
+      "preconditions": ["joined meeting + callback event with local artifact posted to Station /meeting-events, invoked while meeting_runtime_event is in-flight"],
+      "expected_ok": { "result": { "size": "number" }, "stream_frames": "0x02 binary data chunks + ACK + EOF" },
+      "expected_errors": [
+        { "case": "unknown source_ref", "match": "unknown or expired meeting artifact reference" }
+      ],
+      "env_gate": null
+    },
+    {
+      "method": "read_ref",
+      "group": "local_file_index",
+      "workload_only": false,
+      "profile": "desktop_device",
+      "binary_frames": true,
+      "input_shape": {
+        "local_file_ref": "lfi1_<43-char>",
+        "owner_user_id": "string matching connected.owner_user_id",
+        "stable_device_id": "string matching connected.device_id",
+        "connector_run_id": "string matching connected.connector_run_id",
+        "connection_generation": "int matching connected.connection_generation",
+        "canonical_message_id": "string",
+        "expected_max_bytes": "int",
+        "stream_lease_ms": "60000"
+      },
+      "preconditions": ["local_file_index_root configured with 0700 dirs, 0600 v2 entry + object + sha256", "binary_streams=true"],
+      "expected_ok": { "result": { "local_file_ref": "string", "canonical_message_id": "string", "size": "number", "sha256": "64-hex" }, "stream_frames": "0x02 binary data chunks + ACK + EOF" },
+      "expected_errors": [
+        { "case": "invalid ref format", "match": "local attachment request rejected" },
+        { "case": "mismatched generation/identity", "match": "local attachment unavailable" }
+      ],
+      "env_gate": null
+    }
+  ]
+}

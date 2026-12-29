@@ -264,6 +264,14 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     post("/orgs/:org/group-coverage/refresh", DashboardAPIController, :group_coverage_refresh)
     # The first-run checklist on the Overview.
     get("/orgs/:org/onboarding", DashboardAPIController, :onboarding)
+    get("/orgs/:org/onboarding/team", DashboardAPIController, :team_onboarding)
+
+    post(
+      "/orgs/:org/onboarding/team/ensure-swarm",
+      DashboardAPIController,
+      :ensure_team_onboarding_swarm
+    )
+
     post("/orgs/:org/onboarding/dismiss", DashboardAPIController, :dismiss_onboarding)
 
     post(
@@ -276,6 +284,12 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/orgs/:org/audit", DashboardAPIController, :audit)
     get("/orgs/:org/projects", DashboardAPIController, :projects)
     post("/orgs/:org/projects", DashboardAPIController, :create_project)
+
+    post(
+      "/orgs/:org/projects/:id/slack-onboarding-report",
+      DashboardSlackOnboardingReportController,
+      :trigger
+    )
 
     get(
       "/orgs/:org/project-creation-requests",
@@ -457,9 +471,33 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       post("/connections/slack", DashboardAPIController, :create_project_slack_connect)
 
       post(
+        "/connections/slack/from-config-token",
+        DashboardAPIController,
+        :create_project_slack_connect_from_config_token
+      )
+
+      post(
         "/connections/slack/:connect_id/checks",
         DashboardAPIController,
         :run_project_slack_checks
+      )
+
+      post(
+        "/connections/slack/:connect_id/bot-checks",
+        DashboardAPIController,
+        :run_project_slack_bot_checks
+      )
+
+      get(
+        "/connections/slack/:connect_id/public-channels",
+        DashboardAPIController,
+        :list_project_slack_public_channels
+      )
+
+      post(
+        "/connections/slack/:connect_id/join-channels",
+        DashboardAPIController,
+        :join_project_slack_channels
       )
 
       put(
@@ -571,6 +609,7 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
       delete("/schedules/:schedule_id", DashboardAPIController, :delete_project_schedule)
       post("/schedules/:schedule_id/pause", DashboardAPIController, :pause_project_schedule)
       post("/schedules/:schedule_id/resume", DashboardAPIController, :resume_project_schedule)
+      put("/loops/:loop_id", DashboardAPIController, :update_project_loop)
       post("/loops/:loop_id/pause", DashboardAPIController, :pause_project_loop)
       post("/loops/:loop_id/resume", DashboardAPIController, :resume_project_loop)
       post("/loops/:loop_id/end", DashboardAPIController, :end_project_loop)
@@ -1098,6 +1137,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
 
     get("/context", CLIController, :context)
     get("/orgs", CLIController, :orgs)
+    post("/orgs/invites", CLIController, :create_org_invite)
+    get("/orgs/onboarding-status", CLIController, :orgs_onboarding_status)
     get("/projects", CLIController, :projects)
     get("/conversations", CLIController, :conversations)
     get("/conversations/:conversation_id", CLIController, :conversation)
@@ -1286,6 +1327,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/onboarding", SPAController, :onboarding)
     get("/onboarding/profile", SPAController, :onboarding)
     get("/onboarding/integrations", SPAController, :onboarding)
+    get("/onboarding/team", SPAController, :before_onboarding)
+    get("/onboarding/team/*rest", SPAController, :before_onboarding)
   end
 
   defp authenticate_provisioner_api_key(conn, _opts) do

@@ -1036,6 +1036,74 @@ defmodule SalixWeb.Router do
     end)
   end
 
+  post "/v1/runtime/agent-groups/:group_id/im/providers/slack/connects/from-config-token" do
+    with_scoped_group(conn, group_id, fn ->
+      sync_im_public_base_url()
+
+      case SalixIM.SlackAppProvisioner.create_connect_from_config_token(
+             tenant_id(conn),
+             group_id,
+             conn.body_params
+           ) do
+        {:ok, connect} ->
+          send_json(conn, 201, connect)
+
+        {:error, :invalid_configuration_token} ->
+          send_json(conn, 422, %{error: "invalid_configuration_token"})
+
+        {:error, :configuration_access_denied} ->
+          send_json(conn, 403, %{error: "configuration_access_denied"})
+
+        {:error, :invalid_manifest} ->
+          send_json(conn, 422, %{error: "invalid_manifest"})
+
+        {:error, :invalid_member_scope} ->
+          send_json(conn, 422, %{error: "invalid_member_scope"})
+
+        {:error, :invalid_inbound_agent} ->
+          send_json(conn, 422, %{error: "invalid_inbound_agent"})
+
+        {:error, :task_agent_unavailable} ->
+          send_json(conn, 422, %{error: "task_agent_unavailable"})
+
+        {:error, {:rate_limited, seconds}} ->
+          conn
+          |> Plug.Conn.put_resp_header("retry-after", Integer.to_string(seconds))
+          |> send_json(429, %{error: "rate_limited", retry_after: seconds})
+
+        {:error, {:slack_app_created_connect_failed, app_id}} ->
+          send_json(conn, 502, %{
+            error: "slack_app_created_connect_failed",
+            app_id: app_id,
+            message:
+              "Slack app was created but binding it failed. Finish setup manually using this app instead of retrying."
+          })
+
+        {:error, :slack_create_timeout} ->
+          send_json(conn, 504, %{
+            error: "slack_create_timeout",
+            message:
+              "Slack did not respond in time while creating the app. Check api.slack.com/apps before retrying."
+          })
+
+        {:error, :slack_unavailable} ->
+          send_json(conn, 502, %{error: "slack_unavailable"})
+
+        {:error, {:bad_request, _message}} ->
+          send_json(conn, 400, %{error: "bad_request"})
+
+        {:error, :not_found} ->
+          send_json(conn, 404, %{error: "agent group not found"})
+
+        {:error, _reason} ->
+          send_json(conn, 500, %{
+            error: "slack_provision_failed",
+            message: "Could not provision Slack app."
+          })
+      end
+    end)
+  end
+
   patch "/v1/runtime/agent-groups/:group_id/im/providers/slack/connects/:connect_id" do
     with_scoped_group(conn, group_id, fn ->
       sync_im_public_base_url()
@@ -2655,7 +2723,8 @@ defmodule SalixWeb.Router do
 
         with {:ok, connect} <- ProviderConnects.find_slack_im_connect_by_oauth_state(state),
              {:ok, oauth} <- ProviderHTTP.exchange_slack_oauth(connect, code),
-             {:ok, _completed} <- ProviderConnects.complete_slack_im_connect_oauth(connect, oauth) do
+             {:ok, completed} <- ProviderConnects.complete_slack_im_connect_oauth(connect, oauth) do
+          SalixIM.SlackOnboarding.dispatch_oauth_welcome_async(completed)
           send_oauth_callback_page(conn, 200, "slack")
         else
           {:error, :not_found} ->

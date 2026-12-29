@@ -555,7 +555,7 @@ function ScheduleRowView({
     : schedule.can_manage &&
       schedule.target === "agent" &&
       schedule.status !== "archived";
-  const canEdit = changeable && !loop && Boolean(schedule.form);
+  const canEdit = changeable && Boolean(schedule.form);
   const removable = loop
     ? schedule.can_manage && schedule.actions.includes("end")
     : schedule.can_manage;
@@ -891,19 +891,28 @@ function EditScheduleDialog({
 }) {
   const api = useApi();
   const write = useWrite();
-  const [choice, setChoice] = useState<TimeChoice>(() =>
+  const isLoop = schedule.type === "loop";
+  const presets = isLoop
+    ? timePresets.filter((preset) => preset !== "once")
+    : timePresets;
+  const [choice, setChoice] = useState<TimeChoice>(() => {
     // The Edit button shows only for a row with its form.
-    choiceFromForm(schedule.form ?? agentScheduleFormSchema.parse({}))
-  );
+    const parsed = choiceFromForm(schedule.form ?? agentScheduleFormSchema.parse({}));
+    return isLoop && parsed.preset === "once" ? { ...parsed, preset: "daily" } : parsed;
+  });
   const [preview, setPreview] = useState<string | null>(null);
   const set = <K extends keyof TimeChoice>(key: K, value: TimeChoice[K]) =>
     setChoice((previous) => ({ ...previous, [key]: value }));
   const form = formFromChoice(choice);
-  const problem = choiceProblem(choice);
+  const problem = choiceProblem(choice, { isLoop });
 
   // The server says how the time reads, as the saved schedule will.
   const formKey = JSON.stringify(form);
   useEffect(() => {
+    setPreview(null);
+    if (problem) {
+      return;
+    }
     const current = JSON.parse(formKey) as typeof form;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
@@ -911,14 +920,16 @@ function EditScheduleDialog({
         (reply) => {
           if (!controller.signal.aborted) setPreview(reply.recurrence);
         },
-        () => undefined
+        () => {
+          if (!controller.signal.aborted) setPreview(null);
+        }
       );
     }, 250);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [api, org, schedule.project, formKey]);
+  }, [api, org, schedule.project, formKey, problem]);
 
   const timeField = (
     <InputField
@@ -934,7 +945,10 @@ function EditScheduleDialog({
     />
   );
 
-  const agentLabel = schedule.agent_name ?? messages.project.unnamedAgent;
+  const targetLabel =
+    schedule.target === "task"
+      ? (schedule.task_title ?? t.targetTask)
+      : (schedule.agent_name ?? messages.project.unnamedAgent);
 
   return (
     <FormDialog
@@ -946,17 +960,21 @@ function EditScheduleDialog({
         // A field marks what is missing; nothing is sent until it is filled.
         if (!problem)
           write.run(
-            () => api.updateSchedule(org, schedule.project, schedule.id, form),
+            () =>
+              isLoop
+                ? api.updateLoopTrigger(org, schedule.project, schedule.id, form)
+                : api.updateSchedule(org, schedule.project, schedule.id, form),
             onSaved
           );
       }}
+      submitDisabled={Boolean(problem)}
       submitLabel={t.saveTime}
       title={t.editTitle}
       write={write}
     >
       <div className="bft-sched-edit-context">
         <div className="bft-sched-edit-meta">
-          <span className="bft-sched-edit-target">{agentLabel}</span>
+          <span className="bft-sched-edit-target">{targetLabel}</span>
           {schedule.swarm_name ? (
             <span className="bft-sched-detail-muted">· {schedule.swarm_name}</span>
           ) : null}
@@ -968,10 +986,10 @@ function EditScheduleDialog({
       <Dropdown
         className="bft-form-field"
         disabled={write.busy}
-        items={timePresets.map((id) => ({ id, label: t.presets[id] ?? id }))}
+        items={presets.map((id) => ({ id, label: t.presets[id] ?? id }))}
         label={t.repeat}
         onChange={(value) =>
-          set("preset", timePresets.find((preset) => preset === value) ?? "daily")
+          set("preset", presets.find((preset) => preset === value) ?? "daily")
         }
         size="sm"
         value={choice.preset}
@@ -1008,7 +1026,13 @@ function EditScheduleDialog({
         <div className="bft-task-interval">
           <TextField
             disabled={write.busy}
-            error={problem === "interval" ? t.pickInterval : undefined}
+            error={
+              problem === "interval"
+                ? isLoop
+                  ? t.pickLoopInterval
+                  : t.pickInterval
+                : undefined
+            }
             inputMode="numeric"
             label={messages.taskDetail.repeatEvery}
             onChange={(value) => set("interval_value", value.replace(/[^0-9]/g, ""))}

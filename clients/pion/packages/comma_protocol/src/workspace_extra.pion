@@ -306,6 +306,43 @@ pub fn billing_redeem_body(code : String, request_id : String) -> json::Json {
   jobj([("code", jstr(code)), ("client_request_id", jstr(request_id))])
 }
 
+///|
+#derive(Eq)
+pub struct BillingAutoTopup {
+  pub enabled : Bool
+  pub threshold_credits : Int64
+  pub pack_version : String
+  pub monthly_cap_credits : Int64
+  pub payment_method_id : String
+}
+
+///|
+pub fn billing_topup_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/billing/auto-topup"
+}
+
+///|
+pub fn billing_topup_body(enabled : Bool, threshold : Int64, pack : String, cap : Int64) -> json::Json {
+  let fields = [("enabled", json::Json::Bool(enabled))]
+  if enabled {
+    fields.push(("threshold_credits", jint(threshold)))
+    fields.push(("pack_version", jstr(pack)))
+    fields.push(("monthly_cap_credits", jint(cap)))
+  }
+  jobj(fields)
+}
+
+///|
+pub fn decode_billing_topup(v : json::Json, path : String) -> Result[BillingAutoTopup, DecodeError] {
+  Ok(BillingAutoTopup::{
+    enabled: req_bool(v, "enabled", path)?,
+    threshold_credits: opt_int(v, "threshold_credits", path)?.unwrap_or(0L),
+    pack_version: opt_str(v, "pack_version", path)?.unwrap_or(""),
+    monthly_cap_credits: opt_int(v, "monthly_cap_credits", path)?.unwrap_or(0L),
+    payment_method_id: opt_str(v, "payment_method_id", path)?.unwrap_or(""),
+  })
+}
+
 // `billingPlanSchema`.
 #derive(Eq)
 pub struct BillingPlan {
@@ -612,11 +649,15 @@ pub fn decode_billing_summary(v : json::Json, path : String) -> Result[BillingSu
 
 ///|
 /// The credits the active grants started with and how much of them is left, in whole percent (billing.ts:90
-/// `creditAllowance`): each grant's plan found by its package among the active plan and the catalog; None when a
-/// grant's plan is unknown or they add to nothing.
+/// `creditAllowance`): use each grant's original credits, falling back to its matching active or catalog plan.
+/// Return None when a grant has neither or the total is nonpositive.
 pub fn credit_allowance(s : BillingSummary, plans : Array[BillingPlan]) -> Option[(Int, Int64)] {
   let mut total = 0L
   for g in s.grants {
+    match g.original_credits {
+      Some(original) => { total = total + original; continue }
+      None => ()
+    }
     let mut found : Option[BillingPlan] = None
     let candidates : Array[BillingPlan] = []
     match s.subscription {

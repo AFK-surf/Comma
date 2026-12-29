@@ -261,6 +261,12 @@ final class ChatMediaPage: UIViewController, UIScrollViewDelegate, @preconcurren
     private let gallery: ChatMediaGallery
     private let store: CommaStore
     private var load: Task<Void, Never>?
+    private var videoPrepare: Task<Void, Never>?
+    private var coverBackfill: Task<Void, Never>?
+    private var downloadTask: Task<Void, Never>?
+    private let failureStack = UIStackView()
+    private let failureLabel = UILabel()
+    private let openFileButton = UIButton(type: .system)
     private let retry = UIButton(type: .system)
     private let progress = UIActivityIndicatorView(style: .medium)
     private var laidOutSize = CGSize.zero
@@ -271,6 +277,7 @@ final class ChatMediaPage: UIViewController, UIScrollViewDelegate, @preconcurren
     private var failureObservation: NSKeyValueObservation?
     private var shouldResumePlayback = true
     private var systemFullscreen = false
+    private var fellBackFromDirect = false
 
     init(item: ChatMediaItem, index: Int, initial: UIImage?, gallery: ChatMediaGallery, store: CommaStore) {
         self.item = item; self.index = index; self.gallery = gallery; self.store = store
@@ -290,18 +297,40 @@ final class ChatMediaPage: UIViewController, UIScrollViewDelegate, @preconcurren
         imageView.accessibilityLabel = item.attachment.name
         imageView.accessibilityIdentifier = "chatPreviewImage-" + item.id
         view.addSubview(scroll); scroll.addSubview(imageView)
+        failureStack.axis = .vertical
+        failureStack.alignment = .center
+        failureStack.spacing = 12
+        failureStack.isHidden = true
+        failureLabel.font = .preferredFont(forTextStyle: .callout)
+        failureLabel.textColor = UIColor(CommaTheme.imageViewerForeground).withAlphaComponent(0.85)
+        failureLabel.textAlignment = .center
+        failureLabel.numberOfLines = 0
+        failureLabel.isHidden = true
+        var openConfig = UIButton.Configuration.tinted()
+        openConfig.title = String(localized: "Save or share…")
+        openConfig.baseForegroundColor = UIColor(CommaTheme.imageViewerForeground)
+        openConfig.baseBackgroundColor = UIColor(CommaTheme.imageViewerForeground).withAlphaComponent(0.22)
+        openConfig.cornerStyle = .capsule
+        openConfig.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 20, bottom: 10, trailing: 20)
+        openFileButton.configuration = openConfig
+        openFileButton.addTarget(self, action: #selector(saveOrOpenVideo), for: .touchUpInside)
+        openFileButton.accessibilityIdentifier = "chatMediaOpenFile"
+        openFileButton.isHidden = true
         retry.setTitle(String(localized: "Retry"), for: .normal)
         retry.tintColor = UIColor(CommaTheme.imageViewerForeground)
         retry.addTarget(self, action: #selector(retryContent), for: .touchUpInside)
-        retry.isHidden = true
-        view.addSubview(retry); view.addSubview(progress)
+        retry.accessibilityIdentifier = "chatMediaRetry"
+        failureStack.addArrangedSubview(failureLabel)
+        failureStack.addArrangedSubview(openFileButton)
+        failureStack.addArrangedSubview(retry)
+        view.addSubview(failureStack); view.addSubview(progress)
         progress.color = UIColor(CommaTheme.imageViewerForeground)
         if !item.isVideo {
             let doubleTap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom(_:)))
             doubleTap.numberOfTapsRequired = 2
             scroll.addGestureRecognizer(doubleTap)
+            readImage()
         }
-        readImage()
     }
 
     override func viewDidLayoutSubviews() {
@@ -312,9 +341,19 @@ final class ChatMediaPage: UIViewController, UIScrollViewDelegate, @preconcurren
             scroll.frame = view.bounds
             layoutImage()
         }
-        retry.sizeToFit()
-        retry.frame = CGRect(x: 0, y: view.bounds.height - view.safeAreaInsets.bottom - CommaTheme.imageViewerControl,
-                             width: view.bounds.width, height: CommaTheme.imageViewerControl)
+        let maxFailureWidth = min(max(view.bounds.width - 48, 120), 320)
+        failureLabel.preferredMaxLayoutWidth = maxFailureWidth
+        let fit = failureStack.systemLayoutSizeFitting(
+            CGSize(width: maxFailureWidth, height: UIView.layoutFittingCompressedSize.height),
+            withHorizontalFittingPriority: .fittingSizeLevel,
+            verticalFittingPriority: .fittingSizeLevel
+        )
+        failureStack.frame = CGRect(
+            x: (view.bounds.width - fit.width) / 2,
+            y: (view.bounds.height - fit.height) / 2,
+            width: fit.width,
+            height: fit.height
+        )
         progress.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         if !systemFullscreen { videoController?.view.frame = view.bounds }
     }
@@ -336,23 +375,92 @@ final class ChatMediaPage: UIViewController, UIScrollViewDelegate, @preconcurren
     }
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        if load == nil, gallery.cached(item, full: !item.isVideo) == nil { readImage() }
+        if !item.isVideo, load == nil, gallery.cached(item, full: true) == nil { readImage() }
     }
 
     @objc private func retryContent() {
-        readImage()
-        if item.isVideo { stopVideo(); shouldResumePlayback = true; startVideo() }
+        if item.isVideo {
+            gallery.clearUnsupportedVideo(item)
+            fellBackFromDirect = false
+            stopVideo()
+            shouldResumePlayback = true
+            startVideo()
+        } else {
+            readImage()
+        }
+    }
+
+    private func hideFailure() {
+        failureStack.isHidden = true
+        failureLabel.isHidden = true
+        openFileButton.isHidden = true
+    }
+
+    private func showFailure(message: String? = nil, showOpenFile: Bool = false) {
+        failureLabel.text = message
+        failureLabel.isHidden = message == nil
+        openFileButton.isHidden = !showOpenFile
+        failureStack.isHidden = false
+        view.setNeedsLayout()
+    }
+
+    @objc private func saveOrOpenVideo() {
+        guard downloadTask == nil, item.source.value is [String: Any] else { return }
+        var config = openFileButton.configuration
+        config?.showsActivityIndicator = true
+        openFileButton.configuration = config
+        openFileButton.isEnabled = false
+        downloadTask = Task { [weak self, store, item] in
+            defer {
+                if let self {
+                    var done = self.openFileButton.configuration
+                    done?.showsActivityIndicator = false
+                    self.openFileButton.configuration = done
+                    self.openFileButton.isEnabled = true
+                    self.downloadTask = nil
+                }
+            }
+            guard let source = item.source.value as? [String: Any] else { return }
+            do {
+                let path = try await AttachmentDownload.path(core: store.core, source: source, name: item.attachment.name)
+                guard !Task.isCancelled, let self, self.view.window != nil, self.presentedViewController == nil,
+                      let file = store.downloadedFile(path) else { return }
+                let activity = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+                let usePopover = self.traitCollection.horizontalSizeClass == .regular
+                    && self.traitCollection.verticalSizeClass != .compact
+                let container = VideoActivitySheetContainer(activity: activity, style: usePopover ? .popover : .pageSheet)
+                if let sheet = container.sheetPresentationController {
+                    sheet.detents = [.medium(), .large()]
+                    sheet.prefersScrollingExpandsWhenScrolledToEdge = true
+                }
+                if let popover = container.popoverPresentationController {
+                    popover.sourceView = self.openFileButton
+                    popover.sourceRect = self.openFileButton.bounds
+                }
+                activity.completionWithItemsHandler = { [weak container] _, _, _, _ in
+                    Task { @MainActor [weak container] in
+                        guard let container, container.presentingViewController != nil, !container.isBeingDismissed else { return }
+                        container.dismiss(animated: true)
+                    }
+                }
+                self.present(container, animated: true)
+            } catch is CancellationError {
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.showFailure(message: error.localizedDescription, showOpenFile: true)
+            }
+        }
     }
 
     @objc private func readImage() {
         guard load == nil else { return }
-        retry.isHidden = true
+        hideFailure()
         if imageView.image == nil { progress.startAnimating() }
         let id = UUID()
         loadID = id
         load = Task { [weak self, gallery, store, item] in
             do {
-                let image = try await gallery.image(item, full: !item.isVideo, store: store)
+                let image = try await gallery.image(item, full: true, store: store)
                 guard !Task.isCancelled, let self else { return }
                 // Keep the exact thumbnail through the opening transition, then replace its pixels in place.
                 if let transition = self.transitionCoordinator, transition.isAnimated {
@@ -364,8 +472,7 @@ final class ChatMediaPage: UIViewController, UIScrollViewDelegate, @preconcurren
                 self.imageView.image = image
                 self.layoutImage()
             } catch {
-                // A playing video keeps its controls clear when only its cover failed.
-                if !Task.isCancelled, self?.videoController?.isReadyForDisplay != true { self?.retry.isHidden = false }
+                if !Task.isCancelled { self?.showFailure() }
             }
             if self?.loadID == id {
                 self?.progress.stopAnimating()
@@ -374,7 +481,11 @@ final class ChatMediaPage: UIViewController, UIScrollViewDelegate, @preconcurren
         }
     }
 
-    func cancelLoad() { load?.cancel(); load = nil; stopVideo() }
+    func cancelLoad() {
+        load?.cancel(); load = nil
+        downloadTask?.cancel(); downloadTask = nil
+        stopVideo()
+    }
 
     func pauseVideo() {
         guard let player = videoController?.player else { return }
@@ -382,48 +493,171 @@ final class ChatMediaPage: UIViewController, UIScrollViewDelegate, @preconcurren
         player.pause()
     }
 
-    private func startVideo() {
-        guard videoController == nil else { return }
-        do {
-            let resource = try gallery.video(item, store: store)
-            video = resource
-            let playerItem = AVPlayerItem(asset: resource.asset)
-            playerItem.preferredForwardBufferDuration = 5
-            let player = AVPlayer(playerItem: playerItem)
-            player.audiovisualBackgroundPlaybackPolicy = .pauses
-            let controller = AVPlayerViewController()
-            controller.player = player
-            controller.delegate = self
-            controller.allowsPictureInPicturePlayback = false
-            controller.updatesNowPlayingInfoCenter = false
-            controller.view.accessibilityIdentifier = "chatVideoPlayer"
-            controller.view.alpha = 0
-            controller.view.frame = view.bounds
-            videoController = controller
-            addChild(controller)
-            view.insertSubview(controller.view, belowSubview: retry)
-            controller.didMove(toParent: self)
-            readyObservation = controller.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak resource] _, _ in
-                Task { @MainActor in
-                    guard let self, let resource, self.video === resource, self.videoController?.isReadyForDisplay == true else { return }
-                    self.videoController?.view.alpha = 1
-                    self.retry.isHidden = true
-                    self.progress.stopAnimating()
+    private func startVideo(preferDirect: Bool = true) {
+        guard videoController == nil, videoPrepare == nil else { return }
+        if gallery.isUnsupportedVideo(item) {
+            progress.stopAnimating()
+            showFailure(message: String(localized: "This video format isn’t supported on this device."),
+                        showOpenFile: item.source.value is [String: Any])
+            return
+        }
+        hideFailure()
+        if imageView.image == nil { progress.startAnimating() }
+        videoPrepare = Task { [weak self, gallery, store, item] in
+            do {
+                let resource = try await gallery.prepareVideo(item, store: store, preferDirect: preferDirect)
+                guard !Task.isCancelled, let self else { resource.close(); return }
+                self.videoPrepare = nil
+                self.attachVideo(resource)
+            } catch is CancellationError {
+                self?.videoPrepare = nil
+            } catch {
+                guard let self else { return }
+                self.videoPrepare = nil
+                self.progress.stopAnimating()
+                self.handleVideoFailure(error, resource: nil)
+            }
+        }
+    }
+
+    private func attachVideo(_ resource: ChatVideoAsset) {
+        video = resource
+        let playerItem = AVPlayerItem(asset: resource.asset)
+        playerItem.preferredForwardBufferDuration = 5
+        let player = AVPlayer(playerItem: playerItem)
+        player.audiovisualBackgroundPlaybackPolicy = .pauses
+        let controller = AVPlayerViewController()
+        controller.player = player
+        controller.delegate = self
+        controller.allowsPictureInPicturePlayback = false
+        controller.updatesNowPlayingInfoCenter = false
+        controller.view.accessibilityIdentifier = "chatVideoPlayer"
+        controller.view.alpha = 0
+        controller.view.frame = view.bounds
+        videoController = controller
+        addChild(controller)
+        view.insertSubview(controller.view, belowSubview: failureStack)
+        controller.didMove(toParent: self)
+        readyObservation = controller.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak resource] _, _ in
+            Task { @MainActor in
+                guard let self, let resource, self.video === resource, self.videoController?.isReadyForDisplay == true else { return }
+                self.videoController?.view.alpha = 1
+                self.hideFailure()
+                self.progress.stopAnimating()
+                self.backfillVideoCover(from: resource)
+            }
+        }
+        failureObservation = playerItem.observe(\.status, options: [.initial, .new]) { [weak self, weak resource] observed, _ in
+            let status = observed.status
+            let error = observed.error
+            Task { @MainActor in
+                guard let self, let resource, self.video === resource else { return }
+                if status == .failed {
+                    self.handleVideoFailure(error, resource: resource)
+                } else if status == .readyToPlay {
+                    // A container with an unplayable video track (e.g. VP9) alongside a playable audio track (AAC)
+                    // can reach `.readyToPlay` without ever becoming `isReadyForDisplay`. Fail fast instead of
+                    // spinning over audio-only playback.
+                    let videoTracks = (try? await resource.asset.loadTracks(withMediaType: .video)) ?? []
+                    guard self.video === resource, !videoTracks.isEmpty else { return }
+                    var hasDecodableVideo = false
+                    for track in videoTracks {
+                        if (try? await track.load(.isDecodable)) == true {
+                            hasDecodableVideo = true
+                            break
+                        }
+                    }
+                    guard self.video === resource else { return }
+                    if !hasDecodableVideo {
+                        self.handleVideoFailure(
+                            CoreError(code: "unsupported_video_format",
+                                      message: String(localized: "This video format isn’t supported on this device.")),
+                            resource: resource
+                        )
+                    }
                 }
             }
-            failureObservation = playerItem.observe(\.status, options: [.initial, .new]) { [weak self, weak resource] observed, _ in
-                let failed = observed.status == .failed
-                Task { @MainActor in
-                    guard let self, let resource, self.video === resource, failed else { return }
-                    self.retry.isHidden = false
-                    self.progress.stopAnimating()
-                }
+        }
+        if shouldResumePlayback { player.play() }
+    }
+
+    private func handleVideoFailure(_ error: (any Error)?, resource: ChatVideoAsset?) {
+        if let error, ChatVideoAsset.isUnsupportedFormat(error, fromDirectURL: resource?.isDirectURL == true) {
+            gallery.markUnsupportedVideo(item)
+            stopVideo()
+            progress.stopAnimating()
+            showFailure(message: String(localized: "This video format isn’t supported on this device."),
+                        showOpenFile: item.source.value is [String: Any])
+            return
+        }
+        // If direct signed-URL playback failed for a transport/expiry reason, fall back once via Core range reads.
+        if resource?.isDirectURL == true, !fellBackFromDirect {
+            fellBackFromDirect = true
+            stopVideo()
+            startVideo(preferDirect: false)
+            return
+        }
+        stopVideo()
+        progress.stopAnimating()
+        showFailure(message: String(localized: "Could not load this video."),
+                    showOpenFile: item.source.value is [String: Any])
+    }
+
+    /// Reuses an existing image, the account disk cache, or the already-open playback `AVURLAsset` to populate
+    /// `imageView.image` (for accurate `.zoom` dismiss geometry) and backfill `gallery` + disk cache.
+    private func backfillVideoCover(from resource: ChatVideoAsset) {
+        guard coverBackfill == nil else { return }
+        let needsPageImage = imageView.image == nil
+        let needsGalleryCover = gallery.cached(item, full: false) == nil
+        guard needsPageImage || needsGalleryCover else { return }
+        if needsPageImage, let cached = gallery.cached(item, full: false) {
+            imageView.image = cached
+            layoutImage()
+            return
+        }
+        let boundary = store.boundaryToken
+        if let existing = imageView.image, needsGalleryCover {
+            coverBackfill = Task { [weak self, weak resource] in
+                defer { self?.coverBackfill = nil }
+                guard let self, let resource, self.video === resource, self.store.isCurrent(boundary) else { return }
+                await self.gallery.storeVideoCover(existing, for: self.item, store: self.store, boundary: boundary)
             }
-            if shouldResumePlayback { player.play() }
-        } catch { retry.isHidden = false }
+            return
+        }
+        coverBackfill = Task { [weak self, weak resource] in
+            defer { self?.coverBackfill = nil }
+            guard let self, let resource, self.video === resource, self.store.isCurrent(boundary) else { return }
+            let diskCover: UIImage?
+            if let accountID = self.store.session?.user.id, let videoCovers = self.store.videoCovers {
+                diskCover = await videoCovers.load(accountID: accountID, cacheKey: self.item.cacheKey)
+            } else {
+                diskCover = nil
+            }
+            guard !Task.isCancelled, self.video === resource, self.store.isCurrent(boundary) else { return }
+            let cover: UIImage
+            let persistToDisk: Bool
+            if let diskCover {
+                cover = diskCover
+                persistToDisk = false
+            } else if let extracted = try? await resource.cover(maxPixel: 640, closeOnCancel: false) {
+                cover = extracted
+                persistToDisk = true
+            } else {
+                return
+            }
+            guard !Task.isCancelled, self.video === resource, self.store.isCurrent(boundary) else { return }
+            if self.imageView.image == nil {
+                self.imageView.image = cover
+                self.layoutImage()
+            }
+            await self.gallery.storeVideoCover(cover, for: self.item, store: self.store, boundary: boundary,
+                                               persistToDisk: persistToDisk)
+        }
     }
 
     private func stopVideo() {
+        videoPrepare?.cancel(); videoPrepare = nil
+        coverBackfill?.cancel(); coverBackfill = nil
         readyObservation = nil; failureObservation = nil
         videoController?.player?.pause()
         videoController?.player?.replaceCurrentItem(with: nil)
@@ -473,5 +707,38 @@ final class ChatMediaPage: UIViewController, UIScrollViewDelegate, @preconcurren
             scroll.zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
                                   width: size.width, height: size.height), animated: !UIAccessibility.isReduceMotionEnabled)
         }
+    }
+}
+
+/// Hosts `UIActivityViewController` inside a `.pageSheet` (compact) or `.popover` (regular) container so iOS 27 /
+/// unfolded iPhone Duo honors the sheet/popover anchor instead of center-scaling a bare activity controller.
+@MainActor private final class VideoActivitySheetContainer: UIViewController {
+    private let activity: UIActivityViewController
+    private static let popoverSize = CGSize(width: 360, height: 480)
+
+    init(activity: UIActivityViewController, style: UIModalPresentationStyle) {
+        self.activity = activity
+        super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = style
+        if style == .popover { preferredContentSize = Self.popoverSize }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        addChild(activity)
+        activity.view.frame = view.bounds
+        activity.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(activity.view)
+        activity.didMove(toParent: self)
+    }
+
+    override func preferredContentSizeDidChange(forChildContentContainer container: any UIContentContainer) {
+        super.preferredContentSizeDidChange(forChildContentContainer: container)
+        let size = container.preferredContentSize
+        guard modalPresentationStyle == .popover, size.width > 0, size.height > 0 else { return }
+        preferredContentSize = CGSize(width: Self.popoverSize.width, height: size.height)
     }
 }

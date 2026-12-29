@@ -2,9 +2,15 @@
 //! station's command line (bin/comma-station, the desktop app and the installer call it).
 //!
 //! `run` is the launcher's own: it holds the data directory's lock, the two listening ports and the pid that
-//! run/station.json names, and runs the station's Node process under it (run.rs), starting a new one beside it on
-//! SIGUSR2 and letting the old one go once the new one is ready. Every other command is Node's: exec'd with the same
-//! arguments. `handoff-version` says 2: a Rust station asked to hand over to this binary does not exec it.
+//! run/station.json names, and runs the station's process under it (run.rs), starting a new one beside it on
+//! SIGUSR2 and letting the old one go once the new one is ready. Every other command (`enroll`, `status`, `id`,
+//! `channel`, `comma-client`, `computer-use`) is exec'd with the same arguments: Node by default (zero probe
+//! overhead), or the Pion station when Pion is selected (or the release's only engine) and advertises the command in
+//! `--version`. `handoff-version` says 2: a Rust station asked to hand over to this binary does not exec it.
+//!
+//! A release may have the Pion station and no Node (no station/main.js, engine.rs `pion_only`): `run` runs Pion there,
+//! and any other command runs Pion when Pion advertises it in `--version`, or exits 2 with a message instead of
+//! looking for Node.
 
 mod data;
 mod engine;
@@ -28,7 +34,7 @@ const NODE_IN_APP: &str = "node/bin/node";
 /// Node's own Windows layout: node.exe at the top of its directory.
 #[cfg(windows)]
 const NODE_IN_APP: &str = "node/node.exe";
-const MAIN_IN_APP: &str = "station/main.js";
+pub(crate) const MAIN_IN_APP: &str = "station/main.js";
 /// Node to run instead of the release's (tests, development).
 const NODE_VAR: &str = "COMMA_STATION_NODE";
 /// The handoff this binary reads: none of the Rust station's (which is 1).
@@ -90,23 +96,40 @@ fn main() {
             std::process::exit(run::run(run::Options { data, app: PathBuf::from(app), port, named, with_parent, rest }));
         }
         Some("handoff-version") => println!("{HANDOFF_VERSION}"),
-        // The connector's commands (`comma` for the agents, Computer Use for the app) are Node's too.
-        Some("enroll" | "status" | "id" | "channel" | "comma-client" | "computer-use") => {
-            let app = app.map(PathBuf::from).or_else(app_of_this_binary).unwrap_or_else(|| {
-                eprintln!("the release this binary belongs to (with {MAIN_IN_APP}) was not found; give it as --app DIR");
+        // Non-`run` commands route to Node by default, or to Pion when Pion is selected (or sole engine) and supports
+        // the command.
+        Some(command @ ("enroll" | "status" | "id" | "channel" | "comma-client" | "computer-use")) => {
+            let app = app.filter(|s| !s.is_empty()).map(PathBuf::from).or_else(app_of_this_binary).unwrap_or_else(|| {
+                eprintln!("the release this binary belongs to (with {MAIN_IN_APP}, or the Pion station) was not found; give it as --app DIR");
                 std::process::exit(1);
             });
-            let mut command = std::process::Command::new(node(&app));
-            command.arg(main_js(&app)).args(&given);
+            let data = data::peek_data_dir(&data::home(), data.filter(|s| !s.is_empty()).or_else(|| data::var("DATA")).map(PathBuf::from));
+            let (program, mut cmd) = match engine::cli_target(&app, &data, command) {
+                Ok(engine::CliTarget::Pion(bin)) => {
+                    let mut cmd = std::process::Command::new(&bin);
+                    cmd.args(&given);
+                    (bin, cmd)
+                }
+                Ok(engine::CliTarget::Node) => {
+                    let bin = node(&app);
+                    let mut cmd = std::process::Command::new(&bin);
+                    cmd.arg(main_js(&app)).args(&given);
+                    (bin, cmd)
+                }
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    std::process::exit(2);
+                }
+            };
             #[cfg(unix)]
-            let error = command.exec();
-            // No exec on Windows: Node runs as a child, its code this process's.
+            let error = cmd.exec();
+            // No exec on Windows: the target runs as a child, its code this process's.
             #[cfg(windows)]
-            let error = match command.status() {
+            let error = match cmd.status() {
                 Ok(status) => std::process::exit(status.code().unwrap_or(1)),
                 Err(error) => error,
             };
-            eprintln!("{} did not run: {error}", node(&app).display());
+            eprintln!("{} did not run: {error}", program.display());
             std::process::exit(1);
         }
         _ => usage(),
@@ -114,14 +137,14 @@ fn main() {
 }
 
 /// The release this binary is in, when not given (`comma-station status` gives none): the nearest directory above it that
-/// has the station's script.
+/// has the station's script, or the Pion station (a release without Node has no script).
 fn app_of_this_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     app_above(&exe)
 }
 
 fn app_above(exe: &Path) -> Option<PathBuf> {
-    exe.ancestors().skip(1).find(|dir| main_js(dir).is_file()).map(Path::to_path_buf)
+    exe.ancestors().skip(1).find(|dir| main_js(dir).is_file() || engine::pion_in(dir).is_file()).map(Path::to_path_buf)
 }
 
 #[cfg(test)]
@@ -135,5 +158,15 @@ mod tests {
         assert_eq!(super::app_above(&dir.join("mesh/target/release/comma-station")), Some(dir.clone()));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(super::app_above(std::path::Path::new("/nowhere/at/all/x")), None);
+    }
+
+    #[test]
+    fn a_release_without_node_is_found_above_the_binary_by_its_pion_station() {
+        let dir = std::env::temp_dir().join(format!("launcher-app-pion-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("station")).unwrap();
+        std::fs::create_dir_all(dir.join("mesh/target/release")).unwrap();
+        std::fs::write(crate::engine::pion_in(&dir), "").unwrap();
+        assert_eq!(super::app_above(&dir.join("mesh/target/release/comma-station")), Some(dir.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

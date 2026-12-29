@@ -75,8 +75,8 @@ export const motionDuration = {
   hoverCardEnter: 190,
   hoverCardExit: 140,
   iconSwap: 250,
-  dialogEnter: 250,
-  dialogExit: 200,
+  dialogEnter: 180,
+  dialogExit: 130,
   imageFilmstrip: 400,
   revealItem: 100,
   revealStagger: 30,
@@ -199,6 +199,8 @@ export const motionDuration = {
    * welcome page. Quick, but slow enough to follow as one stroke of light.
    */
   onboardingSweep: 1000,
+  /** Reduced-motion white flash replacing the onboarding sweep. */
+  onboardingFlash: 450,
   /** The light field and the dim fading away to reveal what lies behind. */
   onboardingExit: 600,
   /**
@@ -306,7 +308,8 @@ const namedCurves: Record<string, string> = {
   linear: "cubic-bezier(0, 0, 1, 1)",
 };
 
-function easingFunction(curve: string): (progress: number) => number {
+/** `curve` as a function, for what is drawn frame by frame. */
+export function easingFunction(curve: string): (progress: number) => number {
   const match = /^cubic-bezier\(([^)]*)\)$/.exec(namedCurves[curve] ?? curve);
   const points = match?.[1]?.split(",").map(Number) ?? [];
   if (points.length !== 4 || points.some((point) => !Number.isFinite(point)))
@@ -348,6 +351,10 @@ export const motionLoop = {
   shortcutWiggle: loopEasing(motionEasing.iconSwap, motionDuration.stateChange),
   /** A skeleton's shimmer crossing it. */
   skeletonShimmer: loopEasing(motionEasing.iconSwap, 1400),
+  /** Unconnected Meetings card 3D logo flip: accelerating first half (250 ms). */
+  calendarFlipOut: loopEasing("cubic-bezier(0.55, 0, 1, 0.6)", 250),
+  /** Unconnected Meetings card 3D logo flip: decelerating second half (250 ms). */
+  calendarFlipIn: loopEasing("cubic-bezier(0, 0.4, 0.25, 1)", 250),
 } as const;
 
 /**
@@ -450,6 +457,208 @@ export const motionRailFold = {
 export const motionNotchResize = {
   stiffness: 520,
   damping: 41,
+} as const;
+
+/**
+ * A widget being made: a fine grid that divides its card evenly, on which pens
+ * draw the blocks of a page, one layout after another. In a scene each pen's
+ * light goes along the lines of `path` to a corner of its block, leaving a trail
+ * that fades; there it parts in two, which draw the block's edges both ways
+ * round and meet at the corner across, `to`. The block then lights up, its
+ * `bars` (`[column, foot, cells high]`) rise from its foot, and all of it goes
+ * back into the light, which leaves for the next scene from where it is. The
+ * lights a scene ends with stand where the next one's set off, and the last
+ * scene's where the first one's do.
+ */
+export const motionWidgetGrid = {
+  /** In ms; everything in a scene takes one or more of these, on `motionEasing.lightSweep`. */
+  beat: 420,
+  /** A scene's beats, and what each pen starts after the one before it. */
+  scene: 8,
+  stagger: 0.25,
+  /** How strong and how large a light at rest is; one on its way is 1. */
+  dim: 0.5,
+  small: 0.8,
+  rows: 7,
+  regular: {
+    columns: 7,
+    scenes: [
+      [
+        {
+          path: [
+            [1, 5],
+            [1, 1],
+          ],
+          to: [6, 2],
+          bars: [],
+        },
+        {
+          path: [
+            [6, 4],
+            [6, 6],
+          ],
+          to: [1, 3],
+          bars: [
+            [2, 6, 1],
+            [3, 6, 1],
+            [4, 6, 2],
+          ],
+        },
+      ],
+      [
+        {
+          path: [
+            [1, 3],
+            [1, 6],
+          ],
+          to: [3, 1],
+          bars: [],
+        },
+        {
+          path: [
+            [6, 2],
+            [6, 1],
+          ],
+          to: [4, 6],
+          bars: [],
+        },
+      ],
+      [
+        {
+          path: [
+            [3, 1],
+            [1, 1],
+          ],
+          to: [6, 4],
+          bars: [
+            [2, 4, 1],
+            [3, 4, 2],
+            [4, 4, 1],
+          ],
+        },
+        {
+          path: [
+            [4, 6],
+            [6, 6],
+          ],
+          to: [1, 5],
+          bars: [],
+        },
+      ],
+    ],
+  },
+  large: {
+    columns: 14,
+    scenes: [
+      [
+        {
+          path: [
+            [1, 3],
+            [1, 1],
+            [5, 1],
+          ],
+          to: [1, 4],
+          bars: [],
+        },
+        {
+          path: [
+            [7, 4],
+            [6, 4],
+          ],
+          to: [13, 1],
+          bars: [
+            [7, 4, 1],
+            [8, 4, 1],
+            [9, 4, 2],
+            [10, 4, 1],
+            [11, 4, 2],
+          ],
+        },
+        {
+          path: [
+            [1, 4],
+            [1, 5],
+          ],
+          to: [13, 6],
+          bars: [],
+        },
+      ],
+      [
+        {
+          path: [
+            [1, 4],
+            [1, 1],
+          ],
+          to: [8, 6],
+          bars: [
+            [2, 6, 1],
+            [3, 6, 2],
+            [4, 6, 2],
+            [5, 6, 3],
+            [6, 6, 4],
+          ],
+        },
+        {
+          path: [
+            [13, 1],
+            [9, 1],
+          ],
+          to: [13, 3],
+          bars: [],
+        },
+        {
+          path: [
+            [13, 6],
+            [9, 6],
+          ],
+          to: [13, 4],
+          bars: [],
+        },
+      ],
+      [
+        {
+          path: [
+            [13, 3],
+            [13, 1],
+          ],
+          to: [1, 3],
+          bars: [],
+        },
+        {
+          path: [
+            [8, 6],
+            [6, 6],
+          ],
+          to: [1, 4],
+          bars: [],
+        },
+        {
+          path: [
+            [13, 4],
+            [13, 6],
+          ],
+          to: [7, 4],
+          bars: [],
+        },
+      ],
+    ],
+  },
+} as const;
+
+/**
+ * The page of a widget just made: the lights still on the grid run together at
+ * its middle in `gather` ms from wherever they are, while the card draws in to
+ * `from`; there they burst into a sheen that crosses the card both ways, the
+ * page comes in, and the card springs back to its size. All of it is over
+ * after `duration`.
+ */
+export const motionWidgetCast = {
+  gather: 190,
+  duration: 700,
+  from: 0.965,
+  /** The spring back: SwiftUI's response, in ms, and damping fraction. */
+  response: 300,
+  damping: 0.5,
 } as const;
 
 /**

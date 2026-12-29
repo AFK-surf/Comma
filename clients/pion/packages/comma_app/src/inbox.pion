@@ -1390,7 +1390,7 @@ pub fn inbox_rail(
                   // (InboxJoinedRowView's menu: Delete notification alone)
                   let no_tasks : Array[String] = []
                   [delete_notification_item(m, no_tasks, [(id, signals::untracked(fn() { m.joined_grant_at(comma_app_state::inbox_joined_of(id).unwrap_or("")) }))])]
-                }, on_menu_open~, register_menu~, unified=signals::untracked(fn() { m.home_spaces_enabled() }))
+                }, on_menu_open~, register_menu~, unified=true)
               }
               Some(InboxWindowRow::TaskEntry(t)) => {
                 let id = t.id
@@ -1403,7 +1403,7 @@ pub fn inbox_rail(
                 let live = fn() { match task_items.get(id) { Some(x) => x; None => t } }
                 let said = fn() { let x = live(); if x.report != "" { inbox_subtitle(x.report) } else { status_of(x.state).label(locale()) } }
                 task_hover_intent(row, fn() { id })
-                let _ = inbox_row(row, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, press_task, avatar=fn(slot : view::View) { inbox_task_avatar(slot, m, fn() { match task_faces.get(id) { Some(x) => (x.1, x.2, x.3); None => ("", "", "") } }) }, badge_by=fn() { Some(inbox_status_badge(live().state)) }, subtitle=said, title_by=fn() { let x = comma_app_state::squish(live().title); if x == "" { msg("inbox_task_untitled") } else { x } }, label_by=fn() { inbox_task_label(m, live()) }, layer=f.layer, actions=fn() { inbox_item_actions(m, id, signals::untracked(fn() { m.inbox_unread.get().contains(id) })) }, on_menu_open~, register_menu~, unified=signals::untracked(fn() { m.home_spaces_enabled() }))
+                let _ = inbox_row(row, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, press_task, avatar=fn(slot : view::View) { inbox_task_avatar(slot, m, fn() { match task_faces.get(id) { Some(x) => (x.1, x.2, x.3); None => ("", "", "") } }) }, badge_by=fn() { Some(inbox_status_badge(live().state)) }, subtitle=said, title_by=fn() { let x = comma_app_state::squish(live().title); if x == "" { msg("inbox_task_untitled") } else { x } }, label_by=fn() { inbox_task_label(m, live()) }, layer=f.layer, actions=fn() { inbox_item_actions(m, id, signals::untracked(fn() { m.inbox_unread.get().contains(id) })) }, on_menu_open~, register_menu~, unified=true)
               }
               Some(InboxWindowRow::SaidEntry(t)) => {
                 let id = t.id
@@ -1532,15 +1532,7 @@ pub fn sequence_stepper(parent : view::View, at : () -> (Int, Int), step : (Int)
 ///|
 /// The Inbox in `parent` (InboxWorkspace): its list on the chrome, what it opens on the canvas.
 pub fn inbox_page(parent : view::View, f : Frame, dialogs~ : Bool = true, active~ : () -> Bool = fn() { true }) -> Unit {
-  let m = f.model
-  parent.switch_by(fn() { m.home_spaces_enabled() }, fn(slot : view::View, unified : Bool) -> Unit {
-    let _ = slot.fill()
-    if !unified {
-      legacy_inbox_page(slot, f, dialogs~)
-      return
-    }
-    unified_inbox_page(slot, f, dialogs~, active~)
-  })
+  unified_inbox_page(parent, f, dialogs~, active~)
 }
 
 fn unified_inbox_page(parent : view::View, f : Frame, dialogs~ : Bool = true, active~ : () -> Bool = fn() { true }) -> Unit {
@@ -2030,7 +2022,7 @@ fn inbox_request_row(
         Some(r) => msg("task_request_chip_to", args=[("name", if r.to != "" { r.to } else { msg("task_requests_unknown_person") })]) + " · " + (if r.reply != "" { r.reply } else { sent_status_words(r) })
         None => ""
       }
-    }, on_menu_open~, register_menu~, unified=signals::untracked(fn() { m.home_spaces_enabled() }))
+    }, on_menu_open~, register_menu~, unified=true)
   } else {
     let waiting = match incoming_request(sf, rid) {
       Some(r) => r.status == "pending"
@@ -2064,9 +2056,9 @@ fn inbox_request_row(
     if waiting {
       let _ = inbox_row(parent, t, selected, dot, when, open, layer=f.layer, actions=fn() {
         [comma_ui::menu_item(msg("task_requests_decline"), fn() { request_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(rid, "")) }, icon=ic("CircleXIcon"))]
-      }, avatar=face, badge=orange, subtitle=said, on_menu_open~, register_menu~, unified=signals::untracked(fn() { m.home_spaces_enabled() }))
+      }, avatar=face, badge=orange, subtitle=said, on_menu_open~, register_menu~, unified=true)
     } else {
-      let _ = inbox_row(parent, t, selected, dot, when, open, avatar=face, badge=orange, subtitle=said, unified=signals::untracked(fn() { m.home_spaces_enabled() }))
+      let _ = inbox_row(parent, t, selected, dot, when, open, avatar=face, badge=orange, subtitle=said, unified=true)
     }
   }
 }
@@ -3063,7 +3055,7 @@ fn inbox_collab_row(
   let _ = inbox_row(parent, t, selected, dot, when, fn() {
     open_row(m, id)
     on_open()
-  }, avatar=face, badge=comma_ui::InboxBadge::{ icon: comma_icons::filled_people_group_2, tone: comma_ui::InboxBadgeTone::InboxPurple, shape: comma_ui::InboxBadgeShape::InboxDisc, spins: false }, subtitle=fn() { msg("people_invited_by", args=[("name", t.assignee)]) }, unified=signals::untracked(fn() { m.home_spaces_enabled() }))
+  }, avatar=face, badge=comma_ui::InboxBadge::{ icon: comma_icons::filled_people_group_2, tone: comma_ui::InboxBadgeTone::InboxPurple, shape: comma_ui::InboxBadgeShape::InboxDisc, spins: false }, subtitle=fn() { msg("people_invited_by", args=[("name", t.assignee)]) }, unified=true)
 }
 
 fn collab_invited(sf : comma_app_state::SettingsFeed, id : String) -> Option[comma_app_state::CollabRow] {

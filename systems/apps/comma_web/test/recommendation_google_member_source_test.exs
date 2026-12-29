@@ -653,6 +653,144 @@ defmodule CommaWeb.RecommendationGoogleMemberSourceTest do
              Source.read("googlecalendar", request(routes), SystemsClock.utc_now())
   end
 
+  test "Calendar admits the owner's own birthday/anniversary events with sanitized properties and excludes contact birthdays" do
+    self_birthday = %{
+      "id" => "bday-self",
+      "status" => "confirmed",
+      "eventType" => "birthday",
+      "summary" => "Happy birthday!",
+      "htmlLink" => "https://calendar.google.com/event/bday-self",
+      "start" => %{"date" => "2026-12-28"},
+      "end" => %{"date" => "2026-12-29"},
+      "birthdayProperties" => %{"type" => "self"}
+    }
+
+    own_anniversary = %{
+      "id" => "anniv-own",
+      "status" => "confirmed",
+      "eventType" => "birthday",
+      "summary" => "Wedding Anniversary",
+      "htmlLink" => "https://calendar.google.com/event/anniv-own",
+      "start" => %{"date" => "2026-12-29"},
+      "end" => %{"date" => "2026-12-30"},
+      "organizer" => %{"self" => true},
+      "birthdayProperties" => %{"type" => "custom", "customTypeName" => "Wedding"}
+    }
+
+    manual_family_bday = %{
+      "id" => "bday-family-manual",
+      "status" => "confirmed",
+      "eventType" => "birthday",
+      "summary" => "Mom's Birthday",
+      "htmlLink" => "https://calendar.google.com/event/bday-family-manual",
+      "start" => %{"date" => "2026-12-30"},
+      "end" => %{"date" => "2026-12-31"},
+      "organizer" => %{"self" => true},
+      "birthdayProperties" => %{"type" => "birthday"}
+    }
+
+    contact_birthday = %{
+      "id" => "bday-contact",
+      "status" => "confirmed",
+      "eventType" => "birthday",
+      "summary" => "Alex's birthday",
+      "htmlLink" => "https://calendar.google.com/event/bday-contact",
+      "start" => %{"date" => "2026-12-28"},
+      "end" => %{"date" => "2026-12-29"},
+      "birthdayProperties" => %{"type" => "birthday", "contact" => "people/c12345"}
+    }
+
+    contact_linked_self = %{
+      "id" => "bday-contact-linked",
+      "status" => "confirmed",
+      "eventType" => "birthday",
+      "summary" => "Contact record",
+      "htmlLink" => "https://calendar.google.com/event/bday-contact-linked",
+      "start" => %{"date" => "2026-12-28"},
+      "end" => %{"date" => "2026-12-29"},
+      "birthdayProperties" => %{"type" => "self", "contact" => "people/c99999"}
+    }
+
+    timed_meeting = %{
+      "id" => "meet-1",
+      "status" => "confirmed",
+      "eventType" => "default",
+      "summary" => "Weekly sync",
+      "htmlLink" => "https://calendar.google.com/event/meet-1",
+      "start" => %{"dateTime" => "2026-12-28T10:00:00Z"},
+      "end" => %{"dateTime" => "2026-12-28T10:30:00Z"},
+      "organizer" => %{"self" => true}
+    }
+
+    ooo_event = %{
+      "id" => "ooo-1",
+      "status" => "confirmed",
+      "eventType" => "outOfOffice",
+      "summary" => "Out of office",
+      "htmlLink" => "https://calendar.google.com/event/ooo-1",
+      "start" => %{"dateTime" => "2026-12-29T09:00:00Z"},
+      "end" => %{"dateTime" => "2026-12-31T18:00:00Z"},
+      "organizer" => %{"self" => true}
+    }
+
+    focus_event = %{
+      "id" => "focus-1",
+      "status" => "confirmed",
+      "eventType" => "focusTime",
+      "summary" => "Focus time",
+      "htmlLink" => "https://calendar.google.com/event/focus-1",
+      "organizer" => %{"self" => true}
+    }
+
+    routes = [
+      {@calendar, {:ok, %{"id" => "member@example.com"}}},
+      {@calendar <> "/events",
+       {:ok,
+        %{
+          "items" => [
+            self_birthday,
+            own_anniversary,
+            manual_family_bday,
+            contact_birthday,
+            contact_linked_self,
+            timed_meeting,
+            ooo_event,
+            focus_event
+          ]
+        }}}
+    ]
+
+    assert {:ok, %{"items" => items}, _} =
+             Source.read("googlecalendar", request(routes), ~U[2026-12-28 01:00:00Z])
+
+    by_id = Map.new(items, &{&1["id"], &1})
+
+    assert Map.keys(by_id) |> Enum.sort() ==
+             ~w(anniv-own bday-family-manual bday-self meet-1 ooo-1)
+
+    assert by_id["ooo-1"]["eventType"] == "outOfOffice"
+    refute Map.has_key?(by_id["ooo-1"], "birthdayProperties")
+
+    assert by_id["bday-self"]["allDay"] == true
+    assert by_id["bday-self"]["eventType"] == "birthday"
+    assert by_id["bday-self"]["birthdayProperties"] == %{"type" => "self"}
+
+    assert by_id["anniv-own"]["allDay"] == true
+    assert by_id["anniv-own"]["eventType"] == "birthday"
+
+    assert by_id["anniv-own"]["birthdayProperties"] == %{
+             "type" => "custom",
+             "customTypeName" => "Wedding"
+           }
+
+    assert by_id["bday-family-manual"]["birthdayProperties"] == %{"type" => "birthday"}
+
+    # Existing timed default events keep their exact key shape with zero churn.
+    refute Map.has_key?(by_id["meet-1"], "allDay")
+    refute Map.has_key?(by_id["meet-1"], "eventType")
+    refute Map.has_key?(by_id["meet-1"], "birthdayProperties")
+  end
+
   test "Drive requires verified ownership, not mere visibility or sharing" do
     file = %{
       "id" => "d1",

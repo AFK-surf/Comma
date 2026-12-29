@@ -63,6 +63,25 @@ test "billing e2e: the summary's grants make the allowance (64% of 20,000) and t
   debug_assert(v.plans.length() == 3 && v.plans[2].mode == "payment" && v.plans[0].package_code == "pro", "the packs come with the plans")
 }
 
+test "billing e2e: signup and retired grants count alongside a grant with only a catalog amount" {
+  let h = pb_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::Open("usage")))
+  let summary = "{\"billing_account_id\":\"ba\",\"current_credits\":3000,\"active_grants\":[" +
+    "{\"id\":\"signup\",\"package_code\":null,\"original_credits\":2000,\"source_type\":\"comma_signup\"}," +
+    "{\"id\":\"old\",\"package_code\":\"retired\",\"package_version\":\"1\",\"original_credits\":8000,\"source_type\":\"subscription_cycle\"}," +
+    "{\"id\":\"catalog\",\"package_code\":\"pro\",\"package_version\":\"1\",\"source_type\":\"subscription_cycle\"}]}"
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 200, summary), "summary")
+  debug_assert(h.respond("GET", "/v1/comma/billing/plans", 200, PB_PLANS), "plans")
+  let v = h.core.extra()
+  match v.summary {
+    Some(s) => {
+      debug_assert(comma_protocol::credit_allowance(s, v.plans) == Some((10, 30000L)), "10% of the three grants' original credits remains")
+      debug_assert(comma_protocol::credit_warning_of(s, v.plans) == Some(comma_protocol::CreditWarning::{ threshold: 10, percent: 10, exhaustion_scope: "" }), "the combined allowance reaches the 10% warning")
+    }
+    None => debug_assert(false, "no summary")
+  }
+}
+
 test "billing e2e: a plan change is quoted first, made only once confirmed under the quote, and never checks out" {
   let h = pb_host()
   pb_usage(h)

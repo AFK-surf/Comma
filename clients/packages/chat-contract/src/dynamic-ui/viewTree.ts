@@ -107,7 +107,58 @@ export const VIEW_BRANDS = [
 ] as const;
 export type ViewGlyph = (typeof VIEW_ICONS)[number];
 export type ViewBrand = (typeof VIEW_BRANDS)[number];
-export type ViewIcon = ViewGlyph | ViewBrand;
+export type ViewIcon = ViewGlyph | ViewBrand | `https://${string}`;
+
+function isPrivateIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  const [a, b] = nums as [number, number, number, number];
+  return (
+    a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a >= 224
+  );
+}
+
+/** Whether `value` is a validated public `https://` App Logo URL (matches SalixStore.DynamicUIView). */
+export function isPublicHttpsIconUrl(value: string): boolean {
+  if (value.length > 512 || !value.startsWith("https://")) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f || code === 0x5c) return false;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password)
+      return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host.endsWith(".")) return false;
+    if (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal")
+    ) {
+      return false;
+    }
+    if (host.startsWith("[") || host.includes(":")) return false;
+    if (/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(host)) {
+      return !isPrivateIpv4(host);
+    }
+    const lastLabel = host.split(".").at(-1) ?? "";
+    if (/^(\d+|0x[0-9a-f]+)$/i.test(lastLabel)) return false;
+    return host.includes(".");
+  } catch {
+    return false;
+  }
+}
 
 /** Where a thing stands: each has one glyph and one colour everywhere. */
 export type ViewStatus = "done" | "active" | "waiting" | "failed" | "todo";
@@ -1164,3 +1215,7 @@ export function isSafeSvgShape(shape: unknown): shape is ViewSvgShape {
       return false;
   }
 }
+
+export * from "./cir";
+export * from "./cirVm";
+export * from "./v5ToCir";

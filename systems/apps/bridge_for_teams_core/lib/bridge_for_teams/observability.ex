@@ -1923,12 +1923,14 @@ defmodule BridgeForTeams.Observability do
   end
 
   defp default_subject_type("bot"), do: "project"
+  defp default_subject_type("slack_bot"), do: "project"
   defp default_subject_type("slack_calendar"), do: "project"
   defp default_subject_type("lark_bot"), do: "project"
   defp default_subject_type("sso"), do: "org"
   defp default_subject_type(_surface), do: "unknown"
 
   defp default_subject_id("bot", _org_id, project_id), do: project_id
+  defp default_subject_id("slack_bot", _org_id, project_id), do: project_id
   defp default_subject_id("slack_calendar", _org_id, project_id), do: project_id
   defp default_subject_id("lark_bot", _org_id, project_id), do: project_id
   defp default_subject_id("sso", org_id, _project_id), do: org_id

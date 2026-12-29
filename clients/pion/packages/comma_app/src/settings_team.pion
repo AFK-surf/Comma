@@ -84,7 +84,9 @@ fn render_team_state_if_needed(c : view::View, m : comma_app_state::AppModel) ->
           if failed {
             row_button(x, fn() { msg("common_retry") }, fn() {
               act_do(m, comma_app_state::SettingsCmd::RefreshTeam)
-              m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
+              if signals::untracked(fn() { m.settings.get() != Some(comma_app_state::SettingsTab::TeamUsage) }) {
+                m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenTeam(""))))
+              }
             })
           } else {
             let _ = comma_ui::badge_node(x, fn() { msg("common_loading") }, tone=comma_ui::Tone::Gray)

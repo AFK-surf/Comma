@@ -1,5 +1,6 @@
 import { GoogleAuth } from "google-auth-library";
 
+import { clientRelay24hQueries, commaProductSlug } from "./dashboards/comma-product.js";
 import { environments } from "./environments.js";
 import { dashboardDefinitions } from "./inventory.js";
 import type { DashboardJson } from "./validate.js";
@@ -34,6 +35,14 @@ const requiredQueries = new Set([
   "comma-staging-billing/601/A",
 ]);
 
+const printValues =
+  process.argv.includes("--print-values") || process.env.SMOKE_PRINT_VALUES === "1";
+const maxSeriesPerQuery = 20;
+const safeLabelNames = [
+  "variant", "platform", "app_version", "status", "result",
+  "outcome", "kind", "reason", "workload",
+];
+
 const staging = requireStagingEnvironment();
 // The live project id is release configuration, not repository content.
 const stagingProject = process.env.GCP_PROJECT_ID_STAGING;
@@ -64,14 +73,17 @@ for (const query of queries) {
       params: { query: query.expression },
     });
     const status = response.data.status;
-    const count = Array.isArray(response.data.data?.result)
-      ? response.data.data.result.length
-      : 0;
+    const result = response.data.data?.result;
+    const series = Array.isArray(result) ? result : [];
+    const count = series.length;
     const valid = status === "success";
     const passed = valid && (!query.required || count > 0);
     console.log(
       `${query.name}\tstatus=${String(status)}\tcount=${count}\trequired=${query.required}`,
     );
+    if (printValues && valid) {
+      printQueryValues(query.name, series);
+    }
     failed ||= !passed;
   } catch (error) {
     const status = isHttpError(error)
@@ -108,6 +120,12 @@ function collectQueries(): readonly SmokeQuery[] {
       }
     }
   }
+  if (printValues) {
+    const dashboardUid = `${staging.uidPrefix}-${commaProductSlug}`;
+    for (const [ref, expression] of Object.entries(clientRelay24hQueries)) {
+      queries.push({ name: `${dashboardUid}/${ref}`, expression, required: false });
+    }
+  }
   return queries;
 }
 
@@ -125,4 +143,38 @@ function isHttpError(
   error: unknown,
 ): error is { readonly response?: { readonly status?: unknown } } {
   return typeof error === "object" && error !== null && "response" in error;
+}
+
+function printQueryValues(queryName: string, series: readonly unknown[]) {
+  for (const entry of series.slice(0, maxSeriesPerQuery)) {
+    const row = asRecord(entry);
+    const metric = asRecord(row?.metric);
+    const labels = safeLabelNames.flatMap((name) => {
+      const label = metric?.[name];
+      return typeof label === "string" && /^[A-Za-z0-9_.+-]{1,64}$/.test(label)
+        ? [`${name}=${JSON.stringify(label)}`]
+        : [];
+    });
+
+    const point = row?.value ?? (Array.isArray(row?.values) ? row.values.at(-1) : undefined);
+    const sample: unknown = Array.isArray(point) ? point[1] : undefined;
+    const value =
+      typeof sample === "string" &&
+      sample.length <= 64 &&
+      /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(sample) &&
+      Number.isFinite(Number(sample))
+        ? sample
+        : "unavailable";
+    console.log([queryName, ...labels, `value=${value}`].join("\t"));
+  }
+
+  if (series.length > maxSeriesPerQuery) {
+    console.log(`${queryName}\tomitted=${series.length - maxSeriesPerQuery}`);
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : undefined;
 }

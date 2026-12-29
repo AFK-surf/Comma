@@ -28,11 +28,21 @@ defmodule SalixAgent.VisibleReply do
 
   def authorize(_agent_id, _scope), do: :none
 
-  @spec publish_delta(String.t(), String.t(), map(), String.t(), String.t() | nil) :: :ok
-  def publish_delta(agent_id, session_id, scope, cumulative_text, raw_delta)
-      when is_binary(cumulative_text) and (is_binary(raw_delta) or is_nil(raw_delta)) do
+  @spec publish_delta(
+          String.t(),
+          String.t(),
+          map(),
+          String.t(),
+          String.t() | nil,
+          map() | nil
+        ) :: :ok
+  def publish_delta(agent_id, session_id, scope, cumulative_text, raw_delta, ui \\ nil)
+
+  def publish_delta(agent_id, session_id, scope, cumulative_text, raw_delta, ui)
+      when is_binary(cumulative_text) and (is_binary(raw_delta) or is_nil(raw_delta)) and
+             (is_nil(ui) or is_map(ui)) do
     if valid_terminal_scope?(scope) do
-      if DraftSurface.put(agent_id, session_id, scope, cumulative_text) == :changed do
+      if DraftSurface.put(agent_id, session_id, scope, cumulative_text, ui) == :changed do
         SessionActivity.notify(agent_id, session_id)
       end
     else

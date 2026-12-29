@@ -1,0 +1,17 @@
+[package]
+name = "store_s2b_probe"
+version = "0.1.0"
+
+[dependencies]
+base_codec = { workspace = true }
+station_store = { workspace = true }
+sql_db = { workspace = true }
+fs = { workspace = true }
+os = { workspace = true }
+
+[link.windows]
+c_sources = [
+  "../packages/host_shim/native/station_host.c",
+  "../packages/host_shim/native/host_shell_test_stub.c",
+]
+libs = ["shell32", "kernel32"]

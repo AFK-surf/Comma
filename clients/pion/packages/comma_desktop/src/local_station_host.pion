@@ -36,6 +36,8 @@ pub enum StationCmd {
   LocalFileRefResult(Int, String, Int, String)
   // (the local file refs a sent message carried, committed: the core's `LocalFilesCommitted`, each bound once)
   LocalFilesCommitted(ImmArray[String])
+  // (req_id, session_epoch, ref_id, owner_user_id) — read local snapshot image bytes off the render thread
+  ReadLocalFilePreview(Int, Int, String, String)
   // Updates the worker's session epoch on sign-in/sign-out/account switch so stale events are dropped on the render thread.
   SetSession(Int)
   SignOut
@@ -76,6 +78,8 @@ pub enum StationEv {
   // All snapshots registered; ready to send chat message: (req_id, conv, text, [(ref_id, display_name, media_type, size)])
   LocalFilesReadyToSend(Int, String, String, ImmArray[(String, String, String, Int64)])
   LocalFilesFailed(Int, String, String)
+  // Async result of `ReadLocalFilePreview`: (req_id, session_epoch, Ok((bytes, mime)) | Err(reason))
+  LocalFilePreviewResult(Int, Int, Result[(ImmBytes, String), String])
   // A workspace's connection, or its Agents' commands, not made: (workspace, why). `home_unavailable`: the system names no home for its `root`, and
   // a connection never has a root that depends on how the app was started (Comma's data, `.`, a temporary folder).
   ConnectorBlocked(String, String)
@@ -101,6 +105,7 @@ pub struct StationWorkerState {
   pub station : LocalStation
   pub connector : WorkspaceConnectorRuntime
   pub snapshots : LocalFileSnapshotStore
+  pub preview_cache : LocalPreviewCache
   pub batches : Map[Int, PendingSnapshotBatch]
   pub local_files_ready : Map[String, Bool]
   pub connected_devices : Map[String, String]
@@ -149,6 +154,7 @@ pub fn StationWorkerState::new(
     station: LocalStation::new(app_dir, station_data, os, bin_override~),
     connector: WorkspaceConnectorRuntime::new(data_dir, station_data, app_dir, home_dir, computer_use_helper_app=cu_helper, synch_bin~, synch_data_dir=data_dir + "/synchronicity", drive_grants~),
     snapshots: LocalFileSnapshotStore::new(data_dir),
+    preview_cache: LocalPreviewCache::new(),
     batches: Map::new(),
     local_files_ready: Map::new(),
     connected_devices: Map::new(),
@@ -593,6 +599,10 @@ pub fn station_step_at(
     StationCmd::SnapshotBytes(req_id, ws, owner_user_id, display_name, media_type, bytes) => {
       match state.snapshots.snapshot_bytes(bytes.to_bytes(), display_name, media_type, owner_user_id, now) {
         Ok(entry) => {
+          let mime = comma_app_state::inline_image_type(entry.display_name, entry.media_type)
+          if mime != "" {
+            state.preview_cache.put(owner_user_id, entry.local_file_ref, bytes, mime, lfs_expires_at(entry))
+          }
           state.batches.set(req_id, PendingSnapshotBatch::{
             ws,
             conv: "__point_ask__",
@@ -622,7 +632,7 @@ pub fn station_step_at(
         // of a whole object, or a write that fails, ends the send as the Electron app's does, ambiguous
         // (registration.ts:166-172), this snapshot kept as it is)
         match state.snapshots.mark_state(ref_id, "registered", now_ms=now) {
-          Ok(_) => ()
+          Ok(updated) => state.preview_cache.update_expiry(ref_id, lfs_expires_at(updated))
           Err(_) => {
             state.fail_batch(req_id, batch.next_idx + 1, "local_file_ambiguous", emit)
             return
@@ -663,7 +673,32 @@ pub fn station_step_at(
     // bound one would be (local_file_snapshot.pion `lfs_ttl`))
     StationCmd::LocalFilesCommitted(refs) => {
       for r in refs.to_array() {
-        let _ = state.snapshots.mark_state(r, "bound", now_ms=now)
+        match state.snapshots.mark_state(r, "bound", now_ms=now) {
+          Ok(updated) => state.preview_cache.update_expiry(r, lfs_expires_at(updated))
+          Err(_) => ()
+        }
+      }
+    }
+    StationCmd::ReadLocalFilePreview(req_id, epoch, ref_id, owner_user_id) => {
+      if epoch != state.session_epoch {
+        emit(StationEv::LocalFilePreviewResult(req_id, epoch, Err("session_changed")))
+        return
+      }
+      if owner_user_id == "" {
+        emit(StationEv::LocalFilePreviewResult(req_id, epoch, Err("owner_mismatch")))
+        return
+      }
+      match state.preview_cache.get(owner_user_id, ref_id, now) {
+        Some((cached, mime)) => emit(StationEv::LocalFilePreviewResult(req_id, epoch, Ok((cached, mime))))
+        None =>
+          match state.snapshots.read_preview_image(ref_id, owner_user_id, now) {
+            Ok(read) => {
+              let imm = read.bytes.to_imm()
+              state.preview_cache.put(owner_user_id, ref_id, imm, read.mime, read.expires_at_ms)
+              emit(StationEv::LocalFilePreviewResult(req_id, epoch, Ok((imm, read.mime))))
+            }
+            Err(why) => emit(StationEv::LocalFilePreviewResult(req_id, epoch, Err(why)))
+          }
       }
     }
     StationCmd::SetSession(epoch) =>
@@ -671,6 +706,7 @@ pub fn station_step_at(
         state.session_epoch = epoch
         state.connected_devices.clear()
         state.connectors_said.clear()
+        state.preview_cache.clear()
       }
     StationCmd::SignOut => {
       for pair in state.connector.shutdown_all() {
@@ -679,6 +715,7 @@ pub fn station_step_at(
       state.sync_local_files_readiness(emit)
       state.sync_connected_devices(emit)
       state.batches.clear()
+      state.preview_cache.clear()
     }
     StationCmd::Shutdown => {
       for pair in state.connector.shutdown_all() {
@@ -687,6 +724,7 @@ pub fn station_step_at(
       state.sync_local_files_readiness(emit)
       state.sync_connected_devices(emit)
       state.batches.clear()
+      state.preview_cache.clear()
       state.station.stop()
     }
   }
@@ -748,6 +786,7 @@ pub struct LocalStationHost {
   mint_reqs : Map[Int, String]
   reg_reqs : Map[Int, (Int, String)]
   point_reqs : Map[Int, (Result[comma_protocol::LocalFileBlock, String]) -> Unit]
+  preview_reqs : Map[Int, (Result[(Bytes, String), String]) -> Unit]
   ready_workspaces : Map[String, Bool]
   pub mut session_epoch : Int
   mut last_session : String
@@ -785,6 +824,7 @@ pub fn LocalStationHost::new(
     mint_reqs: Map::new(),
     reg_reqs: Map::new(),
     point_reqs: Map::new(),
+    preview_reqs: Map::new(),
     ready_workspaces: Map::new(),
     session_epoch: 0,
     last_session: "",
@@ -824,6 +864,9 @@ pub fn LocalStationHost::new(
     },
   )
   bridge.on_local_files_committed(fn(refs : Array[String]) { let _ = h.to_worker(StationCmd::LocalFilesCommitted(refs.to_imm())) })
+  bridge.on_local_file_preview(fn(ref_id : String, done : (Result[(Bytes, String), String]) -> Unit) {
+    h.read_local_file_preview(ref_id, done)
+  })
   bridge.on_host_rpc(fn(r : comma_core::HostRpcResult) { h.on_rpc_result(r) })
   worker.bind(fn(ev : StationEv) { h.on_event(ev) })
   aux.bind(fn(ev : StationEv) { h.on_event(ev) })
@@ -891,6 +934,7 @@ pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
   if sid == "" {
     if self.last_session != "" || self.last_account != "" {
       self.session_epoch = self.session_epoch + 1
+      self.refuse_preview_waits("session_changed")
       self.last_session = ""
       self.last_account = ""
       self.last_ws = ""
@@ -907,6 +951,7 @@ pub fn LocalStationHost::sync_session(self : LocalStationHost) -> Unit {
       self.bridge.forget_local_connectors()
       let _ = self.to_worker(StationCmd::SignOut)
       self.session_epoch = self.session_epoch + 1
+      self.refuse_preview_waits("session_changed")
       let _ = self.to_worker(StationCmd::SetSession(self.session_epoch))
     }
     self.last_session = sid
@@ -1041,6 +1086,42 @@ pub fn LocalStationHost::shutdown(self : LocalStationHost) -> Unit {
   self.stopped = true
   let _ = self.to_worker(StationCmd::Shutdown)
   self.refuse_scope_waits("station_stopped")
+  self.refuse_preview_waits("station_stopped")
+}
+
+///|
+/// Reads an opaque local-file snapshot (`lfi1_…`) image preview asynchronously on the station worker.
+pub fn LocalStationHost::read_local_file_preview(
+  self : LocalStationHost,
+  ref_id : String,
+  done : (Result[(Bytes, String), String]) -> Unit,
+) -> Unit {
+  if self.stopped || self.held != "" {
+    done(Err("unavailable"))
+    return
+  }
+  let uid = self.bridge.session_user_id()
+  if uid == "" {
+    done(Err("not_ready"))
+    return
+  }
+  let req_id = self.fresh_id()
+  self.preview_reqs.set(req_id, done)
+  if !self.to_worker(StationCmd::ReadLocalFilePreview(req_id, self.session_epoch, ref_id, uid)) {
+    let _ = self.preview_reqs.remove(req_id)
+    done(Err("unavailable"))
+  }
+}
+
+fn LocalStationHost::refuse_preview_waits(self : LocalStationHost, why : String) -> Unit {
+  let reqs : Array[Int] = []
+  for k in self.preview_reqs.keys() { reqs.push(k) }
+  for k in reqs {
+    match self.preview_reqs.get(k) {
+      Some(done) => { let _ = self.preview_reqs.remove(k); done(Err(why)) }
+      None => ()
+    }
+  }
 }
 
 // (every access change still waited on refused with `why`: its answer will not come)
@@ -1173,6 +1254,21 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
           hostapi::log("local_files: snapshot/register failed: " + reason)
           self.bridge.local_files_failed(req_id, conv, reason)
         }
+      }
+    StationEv::LocalFilePreviewResult(req_id, epoch, res) =>
+      match self.preview_reqs.get(req_id) {
+        Some(done) => {
+          let _ = self.preview_reqs.remove(req_id)
+          if epoch != self.session_epoch {
+            done(Err("session_changed"))
+          } else {
+            match res {
+              Ok((bytes, mime)) => done(Ok((bytes.to_bytes(), mime)))
+              Err(why) => done(Err(why))
+            }
+          }
+        }
+        None => ()
       }
   }
 }

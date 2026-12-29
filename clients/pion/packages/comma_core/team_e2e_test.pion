@@ -719,3 +719,156 @@ test "P-664 system files: a file read newer than its listing keeps the listing's
   let own = sf_file(h, SYSTEM_INSTRUCTIONS_PATH)
   debug_assert(own.size == 17.0 && own.hash == Some(sf_hash("Be brief and kind")), "the instructions as read: \{own.size}")
 }
+
+fn tx_usage_overview(cap_credits : Int64) -> String {
+  let exhausted = if cap_credits <= 32900000L { "member_cap_exhausted" } else { "none" }
+  "{\"workspace_id\":\"ws_1\",\"general\":{\"org_id\":\"org_1\",\"name\":\"Acme\",\"slug\":\"acme\",\"default_locale\":null,\"has_icon\":false,\"icon_hash\":null,\"my_role\":\"member\",\"member_count\":3,\"owner_count\":1,\"admin_count\":1,\"billing_tier\":\"managed\",\"billing_available\":true,\"subscription_active\":true,\"seat_limit\":10,\"cft_dashboard_url\":null},\"seats\":{},\"permissions\":{\"my_role\":\"member\",\"capabilities\":{\"can_update_org\":false,\"can_manage_members\":false,\"can_manage_models\":false,\"can_leave_org\":true,\"is_sole_owner\":false},\"model_policy\":null},\"security\":{\"sso_enabled\":false},\"usage\":{\"billing_tier\":\"managed\",\"upgrade_placeholder\":false,\"me\":{\"cap_credits\":" + cap_credits.to_string() + ",\"cap_is_custom\":true,\"monthly_used_credits\":32900000,\"remaining_credits\":0},\"exhaustion_state\":\"" + exhausted + "\"},\"plugins\":{\"available\":true},\"skills\":{\"available\":true},\"mcp\":{\"available\":true}}"
+}
+
+fn tx_my_cap(h : FakeHost, ws : String) -> Int64 {
+  match h.core.team_overview(ws) {
+    Some(o) =>
+      match o.usage_me {
+        Some(me) => me.cap_credits.unwrap_or(-1L)
+        None => -1L
+      }
+    None => -1L
+  }
+}
+
+test "team admin: throttled overview refresh coalesces trailing visits, cancels on leave, throttles rapid reopen, and recovers after close_team" {
+  let h = wx_host()
+  let ov = "/v1/comma/workspaces/ws_1/team-admin/overview"
+  let mem = "/v1/comma/workspaces/ws_1/team-admin/members?limit=50"
+  // 1. Another tab started OpenTeamAdmin (server generated $5, still in flight); backend raises cap to $80 and
+  // user enters Usage 10 ms later -> answering $5 schedules ONE coalesced trailing GET at 5 s that updates to $80.
+  h.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  h.advance(10L)
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  debug_assert(wx_count(h, "GET", ov) == 1 && wx_count(h, "GET", mem) == 1, "in-flight overview deduplicated")
+  debug_assert(h.respond("GET", ov, 200, tx_usage_overview(5000000L)), "initial overview")
+  debug_assert(h.respond("GET", mem, 200, TX_MEMBERS), "initial members")
+  debug_assert(tx_my_cap(h, "ws_1") == 5000000L, "initial $5 cap")
+
+  // Rapid reopen (OpenTeamAdmin within 5 s of settled overview) does not bypass the 5 s overview limit.
+  h.advance(1000L)
+  h.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(wx_count(h, "GET", ov) == 1, "rapid OpenTeamAdmin within 5 s skips duplicate overview")
+  debug_assert(h.respond("GET", mem, 200, TX_MEMBERS), "reopen members settled")
+  h.advance(3999L)
+  debug_assert(wx_count(h, "GET", ov) == 1, "trailing refresh from initial in-flight waits full 5 s")
+  h.advance(1L)
+  debug_assert(wx_count(h, "GET", ov) == 2 && wx_count(h, "GET", mem) == 2, "trailing refresh fires once at 5 s")
+  debug_assert(h.respond("GET", ov, 200, tx_usage_overview(80000000L)), "raised $80 overview after cold in-flight")
+  debug_assert(tx_my_cap(h, "ws_1") == 80000000L, "updated $80 cap without extra click")
+
+  // 2. Past cooldown: RefreshTeamOverview fires immediately (overview only).
+  h.advance(5000L)
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  debug_assert(wx_count(h, "GET", ov) == 3 && wx_count(h, "GET", mem) == 2, "past cooldown refreshes overview only")
+  debug_assert(h.respond("GET", ov, 200, tx_usage_overview(5000000L)), "still $5")
+
+  // 3. Inside 5 s cooldown: entering Usage at +2 s schedules one trailing GET at +5 s and updates $5 -> $80.
+  h.advance(2000L)
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  h.advance(2999L)
+  debug_assert(wx_count(h, "GET", ov) == 3, "no overview GET before cooldown expires")
+  h.advance(1L)
+  debug_assert(wx_count(h, "GET", ov) == 4 && wx_count(h, "GET", mem) == 2, "coalesced trailing overview GET fires at 5 s")
+  debug_assert(h.respond("GET", ov, 200, tx_usage_overview(80000000L)), "raised $80 overview")
+  debug_assert(tx_my_cap(h, "ws_1") == 80000000L, "updated $80 cap without extra click")
+
+  // 4. Leaving Usage cancels a pending trailing refresh before cooldown expires.
+  h.advance(1000L)
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  h.cmd(tx(TeamCmd::CancelTeamOverviewRefresh("ws_1")))
+  h.advance(5000L)
+  debug_assert(wx_count(h, "GET", ov) == 4, "cancelled trailing refresh never fires")
+
+  // 5. While an older overview read is in flight, a throttled refresh queues one trailing refresh after settle + 5 s.
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  debug_assert(wx_count(h, "GET", ov) == 5, "overview in flight")
+  h.advance(100L)
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  debug_assert(wx_count(h, "GET", ov) == 5, "in-flight refresh deduplicated")
+  debug_assert(h.respond("GET", ov, 200, tx_usage_overview(80000000L)), "older in-flight settles")
+  h.advance(4999L)
+  debug_assert(wx_count(h, "GET", ov) == 5, "trailing waits full 5 s after settle")
+  h.advance(1L)
+  debug_assert(wx_count(h, "GET", ov) == 6, "trailing fires after in-flight settle + 5 s")
+  debug_assert(h.respond("GET", ov, 200, tx_usage_overview(90000000L)), "trailing settles $90")
+  debug_assert(tx_my_cap(h, "ws_1") == 90000000L, "trailing updated $90 cap")
+
+  // 6. Force refresh (0L) bypasses cooldown, ignores late out-of-order answers, and STILL drains a pending trailing
+  // refresh queued between the newer and older responses (and honours CancelTeamOverviewRefresh if left early).
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 0L)))
+  let mut stale_id = -1
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == ov {
+      stale_id = r.id
+    }
+  }
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 0L)))
+  let mut fresh_id = -1
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == ov && r.id != stale_id {
+      fresh_id = r.id
+    }
+  }
+  debug_assert(stale_id >= 0 && fresh_id >= 0 && stale_id != fresh_id, "two distinct overview requests waiting")
+  debug_assert(wx_count(h, "GET", ov) == 8 && wx_count(h, "GET", mem) == 2, "force refreshes overview only")
+  h.answer_id(fresh_id, 200, [], tx_usage_overview(100000000L).to_bytes())
+  h.advance(100L)
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  h.answer_id(stale_id, 200, [], tx_usage_overview(40000000L).to_bytes())
+  debug_assert(tx_my_cap(h, "ws_1") == 100000000L, "stale overview answer ignored")
+  h.advance(4899L)
+  debug_assert(wx_count(h, "GET", ov) == 8, "out-of-order trailing waits 5 s from fresh settle")
+  h.advance(1L)
+  debug_assert(wx_count(h, "GET", ov) == 9, "out-of-order trailing fires once at 5 s")
+  debug_assert(h.respond("GET", ov, 200, tx_usage_overview(140000000L)), "out-of-order trailing answered $140")
+  debug_assert(tx_my_cap(h, "ws_1") == 140000000L, "out-of-order trailing updated cap to $140")
+
+  // Same out-of-order race cancelled before stale settles triggers 0 extra GETs.
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 0L)))
+  let mut stale2 = -1
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == ov {
+      stale2 = r.id
+    }
+  }
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 0L)))
+  let mut fresh2 = -1
+  for r in h.waiting() {
+    if r.req.method == "GET" && r.req.path == ov && r.id != stale2 {
+      fresh2 = r.id
+    }
+  }
+  h.answer_id(fresh2, 200, [], tx_usage_overview(150000000L).to_bytes())
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  h.cmd(tx(TeamCmd::CancelTeamOverviewRefresh("ws_1")))
+  h.answer_id(stale2, 200, [], tx_usage_overview(40000000L).to_bytes())
+  h.advance(6000L)
+  debug_assert(wx_count(h, "GET", ov) == 11, "cancelled out-of-order trailing never fires")
+  debug_assert(tx_my_cap(h, "ws_1") == 150000000L, "cap stays $150 after cancelled stale answer")
+
+  // 7. A failed overview refresh does not count as recent_ok: reopening via OpenTeamAdmin retries immediately.
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  debug_assert(wx_count(h, "GET", ov) == 12, "refresh before failure")
+  debug_assert(h.respond("GET", ov, 500, "{\"error\":{\"code\":\"server_error\"}}"), "failed overview refresh")
+  h.advance(1000L)
+  h.cmd(tx(TeamCmd::OpenTeamAdmin("ws_1", 50, 0, "")))
+  debug_assert(wx_count(h, "GET", ov) == 13, "OpenTeamAdmin retries immediately after failed overview")
+  debug_assert(h.respond("GET", ov, 200, tx_usage_overview(160000000L)), "recovered $160 overview")
+  debug_assert(h.respond("GET", mem, 200, TX_MEMBERS), "reopen members settled after recovery")
+  debug_assert(tx_my_cap(h, "ws_1") == 160000000L, "recovered $160 cap")
+
+  // 8. close_team cancels pending timers and clears in-flight state cleanly.
+  h.advance(1000L)
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  h.core.close_team()
+  h.advance(5000L)
+  debug_assert(wx_count(h, "GET", ov) == 13, "close_team cancelled pending trailing timer")
+  h.cmd(tx(TeamCmd::RefreshTeamOverview("ws_1", 5000L)))
+  debug_assert(wx_count(h, "GET", ov) == 14, "refresh works cleanly after close_team")
+}

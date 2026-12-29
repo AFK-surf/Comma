@@ -242,7 +242,7 @@ test("Computer Use runs native checks without installing E2E dependencies", (t) 
       writeFileSync(join(root, path), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
     };
     stub("bin/swift", 'echo "$*" >> "$RUNNER_TEMP/swift.log"');
-    stub("bin/python3");
+    stub("bin/python3", 'echo "$*" >> "$RUNNER_TEMP/python.log"');
     stub(".github/actions/host-snapshot/computer-use.sh");
     stub(
       "systems/station/computer-use/scripts/package-computer-use-helper.sh",
@@ -266,7 +266,12 @@ test("Computer Use runs native checks without installing E2E dependencies", (t) 
     return {
       installed: existsSync(join(root, "install.log")),
       packageArgs: readFileSync(join(root, "package.log"), "utf8"),
-      swiftCalls: readFileSync(join(root, "swift.log"), "utf8"),
+      swiftCalls: existsSync(join(root, "swift.log"))
+        ? readFileSync(join(root, "swift.log"), "utf8")
+        : "",
+      pythonCalls: existsSync(join(root, "python.log"))
+        ? readFileSync(join(root, "python.log"), "utf8")
+        : "",
     };
   };
 
@@ -316,12 +321,15 @@ test("Computer Use runs native checks without installing E2E dependencies", (t) 
   assert.equal(hit.installed, false);
   assert.match(hit.packageArgs, /--package-only/);
   assert.match(hit.packageArgs, /--bin-dir/);
+  assert.equal(hit.swiftCalls, "");
   assert.doesNotMatch(hit.swiftCalls, /build .*--build-tests/);
+  const diagnoseCalls = hit.pythonCalls
+    .trim()
+    .split("\n")
+    .filter((line) => line.includes("diagnose-native-test.py"));
+  assert.equal(diagnoseCalls.length, 2);
   assert.equal(
-    hit.swiftCalls
-      .trim()
-      .split("\n")
-      .every((line) => line.includes("--skip-build")),
+    diagnoseCalls.every((line) => line.includes("--skip-build")),
     true,
   );
 });

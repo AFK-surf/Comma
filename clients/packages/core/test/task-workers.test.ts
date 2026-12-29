@@ -109,6 +109,33 @@ describe("the Workers a chat's activity focus follows", () => {
     expect(value()?.t1).toMatchObject({ active: false, failed: true });
   });
 
+  it("exposes toolName while the bound Worker is active and omits it once stopped", async () => {
+    const t = setup();
+    const value = t.watch(focus("t1"));
+    await t.time.pass(100);
+    const activePayload = statuses("t1", "active");
+    activePayload.participants[0] = {
+      ...activePayload.participants[0]!,
+      ...({ tool_name: "image.generate" } as Record<string, unknown>),
+    };
+    t.api.open(events)!.named("task_participant_statuses", activePayload);
+    await t.time.pass(100);
+    expect(value()?.t1).toMatchObject({
+      active: true,
+      toolName: "image.generate",
+    });
+
+    const stoppedPayload = statuses("t1", "stopped");
+    stoppedPayload.participants[0] = {
+      ...stoppedPayload.participants[0]!,
+      ...({ tool_name: "image.generate" } as Record<string, unknown>),
+    };
+    t.api.open(events)!.named("task_participant_statuses", stoppedPayload);
+    await t.time.pass(100);
+    expect(value()?.t1?.active).toBe(false);
+    expect(value()?.t1?.toolName).toBeUndefined();
+  });
+
   it("reads a finished long-poll again no sooner than a second after it began, keeps the last snapshot, and stops once unshown", async () => {
     const t = setup();
     const value = t.watch(focus("t1"));

@@ -1133,3 +1133,166 @@ test "tooltip: a press that closes it and renames what it names leaves its words
   }
   t.dispose()
 }
+
+
+test "tooltip: empty label never opens an empty pill after hover >400ms" {
+  let text = signals::signal("")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let a = button_node(p, fn() { "Empty tip trigger" }, fn() { () })
+    tooltip_node(layer, a, fn() { text.get() }, delay=300.0)
+  })
+  t.run_shown(50.0)
+  let (x, y, w, h) = t.get(view::Role::Button, label="Empty tip trigger").rect
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(500.0)
+  debug_assert(t.all(view::Role::Tooltip).length() == 0, "empty label must not mount any tooltip after 500ms hover")
+
+  // Non-empty label opens normally, then clearing to empty closes immediately.
+  text.set("Copy")
+  t.run_shown(500.0)
+  debug_assert(t.query(view::Role::Tooltip, label="Copy") is Some(_), "non-empty label opens tooltip")
+  text.set("")
+  t.run_shown(50.0)
+  debug_assert(t.all(view::Role::Tooltip).length() == 0, "clearing label to empty closes tooltip immediately")
+
+  // Whitespace-only label must also stay closed after >400ms hover.
+  text.set("   ")
+  t.run_shown(500.0)
+  debug_assert(t.all(view::Role::Tooltip).length() == 0, "whitespace-only label must not open an empty tooltip")
+  t.dispose()
+}
+
+test "image_whiteboard_pill: hovering expanded Whiteboard pill >400ms never opens an empty tooltip" {
+  let wb = WhiteboardEntry::{
+    label: fn() { "Whiteboard" },
+    tip: fn() { "Open in Whiteboard" },
+    eligible: fn(_) { true },
+    open: fn(_) { () },
+  }
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(card_host : view::View) -> Unit {
+      let _ = card_host.width(view::Live::Is(Some(320.0))).height(view::Live::Is(Some(240.0)))
+      let _ = image_whiteboard_pill(card_host, card_host, wb, 0, fn() { false }, Some(layer))
+    })
+  })
+  t.run_shown(50.0)
+  let (x, y, w, h) = t.get(view::Role::Button, label="Open in Whiteboard").rect
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(500.0)
+  debug_assert(t.all(view::Role::Tooltip).length() == 0, "expanded Whiteboard pill must not open an empty tooltip on >400ms hover")
+  t.dispose()
+
+  // Narrow card (<200pt): pill stays collapsed (icon-only), so hovering >400ms shows the tooltip.
+  let t_narrow = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(card_host : view::View) -> Unit {
+      let _ = card_host.width(view::Live::Is(Some(160.0))).height(view::Live::Is(Some(120.0)))
+      let _ = image_whiteboard_pill(card_host, card_host, wb, 0, fn() { false }, Some(layer))
+    })
+  })
+  t_narrow.run_shown(50.0)
+  let (nx, ny, nw, nh) = t_narrow.get(view::Role::Button, label="Open in Whiteboard").rect
+  t_narrow.move_to(nx + nw / 2.0, ny + nh / 2.0)
+  t_narrow.run_shown(500.0)
+  debug_assert(t_narrow.query(view::Role::Tooltip, label="Open in Whiteboard") is Some(_), "collapsed narrow Whiteboard pill still shows tooltip")
+  t_narrow.dispose()
+}
+
+test "dialog: unified group opacity on enter and exit, zero layout during animation, and first-frame exit click-through" {
+  let open = signals::signal(false)
+  let bg_hits = ui::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = button_node(p, fn() { "Open" }, fn() { cause(fn() { open.set(true) }) })
+    let _ = button_node(p, fn() { "Behind" }, fn() { bg_hits.v = bg_hits.v + 1 })
+    dialog_node(layer, open, fn() { "Share task" }, description=fn() { "Anyone with the link can read this." }, close_button=true, body=fn(b : view::View) {
+      let _ = b.box(fn(w : view::View) {
+        let _ = w.words(view::Live::Is("Preview body"), look=words_in(comma_tokens::type_small)).ink(view::Live::By(fn() { colors().text_primary }))
+      })
+    }, actions=fn(f : view::View) {
+      let _ = dialog_action_node(f, fn() { "Copy link" }, fn() { () }, hierarchy=Hierarchy::Primary)
+    })
+  })
+  t.run_shown(200.0)
+  let effective_alpha = fn(d : view::Drawn) -> Double {
+    let mut opacity = d.alpha
+    if ui::view_tree() is Some(tree) {
+      tree.group_alpha_bound_each(fn(id, ga) {
+        if id == d.id || tree.holds(id, d.id) {
+          opacity = opacity * ga
+        }
+      })
+    }
+    opacity
+  }
+  let dialog_words = ["Share task", "Anyone with the link can read this.", "Preview body", "Copy link"]
+  let check_unified = fn(phase : String, ms : Double, card : (Double, Double, Double, Double)) {
+    let mut lo = 1.0
+    let mut hi = 0.0
+    let mut seen = 0
+    for d in t.drawn() {
+      if dialog_words.contains(d.words) {
+        let a = effective_alpha(d)
+        if a > 0.005 {
+          seen = seen + 1
+          if a < lo { lo = a }
+          if a > hi { hi = a }
+        }
+      }
+    }
+    if seen > 0 {
+      debug_assert(hi - lo <= 0.02, "\{phase} +\{ms}ms: dialog words must fade as one group: \{lo}..\{hi}")
+      for d in t.drawn() {
+        if d.words == "" && d.ground != 0L && (d.w - card.2).abs() <= 20.0 && (d.h - card.3).abs() <= 20.0 {
+          let a = effective_alpha(d)
+          if a > 0.005 {
+            debug_assert((a - hi).abs() <= 0.02, "\{phase} +\{ms}ms: dialog card ground must match words opacity: \{a} vs \{hi}")
+          }
+        }
+      }
+    }
+    (seen, hi)
+  }
+  // Open via button press so enter animation runs through user cause
+  t.click(view::Role::Button, label="Open")
+  let card = t.get(view::Role::Dialog, label="Share task").rect
+  let mut ms = 0.0
+  let mut saw_mid_enter = false
+  while ms <= comma_tokens::ms_dialog_enter + 16.0 {
+    let (_, hi) = check_unified("enter", ms, card)
+    if hi > 0.05 && hi < 0.95 { saw_mid_enter = true }
+    t.frame(ms=16.0)
+    if ms > 0.0 {
+      debug_assert(t.frame_perf().tree_laid == 0, "enter +\{ms}ms: zero layout work during modal enter animation: \{t.frame_perf().tree_laid}")
+    }
+    ms = ms + 16.0
+  }
+  debug_assert(saw_mid_enter, "observed intermediate enter opacity frames")
+  // Dismiss via Escape and immediately verify first-frame click-through to underlying button
+  t.key(ui::key_escape)
+  t.click(view::Role::Button, label="Behind")
+  debug_assert(bg_hits.v == 1, "exiting dialog must not swallow clicks on underlying UI: hits=\{bg_hits.v}")
+  let mut exit_ms = 0.0
+  let mut saw_mid_exit = false
+  while exit_ms <= comma_tokens::ms_dialog_exit + 16.0 {
+    let (_, hi) = check_unified("exit", exit_ms, card)
+    if hi > 0.05 && hi < 0.95 { saw_mid_exit = true }
+    t.frame(ms=16.0)
+    debug_assert(t.frame_perf().tree_laid == 0, "exit +\{exit_ms}ms: zero layout work during modal exit animation: \{t.frame_perf().tree_laid}")
+    exit_ms = exit_ms + 16.0
+  }
+  debug_assert(saw_mid_exit, "observed intermediate exit opacity frames")
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Dialog, label="Share task") is None, "dialog unmounted after exit")
+  // Rapid reopen mid-exit reverses smoothly without snapping to 0
+  t.click(view::Role::Button, label="Open")
+  t.run_shown(comma_tokens::ms_dialog_enter + 50.0)
+  t.key(ui::key_escape)
+  t.run_shown(48.0)
+  let (_, mid_a) = check_unified("reopen-before", 48.0, card)
+  t.click(view::Role::Button, label="Open")
+  t.frame(ms=16.0)
+  let (_, rev_a) = check_unified("reopen-after", 64.0, card)
+  debug_assert(rev_a >= mid_a - 0.05 && rev_a > 0.05, "rapid reopen reverses from current progress: \{mid_a} -> \{rev_a}")
+  t.run_shown(comma_tokens::ms_dialog_enter + 50.0)
+  debug_assert(t.query(view::Role::Dialog, label="Share task") is Some(_), "dialog stays open after rapid reopen")
+  t.dispose()
+}

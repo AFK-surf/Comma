@@ -18,6 +18,7 @@ also says what reached the server: the Router chat's message, the list's next pa
 app opened, its bundle read and its storage written. No outside network, no real account.
 """
 
+import base64
 import io
 import tarfile
 
@@ -28,6 +29,27 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+# The update feed's signature for each platform's manifest, made once: by the test key whose seed is 32 bytes of 0x31
+# (smoke.pion pins its public half), over update_feed's `release`. No build pins that key.
+FEED_SIGNATURES = {
+    "comma-desktop-macos-arm64": "uLH9BF7/n06rpmk5jvCgdaVuSnKWVJXP7/3EOuVNYppYb4nGLfOxQlHdM8JrPIxAiem8TeQqcmH3Z8JUKPKQBw==",
+    "comma-desktop-windows-x64": "hPv8rPQsQ7UbzktY6EdhnXqobbH7qdaz6BeA5oTR6HHUHGUxCQI9Xnl36OaTiMfcV8NBN5g9YhbpXqmezdkpBg==",
+    "comma-desktop-linux-x64": "ugKnFxT/ioBwKkub9ZfgTwfOQGcUcTtU1lwb9T6xBPVmr4q8tcwvpMRKFI89LdoEy1vzgrz3tj9cBM312UIwDg==",
+}
+
+
+def update_feed(kind, name):
+    """`feed.json`: a signed manifest. `bad-feed.json`: its digest is not the signed one. `unsigned-feed.json`: no envelope."""
+    release = {"version": "2.4.0", "file": "comma-fixture.zip", "size": 1024, "sha256": "a" * 64}
+    payload = json.dumps({**release, "kind": kind, "channel": "staging", "build": 240}).encode()
+    feed = {**release, "versionCode": 240}
+    if name != "unsigned-feed.json":
+        feed["signed"] = {"key": "24aa2a5589edcb57", "release": base64.b64encode(payload).decode(), "signature": FEED_SIGNATURES[kind]}
+    if name == "bad-feed.json":
+        feed["sha256"] = "b" * 64
+    return feed
 
 
 class _LoopbackServer(ThreadingHTTPServer):
@@ -195,10 +217,9 @@ class Handler(BaseHTTPRequestHandler):
         if t == "/__stub/conns":
             with LOCK:
                 return self.json(200, {"now_ms": mono_ms(), "conns": list(STATE["conns"])})
-        if t in ("/__stub/feed.json", "/__stub/bad-feed.json"):
-            return self.json(200, {"version": "2.4.0", "versionCode": 240,
-                                   "file": "releases/comma-fixture.zip", "size": 1024,
-                                   "sha256": "a" * 64 if t == "/__stub/feed.json" else "invalid"})
+        if t.startswith("/__stub/") and t.endswith("feed.json"):
+            _, _, kind, name = t.split("/")
+            return self.json(200, update_feed(kind, name))
         if t == "/__stub/hold":
             return self.json(200, {"task_events": STATE["task_events"], "logout": STATE["logout"], "reread": STATE["reread"],
                                    "requests": len(STATE["requests"]), "home_message": STATE["home_message"],

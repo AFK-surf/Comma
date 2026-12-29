@@ -260,3 +260,242 @@ test "P-603 point_ask: closed, asked anew, locked, revoked, another workspace, s
     }
   }
 }
+
+fn PahRig::push_msg(self : PahRig, id : String, seq : Int, text : String, sources : String) -> Unit {
+  let meta = if sources == "" { "" } else { ",\"metadata\":{\"source_message_ids\":[" + sources + "]}" }
+  debug_assert(self.app.host.stream_push(self.home() + "/events", "event: message\ndata: {\"type\":\"message\",\"message\":{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"agt_1\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + meta + "}}\n\n"), "push_msg")
+  self.h.sync_from_core()
+}
+
+fn PahRig::push_activity(self : PahRig, summary : String, summary_class : String, sources : String, seq : Int) -> Unit {
+  debug_assert(self.app.host.stream_push(self.home() + "/events", "event: activity\ndata: {\"type\":\"activity\",\"producer_epoch\":\"ep1\",\"sequence\":" + seq.to_string() + ",\"response_key\":\"rk-" + seq.to_string() + "\",\"phase\":\"execution\",\"status\":\"running\",\"summary_class\":\"" + summary_class + "\",\"summary\":\"" + summary + "\",\"source_message_ids\":[" + sources + "]}\n\n"), "push_activity")
+  self.h.sync_from_core()
+}
+
+test "point_ask multi-reply: continues projecting interim -> activity/draft -> final -> 3rd reply, dedups, and advances parent" {
+  let r = pah_rig()
+  let h = r.h
+  r.pick()
+  h.submit("Explain Q4 drop")
+  r.taken("m-q1")
+  // 1. Interim reply ("我看下") lands: panel stays open and keeps observing.
+  r.push_msg("a-1", 101, "我看下", "\"m-q1\"")
+  debug_assert(!h.state.untracked().awaiting && h.drive_status() == "answered" && h.parent == Some("a-1"), "interim reply answered")
+  debug_assert(r.said() == "> Explain Q4 drop | < 我看下", "interim visible: " + r.said())
+
+  // 2. Public activity then streaming draft for 2nd reply appear below interim reply.
+  r.push_activity("Inspecting metrics", "public", "\"m-q1\"", 1)
+  debug_assert(h.state.untracked().activity_summary == Some("Inspecting metrics") && !h.state.untracked().awaiting, "activity shown below interim")
+  r.streams("Q4 dropped due to...", "m-q1")
+  debug_assert(h.state.untracked().draft_text == "Q4 dropped due to..." && r.said() == "> Explain Q4 drop | < 我看下", "draft shown below interim")
+
+  // 3. Final reply arrives + duplicate delivery is deduplicated; 3rd supplemental reply also projects.
+  r.push_msg("a-2", 102, "Q4 dropped due to seasonal dip.", "\"m-q1\"")
+  r.push_msg("a-2", 102, "Q4 dropped due to seasonal dip.", "\"m-q1\"")
+  debug_assert(r.said() == "> Explain Q4 drop | < 我看下 | < Q4 dropped due to seasonal dip." && h.parent == Some("a-2"), "final reply deduped and parent advanced: " + r.said())
+  r.push_msg("a-3", 103, "Also check APAC renewal timing.", "\"m-q1\"")
+  debug_assert(r.said() == "> Explain Q4 drop | < 我看下 | < Q4 dropped due to seasonal dip. | < Also check APAC renewal timing." && h.parent == Some("a-3"), "3rd reply projected: " + r.said())
+
+  // 4. Both old and new replies remain addressable for fill-back; cancel stops further updates.
+  debug_assert(h.state.untracked().answer_of("a-1") == Some("我看下") && h.state.untracked().answer_of("a-3") == Some("Also check APAC renewal timing."), "all replies addressable")
+  h.cancel()
+  r.push_msg("a-4", 104, "After close", "\"m-q1\"")
+  debug_assert(r.said() == "" && h.panel == 0, "closed panel ignores subsequent replies")
+  r.close()
+}
+
+test "point_ask multi-reply: multi-round Q1->A1->A2->Q2->A3->A4, late Q1 reply does not jump to Q2 or pollute Q2 retry parent, monotonic ask ids" {
+  let r = pah_rig()
+  let h = r.h
+  r.pick()
+  h.submit("First question")
+  r.taken("m-q1")
+  r.push_msg("a-1", 201, "我看下", "\"m-q1\"")
+  r.push_msg("a-2", 202, "First final", "\"m-q1\"")
+  debug_assert(h.parent == Some("a-2"), "Q1 parent is a-2")
+
+  // Submit Q2: binds parent = a-2, then fails HTTP so Retry holds frozen parent = a-2.
+  h.submit("Second question")
+  let q2_post = json::parse(r.app.host.sent[r.app.host.sent.length() - 1].req.body.unwrap_or("")).unwrap_or(json::Json::Null)
+  debug_assert(q2_post.get_str("reply_to_message_id") == Some("a-2"), "Q2 replies to a-2")
+  debug_assert(r.app.host.respond("POST", r.home() + "/messages", 400, "{}"), "Q2 refused")
+  h.sync_from_core()
+  debug_assert(h.state.untracked().failed, "Q2 failed")
+
+  // Late reply for Q1 arrives while Q2 is failed: projects under Q1, never under Q2, never mutates Q2 retry parent.
+  r.push_msg("a-2b", 203, "Late Q1 note", "\"m-q1\"")
+  debug_assert(r.said() == "> First question | < 我看下 | < First final | < Late Q1 note | > Second question", "late Q1 stays under Q1: " + r.said())
+  h.retry()
+  let q2_retry = json::parse(r.app.host.sent[r.app.host.sent.length() - 1].req.body.unwrap_or("")).unwrap_or(json::Json::Null)
+  debug_assert(q2_retry.get_str("reply_to_message_id") == Some("a-2"), "Q2 retry keeps frozen parent a-2")
+  r.taken("m-q2")
+  r.push_msg("a-3", 204, "再看下", "\"m-q2\"")
+  r.push_msg("a-4", 205, "Second final", "\"m-q2\"")
+  debug_assert(r.said() == "> First question | < 我看下 | < First final | < Late Q1 note | > Second question | < 再看下 | < Second final", "full two-round multi-reply: " + r.said())
+  debug_assert(h.parent == Some("a-4"), "parent advanced to a-4")
+
+  // Monotonic next_ask_id never collides with prior question ids.
+  h.submit("Third question")
+  let msgs = h.state.untracked().messages
+  debug_assert(msgs[0].id == "ask-0" && msgs[4].id == "ask-1" && msgs[msgs.length() - 1].id == "ask-2", "monotonic ask ids")
+  r.close()
+}
+
+test "point_ask multi-reply: mixed/unknown after interim reply and PointFillState filling/auto-close safety" {
+  let r = pah_rig()
+  let h = r.h
+  r.pick()
+  h.submit("Check status")
+  r.taken("m-q1")
+  r.push_msg("a-1", 301, "我看下", "\"m-q1\"")
+
+  // 1. Mixed draft after a-1 surfaces mixed_pending without leaking draft text.
+  debug_assert(r.app.host.stream_push(r.home() + "/events", "data: {\"type\":\"message_draft_started\",\"draft_id\":\"d-mix\",\"response_key\":\"k-mix\",\"revision\":0,\"source_message_ids\":[\"m-q1\",\"outside\"],\"delta\":\"\",\"text\":\"Secret\"}\n\n"), "mixed draft")
+  h.sync_from_core()
+  debug_assert(h.state.untracked().mixed_pending && h.state.untracked().draft_text == "" && h.drive_status() == "mixed_pending", "mixed_pending after a-1")
+
+  // 2. Newer mixed reply sets notice=Some(true) and hides text; newer exact reply clears notice.
+  r.push_msg("a-mix", 302, "Mixed body", "\"m-q1\",\"outside\"")
+  debug_assert(h.state.untracked().notice == Some(true) && h.drive_status() == "mixed_done" && r.said() == "> Check status | < 我看下", "mixed reply sets notice and preserves a-1")
+  r.push_msg("a-2", 303, "All systems green.", "\"m-q1\"")
+  debug_assert(h.state.untracked().notice is None && h.drive_status() == "answered" && r.said() == "> Check status | < 我看下 | < All systems green.", "exact reply supersedes mixed notice")
+
+  // 3. Filling("a-1") is not interrupted when a-3 arrives; Filled("a-1") auto-close is cancelled when a-4 arrives before 1200ms.
+  h.fill_back("a-1")
+  debug_assert(h.state.untracked().fill_back_status == "filling" && h.state.untracked().fill_back_msg_id == "a-1", "filling a-1")
+  r.push_msg("a-3", 304, "Note 3", "\"m-q1\"")
+  debug_assert(h.state.untracked().fill_back_status == "filling", "a-3 does not interrupt in-flight fill")
+  r.filled("a-1", true)
+  debug_assert(h.state.untracked().fill_back_status == "filled", "a-1 filled")
+  r.push_msg("a-4", 305, "Note 4", "\"m-q1\"")
+  r.now.v += 1500L
+  h.sync_from_core()
+  debug_assert(h.panel > 0 && h.state.untracked().fill_back_status == "filled" && h.state.untracked().answer_of("a-4") == Some("Note 4"), "new reply cancels auto-close and keeps panel open")
+  r.close()
+}
+
+test "point_ask multi-reply: cross-round mixed/unknown isolation and same-frame/streaming auto-close race protection" {
+  // 1. Q2 mixed notice is NOT erased by a late Q1 exact reply; Q1 late reply projects under Q1.
+  let r1 = pah_rig()
+  let h1 = r1.h
+  r1.pick()
+  h1.submit("Q1")
+  r1.taken("m-q1")
+  r1.push_msg("a-1", 401, "A1", "\"m-q1\"")
+  h1.submit("Q2")
+  r1.taken("m-q2")
+  r1.push_msg("a-q2-mix", 402, "Mixed Q2", "\"m-q2\",\"ext\"")
+  debug_assert(h1.state.untracked().notice == Some(true) && h1.drive_status() == "mixed_done", "Q2 mixed_done")
+  r1.push_msg("a-1-late", 405, "Late A1", "\"m-q1\"")
+  debug_assert(h1.state.untracked().notice == Some(true) && h1.drive_status() == "mixed_done" && !h1.state.untracked().awaiting, "late Q1 exact does not clear Q2 mixed notice")
+  debug_assert(r1.said() == "> Q1 | < A1 | < Late A1 | > Q2", "late Q1 projects under Q1: " + r1.said())
+  r1.close()
+
+  // 2. Prior-round unknown-source message u-1 during Q1 does NOT falsely mark Q2 as missing_source.
+  let r2 = pah_rig()
+  let h2 = r2.h
+  r2.pick()
+  h2.submit("Q1")
+  r2.taken("m-q1")
+  r2.push_msg("u-1", 501, "Unrelated chatter", "")
+  debug_assert(h2.state.untracked().notice == Some(false), "u-1 triggers missing_source during Q1")
+  r2.push_msg("a-1", 502, "Q1 exact", "\"m-q1\"")
+  debug_assert(h2.state.untracked().notice is None && h2.drive_status() == "answered", "Q1 recovers with exact reply")
+  h2.submit("Q2")
+  r2.taken("m-q2")
+  debug_assert(h2.state.untracked().notice is None && h2.state.untracked().awaiting && h2.drive_status() == "sending", "Q2 is not polluted by Q1-era u-1: " + h2.drive_status())
+  r2.close()
+
+  // 3. Same-frame auto-close race: Filled("a-1"), clock advances +1500ms, AND a-2 arrives in the same sync_from_core() frame -> panel stays open with a-2.
+  let r3 = pah_rig()
+  let h3 = r3.h
+  r3.pick()
+  h3.submit("Race check")
+  r3.taken("m-q1")
+  r3.push_msg("a-1", 601, "我看下", "\"m-q1\"")
+  h3.fill_back("a-1")
+  r3.filled("a-1", true)
+  r3.now.v += 1500L
+  debug_assert(r3.app.host.stream_push(r3.home() + "/events", "event: message\ndata: {\"type\":\"message\",\"message\":{\"message_id\":\"a-2\",\"seq\":602,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"agt_1\",\"content\":[{\"type\":\"text\",\"text\":\"Final answer\"}],\"metadata\":{\"source_message_ids\":[\"m-q1\"]}}}\n\n"), "push a-2 before sync")
+  h3.sync_from_core()
+  debug_assert(h3.panel > 0 && h3.state.untracked().answer_of("a-2") == Some("Final answer") && h3.state.untracked().fill_back_status == "filled", "same-frame a-2 cancels auto-close before closing panel")
+  r3.close()
+
+  // 4. Streaming draft or public activity after Filled("a-1") cancels/blocks auto-close even past +1500ms.
+  for mode in ["draft", "activity"] {
+    let r4 = pah_rig()
+    let h4 = r4.h
+    r4.pick()
+    h4.submit("Stream check")
+    r4.taken("m-q1")
+    r4.push_msg("a-1", 701, "我看下", "\"m-q1\"")
+    h4.fill_back("a-1")
+    r4.filled("a-1", true)
+    if mode == "draft" {
+      r4.streams("Writing second reply...", "m-q1")
+    } else {
+      r4.push_activity("Reading files", "public", "\"m-q1\"", 1)
+    }
+    r4.now.v += 1500L
+    h4.sync_from_core()
+    debug_assert(h4.panel > 0, "\{mode}: streaming/activity keeps panel open past 1200ms")
+    r4.close()
+  }
+
+  // 5. P1-1a: new reply arriving during Filling("a-1") suppresses auto-close when filled("a-1", true) later returns (no a-4).
+  let r5 = pah_rig()
+  let h5 = r5.h
+  let scheduled = signals::ref_new(0)
+  h5.schedule_auto_close = fn(_) { scheduled.v += 1 }
+  r5.pick()
+  h5.submit("Filling race")
+  r5.taken("m-q1")
+  r5.push_msg("a-1", 801, "我看下", "\"m-q1\"")
+  h5.fill_back("a-1")
+  debug_assert(h5.state.untracked().fill_back_status == "filling", "in-flight fill")
+  r5.push_msg("a-3", 802, "Third reply during filling", "\"m-q1\"")
+  r5.filled("a-1", true)
+  debug_assert(scheduled.v == 0 && h5.state.untracked().fill_back_status == "filled", "suppressed finish does not schedule auto-close")
+  r5.now.v += 1200L
+  h5.sync_from_core()
+  r5.now.v += 300L
+  h5.sync_from_core()
+  debug_assert(h5.panel > 0 && h5.state.untracked().fill_back_status == "filled" && h5.state.untracked().answer_of("a-3") == Some("Third reply during filling"), "panel stays open with a-3 after suppressed fill")
+  r5.close()
+
+  // 6. P1-1b: Filled("a-1") followed by same-frame +1500ms mixed_done or missing_source keeps panel open with A1 and notice.
+  for kind in ["mixed", "missing"] {
+    let r6 = pah_rig()
+    let h6 = r6.h
+    r6.pick()
+    h6.submit("Notice race")
+    r6.taken("m-q1")
+    r6.push_msg("a-1", 901, "我看下", "\"m-q1\"")
+    h6.fill_back("a-1")
+    r6.filled("a-1", true)
+    r6.now.v += 1500L
+    let meta = if kind == "mixed" { ",\"metadata\":{\"source_message_ids\":[\"m-q1\",\"ext\"]}" } else { "" }
+    debug_assert(r6.app.host.stream_push(r6.home() + "/events", "event: message\ndata: {\"type\":\"message\",\"message\":{\"message_id\":\"a-n\",\"seq\":902,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"agt_1\",\"content\":[{\"type\":\"text\",\"text\":\"Withheld\"}]" + meta + "}}\n\n"), "push notice msg")
+    h6.sync_from_core()
+    let want_notice = Some(kind == "mixed")
+    debug_assert(h6.panel > 0 && h6.state.untracked().notice == want_notice && h6.state.untracked().answer_of("a-1") == Some("我看下"), "\{kind}: panel stays open showing notice and preserving a-1")
+    r6.close()
+  }
+
+  // 7. P1-2: older paginated unknown-source message U5 (seq=5, not in before) arriving after Q2 does not trigger missing_source or block Q2 draft; U21 (seq=21) does.
+  let r7 = pah_rig()
+  let h7 = r7.h
+  r7.pick()
+  h7.submit("Q1")
+  r7.taken("m-q1")
+  r7.push_msg("a-1", 12, "A1", "\"m-q1\"")
+  h7.submit("Q2")
+  r7.taken("m-q2")
+  r7.push_msg("u-5", 5, "Old unattributed", "")
+  debug_assert(h7.state.untracked().notice is None && h7.state.untracked().awaiting, "backfilled U5 (seq=5) ignored")
+  r7.streams("Drafting Q2...", "m-q2")
+  debug_assert(h7.state.untracked().notice is None && h7.state.untracked().draft_text == "Drafting Q2..." && h7.state.untracked().awaiting, "Q2 draft stays live with U5 in rows")
+  r7.push_msg("u-21", 21, "New unattributed", "")
+  debug_assert(h7.state.untracked().notice == Some(false) && h7.drive_status() == "missing_source", "newer U21 (seq=21) triggers missing_source")
+  r7.close()
+}

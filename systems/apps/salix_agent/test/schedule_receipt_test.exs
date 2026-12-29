@@ -279,8 +279,68 @@ defmodule SalixAgent.ScheduleReceiptTest do
   end
 
   test "the Router's own follow-up and a schedule firing as the source send nothing" do
-    result = create(Map.put(@weekly, "own_work", true), ctx_for(@lark))
+    result =
+      create(
+        %{
+          "prompt" => "re-check unanswered question",
+          "run_at" => "2026-12-28T10:10:00Z",
+          "own_work" => true,
+          "dedupe_key" => "checkback:oc_team:om_ask"
+        },
+        ctx_for(@lark)
+      )
+
+    refute result.error
     assert %{"receipt" => %{"status" => "not_sent"}} = Jason.decode!(result.content)
+    assert_received {:created, own_record}
+    refute Map.has_key?(own_record, "ifc_creator")
+
+    other =
+      @lark
+      |> Map.put("source_message_id", "im_provider:lark:om_other")
+      |> Map.put("source_participant_id", "u_other")
+
+    multi_ctx =
+      ctx_for(@lark)
+      |> Map.put(:source_message_ids, [@lark["source_message_id"], other["source_message_id"]])
+      |> Map.put(:trusted_origins, [@lark, other])
+      |> Map.put(:acting, :unnamed)
+
+    multi_result =
+      create(
+        %{
+          "prompt" => "re-check unanswered group question",
+          "run_at" => "2026-12-28T10:10:00Z",
+          "own_work" => true,
+          "dedupe_key" => "checkback:oc_team:om_multi"
+        },
+        multi_ctx
+      )
+
+    refute multi_result.error
+    assert %{"receipt" => %{"status" => "not_sent"}} = Jason.decode!(multi_result.content)
+    assert_received {:created, multi_own_record}
+    refute Map.has_key?(multi_own_record, "ifc_creator")
+
+    # own_work: true rejects recurring modes and missing dedupe_key without creating a schedule.
+    for invalid_args <- [
+          Map.merge(@weekly, %{"own_work" => true, "dedupe_key" => "checkback:cron"}),
+          %{
+            "prompt" => "recurring checkback",
+            "interval_minutes" => 10,
+            "own_work" => true,
+            "dedupe_key" => "checkback:interval"
+          },
+          %{
+            "prompt" => "missing dedupe key",
+            "run_at" => "2026-12-28T10:10:00Z",
+            "own_work" => true
+          }
+        ] do
+      rejected = create(invalid_args, multi_ctx)
+      assert rejected.error
+      refute_received {:created, _}
+    end
 
     firing = %{
       "provider" => "internal",

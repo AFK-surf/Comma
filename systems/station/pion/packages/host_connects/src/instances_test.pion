@@ -1,0 +1,1099 @@
+import "fs"
+import "ioerr"
+import "json"
+import "thread"
+import "websocket"
+
+// Pure deterministic unit tests for Wave S3b (`instances.pion`).
+// Zero calls to wall clocks, sleep, or OS randomness so `scripts/determinism.sh` stays 100% green.
+
+fn must_parse_inst(raw : String, path : String) -> ParsedInstanceConfig {
+  match parse_instance_config_json(raw, path, default_instance_tuning("test-host")) {
+    Ok(v) => v
+    Err(e) => panic("expected Ok ParsedInstanceConfig, got Err: " + e)
+  }
+}
+
+test "S3b: parse_instance_filename strictly matches ^[A-Za-z0-9_-]{1,128}\\.json$" {
+  assert(parse_instance_filename("ws_alpha-01.json") == Some("ws_alpha-01"), "valid id")
+  assert(parse_instance_filename("A.json") == Some("A"), "1-char id")
+  let sb128 = StringBuilder::new()
+  let mut i = 0
+  while i < 128 {
+    sb128.write_char('a')
+    i = i + 1
+  }
+  let id128 = sb128.to_string()
+  assert(parse_instance_filename(id128 + ".json") == Some(id128), "128-char id valid")
+  assert(parse_instance_filename(id128 + "x.json") == None, "129-char id rejected")
+
+  // Sidecars, temps, hidden files, traversal, spaces, empty id all rejected.
+  assert(parse_instance_filename("ws1.json.status.json") == None, "status sidecar rejected")
+  assert(parse_instance_filename("ws1.json.tmp") == None, ".tmp rejected")
+  assert(parse_instance_filename(".ws1.json") == None, "hidden rejected")
+  assert(parse_instance_filename(".json") == None, "empty id rejected")
+  assert(parse_instance_filename("ws 1.json") == None, "space rejected")
+  assert(parse_instance_filename("../ws1.json") == None, "traversal rejected")
+  assert(parse_instance_filename("ws1.txt") == None, "non-json rejected")
+}
+
+test "S3b: parse_instance_config_json validates server/token/scope and normalizes proxy" {
+  let valid = "{\"comma\":{\"workspace_id\":\"ws-1\"},\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"name\":\"mac\",\"root\":\"/tmp\",\"scope\":\"\",\"device\":true,\"proxy\":\"http://127.0.0.1:8888\"},\"electron\":{\"local_file_index_root\":\"/tmp/idx\",\"env\":{\"SYNCH_DATA_DIR\":\"/tmp/s\"}}}"
+  let p = must_parse_inst(valid, "/data/connector/instances/ws_1.json")
+  assert(p.config.server == "http://127.0.0.1:9000", "server")
+  assert(p.config.token == "tok-1", "token")
+  assert(p.config.proxy == "http://127.0.0.1:8888", "proxy")
+  assert(p.config.device_mode, "device_mode")
+  assert(p.config.device_access == AccessLevel::Full, "device_access full")
+  assert(p.config.device_workspace_id == "ws-1", "workspace_id fallback from comma")
+  assert(p.config.status_path == "/data/connector/instances/ws_1.json.status.json", "default status_path")
+  assert(p.local_file_index_root == "/tmp/idx", "local_file_index_root")
+
+  // Non-http(s) proxy normalizes to empty string (direct dial), matching Node connectProxy.
+  let socks = "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"proxy\":\"socks5://127.0.0.1:1080\"}}"
+  let ps = must_parse_inst(socks, "/data/ws_2.json")
+  assert(ps.config.proxy == "", "socks5 proxy must normalize to empty")
+
+  // Missing server, missing token, bad JSON, non-object JSON, unknown scope all fail cleanly.
+  let tuning = default_instance_tuning("test-host")
+  assert(parse_instance_config_json("{broken", "/data/b.json", tuning) is Err(_), "broken JSON")
+  assert(parse_instance_config_json("[]", "/data/b.json", tuning) is Err(_), "array JSON")
+  assert(parse_instance_config_json("{\"connector\":{\"connector_token\":\"t\"}}", "/data/b.json", tuning) is Err(_), "missing server")
+  assert(parse_instance_config_json("{\"connector\":{\"server\":\"http://127.0.0.1:9\"}}", "/data/b.json", tuning) is Err(_), "missing token")
+  assert(parse_instance_config_json("{\"connector\":{\"server\":\"ftp://127.0.0.1:9\",\"connector_token\":\"t\"}}", "/data/b.json", tuning) is Err(_), "bad scheme")
+  assert(parse_instance_config_json("{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"t\",\"scope\":\"bogus\"}}", "/data/b.json", tuning) is Err(_), "bad scope")
+}
+
+test "S3b: differ_only_in_what_changes_in_place distinguishes in-place, ignored, and restart fields" {
+  let path = "/data/connector/instances/ws_1.json"
+  let base = must_parse_inst(
+    "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"name\":\"laptop\",\"alias\":\"a1\",\"root\":\"/tmp/r1\",\"scope\":\"\",\"device\":true,\"proxy\":\"http://127.0.0.1:8080\",\"systemInfoInterval\":300,\"workspaceArchiveIdle\":86400,\"workspaceArchiveRestoreTimeout\":600},\"electron\":{\"local_file_index_root\":\"/tmp/idx\",\"env\":{\"A\":\"1\"},\"bin_dir\":\"/bin1\"}}",
+    path,
+  )
+
+  // Only proxy changes -> in-place.
+  let diff_proxy = must_parse_inst(
+    "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"name\":\"laptop\",\"alias\":\"a1\",\"root\":\"/tmp/r1\",\"scope\":\"\",\"device\":true,\"proxy\":\"http://127.0.0.1:9090\",\"systemInfoInterval\":300,\"workspaceArchiveIdle\":86400,\"workspaceArchiveRestoreTimeout\":600},\"electron\":{\"local_file_index_root\":\"/tmp/idx\",\"env\":{\"A\":\"1\"},\"bin_dir\":\"/bin1\"}}",
+    path,
+  )
+  assert(differ_only_in_what_changes_in_place(base, diff_proxy), "proxy-only must be in-place")
+
+  // Only token changes -> in-place.
+  let diff_token = must_parse_inst(
+    "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-2\",\"name\":\"laptop\",\"alias\":\"a1\",\"root\":\"/tmp/r1\",\"scope\":\"\",\"device\":true,\"proxy\":\"http://127.0.0.1:8080\"},\"electron\":{\"local_file_index_root\":\"/tmp/idx\"}}",
+    path,
+  )
+  assert(differ_only_in_what_changes_in_place(base, diff_token), "token-only must be in-place")
+
+  // Only scope changes (including device:true where derived device_access flips Full -> Read) -> in-place.
+  let diff_scope = must_parse_inst(
+    "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"name\":\"laptop\",\"alias\":\"a1\",\"root\":\"/tmp/r1\",\"scope\":\"local_file_read\",\"device\":true,\"proxy\":\"http://127.0.0.1:8080\"},\"electron\":{\"local_file_index_root\":\"/tmp/idx\"}}",
+    path,
+  )
+  assert(differ_only_in_what_changes_in_place(base, diff_scope), "scope-only on device:true must be in-place")
+
+  // Only ignored fields (env, bin_dir, systemInfoInterval, workspaceArchiveIdle, workspaceArchiveRestoreTimeout) -> in-place no-op.
+  let diff_ignored = must_parse_inst(
+    "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"name\":\"laptop\",\"alias\":\"a1\",\"root\":\"/tmp/r1\",\"scope\":\"\",\"device\":true,\"proxy\":\"http://127.0.0.1:8080\",\"systemInfoInterval\":999,\"workspaceArchiveIdle\":1234,\"workspaceArchiveRestoreTimeout\":45},\"electron\":{\"local_file_index_root\":\"/tmp/idx\",\"env\":{\"A\":\"2\",\"B\":\"3\"},\"bin_dir\":\"/bin2\"}}",
+    path,
+  )
+  assert(differ_only_in_what_changes_in_place(base, diff_ignored), "ignored fields must not restart")
+
+  // server / name / root / alias / device / local_file_index_root -> MUST trigger restart.
+  let diff_server = must_parse_inst(
+    "{\"connector\":{\"server\":\"http://127.0.0.1:9001\",\"connector_token\":\"tok-1\",\"name\":\"laptop\",\"alias\":\"a1\",\"root\":\"/tmp/r1\",\"scope\":\"\",\"device\":true,\"proxy\":\"http://127.0.0.1:8080\"},\"electron\":{\"local_file_index_root\":\"/tmp/idx\"}}",
+    path,
+  )
+  assert(!differ_only_in_what_changes_in_place(base, diff_server), "server change must restart")
+
+  let diff_name = must_parse_inst(
+    "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"name\":\"desk\",\"alias\":\"a1\",\"root\":\"/tmp/r1\",\"scope\":\"\",\"device\":true,\"proxy\":\"http://127.0.0.1:8080\"},\"electron\":{\"local_file_index_root\":\"/tmp/idx\"}}",
+    path,
+  )
+  assert(!differ_only_in_what_changes_in_place(base, diff_name), "name change must restart")
+
+  let diff_root = must_parse_inst(
+    "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"name\":\"laptop\",\"alias\":\"a1\",\"root\":\"/tmp/r2\",\"scope\":\"\",\"device\":true,\"proxy\":\"http://127.0.0.1:8080\"},\"electron\":{\"local_file_index_root\":\"/tmp/idx\"}}",
+    path,
+  )
+  assert(!differ_only_in_what_changes_in_place(base, diff_root), "root change must restart")
+
+  let diff_idx = must_parse_inst(
+    "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"name\":\"laptop\",\"alias\":\"a1\",\"root\":\"/tmp/r1\",\"scope\":\"\",\"device\":true,\"proxy\":\"http://127.0.0.1:8080\"},\"electron\":{\"local_file_index_root\":\"/tmp/idx2\"}}",
+    path,
+  )
+  assert(!differ_only_in_what_changes_in_place(base, diff_idx), "local_file_index_root change must restart")
+}
+
+test "S3b: plan_reconcile handles multi-instance start, in-place updates, ignored no-op, restart, bad JSON, and delete" {
+  let tuning = default_instance_tuning("test-host")
+  let p1 = "/data/connector/instances/ws_1.json"
+  let p2 = "/data/connector/instances/ws_2.json"
+  let raw1 = "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1\",\"name\":\"mac\",\"root\":\"/tmp\",\"scope\":\"\",\"device\":true}}"
+  let raw2 = "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-2\",\"name\":\"mac\",\"root\":\"/tmp\",\"scope\":\"\",\"device\":true}}"
+
+  // Initial start of 2 valid workspaces + 1 bad JSON ignored.
+  let empty_cur : Map[String, TrackedInstanceSnapshot] = Map::new()
+  let acts1 = plan_reconcile(
+    empty_cur,
+    [
+      RawInstanceFile::{ id: "ws_1", path: p1, raw: raw1 },
+      RawInstanceFile::{ id: "ws_2", path: p2, raw: raw2 },
+      RawInstanceFile::{ id: "ws_bad", path: "/data/connector/instances/ws_bad.json", raw: "{oops" },
+    ],
+    tuning,
+  )
+  assert(acts1.length() == 2, "expected 2 starts, got " + acts1.length().to_string())
+  assert(acts1[0] is ReconcileAction::Start("ws_1", _, _), "expected Start ws_1")
+  assert(acts1[1] is ReconcileAction::Start("ws_2", _, _), "expected Start ws_2")
+
+  let cur : Map[String, TrackedInstanceSnapshot] = Map::new()
+  cur.set("ws_1", TrackedInstanceSnapshot::{ id: "ws_1", raw: raw1, parsed: must_parse_inst(raw1, p1), alive: true })
+  cur.set("ws_2", TrackedInstanceSnapshot::{ id: "ws_2", raw: raw2, parsed: must_parse_inst(raw2, p2), alive: true })
+
+  // Unchanged scan produces zero actions.
+  let acts_noop = plan_reconcile(
+    cur,
+    [
+      RawInstanceFile::{ id: "ws_1", path: p1, raw: raw1 },
+      RawInstanceFile::{ id: "ws_2", path: p2, raw: raw2 },
+    ],
+    tuning,
+  )
+  assert(acts_noop.length() == 0, "unchanged files must produce 0 actions")
+
+  // In-place proxy + token + scope on ws_1; ignored env change on ws_2.
+  let raw1_inplace = "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-1b\",\"name\":\"mac\",\"root\":\"/tmp\",\"scope\":\"local_file_read\",\"device\":true,\"proxy\":\"http://127.0.0.1:8123\"}}"
+  let raw2_env = "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"tok-2\",\"name\":\"mac\",\"root\":\"/tmp\",\"scope\":\"\",\"device\":true,\"systemInfoInterval\":900},\"electron\":{\"env\":{\"FOO\":\"BAR\"}}}"
+  let acts2 = plan_reconcile(
+    cur,
+    [
+      RawInstanceFile::{ id: "ws_1", path: p1, raw: raw1_inplace },
+      RawInstanceFile::{ id: "ws_2", path: p2, raw: raw2_env },
+    ],
+    tuning,
+  )
+  assert(acts2.length() == 2, "expected 2 actions")
+  match acts2[0] {
+    ReconcileAction::UpdateInPlace("ws_1", _, _, pc, tc, sc) => {
+      assert(pc && tc && sc, "expected proxy+token+scope all true")
+    }
+    _ => panic("expected UpdateInPlace on ws_1")
+  }
+  assert(acts2[1] is ReconcileAction::RefreshRawOnly("ws_2", _, _), "expected RefreshRawOnly on ws_2")
+
+  // Corrupt ws_1 and delete ws_2: ws_1 stops with still_exists=true, ws_2 stops with still_exists=false.
+  let acts3 = plan_reconcile(
+    cur,
+    [RawInstanceFile::{ id: "ws_1", path: p1, raw: "{corrupt" }],
+    tuning,
+  )
+  assert(acts3.length() == 2, "expected 2 stops")
+  assert(acts3[0] is ReconcileAction::Stop("ws_2", false), "deleted ws_2 must Stop(still_exists=false)")
+  assert(acts3[1] is ReconcileAction::Stop("ws_1", true), "corrupt ws_1 must Stop(still_exists=true)")
+
+  // Dead tracked instance whose token changed MUST Restart (never UpdateInPlace on an exited thread).
+  let dead_cur : Map[String, TrackedInstanceSnapshot] = Map::new()
+  dead_cur.set("ws_1", TrackedInstanceSnapshot::{ id: "ws_1", raw: raw1, parsed: must_parse_inst(raw1, p1), alive: false })
+  let acts_dead = plan_reconcile(dead_cur, [RawInstanceFile::{ id: "ws_1", path: p1, raw: raw1_inplace }], tuning)
+  assert(acts_dead.length() == 1 && acts_dead[0] is ReconcileAction::Restart("ws_1", _, _), "dead instance must restart on config change")
+}
+
+test "S3b: scan_regular_instance_files skips directories, status sidecars, and temp files" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s3b-scan-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let dir_named_json = fs::join(tmp, "dir_fake.json")
+  let _ = fs::create_dir_all(w, dir_named_json)
+  let _ = fs::write_atomic(w, fs::join(tmp, "ws_ok.json"), "{\"connector\":{\"server\":\"http://127.0.0.1:9\",\"connector_token\":\"t\"}}".to_bytes())
+  let _ = fs::write_atomic(w, fs::join(tmp, "ws_ok.json.status.json"), "{\"state\":\"connected\"}".to_bytes())
+  let _ = fs::write_atomic(w, fs::join(tmp, "ws_ok.json.tmp"), "{}".to_bytes())
+  let _ = fs::write_atomic(w, fs::join(tmp, ".hidden.json"), "{}".to_bytes())
+
+  let files = match scan_regular_instance_files(w, tmp) {
+    Ok(v) => v
+    Err(e) => panic("scan_regular_instance_files failed: " + e)
+  }
+  assert(files.length() == 1, "must return only ws_ok.json, got " + files.length().to_string())
+  assert(files[0].id == "ws_ok", "expected ws_ok, got " + files[0].id)
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S3b v2: resolve_launcher_authority aligns with launcher.ts:40 on pipe port 0/empty/invalid vs positive" {
+  assert(resolve_launcher_authority(true, "0", "54321") == "54321", "pipe port 0 must fall back to actual")
+  assert(resolve_launcher_authority(true, "", "54321") == "54321", "pipe empty port must fall back to actual")
+  assert(resolve_launcher_authority(true, "-1", "54321") == "54321", "pipe negative port must fall back to actual")
+  assert(resolve_launcher_authority(true, "65536", "54321") == "54321", "pipe >65535 port must fall back to actual")
+  assert(resolve_launcher_authority(true, "abc", "54321") == "54321", "pipe non-numeric port must fall back to actual")
+  assert(resolve_launcher_authority(true, "41234", "54321") == "41234", "pipe valid positive port must be kept")
+  assert(resolve_launcher_authority(true, " 41234 ", "54321") == "41234", "pipe trimmed positive port must be kept")
+  assert(resolve_launcher_authority(false, "41234", "54321") == "54321", "non-pipe always uses actual")
+  assert(resolve_launcher_authority(false, "0", "54321") == "54321", "non-pipe port 0 uses actual")
+}
+
+test "S3b v3: apply_in_place_target commits token+scope+proxy atomically and preserves RPC device_access on token-only update" {
+  let base = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9000",
+    token: "one",
+    proxy: "",
+    conn_scope: "",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+  }
+  let full_snap = ScopeSnapshot::{
+    device_mode: true,
+    device_mesh: false,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    started_scoped: false,
+    dynamically_widened: false,
+    station_config_path: "",
+    owner_user_id: "",
+    version: 0L,
+  }
+  let target = LiveInPlaceTarget::{
+    proxy: "http://127.0.0.1:8888",
+    token: "two",
+    scope_override: Some(SCOPE_LOCAL_FILE_READ),
+  }
+
+  // Astra R1 P1: credential_renewal=false with same-batch token + scope tightening + proxy change
+  // MUST commit ALL three fields onto next_cfg/next_access/next_scope BEFORE triggering redial.
+  let tr_no_renew = apply_in_place_target(base, full_snap, target, true, false)
+  assert(tr_no_renew.must_redial, "credential_renewal=false must redial on token change")
+  assert(!tr_no_renew.send_credential_renew, "must not send credential_renew when unsupported")
+  assert(!tr_no_renew.send_metadata, "redial sends fresh metadata on next connection")
+  assert(tr_no_renew.persist_device_access, "device scope override must persist tools.access")
+  assert(tr_no_renew.next_cfg.token == "two", "new token committed")
+  assert(tr_no_renew.next_scope == SCOPE_LOCAL_FILE_READ && tr_no_renew.next_cfg.conn_scope == SCOPE_LOCAL_FILE_READ, "tightened scope MUST NOT be dropped on redial")
+  assert(tr_no_renew.next_access == AccessLevel::Read && tr_no_renew.next_cfg.device_access == AccessLevel::Read, "tightened device_access MUST NOT be dropped on redial")
+  assert(tr_no_renew.next_cfg.proxy == "http://127.0.0.1:8888", "new proxy MUST NOT be dropped on redial")
+
+  // credential_renewal=true with same-batch token + scope + proxy: sends BOTH renew and metadata, no redial.
+  let tr_renew = apply_in_place_target(base, full_snap, target, true, true)
+  assert(!tr_renew.must_redial, "credential_renewal=true must not immediately redial")
+  assert(tr_renew.send_credential_renew, "must send connector_credential_renew")
+  assert(tr_renew.send_metadata, "must also publish tightened scope metadata")
+  assert(tr_renew.next_cfg.token == "two", "token updated")
+  assert(tr_renew.next_scope == SCOPE_LOCAL_FILE_READ, "scope updated")
+  assert(tr_renew.next_access == AccessLevel::Read, "access updated")
+  assert(tr_renew.next_cfg.proxy == "http://127.0.0.1:8888", "proxy updated")
+
+  // Token-only disk hot-update (`scope_override: None`) MUST NOT clobber runtime RPC-set `device_access=Off`.
+  let off_snap = ScopeSnapshot::{ ..full_snap, device_access: AccessLevel::Off, conn_scope: SCOPE_LOCAL_FILE_READ }
+  let tr_tok_only = apply_in_place_target(
+    base,
+    off_snap,
+    LiveInPlaceTarget::{ proxy: "", token: "three", scope_override: None },
+    true,
+    true,
+  )
+  assert(!tr_tok_only.scope_changed && !tr_tok_only.persist_device_access && !tr_tok_only.send_metadata, "token-only must not touch scope")
+  assert(tr_tok_only.next_access == AccessLevel::Off && tr_tok_only.next_scope == SCOPE_LOCAL_FILE_READ, "RPC device_access=Off preserved")
+  assert(tr_tok_only.send_credential_renew && tr_tok_only.next_cfg.token == "three", "token renewed")
+
+  // Device disk `scope: local_file_read` when already `Off` keeps `Off` (matching `from_allow_operations(false, Off)`).
+  let tr_keep_off = apply_in_place_target(
+    base,
+    off_snap,
+    LiveInPlaceTarget::{ proxy: "", token: "one", scope_override: Some(SCOPE_LOCAL_FILE_READ) },
+    true,
+    true,
+  )
+  assert(tr_keep_off.next_access == AccessLevel::Off && tr_keep_off.next_scope == SCOPE_LOCAL_FILE_READ, "Off stays Off on allow_operations=false")
+  assert(!tr_keep_off.scope_changed && !tr_keep_off.send_metadata, "no-op scope transition does not spam metadata")
+
+  // Proxy-only update: updates next_cfg.proxy with zero redial, zero renew, zero metadata.
+  let tr_proxy = apply_in_place_target(
+    base,
+    full_snap,
+    LiveInPlaceTarget::{ proxy: "http://127.0.0.1:9999", token: "one", scope_override: None },
+    true,
+    false,
+  )
+  assert(!tr_proxy.must_redial && !tr_proxy.send_credential_renew && !tr_proxy.send_metadata, "proxy-only must be silent")
+  assert(tr_proxy.next_cfg.proxy == "http://127.0.0.1:9999", "proxy updated")
+}
+
+test "S3b v4: should_sync_shared_device_metadata detects all 3-state transitions without duplicate sends or non-device bleed" {
+  let full_snap = ScopeSnapshot::{
+    device_mode: true,
+    device_mesh: false,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    started_scoped: false,
+    dynamically_widened: false,
+    station_config_path: "",
+    owner_user_id: "",
+    version: 0L,
+  }
+  let read_snap = ScopeSnapshot::{ ..full_snap, device_access: AccessLevel::Read, conn_scope: SCOPE_LOCAL_FILE_READ }
+  let off_snap = ScopeSnapshot::{ ..full_snap, device_access: AccessLevel::Off, conn_scope: SCOPE_LOCAL_FILE_READ }
+
+  // Same state as already published -> MUST NOT duplicate metadata.
+  assert(!should_sync_shared_device_metadata(true, true, "", AccessLevel::Full, full_snap), "identical full must not resend")
+  assert(!should_sync_shared_device_metadata(true, true, SCOPE_LOCAL_FILE_READ, AccessLevel::Read, read_snap), "identical read must not resend")
+  assert(!should_sync_shared_device_metadata(true, true, SCOPE_LOCAL_FILE_READ, AccessLevel::Off, off_snap), "identical off must not resend")
+
+  // Before initial metadata is sent -> wait for initial metadata frame.
+  assert(!should_sync_shared_device_metadata(true, false, "", AccessLevel::Full, read_snap), "must not sync before initial metadata")
+
+  // Non-device instance -> NEVER synced by shared device_scope.
+  assert(!should_sync_shared_device_metadata(false, true, "", AccessLevel::Full, read_snap), "non-device must stay isolated")
+
+  // All 3-state transitions across sibling device connections (including read <-> off where conn_scope is identical!).
+  assert(should_sync_shared_device_metadata(true, true, "", AccessLevel::Full, read_snap), "full -> read must sync")
+  assert(should_sync_shared_device_metadata(true, true, SCOPE_LOCAL_FILE_READ, AccessLevel::Read, off_snap), "read -> off must sync")
+  assert(should_sync_shared_device_metadata(true, true, SCOPE_LOCAL_FILE_READ, AccessLevel::Off, read_snap), "off -> read must sync")
+  assert(should_sync_shared_device_metadata(true, true, SCOPE_LOCAL_FILE_READ, AccessLevel::Off, full_snap), "off -> full must sync")
+  assert(should_sync_shared_device_metadata(true, true, SCOPE_LOCAL_FILE_READ, AccessLevel::Read, full_snap), "read -> full must sync")
+}
+
+test "S3b v4: SharedDeviceScopeHub shares single RuntimeScopeState across device instances without stale disk clobber" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s3b-hub-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let cfg_path = fs::join(tmp, "config.json")
+  let _ = fs::write_atomic(
+    w,
+    cfg_path,
+    "{\"tools\":{\"access\":\"full\",\"computer\":true,\"other\":11}}\n".to_bytes(),
+  )
+  let hub = shared_device_scope_hub_new()
+  let cfg_a = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    station_config_path: cfg_path,
+  }
+  let cfg_b = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    station_config_path: cfg_path,
+  }
+  let st_a = hub.acquire_device_scope(w, cfg_a)
+  let st_b = hub.acquire_device_scope(w, cfg_b)
+  assert(st_a.current_access() == AccessLevel::Full && st_b.current_access() == AccessLevel::Full, "both start full")
+
+  // Mutating via A (device_access RPC) is immediately visible on B AND preserved when a third device joins with stale disk scope "".
+  match execute_device_access(w, st_a, json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("read"))])) {
+    Ok(_) => ()
+    Err(e) => panic("execute_device_access read failed: " + e)
+  }
+  assert(st_b.current_access() == AccessLevel::Read && st_b.current_scope() == SCOPE_LOCAL_FILE_READ, "B must see A's read transition immediately")
+
+  let st_c = hub.acquire_device_scope(w, cfg_a)
+  assert(st_c.current_access() == AccessLevel::Read, "late-joining device instance must inherit live Read without clobbering back to Full")
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S3b v5: record_outbound_metadata_published tracks exact wire access across concurrent read/off race" {
+  let base_snap = ScopeSnapshot::{
+    device_mode: true,
+    device_mesh: false,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+    started_scoped: false,
+    dynamically_widened: false,
+    station_config_path: "",
+    owner_user_id: "",
+    version: 0L,
+  }
+  let read_snap = ScopeSnapshot::{ ..base_snap, device_access: AccessLevel::Read, conn_scope: SCOPE_LOCAL_FILE_READ }
+  let off_snap = ScopeSnapshot::{ ..base_snap, device_access: AccessLevel::Off, conn_scope: SCOPE_LOCAL_FILE_READ }
+
+  // Concurrent race A(read) vs B(off): A sends outbound metadata serialized with (local_file_read, Read).
+  // Even though shared scope_state already moved to (local_file_read, Off), A MUST record Read from
+  // the outbound frame so `should_sync_shared_device_metadata` detects Read != Off and sends final Off.
+  let (pub_sc_a, pub_acc_a) = record_outbound_metadata_published(
+    "",
+    AccessLevel::Full,
+    Some(SCOPE_LOCAL_FILE_READ),
+    Some(AccessLevel::Read),
+  )
+  assert(pub_sc_a == SCOPE_LOCAL_FILE_READ && pub_acc_a == AccessLevel::Read, "A recorded exact sent Read")
+  assert(
+    should_sync_shared_device_metadata(true, true, pub_sc_a, pub_acc_a, off_snap),
+    "A MUST sync to Off when shared state moved to Off during Read send",
+  )
+  // Serial no-op: when shared state is still Read, A MUST NOT send a duplicate metadata frame.
+  assert(
+    !should_sync_shared_device_metadata(true, true, pub_sc_a, pub_acc_a, read_snap),
+    "serial Read must not duplicate metadata on A",
+  )
+
+  // Reverse race A(off) vs B(read): A sends (local_file_read, Off) while shared state moved to Read.
+  let (pub_sc_rev, pub_acc_rev) = record_outbound_metadata_published(
+    "",
+    AccessLevel::Full,
+    Some(SCOPE_LOCAL_FILE_READ),
+    Some(AccessLevel::Off),
+  )
+  assert(pub_sc_rev == SCOPE_LOCAL_FILE_READ && pub_acc_rev == AccessLevel::Off, "A recorded exact sent Off")
+  assert(
+    should_sync_shared_device_metadata(true, true, pub_sc_rev, pub_acc_rev, read_snap),
+    "A MUST sync to Read when shared state moved to Read during Off send",
+  )
+  assert(
+    !should_sync_shared_device_metadata(true, true, pub_sc_rev, pub_acc_rev, off_snap),
+    "serial Off must not duplicate metadata on A",
+  )
+}
+
+test "S3b v6: commit_in_place_target rolls back scope on unwritable config.json while preserving token+proxy" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s3b-ro-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  // Place a regular file as the parent of `config.json` so writes fail deterministically on
+  // Windows, macOS, and Linux (even when running as root).
+  let blocker_file = fs::join(tmp, "not_a_dir")
+  let _ = fs::write_atomic(w, blocker_file, "blocker".to_bytes())
+  let bad_cfg_path = fs::join(blocker_file, "config.json")
+
+  let base = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9000",
+    token: "tok-1",
+    proxy: "",
+    conn_scope: "",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    station_config_path: bad_cfg_path,
+  }
+  let state = runtime_scope_state_new(
+    ScopeSnapshot::{
+      device_mode: true,
+      device_mesh: false,
+      device_access: AccessLevel::Full,
+      conn_scope: "",
+      started_scoped: false,
+      dynamically_widened: false,
+      station_config_path: bad_cfg_path,
+      owner_user_id: "",
+      version: 0L,
+    },
+  )
+  let target = LiveInPlaceTarget::{
+    proxy: "http://127.0.0.1:8888",
+    token: "tok-2",
+    scope_override: Some(SCOPE_LOCAL_FILE_READ),
+  }
+
+  let tr = commit_in_place_target(w, base, state, target, true, true)
+  assert(tr.persist_error != "", "expected persist_error on unwritable config.json")
+  assert(!tr.scope_changed, "scope_changed must be false on persist failure")
+  assert(!tr.send_metadata, "must not send fake metadata on persist failure")
+  assert(!tr.persist_device_access, "persist_device_access must be false on persist failure")
+  assert(tr.next_access == AccessLevel::Full && tr.next_scope == "", "next access/scope rolled back to Full")
+  assert(tr.next_cfg.conn_scope == "" && tr.next_cfg.device_access == AccessLevel::Full, "next_cfg scope rolled back")
+  assert(state.current_access() == AccessLevel::Full && state.current_scope() == "", "RuntimeScopeState must stay Full")
+  // Same-batch token & proxy updates MUST still survive!
+  assert(tr.next_cfg.token == "tok-2" && tr.token_changed, "same-batch token must be preserved")
+  assert(tr.next_cfg.proxy == "http://127.0.0.1:8888" && tr.proxy_changed, "same-batch proxy must be preserved")
+  assert(tr.send_credential_renew && !tr.must_redial, "same-batch credential renewal must still fire")
+
+  // Also verify `record_owner` keeps `owner_user_id` unset when config.json write fails.
+  state.record_owner(w, "usr_fail_owner")
+  assert(state.snapshot().owner_user_id == "", "owner_user_id must not advance when config.json write fails")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S3b v7: retry_win_atomic_write retries transient Windows sharing errors and stays single-shot on POSIX" (_w : World) {
+  // 1) Windows: 2 transient sharing violations then Ok(()) succeeds on 3rd attempt.
+  let win_calls : Array[Int] = []
+  let win_backoffs : Array[Int] = []
+  let res_ok = retry_win_atomic_write(
+    true,
+    8,
+    fn() {
+      let n = win_calls.length() + 1
+      win_calls.push(n)
+      if n <= 2 {
+        Err((true, "sharing violation #" + n.to_string()))
+      } else {
+        Ok(())
+      }
+    },
+    fn(ms) { win_backoffs.push(ms) },
+  )
+  match res_ok {
+    Ok(()) => ()
+    Err(e) => panic("expected Ok(()) after 2 transient errors, got Err: " + e)
+  }
+  assert(win_calls.length() == 3, "Windows retry should make 3 attempts")
+  assert(
+    win_backoffs.length() == 2 && win_backoffs[0] == 10 && win_backoffs[1] == 20,
+    "Windows backoff should be [10, 20]",
+  )
+
+  // 2) Windows: persistent transient errors exhaust max_retries and return last Err verbatim.
+  let exh_calls : Array[Int] = []
+  let exh_backoffs : Array[Int] = []
+  let res_exh = retry_win_atomic_write(
+    true,
+    8,
+    fn() {
+      let n = exh_calls.length() + 1
+      exh_calls.push(n)
+      Err((true, "sharing violation #" + n.to_string()))
+    },
+    fn(ms) { exh_backoffs.push(ms) },
+  )
+  match res_exh {
+    Ok(()) => panic("expected Err after exhausting retries")
+    Err(e) => assert(e == "sharing violation #9", "must return last error verbatim, got: " + e)
+  }
+  assert(exh_calls.length() == 9, "initial attempt + 8 retries = 9 calls")
+  assert(exh_backoffs.length() == 8 && exh_backoffs[0] == 10 && exh_backoffs[1] == 20 && exh_backoffs[7] == 30, "8 backoffs capped at 30ms")
+
+  // 3) Windows: non-retryable error (e.g. NotFound / NotADirectory) fails immediately without retrying.
+  let nr_calls : Array[Int] = []
+  let nr_backoffs : Array[Int] = []
+  let res_nr = retry_win_atomic_write(
+    true,
+    8,
+    fn() {
+      nr_calls.push(1)
+      Err((false, "parent path not found"))
+    },
+    fn(ms) { nr_backoffs.push(ms) },
+  )
+  match res_nr {
+    Ok(()) => panic("expected immediate Err for non-retryable error")
+    Err(e) => assert(e == "parent path not found", "must preserve non-retryable error")
+  }
+  assert(nr_calls.length() == 1 && nr_backoffs.length() == 0, "non-retryable error must not retry")
+
+  // 4) POSIX (is_windows == false): single-shot with zero retries even for retryable errors.
+  let posix_calls : Array[Int] = []
+  let posix_backoffs : Array[Int] = []
+  let res_posix = retry_win_atomic_write(
+    false,
+    8,
+    fn() {
+      posix_calls.push(1)
+      Err((true, "permission denied"))
+    },
+    fn(ms) { posix_backoffs.push(ms) },
+  )
+  match res_posix {
+    Ok(()) => panic("expected immediate Err on POSIX")
+    Err(e) => assert(e == "permission denied", "must preserve POSIX error")
+  }
+  assert(posix_calls.length() == 1 && posix_backoffs.length() == 0, "POSIX must not retry")
+
+  // 5) Error classification helper matches Windows sharing/access errors and excludes NotFound/NotADirectory.
+  assert(
+    is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::ResourceBusy, 32, "sharing violation")),
+    "ERROR_SHARING_VIOLATION (32) must be retryable",
+  )
+  assert(
+    is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::PermissionDenied, 5, "access denied")),
+    "ERROR_ACCESS_DENIED (5) must be retryable",
+  )
+  assert(
+    is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::ResourceBusy, 33, "lock violation")),
+    "ERROR_LOCK_VIOLATION (33) must be retryable",
+  )
+  assert(
+    is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::ResourceBusy, 0, "busy without code")),
+    "code=0 ResourceBusy must be retryable",
+  )
+  assert(
+    !is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::NotFound, 2, "file not found")),
+    "NotFound must not be retryable",
+  )
+  assert(
+    !is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::NotADirectory, 267, "not a dir")),
+    "NotADirectory must not be retryable",
+  )
+  assert(
+    !is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::Other, 23, "ERROR_CRC")),
+    "Win32 code=23 (Other) must not be retryable",
+  )
+  assert(
+    !is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::PermissionDenied, 1314, "ERROR_PRIVILEGE_NOT_HELD")),
+    "Win32 code=1314 (PermissionDenied) must not be retryable",
+  )
+  assert(
+    !is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::Other, 0, "generic other")),
+    "code=0 Other must not be retryable",
+  )
+  assert(
+    !is_retryable_win_replace_error(ioerr::with_code(ioerr::ErrorKind::PermissionDenied, 0, "generic denied")),
+    "code=0 PermissionDenied must not be retryable",
+  )
+}
+
+test "S3b v8: should_skip_duplicate_outbound_metadata table-driven version boundaries & monotonic ScopeSnapshot.version" (w : World) {
+  // 1) Table-driven decision matrix covering all 6 boundary conditions:
+  //    (label, metadata_sent, last_published_version, item_version, expected_skip)
+  let cases : Array[(String, Bool, Int64, Option[Int64], Bool)] = [
+    // Normal initial outbound send after initial metadata (v=0 -> v=1): MUST send.
+    ("same-value Off->Off RPC increments v=0->1 and must NOT skip", true, 0L, Some(1L), false),
+    // Full(v=0) -> Read(B, v=1) -> Full(A, v=2) before A synced Read (A still at v=0): MUST send.
+    ("Full->Read(B)->Full(A) round-trip v=2 > last=0 must NOT skip", true, 0L, Some(2L), false),
+    // S3B-09 race: step 2b pre-empted Read(v=1) so last_published_version=1L; drain sees v=1L -> MUST skip duplicate.
+    ("S3B-09 race: 2b pre-empted v=1 so drain v=1 <= last=1 MUST skip", true, 1L, Some(1L), true),
+    // S3B-10 non-regression: A queued Read(v=1), B advanced Off(v=2) and A's 2b sent Off(v=2) -> MUST skip stale v=1.
+    ("S3B-10 stale older frame v=1 <= last=2 MUST skip without regressing", true, 2L, Some(1L), true),
+    // Read(v=1) <-> Off(v=2) transition sharing conn_scope="local_file_read": v=2 > last=1 -> MUST send.
+    ("Read<->Off shared conn_scope v=2 > last=1 must NOT skip", true, 1L, Some(2L), false),
+    // Before initial metadata is sent (metadata_sent=false): NEVER skip even if v <= last.
+    ("metadata_sent=false must NEVER skip", false, 5L, Some(1L), false),
+    // Non-metadata outbound frame (RPC reply / error with item_version=None): NEVER skip.
+    ("non-metadata frame (None) must NEVER skip", true, 5L, None, false),
+    // Uninitialized last_published_version (-1L) with initial v=0L: MUST send.
+    ("last=-1L with v=0L must NOT skip", true, -1L, Some(0L), false),
+  ]
+  for c in cases {
+    let (label, sent, last_v, item_v, expect_skip) = c
+    let got = should_skip_duplicate_outbound_metadata(sent, last_v, item_v)
+    assert(got == expect_skip, label)
+  }
+
+  // 2) End-to-end monotonic `ScopeSnapshot.version` across `execute_device_access`,
+  //    `apply_access_level`, `set_current_scope`, and `commit_in_place_target`.
+  let st = runtime_scope_state_new(
+    ScopeSnapshot::{
+      device_mode: true,
+      device_mesh: false,
+      device_access: AccessLevel::Off,
+      conn_scope: SCOPE_LOCAL_FILE_READ,
+      started_scoped: false,
+      dynamically_widened: false,
+      station_config_path: "",
+      owner_user_id: "",
+      version: 0L,
+    },
+  )
+  assert(st.snapshot().version == 0L, "initial version must be 0L")
+
+  // Same-value Off -> Off RPC via `execute_device_access` MUST strictly increment version (0L -> 1L).
+  let keep_off = match execute_device_access(
+    w,
+    st,
+    json::JsonValue::JObj([json::field("allow_operations", json::JsonValue::JBool(false))]),
+  ) {
+    Ok(o) => o
+    Err(e) => panic("execute_device_access keep-off failed: " + e)
+  }
+  assert(keep_off.snapshot.device_access == AccessLevel::Off, "keep-off stays Off")
+  assert(keep_off.snapshot.version == 1L, "same-value Off->Off RPC must bump version to 1L")
+  assert(
+    !should_skip_duplicate_outbound_metadata(true, 0L, Some(keep_off.snapshot.version)),
+    "same-value Off->Off RPC metadata (v=1L) must NOT be skipped when last_published_version=0L",
+  )
+
+  // `apply_access_level` increments version even on same-value (1L -> 2L) and on state change (2L -> 3L).
+  let s2 = st.apply_access_level(AccessLevel::Off)
+  assert(s2.version == 2L, "apply_access_level same-value must bump version to 2L")
+  let s3 = st.apply_access_level(AccessLevel::Read)
+  assert(s3.version == 3L && s3.device_access == AccessLevel::Read, "apply_access_level Read bumps to 3L")
+
+  // `set_current_scope`: no-op keeps version (3L), real change bumps version (3L -> 4L).
+  assert(st.set_current_scope(SCOPE_LOCAL_FILE_READ) == Ok(false), "no-op set_current_scope returns false")
+  assert(st.snapshot().version == 3L, "no-op set_current_scope must keep version 3L")
+  assert(st.set_current_scope("") == Ok(true), "real set_current_scope returns true")
+  assert(st.snapshot().version == 4L, "real set_current_scope must bump version to 4L")
+
+  // `commit_in_place_target` on device mode bumps version (4L -> 5L).
+  let base_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9000",
+    token: "tok-1",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let tr_dev = commit_in_place_target(
+    w,
+    base_cfg,
+    st,
+    LiveInPlaceTarget::{ proxy: "", token: "tok-1", scope_override: Some(SCOPE_LOCAL_FILE_READ) },
+    true,
+    true,
+  )
+  assert(tr_dev.scope_changed && tr_dev.persist_device_access, "device in-place target commits Read")
+  assert(st.snapshot().version == 5L, "commit_in_place_target must bump version to 5L")
+
+  // `commit_in_place_target` on non-device mode bumps version only when scope actually changes.
+  let non_dev = runtime_scope_state_new(
+    ScopeSnapshot::{
+      device_mode: false,
+      device_mesh: false,
+      device_access: AccessLevel::Read,
+      conn_scope: SCOPE_LOCAL_FILE_READ,
+      started_scoped: true,
+      dynamically_widened: false,
+      station_config_path: "",
+      owner_user_id: "",
+      version: 0L,
+    },
+  )
+  let non_dev_cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9000",
+    token: "tok-1",
+    device_mode: false,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let _ = commit_in_place_target(
+    w,
+    non_dev_cfg,
+    non_dev,
+    LiveInPlaceTarget::{ proxy: "", token: "tok-1", scope_override: Some(SCOPE_LOCAL_FILE_READ) },
+    true,
+    true,
+  )
+  assert(non_dev.snapshot().version == 0L, "non-device unchanged scope must keep version 0L")
+  let tr_nd = commit_in_place_target(
+    w,
+    non_dev_cfg,
+    non_dev,
+    LiveInPlaceTarget::{ proxy: "", token: "tok-1", scope_override: Some("") },
+    true,
+    true,
+  )
+  assert(tr_nd.scope_changed && non_dev.snapshot().version == 1L, "non-device widened scope must bump version to 1L")
+}
+
+test "S3b v8: is_retryable_win_replace_error wired into retry_win_atomic_write rejects non-retryable codes immediately" (_w : World) {
+  // Real non-retryable counter-examples MUST fail immediately (1 call, 0ms backoff) on Windows.
+  let non_retryable_cases : Array[(String, ioerr::IoError)] = [
+    ("Win32 code=23 Other (ERROR_CRC)", ioerr::with_code(ioerr::ErrorKind::Other, 23, "ERROR_CRC")),
+    (
+      "Win32 code=1314 PermissionDenied (ERROR_PRIVILEGE_NOT_HELD)",
+      ioerr::with_code(ioerr::ErrorKind::PermissionDenied, 1314, "ERROR_PRIVILEGE_NOT_HELD"),
+    ),
+    ("code=0 Other", ioerr::with_code(ioerr::ErrorKind::Other, 0, "generic other")),
+    ("code=0 PermissionDenied", ioerr::with_code(ioerr::ErrorKind::PermissionDenied, 0, "generic denied")),
+  ]
+  for entry in non_retryable_cases {
+    let (label, err) = entry
+    let calls : Array[Int] = []
+    let backoffs : Array[Int] = []
+    let res = retry_win_atomic_write(
+      true,
+      8,
+      fn() {
+        calls.push(1)
+        Err((is_retryable_win_replace_error(err), err.to_string()))
+      },
+      fn(ms) { backoffs.push(ms) },
+    )
+    assert(res is Err(_), label + " must return Err")
+    assert(calls.length() == 1, label + " must execute exactly 1 attempt")
+    assert(backoffs.length() == 0, label + " must incur 0ms backoff")
+  }
+
+  // Real retryable Windows errors MUST execute 9 attempts with 210ms total backoff on Windows,
+  // and strictly 1 attempt / 0ms backoff when is_windows=false.
+  let retryable_cases : Array[(String, ioerr::IoError)] = [
+    ("Win32 code=5 ERROR_ACCESS_DENIED", ioerr::with_code(ioerr::ErrorKind::PermissionDenied, 5, "access denied")),
+    ("Win32 code=32 ERROR_SHARING_VIOLATION", ioerr::with_code(ioerr::ErrorKind::ResourceBusy, 32, "sharing violation")),
+    ("Win32 code=33 ERROR_LOCK_VIOLATION", ioerr::with_code(ioerr::ErrorKind::ResourceBusy, 33, "lock violation")),
+    ("code=0 ResourceBusy", ioerr::with_code(ioerr::ErrorKind::ResourceBusy, 0, "resource busy")),
+  ]
+  for entry in retryable_cases {
+    let (label, err) = entry
+    let win_calls : Array[Int] = []
+    let mut win_total_ms = 0
+    let res_win = retry_win_atomic_write(
+      true,
+      8,
+      fn() {
+        win_calls.push(1)
+        Err((is_retryable_win_replace_error(err), err.to_string()))
+      },
+      fn(ms) { win_total_ms = win_total_ms + ms },
+    )
+    assert(res_win is Err(_), label + " (win) must return Err after exhausting retries")
+    assert(win_calls.length() == 9, label + " (win) must execute exactly 9 attempts")
+    assert(win_total_ms == 210, label + " (win) must accumulate exactly 210ms backoff")
+
+    let posix_calls : Array[Int] = []
+    let mut posix_total_ms = 0
+    let res_posix = retry_win_atomic_write(
+      false,
+      8,
+      fn() {
+        posix_calls.push(1)
+        Err((is_retryable_win_replace_error(err), err.to_string()))
+      },
+      fn(ms) { posix_total_ms = posix_total_ms + ms },
+    )
+    assert(res_posix is Err(_), label + " (posix) must return Err")
+    assert(posix_calls.length() == 1, label + " (posix) must execute exactly 1 attempt")
+    assert(posix_total_ms == 0, label + " (posix) must accumulate 0ms backoff")
+  }
+}
+
+test "cleanup: PublishedScopeState::mark_published preserves monotonic version and Read<->Off wire cursor" {
+  let ps = published_scope_state_new()
+  assert(!ps.metadata_sent && ps.last_version == -1L, "initial cursor")
+  ps.mark_published(SCOPE_LOCAL_FILE_READ, Some(AccessLevel::Off), Some(0L))
+  assert(ps.metadata_sent && ps.last_scope == SCOPE_LOCAL_FILE_READ && ps.last_access == AccessLevel::Off && ps.last_version == 0L, "initial Off v=0")
+  // Off -> Off RPC bumps version 0 -> 1: not skipped, advances cursor to 1.
+  assert(!should_skip_duplicate_outbound_metadata(ps.metadata_sent, ps.last_version, Some(1L)), "Off->Off v=1 not skipped")
+  ps.mark_published(SCOPE_LOCAL_FILE_READ, Some(AccessLevel::Off), Some(1L))
+  assert(ps.last_version == 1L, "advanced to v=1")
+  assert(should_skip_duplicate_outbound_metadata(ps.metadata_sent, ps.last_version, Some(1L)), "duplicate v=1 skipped")
+  // Older frame v=0 never regresses last_version.
+  ps.mark_published(SCOPE_LOCAL_FILE_READ, Some(AccessLevel::Read), Some(0L))
+  assert(ps.last_version == 1L && ps.last_access == AccessLevel::Read, "version stays monotonic while recording wire Read")
+}
+
+test "cleanup: status write failure detail preserves path, kind, and OS/Win32 error code" (w : World) {
+  let err = ioerr::with_code(ioerr::ErrorKind::ResourceBusy, 32, "sharing violation")
+  let detail = format_io_error_detail(err)
+  assert(detail.contains("kind=resource_busy"), "kind name in detail: " + detail)
+  assert(detail.contains("os_code=32"), "os_code in detail: " + detail)
+  let line = format_status_write_diagnostic("C:\\tmp\\a.status.json", detail)
+  assert(line.contains("path=C:\\tmp\\a.status.json") && line.contains("os_code=32"), "structured diagnostic: " + line)
+
+  // Real unwritable path (regular file as parent) returns structured Err with kind= and os_code=.
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-status-err-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let blocker = fs::join(tmp, "not_a_dir")
+  let _ = fs::write_atomic(w, blocker, "x".to_bytes())
+  match write_atomic_retry_win(w, fs::join(blocker, "s.status.json"), "{}".to_bytes()) {
+    Ok(()) => panic("expected write_atomic_retry_win to fail under regular-file parent")
+    Err(msg) => {
+      assert(msg.contains("kind="), "real error must include kind=: " + msg)
+      assert(msg.contains("os_code="), "real error must include os_code=: " + msg)
+    }
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "cleanup v2 P1-1: apply_pending_in_place_target kills managed procs immediately on downgrade before sibling restore" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-p1-1-kill-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let sh = match resolve_exec_shell_argv(w, "sh", "true", build_exec_env(w, None)) {
+    Ok(argv) => argv[0]
+    Err(e) => panic("resolve shell failed: " + e)
+  }
+  let cfg = ConnectorConfig::{ ..default_connector_config(), server: "http://127.0.0.1:9000", token: "tok-1", root: tmp, device_mode: true, device_access: AccessLevel::Full, conn_scope: "" }
+  let hub = shared_device_scope_hub_new()
+  let scope_state = hub.acquire_device_scope(w, cfg)
+  let ctl = instance_live_control_new()
+  let listener_id = hub.register(ctl)
+  let proc_table = process_table_new(ctl.stop)
+  let stream_session = stream_session_new(ctl.stop, Mutex::new([]), ctl.active_waker)
+  let params = json::JsonValue::JObj([
+    json::field("process_name", json::JsonValue::JStr("p1-1-proc")),
+    json::field("command", json::JsonValue::JStr(sh)),
+    json::field("args", json::JsonValue::JArr([json::JsonValue::JStr("-c"), json::JsonValue::JStr("while IFS= read -r line; do :; done")])),
+  ])
+  match execute_process_start(w, tmp, scope_state, proc_table, params) {
+    Ok(v) => assert(host_runtime::stringify_ecma_json(v).contains("\"status\":\"running\""), "process must start running")
+    Err(e) => panic("execute_process_start failed: " + e)
+  }
+  ctl.publish_in_place_target(LiveInPlaceTarget::{ proxy: "", token: "tok-2", scope_override: Some(SCOPE_LOCAL_FILE_READ) }, false)
+  let (next_cfg, maybe_tr, _) = apply_pending_in_place_target(w, cfg, scope_state, proc_table, stream_session, ctl, hub, listener_id, true, true)
+  match maybe_tr {
+    Some(tr) => assert(tr.scope_changed && tr.send_credential_renew && tr.send_metadata && next_cfg.token == "tok-2" && next_cfg.conn_scope == SCOPE_LOCAL_FILE_READ, "committed renew+downgrade")
+    None => panic("expected Some(InPlaceTransition)")
+  }
+  // Sibling immediately restores Full before sync_published_scope runs: old proc MUST already be dead.
+  let _ = scope_state.apply_access_level(AccessLevel::Full)
+  match execute_process_list(proc_table) {
+    Ok(v) => assert(!host_runtime::stringify_ecma_json(v).contains("\"status\":\"running\""), "pre-downgrade proc must already be killed")
+    Err(e) => panic("execute_process_list failed: " + e)
+  }
+  assert(hub.epoch.load() == 1, "siblings notified after downgrade")
+  proc_table.shutdown(w)
+  hub.unregister(listener_id)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "cleanup v2 P1-2: finalize_connector_teardown handles shared-stop immediate write and late external stop during worker join" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-p1-2-stop-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let ident = StatusIdentity::{ run_id: "run-42", device_id: "dev-1", connector_id: "conn-1", owner_user_id: "", generation: 1L }
+  let auth_final = Some(FinalInstanceStatus::{ state: "auth_required", identity: ident, error_class: "auth", error_msg: "revoked" })
+
+  // 1) Shared-stop (!own_stop): writes terminal status before join, never mutates shared stop,
+  //    and late external stop during join overwrites to clean "stopped" (empty identity) + rc=0.
+  let p1 = fs::join(tmp, "shared-late-stop.status.json")
+  let st1 = status_tracker_new(p1, "http://127.0.0.1:9", "")
+  let s1 = AtomicInt::new(0)
+  let rc1 = finalize_connector_teardown(w, instance_live_control_shared(s1, waker_registry_new()), st1, p1, auth_final, 1, fn() {
+    assert(s1.load() == 0 && st1.current.state == "auth_required" && st1.current.connector_run_id == "run-42", "immediate write before join")
+    assert(fs::read_to_string(w, p1).unwrap_or("").contains("\"state\":\"auth_required\""), "disk status written before join")
+    s1.store(1)
+  })
+  assert(rc1 == 0 && st1.current.state == "stopped" && st1.current.connector_run_id == "", "late external stop clears identity and returns 0")
+  let end1 = fs::read_to_string(w, p1).unwrap_or("")
+  assert(end1.contains("\"state\":\"stopped\"") && !end1.contains("run-42"), "disk overwritten to clean stopped: " + end1)
+
+  // 2) Shared-stop (!own_stop) without external stop: leaves shared stop == 0, keeps auth_required, rc=1.
+  let p2 = fs::join(tmp, "shared-err.status.json")
+  let st2 = status_tracker_new(p2, "http://127.0.0.1:9", "")
+  let s2 = AtomicInt::new(0)
+  let rc2 = finalize_connector_teardown(w, instance_live_control_shared(s2, waker_registry_new()), st2, p2, auth_final, 1, fn() {
+    assert(s2.load() == 0 && st2.current.state == "auth_required", "immediate error write without mutating shared stop")
+  })
+  assert(rc2 == 1 && s2.load() == 0 && st2.current.state == "auth_required", "non-stop shared exit preserves auth_required and rc=1")
+
+  // 3) Managed (own_stop=true): cancels own workers before drain, defers terminal write until after drain, rc=1.
+  let p3 = fs::join(tmp, "managed-err.status.json")
+  let st3 = status_tracker_new(p3, "http://127.0.0.1:9", "")
+  let ctl3 = instance_live_control_new()
+  let rc3 = finalize_connector_teardown(w, ctl3, st3, p3, auth_final, 1, fn() {
+    assert(ctl3.stop.load() == 1 && st3.current.state == "starting", "managed cancels own workers and defers terminal write")
+  })
+  assert(rc3 == 1 && st3.current.state == "auth_required", "managed writes auth_required after drain and returns 1")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "KR3 Stage-0A: relay_register stays signed with endpoint_id and never advertises mesh:true even when device_mode && device_mesh" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-stage0a-relay-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = fs::join(tmp, "data")
+  let mesh_dir = fs::join(data_dir, "mesh")
+  match fs::create_dir_all(w, mesh_dir) {
+    Ok(()) => ()
+    Err(e) => panic("create_dir_all mesh failed: " + e.to_string())
+  }
+  let seed = Bytes::new(32)
+  let mut i = 0
+  while i < 32 {
+    seed.write_u8(i, i + 1)
+    i = i + 1
+  }
+  let key_path = fs::join(mesh_dir, "secret.key")
+  match fs::write_file(w, key_path, seed) {
+    Ok(()) => ()
+    Err(e) => panic("write secret.key failed: " + e.to_string())
+  }
+  let expected_key = match station_key_from_seed(seed) {
+    Ok(k) => k
+    Err(e) => panic("station_key_from_seed failed: " + e)
+  }
+  let run_id = "run-stage0a-mesh-honest"
+  let challenge = "chal-stage0a-0123456789abcdef"
+  let expected_sig = match expected_key.sign_base64(relay_challenge_message(run_id, challenge)) {
+    Ok(s) => s
+    Err(e) => panic("sign_base64 failed: " + e)
+  }
+
+  let salix_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(salix_fd >= 0, "salix listen failed")
+  let salix_port = tcp_local_port(w, salix_fd)
+
+  let proc_stop = AtomicInt::new(0)
+  let inst_stop = AtomicInt::new(0)
+  let wakers = waker_registry_new()
+  let cancels = request_cancel_registry_new()
+  let rc_ch : Channel[Int] = Channel::new(1)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    name: "stage0a",
+    server: "http://127.0.0.1:" + salix_port.to_string(),
+    token: "tok-stage0a",
+    root: tmp,
+    device_state_root: data_dir,
+    device_mode: true,
+    device_mesh: true,
+    reconnect: false,
+  }
+  let w_c = w
+  let ps_c = proc_stop
+  let ls_c = inst_stop
+  let wk_c = wakers
+  let cn_c = cancels
+  let rc_c = rc_ch
+  let job = fn() {
+    let code = run_connector_instance_isolated(w_c, cfg, ps_c, ls_c, wk_c, cn_c)
+    let _ = rc_c.send(code)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("spawn connector failed: " + e.to_string())
+  }
+
+  let (cfd, _req_line, dec) = ws_accept_salix(w, salix_fd)
+  let meta_raw = ws_recv_server_text(w, cfd, dec, 5000L)
+  assert(meta_raw.contains("\"type\":\"metadata\""), "expected initial metadata: " + meta_raw)
+
+  let connected_msg = "{\"type\":\"connected\",\"connector_run_id\":\"" +
+  run_id +
+  "\",\"relay_challenge\":\"" +
+  challenge +
+  "\",\"binary_streams\":true}"
+  assert(
+    ws_send_server_msg(w, cfd, websocket::Message::Text(connected_msg)),
+    "send connected with relay_challenge",
+  )
+
+  let mut reg_raw = ""
+  let mut tries = 0
+  while tries < 5 {
+    let frame = ws_recv_server_text(w, cfd, dec, 5000L)
+    if frame.contains("\"method\":\"relay_register\"") {
+      reg_raw = frame
+      break
+    }
+    tries = tries + 1
+  }
+  assert(reg_raw != "", "expected outbound relay_register frame")
+
+  let reg_json = match json::parse(reg_raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid relay_register JSON: " + e.to_string() + " raw=" + reg_raw)
+  }
+  assert(json_get_str(reg_json, "type") == Some("request"), "relay_register type: " + reg_raw)
+  assert(json_get_str(reg_json, "method") == Some("relay_register"), "relay_register method: " + reg_raw)
+  let reg_id = json_get_str(reg_json, "id").unwrap_or("")
+  assert(reg_id != "", "relay_register id must be non-empty: " + reg_raw)
+  let params = match json_get_field(reg_json, "params") {
+    Some(p) => p
+    None => panic("relay_register missing params: " + reg_raw)
+  }
+  assert(
+    json_get_str(params, "endpoint_id") == Some(expected_key.endpoint_id),
+    "relay_register endpoint_id mismatch: " + reg_raw,
+  )
+  assert(
+    json_get_str(params, "signature") == Some(expected_sig),
+    "relay_register signature mismatch: " + reg_raw,
+  )
+  match json_get_field(params, "mesh") {
+    None => ()
+    Some(json::JsonValue::JBool(false)) => ()
+    Some(_) => panic("relay_register must not advertise mesh:true until Pion mesh listener lands: " + reg_raw)
+  }
+  assert(!reg_raw.contains("\"mesh\":true"), "wire frame must not contain mesh:true: " + reg_raw)
+
+  let ok_reply = "{\"id\":\"" + reg_id + "\",\"type\":\"response\",\"result\":{\"ok\":true}}"
+  assert(ws_send_server_msg(w, cfd, websocket::Message::Text(ok_reply)), "send relay_register response")
+  let _ = ws_send_server_msg(w, cfd, websocket::Message::Close(Some(websocket::CloseFrame::new(1000, "done"))))
+  inst_stop.store(1)
+  wakers.wake_all()
+  let _ = rc_ch.recv_timeout(5000L)
+  let _ = th.join()
+  tcp_close(w, cfd)
+  tcp_close(w, salix_fd)
+  let _ = fs::remove_all(w, tmp)
+}

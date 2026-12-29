@@ -1,0 +1,192 @@
+// End-to-end image send & load optimizations (Layers 1 & 3):
+// - Sender 0-RTT media cache seeding (canonical own-group key across tasks + SignOut wipe + non-image/size guards)
+// - 1-RTT streaming `PUT /v1/comma/groups/:id/files?name=...&size=...` for local-path images <= 10 MB
+// - Parallel chunked part uploads (`PART_UPLOAD_CONCURRENCY = 4`), out-of-order etag assembly, and abort-all on error
+
+fn perf_imm_bytes(n : Int, fill : Int) -> ImmArray[Byte] {
+  let out : Array[Byte] = []
+  for _i in 0..<n {
+    out.push(fill.to_byte())
+  }
+  ImmArray::from_array(out)
+}
+
+test "image perf L1: Simple image upload seeds Core media cache with canonical own-group key (0-RTT)" {
+  let h = signed_in_host()
+  let img = perf_imm_bytes(2048, 0x89)
+  let up_path = "/uploads/1234567890123456789012-shot.png"
+  h.cmd(CoreCmd::UploadGroupFile("k-shot", "shot.png", img))
+  debug_assert(
+    h.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"" + up_path + "\",\"name\":\"shot.png\",\"size\":2048}"),
+    "upload succeeds",
+  )
+  // Both empty-task and conversation-scoped GroupFile lookups hit the seeded cache via pure canonical key.
+  let src_root = comma_protocol::FileSource::GroupFile("g_1", "", up_path)
+  let src_conv = comma_protocol::FileSource::GroupFile("g_1", "conv_42", up_path)
+  match h.core.media(src_root) {
+    MediaRead::MediaReady(span) => debug_assert(span.bytes.length() == 2048 && span.media_type == "image/png", "root seeded")
+    _ => debug_assert(false, "expected MediaReady for own-group root key")
+  }
+  match h.core.media(src_conv) {
+    MediaRead::MediaReady(span) => debug_assert(span.bytes.length() == 2048 && span.media_type == "image/png", "conv canonical hit")
+    _ => debug_assert(false, "expected MediaReady for own-group conv key")
+  }
+  // LoadMedia emits 0 HTTP requests because the cache already holds the image.
+  let sent_before = h.sent.length()
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadMedia(src_conv)))
+  debug_assert(h.sent.length() == sent_before, "0 network requests on seeded LoadMedia")
+
+  // SignOut wipes the seeded media cache so nothing leaks across accounts.
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.media(src_root) is MediaRead::MediaNone, "SignOut clears seeded media")
+}
+
+test "image perf L1: SeedMedia validates mime and size bounds" {
+  let h = signed_in_host()
+  let src_txt = comma_protocol::FileSource::GroupFile("g_1", "", "/uploads/readme.txt")
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SeedMedia(src_txt, perf_imm_bytes(32, 0x41), "text/plain")))
+  debug_assert(h.core.media(src_txt) is MediaRead::MediaNone, "non-image rejected by SeedMedia")
+
+  let src_img = comma_protocol::FileSource::GroupFile("g_1", "", "/uploads/empty.png")
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SeedMedia(src_img, perf_imm_bytes(0, 0), "image/png")))
+  debug_assert(h.core.media(src_img) is MediaRead::MediaNone, "empty bytes rejected by SeedMedia")
+
+  let src_ok = comma_protocol::FileSource::GroupFile("g_1", "", "/uploads/ok.webp")
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SeedMedia(src_ok, perf_imm_bytes(128, 0x52), "image/webp")))
+  match h.core.media(src_ok) {
+    MediaRead::MediaReady(span) => debug_assert(span.bytes.length() == 128 && span.media_type == "image/webp", "valid image seeded")
+    _ => debug_assert(false, "expected valid image seeded")
+  }
+}
+
+test "image perf L3: local-path image <= 10 MB streams in 1 RTT via PUT /files?name=&size=" {
+  let h = signed_in_host()
+  let size = 500000L
+  h.files.set("/tmp/screen.png", size)
+  h.cmd(CoreCmd::UploadGroupFilePath("k-img", "ws_1", "screen.png", "/tmp/screen.png", size))
+  debug_assert(h.find("POST", "/v1/comma/groups/g_1/uploads") is None, "must NOT use 3-RTT chunked /uploads")
+  let put = match h.find("PUT", "/v1/comma/groups/g_1/files?name=screen.png&size=500000") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected 1-RTT PUT /files?name=&size=")
+      return
+    }
+  }
+  debug_assert(put.req.body is None, "1-RTT PUT streams via Effect::HttpFile without core byte buffer")
+  debug_assert(
+    h.slices.get(put.id) == Some(FileSlice::{ path: "/tmp/screen.png", offset: 0L, length: 500000, size }),
+    "exact file slice",
+  )
+  h.answer_id(put.id, 201, [], "{\"path\":\"/uploads/screen.png\",\"name\":\"screen.png\",\"size\":500000}".to_bytes())
+  debug_assert(h.core.group_upload("k-img") == Some(GroupUpload::Uploaded("/uploads/screen.png")), "uploaded in 1 RTT")
+  debug_assert(h.core.group_uploads_active() == 0, "upload slot freed")
+}
+
+test "image perf L3: parallel chunked part uploads run 4-wide, assemble out-of-order etags, and abort all on error" {
+  let h = signed_in_host()
+  let size = 26214400L // 25 MiB = 5 parts of 5 MiB
+  h.files.set("/tmp/big.png", size)
+  h.cmd(CoreCmd::UploadGroupFilePath("k-big", "ws_1", "big.png", "/tmp/big.png", size))
+  let start = match h.find("POST", "/v1/comma/groups/g_1/uploads") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected chunked /uploads start for >10 MB image")
+      return
+    }
+  }
+  h.answer_id(start.id, 201, [], "{\"upload_id\":\"up_par\",\"part_size\":5242880}".to_bytes())
+
+  // Parts 1..4 must be in flight simultaneously (PART_UPLOAD_CONCURRENCY = 4), part 5 queued.
+  let (p1_id, p2_id, p3_id, p4_id) = match (
+    h.find("PUT", "/v1/comma/groups/g_1/uploads/up_par/parts/1"),
+    h.find("PUT", "/v1/comma/groups/g_1/uploads/up_par/parts/2"),
+    h.find("PUT", "/v1/comma/groups/g_1/uploads/up_par/parts/3"),
+    h.find("PUT", "/v1/comma/groups/g_1/uploads/up_par/parts/4"),
+  ) {
+    (Some(r1), Some(r2), Some(r3), Some(r4)) => (r1.id, r2.id, r3.id, r4.id)
+    _ => {
+      debug_assert(false, "4 parts must be in flight simultaneously")
+      return
+    }
+  }
+  debug_assert(h.find("PUT", "/v1/comma/groups/g_1/uploads/up_par/parts/5") is None, "part 5 waiting")
+
+  // Answer OUT OF ORDER: part 3 -> part 1 (launches part 5) -> part 5 -> part 2 -> part 4.
+  h.answer_id(p3_id, 200, [], "{\"etag\":\"e3\"}".to_bytes())
+  debug_assert(h.core.group_upload_progress("k-big") == Some(GroupUploadProgress::{ uploaded_bytes: 5242880L, total_bytes: size, uploaded_parts: 1, total_parts: 5, chunked: true }), "progress counts completed part 3")
+  let p5 = match h.find("PUT", "/v1/comma/groups/g_1/uploads/up_par/parts/5") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "part 5 launched as soon as a slot freed")
+      return
+    }
+  }
+  h.answer_id(p1_id, 200, [], "{\"etag\":\"e1\"}".to_bytes())
+  h.answer_id(p5.id, 200, [], "{\"etag\":\"e5\"}".to_bytes())
+  h.answer_id(p2_id, 200, [], "{\"etag\":\"e2\"}".to_bytes())
+  h.answer_id(p4_id, 200, [], "{\"etag\":\"e4\"}".to_bytes())
+
+  let done = match h.find("POST", "/v1/comma/groups/g_1/uploads/up_par/complete") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "complete sent once all 5 parts finished")
+      return
+    }
+  }
+  // Etags must be ordered strictly 1..5 despite out-of-order responses.
+  let body = done.req.body.unwrap_or("")
+  let i1 = body.index_of("\"e1\"")
+  let i2 = body.index_of("\"e2\"")
+  let i3 = body.index_of("\"e3\"")
+  let i4 = body.index_of("\"e4\"")
+  let i5 = body.index_of("\"e5\"")
+  debug_assert(i1 >= 0 && i1 < i2 && i2 < i3 && i3 < i4 && i4 < i5, "etags in strict 1..5 order: " + body)
+  h.answer_id(done.id, 201, [], "{\"path\":\"/uploads/big.png\",\"name\":\"big.png\",\"size\":26214400}".to_bytes())
+  debug_assert(h.core.group_upload("k-big") == Some(GroupUpload::Uploaded("/uploads/big.png")), "parallel upload succeeded")
+
+  // Error path: failing 1 of 4 parallel parts aborts all sibling parts cleanly.
+  h.files.set("/tmp/fail.bin", size)
+  h.cmd(CoreCmd::UploadGroupFilePath("k-fail", "ws_1", "fail.bin", "/tmp/fail.bin", size))
+  let s2_id = match h.find("POST", "/v1/comma/groups/g_1/uploads") {
+    Some(r) => r.id
+    None => {
+      debug_assert(false, "start 2 expected")
+      return
+    }
+  }
+  h.answer_id(s2_id, 201, [], "{\"upload_id\":\"up_fail\",\"part_size\":5242880}".to_bytes())
+  let fp2_id = match h.find("PUT", "/v1/comma/groups/g_1/uploads/up_fail/parts/2") {
+    Some(r) => r.id
+    None => {
+      debug_assert(false, "part 2 expected")
+      return
+    }
+  }
+  h.answer_id(fp2_id, 500, [], "{\"error\":\"boom\"}".to_bytes())
+  debug_assert(h.core.group_upload("k-fail") is Some(GroupUpload::UploadFailed(_)), "failed on part 2 error")
+  debug_assert(h.core.group_uploads_active() == 0, "all parallel slots released on error")
+  debug_assert(large_upload_find_prefix(h, "PUT", "/v1/comma/groups/g_1/uploads/up_fail/parts/") is None, "all sibling in-flight parts aborted cleanly")
+}
+
+test "image perf P1-3: media_cache_key canonicalizes GroupFile purely before workspaces load" {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  debug_assert(h.core.workspaces().length() == 0, "workspaces not loaded yet")
+  let src_root = comma_protocol::FileSource::GroupFile("g_cold", "", "/uploads/1234567890123456789012-pic.png")
+  let src_conv = comma_protocol::FileSource::GroupFile("g_cold", "conv_99", "/uploads/1234567890123456789012-pic.png")
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::SeedMedia(src_root, perf_imm_bytes(64, 0x89), "image/png")))
+  match h.core.media(src_conv) {
+    MediaRead::MediaReady(span) => debug_assert(span.bytes.length() == 64, "canonical hit even when workspaces empty")
+    _ => debug_assert(false, "expected pure canonical key hit before workspaces load")
+  }
+}
+
+test "image perf P0-2: Core tracks authoritative group_upload_group for each upload key" {
+  let h = signed_in_host()
+  let size = 1024L
+  h.files.set("/tmp/g.png", size)
+  h.cmd(CoreCmd::UploadGroupFilePath("k-grp", "ws_1", "g.png", "/tmp/g.png", size))
+  debug_assert(h.core.group_upload_group("k-grp") == Some("g_1"), "authoritative group_id recorded")
+  h.cmd(CoreCmd::CancelGroupUpload("k-grp"))
+  debug_assert(h.core.group_upload_group("k-grp") is None, "cleared on cancel")
+}

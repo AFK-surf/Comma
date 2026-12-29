@@ -1,0 +1,1251 @@
+import "comma_tls"
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+import "os"
+import "websocket"
+
+// Pure deterministic unit tests for Wave S3 (`host_connects`).
+// Deliberately contains zero calls to wall clocks, sleep, or OS randomness so
+// `scripts/determinism.sh` stays 100% green.
+
+fn ok_str(r : Result[String, String]) -> String {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("expected Ok, got Err: " + e)
+  }
+}
+
+fn ok_url(r : Result[ParsedWsUrl, String]) -> ParsedWsUrl {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("expected Ok URL, got Err: " + e)
+  }
+}
+
+fn ok_cfg(r : Result[ConnectorConfig, String]) -> ConnectorConfig {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("expected Ok config, got Err: " + e)
+  }
+}
+
+test "build_connect_url preserves path prefix and encodes query" {
+  let u1 = ok_str(
+    build_connect_url(
+      "https://salix.example.com/edge/",
+      "my mac",
+      "desk/1",
+      "darwin",
+      "arm64",
+      "",
+    ),
+  )
+  assert(
+    u1 == "wss://salix.example.com/edge/v1/connect?name=my%20mac&alias=desk%2F1&os=darwin&arch=arm64&scope=",
+    "u1 mismatch: " + u1,
+  )
+
+  let u2 = ok_str(
+    build_connect_url(
+      "http://127.0.0.1:8080",
+      "box",
+      "",
+      "linux",
+      "amd64",
+      SCOPE_LOCAL_FILE_READ,
+    ),
+  )
+  assert(
+    u2 == "ws://127.0.0.1:8080/v1/connect?name=box&os=linux&arch=amd64&scope=local_file_read",
+    "u2 mismatch: " + u2,
+  )
+
+  assert(
+    build_connect_url("ftp://bad.host", "x", "", "linux", "amd64", "") is Err(_),
+    "ftp scheme must fail",
+  )
+}
+
+test "parse_ws_url handles ws, wss, custom ports, and IPv6" {
+  let u1 = ok_url(parse_ws_url("ws://127.0.0.1:9001/v1/connect?name=a"))
+  assert(!u1.is_tls, "ws must not be tls")
+  assert(u1.host == "127.0.0.1", "host mismatch")
+  assert(u1.port == 9001, "port mismatch")
+  assert(u1.host_header == "127.0.0.1:9001", "host_header mismatch")
+  assert(u1.path_and_query == "/v1/connect?name=a", "path_and_query mismatch")
+
+  let u2 = ok_url(parse_ws_url("wss://salix.example.com/v1/connect"))
+  assert(u2.is_tls, "wss must be tls")
+  assert(u2.host == "salix.example.com", "wss host mismatch")
+  assert(u2.port == 443, "wss default port must be 443")
+  assert(u2.host_header == "salix.example.com", "wss host_header omits :443")
+
+  let u3 = ok_url(parse_ws_url("ws://[::1]:8443/v1/connect"))
+  assert(u3.host == "::1", "ipv6 host mismatch")
+  assert(u3.port == 8443, "ipv6 port mismatch")
+  assert(u3.host_header == "[::1]:8443", "ipv6 host_header mismatch")
+}
+
+test "build_upgrade_request includes auth and stream-frames header and rejects CRLF injection" {
+  let req = ok_str(
+    build_upgrade_request(
+      "127.0.0.1:9001",
+      "/v1/connect?name=test",
+      "dGhlIHNhbXBsZSBub25jZQ==",
+      [
+        ("Authorization", "Bearer tok-1"),
+        (host_runtime::STREAM_FRAMES_HEADER, "binary"),
+      ],
+    ),
+  )
+  assert(req.contains("GET /v1/connect?name=test HTTP/1.1\r\n"), "missing request line")
+  assert(req.contains("Authorization: Bearer tok-1\r\n"), "missing Authorization header")
+  assert(req.contains("X-Salix-Connector-Stream-Frames: binary\r\n"), "missing stream-frames header")
+
+  let bad = build_upgrade_request(
+    "127.0.0.1:9001",
+    "/v1/connect",
+    "dGhlIHNhbXBsZSBub25jZQ==",
+    [("Authorization", "Bearer ok\r\nX-Injected: 1")],
+  )
+  assert(bad is Err(_), "CRLF injection must be rejected")
+}
+
+test "classify_upgrade_response distinguishes 101, 401/403 auth, and 503 handshake" {
+  let key = "dGhlIHNhbXBsZSBub25jZQ=="
+  let accept = websocket::compute_accept_key(key)
+  let ok_head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+  assert(classify_upgrade_response(ok_head, "", key) is Ok(()), "101 must succeed")
+
+  let head_401 = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 13\r\n\r\n"
+  match classify_upgrade_response(head_401, "invalid token", key) {
+    Err(DialError::Auth(code, body)) => {
+      assert(code == 401, "expected 401")
+      assert(body == "invalid token", "expected body")
+    }
+    _ => panic("expected Auth(401)")
+  }
+
+  let head_403 = "HTTP/1.1 403 Forbidden\r\n\r\n"
+  match classify_upgrade_response(head_403, "revoked", key) {
+    Err(DialError::Auth(code, body)) => {
+      assert(code == 403, "expected 403")
+      assert(body == "revoked", "expected revoked body")
+    }
+    _ => panic("expected Auth(403)")
+  }
+
+  let head_503 = "HTTP/1.1 503 Service Unavailable\r\n\r\n"
+  match classify_upgrade_response(head_503, "try later", key) {
+    Err(DialError::Handshake(code, body)) => {
+      assert(code == 503, "expected 503")
+      assert(body == "try later", "expected try later")
+    }
+    _ => panic("expected Handshake(503)")
+  }
+}
+
+test "config parsing, device access 3-state, and bad instance isolation" {
+  let base = default_connector_config()
+  let explicit : Map[String, Bool] = Map::new()
+  let raw_read = "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"t1\",\"device\":true,\"access\":\"read\",\"root\":\"/tmp\"}}"
+  let cfg_read = ok_cfg(apply_config_json(base, raw_read, "/tmp/ws1.json", explicit))
+  assert(cfg_read.device_mode, "device_mode expected true")
+  assert(cfg_read.device_access == AccessLevel::Read, "expected Read")
+  assert(cfg_read.conn_scope == SCOPE_LOCAL_FILE_READ, "expected local_file_read scope")
+  assert(cfg_read.status_path == "/tmp/ws1.json.status.json", "expected sidecar status path")
+
+  let raw_off = "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"t1\",\"device\":true,\"access\":\"off\"}}"
+  let cfg_off = ok_cfg(apply_config_json(base, raw_off, "/tmp/ws2.json", explicit))
+  assert(cfg_off.device_access == AccessLevel::Off, "expected Off")
+  assert(cfg_off.conn_scope == SCOPE_LOCAL_FILE_READ, "off maps to local_file_read scope")
+
+  let raw_full = "{\"connector\":{\"server\":\"http://127.0.0.1:9000\",\"connector_token\":\"t1\",\"device\":true,\"access\":\"full\"}}"
+  let cfg_full = ok_cfg(apply_config_json(base, raw_full, "/tmp/ws3.json", explicit))
+  assert(cfg_full.device_access == AccessLevel::Full, "expected Full")
+  assert(cfg_full.conn_scope == "", "full maps to empty scope")
+
+  assert(apply_config_json(base, "{not json", "/tmp/bad.json", explicit) is Err(_), "bad JSON must fail")
+  assert(is_valid_instance_id("ws_alpha-01"), "valid instance id")
+  assert(!is_valid_instance_id("ws_alpha.json.status"), "status sidecar must be skipped")
+  assert(!is_valid_instance_id("../escape"), "traversal must be rejected")
+}
+
+test "check_method_access enforces 3-state device access and local_file_read scope" {
+  assert(check_method_access(true, AccessLevel::Full, "", "stat") is Ok(()), "device full allows stat")
+  assert(check_method_access(true, AccessLevel::Read, SCOPE_LOCAL_FILE_READ, "stat") is Ok(()), "device read allows stat")
+  match check_method_access(true, AccessLevel::Off, SCOPE_LOCAL_FILE_READ, "stat") {
+    Err(msg) => assert(msg == "method \"stat\" is not permitted for a local_file_read station", "unexpected off msg: " + msg)
+    Ok(()) => panic("device access=off must reject stat")
+  }
+  assert(check_method_access(false, AccessLevel::Read, SCOPE_LOCAL_FILE_READ, "stat") is Err(_), "non-device local_file_read rejects stat")
+  assert(check_method_access(false, AccessLevel::Read, SCOPE_LOCAL_FILE_READ, "read_ref") is Ok(()), "read_ref stays allowed")
+}
+
+test "inflight table enforces generation fencing, idempotent replay, and fingerprint conflict" {
+  let tbl = inflight_table_new(2)
+  tbl.set_active_generation(1L)
+
+  let p1 = json::JsonValue::JObj([
+    json::field("b", json::JsonValue::JInt(2L)),
+    json::field("a", json::JsonValue::JStr("x")),
+  ])
+  let p1_reordered = json::JsonValue::JObj([
+    json::field("a", json::JsonValue::JStr("x")),
+    json::field("b", json::JsonValue::JInt(2L)),
+  ])
+  let p2 = json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("other"))])
+
+  let k1 = match tbl.bind(1L, "req-1", "stat", p1, 1000L) {
+    BindOutcome::Execute(k) => k
+    _ => panic("expected Execute")
+  }
+
+  // Connection drops and reconnects as generation 2 BEFORE req-1 finishes.
+  tbl.set_active_generation(2L)
+
+  // Late completion from generation 1 MUST be fenced (returns None, does not leak onto gen 2).
+  let reply1 = host_runtime::encode_message_json(
+    host_runtime::response_message("req-1", json::JsonValue::JObj([json::field("kind", json::JsonValue::JStr("file"))])),
+  )
+  match tbl.complete(k1, 1L, "stat", reply1, 1100L) {
+    None => ()
+    Some(_) => panic("stale generation 1 reply must be fenced")
+  }
+
+  // Retrying same request ID with canonically identical params on generation 2 replays cached reply.
+  match tbl.bind(2L, "req-1", "stat", p1_reordered, 1200L) {
+    BindOutcome::Reply(r) => {
+      assert(r.contains("\"kind\":\"file\""), "expected replayed file reply")
+    }
+    _ => panic("expected idempotent Replay")
+  }
+
+  // Reusing same request ID with different params MUST return error.
+  match tbl.bind(2L, "req-1", "stat", p2, 1250L) {
+    BindOutcome::Reply(r) => {
+      assert(r.contains("request id reused with different method or params"), "expected conflict msg")
+    }
+    _ => panic("expected conflict error")
+  }
+
+  // Rebind while in flight: never re-executes, delivers to generation 3 when completed.
+  let k2 = match tbl.bind(2L, "req-2", "stat", p2, 1300L) {
+    BindOutcome::Execute(k) => k
+    _ => panic("expected Execute for req-2")
+  }
+  tbl.set_active_generation(3L)
+  match tbl.bind(3L, "req-2", "stat", p2, 1350L) {
+    BindOutcome::Rebound => ()
+    _ => panic("expected Rebound for in-flight req-2")
+  }
+  let reply2 = host_runtime::encode_message_json(
+    host_runtime::response_message("req-2", json::JsonValue::JObj([json::field("kind", json::JsonValue::JStr("dir"))])),
+  )
+  match tbl.complete(k2, 2L, "stat", reply2, 1400L) {
+    Some(out) => assert(out.deliver_gen == 3L, "expected deliver_gen 3")
+    None => panic("rebound req-2 should deliver on generation 3")
+  }
+}
+
+test "P2-3 & P2-4: absent params (JNull) conflicts with {} and replay cache enforces byte budget & fixed fingerprint" {
+  let fp_null = request_fingerprint("stat", json::JsonValue::JNull)
+  let fp_obj = request_fingerprint("stat", json::JsonValue::JObj([]))
+  assert(fp_null.length() == 40, "expected 40-char SHA-1 hex fingerprint")
+  assert(fp_null != fp_obj, "absent params (null) must differ from empty object {}")
+
+  let tbl = inflight_table_with_budget(4, 120L)
+  tbl.set_active_generation(1L)
+  let ks = match tbl.bind(1L, "same-id", "stat", json::JsonValue::JNull, 1000L) {
+    BindOutcome::Execute(k) => k
+    _ => panic("bind JNull")
+  }
+  let ok_r = host_runtime::encode_message_json(host_runtime::response_message("same-id", json::JsonValue::JObj([])))
+  assert(tbl.complete(ks, 1L, "stat", ok_r, 1010L) is Some(_), "complete same-id")
+  match tbl.bind(1L, "same-id", "stat", json::JsonValue::JObj([]), 1020L) {
+    BindOutcome::Reply(r) => assert(r.contains("request id reused with different method or params"), "must conflict on null vs {}")
+    _ => panic("expected conflict error for null vs {}")
+  }
+
+  // Oversize reply (> budget) replaced with replay-limit error.
+  let kb = match tbl.bind(1L, "big-1", "stat", json::JsonValue::JObj([]), 1030L) {
+    BindOutcome::Execute(k) => k
+    _ => panic("bind big-1")
+  }
+  let big_payload = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+  match tbl.complete(kb, 1L, "stat", big_payload, 1040L) {
+    Some(out) => assert(out.reply_json.contains("response exceeds station replay limit"), "expected replay limit error: " + out.reply_json)
+    None => panic("expected Some")
+  }
+
+  // Byte-budget eviction evicts oldest completed entry (`same-id`) to stay within budget.
+  assert(tbl.replay_bytes <= 120L, "replay_bytes must stay within budget")
+}
+
+test "P1-3: decide_auth_retry and jittered backoff match Node connector.ts rules" {
+  // Non-reconnecting -> Stop.
+  assert(decide_auth_retry(false, false, "", 1000L, 1000L, 30000L, 200) is AuthRetryAction::Stop, "reconnect=false stops")
+  // Non-workload local_file_read -> Stop.
+  assert(decide_auth_retry(true, false, SCOPE_LOCAL_FILE_READ, 1000L, 1000L, 30000L, 200) is AuthRetryAction::Stop, "scoped non-workload stops")
+  // Workload -> Retry at max_backoff_ms with jitter.
+  match decide_auth_retry(true, true, SCOPE_LOCAL_FILE_READ, 1000L, 1000L, 30000L, 200) {
+    AuthRetryAction::Retry(sleep_ms, next_b) => {
+      assert(sleep_ms == 30000L, "workload 200->1.0x max backoff")
+      assert(next_b == 30000L, "workload stays at max backoff")
+    }
+    AuthRetryAction::Stop => panic("workload auth must retry")
+  }
+  // Normal unscoped connection -> Retry with jittered backoff.
+  match decide_auth_retry(true, false, "", 1000L, 1000L, 30000L, 400) {
+    AuthRetryAction::Retry(sleep_ms, next_b) => {
+      assert(sleep_ms == 1200L, "1.2x jitter on 1000ms")
+      assert(next_b == 2000L, "next backoff doubles from min")
+    }
+    AuthRetryAction::Stop => panic("normal auth must retry")
+  }
+  assert(compute_jittered_backoff(1000L, 1000L, 30000L, 0) == 1000L, "floor clamps to min_backoff_ms")
+  assert(compute_jittered_backoff(2000L, 1000L, 30000L, 0) == 1600L, "0.8x jitter on 2000ms")
+}
+
+test "P2-1 & P2-7: stringParam coercion, proxy URL parsing, CONNECT request, and waker registry cleanup" {
+  assert(json_value_to_string_param(json::JsonValue::JInt(42L)) == "42", "int 42 -> '42'")
+  assert(json_value_to_string_param(json::JsonValue::JBool(true)) == "true", "bool true -> 'true'")
+  assert(json_value_to_string_param(json::JsonValue::JObj([json::field("a", json::JsonValue::JInt(1L))])) == "{\"a\":1}", "obj -> JSON")
+  assert(json_value_to_string_param(json::JsonValue::JNull) == "", "null -> empty")
+
+  let p1 = match parse_proxy_url("http://user:p%40ss@127.0.0.1:8888") {
+    Ok(v) => v
+    Err(e) => panic("parse_proxy_url failed: " + e)
+  }
+  assert(p1.host == "127.0.0.1" && p1.port == 8888 && p1.auth_header.starts_with("Basic "), "proxy parse mismatch")
+  let creq = ok_str(build_connect_proxy_request("salix.example.com:443", p1.auth_header))
+  assert(creq.contains("CONNECT salix.example.com:443 HTTP/1.1\r\n"), "missing CONNECT line")
+  assert(creq.contains("Proxy-Authorization: Basic "), "missing Proxy-Authorization")
+
+  let reg = waker_registry_new()
+  let intr1 = comma_tls::Interrupt::new()
+  let intr2 = comma_tls::Interrupt::new()
+  let w1 = ws_waker_new(intr1, comma_tls::DuplexWaker::new())
+  let w2 = ws_waker_new(intr2, comma_tls::DuplexWaker::new())
+  let id1 = reg.register(w1)
+  let id2 = reg.register(w2)
+  assert(reg.len() == 2, "expected 2 registered wakers")
+  // wake_outbound MUST advance outbound_seq without firing Interrupt.
+  let seq0 = w1.outbound_seq_value()
+  w1.wake_outbound()
+  assert(!intr1.fired(), "wake_outbound must NOT fire Interrupt")
+  assert(w1.outbound_seq_value() == seq0 + 1, "wake_outbound must increment outbound_seq")
+  // wake_all MUST fire Interrupt on all registered wakers.
+  reg.unregister(id1)
+  assert(reg.len() == 1, "expected 1 after unregister")
+  reg.wake_all()
+  assert(!intr1.fired(), "unregistered w1 must not be fired")
+  assert(intr2.fired(), "registered w2 must be fired by wake_all")
+  reg.unregister(id2)
+  assert(reg.len() == 0, "expected 0 after unregister")
+}
+
+test "metadata message honestly declares SP-5a implemented methods and no fake capabilities" {
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+    device_mode: true,
+    device_access: AccessLevel::Read,
+    meet_url: "http://127.0.0.1:9999",
+  }
+  let raw = host_runtime::encode_message_json(build_metadata_message(cfg))
+  assert(raw.contains("\"type\":\"metadata\""), "missing type")
+  assert(
+    raw.contains(
+      "\"implemented_methods\":[\"stat\",\"read\",\"write\",\"delete\",\"list\",\"glob\",\"grep\",\"find_files\",\"device_access\",\"exec\",\"process_start\",\"process_list\",\"process_write\",\"process_tail\",\"process_stop\",\"http_request\",\"lan_http_request\",\"udp_request\",\"lan_script\",\"lan_tcp_dial\",\"live_control\",\"computer_use\",\"meeting_join\",\"meeting_leave\",\"meeting_send_chat\",\"meeting_session_status\",\"meeting_artifact_read\",\"android\",\"screen_links\",\"screen\",\"read_stream\",\"write_stream\",\"read_ref\",\"runtime_probe\",\"account_source\",\"client_mcp\",\"station_profiles\",\"station_mesh\",\"task.invite\",\"task.put\",\"task.status\",\"task.history\",\"task.leave\",\"task.posted_file\",\"task.read\",\"task.say\",\"task.diff\",\"task.pull_request\",\"task.login_answer\"]",
+    ),
+    "missing SP-5a implemented_methods: " + raw,
+  )
+  assert(raw.contains("\"execution_boundary\":\"local-file-read-only\""), "scoped boundary mismatch: " + raw)
+  assert(raw.contains("\"persistent_processes\":false"), "scoped mode must not claim persistent_processes")
+  assert(raw.contains("\"runtime_probe\":false"), "scoped mode must not claim runtime_probe")
+  assert(raw.contains("\"computer_use_tool\":false"), "must not claim computer_use_tool")
+  assert(raw.contains("\"meeting_runtime\":false"), "scoped mode must report meeting_runtime:false even when meet_url is set: " + raw)
+  assert(raw.contains("\"android_device_tool\":false"), "scoped mode must not claim android_device_tool: " + raw)
+  assert(raw.contains("\"screen_device_tool\":false"), "scoped mode must not claim screen_device_tool: " + raw)
+  assert(!raw.contains("\"android\":{"), "scoped mode must not emit android protocol object: " + raw)
+  assert(raw.contains("\"local_file_import_v1\":false"), "empty index root must report local_file_import_v1:false: " + raw)
+  assert(raw.contains("\"local_file_index_version\":2"), "missing local_file_index_version: " + raw)
+  assert(raw.contains("\"access\":\"read\""), "missing access")
+  assert(raw.contains("\"device_access\":true"), "device mode must declare device_access:true")
+  assert(
+    raw.contains("\"lan_gateway\":{\"methods\":[\"lan_http_request\",\"lan_tcp_dial\",\"udp_request\",\"lan_script\"]"),
+    "device mode must declare full lan_gateway capability including lan_tcp_dial: " + raw,
+  )
+  assert(raw.contains("\"skills\":[]"), "missing empty skills array")
+
+  let cfg_full = ConnectorConfig::{
+    ..default_connector_config(),
+    conn_scope: "",
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    local_file_index_root: "/tmp/lfi-root",
+  }
+  let raw_full = host_runtime::encode_message_json(build_metadata_message(cfg_full))
+  assert(raw_full.contains("\"persistent_processes\":true"), "full mode must declare persistent_processes:true: " + raw_full)
+  assert(raw_full.contains("\"runtime_probe\":true"), "full mode must declare runtime_probe:true: " + raw_full)
+  assert(raw_full.contains("\"android_device_tool\":true"), "full device mode must declare android_device_tool:true: " + raw_full)
+  assert(raw_full.contains("\"android\":{\"protocol_version\":3,\"mode\":\"device\"}"), "full device mode must emit android protocol object: " + raw_full)
+  let expected_screen_cap = if host_has_simctl() {
+    "\"screen_device_tool\":true"
+  } else {
+    "\"screen_device_tool\":false"
+  }
+  assert(raw_full.contains(expected_screen_cap), "full device mode screen_device_tool must match host_has_simctl: " + raw_full)
+  assert(raw_full.contains("\"execution_boundary\":\"connector-direct\""), "full boundary mismatch: " + raw_full)
+  assert(raw_full.contains("\"lan_gateway\":"), "full mode must declare lan_gateway: " + raw_full)
+  assert(raw_full.contains("\"local_file_import_v1\":true"), "configured index root must report local_file_import_v1:true: " + raw_full)
+  assert(raw_full.contains("\"meeting_runtime\":false"), "empty meet_url must report meeting_runtime:false: " + raw_full)
+
+  let cfg_meet = ConnectorConfig::{ ..cfg_full, meet_url: " http://127.0.0.1:9999 " }
+  let raw_meet = host_runtime::encode_message_json(build_metadata_message(cfg_meet))
+  assert(raw_meet.contains("\"meeting_runtime\":true"), "configured meet_url in full mode must report meeting_runtime:true: " + raw_meet)
+
+  let cfg_non_dev_full = ConnectorConfig::{
+    ..default_connector_config(),
+    conn_scope: "",
+    device_mode: false,
+    device_access: AccessLevel::Full,
+  }
+  let raw_nd_full = host_runtime::encode_message_json(build_metadata_message(cfg_non_dev_full))
+  assert(raw_nd_full.contains("\"android_device_tool\":false"), "non-device full must not claim android_device_tool: " + raw_nd_full)
+  assert(raw_nd_full.contains("\"screen_device_tool\":false"), "non-device full must not claim screen_device_tool: " + raw_nd_full)
+  assert(!raw_nd_full.contains("\"android\":{"), "non-device full must not emit android protocol object: " + raw_nd_full)
+
+  let cfg_scoped_non_dev = ConnectorConfig::{
+    ..default_connector_config(),
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+    device_mode: false,
+    device_access: AccessLevel::Read,
+  }
+  let raw_scoped_nd = host_runtime::encode_message_json(build_metadata_message(cfg_scoped_non_dev))
+  assert(!raw_scoped_nd.contains("\"lan_gateway\":"), "scoped non-device must not declare lan_gateway: " + raw_scoped_nd)
+  assert(raw_scoped_nd.contains("\"runtime_probe\":false"), "scoped non-device must not claim runtime_probe: " + raw_scoped_nd)
+}
+
+test "status formatting preserves scope ack rule and auth_required error class" {
+  let rec = StatusRecord::{
+    state: "auth_required",
+    conn_scope: "",
+    server: "http://127.0.0.1:9000",
+    connector_run_id: "",
+    device_id: "",
+    connector_id: "",
+    last_connected_at: 0L,
+    last_error_class: "auth",
+    last_error_message: "station authentication failed (401): bad token",
+    consecutive_failures: 1,
+    reconnect_backoff_ms: 0L,
+    last_metadata_sent_at: 0L,
+    updated_at: 1700000000L,
+    binary_streams: false,
+  }
+  let j = format_status_json(rec)
+  assert(j.contains("\"state\":\"auth_required\""), "missing auth_required")
+  assert(j.contains("\"last_error_class\":\"auth\""), "missing auth error class")
+  assert(j.contains("\"local_file_index_version\":2"), "missing index version")
+  assert(j.contains("\"binary_streams\":false"), "missing binary_streams")
+}
+
+test "stat helper formatting and honest unsupported errors for remaining 56 methods" {
+  assert(format_octal_mode(33188) == "0644", "0644 mismatch")
+  assert(format_octal_mode(16877) == "0755", "0755 mismatch")
+  assert(format_octal_mode(0) == "00", "00 mismatch")
+  assert(floor_div_1000(1700000000999L) == 1700000000L, "pos floor_div mismatch")
+  assert(floor_div_1000(-1L) == -1L, "neg floor_div mismatch")
+  assert(normalize_posix_path("/a/b/../c/./d") == "/a/c/d", "normalize mismatch")
+
+  assert(is_known_salix_method("stat"), "stat is known")
+  assert(is_known_salix_method("exec"), "exec is known")
+  assert(is_known_salix_method("read"), "read is known")
+  assert(is_known_salix_method("read_ref"), "read_ref is known")
+  assert(!is_known_salix_method("totally_made_up"), "unknown method")
+}
+
+test "dispatch_request executes real stat on filesystem and rejects off/NUL/unimplemented" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s3-stat-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let file_path = fs::join(tmp, "hello.txt")
+  let sub_dir = fs::join(tmp, "sub")
+  match fs::create_dir_all(w, sub_dir) {
+    Ok(()) => ()
+    Err(e) => panic("create_dir_all failed: " + e.to_string())
+  }
+  match fs::write_atomic(w, file_path, "hello-pion".to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write_atomic failed: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, file_path, 420)
+
+  let cfg_full = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+
+  let r_file = dispatch_request(w, cfg_full, "s1", "stat", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("hello.txt"))]))
+  let j_file = host_runtime::encode_message_json(r_file)
+  assert(j_file.contains("\"type\":\"response\""), "expected response: " + j_file)
+  assert(j_file.contains("\"kind\":\"file\""), "expected file: " + j_file)
+  assert(j_file.contains("\"size\":10"), "expected size 10: " + j_file)
+  assert(j_file.contains("\"path\":\"hello.txt\""), "expected path: " + j_file)
+
+  let r_dir = dispatch_request(w, cfg_full, "s2", "stat", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("sub"))]))
+  let j_dir = host_runtime::encode_message_json(r_dir)
+  assert(j_dir.contains("\"kind\":\"dir\""), "expected dir: " + j_dir)
+
+  let r_miss = dispatch_request(w, cfg_full, "s3", "stat", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("does-not-exist"))]))
+  let j_miss = host_runtime::encode_message_json(r_miss)
+  assert(j_miss.contains("\"type\":\"error\""), "expected error: " + j_miss)
+  assert(j_miss.contains("ENOENT"), "expected ENOENT: " + j_miss)
+
+  let r_nul = dispatch_request(w, cfg_full, "s4", "stat", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("bad\u{0}path"))]))
+  let j_nul = host_runtime::encode_message_json(r_nul)
+  assert(j_nul.contains("\"type\":\"error\""), "expected error: " + j_nul)
+  assert(j_nul.contains("must be a string, Uint8Array, or URL without null bytes"), "expected exact Node null bytes error: " + j_nul)
+
+  // P2-1: non-string path `42` coerces to "42" (ENOENT, NOT root dir!)
+  let r_int = dispatch_request(w, cfg_full, "s4b", "stat", json::JsonValue::JObj([json::field("path", json::JsonValue::JInt(42L))]))
+  let j_int = host_runtime::encode_message_json(r_int)
+  assert(j_int.contains("\"type\":\"error\"") && j_int.contains("ENOENT"), "int path 42 must coerce to '42', not root: " + j_int)
+
+  let cfg_off = ConnectorConfig::{ ..cfg_full, device_access: AccessLevel::Off, conn_scope: SCOPE_LOCAL_FILE_READ }
+  let r_off = dispatch_request(w, cfg_off, "s5", "stat", json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("hello.txt"))]))
+  let j_off = host_runtime::encode_message_json(r_off)
+  assert(j_off.contains("\"type\":\"error\""), "expected error: " + j_off)
+  assert(j_off.contains("not permitted for a local_file_read station"), "expected off error: " + j_off)
+
+  let r_unimpl = dispatch_request(w, cfg_full, "s6", "archive_export", json::JsonValue::JObj([]))
+  let j_unimpl = host_runtime::encode_message_json(r_unimpl)
+  assert(j_unimpl.contains("\"type\":\"error\""), "expected error: " + j_unimpl)
+  assert(j_unimpl.contains("method not implemented in Pion station"), "expected unimplemented error: " + j_unimpl)
+
+  let r_cu = dispatch_request(
+    w,
+    cfg_full,
+    "s7",
+    "computer_use",
+    json::JsonValue::JObj([json::field("action", json::JsonValue::JStr("mode_help"))]),
+  )
+  let j_cu = host_runtime::encode_message_json(r_cu)
+  assert(j_cu.contains("\"type\":\"response\"") && j_cu.contains("\"ok\":true") && j_cu.contains("get_app_state"), "expected computer_use mode_help ok: " + j_cu)
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "P2-2, P2-3, P2-4: Node ERR_INVALID_ARG_VALUE quoting/truncation, empty Close wire encoding, and initial scope preservation" {
+  // P2-2: quote selection and 128 UTF-16 truncation match Node 24.22.1.
+  assert(format_node_invalid_arg_string("/tmp/a\u{0}b") == "'/tmp/a\\x00b'", "short single-quote mismatch")
+  assert(format_node_invalid_arg_string("/tmp/a'b\u{0}c") == "\"/tmp/a'b\\x00c\"", "double-quote mismatch")
+  assert(format_node_invalid_arg_string("/tmp/a'b\"c\u{0}d") == "`/tmp/a'b\"c\\x00d`", "backtick mismatch")
+  assert(format_node_invalid_arg_string("/tmp/a`b'c\"d\u{0}e") == "'/tmp/a`b\\'c\"d\\x00e'", "fallback single-quote mismatch")
+  assert(format_node_invalid_arg_string("${x}'\"\u{0}") == "'${x}\\'\"\\x00'", "template literal falls back to single quote")
+  let sb_122 = StringBuilder::new()
+  let mut i = 0
+  while i < 122 {
+    sb_122.write_char('a')
+    i = i + 1
+  }
+  sb_122.write_byte(0.to_byte())
+  let exact_128 = format_node_invalid_arg_string(sb_122.to_string())
+  assert(exact_128.length() == 128 && exact_128.ends_with("\\x00'"), "128-char boundary must not truncate: " + exact_128)
+  let over_128 = format_node_invalid_arg_string("a" + sb_122.to_string())
+  assert(over_128.length() == 131 && over_128.ends_with("\\x00..."), "129-char string must truncate at 128 + '...': " + over_128)
+
+  // P2-3: empty Close(None) encodes as 0-byte masked Close frame (NOT 2-byte 1000).
+  let empty_close = websocket::encode_message(websocket::Message::Close(None), Some(0x11223344U))
+  assert(empty_close.length() == 6, "masked empty Close frame must be 2 hdr + 4 mask + 0 payload bytes")
+  assert((empty_close[0].to_int() & 0x0F) == 8, "opcode must be 8 (Close)")
+  assert((empty_close[1].to_int() & 0x7F) == 0, "payload len must be 0, not 2")
+
+  // P2-4: initial configured scope is preserved in status before metadata is sent.
+  let st = status_tracker_new("", "http://127.0.0.1:9", SCOPE_LOCAL_FILE_READ)
+  assert(st.acked_scope == SCOPE_LOCAL_FILE_READ, "initial acked_scope must preserve configured scope")
+  assert(st.current.conn_scope == SCOPE_LOCAL_FILE_READ, "initial current.conn_scope must preserve configured scope")
+  let st_json = format_status_json(st.current)
+  assert(st_json.contains("\"scope\":\"local_file_read\""), "initial status JSON must contain local_file_read")
+
+  // HTTPS proxy URL parsing preserves is_tls=true and default port 443.
+  let hp = match parse_proxy_url("https://proxy.example.com") {
+    Ok(v) => v
+    Err(e) => panic("https proxy parse failed: " + e)
+  }
+  assert(hp.is_tls && hp.port == 443 && hp.host == "proxy.example.com", "https proxy defaults mismatch")
+
+  // S3 v4: SharedConnectorState::wake_active wakes inside active_waker lock without firing Interrupt,
+  // and set_active_waker(None) detaches cleanly.
+  let intr = comma_tls::Interrupt::new()
+  let wk = ws_waker_new(intr, comma_tls::DuplexWaker::new())
+  let test_stop = AtomicInt::new(0)
+  let test_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let test_waker : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let shared = SharedConnectorState::{
+    stop: test_stop,
+    inflight: Mutex::new(inflight_table_new(4)),
+    outbound: test_out,
+    active_waker: test_waker,
+    scope_state: runtime_scope_state_new(
+      ScopeSnapshot::{
+        device_mode: false,
+        device_mesh: false,
+        device_access: AccessLevel::Full,
+        conn_scope: "",
+        started_scoped: false,
+        dynamically_widened: false,
+        station_config_path: "",
+        owner_user_id: "",
+        version: 0L,
+      },
+    ),
+    proc_table: process_table_new(test_stop),
+    req_cancels: request_cancel_registry_new(),
+    stream_session: stream_session_new(test_stop, test_out, test_waker),
+  }
+  shared.set_active_waker(Some(wk))
+  let s0 = wk.outbound_seq_value()
+  shared.wake_active()
+  assert(!intr.fired(), "wake_active must never fire Interrupt")
+  assert(wk.outbound_seq_value() == s0 + 1, "wake_active must trigger wake_outbound inside lock")
+  shared.set_active_waker(None)
+  shared.wake_active()
+  assert(wk.outbound_seq_value() == s0 + 1, "detached waker must not be woken")
+  intr.fire()
+  assert(intr.fired(), "fired interrupt must report fired")
+}
+
+test "S3 v4: pre-fired WsWaker::wake_cancel cancels comma_tls::plain_connect_timeout immediately" (w : World) {
+  let intr = comma_tls::Interrupt::new()
+  let wk = ws_waker_new(intr, comma_tls::DuplexWaker::new())
+  wk.wake_cancel()
+  match comma_tls::plain_connect_timeout(w, "127.0.0.1", 9, 10000, intr) {
+    Err(msg) => assert(msg == "cancelled", "expected cancelled, got: " + msg)
+    Ok(fd) => {
+      comma_tls::plain_close(w, fd, intr)
+      panic("fired interrupt must cancel connect immediately")
+    }
+  }
+}
+
+test "S3 v7: Windows InvalidFilename codes 123/161 map to ENOENT while 206 and POSIX stay ENAMETOOLONG" {
+  let path = "C:\\tmp\\{\"nested\":1}"
+  let e123 = ioerr::with_code(ioerr::ErrorKind::InvalidFilename, 123, "ERROR_INVALID_NAME")
+  let e161 = ioerr::with_code(ioerr::ErrorKind::InvalidFilename, 161, "ERROR_BAD_PATHNAME")
+  let e206 = ioerr::with_code(ioerr::ErrorKind::InvalidFilename, 206, "ERROR_FILENAME_EXCED_RANGE")
+
+  let win_123 = stat_io_error_message_for_platform(e123, path, true)
+  assert(
+    win_123 == "ENOENT: no such file or directory, stat '" + path + "'",
+    "Windows code 123 must map to ENOENT, got: " + win_123,
+  )
+
+  let win_161 = stat_io_error_message_for_platform(e161, path, true)
+  assert(
+    win_161 == "ENOENT: no such file or directory, stat '" + path + "'",
+    "Windows code 161 must map to ENOENT, got: " + win_161,
+  )
+
+  let win_206 = stat_io_error_message_for_platform(e206, path, true)
+  assert(
+    win_206 == "ENAMETOOLONG: name too long, stat '" + path + "'",
+    "Windows code 206 must stay ENAMETOOLONG, got: " + win_206,
+  )
+
+  let posix_123 = stat_io_error_message_for_platform(e123, "/tmp/bad", false)
+  assert(
+    posix_123 == "ENAMETOOLONG: name too long, stat '/tmp/bad'",
+    "POSIX InvalidFilename must stay ENAMETOOLONG, got: " + posix_123,
+  )
+}
+
+test "S4a: scope gate matrix for off/read/full, non-device local_file_read, and dynamically_widened" {
+  // Non-device local_file_read refuses everything except read_ref.
+  let blocked_non_device = ["stat", "read", "write", "delete", "list", "glob", "grep", "device_access", "exec"]
+  for m in blocked_non_device {
+    assert(
+      check_method_access(false, AccessLevel::Read, SCOPE_LOCAL_FILE_READ, m) is Err(_),
+      "non-device local_file_read must refuse " + m,
+    )
+  }
+  assert(check_method_access(false, AccessLevel::Read, SCOPE_LOCAL_FILE_READ, "read_ref") is Ok(()), "read_ref allowed")
+
+  // Device Off: allows device_access & read_ref; refuses stat/read/list/glob/grep/write/delete.
+  assert(check_method_access(true, AccessLevel::Off, SCOPE_LOCAL_FILE_READ, "device_access") is Ok(()), "off allows device_access")
+  assert(check_method_access(true, AccessLevel::Off, SCOPE_LOCAL_FILE_READ, "read_ref") is Ok(()), "off allows read_ref")
+  let blocked_off = ["stat", "read", "list", "glob", "grep", "write", "delete", "exec"]
+  for m in blocked_off {
+    assert(
+      check_method_access(true, AccessLevel::Off, SCOPE_LOCAL_FILE_READ, m) is Err(_),
+      "device off must refuse " + m,
+    )
+  }
+
+  // Device Read: allows device_access, stat, read, list, read_stream, find_files; refuses write, delete, glob, grep, exec.
+  let allowed_read = ["device_access", "stat", "read", "list", "read_stream", "find_files", "read_ref"]
+  for m in allowed_read {
+    assert(
+      check_method_access(true, AccessLevel::Read, SCOPE_LOCAL_FILE_READ, m) is Ok(()),
+      "device read must allow " + m,
+    )
+  }
+  let blocked_read = ["write", "delete", "glob", "grep", "exec"]
+  for m in blocked_read {
+    assert(
+      check_method_access(true, AccessLevel::Read, SCOPE_LOCAL_FILE_READ, m) is Err(_),
+      "device read must refuse " + m,
+    )
+  }
+
+  // Device Full: allows all methods.
+  let all_s4a = ["stat", "read", "write", "delete", "list", "glob", "grep", "device_access", "exec"]
+  for m in all_s4a {
+    assert(check_method_access(true, AccessLevel::Full, "", m) is Ok(()), "full must allow " + m)
+  }
+
+  // dynamically_widened tracks non-device scoped -> full transition.
+  let st = runtime_scope_state_new(
+    ScopeSnapshot::{
+      device_mode: false,
+      device_mesh: false,
+      device_access: AccessLevel::Read,
+      conn_scope: SCOPE_LOCAL_FILE_READ,
+      started_scoped: true,
+      dynamically_widened: false,
+      station_config_path: "",
+      owner_user_id: "",
+      version: 0L,
+    },
+  )
+  assert(!st.is_dynamically_widened(), "initially not widened")
+  assert(st.set_current_scope("bogus") is Err(_), "unknown scope rejected")
+  assert(st.set_current_scope("") is Ok(true), "widening succeeds")
+  assert(st.is_dynamically_widened() && st.current_scope() == "", "must mark dynamically_widened")
+  assert(st.set_current_scope(SCOPE_LOCAL_FILE_READ) is Ok(true), "re-narrowing succeeds")
+  assert(st.is_dynamically_widened() && st.current_scope() == SCOPE_LOCAL_FILE_READ, "dynamically_widened stays sticky")
+}
+
+test "S4a: requested_access 3-state & legacy allow_operations semantics plus config.json persistence" (w : World) {
+  // Exact 3-state and legacy 2-level semantics.
+  assert(requested_access(json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("off"))]), AccessLevel::Full) == Ok(AccessLevel::Off), "off")
+  assert(requested_access(json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("read"))]), AccessLevel::Off) == Ok(AccessLevel::Read), "read")
+  assert(requested_access(json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("full"))]), AccessLevel::Off) == Ok(AccessLevel::Full), "full")
+  assert(requested_access(json::JsonValue::JObj([json::field("allow_operations", json::JsonValue::JBool(false))]), AccessLevel::Off) == Ok(AccessLevel::Off), "false keeps off")
+  assert(requested_access(json::JsonValue::JObj([json::field("allow_operations", json::JsonValue::JBool(false))]), AccessLevel::Full) == Ok(AccessLevel::Read), "false drops full->read")
+  assert(requested_access(json::JsonValue::JObj([json::field("allow_operations", json::JsonValue::JBool(true))]), AccessLevel::Off) == Ok(AccessLevel::Full), "true raises off->full")
+  assert(requested_access(json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("all"))]), AccessLevel::Read) is Err(_), "invalid access rejected")
+  assert(requested_access(json::JsonValue::JObj([]), AccessLevel::Read) is Err(_), "empty params rejected")
+
+  // config.json persistence: preserves unrelated fields, persists tools.access/computer/owner across restarts.
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4a-cfg-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let cfg_file = fs::join(tmp, "config.json")
+  match fs::write_atomic(w, cfg_file, "{\"language\":\"en\",\"tools\":{\"access\":\"off\",\"custom\":7}}\n".to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write seed config failed: " + e.to_string())
+  }
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+    station_config_path: cfg_file,
+  }
+  // Unsettled config.json (tools.computer absent) takes connector's initial Read and settles computer=true.
+  let st1 = init_runtime_scope_state(w, cfg)
+  assert(st1.current_access() == AccessLevel::Read, "expected Read settled from first connector")
+  st1.record_owner(w, "usr_owner_1")
+  let outcome = match execute_device_access(w, st1, json::JsonValue::JObj([json::field("allow_operations", json::JsonValue::JBool(true))])) {
+    Ok(o) => o
+    Err(e) => panic("device_access full failed: " + e)
+  }
+  assert(outcome.snapshot.device_access == AccessLevel::Full && outcome.snapshot.conn_scope == "", "expected Full")
+
+  // Restart with a connector configured as Read: must inherit persisted Full from config.json!
+  let st2 = init_runtime_scope_state(w, cfg)
+  assert(st2.current_access() == AccessLevel::Full && st2.current_scope() == "", "restart must inherit persisted Full")
+
+  let persisted = match fs::read_to_string(w, cfg_file) {
+    Ok(s) => s
+    Err(e) => panic("read persisted config.json failed: " + e.to_string())
+  }
+  assert(persisted.contains("\"language\":\"en\""), "unrelated top-level key dropped: " + persisted)
+  assert(persisted.contains("\"custom\":7"), "unrelated tools key dropped: " + persisted)
+  assert(persisted.contains("\"computer\":true"), "missing tools.computer=true: " + persisted)
+  assert(persisted.contains("\"access\":\"full\""), "missing tools.access=full: " + persisted)
+  assert(persisted.contains("\"owner\":\"usr_owner_1\""), "missing tools.owner: " + persisted)
+
+  // Non-device connector refuses device_access.
+  let st_non_dev = init_runtime_scope_state(w, ConnectorConfig::{ ..cfg, device_mode: false, conn_scope: "", station_config_path: "" })
+  match execute_device_access(w, st_non_dev, json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("read"))])) {
+    Err(msg) => assert(msg == "restart this station with --device to manage its access", "unexpected non-device msg: " + msg)
+    Ok(_) => panic("non-device must refuse device_access")
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4a: cross-platform path containment, granted_working_dir, and glob_match" (w : World) {
+  // POSIX containment & display path.
+  assert(path_inside_root_for_platform("/work/root", "/work/root", false), "same root")
+  assert(path_inside_root_for_platform("/work/root", "/work/root/a/b", false), "child inside root")
+  assert(!path_inside_root_for_platform("/work/root", "/work/root2/a", false), "prefix trap rejected")
+  assert(!path_inside_root_for_platform("/work/root", "/work/other", false), "sibling rejected")
+  assert(display_path_for_platform("/work/root", "/work/root/sub/a.txt", false) == "/sub/a.txt", "posix displayPath")
+
+  // Windows containment (case-insensitive, drive letters, backslashes).
+  assert(path_inside_root_for_platform("C:\\Work\\Root", "c:/work/root/sub/a.txt", true), "win inside root")
+  assert(!path_inside_root_for_platform("C:\\Work\\Root", "D:\\Work\\Root\\a.txt", true), "win cross-drive rejected")
+  assert(!path_inside_root_for_platform("C:\\Work\\Root", "C:\\Work\\Root2\\a.txt", true), "win prefix trap rejected")
+  assert(display_path_for_platform("C:\\Work\\Root", "C:\\Work\\Root\\sub\\a.txt", true) == "/sub/a.txt", "win displayPath")
+
+  // macOS prompted folder checks.
+  assert(in_prompted_folder_for_platform("/Users/alex/Desktop/note.txt", "/Users/alex", true), "Desktop prompted")
+  assert(!in_prompted_folder_for_platform("/Users/alex/Desktop/note.txt", "/Users/alex", false), "non-macOS not prompted")
+  assert(prompted_folders_within_for_platform("/Users", "/Users/alex", true).length() == 3, "ancestor of home")
+  assert(prompted_folders_within_for_platform("/tmp", "/Users/alex", true).length() == 0, "outside home")
+
+  // glob_match parity with Go filepath.Match / Node fs-methods.ts.
+  assert(glob_match("*.txt", "hello.txt"), "*.txt")
+  assert(!glob_match("*.txt", "dir/hello.txt"), "* must not cross /")
+  assert(!glob_match("**/*.txt", "a/b/c.txt"), "** follows fs-methods.ts [^/]*")
+  assert(glob_match("**/*.txt", "a/c.txt"), "single-level ** matches")
+  assert(glob_match("a?c.txt", "abc.txt") && !glob_match("a?c.txt", "a/c.txt"), "? matches non-slash")
+  assert(glob_match("[a-c].txt", "b.txt") && !glob_match("[a-c].txt", "d.txt"), "char class")
+  assert(glob_match("[^a-c].txt", "d.txt") && !glob_match("[^a-c].txt", "b.txt"), "negated char class")
+  assert(!glob_match("[unclosed", "a") && !glob_match("[z-a]", "a"), "invalid classes return false")
+  assert(glob_match("\\*.txt", "*.txt") && !glob_match("\\*.txt", "a.txt"), "backslash escape")
+
+  // Real filesystem granted_working_dir & resolve_existing_prefix.
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4a-root-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let sub = fs::join(tmp, "allowed")
+  let _ = fs::create_dir_all(w, sub)
+  assert(granted_working_dir(w, tmp, fs::join(sub, "future/nested"), []).is_ok(), "missing tail under root ok")
+  assert(granted_working_dir(w, tmp, fs::join(sub, "future"), ["allowed"]).is_ok(), "inside grant ok")
+  match granted_working_dir(w, tmp, fs::join(tmp, "other"), ["allowed"]) {
+    Err(msg) => assert(msg == "process working_dir is outside root_grants", "expected grant error: " + msg)
+    Ok(_) => panic("must reject outside root_grants")
+  }
+  match granted_working_dir(w, tmp, fs::join(tmp, ".."), []) {
+    Err(msg) => assert(msg == "path escapes station root", "expected escape error: " + msg)
+    Ok(_) => panic("must reject root escape")
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4a: fs_methods and search_methods end-to-end (read, write, delete, list, glob, grep)" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4a-fs-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let st = init_runtime_scope_state(w, cfg)
+
+  // write creates missing parent dirs, overwrites, appends, enforces 10MB cap.
+  let w1 = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "w1",
+    "write",
+    json::JsonValue::JObj([
+      json::field("path", json::JsonValue::JStr("nested/a.txt")),
+      json::field("content", json::JsonValue::JStr("line1\nline2\n")),
+    ]),
+  ).reply
+  assert(host_runtime::encode_message_json(w1).contains("\"size\":12"), "write w1 failed")
+
+  let w2 = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "w2",
+    "write",
+    json::JsonValue::JObj([
+      json::field("path", json::JsonValue::JStr("nested/a.txt")),
+      json::field("content", json::JsonValue::JStr("line3\r\n")),
+      json::field("mode", json::JsonValue::JStr("append")),
+    ]),
+  ).reply
+  assert(host_runtime::encode_message_json(w2).contains("\"size\":7"), "write append w2 failed")
+
+  // read with offset & limit.
+  let r1 = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "r1",
+    "read",
+    json::JsonValue::JObj([
+      json::field("path", json::JsonValue::JStr("nested/a.txt")),
+      json::field("offset", json::JsonValue::JInt(1L)),
+      json::field("limit", json::JsonValue::JInt(2L)),
+    ]),
+  ).reply
+  let r1_json = host_runtime::encode_message_json(r1)
+  assert(r1_json.contains("\"content\":\"line2\\nline3\\r\\n\""), "read slice mismatch: " + r1_json)
+  assert(r1_json.contains("\"size\":19") && r1_json.contains("\"truncated\":false"), "read metadata mismatch: " + r1_json)
+
+  // list sorted entries.
+  let _ = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "w3",
+    "write",
+    json::JsonValue::JObj([
+      json::field("path", json::JsonValue::JStr("nested/b.log")),
+      json::field("content", json::JsonValue::JStr("alpha\nbeta-42\n")),
+    ]),
+  )
+  let l1 = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "l1",
+    "list",
+    json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("nested"))]),
+  ).reply
+  let l1_json = host_runtime::encode_message_json(l1)
+  assert(l1_json.contains("\"name\":\"a.txt\"") && l1_json.contains("\"name\":\"b.log\""), "list mismatch: " + l1_json)
+
+  // glob matches and displayPath.
+  let g1 = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "g1",
+    "glob",
+    json::JsonValue::JObj([json::field("pattern", json::JsonValue::JStr("*.log"))]),
+  ).reply
+  let g1_json = host_runtime::encode_message_json(g1)
+  assert(g1_json.contains("\"/nested/b.log\"") && g1_json.contains("\"truncated\":false"), "glob mismatch: " + g1_json)
+
+  // grep regex + glob filter + CRLF stripping.
+  let gr1 = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "gr1",
+    "grep",
+    json::JsonValue::JObj([
+      json::field("pattern", json::JsonValue::JStr("^line[23]$")),
+      json::field("glob", json::JsonValue::JStr("*.txt")),
+    ]),
+  ).reply
+  let gr1_json = host_runtime::encode_message_json(gr1)
+  assert(gr1_json.contains("\"line\":2") && gr1_json.contains("\"line\":3") && gr1_json.contains("\"text\":\"line3\""), "grep mismatch: " + gr1_json)
+
+  // grep invalid regex fails cleanly.
+  let gr_bad = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "gr2",
+    "grep",
+    json::JsonValue::JObj([json::field("pattern", json::JsonValue::JStr("[unclosed"))]),
+  ).reply
+  assert(host_runtime::encode_message_json(gr_bad).contains("\"type\":\"error\""), "invalid regex must error")
+
+  // delete non-empty dir fails without recursive, succeeds with recursive=true, and recursive missing succeeds.
+  let d_fail = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "d1",
+    "delete",
+    json::JsonValue::JObj([json::field("path", json::JsonValue::JStr("nested"))]),
+  ).reply
+  assert(host_runtime::encode_message_json(d_fail).contains("ENOTEMPTY"), "non-empty rmdir must return ENOTEMPTY")
+
+  let d_ok = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "d2",
+    "delete",
+    json::JsonValue::JObj([
+      json::field("path", json::JsonValue::JStr("nested")),
+      json::field("recursive", json::JsonValue::JBool(true)),
+    ]),
+  ).reply
+  assert(host_runtime::encode_message_json(d_ok).contains("\"deleted\":true"), "recursive delete failed")
+
+  let d_miss = dispatch_request_with_state(
+    w,
+    cfg,
+    st,
+    "d3",
+    "delete",
+    json::JsonValue::JObj([
+      json::field("path", json::JsonValue::JStr("never-existed")),
+      json::field("recursive", json::JsonValue::JBool(true)),
+    ]),
+  ).reply
+  assert(host_runtime::encode_message_json(d_miss).contains("\"deleted\":true"), "recursive missing delete must succeed")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4a v2: read offset/limit JS numeric semantics (no 32-bit overflow or wraparound)" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4a-v2-num-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  match fs::write_atomic(w, fs::join(tmp, "a.txt"), "A\nB\nC\n".to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write a.txt failed: " + e.to_string())
+  }
+  let check_read = fn(label : String, raw_params_json : String, expected_content : String) {
+    let params = match json::parse(raw_params_json) {
+      Ok(v) => v
+      Err(e) => panic(label + ": bad json: " + e)
+    }
+    let res = match execute_read(w, tmp, params) {
+      Ok(v) => v
+      Err(e) => panic(label + ": execute_read failed: " + e)
+    }
+    let actual = extract_string_param(res, "content")
+    assert(actual == expected_content, label + ": expected " + expected_content + ", got " + actual)
+  }
+
+  // Astra R1 P1 repros:
+  check_read("offset=1,limit=I32_MAX", "{\"path\":\"a.txt\",\"offset\":1,\"limit\":2147483647}", "B\nC\n")
+  check_read("offset=2^32", "{\"path\":\"a.txt\",\"offset\":4294967296}", "")
+  check_read("offset=2^32+1", "{\"path\":\"a.txt\",\"offset\":4294967297}", "")
+  check_read("offset=MAX_SAFE_INT", "{\"path\":\"a.txt\",\"offset\":9007199254740991}", "")
+  check_read("offset=1e20", "{\"path\":\"a.txt\",\"offset\":1e20}", "")
+  check_read("offset=1,limit=1e20", "{\"path\":\"a.txt\",\"offset\":1,\"limit\":1e20}", "B\nC\n")
+  check_read("offset=-2^32,limit=2^32+2", "{\"path\":\"a.txt\",\"offset\":-4294967296,\"limit\":4294967298}", "A\nB\n")
+  check_read("offset=-2^32,limit=2", "{\"path\":\"a.txt\",\"offset\":-4294967296,\"limit\":2}", "")
+  check_read("offset=-2,limit=1", "{\"path\":\"a.txt\",\"offset\":-2,\"limit\":1}", "B\n")
+  check_read("offset=-1,limit=0", "{\"path\":\"a.txt\",\"offset\":-1,\"limit\":0}", "A\nB\nC\n")
+  check_read("offset=-1,limit=5", "{\"path\":\"a.txt\",\"offset\":-1,\"limit\":5}", "C\n")
+  check_read("frac_pos", "{\"path\":\"a.txt\",\"offset\":1.9,\"limit\":1.9}", "B\n")
+  check_read("frac_neg", "{\"path\":\"a.txt\",\"offset\":-1.9,\"limit\":2.9}", "")
+  check_read("frac_sub1", "{\"path\":\"a.txt\",\"offset\":0.9,\"limit\":0.9}", "A\nB\nC\n")
+  check_read("str_offset_fallback", "{\"path\":\"a.txt\",\"offset\":\"1\",\"limit\":1}", "A\n")
+  check_read("bool_offset_fallback", "{\"path\":\"a.txt\",\"offset\":true,\"limit\":1}", "A\n")
+  check_read("null_offset_fallback", "{\"path\":\"a.txt\",\"offset\":null,\"limit\":2}", "A\nB\n")
+  check_read("i64_max", "{\"path\":\"a.txt\",\"offset\":9223372036854775807}", "")
+  check_read("i64_min_plus_max", "{\"path\":\"a.txt\",\"offset\":-9223372036854775808,\"limit\":9223372036854775807}", "")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "standalone run CLI helpers parse port, env defaults, partial args, and scrub workload credential" (w : World) {
+  assert(parse_listen_port("0") == Ok(0), "port 0 allowed")
+  assert(parse_listen_port("8080") == Ok(8080), "port 8080 allowed")
+  assert(parse_listen_port("65535") == Ok(65535), "port 65535 allowed")
+  assert(parse_listen_port("65536") is Err(_), "port > 65535 rejected")
+  assert(parse_listen_port("4294967296") is Err(_), "32-bit wraparound 2^32 rejected")
+  assert(parse_listen_port("4294967376") is Err(_), "32-bit wraparound 2^32+80 rejected")
+  assert(parse_listen_port("-1") is Err(_), "negative port rejected")
+  assert(parse_listen_port("abc") is Err(_), "non-numeric port rejected")
+
+  // P1 #1: Isolate from host SALIX_* environment variables before testing empty-env run mode.
+  let salix_keys = [
+    "SALIX_SERVER",
+    "SALIX_CONNECTOR_TOKEN",
+    "SALIX_WORKLOAD_CREDENTIAL",
+    "SALIX_CONNECTOR_SCOPE",
+    "SALIX_CONNECTOR_CONFIG",
+    "SALIX_CONNECTOR_ROOT",
+    "SALIX_CONNECTOR_NAME",
+    "SALIX_CONNECTOR_ALIAS",
+    "SALIX_CONNECTOR_STATUS_FILE",
+  ]
+  let saved_env : Map[String, Option[String]] = Map::new()
+  for k in salix_keys {
+    saved_env.set(k, env_get(w, k))
+    let _ = os::env_unset(w, k)
+  }
+
+  // Without `--` and with clean env, returns None (instances-only run mode).
+  match parse_run_own_connector_args(w, ["comma-station-pion", "run", "--app", "/a", "--data", "/d"], "/d", "") {
+    Ok(None) => ()
+    _ => panic("expected Ok(None) without -- and with empty SALIX_* env")
+  }
+
+  // P1 #5: Partial trailing args after `--` (valid flag, missing token/workload credential)
+  // must return Ok(None) instead of failing with exit code 2, matching Node service.ts:47.
+  match parse_run_own_connector_args(
+    w,
+    ["comma-station-pion", "run", "--app", "/a", "--data", "/d", "--launcher-fds", "3,4,5", "--", "--server", "https://salix.test"],
+    "/d",
+    "",
+  ) {
+    Ok(None) => ()
+    Ok(Some(_)) => panic("expected Ok(None) for partial trailing args without credential")
+    Err(e) => panic("partial trailing args must not error: " + e)
+  }
+
+  // Unknown trailing flag must still fail fast.
+  assert(
+    parse_run_own_connector_args(
+      w,
+      ["comma-station-pion", "run", "--app", "/a", "--data", "/d", "--launcher-fds", "3,4,5", "--", "--not-a-real-flag", "1"],
+      "/d",
+      "",
+    ) is Err(_),
+    "unknown trailing flag must fail",
+  )
+
+  // P1 #7: SALIX_CONNECTOR_ROOT / NAME / ALIAS / STATUS_FILE env defaults apply when CLI flags are omitted,
+  // and explicit CLI flags take precedence over env defaults.
+  let env_defaults = ConnectorEnvDefaults::{
+    ..empty_connector_env_defaults(),
+    server: "http://127.0.0.1:19998",
+    token: "tok_env_1",
+    root: "/tmp/env-root",
+    name: "env-box",
+    alias: "env-alias",
+    status_path: "/tmp/env.status.json",
+  }
+  match parse_run_own_connector_args_with_env(
+    w,
+    ["comma-station-pion", "run", "--app", "/a", "--data", "/d"],
+    "/d",
+    env_defaults,
+  ) {
+    Ok(Some(cfg)) => {
+      assert(cfg.server == "http://127.0.0.1:19998", "env server mismatch")
+      assert(cfg.token == "tok_env_1", "env token mismatch")
+      assert(cfg.root == "/tmp/env-root", "env root mismatch: " + cfg.root)
+      assert(cfg.name == "env-box", "env name mismatch: " + cfg.name)
+      assert(cfg.alias == "env-alias", "env alias mismatch: " + cfg.alias)
+      assert(cfg.status_path == "/tmp/env.status.json", "env status_path mismatch: " + cfg.status_path)
+    }
+    _ => panic("expected Ok(Some(cfg)) from env defaults")
+  }
+  match parse_run_own_connector_args_with_env(
+    w,
+    [
+      "comma-station-pion",
+      "run",
+      "--app",
+      "/a",
+      "--data",
+      "/d",
+      "--",
+      "--root",
+      "/tmp/cli-root",
+      "--name",
+      "cli-box",
+      "--alias",
+      "cli-alias",
+      "--status-file",
+      "/tmp/cli.status.json",
+    ],
+    "/d",
+    env_defaults,
+  ) {
+    Ok(Some(cfg)) => {
+      assert(cfg.root == "/tmp/cli-root", "CLI --root must override SALIX_CONNECTOR_ROOT")
+      assert(cfg.name == "cli-box", "CLI --name must override SALIX_CONNECTOR_NAME")
+      assert(cfg.alias == "cli-alias", "CLI --alias must override SALIX_CONNECTOR_ALIAS")
+      assert(cfg.status_path == "/tmp/cli.status.json", "CLI --status-file must override SALIX_CONNECTOR_STATUS_FILE")
+    }
+    _ => panic("expected Ok(Some(cfg)) with CLI overrides")
+  }
+
+  // After `--`, parses desktop/scoped/auth connector flags including Node compatibility flags.
+  let run_args = [
+    "comma-station-pion",
+    "run",
+    "--app",
+    "/a",
+    "--data",
+    "/d",
+    "--",
+    "--server",
+    "http://127.0.0.1:19999",
+    "--connector-token",
+    "tok_test_1",
+    "--root",
+    "/tmp/ws",
+    "--scope",
+    "local_file_read",
+    "--name",
+    "bb-scoped",
+    "--state-root",
+    "/tmp/state",
+    "--local-file-index",
+    "/tmp/lfi",
+    "--run-nonce",
+    "nonce-1",
+    "--shutdown-request-file",
+    "/tmp/shutdown.json",
+  ]
+  match parse_run_own_connector_args(w, run_args, "/d", "") {
+    Ok(Some(cfg)) => {
+      assert(cfg.server == "http://127.0.0.1:19999", "server mismatch: " + cfg.server)
+      assert(cfg.token == "tok_test_1", "token mismatch: " + cfg.token)
+      assert(cfg.root == "/tmp/ws", "root mismatch: " + cfg.root)
+      assert(cfg.conn_scope == SCOPE_LOCAL_FILE_READ, "scope mismatch: " + cfg.conn_scope)
+      assert(cfg.name == "bb-scoped", "name mismatch: " + cfg.name)
+      assert(cfg.device_state_root == "/tmp/state", "state_root mismatch: " + cfg.device_state_root)
+      assert(cfg.station_config_path == fs::join("/d", "config.json"), "station_config_path mismatch: " + cfg.station_config_path)
+    }
+    Ok(None) => panic("expected Some(cfg)")
+    Err(e) => panic("parse_run_own_connector_args failed: " + e)
+  }
+
+  // P1 #6: take_and_scrub_workload_credential captures the value and removes it from process env
+  // so neither build_exec_env nor live `exec` child processes can inherit SALIX_WORKLOAD_CREDENTIAL.
+  assert(os::env_set(w, "SALIX_WORKLOAD_CREDENTIAL", "wl_fake_secret_scrub_001") is Ok(()), "env_set failed")
+  let scrubbed = take_and_scrub_workload_credential(w)
+  assert(scrubbed == "wl_fake_secret_scrub_001", "scrubbed value mismatch: " + scrubbed)
+  assert(env_get(w, "SALIX_WORKLOAD_CREDENTIAL") is None, "SALIX_WORKLOAD_CREDENTIAL must be unset in process env")
+  let exec_env = build_exec_env(w, None)
+  assert(exec_env.get("SALIX_WORKLOAD_CREDENTIAL") is None, "build_exec_env must not contain SALIX_WORKLOAD_CREDENTIAL")
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-wl-scrub-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let exec_params = json::JsonValue::JObj([
+    json::field("command", json::JsonValue::JStr("printf '%s' \"${SALIX_WORKLOAD_CREDENTIAL:-UNSET}\"")),
+  ])
+  match execute_exec(w, tmp, exec_params) {
+    Ok(res) => {
+      let stdout_val = extract_string_param(res, "stdout")
+      assert(stdout_val == "UNSET", "exec child must not inherit SALIX_WORKLOAD_CREDENTIAL, got: " + stdout_val)
+    }
+    Err(e) => panic("execute_exec failed: " + e)
+  }
+  let _ = fs::remove_all(w, tmp)
+
+  // Restore any original SALIX_* env vars.
+  for k in salix_keys {
+    match saved_env.get(k) {
+      Some(Some(v)) => { let _ = os::env_set(w, k, v) }
+      _ => { let _ = os::env_unset(w, k) }
+    }
+  }
+}

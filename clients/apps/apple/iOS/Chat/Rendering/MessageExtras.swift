@@ -69,7 +69,11 @@ struct MessageExtras: View {
                                     MiniAppChatCard(app: card) { openMiniApp?(card) }
                                         .disabled(openMiniApp == nil)
                                 } else if summary.bucket == .inProgress {
-                                    MiniAppBuildingCard(name: miniApp.name, status: summary.progressLabel)
+                                    MiniAppBuildingCard(
+                                        name: miniApp.name,
+                                        status: summary.progressLabel,
+                                        open: openTask.map { open in { open(item.conversationID) } }
+                                    )
                                 }
                             }
                         }

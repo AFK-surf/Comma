@@ -82,6 +82,8 @@ defmodule SalixAgent.EventArchive.Emit do
   """
   def llm_request(kind, messages, tools, llm_opts, identity \\ []) do
     safe(fn ->
+      messages = if is_function(messages, 0), do: messages.(), else: messages
+
       request =
         case messages do
           {:encoded_provider_request, protocol, body} ->

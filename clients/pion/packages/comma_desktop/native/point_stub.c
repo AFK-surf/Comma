@@ -2,6 +2,12 @@
 int comma_point_is_screen_locked(void) { return 1; }
 int comma_point_request_permissions(void) { return 0; }
 void comma_point_begin_session(void) {}
+void comma_point_bind_screen(int kind, int wid, double x, double y, double w, double h) {
+  (void)kind; (void)wid; (void)x; (void)y; (void)w; (void)h;
+}
+void comma_point_prepare_region(int gen, double x, double y, double w, double h) {
+  (void)gen; (void)x; (void)y; (void)w; (void)h;
+}
 void comma_point_drop_preview(void) {}
 void comma_point_end_session(void) {}
 int comma_point_revoked(void) { return 1; }

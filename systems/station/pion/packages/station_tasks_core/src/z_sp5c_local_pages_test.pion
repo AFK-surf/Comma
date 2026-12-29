@@ -1,0 +1,270 @@
+// Positive E2E tests for SP-5c `task.read` & `task.say` over real local ember pages
+// (`surface = 'ember'`), Unicode code point & JS UTF-16 code unit boundaries,
+// `limit=0` empty semantics, idempotent `key`, and real subscriber session wakeup.
+
+import "base_codec"
+import "fs"
+import "sql_db"
+
+fn lp_parse_json(raw : String) -> base_codec::Json {
+  match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("invalid json: " + e)
+  }
+}
+
+fn lp_repeat(unit : String, count : Int) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < count {
+    sb.write_string(unit)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "SP-5c E2E 1: task.read on real local ember page (limit=0 empty, pagination, milestones, unknown refusal)" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5c-read-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let now = [1700000100000L]
+  let eng = match TaskEngine::open(w, tmp, fn() { now[0] = now[0] + 10L; now[0] }, noop_turn_executor()) {
+    Ok(e) => e
+    Err(e) => panic("TaskEngine::open failed: " + e)
+  }
+
+  let addr = "CHAT/1700000001.000001"
+  let tid = match eng.open_local_page(
+    "CHAT",
+    "1700000001.000001",
+    auto_title=Some("Auto Page Title"),
+    session_key=Some("sess-ember-read-1"),
+    workspace=tmp,
+  ) {
+    Ok(id) => id
+    Err(e) => panic("open_local_page failed: " + e.message)
+  }
+
+  let n1 = match eng.append_local_page_entry(tid, "message", "person", "alice@example.com", Some("first message")) {
+    Ok(n) => n
+    Err(e) => panic("append 1 failed: " + e.message)
+  }
+  let n2 = match eng.append_local_page_entry(
+    tid,
+    "milestone",
+    "agent",
+    "sess-ember-read-1",
+    None,
+    milestones=Some(["built binary", "ran tests"]),
+  ) {
+    Ok(n) => n
+    Err(e) => panic("append 2 failed: " + e.message)
+  }
+  // A non-message, non-milestone entry must be skipped by task.read, yet counted in `through`.
+  let _ = match eng.append_local_page_entry(tid, "note", "system", "sys", Some("internal note")) {
+    Ok(n) => n
+    Err(e) => panic("append 3 failed: " + e.message)
+  }
+  let n4 = match eng.append_local_page_entry(
+    tid,
+    "message",
+    "agent",
+    "sess-ember-read-1",
+    Some("final answer"),
+    declared=Some("all_done"),
+  ) {
+    Ok(n) => n
+    Err(e) => panic("append 4 failed: " + e.message)
+  }
+  assert(n1 == 1L && n2 == 2L && n4 == 4L, "unexpected entry seqs")
+
+  // Critical invariant: limit=0 MUST return empty `messages: []` (never clamped to 1 or 100).
+  let r0 = match eng.local_task_read(lp_parse_json("{\"task\":\"" + addr + "\",\"after\":0,\"limit\":0}")) {
+    Ok(v) => v
+    Err(e) => panic("local_task_read limit=0 failed: " + e.message)
+  }
+  assert(jget_str(r0, "task") == Some(addr), "task echo")
+  assert(jget_str(r0, "title") == Some("Auto Page Title"), "auto_title fallback")
+  assert(jget_int64(r0, "through") == Some(4L), "through must be 4")
+  match base_codec::json_get(r0, "messages") {
+    Some(base_codec::Json::Arr(arr)) => assert(arr.length() == 0, "limit=0 must return empty array")
+    _ => panic("messages must be array")
+  }
+
+  // Page 1: limit=2 returns message 1 and milestone 2.
+  let r1 = match eng.local_task_read(lp_parse_json("{\"task\":\"" + addr + "\",\"after\":0,\"limit\":2}")) {
+    Ok(v) => v
+    Err(e) => panic("local_task_read page 1 failed: " + e.message)
+  }
+  match base_codec::json_get(r1, "messages") {
+    Some(base_codec::Json::Arr(arr)) => {
+      assert(arr.length() == 2, "expected 2 messages on page 1")
+      assert(jget_int64(arr[0], "seq") == Some(1L), "seq 1")
+      assert(jget_str(arr[0], "text") == Some("first message"), "text 1")
+      assert(base_codec::json_get(arr[0], "milestones") is None, "message without milestones omits field")
+      assert(jget_int64(arr[1], "seq") == Some(2L), "seq 2")
+      assert(jget_str(arr[1], "text") == Some(""), "milestone text defaults to empty")
+      match base_codec::json_get(arr[1], "milestones") {
+        Some(base_codec::Json::Arr(ms)) => assert(ms.length() == 2, "milestone list preserved")
+        _ => panic("missing milestones on milestone entry")
+      }
+    }
+    _ => panic("page 1 messages missing")
+  }
+
+  // Page 2: after=2 skips internal note (seq=3) and returns seq=4.
+  let r2 = match eng.local_task_read(lp_parse_json("{\"task\":\"" + addr + "\",\"after\":2,\"limit\":150}")) {
+    Ok(v) => v
+    Err(e) => panic("local_task_read page 2 failed: " + e.message)
+  }
+  match base_codec::json_get(r2, "messages") {
+    Some(base_codec::Json::Arr(arr)) => {
+      assert(arr.length() == 1, "expected 1 message on page 2")
+      assert(jget_int64(arr[0], "seq") == Some(4L), "seq 4")
+      assert(jget_str(arr[0], "declared") == Some("all_done"), "declared preserved")
+    }
+    _ => panic("page 2 messages missing")
+  }
+
+  // Unknown task or non-ember task must be refused with "no Task".
+  let _ = eng.open_task("salix", "CHAT/1700000099.000001")
+  match eng.local_task_read(lp_parse_json("{\"task\":\"CHAT/1700000099.000001\"}")) {
+    Err(e) => assert(e.message.contains("no Task"), "non-ember task must fail with no Task: " + e.message)
+    Ok(_) => panic("local_task_read must not read tasks_elsewhere")
+  }
+
+  // SQLite integrity check on real station.db v12.
+  let mut integrity = ""
+  let _ = eng.db().db().each_row_args("PRAGMA integrity_check", [], fn(c : sql_db::RowCursor) {
+    integrity = c.str(0)
+  })
+  assert(integrity == "ok", "integrity_check must be ok, got: " + integrity)
+  let _ = eng.close()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "SP-5c E2E 2: task.say on real local ember page (wakes subscriber, CJK/emoji code points, 128 UTF-16 key, idempotency)" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5c-say-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let now = [1700000200000L]
+  let eng = match TaskEngine::open(w, tmp, fn() { now[0] = now[0] + 10L; now[0] }, noop_turn_executor()) {
+    Ok(e) => e
+    Err(e) => panic("TaskEngine::open failed: " + e)
+  }
+  let _ = eng.recover_stale_turns()
+
+  let addr = "EMBER/1700000002.000002"
+  let skey = "sess-ember-sub-1"
+  let _ = match eng.open_local_page(
+    "EMBER",
+    "1700000002.000002",
+    title=Some("Local Say Page"),
+    session_key=Some(skey),
+    workspace=tmp,
+  ) {
+    Ok(id) => id
+    Err(e) => panic("open_local_page failed: " + e.message)
+  }
+
+  // Verify Unicode scalar code point & JS UTF-16 code unit counters directly on CJK + non-BMP emoji.
+  let emoji = "🚀"
+  assert(unicode_code_point_count(emoji) == 1, "non-BMP emoji is 1 code point")
+  assert(js_utf16_code_unit_len(emoji) == 2, "non-BMP emoji is 2 UTF-16 code units")
+  assert(unicode_code_point_count("中文🚀a") == 4, "mixed code point count")
+  assert(js_utf16_code_unit_len("中文🚀a") == 5, "mixed UTF-16 code unit count")
+
+  // Boundary: 64 non-BMP emojis = 128 UTF-16 code units (256 UTF-8 bytes) MUST be accepted as `key`.
+  let key_128_utf16 = lp_repeat(emoji, 64)
+  assert(js_utf16_code_unit_len(key_128_utf16) == 128, "key_128_utf16 len")
+  // Boundary: 65 non-BMP emojis = 130 UTF-16 code units MUST be rejected.
+  let key_130_utf16 = lp_repeat(emoji, 65)
+  assert(js_utf16_code_unit_len(key_130_utf16) == 130, "key_130_utf16 len")
+
+  match eng.local_task_say(
+    "salix",
+    base_codec::json_obj([
+      ("task", base_codec::json_str(addr)),
+      ("text", base_codec::json_str("你好🚀")),
+      ("key", base_codec::json_str(key_130_utf16)),
+    ]),
+  ) {
+    Err(e) => assert(e.message.contains("key is required"), "130 UTF-16 key must fail: " + e.message)
+    Ok(_) => panic("130 UTF-16 key must be rejected")
+  }
+
+  // Boundary: 200,001 code points rejected; 200,000 code points accepted (test with CJK + ASCII).
+  let text_too_long = lp_repeat("a", 200001)
+  match eng.local_task_say(
+    "salix",
+    base_codec::json_obj([
+      ("task", base_codec::json_str(addr)),
+      ("text", base_codec::json_str(text_too_long)),
+      ("key", base_codec::json_str("k-too-long")),
+    ]),
+  ) {
+    Err(e) => assert(e.message.contains("text is required"), "200001 cp text must fail: " + e.message)
+    Ok(_) => panic("200001 cp text must be rejected")
+  }
+
+  // Positive say with 128 UTF-16 emoji key and CJK/emoji text.
+  let say1 = match eng.local_task_say(
+    "salix",
+    base_codec::json_obj([
+      ("task", base_codec::json_str(addr)),
+      ("text", base_codec::json_str("请检查中文与非BMP表情🚀")),
+      ("key", base_codec::json_str(key_128_utf16)),
+      ("requester", base_codec::json_str("Planner")),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("local_task_say failed: " + e.message)
+  }
+  let seq1 = jget_int64(say1, "seq").unwrap_or(0L)
+  assert(seq1 == 1L, "first say seq must be 1")
+
+  // Idempotent duplicate key: returns same seq and delivers ONLY ONCE.
+  let say_dup = match eng.local_task_say(
+    "salix",
+    base_codec::json_obj([
+      ("task", base_codec::json_str(addr)),
+      ("text", base_codec::json_str("different text ignored on dup")),
+      ("key", base_codec::json_str(key_128_utf16)),
+      ("requester", base_codec::json_str("Planner")),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("duplicate local_task_say failed: " + e.message)
+  }
+  assert(jget_int64(say_dup, "seq") == Some(1L), "duplicate key must return existing seq 1")
+
+  // Verify real subscriber session can be woken via SessionHub::begin_turn + TaskEngine::launch_data.
+  let begun = match eng.hub().begin_turn(skey) {
+    Ok(Some(b)) => b
+    Ok(None) => panic("expected subscriber session to have pending delivery")
+    Err(e) => panic("begin_turn failed: " + e)
+  }
+  assert(begun.req.messages.length() == 1, "duplicate key must deliver exactly once")
+  assert(begun.req.messages[0].author == "salix/Planner", "author must be peer/requester")
+  assert(begun.req.messages[0].text == "请检查中文与非BMP表情🚀", "delivered text mismatch")
+
+  let launch = match eng.launch_data(begun) {
+    Ok(l) => l
+    Err(e) => panic("launch_data on local ember page failed: " + e)
+  }
+  assert(launch.address == addr, "launch address must match local ember page")
+  assert(launch.prompt.contains("请检查中文与非BMP表情🚀"), "launch prompt must contain message")
+
+  let _ = eng.hub().finish_turn(skey, begun.req.generation, begun.turn_token, TurnExecOutcome::Completed(None))
+  // No second pending delivery should remain.
+  assert(eng.hub().begin_turn(skey) is Ok(None), "no duplicate delivery remaining")
+
+  let _ = eng.close()
+  let _ = fs::remove_all(w, tmp)
+}

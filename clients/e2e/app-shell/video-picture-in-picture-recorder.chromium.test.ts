@@ -3,10 +3,11 @@ import { fixtureMount } from "./support/fixture";
 
 useFixture(
   fixtureMount(new URL("./fixtures/video-pip-recorder/src/main.tsx", import.meta.url)),
-  // The video plays from a fake on the test clock, not a decoder on real time.
+  // Both play from a fake on the test clock, not a decoder on real time.
   {
     media: {
       "generated-video-preview.webm": { duration: 19.008, width: 1112, height: 642 },
+      "generated-audio-preview.mp3": { duration: 64 },
     },
   }
 );
@@ -51,6 +52,62 @@ const topmostAt = (page: Page, point: { x: number; y: number }) =>
     return hit?.tagName ?? "nothing";
   }, point);
 
+/** Turns the wheel over the transcript, clear of both floating surfaces. */
+const wheelOver = async (page: Page, area: Box, deltaY: number, steps: number) => {
+  await page.mouse.move(area.x + 360, area.y + 400);
+  for (let step = 0; step < steps; step += 1) {
+    await page.mouse.wheel(0, deltaY);
+    await page.waitForTimeout(30);
+  }
+};
+
+test("a sound out of view plays on in a mini player until its own bar is back", async ({
+  page,
+}) => {
+  await page.goto(fixtureUrl);
+  const area = await box(page.getByTestId("route-area"));
+  const recorder = page.getByLabel("Meeting recorder", { exact: true });
+  const bar = page.getByTestId("sound");
+  const mini = page.getByRole("region", {
+    name: "Mini player: launch-week-theme-final-mix.mp3",
+  });
+  const paused = () =>
+    page.locator("audio").evaluate((element: HTMLAudioElement) => element.paused);
+
+  await bar.getByRole("button", { name: "Play audio", exact: true }).click();
+  await expect(
+    bar.getByRole("button", { name: "Pause audio", exact: true })
+  ).toBeVisible();
+  await wheelOver(page, area, 300, 6);
+  await expect(mini).toBeVisible();
+  const window = await settled(mini);
+  expectInside(window, area);
+  expect(overlaps(window, await box(recorder))).toBe(false);
+  // Every control has its room: the name gives way, not the way back or Close.
+  for (const name of ["Pause audio", "Back to audio", "Close"]) {
+    expectInside(await box(mini.getByRole("button", { name, exact: true })), window);
+  }
+
+  // Under the top edge there is no room above the bar: the volume opens below it.
+  const volume = mini.getByRole("button", { name: "Volume 100%", exact: true });
+  await volume.click();
+  const slider = mini.getByRole("dialog", { name: "Audio volume controls" });
+  expectInside(await settled(slider), area);
+  await page.keyboard.press("Escape");
+
+  await wheelOver(page, area, -300, 8);
+  await expect(mini).toHaveCount(0);
+  await expect(
+    bar.getByRole("button", { name: "Pause audio", exact: true })
+  ).toBeVisible();
+  expect(await paused()).toBe(false);
+
+  await wheelOver(page, area, 300, 6);
+  await mini.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(mini).toHaveCount(0);
+  expect(await paused()).toBe(true);
+});
+
 test("a floating video keeps clear of the meeting recorder, which stays on top", async ({
   page,
 }) => {
@@ -60,14 +117,7 @@ test("a floating video keeps clear of the meeting recorder, which stays on top",
   const stop = recorder.getByRole("button", { name: "Stop recording", exact: true });
   const floating = page.getByTestId("chat-panel-video-pip");
   const video = page.locator("video");
-  const wheel = async (deltaY: number, steps: number) => {
-    // Over the transcript, clear of both floating surfaces.
-    await page.mouse.move(area.x + 360, area.y + 400);
-    for (let step = 0; step < steps; step += 1) {
-      await page.mouse.wheel(0, deltaY);
-      await page.waitForTimeout(30);
-    }
-  };
+  const wheel = (deltaY: number, steps: number) => wheelOver(page, area, deltaY, steps);
 
   await expect
     .poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState))

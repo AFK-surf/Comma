@@ -512,6 +512,26 @@ pub fn Core::active_worker_tasks(self : Core) -> Array[String] {
   out
 }
 
+///|
+/// The tool each followed Task's bound Worker runs right now: `(conversation, tool)`, once for each.
+pub fn Core::worker_tools(self : Core) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let add = fn(d : TaskFeed) {
+    match d.worker {
+      Some(w) if w.active && w.tool_name != "" && w.conversation != "" && !out.contains((w.conversation, w.tool_name)) => out.push((w.conversation, w.tool_name))
+      _ => ()
+    }
+  }
+  for d in self.steps.feeds {
+    add(d)
+  }
+  match self.steps.active_feed {
+    Some(d) => add(d)
+    None => ()
+  }
+  out
+}
+
 // Reflect a `task_participant_statuses` snapshot onto every currently-held live feed for `(group, conversation)`
 // without retaining state for unfollowed Tasks; returns true if any live feed's worker snapshot changed.
 fn Core::apply_live_feed_worker(self : Core, w : comma_protocol::TaskWorker) -> Bool {

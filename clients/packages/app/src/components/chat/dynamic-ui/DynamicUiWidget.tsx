@@ -10,8 +10,12 @@ import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type { ChatMessagePart } from "@comma/chat-contract";
 import { showsDynamicUiVersion } from "@comma/chat-contract/dynamic-ui-level";
 import {
+  CIR_VERSION,
+  isCirPayload,
   isDeclarativeViewPayload,
   isTileSize,
+  type CirPayload,
+  type DeclarativeUiPayload,
   type ViewSize,
 } from "@comma/chat-contract/dynamic-ui-view";
 import { DeclarativeUiView } from "./DeclarativeUiView";
@@ -23,9 +27,11 @@ import { ClockIcon, CircleInfoIcon, TrainIcon } from "@comma/ui/components/icons
 import { useCommaUiThemeName } from "../../commaUiTheme";
 import {
   createContext,
+  memo,
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -77,6 +83,8 @@ type Props = {
   size?: ViewSize;
   /** Opens a tile's widget as a workspace. */
   onExpand?: () => void;
+  /** Optional handler for in-card action prompts (used by Home widgets to target themselves). */
+  onPrompt?: ((words: string) => void) | undefined;
   /** The host's region has a colour of its own, a Space's: a view's drawings take it. */
   themed?: boolean;
   /**
@@ -84,6 +92,12 @@ type Props = {
    * gives its own id, so they outlive each new version of its view.
    */
   stateId?: string;
+  /** The widget's JSON, where the host holds it: then nothing is read for it. */
+  content?: unknown;
+  /** What the reader did in it as the host has it: shown while this device has nothing of its own. */
+  answers?: Readonly<Record<string, unknown>> | undefined;
+  /** Hears all the widget holds, each time the reader does something in it. */
+  onAnswers?: ((answers: Readonly<Record<string, unknown>>) => void) | undefined;
 };
 /** A running frame: how to take its place, and whether its widget is in view now. */
 type Running = { release: (inView: boolean) => void; inView: () => boolean };
@@ -127,10 +141,75 @@ function rememberHeight(scope: string, value: number) {
   if (heights.size > MAX_HEIGHTS) heights.delete(heights.keys().next().value!);
 }
 
+const NOOP_STATIC = () => {};
+
+const StaticDeclarativeUiWidget = memo(function StaticDeclarativeUiWidget({
+  answers,
+  payload,
+  size = "chat",
+  themed,
+}: {
+  answers?: Readonly<Record<string, unknown>> | undefined;
+  payload: CirPayload | DeclarativeUiPayload;
+  size?: ViewSize | undefined;
+  themed?: boolean | undefined;
+}) {
+  const locale = useCommaLocale();
+  const savedStateJson = useMemo(
+    () => (answers ? JSON.stringify(answers) : null),
+    [answers]
+  );
+  return (
+    <div
+      className={cx(
+        "comma-chat-widget relative",
+        isTileSize(size) && "flex min-h-0 flex-1 flex-col"
+      )}
+      data-testid="dynamic-ui-widget"
+    >
+      <DeclarativeUiView
+        locale={locale}
+        onError={NOOP_STATIC}
+        onOpenLink={NOOP_STATIC}
+        onRequest={NOOP_STATIC}
+        onSaveState={NOOP_STATIC}
+        payload={payload}
+        savedStateJson={savedStateJson}
+        size={size}
+        themed={themed}
+        timeZone={viewerTimeZone()}
+      />
+    </div>
+  );
+});
+
+const isNativeDynamicUiPayload = (payload: unknown) =>
+  isCirPayload(payload) || isDeclarativeViewPayload(payload);
+
 export function DynamicUiWidget(props: Props) {
   // A widget above this client's runtime level shows as its summary (level.ts).
-  if (!supportsDynamicUiWidgets() || !showsDynamicUiVersion(props.part.version))
-    return <span>{props.part.summary}</span>;
+  // A view the host holds that needs no frame is drawn by every client.
+  const drawn =
+    supportsDynamicUiWidgets() ||
+    isNativeDynamicUiPayload(props.content) ||
+    props.part.version === CIR_VERSION;
+  const versionOk =
+    showsDynamicUiVersion(props.part.version) ||
+    (props.part.version === CIR_VERSION &&
+      (props.content === undefined || isCirPayload(props.content)));
+  if (!drawn || !versionOk) return <span>{props.part.summary}</span>;
+  // Static read-only declarative payloads (e.g. chat widget reply thumbnails) bypass
+  // NativeDynamicUiWidget's dual IntersectionObserver, visibilitychange, and presence hooks.
+  if (!props.live && isNativeDynamicUiPayload(props.content)) {
+    return (
+      <StaticDeclarativeUiWidget
+        answers={props.answers}
+        payload={props.content}
+        size={props.size}
+        themed={props.themed}
+      />
+    );
+  }
   return <NativeDynamicUiWidget {...props} />;
 }
 
@@ -141,8 +220,12 @@ function NativeDynamicUiWidget({
   workspaceId,
   size = "chat",
   onExpand,
+  onPrompt,
   themed,
   stateId = part.contentId,
+  content,
+  answers,
+  onAnswers,
 }: Props) {
   const messages = useCommaMessages();
   const locale = useCommaLocale();
@@ -207,7 +290,7 @@ function NativeDynamicUiWidget({
   // read.
   const reading = live && !!user;
   const { value: load, error: loadError } = useTopic(
-    reading
+    reading && content === undefined
       ? {
           topic: "dynamicUi",
           group: groupId,
@@ -218,7 +301,7 @@ function NativeDynamicUiWidget({
         }
       : null
   );
-  const loaded = load?.status === "ready" ? load.ui : undefined;
+  const loaded = content ?? (load?.status === "ready" ? load.ui : undefined);
   // A widget written anew shows its last version until the next one is here.
   const lastShown = useRef<{ key: string | undefined; ui: typeof loaded }>(undefined);
   if (loaded) lastShown.current = { key: stateKey, ui: loaded };
@@ -229,19 +312,26 @@ function NativeDynamicUiWidget({
     lastShown.current?.key === stateKey
       ? lastShown.current?.ui
       : undefined);
-  // What this widget saved before, as the core keeps it for the account: every
-  // window that shows the widget sees a save at once.
+  // Mounted Home Widgets use Core `records` (`answers` / `onAnswers`) as their
+  // single source of truth so stale device-local `dynamicUiState` never shadows
+  // remote or Agent updates. Unpinned chat message cards keep using `dynamicUiState`.
+  const usesHomeRecords = onAnswers !== undefined;
   const { value: saved, error: savedError } = useTopic(
-    reading && stateKey ? { topic: "dynamicUiState", key: stateKey } : null
+    !usesHomeRecords && reading && stateKey
+      ? { topic: "dynamicUiState", key: stateKey }
+      : null
   );
-  const resolvedSaved =
-    saved ?? (savedError ? { state: null, cards: null } : undefined);
+  const answered = useMemo(() => (answers ? JSON.stringify(answers) : null), [answers]);
+  const kept = saved ?? (savedError ? { state: null, cards: null } : undefined);
+  const resolvedSaved = usesHomeRecords
+    ? { state: answered, cards: null }
+    : kept && { ...kept, state: kept.state ?? answered };
   const savedRef = useRef(resolvedSaved);
   savedRef.current = resolvedSaved;
   const call = useCall();
   const save = useRef<(kind: "state" | "cards", value: unknown) => void>(() => {});
   save.current = (kind, value) => {
-    if (!stateKey) return;
+    if (!usesHomeRecords && !stateKey) return;
     let text: string;
     try {
       text = JSON.stringify(value);
@@ -251,6 +341,18 @@ function NativeDynamicUiWidget({
       return;
     }
     if (kind === "cards") ownCards.current = text;
+    if (usesHomeRecords) {
+      if (
+        kind === "state" &&
+        value &&
+        typeof value === "object" &&
+        !Array.isArray(value)
+      ) {
+        onAnswers?.(value as Record<string, unknown>);
+      }
+      return;
+    }
+    if (!stateKey) return;
     void call("dynamicUiState.save", { key: stateKey, kind, text }).catch(() =>
       setError({ kind: "display", reason: "UI state could not be saved" })
     );
@@ -271,7 +373,7 @@ function NativeDynamicUiWidget({
   useEffect(() => {
     if (failureKind) captureCommaWidgetFailure(failureKind, failureReason ?? "");
   }, [failureKind, failureReason]);
-  const nativeDeclarative = isDeclarativeViewPayload(payload) && !failure;
+  const nativeDeclarative = isNativeDynamicUiPayload(payload) && !failure;
   // A view keyed to saved state waits for it, so its first frame is the kept state and a
   // late restore never overwrites what the user just changed.
   const declarativeReady =
@@ -699,7 +801,7 @@ function NativeDynamicUiWidget({
 
   // A save on any window reaches the running widget: its own state always (the
   // widget settles on what was kept), its cards' progress unless this copy saved it.
-  const savedState = saved?.state;
+  const savedState = resolvedSaved?.state;
   const savedCards = saved?.cards;
   useEffect(() => {
     if (!savedState) return;
@@ -725,6 +827,9 @@ function NativeDynamicUiWidget({
       part.messageId
     );
 
+  if (payload !== undefined && part.version === CIR_VERSION && !isCirPayload(payload)) {
+    return <span>{part.summary}</span>;
+  }
   return (
     <div
       ref={ref}
@@ -740,7 +845,7 @@ function NativeDynamicUiWidget({
             : undefined,
       }}
     >
-      {declarativeReady && isDeclarativeViewPayload(payload) ? (
+      {declarativeReady && isNativeDynamicUiPayload(payload) ? (
         <DeclarativeUiView
           key={`${stateKey}:${attempt}`}
           payload={payload}
@@ -749,7 +854,7 @@ function NativeDynamicUiWidget({
           locale={locale}
           timeZone={viewerTimeZone()}
           onSaveState={(next) => save.current("state", next)}
-          onRequest={size === "chat" || !draft ? setProposal : addToChat}
+          onRequest={onPrompt ?? (size === "chat" || !draft ? setProposal : addToChat)}
           onExpand={onExpand}
           themed={themed}
           onOpenLink={(url) => openLinkRef.current?.(url)}

@@ -1577,6 +1577,48 @@ defmodule BillingCommerce.TeamWorkspacePool do
     end
   end
 
+  @doc """
+  Reconciles the windows of `grant_ids` after a media job released its holds on
+  them. `reconcile_window_entitlements!/6` marked those grants: it counted the
+  holds as spent (inactive grants) or could not trim them (active grants).
+  The caller owns the pool's account lock and projects the balance.
+  """
+  def reconcile_released_holds!(repo, pool_id, grant_ids, event_id, %DateTime{} = now) do
+    rows =
+      Ecto.Adapters.SQL.query!(
+        repo,
+        """
+        SELECT a.id, a.org_id, a.provider, a.grant_id, a.delta_credits, a.status,
+               w.id, w.period_start, w.period_end
+        FROM team_workspace_pool_allocations a
+        JOIN team_workspace_pool_windows w ON w.id = a.window_id
+        WHERE a.pool_billing_account_id = $1 AND a.grant_id = ANY($2::text[])
+        ORDER BY a.id ASC
+        FOR UPDATE OF a
+        """,
+        [pool_id, grant_ids]
+      ).rows
+
+    for [id, org_id, provider, grant_id, delta, "active", window_id, w_start, w_end] <- rows do
+      alloc = %{id: id, provider: provider, grant_id: grant_id, delta_credits: to_int(delta)}
+      window = %{id: window_id, period_start: w_start, period_end: w_end}
+      delta = trim_to_window!(repo, org_id, pool_id, alloc, window, now, event_id)
+
+      Ecto.Adapters.SQL.query!(
+        repo,
+        "UPDATE team_workspace_pool_allocations SET delta_credits = $2, updated_at = now() WHERE id = $1",
+        [id, delta]
+      )
+    end
+
+    rows
+    |> Enum.map(fn row -> {Enum.at(row, 1), Enum.at(row, 6)} end)
+    |> Enum.uniq()
+    |> Enum.each(fn {org_id, window_id} ->
+      reconcile_window_entitlements!(repo, org_id, pool_id, window_id, now, event_id)
+    end)
+  end
+
   @doc false
   defdelegate recompute_pool_balance!(repo, pool_id, now), to: TeamWorkspacePools
 
@@ -2178,6 +2220,19 @@ defmodule BillingCommerce.TeamWorkspacePool do
       {window_consumed, active_remaining, planned_total} =
         window_paid_accounting(repo, pool_id, window_id, nil)
 
+      # The end of a media job changes what is counted here.
+      Ecto.Adapters.SQL.query!(
+        repo,
+        """
+        UPDATE credit_grants g
+        SET metadata = COALESCE(g.metadata, '{}'::jsonb) || '{"reconcile_on_release": true}'::jsonb
+        FROM team_workspace_pool_allocations a
+        WHERE a.window_id = $1 AND a.provider <> 'manual'
+          AND g.id = a.grant_id AND g.billing_account_id = $2 AND g.held_credits > 0
+        """,
+        [window_id, pool_id]
+      )
+
       target_remaining = max(entitled - window_consumed, 0)
       shortfall = max(target_remaining - (active_remaining + planned_total), 0)
 
@@ -2333,24 +2388,10 @@ defmodule BillingCommerce.TeamWorkspacePool do
     # Cap the restored allocation so total paid allocations on this window
     # never exceed the window's true `entitled` credits (e.g. if a sibling base
     # payment was topped up while this payment was in dispute).
-    {capped_delta, trim_amount} =
-      compute_restore_cap(repo, org_id, alloc, window)
+    capped_delta = trim_to_window!(repo, org_id, pool_id, alloc, window, now, event_id)
 
     cond do
       is_binary(alloc.grant_id) ->
-        if trim_amount > 0 do
-          trim_restored_pool_grant!(
-            repo,
-            pool_id,
-            alloc.grant_id,
-            alloc.id,
-            trim_amount,
-            capped_delta,
-            now,
-            event_id
-          )
-        end
-
         [[_remaining, expires_at, g_status]] =
           Ecto.Adapters.SQL.query!(
             repo,
@@ -2474,6 +2515,29 @@ defmodule BillingCommerce.TeamWorkspacePool do
     end
   end
 
+  # Returns the allocation's credits after the trim.
+  defp trim_to_window!(repo, org_id, pool_id, alloc, window, now, event_id) do
+    case compute_restore_cap(repo, org_id, alloc, window) do
+      {capped_delta, 0} ->
+        capped_delta
+
+      {capped_delta, trim_amount} ->
+        trimmed =
+          trim_restored_pool_grant!(
+            repo,
+            pool_id,
+            alloc.grant_id,
+            alloc.id,
+            trim_amount,
+            capped_delta,
+            now,
+            event_id
+          )
+
+        max(alloc.delta_credits - trimmed, 0)
+    end
+  end
+
   defp compute_restore_cap(_repo, _org_id, %{provider: "manual", delta_credits: delta}, _window),
     do: {delta, 0}
 
@@ -2535,7 +2599,9 @@ defmodule BillingCommerce.TeamWorkspacePool do
   defp window_paid_accounting(repo, pool_id, window_id, exclude_alloc_id) do
     # `original_credits - remaining_credits` on every non-manual pool grant
     # equals exact member-debited consumption (topups/trims/revokes adjust
-    # `original_credits` symmetrically with `remaining_credits`).
+    # `original_credits` symmetrically with `remaining_credits`). Credits that a
+    # media job holds on an inactive grant count as consumed: the job still pays
+    # from it. On an active grant they are part of what remains.
     [[consumed_raw, active_rem_raw, planned_raw]] =
       Ecto.Adapters.SQL.query!(
         repo,
@@ -2544,6 +2610,12 @@ defmodule BillingCommerce.TeamWorkspacePool do
           COALESCE(SUM(
             CASE WHEN g.id IS NOT NULL
               THEN GREATEST(g.original_credits - g.remaining_credits, 0)
+              ELSE 0
+            END
+            + CASE WHEN ($3::text IS NULL OR a.id <> $3)
+                    AND g.id IS NOT NULL
+                    AND NOT (a.status = 'active' AND g.status = 'active')
+              THEN g.held_credits
               ELSE 0
             END
           ), 0)::bigint AS consumed_credits,
@@ -2601,15 +2673,19 @@ defmodule BillingCommerce.TeamWorkspacePool do
         [pool_id, idem_key]
       ).rows != []
 
-    unless already_applied? do
-      [[orig, rem]] =
+    if already_applied? do
+      0
+    else
+      [[orig, rem, held]] =
         Ecto.Adapters.SQL.query!(
           repo,
-          "SELECT original_credits, remaining_credits FROM credit_grants WHERE id = $1 AND billing_account_id = $2 FOR UPDATE",
+          "SELECT original_credits, remaining_credits, held_credits FROM credit_grants WHERE id = $1 AND billing_account_id = $2 FOR UPDATE",
           [grant_id, pool_id]
         ).rows
 
-      actual_trim = min(trim_amount, to_int(rem))
+      # Credits held for a media job stay with it until it ends
+      # (`reconcile_released_holds!/5`).
+      actual_trim = min(trim_amount, to_int(rem) - to_int(held))
       new_orig = max(to_int(orig) - actual_trim, 0)
       new_rem = max(to_int(rem) - actual_trim, 0)
 
@@ -2648,9 +2724,9 @@ defmodule BillingCommerce.TeamWorkspacePool do
         """,
         [grant_id, pool_id, new_orig, new_rem]
       )
-    end
 
-    :ok
+      actual_trim
+    end
   end
 
   defp revoke_pool_grant!(repo, pool_id, grant_id, original_credits, event_id) do
@@ -2732,6 +2808,7 @@ defmodule BillingCommerce.TeamWorkspacePool do
         repo: repo,
         billing_account_id: pool_id,
         credits: credits,
+        policy_snapshot: seat_grant_policy(repo, provider, cycle_id),
         valid_from: window.period_start,
         expires_at: window.period_end,
         source_type:
@@ -2748,6 +2825,30 @@ defmodule BillingCommerce.TeamWorkspacePool do
 
     grant
   end
+
+  defp seat_grant_policy(repo, "stripe", cycle_id) when is_binary(cycle_id) do
+    case Ecto.Adapters.SQL.query!(
+           repo,
+           """
+           SELECT v.usage_policy, v.credit_multipliers_override FROM billing_subscription_cycles c
+           JOIN billing_subscriptions s ON s.id = c.subscription_id
+           JOIN billing_package_versions v ON v.package_code = s.package_code
+             AND v.version = s.package_version
+           WHERE c.id = $1 AND v.package_code = 'bridge_team_workspace_seat'
+           """,
+           [cycle_id]
+         ).rows do
+      [[policy, override]] ->
+        %{usage_policy: policy, credit_multipliers_override: override}
+        |> BillingCommerce.PackageCatalog.effective_usage_policy()
+        |> BillingCore.Entitlements.Policy.normalize!()
+
+      [] ->
+        nil
+    end
+  end
+
+  defp seat_grant_policy(_repo, _provider, _cycle_id), do: nil
 
   # Reuse all existing windows intersecting `[cycle_start, cycle_end)` and only
   # slice uncovered sub-intervals so overlapping manual/refunded/repurchased

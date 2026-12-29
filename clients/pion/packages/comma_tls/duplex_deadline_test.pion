@@ -1,0 +1,84 @@
+// A raw peer works even on Schannel, which has no TLS listener. Send just part
+// of a TLS handshake record: every read progresses, but the record never ends.
+fn stalled_tls(w : World, drip : Bool, cancel : Bool) -> Unit {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, listener)
+  let fd = tcp_connect(w, "127.0.0.1", port)
+  let peer = tcp_accept(w, listener)
+  let intr = Interrupt::new()
+  debug_assert(fd >= 0 && peer >= 0 && intr.attach(fd), "loopback")
+  let ended : Channel[Int] = Channel::new(1)
+  let pieces = AtomicInt::new(0)
+  let mut why = ""
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      debug_assert(plain_readable(peer, 2000) && tcp_read(w, peer, 8192).length() > 0, "ClientHello")
+      if cancel {
+        intr.fire()
+      }
+      // A 512-byte record, delivered a byte at a time, well inside the
+      // per-read timeout. Bound the fixture too, in case the guard is lost.
+      for b in [22, 3, 3, 2, 0, 2, 0, 1, 252, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
+        if ended.recv_timeout(70L) is Ok(Some(_)) { break }
+        if drip {
+          let one = Bytes::new(1)
+          one[0] = b.to_byte()
+          if tcp_write(w, peer, one.to_string()) < 0 { break }
+          let _ = pieces.fetch_add(1)
+        }
+      }
+      tcp_close(w, peer)
+    })
+    if duplex_tls_supported() {
+      why = match duplex_wrap_tls(w, fd, "localhost", 400, intr, DuplexWaker::new()) {
+        Ok(c) => { c.close(); "connected" }
+        Err(e) => e
+      }
+    } else {
+      // On Apple the same native guard interrupts Network.framework's fd relay.
+      let dl = SockDeadline::arm(fd, 400)
+      why = match secure_over_with_deadline(w, fd, "localhost", intr, dl) {
+        Ok(c) => { let _ = dl.disarm(); secure_close(w, c); "connected" }
+        Err("websocket tls handshake timeout") => "handshake_timeout"
+        Err(e) => e
+      }
+    }
+    ended.send(1)
+  })
+  let expected = if cancel { "cancelled" } else { "handshake_timeout" }
+  debug_assert(why == expected, "\{expected}: \{why}")
+  debug_assert(!drip || (pieces.load() >= 2 && pieces.load() < 20), "the budget must end a dripping handshake")
+
+  // Force immediate descriptor reuse on POSIX. On Windows handle numbers need
+  // not repeat, but neither a late cancel nor the old timer may end this pair.
+  let next = tcp_connect(w, "127.0.0.1", port)
+  let other = tcp_accept(w, listener)
+  debug_assert(secure_backend().contains("Schannel") || next == fd || other == fd, "reuse fd \{fd}: \{next}, \{other}")
+  intr.fire()
+  debug_assert(!plain_readable(next, if cancel { 500 } else { 20 }), "old guard still armed")
+  let _ = tcp_write(w, other, "again")
+  debug_assert(plain_readable(next, 1000) && tcp_read(w, next, 16) == "again", "next connection")
+  for sock in [next, other, listener] { tcp_close(w, sock) }
+}
+
+test "voice TLS deadline: short reads cannot restart the handshake budget" (w : World) {
+  stalled_tls(w, true, false)
+
+  // An expired absolute deadline wins before any platform TLS call, even
+  // with a longer relative timeout. The peer must see EOF, no ClientHello.
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  let fd = tcp_connect(w, "127.0.0.1", tcp_local_port(w, listener))
+  let peer = tcp_accept(w, listener)
+  tcp_close(w, listener)
+  let intr = Interrupt::new()
+  debug_assert(fd >= 0 && peer >= 0 && intr.attach(fd), "loopback")
+  let result = duplex_wrap_tls(w, fd, "localhost", 5000, intr, DuplexWaker::new(), deadline_us=1L)
+  debug_assert(result is Err("handshake_timeout"), "expired before TLS")
+  debug_assert(plain_readable(peer, 1000) && tcp_read(w, peer, 1) == "", "no late ClientHello")
+  tcp_close(w, peer)
+}
+
+test "voice TLS deadline: silence and cancellation leave the next socket usable" (w : World) {
+  stalled_tls(w, false, false)
+  stalled_tls(w, false, true)
+}

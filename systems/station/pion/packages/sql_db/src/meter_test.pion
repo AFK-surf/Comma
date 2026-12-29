@@ -1,0 +1,71 @@
+// Unit tests for `meter_snapshot_from_json` (`meter.pion`).
+
+test "meter_snapshot_from_json keeps step order, aligns misses, and ranks top_by_ms across all entries" {
+  let json =
+  "{\"entries\":[" +
+  "{\"fp\":\"0000000000000001\",\"steps\":900,\"calls\":3,\"us\":2000,\"misses\":1,\"text\":\"SELECT hot\"}," +
+  "{\"fp\":\"0000000000000002\",\"steps\":500,\"calls\":2,\"us\":50000,\"misses\":12,\"text\":\"SELECT tie_a\"}," +
+  "{\"fp\":\"0000000000000003\",\"steps\":500,\"calls\":1,\"us\":50000,\"misses\":40,\"text\":\"SELECT tie_b\"}," +
+  "{\"fp\":\"0000000000000004\",\"steps\":300,\"calls\":1,\"us\":50000,\"misses\":99,\"text\":\"SELECT tie_low_steps\"}," +
+  "{\"fp\":\"0000000000000005\",\"steps\":10,\"calls\":1,\"us\":180000,\"misses\":750,\"text\":\"SELECT cold_read\"}," +
+  "{\"fp\":\"0000000000000006\",\"steps\":5,\"calls\":1,\"us\":1000,\"text\":\"SELECT no_misses_field\"}" +
+  "]}"
+
+  let snap = meter_snapshot_from_json(json, most=3)
+  expect(snap.top_by_steps.length() == 3, "top_by_steps capped at most")
+  expect(snap.top_by_steps[0] == "0000000000000001 900st×3 2ms SELECT hot", "legacy line 0: " + snap.top_by_steps[0])
+  expect(snap.top_by_steps[1] == "0000000000000002 500st×2 50ms SELECT tie_a", "legacy line 1: " + snap.top_by_steps[1])
+  expect(snap.top_by_steps[2] == "0000000000000003 500st×1 50ms SELECT tie_b", "legacy line 2: " + snap.top_by_steps[2])
+
+  expect(snap.top_by_steps_misses.length() == 3, "misses aligned length")
+  expect(snap.top_by_steps_misses[0] == 1L, "misses 0")
+  expect(snap.top_by_steps_misses[1] == 12L, "misses 1")
+  expect(snap.top_by_steps_misses[2] == 40L, "misses 2")
+
+  // Entry 5 (steps=10, outside top 3 by steps) must lead top_by_ms; tie at 50000us breaks by steps desc then fp asc.
+  expect(snap.top_by_ms.length() == 3, "top_by_ms capped at most")
+  expect(snap.top_by_ms[0] == "0000000000000005 10st×1 180ms 750miss SELECT cold_read", "ms 0: " + snap.top_by_ms[0])
+  expect(snap.top_by_ms[1] == "0000000000000002 500st×2 50ms 12miss SELECT tie_a", "ms 1: " + snap.top_by_ms[1])
+  expect(snap.top_by_ms[2] == "0000000000000003 500st×1 50ms 40miss SELECT tie_b", "ms 2: " + snap.top_by_ms[2])
+
+  // Check full list defaults missing misses to 0 and ranks 50000us/300st below 50000us/500st.
+  let full = meter_snapshot_from_json(json, most=8)
+  expect(full.top_by_steps.length() == 6, "full steps length")
+  expect(full.top_by_steps_misses[5] == 0L, "missing misses defaults to 0")
+  expect(full.top_by_ms[3] == "0000000000000004 300st×1 50ms 99miss SELECT tie_low_steps", "ms 3: " + full.top_by_ms[3])
+  expect(full.top_by_ms[5] == "0000000000000006 5st×1 1ms 0miss SELECT no_misses_field", "ms 5: " + full.top_by_ms[5])
+}
+
+test "meter_snapshot_from_json handles fp tie-break, empty entries, invalid json, and non-positive most" {
+  let tie_fp =
+  "{\"entries\":[" +
+  "{\"fp\":\"000000000000000b\",\"steps\":100,\"calls\":1,\"us\":9000,\"misses\":3,\"text\":\"SELECT b\"}," +
+  "{\"fp\":\"000000000000000a\",\"steps\":100,\"calls\":1,\"us\":9000,\"misses\":2,\"text\":\"SELECT a\"}" +
+  "]}"
+  let s = meter_snapshot_from_json(tie_fp, most=8)
+  expect(s.top_by_ms.length() == 2, "tie len")
+  expect(s.top_by_ms[0] == "000000000000000a 100st×1 9ms 2miss SELECT a", "fp asc 0")
+  expect(s.top_by_ms[1] == "000000000000000b 100st×1 9ms 3miss SELECT b", "fp asc 1")
+
+  let empty = meter_snapshot_from_json("{\"entries\":[]}", most=8)
+  expect(empty.top_by_steps.length() == 0 && empty.top_by_steps_misses.length() == 0 && empty.top_by_ms.length() == 0, "empty")
+
+  let bad = meter_snapshot_from_json("{not-json", most=8)
+  expect(bad.top_by_steps.length() == 0 && bad.top_by_steps_misses.length() == 0 && bad.top_by_ms.length() == 0, "invalid json")
+
+  let zero = meter_snapshot_from_json(tie_fp, most=0)
+  expect(zero.top_by_steps.length() == 0 && zero.top_by_steps_misses.length() == 0 && zero.top_by_ms.length() == 0, "most=0")
+
+  let neg = meter_snapshot_from_json(tie_fp, most=-1)
+  expect(neg.top_by_steps.length() == 0 && neg.top_by_steps_misses.length() == 0 && neg.top_by_ms.length() == 0, "most=-1")
+}
+
+test "meter_snapshot_from_json preserves Int64 misses beyond double safe integer range" {
+  let json =
+  "{\"entries\":[" +
+  "{\"fp\":\"00000000000000ff\",\"steps\":10,\"calls\":1,\"us\":1000,\"misses\":9007199254740993,\"text\":\"SELECT big\"}" +
+  "]}"
+  let snap = meter_snapshot_from_json(json, most=8)
+  expect(snap.top_by_steps_misses[0] == 9007199254740993L, "exact int64 misses")
+  expect(snap.top_by_ms[0] == "00000000000000ff 10st×1 1ms 9007199254740993miss SELECT big", "exact int64 miss line")
+}

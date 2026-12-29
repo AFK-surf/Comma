@@ -1,0 +1,86 @@
+// The bridge from Velopack to Invar's updater on Windows. A Velopack install already runs from `<root>\current\<exe>`,
+// the shape of Invar's fixed layout: what is missing is the empty file by which an installer says that `lkg` and
+// `staged` beside it are the updater's to delete (Invar's win_update.h UPDATE_FIXED_MARK). This build writes it at its
+// start. Invar's updater then takes the next build from the signed feed, trial and rollback included. Velopack stays
+// the way back: while the signed feed has no manifest (404), checks go through the Velopack feed as before.
+
+///|
+/// Invar's fixed-layout mark, an empty plain file in the install's root.
+pub let FIXED_LAYOUT_MARK : String = ".updater-fixed-layout"
+
+///|
+/// Invar's update helper in the program's folder (package-win.ps1 builds it from Invar's `packages/updater_cli`; the
+/// host finds it as `*-updater.exe`).
+pub let UPDATE_HELPER_NAME : String = "invar-updater.exe"
+
+#derive(Eq)
+enum LayoutStep {
+  LayoutMarked
+  LayoutToMark
+  LayoutRefused(String)
+}
+
+fn is_plain_file(kind : String) -> Bool {
+  kind.starts_with("file:")
+}
+
+// (by what is there, as `ls_fs_kind` says it: nothing is marked where `lkg` or `staged` could be someone else's, and what
+// cannot be told is not taken for absent)
+fn layout_step(install : VeloInstall, mark : String, lkg : String, staged : String) -> LayoutStep {
+  if ascii_lower(install.current) != ascii_lower(install.root + "\\current") {
+    return LayoutStep::LayoutRefused("the program does not run from " + install.root + "\\current")
+  }
+  if is_plain_file(mark) {
+    return LayoutStep::LayoutMarked
+  }
+  if mark != "none" {
+    return LayoutStep::LayoutRefused(FIXED_LAYOUT_MARK + " is not a plain file (" + mark + ")")
+  }
+  if lkg != "none" || staged != "none" {
+    return LayoutStep::LayoutRefused("lkg (" + lkg + ") or staged (" + staged + ") was there before the mark")
+  }
+  LayoutStep::LayoutToMark
+}
+
+fn mark_layout_with(install : VeloInstall, kind_of : (String) -> String, write : (String) -> Bool) -> Result[Unit, String] {
+  let mark = install.root + "\\" + FIXED_LAYOUT_MARK
+  match layout_step(install, kind_of(mark), kind_of(install.root + "\\lkg"), kind_of(install.root + "\\staged")) {
+    LayoutStep::LayoutMarked => Ok(())
+    LayoutStep::LayoutRefused(e) => Err(e)
+    LayoutStep::LayoutToMark =>
+    if write(mark) && is_plain_file(kind_of(mark)) {
+      Ok(())
+    } else {
+      Err("cannot write " + mark)
+    }
+  }
+}
+
+///|
+/// Mark a Velopack install as Invar's fixed layout: once, by an atomic write (a temporary file renamed into place).
+/// Ok when the mark stands.
+pub fn mark_fixed_layout(install : VeloInstall) -> Result[Unit, String] {
+  mark_layout_with(install, ls_fs_kind, fn(path : String) { fs_write_atomic(path, "", mode_0600=false) })
+}
+
+///|
+/// The signed feed an inheriting Windows build takes its next build from, or why it stays with Velopack: a pinned key,
+/// a feed, the helper beside the program and the mark in the install's root. Nothing is written until the rest is there.
+pub fn unified_feed(info : BuildInfo, install : VeloInstall) -> Result[String, String] {
+  unified_feed_with(info, install, ls_fs_kind(install.current + "\\" + UPDATE_HELPER_NAME), fn() { mark_fixed_layout(install) })
+}
+
+fn unified_feed_with(info : BuildInfo, install : VeloInstall, helper : String, mark : () -> Result[Unit, String]) -> Result[String, String] {
+  if info.update_keys.pinned().length() == 0 {
+    return Err("this build pins no update key")
+  }
+  let feed = default_feed(info, DesktopOs::Windows)
+  if feed == "" {
+    return Err("this build has no update feed")
+  }
+  if !is_plain_file(helper) {
+    return Err(install.current + "\\" + UPDATE_HELPER_NAME + " is missing")
+  }
+  mark()?
+  Ok(feed)
+}

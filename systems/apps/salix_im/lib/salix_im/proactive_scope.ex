@@ -270,6 +270,23 @@ defmodule SalixIM.ProactiveScope do
 
   def key_from_entry(_), do: nil
 
+  def delivery_keys(
+        %{"read" => %{"tool" => "web.read_pages", "arguments" => %{"urls" => urls}}} = entry
+      )
+      when is_list(urls) and length(urls) in 1..3 do
+    keys =
+      for url <- urls,
+          is_binary(url),
+          url = String.trim(url),
+          key <- [key_from_entry(%{"source_url" => url}), key_from_url(url)],
+          is_binary(key),
+          do: key
+
+    Enum.uniq(List.wrap(key_from_entry(entry)) ++ keys)
+  end
+
+  def delivery_keys(entry), do: List.wrap(key_from_entry(entry))
+
   @doc """
   Extracts a `site_host:<host>` key for supported web document workspaces
   (`notion.so`, `docs.google.com`, `drive.google.com`, and Feishu/Lark document paths).

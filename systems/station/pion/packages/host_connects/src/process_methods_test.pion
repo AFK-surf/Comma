@@ -1,0 +1,584 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+
+fn test_shell_program(w : World) -> String {
+  let env = build_exec_env(w, None)
+  match resolve_exec_shell_argv(w, "sh", "true", env) {
+    Ok(argv) => argv[0]
+    Err(e) => panic("resolve test shell failed: " + e)
+  }
+}
+
+fn json_expect_str(v : json::JsonValue, key : String) -> String {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JStr(s)) => s
+    other => panic("expected string for " + key + ", got: " + host_runtime::stringify_ecma_json(v))
+  }
+}
+
+fn json_expect_int(v : json::JsonValue, key : String) -> Int64 {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JInt(n)) => n
+    _ => panic("expected int for " + key + ", got: " + host_runtime::stringify_ecma_json(v))
+  }
+}
+
+fn json_expect_bool(v : json::JsonValue, key : String) -> Bool {
+  match json_get_field(v, key) {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => panic("expected bool for " + key + ", got: " + host_runtime::stringify_ecma_json(v))
+  }
+}
+
+test "S4b: helpers (base36, signal formatting, UTF-16LE, base env allowlist)" {
+  assert(int64_to_base36(0L) == "0", "base36 0")
+  assert(int64_to_base36(35L) == "z", "base36 35")
+  assert(int64_to_base36(36L) == "10", "base36 36")
+  assert(int64_to_base36(1700000000000L) == "loyw3v28", "base36 epoch ms: " + int64_to_base36(1700000000000L))
+
+  assert(format_signal_error(9) == "signal: killed", "SIGKILL wording")
+  assert(format_signal_error(2) == "signal: interrupt", "SIGINT wording")
+  assert(format_signal_error(15) == "signal: SIGTERM", "SIGTERM wording")
+
+  let u16 = utf8_to_utf16le("AB")
+  assert(u16.length() == 4, "utf16le length")
+  assert(u16[0].to_int() == 65 && u16[1].to_int() == 0 && u16[2].to_int() == 66 && u16[3].to_int() == 0, "utf16le bytes")
+
+  assert(is_process_start_base_env("PATH"), "PATH allowed")
+  assert(is_process_start_base_env("Path"), "Path allowed CI")
+  assert(is_process_start_base_env("SystemRoot"), "SystemRoot allowed")
+  assert(is_process_start_base_env("COMSPEC"), "COMSPEC allowed")
+  assert(!is_process_start_base_env("SECRET_TOKEN_XYZ"), "arbitrary secret excluded")
+
+  assert(
+    windows_taskkill_path_from_sysroot("C:\\Windows") == "C:\\Windows\\System32\\taskkill.exe",
+    "windows taskkill path from sysroot",
+  )
+  assert(
+    windows_taskkill_path_from_sysroot("D:\\WinDir") == "D:\\WinDir\\System32\\taskkill.exe",
+    "windows taskkill path from custom drive sysroot",
+  )
+  assert(
+    windows_taskkill_path_from_sysroot("") == "C:\\Windows\\System32\\taskkill.exe",
+    "windows taskkill path fallback",
+  )
+}
+
+test "S4b: ProcessOutputRing wraparound and IEEE-754 Double offset bounds" {
+  let ring = process_output_ring_new()
+  ring.append("hello\nworld\n".to_bytes())
+
+  let r0 = ring.read(0.0, 65536.0, 0.0)
+  assert(r0.data == "hello\nworld\n" && r0.offset == 0L && r0.next_offset == 12L && !r0.truncated, "full read")
+
+  let r_slice = ring.read(6.0, 3.0, 0.0)
+  assert(r_slice.data == "wor" && r_slice.offset == 6L && r_slice.next_offset == 9L && !r_slice.truncated, "slice read")
+
+  let r_tail = ring.read(0.0, 65536.0, 6.0)
+  assert(r_tail.data == "world\n" && r_tail.offset == 6L && r_tail.next_offset == 12L && !r_tail.truncated, "tail_bytes read")
+
+  // IEEE-754 Double large/negative offsets must NEVER wrap through Int32!
+  let r_u32 = ring.read(4294967296.0, 65536.0, 0.0)
+  assert(r_u32.data == "" && r_u32.offset == 12L && r_u32.next_offset == 12L && !r_u32.truncated, "2^32 offset must clamp to EOF")
+
+  let r_huge = ring.read(1.0e20, 65536.0, 0.0)
+  assert(r_huge.data == "" && r_huge.offset == 12L && r_huge.next_offset == 12L && !r_huge.truncated, "1e20 offset must clamp to EOF")
+
+  let r_neg = ring.read(-5.0, 65536.0, 0.0)
+  assert(r_neg.data == "hello\nworld\n" && r_neg.offset == 0L && r_neg.next_offset == 12L && r_neg.truncated, "negative offset marks truncated")
+
+  let r_huge_max = ring.read(0.0, 4294967296.0, 0.0)
+  assert(r_huge_max.data == "hello\nworld\n" && r_huge_max.next_offset == 12L, "huge max_bytes")
+
+  // Ring buffer wrap past MAX_PROCESS_BYTES (2 MiB)
+  let big_ring = process_output_ring_new()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < 65536 {
+    sb.write_char('A')
+    i = i + 1
+  }
+  let block_64k = sb.to_string().to_bytes()
+  let mut k = 0
+  while k < 33 {
+    big_ring.append(block_64k)
+    k = k + 1
+  }
+  // Total appended = 33 * 65536 = 2162688; base_offset = 65536
+  let r_wrap = big_ring.read(0.0, 16.0, 0.0)
+  assert(r_wrap.offset == 65536L && r_wrap.next_offset == 65552L && r_wrap.truncated, "ring wrap must advance base_offset and set truncated")
+  let r_wrap_tail = big_ring.read(0.0, 65536.0, 8.0)
+  assert(r_wrap_tail.offset == 2162680L && r_wrap_tail.next_offset == 2162688L && !r_wrap_tail.truncated && r_wrap_tail.data == "AAAAAAAA", "tail_bytes after wrap")
+}
+
+test "S4b: execute_exec basic, env, working_dir, truncation, timeout, and errors" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4b-exec-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let sub = fs::join(tmp, "worksub")
+  match fs::create_dir_all(w, sub) {
+    Ok(()) => ()
+    Err(e) => panic("mkdir failed: " + e.to_string())
+  }
+
+  // Missing command & bad shell
+  match execute_exec(w, tmp, json::JsonValue::JObj([])) {
+    Err(e) => assert(e.contains("'command' is required"), "missing command err: " + e)
+    Ok(_) => panic("expected missing command error")
+  }
+  match execute_exec(
+    w,
+    tmp,
+    json::JsonValue::JObj([
+      json::field("command", json::JsonValue::JStr("echo hi")),
+      json::field("shell", json::JsonValue::JStr("zsh")),
+    ]),
+  ) {
+    Err(e) => assert(e.contains("'shell' is sh or powershell"), "bad shell err: " + e)
+    Ok(_) => panic("expected bad shell error")
+  }
+
+  // Basic stdout + stderr + env overlay + working_dir
+  let res = match execute_exec(
+    w,
+    tmp,
+    json::JsonValue::JObj([
+      json::field("command", json::JsonValue::JStr("printf 'out:%s' \"$S4B_V\"; printf 'err:%s' \"$(basename \"$(pwd)\")\" >&2")),
+      json::field("working_dir", json::JsonValue::JStr("worksub")),
+      json::field("env", json::JsonValue::JObj([json::field("S4B_V", json::JsonValue::JStr("ok42"))])),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("exec basic failed: " + e)
+  }
+  assert(json_expect_int(res, "exit_code") == 0L, "exit_code 0")
+  assert(json_expect_str(res, "stdout") == "out:ok42", "stdout mismatch")
+  assert(json_expect_str(res, "stderr") == "err:worksub", "stderr mismatch")
+  assert(!json_expect_bool(res, "truncated"), "not truncated")
+  assert(json_expect_str(res, "status") == "completed", "status completed")
+
+  // Non-zero exit code
+  let res_nz = match execute_exec(
+    w,
+    tmp,
+    json::JsonValue::JObj([json::field("command", json::JsonValue::JStr("exit 7"))]),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("exec nz failed: " + e)
+  }
+  assert(json_expect_int(res_nz, "exit_code") == 7L && json_expect_str(res_nz, "status") == "completed", "exit 7")
+
+  // Truncation at MAX_OUTPUT_BYTES (65536)
+  let res_trunc = match execute_exec(
+    w,
+    tmp,
+    json::JsonValue::JObj([
+      json::field(
+        "command",
+        json::JsonValue::JStr("i=0; chunk='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; while [ $i -lt 1100 ]; do printf '%s' \"$chunk\"; i=$((i+1)); done"),
+      ),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("exec trunc failed: " + e)
+  }
+  assert(json_expect_bool(res_trunc, "truncated"), "expected truncated=true")
+  assert(json_expect_str(res_trunc, "stdout").length() == MAX_OUTPUT_BYTES, "stdout capped at 65536")
+
+  // Timeout
+  let res_to = match execute_exec(
+    w,
+    tmp,
+    json::JsonValue::JObj([
+      json::field("command", json::JsonValue::JStr("sleep 10")),
+      json::field("timeout", json::JsonValue::JInt(1L)),
+    ]),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("exec timeout failed: " + e)
+  }
+  assert(json_expect_int(res_to, "exit_code") == -1L, "timeout exit_code -1")
+  assert(json_expect_str(res_to, "stdout") == "", "timeout stdout empty")
+  assert(json_expect_str(res_to, "stderr") == "timed out after 1s", "timeout stderr")
+  assert(!json_expect_bool(res_to, "truncated"), "timeout truncated false")
+  assert(json_expect_str(res_to, "status") == "timeout", "status timeout")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4b: managed process lifecycle, root_grants, write/tail/stop, scope downgrade kill, and cleanup" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4b-proc-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let granted = fs::join(tmp, "granted")
+  let other = fs::join(tmp, "other")
+  match fs::create_dir_all(w, granted) {
+    Ok(()) => ()
+    Err(e) => panic("mkdir granted failed: " + e.to_string())
+  }
+  match fs::create_dir_all(w, other) {
+    Ok(()) => ()
+    Err(e) => panic("mkdir other failed: " + e.to_string())
+  }
+
+  let sh = test_shell_program(w)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let stop = AtomicInt::new(0)
+  let table = process_table_new(stop)
+
+  // root_grants rejection outside granted dir
+  let r_out = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-out",
+    "process_start",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("outside")),
+      json::field("command", json::JsonValue::JStr(sh)),
+      json::field("args", json::JsonValue::JArr([json::JsonValue::JStr("-c"), json::JsonValue::JStr("echo no")])),
+      json::field("working_dir", json::JsonValue::JStr("other")),
+      json::field("enforce_root", json::JsonValue::JBool(true)),
+      json::field("root_grants", json::JsonValue::JArr([json::JsonValue::JStr("granted")])),
+    ]),
+  )
+  let j_out = host_runtime::encode_message_json(r_out.reply)
+  assert(j_out.contains("\"type\":\"error\"") && j_out.contains("outside root_grants"), "root_grants must refuse: " + j_out)
+
+  // Start interactive echo process inside granted dir
+  let r_start = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-start",
+    "process_start",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("echo-1")),
+      json::field("command", json::JsonValue::JStr(sh)),
+      json::field(
+        "args",
+        json::JsonValue::JArr([
+          json::JsonValue::JStr("-c"),
+          json::JsonValue::JStr("echo ready-line; echo err-line >&2; while IFS= read -r line; do echo \"got:$line\"; done"),
+        ]),
+      ),
+      json::field("working_dir", json::JsonValue::JStr("granted")),
+      json::field("enforce_root", json::JsonValue::JBool(true)),
+      json::field("root_grants", json::JsonValue::JArr([json::JsonValue::JStr("granted")])),
+    ]),
+  )
+  let j_start = host_runtime::encode_message_json(r_start.reply)
+  assert(j_start.contains("\"type\":\"response\"") && j_start.contains("\"status\":\"running\""), "start failed: " + j_start)
+
+  // Duplicate running rejected
+  let r_dup = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-dup",
+    "process_start",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("echo-1")),
+      json::field("command", json::JsonValue::JStr(sh)),
+      json::field("args", json::JsonValue::JArr([json::JsonValue::JStr("-c"), json::JsonValue::JStr("sleep 1")])),
+    ]),
+  )
+  assert(
+    host_runtime::encode_message_json(r_dup.reply).contains("is already running"),
+    "duplicate must fail",
+  )
+
+  // List contains echo-1
+  let r_list = dispatch_request_with_runtime(w, cfg, scope_state, table, stop, "p-list", "process_list", json::JsonValue::JObj([]))
+  let j_list = host_runtime::encode_message_json(r_list.reply)
+  assert(j_list.contains("\"process_name\":\"echo-1\"") && j_list.contains("\"status\":\"running\""), "list mismatch: " + j_list)
+
+  // Write stdin with append_newline
+  let r_wr = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-wr",
+    "process_write",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("echo-1")),
+      json::field("data", json::JsonValue::JStr("ping-s4b")),
+      json::field("append_newline", json::JsonValue::JBool(true)),
+    ]),
+  )
+  let j_wr = host_runtime::encode_message_json(r_wr.reply)
+  assert(j_wr.contains("\"bytes_written\":9"), "write bytes mismatch: " + j_wr)
+
+  // Tail stdout with wait_seconds until echoed
+  let mut combined = ""
+  let mut offset = 0L
+  let mut tries = 0
+  while tries < 6 && !combined.contains("got:ping-s4b") {
+    let r_t = dispatch_request_with_runtime(
+      w,
+      cfg,
+      scope_state,
+      table,
+      stop,
+      "p-tail",
+      "process_tail",
+      json::JsonValue::JObj([
+        json::field("process_name", json::JsonValue::JStr("echo-1")),
+        json::field("stream", json::JsonValue::JStr("stdout")),
+        json::field("from_offset", json::JsonValue::JInt(offset)),
+        json::field("wait_seconds", json::JsonValue::JInt(2L)),
+      ]),
+    )
+    let j_t = host_runtime::encode_message_json(r_t.reply)
+    let parsed = match json::parse(j_t) {
+      Ok(v) => v
+      Err(e) => panic("parse tail failed: " + e)
+    }
+    let res_obj = match json_get_field(parsed, "result") {
+      Some(v) => v
+      None => panic("missing tail result: " + j_t)
+    }
+    combined = combined + json_expect_str(res_obj, "data")
+    offset = json_expect_int(res_obj, "next_offset")
+    tries = tries + 1
+  }
+  assert(combined.contains("ready-line") && combined.contains("got:ping-s4b"), "tail missing expected lines: " + combined)
+
+  // Tail stderr
+  let r_err = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-err",
+    "process_tail",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("echo-1")),
+      json::field("stream", json::JsonValue::JStr("stderr")),
+      json::field("wait_seconds", json::JsonValue::JInt(2L)),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(r_err.reply).contains("err-line"), "stderr tail missing err-line")
+
+  // Optional close_stdin causes EOF exit (exit 0 -> status "exited")
+  let r_eof = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-eof",
+    "process_write",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("echo-1")),
+      json::field("data", json::JsonValue::JStr("")),
+      json::field("close_stdin", json::JsonValue::JBool(true)),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(r_eof.reply).contains("\"bytes_written\":0"), "close_stdin reply")
+
+  // Wait for clean exit via process_tail wait_seconds
+  let _ = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-wait-exit",
+    "process_tail",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("echo-1")),
+      json::field("from_offset", json::JsonValue::JInt(offset)),
+      json::field("wait_seconds", json::JsonValue::JInt(3L)),
+    ]),
+  )
+  let r_stop1 = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-stop1",
+    "process_stop",
+    json::JsonValue::JObj([json::field("process_name", json::JsonValue::JStr("echo-1"))]),
+  )
+  let j_stop1 = host_runtime::encode_message_json(r_stop1.reply)
+  assert(j_stop1.contains("\"status\":\"exited\"") && j_stop1.contains("\"exit_code\":0"), "expected exited 0: " + j_stop1)
+
+  // Write to exited process fails
+  let r_wr_dead = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-wr-dead",
+    "process_write",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("echo-1")),
+      json::field("data", json::JsonValue::JStr("x")),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(r_wr_dead.reply).contains("is not running"), "dead write must fail")
+
+  // Post-exit tail readback from offset 0 still works
+  let r_post = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-post",
+    "process_tail",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("echo-1")),
+      json::field("from_offset", json::JsonValue::JInt(0L)),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(r_post.reply).contains("got:ping-s4b"), "post-exit tail readback")
+
+  // Start a sleeper and verify device_access downgrade (full -> read) kills it immediately
+  let _ = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-sleep",
+    "process_start",
+    json::JsonValue::JObj([
+      json::field("process_name", json::JsonValue::JStr("sleeper")),
+      json::field("command", json::JsonValue::JStr(sh)),
+      json::field("args", json::JsonValue::JArr([json::JsonValue::JStr("-c"), json::JsonValue::JStr("sleep 30")])),
+    ]),
+  )
+  let r_down = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-down",
+    "device_access",
+    json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("read"))]),
+  )
+  assert(host_runtime::encode_message_json(r_down.reply).contains("\"access\":\"read\""), "downgrade ok")
+  // Restore full and inspect sleeper status: must be dead (failed)
+  let _ = dispatch_request_with_runtime(
+    w,
+    cfg,
+    scope_state,
+    table,
+    stop,
+    "p-up",
+    "device_access",
+    json::JsonValue::JObj([json::field("access", json::JsonValue::JStr("full"))]),
+  )
+  let r_list2 = dispatch_request_with_runtime(w, cfg, scope_state, table, stop, "p-list2", "process_list", json::JsonValue::JObj([]))
+  let j_list2 = host_runtime::encode_message_json(r_list2.reply)
+  assert(j_list2.contains("\"process_name\":\"sleeper\"") && j_list2.contains("\"status\":\"failed\""), "downgrade must kill sleeper: " + j_list2)
+
+  table.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S4b: watcher thread handles are reaped across repeated sequential process restarts" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s4b-watcher-reap-") {
+    Ok(p) => p
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let sh = test_shell_program(w)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    server: "http://127.0.0.1:9",
+    token: "t",
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_state = init_runtime_scope_state(w, cfg)
+  let stop = AtomicInt::new(0)
+  let table = process_table_new(stop)
+
+  let mut i = 0
+  while i < 20 {
+    let start_res = execute_process_start(
+      w,
+      tmp,
+      scope_state,
+      table,
+      json::JsonValue::JObj([
+        json::field("process_name", json::JsonValue::JStr("reuse-proc")),
+        json::field("command", json::JsonValue::JStr(sh)),
+        json::field("args", json::JsonValue::JArr([json::JsonValue::JStr("-c"), json::JsonValue::JStr("true")])),
+      ]),
+    )
+    match start_res {
+      Ok(_) => ()
+      Err(e) => panic("restart iteration " + i.to_string() + " failed: " + e)
+    }
+    // Wait deterministically for exit on quiet stderr so watcher completes and marks done=1.
+    let mut exited = false
+    let mut round = 0
+    while !exited && round < 10 {
+      let tail_res = execute_process_tail(
+        w,
+        table,
+        json::JsonValue::JObj([
+          json::field("process_name", json::JsonValue::JStr("reuse-proc")),
+          json::field("stream", json::JsonValue::JStr("stderr")),
+          json::field("from_offset", json::JsonValue::JInt(0L)),
+          json::field("wait_seconds", json::JsonValue::JInt(2L)),
+        ]),
+      )
+      match tail_res {
+        Ok(v) => {
+          let st = json_expect_str(v, "status")
+          if st == "exited" || st == "failed" {
+            exited = true
+          }
+        }
+        Err(e) => panic("tail failed: " + e)
+      }
+      round = round + 1
+    }
+    assert(exited, "iteration " + i.to_string() + " did not exit")
+    // Before reap, at most 1 watcher handle (the current iteration's) may be tracked.
+    let before = table.tracked_watcher_count()
+    assert(before <= 1, "watcher handles accumulated without bound: " + before.to_string())
+    // process_list triggers reap_finished_watchers() and drops tracked count back to 0.
+    match execute_process_list(table) {
+      Ok(_) => ()
+      Err(e) => panic("list failed: " + e)
+    }
+    let after = table.tracked_watcher_count()
+    assert(after == 0, "expected 0 tracked watchers after reap, got " + after.to_string())
+    i = i + 1
+  }
+
+  table.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}

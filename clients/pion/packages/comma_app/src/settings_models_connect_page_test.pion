@@ -27,9 +27,19 @@ test "connect page: asking which way in, no key's words and no Connect; a way ch
   debug_assert(t.query(view::Role::Button, label=msg("settings_providers_pick")) is Some(_), "its way back: Choose a provider")
   t.click(view::Role::Button, label=msg("settings_providers_method_api"))
   t.run_for(250.0)
-  debug_assert(shows(t, msg("settings_providers_connect_hint")), "the key's words once a key is the way")
+  debug_assert(shows(t, msg("settings_providers_connect_hint") + " " + msg("settings_providers_enable_hint")), "the key instructions explain when the account is enabled")
   debug_assert(t.query(view::Role::Button, label=msg("settings_providers_connect")) is Some(_), "and its Connect")
   debug_assert(t.query(view::Role::Button, label=msg("settings_providers_pick")) is Some(_) && t.query(view::Role::Button, label=title) is None, "its way back: Choose a provider")
+  t.dispose()
+}
+
+test "connect page: a subscription explains when the account is enabled" {
+  let (m, t, both) = cdx_open()
+  choose_preset(m, both)
+  t.run_for(250.0)
+  t.click(view::Role::Button, label=msg("settings_providers_method_subscription_named", args=[("plan", both.plan)]))
+  t.run_for(250.0)
+  debug_assert(shows(t, msg("settings_providers_signin_hint") + " " + msg("settings_providers_enable_hint")), "the subscription instructions explain when the account is enabled")
   t.dispose()
 }
 

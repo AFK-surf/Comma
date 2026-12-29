@@ -74,11 +74,15 @@ struct Link {
   mut sent_credential : String
   // Deadline (ms) covering Connecting/Opening/Hello or Renewing (`NO_DEADLINE` once Ready).
   mut handshake_deadline : Int64
+  // Monotonic ms when the initial dial started (`-1L` once settled as Ready or failed), and stats generation at start.
+  mut connect_began : Int64
+  connect_stats_gen : Int
   // Requests waiting for the link to be ready, or for its renewal.
   waiting : Array[Int]
   // How its connection runs now (`mesh.nextVia`: "direct", "relay" or "salix"; "" not yet said), and whether that is
   // being followed.
   mut via : String
+  mut via_since : Int64
   mut following : Bool
 }
 
@@ -86,6 +90,9 @@ struct AskState {
   ask : MeshAsk
   mut x : Option[Exchange]
   mut redialed : Bool
+  began : Int64
+  stats_gen : Int
+  mut head_seen : Bool
   mut deadline : Int64
   streaming : Bool
   // A two-way stream: what was written before its exchange began, and whether its writing side was closed then.
@@ -110,6 +117,8 @@ enum Op {
   OnCarry(Int, Bool)
   // How a link's connection runs, said once it changes (`mesh.nextVia`): the link and the connection it asks of.
   OnVia(String, Int64)
+  // At most one async `mesh.stats` in flight, tagged with the consent generation.
+  OnStats(Int)
 }
 
 pub struct MeshHub {
@@ -133,10 +142,118 @@ pub struct MeshHub {
   held : Map[String, Bool]
   // Links dropped while busy: kept by key across redials until the link goes idle or is held again.
   pending_drops : Map[String, Bool]
+  // Fixed-slot zero-PII window stats and monotonic clock source.
+  stats : MeshWindowStats
+  mut stats_gen : Int
+  mut stats_since : Int64
+  mut stats_in_flight : Int64
+  mut pending_hub_stats : Option[(Int, MeshWindowStats)]
+  stats_ready : Array[(Int, MeshWindowStats)]
+  now_fn : () -> Int64
 }
 
-pub fn MeshHub::new(c : MeshCaller, endpoint : MeshEndpoint) -> MeshHub {
-  MeshHub::{ c, endpoint, links: Map::new(), asks: Map::new(), owner: Map::new(), done: [], taken: 0, carries: Map::new(), dropped: Map::new(), vias: [], hold_events: [], held: Map::new(), pending_drops: Map::new() }
+pub fn MeshHub::new(c : MeshCaller, endpoint : MeshEndpoint, now_ms~ : () -> Int64 = hub_now) -> MeshHub {
+  let start = now_ms()
+  MeshHub::{
+    c, endpoint, links: Map::new(), asks: Map::new(), owner: Map::new(), done: [], taken: 0,
+    carries: Map::new(), dropped: Map::new(), vias: [], hold_events: [], held: Map::new(), pending_drops: Map::new(),
+    stats: MeshWindowStats::new(), stats_gen: 0, stats_since: start, stats_in_flight: -1L, pending_hub_stats: None, stats_ready: [], now_fn: now_ms,
+  }
+}
+
+fn MeshHub::now(self : MeshHub) -> Int64 {
+  (self.now_fn)()
+}
+
+fn MeshHub::settle_via(self : MeshHub, l : Link, now : Int64) -> Unit {
+  let dt = now - l.via_since
+  l.via_since = now
+  if dt <= 0L {
+    return
+  }
+  match l.via {
+    "direct" => self.stats.via_direct_ms = self.stats.via_direct_ms + dt
+    "relay" => self.stats.via_relay_ms = self.stats.via_relay_ms + dt
+    "salix" => self.stats.via_salix_ms = self.stats.via_salix_ms + dt
+    _ => ()
+  }
+}
+
+///|
+/// Clears hub and driver stats and resets path dwell origins on consent toggle so
+/// activity accumulated while analytics were off cannot leak after re-enabling.
+pub fn MeshHub::reset_stats(self : MeshHub) -> Unit {
+  let now = self.now()
+  self.stats_gen = self.stats_gen + 1
+  for key in self.links.keys() {
+    match self.links.get(key) {
+      Some(l) => l.via_since = now
+      None => ()
+    }
+  }
+  let _ = self.stats.take_snapshot(0L)
+  self.stats.open_fds_max = 0
+  self.stats.mesh_items_max = 0
+  self.stats_since = now
+  self.pending_hub_stats = None
+  self.stats_ready.clear()
+  if self.stats_in_flight >= 0L {
+    self.owner.remove(self.stats_in_flight)
+    self.c.forget(self.stats_in_flight)
+    self.stats_in_flight = -1L
+  }
+  the_gate.clear_stats_dirty()
+  let k = self.c.start("mesh.statsReset", json::Json::obj([]), None)
+  self.c.forget(k)
+}
+
+///|
+/// Whether this hub or its driver has accumulated event activity since the last stats snapshot.
+pub fn MeshHub::has_pending_stats(self : MeshHub) -> Bool {
+  self.stats.has_activity() || the_gate.is_stats_dirty()
+}
+
+///|
+/// Starts an asynchronous `mesh.stats` request tagged with consent `generation`.
+/// At most one stats request is in flight at a time; never blocks the mesh loop.
+pub fn MeshHub::request_stats(self : MeshHub, generation : Int) -> Unit {
+  if self.stats_in_flight >= 0L {
+    return
+  }
+  let snap = self.take_stats(pull_driver=false)
+  self.pending_hub_stats = Some((generation, snap))
+  let k = self.c.start("mesh.stats", json::Json::obj([]), None)
+  self.owner.set(k, Op::OnStats(generation))
+  self.stats_in_flight = k
+}
+
+///|
+/// Drains completed asynchronous `(generation, stats)` snapshots.
+pub fn MeshHub::take_ready_stats(self : MeshHub) -> Array[(Int, MeshWindowStats)] {
+  let out = self.stats_ready.copy()
+  self.stats_ready.clear()
+  out
+}
+
+///|
+/// Snapshots and resets incremental hub stats for this window (non-blocking by default).
+pub fn MeshHub::take_stats(self : MeshHub, pull_driver~ : Bool = false) -> MeshWindowStats {
+  let now = self.now()
+  for key in self.links.keys() {
+    match self.links.get(key) {
+      Some(l) => self.settle_via(l, now)
+      None => ()
+    }
+  }
+  if pull_driver {
+    match self.c.call("mesh.stats", json::Json::obj([]), timeout_ms=500) {
+      Ok(a) => merge_driver_stats_json(self.stats, a.json)
+      Err(_) => ()
+    }
+  }
+  let window_ms = if now > self.stats_since { now - self.stats_since } else { 0L }
+  self.stats_since = now
+  self.stats.take_snapshot(window_ms)
 }
 
 ///|
@@ -179,6 +296,7 @@ fn MeshHub::on_carry(self : MeshHub, id : Int, opened : Bool, a : MeshAnswer) ->
   let given_up = self.dropped.get(id) is Some(_)
   self.dropped.remove(id)
   if a.error != "" {
+    self.stats.carry_err = self.stats.carry_err + 1
     // (a failure given up is dropped: nothing was made)
     if !given_up {
       self.carries.remove(id)
@@ -186,6 +304,7 @@ fn MeshHub::on_carry(self : MeshHub, id : Int, opened : Bool, a : MeshAnswer) ->
     }
     return
   }
+  self.stats.carry_ok = self.stats.carry_ok + 1
   // (a socket made: its wait for its close starts with it, whatever comes next)
   let socket = answer_id(a)
   self.start(Op::OnCarry(id, true), "mesh.carried", link_id(socket), None)
@@ -220,7 +339,7 @@ pub fn MeshHub::reset(self : MeshHub) -> Unit {
   }
   // (the sockets through Salix go too, the next account asks for its own: each keeps its waits, its opening's so that
   // what it opens is closed once it is said, its close's so that the mesh lets it go and it is said)
-  let now = hub_now()
+  let now = self.now()
   let opening : Array[(Int64, Op)] = []
   for k in self.owner.keys() {
     match self.owner.get(k) {
@@ -233,6 +352,12 @@ pub fn MeshHub::reset(self : MeshHub) -> Unit {
   for o in opening {
     self.owner.set(o.0, o.1)
   }
+  match self.pending_hub_stats {
+    Some((_, snap)) => self.stats.merge(snap)
+    None => ()
+  }
+  self.pending_hub_stats = None
+  self.stats_in_flight = -1L
   self.asks.clear()
   for id in self.carries.keys() {
     match self.carries.get(id) {
@@ -310,7 +435,8 @@ pub fn MeshHub::hold(self : MeshHub, key : String, station : String, relays : Ar
       }
     }
     None => {
-      let l = Link::{ key, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential, sent_credential: credential, handshake_deadline: hub_now() + HANDSHAKE_TIMEOUT_MS, waiting: [], via: "", following: false }
+      let now = self.now()
+      let l = Link::{ key, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential, sent_credential: credential, handshake_deadline: now + HANDSHAKE_TIMEOUT_MS, connect_began: now, connect_stats_gen: self.stats_gen, waiting: [], via: "", via_since: now, following: false }
       self.links.set(key, l)
       let addr = MeshAddr::{ id: station, relays, ips, salix: true }
       self.start(Op::OnLink(key, LinkStep::Connect), "mesh.connect", json::Json::obj([("id", json::Json::Int(self.endpoint.handle)), ("addr", addr_json(addr))]), Some(MESH_ALPN.to_bytes()))
@@ -348,8 +474,12 @@ pub fn MeshHub::take_hold_events(self : MeshHub) -> Array[(String, Bool, String,
 }
 
 fn MeshHub::via_gone(self : MeshHub, key : String) -> Unit {
+  let now = self.now()
   match self.links.get(key) {
-    Some(l) => if l.via != "" { self.vias.push((key, "")) }
+    Some(l) => {
+      self.settle_via(l, now)
+      if l.via != "" { self.vias.push((key, "")) }
+    }
     None => ()
   }
 }
@@ -376,7 +506,13 @@ fn MeshHub::on_via(self : MeshHub, key : String, conn : Int64, a : MeshAnswer) -
     _ => ("", false)
   }
   if via != l.via {
+    let now = self.now()
+    self.settle_via(l, now)
+    if l.via != "" && via != "" {
+      self.stats.via_switches = self.stats.via_switches + 1
+    }
     l.via = via
+    l.via_since = now
     self.vias.push((key, via))
   }
   if open {
@@ -437,7 +573,7 @@ pub fn MeshHub::wait_ms(self : MeshHub) -> Int {
   if due < 0L {
     return -1
   }
-  let left = due - hub_now()
+  let left = due - self.now()
   // (one past it, so the clock has reached the deadline when the wait ends)
   if left < 0L { 0 } else { (left + 1L).to_int() }
 }
@@ -461,9 +597,37 @@ fn MeshHub::start(self : MeshHub, op : Op, name : String, args : json::Json, byt
 }
 
 fn MeshHub::finish(self : MeshHub, id : Int, outcome : MeshOutcome) -> Unit {
-  let link = match self.asks.get(id) {
+  let st = match self.asks.get(id) {
     None => return
-    Some(st) => st.ask.link
+    Some(st) => st
+  }
+  let link = st.ask.link
+  let now = self.now()
+  match outcome {
+    MeshOutcome::Answered(_, _, _) => {
+      self.stats.ask_ok = self.stats.ask_ok + 1
+      if !st.streaming && st.stats_gen == self.stats_gen {
+        self.stats.record_ask_ms(now - st.began)
+      }
+    }
+    MeshOutcome::Failed(code, _) => {
+      if code == "timeout" {
+        self.stats.ask_err_timeout = self.stats.ask_err_timeout + 1
+      } else if code == "disconnected" {
+        self.stats.ask_err_disconnected = self.stats.ask_err_disconnected + 1
+      } else if code == "unreachable" {
+        self.stats.ask_err_unreachable = self.stats.ask_err_unreachable + 1
+      } else if code != "cancelled" {
+        self.stats.ask_err_other = self.stats.ask_err_other + 1
+      }
+      if st.streaming && !st.head_seen && code != "cancelled" {
+        self.stats.stream_stalls = self.stats.stream_stalls + 1
+      }
+    }
+    MeshOutcome::Refused(_, _) => {
+      self.stats.ask_err_other = self.stats.ask_err_other + 1
+    }
+    _ => ()
   }
   self.asks.remove(id)
   // What it still asked of the mesh is given up.
@@ -485,14 +649,16 @@ fn MeshHub::finish(self : MeshHub, id : Int, outcome : MeshOutcome) -> Unit {
 ///|
 /// Starts request `id`.
 pub fn MeshHub::ask(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
-  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: false, duplex: false, out: [], out_closed: false, window: 0 })
+  let now = self.now()
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, began: now, stats_gen: self.stats_gen, head_seen: false, deadline: now + a.timeout_ms.to_int64(), streaming: false, duplex: false, out: [], out_closed: false, window: 0 })
   self.route(id)
 }
 
 ///|
 /// Starts stream `id`: its head and body said as they come (`Head`, `Chunk`), then how it ended; `cancel` ends it.
 pub fn MeshHub::stream(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
-  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true, duplex: false, out: [], out_closed: false, window: 0 })
+  let now = self.now()
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, began: now, stats_gen: self.stats_gen, head_seen: false, deadline: now + a.timeout_ms.to_int64(), streaming: true, duplex: false, out: [], out_closed: false, window: 0 })
   self.route(id)
 }
 
@@ -500,7 +666,8 @@ pub fn MeshHub::stream(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
 /// Starts two-way stream `id` (`stream`, its writing side kept open): `write` gives it bytes, `close_write` finishes
 /// its writing side, `cancel` ends it.
 pub fn MeshHub::duplex(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
-  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true, duplex: true, out: [], out_closed: false, window: 0 })
+  let now = self.now()
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, began: now, stats_gen: self.stats_gen, head_seen: false, deadline: now + a.timeout_ms.to_int64(), streaming: true, duplex: true, out: [], out_closed: false, window: 0 })
   self.route(id)
 }
 
@@ -621,7 +788,8 @@ fn MeshHub::route(self : MeshHub, id : Int) -> Unit {
       }
     }
     None => {
-      let l = Link::{ key: a.link, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential: a.credential, sent_credential: a.credential, handshake_deadline: hub_now() + HANDSHAKE_TIMEOUT_MS, waiting: [id], via: "", following: false }
+      let now = self.now()
+      let l = Link::{ key: a.link, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential: a.credential, sent_credential: a.credential, handshake_deadline: now + HANDSHAKE_TIMEOUT_MS, connect_began: now, connect_stats_gen: self.stats_gen, waiting: [id], via: "", via_since: now, following: false }
       self.links.set(a.link, l)
       // (through Salix as well: its packets are dropped while no socket carries them)
       let addr = MeshAddr::{ id: a.station, relays: a.relays, ips: a.ips, salix: true }
@@ -677,6 +845,10 @@ fn MeshHub::check(self : MeshHub, id : Int) -> Unit {
     let (head, pieces) = x.take()
     match head {
       Some((status, headers)) => {
+        st.head_seen = true
+        if st.stats_gen == self.stats_gen {
+          self.stats.record_ask_ms(self.now() - st.began)
+        }
         st.deadline = NO_DEADLINE
         self.done.push((id, MeshOutcome::Head(status, headers)))
       }
@@ -718,7 +890,7 @@ fn MeshHub::check(self : MeshHub, id : Int) -> Unit {
 fn MeshHub::start_renew(self : MeshHub, key : String, l : Link) -> Unit {
   l.phase = LinkPhase::Renewing
   l.sent_credential = l.credential
-  l.handshake_deadline = hub_now() + HANDSHAKE_TIMEOUT_MS
+  l.handshake_deadline = self.now() + HANDSHAKE_TIMEOUT_MS
   match mesh_encode_frame(mesh_control_json(MeshControl::Credential(l.credential))) {
     Ok(f) => {
       self.start(Op::OnLink(key, LinkStep::WriteControl), "mesh.write", link_id(l.control), Some(f))
@@ -749,6 +921,21 @@ fn MeshHub::fail_link(self : MeshHub, key : String, outcome : MeshOutcome, code 
   let l = match self.links.get(key) {
     Some(l) => l
     None => return
+  }
+  if l.connect_began >= 0L {
+    l.connect_began = -1L
+    match outcome {
+      MeshOutcome::Refused(_, _) => self.stats.conn_err_refused = self.stats.conn_err_refused + 1
+      MeshOutcome::Failed(c, _) =>
+        if c == "timeout" {
+          self.stats.conn_err_timeout = self.stats.conn_err_timeout + 1
+        } else if c == "protocol" || c == "frame_too_large" {
+          self.stats.conn_err_protocol = self.stats.conn_err_protocol + 1
+        } else {
+          self.stats.conn_err_unreachable = self.stats.conn_err_unreachable + 1
+        }
+      _ => ()
+    }
   }
   if code >= 0 && l.conn >= 0L {
     let k = self.c.start("mesh.close", json::Json::obj([("id", json::Json::Int(l.conn)), ("code", json::Json::Int(code.to_int64())), ("reason", json::Json::Str("closed"))]), None)
@@ -783,7 +970,7 @@ fn MeshHub::close_cancelled_connect(self : MeshHub, k : Int64, now : Int64) -> U
 fn MeshHub::drop_link(self : MeshHub, key : String) -> Unit {
   self.via_gone(key)
   self.links.remove(key)
-  let now = hub_now()
+  let now = self.now()
   let mine : Array[Int64] = []
   for k in self.owner.keys() {
     match self.owner.get(k) {
@@ -802,6 +989,13 @@ fn MeshHub::drop_link(self : MeshHub, key : String) -> Unit {
 }
 
 fn MeshHub::ready(self : MeshHub, l : Link) -> Unit {
+  if l.connect_began >= 0L {
+    self.stats.conn_ok = self.stats.conn_ok + 1
+    if l.connect_stats_gen == self.stats_gen {
+      self.stats.record_conn_ms(self.now() - l.connect_began)
+    }
+    l.connect_began = -1L
+  }
   l.phase = LinkPhase::Ready
   l.handshake_deadline = NO_DEADLINE
   if !l.following {
@@ -895,6 +1089,21 @@ fn MeshHub::handle_answer(self : MeshHub, a : MeshAnswer) -> Unit {
         Op::OnLink(key, step) => self.on_link(key, step, a)
         Op::OnCarry(id, opened) => self.on_carry(id, opened, a)
         Op::OnVia(key, conn) => self.on_via(key, conn, a)
+        Op::OnStats(generation) => {
+          if self.stats_in_flight == a.id {
+            self.stats_in_flight = -1L
+          }
+          match self.pending_hub_stats {
+            Some((pgen, snap)) if pgen == generation => {
+              self.pending_hub_stats = None
+              if a.error == "" {
+                merge_driver_stats_json(snap, a.json)
+              }
+              self.stats_ready.push((generation, snap))
+            }
+            _ => ()
+          }
+        }
         Op::OnAsk(id, slot) =>
         match self.asks.get(id) {
           Some(st) =>
@@ -962,7 +1171,7 @@ pub fn MeshHub::step(self : MeshHub, timeout_ms : Int) -> Array[(Int, MeshOutcom
     Some(a) => self.handle_answer(a)
     None => ()
   }
-  self.check_deadlines(hub_now())
+  self.check_deadlines(self.now())
   let out = self.done.copy()
   self.done.clear()
   out

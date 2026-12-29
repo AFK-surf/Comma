@@ -2684,8 +2684,7 @@ defmodule Comma.Conversations do
         provider: "runtime",
         sku: "llm",
         surface: "comma",
-        source: "participant_status_recheck",
-        state: BillingCore.State.new()
+        source: "participant_status_recheck"
       }
       |> maybe_put_recheck_settlement(settlement)
 
@@ -3946,6 +3945,7 @@ defmodule Comma.Conversations do
     |> put_optional("origin", provider)
     |> put_optional("runs_on", public_runs_on(salix_conversation))
     |> put_optional("mini_app", public_mini_app(salix_conversation))
+    |> put_optional("image_generation", public_image_generation(salix_conversation))
     |> put_optional("client_platform", nonempty_string(origin["client_platform"]))
     # Who sent the Task Request this Task was accepted from
     # (`Comma.TaskRequests`). A display fact; it grants nothing.
@@ -4016,6 +4016,9 @@ defmodule Comma.Conversations do
 
   defp public_mini_app(_salix_conversation), do: nil
 
+  defp public_image_generation(%{"metadata" => %{"image_generation" => true}}), do: true
+  defp public_image_generation(_salix_conversation), do: nil
+
   defp projected_summary(summary) do
     state =
       case get_in(summary, ["freshness", "state"]) do
@@ -4048,6 +4051,7 @@ defmodule Comma.Conversations do
       "origin",
       "runs_on",
       "mini_app",
+      "image_generation",
       "review_version",
       "meeting",
       "client_platform",
@@ -4885,7 +4889,9 @@ defmodule Comma.Conversations do
       "freshness" => %{"state" => "fresh", "refreshed_at" => refreshed_at},
       "updated_at" => salix_conversation["updated_at"] || 0
     }
-    |> Map.merge(Map.take(binding, ["labels", "origin", "runs_on", "mini_app"]))
+    |> Map.merge(
+      Map.take(binding, ["labels", "origin", "runs_on", "mini_app", "image_generation"])
+    )
     |> put_task_mini_app(task_mini_apps(workspace, user, [binding]))
   end
 

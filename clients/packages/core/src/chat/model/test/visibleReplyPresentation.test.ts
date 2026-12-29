@@ -224,6 +224,77 @@ describe("visible reply presentation", () => {
       text: "Hello world",
     });
   });
+
+  it("does not freeze streaming UI or text when an out-of-order lower-revision completed frame arrives", () => {
+    let state = readyPresentation();
+    state = applyDraft(
+      state,
+      frame({ kind: "started", revision: 5, text: "hello world", ui: { v: 5 } })
+    );
+    expect(state.activeDraft?.status).toBe("streaming");
+    expect(state.activeDraft?.revision).toBe(5);
+    expect(state.activeDraft?.ui).toEqual({ v: 5 });
+
+    // Stale lower-revision completed(3) must not lock the reply
+    state = applyDraft(
+      state,
+      frame({ kind: "completed", revision: 3, text: "hello", ui: { v: 3 } })
+    );
+    expect(state.activeDraft?.status).toBe("streaming");
+    expect(state.activeDraft?.revision).toBe(5);
+    expect(state.activeDraft?.ui).toEqual({ v: 5 });
+
+    // Subsequent higher-revision delta(6) still updates cleanly
+    state = applyDraft(
+      state,
+      frame({
+        kind: "delta",
+        revision: 6,
+        text: "hello world!",
+        delta: "!",
+        ui: { v: 6 },
+      })
+    );
+    expect(state.activeDraft?.status).toBe("streaming");
+    expect(state.activeDraft?.revision).toBe(6);
+    expect(state.activeDraft?.text).toBe("hello world!");
+    expect(state.activeDraft?.ui).toEqual({ v: 6 });
+  });
+
+  it("R5: tracks monotonic activeMaxRevision so completed(4) cannot lock after delta(5) with equal/empty text", () => {
+    let state = readyPresentation();
+    state = applyDraft(
+      state,
+      frame({ kind: "started", revision: 1, text: "", ui: { v: 1 } })
+    );
+    // Higher revision 5 omits ui
+    state = applyDraft(state, frame({ kind: "delta", revision: 5, text: "" }));
+    expect(state.activeDraft?.ui).toEqual({ v: 1 });
+    expect(state.activeMaxRevision).toBe(5);
+
+    // Out-of-order delta(3) with UI must not downgrade activeMaxRevision
+    state = applyDraft(
+      state,
+      frame({ kind: "delta", revision: 3, text: "", ui: { v: 3 } })
+    );
+    expect(state.activeMaxRevision).toBe(5);
+
+    // Out-of-order completed(4) < maxRevision(5) must NOT lock the draft
+    state = applyDraft(
+      state,
+      frame({ kind: "completed", revision: 4, text: "", ui: { v: 4 } })
+    );
+    expect(state.activeDraft?.status).toBe("streaming");
+
+    // Subsequent delta(6) with UI still applies cleanly
+    state = applyDraft(
+      state,
+      frame({ kind: "delta", revision: 6, text: "", ui: { v: 6 } })
+    );
+    expect(state.activeDraft?.status).toBe("streaming");
+    expect(state.activeDraft?.ui).toEqual({ v: 6 });
+    expect(state.activeMaxRevision).toBe(6);
+  });
 });
 
 function readyPresentation(state = idleVisibleReplyPresentationState, incarnation = 1) {

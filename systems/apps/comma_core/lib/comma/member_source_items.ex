@@ -670,6 +670,10 @@ defmodule Comma.MemberSourceItems do
   """
   def active_obligations(profile_id, limit \\ 24)
       when is_binary(profile_id) and is_integer(limit) and limit > 0 do
+    Repo.all(obligations(profile_id, limit))
+  end
+
+  defp obligations(profile_id, limit) do
     from(i in MemberSourceItem,
       where:
         i.profile_id == ^profile_id and
@@ -687,7 +691,32 @@ defmodule Comma.MemberSourceItems do
       ],
       limit: ^limit
     )
+  end
+
+  @doc "Recent actions outside the last collection page, for review only."
+  def off_page_actions(profile_id, enabled_ids, since_ms, now_ms, limit) do
+    since = DateTime.from_unix!(since_ms, :millisecond)
+    now = DateTime.from_unix!(now_ms, :millisecond)
+
+    from(i in obligations(profile_id, limit),
+      join: s in MemberSourceState,
+      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+      where:
+        i.source_id in ^enabled_ids and not i.baseline and
+          not is_nil(s.collected_at) and (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+          not fragment("? = ANY(?)", i.item_key, s.current_keys) and
+          (i.toolkit not in ["gmail", "outlook"] or
+             fragment("coalesce(?->>'truncated', '') = 'true'", s.bound)) and
+          i.last_seen_at >= ^since and i.last_seen_at <= ^now and
+          fragment("?->>'decision'", i.attention) == "briefing" and
+          fragment("?->>'outcome'", i.attention) == "quiet" and
+          not quiet_withdrawn?(i.attention) and
+          fragment("coalesce(?->>'waiting_withdrawn', 'false') <> 'true'", i.attention) and
+          json_int(i.attention, "at") <= ^now_ms,
+      select: {i, json_int(i.attention, "at")}
+    )
     |> Repo.all()
+    |> Enum.map(fn {row, at} -> put_in(row.attention["at"], at) end)
   end
 
   @doc """
@@ -1293,6 +1322,8 @@ defmodule Comma.MemberSourceItems do
       |> Repo.update_all(set: updates)
     end
 
+    visible_keys = for item <- items, not item_answered?(item, merged_answered), do: item.item_key
+
     close_answered_threads(profile_id, source_id, merged_answered, now_ms)
 
     stale = DateTime.add(now, -@touch_after_s, :second)
@@ -1301,7 +1332,7 @@ defmodule Comma.MemberSourceItems do
     from(i in MemberSourceItem, where: i.id in ^unchanged_ids and i.last_seen_at < ^stale)
     |> Repo.update_all(set: [last_seen_at: now])
 
-    # A complete mailbox read withdraws a mail once held, waiting on silence,
+    # A complete mailbox read withdraws a quiet action, mail once held, waiting on silence,
     # or still unjudged/in-flight, also for later truncated reads, while
     # preserving any independent due_at. Ordinary retry rows without a
     # waiting_anchor keep their retry recovery semantics but record
@@ -1315,6 +1346,12 @@ defmodule Comma.MemberSourceItems do
             (is_nil(i.attention) or
                fragment("?->>'outcome' IS NULL", i.attention) or
                fragment("coalesce(?, 0) > 0", quiet_hold(i.attention)) or
+               (fragment(
+                  "? @> ?",
+                  i.attention,
+                  ^%{"outcome" => "quiet", "decision" => "briefing", "role" => "act"}
+                ) and
+                  not quiet_withdrawn?(i.attention)) or
                (fragment("?->>'outcome'", i.attention) == "waiting" and
                   not is_nil(json_int(i.attention, "next_at"))) or
                (fragment("?->>'outcome'", i.attention) == "retry" and
@@ -1352,7 +1389,7 @@ defmodule Comma.MemberSourceItems do
 
     from(i in MemberSourceItem,
       where:
-        i.profile_id == ^profile_id and i.source_id == ^source_id and i.item_key in ^keys and
+        i.profile_id == ^profile_id and i.source_id == ^source_id and i.item_key in ^visible_keys and
           (quiet_withdrawn?(i.attention) or
              fragment("coalesce(?->>'waiting_withdrawn', 'false') = 'true'", i.attention)),
       update: [
@@ -1449,11 +1486,6 @@ defmodule Comma.MemberSourceItems do
           i.id not in subquery(keep)
     )
     |> Repo.delete_all()
-
-    visible_keys =
-      items
-      |> Enum.reject(&item_answered?(&1, merged_answered))
-      |> Enum.map(& &1.item_key)
 
     changed_count = Enum.count(changed, &(not item_answered?(&1, merged_answered)))
     %{new: new_count, changed: changed_count, keys: visible_keys}
@@ -1671,9 +1703,10 @@ defmodule Comma.MemberSourceItems do
           outcome in ~w(deferred waiting quiet) and is_integer(att["due_at"]) ->
             # Keep independent `due_at` deadline reminders per DOMAIN_CONCEPTS.md:3823;
             # only withdraw ordinary `next_at` / `prep_deferred_until` deferrals.
-            if Enum.any?(~w(next_at prep_deferred_until quiet_hold_until), &Map.has_key?(att, &1)) do
-              next_att = Map.drop(att, ~w(next_at prep_deferred_until quiet_hold_until))
+            hold = if (att["quiet_hold_until"] || 0) > 0, do: ["quiet_hold_until"], else: []
+            next_att = Map.drop(att, ~w(next_at prep_deferred_until) ++ hold)
 
+            if next_att != att do
               from(i in MemberSourceItem, where: i.id == ^row.id)
               |> Repo.update_all(set: [attention: next_att])
             end
@@ -2256,6 +2289,7 @@ defmodule Comma.MemberSourceItems do
     kind trust sender occurredAt messageTimestamp ts updated_at updatedAt
     modifiedTime start end channelName status isCancelled responseStatus
     identifier number dueDate priority groupDm attendeeCount allDay isAllDay
+    eventType birthdayProperties
   )
   @droppable_fact_keys ~w(userNames channelNames botUserIds attendees attendeesSummary)
 
@@ -2877,7 +2911,7 @@ defmodule Comma.MemberSourceItems do
   and its stored `attention->>'outcome'` is not already a terminal outcome
   (`routed`, `routed_earlier`, `resolved`, `dismissed`, `duplicate`, `off`).
   Atomically preserves existing `prep_*` fields and `quiet_hold_until: 0`
-  withdrawal markers across `deferred`/`retry`/`waiting` (stripping `next_at`
+  withdrawal markers across `quiet`/`deferred`/`retry`/`waiting` (stripping `next_at`
   when a withdrawn mail settles as `waiting`) so concurrent deferrals never
   overwrite a delivered or resolved item.
   """
@@ -2924,11 +2958,11 @@ defmodule Comma.MemberSourceItems do
                   # Preserve waiting_withdrawn across subsequent retries until mail returns or settles.
                   type(^(attention["outcome"] == "retry"), :boolean),
                   i.attention,
-                  # Preserve mailbox withdrawal marker (0) across deferred/retry/waiting,
+                  # Preserve mailbox withdrawal marker (0) across quiet/deferred/retry/waiting,
                   # and promote waiting_withdrawn -> quiet_hold_until: 0 when settling as waiting.
-                  type(^(attention["outcome"] in ~w(deferred retry waiting)), :boolean),
+                  type(^(attention["outcome"] in ~w(quiet deferred retry waiting)), :boolean),
                   quiet_withdrawn?(i.attention),
-                  type(^(attention["outcome"] == "waiting"), :boolean),
+                  type(^(attention["outcome"] in ~w(quiet waiting)), :boolean),
                   i.attention,
                   # Only a deferral or a retry still waits on quiet hold.
                   type(^(attention["outcome"] in ~w(deferred retry)), :boolean),

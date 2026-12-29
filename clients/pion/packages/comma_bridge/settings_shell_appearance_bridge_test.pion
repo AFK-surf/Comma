@@ -43,24 +43,13 @@ test "P1-061: Escape through the window's keys closes Settings' dialog, then its
   r.b.assert_current()
 }
 
-test "P1-251, P1-252: Theme Studio's sample, its scheme and the font family come back after a restart, drawn" {
+test "P1-252: font family preference comes back after a restart" {
   let r = signed_in()
-  r.b.act(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ hue: 145.0, chroma: 0.02, lightness: 0.6, scheme: comma_app_state::Scheme::Dark }))
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("fontFamily", "Menlo"))))
   r.b.sync()
-  // (what this window drew let go: the restart draws it again from what the device kept)
-  comma_ui::set_theme(None)
-  comma_ui::set_dark(Some(false))
   let r2 = signed_in_on(r.app.host.store)
   let m2 = r2.b.model
-  debug_assert(signals::untracked(fn() { m2.theme.get() }) == comma_app_state::ThemeChoice::Custom, "Custom again")
-  let st = signals::untracked(fn() { m2.studio.get() })
-  debug_assert(st == comma_app_state::Studio::{ hue: 145.0, chroma: 0.02, lightness: 0.6, scheme: comma_app_state::Scheme::Dark }, "the sample kept")
-  debug_assert(comma_ui::theme_sample() == Some(comma_tokens::Theme::{ h: 145.0, c: 0.02, l: 0.6 }), "drawn in it")
-  debug_assert(comma_ui::is_dark(), "dark")
   debug_assert(signals::untracked(fn() { m2.pref("fontFamily", "") }) == "Menlo", "the font family kept")
-  comma_ui::set_theme(None)
-  comma_ui::set_dark(Some(false))
   r.b.assert_current()
   r2.b.assert_current()
 }

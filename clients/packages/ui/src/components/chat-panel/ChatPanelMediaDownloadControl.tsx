@@ -5,6 +5,7 @@ import { uiClock, type CancelUiTimer } from "../../clock";
 import { motionDuration } from "../../tokens";
 import { LoadingCircleIcon } from "../icons";
 import { Tooltip } from "../tooltip";
+import { cx } from "../utils";
 import {
   type ChatPanelMediaDownloadAction,
   type ChatPanelMediaDownloadKind,
@@ -263,7 +264,10 @@ export const ChatPanelMediaDownloadControl = ({
             {isPending ? (
               <LoadingCircleIcon
                 aria-hidden="true"
-                className="size-2xl motion-safe:animate-spin"
+                className={cx(
+                  "motion-safe:animate-spin",
+                  kind === "audio" ? "size-4.5" : "size-2xl"
+                )}
               />
             ) : (
               icon

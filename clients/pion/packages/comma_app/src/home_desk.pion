@@ -382,6 +382,7 @@ pub fn daily_meetings_with_upcoming(
   now : Int64,
   links~ : Array[comma_app_state::SummaryLink] = [],
   sources~ : Array[comma_app_state::RoutineSource] = [],
+  most~ : Int = meetings_limit,
 ) -> Array[DailyMeeting] {
   let out : Array[DailyMeeting] = []
   let seen_briefing : Array[String] = []
@@ -517,7 +518,7 @@ pub fn daily_meetings_with_upcoming(
   }
   let bounded : Array[DailyMeeting] = []
   for x in sorted {
-    if bounded.length() < meetings_limit {
+    if bounded.length() < most {
       bounded.push(x)
     }
   }
@@ -562,8 +563,8 @@ pub struct DailyCollab {
 
 ///|
 /// The Tasks running in the workspace (HomeDailyReminders.tsx 3: non-collaborative `in_progress` only, disjoint from
-/// the deck's and Collaborations), the newest change first, at most five.
-pub fn daily_todos(tasks : Array[comma_app_state::TaskItem], metas~ : Array[comma_app_state::TaskMeta] = []) -> Array[comma_app_state::TaskItem] {
+/// the deck's and Collaborations), the newest change first, at most `most` (0: all).
+pub fn daily_todos(tasks : Array[comma_app_state::TaskItem], metas~ : Array[comma_app_state::TaskMeta] = [], most~ : Int = todos_limit) -> Array[comma_app_state::TaskItem] {
   let sorted : Array[comma_app_state::TaskItem] = []
   for t in tasks {
     if t.state != comma_app_state::TaskState::InProgress || task_is_together(metas, t.id) {
@@ -579,7 +580,7 @@ pub fn daily_todos(tasks : Array[comma_app_state::TaskItem], metas~ : Array[comm
   }
   let out : Array[comma_app_state::TaskItem] = []
   for t in sorted {
-    if out.length() < todos_limit {
+    if most <= 0 || out.length() < most {
       out.push(t)
     }
   }
@@ -1339,16 +1340,8 @@ pub fn calendar_other_mailto() -> String {
 // Outlook, each with its mark, starting that plugin's install as Plugins' Add does; under a separator, Don't see your
 // mailbox?, a mail to support from the template. With no workspace it opens Plugins.
 fn daily_calendar_connect(v : view::View, f : Frame) -> Unit {
-  let m = f.model
   let open = signals::signal(false)
-  let in_workspace = fn() { m.ui.workspace_id.get() != "" }
-  let b = plain_button(v, fn() { msg("home_daily_meetings_connect") }, fn() {
-    if signals::untracked(in_workspace) {
-      comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
-    } else {
-      connect_apps(m)
-    }
-  }, fn(b : view::View) {
+  let b = plain_button(v, fn() { msg("home_daily_meetings_connect") }, fn() { calendar_connect_press(f.model, open) }, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { desk_lit(b) || open.get() }, 140.0, desk_css_ease)
     let ink = fn() { comma_ui::mix(comma_ui::colors().text_primary, hand.shown(b), comma_ui::colors().text_tertiary) }
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(daily_gap)).padding(view::Live::Is((daily_bleed, comma_tokens::space_sm, daily_bleed, comma_tokens::space_sm))).margin(view::Live::Is((-daily_bleed, 0.0, 0.0, 0.0))).radius(view::Live::Is(comma_tokens::radius_lg)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
@@ -1360,6 +1353,21 @@ fn daily_calendar_connect(v : view::View, f : Frame) -> Unit {
     let _ = words_node(b, fn() { msg("home_daily_meetings_connect") }, comma_ui::with_line(comma_tokens::type_scale_text_xs, comma_tokens::type_scale_text_sm.line), ink, weight=comma_tokens::weight_medium)
   })
   let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("home_daily_meetings_connect"), expanded=open.get())) }))
+  calendar_connect_menu(f, b, open)
+}
+
+// (in a workspace the calendars to connect, else Plugins)
+fn calendar_connect_press(m : comma_app_state::AppModel, open : signals::Signal[Bool]) -> Unit {
+  if signals::untracked(fn() { m.ui.workspace_id.get() }) != "" {
+    comma_ui::cause(fn() { open.set(!open.untracked()) })
+  } else {
+    connect_apps(m)
+  }
+}
+
+// (the calendars today's meetings are read from, under `b` while `open`)
+fn calendar_connect_menu(f : Frame, b : view::View, open : signals::Signal[Bool]) -> Unit {
+  let m = f.model
   // (HomeCalendarConnectMenu.tsx:47 `install({ pluginId: key, workspaceId })`: the workspace it was picked in, no origin)
   let install = fn(id : String) { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", signals::untracked(fn() { m.ui.workspace_id.get() }))) }
   let logo = fn(name : String) { fn(lv : view::View) { let _ = comma_ui::brand_logo_node(lv, name, comma_tokens::space_xl) } }
@@ -1449,14 +1457,69 @@ fn loops_group(g : view::View, f : Frame, loops : () -> Array[comma_app_state::T
 
 // Collaborations: People collaborative Tasks (hosted active + joined/invited), invited first opening Inbox, active
 // opening the Task; active member collaborations also offer Leave task via context menu and trailing `⋯` (#7080).
-// Hidden by `daily_lists` when empty.
-fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], leave_collab : (String) -> Unit) -> Unit {
+// Shared collaboration row primitive used by both `collabs_group` (Home desk / live card)
+// and `collabs_large_face(..., static_preview=true)` (chat widget reply thumbnail).
+fn collab_row_draw(
+  list : view::View,
+  m : comma_app_state::AppModel,
+  r : DailyCollab,
+  press : Option[() -> Unit],
+  on_row~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  has_actions~ : Bool = false,
+  held~ : () -> Bool = fn() { false },
+  static_preview~ : Bool = false,
+) -> Unit {
+  let status = r.status
+  let faces = r.faces
+  let face_total = r.face_total
+  let meta_text = r.meta
+  let meta_view : Option[(view::View, () -> Int64) -> Unit] = if faces.length() > 0 {
+    let names : Array[String] = []
+    let pictures : Array[String] = []
+    for face in faces {
+      names.push(face.name)
+      pictures.push(face.avatar)
+    }
+    Some(fn(copy : view::View, ring : () -> Int64) -> Unit {
+      let _ = copy.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+        let _ = face_stack(row, names, size=comma_ui::AvatarSize::Avatar2xs, surface=ring, max=3, total=face_total, pictures~, model=m)
+        if meta_text != "" {
+          let w = words_node(row, fn() { meta_text }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        }
+      })
+    })
+  } else {
+    None
+  }
+  let draw_glyph = fn(gl : view::View) {
+    if status == "invited" {
+      let _ = comma_ui::icon_node(gl, ic("NoteTextIcon"), 14.0, fn() { comma_ui::colors().fg_warning_primary })
+    } else if status == "in_progress" {
+      let spinner = comma_ui::icon_node(gl, ic("LoaderIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
+      if !static_preview {
+        comma_ui::task_status_spin(spinner)
+      }
+    } else if status == "needs_review" {
+      let _ = status_glyph_node(gl, comma_app_state::TaskState::NeedsReview, 14.0, spins=false)
+    } else {
+      let _ = status_glyph_node(gl, comma_app_state::TaskState::InProgress, 14.0, spins=false)
+    }
+  }
+  daily_row(list, r.title, press, draw_glyph, r.title, meta_text, "", on_row~, meta_view~, has_actions~, held~)
+}
+
+// Hidden by `daily_lists` when empty. `headed`: under its own heading, which a widget of them has none of.
+fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], leave_collab : (String) -> Unit, headed~ : Bool = true) -> Unit {
   let m = f.model
   let confirming : signals::Signal[Bool] = signals::signal(false)
   let leave_target : signals::Ref[String] = signals::ref_new("")
   let confirming_close : signals::Signal[Bool] = signals::signal(false)
   let close_target : signals::Ref[String] = signals::ref_new("")
-  group_head(g, msg("home_daily_collabs"), fn() { collabs().length() })
+  if headed {
+    group_head(g, msg("home_daily_collabs"), fn() { collabs().length() })
+  }
   g.switch_by(collabs, fn(v : view::View, cs : Array[DailyCollab]) -> Unit {
     if cs.length() == 0 {
       return
@@ -1466,7 +1529,6 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
         let tid = r.task_id
         let cid = r.collab_id
         let invited = r.invited
-        let status = r.status
         let can_leave = cid != "" && !invited
         let can_close = r.closeable
         let press : Option[() -> Unit] = if invited {
@@ -1476,43 +1538,8 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
         } else {
           None
         }
-        let faces = r.faces
-        let face_total = r.face_total
-        let meta_text = r.meta
-        let meta_view : Option[(view::View, () -> Int64) -> Unit] = if faces.length() > 0 {
-          let names : Array[String] = []
-          let pictures : Array[String] = []
-          for face in faces {
-            names.push(face.name)
-            pictures.push(face.avatar)
-          }
-          Some(fn(copy : view::View, ring : () -> Int64) -> Unit {
-            let _ = copy.box(fn(row : view::View) -> Unit {
-              let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
-              let _ = face_stack(row, names, size=comma_ui::AvatarSize::Avatar2xs, surface=ring, max=3, total=face_total, pictures~, model=m)
-              if meta_text != "" {
-                let w = words_node(row, fn() { meta_text }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
-                let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-              }
-            })
-          })
-        } else {
-          None
-        }
-        let draw_glyph = fn(gl : view::View) {
-          if status == "invited" {
-            let _ = comma_ui::icon_node(gl, ic("NoteTextIcon"), 14.0, fn() { comma_ui::colors().fg_warning_primary })
-          } else if status == "in_progress" {
-            let spinner = comma_ui::icon_node(gl, ic("LoaderIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
-            comma_ui::task_status_spin(spinner)
-          } else if status == "needs_review" {
-            let _ = status_glyph_node(gl, comma_app_state::TaskState::NeedsReview, 14.0, spins=false)
-          } else {
-            let _ = status_glyph_node(gl, comma_app_state::TaskState::InProgress, 14.0, spins=false)
-          }
-        }
         if !can_leave && !can_close {
-          daily_row(list, r.title, press, draw_glyph, r.title, meta_text, "", meta_view~)
+          collab_row_draw(list, m, r, press)
         } else {
           let menu_open : signals::Signal[Bool] = signals::signal(false)
           let build_items = fn() -> Array[comma_ui::MenuRow] {
@@ -1545,7 +1572,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
               let more_keyed = match more_node.v { Some(mn) => mn.focus_shown(); None => false }
               menu_open.get() || shell.pointed() || shell.pointed_in() || row_keyed || more_keyed || ui::pointing() == ui::Pointing::Finger
             }
-            daily_row(shell, r.title, press, draw_glyph, r.title, meta_text, "", on_row=fn(b) {
+            collab_row_draw(shell, m, r, press, on_row=fn(b) {
               row_node.v = Some(b)
               let _ = comma_ui::context_menu_on(b, cm)
               comma_ui::context_menu_node(f.layer, b, cm, fn() {
@@ -1555,7 +1582,7 @@ fn collabs_group(g : view::View, f : Frame, collabs : () -> Array[DailyCollab], 
                 }
                 out
               }, label=msg("inbox_item_actions"), ground_first=true)
-            }, meta_view~, has_actions=true, held=fn() { menu_open.get() || shell.pointed() || shell.pointed_in() })
+            }, has_actions=true, held=fn() { menu_open.get() || shell.pointed() || shell.pointed_in() })
             let _ = shell.box(fn(acts : view::View) -> Unit {
               // (`.comma-fp-daily-row-actions`: over the row's end, `top: md` so the trigger sits on the title's first line
               // (its 20px line box) as the glyph does; faded in over feedback-in, taking no press while hidden)

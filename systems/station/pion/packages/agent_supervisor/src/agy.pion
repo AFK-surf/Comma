@@ -1,0 +1,1166 @@
+// Antigravity CLI (`agy acp --dangerously-skip-permissions --disable-telemetry`)
+// driver launch builder, ACP JSON-RPC 2.0 wire encoders, model catalog & effort
+// resolution, error classification, and streaming `session/update` parser.
+//
+// Aligned with Cue `systems/station/src/agents/agy.ts` and `AFK-surf/monoid`
+// pure-Pion ACP driver (`pion/station-host/host_sessions/src/acp*.pion`,
+// `pion/station/packages/parse_acp/src/acp.pion`).
+
+import "base_codec"
+
+pub let AGY_MCP_TOKEN_VAR : String = "COMMA_STATION_MCP_TOKEN"
+pub let AGY_MCP_URL_VAR : String = "COMMA_STATION_MCP_URL"
+
+/// How long an opening (`initialize`, `session/new` or `session/load`, `session/set_model`)
+/// may take before it is given up (90 s).
+pub let AGY_OPEN_MS : Int64 = 90000L
+
+/// How long a running turn may hear nothing of its process with no tool call open (15 min).
+pub let AGY_STALL_MS : Int64 = 900000L
+
+/// Exact error message when `agy acp` returns an empty model catalog (`AgyNoCatalog`).
+pub let AGY_NO_CATALOG_MESSAGE : String = "Antigravity CLI could not load its model catalog: connection failed"
+
+/// Waits between openings when `agy acp` offers no models (`[1000, 2000, 4000]` ms).
+pub fn agy_catalog_retry_ms() -> Array[Int64] {
+  [1000L, 2000L, 4000L]
+}
+
+/// Process arguments: ACP mode, no approvals, no telemetry.
+pub fn agy_args() -> Array[String] {
+  ["acp", "--dangerously-skip-permissions", "--disable-telemetry"]
+}
+
+/// Inherited variables scrubbed so `agy` uses the machine's own sign-in (~/.gemini + OS keyring).
+pub fn agy_scrubbed() -> Array[String] {
+  [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "ANTIGRAVITY_GEMINI_DIR",
+  ]
+}
+
+/// Thinking levels Antigravity's ACP model IDs end with (`gemini-4-carbon-high`, etc.).
+pub fn agy_levels() -> Array[String] {
+  ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+}
+
+fn agy_level_valid(level : String) -> Bool {
+  let levels = agy_levels()
+  for i in 0..<levels.length() {
+    if levels[i] == level {
+      return true
+    }
+  }
+  false
+}
+
+/// Validates an Antigravity ACP session ID (`^[a-zA-Z0-9_-]+$`).
+pub fn is_valid_agy_session_id(id : String) -> Bool {
+  if id.length() == 0 {
+    return false
+  }
+  for i in 0..<id.length() {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+/// Builds a `LaunchSpec` for Antigravity CLI (`agy acp`).
+/// Aligned with Cue `systems/station/src/agents/agy.ts`: `agy` runs strictly on the
+/// machine's own sign-in (~/.gemini + OS keyring), so `opts.profile_env` is NOT merged
+/// (preventing `HOME` or any of the 7 `SCRUBBED` variables from being overridden).
+pub fn build_agy_launch(opts : OpenOptions, inherited_env : Array[String]) -> Result[LaunchSpec, String] {
+  match validate_open_options(opts) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  let args = agy_args()
+  for i in 0..<opts.extra_args.length() {
+    args.push(opts.extra_args[i])
+  }
+  let mut env = clean_env(inherited_env, agy_scrubbed())
+  env = env_set(env, "AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+  env = env_set(env, AGY_MCP_TOKEN_VAR, opts.mcp_token)
+  env = env_set(env, AGY_MCP_URL_VAR, opts.mcp_url)
+
+  Ok(LaunchSpec::{
+    runtime: RuntimeKind::Agy,
+    program: opts.program,
+    args: args,
+    env: env_to_pairs(env),
+    cwd: opts.cwd,
+    session_id: opts.resume,
+    temp_files: [],
+  })
+}
+
+/// Station tools formatted as ACP `mcpServers` entry (`comma` HTTP server with Bearer token).
+pub fn agy_mcp_servers(url : String, token : String) -> base_codec::Json {
+  if url == "" {
+    return base_codec::json_arr([])
+  }
+  base_codec::json_arr([
+    base_codec::json_obj([
+      ("type", base_codec::json_str("http")),
+      ("name", base_codec::json_str("comma")),
+      ("url", base_codec::json_str(url)),
+      (
+        "headers",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("name", base_codec::json_str("Authorization")),
+            ("value", base_codec::json_str("Bearer " + token)),
+          ]),
+        ]),
+      ),
+    ]),
+  ])
+}
+
+/// `_meta` payload for `session/new` and `session/load` when instructions are non-empty.
+pub fn agy_opening_meta(instructions : String) -> Option[base_codec::Json] {
+  if instructions == "" {
+    return None
+  }
+  Some(
+    base_codec::json_obj([
+      (
+        "antigravity",
+        base_codec::json_obj([
+          (
+            "systemPrompt",
+            base_codec::json_obj([("append", base_codec::json_str(instructions))]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+}
+
+pub fn agy_rpc_request(id : String, method : String, params : base_codec::Json) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", base_codec::json_str(id)),
+      ("method", base_codec::json_str(method)),
+      ("params", params),
+    ]),
+  )
+}
+
+pub fn agy_initialize_request(id : String) -> String {
+  agy_rpc_request(
+    id,
+    "initialize",
+    base_codec::json_obj([
+      ("protocolVersion", base_codec::json_int(1)),
+      (
+        "clientCapabilities",
+        base_codec::json_obj([
+          (
+            "fs",
+            base_codec::json_obj([
+              ("readTextFile", base_codec::json_bool(false)),
+              ("writeTextFile", base_codec::json_bool(false)),
+            ]),
+          ),
+          ("terminal", base_codec::json_bool(false)),
+        ]),
+      ),
+      (
+        "clientInfo",
+        base_codec::json_obj([
+          ("name", base_codec::json_str("comma-station")),
+          ("version", base_codec::json_str("1")),
+        ]),
+      ),
+    ]),
+  )
+}
+
+fn agy_open_params(
+  session_id : Option[String],
+  cwd : String,
+  mcp_url : String,
+  mcp_token : String,
+  instructions : String,
+) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = []
+  match session_id {
+    Some(sid) => fields.push(("sessionId", base_codec::json_str(sid)))
+    None => ()
+  }
+  fields.push(("cwd", base_codec::json_str(cwd)))
+  fields.push(("mcpServers", agy_mcp_servers(mcp_url, mcp_token)))
+  match agy_opening_meta(instructions) {
+    Some(meta) => fields.push(("_meta", meta))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+pub fn agy_session_new_request(id : String, opts : OpenOptions) -> String {
+  agy_rpc_request(
+    id,
+    "session/new",
+    agy_open_params(None, opts.cwd, opts.mcp_url, opts.mcp_token, opts.instructions),
+  )
+}
+
+pub fn agy_session_load_request(id : String, session_id : String, opts : OpenOptions) -> String {
+  agy_rpc_request(
+    id,
+    "session/load",
+    agy_open_params(Some(session_id), opts.cwd, opts.mcp_url, opts.mcp_token, opts.instructions),
+  )
+}
+
+pub fn agy_set_model_request(id : String, session_id : String, model_id : String) -> String {
+  agy_rpc_request(
+    id,
+    "session/set_model",
+    base_codec::json_obj([
+      ("sessionId", base_codec::json_str(session_id)),
+      ("modelId", base_codec::json_str(model_id)),
+    ]),
+  )
+}
+
+pub fn agy_prompt_request(id : String, session_id : String, text : String) -> String {
+  agy_rpc_request(
+    id,
+    "session/prompt",
+    base_codec::json_obj([
+      ("sessionId", base_codec::json_str(session_id)),
+      (
+        "prompt",
+        base_codec::json_arr([
+          base_codec::json_obj([
+            ("type", base_codec::json_str("text")),
+            ("text", base_codec::json_str(text)),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+}
+
+pub fn agy_cancel_notification(session_id : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("method", base_codec::json_str("session/cancel")),
+      ("params", base_codec::json_obj([("sessionId", base_codec::json_str(session_id))])),
+    ]),
+  )
+}
+
+/// Auto-approves a `session/request_permission` request, preferring `allow_always`,
+/// then `allow_once`, then the first option; falls back to `cancelled` if none has an `optionId`.
+pub fn agy_permission_response(id : base_codec::Json, options : Option[base_codec::Json]) -> String {
+  let mut allow_always : Option[String] = None
+  let mut allow_once : Option[String] = None
+  let mut first_opt : Option[String] = None
+  match options {
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        let opt_id = json_str_field(items[i], "optionId")
+        match opt_id {
+          Some(oid) => {
+            if first_opt is None {
+              first_opt = Some(oid)
+            }
+            let kind = json_str_field(items[i], "kind").unwrap_or("")
+            if kind == "allow_always" && (allow_always is None) {
+              allow_always = Some(oid)
+            } else if kind == "allow_once" && (allow_once is None) {
+              allow_once = Some(oid)
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let chosen = match allow_always {
+    Some(oid) => Some(oid)
+    None => {
+      match allow_once {
+        Some(oid) => Some(oid)
+        None => first_opt
+      }
+    }
+  }
+  let outcome = match chosen {
+    Some(oid) => {
+      base_codec::json_obj([
+        ("outcome", base_codec::json_str("selected")),
+        ("optionId", base_codec::json_str(oid)),
+      ])
+    }
+    None => base_codec::json_obj([("outcome", base_codec::json_str("cancelled"))])
+  }
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", id),
+      ("result", base_codec::json_obj([("outcome", outcome)])),
+    ]),
+  )
+}
+
+/// Refuses any non-permission server -> client JSON-RPC request, preserving exact `id`.
+pub fn agy_refuse_request_response(id : base_codec::Json, method : String) -> String {
+  base_codec::json_stringify(
+    base_codec::json_obj([
+      ("jsonrpc", base_codec::json_str("2.0")),
+      ("id", id),
+      (
+        "error",
+        base_codec::json_obj([
+          ("code", base_codec::json_int(-32601)),
+          ("message", base_codec::json_str(method + " is not supported")),
+        ]),
+      ),
+    ]),
+  )
+}
+
+/// Splits an Antigravity model ID into `(base_model, effort)` (e.g. `gemini-4-carbon-high`).
+pub fn agy_base_model(id : String) -> (String, Option[String]) {
+  let trimmed = trim_ascii(id)
+  let levels = agy_levels()
+  for i in 0..<levels.length() {
+    let suffix = "-" + levels[i]
+    if trimmed.ends_with(suffix) && trimmed.length() > suffix.length() {
+      return (trimmed.slice(0, trimmed.length() - suffix.length()), Some(levels[i]))
+    }
+  }
+  (trimmed, None)
+}
+
+fn push_unique_trimmed(out : Array[String], raw : String) -> Unit {
+  let t = trim_ascii(raw)
+  if t == "" {
+    return ()
+  }
+  for i in 0..<out.length() {
+    if out[i] == t {
+      return ()
+    }
+  }
+  out.push(t)
+}
+
+/// Extracts offered model IDs from `session/new` or `session/load` result (`currentModelId` first).
+pub fn agy_models_from_result(result : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  match base_codec::json_get(result, "models") {
+    Some(models) => {
+      match json_str_field(models, "currentModelId") {
+        Some(cur) => push_unique_trimmed(out, cur)
+        None => ()
+      }
+      match base_codec::json_get(models, "availableModels") {
+        Some(base_codec::Json::Arr(items)) => {
+          for i in 0..<items.length() {
+            match json_str_field(items[i], "modelId") {
+              Some(mid) => push_unique_trimmed(out, mid)
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+fn array_contains_str(items : Array[String], needle : String) -> Bool {
+  for i in 0..<items.length() {
+    if items[i] == needle {
+      return true
+    }
+  }
+  false
+}
+
+/// Resolves `(model, effort)` against the offered `available` catalog.
+/// Returns `None` if no variant of `model` exists in a non-empty catalog.
+pub fn agy_variant(model : String, effort : Option[String], available : Array[String]) -> Option[String] {
+  let (base, inline_effort) = agy_base_model(model)
+  let wanted = match effort {
+    Some(e) if agy_level_valid(e) => Some(e)
+    _ => inline_effort
+  }
+  if available.length() == 0 {
+    return Some(
+      match wanted {
+        Some(w) => base + "-" + w
+        None => model
+      },
+    )
+  }
+  match wanted {
+    Some(w) => {
+      let cand = base + "-" + w
+      if array_contains_str(available, cand) {
+        return Some(cand)
+      }
+    }
+    None => ()
+  }
+  if array_contains_str(available, model) {
+    return Some(model)
+  }
+  if array_contains_str(available, base) {
+    return Some(base)
+  }
+  let variants : Array[String] = []
+  for i in 0..<available.length() {
+    let (m_base, _) = agy_base_model(available[i])
+    if m_base == base {
+      variants.push(available[i])
+    }
+  }
+  if variants.length() == 0 {
+    return None
+  }
+  if array_contains_str(variants, base + "-medium") {
+    return Some(base + "-medium")
+  }
+  if array_contains_str(variants, base + "-high") {
+    return Some(base + "-high")
+  }
+  Some(variants[0])
+}
+
+/// Extracts human-readable error text from a JSON-RPC error object.
+pub fn agy_error_text(error : base_codec::Json) -> String {
+  let raw_msg = match json_str_field(error, "message") {
+    Some(m) => {
+      if m.starts_with("Internal error: ") {
+        m.slice(16, m.length())
+      } else {
+        m
+      }
+    }
+    None => base_codec::json_stringify(error)
+  }
+  let suffix = match base_codec::json_get(error, "data") {
+    Some(base_codec::Json::Str(s)) => ": " + s
+    Some(data_obj) => {
+      match json_str_field(data_obj, "message") {
+        Some(dm) => ": " + dm
+        None => {
+          match json_str_field(data_obj, "details") {
+            Some(dd) => ": " + dd
+            None => ""
+          }
+        }
+      }
+    }
+    None => ""
+  }
+  raw_msg + suffix
+}
+
+/// Classifies an Antigravity error message into `Auth` / `RateLimit` / `Model`.
+pub fn classify_agy_failure(text : String) -> FailureReason {
+  let lower = ascii_lower(text)
+  if lower.contains("authentication required") ||
+  lower.contains("not logged into antigravity") ||
+  lower.contains("authentication expired") ||
+  lower.contains("couldn't sign in") ||
+  lower.contains("invalid_grant") ||
+  lower.contains("unauthenticated") ||
+  lower.contains("token expired") ||
+  lower.contains("verification required") ||
+  lower.contains("code 401") {
+    return FailureReason::Auth
+  }
+  if lower.contains("resource_exhausted") ||
+  lower.contains("quota") ||
+  lower.contains("rate limit") ||
+  lower.contains("code 429") {
+    return FailureReason::RateLimit
+  }
+  FailureReason::Model
+}
+
+fn last_line_trimmed(s : String) -> String {
+  let text = trim_ascii(s)
+  let mut nl = -1
+  for i in 0..<text.length() {
+    if text.code_unit_at(i) == 10 {
+      nl = i
+    }
+  }
+  if nl < 0 {
+    text
+  } else {
+    trim_ascii(text.slice(nl + 1, text.length()))
+  }
+}
+
+/// Detects CLI-injected `⚠` failure notice lines in an `end_turn` response.
+pub fn agy_notice_failure(said : String) -> Option[FailureReason] {
+  let text = trim_ascii(said)
+  if text == "" {
+    return None
+  }
+  let last = last_line_trimmed(text)
+  let lower = ascii_lower(last)
+  if !lower.starts_with("\xe2\x9a\xa0") {
+    return None
+  }
+  if lower == "\xe2\x9a\xa0 agent execution terminated due to error." {
+    return Some(FailureReason::Other)
+  }
+  if lower.starts_with("\xe2\x9a\xa0 agent executor error:") {
+    let reason = classify_agy_failure(last)
+    return Some(
+      match reason {
+        FailureReason::Model => FailureReason::Other
+        other => other
+      },
+    )
+  }
+  if lower.starts_with("\xe2\x9a\xa0 unauthenticated") ||
+  lower.starts_with("\xe2\x9a\xa0 verification required") {
+    return Some(FailureReason::Auth)
+  }
+  if lower.starts_with("\xe2\x9a\xa0 individual quota reached") ||
+  lower.starts_with("\xe2\x9a\xa0 third-party quota reached") {
+    return Some(FailureReason::RateLimit)
+  }
+  if lower.starts_with("\xe2\x9a\xa0 unable to submit request") {
+    return Some(FailureReason::Other)
+  }
+  if text.contains("\n") {
+    return None
+  }
+  match classify_agy_failure(last) {
+    FailureReason::Model => None
+    other => Some(other)
+  }
+}
+
+pub fn agy_is_no_catalog_error(msg : String) -> Bool {
+  msg == AGY_NO_CATALOG_MESSAGE || msg.starts_with(AGY_NO_CATALOG_MESSAGE)
+}
+
+/// Computes `TurnOutcome` from a `session/prompt` response and the turn's final assistant text.
+pub fn agy_outcome(answer : base_codec::Json, said : String) -> TurnOutcome {
+  match base_codec::json_get(answer, "error") {
+    Some(err_val) if !(err_val is base_codec::Json::Null) => {
+      let text = agy_error_text(err_val)
+      return TurnOutcome::Failed(classify_agy_failure(text), truncate_bytes_utf8(text, 1000))
+    }
+    _ => ()
+  }
+  let stop = match base_codec::json_get(answer, "result") {
+    Some(res) => json_str_field(res, "stopReason").unwrap_or("")
+    None => ""
+  }
+  if stop == "cancelled" {
+    return TurnOutcome::Aborted
+  }
+  if stop == "refusal" {
+    return TurnOutcome::Failed(FailureReason::Model, "the model refused")
+  }
+  match agy_notice_failure(said) {
+    Some(reason) => {
+      return TurnOutcome::Failed(reason, truncate_bytes_utf8(last_line_trimmed(said), 1000))
+    }
+    None => ()
+  }
+  TurnOutcome::Completed
+}
+
+fn is_mcp_tool_ident(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+/// Normalizes an ACP tool call title: `Run mcp_comma_<name>` / `mcp_comma_<name>` -> `mcp__comma__<name>`.
+pub fn agy_tool_name(update : base_codec::Json) -> String {
+  match json_str_field(update, "title") {
+    Some(title) if title != "" => {
+      let body = if title.starts_with("Run ") {
+        title.slice(4, title.length())
+      } else {
+        title
+      }
+      if body.starts_with("mcp_comma_") {
+        let suffix = body.slice(10, body.length())
+        if is_mcp_tool_ident(suffix) {
+          return "mcp__comma__" + suffix
+        }
+      }
+      return truncate_bytes_utf8(title, 200)
+    }
+    _ => ()
+  }
+  match json_str_field(update, "kind") {
+    Some(k) if k != "" => truncate_bytes_utf8(k, 200)
+    _ => "tool"
+  }
+}
+
+/// Extracts tool output text from ACP `content` blocks or `rawOutput`.
+pub fn agy_tool_output(update : base_codec::Json) -> String {
+  let parts : Array[String] = []
+  match base_codec::json_get(update, "content") {
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        let item = items[i]
+        let nested_text = match base_codec::json_get(item, "content") {
+          Some(inner) => json_str_field(inner, "text")
+          None => None
+        }
+        match nested_text {
+          Some(t) => parts.push(t)
+          None => {
+            match json_str_field(item, "text") {
+              Some(t) => parts.push(t)
+              None => {
+                if json_str_field(item, "type") == Some("diff") {
+                  match json_str_field(item, "path") {
+                    Some(p) => parts.push("(edited " + p + ")")
+                    None => ()
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  if parts.length() == 0 {
+    match base_codec::json_get(update, "rawOutput") {
+      Some(base_codec::Json::Str(s)) => parts.push(s)
+      Some(other) if !(other is base_codec::Json::Null) => parts.push(base_codec::json_stringify(other))
+      _ => ()
+    }
+  }
+  join_sep(parts, "\n")
+}
+
+struct AgySaidState {
+  id : String
+  step : String
+  mut text : String
+}
+
+struct AgyCallState {
+  name : String
+  mut input : Option[String]
+  mut output : String
+}
+
+/// Stateful `session/update` -> `LiveEvent` translator (aligned with `AgyLive` in `agy.ts`).
+pub struct AgyLive {
+  mut said : Option[AgySaidState]
+  calls : Map[String, AgyCallState]
+  call_order : Array[String]
+  mut seq : Int
+}
+
+pub fn AgyLive::new() -> AgyLive {
+  AgyLive::{ said: None, calls: Map::new(), call_order: [], seq: 0 }
+}
+
+pub fn AgyLive::call_open(self : AgyLive) -> Bool {
+  self.calls.length() > 0
+}
+
+pub fn AgyLive::last_text(self : AgyLive) -> String {
+  match self.said {
+    Some(s) if s.step == "text" => s.text
+    _ => ""
+  }
+}
+
+fn AgyLive::end_said(self : AgyLive, out : Array[LiveEvent]) -> Unit {
+  match self.said {
+    Some(s) => {
+      out.push(LiveEvent::End(s.id))
+      self.said = None
+    }
+    None => ()
+  }
+}
+
+fn raw_input_string(v : Option[base_codec::Json]) -> Option[String] {
+  match v {
+    None | Some(base_codec::Json::Null) => None
+    Some(base_codec::Json::Str(s)) => Some(truncate_bytes_utf8(s, 4000))
+    Some(other) => Some(truncate_bytes_utf8(base_codec::json_stringify(other), 4000))
+  }
+}
+
+pub fn AgyLive::feed(self : AgyLive, update : base_codec::Json) -> Array[LiveEvent] {
+  let out : Array[LiveEvent] = []
+  let kind = json_str_field(update, "sessionUpdate").unwrap_or("")
+  if kind == "agent_message_chunk" || kind == "agent_thought_chunk" {
+    let text = match base_codec::json_get(update, "content") {
+      Some(c) => json_str_field(c, "text").unwrap_or("")
+      None => ""
+    }
+    let step = if kind == "agent_message_chunk" { "text" } else { "thinking" }
+    match self.said {
+      Some(s) if s.step != step => self.end_said(out)
+      _ => ()
+    }
+    if self.said is None {
+      self.seq = self.seq + 1
+      let id = step + ":" + self.seq.to_string()
+      self.said = Some(AgySaidState::{ id: id, step: step, text: "" })
+      out.push(LiveEvent::Phase("responding"))
+      out.push(LiveEvent::Start(id, step, None, None))
+    }
+    if text != "" {
+      match self.said {
+        Some(s) => {
+          s.text = s.text + text
+          out.push(LiveEvent::Delta(s.id, "text", text))
+        }
+        None => ()
+      }
+    }
+  } else if kind == "tool_call" || kind == "tool_call_update" {
+    let call_id = json_str_field(update, "toolCallId").unwrap_or("")
+    if call_id == "" {
+      return out
+    }
+    let id = "call:" + call_id
+    self.end_said(out)
+    let mut call_opt = self.calls.get(id)
+    if (call_opt is None) && kind == "tool_call" {
+      let name = agy_tool_name(update)
+      let inp = raw_input_string(base_codec::json_get(update, "rawInput"))
+      let st = AgyCallState::{ name: name, input: inp, output: "" }
+      self.calls.set(id, st)
+      self.call_order.push(id)
+      out.push(LiveEvent::Phase("working"))
+      out.push(LiveEvent::Start(id, "tool", Some(name), inp))
+      call_opt = Some(st)
+    }
+    match call_opt {
+      None => return out
+      Some(call) => {
+        if call.input is None {
+          call.input = raw_input_string(base_codec::json_get(update, "rawInput"))
+        }
+        let output = agy_tool_output(update)
+        if output != "" && output != call.output {
+          let delta = if output.starts_with(call.output) {
+            output.slice(call.output.length(), output.length())
+          } else {
+            output
+          }
+          call.output = output
+          if delta != "" {
+            out.push(LiveEvent::Delta(id, "output", truncate_bytes_utf8(delta, 4000)))
+          }
+        }
+        let status = json_str_field(update, "status").unwrap_or("")
+        if status == "completed" || status == "failed" {
+          let _ = self.calls.remove(id)
+          out.push(LiveEvent::End(id))
+        }
+      }
+    }
+  }
+  out
+}
+
+pub fn AgyLive::end(self : AgyLive) -> Array[LiveEvent] {
+  let out : Array[LiveEvent] = []
+  self.end_said(out)
+  for i in 0..<self.call_order.length() {
+    let id = self.call_order[i]
+    if self.calls.get(id).is_some() {
+      let _ = self.calls.remove(id)
+      out.push(LiveEvent::End(id))
+    }
+  }
+  self.call_order.clear()
+  out
+}
+
+pub enum AgyStage {
+  Initializing
+  Opening
+  SettingModel
+  Ready
+  Failed
+}
+
+/// ACP JSON-RPC 2.0 session protocol state machine for `agy acp`.
+pub struct AgyParser {
+  pub cwd : String
+  pub mcp_url : String
+  pub mcp_token : String
+  pub instructions : String
+  pub resume : Option[String]
+  pub requested_model : Option[String]
+  pub requested_effort : Option[String]
+  pub mut stage : AgyStage
+  pub mut open : Bool
+  pub mut session_id : Option[String]
+  pub mut available_models : Array[String]
+  pub mut no_catalog : Bool
+  pub mut needs_catalog_retry : Bool
+  pub mut retry_attempt : Int
+  pub mut awaiting_retry : Bool
+  pub mut retry_at_ms : Int64
+  pub mut open_timeout_ms : Int64
+  pub mut stall_timeout_ms : Int64
+  pub mut catalog_retry_ms : Array[Int64]
+  pub mut open_deadline_ms : Int64
+  pub mut stall_deadline_ms : Int64
+  pub mut launch_spec : Option[LaunchSpec]
+  pub mut busy : Bool
+  pub mut aborting : Bool
+  pub mut owner : Option[String]
+  pub superseded : Array[String]
+  pub live : AgyLive
+  pub pending_writes : Array[String]
+  pub mut open_error : Option[(FailureReason, String)]
+}
+
+pub fn AgyParser::new(opts : OpenOptions) -> AgyParser {
+  AgyParser::{
+    cwd: opts.cwd,
+    mcp_url: opts.mcp_url,
+    mcp_token: opts.mcp_token,
+    instructions: opts.instructions,
+    resume: opts.resume,
+    requested_model: opts.model,
+    requested_effort: opts.effort,
+    stage: AgyStage::Initializing,
+    open: false,
+    session_id: opts.resume,
+    available_models: [],
+    no_catalog: false,
+    needs_catalog_retry: false,
+    retry_attempt: 0,
+    awaiting_retry: false,
+    retry_at_ms: 0L,
+    open_timeout_ms: AGY_OPEN_MS,
+    stall_timeout_ms: AGY_STALL_MS,
+    catalog_retry_ms: agy_catalog_retry_ms(),
+    open_deadline_ms: 0L,
+    stall_deadline_ms: 0L,
+    launch_spec: None,
+    busy: false,
+    aborting: false,
+    owner: None,
+    superseded: [],
+    live: AgyLive::new(),
+    pending_writes: [],
+    open_error: None,
+  }
+}
+
+pub fn AgyParser::arm_open(self : AgyParser, now : Int64) -> Unit {
+  if self.open || self.awaiting_retry || (self.stage is AgyStage::Failed) || self.open_timeout_ms <= 0L {
+    self.open_deadline_ms = 0L
+  } else {
+    self.open_deadline_ms = now + self.open_timeout_ms
+  }
+}
+
+pub fn AgyParser::arm_stall(self : AgyParser, now : Int64) -> Unit {
+  if !self.open || !self.busy || self.aborting || self.live.call_open() || self.stall_timeout_ms <= 0L {
+    self.stall_deadline_ms = 0L
+  } else {
+    self.stall_deadline_ms = now + self.stall_timeout_ms
+  }
+}
+
+pub fn AgyParser::reset_for_retry(self : AgyParser) -> Unit {
+  self.stage = AgyStage::Initializing
+  self.open = false
+  self.session_id = self.resume
+  self.available_models.clear()
+  self.no_catalog = false
+  self.needs_catalog_retry = false
+  self.awaiting_retry = false
+  self.retry_at_ms = 0L
+  self.open_deadline_ms = 0L
+  self.stall_deadline_ms = 0L
+  self.pending_writes.clear()
+  self.open_error = None
+}
+
+fn AgyParser::fail_open(
+  self : AgyParser,
+  reason : FailureReason,
+  msg : String,
+  out : Array[RuntimeEvent],
+) -> Unit {
+  self.stage = AgyStage::Failed
+  self.open = false
+  self.open_deadline_ms = 0L
+  self.open_error = Some((reason, msg))
+  out.push(RuntimeEvent::OpenFailed(reason, msg))
+}
+
+fn remove_str(items : Array[String], needle : String) -> Bool {
+  for i in 0..<items.length() {
+    if items[i] == needle {
+      let _ = items.remove(i)
+      return true
+    }
+  }
+  false
+}
+
+pub fn AgyParser::feed_line(self : AgyParser, line : String) -> Array[RuntimeEvent] {
+  let out : Array[RuntimeEvent] = []
+  let trimmed = trim_ascii(line)
+  if trimmed == "" {
+    return out
+  }
+  let msg = match base_codec::json_parse(trimmed) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return out
+  }
+  let raw_id = is_non_null_json_id(base_codec::json_get(msg, "id"))
+  let method_opt = json_str_field(msg, "method")
+
+  // 1. Server -> client notification or request.
+  match method_opt {
+    Some(method) => {
+      if method == "session/update" {
+        // Ignore replay updates emitted during `session/load` or while idle.
+        if !self.open || !self.busy {
+          return out
+        }
+        let params = match base_codec::json_get(msg, "params") {
+          Some(p) => p
+          None => return out
+        }
+        match json_str_field(params, "sessionId") {
+          Some(sid) if sid != "" => {
+            match self.session_id {
+              Some(cur) if cur == sid => ()
+              _ => return out
+            }
+          }
+          _ => ()
+        }
+        match base_codec::json_get(params, "update") {
+          Some(upd) => {
+            let live_evs = self.live.feed(upd)
+            for i in 0..<live_evs.length() {
+              out.push(RuntimeEvent::Live(live_evs[i]))
+            }
+          }
+          None => ()
+        }
+        return out
+      }
+      match raw_id {
+        Some(req_id) => {
+          if method == "session/request_permission" {
+            let options = match base_codec::json_get(msg, "params") {
+              Some(p) => base_codec::json_get(p, "options")
+              None => None
+            }
+            self.pending_writes.push(agy_permission_response(req_id, options))
+          } else {
+            self.pending_writes.push(agy_refuse_request_response(req_id, method))
+          }
+        }
+        None => ()
+      }
+      return out
+    }
+    None => ()
+  }
+
+  // 2. JSON-RPC response (string `id`).
+  let resp_id = match raw_id {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return out
+  }
+
+  if resp_id == "init" {
+    match self.stage {
+      AgyStage::Initializing => ()
+      _ => return out
+    }
+    match base_codec::json_get(msg, "error") {
+      Some(err_val) if !(err_val is base_codec::Json::Null) => {
+        let text = "agy initialize: " + agy_error_text(err_val)
+        self.fail_open(classify_agy_failure(text), truncate_bytes_utf8(text, 1000), out)
+        return out
+      }
+      _ => ()
+    }
+    self.stage = AgyStage::Opening
+    let req = match self.resume {
+      Some(sid) => {
+        self.session_id = Some(sid)
+        agy_rpc_request(
+          "open",
+          "session/load",
+          agy_open_params(Some(sid), self.cwd, self.mcp_url, self.mcp_token, self.instructions),
+        )
+      }
+      None => {
+        agy_rpc_request(
+          "open",
+          "session/new",
+          agy_open_params(None, self.cwd, self.mcp_url, self.mcp_token, self.instructions),
+        )
+      }
+    }
+    self.pending_writes.push(req)
+    return out
+  }
+
+  if resp_id == "open" {
+    match self.stage {
+      AgyStage::Opening => ()
+      _ => return out
+    }
+    match base_codec::json_get(msg, "error") {
+      Some(err_val) if !(err_val is base_codec::Json::Null) => {
+        let method_name = if self.resume.is_some() { "session/load" } else { "session/new" }
+        let text = "agy " + method_name + ": " + agy_error_text(err_val)
+        self.fail_open(classify_agy_failure(text), truncate_bytes_utf8(text, 1000), out)
+        return out
+      }
+      _ => ()
+    }
+    let result = match base_codec::json_get(msg, "result") {
+      Some(r) => r
+      None => base_codec::json_obj([])
+    }
+    let sid = match self.resume {
+      Some(r) => r
+      None => {
+        let new_id = json_str_field(result, "sessionId").unwrap_or("")
+        if !is_valid_agy_session_id(new_id) {
+          self.fail_open(FailureReason::Other, "agy session/new named no session", out)
+          return out
+        }
+        self.session_id = Some(new_id)
+        new_id
+      }
+    }
+    let available = agy_models_from_result(result)
+    self.available_models = available
+    if available.length() == 0 {
+      self.no_catalog = true
+      self.needs_catalog_retry = true
+      self.open_deadline_ms = 0L
+      return out
+    }
+    match self.requested_model {
+      Some(m) => {
+        match agy_variant(m, self.requested_effort, available) {
+          None => {
+            self.fail_open(FailureReason::Model, "Antigravity CLI offers no model " + m, out)
+            return out
+          }
+          Some(target) => {
+            if target != available[0] {
+              self.stage = AgyStage::SettingModel
+              self.pending_writes.push(agy_set_model_request("model:1", sid, target))
+              return out
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    self.open = true
+    self.stage = AgyStage::Ready
+    self.open_deadline_ms = 0L
+    out.push(RuntimeEvent::SessionReady(sid))
+    return out
+  }
+
+  if resp_id == "model:1" {
+    match self.stage {
+      AgyStage::SettingModel => ()
+      _ => return out
+    }
+    match base_codec::json_get(msg, "error") {
+      Some(err_val) if !(err_val is base_codec::Json::Null) => {
+        let text = "agy session/set_model: " + agy_error_text(err_val)
+        self.fail_open(classify_agy_failure(text), truncate_bytes_utf8(text, 1000), out)
+        return out
+      }
+      _ => ()
+    }
+    self.open = true
+    self.stage = AgyStage::Ready
+    self.open_deadline_ms = 0L
+    match self.session_id {
+      Some(sid) => out.push(RuntimeEvent::SessionReady(sid))
+      None => ()
+    }
+    return out
+  }
+
+  if !resp_id.starts_with("prompt:") {
+    return out
+  }
+  if remove_str(self.superseded, resp_id) {
+    return out
+  }
+  match self.owner {
+    Some(cur) if cur == resp_id => ()
+    _ => return out
+  }
+  let said = self.live.last_text()
+  let ended = self.live.end()
+  for i in 0..<ended.length() {
+    out.push(RuntimeEvent::Live(ended[i]))
+  }
+  let has_err = match base_codec::json_get(msg, "error") {
+    Some(e) if !(e is base_codec::Json::Null) => true
+    _ => false
+  }
+  let outcome = if self.aborting && has_err {
+    TurnOutcome::Aborted
+  } else {
+    agy_outcome(msg, said)
+  }
+  self.busy = false
+  self.aborting = false
+  self.owner = None
+  self.superseded.clear()
+  out.push(RuntimeEvent::TurnEnded(outcome))
+  out
+}

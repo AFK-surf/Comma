@@ -62,4 +62,92 @@ fn main() {
         build.file(q.join(f));
     }
     build.compile("lan_script");
+
+    if env::var_os("CARGO_FEATURE_CODE_ACT_QJS").is_some() {
+        build_code_act(&manifest_dir);
+    }
+}
+
+fn build_code_act(manifest_dir: &std::path::Path) {
+    let code_act_dir = manifest_dir.join("code-act");
+    let qjsng_dir = code_act_dir.join("qjsng");
+    let shim_c = code_act_dir.join("code_act_shim.c");
+    let prefix_h = code_act_dir.join("qjsng_prefix.h");
+
+    // Guardrail: never bundle OS/FS/network stdlib modules into the Code-Act sandbox.
+    assert!(
+        !qjsng_dir.join("quickjs-libc.c").exists(),
+        "quickjs-libc.c must never be vendored into code-act/qjsng"
+    );
+
+    println!("cargo:rerun-if-changed=code-act/code_act_shim.c");
+    println!("cargo:rerun-if-changed=code-act/qjsng_prefix.h");
+    println!("cargo:rerun-if-changed=code-act/vm_setup.js");
+    println!("cargo:rerun-if-changed=code-act/qjsng/SHA256SUMS");
+
+    let qjsng_headers = [
+        "builtin-array-fromasync.h",
+        "builtin-iterator-zip-keyed.h",
+        "builtin-iterator-zip.h",
+        "cutils.h",
+        "dtoa.h",
+        "libregexp-opcode.h",
+        "libregexp.h",
+        "libunicode-table.h",
+        "libunicode.h",
+        "list.h",
+        "quickjs-atom.h",
+        "quickjs-c-atomics.h",
+        "quickjs-opcode.h",
+        "quickjs.h",
+    ];
+    let qjsng_sources = ["dtoa.c", "libregexp.c", "libunicode.c", "quickjs.c"];
+    for file in qjsng_headers.iter().chain(qjsng_sources.iter()) {
+        let path = qjsng_dir.join(file);
+        assert!(path.is_file(), "missing vendored QuickJS-NG file: {}", path.display());
+        println!("cargo:rerun-if-changed=code-act/qjsng/{file}");
+    }
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    let mut build = cc::Build::new();
+    build
+        .include(&qjsng_dir)
+        .define("QUICKJS_NG_BUILD", None)
+        .warnings(false)
+        .file(&shim_c);
+
+    if target_env == "msvc" {
+        build
+            .flag(format!("/FI{}", prefix_h.display()))
+            .flag_if_supported("/std:c11")
+            .flag_if_supported("/experimental:c11atomics")
+            .define("WIN32_LEAN_AND_MEAN", None)
+            .define("_WIN32_WINNT", Some("0x0601"))
+            .define("_CRT_SECURE_NO_WARNINGS", None)
+            .define("_CRT_NONSTDC_NO_DEPRECATE", None);
+    } else {
+        build
+            .flag("-include")
+            .flag(prefix_h.to_str().expect("UTF-8 path to qjsng_prefix.h"))
+            .flag_if_supported("-std=gnu11")
+            .flag_if_supported("-funsigned-char")
+            .flag_if_supported("-fvisibility=hidden")
+            .define("_GNU_SOURCE", None);
+        if target_os == "windows" {
+            build
+                .define("WIN32_LEAN_AND_MEAN", None)
+                .define("_WIN32_WINNT", Some("0x0601"));
+        }
+    }
+
+    for src in qjsng_sources {
+        build.file(qjsng_dir.join(src));
+    }
+    build.compile("code_act_qjsng");
+
+    if target_os != "windows" {
+        println!("cargo:rustc-link-lib=m");
+    }
 }

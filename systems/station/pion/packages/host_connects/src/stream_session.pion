@@ -1,0 +1,1432 @@
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+
+pub let READ_STREAM_CHUNK_BYTES : Int = 262144
+pub let MAX_PENDING_WRITE_STREAMS : Int = 16
+pub let MAX_CONCURRENT_STREAM_WRITES : Int = 4
+pub let READ_STREAM_ACK_TIMEOUT_MS : Int64 = 60000L
+pub let CONNECTION_DRAIN_TIMEOUT_MS : Int64 = 2500L
+pub let ERR_CONNECTION_WORKERS_STUCK : String = "ConnectionWorkersStuck"
+pub let SCOPE_ABORT_WRITE_REASON : String = "write_stream cancelled: station scope restricted"
+pub let STREAM_OVERLOAD_ERROR : String = "station stream capacity exhausted"
+
+/// Build a `stream` data chunk message carrying raw bytes (`0x02` binary when negotiated,
+/// base64 JSON text otherwise via `host_runtime::encode_outgoing`).
+pub fn stream_data_frame_message(
+  id : String,
+  data : Bytes,
+  eof : Bool,
+  seq : Int64,
+) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some("data"),
+        data: host_runtime::StreamData::RawBytes(data),
+        eof: Option::Some(eof),
+        seq: host_runtime::StreamSeq::Int(seq),
+        extra: [],
+      },
+    ),
+  )
+}
+
+/// Build an empty EOF data stream frame (used for 0-byte `read_stream` and `read_ref` commit frame).
+pub fn stream_eof_commit_message(id : String, seq : Int64) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some("data"),
+        data: host_runtime::StreamData::Absent,
+        eof: Option::Some(true),
+        seq: host_runtime::StreamSeq::Int(seq),
+        extra: [],
+      },
+    ),
+  )
+}
+
+/// Build a `stream` ACK frame for `write_stream`.
+pub fn stream_ack_message(id : String, seq : Int64) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some("ack"),
+        data: host_runtime::StreamData::Absent,
+        eof: Option::None,
+        seq: host_runtime::StreamSeq::Int(seq),
+        extra: [],
+      },
+    ),
+  )
+}
+
+/// Build a `stream` done frame reporting final written byte count for `write_stream`.
+pub fn stream_done_message(id : String, size : Int64) -> host_runtime::ConnectorMessage {
+  let payload = "{\"size\":" + size.to_string() + "}"
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some("done"),
+        data: host_runtime::StreamData::Text(payload),
+        eof: Option::Some(true),
+        seq: host_runtime::StreamSeq::Absent,
+        extra: [],
+      },
+    ),
+  )
+}
+
+/// Build a `stream` error-done frame for `write_stream` failures and scope-downgrade cancellations.
+pub fn stream_error_done_message(id : String, error : String) -> host_runtime::ConnectorMessage {
+  host_runtime::connector_message(
+    [
+      json::field("id", json::JsonValue::JStr(id)),
+      json::field("type", json::JsonValue::JStr("stream")),
+      json::field("error", json::JsonValue::JStr(error)),
+    ],
+    Option::Some(
+      host_runtime::StreamPayload::{
+        channel: Option::Some("done"),
+        data: host_runtime::StreamData::Absent,
+        eof: Option::Some(true),
+        seq: host_runtime::StreamSeq::Absent,
+        extra: [],
+      },
+    ),
+  )
+}
+
+/// Immutable, `Send`-safe representation of one incoming `write_stream` frame queued
+/// synchronously in socket arrival order and executed asynchronously by the 4-slot stream pool.
+pub struct PendingStreamFrame {
+  pub conn_gen : Int64
+  pub seq : Int64
+  pub eof : Bool
+  pub has_data : Bool
+  pub raw_bin : Option[ImmBytes]
+  pub raw_text : String
+}
+
+struct PendingWriteState {
+  mut file : Option[fs::File]
+  mut closed : Bool
+  mut aborted_externally : Bool
+  mut size : Int64
+  mut in_write : Bool
+  mut draining : Bool
+  queue : Array[PendingStreamFrame]
+}
+
+pub struct PendingWrite {
+  pub write_token : UInt64
+  pub conn_gen : Int64
+  write_lock : Mutex[Unit]
+  state : Mutex[PendingWriteState]
+}
+
+fn pending_write_new(write_token : UInt64, conn_gen : Int64) -> PendingWrite {
+  PendingWrite::{
+    write_token: write_token,
+    conn_gen: conn_gen,
+    write_lock: Mutex::new(()),
+    state: Mutex::new(
+      PendingWriteState::{
+        file: None,
+        closed: false,
+        aborted_externally: false,
+        size: 0L,
+        in_write: false,
+        draining: false,
+        queue: [],
+      },
+    ),
+  }
+}
+
+fn PendingWrite::set_file(self : PendingWrite, f : fs::File) -> Bool {
+  self.state.with_lock(fn(st) {
+    if st.closed {
+      false
+    } else {
+      st.file = Some(f)
+      true
+    }
+  })
+}
+
+pub fn PendingWrite::current_size(self : PendingWrite) -> Int64 {
+  self.state.with_lock(fn(st) { st.size })
+}
+
+pub fn PendingWrite::is_closed(self : PendingWrite) -> Bool {
+  self.state.with_lock(fn(st) { st.closed })
+}
+
+pub fn PendingWrite::was_aborted_externally(self : PendingWrite) -> Bool {
+  self.state.with_lock(fn(st) { st.aborted_externally })
+}
+
+/// Append a frame to this stream's FIFO queue synchronously on the WS thread.
+/// Returns `(enqueued, should_schedule_worker)`.
+fn PendingWrite::enqueue_frame(self : PendingWrite, frame : PendingStreamFrame) -> (Bool, Bool) {
+  self.state.with_lock(fn(st) {
+    if st.closed {
+      (false, false)
+    } else {
+      st.queue.push(frame)
+      if !st.draining {
+        st.draining = true
+        (true, true)
+      } else {
+        (true, false)
+      }
+    }
+  })
+}
+
+/// Pop the head of this stream's FIFO queue for the active stream worker.
+/// Resets `draining = false` when closed or empty so a future arrival reschedules cleanly.
+fn PendingWrite::pop_next_frame(self : PendingWrite) -> Option[PendingStreamFrame] {
+  self.state.with_lock(fn(st) {
+    if st.closed || st.queue.length() == 0 {
+      st.draining = false
+      None
+    } else {
+      let head = st.queue[0]
+      let mut i = 1
+      while i < st.queue.length() {
+        st.queue[i - 1] = st.queue[i]
+        i = i + 1
+      }
+      let _ = st.queue.pop()
+      Some(head)
+    }
+  })
+}
+
+/// Perform one write without holding `state` during `fs::write_all`. If `abort_nonblocking`
+/// flipped `closed` while `fs::write_all` was blocked, this thread closes the deferred fd
+/// immediately upon return (preventing both blocking cancel and fd-reuse races).
+/// Checks `st.closed || stop.load() != 0` before entering `fs::write_all` so cancelled or
+/// stopped streams never start a new blocking write.
+fn PendingWrite::write_with_deferred_close(
+  self : PendingWrite,
+  w : World,
+  stop : AtomicInt,
+  data : Bytes,
+) -> Result[Int64, String] {
+  let maybe_file = self.state.with_lock(fn(st) {
+    if st.closed || stop.load() != 0 {
+      None
+    } else {
+      match st.file {
+        Some(h) => {
+          st.in_write = true
+          Some(h)
+        }
+        None => None
+      }
+    }
+  })
+  let f = match maybe_file {
+    Some(h) => h
+    None => return Err("write stream is closed")
+  }
+  let write_err = if data.length() > 0 {
+    match fs::write_all(w, f, data) {
+      Ok(()) => ""
+      Err(e) => io_error_message(e, "write", f.path)
+    }
+  } else {
+    ""
+  }
+  let (to_close, outcome) = self.state.with_lock(fn(st) {
+    st.in_write = false
+    if st.closed {
+      let prev = st.file
+      st.file = None
+      (prev, Err("write stream is closed"))
+    } else if write_err != "" {
+      (None, Err(write_err))
+    } else {
+      st.size = st.size + data.length().to_int64()
+      (None, Ok(st.size))
+    }
+  })
+  match to_close {
+    Some(h) => {
+      let _ = fs::close(w, h)
+    }
+    None => ()
+  }
+  outcome
+}
+
+/// Append `data` sequentially to this pending write; fails immediately once closed.
+pub fn PendingWrite::write(self : PendingWrite, w : World, data : Bytes) -> Result[Int64, String] {
+  let no_stop = AtomicInt::new(0)
+  self.write_lock.with_lock(fn(_) { self.write_with_deferred_close(w, no_stop, data) })
+}
+
+/// Immediately revoke write authority without waiting on any blocked `fs::write_all`.
+/// Drops any queued (not yet started) frames, returning the number of dropped frame slots.
+/// If no write is currently in flight, closes the file descriptor immediately; otherwise
+/// defers close to the active writer when its syscall returns (zero fd-reuse race, zero block).
+pub fn PendingWrite::abort_nonblocking(self : PendingWrite, w : World, external : Bool) -> Int {
+  let (dropped, to_close) = self.state.with_lock(fn(st) {
+    st.closed = true
+    if external {
+      st.aborted_externally = true
+    }
+    let n = st.queue.length()
+    while st.queue.length() > 0 {
+      let _ = st.queue.pop()
+    }
+    let prev = if !st.in_write {
+      let f = st.file
+      st.file = None
+      f
+    } else {
+      None
+    }
+    (n, prev)
+  })
+  match to_close {
+    Some(f) => {
+      let _ = fs::close(w, f)
+    }
+    None => ()
+  }
+  dropped
+}
+
+/// Non-blocking abort helper (preserves public API).
+pub fn PendingWrite::abort(self : PendingWrite, w : World) -> Unit {
+  let _ = self.abort_nonblocking(w, false)
+}
+
+struct AckWaiter {
+  token : Int64
+  ch : Channel[String]
+}
+
+pub struct ConnectionStreamMeta {
+  pub active_gen : Int64
+  pub conn_open : Bool
+  pub peer_binary_streams : Bool
+  pub identity : StatusIdentity
+}
+
+struct StreamSlotState {
+  mut in_use : Int
+  waiters : Array[Channel[Unit]]
+}
+
+/// Generation-fenced session state for bidirectional `0x02` streams (`read_stream`, `write_stream`, `read_ref`).
+/// Mirrors `systems/station/src/connector/session.ts` pending writes, ACK waits, and live identity checks.
+pub struct StreamSession {
+  stop : AtomicInt
+  outbound : Mutex[Array[OutboundFrame]]
+  active_waker : Mutex[Option[WsWaker]]
+  meta : Mutex[ConnectionStreamMeta]
+  writes : Mutex[Map[String, PendingWrite]]
+  acks : Mutex[Map[String, AckWaiter]]
+  stream_slots : Mutex[StreamSlotState]
+  next_write_token : Mutex[UInt64]
+  next_token : AtomicInt
+  ack_timeout_ms : Int64
+  pub tunnels : LanTunnelRegistry
+}
+
+pub fn stream_session_new_with_timeout(
+  stop : AtomicInt,
+  outbound : Mutex[Array[OutboundFrame]],
+  active_waker : Mutex[Option[WsWaker]],
+  ack_timeout_ms : Int64,
+) -> StreamSession {
+  StreamSession::{
+    stop: stop,
+    outbound: outbound,
+    active_waker: active_waker,
+    meta: Mutex::new(
+      ConnectionStreamMeta::{
+        active_gen: 0L,
+        conn_open: false,
+        peer_binary_streams: false,
+        identity: empty_status_identity(),
+      },
+    ),
+    writes: Mutex::new(Map::new()),
+    acks: Mutex::new(Map::new()),
+    stream_slots: Mutex::new(StreamSlotState::{ in_use: 0, waiters: [] }),
+    next_write_token: Mutex::new(0UL),
+    next_token: AtomicInt::new(0),
+    ack_timeout_ms: if ack_timeout_ms > 0L { ack_timeout_ms } else { READ_STREAM_ACK_TIMEOUT_MS },
+    tunnels: lan_tunnel_registry_new(),
+  }
+}
+
+pub fn StreamSession::stream_slots_in_use(self : StreamSession) -> Int {
+  self.stream_slots.with_lock(fn(st) { st.in_use })
+}
+
+fn StreamSession::try_acquire_stream_slot(self : StreamSession) -> Bool {
+  self.stream_slots.with_lock(fn(st) {
+    if st.in_use >= MAX_CONCURRENT_STREAM_WRITES {
+      false
+    } else {
+      st.in_use = st.in_use + 1
+      true
+    }
+  })
+}
+
+fn StreamSession::release_stream_slots(self : StreamSession, count : Int) -> Unit {
+  if count <= 0 {
+    return
+  }
+  let to_wake = self.stream_slots.with_lock(fn(st) {
+    let next = st.in_use - count
+    st.in_use = if next < 0 { 0 } else { next }
+    if st.in_use == 0 && st.waiters.length() > 0 {
+      let out : Array[Channel[Unit]] = []
+      for ch in st.waiters {
+        out.push(ch)
+      }
+      while st.waiters.length() > 0 {
+        let _ = st.waiters.pop()
+      }
+      out
+    } else {
+      []
+    }
+  })
+  for ch in to_wake {
+    let _ = ch.send(())
+  }
+}
+
+/// Wait up to `timeout_ms` for all active/queued stream write tasks to drain to zero.
+/// Mirrors Node `Session::wait` (`systems/station/src/connector/session.ts:204-210`).
+/// Returns `true` immediately if no stream tasks are active, or `false` if workers are still stuck.
+pub fn StreamSession::wait_stream_tasks_drained(self : StreamSession, timeout_ms : Int64) -> Bool {
+  let deadline_us = clock_monotonic_us() + (if timeout_ms > 0L { timeout_ms } else { 0L }) * 1000L
+  let writes_ok = match self.stream_slots.with_lock(fn(st) {
+    if st.in_use == 0 {
+      None
+    } else {
+      let ch : Channel[Unit] = Channel::new(1)
+      st.waiters.push(ch)
+      Some(ch)
+    }
+  }) {
+    None => true
+    Some(ch) => {
+      if timeout_ms <= 0L {
+        self.stream_slots_in_use() == 0
+      } else {
+        let mut ok = false
+        while true {
+          if self.stream_slots_in_use() == 0 {
+            ok = true
+            break
+          }
+          if self.stop.load() != 0 {
+            ok = self.stream_slots_in_use() == 0
+            break
+          }
+          let left_us = deadline_us - clock_monotonic_us()
+          if left_us <= 0L {
+            ok = self.stream_slots_in_use() == 0
+            break
+          }
+          let left_ms = (left_us + 999L) / 1000L
+          let slice = if left_ms > 50L { 50L } else { left_ms }
+          match ch.recv_timeout(slice) {
+            Ok(Some(())) => {
+              ok = true
+              break
+            }
+            Ok(None) => {
+              ok = self.stream_slots_in_use() == 0
+              break
+            }
+            Err(_) => ()
+          }
+        }
+        ok
+      }
+    }
+  }
+  let rem_us = deadline_us - clock_monotonic_us()
+  let rem_ms = if rem_us <= 0L { 0L } else { (rem_us + 999L) / 1000L }
+  let tunnels_ok = self.tunnels.wait_drained(rem_ms)
+  writes_ok && tunnels_ok
+}
+
+pub fn stream_session_new(
+  stop : AtomicInt,
+  outbound : Mutex[Array[OutboundFrame]],
+  active_waker : Mutex[Option[WsWaker]],
+) -> StreamSession {
+  stream_session_new_with_timeout(stop, outbound, active_waker, READ_STREAM_ACK_TIMEOUT_MS)
+}
+
+fn StreamSession::wake_active(self : StreamSession) -> Unit {
+  self.active_waker.with_lock(fn(cur) {
+    match cur {
+      Some(target) => target.wake_outbound()
+      None => ()
+    }
+  })
+}
+
+/// Activate a new connection generation; resets identity and `peer_binary_streams` until `connected`.
+pub fn StreamSession::open_generation(self : StreamSession, conn_gen : Int64) -> Unit {
+  self.meta.set(
+    ConnectionStreamMeta::{
+      active_gen: conn_gen,
+      conn_open: true,
+      peer_binary_streams: false,
+      identity: empty_status_identity(),
+    },
+  )
+}
+
+/// Update live connection identity and negotiated `binary_streams` capability from `connected`.
+pub fn StreamSession::set_connected(
+  self : StreamSession,
+  conn_gen : Int64,
+  peer_binary_streams : Bool,
+  identity : StatusIdentity,
+) -> Unit {
+  self.meta.replace_with(fn(cur) {
+    if cur.active_gen == conn_gen && cur.conn_open {
+      (
+        ConnectionStreamMeta::{
+          active_gen: conn_gen,
+          conn_open: true,
+          peer_binary_streams: peer_binary_streams,
+          identity: identity,
+        },
+        (),
+      )
+    } else {
+      (cur, ())
+    }
+  })
+}
+
+/// Mark the active generation closed and abort all pending writes and ACK waits immediately.
+pub fn StreamSession::close_generation(self : StreamSession, w : World, reason : String) -> Unit {
+  self.meta.replace_with(fn(cur) {
+    (
+      ConnectionStreamMeta::{
+        active_gen: cur.active_gen,
+        conn_open: false,
+        peer_binary_streams: false,
+        identity: empty_status_identity(),
+      },
+      (),
+    )
+  })
+  self.abort_pending_transfers(w, if reason == "" { "connection closed" } else { reason })
+}
+
+pub fn StreamSession::is_gen_open(self : StreamSession, conn_gen : Int64) -> Bool {
+  self.meta.with_lock(fn(m) { m.conn_open && m.active_gen == conn_gen })
+}
+
+pub fn StreamSession::active_generation(self : StreamSession) -> Int64 {
+  self.meta.with_lock(fn(m) { if m.conn_open { m.active_gen } else { 0L } })
+}
+
+pub fn StreamSession::current_device_id(self : StreamSession) -> String {
+  self.meta.with_lock(fn(m) { if m.conn_open { m.identity.device_id } else { "" } })
+}
+
+pub fn StreamSession::peer_binary_streams(self : StreamSession, conn_gen : Int64) -> Bool {
+  self.meta.with_lock(fn(m) { m.conn_open && m.active_gen == conn_gen && m.peer_binary_streams })
+}
+
+/// Verify that `conn_gen` is open and its live identity tuple matches a `read_ref` request
+/// (1:1 with `systems/station/src/connector/connector.ts:localFileReadIdentityCurrent`).
+pub fn StreamSession::identity_current(
+  self : StreamSession,
+  conn_gen : Int64,
+  owner_user_id : String,
+  stable_device_id : String,
+  connector_run_id : String,
+  connection_generation : Int64,
+) -> Bool {
+  self.meta.with_lock(fn(m) {
+    m.conn_open &&
+    m.active_gen == conn_gen &&
+    m.identity.run_id != "" &&
+    m.identity.device_id != "" &&
+    m.identity.owner_user_id != "" &&
+    m.identity.generation > 0L &&
+    m.identity.run_id == connector_run_id &&
+    m.identity.device_id == stable_device_id &&
+    m.identity.owner_user_id == owner_user_id &&
+    m.identity.generation == connection_generation
+  })
+}
+
+/// Enqueue a `ConnectorMessage` onto the active connection's single-writer outbound queue,
+/// using `0x02` binary framing when `peer_binary_streams` is true and `stream.data` is `RawBytes`.
+pub fn StreamSession::send_stream_message(
+  self : StreamSession,
+  conn_gen : Int64,
+  msg : host_runtime::ConnectorMessage,
+) -> Result[Unit, String] {
+  let (open, binary_ok) = self.meta.with_lock(fn(m) {
+    (m.conn_open && m.active_gen == conn_gen, m.peer_binary_streams)
+  })
+  if !open {
+    return Err("connection closed")
+  }
+  let encoded = host_runtime::encode_outgoing(msg, true, binary_ok)
+  self.outbound.with_lock(fn(q) {
+    match encoded {
+      host_runtime::OutgoingFrame::Binary(bin) =>
+      q.push(
+        OutboundFrame::{
+          conn_gen: conn_gen,
+          text: "",
+          binary: Some(bin.to_imm()),
+          metadata_scope: None,
+          metadata_access: None,
+          metadata_version: None,
+          task_lease: 0,
+          metadata_task_models: None,
+        },
+      )
+      host_runtime::OutgoingFrame::Text(txt) =>
+      q.push(
+        OutboundFrame::{
+          conn_gen: conn_gen,
+          text: txt,
+          binary: None,
+          metadata_scope: None,
+          metadata_access: None,
+          metadata_version: None,
+          task_lease: 0,
+          metadata_task_models: None,
+        },
+      )
+    }
+  })
+  self.wake_active()
+  Ok(())
+}
+
+fn ack_key(id : String, seq : Int64) -> String {
+  id + ":" + seq.to_string()
+}
+
+/// Send one read_stream / read_ref chunk and wait until `deadline_us` (monotonic microseconds)
+/// for its ACK. Any ACK error, connection close, stop, or deadline expiry cleans up immediately.
+pub fn StreamSession::send_read_stream_frame_until(
+  self : StreamSession,
+  conn_gen : Int64,
+  id : String,
+  seq : Int64,
+  frame : host_runtime::ConnectorMessage,
+  deadline_us : Int64,
+  timeout_error : String,
+) -> Result[Unit, String] {
+  if !self.is_gen_open(conn_gen) || self.stop.load() != 0 {
+    return Err("connection closed")
+  }
+  if clock_monotonic_us() >= deadline_us {
+    return Err(timeout_error)
+  }
+  let key = ack_key(id, seq)
+  let token = (self.next_token.fetch_add(1) + 1).to_int64()
+  let ch : Channel[String] = Channel::new(1)
+  self.acks.with_lock(fn(m) { m.set(key, AckWaiter::{ token: token, ch: ch }) })
+  let forget = fn() {
+    self.acks.with_lock(fn(m) {
+      match m.get(key) {
+        Some(cur) if cur.token == token => {
+          let _ = m.remove(key)
+        }
+        _ => ()
+      }
+    })
+  }
+  match self.send_stream_message(conn_gen, frame) {
+    Ok(()) => ()
+    Err(e) => {
+      forget()
+      return Err(e)
+    }
+  }
+  while true {
+    if self.stop.load() != 0 {
+      forget()
+      return Err("connection closed")
+    }
+    let left_us = deadline_us - clock_monotonic_us()
+    if left_us <= 0L {
+      forget()
+      return Err(timeout_error)
+    }
+    let left_ms = (left_us + 999L) / 1000L
+    let slice = if left_ms > 50L { 50L } else { left_ms }
+    match ch.recv_timeout(slice) {
+      Ok(Some(err_str)) => {
+        if err_str == "" {
+          return Ok(())
+        }
+        return Err(err_str)
+      }
+      Ok(None) => {
+        forget()
+        return Err("connection closed")
+      }
+      Err(_) => {
+        if !self.is_gen_open(conn_gen) {
+          forget()
+          return Err("connection closed")
+        }
+      }
+    }
+  }
+  forget()
+  Err(timeout_error)
+}
+
+/// Send one read_stream chunk and wait up to `ack_timeout_ms` for its ACK.
+/// Any ACK error, connection close, or stop immediately fails the stream without deadlock.
+pub fn StreamSession::send_read_stream_frame(
+  self : StreamSession,
+  conn_gen : Int64,
+  id : String,
+  seq : Int64,
+  frame : host_runtime::ConnectorMessage,
+) -> Result[Unit, String] {
+  let deadline_us = clock_monotonic_us() + self.ack_timeout_ms * 1000L
+  self.send_read_stream_frame_until(conn_gen, id, seq, frame, deadline_us, "read_stream ack timeout")
+}
+
+/// Complete a waiting read_stream / read_ref ACK (`error == ""` for success).
+pub fn StreamSession::complete_pending_ack(
+  self : StreamSession,
+  id : String,
+  seq : Int64,
+  error : String,
+) -> Unit {
+  let key = ack_key(id, seq)
+  let waiter = self.acks.with_lock(fn(m) {
+    let found = m.get(key)
+    match found {
+      Some(_) => {
+        let _ = m.remove(key)
+      }
+      None => ()
+    }
+    found
+  })
+  match waiter {
+    Some(w) => {
+      let _ = w.ch.send(error)
+    }
+    None => ()
+  }
+}
+
+pub fn StreamSession::pending_ack_count(self : StreamSession) -> Int {
+  self.acks.with_lock(fn(m) {
+    let mut n = 0
+    for _ in m.keys() {
+      n = n + 1
+    }
+    n
+  })
+}
+
+/// Reserve a write_stream slot BEFORE touching the filesystem (never truncates on duplicate or full).
+pub fn StreamSession::reserve_pending_write(
+  self : StreamSession,
+  conn_gen : Int64,
+  id : String,
+) -> Result[PendingWrite, String] {
+  if id == "" {
+    return Err("write_stream requires request id")
+  }
+  if !self.is_gen_open(conn_gen) {
+    return Err("connection closed")
+  }
+  let write_token = self.next_write_token.replace_with(fn(cur) {
+    let next = cur + 1UL
+    (next, next)
+  })
+  let pending = pending_write_new(write_token, conn_gen)
+  self.writes.with_lock(fn(m) {
+    if m.get(id) is Some(_) {
+      return Err("write_stream already exists")
+    }
+    let mut count = 0
+    for _ in m.keys() {
+      count = count + 1
+    }
+    if count >= MAX_PENDING_WRITE_STREAMS {
+      return Err("write_stream capacity exhausted")
+    }
+    m.set(id, pending)
+    Ok(pending)
+  })
+}
+
+/// Attach an open writable file to a previously reserved `PendingWrite`.
+/// Returns `false` (and closes `f`) if the reservation was already aborted, replaced, or closed.
+pub fn StreamSession::activate_pending_write(
+  self : StreamSession,
+  w : World,
+  conn_gen : Int64,
+  id : String,
+  pending : PendingWrite,
+  f : fs::File,
+) -> Bool {
+  let attached = if !self.is_gen_open(conn_gen) {
+    false
+  } else {
+    self.writes.with_lock(fn(m) {
+      match m.get(id) {
+        Some(cur) if cur.write_token == pending.write_token && cur.conn_gen == conn_gen => cur.set_file(f)
+        _ => false
+      }
+    })
+  }
+  if !attached {
+    let _ = fs::close(w, f)
+  }
+  attached
+}
+
+pub fn StreamSession::pending_write(self : StreamSession, conn_gen : Int64, id : String) -> Option[PendingWrite] {
+  self.writes.with_lock(fn(m) {
+    match m.get(id) {
+      Some(p) if p.conn_gen == conn_gen => Some(p)
+      _ => None
+    }
+  })
+}
+
+/// Return `true` iff `(id, write_token)` is still the active owner in `self.writes` for `conn_gen`.
+pub fn StreamSession::is_pending_write_owner(
+  self : StreamSession,
+  conn_gen : Int64,
+  id : String,
+  write_token : UInt64,
+) -> Bool {
+  if !self.is_gen_open(conn_gen) {
+    return false
+  }
+  self.writes.with_lock(fn(m) {
+    match m.get(id) {
+      Some(p) if p.write_token == write_token && p.conn_gen == conn_gen => true
+      _ => false
+    }
+  })
+}
+
+pub fn StreamSession::pending_write_count(self : StreamSession) -> Int {
+  self.writes.with_lock(fn(m) {
+    let mut n = 0
+    for _ in m.keys() {
+      n = n + 1
+    }
+    n
+  })
+}
+
+/// Remove and non-blockingly abort a pending write stream (normal completion, overload, or rollback).
+pub fn StreamSession::finish_pending_write(self : StreamSession, w : World, id : String) -> Unit {
+  let removed = self.writes.with_lock(fn(m) {
+    let found = m.get(id)
+    match found {
+      Some(_) => {
+        let _ = m.remove(id)
+      }
+      None => ()
+    }
+    found
+  })
+  match removed {
+    Some(p) => {
+      let dropped = p.abort_nonblocking(w, false)
+      self.release_stream_slots(dropped)
+    }
+    None => ()
+  }
+}
+
+/// Remove and non-blockingly abort a pending write stream ONLY if it belongs to `conn_gen`.
+pub fn StreamSession::finish_pending_write_for_gen(
+  self : StreamSession,
+  w : World,
+  conn_gen : Int64,
+  id : String,
+) -> Unit {
+  let removed = self.writes.with_lock(fn(m) {
+    match m.get(id) {
+      Some(p) if p.conn_gen == conn_gen => {
+        let _ = m.remove(id)
+        Some(p)
+      }
+      _ => None
+    }
+  })
+  match removed {
+    Some(p) => {
+      let dropped = p.abort_nonblocking(w, false)
+      self.release_stream_slots(dropped)
+    }
+    None => ()
+  }
+}
+
+/// Remove and close a pending write stream ONLY if its `(id, write_token)` still owns the slot.
+/// Returns `true` iff `(id, write_token)` was still the active owner in `self.writes`; otherwise
+/// leaves any newer same-id stream untouched and returns `false`.
+pub fn StreamSession::finish_pending_write_if_token(
+  self : StreamSession,
+  w : World,
+  id : String,
+  write_token : UInt64,
+) -> Bool {
+  let removed = self.writes.with_lock(fn(m) {
+    match m.get(id) {
+      Some(p) if p.write_token == write_token => {
+        let _ = m.remove(id)
+        Some(p)
+      }
+      _ => None
+    }
+  })
+  match removed {
+    Some(p) => {
+      let dropped = p.abort_nonblocking(w, false)
+      self.release_stream_slots(dropped)
+      true
+    }
+    None => false
+  }
+}
+
+/// Immediately drop every write authority on scope downgrade without waiting on blocked writes,
+/// releasing queued frame slots and enqueuing error-done notices right away.
+pub fn StreamSession::abort_pending_writes_for_scope(
+  self : StreamSession,
+  w : World,
+  reason : String,
+) -> Unit {
+  let items : Array[(String, PendingWrite)] = self.writes.with_lock(fn(m) {
+    let out : Array[(String, PendingWrite)] = []
+    for k in m.keys() {
+      match m.get(k) {
+        Some(p) => out.push((k, p))
+        None => ()
+      }
+    }
+    m.clear()
+    out
+  })
+  let msg_reason = if reason == "" { SCOPE_ABORT_WRITE_REASON } else { reason }
+  for item in items {
+    let id = item.0
+    let pending = item.1
+    let dropped = pending.abort_nonblocking(w, true)
+    self.release_stream_slots(dropped)
+    let _ = self.send_stream_message(pending.conn_gen, stream_error_done_message(id, msg_reason))
+  }
+  self.tunnels.finish_all(w, self, SCOPE_ABORT_TUNNEL_REASON, true)
+}
+
+/// Non-blockingly abort all pending writes AND wake every blocked ACK waiter (disconnect / shutdown).
+pub fn StreamSession::abort_pending_transfers(self : StreamSession, w : World, reason : String) -> Unit {
+  let pending_writes : Array[PendingWrite] = self.writes.with_lock(fn(m) {
+    let out : Array[PendingWrite] = []
+    for k in m.keys() {
+      match m.get(k) {
+        Some(p) => out.push(p)
+        None => ()
+      }
+    }
+    m.clear()
+    out
+  })
+  for p in pending_writes {
+    let dropped = p.abort_nonblocking(w, true)
+    self.release_stream_slots(dropped)
+  }
+  let waiters : Array[AckWaiter] = self.acks.with_lock(fn(m) {
+    let out : Array[AckWaiter] = []
+    for k in m.keys() {
+      match m.get(k) {
+        Some(wt) => out.push(wt)
+        None => ()
+      }
+    }
+    m.clear()
+    out
+  })
+  let wake_reason = if reason == "" { "connection closed" } else { reason }
+  for wt in waiters {
+    let _ = wt.ch.send(wake_reason)
+  }
+  self.tunnels.finish_all(w, self, SOCKET_CLOSED_TUNNEL_REASON, false)
+}
+
+fn stream_seq_i64(seq : host_runtime::StreamSeq) -> Int64 {
+  match seq {
+    host_runtime::StreamSeq::Int(n) => n
+    host_runtime::StreamSeq::Float(d) => d.to_int64()
+    host_runtime::StreamSeq::Absent => 0L
+  }
+}
+
+fn stream_has_data(data : host_runtime::StreamData) -> Bool {
+  match data {
+    host_runtime::StreamData::RawBytes(_) => true
+    host_runtime::StreamData::Text(s) => s.length() > 0
+    host_runtime::StreamData::Absent => false
+  }
+}
+
+fn decode_pending_stream_frame_bytes(frame : PendingStreamFrame) -> Result[Bytes, String] {
+  match frame.raw_bin {
+    Some(imm) => Ok(imm.to_bytes())
+    None =>
+    host_runtime::stream_bytes(
+      host_runtime::StreamPayload::{
+        channel: Option::Some("data"),
+        data: host_runtime::StreamData::Text(frame.raw_text),
+        eof: Option::Some(frame.eof),
+        seq: host_runtime::StreamSeq::Int(frame.seq),
+        extra: [],
+      },
+    )
+  }
+}
+
+struct StreamWorkItem {
+  id : String
+  write_token : UInt64
+  conn_gen : Int64
+  pending : PendingWrite
+  scope_state : RuntimeScopeState
+}
+
+/// Dedicated 4-worker pool for asynchronous `write_stream` disk I/O with strict per-stream FIFO
+/// ordering, keeping the WebSocket receive loop free for heartbeats and read ACKs.
+pub struct StreamWorkerPool {
+  ch : Channel[StreamWorkItem]
+  done_ch : Channel[Int]
+  threads : Array[thread::Thread]
+}
+
+fn process_pending_stream_frame(
+  w : World,
+  id : String,
+  write_token : UInt64,
+  conn_gen : Int64,
+  pending : PendingWrite,
+  scope_state : RuntimeScopeState,
+  stream_session : StreamSession,
+  frame : PendingStreamFrame,
+) -> Bool {
+  if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ || stream_session.stop.load() != 0 {
+    let _ = stream_session.finish_pending_write_if_token(w, id, write_token)
+    let dropped = pending.abort_nonblocking(w, false)
+    stream_session.release_stream_slots(dropped)
+    return false
+  }
+  if frame.has_data {
+    let raw = match decode_pending_stream_frame_bytes(frame) {
+      Ok(b) => b
+      Err(e) => {
+        let was_owner = stream_session.finish_pending_write_if_token(w, id, write_token)
+        let dropped = pending.abort_nonblocking(w, false)
+        stream_session.release_stream_slots(dropped)
+        if was_owner && !pending.was_aborted_externally() {
+          let _ = stream_session.send_stream_message(conn_gen, stream_error_done_message(id, e))
+        }
+        return false
+      }
+    }
+    match pending.write_with_deferred_close(w, stream_session.stop, raw) {
+      Ok(_) => ()
+      Err(e) => {
+        let was_owner = stream_session.finish_pending_write_if_token(w, id, write_token)
+        let dropped = pending.abort_nonblocking(w, false)
+        stream_session.release_stream_slots(dropped)
+        if was_owner && !pending.was_aborted_externally() {
+          let _ = stream_session.send_stream_message(conn_gen, stream_error_done_message(id, e))
+        }
+        return false
+      }
+    }
+    if !frame.eof {
+      if stream_session.is_pending_write_owner(conn_gen, id, write_token) {
+        let _ = stream_session.send_stream_message(conn_gen, stream_ack_message(id, frame.seq))
+      } else {
+        let dropped = pending.abort_nonblocking(w, false)
+        stream_session.release_stream_slots(dropped)
+        return false
+      }
+    }
+  }
+  if frame.eof {
+    let size = pending.current_size()
+    let was_owner = stream_session.finish_pending_write_if_token(w, id, write_token)
+    let dropped = pending.abort_nonblocking(w, false)
+    stream_session.release_stream_slots(dropped)
+    if was_owner {
+      let _ = stream_session.send_stream_message(conn_gen, stream_done_message(id, size))
+    }
+    return false
+  }
+  true
+}
+
+pub fn start_stream_worker_pool(w : World, stream_session : StreamSession) -> Result[StreamWorkerPool, String] {
+  let ch : Channel[StreamWorkItem] = Channel::new(MAX_PENDING_WRITE_STREAMS)
+  let done_ch : Channel[Int] = Channel::new(MAX_CONCURRENT_STREAM_WRITES)
+  let threads : Array[thread::Thread] = []
+  let mut i = 0
+  while i < MAX_CONCURRENT_STREAM_WRITES {
+    let w_copy = w
+    let sess_copy = stream_session
+    let ch_copy = ch
+    let done_copy = done_ch
+    let worker_idx = i
+    let job = fn() {
+      while true {
+        match ch_copy.recv() {
+          None => break
+          Some(item) => {
+            while true {
+              match item.pending.pop_next_frame() {
+                None => break
+                Some(frame) => {
+                  let keep_going = process_pending_stream_frame(
+                    w_copy,
+                    item.id,
+                    item.write_token,
+                    item.conn_gen,
+                    item.pending,
+                    item.scope_state,
+                    sess_copy,
+                    frame,
+                  )
+                  sess_copy.release_stream_slots(1)
+                  if !keep_going {
+                    break
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      let _ = done_copy.send(worker_idx)
+    }
+    match thread::start(move job) {
+      Ok(th) => threads.push(th)
+      Err(e) => {
+        ch.close()
+        for t in threads {
+          t.join()
+        }
+        return Err("spawn stream worker thread failed: " + e.to_string())
+      }
+    }
+    i = i + 1
+  }
+  Ok(StreamWorkerPool::{ ch: ch, done_ch: done_ch, threads: threads })
+}
+
+/// Stop the stream worker pool with a bounded join deadline (`timeout_ms`).
+/// Joins every worker that exits in time; if any worker remains stuck in an uninterruptible
+/// blocking write past `timeout_ms`, detaches the stuck thread handle (preserving strict single-fd
+/// ownership without cross-thread double-close), logs `ConnectionWorkersStuck`, and returns `false`.
+pub fn stop_stream_worker_pool_bounded(
+  w : World,
+  pool : StreamWorkerPool,
+  timeout_ms : Int64,
+) -> Bool {
+  pool.ch.close()
+  let n = pool.threads.length()
+  let joined : Array[Bool] = []
+  let mut idx = 0
+  while idx < n {
+    joined.push(false)
+    idx = idx + 1
+  }
+  let mut remaining = n
+  let effective_ms = if timeout_ms > 0L { timeout_ms } else { 0L }
+  let deadline_us = clock_monotonic_us() + effective_ms * 1000L
+  while remaining > 0 {
+    let left_us = deadline_us - clock_monotonic_us()
+    let slice = if left_us <= 0L {
+      0L
+    } else {
+      let left_ms = (left_us + 999L) / 1000L
+      if left_ms > 50L { 50L } else { left_ms }
+    }
+    match pool.done_ch.recv_timeout(slice) {
+      Ok(Some(wid)) => {
+        if wid >= 0 && wid < n && !joined[wid] {
+          pool.threads[wid].join()
+          joined[wid] = true
+          remaining = remaining - 1
+        }
+      }
+      Ok(None) => break
+      Err(_) => {
+        if left_us <= 0L {
+          break
+        }
+      }
+    }
+  }
+  if remaining > 0 {
+    let mut k = 0
+    while k < n {
+      if !joined[k] {
+        pool.threads[k].detach()
+      }
+      k = k + 1
+    }
+    io_eprintln(
+      w,
+      "comma-station: " +
+      ERR_CONNECTION_WORKERS_STUCK +
+      ": " +
+      remaining.to_string() +
+      " stream write worker(s) did not stop within " +
+      effective_ms.to_string() +
+      "ms; detaching",
+    )
+    return false
+  }
+  true
+}
+
+pub fn stop_stream_worker_pool(w : World, pool : StreamWorkerPool) -> Bool {
+  stop_stream_worker_pool_bounded(w, pool, CONNECTION_DRAIN_TIMEOUT_MS)
+}
+
+/// Dispatch an incoming `type == "stream"` frame on the WebSocket receive loop:
+/// - `channel == "ack"` completes synchronously with zero blocking (wakes read_stream / read_ref).
+/// - Non-ACK write frames enforce the global `MAX_CONCURRENT_STREAM_WRITES` (4) admission cap,
+///   rejecting the 5th concurrent frame with `"station stream capacity exhausted"` without writing
+///   or ACKing, and queue admitted frames in strict arrival order onto `stream_pool`.
+pub fn dispatch_incoming_stream_frame_async(
+  w : World,
+  conn_gen : Int64,
+  scope_state : RuntimeScopeState,
+  stream_session : StreamSession,
+  stream_pool : StreamWorkerPool,
+  msg : host_runtime::ConnectorMessage,
+) -> Unit {
+  let id = msg_get_str(msg, "id")
+  let stream = match msg.stream {
+    Option::Some(s) => s
+    Option::None => return
+  }
+  if id == "" {
+    return
+  }
+  let channel = match stream.channel {
+    Option::Some(c) => c
+    Option::None => ""
+  }
+  let seq = stream_seq_i64(stream.seq)
+  let eof = match stream.eof {
+    Option::Some(b) => b
+    Option::None => false
+  }
+  if channel == "ack" {
+    let err_text = msg_get_str(msg, "error")
+    stream_session.complete_pending_ack(id, seq, err_text)
+    return
+  }
+  if is_tunnel_channel(channel) {
+    let _ = stream_session.route_tunnel_frame(
+      w,
+      conn_gen,
+      scope_state.current_scope() == SCOPE_LOCAL_FILE_READ,
+      msg,
+    )
+    return
+  }
+  if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+    // Per-frame gate: a frame received after a scope downgrade cannot write.
+    stream_session.finish_pending_write_for_gen(w, conn_gen, id)
+    return
+  }
+  if !stream_session.try_acquire_stream_slot() {
+    stream_session.finish_pending_write_for_gen(w, conn_gen, id)
+    let _ = stream_session.send_stream_message(conn_gen, stream_error_done_message(id, STREAM_OVERLOAD_ERROR))
+    return
+  }
+  let pending = match stream_session.pending_write(conn_gen, id) {
+    Some(p) => p
+    None => {
+      stream_session.release_stream_slots(1)
+      return
+    }
+  }
+  let (has_data, raw_bin, raw_text) = match stream.data {
+    host_runtime::StreamData::RawBytes(b) => (true, Some(b.to_imm()), "")
+    host_runtime::StreamData::Text(s) => (s.length() > 0, None, s)
+    host_runtime::StreamData::Absent => (false, None, "")
+  }
+  let frame = PendingStreamFrame::{
+    conn_gen: conn_gen,
+    seq: seq,
+    eof: eof,
+    has_data: has_data,
+    raw_bin: raw_bin,
+    raw_text: raw_text,
+  }
+  let (enqueued, should_schedule) = pending.enqueue_frame(frame)
+  if !enqueued {
+    stream_session.release_stream_slots(1)
+    return
+  }
+  if should_schedule {
+    let item = StreamWorkItem::{
+      id: id,
+      write_token: pending.write_token,
+      conn_gen: pending.conn_gen,
+      pending: pending,
+      scope_state: scope_state,
+    }
+    if !stream_pool.ch.send(item) {
+      let _ = stream_session.finish_pending_write_if_token(w, id, pending.write_token)
+      let dropped = pending.abort_nonblocking(w, false)
+      stream_session.release_stream_slots(dropped)
+    }
+  }
+}
+
+/// Handle an incoming `type == "stream"` message synchronously (used by direct unit tests),
+/// mirroring `systems/station/src/connector/connector.ts:handleStream`.
+pub fn handle_incoming_stream_frame(
+  w : World,
+  conn_gen : Int64,
+  scope_state : RuntimeScopeState,
+  stream_session : StreamSession,
+  msg : host_runtime::ConnectorMessage,
+) -> Unit {
+  let id = msg_get_str(msg, "id")
+  let stream = match msg.stream {
+    Option::Some(s) => s
+    Option::None => return
+  }
+  if id == "" {
+    return
+  }
+  let channel = match stream.channel {
+    Option::Some(c) => c
+    Option::None => ""
+  }
+  let seq = stream_seq_i64(stream.seq)
+  let eof = match stream.eof {
+    Option::Some(b) => b
+    Option::None => false
+  }
+  if channel == "ack" {
+    let err_text = msg_get_str(msg, "error")
+    stream_session.complete_pending_ack(id, seq, err_text)
+    return
+  }
+  if is_tunnel_channel(channel) {
+    let _ = stream_session.route_tunnel_frame(
+      w,
+      conn_gen,
+      scope_state.current_scope() == SCOPE_LOCAL_FILE_READ,
+      msg,
+    )
+    return
+  }
+  if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+    // Per-frame gate: a frame received after a scope downgrade cannot write.
+    stream_session.finish_pending_write_for_gen(w, conn_gen, id)
+    return
+  }
+  let pending = match stream_session.pending_write(conn_gen, id) {
+    Some(p) => p
+    None => return
+  }
+  let write_token = pending.write_token
+  if stream_has_data(stream.data) {
+    let raw = match host_runtime::stream_bytes(stream) {
+      Ok(b) => b
+      Err(e) => {
+        let was_owner = stream_session.finish_pending_write_if_token(w, id, write_token)
+        let dropped = pending.abort_nonblocking(w, false)
+        stream_session.release_stream_slots(dropped)
+        if was_owner {
+          let _ = stream_session.send_stream_message(conn_gen, stream_error_done_message(id, e))
+        }
+        return
+      }
+    }
+    match pending.write(w, raw) {
+      Ok(_) => ()
+      Err(e) => {
+        let was_owner = stream_session.finish_pending_write_if_token(w, id, write_token)
+        let dropped = pending.abort_nonblocking(w, false)
+        stream_session.release_stream_slots(dropped)
+        if was_owner {
+          let _ = stream_session.send_stream_message(conn_gen, stream_error_done_message(id, e))
+        }
+        return
+      }
+    }
+    if !eof {
+      if stream_session.is_pending_write_owner(conn_gen, id, write_token) {
+        let _ = stream_session.send_stream_message(conn_gen, stream_ack_message(id, seq))
+      } else {
+        let dropped = pending.abort_nonblocking(w, false)
+        stream_session.release_stream_slots(dropped)
+        return
+      }
+    }
+  }
+  if eof {
+    let size = pending.current_size()
+    let was_owner = stream_session.finish_pending_write_if_token(w, id, write_token)
+    let dropped = pending.abort_nonblocking(w, false)
+    stream_session.release_stream_slots(dropped)
+    if was_owner {
+      let _ = stream_session.send_stream_message(conn_gen, stream_done_message(id, size))
+    }
+  }
+}

@@ -1,0 +1,20 @@
+// The zstd the shell's libzstd does (`zstd.compress` at level 3, `zstd.unpack`, streaming `zstd.open`/`zstd.push`/
+// `zstd.close`), handed in by the host so this package does no IO of its own besides `World`'s.
+
+pub struct Codec {
+  /// Bytes made one zstd frame at level 3 (as Node's zstdCompressSync).
+  pub compress : (Bytes) -> Result[Bytes, String]
+  /// What every zstd frame in the bytes holds.
+  pub unpack : (Bytes) -> Result[Bytes, String]
+  /// A stream to take frames apart a piece at a time: its handle.
+  pub open : () -> Result[Int64, String]
+  /// What the next piece of a stream holds, `TEXT_PART` of it at most, and whether it holds more (asked for with
+  /// an empty piece).
+  pub push : (Int64, ImmBytes) -> Result[(ImmBytes, Bool), String]
+  pub close : (Int64) -> Unit
+  /// Whether the shell these streams are of still runs (a reader kept for a stopped one is refused).
+  pub alive : () -> Bool
+}
+
+/// Said of what a stopped shell's run was asked and never answered.
+pub let STOPPED : String = "the station's shell stopped before this was answered"

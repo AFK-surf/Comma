@@ -2,9 +2,15 @@
 // desk worker. A dump, symlink, stale file or malformed name never reaches read.
 import "comma_app_state"
 import "comma_bridge"
+import "comma_mesh"
 import "hostapi"
 import "json"
 import "ui"
+
+let MESH_WINDOW_FILE : String = "mesh-window.txt"
+let MESH_WINDOW_MS : Int64 = 600000L
+let MESH_CHECKPOINT_MS : Int64 = 15000L
+let MESH_CHECKPOINT_MAX_BYTES : Int64 = 1024L
 
 // The `.pending` markers this run made and has not settled, kept by the desk
 // worker alone on its own thread. Its loop's end lets go of the rest, so a
@@ -25,6 +31,7 @@ fn scan_crashes(dir : String, now : Int64, read : (String) -> Option[String], fo
   if ls_fs_kind(dir) != "dir" { return }
   let names = match ls_fs_list_dir_whole(dir) { Some(xs) => xs; None => return }
   for name in names {
+    if name == MESH_WINDOW_FILE { continue }
     if !name.starts_with("crash-") || !name.ends_with(".txt") { continue }
     let parts = name.slice(0, name.length() - 4).to_string().split("-")
     if parts.length() != 3 || crash_number(parts[2]) < 0L { continue }
@@ -116,6 +123,226 @@ fn report_crash(b : comma_bridge::Bridge, text : String) -> Bool {
   }
 }
 
+fn clamp_summary_i64(n : Int64) -> Int64 {
+  if n < 0L { 0L } else if n > 2147483647L { 2147483647L } else { n }
+}
+
+fn mesh_summary_event(s : comma_mesh::MeshWindowStats, window_kind : String) -> Option[comma_app_state::AnalyticsEvent] {
+  if !s.has_activity() { return None }
+  let props : Array[(String, json::Json)] = [
+    ("mesh_impl", json::Json::Str("pion")),
+    ("window_kind", json::Json::Str(window_kind)),
+    ("window_ms", json::Json::Int(clamp_summary_i64(s.window_ms))),
+    ("bind_ok", json::Json::Int(clamp_summary_i64(s.bind_ok.to_int64()))),
+    ("bind_err", json::Json::Int(clamp_summary_i64(s.bind_err.to_int64()))),
+    ("net_changes", json::Json::Int(clamp_summary_i64(s.net_changes.to_int64()))),
+    ("conn_ok", json::Json::Int(clamp_summary_i64(s.conn_ok.to_int64()))),
+    ("conn_err_timeout", json::Json::Int(clamp_summary_i64(s.conn_err_timeout.to_int64()))),
+    ("conn_err_unreachable", json::Json::Int(clamp_summary_i64(s.conn_err_unreachable.to_int64()))),
+    ("conn_err_refused", json::Json::Int(clamp_summary_i64(s.conn_err_refused.to_int64()))),
+    ("conn_err_protocol", json::Json::Int(clamp_summary_i64(s.conn_err_protocol.to_int64()))),
+    ("conn_ms_p50", json::Json::Int(clamp_summary_i64(s.conn_ms_p50))),
+    ("conn_ms_p95", json::Json::Int(clamp_summary_i64(s.conn_ms_p95))),
+    ("conn_ms_max", json::Json::Int(clamp_summary_i64(s.conn_ms_max))),
+    ("ask_ok", json::Json::Int(clamp_summary_i64(s.ask_ok.to_int64()))),
+    ("ask_err_timeout", json::Json::Int(clamp_summary_i64(s.ask_err_timeout.to_int64()))),
+    ("ask_err_disconnected", json::Json::Int(clamp_summary_i64(s.ask_err_disconnected.to_int64()))),
+    ("ask_err_unreachable", json::Json::Int(clamp_summary_i64(s.ask_err_unreachable.to_int64()))),
+    ("ask_err_other", json::Json::Int(clamp_summary_i64(s.ask_err_other.to_int64()))),
+    ("ask_ms_p95", json::Json::Int(clamp_summary_i64(s.ask_ms_p95))),
+    ("stream_open_ok", json::Json::Int(clamp_summary_i64(s.stream_open_ok.to_int64()))),
+    ("stream_limit_hits", json::Json::Int(clamp_summary_i64(s.stream_limit_hits.to_int64()))),
+    ("stream_stalls", json::Json::Int(clamp_summary_i64(s.stream_stalls.to_int64()))),
+    ("via_direct_ms", json::Json::Int(clamp_summary_i64(s.via_direct_ms))),
+    ("via_relay_ms", json::Json::Int(clamp_summary_i64(s.via_relay_ms))),
+    ("via_salix_ms", json::Json::Int(clamp_summary_i64(s.via_salix_ms))),
+    ("via_switches", json::Json::Int(clamp_summary_i64(s.via_switches.to_int64()))),
+    ("carry_ok", json::Json::Int(clamp_summary_i64(s.carry_ok.to_int64()))),
+    ("carry_err", json::Json::Int(clamp_summary_i64(s.carry_err.to_int64()))),
+    ("pkt_drops_udp_stuck", json::Json::Int(clamp_summary_i64(s.pkt_drops_udp_stuck.to_int64()))),
+    ("pkt_drops_home_relay", json::Json::Int(clamp_summary_i64(s.pkt_drops_home_relay.to_int64()))),
+    ("pkt_drops_salix_unsent", json::Json::Int(clamp_summary_i64(s.pkt_drops_salix_unsent.to_int64()))),
+    ("open_fds_max", json::Json::Int(clamp_summary_i64(s.open_fds_max.to_int64()))),
+    ("mesh_items_max", json::Json::Int(clamp_summary_i64(s.mesh_items_max.to_int64()))),
+    ("poller_table_full", json::Json::Int(clamp_summary_i64(s.poller_table_full.to_int64()))),
+  ]
+  comma_app_state::analytics_sanitize(comma_app_state::AnalyticsEvent::{ name: "comma_mesh_summary", props })
+}
+
+fn encode_mesh_window(s : comma_mesh::MeshWindowStats) -> String {
+  let sb = StringBuilder::new()
+  let put = fn(k : String, v : Int64) {
+    let n = clamp_summary_i64(v)
+    if n > 0L {
+      sb.write_string(k)
+      sb.write_string("=")
+      sb.write_string(n.to_string())
+      sb.write_string("\n")
+    }
+  }
+  put("window_ms", s.window_ms)
+  put("bind_ok", s.bind_ok.to_int64())
+  put("bind_err", s.bind_err.to_int64())
+  put("net_changes", s.net_changes.to_int64())
+  put("conn_ok", s.conn_ok.to_int64())
+  put("conn_err_timeout", s.conn_err_timeout.to_int64())
+  put("conn_err_unreachable", s.conn_err_unreachable.to_int64())
+  put("conn_err_refused", s.conn_err_refused.to_int64())
+  put("conn_err_protocol", s.conn_err_protocol.to_int64())
+  put("conn_ms_p50", s.conn_ms_p50)
+  put("conn_ms_p95", s.conn_ms_p95)
+  put("conn_ms_max", s.conn_ms_max)
+  put("ask_ok", s.ask_ok.to_int64())
+  put("ask_err_timeout", s.ask_err_timeout.to_int64())
+  put("ask_err_disconnected", s.ask_err_disconnected.to_int64())
+  put("ask_err_unreachable", s.ask_err_unreachable.to_int64())
+  put("ask_err_other", s.ask_err_other.to_int64())
+  put("ask_ms_p95", s.ask_ms_p95)
+  put("stream_open_ok", s.stream_open_ok.to_int64())
+  put("stream_limit_hits", s.stream_limit_hits.to_int64())
+  put("stream_stalls", s.stream_stalls.to_int64())
+  put("via_direct_ms", s.via_direct_ms)
+  put("via_relay_ms", s.via_relay_ms)
+  put("via_salix_ms", s.via_salix_ms)
+  put("via_switches", s.via_switches.to_int64())
+  put("carry_ok", s.carry_ok.to_int64())
+  put("carry_err", s.carry_err.to_int64())
+  put("pkt_drops_udp_stuck", s.pkt_drops_udp_stuck.to_int64())
+  put("pkt_drops_home_relay", s.pkt_drops_home_relay.to_int64())
+  put("pkt_drops_salix_unsent", s.pkt_drops_salix_unsent.to_int64())
+  put("open_fds_max", s.open_fds_max.to_int64())
+  put("mesh_items_max", s.mesh_items_max.to_int64())
+  put("poller_table_full", s.poller_table_full.to_int64())
+  sb.to_string()
+}
+
+fn parse_mesh_window(text : String) -> Option[comma_mesh::MeshWindowStats] {
+  if text.length().to_int64() > MESH_CHECKPOINT_MAX_BYTES { return None }
+  let s = comma_mesh::MeshWindowStats::new()
+  for line in text.split("\n") {
+    let pair = line.split("=")
+    if pair.length() != 2 { continue }
+    let n = crash_number(pair[1])
+    if n < 0L || n > 2147483647L { continue }
+    match pair[0] {
+      "window_ms" => s.window_ms = n
+      "bind_ok" => s.bind_ok = n.to_int()
+      "bind_err" => s.bind_err = n.to_int()
+      "net_changes" => s.net_changes = n.to_int()
+      "conn_ok" => s.conn_ok = n.to_int()
+      "conn_err_timeout" => s.conn_err_timeout = n.to_int()
+      "conn_err_unreachable" => s.conn_err_unreachable = n.to_int()
+      "conn_err_refused" => s.conn_err_refused = n.to_int()
+      "conn_err_protocol" => s.conn_err_protocol = n.to_int()
+      "conn_ms_p50" => s.conn_ms_p50 = n
+      "conn_ms_p95" => s.conn_ms_p95 = n
+      "conn_ms_max" => s.conn_ms_max = n
+      "ask_ok" => s.ask_ok = n.to_int()
+      "ask_err_timeout" => s.ask_err_timeout = n.to_int()
+      "ask_err_disconnected" => s.ask_err_disconnected = n.to_int()
+      "ask_err_unreachable" => s.ask_err_unreachable = n.to_int()
+      "ask_err_other" => s.ask_err_other = n.to_int()
+      "ask_ms_p95" => s.ask_ms_p95 = n
+      "stream_open_ok" => s.stream_open_ok = n.to_int()
+      "stream_limit_hits" => s.stream_limit_hits = n.to_int()
+      "stream_stalls" => s.stream_stalls = n.to_int()
+      "via_direct_ms" => s.via_direct_ms = n
+      "via_relay_ms" => s.via_relay_ms = n
+      "via_salix_ms" => s.via_salix_ms = n
+      "via_switches" => s.via_switches = n.to_int()
+      "carry_ok" => s.carry_ok = n.to_int()
+      "carry_err" => s.carry_err = n.to_int()
+      "pkt_drops_udp_stuck" => s.pkt_drops_udp_stuck = n.to_int()
+      "pkt_drops_home_relay" => s.pkt_drops_home_relay = n.to_int()
+      "pkt_drops_salix_unsent" => s.pkt_drops_salix_unsent = n.to_int()
+      "open_fds_max" => s.open_fds_max = n.to_int()
+      "mesh_items_max" => s.mesh_items_max = n.to_int()
+      "poller_table_full" => s.poller_table_full = n.to_int()
+      _ => ()
+    }
+  }
+  if s.has_activity() { Some(s) } else { None }
+}
+
+fn scan_mesh_window(dir : String, discard : Bool, read : (String) -> Option[String], remove : (String) -> Bool, found : (String) -> Unit) -> Unit {
+  if dir == "" || ls_fs_kind(dir) != "dir" { return }
+  let path = dir + "/" + MESH_WINDOW_FILE
+  if !ls_fs_kind(path).starts_with("file:") { return }
+  let size = ls_fs_size(path)
+  if discard || size <= 0L || size > MESH_CHECKPOINT_MAX_BYTES {
+    let _ = remove(path)
+    return
+  }
+  match read(path) {
+    Some(text) => {
+      let _ = remove(path)
+      found(text)
+    }
+    None => {
+      let _ = remove(path)
+    }
+  }
+}
+
+struct MeshWindow {
+  mut start : Int64
+  mut last_checkpoint : Int64
+  mut stats : comma_mesh::MeshWindowStats
+  mut dirty : Bool
+}
+
+fn MeshWindow::new(start : Int64) -> MeshWindow {
+  MeshWindow::{
+    start,
+    last_checkpoint: start - MESH_CHECKPOINT_MS,
+    stats: comma_mesh::MeshWindowStats::new(),
+    dirty: false,
+  }
+}
+
+fn MeshWindow::ingest(self : MeshWindow, sample : comma_mesh::MeshStatsSample) -> Unit {
+  self.stats.merge_sample(sample)
+  if sample.has_activity() {
+    self.dirty = true
+  }
+}
+
+fn MeshWindow::mark_dirty(self : MeshWindow) -> Unit {
+  if self.stats.has_activity() {
+    self.dirty = true
+  }
+}
+
+fn MeshWindow::take_checkpoint(self : MeshWindow, now : Int64) -> Option[String] {
+  if !self.dirty || now - self.last_checkpoint < MESH_CHECKPOINT_MS || !self.stats.has_activity() {
+    return None
+  }
+  let elapsed = if now > self.start { now - self.start } else { 0L }
+  self.stats.window_ms = elapsed
+  let text = encode_mesh_window(self.stats)
+  self.last_checkpoint = now
+  self.dirty = false
+  if text == "" || text.length().to_int64() > MESH_CHECKPOINT_MAX_BYTES {
+    None
+  } else {
+    Some(text)
+  }
+}
+
+fn MeshWindow::flush(self : MeshWindow, now : Int64, window_kind : String) -> Option[comma_app_state::AnalyticsEvent] {
+  if window_kind == "periodic" && now - self.start < MESH_WINDOW_MS {
+    return None
+  }
+  let elapsed = if now > self.start { now - self.start } else { 0L }
+  self.stats.window_ms = elapsed
+  let ev = mesh_summary_event(self.stats, window_kind)
+  self.start = now
+  self.last_checkpoint = now - MESH_CHECKPOINT_MS
+  self.stats = comma_mesh::MeshWindowStats::new()
+  self.dirty = false
+  ev
+}
+
 // Fixed slots, allocated once. Route payloads (including conversation IDs)
 // never enter the accumulator.
 struct FrameWindow {
@@ -194,15 +421,62 @@ fn IdlePoll::idle(self : IdlePoll, now : Int64, worker : ui::Worker[DeskCmd, Des
   }
 }
 
-// No timer or wakeup. The first presented main-window frame past ten minutes
-// closes the window. Invar times work through present, excluding sleep.
-fn install_diagnostics(b : comma_bridge::Bridge, dir : String, worker : ui::Worker[DeskCmd, DeskEv], now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, observe~ : ((ui::FrameStats) -> Unit) -> Int = ui::on_frame_stats) -> () -> Bool {
+// Frame stats close on the first presented main-window frame past ten minutes.
+// Mesh summaries use a single unidirectional push pipeline (`run_mesh` -> `NetHost::receive` -> `diagnostics`)
+// flushed on an independent monotonic WakeHub slot (600_000 ms) so tray-resident sessions with no frames drawn
+// still flush on schedule. Normal quit flushes what has already been pushed without blocking on the mesh thread
+// (accepting at most <=60 s of unpushed tail on clean exit to eliminate cross-thread pull/drain races).
+fn install_diagnostics(
+  b : comma_bridge::Bridge,
+  dir : String,
+  worker : ui::Worker[DeskCmd, DeskEv],
+  now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+  observe~ : ((ui::FrameStats) -> Unit) -> Int = ui::on_frame_stats,
+  wake_at~ : (Int64) -> Unit = fn(_at : Int64) { () },
+  wake_cancel~ : () -> Unit = fn() { () },
+  mesh_stats_to~ : ((Int, comma_mesh::MeshStatsSample) -> Unit) -> Unit = fn(_f) { () },
+  mesh_saved_to~ : ((Bool) -> Unit) -> Unit = fn(_f) { () },
+  mesh_consent~ : (Int, Bool) -> Unit = fn(_gen : Int, _on : Bool) { () },
+) -> () -> Bool {
   let gate = b.model.analytics_gate
   let poll = IdlePoll::new()
+  let mesh_path = if dir != "" { dir + "/" + MESH_WINDOW_FILE } else { "" }
   let mut generation = -1
   let mut scanned = false
   let mut hook = -1
   let mut frames = FrameWindow::new(0L)
+  let mut mesh = MeshWindow::new(0L)
+  let mut mesh_active = false
+  let mut checkpoint_written = false
+  let clear_mesh = fn() {
+    mesh_active = false
+    checkpoint_written = false
+    mesh = MeshWindow::new(0L)
+    wake_cancel()
+    // Enqueue removal on `desk_worker` FIFO so it strictly orders after any queued `SaveMeshWindow`.
+    if mesh_path != "" {
+      let _ = worker.send(DeskCmd::RemoveFile(mesh_path))
+    }
+  }
+  mesh_saved_to(fn(ok : Bool) {
+    if !ok && mesh_active {
+      mesh.mark_dirty()
+    }
+  })
+  mesh_stats_to(fn(sample_gen : Int, sample : comma_mesh::MeshStatsSample) {
+    if !mesh_active || sample_gen != generation || generation != gate.generation() || !b.analytics_ready() { return }
+    let now = now_ms()
+    mesh.ingest(sample)
+    if mesh_path != "" {
+      match mesh.take_checkpoint(now) {
+        Some(text) => {
+          checkpoint_written = true
+          let _ = worker.send(DeskCmd::SaveMeshWindow(mesh_path, text))
+        }
+        None => ()
+      }
+    }
+  })
   let send = fn(now : Int64, quit : Bool) -> Bool {
     if generation != gate.generation() { return false }
     match frames.flush(now, quit) {
@@ -211,9 +485,15 @@ fn install_diagnostics(b : comma_bridge::Bridge, dir : String, worker : ui::Work
     }
   }
   let before = ui::on_before_frame(fn() {
-    if generation != gate.generation() && hook >= 0 {
-      ui::remove_frame_stats(hook)
-      hook = -1
+    if generation != gate.generation() {
+      if hook >= 0 {
+        ui::remove_frame_stats(hook)
+        hook = -1
+      }
+      if mesh_active {
+        mesh_consent(gate.generation(), false)
+        clear_mesh()
+      }
     }
     if hook < 0 && b.analytics_ready() {
       generation = gate.generation()
@@ -221,8 +501,13 @@ fn install_diagnostics(b : comma_bridge::Bridge, dir : String, worker : ui::Work
         scanned = worker.send(DeskCmd::ScanCrashes(dir, generation, gate.declined_in_run()))
       }
       // Keep at most one outstanding command even across a rapid off/on.
+      let now = now_ms()
       poll.valid = false
-      frames = FrameWindow::new(now_ms())
+      frames = FrameWindow::new(now)
+      mesh = MeshWindow::new(now)
+      mesh_active = true
+      mesh_consent(generation, true)
+      wake_at(now + MESH_WINDOW_MS)
       hook = observe(fn(stats) {
         if stats.wid != 0 || generation != gate.generation() { return }
         let now = now_ms()
@@ -231,11 +516,41 @@ fn install_diagnostics(b : comma_bridge::Bridge, dir : String, worker : ui::Work
         frames.sample(stats.total_ms, idle, slot)
         if now - frames.start >= 600000L { let _ = send(now, false) }
       })
+    } else if mesh_active && generation == gate.generation() && b.analytics_ready() {
+      let now = now_ms()
+      if now - mesh.start >= MESH_WINDOW_MS {
+        match mesh.flush(now, "periodic") {
+          Some(e) => { let _ = b.analytics_summary(e) }
+          None => ()
+        }
+        if mesh_path != "" && checkpoint_written {
+          checkpoint_written = false
+          let _ = worker.send(DeskCmd::RemoveFile(mesh_path))
+        }
+        wake_at(now + MESH_WINDOW_MS)
+      }
     }
   })
   fn() {
     ui::remove_before_frame(before)
     if hook >= 0 { ui::remove_frame_stats(hook) }
-    send(now_ms(), true)
+    let now = now_ms()
+    let frame_sent = send(now, true)
+    let mesh_sent = if mesh_active && generation == gate.generation() && b.analytics_ready() {
+      let ok = match mesh.flush(now, "quit") {
+        Some(e) => b.analytics_summary(e)
+        None => false
+      }
+      mesh_consent(gate.generation(), false)
+      clear_mesh()
+      ok
+    } else {
+      if mesh_active {
+        mesh_consent(gate.generation(), false)
+        clear_mesh()
+      }
+      false
+    }
+    frame_sent || mesh_sent
   }
 }

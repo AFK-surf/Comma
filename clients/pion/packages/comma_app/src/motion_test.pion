@@ -128,9 +128,9 @@ test "Settings' close keeps its title and page in the card as it fades and shrin
   t.run_shown(600.0)
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
   t.run_shown(600.0)
-  // (Appearance's name twice: its row in the rail and the page's title; a row of its page: Theme)
+  // (Appearance's name twice: its row in the rail and the page's title; a row of its page: Font size)
   let heading = page_title(comma_app_state::SettingsTab::Appearance)
-  let row = msg("settings_theme")
+  let row = msg("settings_font_size")
   let open_names = drawn_count(t, heading)
   debug_assert(open_names >= 2 && drawn_count(t, row) >= 1, "the rail, the title and the page are shown: \{open_names}")
   // (the card's close button pressed, as a person does: not the scrim's, read out alike)
@@ -139,8 +139,8 @@ test "Settings' close keeps its title and page in the card as it fades and shrin
   let (cx, cy, cw, ch) = close.rect
   debug_assert(cw == 28.0 && ch == 28.0, "CloseButton lg: 28 across (\{cw}×\{ch})")
   t.tap(cx + cw / 2.0, cy + ch / 2.0)
-  for at in [1.0, 40.0, 100.0, 160.0] {
-    t.run_shown(if at == 1.0 { 1.0 } else { 60.0 })
+  for at in [1.0, 31.0, 61.0, 91.0] {
+    t.run_shown(if at == 1.0 { 1.0 } else { 30.0 })
     debug_assert(m.settings.get() == None, "closed at once in the model")
     debug_assert(drawn_count(t, heading) == open_names, "still titled while it leaves (\{at} ms): never an empty card")
     debug_assert(drawn_count(t, row) >= 1, "its page stays in the card while it leaves (\{at} ms)")

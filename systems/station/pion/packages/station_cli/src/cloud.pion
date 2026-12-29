@@ -1,0 +1,393 @@
+// Ed25519 station key (`mesh/secret.key`), control-plane provider specs (`stillfail` | `comma`),
+// and `mesh/cloud.json` + `connector/instances/device.json` persistence.
+// 1:1 with `systems/station/src/cloud/{key,state,provider}.ts` and `systems/station/src/cli.ts`.
+
+import "base_codec"
+import "crypto"
+import "fs"
+import "host_runtime"
+import "json"
+import "station_fs_ops"
+
+pub struct StationKey {
+  pub seed : Bytes
+  /// 64-char lowercase hex Ed25519 public key.
+  pub id : String
+}
+
+pub fn StationKey::from_seed(seed : Bytes) -> Result[StationKey, String] {
+  if seed.length() != 32 {
+    return Err("the station's key is not 32 bytes")
+  }
+  match crypto::Ed25519KeyPair::from_seed(seed) {
+    Ok(kp) => Ok(StationKey::{ seed: seed, id: crypto::bytes_to_hex(kp.public_key()) })
+    Err(e) => Err("invalid station key seed: " + crypto::crypto_error_message(e))
+  }
+}
+
+pub fn StationKey::sign(self : StationKey, message : String) -> Result[String, String] {
+  match crypto::ed25519_sign(self.seed, message.to_bytes()) {
+    Ok(sig) => Ok(crypto::bytes_to_hex(sig))
+    Err(e) => Err("ed25519 sign failed: " + crypto::crypto_error_message(e))
+  }
+}
+
+pub fn mesh_dir(data : String) -> String {
+  fs::join(data, "mesh")
+}
+
+pub fn key_path(data : String) -> String {
+  fs::join(mesh_dir(data), "secret.key")
+}
+
+pub fn cloud_state_path(data : String) -> String {
+  fs::join(mesh_dir(data), "cloud.json")
+}
+
+/// Write bytes atomically with private mode `0600` (POSIX) using exclusive temp file + rename.
+pub fn write_private_bytes(w : World, path : String, data : Bytes) -> Result[Unit, String] {
+  match station_fs_ops::parent_of(path) {
+    Some(dir) if dir != "" && dir != "." => match fs::create_dir_all(w, dir) {
+      Ok(_) => ()
+      Err(e) => return Err("mkdir failed for " + dir + ": " + e.to_string())
+    }
+    _ => ()
+  }
+  let tmp = path + ".tmp"
+  let _ = fs::remove_file(w, tmp)
+  match station_fs_ops::write_temp_exclusive(w, tmp, data, Some(384)) {
+    Ok(_) => ()
+    Err(e) => return Err("write failed for " + path + ": " + e.to_string())
+  }
+  match fs::rename(w, tmp, path) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      let _ = fs::remove_file(w, tmp)
+      Err("rename failed for " + path + ": " + e.to_string())
+    }
+  }
+}
+
+pub fn write_private_text(w : World, path : String, text : String) -> Result[Unit, String] {
+  write_private_bytes(w, path, text.to_bytes())
+}
+
+pub fn load_key(
+  w : World,
+  data : String,
+  random_bytes : (Int) -> Result[Bytes, String],
+) -> Result[StationKey, String] {
+  let path = key_path(data)
+  match fs::try_exists(w, path) {
+    Ok(true) => match fs::read_file(w, path) {
+      Ok(raw) => StationKey::from_seed(raw)
+      Err(e) => Err("cannot read " + path + ": " + e.to_string())
+    }
+    Ok(false) => {
+      let seed = random_bytes(32)?
+      let key = StationKey::from_seed(seed)?
+      write_private_bytes(w, path, seed)?
+      Ok(key)
+    }
+    Err(e) => Err("cannot stat " + path + ": " + e.to_string())
+  }
+}
+
+// ── Providers ──
+
+#derive(Eq)
+pub enum Provider {
+  Stillfail
+  Comma
+}
+
+pub fn provider_of(raw : String) -> Provider {
+  if raw == "comma" {
+    Provider::Comma
+  } else {
+    Provider::Stillfail
+  }
+}
+
+pub fn provider_to_string(p : Provider) -> String {
+  match p {
+    Provider::Stillfail => "stillfail"
+    Provider::Comma => "comma"
+  }
+}
+
+pub struct ProviderSpec {
+  pub provider : Provider
+  pub name : String
+  pub enroll_path : String
+  pub enroll_prefixes : Array[String]
+}
+
+pub fn spec_of(p : Provider) -> ProviderSpec {
+  match p {
+    Provider::Stillfail => ProviderSpec::{
+      provider: Provider::Stillfail,
+      name: "still.fail cloud",
+      enroll_path: "/v1/stations/enroll",
+      enroll_prefixes: ["stillfail", "ember"],
+    }
+    Provider::Comma => ProviderSpec::{
+      provider: Provider::Comma,
+      name: "Comma",
+      enroll_path: "/v1/comma/stations/enroll",
+      enroll_prefixes: ["comma"],
+    }
+  }
+}
+
+// ── CloudState (`mesh/cloud.json`) ──
+
+pub struct Revocation {
+  pub kind : String
+  pub id : String
+  pub at : Int64
+}
+
+pub struct CloudState {
+  pub provider : Option[Provider]
+  pub origin : String
+  pub station : String
+  pub workspace : String
+  pub workspace_was : Option[Array[String]]
+  pub workspace_name : String
+  pub name : String
+  pub relay_url : String
+  pub relay_urls : Array[String]
+  pub grant_keys : base_codec::Json
+  pub peers : Array[base_codec::Json]
+  pub revocations : Array[Revocation]
+  pub gateway_keys : Option[Array[String]]
+  pub removed_at : Option[Int64]
+  pub removed_code : Option[Int]
+}
+
+fn json_str_list(v : Option[base_codec::Json], drop_empty : Bool) -> Array[String] {
+  let out : Array[String] = []
+  match v {
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        match items[i] {
+          base_codec::Json::Str(s) => if !drop_empty || s != "" { out.push(s) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+pub fn placed_state(
+  origin : String,
+  station_id : String,
+  body : base_codec::Json,
+  provider : Provider,
+) -> CloudState {
+  let text = fn(k : String) -> String { cli_json_str(base_codec::json_get(body, k), "") }
+  let relays = json_str_list(base_codec::json_get(body, "relay_urls"), false)
+  let raw_relay = text("relay_url")
+  let relay_url = if raw_relay != "" {
+    raw_relay
+  } else if provider == Provider::Comma && relays.length() > 0 {
+    relays[0]
+  } else {
+    ""
+  }
+  let was = json_str_list(base_codec::json_get(body, "workspace_was"), true)
+  let workspace_was = if was.length() > 0 { Some(was) } else { None }
+  let grant_keys = match base_codec::json_get(body, "grant_keys") {
+    Some(v) => v
+    None => base_codec::json_null()
+  }
+  let is_stillfail = provider == Provider::Stillfail
+  CloudState::{
+    provider: if is_stillfail { None } else { Some(provider) },
+    origin: origin,
+    station: station_id,
+    workspace: text("workspace"),
+    workspace_was: workspace_was,
+    workspace_name: text("workspace_name"),
+    name: text("name"),
+    relay_url: relay_url,
+    relay_urls: relays,
+    grant_keys: grant_keys,
+    peers: [],
+    revocations: [],
+    gateway_keys: if is_stillfail { None } else { Some(json_str_list(base_codec::json_get(body, "gateway_keys"), false)) },
+    removed_at: None,
+    removed_code: None,
+  }
+}
+
+pub fn cloud_state_to_json(s : CloudState) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = []
+  match s.provider {
+    Some(p) => fields.push(("provider", base_codec::json_str(provider_to_string(p))))
+    None => ()
+  }
+  fields.push(("origin", base_codec::json_str(s.origin)))
+  fields.push(("station", base_codec::json_str(s.station)))
+  fields.push(("workspace", base_codec::json_str(s.workspace)))
+  match s.workspace_was {
+    Some(was) if was.length() > 0 => {
+      let arr : Array[base_codec::Json] = []
+      for i in 0..<was.length() {
+        arr.push(base_codec::json_str(was[i]))
+      }
+      fields.push(("workspace_was", base_codec::json_arr(arr)))
+    }
+    _ => ()
+  }
+  fields.push(("workspace_name", base_codec::json_str(s.workspace_name)))
+  fields.push(("name", base_codec::json_str(s.name)))
+  fields.push(("relay_url", base_codec::json_str(s.relay_url)))
+  let relay_arr : Array[base_codec::Json] = []
+  for i in 0..<s.relay_urls.length() {
+    relay_arr.push(base_codec::json_str(s.relay_urls[i]))
+  }
+  fields.push(("relay_urls", base_codec::json_arr(relay_arr)))
+  fields.push(("grant_keys", s.grant_keys))
+  fields.push(("peers", base_codec::json_arr(s.peers)))
+  let rev_arr : Array[base_codec::Json] = []
+  for i in 0..<s.revocations.length() {
+    let r = s.revocations[i]
+    rev_arr.push(base_codec::json_obj([
+      ("kind", base_codec::json_str(r.kind)),
+      ("id", base_codec::json_str(r.id)),
+      ("at", base_codec::json_int64(r.at)),
+    ]))
+  }
+  fields.push(("revocations", base_codec::json_arr(rev_arr)))
+  match s.gateway_keys {
+    Some(gks) => {
+      let arr : Array[base_codec::Json] = []
+      for i in 0..<gks.length() {
+        arr.push(base_codec::json_str(gks[i]))
+      }
+      fields.push(("gateway_keys", base_codec::json_arr(arr)))
+    }
+    None => ()
+  }
+  match s.removed_at {
+    Some(at) => fields.push(("removed_at", base_codec::json_int64(at)))
+    None => ()
+  }
+  match s.removed_code {
+    Some(code) => fields.push(("removed_code", base_codec::json_int(code)))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+pub fn parse_cloud_state(raw_text : String) -> Result[CloudState, String] {
+  let j = match base_codec::json_parse(raw_text) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(e) => return Err("invalid cloud.json: " + e)
+  }
+  let provider : Option[Provider] = match base_codec::json_get(j, "provider") {
+    Some(base_codec::Json::Str(s)) => Some(provider_of(s))
+    _ => None
+  }
+  let workspace_was : Option[Array[String]] = match base_codec::json_get(j, "workspace_was") {
+    Some(_) => Some(json_str_list(base_codec::json_get(j, "workspace_was"), true))
+    None => None
+  }
+  let peers : Array[base_codec::Json] = match base_codec::json_get(j, "peers") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+  let revocations : Array[Revocation] = []
+  match base_codec::json_get(j, "revocations") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for i in 0..<xs.length() {
+        let item = xs[i]
+        revocations.push(Revocation::{
+          kind: cli_json_str(base_codec::json_get(item, "kind"), ""),
+          id: cli_json_str(base_codec::json_get(item, "id"), ""),
+          at: cli_json_i64(base_codec::json_get(item, "at")).unwrap_or(0L),
+        })
+      }
+    }
+    _ => ()
+  }
+  let gateway_keys : Option[Array[String]] = match base_codec::json_get(j, "gateway_keys") {
+    Some(_) => Some(json_str_list(base_codec::json_get(j, "gateway_keys"), false))
+    None => None
+  }
+  Ok(CloudState::{
+    provider: provider,
+    origin: cli_json_str(base_codec::json_get(j, "origin"), ""),
+    station: cli_json_str(base_codec::json_get(j, "station"), ""),
+    workspace: cli_json_str(base_codec::json_get(j, "workspace"), ""),
+    workspace_was: workspace_was,
+    workspace_name: cli_json_str(base_codec::json_get(j, "workspace_name"), ""),
+    name: cli_json_str(base_codec::json_get(j, "name"), ""),
+    relay_url: cli_json_str(base_codec::json_get(j, "relay_url"), ""),
+    relay_urls: json_str_list(base_codec::json_get(j, "relay_urls"), false),
+    grant_keys: base_codec::json_get(j, "grant_keys").unwrap_or(base_codec::json_null()),
+    peers: peers,
+    revocations: revocations,
+    gateway_keys: gateway_keys,
+    removed_at: cli_json_i64(base_codec::json_get(j, "removed_at")),
+    removed_code: cli_json_int(base_codec::json_get(j, "removed_code")),
+  })
+}
+
+pub fn read_cloud_state(w : World, data : String) -> Result[Option[CloudState], String] {
+  let path = cloud_state_path(data)
+  match fs::try_exists(w, path) {
+    Ok(false) => Ok(None)
+    Ok(true) => match fs::read_to_string(w, path) {
+      Ok(text) => Ok(Some(parse_cloud_state(text)?))
+      Err(e) => Err("cannot read " + path + ": " + e.to_string())
+    }
+    Err(e) => Err("cannot stat " + path + ": " + e.to_string())
+  }
+}
+
+pub fn write_cloud_state(w : World, data : String, state : CloudState) -> Result[Unit, String] {
+  let text = format_pretty_json(cloud_state_to_json(state), 0)
+  write_private_text(w, cloud_state_path(data), text)
+}
+
+/// Write `<data>/connector/instances/device.json` with mode `0600` (1:1 with `cli.ts:writeDeviceInstance`).
+pub fn write_device_instance(
+  w : World,
+  data : String,
+  origin : String,
+  connector : base_codec::Json,
+) -> Result[Unit, String] {
+  let dir = fs::join(fs::join(data, "connector"), "instances")
+  match fs::create_dir_all(w, dir) {
+    Ok(_) => ()
+    Err(e) => return Err("mkdir failed for " + dir + ": " + e.to_string())
+  }
+  let ws_id = base_codec::json_get(connector, "workspace_id").unwrap_or(base_codec::json_null())
+  let token = base_codec::json_get(connector, "token").unwrap_or(base_codec::json_null())
+  let name = base_codec::json_get(connector, "name").unwrap_or(base_codec::json_null())
+  let server_str = cli_json_str(base_codec::json_get(connector, "server"), "")
+  let server = if server_str != "" { server_str } else { origin }
+  let device_root = fs::join(fs::join(data, "connector"), "device")
+  let config = base_codec::json_obj([
+    ("comma", base_codec::json_obj([("workspace_id", ws_id)])),
+    (
+      "connector",
+      base_codec::json_obj([
+        ("connector_token", token),
+        ("name", name),
+        ("reconnect", base_codec::json_bool(true)),
+        ("device", base_codec::json_bool(true)),
+        ("device_state_root", base_codec::json_str(device_root)),
+        ("workspace_id", ws_id),
+        ("server", base_codec::json_str(server)),
+      ]),
+    ),
+  ])
+  let text = format_pretty_json(config, 0) + "\n"
+  write_private_text(w, fs::join(dir, "device.json"), text)
+}

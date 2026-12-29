@@ -122,6 +122,9 @@ defmodule CommaWeb.ProactiveUnreadFallback do
         "key" => key,
         "generation" => generation,
         "notify_request_id" => dedup_request_id,
+        "queued_at_ms" =>
+          get_in(direct_entry, ["decision", "decided_at"]) ||
+            SystemsClock.system_time(:millisecond),
         "after_seq" => after_seq
       }
 
@@ -135,9 +138,11 @@ defmodule CommaWeb.ProactiveUnreadFallback do
           ]
         ]
         |> then(fn list ->
-          if is_integer(delay) and delay > 0,
-            do: Keyword.put(list, :schedule_in, delay),
-            else: list
+          if is_integer(delay) and delay > 0 do
+            Keyword.put(list, :scheduled_at, DateTime.add(SystemsClock.utc_now(), delay, :second))
+          else
+            list
+          end
         end)
 
       job = new(job_args, job_opts)
@@ -192,7 +197,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
           "generation" => generation,
           "notify_request_id" => request_id,
           "after_seq" => after_seq
-        },
+        } = args,
         opts
       )
       when is_binary(workspace_id) and is_binary(group_id) and is_binary(home_id) and
@@ -206,6 +211,8 @@ defmodule CommaWeb.ProactiveUnreadFallback do
          %{} = entry <- MailInteraction.entries(conversation)[key],
          true <- entry["owner_id"] == owner_id and entry["generation"] == generation,
          true <- eligible?(entry),
+         false <-
+           MailInteraction.scope_suppressed?(conversation, owner_id, entry, queued_at(args, opts)),
          direct_home? = direct_home_entry?(entry),
          effective_after_seq =
            effective_direct_after_seq(direct_home?, entry, after_seq),
@@ -282,6 +289,15 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   end
 
   def deliver(_args, _opts), do: :ok
+
+  defp queued_at(%{"queued_at_ms" => time}, _) when is_integer(time), do: time
+
+  defp queued_at(_, opts) do
+    case opts[:job] do
+      %Oban.Job{inserted_at: %DateTime{} = time} -> DateTime.to_unix(time, :millisecond)
+      _ -> nil
+    end
+  end
 
   defp present?(owner_id, opts) do
     case Keyword.fetch(opts, :present?) do
@@ -385,13 +401,15 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   defp locate_reminder_message(
          _group_id,
          _home_id,
-         _entry,
+         entry,
          messages,
          router_agent_id,
          key,
          _after_seq
        ) do
-    find_reminder_message(messages, router_agent_id, key)
+    find_reminder_message(messages, router_agent_id, key,
+      skip_image_blocks?: CommaWeb.ProactiveMoment.moment?(entry)
+    )
   end
 
   defp visible_reply_already_posted?(group_id, home_id, presented_seq, router_agent_id, key)
@@ -458,24 +476,32 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   end
 
   @doc false
-  def find_reminder_message(messages, router_agent_id, key) when is_binary(router_agent_id) do
+  def find_reminder_message(messages, router_agent_id, key, opts \\ [])
+
+  def find_reminder_message(messages, router_agent_id, key, opts)
+      when is_binary(router_agent_id) do
+    skip_images? = Keyword.get(opts, :skip_image_blocks?, false) == true
+
     case Enum.split_while(messages, &(not own_mail_notify?(&1, key))) do
       {before_notify, [_own_notify | after_notify]} ->
-        case find_reply_after_notify(after_notify, router_agent_id, key) do
-          {:ok, _seq, _text} = found -> found
-          :not_found -> find_reply_before_notify(before_notify, router_agent_id, key)
+        case find_reply_after_notify(after_notify, router_agent_id, key, skip_images?) do
+          {:ok, _seq, _text} = found ->
+            found
+
+          :not_found ->
+            find_reply_before_notify(before_notify, router_agent_id, key, skip_images?)
         end
 
       {all_messages, []} ->
         all_messages
         |> slice_after_own_present(key)
-        |> find_reply_after_notify(router_agent_id, key)
+        |> find_reply_after_notify(router_agent_id, key, skip_images?)
     end
   end
 
-  def find_reminder_message(_messages, _router_agent_id, _key), do: :not_found
+  def find_reminder_message(_messages, _router_agent_id, _key, _opts), do: :not_found
 
-  defp find_reply_after_notify(messages, router_agent_id, key) do
+  defp find_reply_after_notify(messages, router_agent_id, key, skip_images?) do
     Enum.reduce_while(messages, :not_found, fn msg, :not_found ->
       cond do
         different_mail_present?(msg, key) or different_direct_home?(msg, key) or
@@ -483,9 +509,13 @@ defmodule CommaWeb.ProactiveUnreadFallback do
           {:halt, :not_found}
 
         visible_router_reply?(msg, router_agent_id) ->
-          case extract_text(msg["content"]) do
-            text when is_binary(text) and text != "" -> {:halt, {:ok, msg["seq"], text}}
-            _ -> {:cont, :not_found}
+          if skip_images? and has_image_block?(msg["content"]) do
+            {:halt, :not_found}
+          else
+            case extract_text(msg["content"]) do
+              text when is_binary(text) and text != "" -> {:halt, {:ok, msg["seq"], text}}
+              _ -> {:cont, :not_found}
+            end
           end
 
         true ->
@@ -498,7 +528,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   # other matter's `mail.present`/`mail.notify`, direct Home reminder, or human
   # turn landed between `mail.present(key)` and `mail.notify(key)`; scan backward
   # for the reply closest to `notify(key)`.
-  defp find_reply_before_notify(messages, router_agent_id, key) do
+  defp find_reply_before_notify(messages, router_agent_id, key, skip_images?) do
     scoped = slice_after_own_present(messages, key)
 
     if Enum.any?(
@@ -512,9 +542,13 @@ defmodule CommaWeb.ProactiveUnreadFallback do
       |> Enum.reverse()
       |> Enum.reduce_while(:not_found, fn msg, :not_found ->
         if visible_router_reply?(msg, router_agent_id) do
-          case extract_text(msg["content"]) do
-            text when is_binary(text) and text != "" -> {:halt, {:ok, msg["seq"], text}}
-            _ -> {:cont, :not_found}
+          if skip_images? and has_image_block?(msg["content"]) do
+            {:halt, :not_found}
+          else
+            case extract_text(msg["content"]) do
+              text when is_binary(text) and text != "" -> {:halt, {:ok, msg["seq"], text}}
+              _ -> {:cont, :not_found}
+            end
           end
         else
           {:cont, :not_found}
@@ -522,6 +556,12 @@ defmodule CommaWeb.ProactiveUnreadFallback do
       end)
     end
   end
+
+  defp has_image_block?(blocks) when is_list(blocks) do
+    Enum.any?(blocks, &(is_map(&1) and &1["type"] == "image"))
+  end
+
+  defp has_image_block?(_content), do: false
 
   defp slice_after_own_present(messages, key) do
     messages
@@ -864,39 +904,72 @@ defmodule CommaWeb.ProactiveUnreadFallback do
           "tool_call_id" => "proactive-unread-fallback:#{provider}:#{home_id}:#{reminder_seq}"
         }
 
-        outcome =
+        {outcome, log_meta} =
           try do
             case dispatch.(router_agent_id, provider, api, args) do
-              {:ok, _} ->
-                "sent"
+              {:ok, result} ->
+                {"sent", sent_log_metadata(connect_id, result)}
 
               {:error, reason} ->
                 release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
-                Enum.join(["error" | SalixIM.Provider.failure_log_fields(reason)], " ")
+
+                {Enum.join(["error" | SalixIM.Provider.failure_log_fields(reason)], " "),
+                 [connect_id: connect_id]}
 
               _ ->
                 release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
-                "error"
+                {"error", [connect_id: connect_id]}
             end
           rescue
             _ ->
               release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
-              "exception"
+              {"exception", [connect_id: connect_id]}
           catch
             _, _ ->
               release_delivery_claim(workspace_id, home_id, reminder_seq, connect_id)
-              "exception"
+              {"exception", [connect_id: connect_id]}
           end
 
         if outcome == "exception" do
-          Logger.warning("proactive_unread_fallback provider=#{provider} outcome=exception")
+          Logger.warning(
+            "proactive_unread_fallback provider=#{provider} outcome=exception",
+            log_meta
+          )
         else
-          Logger.info("proactive_unread_fallback provider=#{provider} outcome=#{outcome}")
+          Logger.info(
+            "proactive_unread_fallback provider=#{provider} outcome=#{outcome}",
+            log_meta
+          )
         end
 
         :ok
     end
   end
+
+  defp sent_log_metadata(connect_id, result) when is_map(result) do
+    [
+      connect_id: connect_id,
+      message_id: bounded_log_field(result["message_id"] || result["id"], 128),
+      space_id: bounded_log_field(space_id_from(result), 128),
+      message_status: bounded_log_field(result["status"], 64)
+    ]
+    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+  end
+
+  defp sent_log_metadata(connect_id, _result), do: [connect_id: connect_id]
+
+  defp bounded_log_field(value, max_len) when is_binary(value) and is_integer(max_len) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> String.slice(trimmed, 0, max_len)
+    end
+  end
+
+  defp bounded_log_field(_value, _max_len), do: nil
+
+  defp space_id_from(%{"space" => %{"id" => id}}) when is_binary(id), do: id
+  defp space_id_from(%{"spaceId" => id}) when is_binary(id), do: id
+  defp space_id_from(_map), do: nil
 
   defp claim_delivery(workspace_id, home_id, reminder_seq, connect_id) do
     case dedup_redis() do

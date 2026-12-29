@@ -262,7 +262,11 @@ fn BmRig::done(self : BmRig) -> Unit {
 }
 
 fn BmRig::says(self : BmRig, words : String, main_frame~ : Bool = true) -> Unit {
-  self.t.browser_page_says(self.v.view.id(), words, main_frame~)
+  if main_frame {
+    self.t.browser_isolated_says(self.v.view.id(), words)
+  } else {
+    self.t.browser_page_says(self.v.view.id(), words, main_frame=false)
+  }
   self.t.frame()
 }
 
@@ -274,11 +278,11 @@ fn bm_answer(req : Int, joined : Bool, nonce~ : String = browser_meeting_tab(7).
   bm_word("\"req\":" + req.to_string() + ",\"at\":\"" + at + "\",\"joined\":" + joined.to_string(), nonce~, doc~)
 }
 
-// (the questions put to the page so far)
+// (the questions put to the page so far, in the isolated world)
 fn BmRig::asked(self : BmRig) -> Int {
   let mut n = 0
-  for s in self.t.view_scripts(self.v.view.id()) {
-    if s.contains("__commaMeeting") {
+  for s in self.t.view_isolated_scripts(self.v.view.id()) {
+    if s.contains("comma.meeting") {
       n = n + 1
     }
   }
@@ -395,8 +399,8 @@ test "browser meeting: M-08 a system meeting is told with the look, one in the s
 
 test "browser meeting: M-08 only this tab's document is heard, under this tab's own nonce, from its main frame" {
   let r = bm_rig(bm_a, "reminder")
-  let (preload, part) = (r.t.browser_preload(r.v.view.id()).unwrap_or(""), browser_meeting_preload(7))
-  debug_assert(preload.index_of(part) >= 0 && preload.index_of(part) < preload.index_of(browser_inspector_source), "in the tab's preload, before what may take the bridge from the page")
+  let (iso_preload, page_preload, part) = (r.t.browser_isolated_preload(r.v.view.id()).unwrap_or(""), r.t.browser_preload(r.v.view.id()).unwrap_or(""), browser_meeting_preload(7))
+  debug_assert(iso_preload.index_of(part) >= 0 && !page_preload.contains(browser_meeting_tab(7).nonce) && !page_preload.contains("comma.meeting"), "in the isolated preload alone, never in the page world")
   r.says(bm_word("\"here\":true"))
   r.poll()
   let nonce = browser_meeting_tab(7).nonce
@@ -405,6 +409,9 @@ test "browser meeting: M-08 only this tab's document is heard, under this tab's 
   r.says(bm_answer(1, true, nonce=browser_meeting_tab(8).nonce))
   r.says(bm_answer(1, true, doc="d0"))
   r.says(bm_answer(1, true), main_frame=false)
+  // (page world with the real nonce is ignored too)
+  r.t.browser_page_says(r.v.view.id(), bm_answer(1, true))
+  r.t.frame()
   let mut long = " "
   while long.length() <= 4096 {
     long = long + long
@@ -430,15 +437,15 @@ test "browser meeting: M-08 its words are not the agent's, nor the agent's its" 
   let tab = v.tab
   let id = v.view.id()
   let mine = browser_meeting_tab(tab).nonce
-  r.t.browser_page_says(id, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"a1\",\"state\":\"start\"}")
-  r.t.browser_page_says(id, bm_word("\"here\":true", nonce=mine, doc="m1"))
+  r.t.browser_isolated_says(id, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"a1\",\"state\":\"start\"}")
+  r.t.browser_isolated_says(id, bm_word("\"here\":true", nonce=mine, doc="m1"))
   r.t.frame()
   debug_assert(browser_meeting_tab(tab).doc == "m1", "the meeting's document")
   match ba_host() {
     Some(h) => debug_assert(h.tab(tab, false).doc == "a1", "the agent's document left as it was")
     None => panic("no agent")
   }
-  r.t.browser_page_says(id, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"a2\",\"state\":\"start\"}")
+  r.t.browser_isolated_says(id, "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"a2\",\"state\":\"start\"}")
   r.t.frame()
   debug_assert(browser_meeting_tab(tab).doc == "m1", "and the other way round")
   bal_done(r.t)

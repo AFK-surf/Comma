@@ -200,6 +200,7 @@ fn route_page(p : view::View, phone : Phone, route : String) -> Unit {
     "workspaces" => workspaces_page(p, phone)
     "sessions" => sessions_page(p, phone)
     "category" => category_page(p, phone, id)
+    "billing" => phone_billing_page(p, phone, id)
     "prompt" => prompt_page(p, phone)
     "name" => name_page(p, phone)
     "email" => email_page(p, phone)
@@ -257,6 +258,7 @@ fn follow_settings(v : view::View, phone : Phone) -> Unit {
     // (a page a category opens is still that category's: what it reads stays read)
     match word {
       "category" => Some(comma_app_state::settings_tab_of(id))
+      "billing" => Some(comma_app_state::SettingsTab::UsageBilling)
       "prompt" => Some(comma_app_state::SettingsTab::General)
       "profile" | "name" | "email" | "delete" => Some(comma_app_state::SettingsTab::Profile)
       "label" => Some(comma_app_state::SettingsTab::Labels)

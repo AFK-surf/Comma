@@ -7,7 +7,7 @@ import { observeLocalImagePreview } from "./localImagePreviewObserver";
  */
 export function useNearViewportActivation(
   previewImages: readonly unknown[],
-  inlineVideos: readonly unknown[]
+  inlineMedia: readonly unknown[]
 ) {
   const previewElementRef = useRef<HTMLDivElement | null>(null);
   const [nearViewport, setNearViewport] = useState(
@@ -19,7 +19,7 @@ export function useNearViewportActivation(
 
   useLayoutEffect(() => {
     const element = previewElementRef.current;
-    if (!element || (previewImages.length === 0 && inlineVideos.length === 0)) {
+    if (!element || (previewImages.length === 0 && inlineMedia.length === 0)) {
       setNearViewport(false);
       return undefined;
     }
@@ -27,7 +27,7 @@ export function useNearViewportActivation(
       setNearViewport(visible);
       if (visible) setImageGroupActivated(true);
     });
-  }, [inlineVideos.length, previewImages.length]);
+  }, [inlineMedia.length, previewImages.length]);
 
   return { imageGroupActivated, nearViewport, previewElementRef };
 }

@@ -32,7 +32,7 @@ test "Home daily reminders: direct calendar meetings merge with briefing, preser
     html_link: "https://calendar.google.com/event?eid=1",
     source_toolkit: "googlecalendar",
     bot_eligible: false,
-    attendee_count: 0,
+    attendee_count: 0, attendees: [],
   }
   let u2 = comma_app_state::UpcomingMeetingItem::{
     ..u1,
@@ -143,7 +143,7 @@ test "upcoming meeting reminder surfaces globally on Tasks page, supports Send b
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let fx = effects_of(m)
   let now = m.clock.get()
-  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "meeting1", occurrence_key: "meeting1:a", title: "Review meeting", start_ms: now + 60000L, end_ms: now + 3600000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "meeting1", occurrence_key: "meeting1:a", title: "Review meeting", start_ms: now + 60000L, end_ms: now + 3600000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] }
   let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
   let t = page(m)
@@ -191,77 +191,3 @@ test "existing collaborative task worker reply quoting self renders You author l
   debug_assert(has_preview, "existing collaborative task quoting self renders You author label")
 }
 
-test "direct daily calendar row opens in-app browser while briefing calendar row focuses deck card inside Home" {
-  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
-  let fx = effects_of(m)
-  let t = fr_page(m)
-  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
-    ..comma_app_state::routine_detail_none,
-    app_id: "googlecalendar",
-    source_name: "Google Calendar",
-    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
-  })
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([meeting])))
-  t.run_for(400.0)
-  let tabs_before = m.ui.browser_tabs.get().length()
-  t.click(view::Role::Button, label="Design review at 3pm")
-  t.run_for(200.0)
-  debug_assert(m.ui.browser_tabs.get().length() == tabs_before, "briefing calendar row does not open browser tab")
-  debug_assert(m.ui.deck_focus_id.get().1 == "r-meet", "briefing calendar row focuses its review card in Home")
-  // Close HomeReel opened by focusing the briefing meeting row before clicking the direct calendar row
-  t.key(ui::key_escape)
-  t.run_for(300.0)
-
-  // Direct calendar-only row opens in-app browser
-  let now = m.clock.get()
-  let href = "https://calendar.google.com/calendar/event?eid=abc"
-  let direct = comma_app_state::UpcomingMeetingItem::{ id: "ev", occurrence_key: "ev:a", title: "Calendar link probe", start_ms: now, end_ms: now + 600000L, meeting_url: "", meeting_platform: "", html_link: href, source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0 }
-  m.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [direct], loading: false, error: false }))
-  t.run_for(400.0)
-  debug_assert(shows(t, "Calendar link probe"), "calendar row rendered")
-  t.click(view::Role::Button, label="Calendar link probe")
-  t.run_for(300.0)
-  let external = fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(href)))
-  debug_assert(!external, "clicked calendar row must not emit host OpenUrl")
-  debug_assert(m.right_sidebar_open.get(), "clicked calendar row opens in-app browser sidebar")
-  t.dispose()
-}
-
-test "daily row scrolls offscreen briefing card into view, countdown updates with clock, and overlapping meetings show one Join" {
-  // 1. Offscreen briefing card scrolls into view on click
-  let m = comma_app_state::AppModel::new(tasks=[], clock=comma_app_state::fixture_now_ms)
-  let t = fr_page(m)
-  let meeting = fr_row("r-meet", "Design review at 3pm", "https://calendar.google.com/calendar/event?eid=e1", comma_app_state::RoutineDetail::{
-    ..comma_app_state::routine_detail_none,
-    app_id: "googlecalendar",
-    source_name: "Google Calendar",
-    origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
-  })
-  let rows : Array[comma_app_state::RoutineItem] = []
-  for i in 0..<12 {
-    rows.push(fr_row("row-" + i.to_string(), "Earlier " + i.to_string(), "https://example.com/" + i.to_string(), comma_app_state::routine_detail_none))
-  }
-  rows.push(meeting)
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(rows)))
-  t.run_shown(400.0)
-  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is None, "reel closed before click")
-  t.click(view::Role::Button, label="Design review at 3pm")
-  t.run_shown(600.0)
-  debug_assert(t.query(view::Role::Dialog, label=en_zh("Decisions", "待拍板")) is Some(_) && t.query(view::Role::Status, label="13 / 13") is Some(_), "clicking daily row opens HomeReel directly to that briefing card")
-  t.dispose()
-
-  // 2. Countdown updates reactively with clock & overlapping meetings show 1 actionable Join card
-  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
-  let now = m2.clock.get()
-  let u1 = comma_app_state::UpcomingMeetingItem::{ id: "meeting1", occurrence_key: "meeting1:a", title: "Review meeting", start_ms: now + 600000L, end_ms: now + 3600000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
-  let u2 = comma_app_state::UpcomingMeetingItem::{ ..u1, id: "two", occurrence_key: "two:a", title: "Second meeting" }
-  let _ = m2.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [u1, u2], loading: false, error: false }))
-  let t2 = page(m2)
-  t2.run_shown(300.0)
-  debug_assert(shows(t2, msg("upcoming_meeting_in_minutes", args=[("minutes", "10")])), "initial 10 min countdown")
-  debug_assert(t2.all(view::Role::Button, label=msg("upcoming_meeting_join_google_meet")).length() == 1, "overlapping meetings show only 1 actionable Join button")
-  m2.act(comma_app_state::AppAction::Clock(now + 540000L))
-  t2.run_shown(300.0)
-  debug_assert(shows(t2, msg("upcoming_meeting_in_minutes", args=[("minutes", "1")])) && !shows(t2, msg("upcoming_meeting_in_minutes", args=[("minutes", "10")])), "countdown updates reactively to 1 min")
-  t2.dispose()
-}

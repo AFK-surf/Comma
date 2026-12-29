@@ -97,6 +97,8 @@ export const chatAssistantDraftSchema = z.object({
   threadRootMessageId: z.string().min(1).optional(),
   /** The text as the core parsed it so far (`@comma/core/markdown`'s tree): blocks still open are `loading`. */
   markdown: z.array(z.json()).optional().meta({ "x-comma-native-omit": true }),
+  /** Streaming UI payload(s) attached to an assistant draft (e.g. CIR v1 with `streaming: true`). */
+  ui: z.unknown().optional(),
 });
 
 export const chatBoundWorkerSchema = lazySchema(() =>

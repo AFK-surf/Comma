@@ -211,7 +211,7 @@ export class WhiteboardRenderer {
   private frameBgHex = "#EFEFF2";
   private frameIsDark = false;
   private frameReducedMotion: boolean | null = null;
-  /** Monotonic timestamp (ms) sampled per frame for skeleton wave/reveal flow (aligned with ChatImageGeneratingCard). */
+  /** Monotonic timestamp (ms) sampled per frame for skeleton wave/reveal flow (aligned with ChatMediaGeneratingCard). */
   private frameSkeletonNowMs = 0;
   private readonly skeletonParams: SkeletonDrawParams = {
     nodeId: "",
@@ -442,7 +442,7 @@ export class WhiteboardRenderer {
     // start on (`startCameraSpringTo(..., uiClock.now())`); the platform's
     // frame timestamp is monotonic and would never reach a spring's start.
     // Skeleton wave animation samples `uiClock.monotonic()` (aligned with
-    // `ChatImageGeneratingCard`).
+    // `ChatMediaGeneratingCard`).
     this.cancelFrame = uiClock.frame(() => {
       this.cancelFrame = null;
       this.renderFrame(uiClock.now(), uiClock.monotonic());

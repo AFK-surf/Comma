@@ -1,0 +1,399 @@
+// What each statement cost, by its SQL's fingerprint: a table a connection, kept in C beside the connection
+// (station_sqlite.c `stq_meter_*`). The station and native apps share this meter. The web (web/src/core/sql-meter.ts)
+// uses the same fingerprints (client/shell/tests/sql_fingerprints.json). Each literal and parameter becomes a `?`.
+
+let METER_TEXT_MOST : Int = 300
+
+fn fp_is_space(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+fn fp_is_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn fp_is_alpha(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn fp_is_ident_start(c : Int) -> Bool {
+  fp_is_alpha(c) || c == 95 || c >= 128
+}
+
+fn fp_is_ident(c : Int) -> Bool {
+  fp_is_alpha(c) || fp_is_digit(c) || c == 95 || c == 36 || c >= 128
+}
+
+fn fp_slice(b : Bytes, from : Int, to : Int) -> String {
+  let out = Bytes::new(to - from)
+  for i in from..<to {
+    out[i - from] = b[i]
+  }
+  bytes_to_str(out)
+}
+
+fn fp_at(b : Bytes, i : Int) -> Int {
+  b[i].to_int() & 0xFF
+}
+
+/// `sql` as its fingerprint reads it: comments and runs of white space gone
+/// (one space kept where there was any), each string, number, blob, positional parameter and savepoint name a `?`,
+/// a list of literals or parameters `?+`, a list of groups of them `(?)+` / `(?+)+`.
+pub fn normalize_sql(sql : String) -> String {
+  let b = sql.to_bytes()
+  let n = b.length()
+  let toks : Array[String] = []
+  let spaced : Array[Bool] = []
+  let mut space = false
+  let mut i = 0
+  while i < n {
+    let c = fp_at(b, i)
+    if fp_is_space(c) {
+      space = true
+      i += 1
+      continue
+    }
+    if c == 45 && i + 1 < n && fp_at(b, i + 1) == 45 {
+      while i < n && fp_at(b, i) != 10 {
+        i += 1
+      }
+      space = true
+      continue
+    }
+    if c == 47 && i + 1 < n && fp_at(b, i + 1) == 42 {
+      i += 2
+      while i < n && !(fp_at(b, i) == 42 && i + 1 < n && fp_at(b, i + 1) == 47) {
+        i += 1
+      }
+      i = if i + 2 < n { i + 2 } else { n }
+      space = true
+      continue
+    }
+    let mut token = ""
+    let mut literal = false
+    if c == 39 {
+      i += 1
+      while i < n {
+        if fp_at(b, i) == 39 {
+          if i + 1 < n && fp_at(b, i + 1) == 39 {
+            i += 2
+            continue
+          }
+          i += 1
+          break
+        }
+        i += 1
+      }
+      token = "?"
+      literal = true
+    } else if c == 34 || c == 96 || c == 91 {
+      let close = if c == 91 { 93 } else { c }
+      let start = i
+      i += 1
+      while i < n {
+        if fp_at(b, i) == close {
+          if close != 93 && i + 1 < n && fp_at(b, i + 1) == close {
+            i += 2
+            continue
+          }
+          i += 1
+          break
+        }
+        i += 1
+      }
+      token = fp_slice(b, start, i)
+    } else if fp_is_digit(c) {
+      while i < n {
+        let d = fp_at(b, i)
+        if (d == 101 || d == 69) && i + 2 < n && (fp_at(b, i + 1) == 43 || fp_at(b, i + 1) == 45) && fp_is_digit(fp_at(b, i + 2)) {
+          i += 2
+          continue
+        }
+        if fp_is_alpha(d) || fp_is_digit(d) || d == 95 || d == 46 {
+          i += 1
+          continue
+        }
+        break
+      }
+      token = "?"
+      literal = true
+    } else if c == 63 {
+      i += 1
+      while i < n && fp_is_digit(fp_at(b, i)) {
+        i += 1
+      }
+      token = "?"
+      literal = true
+    } else if fp_is_ident_start(c) || ((c == 58 || c == 64 || c == 36) && i + 1 < n && fp_is_ident_start(fp_at(b, i + 1))) {
+      let start = i
+      i += 1
+      while i < n && fp_is_ident(fp_at(b, i)) {
+        i += 1
+      }
+      token = fp_slice(b, start, i)
+    } else {
+      token = fp_slice(b, i, i + 1)
+      i += 1
+    }
+    let before = space
+    space = false
+    let k = toks.length()
+    if literal {
+      if k >= 2 && toks[k - 1] == "," && (toks[k - 2] == "?" || toks[k - 2] == "?+") {
+        let _ = toks.pop()
+        let _ = spaced.pop()
+        toks[k - 2] = "?+"
+        continue
+      }
+      toks.push("?")
+      spaced.push(before)
+      continue
+    }
+    if token == ")" && k >= 2 && toks[k - 2] == "(" && (toks[k - 1] == "?" || toks[k - 1] == "?+") {
+      let group = "(" + toks[k - 1] + ")"
+      let at = spaced[k - 2]
+      let _ = toks.pop()
+      let _ = spaced.pop()
+      let _ = toks.pop()
+      let _ = spaced.pop()
+      let m = toks.length()
+      if m >= 2 && toks[m - 1] == "," && (toks[m - 2] == group || toks[m - 2] == group + "+") {
+        let _ = toks.pop()
+        let _ = spaced.pop()
+        toks[m - 2] = group + "+"
+        continue
+      }
+      toks.push(group)
+      spaced.push(at)
+      continue
+    }
+    toks.push(token)
+    spaced.push(before)
+  }
+  let mut s = 0
+  let total = toks.length()
+  while s < total {
+    let mut paren_depth = 0
+    let mut end = s
+    while end < total {
+      let t = toks[end]
+      if t == "(" {
+        paren_depth += 1
+      } else if t == ")" {
+        if paren_depth > 0 { paren_depth -= 1 }
+      } else if t == ";" && paren_depth == 0 {
+        break
+      } else if t.length() >= 2 && t.starts_with("$") {
+        let mut k = end + 1
+        while k + 1 < total && toks[k] == ":" && !spaced[k] && toks[k + 1].length() >= 2 && toks[k + 1].starts_with(":") && !spaced[k + 1] {
+          k += 2
+        }
+        if k < total && toks[k] == "(" && !spaced[k] {
+          let mut j = k + 1
+          while j < total && toks[j] != ")" {
+            j += 1
+          }
+          end = if j < total { j + 1 } else { total }
+          continue
+        }
+      }
+      end += 1
+    }
+    if s < end {
+      let w0 = fp_upper(toks[s])
+      if w0 == "SAVEPOINT" {
+        if s + 1 < end {
+          toks[s + 1] = "?"
+        }
+      } else if w0 == "RELEASE" {
+        if s + 2 < end && fp_upper(toks[s + 1]) == "SAVEPOINT" {
+          toks[s + 2] = "?"
+        } else if s + 1 < end && fp_upper(toks[s + 1]) != "SAVEPOINT" {
+          toks[s + 1] = "?"
+        }
+      } else if w0 == "ROLLBACK" {
+        let mut j = s + 1
+        if j < end && fp_upper(toks[j]) == "TRANSACTION" {
+          j += 1
+        }
+        if j < end && fp_upper(toks[j]) == "TO" {
+          j += 1
+          if j + 1 < end && fp_upper(toks[j]) == "SAVEPOINT" {
+            toks[j + 1] = "?"
+          } else if j < end && fp_upper(toks[j]) != "SAVEPOINT" {
+            toks[j] = "?"
+          }
+        }
+      }
+    }
+    s = end + 1
+  }
+  let sb = StringBuilder::new()
+  for k in 0..<toks.length() {
+    if spaced[k] && k > 0 {
+      sb.write_byte(32 as Byte)
+    }
+    sb.write_string(toks[k])
+  }
+  sb.to_string()
+}
+
+/// 64-bit FNV-1a of `text`'s UTF-8.
+pub fn fnv1a(text : String) -> Int64 {
+  let b = text.to_bytes()
+  let mut h : Int64 = -3750763034362895579L // 0xcbf29ce484222325
+  for i in 0..<b.length() {
+    h = h ^ (b[i].to_int() & 0xFF).to_int64()
+    h = h * 1099511628211L // 0x100000001b3, wrapping
+  }
+  h
+}
+
+/// `fnv1a` as 16 hex digits.
+pub fn fnv1a_hex(text : String) -> String {
+  hex16(fnv1a(text))
+}
+
+fn hex16(h : Int64) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut k = 15
+  while k >= 0 {
+    let nib = ((h >> (k * 4).to_int64()) & 15L).to_int()
+    sb.write_byte(digits.code_unit_at(nib).to_byte())
+    k -= 1
+  }
+  sb.to_string()
+}
+
+/// A statement's fingerprint: its hash and its normalized text, cut at METER_TEXT_MOST bytes, and whether it reads
+/// alone by its first word (`SELECT` or `WITH`: `stmt_readonly` is true too of BEGIN, COMMIT, SAVEPOINT, ATTACH and
+/// some PRAGMAs).
+pub struct Print {
+  pub hash : Int64
+  pub fp : String
+  pub text : String
+  pub select : Bool
+  /// More than one statement (a `;` with anything after it, outside a literal): never run under a budget, as SQLite
+  /// would prepare the first alone.
+  pub multi : Bool
+}
+
+fn fp_upper(s : String) -> String {
+  let b = s.to_bytes()
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let c = fp_at(b, i)
+    sb.write_byte((if c >= 97 && c <= 122 { c - 32 } else { c }).to_byte())
+  }
+  sb.to_string()
+}
+
+pub fn print_of(sql : String) -> Print {
+  let norm = normalize_sql(sql)
+  let b = norm.to_bytes()
+  let text = if b.length() > METER_TEXT_MOST {
+    let mut cut = METER_TEXT_MOST
+    while cut > 0 && (fp_at(b, cut) & 0xC0) == 0x80 {
+      cut -= 1
+    }
+    fp_slice(b, 0, cut)
+  } else {
+    norm
+  }
+  let mut head_end = 0
+  let nb = norm.to_bytes()
+  while head_end < nb.length() && fp_at(nb, head_end) != 32 && fp_at(nb, head_end) != 40 {
+    head_end += 1
+  }
+  let head = fp_upper(fp_slice(nb, 0, head_end))
+  // (a `;` before the last of what is not `;` or a space)
+  let mut last = nb.length()
+  while last > 0 && (fp_at(nb, last - 1) == 59 || fp_at(nb, last - 1) == 32) {
+    last -= 1
+  }
+  let mut multi = false
+  for i in 0..<last {
+    if fp_at(nb, i) == 59 { multi = true }
+  }
+  let hash = fnv1a(norm)
+  Print::{ hash, fp: hex16(hash), text, select: head == "SELECT" || head == "WITH", multi }
+}
+
+/// What `Stmt::meter_note` and `Db::meter_note_exec` answer for an entry looked up before the meter was last taken
+/// (each take begins its tables again): nothing was counted, and the entry is to be looked up again.
+pub let METER_STALE : Int = -2
+
+/// The id of `print`'s entry in this connection's table (made where it is not): what its statements are counted to
+/// (`Stmt::meter_note`) until the meter is next taken; -1 for a stale handle.
+pub fn Db::meter_entry(self : Db, print : Print) -> Int {
+  let b = print.text.to_bytes()
+  unsafe { stq_meter_entry(self.handle, print.hash, bytes_data_ptr(b), b.length()) }
+}
+
+/// What `self` just ran on `db` cost, counted to entry `idx`: its counters read and reset, `us` and when it ended
+/// (`ended_us`, the monotonic clock's). Its VM steps, or METER_STALE (nothing read).
+pub fn Stmt::meter_note(self : Stmt, db : Db, idx : Int, us : Int64, ended_us : Int64, preempted : Bool) -> Int64 {
+  unsafe { stq_meter_note(self.handle, db.handle, idx, us, ended_us, if preempted { 1 } else { 0 }) }
+}
+
+/// What an `exec` ran on this connection cost (its statements SQLite's own: `steps` as an armed budget saw them): 0,
+/// or METER_STALE (nothing counted).
+pub fn Db::meter_note_exec(self : Db, idx : Int, steps : Int64, us : Int64, ended_us : Int64, preempted : Bool) -> Int {
+  unsafe { stq_meter_note_exec(self.handle, idx, steps, us, ended_us, if preempted { 1 } else { 0 }) }
+}
+
+/// The process's sums since last taken, every connection's merged by fingerprint, as JSON
+/// (`{"entries": [{fp, text, calls, steps, stepsMax, fullscan, sorts, autoindex, misses, us, usMax, preempted, hist}],
+/// "other": {...}}`, the most steps first); `take` zeroes them.
+pub fn take_meter_json(take : Bool = true) -> String {
+  let len = alloc_len_buf()
+  let p = unsafe { stq_meter_take(if take { 1 } else { 0 }, len) }
+  bytes_to_str(unsafe { take_c_bytes(p, len) })
+}
+
+/// The `most` fingerprints of the most steps among this connection's statements that ended in the last `within_us`,
+/// as JSON (`{"top": [{fp, text, calls, steps, us}], "lost"}`).
+pub fn Db::meter_turn_json(self : Db, within_us : Int64, most : Int = 3) -> String {
+  let len = alloc_len_buf()
+  let p = unsafe { stq_meter_turn(self.handle, clock_monotonic_us() - within_us, most, len) }
+  bytes_to_str(unsafe { take_c_bytes(p, len) })
+}
+
+/// As `meter_turn_json`, of this connection's last `n` statements (`meter_noted` now less as it was); `lost` where any
+/// of them is no longer kept (more than 1024, or the meter taken since some ran).
+pub fn Db::meter_last_json(self : Db, n : Int64, most : Int) -> String {
+  let len = alloc_len_buf()
+  let p = unsafe { stq_meter_last(self.handle, n, most, len) }
+  bytes_to_str(unsafe { take_c_bytes(p, len) })
+}
+
+/// How many statements were counted on this connection ever: read before and after to name one's own
+/// (`meter_last_json`).
+pub fn Db::meter_noted(self : Db) -> Int64 {
+  unsafe { stq_meter_noted(self.handle) }
+}
+
+/// A test's ceiling on every statement's steps outside a budget of its own (0: none): kept in C, read as each statement
+/// starts with no lock.
+pub fn set_meter_strict(steps : Int64) -> Unit {
+  unsafe { stq_set_strict(steps) }
+}
+
+pub fn meter_strict() -> Int64 {
+  unsafe { stq_strict() }
+}
+
+/// The meter off, for a benchmark's baseline alone (`station-readops-harness --bench-sql-meter`): no build turns it on.
+pub fn set_meter_off_for_bench(off : Bool) -> Unit {
+  unsafe { stq_set_meter_off(if off { 1 } else { 0 }) }
+}
+
+pub fn meter_off() -> Bool {
+  unsafe { stq_meter_off() } != 0
+}
+
+/// The calling thread's CPU time (ns), for a benchmark alone.
+pub fn thread_cpu_ns() -> Int64 {
+  unsafe { stq_thread_cpu_ns() }
+}

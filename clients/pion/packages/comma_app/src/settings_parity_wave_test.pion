@@ -323,7 +323,7 @@ test "P-216: ReadyOnRestart is suppressed on Route::Login, shown after sign-in, 
   t2.run_for(500.0)
   t2.click(view::Role::Button, label=msg("settings_about_check_updates"))
   t2.run_for(300.0)
-  m2.act(.UpdateState(comma_app_state::UpdateView::UpdateFailed("network")))
+  m2.act(.UpdateState(comma_app_state::UpdateView::UpdateNetworkError))
   t2.run_for(400.0)
   debug_assert(shows(t2, "检查更新失败") && shows(t2, "请检查网络连接后重试。"), "ZH failed check toast detail")
   t2.dispose()

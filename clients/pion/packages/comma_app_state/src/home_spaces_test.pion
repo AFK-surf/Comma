@@ -1,0 +1,532 @@
+// Home's Spaces in the model: edits shown at once and written after, the server's word last, a new widget from its
+// words to its page.
+
+fn hs_layout() -> HomeLayout {
+  HomeLayout::{ key: "ws", dismissed: [], dismissed_loops: [], spaces: [HomeSpace::new("a", "", is_default=true), HomeSpace::new("b", "Launch")], widgets: [
+    HomeWidget::new("p", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Prices"),
+    HomeWidget::new("q", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Traffic"),
+  ] }
+}
+
+fn hs_do(m : AppModel, a : SpacesAct) -> Array[Effect] {
+  m.dispatch(AppAction::Spaces(a))
+}
+
+fn hs_model() -> AppModel {
+  let m = AppModel::new(tasks=[], chat=[])
+  let _ = hs_do(m, SpacesAct::SpacesRows(hs_layout(), true, 0, "dev"))
+  m
+}
+
+fn hs_shown(m : AppModel, space : String) -> String {
+  let out : Array[String] = []
+  for w in m.home_widgets(space) {
+    out.push(w.id)
+  }
+  out.join(" ")
+}
+
+fn hs_wrote(es : Array[Effect]) -> Array[HomeWrite] {
+  for e in es {
+    match e {
+      Effect::Spaces(SpacesFx::SpacesWrite(ws)) => return ws
+      _ => ()
+    }
+  }
+  []
+}
+
+test "home spaces: nothing is edited before the server's layout is here" {
+  let m = AppModel::new(tasks=[], chat=[])
+  let m0 = home_builtin_widget("", "meetings", home_default_space).id
+  let c0 = home_builtin_widget("", "collabs", home_default_space).id
+  debug_assert(hs_shown(m, home_default_space) == m0 + " " + c0, hs_shown(m, home_default_space))
+  debug_assert(hs_do(m, SpacesAct::SpacesCreate("Trip", "", SpaceTheme::plain())).length() == 0, "no Space")
+  let _ = hs_do(m, SpacesAct::SpacesPaneAct(SpacesPane::PaneNewSpace))
+  debug_assert(m.spaces_home.pane.get() == SpacesPane::PaneWidgets, "no form")
+}
+
+test "home spaces: a Space made opens; deleted, its neighbour opens and Undo brings it back" {
+  let m = hs_model()
+  let m_id = home_builtin_widget("ws", "meetings", "a").id
+  let c_id = home_builtin_widget("ws", "collabs", "a").id
+  let wrote = hs_wrote(hs_do(m, SpacesAct::SpacesCreate("Trip", "globe", SpaceTheme::plain())))
+  let made_id = m.spaces_home.active.get()
+  debug_assert(wrote.length() == 1 && made_id.starts_with("hsp_") && made_id.length() == 40, "made with hsp_<uuid> and open: " + made_id)
+  let _ = hs_do(m, SpacesAct::SpacesOpen("b"))
+  let _ = hs_do(m, SpacesAct::SpacesDelete("b"))
+  debug_assert(m.spaces_home.active.get() == made_id && hs_shown(m, "a") == "p q " + m_id + " " + c_id, hs_shown(m, "a"))
+  let n = match m.ui.notice.get() { Some(n) => n; None => abort("no notice") }
+  debug_assert(n.said == "home_space_deleted" && n.actions.length() == 1, "said with its Undo")
+  let _ = m.dispatch(n.actions[0].1)
+  debug_assert(m.spaces_home.active.get() == "b" && hs_shown(m, "b") == "p q", "back: " + hs_shown(m, "b"))
+}
+
+test "home spaces: a refused write is taken back by the server's layout, and said" {
+  let m = hs_model()
+  let _ = hs_do(m, SpacesAct::SpacesRemove("p", "Prices"))
+  debug_assert(hs_shown(m, "b") == "q", "gone at once")
+  let _ = hs_do(m, SpacesAct::SpacesRows(hs_layout(), false, 0, "dev"))
+  debug_assert(hs_shown(m, "b") == "q", "still being written")
+  let _ = hs_do(m, SpacesAct::SpacesRows(hs_layout(), true, 1, "dev"))
+  debug_assert(hs_shown(m, "b") == "p q", "back")
+  debug_assert(m.ui.notice.get() is Some(n) && n.said == "home_layout_not_saved", "said")
+}
+
+test "home spaces: another device deletes the open Space: the first opens" {
+  let m = hs_model()
+  let _ = hs_do(m, SpacesAct::SpacesOpen("b"))
+  let _ = hs_do(m, SpacesAct::SpacesRows(HomeLayout::{ ..hs_layout(), spaces: [hs_layout().spaces[0]], widgets: [] }, true, 0, "dev"))
+  debug_assert(m.spaces_home.active.get() == "a", m.spaces_home.active.get())
+}
+
+test "home spaces: a widget goes to another Space's top; a new size keeps its row" {
+  let m = hs_model()
+  let m_id = home_builtin_widget("ws", "meetings", "a").id
+  let c_id = home_builtin_widget("ws", "collabs", "a").id
+  let _ = hs_do(m, SpacesAct::SpacesSend("q", "a"))
+  debug_assert(hs_shown(m, "a") == "q " + m_id + " " + c_id && hs_shown(m, "b") == "p", hs_shown(m, "a"))
+  let _ = hs_do(m, SpacesAct::SpacesResize(c_id, WidgetSize::Regular))
+  debug_assert(m.home_widgets("a")[2].size == WidgetSize::Regular && hs_shown(m, "a") == "q " + m_id + " " + c_id, "in its row")
+}
+
+fn hs_asked(m : AppModel) -> (String, String) {
+  let _ = hs_do(m, SpacesAct::SpacesDraft("", " The weather "))
+  let _ = hs_do(m, SpacesAct::SpacesDraftTo("b"))
+  let es = hs_do(m, SpacesAct::SpacesAsk("New widget for Launch: The weather", "home", "Launch"))
+  let id = m.home_widgets("b")[0].id
+  for e in es {
+    match e {
+      Effect::SendDirect(to, words, key, _) => {
+        debug_assert(to == "home" && words == ask_sent_with_widget_create("New widget for Launch: The weather", id, "b", "Launch"), words)
+        debug_assert(id.starts_with("hwg_") && id.length() == 40, "deterministic hwg_<uuid>: " + id)
+        return (id, key)
+      }
+      _ => ()
+    }
+  }
+  abort("not sent")
+}
+
+test "home spaces: a widget asked for stands on top at once, and Comma's own page takes its place and its card" {
+  let m = hs_model()
+  let (id, key) = hs_asked(m)
+  debug_assert(m.spaces_home.active.get() == "b" && m.widget_words("") == "" && hs_shown(m, "b") == id + " p q", hs_shown(m, "b"))
+  // (the server's layout meanwhile does not take it away)
+  let _ = hs_do(m, SpacesAct::SpacesRows(hs_layout(), true, 0, "dev"))
+  debug_assert(hs_shown(m, "b") == id + " p q", "kept")
+  let _ = m.dispatch(AppAction::SentRows("home", [("m-7", key, 1)]))
+  let kept = hs_layout()
+  kept.widgets.push(HomeWidget::{ ..HomeWidget::new("srv", "b", HomeWidgetKind::HomePage, WidgetSize::Regular, title="Tokyo"), source: "m-7" })
+  let wrote = hs_wrote(hs_do(m, SpacesAct::SpacesRows(kept, true, 0, "dev")))
+  debug_assert(hs_shown(m, "b") == "srv p q" && m.home_widgets("b")[0].size == WidgetSize::Large, hs_shown(m, "b"))
+  debug_assert(m.home_face("srv") == id && m.home_face("p") == "p", "on the same card")
+  debug_assert(wrote.length() == 1 && wrote[0] is HomeWrite::PlaceWidgets(xs) && xs.length() == 3, "its place is written")
+}
+
+test "home spaces: a request that could not be sent, or that no one answered, can be asked again" {
+  let m = hs_model()
+  let (id, key) = hs_asked(m)
+  let _ = m.dispatch(AppAction::DirectSendSaid(key, 2, "busy"))
+  let failed = fn() { m.home_widgets("b")[0].asked is Some(a) && a.failed }
+  debug_assert(failed(), "said to have failed")
+  let es = hs_do(m, SpacesAct::SpacesAskAgain(id))
+  let mut sends = 0
+  for e in es {
+    if e is Effect::SendDirect(_, _, _, _) {
+      sends += 1
+    }
+  }
+  debug_assert(!failed() && sends == 1, "asked again")
+  let _ = m.dispatch(AppAction::Clock(m.clock.get() + ask_limit_ms))
+  debug_assert(failed(), "too long")
+}
+
+test "home spaces: a page answered in the chat but not pinned stands on Home all the same" {
+  let m = hs_model()
+  let (id, key) = hs_asked(m)
+  let _ = m.dispatch(AppAction::SentRows("home", [("m-7", key, 1)]))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatReplies([ReplyLink::{ message: "m-8", reply_to: "m-7", thread_root: "" }]))))
+  let page = UiWidget::{ id: "ui:m-8:0", message_id: "m-8", thread: "home", title: "Tokyo", summary: "7", content_id: "c", state_key: "k", payload_json: "{}", origin_task_id: "" }
+  let es = m.dispatch(AppAction::ChatLoaded("home", [Message::{ id: "m-8", from: "comma", at_ms: 1L, parts: [Part::Card(Card::UiWidget(page))] }]))
+  debug_assert(hs_wrote(es).length() == 1 && m.home_widgets("b")[0].page is Some(p) && p.state_key == id, "made")
+}
+
+fn hs_writes(m : AppModel, thread : String, about : String) -> Unit {
+  let _ = hs_do(m, SpacesAct::SpacesWriteAbout(WidgetWriting::{ thread, about }))
+}
+
+fn hs_message(m : AppModel, thread : String, words : String) -> Unit {
+  let _ = m.dispatch(AppAction::More(MoreAct::Do(MoreCmd::SetDraft(thread, words))))
+}
+
+test "home spaces: a composer writes a new widget for the Space open or the one picked, asked for once and done with" {
+  let m = AppModel::new(tasks=[], chat=[])
+  hs_writes(m, "home", "")
+  debug_assert(m.writes_about("home") is None, "nothing to add it to yet")
+  let _ = hs_do(m, SpacesAct::SpacesRows(hs_layout(), true, 0, "dev"))
+  let _ = hs_do(m, SpacesAct::SpacesOpen("b"))
+  hs_writes(m, "home", "")
+  debug_assert(m.writes_about("home") == Some("") && m.writes_about("t-1") is None && m.widget_space() == "b", "for the Space shown")
+  let _ = hs_do(m, SpacesAct::SpacesDraftTo("a"))
+  let _ = hs_do(m, SpacesAct::SpacesOpen("b"))
+  debug_assert(m.widget_space() == "a", "the one picked stays")
+  let ask = fn() -> Int {
+    let mut sent = 0
+    for e in hs_do(m, SpacesAct::SpacesAsk("New widget for Home: The weather", "home", "Home")) { if e is Effect::SendDirect(_, _, _, _) { sent += 1 } }
+    sent
+  }
+  debug_assert(ask() == 0, "no words yet")
+  let _ = hs_do(m, SpacesAct::SpacesDraft("", "The weather"))
+  debug_assert(m.composer_words("home") == "The weather" && m.draft_for("home") == "", "words of its own")
+  debug_assert(ask() == 1 && ask() == 0, "asked for once")
+  debug_assert(m.home_widgets("a").length() == 3 && m.home_widgets("a")[0].making(), "one card: " + hs_shown(m, "a"))
+  debug_assert(m.writes_about("home") is None && m.composer_words("home") == "", "a message's again")
+}
+
+test "home spaces: a composer that stops writing about a widget loses no words, its own or the message's" {
+  let m = hs_model()
+  // (a message waits: both stay, each where it was)
+  hs_message(m, "home", "Hello")
+  hs_writes(m, "home", "p")
+  let _ = hs_do(m, SpacesAct::SpacesDraft("p", "In yen"))
+  let _ = hs_do(m, SpacesAct::SpacesWriteEnds)
+  debug_assert(m.composer_words("home") == "Hello" && m.widget_words("p") == "In yen", "the message is as it was")
+  hs_writes(m, "home", "p")
+  debug_assert(m.composer_words("home") == "In yen", "and the words on the widget are there again")
+  // (none waits: they are the message)
+  let _ = hs_do(m, SpacesAct::SpacesWriteEnds)
+  hs_message(m, "home", "")
+  hs_writes(m, "home", "p")
+  let _ = hs_do(m, SpacesAct::SpacesWriteEnds)
+  debug_assert(m.composer_words("home") == "In yen" && m.widget_words("p") == "", "they go on as a message")
+}
+
+test "home spaces: the composer writes a message again as its widget goes, a message comes in from elsewhere, or the workspace does" {
+  let m = hs_model()
+  hs_writes(m, "home", "p")
+  let _ = hs_do(m, SpacesAct::SpacesRemove("p", "Prices"))
+  debug_assert(m.writes_about("home") is None, "taken off here")
+  hs_writes(m, "home", "q")
+  let _ = hs_do(m, SpacesAct::SpacesRows(HomeLayout::{ ..hs_layout(), widgets: [] }, true, 0, "dev"))
+  debug_assert(m.writes_about("home") is None, "taken off elsewhere")
+  hs_writes(m, "home", "")
+  hs_message(m, "t-1", "Other words")
+  debug_assert(m.writes_about("home") == Some(""), "another conversation's are its own")
+  hs_message(m, "home", "A prompt")
+  debug_assert(m.writes_about("home") is None && m.composer_words("home") == "A prompt", "the prompt shows")
+  hs_message(m, "home", "")
+  hs_writes(m, "home", "")
+  let _ = hs_do(m, SpacesAct::SpacesNone)
+  debug_assert(m.writes_about("home") is None, "nor with no workspace")
+}
+
+test "home spaces: a widget taken over by Comma's own pin is still the one written about" {
+  let m = hs_model()
+  let (id, key) = hs_asked(m)
+  hs_writes(m, "home", id)
+  debug_assert(m.writes_about("home") is None, "one being made has nothing to say yet")
+  let _ = hs_answered(m, key, "c")
+  hs_writes(m, "home", id)
+  let _ = hs_do(m, SpacesAct::SpacesDraft(id, "In yen"))
+  let _ = hs_do(m, SpacesAct::SpacesRows(hs_pinned("c", ""), true, 0, "dev"))
+  debug_assert(m.writes_about("home") == Some("srv") && m.composer_words("home") == "In yen", "the same card, the same words")
+}
+
+test "home spaces: Refresh runs silently in place without chat messages, and says it where it could not" {
+  let m = hs_model()
+  let mut sent_chat = 0
+  let mut silent_id = ""
+  for e in hs_do(m, SpacesAct::SpacesRefresh("p", "Refresh Prices")) {
+    if e is Effect::SendDirect(_, _, _, _) { sent_chat += 1 }
+    if e is Effect::Spaces(SpacesFx::SpacesRefreshWidget(id)) { silent_id = id }
+  }
+  debug_assert(sent_chat == 0 && silent_id == "p" && hs_shown(m, "b") == "p q" && m.ui.notice.get() is None, "silent refresh, the card in its place")
+  let _ = hs_do(m, SpacesAct::SpacesRefreshing([], 1))
+  debug_assert(m.ui.notice.get() is Some(n) && n.said == "chat_failed", "said")
+}
+
+fn hs_page(content : String) -> UiWidget {
+  UiWidget::{ id: "ui:m-8:0", message_id: "m-8", thread: "home", title: "Tokyo", summary: "7", content_id: content, state_key: "k", payload_json: "{}", origin_task_id: "" }
+}
+
+// (the request known by its message, answered with the page `content`)
+fn hs_answered(m : AppModel, key : String, content : String) -> Array[Effect] {
+  let _ = m.dispatch(AppAction::SentRows("home", [("m-7", key, 1)]))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatReplies([ReplyLink::{ message: "m-8", reply_to: "m-7", thread_root: "" }]))))
+  m.dispatch(AppAction::ChatLoaded("home", [Message::{ id: "m-8", from: "comma", at_ms: 1L, parts: [Part::Card(Card::UiWidget(hs_page(content)))] }]))
+}
+
+fn hs_pinned(content : String, source : String) -> HomeLayout {
+  let kept = hs_layout()
+  kept.widgets.insert(0, HomeWidget::{ ..HomeWidget::new("srv", "b", HomeWidgetKind::HomePage, WidgetSize::Regular, title="Tokyo"), page: Some(hs_page(content)), source })
+  kept
+}
+
+test "home spaces: one page is one widget, whether this device put it on Home first or Comma did" {
+  // (this device first: Comma's pin of the same page takes its place, and the first is let go of)
+  let m = hs_model()
+  let (id, key) = hs_asked(m)
+  debug_assert(hs_wrote(hs_answered(m, key, "c")).length() == 1 && hs_shown(m, "b") == id + " p q", hs_shown(m, "b"))
+  let kept = hs_pinned("c", "")
+  kept.widgets.push(HomeWidget::{ ..HomeWidget::new(id, "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Tokyo"), page: Some(hs_page("c")), source: "m-7" })
+  let wrote = hs_wrote(hs_do(m, SpacesAct::SpacesRows(kept, true, 0, "dev")))
+  debug_assert(hs_shown(m, "b") == "srv p q" && m.home_widgets("b")[0].size == WidgetSize::Large, hs_shown(m, "b"))
+  let mut gone = false
+  for w in wrote { gone = gone || w == HomeWrite::DropWidget(id) }
+  debug_assert(gone && m.home_face("srv") == id, "one row, on the card there was")
+  // (Comma first, naming no message: the page itself tells)
+  let m = hs_model()
+  let (id, key) = hs_asked(m)
+  let _ = hs_do(m, SpacesAct::SpacesRows(hs_pinned("c", ""), true, 0, "dev"))
+  debug_assert(hs_shown(m, "b") == id + " srv p q", "not known to be the same yet: " + hs_shown(m, "b"))
+  let _ = hs_answered(m, key, "c")
+  debug_assert(hs_shown(m, "b") == "srv p q" && m.home_face("srv") == id, hs_shown(m, "b"))
+}
+
+test "home spaces: a page the reader took off is undone to where it stood" {
+  let m = hs_model()
+  let was = m.spaces_home.layout.get()
+  debug_assert(hs_wrote(hs_do(m, SpacesAct::SpacesRemove("p", "Prices")))[0] == HomeWrite::DropWidget("p"), "the server lets go of it")
+  debug_assert(m.home_widget("p") is None, "gone at once")
+  let kept = HomeLayout::{ ..hs_layout(), widgets: [hs_layout().widgets[1]] }
+  let _ = hs_do(m, SpacesAct::SpacesRows(kept, true, 0, "dev"))
+  let n = match m.ui.notice.get() { Some(n) => n; None => abort("no notice") }
+  let wrote = hs_wrote(m.dispatch(n.actions[0].1))
+  debug_assert(m.spaces_home.layout.get() == was, "as it was: " + hs_shown(m, "b"))
+  debug_assert(wrote.length() == 2 && wrote[0] == HomeWrite::PutWidget(was.widgets[0], 0, true) && wrote[1] is HomeWrite::PlaceWidgets(_), "one write of the page itself")
+}
+
+test "home spaces: one still being made goes without a word" {
+  let m = hs_model()
+  let (id, _) = hs_asked(m)
+  let _ = hs_do(m, SpacesAct::SpacesRemove(id, "The weather"))
+  debug_assert(hs_shown(m, "b") == "p q" && m.ui.notice.get() is None, "gone")
+}
+
+test "home spaces: legacy needs asks are skipped and loop-backed custom widgets deduplicate across Spaces" {
+  let legacy_raw = "[{\"id\":\"hwg_old\",\"space\":\"a\",\"title\":\"Plan\",\"asked\":{\"words\":\"Plan\",\"sent\":\"Plan\",\"at\":100,\"thread\":\"home\",\"needs\":\"calendar\"}}]"
+  let m = AppModel::new(tasks=[], chat=[])
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(home_asked_pref, legacy_raw))))
+  let _ = hs_do(m, SpacesAct::SpacesRows(hs_layout(), true, 0, "dev1"))
+  debug_assert(m.home_widget("hwg_old") is None, "legacy needs ask is skipped")
+
+  // Item 7: loop-backed custom widget in Space "b" suppresses duplicate 1x1 Loop card in Home "a"
+  let page_with_origin = UiWidget::{
+    id: "u1",
+    message_id: "m1",
+    content_id: "c1",
+    title: "Digest",
+    summary: "ok",
+    payload_json: "{}",
+    state_key: "k1",
+    origin_task_id: "conv_loop_2",
+    thread: "home",
+  }
+  let w1 = HomeWidget::{ ..HomeWidget::new("hwg_l1", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="News"), loop_task: "conv_loop_1", loop_id: "loop_1" }
+  let w2 = HomeWidget::{ ..HomeWidget::new("hwg_l2", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Digest"), page: Some(page_with_origin) }
+  let lay = HomeLayout::{ ..hs_layout(), widgets: [w1, w2] }
+  let loops = [
+    HomeLoopSource::{ id: "conv_loop_1", title: "News", scheduled: true },
+    HomeLoopSource::{ id: "conv_loop_2", title: "Digest", scheduled: true },
+    HomeLoopSource::{ id: "conv_loop_3", title: "Fresh", scheduled: true },
+  ]
+  let home_cards = lay.standing("a", loops)
+  let loop_ids : Array[String] = []
+  for c in home_cards {
+    if c.kind is HomeWidgetKind::HomeLoop(tid, _) {
+      loop_ids.push(tid)
+    }
+  }
+  debug_assert(loop_ids.length() == 1 && loop_ids[0] == "conv_loop_3", "only unplaced loop appears in Home: " + loop_ids.join(","))
+}
+
+test "home spaces: what is being made is there when the app opens again, and takes its page then" {
+  let m = hs_model()
+  let (id, key) = hs_asked(m)
+  let _ = m.dispatch(AppAction::SentRows("home", [("m-7", key, 1)]))
+  let raw = m.pref(home_asked_pref, "")
+  let again = AppModel::new(tasks=[], chat=[])
+  let _ = again.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(home_asked_pref, raw))))
+  let _ = hs_do(again, SpacesAct::SpacesRows(hs_layout(), true, 0, "dev2"))
+  debug_assert(hs_shown(again, "b") == id + " p q" && again.home_widgets("b")[0].making(), hs_shown(again, "b"))
+  let _ = hs_do(again, SpacesAct::SpacesRows(hs_pinned("c", "m-7"), true, 0, "dev2"))
+  debug_assert(hs_shown(again, "b") == "srv p q" && again.pref(home_asked_pref, "") == "", "its page is there: " + hs_shown(again, "b"))
+  // (another workspace's stay its own)
+  let _ = hs_do(m, SpacesAct::SpacesRows(HomeLayout::{ ..hs_layout(), key: "other" }, true, 0, "dev"))
+  debug_assert(hs_shown(m, "b") == "p q" && m.pref(home_asked_pref, "") == raw, "kept apart")
+}
+
+test "home spaces: a page of the chat put on Home is said, with its Undo" {
+  let m = hs_model()
+  let _ = hs_do(m, SpacesAct::SpacesAdd(HomeWidget::{ ..HomeWidget::new("", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Tokyo"), page: Some(hs_page("c")) }, "Launch"))
+  let added = m.home_widgets("b")[0].id
+  debug_assert(added.starts_with("hwg_") && added.length() == 40 && hs_shown(m, "b") == added + " p q" && m.spaces_home.active.get() == "a", hs_shown(m, "b"))
+  let n = match m.ui.notice.get() { Some(n) => n; None => abort("no notice") }
+  debug_assert(n.said == "home_widget_added" && n.said_args == [("title", "Tokyo"), ("space", "Launch")], "said")
+  let _ = m.dispatch(n.actions[0].1)
+  debug_assert(hs_shown(m, "b") == "p q", "taken back")
+}
+
+test "home spaces: an unset Space follows system appearance (ThemeAuto) regardless of app_dark" {
+  let m = hs_model()
+  let of = fn(id : String, dark : Option[Bool]) -> SpaceThemeMode { m.home_theme(id, app_dark=dark).mode }
+  debug_assert(of("a", Some(true)) == SpaceThemeMode::ThemeAuto && of("a", Some(false)) == SpaceThemeMode::ThemeAuto && of("a", None) == SpaceThemeMode::ThemeAuto, "unset follows system")
+  debug_assert(of("b", Some(true)) == SpaceThemeMode::ThemeAuto, "any other follows system")
+  let first = m.spaces_home.layout.get().home()
+  let wrote = hs_wrote(hs_do(m, SpacesAct::SpacesUpdate(HomeSpace::{ ..first, theme: SpaceTheme::plain() })))
+  debug_assert(wrote.length() == 1 && of("a", Some(true)) == SpaceThemeMode::ThemeAuto, "Plain chosen is kept")
+  debug_assert(hs_wrote(hs_do(m, SpacesAct::SpacesUpdate(m.spaces_home.layout.get().home()))).length() == 0, "once")
+}
+
+test "home spaces: P0-3 worker origin_task_id attribution, user placement_owner protection, and turn-end convergence" {
+  // 1. Worker TaskCard -> UiWidget with origin_task_id fills the working placeholder instead of duplicating.
+  let m = hs_model()
+  let (id, key) = hs_asked(m)
+  let _ = m.dispatch(AppAction::SentRows("home", [("m-7", key, 1)]))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatReplies([ReplyLink::{ message: "m-8", reply_to: "m-7", thread_root: "" }]))))
+  let worker_page = UiWidget::{ id: "ui:m-9:0", message_id: "m-9", thread: "home", title: "Weather", summary: "Sunny", content_id: "c_worker", state_key: "k", payload_json: "{}", origin_task_id: "t-worker-1" }
+  let _ = m.dispatch(AppAction::ChatLoaded("home", [
+    Message::{ id: "m-8", from: "comma", at_ms: 1L, parts: [Part::TaskCard("t-worker-1")] },
+    Message::{ id: "m-9", from: "comma", at_ms: 2L, parts: [Part::Card(Card::UiWidget(worker_page))] },
+  ]))
+  debug_assert(m.home_widget(id) is Some(w) && w.page is Some(p) && p.content_id == "c_worker", "worker page matched via origin_task_id")
+
+  // 2. answer_at does NOT swallow a user-placed card (placement_owner == "user") that shares ui_ref.
+  let m2 = hs_model()
+  let (id2, key2) = hs_asked(m2)
+  let user_placed = HomeWidget::{ ..HomeWidget::new("u_card", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Existing"), page: Some(hs_page("c_dup")), placement_owner: "user" }
+  let kept2 = hs_layout()
+  kept2.widgets.insert(0, user_placed)
+  let _ = hs_do(m2, SpacesAct::SpacesRows(kept2, true, 0, "dev"))
+  let _ = hs_answered(m2, key2, "c_dup")
+  debug_assert(m2.home_widget("u_card") is Some(_) && m2.home_widget(id2) is Some(_), "user-placed card not swallowed")
+
+  // 3. Turn ends with no pin and no running derived task -> placeholder fails immediately (no 15m wait).
+  let m3 = hs_model()
+  let (id3, key3) = hs_asked(m3)
+  let _ = m3.dispatch(AppAction::SentRows("home", [("m-7", key3, 1)]))
+  let _ = m3.dispatch(hs_live(ReplyWait::Awaited, "active", false))
+  debug_assert(m3.home_widget(id3) is Some(w) && w.asked is Some(a) && !a.failed, "still running while replying")
+  let _ = m3.dispatch(hs_live(ReplyWait::NotAwaited, "stopped", false))
+  debug_assert(m3.home_widget(id3) is Some(w) && w.asked is Some(a) && a.failed, "failed immediately on turn end")
+}
+
+test "home spaces: P2-1/P2-2 reconcile_places preserves concurrent additions and builtin defaults to Large" {
+  let live = [
+    HomeWidget::new("p", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Prices"),
+    HomeWidget::new("new_1", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Arrived"),
+  ]
+  let old_places = [
+    WidgetPlace::{ id: "q", size: WidgetSize::Regular, beside: false },
+    WidgetPlace::{ id: "p", size: WidgetSize::Large, beside: false },
+  ]
+  let merged = reconcile_places(old_places, live)
+  debug_assert(merged.length() == 2 && merged[0].id == "p" && merged[1].id == "new_1", "deleted q dropped, concurrent new_1 appended")
+  let builtin = home_builtin_widget("ws", "meetings", "a")
+  debug_assert(builtin.size == WidgetSize::Large, "builtin defaults to Large")
+}
+
+// (what Home's chat says of itself: whether a reply is waited for, and what the Router does)
+fn hs_live(reply : ReplyWait, state : String, waiting : Bool) -> AppAction {
+  let status = ParticipantStatusFeed::{ thread: "home", participant_id: "p1", state, issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, working_provider: "", waiting, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "router", tool_name: "", tool_goal: "", tool_target: "" }
+  AppAction::More(MoreAct::Fed(MoreFeed::ChatLive([ChatLive::{ thread: "home", status: Some(status), activity: None, older: false, older_cursor: "", reply }])))
+}
+
+test "home spaces: a page answered with waits for Comma's own pin till the reply has ended" {
+  for busy in [hs_live(ReplyWait::Awaited, "stopped", false), hs_live(ReplyWait::NotAwaited, "active", false)] {
+    let m = hs_model()
+    let (id, key) = hs_asked(m)
+    let _ = m.dispatch(busy)
+    debug_assert(hs_wrote(hs_answered(m, key, "c")).length() == 0 && m.home_widgets("b")[0].making(), "not put on Home twice")
+    // (Comma pins it: nothing of this device's is written but its place)
+    let wrote = hs_wrote(hs_do(m, SpacesAct::SpacesRows(hs_pinned("c", "m-7"), true, 0, "dev")))
+    let mut made = 0
+    for w in wrote { if w is HomeWrite::PutWidget(_, _, true) { made += 1 } }
+    debug_assert(made == 0 && hs_shown(m, "b") == "srv p q" && m.home_face("srv") == id, hs_shown(m, "b"))
+    let _ = m.dispatch(hs_live(ReplyWait::NotAwaited, "stopped", false))
+    debug_assert(hs_shown(m, "b") == "srv p q", "nor after: " + hs_shown(m, "b"))
+  }
+  // (it ended with no pin, waits on another's work, or never ends: put there by this device)
+  for free in [hs_live(ReplyWait::NotAwaited, "stopped", false), hs_live(ReplyWait::NotAwaited, "active", true)] {
+    let m = hs_model()
+    let (_, key) = hs_asked(m)
+    let _ = m.dispatch(hs_live(ReplyWait::AwaitedHere, "active", false))
+    let _ = hs_answered(m, key, "c")
+    debug_assert(hs_wrote(m.dispatch(free)).length() == 1 && m.home_widgets("b")[0].page is Some(_), "at the end, by itself")
+  }
+  let m = hs_model()
+  let (_, key) = hs_asked(m)
+  let _ = m.dispatch(hs_live(ReplyWait::NotAwaited, "active", false))
+  let _ = hs_answered(m, key, "c")
+  let _ = m.dispatch(AppAction::Clock(m.clock.get() + ask_limit_ms))
+  debug_assert(m.home_widgets("b")[0].page is Some(_), "not waited for without end")
+}
+
+// ("b" holding all it can, one more on "a")
+fn hs_full() -> AppModel {
+  let m = AppModel::new(tasks=[], chat=[])
+  let widgets : Array[HomeWidget] = [HomeWidget::new("one", "a", HomeWidgetKind::HomePage, WidgetSize::Large, title="One")]
+  for i in 0..<home_space_widget_limit {
+    widgets.push(HomeWidget::new("w\{i}", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="W\{i}"))
+  }
+  let _ = hs_do(m, SpacesAct::SpacesRows(HomeLayout::{ ..hs_layout(), dismissed: home_builtins.copy(), widgets }, true, 0, "dev"))
+  m
+}
+
+test "home spaces: a page put on, or a widget sent to, a Space that holds all it can stays where it is, and why is said" {
+  let page = HomeWidget::{ ..HomeWidget::new("", "b", HomeWidgetKind::HomePage, WidgetSize::Large, title="Tokyo"), page: Some(hs_page("c")) }
+  for act in [SpacesAct::SpacesAdd(page, "Launch"), SpacesAct::SpacesAdd(page, ""), SpacesAct::SpacesSend("one", "b")] {
+    let m = hs_full()
+    let there = hs_shown(m, "b")
+    debug_assert(hs_wrote(hs_do(m, act)).length() == 0, "nothing written")
+    debug_assert(hs_shown(m, "b") == there && hs_shown(m, "a") == "one" && m.spaces_home.active.get() == "a", "all where it was")
+    debug_assert(m.ui.notice.get() is Some(n) && n.said == "home_widget_space_full" && n.said_args == [("space", "Launch")] && n.actions.length() == 0, "said, with nothing to undo")
+  }
+  // (one with room takes it, unsaid)
+  let m = hs_full()
+  let _ = hs_do(m, SpacesAct::SpacesSend("w3", "a"))
+  debug_assert(hs_shown(m, "a") == "w3 one" && m.ui.notice.get() is None, hs_shown(m, "a"))
+}
+
+test "home spaces: SpacesRefresh dispatches silent refresh effect without sending chat messages" {
+  let m = hs_model()
+  let mut sent_chat = 0
+  let mut silent_refreshes = 0
+  for e in hs_do(m, SpacesAct::SpacesRefresh("p", "")) {
+    if e is Effect::SendDirect(_, _, _, _) { sent_chat += 1 }
+    if e is Effect::Spaces(SpacesFx::SpacesRefreshWidget("p")) { silent_refreshes += 1 }
+  }
+  debug_assert(sent_chat == 0, "must not send main chat message")
+  debug_assert(silent_refreshes == 1, "must dispatch SpacesRefreshWidget")
+  debug_assert(m.home_widget_refreshing("p"), "widget marked refreshing")
+  let _ = hs_do(m, SpacesAct::SpacesRefreshing([], 0))
+  debug_assert(!m.home_widget_refreshing("p"), "cleared on update")
+  debug_assert(m.ui.notice.get() is None, "silent on success")
+  let _ = hs_do(m, SpacesAct::SpacesRefreshing([], 1))
+  debug_assert(m.ui.notice.get() is Some(n) && n.said == "chat_failed", "notifies on failure")
+}
+
+test "home spaces: P0-3 home_widget_turn suppresses auto-opening the right document drawer" {
+  let m = hs_model()
+  let (_, key) = hs_asked(m)
+  let _ = m.dispatch(AppAction::SentRows("home", [("m-7", key, 1)]))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatReplies([ReplyLink::{ message: "m-8", reply_to: "m-7", thread_root: "" }]))))
+  debug_assert(m.home_widget_turn("m-8"), "reply to widget ask is a Home widget turn")
+  debug_assert(!m.home_widget_turn("m-other"), "unrelated message is not a Home widget turn")
+  // Seed initial files so doc_came runs delta detection, then arrive a new file on m-8: must NOT auto-open drawer.
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatFiles([]))))
+  let doc = ChatFile::{
+    message: "m-8",
+    index: 0,
+    name: "weather.md",
+    mime: "text/markdown",
+    kind: "document",
+    path: "/tmp/weather.md",
+    size: 120L,
+    local: false,
+    hosted: false,
+  }
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatFiles([doc]))))
+  debug_assert(!m.right_sidebar_open.get(), "right drawer must not auto-open for Home widget turn")
+}

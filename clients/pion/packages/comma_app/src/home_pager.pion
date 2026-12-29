@@ -1,0 +1,589 @@
+// Where Home's left column is between its Spaces, and between them and what is pushed over them (New Space, New Widget,
+// To decide). One number each, read by whatever moves with them: the pages, the names over them, the
+// icons in the bar, and the window's ground, which the shell draws under every route.
+//
+// A page stands at a slot. The next Space takes the slot beside the one shown, however far it is in the bar, so a trip
+// is always one page long. Slots only ever count on; no page is made again for a trip that turns round.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+// (Space to Space, and a page pushed over them)
+fn travel_spring() -> motion::Spec {
+  motion::spring_response(response=0.36, damping_ratio=1.0, threshold=0.001)
+}
+
+// (how long what left is kept: the spring's own way there)
+let push_leave_ms : Double = 480.0
+
+// (what a pushed page covers steps back: so far to the left, so much smaller)
+let push_back : Double = comma_ui::tw(6.0)
+
+let push_scale : Double = 0.98
+
+// (past either end a swipe gives this share of what the hand moves)
+let end_give : Double = 0.55
+
+///|
+/// The left column's place. `pos`: in pages, on the slots of `pages`; `push`: how far the pane now open has come in, 0
+/// to 1; `under`: how far what it covers has stepped back.
+pub struct HomePager {
+  m : comma_app_state::AppModel
+  owner : view::View
+  pos : motion::NodeWay
+  // The pages made, each with its slot: the one shown and its neighbours.
+  pages : signals::Signal[Array[(String, Int)]]
+  push : motion::NodeWay
+  under : motion::NodeWay
+  // How far the ground is the one of the Space being made, and how far short of its place a page made just now is.
+  making : motion::NodeWay
+  come : motion::NodeWay
+  // How far the column is as wide as the decisions need: what stands under them shifts by it, laid out once.
+  wide : motion::NodeWay
+  // The Space whose page a pane covers as the column goes on from that pane: not shown on the way.
+  covered : signals::Signal[String]
+  // The Space being made, as it is filled in: kept while the reader is on another route.
+  mut draft_name : ui::Field
+  draft_icon : signals::Signal[String]
+  // Whether the next one starts anew: the last was made, or given up.
+  draft_over : signals::Ref[Bool]
+  // (its theme as last seen: `HomePager::draft`)
+  draft_theme : signals::Ref[comma_app_state::SpaceTheme]
+  // The slot shown, and its Space.
+  mut at : Int
+  mut shown : String
+  mut pane : comma_app_state::SpacesPane
+  mut swiped : Bool
+  mut quiet : Int
+}
+
+///|
+/// The pager of this window, given at its root.
+let home_pager : ui::Context[Option[HomePager]] = ui::Context::new(fn() { None })
+
+fn HomePager::new(owner : view::View, m : comma_app_state::AppModel) -> HomePager {
+  let h = m.spaces_home
+  let first = h.active.untracked()
+  // (a pane left open is there at once)
+  let pane = h.pane.untracked()
+  let open = if pane == comma_app_state::SpacesPane::PaneWidgets { 0.0 } else { 1.0 }
+  let p = HomePager::{
+    m,
+    owner,
+    pos: motion::NodeWay::new(0.0),
+    pages: signals::broadcast_signal([(first, 0)]),
+    push: motion::NodeWay::new(open),
+    under: motion::NodeWay::new(open),
+    making: motion::NodeWay::new(if pane == comma_app_state::SpacesPane::PaneNewSpace { 1.0 } else { 0.0 }),
+    come: motion::NodeWay::new(0.0),
+    wide: motion::NodeWay::new(if pane == comma_app_state::SpacesPane::PaneDecide { 1.0 } else { 0.0 }),
+    covered: signals::broadcast_signal(""),
+    draft_name: ui::Field::new(),
+    draft_icon: signals::signal(""),
+    draft_over: signals::ref_new(true),
+    draft_theme: signals::ref_new(comma_app_state::SpaceTheme::plain()),
+    at: 0,
+    shown: first,
+    pane,
+    swiped: false,
+    quiet: 0,
+  }
+  p.settle()
+  owner.reacts(fn() { (h.active.get(), h.pane.get()) }, fn(to : (String, comma_app_state::SpacesPane)) { p.go(to.0, to.1) }, at_start=false)
+  // (another order, a Space more or less: the neighbours are others)
+  owner.reacts(fn() {
+    let ids : Array[String] = []
+    for s in h.layout.get().spaces {
+      ids.push(s.id)
+    }
+    ids
+  }, fn(_ids : Array[String]) { if !p.pos.goes(owner) { p.settle() } }, at_start=false)
+  p
+}
+
+fn HomePager::order(self : HomePager) -> Array[String] {
+  let ids : Array[String] = []
+  for s in self.m.spaces_home.layout.untracked().spaces {
+    ids.push(s.id)
+  }
+  ids
+}
+
+fn place_of(ids : Array[String], id : String) -> Int {
+  for i in 0..<ids.length() {
+    if ids[i] == id {
+      return i
+    }
+  }
+  -1
+}
+
+// At rest: the page shown and the one on either side of it.
+fn HomePager::settle(self : HomePager) -> Unit {
+  let ids = self.order()
+  let here = place_of(ids, self.shown)
+  let out : Array[(String, Int)] = [(self.shown, self.at)]
+  if here > 0 {
+    out.push((ids[here - 1], self.at - 1))
+  }
+  if here >= 0 && here + 1 < ids.length() {
+    out.push((ids[here + 1], self.at + 1))
+  }
+  self.keep(out)
+}
+
+// (those there already in the order they are in: a page that only goes by its slot is not laid out anew)
+fn HomePager::keep(self : HomePager, to : Array[(String, Int)]) -> Unit {
+  let was = self.pages.untracked()
+  let out : Array[(String, Int)] = []
+  for p in was {
+    for q in to {
+      if q.0 == p.0 {
+        out.push(q)
+      }
+    }
+  }
+  for q in to {
+    if place_of_page(was, q.0) < 0 {
+      out.push(q)
+    }
+  }
+  if was != out {
+    self.pages.set(out)
+  }
+}
+
+fn place_of_page(pages : Array[(String, Int)], id : String) -> Int {
+  for i in 0..<pages.length() {
+    if pages[i].0 == id {
+      return i
+    }
+  }
+  -1
+}
+
+fn HomePager::settle_later(self : HomePager) -> Unit {
+  self.quiet += 1
+  let turn = self.quiet
+  let _ = ui::after(self.owner, push_leave_ms, fn() {
+    if self.quiet == turn {
+      comma_ui::cause(fn() {
+        self.covered.set("")
+        self.settle()
+      })
+    }
+  })
+}
+
+// (`way` to `to`: a spring; with motion reduced it is there at once, or, `fades`, over as long as a fade)
+fn HomePager::run(self : HomePager, way : motion::NodeWay, to : Double) -> Unit {
+  if ui::reduced_motion() {
+    way.go_ms(self.owner, to, comma_tokens::ms_feedback_in)
+  } else {
+    way.go(self.owner, to, travel_spring())
+  }
+}
+
+fn HomePager::go(self : HomePager, id : String, pane : comma_app_state::SpacesPane) -> Unit {
+  let none = comma_app_state::SpacesPane::PaneWidgets
+  let was = self.pane
+  self.pane = pane
+  let moved = id != self.shown
+  let from_pane = was != none && pane == none && moved
+  let making = comma_app_state::SpacesPane::PaneNewSpace
+  // (a Space made: the ground is its own already)
+  let made = from_pane && was == making && id == self.m.spaces_home.created
+  if pane != was {
+    // (left by Cancel, Escape or any other way out of it, from this moment on: the next one starts anew, also while this
+    // one still goes)
+    if was == making {
+      self.draft_over.v = true
+    }
+    if made {
+      self.making.put(0.0)
+    } else if was == making || pane == making {
+      self.run(self.making, if pane == making { 1.0 } else { 0.0 })
+    }
+    let deciding = comma_app_state::SpacesPane::PaneDecide
+    if was == deciding || pane == deciding {
+      self.run(self.wide, if pane == deciding { 1.0 } else { 0.0 })
+    }
+    if from_pane {
+      // (it goes on to another Space: what it covered is not shown again on the way)
+      self.push.put(0.0)
+      self.under.put(0.0)
+    } else if pane == none {
+      self.run(self.push, 0.0)
+      self.run(self.under, 0.0)
+    } else {
+      if was != none {
+        self.push.put(0.0)
+      }
+      self.run(self.push, 1.0)
+      self.run(self.under, 1.0)
+    }
+  }
+  if made {
+    self.arrive(id)
+  } else if moved {
+    self.covered.set(if from_pane { self.shown } else { "" })
+    self.travel(id)
+  }
+}
+
+// The Space `id`, just made, stands in its place where the ground is its own.
+fn HomePager::arrive(self : HomePager, id : String) -> Unit {
+  self.shown = id
+  self.at += 1
+  self.pages.set([(id, self.at)])
+  self.pos.put(self.at.to_double())
+  self.settle_later()
+}
+
+// To the Space `id`, one page on.
+fn HomePager::travel(self : HomePager, id : String) -> Unit {
+  let ids = self.order()
+  let (from, to) = (place_of(ids, self.shown), place_of(ids, id))
+  let turn = if to < from { -1 } else { 1 }
+  let was = self.shown
+  let mut slot = self.at + turn
+  let kept : Array[(String, Int)] = []
+  // (a trip that turns round goes back to the page still there)
+  for p in self.pages.untracked() {
+    if p.0 == id && self.pos.goes(self.owner) && (p.1.to_double() - self.pos.shown(self.owner)).abs() < 1.0 {
+      slot = p.1
+    }
+  }
+  kept.push((was, self.at))
+  kept.push((id, slot))
+  for p in self.pages.untracked() {
+    // (the neighbour on the other side stays made: it is not in sight)
+    if p.0 != was && p.0 != id && p.1 != slot && p.1 != self.at {
+      kept.push(p)
+    }
+  }
+  self.shown = id
+  self.at = slot
+  self.keep(kept)
+  if ui::reduced_motion() {
+    self.pos.put(slot.to_double())
+  } else {
+    self.pos.go(self.owner, slot.to_double(), travel_spring())
+  }
+  self.settle_later()
+}
+
+///|
+/// How far the page at `slot` is from where it shows, in pages, as `v` draws it.
+fn HomePager::off(self : HomePager, slot : Int, v : view::View) -> Double {
+  slot.to_double() - self.pos.shown(v) + self.come.shown(v)
+}
+
+///|
+/// How much of the Space `id` shows now, 0 to 1.
+fn HomePager::share(self : HomePager, id : String, v : view::View) -> Double {
+  for p in self.pages.get() {
+    if p.0 == id {
+      let d = self.off(p.1, v).abs()
+      return if d >= 1.0 { 0.0 } else { 1.0 - d }
+    }
+  }
+  0.0
+}
+
+///|
+/// The Space most of the column shows now.
+fn HomePager::nearest(self : HomePager, v : view::View) -> String {
+  let at = self.pos.shown(v)
+  let mut best = self.m.spaces_home.active.get()
+  let mut near = 1.0e9
+  for p in self.pages.get() {
+    let d = (p.1.to_double() - at).abs()
+    if d < near - 0.0001 {
+      near = d
+      best = p.0
+    }
+  }
+  best
+}
+
+// ---- By hand
+
+// Moves the pages `by` pages with the hand (a wheel swiped sideways, a finger); past an end it gives less.
+fn HomePager::pull(self : HomePager, by : Double) -> Unit {
+  let ids = self.order()
+  let here = place_of(ids, self.shown)
+  let at = self.pos.shown(self.owner) + by
+  let rest = self.at.to_double()
+  let off = at - rest
+  let ended = (off < 0.0 && here <= 0) || (off > 0.0 && here >= ids.length() - 1)
+  let off = if ended { (off - by) + by * end_give } else { off }
+  let most = if ended { 0.25 } else { 1.0 }
+  self.swiped = true
+  self.pos.put(rest + (if off > most { most } else if off < -most { -most } else { off }))
+}
+
+// Let go: on to the page past half way, or the one `flung` (pages a second) goes to; else back.
+fn HomePager::let_go(self : HomePager, flung : Double) -> Unit {
+  if !self.swiped {
+    return
+  }
+  self.swiped = false
+  let ids = self.order()
+  let here = place_of(ids, self.shown)
+  let off = self.pos.shown(self.owner) - self.at.to_double()
+  let step = if off > 0.5 || (off > 0.08 && flung > 0.8) { 1 } else if off < -0.5 || (off < -0.08 && flung < -0.8) { -1 } else { 0 }
+  if step != 0 && here + step >= 0 && here + step < ids.length() {
+    self.m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesStep(step)))
+  } else if ui::reduced_motion() {
+    self.pos.put(self.at.to_double())
+  } else {
+    self.pos.go(self.owner, self.at.to_double(), travel_spring())
+  }
+}
+
+// ---- What is pushed over what
+
+///|
+/// `v` stands under what is pushed over it: it steps back, a little smaller, and is out of sight before the page that
+/// comes covers its words.
+fn HomePager::stands_under(self : HomePager, v : view::View) -> Unit {
+  let k = fn() -> Double { self.under.shown(v) }
+  let covered = fn() { self.m.spaces_home.pane.get() != comma_app_state::SpacesPane::PaneWidgets }
+  let _ = v
+  .drawn_off(view::Live::By(fn() { if ui::reduced_motion() { (0.0, 0.0) } else { (-push_back * k(), 0.0) } }), exact=true)
+  .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 - (1.0 - push_scale) * k() } }))
+  .group_alpha(view::Live::By(fn() { under_alpha(k()) }))
+  // (under it nothing is read out, pressed or reached by the keys: `inert`)
+  .presses(view::Live::By(fn() { !covered() }))
+  .hides(view::Live::By(covered))
+}
+
+fn under_alpha(k : Double) -> Double {
+  let a = 1.0 - k / 0.6
+  if a <= 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+}
+
+///|
+/// `v` is pushed over what it covers, `width` wide: in from the right; back out there as it is closed; where the
+/// column goes on to something else, it steps back as what it covered did.
+fn HomePager::is_pushed(self : HomePager, v : view::View, width : () -> Double, pane : comma_app_state::SpacesPane) -> Unit {
+  let h = self.m.spaces_home
+  let opened_in = h.active.untracked()
+  let on = motion::NodeWay::new(0.0)
+  let goes_on = fn() -> Bool { h.pane.get() != comma_app_state::SpacesPane::PaneWidgets || h.active.get() != opened_in }
+  let _ = v.on_leaving(fn() {
+    if ui::reduced_motion() { on.go_ms(v, 1.0, comma_tokens::ms_feedback_in) } else { on.go(v, 1.0, travel_spring()) }
+  })
+  let _ = v
+  .drawn_off(view::Live::By(fn() {
+    if ui::reduced_motion() {
+      (0.0, 0.0)
+    } else if v.leaving() && goes_on() {
+      (-push_back * on.shown(v), 0.0)
+    } else {
+      ((1.0 - self.push.shown(v)) * width(), 0.0)
+    }
+  }), exact=true)
+  .scale(view::Live::By(fn() {
+    if v.leaving() && goes_on() && !ui::reduced_motion() { 1.0 - (1.0 - push_scale) * on.shown(v) } else { 1.0 }
+  }))
+  .group_alpha(view::Live::By(fn() {
+    if v.leaving() && goes_on() {
+      // (opened again while it left: the one now open is drawn, not both)
+      if h.pane.get() == pane { 0.0 } else { under_alpha(on.shown(v)) }
+    } else {
+      let k = self.push.shown(v) / 0.4
+      if k >= 1.0 { 1.0 } else { k }
+    }
+  }))
+  .points(view::Live::By(fn() { !v.leaving() }))
+}
+
+// ---- The window's ground
+
+///|
+/// The theme of the Space being made: the one tried on it; once it is made or given up what it was last, as it goes.
+fn HomePager::draft(self : HomePager) -> comma_app_state::SpaceTheme {
+  if self.m.spaces_home.trying.get() is Some((id, t)) && id == space_draft_id {
+    self.draft_theme.v = t
+  }
+  self.draft_theme.v
+}
+
+///|
+/// The ground of the Spaces under the whole window, in `win`, made before what stands on it: the theme of the page
+/// shown; between two, both, as much of each as shows; and over them the theme of a Space being made, as far as its
+/// page has come in. The chrome is light or dark, and tinted, as the nearer one is: what it draws with is given back.
+fn HomePager::ground(self : HomePager, win : view::View) -> () -> comma_app_state::SpaceChromeTokens {
+  let m = self.m
+  // (one layer for the even slots and one over it for the odd: a trip changes neither under the eye. Each is there only
+  // while a page stands on its slots: one Space alone has one)
+  let at_parity = fn(odd : Bool) -> () -> String {
+    let last = signals::ref_new(self.shown)
+    win.memo_by(fn() {
+      let at = self.pos.shown(win)
+      let low = at.floor().to_int()
+      let slot = if (low % 2 != 0) == odd { low } else { low + 1 }
+      for p in self.pages.get() {
+        if p.1 == slot {
+          last.v = p.0
+        }
+      }
+      last.v
+    }, fn(a, b) { a == b })
+  }
+  let odd_share = fn(v : view::View) -> Double {
+    let at = self.pos.shown(v)
+    let low = at.floor()
+    let part = at - low
+    if low.to_int() % 2 != 0 { 1.0 - part } else { part }
+  }
+  let (even, odd) = (at_parity(false), at_parity(true))
+  let even_theme = fn() { home_theme_shown(m, even()) }
+  let odd_theme = fn() { home_theme_shown(m, odd()) }
+  let nothing = fn() -> Int64 { 0L }
+  let _ = win.box(fn(under : view::View) -> Unit {
+    let _ = under.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let making = fn() { self.draft() }
+    let pages = under.box(fn(pages : view::View) -> Unit { let _ = pages.over(view::Live::Is(true)) })
+    // (whole under the colour of a Space being made; a Plain one paints nothing: they go as it comes)
+    let _ = pages.group_alpha(view::Live::By(fn() { if making().points.length() == 0 { 1.0 - self.making.shown(pages) } else { 1.0 } }))
+    let stood = fn(odd : Bool) -> Bool {
+      for p in self.pages.get() {
+        if (p.1 % 2 != 0) == odd {
+          return true
+        }
+      }
+      false
+    }
+    let _ = pages.box(fn(evens : view::View) -> Unit {
+      let _ = evens.over(view::Live::Is(true))
+      evens.show(fn() { stood(false) }, at_once=true, fn(s : view::View) -> Unit {
+        let _ = s.over(view::Live::Is(true))
+        let g = space_ground_of(s, space_tokens(even_theme), ui::window_size_now, nothing)
+        // (whole under a colour coming over it, and not drawn once that is whole; where Plain comes, it goes)
+        let _ = g.group_alpha(view::Live::By(fn() {
+          let over = odd_share(g)
+          if over >= 1.0 { 0.0 } else if odd_theme().points.length() == 0 { 1.0 - over } else { 1.0 }
+        }))
+      })
+    })
+    pages.show(fn() { stood(true) }, at_once=true, fn(s : view::View) -> Unit {
+      let _ = s.over(view::Live::Is(true))
+      let o = space_ground_of(s, space_tokens(odd_theme), ui::window_size_now, nothing)
+      // (Plain paints nothing: no group of its own to blend)
+      let _ = o.group_alpha(view::Live::By(fn() { if odd_theme().points.length() == 0 { 1.0 } else { odd_share(o) } }))
+    })
+    under.show(fn() { m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneNewSpace || self.making.shown(under) > 0.0 }, at_once=true, fn(s : view::View) -> Unit {
+      let _ = s.over(view::Live::Is(true))
+      let d = space_ground_of(s, space_tokens(making), ui::window_size_now, nothing)
+      let _ = d.group_alpha(view::Live::By(fn() { if making().points.length() == 0 { 1.0 } else { self.making.shown(d) } }))
+    })
+  })
+  let nearer = win.memo_by(fn() { if self.making.shown(win) > 0.5 { space_draft_id } else { self.nearest(win) } }, fn(a, b) { a == b })
+  let theme = fn() { home_theme_shown(m, nearer()) }
+  let tokens = space_tokens(theme)
+  // (as the Spaces are turned off, and this shell let go of, the chrome is the app's own again)
+  let _ = win.owns(fn() {
+    comma_ui::set_chrome_mode(comma_ui::ScopeMode::ScopeAuto)
+    comma_ui::set_chrome_hue(None)
+  })
+  win.reacts(fn() { theme().mode }, fn(mode : comma_app_state::SpaceThemeMode) {
+    comma_ui::set_chrome_mode(match mode {
+      comma_app_state::SpaceThemeMode::ThemeAuto => comma_ui::ScopeMode::ScopeAuto
+      comma_app_state::SpaceThemeMode::ThemeLight => comma_ui::ScopeMode::ScopeLight
+      comma_app_state::SpaceThemeMode::ThemeDark => comma_ui::ScopeMode::ScopeDark
+    })
+    comma_ui::set_theme(None)
+    comma_ui::set_dark(match mode {
+      comma_app_state::SpaceThemeMode::ThemeAuto => None
+      comma_app_state::SpaceThemeMode::ThemeLight => Some(false)
+      comma_app_state::SpaceThemeMode::ThemeDark => Some(true)
+    })
+  })
+  win.reacts(fn() { tokens().hue }, fn(hue : Option[comma_tokens::Theme]) { comma_ui::set_chrome_hue(hue) })
+  tokens
+}
+
+///|
+/// The id a Space being made has until it is one: its theme is tried under it.
+let space_draft_id : String = "home-space-draft"
+
+// ---- What moves with a page
+
+///|
+/// `v` stands where the page of the Space `id`, at `slot`, stands: beside the one shown, as far as the column is wide
+/// (`width` and the insets either side of a card).
+fn HomePager::goes_with(self : HomePager, v : view::View, id : String, slot : () -> Int, width : () -> Double) -> Unit {
+  let _ = v
+  .drawn_off(view::Live::By(fn() {
+    let d = self.off(slot(), v)
+    (d * (width() + comma_tokens::shell_sidebar_inset_start + comma_tokens::shell_sidebar_inset_end), 0.0)
+  }), exact=true)
+  .group_alpha(view::Live::By(fn() { if self.covered.get() == id || self.off(slot(), v).abs() >= 1.0 { 0.0 } else { 1.0 } }))
+  // (out of sight, beside the one shown, under a pane or on another route, nothing in it goes round: what is still being
+  // made there breathes for no one)
+  .quiet_cycles(view::Live::By(fn() { self.off(slot(), v).abs() >= 1.0 || self.under.shown(v) >= 1.0 || self.m.route.get() != comma_app_state::Route::Home }))
+  // (a page out of sight is out of reach too: `inert`)
+  .presses(view::Live::By(fn() { self.m.spaces_home.active.get() == id }))
+  .hides(view::Live::By(fn() { self.m.spaces_home.active.get() != id }))
+}
+
+///|
+/// A sideways swipe over `track`, `width` wide, moves the pages: with a wheel, one page a swipe; with a finger, as the
+/// hand moves.
+fn HomePager::follows_hand(self : HomePager, track : view::View, width : () -> Double) -> Unit {
+  let quiet = signals::ref_new(0)
+  // (the rest of a swipe that has turned a page moves nothing more)
+  let spent = signals::ref_new(false)
+  let _ = track.on_wheel_moves(fn(w : view::Wheel) -> Bool {
+    if w.dx.abs() <= w.dy.abs() || w.dx == 0.0 {
+      return false
+    }
+    quiet.v += 1
+    let turn = quiet.v
+    let _ = ui::after(track, 90.0, fn() {
+      if quiet.v == turn {
+        spent.v = false
+        self.let_go(0.0)
+      }
+    })
+    if !spent.v {
+      self.pull(w.dx / signals::untracked(width))
+      let off = self.pos.shown(self.owner) - self.at.to_double()
+      if off.abs() > 0.5 {
+        spent.v = true
+        self.let_go(0.0)
+      }
+    }
+    true
+  })
+  let last = signals::ref_new((0.0, 0.0))
+  let speed = signals::ref_new(0.0)
+  let _ = track.claims(fn(x : Double, y : Double) -> Bool { ui::pointing() == ui::Pointing::Finger && x.abs() > y.abs() * 1.5 })
+  let _ = track.on_drag(fn(d : view::Drag) {
+    match d.kind {
+      view::DragIs::Down => {
+        last.v = (d.wx, d.at)
+        speed.v = 0.0
+      }
+      view::DragIs::Moved => {
+        let (x, at) = last.v
+        let by = (x - d.wx) / signals::untracked(width)
+        if d.at > at {
+          speed.v = 0.6 * (by * 1000.0 / (d.at - at)) + 0.4 * speed.v
+        }
+        last.v = (d.wx, d.at)
+        self.pull(by)
+      }
+      view::DragIs::Up => self.let_go(speed.v)
+      view::DragIs::Off => self.let_go(0.0)
+    }
+  })
+}

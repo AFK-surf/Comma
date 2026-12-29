@@ -277,9 +277,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
       offline = "device-offline"
       offline_run = connect_station(org, project, offline, %{"tasks" => 2})
       {:ok, _} = SalixEnv.Registry.mark_disconnected(offline_run)
-
-      {:ok, _result} =
-        BridgeForTeams.Environments.reconcile_device_projection(projection_page_limit: 100)
+      :ok = refresh_device_projection(project.id, offline, "disconnected", 100)
 
       gpt = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
       {:ok, _org} = BridgeForTeams.Orgs.update_org(org, %{"allowed_models" => [gpt]})
@@ -2140,22 +2138,27 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTest do
 
     run_id = record["connector_run_id"]
     {:ok, _} = SalixEnv.Registry.update_meta(run_id, &Map.put(&1, "capabilities", capabilities))
-    refresh_device_projection(project.id, device_id, 20)
+    :ok = refresh_device_projection(project.id, device_id, "connected", 100)
     run_id
   end
 
-  defp refresh_device_projection(_project_id, _device_id, 0),
-    do: flunk("device projection did not converge")
+  defp refresh_device_projection(_project_id, _device_id, expected_status, 0),
+    do: flunk("device projection did not converge to #{expected_status}")
 
-  defp refresh_device_projection(project_id, device_id, attempts) do
+  defp refresh_device_projection(project_id, device_id, expected_status, attempts) do
     assert {:ok, _result} =
              BridgeForTeams.Environments.reconcile_device_projection(projection_page_limit: 100)
 
-    unless BridgeForTeams.Repo.get_by(BridgeForTeams.Schema.ProjectDeviceProjection,
-             project_id: project_id,
-             device_id: device_id
-           ),
-           do: refresh_device_projection(project_id, device_id, attempts - 1)
+    case BridgeForTeams.Repo.get_by(BridgeForTeams.Schema.ProjectDeviceProjection,
+           project_id: project_id,
+           device_id: device_id
+         ) do
+      %BridgeForTeams.Schema.ProjectDeviceProjection{status: ^expected_status} ->
+        :ok
+
+      _ ->
+        refresh_device_projection(project_id, device_id, expected_status, attempts - 1)
+    end
   end
 
   defp create_conversation(project, attrs) do

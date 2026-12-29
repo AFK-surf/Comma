@@ -246,15 +246,13 @@ function Save-Json([string]$File, $Object) {
   [IO.File]::WriteAllText((Join-Path $Evidence $File), $text)
 }
 
-function Save-Frame([string]$Label, [switch]$PixelsOnly) {
+function Read-Pixels([string]$SavePng = "") {
   Check-Time
-  if (!$PixelsOnly) { Read-Tree }
   $win = Window-Info
   if (!$win.foreground) { throw "refusing to capture a background window" }
   $area = [System.Windows.Forms.Screen]::FromHandle($Hwnd).WorkingArea
   $clip = [Drawing.Rectangle]::Intersect($area, [Drawing.Rectangle]::new($win.x, $win.y, $win.width, $win.height))
   if ($clip.Width -lt 320 -or $clip.Height -lt 200) { throw "empty or clipped window" }
-  $file = "$($Row.number)-$Label"
   $image = [Drawing.Bitmap]::new($clip.Width, $clip.Height)
   try {
     $g = [Drawing.Graphics]::FromImage($image)
@@ -266,11 +264,20 @@ function Save-Frame([string]$Label, [switch]$PixelsOnly) {
     try {
       $script:Pixels = [VmPixels]::new($bits.Scan0,$bits.Stride,$clip.X,$clip.Y,$clip.Width,$clip.Height)
     } finally { $image.UnlockBits($bits) }
-    $image.Save((Join-Path $Evidence "$file.png"), [Drawing.Imaging.ImageFormat]::Png)
+    if ($SavePng) { $image.Save($SavePng, [Drawing.Imaging.ImageFormat]::Png) }
   } finally { $image.Dispose() }
+  [ordered]@{ ms = $ms; window = $win; clip = $clip }
+}
+
+function Save-Frame([string]$Label, [switch]$PixelsOnly) {
+  Check-Time
+  if (!$PixelsOnly) { Read-Tree }
+  $file = "$($Row.number)-$Label"
+  $cap = Read-Pixels (Join-Path $Evidence "$file.png")
+  $clip = $cap.clip
   $colors = $script:Pixels.Palette($clip.X,$clip.Y,$clip.Width,$clip.Height,$false)
   $Row.screenshots.Add("$file.png")
-  $snapshot = [ordered]@{ ms = $ms; png = "$file.png"; window = $win
+  $snapshot = [ordered]@{ ms = $cap.ms; png = "$file.png"; window = $cap.window
     screen = @($clip.X,$clip.Y,$clip.Width,$clip.Height); rgb_bins = $colors }
   if (!$PixelsOnly) {
     $snapshot.uia = "$file.json"
@@ -288,7 +295,7 @@ function New-Observation([string]$Number, [string]$Issue, [string]$Review) {
 }
 
 function Invoke-Observation([string]$Number, [int]$Seconds, [string]$Review, [scriptblock]$Body) {
-  $issue = if ($Number -eq "9032") { "#9032/#9040/#9045" } else { "#$Number" }
+  $issue = if ($Number -eq "9032") { "#9032/#9040/#9045" } elseif ($Number -match '^\d+$') { "#$Number" } else { $Number }
   $Row = New-Observation $Number $issue $Review
   $script:Until = [Math]::Min(745000L, $Clock.ElapsedMilliseconds + 1000L * $Seconds)
   try {
@@ -310,10 +317,10 @@ function Invoke-Observation([string]$Number, [int]$Seconds, [string]$Review, [sc
   Write-Host "$issue $($Row.outcome), $($Row.screenshots.Count) frames, $($Row.elapsed_ms) ms"
 }
 
-function Wait-Request([string]$Key, [int]$Ms) {
+function Wait-Request([string]$Key, [int]$Ms, [int]$After = 0) {
   $end = $Clock.ElapsedMilliseconds + $Ms
   do {
-    if ((Read-Count $Key) -gt 0) { return $true }
+    if ((Read-Count $Key) -gt $After) { return $true }
     Start-Sleep -Milliseconds 250
   } while ($Clock.ElapsedMilliseconds -lt $end)
   return $false

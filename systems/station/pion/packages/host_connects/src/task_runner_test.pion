@@ -1,0 +1,499 @@
+// Unit + formal-entrypoint fake-CLI E2E tests for task instructions,
+// `<message via="...">` envelope delivery, and bounded auto-nudge on missing `chat_state`.
+
+import "fs"
+import "json"
+import "proc"
+import "sql_db"
+import "station_tasks_core"
+
+test "task_runner: build_task_instructions renders complete context without empty placeholders" {
+  let full = build_task_instructions(
+    "TASK/1700000001.000001",
+    "salix",
+    "/tmp/ws-1",
+    "/tmp/proj-1",
+    "/tmp/repos",
+  )
+  assert(full.contains("<message via=\"task\""), "must describe task message envelope")
+  assert(full.contains("TASK/1700000001.000001"), "must include conversation address")
+  assert(full.contains("Task on salix"), "must include peer surface label")
+  assert(full.contains("chat_post"), "must describe chat_post")
+  assert(full.contains("chat_state"), "must describe chat_state")
+  assert(full.contains("login"), "must describe login")
+  assert(full.contains("/tmp/ws-1"), "must include workspace path")
+  assert(full.contains("/tmp/proj-1"), "must include distinct cwd path")
+  assert(full.contains("/tmp/repos"), "must include repos_dir path")
+  assert(!full.contains("slack_api"), "must not advertise unimplemented slack_api")
+  assert(!full.contains("archive_policy"), "must not advertise unimplemented archive_policy")
+
+  let minimal = build_task_instructions("EMBER/1700000002.000001", "", "/tmp/ws-2", "/tmp/ws-2", "")
+  assert(minimal.contains("local Comma chat"), "local peer must label as local Comma chat")
+  assert(!minimal.contains("Working directory:"), "same cwd as workspace must not duplicate working directory")
+  assert(!minimal.contains("Shared repository cache:"), "empty repos_dir must be omitted")
+  assert(!minimal.contains("# Coding session"), "non-coding session must omit coding section")
+  assert(!minimal.contains("[Task Roster]") && !minimal.contains("[Task Group Chat]"), "single-slot session must omit multi-slot sections")
+}
+
+test "task_runner: build_task_instructions differentiates coding primary vs isolated secondary" {
+  let primary_checkout = CodingCheckout::{
+    owner: "acme",
+    name: "demo",
+    base_ref: "main",
+    branch: "feat/primary",
+    worktree: "/tmp/ws/repo",
+    clone: "/tmp/repos/acme-demo.git",
+    pull_request: Some(42L),
+    isolated: false,
+    primary_branch: None,
+  }
+  let primary_inst = build_task_instructions(
+    "TASK/1700000020.000001",
+    "salix",
+    "/tmp/ws",
+    "/tmp/ws/repo",
+    "/tmp/repos",
+    coding = Some(primary_checkout),
+  )
+  assert(primary_inst.contains("# Coding session\n"), "primary must include coding session header")
+  assert(primary_inst.contains("github.com/acme/demo on the branch feat/primary"), "primary must name repo and branch")
+  assert(primary_inst.contains("pull request #42"), "primary must include PR number when present")
+  assert(primary_inst.contains("commit your changes and push feat/primary"), "primary must instruct commit and push")
+  assert(!primary_inst.contains("isolated secondary worktree"), "primary must not include isolated secondary text")
+
+  let isolated_checkout = CodingCheckout::{
+    owner: "acme",
+    name: "demo",
+    base_ref: "main",
+    branch: "feat/reviewer-local",
+    worktree: "/tmp/ws2/repo",
+    clone: "/tmp/repos/acme-demo.git",
+    pull_request: None,
+    isolated: true,
+    primary_branch: Some("feat/primary"),
+  }
+  let isolated_inst = build_task_instructions(
+    "TASK/1700000020.000001",
+    "salix",
+    "/tmp/ws2",
+    "/tmp/ws2/repo",
+    "/tmp/repos",
+    coding = Some(isolated_checkout),
+  )
+  assert(isolated_inst.contains("# Coding session (isolated secondary worktree)"), "isolated must include isolated header")
+  assert(isolated_inst.contains("non-pushable local branch feat/reviewer-local"), "isolated must name non-pushable local branch")
+  assert(isolated_inst.contains("primary branch feat/primary (base: main)"), "isolated must name primary branch and base_ref")
+  assert(isolated_inst.contains("Do not push feat/reviewer-local to origin or open a pull request"), "isolated must forbid pushing or opening PR")
+}
+
+test "task_runner: build_task_instructions injects multi-slot roster and leading-@ routing only when multi-slot" {
+  let single = [
+    station_tasks_core::TaskSlotInfo::{ slot: "lead", session: "sess-lead", is_primary: true },
+  ]
+  let single_inst = build_task_instructions(
+    "TASK/1700000021.000001",
+    "salix",
+    "/tmp/ws",
+    "/tmp/ws",
+    "/tmp/repos",
+    self_session = "sess-lead",
+    slots = Some(single.to_imm()),
+  )
+  assert(!single_inst.contains("[Task Roster]") && !single_inst.contains("[Task Group Chat]"), "single-slot must not inject multi-slot sections")
+
+  let multi = [
+    station_tasks_core::TaskSlotInfo::{ slot: "lead", session: "sess-lead", is_primary: true },
+    station_tasks_core::TaskSlotInfo::{ slot: "reviewer", session: "sess-rev", is_primary: false },
+  ]
+  let multi_inst = build_task_instructions(
+    "TASK/1700000021.000001",
+    "salix",
+    "/tmp/ws-rev",
+    "/tmp/ws-rev",
+    "/tmp/repos",
+    self_session = "sess-rev",
+    slots = Some(multi.to_imm()),
+  )
+  assert(multi_inst.contains("[Task Roster]\n- @reviewer [you]\n- @lead [primary]\n"), "multi-slot roster must list [you] first and mark [primary]: " + multi_inst)
+  assert(multi_inst.contains("[Task Group Chat]"), "multi-slot must include group chat routing block")
+  assert(multi_inst.contains("You are @reviewer. Start chat_post with @<slot>"), "multi-slot must state self slot and leading-@ routing")
+  assert(multi_inst.contains("Mid-sentence @<slot> mentions do not route."), "multi-slot must warn that mid-sentence mentions do not route")
+}
+
+/// Writes a persistent fake Claude CLI (`--input-format stream-json --output-format stream-json`)
+/// that handles multiple turns on stdin, captures `--append-system-prompt-file` and every prompt
+/// line received, and executes the requested MCP behavior per turn.
+///
+/// Modes:
+/// - "nudge_then_declare": turn 1 posts without kind (no state); turn 2 calls `chat_state(all_done)`.
+/// - "never_declare": turn 1 and turn 2 both finish without calling `chat_post` or `chat_state`.
+/// - "declare_via_post": turn 1 calls `chat_post(kind="all_done", done=...)`.
+/// - "declare_via_state": turn 1 calls `chat_post(text=...)` then `chat_state(kind="need_human", about=ts)`.
+fn task_runner_write_fake_claude(
+  w : World,
+  dir : String,
+  name : String,
+  mode : String,
+  prompts_log : String,
+  inst_capture : String,
+) -> String {
+  let py_body =
+  "import json, os, re, sys, urllib.request\n" +
+  "sid = ''\n" +
+  "mcp_file = ''\n" +
+  "inst_file = ''\n" +
+  "args = sys.argv[1:]\n" +
+  "i = 0\n" +
+  "while i < len(args):\n" +
+  "    a = args[i]\n" +
+  "    if a.startswith('--session-id='):\n" +
+  "        sid = a[len('--session-id='):]\n" +
+  "    elif a.startswith('--resume='):\n" +
+  "        sid = a[len('--resume='):]\n" +
+  "    elif a == '--mcp-config' and i + 1 < len(args):\n" +
+  "        i += 1\n" +
+  "        mcp_file = args[i]\n" +
+  "    elif a == '--append-system-prompt-file' and i + 1 < len(args):\n" +
+  "        i += 1\n" +
+  "        inst_file = args[i]\n" +
+  "    i += 1\n" +
+  "if inst_file and os.path.exists(inst_file):\n" +
+  "    with open(inst_file, 'r', encoding='utf-8') as f:\n" +
+  "        inst_text = f.read()\n" +
+  "    with open(" + json::stringify(json::JsonValue::JStr(inst_capture)) + ", 'w', encoding='utf-8') as out:\n" +
+  "        out.write(inst_text)\n" +
+  "with open(mcp_file, 'r', encoding='utf-8') as f:\n" +
+  "    cfg = json.load(f)\n" +
+  "srv = next(iter(cfg['mcpServers'].values()))\n" +
+  "url = srv['url']\n" +
+  "headers = {}\n" +
+  "for k, v in srv.get('headers', {}).items():\n" +
+  "    headers[k] = re.sub(r'\\$\\{([^}]+)\\}', lambda m: os.environ.get(m.group(1), ''), v)\n" +
+  "headers['Content-Type'] = 'application/json'\n" +
+  "rpc_id = 0\n" +
+  "def mcp_call(tool_name, arguments):\n" +
+  "    global rpc_id\n" +
+  "    rpc_id += 1\n" +
+  "    req_body = json.dumps({'jsonrpc': '2.0', 'id': rpc_id, 'method': 'tools/call', 'params': {'name': tool_name, 'arguments': arguments}}).encode('utf-8')\n" +
+  "    req = urllib.request.Request(url, data=req_body, headers=headers, method='POST')\n" +
+  "    with urllib.request.urlopen(req, timeout=10) as resp:\n" +
+  "        data = json.loads(resp.read().decode('utf-8'))\n" +
+  "        if data.get('result', {}).get('isError'):\n" +
+  "            sys.stderr.write('MCP_ERR:' + json.dumps(data) + '\\n')\n" +
+  "            sys.exit(12)\n" +
+  "        return data['result']['content'][0]['text']\n" +
+  "mode = " + json::stringify(json::JsonValue::JStr(mode)) + "\n" +
+  "turn = 0\n" +
+  "for raw in sys.stdin:\n" +
+  "    line = raw.strip()\n" +
+  "    if not line:\n" +
+  "        continue\n" +
+  "    msg = json.loads(line)\n" +
+  "    if msg.get('type') != 'user':\n" +
+  "        continue\n" +
+  "    turn += 1\n" +
+  "    prompt_text = msg['message']['content'][0]['text']\n" +
+  "    with open(" + json::stringify(json::JsonValue::JStr(prompts_log)) + ", 'a', encoding='utf-8') as lf:\n" +
+  "        lf.write(json.dumps({'turn': turn, 'prompt': prompt_text}) + '\\n')\n" +
+  "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)\n" +
+  "    if mode == 'nudge_then_declare':\n" +
+  "        if turn == 1:\n" +
+  "            mcp_call('chat_post', {'text': 'Draft reply before declaring state'})\n" +
+  "        elif turn == 2:\n" +
+  "            mcp_call('chat_state', {'kind': 'all_done', 'done': 'Completed after state reminder'})\n" +
+  "    elif mode == 'never_declare':\n" +
+  "        pass\n" +
+  "    elif mode == 'declare_via_post':\n" +
+  "        mcp_call('chat_post', {'text': 'All finished in one turn', 'kind': 'all_done', 'done': 'Finished in first turn with evidence'})\n" +
+  "    elif mode == 'declare_via_state':\n" +
+  "        posted = mcp_call('chat_post', {'text': 'Need your confirmation on this step'})\n" +
+  "        m = re.search(r'\\bts\\s+(\\S+)$', posted.strip())\n" +
+  "        if not m:\n" +
+  "            sys.exit(13)\n" +
+  "        mcp_call('chat_state', {'kind': 'need_human', 'need': 'Confirm next step', 'about': m.group(1)})\n" +
+  "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': sid, 'result': 'ok'}), flush=True)\n" +
+  "sys.exit(0)\n"
+  sp5c_write_py_script(w, dir, name, py_body)[0]
+}
+
+fn task_runner_query_last_turn(data_dir : String, skey : String) -> (String, String, String) {
+  let db_path = coding_join(data_dir, "station.db")
+  let db = match sql_db::Db::create_isolated(db_path, wait_ms=2000) {
+    Ok(d) => d
+    Err(e) => panic("open station.db failed: " + e.message)
+  }
+  let mut outcome = ""
+  let mut declared = ""
+  let mut detail = ""
+  let _ = db.each_row_args(
+    "SELECT IFNULL(outcome, ''), IFNULL(declared, '') FROM turns WHERE session_key = ? ORDER BY started_at DESC LIMIT 1",
+    [sql_db::SqlArg::Str(skey)],
+    fn(c : sql_db::RowCursor) {
+      outcome = c.str(0)
+      declared = c.str(1)
+    },
+  )
+  let _ = db.each_row_args(
+    "SELECT IFNULL(last_failure, '') FROM pion_turn_sessions WHERE session_key = ?",
+    [sql_db::SqlArg::Str(skey)],
+    fn(c : sql_db::RowCursor) {
+      detail = c.str(0)
+    },
+  )
+  let _ = db.close()
+  (outcome, declared, detail)
+}
+
+fn task_runner_wait_turn_done(w : World, data_dir : String, skey : String, timeout_ms : Int64) -> (String, String, String) {
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  while proc::monotonic_ms(w) < deadline {
+    let (outcome, declared, detail) = task_runner_query_last_turn(data_dir, skey)
+    if outcome != "" {
+      return (outcome, declared, detail)
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 50L)
+  }
+  task_runner_query_last_turn(data_dir, skey)
+}
+
+fn task_runner_read_lines(w : World, path : String) -> Array[String] {
+  let raw = match fs::read_file(w, path) {
+    Ok(b) => b.to_string()
+    Err(_) => return []
+  }
+  let out : Array[String] = []
+  for part in raw.split("\n") {
+    let s = part.trim().to_string()
+    if s != "" {
+      out.push(s)
+    }
+  }
+  out
+}
+
+test "task_runner: first turn forgets chat_state triggers exactly 1 nudge and persists declared state" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "tr-nudge-ok-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  let addr = "EMBER/1700000010.000001"
+  let skey = "sess-tr-nudge-ok"
+
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_010_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(
+    seed.open_local_page("EMBER", "1700000010.000001", session_key = Some(skey), runtime = "claude", workspace = coding_join(tmp, "ws")) is Ok(_),
+    "open_local_page failed",
+  )
+  let _ = seed.close()
+
+  let prompts_log = coding_join(tmp, "prompts.jsonl")
+  let inst_capture = coding_join(tmp, "instructions.txt")
+  let fake_claude = task_runner_write_fake_claude(w, tmp, "fake_nudge_ok", "nudge_then_declare", prompts_log, inst_capture)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.set_test_claude_bin(Some(fake_claude))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  let say = dispatch_request(
+    w,
+    cfg,
+    "say-nudge-ok",
+    "task.say",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr(addr)),
+      json::field("text", json::JsonValue::JStr("Please summarize the status")),
+      json::field("key", json::JsonValue::JStr("k-nudge-ok")),
+    ]),
+  )
+  assert(msg_get_str(say, "error") == "", "task.say failed: " + host_runtime::encode_message_json(say))
+
+  let (outcome, declared, detail) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+  assert(outcome == "completed", "expected completed after nudge, got outcome=" + outcome + " detail=" + detail)
+  assert(declared == "all_done", "expected declared=all_done after nudge, got: " + declared)
+
+  let lines = task_runner_read_lines(w, prompts_log)
+  assert(lines.length() == 2, "expected exactly 2 prompts (initial + 1 nudge), got " + lines.length().to_string())
+  let p1 = match json::parse(lines[0]) { Ok(v) => json_get_str(v, "prompt").unwrap_or(""); Err(_) => "" }
+  let p2 = match json::parse(lines[1]) { Ok(v) => json_get_str(v, "prompt").unwrap_or(""); Err(_) => "" }
+  assert(p1.contains("<message via=\"web\" connect=\"ember\" thread=\"" + addr + "\""), "turn 1 prompt must use <message> envelope: " + p1)
+  assert(p1.contains("Please summarize the status"), "turn 1 prompt must include message text")
+  assert(p2 == TASK_NUDGE_PROMPT, "turn 2 prompt must be TASK_NUDGE_PROMPT")
+
+  let inst = match fs::read_file(w, inst_capture) { Ok(b) => b.to_string(); Err(_) => "" }
+  assert(inst.contains(addr), "captured system instructions must contain conversation address")
+  assert(inst.contains("chat_post") && inst.contains("chat_state"), "captured system instructions must describe reply tools")
+
+  hub_guard.stop_and_join()
+  data_hub.set_test_claude_bin(None)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "task_runner: two turns without state exits bounded as no_result failure" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "tr-nudge-fail-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  let addr = "EMBER/1700000011.000001"
+  let skey = "sess-tr-nudge-fail"
+
+  let seed = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_011_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(
+    seed.open_local_page("EMBER", "1700000011.000001", session_key = Some(skey), runtime = "claude", workspace = coding_join(tmp, "ws")) is Ok(_),
+    "open_local_page failed",
+  )
+  let _ = seed.close()
+
+  let prompts_log = coding_join(tmp, "prompts.jsonl")
+  let inst_capture = coding_join(tmp, "instructions.txt")
+  let fake_claude = task_runner_write_fake_claude(w, tmp, "fake_never_declare", "never_declare", prompts_log, inst_capture)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.set_test_claude_bin(Some(fake_claude))
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  let say = dispatch_request(
+    w,
+    cfg,
+    "say-nudge-fail",
+    "task.say",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr(addr)),
+      json::field("text", json::JsonValue::JStr("Do something without declaring")),
+      json::field("key", json::JsonValue::JStr("k-nudge-fail")),
+    ]),
+  )
+  assert(msg_get_str(say, "error") == "", "task.say failed")
+
+  let (outcome, declared, detail) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+  assert(outcome == "failed", "expected failed after bounded nudge exhaustion, got outcome=" + outcome)
+  assert(declared == "", "expected empty declared state, got: " + declared)
+  assert(detail == NO_RESULT_FAILURE_DETAIL, "expected no_result detail, got: " + detail)
+
+  let lines = task_runner_read_lines(w, prompts_log)
+  assert(lines.length() == 2, "expected strictly bounded 2 prompts (1 initial + 1 nudge), got " + lines.length().to_string())
+
+  let rd = dispatch_request(
+    w,
+    cfg,
+    "read-nudge-fail",
+    "task.read",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr(addr)),
+      json::field("limit", json::JsonValue::JInt(20L)),
+    ]),
+  )
+  let rd_raw = host_runtime::encode_message_json(rd)
+  assert(rd_raw.contains("The agent ended its turn without declaring a state."), "expected no_result notice in transcript: " + rd_raw)
+
+  hub_guard.stop_and_join()
+  data_hub.set_test_claude_bin(None)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "task_runner: first turn with chat_state or chat_post kind triggers zero nudges" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "tr-no-nudge-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let cases : Array[(String, String, String, String)] = [
+    ("declare_via_post", "1700000012.000001", "sess-tr-post-kind", "all_done"),
+    ("declare_via_state", "1700000012.000002", "sess-tr-state-kind", "need_help"),
+  ]
+  for idx in 0..<cases.length() {
+    let (mode, ts_id, skey, expect_declared) = cases[idx]
+    let case_dir = coding_join(tmp, mode)
+    let data_dir = coding_join(case_dir, "data")
+    assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir case data")
+    let addr = "EMBER/" + ts_id
+    let seed = match station_tasks_core::TaskEngine::open(
+      w,
+      data_dir,
+      fn() { 1_700_000_012_000L },
+      station_tasks_core::noop_turn_executor(),
+    ) {
+      Ok(e) => e
+      Err(e) => panic("open seed TaskEngine failed: " + e)
+    }
+    assert(
+      seed.open_local_page("EMBER", ts_id, session_key = Some(skey), runtime = "claude", workspace = coding_join(case_dir, "ws")) is Ok(_),
+      "open_local_page failed",
+    )
+    let _ = seed.close()
+
+    let prompts_log = coding_join(case_dir, "prompts.jsonl")
+    let inst_capture = coding_join(case_dir, "instructions.txt")
+    let fake_claude = task_runner_write_fake_claude(w, case_dir, "fake_" + mode, mode, prompts_log, inst_capture)
+    let cfg = ConnectorConfig::{
+      ..default_connector_config(),
+      root: data_dir,
+      station_config_path: coding_join(data_dir, "config.json"),
+      conn_scope: "",
+    }
+    let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+    data_hub.set_test_claude_bin(Some(fake_claude))
+    let hub_guard = match start_station_tasks_hub(w, data_dir) {
+      Ok(g) => g
+      Err(e) => panic("start_station_tasks_hub failed: " + e)
+    }
+
+    let say = dispatch_request(
+      w,
+      cfg,
+      "say-" + mode,
+      "task.say",
+      json::JsonValue::JObj([
+        json::field("task", json::JsonValue::JStr(addr)),
+        json::field("text", json::JsonValue::JStr("Handle this in turn 1")),
+        json::field("key", json::JsonValue::JStr("k-" + mode)),
+      ]),
+    )
+    assert(msg_get_str(say, "error") == "", "task.say failed for " + mode)
+
+    let (outcome, declared, detail) = task_runner_wait_turn_done(w, data_dir, skey, 15000L)
+    assert(outcome == "completed", "expected completed for " + mode + ", got outcome=" + outcome + " detail=" + detail)
+    assert(declared == expect_declared, "expected declared=" + expect_declared + " for " + mode + ", got " + declared)
+
+    let lines = task_runner_read_lines(w, prompts_log)
+    assert(lines.length() == 1, "expected exactly 1 prompt (zero nudges) for " + mode + ", got " + lines.length().to_string())
+
+    hub_guard.stop_and_join()
+    data_hub.set_test_claude_bin(None)
+  }
+  let _ = fs::remove_all(w, tmp)
+}

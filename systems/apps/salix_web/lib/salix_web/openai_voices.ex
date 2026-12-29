@@ -52,6 +52,8 @@ defmodule SalixWeb.OpenAIVoices do
             "openai voice create failed status=#{status} message=#{inspect(message)}"
           )
 
+          SalixAgent.PlatformServiceAccount.report("openai_voice", status, body)
+
           {:error, status_error(status, message)}
 
         {:error, exception} ->

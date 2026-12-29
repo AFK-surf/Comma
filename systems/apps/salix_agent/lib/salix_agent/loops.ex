@@ -253,6 +253,9 @@ defmodule SalixAgent.Loops do
          {:ok, elf} <- read_artifact(ctx, path),
          {:ok, name} <- optional_name(attrs["name"]),
          {:ok, config} <- validate_config(attrs["config"]),
+         {:ok, ownership_stamp} <-
+           resolve_target_widget_ownership(attrs["target_widget_id"], agent["group_id"]),
+         {:ok, config} <- apply_widget_ownership(config, ownership_stamp),
          {:ok, read_only} <- optional_read_only(Map.get(attrs, "read_only", attrs[:read_only])),
          {:ok, trigger} <- trigger(attrs, ctx),
          {:ok, task} <- round_task(ctx),
@@ -299,7 +302,15 @@ defmodule SalixAgent.Loops do
               admit(
                 row,
                 {:update, row["id"],
-                 &put_task_program(&1, agent_id, trigger, program, replacement, now)}
+                 &put_task_program(
+                   &1,
+                   agent_id,
+                   trigger,
+                   program,
+                   replacement,
+                   ownership_stamp,
+                   now
+                 )}
               )
             end
 
@@ -339,7 +350,7 @@ defmodule SalixAgent.Loops do
   end
 
   @doc "Bind the built-in reflection program only while the requested Loop is pending."
-  def install_preset_task_loop(group, task, cadence, name) when cadence in ["2h", "daily"] do
+  def install_preset_task_loop(group, task, cadence, name) when cadence == "2h" do
     with {:ok, [%{"status" => "pending"} = row]} <- Store.list_by_tasks(group, [task]),
          :ok <- preset_capacity(row),
          {:ok, session} <- TaskOwner.worker_session(row),
@@ -375,7 +386,7 @@ defmodule SalixAgent.Loops do
              {:update, row["id"],
               fn
                 %{"status" => "pending"} = current ->
-                  put_task_program(current, ctx.agent_id, nil, program, %{}, now_ms())
+                  put_task_program(current, ctx.agent_id, nil, program, %{}, nil, now_ms())
 
                 _ ->
                   {:error, :already_bound}
@@ -390,6 +401,9 @@ defmodule SalixAgent.Loops do
       error -> error
     end
   end
+
+  def install_preset_task_loop(_group, _task, cadence, _name),
+    do: {:error, {:unsupported_cadence, cadence}}
 
   # Admission checks again under the Group lock after compilation.
   defp preset_capacity(row) do
@@ -438,19 +452,61 @@ defmodule SalixAgent.Loops do
 
   defp task_program(_row, _agent_id, _trigger), do: {:error, :not_found}
 
-  defp put_task_program(current, agent_id, trigger, program, replacement, now) do
+  defp put_task_program(current, agent_id, trigger, program, replacement, ownership_stamp, now) do
     case {task_program(current, agent_id, trigger), current["status"]} do
       {:ok, "pending"} ->
-        {:ok,
-         current
-         |> Map.merge(preserve_read_only(current, program))
-         |> Map.merge(%{"status" => "active", "started_at" => now, "updated_at" => now})}
+        with {:ok, merged_changes} <-
+               merge_task_program_ownership(
+                 current,
+                 preserve_read_only(current, program),
+                 ownership_stamp
+               ) do
+          {:ok,
+           current
+           |> Map.merge(merged_changes)
+           |> Map.merge(%{"status" => "active", "started_at" => now, "updated_at" => now})}
+        end
 
       {:ok, _has_program} ->
-        replace(current, preserve_read_only(current, replacement))
+        with {:ok, merged_changes} <-
+               merge_task_program_ownership(
+                 current,
+                 preserve_read_only(current, replacement),
+                 ownership_stamp
+               ) do
+          replace(current, merged_changes)
+        end
 
       {{:error, _} = error, _status} ->
         error
+    end
+  end
+
+  defp merge_task_program_ownership(current, changes, ownership_stamp) do
+    current_cfg = if is_map(current["config"]), do: current["config"], else: %{}
+    has_new_cfg? = Map.has_key?(changes, "config")
+
+    cond do
+      is_map(ownership_stamp) ->
+        base = if has_new_cfg?, do: changes["config"], else: current_cfg
+
+        with {:ok, merged} <- apply_widget_ownership(base, ownership_stamp) do
+          {:ok, Map.put(changes, "config", merged)}
+        end
+
+      has_new_cfg? ->
+        preserved = Map.take(current_cfg, ["owned_by_widget_id", "owned_by_workspace_id"])
+
+        if map_size(preserved) > 0 do
+          with {:ok, merged} <- apply_widget_ownership(changes["config"], preserved) do
+            {:ok, Map.put(changes, "config", merged)}
+          end
+        else
+          {:ok, changes}
+        end
+
+      true ->
+        {:ok, changes}
     end
   end
 
@@ -587,10 +643,16 @@ defmodule SalixAgent.Loops do
   Loops come first, then ended ones. No program config, checkpoint or
   secret leaves Salix.
   """
-  @spec list_for_owners([String.t()], String.t() | nil) :: {:ok, [map()]} | {:error, term()}
-  def list_for_owners(agent_ids, group_id)
-      when is_list(agent_ids) and (is_binary(group_id) or is_nil(group_id)) do
-    with {:ok, rows} <- Store.list_for_owners(agent_ids, group_id),
+  @spec list_for_owners(
+          [String.t()],
+          String.t() | nil,
+          pos_integer() | keyword() | nil
+        ) :: {:ok, [map()]} | {:error, term()}
+  def list_for_owners(agent_ids, group_id, limit_or_opts \\ nil)
+      when is_list(agent_ids) and (is_binary(group_id) or is_nil(group_id)) and
+             (is_nil(limit_or_opts) or is_list(limit_or_opts) or
+                (is_integer(limit_or_opts) and limit_or_opts > 0 and limit_or_opts <= 500)) do
+    with {:ok, rows} <- Store.list_for_owners(agent_ids, group_id, limit_or_opts),
          do: {:ok, Enum.map(rows, &owner_view/1)}
   end
 
@@ -784,9 +846,124 @@ defmodule SalixAgent.Loops do
     with {:ok, current} <- owned(loop_id, owner),
          :ok <- resumable(current),
          {:ok, record} <-
-           admit(current, {:update, loop_id, &activate(&1, resumable(&1), %{"failure" => nil})}) do
-      Reconciler.adopt(current["agent_id"])
+           admit(current, {:update, loop_id, &resume_record/1}) do
+      wake_owner(current["agent_id"])
       {:ok, public(record)}
+    end
+  end
+
+  defp resume_record(current) do
+    with :ok <- resumable(current) do
+      activate(current, :ok, %{"failure" => nil})
+    end
+  end
+
+  @doc """
+  Update the timed trigger (`every_minutes` 5..1440 or 5-field `cron` + IANA `timezone`)
+  of an existing timed Loop.
+
+  Re-checks ownership, timed trigger, and lifecycle under the row lock. For an
+  active Loop, computes the next strictly future run window from
+  `max(now, last_run_at || 0)`, bumps `incarnation`, releases any local object,
+  and wakes the owner node so the new schedule takes effect immediately without
+  firing at the old time or catching up stale windows. Consistent with
+  `replace/2` and `resume/2`, bumping `incarnation` fences subsequent
+  host calls (`next_run`, `admit_notification`, `record_run`) from the retired
+  guest; any notification already admitted before commit follows the existing
+  best-effort boundary without an out-of-band reservation ledger. For a
+  paused/failed Loop, stores the new trigger, clears `next_run_at`, and marks
+  `ifc["reschedule_on_resume"] = true` so any activation path (`resume/2`,
+  `readmit/2`, or direct `activate_record` followed by `next_run/3`) schedules
+  cleanly from the activation time.
+  """
+  @spec update_trigger(owner(), String.t(), map()) :: {:ok, map()} | {:error, term()}
+  def update_trigger(owner, loop_id, attrs) when is_binary(loop_id) and is_map(attrs) do
+    with {:ok, new_trigger} <- require_timed_trigger(attrs),
+         {:ok, _current} <- owned(loop_id, owner),
+         {:ok, record} <-
+           Store.update(loop_id, fn current ->
+             apply_trigger_update(current, owner, new_trigger)
+           end) do
+      if record["status"] == "active" do
+        Reconciler.release_loop(record["agent_id"], loop_id)
+        wake_owner(record["agent_id"])
+      end
+
+      {:ok, Map.put(public(record), "previous_trigger", record["previous_trigger"])}
+    end
+  end
+
+  defp require_timed_trigger(attrs) do
+    with {:ok, %{} = valid} <- require_timed_trigger_shape(attrs),
+         :ok <- validate_five_field_cron(valid),
+         {:ok, _next} <- next_strictly_after(valid, now_ms()) do
+      {:ok, valid}
+    end
+  end
+
+  defp require_timed_trigger_shape(attrs) do
+    case trigger(attrs, %{}) do
+      {:ok, %{} = valid} -> {:ok, valid}
+      {:ok, nil} -> {:error, {:invalid, "trigger"}}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp validate_five_field_cron(%{"cron" => cron}) when is_binary(cron) do
+    fields = String.split(cron)
+
+    if length(fields) == 5 and
+         Enum.all?(fields, &Regex.match?(~r/\A[0-9A-Za-z*,\/\-?#]+\z/, &1)),
+       do: :ok,
+       else: {:error, {:invalid, "cron"}}
+  end
+
+  defp validate_five_field_cron(_trigger), do: :ok
+
+  defp apply_trigger_update(current, owner, new_trigger) do
+    cond do
+      current["agent_id"] != owner_agent(owner) or not in_scope?(current, owner) ->
+        {:error, :not_found}
+
+      current["status"] in ["pending", "ended"] ->
+        {:error, {:not_active, current["status"]}}
+
+      current["paused_by"] == "archive" ->
+        {:error, :agent_archived}
+
+      not timed?(current["trigger"]) ->
+        {:error, :no_timed_trigger}
+
+      current["status"] == "active" ->
+        now = now_ms()
+        anchor = max(now, current["last_run_at"] || 0)
+
+        with {:ok, new_next} <- next_strictly_after(new_trigger, anchor) do
+          ifc = Map.delete(current["ifc"] || %{}, "reschedule_on_resume")
+
+          {:ok,
+           Map.merge(current, %{
+             "trigger" => new_trigger,
+             "next_run_at" => new_next,
+             "incarnation" => (current["incarnation"] || 0) + 1,
+             "object_id" => nil,
+             "ifc" => ifc,
+             "updated_at" => now,
+             "previous_trigger" => current["trigger"]
+           })}
+        end
+
+      true ->
+        ifc = Map.put(current["ifc"] || %{}, "reschedule_on_resume", true)
+
+        {:ok,
+         Map.merge(current, %{
+           "trigger" => new_trigger,
+           "next_run_at" => nil,
+           "ifc" => ifc,
+           "updated_at" => now_ms(),
+           "previous_trigger" => current["trigger"]
+         })}
     end
   end
 
@@ -843,27 +1020,32 @@ defmodule SalixAgent.Loops do
   # one paused for its budget would otherwise be paused again by its first
   # call.
   defp activate(current, :ok, extra) do
-    {:ok,
-     current
-     |> Map.merge(%{
-       "status" => "active",
-       "paused_by" => nil,
-       "object_id" => nil,
-       "incarnation" => (current["incarnation"] || 0) + 1,
-       "notify_window_start_ms" => nil,
-       "notify_window_count" => 0,
-       "notify_limited_since_ms" => nil,
-       "ifc" => Map.delete(current["ifc"] || %{}, "im_read"),
-       "updated_at" => now_ms(),
-       "pending_events" =>
-         Map.new(current["pending_events"] || %{}, fn {id, event} ->
-           {id, Map.put(event, "deadline_ms", now_ms() + :timer.minutes(15))}
-         end)
-     })
-     |> Map.merge(extra)}
+    now = now_ms()
+    ifc = current["ifc"] || %{}
+
+    with {:ok, merged_extra} <- maybe_reschedule_on_resume(current, ifc, now, extra) do
+      activated = Store.activate_record(current, now, merged_extra)
+
+      {:ok,
+       Map.put(activated, "ifc", Map.delete(activated["ifc"] || %{}, "reschedule_on_resume"))}
+    end
   end
 
   defp activate(_current, {:error, _} = error, _extra), do: error
+
+  defp maybe_reschedule_on_resume(current, %{"reschedule_on_resume" => true}, now, extra) do
+    if timed?(current["trigger"]) and not Map.has_key?(extra, "next_run_at") do
+      anchor = max(now, current["last_run_at"] || 0)
+
+      with {:ok, next} <- next_strictly_after(current["trigger"], anchor) do
+        {:ok, Map.put(extra, "next_run_at", next)}
+      end
+    else
+      {:ok, extra}
+    end
+  end
+
+  defp maybe_reschedule_on_resume(_current, _ifc, _now, extra), do: {:ok, extra}
 
   @doc "Stop and delete one Loop with its acknowledgements."
   @spec delete(owner(), String.t()) :: :ok | {:error, term()}
@@ -1026,14 +1208,44 @@ defmodule SalixAgent.Loops do
 
       with {:ok, record} <- store().get(loop_id),
            :ok <- current(record, incarnation),
-           {:ok, next} <- scheduled(record, after_ms, now) do
+           {:ok, next, clear_reschedule?} <- scheduled_next(record, after_ms, now) do
         if is_integer(record["ends_at"]) and next >= record["ends_at"] do
-          with {:ok, _} <- end_loop(loop_id, "ends_at"), do: {:ok, :ended}
+          case end_loop_if(loop_id, "ends_at", true, fn current ->
+                 current["incarnation"] == incarnation and
+                   current["status"] == "active" and
+                   is_integer(current["ends_at"]) and
+                   next >= current["ends_at"]
+               end) do
+            {:ok, :ended, _record} -> {:ok, :ended}
+            {:ok, :unchanged} -> {:error, :stale_incarnation}
+            {:error, _} = error -> error
+          end
         else
           store().update(loop_id, fn current ->
-            if current["incarnation"] == incarnation and current["status"] == "active",
-              do: {:ok, Map.merge(current, %{"next_run_at" => next, "updated_at" => now})},
-              else: {:error, :stale_incarnation}
+            valid_current? =
+              current["incarnation"] == incarnation and
+                current["status"] == "active" and
+                (not clear_reschedule? or
+                   get_in(current, ["ifc", "reschedule_on_resume"]) == true)
+
+            if valid_current? do
+              updated = Map.merge(current, %{"next_run_at" => next, "updated_at" => now})
+
+              updated =
+                if clear_reschedule? do
+                  Map.put(
+                    updated,
+                    "ifc",
+                    Map.delete(updated["ifc"] || %{}, "reschedule_on_resume")
+                  )
+                else
+                  updated
+                end
+
+              {:ok, updated}
+            else
+              {:error, :stale_incarnation}
+            end
           end)
           |> case do
             {:ok, _} -> {:ok, next}
@@ -1042,6 +1254,20 @@ defmodule SalixAgent.Loops do
         end
       end
     end)
+  end
+
+  defp scheduled_next(%{"ifc" => %{"reschedule_on_resume" => true}} = record, _after_ms, now) do
+    anchor = max(now, record["last_run_at"] || 0)
+
+    with {:ok, next} <- next_strictly_after(record["trigger"], anchor) do
+      {:ok, next, true}
+    end
+  end
+
+  defp scheduled_next(record, after_ms, now) do
+    with {:ok, next} <- scheduled(record, after_ms, now) do
+      {:ok, next, false}
+    end
   end
 
   defp current(%{"incarnation" => incarnation, "status" => "active"}, incarnation), do: :ok
@@ -1099,13 +1325,54 @@ defmodule SalixAgent.Loops do
 
   defp next_window(_trigger, _after_ms, _now), do: {:error, :no_timed_trigger}
 
+  @max_dst_fallback_steps 8
+
+  @doc false
+  def next_strictly_after(%{"every_minutes" => minutes}, anchor) when is_integer(minutes) do
+    {:ok, anchor + minutes * 60_000}
+  end
+
+  def next_strictly_after(%{"cron" => cron, "timezone" => timezone}, anchor) do
+    cron_next_strictly_after(cron, timezone, anchor, anchor, @max_dst_fallback_steps)
+  end
+
+  def next_strictly_after(_trigger, _anchor), do: {:error, :no_timed_trigger}
+
+  defp cron_next_strictly_after(_cron, _timezone, _anchor, _cursor, 0),
+    do: {:error, {:invalid, "cron"}}
+
+  defp cron_next_strictly_after(cron, timezone, anchor, cursor, remaining) do
+    case schedules_mod().cron_next_after(cron, cursor, timezone) do
+      {:ok, next} when is_integer(next) and next > anchor ->
+        {:ok, next}
+
+      {:ok, _not_after_anchor} ->
+        # During a DST fall-back overlap (e.g. America/New_York 2026-11-01
+        # 01:15 second pass = 06:15Z, cron 01:30 resolves to the earlier
+        # ambiguous instant 05:30Z <= 06:15Z), step the cursor to the next
+        # half-hour-minus-1-minute boundary so the first post-overlap tick
+        # (including :00 / :30) is never skipped.
+        next_cursor = next_dst_step_cursor(cursor)
+        cron_next_strictly_after(cron, timezone, anchor, next_cursor, remaining - 1)
+
+      {:error, _} ->
+        {:error, {:invalid, "cron"}}
+    end
+  end
+
+  defp next_dst_step_cursor(cursor) do
+    half_hour = 1_800_000
+    boundary = (div(cursor, half_hour) + 1) * half_hour - 60_000
+    if boundary > cursor, do: boundary, else: boundary + half_hour
+  end
+
   @max_recorded_run_sources 32
 
   @doc """
   Count one run: a wake that `agent.notify` newly delivered as `source`. The
   same source counts once even when the guest repeats the call after another
   intervening wake. The run that reaches `max_runs` is counted and ends the
-  Loop.
+  Loop in the same transaction.
   """
   @spec record_run(String.t(), integer(), String.t()) :: :ok | {:error, term()}
   def record_run(loop_id, incarnation, source) do
@@ -1124,28 +1391,42 @@ defmodule SalixAgent.Loops do
           current["incarnation"] != incarnation ->
             {:error, :stale_incarnation}
 
+          current["status"] == "ended" ->
+            {:error, :ended}
+
           source in recent ->
             {:unchanged, current}
 
           true ->
             runs = (current["run_count"] || 0) + 1
             updated_recent = Enum.take([source | recent], @max_recorded_run_sources)
+            updated_ifc = Map.put(ifc, "run_sources", updated_recent)
 
-            {:ok,
-             Map.merge(current, %{
-               "run_count" => runs,
-               "last_run_at" => now,
-               "last_run_source" => source,
-               "ifc" => Map.put(ifc, "run_sources", updated_recent),
-               "updated_at" => now
-             })}
+            updated =
+              Map.merge(current, %{
+                "run_count" => runs,
+                "last_run_at" => max(current["last_run_at"] || 0, now),
+                "last_run_source" => source,
+                "ifc" => updated_ifc,
+                "updated_at" => now
+              })
+
+            if is_integer(current["max_runs"]) and runs >= current["max_runs"] do
+              {:ok,
+               updated
+               |> ended_loop_record("max_runs", true, now)
+               |> Map.put("__ended_now__", true)}
+            else
+              {:ok, updated}
+            end
         end
       end)
     end)
     |> case do
-      {:ok, %{"max_runs" => max, "run_count" => runs, "status" => "active"}}
-      when is_integer(max) and runs >= max ->
-        with {:ok, _} <- end_loop(loop_id, "max_runs"), do: :ok
+      {:ok, %{"__ended_now__" => true} = record} ->
+        Reconciler.release_loop(record["agent_id"], loop_id)
+        TaskOwner.settle_soon(record)
+        :ok
 
       {:ok, _} ->
         :ok
@@ -1170,17 +1451,7 @@ defmodule SalixAgent.Loops do
         {:unchanged, current}
 
       current ->
-        {:ok,
-         Map.merge(current, %{
-           "status" => "ended",
-           "paused_by" => nil,
-           "ended_at" => now,
-           "ended_reason" => reason,
-           "next_run_at" => nil,
-           "object_id" => nil,
-           "task_settle_pending" => tell_task? and is_binary(current["task_conversation_id"]),
-           "updated_at" => now
-         })}
+        {:ok, ended_loop_record(current, reason, tell_task?, now)}
     end)
     |> case do
       {:ok, record} ->
@@ -1191,6 +1462,44 @@ defmodule SalixAgent.Loops do
       error ->
         error
     end
+  end
+
+  defp end_loop_if(loop_id, reason, tell_task?, predicate)
+       when is_binary(loop_id) and is_binary(reason) and is_function(predicate, 1) do
+    now = now_ms()
+
+    store().update(loop_id, fn current ->
+      if predicate.(current) do
+        {:ok, ended_loop_record(current, reason, tell_task?, now)}
+      else
+        {:error, :unchanged}
+      end
+    end)
+    |> case do
+      {:ok, record} ->
+        Reconciler.release_loop(record["agent_id"], loop_id)
+        TaskOwner.settle_soon(record)
+        {:ok, :ended, record}
+
+      {:error, :unchanged} ->
+        {:ok, :unchanged}
+
+      error ->
+        error
+    end
+  end
+
+  defp ended_loop_record(current, reason, tell_task?, now) do
+    Map.merge(current, %{
+      "status" => "ended",
+      "paused_by" => nil,
+      "ended_at" => now,
+      "ended_reason" => reason,
+      "next_run_at" => nil,
+      "object_id" => nil,
+      "task_settle_pending" => tell_task? and is_binary(current["task_conversation_id"]),
+      "updated_at" => now
+    })
   end
 
   # A Loop past its `ends_at` ends at the first wake, run question or load
@@ -1204,6 +1513,84 @@ defmodule SalixAgent.Loops do
     case Store.past_end(now_ms(), limit) do
       {:ok, rows} -> Enum.each(rows, &end_loop(&1["id"], "ends_at"))
       {:error, _} -> :ok
+    end
+
+    :ok
+  end
+
+  @doc """
+  Release the live spinfoam actor of a Loop that was atomically paused in
+  Postgres when its owning HomeWidget was archived (`SalixStore.HomeWidgets`).
+  """
+  @spec release_after_pause(String.t(), String.t()) :: :ok
+  def release_after_pause(agent_id, loop_id)
+      when is_binary(agent_id) and is_binary(loop_id) do
+    Reconciler.release_loop_async(agent_id, loop_id)
+  end
+
+  @doc """
+  Trigger idempotent adoption after a widget-archived Loop was atomically
+  resumed by HomeWidget Undo (`SalixStore.HomeWidgets.create/2`).
+  """
+  @spec adopt_after_resume(String.t()) :: :ok
+  def adopt_after_resume(agent_id) when is_binary(agent_id) do
+    Reconciler.adopt(agent_id)
+  end
+
+  @default_widget_archived_grace_ms :timer.minutes(10)
+
+  @doc """
+  Reap one bounded page of widget-owned Loops and Schedules whose owning
+  HomeWidget has been archived past the Undo grace period (default 10 minutes)
+  with zero remaining active widget references:
+  - Loops are formally ended (`ended_reason = "widget_archived"`) and their
+    exclusive Loop Task is settled via `TaskOwner.settle_soon/1`, freeing the
+    per-Agent 20-Loop quota.
+  - Exclusive Schedules still paused by `widget_archived` are deleted.
+  """
+  @spec reap_widget_archived_sources(pos_integer()) :: :ok
+  def reap_widget_archived_sources(limit \\ 20) when is_integer(limit) and limit > 0 do
+    grace_ms =
+      SystemsRuntime.get_env(
+        :salix_agent,
+        :widget_archived_grace_ms,
+        @default_widget_archived_grace_ms
+      )
+
+    cutoff_ms = now_ms() - grace_ms
+
+    case Store.list_widget_archived_expired(cutoff_ms, limit) do
+      {:ok, loops} ->
+        Enum.each(loops, fn loop ->
+          if SalixStore.HomeWidgets.active_loop_ref_count(loop["group_id"], loop["id"]) == 0 do
+            _ =
+              end_loop_if(loop["id"], "widget_archived", true, fn current ->
+                paused_at =
+                  get_in(current, ["config", "paused_at"]) || current["updated_at"] || 0
+
+                current["status"] == "paused" and
+                  current["paused_by"] == "widget_archived" and
+                  is_integer(paused_at) and paused_at <= cutoff_ms and
+                  SalixStore.HomeWidgets.active_loop_ref_count(
+                    current["group_id"],
+                    current["id"]
+                  ) == 0
+              end)
+          end
+        end)
+
+      {:error, _} ->
+        :ok
+    end
+
+    case SalixStore.Schedules.list_widget_archived_expired(cutoff_ms, limit) do
+      {:ok, schedules} ->
+        Enum.each(schedules, fn sched ->
+          _ = SalixStore.Schedules.delete_widget_archived_if_still_paused(sched["id"], cutoff_ms)
+        end)
+
+      {:error, _} ->
+        :ok
     end
 
     :ok
@@ -2374,18 +2761,59 @@ defmodule SalixAgent.Loops do
   defp validate_config(nil), do: {:ok, %{}}
 
   defp validate_config(config) when is_map(config) do
+    sanitized = Map.drop(config, ["owned_by_widget_id", "owned_by_workspace_id"])
+
     with :ok <-
            bounded_json(
-             config,
+             sanitized,
              @max_config_bytes,
              {:invalid, "config_too_large"},
              {:invalid, "config_not_encodable"}
            ) do
-      {:ok, config}
+      {:ok, sanitized}
     end
   end
 
   defp validate_config(_), do: {:error, {:invalid, "config"}}
+
+  defp resolve_target_widget_ownership(nil, _group_id), do: {:ok, nil}
+  defp resolve_target_widget_ownership("", _group_id), do: {:ok, nil}
+
+  defp resolve_target_widget_ownership(target_widget_id, group_id)
+       when is_binary(target_widget_id) and is_binary(group_id) and group_id != "" do
+    trimmed = String.trim(target_widget_id)
+
+    if trimmed == "" do
+      {:ok, nil}
+    else
+      case SalixStore.HomeWidgets.get(group_id, trimmed) do
+        {:ok, %{"id" => ^trimmed}} ->
+          {:ok, %{"owned_by_widget_id" => trimmed, "owned_by_workspace_id" => group_id}}
+
+        _ ->
+          {:error, {:invalid, "target_widget_id"}}
+      end
+    end
+  end
+
+  defp resolve_target_widget_ownership(_target_widget_id, _group_id),
+    do: {:error, {:invalid, "target_widget_id"}}
+
+  defp apply_widget_ownership(config, nil), do: {:ok, config}
+
+  defp apply_widget_ownership(config, stamp) when is_map(config) and is_map(stamp) do
+    stamped = Map.merge(config, stamp)
+
+    with :ok <-
+           bounded_json(
+             stamped,
+             @max_config_bytes,
+             {:invalid, "config_too_large"},
+             {:invalid, "config_not_encodable"}
+           ) do
+      {:ok, stamped}
+    end
+  end
 
   # A value that Jason cannot encode (a string that is not valid UTF-8, for
   # example) is refused before it is stored: a stored value is encoded again

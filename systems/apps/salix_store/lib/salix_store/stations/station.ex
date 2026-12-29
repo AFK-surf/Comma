@@ -33,6 +33,7 @@ defmodule SalixStore.Stations.Station do
     field(:index_through, :integer)
     field(:stats_epoch, :string)
     field(:stats_through, :integer)
+    field(:stats_row_count, :integer)
 
     timestamps()
   end

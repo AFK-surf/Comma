@@ -11,14 +11,14 @@ import "view"
 ///|
 /// The decisions cleared in `e` with `title` (text-lg semibold primary) and `detail` (text-sm on 1.5 tertiary, its lines
 /// balanced), `xs` apart, centred, 420 at most; coming in once where `celebrate` (`comma-fp-cleared-in`: from 4 lower,
-/// over dialog-enter on surface-smooth-out). The node of its words.
-pub fn cleared_node(e : view::View, title : String, detail : String, celebrate : Bool) -> view::View {
+/// over dialog-enter on surface-smooth-out). `small`: its title text-sm medium, in Home's column. The node of its words.
+pub fn cleared_node(e : view::View, title : String, detail : String, celebrate : Bool, small~ : Bool = false) -> view::View {
   let plays = celebrate && !signals::untracked(fn() { ui::reduced_motion() })
   e.box(fn(c : view::View) -> Unit {
     let _ = c.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).max_width(view::Live::Is(Some(420.0)))
     let come = comma_ui::Eased::new(if plays { 0.0 } else { 1.0 })
     let _ = c.alpha(view::Live::By(fn() { come.shown(c) })).offset(view::Live::By(fn() { (0.0, 4.0 * (1.0 - come.shown(c))) }))
-    let _ = words_node(c, fn() { title }, comma_ui::with_tracking(comma_tokens::type_scale_text_lg, -0.015), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true).words_centered(view::Live::Is(true))
+    let _ = words_node(c, fn() { title }, if small { comma_tokens::type_scale_text_sm } else { comma_ui::with_tracking(comma_tokens::type_scale_text_lg, -0.015) }, fn() { comma_ui::colors().text_primary }, weight=if small { comma_tokens::weight_medium } else { comma_tokens::weight_semibold }, wrap=true).words_centered(view::Live::Is(true))
     let role = comma_ui::with_line(comma_tokens::type_scale_text_sm, comma_tokens::type_scale_text_sm.size * 1.5)
     let _ = c.box(fn(d : view::View) -> Unit {
       let _ = d.words(view::Live::Is(detail), look={ ..comma_ui::words_in(role, wrap=true), balance: true }).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary })).words_centered(view::Live::Is(true))

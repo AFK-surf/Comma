@@ -1,0 +1,222 @@
+import "fs"
+import "os"
+
+test "close detaches a stream while its last reader holds the file lock" (w : World) {
+  set_world(w)
+  let f = match fs::create_temp(w, fs::temp_dir(w), "station-reader-*") {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  let path = f.path
+  expect(fs::write_all(w, f, "abc".to_bytes()).is_ok(), "write")
+  expect(fs::close(w, f).is_ok(), "close fixture")
+  let ro = match file_open_ro(path) { Ok(v) => v; Err(_) => panic("open") }
+  let ready : Channel[Bool] = Channel::new(1)
+  let resume : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let io = match borrow_file(ro.handle, false) { Some(v) => v; None => panic("borrow") }
+      io.with_lock(fn(stream) {
+        ready.send(true)
+        let _ = resume.recv()
+        let data = match read_at_all(stream.world, stream.file, 0L, 3L) { Ok(b) => b; Err(_) => panic("read") }
+        expect(data.to_string()=="abc", "reader owns the open file")
+      })
+      expect(release_file(ro.handle, false, false), "last borrower closes")
+      expect(io.with_lock(fn(stream) { fs::is_closed(stream.file) }), "closed")
+    })
+    let _ = ready.recv()
+    expect(ro.close(), "detach")
+    expect(!ro.close(), "double close")
+    expect(ro.pread(0L, 1L) is Err(-2), "removed handle")
+    resume.send(true)
+  })
+  expect(unlink(path), "unlink")
+}
+
+test "station errors distinguish missing files, invalid ranges and occupied names" (w : World) {
+  set_world(w)
+  let dir = match fs::create_temp_dir(w, fs::temp_dir(w), "station-errors-*") { Ok(d) => d; Err(e) => panic(e.message) }
+  let target = fs::join(dir, "file")
+  expect(file_open_ro(target) is Err(-2), "missing")
+  expect(file_open_ro(dir) is Err(-4), "directory")
+  expect(file_pwrite(0L, 0L, Bytes::new(0)) is Err(-6), "invalid handle")
+  let h = match create_excl_open_under_nofollow(dir, "file") { Ok(v) => v; Err(_) => panic("create") }
+  expect(create_excl_open_under_nofollow(dir, "file") is Err(-7), "already exists")
+  expect(file_pwrite(h, 9223372036854775807L, "x".to_bytes()) is Err(-6), "overflow")
+  expect(file_rw_close(h), "close")
+  expect(file_pwrite(h, 0L, "x".to_bytes()) is Err(-2), "stale writer")
+  let next = match create_excl_open_under_nofollow(dir, "next") { Ok(v) => v; Err(_) => panic("reuse") }
+  expect(next != h && !file_rw_close(h), "stale close cannot claim the new writer")
+  expect(file_pwrite(h, 0L, "x".to_bytes()) is Err(-2), "stale write")
+  expect(file_rw_close(next) && unlink(fs::join(dir, "next")), "next writer")
+  expect(unlink(target) && rmdir(dir), "cleanup")
+}
+
+test "anchored operations reject malformed paths before creating parents" (w : World) {
+  set_world(w)
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "station-parents-*") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  for rel in ["../x", "a/../x", "a/./x", "a\\..\\x", "/x", "\\x", "C:/x"] {
+    expect(create_excl_open_under_nofollow(root, rel) is Err(-5), rel)
+  }
+  for rel in ["", "file\x00trailing", "a/\x00"] {
+    expect(create_excl_open_under_nofollow(root, rel) is Err(-6), "empty or NUL")
+  }
+  expect(rmdir(root), "validation left an entry")
+}
+
+test "station stat and directory entries retain their platform fields" (w : World) {
+  set_world(w)
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "station-fields-*") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  let path = fs::join(root, "item")
+  expect(write_file_atomic(path, "item".to_bytes(), mode=384), "atomic")
+  let l = match lstat_raw_err(path) { Ok(v) => v.split("|"); Err(_) => panic("lstat") }
+  let s = match stat_raw_err(path) { Ok(v) => v.split("|"); Err(_) => panic("stat") }
+  let entries = match read_dir_under_nofollow(root, "") { Some(es) => es; None => panic("list") }
+  expect(entries.length() == 1 && entries[0].0 == "item", "single file")
+  if fs::is_windows() {
+    expect(l.length() == 6 && s.length() == 7 && s[6] == "420", "Windows file fields")
+    expect(entries[0].2 == 420, "Windows listing mode")
+    let dirs = match stat_raw_err(root) { Ok(v) => v.split("|"); Err(_) => panic("directory stat") }
+    expect(dirs[6] == "493", "Windows directory mode")
+  } else {
+    expect(l.length() == 8 && s.length() == 8 && s[6] == "384", "POSIX fields")
+    expect(entries[0].2 == 384, "POSIX listing mode")
+  }
+  expect(unlink(path) && rmdir(root), "cleanup")
+}
+
+test "two readers share a whole-file lock until the last unlock" (w : World) {
+  set_world(w)
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "station-lock-*") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  let path = fs::join(root, "lock")
+  expect(flock_try_nofollow(path, false) is FlockTryResult::Missing, "missing")
+  expect(write_file_mode(path, Bytes::new(0)), "fixture")
+  let a = match flock_shared_nofollow(path) { Some(h) => h; None => panic("first reader") }
+  let b = match flock_shared_nofollow(path) { Some(h) => h; None => panic("second reader") }
+  expect(a.unlock() && !a.unlock(), "unlock once")
+  expect(flock_try_nofollow(path, false) is FlockTryResult::Busy, "writer is excluded")
+  expect(b.unlock(), "last reader")
+  let writer = match flock_try(path) { FlockResult::Acquired(h) => h; _ => panic("writer") }
+  expect(flock_shared_nofollow(path) is None, "reader is excluded")
+  expect(writer.unlock() && unlink(path) && rmdir(root), "cleanup")
+}
+
+test "positioned writes report short files without truncating or writing" (w : World) {
+  set_world(w)
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "station-put-*") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  let path = fs::join(root, "data")
+  expect(write_file_mode(path, "abc".to_bytes()), "fixture")
+  let data = "x".to_bytes()
+  expect(write_at(path, 1L, data, false, Some(4L), Some(1L), true) is Ok((3L, true)), "short")
+  expect(write_at_put_under_nofollow(root, "data", 1L, data, true, Some(3L), Some(2L), true) is Ok((2L, false)), "truncate after put")
+  let result = match read_file_strict_capped(path, 2L) { Ok(b) => b; Err(_) => panic("exact cap") }
+  expect(result.to_string() == "ax", "kept prefix")
+  expect(read_file_strict_capped(path, 1L) is Err(StrictReadErr::TooLarge), "over cap")
+  expect(unlink(path) && rmdir(root), "cleanup")
+}
+
+test "clone_tree preserves nanoseconds on files, links and directories on Linux" (w : World) {
+  set_world(w)
+  expect(whole_seconds(-1L) == -1L && whole_seconds(-1001L) == -2L, "pre-epoch timestamp")
+  if os::os_name() != "linux" { return }
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "station-tree-*") {
+    Ok(d) => d
+    Err(e) => panic(e.message)
+  }
+  let src = fs::join(root, "source")
+  let dst = fs::join(root, "copy")
+  expect(mkdir_p(src), "source")
+  if same_cloneable_volume(src, root) {
+    expect(mkdir_p(src + "/dir"), "directory")
+    expect(write_file_mode(src + "/dir/item", "content".to_bytes()), "fixture")
+    expect(symlink("dir/item", src + "/link"), "link")
+    for rel in ["/dir/item", "/link", "/dir"] {
+      expect(fs::set_times_nofollow_ns(w, src + rel, 1700000000L, 987654321, 1700000001L, 123456789).is_ok(), "set times")
+    }
+    expect(clone_tree(src, dst).is_ok(), "clone")
+    for rel in ["/dir", "/link", "/dir/item"] {
+      let m = match fs::lstat(w, dst + rel) { Ok(v) => v; Err(e) => panic(e.message) }
+      expect(m.atime_ms == 1700000000987L && m.atime_nsec == 987654321, "atime " + rel)
+      expect(m.mtime_ms == 1700000001123L && m.mtime_nsec == 123456789, "mtime " + rel)
+    }
+    for dir in [src, dst] {
+      expect(unlink(dir + "/link") && unlink(dir + "/dir/item") && rmdir(dir + "/dir"), "cleanup")
+    }
+    expect(rmdir(dst), "copy cleanup")
+  }
+  expect(rmdir(src) && rmdir(root), "root cleanup")
+}
+
+test "hard-link publication preserves a losing source and never overwrites the winner" (w : World) {
+  set_world(w)
+  if fs::is_windows() { return }
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "station-link-*") {
+    Ok(v) => v
+    Err(e) => panic(e.message)
+  }
+  let src = fs::join(root, "src")
+  let dst = fs::join(root, "dst")
+  expect(write_file_mode(src, "winner".to_bytes()), "first source")
+  let d = match fs::open_dir(w, root) { Ok(v) => v; Err(e) => panic(e.message) }
+  expect(publish_by_link(w, d, "src", d, "dst").is_ok(), "publish")
+  expect(publish_by_link(w, d, "src", d, "other") is Err(-2), "winning source removed")
+  expect(write_file_mode(src, "loser".to_bytes()), "second source")
+  expect(publish_by_link(w, d, "src", d, "dst") is Err(-7), "occupied destination")
+  expect(fs::dir_close(w, d).is_ok(), "close directory")
+  for item in [(src, "loser"), (dst, "winner")] {
+    let (path, value) = item
+    let b = match read_file_strict(path) { Ok(v) => v; Err(_) => panic("missing entry") }
+    expect(b.to_string() == value, "unchanged content")
+    expect(unlink(path), "unlink")
+  }
+  expect(rmdir(root), "cleanup")
+}
+
+test "atomic writes without sync replace the file and reject links and directories" (w : World) {
+  set_world(w)
+  let root = match fs::create_temp_dir(w, fs::temp_dir(w), "station-atomic-*") { Ok(d) => d; Err(e) => panic(e.message) }
+  let run = fs::join(root, "run")
+  let path = fs::join(run, "item")
+  expect(mkdir_exclusive(run), "run directory")
+  for text in ["first", "new"] {
+    expect(write_atomic_under_nofollow(run, "item", text.to_bytes(), sync=false).is_ok(), "publish")
+    let data = match read_file_strict(path) { Ok(b) => b; Err(_) => panic("read item") }
+    expect(data.to_string() == text, "exact contents")
+    let entries = match read_dir_under_nofollow(run, "") { Some(es) => es; None => panic("list") }
+    expect(entries.length() == 1 && entries[0].0 == "item", "no temporary file")
+    if !fs::is_windows() { expect(entries[0].2 == 384, "0600") }
+  }
+  if !fs::is_windows() {
+    let old = match file_open_ro(path) { Ok(f) => f; Err(_) => panic("open item") }
+    expect(write_atomic_under_nofollow(run, "item", "end".to_bytes(), sync=false).is_ok(), "replace")
+    let before = match old.pread(0L, 3L) { Ok(b) => b; Err(_) => panic("old reader") }
+    expect(old.close() && before.to_string() == "new", "open reader keeps the previous file")
+  }
+  expect(unlink(path) && mkdir_exclusive(path), "directory target")
+  let marker = fs::join(path, "marker")
+  expect(write_file_mode(marker, "keep".to_bytes()), "directory marker")
+  expect(write_atomic_under_nofollow(run, "item", "bad".to_bytes(), sync=false) is Err(-5), "reject directory")
+  expect(unlink(marker) && rmdir(path), "directory and marker intact")
+  if !fs::is_windows() {
+    let outside = fs::join(root, "outside")
+    expect(write_file_mode(outside, "keep".to_bytes()) && symlink(outside, path), "link target")
+    expect(write_atomic_under_nofollow(run, "item", "bad".to_bytes(), sync=false) is Err(-5), "reject link")
+    let data = match read_file_strict(outside) { Ok(b) => b; Err(_) => panic("read outside") }
+    expect(data.to_string() == "keep" && readlink(path) == Some(outside), "link and target intact")
+    expect(unlink(path) && unlink(outside), "remove link and target")
+  }
+  expect(rmdir(run) && rmdir(root), "no temporary files after rejection")
+}

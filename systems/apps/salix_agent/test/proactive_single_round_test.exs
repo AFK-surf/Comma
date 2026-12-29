@@ -19,6 +19,8 @@ defmodule SalixAgent.ProactiveSingleRoundTest do
       SystemsRuntime.PersistentTerm.erase(@mode_key)
     end
 
+    def authorize_notify(_ctx, _key, _generation), do: :ok
+
     def act(args, ctx) do
       if owner = SystemsRuntime.PersistentTerm.get(@owner_key) do
         SystemsRuntime.Proc.send(owner, {:fake_proactive_act, args, ctx})

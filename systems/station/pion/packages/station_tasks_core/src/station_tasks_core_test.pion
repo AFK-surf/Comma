@@ -1,0 +1,1423 @@
+// Deterministic unit, concurrency, and E2E tests for `station_tasks_core` (v4 SQLite + OS OwnerGuard).
+
+import "base_codec"
+import "fs"
+import "os"
+import "proc"
+import "sql_db"
+
+fn env_lookup(w : World, name : String) -> String {
+  for pair in os::environ(w) {
+    if pair.0 == name {
+      return pair.1
+    }
+  }
+  ""
+}
+
+fn wait_for_file(w : World, p : String, max_iters : Int) -> Bool {
+  let mut i = 0
+  while i < max_iters {
+    match fs::read_file(w, p) {
+      Ok(_) => return true
+      Err(_) => ()
+    }
+    let _ = os::wait_terminated(w, 50)
+    i = i + 1
+  }
+  false
+}
+
+test "v4 P1-1b: real 2-process non-preemption (B-before & B-after) and post-exit crash recovery" (w : World) {
+  let role = env_lookup(w, "STC_TWO_PROC_ROLE")
+  let shared_dir = env_lookup(w, "STC_TWO_PROC_DIR")
+  if role == "proc_a" {
+    let drv = TurnExecutor::{
+      run: fn(_req : TurnRequest, sink : TurnSink) -> TurnExecOutcome {
+        check((sink.post_reply)("proc-a-reply", Some("all_done"), []) is Ok(2L), "reply seq 2")
+        check(
+          fs::write_file(w, path_join(shared_dir, "ready"), "1".to_bytes()) is Ok(_),
+          "write ready",
+        )
+        let _ = wait_for_file(w, path_join(shared_dir, "kill-me"), 200)
+        os::exit(w, 27)
+        panic("unreachable")
+      },
+      cancel: fn(_k : String, _g : Int64) -> Unit { () },
+    }
+    let e = match TaskEngine::open(w, shared_dir, fixed_clock, drv) {
+      Ok(v) => v
+      Err(x) => panic(x)
+    }
+    let _ = match e.open_task("salix", "T") {
+      Ok(k) => k
+      Err(x) => panic(x.message)
+    }
+    let _ = must_ok_json(
+      e.dispatch(
+        "salix",
+        "task.say",
+        parse_j("{\"task\":\"T\",\"text\":\"a\",\"key\":\"ka\",\"auto_run\":true}"),
+      ),
+      "say",
+    )
+    os::exit(w, 99)
+  }
+  if role == "b_before" {
+    let b = match TaskEngine::open(w, shared_dir, fixed_clock, noop_turn_executor()) {
+      Ok(v) => v
+      Err(x) => panic(x)
+    }
+    check(
+      fs::write_file(w, path_join(shared_dir, "b-opened"), "1".to_bytes()) is Ok(_),
+      "write b-opened",
+    )
+    check(wait_for_file(w, path_join(shared_dir, "ready"), 200), "b_before saw ready")
+    check(b.hub().status("sess:salix:T:lead").state == SessionState::Running, "b_before sees A running")
+    match b.recover_stale_turns() {
+      Err(err) => check(err.code == "owner_held", "b_before recover owner_held")
+      Ok(_) => panic("b_before must not recover while A is alive")
+    }
+    match b.drain_session_turn("T", "sess:salix:T:lead", None) {
+      Err(err) => check(err.code == "owner_held", "b_before drain owner_held")
+      Ok(_) => panic("b_before must not drain while A is alive")
+    }
+    let _ = b.close()
+    os::exit(w, 0)
+  }
+  if role == "b_after" {
+    let b = match TaskEngine::open(w, shared_dir, fixed_clock, noop_turn_executor()) {
+      Ok(v) => v
+      Err(x) => panic(x)
+    }
+    check(b.hub().status("sess:salix:T:lead").state == SessionState::Running, "b_after sees A running")
+    match b.recover_stale_turns() {
+      Err(err) => check(err.code == "owner_held", "b_after recover owner_held")
+      Ok(_) => panic("b_after must not recover while A is alive")
+    }
+    match b.drain_session_turn("T", "sess:salix:T:lead", None) {
+      Err(err) => check(err.code == "owner_held", "b_after drain owner_held")
+      Ok(_) => panic("b_after must not drain while A is alive")
+    }
+    let _ = b.close()
+    os::exit(w, 0)
+  }
+  if role == "adv_crash_starting" {
+    let drv = TurnExecutor::{
+      run: fn(_req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+        let _ = fs::write_file(w, path_join(shared_dir, "in-executor"), "1".to_bytes())
+        os::exit(w, 27)
+        panic("unreachable")
+      },
+      cancel: fn(_k : String, _g : Int64) -> Unit { () },
+    }
+    let e = match TaskEngine::open(w, shared_dir, fixed_clock, drv) {
+      Ok(v) => v
+      Err(x) => panic(x)
+    }
+    let _ = e.open_task("salix", "T")
+    let _ = e.dispatch(
+      "salix",
+      "task.say",
+      parse_j("{\"task\":\"T\",\"text\":\"auto-input\",\"key\":\"ka\",\"auto_run\":true}"),
+    )
+    os::exit(w, 99)
+  }
+  if role == "adv_hold_running" {
+    let drv = TurnExecutor::{
+      run: fn(_req : TurnRequest, sink : TurnSink) -> TurnExecOutcome {
+        let r1 = (sink.post_reply)("owner-reply-1", None, [])
+        let _ = fs::write_file(w, path_join(shared_dir, "ready"), "1".to_bytes())
+        let _ = wait_for_file(w, path_join(shared_dir, "go-on"), 200)
+        let cancelled = (sink.is_cancelled)()
+        let r2 = (sink.post_reply)("owner-reply-2", Some("all_done"), [])
+        let line = "owner.post1=" + (match r1 { Ok(n) => "Ok(" + n.to_string() + ")"; Err(x) => "Err " + x }) +
+        " owner.is_cancelled_after=" + (if cancelled { "true" } else { "false" }) +
+        " owner.post2=" + (match r2 { Ok(n) => "Ok(" + n.to_string() + ")"; Err(x) => "Err " + x })
+        let _ = fs::write_file(w, path_join(shared_dir, "owner-obs"), line.to_bytes())
+        TurnExecOutcome::Completed(None)
+      },
+      cancel: fn(_k : String, _g : Int64) -> Unit {
+        let _ = fs::write_file(w, path_join(shared_dir, "owner-cancel-called"), "1".to_bytes())
+      },
+    }
+    let e = match TaskEngine::open(w, shared_dir, fixed_clock, drv) {
+      Ok(v) => v
+      Err(x) => panic(x)
+    }
+    let _ = e.open_task("salix", "T")
+    let _ = e.dispatch(
+      "salix",
+      "task.say",
+      parse_j("{\"task\":\"T\",\"text\":\"owner-input\",\"key\":\"ka\",\"auto_run\":true}"),
+    )
+    let _ = e.close()
+    os::exit(w, 0)
+  }
+  if role == "adv_standby_cancel" {
+    let b = match TaskEngine::open(w, shared_dir, fixed_clock, noop_turn_executor()) {
+      Ok(v) => v
+      Err(x) => panic(x)
+    }
+    let res = match b.hub().cancel_turn("sess:salix:T:lead") {
+      Ok(true) => "Ok(true)"
+      Ok(false) => "Ok(false)"
+      Err(e) => "Err " + e
+    }
+    let _ = fs::write_file(w, path_join(shared_dir, "standby-obs"), res.to_bytes())
+    let _ = b.close()
+    os::exit(w, 0)
+  }
+  if role == "local_admin_server" {
+    let tok = match ensure_local_admin_token(w, shared_dir, None) {
+      Ok(t) => t
+      Err(e) => panic("token: " + e)
+    }
+    let db = match TaskDb::open(w, shared_dir) {
+      Ok(d) => d
+      Err(e) => panic("db: " + e)
+    }
+    let admin = match LocalAdmin::new(tok, fixed_clock, [], db=Some(db)) {
+      Ok(a) => a
+      Err(e) => panic("admin: " + e)
+    }
+    let srv = match LocalAdminServer::bind(w, shared_dir, admin) {
+      Ok(s) => s
+      Err(e) => panic("bind: " + e)
+    }
+    let _ = fs::write_file(w, path_join(shared_dir, "la-ready"), srv.address().to_bytes())
+    let mut iters = 0
+    while iters < 100 {
+      if fs::read_file(w, path_join(shared_dir, "la-stop")) is Ok(_) {
+        break
+      }
+      let _ = srv.serve_one(150)
+      iters = iters + 1
+    }
+    srv.close(w)
+    let _ = db.close()
+    let _ = fs::write_file(w, path_join(shared_dir, "la-closed"), "1".to_bytes())
+    os::exit(w, 0)
+  }
+
+  let self_exe = match os::current_exe(w) {
+    Ok(p) => p
+    Err(e) => panic("current_exe: " + e.message)
+  }
+  let dir = make_tmp_dir(w)
+  let spawn_role = fn(r : String) -> proc::Child {
+    let _ = os::env_set(w, "STC_TWO_PROC_ROLE", r)
+    let _ = os::env_set(w, "STC_TWO_PROC_DIR", dir)
+    let opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      clear_env: false,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Null,
+      stderr: proc::Stdio::Null,
+    }
+    let res = proc::start(w, [self_exe, "0"], opts)
+    let _ = os::env_unset(w, "STC_TWO_PROC_ROLE")
+    let _ = os::env_unset(w, "STC_TWO_PROC_DIR")
+    match res {
+      Ok(c) => c
+      Err(e) => panic("spawn " + r + ": " + e.message)
+    }
+  }
+
+  // 1. Process B-before opens standby BEFORE Process A starts.
+  let child_bb = spawn_role("b_before")
+  check(wait_for_file(w, path_join(dir, "b-opened"), 200), "b_before opened")
+
+  // 2. Process A acquires OS ownership lock, starts gen 2 turn, posts durable reply, waits for kill-me.
+  let child_a = spawn_role("proc_a")
+  check(wait_for_file(w, path_join(dir, "ready"), 200), "proc_a ready")
+
+  // 3. Process B-before must get owner_held and exit 0 without preempting A.
+  match proc::child_wait_timeout(w, child_bb, 10000) {
+    Ok(Some(st)) => check(st.success(), "b_before exited cleanly")
+    _ => panic("b_before did not finish cleanly")
+  }
+  proc::child_close(w, child_bb)
+
+  // 4. Process B-after opens AFTER A is running and must also get owner_held without preempting A.
+  let child_ba = spawn_role("b_after")
+  match proc::child_wait_timeout(w, child_ba, 10000) {
+    Ok(Some(st)) => check(st.success(), "b_after exited cleanly")
+    _ => panic("b_after did not finish cleanly")
+  }
+  proc::child_close(w, child_ba)
+
+  // 5. Signal Process A to os::exit(27) without close(); OS kernel releases exclusive lock.
+  check(fs::write_file(w, path_join(dir, "kill-me"), "1".to_bytes()) is Ok(_), "write kill-me")
+  match proc::child_wait_timeout(w, child_a, 10000) {
+    Ok(Some(st)) => check(!st.success(), "proc_a exited non-zero (27)")
+    _ => panic("proc_a did not exit")
+  }
+  proc::child_close(w, child_a)
+
+  // 6. Process C (this process) opens standby -> untouched; explicit recover_stale_turns acquires lock & recovers once.
+  let c = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  check(c.hub().status("sess:salix:T:lead").state == SessionState::Running, "standby open untouched")
+  let n1 = match c.recover_stale_turns() {
+    Ok(n) => n
+    Err(e) => panic("recover1: " + e.message)
+  }
+  check(n1 == 1, "recovered exactly 1 stale turn")
+  let n2 = match c.recover_stale_turns() {
+    Ok(n) => n
+    Err(e) => panic("recover2: " + e.message)
+  }
+  check(n2 == 0, "second recover is no-op")
+  let st = c.hub().status("sess:salix:T:lead")
+  let meta = match c.hub().get_session("sess:salix:T:lead") {
+    Some(m) => m
+    None => panic("missing session")
+  }
+  let msgs = match c.read_all_messages("salix", "T") {
+    Ok(xs) => xs
+    Err(x) => panic(x)
+  }
+  let _ = c.close()
+  check(st.state == SessionState::Idle && st.last_turn_outcome == Some("aborted"), "recovered aborted")
+  check(meta.generation > 2L && st.pending == 0, "generation fenced and no replay")
+  check(msgs.length() == 2 && msgs[1].text == "proc-a-reply", "durable reply survived")
+  let _ = fs::remove_all(w, dir)
+}
+
+fn check(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("assertion failed: " + msg)
+  }
+}
+
+fn make_tmp_dir(w : World) -> String {
+  let root = fs::temp_dir(w)
+  // Keep the socket below macOS's 104-byte sun_path limit.
+  let dir = if !is_win() && root.length() > 20 {
+    fs::create_temp_dir(w, "/tmp", "st-*")
+  } else {
+    fs::create_temp_dir(w, root, "station-tasks-v4-*")
+  }
+  match dir {
+    Ok(d) => d
+    Err(e) => panic("mkdtemp: " + e.message)
+  }
+}
+
+fn parse_j(raw : String) -> base_codec::Json {
+  match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("invalid json fixture: " + e)
+  }
+}
+
+fn must_ok_json(res : Result[base_codec::Json, TaskError], label : String) -> base_codec::Json {
+  match res {
+    Ok(j) => j
+    Err(e) => panic(label + " failed: " + e.code + ": " + e.message)
+  }
+}
+
+fn fixed_clock() -> Int64 {
+  1000L
+}
+
+fn pending_texts(e : TaskEngine, skey : String) -> String {
+  let xs : Array[String] = []
+  match e.hub().get_session(skey) {
+    Some(m) => {
+      for p in m.pending {
+        xs.push(p.text)
+      }
+    }
+    None => panic("missing session " + skey)
+  }
+  base_codec::json_stringify(jstr_arr(xs))
+}
+
+fn pending_seqs(e : TaskEngine, skey : String) -> String {
+  let xs : Array[base_codec::Json] = []
+  match e.hub().get_session(skey) {
+    Some(m) => {
+      for p in m.pending {
+        xs.push(base_codec::json_int64(p.seq))
+      }
+    }
+    None => panic("missing session " + skey)
+  }
+  base_codec::json_stringify(base_codec::json_arr(xs))
+}
+
+fn record_executor(rows : Array[String]) -> TurnExecutor {
+  TurnExecutor::{
+    run: fn(req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      for m in req.messages {
+        rows.push(m.text)
+      }
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+}
+
+// ── 1. E2E vertical slice + restart recovery ─────────────────────────────────
+
+test "e2e vertical slice: put -> say (streaming driver) -> status -> read -> restart recovery" (w : World) {
+  let dir = make_tmp_dir(w)
+  let now = [1000L]
+  let clock = fn() -> Int64 { now[0] }
+  let seen_batches : Array[Int] = []
+  let driver = TurnExecutor::{
+    run: fn(req : TurnRequest, sink : TurnSink) -> TurnExecOutcome {
+      seen_batches.push(req.messages.length())
+      check((sink.post_milestone)("analyzing input") is Ok(_), "milestone")
+      let reply_seq = match (sink.post_reply)("done: " + req.messages[0].text, Some("all_done"), ["step-1"]) {
+        Ok(s) => s
+        Err(e) => panic("post_reply: " + e)
+      }
+      check(reply_seq > 0L, "reply seq positive")
+      TurnExecOutcome::Completed(Some(DeclaredState::AllDone))
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let eng = match TaskEngine::open(w, dir, clock, driver) {
+    Ok(e) => e
+    Err(e) => panic("open: " + e)
+  }
+  let skey = match eng.open_task("salix", "T-e2e") {
+    Ok(k) => k
+    Err(e) => panic("open_task: " + e.message)
+  }
+  let put_res = must_ok_json(
+    eng.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T-e2e\",\"through\":1,\"messages\":[{\"seq\":1,\"text\":\"hello from host\"}]}"),
+    ),
+    "task.put",
+  )
+  check(jget_int64(put_res, "through") == Some(1L), "through == 1")
+  check(jget_bool(put_res, "complete") == Some(true), "complete == true")
+
+  now[0] = 1050L
+  let say_res = must_ok_json(
+    eng.dispatch(
+      "salix",
+      "task.say",
+      parse_j("{\"task\":\"T-e2e\",\"text\":\"follow-up\",\"key\":\"k1\",\"auto_run\":true}"),
+    ),
+    "task.say",
+  )
+  check(jget_int64(say_res, "seq") == Some(2L), "say seq == 2")
+  check(seen_batches.length() == 1 && seen_batches[0] == 2, "single batch delivered both messages")
+
+  let dup_res = must_ok_json(
+    eng.dispatch(
+      "salix",
+      "task.say",
+      parse_j("{\"task\":\"T-e2e\",\"text\":\"follow-up\",\"key\":\"k1\",\"auto_run\":true}"),
+    ),
+    "task.say dup",
+  )
+  check(jget_int64(dup_res, "seq") == Some(2L), "dup seq == 2")
+  check(seen_batches.length() == 1, "dup did not re-run")
+
+  let conflict = eng.dispatch(
+    "salix",
+    "task.say",
+    parse_j("{\"task\":\"T-e2e\",\"text\":\"DIFFERENT\",\"key\":\"k1\",\"auto_run\":false}"),
+  )
+  check(conflict is Err(_), "conflicting idempotency key rejected")
+
+  let page1 = must_ok_json(
+    eng.dispatch("salix", "task.read", parse_j("{\"task\":\"T-e2e\",\"after\":0,\"limit\":2}")),
+    "read page 1",
+  )
+  check(jget_bool(page1, "has_more") == Some(true), "page 1 has_more")
+  check(jget_int64(page1, "next_after") == Some(2L), "page 1 next_after == 2")
+  check(eng.close() is Ok(_), "close")
+
+  let eng2 = match TaskEngine::open(w, dir, clock, driver) {
+    Ok(e) => e
+    Err(e) => panic("reopen: " + e)
+  }
+  let page2 = must_ok_json(
+    eng2.dispatch("salix", "task.read", parse_j("{\"task\":\"T-e2e\",\"after\":2,\"limit\":10}")),
+    "read page 2",
+  )
+  check(jget_bool(page2, "has_more") == Some(false), "page 2 no more")
+  check(jget_arr(page2, "messages").unwrap_or([]).length() == 2, "milestone + assistant reply persisted")
+  check(pending_seqs(eng2, skey) == "[]", "reopened pending empty")
+  let _ = eng2.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 2. v4 P1-1: Ownership guard, standby open, manual begin_turn + close ─────
+
+test "v4 P1-1: standby open does not preempt live turn; owner_held blocks second handle; manual begin_turn + close releases" (w : World) {
+  let dir = make_tmp_dir(w)
+  let events : Array[String] = []
+  let driver = TurnExecutor::{
+    run: fn(req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      events.push("A-begin-" + req.generation.to_string())
+      // Second handle opens in standby while A is running: must NOT auto-recover or preempt.
+      let b = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+        Ok(v) => v
+        Err(x) => panic(x)
+      }
+      let bst = must_ok_json(b.dispatch("salix", "task.status", parse_j("{\"task\":\"T-own\"}")), "B.status")
+      check(jget_str(bst, "state") == Some("running"), "standby sees running")
+      match b.recover_stale_turns() {
+        Err(e) => check(e.code == "owner_held", "B.recover_stale_turns returns owner_held")
+        Ok(_) => panic("B must not recover while A holds ownership")
+      }
+      match b.drain_session_turn("T-own", req.session_key, None) {
+        Err(e) => check(e.code == "owner_held", "B.drain returns owner_held")
+        Ok(_) => panic("B must not drain while A holds ownership")
+      }
+      let _ = b.close()
+      events.push("A-end-" + req.generation.to_string())
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let a = match TaskEngine::open(w, dir, fixed_clock, driver) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match a.open_task("salix", "T-own") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    a.dispatch("salix", "task.say", parse_j("{\"task\":\"T-own\",\"text\":\"a\",\"key\":\"ka\",\"auto_run\":true}")),
+    "A.say",
+  )
+  check(events.length() == 2 && events[0] == "A-begin-2" && events[1] == "A-end-2", "A ran uninterrupted")
+
+  // Manual begin_turn followed by close() must release owned live token + ownership guard!
+  let _ = must_ok_json(
+    a.dispatch("salix", "task.say", parse_j("{\"task\":\"T-own\",\"text\":\"manual\",\"key\":\"km\",\"auto_run\":false}")),
+    "say manual",
+  )
+  let begun = match a.hub().begin_turn(sk) {
+    Ok(Some(b)) => b
+    _ => panic("expected begun turn")
+  }
+  check(begun.req.messages.length() == 1, "claimed manual message")
+  check(a.close() is Ok(_), "close after manual begin_turn")
+
+  // Fresh handle can acquire ownership and recover the unstarted turn back to pending!
+  let c = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  // Standby open did not auto-recover yet
+  check(c.hub().status(sk).state == SessionState::Running, "standby open did not auto-recover")
+  let recovered = match c.recover_stale_turns() {
+    Ok(n) => n
+    Err(e) => panic("recover failed: " + e.message)
+  }
+  check(recovered == 1, "recovered 1 stale unstarted turn")
+  check(c.hub().status(sk).state == SessionState::Idle, "now idle")
+  check(pending_texts(c, sk) == "[\"manual\"]", "unstarted turn restored to pending, not dropped")
+  let _ = c.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 3. v4 P1-2: Real SQLITE_BUSY on finish_turn(CannotStart) + capacity conservation
+
+test "v4 P1-2: real SQLITE_BUSY on finish_turn(CannotStart) propagates error and preserves unstarted input + capacity" (w : World) {
+  let dir = make_tmp_dir(w)
+  let blocker : Array[Option[sql_db::Db]] = [None]
+  let cap_rejected = [false]
+
+  let driver = TurnExecutor::{
+    run: fn(req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      // While turn is in `starting` with max_pending=1, concurrent write MUST be rejected with queue_full!
+      let probe = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor(), max_pending=1) {
+        Ok(v) => v
+        Err(x) => panic(x)
+      }
+      match probe.dispatch("salix", "task.say", parse_j("{\"task\":\"T-busy\",\"text\":\"overflow\",\"key\":\"ko\",\"auto_run\":false}")) {
+        Err(e) => {
+          check(e.code == "queue_full", "starting row counts toward max_pending=1")
+          cap_rejected[0] = true
+        }
+        Ok(_) => panic("must reject overflow while starting batch is recoverable")
+      }
+      let _ = probe.close()
+
+      // Hold a real SQLite write lock from another connection so finish_turn(CannotStart) hits SQLITE_BUSY!
+      let bdb = match sql_db::Db::create_isolated(task_db_path(dir), wait_ms=0) {
+        Ok(d) => d
+        Err(e) => panic("open blocker: " + e.message)
+      }
+      check(bdb.exec("BEGIN IMMEDIATE") is Ok(_), "blocker BEGIN IMMEDIATE")
+      blocker[0] = Some(bdb)
+      let _ = req
+      TurnExecOutcome::CannotStart("binary missing")
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let e = match TaskEngine::open(w, dir, fixed_clock, driver, max_pending=1, busy_timeout_ms=0) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match e.open_task("salix", "T-busy") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    e.dispatch("salix", "task.say", parse_j("{\"task\":\"T-busy\",\"text\":\"precious\",\"key\":\"kp\",\"auto_run\":false}")),
+    "say precious",
+  )
+  // Drain MUST propagate storage_error (real SQLITE_BUSY) and NOT swallow it!
+  match e.drain_session_turn("T-busy", sk, None) {
+    Err(_) => ()
+    Ok(_) => panic("expected storage_error on real SQLITE_BUSY")
+  }
+  check(cap_rejected[0], "capacity conserved during starting phase")
+
+  // Release SQLite write lock and close handle A.
+  match blocker[0] {
+    Some(bdb) => {
+      let _ = bdb.exec("ROLLBACK")
+      bdb.close()
+      blocker[0] = None
+    }
+    None => ()
+  }
+  check(e.close() is Ok(_), "close A")
+
+  // Fresh handle recovers: because turn_phase stayed 'starting', input is RESTORED to pending (NOT aborted/deleted)!
+  let ran : Array[String] = []
+  let f = match TaskEngine::open(w, dir, fixed_clock, record_executor(ran), max_pending=1) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  check(f.recover_stale_turns() is Ok(1), "recovered starting turn")
+  check(pending_texts(f, sk) == "[\"precious\"]", "unstarted input preserved after SQLITE_BUSY failure")
+  check(f.drain_session_turn("T-busy", sk, None) is Ok(_), "retry drain")
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"precious\"]", "precious executed on retry")
+  let _ = f.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 4. v4 P1-3a: Durable auto_run_requested continuation vs manual input ─────
+
+test "v4 P1-3a: concurrent auto_run say continues serially after active turn; manual say stays idle" (w : World) {
+  let dir = make_tmp_dir(w)
+  let executed : Array[String] = []
+  let injected_auto = [false]
+  let injected_manual = [false]
+  let drv = TurnExecutor::{
+    run: fn(req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      for m in req.messages {
+        executed.push(m.text)
+      }
+      if !injected_auto[0] {
+        injected_auto[0] = true
+        // Second handle sends auto_run=true while A is running -> must be auto-continued by A!
+        let b = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+          Ok(v) => v
+          Err(x) => panic(x)
+        }
+        let r = must_ok_json(
+          b.dispatch("salix", "task.say", parse_j("{\"task\":\"T-auto\",\"text\":\"second-auto\",\"key\":\"k2\",\"auto_run\":true}")),
+          "B auto say",
+        )
+        check(jget_int64(r, "seq") == Some(2L), "B got seq 2")
+        let _ = b.close()
+      } else if !injected_manual[0] {
+        injected_manual[0] = true
+        // Second handle sends manual (auto_run=false) during turn 2 -> must NOT be auto-executed!
+        let b = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+          Ok(v) => v
+          Err(x) => panic(x)
+        }
+        let _ = must_ok_json(
+          b.dispatch("salix", "task.say", parse_j("{\"task\":\"T-auto\",\"text\":\"third-manual\",\"key\":\"k3\",\"auto_run\":false}")),
+          "B manual say",
+        )
+        let _ = b.close()
+      }
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let a = match TaskEngine::open(w, dir, fixed_clock, drv) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match a.open_task("salix", "T-auto") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    a.dispatch("salix", "task.say", parse_j("{\"task\":\"T-auto\",\"text\":\"first-auto\",\"key\":\"k1\",\"auto_run\":true}")),
+    "A auto say",
+  )
+  check(
+    base_codec::json_stringify(jstr_arr(executed)) == "[\"first-auto\",\"second-auto\"]",
+    "second-auto auto-continued; third-manual was not auto-run",
+  )
+  check(a.hub().status(sk).state == SessionState::Idle, "idle after auto continuation")
+  check(pending_texts(a, sk) == "[\"third-manual\"]", "manual input remains pending")
+  let _ = a.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 5. v4 P1-3b: Per-slot answered, visible_to_slots, durable redelivery, keys
+
+test "v4 P1-3b: per-slot answered, visible_to_slots intersection, durable redelivery, unambiguous default keys, enqueue guard" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor(), max_pending=1) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  // 5a. Unambiguous default session keys for different peers with identical task name
+  let k_east = match e.open_task("east", "Shared") {
+    Ok(k) => k
+    Err(x) => panic("east open_task failed: " + x.message)
+  }
+  let k_west = match e.open_task("west", "Shared") {
+    Ok(k) => k
+    Err(x) => panic("west open_task failed: " + x.message)
+  }
+  check(k_east != k_west, "distinct default session keys across peers")
+
+  // 5b. hub().enqueue rejects mismatched task
+  match e.hub().enqueue(k_east, PendingDelivery::{ task: "OtherTask", seq: 1L, host_seq: None, author: "x", text: "bad", at: 1000L }) {
+    Err(code) => check(code == "session_task_mismatch", "enqueue rejects wrong task")
+    Ok(_) => panic("enqueue must reject wrong task")
+  }
+
+  // 5c. Per-slot answered_by_slot: global answered=1 must NOT clear helper:0 pending
+  let lead = match e.open_task("salix", "T-slots", slot="lead") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let helper = match e.open_task("salix", "T-slots", slot="helper") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T-slots\",\"through\":1,\"messages\":[{\"seq\":1,\"text\":\"h1\"}]}"),
+    ),
+    "put h1 to both",
+  )
+  check(pending_texts(e, lead) == "[\"h1\"]" && pending_texts(e, helper) == "[\"h1\"]", "both queued")
+  let _ = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T-slots\",\"through\":1,\"answered\":1,\"answered_by_slot\":{\"lead\":1,\"helper\":0},\"messages\":[]}"),
+    ),
+    "answered_by_slot lead=1 helper=0",
+  )
+  check(pending_texts(e, lead) == "[]" && pending_texts(e, helper) == "[\"h1\"]", "helper:0 preserved despite global answered=1")
+
+  // 5d. visible_to_slots intersection: helper is FULL (cap=1), msg with visible_to_slots=["lead"]
+  //     must deliver to lead without being blocked by full helper or leaking to helper!
+  let vis_res = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T-slots\",\"through\":2,\"messages\":[{\"seq\":2,\"text\":\"lead-only\",\"visible_to_slots\":[\"lead\"]}]}"),
+    ),
+    "put visible_to_slots=[lead]",
+  )
+  check(jget_bool(vis_res, "complete") == Some(true) && jget_int64(vis_res, "through") == Some(2L), "visible lead delivered cleanly")
+  check(pending_texts(e, lead) == "[\"lead-only\"]" && pending_texts(e, helper) == "[\"h1\"]", "helper untouched")
+
+  // Durable page delivery must not truncate at the in-memory enqueue limit.
+  let extra = match e.open_task("salix", "T-slots", slot="extra") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  check(
+    e.hub().enqueue(extra, PendingDelivery::{ task: "T-slots", seq: 99L, host_seq: None, author: "u", text: "full", at: 1000L }) is Ok(_),
+    "fill extra",
+  )
+  let redel = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T-slots\",\"through\":2,\"messages\":[{\"seq\":1,\"text\":\"h1\",\"deliver_to_slots\":[\"extra\"]}]}"),
+    ),
+    "durable redelivery",
+  )
+  check(jget_bool(redel, "complete") == Some(true), "full page persisted")
+  check(jget_int64(redel, "through") == Some(2L), "durable watermark preserved")
+  check(e.hub().status(extra).pending == 2, "durable delivery survives local queue pressure")
+  let st = must_ok_json(e.dispatch("salix", "task.status", parse_j("{\"task\":\"T-slots\"}")), "status after redelivery")
+  check(jget_int64(st, "through") == Some(2L), "durable host_through stayed monotonic at 2")
+
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 6. Two-thread concurrency + LocalAdmin close() & dual-handle isolation ───
+
+test "two-thread say/reply concurrency and LocalAdmin close + dual-handle SQLite isolation" (w : World) {
+  let dir = make_tmp_dir(w)
+  let seed = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match seed.open_task("salix", "T-conc") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  check(seed.close() is Ok(_), "close seed")
+
+  let rdy : Channel[Int] = Channel::new(1)
+  let in_turn : Channel[Int] = Channel::new(1)
+  let b_done : Channel[Int] = Channel::new(1)
+  let a_done : Channel[Int] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let tb = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+        Ok(v) => v
+        Err(x) => panic(x)
+      }
+      rdy.send(1)
+      let _ = in_turn.recv()
+      let _ = must_ok_json(
+        tb.dispatch("salix", "task.say", parse_j("{\"task\":\"T-conc\",\"text\":\"msg-b\",\"key\":\"kb\"}")),
+        "B.say",
+      )
+      b_done.send(1)
+      let _ = a_done.recv()
+      let _ = tb.close()
+    })
+    spawn(s, fn() -> Unit {
+      let drv = TurnExecutor::{
+        run: fn(_req : TurnRequest, sink : TurnSink) -> TurnExecOutcome {
+          in_turn.send(1)
+          let _ = b_done.recv()
+          check((sink.post_reply)("answer", None, []) is Ok(3L), "A reply seq 3")
+          TurnExecOutcome::Completed(None)
+        },
+        cancel: fn(_k : String, _g : Int64) -> Unit { () },
+      }
+      let ta = match TaskEngine::open(w, dir, fixed_clock, drv) {
+        Ok(v) => v
+        Err(x) => panic(x)
+      }
+      let _ = rdy.recv()
+      let _ = must_ok_json(
+        ta.dispatch("salix", "task.say", parse_j("{\"task\":\"T-conc\",\"text\":\"msg-a\",\"key\":\"ka\"}")),
+        "A.say",
+      )
+      check(ta.drain_session_turn("T-conc", sk, None) is Ok(_), "A.drain")
+      let _ = ta.close()
+      a_done.send(1)
+    })
+  })
+  let chk = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let ms = match chk.read_all_messages("salix", "T-conc") {
+    Ok(xs) => xs
+    Err(x) => panic(x)
+  }
+  check(ms.length() == 3 && ms[1].seq == 2L && ms[2].seq == 3L && pending_texts(chk, sk) == "[\"msg-b\"]", "distinct seqs + pending preserved")
+  let _ = chk.close()
+
+  // LocalAdmin default in-memory close() + dual-handle SQLite isolation
+  let mem_admin = match LocalAdmin::new("t1", fixed_clock, []) {
+    Ok(a) => a
+    Err(e) => panic(e)
+  }
+  check(mem_admin.close() is Ok(_), "LocalAdmin::close releases default memory DB")
+
+  let tok = match ensure_local_admin_token(w, dir, Some(fn() -> String { "tok-v4" })) {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  let db1 = match TaskDb::open(w, dir) { Ok(d) => d; Err(e) => panic(e) }
+  let db2 = match TaskDb::open(w, dir) { Ok(d) => d; Err(e) => panic(e) }
+  let a1 = match LocalAdmin::new(tok, fixed_clock, [], db=Some(db1)) { Ok(a) => a; Err(e) => panic(e) }
+  let a2 = match LocalAdmin::new(tok, fixed_clock, [], db=Some(db2)) { Ok(a) => a; Err(e) => panic(e) }
+  let auth = [("Authorization", "Bearer " + tok)]
+  check(
+    a1.handle(LocalAdminRequest::{
+      method: "PUT",
+      target: "/local/proactive-cli/preferences",
+      headers: auth,
+      body: "{\"user_id\":\"u\",\"device_id\":\"d\",\"workspace_id\":\"w\",\"runtime\":\"codex\",\"revision\":0,\"enabled\":true}",
+    }).status == 200,
+    "enable u",
+  )
+  check(
+    a1.handle(LocalAdminRequest::{
+      method: "PUT",
+      target: "/local/proactive-cli/preferences",
+      headers: auth,
+      body: "{\"user_id\":\"u\",\"device_id\":\"d\",\"workspace_id\":\"w\",\"runtime\":\"codex\",\"revision\":1,\"enabled\":false}",
+    }).status == 200,
+    "disable u",
+  )
+  check(
+    a2.handle(LocalAdminRequest::{
+      method: "PUT",
+      target: "/local/proactive-cli/preferences",
+      headers: auth,
+      body: "{\"user_id\":\"other\",\"device_id\":\"d\",\"workspace_id\":\"w\",\"runtime\":\"codex\",\"revision\":0,\"enabled\":true}",
+    }).status == 200,
+    "enable other",
+  )
+  let _ = db1.close()
+  let _ = db2.close()
+  let db3 = match TaskDb::open(w, dir) { Ok(d) => d; Err(e) => panic(e) }
+  let a3 = match LocalAdmin::new(tok, fixed_clock, [], db=Some(db3)) { Ok(a) => a; Err(e) => panic(e) }
+  let g = a3.handle(LocalAdminRequest::{
+    method: "GET",
+    target: "/local/proactive-cli/preferences?user_id=u&workspace_id=w&device_id=d",
+    headers: auth,
+    body: "",
+  })
+  let st_u = base_codec::json_get(parse_j(g.body), "state").unwrap_or(base_codec::json_null())
+  check(jget_int64(st_u, "revision") == Some(2L), "u disable preserved across handle 2 write")
+  let _ = db3.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 7. v5 P1-1: starting crash & CannotStart preserve auto_run_requested + idempotent retry say ──
+
+test "v5 P1-1: starting crash & CannotStart preserve auto_run_requested, host query finds them, and retry say(same key, auto_run=true) executes" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran : Array[String] = []
+  let o = match TaskEngine::open(w, dir, fixed_clock, record_executor(ran)) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let f = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match o.open_task("salix", "T") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  check(o.recover_stale_turns() is Ok(0), "owner acquires guard")
+  let _ = must_ok_json(
+    f.dispatch("salix", "task.say", parse_j("{\"task\":\"T\",\"text\":\"auto-input\",\"key\":\"ka\",\"auto_run\":true}")),
+    "front say auto_run=true",
+  )
+  check(ran.length() == 0, "front hit owner_held and persisted auto_run_requested")
+  let _ = match o.hub().begin_turn(sk) {
+    Ok(Some(b)) => b
+    _ => panic("owner must claim turn in starting phase")
+  }
+  // Simulate owner dying in starting phase before mark_started.
+  let _ = o.close()
+  let _ = f.close()
+
+  let ran2 : Array[String] = []
+  let c = match TaskEngine::open(w, dir, fixed_clock, record_executor(ran2)) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  check(c.recover_stale_turns() is Ok(1), "recover starting crash")
+  check(c.hub().should_auto_continue(sk) is Ok(true), "auto_run_requested preserved after starting crash")
+  let pending_hub = match c.hub().sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(x) => panic(x)
+  }
+  check(pending_hub.length() == 1 && pending_hub[0] == sk, "hub query lists recovered auto-run session")
+  let pending_eng = match c.sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(x) => panic(x.message)
+  }
+  check(pending_eng.length() == 1 && pending_eng[0].2 == sk, "engine query lists recovered auto-run session")
+  // Client retries exact same say(same key, auto_run=true) -> must trigger execution idempotently.
+  let retry1 = must_ok_json(
+    c.dispatch("salix", "task.say", parse_j("{\"task\":\"T\",\"text\":\"auto-input\",\"key\":\"ka\",\"auto_run\":true}")),
+    "retry say same key",
+  )
+  check(jget_int64(retry1, "seq") == Some(1L), "idempotent seq 1")
+  check(ran2.length() == 1 && ran2[0] == "auto-input", "retry executed stranded auto-input")
+  // A second retry with same key after completion must be a no-op (no duplicate execution).
+  let _ = must_ok_json(
+    c.dispatch("salix", "task.say", parse_j("{\"task\":\"T\",\"text\":\"auto-input\",\"key\":\"ka\",\"auto_run\":true}")),
+    "second retry after done",
+  )
+  check(ran2.length() == 1, "no duplicate execution after pending drained")
+  let _ = c.close()
+  let _ = fs::remove_all(w, dir)
+
+  // Also verify CannotStart preserves auto_run_requested without spinning in drain_session_turn.
+  let dir2 = make_tmp_dir(w)
+  let cs_runs = [0]
+  let cs_drv = TurnExecutor::{
+    run: fn(_req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      cs_runs[0] = cs_runs[0] + 1
+      TurnExecOutcome::CannotStart("runtime unavailable")
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let e2 = match TaskEngine::open(w, dir2, fixed_clock, cs_drv) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk2 = match e2.open_task("salix", "Tcs") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    e2.dispatch("salix", "task.say", parse_j("{\"task\":\"Tcs\",\"text\":\"x\",\"key\":\"kx\",\"auto_run\":true}")),
+    "say cannot_start",
+  )
+  check(cs_runs[0] == 1, "CannotStart returned immediately without spinning")
+  check(e2.hub().should_auto_continue(sk2) is Ok(true), "CannotStart preserved auto_run_requested")
+  let _ = e2.close()
+  let _ = fs::remove_all(w, dir2)
+}
+
+// ── 8. v5 P1-2: say(auto_run=true) propagates SQLITE_BUSY and never wedges session in running ──
+
+test "v5 P1-2: say(auto_run=true) propagates SQLITE_BUSY from finish_turn and session recovers cleanly without wedging in running" (w : World) {
+  let dir = make_tmp_dir(w)
+  let blocker : Array[Option[sql_db::Db]] = [None]
+  let runs = [0]
+  let driver = TurnExecutor::{
+    run: fn(_req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      runs[0] = runs[0] + 1
+      if runs[0] == 1 {
+        let bdb = match sql_db::Db::create_isolated(task_db_path(dir), wait_ms=0) {
+          Ok(d) => d
+          Err(e) => panic("open blocker: " + e.message)
+        }
+        let _ = bdb.exec("BEGIN IMMEDIATE")
+        blocker[0] = Some(bdb)
+      }
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let e = match TaskEngine::open(w, dir, fixed_clock, driver, busy_timeout_ms=0) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match e.open_task("salix", "T") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  match e.dispatch("salix", "task.say", parse_j("{\"task\":\"T\",\"text\":\"m1\",\"key\":\"k1\",\"auto_run\":true}")) {
+    Err(err) => check(err.code == "storage_error", "say1 must propagate storage_error, got " + err.code)
+    Ok(_) => panic("say1 must not swallow finish_turn SQLITE_BUSY")
+  }
+  match blocker[0] {
+    Some(bdb) => {
+      let _ = bdb.exec("ROLLBACK")
+      bdb.close()
+      blocker[0] = None
+    }
+    None => ()
+  }
+  check(runs[0] == 1, "executor ran once")
+  // Same handle must be able to recover cleanly (not wedged by stale live token) and run say2.
+  let rec = match e.recover_stale_turns() {
+    Ok(n) => n
+    Err(err) => panic("recover on same handle failed: " + err.code + ": " + err.message)
+  }
+  check(rec == 1, "same handle recovered 1 stale turn after finish_turn failure")
+  let _ = must_ok_json(
+    e.dispatch("salix", "task.say", parse_j("{\"task\":\"T\",\"text\":\"m2\",\"key\":\"k2\",\"auto_run\":true}")),
+    "say2 after recovery",
+  )
+  check(runs[0] == 2, "executor ran second turn after recovery")
+  check(e.hub().status(sk).state == SessionState::Idle, "session back to idle")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 9. v5 P1-3: stopped slot skipped on task.put; all-stopped returns gone on put and status ──
+
+test "v5 P1-3: stopped slot is skipped by task.put without starving live slot; all-stopped task returns gone on put and status" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let lead = match e.open_task("salix", "T2", slot="lead") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let helper = match e.open_task("salix", "T2", slot="helper") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  check(e.hub().stop_session(helper) is Ok(true), "stop helper")
+  let put1 = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T2\",\"through\":1,\"messages\":[{\"seq\":1,\"text\":\"broadcast-1\"}]}"),
+    ),
+    "broadcast put with stopped helper",
+  )
+  check(jget_bool(put1, "complete") == Some(true), "broadcast put completes for live lead")
+  check(jget_bool(put1, "blocked") == Some(false), "stopped helper does not block broadcast")
+  check(jget_int64(put1, "through") == Some(1L), "through advances to 1")
+  check(e.hub().status(lead).pending == 1, "lead received broadcast-1")
+  let st2 = must_ok_json(e.dispatch("salix", "task.status", parse_j("{\"task\":\"T2\"}")), "status T2")
+  check(jget_str(st2, "state") == Some("idle"), "T2 status remains idle while lead is alive")
+
+  // Single-slot task where all slots are stopped -> put returns {gone:true}, status returns state=gone.
+  let solo = match e.open_task("salix", "T1") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  check(e.hub().stop_session(solo) is Ok(true), "stop solo")
+  let put_gone = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T1\",\"through\":1,\"messages\":[{\"seq\":1,\"text\":\"only\"}]}"),
+    ),
+    "put on all-stopped task",
+  )
+  check(jget_bool(put_gone, "gone") == Some(true), "all-stopped task.put returns gone:true")
+  let st1 = must_ok_json(e.dispatch("salix", "task.status", parse_j("{\"task\":\"T1\"}")), "status T1")
+  check(jget_str(st1, "state") == Some("gone"), "all-stopped task.status returns state=gone")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 10. v6 R2 regressions: per-row session_pending.auto_run ──────────────────
+
+test "R2 retry of completed auto-run input must not activate a later manual input" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran : Array[String] = []
+  let e = match TaskEngine::open(w, dir, fixed_clock, record_executor(ran)) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match e.open_task("salix", "T-r2-1") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let r1 = must_ok_json(
+    e.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-1\",\"text\":\"A\",\"key\":\"ka\",\"auto_run\":true}")),
+    "say A auto_run=true",
+  )
+  check(jget_int64(r1, "seq") == Some(1L), "A seq == 1")
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"A\"]", "A ran once")
+
+  let r2 = must_ok_json(
+    e.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-1\",\"text\":\"B\",\"key\":\"kb\",\"auto_run\":false}")),
+    "say B manual",
+  )
+  check(jget_int64(r2, "seq") == Some(2L), "B seq == 2")
+  check(pending_texts(e, sk) == "[\"B\"]", "B queued manually")
+
+  let retry_a = must_ok_json(
+    e.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-1\",\"text\":\"A\",\"key\":\"ka\",\"auto_run\":true}")),
+    "retry completed A",
+  )
+  check(jget_int64(retry_a, "seq") == Some(1L), "retry A returns seq == 1")
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"A\"]", "B must not be auto-executed by retry of completed A")
+  check(pending_texts(e, sk) == "[\"B\"]", "B remains pending")
+  check(e.hub().should_auto_continue(sk) is Ok(false), "no auto_run intent on B")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "R2 in-flight retry must not arm auto-run for a later manual input" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran : Array[String] = []
+  let injected = [false]
+  let drv = TurnExecutor::{
+    run: fn(req : TurnRequest, sink : TurnSink) -> TurnExecOutcome {
+      check((sink.mark_started)() is Ok(_), "mark_started")
+      for m in req.messages {
+        ran.push(m.text)
+      }
+      if !injected[0] {
+        injected[0] = true
+        let b = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+          Ok(v) => v
+          Err(x) => panic(x)
+        }
+        let retry_a = must_ok_json(
+          b.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-2\",\"text\":\"A\",\"key\":\"ka\",\"auto_run\":true}")),
+          "in-flight retry A",
+        )
+        check(jget_int64(retry_a, "seq") == Some(1L), "in-flight retry A seq == 1")
+        let _ = must_ok_json(
+          b.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-2\",\"text\":\"B\",\"key\":\"kb\",\"auto_run\":false}")),
+          "in-flight manual B",
+        )
+        let _ = b.close()
+      }
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let a = match TaskEngine::open(w, dir, fixed_clock, drv) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match a.open_task("salix", "T-r2-2") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    a.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-2\",\"text\":\"A\",\"key\":\"ka\",\"auto_run\":true}")),
+    "say A auto_run=true",
+  )
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"A\"]", "only A executed; manual B must not auto-continue")
+  check(pending_texts(a, sk) == "[\"B\"]", "B stays pending")
+  check(a.hub().should_auto_continue(sk) is Ok(false), "no auto_run intent after A completes")
+  let _ = a.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "R2 no auto-run intent for a fully acknowledged batch after CannotStart" (w : World) {
+  let dir = make_tmp_dir(w)
+  let drv = TurnExecutor::{
+    run: fn(_req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      let b = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+        Ok(v) => v
+        Err(x) => panic(x)
+      }
+      let _ = must_ok_json(
+        b.dispatch("salix", "task.put", parse_j("{\"task\":\"T-r2-3\",\"through\":1,\"answered\":1,\"messages\":[]}")),
+        "ack A while starting",
+      )
+      let _ = b.close()
+      TurnExecOutcome::CannotStart("binary missing")
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let a = match TaskEngine::open(w, dir, fixed_clock, drv) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match a.open_task("salix", "T-r2-3") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    a.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T-r2-3\",\"through\":1,\"auto_run\":true,\"messages\":[{\"seq\":1,\"text\":\"A\"}]}"),
+    ),
+    "put A auto_run=true",
+  )
+  check(pending_texts(a, sk) == "[]", "acked A dropped on CannotStart")
+  check(a.hub().should_auto_continue(sk) is Ok(false), "no auto_run intent when pending empty")
+
+  let _ = must_ok_json(
+    a.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-3\",\"text\":\"B\",\"key\":\"kb\",\"auto_run\":false}")),
+    "say manual B",
+  )
+  check(pending_texts(a, sk) == "[\"B\"]", "B pending")
+  check(a.hub().should_auto_continue(sk) is Ok(false), "manual B must not inherit old auto_run intent")
+  let pending_hub = match a.hub().sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(x) => panic(x)
+  }
+  check(pending_hub.length() == 0, "hub sessions_pending_auto_run empty")
+  let pending_eng = match a.sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(x) => panic(x.message)
+  }
+  check(pending_eng.length() == 0, "engine sessions_pending_auto_run empty")
+  let _ = a.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "R2 acknowledged starting crash must not activate a later manual input" (w : World) {
+  let dir = make_tmp_dir(w)
+  let a = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match a.open_task("salix", "T-r2-4") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  // Enqueue A with auto_run=true without running yet by holding ownership on another handle or via begin_turn.
+  let b = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  check(a.recover_stale_turns() is Ok(0), "A acquires owner guard")
+  let _ = must_ok_json(
+    b.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T-r2-4\",\"through\":1,\"auto_run\":true,\"messages\":[{\"seq\":1,\"text\":\"A\"}]}"),
+    ),
+    "B puts A auto_run=true while A holds owner",
+  )
+  let _ = match a.hub().begin_turn(sk) {
+    Ok(Some(begun)) => begun
+    _ => panic("A must claim A in starting phase")
+  }
+  let _ = must_ok_json(
+    b.dispatch("salix", "task.put", parse_j("{\"task\":\"T-r2-4\",\"through\":1,\"answered\":1,\"messages\":[]}")),
+    "B acknowledges A while A is starting",
+  )
+  let _ = a.close()
+  let _ = b.close()
+
+  let c = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  check(c.recover_stale_turns() is Ok(1), "recover starting crash")
+  check(pending_texts(c, sk) == "[]", "acked A dropped on crash recovery")
+  let _ = must_ok_json(
+    c.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-4\",\"text\":\"B\",\"key\":\"kb\",\"auto_run\":false}")),
+    "say manual B after recovery",
+  )
+  check(c.hub().should_auto_continue(sk) is Ok(false), "manual B must not be auto-activated")
+  let pending_hub = match c.hub().sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(x) => panic(x)
+  }
+  check(pending_hub.length() == 0, "hub sessions_pending_auto_run empty")
+  let pending_eng = match c.sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(x) => panic(x.message)
+  }
+  check(pending_eng.length() == 0, "engine sessions_pending_auto_run empty")
+  let _ = c.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "R2 acked batch plus concurrent real auto-run input preserves the new auto-run intent" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran : Array[String] = []
+  let first_call = [true]
+  let drv = TurnExecutor::{
+    run: fn(req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      if first_call[0] {
+        first_call[0] = false
+        let b = match TaskEngine::open(w, dir, fixed_clock, noop_turn_executor()) {
+          Ok(v) => v
+          Err(x) => panic(x)
+        }
+        let _ = must_ok_json(
+          b.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-5\",\"text\":\"C\",\"key\":\"kc\",\"auto_run\":true}")),
+          "concurrent real auto_run C",
+        )
+        let _ = must_ok_json(
+          b.dispatch("salix", "task.put", parse_j("{\"task\":\"T-r2-5\",\"through\":1,\"answered\":1,\"messages\":[]}")),
+          "ack A while starting",
+        )
+        let _ = b.close()
+        return TurnExecOutcome::CannotStart("transient start error")
+      }
+      for m in req.messages {
+        ran.push(m.text)
+      }
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let a = match TaskEngine::open(w, dir, fixed_clock, drv) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match a.open_task("salix", "T-r2-5") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    a.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T-r2-5\",\"through\":1,\"auto_run\":true,\"messages\":[{\"seq\":1,\"text\":\"A\"}]}"),
+    ),
+    "put A auto_run=true",
+  )
+  check(pending_texts(a, sk) == "[\"C\"]", "acked A dropped, concurrent C preserved")
+  let pending_eng = match a.sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(x) => panic(x.message)
+  }
+  check(pending_eng.length() == 1 && pending_eng[0].2 == sk, "sessions_pending_auto_run includes session for C")
+  check(a.drain_session_turn("T-r2-5", sk, None) is Ok(_), "drain executes C")
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"C\"]", "C executed")
+
+  let _ = must_ok_json(
+    a.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-5\",\"text\":\"D\",\"key\":\"kd\",\"auto_run\":false}")),
+    "subsequent manual D",
+  )
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"C\"]", "manual D not executed")
+  check(pending_texts(a, sk) == "[\"D\"]", "D remains pending")
+  check(a.hub().should_auto_continue(sk) is Ok(false), "no auto_run intent on D")
+  let _ = a.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "R2 require_auto_run closes concurrency gap against manual-only queue" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran : Array[String] = []
+  let e = match TaskEngine::open(w, dir, fixed_clock, record_executor(ran)) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match e.open_task("salix", "T-r2-6") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    e.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-6\",\"text\":\"B\",\"key\":\"kb\",\"auto_run\":false}")),
+    "say manual B",
+  )
+  match e.hub().begin_turn(sk, require_auto_run=true) {
+    Ok(None) => ()
+    Ok(Some(_)) => panic("begin_turn(require_auto_run=true) must not claim manual-only queue")
+    Err(err) => panic("unexpected error: " + err)
+  }
+  check(pending_texts(e, sk) == "[\"B\"]", "B still pending after require_auto_run=true")
+  check(e.drain_session_turn("T-r2-6", sk, None) is Ok(_), "explicit drain runs manual B")
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"B\"]", "B ran on explicit drain")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "R2 upgrading queued manual say via exact auto_run retry activates only that pending row" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran : Array[String] = []
+  let e = match TaskEngine::open(w, dir, fixed_clock, record_executor(ran)) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match e.open_task("salix", "T-r2-7") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let r1 = must_ok_json(
+    e.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-7\",\"text\":\"A\",\"key\":\"ka\",\"auto_run\":false}")),
+    "say manual A",
+  )
+  check(jget_int64(r1, "seq") == Some(1L), "manual A seq == 1")
+  check(ran.length() == 0 && pending_texts(e, sk) == "[\"A\"]", "A queued manually")
+
+  let r2 = must_ok_json(
+    e.dispatch("salix", "task.say", parse_j("{\"task\":\"T-r2-7\",\"text\":\"A\",\"key\":\"ka\",\"auto_run\":true}")),
+    "retry A with auto_run=true",
+  )
+  check(jget_int64(r2, "seq") == Some(1L), "retry A returns original seq == 1")
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"A\"]", "A executed after upgrade")
+  check(pending_texts(e, sk) == "[]", "queue empty after A ran")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}

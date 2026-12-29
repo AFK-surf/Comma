@@ -1,0 +1,3797 @@
+import "crypto"
+import "fs"
+import "host_runtime"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "rand"
+import "station_fs_ops"
+import "thread"
+import "websocket"
+
+// Wave S9: `screen_links` and `screen` (iOS Simulators) + shared cross-platform screen/device
+// utilities (JS Unicode trim, encodeURIComponent, PNG inspection, bounded screenshot storage,
+// and cancellable process-group subprocess execution with merged stdout+stderr caps).
+// Mirrors:
+//   - `systems/station/src/connector/connector.ts` (`screen_links`, `screen`, capabilities)
+//   - `systems/station/src/screens/links.ts`
+//   - `systems/station/src/screens/simulator-agent.ts`
+//   - `systems/station/src/screens/simulator.ts`
+//   - `systems/station/src/screens/sim-input.ts`
+//   - `systems/station/src/connector/computer-use.ts` (`storeImage`)
+
+pub let CORESIMULATOR_SIMCTL_PATH : String = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+
+pub let SCREEN_LINKS_MOST : Int = 24
+pub let SCREEN_LINK_TITLE_MOST : Int = 120
+pub let SCREEN_LINKS_NOT_SERVED : String = "this computer serves no screen views now: its owner's Comma desktop app reaches it over the mesh, which is off or not connected (Settings › Debug › Computers over the mesh)"
+pub let SCREEN_LINKS_NO_DEVICE : String = "this connection does not know its device yet: try again in a moment"
+
+pub let SCREEN_LEASE_DEFAULT_S : Int = 600
+pub let SCREEN_LEASE_MOST_S : Int = 3600
+pub let SCREEN_LEASE_LEAST_S : Int = 60
+pub let SCREEN_TEXT_MOST : Int = 1000
+pub let SCREEN_SWIPE_MOST_MS : Int = 5000
+pub let SCREEN_SWIPE_DEFAULT_MS : Int = 300
+pub let SCREEN_SWIPE_STEPS_MOST : Int = 30
+pub let SCREEN_TAP_HOLD_MS : Int64 = 60L
+pub let SCREEN_COORD_MOST : Double = 20000.0
+pub let SCREEN_AGENT_SHOT_MOST : Int = 25165824 // 24 MiB
+pub let SCREEN_AGENT_SHOT_TIMEOUT_MS : Int64 = 20000L
+pub let SCREEN_SIMCTL_TIMEOUT_MS : Int64 = 60000L
+pub let SCREEN_SIMCTL_MAX_OUTPUT_BYTES : Int = 16777216 // 16 MiB
+pub let SCREEN_AGENT_VIEW_SIDE : Int = 320
+pub let SCREEN_MAX_LEASES : Int = 64
+
+pub let SCREEN_IMAGE_TTL_MS : Int64 = 900000L // 15 min
+pub let SCREEN_IMAGE_MAX_BYTES : Int = 5242880 // 5 MiB
+pub let SCREEN_IMAGE_INLINE_MAX_BYTES : Int = 524288 // 512 KiB
+pub let SCREEN_IMAGE_BUDGET_BYTES : Int64 = 134217728L // 128 MiB
+pub let SCREEN_IMAGE_MAX_COUNT : Int = 128
+
+// ---------------------------------------------------------------------------
+// JS-equivalent Unicode whitespace, UTF-16 length/slice, number & URL helpers.
+
+/// Return the UTF-8 byte length of a JS ECMA-262 WhiteSpace / LineTerminator starting at `pos`,
+/// or `0` if the bytes at `pos` are not JS whitespace.
+fn sd_js_ws_len_at(s : String, pos : Int) -> Int {
+  let n = s.length()
+  if pos < 0 || pos >= n {
+    return 0
+  }
+  let b0 = s.code_unit_at(pos) & 0xFF
+  if b0 == 0x09 || b0 == 0x0A || b0 == 0x0B || b0 == 0x0C || b0 == 0x0D || b0 == 0x20 {
+    return 1
+  }
+  if b0 == 0xC2 && pos + 1 < n {
+    let b1 = s.code_unit_at(pos + 1) & 0xFF
+    if b1 == 0xA0 {
+      return 2 // U+00A0 NBSP
+    }
+  }
+  if b0 == 0xE1 && pos + 2 < n {
+    let b1 = s.code_unit_at(pos + 1) & 0xFF
+    let b2 = s.code_unit_at(pos + 2) & 0xFF
+    if b1 == 0x9A && b2 == 0x80 {
+      return 3 // U+1680 OGHAM SPACE MARK
+    }
+  }
+  if b0 == 0xE2 && pos + 2 < n {
+    let b1 = s.code_unit_at(pos + 1) & 0xFF
+    let b2 = s.code_unit_at(pos + 2) & 0xFF
+    if b1 == 0x80 {
+      if (b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF {
+        return 3 // U+2000..U+200A, U+2028, U+2029, U+202F
+      }
+    } else if b1 == 0x81 && b2 == 0x9F {
+      return 3 // U+205F
+    }
+  }
+  if b0 == 0xE3 && pos + 2 < n {
+    let b1 = s.code_unit_at(pos + 1) & 0xFF
+    let b2 = s.code_unit_at(pos + 2) & 0xFF
+    if b1 == 0x80 && b2 == 0x80 {
+      return 3 // U+3000 IDEOGRAPHIC SPACE
+    }
+  }
+  if b0 == 0xEF && pos + 2 < n {
+    let b1 = s.code_unit_at(pos + 1) & 0xFF
+    let b2 = s.code_unit_at(pos + 2) & 0xFF
+    if b1 == 0xBB && b2 == 0xBF {
+      return 3 // U+FEFF BOM
+    }
+  }
+  0
+}
+
+/// ECMA-262 `String.prototype.trim()` equivalent (strips ASCII + Unicode WhiteSpace & LineTerminator).
+pub fn js_unicode_trim(s : String) -> String {
+  let n = s.length()
+  let mut start = 0
+  while start < n {
+    let step = sd_js_ws_len_at(s, start)
+    if step == 0 {
+      break
+    }
+    start = start + step
+  }
+  if start >= n {
+    return ""
+  }
+  let mut end = n
+  while end > start {
+    // Check 1-byte, 2-byte, and 3-byte trailing whitespace.
+    let mut matched = 0
+    if end - 1 >= start && sd_js_ws_len_at(s, end - 1) == 1 {
+      matched = 1
+    } else if end - 2 >= start && sd_js_ws_len_at(s, end - 2) == 2 {
+      matched = 2
+    } else if end - 3 >= start && sd_js_ws_len_at(s, end - 3) == 3 {
+      matched = 3
+    }
+    if matched == 0 {
+      break
+    }
+    end = end - matched
+  }
+  s.slice(start, end)
+}
+
+/// Return true if `s` contains any JS whitespace (`\s`) byte sequence.
+pub fn js_contains_whitespace(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    if sd_js_ws_len_at(s, i) > 0 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+/// Count UTF-16 code units in UTF-8 string `s` (matching JS `string.length`).
+pub fn js_utf16_len(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  let mut units = 0
+  while i < n {
+    let b = s.code_unit_at(i) & 0xFF
+    if b < 0x80 {
+      units = units + 1
+      i = i + 1
+    } else if b >= 0xC0 && b < 0xE0 {
+      units = units + 1
+      i = i + 2
+    } else if b >= 0xE0 && b < 0xF0 {
+      units = units + 1
+      i = i + 3
+    } else if b >= 0xF0 && b < 0xF8 {
+      units = units + 2
+      i = i + 4
+    } else {
+      units = units + 1
+      i = i + 1
+    }
+  }
+  units
+}
+
+/// Slice UTF-8 string `s` to at most `max_units` UTF-16 code units (avoiding mid-sequence splits).
+pub fn js_slice_utf16(s : String, max_units : Int) -> String {
+  if max_units <= 0 {
+    return ""
+  }
+  let n = s.length()
+  let mut i = 0
+  let mut units = 0
+  while i < n {
+    let b = s.code_unit_at(i) & 0xFF
+    let (step, u) = if b < 0x80 {
+      (1, 1)
+    } else if b >= 0xC0 && b < 0xE0 {
+      (2, 1)
+    } else if b >= 0xE0 && b < 0xF0 {
+      (3, 1)
+    } else if b >= 0xF0 && b < 0xF8 {
+      (4, 2)
+    } else {
+      (1, 1)
+    }
+    if units + u > max_units {
+      return s.slice(0, i)
+    }
+    units = units + u
+    i = if i + step <= n { i + step } else { n }
+  }
+  s
+}
+
+/// ECMA-262 `encodeURIComponent`: leaves `A-Z a-z 0-9 - _ . ! ~ * ' ( )` unescaped,
+/// percent-encodes all other UTF-8 bytes in uppercase hex `%XX`.
+pub fn js_encode_uri_component(s : String) -> String {
+  let sb = StringBuilder::new()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i) & 0xFF
+    let unescaped = (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 || // -
+    b == 95 || // _
+    b == 46 || // .
+    b == 33 || // !
+    b == 126 || // ~
+    b == 42 || // *
+    b == 39 || // '
+    b == 40 || // (
+    b == 41 // )
+    if unescaped {
+      sb.write_byte(b.to_byte())
+    } else {
+      sb.write_char('%')
+      sb.write_char(stat_hex_upper_char((b >> 4) & 15))
+      sb.write_char(stat_hex_upper_char(b & 15))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+pub fn sd_is_finite_double(d : Double) -> Bool {
+  d == d && (d - d) == 0.0
+}
+
+/// JS `Math.round(d)` for finite doubles within safe Int64 range (`floor(d + 0.5)`).
+pub fn js_round_to_i64(d : Double) -> Int64 {
+  if d >= 0.0 {
+    (d + 0.5).to_int64()
+  } else {
+    let shifted = d + 0.5
+    let t = shifted.to_int64()
+    if shifted < t.to_double() {
+      t - 1L
+    } else {
+      t
+    }
+  }
+}
+
+/// Strict finite JSON number extraction (`typeof v === "number" && Number.isFinite(v)`).
+pub fn sd_strict_finite_number(v : json::JsonValue) -> Option[Double] {
+  match v {
+    json::JsonValue::JInt(n) => Some(n.to_double())
+    json::JsonValue::JFloat(d) => if sd_is_finite_double(d) { Some(d) } else { None }
+    _ => None
+  }
+}
+
+fn sd_parse_js_number_string(raw : String) -> Option[Double] {
+  let s = js_unicode_trim(raw)
+  if s == "" {
+    return Some(0.0)
+  }
+  // Handle leading '+' which JSON numbers do not permit.
+  let body = if s.starts_with("+") { s.slice(1, s.length()) } else { s }
+  if body == "" {
+    return None
+  }
+  match json::parse(body) {
+    Ok(json::JsonValue::JInt(n)) => Some(n.to_double())
+    Ok(json::JsonValue::JFloat(d)) => if sd_is_finite_double(d) { Some(d) } else { None }
+    _ => None
+  }
+}
+
+/// JS `Number(v)` coercion returning `Some(d)` iff the result is finite.
+pub fn sd_coerce_js_number(v : json::JsonValue) -> Option[Double] {
+  match v {
+    json::JsonValue::JInt(n) => Some(n.to_double())
+    json::JsonValue::JFloat(d) => if sd_is_finite_double(d) { Some(d) } else { None }
+    json::JsonValue::JBool(b) => Some(if b { 1.0 } else { 0.0 })
+    json::JsonValue::JNull => Some(0.0)
+    json::JsonValue::JStr(s) => sd_parse_js_number_string(s)
+    _ => None
+  }
+}
+
+pub fn sd_strict_string_field(params : json::JsonValue, key : String) -> Option[String] {
+  match json_get_field(params, key) {
+    Some(json::JsonValue::JStr(s)) => Some(s)
+    _ => None
+  }
+}
+
+pub fn sd_strict_bool_field(params : json::JsonValue, key : String) -> Bool {
+  match json_get_field(params, key) {
+    Some(json::JsonValue::JBool(true)) => true
+    _ => false
+  }
+}
+
+pub fn sd_read_u32_be(b : Bytes, off : Int) -> Int {
+  let b0 = b[off].to_int() & 0xFF
+  let b1 = b[off + 1].to_int() & 0xFF
+  let b2 = b[off + 2].to_int() & 0xFF
+  let b3 = b[off + 3].to_int() & 0xFF
+  (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+/// Mirror `screens/android-agent.ts:pngSize`: validates 24+ bytes, PNG magic + IHDR chunk.
+pub fn parse_png_size(png : Bytes) -> Option[(Int, Int)] {
+  if png.length() < 24 {
+    return None
+  }
+  let magic = (png[0].to_int() & 0xFF) == 0x89 &&
+  (png[1].to_int() & 0xFF) == 0x50 &&
+  (png[2].to_int() & 0xFF) == 0x4E &&
+  (png[3].to_int() & 0xFF) == 0x47
+  let ihdr = (png[12].to_int() & 0xFF) == 0x49 &&
+  (png[13].to_int() & 0xFF) == 0x48 &&
+  (png[14].to_int() & 0xFF) == 0x44 &&
+  (png[15].to_int() & 0xFF) == 0x52
+  if !magic || !ihdr {
+    return None
+  }
+  let w = sd_read_u32_be(png, 16)
+  let h = sd_read_u32_be(png, 20)
+  if w < 0 || h < 0 {
+    return None
+  }
+  Some((w, h))
+}
+
+/// Locate the 8-byte PNG signature (`\x89PNG\r\n\x1a\n`), returning its offset or `-1`.
+pub fn find_png_signature_offset(raw : Bytes) -> Int {
+  let n = raw.length()
+  if n < 8 {
+    return -1
+  }
+  let mut i = 0
+  while i + 8 <= n {
+    if (raw[i].to_int() & 0xFF) == 0x89 &&
+    (raw[i + 1].to_int() & 0xFF) == 0x50 &&
+    (raw[i + 2].to_int() & 0xFF) == 0x4E &&
+    (raw[i + 3].to_int() & 0xFF) == 0x47 &&
+    (raw[i + 4].to_int() & 0xFF) == 0x0D &&
+    (raw[i + 5].to_int() & 0xFF) == 0x0A &&
+    (raw[i + 6].to_int() & 0xFF) == 0x1A &&
+    (raw[i + 7].to_int() & 0xFF) == 0x0A {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+// ---------------------------------------------------------------------------
+// Bounded cancellable subprocess runner (merged stdout+stderr cap, process-group kill).
+
+pub struct ScreenBoundedCmdResult {
+  pub exit_code : Int
+  pub stdout : Bytes
+  pub stderr : String
+  pub timed_out : Bool
+  pub cancelled : Bool
+  pub exceeded_limit : Bool
+  pub spawn_error : String
+}
+
+fn sd_is_win_batch_script(program : String) -> Bool {
+  let low = ascii_lower(program)
+  low.ends_with(".cmd") || low.ends_with(".bat")
+}
+
+fn sd_wrap_windows_argv(w : World, argv : Array[String]) -> Array[String] {
+  if !fs::is_windows() || argv.length() == 0 {
+    return argv
+  }
+  if !sd_is_win_batch_script(argv[0]) {
+    return argv
+  }
+  let comspec_raw = lookup_env(w, "COMSPEC")
+  let comspec = if comspec_raw != "" { comspec_raw } else { "cmd.exe" }
+  let out : Array[String] = [comspec, "/d", "/s", "/c"]
+  for a in argv {
+    out.push(a)
+  }
+  out
+}
+
+fn sd_drain_pipe_shared_cap(
+  w : World,
+  child : proc::Child,
+  is_stderr : Bool,
+  cancel : AtomicInt,
+  shared_bytes : AtomicInt,
+  max_total_bytes : Int,
+  overflow_flag : AtomicInt,
+) -> Bytes {
+  let chunks : Array[Bytes] = []
+  let mut total_local = 0
+  while cancel.load() == 0 {
+    let step = if is_stderr {
+      proc::child_read_stderr_timeout(w, child, 65536, 25)
+    } else {
+      proc::child_read_stdout_timeout(w, child, 65536, 25)
+    }
+    match step {
+      Ok(proc::ReadChunk::Data(chunk)) => {
+        let len = chunk.length()
+        if len > 0 {
+          let prev = shared_bytes.fetch_add(len)
+          if prev + len > max_total_bytes {
+            overflow_flag.store(1)
+            let room = max_total_bytes - prev
+            if room > 0 && room <= len {
+              chunks.push(chunk.slice(0, room))
+              total_local = total_local + room
+            }
+            break
+          }
+          chunks.push(chunk)
+          total_local = total_local + len
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => break
+      Err(_) => break
+    }
+  }
+  if chunks.length() == 0 {
+    return Bytes::new(0)
+  }
+  if chunks.length() == 1 {
+    return chunks[0]
+  }
+  let sb = StringBuilder::new()
+  for c in chunks {
+    sb.write_bytes(c)
+  }
+  sb.to_string().to_bytes()
+}
+
+/// Run an external command in its own process group with:
+/// - Total request timeout (`timeout_ms`)
+/// - Immediate cancellation when `stop != 0` or `cancel_epoch.load() != start_epoch`
+/// - Merged `stdout + stderr` byte cap (`max_total_bytes`), killing the child tree on overflow
+/// - Guaranteed process-tree kill, reader thread join, wait reap, and `proc::child_close` cleanup.
+pub fn run_bounded_command_cancellable(
+  w : World,
+  argv : Array[String],
+  env_opt : Option[Map[String, String]],
+  timeout_ms : Int64,
+  max_total_bytes : Int,
+  kill_on_overflow : Bool,
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+) -> ScreenBoundedCmdResult {
+  if argv.length() == 0 || argv[0] == "" {
+    return ScreenBoundedCmdResult::{
+      exit_code: -1,
+      stdout: Bytes::new(0),
+      stderr: "",
+      timed_out: false,
+      cancelled: false,
+      exceeded_limit: false,
+      spawn_error: "empty command argv",
+    }
+  }
+  for a in argv {
+    if a.contains("\u{0}") {
+      return ScreenBoundedCmdResult::{
+        exit_code: -1,
+        stdout: Bytes::new(0),
+        stderr: "",
+        timed_out: false,
+        cancelled: false,
+        exceeded_limit: false,
+        spawn_error: "command argument must not contain null bytes",
+      }
+    }
+  }
+  if stop.load() != 0 || cancel_epoch.load() != start_epoch {
+    return ScreenBoundedCmdResult::{
+      exit_code: -1,
+      stdout: Bytes::new(0),
+      stderr: "",
+      timed_out: false,
+      cancelled: true,
+      exceeded_limit: false,
+      spawn_error: "",
+    }
+  }
+  let eff_argv = sd_wrap_windows_argv(w, argv)
+  let opts = match env_opt {
+    Some(e) =>
+    proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      env_set: e,
+      clear_env: true,
+      new_process_group: true,
+      kill_group_on_reap: true,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Pipe,
+      stderr: proc::Stdio::Pipe,
+    }
+    None =>
+    proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      clear_env: false,
+      new_process_group: true,
+      kill_group_on_reap: true,
+      stdin: proc::Stdio::Null,
+      stdout: proc::Stdio::Pipe,
+      stderr: proc::Stdio::Pipe,
+    }
+  }
+  let child = match proc::start(w, eff_argv, opts) {
+    Ok(c) => c
+    Err(e) => {
+      if fs::is_windows() {
+        let fb_opts = proc::SpawnOptions::{ ..opts, kill_group_on_reap: false }
+        match proc::start(w, eff_argv, fb_opts) {
+          Ok(c2) => c2
+          Err(e2) => {
+            return ScreenBoundedCmdResult::{
+              exit_code: -1,
+              stdout: Bytes::new(0),
+              stderr: "",
+              timed_out: false,
+              cancelled: false,
+              exceeded_limit: false,
+              spawn_error: spawn_io_error_message(e2, eff_argv[0]),
+            }
+          }
+        }
+      } else {
+        return ScreenBoundedCmdResult::{
+          exit_code: -1,
+          stdout: Bytes::new(0),
+          stderr: "",
+          timed_out: false,
+          cancelled: false,
+          exceeded_limit: false,
+          spawn_error: spawn_io_error_message(e, eff_argv[0]),
+        }
+      }
+    }
+  }
+
+  let cap = if max_total_bytes > 0 { max_total_bytes } else { 1048576 }
+  let shared_bytes = AtomicInt::new(0)
+  let overflow = AtomicInt::new(0)
+  let reader_cancel = AtomicInt::new(0)
+  let out_ch : Channel[ImmBytes] = Channel::new(1)
+  let err_ch : Channel[ImmBytes] = Channel::new(1)
+
+  let w_o = w
+  let c_o = child
+  let rc_o = reader_cancel
+  let sb_o = shared_bytes
+  let ov_o = overflow
+  let ch_o = out_ch
+  let out_job = fn() {
+    let data = sd_drain_pipe_shared_cap(w_o, c_o, false, rc_o, sb_o, cap, ov_o)
+    let _ = ch_o.send(data.to_imm())
+  }
+  let out_th = match thread::start(move out_job) {
+    Ok(th) => th
+    Err(e) => {
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      proc::child_close(w, child)
+      return ScreenBoundedCmdResult::{
+        exit_code: -1,
+        stdout: Bytes::new(0),
+        stderr: "",
+        timed_out: false,
+        cancelled: false,
+        exceeded_limit: false,
+        spawn_error: "spawn stdout reader failed: " + e.to_string(),
+      }
+    }
+  }
+
+  let w_e = w
+  let c_e = child
+  let rc_e = reader_cancel
+  let sb_e = shared_bytes
+  let ov_e = overflow
+  let ch_e = err_ch
+  let err_job = fn() {
+    let data = sd_drain_pipe_shared_cap(w_e, c_e, true, rc_e, sb_e, cap, ov_e)
+    let _ = ch_e.send(data.to_imm())
+  }
+  let err_th = match thread::start(move err_job) {
+    Ok(th) => th
+    Err(e) => {
+      reader_cancel.store(1)
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      out_th.join()
+      proc::child_close(w, child)
+      return ScreenBoundedCmdResult::{
+        exit_code: -1,
+        stdout: Bytes::new(0),
+        stderr: "",
+        timed_out: false,
+        cancelled: false,
+        exceeded_limit: false,
+        spawn_error: "spawn stderr reader failed: " + e.to_string(),
+      }
+    }
+  }
+
+  let eff_timeout = if timeout_ms > 0L { timeout_ms } else { 15000L }
+  let deadline_ms = proc::monotonic_ms(w) + eff_timeout
+  let mut exit_status : Option[proc::ExitStatus] = None
+  let mut stdout_val : Option[Bytes] = None
+  let mut stderr_val : Option[Bytes] = None
+  let mut timed_out = false
+  let mut cancelled = false
+  let mut exceeded = false
+
+  while exit_status.is_none() || stdout_val.is_none() || stderr_val.is_none() {
+    if stdout_val.is_none() {
+      match out_ch.recv_timeout(0L) {
+        Ok(Some(b)) => stdout_val = Some(b.to_bytes())
+        Ok(None) => stdout_val = Some(Bytes::new(0))
+        Err(_) => ()
+      }
+    }
+    if stderr_val.is_none() {
+      match err_ch.recv_timeout(0L) {
+        Ok(Some(b)) => stderr_val = Some(b.to_bytes())
+        Ok(None) => stderr_val = Some(Bytes::new(0))
+        Err(_) => ()
+      }
+    }
+    if exit_status.is_some() && stdout_val.is_some() && stderr_val.is_some() {
+      break
+    }
+    if stop.load() != 0 || cancel_epoch.load() != start_epoch {
+      cancelled = true
+      break
+    }
+    if kill_on_overflow && overflow.load() != 0 {
+      exceeded = true
+      break
+    }
+    let now = proc::monotonic_ms(w)
+    if now >= deadline_ms {
+      timed_out = true
+      break
+    }
+    let left = deadline_ms - now
+    let slice = if left > 20L { 20 } else { left.to_int() }
+    if exit_status.is_none() {
+      match proc::child_wait_timeout(w, child, slice) {
+        Ok(Some(st)) => exit_status = Some(st)
+        Ok(None) => ()
+        Err(_) => exit_status = Some(proc::ExitStatus::Exited(-1))
+      }
+    } else if stdout_val.is_none() {
+      match out_ch.recv_timeout(slice.to_int64()) {
+        Ok(Some(b)) => stdout_val = Some(b.to_bytes())
+        Ok(None) => stdout_val = Some(Bytes::new(0))
+        Err(_) => ()
+      }
+    } else if stderr_val.is_none() {
+      match err_ch.recv_timeout(slice.to_int64()) {
+        Ok(Some(b)) => stderr_val = Some(b.to_bytes())
+        Ok(None) => stderr_val = Some(Bytes::new(0))
+        Err(_) => ()
+      }
+    }
+  }
+
+  // Always kill remaining process group & join reader threads before closing child handle.
+  if timed_out || cancelled || exceeded || exit_status.is_none() {
+    reader_cancel.store(1)
+    kill_child_tree_force(w, child)
+    let _ = proc::child_wait_timeout(w, child, 2000)
+  } else {
+    reader_cancel.store(1)
+  }
+  out_th.join()
+  err_th.join()
+  proc::child_close(w, child)
+
+  let final_out = match stdout_val {
+    Some(b) => b
+    None =>
+    match out_ch.recv_timeout(0L) {
+      Ok(Some(b)) => b.to_bytes()
+      _ => Bytes::new(0)
+    }
+  }
+  let final_err_bytes = match stderr_val {
+    Some(b) => b
+    None =>
+    match err_ch.recv_timeout(0L) {
+      Ok(Some(b)) => b.to_bytes()
+      _ => Bytes::new(0)
+    }
+  }
+  let code = match exit_status {
+    Some(proc::ExitStatus::Exited(c)) => c
+    _ => -1
+  }
+  ScreenBoundedCmdResult::{
+    exit_code: code,
+    stdout: final_out,
+    stderr: station_fs_ops::lossy(final_err_bytes),
+    timed_out: timed_out,
+    cancelled: cancelled,
+    exceeded_limit: exceeded || overflow.load() != 0,
+    spawn_error: "",
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded screenshot storage (1:1 with `connector/computer-use.ts:storeImage`
+// and `sweepAtStart` + idle TTL sweeper, sharing one lock per directory path).
+
+fn sd_is_capture_image_name(name : String) -> Bool {
+  !name.contains("/") &&
+  !name.contains("\\") &&
+  name.starts_with("capture-") &&
+  (name.ends_with(".png") || name.ends_with(".jpg"))
+}
+
+struct ImageStoreSweeperState {
+  mut next_expiry_wall_ms : Int64
+  mut sweeper_running : Bool
+  mut sweeper_thread : Option[thread::Thread]
+  mut refcount : Int
+}
+
+pub struct ScreenImageStore {
+  dir_key : String
+  lock : Mutex[Unit]
+  stop : AtomicInt
+  sweeper : Mutex[ImageStoreSweeperState]
+}
+
+pub fn screen_image_store_new() -> ScreenImageStore {
+  ScreenImageStore::{
+    dir_key: "",
+    lock: Mutex::new(()),
+    stop: AtomicInt::new(0),
+    sweeper: Mutex::new(
+      ImageStoreSweeperState::{
+        next_expiry_wall_ms: 0L,
+        sweeper_running: false,
+        sweeper_thread: None,
+        refcount: 1,
+      },
+    ),
+  }
+}
+
+struct SharedImageStoreRegistry {
+  stores : Mutex[Map[String, ScreenImageStore]]
+}
+
+let DEFAULT_SCREEN_IMAGE_STORES : SharedImageStoreRegistry = SharedImageStoreRegistry::{
+  stores: Mutex::new(Map::new()),
+}
+
+fn sd_image_dir_for_runtime(runtime_path : String) -> String {
+  let trimmed = js_unicode_trim(runtime_path)
+  if trimmed == "" {
+    return ""
+  }
+  join_for_platform(trimmed, "screenshots", fs::is_windows())
+}
+
+fn sd_shared_image_store_acquire(runtime_path : String) -> Option[ScreenImageStore] {
+  let dir = sd_image_dir_for_runtime(runtime_path)
+  if dir == "" {
+    return None
+  }
+  let store = DEFAULT_SCREEN_IMAGE_STORES.stores.with_lock(fn(m) {
+    match m.get(dir) {
+      Some(existing) => {
+        existing.sweeper.with_lock(fn(sw) { sw.refcount = sw.refcount + 1 })
+        existing
+      }
+      None => {
+        let created = ScreenImageStore::{
+          dir_key: dir,
+          lock: Mutex::new(()),
+          stop: AtomicInt::new(0),
+          sweeper: Mutex::new(
+            ImageStoreSweeperState::{
+              next_expiry_wall_ms: 0L,
+              sweeper_running: false,
+              sweeper_thread: None,
+              refcount: 1,
+            },
+          ),
+        }
+        m.set(dir, created)
+        created
+      }
+    }
+  })
+  Some(store)
+}
+
+fn sd_shared_image_store_get_or_create(runtime_path : String) -> Option[ScreenImageStore] {
+  let dir = sd_image_dir_for_runtime(runtime_path)
+  if dir == "" {
+    return None
+  }
+  let store = DEFAULT_SCREEN_IMAGE_STORES.stores.with_lock(fn(m) {
+    match m.get(dir) {
+      Some(existing) => existing
+      None => {
+        let created = ScreenImageStore::{
+          dir_key: dir,
+          lock: Mutex::new(()),
+          stop: AtomicInt::new(0),
+          sweeper: Mutex::new(
+            ImageStoreSweeperState::{
+              next_expiry_wall_ms: 0L,
+              sweeper_running: false,
+              sweeper_thread: None,
+              refcount: 0,
+            },
+          ),
+        }
+        m.set(dir, created)
+        created
+      }
+    }
+  })
+  Some(store)
+}
+
+pub fn release_shared_image_store(runtime_path : String) -> Unit {
+  let dir = sd_image_dir_for_runtime(runtime_path)
+  if dir == "" {
+    return
+  }
+  let to_stop : Option[ScreenImageStore] = DEFAULT_SCREEN_IMAGE_STORES.stores.with_lock(fn(m) {
+    match m.get(dir) {
+      Some(existing) => {
+        let drop_it = existing.sweeper.with_lock(fn(sw) {
+          if sw.refcount > 0 {
+            sw.refcount = sw.refcount - 1
+          }
+          sw.refcount <= 0
+        })
+        if drop_it {
+          let _ = m.remove(dir)
+          Some(existing)
+        } else {
+          None
+        }
+      }
+      None => None
+    }
+  })
+  match to_stop {
+    Some(st) => {
+      st.stop.store(1)
+      let th_opt = st.sweeper.with_lock(fn(sw) {
+        let t = sw.sweeper_thread
+        sw.sweeper_thread = None
+        sw.sweeper_running = false
+        sw.next_expiry_wall_ms = 0L
+        t
+      })
+      match th_opt {
+        Some(th) => th.join()
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+/// Sweep expired `capture-*.png`/`.jpg` files from `<runtime_path>/screenshots` under `store.lock`,
+/// leaving foreign files untouched, and return `(removed_count, next_expiry_wall_ms)` where
+/// `next_expiry_wall_ms == 0` when no surviving capture files remain.
+pub fn sweep_screen_images_dir(
+  w : World,
+  store : ScreenImageStore,
+  runtime_path : String,
+  now_ms : Int64,
+) -> (Int, Int64) {
+  let dir = sd_image_dir_for_runtime(runtime_path)
+  if dir == "" {
+    return (0, 0L)
+  }
+  store.lock.with_lock(fn(_) {
+    let entries = match fs::read_dir(w, dir) {
+      Ok(es) => es
+      Err(_) => return (0, 0L)
+    }
+    let mut removed = 0
+    let mut next_exp = 0L
+    for entry in entries {
+      if !sd_is_capture_image_name(entry.name) {
+        continue
+      }
+      let full = join_for_platform(dir, entry.name, fs::is_windows())
+      let info = match fs::lstat(w, full) {
+        Ok(m) => m
+        Err(_) => continue
+      }
+      if info.kind != fs::FileKind::File {
+        continue
+      }
+      let exp_at = info.mtime_ms + SCREEN_IMAGE_TTL_MS
+      if exp_at <= now_ms {
+        match fs::remove_file(w, full) {
+          Ok(()) => removed = removed + 1
+          Err(_) => ()
+        }
+      } else if next_exp == 0L || exp_at < next_exp {
+        next_exp = exp_at
+      }
+    }
+    (removed, next_exp)
+  })
+}
+
+fn sd_arm_image_store_sweeper(w : World, store : ScreenImageStore, runtime_path : String, next_exp_ms : Int64) -> Unit {
+  if next_exp_ms <= 0L || store.stop.load() != 0 {
+    return
+  }
+  let (need_spawn, stale_th) = store.sweeper.with_lock(fn(sw) {
+    if sw.next_expiry_wall_ms == 0L || next_exp_ms < sw.next_expiry_wall_ms {
+      sw.next_expiry_wall_ms = next_exp_ms
+    }
+    if sw.sweeper_running {
+      (false, None)
+    } else {
+      let prev = sw.sweeper_thread
+      sw.sweeper_thread = None
+      sw.sweeper_running = true
+      (true, prev)
+    }
+  })
+  match stale_th {
+    Some(t) => t.join()
+    None => ()
+  }
+  if !need_spawn {
+    return
+  }
+  let w_bg = w
+  let st_bg = store
+  let rt_bg = runtime_path
+  let job = fn() {
+    while st_bg.stop.load() == 0 {
+      let target_ms = st_bg.sweeper.with_lock(fn(sw) { sw.next_expiry_wall_ms })
+      if target_ms <= 0L {
+        break
+      }
+      let now = clock_now_ms(w_bg)
+      if now >= target_ms {
+        let (_, next_after) = sweep_screen_images_dir(w_bg, st_bg, rt_bg, now)
+        let should_exit = st_bg.sweeper.with_lock(fn(sw) {
+          if next_after == 0L {
+            if sw.next_expiry_wall_ms <= target_ms {
+              sw.next_expiry_wall_ms = 0L
+              sw.sweeper_running = false
+              return true
+            }
+            return false
+          }
+          if sw.next_expiry_wall_ms == 0L || sw.next_expiry_wall_ms <= target_ms || next_after < sw.next_expiry_wall_ms {
+            sw.next_expiry_wall_ms = next_after
+          }
+          false
+        })
+        if should_exit {
+          break
+        }
+      } else {
+        let rem = target_ms - now
+        let slice = if rem > 50L { 50 } else if rem < 1L { 1 } else { rem.to_int() }
+        let _ = os::wait_terminated(w_bg, slice)
+      }
+    }
+    st_bg.sweeper.with_lock(fn(sw) { sw.sweeper_running = false })
+  }
+  match thread::start(move job) {
+    Ok(th) => {
+      let should_join = store.sweeper.with_lock(fn(sw) {
+        if store.stop.load() != 0 {
+          sw.sweeper_running = false
+          true
+        } else {
+          sw.sweeper_thread = Some(th)
+          false
+        }
+      })
+      if should_join {
+        th.join()
+      }
+    }
+    Err(_) => store.sweeper.with_lock(fn(sw) { sw.sweeper_running = false })
+  }
+}
+
+/// Startup sweep matching Node `computer-use.ts:sweepAtStart`: immediately deletes expired
+/// capture files under `<runtime_path>/screenshots` and arms idle expiry for surviving ones.
+pub fn sweep_screen_images_at_start(w : World, runtime_path : String) -> Unit {
+  match sd_shared_image_store_get_or_create(runtime_path) {
+    Some(store) => {
+      let (_, next_exp) = sweep_screen_images_dir(w, store, runtime_path, clock_now_ms(w))
+      if next_exp > 0L {
+        sd_arm_image_store_sweeper(w, store, runtime_path, next_exp)
+      }
+    }
+    None => ()
+  }
+}
+
+fn store_screen_png_image_impl(
+  w : World,
+  store : ScreenImageStore,
+  runtime_path : String,
+  png : Bytes,
+  width : Int,
+  height : Int,
+  now_ms : Int64,
+  arm_sweeper : Bool,
+) -> Result[json::JsonValue, String] {
+  let (res, next_exp) = store.lock.with_lock(fn(_) {
+    if png.length() > SCREEN_IMAGE_MAX_BYTES {
+      return (Err("computer_use screenshot exceeds 5 MiB"), 0L)
+    }
+    let trimmed_root = js_unicode_trim(runtime_path)
+    if trimmed_root == "" {
+      return (Err("computer_use temporary storage is not configured"), 0L)
+    }
+    let dir = join_for_platform(trimmed_root, "screenshots", fs::is_windows())
+    match fs::create_dir_all(w, dir) {
+      Ok(()) => ()
+      Err(e) => return (Err("create screenshot dir: " + e.to_string()), 0L)
+    }
+    let _ = fs::set_permissions(w, dir, 448)
+
+    let entries = match fs::read_dir(w, dir) {
+      Ok(es) => es
+      Err(e) => return (Err("read screenshot dir: " + e.to_string()), 0L)
+    }
+    if entries.length() > SCREEN_IMAGE_MAX_COUNT {
+      return (Err("computer_use screenshot storage is full"), 0L)
+    }
+    let mut used_bytes = 0L
+    let mut used_count = 0
+    let mut min_exp = 0L
+    for entry in entries {
+      let full = join_for_platform(dir, entry.name, fs::is_windows())
+      if !sd_is_capture_image_name(entry.name) {
+        return (Err("unexpected file in computer_use screenshot storage"), 0L)
+      }
+      let info = match fs::lstat(w, full) {
+        Ok(m) => m
+        Err(_) => continue
+      }
+      if info.kind != fs::FileKind::File {
+        return (Err("unexpected file in computer_use screenshot storage"), 0L)
+      }
+      let exp_at = info.mtime_ms + SCREEN_IMAGE_TTL_MS
+      let remaining = exp_at - now_ms
+      if remaining <= 0L {
+        let _ = fs::remove_file(w, full)
+      } else {
+        used_bytes = used_bytes + info.size
+        used_count = used_count + 1
+        if min_exp == 0L || exp_at < min_exp {
+          min_exp = exp_at
+        }
+      }
+    }
+    if used_count >= SCREEN_IMAGE_MAX_COUNT || used_bytes + png.length().to_int64() > SCREEN_IMAGE_BUDGET_BYTES {
+      return (Err("computer_use screenshot storage is full; retry after screenshots expire"), 0L)
+    }
+    let hex_suffix = match rand::random_hex(w, 8) {
+      Ok(h) => h
+      Err(_) => crypto::sha256_hex((now_ms.to_string() + "-" + png.length().to_string()).to_bytes()).slice(0, 16)
+    }
+    let filename = "capture-" + hex_suffix + ".png"
+    let path = join_for_platform(dir, filename, fs::is_windows())
+    match fs::write_atomic(w, path, png) {
+      Ok(()) => ()
+      Err(e) => return (Err("save screenshot: " + e.to_string()), 0L)
+    }
+    let _ = fs::set_permissions(w, path, 384)
+    let new_exp = now_ms + SCREEN_IMAGE_TTL_MS
+    if min_exp == 0L || new_exp < min_exp {
+      min_exp = new_exp
+    }
+    let fields : Array[json::JsonField] = [
+      json::field("ok", json::JsonValue::JBool(true)),
+      json::field("image_path", json::JsonValue::JStr(filename)),
+      json::field("image_content_type", json::JsonValue::JStr("image/png")),
+      json::field("image_width", json::JsonValue::JInt(width.to_int64())),
+      json::field("image_height", json::JsonValue::JInt(height.to_int64())),
+      json::field("image_size_bytes", json::JsonValue::JInt(png.length().to_int64())),
+    ]
+    if png.length() > 0 && png.length() <= SCREEN_IMAGE_INLINE_MAX_BYTES {
+      fields.push(json::field("inline_image_base64", json::JsonValue::JStr(websocket::base64_encode(png))))
+    }
+    (Ok(json::JsonValue::JObj(fields)), min_exp)
+  })
+  if arm_sweeper && next_exp > 0L {
+    sd_arm_image_store_sweeper(w, store, runtime_path, next_exp)
+  }
+  res
+}
+
+/// Store a PNG screenshot under `<runtime_path>/screenshots` mirroring `computer-use.ts:storeImage`:
+/// enforces 5 MiB per-image limit, 128-file / 128 MiB directory budget, 15-minute TTL sweep,
+/// rejects foreign entries, writes mode 0600, and includes `inline_image_base64` when `<= 512 KiB`.
+pub fn store_screen_png_image(
+  w : World,
+  store : ScreenImageStore,
+  runtime_path : String,
+  png : Bytes,
+  width : Int,
+  height : Int,
+  now_ms : Int64,
+) -> Result[json::JsonValue, String] {
+  store_screen_png_image_impl(w, store, runtime_path, png, width, height, now_ms, false)
+}
+
+/// Live screenshot storage using the process-wide per-path lock and arming idle TTL deletion.
+pub fn store_screen_png_image_live(
+  w : World,
+  runtime_path : String,
+  png : Bytes,
+  width : Int,
+  height : Int,
+) -> Result[json::JsonValue, String] {
+  match sd_shared_image_store_get_or_create(runtime_path) {
+    Some(store) => store_screen_png_image_impl(w, store, runtime_path, png, width, height, clock_now_ms(w), true)
+    None => Err("computer_use temporary storage is not configured")
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Method 1: `screen_links` (`systems/station/src/screens/links.ts`).
+
+/// Format a screen link identically to `screens/links.ts:screenLink`.
+pub fn screen_link(device : String, screen : String) -> String {
+  "comma:screen/" + js_encode_uri_component(device) + "/" + js_encode_uri_component(screen)
+}
+
+pub struct CatalogScreen {
+  pub id : String
+  pub kind : String
+  pub title : String
+  pub phone : Bool
+}
+
+pub struct BootableSimulator {
+  pub udid : String
+  pub title : String
+}
+
+pub struct ScreenCatalog {
+  pub screens : ImmArray[CatalogScreen]
+  pub simulators : ImmArray[BootableSimulator]
+  pub avds : ImmArray[String]
+  pub refused : String
+  pub devices_unavailable : String
+}
+
+pub fn is_valid_linked_device_screen_id(id : String) -> Bool {
+  let rest = if id.starts_with("android:") {
+    id.slice(8, id.length())
+  } else if id.starts_with("simulator:") {
+    id.slice(10, id.length())
+  } else {
+    return false
+  }
+  let units = js_utf16_len(rest)
+  if units < 1 || units > 200 {
+    return false
+  }
+  if rest.contains("/") || rest.contains("?") || rest.contains("#") || js_contains_whitespace(rest) {
+    return false
+  }
+  true
+}
+
+fn screen_link_title(title : String, fallback_id : String) -> String {
+  let src = if title != "" { title } else { fallback_id }
+  js_slice_utf16(src, SCREEN_LINK_TITLE_MOST)
+}
+
+/// Mirror `screens/links.ts:screenLinksOf`.
+pub fn screen_links_of(device_id : String, catalog_opt : Option[ScreenCatalog]) -> json::JsonValue {
+  if device_id == "" {
+    return json::JsonValue::JObj([
+      json::field("device_id", json::JsonValue::JStr("")),
+      json::field("screens", json::JsonValue::JArr([])),
+      json::field("bootable_simulators", json::JsonValue::JArr([])),
+      json::field("startable_avds", json::JsonValue::JArr([])),
+      json::field("unavailable", json::JsonValue::JStr(SCREEN_LINKS_NO_DEVICE)),
+    ])
+  }
+  let listed = match catalog_opt {
+    None => {
+      return json::JsonValue::JObj([
+        json::field("device_id", json::JsonValue::JStr(device_id)),
+        json::field("screens", json::JsonValue::JArr([])),
+        json::field("bootable_simulators", json::JsonValue::JArr([])),
+        json::field("startable_avds", json::JsonValue::JArr([])),
+        json::field("unavailable", json::JsonValue::JStr(SCREEN_LINKS_NOT_SERVED)),
+      ])
+    }
+    Some(c) => c
+  }
+  if listed.refused != "" {
+    return json::JsonValue::JObj([
+      json::field("device_id", json::JsonValue::JStr(device_id)),
+      json::field("screens", json::JsonValue::JArr([])),
+      json::field("bootable_simulators", json::JsonValue::JArr([])),
+      json::field("startable_avds", json::JsonValue::JArr([])),
+      json::field("unavailable", json::JsonValue::JStr(listed.refused)),
+    ])
+  }
+  let screens_all : Array[json::JsonValue] = []
+  for s in listed.screens {
+    if s.id == "display" {
+      screens_all.push(
+        json::JsonValue::JObj([
+          json::field("link", json::JsonValue::JStr(screen_link(device_id, "display"))),
+          json::field("kind", json::JsonValue::JStr("display")),
+          json::field("title", json::JsonValue::JStr("Display")),
+        ]),
+      )
+    } else if (s.kind == "simulator" || s.kind == "android") && is_valid_linked_device_screen_id(s.id) {
+      let fields : Array[json::JsonField] = [
+        json::field("link", json::JsonValue::JStr(screen_link(device_id, s.id))),
+        json::field("kind", json::JsonValue::JStr(s.kind)),
+        json::field("title", json::JsonValue::JStr(screen_link_title(s.title, s.id))),
+      ]
+      if s.phone {
+        fields.push(json::field("phone", json::JsonValue::JBool(true)))
+      }
+      screens_all.push(json::JsonValue::JObj(fields))
+    }
+  }
+  let more = screens_all.length() > SCREEN_LINKS_MOST ||
+  listed.simulators.length() > SCREEN_LINKS_MOST ||
+  listed.avds.length() > SCREEN_LINKS_MOST
+  let screens_out : Array[json::JsonValue] = []
+  let mut i = 0
+  while i < screens_all.length() && i < SCREEN_LINKS_MOST {
+    screens_out.push(screens_all[i])
+    i = i + 1
+  }
+  let sims_out : Array[json::JsonValue] = []
+  i = 0
+  while i < listed.simulators.length() && i < SCREEN_LINKS_MOST {
+    let sim = listed.simulators[i]
+    sims_out.push(
+      json::JsonValue::JObj([
+        json::field("udid", json::JsonValue::JStr(sim.udid)),
+        json::field("title", json::JsonValue::JStr(screen_link_title(sim.title, sim.udid))),
+      ]),
+    )
+    i = i + 1
+  }
+  let avds_out : Array[json::JsonValue] = []
+  i = 0
+  while i < listed.avds.length() && i < SCREEN_LINKS_MOST {
+    avds_out.push(json::JsonValue::JStr(listed.avds[i]))
+    i = i + 1
+  }
+  let fields : Array[json::JsonField] = [
+    json::field("device_id", json::JsonValue::JStr(device_id)),
+    json::field("screens", json::JsonValue::JArr(screens_out)),
+    json::field("bootable_simulators", json::JsonValue::JArr(sims_out)),
+    json::field("startable_avds", json::JsonValue::JArr(avds_out)),
+  ]
+  if more {
+    fields.push(json::field("more", json::JsonValue::JBool(true)))
+  }
+  if listed.devices_unavailable != "" {
+    fields.push(json::field("android_unavailable", json::JsonValue::JStr(listed.devices_unavailable)))
+  }
+  json::JsonValue::JObj(fields)
+}
+
+/// Execute `screen_links` RPC mirroring `connector.ts:618-621`.
+pub fn execute_screen_links(
+  scope_state : RuntimeScopeState,
+  stream_session : StreamSession,
+  state : ScreenDeviceState,
+) -> Result[json::JsonValue, String] {
+  let snap = scope_state.snapshot()
+  if !snap.device_mode {
+    return Err("this connection is not a computer's own: it has no screens to link")
+  }
+  let device_id = stream_session.current_device_id()
+  let catalog_opt = state.snapshot_catalog()
+  Ok(screen_links_of(device_id, catalog_opt))
+}
+
+// ---------------------------------------------------------------------------
+// Method 2: `screen` (iOS Simulators: `simulator.ts`, `sim-input.ts`, `simulator-agent.ts`).
+
+/// Honest host capability probe matching `scenarios.ts:hostHasSimctl` & `simulator.ts:154`.
+pub fn host_has_simctl() -> Bool {
+  os::os_name() == "macos" && lc_read_host_path_kind(CORESIMULATOR_SIMCTL_PATH) == 1
+}
+
+/// Validate a simulator UUID (`8-4-4-4-12` hex).
+pub fn is_valid_simulator_udid(s : String) -> Bool {
+  if s.length() != 36 {
+    return false
+  }
+  let mut i = 0
+  while i < 36 {
+    let c = s.code_unit_at(i)
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      if c != 45 {
+        return false
+      }
+    } else {
+      let hex = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+      if !hex {
+        return false
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Mirror `simulator.ts:runtimeName`:
+/// `"com.apple.CoreSimulator.SimRuntime.iOS-26-2"` -> `"iOS 26.2"`.
+pub fn sim_runtime_name(id : String) -> String {
+  let marker = "SimRuntime."
+  let mut idx = -1
+  let n = id.length()
+  let mlen = marker.length()
+  let mut i = 0
+  while i + mlen <= n {
+    if id.slice(i, i + mlen) == marker {
+      idx = i + mlen
+      break
+    }
+    i = i + 1
+  }
+  if idx < 0 {
+    return id
+  }
+  let tail = id.slice(idx, n)
+  let mut dash = -1
+  i = 0
+  while i < tail.length() {
+    let c = tail.code_unit_at(i)
+    if c == 45 {
+      dash = i
+      break
+    }
+    let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    if !alpha {
+      return id
+    }
+    i = i + 1
+  }
+  if dash <= 0 || dash + 1 >= tail.length() {
+    return id
+  }
+  let os_raw = tail.slice(0, dash)
+  let os_name = if os_raw == "xrOS" { "visionOS" } else { os_raw }
+  let ver_rest = tail.slice(dash + 1, tail.length())
+  // Parse leading `\d+(?:-\d+)*` version segments; optional `-[A-Za-z].*` suffix is ignored.
+  let parts : Array[String] = []
+  let mut pos = 0
+  while pos < ver_rest.length() {
+    let seg_start = pos
+    while pos < ver_rest.length() {
+      let c = ver_rest.code_unit_at(pos)
+      if c >= 48 && c <= 57 {
+        pos = pos + 1
+      } else {
+        break
+      }
+    }
+    if pos == seg_start {
+      return id
+    }
+    parts.push(ver_rest.slice(seg_start, pos))
+    if pos >= ver_rest.length() {
+      break
+    }
+    if ver_rest.code_unit_at(pos) != 45 {
+      return id
+    }
+    pos = pos + 1
+    if pos >= ver_rest.length() {
+      return id
+    }
+    let next_c = ver_rest.code_unit_at(pos)
+    if (next_c >= 65 && next_c <= 90) || (next_c >= 97 && next_c <= 122) {
+      break
+    }
+  }
+  if parts.length() == 0 {
+    return id
+  }
+  os_name + " " + parts.join(".")
+}
+
+pub struct SimDeviceInfo {
+  pub udid : String
+  pub name : String
+  pub runtime : String
+  pub device_type : String
+  pub booted : Bool
+}
+
+/// Mirror `simulator.ts:devicesOf`: extracts available iOS devices from `simctl list -j devices`.
+pub fn sim_devices_of(listed : json::JsonValue) -> Array[SimDeviceInfo] {
+  let out : Array[SimDeviceInfo] = []
+  let devices_obj = match json_get_field(listed, "devices") {
+    Some(json::JsonValue::JObj(entries)) => entries
+    _ => return out
+  }
+  for rt_entry in devices_obj {
+    let named = sim_runtime_name(rt_entry.key)
+    if !named.starts_with("iOS ") {
+      continue
+    }
+    let list = match rt_entry.value {
+      json::JsonValue::JArr(items) => items
+      _ => continue
+    }
+    for item in list {
+      let udid = match sd_strict_string_field(item, "udid") {
+        Some(u) if is_valid_simulator_udid(u) => ascii_upper(u)
+        _ => continue
+      }
+      match json_get_field(item, "isAvailable") {
+        Some(json::JsonValue::JBool(false)) => continue
+        _ => ()
+      }
+      let name = match sd_strict_string_field(item, "name") {
+        Some(s) => s
+        None => udid
+      }
+      let dtype = match sd_strict_string_field(item, "deviceTypeIdentifier") {
+        Some(s) => s
+        None => ""
+      }
+      let booted = match sd_strict_string_field(item, "state") {
+        Some(s) => s == "Booted"
+        None => false
+      }
+      out.push(
+        SimDeviceInfo::{
+          udid: udid,
+          name: name,
+          runtime: named,
+          device_type: dtype,
+          booted: booted,
+        },
+      )
+    }
+  }
+  out
+}
+
+/// Mirror `simulator.ts:screenOf`.
+pub fn sim_screen_of(capabilities : json::JsonValue) -> (Int, Int) {
+  let caps = match json_get_field(capabilities, "capabilities") {
+    Some(c) => c
+    None => return (0, 0)
+  }
+  let dim = match json_get_field(caps, "ScreenDimensionsCapability") {
+    Some(d) => d
+    None => return (0, 0)
+  }
+  let w = match json_get_field(dim, "main-screen-width") {
+    Some(v) =>
+    match sd_strict_finite_number(v) {
+      Some(n) if n > 0.0 => n.to_int()
+      _ => 0
+    }
+    None => 0
+  }
+  let h = match json_get_field(dim, "main-screen-height") {
+    Some(v) =>
+    match sd_strict_finite_number(v) {
+      Some(n) if n > 0.0 => n.to_int()
+      _ => 0
+    }
+    None => 0
+  }
+  if w > 0 && h > 0 { (w, h) } else { (0, 0) }
+}
+
+fn sd_collapse_spaces(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut in_sp = false
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 32 || c == 9 {
+      if !in_sp {
+        sb.write_char(' ')
+        in_sp = true
+      }
+    } else {
+      sb.write_byte((c & 0xFF).to_byte())
+      in_sp = false
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// Mirror `simulator.ts:bootsOf`: parse `ps -axww -o pid=,lstart=,args=` for `launchd_sim`.
+pub fn sim_boots_of(ps_output : String) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  let marker = "/CoreSimulator/Devices/"
+  let suffix = "/data/var/run/launchd_bootstrap.plist"
+  for raw_line in ps_output.split("\n") {
+    let line = js_unicode_trim(raw_line)
+    if !line.contains("launchd_sim") || !line.contains(marker) || !line.contains(suffix) {
+      continue
+    }
+    // Find UDID between marker and suffix.
+    let mlen = marker.length()
+    let mut mpos = -1
+    let mut i = 0
+    while i + mlen <= line.length() {
+      if line.slice(i, i + mlen) == marker {
+        mpos = i + mlen
+        break
+      }
+      i = i + 1
+    }
+    if mpos < 0 || mpos + 36 > line.length() {
+      continue
+    }
+    let udid_raw = line.slice(mpos, mpos + 36)
+    if !is_valid_simulator_udid(udid_raw) {
+      continue
+    }
+    if !line.slice(mpos + 36, line.length()).starts_with(suffix) {
+      continue
+    }
+    // Parse leading PID + 5 tokens of lstart (Day Mon DD HH:MM:SS YYYY).
+    let tokens : Array[String] = []
+    let mut pos = 0
+    while pos < line.length() && tokens.length() < 6 {
+      while pos < line.length() && (line.code_unit_at(pos) == 32 || line.code_unit_at(pos) == 9) {
+        pos = pos + 1
+      }
+      let start = pos
+      while pos < line.length() && line.code_unit_at(pos) != 32 && line.code_unit_at(pos) != 9 {
+        pos = pos + 1
+      }
+      if pos > start {
+        tokens.push(line.slice(start, pos))
+      }
+    }
+    if tokens.length() < 6 {
+      continue
+    }
+    let pid = tokens[0]
+    let mut pid_ok = pid.length() > 0
+    i = 0
+    while i < pid.length() {
+      let c = pid.code_unit_at(i)
+      if c < 48 || c > 57 {
+        pid_ok = false
+        break
+      }
+      i = i + 1
+    }
+    if !pid_ok {
+      continue
+    }
+    let lstart = sd_collapse_spaces(
+      tokens[1] + " " + tokens[2] + " " + tokens[3] + " " + tokens[4] + " " + tokens[5],
+    )
+    out.set(ascii_upper(udid_raw), pid + "/" + lstart)
+  }
+  out
+}
+
+/// Mirror `simulator.ts:386`: `sha256(udid + "\n" + boot).slice(0, 16)`.
+pub fn sim_instance_id(udid : String, boot : String) -> String {
+  crypto::sha256_hex((ascii_upper(udid) + "\n" + boot).to_bytes()).slice(0, 16)
+}
+
+/// Mirror `simulator-agent.ts:KEYS` (13 allowed keys).
+pub fn sim_agent_key_spec(name_lower : String) -> Option[(String, Int)] {
+  if name_lower == "home" {
+    Some(("KeyH", 12))
+  } else if name_lower == "app_switcher" {
+    Some(("KeyH", 14))
+  } else if name_lower == "lock" {
+    Some(("KeyL", 4))
+  } else if name_lower == "keyboard" {
+    Some(("KeyK", 4))
+  } else if name_lower == "enter" {
+    Some(("Enter", 0))
+  } else if name_lower == "delete" {
+    Some(("Backspace", 0))
+  } else if name_lower == "tab" {
+    Some(("Tab", 0))
+  } else if name_lower == "escape" {
+    Some(("Escape", 0))
+  } else if name_lower == "space" {
+    Some(("Space", 0))
+  } else if name_lower == "up" {
+    Some(("ArrowUp", 0))
+  } else if name_lower == "down" {
+    Some(("ArrowDown", 0))
+  } else if name_lower == "left" {
+    Some(("ArrowLeft", 0))
+  } else if name_lower == "right" {
+    Some(("ArrowRight", 0))
+  } else {
+    None
+  }
+}
+
+let SCREEN_KEYS_HELP : String = "home, app_switcher, lock, keyboard, enter, delete, tab, escape, space, up, down, left, right"
+
+fn sim_hid_usage_for_code(code : String) -> Option[Int] {
+  if code == "KeyH" {
+    Some(0x0B)
+  } else if code == "KeyL" {
+    Some(0x0F)
+  } else if code == "KeyK" {
+    Some(0x0E)
+  } else if code == "Enter" {
+    Some(0x28)
+  } else if code == "Backspace" {
+    Some(0x2A)
+  } else if code == "Tab" {
+    Some(0x2B)
+  } else if code == "Escape" {
+    Some(0x29)
+  } else if code == "Space" {
+    Some(0x2C)
+  } else if code == "ArrowRight" {
+    Some(0x4F)
+  } else if code == "ArrowLeft" {
+    Some(0x50)
+  } else if code == "ArrowDown" {
+    Some(0x51)
+  } else if code == "ArrowUp" {
+    Some(0x52)
+  } else {
+    None
+  }
+}
+
+fn sim_typed_char_usage(c : Int) -> Option[(Int, Bool)] {
+  if c == 32 {
+    return Some((0x2C, false))
+  }
+  if c == 10 {
+    return Some((0x28, false))
+  }
+  if c == 9 {
+    return Some((0x2B, false))
+  }
+  if c >= 97 && c <= 122 {
+    return Some((0x04 + (c - 97), false))
+  }
+  if c >= 65 && c <= 90 {
+    return Some((0x04 + (c - 65), true))
+  }
+  if c >= 49 && c <= 57 {
+    return Some((0x1E + (c - 49), false))
+  }
+  if c == 48 {
+    return Some((0x27, false))
+  }
+  // Shifted digits !@#$%^&*()
+  if c == 33 { return Some((0x1E, true)) }
+  if c == 64 { return Some((0x1F, true)) }
+  if c == 35 { return Some((0x20, true)) }
+  if c == 36 { return Some((0x21, true)) }
+  if c == 37 { return Some((0x22, true)) }
+  if c == 94 { return Some((0x23, true)) }
+  if c == 38 { return Some((0x24, true)) }
+  if c == 42 { return Some((0x25, true)) }
+  if c == 40 { return Some((0x26, true)) }
+  if c == 41 { return Some((0x27, true)) }
+  // - = [ ] \
+  if c == 45 { return Some((0x2D, false)) }
+  if c == 61 { return Some((0x2E, false)) }
+  if c == 91 { return Some((0x2F, false)) }
+  if c == 93 { return Some((0x30, false)) }
+  if c == 92 { return Some((0x31, false)) }
+  // _ + { } |
+  if c == 95 { return Some((0x2D, true)) }
+  if c == 43 { return Some((0x2E, true)) }
+  if c == 123 { return Some((0x2F, true)) }
+  if c == 125 { return Some((0x30, true)) }
+  if c == 124 { return Some((0x31, true)) }
+  // ; ' ` , . /
+  if c == 59 { return Some((0x33, false)) }
+  if c == 39 { return Some((0x34, false)) }
+  if c == 96 { return Some((0x35, false)) }
+  if c == 44 { return Some((0x36, false)) }
+  if c == 46 { return Some((0x37, false)) }
+  if c == 47 { return Some((0x38, false)) }
+  // : " ~ < > ?
+  if c == 58 { return Some((0x33, true)) }
+  if c == 34 { return Some((0x34, true)) }
+  if c == 126 { return Some((0x35, true)) }
+  if c == 60 { return Some((0x36, true)) }
+  if c == 62 { return Some((0x37, true)) }
+  if c == 63 { return Some((0x38, true)) }
+  None
+}
+
+/// Convert `type` text into Helper `SimOp` JSON payloads (1:1 with `sim-input.ts:#text`).
+pub fn sim_text_to_helper_ops(text : String) -> Array[json::JsonValue] {
+  if text == "" {
+    return []
+  }
+  let mut all_typed = true
+  let keys : Array[(Int, Bool)] = []
+  let mut i = 0
+  while i < text.length() {
+    let c = text.code_unit_at(i) & 0xFF
+    if c >= 0x80 {
+      all_typed = false
+      break
+    }
+    match sim_typed_char_usage(c) {
+      Some(pair) => keys.push(pair)
+      None => {
+        all_typed = false
+        break
+      }
+    }
+    i = i + 1
+  }
+  if !all_typed {
+    return [
+      json::JsonValue::JObj([
+        json::field("op", json::JsonValue::JStr("paste")),
+        json::field("text", json::JsonValue::JStr(text)),
+      ]),
+    ]
+  }
+  let out : Array[json::JsonValue] = []
+  for pair in keys {
+    let (usage, shift) = pair
+    if shift {
+      out.push(
+        json::JsonValue::JObj([
+          json::field("op", json::JsonValue::JStr("key")),
+          json::field("type", json::JsonValue::JStr("down")),
+          json::field("usage", json::JsonValue::JInt(0xE1L)),
+        ]),
+      )
+    }
+    out.push(
+      json::JsonValue::JObj([
+        json::field("op", json::JsonValue::JStr("key")),
+        json::field("type", json::JsonValue::JStr("down")),
+        json::field("usage", json::JsonValue::JInt(usage.to_int64())),
+      ]),
+    )
+    out.push(
+      json::JsonValue::JObj([
+        json::field("op", json::JsonValue::JStr("key")),
+        json::field("type", json::JsonValue::JStr("up")),
+        json::field("usage", json::JsonValue::JInt(usage.to_int64())),
+      ]),
+    )
+    if shift {
+      out.push(
+        json::JsonValue::JObj([
+          json::field("op", json::JsonValue::JStr("key")),
+          json::field("type", json::JsonValue::JStr("up")),
+          json::field("usage", json::JsonValue::JInt(0xE1L)),
+        ]),
+      )
+    }
+  }
+  out
+}
+
+/// Convert a simulator agent key action into Helper `SimOp` JSON payloads (1:1 with `sim-input.ts:#key`).
+pub fn sim_key_to_helper_ops(name_lower : String) -> Option[Array[json::JsonValue]] {
+  let (code, mods) = match sim_agent_key_spec(name_lower) {
+    Some(s) => s
+    None => return None
+  }
+  // Device shortcuts map directly to `{op: "button", name: ...}` on keydown (nothing on keyup).
+  let meta = (mods & 4) != 0
+  let shift = (mods & 8) != 0
+  let ctrl = (mods & 2) != 0
+  let alt = (mods & 1) != 0
+  if meta && !alt {
+    let btn = if ctrl {
+      if shift && code == "KeyH" { "app_switcher" } else { "" }
+    } else if shift && code == "KeyH" {
+      "home"
+    } else if !shift && code == "KeyL" {
+      "lock"
+    } else if !shift && code == "KeyK" {
+      "keyboard"
+    } else {
+      ""
+    }
+    if btn != "" {
+      return Some([
+        json::JsonValue::JObj([
+          json::field("op", json::JsonValue::JStr("button")),
+          json::field("name", json::JsonValue::JStr(btn)),
+        ]),
+      ])
+    }
+  }
+  let usage = match sim_hid_usage_for_code(code) {
+    Some(u) => u
+    None => return Some([])
+  }
+  Some([
+    json::JsonValue::JObj([
+      json::field("op", json::JsonValue::JStr("key")),
+      json::field("type", json::JsonValue::JStr("down")),
+      json::field("usage", json::JsonValue::JInt(usage.to_int64())),
+    ]),
+    json::JsonValue::JObj([
+      json::field("op", json::JsonValue::JStr("key")),
+      json::field("type", json::JsonValue::JStr("up")),
+      json::field("usage", json::JsonValue::JInt(usage.to_int64())),
+    ]),
+  ])
+}
+
+/// Encode a `HelperView` binary message (`[kind:1][len:4 BE][payload]`).
+pub fn sd_encode_helper_message(kind : Int, payload : Bytes) -> Bytes {
+  let len = payload.length()
+  let sb = StringBuilder::new()
+  sb.write_byte((kind & 0xFF).to_byte())
+  sb.write_byte(((len >> 24) & 0xFF).to_byte())
+  sb.write_byte(((len >> 16) & 0xFF).to_byte())
+  sb.write_byte(((len >> 8) & 0xFF).to_byte())
+  sb.write_byte((len & 0xFF).to_byte())
+  if len > 0 {
+    sb.write_bytes(payload)
+  }
+  sb.to_string().to_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Per-instance `screen` & `screen_links` state + testable backend hooks.
+
+pub struct BootedSimulator {
+  pub target : String // "simulator:<UDID>"
+  pub udid : String
+  pub title : String
+  pub instance : String
+  pub boot : String
+  pub width : Int
+  pub height : Int
+  pub held : Bool
+}
+
+struct ScreenLease {
+  id : String
+  epoch : Int64
+  owner_id : Int64
+  owner_conn_gen : Int64
+  target : String
+  udid : String
+  instance : String
+  boot : String
+  until_ms : Int64
+  expire_mono_ms : Int64
+  mut observation : Int
+  mut shot_width : Int
+  mut shot_height : Int
+  mut view_handle : Int64
+  mut view_open : Bool
+  mut daemon_lease : Option[DaemonLease]
+  mut daemon_sock : String
+}
+
+struct ScreenInternalState {
+  mut epoch_seq : Int64
+  mut catalog : Option[ScreenCatalog]
+  mut devices : ImmArray[BootedSimulator]
+  leases : Array[ScreenLease]
+  mut refcount : Int
+  mut sweeper_running : Bool
+  mut sweeper_thread : Option[thread::Thread]
+}
+
+struct SharedScreenEntry {
+  station_key : String
+  sweeper_stop : AtomicInt
+  turn_lock : Mutex[Unit]
+  state : Mutex[ScreenInternalState]
+}
+
+struct SharedScreenHub {
+  entries : Mutex[Map[String, SharedScreenEntry]]
+  next_owner_id : AtomicInt
+}
+
+let DEFAULT_SCREEN_HUB : SharedScreenHub = SharedScreenHub::{
+  entries: Mutex::new(Map::new()),
+  next_owner_id: AtomicInt::new(1),
+}
+
+fn sd_shared_entry_new(station_key : String) -> SharedScreenEntry {
+  let empty_devs : Array[BootedSimulator] = []
+  SharedScreenEntry::{
+    station_key: station_key,
+    sweeper_stop: AtomicInt::new(0),
+    turn_lock: Mutex::new(()),
+    state: Mutex::new(
+      ScreenInternalState::{
+        epoch_seq: 0L,
+        catalog: None,
+        devices: empty_devs.to_imm(),
+        leases: [],
+        refcount: 1,
+        sweeper_running: false,
+        sweeper_thread: None,
+      },
+    ),
+  }
+}
+
+fn sd_hub_acquire(station_key : String) -> (Int64, SharedScreenEntry) {
+  let oid = DEFAULT_SCREEN_HUB.next_owner_id.fetch_add(1).to_int64()
+  let trimmed = js_unicode_trim(station_key)
+  if trimmed == "" {
+    return (oid, sd_shared_entry_new(""))
+  }
+  let entry = DEFAULT_SCREEN_HUB.entries.with_lock(fn(m) {
+    match m.get(trimmed) {
+      Some(existing) => {
+        existing.state.with_lock(fn(st) { st.refcount = st.refcount + 1 })
+        existing
+      }
+      None => {
+        let created = sd_shared_entry_new(trimmed)
+        m.set(trimmed, created)
+        created
+      }
+    }
+  })
+  (oid, entry)
+}
+
+/// Station-shared (when `station_key != ""`) or isolated state handle for `screen_links` and `screen`.
+/// Each connector instance owns its own `owner_id`, `cancel_epoch`, `conn_gen`, and `closed` flag while
+/// sharing device lease arbitration across workspaces of the same station.
+pub struct ScreenDeviceState {
+  owner_id : Int64
+  station_key : String
+  runtime_path : String
+  stop : AtomicInt
+  closed : AtomicInt
+  released : AtomicInt
+  cancel_epoch : AtomicInt
+  active_conn_gen : AtomicInt
+  entry : SharedScreenEntry
+  turn_lock : Mutex[Unit]
+  state : Mutex[ScreenInternalState]
+  image_store : ScreenImageStore
+  desktop_control : DesktopControlHandle
+}
+
+pub fn screen_device_state_for_station(
+  stop : AtomicInt,
+  desktop_control : DesktopControlHandle,
+  station_key : String,
+  runtime_path : String,
+) -> ScreenDeviceState {
+  let (oid, entry) = sd_hub_acquire(station_key)
+  let store = match sd_shared_image_store_acquire(runtime_path) {
+    Some(s) => s
+    None => screen_image_store_new()
+  }
+  ScreenDeviceState::{
+    owner_id: oid,
+    station_key: js_unicode_trim(station_key),
+    runtime_path: js_unicode_trim(runtime_path),
+    stop: stop,
+    closed: AtomicInt::new(0),
+    released: AtomicInt::new(0),
+    cancel_epoch: AtomicInt::new(0),
+    active_conn_gen: AtomicInt::new(0),
+    entry: entry,
+    turn_lock: entry.turn_lock,
+    state: entry.state,
+    image_store: store,
+    desktop_control: desktop_control,
+  }
+}
+
+pub fn screen_device_state_new(
+  stop : AtomicInt,
+  desktop_control : DesktopControlHandle,
+) -> ScreenDeviceState {
+  screen_device_state_for_station(stop, desktop_control, "", "")
+}
+
+pub fn ScreenDeviceState::set_catalog(self : ScreenDeviceState, cat : Option[ScreenCatalog]) -> Unit {
+  self.state.with_lock(fn(st) { st.catalog = cat })
+}
+
+pub fn ScreenDeviceState::snapshot_catalog(self : ScreenDeviceState) -> Option[ScreenCatalog] {
+  self.state.with_lock(fn(st) { st.catalog })
+}
+
+pub fn ScreenDeviceState::active_lease_count(self : ScreenDeviceState) -> Int {
+  self.state.with_lock(fn(st) { st.leases.length() })
+}
+
+pub fn ScreenDeviceState::sweep_images_at_start(self : ScreenDeviceState, w : World, runtime_path : String) -> Unit {
+  let rt = if js_unicode_trim(runtime_path) != "" { runtime_path } else { self.runtime_path }
+  sweep_screen_images_at_start(w, rt)
+}
+
+pub fn ScreenDeviceState::begin_connection(self : ScreenDeviceState, conn_gen : Int64) -> Unit {
+  if self.closed.load() == 0 {
+    self.active_conn_gen.store(conn_gen.to_int())
+  }
+}
+
+fn sd_close_view_handle(h : Int64) -> Unit {
+  if h > 0L {
+    lc_ipc_shutdown_handle(h)
+    lc_ipc_close_handle(h)
+  }
+}
+
+fn sd_release_daemon_lease(w : World, dl : Option[DaemonLease], sock : String) -> Unit {
+  match dl {
+    Some(lease) => lease.release_if_last(w, false, sock)
+    None => ()
+  }
+}
+
+fn sd_drop_owned_leases(self : ScreenDeviceState, w : World) -> Unit {
+  let dropped : ImmArray[(Int64, Option[DaemonLease], String)] = self.state.with_lock(fn(st) {
+    let out : Array[(Int64, Option[DaemonLease], String)] = []
+    let mut i = 0
+    while i < st.leases.length() {
+      if st.leases[i].owner_id == self.owner_id {
+        let removed = st.leases.remove(i)
+        out.push((removed.view_handle, removed.daemon_lease, removed.daemon_sock))
+      } else {
+        i = i + 1
+      }
+    }
+    out.to_imm()
+  })
+  for item in dropped {
+    sd_close_view_handle(item.0)
+    sd_release_daemon_lease(w, item.1, item.2)
+  }
+}
+
+/// Cancel in-flight commands and release ONLY this connection's leases on WebSocket disconnect.
+pub fn ScreenDeviceState::end_connection(self : ScreenDeviceState, w : World) -> Unit {
+  let _ = self.cancel_epoch.fetch_add(1)
+  sd_drop_owned_leases(self, w)
+}
+
+/// Cancel all in-flight simulator commands and drop ONLY this instance's active leases on
+/// `device_access` downgrade without permanently closing the instance.
+pub fn ScreenDeviceState::abort_for_downgrade(self : ScreenDeviceState, w : World) -> Unit {
+  let _ = self.cancel_epoch.fetch_add(1)
+  sd_drop_owned_leases(self, w)
+}
+
+/// Permanently close this instance's screen state on connector shutdown (non-blocking),
+/// releasing ONLY this instance's leases and stopping shared background sweepers only when
+/// the last workspace on this station exits.
+pub fn ScreenDeviceState::shutdown(self : ScreenDeviceState, w : World) -> Unit {
+  self.closed.store(1)
+  let _ = self.cancel_epoch.fetch_add(1)
+  sd_drop_owned_leases(self, w)
+  if self.released.fetch_add(1) != 0 {
+    return
+  }
+  if self.runtime_path != "" {
+    release_shared_image_store(self.runtime_path)
+  }
+  let (is_last, th_opt) = if self.station_key != "" {
+    DEFAULT_SCREEN_HUB.entries.with_lock(fn(m) {
+      self.state.with_lock(fn(st) {
+        if st.refcount > 0 {
+          st.refcount = st.refcount - 1
+        }
+        if st.refcount <= 0 {
+          let _ = m.remove(self.station_key)
+          self.entry.sweeper_stop.store(1)
+          let th = st.sweeper_thread
+          st.sweeper_thread = None
+          st.sweeper_running = false
+          (true, th)
+        } else {
+          (false, None)
+        }
+      })
+    })
+  } else {
+    self.state.with_lock(fn(st) {
+      st.refcount = 0
+      self.entry.sweeper_stop.store(1)
+      let th = st.sweeper_thread
+      st.sweeper_thread = None
+      st.sweeper_running = false
+      (true, th)
+    })
+  }
+  if is_last {
+    match th_opt {
+      Some(th) => th.join()
+      None => ()
+    }
+  }
+}
+
+fn sd_arm_lease_expiry_sweeper(w : World, entry : SharedScreenEntry) -> Unit {
+  if entry.sweeper_stop.load() != 0 {
+    return
+  }
+  let (need_spawn, stale_th) = entry.state.with_lock(fn(st) {
+    if st.sweeper_running {
+      (false, None)
+    } else {
+      let prev = st.sweeper_thread
+      st.sweeper_thread = None
+      st.sweeper_running = true
+      (true, prev)
+    }
+  })
+  match stale_th {
+    Some(t) => t.join()
+    None => ()
+  }
+  if !need_spawn {
+    return
+  }
+  let w_bg = w
+  let e_bg = entry
+  let job = fn() {
+    while e_bg.sweeper_stop.load() == 0 {
+      let now_mono = proc::monotonic_ms(w_bg)
+      let (has_expired, next_wait_ms, any_live) = e_bg.state.with_lock(fn(st) {
+        let mut exp_found = false
+        let mut soonest = 0L
+        let mut live_cnt = 0
+        for l in st.leases {
+          let em = l.expire_mono_ms
+          if em > 0L {
+            if em <= now_mono {
+              exp_found = true
+            } else {
+              live_cnt = live_cnt + 1
+              let rem = em - now_mono
+              if soonest == 0L || rem < soonest {
+                soonest = rem
+              }
+            }
+          }
+        }
+        if !exp_found && live_cnt == 0 {
+          st.sweeper_running = false
+        }
+        (exp_found, soonest, exp_found || live_cnt > 0)
+      })
+      if has_expired {
+        // Serialize expiry teardown behind any active gesture on `turn_lock`
+        // (1:1 with Node `simulator-agent.ts:190`) so an active swipe lifts the
+        // finger on the original view and returns `screen_lease_expired` before close.
+        let still_live = e_bg.turn_lock.with_lock(fn(_) {
+          let now_turn = proc::monotonic_ms(w_bg)
+          let (expired, rem_live) = e_bg.state.with_lock(fn(st) {
+            let exp_out : Array[(Int64, Option[DaemonLease], String)] = []
+            let mut live_cnt = 0
+            let mut i = 0
+            while i < st.leases.length() {
+              let em = st.leases[i].expire_mono_ms
+              if em > 0L {
+                if em <= now_turn {
+                  let removed = st.leases.remove(i)
+                  exp_out.push((removed.view_handle, removed.daemon_lease, removed.daemon_sock))
+                  continue
+                } else {
+                  live_cnt = live_cnt + 1
+                }
+              }
+              i = i + 1
+            }
+            if live_cnt == 0 {
+              st.sweeper_running = false
+            }
+            (exp_out.to_imm(), live_cnt > 0)
+          })
+          for item in expired {
+            sd_close_view_handle(item.0)
+            sd_release_daemon_lease(w_bg, item.1, item.2)
+          }
+          rem_live
+        })
+        if !still_live {
+          break
+        }
+        continue
+      }
+      if !any_live {
+        break
+      }
+      let slice = if next_wait_ms > 50L { 50 } else if next_wait_ms < 1L { 1 } else { next_wait_ms.to_int() }
+      let _ = os::wait_terminated(w_bg, slice)
+    }
+    e_bg.state.with_lock(fn(st) { st.sweeper_running = false })
+  }
+  match thread::start(move job) {
+    Ok(th) => {
+      let should_join = entry.state.with_lock(fn(st) {
+        if entry.sweeper_stop.load() != 0 {
+          st.sweeper_running = false
+          true
+        } else {
+          st.sweeper_thread = Some(th)
+          false
+        }
+      })
+      if should_join {
+        th.join()
+      }
+    }
+    Err(_) => entry.state.with_lock(fn(st) { st.sweeper_running = false })
+  }
+}
+
+/// Injectable backend for deterministic unit tests and live macOS `simctl` + Helper IPC.
+pub struct ScreenBackend {
+  pub here : Bool
+  pub now_ms : () -> Int64
+  pub sleep_ms : (Int64) -> Bool
+  pub refresh_devices : () -> Result[Array[BootedSimulator], String]
+  pub check_current : (BootedSimulator) -> Bool
+  pub capture_png : (BootedSimulator) -> Result[Bytes, String]
+  pub store_image : Option[(Bytes, Int, Int) -> Result[json::JsonValue, String]]
+  pub send_input_ops : (BootedSimulator, Array[json::JsonValue]) -> Result[Unit, String]
+  pub close_view : (String) -> Unit
+}
+
+fn screen_failure(code : String, msg : String) -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("ok", json::JsonValue::JBool(false)),
+    json::field("error_code", json::JsonValue::JStr(code)),
+    json::field("error", json::JsonValue::JStr(msg)),
+  ])
+}
+
+fn sd_validate_coord(v : Option[json::JsonValue], name : String) -> Result[Double, String] {
+  match v {
+    Some(jv) => {
+      match sd_strict_finite_number(jv) {
+        Some(n) if n >= 0.0 && n <= SCREEN_COORD_MOST => Ok(n)
+        _ => Err(name + ": pixels of the latest screenshot")
+      }
+    }
+    None => Err(name + ": pixels of the latest screenshot")
+  }
+}
+
+fn sd_validate_pair(v : Option[json::JsonValue], name : String) -> Result[Option[(Double, Double)], String] {
+  match v {
+    Some(json::JsonValue::JArr(items)) if items.length() == 2 => {
+      let x = sd_validate_coord(Some(items[0]), name + "[0]")?
+      let y = sd_validate_coord(Some(items[1]), name + "[1]")?
+      Ok(Some((x, y)))
+    }
+    _ => Ok(None)
+  }
+}
+
+fn sd_find_device_by_target(devices : ImmArray[BootedSimulator], target : String) -> Option[BootedSimulator] {
+  if !target.starts_with("simulator:") {
+    return None
+  }
+  let want_udid = ascii_upper(target.slice(10, target.length()))
+  for d in devices {
+    if ascii_upper(d.udid) == want_udid {
+      return Some(d)
+    }
+  }
+  None
+}
+
+/// Drop matching lease while holding `state.state`, returning `(view_handle, closed_view_target, daemon_lease, daemon_sock)`.
+fn sd_drop_lease_locked(
+  st : ScreenInternalState,
+  target : String,
+  lease_id : String,
+) -> (Int64, String, Option[DaemonLease], String) {
+  let mut i = 0
+  while i < st.leases.length() {
+    if st.leases[i].target == target && (lease_id == "" || st.leases[i].id == lease_id) {
+      let removed = st.leases.remove(i)
+      let closed_target = if removed.view_open { removed.target } else { "" }
+      return (removed.view_handle, closed_target, removed.daemon_lease, removed.daemon_sock)
+    }
+    i = i + 1
+  }
+  (0L, "", None, "")
+}
+
+fn sd_prune_stale_leases(
+  w : World,
+  state : ScreenDeviceState,
+  devices : ImmArray[BootedSimulator],
+  close_view : (String) -> Unit,
+) -> Unit {
+  let (handles, targets) = state.state.with_lock(fn(st) {
+    let h_out : Array[(Int64, Option[DaemonLease], String)] = []
+    let t_out : Array[String] = []
+    let mut i = 0
+    while i < st.leases.length() {
+      let lease = st.leases[i]
+      let mut alive = false
+      for d in devices {
+        if d.target == lease.target && d.instance == lease.instance {
+          alive = true
+          break
+        }
+      }
+      if !alive {
+        let removed = st.leases.remove(i)
+        if removed.view_open {
+          t_out.push(removed.target)
+        }
+        if removed.view_handle > 0L || removed.daemon_lease is Some(_) {
+          h_out.push((removed.view_handle, removed.daemon_lease, removed.daemon_sock))
+        }
+      } else {
+        i = i + 1
+      }
+    }
+    (h_out.to_imm(), t_out.to_imm())
+  })
+  for t in targets {
+    close_view(t)
+  }
+  for item in handles {
+    sd_close_view_handle(item.0)
+    sd_release_daemon_lease(w, item.1, item.2)
+  }
+}
+
+fn sd_sweep_expired_leases(
+  w : World,
+  state : ScreenDeviceState,
+  now_ms : Int64,
+  close_view : (String) -> Unit,
+) -> Unit {
+  let now_mono = proc::monotonic_ms(w)
+  let has_expired = state.state.with_lock(fn(st) {
+    for l in st.leases {
+      if l.until_ms <= now_ms || (l.expire_mono_ms > 0L && now_mono >= l.expire_mono_ms) {
+        return true
+      }
+    }
+    false
+  })
+  if !has_expired {
+    return
+  }
+  state.turn_lock.with_lock(fn(_) {
+    let now_m2 = proc::monotonic_ms(w)
+    let (handles, targets) = state.state.with_lock(fn(st) {
+      let h_out : Array[(Int64, Option[DaemonLease], String)] = []
+      let t_out : Array[String] = []
+      let mut i = 0
+      while i < st.leases.length() {
+        if st.leases[i].until_ms <= now_ms || (st.leases[i].expire_mono_ms > 0L && now_m2 >= st.leases[i].expire_mono_ms) {
+          let removed = st.leases.remove(i)
+          if removed.view_open {
+            t_out.push(removed.target)
+          }
+          if removed.view_handle > 0L || removed.daemon_lease is Some(_) {
+            h_out.push((removed.view_handle, removed.daemon_lease, removed.daemon_sock))
+          }
+        } else {
+          i = i + 1
+        }
+      }
+      (h_out.to_imm(), t_out.to_imm())
+    })
+    for t in targets {
+      close_view(t)
+    }
+    for item in handles {
+      sd_close_view_handle(item.0)
+      sd_release_daemon_lease(w, item.1, item.2)
+    }
+  })
+}
+
+fn sd_check_lease_inner(
+  w : World,
+  state : ScreenDeviceState,
+  backend : ScreenBackend,
+  target : String,
+  lease_id : String,
+  stop : AtomicInt,
+  start_epoch : Int,
+  drop_on_fail : Bool,
+) -> Result[BootedSimulator, (String, String)] {
+  let now = (backend.now_ms)()
+  let (drop_handle, drop_target, drop_dl, drop_sock, res) = state.state.with_lock(fn(st) {
+    let mut found : Option[ScreenLease] = None
+    for l in st.leases {
+      if l.target == target && l.id == lease_id {
+        found = Some(l)
+        break
+      }
+    }
+    let lease = match found {
+      Some(l) => l
+      None => return (0L, "", None, "", Err(("screen_lease_unknown", "no such lease: start one")))
+    }
+    if state.closed.load() != 0 || stop.load() != 0 || state.cancel_epoch.load() != start_epoch {
+      if drop_on_fail {
+        let (dh, dt, dl, ds) = sd_drop_lease_locked(st, target, lease_id)
+        return (dh, dt, dl, ds, Err(("screen_environment_unavailable", "the station is stopping")))
+      }
+      return (0L, "", None, "", Err(("screen_environment_unavailable", "the station is stopping")))
+    }
+    if lease.until_ms <= now || (lease.expire_mono_ms > 0L && proc::monotonic_ms(w) >= lease.expire_mono_ms) {
+      if drop_on_fail {
+        let (dh, dt, dl, ds) = sd_drop_lease_locked(st, target, lease_id)
+        return (dh, dt, dl, ds, Err(("screen_lease_expired", "the lease's time is up: start again")))
+      }
+      return (0L, "", None, "", Err(("screen_lease_expired", "the lease's time is up: start again")))
+    }
+    match sd_find_device_by_target(st.devices, target) {
+      Some(src) if src.instance == lease.instance => (0L, "", None, "", Ok(src))
+      _ => {
+        if drop_on_fail {
+          let (dh, dt, dl, ds) = sd_drop_lease_locked(st, target, lease_id)
+          (dh, dt, dl, ds, Err(("screen_target_replaced", "that simulator is no longer running")))
+        } else {
+          (0L, "", None, "", Err(("screen_target_replaced", "that simulator is no longer running")))
+        }
+      }
+    }
+  })
+  if drop_target != "" {
+    (backend.close_view)(drop_target)
+  }
+  sd_close_view_handle(drop_handle)
+  sd_release_daemon_lease(w, drop_dl, drop_sock)
+  res
+}
+
+fn sd_check_lease(
+  w : World,
+  state : ScreenDeviceState,
+  backend : ScreenBackend,
+  target : String,
+  lease_id : String,
+  stop : AtomicInt,
+  start_epoch : Int,
+) -> Result[BootedSimulator, (String, String)] {
+  sd_check_lease_inner(w, state, backend, target, lease_id, stop, start_epoch, true)
+}
+
+fn sd_drop_lease_now(
+  w : World,
+  state : ScreenDeviceState,
+  backend : ScreenBackend,
+  target : String,
+  lease_id : String,
+) -> Unit {
+  let (dh, dt, dl, ds) = state.state.with_lock(fn(st) { sd_drop_lease_locked(st, target, lease_id) })
+  if dt != "" {
+    (backend.close_view)(dt)
+  }
+  sd_close_view_handle(dh)
+  sd_release_daemon_lease(w, dl, ds)
+}
+
+fn sd_point_share(
+  shot_w : Int,
+  shot_h : Int,
+  src_w : Int,
+  src_h : Int,
+  x : Double,
+  y : Double,
+) -> Result[(Double, Double), (String, String)] {
+  let w = if shot_w > 0 && shot_h > 0 { shot_w } else { src_w }
+  let h = if shot_w > 0 && shot_h > 0 { shot_h } else { src_h }
+  if !(w > 0 && h > 0) {
+    return Err(("screen_observe_first", "observe first: actions are in the pixels of the latest screenshot"))
+  }
+  if x > w.to_double() || y > h.to_double() {
+    return Err(("screen_bad_args", "x, y: within the latest screenshot (" + w.to_string() + "×" + h.to_string() + ")"))
+  }
+  Ok((x / w.to_double(), y / h.to_double()))
+}
+
+fn sd_touch_op(kind : String, x : Double, y : Double) -> json::JsonValue {
+  let cx = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+  let cy = if y < 0.0 { 0.0 } else if y > 1.0 { 1.0 } else { y }
+  let fields : Array[json::JsonField] = [
+    json::field("op", json::JsonValue::JStr("touch")),
+    json::field("type", json::JsonValue::JStr(kind)),
+    json::field("x", json::JsonValue::JFloat(cx)),
+    json::field("y", json::JsonValue::JFloat(cy)),
+  ]
+  if kind == "begin" {
+    if cy >= 0.97 {
+      fields.push(json::field("edge", json::JsonValue::JInt(3L)))
+    } else if cy <= 0.02 {
+      fields.push(json::field("edge", json::JsonValue::JInt(2L)))
+    }
+  }
+  json::JsonValue::JObj(fields)
+}
+
+fn execute_screen_with_backend_internal(
+  w : World,
+  device_mode : Bool,
+  state : ScreenDeviceState,
+  stop : AtomicInt,
+  conn_gen : Int64,
+  live_expiry : Bool,
+  params : json::JsonValue,
+  backend : ScreenBackend,
+) -> Result[json::JsonValue, String] {
+  if !device_mode || !backend.here {
+    return Err("this computer offers no simulators")
+  }
+  let start_epoch = state.cancel_epoch.load()
+  let action = match sd_strict_string_field(params, "action") {
+    Some(s) => s
+    None => ""
+  }
+  let is_stale_gen = conn_gen > 0L && state.active_conn_gen.load().to_int64() != conn_gen
+  let is_closed = state.closed.load() != 0 || stop.load() != 0 || is_stale_gen
+  if is_closed {
+    return Ok(screen_failure("screen_environment_unavailable", "the station is stopping"))
+  }
+
+  if action == "status" {
+    match (backend.refresh_devices)() {
+      Ok(devs) => {
+        let imm_devs = devs.to_imm()
+        state.state.with_lock(fn(st) { st.devices = imm_devs })
+        sd_prune_stale_leases(w, state, imm_devs, backend.close_view)
+      }
+      Err(_) => ()
+    }
+    sd_sweep_expired_leases(w, state, (backend.now_ms)(), backend.close_view)
+    let out_arr = state.state.with_lock(fn(st) {
+      let arr : Array[json::JsonValue] = []
+      for d in st.devices {
+        if d.instance == "" {
+          continue
+        }
+        let mut leased = false
+        for l in st.leases {
+          if l.target == d.target {
+            leased = true
+            break
+          }
+        }
+        arr.push(
+          json::JsonValue::JObj([
+            json::field("target", json::JsonValue::JStr(d.target)),
+            json::field("title", json::JsonValue::JStr(d.title)),
+            json::field("kind", json::JsonValue::JStr("simulator")),
+            json::field("instance", json::JsonValue::JStr(d.instance)),
+            json::field("width", json::JsonValue::JInt(d.width.to_int64())),
+            json::field("height", json::JsonValue::JInt(d.height.to_int64())),
+            json::field("leased", json::JsonValue::JBool(leased)),
+            json::field("held_by_person", json::JsonValue::JBool(d.held)),
+          ]),
+        )
+      }
+      arr
+    })
+    return Ok(
+      json::JsonValue::JObj([
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("devices", json::JsonValue::JArr(out_arr)),
+      ]),
+    )
+  }
+
+  if action == "start" {
+    match (backend.refresh_devices)() {
+      Ok(devs) => {
+        let imm_devs = devs.to_imm()
+        state.state.with_lock(fn(st) { st.devices = imm_devs })
+        sd_prune_stale_leases(w, state, imm_devs, backend.close_view)
+      }
+      Err(e) => return Ok(screen_failure("screen_action_failed", e))
+    }
+    let target = match sd_strict_string_field(params, "target") {
+      Some(s) => s
+      None => ""
+    }
+    return state.turn_lock.with_lock(fn(_) {
+      let now = (backend.now_ms)()
+      let closed_now = state.closed.load() != 0 ||
+      stop.load() != 0 ||
+      state.cancel_epoch.load() != start_epoch ||
+      (conn_gen > 0L && state.active_conn_gen.load().to_int64() != conn_gen)
+      if closed_now {
+        return Ok(screen_failure("screen_environment_unavailable", "the station is stopping"))
+      }
+      let src_opt = state.state.with_lock(fn(st) { sd_find_device_by_target(st.devices, target) })
+      let src = match src_opt {
+        Some(d) if d.instance != "" => d
+        _ => {
+          let label = if target != "" { target } else { "(none)" }
+          return Ok(screen_failure("screen_target_unknown", "no booted simulator " + label + " here: status lists them"))
+        }
+      }
+      match sd_strict_string_field(params, "instance") {
+        Some(inst) if inst != src.instance => {
+          return Ok(
+            screen_failure(
+              "screen_target_replaced",
+              "that simulator is no longer running: it booted again or shut down",
+            ),
+          )
+        }
+        _ => ()
+      }
+      if !sd_strict_bool_field(params, "consent") {
+        return Ok(
+          json::JsonValue::JObj([
+            json::field("ok", json::JsonValue::JBool(false)),
+            json::field("error_code", json::JsonValue::JStr("screen_consent_required")),
+            json::field("error", json::JsonValue::JStr("the computer's owner allows this chat first")),
+            json::field("title", json::JsonValue::JStr(src.title)),
+            json::field("target", json::JsonValue::JStr(src.target)),
+            json::field("instance", json::JsonValue::JStr(src.instance)),
+          ]),
+        )
+      }
+      let (lease_conflict, drop_h, drop_t, drop_dl, drop_sock) = state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == src.target {
+            if l.until_ms > now {
+              return (true, 0L, "", None, "")
+            }
+            let (dh, dt, dl, ds) = sd_drop_lease_locked(st, src.target, l.id)
+            return (false, dh, dt, dl, ds)
+          }
+        }
+        (false, 0L, "", None, "")
+      })
+      if drop_t != "" {
+        (backend.close_view)(drop_t)
+      }
+      sd_close_view_handle(drop_h)
+      sd_release_daemon_lease(w, drop_dl, drop_sock)
+      if lease_conflict {
+        return Ok(screen_failure("screen_leased", "another agent uses this simulator now"))
+      }
+      if !(backend.check_current)(src) {
+        return Ok(
+          screen_failure(
+            "screen_target_replaced",
+            "that simulator is no longer running: it booted again or shut down",
+          ),
+        )
+      }
+      let still_ok = state.state.with_lock(fn(st) {
+        if state.closed.load() != 0 {
+          return 1
+        }
+        match sd_find_device_by_target(st.devices, target) {
+          Some(d) if d.instance == src.instance => 0
+          _ => 2
+        }
+      })
+      if still_ok == 1 ||
+      stop.load() != 0 ||
+      state.cancel_epoch.load() != start_epoch ||
+      (conn_gen > 0L && state.active_conn_gen.load().to_int64() != conn_gen) {
+        return Ok(screen_failure("screen_environment_unavailable", "the station is stopping"))
+      }
+      if still_ok == 2 {
+        return Ok(
+          screen_failure(
+            "screen_target_replaced",
+            "that simulator is no longer running: it booted again or shut down",
+          ),
+        )
+      }
+      let lease_secs = match json_get_field(params, "lease_seconds") {
+        None => SCREEN_LEASE_DEFAULT_S
+        Some(v) =>
+        match sd_coerce_js_number(v) {
+          Some(d) => {
+            let rounded = js_round_to_i64(d)
+            if rounded < SCREEN_LEASE_LEAST_S.to_int64() {
+              SCREEN_LEASE_LEAST_S
+            } else if rounded > SCREEN_LEASE_MOST_S.to_int64() {
+              SCREEN_LEASE_MOST_S
+            } else {
+              rounded.to_int()
+            }
+          }
+          None => SCREEN_LEASE_DEFAULT_S
+        }
+      }
+      let now2 = (backend.now_ms)()
+      let until_ms = now2 + lease_secs.to_int64() * 1000L
+      let exp_mono = if live_expiry { proc::monotonic_ms(w) + lease_secs.to_int64() * 1000L } else { 0L }
+      let lease_id = match rand::random_hex(w, 12) {
+        Ok(h) => h
+        Err(_) => crypto::sha256_hex((src.target + ":" + now2.to_string()).to_bytes()).slice(0, 24)
+      }
+      let epoch_res : Result[Int64, String] = state.state.with_lock(fn(st) {
+        if st.leases.length() >= SCREEN_MAX_LEASES {
+          return Err("too many active simulator leases")
+        }
+        st.epoch_seq = st.epoch_seq + 1L
+        let ep = st.epoch_seq
+        st.leases.push(
+          ScreenLease::{
+            id: lease_id,
+            epoch: ep,
+            owner_id: state.owner_id,
+            owner_conn_gen: conn_gen,
+            target: src.target,
+            udid: src.udid,
+            instance: src.instance,
+            boot: src.boot,
+            until_ms: until_ms,
+            expire_mono_ms: exp_mono,
+            observation: 0,
+            shot_width: 0,
+            shot_height: 0,
+            view_handle: 0L,
+            view_open: false,
+            daemon_lease: None,
+            daemon_sock: "",
+          },
+        )
+        Ok(ep)
+      })
+      let epoch = match epoch_res {
+        Ok(ep) => ep
+        Err(e) => return Ok(screen_failure("screen_action_failed", e))
+      }
+      if live_expiry {
+        sd_arm_lease_expiry_sweeper(w, state.entry)
+      }
+      Ok(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("lease_id", json::JsonValue::JStr(lease_id)),
+          json::field("lease_epoch", json::JsonValue::JInt(epoch)),
+          json::field("expires_at", json::JsonValue::JInt(floor_div_1000(until_ms))),
+          json::field("target", json::JsonValue::JStr(src.target)),
+          json::field("instance", json::JsonValue::JStr(src.instance)),
+          json::field("kind", json::JsonValue::JStr("simulator")),
+          json::field("title", json::JsonValue::JStr(src.title)),
+          json::field("width", json::JsonValue::JInt(src.width.to_int64())),
+          json::field("height", json::JsonValue::JInt(src.height.to_int64())),
+        ]),
+      )
+    })
+  }
+
+  // All remaining actions require a valid active lease.
+  let lease_id_str = match sd_strict_string_field(params, "lease_id") {
+    Some(s) => s
+    None => ""
+  }
+  let lookup = state.state.with_lock(fn(st) {
+    for l in st.leases {
+      if l.id == lease_id_str {
+        return Some((l.target, l.epoch))
+      }
+    }
+    None
+  })
+  let (lease_target, lease_epoch) = match lookup {
+    Some(pair) => pair
+    None => return Ok(screen_failure("screen_lease_unknown", "no such lease: start one"))
+  }
+  match json_get_field(params, "lease_epoch") {
+    Some(v) => {
+      let matches = match v {
+        json::JsonValue::JInt(n) => n == lease_epoch
+        json::JsonValue::JFloat(d) => sd_is_finite_double(d) && d == lease_epoch.to_double()
+        _ => false
+      }
+      if !matches {
+        return Ok(screen_failure("screen_lease_stale", "that lease was replaced: start again"))
+      }
+    }
+    None => ()
+  }
+
+  state.turn_lock.with_lock(fn(_) {
+    if action == "end" {
+      let (existed, drop_h, drop_t, drop_dl, drop_sock) = state.state.with_lock(fn(st) {
+        let mut has = false
+        for l in st.leases {
+          if l.target == lease_target && l.id == lease_id_str {
+            has = true
+            break
+          }
+        }
+        if has {
+          let (dh, dt, dl, ds) = sd_drop_lease_locked(st, lease_target, lease_id_str)
+          (true, dh, dt, dl, ds)
+        } else {
+          (false, 0L, "", None, "")
+        }
+      })
+      if drop_t != "" {
+        (backend.close_view)(drop_t)
+      }
+      sd_close_view_handle(drop_h)
+      sd_release_daemon_lease(w, drop_dl, drop_sock)
+      if !existed {
+        return Ok(screen_failure("screen_lease_unknown", "no such lease: start one"))
+      }
+      return Ok(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("ended", json::JsonValue::JBool(true)),
+        ]),
+      )
+    }
+
+    let src = match sd_check_lease(w, state, backend, lease_target, lease_id_str, stop, start_epoch) {
+      Ok(s) => s
+      Err((code, msg)) => return Ok(screen_failure(code, msg))
+    }
+
+    if action == "observe" {
+      let store_fn = match backend.store_image {
+        Some(f) => f
+        None => return Ok(screen_failure("screen_environment_unavailable", "screenshots cannot be kept on this computer"))
+      }
+      let png = match (backend.capture_png)(src) {
+        Ok(b) => b
+        Err(e) => return Ok(screen_failure("screen_action_failed", e))
+      }
+      let (pw, ph) = match parse_png_size(png) {
+        Some(sz) => sz
+        None => return Ok(screen_failure("screen_action_failed", "the simulator gave no screenshot"))
+      }
+      match sd_check_lease(w, state, backend, lease_target, lease_id_str, stop, start_epoch) {
+        Ok(_) => ()
+        Err((code, msg)) => return Ok(screen_failure(code, msg))
+      }
+      let stored = match store_fn(png, pw, ph) {
+        Ok(v) => v
+        Err(e) => return Ok(screen_failure("screen_action_failed", e))
+      }
+      match json_get_field(stored, "ok") {
+        Some(json::JsonValue::JBool(false)) => {
+          let err_s = match sd_strict_string_field(stored, "error") {
+            Some(s) if s != "" => s
+            _ => "the screenshot was not kept"
+          }
+          return Ok(screen_failure("screen_action_failed", err_s))
+        }
+        _ => ()
+      }
+      let src_after = match sd_check_lease(w, state, backend, lease_target, lease_id_str, stop, start_epoch) {
+        Ok(s) => s
+        Err((code, msg)) => return Ok(screen_failure(code, msg))
+      }
+      let obs_id = state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == lease_target && l.id == lease_id_str {
+            l.observation = l.observation + 1
+            l.shot_width = pw
+            l.shot_height = ph
+            return l.observation
+          }
+        }
+        0
+      })
+      let fields : Array[json::JsonField] = [
+        json::field("ok", json::JsonValue::JBool(true)),
+        json::field("observation_id", json::JsonValue::JInt(obs_id.to_int64())),
+      ]
+      match stored {
+        json::JsonValue::JObj(sfields) => {
+          for sf in sfields {
+            if sf.key != "ok" && sf.key != "image_width" && sf.key != "image_height" {
+              fields.push(sf)
+            }
+          }
+        }
+        _ => ()
+      }
+      fields.push(json::field("image_width", json::JsonValue::JInt(pw.to_int64())))
+      fields.push(json::field("image_height", json::JsonValue::JInt(ph.to_int64())))
+      fields.push(json::field("held_by_person", json::JsonValue::JBool(src_after.held)))
+      fields.push(json::field("note", json::JsonValue::JStr("Coordinates are the screenshot's pixels.")))
+      return Ok(json::JsonValue::JObj(fields))
+    }
+
+    // Input actions check held_by_person before validating action arguments (`simulator-agent.ts:242`).
+    if src.held {
+      return Ok(
+        screen_failure(
+          "screen_held_by_person",
+          "a person is driving this simulator in Comma now: wait, or ask them in the chat",
+        ),
+      )
+    }
+
+    let (shot_w, shot_h) = state.state.with_lock(fn(st) {
+      for l in st.leases {
+        if l.target == lease_target && l.id == lease_id_str {
+          return (l.shot_width, l.shot_height)
+        }
+      }
+      (0, 0)
+    })
+
+    if action == "tap" {
+      let x = match sd_validate_coord(json_get_field(params, "x"), "x") {
+        Ok(v) => v
+        Err(e) => return Ok(screen_failure("screen_bad_args", e))
+      }
+      let y = match sd_validate_coord(json_get_field(params, "y"), "y") {
+        Ok(v) => v
+        Err(e) => return Ok(screen_failure("screen_bad_args", e))
+      }
+      let (sx, sy) = match sd_point_share(shot_w, shot_h, src.width, src.height, x, y) {
+        Ok(p) => p
+        Err((code, msg)) => return Ok(screen_failure(code, msg))
+      }
+      state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == lease_target && l.id == lease_id_str {
+            l.view_open = true
+          }
+        }
+      })
+      match (backend.send_input_ops)(src, [sd_touch_op("begin", sx, sy)]) {
+        Ok(()) => ()
+        Err(e) => return Ok(sd_input_send_failure(e))
+      }
+      let _ = (backend.sleep_ms)(SCREEN_TAP_HOLD_MS)
+      let _ = (backend.send_input_ops)(src, [sd_touch_op("end", sx, sy)])
+      return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+    }
+
+    if action == "swipe" {
+      let (fx, fy) = match sd_validate_pair(json_get_field(params, "from"), "from") {
+        Ok(Some(p)) => p
+        Ok(None) => {
+          let x1 = match sd_validate_coord(json_get_field(params, "x1"), "x1") {
+            Ok(v) => v
+            Err(e) => return Ok(screen_failure("screen_bad_args", e))
+          }
+          let y1 = match sd_validate_coord(json_get_field(params, "y1"), "y1") {
+            Ok(v) => v
+            Err(e) => return Ok(screen_failure("screen_bad_args", e))
+          }
+          (x1, y1)
+        }
+        Err(e) => return Ok(screen_failure("screen_bad_args", e))
+      }
+      let (tx, ty) = match sd_validate_pair(json_get_field(params, "to"), "to") {
+        Ok(Some(p)) => p
+        Ok(None) => {
+          let x2 = match sd_validate_coord(json_get_field(params, "x2"), "x2") {
+            Ok(v) => v
+            Err(e) => return Ok(screen_failure("screen_bad_args", e))
+          }
+          let y2 = match sd_validate_coord(json_get_field(params, "y2"), "y2") {
+            Ok(v) => v
+            Err(e) => return Ok(screen_failure("screen_bad_args", e))
+          }
+          (x2, y2)
+        }
+        Err(e) => return Ok(screen_failure("screen_bad_args", e))
+      }
+      let ms_d = match json_get_field(params, "duration_ms") {
+        None => SCREEN_SWIPE_DEFAULT_MS.to_double()
+        Some(v) =>
+        match sd_coerce_js_number(v) {
+          Some(d) => d
+          None => -1.0
+        }
+      }
+      if !sd_is_finite_double(ms_d) || ms_d < 1.0 || ms_d > SCREEN_SWIPE_MOST_MS.to_double() {
+        return Ok(screen_failure("screen_bad_args", "duration_ms: 1 to " + SCREEN_SWIPE_MOST_MS.to_string()))
+      }
+      let (ax, ay) = match sd_point_share(shot_w, shot_h, src.width, src.height, fx, fy) {
+        Ok(p) => p
+        Err((code, msg)) => return Ok(screen_failure(code, msg))
+      }
+      let (bx, by) = match sd_point_share(shot_w, shot_h, src.width, src.height, tx, ty) {
+        Ok(p) => p
+        Err((code, msg)) => return Ok(screen_failure(code, msg))
+      }
+      let raw_steps = js_round_to_i64(ms_d / 16.0).to_int()
+      let steps = if raw_steps < 2 {
+        2
+      } else if raw_steps > SCREEN_SWIPE_STEPS_MOST {
+        SCREEN_SWIPE_STEPS_MOST
+      } else {
+        raw_steps
+      }
+      let step_ms = js_round_to_i64(ms_d / steps.to_double())
+      state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == lease_target && l.id == lease_id_str {
+            l.view_open = true
+          }
+        }
+      })
+      match (backend.send_input_ops)(src, [sd_touch_op("begin", ax, ay)]) {
+        Ok(()) => ()
+        Err(e) => return Ok(sd_input_send_failure(e))
+      }
+      let mut cur_x = ax
+      let mut cur_y = ay
+      let mut i = 1
+      while i <= steps {
+        let interrupted = (backend.sleep_ms)(if step_ms > 0L { step_ms } else { 1L })
+        // Check lease WITHOUT dropping/closing view first so finger-up reaches the open view
+        // BEFORE the view closes (`simulator-agent.ts:294-302`).
+        let check_res = sd_check_lease_inner(w, state, backend, lease_target, lease_id_str, stop, start_epoch, false)
+        let held_now = match check_res {
+          Ok(s_now) => s_now.held
+          Err(_) => false
+        }
+        if interrupted || check_res is Err(_) || held_now {
+          // Always lift finger at current position while view is still open, THEN drop/close view.
+          let _ = (backend.send_input_ops)(src, [sd_touch_op("end", cur_x, cur_y)])
+          match check_res {
+            Err((code, msg)) => {
+              sd_drop_lease_now(w, state, backend, lease_target, lease_id_str)
+              return Ok(screen_failure(code, msg))
+            }
+            Ok(_) => {
+              if interrupted {
+                sd_drop_lease_now(w, state, backend, lease_target, lease_id_str)
+                return Ok(screen_failure("screen_environment_unavailable", "the station is stopping"))
+              }
+              return Ok(screen_failure("screen_held_by_person", "a person took this simulator during the swipe"))
+            }
+          }
+        }
+        let k = i.to_double() / steps.to_double()
+        cur_x = ax + (bx - ax) * k
+        cur_y = ay + (by - ay) * k
+        match (backend.send_input_ops)(src, [sd_touch_op("move", cur_x, cur_y)]) {
+          Ok(()) => ()
+          Err(e) => {
+            let _ = (backend.send_input_ops)(src, [sd_touch_op("end", cur_x, cur_y)])
+            return Ok(screen_failure("screen_action_failed", e))
+          }
+        }
+        i = i + 1
+      }
+      match (backend.send_input_ops)(src, [sd_touch_op("end", bx, by)]) {
+        Ok(()) => ()
+        Err(e) => return Ok(screen_failure("screen_action_failed", e))
+      }
+      return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+    }
+
+    if action == "type" {
+      let text = match sd_strict_string_field(params, "text") {
+        Some(s) => s
+        None => ""
+      }
+      let units = js_utf16_len(text)
+      if text == "" || units > SCREEN_TEXT_MOST {
+        return Ok(screen_failure("screen_bad_args", "text: 1 to " + SCREEN_TEXT_MOST.to_string() + " characters"))
+      }
+      let ops = sim_text_to_helper_ops(text)
+      state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == lease_target && l.id == lease_id_str {
+            l.view_open = true
+          }
+        }
+      })
+      match (backend.send_input_ops)(src, ops) {
+        Ok(()) => ()
+        Err(e) => return Ok(sd_input_send_failure(e))
+      }
+      return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+    }
+
+    if action == "key" {
+      let raw_key = match sd_strict_string_field(params, "key") {
+        Some(s) => ascii_lower(s)
+        None => ""
+      }
+      let ops = match sim_key_to_helper_ops(raw_key) {
+        Some(v) => v
+        None => return Ok(screen_failure("screen_bad_args", "key: one of " + SCREEN_KEYS_HELP))
+      }
+      state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == lease_target && l.id == lease_id_str {
+            l.view_open = true
+          }
+        }
+      })
+      match (backend.send_input_ops)(src, ops) {
+        Ok(()) => ()
+        Err(e) => return Ok(sd_input_send_failure(e))
+      }
+      return Ok(json::JsonValue::JObj([json::field("ok", json::JsonValue::JBool(true))]))
+    }
+
+    let act_label = if action != "" { action } else { "(none)" }
+    Ok(
+      screen_failure(
+        "screen_action_unsupported",
+        act_label + " is not offered: status, start, observe, tap, swipe, type, key, end",
+      ),
+    )
+  })
+}
+
+/// Core `screen` RPC dispatcher parameterized by `ScreenBackend` (1:1 with `simulator-agent.ts`).
+pub fn execute_screen_with_backend(
+  w : World,
+  device_mode : Bool,
+  state : ScreenDeviceState,
+  stop : AtomicInt,
+  params : json::JsonValue,
+  backend : ScreenBackend,
+) -> Result[json::JsonValue, String] {
+  execute_screen_with_backend_internal(w, device_mode, state, stop, 0L, false, params, backend)
+}
+
+fn sd_sleep_cancellable_ms(
+  w : World,
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+  ms : Int64,
+) -> Bool {
+  if ms <= 0L {
+    return stop.load() != 0 || cancel_epoch.load() != start_epoch
+  }
+  let deadline = proc::monotonic_ms(w) + ms
+  while true {
+    if stop.load() != 0 || cancel_epoch.load() != start_epoch {
+      return true
+    }
+    let left = deadline - proc::monotonic_ms(w)
+    if left <= 0L {
+      return false
+    }
+    let slice = if left > 20L { 20 } else { left.to_int() }
+    if os::wait_terminated(w, slice) != 0 {
+      return true
+    }
+  }
+  stop.load() != 0 || cancel_epoch.load() != start_epoch
+}
+
+fn sd_live_refresh_simulators(
+  w : World,
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+) -> Result[Array[BootedSimulator], String] {
+  let sim_res = run_bounded_command_cancellable(
+    w,
+    [CORESIMULATOR_SIMCTL_PATH, "list", "-j", "devices"],
+    None,
+    SCREEN_SIMCTL_TIMEOUT_MS,
+    SCREEN_SIMCTL_MAX_OUTPUT_BYTES,
+    true,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  )
+  if sim_res.cancelled {
+    return Err("the station is stopping")
+  }
+  if sim_res.timed_out {
+    return Err("simctl did not answer in time")
+  }
+  if sim_res.spawn_error != "" || sim_res.exit_code != 0 {
+    return Err("simctl list devices failed: " + js_unicode_trim(sim_res.stderr))
+  }
+  let parsed = match json::parse(station_fs_ops::lossy(sim_res.stdout)) {
+    Ok(v) => v
+    Err(e) => return Err("parse simctl devices: " + e)
+  }
+  let all_devs = sim_devices_of(parsed)
+
+  let ps_res = run_bounded_command_cancellable(
+    w,
+    ["/bin/ps", "-axww", "-o", "pid=,lstart=,args="],
+    None,
+    SCREEN_SIMCTL_TIMEOUT_MS,
+    SCREEN_SIMCTL_MAX_OUTPUT_BYTES,
+    true,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  )
+  let boots = if ps_res.spawn_error == "" && !ps_res.cancelled && !ps_res.timed_out && ps_res.exit_code == 0 {
+    sim_boots_of(station_fs_ops::lossy(ps_res.stdout))
+  } else {
+    Map::new()
+  }
+
+  let out : Array[BootedSimulator] = []
+  for d in all_devs {
+    if !d.booted {
+      continue
+    }
+    let boot = match boots.get(d.udid) {
+      Some(b) => b
+      None => ""
+    }
+    let instance = if boot != "" { sim_instance_id(d.udid, boot) } else { "" }
+    out.push(
+      BootedSimulator::{
+        target: "simulator:" + d.udid,
+        udid: d.udid,
+        title: d.name + " · " + d.runtime,
+        instance: instance,
+        boot: boot,
+        width: 0,
+        height: 0,
+        held: false,
+      },
+    )
+  }
+  Ok(out)
+}
+
+fn sd_read_file_bounded(w : World, path : String, max_bytes : Int) -> Result[Bytes, String] {
+  let f = match fs::open_read(w, path) {
+    Ok(h) => h
+    Err(e) => return Err("open screenshot: " + e.to_string())
+  }
+  let sb = StringBuilder::new()
+  let buf = Bytes::new(65536)
+  let mut total = 0
+  let mut err_msg = ""
+  while true {
+    match fs::read_into(w, f, buf, 0, 65536) {
+      Ok(0) => break
+      Ok(n) => {
+        if total + n > max_bytes {
+          err_msg = "the screenshot is too large"
+          break
+        }
+        sb.write_bytes(buf.slice(0, n))
+        total = total + n
+      }
+      Err(e) => {
+        err_msg = "read screenshot: " + e.to_string()
+        break
+      }
+    }
+  }
+  let _ = fs::close(w, f)
+  if err_msg != "" {
+    Err(err_msg)
+  } else {
+    Ok(sb.to_string().to_bytes())
+  }
+}
+
+fn sd_live_capture_sim_png(
+  w : World,
+  udid : String,
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+) -> Result[Bytes, String] {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "comma-sim-shot-") {
+    Ok(d) => d
+    Err(e) => return Err("create temp dir failed: " + e.to_string())
+  }
+  let file = join_for_platform(tmp, "shot.png", fs::is_windows())
+  let res = run_bounded_command_cancellable(
+    w,
+    [CORESIMULATOR_SIMCTL_PATH, "io", udid, "screenshot", "--type=png", file],
+    None,
+    SCREEN_AGENT_SHOT_TIMEOUT_MS,
+    1048576,
+    false,
+    stop,
+    cancel_epoch,
+    start_epoch,
+  )
+  let out : Result[Bytes, String] = if res.cancelled {
+    Err("the station is stopping")
+  } else if res.timed_out {
+    Err("simctl gave no screenshot: timed out")
+  } else if res.spawn_error != "" || res.exit_code != 0 {
+    let detail = if res.spawn_error != "" { res.spawn_error } else { js_unicode_trim(res.stderr) }
+    Err("simctl gave no screenshot: " + js_slice_utf16(detail, 200))
+  } else {
+    match fs::stat(w, file) {
+      Ok(info) => {
+        if info.size > SCREEN_AGENT_SHOT_MOST.to_int64() {
+          Err("the screenshot is too large")
+        } else {
+          sd_read_file_bounded(w, file, SCREEN_AGENT_SHOT_MOST)
+        }
+      }
+      Err(e) => Err("stat screenshot: " + e.to_string())
+    }
+  }
+  let _ = fs::remove_all(w, tmp)
+  out
+}
+
+let SCREEN_HELPER_OPEN_TIMEOUT_MS : Int64 = 5000L
+let SCREEN_HELPER_MAX_FRAME_BYTES : Int = 1048576
+
+fn sd_concat_bytes(a : Bytes, b : Bytes) -> Bytes {
+  if a.length() == 0 {
+    return b
+  }
+  if b.length() == 0 {
+    return a
+  }
+  let out = Bytes::new(a.length() + b.length())
+  let mut i = 0
+  while i < a.length() {
+    out[i] = a[i]
+    i = i + 1
+  }
+  let mut j = 0
+  while j < b.length() {
+    out[a.length() + j] = b[j]
+    j = j + 1
+  }
+  out
+}
+
+fn sd_helper_wait_ready(
+  h : Int64,
+  timeout_ms : Int64,
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+) -> Result[Unit, String] {
+  let deadline_us = clock_monotonic_us() + timeout_ms * 1000L
+  let mut carry = Bytes::new(0)
+  while true {
+    while carry.length() >= 5 {
+      let kind = carry[0].to_int() & 0xFF
+      let b1 = carry[1].to_int() & 0xFF
+      let b2 = carry[2].to_int() & 0xFF
+      let b3 = carry[3].to_int() & 0xFF
+      let b4 = carry[4].to_int() & 0xFF
+      let plen = (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+      if plen < 0 || plen > SCREEN_HELPER_MAX_FRAME_BYTES {
+        return Err("The screen couldn't be opened: invalid helper frame length")
+      }
+      if carry.length() < 5 + plen {
+        break
+      }
+      let payload = carry.slice(5, 5 + plen)
+      carry = carry.slice(5 + plen, carry.length())
+      if kind == 1 {
+        let info = match json::parse(station_fs_ops::lossy(payload)) {
+          Ok(json::JsonValue::JObj(fs)) => json::JsonValue::JObj(fs)
+          _ => return Err("The screen couldn't be opened: the screen's helper said no info")
+        }
+        match sd_strict_string_field(info, "error") {
+          Some(err_s) => {
+            match sd_strict_string_field(info, "code") {
+              Some(c) if c == "restart" => return Err("RESTART:" + err_s)
+              _ => return Err("The screen couldn't be opened: " + err_s)
+            }
+          }
+          None => return Ok(())
+        }
+      }
+      if kind == 4 {
+        match json::parse(station_fs_ops::lossy(payload)) {
+          Ok(ev) => {
+            match sd_strict_string_field(ev, "stopped") {
+              Some(st) if js_unicode_trim(st) != "" => {
+                return Err("The screen couldn't be opened: " + js_slice_utf16(st, 2000))
+              }
+              _ => ()
+            }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+    if stop.load() != 0 || cancel_epoch.load() != start_epoch {
+      return Err("the station is stopping")
+    }
+    let rem_ms = (deadline_us - clock_monotonic_us()) / 1000L
+    if rem_ms <= 0L {
+      return Err("The screen couldn't be opened: the screen did not start")
+    }
+    let slice = if rem_ms > 50L { 50 } else { rem_ms.to_int() }
+    match lc_ipc_read_some(h, 8192, slice) {
+      IpcReadResult::Data(chunk) => carry = sd_concat_bytes(carry, chunk)
+      IpcReadResult::Timeout => ()
+      IpcReadResult::Eof => return Err("The screen couldn't be opened: the screen's helper ended the view")
+      IpcReadResult::Error => return Err("The screen couldn't be opened: the screen's helper ended the view")
+    }
+  }
+  Err("The screen couldn't be opened: the screen did not start")
+}
+
+fn sd_helper_open_request_bytes(src : BootedSimulator, auth_token : String) -> Bytes {
+  let view_fields : Array[json::JsonField] = [
+    json::field("target", json::JsonValue::JStr("simulator")),
+    json::field("udid", json::JsonValue::JStr(src.udid)),
+    json::field("codec", json::JsonValue::JStr("h264")),
+    json::field("control", json::JsonValue::JBool(true)),
+    json::field("maxWidth", json::JsonValue::JInt(SCREEN_AGENT_VIEW_SIDE.to_int64())),
+    json::field("maxHeight", json::JsonValue::JInt(SCREEN_AGENT_VIEW_SIDE.to_int64())),
+  ]
+  if src.boot != "" {
+    view_fields.push(json::field("boot", json::JsonValue::JStr(src.boot)))
+  }
+  let req = json::JsonValue::JObj([
+    json::field("control", json::JsonValue::JStr("screen.view")),
+    json::field("view", json::JsonValue::JObj(view_fields)),
+    json::field("auth_token", json::JsonValue::JStr(auth_token)),
+  ])
+  (host_runtime::stringify_ecma_json(req) + "\n").to_bytes()
+}
+
+fn sd_open_helper_sim_view(
+  w : World,
+  cfg : ConnectorConfig,
+  src : BootedSimulator,
+  stop : AtomicInt,
+  cancel_epoch : AtomicInt,
+  start_epoch : Int,
+) -> Result[(Int64, Option[DaemonLease], String), String] {
+  let host_env = lc_read_ambient_host_env()
+  let merged_env = lc_merge_instance_env(host_env, cfg)
+  let exe_path = lc_read_host_exe_path()
+  let resolved = resolve_instance_live_control(cfg, host_env, exe_path, "macos")
+  let sock = js_unicode_trim(resolved.pipe_or_socket_path)
+  if sock == "" {
+    return Err("this computer does not stream screens")
+  }
+  let dl = DEFAULT_LC_MANAGER.acquire_lease(resolved.endpoint_key)
+  let tok = dl.auth_token(w)
+  let can_ensure_macos = os::os_name() == "macos" && resolved.helper_app != ""
+  let mut attempt = 0
+  while attempt < 2 {
+    let mut h = lc_ipc_connect_path(sock, 5000)
+    if h <= 0L && can_ensure_macos {
+      let tr = ResolvedTransport::{
+        supported: true,
+        is_windows_pipe: false,
+        endpoint_key: resolved.endpoint_key,
+        pipe_or_socket_path: sock,
+        connect_path: sock,
+        executable_path: exe_path,
+        station_dir: "",
+        explicit_driver: "",
+        explicit_pipe: "",
+        helper_app: resolved.helper_app,
+        runtime_dir: resolved.runtime_dir,
+        env: merged_env,
+        skip_ensure_daemon: false,
+        fail_ensure_daemon: false,
+        static_auth_token: tok,
+        timeouts: default_live_control_timeouts(),
+      }
+      let cancel_flag = AtomicInt::new(0)
+      if stop.load() != 0 || cancel_epoch.load() != start_epoch {
+        cancel_flag.store(1)
+      }
+      match ensure_macos_daemon(w, tr, dl, stop, cancel_flag) {
+        Ok(()) => ()
+        Err(e) => {
+          dl.release_if_last(w, false, sock)
+          return Err("The screen couldn't be opened: " + e)
+        }
+      }
+      h = lc_ipc_connect_path(sock, 5000)
+    }
+    if h <= 0L {
+      dl.release_if_last(w, false, sock)
+      return Err("The screen couldn't be opened: failed to connect to screen helper at " + sock)
+    }
+    let open_bytes = sd_helper_open_request_bytes(src, tok)
+    if lc_ipc_write_bytes_timeout(h, open_bytes, 5000) != 0 {
+      sd_close_view_handle(h)
+      dl.release_if_last(w, false, sock)
+      return Err("The screen couldn't be opened: failed to write view request")
+    }
+    match sd_helper_wait_ready(h, SCREEN_HELPER_OPEN_TIMEOUT_MS, stop, cancel_epoch, start_epoch) {
+      Ok(()) => return Ok((h, Some(dl), sock))
+      Err(e) => {
+        sd_close_view_handle(h)
+        if e.starts_with("RESTART:") && attempt == 0 && can_ensure_macos {
+          attempt = attempt + 1
+          continue
+        }
+        dl.release_if_last(w, false, sock)
+        if e.starts_with("RESTART:") {
+          return Err("The screen couldn't be opened: " + e.slice(8, e.length()))
+        }
+        return Err(e)
+      }
+    }
+  }
+  dl.release_if_last(w, false, sock)
+  Err("The screen couldn't be opened: the screen did not start")
+}
+
+fn sd_input_send_failure(err : String) -> json::JsonValue {
+  if err.starts_with("SD_ERR:") {
+    let rest = err.slice(7, err.length())
+    let idx = rest.index_of(":")
+    if idx > 0 {
+      let code = rest.slice(0, idx)
+      let msg = rest.slice(idx + 1, rest.length())
+      return screen_failure(code, msg)
+    }
+  }
+  screen_failure("screen_environment_unavailable", "the simulator takes no input now: " + err)
+}
+
+/// Open (once per lease) and reuse a single ready helper connection for all simulator input ops,
+/// matching Node `simulator-agent.ts:225-234,358-366` and `helper.ts:207-226`.
+pub fn sd_lease_send_helper_sim_ops(
+  w : World,
+  cfg : ConnectorConfig,
+  state : ScreenDeviceState,
+  src : BootedSimulator,
+  ops : Array[json::JsonValue],
+  stop : AtomicInt,
+  start_epoch : Int,
+) -> Result[Unit, String] {
+  let (existing_h, before_lease_id) = state.state.with_lock(fn(st) {
+    for l in st.leases {
+      if l.target == src.target {
+        return (l.view_handle, l.id)
+      }
+    }
+    (0L, "")
+  })
+  let h = if existing_h > 0L {
+    existing_h
+  } else {
+    if before_lease_id == "" {
+      return Err("SD_ERR:screen_lease_unknown:no such lease: start one")
+    }
+    let (opened_h, dl_opt, sock) = sd_open_helper_sim_view(w, cfg, src, stop, state.cancel_epoch, start_epoch)?
+    let mono_now = proc::monotonic_ms(w)
+    let (drop_h, drop_dl, drop_sock, attach_err) = state.state.with_lock(fn(st) {
+      for l in st.leases {
+        if l.target == src.target && l.id == before_lease_id {
+          if state.closed.load() != 0 || stop.load() != 0 || state.cancel_epoch.load() != start_epoch {
+            let (dh, _, dl, ds) = sd_drop_lease_locked(st, src.target, before_lease_id)
+            return (dh, dl, ds, "SD_ERR:screen_environment_unavailable:the station is stopping")
+          }
+          if l.expire_mono_ms > 0L && mono_now >= l.expire_mono_ms {
+            let (dh, _, dl, ds) = sd_drop_lease_locked(st, src.target, before_lease_id)
+            return (dh, dl, ds, "SD_ERR:screen_lease_expired:the lease's time is up: start again")
+          }
+          return match sd_find_device_by_target(st.devices, src.target) {
+            Some(d) if d.instance == l.instance => {
+              if d.held {
+                (
+                  0L,
+                  None,
+                  "",
+                  "SD_ERR:screen_held_by_person:a person is driving this simulator in Comma now: wait, or ask them in the chat",
+                )
+              } else {
+                l.view_handle = opened_h
+                l.view_open = true
+                l.daemon_lease = dl_opt
+                l.daemon_sock = sock
+                (0L, None, "", "")
+              }
+            }
+            _ => {
+              let (dh, _, dl, ds) = sd_drop_lease_locked(st, src.target, before_lease_id)
+              (dh, dl, ds, "SD_ERR:screen_target_replaced:that simulator is no longer running")
+            }
+          }
+        }
+      }
+      (0L, None, "", "SD_ERR:screen_lease_unknown:no such lease: start one")
+    })
+    if attach_err != "" {
+      sd_close_view_handle(opened_h)
+      sd_release_daemon_lease(w, dl_opt, sock)
+      sd_close_view_handle(drop_h)
+      sd_release_daemon_lease(w, drop_dl, drop_sock)
+      return Err(attach_err)
+    }
+    opened_h
+  }
+  for op in ops {
+    let payload = host_runtime::stringify_ecma_json(op).to_bytes()
+    let frame = sd_encode_helper_message(3, payload)
+    if lc_ipc_write_bytes_timeout(h, frame, 5000) != 0 {
+      let (old_h, old_dl, old_sock) = state.state.with_lock(fn(st) {
+        for l in st.leases {
+          if l.target == src.target && l.view_handle == h {
+            let dl = l.daemon_lease
+            let sk = l.daemon_sock
+            l.view_handle = 0L
+            l.view_open = false
+            l.daemon_lease = None
+            l.daemon_sock = ""
+            return (h, dl, sk)
+          }
+        }
+        (h, None, "")
+      })
+      sd_close_view_handle(old_h)
+      sd_release_daemon_lease(w, old_dl, old_sock)
+      return Err("failed to write simulator input")
+    }
+  }
+  Ok(())
+}
+
+/// Stateless helper op sender (resolves helper socket via `resolve_instance_live_control`,
+/// sends `control`/`view`/`auth_token`, and strictly verifies helper `kind == 1` ready info
+/// before transmitting any input op).
+fn sd_send_helper_sim_ops(
+  cfg : ConnectorConfig,
+  src : BootedSimulator,
+  ops : Array[json::JsonValue],
+) -> Result[Unit, String] {
+  let host_env = lc_read_ambient_host_env()
+  let resolved = resolve_instance_live_control(cfg, host_env, lc_read_host_exe_path(), "macos")
+  let sock = js_unicode_trim(resolved.pipe_or_socket_path)
+  if sock == "" {
+    return Err("this computer does not stream screens")
+  }
+  let h = lc_ipc_connect_path(sock, 5000)
+  if h <= 0L {
+    return Err("The screen couldn't be opened: failed to connect to screen helper at " + sock)
+  }
+  let tok = DEFAULT_LC_MANAGER.entries.with_lock(fn(m) {
+    match m.get(resolved.endpoint_key) {
+      Some(e) => e.state.with_lock(fn(st) { st.auth_token })
+      None => ""
+    }
+  })
+  let auth_tok = if tok != "" { tok } else { crypto::sha256_hex(("screen-helper-" + resolved.endpoint_key).to_bytes()) }
+  let open_bytes = sd_helper_open_request_bytes(src, auth_tok)
+  if lc_ipc_write_bytes_timeout(h, open_bytes, 5000) != 0 {
+    sd_close_view_handle(h)
+    return Err("The screen couldn't be opened: failed to open simulator helper view")
+  }
+  let never_stop = AtomicInt::new(0)
+  let never_ep = AtomicInt::new(0)
+  match sd_helper_wait_ready(h, SCREEN_HELPER_OPEN_TIMEOUT_MS, never_stop, never_ep, 0) {
+    Ok(()) => ()
+    Err(e) => {
+      sd_close_view_handle(h)
+      if e.starts_with("RESTART:") {
+        return Err("The screen couldn't be opened: " + e.slice(8, e.length()))
+      }
+      return Err(e)
+    }
+  }
+  let mut err = ""
+  for op in ops {
+    let payload = host_runtime::stringify_ecma_json(op).to_bytes()
+    let frame = sd_encode_helper_message(3, payload)
+    if lc_ipc_write_bytes_timeout(h, frame, 5000) != 0 {
+      err = "failed to write simulator input"
+      break
+    }
+  }
+  sd_close_view_handle(h)
+  if err != "" { Err(err) } else { Ok(()) }
+}
+
+/// Live `screen` RPC entry point bound to a specific connection generation.
+pub fn execute_screen_with_conn_gen(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  state : ScreenDeviceState,
+  stop : AtomicInt,
+  conn_gen : Int64,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let snap = scope_state.snapshot()
+  let here = host_has_simctl()
+  if !snap.device_mode || !here {
+    return Err("this computer offers no simulators")
+  }
+  let start_epoch = state.cancel_epoch.load()
+  let runtime_path = cfg.computer_use_runtime_path
+  let img_store_fn : Option[(Bytes, Int, Int) -> Result[json::JsonValue, String]] = if js_unicode_trim(runtime_path) != "" {
+    Some(fn(png : Bytes, pw : Int, ph : Int) {
+      store_screen_png_image_live(w, runtime_path, png, pw, ph)
+    })
+  } else {
+    None
+  }
+  let backend = ScreenBackend::{
+    here: true,
+    now_ms: fn() { clock_now_ms(w) },
+    sleep_ms: fn(ms) { sd_sleep_cancellable_ms(w, stop, state.cancel_epoch, start_epoch, ms) },
+    refresh_devices: fn() { sd_live_refresh_simulators(w, stop, state.cancel_epoch, start_epoch) },
+    check_current: fn(src) {
+      let ps_res = run_bounded_command_cancellable(
+        w,
+        ["/bin/ps", "-axww", "-o", "pid=,lstart=,args="],
+        None,
+        SCREEN_SIMCTL_TIMEOUT_MS,
+        SCREEN_SIMCTL_MAX_OUTPUT_BYTES,
+        true,
+        stop,
+        state.cancel_epoch,
+        start_epoch,
+      )
+      if ps_res.spawn_error != "" || ps_res.cancelled || ps_res.timed_out || ps_res.exit_code != 0 {
+        return false
+      }
+      let boots = sim_boots_of(station_fs_ops::lossy(ps_res.stdout))
+      match boots.get(src.udid) {
+        Some(b) => src.boot != "" && b == src.boot
+        None => false
+      }
+    },
+    capture_png: fn(src) { sd_live_capture_sim_png(w, src.udid, stop, state.cancel_epoch, start_epoch) },
+    store_image: img_store_fn,
+    send_input_ops: fn(src, ops) { sd_lease_send_helper_sim_ops(w, cfg, state, src, ops, stop, start_epoch) },
+    close_view: fn(_) { () },
+  }
+  execute_screen_with_backend_internal(w, snap.device_mode, state, stop, conn_gen, true, params, backend)
+}
+
+/// Live `screen` RPC entry point wired into `stat_method.pion`.
+pub fn execute_screen(
+  w : World,
+  cfg : ConnectorConfig,
+  scope_state : RuntimeScopeState,
+  state : ScreenDeviceState,
+  stop : AtomicInt,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  execute_screen_with_conn_gen(w, cfg, scope_state, state, stop, 0L, params)
+}

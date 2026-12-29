@@ -782,17 +782,29 @@ func (rt runtime) context(args []string) int {
 }
 
 func (rt runtime) orgs(args []string) int {
-	if len(args) > 0 && args[0] != "list" {
-		return output.RenderError(rt.stderr, rt.fallbackOutputOptions(args), output.Usage("unknown_orgs_command", "Run bft orgs list.", map[string]any{"command": args[0]}))
+	if len(args) > 0 {
+		switch args[0] {
+		case "list":
+			return rt.orgsList(args[1:])
+		case "invite":
+			return rt.orgsInvite(args[1:])
+		case "onboarding-status":
+			return rt.orgsOnboardingStatus(args[1:])
+		default:
+			if strings.HasPrefix(args[0], "-") {
+				return rt.orgsList(args)
+			}
+			return output.RenderError(rt.stderr, rt.fallbackOutputOptions(args), output.Usage("unknown_orgs_command", "Run bft orgs list, bft orgs invite create, or bft orgs onboarding-status.", map[string]any{"command": args[0]}))
+		}
 	}
-	remaining := args
-	if len(remaining) > 0 {
-		remaining = remaining[1:]
-	}
+	return rt.orgsList(nil)
+}
+
+func (rt runtime) orgsList(args []string) int {
 	fs, opts := rt.newFlagSet("bft orgs list")
 	limit := fs.Int("limit", defaultListLimit, "maximum rows to return")
 	filter := fs.String("filter", "", "case-insensitive substring filter")
-	if err := parse(fs, remaining, opts); err.ExitCode != 0 {
+	if err := parse(fs, args, opts); err.ExitCode != 0 {
 		return output.RenderError(rt.stderr, opts.outputOptions(), err)
 	}
 	if err := validateListLimit(*limit); err.ExitCode != 0 {
@@ -808,6 +820,76 @@ func (rt runtime) orgs(args []string) int {
 	}
 	data = boundList(data, "orgs", *limit, *filter)
 	return rt.render(opts.outputOptions(), data, func() string { return tableText(data, "orgs") }, output.ExitOK)
+}
+
+func (rt runtime) orgsInvite(args []string) int {
+	if len(args) == 0 || args[0] != "create" {
+		return output.RenderError(rt.stderr, rt.fallbackOutputOptions(args), output.Usage("unknown_orgs_invite_command", "Run bft orgs invite create --name <name> [--slug <slug>] [--ttl-days 30] [--note ...] --confirm-mutating.", nil))
+	}
+	fs, opts := rt.newFlagSet("bft orgs invite create")
+	name := fs.String("name", "", "organization display name")
+	slug := fs.String("slug", "", "optional organization slug (auto-derived if omitted)")
+	ttlDays := fs.Int("ttl-days", 30, "invite lifetime in days (1-365)")
+	note := fs.String("note", "", "optional operator note")
+	confirm := fs.Bool("confirm-mutating", false, "confirm organization invite creation")
+	if err := parse(fs, args[1:], opts); err.ExitCode != 0 {
+		return output.RenderError(rt.stderr, opts.outputOptions(), err)
+	}
+	if err := require("name", *name); err.ExitCode != 0 {
+		return output.RenderError(rt.stderr, opts.outputOptions(), err)
+	}
+	if *ttlDays < 1 || *ttlDays > 365 {
+		return output.RenderError(rt.stderr, opts.outputOptions(), output.Usage("invalid_ttl_days", "--ttl-days must be between 1 and 365.", map[string]any{"ttl_days": *ttlDays}))
+	}
+	if !*confirm {
+		return output.RenderError(rt.stderr, opts.outputOptions(), output.Usage("confirm_mutating_required", "Pass --confirm-mutating after reviewing the organization name and slug.", map[string]any{"command": "orgs.invite.create"}))
+	}
+	api, err := rt.apiClient(opts)
+	if err.ExitCode != 0 {
+		return output.RenderError(rt.stderr, opts.outputOptions(), err)
+	}
+	body := map[string]any{
+		"name":     strings.TrimSpace(*name),
+		"ttl_days": *ttlDays,
+	}
+	if strings.TrimSpace(*slug) != "" {
+		body["slug"] = strings.TrimSpace(*slug)
+	}
+	if strings.TrimSpace(*note) != "" {
+		body["note"] = strings.TrimSpace(*note)
+	}
+	data, apiErr := api.Post(context.Background(), "/v1/cli/orgs/invites", body)
+	if apiErr.ExitCode != 0 {
+		return output.RenderError(rt.stderr, opts.outputOptions(), apiErr)
+	}
+	return rt.render(opts.outputOptions(), data, func() string { return orgInviteText(data) }, output.ExitOK)
+}
+
+func (rt runtime) orgsOnboardingStatus(args []string) int {
+	fs, opts := rt.newFlagSet("bft orgs onboarding-status")
+	org := fs.String("org", "", "optional organization id or slug")
+	limit := fs.Int("limit", 25, "maximum organizations to inspect (1-50)")
+	if err := parse(fs, args, opts); err.ExitCode != 0 {
+		return output.RenderError(rt.stderr, opts.outputOptions(), err)
+	}
+	if *limit < 1 || *limit > 50 {
+		return output.RenderError(rt.stderr, opts.outputOptions(), output.Usage("invalid_limit", "--limit must be between 1 and 50.", map[string]any{"limit": *limit}))
+	}
+	api, err := rt.apiClient(opts)
+	if err.ExitCode != 0 {
+		return output.RenderError(rt.stderr, opts.outputOptions(), err)
+	}
+	query := map[string]string{
+		"limit": strconv.Itoa(*limit),
+	}
+	if strings.TrimSpace(*org) != "" {
+		query["org"] = strings.TrimSpace(*org)
+	}
+	data, apiErr := api.Get(context.Background(), "/v1/cli/orgs/onboarding-status", query)
+	if apiErr.ExitCode != 0 {
+		return output.RenderError(rt.stderr, opts.outputOptions(), apiErr)
+	}
+	return rt.render(opts.outputOptions(), data, func() string { return orgsOnboardingStatusText(data) }, output.ExitOK)
 }
 
 func (rt runtime) projects(args []string) int {

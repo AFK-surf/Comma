@@ -1,0 +1,283 @@
+import "fs"
+import "ioerr"
+
+// Validate every component before making directories. Only the initial root
+// is a path. Each subsequent lookup uses the parent opened in the last step.
+fn walk_parent(w : World, root : String, rel : String, create : Bool) -> Result[(fs::Dir, String), Int] {
+  if root == "" || rel == "" || root.contains("\x00") || rel.contains("\x00") { return Err(-6) }
+  if rel.starts_with("/") || rel.starts_with("\\") || (rel.length() >= 2 && rel.code_unit_at(1) == 58) { return Err(-5) }
+  if !rel.contains("/") && !rel.contains("\\") {
+    if rel == "." || rel == ".." || rel.length() >= 512 || (fs::is_windows() && rel.contains(":")) { return Err(-5) }
+    match fs::open_dir(w, root) { Ok(d) => return Ok((d, rel)); Err(_) => return Err(-5) }
+  }
+  let parts : Array[String] = []
+  for part in rel.replace("\\", "/").split("/") {
+    if part == "" { continue }
+    if part == "." || part == ".." || part.length() >= 512 || (fs::is_windows() && part.contains(":")) { return Err(-5) }
+    parts.push(part)
+  }
+  if parts.length() == 0 || (fs::is_windows() && parts.length() > 128) { return Err(-5) }
+  let mut dir = match fs::open_dir(w, root) { Ok(d) => d; Err(_) => return Err(-5) }
+  for i in 0..<(parts.length() - 1) {
+    let name = parts[i]
+    let next = match fs::open_subdir(w, dir, name) {
+      Err(e) => if create && ioerr::is_not_found(e) {
+        let _ = fs::dir_create_dir(w, dir, name, 493L)
+        fs::open_subdir(w, dir, name)
+      } else { Err(e) }
+      Ok(d) => Ok(d)
+    }
+    let _ = fs::dir_close(w, dir)
+    dir = match next { Ok(d) => d; Err(_) => return Err(-5) }
+  }
+  Ok((dir, parts[parts.length() - 1]))
+}
+
+fn at_parent[T](w : World, root : String, rel : String, create : Bool, op : (fs::Dir, String) -> Result[T, Int]) -> Result[T, Int] {
+  let (d, name) = walk_parent(w, root, rel, create)?
+  let result = op(d, name)
+  let _ = fs::dir_close(w, d)
+  result
+}
+
+fn open_child(w : World, root : String, rel : String, opts : fs::OpenOptions) -> Result[fs::File, Int] {
+  let (d, name) = walk_parent(w, root, rel, opts.create || opts.create_new)?
+  let result = checked(fs::dir_open_file(w, d, name, opts))
+  let _ = fs::dir_close(w, d)
+  result
+}
+
+pub fn file_open_ro_under_nofollow(root : String, rel : String) -> Result[ReadOnlyFile, Int] {
+  let w = require_world()
+  finish_ro(w, open_child(w, root, rel, RO_OPTS)?)
+}
+
+pub fn create_excl_open_under_nofollow(root : String, rel : String, mode : Int = 384) -> Result[Int64, Int] {
+  let w = require_world()
+  Ok(register_file(w, open_child(w, root, rel, exclusive_opts(file_mode(mode)))?, true))
+}
+
+pub fn read_file_under_nofollow_capped(
+  root : String,
+  rel : String,
+  max_bytes : Int64,
+) -> Result[Bytes, Int] {
+  if max_bytes < 0L { return Err(-6) }
+  let w = require_world()
+  let f = open_child(w, root, rel, RO_OPTS)?
+  let r = read_capped(w, f, max_bytes)
+  let _ = fs::close(w, f)
+  r
+}
+
+pub fn read_under_nofollow(
+  root : String,
+  rel : String,
+  offset : Int64,
+  len : Int64,
+) -> Option[(Bytes, Int64)] {
+  read_under_nofollow_as(root, rel, offset, len, false)
+}
+
+/// `read_under_nofollow` refusing an owner-only file (`mode & 0o077 == 0`), as the descriptor it opened says (Windows,
+/// with no mode bits: as `read_under_nofollow`): for what is shared, such as skills.
+pub fn read_public_under_nofollow(
+  root : String,
+  rel : String,
+  offset : Int64,
+  len : Int64,
+) -> Option[(Bytes, Int64)] {
+  read_under_nofollow_as(root, rel, offset, len, true)
+}
+
+fn read_under_nofollow_as(root : String, rel : String, offset : Int64, len : Int64, public_only : Bool) -> Option[(Bytes, Int64)] {
+  if offset < 0L || len < 0L { return None }
+  let w = require_world()
+  let f = if rel.contains("/") || rel.contains("\\") {
+    match open_child(w, root, rel, RO_OPTS) { Ok(v) => v; Err(_) => return None }
+  } else {
+    // open_dir validates the root. dir_open_file checks the entire component,
+    // including NUL, dot entries and Windows stream names.
+    if rel.length() >= 512 || (rel.length() >= 2 && rel.code_unit_at(1) == 58) { return None }
+    let d = match fs::open_dir(w, root) { Ok(v) => v; Err(_) => return None }
+    let result = fs::dir_open_file(w, d, rel, RO_OPTS)
+    let _ = fs::dir_close(w, d)
+    match result { Ok(v) => v; Err(_) => return None }
+  }
+  let r = match fs::file_metadata(w, f) {
+    Err(_) => None
+    Ok(m) => if !(m.kind is fs::FileKind::File) || fs::is_name_surrogate(m) ||
+    offset > m.size || (public_only && !fs::is_windows() && (m.raw_mode & 63) == 0) { None } else {
+      let n = if len > m.size - offset { m.size - offset } else { len }
+      match read_at_all(w, f, offset, n) { Ok(b) => Some((b, m.size)); Err(_) => None }
+    }
+  }
+  let _ = fs::close(w, f)
+  r
+}
+
+pub fn read_dir_under_nofollow(root : String, rel : String) -> Option[Array[(String, String, Int)]] {
+  let w = require_world()
+  let opened = if rel == "" || rel == "." { checked(fs::open_dir(w, root)) } else {
+    at_parent(w, root, rel, false, fn(d, name) { checked(fs::open_subdir(w, d, name)) })
+  }
+  let d = match opened { Ok(v) => v; Err(_) => return None }
+  let entries : Array[(String, String, Int)] = []
+  let result = match fs::dir_read_dir_meta(w, d) {
+    Err(_) => None
+    Ok(es) => {
+      for e in es {
+        if e.name.contains("\t") || e.name.contains("\n") { continue }
+        // The Windows wire format labels every reparse point as a link,
+        // even when it is safe to open for IO (for example OneDrive).
+        let kind = if fs::is_windows() {
+          match fs::dir_symlink_metadata_at(w, d, e.name) {
+            Ok(m) => file_kind(m)
+            Err(_) => kind_string(e.kind)
+          }
+        } else { kind_string(e.kind) }
+        entries.push((e.name, kind, if fs::is_windows() { 420 } else { e.mode }))
+      }
+      Some(entries)
+    }
+  }
+  let _ = fs::dir_close(w, d)
+  result
+}
+
+pub fn write_at_put_under_nofollow(
+  root : String,
+  rel : String,
+  offset : Int64,
+  data : Bytes,
+  create : Bool,
+  at_least : Option[Int64],
+  truncate_to : Option[Int64],
+  sync : Bool,
+) -> Result[(Int64, Bool), Int] {
+  if !valid_span(offset, data.length().to_int64()) { return Err(-6) }
+  let w = require_world()
+  let opts = fs::OpenOptions::{ ..RO_OPTS, write: true, create, mode: 420 }
+  finish_put(w, open_child(w, root, rel, opts)?, offset, data, at_least, truncate_to, sync)
+}
+
+fn check_entry(w : World, d : fs::Dir, name : String, optional : Bool) -> Result[Unit, Int] {
+  match fs::dir_symlink_metadata_at(w, d, name) {
+    Ok(m) => if m.kind is fs::FileKind::File && !fs::is_name_surrogate(m) { Ok(()) } else { Err(-5) }
+    Err(e) => if ioerr::is_not_found(e) && optional { Ok(()) } else if fs::is_windows() { Err(fs_code(e)) } else { Err(-5) }
+  }
+}
+
+// On POSIX filesystems without exclusive rename, link first so a competing
+// publisher cannot be overwritten. Only the winner removes its source.
+fn publish_by_link(w : World, sd : fs::Dir, s : String, dd : fs::Dir, t : String) -> Result[Unit, Int] {
+  match fs::dir_hard_link(w, sd, s, dd, t) {
+    Ok(_) => if fs::dir_remove_file(w, sd, s).is_ok() { Ok(()) } else { Err(-1) }
+    Err(e) => match e.kind {
+      ioerr::ErrorKind::AlreadyExists => Err(-7)
+      ioerr::ErrorKind::NotFound => Err(-2)
+      ioerr::ErrorKind::FilesystemLoop => Err(-5)
+      _ => Err(-1)
+    }
+  }
+}
+
+fn publish(root : String, src : String, dst : String, replace : Bool) -> Result[Unit, Int] {
+  let w = require_world()
+  at_parent(w, root, src, false, fn(sd, s) {
+    at_parent(w, root, dst, true, fn(dd, t) {
+      check_entry(w, sd, s, false)?
+      if replace {
+        check_entry(w, dd, t, true)?
+        match fs::dir_rename(w, sd, s, dd, t) {
+          Ok(_) => Ok(())
+          Err(e) => Err(if e.kind == ioerr::ErrorKind::IsADirectory { -5 } else { fs_code(e) })
+        }
+      } else {
+        match fs::dir_rename_noreplace(w, sd, s, dd, t) {
+          Ok(_) => Ok(())
+          Err(e) => if !fs::is_windows() && e.kind == ioerr::ErrorKind::Unsupported {
+            publish_by_link(w, sd, s, dd, t)
+          } else { Err(fs_code(e)) }
+        }
+      }
+    })
+  })
+}
+
+pub fn publish_noreplace_under_nofollow(root : String, src_rel : String, dst_rel : String) -> Result[Unit, Int] { publish(root, src_rel, dst_rel, false) }
+pub fn publish_replace_under_nofollow(root : String, src_rel : String, dst_rel : String) -> Result[Unit, Int] { publish(root, src_rel, dst_rel, true) }
+
+fn atomic_child(w : World, d : fs::Dir, name : String, data : Bytes, mode : Int, sync : Bool) -> Result[Unit, Int] {
+  check_entry(w, d, name, true)?
+  let hex = match random_hex(8) { Ok(s) => s; Err(_) => return Err(-1) }
+  let tmp = ".sts-atom-" + hex + ".part"
+  let f = checked(fs::dir_open_file(w, d, tmp, exclusive_opts(384)))?
+  let written = fs::write_all(w, f, data).is_ok() && (fs::is_windows() || fs::file_set_permissions(w, f, file_mode(mode)).is_ok()) && (!sync || fs::sync(w, f).is_ok())
+  let same = match (regular(w, f), fs::dir_symlink_metadata_at(w, d, tmp)) {
+    (Ok(a), Ok(b)) => a.dev == b.dev && a.ino == b.ino && b.kind is fs::FileKind::File
+    _ => false
+  }
+  let closed = fs::close(w, f).is_ok()
+  if !same { return Err(-5) }
+  if !written || !closed {
+    let _ = fs::dir_remove_file(w, d, tmp)
+    return Err(-1)
+  }
+  let moved = if fs::is_windows() {
+    // timer: wait only for transient Windows rename locks.
+    rename_retrying(true, fn() { fs::dir_rename(w, d, tmp, d, name) }, fn(ms) { sleep_ms(w, ms) })
+  } else {
+    fs::dir_rename(w, d, tmp, d, name)
+  }
+  match moved {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::dir_remove_file(w, d, tmp)
+      return Err(if e.kind == ioerr::ErrorKind::FilesystemLoop || e.kind == ioerr::ErrorKind::IsADirectory { -5 } else { -1 })
+    }
+  }
+  if !sync || fs::is_windows() { Ok(()) } else { checked(fs::dir_sync(w, d)) }
+}
+
+pub fn write_atomic_under_nofollow(
+  root : String,
+  rel : String,
+  data : Bytes,
+  mode : Int = 384,
+  sync~ : Bool = true,
+) -> Result[Unit, Int] {
+  let w = require_world()
+  at_parent(w, root, rel, true, fn(d, name) { atomic_child(w, d, name, data, mode, sync) })
+}
+
+pub fn unlink_under_nofollow(root : String, rel : String) -> Result[Unit, Int] {
+  let w = require_world()
+  at_parent(w, root, rel, false, fn(d, name) { checked(fs::dir_remove_file(w, d, name)) })
+}
+
+pub fn rmdir_under_nofollow(root : String, rel : String) -> Result[Unit, Int] {
+  let w = require_world()
+  at_parent(w, root, rel, false, fn(d, name) {
+    match fs::dir_remove_dir(w, d, name) {
+      Ok(_) => Ok(())
+      Err(e) => match e.kind {
+        ioerr::ErrorKind::DirectoryNotEmpty => Err(-7)
+        ioerr::ErrorKind::NotADirectory => Err(-5)
+        _ => Err(fs_code(e))
+      }
+    }
+  })
+}
+
+pub fn ensure_dir_mode_under_nofollow(root : String, rel : String, mode : Int = 448) -> Result[Unit, Int] {
+  let w = require_world()
+  at_parent(w, root, rel, true, fn(d, name) {
+    let bits = (mode & 511).to_int64()
+    match checked(fs::dir_create_dir(w, d, name, bits)) { Err(c) => if c != -7 { return Err(c) }; Ok(_) => () }
+    let sub = match fs::open_subdir(w, d, name) { Ok(v) => v; Err(_) => return Err(-5) }
+    let r = if fs::is_windows() { Ok(()) } else { checked(fs::dir_set_permissions(w, sub, bits)) }
+    let _ = fs::dir_close(w, sub)
+    r
+  })
+}

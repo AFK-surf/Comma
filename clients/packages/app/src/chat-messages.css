@@ -186,10 +186,19 @@
   );
 }
 
-.comma-chat-turn > .comma-chat-message-assistant + .comma-chat-message-assistant,
-.comma-chat-turn > .comma-chat-message-user + .comma-chat-message-user {
+.comma-chat-turn
+  > :not(.comma-chat-history-gap):not(.comma-chat-conversation-timestamp)
+  + [data-message-gap="consecutive"] {
   margin-block-start: calc(
     var(--comma-chat-consecutive-message-gap) - var(--comma-chat-turn-row-gap)
+  );
+}
+
+.comma-chat-turn
+  > :not(.comma-chat-history-gap):not(.comma-chat-conversation-timestamp)
+  + [data-message-gap="unrelated"] {
+  margin-block-start: calc(
+    var(--comma-chat-message-gap) - var(--comma-chat-turn-row-gap)
   );
 }
 
@@ -298,6 +307,160 @@
   /* Matches the leading-extras gap so images, quote, pills, and bubble read
      as one evenly spaced stack. */
   margin: 0 0 var(--spacing-md);
+}
+
+.comma-chat-message-quote.comma-chat-widget-reply-wrap {
+  margin: 0 0 var(--spacing-xs);
+}
+
+/* Home widget reply thumbnail preview: compact fixed deterministic box (72x72 Regular 1x1,
+   148x72 Large 2x1) scaling real `HomeWidgetFace` (158x158 / 328x158) by 72/158 (0.4557). */
+.comma-chat-widget-thumb {
+  position: relative;
+  display: block;
+  overflow: hidden;
+  padding: 0;
+  border: 0.5px solid var(--color-border-primary);
+  border-radius: 7px;
+  background: var(--color-bg-popup-primary);
+  box-shadow: var(--shadow-xs);
+  text-align: left;
+  transition:
+    box-shadow var(--motion-duration-feedback-in) var(--motion-easing-smooth-out),
+    border-color var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
+}
+
+.comma-chat-widget-thumb-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.comma-chat-widget-thumb-hit:disabled {
+  cursor: default;
+}
+
+.comma-chat-widget-thumb-hit:focus-visible {
+  outline: none;
+}
+
+.comma-chat-widget-thumb[data-size="regular"] {
+  --widget-thumb-w: 40px;
+  --widget-thumb-h: 40px;
+  --widget-full-w: 158px;
+  --widget-full-h: 158px;
+  width: var(--widget-thumb-w);
+  height: var(--widget-thumb-h);
+}
+
+.comma-chat-widget-thumb[data-size="large"] {
+  --widget-thumb-w: 82px;
+  --widget-thumb-h: 40px;
+  --widget-full-w: 328px;
+  --widget-full-h: 158px;
+  width: var(--widget-thumb-w);
+  height: var(--widget-thumb-h);
+}
+
+.comma-chat-widget-thumb:has(> .comma-chat-widget-thumb-hit:focus-visible) {
+  outline: 2px solid var(--color-border-brand);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-chat-widget-thumb:has(> .comma-chat-widget-thumb-hit:not(:disabled):hover) {
+    box-shadow: var(--shadow-sm);
+    border-color: var(--color-border-primary);
+  }
+}
+
+.comma-chat-widget-thumb-stage {
+  position: relative;
+  display: block;
+  width: var(--widget-thumb-w);
+  height: var(--widget-thumb-h);
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.comma-chat-widget-thumb-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--widget-full-w);
+  height: var(--widget-full-h);
+  transform: scale(0.253165);
+  transform-origin: top left;
+}
+
+.comma-chat-widget-thumb-canvas > .comma-chat-widget-thumb-face {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  background: var(--color-bg-popup-primary);
+  box-shadow: none;
+}
+
+.comma-chat-widget-thumb-canvas > .comma-chat-widget-thumb-face[data-size="large"] {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  mask-image: linear-gradient(to bottom, #000 132px, transparent 158px);
+}
+
+.comma-chat-widget-thumb-canvas
+  > .comma-chat-widget-thumb-face
+  :is(.comma-widget-head, .comma-declarative-ui > section > header) {
+  padding-inline-end: 0;
+}
+
+.comma-chat-widget-thumb-removed {
+  box-shadow: none;
+  opacity: 0.76;
+}
+
+.comma-chat-widget-thumb-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  color: var(--color-text-secondary);
+}
+
+.comma-chat-widget-thumb[data-size="large"] .comma-chat-widget-thumb-fallback {
+  flex-direction: row;
+  gap: 4px;
+  padding: 0 7px;
+}
+
+.comma-chat-widget-thumb-fallback-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--color-text-tertiary);
+}
+
+.comma-chat-widget-thumb-fallback-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 12px;
+  color: var(--color-text-secondary);
 }
 
 /* Text the sender attached, such as a Routine item: the app's mark and the
@@ -472,6 +635,94 @@
 
 .comma-chat-user-mention-label {
   font-weight: var(--font-weight-semibold);
+}
+
+/*
+ * Slash command chip inside the user bubble (Neutral Soft Pill, 6px soft
+ * corner, 3:4 optical padding): white translucent wash on the sender's brand
+ * bubble, neutral layered fill on another person's gray bubble.
+ */
+.comma-chat-user-mention--command {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  height: 20px;
+  padding: 0 7px 0 5px;
+  margin-inline-end: 3px;
+  border-radius: var(--radius-sm);
+  background-color: color-mix(
+    in srgb,
+    var(--comma-chat-user-bubble-foreground, currentColor) 19%,
+    transparent
+  );
+  box-shadow: inset 0 0 0 var(--border-width-0-5)
+    color-mix(
+      in srgb,
+      var(--comma-chat-user-bubble-foreground, currentColor) 24%,
+      transparent
+    );
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  vertical-align: baseline;
+}
+
+.comma-chat-user-mention--command .comma-chat-user-mention-icon {
+  position: static;
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.comma-chat-user-mention--command .comma-chat-user-mention-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.comma-chat-user-mention--command .comma-chat-user-mention-label {
+  font-weight: var(--font-weight-medium);
+}
+
+.comma-chat-message-other .comma-chat-user-mention--command {
+  background-color: color-mix(
+    in srgb,
+    var(--comma-chat-user-bubble-foreground, currentColor) 7%,
+    transparent
+  );
+  box-shadow: inset 0 0 0 var(--border-width-0-5)
+    color-mix(
+      in srgb,
+      var(--comma-chat-user-bubble-foreground, currentColor) 8%,
+      transparent
+    );
+}
+
+.comma-chat-message-other
+  .comma-chat-user-mention--command
+  .comma-chat-user-mention-icon {
+  color: var(--color-text-secondary);
+}
+
+:is(.dark, [data-theme="Dark mode"])
+  .comma-chat-message-other
+  .comma-chat-user-mention--command {
+  background-color: color-mix(
+    in srgb,
+    var(--comma-chat-user-bubble-foreground, currentColor) 10%,
+    transparent
+  );
+  box-shadow: inset 0 0 0 var(--border-width-0-5)
+    color-mix(
+      in srgb,
+      var(--comma-chat-user-bubble-foreground, currentColor) 13%,
+      transparent
+    );
+}
+
+:is(.dark, [data-theme="Dark mode"])
+  .comma-chat-message-other
+  .comma-chat-user-mention--command
+  .comma-chat-user-mention-icon {
+  color: var(--color-text-tertiary);
 }
 
 /* Unlayered on purpose so it beats the icon's own layered colour utility. */
@@ -1421,6 +1672,12 @@ button.comma-worker-session-item:hover .comma-worker-session-dot {
 
 .comma-chat-inline-video .chat-panel-video-stage {
   border-radius: calc(var(--radius-md) - var(--border-width-0-5));
+}
+
+/* A sound's player, as wide as a file's card (.comma-chat-file-card-column). */
+.comma-chat-inline-audio {
+  width: var(--container-sm);
+  max-width: 100%;
 }
 
 .comma-chat-inline-images {

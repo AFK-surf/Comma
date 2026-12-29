@@ -4,9 +4,9 @@
 # See lsun-phase2-hand.md for the VM Docs / report.md steps. Only -ApiBase selects a different service.
 param(
   [string]$CandidatePackage,
-  [string]$CandidateSha256,
-  [string]$CandidateVersion,
-  [string]$CandidateSha,
+  [string]$CandidateSha256 = "c7e7d4f27d598fe802e58997ad26b43ad6ce35c87ea8320f21d6e6f4eb5c8ef3",
+  [string]$CandidateVersion = "2.0.0-pion.8",
+  [string]$CandidateSha = "3e580a84ad4d9dd39f08f724f80a816a5ad0b776",
   [string]$Python,
   [string]$Stub,
   [string]$ApiBase = "",
@@ -17,9 +17,13 @@ param(
   [switch]$CheckKit
 )
 
-# Use the batch's candidate defaults, process ownership, redirected environment, portable extraction,
+# Use the batch's process ownership, redirected environment, portable extraction,
 # graceful quit (closing the window alone leaves Comma in the tray), registry cleanup and read-only trace scan.
-$batchArgs = @{}
+$batchArgs = @{
+  CandidateSha256 = $CandidateSha256
+  CandidateVersion = $CandidateVersion
+  CandidateSha = $CandidateSha
+}
 foreach ($key in $PSBoundParameters.Keys) {
   if ($key -notin @("ApiBase", "AutoCloseSeconds", "NoPrompt", "PromptTimeoutSeconds")) { $batchArgs[$key] = $PSBoundParameters[$key] }
 }

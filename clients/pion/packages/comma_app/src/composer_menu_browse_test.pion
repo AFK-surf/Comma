@@ -56,13 +56,12 @@ fn mb_press(t : ui::Tester, label : String) -> Unit {
 fn mb_into(t : ui::Tester, typed : String, row : String, drive~ : Bool = false) -> Unit {
   t.type_text("@" + typed)
   t.run_for(400.0)
-  let (lx, _, lw, _) = t.get(view::Role::List, label=msg("chat_mention_menu")).rect
+  let list = t.get(view::Role::List, label=msg("chat_mention_menu"))
   // (Tasks and Drive both say View more: the first is Tasks', the last Drive's)
   let mut rows = 0
   let mut at = -1
-  for b in t.all(view::Role::Button) {
-    let (x, _, w, _) = b.rect
-    if x >= lx && x + w <= lx + lw && w > 300.0 {
+  for b in t.all(view::Role::Button, within=list) {
+    if b.rect.2 > 300.0 {
       if b.label == row && (drive || at < 0) {
         at = rows
       }

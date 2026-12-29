@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import CoreVideo
 import Foundation
 
@@ -11,6 +12,7 @@ enum SyntheticChatVideo {
 
     private static let lock = NSLock()
     private nonisolated(unsafe) static var cached: Data?
+    private nonisolated(unsafe) static var cachedAudioVideo: Data?
 
     static func makeData() throws -> Data {
         lock.lock()
@@ -20,7 +22,7 @@ enum SyntheticChatVideo {
         }
         lock.unlock()
 
-        let data = try synthesize()
+        let data = try synthesize(includeAudio: false)
 
         lock.lock()
         if let existing = cached {
@@ -32,7 +34,29 @@ enum SyntheticChatVideo {
         return data
     }
 
-    private static func synthesize() throws -> Data {
+    /// Synthesizes an H.264 + AAC MP4 so tests can rewrite the video track to `vp09` while keeping a playable audio
+    /// track (reproducing `AVPlayerItem.status == .readyToPlay` with an undecodable video track).
+    static func makeAudioVideoData() throws -> Data {
+        lock.lock()
+        if let cachedAudioVideo {
+            lock.unlock()
+            return cachedAudioVideo
+        }
+        lock.unlock()
+
+        let data = try synthesize(includeAudio: true)
+
+        lock.lock()
+        if let existing = cachedAudioVideo {
+            lock.unlock()
+            return existing
+        }
+        cachedAudioVideo = data
+        lock.unlock()
+        return data
+    }
+
+    private static func synthesize(includeAudio: Bool) throws -> Data {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("comma-synthetic-chat-video-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -64,10 +88,40 @@ enum SyntheticChatVideo {
         )
         precondition(writer.canAdd(input))
         writer.add(input)
+
+        var audioInput: AVAssetWriterInput?
+        if includeAudio {
+            let audioSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 44_100,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: 64_000,
+            ]
+            let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            audio.expectsMediaDataInRealTime = false
+            precondition(writer.canAdd(audio))
+            writer.add(audio)
+            audioInput = audio
+        }
+
         guard writer.startWriting() else {
             throw writer.error ?? CocoaError(.fileWriteUnknown)
         }
         writer.startSession(atSourceTime: .zero)
+
+        if let audioInput {
+            let sampleBuffer = try makeSilentAudioSampleBuffer(sampleRate: 44_100, sampleCount: 44_100)
+            while !audioInput.isReadyForMoreMediaData {
+                if writer.status == .failed || writer.status == .cancelled {
+                    throw writer.error ?? CocoaError(.fileWriteUnknown)
+                }
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            guard audioInput.append(sampleBuffer) else {
+                throw writer.error ?? CocoaError(.fileWriteUnknown)
+            }
+            audioInput.markAsFinished()
+        }
 
         let pool = adaptor.pixelBufferPool
         for frame in 0..<frameCount {
@@ -111,6 +165,72 @@ enum SyntheticChatVideo {
 
         let raw = try Data(contentsOf: url)
         return try insertFreeAtomBeforeMoov(raw, minimumMoovOffset: minimumMoovOffset)
+    }
+
+    private static func makeSilentAudioSampleBuffer(sampleRate: Double, sampleCount: Int) throws -> CMSampleBuffer {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var formatDesc: CMAudioFormatDescription?
+        guard CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
+        ) == noErr, let formatDesc else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let byteCount = sampleCount * 2
+        var blockBuffer: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        ) == noErr, let blockBuffer else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        _ = CMBlockBufferFillDataBytes(with: 0, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: byteCount)
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),
+            presentationTimeStamp: .zero,
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        guard CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: formatDesc,
+            sampleCount: sampleCount,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 0,
+            sampleSizeArray: nil,
+            sampleBufferOut: &sampleBuffer
+        ) == noErr, let sampleBuffer else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return sampleBuffer
     }
 
     private static func insertFreeAtomBeforeMoov(_ data: Data, minimumMoovOffset: Int) throws -> Data {

@@ -11,6 +11,11 @@ describe("inline media allowlist", () => {
     ["demo.mp4", "video", "video/mp4"],
     ["demo.m4v", "video", "video/mp4"],
     ["capture.webm", "video", "video/webm"],
+    ["voice.mp3", "audio", "audio/mpeg"],
+    ["voice.m4a", "audio", "audio/mp4"],
+    ["voice.wav", "audio", "audio/wav"],
+    ["voice.aac", "audio", "audio/aac"],
+    ["voice.flac", "audio", "audio/flac"],
   ])("admits %s as %s", (fileName, kind, mediaType) => {
     expect(inlineMediaKindOf({ fileName })).toBe(kind);
     expect(inlineMediaTypeOf({ fileName })).toBe(mediaType);
@@ -23,6 +28,7 @@ describe("inline media allowlist", () => {
     "report.pdf",
     // No decoder in every shipped renderer, or codec not knowable from the name.
     "camera.heic",
+    "voice.ogg",
     // Non-visual archive, missing extension, or dotfile.
     "bundle.zip",
     "README",
@@ -55,6 +61,9 @@ describe("inline media allowlist", () => {
     ).toBe("video/mp4");
     expect(inlineMediaTypeOf({ fileName: "p.jpg", mimeType: "image/jpg" })).toBe(
       "image/jpeg"
+    );
+    expect(inlineMediaTypeOf({ fileName: "a.wav", mimeType: "audio/x-wav" })).toBe(
+      "audio/wav"
     );
   });
 

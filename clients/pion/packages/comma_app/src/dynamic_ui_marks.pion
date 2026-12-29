@@ -1,11 +1,13 @@
 // What a generated UI marks a thing with (viewDraw.ts `partTone`, `iconTone`, `rowMarks`, `facePile`; DeclarativeUiView.tsx
 // `StatusGlyph`, `StatusBadge`, `ViewMark`, `Faces`): where it stands, who it is about and the service it comes from.
 
+import "comma_app_state"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
 import "json"
 import "signals"
+import "ui"
 import "view"
 
 fn duv_status_tone(status : Option[String]) -> Option[String] {
@@ -85,13 +87,161 @@ fn duv_brand(name : Option[String]) -> Option[String] {
   }
 }
 
-// (whether an `icon` name draws anything)
-fn duv_has_mark(name : Option[String]) -> Bool {
-  duv_icon(name) is Some(_) || duv_brand(name) is Some(_)
+fn duv_is_private_ipv4(host : String) -> Bool {
+  let parts = host.split(".")
+  if parts.length() != 4 { return false }
+  let nums : Array[Int] = []
+  for p in parts {
+    if p == "" { return false }
+    let mut n = 0
+    for i in 0..<p.length() {
+      let code = p.code_unit_at(i)
+      if code < 48 || code > 57 { return false }
+      n = n * 10 + (code - 48)
+      if n > 255 { return false }
+    }
+    nums.push(n)
+  }
+  let a = nums[0]
+  let b = nums[1]
+  a == 0 || a == 10 || (a == 100 && b >= 64 && b <= 127) || a == 127 || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || a >= 224
 }
 
-// (an `icon`, `side` across: a service's logo in its own colours, or a glyph in `tone`, the weather's in its own)
-fn duv_mark_node(parent : view::View, name : Option[String], side : Double, tone : Option[String]) -> Unit {
+fn duv_is_ipv4_literal(host : String) -> Bool {
+  let parts = host.split(".")
+  if parts.length() != 4 { return false }
+  for p in parts {
+    if p == "" { return false }
+    for i in 0..<p.length() {
+      let code = p.code_unit_at(i)
+      if code < 48 || code > 57 { return false }
+    }
+  }
+  true
+}
+
+fn duv_ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i)
+    let low = if b >= 65 && b <= 90 { b + 32 } else { b }
+    sb.write_byte(low.to_byte())
+  }
+  sb.to_string()
+}
+
+fn duv_is_numeric_or_hex_label(label : String) -> Bool {
+  if label == "" { return false }
+  if label.starts_with("0x") && label.length() > 2 {
+    for i in 2..<label.length() {
+      let b = label.code_unit_at(i)
+      let is_hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+      if !is_hex { return false }
+    }
+    return true
+  }
+  for i in 0..<label.length() {
+    let b = label.code_unit_at(i)
+    if b < 48 || b > 57 { return false }
+  }
+  true
+}
+
+/// Whether `name` is a validated public `https://` App Logo URL (matches SalixStore.DynamicUIView).
+fn duv_is_https_icon_url(name : Option[String]) -> Bool {
+  match name {
+    Some(raw) => {
+      if raw.length() > 512 || !raw.starts_with("https://") { return false }
+      for i in 0..<raw.length() {
+        let code = raw.code_unit_at(i)
+        if code <= 32 || code == 127 || code == 92 { return false }
+      }
+      let rest = raw.slice(8, raw.length())
+      let mut end = rest.length()
+      for i in 0..<rest.length() {
+        let ch = rest.slice(i, i + 1)
+        if ch == "/" || ch == "?" || ch == "#" {
+          end = i
+          break
+        }
+      }
+      let authority = rest.slice(0, end)
+      if authority == "" || authority.contains("@") || authority.contains("[") { return false }
+      let host_parts = authority.split(":")
+      let host_raw = if host_parts.length() == 1 || host_parts.length() == 2 { host_parts[0] } else { "" }
+      let host = duv_ascii_lower(host_raw)
+      if host == "" || host.ends_with(".") || host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+        return false
+      }
+      if duv_is_ipv4_literal(host) {
+        // Reject leading-zero octets (octal IPv4 like 0177.0.0.1).
+        for part in host.split(".") {
+          if part.length() > 1 && part.starts_with("0") { return false }
+        }
+        !duv_is_private_ipv4(host)
+      } else {
+        let labels = host.split(".")
+        let last = labels[labels.length() - 1]
+        if duv_is_numeric_or_hex_label(last) { return false }
+        host.contains(".")
+      }
+    }
+    None => false
+  }
+}
+
+// (whether an `icon` name draws anything)
+fn duv_has_mark(name : Option[String]) -> Bool {
+  duv_icon(name) is Some(_) || duv_brand(name) is Some(_) || duv_is_https_icon_url(name)
+}
+
+// (an `icon`, `side` across: a validated public `https://` App Logo in a fixed-size rounded slot with graceful fallback,
+// a service's logo in its own colours, or a glyph in `tone`, the weather's in its own)
+fn duv_mark_node_with_media(
+  parent : view::View,
+  name : Option[String],
+  side : Double,
+  tone : Option[String],
+  media : Option[(String) -> Option[comma_app_state::MediaState]],
+  load_media : Option[(String) -> Unit],
+) -> Unit {
+  if duv_is_https_icon_url(name) {
+    let url = name.unwrap_or("")
+    let key = web_picture_key(url)
+    let corner = side * 0.225
+    match (media, load_media) {
+      (Some(get_media), Some(ask_media)) => {
+        parent.reacts(fn() { get_media(key) is None }, fn(missing : Bool) {
+          if missing { ask_media(key) }
+        })
+      }
+      _ => ()
+    }
+    // Fixed-size slot guarantees laid == 0 across loading, loaded, and fallback transitions.
+    parent.box(fn(slot : view::View) -> Unit {
+      let _ = slot.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(corner)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      slot.switch_by(fn() {
+        match media {
+          Some(get_media) => get_media(key)
+          None => None
+        }
+      }, fn(tile : view::View, st : Option[comma_app_state::MediaState]) -> Unit {
+        let _ = tile.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(corner)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        if st is Some(comma_app_state::MediaState::MediaHere(bytes, _)) && picture_sides(bytes).is_some() {
+          ui::add_image(mem_key(key), bytes)
+          let _ = tile.image(view::Live::Is(Some((mem_key(key), "", 0)))).image_covers(view::Live::Is(true)).image_fades(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Image, label="widget-logo:" + url))))
+          let _ = tile.box(fn(o : view::View) -> Unit {
+            let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
+            comma_ui::face(o, fn() { corner }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, if comma_ui::is_dark() { 0xFFFFFF1AL } else { 0x0000001AL }) })
+          })
+        } else {
+          comma_ui::face(tile, fn() { corner }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+          let _ = comma_ui::icon_node(tile, comma_icons::outlined_circle_info, side * 0.75, fn() { comma_ui::colors().fg_tertiary })
+        }
+      })
+    })
+    return
+  }
   match (duv_brand(name), duv_icon(name)) {
     (Some(brand), _) => { let _ = comma_ui::brand_logo_node(parent, brand, side) }
     (None, Some(glyph)) => {
@@ -105,6 +255,10 @@ fn duv_mark_node(parent : view::View, name : Option[String], side : Double, tone
     }
     _ => ()
   }
+}
+
+fn duv_mark_node(parent : view::View, name : Option[String], side : Double, tone : Option[String]) -> Unit {
+  duv_mark_node_with_media(parent, name, side, tone, None, None)
 }
 
 // (one glyph for each `status`: `STATUS_ICONS`)

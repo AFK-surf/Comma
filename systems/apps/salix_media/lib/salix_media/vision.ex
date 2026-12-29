@@ -43,7 +43,7 @@ defmodule SalixMedia.Vision do
     end
   end
 
-  def describe(image_url, opts \\ []) do
+  def describe(image_input, opts \\ []) do
     cfg = Keyword.get(opts, :config, %{})
     provider = HTTP.provider_config(config_to_provider(cfg))
 
@@ -59,6 +59,8 @@ defmodule SalixMedia.Vision do
       Keyword.get(opts, :max_tokens) || config_value(cfg, "max_tokens") ||
         if(reasoning?, do: @default_reasoning_max_tokens, else: @default_max_tokens)
 
+    image_parts = build_image_parts(image_input)
+
     body =
       %{
         "model" => provider.model,
@@ -66,10 +68,7 @@ defmodule SalixMedia.Vision do
           %{"role" => "system", "content" => system},
           %{
             "role" => "user",
-            "content" => [
-              %{"type" => "text", "text" => query},
-              %{"type" => "image_url", "image_url" => %{"url" => image_url}}
-            ]
+            "content" => [%{"type" => "text", "text" => query} | image_parts]
           }
         ]
       }
@@ -91,6 +90,29 @@ defmodule SalixMedia.Vision do
           {:error, {:bad_response, resp}}
       end
     end
+  end
+
+  defp build_image_parts(image_url) when is_binary(image_url) do
+    [%{"type" => "image_url", "image_url" => %{"url" => image_url}}]
+  end
+
+  defp build_image_parts(items) when is_list(items) do
+    Enum.flat_map(items, fn
+      url when is_binary(url) ->
+        [%{"type" => "image_url", "image_url" => %{"url" => url}}]
+
+      %{url: url, label: label} when is_binary(url) and is_binary(label) and label != "" ->
+        [
+          %{"type" => "text", "text" => label},
+          %{"type" => "image_url", "image_url" => %{"url" => url}}
+        ]
+
+      %{url: url} when is_binary(url) ->
+        [%{"type" => "image_url", "image_url" => %{"url" => url}}]
+
+      _other ->
+        []
+    end)
   end
 
   defp legacy(image_url, opts) do

@@ -44,6 +44,7 @@ struct Relay {
   mut nudged : Bool
   mut used : Int64
   queue : Array[RelayPacket]
+  mut pkt_drops : Int
 }
 
 /// A relay's address as this side names it: two ways to write one are one relay.
@@ -55,7 +56,7 @@ fn relay_name(address : String) -> Result[(String, LinkTarget), String] {
 fn Relay::new(tcp : TcpWaiter, roots : Roots, url : String, target : LinkTarget, seed : Bytes, own : Bool, now : Int64) -> Relay {
   Relay::{
     tcp, roots, url, target, seed, own, link: None, client: None, up: false, began: 0L, backoff: 0L, dial_at: now, must_hear: -1L,
-    nudged: false, used: now, queue: [],
+    nudged: false, used: now, queue: [], pkt_drops: 0,
   }
 }
 
@@ -63,10 +64,24 @@ fn Relay::put(self : Relay, p : RelayPacket, now : Int64) -> Unit {
   self.used = now
   if !self.up {
     self.queue.push(p)
-    drop_first(self.queue, self.queue.length() - relay_queue_away)
+    let excess = self.queue.length() - relay_queue_away
+    if excess > 0 {
+      drop_first(self.queue, excess)
+      if self.pkt_drops == 0 { the_gate.mark_stats_dirty() }
+      self.pkt_drops = self.pkt_drops + excess
+    }
   } else if self.queue.length() < relay_queue_most {
     self.queue.push(p)
+  } else {
+    if self.pkt_drops == 0 { the_gate.mark_stats_dirty() }
+    self.pkt_drops = self.pkt_drops + 1
   }
+}
+
+fn Relay::take_pkt_drops(self : Relay) -> Int {
+  let n = self.pkt_drops
+  self.pkt_drops = 0
+  n
 }
 
 /// The network changed: a dial waiting its turn goes at once, a connection is asked whether it stands.
@@ -93,7 +108,12 @@ fn Relay::down(self : Relay, now : Int64) -> Unit {
   self.client = None
   self.up = false
   self.must_hear = -1L
-  drop_first(self.queue, self.queue.length() - relay_queue_away)
+  let excess = self.queue.length() - relay_queue_away
+  if excess > 0 {
+    drop_first(self.queue, excess)
+    if self.pkt_drops == 0 { the_gate.mark_stats_dirty() }
+    self.pkt_drops = self.pkt_drops + excess
+  }
 }
 
 fn Relay::hang_up(self : Relay) -> Unit {
@@ -172,15 +192,7 @@ fn Relay::turn(self : Relay, l : RelayLink, now : Int64, into : Array[iroh_relay
           self.must_hear = now + relay_answer_us
         }
       }
-      while true {
-        match c.poll_event() {
-          Some(iroh_relay::ClientEvent::Connected) => self.up = true
-          // (a ping it did not answer ends the client while the connection still looks open)
-          Some(iroh_relay::ClientEvent::Closed(e)) => return broke(e.to_string())
-          Some(e) => into.push(e)
-          None => break
-        }
-      }
+      self.drain_events(c, into)?
     }
     None => ()
   }
@@ -189,6 +201,22 @@ fn Relay::turn(self : Relay, l : RelayLink, now : Int64, into : Array[iroh_relay
   }
   if self.must_hear >= 0L && now >= self.must_hear {
     return broke("the relay is not heard since the network changed")
+  }
+  Ok(())
+}
+
+fn Relay::drain_events(self : Relay, c : iroh_relay::RelayClient, into : Array[iroh_relay::ClientEvent]) -> Result[Unit, LinkEnd] {
+  while true {
+    match c.poll_event() {
+      Some(iroh_relay::ClientEvent::Connected) => {
+        self.up = true
+        into.push(iroh_relay::ClientEvent::Connected)
+      }
+      // (a ping it did not answer ends the client while the connection still looks open)
+      Some(iroh_relay::ClientEvent::Closed(e)) => return broke(e.to_string())
+      Some(e) => into.push(e)
+      None => break
+    }
   }
   Ok(())
 }
@@ -226,9 +254,16 @@ fn Relay::flush(self : Relay, now : Int64) -> Int64 {
 /// a slow relay is seen by QUIC as a slow network and never as memory. Datagrams of one length to one peer go in one frame.
 fn Relay::send_queue(self : Relay, l : RelayLink, c : iroh_relay::RelayClient, now : Int64) -> Result[Unit, LinkEnd] {
   let mut n = 0
+  let mut sent_n = 0
   while self.up && n < self.queue.length() {
     if l.unsent_bytes >= relay_unsent_most {
-      l.flush()?
+      match l.flush() {
+        Ok(_) => ()
+        Err(e) => {
+          drop_first(self.queue, sent_n)
+          return Err(e)
+        }
+      }
       if l.unsent_bytes >= relay_unsent_most {
         break
       }
@@ -256,13 +291,27 @@ fn Relay::send_queue(self : Relay, l : RelayLink, c : iroh_relay::RelayClient, n
     let d = iroh_relay::Datagrams::new(iroh_relay::ecn_from_bits(first.ecn), first.data.length(), all.take_imm().view(0, len))
     match c.send_datagrams(now / 1000L, first.dst, d) {
       // (over what a relay carries, or more than it takes now: let go as a network lets it go)
-      Ok(_) | Err(iroh_relay::RelayError::FrameTooLarge(_)) | Err(iroh_relay::RelayError::QueueFull) => ()
-      // The queue stays for the next connection.
-      Err(e) => return broke(e.to_string())
+      Ok(_) => sent_n = n
+      Err(iroh_relay::RelayError::FrameTooLarge(_)) | Err(iroh_relay::RelayError::QueueFull) => {
+        if self.pkt_drops == 0 { the_gate.mark_stats_dirty() }
+        self.pkt_drops = self.pkt_drops + run.length()
+        sent_n = n
+      }
+      // The queue stays for the next connection (drop only batches already handled).
+      Err(e) => {
+        drop_first(self.queue, sent_n)
+        return broke(e.to_string())
+      }
     }
-    self.frames_out(l, c)?
+    match self.frames_out(l, c) {
+      Ok(_) => ()
+      Err(e) => {
+        drop_first(self.queue, sent_n)
+        return Err(e)
+      }
+    }
   }
-  drop_first(self.queue, n)
+  drop_first(self.queue, sent_n)
   self.frames_out(l, c)?
   l.flush()
 }

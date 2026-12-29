@@ -200,7 +200,7 @@ fn b2_view(ready : Bool, users : Array[(String, String)], draft : Option[(String
     }
   }
   match draft {
-    Some((words, sources)) => rows.push(comma_core::ChatRow::Draft(comma_protocol::AssistantDraft::{ conversation_id: "c_1", draft_id: "d_1", response_key: "r_1", revision: None, source_message_ids: sources, status: comma_protocol::DraftStatus::Streaming, text: words }))
+    Some((words, sources)) => rows.push(comma_core::ChatRow::Draft(comma_protocol::AssistantDraft::{ conversation_id: "c_1", draft_id: "d_1", response_key: "r_1", revision: None, source_message_ids: sources, status: comma_protocol::DraftStatus::Streaming, text: words, ui_json: None }))
     None => ()
   }
   let ps = match error {

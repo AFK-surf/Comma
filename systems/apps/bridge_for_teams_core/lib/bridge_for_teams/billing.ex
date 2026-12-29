@@ -116,6 +116,192 @@ defmodule BridgeForTeams.Billing do
     end
   end
 
+  @doc """
+  Batch-loads billing summaries (`current_credits`, `entitlement_mode`,
+  `billing_account_id`) for a list of `%Organization{}` structs in O(1) SQL
+  queries (1-3 queries total regardless of org count), matching
+  `org_billing_summary/2` semantics including shared Team Workspace pools.
+  """
+  @spec batch_org_billing_summaries([Organization.t()], keyword() | map()) ::
+          {:ok, %{Ecto.UUID.t() => map()}} | {:error, :timeout}
+  def batch_org_billing_summaries(orgs, opts \\ [])
+
+  def batch_org_billing_summaries([], _opts), do: {:ok, %{}}
+
+  def batch_org_billing_summaries(orgs, opts) when is_list(orgs) do
+    at =
+      cond do
+        is_map(opts) -> Map.get(opts, :at) || Map.get(opts, "at")
+        is_list(opts) -> Keyword.get(opts, :at)
+        true -> nil
+      end || SystemsClock.utc_now()
+
+    deadline_ms =
+      cond do
+        is_map(opts) -> Map.get(opts, :deadline_ms) || Map.get(opts, "deadline_ms")
+        is_list(opts) -> Keyword.get(opts, :deadline_ms)
+        true -> nil
+      end
+
+    fallback_timeout =
+      cond do
+        is_map(opts) -> Map.get(opts, :timeout) || Map.get(opts, "timeout")
+        is_list(opts) -> Keyword.get(opts, :timeout)
+        true -> nil
+      end
+
+    account_ids =
+      orgs
+      |> Enum.map(& &1.billing_account_id)
+      |> Enum.filter(&is_binary/1)
+      |> Enum.uniq()
+
+    with {:ok, q1_opts} <- remaining_query_opts(deadline_ms, fallback_timeout),
+         grants_by_account = batch_active_account_grants(account_ids, at, q1_opts),
+         initial =
+           Map.new(orgs, fn %Organization{} = org ->
+             rows = Map.get(grants_by_account, org.billing_account_id, [])
+             credits = Enum.sum_by(rows, fn [_, remaining, _] -> max(remaining, 0) end)
+             mode = entitlement_mode(rows)
+             {org.id, %{org: org, credits: credits, mode: mode}}
+           end),
+         pool_candidates =
+           initial
+           |> Map.values()
+           |> Enum.filter(fn %{org: org, mode: mode} ->
+             mode != "unlimited_metered" and
+               TeamWorkspacePools.org_account?(org.billing_account_id)
+           end),
+         {:ok, shared_pools_by_account} <-
+           batch_find_shared_org_pools_bounded(pool_candidates, deadline_ms, fallback_timeout),
+         pool_ids = shared_pools_by_account |> Map.values() |> Enum.uniq(),
+         {:ok, pool_grants_by_id} <-
+           batch_active_account_grants_bounded(pool_ids, at, deadline_ms, fallback_timeout) do
+      summaries =
+        Map.new(initial, fn {org_id, %{org: org, credits: credits, mode: mode}} ->
+          case Map.get(shared_pools_by_account, org.billing_account_id) do
+            nil ->
+              {org_id,
+               %{
+                 billing_account_id: org.billing_account_id,
+                 current_credits: credits,
+                 entitlement_mode: mode
+               }}
+
+            pool_id ->
+              pool_rows = Map.get(pool_grants_by_id, pool_id, [])
+              pool_credits = Enum.sum_by(pool_rows, fn [_, remaining, _] -> max(remaining, 0) end)
+
+              {org_id,
+               %{
+                 billing_account_id: org.billing_account_id,
+                 pool_billing_account_id: pool_id,
+                 cft_shares_pool: true,
+                 current_credits: pool_credits,
+                 entitlement_mode: "metered"
+               }}
+          end
+        end)
+
+      {:ok, summaries}
+    end
+  end
+
+  defp remaining_query_opts(deadline_ms, _fallback_timeout) when is_integer(deadline_ms) do
+    remaining = deadline_ms - SystemsClock.monotonic_time(:millisecond)
+    if remaining <= 0, do: {:error, :timeout}, else: {:ok, [timeout: remaining]}
+  end
+
+  defp remaining_query_opts(_deadline_ms, timeout) when is_integer(timeout),
+    do: {:ok, [timeout: max(timeout, 1)]}
+
+  defp remaining_query_opts(_deadline_ms, _fallback_timeout), do: {:ok, []}
+
+  defp batch_active_account_grants_bounded([], _at, _deadline_ms, _fallback_timeout),
+    do: {:ok, %{}}
+
+  defp batch_active_account_grants_bounded(account_ids, at, deadline_ms, fallback_timeout) do
+    with {:ok, opts} <- remaining_query_opts(deadline_ms, fallback_timeout) do
+      {:ok, batch_active_account_grants(account_ids, at, opts)}
+    end
+  end
+
+  defp batch_find_shared_org_pools_bounded([], _deadline_ms, _fallback_timeout), do: {:ok, %{}}
+
+  defp batch_find_shared_org_pools_bounded(candidates, deadline_ms, fallback_timeout) do
+    with {:ok, opts} <- remaining_query_opts(deadline_ms, fallback_timeout) do
+      {:ok, batch_find_shared_org_pools(candidates, opts)}
+    end
+  end
+
+  defp batch_active_account_grants([], _at, _query_opts), do: %{}
+
+  defp batch_active_account_grants(billing_account_ids, at, query_opts) do
+    %{rows: rows} =
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        """
+        SELECT billing_account_id, remaining_credits, policy_snapshot
+        FROM credit_grants
+        WHERE billing_account_id = ANY($1::text[])
+          AND status = 'active'
+          AND valid_from <= $2
+          AND (expires_at IS NULL OR expires_at > $2)
+        """,
+        [billing_account_ids, at],
+        query_opts
+      )
+
+    Enum.group_by(rows, fn [account_id, _, _] -> account_id end)
+  end
+
+  defp batch_find_shared_org_pools(candidates, query_opts) do
+    {teams_pairs, legacy_accounts} =
+      Enum.reduce(candidates, {[], []}, fn %{org: org}, {teams, legacy} ->
+        case TeamWorkspacePools.org_id_from_teams_account(org.billing_account_id) do
+          {:ok, org_id} ->
+            {[{org.billing_account_id, org_id} | teams], legacy}
+
+          :error ->
+            if is_binary(org.billing_account_id) and
+                 String.starts_with?(org.billing_account_id, "bridge-ba-") do
+              {teams, [org.billing_account_id | legacy]}
+            else
+              {teams, legacy}
+            end
+        end
+      end)
+
+    teams_accounts = teams_pairs |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+    legacy_accounts = Enum.uniq(legacy_accounts)
+    all_accounts = Enum.uniq(teams_accounts ++ legacy_accounts)
+
+    if all_accounts == [] do
+      %{}
+    else
+      %{rows: rows} =
+        Ecto.Adapters.SQL.query!(
+          BillingCore.Repo,
+          """
+          SELECT a.id, p.pool_billing_account_id
+          FROM billing_accounts a
+          JOIN team_workspace_pools p
+            ON (
+              (a.id = ANY($1::text[]) AND p.org_id = SUBSTRING(a.id FROM 10))
+              OR
+              (a.id = ANY($2::text[]) AND p.org_billing_account_id = a.id)
+            )
+          WHERE a.id = ANY($3::text[])
+            AND a.surface = 'bridge'
+          """,
+          [teams_accounts, legacy_accounts, all_accounts],
+          query_opts
+        )
+
+      Map.new(rows, fn [account_id, pool_id] -> {account_id, pool_id} end)
+    end
+  end
+
   defp active_account_grants(billing_account_id, at) do
     %{rows: rows} =
       Ecto.Adapters.SQL.query!(

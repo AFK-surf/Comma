@@ -451,22 +451,49 @@ fn slack_host(target : String) -> Bool {
   host == "slack.com" || host.ends_with(".slack.com")
 }
 
+fn is_tool_command_wire(wire : String) -> Bool {
+  wire == "/computer-use" || wire == "/browser-use" || wire == "/new-task" || wire == "/mini-app-builder"
+}
+
 ///|
-/// How the field shows its tokens (styles.ts `aiInputRichToken`): each one pill in place of its label, its kind's glyph
-/// (`aiInputRichTokenIcon`: size-4, `gap-xxs` before the label) then the label, medium in `ink`, `px-xs` in,
-/// `rounded-full` as high as a line `line` of words `size`; its ground `active` while the selection `sel` holds it
-/// whole (`data-[active=true]:bg-brand-primary`), none otherwise. Their words stay the field's: the caret, a pick, a
-/// copy, an undo and the input method's composing all still of them.
+/// How the field shows its tokens (styles.ts `aiInputRichToken` and ai-input-menu.css
+/// `[data-ai-input-token][data-variant="command"]`): mention tokens draw their glyph then label in `ink` with
+/// `active` only while selected; built-in slash command tokens draw as monochrome neutral soft pills (`6px` corner,
+/// 3:4 optical left/right padding, 14px glyph) so they separate cleanly from blue `@mentions`. Their words stay the
+/// field's: the caret, a pick, a copy, an undo and the input method's composing all still of them.
 pub fn token_inlines(toks : Array[ComposerToken], ink : Int64, weight : Int, size : Double, line : Double, sel : (Int, Int), active : Int64) -> Array[ui::WordsInline] {
   let out : Array[ui::WordsInline] = []
   let (a, b) = if sel.0 <= sel.1 { sel } else { (sel.1, sel.0) }
   let ground = Some(text::ground(room=comma_tokens::space_xs / size, height=line / size, corner=line / size / 2.0))
   for t in sorted_tokens(toks) {
-    // (a ground of no colour has no room: white at no opacity, RRGGBBAA, where it is not active)
-    let bg = if a < b && a <= t.from && t.to <= b { active } else { 0xFFFFFF00L }
-    let glyph = comma_ui::svg_inline_run(token_glyph(t.wire), comma_ui::tw(4.0), size, ink, gap=comma_tokens::space_xxs)
-    let runs = [text::Run::{ ..glyph, bg, ground }, text::span(t.label, weight~, color=ink, bg~, ground~)]
-    out.push(ui::WordsInline::{ from: t.from, to: t.to, runs, hold_after: false })
+    let picked = a < b && a <= t.from && t.to <= b
+    if is_tool_command_wire(t.wire) {
+      let c = comma_ui::colors()
+      let dark = comma_ui::is_dark()
+      let cmd_ink = c.text_primary
+      let cmd_icon_ink = if dark { c.text_tertiary } else { c.text_secondary }
+      let cmd_bg = if picked {
+        comma_ui::alpha(c.text_primary, if dark { 0.18 } else { 0.13 })
+      } else {
+        comma_ui::alpha(c.text_primary, if dark { 0.09 } else { 0.06 })
+      }
+      let cmd_edge_w = if picked { comma_tokens::border_width_default } else { comma_tokens::border_width_0_5 }
+      let cmd_edge_color = if picked {
+        comma_ui::alpha(c.text_primary, if dark { 0.34 } else { 0.28 })
+      } else {
+        comma_ui::alpha(c.text_primary, if dark { 0.13 } else { 0.08 })
+      }
+      let cmd_ground = Some(text::ground(room=5.0 / size, after=2.0 / size, height=(line + comma_tokens::space_xxs) / size, corner=comma_tokens::radius_sm / size, edge_w=cmd_edge_w, edge_color=cmd_edge_color))
+      let glyph = comma_ui::svg_inline_run(token_glyph(t.wire), 14.0, size, cmd_icon_ink, gap=comma_tokens::space_xs)
+      let runs = [text::Run::{ ..glyph, bg: cmd_bg, ground: cmd_ground }, text::span(t.label, weight~, color=cmd_ink, bg=cmd_bg, ground=cmd_ground)]
+      out.push(ui::WordsInline::{ from: t.from, to: t.to, runs, hold_after: false })
+    } else {
+      // (a ground of no colour has no room: white at no opacity, RRGGBBAA, where it is not active)
+      let bg = if picked { active } else { 0xFFFFFF00L }
+      let glyph = comma_ui::svg_inline_run(token_glyph(t.wire), comma_ui::tw(4.0), size, ink, gap=comma_tokens::space_xxs)
+      let runs = [text::Run::{ ..glyph, bg, ground }, text::span(t.label, weight~, color=ink, bg~, ground~)]
+      out.push(ui::WordsInline::{ from: t.from, to: t.to, runs, hold_after: false })
+    }
   }
   out
 }

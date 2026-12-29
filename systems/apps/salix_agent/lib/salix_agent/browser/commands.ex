@@ -22,7 +22,7 @@ defmodule SalixAgent.Browser.Commands do
   @batch_leaf_ops ~w(click fill press scroll select wait navigate extract)
   # Failures before any input reached the page. A batch reports them as its
   # failed step; every other failure is an unknown outcome and fails the batch.
-  @local_failures ~w(target_not_found ambiguous_target stale_element invalid_input invalid_url wait_timeout dialog_open)
+  @local_failures ~w(target_not_found ambiguous_target stale_element invalid_input invalid_url wait_timeout dialog_open navigation_failed)
 
   def step_ops, do: @step_ops
   def local_failures, do: @local_failures
@@ -32,8 +32,12 @@ defmodule SalixAgent.Browser.Commands do
       conn: conn,
       timeout: timeout,
       tabs: %{},
+      active_tab_id: nil,
       refs: %{},
       viewers: %{},
+      screencast_pending: MapSet.new(),
+      screencast_active: MapSet.new(),
+      pending_release: MapSet.new(),
       cookies: %{},
       worlds: %{},
       frames: %{},
@@ -99,25 +103,47 @@ defmodule SalixAgent.Browser.Commands do
     end)
 
     kept_sessions = Enum.map(keep, &elem(&1, 1))
+    kept_session_set = MapSet.new(kept_sessions)
 
     state = %{
       state
       | tabs: Map.new(keep),
         refs: Map.take(state.refs, MapSet.to_list(ids)),
         viewers: Map.take(state.viewers, MapSet.to_list(ids)),
+        screencast_pending: MapSet.intersection(state.screencast_pending, ids),
+        screencast_active: MapSet.intersection(state.screencast_active, ids),
+        pending_release: MapSet.intersection(state.pending_release, kept_session_set),
         worlds: Map.take(state.worlds, kept_sessions),
         frames: Map.take(state.frames, kept_sessions),
         snapshots: Map.take(state.snapshots, MapSet.to_list(ids))
     }
 
     state = Enum.reduce(selected, state, fn info, acc -> attach(acc, info["targetId"]) end)
-    {%{"tabs" => Enum.map(selected, &tab_info/1), "truncated" => length(infos) > 32}, state}
+
+    active_tab_id =
+      if is_binary(state.active_tab_id) and Map.has_key?(state.tabs, state.active_tab_id),
+        do: state.active_tab_id,
+        else: nil
+
+    state = %{state | active_tab_id: active_tab_id}
+
+    {%{
+       "tabs" => Enum.map(selected, &tab_info/1),
+       "truncated" => length(infos) > 32,
+       "active_tab_id" => active_tab_id
+     }, state}
   end
 
   def execute(state, "new_tab", args) do
     {tabs, state} = execute(state, "tabs", args)
     if length(tabs["tabs"]) >= 32, do: fail("driver_busy")
-    cdp(state, "Target.createTarget", %{url: "about:blank"})
+    created = cdp(state, "Target.createTarget", %{url: "about:blank"})
+
+    state =
+      if is_binary(created["targetId"]),
+        do: %{state | active_tab_id: created["targetId"]},
+        else: state
+
     execute(state, "tabs", args)
   end
 
@@ -130,7 +156,11 @@ defmodule SalixAgent.Browser.Commands do
 
   defp perform(state, op, %{"tab_id" => tab} = args) do
     session = state.tabs[tab] || fail("tab_not_found")
-    mark = mark(state, tab, session)
+
+    state =
+      if op in ["stream_start", "stream_stop", "close_tab", "dialog_closed_hook"],
+        do: state,
+        else: %{state | active_tab_id: tab}
 
     case op do
       "close_tab" ->
@@ -157,19 +187,60 @@ defmodule SalixAgent.Browser.Commands do
         {%{"mime_type" => "image/jpeg", "data" => shot["data"]}, state}
 
       "dialog" ->
+        mark = mark(state, tab, session)
+        action = args["action"]
+        unless action in ["accept", "dismiss"], do: fail("invalid_input")
+
+        expected_dialog_id =
+          case Map.fetch(args, "dialog_id") do
+            :error ->
+              nil
+
+            {:ok, nil} ->
+              nil
+
+            {:ok, id} when is_binary(id) and id != "" ->
+              id
+
+            _ ->
+              fail("invalid_input")
+          end
+
         dialog = Connection.dialog(state.conn, session) || fail("invalid_input")
-        accept = args["action"] == "accept"
-        params = %{accept: accept}
 
-        params =
+        if not is_nil(expected_dialog_id) and dialog["id"] != expected_dialog_id,
+          do: fail("invalid_input")
+
+        accept = action == "accept"
+
+        prompt_text =
           if accept and dialog["type"] == "prompt" and is_binary(args["prompt_text"]),
-            do: Map.put(params, :promptText, Input.text(args["prompt_text"], 4096)),
-            else: params
+            do: Input.text(args["prompt_text"], 4096),
+            else: nil
 
-        cdp(state, "Page.handleJavaScriptDialog", params, session)
+        case Connection.handle_dialog(
+               state.conn,
+               session,
+               accept,
+               prompt_text,
+               dialog["id"],
+               state.timeout
+             ) do
+          {:ok, _} -> :ok
+          {:error, :stale_context} -> fail("browser_operation_failed")
+          {:error, reason} -> fail(reason)
+        end
+
+        state = after_dialog_closed(state, tab, session)
         receipt(state, tab, session, mark, %{"handled_dialog" => dialog})
 
+      "dialog_closed_hook" ->
+        state = after_dialog_closed(state, tab, session)
+        {%{"ok" => true}, state}
+
       "actions" ->
+        mark = mark(state, tab, session)
+
         batch(
           state,
           tab,
@@ -181,46 +252,75 @@ defmodule SalixAgent.Browser.Commands do
         )
 
       op when op in @step_ops ->
+        mark = mark(state, tab, session)
         {state, extra} = act(state, tab, session, op, args, deadline(state.timeout), true)
         receipt(state, tab, session, mark, extra, args["diff"] == true, args["observe"] != false)
 
       "input" ->
-        Input.dispatch(state, session, args["input"])
-        {%{"accepted" => true}, state}
+        {dispatch_input(state, session, args), state}
 
       "release_keys" ->
-        Input.release(state, session)
+        state =
+          if Input.release(state, session) == :deferred or
+               not is_nil(Connection.dialog(state.conn, session)) do
+            %{state | pending_release: MapSet.put(state.pending_release, session)}
+          else
+            %{state | pending_release: MapSet.delete(state.pending_release, session)}
+          end
+
         {%{"released" => true}, state}
 
       "stream_start" ->
         viewers = Map.get(state.viewers, tab, MapSet.new())
         if MapSet.size(viewers) >= 32, do: fail("driver_busy")
-
-        if MapSet.size(viewers) == 0 do
-          Connection.clear_frame(state.conn, session)
-
-          cdp(
-            state,
-            "Page.startScreencast",
-            %{format: "jpeg", quality: 60, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1},
-            session
-          )
-        end
-
+        first_viewer? = MapSet.size(viewers) == 0
         viewers = MapSet.put(viewers, args["viewer_id"] || "default")
-        {%{"streaming" => true}, %{state | viewers: Map.put(state.viewers, tab, viewers)}}
+        state = %{state | viewers: Map.put(state.viewers, tab, viewers)}
+
+        state =
+          if first_viewer? or MapSet.member?(state.screencast_pending, tab) do
+            start_screencast_or_defer(state, tab, session)
+          else
+            state
+          end
+
+        {%{"streaming" => true}, state}
 
       "stream_stop" ->
         viewers =
           Map.get(state.viewers, tab, MapSet.new())
           |> MapSet.delete(args["viewer_id"] || "default")
 
-        if MapSet.size(viewers) == 0 do
-          cdp(state, "Page.stopScreencast", %{}, session)
-          Connection.clear_frame(state.conn, session)
-        end
+        state = %{state | viewers: Map.put(state.viewers, tab, viewers)}
 
-        {%{"streaming" => false}, %{state | viewers: Map.put(state.viewers, tab, viewers)}}
+        state =
+          if MapSet.size(viewers) == 0 do
+            stopped? =
+              try do
+                cdp(state, "Page.stopScreencast", %{}, session)
+                true
+              catch
+                {:browser_error, reason} when reason in ["tab_not_found", "target_closed"] -> true
+                {:browser_error, _} -> false
+              end
+
+            Connection.clear_frame(state.conn, session)
+
+            screencast_active =
+              if stopped?,
+                do: MapSet.delete(state.screencast_active, tab),
+                else: state.screencast_active
+
+            %{
+              state
+              | screencast_pending: MapSet.delete(state.screencast_pending, tab),
+                screencast_active: screencast_active
+            }
+          else
+            state
+          end
+
+        {%{"streaming" => false}, state}
 
       _ ->
         fail("unsupported_operation")
@@ -228,6 +328,131 @@ defmodule SalixAgent.Browser.Commands do
   end
 
   defp perform(_, _, _), do: fail("invalid_input")
+
+  defp start_screencast_or_defer(state, tab, session) do
+    if not is_nil(Connection.dialog(state.conn, session)) do
+      %{state | screencast_pending: MapSet.put(state.screencast_pending, tab)}
+    else
+      Connection.clear_frame(state.conn, session)
+
+      try do
+        cdp(
+          state,
+          "Page.startScreencast",
+          %{format: "jpeg", quality: 60, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1},
+          session
+        )
+
+        %{
+          state
+          | screencast_pending: MapSet.delete(state.screencast_pending, tab),
+            screencast_active: MapSet.put(state.screencast_active, tab)
+        }
+      catch
+        {:browser_error, "dialog_open"} ->
+          # Connection may already have transmitted Page.startScreencast before the dialog opened,
+          # so keep screencast_active set until a subsequent stopScreencast succeeds.
+          %{
+            state
+            | screencast_pending: MapSet.put(state.screencast_pending, tab),
+              screencast_active: MapSet.put(state.screencast_active, tab)
+          }
+      end
+    end
+  end
+
+  defp after_dialog_closed(state, tab, session) do
+    state =
+      if MapSet.member?(state.pending_release, session) and
+           is_nil(Connection.dialog(state.conn, session)) do
+        released =
+          try do
+            Input.release(state, session)
+          catch
+            {:browser_error, _} -> :deferred
+          end
+
+        if released == :ok,
+          do: %{state | pending_release: MapSet.delete(state.pending_release, session)},
+          else: state
+      else
+        state
+      end
+
+    viewers = Map.get(state.viewers, tab, MapSet.new())
+
+    cond do
+      MapSet.member?(state.screencast_pending, tab) and MapSet.size(viewers) > 0 ->
+        start_screencast_or_defer(state, tab, session)
+
+      MapSet.size(viewers) == 0 and MapSet.member?(state.screencast_active, tab) and
+          is_nil(Connection.dialog(state.conn, session)) ->
+        stopped? =
+          try do
+            cdp(state, "Page.stopScreencast", %{}, session)
+            true
+          catch
+            {:browser_error, reason} when reason in ["tab_not_found", "target_closed"] -> true
+            {:browser_error, _} -> false
+          end
+
+        if stopped? do
+          Connection.clear_frame(state.conn, session)
+          %{state | screencast_active: MapSet.delete(state.screencast_active, tab)}
+        else
+          state
+        end
+
+      true ->
+        state
+    end
+  end
+
+  defp dispatch_input(state, session, %{"inputs" => inputs}) when not is_nil(inputs) do
+    unless is_list(inputs) and inputs != [] and length(inputs) <= 32,
+      do: fail("invalid_input")
+
+    # Validate the entire batch up front so a later invalid item never leaves earlier ones executed.
+    validated = Enum.map(inputs, &Input.validate/1)
+
+    Enum.reduce_while(validated, {:ok, 0}, fn {method, params}, {:ok, count} ->
+      case cdp(state, method, params, session) do
+        %{"dialog" => true, "sent" => false, "dialog_info" => dialog} ->
+          {:halt, {:dialog_open, count, dialog}}
+
+        %{"dialog" => true, "sent" => true, "dialog_info" => dialog} ->
+          {:halt, {:triggered_dialog, count + 1, dialog}}
+
+        _ ->
+          {:cont, {:ok, count + 1}}
+      end
+    end)
+    |> case do
+      {:ok, count} ->
+        %{"accepted" => count}
+
+      {:dialog_open, count, dialog} ->
+        %{"accepted" => count, "dialog_open" => true, "dialog" => dialog}
+
+      {:triggered_dialog, count, dialog} ->
+        %{"accepted" => count, "triggered_dialog" => true, "dialog" => dialog}
+    end
+  end
+
+  defp dispatch_input(state, session, args) do
+    {method, params} = Input.validate(args["input"])
+
+    case cdp(state, method, params, session) do
+      %{"dialog" => true, "sent" => false, "dialog_info" => dialog} ->
+        %{"accepted" => false, "dialog_open" => true, "dialog" => dialog}
+
+      %{"dialog" => true, "sent" => true, "dialog_info" => dialog} ->
+        %{"accepted" => true, "triggered_dialog" => true, "dialog" => dialog}
+
+      _ ->
+        %{"accepted" => true}
+    end
+  end
 
   # One step of a batch or a single action. Returns the state and receipt extras.
   defp act(state, tab, session, "navigate", args, deadline, _check_popups?) do
@@ -247,7 +472,7 @@ defmodule SalixAgent.Browser.Commands do
     state =
       try do
         result = cdp(state, "Page.navigate", %{url: url}, session)
-        if result["errorText"], do: fail("browser_operation_failed")
+        if result["errorText"], do: fail("navigation_failed")
         # The loader identity prevents a previous document's readyState from
         # completing this navigation before the new document commits.
         wait_until_state(remaining(deadline, state.timeout), state, fn acc ->

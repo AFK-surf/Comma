@@ -48,3 +48,55 @@ pub fn AppModel::direct_send_state(self : AppModel, key : String) -> Option[(Int
   }
   None
 }
+
+// (records `key` as refused before any row was made anywhere; keeps the newest 16)
+fn AppModel::direct_send_mark_nothing(self : AppModel, key : String) -> Unit {
+  let now = signals::untracked(fn() { self.direct_sends_nothing.get() })
+  let all : Array[String] = []
+  for k in now {
+    if k != key {
+      all.push(k)
+    }
+  }
+  all.push(key)
+  let drop = if all.length() > 16 { all.length() - 16 } else { 0 }
+  let next : Array[String] = []
+  for i in drop..<all.length() {
+    next.push(all[i])
+  }
+  self.direct_sends_nothing.set(next)
+}
+
+// (removes `key` from `direct_sends_nothing` when reused for a new send; no write if absent)
+fn AppModel::direct_send_clear_nothing(self : AppModel, key : String) -> Unit {
+  let now = signals::untracked(fn() { self.direct_sends_nothing.get() })
+  let mut found = false
+  for k in now {
+    if k == key {
+      found = true
+      break
+    }
+  }
+  if !found {
+    return
+  }
+  let next : Array[String] = []
+  for k in now {
+    if k != key {
+      next.push(k)
+    }
+  }
+  self.direct_sends_nothing.set(next)
+}
+
+///|
+/// Whether the send under `key` was refused at once before any row of it was made anywhere
+/// (`AppAction::DirectSendMadeNothing`). Read where it is called (tracked).
+pub fn AppModel::direct_send_made_nothing(self : AppModel, key : String) -> Bool {
+  for k in self.direct_sends_nothing.get() {
+    if k == key {
+      return true
+    }
+  }
+  false
+}

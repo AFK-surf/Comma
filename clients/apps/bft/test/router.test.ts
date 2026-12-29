@@ -274,6 +274,9 @@ describe("BFT router", () => {
   });
 
   it("serves each onboarding wizard step outside any organization", () => {
+    expect(matchRoute("/onboarding/team")).toEqual({ name: "team-onboarding" });
+    expect(matchRoute("/onboarding/team/")).toEqual({ name: "team-onboarding" });
+    expect(matchRoute("/onboarding/team/slack")).toEqual({ name: "team-onboarding" });
     expect(matchRoute("/onboarding")).toEqual({
       name: "onboarding",
       step: "capabilities",

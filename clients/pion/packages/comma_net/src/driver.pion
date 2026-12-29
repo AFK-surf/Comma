@@ -101,6 +101,8 @@ pub enum HostCall {
   // A socket through Salix (`Effect::MeshCarry`): id, URL, single-use ticket; its close.
   MeshCarry(Int, String, String)
   MeshUncarry(Int)
+  // Analytics consent state for mesh telemetry: (generation, enabled).
+  MeshStatsConsent(Int, Bool)
   // Usage analytics (analytics_send.pion): one event's body to send to `<base>/i/v0/e/` (generation, tag, base, body: a
   // tag above 0 names a crash report, 0 none); and the consent turned off, its new generation: what is queued or under
   // way of an older one is dropped.
@@ -299,6 +301,8 @@ pub enum NetEvent {
   MeshVia(String, String, Int)
   // A held station link failed or refused with no ask waiting: (link, refused, code, message, epoch).
   MeshHoldFailed(String, Bool, String, String, Int)
+  // Periodic or requested zero-PII mesh telemetry snapshot (`comma_mesh_summary`), tagged with consent generation.
+  MeshStats(Int, comma_mesh::MeshStatsSample)
   // A usage analytics event's end (analytics_send.pion): its generation, tag and status (0 not sent: dropped or
   // failed).
   AnalyticsDone(Int, Int, Int)
@@ -406,6 +410,8 @@ pub struct NetHost {
   // The mesh (mesh_link.pion): whether this app reaches stations, and its thread's inbox once it runs.
   mut mesh_on : Bool
   mut mesh : Option[Channel[MeshJob]]
+  // Latest analytics consent deferred until the mesh thread is started by actual business traffic.
+  mut mesh_stats_consent : Option[(Int, Bool)]
   // Where stations are known to be when the host knows (an end-to-end run's loopback station): id → `ip:port`s.
   mut mesh_peers : ImmArray[(String, ImmArray[String])]
   // An end-to-end run's web picture hosts (web_pin.pion): what a host resolves to (an entry `@wait:<ms>` first: it
@@ -421,6 +427,8 @@ pub struct NetHost {
   // How the system's idle seconds are read here (`set_idle_reader`: the desktop's hostapi::system_idle_seconds); -1
   // where none is given (the phones).
   mut idle_reader : () -> Double
+  // How the process's open handle/FD count is read on the background mesh thread (0 where unavailable).
+  mut open_handles_reader : () -> Int
   // Sign-ins' loopback listeners by id, and the returns waiting for their page (`<id>:<visit>` -> (id, connection)).
   loops : Map[Int, LoopListener]
   loop_held : Map[String, (Int, Int)]
@@ -450,6 +458,7 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     whiteboard_ws: VoiceSocketManager::new(),
     mesh_on: false,
     mesh: None,
+    mesh_stats_consent: None,
     mesh_peers: ImmArray::new(),
     web_hosts: ImmArray::new(),
     web_serve: ImmArray::new(),
@@ -457,6 +466,7 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     analytics: AnalyticsSends::new(),
     analytics_fixture: None,
     idle_reader: fn() { -1.0 },
+    open_handles_reader: fn() { 0 },
     loops: Map::new(),
     loop_held: Map::new(),
     provider_fixture: None,
@@ -476,6 +486,12 @@ pub fn NetHost::set_analytics_fixture(self : NetHost, origin : Origin, backoff_m
 /// cannot tell.
 pub fn NetHost::set_idle_reader(self : NetHost, f : () -> Double) -> Unit {
   self.idle_reader = f
+}
+
+///|
+/// How this host reads the process's open file descriptors/handles on the background mesh thread.
+pub fn NetHost::set_open_handles_reader(self : NetHost, f : () -> Int) -> Unit {
+  self.open_handles_reader = f
 }
 
 ///|
@@ -524,6 +540,10 @@ fn NetHost::mesh_jobs(self : NetHost, w : World, s : Scope) -> Channel[MeshJob] 
       let peers = self.mesh_peers
       spawn(s, fn() -> Unit { run_mesh(w, s, on, jobs, events, peers~) })
       self.mesh = Some(jobs)
+      match self.mesh_stats_consent {
+        Some((gen, enabled)) => send_mesh_job(jobs, MeshJob::StatsConsent(gen, enabled))
+        None => ()
+      }
       jobs
     }
   }
@@ -618,6 +638,11 @@ fn NetHost::shut(self : NetHost, w : World) -> Unit {
 fn NetHost::receive(self : NetHost, ev : NetEvent) -> NetEvent {
   // A request or stream that reached its end needs no interrupt any more.
   match ev {
+    NetEvent::MeshStats(gen, sample) => {
+      let fds = (self.open_handles_reader)()
+      let max_fds = if fds > sample.open_fds_max { fds } else { sample.open_fds_max }
+      return NetEvent::MeshStats(gen, comma_mesh::MeshStatsSample::{ ..sample, open_fds_max: max_fds })
+    }
     NetEvent::Http(id, _, _, _) => self.cancels.remove(id)
     NetEvent::HttpFailed(id, _) => self.cancels.remove(id)
     NetEvent::StreamEnd(id, _, _) => self.cancels.remove(id)
@@ -756,6 +781,13 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     match self.mesh {
       Some(j) => send_mesh_job(j, MeshJob::Uncarry(id))
       None => ()
+    }
+    HostCall::MeshStatsConsent(gen, enabled) => {
+      self.mesh_stats_consent = Some((gen, enabled))
+      match self.mesh {
+        Some(j) => send_mesh_job(j, MeshJob::StatsConsent(gen, enabled))
+        None => ()
+      }
     }
     HostCall::AnalyticsCapture(gen, tag, base, body) => self.analytics_capture(w, s, gen, tag, base, body)
     HostCall::AnalyticsStop(gen) => self.analytics_stop(gen)
@@ -976,13 +1008,74 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
   })
 }
 
-// No vault, cookies or API headers. A signed object asks for its range, a web picture for an image.
+// Short-TTL (30s) verified-public-IP DNS cache for signed-media storage hosts (`MediaGet`).
+// Only caches an address AFTER `web_pin_target` verified EVERY resolved address for `host` was public.
+let PINNED_DNS_TTL_MS : Int64 = 30000L
+let PINNED_DNS_MAX : Int = 32
+let pinned_dns_cache : Mutex[Array[(String, String, Int64)]] = Mutex::new([])
+
+fn pinned_dns_lookup(w : World, host : String) -> Option[String] {
+  let norm = comma_protocol::ascii_lower(host)
+  let now = clock_now_ms(w)
+  let mut hit : Option[String] = None
+  pinned_dns_cache.with_lock(fn(entries : Array[(String, String, Int64)]) -> Unit {
+    let mut i = 0
+    while i < entries.length() {
+      let age = now - entries[i].2
+      if age < 0L || age >= PINNED_DNS_TTL_MS {
+        let _ = entries.remove(i)
+      } else {
+        if entries[i].0 == norm {
+          hit = Some(entries[i].1)
+        }
+        i = i + 1
+      }
+    }
+  })
+  hit
+}
+
+fn pinned_dns_put(w : World, host : String, address : String) -> Unit {
+  let norm = comma_protocol::ascii_lower(host)
+  let now = clock_now_ms(w)
+  pinned_dns_cache.with_lock(fn(entries : Array[(String, String, Int64)]) -> Unit {
+    let mut i = 0
+    while i < entries.length() {
+      if entries[i].0 == norm || now - entries[i].2 >= PINNED_DNS_TTL_MS {
+        let _ = entries.remove(i)
+      } else {
+        i = i + 1
+      }
+    }
+    while entries.length() >= PINNED_DNS_MAX {
+      let _ = entries.remove(0)
+    }
+    entries.push((norm, address, now))
+  })
+}
+
+fn pinned_dns_evict(host : String) -> Unit {
+  let norm = comma_protocol::ascii_lower(host)
+  pinned_dns_cache.with_lock(fn(entries : Array[(String, String, Int64)]) -> Unit {
+    let mut i = 0
+    while i < entries.length() {
+      if entries[i].0 == norm {
+        let _ = entries.remove(i)
+      } else {
+        i = i + 1
+      }
+    }
+  })
+}
+
+// No vault, cookies or API headers. A signed object asks for its range (and reuses pinned keep-alive), a web picture
+// asks for an image on a single-use connection.
 fn web_get_request(origin : Origin, path : String, media_range : Option[String]) -> Result[Bytes, String] {
   let headers = match media_range {
     Some(range) => [("range", range)]
     None => [("accept", "image/*")]
   }
-  encode_request(origin, "GET", path, headers, None, None, keep_alive=false)
+  encode_request(origin, "GET", path, headers, None, None, keep_alive=media_range.is_some())
 }
 
 struct WebReply {
@@ -1075,7 +1168,8 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
         fixture = Some(h.1)
       }
     }
-    let resolved : Result[Array[(Int, String)], String] = match fixture {
+    let mut cached_dns = false
+    let address = match fixture {
       Some(addrs) => {
         let out : Array[(Int, String)] = []
         for a in addrs {
@@ -1085,19 +1179,44 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
             out.push((if a.contains(":") { 6 } else { 4 }, a))
           }
         }
-        Ok(out)
+        if intr.fired() {
+          return
+        }
+        match web_pin_target(Ok(out)) {
+          Ok(a) => a
+          Err(_) => {
+            events.send(NetEvent::HttpFailed(id, "refused"))
+            return
+          }
+        }
       }
-      None => comma_tls::resolve_all(w, origin.host, WEB_RESOLVE_TIMEOUT_MS, intr)
-    }
-    // (given up while it resolved: nothing is dialed, whatever it resolved to)
-    if intr.fired() {
-      return
-    }
-    let address = match web_pin_target(resolved) {
-      Ok(a) => a
-      Err(_) => {
-        events.send(NetEvent::HttpFailed(id, "refused"))
-        return
+      None => {
+        let cached = if media { pinned_dns_lookup(w, origin.host) } else { None }
+        match cached {
+          Some(a) => {
+            cached_dns = true
+            a
+          }
+          None => {
+            let resolved = comma_tls::resolve_all(w, origin.host, WEB_RESOLVE_TIMEOUT_MS, intr)
+            // (given up while it resolved: nothing is dialed, whatever it resolved to)
+            if intr.fired() {
+              return
+            }
+            match web_pin_target(resolved) {
+              Ok(a) => {
+                if media {
+                  pinned_dns_put(w, origin.host, a)
+                }
+                a
+              }
+              Err(_) => {
+                events.send(NetEvent::HttpFailed(id, "refused"))
+                return
+              }
+            }
+          }
+        }
       }
     }
     let mut served = -1
@@ -1106,13 +1225,16 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
         served = v.1
       }
     }
-    let _ = dials.fetch_add(1)
     let reply = WebReply::new(media, max)
     let on_event = fn(ev : ResponseEvent) -> Bool { reply.feed(ev) && !intr.fired() }
+    let on_dial = fn() -> Unit { let _ = dials.fetch_add(1) }
     let r = if served > 0 {
-      exchange_pinned(w, Origin::{ scheme: origin.scheme, host: origin.host, port: served }, "127.0.0.1", encoded, intr, WEB_CONNECT_TIMEOUT_MS, on_event)
+      exchange_pinned_pooled(w, Origin::{ scheme: origin.scheme, host: origin.host, port: served }, "127.0.0.1", encoded, intr, WEB_CONNECT_TIMEOUT_MS, on_event, pool=media, on_dial~)
     } else {
-      exchange_pinned(w, origin, address, encoded, intr, WEB_CONNECT_TIMEOUT_MS, on_event)
+      exchange_pinned_pooled(w, origin, address, encoded, intr, WEB_CONNECT_TIMEOUT_MS, on_event, pool=media, on_dial~)
+    }
+    if cached_dns && (r is Err(_) || reply.status >= 500) {
+      pinned_dns_evict(origin.host)
     }
     if intr.fired() {
       return

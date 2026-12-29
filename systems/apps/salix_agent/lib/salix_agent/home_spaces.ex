@@ -1,35 +1,39 @@
 defmodule SalixAgent.HomeSpaces do
   @moduledoc """
-  Whether Home Spaces (`home_spaces_enabled`) is on for the Group a tool call or
-  a disclosure belongs to.
+  Home Spaces & Widgets availability for tool disclosure, tool execution
+  (`home.space.*`, `home.widget.*`), and `ui.create` `$size` / level-5
+  capabilities.
 
-  Comma owns the flag (`Comma.HomeSpaces.Availability`: the admin policy, then
-  the choice of the Group's owner). Salix asks it as `SalixAgent.TeamWorkspace`
-  does, without a compile-time dependency. An answer Salix cannot get is off: a
-  client that lacks Home Spaces must not receive its widgets.
+  Home Spaces & Widgets is generally available for all workspaces; guest
+  restrictions are enforced independently by `SalixAgent.GuestPolicy`.
   """
 
-  @availability :"Elixir.Comma.HomeSpaces.Availability"
-
-  @spec enabled?(map()) :: boolean()
-  def enabled?(ctx) when is_map(ctx) do
-    case ctx[:group_id] || ctx["group_id"] do
-      group_id when is_binary(group_id) and group_id != "" -> group_enabled?(group_id)
-      _ -> false
-    end
+  @doc "Returns true when `tool_name` belongs to the Home Spaces & Widgets tool family."
+  @spec home_tool?(String.t() | term()) :: boolean()
+  def home_tool?(name) when is_binary(name) do
+    String.starts_with?(name, "home.space.") or String.starts_with?(name, "home.widget.")
   end
 
-  def enabled?(_ctx), do: false
+  def home_tool?(_), do: false
 
-  defp group_enabled?(group_id) do
-    availability = SystemsRuntime.get_env(:salix_agent, :home_spaces_mod, @availability)
+  @doc "Returns true for all non-guest contexts (Home Spaces & Widgets is GA)."
+  @spec enabled?(map() | nil) :: boolean()
+  def enabled?(%{guest_policy: :restricted}), do: false
+  def enabled?(%{"guest_policy" => "restricted"}), do: false
+  def enabled?(_ctx), do: true
 
-    Code.ensure_loaded?(availability) and
-      function_exported?(availability, :enabled_for_ctx?, 1) and
-      apply(availability, :enabled_for_ctx?, [%{group_id: group_id}]) == true
-  rescue
-    _ -> false
-  catch
-    :exit, _ -> false
+  @doc "Disclosure filter compatible with `SalixAgent.ToolDisclosure`."
+  @spec allowed_disclosure?(map(), map()) :: boolean()
+  def allowed_disclosure?(ctx, candidate) when is_map(candidate) do
+    name = Map.get(candidate, "name") || Map.get(candidate, :name)
+    allowed_tool?(ctx, name)
+  end
+
+  def allowed_disclosure?(_ctx, _candidate), do: true
+
+  @doc "Execution guard for `home.space.*` and `home.widget.*` tool handlers."
+  @spec allowed_tool?(map(), String.t() | term()) :: boolean()
+  def allowed_tool?(ctx, name) do
+    if home_tool?(name), do: enabled?(ctx), else: true
   end
 end

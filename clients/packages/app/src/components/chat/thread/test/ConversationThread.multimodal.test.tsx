@@ -20,6 +20,10 @@ import {
   normalizeServerMessages,
 } from "@comma/core/chat";
 import { messageMarkdown } from "@comma/core/markdown";
+import {
+  ChatPanelMediaSurfaceProvider,
+  ChatPanelPictureInPictureProvider,
+} from "@comma/ui/components/chat-panel";
 import { installUiClock } from "@comma/ui/clock";
 import { createVirtualUiClock } from "@comma/ui/clock/virtual";
 
@@ -885,6 +889,113 @@ describe("real chat Markdown and attachment composition", () => {
       await waitFor(() => expect(fileCard(1)).toHaveTextContent("demo.webm"));
       expect(container.querySelector("video")).toBeNull();
     });
+  });
+});
+
+const playSound = async () => {
+  const row = within(await screen.findByTestId("chat-attachment-audio-msg_sound-0"));
+  fireEvent.click(row.getByRole("button", { name: "Play audio" }));
+  await row.findByRole("button", { name: "Pause audio" });
+};
+const miniPlayer = () =>
+  screen.queryByRole("region", { name: "Mini player: theme.mp3" });
+
+describe("an agent's sound that plays on", () => {
+  const sound = message("msg_sound", "assistant", "Here is the theme.", {
+    attachments: [
+      {
+        attachmentIndex: 0,
+        blockType: "file",
+        fileName: "theme.mp3",
+        mimeType: "audio/mpeg",
+        size: 4096,
+      },
+    ],
+  });
+  const talk = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, index) => [
+      message(`msg_ask_${from + index}`, "user", `Question ${from + index}`),
+      message(`msg_answer_${from + index}`, "assistant", `Answer ${from + index}`),
+    ]).flat();
+
+  function renderSound() {
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined);
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "fileStream"
+          ? { status: "ready", url: "comma-file://stream/theme" }
+          : undefined,
+    });
+    const onExitReplyThread = vi.fn();
+    const thread = ({
+      messages = [sound],
+      onScreen = true,
+      replying = false,
+    }: {
+      messages?: ChatMessage[];
+      onScreen?: boolean;
+      replying?: boolean;
+    }) =>
+      core.wrap(
+        <ChatPanelPictureInPictureProvider>
+          <ChatPanelMediaSurfaceProvider visible={onScreen}>
+            <ConversationThread
+              live
+              conversationId="cnv_sound"
+              groupId="grp_1"
+              messages={messages}
+              onDiscard={noop}
+              onExitReplyThread={onExitReplyThread}
+              onRetry={noop}
+              replyThread={
+                replying ? { rootId: "msg_answer_0", targetId: undefined } : undefined
+              }
+              workspaceId="wsp_1"
+            />
+          </ChatPanelMediaSurfaceProvider>
+        </ChatPanelPictureInPictureProvider>
+      );
+    const view = render(thread({}));
+    return {
+      onExitReplyThread,
+      show: (next: Parameters<typeof thread>[0]) => view.rerender(thread(next)),
+    };
+  }
+  afterEach(() => vi.restoreAllMocks());
+
+  it("keeps its message while the chat goes on past what stays mounted", async () => {
+    const { show } = renderSound();
+    await playSound();
+    // One turn at a time, as they come in while the reader is at the end.
+    for (let turns = 1; turns <= 12; turns += 1) {
+      show({ messages: [sound, ...talk(0, turns)] });
+    }
+    show({ messages: [sound, ...talk(0, 12)], onScreen: false });
+    const mini = within(miniPlayer()!);
+    expect(mini.getByRole("button", { name: "Pause audio" })).toBeEnabled();
+
+    // Closed, its message is one of the history again.
+    fireEvent.click(mini.getByRole("button", { name: "Close" }));
+    show({ messages: [sound, ...talk(0, 13)] });
+    await waitFor(() =>
+      expect(screen.queryByTestId("chat-attachment-audio-msg_sound-0")).toBeNull()
+    );
+  });
+
+  it("stays in reach over an open reply thread, and the way back closes that", async () => {
+    const { onExitReplyThread, show } = renderSound();
+    await playSound();
+    const messages = [sound, ...talk(0, 1)];
+    show({ messages });
+    expect(miniPlayer()).toBeNull();
+    show({ messages, replying: true });
+    fireEvent.click(
+      within(miniPlayer()!).getByRole("button", { name: "Jump to message" })
+    );
+    expect(onExitReplyThread).toHaveBeenCalledOnce();
+    show({ messages });
+    expect(miniPlayer()).toBeNull();
   });
 });
 

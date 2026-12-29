@@ -16,7 +16,7 @@
 //   back once it is in front again. The Dock's badge counts the unread, on macOS and Linux only.
 // - Launch at login (`hostapi::auto_launch` / `set_auto_launch`).
 // - Updates (Invar's `updater`): the release feed fetched on a worker thread (comma_net's HTTPS), checked
-//   (`updater::check_for_update`: a newer version code, a delta where one fits), then downloaded, checked against its
+//   (its signature by a pinned key, a newer version code), then downloaded, checked against its
 //   SHA-256 and put in place by the host (`hostapi::update_fetch`, `update_state`, `update_apply`).
 // - The security check's page in a web view of the app's own (`ui::NativeView::site`): a frame round the API's page
 //   whose token comes back as `CoreCmd::AnswerCaptcha` (comma_app_state `captcha_frame_html`, `captcha_answer`).
@@ -211,6 +211,8 @@ pub enum UpdateCmd {
   CheckFeed(String, Int)
   // (an inheriting Windows build's check through its Velopack install: velopack_host.pion)
   VeloCheck(VeloCtx)
+  // (Invar's signed feed, then the Velopack install's where the first has no manifest: the feed's URL, this build's code)
+  BridgeCheck(VeloCtx, String, Int)
   // (its candidate handed to Update.exe, asked by the button)
   VeloHandOver(VeloCtx)
 }
@@ -221,7 +223,7 @@ pub enum UpdateCmd {
 pub enum UpdateEv {
   Newer(String, String, String, Double, String, String)
   NotNewer
-  FeedFailed(String)
+  FeedFailed(comma_app_state::UpdateView)
   // (the Velopack path: a download's version and percent; what a check came to; a hand-over started, or why not)
   VeloProgress(String, Int)
   VeloDone(VeloOutcome)
@@ -301,6 +303,14 @@ fn update_exchange(
 
 // GET `url` (http or https) through comma_net's transport: the body, or why not.
 fn fetch_text(w : World, url : String, timeout_ms~ : Int = 30000) -> Result[String, String] {
+  match fetch_if_there(w, url, timeout_ms)? {
+    Some(text) => Ok(text)
+    None => Err("the feed answered 404")
+  }
+}
+
+// (None: the server says there is no such file)
+fn fetch_if_there(w : World, url : String, timeout_ms : Int) -> Result[Option[String], String] {
   let o = comma_net::parse_origin(url)?
   let origin = comma_app_state::url_origin(url)
   let path = if url.length() > origin.length() { url.slice(origin.length(), url.length()) } else { "/" }
@@ -315,40 +325,88 @@ fn fetch_text(w : World, url : String, timeout_ms~ : Int = 30000) -> Result[Stri
     }
     true
   })?
+  if status == 404 {
+    return Ok(None)
+  }
   if status != 200 {
     return Err("the feed answered " + status.to_string())
   }
-  Ok(body.to_string())
+  Ok(Some(body.to_string()))
+}
+
+// The native host currently supplies diagnostic text and no common error code.
+fn native_update_failure(error : String) -> comma_app_state::UpdateView {
+  let lower = comma_protocol::ascii_lower(error)
+  if lower == "mismatch" || lower.contains("sha-256") || lower.starts_with("not signed as this app") || lower == "no code signing here" {
+    return comma_app_state::UpdateView::Untrusted
+  }
+  if lower.contains("disk full") || lower.contains("no space left") || lower.contains("permission denied") ||
+    lower.contains("access is denied") || lower.contains("read-only file system") ||
+    lower.starts_with("cannot write to ") || lower.starts_with("can't write stage ") ||
+    lower.starts_with("can't create staging dir ") || lower.starts_with("the package could not be written") ||
+    lower == "no updates folder" {
+    return comma_app_state::UpdateView::UpdateStorageError
+  }
+  if lower.starts_with("http ") || lower.starts_with("status ") || lower.starts_with("connection closed at ") ||
+    lower.starts_with("the server answered ") || lower.contains("network connection") ||
+    lower == "update download timed out" || lower == "update feed timed out" {
+    return comma_app_state::UpdateView::UpdateNetworkError
+  }
+  comma_app_state::UpdateView::UpdateFailed(error)
+}
+
+fn assess_update_feed(text : String, url : String, code : Int, keys : UpdateKeys, channel : String, now_unix : Int64) -> UpdateEv {
+  let feed = match read_update_feed(text, keys, channel, now_unix) {
+    Ok(feed) => feed
+    Err(e) => {
+      hostapi::log("update feed rejected: " + e)
+      return UpdateEv::FeedFailed(comma_app_state::UpdateView::Untrusted)
+    }
+  }
+  match updater::select_artifact(feed, code, trusted_raw=feed.raw) {
+    Err(e) => UpdateEv::FeedFailed(comma_app_state::UpdateView::UpdateFailed(e))
+    Ok(None) => UpdateEv::NotNewer
+    Ok(Some(a)) => {
+      let base = url_dir(url)
+      let delta = if a.is_delta { delta_json(base, a, feed) } else { "" }
+      UpdateEv::Newer(feed.version, base + feed.file, feed.sha256, feed.size.to_double(), feed.file, delta)
+    }
+  }
 }
 
 ///|
 /// The update worker's step (its own thread: never the render thread's): the feed read and checked.
-pub fn update_step(w : World, cmd : UpdateCmd, emit : (UpdateEv) -> Unit) -> Unit {
+pub fn update_step(w : World, cmd : UpdateCmd, emit : (UpdateEv) -> Unit, keys~ : UpdateKeys = UpdateKeys::empty(), channel~ : String = "") -> Unit {
   match cmd {
     UpdateCmd::VeloCheck(c) => emit(UpdateEv::VeloDone(velo_check(w, c, fn(v : String, pct : Int) { emit(UpdateEv::VeloProgress(v, pct)) })))
+    UpdateCmd::BridgeCheck(c, url, code) =>
+    bridge_step(
+      fn() { fetch_if_there(w, url, 30000) },
+      fn(text : String) { assess_update_feed(text, url, code, keys, channel, clock_now_ms(w) / 1000L) },
+      fn() { update_step(w, UpdateCmd::VeloCheck(c), emit) },
+      emit,
+    )
     UpdateCmd::VeloHandOver(c) => emit(UpdateEv::VeloHandedOver(velo_hand_over(w, c, "button")))
     UpdateCmd::CheckFeed(url, code) =>
     match fetch_text(w, url) {
-      Err(e) => emit(UpdateEv::FeedFailed(e))
-      Ok(text) => {
-        let feed = match updater::parse_release_feed(text) {
-          Ok(f) => f
-          Err(e) => {
-            emit(UpdateEv::FeedFailed(e))
-            return
-          }
-        }
-        match updater::check_for_update(text, code) {
-          Err(e) => emit(UpdateEv::FeedFailed(e))
-          Ok(None) => emit(UpdateEv::NotNewer)
-          Ok(Some(a)) => {
-            let base = url_dir(url)
-            // (a delta from this build: the host takes it, and the whole package where it fails)
-            let delta = if a.is_delta { delta_json(base, a, feed) } else { "" }
-            emit(UpdateEv::Newer(feed.version, base + feed.file, feed.sha256, feed.size.to_double(), feed.file, delta))
-          }
-        }
+      Err(e) => {
+        hostapi::log("update feed request failed: " + e)
+        emit(UpdateEv::FeedFailed(comma_app_state::UpdateView::UpdateNetworkError))
       }
+      Ok(text) => emit(assess_update_feed(text, url, code, keys, channel, clock_now_ms(w) / 1000L))
+    }
+  }
+}
+
+// (only a manifest that is not there leaves the check to Velopack. One that does not verify is said and ends the check:
+// the unsigned way must not be how a signed feed that was tampered with goes on)
+fn bridge_step(fetch : () -> Result[Option[String], String], assess : (String) -> UpdateEv, velopack : () -> Unit, emit : (UpdateEv) -> Unit) -> Unit {
+  match fetch() {
+    Ok(Some(text)) => emit(assess(text))
+    Ok(None) => velopack()
+    Err(e) => {
+      hostapi::log("update feed request failed: " + e)
+      emit(UpdateEv::FeedFailed(comma_app_state::UpdateView::UpdateNetworkError))
     }
   }
 }
@@ -366,6 +424,19 @@ fn quoted(s : String) -> String {
   }
   out.write_string("\"")
   out.to_string()
+}
+
+///|
+/// Maximum pending macOS banners retained while waiting for first-time notification authorization
+/// (matches Electron `MAX_RETAINED_MESSAGE_NOTIFICATIONS` in `message-notifications-platform.ts`).
+pub let MAX_PENDING_NOTICES : Int = 64
+
+// A system notification banner buffered on macOS while waiting for `UNUserNotificationCenter`
+// authorization (or initial async permission readback) to settle.
+struct PendingNotice {
+  notice : comma_app_state::RouterNotice
+  is_router : Bool
+  play_sound : Bool
 }
 
 ///|
@@ -427,6 +498,7 @@ pub struct Shell {
   mut open_suspended : Bool
   mut cua_menu_seen : Option[String]
   mut point_ask_hotkey_seen : Option[String]
+  mut point_ask_rebind_seen : Int
   pub mut point_ask_env_override : Bool
   mut quick_chat_enabled : Bool
   // Last observed window focus state (P1-8: re-poll notification permission when returning from OS settings).
@@ -435,6 +507,12 @@ pub struct Shell {
   // is (message-notifications.ts `onAppFocused`, `dismissAll`).
   mut front_seen : Bool
   delivered : comma_app_state::DeliveredNotices
+  // Whether macOS first-banner notification authorization gating is active (defaults to `desktop_os() == MacOS`).
+  notice_mac : Bool
+  // Banners buffered on macOS while waiting for first-time `notice_ask()` or initial async permission readback.
+  pending_notices : Array[PendingNotice]
+  // Last observed `(pending, word)` from `hostapi::notice_permission_state()` for reactive Settings refresh.
+  mut notice_perm_seen : (Bool, String)
   // Automatic update check schedule (`app-updates.ts`).
   update_sched : UpdateSchedule
   // (what wakes a frame for the schedule, seen or not: main.pion runs its thread)
@@ -459,6 +537,10 @@ pub struct Shell {
   // none); `velo_missing` when it should have one but the Velopack library is missing (said, never "no updates").
   mut velo : Option[VeloCtx]
   mut velo_missing : Bool
+  // Invar's signed feed is asked before the Velopack install's (fixed_layout.pion)
+  mut unified : Bool
+  // The update that is ready is Velopack's to install, not the host's
+  mut velo_ready : Bool
 }
 
 ///|
@@ -589,7 +671,8 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     rows.push(item(comma_app::msg("electron_tray_check_updates"), "check_updates"))
     rows.push(sep)
     rows.push(role(comma_app::msg("electron_tray_quit", args=name), "quit"))
-    // (either click opens the panel on macOS and Windows, as status-tray.ts's "Either click opens the menu"; Linux's
+    // (on macOS, left click opens the menu bar chat panel when signed in as a non-guest member and right click opens
+    // the tray menu; when signed out or guest on macOS, and on Windows, either click opens the tray menu; Linux's
     // tray host shows `items` on a right click itself, as Electron's did)
     let right = if mac || windows { "\"right\":\"event\"," } else { "" }
     menus.push(tray_head(mac, product, right, product) + ",\"items\":[" + rows.join(",") + "]}")
@@ -759,16 +842,22 @@ fn window_to_front() -> Unit {
 /// The shell installed for `bridge` before `ui::run`: what the system says, the shortcut, the menus, the preferences,
 /// and the model's shell effects. `prefs` this device's as read before the window (an icon turned off never shows).
 /// `tray_chat` installs the menu bar chat panel host with those ports; omitted leaves it uninstalled.
-pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], tray_chat? : TrayChatPorts) -> Shell {
+pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv], tray_chat? : TrayChatPorts, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Shell {
+  if mac {
+    mac_notice_auth_clear()
+  }
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
   let tray_chat : Option[TrayChatHost] = match tray_chat {
     Some(ports) => Some(TrayChatHost::new(ports~))
     None => None
   }
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", fetching_file: "", check_in_flight: false, menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_chat, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", fetching_file: "", check_in_flight: false, menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, cua_menu_seen: None, point_ask_hotkey_seen: None, point_ask_rebind_seen: 0, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), notice_mac: mac, pending_notices: [], notice_perm_seen: (false, ""), update_sched: UpdateSchedule::new(), update_clock, tray, tray_chat, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, draft_app: None, quitting: false, velo: None, velo_missing: false, unified: false, velo_ready: false }
   match sh.tray_chat {
-    Some(tc) =>
+    Some(tc) => {
+      // (Home attaches its claim of what the panel hands it as `home_page` mounts, and only with this on: on here,
+      // `install_shell` being before `ui::run`; `comma_app::set_tray_chat_on`)
+      comma_app::set_tray_chat_on(true)
       // (the chat panel's host asks the call's words as it begins to close: of the model as it is then)
       tc.said_by(fn() {
         match sh.tray_call_said() {
@@ -776,6 +865,7 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
           None => None
         }
       })
+    }
     None => ()
   }
   let m = bridge.model
@@ -877,14 +967,30 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     }
     let _ = sh.auto_check_updates(sh.wall_now(), woke_fg)
     sh.focused_seen = now_focused
-    // (the person is back: the banners Comma delivered while they were away are stale, taken back)
+    // (the person is back: the banners Comma delivered while they were away are stale, taken back;
+    // any banners still waiting on macOS notification authorization are stale too and dropped before
+    // settling the OS dialog answer)
     let front = ui::app_focused()
     if front && !sh.front_seen {
+      sh.clear_pending_notices()
       for tag in sh.delivered.take() {
         hostapi::notice_cancel(tag)
       }
     }
     sh.front_seen = front
+    let auth_was_inflight = mac_notice_auth_inflight()
+    sh.poll_notice_permission()
+    // Re-check after `frame_drawn()` runs Invar's `notices_arrive()` in this same frame without consuming
+    // `hostapi::notice_answer()` ahead of `ui::notice_answer()` consumers. Only defer when an authorization
+    // prompt was already in flight before this frame began so a prompt just triggered on this frame settles
+    // on the next frame.
+    if sh.notice_mac && auth_was_inflight && mac_notice_auth_inflight() {
+      ui::after_frame(fn() {
+        if !sh.quitting {
+          sh.poll_notice_permission()
+        }
+      })
+    }
     let opened = hostapi::notice_opened()
     if opened != "" {
       window_to_front()
@@ -892,8 +998,14 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
     }
     if sh.draft_app is Some(app) {
       if app.applying_update() && sh.on_update_quit is None {
-        match updater::parse_update_state(hostapi::update_state()).phase {
-          updater::UpdatePhase::Failed | updater::UpdatePhase::Idle => { let _ = app.set_applying_update(false) }
+        let status = updater::parse_update_state(hostapi::update_state())
+        match status.phase {
+          updater::UpdatePhase::Failed => {
+            let _ = app.set_applying_update(false)
+            bridge.model.update_asked = true
+            let _ = bridge.model.dispatch(comma_app_state::AppAction::UpdateState(native_update_failure(status.error)))
+          }
+          updater::UpdatePhase::Idle => { let _ = app.set_applying_update(false) }
           _ => ()
         }
       }
@@ -973,6 +1085,8 @@ pub fn quitting_menus_json(icon : Bool, windows~ : Bool = false, mac~ : Bool = f
 /// (the tray, its menu, the global shortcuts, a link).
 pub fn Shell::enter_quitting(self : Shell, windows~ : Bool = desktop_os() == DesktopOs::Windows, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
   self.quitting = true
+  self.clear_pending_notices()
+  mac_notice_auth_clear()
   self.tray.close_panel((self.tray_mono_ms)())
   match self.tray_chat {
     Some(tc) => tc.close_panel()
@@ -1020,8 +1134,8 @@ fn Shell::tray_extras_now(self : Shell) -> comma_app::TrayMenuExtras {
     point_to_ask_enabled: match self.point_ask { Some(pa) => pa.enabled(); None => false },
     // (status-tray.ts `statusTrayPreferenceContent`: its keys only while the system holds them for Comma)
     point_to_ask_hint: match self.point_ask {
-      Some(pa) if pa.enabled() && pa.shortcut_status() == "registered" =>
-        comma_app::tray_shortcut_display(pa.shortcut, m.platform)
+      Some(pa) if pa.enabled() && pa.held_shortcut() != "" =>
+        comma_app::tray_shortcut_display(pa.held_shortcut(), m.platform)
       _ => ""
     },
     quick_chat_enabled: quick_on,
@@ -1099,6 +1213,12 @@ fn Shell::tray_chat_window_tree(self : Shell, root : view::View) -> Unit {
     fn() { tc.focused() },
     self.tray_chat_callbacks(tc),
   )
+  // (built while its close waits: a cold panel closed again before its first frame. The tree is made closed, no edge
+  // of `open` comes to run the close on and nothing was shown to take back: the close is finished here, by this
+  // window's own timer as a close's end is; `on_close_finished` takes it only while the host still waits)
+  if tc.closing {
+    let _ = ui::after(root, 1.0, fn() { tc.on_close_finished() })
+  }
 }
 
 fn Shell::tray_call_ran_ms(self : Shell) -> Int64 {
@@ -1132,8 +1252,11 @@ fn Shell::tray_call_sync(self : Shell, mac~ : Bool = desktop_os() == DesktopOs::
     Some(tc) => tc
     None => return
   }
-  let said = self.tray_call_said(mac~)
   let mono = (self.tray_mono_ms)()
+  if tc.close_watch(mono) {
+    hostapi::log("tray_chat close_forced waited_ms=\{tc.last_close_waited_ms} wid=\{tc.wid}")
+  }
+  let said = self.tray_call_said(mac~)
   match said {
     Some((l, wait)) => tc.call_sync(Some(l), wait, mono)
     None => tc.call_sync(None, 0L, mono)
@@ -1212,7 +1335,7 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
     }
     comma_app::TrayMenuAction::PointAsk => {
       match self.point_ask {
-        Some(pa) if pa.enabled() => { self.tray.hide(mono_ms); pa.enter_selection() }
+        Some(pa) if pa.enabled() => { pa.enter_selection(); self.tray.hide(mono_ms) }
         _ => ()
       }
     }
@@ -1268,7 +1391,7 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
 ///|
 /// What the desktop adds once its parts are up: the desk (its windows, preferences, reset), Quick Chat, the
 /// microphone, and where Downloads is.
-pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, mac? : MacAppsHost, voice_sample? : VoiceSampleHost, downloads~ : String = "", sounds~ : String = "", is_macos~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
+pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, mac? : MacAppsHost, voice_sample? : VoiceSampleHost, downloads~ : String = "", sounds~ : String = "", is_macos~ : Bool = desktop_os() == DesktopOs::MacOS, live_control_available~ : Bool = false) -> Unit {
   self.desk = Some(desk)
   desk.book.on_closed("document", fn(_, what) {
     self.document_sources.remove(what)
@@ -1327,6 +1450,9 @@ pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? 
     can.push("keep_awake_lid")
     can.push("airdrop")
     can.push("notch")
+  }
+  if live_control_available {
+    can.push(comma_app_state::live_control_host)
   }
   self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(can))))
   // (the document windows' book is the desk's)
@@ -1468,11 +1594,17 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
       self.auto_launch_said()
     }
   }, at_start=false)
-  root.reacts(fn() { (m.route.get() == comma_app_state::Route::Login, m.ui.workspace_id.get()) }, fn(_x : (Bool, String)) {
+  // (the workspace first learned is the one the panel was opened in, matching bridge's `switched` rule)
+  let place_was = signals::ref_new((m.route.untracked() == comma_app_state::Route::Login, m.ui.workspace_id.untracked()))
+  root.reacts(fn() { (m.route.get() == comma_app_state::Route::Login, m.ui.workspace_id.get()) }, fn(x : (Bool, String)) {
+    let learned = x.0 == place_was.v.0 && place_was.v.1 == "" && x.1 != ""
+    place_was.v = x
     self.tray.usage.reset()
-    match self.tray_chat {
-      Some(tc) => tc.close_panel()
-      None => ()
+    if !learned {
+      match self.tray_chat {
+        Some(tc) => tc.close_panel()
+        None => ()
+      }
     }
     // The file keys and the versions in these windows belong to the previous workspace.
     if self.desk is Some(d) {
@@ -1497,6 +1629,10 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
           tc.close_panel()
         }
       }, at_start=false)
+      // (a switch the model itself made (`workspace_gen`: its sign-out's, its `WorkspaceSwitched`), whatever the ids look
+      // like at this frame's ends: a first fill and a switch after it in one batch show as one change from "" and
+      // would pass above for a first fill)
+      root.reacts(fn() { m.ui.workspace_gen.get() }, fn(_g : Int) { tc.close_panel() }, at_start=false)
     }
     None => ()
   }
@@ -1522,6 +1658,13 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
   // (none on Windows: Electron's `app.setBadgeCount` there does nothing, index.ts:1723-1729, so the old app showed none)
   if hostapi::platform() != 3 {
     root.reacts(fn() { m.inbox_badge_count() }, fn(n : Int) { hostapi::set_badge(n) })
+  }
+  if self.notice_mac {
+    root.reacts(fn() { ui::notice_permission_state() }, fn(_p : (Bool, String)) {
+      if !self.quitting {
+        self.poll_notice_permission()
+      }
+    }, at_start=false)
   }
   // (the menu's Tasks and the desk's items as they change; what keeps the computer awake)
   root.reacts(fn() { tray_tasks(m.salix_tasks()) }, fn(_t : Array[TrayTask]) { self.say_menus() }, at_start=false)
@@ -1674,12 +1817,18 @@ pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
   let suspended = signals::untracked(fn() { sheet_wanted(m.more.onboarding.get()) })
   let open = if suspended { "" } else { signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) }
   let quick = signals::untracked(fn() { m.pref(comma_app_state::quick_chat_pref, "") })
-  let point_ask = signals::untracked(fn() { m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default) })
+  let point_ask = signals::untracked(fn() { m.point_to_ask_shortcut() })
   let qc_on = signals::untracked(fn() { quick_chat_runs(m) })
   let pa_status = match self.point_ask { Some(pa) => pa.shortcut_status(); None => "" }
-  let pa_hotkey_changed = self.point_ask is Some(_) && !self.point_ask_env_override && self.point_ask_hotkey_seen != Some(point_ask)
+  let pa_held = match self.point_ask { Some(pa) => pa.held_shortcut(); None => "" }
+  let pa_rebind_seq = signals::untracked(fn() { m.point_to_ask_rebind_seq.get() })
+  let pa_explicit_rebind = self.point_ask_rebind_seen != pa_rebind_seq
+  let pa_hotkey_changed = self.point_ask is Some(_) && !self.point_ask_env_override &&
+    (self.point_ask_hotkey_seen != Some(point_ask) || pa_explicit_rebind)
   let pa_changed = pa_hotkey_changed ||
-    (self.point_ask is Some(_) && signals::untracked(fn() { m.pref("pointToAskShortcutStatus", "") }) != pa_status)
+    (self.point_ask is Some(_) &&
+      (signals::untracked(fn() { m.pref("pointToAskShortcutStatus", "") }) != pa_status ||
+        signals::untracked(fn() { m.pref(comma_app_state::point_to_ask_held_pref, "") }) != pa_held))
   let cua_menu = self.cua_row()
   if cua_menu == self.cua_menu_seen && (open, quick) == self.hotkeys && suspended == self.open_suspended && qc_on == self.quick_chat_enabled && !pa_changed {
     return
@@ -1715,12 +1864,17 @@ pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
     match self.point_ask {
       Some(pa) => {
         if pa_hotkey_changed {
-          let _ = pa.set_shortcut(point_ask)
+          let _ = pa.set_shortcut(point_ask, retry=pa_explicit_rebind)
           self.point_ask_hotkey_seen = Some(point_ask)
+          self.point_ask_rebind_seen = pa_rebind_seq
         }
         let now = pa.shortcut_status()
         if signals::untracked(fn() { m.pref("pointToAskShortcutStatus", "") }) != now {
           let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("pointToAskShortcutStatus", now))))
+        }
+        let held_now = pa.held_shortcut()
+        if signals::untracked(fn() { m.pref(comma_app_state::point_to_ask_held_pref, "") }) != held_now {
+          let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::point_to_ask_held_pref, held_now))))
         }
       }
       None => ()
@@ -1746,16 +1900,18 @@ pub fn Shell::play(self : Shell, name : String) -> Unit {
 
 ///|
 /// What the system lets Comma show, as Settings › Notifications says it (`notificationPermission`: `denied` a refusal,
-/// else nothing to say).
+/// `unsupported` where the host cannot post banners, else nothing to say).
 pub fn Shell::notice_permission_said(self : Shell) -> Unit {
   let m = self.bridge.model
-  let (reading, raw) = hostapi::notice_permission_state()
-  let now = if raw == "denied" { "denied" } else { "" }
+  let perm = hostapi::notice_permission_state()
+  let (reading, raw) = perm
+  self.notice_perm_seen = perm
+  let now = if raw == "denied" { "denied" } else if raw == "unsupported" { "unsupported" } else { "" }
   if signals::untracked(fn() { m.pref("notificationPermission", "") }) != now {
     let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("notificationPermission", now))))
   }
   let cur_hp = signals::untracked(fn() { m.host_permissions.get() })
-  let mac = desktop_os() == DesktopOs::MacOS
+  let mac = self.notice_mac
   // (not answered yet: os_system.pion's to say)
   let notif_st = if mac && reading { cur_hp.notifications } else { notice_perm_of(raw, mac) }
   let next_hp = comma_app_state::HostPermissions::{
@@ -1763,7 +1919,268 @@ pub fn Shell::notice_permission_said(self : Shell) -> Unit {
     available: mac,
     notifications: notif_st,
   }
-  let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next_hp))
+  if next_hp != cur_hp {
+    let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next_hp))
+  }
+}
+
+fn Shell::post_notice_now(self : Shell, n : comma_app_state::RouterNotice, is_router : Bool, play_sound : Bool) -> Unit {
+  hostapi::notice_show(channel="Comma", tag=n.tag, title=n.title, body=n.body, opens=n.opens, silent=true)
+  self.delivered.delivered(n.tag, is_router)
+  if play_sound {
+    self.play(if is_router { "notification" } else { "request" })
+  }
+}
+
+fn Shell::clear_pending_notices(self : Shell) -> Unit {
+  self.pending_notices.clear()
+}
+
+fn Shell::prune_pending_notices(self : Shell) -> Unit {
+  if self.pending_notices.length() == 0 {
+    return
+  }
+  let m = self.bridge.model
+  let kept : Array[PendingNotice] = []
+  for item in self.pending_notices {
+    if m.notices_allowed(item.is_router) {
+      kept.push(item)
+    }
+  }
+  if kept.length() != self.pending_notices.length() {
+    self.pending_notices.clear()
+    for item in kept {
+      self.pending_notices.push(item)
+    }
+  }
+}
+
+fn Shell::push_pending_notice(self : Shell, item : PendingNotice) -> Unit {
+  let mut play_sound = item.play_sound
+  if item.notice.tag != "" {
+    let kept : Array[PendingNotice] = []
+    for prev in self.pending_notices {
+      if prev.notice.tag == item.notice.tag {
+        if prev.is_router == item.is_router {
+          play_sound = play_sound || prev.play_sound
+        }
+      } else {
+        kept.push(prev)
+      }
+    }
+    self.pending_notices.clear()
+    for prev in kept {
+      self.pending_notices.push(prev)
+    }
+  }
+  if self.pending_notices.length() >= MAX_PENDING_NOTICES {
+    let drop = self.pending_notices.length() - MAX_PENDING_NOTICES + 1
+    let mut dropped_router_sound = false
+    let mut dropped_request_sound = false
+    let kept : Array[PendingNotice] = []
+    for i in 0..<self.pending_notices.length() {
+      if i < drop {
+        if self.pending_notices[i].play_sound {
+          if self.pending_notices[i].is_router {
+            dropped_router_sound = true
+          } else {
+            dropped_request_sound = true
+          }
+        }
+      } else {
+        kept.push(self.pending_notices[i])
+      }
+    }
+    self.pending_notices.clear()
+    for prev in kept {
+      let mut carry = prev.play_sound
+      if dropped_router_sound && prev.is_router {
+        carry = true
+        dropped_router_sound = false
+      } else if dropped_request_sound && !prev.is_router {
+        carry = true
+        dropped_request_sound = false
+      }
+      self.pending_notices.push(PendingNotice::{ notice: prev.notice, is_router: prev.is_router, play_sound: carry })
+    }
+    if dropped_router_sound && item.is_router {
+      play_sound = true
+    } else if dropped_request_sound && !item.is_router {
+      play_sound = true
+    }
+  }
+  self.pending_notices.push(PendingNotice::{ notice: item.notice, is_router: item.is_router, play_sound })
+}
+
+fn Shell::flush_pending_notices(self : Shell) -> Unit {
+  if self.pending_notices.length() == 0 {
+    return
+  }
+  let queued : Array[PendingNotice] = []
+  for item in self.pending_notices {
+    queued.push(item)
+  }
+  self.pending_notices.clear()
+  if self.quitting || ui::app_focused() {
+    return
+  }
+  let m = self.bridge.model
+  let router_sound_on = signals::untracked(fn() { m.pref_on("notificationSound", true) })
+  let req_sound_on = signals::untracked(fn() { m.pref_on("requestSound", true) })
+  let mut played_router_sound = false
+  let mut played_req_sound = false
+  for item in queued {
+    if !m.notices_allowed(item.is_router) {
+      continue
+    }
+    let play = if item.is_router {
+      if item.play_sound && router_sound_on && !played_router_sound {
+        played_router_sound = true
+        true
+      } else {
+        false
+      }
+    } else if item.play_sound && req_sound_on && !played_req_sound {
+      played_req_sound = true
+      true
+    } else {
+      false
+    }
+    self.post_notice_now(item.notice, item.is_router, play)
+  }
+}
+
+fn Shell::request_notice_auth_once(self : Shell) -> Unit {
+  if mac_notice_auth_inflight() {
+    return
+  }
+  mac_notice_auth_begin()
+  let asked = hostapi::notice_ask()
+  if !asked {
+    mac_notice_auth_clear()
+    let after = hostapi::notice_permission_state()
+    if after != self.notice_perm_seen {
+      self.notice_permission_said()
+    }
+    if !after.0 && notice_perm_granted(after.1) {
+      self.flush_pending_notices()
+    } else {
+      self.clear_pending_notices()
+    }
+  }
+}
+
+fn Shell::deliver_notices(self : Shell, items : Array[PendingNotice]) -> Unit {
+  if self.quitting || items.length() == 0 {
+    return
+  }
+  if !self.notice_mac {
+    for item in items {
+      self.post_notice_now(item.notice, item.is_router, item.play_sound)
+    }
+    return
+  }
+  let perm = hostapi::notice_permission_state()
+  let (reading, raw) = perm
+  if reading {
+    for item in items {
+      self.push_pending_notice(item)
+    }
+    return
+  }
+  if notice_perm_granted(raw) {
+    mac_notice_auth_clear()
+    if perm != self.notice_perm_seen {
+      self.notice_permission_said()
+    }
+    if self.pending_notices.length() > 0 {
+      for item in items {
+        self.push_pending_notice(item)
+      }
+      self.flush_pending_notices()
+    } else {
+      for item in items {
+        self.post_notice_now(item.notice, item.is_router, item.play_sound)
+      }
+    }
+    return
+  }
+  if notice_perm_blocked(raw) {
+    self.clear_pending_notices()
+    mac_notice_auth_clear()
+    if perm != self.notice_perm_seen {
+      self.notice_permission_said()
+    }
+    return
+  }
+  if notice_perm_needs_ask(raw) {
+    for item in items {
+      self.push_pending_notice(item)
+    }
+    self.request_notice_auth_once()
+    return
+  }
+  for item in items {
+    self.post_notice_now(item.notice, item.is_router, item.play_sound)
+  }
+}
+
+fn Shell::poll_notice_permission(self : Shell) -> Unit {
+  let perm = hostapi::notice_permission_state()
+  let changed = perm != self.notice_perm_seen
+  if changed {
+    self.notice_permission_said()
+  }
+  if !self.notice_mac {
+    return
+  }
+  if ui::app_focused() {
+    self.clear_pending_notices()
+  }
+  self.prune_pending_notices()
+  let (reading, raw) = perm
+  if reading {
+    return
+  }
+  if notice_perm_granted(raw) {
+    mac_notice_auth_clear()
+    self.flush_pending_notices()
+    return
+  }
+  if notice_perm_blocked(raw) {
+    self.clear_pending_notices()
+    mac_notice_auth_clear()
+    return
+  }
+  // Only inspect one-shot `ui::notice_answer()` when the host kept the permission word at `"default"` while an
+  // authorization request is in flight (test fake refusal path); never consume `ui::notice_answer()` on settled
+  // `"granted"` / `"denied"` transitions so independent UI consumers still observe it.
+  if raw == "default" && mac_notice_auth_inflight() {
+    match signals::untracked(fn() { ui::notice_answer() }) {
+      Some(false) => {
+        self.clear_pending_notices()
+        mac_notice_auth_clear()
+        if !changed {
+          self.notice_permission_said()
+        }
+        return
+      }
+      Some(true) => {
+        mac_notice_auth_clear()
+        self.flush_pending_notices()
+        return
+      }
+      None => ()
+    }
+  }
+  if self.pending_notices.length() > 0 {
+    if notice_perm_needs_ask(raw) {
+      self.request_notice_auth_once()
+    } else {
+      mac_notice_auth_clear()
+      self.flush_pending_notices()
+    }
+  }
 }
 
 ///|
@@ -1830,12 +2247,12 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
       comma_app_state::UpdateView::ReadyOnRestart(v) =>
       match self.velo {
         // (the Velopack path: the worker hands the candidate to Update.exe; the app ends once it has)
-        Some(c) => if !self.updates.send(UpdateCmd::VeloHandOver(c)) {
+        Some(c) if self.velo_ready => if !self.updates.send(UpdateCmd::VeloHandOver(c)) {
           let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the update worker has ended")))
         }
         // Windows defers installation until quit. Other native updaters
         // can exit directly after preflight, with no further app callback.
-        None => {
+        _ => {
           if self.draft_app is Some(app) {
             if !app.set_applying_update(true) { hostapi::log("cache: draft commit failed or timed out before update") }
           }
@@ -1851,26 +2268,41 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
     // first while Notification sound is on: message-notifications.ts `show`, `playSound`. The banners themselves silent
     // (`silent: !playSound`, its sound Comma's own `notification.wav`, played here), so the system's never plays)
     comma_app_state::Effect::NotifyRouter(ns) => {
-      let sound = signals::untracked(fn() { m.pref_on("notificationSound", true) })
-      for b in router_banner_plan(ns, allowed=m.notices_allowed(true), front=ui::app_focused(), sound~) {
-        let n = b.0
-        hostapi::notice_show(channel="Comma", tag=n.tag, title=n.title, body=n.body, opens=n.opens, silent=true)
-        self.delivered.delivered(n.tag, true)
-        if b.1 {
-          self.play("notification")
-        }
+      if self.quitting {
+        return
       }
+      let sound = signals::untracked(fn() { m.pref_on("notificationSound", true) })
+      let items : Array[PendingNotice] = []
+      for b in router_banner_plan(ns, allowed=m.notices_allowed(true), front=ui::app_focused(), sound~) {
+        items.push(PendingNotice::{ notice: b.0, is_router: true, play_sound: b.1 })
+      }
+      self.deliver_notices(items)
     }
     // (task requests that arrived: a banner each while Comma is away and the settings and the system let it, silent, the
     // request sound once, Comma's own; message-notifications.ts `showTaskRequests`)
     comma_app_state::Effect::RequestsArrived(arrivals) => {
-      let (banners, sounds) = request_delivery(arrivals, m, front=ui::app_focused(), refused=hostapi::notice_permission() == "denied")
-      for n in banners {
-        hostapi::notice_show(channel="Comma", tag=n.tag, title=n.title, body=n.body, opens=n.opens, silent=true)
-        self.delivered.delivered(n.tag, false)
+      if self.quitting {
+        return
       }
-      if sounds {
-        self.play("request")
+      let (reading, raw) = hostapi::notice_permission_state()
+      let refused = if self.notice_mac { !reading && notice_perm_blocked(raw) } else { raw == "denied" }
+      let (banners, sounds) = request_delivery(arrivals, m, front=ui::app_focused(), refused~)
+      if refused && self.notice_mac && (reading, raw) != self.notice_perm_seen {
+        self.notice_permission_said()
+      }
+      if self.notice_mac && banners.length() > 0 {
+        let items : Array[PendingNotice] = []
+        for i in 0..<banners.length() {
+          items.push(PendingNotice::{ notice: banners[i], is_router: false, play_sound: sounds && i == 0 })
+        }
+        self.deliver_notices(items)
+      } else {
+        for n in banners {
+          self.post_notice_now(n, false, false)
+        }
+        if sounds {
+          self.play("request")
+        }
       }
     }
     comma_app_state::Effect::Surface(fx) =>
@@ -1976,15 +2408,17 @@ pub fn Shell::effect(self : Shell, e : comma_app_state::Effect) -> Unit {
 // (the check this build makes: through its Velopack install, else Invar's feed)
 fn Shell::check_cmd(self : Shell) -> UpdateCmd {
   match self.velo {
-    Some(c) => UpdateCmd::VeloCheck(c)
+    Some(c) => if self.unified { UpdateCmd::BridgeCheck(c, self.feed, hostapi::app_version()) } else { UpdateCmd::VeloCheck(c) }
     None => UpdateCmd::CheckFeed(self.feed, hostapi::app_version())
   }
 }
 
 ///|
-/// Give the shell an inheriting Windows build's Velopack updater (`velo`), or say its library is missing.
-pub fn Shell::use_velopack(self : Shell, velo : Option[VeloCtx], missing : Bool) -> Unit {
+/// Give the shell an inheriting Windows build's Velopack updater (`velo`), or say its library is missing. `unified`: the
+/// shell's feed is Invar's signed one, asked first.
+pub fn Shell::use_velopack(self : Shell, velo : Option[VeloCtx], missing : Bool, unified~ : Bool = false) -> Unit {
   self.velo = velo
+  self.unified = unified
   self.velo_missing = missing
   if missing {
     let _ = self.bridge.model.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("the updater library is missing")))
@@ -2040,6 +2474,21 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
     }
     UpdateEv::VeloDone(out) => {
       self.check_in_flight = false
+      // (the host holds an update of the signed feed, whose manifest is gone since: it stays the host's to install)
+      match (cur, out) {
+        (comma_app_state::UpdateView::ReadyOnRestart(_), VeloOutcome::VeloReadyAt(_)) => ()
+        (comma_app_state::UpdateView::ReadyOnRestart(_), _) if self.unified && !self.velo_ready => {
+          self.update_sched.on_settled(now_ms, true)
+          let _ = m.dispatch(comma_app_state::AppAction::UpdateState(cur))
+          return
+        }
+        _ => ()
+      }
+      self.velo_ready = match out {
+        VeloOutcome::VeloReadyAt(_) | VeloOutcome::VeloFailedBefore(_, true) => true
+        VeloOutcome::VeloBusy => self.velo_ready
+        _ => false
+      }
       // `velo_check` re-verifies any existing candidate on disk and returns `VeloReadyAt(v)` when it survives;
       // `VeloNothing` and `VeloError` both mean no verified candidate remains on disk, so never keep a stale v1.
       let (ok, next) = match out {
@@ -2047,9 +2496,9 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
         VeloOutcome::VeloReadyAt(v) => (true, comma_app_state::UpdateView::ReadyOnRestart(v))
         // (a candidate that failed to install: offered once more by hand while that retry is left, never by a start)
         VeloOutcome::VeloFailedBefore(v, retry) => (true, if retry { comma_app_state::UpdateView::ReadyOnRestart(v) } else { comma_app_state::UpdateView::UpdateFailed("version " + v + " could not be installed") })
-        VeloOutcome::VeloUndecided => (true, comma_app_state::UpdateView::UpdateFailed("the last update is not finished yet; it is settled the next time Comma starts"))
-        VeloOutcome::VeloBusy => (false, match cur { comma_app_state::UpdateView::ReadyOnRestart(_) => cur; _ => comma_app_state::UpdateView::UpdateFailed("another update is under way") })
-        VeloOutcome::VeloError(e) => (false, comma_app_state::UpdateView::UpdateFailed(e))
+        VeloOutcome::VeloUndecided => (true, comma_app_state::UpdateView::UpdateNeedsRestart)
+        VeloOutcome::VeloBusy => (false, match cur { comma_app_state::UpdateView::ReadyOnRestart(_) => cur; _ => comma_app_state::UpdateView::UpdateBusy })
+        VeloOutcome::VeloError(e) => (false, native_update_failure(e))
       }
       self.update_sched.on_settled(now_ms, ok)
       let _ = m.dispatch(comma_app_state::AppAction::UpdateState(next))
@@ -2071,7 +2520,8 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
         }
       }
       Err(e) => {
-        let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed(e)))
+        m.update_asked = true
+        let _ = m.dispatch(comma_app_state::AppAction::UpdateState(native_update_failure(e)))
       }
     }
     UpdateEv::NotNewer => {
@@ -2082,12 +2532,12 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
         _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpToDate)) }
       }
     }
-    UpdateEv::FeedFailed(e) => {
+    UpdateEv::FeedFailed(failure) => {
       self.check_in_flight = false
       self.update_sched.on_settled(now_ms, false)
       match cur {
-        comma_app_state::UpdateView::ReadyOnRestart(_) => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(cur)) }
-        _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed(e))) }
+        comma_app_state::UpdateView::ReadyOnRestart(_) if failure != comma_app_state::UpdateView::Untrusted || !m.update_asked => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(cur)) }
+        _ => { let _ = m.dispatch(comma_app_state::AppAction::UpdateState(failure)) }
       }
     }
     UpdateEv::Newer(version, url, sha, size, name, delta) => {
@@ -2110,6 +2560,7 @@ fn Shell::feed_said(self : Shell, ev : UpdateEv) -> Unit {
         }
         _ => ()
       }
+      self.velo_ready = false
       self.fetching = version
       self.fetching_file = file
       hostapi::update_fetch(url, sha, size, name, true, delta)
@@ -2155,7 +2606,7 @@ fn Shell::settle_download_state(self : Shell, raw : String) -> Unit {
         self.fetching = ""
         self.fetching_file = ""
         self.update_sched.on_settled(now_ms, false)
-        comma_app_state::UpdateView::UpdateFailed(st.error)
+        native_update_failure(st.error)
       }
       _ => comma_app_state::UpdateView::Downloading(v, st.percent)
     }

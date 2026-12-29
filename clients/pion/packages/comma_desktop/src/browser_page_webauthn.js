@@ -7,27 +7,23 @@
 // each passkey request, so the site offers its other sign-in methods; a USB security key, the one authenticator that can
 // answer, keeps working. On Windows (`systemDialog`) each request goes to Windows' own dialog, autofill aside.
 //
-// In the top frame, where the app gave the tab a bridge (`invarHost.post`, kept here and taken from the page), a request
+// In the top frame, where the app gave the tab a `bridge` it is to use (browser_page_once.js), a request
 // a phone can answer goes to the app: `{"type":"request"}`, `{"type":"cancel"}` and, as each document begins,
 // `{"type":"document"}`, every one under this document's own random id. The app takes the origin and the frame from the
 // web view, never from these words, builds clientDataJSON itself and hands the outcome back to this document alone
-// (`__commaPasskeys.settle`). A page that posts itself only reaches its own requests.
-function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog) {
+// (`__commaPasskeys.settle`). A page that posts itself only reaches its own requests. A page the app shows no phone
+// dialog for (a popup's) is told so (`__commaPasskeys.unserved`): what it asked goes on as with no bridge.
+function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog, bridge) {
   wait = wait || { maxMs: 30000, minMs: 10000 };
   phoneWait = phoneWait || { maxMs: 600000, minMs: 180000 };
   const credentialType = globalThis.PublicKeyCredential;
   const container = globalThis.CredentialsContainer && globalThis.CredentialsContainer.prototype;
-  // (the app's bridge is the guard's alone: kept, bound to its host, then taken from every frame before the page's
-  // scripts run)
-  const bridge = globalThis.invarHost || globalThis.mbuiHost;
-  const topFrame = globalThis.top === globalThis.self;
-  const say = topFrame && bridge && typeof bridge.post === "function" ? bridge.post.bind(bridge) : undefined;
-  if (bridge !== undefined) {
-    try {
-      delete globalThis.invarHost;
-      delete globalThis.mbuiHost;
-    } catch {}
-  }
+  const say =
+    top === window && bridge && typeof bridge.post === "function"
+      ? (words) => {
+          bridge.post(words);
+        }
+      : undefined;
 
   // The broker: only the top frame's, and only where the app gave a bridge. What it uses is kept before the page's
   // scripts can change it. Each document says it began even where it has no WebAuthn (a page that is not secure), so
@@ -45,6 +41,8 @@ function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog) {
   })();
   // (each request in flight: its settle, and its end as the page leaves)
   const settlers = new Map();
+  // (whether the app answers this page: until it says it does not, as of a popup's page)
+  let served = say !== undefined;
   let lastId = 0;
   const post = (event) => {
     try {
@@ -56,13 +54,18 @@ function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog) {
     for (const settler of Array.from(settlers.values())) settler.end();
   };
   if (say) {
-    Object.defineProperty(globalThis, "__commaPasskeys", {
+    Object.defineProperty(window, "__commaPasskeys", {
       value: Object.freeze({
         settle: (document, id, outcome) => {
           if (document !== documentId || typeof id !== "number" || !outcome || typeof outcome !== "object") return;
           const settler = settlers.get(id);
           settlers.delete(id);
           if (settler) settler.settle(outcome);
+        },
+        unserved: (document) => {
+          if (document !== documentId) return;
+          served = false;
+          for (const settler of Array.from(settlers.values())) settler.settle({ unserved: true });
         },
       }),
     });
@@ -122,7 +125,7 @@ function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog) {
   const clampWait = (timeout, limits) =>
     Math.min(Math.max(Number(timeout) || limits.maxMs, limits.minMs), limits.maxMs);
 
-  const phoneAvailable = () => say !== undefined;
+  const phoneAvailable = () => served;
 
   const platformAuthenticatorAvailable = () =>
     Reflect.apply(credentialType.isUserVerifyingPlatformAuthenticatorAvailable, credentialType, []);
@@ -313,6 +316,22 @@ function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog) {
     });
   };
 
+  // Without the app: the security key's path alone.
+  const onComputer = (kind, target, thisArg, options, publicKey) => {
+    if (options.mediation === "conditional" || !securityKeyCanAnswer(kind, publicKey)) {
+      return Promise.reject(notAllowed());
+    }
+    // Nothing on screen tells the user that the tab waits for a security key, so the wait stays short. It is still
+    // long enough to insert and touch a key.
+    const pageSignal = options.signal || undefined;
+    const deadline = AbortSignal.timeout(clampWait(publicKey.timeout, wait));
+    const signal = pageSignal ? AbortSignal.any([pageSignal, deadline]) : deadline;
+    return Reflect.apply(target, thisArg, [{ ...options, signal }]).catch((error) => {
+      if (deadline.aborted && !(pageSignal && pageSignal.aborted)) throw notAllowed();
+      throw error;
+    });
+  };
+
   // The app shows a QR code for a phone. A security key can answer at the same time through the native call; the first
   // answer wins.
   const viaPhone = (kind, target, thisArg, args, options, publicKey, request) => {
@@ -353,6 +372,8 @@ function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog) {
             } else if (outcome.native === true) {
               // (options the app leaves to the browser: the native call answers them as the page asked)
               Promise.resolve(Reflect.apply(target, thisArg, args)).then(resolve, reject);
+            } else if (outcome.unserved === true) {
+              resolve(onComputer(kind, target, thisArg, options, publicKey));
             } else {
               const error = outcome.error || {};
               reject(new DOMException(String(error.message), String(error.name)));
@@ -408,17 +429,7 @@ function installBrowserPageWebAuthnGuard(wait, phoneWait, systemDialog) {
         }
         return viaPhone(kind, target, thisArg, args, options, publicKey, request);
       }
-      if (options.mediation === "conditional" || !securityKeyCanAnswer(kind, publicKey)) {
-        return Promise.reject(notAllowed());
-      }
-      // Nothing on screen tells the user that the tab waits for a security key, so the wait stays short. It is still
-      // long enough to insert and touch a key.
-      const deadline = AbortSignal.timeout(clampWait(publicKey.timeout, wait));
-      const signal = pageSignal ? AbortSignal.any([pageSignal, deadline]) : deadline;
-      return Reflect.apply(target, thisArg, [{ ...options, signal }]).catch((error) => {
-        if (deadline.aborted && !(pageSignal && pageSignal.aborted)) throw notAllowed();
-        throw error;
-      });
+      return onComputer(kind, target, thisArg, options, publicKey);
     });
   container.get = guard("get");
   container.create = guard("create");

@@ -438,6 +438,7 @@ defmodule SalixIM.GroupTriageTest do
       owner = SystemsRuntime.Proc.self()
 
       decide(fn _request, _identity -> flunk("group triage does not evaluate a CMFT Swarm") end)
+      Platform.route("/im/v1/chats/#{@chat}", %{"chat_id" => @chat, "external" => false})
 
       handoff = fn group_id, content, metadata, source_id ->
         SystemsRuntime.Proc.send(owner, {:router_handoff, group_id, content, metadata, source_id})
@@ -815,6 +816,7 @@ defmodule SalixIM.GroupTriageTest do
        %{connects: connects} do
     owner = SystemsRuntime.Proc.self()
     decide(fn _request, _identity -> flunk("group triage does not evaluate without the mode") end)
+    Platform.route("/im/v1/chats/#{@chat}", %{"chat_id" => @chat, "external" => false})
     assert {:ok, _ack} = deliver("lark", connects["lark"], envelope("om_1"))
     writes = length(Platform.writes())
 
@@ -1494,7 +1496,7 @@ defmodule SalixIM.GroupTriageTest do
   for provider <- ~w(feishu lark) do
     @provider provider
 
-    test "#{provider}: a chat with outside members, or one whose chat info cannot be read, still reads and writes unified workspace knowledge",
+    test "#{provider}: a chat with outside members, or one whose chat info cannot be read, reads and writes no workspace knowledge",
          %{connects: connects, tenant: tenant} do
       connect = connects[@provider]
       owner = SystemsRuntime.Proc.self()
@@ -1568,12 +1570,12 @@ defmodule SalixIM.GroupTriageTest do
         assert [{_id, "applied"}] = run([provider_call: provider_call] ++ knowledge)
         assert_received {:evaluated, request, _identity}
         refute Map.has_key?(request, "team_context")
-        assert [%{"value" => "内部镜像仓库限流"}] = request["team_knowledge"]
-        assert_received :knowledge_read
-        assert_received :knowledge_written
+        refute Map.has_key?(request, "team_knowledge")
+        refute_received :knowledge_read
+        refute_received :knowledge_written
       end
 
-      # Known to have no outside members: the knowledge is also read and written.
+      # Known to have no outside members: the knowledge is read and written.
       inside = fn _provider, _agent, _connect, op, _params ->
         if op == "get_chat",
           do: {:ok, %{"chat_id" => @chat, "external" => false}},

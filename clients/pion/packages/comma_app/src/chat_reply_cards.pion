@@ -44,6 +44,7 @@ fn w2_user_quote_pill(
   other~ : Bool = false,
   layer~ : () -> Option[comma_ui::Layer] = fn() { None },
 ) -> view::View {
+  let pad = (comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)
   parent.box(fn(row : view::View) -> Unit {
     let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(if other { view::Lies::Start } else { view::Lies::End }))
     let btn = plain_button(row, fn() { msg("ui_ai_quoted_text_named", args=[("text", quote)]) }, fn() { () }, hover_ground=false, fn(pill : view::View) {
@@ -51,12 +52,21 @@ fn w2_user_quote_pill(
       .max_width(view::Live::Is(Some(comma_ui::tw(60.0))))
       .shrink(view::Live::Is(1.0))
       .min_width(view::Live::Is(Some(0.0)))
-      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
-      comma_ui::face(pill, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+      .padding(view::Live::Is(pad))
+      comma_ui::face(
+        pill,
+        fn() { comma_tokens::radius_xl },
+        fn() { comma_ui::colors().bg_popup_primary },
+        edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+      )
       let _ = pill.box(fn(inner : view::View) -> Unit {
         let _ = inner.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
         let _ = inner.box(fn(bar : view::View) -> Unit {
-          let _ = bar.width(view::Live::Is(Some(comma_tokens::space_xxs))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+          let _ = bar
+          .width(view::Live::Is(Some(comma_tokens::space_xxs)))
+          .shrink(view::Live::Is(0.0))
+          .radius(view::Live::Is(comma_tokens::radius_xxs))
+          .ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
         })
         let _ = inner.box(fn(w : view::View) -> Unit {
           let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -108,6 +118,511 @@ fn w2_user_attached_text_card(
     })
     comma_ui::ring_node(btn, ink=comma_ui::focus_ink_gray())
     attach_text_hover_card(layer, btn, caption, body, end=!other)
+  })
+}
+
+fn widget_reply_fallback_icon(kind : String) -> String {
+  match kind {
+    "meetings" => "CalendarIcon"
+    "collabs" => "PeopleGroupIcon"
+    "loop" | "loop_ui" | "schedule_ui" => "ArrowsRepeatIcon"
+    _ => "SparklesIcon"
+  }
+}
+
+///| Live title and Space subtitle of a Home widget reply preview, falling back
+///  to the persisted snapshot when the widget is absent or removed.
+pub fn widget_reply_display(
+  model : comma_app_state::AppModel,
+  widget_id : String,
+  title_snap : String,
+  subtitle_snap : String,
+) -> (String, String) {
+  let live = model.home_widget(widget_id)
+  let fallback_title = if title_snap != "" { title_snap } else { msg("home_widget_menu") }
+  match live {
+    Some(w) => {
+      let live_title = match w.kind {
+        comma_app_state::HomeWidgetKind::HomeLoop(task_id, _) =>
+          match comma_app_state::find_task(model.tasks.get(), task_id) {
+            Some(task) if task.title != "" => task.title
+            _ => widget_title(w)
+          }
+        _ => widget_title(w)
+      }
+      let title = if live_title != "" { live_title } else { fallback_title }
+      let space_name = space_named(model, w.space)
+      let subtitle = if space_name != "" { space_name } else { subtitle_snap }
+      (title, subtitle)
+    }
+    None => (fallback_title, subtitle_snap)
+  }
+}
+
+// Canonical Home widget thumbnail geometry (aligned 1:1 with Web `.comma-chat-widget-thumb`):
+// Ultra-compact 40x40 (1x1 Regular) / 82x40 (2x1 Large) thumbnails with 7px radius,
+// scaling the canonical Home panel tile (172x172 Regular, 356x172 Large) uniformly by 40/172.
+let widget_thumb_regular_w : Double = 40.0
+
+let widget_thumb_large_w : Double = 82.0
+
+let widget_thumb_h : Double = 40.0
+
+let widget_thumb_full_regular_w : Double = 172.0
+
+let widget_thumb_full_large_w : Double = 356.0
+
+let widget_thumb_full_h : Double = 172.0
+
+let widget_thumb_scale : Double = widget_thumb_h / widget_thumb_full_h
+
+let widget_thumb_corner : Double = 7.0
+
+// Transcript-scoped single-point reactive cache for Home widget reply thumbnails:
+// - One subscription to `m.tasks`, `m.more.task_meta`, `m.recommendations`, `m.upcoming_meetings`,
+//   and `m.settings_feed` per transcript instead of N per card (0 `[FAN_OUT]` at 64+ thumbnails).
+// - Broadcast signals only write when derived values actually change, so unrelated Task updates
+//   cause zero card invalidations and zero layout passes (`laid == 0`).
+struct WidgetReplyScope {
+  mut standing_map : Map[String, comma_app_state::HomeWidget]
+  mut space_names_map : Map[String, String]
+  standing_rev : signals::Signal[Int]
+  mut loop_tasks_map : Map[String, comma_app_state::TaskItem]
+  loop_tasks_rev : signals::Signal[Int]
+  ready : signals::Signal[Bool]
+  meetings_day : signals::Signal[MeetingsDay]
+  collabs : signals::Signal[Array[DailyCollab]]
+}
+
+fn WidgetReplyScope::standing_widget(self : WidgetReplyScope, id : String) -> Option[comma_app_state::HomeWidget] {
+  let _ = self.standing_rev.get()
+  self.standing_map.get(id)
+}
+
+fn WidgetReplyScope::space_name(self : WidgetReplyScope, id : String) -> String {
+  let _ = self.standing_rev.get()
+  self.space_names_map.get(id).unwrap_or("")
+}
+
+fn WidgetReplyScope::loop_task(self : WidgetReplyScope, id : String) -> Option[comma_app_state::TaskItem] {
+  let _ = self.loop_tasks_rev.get()
+  self.loop_tasks_map.get(id)
+}
+
+fn build_space_names_map(layout : comma_app_state::HomeLayout) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  for s in layout.spaces {
+    let name = if s.id == "home" && s.name == "" { msg("nav_home") } else { s.name }
+    out.set(s.id, name)
+  }
+  out
+}
+
+fn same_string_map(a : Map[String, String], b : Map[String, String]) -> Bool {
+  if a.length() != b.length() { return false }
+  for k in a.keys() {
+    if a.get(k) != b.get(k) { return false }
+  }
+  true
+}
+
+fn same_widget_map(a : Map[String, comma_app_state::HomeWidget], b : Map[String, comma_app_state::HomeWidget]) -> Bool {
+  if a.length() != b.length() { return false }
+  for k in a.keys() {
+    if a.get(k) != b.get(k) { return false }
+  }
+  true
+}
+
+fn same_task_map(a : Map[String, comma_app_state::TaskItem], b : Map[String, comma_app_state::TaskItem]) -> Bool {
+  if a.length() != b.length() { return false }
+  for k in a.keys() {
+    if a.get(k) != b.get(k) { return false }
+  }
+  true
+}
+
+fn compute_static_meetings_day(m : comma_app_state::AppModel) -> MeetingsDay {
+  let _ = locale()
+  let feed = m.recommendations.get()
+  let now = signals::untracked(fn() { m.clock.get() })
+  let events = m.upcoming_meetings.get().meetings
+  meetings_day(daily_meetings_with_upcoming(deck_routines(m), events, now, links=feed.summary_links, sources=feed.known_sources, most=meetings_most), events, now)
+}
+
+fn compute_static_collabs(m : comma_app_state::AppModel) -> Array[DailyCollab] {
+  let _ = locale()
+  let feed = m.settings_feed.get()
+  daily_collabs(m.salix_tasks(), m.more.task_meta.get(), feed.collabs.unwrap_or([]), feed.people.unwrap_or([]), m.more.work.me.get())
+}
+
+fn build_loop_tasks_map(active : Array[comma_app_state::HomeLoopSource], tasks : Array[comma_app_state::TaskItem]) -> Map[String, comma_app_state::TaskItem] {
+  let ids : Map[String, Bool] = Map::new()
+  for s in active {
+    ids.set(s.id, true)
+  }
+  let out : Map[String, comma_app_state::TaskItem] = Map::new()
+  if ids.length() == 0 {
+    return out
+  }
+  for t in tasks {
+    if ids.contains(t.id) {
+      out.set(t.id, t)
+    }
+  }
+  out
+}
+
+fn WidgetReplyScope::new(owner : view::View, m : comma_app_state::AppModel) -> WidgetReplyScope {
+  let loop_sources = owner.memo_by(fn() { m.home_loop_sources() }, fn(a, b) { a == b })
+  let init_layout = signals::untracked(fn() { m.spaces_home.layout.get() })
+  let init_standing = signals::untracked(fn() { comma_app_state::standing_widgets_map(init_layout, loop_sources()) })
+  let init_space_names = signals::untracked(fn() { build_space_names_map(init_layout) })
+  let init_loops = signals::untracked(fn() { build_loop_tasks_map(loop_sources(), m.tasks.get()) })
+  let sc = WidgetReplyScope::{
+    standing_map: init_standing,
+    space_names_map: init_space_names,
+    standing_rev: signals::broadcast_signal(0),
+    loop_tasks_map: init_loops,
+    loop_tasks_rev: signals::broadcast_signal(0),
+    ready: signals::broadcast_signal(signals::untracked(fn() { m.spaces_home.ready.get() })),
+    meetings_day: signals::broadcast_signal(signals::untracked(fn() { compute_static_meetings_day(m) })),
+    collabs: signals::broadcast_signal(signals::untracked(fn() { compute_static_collabs(m) })),
+  }
+  owner.reacts(fn() { (m.spaces_home.layout.get(), loop_sources()) }, fn(pair : (comma_app_state::HomeLayout, Array[comma_app_state::HomeLoopSource])) {
+    let next = comma_app_state::standing_widgets_map(pair.0, pair.1)
+    let next_names = build_space_names_map(pair.0)
+    if !same_widget_map(sc.standing_map, next) || !same_string_map(sc.space_names_map, next_names) {
+      sc.standing_map = next
+      sc.space_names_map = next_names
+      sc.standing_rev.set(sc.standing_rev.untracked() + 1)
+    }
+  })
+  owner.reacts(fn() { m.spaces_home.ready.get() }, fn(next : Bool) {
+    if sc.ready.untracked() != next {
+      sc.ready.set(next)
+    }
+  })
+  owner.reacts(fn() { (loop_sources(), m.tasks.get()) }, fn(pair : (Array[comma_app_state::HomeLoopSource], Array[comma_app_state::TaskItem])) {
+    let next = build_loop_tasks_map(pair.0, pair.1)
+    if !same_task_map(sc.loop_tasks_map, next) {
+      sc.loop_tasks_map = next
+      sc.loop_tasks_rev.set(sc.loop_tasks_rev.untracked() + 1)
+    }
+  })
+  owner.reacts(fn() { compute_static_meetings_day(m) }, fn(next : MeetingsDay) {
+    if sc.meetings_day.untracked() != next {
+      sc.meetings_day.set(next)
+    }
+  })
+  owner.reacts(fn() { compute_static_collabs(m) }, fn(next : Array[DailyCollab]) {
+    if sc.collabs.untracked() != next {
+      sc.collabs.set(next)
+    }
+  })
+  sc
+}
+
+// Single derived state per thumbnail card (eliminating repeated `home_widget` lookups):
+// mode: 0 = deleted/empty fallback (0.76 alpha), 1 = live 1x1, 2 = live 2x1,
+//       3 = pre-hydration quiet placeholder 1x1, 4 = pre-hydration quiet placeholder 2x1.
+#derive(Eq)
+struct WidgetReplyThumbState {
+  mode : Int
+  title : String
+  subtitle : String
+  widget : Option[comma_app_state::HomeWidget]
+}
+
+// Pure static, non-interactive real widget card face for chat reply thumbnails:
+// - Reuses the exact Home card primitives (`ui_widget_kept_node`, `MeetingsCard::new_static`,
+//   `collabs_regular_face`/`collabs_large_face`, `loop_card_face(static_preview=true)`).
+// - Fixed canonical size (172x172 or 356x172) GPU-scaled uniformly inside a fixed 40x40 / 82x40 box.
+fn widget_thumb_face(
+  face : view::View,
+  m : comma_app_state::AppModel,
+  ink : SpaceInk,
+  live_widget : () -> Option[comma_app_state::HomeWidget],
+  large : Bool,
+  widget_scope? : WidgetReplyScope,
+) -> Unit {
+  let full_w = if large { widget_thumb_full_large_w } else { widget_thumb_full_regular_w }
+  let full_h = widget_thumb_full_h
+  let _ = face
+  .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+  .width(view::Live::Is(Some(full_w)))
+  .height(view::Live::Is(Some(full_h)))
+  .scale(view::Live::Is(widget_thumb_scale), about=view::Pivot::At(0.0, 0.0))
+  .clips(view::Live::Is(true))
+  .presses(view::Live::Is(false))
+  if large {
+    let _ = face.fades(view::Live::Is((0.0, 0.0, 0.0, 20.0)))
+  }
+  let kind_key = face.memo_by(fn() {
+    match live_widget() {
+      Some(w) if w.page is Some(_) => 1
+      Some(w) =>
+        match w.kind {
+          comma_app_state::HomeWidgetKind::HomeBuiltin("meetings") => 2
+          comma_app_state::HomeWidgetKind::HomeBuiltin(_) => 3
+          comma_app_state::HomeWidgetKind::HomeLoop(_, _) => 4
+          comma_app_state::HomeWidgetKind::HomePage => 1
+        }
+      None => 0
+    }
+  }, fn(a, b) { a == b })
+  face.switch_by(kind_key, fn(body : view::View, k : Int) -> Unit {
+    let _ = body.fill().clips(view::Live::Is(true))
+    match k {
+      1 => {
+        let page_state = body.memo_by(fn() -> Option[(comma_app_state::UiWidget, Bool, String)] {
+          match live_widget() {
+            Some(w) =>
+              match w.page {
+                Some(p) => Some((p, page_is_card(w), w.title))
+                None => None
+              }
+            None => None
+          }
+        }, fn(a, b) { a == b })
+        let view_size = if large { ViewSize::Large } else { ViewSize::Regular }
+        body.switch_by(page_state, fn(slot : view::View, st : Option[(comma_app_state::UiWidget, Bool, String)]) -> Unit {
+          let _ = duv_tile_part(slot, view_size)
+          guard st is Some((p, own, title)) else { return }
+          if !own {
+            let _ = slot.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad))).gap(view::Live::Is(comma_tokens::space_md))
+            widget_head(slot, ink, widget_glyph("SparklesIcon", fn() { ink.tone(WidgetTone::ToneNext) }), fn() { title })
+          }
+          let at = slot.box(fn(at : view::View) -> Unit { let _ = duv_tile_part(at, view_size) })
+          let _ = ui_widget_kept_node(at, m, p, view_size, false, None, DuvKept::new())
+        })
+      }
+      2 => {
+        let day = match widget_scope {
+          Some(sc) => fn() { sc.meetings_day.get() }
+          None => body.memo_by(fn() { compute_static_meetings_day(m) }, fn(a, b) { a == b })
+        }
+        let card = MeetingsCard::new_static(m, ink, day)
+        if large {
+          card.large(body, fn() { full_w }, WidgetLinks::new(), fn() { 0.0 }, open=fn() { () })
+        } else {
+          card.regular(body, fn() { full_w }, WidgetLinks::new(), fn() { 0.0 })
+        }
+      }
+      3 => {
+        let rows = match widget_scope {
+          Some(sc) => fn() { sc.collabs.get() }
+          None => body.memo_by(fn() { compute_static_collabs(m) }, fn(a, b) { a == b })
+        }
+        if large {
+          collabs_large_face(body, m, ink, rows, fn() { 0.0 }, static_preview=true)
+        } else {
+          collabs_regular_face(body, m, ink, rows, fn() { 0.0 }, static_preview=true)
+        }
+      }
+      4 => {
+        let (task_id, fallback_title) = match signals::untracked(live_widget) {
+          Some(w) =>
+            match w.kind {
+              comma_app_state::HomeWidgetKind::HomeLoop(tid, _) => (tid, w.title)
+              _ => ("", w.title)
+            }
+          None => ("", "")
+        }
+        let task_override : Option[() -> Option[comma_app_state::TaskItem]] = match widget_scope {
+          Some(sc) => Some(fn() { sc.loop_task(task_id) })
+          None => None
+        }
+        loop_card_face(body, m, ink, task_id, fallback_title, large, fn() { 0.0 }, static_preview=true, task_override?=task_override)
+      }
+      _ => ()
+    }
+  })
+}
+
+// Live widget card thumbnail above a user message sent by replying to a Home widget card.
+// Reuses the real Home widget card rendering primitives scaled uniformly inside a deterministic
+// fixed-size box (40x40 Regular, 82x40 Large), with single-memo lookup, pre-hydration
+// size-locked placeholder, and an ultra-compact fallback card when removed.
+fn w2_user_widget_reply_card(
+  parent : view::View,
+  widget_id : String,
+  title_snap : String,
+  kind_snap : String,
+  subtitle_snap : String,
+  size_snap~ : comma_app_state::WidgetSize = comma_app_state::WidgetSize::Regular,
+  model? : comma_app_state::AppModel,
+  widget_scope? : WidgetReplyScope,
+  other~ : Bool = false,
+  layer~ : () -> Option[comma_ui::Layer] = fn() { None },
+) -> view::View {
+  let _ = layer
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(if other { view::Lies::Start } else { view::Lies::End }))
+    let thumb_state = row.memo_by(fn() -> WidgetReplyThumbState {
+      let fallback_title = if title_snap != "" { title_snap } else { msg("home_widget_menu") }
+      match model {
+        None => WidgetReplyThumbState::{ mode: 0, title: fallback_title, subtitle: subtitle_snap, widget: None }
+        Some(m) => {
+          let raw_live = match widget_scope {
+            Some(sc) =>
+              match sc.standing_widget(widget_id) {
+                Some(w) if w.removed_ms == 0L => Some(w)
+                _ => None
+              }
+            None => m.home_widget(widget_id)
+          }
+          // Match Home visibility 1:1 for unpinned empty builtins (`!w.kept`).
+          let live = match raw_live {
+            Some(w) if !w.making() && !w.kept =>
+              match w.kind {
+                comma_app_state::HomeWidgetKind::HomeBuiltin("meetings") => {
+                  let count = match widget_scope {
+                    Some(sc) => sc.meetings_day.get().slots.length()
+                    None => compute_static_meetings_day(m).slots.length()
+                  }
+                  if count == 0 { None } else { Some(w) }
+                }
+                comma_app_state::HomeWidgetKind::HomeBuiltin("collabs") => {
+                  let count = match widget_scope {
+                    Some(sc) => sc.collabs.get().length()
+                    None => compute_static_collabs(m).length()
+                  }
+                  if count == 0 { None } else { Some(w) }
+                }
+                _ => Some(w)
+              }
+            other_w => other_w
+          }
+          match live {
+            Some(w) if !w.making() => {
+              let live_title = match w.kind {
+                comma_app_state::HomeWidgetKind::HomeLoop(task_id, _) => {
+                  let task_opt = match widget_scope {
+                    Some(sc) => sc.loop_task(task_id)
+                    None => comma_app_state::find_task(m.tasks.get(), task_id)
+                  }
+                  match task_opt {
+                    Some(task) if task.title != "" => task.title
+                    _ => widget_title(w)
+                  }
+                }
+                _ => widget_title(w)
+              }
+              let title = if live_title != "" { live_title } else { fallback_title }
+              let space_name = match widget_scope {
+                Some(sc) => sc.space_name(w.space)
+                None => space_named(m, w.space)
+              }
+              let subtitle = if space_name != "" { space_name } else { subtitle_snap }
+              let mode = if w.size == comma_app_state::WidgetSize::Large { 2 } else { 1 }
+              WidgetReplyThumbState::{ mode, title, subtitle, widget: Some(w) }
+            }
+            _ => {
+              let ready = match widget_scope {
+                Some(sc) => sc.ready.get()
+                None => m.spaces_home.ready.get()
+              }
+              let mode = if !ready {
+                if size_snap == comma_app_state::WidgetSize::Large { 4 } else { 3 }
+              } else {
+                0
+              }
+              WidgetReplyThumbState::{ mode, title: fallback_title, subtitle: subtitle_snap, widget: None }
+            }
+          }
+        }
+      }
+    }, fn(a, b) { a == b })
+    let aria_label = fn() -> String {
+      let st = thumb_state()
+      if st.subtitle != "" { st.title + ", " + st.subtitle } else { st.title }
+    }
+    let live_widget = fn() -> Option[comma_app_state::HomeWidget] { thumb_state().widget }
+    row.switch_by(fn() { thumb_state().mode }, fn(slot : view::View, mode : Int) -> Unit {
+      if mode == 0 || mode == 3 || mode == 4 {
+        let is_pending = mode == 3 || mode == 4
+        let is_large_fallback = mode == 4 || (mode == 0 && size_snap == comma_app_state::WidgetSize::Large)
+        let box_w = if is_large_fallback { widget_thumb_large_w } else { widget_thumb_regular_w }
+        let btn = plain_button(slot, aria_label, fn() { () }, disabled=fn() { true }, hover_ground=false, fn(card : view::View) {
+          let _ = card
+          .width(view::Live::Is(Some(box_w)))
+          .height(view::Live::Is(Some(widget_thumb_h)))
+          .shrink(view::Live::Is(0.0))
+          .clips(view::Live::Is(true))
+          .group_alpha(view::Live::Is(if is_pending { 1.0 } else { 0.76 }))
+          comma_ui::face(
+            card,
+            fn() { widget_thumb_corner },
+            fn() { comma_ui::colors().bg_popup_primary },
+            edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+          )
+          if is_large_fallback {
+            let _ = card
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .padding(view::Live::Is((7.0, 0.0, 7.0, 0.0)))
+            .gap(view::Live::Is(comma_tokens::space_xs))
+            let _ = comma_ui::icon_node(card, ic(widget_reply_fallback_icon(kind_snap)), comma_ui::tw(3.0), fn() { comma_ui::colors().text_tertiary })
+            let _ = card.box(fn(title_box : view::View) -> Unit {
+              let _ = title_box.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+              let _ = words_node(title_box, fn() { thumb_state().title }, comma_tokens::TypeRole::{ size: 9.5, line: 12.0, tracking: 0.0 }, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+            })
+          } else {
+            let _ = card
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            let _ = comma_ui::icon_node(card, ic(widget_reply_fallback_icon(kind_snap)), 14.0, fn() { comma_ui::colors().text_tertiary })
+          }
+        })
+        comma_ui::ring_node(btn, ink=comma_ui::focus_ink_gray())
+        return
+      }
+      let large = mode == 2
+      let thumb_w = if large { widget_thumb_large_w } else { widget_thumb_regular_w }
+      let btn = plain_button(slot, aria_label, fn() {
+        match (model, signals::untracked(live_widget)) {
+          (Some(m), Some(w)) if !w.making() => {
+            m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesOpen(w.space)))
+            match w.kind {
+              comma_app_state::HomeWidgetKind::HomeLoop(task_id, _) => (open_task_of(m))(task_id)
+              _ => m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpand(widget_id)))
+            }
+            shown_in_main_window(slot)
+          }
+          _ => ()
+        }
+      }, hover_ground=false, fn(card : view::View) {
+        let hand = comma_ui::eased_by(card, fn() { comma_ui::lit(card, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+        let _ = card
+        .width(view::Live::Is(Some(thumb_w)))
+        .height(view::Live::Is(Some(widget_thumb_h)))
+        .shrink(view::Live::Is(0.0))
+        .clips(view::Live::Is(true))
+        comma_ui::face(
+          card,
+          fn() { widget_thumb_corner },
+          fn() { comma_ui::colors().bg_popup_primary },
+          edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+          shadow=fn() {
+            let t = hand.shown(card)
+            let base = comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+            if t <= 0.001 { base } else { lerp_elevation(base, comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm), t) }
+          },
+        )
+        match model {
+          Some(m) => {
+            let ink = app_ink(card, card=fn() { comma_ui::colors().bg_popup_primary })
+            let _ = card.box(fn(face : view::View) -> Unit {
+              widget_thumb_face(face, m, ink, live_widget, large, widget_scope?=widget_scope)
+            })
+          }
+          None => ()
+        }
+      })
+      comma_ui::ring_node(btn, ink=comma_ui::focus_ink_gray())
+    })
   })
 }
 
@@ -241,7 +756,7 @@ fn reply_chain_roots(
     if m.id == "" { continue }
     let is_user = match sender_by.get(m.id) { Some(s) => s.role == "self" || s.role == "member"; None => mine(m) }
     let root = match sender_by.get(m.id) {
-      Some(s) if s.root != "" => s.root
+      Some(s) if s.root != "" && s.root != m.id => s.root
       _ => match link_by.get(m.id) {
         Some(l) if l.thread_root != "" => l.thread_root
         Some(l) if always_preview_assistant && !is_user && l.reply_to != "" => roots.get(l.reply_to).unwrap_or(l.reply_to)

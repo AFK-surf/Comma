@@ -1,0 +1,173 @@
+// How a video and a sound look in a chat while they are being made and as they come in (comma_app
+// chat_media_placeholder.pion), light and dark. With COMMA_SHOTS_FILM=1 both are filmed at 120 fps.
+//
+//   media-{video,audio}-{made,lands}-<mode>.png     media-{video,audio}-<mode>.mp4
+//
+// An offscreen picture mounts no native player: the video comes in over a still picture on a stage of the player's size
+// and edge, and the sound's player is told how it stands: opening, ready, pressed and waiting for its data, playing.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+// (when it has been made, on the page's own clock, which begins about a second before the script's)
+let media_shot_made_ms : Double = 4200.0
+
+// (a sound's film goes on to its being played)
+let media_shot_sound_made_ms : Double = 2600.0
+
+// (from then on: its file open, Play pressed, its data there)
+let media_shot_sound_opens_ms : Double = 300.0
+
+let media_shot_sound_pressed_ms : Double = 1500.0
+
+let media_shot_sound_plays_ms : Double = 2700.0
+
+fn media_shot_fed(m : comma_app_state::AppModel, f : comma_app_state::MoreFeed) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(f)))
+}
+
+fn media_shot_live(m : comma_app_state::AppModel, tool : String, on : Bool) -> Unit {
+  let status = comma_app_state::ParticipantStatusFeed::{ thread: "home", participant_id: "p-1", state: if on { "active" } else { "idle" }, issue: "", trigger: "", source: "", profile_id: "", credits: false, profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, working_provider: "", waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "", tool_name: "", tool_goal: "", tool_target: "" }
+  let activity = if on {
+    Some(comma_app_state::ActivityFeed::{ phase: "execution", status: "running", public: true, summary: "", goal: "", target: "", tool })
+  } else {
+    None
+  }
+  media_shot_fed(m, comma_app_state::MoreFeed::ChatLive([comma_app_state::ChatLive::{ thread: "home", status: Some(status), activity, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }]))
+}
+
+fn media_shot_asked(words : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id: "u-1", from: "", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Said(words)] }
+}
+
+fn media_shot_reply(words : String) -> comma_app_state::Message {
+  comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown(words)] }
+}
+
+// (the reply's file, there before the reply is)
+fn media_shot_file(m : comma_app_state::AppModel, name : String, mime : String, size : Int64) -> String {
+  let f = comma_app_state::ChatFile::{ message: "a-1", index: 0, name, mime, kind: "file", path: "", size, local: false, hosted: false }
+  media_shot_fed(m, comma_app_state::MoreFeed::ChatFiles([f]))
+  comma_app_state::chat_file_key(f)
+}
+
+fn media_shot_audio(root : view::View) -> Unit {
+  let asked = [media_shot_asked("Make a ten-second intro sting for the launch video")]
+  let m = comma_app_state::AppModel::new(w=576.0, h=160.0, chat=asked)
+  let messages = signals::signal(asked)
+  let here = signals::signal(false)
+  // (0: its file is still being opened. How it stands is pinned, which tells nobody: this does)
+  let told = signals::signal(0)
+  let layer = comma_ui::Layer::new()
+  let sound = player::Media::new(key="media-shot-sound")
+  let stands = fn(playing : Bool, buffering : Bool) {
+    sound.pin(player::MediaStatus::{ state: 1, duration: 10000.0, position: 0.0, buffered: 10000.0, playing, buffering, ended: false, width: 0.0, height: 0.0 })
+  }
+  stands(false, false)
+  comma_ui::layer_node(root, layer)
+  comma_app::set_chat_layer(layer)
+  let _ = root.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().padding(view::Live::Is((comma_tokens::space_6xl, comma_tokens::space_6xl, comma_tokens::space_6xl, comma_tokens::space_6xl))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+    let _ = comma_app::ChatMediaTracker::attach(page, m, "home", fn() { messages.get() })
+    let _ = page.box(fn(card : view::View) -> Unit { comma_app::chat_media_generating_slot(card, activity_visible=Some(fn() { false })) })
+    page.show(fn() { here.get() }, at_once=true, fn(slot : view::View) -> Unit {
+      let _ = slot.padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0))).width(view::Live::Is(Some(comma_tokens::width_sm)))
+      let _ = comma_ui::media_player_node(slot, layer, sound, kind=comma_ui::MediaKind::Audio, label="launch-sting.mp3", download?=Some(fn() { () }), pending=fn() { told.get() == 0 })
+    })
+  })
+  media_shot_live(m, "audio.generate", true)
+  let _ = root.at_moment(media_shot_sound_made_ms, fn() {
+    let _ = media_shot_file(m, "launch-sting.mp3", "audio/mpeg", 241664L)
+    messages.set([asked[0], media_shot_reply("Here is the sting.")])
+    media_shot_live(m, "", false)
+    here.set(true)
+  })
+  for i, then in [(media_shot_sound_opens_ms, false, false), (media_shot_sound_pressed_ms, false, true), (media_shot_sound_plays_ms, true, false)] {
+    let (after, playing, buffering) = then
+    let _ = root.at_moment(media_shot_sound_made_ms + after, fn() {
+      stands(playing, buffering)
+      told.set(i + 1)
+    })
+  }
+}
+
+fn media_shot_video(root : view::View) -> Unit {
+  let asked = [media_shot_asked("Make a five-second teaser for the launch")]
+  let m = comma_app_state::AppModel::new(w=576.0, h=372.0, chat=asked)
+  let messages = signals::signal(asked)
+  let here = signals::signal("")
+  let photo = "mem:media-shot/teaser"
+  ui::add_image(photo, wb_skel_photo(960, 540, false))
+  let _ = root.owns(fn() { ui::forget_image(photo) })
+  let _ = root.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().padding(view::Live::Is((comma_tokens::space_6xl, comma_tokens::space_6xl, comma_tokens::space_6xl, comma_tokens::space_6xl))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+    let _ = comma_app::ChatMediaTracker::attach(page, m, "home", fn() { messages.get() })
+    let _ = page.box(fn(card : view::View) -> Unit { comma_app::chat_media_generating_slot(card, activity_visible=Some(fn() { false })) })
+    page.switch_by(fn() { here.get() }, fn(slot : view::View, key : String) -> Unit {
+      if key == "" {
+        return
+      }
+      let (w, h) = comma_ui::inline_video_frame_size(0.0, 0.0, comma_ui::tw(120.0))
+      let _ = slot.padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+      let _ = slot.box(fn(stage : view::View) -> Unit {
+        let _ = stage.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(h))).radius(view::Live::Is(comma_tokens::radius_md)).clips(view::Live::Is(true))
+        let _ = stage.box(fn(iv : view::View) -> Unit {
+          let _ = iv.over(view::Live::Is(true)).image(view::Live::Is(Some((photo, "", 0)))).image_fades(view::Live::Is(false)).image_covers(view::Live::Is(true))
+        })
+        comma_app::chat_video_landing_overlay(stage, key)
+        let _ = stage.box(fn(e : view::View) -> Unit {
+          let _ = e.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(comma_tokens::radius_md)).edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }))
+        })
+      })
+    })
+  })
+  media_shot_live(m, "video.generate", true)
+  let _ = root.at_moment(media_shot_made_ms, fn() {
+    let key = media_shot_file(m, "launch-teaser.mp4", "video/mp4", 2411724L)
+    messages.set([asked[0], media_shot_reply("Here is the teaser.")])
+    media_shot_live(m, "", false)
+    here.set(key)
+  })
+}
+
+fn media_placeholder_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(None)
+    for s in [("video", media_shot_video, 576.0, 372.0, media_shot_made_ms, 1800.0), ("audio", media_shot_audio, 576.0, 160.0, media_shot_sound_made_ms, media_shot_sound_plays_ms + 700.0)] {
+      let (word, page, w, h, made, then) = s
+      for p in [("made", made - 1400.0), ("lands", made - 850.0)] {
+        let (what, at) = p
+        let name = "media-\{word}-\{what}-\{mode}"
+        if !wanted(name) {
+          continue
+        }
+        let path = "\{dir}/\{name}.png"
+        let ok = film::picture(page, path~, w~, h~, scale=3.0, dark~, script="wait \{at.to_int()}", theme=comma_ui::ui_theme, transitions_only=false)
+        film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+        if !ok {
+          failed += 1
+        }
+      }
+      let name = "media-\{word}-\{mode}"
+      if comma_ui_shots_film() && wanted(name) {
+        let out = "\{dir}/\{name}.mp4"
+        let ok = film::film(page, script="wait \{(made + then).to_int()}", out~, w~, h~, scale=2.0, fps=120, dark~, theme=comma_ui::ui_theme, transitions_only=false)
+        film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+        if !ok {
+          failed += 1
+        }
+      }
+    }
+  }
+  failed
+}

@@ -1,0 +1,3489 @@
+/* ==========================================================================
+   Home's left side: Spaces, their widgets, and the bar under them.
+   Where things stand is told by transform (widgetGridMotion.ts, spaceTravel.ts);
+   this sheet gives sizes and looks. All of it is drawn in the Space's own light
+   or dark: every colour is a token resolved here, or ink of some strength, so
+   it takes to any ground under it.
+   ========================================================================== */
+
+.comma-spaces,
+.comma-space-scope {
+  --space-ink: var(--comma-chrome-fg);
+  --space-ink-2: var(--comma-chrome-fg-secondary);
+  --space-ink-3: var(--comma-chrome-fg-tertiary);
+  --space-hover: var(--comma-chrome-hover);
+  --space-press: var(--comma-chrome-selected);
+  --space-line: var(--comma-chrome-line);
+  --space-card: var(--comma-chrome-surface);
+  /* What is let into a card, and what is one step stronger in it. */
+  --space-well: color-mix(in srgb, var(--comma-chrome-ink) 4%, transparent);
+  --space-mark: color-mix(in srgb, var(--comma-chrome-ink) 9%, transparent);
+  --space-card-shadow:
+    0 0 0 0.5px var(--space-line), 0 1px 2px color-mix(in srgb, #000 4%, transparent);
+  /* The cards stand a little out of the words over them. */
+  /* As far from the rail's line as from the canvas. */
+  --space-card-start: calc(
+    (var(--shell-sidebar-inset-start) + var(--shell-sidebar-inset-end)) / 2
+  );
+  --space-card-end: var(--space-card-start);
+  --space-inset: calc(var(--space-card-start) + var(--spacing-lg));
+  --space-corner: 20px;
+  /* A well in a card, 8 in from its edge. */
+  --space-well-corner: 12px;
+  --comma-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  /* What a thing is, or how it stands: only in marks, figures and pictures. */
+  --space-blue: var(--color-brand-400);
+  --space-green: var(--color-fg-success-primary);
+  --space-orange: var(--color-fg-warning-primary);
+  --space-red: var(--color-fg-error-primary);
+  --space-dim: color-mix(in srgb, var(--comma-chrome-ink) 26%, transparent);
+
+  @variant dark {
+    --space-blue: color-mix(
+      in srgb,
+      var(--color-brand-400) 45%,
+      var(--color-utility-blue-300)
+    );
+    --space-green: var(--color-text-success-primary);
+    --space-orange: var(--color-fg-warning-secondary);
+    --space-well: color-mix(in srgb, var(--comma-chrome-ink) 6%, transparent);
+    --space-mark: color-mix(in srgb, var(--comma-chrome-ink) 13%, transparent);
+    --space-card-shadow:
+      inset 0 0.5px 0 0 color-mix(in srgb, var(--comma-chrome-ink) 12%, transparent),
+      0 0 0 0.5px color-mix(in srgb, var(--comma-chrome-ink) 9%, transparent);
+  }
+}
+
+/* It fills the sidebar to its edges, so no card's edge or shadow is cut; the
+   sidebar's own insets are the cards'. A page on its way in stays inside. */
+.comma-spaces {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  margin-inline: calc(-1 * var(--shell-sidebar-inset-start))
+    calc(-1 * var(--shell-sidebar-inset-end));
+  overflow-x: clip;
+}
+
+/* The grounds of the Spaces passing each other, over the window's own. */
+.comma-space-grounds {
+  position: absolute;
+  inset: 0;
+  isolation: isolate;
+}
+
+/* --- What the pane covers ------------------------------------------------ */
+
+.comma-space-stage {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+/* As wide as the cards: the grid is told its width before it is drawn. */
+.comma-space-column {
+  height: 0;
+  flex: none;
+  margin-inline: var(--space-card-start) var(--space-card-end);
+}
+
+.comma-space-head {
+  flex: none;
+  padding-inline: var(--space-inset);
+}
+
+.comma-space-date {
+  margin: 0;
+  color: var(--space-ink-3);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-space-titles {
+  position: relative;
+  overflow: clip;
+  height: var(--text-lg--line-height);
+}
+
+.comma-space-title {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  margin: 0;
+  color: var(--space-ink);
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: var(--text-lg--letter-spacing);
+  line-height: var(--text-lg--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-space-rename {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+}
+
+.comma-space-rename::placeholder {
+  color: var(--space-ink-3);
+}
+
+.comma-space-status {
+  display: flex;
+  margin-inline: calc(-1 * var(--spacing-sm));
+}
+
+.comma-space-decide {
+  padding: var(--spacing-xxs) var(--spacing-sm);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--space-ink-3);
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-sm--line-height);
+  outline: none;
+}
+
+.comma-space-decide:active:not(:disabled),
+.comma-space-back:active {
+  background: var(--space-press);
+}
+
+.comma-space-decide:disabled {
+  cursor: default;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-space-decide:hover:not(:disabled) {
+    background: var(--space-hover);
+    color: var(--space-ink);
+  }
+}
+
+/* What runs now, and the line under it: what is on every Space over it, what
+   is this Space's own under it. */
+.comma-space-strip-slot {
+  position: relative;
+  flex: none;
+}
+
+.comma-space-strip {
+  --space-rule: var(--color-alpha-black-10);
+  padding: var(--spacing-lg) var(--space-card-end) 0 var(--space-card-start);
+
+  @variant dark {
+    --space-rule: var(--color-alpha-white-10);
+  }
+}
+
+.comma-space-strip::after {
+  display: block;
+  height: 0.5px;
+  margin-top: var(--spacing-lg);
+  background: var(--space-rule);
+  content: "";
+}
+
+.comma-running-head {
+  display: flex;
+  height: var(--text-xs--line-height);
+  align-items: center;
+  gap: var(--spacing-sm);
+  margin-bottom: var(--spacing-sm);
+  padding-inline: var(--spacing-lg);
+}
+
+.comma-running-head h2 {
+  overflow: hidden;
+  min-width: 0;
+  margin: 0;
+  color: var(--space-ink-3);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-regular);
+  letter-spacing: var(--text-xs--letter-spacing);
+  line-height: var(--text-xs--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-running-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-sm);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comma-space-strip-card {
+  padding: var(--spacing-sm);
+  border-radius: var(--space-corner);
+  background: var(--space-card);
+  box-shadow: var(--space-card-shadow);
+  animation: comma-running-in 160ms ease-out;
+}
+
+.comma-running-more {
+  flex: none;
+  margin-block: -4px;
+  margin-inline: auto calc(-1 * var(--spacing-sm));
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--space-ink-3);
+  cursor: pointer;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-xs--line-height);
+  outline: none;
+}
+
+.comma-running-row {
+  display: flex;
+  width: 100%;
+  height: 28px;
+  align-items: center;
+  gap: var(--spacing-md);
+  padding: 0 var(--spacing-sm);
+  border: 0;
+  border-radius: var(--radius-xl);
+  background: none;
+  color: var(--space-ink);
+  cursor: pointer;
+  font-size: var(--text-sm);
+  letter-spacing: var(--text-sm--letter-spacing);
+  line-height: var(--text-sm--line-height);
+  outline: none;
+  text-align: start;
+}
+
+:is(.comma-running-row, .comma-running-more):disabled {
+  cursor: default;
+}
+
+.comma-running-row > svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--space-ink-2);
+}
+
+.comma-running-title {
+  overflow: hidden;
+  min-width: 0;
+  flex: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-running-time {
+  flex: none;
+  color: var(--space-ink-3);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+:is(.comma-running-row, .comma-running-more):active:not(:disabled) {
+  background: var(--space-press);
+}
+
+:is(.comma-running-row, .comma-running-more):focus-visible {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(.comma-running-row, .comma-running-more):hover:not(:disabled) {
+    background: var(--space-hover);
+    color: var(--space-ink);
+  }
+}
+
+@keyframes comma-running-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* --- Pages ---------------------------------------------------------------- */
+
+.comma-space-pages {
+  position: relative;
+  min-height: 0;
+  flex: 1;
+  overflow: clip;
+  touch-action: pan-y;
+}
+
+.comma-space-page,
+.comma-space-scope {
+  position: absolute;
+  inset: 0;
+}
+
+/* What scrolls goes out softly at both ends. Each fade is as long as the room
+   kept there, so nothing at rest stands in it. */
+:is(.comma-widget-scroll, .comma-space-deck-scroll) {
+  --space-fade-foot: 22px;
+  box-sizing: border-box;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  padding: var(--spacing-lg) var(--space-card-end) var(--space-fade-foot)
+    var(--space-card-start);
+  scrollbar-width: none;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent,
+    #000 var(--spacing-lg),
+    #000 calc(100% - var(--space-fade-foot)),
+    rgb(0 0 0 / 0.4) calc(100% - var(--space-fade-foot) * 0.4),
+    transparent
+  );
+}
+
+.comma-widget-scroll {
+  height: 100%;
+}
+
+/* --- Widgets -------------------------------------------------------------- */
+
+.comma-widget-grid {
+  --cell: calc((100% - 12px) / 2);
+  position: relative;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comma-widget,
+.comma-widget-slot {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+/* The [popover] a carried one wears is only for the layer it is drawn in. */
+.comma-widget {
+  /* What a row of home-desk.css is laid out by. */
+  --fp-daily-glyph: var(--spacing-xl);
+  --fp-daily-gap: var(--spacing-md);
+  --fp-daily-bleed: var(--spacing-sm);
+  --fp-daily-action-hover-bg: var(--comma-chrome-selected);
+  right: auto;
+  bottom: auto;
+  overflow: visible;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: default;
+  user-select: none;
+  -webkit-touch-callout: none;
+  /* Clear of the fades at both ends when it is brought into view. */
+  scroll-margin-block: var(--spacing-lg) 28px;
+}
+
+.comma-widget[popover] {
+  position: fixed;
+  display: block;
+}
+
+.comma-widget[data-size="regular"] {
+  width: var(--cell);
+}
+
+.comma-widget-lift {
+  position: relative;
+  transform-origin: 50% 50%;
+  transition:
+    scale 130ms var(--motion-easing-surface-smooth-out),
+    opacity 120ms var(--motion-easing-sharp-in);
+}
+
+.comma-widget[data-menu-open="true"] > .comma-widget-lift {
+  scale: 1.032;
+  transition:
+    scale 240ms cubic-bezier(0.34, 1.36, 0.64, 1),
+    opacity 160ms var(--motion-easing-surface-smooth-out);
+}
+
+.comma-widget[data-size="regular"] > .comma-widget-lift {
+  aspect-ratio: 1;
+}
+
+/* One cell high at the least, two and the gap between them at the most. */
+.comma-widget[data-size="large"] > .comma-widget-lift {
+  display: flex;
+  min-height: calc((100cqw - 12px) / 2);
+  max-height: 100cqw;
+}
+
+.comma-widget-grid {
+  container-type: inline-size;
+}
+
+.comma-widget[popover] > .comma-widget-lift {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  max-height: none;
+}
+
+.comma-widget-plate {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--space-corner);
+  background: var(--space-card);
+  box-shadow: var(--space-card-shadow);
+  transform-origin: 0 0;
+}
+
+.comma-widget-body {
+  position: relative;
+  display: flex;
+  overflow: clip;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  border-radius: var(--space-corner);
+  padding: var(--spacing-lg);
+}
+
+.comma-widget[data-size="regular"] .comma-widget-body {
+  position: absolute;
+  inset: 0;
+}
+
+.comma-widget[data-held] {
+  z-index: 3;
+  pointer-events: none;
+}
+
+.comma-widget[data-landing] {
+  z-index: 2;
+}
+
+.comma-widget[data-held] > .comma-widget-lift {
+  scale: 1.03;
+}
+
+.comma-widget[data-held] .comma-widget-plate {
+  box-shadow:
+    0 0 0 0.5px var(--space-line),
+    var(--shadow-lg);
+}
+
+@keyframes comma-widget-arrive {
+  from {
+    opacity: 0;
+    scale: 0.94;
+  }
+}
+
+.comma-widget[data-arrived] > .comma-widget-lift {
+  animation: comma-widget-arrive 160ms var(--comma-ease-out);
+}
+
+.comma-widget-slot {
+  border-radius: var(--space-corner);
+  background: var(--space-hover);
+  opacity: 0;
+}
+
+.comma-widget-slot[data-open] {
+  opacity: 1;
+}
+
+.comma-widget-head {
+  display: flex;
+  height: var(--text-sm--line-height);
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-sm);
+}
+
+.comma-widget-icon {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-tertiary);
+}
+
+.comma-widget-icon :is(svg, img) {
+  width: 14px;
+  height: 14px;
+}
+
+/* In colour it is the thing's own mark, and stands at full size. */
+.comma-widget-icon :is([data-provider-logo], [viewBox="0 0 16 16"]) {
+  width: 16px;
+  height: 16px;
+}
+
+.comma-widget-title {
+  overflow: hidden;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: var(--text-sm--letter-spacing);
+  line-height: var(--text-sm--line-height);
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-widget-count {
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The whole card opens it; what stands on the card keeps its own press. */
+.comma-widget-open {
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-widget-open::after {
+  position: absolute;
+  z-index: 1;
+  border-radius: var(--space-corner);
+  content: "";
+  inset: 0;
+}
+
+.comma-widget-open:focus-visible::after {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+}
+
+.comma-widget-content {
+  display: flex;
+  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  padding-top: var(--spacing-sm);
+}
+
+.comma-widget-content:has(> .comma-meetings-connect-card) {
+  overflow: visible;
+  padding-top: 0;
+}
+
+/* A page that draws a card of its own is the card: the plate under it is its
+   ground, as every widget's, and it says its own title. */
+.comma-widget-body:has(.comma-declarative-ui > section) {
+  padding: 0;
+}
+
+.comma-widget-body:has(.comma-declarative-ui > section) > .comma-widget-head {
+  height: 0;
+  font-size: 0;
+
+  :is(.comma-widget-icon, .comma-widget-count) {
+    display: none;
+  }
+
+  .comma-widget-title {
+    height: 0;
+    font-size: 0;
+  }
+}
+
+.comma-widget-body:has(.comma-declarative-ui > section) > .comma-widget-content {
+  padding-top: 0;
+}
+
+.comma-widget-content .comma-chat-widget {
+  margin-block: 0;
+}
+
+.comma-widget-content .comma-declarative-ui > section {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.comma-widget-content
+  :is(
+    button,
+    a,
+    input,
+    select,
+    textarea,
+    label,
+    [role="slider"],
+    [role="tab"],
+    [role="switch"]
+  ) {
+  position: relative;
+  z-index: 1;
+}
+
+/* While a page is read its shape stands in for it: only how strong it is drawn
+   moves, one bar after the other. */
+.comma-widget-skeleton {
+  position: absolute;
+  display: flex;
+  overflow: hidden;
+  flex-direction: column;
+  gap: 10px;
+  inset: calc(var(--spacing-lg) + var(--text-sm--line-height) + var(--spacing-md))
+    var(--spacing-lg) var(--spacing-lg);
+  pointer-events: none;
+}
+
+.comma-widget-skeleton > span {
+  width: 100%;
+  height: 8px;
+  flex: none;
+  border-radius: 4px;
+  background: var(--space-mark);
+  animation: comma-widget-pulse 1.4s var(--motion-loop-skeleton-shimmer) infinite
+    alternate;
+  opacity: 0.85;
+}
+
+.comma-widget-skeleton > span:first-child {
+  width: 38%;
+  height: 22px;
+  margin-bottom: 2px;
+  border-radius: 6px;
+}
+
+.comma-widget-skeleton > span:nth-child(2) {
+  animation-delay: 120ms;
+}
+
+.comma-widget-skeleton > span:nth-child(3) {
+  width: 72%;
+  animation-delay: 240ms;
+}
+
+@keyframes comma-widget-pulse {
+  to {
+    opacity: 0.4;
+  }
+}
+
+.comma-widget-skeleton[data-leaving] {
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+
+/* While Comma makes a page: a grid that divides the card evenly, and what lights
+   draw on it (`widgetMaking.ts`). */
+.comma-widget-making {
+  --cell-x: calc(100% / var(--columns));
+  --cell-y: calc(100% / var(--rows));
+  position: absolute;
+  inset: 0;
+  contain: strict;
+  pointer-events: none;
+}
+
+.comma-widget-making > canvas {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  contain: strict;
+  color: var(--color-fg-disabled);
+
+  @variant dark {
+    color: var(--color-fg-quaternary);
+  }
+}
+
+/* The lines go out over the last two cells towards every edge. */
+.comma-widget-making > svg {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  contain: strict;
+  fill: none;
+  mask-composite: intersect;
+  mask-image:
+    linear-gradient(
+      to right,
+      transparent,
+      rgb(0 0 0 / 26%) calc(var(--cell-x) * 0.5),
+      rgb(0 0 0 / 69%) var(--cell-x),
+      rgb(0 0 0 / 95%) calc(var(--cell-x) * 1.5),
+      #000 calc(var(--cell-x) * 2),
+      #000 calc(100% - var(--cell-x) * 2),
+      rgb(0 0 0 / 95%) calc(100% - var(--cell-x) * 1.5),
+      rgb(0 0 0 / 69%) calc(100% - var(--cell-x)),
+      rgb(0 0 0 / 26%) calc(100% - var(--cell-x) * 0.5),
+      transparent
+    ),
+    linear-gradient(
+      to bottom,
+      transparent,
+      rgb(0 0 0 / 26%) calc(var(--cell-y) * 0.5),
+      rgb(0 0 0 / 69%) var(--cell-y),
+      rgb(0 0 0 / 95%) calc(var(--cell-y) * 1.5),
+      #000 calc(var(--cell-y) * 2),
+      #000 calc(100% - var(--cell-y) * 2),
+      rgb(0 0 0 / 95%) calc(100% - var(--cell-y) * 1.5),
+      rgb(0 0 0 / 69%) calc(100% - var(--cell-y)),
+      rgb(0 0 0 / 26%) calc(100% - var(--cell-y) * 0.5),
+      transparent
+    );
+  shape-rendering: crispedges;
+  stroke: color-mix(in srgb, var(--comma-chrome-ink) 4%, transparent);
+  stroke-width: 0.75px;
+
+  @variant dark {
+    stroke: color-mix(in srgb, var(--comma-chrome-ink) 5%, transparent);
+  }
+}
+
+.comma-widget-making path {
+  vector-effect: non-scaling-stroke;
+}
+
+.comma-widget-making[data-leaving] {
+  opacity: 0;
+  transition: opacity 320ms ease-out;
+}
+
+/* No words on the grid: the page's title comes in with the page. */
+.comma-widget-body:not([data-lands]):has(> .comma-widget-making) > .comma-widget-head {
+  opacity: 0;
+}
+
+.comma-widget-body:has(> .comma-widget-making[data-leaving]) > .comma-widget-head {
+  animation: comma-widget-reveal 160ms ease-out;
+  opacity: 1;
+}
+
+.comma-widget-content[data-veiled="on"] {
+  opacity: 0;
+}
+
+@keyframes comma-widget-reveal {
+  from {
+    opacity: 0;
+  }
+}
+
+.comma-widget-content[data-veiled="off"] {
+  animation: comma-widget-reveal 160ms ease-out backwards;
+}
+
+/* Waits for an app to be connected. */
+.comma-widget-needs {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--spacing-lg);
+}
+
+.comma-widget-failed {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+}
+
+.comma-widget-failed > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+}
+
+.comma-widget-corner {
+  position: absolute;
+  z-index: 3;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  border: 0.5px solid var(--space-line, var(--color-border-primary));
+  border-radius: var(--radius-full);
+  background: var(--space-card);
+  box-shadow: var(--shadow-xs);
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  outline: none;
+  transition: opacity var(--motion-duration-feedback-out) var(--motion-easing-sharp-in);
+}
+
+.comma-widget-corner svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Quiet, zero-reflow in-card refreshing badge sharing the concentric corner slot. */
+.comma-widget-refreshing {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-full);
+  background: var(--space-card);
+  box-shadow:
+    inset 0 0 0 var(--border-width-0-5)
+      color-mix(in srgb, var(--color-text-primary) 10%, transparent),
+    var(--shadow-xs);
+  color: var(--color-text-tertiary);
+  pointer-events: none;
+  transition: opacity var(--motion-duration-feedback-out) var(--motion-easing-sharp-in);
+}
+
+.comma-widget-refreshing svg {
+  width: 14px;
+  height: 14px;
+  animation: comma-widget-refresh-spin 900ms steps(54, end) infinite;
+}
+
+/* Mutual exclusion in the shared 28x28 corner slot: avoid double border/shadow on desktop hover/focus/menu. */
+.comma-widget:focus-within .comma-widget-refreshing,
+.comma-widget[data-menu-open="true"] .comma-widget-refreshing {
+  opacity: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-widget:hover .comma-widget-refreshing {
+    opacity: 0;
+  }
+}
+
+/* On touch devices, surface the refreshing spinner instead of burying it behind the always-visible more button. */
+@media (hover: none), (pointer: coarse) {
+  .comma-widget[data-refreshing="true"]:not([data-menu-open="true"]):not(:focus-within)
+    .comma-widget-more {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@keyframes comma-widget-refresh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-widget-refreshing svg {
+    animation: none;
+  }
+}
+
+.comma-widget-more:not(:focus-visible) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.comma-widget[data-held] .comma-widget-more {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.comma-widget:focus-within .comma-widget-more,
+.comma-widget[data-menu-open="true"] .comma-widget-more {
+  opacity: 1;
+  pointer-events: auto;
+  transition: opacity var(--motion-duration-feedback-in)
+    var(--motion-easing-surface-smooth-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-widget:hover .comma-widget-more {
+    opacity: 1;
+    pointer-events: auto;
+    transition: opacity var(--motion-duration-feedback-in)
+      var(--motion-easing-surface-smooth-out);
+  }
+
+  .comma-widget-corner:hover {
+    background: color-mix(in srgb, var(--color-text-primary) 5%, var(--space-card));
+    color: var(--color-text-primary);
+  }
+}
+
+@media (hover: none) {
+  .comma-widget-more {
+    opacity: 1 !important;
+    pointer-events: auto !important;
+  }
+}
+
+/* The corner button floats over the card without reflowing the title. */
+.comma-widget-head {
+  padding-inline-end: 0;
+}
+
+.comma-widget-grid[data-editing] .comma-widget-content {
+  opacity: 0.35;
+}
+
+.comma-widget-sizes {
+  position: absolute;
+  z-index: 2;
+  bottom: 12px;
+  left: 50%;
+  display: flex;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--space-card);
+  box-shadow:
+    0 0 0 0.5px var(--space-line),
+    var(--shadow-xs);
+  transform: translateX(-50%);
+}
+
+.comma-widget-sizes button {
+  height: 24px;
+  padding-inline: var(--spacing-md);
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+}
+
+.comma-widget-sizes button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--color-text-primary) 8%, transparent);
+  color: var(--color-text-primary);
+}
+
+/* What a widget says at a glance: one reading, and a line on what it is. */
+.comma-widget-glance {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.comma-widget-value {
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-size: 24px;
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: -0.02em;
+  line-height: 32px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-widget-caption {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 0;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-widget-text {
+  display: -webkit-box;
+  overflow: hidden;
+  min-height: 0;
+  margin: 0;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  max-height: calc(3 * var(--text-sm--line-height));
+  text-wrap: pretty;
+}
+
+.comma-widget[data-size="large"] .comma-widget-text {
+  -webkit-line-clamp: 6;
+  max-height: calc(6 * var(--text-sm--line-height));
+}
+
+.comma-widget-foot {
+  display: flex;
+  overflow: hidden;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-xs);
+  margin-top: auto;
+  padding-top: var(--spacing-sm);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-xs--line-height);
+  white-space: nowrap;
+}
+
+.comma-widget-foot[data-tone="error"] {
+  color: var(--color-text-error-primary);
+}
+
+.comma-widget-foot span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The rows of today's widgets: one line each, 28 high. */
+.comma-widget .comma-fp-daily-list {
+  gap: 0;
+}
+
+.comma-widget .comma-fp-daily-row {
+  --comma-face-ring: var(--space-card);
+  width: calc(100% + 2 * var(--spacing-sm));
+  align-items: center;
+  gap: var(--spacing-sm);
+  margin-inline: calc(-1 * var(--spacing-sm));
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border-radius: var(--radius-md);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-widget .comma-fp-daily-row:hover:not(:disabled) {
+    background: var(--space-hover);
+  }
+}
+
+/* All a calendar's widget has before there is one: the way to it, in its well. */
+.comma-widget-content > .comma-fp-daily-inline-connect {
+  width: auto;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  margin: var(--spacing-xs) -4px -4px;
+  padding: var(--spacing-lg);
+  border-radius: var(--space-well-corner);
+  background: var(--space-well);
+  color: var(--space-ink);
+  text-align: start;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-widget-content > .comma-fp-daily-inline-connect:hover {
+    background: var(--space-hover);
+  }
+}
+
+/* Whole-card clickable unconnected Meetings widget (1x1 regular & 2x1 large). */
+.comma-widget-content > .comma-meetings-connect-card {
+  display: flex;
+  flex-direction: column;
+  width: calc(100% + 2 * var(--spacing-lg));
+  margin: calc(-1 * var(--spacing-lg));
+  padding: var(--spacing-md);
+  border: none;
+  border-radius: var(--space-corner);
+  background: transparent;
+  color: var(--space-ink);
+  text-align: start;
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-widget[data-size="regular"]
+  .comma-widget-content
+  > .comma-meetings-connect-card {
+  flex: 1;
+  min-height: calc(100% + 2 * var(--spacing-lg));
+}
+
+.comma-widget[data-size="large"] .comma-widget-content > .comma-meetings-connect-card {
+  flex: 1;
+  min-height: calc(100% + 2 * var(--spacing-lg));
+  padding: var(--spacing-lg) var(--spacing-md) var(--spacing-md);
+  gap: var(--spacing-md);
+}
+
+.comma-meetings-connect-card:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--color-focus-ring);
+}
+
+.comma-meetings-connect-head {
+  padding-inline: calc(var(--spacing-lg) - var(--spacing-md));
+}
+
+.comma-meetings-connect-well {
+  display: flex;
+  width: 100%;
+  border-radius: var(--space-well-corner);
+  background: var(--space-well);
+  transition: background 150ms ease-out;
+}
+
+.comma-meetings-connect-well[data-size="large"] {
+  flex: 1;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--spacing-md);
+  padding: var(--spacing-lg);
+}
+
+.comma-meetings-connect-well[data-size="regular"] {
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-md);
+}
+
+.comma-meetings-connect-card[data-open="true"] .comma-meetings-connect-well {
+  background: var(--space-hover);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-meetings-connect-card:hover .comma-meetings-connect-well,
+  .comma-meetings-connect-card[data-pressed] .comma-meetings-connect-well {
+    background: var(--space-hover);
+  }
+}
+
+.comma-meetings-connect-copy {
+  color: var(--space-ink);
+  font-weight: var(--font-weight-medium);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.comma-meetings-connect-well[data-size="large"] .comma-meetings-connect-copy {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-sm);
+  line-height: 18px;
+}
+
+.comma-meetings-connect-well[data-size="regular"] .comma-meetings-connect-copy {
+  font-size: var(--text-xs);
+  line-height: 16px;
+}
+
+.comma-meetings-connect-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-full);
+  background: var(--space-ink);
+  color: var(--space-card);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+  transition:
+    opacity 150ms ease-out,
+    transform 120ms ease-out;
+}
+
+.comma-meetings-connect-well[data-size="large"] .comma-meetings-connect-cta {
+  flex: none;
+  height: 30px;
+  padding-inline: var(--spacing-lg);
+  font-size: var(--text-sm);
+}
+
+.comma-meetings-connect-well[data-size="regular"] .comma-meetings-connect-cta {
+  width: 100%;
+  margin-top: auto;
+  height: 28px;
+  padding-inline: var(--spacing-md);
+  font-size: var(--text-xs);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-meetings-connect-card:hover .comma-meetings-connect-cta {
+    opacity: 0.88;
+  }
+}
+
+.comma-meetings-connect-card:active .comma-meetings-connect-cta,
+.comma-meetings-connect-card[data-pressed] .comma-meetings-connect-cta {
+  transform: scale(0.97);
+}
+
+/* 3D flipping calendar & meeting app logo tile (2000ms hold + 500ms flip x 6 logos = 15s cycle). */
+.comma-calendar-flip-stage {
+  display: inline-flex;
+  flex: none;
+  perspective: 320px;
+}
+
+.comma-calendar-flip-stage[data-size="large"] {
+  width: 40px;
+  height: 40px;
+  --flip-tile-radius: 10px;
+  --flip-tile-pad: 7px;
+}
+
+.comma-calendar-flip-stage[data-size="regular"] {
+  width: 36px;
+  height: 36px;
+  --flip-tile-radius: 9px;
+  --flip-tile-pad: 6px;
+}
+
+.comma-calendar-flip-tile {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--flip-tile-radius);
+  background: var(--color-base-white);
+  box-shadow:
+    0 0 0 0.5px var(--space-line),
+    var(--shadow-xs);
+  will-change: transform;
+  animation: comma-calendar-flip-turn 2.5s var(--motion-loop-calendar-flip-out) infinite;
+}
+
+.comma-calendar-flip-logo {
+  position: absolute;
+  inset: var(--flip-tile-pad);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  animation: comma-calendar-flip-logo 15s steps(1, end) infinite;
+  animation-delay: calc((var(--flip-index, 0) - 6) * 2.5s - 0.25s);
+}
+
+.comma-calendar-flip-logo > svg {
+  width: 100%;
+  height: 100%;
+}
+
+@keyframes comma-calendar-flip-turn {
+  0%,
+  80% {
+    transform: rotateY(0deg) translateZ(0);
+    filter: brightness(1);
+    animation-timing-function: var(--motion-loop-calendar-flip-out);
+  }
+  89.99% {
+    transform: rotateY(86deg) translateZ(-4px);
+    filter: brightness(0.84);
+  }
+  90% {
+    transform: rotateY(-86deg) translateZ(-4px);
+    filter: brightness(0.84);
+    animation-timing-function: var(--motion-loop-calendar-flip-in);
+  }
+  100% {
+    transform: rotateY(0deg) translateZ(0);
+    filter: brightness(1);
+  }
+}
+
+@keyframes comma-calendar-flip-logo {
+  0% {
+    opacity: 1;
+  }
+  16.6667% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-calendar-flip-tile {
+    animation: none;
+    transform: none;
+    filter: none;
+    will-change: auto;
+  }
+  .comma-calendar-flip-logo {
+    animation: none;
+    opacity: 0;
+  }
+  .comma-calendar-flip-logo:first-child {
+    opacity: 1;
+  }
+}
+
+:root[data-comma-reduced-motion="true"] .comma-calendar-flip-tile,
+.comma-widget-docked .comma-calendar-flip-tile {
+  animation: none;
+  transform: none;
+  filter: none;
+  will-change: auto;
+}
+
+:root[data-comma-reduced-motion="true"] .comma-calendar-flip-logo,
+.comma-widget-docked .comma-calendar-flip-logo {
+  animation: none;
+  opacity: 0;
+}
+
+:root[data-comma-reduced-motion="true"] .comma-calendar-flip-logo:first-child,
+.comma-widget-docked .comma-calendar-flip-logo:first-child {
+  opacity: 1;
+}
+
+/* In the middle of its row, as the rest of it is. */
+.comma-widget .comma-fp-daily-row-actions {
+  top: 0;
+  bottom: 0;
+}
+
+.comma-widget .comma-fp-daily-copy {
+  flex-direction: row;
+  align-items: baseline;
+  gap: var(--spacing-md);
+}
+
+.comma-widget .comma-fp-daily-row-title {
+  display: block;
+  overflow: hidden;
+  flex: none;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-widget :is(.comma-fp-daily-row-meta, .comma-fp-daily-collab-meta) {
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+button.comma-widget-glance {
+  width: 100%;
+  align-items: flex-start;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  outline: none;
+  text-align: start;
+}
+
+button.comma-widget-glance:disabled {
+  cursor: default;
+}
+
+/* A well let into a card: 8 in from the card's edge, its corner on the same
+   centre. */
+.comma-widget-well {
+  flex: none;
+  margin: auto -4px -4px;
+  padding: var(--spacing-md);
+  border-radius: var(--space-well-corner);
+  background: var(--space-well);
+}
+
+/* --- Meetings -------------------------------------------------------------- */
+
+.comma-meeting-next,
+.comma-meeting-day {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.comma-meeting-next {
+  gap: var(--spacing-xs);
+}
+
+.comma-meeting-day {
+  gap: var(--spacing-lg);
+}
+
+.comma-widget-content:has(> .comma-meeting-next) {
+  padding-top: 0;
+}
+
+.comma-meeting-day > .comma-widget-well {
+  margin-block: 0;
+}
+
+.comma-meeting-lead {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--space-ink);
+  cursor: pointer;
+  outline: none;
+  text-align: start;
+}
+
+.comma-meeting-lead:disabled {
+  cursor: default;
+}
+
+.comma-meeting-top {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+}
+
+/* Green while it goes on, orange from five minutes before, blue until then. */
+:is(.comma-spaces, .comma-space-scope) [data-tone] {
+  --meeting-tone: var(--space-blue);
+}
+
+:is(.comma-spaces, .comma-space-scope) [data-tone="live"] {
+  --meeting-tone: var(--space-green);
+}
+
+:is(.comma-spaces, .comma-space-scope) [data-tone="soon"] {
+  --meeting-tone: var(--space-orange);
+}
+
+/* How soon: the figure is the card's reading, its unit stands small beside it. */
+.comma-meeting-when {
+  flex: none;
+  margin-top: -4px;
+  color: var(--meeting-tone);
+  font-size: 28px;
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: -0.03em;
+  line-height: 32px;
+  white-space: nowrap;
+}
+
+.comma-meeting-when small {
+  margin-inline-start: 3px;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: 0;
+}
+
+.comma-meeting-next .comma-meeting-when:not(:has(small), [data-word]) {
+  font-size: 22px;
+}
+
+/* It goes on: a badge, for there is no figure to read. */
+.comma-meeting-when[data-word] {
+  display: inline-flex;
+  height: 24px;
+  align-items: center;
+  gap: var(--spacing-sm);
+  margin-block: 0 4px;
+  padding-inline: 9px 10px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--meeting-tone) 13%, transparent);
+  font-size: var(--text-sm);
+  letter-spacing: 0;
+  line-height: 24px;
+}
+
+.comma-meeting-when[data-word] > i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentcolor;
+}
+
+.comma-meeting-icon {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--space-ink-3);
+}
+
+.comma-meeting-icon :is(svg, img) {
+  width: 100%;
+  height: 100%;
+}
+
+.comma-meeting-next .comma-meeting-icon {
+  width: 24px;
+  height: 24px;
+}
+
+.comma-meeting-title {
+  overflow: hidden;
+  min-width: 0;
+  color: var(--space-ink);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: var(--text-sm--letter-spacing);
+  line-height: 18px;
+  text-overflow: ellipsis;
+}
+
+.comma-meeting-next .comma-meeting-title {
+  display: -webkit-box;
+  margin-top: var(--spacing-xxs);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.comma-meeting-about {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-sm);
+  color: var(--space-ink-3);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+}
+
+.comma-meeting-day .comma-meeting-about {
+  gap: var(--spacing-md);
+}
+
+.comma-meeting-next .comma-meeting-about {
+  margin-top: var(--spacing-sm);
+}
+
+.comma-meeting-next .comma-meeting-about:empty {
+  display: none;
+}
+
+.comma-meeting-about > .comma-meeting-title {
+  white-space: nowrap;
+}
+
+.comma-meeting-about > time {
+  flex: none;
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+/* What goes on in it: Comma's bot there, or this device recording. */
+.comma-meeting-live {
+  overflow: hidden;
+  color: var(--space-green);
+  font-size: var(--text-xs);
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-meeting-faces {
+  --comma-face-ring: var(--space-card);
+  position: relative;
+  flex: none;
+  color: var(--space-ink-3);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Two letters stay clear of the next face's edge. */
+.comma-meeting-faces .comma-face-presence span {
+  letter-spacing: 0;
+}
+
+/* In the middle of what the next face leaves to see. */
+.comma-meeting-faces .comma-face-presence:not(:last-child) .comma-user-avatar > span {
+  translate: -1.5px 0;
+}
+
+.comma-meeting-lead .comma-meeting-faces .comma-user-avatar > span {
+  font-size: 8px;
+}
+
+.comma-meeting-row .comma-meeting-faces .comma-user-avatar > span {
+  font-size: 7px !important;
+}
+
+.comma-meeting-faces > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.comma-meeting-faces > span:first-child > svg {
+  width: 14px;
+  height: 14px;
+}
+
+.comma-meeting-ahead {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-lg);
+}
+
+.comma-meeting-ahead > .comma-meeting-lead {
+  flex: 1;
+  gap: var(--spacing-xs);
+}
+
+.comma-meeting-day .comma-meeting-when {
+  margin-top: 0;
+}
+
+/* The day from its first hour to its last, a stretch for each meeting. */
+.comma-meeting-track {
+  position: relative;
+}
+
+.comma-meeting-line {
+  position: relative;
+  height: 6px;
+  margin-block: 3px;
+  border-radius: 3px;
+  background: var(--space-mark);
+}
+
+.comma-meeting-line > i {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--space-blue);
+}
+
+.comma-meeting-line > i[data-state="over"] {
+  background: var(--space-dim);
+}
+
+.comma-meeting-line > i[data-state="later"] {
+  opacity: 0.45;
+}
+
+.comma-meeting-line > i[data-state="live"] {
+  background: var(--space-green);
+}
+
+.comma-meeting-track[data-tone="soon"] i[data-state="next"] {
+  background: var(--space-orange);
+}
+
+.comma-meeting-line > b {
+  position: absolute;
+  top: -3px;
+  width: 2px;
+  height: 12px;
+  border-radius: 1px;
+  margin-inline-start: -1px;
+  background: var(--space-ink);
+  box-shadow: 0 0 0 1.5px var(--space-card);
+}
+
+.comma-meeting-hours {
+  position: relative;
+  height: 12px;
+  margin-top: 6px;
+  color: var(--space-ink-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 12px;
+}
+
+.comma-meeting-hours > span {
+  position: absolute;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+
+/* The first and the last stand inside the line's ends. */
+.comma-meeting-hours > span:first-child {
+  transform: none;
+}
+
+.comma-meeting-hours > span:last-child {
+  transform: translateX(-100%);
+}
+
+.comma-meeting-rest {
+  margin: calc(-1 * var(--spacing-xs)) 0 calc(-1 * var(--spacing-xs));
+  padding: 0;
+  list-style: none;
+}
+
+.comma-meeting-rest > li {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
+.comma-meeting-row {
+  display: flex;
+  min-width: 0;
+  height: 28px;
+  flex: 1;
+  align-items: center;
+  gap: var(--spacing-md);
+  margin-inline: calc(-1 * var(--spacing-sm));
+  padding: 0 var(--spacing-sm);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--space-ink);
+  cursor: pointer;
+  font-size: var(--text-sm);
+  letter-spacing: var(--text-sm--letter-spacing);
+  line-height: var(--text-sm--line-height);
+  outline: none;
+  text-align: start;
+}
+
+.comma-meeting-row:disabled {
+  cursor: default;
+}
+
+.comma-meeting-row > .comma-meeting-title {
+  flex: 1;
+  font-weight: inherit;
+  white-space: nowrap;
+}
+
+.comma-meeting-row > time {
+  flex: none;
+  color: var(--space-ink-3);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.comma-meeting-row[data-state="live"] > time {
+  color: var(--space-green);
+}
+
+.comma-meeting-row[data-state="over"] > .comma-meeting-title {
+  color: var(--space-ink-3);
+}
+
+.comma-meeting-row[data-state="over"] > .comma-meeting-icon {
+  opacity: 0.45;
+}
+
+.comma-meeting-join {
+  height: 24px;
+  flex: none;
+  padding-inline: var(--spacing-md);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--color-brand-400);
+  color: var(--color-base-white);
+  cursor: pointer;
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  outline: none;
+}
+
+/* It is the well itself: the whole foot of the card. */
+.comma-widget-well:has(> .comma-meeting-join[data-wide]) {
+  padding: 0;
+  background: none;
+}
+
+.comma-meeting-join[data-wide] {
+  overflow: hidden;
+  width: 100%;
+  height: 28px;
+  border-radius: var(--space-well-corner);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-meeting-join:active {
+  opacity: 0.8;
+}
+
+:is(
+  .comma-meeting-join,
+  .comma-meeting-lead,
+  .comma-meeting-row,
+  button.comma-widget-glance
+):focus-visible {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-meeting-row:hover:not(:disabled) {
+    background: var(--space-hover);
+  }
+}
+
+/* --- Trailing New widget card --------------------------------------------- */
+
+.comma-widget-add {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--cell);
+  aspect-ratio: 1;
+  transition: opacity var(--motion-duration-state-swap-exit) var(--motion-ease-sharp-in);
+  will-change: transform;
+}
+
+.comma-widget-add[data-hidden] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.comma-widget-add-button {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--spacing-md);
+  padding: var(--spacing-lg);
+  border: 1px dashed color-mix(in srgb, var(--space-ink) 16%, transparent);
+  border-radius: var(--space-corner);
+  background: transparent;
+  color: var(--space-ink-2);
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: -0.005em;
+  line-height: var(--text-sm--line-height);
+  outline: none;
+  transition:
+    background-color var(--motion-duration-state-change) var(--motion-ease-smooth-out),
+    border-color var(--motion-duration-state-change) var(--motion-ease-smooth-out),
+    color var(--motion-duration-state-change) var(--motion-ease-smooth-out),
+    transform var(--motion-duration-feedback-in) var(--motion-ease-smooth-out);
+
+  @variant dark {
+    border-color: color-mix(in srgb, var(--space-ink) 20%, transparent);
+  }
+}
+
+.comma-widget-add-button > svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.comma-widget-add-button > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-widget-add-button:focus-visible {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+}
+
+.comma-widget-add-button:active {
+  background: var(--space-press);
+  transform: scale(0.98);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-widget-add-button:hover {
+    border-color: color-mix(in srgb, var(--space-ink) 28%, transparent);
+    background: var(--space-hover);
+    color: var(--space-ink);
+
+    @variant dark {
+      border-color: color-mix(in srgb, var(--space-ink) 32%, transparent);
+    }
+  }
+}
+
+/* --- Panes ---------------------------------------------------------------- */
+
+/* Where it is on its way in or out is told by transform (paneTravel.ts). */
+.comma-space-pane {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  inset: 0 0 calc(var(--comma-chrome-footer-height) - var(--shell-space-bar-drop));
+  outline: none;
+}
+
+.comma-space-stage {
+  position: relative;
+  z-index: 1;
+}
+
+.comma-space-pane-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-xs);
+  /* The back button's mark stands on the cards' text line, and never under a
+     window's rounded or cut edge. */
+  padding-inline: max(calc(var(--space-inset) - 6px), env(safe-area-inset-left))
+    max(var(--space-inset), env(safe-area-inset-right));
+}
+
+.comma-space-pane-title {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  margin: 0;
+  font: inherit;
+}
+
+.comma-space-pane-trailing {
+  display: flex;
+  max-width: 60%;
+  min-width: 0;
+  height: 28px;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--spacing-xs);
+}
+
+/* Settled note lives in the pane head outside .comma-fp-deck-sheet, so supply
+   the card surface/ring/sheen tokens from the Space chrome palette. */
+.comma-space-pane-head .comma-fp-settled-banner {
+  --fp-card-bg: var(--space-card);
+  --fp-card-sheen: 0 0 0 0 transparent;
+  --fp-card-ring: var(--space-line);
+
+  @variant dark {
+    --fp-card-sheen: inset 0 0.5px 0 0
+      color-mix(in srgb, var(--comma-chrome-ink) 12%, transparent);
+    --fp-card-ring: color-mix(in srgb, var(--comma-chrome-ink) 9%, transparent);
+  }
+}
+
+.comma-space-add {
+  display: flex;
+  width: 28px;
+  height: 26px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--space-ink-2);
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-space-back {
+  display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
+  height: 28px;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding-inline: 6px var(--spacing-md);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--space-ink);
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-regular);
+  line-height: var(--text-sm--line-height);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-space-back svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--space-ink-2);
+  transition: color var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
+}
+
+.comma-space-back-label {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .comma-space-back:hover svg {
+    color: var(--space-ink);
+  }
+}
+
+.comma-space-form {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.comma-space-form-body {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: safe center;
+  overflow-y: auto;
+  padding: var(--spacing-xl) var(--space-inset);
+  scrollbar-width: none;
+}
+
+.comma-space-form-mark {
+  align-self: center;
+  color: var(--space-ink-2);
+}
+
+.comma-space-form-mark svg {
+  width: 28px;
+  height: 28px;
+}
+
+.comma-space-emoji {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1;
+  user-select: none;
+}
+
+.comma-space-form-mark .comma-space-emoji {
+  width: 28px;
+  height: 28px;
+  font-size: 26px;
+}
+
+.comma-space-form-title {
+  margin: var(--spacing-lg) 0 0;
+  color: var(--space-ink);
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: var(--text-lg--letter-spacing);
+  line-height: var(--text-lg--line-height);
+  text-align: center;
+}
+
+.comma-space-form-text {
+  margin: var(--spacing-xxs) 0 var(--spacing-2xl);
+  color: var(--space-ink-3);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  text-align: center;
+  text-wrap: balance;
+}
+
+.comma-space-field {
+  display: flex;
+  height: 36px;
+  flex: none;
+  align-items: center;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--space-card);
+  box-shadow: var(--space-card-shadow);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+}
+
+.comma-space-field:focus-within {
+  box-shadow:
+    0 0 0 0.5px color-mix(in srgb, var(--color-text-primary) 28%, transparent),
+    var(--shadow-xs);
+}
+
+.comma-space-field input {
+  min-width: 0;
+  flex: 1;
+  align-self: stretch;
+  padding: 0 var(--spacing-lg) 0 var(--spacing-xs);
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+  outline: none;
+}
+
+.comma-space-field input::placeholder {
+  color: var(--color-text-placeholder);
+}
+
+.comma-space-icon-field {
+  display: flex;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  margin-inline-start: 4px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-space-theme-field {
+  justify-content: space-between;
+  margin-top: var(--spacing-md);
+  padding-inline: var(--spacing-lg);
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-space-field-value {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  color: var(--color-text-tertiary);
+}
+
+.comma-space-field-value svg,
+.comma-space-select svg {
+  width: 14px;
+  height: 14px;
+}
+
+.comma-space-form-foot {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  padding: 0 var(--space-inset) var(--spacing-md);
+}
+
+.comma-space-icon-picker {
+  display: flex;
+  width: 286px;
+  flex-direction: column;
+  gap: var(--spacing-md);
+  padding: var(--spacing-lg);
+  border: 1px solid var(--color-border-primary);
+  border-radius: 14px;
+  background: var(--color-bg-popup-primary);
+  box-shadow: var(--shadow-lg);
+  outline: none;
+}
+
+.comma-space-icon-picker-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-md);
+}
+
+.comma-space-icon-tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-text-primary) 6%, transparent);
+  box-shadow: inset 0 0 0 0.5px var(--color-border-secondary);
+}
+
+.comma-space-icon-tabs-thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 3px);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-primary);
+  box-shadow:
+    inset 0 0 0 0.5px var(--color-border-secondary),
+    var(--shadow-xs);
+  transform: translateX(0);
+  transition: transform var(--duration-state-change, 180ms)
+    var(--ease-standard, cubic-bezier(0.2, 0, 0, 1));
+  pointer-events: none;
+  will-change: transform;
+}
+
+.comma-space-icon-tabs[data-active-tab="emoji"] .comma-space-icon-tabs-thumb {
+  transform: translateX(calc(100% + 2px));
+}
+
+.dark .comma-space-icon-tabs-thumb {
+  background: var(--color-bg-secondary-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-space-icon-tabs-thumb {
+    transition: none;
+  }
+}
+
+.comma-space-icon-tab {
+  position: relative;
+  z-index: 1;
+  height: 26px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  transition: color var(--duration-state-change, 180ms)
+    var(--ease-standard, cubic-bezier(0.2, 0, 0, 1));
+}
+
+.comma-space-icon-tab[aria-selected="true"] {
+  color: var(--color-text-primary);
+  font-weight: var(--font-weight-medium);
+}
+
+.comma-space-icon-tools {
+  display: flex;
+  gap: var(--spacing-md);
+}
+
+.comma-space-icon-filled {
+  display: flex;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--color-border-primary);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-text-primary) 3.5%, transparent);
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.comma-space-icon-filled svg {
+  width: 16px;
+  height: 16px;
+}
+
+.comma-space-icon-filled[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--color-text-primary) 9%, transparent);
+  color: var(--color-text-primary);
+}
+
+.dark .comma-space-icon-filled[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--color-text-primary) 13%, transparent);
+}
+
+.comma-space-icon-filled:disabled {
+  cursor: default;
+  opacity: var(--opacity-disabled);
+}
+
+.comma-space-icon-filled[data-focus-visible] {
+  border-color: var(--color-border-brand);
+}
+
+.comma-space-icon-search {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  height: 32px;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding-inline: 10px;
+  border: 1px solid var(--color-border-primary);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-text-primary) 3.5%, transparent);
+  color: var(--color-text-tertiary);
+  transition: border-color 120ms ease;
+}
+
+.comma-space-icon-search:focus-within {
+  border-color: var(--color-border-brand);
+}
+
+.comma-space-icon-search-glyph {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--color-text-tertiary);
+}
+
+.comma-space-icon-search input {
+  min-width: 0;
+  flex: 1;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  outline: none;
+}
+
+.comma-space-icon-search input::placeholder {
+  color: var(--color-text-placeholder);
+}
+
+.comma-space-icon-search-clear {
+  display: flex;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-space-icon-scroll {
+  height: 224px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+
+.comma-space-icons {
+  display: grid;
+  padding-bottom: var(--spacing-xs);
+  gap: var(--spacing-xs);
+  grid-template-columns: repeat(7, 34px);
+}
+
+.comma-space-icons button {
+  display: flex;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.comma-space-icons button :is(svg, span) {
+  width: 18px;
+  height: 18px;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.comma-space-icons button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--color-text-primary) 11%, transparent);
+  background: color-mix(in srgb, var(--color-text-primary) 9%, transparent);
+  color: var(--color-text-primary);
+}
+
+.dark .comma-space-icons button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--color-text-primary) 15%, transparent);
+  background: color-mix(in srgb, var(--color-text-primary) 13%, transparent);
+}
+
+.comma-space-icon-empty {
+  display: flex;
+  height: 100%;
+  margin: 0;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.comma-space-select {
+  display: inline-flex;
+  min-width: 0;
+  height: 28px;
+  align-items: center;
+  gap: var(--spacing-xs);
+  padding-inline: var(--spacing-sm);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  font-size: var(--text-sm);
+  outline: none;
+}
+
+.comma-space-in-label {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-xs);
+  color: var(--color-text-tertiary);
+}
+
+.comma-space-select-affix {
+  flex: none;
+  white-space: nowrap;
+}
+
+.comma-space-select-name,
+.comma-space-select > span:not(.comma-space-select-affix):not(.comma-space-emoji) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-composer-mode-head .comma-space-select svg,
+.comma-composer-mode-head .comma-space-in-label svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.comma-space-select .comma-space-emoji,
+.comma-space-in-label .comma-space-emoji {
+  width: 14px;
+  height: 14px;
+  overflow: visible;
+  font-size: 13px;
+}
+
+/* --- To decide: one card, in place ---------------------------------------- */
+
+.comma-space-deck {
+  position: relative;
+  /* No scrim here for a press to go through to, as round the window's card. */
+  pointer-events: auto;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.comma-space-deck-scroll {
+  min-height: 0;
+  flex: 1;
+}
+
+.comma-space-deck-list {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comma-space-deck-list > li {
+  width: 100%;
+  max-width: 560px;
+  align-self: center;
+  container: comma-fp-deck / inline-size;
+}
+
+.comma-space-deck-list > li[data-leaving] {
+  position: absolute;
+  pointer-events: none;
+}
+
+/* A card stands as high as what it says: the list scrolls, not the card. It is
+   one sheet, 14 in all round: what may be read or written in lies in a well,
+   and only space sets its parts apart. */
+.comma-fp-deck-sheet.comma-space-deck {
+  --fp-card-pad-x: 14px;
+  --fp-well-bg: var(--space-well);
+  --fp-well-ring: transparent;
+  --deck-control: 10px;
+}
+
+.comma-space-deck .comma-fp-feed-card {
+  max-height: none;
+  border-radius: 16px;
+  background: var(--space-card);
+  box-shadow: var(--space-card-shadow);
+}
+
+.comma-space-deck .comma-fp-feed-card-head {
+  gap: 8px;
+  padding: 14px 14px 0;
+}
+
+.comma-space-deck .comma-fp-card-provenance {
+  height: 20px;
+  gap: 8px;
+}
+
+.comma-space-deck :is(.comma-fp-card-source-btn, .comma-fp-card-source-label) {
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-space-deck .comma-fp-card-ref-arrow {
+  width: 13px;
+  height: 13px;
+}
+
+.comma-space-deck .comma-fp-card-time {
+  margin-inline-start: auto;
+}
+
+.comma-space-deck .comma-fp-card-head-leave {
+  display: inline-flex;
+  height: 24px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--text-xs--line-height);
+  white-space: nowrap;
+  transition:
+    background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    color 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comma-space-deck .comma-fp-card-head-leave:hover,
+.comma-space-deck .comma-fp-card-head-leave[data-hovered] {
+  background: var(--color-bg-secondary-hover);
+  color: var(--color-text-primary);
+}
+
+.comma-space-deck .comma-fp-card-head-leave:focus-visible,
+.comma-space-deck .comma-fp-card-head-leave[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+/* One size with the widgets beside it: a title is told by weight alone. */
+.comma-space-deck .comma-fp-feed-card-title,
+.comma-space-deck .comma-fp-cleared-title {
+  padding: 0;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: normal;
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-space-deck
+  :is(
+    .comma-fp-card-ref-title,
+    .comma-fp-diff-row,
+    .comma-fp-card-prose,
+    .comma-fp-card-markdown .markdown-stream,
+    .comma-fp-card-markdown .markdown-stream .markdown-stream-heading
+  ) {
+  font-size: var(--text-sm);
+}
+
+.comma-space-deck .comma-fp-feed-card-sections {
+  gap: 12px;
+  padding: 12px 14px;
+}
+
+.comma-space-deck .comma-fp-brief-action {
+  gap: 12px;
+}
+
+.comma-space-deck
+  .comma-fp-feed-card
+  :is(.comma-fp-card-prompt, .comma-fp-brief-single-choice, .comma-fp-editable) {
+  padding: 8px 10px;
+  border-radius: var(--deck-control);
+  line-height: var(--text-sm--line-height);
+}
+
+.comma-space-deck .comma-fp-feed-card .comma-fp-editable {
+  min-height: calc(var(--text-sm--line-height) + 16px);
+}
+
+.comma-space-deck .comma-fp-feed-card .comma-fp-editable:hover:not(:focus) {
+  box-shadow: none;
+}
+
+.comma-space-deck .comma-fp-feed-card .comma-fp-editable:focus {
+  background: var(--fp-well-bg);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-text-primary) 6%, transparent);
+}
+
+.comma-space-deck .comma-fp-editable-add {
+  height: 32px;
+  border: 0;
+  border-radius: var(--deck-control);
+  background: var(--fp-well-bg);
+  font-size: var(--text-sm);
+}
+
+/* The choices are one control, and the chosen one is raised in it. */
+.comma-space-deck .comma-fp-brief-options {
+  gap: 0;
+  padding: 2px;
+  border-radius: var(--deck-control);
+  background: var(--fp-well-bg);
+}
+
+.comma-space-deck .comma-fp-brief-option-chip {
+  display: block;
+  overflow: hidden;
+  max-width: 100%;
+  height: 28px;
+  flex: 1 1 auto;
+  padding: 0 10px;
+  border-radius: 8px;
+  box-shadow: none;
+  text-overflow: ellipsis;
+}
+
+.comma-space-deck .comma-fp-brief-option-radio {
+  display: none;
+}
+
+.comma-space-deck .comma-fp-brief-option-chip:not([data-selected="true"]):hover {
+  background: none;
+}
+
+.comma-space-deck .comma-fp-brief-option-chip[data-selected="true"] {
+  background: var(--space-card);
+  box-shadow: 0 1px 2px color-mix(in srgb, #000 10%, transparent);
+
+  @variant dark {
+    background: var(--space-mark);
+    box-shadow: none;
+  }
+}
+
+.comma-space-deck .comma-fp-brief-option-chip:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-space-deck .comma-fp-card-footer {
+  gap: 8px;
+  padding: 0 14px 14px;
+  border-top: 0;
+}
+
+/* Single unified footer row: idle shows Tell Comma… pill + primary CTA side-by-side;
+   focusing or typing in Tell Comma… collapses the primary group so only one submit
+   action is ever visible at a time. */
+.comma-space-deck .comma-fp-card-footer:has(.comma-fp-card-ask) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: gap 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comma-space-deck .comma-fp-card-footer[data-ask-active="true"] {
+  gap: 0;
+}
+
+.comma-space-deck .comma-fp-feed-card-head + .comma-fp-card-footer {
+  padding-top: 12px;
+}
+
+.comma-space-deck .comma-fp-card-secondary-actions[data-foldable] {
+  display: inline-flex;
+}
+
+.comma-space-deck .comma-fp-card-ask {
+  flex: 1 1 0%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--space-line);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-primary);
+  transition:
+    border-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    box-shadow 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    padding-inline-end 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comma-space-deck .comma-fp-card-ask[data-active="true"] {
+  padding-inline-end: 4px;
+}
+
+.comma-space-deck .comma-fp-card-ask:focus-within {
+  border-color: color-mix(in srgb, var(--color-bg-brand-solid) 60%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-bg-brand-solid) 14%, transparent);
+}
+
+/* Shown only while Tell Comma… is active: quiet until there are words to send. */
+.comma-space-deck .comma-fp-card-ask-send {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-brand-solid);
+  color: #fff;
+  transition:
+    background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    color 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comma-space-deck .comma-fp-card-ask-send:disabled {
+  background: color-mix(in srgb, var(--color-text-primary) 7%, transparent);
+  color: var(--color-text-quaternary);
+  cursor: default;
+  opacity: 1;
+  transform: none;
+
+  @variant dark {
+    background: color-mix(in srgb, var(--color-text-primary) 10%, transparent);
+  }
+}
+
+.comma-space-deck .comma-fp-card-ask-send svg {
+  width: 14px;
+  height: 14px;
+}
+
+.comma-space-deck .comma-fp-card-footer .comma-fp-deck-action {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--deck-control);
+}
+
+.comma-space-deck .comma-fp-card-reset-btn {
+  height: 32px;
+  border-radius: var(--deck-control);
+}
+
+.comma-space-deck .comma-fp-quiet-primary-btn {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-full);
+}
+
+.comma-space-deck .comma-fp-quiet-primary-btn:not(:focus-visible) {
+  box-shadow: none;
+}
+
+.comma-space-deck .comma-fp-card-primary-group {
+  max-width: 100%;
+  min-width: 0;
+  flex: 0 1 auto;
+  transition:
+    max-width 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 150ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comma-space-deck
+  .comma-fp-card-footer:has(.comma-fp-card-ask)
+  .comma-fp-card-primary-group {
+  max-width: 60%;
+}
+
+.comma-space-deck
+  .comma-fp-card-footer[data-ask-active="true"]
+  .comma-fp-card-primary-group {
+  max-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-space-deck .comma-fp-card-head-leave,
+  .comma-space-deck .comma-fp-card-footer:has(.comma-fp-card-ask),
+  .comma-space-deck .comma-fp-card-ask,
+  .comma-space-deck .comma-fp-card-primary-group {
+    transition: none;
+  }
+}
+
+/* --- The bar --------------------------------------------------------------- */
+
+/* The Spaces stand in the middle of the cards, however wide the button is.
+   Its buttons are 26 high: the most the page's cut foot leaves whole. */
+.comma-space-bar {
+  z-index: 3;
+  display: grid;
+  height: var(--comma-chrome-footer-height);
+  flex: none;
+  align-items: center;
+  /* Lower than the footer row beside it; the cards take the room it leaves. */
+  margin-bottom: calc(-1 * var(--shell-space-bar-drop));
+  column-gap: 4px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(max-content, 1fr);
+  padding-inline: var(--space-card-start) var(--space-card-end);
+}
+
+.comma-space-dots {
+  display: flex;
+  max-width: 100%;
+  min-width: 0;
+  height: 26px;
+  align-items: center;
+  grid-column: 2;
+}
+
+:is(.comma-space-add, .comma-space-done) {
+  grid-column: 3;
+  justify-self: end;
+}
+
+.comma-space-done {
+  height: 26px;
+  padding-inline: var(--spacing-md);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--space-ink);
+  color: var(--space-card);
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  outline: none;
+}
+
+.comma-space-done:active {
+  opacity: 0.8;
+}
+
+.comma-space-add svg {
+  width: 20px;
+  height: 20px;
+  transition: rotate 200ms var(--comma-ease-out);
+}
+
+.comma-space-add[data-open] svg {
+  rotate: 45deg;
+}
+
+.comma-space-dot {
+  display: flex;
+  overflow: clip;
+  flex: 0 1 28px;
+  min-width: 0;
+  width: 28px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--space-ink);
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-space-dot[data-kind="dot"]:not(:only-child) {
+  flex-basis: 14px;
+  width: 14px;
+}
+
+.comma-space-dot > * {
+  --share: var(--comma-space-share, 0);
+  opacity: calc(0.45 + 0.55 * var(--share));
+}
+
+.comma-space-dot svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.comma-space-dots[data-draft] .comma-space-dot > * {
+  --share: 0;
+}
+
+.comma-space-dots[data-draft] .comma-space-dot[data-draft-space] > * {
+  --share: 1;
+}
+
+.comma-space-point {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentcolor;
+}
+
+.comma-space-dots[data-moving] .comma-space-dot:not([data-carried]) {
+  transition: transform 200ms var(--comma-ease-out);
+}
+
+.comma-space-dot[data-aimed] {
+  background: var(--space-press);
+}
+
+:is(.comma-space-dot, .comma-space-add, .comma-space-back):active {
+  background: var(--space-press);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(.comma-space-dot, .comma-space-add, .comma-space-back):hover {
+    background: var(--space-hover);
+  }
+
+  .comma-space-dot:hover > * {
+    opacity: 1;
+  }
+
+  .comma-space-icon-field:hover {
+    background: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
+  }
+
+  .comma-space-icon-filled:not([aria-pressed="true"], :disabled):hover {
+    color: var(--color-text-primary);
+  }
+
+  .comma-space-icons button:not([aria-pressed="true"]):hover {
+    background: color-mix(in srgb, var(--color-text-primary) 4.5%, transparent);
+    color: var(--color-text-primary);
+  }
+
+  .dark .comma-space-icons button:not([aria-pressed="true"]):hover {
+    background: color-mix(in srgb, var(--color-text-primary) 6%, transparent);
+  }
+}
+
+.comma-spaces
+  :is(
+    .comma-space-dot,
+    .comma-space-add,
+    .comma-space-done,
+    .comma-space-back,
+    .comma-space-decide,
+    .comma-space-icon-field,
+    .comma-widget-corner
+  ):focus-visible {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+}
+
+/* --- A widget at full size, and its way to Home ---------------------------- */
+
+.comma-widget-page {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+}
+
+.comma-widget-page-head {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: flex-end;
+  height: var(--spacing-4xl);
+  padding-inline: var(--spacing-xl);
+}
+
+.comma-widget-page .comma-chat-widget {
+  margin-block: 0;
+}
+
+.comma-widget-page-body {
+  max-width: 640px;
+  margin-inline: auto;
+  padding: var(--spacing-3xl) var(--spacing-xl);
+}
+
+.comma-widget-to-home {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  align-items: stretch;
+  margin-top: var(--spacing-xs);
+  border: 1px solid var(--color-border-secondary);
+  border-radius: var(--radius-full);
+  background: var(--color-bg-primary);
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  transition:
+    border-color var(--motion-duration-micro) var(--motion-easing-surface-smooth-out),
+    background-color var(--motion-duration-micro)
+      var(--motion-easing-surface-smooth-out);
+}
+
+.comma-widget-to-home-action,
+.comma-widget-to-home-trigger {
+  display: inline-flex;
+  min-width: 0;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1;
+  outline: none;
+  transition:
+    background-color var(--motion-duration-micro)
+      var(--motion-easing-surface-smooth-out),
+    color var(--motion-duration-micro) var(--motion-easing-surface-smooth-out);
+}
+
+.comma-widget-to-home-action {
+  gap: var(--spacing-xs);
+  padding-inline: var(--spacing-md);
+}
+
+.comma-widget-to-home[data-split="true"] .comma-widget-to-home-action {
+  padding-inline-end: var(--spacing-sm);
+}
+
+.comma-widget-to-home-action svg,
+.comma-widget-to-home-trigger svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.comma-widget-to-home-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-widget-to-home-divider {
+  width: 1px;
+  align-self: stretch;
+  margin-block: 5px;
+  background: var(--color-border-secondary);
+  flex: none;
+}
+
+.comma-widget-to-home-trigger {
+  width: 26px;
+  padding-inline: 0 2px;
+  color: var(--color-text-tertiary);
+}
+
+.comma-widget-to-home-action:focus-visible,
+.comma-widget-to-home-trigger:focus-visible {
+  box-shadow: inset var(--shadow-focus-gray-shadow-xs);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comma-widget-to-home:hover {
+    border-color: var(--color-border-primary);
+  }
+
+  .comma-widget-to-home-action:hover,
+  .comma-widget-to-home-trigger:hover {
+    background: var(--color-bg-secondary-hover);
+    color: var(--color-text-primary);
+  }
+}
+
+/* --- A widget's menu: the window steps back, the widget does not ------------ */
+
+.comma-widget-spotlight {
+  position: fixed;
+  /* Under the menu, over all else. */
+  z-index: 45;
+  inset: 0;
+  transition: opacity var(--motion-duration-state-change)
+    var(--motion-easing-surface-smooth-out);
+
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+.comma-widget-spotlight[data-leaving] {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-duration-menu-exit) var(--motion-easing-sharp-in);
+}
+
+.comma-widget-spotlight-veil {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--color-base-black) 14%, transparent);
+  -webkit-backdrop-filter: blur(var(--blur-md));
+  backdrop-filter: blur(var(--blur-md));
+
+  @variant dark {
+    background: color-mix(in srgb, var(--color-base-black) 42%, transparent);
+  }
+}
+
+.comma-widget-spotlight-edge {
+  position: absolute;
+  border-radius: 20px;
+  box-shadow: var(--shadow-xl);
+  pointer-events: none;
+}
+
+.comma-widget-menu-popover {
+  transition:
+    opacity 180ms var(--motion-easing-surface-smooth-out),
+    scale 230ms cubic-bezier(0.34, 1.24, 0.64, 1),
+    translate 230ms cubic-bezier(0.34, 1.24, 0.64, 1);
+}
+
+.comma-widget-menu-popover[data-entering] {
+  opacity: 0;
+  scale: 0.88;
+}
+
+.comma-widget-menu-popover[data-entering][data-placement="bottom"] {
+  translate: 0 -8px;
+}
+
+.comma-widget-menu-popover[data-entering][data-placement="top"] {
+  translate: 0 8px;
+}
+
+.comma-widget-menu-popover[data-exiting] {
+  opacity: 0;
+  scale: 0.92;
+  transition:
+    opacity var(--motion-duration-menu-exit) var(--motion-easing-sharp-in),
+    scale var(--motion-duration-menu-exit) var(--motion-easing-sharp-in),
+    translate var(--motion-duration-menu-exit) var(--motion-easing-sharp-in);
+}
+
+/* Its copy is over the composer: this one holds its place, never dimming while spotlighted. */
+.comma-widget[data-replied] > .comma-widget-lift {
+  opacity: 0.35;
+}
+
+.comma-widget[data-replied][data-menu-open="true"] > .comma-widget-lift {
+  opacity: 1;
+}
+
+/* --- The composer writing about a widget ------------------------------------ */
+
+/* Over the thread and under the composer; both stay where they are. */
+.comma-chat-drop-zone:has(> .comma-composer-veil) {
+  position: relative;
+}
+
+.comma-composer-veil {
+  position: absolute;
+  z-index: 40;
+  inset: 0;
+  background: color-mix(in srgb, var(--color-main-panel-bg) 62%, transparent);
+  -webkit-backdrop-filter: blur(var(--blur-md));
+  backdrop-filter: blur(var(--blur-md));
+  transition: opacity var(--motion-duration-state-change)
+    var(--motion-easing-surface-smooth-out);
+
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+/* The floating Router repaints nothing behind it (router-floating.css). */
+.comma-router-floating-layer .comma-composer-veil {
+  background: color-mix(in srgb, var(--color-main-panel-bg) 90%, transparent);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.comma-composer-veil[data-leaving] {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 130ms var(--motion-easing-sharp-in);
+}
+
+.comma-chat-drop-zone:has(> .comma-composer-veil)
+  :is(.comma-chat-composer-shell, .comma-composer-mode) {
+  position: relative;
+  z-index: 41;
+  pointer-events: auto;
+}
+
+.comma-chat-composer-shell[data-placeholder-turning]
+  .ai-input-rich-editor[data-empty="true"]::before {
+  opacity: 0;
+}
+
+.comma-chat-composer-shell[data-composer-mode]
+  .ai-input-rich-editor[data-empty="true"]::before {
+  transition: opacity var(--motion-duration-state-change)
+    var(--motion-easing-surface-smooth-out);
+}
+
+.comma-composer-mode {
+  --space-hover: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
+  position: relative;
+  margin-block-end: var(--spacing-md);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
+  line-height: var(--text-sm--line-height);
+  transition:
+    opacity var(--motion-duration-spatial-move) var(--motion-easing-surface-smooth-out),
+    translate var(--motion-duration-spatial-move)
+      var(--motion-easing-surface-smooth-out);
+
+  @starting-style {
+    opacity: 0;
+    translate: 0 5px;
+  }
+}
+
+.comma-composer-mode-inner {
+  transform-origin: top center;
+}
+
+.comma-composer-mode[data-leaving] {
+  pointer-events: none;
+}
+
+/* Avoid double-entering when the docked widget itself carries .comma-agent-card. */
+.comma-composer-mode .comma-agent-card.comma-widget-dock {
+  transition: none;
+}
+
+.comma-composer-mode-head {
+  display: flex;
+  height: 28px;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding-inline-start: var(--spacing-xs);
+}
+
+.comma-composer-mode-head svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.comma-composer-mode-head h2 {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+.comma-composer-mode-close {
+  display: flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  margin-inline-start: auto;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  outline: none;
+}
+
+.comma-composer-mode-close svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* The widget written about: the card that stands on Home, as wide as it is
+   there, however wide the chat is. Its close is the card's own corner. */
+.comma-agent-card.comma-widget-dock {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  margin-block: 0;
+  border-radius: 20px;
+  transition: none;
+}
+
+.comma-widget-dock .comma-composer-mode-close {
+  position: absolute;
+  z-index: 2;
+  top: 8px;
+  right: 8px;
+  border-radius: 12px;
+}
+
+/* The page's own ink: whatever the window's chrome wears is not said here. */
+.comma-widget-docked {
+  --comma-space-bg: initial;
+  --comma-space-surface: initial;
+  --comma-space-ink-primary: initial;
+  --comma-space-ink-secondary: initial;
+  --comma-space-ink-tertiary: initial;
+  position: relative;
+  inset: auto;
+  overflow: hidden;
+}
+
+/* A Large one is two cells and the gap between them. */
+.comma-widget-docked[data-size="large"] {
+  width: 328px;
+  max-width: 100%;
+  max-height: 240px;
+  mask-image: linear-gradient(to bottom, #000 200px, transparent 240px);
+}
+
+.comma-widget-docked[data-size="regular"] {
+  width: 158px;
+  height: 158px;
+}
+
+:is(
+  .comma-widget-docked .comma-widget-head,
+  .comma-widget-docked .comma-declarative-ui > section > header
+) {
+  padding-inline-end: 24px;
+}
+
+/* The cards Home has ready, for one press. */
+.comma-widget-ready {
+  display: flex;
+  overflow-x: auto;
+  gap: var(--spacing-sm);
+  margin: 0;
+  /* Room for the ring of a chip in focus. */
+  padding: var(--spacing-sm) var(--spacing-xs) var(--spacing-xs);
+  list-style: none;
+  scrollbar-width: none;
+}
+
+.comma-widget-ready li {
+  flex: none;
+}
+
+.comma-widget-ready button {
+  display: flex;
+  height: 28px;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding-inline: var(--spacing-md);
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-popup-secondary);
+  box-shadow: 0 0 0 var(--border-width-default) var(--color-border-primary);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  font-size: var(--text-xs);
+  outline: none;
+}
+
+.comma-widget-ready button svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+:is(
+  .comma-composer-mode-close,
+  .comma-composer-mode .comma-space-select,
+  .comma-widget-ready button
+):focus-visible {
+  box-shadow: var(--shadow-focus-gray-shadow-xs);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(.comma-composer-mode-close, .comma-composer-mode .comma-space-select):hover {
+    background: var(--space-hover);
+  }
+
+  .comma-widget-ready button:hover {
+    background: var(--color-bg-secondary-hover);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-widget-lift,
+  .comma-widget-corner,
+  .comma-widget-spotlight,
+  .comma-widget-menu-popover,
+  .comma-composer-veil,
+  .comma-composer-mode,
+  .comma-space-add svg,
+  .comma-space-dots[data-moving] .comma-space-dot {
+    transition: none !important;
+  }
+
+  .comma-widget-skeleton > span,
+  .comma-widget-body:has(> .comma-widget-making[data-leaving]) > .comma-widget-head,
+  .comma-space-strip-card,
+  .comma-widget[data-arrived] > .comma-widget-lift,
+  .comma-widget-content[data-veiled="off"] {
+    animation: none;
+  }
+}
+
+/* Comma's own switch for less motion, whatever the system says. */
+:root[data-comma-reduced-motion="true"] {
+  .comma-widget-lift,
+  .comma-widget-corner,
+  .comma-widget-spotlight,
+  .comma-widget-menu-popover,
+  .comma-composer-veil,
+  .comma-composer-mode,
+  .comma-space-add svg,
+  .comma-space-dots[data-moving] .comma-space-dot {
+    transition: none !important;
+  }
+
+  .comma-widget-skeleton > span,
+  .comma-widget-body:has(> .comma-widget-making[data-leaving]) > .comma-widget-head,
+  .comma-space-strip-card,
+  .comma-widget[data-arrived] > .comma-widget-lift,
+  .comma-widget-content[data-veiled="off"] {
+    animation: none;
+  }
+}
+
+/* Collapse composer docks (e.g. "3 Loops" bar) smoothly while widget-reply / new-widget mode is active,
+   so the docked widget card or mode header sits flush above the composer without a ~60px gap. */
+.comma-chat-composer-docks {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition:
+    grid-template-rows 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 140ms ease;
+}
+.comma-chat-composer-docks > .comma-chat-composer-docks-inner {
+  min-block-size: 0;
+}
+.comma-chat-composer-docks[data-veiled="true"] > .comma-chat-composer-docks-inner,
+.comma-chat-composer-docks[data-clipped="true"] > .comma-chat-composer-docks-inner {
+  overflow: hidden;
+}
+.comma-chat-composer-docks[data-veiled="true"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .comma-chat-composer-docks {
+    transition: none;
+  }
+}

@@ -1,0 +1,169 @@
+// The play triangle that opens into the loading ring (play_loading.pion): the shape both clients draw, and how a player's
+// Play goes between the two.
+
+import "comma_tokens"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+fn plt_area(points : Array[Double]) -> Double {
+  let n = points.length()
+  let mut sum = 0.0
+  let mut i = 0
+  while i < n {
+    let x = points[i]
+    let y = points[i + 1]
+    let nx = points[(i + 2) % n]
+    let ny = points[(i + 3) % n]
+    sum = sum + (x * ny - nx * y) / 2.0
+    i += 2
+  }
+  sum
+}
+
+fn plt_ink(open : Double, turn : Double) -> Double {
+  let mut sum = 0.0
+  for c in play_loading_outlines(open, turn, 1.0) {
+    sum = sum + plt_area(c.0)
+  }
+  sum
+}
+
+// (`playLoadingGlyph.test.ts` holds the same numbers)
+test "play loading: the shape is the one the web client draws" {
+  for w in [(0.0, 1, 21.027, 12.0, 240.4), (0.3, 2, 21.563, 12.0, 256.9), (0.6, 1, 13.064, 22.203, 128.8), (1.0, 4, 17.195, 20.998, 85.9)] {
+    let (open, count, x, y, ink) = w
+    let shape = play_loading_outlines(open, 0.25, 1.0)
+    let (line, _) = shape[0]
+    debug_assert(shape.length() == count, "\{open}: \{shape.length()} outlines")
+    debug_assert((line[60] - x).abs() < 0.001 && (line[61] - y).abs() < 0.001, "\{open}: \{line[60]},\{line[61]}")
+    debug_assert((plt_ink(open, 0.25) - ink).abs() < 0.06, "\{open}: \{plt_ink(open, 0.25)} of ink")
+  }
+}
+
+test "play loading: one goes into the other without a jump, and the triangle never turns" {
+  let mut before = plt_ink(0.0, 0.0)
+  for step in 1..<361 {
+    let now = plt_ink(step.to_double() / 360.0, step.to_double() / 1000.0)
+    debug_assert((now - before).abs() < 4.0, "at \{step} of 360: \{before} to \{now}")
+    before = now
+  }
+  debug_assert(play_loading_outlines(0.0, 0.4, 1.0) == play_loading_outlines(0.0, 0.0, 1.0), "the triangle whatever the turn")
+}
+
+fn plt_player(m : player::Media, pending : () -> Bool, attached~ : () -> Bool = fn() { true }) -> ui::Tester {
+  layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(w : view::View) -> Unit {
+      let _ = w.width(view::Live::Is(Some(480.0)))
+      let _ = media_player_node(w, layer, m, kind=MediaKind::Audio, label="intro.mp3", pending~, attached~, download?=Some(fn() { () }))
+    })
+  })
+}
+
+fn plt_opened(t : ui::Tester, m : player::Media) -> Int {
+  m.open(player::MediaTrack::{ name: "intro.mp3", mime: "audio/mpeg", audio: true, read: fn(_o : Double, _l : Int, _a : (Bytes, Double, Bool) -> Unit) { fn() { () } }, direct: "" }, play=false)
+  let id = match m.native() {
+    Some(v) => v.id()
+    None => abort("no native view")
+  }
+  t.set_player(id, duration=19000.0)
+  t.run_shown(200.0)
+  id
+}
+
+// (whether something goes on turning by itself, as only the ring does)
+fn plt_turns(t : ui::Tester) -> Bool {
+  t.run_for(100.0)
+  t.cycles().length() > 0
+}
+
+test "player: with nothing to play yet Play is the loading ring and nothing is pressed, till there is" {
+  let m = player::Media::new(key="plt-pending")
+  let pending = signals::signal(true)
+  let t = plt_player(m, fn() { pending.get() })
+  let id = plt_opened(t, m)
+  debug_assert(plt_turns(t), "the ring turns")
+  let said = t.views().length()
+  let (sx, sy, sw, sh) = rect_of(t, view::Role::Slider, "Seek")
+  t.tap(sx + sw / 2.0, sy + sh / 2.0)
+  t.run_shown(50.0)
+  debug_assert(t.views().length() == said, "not sought in")
+  let (x, y, w, h) = rect_of(t, view::Role::Button, "Play")
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(50.0)
+  debug_assert(!t.views().contains("control \{id} 1 0"), "not pressed")
+  let bar = rect_of(t, view::Role::Group, "intro.mp3")
+  pending.set(false)
+  t.tree_frames_from_now()
+  t.run_for(play_loading_ms / 2.0)
+  let mut laid = 0
+  for f in t.tree_frames() { laid = laid + f.laid }
+  debug_assert(laid == 0, "nothing is laid out as the ring closes: \{laid}")
+  t.run_for(play_loading_ms)
+  debug_assert(!plt_turns(t), "still once it is Play")
+  debug_assert(rect_of(t, view::Role::Group, "intro.mp3") == bar, "the bar stays where it was")
+  t.click(view::Role::Button, label="Play")
+  debug_assert(t.views().contains("control \{id} 1 0"), "it plays")
+  t.dispose()
+}
+
+test "player: a wait for its data turns Play into the ring, but for one too short to see" {
+  let m = player::Media::new(key="plt-waits")
+  let t = plt_player(m, fn() { false })
+  let id = plt_opened(t, m)
+  debug_assert(!plt_turns(t), "still at first")
+  t.set_player(id, buffering=true)
+  t.run_for(100.0)
+  t.set_player(id, playing=true, buffering=false)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label="Pause") is Some(_) && !plt_turns(t), "a short wait is not shown")
+  t.set_player(id, playing=false, buffering=true)
+  t.run_for(600.0)
+  debug_assert(plt_turns(t), "a long one is")
+  t.click(view::Role::Button, label="Pause")
+  debug_assert(t.views().contains("control \{id} 2 0"), "pressed while it waits, it is stopped")
+  t.set_player(id, playing=false, buffering=false)
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Button, label="Play") is Some(_) && !plt_turns(t), "Play again")
+  t.dispose()
+}
+
+test "player: a sound that stops for its data goes from Pause to the whole ring, never through Play" {
+  let m = player::Media::new(key="plt-stalls")
+  let t = plt_player(m, fn() { false })
+  let id = plt_opened(t, m)
+  t.set_player(id, playing=true)
+  t.run_for(600.0)
+  t.set_player(id, playing=false, buffering=true)
+  t.run_for(100.0)
+  debug_assert(plt_turns(t), "the ring turns as soon as it is seen")
+  t.set_player(id, playing=true, buffering=false)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label="Pause") is Some(_) && t.idle_said() is None, "Pause, and nothing moves under it")
+  t.dispose()
+}
+
+test "player: Play turned back on its way to the ring goes back as fast as it came" {
+  let m = player::Media::new(key="plt-back")
+  let pending = signals::signal(false)
+  let t = plt_player(m, fn() { pending.get() })
+  let _ = plt_opened(t, m)
+  pending.set(true)
+  t.run_for(play_loading_ms / 4.0)
+  pending.set(false)
+  t.run_for(play_loading_ms / 2.0)
+  debug_assert(t.idle_said() is None, "there again")
+  t.dispose()
+}
+
+test "player: a sound whose file is gone, or whose workspace was left, is let go of" {
+  let m = player::Media::new(key="plt-gone")
+  let attached = signals::signal(true)
+  let t = plt_player(m, fn() { false }, attached=fn() { attached.get() })
+  let _ = plt_opened(t, m)
+  attached.set(false)
+  t.run_for(50.0)
+  debug_assert(m.native() is None, "closed")
+  t.dispose()
+}

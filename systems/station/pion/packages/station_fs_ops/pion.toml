@@ -1,0 +1,13 @@
+[package]
+name = "station_fs_ops"
+version = "0.1.0"
+
+[dependencies]
+base_codec = { workspace = true }
+crypto = { workspace = true }
+crypto_accel = { workspace = true }
+fs = { workspace = true }
+ioerr = { workspace = true }
+os = { workspace = true }
+proc = { workspace = true }
+rand = { workspace = true }

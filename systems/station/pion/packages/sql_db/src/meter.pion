@@ -1,0 +1,525 @@
+// The budgets a statement or a step runs under on a station's connection (`Db::*_within`): the station's host of the
+// contract the shell keeps too (pion/client-core/packages/sql_native/src/sql_native.pion). Every statement is measured into `sqlite_ffi`'s meter.
+
+import "base_codec"
+import "sqlite_ffi"
+
+/// A budget: at most `steps` VM steps (< 0: none), `ms` milliseconds (< 0: none), and (`give_way`) none while
+/// something waits for the process (`sqlite_ffi::set_waiting`).
+pub struct Budget {
+  pub steps : Int64
+  pub ms : Int64
+  pub give_way : Bool
+}
+
+pub fn budget(steps : Int64 = -1L, ms : Int64 = -1L, give_way : Bool = false) -> Budget {
+  Budget::{ steps, ms, give_way }
+}
+
+/// A budget that ran out: why (`steps`, `ms`, `yield`, `stop`), the steps it saw, how long it ran.
+pub struct Preempted {
+  pub by : String
+  pub steps : Int64
+  pub ms : Int64
+  pub fp : String
+}
+
+fn by_name(by : Int) -> String {
+  if by == sqlite_ffi::BY_STEPS { "steps" } else if by == sqlite_ffi::BY_MS { "ms" } else if by == sqlite_ffi::BY_STOP { "stop" } else { "yield" }
+}
+
+/// How a call under a budget ended: done, out of its budget (what it wrote rolled back), not run (`in_transaction`:
+/// it would have rolled back what another wrote; `step_open`), or failed.
+pub enum Within[T] {
+  Done(T)
+  Out(Preempted)
+  Refused(String)
+  Failed(SqlError)
+}
+
+/// What a statement asked after an armed budget ran out fails with (`Db::sticky`).
+pub fn preempted_error() -> SqlError {
+  SqlError::{ code: sqlite_ffi::SQLITE_INTERRUPT, message: "preempted: out of its budget" }
+}
+
+/// Whether an armed budget ran out on this connection since the call that armed it began.
+pub fn Db::preempted(self : Db) -> Bool {
+  self.sticky
+}
+
+/// `sql`'s fingerprint and its meter entry, made once a connection.
+fn Db::print_for(self : Db, sql : String) -> (sqlite_ffi::Print, Int) {
+  match self.exec_prints.get(sql) {
+    Some(p) => p
+    None => {
+      let p = sqlite_ffi::print_of(sql)
+      let e = (p, self.raw.meter_entry(p))
+      if self.exec_prints.length() >= KEPT_MOST { self.exec_prints.clear() }
+      self.exec_prints.set(sql, e)
+      e
+    }
+  }
+}
+
+/// A statement that never stepped (its prepare failed): the test's ceiling it armed let go of.
+fn Db::meter_abort(self : Db, began : Int64) -> Unit {
+  if began >= 0L && (began & 1L) == 1L {
+    self.strict_armed = false
+    let _ = self.raw.budget_disarm()
+  }
+}
+
+/// Before a statement steps: when it began (µs, twice it, plus 1 where it armed the test's ceiling: no struct made a
+/// statement), the test's ceiling armed where nothing else is; -1 with the meter off.
+fn Db::meter_start(self : Db) -> Int64 {
+  if sqlite_ffi::meter_off() {
+    return -1L
+  }
+  let mut strict = false
+  if !self.armed && !self.strict_armed {
+    let most = sqlite_ffi::meter_strict()
+    if most > 0L {
+      let _ = self.raw.budget_arm(most, -1L, false)
+      self.strict_armed = true
+      strict = true
+    }
+  }
+  clock_monotonic_us() * 2L + (if strict { 1L } else { 0L })
+}
+
+/// After a statement stepped to `rc` (SQLITE_DONE once it ended well): what it cost counted, its VM steps answered.
+fn Db::meter_done(self : Db, kept : KeptStmt, began : Int64, rc : Int) -> Int {
+  if began < 0L {
+    return 0
+  }
+  let strict = (began & 1L) == 1L
+  let t0 = began / 2L
+  let by = if strict {
+    self.strict_armed = false
+    self.raw.budget_disarm()
+  } else if self.armed {
+    self.raw.budget_by()
+  } else {
+    0
+  }
+  // (its counters and the connection's misses in one call; the misses counted since the last statement's end)
+  let ended = clock_monotonic_us()
+  self.ended_us = ended
+  let out = budget_stopped(rc, by)
+  if out && self.armed {
+    self.sticky = true
+  }
+  // (its counters, the connection's misses and its time counted in one call, on this connection's own table)
+  let mut steps = kept.stmt.meter_note(self.raw, kept.entry, ended - t0, ended, out)
+  if steps == sqlite_ffi::METER_STALE.to_int64() {
+    // (the meter taken since its entry was looked up: looked up again, for this run and those after)
+    kept.entry = self.raw.meter_entry(kept.print)
+    steps = kept.stmt.meter_note(self.raw, kept.entry, ended - t0, ended, out)
+  }
+  self.strict_out = if out && strict {
+    Some("over the test budget of " + sqlite_ffi::meter_strict().to_string() + " steps: " + kept.print.fp + " " + kept.print.text)
+  } else {
+    None
+  }
+  steps.to_int()
+}
+
+/// The error a statement that stepped to `rc` fails with: SQLite's, or the test's ceiling's.
+fn Db::stmt_error(self : Db, rc : Int) -> SqlError {
+  match self.strict_out {
+    Some(m) => {
+      self.strict_out = None
+      SqlError::{ code: rc, message: m }
+    }
+    None => SqlError::{ code: rc, message: self.errmsg() }
+  }
+}
+
+/// Whether a statement that failed with `rc` was stopped by the armed budget (`by` why): interrupted, or given up
+/// waiting on another's lock (its time out, or the app's messages waiting).
+fn budget_stopped(rc : Int, by : Int) -> Bool {
+  by != 0 && (rc == sqlite_ffi::SQLITE_INTERRUPT || rc == sqlite_ffi::SQLITE_BUSY)
+}
+
+/// A step's `BEGIN` that failed: out of its budget where the budget stopped it, else the error; the budget let go of
+/// and nothing left open either way.
+fn Db::begin_failed[T](self : Db, e : SqlError, t0 : Int64) -> Within[T] {
+  let by = self.raw.budget_by()
+  let out = if budget_stopped(e.code, by) { Some(self.preempted_by(by, t0, "")) } else { None }
+  let _ = self.disarm()
+  let _ = self.rollback_if_in_tx()
+  match out {
+    Some(p) => Within::Out(p)
+    None => Within::Failed(e)
+  }
+}
+
+/// Why a step's budget is spent as it begins (`sqlite_ffi::BY_*`), or 0: no steps left, its time already out, or
+/// giving way with the app's messages already waiting. Such a step runs no BEGIN and is out at once, as on every host
+/// (sql_native, web `WasmSql.step`).
+fn spent_at_start(b : Budget) -> Int {
+  if b.steps == 0L {
+    sqlite_ffi::BY_STEPS
+  } else if b.ms == 0L {
+    sqlite_ffi::BY_MS
+  } else if b.give_way && sqlite_ffi::waiting_now() {
+    sqlite_ffi::BY_YIELD
+  } else {
+    0
+  }
+}
+
+fn Db::arm(self : Db, b : Budget) -> Unit {
+  let _ = self.raw.budget_arm(b.steps, b.ms, b.give_way)
+  if self.stop_word is None && (b.ms >= 0L || b.give_way) { self.busy_held = self.busy_ms }
+  self.armed = true
+}
+
+/// The budget let go of (and what it left stuck: `sticky`): why it ran out (`sqlite_ffi::BY_*`), or 0.
+fn Db::disarm(self : Db) -> Int {
+  self.armed = false
+  self.sticky = false
+  let by = self.raw.budget_disarm()
+  if self.stop_word is None { self.busy_back() }
+  by
+}
+
+fn Db::preempted_by(self : Db, by : Int, t0 : Int64, fp : String) -> Preempted {
+  Preempted::{ by: by_name(by), steps: self.raw.budget_steps(), ms: (clock_monotonic_us() - t0) / 1000L, fp }
+}
+
+/// One statement's rows under `budget`. Inside another's transaction only one that reads alone runs (SQLite rolls a
+/// transaction back whole when a write in it is interrupted, never when a read is): any other is refused.
+pub fn Db::all_within(self : Db, b : Budget, sql : String, params : Array[base_codec::Json]) -> Within[Array[Map[String, base_codec::Json]]] {
+  if self.armed {
+    return Within::Refused("step_open")
+  }
+  if self.print_for(sql).0.multi {
+    return Within::Refused("multiple_statements")
+  }
+  if !self.raw.autocommit() {
+    let kept = match self.prepared(sql, params) {
+      Ok(k) => k
+      Err(e) => return Within::Failed(e)
+    }
+    reset_stmt(kept.stmt)
+    if !(kept.reads_only && kept.print.select) {
+      return Within::Refused("in_transaction")
+    }
+  }
+  let t0 = clock_monotonic_us()
+  self.arm(b)
+  let rows = self.all(sql, params)
+  let by = self.disarm()
+  match rows {
+    Ok(r) => Within::Done(r)
+    Err(e) => if budget_stopped(e.code, by) { Within::Out(self.preempted_by(by, t0, self.print_for(sql).0.fp)) } else { Within::Failed(e) }
+  }
+}
+
+/// One write under `budget`, in no transaction but its own (refused inside another's).
+pub fn Db::run_within(self : Db, b : Budget, sql : String, params : Array[base_codec::Json]) -> Within[Int] {
+  if self.armed {
+    return Within::Refused("step_open")
+  }
+  if self.print_for(sql).0.multi {
+    return Within::Refused("multiple_statements")
+  }
+  if !self.raw.autocommit() {
+    return Within::Refused("in_transaction")
+  }
+  let t0 = clock_monotonic_us()
+  self.arm(b)
+  let n = self.run(sql, params)
+  let by = self.disarm()
+  match n {
+    Ok(v) => Within::Done(v)
+    Err(e) => if budget_stopped(e.code, by) { Within::Out(self.preempted_by(by, t0, self.print_for(sql).0.fp)) } else { Within::Failed(e) }
+  }
+}
+
+/// The statements of the most steps since the meter was last taken, every connection's, as lines for a log
+/// (`<fp> <steps>st×<calls> <ms>ms <text>`), the meter taken: what a station's log of its slow queries says beside them.
+pub fn take_meter_top(most : Int = 8) -> Array[String] {
+  meter_lines(sqlite_ffi::take_meter_json(), "entries", most)
+}
+
+/// One `take_meter_json()` drain projected into both legacy step ordering and latency ordering with cache misses.
+pub struct MeterTopSnapshot {
+  pub top_by_steps : Array[String]
+  pub top_by_steps_misses : Array[Int64]
+  pub top_by_ms : Array[String]
+}
+
+struct MeterEntry {
+  fp : String
+  steps : Int64
+  calls : Int64
+  us : Int64
+  misses : Int64
+  text : String
+}
+
+fn meter_json_i64(e : base_codec::Json, k : String) -> Int64 {
+  match base_codec::json_get(e, k) {
+    Some(base_codec::Json::Num(n, repr)) => match parse_int64_strict(repr) {
+      Some(v) => v
+      None => n.to_int64()
+    }
+    _ => 0L
+  }
+}
+
+fn meter_json_str(e : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(e, k) {
+    Some(base_codec::Json::Str(t)) => t
+    _ => ""
+  }
+}
+
+fn meter_entry_of_json(e : base_codec::Json) -> MeterEntry {
+  MeterEntry::{
+    fp: meter_json_str(e, "fp"),
+    steps: meter_json_i64(e, "steps"),
+    calls: meter_json_i64(e, "calls"),
+    us: meter_json_i64(e, "us"),
+    misses: meter_json_i64(e, "misses"),
+    text: meter_json_str(e, "text"),
+  }
+}
+
+fn format_meter_line(e : MeterEntry) -> String {
+  e.fp + " " + e.steps.to_string() + "st×" + e.calls.to_string() + " " + (e.us / 1000L).to_string() + "ms " + e.text
+}
+
+fn format_meter_ms_line(e : MeterEntry) -> String {
+  e.fp + " " + e.steps.to_string() + "st×" + e.calls.to_string() + " " + (e.us / 1000L).to_string() + "ms " + e.misses.to_string() + "miss " + e.text
+}
+
+fn meter_by_ms_before(a : MeterEntry, b : MeterEntry) -> Bool {
+  if a.us != b.us {
+    return a.us > b.us
+  }
+  if a.steps != b.steps {
+    return a.steps > b.steps
+  }
+  a.fp < b.fp
+}
+
+/// Pure parser from `stq_meter_take` JSON into `MeterTopSnapshot`: keeps `entries` order for `top_by_steps`
+/// and ranks all entries by `us` descending (tie-break: `steps` descending, `fp` ascending) for `top_by_ms`.
+pub fn meter_snapshot_from_json(json : String, most : Int = 8) -> MeterTopSnapshot {
+  if most <= 0 {
+    return MeterTopSnapshot::{ top_by_steps: [], top_by_steps_misses: [], top_by_ms: [] }
+  }
+  let list = match base_codec::json_parse(json) {
+    base_codec::JsonParseResult::Ok(j) =>
+    match base_codec::json_get(j, "entries") {
+      Some(base_codec::Json::Arr(a)) => a
+      _ => []
+    }
+    base_codec::JsonParseResult::Err(_) => []
+  }
+  let top_by_steps : Array[String] = []
+  let top_by_steps_misses : Array[Int64] = []
+  let ms_entries : Array[MeterEntry] = []
+  for raw in list {
+    let e = meter_entry_of_json(raw)
+    if top_by_steps.length() < most {
+      top_by_steps.push(format_meter_line(e))
+      top_by_steps_misses.push(e.misses)
+    }
+    if ms_entries.length() == most && !meter_by_ms_before(e, ms_entries[most - 1]) {
+      continue
+    }
+    ms_entries.push(e)
+    let mut j = ms_entries.length() - 1
+    while j > 0 && meter_by_ms_before(ms_entries[j], ms_entries[j - 1]) {
+      let tmp = ms_entries[j - 1]
+      ms_entries[j - 1] = ms_entries[j]
+      ms_entries[j] = tmp
+      j -= 1
+    }
+    if ms_entries.length() > most {
+      let _ = ms_entries.pop()
+    }
+  }
+  let top_by_ms : Array[String] = []
+  for e in ms_entries {
+    top_by_ms.push(format_meter_ms_line(e))
+  }
+  MeterTopSnapshot::{ top_by_steps, top_by_steps_misses, top_by_ms }
+}
+
+/// Drains `sqlite_ffi::take_meter_json()` once and returns both step-ranked and latency-ranked top entries with misses.
+pub fn take_meter_snapshot(most : Int = 8) -> MeterTopSnapshot {
+  meter_snapshot_from_json(sqlite_ffi::take_meter_json(), most)
+}
+
+/// The calling thread's CPU time (ns): a read's is what it adds (reader_serve's slow line).
+pub fn thread_cpu_ns() -> Int64 {
+  sqlite_ffi::thread_cpu_ns()
+}
+
+/// What the calling thread spent since `cpu0` (a `thread_cpu_ns()`), in ms to 0.1 ms, never below 0: the `cpuMs` a
+/// builder's answer carries for the station's `engine summary`, so a 0.3 ms ask is not read as none.
+pub fn thread_cpu_ms_since(cpu0 : Int64) -> Double {
+  cpu_ms_of_ns(thread_cpu_ns() - cpu0)
+}
+
+/// A builder's answer with the thread CPU it took (`cpuMs`) last among its fields; one that is no object is left as it
+/// is.
+pub fn with_cpu_ms(answer : base_codec::Json, cpu_ms : Double) -> base_codec::Json {
+  match answer {
+    base_codec::Json::Obj(fields) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for i in 0..<fields.length() {
+        out.push(fields[i])
+      }
+      out.push(("cpuMs", double_to_json(cpu_ms)))
+      base_codec::json_obj(out)
+    }
+    other => other
+  }
+}
+
+/// `ns` in ms to 0.1 ms, a negative span (a clock that went back) as 0.
+pub fn cpu_ms_of_ns(ns : Int64) -> Double {
+  cpu_tenths_of_ns(ns).to_double() / 10.0
+}
+
+/// `cpu_ms_of_ns` as JSON writes it (`0`, `0.3`, `12.3`), made here rather than by the C number formatter: a tenth
+/// is exact, so this is JavaScript's text for it too.
+pub fn cpu_ms_text_of_ns(ns : Int64) -> String {
+  let tenths = cpu_tenths_of_ns(ns)
+  let whole = (tenths / 10L).to_string()
+  let frac = tenths % 10L
+  if frac == 0L {
+    whole
+  } else {
+    whole + "." + frac.to_string()
+  }
+}
+
+fn cpu_tenths_of_ns(ns : Int64) -> Int64 {
+  if ns < 0L {
+    0L
+  } else {
+    ns / 100000L
+  }
+}
+
+/// This connection's statements of the most steps among those that ended in the last `within_us`, by fingerprint, as
+/// one line (`<fp> <steps>st×<calls> <ms>ms <text>; …`): a slow read's (reader_data).
+pub fn Db::turn_line(self : Db, within_us : Int64) -> String {
+  meter_lines(self.raw.meter_turn_json(within_us), "top", 3).join("; ")
+}
+
+/// Where a connection's meter stood (`Db::meter_mark`): what the connection ran from then on is `Db::ran_since`'s.
+pub struct MeterMark {
+  noted : Int64
+}
+
+/// A fingerprint a connection ran since a mark: its text (every value `?`), its calls, and whether it reads
+/// (`SELECT`/`WITH`).
+pub struct RanPrint {
+  pub fp : String
+  pub text : String
+  pub calls : Int
+  pub read : Bool
+}
+
+pub fn Db::meter_mark(self : Db) -> MeterMark {
+  MeterMark::{ noted: self.raw.meter_noted() }
+}
+
+/// The statements this connection ran from `mark` on, by fingerprint, and whether the meter told all of them: false
+/// where more ran than it keeps of a connection's last ones (1024), or its sums were taken meanwhile (`take_meter_top`).
+/// Named by count, never by a clock: one that ended in the same microsecond as the mark is still told apart.
+pub fn Db::ran_since(self : Db, mark : MeterMark) -> (Array[RanPrint], Bool) {
+  let now = self.raw.meter_noted()
+  if mark.noted >= 0L && now == mark.noted {
+    return ([], true)
+  }
+  let n = if mark.noted < 0L || now < mark.noted { 0L } else { now - mark.noted }
+  let json = self.raw.meter_last_json(n, 1024)
+  let out : Array[RanPrint] = []
+  let mut whole = mark.noted >= 0L && now >= mark.noted
+  match base_codec::json_parse(json) {
+    base_codec::JsonParseResult::Ok(j) => {
+      match base_codec::json_get(j, "lost") { Some(base_codec::Json::Bool(true)) => whole = false; _ => () }
+      match base_codec::json_get(j, "top") {
+        Some(base_codec::Json::Arr(a)) => {
+          for e in a {
+            let fp = match base_codec::json_get(e, "fp") { Some(base_codec::Json::Str(t)) => t; _ => "" }
+            let text = match base_codec::json_get(e, "text") { Some(base_codec::Json::Str(t)) => t; _ => "" }
+            let calls = match base_codec::json_get(e, "calls") { Some(base_codec::Json::Num(c, _)) => c.to_int(); _ => 0 }
+            out.push(RanPrint::{ fp, text, calls, read: sqlite_ffi::print_of(text).select })
+          }
+        }
+        _ => ()
+      }
+    }
+    base_codec::JsonParseResult::Err(_) => whole = false
+  }
+  (out, whole)
+}
+
+/// `sql`'s fingerprint as the meter says it (`RanPrint::fp`).
+pub fn fingerprint_of(sql : String) -> String {
+  sqlite_ffi::print_of(sql).fp
+}
+
+fn meter_lines(json : String, key : String, most : Int) -> Array[String] {
+  let out : Array[String] = []
+  let list = match base_codec::json_parse(json) {
+    base_codec::JsonParseResult::Ok(j) =>
+    match base_codec::json_get(j, key) {
+      Some(base_codec::Json::Arr(a)) => a
+      _ => []
+    }
+    base_codec::JsonParseResult::Err(_) => []
+  }
+  let num = fn(e : base_codec::Json, k : String) -> Int64 {
+    match base_codec::json_get(e, k) {
+      Some(base_codec::Json::Num(n, _)) => n.to_int64()
+      _ => 0L
+    }
+  }
+  let str = fn(e : base_codec::Json, k : String) -> String {
+    match base_codec::json_get(e, k) {
+      Some(base_codec::Json::Str(t)) => t
+      _ => ""
+    }
+  }
+  for e in list {
+    if out.length() >= most { break }
+    out.push(str(e, "fp") + " " + num(e, "steps").to_string() + "st×" + num(e, "calls").to_string() + " " + (num(e, "us") / 1000L).to_string() + "ms " + str(e, "text"))
+  }
+  out
+}
+
+/// Where a statement's timing began (ms), of the meter's start (`meter_start`) where the meter read the clock: one
+/// clock read for both; 0 with no timing on.
+fn Db::timing_t0(self : Db, began : Int64) -> Int64 {
+  if self.lock_from.is_some() && self.lock_bound_begun() { self.lock_timeout_within() }
+  if !self.timing_global && self.timing.is_none() && !self.lock_bounded() {
+    return 0L
+  }
+  match self.timing_clock {
+    Some(f) => f()
+    None => if began >= 0L { began / 2L / 1000L } else { clock_monotonic_us() / 1000L }
+  }
+}
+
+/// Where a statement's timing ended (ms): when the meter saw it end, where it did.
+fn Db::timing_end(self : Db) -> Int64 {
+  match self.timing_clock {
+    Some(f) => f()
+    None => {
+      let e = self.ended_us
+      self.ended_us = -1L
+      if e >= 0L { e / 1000L } else { clock_monotonic_us() / 1000L }
+    }
+  }
+}

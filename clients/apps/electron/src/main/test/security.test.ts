@@ -259,6 +259,97 @@ describe("Electron security guards", () => {
     expect(cancelled({ url: "https://example.com/", frame: frame.parent })).toBe(false);
   });
 
+  it("gates renderer cross-origin https image requests to public hosts, blocks redirects to private hosts, and strips sensitive headers", () => {
+    let beforeRequest:
+      | ((
+          details: Record<string, unknown>,
+          callback: (response: { cancel: boolean }) => void
+        ) => void)
+      | undefined;
+    let beforeSendHeaders:
+      | ((
+          details: Record<string, unknown>,
+          callback: (response: { requestHeaders: Record<string, string> }) => void
+        ) => void)
+      | undefined;
+    let onCompleted: ((details: { id: number }) => void) | undefined;
+    const webRequest = {
+      onBeforeRequest: vi.fn((listener: typeof beforeRequest) => {
+        beforeRequest = listener;
+      }),
+      onBeforeSendHeaders: vi.fn((listener: typeof beforeSendHeaders) => {
+        beforeSendHeaders = listener;
+      }),
+      onCompleted: vi.fn((listener: typeof onCompleted) => {
+        onCompleted = listener;
+      }),
+      onErrorOccurred: vi.fn(),
+    };
+    installDynamicUiNetworkSecurity({ webRequest } as unknown as Session);
+    const rendererFrame = { url: "assets://./", parent: null };
+    const cancelled = (details: Record<string, unknown>) => {
+      let result: boolean | undefined;
+      beforeRequest!(
+        { id: 10, resourceType: "image", frame: rendererFrame, ...details },
+        ({ cancel }) => {
+          result = cancel;
+        }
+      );
+      return result;
+    };
+    const headersFor = (id: number, requestHeaders: Record<string, string>) => {
+      let out: Record<string, string> | undefined;
+      beforeSendHeaders!({ id, requestHeaders }, (res) => {
+        out = res.requestHeaders;
+      });
+      return out!;
+    };
+
+    // Public https App Logo allowed and stripped of cookies/auth/referer
+    expect(
+      cancelled({
+        id: 10,
+        url: "https://t0.gstatic.com/faviconV2?client=SOCIAL&url=https://linear.app",
+      })
+    ).toBe(false);
+    expect(
+      headersFor(10, {
+        Accept: "image/*",
+        Cookie: "session=secret",
+        Authorization: "Bearer tok",
+        "Proxy-Authorization": "Basic abc",
+        Referer: "assets://./",
+      })
+    ).toEqual({ Accept: "image/*" });
+
+    // Private, loopback, trailing-dot, octal/hex IPv4, and backslash image URLs blocked
+    for (const badUrl of [
+      "https://127.0.0.1/logo.png",
+      "https://localhost./logo.png",
+      "https://10.0.0.5/logo.png",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://127.1/logo.png",
+      "https://0177.0.0.1/logo.png",
+      "https://0x7f.0.0.1/logo.png",
+      "https://example.com\\@127.0.0.1/logo.png",
+    ]) {
+      expect(cancelled({ id: 11, url: badUrl })).toBe(true);
+    }
+
+    // Redirect SSRF: an initially-allowed public https image (id=10) redirecting to a private https or http target is blocked
+    expect(cancelled({ id: 10, url: "https://127.0.0.1/secret.png" })).toBe(true);
+    expect(cancelled({ id: 12, url: "https://linear.app/favicon.ico" })).toBe(false);
+    expect(cancelled({ id: 12, url: "http://127.0.0.1/secret.png" })).toBe(true);
+
+    // Completed requests are cleaned up and no longer stripped
+    expect(cancelled({ id: 13, url: "https://stripe.com/favicon.ico" })).toBe(false);
+    onCompleted!({ id: 13 });
+    expect(headersFor(13, { Accept: "image/*", Cookie: "session=keep" })).toEqual({
+      Accept: "image/*",
+      Cookie: "session=keep",
+    });
+  });
+
   it("blocks a Comma app frame's own navigation and redirects", () => {
     const on = vi.fn();
     installWindowSecurity({ webContents: { on, setWindowOpenHandler: vi.fn() } });

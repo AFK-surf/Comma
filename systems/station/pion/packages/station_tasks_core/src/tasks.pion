@@ -1,0 +1,2565 @@
+// Pure-Pion TaskEngine over single authoritative `<data_dir>/station.db` v12 (`station_store`)
+// implementing `task.*` RPC contracts (`task.invite`, `task.put`, `task.status`,
+// `task.history`, `task.leave`, `task.read`, `task.say`)
+// plus `hello_payload(station)` for outbound `task.hello`.
+//
+// Invariants enforced by construction:
+// - Single SQLite SSOT (`station.db` v12): all task/session/thread/entry/delivery/post rows
+//   live in native v12 tables, with Pion-only turn runtime metadata in `pion_turn_*` sidecars
+//   updated in the exact same `BEGIN IMMEDIATE` transaction (zero dual-write, zero second DB).
+// - Standby-safe `open()`: never auto-recovers in-flight turns; explicit `recover_stale_turns()`
+//   and `begin_turn()` require OS-kernel exclusive ownership (`OwnerGuard`).
+// - Per-row `pion_turn_delivery_meta.auto_run` serial auto-continuation (never auto-running manual input).
+// - Zero swallowed SQLite errors; `close()` is idempotent and releases owned tokens + OS guard.
+
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+struct SlotInfo {
+  slot : String
+  session_key : String
+  is_primary : Bool
+  claim_committed : Bool
+  mut answered_host_seq : Int64
+}
+
+struct PutMessageInput {
+  raw : base_codec::Json
+  has_files : Bool
+  host_seq : Int64
+  ts : String
+  author_kind : String
+  author : String
+  author_session : Option[String]
+  text : String
+  at : Int64
+  declared : Option[String]
+  milestones : Array[String]
+  visible_to_slots : Option[Array[String]]
+  deliver_to_slots : Option[Array[String]]
+}
+
+/// Core task vertical slice engine over `station.db` v12 (`TaskDb`) + `SessionHub`.
+pub struct TaskEngine {
+  db : TaskDb
+  hub : SessionHub
+  clock : () -> Int64
+}
+
+/// Opens the SQLite-backed TaskEngine in standby mode without touching live running turns.
+/// Call `recover_stale_turns()` explicitly when taking turn ownership.
+pub fn TaskEngine::open(
+  w : World,
+  data_dir : String,
+  clock : () -> Int64,
+  executor : TurnExecutor,
+  max_pending : Int = DEFAULT_MAX_PENDING,
+  busy_timeout_ms : Int = DEFAULT_BUSY_TIMEOUT_MS,
+  owner_guard : Option[OwnerGuard] = None,
+) -> Result[TaskEngine, String] {
+  let db = TaskDb::open(w, data_dir, busy_timeout_ms=busy_timeout_ms, owner_guard=owner_guard)?
+  let hub = SessionHub::new(db, clock, executor, max_pending=max_pending)
+  Ok(TaskEngine::{ db, hub, clock })
+}
+
+pub fn TaskEngine::open_with_db(
+  db : TaskDb,
+  clock : () -> Int64,
+  executor : TurnExecutor,
+  max_pending : Int = DEFAULT_MAX_PENDING,
+) -> Result[TaskEngine, String] {
+  let hub = SessionHub::new(db, clock, executor, max_pending=max_pending)
+  Ok(TaskEngine::{ db, hub, clock })
+}
+
+pub fn TaskEngine::open_memory(
+  clock : () -> Int64,
+  executor : TurnExecutor,
+  max_pending : Int = DEFAULT_MAX_PENDING,
+  owner_guard : Option[OwnerGuard] = None,
+) -> Result[TaskEngine, String] {
+  let db = TaskDb::open_memory(owner_guard=owner_guard)?
+  TaskEngine::open_with_db(db, clock, executor, max_pending=max_pending)
+}
+
+pub fn TaskEngine::hub(self : TaskEngine) -> SessionHub {
+  self.hub
+}
+
+pub fn TaskEngine::db(self : TaskEngine) -> TaskDb {
+  self.db
+}
+
+/// Explicitly acquires turn ownership and recovers any stale turns left by a dead process.
+pub fn TaskEngine::recover_stale_turns(self : TaskEngine) -> Result[Int, TaskError] {
+  match self.hub.recover_stale_turns() {
+    Ok(n) => Ok(n)
+    Err(e) => Err(task_err(e, e))
+  }
+}
+
+/// Releases any live tokens & OS ownership held by this handle and closes the SQLite connection
+/// without writing any in-memory snapshot back to disk. Safe to call more than once.
+pub fn TaskEngine::close(self : TaskEngine) -> Result[Unit, String] {
+  self.hub.release_all_tokens()
+  self.db.close()
+}
+
+fn find_task_thread(d : sql_db::Db, peer : String, task : String) -> Result[Option[(Int64, Int64, Int64)], TaskError] {
+  let mut found : Option[(Int64, Int64, Int64)] = None
+  match d.each_row_args(
+    "SELECT thread, fetched, answered FROM tasks_elsewhere WHERE station = ? AND task = ?",
+    [sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(task)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some((cur.raw_i64(0), cur.raw_i64(1), cur.raw_i64(2)))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+fn next_entry_n(d : sql_db::Db, thread_id : Int64) -> Result[Int64, TaskError] {
+  let mut max_n = 0L
+  match d.each_row_args(
+    "SELECT MAX(n) FROM entries WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      max_n = cur.i64(0, 0L)
+    },
+  ) {
+    Ok(_) => Ok(max_n + 1L)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+fn task_row_exists(d : sql_db::Db, sql : String, args : Array[sql_db::SqlArg]) -> Result[Bool, TaskError] {
+  let mut found = false
+  match d.each_row_args(sql, args, fn(_c : sql_db::RowCursor) { found = true }) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+fn ensure_thread_and_elsewhere_in_tx(
+  d : sql_db::Db,
+  peer : String,
+  task : String,
+  title : Option[String],
+  created_by : Option[String],
+  answered_init : Int64,
+  now : Int64,
+) -> Result[Int64, TaskError] {
+  match find_task_thread(d, peer, task)? {
+    Some((tid, _fetched, old_ans)) => {
+      if answered_init > old_ans {
+        match d.run_args(
+          "UPDATE tasks_elsewhere SET answered = ? WHERE thread = ?",
+          [sql_db::SqlArg::I64(answered_init), sql_db::SqlArg::I64(tid)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+      }
+      return Ok(tid)
+    }
+    None => ()
+  }
+  // The Node thread address parser requires decimal seconds and microseconds.
+  let mut micros = now * 1000L
+  let mut ts = ""
+  while true {
+    let fraction = (1000000L + micros % 1000000L).to_string()
+    ts = (micros / 1000000L).to_string() + "." + fraction.slice(1, 7).to_string()
+    if !task_row_exists(d, "SELECT 1 FROM threads WHERE surface='task' AND channel='TASK' AND thread_ts=?", [sql_db::SqlArg::Str(ts)])? {
+      break
+    }
+    micros = micros + 1L
+  }
+  match d.run_args(
+    "INSERT INTO threads (surface, channel, thread_ts, title, created_by, created_at) VALUES ('task', 'TASK', ?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::Str(ts),
+      sql_opt_str(title),
+      sql_opt_str(created_by),
+      sql_db::SqlArg::I64(now),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  let mut tid = 0L
+  match d.each_row_args(
+    "SELECT id FROM threads WHERE surface = 'task' AND channel = 'TASK' AND thread_ts = ?",
+    [sql_db::SqlArg::Str(ts)],
+    fn(cur : sql_db::RowCursor) {
+      tid = cur.raw_i64(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  if tid <= 0L {
+    return Err(task_err("storage_error", "failed to create thread row"))
+  }
+  match d.run_args(
+    "INSERT OR IGNORE INTO tasks_elsewhere (thread, station, task, fetched, answered) VALUES (?, ?, ?, 0, ?)",
+    [
+      sql_db::SqlArg::I64(tid),
+      sql_db::SqlArg::Str(peer),
+      sql_db::SqlArg::Str(task),
+      sql_db::SqlArg::I64(answered_init),
+    ],
+  ) {
+    Ok(_) => Ok(tid)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+/// Registers (or reuses) a peer-scoped task and binds a slot + session to it atomically
+/// in native `station.db` v12 tables (`threads`, `tasks_elsewhere`, `sessions`,
+/// `thread_sessions`, `task_session_slots`) plus `pion_turn_sessions`.
+pub fn TaskEngine::open_task(
+  self : TaskEngine,
+  peer : String,
+  task : String,
+  slot : String = "lead",
+  session_key : Option[String] = None,
+  title : Option[String] = None,
+  runtime : String = "codex",
+  model : String = "default",
+  workspace : String = "",
+) -> Result[String, TaskError] {
+  let p = peer.trim().to_string()
+  let t = task.trim().to_string()
+  let sl = slot.trim().to_string()
+  if p == "" || t == "" || sl == "" {
+    return Err(task_err("invalid_params", "peer, task, and slot must be non-empty"))
+  }
+  let now = (self.clock)()
+  self.db.tx_task(fn(d : sql_db::Db) -> Result[String, TaskError] {
+    let thread_id = ensure_thread_and_elsewhere_in_tx(d, p, t, title, None, 0L, now)?
+    let mut existing_skey : Option[String] = None
+    match d.each_row_args(
+      "SELECT session FROM task_session_slots WHERE thread = ? AND slot = ?",
+      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(sl)],
+      fn(cur : sql_db::RowCursor) {
+        existing_skey = Some(cur.str(0))
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match existing_skey {
+      Some(k) => return Ok(k)
+      None => ()
+    }
+    let skey = match session_key {
+      Some(explicit) if explicit.trim().to_string() != "" => explicit.trim().to_string()
+      _ => "sess:" + p + ":" + t + ":" + sl
+    }
+    let mut conflict = false
+    match d.each_row_args(
+      "SELECT peer, task FROM pion_turn_sessions WHERE session_key = ?",
+      [sql_db::SqlArg::Str(skey)],
+      fn(cur : sql_db::RowCursor) {
+        if cur.str(0) != p || cur.str(1) != t {
+          conflict = true
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    if conflict {
+      return Err(task_err("session_conflict", "session key already bound to another task"))
+    }
+    let mut slot_count = 0
+    match d.each_row_args(
+      "SELECT COUNT(*) FROM task_session_slots WHERE thread = ?",
+      [sql_db::SqlArg::I64(thread_id)],
+      fn(cur : sql_db::RowCursor) {
+        slot_count = cur.raw_i64(0).to_int()
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    let is_primary = slot_count == 0
+    match d.run_args(
+      "INSERT OR IGNORE INTO sessions (key, connect, host, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at, told_notes) VALUES (?, 'task', ?, 'thread', ?, NULL, ?, 'default', 0, ?, NULL, ?, NULL, NULL, ?, 0, ?, ?, ?)",
+      [
+        sql_db::SqlArg::Str(skey),
+        sql_db::SqlArg::Str(p),
+        sql_opt_str(title),
+        sql_db::SqlArg::Str(runtime),
+        sql_db::SqlArg::Str(model),
+        sql_db::SqlArg::Str(workspace),
+        sql_db::SqlArg::Str("tok:" + skey),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(station_store::LATEST_MIGRATION_NOTE),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO pion_turn_sessions (session_key, peer, task, slot, is_primary, state, turn_phase, state_since_ms, generation, updated_at) VALUES (?, ?, ?, ?, ?, 'idle', 'idle', ?, 1, ?)",
+      [
+        sql_db::SqlArg::Str(skey),
+        sql_db::SqlArg::Str(p),
+        sql_db::SqlArg::Str(t),
+        sql_db::SqlArg::Str(sl),
+        sql_bool(is_primary),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, ?, ?, ?)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::Str(skey),
+        sql_db::SqlArg::Str("task"),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match d.run_args(
+      "INSERT INTO task_session_slots (thread, slot, session, is_primary, answered, claim_token, claim_shared, claim_committed) VALUES (?, ?, ?, ?, 0, NULL, 0, 1)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::Str(sl),
+        sql_db::SqlArg::Str(skey),
+        sql_bool(is_primary),
+      ],
+    ) {
+      Ok(_) => Ok(skey)
+      Err(e) => Err(task_err("storage_error", e.message))
+    }
+  })
+}
+
+/// Connector RPC dispatcher covering all 9 SP-5a `task.*` wire methods.
+pub fn TaskEngine::dispatch(
+  self : TaskEngine,
+  peer : String,
+  method : String,
+  params : base_codec::Json,
+  resolve_profile : Option[(TaskProfile,Map[String,ProfileSignals]) -> Result[TaskProfile,String]] = None,
+  before_invite_commit : Option[(String, Bool) -> Result[Option[String], String]] = None,
+  defer_turns : Bool = false,
+  on_empty : (Int64) -> Unit = fn(_) { () },
+) -> Result[base_codec::Json, TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  if method == "task.invite" {
+    self.task_invite(peer, params, resolve_profile = resolve_profile, before_commit = before_invite_commit)
+  } else if method == "task.put" {
+    self.task_put(peer, params, defer_turns = defer_turns)
+  } else if method == "task.status" {
+    self.task_status(peer, params)
+  } else if method == "task.history" {
+    self.task_history(peer, params)
+  } else if method == "task.leave" {
+    self.task_leave(peer, params, on_empty = on_empty)
+  } else if method == "task.read" {
+    self.task_read_for_peer(peer, params)
+  } else if method == "task.say" {
+    self.task_say(peer, params)
+  } else {
+    Err(task_err("unknown_method", "unsupported task method: " + method))
+  }
+}
+
+/// Outbound `task.hello` payload for `station` (`tasks.ts:369` & `station_tasks.ex:2607`):
+/// `{ "tasks": [{ "task": ..., "fetched": ... }, ...] }` from `tasks_elsewhere`.
+pub fn TaskEngine::hello_payload(
+  self : TaskEngine,
+  station : String,
+) -> Result[base_codec::Json, TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  let items : Array[base_codec::Json] = []
+  match self.db.db().each_row_args(
+    "SELECT te.task, te.fetched FROM tasks_elsewhere te WHERE te.station = ? AND EXISTS (SELECT 1 FROM thread_sessions ts WHERE ts.thread = te.thread) ORDER BY te.thread ASC",
+    [sql_db::SqlArg::Str(station)],
+    fn(cur : sql_db::RowCursor) {
+      items.push(base_codec::json_obj([
+        ("task", base_codec::json_str(cur.str(0))),
+        ("fetched", base_codec::json_int64(cur.raw_i64(1))),
+      ]))
+    },
+  ) {
+    Ok(_) => Ok(base_codec::json_obj([("tasks", base_codec::json_arr(items))]))
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+/// `task.invite`: validates `task` required (`"task is required"`) and `join: true` active primary
+/// (`"no_active_primary"`), persists into `threads`, `tasks_elsewhere`, `sessions`,
+/// `thread_sessions`, `task_session_slots`, and `pion_turn_sessions`, returning `{ session, slot, thread }`.
+pub fn TaskEngine::task_invite(
+  self : TaskEngine,
+  peer : String,
+  params : base_codec::Json,
+  resolve_profile : Option[(TaskProfile,Map[String,ProfileSignals]) -> Result[TaskProfile,String]] = None,
+  before_commit : Option[(String, Bool) -> Result[Option[String], String]] = None,
+) -> Result[base_codec::Json, TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  let task = jget_trimmed_str(params, "task")
+  if task == "" {
+    return Err(task_err("invalid_params", "task is required"))
+  }
+  let join = jget_bool(params, "join").unwrap_or(false)
+  let start_obj = match base_codec::json_get(params, "start") {
+    Some(base_codec::Json::Obj(_)) => base_codec::json_get(params, "start")
+    _ => None
+  }
+  if start_obj is None {
+    return Err(task_err("invalid_params", "start is required"))
+  }
+  let replace = jget_bool(params,"replace").unwrap_or(false)
+  let to_cancel : Array[(String,Int64,String)] = []
+  let slot_top = jget_trimmed_str(params, "slot")
+  let slot_start = match start_obj {
+    Some(st) => jget_trimmed_str(st, "slot")
+    None => ""
+  }
+  let slot = if slot_top != "" {
+    slot_top
+  } else if slot_start != "" {
+    slot_start
+  } else {
+    "lead"
+  }
+  let answered_init = match base_codec::json_get(params, "answered") {
+    None | Some(base_codec::Json::Null) => 0L
+    _ =>
+    match jget_nonneg_int64(params, "answered") {
+      Some(n) => n
+      None => return Err(task_err("invalid_params", "answered must be a non-negative integer"))
+    }
+  }
+  let start = start_obj.unwrap_or(base_codec::json_null())
+  let req = TaskProfile::{runtime:jget_trimmed_str(start,"runtime"),profile:jget_trimmed_str(start,"profile"),model:jget_trimmed_str(start,"model"),effort:jget_trimmed_str(start,"effort")}
+  let title = match start_obj {
+    Some(st) => jget_str(st, "title")
+    None => None
+  }
+  let requester = match start_obj {
+    Some(st) => jget_str(st, "requester")
+    None => None
+  }
+  let workspace = match start_obj {
+    Some(st) => jget_trimmed_str(st, "workspace")
+    None => ""
+  }
+  let claim_token = match jget_str(params, "claim_token") {
+    Some(s) if s.trim().to_string() != "" => Some(s.trim().to_string())
+    _ => None
+  }
+  let invite_id = match jget_str(params, "invite_id") {
+    Some(s) if s.trim().to_string() != "" => Some(s.trim().to_string())
+    _ => None
+  }
+  let now = (self.clock)()
+
+  match invite_id {
+    Some(iid) => {
+      match lookup_invite_decision(self.db.db(), iid)? {
+        Some(cached_err) => return Err(cached_err)
+        None => ()
+      }
+    }
+    None => ()
+  }
+
+  let invite_res = self.db.tx_task(fn(d : sql_db::Db) -> Result[(String, String), TaskError] {
+    match claim_token {
+      Some(token) => {
+        if task_row_exists(d, "SELECT 1 FROM task_revoked_claims WHERE station=? AND task=? AND slot=? AND claim_token=?", [
+          sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(task), sql_db::SqlArg::Str(slot), sql_db::SqlArg::Str(token),
+        ])? {
+          return Err(task_err("claim_revoked", "claim has been revoked"))
+        }
+      }
+      None => ()
+    }
+    match invite_id {
+      Some(iid) if Some(iid) != claim_token => {
+        if task_row_exists(d, "SELECT 1 FROM task_revoked_claims WHERE station=? AND task=? AND slot=? AND claim_token=?", [
+          sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(task), sql_db::SqlArg::Str(slot), sql_db::SqlArg::Str(iid),
+        ])? {
+          return Err(task_err("claim_revoked", "claim has been revoked"))
+        }
+      }
+      _ => ()
+    }
+
+    // Fail-closed proactive local CLI gate (REQ-GOV-05): runs read-only before any DB writes or `before_commit`.
+    let existing_tid = match find_task_thread(d, peer, task)? {
+      Some((t, _, _)) => Some(t)
+      None => None
+    }
+    let before_sessions : Array[String] = []
+    match existing_tid {
+      Some(etid) => {
+        match d.each_row_args(
+          "SELECT session FROM thread_sessions WHERE thread = ?",
+          [sql_db::SqlArg::I64(etid)],
+          fn(c : sql_db::RowCursor) {
+            before_sessions.push(c.str(0))
+          },
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+      }
+      None => ()
+    }
+    let local = prepare_local_cli(d, self.db, peer, task, start, before_sessions, (self.clock)())?
+    match local {
+      Some(adm) =>
+      match adm.replay_session_id {
+        Some(replay_sid) => {
+          let mut replay_addr = ""
+          match existing_tid {
+            Some(etid) => {
+              match d.each_row_args(
+                "SELECT channel, thread_ts FROM threads WHERE id = ?",
+                [sql_db::SqlArg::I64(etid)],
+                fn(c : sql_db::RowCursor) {
+                  replay_addr = c.str(0) + "/" + c.str(1)
+                },
+              ) {
+                Ok(_) => ()
+                Err(e) => return Err(task_err("storage_error", e.message))
+              }
+            }
+            None => ()
+          }
+          if replay_addr == "" {
+            return Err(task_err("storage_error", "missing task thread"))
+          }
+          return Ok((replay_sid, replay_addr))
+        }
+        None => ()
+      }
+      None => ()
+    }
+
+    let tid = ensure_thread_and_elsewhere_in_tx(d, peer, task, title, requester, answered_init, now)?
+    let slots = load_task_slots(d, tid)?
+    let has_primary = task_row_exists(d,
+      "SELECT 1 FROM task_session_slots ts JOIN thread_sessions m ON m.thread = ts.thread AND m.session = ts.session LEFT JOIN pion_turn_sessions ps ON ps.session_key = ts.session WHERE ts.thread = ? AND ts.is_primary = 1 AND IFNULL(ps.state, 'idle') != 'stopped' LIMIT 1",
+      [sql_db::SqlArg::I64(tid)],
+    )?
+    if join && !has_primary {
+      return Err(task_err("no_active_primary", "no_active_primary: task has no active primary session"))
+    }
+    let mut address = ""
+    match d.each_row_args("SELECT channel, thread_ts FROM threads WHERE id=?", [sql_db::SqlArg::I64(tid)], fn(c : sql_db::RowCursor) {
+      address = c.str(0) + "/" + c.str(1)
+    }) {
+      Err(e) => return Err(task_err("storage_error", e.message))
+      Ok(_) => ()
+    }
+    if address == "" { return Err(task_err("storage_error", "missing task thread")) }
+    let mut initial = answered_init
+    for sl in slots {
+      if !join && sl.is_primary && sl.slot != slot { return Err(task_err("invalid_params","cannot invite non-primary slot "+slot+" without join: true")) }
+      if sl.slot != slot { continue }
+      if sl.is_primary == join { return Err(task_err("invalid_params","slot role mismatch: "+slot)) }
+      if replace {
+        if sl.answered_host_seq > initial { initial = sl.answered_host_seq }
+        detach_slot(d,tid,sl,now,to_cancel)?
+      } else {
+        match local {
+          Some(adm) => assert_local_cli_matches_session(d, adm, sl.session_key)?
+          None => ()
+        }
+        check_bound_profile(d,sl,req,invite_id)?
+        let existing = sl.session_key
+        let existing_primary = sl.is_primary
+        if answered_init > 0L {
+          retire_answered(d, tid, existing, answered_init, now)?
+          match d.run_args(
+            "UPDATE task_session_slots SET answered = MAX(answered, ?) WHERE thread = ? AND slot = ?",
+            [sql_db::SqlArg::I64(answered_init), sql_db::SqlArg::I64(tid), sql_db::SqlArg::Str(slot)],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(task_err("storage_error", e.message))
+          }
+        }
+        match d.run_args(
+          "INSERT OR IGNORE INTO pion_turn_sessions (session_key, peer, task, slot, is_primary, state, turn_phase, state_since_ms, generation, updated_at) VALUES (?, ?, ?, ?, ?, 'idle', 'idle', ?, 1, ?)",
+          [
+            sql_db::SqlArg::Str(existing),
+            sql_db::SqlArg::Str(peer),
+            sql_db::SqlArg::Str(task),
+            sql_db::SqlArg::Str(slot),
+            sql_bool(existing_primary),
+            sql_db::SqlArg::I64(now),
+            sql_db::SqlArg::I64(now),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+        match before_commit {
+          Some(hook) =>
+          match hook(existing, false) {
+            Ok(Some(ws)) => {
+              let upd_sql = if local is None {
+                "UPDATE sessions SET workspace = ?, cwd = NULL WHERE key = ?"
+              } else {
+                "UPDATE sessions SET workspace = ? WHERE key = ?"
+              }
+              match d.run_args(
+                upd_sql,
+                [sql_db::SqlArg::Str(ws), sql_db::SqlArg::Str(existing)],
+              ) {
+                Ok(_) => ()
+                Err(e) => return Err(task_err("storage_error", e.message))
+              }
+            }
+            Ok(None) => ()
+            Err(msg) => return Err(task_err("storage_error", msg))
+          }
+          None => ()
+        }
+        register_claim(d, tid, slot, existing, claim_token)?
+        match local {
+          Some(adm) => {
+            let commit_now = (self.clock)()
+            commit_local_cli_in_tx(d, peer, task, adm, existing, commit_now)?
+          }
+          None => ()
+        }
+        return Ok((existing, address))
+      }
+    }
+    let effective_req = match local {
+      Some(adm) => TaskProfile::{ ..req, runtime: adm.runtime }
+      None => req
+    }
+    let selected = match resolve_profile {
+      Some(resolve) => match resolve(effective_req,profile_signals(d)?) {
+        Ok(v) => v
+        Err(msg) => return Err(task_err("invalid_params",msg))
+      }
+      None => compatibility_profile(effective_req)
+    }
+    let effective_runtime = match local {
+      Some(adm) => adm.runtime
+      None => selected.runtime
+    }
+    let effective_cwd : Option[String] = match local {
+      Some(adm) => Some(adm.cwd)
+      None => None
+    }
+    let is_primary = !join
+    let base_key = "sess:" + peer + ":" + task + ":" + slot
+    let mut skey = base_key
+    let mut suffix = 1
+    while task_row_exists(d, "SELECT 1 FROM sessions WHERE key=?", [sql_db::SqlArg::Str(skey)])? {
+      suffix = suffix + 1
+      skey = base_key + ":" + suffix.to_string()
+    }
+    let effective_workspace = match before_commit {
+      Some(hook) =>
+      match hook(skey, true) {
+        Ok(Some(ws)) => ws
+        Ok(None) => workspace
+        Err(msg) => return Err(task_err("storage_error", msg))
+      }
+      None => workspace
+    }
+    match d.run_args(
+      "INSERT INTO sessions (key, connect, host, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at, told_notes) VALUES (?, 'task', ?, 'thread', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?, ?)",
+      [
+        sql_db::SqlArg::Str(skey),
+        sql_db::SqlArg::Str(peer),
+        sql_opt_str(title),
+        sql_opt_str(requester),
+        sql_db::SqlArg::Str(effective_runtime),
+        sql_db::SqlArg::Str(selected.profile),sql_bool(req.profile!=""),
+        sql_opt_str(if selected.model == "" { None } else { Some(selected.model) }),
+        sql_opt_str(if selected.effort=="" {None} else {Some(selected.effort)}),
+        sql_db::SqlArg::Str(effective_workspace),
+        sql_opt_str(effective_cwd),
+        sql_db::SqlArg::Str("tok:" + skey),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(station_store::LATEST_MIGRATION_NOTE),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match d.run_args(
+      "INSERT INTO pion_turn_sessions (session_key, peer, task, slot, is_primary, state, turn_phase, state_since_ms, generation, updated_at) VALUES (?, ?, ?, ?, ?, 'idle', 'idle', ?, 1, ?) ON CONFLICT(session_key) DO UPDATE SET state = 'idle', turn_phase = 'idle', is_primary = excluded.is_primary, state_since_ms = excluded.state_since_ms, updated_at = excluded.updated_at",
+      [
+        sql_db::SqlArg::Str(skey),
+        sql_db::SqlArg::Str(peer),
+        sql_db::SqlArg::Str(task),
+        sql_db::SqlArg::Str(slot),
+        sql_bool(is_primary),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, ?, ?, ?)",
+      [
+        sql_db::SqlArg::I64(tid),
+        sql_db::SqlArg::Str(skey),
+        sql_db::SqlArg::Str("task"),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match d.run_args(
+      "INSERT INTO task_session_slots (thread, slot, session, is_primary, answered, claim_token, claim_shared, claim_committed, invite_id) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT(thread, slot) DO UPDATE SET session = excluded.session, is_primary = excluded.is_primary, answered = MAX(task_session_slots.answered, excluded.answered), claim_token = excluded.claim_token, claim_committed = excluded.claim_committed, claim_shared = 0, invite_id = excluded.invite_id",
+      [
+        sql_db::SqlArg::I64(tid),
+        sql_db::SqlArg::Str(slot),
+        sql_db::SqlArg::Str(skey),
+        sql_bool(is_primary),
+        sql_db::SqlArg::I64(initial),
+        sql_opt_str(claim_token),
+        sql_bool(claim_token is None),
+        sql_opt_str(invite_id),
+      ],
+    ) {
+      Ok(_) => {
+        register_claim(d, tid, slot, skey, claim_token)?
+        match local {
+          Some(adm) => {
+            let commit_now = (self.clock)()
+            commit_local_cli_in_tx(d, peer, task, adm, skey, commit_now)?
+          }
+          None => ()
+        }
+        Ok((skey, address))
+      }
+      Err(e) => Err(task_err("storage_error", e.message))
+    }
+  })
+  let (skey, thread_addr) = match invite_res {
+    Ok(pair) => pair
+    Err(err) => {
+      match invite_id {
+        Some(iid) if is_permanent_invite_refusal(err) => {
+          record_invite_refusal(self.db, iid, peer, task, slot, err, (self.clock)())?
+        }
+        _ => ()
+      }
+      return Err(err)
+    }
+  }
+  for item in to_cancel {
+    let (old,gen,tok) = item
+    unregister_live_turn_token(tok)
+    (self.hub.executor.cancel)(old,gen)
+  }
+  Ok(base_codec::json_obj([
+    ("session", base_codec::json_str(skey)),
+    ("slot", base_codec::json_str(slot)),
+    ("thread", base_codec::json_str(thread_addr)),
+  ]))
+}
+
+fn register_claim(d : sql_db::Db, tid : Int64, slot : String, session : String, token : Option[String]) -> Result[Unit, TaskError] {
+  let args = [sql_db::SqlArg::I64(tid),sql_db::SqlArg::Str(slot),sql_db::SqlArg::Str(session)]
+  match token {
+    None => task_write(d,"UPDATE task_session_slots SET claim_committed=1 WHERE thread=? AND slot=? AND session=?",args)
+    Some(t) => {
+      args.push(sql_db::SqlArg::Str(t))
+      task_write(d,"INSERT OR IGNORE INTO task_session_claims(thread,slot,session,claim_token,committed) SELECT thread,slot,session,claim_token,claim_committed FROM task_session_slots WHERE thread=?1 AND slot=?2 AND session=?3 AND claim_token IS NOT NULL AND ?4 IS NOT NULL",args)?
+      task_write(d,"INSERT INTO task_session_claims(thread,slot,session,claim_token) VALUES (?,?,?,?) ON CONFLICT(thread,slot,claim_token) DO NOTHING",args)
+    }
+  }
+}
+
+fn confirm_claims(d : sql_db::Db, tid : Int64, params : base_codec::Json, accepted : Array[base_codec::Json]) -> Result[Unit, TaskError] {
+  for c in jget_arr(params,"confirmed_claims").unwrap_or([]) {
+    let slot = jget_trimmed_str(c,"slot")
+    let session = jget_trimmed_str(c,"session")
+    let token = jget_trimmed_str(c,"claim_token")
+    if slot == "" || session == "" || token == "" { continue }
+    let args = [sql_db::SqlArg::I64(tid),sql_db::SqlArg::Str(slot),sql_db::SqlArg::Str(session),sql_db::SqlArg::Str(token)]
+    match d.run_args("UPDATE task_session_slots SET claim_committed=1 WHERE thread=?1 AND slot=?2 AND session=?3 AND EXISTS (SELECT 1 FROM thread_sessions WHERE thread=?1 AND session=?3) AND NOT EXISTS (SELECT 1 FROM tasks_elsewhere e JOIN task_revoked_claims r ON e.station=r.station AND e.task=r.task WHERE e.thread=?1 AND r.slot=?2 AND r.claim_token=?4) AND (EXISTS (SELECT 1 FROM task_session_claims WHERE thread=?1 AND slot=?2 AND session=?3 AND claim_token=?4) OR (claim_token=?4 AND NOT EXISTS (SELECT 1 FROM task_session_claims WHERE thread=?1 AND slot=?2 AND session=?3)))",args) {
+      Err(e) => return Err(task_err("storage_error",e.message))
+      Ok(0) => continue
+      Ok(_) => ()
+    }
+    task_write(d,"UPDATE task_session_claims SET committed=1 WHERE thread=? AND slot=? AND session=? AND claim_token=?",args)?
+    accepted.push(base_codec::json_obj([("slot",base_codec::json_str(slot)),("session",base_codec::json_str(session)),("claim_token",base_codec::json_str(token))]))
+  }
+  Ok(())
+}
+
+fn task_write(d : sql_db::Db, sql : String, args : Array[sql_db::SqlArg]) -> Result[Unit, TaskError] {
+  match d.run_args(sql,args) {
+    Ok(_) => Ok(())
+    Err(e) => Err(task_err("storage_error",e.message))
+  }
+}
+
+fn retire_answered(d : sql_db::Db, tid : Int64, session : String, answered : Int64, now : Int64) -> Result[Unit, TaskError] {
+  match d.run_args(
+    "UPDATE deliveries SET delivered_at = ? WHERE session = ? AND thread = ? AND delivered_at IS NULL AND NOT EXISTS (SELECT 1 FROM pion_turn_delivery_meta m WHERE m.session_key = deliveries.session AND m.thread = deliveries.thread AND m.n = deliveries.n AND m.in_flight_gen IS NOT NULL) AND EXISTS (SELECT 1 FROM entries e WHERE e.thread = deliveries.thread AND e.n = deliveries.n AND e.ts IS NOT NULL AND e.ts GLOB '[0-9]*' AND CAST(e.ts AS INTEGER) <= ?)",
+    [
+      sql_db::SqlArg::I64(now),
+      sql_db::SqlArg::Str(session), sql_db::SqlArg::I64(tid),
+      sql_db::SqlArg::I64(answered),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  match d.run_args(
+    "DELETE FROM pion_turn_delivery_meta WHERE session_key = ? AND thread = ? AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.session = pion_turn_delivery_meta.session_key AND d.thread = pion_turn_delivery_meta.thread AND d.n = pion_turn_delivery_meta.n AND d.delivered_at IS NULL)",
+    [sql_db::SqlArg::Str(session),sql_db::SqlArg::I64(tid)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  Ok(())
+}
+
+fn load_task_slots(d : sql_db::Db, thread_id : Int64) -> Result[Array[SlotInfo], TaskError] {
+  // Older Node databases have thread members but no explicit task slots.
+  task_write(d, "WITH members AS (SELECT m.thread, m.session, te.answered, ROW_NUMBER() OVER (ORDER BY m.joined_at,m.rowid)-1 AS i FROM thread_sessions m JOIN tasks_elsewhere te ON te.thread=m.thread WHERE m.thread=? AND NOT EXISTS (SELECT 1 FROM task_session_slots s JOIN thread_sessions a ON a.thread=s.thread AND a.session=s.session WHERE s.thread=m.thread)) INSERT OR IGNORE INTO task_session_slots(thread,slot,session,is_primary,answered,claim_committed) SELECT thread,CASE WHEN i=0 THEN 'lead' ELSE 'slot-'||i END,session,i=0,answered,1 FROM members", [sql_db::SqlArg::I64(thread_id)])?
+  let out : Array[SlotInfo] = []
+  match d.each_row_args(
+    "SELECT ts.slot, ts.session, ts.is_primary, ts.answered, ts.claim_committed FROM task_session_slots ts JOIN thread_sessions m ON m.thread = ts.thread AND m.session = ts.session WHERE ts.thread = ? ORDER BY ts.is_primary DESC, ts.slot ASC",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      out.push(SlotInfo::{
+        slot: cur.str(0),
+        session_key: cur.str(1),
+        is_primary: cur.is_one(2),
+        claim_committed: cur.is_one(4),
+        answered_host_seq: cur.raw_i64(3),
+      })
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+/// Counts queued (`in_flight_gen IS NULL`) + recoverable unstarted (`turn_phase = 'starting'`) rows
+/// so `max_pending` is strictly conserved across `CannotStart` and concurrent writes.
+fn pending_count_in_tx(d : sql_db::Db, session_key : String) -> Result[(Bool, String, Int), TaskError] {
+  let mut found = false
+  let mut state_s = ""
+  let mut cnt = 0
+  match d.each_row_args(
+    "SELECT IFNULL(ps.state, 'idle'), (SELECT COUNT(*) FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n LEFT JOIN pion_turn_delivery_meta m ON m.session_key = d.session AND m.thread = d.thread AND m.n = d.n WHERE d.session = s.key AND d.delivered_at IS NULL AND (m.in_flight_gen IS NULL OR IFNULL(ps.turn_phase, 'idle') = 'starting')) FROM sessions s LEFT JOIN pion_turn_sessions ps ON ps.session_key = s.key WHERE s.key = ?",
+    [sql_db::SqlArg::Str(session_key)],
+    fn(cur : sql_db::RowCursor) {
+      found = true
+      state_s = cur.str(0)
+      cnt = cur.raw_i64(1).to_int()
+    },
+  ) {
+    Ok(_) => Ok((found, state_s, cnt))
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+fn slot_already_delivered(
+  d : sql_db::Db,
+  thread_id : Int64,
+  slot : String,
+  session_key : String,
+  host_seq : Int64,
+) -> Result[Bool, TaskError] {
+  let mut seen = false
+  match d.each_row_args(
+    "SELECT 1 FROM task_slot_deliveries WHERE thread = ? AND seq = ? AND slot = ? AND session = ?",
+    [
+      sql_db::SqlArg::I64(thread_id),
+      sql_db::SqlArg::I64(host_seq),
+      sql_db::SqlArg::Str(slot),
+      sql_db::SqlArg::Str(session_key),
+    ],
+    fn(_cur : sql_db::RowCursor) {
+      seen = true
+    },
+  ) {
+    Ok(_) => Ok(seen)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+fn parse_put_messages(params : base_codec::Json, now : Int64) -> Result[Array[PutMessageInput], TaskError] {
+  let arr = match base_codec::json_get(params, "messages") {
+    None | Some(base_codec::Json::Null) => []
+    Some(base_codec::Json::Arr(items)) => items
+    _ => return Err(task_err("invalid_params", "messages must be an array"))
+  }
+  if arr.length() > PUT_LIMIT {
+    return Err(task_err("invalid_params", "messages exceeds limit of 100"))
+  }
+  let out : Array[PutMessageInput] = []
+  for item in arr {
+    let mut has_files = false
+    match base_codec::json_get(item, "files") {
+      None | Some(base_codec::Json::Null) => ()
+      Some(base_codec::Json::Arr(files)) => {
+        has_files = files.length()>0
+        for f in files {
+          if jget_nonneg_int64(f,"size") is None || jget_nonneg_int64(f,"index") is None || jget_str(f,"name") is None { return Err(task_err("invalid_params","invalid file")) }
+        }
+      }
+      _ => return Err(task_err("invalid_params", "invalid files"))
+    }
+    let hseq = match jget_int64(item, "seq") {
+      Some(n) if n > 0L => n
+      _ => return Err(task_err("invalid_params", "message seq must be a positive integer"))
+    }
+    let text = match jget_str(item, "text") {
+      Some(s) => s
+      None => return Err(task_err("invalid_params", "message text must be a string"))
+    }
+    if utf8_char_count(text) > MAX_TASK_TEXT_CHARS {
+      return Err(task_err("invalid_params", "message text too long"))
+    }
+    let ts = match jget_str(item, "ts") {
+      Some(s) if s != "" => s
+      _ => hseq.to_string() + ".000000"
+    }
+    let mut author_kind = match jget_str(item, "author_kind") {
+      Some(s) if s != "" => s
+      _ => "person"
+    }
+    let mut author = "host"
+    let mut author_session : Option[String] = None
+    match base_codec::json_get(item, "author") {
+      Some(base_codec::Json::Str(s)) if s != "" => author = s
+      Some(base_codec::Json::Obj(_)) => {
+        let a_obj = base_codec::json_get(item, "author").unwrap_or(base_codec::json_null())
+        match jget_str(a_obj, "kind") {
+          Some(k) if k != "" => author_kind = k
+          _ => ()
+        }
+        let email = jget_trimmed_str(a_obj, "email")
+        let id = jget_trimmed_str(a_obj, "id")
+        if email != "" {
+          author = email
+        } else if id != "" {
+          author = id
+        }
+        author_session = match jget_str(a_obj, "session") {
+          Some(s) if s != "" => Some(s)
+          _ => None
+        }
+      }
+      _ => ()
+    }
+    let at = jget_int64(item, "at").unwrap_or(now)
+    let declared = jget_str(item, "declared")
+    let milestones = jget_str_array(item, "milestones").unwrap_or([])
+    let visible_to_slots = jget_str_array(item, "visible_to_slots")
+    let deliver_to_slots = jget_str_array(item, "deliver_to_slots")
+    out.push(PutMessageInput::{ raw:item,has_files,
+      host_seq: hseq,
+      ts,
+      author_kind,
+      author,
+      author_session,
+      text,
+      at,
+      declared,
+      milestones,
+      visible_to_slots,
+      deliver_to_slots,
+    })
+  }
+  let mut i = 1
+  while i < out.length() {
+    let cur = out[i]
+    let mut j = i
+    while j > 0 && out[j - 1].host_seq > cur.host_seq {
+      out[j] = out[j - 1]
+      j = j - 1
+    }
+    out[j] = cur
+    i = i + 1
+  }
+  Ok(out)
+}
+
+fn str_list_contains(xs : Array[String], target : String) -> Bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+/// `task.put`: accepts host messages and answered watermarks in one atomic SQLite transaction.
+/// - Unknown task -> `{ unknown: true, gone: true }`; left / all-stopped -> `{ gone: true }`.
+/// - Persists messages into `entries` (skipping queue wakeup when `seq <= answered`).
+/// - Respects per-slot `answered_by_slot` without clobbering unadvanced slots with global `answered`.
+/// - Intersects `deliver_to_slots ∩ visible_to_slots` before capacity check & enqueue.
+/// - Acknowledge the page only after every message is durable.
+pub fn TaskEngine::task_put(
+  self : TaskEngine,
+  peer : String,
+  params : base_codec::Json,
+  defer_turns : Bool = false,
+  arrival : Option[Arrival] = None,
+  attachments : Option[String] = None,
+  fallback : String = "",
+) -> Result[base_codec::Json, TaskError] {
+  let task = jget_trimmed_str(params, "task")
+  if task == "" {
+    return Err(task_err("invalid_params", "task is required"))
+  }
+  let req_through = match base_codec::json_get(params, "through") {
+    None | Some(base_codec::Json::Null) => 0L
+    _ =>
+    match jget_nonneg_int64(params, "through") {
+      Some(n) => n
+      None => return Err(task_err("invalid_params", "through must be a non-negative integer"))
+    }
+  }
+  let scalar_answered = match base_codec::json_get(params, "answered") {
+    None | Some(base_codec::Json::Null) => None
+    _ =>
+    match jget_nonneg_int64(params, "answered") {
+      Some(n) => Some(n)
+      None => return Err(task_err("invalid_params", "answered must be a non-negative integer"))
+    }
+  }
+  let answered_by_slot : Array[(String, Int64)] = []
+  let mut has_answered_by_slot = false
+  match base_codec::json_get(params, "answered_by_slot") {
+    None | Some(base_codec::Json::Null) => ()
+    Some(base_codec::Json::Obj(fields)) => {
+      has_answered_by_slot = fields.length() > 0
+      for pair in fields {
+        let (sl, jv) = pair
+        match jv {
+          base_codec::Json::Num(d, _) => {
+            let n = d.to_int64()
+            if n < 0L || n.to_double() != d {
+              return Err(task_err("invalid_params", "answered_by_slot values must be non-negative integers"))
+            }
+            answered_by_slot.push((sl, n))
+          }
+          _ => return Err(task_err("invalid_params", "answered_by_slot values must be non-negative integers"))
+        }
+      }
+    }
+    _ => return Err(task_err("invalid_params", "answered_by_slot must be an object"))
+  }
+  let auto_run_opt = jget_bool(params, "auto_run")
+  let auto_run_meta = auto_run_opt.unwrap_or(true)
+  let inline_drain = !defer_turns && auto_run_opt == Some(true)
+  let now = (self.clock)()
+  let msgs = parse_put_messages(params, now)?
+  let accepted : Array[base_codec::Json] = []
+  let committed : Array[base_codec::Json] = []
+  let (call_through, sessions_to_run, is_unknown, is_gone, present_slots) = self.db.tx_task(
+    fn(d : sql_db::Db) -> Result[(Int64, Array[String], Bool, Bool, Array[(String, String)]), TaskError] {
+      let (thread_id, old_through, old_answered) = match find_task_thread(d, peer, task)? {
+        Some(row) => row
+        None => return Ok((0L, [], true, true, []))
+      }
+      confirm_claims(d, thread_id, params, accepted)?
+      let slots = load_task_slots(d, thread_id)?
+
+      // 1. Apply answered watermarks: when `answered_by_slot` is present, each slot advances
+      //    strictly by its own watermark so global `answered` never clobbers a lagging slot.
+      let mut new_task_answered = old_answered
+      match scalar_answered {
+        Some(a) => {
+          if a > new_task_answered {
+            new_task_answered = a
+          }
+          if !has_answered_by_slot {
+            for sl in slots {
+              if a > sl.answered_host_seq {
+                sl.answered_host_seq = a
+              }
+            }
+          }
+        }
+        None => ()
+      }
+      for pair in answered_by_slot {
+        let (sl_name, a) = pair
+        for sl in slots {
+          if sl.slot == sl_name && a > sl.answered_host_seq {
+            sl.answered_host_seq = a
+          }
+        }
+      }
+      for sl in slots {
+        match d.run_args(
+          "UPDATE task_session_slots SET answered = ? WHERE thread = ? AND slot = ?",
+          [
+            sql_db::SqlArg::I64(sl.answered_host_seq),
+            sql_db::SqlArg::I64(thread_id),
+            sql_db::SqlArg::Str(sl.slot),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+        if sl.answered_host_seq > 0L {
+          retire_answered(d, thread_id, sl.session_key, sl.answered_host_seq, now)?
+        }
+      }
+
+      // 2. Filter to non-stopped existing slots; if none remain, report gone immediately.
+      let live_slots : Array[SlotInfo] = []
+      let present : Array[(String, String)] = []
+      for sl in slots {
+        let (ok_sess, state_s, _cnt) = pending_count_in_tx(d, sl.session_key)?
+        if ok_sess && state_s != "stopped" {
+          if sl.claim_committed {
+            live_slots.push(sl)
+            committed.push(base_codec::json_obj([("slot", base_codec::json_str(sl.slot)), ("session", base_codec::json_str(sl.session_key))]))
+          }
+          present.push((sl.slot, sl.session_key))
+        }
+      }
+      if present.length() == 0 {
+        if arrival is Some(_) { drop_arrivals(d, thread_id)? }
+        return Ok((0L, [], false, true, []))
+      }
+
+      // 3. Deliver messages in ascending host_seq order, intersecting `target ∩ visible_to_slots`
+      //    across live (non-stopped) slots only.
+      let mut db_through = old_through
+      let touched_sessions : Array[String] = []
+      let mut waiting = task_row_exists(d,"SELECT 1 FROM task_arrivals WHERE thread=? LIMIT 1",[sql_db::SqlArg::I64(thread_id)])?
+      for m in msgs {
+        match arrival {
+          Some(a) => {
+            if thread_id != a.tid || m.host_seq != a.seq || !task_row_exists(d,"SELECT 1 FROM task_arrivals WHERE thread=? AND seq=? AND message=?",[sql_db::SqlArg::I64(thread_id),sql_db::SqlArg::I64(a.seq),sql_db::SqlArg::Str(a.raw)])? { return Err(task_err("stale","arrival changed")) }
+            clear_arrivals(d,thread_id,a.seq,None,exact=true)?
+          }
+          None => if waiting || m.has_files {
+            enqueue_arrival(d,thread_id,m)?
+            waiting = true
+            if m.host_seq>db_through { db_through=m.host_seq }
+            continue
+          }
+        }
+        let targets : Array[SlotInfo] = []
+        let retry_upgrade_slots : Array[SlotInfo] = []
+        for sl in live_slots {
+          if (m.text == "" && !m.has_files && m.milestones.length() > 0) ||
+          m.author_session == Some(sl.session_key) ||
+          (m.author_session is Some(_) && present.length() == 1 && m.deliver_to_slots is None) {
+            continue
+          }
+          let visible = match m.visible_to_slots {
+            Some(vs) => str_list_contains(vs, sl.slot)
+            None => true
+          }
+          if !visible {
+            continue
+          }
+          let targeted = match m.deliver_to_slots {
+            Some(ds) => str_list_contains(ds, sl.slot)
+            None => true
+          }
+          if !targeted {
+            continue
+          }
+          if sl.answered_host_seq >= m.host_seq {
+            continue
+          }
+          if slot_already_delivered(d, thread_id, sl.slot, sl.session_key, m.host_seq)? {
+            if auto_run_meta {
+              retry_upgrade_slots.push(sl)
+            }
+            continue
+          }
+          // A slot can be replaced while the download is in progress.
+          // Retry from the cache before exposing a delivery to its new owner.
+          if attachments is Some(_) {
+            match arrival {
+              Some(a) => {
+                let mut copied = false
+                for target in a.targets { if target.0 == sl.session_key { copied=true; break } }
+                if !copied { return Err(task_err("retry_later","attachment target changed")) }
+              }
+              None => ()
+            }
+          }
+          targets.push(sl)
+        }
+        for sl in retry_upgrade_slots {
+          let mut sess_state = "idle"
+          let mut sess_phase = "idle"
+          let mut sess_tok = ""
+          let mut sess_exists = false
+          match d.each_row_args(
+            "SELECT IFNULL(ps.state, 'idle'), IFNULL(ps.turn_phase, 'idle'), IFNULL(ps.owner_token, '') FROM sessions s LEFT JOIN pion_turn_sessions ps ON ps.session_key = s.key WHERE s.key = ?",
+            [sql_db::SqlArg::Str(sl.session_key)],
+            fn(cur : sql_db::RowCursor) {
+              sess_exists = true
+              sess_state = cur.str(0)
+              sess_phase = cur.str(1)
+              sess_tok = cur.str(2)
+            },
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(task_err("storage_error", e.message))
+          }
+          if sess_exists && sess_state != "stopped" {
+            let mut row_found = false
+            let mut row_is_queued = false
+            let mut row_n = 0L
+            match d.each_row_args(
+              "SELECT d.n, m.in_flight_gen FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n LEFT JOIN pion_turn_entry_meta em ON em.thread = d.thread AND em.n = d.n LEFT JOIN pion_turn_delivery_meta m ON m.session_key = d.session AND m.thread = d.thread AND m.n = d.n WHERE d.session = ? AND d.thread = ? AND d.delivered_at IS NULL AND (em.host_seq = ? OR (e.ts IS NOT NULL AND e.ts GLOB '[0-9]*' AND CAST(e.ts AS INTEGER) = ?)) LIMIT 1",
+              [
+                sql_db::SqlArg::Str(sl.session_key),
+                sql_db::SqlArg::I64(thread_id),
+                sql_db::SqlArg::I64(m.host_seq),
+                sql_db::SqlArg::I64(m.host_seq),
+              ],
+              fn(cur : sql_db::RowCursor) {
+                row_found = true
+                row_n = cur.raw_i64(0)
+                row_is_queued = cur.opt_i64(1) is None
+              },
+            ) {
+              Ok(_) => ()
+              Err(e) => return Err(task_err("storage_error", e.message))
+            }
+            if row_found && (row_is_queued || sess_phase == "starting") {
+              match d.run_args(
+                "INSERT INTO pion_turn_delivery_meta (session_key, thread, n, in_flight_gen, auto_run) VALUES (?, ?, ?, NULL, 1) ON CONFLICT(session_key, thread, n) DO UPDATE SET auto_run = 1",
+                [
+                  sql_db::SqlArg::Str(sl.session_key),
+                  sql_db::SqlArg::I64(thread_id),
+                  sql_db::SqlArg::I64(row_n),
+                ],
+              ) {
+                Ok(_) => ()
+                Err(e) => return Err(task_err("storage_error", e.message))
+              }
+              if row_is_queued || (sess_phase == "starting" && !is_live_turn_token(sess_tok)) {
+                if !str_list_contains(touched_sessions, sl.session_key) {
+                  touched_sessions.push(sl.session_key)
+                }
+              }
+            }
+          }
+        }
+        let mut log_seq : Option[Int64] = None
+        match d.each_row_args(
+          "SELECT n FROM entries WHERE thread = ? AND ts = ?",
+          [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(m.ts)],
+          fn(cur : sql_db::RowCursor) {
+            log_seq = Some(cur.raw_i64(0))
+          },
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+        let assigned_seq = match log_seq {
+          Some(existing) => existing
+          None => {
+            let seq = next_entry_n(d, thread_id)?
+            let vis_arg = match m.visible_to_slots {
+              Some(vs) => sql_db::SqlArg::Str(encode_str_list(vs))
+              None => sql_db::SqlArg::Null
+            }
+            let del_arg = match m.deliver_to_slots {
+              Some(ds) => sql_db::SqlArg::Str(encode_str_list(ds))
+              None => sql_db::SqlArg::Null
+            }
+            let ms_arg = if m.milestones.length() > 0 {
+              sql_db::SqlArg::Str(encode_str_list(m.milestones))
+            } else {
+              sql_db::SqlArg::Null
+            }
+            match d.run_args(
+              "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'message', NULL, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?, ?)",
+              [
+                sql_db::SqlArg::I64(thread_id),
+                sql_db::SqlArg::I64(seq),
+                sql_db::SqlArg::Str(m.ts),
+                sql_db::SqlArg::Str(m.author_kind),
+                sql_db::SqlArg::Str(m.author),
+                sql_db::SqlArg::Str(m.text+fallback),
+                sql_opt_str(attachments),
+                sql_opt_str(m.declared),
+                sql_db::SqlArg::I64(m.at),
+                ms_arg,
+                del_arg,
+                vis_arg,
+              ],
+            ) {
+              Ok(_) => ()
+              Err(e) => return Err(task_err("storage_error", e.message))
+            }
+            match d.run_args(
+              "INSERT OR IGNORE INTO entry_ts_index (thread, ts, n) VALUES (?, ?, ?)",
+              [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(m.ts), sql_db::SqlArg::I64(seq)],
+            ) {
+              Ok(_) => ()
+              Err(e) => return Err(task_err("storage_error", e.message))
+            }
+            seq
+          }
+        }
+        match d.run_args(
+          "INSERT OR IGNORE INTO pion_turn_entry_meta (thread, n, host_seq, author_session) VALUES (?, ?, ?, ?)",
+          [
+            sql_db::SqlArg::I64(thread_id),
+            sql_db::SqlArg::I64(assigned_seq),
+            sql_db::SqlArg::I64(m.host_seq),
+            sql_opt_str(m.author_session),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+        let delivered_sessions : Array[String] = []
+        for sl in targets {
+          if !str_list_contains(delivered_sessions, sl.session_key) {
+            delivered_sessions.push(sl.session_key)
+            match d.run_args(
+              "INSERT OR IGNORE INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, ?, NULL)",
+              [
+                sql_db::SqlArg::I64(thread_id),
+                sql_db::SqlArg::I64(assigned_seq),
+                sql_db::SqlArg::Str(sl.session_key),
+              ],
+            ) {
+              Ok(_) => ()
+              Err(e) => return Err(task_err("storage_error", e.message))
+            }
+            match d.run_args(
+              "INSERT INTO pion_turn_delivery_meta (session_key, thread, n, in_flight_gen, auto_run) VALUES (?, ?, ?, NULL, ?) ON CONFLICT(session_key, thread, n) DO NOTHING",
+              [
+                sql_db::SqlArg::Str(sl.session_key),
+                sql_db::SqlArg::I64(thread_id),
+                sql_db::SqlArg::I64(assigned_seq),
+                sql_bool(auto_run_meta),
+              ],
+            ) {
+              Ok(_) => ()
+              Err(e) => return Err(task_err("storage_error", e.message))
+            }
+          }
+          match d.run_args(
+            "INSERT OR IGNORE INTO task_slot_deliveries (thread, seq, slot, session, delivered_at) VALUES (?, ?, ?, ?, ?)",
+            [
+              sql_db::SqlArg::I64(thread_id),
+              sql_db::SqlArg::I64(m.host_seq),
+              sql_db::SqlArg::Str(sl.slot),
+              sql_db::SqlArg::Str(sl.session_key),
+              sql_db::SqlArg::I64(now),
+            ],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(task_err("storage_error", e.message))
+          }
+          if !str_list_contains(touched_sessions, sl.session_key) {
+            touched_sessions.push(sl.session_key)
+          }
+        }
+        if m.host_seq > db_through {
+          db_through = m.host_seq
+        }
+      }
+      if !has_answered_by_slot && scalar_answered is Some(_) { clear_arrivals(d,thread_id,new_task_answered,None)? }
+      for pair in answered_by_slot { clear_arrivals(d,thread_id,pair.1,Some(pair.0))? }
+      if req_through > db_through {
+        db_through = req_through
+      }
+      // Keep durable `tasks_elsewhere.fetched` monotonic (never regresses on blocked redelivery).
+      match d.run_args(
+        "UPDATE tasks_elsewhere SET fetched = ?, answered = ? WHERE thread = ?",
+        [
+          sql_db::SqlArg::I64(db_through),
+          sql_db::SqlArg::I64(new_task_answered),
+          sql_db::SqlArg::I64(thread_id),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(task_err("storage_error", e.message))
+      }
+      Ok((db_through, touched_sessions, false, false, present))
+    },
+  )?
+  if is_unknown {
+    return Ok(base_codec::json_obj([
+      ("unknown", base_codec::json_bool(true)),
+      ("gone", base_codec::json_bool(true)),
+    ]))
+  }
+  if is_gone {
+    return Ok(base_codec::json_obj([("gone", base_codec::json_bool(true))]))
+  }
+
+  if inline_drain {
+    for skey in sessions_to_run {
+      match self.drain_session_turn_for_peer_impl(peer, task, skey, None, true) {
+        Ok(_) => ()
+        Err(e) =>
+        if e.code != "owner_held" && e.code != "session_busy" {
+          return Err(e)
+        }
+      }
+    }
+  }
+  let present_arr : Array[base_codec::Json] = []
+  for pair in present_slots {
+    present_arr.push(base_codec::json_obj([
+      ("slot", base_codec::json_str(pair.0)),
+      ("session", base_codec::json_str(pair.1)),
+    ]))
+  }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("through", base_codec::json_int64(call_through)),
+    ("confirmed_claims", base_codec::json_arr(accepted)),
+    ("committed_slots",base_codec::json_arr(committed)),
+    ("present_slots", base_codec::json_arr(present_arr)),
+    ("complete", base_codec::json_bool(true)),
+    ("blocked", base_codec::json_bool(false)),
+  ]
+  Ok(base_codec::json_obj(fields))
+}
+
+/// `task.say`: atomically validates idempotency (`task_posts`) + queue capacity, inserts message
+/// into `entries` and pending delivery into `deliveries` + `pion_turn_delivery_meta` in one tx.
+pub fn TaskEngine::task_say(
+  self : TaskEngine,
+  peer : String,
+  params : base_codec::Json,
+) -> Result[base_codec::Json, TaskError] {
+  let task = jget_trimmed_str(params, "task")
+  if task == "" {
+    return Err(task_err("invalid_params", "task is required"))
+  }
+  let text = match jget_str(params, "text") {
+    Some(s) => s
+    None => return Err(task_err("invalid_params", "text is required"))
+  }
+  if text.trim().to_string() == "" {
+    return Err(task_err("invalid_params", "text must be non-empty"))
+  }
+  if utf8_char_count(text) > MAX_TASK_TEXT_CHARS {
+    return Err(task_err("invalid_params", "text exceeds maximum length"))
+  }
+  let idem_key : Option[String] = match base_codec::json_get(params, "key") {
+    None | Some(base_codec::Json::Null) => None
+    Some(base_codec::Json::Str(s)) => {
+      let trimmed = s.trim().to_string()
+      if trimmed == "" {
+        return Err(task_err("invalid_params", "key must be non-empty"))
+      }
+      if trimmed.to_bytes().length() > MAX_TASK_KEY_BYTES {
+        return Err(task_err("invalid_params", "key exceeds 128 bytes"))
+      }
+      Some(trimmed)
+    }
+    _ => return Err(task_err("invalid_params", "key must be a string"))
+  }
+  let req_slot = match jget_str(params, "slot") {
+    Some(s) if s.trim().to_string() != "" => Some(s.trim().to_string())
+    _ => None
+  }
+  let author = match jget_str(params, "author") {
+    Some(s) if s.trim().to_string() != "" => s.trim().to_string()
+    _ => peer
+  }
+  let author_kind = match jget_str(params, "author_kind") {
+    Some(s) if s.trim().to_string() != "" => s.trim().to_string()
+    _ => "person"
+  }
+  let auto_run = jget_bool(params, "auto_run").unwrap_or(false)
+  let now = (self.clock)()
+  let cap = self.hub.max_pending()
+
+  let (seq, _is_dup, run_sessions) = self.db.tx_task(fn(d : sql_db::Db) -> Result[(Int64, Bool, Array[String]), TaskError] {
+    let thread_id = match find_task_thread(d, peer, task)? {
+      Some((tid, _, _)) => tid
+      None => return Err(task_err("unknown_task", "no Task " + task + " of this station"))
+    }
+    match idem_key {
+      Some(k) => {
+        let mut hit : Option[(Int64, String)] = None
+        match d.each_row_args(
+          "SELECT tp.n, IFNULL(e.text, '') FROM task_posts tp JOIN entries e ON e.thread = tp.thread AND e.n = tp.n WHERE tp.thread = ? AND tp.station = ? AND tp.session = 'task.say' AND tp.key = ?",
+          [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(k)],
+          fn(cur : sql_db::RowCursor) {
+            hit = Some((cur.raw_i64(0), cur.str(1)))
+          },
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(task_err("storage_error", e.message))
+        }
+        match hit {
+          Some((existing_seq, existing_text)) => {
+            if existing_text != text {
+              return Err(task_err("idempotency_conflict", "key already used with different text"))
+            }
+            let dup_skeys : Array[String] = []
+            if auto_run {
+              let slots = load_task_slots(d, thread_id)?
+              let target_slot : Option[SlotInfo] = match req_slot {
+                Some(sl_name) => {
+                  let mut found_sl : Option[SlotInfo] = None
+                  for sl in slots {
+                    if sl.slot == sl_name {
+                      found_sl = Some(sl)
+                      break
+                    }
+                  }
+                  found_sl
+                }
+                None =>
+                if slots.length() > 0 {
+                  let mut chosen = slots[0]
+                  for sl in slots {
+                    if sl.slot == "lead" {
+                      chosen = sl
+                      break
+                    }
+                  }
+                  Some(chosen)
+                } else {
+                  None
+                }
+              }
+              match target_slot {
+                Some(sl) => {
+                  let mut sess_exists = false
+                  let mut sess_state = "idle"
+                  let mut sess_phase = "idle"
+                  let mut sess_tok = ""
+                  match d.each_row_args(
+                    "SELECT IFNULL(ps.state, 'idle'), IFNULL(ps.turn_phase, 'idle'), IFNULL(ps.owner_token, '') FROM sessions s LEFT JOIN pion_turn_sessions ps ON ps.session_key = s.key WHERE s.key = ?",
+                    [sql_db::SqlArg::Str(sl.session_key)],
+                    fn(cur : sql_db::RowCursor) {
+                      sess_exists = true
+                      sess_state = cur.str(0)
+                      sess_phase = cur.str(1)
+                      sess_tok = cur.str(2)
+                    },
+                  ) {
+                    Ok(_) => ()
+                    Err(e) => return Err(task_err("storage_error", e.message))
+                  }
+                  if sess_exists && sess_state != "stopped" {
+                    let mut row_found = false
+                    let mut row_is_queued = false
+                    match d.each_row_args(
+                      "SELECT m.in_flight_gen FROM deliveries d LEFT JOIN pion_turn_delivery_meta m ON m.session_key = d.session AND m.thread = d.thread AND m.n = d.n WHERE d.session = ? AND d.thread = ? AND d.n = ? AND d.delivered_at IS NULL LIMIT 1",
+                      [
+                        sql_db::SqlArg::Str(sl.session_key),
+                        sql_db::SqlArg::I64(thread_id),
+                        sql_db::SqlArg::I64(existing_seq),
+                      ],
+                      fn(cur : sql_db::RowCursor) {
+                        row_found = true
+                        row_is_queued = cur.opt_i64(0) is None
+                      },
+                    ) {
+                      Ok(_) => ()
+                      Err(e) => return Err(task_err("storage_error", e.message))
+                    }
+                    if row_found && (row_is_queued || sess_phase == "starting") {
+                      match d.run_args(
+                        "INSERT INTO pion_turn_delivery_meta (session_key, thread, n, in_flight_gen, auto_run) VALUES (?, ?, ?, NULL, 1) ON CONFLICT(session_key, thread, n) DO UPDATE SET auto_run = 1",
+                        [
+                          sql_db::SqlArg::Str(sl.session_key),
+                          sql_db::SqlArg::I64(thread_id),
+                          sql_db::SqlArg::I64(existing_seq),
+                        ],
+                      ) {
+                        Ok(_) => ()
+                        Err(e) => return Err(task_err("storage_error", e.message))
+                      }
+                      if row_is_queued || (sess_phase == "starting" && !is_live_turn_token(sess_tok)) {
+                        dup_skeys.push(sl.session_key)
+                      }
+                    }
+                  }
+                }
+                None => ()
+              }
+            }
+            return Ok((existing_seq, true, dup_skeys))
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
+
+    let slots = load_task_slots(d, thread_id)?
+    let targets : Array[SlotInfo] = []
+    match req_slot {
+      Some(sl_name) => {
+        for sl in slots {
+          if sl.slot == sl_name {
+            targets.push(sl)
+          }
+        }
+        if targets.length() == 0 {
+          return Err(task_err("unknown_slot", "unknown slot: " + sl_name))
+        }
+      }
+      None =>
+      if slots.length() > 0 {
+        let mut chosen = slots[0]
+        for sl in slots {
+          if sl.slot == "lead" {
+            chosen = sl
+            break
+          }
+        }
+        targets.push(chosen)
+      }
+    }
+    for sl in targets {
+      let (ok_sess, state_s, cnt) = pending_count_in_tx(d, sl.session_key)?
+      if !ok_sess {
+        return Err(task_err("unknown_session", "missing session: " + sl.session_key))
+      }
+      if state_s == "stopped" {
+        return Err(task_err("session_stopped", "session is stopped"))
+      }
+      if cnt >= cap {
+        return Err(task_err("queue_full", "session pending queue is full"))
+      }
+    }
+
+    let assigned_seq = next_entry_n(d, thread_id)?
+    match d.run_args(
+      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'message', NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(assigned_seq),
+        sql_db::SqlArg::Str(author_kind),
+        sql_db::SqlArg::Str(author),
+        sql_db::SqlArg::Str(text),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(task_err("storage_error", e.message))
+    }
+    match idem_key {
+      Some(k) =>
+      match d.run_args(
+        "INSERT OR IGNORE INTO task_posts (thread, station, session, key, n) VALUES (?, ?, 'task.say', ?, ?)",
+        [
+          sql_db::SqlArg::I64(thread_id),
+          sql_db::SqlArg::Str(peer),
+          sql_db::SqlArg::Str(k),
+          sql_db::SqlArg::I64(assigned_seq),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(task_err("storage_error", e.message))
+      }
+      None => ()
+    }
+    let skeys : Array[String] = []
+    for sl in targets {
+      match d.run_args(
+        "INSERT OR IGNORE INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, ?, NULL)",
+        [
+          sql_db::SqlArg::I64(thread_id),
+          sql_db::SqlArg::I64(assigned_seq),
+          sql_db::SqlArg::Str(sl.session_key),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(task_err("storage_error", e.message))
+      }
+      match d.run_args(
+        "INSERT INTO pion_turn_delivery_meta (session_key, thread, n, in_flight_gen, auto_run) VALUES (?, ?, ?, NULL, ?) ON CONFLICT(session_key, thread, n) DO UPDATE SET in_flight_gen = NULL, auto_run = excluded.auto_run",
+        [
+          sql_db::SqlArg::Str(sl.session_key),
+          sql_db::SqlArg::I64(thread_id),
+          sql_db::SqlArg::I64(assigned_seq),
+          sql_bool(auto_run),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(task_err("storage_error", e.message))
+      }
+      skeys.push(sl.session_key)
+    }
+    Ok((assigned_seq, false, skeys))
+  })?
+
+  if auto_run {
+    for skey in run_sessions {
+      match self.drain_session_turn_for_peer_impl(peer, task, skey, None, true) {
+        Ok(_) => ()
+        Err(e) =>
+        if e.code != "owner_held" && e.code != "session_busy" {
+          return Err(e)
+        }
+      }
+    }
+  }
+  Ok(base_codec::json_obj([("seq", base_codec::json_int64(seq))]))
+}
+
+fn TaskEngine::commit_assistant_reply(
+  self : TaskEngine,
+  req : TurnRequest,
+  text : String,
+  declared : Option[String],
+  milestones : Array[String],
+  remote_seq : Option[Int64] = None,
+  attachments : Option[String] = None,
+  answered : Option[Int64] = None,
+) -> Result[(Int64, String), String] {
+  let now = (self.clock)()
+  self.db.tx(fn(d : sql_db::Db) -> Result[(Int64, String), String] {
+    let mut active = false
+    match d.each_row_args(
+      "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ?",
+      [sql_db::SqlArg::Str(req.session_key)],
+      fn(cur : sql_db::RowCursor) {
+        if cur.str(0) == "running" && cur.raw_i64(1) == req.generation {
+          active = true
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    if !active {
+      return Err("stale generation")
+    }
+    match d.run_args(
+      "UPDATE pion_turn_sessions SET turn_phase = 'running', updated_at = ? WHERE session_key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(req.session_key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    let thread_id = if req.peer == "" {
+      match find_local_ember_thread(d, req.task) {
+        Ok((tid, _, _)) => tid
+        Err(_) => return Err("unknown task")
+      }
+    } else {
+      match find_task_thread(d, req.peer, req.task) {
+        Ok(Some((tid, _, _))) => tid
+        Ok(None) => return Err("unknown task")
+        Err(e) => return Err(e.message)
+      }
+    }
+    let seq = match next_entry_n(d, thread_id) {
+      Ok(n) => n
+      Err(e) => return Err(e.message)
+    }
+    let ts = match remote_seq {
+      Some(n) => n.to_string() + ".000000"
+      None =>
+      if req.peer == "" {
+        match next_unique_entry_ts(d, thread_id, now) {
+          Ok(v) => v
+          Err(e) => return Err(e.message)
+        }
+      } else {
+        "reply:" + seq.to_string()
+      }
+    }
+    match answered {
+      Some(n) => {
+        match d.run_args("UPDATE task_session_slots SET answered=MAX(answered,?) WHERE thread=? AND session=?", [sql_db::SqlArg::I64(n), sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(req.session_key)]) {
+          Err(e) => return Err(e.message)
+          Ok(_) => ()
+        }
+        match clear_arrivals(d,thread_id,n,Some(req.slot)) {
+          Err(e) => return Err(e.message)
+          Ok(_) => ()
+        }
+        mark_inflight_deliveries_done(d, req.session_key, Some(req.generation), now)?
+      }
+      None => ()
+    }
+    // Salix can echo the message in task.put before delivering the ACK.
+    if remote_seq is Some(_) {
+      match task_row_exists(d, "SELECT 1 FROM entries WHERE thread=? AND ts=?", [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts)]) {
+        Ok(true) => {
+          match d.run_args(
+            "INSERT INTO pion_turn_entry_meta(thread,n,host_seq,author_session) SELECT thread,n,?,? FROM entries WHERE thread=? AND ts=? ON CONFLICT(thread,n) DO UPDATE SET author_session=excluded.author_session",
+            [sql_opt_i64(remote_seq), sql_db::SqlArg::Str(req.session_key), sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts)],
+          ) {
+            Err(e) => return Err(e.message)
+            Ok(_) => return Ok((seq, ts))
+          }
+        }
+        Err(e) => return Err(e.message)
+        _ => ()
+      }
+    }
+    let ms_arg = if milestones.length() > 0 {
+      sql_db::SqlArg::Str(encode_str_list(milestones))
+    } else {
+      sql_db::SqlArg::Null
+    }
+    match d.run_args(
+      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'message', NULL, ?, 'agent', ?, ?, ?, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(seq),
+        sql_db::SqlArg::Str(ts),
+        sql_db::SqlArg::Str(if remote_seq is Some(_) || req.peer == "" { req.session_key } else { req.slot }),
+        sql_db::SqlArg::Str(text),
+        sql_opt_str(attachments),
+        sql_opt_str(declared),
+        sql_db::SqlArg::I64(now),
+        ms_arg,
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO entry_ts_index (thread, ts, n) VALUES (?, ?, ?)",
+      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts), sql_db::SqlArg::I64(seq)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "INSERT INTO pion_turn_entry_meta (thread, n, host_seq, author_session) VALUES (?, ?, NULL, ?)",
+      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(seq), sql_db::SqlArg::Str(req.session_key)],
+    ) {
+      Ok(_) => Ok((seq, ts))
+      Err(e) => Err(e.message)
+    }
+  })
+}
+
+fn TaskEngine::commit_milestone(self : TaskEngine, req : TurnRequest, milestone : String) -> Result[Unit, String] {
+  let now = (self.clock)()
+  self.db.tx(fn(d : sql_db::Db) -> Result[Unit, String] {
+    let mut active = false
+    match d.each_row_args(
+      "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ?",
+      [sql_db::SqlArg::Str(req.session_key)],
+      fn(cur : sql_db::RowCursor) {
+        if cur.str(0) == "running" && cur.raw_i64(1) == req.generation {
+          active = true
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    if !active {
+      return Err("stale generation")
+    }
+    match d.run_args(
+      "UPDATE pion_turn_sessions SET turn_phase = 'running', updated_at = ? WHERE session_key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(req.session_key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    let thread_id = match find_task_thread(d, req.peer, req.task) {
+      Ok(Some((tid, _, _))) => tid
+      Ok(None) => return Err("unknown task")
+      Err(e) => return Err(e.message)
+    }
+    let seq = match next_entry_n(d, thread_id) {
+      Ok(n) => n
+      Err(e) => return Err(e.message)
+    }
+    let ts = "milestone:" + seq.to_string()
+    match d.run_args(
+      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'milestone', NULL, ?, 'agent', ?, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(seq),
+        sql_db::SqlArg::Str(ts),
+        sql_db::SqlArg::Str(req.slot),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::Str(encode_str_list([milestone])),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO entry_ts_index (thread, ts, n) VALUES (?, ?, ?)",
+      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::Str(ts), sql_db::SqlArg::I64(seq)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "INSERT INTO pion_turn_entry_meta (thread, n, host_seq, author_session) VALUES (?, ?, NULL, ?)",
+      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(seq), sql_db::SqlArg::Str(req.session_key)],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+  })
+}
+
+/// Drains pending work for `session_key` (verifying `session_key` belongs to `task`),
+/// and automatically continues serially while at least one queued pending row has `auto_run = 1`
+/// (stopping immediately on `CannotStart`, `Cancelled`, or `TimedOut`).
+fn TaskEngine::drain_session_turn_for_peer_impl(
+  self : TaskEngine,
+  peer : String,
+  task : String,
+  session_key : String,
+  timeout_ms : Option[Int64],
+  first_hop_require_auto_run : Bool,
+) -> Result[Option[TurnExecOutcome], TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  let mut bound : Option[(String, String)] = None
+  match self.db.db().each_row_args(
+    "SELECT IFNULL(ps.peer, te.station), IFNULL(ps.task, te.task) FROM sessions s LEFT JOIN pion_turn_sessions ps ON ps.session_key = s.key LEFT JOIN task_session_slots ts ON ts.session = s.key LEFT JOIN tasks_elsewhere te ON te.thread = ts.thread WHERE s.key = ? AND (ps.session_key IS NOT NULL OR te.thread IS NOT NULL) LIMIT 1",
+    [sql_db::SqlArg::Str(session_key)],
+    fn(cur : sql_db::RowCursor) {
+      bound = Some((cur.str(0), cur.str(1)))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  match bound {
+    None => return Err(task_err("unknown_session", "unknown session: " + session_key))
+    Some((b_peer, b_task)) => {
+      if b_task != task || (peer != "" && b_peer != peer) {
+        return Err(task_err("session_task_mismatch", "session is not bound to task " + task))
+      }
+    }
+  }
+  let mut last_outcome : Option[TurnExecOutcome] = None
+  let mut hops = 0
+  let max_hops = 64
+  while hops < max_hops {
+    hops = hops + 1
+    let require_auto = if hops == 1 { first_hop_require_auto_run } else { true }
+    let res = self.hub.run_next_turn(
+      session_key,
+      timeout_ms,
+      fn(req : TurnRequest, text : String, declared : Option[String], milestones : Array[String]) -> Result[Int64, String] {
+        match self.commit_assistant_reply(req, text, declared, milestones) {
+          Ok((n, _)) => Ok(n)
+          Err(e) => Err(e)
+        }
+      },
+      fn(req : TurnRequest, milestone : String) -> Result[Unit, String] {
+        self.commit_milestone(req, milestone)
+      },
+      require_auto_run=require_auto,
+    )
+    match res {
+      Err(e) =>
+      if e == "owner_held" || e == "session_busy" || e == "session_stopped" || e == "unknown_session" {
+        return Err(task_err(e, e))
+      } else {
+        return Err(task_err("storage_error", e))
+      }
+      Ok(None) => return Ok(last_outcome)
+      Ok(Some(out)) => {
+        last_outcome = Some(out)
+        match out {
+          TurnExecOutcome::CannotStart(_) | TurnExecOutcome::Cancelled | TurnExecOutcome::TimedOut => return Ok(last_outcome)
+          _ => ()
+        }
+        match self.hub.should_auto_continue(session_key) {
+          Ok(true) => continue
+          Ok(false) => return Ok(last_outcome)
+          Err(e) => return Err(task_err("storage_error", e))
+        }
+      }
+    }
+  }
+  Ok(last_outcome)
+}
+
+pub fn TaskEngine::drain_session_turn_for_peer(
+  self : TaskEngine,
+  peer : String,
+  task : String,
+  session_key : String,
+  timeout_ms : Option[Int64],
+) -> Result[Option[TurnExecOutcome], TaskError] {
+  self.drain_session_turn_for_peer_impl(peer, task, session_key, timeout_ms, false)
+}
+
+pub fn TaskEngine::drain_session_turn(
+  self : TaskEngine,
+  task : String,
+  session_key : String,
+  timeout_ms : Option[Int64],
+) -> Result[Option[TurnExecOutcome], TaskError] {
+  self.drain_session_turn_for_peer("", task, session_key, timeout_ms)
+}
+
+/// Read-only query returning `(peer, task, session_key)` for all non-stopped sessions
+/// that have at least one queued pending row with `auto_run = 1` ready to drain.
+pub fn TaskEngine::sessions_pending_auto_run(
+  self : TaskEngine,
+) -> Result[Array[(String, String, String)], TaskError] {
+  if self.db.is_closed() {
+    return Err(task_err("closed", "task engine is closed"))
+  }
+  let out : Array[(String, String, String)] = []
+  match self.db.db().each_row_args(
+    "SELECT DISTINCT CASE WHEN te.thread IS NOT NULL THEN IFNULL(ps.peer, te.station) ELSE '' END, CASE WHEN te.thread IS NOT NULL THEN IFNULL(ps.task, te.task) ELSE (t.channel || '/' || t.thread_ts) END, d.session FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n JOIN threads t ON t.id = d.thread LEFT JOIN tasks_elsewhere te ON te.thread = d.thread JOIN sessions s ON s.key = d.session LEFT JOIN pion_turn_sessions ps ON ps.session_key = d.session LEFT JOIN pion_turn_delivery_meta m ON m.session_key = d.session AND m.thread = d.thread AND m.n = d.n WHERE d.delivered_at IS NULL AND IFNULL(ps.state, 'idle') != 'stopped' AND m.in_flight_gen IS NULL AND IFNULL(m.auto_run, 1) = 1 AND (te.thread IS NOT NULL OR t.surface = 'ember') ORDER BY d.session ASC",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      out.push((cur.str(0), cur.str(1), cur.str(2)))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(task_err("storage_error", e.message))
+  }
+}
+
+fn gone_status_json() -> base_codec::Json {
+  base_codec::json_obj([
+    ("state", base_codec::json_str("gone")),
+    ("pending", base_codec::json_int(0)),
+    ("for_ms", base_codec::json_null()),
+    ("last_failure", base_codec::json_null()),
+    ("last_turn_outcome", base_codec::json_null()),
+    ("slots", base_codec::json_arr([])),
+  ])
+}
+
+/// `task.status`: returns aggregated status and per-slot array `slots: [...]` for `(peer, task)`.
+/// Unknown or left/all-stopped tasks return `{ state: "gone", pending: 0, for_ms: null, last_failure: null, ... }`.
+pub fn TaskEngine::task_status(
+  self : TaskEngine,
+  peer : String,
+  params : base_codec::Json,
+) -> Result[base_codec::Json, TaskError] {
+  let task = jget_trimmed_str(params, "task")
+  if task == "" {
+    return Err(task_err("invalid_params", "task is required"))
+  }
+  let d = self.db.db()
+  let (thread_id, host_through) = match find_task_thread(d, peer, task)? {
+    Some((tid, fetched, _)) => (tid, fetched)
+    None => return Ok(gone_status_json())
+  }
+  let slots = load_task_slots(d, thread_id)?
+  if slots.length() == 0 {
+    return Ok(gone_status_json())
+  }
+  let all = jget_bool(params, "all").unwrap_or(false)
+  let asked_slot = jget_trimmed_str(params, "slot")
+  let asked_session = jget_trimmed_str(params, "session")
+
+  let slot_arr : Array[base_codec::Json] = []
+  let mut best_state = SessionState::Idle
+  let mut total_pending = 0
+  let mut agg_for_ms : Option[Int64] = None
+  let mut agg_failure : Option[String] = None
+  let mut agg_outcome : Option[String] = None
+  let mut has_any = false
+  let mut all_stopped_or_gone = true
+  for sl in slots {
+    if !all && asked_slot == "" && asked_session == "" && slot_arr.length() > 0 { break }
+    if !all && asked_slot != "" && sl.slot != asked_slot {
+      continue
+    }
+    if !all && asked_slot == "" && asked_session != "" && sl.session_key != asked_session {
+      continue
+    }
+    let st = self.hub.status(sl.session_key)
+    let mut pending = st.pending
+    match d.each_row_args("SELECT pending_count FROM task_arrival_counts WHERE thread=? AND slot IN (?, '*')",[sql_db::SqlArg::I64(thread_id),sql_db::SqlArg::Str(sl.slot)],fn(c : sql_db::RowCursor){ pending = pending+c.raw_i64(0).to_int() }) {
+      Err(e) => return Err(task_err("storage_error",e.message))
+      Ok(_) => ()
+    }
+    slot_arr.push(base_codec::json_obj([
+      ("slot", base_codec::json_str(sl.slot)),
+      ("session", base_codec::json_str(sl.session_key)),
+      ("is_primary", base_codec::json_bool(sl.is_primary)),
+      ("state", base_codec::json_str(session_state_to_str(st.state))),
+      ("pending", base_codec::json_int(pending)),
+      ("for_ms", jopt_int64(st.for_ms)),
+      ("last_failure", jopt_str(st.last_failure)),
+      ("last_turn_outcome", jopt_str(st.last_turn_outcome)),
+    ]))
+    total_pending = total_pending + pending
+    if st.state != SessionState::Stopped && st.state != SessionState::Gone {
+      all_stopped_or_gone = false
+    }
+    if !has_any || session_state_rank(st.state) > session_state_rank(best_state) {
+      best_state = st.state
+      agg_for_ms = st.for_ms
+      has_any = true
+    }
+    if agg_failure is None && !(st.last_failure is None) {
+      agg_failure = st.last_failure
+    }
+    if agg_outcome is None && !(st.last_turn_outcome is None) {
+      agg_outcome = st.last_turn_outcome
+    }
+  }
+  if !has_any || all_stopped_or_gone {
+    return Ok(gone_status_json())
+  }
+  Ok(base_codec::json_obj([
+    ("state", base_codec::json_str(session_state_to_str(best_state))),
+    ("pending", base_codec::json_int(total_pending)),
+    ("for_ms", jopt_int64(agg_for_ms)),
+    ("last_failure", jopt_str(agg_failure)),
+    ("last_turn_outcome", jopt_str(agg_outcome)),
+    ("through", base_codec::json_int64(host_through)),
+    ("slots", base_codec::json_arr(slot_arr)),
+  ]))
+}
+
+/// `task.history`: returns `{ start, total, entries: [...], usage }` for `(peer, task)`.
+pub fn TaskEngine::task_history(
+  self : TaskEngine,
+  peer : String,
+  params : base_codec::Json,
+) -> Result[base_codec::Json, TaskError] {
+  let task = jget_trimmed_str(params, "task")
+  if task == "" {
+    return Err(task_err("invalid_params", "task is required"))
+  }
+  let d = self.db.db()
+  let thread_id = match find_task_thread(d, peer, task)? {
+    Some((tid, _, _)) => tid
+    None =>
+    return Ok(base_codec::json_obj([
+      ("start", base_codec::json_int(0)),
+      ("total", base_codec::json_int(0)),
+      ("entries", base_codec::json_arr([])),
+      ("usage", base_codec::json_null()),
+    ]))
+  }
+  let slots = load_task_slots(d, thread_id)?
+  if slots.length() == 0 {
+    return Ok(base_codec::json_obj([
+      ("start", base_codec::json_int(0)),
+      ("total", base_codec::json_int(0)),
+      ("entries", base_codec::json_arr([])),
+      ("usage", base_codec::json_null()),
+    ]))
+  }
+  let wanted_slot = jget_trimmed_str(params,"slot")
+  let wanted_session = jget_trimmed_str(params,"session")
+  let mut chosen = slots[0].session_key
+  for sl in slots {
+    if sl.slot == wanted_slot { chosen = sl.session_key; break }
+    if sl.session_key == wanted_session { chosen = sl.session_key }
+  }
+  // Native v12 stores turn summaries separately from thread input and usage.
+  let key = sql_db::SqlArg::Str(chosen)
+  let mut total = 0L
+  match d.each_row_args("SELECT COUNT(*) FROM turns WHERE session_key=?", [key],fn(c : sql_db::RowCursor) { total = c.raw_i64(0) }) {
+    Err(e) => return Err(task_err("storage_error",e.message))
+    Ok(_) => ()
+  }
+  let before = jget_nonneg_int64(params,"before").unwrap_or(total)
+  let end = if before < total { before } else { total }
+  let limit = jget_nonneg_int64(params,"limit").unwrap_or(100L)
+  let count = if limit > 200L { 200L } else if limit < 1L { 1L } else { limit }
+  let newest : Array[base_codec::Json] = []
+  let mut size = 0
+  match d.each_row_args("SELECT id,kind,started_at,ended_at,outcome,COALESCE(detail,declared,outcome,kind) FROM turns WHERE session_key=? ORDER BY started_at DESC,rowid DESC LIMIT ? OFFSET ?",[key,sql_db::SqlArg::I64(count),sql_db::SqlArg::I64(total-end)],fn(c : sql_db::RowCursor) {
+    let text = c.str(5)
+    size = size + text.length() + 256
+    if size <= 614400 {
+      newest.push(base_codec::json_obj([
+        ("id",base_codec::json_str(c.str(0))),("kind",base_codec::json_str(c.str(1))),
+        ("at",base_codec::json_int64(c.raw_i64(2))),("ended_at",jopt_int64(c.opt_i64(3))),
+        ("outcome",jopt_str(c.opt_str(4))),("text",base_codec::json_str(text)),
+      ]))
+    }
+  }) {
+    Err(e) => return Err(task_err("storage_error",e.message))
+    Ok(_) => ()
+  }
+  let page : Array[base_codec::Json] = []
+  for i in 0..<newest.length() { page.push(newest[newest.length()-1-i]) }
+  let mut usage = base_codec::json_null()
+  match d.each_row_args("SELECT COUNT(*),SUM(input),SUM(cache_read),SUM(output),MAX(model) FROM usage WHERE session=? HAVING COUNT(*)>0",[key],fn(c : sql_db::RowCursor) {
+    usage = base_codec::json_obj([
+      ("modelCalls",base_codec::json_int64(c.raw_i64(0))),("inputTokens",base_codec::json_int64(c.raw_i64(1))),
+      ("cachedTokens",base_codec::json_int64(c.raw_i64(2))),("outputTokens",base_codec::json_int64(c.raw_i64(3))),
+      ("model",jopt_str(c.opt_str(4))),
+    ])
+  }) {
+    Err(e) => return Err(task_err("storage_error",e.message))
+    Ok(_) => ()
+  }
+  Ok(base_codec::json_obj([
+    ("start",base_codec::json_int64(end-page.length().to_int64())),("total",base_codec::json_int64(total)),
+    ("entries",base_codec::json_arr(page)),("usage",usage),
+  ]))
+}
+
+/// `task.leave`: validates `"task is required"`, removes session(s) from `thread_sessions` and
+/// `task_session_slots`, stops their runtime state so subsequent `task.status` returns `{ state: "gone" }`.
+pub fn TaskEngine::task_leave(
+  self : TaskEngine,
+  peer : String,
+  params : base_codec::Json,
+  on_empty : (Int64) -> Unit = fn(_) { () },
+) -> Result[base_codec::Json, TaskError] {
+  let task = jget_trimmed_str(params, "task")
+  if task == "" {
+    return Err(task_err("invalid_params", "task is required"))
+  }
+  let target_slot = jget_trimmed_str(params, "slot")
+  let target_session = jget_trimmed_str(params, "session")
+  let claim_token = jget_trimmed_str(params, "claim_token")
+  if claim_token != "" && target_slot == "" && target_session == "" {
+    return Err(task_err("invalid_params", "slot or session is required when claim_token is set"))
+  }
+  let is_fenced = target_slot != "" || target_session != ""
+  let now = (self.clock)()
+
+  let mut kept = false
+  let mut empty_thread : Option[Int64] = None
+  let (to_cancel, removed) = self.db.tx_task(fn(d : sql_db::Db) -> Result[(Array[(String, Int64, String)], Bool), TaskError] {
+    let revoke = fn(slot : String) -> Result[Unit, TaskError] {
+      task_write(d, "INSERT OR IGNORE INTO task_revoked_claims(station,task,slot,claim_token,revoked_at) VALUES(?,?,?,?,?)", [
+        sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(task), sql_db::SqlArg::Str(slot),
+        sql_db::SqlArg::Str(claim_token), sql_db::SqlArg::I64(now),
+      ])
+    }
+    let tid = match find_task_thread(d, peer, task)? {
+      Some((id, _, _)) => id
+      None => {
+        if claim_token != "" && target_slot != "" { revoke(target_slot)? }
+        return Ok(([], false))
+      }
+    }
+    let mut matched = false
+    let slots = load_task_slots(d, tid)?
+    let leaving : Array[SlotInfo] = []
+    for sl in slots {
+      if target_slot != "" && sl.slot != target_slot { continue }
+      if target_session != "" && sl.session_key != target_session { continue }
+      matched = true
+      if claim_token != "" {
+        let args = [sql_db::SqlArg::I64(tid),sql_db::SqlArg::Str(sl.slot),sql_db::SqlArg::Str(sl.session_key),sql_db::SqlArg::Str(claim_token)]
+        let mut confirmed = false
+        let lookup = [args[0], args[1], args[2], args[3], sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(task)]
+        match d.each_row_args(
+          "SELECT claim_committed, claim_shared, " +
+          "EXISTS(SELECT 1 FROM task_session_claims WHERE thread=?1 AND slot=?2 AND session=?3 AND claim_token=?4 AND committed=1), " +
+          "EXISTS(SELECT 1 FROM task_session_claims WHERE thread=?1 AND slot=?2 AND session=?3 AND claim_token<>?4), claim_token, " +
+          "EXISTS(SELECT 1 FROM task_session_claims WHERE thread=?1 AND slot=?2 AND session=?3), " +
+          "EXISTS(SELECT 1 FROM task_revoked_claims WHERE station=?5 AND task=?6 AND slot=?2 AND claim_token=?4) " +
+          "FROM task_session_slots WHERE thread=?1 AND slot=?2 AND session=?3",
+          lookup,
+          fn(c : sql_db::RowCursor) {
+            kept = c.is_one(0) || c.is_one(1) || c.is_one(3)
+            let has_any_claims = c.is_one(5)
+            let already_revoked = c.is_one(6)
+            confirmed = c.is_one(2) || (!has_any_claims && c.is_one(0) && !c.is_one(1) && c.opt_str(4) == Some(claim_token) && !already_revoked)
+          },
+        ) {
+          Err(e) => return Err(task_err("storage_error",e.message))
+          Ok(_) => ()
+        }
+        if confirmed {
+          kept = true
+          continue
+        }
+        match d.run_args("DELETE FROM task_session_claims WHERE thread=? AND slot=? AND session=? AND claim_token=? AND committed=0",args) {
+          Err(e) => return Err(task_err("storage_error",e.message))
+          Ok(0) => kept = true
+          Ok(_) => ()
+        }
+        revoke(sl.slot)?
+        if kept {
+          task_write(d,"UPDATE task_session_slots SET claim_token=(SELECT claim_token FROM task_session_claims WHERE thread=?1 AND slot=?2 AND session=?3 ORDER BY committed DESC,rowid LIMIT 1) WHERE thread=?1 AND slot=?2 AND session=?3 AND claim_token=?4",args)?
+          continue
+        }
+      }
+      leaving.push(sl)
+    }
+    if !matched && claim_token != "" && target_slot != "" { revoke(target_slot)? }
+    let cancels : Array[(String, Int64, String)] = []
+    for sl in leaving {
+      detach_slot(d,tid,sl,now,cancels)?
+    }
+    if !is_fenced {
+      match d.run_args(
+        "DELETE FROM task_invite_decisions WHERE group_id = ? AND conversation_id = ?",
+        [sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(task)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(task_err("storage_error", e.message))
+      }
+    }
+    if leaving.length() == slots.length() {
+      drop_arrivals(d, tid)?
+      empty_thread = Some(tid)
+    }
+    Ok((cancels, leaving.length() > 0))
+  })?
+
+  // Cancel transfers only after the leave transaction commits.
+  match empty_thread {
+    Some(tid) => on_empty(tid)
+    None => ()
+  }
+  for item in to_cancel {
+    let (skey, old_gen, old_tok) = item
+    unregister_live_turn_token(old_tok)
+    (self.hub.executor.cancel)(skey, old_gen)
+  }
+  if is_fenced {
+    Ok(base_codec::json_obj([
+      ("ok", base_codec::json_bool(true)),
+      ("removed", base_codec::json_bool(removed)),
+      ("kept", base_codec::json_bool(kept)),
+    ]))
+  } else {
+    Ok(base_codec::json_obj([]))
+  }
+}
+
+/// `task.read`: cursor-paginated transcript read strictly scoped to `(peer, task)`.
+/// Unknown task returns an error containing `"no Task"`.
+pub fn TaskEngine::task_read_for_peer(
+  self : TaskEngine,
+  peer : String,
+  params : base_codec::Json,
+) -> Result[base_codec::Json, TaskError] {
+  let task = jget_trimmed_str(params, "task")
+  if task == "" {
+    return Err(task_err("invalid_params", "task is required"))
+  }
+  let after = match base_codec::json_get(params, "after") {
+    None | Some(base_codec::Json::Null) => 0L
+    _ =>
+    match jget_nonneg_int64(params, "after") {
+      Some(n) => n
+      None => return Err(task_err("invalid_params", "after must be a non-negative integer"))
+    }
+  }
+  let raw_limit = match base_codec::json_get(params, "limit") {
+    None | Some(base_codec::Json::Null) => READ_LIMIT
+    _ =>
+    match jget_int64(params, "limit") {
+      Some(n) if n > 0L => n.to_int()
+      _ => return Err(task_err("invalid_params", "limit must be a positive integer"))
+    }
+  }
+  let limit = if raw_limit > READ_LIMIT { READ_LIMIT } else { raw_limit }
+  let d = self.db.db()
+  let thread_id = match find_task_thread(d, peer, task)? {
+    Some((tid, _, _)) => tid
+    None => return Err(task_err("unknown_task", "no Task " + task + " of this station"))
+  }
+  let rows : Array[TranscriptMessage] = []
+  match d.each_row_args(
+    "SELECT e.n, IFNULL(e.ts, ''), e.author_kind, e.author, m.author_session, IFNULL(e.text, ''), e.at, e.declared, IFNULL(e.milestones, '[]'), e.visible_to_slots, e.deliver_to_slots, m.host_seq FROM entries e LEFT JOIN pion_turn_entry_meta m ON m.thread = e.thread AND m.n = e.n WHERE e.thread = ? AND e.n > ? ORDER BY e.n ASC LIMIT ?",
+    [
+      sql_db::SqlArg::I64(thread_id),
+      sql_db::SqlArg::I64(after),
+      sql_db::SqlArg::I64((limit + 1).to_int64()),
+    ],
+    fn(cur : sql_db::RowCursor) {
+      rows.push(TranscriptMessage::{
+        seq: cur.raw_i64(0),
+        ts: cur.str(1),
+        author_kind: cur.str(2),
+        author: cur.str(3),
+        author_session: cur.opt_str(4),
+        text: cur.str(5),
+        at: cur.raw_i64(6),
+        declared: cur.opt_str(7),
+        milestones: decode_str_list(cur.str(8)),
+        visible_to_slots: decode_opt_str_list(cur.opt_str(9)),
+        deliver_to_slots: decode_opt_str_list(cur.opt_str(10)),
+        idempotency_key: None,
+        host_seq: cur.opt_i64(11),
+      })
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  let has_more = rows.length() > limit
+  let take = if has_more { limit } else { rows.length() }
+  let msg_json : Array[base_codec::Json] = []
+  let mut next_after = after
+  for i in 0..<take {
+    let m = rows[i]
+    next_after = m.seq
+    msg_json.push(base_codec::json_obj([
+      ("seq", base_codec::json_int64(m.seq)),
+      ("ts", base_codec::json_str(m.ts)),
+      ("author_kind", base_codec::json_str(m.author_kind)),
+      ("author", base_codec::json_str(m.author)),
+      ("author_session", jopt_str(m.author_session)),
+      ("text", base_codec::json_str(m.text)),
+      ("at", base_codec::json_int64(m.at)),
+      ("declared", jopt_str(m.declared)),
+      ("milestones", jstr_arr(m.milestones)),
+      ("host_seq", jopt_int64(m.host_seq)),
+    ]))
+  }
+  Ok(base_codec::json_obj([
+    ("task", base_codec::json_str(task)),
+    ("messages", base_codec::json_arr(msg_json)),
+    ("has_more", base_codec::json_bool(has_more)),
+    ("next_after", base_codec::json_int64(next_after)),
+  ]))
+}
+
+pub fn TaskEngine::task_read(
+  self : TaskEngine,
+  params : base_codec::Json,
+) -> Result[base_codec::Json, TaskError] {
+  self.task_read_for_peer("salix", params)
+}
+
+/// Reads all transcript messages for `(peer, task)` directly from `entries`.
+pub fn TaskEngine::read_all_messages(
+  self : TaskEngine,
+  peer : String,
+  task : String,
+) -> Result[Array[TranscriptMessage], String] {
+  if self.db.is_closed() {
+    return Err("database is closed")
+  }
+  let thread_id = match find_task_thread(self.db.db(), peer, task) {
+    Ok(Some((tid, _, _))) => tid
+    Ok(None) => return Ok([])
+    Err(e) => return Err(e.message)
+  }
+  let out : Array[TranscriptMessage] = []
+  match self.db.db().each_row_args(
+    "SELECT e.n, IFNULL(e.ts, ''), e.author_kind, e.author, m.author_session, IFNULL(e.text, ''), e.at, e.declared, IFNULL(e.milestones, '[]'), e.visible_to_slots, e.deliver_to_slots, m.host_seq FROM entries e LEFT JOIN pion_turn_entry_meta m ON m.thread = e.thread AND m.n = e.n WHERE e.thread = ? ORDER BY e.n ASC",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(cur : sql_db::RowCursor) {
+      out.push(TranscriptMessage::{
+        seq: cur.raw_i64(0),
+        ts: cur.str(1),
+        author_kind: cur.str(2),
+        author: cur.str(3),
+        author_session: cur.opt_str(4),
+        text: cur.str(5),
+        at: cur.raw_i64(6),
+        declared: cur.opt_str(7),
+        milestones: decode_str_list(cur.str(8)),
+        visible_to_slots: decode_opt_str_list(cur.opt_str(9)),
+        deliver_to_slots: decode_opt_str_list(cur.opt_str(10)),
+        idempotency_key: None,
+        host_seq: cur.opt_i64(11),
+      })
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e.message)
+  }
+}
+
+fn detach_slot(d : sql_db::Db, tid : Int64, sl : SlotInfo, now : Int64, cancels : Array[(String,Int64,String)]) -> Result[Unit,TaskError] {
+  let slot_args = [sql_db::SqlArg::I64(tid), sql_db::SqlArg::Str(sl.slot)]
+  task_write(d, "DELETE FROM task_arrival_slots WHERE thread=? AND slot=?", slot_args)?
+  task_write(d, "DELETE FROM task_arrival_counts WHERE thread=? AND slot=?", slot_args)?
+  task_write(d,"DELETE FROM task_session_claims WHERE thread=? AND session=?",[sql_db::SqlArg::I64(tid),sql_db::SqlArg::Str(sl.session_key)])?
+  let mut was_running = false
+  let mut old_gen = 0L
+  let mut old_tok = ""
+  match d.each_row_args(
+    "SELECT state, generation, owner_token FROM pion_turn_sessions WHERE session_key = ?",
+    [sql_db::SqlArg::Str(sl.session_key)],
+    fn(cur : sql_db::RowCursor) {
+      was_running = cur.str(0) == "running"
+      old_gen = cur.raw_i64(1)
+      old_tok = cur.opt_str(2).unwrap_or("")
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  if was_running {
+    task_write(d,"UPDATE turns SET ended_at=?,outcome='aborted' WHERE id=? AND session_key=? AND ended_at IS NULL",[sql_db::SqlArg::I64(now),sql_db::SqlArg::Str(old_tok),sql_db::SqlArg::Str(sl.session_key)])?
+    cancels.push((sl.session_key, old_gen, old_tok))
+  }
+  match d.run_args(
+    "DELETE FROM thread_sessions WHERE thread = ? AND session = ?",
+    [sql_db::SqlArg::I64(tid), sql_db::SqlArg::Str(sl.session_key)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  match d.run_args(
+    "DELETE FROM task_session_slots WHERE thread = ? AND session = ?",
+    [sql_db::SqlArg::I64(tid), sql_db::SqlArg::Str(sl.session_key)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  match d.run_args(
+    "DELETE FROM deliveries WHERE thread = ? AND session = ? AND delivered_at IS NULL",
+    [sql_db::SqlArg::I64(tid), sql_db::SqlArg::Str(sl.session_key)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  match d.run_args(
+    "DELETE FROM pion_turn_delivery_meta WHERE session_key = ?",
+    [sql_db::SqlArg::Str(sl.session_key)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  match d.run_args(
+    "UPDATE pion_turn_sessions SET state = 'stopped', turn_phase = 'idle', generation = generation + 1, owner_token = NULL, state_since_ms = ?, last_turn_outcome = 'stopped', updated_at = ? WHERE session_key = ?",
+    [sql_db::SqlArg::I64(now), sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(sl.session_key)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  match d.run_args(
+    "UPDATE sessions SET running = 0, last_active_at = ? WHERE key = ?",
+    [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(sl.session_key)],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(task_err("storage_error", e.message))
+  }
+  Ok(())
+}

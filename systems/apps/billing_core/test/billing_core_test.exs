@@ -5,12 +5,17 @@ defmodule BillingCoreTest do
   use SystemsClock.Test, scope: ["Elixir.SalixStore", "Elixir.BillingCore"]
   import ExUnit.CaptureLog
 
-  alias BillingCore.{Charges, FeeControl, LLMMetering, ResourceMetering, State}
-  alias BillingCore.Metering.PricingBackfill
+  alias BillingCore.{
+    Accounts,
+    Credits,
+    FeeControl,
+    LLMMetering,
+    Repo,
+    RepoCharges,
+    ResourceMetering
+  }
 
-  unless Code.ensure_loaded?(BillingCore.Repo.Migrations.SeedJevPricing) do
-    Code.require_file("../priv/repo/migrations/20260920000002_seed_jev_pricing.exs", __DIR__)
-  end
+  alias BillingCore.Metering.PricingBackfill
 
   defmodule TypedSinkFake do
     def enqueue(rows, _opts), do: insert(rows) |> then(fn _ -> :ok end)
@@ -26,7 +31,18 @@ defmodule BillingCoreTest do
   end
 
   defmodule RaisingSink do
-    def insert(_rows), do: raise("charge sink down")
+    def insert(rows) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:billing_core, :contract_test_pid),
+        {:raising_sink, rows}
+      )
+
+      raise "charge sink down"
+    end
+  end
+
+  defmodule ErrorSink do
+    def insert(_rows), do: {:error, :clickhouse_down}
   end
 
   defmodule FakeRepo do
@@ -93,7 +109,7 @@ defmodule BillingCoreTest do
           query =~ "FROM credit_ledger" and query =~ "SELECT" ->
             %{rows: [], num_rows: 0}
 
-          query =~ "FROM pending_meter_charges" and query =~ "SELECT" ->
+          query =~ "FROM pending_meter_charges" and query =~ "RETURNING" ->
             %{rows: [], num_rows: 0}
 
           query =~ "FROM meter_pricing_catalog" ->
@@ -199,7 +215,7 @@ defmodule BillingCoreTest do
           query =~ "FROM credit_ledger" and query =~ "SELECT" ->
             %{rows: [], num_rows: 0}
 
-          query =~ "FROM pending_meter_charges" and query =~ "SELECT" ->
+          query =~ "FROM pending_meter_charges" and query =~ "RETURNING" ->
             %{
               rows: [
                 [
@@ -247,7 +263,7 @@ defmodule BillingCoreTest do
           query =~ "FROM credit_ledger" and query =~ "SELECT" ->
             %{rows: [], num_rows: 0}
 
-          query =~ "FROM pending_meter_charges" and query =~ "SELECT" ->
+          query =~ "FROM pending_meter_charges" and query =~ "RETURNING" ->
             %{
               rows: [
                 [
@@ -297,7 +313,7 @@ defmodule BillingCoreTest do
   # A pending charge of a platform Router call that records (settlement in its snapshot).
   defmodule RecordSnapshotPendingSQL do
     def query!(repo, query, params, opts \\ []) do
-      if query =~ "FROM pending_meter_charges" and query =~ "SELECT" and
+      if query =~ "FROM pending_meter_charges" and query =~ "RETURNING" and
            not (query =~ "FROM credit_ledger") do
         %{rows: [row]} = MapSnapshotPendingSQL.query!(repo, query, params, opts)
         snapshot = row |> Enum.at(6) |> Map.put("settlement", "record") |> Jason.encode!()
@@ -355,36 +371,44 @@ defmodule BillingCoreTest do
     end)
   end
 
+  setup context do
+    if context[:repo] do
+      unless SystemsRuntime.Proc.whereis(Repo), do: start_supervised!(Repo)
+      owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Repo, shared: true)
+      on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
+    end
+
+    :ok
+  end
+
   @now ~U[2026-06-17 10:00:00Z]
 
+  @tag :repo
   test "charges LLM cache/input/output components with fixed credits per USD" do
-    state =
-      State.new(
-        pricing_catalog: [
-          price(:llm, :input, "openai", "gpt-x", 2),
-          price(:llm, :output, "openai", "gpt-x", 8),
-          price(:llm, :cache_read, "openai", "gpt-x", 1),
-          price(:llm, :cache_write, "openai", "gpt-x", 4)
-        ],
-        grants: [grant("ba_1", 10_000)]
-      )
+    insert_llm_prices()
+    grant = issue_grant("ba_1", 10_000)
 
-    event =
-      meter_event(%{
-        state: state,
-        resource_kind: :llm,
-        meter_components: [
-          %{component: :input, meter_unit: :token, quantity: 100},
-          %{component: :output, meter_unit: :token, quantity: 50},
-          %{component: :cache_read, meter_unit: :token, quantity: 25},
-          %{component: :cache_write, meter_unit: :token, quantity: 10}
-        ]
-      })
+    assert {:ok, charge} =
+             RepoCharges.charge_meter_event(%{
+               repo: Repo,
+               typed_sink: false,
+               billing_account_id: "ba_1",
+               source_key: "src_1",
+               resource_kind: "llm",
+               provider: "openai",
+               sku: "gpt-x",
+               metered_at: @now,
+               meter_components: [
+                 %{component: :input, meter_unit: :token, quantity: 100},
+                 %{component: :output, meter_unit: :token, quantity: 50},
+                 %{component: :cache_read, meter_unit: :token, quantity: 25},
+                 %{component: :cache_write, meter_unit: :token, quantity: 10}
+               ]
+             })
 
-    assert {:ok, charge, next_state} = Charges.charge_meter_event(event)
     assert charge.credits_per_usd == 1_000_000
     assert charge.charged_credits == 665
-    assert remaining(next_state.grants, "ba_1") == 9_335
+    assert remaining(grant) == 9_335
 
     assert Enum.map(charge.pricing_components, & &1.component) == [
              :input,
@@ -420,21 +444,14 @@ defmodule BillingCoreTest do
     )
   end
 
+  @tag :repo
   test "LLM metering subtracts cached tokens from ordinary input and infers provider" do
-    state =
-      State.new(
-        pricing_catalog: [
-          price(:llm, :input, "openai", "gpt-x", 2),
-          price(:llm, :output, "openai", "gpt-x", 8),
-          price(:llm, :cache_read, "openai", "gpt-x", 1),
-          price(:llm, :cache_write, "openai", "gpt-x", 4)
-        ],
-        grants: [grant("ba_1", 10_000)]
-      )
+    insert_llm_prices()
+    grant = issue_grant("ba_1", 10_000)
 
-    assert {:ok, charge, state} =
+    assert {:ok, charge} =
              deliver_llm(%{
-               state: state,
+               repo: Repo,
                typed_sink: TypedSinkFake,
                billing_account_id: "ba_1",
                source_key: "llm_cache_split",
@@ -449,7 +466,7 @@ defmodule BillingCoreTest do
              })
 
     assert charge.charged_credits == 595
-    assert remaining(state.grants, "ba_1") == 9_405
+    assert remaining(grant) == 9_405
 
     assert Enum.map(charge.pricing_components, &{&1.component, &1.quantity}) == [
              {:input, 65},
@@ -461,16 +478,13 @@ defmodule BillingCoreTest do
     settle_receive({:typed_rows, [%{"provider" => "openai", "sku" => "gpt-x"}]})
   end
 
+  @tag :repo
   test "Jev usage charges input tokens at the seeded price and keeps output free" do
-    state =
-      State.new(
-        pricing_catalog: BillingCore.Repo.Migrations.SeedJevPricing.prices(),
-        grants: [Map.put(grant("ba_1", 100_000), :expires_at, ~U[2026-10-01 00:00:00Z])]
-      )
+    grant = issue_grant("ba_1", 100_000)
 
-    assert {:ok, charge, state} =
+    assert {:ok, charge} =
              deliver_llm(%{
-               state: state,
+               repo: Repo,
                typed_sink: TypedSinkFake,
                billing_account_id: "ba_1",
                source_key: "jev-input-charge",
@@ -481,7 +495,7 @@ defmodule BillingCoreTest do
              })
 
     assert charge.charged_credits == 42_000
-    assert remaining(state.grants, "ba_1") == 58_000
+    assert remaining(grant) == 58_000
     settle_receive({:typed_rows, [%{"provider" => "typesafe", "sku" => "jev-1.13.0"}]})
   end
 
@@ -489,129 +503,67 @@ defmodule BillingCoreTest do
         {"5.6-sol", "legacy_56_sol"},
         {"gpt-5.6", "official_56_alias"}
       ] do
+    @tag :repo
     test "LLM metering canonicalizes #{alias_model} to the Sol pricing SKU" do
-      state =
-        State.new(
-          pricing_catalog: [
-            price(:llm, :input, "openai", "gpt-5.6-sol", 5),
-            price(:llm, :output, "openai", "gpt-5.6-sol", 30)
-          ],
-          grants: [grant("ba_1", 10_000)]
-        )
+      issue_grant("ba_1", 10_000)
 
-      assert {:ok, charge, _state} =
+      # The migrated catalog prices `gpt-5.6-sol` from 2026-07-09.
+      assert {:ok, %{status: "charged", charged_credits: 200}} =
                deliver_llm(%{
-                 state: state,
+                 repo: Repo,
                  typed_sink: TypedSinkFake,
                  billing_account_id: "ba_1",
                  source_key: unquote(source_key),
                  model: unquote(alias_model),
-                 metered_at: @now,
+                 metered_at: ~U[2026-07-10 00:00:00Z],
                  usage: %{"prompt_tokens" => 10, "completion_tokens" => 5}
                })
 
-      assert charge.provider == "openai"
-      assert charge.sku == "gpt-5.6-sol"
-
+      assert ledger("ba_1") == [[unquote(source_key), "openai", "gpt-5.6-sol", 200]]
       settle_receive({:typed_rows, [%{"provider" => "openai", "sku" => "gpt-5.6-sol"}]})
     end
   end
 
-  test "idempotency reuses billing account and source key charge" do
-    state =
-      State.new(
-        pricing_catalog: [price(:vm, :runtime, "fly", "shared", 10)],
-        grants: [grant("ba_1", 100)]
-      )
+  @tag :repo
+  test "a charge event sink that raises keeps the committed charge" do
+    insert_price("vm", "runtime", "fly", "shared", 10)
+    grant = issue_grant("ba_1", 100, comma_owner())
 
     event =
-      meter_event(%{
-        state: state,
-        resource_kind: :vm,
-        provider: "fly",
-        sku: "shared",
-        quantity: 2
-      })
-
-    assert {:ok, charge, next_state} = Charges.charge_meter_event(event)
-    assert {:ok, retry, retry_state} = Charges.charge_meter_event(%{event | state: next_state})
-
-    assert charge.charged_credits == 20
-    assert retry.idempotent == true
-    assert remaining(retry_state.grants, "ba_1") == 80
-    assert length(retry_state.credit_ledger) == 1
-  end
-
-  test "charge path writes billing charge event when typed sink is configured" do
-    state =
-      State.new(
-        pricing_catalog: [price(:llm, :input, "openai", "gpt-x", 2)],
-        grants: [grant("ba_1", 100)]
-      )
-
-    event =
-      meter_event(%{
-        state: state,
-        resource_kind: :llm,
-        typed_sink: TypedSinkFake,
-        owner_snapshot: owner(),
-        entrypoint: "conversation_send",
-        actor_type: "user",
-        meter_components: [%{component: :input, meter_unit: :token, quantity: 10}]
-      })
-
-    assert {:ok, charge, _state} = Charges.charge_meter_event(event)
-    assert charge.charged_credits == 20
-
-    settle_receive(
-      {:typed_rows,
-       [
-         %{
-           "resource_kind" => "charge",
-           "billing_account_id" => "ba_1",
-           "source_key" => "src_1",
-           "charged_credits" => 20,
-           "entrypoint" => "conversation_send"
-         }
-       ]}
-    )
-  end
-
-  test "charge path reports typed charge event sink failures without crashing" do
-    state =
-      State.new(
-        pricing_catalog: [price(:vm, :runtime, "fly", "shared", 10)],
-        grants: [grant("ba_1", 100)]
-      )
-
-    event =
-      meter_event(%{
-        state: state,
-        resource_kind: :vm,
+      Map.merge(comma_owner(), %{
+        repo: Repo,
+        typed_sink: RaisingSink,
+        billing_account_id: "ba_1",
+        source_key: "src_1",
+        resource_kind: "vm",
         provider: "fly",
         sku: "shared",
         quantity: 1,
-        typed_sink: RaisingSink,
-        owner_snapshot: owner()
+        metered_at: @now,
+        tenant_id: "tenant_1",
+        group_id: "group_1",
+        actor_type: "system",
+        entrypoint: "cloud_vm_sweeper"
       })
 
-    assert {:error, {:charge_event_sink, {RuntimeError, "charge sink down"}}} =
-             Charges.charge_meter_event(event)
+    assert {:ok, %{id: id, status: "charged", charged_credits: 10}} =
+             RepoCharges.charge_meter_event(event)
+
+    assert_received {:raising_sink, [%{"source_key" => "src_1", "charged_credits" => 10}]}
+
+    assert {:ok, %{id: ^id, idempotent: true}} = RepoCharges.charge_meter_event(event)
+    assert ledger("ba_1") == [["src_1", "fly", "shared", 10]]
+    assert remaining(grant) == 90
   end
 
-  test "LLM metering adapter writes typed row before charging" do
-    state =
-      State.new(
-        pricing_catalog: [
-          price(:llm, :input, "openai", "gpt-x", 2),
-          price(:llm, :output, "openai", "gpt-x", 8)
-        ],
-        grants: [grant("ba_1", 1_000)]
-      )
+  @tag :repo
+  test "LLM metering adapter writes a typed row and charges" do
+    insert_llm_prices()
+    issue_grant("ba_1", 1_000, comma_owner())
 
-    assert {:ok, charge, _state} =
+    assert {:ok, charge} =
              deliver_llm(%{
-               state: state,
+               repo: Repo,
                typed_sink: TypedSinkFake,
                provider: "openai",
                model: "gpt-x",
@@ -844,13 +796,11 @@ defmodule BillingCoreTest do
 
     refute find_query(queries, "UPDATE credit_grants")
 
-    assert {ledger_insert, _params} = find_query(queries, "INSERT INTO credit_ledger")
-    assert ledger_insert =~ "'unlimited_metered'"
+    refute find_query(queries, "INSERT INTO meter_rounding_remainders")
+    assert find_query(queries, "INSERT INTO credit_ledger")
   end
 
   test "a platform Router's settlement overrides the account's entitlement for one call" do
-    start_fee_control_server()
-
     fact = %{
       repo: FakeRepo,
       sql_runner: UnlimitedSQL,
@@ -940,7 +890,8 @@ defmodule BillingCoreTest do
            "resource_kind" => "charge",
            "billing_account_id" => "ba_repo_charge",
            "source_key" => "src_repo_charge",
-           "charged_credits" => 40
+           "charged_credits" => 40,
+           "entrypoint" => "conversation_send"
          }
        ]}
     )
@@ -998,7 +949,7 @@ defmodule BillingCoreTest do
            end) == 2
   end
 
-  test "LLM metering adapter uses repo charge path when no in-memory state is supplied" do
+  test "LLM metering adapter uses the repo charge path" do
     assert {:ok, charge} =
              deliver_llm(%{
                repo: FakeRepo,
@@ -1064,7 +1015,7 @@ defmodule BillingCoreTest do
     )
   end
 
-  test "resource metering uses repo charge path when no in-memory state is supplied" do
+  test "resource metering uses the repo charge path" do
     assert {:ok, charge} =
              ResourceMetering.meter_vm_interval(%{
                repo: FakeRepo,
@@ -1082,6 +1033,74 @@ defmodule BillingCoreTest do
     assert charge.charged_credits == 40
     assert_received {:typed_rows, [%{"resource_kind" => "vm", "source_key" => "vm:req_repo"}]}
     assert_received :repo_transaction
+  end
+
+  test "resource metering still charges Postgres when analytics sink fails or raises" do
+    for {sink_mod, suffix} <- [{ErrorSink, "err"}, {RaisingSink, "raise"}] do
+      assert {:ok, vm_charge} =
+               ResourceMetering.meter_vm_interval(%{
+                 repo: FakeRepo,
+                 sql_runner: FakeSQL,
+                 typed_sink: sink_mod,
+                 source_key: "vm:ch_down_#{suffix}",
+                 provider: "sprites",
+                 sku: "cloud-vm",
+                 quantity: 20,
+                 duration_seconds: 20,
+                 metered_at: @now,
+                 owner_snapshot: owner()
+               })
+
+      assert vm_charge.charged_credits == 40
+
+      assert {:ok, storage_charge} =
+               ResourceMetering.meter_storage_sample(%{
+                 repo: FakeRepo,
+                 sql_runner: FakeSQL,
+                 typed_sink: sink_mod,
+                 source_key: "storage:ch_down_#{suffix}",
+                 provider: "r2",
+                 sku: "standard",
+                 storage_tier: "standard",
+                 quantity: 20,
+                 byte_seconds: 20,
+                 metered_at: @now,
+                 owner_snapshot: owner()
+               })
+
+      assert storage_charge.charged_credits == 40
+    end
+  end
+
+  @tag :repo
+  test "LLM metering deliver still charges when analytics sink fails or raises" do
+    insert_llm_prices()
+    grant = issue_grant("ba_1", 1_000, comma_owner())
+
+    for {sink_mod, suffix} <- [{ErrorSink, "err"}, {RaisingSink, "raise"}] do
+      assert {:ok, charge} =
+               deliver_llm(%{
+                 repo: Repo,
+                 typed_sink: sink_mod,
+                 provider: "openai",
+                 model: "gpt-x",
+                 billing_account_id: "ba_1",
+                 surface: "comma",
+                 product_owner_type: "workspace",
+                 product_owner_id: "ws_1",
+                 tenant_id: "tenant_1",
+                 group_id: "group_1",
+                 actor_type: "user",
+                 entrypoint: "conversation_send",
+                 source_key: "llm:ch_down_#{suffix}",
+                 metered_at: @now,
+                 usage: %{"prompt_tokens" => 10}
+               })
+
+      assert charge.charged_credits == 20
+    end
+
+    assert remaining(grant) == 960
   end
 
   test "repo resource metering preserves explicit quantity without duration fields" do
@@ -1112,57 +1131,28 @@ defmodule BillingCoreTest do
     )
   end
 
-  test "fee-control miss performs bounded repo balance probe when repo is supplied" do
-    state = State.new()
+  test "fee control reads the account's active grants from the supplied repo" do
+    request = %{
+      repo: FakeRepo,
+      sql_runner: FakeSQL,
+      billing_account_id: "ba_probe",
+      provider: "openai",
+      sku: "gpt-x",
+      estimated_credits: 10
+    }
 
-    assert {:ok, result, _state} =
-             FeeControl.check(state, %{
-               repo: FakeRepo,
-               sql_runner: FakeSQL,
-               billing_account_id: "ba_probe",
-               provider: "openai",
-               sku: "gpt-x",
-               estimated_credits: 10
-             })
-
+    assert {:ok, result} = FeeControl.authorize(request)
+    assert result.allowed? == true
     assert result.query_performed == true
     assert result.balance_snapshot == 1_000
-
-    queries = flush_sql_queries()
 
     assert {balance_query, ["ba_probe", _checked_at, ""]} =
-             find_query(queries, "jsonb_agg(policy_snapshot)")
+             find_query(flush_sql_queries(), "jsonb_agg(policy_snapshot)")
 
     assert balance_query =~ "FROM credit_grants"
-  end
 
-  test "fee-control force refresh probes bounded balance even on cache hit" do
-    state =
-      State.new(
-        fee_control_cache: %{
-          {"ba_probe", "openai", "gpt-x"} => %{
-            snapshot: %{balance_snapshot: 2_000},
-            cached_at_ms: 1_000
-          }
-        }
-      )
-
-    assert {:ok, result, _state} =
-             FeeControl.check(state, %{
-               repo: FakeRepo,
-               sql_runner: FakeSQL,
-               billing_account_id: "ba_probe",
-               provider: "openai",
-               sku: "gpt-x",
-               estimated_credits: 10,
-               now: 1_010,
-               force_refresh: true
-             })
-
-    assert result.cache_hit == true
-    assert result.query_performed == true
-    assert result.cache_age_ms == 10
-    assert result.balance_snapshot == 1_000
+    assert {:ok, %{allowed?: false, reason: "insufficient_credits"}} =
+             FeeControl.authorize(%{request | estimated_credits: 1_001})
   end
 
   test "repo pricing backfill scans pending rows with bounded lock" do
@@ -1177,22 +1167,24 @@ defmodule BillingCoreTest do
     assert_received :repo_transaction
     queries = flush_sql_queries()
 
-    assert {expire_query, [@now, 25]} = find_query(queries, "UPDATE pending_meter_charges")
-    assert expire_query =~ "expired_unpriced"
-    assert expire_query =~ "LIMIT $2"
-    assert expire_query =~ "FOR UPDATE SKIP LOCKED"
+    assert {waive_query, [25]} = find_query(queries, "UPDATE pending_meter_charges")
+    assert waive_query =~ "waived_missing_pricing"
+    assert waive_query =~ "pool_window_grant_pending"
+    assert waive_query =~ "LIMIT $1"
+    assert waive_query =~ "FOR UPDATE SKIP LOCKED"
 
     assert {claim_query, [@now, 25, lease_until]} =
              find_query(queries, "FROM pending_meter_charges", "RETURNING")
 
+    assert claim_query =~ "pool_window_grant_pending"
     assert claim_query =~ "LIMIT $2"
     assert claim_query =~ "FOR UPDATE SKIP LOCKED"
     assert claim_query =~ "SET next_attempt_at = $3"
     assert DateTime.diff(lease_until, @now, :second) == 300
   end
 
-  test "repo pricing backfill keeps still-unpriced pending rows" do
-    assert %{charged_count: 0, pending_count: 1} =
+  test "repo pricing backfill waives claimed rows whose pricing is missing" do
+    assert %{charged_count: 0, pending_count: 0, waived_missing_count: 1} =
              PricingBackfill.run(%{
                repo: FakeRepo,
                sql_runner: MissingPricingSQL,
@@ -1231,7 +1223,7 @@ defmodule BillingCoreTest do
   end
 
   test "a pending charge replays with the settlement it was metered with" do
-    assert %{charged_count: 1, pending_count: 0} =
+    assert %{charged_count: 1, pending_count: 0, charged: [charge]} =
              PricingBackfill.run(%{
                repo: FakeRepo,
                sql_runner: RecordSnapshotPendingSQL,
@@ -1239,216 +1231,31 @@ defmodule BillingCoreTest do
                limit: 25
              })
 
+    assert %{status: "unlimited_metered", charged_credits: 0, grace_credits: 0} = charge
+
     queries = flush_sql_queries()
-    assert {ledger_insert, _params} = find_query(queries, "INSERT INTO credit_ledger")
-    assert ledger_insert =~ "'unlimited_metered'"
+    assert find_query(queries, "INSERT INTO credit_ledger")
     refute find_query(queries, "UPDATE credit_grants")
+    refute find_query(queries, "INSERT INTO meter_rounding_remainders")
   end
 
-  test "consumes grants before balance and records grace without negative balance" do
-    state =
-      State.new(
-        pricing_catalog: [price(:storage, :byte_second, "aws", "standard", 1)],
-        grants: [grant("ba_1", 30)]
-      )
-
-    event =
-      meter_event(%{
-        state: state,
-        resource_kind: :storage,
-        provider: "aws",
-        sku: "standard",
-        quantity: 75
-      })
-
-    assert {:ok, charge, next_state} = Charges.charge_meter_event(event)
-    assert charge.grant_credits == 30
-    assert charge.grace_credits == 45
-    assert charge.status == :grace
-    assert remaining(next_state.grants, "ba_1") == 0
-  end
-
-  test "fractional low-value samples accumulate in rounding remainders" do
-    state =
-      State.new(
-        pricing_catalog: [
-          %{
-            resource_kind: :storage,
-            component: :byte_second,
-            provider: "aws",
-            sku: "standard",
-            usd_micros_per_unit: 0.25,
-            effective_at: @now
-          }
-        ],
-        grants: [grant("ba_1", 10)]
-      )
-
-    event =
-      meter_event(%{
-        state: state,
-        resource_kind: :storage,
-        provider: "aws",
-        sku: "standard",
-        quantity: 1
-      })
-
-    assert {:ok, first, state} = Charges.charge_meter_event(event)
-    assert first.charged_credits == 0
-
-    assert {:ok, second, state} =
-             Charges.charge_meter_event(%{event | state: state, source_key: "src_2"})
-
-    assert second.charged_credits == 0
-
-    assert {:ok, third, state} =
-             Charges.charge_meter_event(%{event | state: state, source_key: "src_3"})
-
-    assert third.charged_credits == 0
-
-    assert {:ok, fourth, state} =
-             Charges.charge_meter_event(%{event | state: state, source_key: "src_4"})
-
-    assert fourth.charged_credits == 1
-    assert remaining(state.grants, "ba_1") == 9
-  end
-
-  test "missing pricing enters pending and backfill charges only active pending rows" do
-    state = State.new(grants: [grant("ba_1", 100)])
-
-    event =
-      meter_event(%{
-        state: state,
-        resource_kind: :vm,
-        provider: "fly",
-        sku: "missing",
-        quantity: 3
-      })
-
-    assert {:pending, pending, state} = Charges.charge_meter_event(event)
-    assert pending.pricing_status == :missing_pricing
-
-    state = %{
-      state
-      | pricing_catalog: [price(:vm, :runtime, "fly", "missing", 7)]
-    }
-
-    assert {:ok, summary, state} =
-             PricingBackfill.run(%{state: state, now: DateTime.add(@now, 60, :second)})
-
-    assert summary.charged_count == 1
-    assert summary.expired_count == 0
-    assert remaining(state.grants, "ba_1") == 79
-    assert map_size(state.pending_meter_charges) == 0
-  end
-
-  test "shadow fee-control cache hit avoids bounded query and never blocks" do
-    state = State.new()
-
-    query_fun = fn ->
-      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), :fee_control_query)
-      %{balance_snapshot: 5}
-    end
-
-    attrs = %{
-      billing_account_id: "ba_1",
-      provider: "openai",
-      sku: "gpt-x",
-      estimated_credits: 10,
-      query_fun: query_fun,
-      now: 1000
-    }
-
-    assert {:ok, first, state} = FeeControl.check(state, attrs)
-    assert first.allowed? == true
-    assert first.would_block == true
-    assert first.query_performed == true
-    assert_received :fee_control_query
-
-    assert {:ok, second, _state} = FeeControl.check(state, %{attrs | now: 1010})
-    assert second.allowed? == true
-    assert second.cache_hit == true
-    assert second.query_performed == false
-    refute_received :fee_control_query
-  end
-
-  test "fee-control server keeps TTL cache and writes typed checks" do
-    name = :"fee_control_#{SystemsRuntime.Proc.unique_integer([:positive])}"
-    start_supervised!({BillingCore.FeeControl.Server, name: name}, id: name)
-
-    test_pid = SystemsRuntime.Proc.self()
-
-    query_fun = fn ->
-      SystemsRuntime.Proc.send(test_pid, :server_fee_control_query)
-      %{balance_snapshot: 0}
-    end
-
-    attrs = %{
-      billing_account_id: "ba_1",
-      provider: "openai",
-      sku: "gpt-x",
-      estimated_credits: 1,
-      query_fun: query_fun,
-      typed_sink: TypedSinkFake,
-      row_context: %{
-        "billing_account_id" => "ba_1",
-        "surface" => "comma",
-        "product_owner_type" => "workspace",
-        "product_owner_id" => "w_1",
-        "tenant_id" => "tenant_1",
-        "group_id" => "group_1",
-        "entrypoint" => "conversation_send",
-        "actor_type" => "user"
-      }
-    }
-
-    assert {:ok, first} = BillingCore.FeeControl.check_cached(attrs, server: name)
-    assert first.query_performed == true
-    assert_received :server_fee_control_query
-
-    settle_receive(
-      {:typed_rows,
-       [
-         %{
-           "resource_kind" => "fee_control",
-           "would_block" => true,
-           "query_performed" => true
-         }
-       ]}
-    )
-
-    assert {:ok, second} = BillingCore.FeeControl.check_cached(attrs, server: name)
-    assert second.cache_hit == true
-    assert second.query_performed == false
-    refute_received :server_fee_control_query
-
-    settle_receive(
-      {:typed_rows,
-       [
-         %{
-           "resource_kind" => "fee_control",
-           "cache_hit" => true,
-           "query_performed" => false
-         }
-       ]}
-    )
-  end
-
-  test "resource metering writes typed VM row before charging" do
-    start_fee_control_server()
-
+  @tag :repo
+  test "resource metering writes a typed VM row and charges" do
     interval_start = DateTime.from_unix!(1_780_000_000_000, :millisecond) |> DateTime.to_iso8601()
     interval_end = DateTime.from_unix!(1_780_000_005_000, :millisecond) |> DateTime.to_iso8601()
 
-    state =
-      State.new(
-        pricing_catalog: [price(:vm, :runtime, "fly", "shared", 10)],
-        grants: [grant("ba_1", 100)]
-      )
+    insert_price("vm", "runtime", "fly", "shared", 10)
 
-    assert {:ok, charge, state} =
+    grant =
+      issue_grant("ba_1", 100, %{
+        surface: "bridge",
+        product_owner_type: "organization",
+        product_owner_id: "org_1"
+      })
+
+    assert {:ok, charge} =
              ResourceMetering.meter_vm_interval(%{
-               state: state,
+               repo: Repo,
                typed_sink: TypedSinkFake,
                billing_account_id: "ba_1",
                source_key: "vm_1",
@@ -1465,11 +1272,7 @@ defmodule BillingCoreTest do
              })
 
     assert charge.charged_credits == 50
-    assert remaining(state.grants, "ba_1") == 50
-
-    settle_receive(
-      {:typed_rows, [%{"resource_kind" => "fee_control", "source_key" => "fee:vm:vm_1"}]}
-    )
+    assert remaining(grant) == 50
 
     settle_receive(
       {:typed_rows,
@@ -1487,12 +1290,11 @@ defmodule BillingCoreTest do
   end
 
   test "resource metering writes unattributed storage row without charging missing owner" do
-    state = State.new()
-
     assert {:unattributed,
-            %{"charge_status" => "unattributed", "billing_account_id" => "unattributed"}, ^state} =
+            %{"charge_status" => "unattributed", "billing_account_id" => "unattributed"}} =
              ResourceMetering.meter_storage_sample(%{
-               state: state,
+               repo: FakeRepo,
+               sql_runner: FakeSQL,
                typed_sink: TypedSinkFake,
                source_key: "storage_1",
                provider: "aws",
@@ -1502,6 +1304,8 @@ defmodule BillingCoreTest do
                prefix: "agents/a1/",
                metered_at: @now
              })
+
+    refute_received :repo_transaction
 
     settle_receive(
       {:typed_rows,
@@ -1517,16 +1321,11 @@ defmodule BillingCoreTest do
   end
 
   test "resource metering does not charge storage when tier is unknown" do
-    state =
-      State.new(
-        grants: [grant("ba_1", 100)],
-        pricing_catalog: [price(:storage, :byte_second, "aws", "unknown", 10)]
-      )
-
     assert {:pending_pricing,
-            %{"charge_status" => "pending_pricing", "billing_account_id" => "ba_1"}, ^state} =
+            %{"charge_status" => "pending_pricing", "billing_account_id" => "ba_1"}} =
              ResourceMetering.meter_storage_sample(%{
-               state: state,
+               repo: FakeRepo,
+               sql_runner: FakeSQL,
                typed_sink: TypedSinkFake,
                billing_account_id: "ba_1",
                source_key: "storage_unknown",
@@ -1538,6 +1337,8 @@ defmodule BillingCoreTest do
                metered_at: @now,
                owner_snapshot: owner()
              })
+
+    refute_received :repo_transaction
 
     settle_receive(
       {:typed_rows,
@@ -1551,32 +1352,6 @@ defmodule BillingCoreTest do
     )
   end
 
-  defp meter_event(attrs) do
-    Map.merge(
-      %{
-        billing_account_id: "ba_1",
-        source_key: "src_1",
-        provider: "openai",
-        sku: "gpt-x",
-        quantity: 1,
-        metered_at: @now
-      },
-      attrs
-    )
-  end
-
-  defp price(resource_kind, component, provider, sku, usd_micros_per_unit) do
-    %{
-      resource_kind: resource_kind,
-      component: component,
-      provider: provider,
-      sku: sku,
-      usd_micros_per_unit: usd_micros_per_unit,
-      effective_at: @now,
-      version: "#{resource_kind}:#{component}:v1"
-    }
-  end
-
   defp owner do
     %{
       "billing_account_id" => "ba_1",
@@ -1588,22 +1363,69 @@ defmodule BillingCoreTest do
     }
   end
 
-  defp grant(account_id, credits) do
-    %{
-      id: "grant_#{account_id}",
-      billing_account_id: account_id,
-      remaining_credits: credits,
-      expires_at: ~U[2026-06-18 00:00:00Z]
-    }
+  defp comma_owner do
+    %{surface: "comma", product_owner_type: "workspace", product_owner_id: "ws_1"}
   end
 
-  defp remaining(grants, account_id) do
-    grants
-    |> Enum.find(&(&1.billing_account_id == account_id))
-    |> case do
-      nil -> 0
-      grant -> Map.get(grant, :remaining_credits, 0)
+  defp insert_llm_prices do
+    for {component, rate} <- [{"input", 2}, {"output", 8}, {"cache_read", 1}, {"cache_write", 4}] do
+      insert_price("llm", component, "openai", "gpt-x", rate)
     end
+  end
+
+  defp insert_price(kind, component, provider, sku, usd_micros_per_unit) do
+    Repo.query!(
+      """
+      INSERT INTO meter_pricing_catalog
+        (id, resource_kind, provider, sku, component, meter_unit, usd_micros_per_unit,
+         effective_at, version)
+      VALUES ($1, $2, $3, $4, $5, 'unit', $6, $7, 'contract-test')
+      """,
+      [
+        Enum.join(["contract-test", kind, provider, sku, component], ":"),
+        kind,
+        provider,
+        sku,
+        component,
+        usd_micros_per_unit,
+        @now
+      ]
+    )
+  end
+
+  # The account's surface and owner are those of the usage that it pays for.
+  defp issue_grant(account_id, credits, owner \\ %{}) do
+    :ok = Accounts.ensure_account(Map.merge(owner, %{repo: Repo, billing_account_id: account_id}))
+
+    {:ok, %{id: id}} =
+      Credits.issue_grant(%{
+        repo: Repo,
+        billing_account_id: account_id,
+        credits: credits,
+        valid_from: ~U[2026-06-01 00:00:00Z],
+        expires_at: ~U[2027-01-01 00:00:00Z],
+        source_type: "manual_contract",
+        idempotency_key: "contract-test:#{account_id}"
+      })
+
+    id
+  end
+
+  defp remaining(grant_id) do
+    [[remaining]] =
+      Repo.query!("SELECT remaining_credits FROM credit_grants WHERE id = $1", [grant_id]).rows
+
+    remaining
+  end
+
+  defp ledger(account_id) do
+    Repo.query!(
+      """
+      SELECT source_key, provider, sku, charged_credits
+      FROM credit_ledger WHERE billing_account_id = $1 ORDER BY source_key
+      """,
+      [account_id]
+    ).rows
   end
 
   defp flush_sql_queries(acc \\ []) do
@@ -1636,14 +1458,6 @@ defmodule BillingCoreTest do
     Enum.find(queries, fn {query, _params} ->
       String.contains?(query, first) and (is_nil(second) or String.contains?(query, second))
     end)
-  end
-
-  defp start_fee_control_server do
-    unless SystemsRuntime.Proc.whereis(BillingCore.FeeControl.Server) do
-      start_supervised!(BillingCore.FeeControl.Server)
-    end
-
-    :ok
   end
 
   # Pricing and row-projection assertions run at the delivery boundary.

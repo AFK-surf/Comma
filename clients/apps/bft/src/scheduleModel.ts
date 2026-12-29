@@ -453,9 +453,16 @@ export function formFromChoice(choice: TimeChoice): BftAgentScheduleForm {
   }
 }
 
-/** What is missing from a choice before it can be saved, or `null`. */
+const intervalUnitMinutes: Record<BftAgentScheduleForm["interval_unit"], number> = {
+  minutes: 1,
+  hours: 60,
+  days: 1440,
+};
+
+/** What is missing or out of bounds in a choice before it can be saved, or `null`. */
 export function choiceProblem(
-  choice: TimeChoice
+  choice: TimeChoice,
+  options?: { isLoop?: boolean }
 ): "time" | "date_time" | "interval" | null {
   if (
     ["daily", "weekdays", "weekly"].includes(choice.preset) &&
@@ -467,8 +474,14 @@ export function choiceProblem(
     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(choice.date_time)
   )
     return "date_time";
-  if (choice.preset === "interval" && !/^[1-9]\d*$/.test(choice.interval_value))
-    return "interval";
+  if (choice.preset === "interval") {
+    if (!/^[1-9]\d*$/.test(choice.interval_value)) return "interval";
+    if (options?.isLoop) {
+      const minutes =
+        Number(choice.interval_value) * intervalUnitMinutes[choice.interval_unit];
+      if (minutes < 5 || minutes > 1440) return "interval";
+    }
+  }
   return null;
 }
 

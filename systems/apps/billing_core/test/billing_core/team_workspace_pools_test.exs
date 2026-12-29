@@ -707,9 +707,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
              charged_count: 0,
              pending_count: 1,
              backed_off_count: 1,
-             failed_count: 0,
-             unpriced: %{},
-             max_unpriced_attempts: 0
+             failed_count: 0
            } =
              BillingCore.Metering.PricingBackfill.run(%{
                repo: BillingCore.Repo,
@@ -1043,6 +1041,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     w_end = DateTime.add(now, 30 * 86_400, :second)
 
     on_exit(fn ->
+      cleanup_test_pricing!()
       Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, :manual)
     end)
 
@@ -1275,6 +1274,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     voice_attrs = %{
       repo: BillingCore.Repo,
       group_id: "grp_r4_1",
+      sku: "unpriced-r4-voice",
       owner_snapshot: %{
         "billing_account_id" => member_ba,
         "surface" => "comma",
@@ -1371,7 +1371,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
 
     day_366 = DateTime.add(t_v1, 366 * 86_400, :second)
 
-    assert %{charged_count: 1, expired_count: 0, pending_count: 0, failed_count: 0} =
+    assert %{charged_count: 1, pending_count: 0, failed_count: 0} =
              BillingCore.Metering.PricingBackfill.run(%{repo: BillingCore.Repo, now: day_366})
 
     assert [[120]] =
@@ -1537,7 +1537,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
       [fut_grant.id]
     )
 
-    assert %{charged_count: 1, expired_count: 0, pending_count: 0} =
+    assert %{charged_count: 1, pending_count: 0} =
              BillingCore.Metering.PricingBackfill.run(%{
                repo: BillingCore.Repo,
                now: DateTime.add(m_future_start, 366 * 86_400, :second)
@@ -1549,6 +1549,7 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
     Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, :auto)
 
     on_exit(fn ->
+      cleanup_test_pricing!()
       Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, :manual)
     end)
 
@@ -2255,6 +2256,105 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
              )
   end
 
+  test "Team Workspace and CFT admission apply the shared grant multiplier to pool and cap credits" do
+    repo = BillingCore.Repo
+    at = ~U[2026-12-30 00:00:00Z]
+    org_id = "org_discount_power"
+    org_ba = "bridge-ba-org-discount-power"
+    workspace = "ws_discount_power"
+    member_ba = TeamWorkspacePools.member_billing_account_id(workspace)
+    pool_ba = TeamWorkspacePools.pool_billing_account_id(org_id)
+
+    assert :ok =
+             Accounts.ensure_account(%{
+               repo: repo,
+               billing_account_id: org_ba,
+               surface: "bridge",
+               product_owner_type: "organization",
+               product_owner_id: org_id
+             })
+
+    assert {:ok, _} = TeamWorkspacePools.ensure_pool(org_id, org_ba, repo: repo)
+
+    set_cap = fn cap ->
+      TeamWorkspacePools.upsert_member_cap(%{
+        repo: repo,
+        member_billing_account_id: member_ba,
+        pool_billing_account_id: pool_ba,
+        org_id: org_id,
+        bft_user_id: "member",
+        comma_user_id: "comma-member",
+        workspace_id: workspace,
+        binding_id: "member-binding",
+        binding_version: 1,
+        cap_credits: cap,
+        at: at
+      })
+    end
+
+    assert {:ok, _} = set_cap.(2_000)
+
+    assert {:ok, _} =
+             Credits.issue_grant(%{
+               repo: repo,
+               billing_account_id: pool_ba,
+               credits: 800,
+               valid_from: DateTime.add(at, -60),
+               source_type: "team_workspace_pool",
+               source_id: "discount-power",
+               source_event_id: "discount-power",
+               idempotency_key: "discount-power",
+               policy_snapshot: %{
+                 "usage_credits" => %{"credit_multipliers" => %{"llm:discount-model" => "0.8"}}
+               }
+             })
+
+    authorize = fn account, estimate ->
+      FeeControl.authorize(%{
+        repo: repo,
+        billing_account_id: account,
+        resource_kind: :llm,
+        sku: "discount-model",
+        estimated_credits: estimate,
+        checked_at: at
+      })
+    end
+
+    for account <- [member_ba, org_ba] do
+      assert {:ok, %{allowed?: true, balance_snapshot: 800}} = authorize.(account, 1_000)
+
+      assert {:ok, %{allowed?: false, exhaustion_scope: :team_pool_exhausted}} =
+               authorize.(account, 1_001)
+    end
+
+    assert {:ok, _} =
+             TeamWorkspacePools.update_member_cap(org_id, "member",
+               repo: repo,
+               cap_credits: 80,
+               at: at
+             )
+
+    assert {:ok, %{allowed?: true, balance_snapshot: 80}} = authorize.(member_ba, 100)
+
+    assert {:ok, %{allowed?: false, exhaustion_scope: :team_member_cap}} =
+             authorize.(member_ba, 101)
+
+    repo.query!(
+      "UPDATE team_workspace_pools SET daily_spend_cap_credits = 80 WHERE org_id = $1",
+      [org_id]
+    )
+
+    assert {:ok, %{allowed?: true}} = authorize.(org_ba, 100)
+
+    assert {:ok,
+            %{
+              allowed?: false,
+              exhaustion_scope: :org_spend_cap_exceeded,
+              cap_remaining_credits: 80
+            }} =
+             authorize.(org_ba, 101)
+  end
+
   test "organization caps share UTC windows across the Team Workspace and its CFT Swarm" do
     repo = BillingCore.Repo
     at = ~U[2026-12-30 23:59:59Z]
@@ -2686,6 +2786,17 @@ defmodule BillingCore.TeamWorkspacePoolsTest do
       ON CONFLICT DO NOTHING
       """
     )
+  end
+
+  defp cleanup_test_pricing! do
+    BillingCore.Repo.transaction(fn ->
+      Ecto.Adapters.SQL.query!(BillingCore.Repo, "SET LOCAL session_replication_role = 'replica'")
+
+      Ecto.Adapters.SQL.query!(
+        BillingCore.Repo,
+        "DELETE FROM meter_pricing_catalog WHERE id IN ('price_test_llm', 'price_test_vm')"
+      )
+    end)
   end
 
   defp insert_window!(org_id, pool_ba, p_start, p_end) do

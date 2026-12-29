@@ -422,6 +422,21 @@ describe("a window's channel on a conversation", () => {
     expect(view.core.sentTo("chatView.removeAttachment")).toEqual([]);
   });
 
+  it("sends under the id its sender follows it by", async () => {
+    installNativeBridgeMock({ self: { role: "main-window", windowId: "win_main" } });
+    const view = scriptView((name) =>
+      name === "chatView.send" ? { revision: 2 } : null
+    );
+    const channel = open(view.core);
+    view.show({});
+    await flush();
+    void channel.send("Rain", { clientRequestId: "request-of-a-widget" });
+    await flush();
+    expect(view.core.sentTo("chatView.send")).toMatchObject([
+      { clientRequestId: "request-of-a-widget" },
+    ]);
+  });
+
   it("sends again a message the core lost as it started again, once the new core shows the view", async () => {
     installNativeBridgeMock({ self: { role: "main-window", windowId: "win_main" } });
     let lost = true;
@@ -801,5 +816,24 @@ describe("a window's channel on a conversation", () => {
       "Look at /Users/me/SiriStudy /Users/me/Other"
     );
     expect(channel.getSnapshot().draftAttachments).toEqual([]);
+  });
+
+  it("forwards hidden attachedTexts in ChatSendOptions to chatView.send", async () => {
+    const view = scriptView();
+    const channel = open(view.core);
+    view.show({});
+    await flush();
+
+    channel.send("Refresh Weather", {
+      attachedTexts: [{ source: "home_widget", text: "target_widget_id: hwg_123" }],
+    });
+    await flush();
+
+    expect(view.core.sentTo("chatView.send")).toMatchObject([
+      {
+        text: "Refresh Weather",
+        attachedTexts: [{ source: "home_widget", text: "target_widget_id: hwg_123" }],
+      },
+    ]);
   });
 });

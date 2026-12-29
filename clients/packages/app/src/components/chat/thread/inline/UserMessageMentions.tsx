@@ -13,7 +13,7 @@ import { ModelVendorIcon } from "@comma/ui/components/model-icons/ModelVendorIco
 import { resolveProviderBrandLogo } from "@comma/ui/components/provider-brand-logos";
 import type { ReactNode } from "react";
 import { skillMentionMatches } from "../../composer/mentions";
-import { toolCommand } from "../../composer/toolCommands";
+import { bubbleCommand } from "../../composer/toolCommands";
 import { useWorkspaceSkills } from "../../useWorkspaceSkills";
 
 const SlackLogo = resolveProviderBrandLogo("slack");
@@ -126,9 +126,25 @@ export function userMessageMentionNodes(
   return nodes;
 }
 
-function MentionChip({ icon, label }: { icon: ReactNode; label: string }) {
+function MentionChip({
+  icon,
+  label,
+  variant = "default",
+}: {
+  icon: ReactNode;
+  label: string;
+  variant?: "default" | "command";
+}) {
+  const isCommand = variant === "command";
   return (
-    <span className="comma-chat-user-mention">
+    <span
+      className={
+        isCommand
+          ? "comma-chat-user-mention comma-chat-user-mention--command"
+          : "comma-chat-user-mention"
+      }
+      data-variant={isCommand ? "command" : undefined}
+    >
       <span aria-hidden className="comma-chat-user-mention-icon">
         {icon}
       </span>
@@ -153,8 +169,9 @@ function SkillMention({
   const skill = skills.find(
     (entry) => entry.skill_id.toLowerCase() === skillId.toLowerCase()
   );
-  const tool = toolCommand(skill?.skill_id ?? skillId);
-  if (tool) return <MentionChip icon={tool.icon} label={tool.label} />;
+  const tool = bubbleCommand(skill?.skill_id ?? skillId);
+  if (tool)
+    return <MentionChip icon={tool.icon} label={tool.label} variant="command" />;
   if (!skill) return <span>{text}</span>;
   return <MentionChip icon={<CubeIcon className="size-4!" />} label={skill.name} />;
 }

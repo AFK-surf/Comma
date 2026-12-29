@@ -49,6 +49,7 @@ defmodule SalixStore.StillfailStations do
       field(:workspace_id, :string)
       field(:stats_epoch, :string)
       field(:stats_through, :integer)
+      field(:stats_row_count, :integer)
       field(:index_epoch, :string)
       field(:index_through, :integer)
 

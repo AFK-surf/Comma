@@ -7,6 +7,7 @@
 //   - `tmp/` (staging)
 
 import "base64"
+import "comma_app_state"
 import "comma_net"
 import "comma_protocol"
 import "crypto"
@@ -454,6 +455,201 @@ pub fn LocalFileSnapshotStore::read_entry(self : LocalFileSnapshotStore, ref_id 
     Some(t) => decode_snapshot_entry(t)
     None => None
   }
+}
+
+///|
+/// Expiration timestamp (`created_at_ms + ttl`) of a snapshot entry, or `0L` when its state is never aged out / invalid.
+pub fn lfs_expires_at(e : LocalFileSnapshotEntry) -> Int64 {
+  let ttl = lfs_ttl(e.state)
+  if ttl >= 0L { e.created_at_ms + ttl } else { 0L }
+}
+
+///|
+/// Verified local snapshot image preview payload read from disk.
+#derive(Eq)
+pub struct LocalPreviewRead {
+  pub bytes : Bytes
+  pub mime : String
+  pub expires_at_ms : Int64
+}
+
+///|
+/// Reads a local-file snapshot's image bytes strictly for inline preview (`snapshot-store.ts` `preview`):
+/// fail-closed on owner (`owner_user_id` non-empty and matching), clock (`now_ms > 0`), retention TTL,
+/// state (`!= "revoked"`), allowed image type, bounded size (`<= max_bytes`), non-blocking regular-file
+/// handle check (`ls_fs_open_check`), stable directory/file identity, and SHA-256 content digest.
+pub fn LocalFileSnapshotStore::read_preview_image(
+  self : LocalFileSnapshotStore,
+  ref_id : String,
+  owner_user_id : String,
+  now_ms : Int64,
+  max_bytes~ : Int64 = comma_app_state::attachment_max_bytes,
+) -> Result[LocalPreviewRead, String] {
+  if owner_user_id == "" {
+    return Err("owner_mismatch")
+  }
+  if now_ms <= 0L {
+    return Err("expired")
+  }
+  let e = match self.read_record_strict(ref_id) {
+    LfsRead::Valid(v, _) => v
+    LfsRead::Missing => return Err("missing")
+    LfsRead::Invalid => return Err("invalid")
+    LfsRead::Unknown => return Err("unavailable")
+  }
+  if e.state == "revoked" {
+    return Err("revoked")
+  }
+  if lfs_expired(e, now_ms) {
+    return Err("expired")
+  }
+  if e.owner_user_id != owner_user_id {
+    return Err("owner_mismatch")
+  }
+  if e.size <= 0L || e.size > max_bytes {
+    return Err("too_large")
+  }
+  let mime = comma_app_state::inline_image_type(e.display_name, e.media_type)
+  if mime == "" {
+    return Err("not_image")
+  }
+  let obj_dir_id = match self.managed_dir("objects") {
+    LfsDir::Managed(id) => id
+    LfsDir::Missing => return Err("missing")
+    _ => return Err("unavailable")
+  }
+  let obj = self.root + "/objects/" + e.object_id
+  let kind = ls_fs_kind(obj)
+  if kind == "none" {
+    return Err("missing")
+  }
+  if !kind.starts_with("file:") {
+    return Err("invalid")
+  }
+  let (okind, osize) = ls_fs_open_check(obj)
+  if okind != 1 || osize != e.size {
+    return Err("invalid")
+  }
+  let bytes = match ls_fs_read_bytes(obj) {
+    Some(b) => b
+    None => return Err("unavailable")
+  }
+  match self.managed_dir("objects", expected_id=obj_dir_id) {
+    LfsDir::Managed(_) => ()
+    _ => return Err("unavailable")
+  }
+  if ls_fs_kind(obj) != kind || bytes.length().to_int64() != e.size {
+    return Err("unavailable")
+  }
+  if bytes_to_hex(crypto::sha256(bytes)) != e.sha256 {
+    return Err("invalid")
+  }
+  Ok(LocalPreviewRead::{ bytes, mime, expires_at_ms: lfs_expires_at(e) })
+}
+
+///|
+/// Bounded write-through LRU cache for local snapshot image previews on the station worker:
+/// avoids redundant disk syscalls when a freshly captured Point-to-Ask screenshot or recently viewed
+/// local snapshot is rendered in chat, sidebar, or lightbox, while enforcing owner isolation and TTL expiry.
+pub let LOCAL_PREVIEW_CACHE_MAX_ENTRIES : Int = 16
+pub let LOCAL_PREVIEW_CACHE_MAX_BYTES : Int64 = 16777216L
+
+struct LocalPreviewEntry {
+  key : String
+  ref_id : String
+  bytes : ImmBytes
+  mime : String
+  size : Int64
+  mut expires_at_ms : Int64
+}
+
+pub struct LocalPreviewCache {
+  entries : Array[LocalPreviewEntry]
+  mut total_bytes : Int64
+}
+
+pub fn LocalPreviewCache::new() -> LocalPreviewCache {
+  LocalPreviewCache::{ entries: [], total_bytes: 0L }
+}
+
+fn local_preview_cache_key(owner_user_id : String, ref_id : String) -> String {
+  owner_user_id + "\u{0}" + ref_id
+}
+
+pub fn LocalPreviewCache::clear(self : LocalPreviewCache) -> Unit {
+  self.entries.clear()
+  self.total_bytes = 0L
+}
+
+pub fn LocalPreviewCache::invalidate(self : LocalPreviewCache, ref_id : String) -> Unit {
+  for i = self.entries.length() - 1; i >= 0; i -= 1 {
+    if self.entries[i].ref_id == ref_id {
+      self.total_bytes = self.total_bytes - self.entries[i].size
+      let _ = self.entries.remove(i)
+    }
+  }
+}
+
+pub fn LocalPreviewCache::update_expiry(self : LocalPreviewCache, ref_id : String, expires_at_ms : Int64) -> Unit {
+  if expires_at_ms <= 0L {
+    self.invalidate(ref_id)
+    return
+  }
+  for e in self.entries {
+    if e.ref_id == ref_id {
+      e.expires_at_ms = expires_at_ms
+    }
+  }
+}
+
+pub fn LocalPreviewCache::get(self : LocalPreviewCache, owner_user_id : String, ref_id : String, now_ms : Int64) -> Option[(ImmBytes, String)] {
+  if owner_user_id == "" || now_ms <= 0L {
+    return None
+  }
+  let k = local_preview_cache_key(owner_user_id, ref_id)
+  for i, e in self.entries {
+    if e.key == k {
+      if now_ms >= e.expires_at_ms {
+        self.total_bytes = self.total_bytes - e.size
+        let _ = self.entries.remove(i)
+        return None
+      }
+      if i + 1 < self.entries.length() {
+        let item = self.entries.remove(i)
+        self.entries.push(item)
+      }
+      return Some((e.bytes, e.mime))
+    }
+  }
+  None
+}
+
+pub fn LocalPreviewCache::put(
+  self : LocalPreviewCache,
+  owner_user_id : String,
+  ref_id : String,
+  bytes : ImmBytes,
+  mime : String,
+  expires_at_ms : Int64,
+) -> Unit {
+  let sz = bytes.length().to_int64()
+  if owner_user_id == "" || expires_at_ms <= 0L || sz <= 0L || sz > comma_app_state::attachment_max_bytes || sz > LOCAL_PREVIEW_CACHE_MAX_BYTES || mime == "" {
+    return
+  }
+  let k = local_preview_cache_key(owner_user_id, ref_id)
+  for i, e in self.entries {
+    if e.key == k {
+      self.total_bytes = self.total_bytes - e.size
+      let _ = self.entries.remove(i)
+      break
+    }
+  }
+  while (self.entries.length() >= LOCAL_PREVIEW_CACHE_MAX_ENTRIES || self.total_bytes + sz > LOCAL_PREVIEW_CACHE_MAX_BYTES) && self.entries.length() > 0 {
+    let old = self.entries.remove(0)
+    self.total_bytes = self.total_bytes - old.size
+  }
+  self.entries.push(LocalPreviewEntry::{ key: k, ref_id, bytes, mime, size: sz, expires_at_ms })
+  self.total_bytes = self.total_bytes + sz
 }
 
 ///|

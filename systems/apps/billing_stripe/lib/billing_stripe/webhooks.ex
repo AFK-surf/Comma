@@ -21,7 +21,7 @@ defmodule BillingStripe.Webhooks do
       Keyword.get(opts, :secret) || SystemsRuntime.get_env(:billing_stripe, :webhook_secret)
 
     with {:ok, event} <- verify(payload, signature_header, secret, opts),
-         :ok <- journal_event(event, payload),
+         :ok <- journal_event(event),
          {:ok, {result, duplicate?}} <- process_journaled(event) do
       {:ok, %{event: event, result: result, idempotent: duplicate?}}
     end
@@ -53,10 +53,9 @@ defmodule BillingStripe.Webhooks do
     end
   end
 
-  defp journal_event(%{"id" => id, "type" => type} = event, payload) do
+  defp journal_event(%{"id" => id, "type" => type} = event) do
     repo = SystemsRuntime.fetch_env!(:billing_stripe, :repo)
     sql = Ecto.Adapters.SQL
-    digest = :crypto.hash(:sha256, payload) |> Base.encode16(case: :lower)
     object = get_in(event, ["data", "object"]) || %{}
 
     sql.query!(
@@ -64,17 +63,16 @@ defmodule BillingStripe.Webhooks do
       """
       INSERT INTO billing_stripe_events (
         id,
-        payload_digest,
         event_type,
         object_id,
         object_type,
         status,
         inserted_at,
         updated_at
-      ) VALUES ($1, $2, $3, $4, $5, 'processing', now(), now())
+      ) VALUES ($1, $2, $3, $4, 'processing', now(), now())
       ON CONFLICT (id) DO NOTHING
       """,
-      [id, digest, type, object["id"], object["object"] || object["type"]]
+      [id, type, object["id"], object["object"] || object["type"]]
     )
 
     :ok

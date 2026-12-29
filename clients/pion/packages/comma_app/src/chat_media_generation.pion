@@ -1,0 +1,640 @@
+// When a conversation shows an image, a video or a sound being made, and which message's one takes the placeholder's
+// place (chatMediaGeneration.ts and useActivityFocus.ts `useDelegatedMediaGeneration`; how a kind looks is
+// `chat_media_placeholder.pion`'s).
+//
+// - Each kind is followed by itself: an image and a video made at once have a placeholder each, and a video that
+//   arrives ends the video's alone.
+// - A run starts with the first live generator of its kind and ends once every generator has delivered, or the turn
+//   settles without. What the transcript held as the run started was made before: only what comes after it lands.
+// - While nothing is made, a message that comes or grows costs nothing here: the messages are not read. While a run is
+//   on, it reads the messages after its start alone.
+
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// How long a Task that is ready may wait for the Router to wake and deliver it.
+let media_delivery_grace_ms : Double = 15000.0
+
+///|
+/// How long a Worker may take from the medium it made to a Task that is ready.
+let media_wrap_up_grace_ms : Double = 60000.0
+
+// (the generator that says no participant: the chat's own activity, a Task by its mark)
+let media_unnamed_key : String = "__primary__"
+
+// (one kind being made, from its first live generator on)
+struct MediaRun {
+  // live at the last update
+  mut active : Array[String]
+  // who has not delivered yet
+  mut owing : Array[String]
+  // of those, who makes another now while the one before has not come yet: that one settles nothing
+  mut behind : Array[String]
+  // those made in a row before any came. Each may be one more or the same one made again, which nothing says: it is not
+  // waited for, but lands if it comes
+  mut spare : Int
+  // the transcript as the run started, and the last message known to be from before it
+  before : Array[comma_app_state::Message]
+  mut tail_key : String
+  // the person's newest message since
+  mut asked_key : String
+  // a participant's key by its name: a message says who it is from by name
+  names : Map[String, String]
+  // the media counted, by message
+  counted : Map[String, Int]
+}
+
+fn MediaRun::new(active : Array[String], messages : Array[comma_app_state::Message], key_of : (comma_app_state::Message) -> String) -> MediaRun {
+  MediaRun::{
+    active,
+    owing: active.copy(),
+    behind: [],
+    spare: 0,
+    before: messages,
+    tail_key: if messages.length() > 0 { key_of(messages[messages.length() - 1]) } else { "" },
+    asked_key: "",
+    names: Map::new(),
+    counted: Map::new(),
+  }
+}
+
+// (where the messages that came after the run started begin. An older page that loads during the run goes before it, and
+// so does a transcript not loaded yet when the run started: that one's history ends with the request, or with what
+// loaded if nobody asked in it)
+fn MediaRun::first_new(self : MediaRun, messages : Array[comma_app_state::Message], key_of : (comma_app_state::Message) -> String) -> Int {
+  if self.tail_key != "" {
+    let mut i = messages.length() - 1
+    while i >= 0 {
+      if key_of(messages[i]) == self.tail_key {
+        return i + 1
+      }
+      i = i - 1
+    }
+  }
+  if self.before.is_empty() {
+    let mut i = messages.length() - 1
+    while i >= 0 && !mine(messages[i]) {
+      i = i - 1
+    }
+    return if i < 0 { messages.length() } else { i + 1 }
+  }
+  // (the tail is gone: it was taken back)
+  let known : Map[String, Bool] = Map::new()
+  for x in self.before {
+    known.set(x.id, true)
+  }
+  let newest = self.before[self.before.length() - 1].at_ms
+  let mut i = messages.length() - 1
+  while i >= 0 && !known.contains(messages[i].id) && (messages[i].at_ms <= 0L || messages[i].at_ms >= newest) {
+    i = i - 1
+  }
+  i + 1
+}
+
+fn without_name(xs : Array[String], x : String) -> Array[String] {
+  let out : Array[String] = []
+  for y in xs {
+    if y != x {
+      out.push(y)
+    }
+  }
+  out
+}
+
+// (who joined and who left. One generator that is named only now, or no longer, is the same one, unless the unnamed one
+// has delivered: then a named one makes another)
+fn MediaRun::follow(self : MediaRun, active : Array[String]) -> Unit {
+  let joined : Array[String] = []
+  for k in active {
+    if !self.active.contains(k) {
+      joined.push(k)
+    }
+  }
+  let left : Array[String] = []
+  for k in self.active {
+    if !active.contains(k) {
+      left.push(k)
+    }
+  }
+  if joined.length() == 1 && left.length() == 1 && (joined[0] == media_unnamed_key || left[0] == media_unnamed_key) {
+    if self.owing.contains(left[0]) {
+      self.owing = without_name(self.owing, left[0])
+      self.owing.push(joined[0])
+      if self.behind.contains(left[0]) {
+        self.behind = without_name(self.behind, left[0])
+        self.behind.push(joined[0])
+      }
+    } else if left[0] == media_unnamed_key {
+      self.owing.push(joined[0])
+    }
+  } else {
+    for k in left {
+      if self.behind.contains(k) {
+        self.behind = without_name(self.behind, k)
+        self.spare = self.spare + 1
+      }
+    }
+    for k in joined {
+      if self.owing.contains(k) {
+        self.behind.push(k)
+      } else {
+        self.owing.push(k)
+      }
+    }
+  }
+  self.active = active
+}
+
+// (`count` of what is owed settled, each generator's once: the sender's first, then of those who stopped, then of those
+// still live. The rest are spare ones)
+fn MediaRun::deliver(self : MediaRun, count : Int, from : String) -> Unit {
+  let order : Array[String] = []
+  let sender = if self.active.contains(from) { from } else { self.names.get(from).unwrap_or("") }
+  if self.owing.contains(sender) {
+    order.push(sender)
+  }
+  for live in [false, true] {
+    for k in self.owing {
+      if self.active.contains(k) == live && !order.contains(k) {
+        order.push(k)
+      }
+    }
+  }
+  for i, k in order {
+    if i < count {
+      if self.behind.contains(k) {
+        self.behind = without_name(self.behind, k)
+      } else {
+        self.owing = without_name(self.owing, k)
+      }
+    }
+  }
+  self.spare = (self.spare - (count - order.length()).max(0)).max(0)
+}
+
+fn makes(xs : Array[(comma_app_state::ChatMediaKind, String)], kind : comma_app_state::ChatMediaKind) -> Bool {
+  for x in xs {
+    if x.0 == kind {
+      return true
+    }
+  }
+  false
+}
+
+// (what `thread`'s participants do, each)
+fn thread_people(m : comma_app_state::AppModel, thread : String) -> Array[comma_app_state::TaskLinePerson] {
+  match task_line_in(m, thread) {
+    Some(line) => line.people.unwrap_or([])
+    None => []
+  }
+}
+
+// (who makes media in `thread` now: every participant that says so, else the chat's own status or activity. A Loop's
+// wake is not Home's work)
+fn live_media_generators(m : comma_app_state::AppModel, thread : String) -> Array[(comma_app_state::ChatMediaKind, String)] {
+  let out : Array[(comma_app_state::ChatMediaKind, String)] = []
+  let add = fn(kind : comma_app_state::ChatMediaKind, key : String) {
+    if !out.contains((kind, key)) {
+      out.push((kind, key))
+    }
+  }
+  for person in thread_people(m, thread) {
+    let st = person.status
+    if st.state == "active" && !(thread == "home" && st.loop_wake) && !st.waiting && st.working.is_empty() {
+      match comma_app_state::media_kind_of_tool(st.tool_name) {
+        Some(kind) => add(kind, if st.participant_id != "" { st.participant_id } else if person.name != "" { person.name } else { media_unnamed_key })
+        None => ()
+      }
+    }
+  }
+  let (ps, act) = match chat_live_of(m, thread) {
+    Some(l) => (l.status, l.activity)
+    None => return out
+  }
+  let failed = match act { Some(a) => a.status == "failed"; None => false }
+  let (state, loop_wake, who) = match ps { Some(p) => (p.state, thread == "home" && p.loop_wake, p.participant_id); None => ("", false, "") }
+  if failed || state == "error" || state == "stopped" || loop_wake {
+    return out
+  }
+  let own = match ps {
+    Some(p) if state == "active" && (p.waiting || !p.working.is_empty()) => None
+    Some(p) if state == "active" && comma_app_state::media_kind_of_tool(p.tool_name) is Some(_) => comma_app_state::media_kind_of_tool(p.tool_name)
+    _ => match act {
+      Some(a) if a.status == "running" && a.phase == "execution" => comma_app_state::media_kind_of_tool(a.tool)
+      _ => None
+    }
+  }
+  match own {
+    Some(kind) =>
+      if who != "" {
+        add(kind, who)
+      } else if !makes(out, kind) {
+        add(kind, media_unnamed_key)
+      }
+    None => ()
+  }
+  out
+}
+
+fn last_turn_failed(messages : Array[comma_app_state::Message]) -> Bool {
+  messages.length() > 0 && turn_failed_of(messages[messages.length() - 1]) is Some(_)
+}
+
+// (whether `thread` still works on its turn: between a tool's end and the message that carries what it made, a
+// placeholder stays)
+fn chat_turn_active(m : comma_app_state::AppModel, thread : String, messages : Array[comma_app_state::Message]) -> Bool {
+  if last_turn_failed(messages) {
+    return false
+  }
+  let (ps, act) = match chat_live_of(m, thread) {
+    Some(l) => (l.status, l.activity)
+    None => return false
+  }
+  let (state, loop_wake) = match ps { Some(p) => (p.state, thread == "home" && p.loop_wake); None => ("", false) }
+  if state == "error" || state == "stopped" || loop_wake {
+    return false
+  }
+  match act {
+    Some(a) if a.status == "failed" => false
+    Some(a) if a.status == "running" => true
+    _ => state == "active"
+  }
+}
+
+// (an agent's message's media of `kind`, each by what its place in the message knows it by: a picture shown by its place
+// among those, any other by its file's key. An inline Markdown picture counts as one)
+fn message_media_slots(m : comma_app_state::AppModel, message : comma_app_state::Message, kind : comma_app_state::ChatMediaKind) -> Array[String] {
+  let out : Array[String] = []
+  if message.id == "" || mine(message) {
+    return out
+  }
+  let image = kind == comma_app_state::ChatMediaKind::Image
+  let mut shown = 0
+  for f in m.files_of(message.id) {
+    if comma_app_state::chat_file_media_kind(f) == Some(kind) {
+      if image && comma_app_state::chat_file_previews_as_image(f) {
+        out.push(chat_image_slot(message.id, shown))
+        shown = shown + 1
+      } else {
+        out.push(comma_app_state::chat_file_key(f))
+      }
+    }
+  }
+  if image && out.is_empty() && inline_picture(message) {
+    out.push(chat_image_slot(message.id, 0))
+  }
+  out
+}
+
+// (whether a message's words hold a picture)
+fn inline_picture(message : comma_app_state::Message) -> Bool {
+  for p in message.parts {
+    match p {
+      comma_app_state::Part::Markdown(src) if src.contains("![") => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn chat_image_slot(message : String, index : Int) -> String {
+  "\{message}:\{index}"
+}
+
+fn media_landing_key(kind : comma_app_state::ChatMediaKind, slot : String) -> String {
+  comma_app_state::chat_media_word(kind) + ":" + slot
+}
+
+// (what the conversation says of its media now, as far as anyone makes any)
+#derive(Eq)
+struct MediaSeen {
+  // who makes which kind
+  making : Array[(comma_app_state::ChatMediaKind, String)]
+  // the Tasks that make them, as `made` holds them
+  tasks : Array[String]
+  // kinds a Task has made and the Router has not delivered yet, each with what it waits in
+  handing : Array[(comma_app_state::ChatMediaKind, String)]
+  // some of them by a Task still at work
+  working : Bool
+  turn : String
+  active : Bool
+  expired : String
+  messages : Int
+  last : String
+  // whether that one's words hold a picture yet
+  pictured : Bool
+  files : Int
+}
+
+///|
+/// The media a conversation awaits and uncovers, and the one GPU kit they are drawn with. It lives with the view it is
+/// attached to: another thread's, or the same one opened again, knows nothing of it.
+pub struct ChatMediaTracker {
+  frame : view::View
+  pub kit : WbSkelKit
+  // a run for each of `chat_media_kinds`, by its place there
+  runs : Array[Option[MediaRun]]
+  running : signals::Signal[Bool]
+  awaited : signals::Signal[Array[comma_app_state::ChatMediaKind]]
+  // what each Task of this turn was seen making: a tool that ended says nothing
+  made : Map[String, Bool]
+  made_turn : signals::Ref[String]
+  // media that came in live and are not uncovered yet, each with the moment its uncovering began (-1: not yet)
+  landing : Map[String, Double]
+  landing_moved : signals::Signal[Int]
+}
+
+let chat_media_ctx : ui::Context[Option[ChatMediaTracker]] = ui::Context::new(fn() { None })
+
+///|
+/// Follows `thread`'s media in `frame` and gives what it knows to the views under it.
+pub fn ChatMediaTracker::attach(frame : view::View, m : comma_app_state::AppModel, thread : String, messages : () -> Array[comma_app_state::Message]) -> ChatMediaTracker {
+  let runs : Array[Option[MediaRun]] = []
+  for _k in comma_app_state::chat_media_kinds {
+    runs.push(None)
+  }
+  let self = ChatMediaTracker::{
+    frame,
+    kit: WbSkelKit::new(frame),
+    runs,
+    running: signals::signal(false),
+    awaited: signals::signal([]),
+    made: Map::new(),
+    made_turn: signals::ref_new(""),
+    landing: Map::new(),
+    landing_moved: signals::signal(0),
+  }
+  chat_media_ctx.provide_is(frame, Some(self))
+  // (a handoff that waited long enough, and the wait of the one now)
+  let expired = signals::signal("")
+  let waited : signals::Ref[(String, () -> Unit)] = signals::ref_new(("", fn() { () }))
+  frame.owns(fn() { (waited.v.1)() })
+  frame.reacts(fn() { self.look(m, thread, messages, expired) }, fn(seen : Option[MediaSeen]) {
+    let seen = match seen {
+      Some(x) => x
+      None => return
+    }
+    if seen.turn != self.made_turn.v {
+      self.made_turn.v = seen.turn
+      self.made.clear()
+    }
+    for t in seen.tasks {
+      self.made.set(t, true)
+    }
+    let handoff = media_handoff(seen)
+    if handoff != waited.v.0 {
+      (waited.v.1)()
+      waited.v = (handoff, if handoff == "" {
+        fn() { () }
+      } else {
+        ui::after(frame, if seen.working { media_wrap_up_grace_ms } else { media_delivery_grace_ms }, fn() { expired.set(handoff) })
+      })
+    }
+    self.advance(m, thread, messages(), seen)
+  }, at_start=true)
+  self
+}
+
+// (a handoff by who hands what: another one waits its own time)
+fn media_handoff(seen : MediaSeen) -> String {
+  let mut out = ""
+  for x in seen.handing {
+    out = out + " " + media_landing_key(x.0, x.1)
+  }
+  if out == "" { "" } else { seen.turn + out }
+}
+
+// (what is read as often as anything it reads changes: None while nobody makes anything, with no message read)
+fn ChatMediaTracker::look(self : ChatMediaTracker, m : comma_app_state::AppModel, thread : String, messages : () -> Array[comma_app_state::Message], expired : signals::Signal[String]) -> Option[MediaSeen] {
+  let mut making = live_media_generators(m, thread)
+  let delegated = m.more.task_media_gen.get()
+  let follows = !delegated.is_empty() || !self.made.is_empty()
+  if making.is_empty() && !follows && !self.running.get() {
+    return None
+  }
+  let ms = messages()
+  if last_turn_failed(ms) {
+    making = []
+  }
+  let tasks : Array[String] = []
+  let handing : Array[(comma_app_state::ChatMediaKind, String)] = []
+  let mut turn = ""
+  let still = signals::ref_new(false)
+  if follows {
+    let mini_apps = m.more.task_mini_apps.get()
+    let known : Array[String] = []
+    let follow = fn(id : String) {
+      if id == "" || known.contains(id) {
+        return
+      }
+      known.push(id)
+      if comma_app_state::task_mini_app(mini_apps, id) is Some(_) {
+        return
+      }
+      let state = chat_task_ref(m, id, "").state
+      let working = state == comma_app_state::TaskState::InProgress
+      if !working && state != comma_app_state::TaskState::NeedsReview {
+        return
+      }
+      for kind in comma_app_state::chat_media_kinds {
+        let key = media_landing_key(kind, id)
+        if working && delegated.contains((kind, id)) {
+          tasks.push(key)
+          // (in the Task's own chat its Worker says it by name once its tool runs)
+          if id != thread {
+            making.push((kind, "task:" + id))
+          } else if !makes(making, kind) {
+            making.push((kind, media_unnamed_key))
+          }
+        } else if self.made.contains(key) {
+          handing.push((kind, id + (if working { " working" } else { " ready" })))
+          still.v = still.v || working
+        }
+      }
+    }
+    if thread != "home" {
+      follow(thread)
+    }
+    // (Home: the Tasks its newest turn names, and those its Router works on)
+    let mut i = ms.length() - 1
+    while i >= 0 {
+      if mine(ms[i]) {
+        turn = ms[i].id
+        break
+      }
+      if thread == "home" {
+        for p in ms[i].parts {
+          match p {
+            comma_app_state::Part::TaskCard(id) | comma_app_state::Part::TaskMention(_, id, _) => follow(id)
+            _ => ()
+          }
+        }
+      }
+      i = i - 1
+    }
+    if thread == "home" {
+      let router = match chat_live_of(m, thread) { Some(l) => l.status; None => None }
+      match router {
+        Some(ps) if ps.state == "active" && !ps.loop_wake => {
+          for id in ps.working {
+            follow(id)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  Some(MediaSeen::{
+    making,
+    tasks,
+    handing,
+    working: still.v,
+    turn,
+    active: chat_turn_active(m, thread, ms),
+    expired: expired.get(),
+    messages: ms.length(),
+    last: if ms.is_empty() { "" } else { ms[ms.length() - 1].id },
+    pictured: !ms.is_empty() && inline_picture(ms[ms.length() - 1]),
+    files: m.more.chat_files.get().length(),
+  })
+}
+
+// (every kind's run brought up to what was seen; what arrived is read before an idle turn ends its run, so one update
+// that brings the tool's end, the message and the idle turn still lands it)
+fn ChatMediaTracker::advance(self : ChatMediaTracker, m : comma_app_state::AppModel, thread : String, messages : Array[comma_app_state::Message], seen : MediaSeen) -> Unit {
+  let awaited : Array[comma_app_state::ChatMediaKind] = []
+  let mut running = false
+  let held = media_handoff(seen) != seen.expired
+  let people = thread_people(m, thread)
+  // (a message by a name it keeps when the server gives this device's send its id)
+  let sent : Map[String, String] = Map::new()
+  for r in m.sent_rows_of(thread) {
+    sent.set(r.0, r.1)
+  }
+  let key_of = fn(message : comma_app_state::Message) -> String { sent.get(message.id).unwrap_or(message.id) }
+  for at, kind in comma_app_state::chat_media_kinds {
+    let active : Array[String] = []
+    for x in seen.making {
+      if x.0 == kind {
+        active.push(x.1)
+      }
+    }
+    let run = match self.runs[at] {
+      Some(run) => {
+        run.follow(active)
+        run
+      }
+      None => {
+        if active.is_empty() {
+          continue
+        }
+        MediaRun::new(active, messages, key_of)
+      }
+    }
+    for person in people {
+      if person.name != "" && person.status.participant_id != "" {
+        run.names.set(person.name, person.status.participant_id)
+      }
+    }
+    let from = run.first_new(messages, key_of)
+    run.tail_key = if from > 0 { key_of(messages[from - 1]) } else { "" }
+    let mut asked = ""
+    for i in from..<messages.length() {
+      let message = messages[i]
+      if mine(message) {
+        asked = key_of(message)
+        continue
+      }
+      let slots = message_media_slots(m, message, kind)
+      let before = run.counted.get(message.id).unwrap_or(0)
+      if slots.length() > before {
+        run.counted.set(message.id, slots.length())
+        run.deliver(slots.length() - before, message.from)
+        self.arrive(kind, slots, before)
+      }
+    }
+    let asked_again = asked != "" && asked != run.asked_key
+    run.asked_key = asked
+    let handed = held && makes(seen.handing, kind)
+    if active.is_empty() && (asked_again || (run.owing.is_empty() && run.spare == 0) || !(seen.active || handed)) {
+      self.runs[at] = None
+      // (what its Tasks made is delivered or given up: they are followed no more)
+      for key in self.made.keys() {
+        if key.starts_with(media_landing_key(kind, "")) {
+          self.made.remove(key)
+        }
+      }
+      continue
+    }
+    self.runs[at] = Some(run)
+    running = true
+    // (a sound waits as its player's bar: where none can stand, the chat says it is being made as it says any work)
+    let stands = kind != comma_app_state::ChatMediaKind::Audio || tray_layer(self.frame, chat_layer(), TrayLayerUse::Video) is Some(_)
+    if stands && !run.owing.is_empty() {
+      awaited.push(kind)
+    }
+  }
+  if self.running.untracked() != running {
+    self.running.set(running)
+  }
+  if self.awaited.untracked() != awaited {
+    self.awaited.set(awaited)
+  }
+}
+
+// (a message's media from `first` on came in live. Of a deck of pictures only the front one is seen)
+fn ChatMediaTracker::arrive(self : ChatMediaTracker, kind : comma_app_state::ChatMediaKind, slots : Array[String], first : Int) -> Unit {
+  let deck = kind == comma_app_state::ChatMediaKind::Image && slots.length() > 3
+  for i, slot in slots {
+    let key = media_landing_key(kind, slot)
+    if deck && i > 0 {
+      self.landing.remove(key)
+    } else if i >= first {
+      self.landing.set(key, -1.0)
+    }
+  }
+  self.landing_moved.set(self.landing_moved.untracked() + 1)
+}
+
+///|
+/// Whether any placeholder shows.
+pub fn ChatMediaTracker::awaits(self : ChatMediaTracker) -> Bool {
+  !self.awaited.get().is_empty()
+}
+
+// (whether the one at `key` came in live and is not uncovered yet)
+fn ChatMediaTracker::lands(self : ChatMediaTracker, key : String) -> Bool {
+  let _ = self.landing_moved.get()
+  self.landing.contains(key)
+}
+
+// (the moment its uncovering began: `now`, if it had not. A view made again goes on from there)
+fn ChatMediaTracker::lands_from(self : ChatMediaTracker, key : String, now : Double) -> Double {
+  match self.landing.get(key) {
+    Some(t) if t >= 0.0 => t
+    _ => {
+      self.landing.set(key, now)
+      now
+    }
+  }
+}
+
+// (it is uncovered: it never is again)
+fn ChatMediaTracker::landed(self : ChatMediaTracker, key : String) -> Unit {
+  if self.landing.contains(key) {
+    self.landing.remove(key)
+    self.landing_moved.set(self.landing_moved.untracked() + 1)
+  }
+}
+
+///|
+/// Whether the picture at `index` of the message came in live and is still to be uncovered.
+pub fn chat_image_slot_pending(v : view::View, message : String, index : Int) -> Bool {
+  match chat_media_ctx.untracked(v) {
+    Some(t) if message != "" => t.lands(media_landing_key(comma_app_state::ChatMediaKind::Image, chat_image_slot(message, index)))
+    _ => false
+  }
+}

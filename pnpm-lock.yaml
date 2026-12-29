@@ -698,8 +698,8 @@ importers:
         version: 1.0.7
     devDependencies:
       '@invar-ui/icons':
-        specifier: 0.1.3
-        version: 0.1.3(react@19.2.7)
+        specifier: 0.1.6
+        version: 0.1.6(react@19.2.7)
       axe-core:
         specifier: 4.12.1
         version: 4.12.1
@@ -2187,8 +2187,8 @@ packages:
   '@internationalized/string@3.2.9':
     resolution: {integrity: sha512-kzP/M/mbQxODlmOt4bIQZ2SBVUWUSqMLXooXixnX7noche8WHaQcA+nwFN1K2KCF/cp+LDUhcJsCicwkvhD1pg==}
 
-  '@invar-ui/icons@0.1.3':
-    resolution: {integrity: sha512-xDBo2CpfNbpJ0l65VWpcNxcVRulY5NuZsb4Qf6QQn0QEvBzDs/be1L8dNbZrsfy3eaJreaU72WsKArgCy3WWQQ==}
+  '@invar-ui/icons@0.1.6':
+    resolution: {integrity: sha512-NGQPRl+BTDlcxTxA85/H6zaB9cAxu2j1LIamhz0q2dXlP7xhiVWTZhMe599urzW7trI24k+tsbLdZFCsJBpGmg==}
     engines: {node: '>=18'}
     peerDependencies:
       react: '>=18'
@@ -9632,7 +9632,7 @@ snapshots:
     dependencies:
       '@swc/helpers': 0.5.23
 
-  '@invar-ui/icons@0.1.3(react@19.2.7)':
+  '@invar-ui/icons@0.1.6(react@19.2.7)':
     optionalDependencies:
       react: 19.2.7
 

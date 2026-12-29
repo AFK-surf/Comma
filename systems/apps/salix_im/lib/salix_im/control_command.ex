@@ -36,6 +36,8 @@ defmodule SalixIM.ControlCommand do
 
     * `status` — the Router session's model, context generation, context
       usage and soft cap, and prompt cache state.
+    * `schedules` — active public schedules and background loops for this group,
+      with a count of hidden private items and an optional dashboard link.
     * `handover` — start a new context generation of the Router session now.
       The session and its transcript stay; the agent reads back what it needs.
     * `handover auto on|off|default` — set the session's own cold-cache
@@ -166,6 +168,7 @@ defmodule SalixIM.ControlCommand do
   @help """
   Supported commands, each sent inside a salix-command block:
   • status — model, context generation and usage, cache state
+  • schedules — active public schedules and background loops for this group
   • handover — start a new context generation now (same session; the agent reads back what it needs)
   • handover auto on, off, or default — this session's own cold-cache handover choice
   • clear — start a new context generation without reading earlier work back (same session)
@@ -178,6 +181,7 @@ defmodule SalixIM.ControlCommand do
 
   @type command ::
           :status
+          | :schedules
           | :clear
           | :compact
           | :handover
@@ -229,6 +233,8 @@ defmodule SalixIM.ControlCommand do
 
     case name do
       "status" -> {:ok, :status}
+      "schedules" when argument == "" -> {:ok, :schedules}
+      "schedules" -> {:error, {:bad_argument, "schedules"}}
       "clear" -> {:ok, :clear}
       "compact" -> {:ok, :compact}
       "handover" when argument == "" -> {:ok, :handover}
@@ -471,6 +477,9 @@ defmodule SalixIM.ControlCommand do
     end
   end
 
+  defp execute_for_group(group_id, {:ok, :schedules}, agent_id, _session_id),
+    do: SalixIM.ControlCommand.Schedules.render(group_id, agent_id)
+
   defp execute_for_group(_group_id, parsed, agent_id, session_id),
     do: execute(parsed, agent_id, session_id)
 
@@ -479,6 +488,9 @@ defmodule SalixIM.ControlCommand do
 
   defp execute({:error, {:missing_path, name}}, _agent_id, _session_id),
     do: String.trim("Salix command #{name} needs a path, e.g. #{name} /artifacts\n\n" <> @help)
+
+  defp execute({:error, {:bad_argument, "schedules"}}, _agent_id, _session_id),
+    do: String.trim("Salix command schedules takes no argument.\n\n" <> @help)
 
   defp execute({:error, {:bad_argument, name}}, _agent_id, _session_id),
     do:

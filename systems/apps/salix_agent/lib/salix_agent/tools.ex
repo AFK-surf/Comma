@@ -28,8 +28,8 @@ defmodule SalixAgent.Tools do
   # churn.
   @read_file_base_desc "Read content from a visible file path, including VFS files and session runtime files such as /.runtime/compaction-recovery.md and /.runtime/skills. Text files can be read fully, by line with start_line/num_lines, or from the end with tail_lines. Oversized text results keep the head and tail and report omitted middle characters."
   @read_file_binary_tail_desc "Other binary formats need dedicated readers and are reported as unsupported."
-  @read_file_internal_image_desc "Image files return native image content when the active model supports image input and vision_query is omitted. Passing vision_query (or reading an image on a model without image input) uses the configured vision describer to return a text answer."
-  @read_file_mcp_image_desc "Image files return native MCP image content directly."
+  @read_file_internal_image_desc "Image and short video files return native image content (or sampled keyframes for video) when the active model supports image input and vision_query is omitted. Passing vision_query (or reading an image or video on a model without image input) uses the configured vision describer to return a text answer. Use audio.transcribe for spoken audio in videos."
+  @read_file_mcp_image_desc "Image and short video files return native MCP image content (or sampled keyframes for video) directly."
 
   @registry [
     {"help",
@@ -2218,14 +2218,32 @@ defmodule SalixAgent.Tools do
 
       entry ->
         case SalixAgent.ToolDisclosure.entry_schema(entry) do
-          schema when is_map(schema) -> validate_schema(args, schema)
-          _missing -> {:error, "tool disclosure schema is missing"}
+          schema when is_map(schema) ->
+            with :ok <- validate_schema(args, schema) do
+              validate_target_params(target, args)
+            end
+
+          _missing ->
+            {:error, "tool disclosure schema is missing"}
         end
     end
   end
 
   def validate_tool_params(_target, _args, _ctx),
     do: {:error, "params must be an object"}
+
+  defp validate_target_params("web.read_pages", args) do
+    case SalixAgent.Tools.Web.parse_urls(args) do
+      [_ | _] ->
+        :ok
+
+      [] ->
+        {:error,
+         "invalid params: web.read_pages requires at least one non-empty url in urls or url"}
+    end
+  end
+
+  defp validate_target_params(_target, _args), do: :ok
 
   @doc false
   def normalize_tool_params("env.exec", args) when is_map(args) do
@@ -2386,7 +2404,7 @@ defmodule SalixAgent.Tools do
     validation_errors =
       property_validation_errors(args, props) ++
         additional_property_validation_errors(args, props, schema) ++
-        composition_validation_errors(args, schema)
+        composition_validation_errors(args, schema, props)
 
     cond do
       missing != [] ->
@@ -2415,9 +2433,12 @@ defmodule SalixAgent.Tools do
       value = schema_arg(args, key)
       prop = Map.get(props, key, %{})
 
-      not schema_arg_present?(args, key) or
-        (missing_param?(value, prop) and not property_allows_null?(prop))
+      not schema_arg_present?(args, key) or not satisfied_required_value?(value, prop)
     end)
+  end
+
+  defp satisfied_required_value?(value, prop) do
+    not missing_param?(value, prop) or (is_nil(value) and property_allows_null?(prop))
   end
 
   # The model sent a blank string, not nothing. Saying so lets it correct the
@@ -2446,8 +2467,11 @@ defmodule SalixAgent.Tools do
 
   defp property_allows_null?(%{"type" => "null"}), do: true
 
+  defp property_allows_null?(%{"type" => types}) when is_list(types),
+    do: "null" in types
+
   defp property_allows_null?(%{"anyOf" => alternatives}) when is_list(alternatives),
-    do: Enum.any?(alternatives, &match?(%{"type" => "null"}, &1))
+    do: Enum.any?(alternatives, &property_allows_null?/1)
 
   defp property_allows_null?(_property), do: false
 
@@ -2456,16 +2480,17 @@ defmodule SalixAgent.Tools do
     |> Enum.flat_map(fn {key, prop} ->
       key = to_string(key)
       value = schema_arg(args, key)
+      prop = map_schema_value(prop)
 
-      if missing_param?(value, prop) do
+      if not schema_arg_present?(args, key) or is_nil(value) or
+           (missing_param?(value, prop) and schema_type_matches?(value, prop["type"])) do
         []
       else
-        prop = map_schema_value(prop)
-
         type_error(key, value, prop) ++
           enum_error(key, value, prop) ++
           numeric_bound_errors(key, value, prop) ++
-          string_length_errors(key, value, prop)
+          string_length_errors(key, value, prop) ++
+          array_validation_errors(key, value, prop)
       end
     end)
   end
@@ -2496,9 +2521,16 @@ defmodule SalixAgent.Tools do
     if schema_type_matches?(value, prop["type"]) do
       []
     else
-      [key <> " must be " <> to_string(prop["type"])]
+      [key <> " must be " <> format_schema_type(prop["type"])]
     end
   end
+
+  defp format_schema_type([]), do: "a valid type"
+
+  defp format_schema_type(types) when is_list(types),
+    do: Enum.map_join(types, " or ", &to_string/1)
+
+  defp format_schema_type(type), do: to_string(type)
 
   defp enum_error(key, value, %{"enum" => enum}) when is_list(enum) do
     if Enum.any?(enum, &(&1 == value)) do
@@ -2539,33 +2571,106 @@ defmodule SalixAgent.Tools do
 
   defp string_length_errors(_key, _value, _prop), do: []
 
+  defp array_validation_errors(key, value, prop) when is_list(value) do
+    min_items = prop["minItems"]
+
+    min_errors =
+      if is_integer(min_items) and length(value) < min_items do
+        unit = if(min_items == 1, do: "item", else: "items")
+        ["#{key} must have at least #{min_items} #{unit}"]
+      else
+        []
+      end
+
+    item_errors =
+      case prop["items"] do
+        item_prop when is_map(item_prop) ->
+          value
+          |> Enum.with_index()
+          |> Enum.flat_map(fn {elem, idx} ->
+            item_key = "#{key}[#{idx}]"
+
+            type_error(item_key, elem, item_prop) ++
+              enum_error(item_key, elem, item_prop) ++
+              numeric_bound_errors(item_key, elem, item_prop) ++
+              string_length_errors(item_key, elem, item_prop)
+          end)
+
+        _other ->
+          []
+      end
+
+    min_errors ++ item_errors
+  end
+
+  defp array_validation_errors(_key, _value, _prop), do: []
+
   defp maybe_add_error(errors, true, error), do: errors ++ [error]
   defp maybe_add_error(errors, _condition, _error), do: errors
 
-  defp composition_validation_errors(args, %{"oneOf" => alternatives})
-       when is_list(alternatives) do
-    matches = Enum.count(alternatives, &schema_condition_matches?(args, &1))
+  defp composition_validation_errors(args, schema, props) when is_map(schema) do
+    one_of_errors =
+      case schema["oneOf"] do
+        nil ->
+          []
 
-    if matches == 1 do
-      []
-    else
-      ["must match exactly one schema alternative"]
-    end
+        alternatives when is_list(alternatives) ->
+          case Enum.filter(alternatives, &schema_condition_matches?(args, &1, props, :present)) do
+            [matched] ->
+              if schema_condition_matches?(args, matched, props, :non_empty),
+                do: [],
+                else: ["must match exactly one schema alternative"]
+
+            _other ->
+              ["must match exactly one schema alternative"]
+          end
+
+        _invalid ->
+          ["must match exactly one schema alternative"]
+      end
+
+    any_of_errors =
+      case schema["anyOf"] do
+        nil ->
+          []
+
+        alternatives when is_list(alternatives) ->
+          if Enum.any?(alternatives, &schema_condition_matches?(args, &1, props, :non_empty)) do
+            []
+          else
+            ["must match at least one schema alternative"]
+          end
+
+        _invalid ->
+          ["must match at least one schema alternative"]
+      end
+
+    one_of_errors ++ any_of_errors
   end
 
-  defp composition_validation_errors(_args, _schema), do: []
+  defp schema_condition_matches?(args, schema, root_props, mode) when is_map(schema) do
+    props = Map.merge(root_props, map_schema_value(schema["properties"]))
 
-  defp schema_condition_matches?(args, schema) when is_map(schema) do
-    required_params_present?(args, list_schema_value(schema["required"])) and
+    required_params_match?(args, list_schema_value(schema["required"]), props, mode) and
       schema_properties_match?(args, map_schema_value(schema["properties"])) and
-      any_of_matches?(args, schema["anyOf"]) and
-      not_schema_does_not_match?(args, schema["not"])
+      any_of_matches?(args, schema["anyOf"], props, mode) and
+      not_schema_does_not_match?(args, schema["not"], props)
   end
 
-  defp schema_condition_matches?(_args, _schema), do: false
+  defp schema_condition_matches?(_args, _schema, _root_props, _mode), do: false
 
-  defp required_params_present?(args, required) do
+  defp required_params_match?(args, required, _props, :present) do
     Enum.all?(required, &schema_arg_present?(args, to_string(&1)))
+  end
+
+  defp required_params_match?(args, required, props, :non_empty) do
+    Enum.all?(required, fn key ->
+      key = to_string(key)
+      value = schema_arg(args, key)
+      prop = Map.get(props, key, %{})
+
+      schema_arg_present?(args, key) and satisfied_required_value?(value, prop)
+    end)
   end
 
   defp schema_properties_match?(args, properties) do
@@ -2590,20 +2695,20 @@ defmodule SalixAgent.Tools do
       end
   end
 
-  defp not_schema_does_not_match?(_args, nil), do: true
+  defp not_schema_does_not_match?(_args, nil, _props), do: true
 
-  defp not_schema_does_not_match?(args, schema) when is_map(schema) do
-    not schema_condition_matches?(args, schema)
+  defp not_schema_does_not_match?(args, schema, props) when is_map(schema) do
+    not schema_condition_matches?(args, schema, props, :present)
   end
 
-  defp not_schema_does_not_match?(_args, _schema), do: true
+  defp not_schema_does_not_match?(_args, _schema, _props), do: true
 
-  defp any_of_matches?(_args, nil), do: true
+  defp any_of_matches?(_args, nil, _props, _mode), do: true
 
-  defp any_of_matches?(args, alternatives) when is_list(alternatives),
-    do: Enum.any?(alternatives, &schema_condition_matches?(args, &1))
+  defp any_of_matches?(args, alternatives, props, mode) when is_list(alternatives),
+    do: Enum.any?(alternatives, &schema_condition_matches?(args, &1, props, mode))
 
-  defp any_of_matches?(_args, _alternatives), do: false
+  defp any_of_matches?(_args, _alternatives, _props, _mode), do: false
 
   defp schema_arg(args, key) do
     case Map.fetch(args, key) do
@@ -2632,51 +2737,72 @@ defmodule SalixAgent.Tools do
   defp missing_param?(_value), do: false
 
   defp schema_type_matches?(_value, nil), do: true
-  defp schema_type_matches?(value, "string"), do: is_binary(value)
-  defp schema_type_matches?(value, "integer"), do: is_integer(value)
-  defp schema_type_matches?(value, "number"), do: is_number(value)
-  defp schema_type_matches?(value, "boolean"), do: is_boolean(value)
-  defp schema_type_matches?(value, "array"), do: is_list(value)
-  defp schema_type_matches?(value, "object"), do: is_map(value)
-  defp schema_type_matches?(value, "null"), do: is_nil(value)
+  defp schema_type_matches?(_value, []), do: false
+
+  defp schema_type_matches?(value, types) when is_list(types),
+    do: Enum.any?(types, &known_schema_type_matches?(value, &1))
+
+  defp schema_type_matches?(value, type) when is_binary(type),
+    do: known_schema_type_matches?(value, type)
+
   defp schema_type_matches?(_value, _type), do: true
 
-  defp example_params_for_schema(%{
-         "properties" => props,
-         "required" => required,
-         "oneOf" => [first_alternative | _]
-       })
-       when is_map(props) and is_list(required) and is_map(first_alternative) do
-    keys =
-      (required ++ list_schema_value(first_alternative["required"]))
-      |> Enum.map(&to_string/1)
-      |> Enum.uniq()
+  defp known_schema_type_matches?(value, "string"), do: is_binary(value)
+  defp known_schema_type_matches?(value, "integer"), do: is_integer(value)
+  defp known_schema_type_matches?(value, "number"), do: is_number(value)
+  defp known_schema_type_matches?(value, "boolean"), do: is_boolean(value)
+  defp known_schema_type_matches?(value, "array"), do: is_list(value)
+  defp known_schema_type_matches?(value, "object"), do: is_map(value)
+  defp known_schema_type_matches?(value, "null"), do: is_nil(value)
+  defp known_schema_type_matches?(_value, _unknown), do: false
 
-    example_params(props, keys)
-  end
+  defp example_params_for_schema(%{"properties" => props} = schema) when is_map(props) do
+    one_of = list_schema_value(schema["oneOf"])
+    any_of = list_schema_value(schema["anyOf"])
 
-  defp example_params_for_schema(%{"properties" => props, "required" => required})
-       when is_map(props) and is_list(required) do
-    required_keys = Enum.map(required, &to_string/1)
+    cond do
+      one_of != [] or any_of != [] ->
+        base_required = list_schema_value(schema["required"])
+        example_params_for_alternatives(schema, props, base_required, one_of, any_of)
 
-    optional_keys =
-      props
-      |> Map.keys()
-      |> Enum.map(&to_string/1)
-      |> Enum.reject(&(&1 in required_keys))
-      |> Enum.take(3)
+      is_list(schema["required"]) ->
+        required_keys = Enum.map(schema["required"], &to_string/1)
 
-    example_params(props, required_keys ++ optional_keys)
-  end
+        optional_keys =
+          props
+          |> Map.keys()
+          |> Enum.map(&to_string/1)
+          |> Enum.reject(&(&1 in required_keys))
+          |> Enum.take(3)
 
-  defp example_params_for_schema(%{"properties" => props}) when is_map(props) do
-    props
-    |> Enum.take(3)
-    |> Enum.map(fn {key, prop} -> {to_string(key), example_value(prop, to_string(key))} end)
-    |> Map.new()
+        example_params(props, required_keys ++ optional_keys)
+
+      true ->
+        props
+        |> Enum.take(3)
+        |> Enum.map(fn {key, prop} -> {to_string(key), example_value(prop, to_string(key))} end)
+        |> Map.new()
+    end
   end
 
   defp example_params_for_schema(_schema), do: %{}
+
+  defp example_params_for_alternatives(schema, props, base_required, one_of, any_of) do
+    one_of_sets = if(one_of == [], do: [[]], else: Enum.map(one_of, &alternative_required/1))
+    any_of_sets = if(any_of == [], do: [[]], else: Enum.map(any_of, &alternative_required/1))
+
+    candidates =
+      for o <- one_of_sets, a <- any_of_sets do
+        keys =
+          (base_required ++ o ++ a)
+          |> Enum.map(&to_string/1)
+          |> Enum.uniq()
+
+        example_params(props, keys)
+      end
+
+    Enum.find(candidates, &(validate_schema(&1, schema) == :ok)) || %{}
+  end
 
   defp example_params(props, keys) do
     keys
@@ -2687,10 +2813,30 @@ defmodule SalixAgent.Tools do
     |> Map.new()
   end
 
+  defp alternative_required(alt) when is_map(alt), do: list_schema_value(alt["required"])
+  defp alternative_required(_other), do: []
+
   defp example_value(%{"default" => value}, _key), do: value
+  defp example_value(%{"examples" => [value | _]}, _key), do: value
+
+  defp example_value(%{"type" => types} = prop, key) when is_list(types) do
+    case Enum.find(types, &(&1 != "null")) || List.first(types) do
+      nil -> "example " <> key
+      chosen -> example_value(Map.put(prop, "type", chosen), key)
+    end
+  end
+
+  defp example_value(%{"type" => "null"}, _key), do: nil
+
   defp example_value(%{"type" => "integer"}, _key), do: 1
   defp example_value(%{"type" => "number"}, _key), do: 1
   defp example_value(%{"type" => "boolean"}, _key), do: true
+
+  defp example_value(%{"type" => "array", "minItems" => n, "items" => item_schema}, key)
+       when is_integer(n) and n >= 1 and is_map(item_schema) do
+    List.duplicate(example_value(item_schema, key), n)
+  end
+
   defp example_value(%{"type" => "array"}, _key), do: []
   defp example_value(%{"type" => "object"}, _key), do: %{}
   defp example_value(_prop, key), do: "example " <> key
@@ -2781,6 +2927,9 @@ defmodule SalixAgent.Tools do
           window != nil ->
             read_file_window(path, ctx, window, reader)
 
+          video_path?(path) ->
+            read_file_video(path, vision_query, ctx)
+
           vision_query != "" and image_path?(path) and ctx[:disable_vision_describer] != true ->
             read_file_vision(path, vision_query, ctx, reader)
 
@@ -2803,6 +2952,10 @@ defmodule SalixAgent.Tools do
   end
 
   defp read_file_window(path, ctx, window, reader) do
+    if image_path?(path) or video_path?(path) do
+      raise "fs.read_file: start_line/num_lines/tail_lines can only be used with text files"
+    end
+
     case reader.(ctx, path) do
       {:ok, body, truncated} -> format_read_window(path, body, window, truncated)
       {:error, :not_found} -> raise "no such file: #{path}"
@@ -2815,10 +2968,6 @@ defmodule SalixAgent.Tools do
   defp put_optional_json(map, key, value), do: Map.put(map, key, value)
 
   defp format_read_window(path, body, window, source_truncated?) do
-    if image_path?(path) do
-      raise "fs.read_file: start_line/num_lines/tail_lines can only be used with text files"
-    end
-
     case readable_text_body(path, body) do
       {:ok, view} -> format_text_window(path, view, window, source_truncated?)
       :binary -> unsupported_file!(path, body)
@@ -3298,6 +3447,183 @@ defmodule SalixAgent.Tools do
     do: String.trim(to_string(e)) != "" and String.trim(to_string(m)) != ""
 
   defp vision_configured?(_), do: false
+
+  defp video_path?(path), do: SalixMedia.VideoInput.video_path?(path)
+
+  defp read_file_video(path, vision_query, ctx) do
+    mode = video_read_mode(path, vision_query, ctx)
+    {:ok, mime} = SalixMedia.VideoInput.mime_for_path(path)
+    max_bytes = SalixMedia.VideoInput.max_source_bytes()
+
+    case FileBackend.stream_with_optional_size(ctx, path) do
+      {:ok, _stream, size} when is_integer(size) and size > max_bytes ->
+        raise "fs.read_file: video #{path} exceeds the #{div(max_bytes, 1024 * 1024)}MB read limit"
+
+      {:ok, stream, size} ->
+        case SalixMedia.VideoInput.extract_frames({:stream, stream, size}, mime) do
+          {:ok, extracted} ->
+            case mode do
+              :multimodal ->
+                if FileBackend.normal_path?(path) do
+                  SalixAgent.ImageRefs.prime_vfs_video(
+                    ctx,
+                    path,
+                    extracted.sha256,
+                    extracted.frames
+                  )
+                end
+
+                video_block(path, extracted)
+
+              {:vision, cfg, vision_opts} ->
+                describe_video(path, extracted, cfg, vision_opts)
+            end
+
+          {:error, :oversized} ->
+            raise "fs.read_file: video #{path} exceeds the #{div(max_bytes, 1024 * 1024)}MB read limit"
+
+          {:error, :no_video_stream} ->
+            if SalixAgent.OrganizationDriveMount.matches?(path) do
+              raise "fs.read_file: #{path} has no readable video track"
+            else
+              raise "fs.read_file: #{path} has no readable video track (use audio.transcribe if it contains audio)"
+            end
+
+          {:error, :video_preview_timeout} ->
+            raise "fs.read_file: timed out extracting keyframes from #{path}"
+
+          {:error, reason} ->
+            raise "fs.read_file: could not extract keyframes from video #{path} (#{inspect(reason)})"
+        end
+
+      {:error, :not_found} ->
+        raise "no such file: #{path}"
+
+      {:error, msg} when is_binary(msg) ->
+        raise msg
+
+      {:error, reason} ->
+        raise "read failed: #{inspect(reason)}"
+    end
+  end
+
+  defp video_read_mode(path, vision_query, ctx) do
+    if vision_query != "" and ctx[:disable_vision_describer] != true do
+      with {:ok, media} <- SalixAgent.MediaResolver.resolve(ctx.agent_id),
+           cfg <- (media || %{})["vision_describer_config"],
+           true <-
+             vision_configured?(cfg) or SalixAgent.MediaResolver.supports_images?(media, ctx) do
+        if vision_configured?(cfg),
+          do: {:vision, cfg, [question: vision_query]},
+          else: :multimodal
+      else
+        _ ->
+          raise "vision_query requires an image-capable model or configured vision_describer_config"
+      end
+    else
+      case image_read_mode(ctx) do
+        :multimodal ->
+          :multimodal
+
+        {:vision, cfg} ->
+          {:vision, cfg, []}
+
+        :unsupported ->
+          raise "fs.read_file: video #{path} requires an image-capable model or configured vision_describer_config"
+      end
+    end
+  end
+
+  defp video_block(path, extracted) do
+    duration_part =
+      if is_integer(extracted.duration_ms),
+        do: ", #{format_video_seconds(extracted.duration_ms)}",
+        else: ""
+
+    timestamps =
+      extracted.frames
+      |> Enum.map(&format_video_seconds(&1.timestamp_ms))
+      |> Enum.join(", ")
+
+    audio_part =
+      if extracted.has_audio? and not SalixAgent.OrganizationDriveMount.matches?(path),
+        do: "; audio track present — call audio.transcribe if spoken dialogue is needed",
+        else: ""
+
+    Jason.encode!([
+      %{
+        "type" => "image",
+        "file_ref" => %{"environment_id" => "vfs", "path" => path},
+        "file_name" => Path.basename(path),
+        "mime_type" => extracted.mime,
+        "size_bytes" => extracted.size_bytes
+      },
+      %{
+        "type" => "text",
+        "text" =>
+          "[Video: #{path}, #{extracted.size_bytes} bytes#{duration_part}, " <>
+            "#{length(extracted.frames)} sampled keyframes at #{timestamps}#{audio_part}]"
+      }
+    ])
+  end
+
+  @default_video_vision_prompt "Describe what happens across these chronologically ordered keyframes from a video for an assistant that cannot see it. Prioritize exact visible text, UI elements, logos, subjects, actions, and scene changes. Do not speculate."
+
+  defp describe_video(path, extracted, cfg, opts) do
+    frame_inputs =
+      extracted.frames
+      |> Enum.with_index(1)
+      |> Enum.map(fn {frame, idx} ->
+        %{
+          label:
+            "Frame #{idx}/#{length(extracted.frames)} (#{format_video_seconds(frame.timestamp_ms)})",
+          url: "data:#{frame.mime};base64," <> Base.encode64(frame.data)
+        }
+      end)
+
+    vision_opts =
+      opts
+      |> Keyword.put_new(:question, @default_video_vision_prompt)
+      |> Keyword.put(:config, cfg)
+
+    case SalixMedia.Vision.describe(frame_inputs, vision_opts) do
+      {:ok, %{description: answer}} ->
+        payload =
+          %{
+            "path" => path,
+            "mime_type" => extracted.mime,
+            "size_bytes" => extracted.size_bytes,
+            "frame_count" => length(extracted.frames),
+            "has_audio" => extracted.has_audio?,
+            "answer" => answer
+          }
+          |> put_optional_json("duration_ms", extracted.duration_ms)
+          |> then(fn map ->
+            if extracted.has_audio? and not SalixAgent.OrganizationDriveMount.matches?(path) do
+              Map.put(
+                map,
+                "audio_note",
+                "Audio track present; call audio.transcribe on this path if spoken dialogue is needed."
+              )
+            else
+              map
+            end
+          end)
+
+        Jason.encode!(payload)
+
+      {:error, reason} ->
+        raise "vision describe failed: #{inspect(reason)}"
+
+      other ->
+        raise "vision describe failed: #{inspect(other)}"
+    end
+  end
+
+  defp format_video_seconds(ms) when is_integer(ms) and ms >= 0 do
+    tenths = div(ms + 50, 100)
+    "#{div(tenths, 10)}.#{rem(tenths, 10)}s"
+  end
 
   defp image_path?(path) do
     String.downcase(Path.extname(path)) in ~w(.jpg .jpeg .png .gif .webp .heic .heif .bmp .tif .tiff .avif)

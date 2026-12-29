@@ -53,6 +53,7 @@ test "window backdrop: supported host gates UnderWindow on actual translucency, 
   reset_backdrop_test_state()
   let m = comma_app_state::AppModel::new(tasks=[])
   enable_home_spaces(m)
+  themed_home(m)
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
   let t = ui::Tester::tree(fn(root : view::View) {
     follow_device_prefs(root, m)

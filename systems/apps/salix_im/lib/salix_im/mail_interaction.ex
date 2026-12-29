@@ -517,6 +517,52 @@ defmodule SalixIM.MailInteraction do
   def quiet_window(_conversation, _owner, _now_ms), do: nil
 
   @doc """
+  Returns the most recently ended multi-day quiet window for `owner` when its
+  duration was at least `min_duration_ms` (default 36h) and it ended within
+  `max_since_end_ms` (default 24h) before `now_ms`, or `nil`.
+  """
+  def recently_ended_quiet_window(
+        conversation,
+        owner,
+        now_ms \\ SystemsClock.system_time(:millisecond),
+        min_duration_ms \\ 36 * 3_600_000,
+        max_since_end_ms \\ 24 * 3_600_000
+      )
+
+  def recently_ended_quiet_window(conversation, owner, now_ms, min_duration_ms, max_since_end_ms)
+      when is_binary(owner) and owner != "" and is_integer(now_ms) and
+             is_integer(min_duration_ms) and is_integer(max_since_end_ms) do
+    (get_in(conversation, ["metadata", "proactive", owner]) || %{})
+    |> stored_quiet_windows()
+    |> Enum.filter(fn
+      %{"from_ms" => from_ms, "until_ms" => until_ms} ->
+        is_integer(from_ms) and is_integer(until_ms) and
+          until_ms > from_ms and
+          until_ms <= now_ms and
+          now_ms - until_ms <= max_since_end_ms and
+          until_ms - from_ms >= min_duration_ms
+
+      _ ->
+        false
+    end)
+    |> Enum.max_by(& &1["until_ms"], fn -> nil end)
+    |> case do
+      %{} = qw ->
+        %{
+          "from_ms" => qw["from_ms"],
+          "until_ms" => qw["until_ms"],
+          "reason" => normalize_quiet_window_reason(qw["reason"]),
+          "duration_hours" => div(qw["until_ms"] - qw["from_ms"], 3_600_000)
+        }
+
+      nil ->
+        nil
+    end
+  end
+
+  def recently_ended_quiet_window(_, _, _, _, _), do: nil
+
+  @doc """
   Adds a temporary quiet window of the owner on the Home Conversation, or clears them.
 
   A new window replaces the stored ones it overlaps, which is how the owner
@@ -803,6 +849,26 @@ defmodule SalixIM.MailInteraction do
   end
 
   def scope_muted_or_brief_only?(_conversation, _owner, _scope_key), do: false
+
+  def scope_suppressed?(conversation, owner, entry, created_at \\ nil) do
+    rules = scope_rules(conversation, owner)
+
+    Enum.any?(SalixIM.ProactiveScope.delivery_keys(entry), fn key ->
+      case rules[key] do
+        %{"mode" => mode} when mode in ~w(muted brief_only) -> true
+        %{"cleared_at" => at} when is_integer(at) and is_integer(created_at) -> created_at <= at
+        _ -> false
+      end
+    end)
+  end
+
+  defp suppressed_present?(conversation, owner, current, command) do
+    entry = if command["due_schedule_id"], do: current, else: command
+
+    command["pool"] not in ~w(code prep) and
+      command["relationship"] != "upcoming_meeting_prep" and
+      scope_suppressed?(conversation, owner, entry)
+  end
 
   @doc """
   Canonical identity key set of desktop T/R proposals dismissed by `owner` at
@@ -1233,7 +1299,7 @@ defmodule SalixIM.MailInteraction do
   def reserve_eligible?(assessment, now) when is_map(assessment) do
     with false <-
            assessment["signal"] == true or assessment["prep"] == true or
-             assessment["junk"] == true,
+             assessment["junk"] == true or is_binary(assessment["moment"]),
          "act" <- assessment["role"],
          cost when is_binary(cost) and cost != "" <- assessment["cost"] do
       case DateTime.from_iso8601(assessment["due"] || "") do
@@ -1346,14 +1412,19 @@ defmodule SalixIM.MailInteraction do
       renotify?(command, current) ->
         {:ok, :unchanged}
 
-      automatic_present?(command) and not enabled?(conversation, owner) ->
+      automatic_present?(command) and
+          (not enabled?(conversation, owner) or
+             suppressed_present?(conversation, owner, current, command)) ->
         {:error, :proactive_disabled}
 
-      command["action"] == "notify" and is_map(current) and current["automatic"] == true and
-          not enabled?(conversation, owner) ->
+      command["action"] == "notify" and current["automatic"] == true and
+          (not enabled?(conversation, owner) or
+             (current["pool"] not in ~w(code prep) and
+                scope_suppressed?(conversation, owner, current))) ->
         {:error, :proactive_disabled}
 
-      command["action"] == "close_advice" and not enabled?(conversation, owner) ->
+      command["action"] == "close_advice" and
+          (not enabled?(conversation, owner) or scope_suppressed?(conversation, owner, current)) ->
         {:error, :proactive_disabled}
 
       not is_binary(command["request_id"]) or byte_size(command["request_id"]) not in 1..128 ->
@@ -2138,6 +2209,43 @@ defmodule SalixIM.MailInteraction do
       case assessment["link"] do
         link when is_binary(link) and link != "" -> Map.put(acc, "link", link)
         _ -> acc
+      end
+    end)
+    |> then(fn acc ->
+      case assessment["moment"] do
+        moment when is_binary(moment) and byte_size(moment) <= 32 and moment != "" ->
+          acc
+          |> Map.put("moment", moment)
+          |> then(fn m ->
+            case assessment["moment_key"] do
+              key when is_binary(key) and key != "" ->
+                Map.put(m, "moment_key", clip_text(key, 64))
+
+              _ ->
+                m
+            end
+          end)
+          |> then(fn m ->
+            case assessment["event_date"] do
+              date when is_binary(date) and byte_size(date) <= 10 and date != "" ->
+                Map.put(m, "event_date", date)
+
+              _ ->
+                m
+            end
+          end)
+          |> then(fn m ->
+            case assessment["event_at_ms"] do
+              ms when is_integer(ms) and ms > 0 ->
+                Map.put(m, "event_at_ms", ms)
+
+              _ ->
+                m
+            end
+          end)
+
+        _ ->
+          acc
       end
     end)
   end

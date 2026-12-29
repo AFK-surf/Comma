@@ -708,6 +708,20 @@ export interface DownloadPorts {
     path: string
   ): Effect.Effect<{ id: number; status: number; total: number | null }, HostError>;
   /**
+   * Direct credential-free GET of a blob-store signed media URL (`downloads.start`), streaming straight to `path`
+   * without routing bytes through the Comma API server. Absent on hosts that cannot open external signed URLs.
+   */
+  openUrl?:
+    | ((
+        url: string,
+        path: string,
+        lease: SessionLease
+      ) => Effect.Effect<
+        { id: number; status: number; total: number | null },
+        HostError
+      >)
+    | undefined;
+  /**
    * Writes what arrives: how much is written so far, or, once the body is whole, the file put in place of what was at
    * its path, with its size and SHA-256 (lower-case hex).
    */

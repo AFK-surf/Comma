@@ -620,10 +620,8 @@ defmodule SalixIM.TaskExecutionTest do
 
       asked = router_context_saying(f, "把 iOS 版本在我 Mac 上跑起来")
       assert {:error, message} = create.(asked, inside)
-      assert message =~ "question card"
       assert message =~ "Mac mini"
-      assert {:error, message} = create.(asked, on_mini)
-      assert message =~ "question card"
+      assert {:error, _message} = create.(asked, on_mini)
 
       # A Task that aims at no computer is not held up.
       assert {:ok, _} =

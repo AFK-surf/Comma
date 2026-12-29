@@ -21,6 +21,7 @@ import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_host"
+import "comma_mesh"
 import "comma_net"
 import "comma_protocol"
 import "hostapi"
@@ -42,6 +43,8 @@ pub enum DeskCmd {
   ScanCrashes(String, Int, Bool)
   PollIdle(AtomicInt)
   FinishCrash(String, Bool)
+  // (path, pure-numeric checkpoint text: written atomically with mode 0600)
+  SaveMeshWindow(String, String)
   // (the data directory)
   Load(String)
   // (a file and its new text)
@@ -82,6 +85,8 @@ pub enum DeskCmd {
 /// What it says.
 pub enum DeskEv {
   CrashText(String, String, Int)
+  MeshWindowRecovered(String, Int)
+  MeshWindowSaved(Bool)
   // (the preferences' JSON and the site permissions' JSON: "" where none were kept)
   Loaded(String, String)
   Saved(String, Bool)
@@ -206,12 +211,19 @@ pub fn desk_run(w : World, ctx : ui::WorkerCtx[DeskCmd, DeskEv], step~ : (DeskCm
 pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_guard~ : SleepGuardPorts = os_sleep_guard_ports(), read_idle~ : () -> Double = hostapi::system_idle_seconds, now_sec~ : () -> Int64 = fn() { clock_now_ms(w) / 1000L }, claims~ : CrashClaims = CrashClaims::new()) -> Unit {
   match cmd {
     DeskCmd::FinishCrash(path, received) => finish_crash(path, received, claims~)
+    DeskCmd::SaveMeshWindow(path, text) => {
+      let ok = fs_write_atomic(path, text, mode_0600=true)
+      emit(DeskEv::MeshWindowSaved(ok))
+    }
     // Publish only the threshold, without a reply event that wakes the window.
     DeskCmd::PollIdle(result) => result.store(if read_idle() >= 30.0 { 1 } else { 0 })
     DeskCmd::ScanCrashes(dir, generation, discard) => {
       scan_crashes(dir, now_sec(), ls_fs_read_text, fn(path, text) {
         emit(DeskEv::CrashText(path, text, generation))
       }, discard~, claims~)
+      scan_mesh_window(dir, discard, ls_fs_read_text, ls_fs_remove, fn(text) {
+        emit(DeskEv::MeshWindowRecovered(text, generation))
+      })
     }
     DeskCmd::Load(dir) => {
       let read = fn(name : String) -> String {
@@ -727,6 +739,8 @@ pub struct DeskHost {
   pending_crashes : Map[Int, String]
   mut crash_tag : Int
   mut send_crash : (String, Int) -> Bool
+  mut on_mesh_stats : (Int, comma_mesh::MeshStatsSample) -> Unit
+  mut on_mesh_saved : (Bool) -> Unit
 }
 
 ///|
@@ -782,6 +796,8 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     pending_crashes: Map::new(),
     crash_tag: 0,
     send_crash: fn(_text : String, _tag : Int) { false },
+    on_mesh_stats: fn(_gen : Int, _sample : comma_mesh::MeshStatsSample) { () },
+    on_mesh_saved: fn(_ok : Bool) { () },
     reset_done: [],
     connector_dirs: connector_dirs.copy(),
     drive_held,
@@ -868,6 +884,18 @@ pub fn DeskHost::crashes_to(self : DeskHost, send : (String, Int) -> Bool) -> Un
   self.send_crash = send
 }
 
+///|
+/// Registers the callback that receives zero-PII `comma_mesh` window samples from the net worker.
+pub fn DeskHost::mesh_stats_to(self : DeskHost, f : (Int, comma_mesh::MeshStatsSample) -> Unit) -> Unit {
+  self.on_mesh_stats = f
+}
+
+///|
+/// Registers the callback notified when a `SaveMeshWindow` checkpoint write finishes.
+pub fn DeskHost::mesh_saved_to(self : DeskHost, f : (Bool) -> Unit) -> Unit {
+  self.on_mesh_saved = f
+}
+
 // (a crash report read: known by its tag before it is handed on, let go at once when it was not)
 fn DeskHost::crash_found(self : DeskHost, path : String, text : String, generation : Int) -> Unit {
   self.crash_tag = self.crash_tag + 1
@@ -901,6 +929,10 @@ pub fn DeskHost::analytics_done(self : DeskHost, ev : comma_net::NetEvent) -> Bo
       }
       true
     }
+    comma_net::NetEvent::MeshStats(gen, sample) => {
+      (self.on_mesh_stats)(gen, sample)
+      true
+    }
     _ => false
   }
 }
@@ -919,6 +951,19 @@ pub fn DeskHost::release_crashes(self : DeskHost) -> Unit {
 fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
   match ev {
     DeskEv::CrashText(path, text, generation) => self.crash_found(path, text, generation)
+    DeskEv::MeshWindowSaved(ok) => (self.on_mesh_saved)(ok)
+    DeskEv::MeshWindowRecovered(text, generation) => {
+      if generation == self.bridge.model.analytics_gate.generation() && self.bridge.analytics_ready() {
+        match parse_mesh_window(text) {
+          Some(stats) =>
+            match mesh_summary_event(stats, "recovered") {
+              Some(ev) => { let _ = self.bridge.analytics_summary(ev) }
+              None => ()
+            }
+          None => ()
+        }
+      }
+    }
     // (read before a reset that has begun since: gone with it)
     DeskEv::Loaded(_, _) if self.resetting => ()
     DeskEv::Loaded(prefs, sites) => {

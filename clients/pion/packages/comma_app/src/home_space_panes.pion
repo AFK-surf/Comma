@@ -1,0 +1,691 @@
+// What is pushed over Home's left column in place (home_pager.pion says how it comes and goes): a Space being made and
+// the decisions (home_decide.pion). The bar stays under both.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (`size-7`: the mark over Create a Space)
+let pane_mark : Double = comma_ui::tw(7.0)
+
+let pane_field_height : Double = comma_ui::tw(9.0)
+
+// 7 columns of 34x34px cells with 4px gap = 262px grid + 2x12px padding = 286px popup width.
+let space_icons_a_row : Int = 7
+
+// (`w-[34px] h-[34px]`: strict 1:1 square icon cell)
+let space_icon_cell : Double = comma_ui::tw(8.5)
+
+// (`size-[18px]`: optically centered glyph/emoji inside 34x34px cell)
+let space_icon_glyph : Double = comma_ui::tw(4.5)
+
+// Exact 6 full rows: 6 * 34 + 5 * 4 = 224px (zero mid-row clipping at scroll top)
+let space_icon_scroll_height : Double = comma_ui::tw(56.0)
+
+fn HomeColumn::panes(self : HomeColumn, room : view::View) -> Unit {
+  let h = self.f.model.spaces_home
+  let _ = room.box(fn(over : view::View) -> Unit {
+    let _ = over.over(view::Live::Is(true)).points(view::Live::By(fn() { h.pane.get() != comma_app_state::SpacesPane::PaneWidgets }))
+    self.pane_slots(over)
+  })
+}
+
+fn HomeColumn::pane_slots(self : HomeColumn, room : view::View) -> Unit {
+  let h = self.f.model.spaces_home
+  // (each Space being made is a form of its own, also while the last one still goes; any other pane asked for again on its
+  // way out turns round)
+  let last = signals::ref_new(comma_app_state::SpacesPane::PaneWidgets)
+  let made = signals::ref_new(0)
+  room.each(fn() -> Array[(comma_app_state::SpacesPane, Int)] {
+    let pane = h.pane.get()
+    let making = pane == comma_app_state::SpacesPane::PaneNewSpace
+    if making && last.v != pane {
+      made.v += 1
+    }
+    last.v = pane
+    if pane == comma_app_state::SpacesPane::PaneWidgets { [] } else { [(pane, if making { made.v } else { 0 })] }
+  }, fn(at : (comma_app_state::SpacesPane, Int)) -> Int {
+    match at.0 {
+      comma_app_state::SpacesPane::PaneWidgets => 0
+      comma_app_state::SpacesPane::PaneDecide => 1
+      comma_app_state::SpacesPane::PaneNewSpace => 2 + at.1
+    }
+  }, leave=push_leave_ms, fn(slot : view::View, at : signals::Signal[(comma_app_state::SpacesPane, Int)]) -> Unit {
+    let pane = at.untracked().0
+    let whole = if pane == comma_app_state::SpacesPane::PaneDecide { self.rest_wide } else { self.rest }
+    let _ = slot
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+    .width(view::Live::By(fn() { Some(whole()) }))
+    self.pager.is_pushed(slot, whole, pane)
+    let making = pane == comma_app_state::SpacesPane::PaneNewSpace
+    let theme = fn() -> comma_app_state::SpaceTheme { home_theme_shown(self.f.model, if making { space_draft_id } else { h.active.get() }) }
+    let ink = SpaceInk::{ tokens: space_tokens(theme) }
+    let back = fn() { self.act(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneWidgets)) }
+    let words = fn() -> String {
+      match pane {
+        comma_app_state::SpacesPane::PaneDecide => decide_words(self.f.model)
+        _ => msg("home_space_create_title")
+      }
+    }
+    let _ = slot.says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=words())) }))
+    comma_ui::theme_scope(space_theme_scope(theme), fn() {
+      let _ = slot.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+      if !making {
+        self.pane_head(slot, ink, words, back, tail=fn(head) { if pane == comma_app_state::SpacesPane::PaneDecide { decide_refresh(head, self.f, ink) } })
+      }
+      match pane {
+        comma_app_state::SpacesPane::PaneDecide => decide_pane(slot, self, ink)
+        _ => self.new_space(slot, ink, back)
+      }
+    })
+    self.escape_closes(slot, fn() { !slot.leaving() }, back)
+  })
+}
+
+// The way back, and what the pane is: arrow + title share one unified back button (`.comma-space-back`).
+fn HomeColumn::pane_head(self : HomeColumn, slot : view::View, ink : SpaceInk, words : () -> String, back : () -> Unit, tail~ : (view::View) -> Unit) -> Unit {
+  let _ = slot.box(fn(head : view::View) -> Unit {
+    let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+    column_insets(head)
+    let _ = head.box(fn(wrap : view::View) -> Unit {
+      let _ = wrap
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .basis(view::Live::Is(Some(0.0)))
+      .min_width(view::Live::Is(Some(0.0)))
+      .margin(view::Live::Is((comma_tokens::space_sm, 0.0, 0.0, 0.0)))
+      let _ = plain_button(wrap, fn() { msg("home_space_back") }, back, fn(b : view::View) {
+        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_sm))
+        .height(view::Live::Is(Some(bar_hit)))
+        .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_md, 0.0)))
+        .radius(view::Live::Is(comma_tokens::radius_md))
+        .ground(view::Live::By(fn() { ink.hover(hand.shown(b)) }))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+        let _ = comma_ui::icon_node(b, ic("ArrowLeftIcon"), comma_tokens::space_xl, fn() { comma_ui::mix(ink.primary(), hand.shown(b), ink.secondary()) })
+        let t = words_node(b, words, comma_tokens::type_scale_text_sm, fn() { ink.primary() }, max_lines=1, tabular=true)
+        let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      }, hover_ground=false)
+    })
+    tail(head)
+  })
+}
+
+// An icon alone, 28 square, on the Space's ground or a card of it; `turning`: what it asked for is being done.
+fn ink_button(v : view::View, ink : SpaceInk, label : () -> String, icon : String, press : () -> Unit, size~ : Double = bar_hit, glyph~ : Double = comma_tokens::space_xl, disabled~ : () -> Bool = fn() { false }, turning~ : () -> Bool = fn() { false }) -> view::View {
+  plain_button(v, label, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .alpha(view::Live::By(fn() { if disabled() { 0.5 } else { 1.0 } }))
+    .ground(view::Live::By(fn() { ink.hover(hand.shown(b)) }))
+    comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+    b.switch_by(turning, fn(g : view::View, on : Bool) -> Unit {
+      let mark = comma_ui::icon_node(g, ic(if on { "LoadingCircleIcon" } else { icon }), glyph, fn() { comma_ui::mix(ink.primary(), hand.shown(b), ink.secondary()) })
+      if on {
+        spins(mark)
+      }
+    })
+  }, disabled~, hover_ground=false)
+}
+
+// Words in the middle of the column.
+fn pane_words(v : view::View, words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular) -> Unit {
+  let _ = v.box(fn(w : view::View) -> Unit {
+    let _ = w.words(view::Live::By(words), look={ ..comma_ui::words_in(role, weight~, wrap=true), balance: true }).words_centered(view::Live::Is(true)).ink(view::Live::By(ink))
+  })
+}
+
+// ---- Create a Space
+
+fn HomeColumn::new_space(self : HomeColumn, slot : view::View, ink : SpaceInk, back : () -> Unit) -> Unit {
+  let m = self.f.model
+  let h = m.spaces_home
+  let pager = self.pager
+  let theme = fn() -> comma_app_state::SpaceTheme { home_theme_shown(m, space_draft_id) }
+  if pager.draft_over.v {
+    pager.draft_over.v = false
+    // (the one still on its way out keeps the name written in it)
+    pager.draft_name = ui::Field::new()
+    pager.draft_icon.set(signals::untracked(fn() { first_free_icon(h.layout.get().spaces) }))
+    self.act(comma_app_state::SpacesAct::SpacesTry(Some((space_draft_id, comma_app_state::SpaceTheme::plain()))))
+  } else {
+    // (what it was before the reader left this route)
+    self.act(comma_app_state::SpacesAct::SpacesTry(Some((space_draft_id, signals::untracked(fn() { pager.draft() })))))
+  }
+  let written = pager.draft_name
+  let named = signals::signal(comma_app_state::clean_space_name(written.text()) != "")
+  // (once it has gone, by any way out of it but another route: till then it shows what it was)
+  let _ = slot.owns(fn() {
+    if h.pane.untracked() == comma_app_state::SpacesPane::PaneNewSpace {
+      return
+    }
+    if h.trying.untracked() is Some((id, _)) && id == space_draft_id {
+      self.act(comma_app_state::SpacesAct::SpacesTry(None))
+    }
+  })
+  let create = fn() {
+    let name = comma_app_state::clean_space_name(written.text())
+    if name != "" {
+      self.act(comma_app_state::SpacesAct::SpacesCreate(name, pager.draft_icon.untracked(), signals::untracked(fn() { pager.draft() })))
+    }
+  }
+  let _ = slot.box(fn(body : view::View) -> Unit {
+    let _ = body.fill().min_height(view::Live::Is(Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle))
+    column_insets(body, top=comma_tokens::space_xl, foot=comma_tokens::space_xl)
+    let _ = body.box(fn(mark : view::View) -> Unit {
+      let _ = mark.lines_up(view::Live::Is(Some(view::Along::Middle)))
+      mark.switch_by(fn() { (pager.draft_icon.get(), space_icons_filled(self.f.model)) }, fn(i : view::View, k : (String, Bool)) -> Unit {
+        space_icon_view(i, k.0, false, pane_mark, fn() { ink.secondary() }, filled=k.1)
+      })
+    })
+    let _ = body.box(fn(t : view::View) -> Unit {
+      let _ = t.padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, comma_tokens::space_2xl))).gap(view::Live::Is(comma_tokens::space_xxs))
+      pane_words(t, fn() { msg("home_space_create_title") }, comma_tokens::type_scale_text_lg, fn() { ink.primary() }, weight=comma_tokens::weight_semibold)
+      pane_words(t, fn() { msg("home_space_create_body") }, comma_tokens::type_scale_text_sm, fn() { ink.tertiary() })
+    })
+    let _ = body.box(fn(fields : view::View) -> Unit {
+      let _ = fields.gap(view::Live::Is(comma_tokens::space_md))
+      let _ = fields.box(fn(line : view::View) -> Unit {
+        pane_field(line, ink)
+        let _ = line.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_lg, 0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+        self.icon_picker(line, ink)
+        let t = ui::field(
+          line,
+          written,
+          label=msg("home_space_name"),
+          placeholder=msg("home_space_name"),
+          max_length=comma_app_state::home_space_name_limit,
+          enter_sends=true,
+          edited=fn(s : String) { comma_ui::cause(fn() { named.set(comma_app_state::clean_space_name(s) != "") }) },
+          submitted=fn(_s : String) { create() },
+          size_by=fn() { comma_tokens::type_scale_text_sm.size },
+          line=comma_tokens::type_scale_text_sm.line,
+          colors_by=fn() { (ink.primary(), ink.tertiary(), ink.primary()) },
+        )
+        let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).focusable(view::Live::Is(true), keys=0).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+        let _ = t.ask_focus()
+      })
+      let _ = plain_button(fields, fn() { msg("home_space_theme") + " " + theme_name(theme()) }, fn() { self.pick_theme(space_draft_id) }, fn(b : view::View) {
+        pane_field(b, ink)
+        let _ = b.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+        let w = words_node(b, fn() { msg("home_space_theme") }, comma_tokens::type_scale_text_sm, fn() { ink.primary() }, max_lines=1)
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+        let _ = words_node(b, fn() { theme_name(theme()) }, comma_tokens::type_scale_text_sm, fn() { ink.tertiary() }, max_lines=1)
+        let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(3.5), fn() { ink.tertiary() })
+      })
+    })
+  })
+  let _ = slot.box(fn(foot : view::View) -> Unit {
+    let _ = foot.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs))
+    column_insets(foot, foot=comma_tokens::space_md)
+    let ready = fn() { named.get() }
+    let b = widget_button(foot, ink, fn() { msg("home_space_create") }, create, first=ready, height=pane_field_height, corner=comma_tokens::radius_lg, wide=true)
+    let _ = b.alpha(view::Live::By(fn() { if ready() { 1.0 } else { 0.5 } })).presses(view::Live::By(ready))
+    let _ = plain_button(foot, fn() { msg("people_cancel") }, back, fn(c : view::View) {
+      let hand = comma_ui::eased_by(c, fn() { comma_ui::lit(c, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+      let _ = c.height(view::Live::Is(Some(pane_field_height))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { ink.hover(hand.shown(c)) }))
+      let _ = words_node(c, fn() { msg("people_cancel") }, comma_tokens::type_scale_text_sm, fn() { ink.secondary() }, weight=comma_tokens::weight_medium)
+    })
+  })
+}
+
+// (a line of the form, 36 high, on a card's ground)
+fn pane_field(v : view::View, ink : SpaceInk) -> Unit {
+  let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(pane_field_height)))
+  comma_ui::face(v, fn() { comma_tokens::radius_lg }, fn() { ink.card() }, edge=fn() { (comma_tokens::border_width_0_5, ink.line()) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+}
+
+// (the first no Space wears yet; the house is Home's own)
+fn first_free_icon(spaces : Array[comma_app_state::HomeSpace]) -> String {
+  for i in comma_icons::space_icons {
+    let mut free = i.0 != "home"
+    for s in spaces {
+      free = free && s.icon != i.0
+    }
+    if free {
+      return i.0
+    }
+  }
+  "star"
+}
+
+// (the name of the preset whose colours a theme has; one of the reader's own has none)
+fn theme_name(t : comma_app_state::SpaceTheme) -> String {
+  match comma_app_state::preset_of(t.points) { Some(i) => preset_label(i); None => msg("space_theme_custom") }
+}
+
+// Every Space's icon filled, or in outline: one preference for all of them.
+fn filled_icons_toggle(tools : view::View, f : Frame, disabled : () -> Bool) -> Unit {
+  let m = f.model
+  let on = fn() { space_icons_filled(m) }
+  let b = plain_button(tools, fn() { msg("home_space_icon_filled") }, fn() {
+    let next = if signals::untracked(on) { "false" } else { "true" }
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::space_icons_filled_pref, next))))
+  }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b
+    .width(view::Live::Is(Some(comma_tokens::space_4xl)))
+    .height(view::Live::Is(Some(comma_tokens::space_4xl)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().text_primary, if !on() { 0.035 } else if comma_ui::is_dark() { 0.13 } else { 0.09 }) }))
+    .edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+    .alpha(view::Live::By(fn() { if disabled() { comma_tokens::opacity_disabled } else { 1.0 } }))
+    b.switch_by(on, fn(g : view::View, filled : Bool) -> Unit {
+      let _ = comma_ui::icon_node(g, ic(if filled { "PaintBucketFilledIcon" } else { "PaintBucketIcon" }), comma_tokens::space_xl, fn() {
+        let k = comma_ui::colors()
+        if filled { k.text_primary } else { comma_ui::mix(k.text_primary, hand.shown(g), k.text_tertiary) }
+      })
+    })
+  }, disabled~, hover_ground=false)
+  let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("home_space_icon_filled"), pressed=on(), disabled=disabled())) }))
+  comma_ui::tooltip_node(f.layer, b, fn() { msg("home_space_icon_filled") }, side=view::Side::Top)
+}
+
+// Shared searchable Icons / Emoji picker popup anchored to `anchor`.
+fn HomeColumn::space_icon_picker_popup(self : HomeColumn, anchor : view::View, open : signals::Signal[Bool], current : () -> String, on_pick : (String) -> Unit, side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start) -> Unit {
+  let tab = signals::signal(0)
+  let query = signals::signal("")
+  let search = ui::Field::new()
+  let scroll = view::Scroll::new()
+  anchor.reacts(fn() { open.get() }, fn(is_open : Bool) {
+    if is_open {
+      tab.set(if is_space_emoji(signals::untracked(current)) { 1 } else { 0 })
+      search.set("")
+      query.set("")
+      scroll.spring_to(0.0)
+    }
+  })
+  let panel_w = Float::from_int(space_icons_a_row).to_double() * space_icon_cell + Float::from_int(space_icons_a_row - 1).to_double() * comma_tokens::space_xs + 2.0 * comma_tokens::space_lg
+  comma_ui::popup_node(self.f.layer, anchor, open, fn(p : view::View) {
+    let _ = p.gap(view::Live::Is(comma_tokens::space_md))
+    // Segmented Icons / Emoji tabs (neutral well + pure-transform sliding thumb, zero per-frame relayout)
+    let _ = p.box(fn(tabs : view::View) -> Unit {
+      let pad = comma_tokens::space_xxs
+      let tabs_w = panel_w - 2.0 * comma_tokens::space_lg
+      let thumb_w = (tabs_w - 3.0 * pad) / 2.0
+      let thumb_travel = thumb_w + pad
+      let slide = comma_ui::eased_by(
+        tabs,
+        fn() { tab.get() == 1 },
+        if signals::untracked(fn() { ui::reduced_motion() }) { 0.0 } else { comma_tokens::ms_state_change },
+        comma_tokens::ease_surface_smooth_out,
+      )
+      let _ = tabs
+      .row(view::Live::Is(true))
+      .gap(view::Live::Is(pad))
+      .padding(view::Live::Is((pad, pad, pad, pad)))
+      .radius(view::Live::Is(comma_tokens::radius_md))
+      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().text_primary, 0.06) }))
+      .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) }))
+      .says(view::Live::Is(Some(view::said(view::Role::TabList, label=msg("home_space_icon")))))
+      let _ = tabs.box(fn(thumb : view::View) -> Unit {
+        let _ = thumb
+        .over(view::Live::Is(true), edges=(Some(pad), Some(pad), None, Some(pad)))
+        .width(view::Live::Is(Some(thumb_w)))
+        .points(view::Live::Is(false))
+        .radius(view::Live::Is(comma_tokens::radius_sm))
+        .ground(view::Live::By(fn() {
+          if comma_ui::is_dark() {
+            comma_ui::colors().bg_secondary_hover
+          } else {
+            comma_ui::colors().bg_primary
+          }
+        }))
+        .edge(view::Live::By(fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) }))
+        .shadow(view::Live::By(fn() {
+          let l = comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+          if l.length() > 0 { (l[0].blur / 2.0, l[0].y, l[0].color) } else { (0.0, 0.0, 0L) }
+        }))
+        .offset(view::Live::By(fn() { (thumb_travel * slide.shown(thumb), 0.0) }))
+      })
+      let tab_btn = fn(index : Int, label_key : String) -> view::View {
+        let on = fn() { tab.get() == index }
+        let btn = plain_button(tabs, fn() { msg(label_key) }, fn() {
+          comma_ui::cause(fn() {
+            tab.set(index)
+            scroll.spring_to(0.0)
+          })
+        }, fn(c : view::View) {
+          let _ = c
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          // (`h-[26px]`: crisp segmented thumb height inside 30px track)
+          .height(view::Live::Is(Some(comma_ui::tw(6.5))))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .radius(view::Live::Is(comma_tokens::radius_sm))
+          let _ = words_node(
+            c,
+            fn() { msg(label_key) },
+            comma_tokens::type_scale_text_xs,
+            fn() {
+              let k = comma_ui::colors()
+              let t = slide.shown(c)
+              let active_t = if index == 1 { t } else { 1.0 - t }
+              comma_ui::mix(k.text_primary, active_t, k.text_tertiary)
+            },
+            weight=comma_tokens::weight_medium,
+            max_lines=1,
+          )
+        }, hover_ground=false)
+        let _ = btn.says(view::Live::By(fn() { Some(view::said(view::Role::Tab, label=msg(label_key), selected=on())) }))
+        btn
+      }
+      let icons_btn = tab_btn(0, "home_space_icon_tab_icons")
+      let emoji_btn = tab_btn(1, "home_space_icon_tab_emoji")
+      let _ = tabs.on_key(fn(k : view::Key) -> Bool {
+        if k.mods == 0 && k.code == ui::key_code_left {
+          comma_ui::cause(fn() {
+            tab.set(0)
+            scroll.spring_to(0.0)
+            let _ = icons_btn.ask_focus()
+          })
+          true
+        } else if k.mods == 0 && k.code == ui::key_code_right {
+          comma_ui::cause(fn() {
+            tab.set(1)
+            scroll.spring_to(0.0)
+            let _ = emoji_btn.ask_focus()
+          })
+          true
+        } else {
+          false
+        }
+      })
+    })
+    let _ = p.box(fn(tools : view::View) -> Unit {
+      let _ = tools.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+      // Search input (32px height, 8px radius, crisp 1px hairline border)
+      let _ = tools.box(fn(bar : view::View) -> Unit {
+        let _ = bar
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .height(view::Live::Is(Some(comma_tokens::space_4xl)))
+        .gap(view::Live::Is(comma_tokens::space_sm))
+        // (`px-[10px]`: search field horizontal inset)
+        .padding(view::Live::Is((comma_ui::tw(2.5), 0.0, comma_ui::tw(2.5), 0.0)))
+        .radius(view::Live::Is(comma_tokens::radius_md))
+        .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().text_primary, 0.035) }))
+        .edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+        let _ = comma_ui::icon_node(bar, ic("SearchIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_tertiary })
+        let f = ui::field(
+          bar,
+          search,
+          label=msg("home_space_icon_search"),
+          placeholder=msg("home_space_icon_search"),
+          edited=fn(s : String) {
+            comma_ui::cause(fn() {
+              query.set(s)
+              scroll.spring_to(0.0)
+            })
+          },
+          size_by=fn() { comma_tokens::type_scale_text_sm.size },
+          line=comma_tokens::type_scale_text_sm.line,
+          colors_by=fn() { let k = comma_ui::colors(); (k.text_primary, k.text_placeholder, k.text_primary) },
+        )
+        let _ = f.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).focusable(view::Live::Is(true), keys=0).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+        bar.show(fn() { query.get() != "" }, fn(clear_slot : view::View) -> Unit {
+          let _ = plain_button(clear_slot, fn() { msg("common_close") }, fn() {
+            comma_ui::cause(fn() {
+              search.set("")
+              query.set("")
+              scroll.spring_to(0.0)
+            })
+          }, fn(cb : view::View) {
+            let _ = cb
+            .width(view::Live::Is(Some(comma_ui::tw(4.5))))
+            .height(view::Live::Is(Some(comma_ui::tw(4.5))))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .radius(view::Live::Is(comma_tokens::radius_xs))
+            let _ = comma_ui::icon_node(cb, ic("XIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_tertiary })
+          })
+        })
+      })
+      // (it keeps its place among the emoji, with nothing to fill: the field beside it stays as wide)
+      filled_icons_toggle(tools, self.f, fn() { tab.get() != 0 })
+    })
+    // Fixed-height scrollable grid (exact 6 rows = 224px, zero mid-row clipping)
+    let _ = p.box(fn(area : view::View) -> Unit {
+      let _ = area.height(view::Live::Is(Some(space_icon_scroll_height))).clips(view::Live::Is(true))
+      let _ = area.scrolls(scroll, fn(grid : view::View) -> Unit {
+        let _ = grid.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xs)))
+        grid.switch_by(fn() { (tab.get(), query.get(), space_icons_filled(self.f.model)) }, fn(body : view::View, key : (Int, String, Bool)) -> Unit {
+          let (cur_tab, cur_query, filled) = key
+          let items = if cur_tab == 0 {
+            filter_space_catalog(space_icon_search_index(), cur_query)
+          } else {
+            filter_space_catalog(space_emoji_search_index(), cur_query)
+          }
+          if items.length() == 0 {
+            let _ = body.box(fn(empty : view::View) -> Unit {
+              let _ = empty.height(view::Live::Is(Some(space_icon_scroll_height))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+              let _ = words_node(empty, fn() { msg("home_space_icon_empty") }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+            })
+            return
+          }
+          let _ = body.gap(view::Live::Is(comma_tokens::space_xs))
+          let is_chosen = body.selected(fn() { Some(current()) })
+          let mut at = 0
+          while at < items.length() {
+            let from = at
+            let _ = body.box(fn(row : view::View) -> Unit {
+              let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+              for i in from..<(from + space_icons_a_row) {
+                if i >= items.length() {
+                  break
+                }
+                let choice = items[i]
+                let c = plain_button(row, fn() { choice }, fn() {
+                  comma_ui::cause(fn() {
+                    on_pick(choice)
+                    open.set(false)
+                  })
+                }, fn(c : view::View) {
+                  let on = fn() { is_chosen(choice) }
+                  let hand = comma_ui::eased_by(c, fn() { comma_ui::lit(c, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+                  let _ = c
+                  .width(view::Live::Is(Some(space_icon_cell)))
+                  .height(view::Live::Is(Some(space_icon_cell)))
+                  .shrink(view::Live::Is(0.0))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .lies_along(view::Live::Is(view::Lies::Middle))
+                  .radius(view::Live::Is(comma_tokens::radius_md))
+                  .ground(view::Live::By(fn() {
+                    let k = comma_ui::colors()
+                    let dark = comma_ui::is_dark()
+                    if on() {
+                      comma_ui::alpha(k.text_primary, if dark { 0.13 } else { 0.09 })
+                    } else {
+                      comma_ui::alpha(k.text_primary, (if dark { 0.06 } else { 0.045 }) * hand.shown(c))
+                    }
+                  }))
+                  .edge(view::Live::By(fn() {
+                    if on() {
+                      let k = comma_ui::colors()
+                      let dark = comma_ui::is_dark()
+                      (comma_tokens::border_width_default, comma_ui::alpha(k.text_primary, if dark { 0.15 } else { 0.11 }))
+                    } else {
+                      (0.0, 0x00000000L)
+                    }
+                  }))
+                  space_icon_view(c, choice, false, space_icon_glyph, fn() {
+                    let k = comma_ui::colors()
+                    if on() {
+                      k.text_primary
+                    } else {
+                      comma_ui::mix(k.text_primary, hand.shown(c), k.text_secondary)
+                    }
+                  }, filled~)
+                }, hover_ground=false)
+                let _ = c.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=choice, pressed=is_chosen(choice))) }))
+              }
+            })
+            at += space_icons_a_row
+          }
+        })
+      }, slop=ui::touch_slop())
+    })
+  // (`rounded-[14px]`: refined floating picker corner radius, 12px uniform inset)
+  }, label=msg("home_space_icon"), px=panel_w, menu_surface=false, inset=comma_tokens::space_lg, radius=comma_ui::tw(3.5), shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, offset=comma_tokens::space_md, side~, along~, scrollable=false)
+}
+
+// The icon or emoji it will wear, and a searchable panel with Icons / Emoji tabs to pick another from.
+fn HomeColumn::icon_picker(self : HomeColumn, line : view::View, ink : SpaceInk) -> Unit {
+  let pager = self.pager
+  let open = signals::signal(false)
+  let toggle = fn() {
+    comma_ui::cause(fn() { open.set(!open.untracked()) })
+  }
+  let b = plain_button(line, fn() { msg("home_space_icon") }, toggle, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || open.get() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b
+    .width(view::Live::Is(Some(bar_hit)))
+    .height(view::Live::Is(Some(bar_hit)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_sm))
+    .ground(view::Live::By(fn() { ink.hover(hand.shown(b)) }))
+    b.switch_by(fn() { (pager.draft_icon.get(), space_icons_filled(self.f.model)) }, fn(i : view::View, k : (String, Bool)) -> Unit {
+      space_icon_view(i, k.0, false, comma_tokens::space_xl, fn() { ink.secondary() }, filled=k.1)
+    })
+  }, hover_ground=false)
+  self.space_icon_picker_popup(b, open, fn() { pager.draft_icon.get() }, fn(choice : String) {
+    comma_ui::cause(fn() { pager.draft_icon.set(choice) })
+  })
+}
+
+///|
+/// Resolves the live target Space, falling back to the active or default Space if the chosen Space was removed.
+fn widget_target_space(m : comma_app_state::AppModel, target_id : String) -> Option[comma_app_state::HomeSpace] {
+  let h = m.spaces_home
+  let layout = h.layout.get()
+  match layout.space(target_id) {
+    Some(s) => Some(s)
+    None =>
+      match layout.space(h.active.get()) {
+        Some(s) => Some(s)
+        None => {
+          for s in layout.spaces {
+            if s.is_default {
+              return Some(s)
+            }
+          }
+          if layout.spaces.length() > 0 {
+            Some(layout.spaces[0])
+          } else {
+            None
+          }
+        }
+      }
+  }
+}
+
+///|
+/// Splits `home_widget_in_space` around `{space}` into `(before, after)` affixes so the Space's
+/// icon sits directly before its name in every locale ("In [icon] Home", "放在 [icon] 主页").
+fn space_in_affixes() -> (String, String) {
+  let mark = "\u{0000}"
+  let raw = msg("home_widget_in_space", args=[("space", mark)])
+  let parts = raw.split(mark)
+  if parts.length() >= 2 {
+    (parts[0].trim().to_string(), parts[1].trim().to_string())
+  } else {
+    ("", "")
+  }
+}
+
+///|
+/// Renders "In [icon] Home" reactively from the live Space list, reusing the single-source `space_icon_view`.
+fn space_in_label(v : view::View, m : comma_app_state::AppModel, target : () -> String, text_ink : () -> Int64, icon_ink : () -> Int64) -> Unit {
+  let h = m.spaces_home
+  let current = fn() { widget_target_space(m, target()) }
+  let before = fn() { space_in_affixes().0 }
+  let after = fn() { space_in_affixes().1 }
+  let name = fn() {
+    match current() {
+      Some(s) => space_name(s)
+      None => msg("nav_home")
+    }
+  }
+  v.show(fn() { before() != "" }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = words_node(slot, before, comma_tokens::type_scale_text_sm, text_ink, max_lines=1)
+  })
+  v.switch_by(fn() {
+    match current() {
+      Some(s) => (s.icon, s.is_default, space_icons_filled(m))
+      None => ("", true, space_icons_filled(m))
+    }
+  }, fn(i : view::View, k : (String, Bool, Bool)) -> Unit {
+    space_icon_view(i, k.0, k.1, comma_ui::tw(3.5), icon_ink, filled=k.2)
+  })
+  let _ = words_node(v, name, comma_tokens::type_scale_text_sm, text_ink, max_lines=1)
+  v.show(fn() { after() != "" }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = words_node(slot, after, comma_tokens::type_scale_text_sm, text_ink, max_lines=1)
+  })
+}
+
+///|
+/// Which Space a widget goes to ("In [icon] Today"), and the others to pick from.
+fn widget_space_picker(v : view::View, m : comma_app_state::AppModel, layer : comma_ui::Layer, ink : SpaceInk, target : () -> String, picked : (String) -> Unit) -> Unit {
+  let h = m.spaces_home
+  let open = signals::signal(false)
+  let words = fn() -> String {
+    let label = match widget_target_space(m, target()) {
+      Some(s) => space_name(s)
+      None => msg("nav_home")
+    }
+    msg("home_widget_in_space", args=[("space", label)])
+  }
+  let b = plain_button(v, words, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || open.get() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xs))
+    .height(view::Live::Is(Some(bar_hit)))
+    .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_xs, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { ink.hover(hand.shown(b)) }))
+    space_in_label(b, m, target, fn() { ink.secondary() }, fn() { ink.secondary() })
+    let _ = comma_ui::icon_node(b, ic("ChevronDownSmallIcon"), comma_ui::tw(3.5), fn() { ink.tertiary() })
+  }, hover_ground=false)
+  comma_ui::menu_node(layer, b, open, fn() {
+    let layout = h.layout.get()
+    let resolved_id = match widget_target_space(m, target()) {
+      Some(s) => s.id
+      None => target()
+    }
+    let rows : Array[comma_ui::MenuRow] = []
+    for s in layout.spaces {
+      let id = s.id
+      rows.push(space_menu_row(s, fn() { picked(id) }, filled=space_icons_filled(m), checked=id == resolved_id))
+    }
+    rows
+  }, label=msg("home_space_region"), width=comma_ui::tw(48.0))
+}

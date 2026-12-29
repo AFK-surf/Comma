@@ -49,7 +49,7 @@ export function replyThreadDraft(
   thread: readonly ChatMessage[]
 ): ChatMessage | undefined {
   const parentId = draft?.sourceMessageIds.at(-1);
-  if (!draft?.text || !parentId) return undefined;
+  if ((!draft?.text && draft?.ui === undefined) || !parentId) return undefined;
   const parent = thread.find((message) => message.messageId === parentId);
   if (!parent) return undefined;
   return {

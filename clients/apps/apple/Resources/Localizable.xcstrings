@@ -1028,6 +1028,40 @@
         }
       }
     },
+    "Couldn’t sign in with this Apple ID. Sign in with email instead." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t sign in with this Apple ID. Sign in with email instead."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法使用此 Apple ID 登录，请改用邮箱。"
+          }
+        }
+      }
+    },
+    "Couldn’t sign in with this Google account. Sign in with email instead." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn’t sign in with this Google account. Sign in with email instead."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法使用此 Google 账号登录，请改用邮箱。"
+          }
+        }
+      }
+    },
     "Couldn’t stop this task." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -8429,6 +8463,23 @@
         }
       }
     },
+    "This video format isn’t supported on this device." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This video format isn’t supported on this device."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此设备不支持播放该视频格式。"
+          }
+        }
+      }
+    },
     "Couldn’t confirm that message notifications are off. Please try again." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -15167,6 +15218,23 @@
         }
       }
     },
+    "Reconnecting…" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reconnecting…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在重新连接…"
+          }
+        }
+      }
+    },
     "Red" : {
       "localizations" : {
         "en" : {
@@ -17994,23 +18062,6 @@
     "This app was removed or is no longer shared with this workspace." : {
 
     },
-    "This Apple ID is already linked to another account." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This Apple ID is already linked to another account."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这个 Apple ID 已关联到其他账号。"
-          }
-        }
-      }
-    },
     "This conversation is no longer available." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -18058,17 +18109,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "本设备"
-          }
-        }
-      }
-    },
-    "This Google account is already linked to another account." : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "此 Google 账号已关联其他账号。"
           }
         }
       }
@@ -22639,6 +22679,23 @@
         }
       }
     },
+    "Some messages may be missing. Retry to sync." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Some messages may be missing. Retry to sync."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分消息可能缺失，请重试同步。"
+          }
+        }
+      }
+    },
     "Sources" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -25605,6 +25662,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "点下面任意一项就能直接开个 Task，或者直接跟我说你想先处理哪件。"
+          }
+        }
+      }
+    },
+    "Tap to refresh" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tap to refresh"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "轻点刷新"
           }
         }
       }

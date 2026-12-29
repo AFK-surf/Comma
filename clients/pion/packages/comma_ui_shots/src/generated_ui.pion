@@ -26,6 +26,12 @@ fn generated_ui_pages() -> Array[(String, Double, Double, Int)] {
     ("99-home-widgets", 1048.0, 1064.0, 13504),
     ("99-home-widgets-expanded", 1424.0, 1180.0, 13505),
     ("99-home-widgets-chat", 1424.0, 1180.0, 13506),
+    // (the same three through `v5_to_cir`: they look as the ones above)
+    ("99-home-widgets-cir", 1048.0, 1064.0, 13515),
+    ("99-home-widgets-expanded-cir", 1424.0, 1180.0, 13516),
+    ("99-home-widgets-chat-cir", 1424.0, 1180.0, 13517),
+    // (CIR v1 native cards: colorful evenodd Svg + Grid monitor, Diff swipe + Input filter, legacy v5 via v5_to_cir)
+    ("99-cir-v1-cards", 1040.0, 864.0, 13507),
   ]
 }
 
@@ -39,12 +45,16 @@ fn generated_ui_own_page(root : view::View, which : Int, w : Double, h : Double)
     declarative_ui_shot_page(root, w, h, which)
     return true
   }
-  if which == 13504 {
-    home_widgets_shot_page(root, w, h)
+  if which == 13504 || which == 13515 {
+    home_widgets_shot_page(root, w, h, which == 13515)
     return true
   }
-  if which == 13505 || which == 13506 {
-    open_widgets_shot_page(root, w, h, which == 13506)
+  if which == 13505 || which == 13506 || which == 13516 || which == 13517 {
+    open_widgets_shot_page(root, w, h, which == 13506 || which == 13517, which >= 13516)
+    return true
+  }
+  if which == 13507 {
+    cir_v1_cards_shot_page(root, w, h)
     return true
   }
   false
@@ -146,15 +156,20 @@ fn declarative_ui_shot_page(root : view::View, w : Double, h : Double, which : I
   })
 }
 
-// (the widgets every renderer draws, from a file of `clients/shared` named by its own name, each with its id)
-fn shared_widgets(file : String) -> Array[(String, json::Json)] {
-  match film::read_file_bytes("../shared/" + file) {
+// (the widgets every renderer draws, from a file of `clients/shared` named by its own name, each with its id; `cir`: as
+// `v5_to_cir` makes them)
+fn shared_widgets(file : String, cir : Bool) -> Array[(String, json::Json)] {
+  let found = match film::read_file_bytes("../shared/" + file) {
     Some(bytes) => match json::parse(comma_app_state::file_text(bytes)) {
       Ok(doc) => match doc.as_obj() { Some(o) => o.entries(); None => [] }
       Err(_) => []
     }
     None => []
   }
+  if !cir { return found }
+  let made : Array[(String, json::Json)] = []
+  for e in found { made.push((e.0, comma_app::v5_to_cir(e.1))) }
+  made
 }
 
 fn widgets_shot_model(w : Double, h : Double) -> comma_app_state::AppModel {
@@ -188,14 +203,14 @@ fn widgets_shot_root(root : view::View, gap : Double, body : (view::View) -> Uni
 }
 
 // (the Home widgets at a tile's two sizes: `Regular` 154 x 154, and `Large` 320 wide and 154 to 320 high)
-fn home_widgets_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+fn home_widgets_shot_page(root : view::View, w : Double, h : Double, cir : Bool) -> Unit {
   let m = widgets_shot_model(w, h)
   let small = comma_ui::tw(38.5)
   let wide = comma_ui::tw(80.0)
   let gap = comma_tokens::space_lg
   widgets_shot_root(root, gap, fn(page : view::View) {
     let _ = page.wraps(view::Live::Is(Some(gap)))
-    for e in shared_widgets("home-widgets.json") {
+    for e in shared_widgets("home-widgets.json", cir) {
       for tile in [(comma_app::ViewSize::Regular, small, small), (comma_app::ViewSize::Large, wide, wide)] {
         page.box(fn(at : view::View) -> Unit {
           let _ = at.width(view::Live::Is(Some(tile.1))).min_height(view::Live::Is(Some(small))).max_height(view::Live::Is(Some(tile.2)))
@@ -207,9 +222,9 @@ fn home_widgets_shot_page(root : view::View, w : Double, h : Double) -> Unit {
 }
 
 // (the Home widgets opened, or generated cards as a chat message shows them, in three columns)
-fn open_widgets_shot_page(root : view::View, w : Double, h : Double, chat : Bool) -> Unit {
+fn open_widgets_shot_page(root : view::View, w : Double, h : Double, chat : Bool, cir : Bool) -> Unit {
   let m = widgets_shot_model(w, h)
-  let widgets = shared_widgets(if chat { "chat-widgets.json" } else { "home-widgets.json" })
+  let widgets = shared_widgets(if chat { "chat-widgets.json" } else { "home-widgets.json" }, cir)
   let size = if chat { comma_app::ViewSize::Chat } else { comma_app::ViewSize::Expanded }
   let gap = comma_tokens::space_2xl
   widgets_shot_root(root, gap, fn(page : view::View) {
@@ -223,5 +238,56 @@ fn open_widgets_shot_page(root : view::View, w : Double, h : Double, chat : Bool
         }
       })
     }
+  })
+}
+
+fn cir_v1_cards_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+  // 1) Colorful <Svg> evenodd + <Grid> icon monitor card (CIR v1)
+  let svg_monitor = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Cluster Health: 99.98% uptime across 3 regions\",\"clock\":\"none\",\"consts\":[\"Prometheus\"],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Cluster Health\",\"subtitle\":\"3 regions · live telemetry\",\"source\":\"Prometheus\"},\"children\":[1,2,3,4]},{\"type\":\"Svg\",\"props\":{\"viewBox\":\"0 0 320 92\",\"ariaLabel\":\"Cluster uptime ring and region load\",\"shapes\":[{\"type\":\"Path\",\"d\":\"M 48 12 A 34 34 0 1 0 48 80 A 34 34 0 1 0 48 12 Z M 48 24 A 22 22 0 1 1 48 68 A 22 22 0 1 1 48 24 Z\",\"fill\":\"#10B981\",\"darkFill\":\"#34D399\",\"stroke\":\"#047857\",\"darkStroke\":\"#6EE7B7\",\"strokeWidth\":1.5,\"fillRule\":\"evenodd\"},{\"type\":\"G\",\"children\":[{\"type\":\"Rect\",\"x\":108,\"y\":26,\"width\":28,\"height\":52,\"rx\":5,\"fill\":\"#3B82F6\",\"darkFill\":\"#60A5FA\",\"stroke\":\"none\"},{\"type\":\"Rect\",\"x\":148,\"y\":16,\"width\":28,\"height\":62,\"rx\":5,\"fill\":\"#8B5CF6\",\"darkFill\":\"#A78BFA\",\"stroke\":\"none\"},{\"type\":\"Rect\",\"x\":188,\"y\":36,\"width\":28,\"height\":42,\"rx\":5,\"fill\":\"#F59E0B\",\"darkFill\":\"#FBBF24\",\"stroke\":\"none\"},{\"type\":\"Polyline\",\"points\":\"232,62 254,40 278,48 302,22\",\"fill\":\"none\",\"stroke\":\"#0EA5E9\",\"darkStroke\":\"#38BDF8\",\"strokeWidth\":2.5,\"strokeLinecap\":\"round\",\"strokeLinejoin\":\"round\"},{\"type\":\"Circle\",\"cx\":302,\"cy\":22,\"r\":4,\"fill\":\"#0EA5E9\",\"darkFill\":\"#38BDF8\",\"stroke\":\"none\"}]}]}},{\"type\":\"Divider\"},{\"type\":\"Grid\",\"props\":{\"cols\":3},\"children\":[5,6,7]},{\"type\":\"Row\",\"props\":{\"gap\":\"sm\"},\"children\":[8,9,10]},{\"type\":\"Metric\",\"props\":{\"label\":\"Uptime\",\"value\":\"99.98%\",\"delta\":{\"value\":\"0.02%\",\"direction\":\"up\",\"good\":true}}},{\"type\":\"Metric\",\"props\":{\"label\":\"P99 Latency\",\"value\":\"42 ms\",\"delta\":{\"value\":\"6 ms\",\"direction\":\"down\",\"good\":true}}},{\"type\":\"Metric\",\"props\":{\"label\":\"Nodes\",\"value\":\"24/24\"}},{\"type\":\"Badge\",\"props\":{\"text\":\"Tokyo OK\",\"tone\":\"success\"}},{\"type\":\"Badge\",\"props\":{\"text\":\"Frankfurt OK\",\"tone\":\"info\"}},{\"type\":\"Badge\",\"props\":{\"text\":\"Virginia OK\",\"tone\":\"brand\"}}],\"root\":0}"
+
+  // 2) <Diff mode="swipe"> dual-slot compare + <Input> local filter interactive card (CIR v1)
+  let diff_filter = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"Release Diff & Service Filter\",\"clock\":\"none\",\"consts\":[\"name\",\"ms\",\" ms\"],\"data\":{\"services\":[{\"name\":\"Gateway\",\"ms\":\"12 ms\"},{\"name\":\"Billing\",\"ms\":\"28 ms\"},{\"name\":\"Search\",\"ms\":\"19 ms\"}]},\"state\":{\"q\":{\"type\":\"string\",\"init\":\"\",\"persist\":false},\"split\":{\"type\":\"number\",\"init\":0.52,\"persist\":true}},\"exprs\":[[\"filter\",[\"data\",\"services\"],[\"includes\",[\"lower\",[\"get\",[\"item\"],\"name\"]],[\"lower\",[\"state\",\"q\"]]]],[\"get\",[\"item\"],\"name\"],[\"get\",[\"item\"],\"ms\"]],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"Release Diff & Service Filter\",\"subtitle\":\"v2.4 → v2.5 Canary\",\"source\":\"CI Pipeline\"},\"children\":[1,2,3,4]},{\"type\":\"Diff\",\"props\":{\"mode\":\"swipe\",\"beforeLabel\":\"v2.4 Stable\",\"afterLabel\":\"v2.5 Canary\",\"bind\":\"split\",\"initial\":0.52},\"children\":[5,6]},{\"type\":\"Divider\"},{\"type\":\"Input\",\"props\":{\"bind\":\"q\",\"placeholder\":\"Filter services…\",\"clearable\":true}},{\"type\":\"Stack\",\"each\":{\"listExpr\":0,\"templateNode\":7}},{\"type\":\"Metric\",\"props\":{\"label\":\"P99 Latency\",\"value\":\"58 ms\",\"caption\":\"v2.4 Stable\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"P99 Latency\",\"value\":\"42 ms\",\"caption\":\"v2.5 Canary\"}},{\"type\":\"Row\",\"props\":{\"justify\":\"between\"},\"children\":[8,9]},{\"type\":\"Text\",\"props\":{\"text\":{\"$expr\":1}}},{\"type\":\"Badge\",\"props\":{\"label\":{\"$expr\":2},\"tone\":\"muted\"}}],\"root\":0}"
+
+  // 3) Legacy v5 card converted via v5_to_cir and rendered by the unified CIR v1 stack
+  let legacy_v5_raw = "{\"version\":5,\"state\":{\"servings\":7},\"summary\":\"Bagels for 7\",\"view\":{\"type\":\"surface\",\"title\":\"Bagel Recipe Scaler (v5 → CIR)\",\"subtitle\":\"Normalized via v5_to_cir\",\"source\":\"King Arthur Baking\",\"children\":[{\"type\":\"stepper\",\"bind\":\"servings\",\"label\":\"Bagels\",\"min\":1,\"max\":24},{\"type\":\"divider\"},{\"type\":\"kv\",\"items\":[{\"label\":\"Bread flour\",\"value\":\"{round(servings * 62.5)} g\"},{\"label\":\"Warm water\",\"value\":\"{round(servings * 35)} g\"},{\"label\":\"Salt\",\"value\":\"{round(servings * 1.5)} g\"},{\"label\":\"Instant yeast\",\"value\":\"{round(servings * 0.55, 1)} g\"}]},{\"type\":\"row\",\"justify\":\"between\",\"children\":[{\"type\":\"text\",\"role\":\"caption\",\"text\":\"Boil 60 s a side, bake 20 min at 220 °C\"},{\"type\":\"button\",\"label\":\"Add to list\",\"variant\":\"primary\",\"action\":{\"request\":\"Add ingredients for {servings} bagels\"}}]}]}}"
+  let legacy_v5 = match json::parse(legacy_v5_raw) {
+    Ok(d) => match json::stringify(comma_app::v5_to_cir(d)) { Ok(s) => s; Err(_) => legacy_v5_raw }
+    Err(_) => legacy_v5_raw
+  }
+
+  // 4) Figures of words side by side: one size for both, the one the longest takes
+  let long_figures = "{\"version\":6,\"format\":\"cir/1\",\"summary\":\"电暖气和热泵\",\"clock\":\"none\",\"consts\":[1],\"data\":{},\"state\":{},\"exprs\":[],\"handlers\":[],\"nodes\":[{\"type\":\"Surface\",\"props\":{\"title\":\"同样 1 度电，能换多少热\"},\"children\":[1]},{\"type\":\"Grid\",\"props\":{\"cols\":2},\"children\":[2,3]},{\"type\":\"Metric\",\"props\":{\"label\":\"电暖气\",\"value\":\"1 度电 → 1 度热\",\"caption\":\"电直接变热，到顶了\"}},{\"type\":\"Metric\",\"props\":{\"label\":\"热泵\",\"value\":\"1 度电 → 3~4 度热\",\"caption\":\"多出来的是从外面搬来的\"}}],\"root\":0}"
+
+  let m = widgets_shot_model(w, h)
+  let mk = fn(idx : Int, title : String, summary : String, payload : String) -> comma_app_state::Card {
+    comma_app_state::Card::UiWidget(comma_app_state::UiWidget::{
+      id: "ui:cir-shot:\{idx}",
+      message_id: "m-cir-shot",
+      thread: "t-cir-shot",
+      title,
+      summary,
+      content_id: "c-cir-shot-\{idx}",
+      state_key: "k-cir-shot-\{idx}",
+      payload_json: payload,
+      origin_task_id: "",
+    })
+  }
+  let c0 = mk(0, "Cluster Health", "Cluster Health", svg_monitor)
+  let c1 = mk(1, "Release Diff & Service Filter", "Release Diff & Service Filter", diff_filter)
+  let c2 = mk(2, "Bagel Recipe Scaler (v5 -> CIR)", "Bagels for 7", legacy_v5)
+  let c3 = mk(3, "电暖气和热泵", "电暖气和热泵", long_figures)
+
+  let _ = root.box(fn(page : view::View) -> Unit {
+    let _ = page.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_2xl)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl))).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    page.box(fn(left : view::View) -> Unit {
+      let _ = left.width(view::Live::Is(Some(comma_ui::tw(110.0)))).gap(view::Live::Is(comma_tokens::space_2xl))
+      let _ = comma_app::card_node(left, m, c0)
+      let _ = comma_app::card_node(left, m, c2)
+    })
+    page.box(fn(right : view::View) -> Unit {
+      let _ = right.width(view::Live::Is(Some(comma_ui::tw(110.0)))).gap(view::Live::Is(comma_tokens::space_2xl))
+      let _ = comma_app::card_node(right, m, c1)
+      let _ = comma_app::card_node(right, m, c3)
+    })
   })
 }

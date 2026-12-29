@@ -107,6 +107,31 @@ describe("a file a media element plays in ranges", () => {
       status: "ready",
       url: "https://blobs.example.test/b/clip?X-Amz-Signature=t2",
     });
+    expect(minted).toBe(2);
+  });
+
+  it("evicts the expiring URL before reminting even if the wall clock sits right at the freshness boundary", async () => {
+    const t = setup();
+    let minted = 0;
+    t.api.on("POST", `${attachmentPath}/media`, () => {
+      minted += 1;
+      return json(200, {
+        url: `https://blobs.example.test/b/clip?X-Amz-Signature=edge${minted}`,
+        expires_at: Math.floor(t.time.now() / 1000) + 120,
+      });
+    });
+    const shown = t.watch(attachment);
+    await t.time.pass(100);
+    expect(shown.value()).toEqual({ status: "ready", url: "comma-file://stream/1" });
+    expect(minted).toBe(1);
+
+    // Advance exactly to REMINT_BEFORE_MS; even at the boundary, renewal must mint a fresh URL (not reuse edge1).
+    await t.time.pass(60_000);
+    expect(minted).toBe(2);
+    expect(shown.value()).toEqual({ status: "ready", url: "comma-file://stream/2" });
+    expect(t.desktop.streams.get("comma-file://stream/2")).toMatchObject({
+      url: "https://blobs.example.test/b/clip?X-Amz-Signature=edge2",
+    });
   });
 
   it("plays an attachment on the desktop from its media URL, which Main reads with no credential, minted again before it expires", async () => {

@@ -1,0 +1,1316 @@
+// A CIR v1 view (`version: 6, format: "cir/1"`) drawn with the settled parts of dynamic_ui_view.pion, never with a
+// second set of its own: a node is lowered to the view-tree node that names its look (`Metric` to `metric`, `Item` to a
+// list's row), and `duv_render_node` draws that, so a figure's type, a row's marks and a tile's fit are the same for both.
+//
+// What the lowering does with an expression turns on what it reads:
+// - on nothing that changes (constants, data, an `each`'s item, `$size`): worked out once, its value in the node;
+// - on the state or the clock, in words (`cir_is_words`) or a `when`: a slot, `{__cir.n}` in the node, whose value
+//   `CirScope::project` keeps ahead of the state the parts read, so a change is drawn in place;
+// - on them anywhere else (rows, a tone, a list's length): the node is live (`"cir": n`), and lowered again in a scope
+//   of its own when what it is shaped by changes, nothing beside it.
+//
+// The parts a view tree has no name for (`cir_render_own`: `Input`, `Media`, a link's card, a `Diff` in two panes) read
+// their words and state as the others do.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+// --- What is lowered -----------------------------------------------------------------------------------------------
+
+// (one view: its payload, which of its expressions change (`cir_live_exprs`), its state and its clock, what it asks of
+// the host, and how many nodes it has drawn)
+struct CirHost {
+  doc : json::Json
+  nodes : Array[json::Json]
+  live : Array[Bool]
+  size : ViewSize
+  state_ref : signals::Ref[Array[(String, json::Json)]]
+  state_rev : signals::Signal[Int]
+  now_ms : () -> Int64
+  commit : (Array[(String, json::Json)]) -> Unit
+  propose : (String) -> Unit
+  open_link : (String) -> Unit
+  expand : Option[() -> Unit]
+  drawn : signals::Ref[Int]
+}
+
+// (where in an `each` a node stands: its item and its place; none outside one)
+struct CirAt {
+  item : json::Json
+  index : Int
+}
+
+// (what a `{__cir.n}` reads)
+enum CirSlot {
+  // an expression's value, as words or a number
+  Value(json::Json, CirAt)
+  // whether it holds
+  Holds(json::Json, CirAt)
+  // whether the list it names has more than so many
+  Longer(json::Json, CirAt, Int)
+  // a button's label, and "Copied" a moment after its handler copied
+  Label(json::Json, CirAt, Int)
+  // the time of day it names, or now, with its seconds or not
+  Time(Option[json::Json], CirAt, Bool)
+  // the value of a control that names no key
+  Own(signals::Signal[DuvVal])
+}
+
+// (what is lowered as one: its slots, its live nodes and its handlers by number, and the button that has just copied)
+struct CirScope {
+  host : CirHost
+  at : view::View
+  path : String
+  slots : Array[CirSlot]
+  lives : Array[(json::Json, CirAt)]
+  acts : Array[(Int, CirAt)]
+  copied : signals::Signal[Int]
+  mut uncopy : Option[() -> Unit]
+  mut count : Int
+  mut aside : Int
+}
+
+let CIR_SLOT : String = "__cir."
+
+// (the place of the slot `key` names, None for a key of the state)
+fn cir_slot_at(key : String) -> Option[Int] {
+  let n = key.length()
+  if n <= CIR_SLOT.length() || n > CIR_SLOT.length() + 5 || !key.starts_with(CIR_SLOT) { return None }
+  let mut at = 0
+  for i in CIR_SLOT.length()..<n {
+    let c = key.code_unit_at(i).to_int()
+    if c < 48 || c > 57 { return None }
+    at = at * 10 + c - 48
+  }
+  Some(at)
+}
+
+// (a figure that is one slot alone, as its value: a number then takes its currency and its thousands as one written out)
+fn cir_slot_number(v : Option[json::Json], st : Array[(String, DuvVal)]) -> Option[json::Json] {
+  match v {
+    Some(json::Json::Str(s)) if s.starts_with("{" + CIR_SLOT) && s.ends_with("}") =>
+      match duv_state_get(st, s.slice(1, s.length() - 1).to_string()) {
+        Some(DuvVal::VNum(d)) => Some(cir_num_json(d))
+        _ => v
+      }
+    _ => v
+  }
+}
+
+fn cir_index(node : Option[json::Json], key : String) -> Option[Int] {
+  match node {
+    Some(j) => match j.get_i64(key) { Some(i) => Some(i.to_int()); None => None }
+    None => None
+  }
+}
+
+fn cir_list(j : json::Json, key : String) -> Array[json::Json] {
+  match j.get(key) { Some(json::Json::Array(xs)) => xs; _ => [] }
+}
+
+fn cir_props(node : json::Json) -> json::Json {
+  node.get("props").unwrap_or(json::Json::obj([]))
+}
+
+// (the node a payload starts from)
+fn cir_root(doc : json::Json) -> json::Json {
+  let nodes = cir_list(doc, "nodes")
+  let at = cir_index(Some(doc), "root").unwrap_or(0)
+  if at >= 0 && at < nodes.length() { nodes[at] } else { json::Json::obj([]) }
+}
+
+// (what a payload calls itself: its surface's name, else its own)
+fn cir_title(doc : json::Json) -> Option[String] {
+  match cir_props(cir_root(doc)).get_str("title") { Some(t) => Some(t); None => doc.get_str("title") }
+}
+
+// (which of a payload's expressions read what changes, by their number: the state, or the clock where it runs. An
+// expression refers only to ones before it (`cir_validate`), so each is looked at once)
+fn cir_live_exprs(doc : json::Json) -> Array[Bool] {
+  let ticks = match doc.get_str("clock") { Some("1m") | Some("1s") => true; _ => false }
+  let live : Array[Bool] = []
+  for e in cir_list(doc, "exprs") { live.push(cir_reads_live(e, live, ticks)) }
+  live
+}
+
+fn cir_reads_live(e : json::Json, live : Array[Bool], ticks : Bool) -> Bool {
+  match e {
+    json::Json::Array(xs) => {
+      let op = if xs.length() > 0 { match xs[0] { json::Json::Str(s) => s; _ => "" } } else { "" }
+      if op == "state" || op == "hasState" { return true }
+      if op == "env" { return ticks && xs.length() > 1 && xs[1] is json::Json::Str("now") }
+      if op == "relTime" && ticks { return true }
+      for i in 1..<xs.length() {
+        match xs[i] {
+          json::Json::Array(_) => if cir_reads_live(xs[i], live, ticks) { return true }
+          json::Json::Int(id) if op == "ref" || i == 2 && (op == "filter" || op == "map" || op == "sortBy") =>
+            if id >= 0L && id.to_int() < live.length() && live[id.to_int()] { return true }
+          _ => ()
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn CirHost::reads_live(self : CirHost, e : json::Json) -> Bool {
+  match e {
+    json::Json::Int(id) => id >= 0L && id.to_int() < self.live.length() && self.live[id.to_int()]
+    _ => cir_reads_live(e, self.live, match self.doc.get_str("clock") { Some("1m") | Some("1s") => true; _ => false })
+  }
+}
+
+// (an expression's value now; who reads it follows the state, and the clock)
+fn CirHost::value(self : CirHost, e : json::Json, at : CirAt) -> json::Json {
+  let _ = self.state_rev.get()
+  cir_eval_expr(self.doc, e, CirEnv::{ size: self.size, now_ms: (self.now_ms)(), state: self.state_ref.v, item: at.item, index: at.index, event_value: json::Json::Null }).value
+}
+
+// (a prop's value with every expression in it worked out)
+fn CirHost::resolved(self : CirHost, v : json::Json, at : CirAt) -> json::Json {
+  match v {
+    json::Json::Array(xs) => {
+      let out : Array[json::Json] = []
+      for x in xs { out.push(self.resolved(x, at)) }
+      json::Json::Array(out)
+    }
+    _ => match (v.get("$expr"), v.as_obj()) {
+      (Some(e), _) => self.value(e, at)
+      (None, Some(o)) => {
+        let out : Array[(String, json::Json)] = []
+        for e in o.entries() { out.push((e.0, self.resolved(e.1, at))) }
+        json::Json::obj(out)
+      }
+      _ => v
+    }
+  }
+}
+
+fn CirHost::node(self : CirHost, id : json::Json) -> Option[json::Json] {
+  match id {
+    json::Json::Int(i) if i >= 0L && i.to_int() < self.nodes.length() => Some(self.nodes[i.to_int()])
+    _ => None
+  }
+}
+
+// (what stands under `node`, each with its item: its children, or its `each`'s template once for each of the list's)
+fn CirHost::under(self : CirHost, node : json::Json, at : CirAt) -> Array[(json::Json, CirAt)] {
+  let out : Array[(json::Json, CirAt)] = []
+  match node.get("each") {
+    Some(each) => {
+      let id = each.get("templateNode").unwrap_or(json::Json::Null)
+      match self.value(each.get("listExpr").unwrap_or(json::Json::Null), at) {
+        json::Json::Array(xs) => {
+          for i, x in xs {
+            if i >= CIR_MAX_LIST_ITEMS { break }
+            out.push((id, CirAt::{ item: x, index: i }))
+          }
+        }
+        _ => ()
+      }
+    }
+    None => { for id in cir_list(node, "children") { out.push((id, at)) } }
+  }
+  out
+}
+
+// (whether `node`'s `each` is over a list that changes)
+fn CirHost::each_live(self : CirHost, node : json::Json) -> Bool {
+  match node.get("each") {
+    Some(each) => self.reads_live(each.get("listExpr").unwrap_or(json::Json::Null))
+    None => false
+  }
+}
+
+// --- What a node is shaped by --------------------------------------------------------------------------------------
+
+// (whether the parts read the field `name` of a `kind`, in its list `within`, as a template: what changes in it is
+// drawn in place. Any other is read as it stands, once)
+fn cir_is_words(kind : String, within : String, name : String) -> Bool {
+  match within {
+    "segments" => return name == "label" || name == "valueText"
+    "options" | "ranges" => return name == "label"
+    "series" | "shapes" | "children" => return false
+    _ => ()
+  }
+  match name {
+    "title" | "subtitle" | "meta" | "badge" | "source" | "lead" | "label" | "caption" | "detail" | "valueText" | "text" | "emphasis" | "people" | "ends" | "columns" | "rows" => true
+    "placeholder" | "alt" | "before" | "after" | "beforeLabel" | "afterLabel" => true
+    "value" => kind == "Metric" || kind == "Kv" || kind == "Progress" || kind == "Gauge"
+    "unit" => kind == "Metric"
+    _ => false
+  }
+}
+
+// (each expression in `v` that changes and is no words, to `tell`)
+fn CirHost::shapes_in(self : CirHost, kind : String, within : String, name : String, v : json::Json, tell : (json::Json) -> Unit) -> Unit {
+  match v {
+    json::Json::Array(xs) => { for x in xs { self.shapes_in(kind, within, name, x, tell) } }
+    _ => match (v.get("$expr"), v.as_obj()) {
+      (Some(e), _) => if self.reads_live(e) && !cir_is_words(kind, within, name) { tell(e) }
+      (None, Some(o)) => { for e in o.entries() { self.shapes_in(kind, name, e.0, e.1, tell) } }
+      _ => ()
+    }
+  }
+}
+
+// (each expression that changes `node`'s shape, with the item it is read at, to `tell`: in its own props, its rows' and
+// its tabs', and the list it repeats)
+fn CirHost::shapes_of(self : CirHost, node : json::Json, at : CirAt, tell : (json::Json, CirAt) -> Unit) -> Unit {
+  let kind = node.get_str("type").unwrap_or("")
+  let own = fn(kind : String, props : json::Json, at : CirAt) {
+    self.shapes_in(kind, "", "", props, fn(e : json::Json) { tell(e, at) })
+  }
+  own(kind, cir_props(node), at)
+  if self.each_live(node) {
+    match node.get("each") { Some(each) => tell(each.get("listExpr").unwrap_or(json::Json::Null), at); None => () }
+  }
+  if kind == "List" || kind == "Tabs" {
+    for x in self.under(node, at) {
+      match self.node(x.0) {
+        Some(n) => {
+          own(n.get_str("type").unwrap_or(""), cir_props(n), x.1)
+          // (a tab hides by its place in the row of them)
+          match n.get("when") { Some(w) if kind == "Tabs" && self.reads_live(w) => tell(w, x.1); _ => () }
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+fn CirHost::is_live(self : CirHost, node : json::Json, at : CirAt) -> Bool {
+  let found = signals::ref_new(false)
+  self.shapes_of(node, at, fn(_e : json::Json, _at : CirAt) { found.v = true })
+  found.v
+}
+
+// (what a live `node` is shaped by, as it is now)
+fn CirHost::shape(self : CirHost, node : json::Json, at : CirAt) -> String {
+  let sb = StringBuilder::new()
+  self.shapes_of(node, at, fn(e : json::Json, at : CirAt) {
+    sb.write_string(json::stringify(self.value(e, at)).unwrap_or(""))
+    sb.write_string("\n")
+  })
+  sb.to_string()
+}
+
+// --- The lowering --------------------------------------------------------------------------------------------------
+
+fn CirScope::slot(self : CirScope, s : CirSlot) -> String {
+  self.slots.push(s)
+  CIR_SLOT + (self.slots.length() - 1).to_string()
+}
+
+fn CirScope::words(self : CirScope, s : CirSlot) -> json::Json {
+  json::Json::Str("{" + self.slot(s) + "}")
+}
+
+fn CirScope::act(self : CirScope, handler : Int, at : CirAt) -> Int {
+  self.acts.push((handler, at))
+  self.acts.length() - 1
+}
+
+// (room for one node more. What only stands in for a live node, to tell those around it what it is, takes none: it is
+// lowered again where it is drawn)
+fn CirScope::takes(self : CirScope) -> Bool {
+  if self.aside > 0 { return true }
+  if self.host.drawn.v + self.count >= CIR_MAX_RENDERED_NODES { return false }
+  self.count += 1
+  true
+}
+
+// (words as a template that says them)
+fn cir_said(s : String) -> json::Json {
+  if s.index_of("{") < 0 && s.index_of("}") < 0 { return json::Json::Str(s) }
+  json::Json::Str(s.replace("{", "{{").replace("}", "}}"))
+}
+
+// (a prop as the parts read it, Null where it says nothing)
+fn CirScope::prop(self : CirScope, kind : String, within : String, name : String, v : json::Json, at : CirAt) -> json::Json {
+  let worded = cir_is_words(kind, within, name)
+  // (a figure or a cell of a table stays the number it is)
+  let plain = fn(v : json::Json) -> json::Json {
+    if !worded { return v }
+    match v {
+      json::Json::Null => v
+      json::Json::Str(s) => cir_said(s)
+      _ => if name == "value" || name == "rows" { v } else { cir_said(cir_to_str(v)) }
+    }
+  }
+  match v {
+    json::Json::Array(xs) => {
+      let out : Array[json::Json] = []
+      for x in xs { out.push(self.prop(kind, within, name, x, at)) }
+      json::Json::Array(out)
+    }
+    _ => match (v.get("$expr"), v.as_obj()) {
+      (Some(e), _) => if worded && self.host.reads_live(e) { self.words(CirSlot::Value(e, at)) } else {
+        // (a list worked out here holds words as one written out does)
+        match self.host.value(e, at) {
+          json::Json::Array(xs) => self.prop(kind, within, name, json::Json::Array(xs), at)
+          x => if x.as_obj() is Some(_) { self.prop(kind, within, name, x, at) } else { plain(x) }
+        }
+      }
+      (None, Some(o)) => {
+        let out : Array[(String, json::Json)] = []
+        for e in o.entries() {
+          let x = self.prop(kind, name, e.0, e.1, at)
+          if !(x is json::Json::Null) { out.push((e.0, x)) }
+        }
+        json::Json::obj(out)
+      }
+      _ => plain(v)
+    }
+  }
+}
+
+// (a `when` as the parts read it: None where it never holds, "" where it always does)
+fn CirScope::when(self : CirScope, w : Option[json::Json], at : CirAt) -> Option[String] {
+  match w {
+    None | Some(json::Json::Null) => Some("")
+    Some(e) => if self.host.reads_live(e) { Some(self.slot(CirSlot::Holds(e, at))) } else if cir_to_bool(self.host.value(e, at)) { Some("") } else { None }
+  }
+}
+
+// (a kind as a view tree names it)
+fn cir_kind(kind : String) -> String {
+  match kind {
+    "RangeBar" => "range_bar"
+    "Item" => "list"
+    "Tab" => "stack"
+    _ => cir_ascii_lower(kind)
+  }
+}
+
+fn cir_without(fields : Array[(String, json::Json)], name : String) -> Unit {
+  let kept : Array[(String, json::Json)] = []
+  for f in fields { if f.0 != name { kept.push(f) } }
+  fields.clear()
+  for f in kept { fields.push(f) }
+}
+
+// (its fields that are named otherwise there: `first` where it has it, else `other`)
+fn cir_rename(fields : Array[(String, json::Json)], first : String, other : String, as_ : String) -> Unit {
+  let mut had : Option[json::Json] = None
+  for f in fields { if f.0 == first { had = Some(f.1) } }
+  if had is None { for f in fields { if f.0 == other { had = Some(f.1) } } }
+  match had {
+    Some(v) => {
+      cir_without(fields, as_)
+      fields.push((as_, v))
+    }
+    None => ()
+  }
+}
+
+fn CirScope::press_field(self : CirScope, node : json::Json, at : CirAt, fields : Array[(String, json::Json)]) -> Unit {
+  match cir_index(Some(node), "onPress") {
+    Some(h) => fields.push(("action", json::Json::obj([("cir", json::Json::Int(self.act(h, at).to_int64()))])))
+    None => ()
+  }
+}
+
+// (a row of a list, from an `Item` or one of `props.items`; None where it never shows)
+fn CirScope::row(self : CirScope, props : json::Json, whole : json::Json, at : CirAt) -> Option[json::Json] {
+  let when = self.when(whole.get("when"), at)?
+  if !self.takes() { return None }
+  let fields : Array[(String, json::Json)] = []
+  match self.prop("Item", "", "", props, at).as_obj() {
+    Some(o) => { for e in o.entries() { if e.0 != "when" && e.0 != "onPress" { fields.push(e) } } }
+    None => ()
+  }
+  if when != "" { fields.push(("when", json::Json::Str(when))) }
+  self.press_field(whole, at, fields)
+  Some(json::Json::obj(fields))
+}
+
+fn CirScope::lower_all(self : CirScope, node : json::Json, at : CirAt, depth : Int) -> json::Json {
+  let out : Array[json::Json] = []
+  for x in self.host.under(node, at) { self.lower(x.0, x.1, depth + 1, out) }
+  json::Json::Array(out)
+}
+
+// (the node `id` names, into `out`: nothing where it never shows, and all of what a `Match` holds for this size)
+fn CirScope::lower(self : CirScope, id : json::Json, at : CirAt, depth : Int, out : Array[json::Json]) -> Unit {
+  let node = match self.host.node(id) { Some(n) if depth <= CIR_MAX_DEPTH => n; _ => return }
+  let when = match self.when(node.get("when"), at) { Some(w) => w; None => return }
+  let said = fn(fields : Array[(String, json::Json)]) {
+    if when != "" { fields.push(("when", json::Json::Str(when))) }
+    out.push(json::Json::obj(fields))
+  }
+  if node.get_str("type") == Some("Match") {
+    let cases = node.get("cases").unwrap_or(json::Json::Null)
+    let held = if when == "" { out } else { [] }
+    match (match cases.get(self.host.size.name()) { Some(c) => Some(c); None => cases.get("default") }) {
+      Some(json::Json::Array(xs)) => { for x in xs { self.lower(x, at, depth + 1, held) } }
+      Some(x) => self.lower(x, at, depth + 1, held)
+      None => ()
+    }
+    if when != "" { said([("type", json::Json::Str("stack")), ("children", json::Json::Array(held))]) }
+    return
+  }
+  if !self.takes() { return }
+  if !self.host.is_live(node, at) {
+    said(self.fields(node, at, depth))
+    return
+  }
+  // (a live node: what it is now, for those around it to be laid out by, and where it is lowered from)
+  self.aside += 1
+  let fields = if self.host.each_live(node) { self.stand_in(node, at) } else { self.fields(node, at, depth) }
+  self.aside -= 1
+  self.lives.push((node, at))
+  fields.push(("cir", json::Json::Int((self.lives.length() - 1).to_int64())))
+  said(fields)
+}
+
+// (a node over a list that changes, as those around it ask of it: what kind of thing it holds, and whether a list has
+// rows to drop)
+fn CirScope::stand_in(self : CirScope, node : json::Json, at : CirAt) -> Array[(String, json::Json)] {
+  let kind = node.get_str("type").unwrap_or("")
+  let each = node.get("each").unwrap_or(json::Json::Null)
+  let under : Array[json::Json] = []
+  if kind == "List" {
+    let list = each.get("listExpr").unwrap_or(json::Json::Null)
+    for i in 0..<2 { under.push(json::Json::obj([("when", json::Json::Str(self.slot(CirSlot::Longer(list, at, i))))])) }
+  } else {
+    match self.host.node(each.get("templateNode").unwrap_or(json::Json::Null)) {
+      Some(n) => under.push(json::Json::obj([("type", json::Json::Str(cir_kind(n.get_str("type").unwrap_or(""))))]))
+      None => ()
+    }
+  }
+  [("type", json::Json::Str(cir_kind(kind))), (if kind == "List" { "items" } else { "children" }, json::Json::Array(under))]
+}
+
+fn CirScope::fields(self : CirScope, node : json::Json, at : CirAt, depth : Int) -> Array[(String, json::Json)] {
+  let kind = node.get_str("type").unwrap_or("")
+  let props = cir_props(node)
+  let fields : Array[(String, json::Json)] = []
+  if kind == "Item" {
+    let rows : Array[json::Json] = []
+    // (its own `when` is the list's)
+    match self.row(props, json::Json::obj([("onPress", node.get("onPress").unwrap_or(json::Json::Null))]), at) { Some(r) => rows.push(r); None => () }
+    return [("type", json::Json::Str("list")), ("items", json::Json::Array(rows))]
+  }
+  let rows_own = kind == "List" && props.get("items") is Some(_)
+  match props.as_obj() {
+    Some(o) => {
+      for e in o.entries() {
+        if e.0 == "type" || e.0 == "when" || e.0 == "children" || e.0 == "action" || e.0 == "cir" || e.0 == "change" || rows_own && e.0 == "items" { continue }
+        let v = self.prop(kind, "", e.0, e.1, at)
+        if !(v is json::Json::Null) { fields.push((e.0, v)) }
+      }
+    }
+    None => ()
+  }
+  let mut as_ = cir_kind(kind)
+  match kind {
+    "Surface" => {
+      // (the payload's own name, icon and source, where its first surface says none)
+      if physical_equal(node, cir_root(self.host.doc)) {
+        for k in ["title", "icon", "source", "observedAt"] {
+          match self.host.doc.get(k) {
+            Some(v) if props.get(k) is None => fields.push((k, self.prop(kind, "", k, v, at)))
+            _ => ()
+          }
+        }
+      }
+      fields.push(("children", self.lower_all(node, at, depth)))
+    }
+    "Inset" | "Stack" | "Row" | "Grid" => {
+      if kind == "Grid" {
+        let cols = duv_clamp(duv_num_field(props, "cols", 2.0), 1.0, 8.0).to_int()
+        cir_without(fields, "cols")
+        fields.push(("cols", json::Json::Int(cols.to_int64())))
+      }
+      fields.push(("children", self.lower_all(node, at, depth)))
+    }
+    "List" => {
+      let rows : Array[json::Json] = []
+      if rows_own {
+        for i, it in cir_list(props, "items") {
+          if i >= CIR_MAX_LIST_ITEMS { break }
+          match self.row(it, it, at) { Some(r) => rows.push(r); None => () }
+        }
+      } else {
+        for x in self.host.under(node, at) {
+          match self.host.node(x.0) {
+            Some(n) => match self.row(cir_props(n), n, x.1) { Some(r) => rows.push(r); None => () }
+            None => ()
+          }
+        }
+      }
+      fields.push(("items", json::Json::Array(rows)))
+    }
+    "Tabs" => {
+      let tabs : Array[json::Json] = []
+      for i, x in self.host.under(node, at) {
+        let tab = match self.host.node(x.0) { Some(n) => n; None => continue }
+        match tab.get("when") { Some(w) if !cir_to_bool(self.host.value(w, x.1)) => continue; _ => () }
+        let p = cir_props(tab)
+        let id = p.get_str("id").unwrap_or(i.to_string())
+        let item : Array[(String, json::Json)] = [("id", json::Json::Str(id)), ("label", self.prop("Tab", "", "label", p.get("label").unwrap_or(json::Json::Str(id)), x.1))]
+        match p.get("badge") { Some(b) => item.push(("badge", self.prop("Tab", "", "badge", b, x.1))); None => () }
+        // (what it holds is a stack lowered in a scope of its own once the tab is turned to, and its nodes count while
+        // it stands: a tab not shown takes none; `tab` tells it from the others for what is folded in it)
+        let mut name = props.get_str("id").unwrap_or("") + " " + id
+        for l in self.lives { if l.0.get_str("tab") == Some(name) { name = name + "'" } }
+        let held : Array[(String, json::Json)] = [("type", json::Json::Str("Stack")), ("tab", json::Json::Str(name)), ("props", json::Json::obj([("gap", json::Json::Str("lg"))]))]
+        for k in ["each", "children"] { match tab.get(k) { Some(v) => held.push((k, v)); None => () } }
+        self.lives.push((json::Json::obj(held), x.1))
+        item.push(("body", json::Json::Array([json::Json::obj([("type", json::Json::Str("stack")), ("cir", json::Json::Int((self.lives.length() - 1).to_int64()))])])))
+        tabs.push(json::Json::obj(item))
+      }
+      fields.push(("items", json::Json::Array(tabs)))
+    }
+    "Collapse" => fields.push(("body", self.lower_all(node, at, depth)))
+    "Badge" => cir_rename(fields, "label", "text", "label")
+    "LinkCard" => {
+      cir_rename(fields, "title", "label", "label")
+      cir_rename(fields, "href", "url", "href")
+      as_ = if props.get_bool("compact") == Some(true) { "link" } else { "link_card" }
+    }
+    "RangeBar" => {
+      let ranges : Array[json::Json] = []
+      for r in (match json::Json::obj(fields).get("ranges") { Some(json::Json::Array(xs)) => xs; _ => [] }) {
+        let f : Array[(String, json::Json)] = []
+        match r.as_obj() { Some(o) => { for e in o.entries() { f.push(e) } }; None => () }
+        cir_rename(f, "start", "from", "start")
+        cir_rename(f, "end", "to", "end")
+        ranges.push(json::Json::obj(f))
+      }
+      cir_without(fields, "ranges")
+      fields.push(("ranges", json::Json::Array(ranges)))
+    }
+    "Clock" => fields.push(("text", self.words(CirSlot::Time(props.get("time"), at, props.get_bool("showSeconds") == Some(true) || self.host.doc.get_str("clock") == Some("1s")))))
+    "Diff" if props.get_str("mode") == Some("split") || props.get_str("mode") == Some("swipe") => {
+      as_ = "compare"
+      let ids = cir_list(node, "children")
+      for i, side in ["before", "after"] {
+        let pane : Array[json::Json] = []
+        if i < ids.length() { self.lower(ids[i], at, depth + 1, pane) }
+        fields.push((side + "Pane", json::Json::Array(pane)))
+      }
+    }
+    "Button" => {
+      let act = self.act(cir_index(Some(node), "onPress").unwrap_or(-1), at)
+      cir_without(fields, "label")
+      fields.push(("label", self.words(CirSlot::Label(props.get("label").unwrap_or(json::Json::Null), at, act))))
+      fields.push(("action", json::Json::obj([("cir", json::Json::Int(act.to_int64()))])))
+    }
+    _ => ()
+  }
+  self.control(kind, as_, node, props, at, fields)
+  fields.push(("type", json::Json::Str(as_)))
+  fields
+}
+
+// (a control's `onChange`, and a place for its value where it names no key of the state: tabs and a section keep their
+// own, unless they tell someone)
+fn CirScope::control(self : CirScope, kind : String, as_ : String, node : json::Json, props : json::Json, at : CirAt, fields : Array[(String, json::Json)]) -> Unit {
+  let change = cir_index(Some(node), "onChange")
+  let own = match kind {
+    "Toggle" | "Slider" | "Stepper" | "Segmented" | "Input" => true
+    "Tabs" | "Collapse" => change is Some(_)
+    _ => as_ == "compare"
+  }
+  if own && props.get_str("bind").unwrap_or("") == "" {
+    let first = match kind {
+      "Slider" | "Stepper" => DuvVal::VNum(duv_num_field(props, "min", 0.0))
+      "Collapse" => DuvVal::VBool(props.get_bool("open") == Some(true))
+      _ => DuvVal::VNull
+    }
+    cir_without(fields, "bind")
+    fields.push(("bind", json::Json::Str(self.slot(CirSlot::Own(signals::signal(first))))))
+  }
+  match change {
+    Some(h) => fields.push(("change", json::Json::Int(self.act(h, at).to_int64())))
+    None => ()
+  }
+}
+
+// --- What a scope says and does ------------------------------------------------------------------------------------
+
+fn cir_duv_val(v : json::Json) -> DuvVal {
+  match v {
+    json::Json::Int(_) | json::Json::Float(_) | json::Json::BigNum(_) => DuvVal::VNum(cir_to_num(v))
+    json::Json::Bool(b) => DuvVal::VBool(b)
+    json::Json::Null => DuvVal::VNull
+    _ => DuvVal::VStr(cir_to_str(v))
+  }
+}
+
+// (the time of day at `ms` on this machine's clock, as the app says one, its seconds after its minutes)
+fn cir_time_words(ms : Int64, seconds : Bool) -> String {
+  let said = comma_app_state::clock_time(ms, locale() == comma_i18n::Locale::ZhCn)
+  let at = said.index_of(":") + 3
+  if !seconds || at < 3 || at > said.length() { return said }
+  let s = ((ms / 1000L % 60L + 60L) % 60L).to_int()
+  said.slice(0, at).to_string() + (if s < 10 { ":0" } else { ":" }) + s.to_string() + said.slice(at, said.length()).to_string()
+}
+
+fn CirScope::slot_now(self : CirScope, s : CirSlot) -> DuvVal {
+  match s {
+    CirSlot::Value(e, at) => cir_duv_val(self.host.value(e, at))
+    CirSlot::Holds(e, at) => DuvVal::VBool(cir_to_bool(self.host.value(e, at)))
+    CirSlot::Longer(e, at, n) => DuvVal::VBool(match self.host.value(e, at) { json::Json::Array(xs) => xs.length() > n; _ => false })
+    CirSlot::Label(raw, at, act) => DuvVal::VStr(if self.copied.get() == act { msg("chat_copied") } else { cir_to_str(self.host.resolved(raw, at)) })
+    CirSlot::Time(raw, at, seconds) => DuvVal::VStr(cir_time_words(match raw { Some(t) => cir_to_num(self.host.resolved(t, at)).to_int64(); None => (self.host.now_ms)() }, seconds))
+    CirSlot::Own(value) => value.get()
+  }
+}
+
+// (what its parts read as their state: its slots, each at its number, then the state's values)
+fn CirScope::project(self : CirScope) -> Array[(String, DuvVal)] {
+  let out : Array[(String, DuvVal)] = []
+  for i, s in self.slots { out.push((CIR_SLOT + i.to_string(), self.slot_now(s))) }
+  let _ = self.host.state_rev.get()
+  for e in self.host.state_ref.v {
+    match duv_val_from_json(e.1) { Some(v) => out.push((e.0, v)); None => () }
+  }
+  out
+}
+
+// (a part's new state into the view's: the one value it changed, then what its `onChange` makes of that, as one change)
+fn CirScope::commit(self : CirScope, change : Option[Int]) -> (Array[(String, DuvVal)]) -> Unit {
+  fn(next : Array[(String, DuvVal)]) {
+    let mut st = self.host.state_ref.v
+    let mut told : Option[DuvVal] = None
+    for i, e in next {
+      if i < self.slots.length() {
+        match self.slots[i] {
+          CirSlot::Own(value) => if signals::untracked(fn() { value.get() }) != e.1 { value.set(e.1); told = Some(e.1) }
+          _ => ()
+        }
+        continue
+      }
+      let was = match cir_state_lookup(st, e.0) { Some(v) => duv_val_from_json(v); None => None }
+      if was != Some(e.1) && cir_valid_state_key(e.0) {
+        let put = cir_state_put(st, e.0, match e.1 { DuvVal::VNum(d) => cir_num_json(d); v => duv_val_to_json(v) })
+        if cir_state_within_budget(put) { st = put; told = Some(e.1) }
+      }
+    }
+    match (told, change) {
+      (Some(v), Some(act)) => self.run(act, st, match v { DuvVal::VNum(d) => cir_num_json(d); _ => duv_val_to_json(v) })
+      (Some(_), None) => (self.host.commit)(st)
+      _ => ()
+    }
+  }
+}
+
+fn CirScope::press(self : CirScope, act : Int) -> Unit {
+  self.run(act, self.host.state_ref.v, json::Json::Null)
+}
+
+// (whether a handler has anywhere to go here: one that only opens the tile, where there is no tile to open, has not)
+fn CirScope::shows(self : CirScope, act : Int) -> Bool {
+  let handlers = cir_list(self.host.doc, "handlers")
+  let at = if act >= 0 && act < self.acts.length() { self.acts[act].0 } else { -1 }
+  if at < 0 || at >= handlers.length() { return false }
+  let opens = self.host.size.is_tile() && self.host.expand is Some(_)
+  match handlers[at] {
+    json::Json::Array(ops) => {
+      for op in ops {
+        match op {
+          json::Json::Array(parts) if parts.length() > 0 && parts[0] is json::Json::Str("expand") && !opens => ()
+          _ => return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+// (a handler run on the state `from`, which the view keeps whether the handler changes it or not)
+fn CirScope::run(self : CirScope, act : Int, from : Array[(String, json::Json)], event : json::Json) -> Unit {
+  let host = self.host
+  let was = host.state_ref.v
+  if act < 0 || act >= self.acts.length() { return }
+  let (handler, at) = self.acts[act]
+  let out = cir_run_handler(host.doc, handler, CirEnv::{ size: host.size, now_ms: signals::untracked(host.now_ms), state: from, item: at.item, index: at.index, event_value: event })
+  if out.state_changed || !physical_equal(from, was) { (host.commit)(out.next_state) }
+  match out.request { Some(words) => (host.propose)(words); None => () }
+  match out.open_url { Some(url) => (host.open_link)(url); None => () }
+  match host.expand { Some(open) if out.expand && host.size.is_tile() => open(); _ => () }
+  match out.copied {
+    Some(words) => ui::clipboard_set_then(words, fn(ok : Bool) { if ok { self.say_copied(act) } })
+    None => ()
+  }
+}
+
+// (the button says so for `CirActionButton`'s 1.8 s)
+fn CirScope::say_copied(self : CirScope, act : Int) -> Unit {
+  match self.uncopy { Some(cancel) => cancel(); None => () }
+  self.copied.set(act)
+  self.uncopy = Some(ui::after(self.at, 1800.0, fn() {
+    self.uncopy = None
+    self.copied.set(-1)
+  }))
+}
+
+// (what `lower` makes, drawn in `parent` as one scope; its nodes count while it stands)
+fn cir_mount(parent : view::View, host : CirHost, path : String, cx : DuvCx, depth : Int, lower : (CirScope) -> Array[json::Json]) -> Unit {
+  let sc = CirScope::{ host, at: parent, path, slots: [], lives: [], acts: [], copied: signals::signal(-1), uncopy: None, count: 0, aside: 0 }
+  let nodes = signals::untracked(fn() { lower(sc) })
+  host.drawn.v += sc.count
+  let _ = parent.owns(fn() { host.drawn.v -= sc.count })
+  let state = signals::signal(signals::untracked(fn() { sc.project() }))
+  // (every word of a long list reads it)
+  state.set_broadcast(true)
+  parent.reacts(fn() { sc.project() }, fn(st : Array[(String, DuvVal)]) { state.set(st) }, at_start=false)
+  let places = duv_places(json::Json::Array(nodes))
+  let cx = DuvCx::{ ..cx, commit: sc.commit(None), place: fn(n : json::Json) -> String { path + places(n) }, cir: Some(sc) }
+  for n in nodes { duv_render_node(parent, n, state, cx, depth) }
+}
+
+// (the live node `live` of `scope`, lowered again whenever what it is shaped by changes; while a press is held in it the
+// change waits for its end, as `ui_widget_live_node`'s does, so a drag that changes it goes on)
+fn cir_draw_live(parent : view::View, sc : CirScope, live : Int, cx : DuvCx, depth : Int) -> Unit {
+  let (node, at) = sc.lives[live]
+  let host = sc.host
+  let shown : signals::Ref[Option[(view::View, String)]] = signals::ref_new(None)
+  duv_remade(parent, fn() {
+    let now = host.shape(node, at)
+    match shown.v { Some((slot, was)) if slot.pressed_in() => was; _ => now }
+  }, fn(slot : view::View, shape : String) -> Unit {
+    shown.v = Some((slot, shape))
+    cir_mount(slot, host, sc.path + node.get_str("tab").unwrap_or(live.to_string()) + "/", cx, depth, fn(s : CirScope) -> Array[json::Json] { [json::Json::obj(s.fields(node, at, depth))] })
+  }, contents=true)
+}
+
+// --- Drawings ------------------------------------------------------------------------------------------------------
+
+fn cir_hex_digit(c : Int) -> Int64 {
+  (if c >= 97 { c - 87 } else if c >= 65 { c - 55 } else { c - 48 }).to_int64()
+}
+
+///|
+/// A shape's paint as a colour (CirUiPrimitives.tsx `resolveCirPaint`): the dark one of the pair in the dark, a token in
+/// this theme's own ink. None for none, or for what `cir_is_safe_paint` does not take.
+fn cir_paint(light : Option[String], dark : Option[String], themed : Bool) -> Option[Int64] {
+  let paint = match dark {
+    Some(d) if comma_ui::is_dark() && cir_is_safe_paint(d) => d
+    _ => light?
+  }
+  if !cir_is_safe_paint(paint) || paint == "none" { return None }
+  if paint.starts_with("#") {
+    let mut c = 0L
+    for i in 1..<paint.length() { c = c * 16L + cir_hex_digit(paint.code_unit_at(i).to_int()) }
+    return Some(if paint.length() == 7 { c * 256L + 255L } else { c })
+  }
+  let cs = comma_ui::colors()
+  Some(match paint {
+    "neutral" => duv_ink(0.86)
+    "muted" => duv_ink(0.4)
+    "brand" | "accent" => if themed { duv_themed_accent() } else { duv_accent() }
+    "info" => comma_tokens::palette_blue_500
+    "success" => cs.fg_success_primary
+    "warning" => cs.fg_warning_primary
+    "error" => cs.fg_error_primary
+    "fg-secondary" => cs.text_secondary
+    "fg-muted" | "fg-tertiary" => cs.text_tertiary
+    "bg" | "bg-primary" => cs.bg_primary
+    "bg-secondary" => cs.bg_secondary
+    _ => cs.text_primary
+  })
+}
+
+fn cir_svg_shape_xml(sb : StringBuilder, sh : json::Json, among : Array[json::Json], themed : Bool, budget : signals::Ref[Int], depth : Int) -> Unit {
+  budget.v += 1
+  if depth > 6 || budget.v > CIR_MAX_SVG_SHAPES { return }
+  let kind = cir_ascii_lower(sh.get_str("type").unwrap_or(""))
+  let tag = if kind == "g" { "g" } else { kind }
+  let num = fn(k : String) {
+    match sh.get(k) { Some(v) => sb.write_string(" " + k + "=\"" + duv_format_double(cir_to_num(v)) + "\""); None => () }
+  }
+  let word = fn(k : String, attr : String) {
+    match sh.get_str(k) { Some(v) => sb.write_string(" " + attr + "=\"" + duv_xml_escape(v) + "\""); None => () }
+  }
+  if kind == "g" {
+    sb.write_string("<g")
+    word("transform", "transform")
+    num("opacity")
+    sb.write_string(">")
+    let under = cir_list(sh, "children")
+    for c in under { cir_svg_shape_xml(sb, c, under, themed, budget, depth + 1) }
+    sb.write_string("</g>")
+    return
+  }
+  let sides = match kind {
+    "path" | "polyline" | "polygon" => []
+    "circle" => ["cx", "cy", "r"]
+    "rect" => ["x", "y", "width", "height", "rx", "ry"]
+    "line" => ["x1", "y1", "x2", "y2"]
+    // (its words are laid over the drawing in the app's face: `cir_svg_words`)
+    _ => return
+  }
+  sb.write_string("<" + tag)
+  for k in sides { num(k) }
+  word("d", "d")
+  word("points", "points")
+  let paint = fn(attr : String, c : Option[Int64]) {
+    match c { Some(ink) => sb.write_string(duv_svg_paint(attr, ink)); None => sb.write_string(" " + attr + "=\"none\"") }
+  }
+  // (a fill in a tone, as a view tree says one, is a wash under words; one in a colour of the author's own stays it)
+  let toned = sh.get("tone") is Some(_) && !sh.get_str("fill").unwrap_or("").starts_with("#")
+  paint("fill", match cir_paint(sh.get_str("fill"), sh.get_str("darkFill"), themed) {
+    Some(ink) if toned && duv_lies_under_words(sh, among) => Some(comma_ui::alpha(ink, 0.1))
+    c => c
+  })
+  paint("stroke", cir_paint(sh.get_str("stroke"), sh.get_str("darkStroke"), themed))
+  sb.write_string(" stroke-width=\"" + duv_format_double(duv_clamp(duv_num_field(sh, "strokeWidth", 1.5), 0.0, 48.0)) + "\"")
+  sb.write_string(" stroke-linecap=\"" + duv_xml_escape(sh.get_str("strokeLinecap").unwrap_or("round")) + "\" stroke-linejoin=\"" + duv_xml_escape(sh.get_str("strokeLinejoin").unwrap_or("round")) + "\"")
+  word("fillRule", "fill-rule")
+  word("strokeDasharray", "stroke-dasharray")
+  num("opacity")
+  sb.write_string("/>")
+}
+
+///|
+/// An `Svg`'s shapes as an SVG document: fill and stroke each its own, `evenodd`, groups. Its words are not in it
+/// (`cir_svg_words`).
+pub fn cir_svg_xml(node : json::Json, themed~ : Bool = false) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"" + duv_xml_escape(node.get_str("viewBox").unwrap_or("0 0 24 24")) + "\">")
+  let budget = signals::ref_new(0)
+  let shapes = cir_list(node, "shapes")
+  for sh in shapes { cir_svg_shape_xml(sb, sh, shapes, themed, budget, 0) }
+  sb.write_string("</svg>")
+  sb.to_string()
+}
+
+// (how a group places what it holds: a scale, a turn and where its origin goes)
+struct CirPlace {
+  scale_x : Double
+  scale_y : Double
+  turn : Double
+  x : Double
+  y : Double
+}
+
+fn CirPlace::point(self : CirPlace, x : Double, y : Double) -> (Double, Double) {
+  let (sx, sy) = (x * self.scale_x, y * self.scale_y)
+  let (c, s) = (dmath::cos(self.turn), dmath::sin(self.turn))
+  (self.x + sx * c - sy * s, self.y + sx * s + sy * c)
+}
+
+// (a `transform`'s one move, as `cir_is_safe_svg_transform` takes it, inside `self`)
+fn CirPlace::moved(self : CirPlace, transform : String) -> CirPlace {
+  let mut at = self
+  for part in transform.split(")") {
+    let t = part.to_string()
+    let open = t.index_of("(")
+    if open < 0 { continue }
+    let name = t.slice(0, open).to_string().replace(",", " ").trim().to_string()
+    let by : Array[Double] = []
+    for w in t.slice(open + 1, t.length()).to_string().replace(",", " ").split(" ") {
+      if w.to_string().trim() != "" { by.push(cir_parse_strict_dec_str(w.to_string().trim().to_string())) }
+    }
+    let n = fn(i : Int, or : Double) -> Double { if i < by.length() { by[i] } else { or } }
+    if name == "translate" {
+      let (x, y) = at.point(n(0, 0.0), n(1, 0.0))
+      at = CirPlace::{ ..at, x, y }
+    } else if name == "scale" {
+      at = CirPlace::{ ..at, scale_x: at.scale_x * n(0, 1.0), scale_y: at.scale_y * n(1, n(0, 1.0)) }
+    } else if name == "rotate" {
+      // (about a point: there, turned, and back)
+      let (x, y) = at.point(n(1, 0.0), n(2, 0.0))
+      let there = CirPlace::{ ..at, x, y, turn: at.turn + n(0, 0.0) * 3.141592653589793 / 180.0 }
+      let (bx, by) = there.point(-n(1, 0.0), -n(2, 0.0))
+      at = CirPlace::{ ..there, x: bx, y: by }
+    }
+  }
+  at
+}
+
+// (an `Svg`'s words, each where its groups put it, upright: laid over the drawing as a view tree's are)
+fn cir_svg_words(node : json::Json) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  cir_words_in(cir_list(node, "shapes"), CirPlace::{ scale_x: 1.0, scale_y: 1.0, turn: 0.0, x: 0.0, y: 0.0 }, out, 0)
+  out
+}
+
+fn cir_words_in(shapes : Array[json::Json], place : CirPlace, out : Array[json::Json], depth : Int) -> Unit {
+  if depth > 6 { return }
+  for sh in shapes {
+    if out.length() >= CIR_MAX_SVG_SHAPES { return }
+    match sh.get_str("type") {
+      Some("G") => cir_words_in(cir_list(sh, "children"), place.moved(sh.get_str("transform").unwrap_or("")), out, depth + 1)
+      Some("Text") => {
+        let (x, y) = place.point(duv_num_field(sh, "x", 0.0), duv_num_field(sh, "y", 0.0))
+        let fields : Array[(String, json::Json)] = [
+          ("x", json::Json::Float(x)),
+          ("y", json::Json::Float(y)),
+          ("size", json::Json::Float(duv_num_field(sh, "size", 10.0) * place.scale_y.abs())),
+          ("text", json::Json::Str(cir_to_str(sh.get("text").unwrap_or(json::Json::Null)))),
+        ]
+        for k in ["anchor", "tone", "fill", "darkFill"] { match sh.get(k) { Some(v) => fields.push((k, v)); None => () } }
+        out.push(json::Json::obj(fields))
+      }
+      _ => ()
+    }
+  }
+}
+
+// (how high an `Svg` asks to stand: its `height`, or its `width` at its own shape, `rise` high for each of it across)
+fn cir_svg_height(node : json::Json, rise : Double) -> Option[Double] {
+  match (node.get("height"), node.get("width")) {
+    (Some(_), _) => Some(duv_num_field(node, "height", 0.0))
+    (None, Some(_)) => Some(duv_num_field(node, "width", 0.0) * rise)
+    _ => None
+  }
+}
+
+// --- Parts of its own ----------------------------------------------------------------------------------------------
+
+// (where a link goes, as `URL.hostname` says it)
+fn cir_link_host(href : String) -> String {
+  let from = href.index_of("://") + 3
+  if from < 3 { return "" }
+  let mut to = from
+  while to < href.length() {
+    let c = href.code_unit_at(to).to_int()
+    // (a slash, a question mark, a hash or a port's colon)
+    if c == 47 || c == 63 || c == 35 || c == 58 { break }
+    to += 1
+  }
+  cir_ascii_lower(href.slice(from, to).to_string())
+}
+
+// (the parts a view tree has no name for; whether `node` is one)
+fn cir_render_own(parent : view::View, node : json::Json, state : signals::Signal[Array[(String, DuvVal)]], cx : DuvCx, depth : Int) -> Bool {
+  let words = fn(k : String) -> () -> String {
+    let tpl = node.get_str(k).unwrap_or("")
+    fn() { duv_interpolate(tpl, state.get()) }
+  }
+  let quiet = fn() { comma_ui::colors().text_tertiary }
+  match node.get_str("type") {
+    Some("compare") => cir_compare_node(parent, node, state, cx, depth)
+    Some("clock") => {
+      // (CirUiPrimitives.tsx CirClockView: `items-baseline justify-between gap-md`, the time `font-mono text-sm font-medium`)
+      parent.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
+        if node.get("label") is Some(_) { let _ = words_node(r, words("label"), comma_tokens::type_mini, quiet, wrap=true, max_lines=1) }
+        let _ = duv_figure_node(r, words("text"), comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, mono=true)
+      })
+    }
+    Some("input") => {
+      // (CirInputView: its label over it, the way to clear it at its end once it holds words)
+      let bind = node.get_str("bind").unwrap_or("")
+      let held = fn() -> String { duv_format_val(duv_state_get(state.get(), bind)) }
+      let field = ui::Field::new(text=signals::untracked(held))
+      let put = fn(q : String) { (cx.commit)(duv_state_set(signals::untracked(fn() { state.get() }), bind, DuvVal::VStr(q))) }
+      let name = words(if node.get("label") is Some(_) { "label" } else { "placeholder" })
+      parent.box(fn(col : view::View) -> Unit {
+        let _ = col.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        col.reacts(held, fn(q : String) { if field.text() != q { field.set(q) } })
+        if node.get("label") is Some(_) { let _ = words_node(col, words("label"), comma_tokens::type_mini, quiet, wrap=true) }
+        col.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+          row.box(fn(grow : view::View) -> Unit {
+            let _ = grow.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = comma_ui::input_node(grow, field, placeholder_by=words("placeholder"), label_by=name, size=comma_ui::ControlSize::ControlSm, edited=put)
+          })
+          if node.get_bool("clearable") != Some(false) {
+            row.switch_by(fn() { field.text() != "" }, fn(end : view::View, shown : Bool) -> Unit {
+              if shown { let _ = comma_ui::close_button_node(end, fn() { msg("file_preview_document_table_clear") }, fn() { field.set(""); put("") }, size=comma_ui::CloseSize::CloseMd) }
+            }, contents=true)
+          }
+        })
+      })
+    }
+    Some("media") => {
+      // (a picture's place, held at its shape so nothing moves as it comes: CirMediaView)
+      let w = duv_num_field(node, "width", 320.0)
+      let h = duv_num_field(node, "height", 180.0)
+      let src = node.get_str("src").unwrap_or("")
+      if src == "" || cir_is_safe_media_src(src) {
+        parent.box(fn(box : view::View) -> Unit {
+          let _ = box.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+          box.box(fn(frame : view::View) -> Unit {
+            let _ = frame.height(view::Live::Is(Some(duv_clamp(h, comma_ui::tw(16.0), comma_ui::tw(72.0))))).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            comma_ui::face(frame, fn() { comma_tokens::radius_xl }, fn() { duv_ink(0.06) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+            let alt = words("alt")
+            let _ = words_node(frame, fn() { let said = alt(); if said != "" { said } else { duv_format_double(w) + " × " + duv_format_double(h) } }, comma_tokens::type_mini, quiet, wrap=true)
+          })
+          if node.get("caption") is Some(_) { let _ = words_node(box, words("caption"), comma_tokens::type_mini, quiet, wrap=true) }
+        })
+      }
+    }
+    Some("link_card") => {
+      // (CirLinkCardView: a card of its own, its name over its detail and where it goes)
+      let href = node.get_str("href").unwrap_or("")
+      if comma_app_state::dynamic_ui_link_ok(href) {
+        let _ = comma_ui::plain_button_node(parent, words("label"), fn() { (cx.open_link)(href) }, fn(b : view::View) -> Unit {
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+          comma_ui::face(b, fn() { comma_tokens::radius_xl }, duv_card_ground, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+          b.box(fn(col : view::View) -> Unit {
+            let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+            let _ = words_node(col, words("label"), comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true, max_lines=1)
+            if node.get("detail") is Some(_) { let _ = words_node(col, words("detail"), comma_tokens::type_mini, quiet, wrap=true, max_lines=2) }
+            let at = node.get_str("domain").unwrap_or(cir_link_host(href))
+            if at != "" { let _ = words_node(col, fn() { at }, comma_tokens::type_micro, fn() { comma_ui::colors().text_quaternary }) }
+          })
+          let _ = comma_ui::icon_node(b, comma_icons::outlined_arrow_up_right, comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+        }, radius=fn() { comma_tokens::radius_xl })
+      }
+    }
+    _ => return false
+  }
+  true
+}
+
+// (two states of a thing: side by side, or one under the other's curtain, drawn by a drag that lays nothing out.
+// CirUiPrimitives.tsx CirSplitOrSwipeDiff)
+fn cir_compare_node(parent : view::View, node : json::Json, state : signals::Signal[Array[(String, DuvVal)]], cx : DuvCx, depth : Int) -> Unit {
+  let words = fn(k : String) -> () -> String {
+    let tpl = node.get_str(k).unwrap_or("")
+    fn() { duv_interpolate(tpl, state.get()) }
+  }
+  let quiet = fn() { comma_ui::colors().text_tertiary }
+  let pane = fn(at : view::View, side : String) {
+    let nodes = cir_list(node, side + "Pane")
+    if nodes.length() == 0 {
+      let _ = words_node(at, words(side), comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    }
+    for n in nodes { duv_render_node(at, n, state, cx, depth + 1) }
+  }
+  let named = node.get("beforeLabel") is Some(_) || node.get("afterLabel") is Some(_)
+  let pad = comma_tokens::space_md
+  parent.box(fn(col : view::View) -> Unit {
+    let _ = col.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+    if node.get("title") is Some(_) {
+      let _ = words_node(col, words("title"), comma_tokens::type_mini, quiet, weight=comma_tokens::weight_medium, wrap=true)
+    }
+    if node.get_str("mode") == Some("split") {
+      col.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_sm))
+        for side in ["before", "after"] {
+          r.box(fn(well : view::View) -> Unit {
+            let _ = well.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((pad, pad, pad, pad))).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::By(fn() { duv_ink(0.05) }))
+            if node.get(side + "Label") is Some(_) { let _ = words_node(well, words(side + "Label"), comma_tokens::type_mini, quiet, weight=comma_tokens::weight_medium, wrap=true) }
+            pane(well, side)
+          })
+        }
+      })
+      return
+    }
+    if named {
+      col.box(fn(names : view::View) -> Unit {
+        let _ = names.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).min_width(view::Live::Is(Some(0.0)))
+        for side in ["before", "after"] { let _ = words_node(names, words(side + "Label"), comma_tokens::type_mini, quiet, weight=comma_tokens::weight_medium) }
+      })
+    }
+    let bind = node.get_str("bind").unwrap_or("")
+    let first = duv_clamp(duv_num_field(node, "initial", 0.5), 0.05, 0.95)
+    // (how much of it the curtain covers)
+    let share = fn() -> Double {
+      match duv_state_get(state.get(), bind) { Some(DuvVal::VNum(d)) => duv_clamp(d, 0.0, 1.0); _ => first }
+    }
+    let wide = signals::signal(0.0)
+    let name = words(if node.get("title") is Some(_) { "title" } else { "beforeLabel" })
+    col.box(fn(stage : view::View) -> Unit {
+      let _ = stage.min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).padding(view::Live::Is((pad, pad, pad, pad))).says(view::Live::By(fn() { Some(view::said(view::Role::Slider, label=name())) }))
+      comma_ui::face(stage, fn() { comma_tokens::radius_xl }, duv_card_ground, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+      let _ = stage.on_layout(fn(_x : Double, _y : Double, w : Double, _h : Double) {
+        if w > 0.0 && (w - wide.untracked()).abs() > 0.5 { wide.set(w) }
+      })
+      let _ = stage.on_drag(fn(d : view::Drag) {
+        let w = wide.untracked()
+        if w > 0.0 { (cx.commit)(duv_state_set(signals::untracked(fn() { state.get() }), bind, DuvVal::VNum(duv_sig12(duv_clamp(d.x / w, 0.0, 1.0))))) }
+      })
+      stage.box(fn(after : view::View) -> Unit {
+        let _ = after.min_width(view::Live::Is(Some(0.0)))
+        // (words and figures stand at its far side, clear of the curtain; a drawing or a layout keeps its width)
+        let mut narrow = true
+        for n in cir_list(node, "afterPane") {
+          match n.get_str("type") { Some("text") | Some("metric") | Some("badge") => (); _ => narrow = false }
+        }
+        if narrow { let _ = after.lines_up(view::Live::Is(Some(view::Along::End))) }
+        pane(after, "after")
+      })
+      stage.box(fn(curtain : view::View) -> Unit {
+        let _ = curtain.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).padding(view::Live::Is((pad, pad, pad, pad))).drawn_off(view::Live::By(fn() { ((share() - 1.0) * wide.get(), 0.0) }))
+        curtain.box(fn(before : view::View) -> Unit {
+          let _ = before.min_width(view::Live::Is(Some(0.0))).drawn_off(view::Live::By(fn() { ((1.0 - share()) * wide.get(), 0.0) }))
+          pane(before, "before")
+        })
+      })
+      stage.box(fn(edge : view::View) -> Unit {
+        let _ = edge.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).points(view::Live::Is(false)).width(view::Live::Is(Some(comma_ui::tw(0.5)))).ground(view::Live::By(fn() { comma_ui::colors().text_primary })).drawn_off(view::Live::By(fn() { (share() * wide.get(), 0.0) }))
+      })
+    })
+  })
+}
+
+///|
+/// Mounts a native CIR v1 payload in `parent`, reusing `DuvKept` for state/focus persistence
+/// across streaming updates and respecting `clock: "none" | "1m" | "1s"` (`idle_2s == 0` for static & 1m).
+pub fn cir_ui_view_node(
+  parent : view::View,
+  m : comma_app_state::AppModel,
+  w : comma_app_state::UiWidget,
+  doc : json::Json,
+  proposal : signals::Signal[String],
+  kept : DuvKept,
+  size~ : ViewSize = ViewSize::Chat,
+  themed~ : Bool = false,
+  expand? : () -> Unit,
+  widget_id~ : () -> String = fn() { "" },
+  static_preview~ : Bool = false,
+) -> Unit {
+  let (saved_str, _) = signals::untracked(fn() { m.ui_saved_for(w.state_key) })
+  let saved_json : Option[json::Json] = match kept.cir_state {
+    Some(kst) => Some(json::Json::obj(kst))
+    None => match json::parse(saved_str) { Ok(j) => Some(j); Err(_) => None }
+  }
+  let initial = cir_init_state(doc, saved_json)
+  let state_ref = signals::ref_new(initial)
+  let state_rev = signals::signal(0)
+  // (every live node of a long list reads it)
+  state_rev.set_broadcast(true)
+  let clock_mode = doc.get_str("clock").unwrap_or("none")
+  let base_now = signals::untracked(fn() { m.clock.get() })
+  let quantize = fn(ms : Int64) -> Int64 {
+    if clock_mode == "1s" { (ms / 1000L) * 1000L } else if clock_mode == "1m" { (ms / 60000L) * 60000L } else { ms }
+  }
+  // `"none"` never subscribes to clock ticks.
+  // `"1m"` reads `m.clock.get()` quantized inside reactive view closures (no per-card timers).
+  // Only `"1s"` schedules a 1-second `ui::after` timer (skipped in `static_preview`).
+  let now_ms : () -> Int64 = if static_preview {
+    fn() { base_now }
+  } else if clock_mode == "1m" {
+    fn() { quantize(m.clock.get()) }
+  } else if clock_mode == "1s" {
+    let real_now = fn() -> Int64 { ui::wall_ms().to_int64() }
+    let now_sig = signals::signal(quantize(real_now()))
+    let alive = signals::ref_new(true)
+    let _ = parent.owns(fn() { alive.v = false })
+    let tick_ref : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+    let schedule_next = fn() {
+      if !alive.v { return }
+      let cur = real_now()
+      let rem = 1000L - (cur % 1000L)
+      let delay = if rem <= 0L { 1000.0 } else { rem.to_double() }
+      let _ = ui::after(parent, delay, fn() {
+        if !alive.v { return }
+        now_sig.set(quantize(real_now()))
+        match tick_ref.v { Some(f) => f(); None => () }
+      })
+    }
+    tick_ref.v = Some(schedule_next)
+    schedule_next()
+    fn() { now_sig.get() }
+  } else {
+    fn() { base_now }
+  }
+
+  let settle : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let save_now = fn(next : Array[(String, json::Json)]) {
+    if static_preview { return }
+    if w.state_key != "" && comma_app_state::dynamic_ui_units(w.state_key) <= 1024 {
+      let serialized = cir_persistable_state_json(doc, next)
+      if serialized.to_bytes().length() <= CIR_MAX_STATE_BYTES {
+        let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSave(w.state_key, "state", serialized)))
+      }
+    }
+  }
+  let flush = fn() {
+    match settle.v {
+      Some(cancel) => {
+        settle.v = None
+        cancel()
+        save_now(state_ref.v)
+      }
+      None => ()
+    }
+  }
+  let commit = fn(next : Array[(String, json::Json)]) {
+    if static_preview || !cir_state_within_budget(next) { return }
+    state_ref.v = next
+    kept.cir_state = Some(next)
+    state_rev.set(signals::untracked(fn() { state_rev.get() }) + 1)
+    match settle.v { Some(cancel) => cancel(); None => () }
+    settle.v = Some(ui::after(parent, DUV_SAVE_SETTLE_MS, fn() {
+      settle.v = None
+      save_now(state_ref.v)
+    }))
+  }
+  let _ = parent.owns(flush)
+
+  let propose = fn(words : String) {
+    if static_preview || words == "" { return }
+    let capped = if comma_app_state::dynamic_ui_units(words) > comma_app_state::dynamic_ui_text_max {
+      let sb = StringBuilder::new()
+      let n = words.length()
+      let mut i = 0
+      let mut units = 0
+      while i < n {
+        let (cp, w) = cir_decode_utf8(words, i, n)
+        let u = if cp >= 0x10000 { 2 } else { 1 }
+        if units + u > comma_app_state::dynamic_ui_text_max { break }
+        for j in 0..<w { sb.write_byte(words.code_unit_at(i + j).to_byte()) }
+        units = units + u
+        i = i + w
+      }
+      sb.to_string()
+    } else {
+      words
+    }
+    if capped == "" { return }
+    let wid = widget_id()
+    if wid != "" {
+      m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesWriteAbout(comma_app_state::WidgetWriting::{ thread: "home", about: wid })))
+      m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesDraft(wid, capped)))
+    } else if size is ViewSize::Chat {
+      proposal.set(capped)
+    } else {
+      let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, capped)))
+    }
+  }
+  let open_link = fn(url : String) {
+    if static_preview { return }
+    let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiOpenLink(url)))
+  }
+
+  let host = CirHost::{ doc, nodes: cir_list(doc, "nodes"), live: cir_live_exprs(doc), size, state_ref, state_rev, now_ms, commit, propose, open_link, expand, drawn: signals::ref_new(0) }
+  let media = fn(key : String) { m.media_of(key) }
+  let load_media = fn(key : String) {
+    let _ = m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(key))))
+  }
+  let cx = DuvCx::{ size, compact: size.is_tile(), fills: false, level: false, room: duv_view_room(size), cap: None, themed, out: (0.0, 0.0), now: fn() { if static_preview { base_now } else { m.clock.get() } }, commit: fn(_next : Array[(String, DuvVal)]) { () }, propose, open_link, expand, kept, place: fn(_n : json::Json) -> String { "" }, cir: None, media, load_media }
+
+  parent.box(fn(frame : view::View) -> Unit {
+    let _ = frame.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+    if size is ViewSize::Chat {
+      let _ = frame.max_width(view::Live::Is(Some(comma_ui::tw(110.0))))
+    } else if size.is_tile() {
+      let _ = duv_tile_part(frame, size)
+    }
+    cir_mount(frame, host, "", cx, 0, fn(s : CirScope) -> Array[json::Json] {
+      let out : Array[json::Json] = []
+      s.lower(doc.get("root").unwrap_or(json::Json::Int(0L)), CirAt::{ item: json::Json::Null, index: 0 }, 0, out)
+      out
+    })
+    if cir_get_bool(doc, "streaming") == Some(true) {
+      frame.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        bar.box(fn(p1 : view::View) -> Unit {
+          let _ = p1.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(6.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_ink(0.14) }))
+        })
+        bar.box(fn(p2 : view::View) -> Unit {
+          let _ = p2.width(view::Live::Is(Some(40.0))).height(view::Live::Is(Some(6.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_ink(0.08) }))
+        })
+      })
+    }
+  })
+}

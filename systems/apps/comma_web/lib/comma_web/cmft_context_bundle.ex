@@ -279,7 +279,7 @@ defmodule CommaWeb.CmftContextBundle do
     Nothing you write in this session reaches anyone by itself. To answer, call the CFT MCP tools explicitly:
     - Comma chat: `im_api.internal.send_message` with the message's `conversation_id`.
     - Slack, Feishu, Lark, QQ or Telegram: that provider's `im_api.<provider>.*` reply or send tool, with the coordinates of `trusted_origin`.
-    - Interactive cards: `ui.create`. Sign-in requests: `oauth.request_authorization`, posted in the chat that asked.
+    - Sign-in requests: `oauth.request_authorization`, posted in the chat that asked.
 
     Tools: `tools/list` shows the core tools. Every other tool you are allowed is reachable without loss: find it with `cft_tool_search` (by words or a category such as `im_api.slack`), read its exact schema with `cft_tool_help`, and call it with `cft_tool_call` (`name`, `arguments`). Files: `cft_vfs_read` reads a file of your workspace or an inbound attachment (`attachments[].vfs_path`); `cft_vfs_write` writes a text or base64 file and returns its `path` and `file_ref` for `im_api.*` file sends and `ui.create`. Tools you are not allowed are not found and cannot be called.
     """

@@ -313,6 +313,9 @@ defmodule BridgeForTeams.OrgTopup do
       {"customer.updated", _} ->
         prepare_portal_update(event, object)
 
+      {type, "personal_auto_topup"} when type in @auto_events ->
+        OrgAutoTopupWorker.prepare_personal_event(type, object, event_id)
+
       {type, "org_auto_topup"} when type in @auto_events ->
         with {:ok, org} <- webhook_org(event, object) do
           OrgAutoTopupWorker.prepare_event(org, type, object, event_id)

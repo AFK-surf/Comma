@@ -224,7 +224,7 @@ test "validate_board rejects duplicate node IDs and delete_selected_ids allows d
 
   let running_node = BoardNode::{
     ..BoardNode::new_image("run_1", "Running", 150.0, 0.0, 100.0, 100.0, 200, 200, 2, a, 1000L),
-    pending_task: Some(PendingTask::{ task_id: "task_1", action: "upscale", status: "running", prompt: None, error: None }),
+    pending_task: Some(PendingTask::{ task_id: "task_1", action: "upscale", status: "running", prompt: None, error: None, source_cropped: false }),
   }
   let locked_node = BoardNode::{
     ..BoardNode::new_image("lock_1", "Locked", 300.0, 0.0, 100.0, 100.0, 200, 200, 3, a, 1000L),
@@ -602,7 +602,7 @@ test "ensure_pair_in_view: still when safe, 300ms zoom-out when zoomed fullscree
   let (px, py) = place_derived_node(src, 200.0, 120.0, eng.doc.nodes)
   let dst = BoardNode::{
     ..BoardNode::new_image("dst", "Var", px, py, 200.0, 120.0, 400, 240, 2, BoardAsset::{ ..asset, file_path: "" }, 1001L),
-    pending_task: Some(PendingTask::{ task_id: "req1", action: "remove_bg", status: "running", prompt: None, error: None }),
+    pending_task: Some(PendingTask::{ task_id: "req1", action: "remove_bg", status: "running", prompt: None, error: None, source_cropped: false }),
   }
   let _ = eng.add_node(dst, select=true, 1001L)
 

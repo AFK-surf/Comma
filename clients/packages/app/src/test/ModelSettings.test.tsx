@@ -300,22 +300,14 @@ const switchedOff = (profile: ModelProfile) => ({
   disabled: true,
 });
 
-it("asks once before a profile is turned on, then turns others on directly", async () => {
+it("turns profiles on directly without a confirmation dialog", async () => {
   const t = await openModels({
     profiles: [switchedOff(codex), switchedOff(openrouterKey)],
   });
-  const title = "Turn on member@example.com?";
   // The switch is on the profile's own page, not its row.
   await openProfile(t.user, "member@example.com");
   await t.user.click(enabledSwitch());
-  expect(panel(title).getByText(ENABLE_HINT)).toBeInTheDocument();
-  await t.user.click(panel(title).getByRole("button", { name: "Not now" }));
-  expect(screen.queryByRole("dialog", { name: title })).toBeNull();
-  expect(t.called("models.updateProfile")).toEqual([]);
-
-  // Not now asks again; Continue turns it on and is not asked again.
-  await t.user.click(enabledSwitch());
-  await t.user.click(panel(title).getByRole("button", { name: "Continue" }));
+  expect(screen.queryByRole("dialog", { name: /^Turn on/ })).toBeNull();
   await backToModels(t.user);
   await openProfile(t.user, "Team router");
   await t.user.click(enabledSwitch());
@@ -904,7 +896,7 @@ it("connects Ollama as an endpoint whose models are listed, and says the first p
   await waitFor(() => expect(row("profile-ollama")).toBeInTheDocument());
 });
 
-it("asks after a profile is added, and Not now turns it off again", async () => {
+it("shows the Router allowance hint before adding a profile without a post-add dialog", async () => {
   const state: State = { profiles: [] };
   const t = await openModels(state, {
     "models.createProfile": () => {
@@ -914,21 +906,22 @@ it("asks after a profile is added, and Not now turns it off again", async () => 
     },
   });
   await t.user.click(screen.getByRole("button", { name: "Add profile" }));
+  expect(
+    settingsContent().getByText(ENABLE_HINT, { exact: false })
+  ).toBeInTheDocument();
   await t.user.click(
     within(screen.getByRole("region", { name: "Other" })).getByRole("button", {
       name: "Ollama",
     })
   );
   const form = settingsContent();
+  expect(form.getByText(ENABLE_HINT, { exact: false })).toBeInTheDocument();
   await t.user.click(form.getByRole("textbox", { name: "Base URL" }));
   await t.user.paste("https://ollama.example.com/v1");
   await t.user.click(form.getByRole("button", { name: "Connect" }));
-  const dialog = within(await screen.findByRole("dialog", { name: "Turn on Ollama?" }));
-  expect(dialog.getByText(ENABLE_HINT)).toBeInTheDocument();
-  await t.user.click(dialog.getByRole("button", { name: "Not now" }));
-  expect(t.called("models.updateProfile")).toEqual([
-    { workspace, profile: "profile-ollama", disabled: true },
-  ]);
+  await waitFor(() => expect(row("profile-ollama")).toBeInTheDocument());
+  expect(screen.queryByRole("dialog", { name: /^Turn on/ })).toBeNull();
+  expect(t.called("models.updateProfile")).toEqual([]);
 });
 
 it("lets Tasks run a model only a Custom endpoint lists", async () => {

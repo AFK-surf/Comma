@@ -52,6 +52,12 @@ test("each machine names itself and its executables", () => {
   assert.equal(unix.exe("comma-runner"), "comma-runner");
   assert.equal(windows.home({ USERPROFILE: "C:\\Users\\a" }), "C:\\Users\\a");
   assert.equal(unix.home({ USERPROFILE: "C:\\Users\\a" }), undefined);
+  assert.equal(windows.hasComputerUse, false);
+  assert.equal(windows.hasWindowsComputerUse, true);
+  assert.equal(windows.hasLiveControl, true);
+  assert.equal(windows.liveControlTransport, "named_pipe");
+  assert.equal(unix.hasLiveControl, unix.hasComputerUse);
+  assert.equal(unix.liveControlTransport, unix.hasComputerUse ? "unix" : null);
 });
 
 test("a .cmd names a path with other than ASCII in it through the variable it is under", () => {

@@ -1,0 +1,559 @@
+// To decide in Home's left column, in place of the Space's widgets: every decision waiting, the most pressing first, one
+// under the other. The column widens to a card's reading width while it is open and goes back as it was after.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The least the column is wide with the decisions in it.
+let decide_least : Double = comma_ui::tw(104.0)
+
+///|
+/// How long a settled note takes to go (homeDeckMotion.ts NOTE_OUT_MS).
+let note_out_ms : Double = 150.0
+
+///|
+/// The most a card of them is.
+let decide_card_most : Double = comma_ui::tw(140.0)
+
+///|
+/// (`.comma-space-deck .comma-fp-feed-card { border-radius: var(--radius-2xl) }`)
+let decide_corner : Double = comma_tokens::radius_2xl
+
+///|
+/// What a card keeps clear inside its edges, and its body clear of its foot (`padding: 14px`).
+let decide_pad : Double = comma_ui::tw(3.5)
+
+// (what a card can be asked by a key: its first action, and its line to Comma)
+struct DecideKeys {
+  field : signals::Ref[Option[ui::Field]]
+  ask : signals::Ref[Option[view::View]]
+  draft : signals::Ref[Option[view::View]]
+  primary : signals::Ref[Option[() -> Unit]]
+}
+
+fn DecideKeys::writes(self : DecideKeys) -> Bool {
+  let on = fn(r : signals::Ref[Option[view::View]]) -> Bool { match r.v { Some(v) => v.alive() && v.focused(); None => false } }
+  on(self.ask) || on(self.draft)
+}
+
+let decide_read_first : Int = 8
+
+fn decide_pane(slot : view::View, c : HomeColumn, ink : SpaceInk) -> Unit {
+  let f = c.f
+  let m = f.model
+  let items = slot.memo_by(fn() { decide_items(m) }, fn(a, b) { a == b })
+  let keys : Map[String, DecideKeys] = Map::new()
+  let scroll = view::Scroll::new()
+  // (the card the keys are on: the first until one is chosen, or the one Home was asked to bring)
+  let asked = signals::untracked(fn() { m.ui.deck_focus_id.get() })
+  let at = signals::signal(asked.1)
+  // (whether the keys moved it: only then is the card they are on told apart)
+  let keyed = signals::signal(false)
+  let under = slot.selected(fn() { if keyed.get() { Some(at.get()) } else { None } })
+  let here = fn() -> Int {
+    let list = items()
+    for i in 0..<list.length() {
+      if list[i].id() == at.get() {
+        return i
+      }
+    }
+    0
+  }
+  let cards : Map[String, view::View] = Map::new()
+  // (a card's top to the top of what shows, as far as the list goes)
+  let bring = fn(id : String, at_once : Bool) {
+    match cards.get(id) {
+      Some(v) if v.alive() => {
+        let (_, y, _, _) = v.placed_window_now()
+        let (_, top, _, _) = slot.placed_window_now()
+        let want = scroll.at(slot.tree) + y - top - comma_tokens::space_6xl
+        let most = scroll.reach()
+        let to = if want < 0.0 { 0.0 } else if want > most { most } else { want }
+        if at_once { scroll.put(to) } else { scroll.spring_to(to) }
+      }
+      _ => ()
+    }
+  }
+  slot.reacts(fn() { m.ui.deck_focus_id.get() }, fn(req : (Int, String)) -> Unit {
+    if req.1 != "" && req != asked {
+      comma_ui::cause(fn() { at.set(req.1) })
+      bring(req.1, false)
+    }
+  }, at_start=false)
+  // (the card the keys are on gone, they are on the one after it, or the last; put back, on it again)
+  let ids = fn() -> Array[String] { let out : Array[String] = []; for x in items() { out.push(x.id()) }; out }
+  let were = signals::ref_new(signals::untracked(ids))
+  let gone = signals::ref_new("")
+  slot.reacts(ids, fn(now : Array[String]) -> Unit {
+    let old = were.v
+    were.v = now
+    if gone.v != "" && now.contains(gone.v) {
+      at.set(gone.v)
+      gone.v = ""
+      return
+    }
+    let on = if at.untracked() != "" { at.untracked() } else if old.length() > 0 { old[0] } else { "" }
+    for i, id in old {
+      if id == on && !now.contains(id) {
+        gone.v = id
+        at.set(if now.length() == 0 { "" } else if i < now.length() { now[i] } else { now[now.length() - 1] })
+      }
+    }
+  }, at_start=false)
+  let cleared = just_cleared(slot, m)
+  let body = slot.box(fn(body : view::View) -> Unit {
+    let _ = body.fill().min_height(view::Live::Is(Some(0.0)))
+    // (the hour's briefings used up)
+    body.show(fn() { m.recommendations.get().failure == "rate_limited" }, fn(n : view::View) -> Unit {
+      let _ = n.shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("recommendations_rate_limited")))))
+      column_insets(n, top=comma_tokens::space_sm)
+      let _ = words_node(n, fn() { msg("recommendations_rate_limited") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
+    })
+    // (a column of its own under the line over it: what goes on has one child)
+    let _ = body.box(fn(rest : view::View) -> Unit {
+      let _ = rest.fill().min_height(view::Live::Is(Some(0.0)))
+      rest.scrolls(scroll, fn(list : view::View) -> Unit {
+        column_insets(list, top=comma_tokens::space_lg, foot=comma_tokens::space_xl)
+        // (another workspace's are not these changed: the one before's go at once, and what was written in them with them)
+        list.switch_by(fn() { (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get()) }, fn(all : view::View, _of : (Int, String, Bool)) -> Unit {
+          let drafts = match signals::untracked(fn() { home_drafts.get(slot) }) { Some(d) => d; None => DeckLocal::new() }
+          all.each(items, fn(x : DecideItem) -> String { x.id() }, fn(card : view::View, x : signals::Signal[DecideItem]) -> Unit {
+            let id = x.untracked().id()
+            // (what each Task came to is asked for on its own: the first few at once, the others as they are asked for)
+            let eager = { let mut i = 0; for y in signals::untracked(items) { if y.id() == id { break }; i += 1 }; i < decide_read_first }
+            let k = DecideKeys::{ field: signals::ref_new(None), ask: signals::ref_new(None), draft: signals::ref_new(None), primary: signals::ref_new(None) }
+            keys.set(id, k)
+            cards.set(id, card)
+            // (gone with its card, unless another card is that one's by now)
+            let _ = card.owns(fn() {
+              if cards.get(id) is Some(v) && v.id() == card.id() {
+                cards.remove(id)
+                keys.remove(id)
+              }
+            })
+            let _ = card.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_lg))).group_alpha(view::Live::By(fn() { let g = card.going() * 2.0; if g < 1.0 { 1.0 - g } else { 0.0 } }))
+            let _ = card.box(fn(sheet : view::View) -> Unit {
+              let _ = sheet
+              .max_width(view::Live::Is(Some(decide_card_most)))
+              .max_height(view::Live::By(fn() { let (_, h) = m.window.get(); Some(h * 0.72) }))
+              .clips(view::Live::Is(true))
+              widget_skin(sheet, ink, corner=decide_corner)
+              let _ = sheet.ring(view::Live::By(fn() { if under(id) { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
+              decide_card(sheet, c, x, k, drafts, eager)
+            })
+          }, go_way=(comma_tokens::ms_state_swap_exit + comma_tokens::ms_state_change, comma_ui::curve(comma_tokens::ease_surface_smooth_out)))
+        })
+        // (under the last of them as it closes, not over it)
+        list.show(fn() { items().length() == 0 }, at_once=true, fn(e : view::View) -> Unit {
+          let _ = e.padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_5xl, comma_tokens::space_2xl, 0.0)))
+          e.switch_by(fn() { (deck_empty_state(m), cleared.get()) }, fn(b : view::View, st : (Int, Bool)) -> Unit {
+            if st.0 != 0 {
+              deck_empty_node(b, m, st.0, celebrate=st.1, small=true)
+            }
+          })
+        })
+      }) |> ignore
+    })
+    decide_note(body, m)
+  })
+  if asked.1 != "" {
+    let _ = slot.after_layout(fn() { bring(asked.1, true) })
+  }
+  // (the keyboard's from Router Chat's composer as they open, so that the keys below are theirs; its again as they go)
+  let _ = slot.focus_opens_first(takes=fn(_said : view::Said) -> Bool { false })
+  // (on what is under the head: the pane's own key is Escape)
+  let _ = body.on_key(fn(k : view::Key) -> Bool {
+    if slot.leaving() || (k.mods | ui::mod_shift_key) != ui::mod_shift_key {
+      return false
+    }
+    let list = signals::untracked(items)
+    if list.length() == 0 {
+      return false
+    }
+    for x in list {
+      if keys.get(x.id()) is Some(w) && w.writes() {
+        return false
+      }
+    }
+    let i = signals::untracked(here)
+    let step = if k.code == ui::key_code_down || k.code == ui::key_code_right { 1 } else if k.code == ui::key_code_up || k.code == ui::key_code_left { -1 } else { 0 }
+    if step != 0 {
+      let to = i + step
+      if to >= 0 && to < list.length() {
+        comma_ui::cause(fn() {
+          at.set(list[to].id())
+          keyed.set(true)
+        })
+        bring(list[to].id(), false)
+      }
+      return true
+    }
+    let x = list[i]
+    if k.code == ui::key_enter {
+      match keys.get(x.id()) { Some(w) => match w.primary.v { Some(go) => { go(); return true }; None => () }; None => () }
+      return false
+    }
+    // (E: leave it; D: tell Comma, or open its Task)
+    if k.code == 1000 + 101 || k.code == 1000 + 69 {
+      if x is DecideItem::DecideFound(_, it) {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DismissDeck(it.id, x.title())))
+        return true
+      }
+    }
+    if k.code == 1000 + 100 || k.code == 1000 + 68 {
+      match x {
+        // (RouteScreens.tsx: what its Worker did beside Home, where there is a workspace to read it from)
+        DecideItem::DecideTask(t) => if m.ui.workspace_id.untracked() != "" { m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(t.id))) } else { (open_task_of(m))(t.id) }
+        DecideItem::DecideFound(_, _) => match keys.get(x.id()) { Some(w) => match w.field.v { Some(fld) => fld.focus(); None => () }; None => () }
+      }
+      return true
+    }
+    false
+  })
+}
+
+// Whether the last of them went by the reader's own hand while the pane is open: said once (`deck_empty_node`), never for
+// a briefing read again, another workspace's or none at all.
+fn just_cleared(slot : view::View, m : comma_app_state::AppModel) -> signals::Signal[Bool] {
+  let now = fn() -> (Int, Int, Int, String) { (deck_count(m), m.ui.deck_user_act.get(), m.ui.workspace_gen.get(), m.ui.workspace_id.get()) }
+  let was = signals::ref_new(signals::untracked(now))
+  let cleared = signals::signal(false)
+  slot.reacts(fn() { let f = m.recommendations.get(); (now(), f.has_snapshot, f.state, f.refreshing) }, fn(st : ((Int, Int, Int, String), Bool, String, Bool)) -> Unit {
+    let (at, read, state, refreshing) = st
+    let (count, act, turn, place) = at
+    let (before, act0, turn0, place0) = was.v
+    was.v = at
+    let revoked = !read && (state == "" || state == "empty")
+    if turn != turn0 || place != place0 || count > 0 || revoked || (refreshing && before == 0) {
+      cleared.set(false)
+    } else if before > 0 && act != act0 && read {
+      cleared.set(true)
+    }
+  }, at_start=false)
+  cleared
+}
+
+// The briefing read again (HomeFirstPrinciples.tsx `reelTools`): off while it is being, and with no source turned on,
+// unless it could not be read (then it tries again).
+fn decide_refresh(head : view::View, f : Frame, ink : SpaceInk) -> Unit {
+  let m = f.model
+  let now = head.memo_by(fn() -> (Bool, Bool) {
+    let r = m.recommendations.get()
+    let turning = r.refreshing || (r.state == "refreshing" && r.failure == "")
+    (turning, turning || (r.sources.length() == 0 && r.failure != "unavailable"))
+  }, fn(a, b) { a == b })
+  let _ = head.box(fn(v : view::View) -> Unit {
+    let _ = v.margin(view::Live::Is((0.0, 0.0, comma_tokens::space_sm, 0.0)))
+    let words = fn() { msg("home_review_refresh_briefing") }
+    let b = ink_button(v, ink, words, "ReloadIcon", fn() {
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshHome))
+      m.act(comma_app_state::AppAction::RefreshRecommendations)
+    }, disabled=fn() { now().1 }, turning=fn() { now().0 })
+    comma_ui::tooltip_node(f.layer, b, words, side=view::Side::Bottom)
+  })
+}
+
+///|
+/// Home's drafts and choices on the cards, one set per workspace, kept while Home is.
+let home_drafts : ui::Context[Option[DeckLocal]] = ui::Context::new(fn() { None })
+
+fn decide_card(sheet : view::View, c : HomeColumn, x : signals::Signal[DecideItem], k : DecideKeys, drafts : DeckLocal, eager : Bool) -> Unit {
+  let f = c.f
+  let m = f.model
+  match x.untracked() {
+    DecideItem::DecideTask(first) => {
+      let tid = first.id
+      k.primary.v = Some(fn() {
+        if !m.ui.accepting.untracked().contains(tid) {
+          m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AcceptReview(tid)))
+        }
+      })
+      sheet.switch_by(fn() { x.get() }, fn(v : view::View, item : DecideItem) -> Unit {
+        if item is DecideItem::DecideTask(t) {
+          let _ = decide_task_card(v, f, t, open_task=open_task_of(m), eager~, local=drafts)
+        }
+      })
+    }
+    DecideItem::DecideFound(title0, item0) => {
+      let kept = signals::ref_new((title0, item0))
+      let routine = sheet.memo_by(fn() {
+        if x.get() is DecideItem::DecideFound(t, it) {
+          kept.v = (t, it)
+        }
+        kept.v
+      }, fn(a, b) { a == b })
+      let _ = decide_routine_card(
+        sheet,
+        f,
+        routine,
+        local=drafts,
+        on_ask=fn(words : String) {
+          if signals::untracked(fn() { m.has_failed_attachment("home") }) {
+            m.act(comma_app_state::AppAction::SendTo("home", words))
+            return false
+          }
+          let (t, it) = signals::untracked(routine)
+          let title = if it.title != "" { it.title } else { t }
+          m.act(comma_app_state::AppAction::SendTo("home", decide_ask_about(title, it.detail.link_href, words, signals::untracked(fn() { locale() == comma_i18n::Locale::ZhCn }))))
+          true
+        },
+        ask_field_ref=k.field,
+        ask_view_ref=k.ask,
+        draft_view_ref=k.draft,
+        primary_ref=k.primary,
+      )
+    }
+  }
+}
+
+// What was just settled, with its Undo, at the foot of the list while it can be taken back.
+fn decide_note(body : view::View, m : comma_app_state::AppModel) -> Unit {
+  body.each(fn() -> Array[comma_app_state::DeckSettled] { match m.ui.settled.get() { Some(r) => [r]; None => [] } }, fn(r : comma_app_state::DeckSettled) { r.serial }, leave=note_out_ms, fn(slot : view::View, said : signals::Signal[comma_app_state::DeckSettled]) -> Unit {
+    let _ = slot.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(comma_tokens::space_md))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    settled_pill(slot, m, said.untracked())
+  })
+}
+
+// The words of what was settled and its Undo, on a pill that comes in from 8 lower at 98% and goes 4 lower as it fades
+// (homeDeckMotion.ts `useLeavingNote`).
+fn settled_pill(slot : view::View, m : comma_app_state::AppModel, r : comma_app_state::DeckSettled) -> Unit {
+  let _ = slot.box(fn(pill : view::View) -> Unit {
+    let red = signals::untracked(fn() { ui::reduced_motion() })
+    let fade = comma_ui::Fade::new(0.0)
+    let rise = comma_ui::Eased::new(if red { 1.0 } else { 0.0 })
+    signals::untracked(fn() {
+      fade.go(pill, 1.0, if red { comma_tokens::ms_state_change } else { comma_tokens::ms_feedback_out }, comma_tokens::ease_surface_smooth_out)
+      if !red {
+        rise.go(pill, 1.0, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
+      }
+    })
+    let gone = comma_ui::Eased::new(0.0)
+    let _ = pill.on_leaving(fn() {
+      fade.go(pill, 0.0, note_out_ms, comma_tokens::ease_surface_smooth_out)
+      if !ui::reduced_motion() {
+        gone.go(pill, 1.0, note_out_ms, comma_tokens::ease_surface_smooth_out)
+      }
+    })
+    let _ = pill
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .shrink(view::Live::Is(0.0))
+    .max_width(view::Live::By(fn() { Some(decide_card_most) }))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, if r.undoable() { comma_tokens::space_xs } else { comma_tokens::space_lg }, comma_tokens::space_xs)))
+    .group_alpha(view::Live::By(fn() { fade.shown(pill) }))
+    .offset(view::Live::By(fn() { (0.0, comma_tokens::motion_distance_reveal_item * (1.0 - rise.shown(pill)) + 4.0 * gone.shown(pill)) }))
+    .scale(view::Live::By(fn() { comma_tokens::motion_scale_pressed + (1.0 - comma_tokens::motion_scale_pressed) * (rise.shown(pill) - gone.shown(pill)) }))
+    // (`--fp-card-sheen`: dark, light on its top edge, 12% text-primary)
+    comma_ui::face(pill, fn() { comma_tokens::radius_full }, card_bg, edge=fn() { (comma_tokens::border_width_0_5, card_ring(0.0)) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, insets=fn() {
+      if comma_ui::is_dark() { [paint::InsetShadow::{ dx: 0.0, dy: comma_tokens::border_width_0_5, blur: 0.0, spread: 0.0, color: comma_ui::alpha(comma_ui::colors().text_primary, 0.12) }] } else { [] }
+    })
+    let _ = comma_ui::icon_node(pill, ic("CircleCheckIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_success_primary })
+    let _ = pill.box(fn(w : view::View) -> Unit {
+      let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(w, fn() { settled_summary(r) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+    })
+    if r.undoable() {
+      // (`.comma-review-undo-button`: `padding xxs sm`, rounded sm, text-xs medium tertiary; bg-quaternary and
+      // primary under the pointer)
+      let _ = text_button(pill, fn() { msg("home_review_undo") }, fn() {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::UndoSettled))
+      }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs), wash=fn() { comma_ui::colors().bg_quaternary })
+    }
+  })
+}
+
+// ---- What waits, and the line a card has to Comma
+
+///|
+/// Formats the reader's inline words for Router Chat with the card's title and link
+/// (`HomeFirstPrinciples.tsx:318-323` `askAboutCard`).
+pub fn decide_ask_about(title : String, source_url : String, text : String, is_zh : Bool) -> String {
+  let where_str = if source_url != "" { " " + source_url } else { "" }
+  if is_zh {
+    "\{text}\n\n（关于待拍板「\{title}」\{where_str}）"
+  } else {
+    "\{text}\n\n(About “\{title}”\{where_str})"
+  }
+}
+
+///|
+/// What waits to be decided: a Team's Task to review, then what the briefing found.
+#derive(Eq)
+enum DecideItem {
+  DecideTask(comma_app_state::TaskItem)
+  DecideFound(String, comma_app_state::RoutineItem)
+}
+
+fn DecideItem::id(self : DecideItem) -> String {
+  match self {
+    DecideItem::DecideTask(t) => "task:" + t.id
+    DecideItem::DecideFound(_, it) => it.id
+  }
+}
+
+fn DecideItem::title(self : DecideItem) -> String {
+  match self {
+    DecideItem::DecideTask(t) => t.title
+    DecideItem::DecideFound(card_title, it) => if it.title != "" { it.title } else { card_title }
+  }
+}
+
+fn decide_items(m : comma_app_state::AppModel) -> Array[DecideItem] {
+  let out : Array[DecideItem] = []
+  for t in deck_team_tasks(m) {
+    out.push(DecideItem::DecideTask(t))
+  }
+  for r in deck_routines(m) {
+    out.push(DecideItem::DecideFound(r.0, r.1))
+  }
+  out
+}
+
+///|
+/// Inline line at a card's foot to tell Comma something about it (`HomeDesk.tsx` `HomeCardAsk`,
+/// `.comma-space-deck .comma-fp-card-ask`: a pill 32 high): `Enter` sends to Router Chat with the card's title and link while the card stays.
+/// In its idle state the send button stays hidden so the footer carries only one primary action; focusing or typing expands the pill and reveals `↑`.
+fn decide_ask_node(
+  parent : view::View,
+  on_send : (String) -> Bool,
+  field_ref? : signals::Ref[Option[ui::Field]],
+  view_ref? : signals::Ref[Option[view::View]],
+  text_sig? : signals::Signal[String],
+  input_sig? : signals::Signal[Option[view::View]],
+) -> view::View {
+  let field = ui::Field::new()
+  match field_ref {
+    Some(r) => r.v = Some(field)
+    None => ()
+  }
+  let text_sig = match text_sig {
+    Some(s) => s
+    None => signals::signal("")
+  }
+  let sent_sig = signals::signal(false)
+  let typed_view : signals::Signal[Option[view::View]] = match input_sig {
+    Some(s) => s
+    None => signals::signal(None)
+  }
+  let submit = fn() {
+    let words = signals::untracked(fn() { text_sig.get() }).trim(" ").to_string()
+    if words == "" {
+      return
+    }
+    if !on_send(words) {
+      return
+    }
+    field.set("")
+    comma_ui::cause(fn() {
+      text_sig.set("")
+      sent_sig.set(true)
+    })
+  }
+  parent.box(fn(pill : view::View) -> Unit {
+    let focused = fn() {
+      match typed_view.get() {
+        Some(v) => v.alive() && v.focused()
+        None => false
+      }
+    }
+    let has_words = fn() { text_sig.get().trim(" ").to_string() != "" }
+    let active = fn() { focused() || has_words() }
+    let _ = pill
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::By(fn() { if active() { comma_tokens::space_xs } else { 0.0 } }))
+    .min_width(view::Live::Is(Some(0.0)))
+    .height(view::Live::Is(Some(deck_control)))
+    .padding(view::Live::By(fn() {
+      if active() {
+        (comma_tokens::space_lg, 0.0, comma_tokens::space_xs, 0.0)
+      } else {
+        (comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)
+      }
+    }))
+    // Match the main chat Composer pill (full pill radius, surface ground, 1px hairline border, soft focus ring).
+    comma_ui::face(
+      pill,
+      fn() { comma_tokens::radius_full },
+      fn() { comma_ui::colors().ai_input_panel_bg_input },
+      edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
+      shadow=fn() {
+        if focused() {
+          [comma_tokens::ShadowLayer::{ x: 0.0, y: 0.0, blur: 0.0, spread: 3.0, color: comma_ui::alpha(comma_ui::colors().text_primary, 0.06) }]
+        } else {
+          comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+        }
+      },
+    )
+    let t = ui::field(
+      pill,
+      field,
+      label=msg("home_reel_tell_comma"),
+      placeholder_by=fn() {
+        if sent_sig.get() {
+          msg("home_reel_sent_to_comma")
+        } else {
+          msg("home_reel_tell_comma")
+        }
+      },
+      min_lines=1,
+      max_lines=1,
+      enter_sends=true,
+      edited=fn(s : String) {
+        comma_ui::cause(fn() {
+          text_sig.set(s)
+          if s != "" {
+            sent_sig.set(false)
+          }
+        })
+      },
+      submitted=fn(_s : String) { submit() },
+      size_by=fn() { comma_tokens::type_scale_text_sm.size },
+      line=comma_tokens::type_scale_text_sm.line,
+      colors_by=fn() {
+        let c = comma_ui::colors()
+        (c.text_primary, c.text_tertiary, c.fg_brand_primary)
+      },
+    )
+    let _ = t.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).focusable(view::Live::Is(true), keys=0).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+    // Escape leaves Tell Comma and restores the idle primary CTA without bubbling to escape_closes.
+    let _ = t.on_focused_key_first(fn(k : view::Key) -> Bool {
+      if k.code != ui::key_escape || field.composing() {
+        return false
+      }
+      field.let_go()
+      true
+    })
+    typed_view.set(Some(t))
+    match view_ref {
+      Some(r) => r.v = Some(t)
+      None => ()
+    }
+    // Shown only while focused or holding words, so idle cards never display two competing submit controls.
+    pill.show(active, at_once=true, fn(slot : view::View) -> Unit {
+      let _ = slot.shrink(view::Live::Is(0.0))
+      let _ = plain_button(slot, fn() { msg("home_review_send_to_comma") }, submit, fn(b : view::View) {
+        let ready = comma_ui::eased_by(b, has_words, comma_tokens::ms_state_change, card_ease_out)
+        let _ = b
+        .size(comma_tokens::space_3xl, comma_tokens::space_3xl)
+        .shrink(view::Live::Is(0.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        // (a primary Button's hand: bg-brand-solid-hover under the pointer and held, held sunk as a lit Button's; a mouse's
+        // press is never a scale)
+        let hand = comma_ui::hand(b, on=has_words)
+        comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(hand.ground(c.button_primary_bg, c.button_primary_bg_hover, c.button_primary_bg_hover), ready.shown(b), c.ai_input_panel_bg_disabled) }, insets=fn() { hand.sink(surface=comma_ui::Surface::Lit) })
+        comma_ui::press_scale(b, 0.95)
+        let _ = comma_ui::icon_node(b, ic("ArrowUpIcon"), comma_ui::tw(3.5), fn() { let c = comma_ui::colors(); comma_ui::mix(c.ai_input_panel_icon_fg, ready.shown(b), c.ai_input_panel_icon_disabled) })
+      }, disabled=fn() { !has_words() }, hover_ground=false)
+    })
+  })
+}

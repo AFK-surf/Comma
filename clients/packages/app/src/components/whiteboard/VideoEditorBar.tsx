@@ -87,6 +87,7 @@ export interface VideoEditorBarHandle {
 }
 
 export interface VideoEditorBarProps {
+  portalScopeId?: string | undefined;
   handleRef?: RefObject<VideoEditorBarHandle | null> | undefined;
   title: string;
   /** Width the bar lays out for (see `videoEditorBarWidth`). */
@@ -220,6 +221,7 @@ export const VideoEditorBar = memo(function VideoEditorBar({
   onToggleLoop,
   onToggleMute,
   onClose,
+  portalScopeId,
 }: VideoEditorBarProps) {
   const messages = useCommaMessages();
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -635,10 +637,14 @@ export const VideoEditorBar = memo(function VideoEditorBar({
               {`${playbackRate}×`}
             </Button>
           </Tooltip>
-          <MenuPopover placement="top end" offset={8}>
+          <MenuPopover
+            placement="top end"
+            offset={8}
+            data-whiteboard-portal={portalScopeId}
+          >
             <Menu
               aria-label={messages.whiteboard_video_speed()}
-              className={cx(menuSurfaceClasses, "w-28 py-xs")}
+              className={cx(menuSurfaceClasses, "w-28 py-sm")}
               selectionMode="single"
               disallowEmptySelection
               selectedKeys={[`speed:${playbackRate}`]}

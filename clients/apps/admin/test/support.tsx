@@ -131,6 +131,7 @@ export function mountModel<M>(
   const links = {
     applyRedeemCode: vi.fn(),
     openCmftOrganization: vi.fn(),
+    openFreeRouterModels: vi.fn(),
     openUser: vi.fn(),
     denyAccess: vi.fn(),
     select: vi.fn(),
@@ -144,6 +145,7 @@ export function mountModel<M>(
       AdminShellLinks.of({
         applyRedeemCode: (target) => Effect.sync(() => links.applyRedeemCode(target)),
         openUser: (userId) => Effect.sync(() => links.openUser(userId)),
+        openFreeRouterModels: Effect.sync(() => links.openFreeRouterModels()),
         openCmftOrganization: (orgId) =>
           Effect.sync(() => links.openCmftOrganization(orgId)),
         denyAccess: Effect.sync(() => links.denyAccess()),

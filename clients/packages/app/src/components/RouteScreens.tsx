@@ -21,11 +21,20 @@ import {
 } from "react";
 import { toast } from "@comma/ui/components/toast";
 import type { CommaConversation, CommaSkill } from "@comma/core/api-schemas";
+import { getWorkspaceCapabilities } from "@comma/core/contract";
 import { useCall, useTopic, type Collaboration } from "@comma/core-client";
 import { useNavigate } from "@tanstack/react-router";
 import { openTaskTarget } from "./tasks/openTaskTarget";
 import { HomeDesk } from "./home/HomeDesk";
 import { HomeFirstPrinciples } from "./home/HomeFirstPrinciples";
+import { mergeHomePeople } from "./home/meetingFaces";
+import type { HomeWidgetRecord } from "./home/spaces/homeLayoutModel";
+import {
+  HomeTaskWidgetAnswers,
+  HomeWidgetAnswers,
+} from "./home/spaces/HomeWidgetAnswers";
+import type { SendToComma } from "./home/spaces/widgetRequest";
+import type { ChatSendOptions } from "./chat/channel/ChatChannel";
 import { useHomeSpacesEnabled } from "./homeSpacesFlag";
 import { HomeRouterThreadProvider } from "./router-threads/routerThreadHost";
 import { HomeThreadDeepLink } from "./router-threads/HomeThreadDeepLink";
@@ -148,13 +157,19 @@ export const HomeRoute = memo(function HomeRoute({
     }
   }, [chat.state.status, registry]);
 
-  const sendPendingDraft = async (value: string) => {
+  const sendPendingDraft = async (value: string, options?: ChatSendOptions) => {
     const text = value.trim();
-    if (!text || pendingSend || workspaceBusy) return;
+    // Who sends under an id of their own is not the composer: its draft stays,
+    // and they are told when nothing went.
+    const own = options?.clientRequestId !== undefined;
+    if (own && workspaceBusy) throw new Error(noWorkspaceMessage);
+    if (!text || workspaceBusy || (pendingSend && !own)) return;
 
-    setPendingSend(true);
-    setPendingError(undefined);
-    setPendingDraft("");
+    if (!own) {
+      setPendingSend(true);
+      setPendingError(undefined);
+      setPendingDraft("");
+    }
     const attempt = registry.beginAttempt();
     let sendAccepted = false;
     let observableSend = false;
@@ -193,7 +208,10 @@ export const HomeRoute = memo(function HomeRoute({
         );
         try {
           boundary = "dispatch";
-          const send = lease.channel.send(text);
+          const send = lease.channel.send(
+            text,
+            ...(own ? [{ ...options, consumeDraft: false }] : [])
+          );
           const admission = acceptedSendPromise(send);
           boundary = admission ? "runtime" : "server";
           observableSend = Boolean(
@@ -215,7 +233,13 @@ export const HomeRoute = memo(function HomeRoute({
     } catch (error) {
       if (attempt.isCurrent() && !isStaleChatSessionError(error))
         finishAnalytics("failed", boundary, error);
-      if (attempt.isCurrent() && !sendAccepted && !isStaleChatSessionError(error)) {
+      if (own) {
+        if (!sendAccepted) throw error;
+      } else if (
+        attempt.isCurrent() &&
+        !sendAccepted &&
+        !isStaleChatSessionError(error)
+      ) {
         setPendingDraft(text);
         setPendingError(
           error instanceof Error && error.message === noWorkspaceMessage
@@ -226,7 +250,7 @@ export const HomeRoute = memo(function HomeRoute({
     } finally {
       const updateCurrentRoute = attempt.isCurrent();
       attempt.release();
-      if (updateCurrentRoute) setPendingSend(false);
+      if (updateCurrentRoute && !own) setPendingSend(false);
     }
   };
 
@@ -235,7 +259,8 @@ export const HomeRoute = memo(function HomeRoute({
   const sendPendingDraftRef = useRef(sendPendingDraft);
   sendPendingDraftRef.current = sendPendingDraft;
   const handleSend = useCallback(
-    (value: string) => sendPendingDraftRef.current(value),
+    (value: string, options?: ChatSendOptions) =>
+      sendPendingDraftRef.current(value, options),
     []
   );
   const handleDraftChange = useCallback((draft: string) => {
@@ -271,12 +296,21 @@ export const HomeRoute = memo(function HomeRoute({
   const conversationSummary = readyChat
     ? readyChat.conversation
     : retainedMatchesWorkspace?.summary;
+  // What Home Spaces keep (widgets, the briefing beside them) belongs to the
+  // workspace, and is there before its chat is. Unknown until the workspace is.
+  const homeSpaces = useHomeSpacesEnabled();
+  const homeWorkspaceId = !homeSpaces
+    ? conversationTarget?.workspaceId
+    : workspaceUndetermined
+      ? undefined
+      : (expectedWorkspaceId ?? conversationTarget?.workspaceId);
 
   return (
     <HomeConversation
       composerDisabled={pendingSend}
       conversationSummary={conversationSummary}
       conversationTarget={conversationTarget}
+      homeWorkspaceId={homeWorkspaceId}
       onConnectApps={onConnectApps}
       onDraftChange={handleDraftChange}
       onPendingDraftApplied={handlePendingDraftApplied}
@@ -387,6 +421,7 @@ function HomeConversation({
   composerDisabled,
   conversationSummary,
   conversationTarget,
+  homeWorkspaceId,
   onConnectApps,
   onDraftChange,
   onPendingDraftApplied,
@@ -405,13 +440,15 @@ function HomeConversation({
   conversationTarget:
     | { conversationId: string; groupId: string; workspaceId: string }
     | undefined;
+  /** The workspace Home is of, known before its chat is there. */
+  homeWorkspaceId: string | undefined;
   onConnectApps?: (() => void) | undefined;
   onDraftChange: (draft: string) => void;
   onPendingDraftApplied: () => void;
   onPendingErrorClear: () => void;
   onRequestedDraftTaken?: (() => void) | undefined;
   onRetry: () => unknown;
-  onSend: (draft: string) => unknown;
+  onSend: (draft: string, options?: ChatSendOptions) => unknown;
   pendingDraft: string;
   pendingError: string | undefined;
   requestedDraft?: string | undefined;
@@ -449,6 +486,7 @@ function HomeConversation({
     openDrivePreview,
     openMailPreview,
     openStillfailPreview,
+    openWidgetPage,
   } = useChatSidebarActions();
   // A computer's screen asked for from Settings › Devices opens beside this chat.
   useOpenPendingScreen(
@@ -576,6 +614,17 @@ function HomeConversation({
       openStillfailPreview,
       workspaceId,
     ]
+  );
+  const handleOpenWidget = useMemo(
+    () =>
+      conversationId && groupId && workspaceId
+        ? (widget: HomeWidgetRecord) =>
+            openWidgetPage(
+              { conversationId, groupId, workspaceId },
+              { id: widget.id, widget, workspaceId }
+            )
+        : undefined,
+    [conversationId, groupId, openWidgetPage, workspaceId]
   );
   // A Routine prompt is staged above the focused composer as one tile, with
   // the conversation's other staged snippets.
@@ -748,11 +797,15 @@ function HomeConversation({
       workspaceSubmitBlocked,
     ]
   );
+  const homeSpaces = useHomeSpacesEnabled();
   const personalRecommendations =
-    useWorkspaceCapabilityInScope("personalRecommendations", { workspaceId }) !== false;
+    useWorkspaceCapabilityInScope("personalRecommendations", {
+      workspaceId: homeWorkspaceId,
+    }) !== false;
 
-  const handleSendPrompt = useCallback(
-    (text: string) => void actions.send(text),
+  const handleSendPrompt = useCallback<SendToComma>(
+    (text, options) =>
+      actions.send(text, options && { ...options, consumeDraft: false }),
     [actions]
   );
 
@@ -760,6 +813,16 @@ function HomeConversation({
     return (
       <HomeRouterThreadProvider target={conversationTarget}>
         <HomeThreadDeepLink active={surfaceActive} />
+        {homeSpaces ? (
+          <>
+            <HomeWidgetAnswers
+              groupId={groupId}
+              state={state}
+              workspaceId={homeWorkspaceId}
+            />
+            <HomeTaskWidgetAnswers workspaceId={homeWorkspaceId} />
+          </>
+        ) : null}
         <HomeDeskRouterChatContext.Provider
           value={
             <ConversationView
@@ -773,6 +836,7 @@ function HomeConversation({
               skills={isBound ? skills : noSkills}
               state={state}
               surfaceActive={surfaceActive}
+              homeWorkspaceId={homeWorkspaceId}
               variant="home"
               workspaceId={workspaceId}
             />
@@ -783,12 +847,13 @@ function HomeConversation({
             onPreviewTask={handlePreviewTask}
             onConnectApps={onConnectApps}
             onOpenInCommaBrowser={handleOpenInCommaBrowser}
+            onOpenWidget={handleOpenWidget}
             onSendPrompt={handleSendPrompt}
             onStagePrompt={handleUseRecommendationPrompt}
             personalRecommendations={personalRecommendations}
             stagedPromptTexts={stagedPromptTexts}
             surfaceActive={surfaceActive}
-            workspaceId={workspaceId}
+            workspaceId={homeWorkspaceId}
           />
         </HomeDeskRouterChatContext.Provider>
       </HomeRouterThreadProvider>
@@ -863,6 +928,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   onPreviewTask,
   onConnectApps,
   onOpenInCommaBrowser,
+  onOpenWidget,
   onSendPrompt,
   onStagePrompt,
   personalRecommendations,
@@ -877,7 +943,8 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   onOpenInCommaBrowser?:
     | ((url: string, options?: { sourceId?: string | undefined }) => void)
     | undefined;
-  onSendPrompt: (text: string) => void;
+  onOpenWidget?: ((widget: HomeWidgetRecord) => void) | undefined;
+  onSendPrompt: SendToComma;
   onStagePrompt: (prompt: RecommendationComposerPrompt) => void;
   personalRecommendations: boolean;
   /** The texts staged in the composer now. */
@@ -894,7 +961,8 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   // them once, with every app it connected (useOnboardingRoutines). Read
   // before or under it, they would start before any app is connected and
   // restart with each connection.
-  const Home = useHomeSpacesEnabled() ? HomeDesk : HomeFirstPrinciples;
+  const homeSpaces = useHomeSpacesEnabled();
+  const Home = homeSpaces ? HomeDesk : HomeFirstPrinciples;
   const onboardingAhead = useOnboardingAhead();
   const timezone = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone, []);
   const shown = useTopic(
@@ -912,26 +980,53 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
   const auth = useContext(CommaAuthContext);
   const peopleEnabled = usePeopleEnabled(surfaceActive);
   const workspacePreference = useWorkspacePreference(surfaceActive);
+  const briefingActive =
+    surfaceActive &&
+    personalRecommendations &&
+    Boolean(workspaceId) &&
+    !onboardingAhead;
+  const workspacesValue = useWorkspaces(surfaceActive);
+  const teamColleaguesWorkspaceId = isTeamWorkspace
+    ? workspaceId
+    : workspacesValue?.workspaces.find((workspace) =>
+        getWorkspaceCapabilities(workspace).has("orgSettings")
+      )?.id;
   const collaborationsValue = useTopic(
     surfaceActive && peopleEnabled ? { topic: "collaborations" } : null
   ).value;
   const peopleContacts = useTopic(
-    surfaceActive && peopleEnabled && workspacePreference !== undefined
+    surfaceActive && workspacePreference !== undefined
       ? { topic: "taskRequests", prefer: workspacePreference }
       : null
   ).value?.people;
+  const teamColleagues = useTopic(
+    surfaceActive && teamColleaguesWorkspaceId
+      ? { topic: "teamColleagues", workspace: teamColleaguesWorkspaceId }
+      : null
+  ).value?.colleagues;
+  const homePeople = useMemo(
+    () =>
+      mergeHomePeople(peopleContacts, teamColleagues, {
+        id: auth?.userId,
+        name: auth?.userDisplayName,
+        email: auth?.userEmail,
+        avatarRevision: auth?.avatarRevision,
+      }),
+    [
+      auth?.avatarRevision,
+      auth?.userDisplayName,
+      auth?.userEmail,
+      auth?.userId,
+      peopleContacts,
+      teamColleagues,
+    ]
+  );
   // Reuses the shell's live `tasks` projection so Home's left daily to-do
   // list (and Team Decision Desk) stays in real-time sync when Router creates
   // or updates Tasks.
   const { result: workspaceTasksResult, tasks: rawWorkspaceTasks } = useWorkspaceTasks({
     enabled: surfaceActive,
   });
-  const briefingActive =
-    surfaceActive &&
-    personalRecommendations &&
-    Boolean(workspaceId) &&
-    !onboardingAhead;
-  const workspacesValue = useWorkspaces(briefingActive);
   const workspaceReady = workspacesValue?.status === "ready";
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -1302,7 +1397,7 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
       onOpenTaskPage={handleOpenTaskPage}
       onPreviewTask={handlePreviewTask}
       onOpenUrl={onOpenInCommaBrowser}
-      people={peopleContacts ?? undefined}
+      people={homePeople}
       peopleEnabled={peopleEnabled}
       tasks={homeTasks}
       {...(personalRecommendations
@@ -1319,6 +1414,9 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
               ? { isRefreshingBriefing, onRefreshBriefing, refreshBriefingDisabled }
               : {}),
           }
+        : {})}
+      {...(homeSpaces
+        ? { onOpenTasks: () => void navigate({ to: "/tasks" }), onOpenWidget }
         : {})}
       renderRouterChat={renderRouterChat}
       renderTaskPreview={renderTaskPreview}

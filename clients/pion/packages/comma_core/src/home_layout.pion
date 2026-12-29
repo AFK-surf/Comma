@@ -1,0 +1,819 @@
+// The open workspace's Home (its Spaces and widgets), kept in step with the server: read and followed over one stream
+// (`home/events`: a snapshot, then each change), changed by writes sent one at a time in the order they were asked.
+// The rows here are the server's alone. The model shows its own layout while writes wait (`settled` false) and takes
+// these once none do, so a refused write is taken back by the rows as they are.
+//
+// What is done in a widget's page is kept on this device at once (dynamic_ui_state.pion) and goes to the server
+// (`widgets/:id/records`) at most once in `RECORDS_EVERY_MS`, only what the server lacks of it. What another device did
+// there comes back the same way: a record that is new in the rows goes into what this device keeps, unless the reader
+// changed it here since.
+//
+// Bounds: one stream and one write at a time, one timer of each kind; none for a guest, with no workspace open, or where
+// Home's Spaces are off (`Core::home_spaces_enabled`): nothing under `home/` is asked for then, and what goes on is let go.
+
+import "comma_protocol"
+import "json"
+import "utf16"
+
+struct HomeLayoutState {
+  mut open : Bool
+  // The workspace followed ("" none), and the lease it is followed under.
+  mut ws : String
+  mut lease : Int
+  mut rows : Option[comma_protocol::HomeLayoutRows]
+  // High-water mark of top-level / entity revisions observed for `ws`; stale snapshots below this are dropped.
+  mut max_seen_revision : Int64
+  // High-water mark per dismissed builtin_type / loop conversation id so same-revision snapshots never resurrect them.
+  mut dismissed_revisions : Map[String, Int64]
+  mut dismissed_loop_revisions : Map[String, Int64]
+  mut reader : comma_protocol::SseReader
+  mut stream : Option[Int]
+  // (the wait before the stream opens again, and how many it has waited)
+  mut again : Option[Int]
+  mut lost : Int
+  // (a server that keeps no layout is not asked again)
+  mut absent : Bool
+  mut writes : Array[comma_protocol::HomeRequest]
+  mut writing : Bool
+  // Layout revision when the current in-flight write started (gates synthetic 404 DELETE).
+  mut writing_base_rev : Int64
+  // True while an authoritative `GET /layout` reconciliation snapshot is in flight after a write refusal.
+  mut reconciling : Bool
+  // What was done in the pages (widget -> name -> value as JSON text) and is not in `writes` yet, and its timer.
+  mut records : Map[String, Map[String, String]]
+  mut records_due : Option[Int]
+  // (each write's answer is known by it: a layout let go of takes none)
+  mut epoch : Int
+  mut tries : Int
+  mut failures : Int
+  mut refreshing : Array[String]
+  mut refresh_failures : Int
+  mut ver : Int
+}
+
+fn new_home_layout_state() -> HomeLayoutState {
+  HomeLayoutState::{ open: false, ws: "", lease: 0, rows: None, max_seen_revision: 0L, dismissed_revisions: Map::new(), dismissed_loop_revisions: Map::new(), reader: comma_protocol::SseReader::new(), stream: None, again: None, lost: 0, absent: false, writes: [], writing: false, writing_base_rev: 0L, reconciling: false, records: Map::new(), records_due: None, epoch: 0, tries: 0, failures: 0, refreshing: [], refresh_failures: 0, ver: 0 }
+}
+
+///|
+/// The Home of `workspace` ("" none followed) as the server has it (None: not read yet), whether every write asked is
+/// in it, and how many writes the server refused or could not be sent since the app started.
+#derive(Eq)
+pub struct HomeLayoutView {
+  pub workspace : String
+  pub rows : Option[comma_protocol::HomeLayoutRows]
+  pub settled : Bool
+  pub failures : Int
+  pub refreshing : Array[String]
+  pub refresh_failures : Int
+}
+
+///|
+/// What is asked of Home's layout: followed while Home may show, let go of, written to (in this order).
+pub enum HomeLayoutCmd {
+  Open
+  Close
+  Write(ImmArray[comma_protocol::HomeRequest])
+  // The state the page of a widget (its id) has now, as JSON text.
+  Records(String, String)
+  // Silent in-place refresh for a widget (no main chat message).
+  Refresh(String)
+}
+
+// (as often as what is done in the pages is sent, at most)
+let RECORDS_EVERY_MS : Int64 = 300L
+
+let WIDGET_REFRESH_TIMEOUT_MS : Int64 = 45000L
+
+pub fn Core::version_home_layout(self : Core) -> Int {
+  self.home_rows.ver
+}
+
+pub fn Core::home_layout(self : Core) -> HomeLayoutView {
+  let h = self.home_rows
+  HomeLayoutView::{ workspace: h.ws, rows: h.rows, settled: h.writes.length() == 0 && !h.writing && !h.reconciling, failures: h.failures, refreshing: h.refreshing.copy(), refresh_failures: h.refresh_failures }
+}
+
+///|
+/// The device's time zone by its name ("Asia/Tokyo"), "" where it is not known.
+pub fn Core::device_timezone(self : Core) -> String {
+  self.info.timezone.unwrap_or("")
+}
+
+fn Core::home_layout_cmd(self : Core, c : HomeLayoutCmd) -> Unit {
+  let h = self.home_rows
+  match c {
+    HomeLayoutCmd::Open => h.open = true
+    HomeLayoutCmd::Close => h.open = false
+    HomeLayoutCmd::Write(asked) => {
+      if h.ws == "" || h.rows is None {
+        h.failures += 1
+      } else {
+        for r in asked {
+          h.wait_for(r)
+        }
+      }
+      h.ver += 1
+      self.send_home_write()
+    }
+    HomeLayoutCmd::Records(widget, state) => self.note_home_records(widget, state)
+    HomeLayoutCmd::Refresh(widget) => self.request_home_widget_refresh(widget)
+  }
+}
+
+// (a change of what the last write waiting changes goes with it, unless that one is on its way)
+fn HomeLayoutState::wait_for(self : HomeLayoutState, r : comma_protocol::HomeRequest) -> Unit {
+  let last = self.writes.length() - 1
+  if last > 0 || (last == 0 && !self.writing) {
+    if self.writes[last].joined(r) is Some(both) {
+      self.writes[last] = both
+      return
+    }
+  }
+  self.writes.push(r)
+}
+
+// ---- What is done in the widgets' pages
+
+fn json_fields(v : json::Json) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if v is json::Json::Object(o) {
+    for key in o.keys() {
+      if o.get(key) is Some(x) {
+        out.push((key, comma_protocol::encode(x)))
+      }
+    }
+  }
+  out
+}
+
+fn field_of(fields : Array[(String, String)], key : String) -> Option[String] {
+  for f in fields {
+    if f.0 == key {
+      return Some(f.1)
+    }
+  }
+  None
+}
+
+// (what waits to be sent for `widget`: noted, and in the writes, the later over the earlier)
+fn HomeLayoutState::records_waiting(self : HomeLayoutState, widget : String) -> Array[(String, String)] {
+  let out = match self.records.get(widget) {
+    Some(now) => { let list : Array[(String, String)] = []; for key in now.keys() { list.push((key, now.get(key).unwrap_or("null"))) }; list }
+    None => []
+  }
+  let tail = comma_protocol::home_records_request(widget, []).tail
+  let mut i = self.writes.length() - 1
+  while i >= 0 {
+    if self.writes[i].tail == tail {
+      for f in json_fields(comma_protocol::kept_json(self.writes[i].body).get("records").unwrap_or(json::Json::Null)) {
+        if field_of(out, f.0) is None {
+          out.push(f)
+        }
+      }
+    }
+    i -= 1
+  }
+  out
+}
+
+fn HomeLayoutState::row(self : HomeLayoutState, widget : String) -> Option[comma_protocol::HomeWidgetRow] {
+  match self.rows {
+    Some(rows) => {
+      for w in rows.widgets {
+        if w.id == widget {
+          return Some(w)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+// (what the page starts with before anything is done in it)
+fn page_start(ui : String) -> Array[(String, String)] {
+  json_fields(comma_protocol::kept_json(ui).get("state").unwrap_or(json::Json::Null))
+}
+
+fn Core::note_home_records(self : Core, widget : String, state : String) -> Unit {
+  let h = self.home_rows
+  if h.ws == "" || widget == "" {
+    return
+  }
+  let waiting = h.records_waiting(widget)
+  let (kept, start) = match h.row(widget) {
+    Some(row) => (row.records, page_start(row.ui))
+    None => ([], [])
+  }
+  let known = fn(key : String) -> Option[String] {
+    if field_of(waiting, key) is Some(v) {
+      return Some(v)
+    }
+    for r in kept {
+      if r.key == key {
+        return Some(r.value)
+      }
+    }
+    field_of(start, key)
+  }
+  let now = h.records.get(widget).unwrap_or(Map::new())
+  for f in json_fields(comma_protocol::kept_json(state)) {
+    let (key, value) = f
+    // (what the server would refuse stays this device's)
+    let fits = key != "" && key.trim(" \t\r\n").to_string() == key && utf16::len(key) <= comma_protocol::HOME_RECORD_KEY_MAX && value.to_bytes().length() <= comma_protocol::HOME_RECORD_MAX_BYTES
+    if fits && known(key) != Some(value) && (now.contains(key) || now.length() < comma_protocol::HOME_RECORDS_MAX) {
+      now.set(key, value)
+    }
+  }
+  if now.length() == 0 {
+    return
+  }
+  h.records.set(widget, now)
+  if h.records_due is None {
+    h.records_due = Some(self.set_timer(Timer::Live(LiveTimer::HomeRecordsDue), RECORDS_EVERY_MS))
+  }
+}
+
+fn Core::on_home_records_due(self : Core) -> Unit {
+  let h = self.home_rows
+  h.records_due = None
+  let noted = h.records
+  h.records = Map::new()
+  if h.ws == "" {
+    return
+  }
+  for widget in noted.keys() {
+    let list : Array[(String, String)] = []
+    if noted.get(widget) is Some(now) {
+      for key in now.keys() {
+        list.push((key, now.get(key).unwrap_or("null")))
+      }
+    }
+    h.wait_for(comma_protocol::home_records_request(widget, list))
+  }
+  h.ver += 1
+  self.send_home_write()
+}
+
+// The records new in `rows` go into what this device keeps for their page, but those the reader changed here since.
+fn Core::take_home_records(self : Core, rows : comma_protocol::HomeLayoutRows) -> Unit {
+  let h = self.home_rows
+  for w in rows.widgets {
+    let was = match h.row(w.id) { Some(old) => old.records; None => [] }
+    if w.records == was {
+      continue
+    }
+    let waiting = h.records_waiting(w.id)
+    let has = match self.dynamic_ui_state(w.id).0 {
+      Some(text) => json_fields(comma_protocol::kept_json(text))
+      None => page_start(w.ui)
+    }
+    let mut changed = false
+    let present : Map[String, Bool] = Map::new()
+    for r in w.records {
+      present.set(r.key, true)
+      if was.contains(r) || field_of(waiting, r.key) is Some(_) || field_of(has, r.key) == Some(r.value) {
+        continue
+      }
+      changed = true
+      let mut at = has.length()
+      for i in 0..<has.length() {
+        if has[i].0 == r.key {
+          at = i
+        }
+      }
+      if at < has.length() { has[at] = (r.key, r.value) } else { has.push((r.key, r.value)) }
+    }
+    // Keys present in `was` that vanished from `w.records` were physically deleted on the server (set to null).
+    for old in was {
+      if present.contains(old.key) || field_of(waiting, old.key) is Some(_) {
+        continue
+      }
+      let mut i = 0
+      while i < has.length() {
+        if has[i].0 == old.key {
+          let _ = has.remove(i)
+          changed = true
+        } else {
+          i += 1
+        }
+      }
+    }
+    if changed {
+      let out : Array[(String, json::Json)] = []
+      for f in has {
+        out.push((f.0, comma_protocol::kept_json(f.1)))
+      }
+      let _ = self.save_dynamic_ui_state(w.id, "state", comma_protocol::encode(comma_protocol::jobj(out)))
+    }
+  }
+}
+
+fn home_layout_key(ws : String) -> String {
+  snapshot_key(ws, "home_layout", "")
+}
+
+// Follows the workspace shown, under the lease now: another of either starts anew, from what this device kept.
+fn Core::observe_home_layout(self : Core) -> Unit {
+  let h = self.home_rows
+  let ws = if h.open && self.home_spaces_enabled() && self.lease() is Some(_) { self.current_workspace.unwrap_or("") } else { "" }
+  if ws != h.ws || (ws != "" && self.lease_gen() != h.lease) {
+    self.let_home_layout_go()
+    // (the same workspace under a new lease keeps what it shows)
+    if ws != h.ws {
+      h.rows = if ws == "" { None } else {
+        match self.snapshot(home_layout_key(ws)) {
+          Some(v) => comma_protocol::decode_home_layout(v)
+          None => None
+        }
+      }
+      h.max_seen_revision = match h.rows { Some(r) => r.revision; None => 0L }
+      h.dismissed_revisions = Map::new()
+      h.dismissed_loop_revisions = Map::new()
+      match h.rows {
+        Some(r) => {
+          for name in r.dismissed {
+            h.dismissed_revisions.set(name, r.revision)
+          }
+          for id in r.dismissed_loops {
+            h.dismissed_loop_revisions.set(id, r.revision)
+          }
+        }
+        None => ()
+      }
+      h.ver += 1
+    }
+    h.ws = ws
+    h.lease = self.lease_gen()
+    h.lost = 0
+    h.absent = false
+  }
+  if ws != "" && h.stream is None && h.again is None && !h.absent {
+    h.reader = comma_protocol::SseReader::new()
+    h.stream = self.open_stream(comma_protocol::home_layout_path(ws, "events"))
+  }
+}
+
+fn Core::let_home_layout_go(self : Core) -> Unit {
+  let h = self.home_rows
+  match h.stream {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  match h.again {
+    Some(id) => self.cancel_timer(id)
+    None => ()
+  }
+  match h.records_due {
+    Some(id) => self.cancel_timer(id)
+    None => ()
+  }
+  h.stream = None
+  h.again = None
+  // (this device keeps it: what the server still lacks goes with the next thing done in that page)
+  h.records = Map::new()
+  h.records_due = None
+  // (what waited is not sent for another account or workspace, and is said not to be)
+  if h.writes.length() > 0 || h.writing {
+    h.failures += 1
+    h.ver += 1
+  }
+  h.writes = []
+  h.writing = false
+  if h.refreshing.length() > 0 {
+    h.refreshing = []
+    h.ver += 1
+  }
+  h.writing_base_rev = 0L
+  h.reconciling = false
+  h.tries = 0
+  h.epoch += 1
+}
+
+fn Core::home_layout_owns(self : Core, id : Int) -> Bool {
+  self.home_rows.stream == Some(id)
+}
+
+fn Core::on_home_layout_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
+  if status >= 200 && status < 300 {
+    return
+  }
+  let h = self.home_rows
+  let refusal = comma_protocol::session_refusal(status, comma_protocol::parse_body(body))
+  if status == 401 || status == 403 || status == 404 {
+    // (none of it is this account's to see: what was kept of it is neither shown nor opened with again)
+    h.stream = None
+    self.let_home_layout_go()
+    h.absent = true
+    h.rows = None
+    h.max_seen_revision = 0L
+    h.dismissed_revisions = Map::new()
+    h.dismissed_loop_revisions = Map::new()
+    h.ver += 1
+    self.save_snapshot(home_layout_key(h.ws), None)
+  } else {
+    self.home_layout_lost(false)
+  }
+  match refusal {
+    comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+    comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+    comma_protocol::SessionRefusal::NotSession => ()
+  }
+}
+
+fn Core::on_home_layout_chunk(self : Core, bytes : Bytes) -> Unit {
+  let h = self.home_rows
+  let r = h.reader.feed(bytes, fn(e : comma_protocol::SseEvent) {
+    h.lost = 0
+    match e.event {
+      Some("snapshot") =>
+      match comma_protocol::decode_home_layout(e.value) {
+        Some(rows) => self.keep_home_snapshot(e.value, rows)
+        None => ()
+      }
+      Some("layout_changed") => {
+        self.clear_refreshing_from_event(e.value)
+        match h.rows {
+          Some(rows) => self.keep_home_layout(rows.after(e.value))
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  }, fn(_i : String) { () })
+  match r {
+    Ok(_) => ()
+    Err(_) => self.home_layout_lost(false)
+  }
+}
+
+fn Core::on_home_layout_ended(self : Core) -> Unit {
+  self.home_layout_lost(true)
+}
+
+fn Core::home_layout_lost(self : Core, ended : Bool) -> Unit {
+  let h = self.home_rows
+  match h.stream {
+    Some(id) => if !ended { self.emit(Effect::CloseStream(id)) }
+    None => ()
+  }
+  h.stream = None
+  let waits = comma_protocol::AGENT_REQUESTS_RETRY_MS
+  h.again = Some(self.set_timer(Timer::Live(LiveTimer::HomeLayoutAgain), waits[h.lost]))
+  if h.lost + 1 < waits.length() {
+    h.lost += 1
+  }
+}
+
+fn Core::keep_home_snapshot(self : Core, raw : json::Json, rows : comma_protocol::HomeLayoutRows) -> Unit {
+  let h = self.home_rows
+  let snap_rev = match comma_protocol::home_layout_revision(raw) {
+    Some(rev) if rev < h.max_seen_revision => return
+    Some(rev) => rev
+    None => rows.revision
+  }
+  let base = match h.rows {
+    Some(prev) => prev.merge_snapshot(rows, snap_rev)
+    None => rows
+  }
+  let merged_dismissed = base.dismissed.copy()
+  let to_prune : Array[String] = []
+  for name in h.dismissed_revisions.keys() {
+    let dismissed_rev = h.dismissed_revisions.get(name).unwrap_or(0L)
+    if dismissed_rev >= snap_rev {
+      if !merged_dismissed.contains(name) {
+        merged_dismissed.push(name)
+      }
+    } else {
+      to_prune.push(name)
+    }
+  }
+  for name in to_prune {
+    h.dismissed_revisions.remove(name)
+  }
+  let merged_dismissed_loops = base.dismissed_loops.copy()
+  let to_prune_loops : Array[String] = []
+  for id in h.dismissed_loop_revisions.keys() {
+    let dismissed_rev = h.dismissed_loop_revisions.get(id).unwrap_or(0L)
+    if dismissed_rev >= snap_rev {
+      if !merged_dismissed_loops.contains(id) {
+        merged_dismissed_loops.push(id)
+      }
+    } else {
+      to_prune_loops.push(id)
+    }
+  }
+  for id in to_prune_loops {
+    h.dismissed_loop_revisions.remove(id)
+  }
+  let merged = if merged_dismissed == base.dismissed && merged_dismissed_loops == base.dismissed_loops {
+    base
+  } else {
+    comma_protocol::HomeLayoutRows::{ ..base, dismissed: merged_dismissed, dismissed_loops: merged_dismissed_loops }
+  }
+  self.reconcile_refreshing_on_snapshot(h.rows, merged)
+  self.keep_home_layout(merged)
+}
+
+fn Core::keep_home_layout(self : Core, rows : comma_protocol::HomeLayoutRows) -> Unit {
+  let h = self.home_rows
+  if rows.revision > h.max_seen_revision {
+    h.max_seen_revision = rows.revision
+  }
+  let rev_mark = if rows.revision > h.max_seen_revision { rows.revision } else { h.max_seen_revision }
+  for name in rows.dismissed {
+    let prev = h.dismissed_revisions.get(name).unwrap_or(0L)
+    if rev_mark >= prev {
+      h.dismissed_revisions.set(name, rev_mark)
+    }
+  }
+  for id in rows.dismissed_loops {
+    let prev = h.dismissed_loop_revisions.get(id).unwrap_or(0L)
+    if rev_mark >= prev {
+      h.dismissed_loop_revisions.set(id, rev_mark)
+    }
+  }
+  for w in rows.widgets {
+    if w.kind == "builtin" && w.builtin != "" && w.phase != "archived" && w.phase != "done" {
+      match h.dismissed_revisions.get(w.builtin) {
+        Some(dismissed_rev) if w.revision > dismissed_rev => h.dismissed_revisions.remove(w.builtin)
+        _ => ()
+      }
+    }
+    if (w.kind == "loop_ui" || w.kind == "schedule_ui" || w.loop_id != "" || w.schedule_id != "") && w.conversation_id != "" && w.phase != "archived" && w.phase != "done" {
+      match h.dismissed_loop_revisions.get(w.conversation_id) {
+        Some(dismissed_rev) if w.revision > dismissed_rev => h.dismissed_loop_revisions.remove(w.conversation_id)
+        _ => ()
+      }
+    }
+  }
+  if h.rows == Some(rows) {
+    return
+  }
+  self.take_home_records(rows)
+  h.rows = Some(rows)
+  h.ver += 1
+  if h.writes.length() == 0 {
+    self.save_snapshot(home_layout_key(h.ws), Some(comma_protocol::encode_home_layout(rows)))
+  }
+}
+
+fn Core::send_home_write(self : Core) -> Unit {
+  let h = self.home_rows
+  if h.writing || h.reconciling || h.writes.length() == 0 {
+    return
+  }
+  let w = h.writes[0]
+  let body = if w.body == "" { None } else { Some(comma_protocol::kept_json(w.body)) }
+  h.writing_base_rev = match h.rows { Some(rows) => rows.revision; None => h.max_seen_revision }
+  if self.live_request(w.verb, comma_protocol::home_layout_path(h.ws, w.tail), body, LiveReq::HomeLayoutWrite(h.epoch)) {
+    h.writing = true
+  } else {
+    self.home_write_refused()
+  }
+}
+
+// A write not taken: drop the failed write and any dependent writes in the same batch without severing the healthy
+// `/home/events` SSE stream, then fetch one authoritative `GET /layout` snapshot to reconcile state. `settled` stays
+// false while reconciliation is in flight so stale `h.kept` never overwrites the UI.
+fn Core::home_write_refused(self : Core, reconcile~ : Bool = true) -> Unit {
+  let h = self.home_rows
+  h.writes = []
+  h.tries = 0
+  h.failures += 1
+  if reconcile && h.ws != "" && !h.absent && !h.reconciling {
+    if self.live_request("GET", comma_protocol::home_layout_path(h.ws, "layout"), None, LiveReq::HomeLayoutSnapshot(h.epoch)) {
+      h.reconciling = true
+    }
+  }
+  h.ver += 1
+}
+
+fn Core::on_home_layout_snapshot(self : Core, gen : Int, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let h = self.home_rows
+  if epoch != h.epoch {
+    return
+  }
+  h.reconciling = false
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_home_layout(v) {
+      Some(rows) => self.keep_home_snapshot(v, rows)
+      None => ()
+    }
+    h.ver += 1
+    self.send_home_write()
+  }, fn(_e : comma_protocol::ApiError) {
+    h.ver += 1
+    self.send_home_write()
+  })
+}
+
+fn Core::on_home_layout_write(self : Core, gen : Int, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let h = self.home_rows
+  if epoch != h.epoch {
+    return
+  }
+  h.writing = false
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    self.home_write_done(Some(v))
+  }, fn(e : comma_protocol::ApiError) {
+    let waits = comma_protocol::AGENT_REQUESTS_RETRY_MS
+    let passing = match e.status { Some(s) => s >= 500 || s == 429 || s == 408; None => true }
+    if e.status == Some(404) && h.writes.length() > 0 && h.writes[0].verb == "DELETE" {
+      // (another device took it away first: synthesize deletion only if the entity was not recreated at a higher revision)
+      let tail = h.writes[0].tail
+      let synth = match h.rows {
+        Some(rows) => {
+          let recreated = if tail.starts_with("widgets/") {
+            let wid = tail.slice(8, tail.length())
+            let mut newer = false
+            for w in rows.widgets {
+              if w.id == wid && w.revision > h.writing_base_rev {
+                newer = true
+                break
+              }
+            }
+            newer
+          } else if tail.starts_with("spaces/") {
+            let sid = tail.slice(7, tail.length())
+            let mut newer = false
+            for s in rows.spaces {
+              if s.id == sid && s.revision > h.writing_base_rev {
+                newer = true
+                break
+              }
+            }
+            newer
+          } else {
+            false
+          }
+          if recreated { None } else { rows.deleted(tail) }
+        }
+        None => None
+      }
+      self.home_write_done(synth)
+    } else if passing && h.tries < waits.length() {
+      // (each write says the whole of what it sets, so one that may have come through is sent again)
+      h.writing = true
+      self.set_live_timer(LiveTimer::HomeLayoutWriteAgain(h.epoch), waits[h.tries])
+      h.tries += 1
+    } else {
+      self.home_write_refused(reconcile=!passing && e.status != Some(401) && e.status != Some(403))
+    }
+  })
+}
+
+fn Core::home_write_done(self : Core, v : Option[json::Json]) -> Unit {
+  let h = self.home_rows
+  h.tries = 0
+  if h.writes.length() > 0 {
+    let _ = h.writes.remove(0)
+  }
+  match (h.rows, v) {
+    (Some(rows), Some(v)) => self.keep_home_layout(rows.after(v))
+    _ => ()
+  }
+  h.ver += 1
+  self.send_home_write()
+}
+
+fn Core::on_home_layout_write_again(self : Core, epoch : Int) -> Unit {
+  let h = self.home_rows
+  if epoch == h.epoch {
+    h.writing = false
+    self.send_home_write()
+  }
+}
+
+
+fn HomeLayoutState::clear_refreshing(self : HomeLayoutState, id : String) -> Bool {
+  let mut removed = false
+  let mut i = 0
+  while i < self.refreshing.length() {
+    if self.refreshing[i] == id {
+      let _ = self.refreshing.remove(i)
+      removed = true
+    } else {
+      i += 1
+    }
+  }
+  removed
+}
+
+fn Core::clear_refreshing_from_event(self : Core, v : json::Json) -> Unit {
+  let h = self.home_rows
+  let kind = match v.get("type") { Some(json::Json::Str(s)) => s; _ => "" }
+  if kind != "widget.updated" && kind != "widget.state_updated" && kind != "widget.ui_refreshed" && kind != "widget.deleted" {
+    return
+  }
+  let wid = match v.get("widget_id") {
+    Some(json::Json::Str(s)) if s != "" => s
+    _ =>
+      match v.get("widget") {
+        Some(w) => match w.get("id") { Some(json::Json::Str(s)) => s; _ => "" }
+        None => ""
+      }
+  }
+  if wid != "" && h.clear_refreshing(wid) {
+    h.ver += 1
+  }
+}
+
+fn Core::request_home_widget_refresh(self : Core, widget_id : String) -> Unit {
+  let h = self.home_rows
+  if h.ws == "" || widget_id == "" || h.rows is None {
+    h.refresh_failures += 1
+    h.ver += 1
+    return
+  }
+  if h.refreshing.contains(widget_id) {
+    return
+  }
+  h.refreshing.push(widget_id)
+  h.ver += 1
+  let tail = "widgets/" + comma_protocol::enc(widget_id) + "/refresh"
+  if !self.live_request("POST", comma_protocol::home_layout_path(h.ws, tail), Some(comma_protocol::jobj([])), LiveReq::HomeWidgetRefresh(h.epoch, widget_id)) {
+    let _ = h.clear_refreshing(widget_id)
+    h.refresh_failures += 1
+    h.ver += 1
+  }
+}
+
+fn Core::on_home_widget_refresh(self : Core, gen : Int, epoch : Int, widget_id : String, r : HttpResult, timed_out : Bool) -> Unit {
+  let h = self.home_rows
+  if epoch != h.epoch {
+    return
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    let status = match v.get("status") { Some(json::Json::Str(s)) => s; _ => "" }
+    if status == "refreshed" {
+      let _ = h.clear_refreshing(widget_id)
+      match (h.rows, v.get("widget")) {
+        (Some(rows), Some(w)) => {
+          let ev = comma_protocol::jobj([("type", json::Json::Str("widget.updated")), ("widget", w)])
+          self.keep_home_layout(rows.after(ev))
+        }
+        _ => ()
+      }
+      h.ver += 1
+    } else {
+      self.set_live_timer(LiveTimer::HomeWidgetRefreshTimeout(h.epoch, widget_id), WIDGET_REFRESH_TIMEOUT_MS)
+    }
+  }, fn(_e : comma_protocol::ApiError) {
+    let _ = h.clear_refreshing(widget_id)
+    h.refresh_failures += 1
+    h.ver += 1
+  })
+}
+
+fn Core::reconcile_refreshing_on_snapshot(self : Core, prev : Option[comma_protocol::HomeLayoutRows], next : comma_protocol::HomeLayoutRows) -> Unit {
+  let h = self.home_rows
+  if h.refreshing.length() == 0 {
+    return
+  }
+  let mut changed = false
+  let mut i = 0
+  while i < h.refreshing.length() {
+    let wid = h.refreshing[i]
+    let mut found_next : Option[comma_protocol::HomeWidgetRow] = None
+    for w in next.widgets {
+      if w.id == wid {
+        found_next = Some(w)
+        break
+      }
+    }
+    let mut should_clear = false
+    match found_next {
+      None => should_clear = true
+      Some(nw) =>
+        match prev {
+          Some(p) => {
+            for pw in p.widgets {
+              if pw.id == wid && (nw.revision > pw.revision || nw.view_rev > pw.view_rev) {
+                should_clear = true
+                break
+              }
+            }
+          }
+          None => ()
+        }
+    }
+    if should_clear {
+      let _ = h.refreshing.remove(i)
+      changed = true
+    } else {
+      i += 1
+    }
+  }
+  if changed {
+    h.ver += 1
+  }
+}
+
+fn Core::on_home_widget_refresh_timeout(self : Core, epoch : Int, widget_id : String) -> Unit {
+  let h = self.home_rows
+  if epoch == h.epoch && h.clear_refreshing(widget_id) {
+    h.ver += 1
+  }
+}

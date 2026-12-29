@@ -544,6 +544,179 @@ defmodule SalixAgent.SkillStoreWriteTest do
     refute "tenant-visible-skill" in privacy_proj_ids
   end
 
+  test "session editability in stat and index.md aligns with creator ownership, isolates cache across peers, and preserves control-plane editability",
+       %{
+         creator_ctx: creator_ctx,
+         creator_id: creator_id,
+         peer_ctx: peer_ctx,
+         peer_id: peer_id,
+         tenant_id: tenant_id,
+         group_id: group_id
+       } do
+    create_skill!(creator_ctx, "shared-group-skill", "Shared Group Skill")
+
+    for {skill_id, name, patch} <- [
+          {"nil-creator-skill", "Nil Creator Skill",
+           %{"editable" => true, "created_by_agent_id" => nil}},
+          {"empty-creator-skill", "Empty Creator Skill",
+           %{"editable" => true, "created_by_agent_id" => ""}},
+          {"readonly-creator-skill", "Readonly Creator Skill",
+           %{"editable" => false, "created_by_agent_id" => creator_id}}
+        ] do
+      assert {:ok, event} =
+               SkillStore.prepare_group_create(creator_ctx, %{
+                 "skill_id" => skill_id,
+                 "name" => name
+               })
+
+      event = update_in(event, ["skill"], &Map.merge(&1, patch))
+
+      assert {:ok, _} =
+               SkillStore.commit_operation("seed-#{skill_id}", %{"skill_id" => skill_id}, [event])
+    end
+
+    SkillProjection.invalidate_cache()
+
+    shared_path = SkillProjection.skill_path("shared-group-skill", "SKILL.md")
+
+    # Warm ETS cache with creator_ctx first.
+    assert {:ok, creator_proj} = SkillProjection.materialize(creator_ctx)
+    cached_creator_ctx = Map.put(creator_ctx, :skill_projection_revision, creator_proj.revision)
+    assert {:ok, %{editable: true}} = SkillProjection.stat(cached_creator_ctx, shared_path)
+
+    assert {:ok, creator_index} =
+             SkillProjection.read(cached_creator_ctx, "/.runtime/skills/index.md")
+
+    assert index_section_for(creator_index, "shared-group-skill") =~ "- editable: true"
+
+    # Boundary inputs for creator_ctx: nil/"" creator or editable=false must project editable: false.
+    for skill_id <- ["nil-creator-skill", "empty-creator-skill", "readonly-creator-skill"] do
+      path = SkillProjection.skill_path(skill_id, "SKILL.md")
+      assert {:ok, %{editable: false}} = SkillProjection.stat(cached_creator_ctx, path)
+      assert index_section_for(creator_index, skill_id) =~ "- editable: false"
+    end
+
+    # String-keyed ctx for creator resolves agent_id and projects editable: true.
+    string_creator_ctx =
+      %{
+        "agent_id" => creator_id,
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "session_id" => @session_id
+      }
+      |> SalixAgent.TestSupport.with_plugin_projection()
+
+    refute Map.has_key?(string_creator_ctx, :agent_id)
+    assert {:ok, %{editable: true}} = SkillProjection.stat(string_creator_ctx, shared_path)
+
+    assert {:ok, string_index} =
+             SkillProjection.read(string_creator_ctx, "/.runtime/skills/index.md")
+
+    assert index_section_for(string_index, "shared-group-skill") =~ "- editable: true"
+
+    # Padded creator agent_id agrees across SkillStore.editable_by_agent?/2, stat/2, and index.md;
+    # whitespace/nil caller or blank/nil created_by_agent_id stays false and prepare_file_write rejects it.
+    raw_creator_shared =
+      Enum.find(creator_proj.skills, &(&1["skill_id"] == "shared-group-skill"))
+
+    raw_nil_creator =
+      Enum.find(creator_proj.skills, &(&1["skill_id"] == "nil-creator-skill"))
+
+    raw_empty_creator =
+      Enum.find(creator_proj.skills, &(&1["skill_id"] == "empty-creator-skill"))
+
+    padded_creator_ctx = Map.put(creator_ctx, :agent_id, " #{creator_id} ")
+    assert SkillStore.editable_by_agent?(raw_creator_shared, padded_creator_ctx)
+    assert {:ok, %{editable: true}} = SkillProjection.stat(padded_creator_ctx, shared_path)
+
+    assert {:ok, padded_index} =
+             SkillProjection.read(padded_creator_ctx, "/.runtime/skills/index.md")
+
+    assert index_section_for(padded_index, "shared-group-skill") =~ "- editable: true"
+
+    blank_caller_ctx = Map.put(creator_ctx, :agent_id, "   ")
+    nil_caller_ctx = Map.put(creator_ctx, :agent_id, nil)
+    charlist_caller_ctx = Map.put(creator_ctx, :agent_id, String.to_charlist(creator_id))
+    map_caller_ctx = Map.put(creator_ctx, :agent_id, %{})
+
+    raw_readonly_creator =
+      Enum.find(creator_proj.skills, &(&1["skill_id"] == "readonly-creator-skill"))
+
+    refute SkillStore.editable_by_agent?(raw_creator_shared, blank_caller_ctx)
+    refute SkillStore.editable_by_agent?(raw_creator_shared, nil_caller_ctx)
+    refute SkillStore.editable_by_agent?(raw_creator_shared, charlist_caller_ctx)
+    refute SkillStore.editable_by_agent?(raw_creator_shared, map_caller_ctx)
+    refute SkillStore.editable_by_agent?(raw_readonly_creator, map_caller_ctx)
+    refute SkillStore.editable_by_agent?(raw_nil_creator, creator_ctx)
+    refute SkillStore.editable_by_agent?(raw_empty_creator, creator_ctx)
+    refute SkillStore.editable_by_agent?(raw_nil_creator, blank_caller_ctx)
+    refute SkillStore.editable_by_agent?(raw_empty_creator, blank_caller_ctx)
+
+    for raw_skill <- [
+          %{"editable" => true, "created_by_agent_id" => nil},
+          %{"editable" => true, "created_by_agent_id" => String.to_charlist(creator_id)},
+          %{"editable" => true, "created_by_agent_id" => %{}}
+        ] do
+      refute SkillStore.editable_by_agent?(raw_skill, creator_ctx)
+    end
+
+    for {bad_ctx, bad_skill} <- [
+          {blank_caller_ctx, raw_creator_shared},
+          {nil_caller_ctx, raw_creator_shared},
+          {creator_ctx, raw_nil_creator},
+          {creator_ctx, raw_empty_creator},
+          {blank_caller_ctx, raw_empty_creator},
+          {peer_ctx, raw_creator_shared}
+        ] do
+      assert {:error, "only the creating agent can modify this skill"} =
+               SkillStore.prepare_file_write(bad_ctx, bad_skill, "SKILL.md", "body")
+    end
+
+    # Same-group peer (even after creator_ctx warmed ETS) sees editable: false in stat & index.md,
+    # matching fs.write_file denial.
+    cached_peer_ctx = Map.put(peer_ctx, :skill_projection_revision, creator_proj.revision)
+    assert {:ok, %{editable: false}} = SkillProjection.stat(cached_peer_ctx, shared_path)
+    assert {:ok, peer_index} = SkillProjection.read(cached_peer_ctx, "/.runtime/skills/index.md")
+    assert index_section_for(peer_index, "shared-group-skill") =~ "- editable: false"
+
+    peer_write =
+      execute(peer_ctx, "fs.write_file", %{
+        "path" => shared_path,
+        "content" => "---\nname: Hijacked\n---\n\nNOPE\n"
+      })
+
+    assert peer_write.error
+    assert peer_write.content =~ "only the creating agent can modify this skill"
+
+    # Raw projection.skills and human control-plane SkillCatalog.list/2 keep editable/deletable true,
+    # and warm ETS cache reads for peer preserve editable: false.
+    assert {:ok, peer_proj} = SkillProjection.materialize(cached_peer_ctx)
+    peer_warm_ctx = Map.put(peer_ctx, :skill_projection_revision, peer_proj.revision)
+    assert {:ok, {:cached, _} = prepared} = SkillProjection.prepare_materialization(peer_warm_ctx)
+    assert {:ok, warm_peer_proj} = SkillProjection.finish_materialization(prepared, peer_warm_ctx)
+    assert warm_peer_proj.paths[shared_path]["editable"] == false
+
+    assert index_section_for(
+             warm_peer_proj.paths["/.runtime/skills/index.md"]["body"],
+             "shared-group-skill"
+           ) =~ "- editable: false"
+
+    raw_shared = Enum.find(peer_proj.skills, &(&1["skill_id"] == "shared-group-skill"))
+    assert raw_shared["editable"] == true
+
+    assert {:ok, %{"skills" => catalog_skills}} = SkillCatalog.list(peer_id, tenant_id)
+    catalog_shared = Enum.find(catalog_skills, &(&1["skill_id"] == "shared-group-skill"))
+    assert catalog_shared["editable"] == true
+    assert catalog_shared["deletable"] == true
+  end
+
+  defp index_section_for(index_md, skill_id) do
+    index_md
+    |> String.split("\n## ")
+    |> Enum.find(&String.contains?(&1, "- skill_id: #{skill_id}\n"))
+    |> Kernel.||("")
+  end
+
   defp tool_ctx(agent_id, tenant_id, group_id) do
     ctx =
       %{

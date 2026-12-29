@@ -101,6 +101,36 @@ defmodule SalixAgent.ActivityEventTest do
            "name" => "web.read_pages",
            "args" => %{"urls" => ["https://www.example.com/a?b=1", "https://other.org"]}
          }, %{"target" => "example.com"}},
+        {"a page read with single url names its site",
+         %{
+           "id" => "t8b",
+           "name" => "web.read_pages",
+           "args" => %{"url" => "  https://www.docs.example.org/guide  "}
+         }, %{"target" => "docs.example.org"}},
+        {"a page read with comma-separated urls names the first site",
+         %{
+           "id" => "t8c",
+           "name" => "web.read_pages",
+           "args" => %{"urls" => " , https://www.first.example.net/p, https://second.org"}
+         }, %{"target" => "first.example.net"}},
+        {"a page read with empty urls falls back to single url",
+         %{
+           "id" => "t8d",
+           "name" => "web.read_pages",
+           "args" => %{"urls" => [], "url" => "https://www.fallback.example.io/doc"}
+         }, %{"target" => "fallback.example.io"}},
+        {"a page read with blank url names nothing",
+         %{
+           "id" => "t8e",
+           "name" => "web.read_pages",
+           "args" => %{"url" => "   "}
+         }, %{"target" => nil}},
+        {"a page read with non-url string names nothing",
+         %{
+           "id" => "t8f",
+           "name" => "web.read_pages",
+           "args" => %{"urls" => ["not-a-url"]}
+         }, %{"target" => nil}},
         {"a runtime file read names nothing",
          %{
            "id" => "t9",
@@ -119,6 +149,58 @@ defmodule SalixAgent.ActivityEventTest do
       |> started_activity()
       |> assert_fields(unquote(Macro.escape(expected)))
     end
+  end
+
+  for {raw, name} <- [
+        {"generate_image", "image.generate"},
+        {"mcp__studio__generate_image", "image.generate"},
+        {"studio.image_generate", "image.generate"},
+        {"video.generate", "video.generate"},
+        {"mcp__studio__text_to_video", "video.generate"},
+        {"mcp__voices__text_to_speech", "audio.generate"},
+        {"voices.compose-music", "audio.generate"},
+        {"runway.generate_video", "video.generate"},
+        {"mcp__fal__text_to_image", "image.generate"},
+        {"mcp__studio__generate_images", "image.generate"},
+        {"mcp__studio__generate_video_v2", "video.generate"},
+        {"mcp__studio__generate_video_from_text", "video.generate"},
+        {"mcp__elevenlabs__elevenlabs_text_to_speech", "audio.generate"},
+        {"mcp__elevenlabs__text_to_sound_effects", "audio.generate"},
+        {"mcp__suno-mcp__suno_generate_music", "audio.generate"},
+        {"mcp__studio__generate_video_v2_from_text", "video.generate"},
+        {"mcp__studio__generate_video_status", "runtime.tool"},
+        {"mcp__studio__generate_video_v2_status", "runtime.tool"},
+        {"mcp__studio__generate_video_voices", "runtime.tool"},
+        {"mcp__studio__generate_image_prompt", "runtime.tool"},
+        {"mcp__studio__cancel_video_generation", "runtime.tool"},
+        {"mcp__voices__list_voices", "fs.list_files"},
+        {"mcp__voices__speech_to_text", "runtime.tool"},
+        {"read_video", "fs.read_file"}
+      ] do
+    test "a machine's #{raw} reads as #{name}" do
+      assert ActivityEvent.external_tool_name(unquote(raw)) == unquote(name)
+    end
+  end
+
+  test "a plugin's tool that makes media reads as that media, running and failed" do
+    call = %{"id" => "p1", "name" => "mcp.voices.text_to_speech", "args" => %{}}
+    assert started_activity(call)["tool_name"] == "audio.generate"
+
+    enveloped = %{id: "p2", name: "call", args: %{"tool" => "mcp.studio.generate_video"}}
+    assert started_activity(enveloped)["tool_name"] == "video.generate"
+
+    for name <- ["mcp.voices.speech_to_text", "mcp.studio.generate_video_status"] do
+      plain = %{"id" => "p3", "name" => name, "args" => %{}}
+      assert started_activity(plain)["tool_name"] == name
+    end
+
+    :ok =
+      ActivityEvent.tool_calls_finished("agent-1", "im-conv-1", [
+        %{"id" => "p1", "name" => "mcp.voices.text_to_speech", "error" => true}
+      ])
+
+    settle_receive({:notified, "agent-1", {:activity, failed}})
+    assert %{"status" => "failed", "tool_name" => "audio.generate"} = failed
   end
 
   # A nil expectation means the field must be absent from the activity.

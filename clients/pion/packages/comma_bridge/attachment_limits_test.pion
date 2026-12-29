@@ -25,6 +25,8 @@ fn lim_notices(r : Run) -> Array[String] {
 
 test "attachment limits: the bridge keeps eight uploads and fifty files from this computer apart, and says which is full" {
   let r = signed_in()
+  r.b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  debug_assert(r.b.stages_local_files("home"), "online computer registered for home")
   let pasted : Array[(String, String, Bytes)] = []
   for i in 0..<9 { pasted.push(("u" + i.to_string(), "u" + i.to_string() + ".txt", "x".to_bytes())) }
   r.b.attach("home", pasted, true)
@@ -37,6 +39,173 @@ test "attachment limits: the bridge keeps eight uploads and fifty files from thi
   // (picked beside them: the ninth upload again)
   r.b.picked_for("home", comma_app_state::PickFor::PickAttach, [("late.txt", "x".to_bytes())])
   debug_assert(lim_failed(r, "home").length() == 3 && lim_failed(r, "home")[2] == "A message can include up to 8 attachments", "said as an upload")
+  r.b.assert_current()
+}
+
+test "P-729(a): without an online computer, attach_paths enforces the 8-attachment upload limit with zero local items" {
+  let (r, _) = attach_run()
+  debug_assert(!r.b.stages_local_files("home"), "no online computer registered")
+  for f in lim_paths(0, 10) { r.app.host.files.set(f.2, f.3) }
+  r.b.attach_paths("home", lim_paths(0, 10))
+  debug_assert(sent(r, "UploadGroupFilePath") == 8, "strictly 8 UploadGroupFilePath dispatched: " + sent(r, "UploadGroupFilePath").to_string())
+  let d = r.b.attachments().of("home")
+  debug_assert(d.attachment_count(include_local=false) == 8 && d.local_files().0 == 0, "8 uploads, 0 local")
+  for item in d.items {
+    debug_assert(!item.is_local(), "never marked local: " + item.name)
+    debug_assert(!(item.status is comma_app_state::AttachmentStatus::LocalStaged), "never LocalStaged: " + item.name)
+  }
+  debug_assert(lim_failed(r, "home") == ["A message can include up to 8 attachments", "A message can include up to 8 attachments"], "9th and 10th refused as 8-attachment limit")
+  r.b.assert_current()
+}
+
+test "P-729(b): collaborative task caps attach_paths at 8 uploads with zero LocalStaged even when online computer is ready" {
+  let (host, b, settle) = signed_in_fake()
+  b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  debug_assert(b.stages_local_files("home"), "online computer ready on home")
+  host.cmd(comma_core::CoreCmd::OpenTaskIn("g_h", "t9"))
+  let memberships = "{\"data\":[{\"id\":\"col_1\",\"status\":\"active\",\"title\":\"Trip\",\"task\":{\"id\":\"t9\",\"group_id\":\"g_h\",\"workspace_id\":\"ws_h\"},\"host\":{\"id\":\"u_9\",\"name\":\"Mo\"},\"members\":[{\"person\":{\"id\":\"u_sd\",\"name\":\"Lin\"},\"status\":\"active\"}],\"member_count\":2,\"invited_at\":1}]}"
+  debug_assert(host.respond("GET", "/v1/comma/collaborations?workspace_id=ws_personal", 200, memberships), "memberships")
+  debug_assert(host.answer_detail("g_h", "t9", "{\"data\":[],\"has_more\":false}"), "detail")
+  settle()
+  debug_assert(host.core.task_together("t9") == Some(("g_h", "t9")), "collaborative task active")
+  debug_assert(!b.stages_local_files("t9"), "collaborative task does not stage local files")
+  let before = host.sent.length()
+  for f in lim_paths(0, 9) { host.files.set(f.2, f.3) }
+  b.attach_paths("t9", lim_paths(0, 9))
+  debug_assert(host.core.group_uploads_active() == 4 && host.core.group_uploads_queued() == 4, "8 task uploads queued/active in core: active=" + host.core.group_uploads_active().to_string() + " queued=" + host.core.group_uploads_queued().to_string())
+  for i in 0..<8 {
+    debug_assert(host.respond("POST", "/v1/comma/collaborations/g_h/t9/files?name=", 201, "{\"path\":\"/task/t9/uploads/f" + i.to_string() + ".zip\",\"name\":\"f" + i.to_string() + ".zip\",\"size\":5}"), "task upload " + i.to_string())
+    settle()
+  }
+  let mut task_uploads = 0
+  for i in before..<host.sent.length() {
+    if host.sent[i].req.method == "POST" && host.sent[i].req.path.starts_with("/v1/comma/collaborations/g_h/t9/files?name=") {
+      task_uploads = task_uploads + 1
+    }
+  }
+  debug_assert(task_uploads == 8, "strictly 8 task uploads dispatched: " + task_uploads.to_string())
+  let d = b.attachments().of("t9")
+  debug_assert(d.attachment_count(include_local=false) == 8 && d.local_files().0 == 0, "8 uploads, 0 local")
+  let failed : Array[String] = []
+  let mut uploaded = 0
+  for item in d.items {
+    debug_assert(!item.is_local(), "never local: " + item.name)
+    debug_assert(!(item.status is comma_app_state::AttachmentStatus::LocalStaged), "never LocalStaged: " + item.name)
+    match item.status {
+      comma_app_state::AttachmentStatus::Uploaded(_) => uploaded = uploaded + 1
+      comma_app_state::AttachmentStatus::AttachFailed(why) => failed.push(why)
+      _ => ()
+    }
+  }
+  debug_assert(uploaded == 8 && failed == ["A message can include up to 8 attachments"], "8 uploaded and 9th refused as 8-attachment limit")
+  b.assert_current()
+}
+
+test "P-729(c): Quick Chat caps attach_paths at 8 uploads with zero LocalStaged even when online computer is ready" {
+  let (r, _) = attach_run()
+  r.b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let ws = r.b.upload_workspace_for("home")
+  let qc = comma_app_state::quick_chat_thread_for(ws)
+  debug_assert(r.b.stages_local_files("home") && !r.b.stages_local_files(qc), "home stages local, Quick Chat does not")
+  for f in lim_paths(0, 9) { r.app.host.files.set(f.2, f.3) }
+  r.b.attach_paths(qc, lim_paths(0, 9))
+  debug_assert(sent(r, "UploadGroupFilePath") == 8, "strictly 8 UploadGroupFilePath for Quick Chat: " + sent(r, "UploadGroupFilePath").to_string())
+  let d = r.b.attachments().of(qc)
+  debug_assert(d.attachment_count(include_local=false) == 8 && d.local_files().0 == 0, "8 uploads, 0 local")
+  for item in d.items {
+    debug_assert(!item.is_local(), "never local: " + item.name)
+    debug_assert(!(item.status is comma_app_state::AttachmentStatus::LocalStaged), "never LocalStaged: " + item.name)
+  }
+  debug_assert(lim_failed(r, qc) == ["A message can include up to 8 attachments"], "9th refused as 8-attachment limit")
+  r.b.assert_current()
+}
+
+test "P-729(d): station-hosted Task caps attach_paths at STATION_FILES_MAX uploads with zero LocalStaged" {
+  let (host, b, settle) = signed_in_fake()
+  b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  let conv = "station:lab:7"
+  host.cmd(comma_core::CoreCmd::OpenChat("g_p", conv))
+  debug_assert(host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_sd\"},\"workspaces\":[],\"relay_urls\":[]}"), "mesh identity")
+  host.mesh_opened(host.mesh_opens[0].0, Ok(("ep", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_personal/station-credential", 200, "{\"credential\":\"test\",\"expires_at\":9999999999}"), "credential")
+  settle()
+  debug_assert(b.stages_local_files("home") && !b.stages_local_files(conv), "home stages local, station Task does not")
+  let batch = lim_paths(0, comma_app_state::STATION_FILES_MAX + 1)
+  for f in batch { host.files.set(f.2, f.3) }
+  b.attach_paths(conv, batch)
+  let mut answered = 0
+  while answered < comma_app_state::STATION_FILES_MAX + 2 {
+    let mut found : Option[Int] = None
+    for ask in host.mesh_asks {
+      if ask.1.station == "lab" && ask.1.path.starts_with("/uploads?name=") {
+        found = Some(ask.0)
+        break
+      }
+    }
+    match found {
+      Some(id) => {
+        let body = "{\"name\":\"f" + answered.to_string() + ".zip\",\"path\":\"/uploads/f" + answered.to_string() + ".zip\",\"size\":5}"
+        host.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], body.to_bytes()))
+        settle()
+        answered = answered + 1
+      }
+      None => break
+    }
+  }
+  debug_assert(answered == comma_app_state::STATION_FILES_MAX, "strictly STATION_FILES_MAX uploads: " + answered.to_string())
+  let d = b.attachments().of(conv)
+  debug_assert(d.attachment_count(include_local=false) == comma_app_state::STATION_FILES_MAX && d.local_files().0 == 0, "station count, 0 local")
+  let failed : Array[String] = []
+  let mut uploaded = 0
+  for item in d.items {
+    debug_assert(!item.is_local(), "never local: " + item.name)
+    debug_assert(!(item.status is comma_app_state::AttachmentStatus::LocalStaged), "never LocalStaged: " + item.name)
+    match item.status {
+      comma_app_state::AttachmentStatus::Uploaded(_) => uploaded = uploaded + 1
+      comma_app_state::AttachmentStatus::AttachFailed(why) => failed.push(why)
+      _ => ()
+    }
+  }
+  debug_assert(uploaded == comma_app_state::STATION_FILES_MAX && failed == ["A message can include up to 8 attachments"], "all STATION_FILES_MAX uploaded and overflow refused")
+  b.assert_current()
+}
+
+test "P-729(e): with online computer ready, .bmp/.heic and empty-path files upload in the 8-cap bucket while .zip stages in the 50-local bucket" {
+  let (r, _) = attach_run()
+  r.b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
+  debug_assert(r.b.stages_local_files("home"), "online computer ready")
+  let mixed : Array[(String, String, String, Int64)] = [
+    ("u0", "a0.bmp", "/fixture/a0.bmp", 5L),
+    ("u1", "a1.heic", "/fixture/a1.heic", 5L),
+    ("u2", "a2.heif", "/fixture/a2.heif", 5L),
+    ("u3", "a3.bmp", "/fixture/a3.bmp", 5L),
+    ("u4", "a4.heic", "/fixture/a4.heic", 5L),
+    ("u5", "a5.bmp", "/fixture/a5.bmp", 5L),
+    ("u6", "a6.heic", "/fixture/a6.heic", 5L),
+    ("u7", "empty_path.zip", "", 5L),
+    ("u8", "ninth.heic", "/fixture/ninth.heic", 5L),
+  ]
+  for f in mixed { if f.2 != "" { r.app.host.files.set(f.2, f.3) } }
+  mixed.extend(lim_paths(0, 51))
+  r.b.attach_paths("home", mixed)
+  debug_assert(sent(r, "UploadGroupFilePath") == 8, "strictly 8 upload-branch files dispatched: " + sent(r, "UploadGroupFilePath").to_string())
+  let d = r.b.attachments().of("home")
+  debug_assert(d.attachment_count(include_local=false) == 8 && d.local_files().0 == 50, "8 uploads + 50 local staged")
+  let mut staged_count = 0
+  let mut upload_non_local = 0
+  for item in d.items {
+    if item.key.starts_with("u") {
+      debug_assert(!item.is_local() && !item.disk, "upload-branch file must not be local/disk: " + item.name)
+      debug_assert(!(item.status is comma_app_state::AttachmentStatus::LocalStaged), "upload-branch file must not be LocalStaged: " + item.name)
+      upload_non_local = upload_non_local + 1
+    } else if item.key.starts_with("k") {
+      debug_assert(item.is_local() && item.disk && item.status is comma_app_state::AttachmentStatus::LocalStaged, "zip must be local staged: " + item.name)
+      staged_count = staged_count + 1
+    }
+  }
+  debug_assert(upload_non_local == 8 && staged_count == 50, "8 non-local uploads and 50 local staged")
+  let failed = lim_failed(r, "home")
+  debug_assert(failed.contains("A message can include up to 8 attachments") && failed.contains("A message can include up to 50 files from this computer"), "both buckets enforced accurately: " + failed.join("; "))
   r.b.assert_current()
 }
 

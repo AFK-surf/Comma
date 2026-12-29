@@ -241,11 +241,23 @@ pub fn tray_chat_ports() -> TrayChatPorts {
   }
 }
 
+///|
+/// The ports the menu bar chat panel is installed with on `os`: macOS's alone. Elsewhere no panel host is made
+/// and the tray keeps its menu on either click.
+pub fn tray_chat_ports_for(os : DesktopOs) -> Option[TrayChatPorts] {
+  if os == DesktopOs::MacOS { Some(tray_chat_ports()) } else { None }
+}
+
 let tray_chat_click_through : Array[(Double, Double, Double, Double)] = [(0.0, 0.0, 0.0, 0.0)]
 
 // Tries of one label's picture before the menu bar takes it as it is, and the wait between two (what a decode needs).
 let TRAY_CALL_ICON_TRIES : Int = 4
 let TRAY_CALL_ICON_RETRY_MS : Int64 = 100L
+
+// Wait after first seeing `closing` before a frame: the next check after 2000 ms finishes a stuck close for the tree
+// (relying on frames still arriving; each non-expired check re-arms `wake_after` because a window's wake request is
+// per-frame and cleared at the next frame start). Normal close at 60 Hz from rest is ~550 ms, call-flight landing ~600 ms.
+let TRAY_CHAT_CLOSE_WAIT_MS : Int64 = 2000L
 
 // Active close-flight state while the call capsule is flying from the panel into the status item.
 struct TrayCallFly {
@@ -261,6 +273,8 @@ pub struct TrayChatHost {
   pub mut wid : Int
   pub mut open : Bool
   pub mut closing : Bool
+  mut close_began_ms : Int64
+  pub mut last_close_waited_ms : Int64
   pub mut blur_closed_at_ms : Int64
   pub mut last_frame : (Double, Double, Double, Double)
   pub mut last_activate_reason : String
@@ -275,8 +289,6 @@ pub struct TrayChatHost {
   mut call_tries : Int
   mut call_retry_at : Int64
   mut call_refused : Bool
-  // True after a flying call capsule lands so the next same-label `call_sync` schedules `wake_after`; cleared only when consumed or when normal `call_sync` draws a new label (the only two paths back to `call_shown == Some(l)`).
-  mut call_wake_due : Bool
   mut icon_w : Double
   pub call_clock : TrayCallClock
   pub open_sig : signals::Signal[Bool]
@@ -299,6 +311,8 @@ pub fn TrayChatHost::new(ports~ : TrayChatPorts = tray_chat_ports()) -> TrayChat
     wid: 0,
     open: false,
     closing: false,
+    close_began_ms: -1L,
+    last_close_waited_ms: 0L,
     blur_closed_at_ms: -1L,
     last_frame: (0.0, 0.0, 0.0, 0.0),
     last_activate_reason: "",
@@ -312,7 +326,6 @@ pub fn TrayChatHost::new(ports~ : TrayChatPorts = tray_chat_ports()) -> TrayChat
     call_tries: 0,
     call_retry_at: 0L,
     call_refused: false,
-    call_wake_due: false,
     icon_w: 0.0,
     call_clock: TrayCallClock::new(),
     open_sig,
@@ -337,7 +350,8 @@ pub fn TrayChatHost::said_by(self : TrayChatHost, said : () -> Option[String]) -
 /// `comma_app::tray_call_mini_label`), `wait_ms` till they change (0: they do not), `mono_ms` the steady clock.
 /// Called before each frame: it draws the capsule only as its words change (one device, one call: a picture a
 /// second, nothing asked of the server). With no window shown the frames it runs before are the call's own (its
-/// levels wake the frame); `wake_after` asks for the next second's where a window is shown.
+/// levels wake the frame); where a window is shown, each frame re-arms `wake_after` for the next second or retry
+/// because a window's wake request is per-frame and cleared at the next frame start.
 pub fn TrayChatHost::call_sync(self : TrayChatHost, label : Option[String], wait_ms : Int64, mono_ms : Int64) -> Unit {
   match self.fly {
     Some(fl) => {
@@ -429,11 +443,8 @@ pub fn TrayChatHost::call_sync(self : TrayChatHost, label : Option[String], wait
         return
       }
       if self.call_shown == Some(l) {
-        if self.call_wake_due {
-          self.call_wake_due = false
-          if wait_ms > 0L {
-            (self.ports.wake_after)(wait_ms.to_double() + 20.0)
-          }
+        if wait_ms > 0L {
+          (self.ports.wake_after)(wait_ms.to_double() + 20.0)
         }
         return
       }
@@ -442,7 +453,14 @@ pub fn TrayChatHost::call_sync(self : TrayChatHost, label : Option[String], wait
         self.call_tries = 0
         self.call_retry_at = 0L
       }
-      if self.call_tries >= TRAY_CALL_ICON_TRIES || mono_ms < self.call_retry_at {
+      if self.call_tries >= TRAY_CALL_ICON_TRIES {
+        if wait_ms > 0L {
+          (self.ports.wake_after)(wait_ms.to_double() + 20.0)
+        }
+        return
+      }
+      if mono_ms < self.call_retry_at {
+        (self.ports.wake_after)((self.call_retry_at - mono_ms).to_double())
         return
       }
       self.call_tries += 1
@@ -460,7 +478,6 @@ pub fn TrayChatHost::call_sync(self : TrayChatHost, label : Option[String], wait
           if (self.ports.tray_update)(hostapi::TrayUpdate::new(icon_png=png, template=false, height=comma_app::TRAY_CALL_MINI_H, length=w + 2.0 * comma_app::TRAY_CALL_MINI_MARGIN)) {
             self.call_shown = Some(l)
             self.call_shown_w = w
-            self.call_wake_due = false
             if wait_ms > 0L {
               (self.ports.wake_after)(wait_ms.to_double() + 20.0)
             }
@@ -476,7 +493,11 @@ pub fn TrayChatHost::call_sync(self : TrayChatHost, label : Option[String], wait
             self.call_refused = true
           }
         }
-        _ => if !last { (self.ports.wake_after)(TRAY_CALL_ICON_RETRY_MS.to_double()) }
+        _ => if !last {
+          (self.ports.wake_after)(TRAY_CALL_ICON_RETRY_MS.to_double())
+        } else if wait_ms > 0L {
+          (self.ports.wake_after)(wait_ms.to_double() + 20.0)
+        }
       }
     }
   }
@@ -528,6 +549,30 @@ pub fn TrayChatHost::apply_tray_update(self : TrayChatHost, u : hostapi::TrayUpd
 }
 
 ///|
+/// Checks a closing panel before a frame: after first seeing `closing`, the next check once 2000 ms have passed
+/// finishes the close for the tree (relying on frames still arriving; each non-expired check re-arms `wake_after`
+/// because a window's wake request is per-frame and cleared at the next frame start).
+/// Returns `true` only when this check finished the close.
+pub fn TrayChatHost::close_watch(self : TrayChatHost, mono_ms : Int64) -> Bool {
+  if !self.closing {
+    self.close_began_ms = -1L
+    return false
+  }
+  if self.close_began_ms < 0L {
+    self.close_began_ms = mono_ms
+  }
+  let waited = mono_ms - self.close_began_ms
+  if waited >= TRAY_CHAT_CLOSE_WAIT_MS {
+    self.last_close_waited_ms = waited
+    self.close_began_ms = -1L
+    self.on_close_finished()
+    return true
+  }
+  (self.ports.wake_after)((TRAY_CHAT_CLOSE_WAIT_MS - waited).to_double() + 20.0)
+  false
+}
+
+///|
 /// Begins the animated close transition; the window stays visible (but click-through) until `on_close_finished()`.
 /// During an active call (asked at this moment: `said_by`), widens the status item with a transparent slot and
 /// hands the target rect to the tree so the call capsule flies directly into the menu bar.
@@ -535,6 +580,7 @@ pub fn TrayChatHost::begin_close(self : TrayChatHost) -> Unit {
   if !self.open {
     return
   }
+  self.close_began_ms = -1L
   self.open = false
   self.closing = true
   if self.wid > 0 {
@@ -614,7 +660,6 @@ fn TrayChatHost::commit_call_landed(self : TrayChatHost, fl : TrayCallFly, press
   if ok {
     self.call_shown = Some(fl.label)
     self.call_shown_w = fl.w
-    self.call_wake_due = true
   } else {
     self.call_refused = true
     let _ = match pressed {

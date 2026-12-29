@@ -27,6 +27,7 @@ import {
   computeReorderedNodeOrder,
   copyNodeField,
   createWhiteboardId,
+  MAX_BOARD_NODES,
   MERGEABLE_NODE_FIELDS,
   MIN_CROP_SPAN,
   MIN_NODE_SIZE,
@@ -1290,7 +1291,33 @@ export class WhiteboardEngine {
     this.hooks.onUiStateChanged?.();
   }
 
-  addNode(node: WhiteboardNode, nowMs: number, select = true): void {
+  getReservedExtraSlots(): number {
+    let extra = 0;
+    for (const node of this.doc.nodes) {
+      if (
+        node.pending_task?.status === "running" &&
+        node.pending_task.action === "split_layers"
+      ) {
+        extra += 1;
+      }
+    }
+    return extra;
+  }
+
+  hasCapacityFor(needed: number): boolean {
+    return (
+      needed >= 0 &&
+      this.doc.nodes.length + this.getReservedExtraSlots() + needed <= MAX_BOARD_NODES
+    );
+  }
+
+  addNode(node: WhiteboardNode, nowMs: number, select = true): boolean {
+    const extraForNode =
+      node.pending_task?.status === "running" &&
+      node.pending_task.action === "split_layers"
+        ? 1
+        : 0;
+    if (!this.hasCapacityFor(1 + extraForNode)) return false;
     const beforeNodes = this.doc.nodes.map(cloneNode);
     const beforeSelection = [...this.selectedIds];
     const nextNode = cloneNode(node);
@@ -1304,11 +1331,22 @@ export class WhiteboardEngine {
       afterSelection,
       nowMs
     );
+    return true;
   }
 
   /** Atomically appends multiple nodes in a single undo entry and single persist commit. */
-  addNodes(nodes: readonly WhiteboardNode[], nowMs: number, select = true): void {
-    if (nodes.length === 0) return;
+  addNodes(nodes: readonly WhiteboardNode[], nowMs: number, select = true): boolean {
+    if (nodes.length === 0) return false;
+    let extraForNodes = 0;
+    for (const node of nodes) {
+      if (
+        node.pending_task?.status === "running" &&
+        node.pending_task.action === "split_layers"
+      ) {
+        extraForNodes += 1;
+      }
+    }
+    if (!this.hasCapacityFor(nodes.length + extraForNodes)) return false;
     const beforeNodes = this.doc.nodes.map(cloneNode);
     const beforeSelection = [...this.selectedIds];
     const nextNodes = nodes.map(cloneNode);
@@ -1322,6 +1360,7 @@ export class WhiteboardEngine {
       afterSelection,
       nowMs
     );
+    return true;
   }
 
   /** Returns true when `ids` can move in the requested z-order direction. */
@@ -1445,33 +1484,85 @@ export class WhiteboardEngine {
   ): boolean {
     const idx = this.doc.nodes.findIndex((n) => n.id === nodeId);
     if (idx === -1) return false;
-    const hlc = this.hlcClock.next(nowMs);
     const prevNode = cloneNode(this.doc.nodes[idx]!);
+    const selfReserved =
+      prevNode.pending_task?.status === "running" &&
+      prevNode.pending_task.action === "split_layers"
+        ? 1
+        : 0;
+    const otherReserved = Math.max(0, this.getReservedExtraSlots() - selfReserved);
+    if (this.doc.nodes.length + otherReserved + siblings.length > MAX_BOARD_NODES) {
+      return false;
+    }
+    const hlc = this.hlcClock.next(nowMs);
+    const completedPrimary = stampNodeMutation(
+      prevNode,
+      { ...cloneNode(updater(cloneNode(prevNode))), updated_at_ms: nowMs },
+      hlc
+    );
     const nextNodes = this.doc.nodes.map((n, i) =>
-      i === idx
-        ? stampNodeMutation(
-            prevNode,
-            { ...cloneNode(updater(cloneNode(n))), updated_at_ms: nowMs },
-            hlc
-          )
-        : cloneNode(n)
+      i === idx ? cloneNode(completedPrimary) : cloneNode(n)
     );
     let z = nextZIndex(nextNodes);
+    const completedSiblings: WhiteboardNode[] = [];
     for (const sib of siblings) {
-      nextNodes.push(
-        stampNodeMutation(
-          null,
-          {
-            ...cloneNode(sib),
-            z_index: z++,
-            updated_at_ms: nowMs,
-          },
-          hlc
-        )
+      const stamped = stampNodeMutation(
+        null,
+        {
+          ...cloneNode(sib),
+          z_index: z++,
+          updated_at_ms: nowMs,
+        },
+        hlc
       );
+      nextNodes.push(stamped);
+      completedSiblings.push(cloneNode(stamped));
     }
     this.doc.nodes = nextNodes;
     this.doc.updated_at_ms = nowMs;
+    let patchedAddEntry = false;
+    for (let i = this.undoStack.length - 1; i >= 0; i -= 1) {
+      const entry = this.undoStack[i]!;
+      const deltaIdx = entry.deltas.findIndex(
+        (d) => d.before === null && d.after?.id === nodeId
+      );
+      if (deltaIdx === -1) continue;
+      entry.deltas[deltaIdx] = {
+        id: nodeId,
+        before: null,
+        after: cloneNode(completedPrimary),
+      };
+      for (const sib of completedSiblings) {
+        if (!entry.deltas.some((d) => d.id === sib.id)) {
+          entry.deltas.push({ id: sib.id, before: null, after: cloneNode(sib) });
+        }
+      }
+      const nextSel = new Set(entry.afterSelection);
+      nextSel.add(nodeId);
+      for (const sib of completedSiblings) nextSel.add(sib.id);
+      entry.afterSelection = Array.from(nextSel);
+      patchedAddEntry = true;
+      break;
+    }
+    const scrubRunningSnapshots = (stack: WhiteboardUndoCommand[]) => {
+      for (const entry of stack) {
+        for (const d of entry.deltas) {
+          if (d.after?.id === nodeId && d.after.pending_task?.status === "running") {
+            d.after = cloneNode(completedPrimary);
+          }
+          if (d.before?.id === nodeId && d.before.pending_task?.status === "running") {
+            d.before = cloneNode(completedPrimary);
+          }
+        }
+      }
+    };
+    if (patchedAddEntry) {
+      this.redoStack = [];
+      scrubRunningSnapshots(this.undoStack);
+    } else {
+      scrubRunningSnapshots(this.undoStack);
+      scrubRunningSnapshots(this.redoStack);
+    }
     this.grid.rebuild(this.doc.nodes);
     this.hooks.onDocumentCommitted?.(this.doc);
     this.hooks.onRenderNeeded?.();
@@ -1489,6 +1580,7 @@ export class WhiteboardEngine {
     rightClip: WhiteboardNode,
     nowMs: number
   ): boolean {
+    if (!this.hasCapacityFor(1)) return false;
     const idx = this.doc.nodes.findIndex((n) => n.id === nodeId);
     if (idx === -1) return false;
     const target = this.doc.nodes[idx]!;
@@ -1566,6 +1658,7 @@ export class WhiteboardEngine {
   duplicateSelected(nowMs: number): WhiteboardNode[] {
     const selected = this.getSelectedNodes();
     if (selected.length === 0) return [];
+    if (!this.hasCapacityFor(selected.length)) return [];
 
     const dx = this.lastDuplicateDelta?.dx ?? 32;
     const dy = this.lastDuplicateDelta?.dy ?? 32;
@@ -1803,6 +1896,9 @@ export class WhiteboardEngine {
     afterSelection: string[],
     nowMs: number
   ): void {
+    if (afterNodes.length > MAX_BOARD_NODES && afterNodes.length > beforeNodes.length) {
+      return;
+    }
     const stampedAfterNodes = this.applyStampedDocumentNodes(
       beforeNodes,
       afterNodes,

@@ -383,7 +383,11 @@ defmodule CommaWeb.Proactive do
     with {:ok, workspace, owner} <- scope(ctx),
          true <- Enum.map(workspace["members"] || [], & &1["user_id"]) in [[], [owner]],
          {:ok, profile} <- Comma.Recommendations.get_runtime_profile(workspace["id"], owner),
-         {:ok, thread} <- Comma.OpenThreads.set_status(profile.id, id, status) do
+         {:ok, _, authorized, home} <- HomeMail.context(%{"id" => owner}, %{}, ctx.group_id),
+         true <- authorized.agent_id == ctx.agent_id and authorized.session_id == ctx.session_id,
+         {:ok, version} <- CommaWeb.ProactiveTarget.thread(ctx, home, profile, id),
+         {:ok, thread} <-
+           Comma.OpenThreads.set_status(profile.id, id, status, SystemsClock.utc_now(), version) do
       if status in ~w(resolved dismissed) and is_binary(thread.url) and thread.url != "" do
         _ =
           Comma.MemberSourceItems.clear_due_by_url(
@@ -418,7 +422,7 @@ defmodule CommaWeb.Proactive do
         scope_key,
         mode,
         args["title"],
-        args["request_id"],
+        CommaWeb.ProactiveTarget.scope_request(ctx, args["request_id"]),
         ack: false
       )
     else
@@ -475,23 +479,30 @@ defmodule CommaWeb.Proactive do
     end
   end
 
-  def act(%{"action" => "track"} = args, ctx) do
+  def act(%{"action" => "track", "request_id" => "remind:track:" <> _}, _ctx),
+    do: {:error, :invalid_proactive_reference}
+
+  def act(%{"action" => action} = args, ctx) when action in ~w(track remind) do
     with {:ok, _, owner} <- scope(ctx),
          {:ok, _, authorized, home} <- HomeMail.context(%{"id" => owner}, %{}, ctx.group_id),
          true <- authorized.agent_id == ctx.agent_id and authorized.session_id == ctx.session_id,
          true <- valid_reference?(args),
+         true <-
+           action == "track" or
+             (is_integer(args["run_at"]) and
+                args["run_at"] > SystemsClock.system_time(:millisecond)),
+         {:ok, key, entry} <- reference_target(ctx, home, owner, args),
          {:ok, data} <- ProactiveWatch.read(args["read"], ctx),
          :ok <- CommaWeb.ProactiveRoutine.validate_reference(args, data),
          {:ok, read, task_id} <- CommaWeb.ProactiveRoutine.continuation(args["read"], data, ctx) do
-      key = source_key(args["read"], args["source_ref"])
-
-      # Tracking updates the source receipt. The Router sends any reply
-      # separately through its ordinary authorized reply tools.
       command = %{
         "action" => "track",
         "key" => key,
-        "request_id" => args["request_id"],
-        "generation" => args["generation"],
+        "request_id" =>
+          if(action == "remind",
+            do: "remind:track:" <> args["request_id"],
+            else: args["request_id"]
+          ),
         "account_id" => source_account(args["read"]),
         "thread_id" => args["source_ref"],
         "message_id" => args["observation_id"],
@@ -501,63 +512,76 @@ defmodule CommaWeb.Proactive do
         "task_id" => task_id
       }
 
-      with {:ok, command} <- HomeMail.retire_completed_task(command, ctx, home),
-           {:ok, result} <-
-             ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, command) do
-        {:ok, Map.put(result, "key", key)}
+      tracked =
+        if action == "remind" and is_map(entry) do
+          {:ok, entry}
+        else
+          generation = if entry, do: action_generation(entry, args["request_id"])
+          command = Map.put(command, "generation", generation)
+
+          with {:ok, command} <- HomeMail.retire_completed_task(command, ctx, home) do
+            ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, command)
+          end
+        end
+
+      case tracked do
+        {:ok, value} when action == "track" ->
+          {:ok, Map.put(value, "key", key)}
+
+        {:ok, value} ->
+          request = "remind:" <> args["request_id"]
+
+          HomeMail.action(%{"id" => owner}, %{}, ctx.group_id, %{
+            "action" => "snooze",
+            "key" => key,
+            "generation" => action_generation(value, request),
+            "request_id" => request,
+            "run_at" => args["run_at"],
+            "reason" => args["reason"]
+          })
+
+        error ->
+          error
       end
     else
-      false -> {:error, :invalid_proactive_reference}
+      false when action == "track" -> {:error, :invalid_proactive_reference}
+      false -> {:error, :invalid_proactive_reminder}
       error -> error
     end
   end
 
-  def act(%{"action" => "remind"} = args, ctx) do
-    with {:ok, _, owner} <- scope(ctx),
+  def act(%{"action" => action} = args, ctx)
+      when action in ~w(handled dismiss draft snooze link_task resume) do
+    with :ok <- delegated(args, ctx),
+         {:ok, _, owner} <- scope(ctx),
          {:ok, _, authorized, home} <- HomeMail.context(%{"id" => owner}, %{}, ctx.group_id),
          true <- authorized.agent_id == ctx.agent_id and authorized.session_id == ctx.session_id,
-         true <- valid_reference?(args),
-         true <-
-           is_integer(args["run_at"]) and args["run_at"] > SystemsClock.system_time(:millisecond),
-         {:ok, data} <- ProactiveWatch.read(args["read"], ctx),
-         :ok <- CommaWeb.ProactiveRoutine.validate_reference(args, data),
-         {:ok, read, task_id} <- CommaWeb.ProactiveRoutine.continuation(args["read"], data, ctx),
-         {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
-      key = source_key(args["read"], args["source_ref"])
-      value = MailInteraction.entries(conversation)[key]
+         {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home),
+         {:ok, key} <- card_target(ctx, home, conversation, owner, args),
+         true <- Map.get(args, "key", key) == key,
+         entry = MailInteraction.entries(conversation)[key],
+         true <- Map.get(args, "generation", entry["generation"]) == entry["generation"] do
+      case action do
+        "dismiss" ->
+          id = entry["home_message_id"]
 
-      tracked =
-        if is_map(value) do
-          {:ok, value}
-        else
-          ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, %{
-            "action" => "track",
-            "key" => key,
-            "request_id" => args["request_id"],
-            "account_id" => source_account(args["read"]),
-            "thread_id" => args["source_ref"],
-            "message_id" => args["observation_id"],
-            "subject" => args["title"],
-            "source_url" => args["url"] || "",
-            "read" => read,
-            "task_id" => task_id
-          })
-        end
+          ConversationServer.dismiss_mail_interaction_for_question(
+            ctx.group_id,
+            home,
+            owner,
+            key,
+            id,
+            "card_dismissed",
+            "card-dismiss:" <> id,
+            ctx.agent_id
+          )
 
-      with {:ok, value} <- tracked do
-        request = "remind:" <> args["request_id"]
-
-        HomeMail.action(%{"id" => owner}, %{}, ctx.group_id, %{
-          "action" => "snooze",
-          "key" => key,
-          "generation" => action_generation(value, request),
-          "request_id" => request,
-          "run_at" => args["run_at"],
-          "reason" => args["reason"]
-        })
+        _ ->
+          args = Map.merge(args, %{"key" => key, "generation" => entry["generation"]})
+          HomeMail.action(%{"id" => owner}, %{}, ctx.group_id, args)
       end
     else
-      false -> {:error, :invalid_proactive_reminder}
+      false -> {:error, :proactive_target_required}
       error -> error
     end
   end
@@ -575,7 +599,73 @@ defmodule CommaWeb.Proactive do
         |> Map.put("key", key)
         |> Map.put_new("generation", action_generation(value, args["request_id"]))
 
-      HomeMail.action(%{"id" => owner}, %{}, ctx.group_id, args)
+      with :ok <-
+             if(args["action"] in ~w(quiet notify),
+               do: CommaWeb.ProactiveTarget.handoff(ctx, key, args["generation"]),
+               else: :ok
+             ) do
+        HomeMail.action(%{"id" => owner}, %{}, ctx.group_id, args)
+      end
+    end
+  end
+
+  defp card_target(ctx, home, conversation, owner, args) do
+    key = args["key"]
+    generation = MailInteraction.entries(conversation)[key]["generation"]
+
+    if args["action"] == "snooze" and is_integer(generation) and
+         CommaWeb.ProactiveTarget.handoff(ctx, key, generation) == :ok,
+       do: {:ok, key},
+       else: CommaWeb.ProactiveTarget.authorize(ctx, home, conversation, owner, args["action"])
+  end
+
+  defp reference_target(ctx, home, owner, args) do
+    with {:ok, conv} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
+      key = source_key(args["read"], args["source_ref"])
+      entry = MailInteraction.entries(conv)[key]
+
+      request =
+        if args["action"] == "remind",
+          do: "remind:" <> args["request_id"],
+          else: args["request_id"]
+
+      cond do
+        is_nil(entry) or entry["request_id"] == request ->
+          {:ok, key, entry}
+
+        args["action"] == "remind" and
+          entry["request_id"] == "remind:track:" <> args["request_id"] and
+          is_nil(entry["due_schedule_id"]) and is_nil(entry["schedule_id"]) and
+          entry["thread_id"] == args["source_ref"] and
+            entry["message_id"] == args["observation_id"] ->
+          {:ok, key, entry}
+
+        Map.get(args, "generation", entry["generation"]) == entry["generation"] and
+            CommaWeb.ProactiveTarget.authorize(ctx, home, conv, owner, args["action"]) ==
+              {:ok, key} ->
+          {:ok, key, entry}
+
+        true ->
+          {:error, :proactive_target_required}
+      end
+    end
+  end
+
+  def authorize_notify(ctx, key, generation) do
+    home = ctx.proactive_implicit_notify.conversation_id
+
+    with {:ok, conv} <- Conversations.get_group_conversation_record(ctx.group_id, home),
+         %{"generation" => ^generation} = entry <- MailInteraction.entries(conv)[key] do
+      owner = entry["owner_id"]
+      notified_at = get_in(entry, ["decision", "decided_at"]) || entry["changed_at"]
+
+      if (entry["automatic"] == true and not MailInteraction.enabled?(conv, owner)) or
+           (entry["pool"] not in ~w(code prep) and
+              MailInteraction.scope_suppressed?(conv, owner, entry, notified_at)),
+         do: {:error, :proactive_disabled},
+         else: :ok
+    else
+      _ -> {:error, :mail_source_changed}
     end
   end
 
@@ -1132,7 +1222,10 @@ defmodule CommaWeb.Proactive do
     end
   end
 
-  defp resolve(conversation, owner, _args, _ctx), do: unnamed_matter(conversation, owner)
+  defp resolve(conversation, owner, %{"action" => "source"}, _ctx),
+    do: unnamed_matter(conversation, owner)
+
+  defp resolve(_, _, _, _), do: {:error, :proactive_target_required}
 
   @doc """
   The Home matter a Router action without a key names: the owner's one open

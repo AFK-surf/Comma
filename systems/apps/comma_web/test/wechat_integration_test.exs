@@ -3,6 +3,7 @@ defmodule CommaWeb.WeChatIntegrationTest do
 
   use SystemsClock.Case, async: false
   use SalixAgent.TestSupport.Settle, scope: ["Elixir.Comma"]
+  use Oban.Testing, repo: Comma.Repo
   import Comma.WorkspaceTestSupport
   import Plug.Conn
   import Plug.Test
@@ -85,6 +86,24 @@ defmodule CommaWeb.WeChatIntegrationTest do
       conn
       |> put_resp_content_type("application/octet-stream")
       |> send_resp(200, Jason.encode!(response))
+    end
+  end
+
+  defmodule TelegramApi do
+    import Plug.Conn
+    def init(opts), do: opts
+
+    def call(conn, _) do
+      {:ok, raw, conn} = read_body(conn)
+
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:comma_web, :wechat_test_pid),
+        {:telegram, List.last(conn.path_info), if(raw == "", do: %{}, else: Jason.decode!(raw))}
+      )
+
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(200, Jason.encode!(%{"ok" => true, "result" => %{"message_id" => 77}}))
     end
   end
 
@@ -814,6 +833,135 @@ defmodule CommaWeb.WeChatIntegrationTest do
              ProviderConnects.update_wechat_im_context(group, id, "ctx-recovered", "in-recovered")
 
     assert [%{"provider" => "wechat", "ready" => true}] = targets.()
+  end
+
+  test "a closed reply window reminds the owner elsewhere without the text, and no Loop pauses",
+       c do
+    attempt = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+    confirm(c)
+    id = poll(c, attempt)["connect_id"]
+    group = c.workspace["default_group_id"]
+    router = c.workspace["router_agent_id"]
+    now_ms = SystemsClock.system_time(:millisecond)
+    {:ok, session} = ProviderConnects.agent_group_router_session_id(router, group)
+
+    SystemsRuntime.Test.put_env(
+      :salix_im,
+      :telegram_api_base_url,
+      SalixIM.TestSupport.BanditServer.serve_shared_plug!(TelegramApi)
+    )
+
+    assert {:ok, loop} =
+             SalixStore.Loops.create(%{
+               "id" => "loop-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+               "tenant_id" => c.workspace["salix_tenant_id"],
+               "group_id" => group,
+               "agent_id" => router,
+               "session_id" => session,
+               "name" => "Daily numbers",
+               "trigger" => %{"type" => "event"},
+               "status" => "active",
+               "elf_sha256" => String.duplicate("a", 64),
+               "elf_path" => "/loops/numbers.elf",
+               "config" => %{},
+               "run_count" => 0,
+               "incarnation" => 0,
+               "restart_count" => 0,
+               "notify_window_count" => 0,
+               "created_at" => now_ms,
+               "updated_at" => now_ms
+             })
+
+    # The Loop's result is in the Router's inbox before any chat hears of it.
+    report = fn text, dedup ->
+      SalixAgent.Loops.Capabilities.deliver_notification(loop, text, dedup)
+    end
+
+    assert {:ok, %{"status" => "queued"}} = report.("revenue 88123", "run-1")
+
+    refuse = fn token ->
+      :ok = ProviderConnects.update_wechat_im_context(group, id, token, "in-" <> token)
+
+      SystemsRuntime.put_env(:comma_web, :wechat_test_send_response, %{
+        "ret" => -2,
+        "errmsg" => "prepare failed"
+      })
+
+      assert {:error, _} =
+               SalixIM.Provider.call_api(router, "wechat", "wechat.reply_text", %{
+                 "connect_id" => id,
+                 "params" => %{"text" => "revenue 88123"}
+               })
+
+      [job] = all_enqueued(worker: CommaWeb.WeChatReplyWindow)
+      refute inspect(job.args) =~ "88123"
+      Comma.Repo.delete!(job)
+      job.args
+    end
+
+    # No other chat is bound: nobody is written to.
+    args = refuse.("ctx-1")
+
+    # The same window closing again while a reminder waits adds no second one.
+    for _ <- 1..2, do: {:ok, _job} = CommaWeb.WeChatReplyWindow.reply_window_closed(group, id)
+    assert [job] = all_enqueued(worker: CommaWeb.WeChatReplyWindow)
+    Comma.Repo.delete!(job)
+    assert :ok = perform_job(CommaWeb.WeChatReplyWindow, args)
+    refute_received {:telegram, _method, _params}
+
+    bind_telegram(c)
+    args = refuse.("ctx-2")
+
+    # A second try in the closed window reminds nobody again.
+    assert {:error, _} =
+             SalixIM.Provider.call_api(router, "wechat", "wechat.reply_text", %{
+               "connect_id" => id,
+               "params" => %{"text" => "revenue 88123"}
+             })
+
+    assert all_enqueued(worker: CommaWeb.WeChatReplyWindow) == []
+
+    assert :ok = perform_job(CommaWeb.WeChatReplyWindow, args)
+    assert_received {:telegram, "sendMessage", sent}
+    assert to_string(sent["chat_id"]) == "42001"
+    assert sent["text"] =~ "WeChat"
+    refute inspect(sent) =~ "88123"
+
+    # The owner wrote again before the job ran: nothing to remind of.
+    args = refuse.("ctx-3")
+    :ok = ProviderConnects.update_wechat_im_context(group, id, "ctx-4", "in-4")
+    assert :ok = perform_job(CommaWeb.WeChatReplyWindow, args)
+    refute_received {:telegram, "sendMessage", _params}
+
+    # The Loop never noticed, and reports on.
+    assert {:ok, %{"status" => "active"} = running} = SalixStore.Loops.get(loop["id"])
+    refute running["paused_reason"]
+
+    assert {:ok, %{"status" => "queued"}} = report.("revenue 90001", "run-2")
+    # What it reported before is still in the inbox.
+    assert {:ok, %{"status" => "duplicate"}} = report.("revenue 88123", "run-1")
+  end
+
+  defp bind_telegram(c) do
+    tenant = c.workspace["salix_tenant_id"]
+    group = c.workspace["default_group_id"]
+
+    {:ok, connect} =
+      ProviderConnects.ensure_managed_telegram_im_connect(tenant, group, %{
+        "bot_token" => "test-telegram-token",
+        "telegram_user_id" => "42001"
+      })
+
+    {:ok, _} =
+      Comma.TelegramLinks.put_managed_link(
+        c.user["id"],
+        c.workspace["id"],
+        %{"id" => "42001", "username" => "lin"},
+        connect["connect_id"]
+      )
+
+    :ok =
+      ProviderConnects.activate_managed_telegram_im_connect(tenant, group, connect["connect_id"])
   end
 
   test "sendmessage prepare failed does not clear a newer context_token written concurrently",

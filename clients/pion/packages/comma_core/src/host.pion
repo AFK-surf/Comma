@@ -574,6 +574,8 @@ pub enum CoreCmd {
   RefreshRecommendations
   HandleRecommendation(String, String)
   DismissRecommendation(String, String)
+  // --- Home's Spaces and widgets (home_layout.pion) ---
+  HomeLayout(HomeLayoutCmd)
   // --- Upcoming calendar meetings (upcoming_meetings.pion, #6856 / #6908) ---
   OpenUpcomingMeetings(String)
   CloseUpcomingMeetings

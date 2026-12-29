@@ -46,6 +46,7 @@ defmodule BridgeForTeamsWeb.MixProject do
       {:phoenix_live_view, "~> 1.0"},
       {:phoenix_template, "~> 1.0"},
       {:phoenix_pubsub, "~> 2.2"},
+      {:crontab, "~> 1.1"},
       {:gettext, "~> 0.26"},
       {:mdex, "~> 0.13"},
       {:tailwind, "~> 0.2", runtime: Mix.env() == :dev},

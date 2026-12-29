@@ -2,11 +2,20 @@
 // main frame of each document before its scripts: it says that its document is there, then answers each question put
 // under the tab's nonce. The page gets no way to the app: only `__commaMeeting.ask`, which without the nonce does
 // nothing. Any other site gets nothing at all.
-(function (nonce) {
+//
+// `top !== window` first, and not by way of `globalThis` or `self`: Meet's own page can have a frame of its site take
+// itself for the main one by those two. `bridge`: the app's (browser_page_once.js).
+(function (nonce, bridge) {
   "use strict";
-  const bridge = globalThis.invarHost || globalThis.mbuiHost;
-  if (globalThis.top !== globalThis.self || location.origin !== "https://meet.google.com" || !bridge || typeof bridge.post !== "function") return;
-  const post = bridge.post.bind(bridge);
+  if (top !== window) return;
+  const K_MEET = Symbol.for("comma.meeting");
+  if (location.origin !== "https://meet.google.com" || !bridge || typeof bridge.post !== "function") {
+    Object.defineProperty(window, K_MEET, { value: Object.freeze({ ask: () => {} }) });
+    return;
+  }
+  const post = (words) => {
+    bridge.post(words);
+  };
   let doc = "";
   // (words made of strings alone: no object of ours for a page's `toJSON` to read the nonce from)
   const quoted = JSON.stringify;
@@ -30,12 +39,12 @@
     } catch (_) {}
     tell('"req":' + Number(req) + ',"at":' + quoted(location.origin + location.pathname) + ',"joined":' + answer);
   };
-  Object.defineProperty(globalThis, "__commaMeeting", { value: Object.freeze({ ask }) });
+  Object.defineProperty(window, K_MEET, { value: Object.freeze({ ask }) });
   // (named anew each time it is there: a question from before it was left is not waited on once it is gone back to)
   const here = () => {
     doc = String(performance.timeOrigin) + ":" + String(Math.random());
     tell('"here":true');
   };
   here();
-  globalThis.addEventListener("pageshow", (event) => event.persisted && here(), true);
+  window.addEventListener("pageshow", (event) => event.persisted && here(), true);
 })

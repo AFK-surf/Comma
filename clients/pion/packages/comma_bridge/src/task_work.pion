@@ -882,6 +882,9 @@ fn Bridge::people_ends(self : Bridge) -> Unit {
 // The source of a file no message of the route's conversation carries: a message's of the Task beside it, or one the
 // details list from messages not read (TaskFilePreviewCard.tsx `taskFileSource`).
 fn Bridge::beside_media_source(self : Bridge, key : String) -> Option[comma_protocol::FileSource] {
+  if comma_app_state::local_file_ref_of_key(key) is Some(_) {
+    return None
+  }
   match comma_app::parse_feed_media_source_key(key) {
     Some((g, c, msg, idx)) =>
       return if g != "" && c != "" && msg != "" && idx >= 0 {
@@ -894,7 +897,7 @@ fn Bridge::beside_media_source(self : Bridge, key : String) -> Option[comma_prot
   let w = self.wire.work
   for c in w.sides {
     for f in c.files {
-      if comma_app_state::chat_file_key(f) == key && f.index >= 0 {
+      if comma_app_state::chat_file_key(f) == key && f.index >= 0 && !f.local {
         let g = self.group_of(c.task)
         if g != "" {
           return Some(comma_protocol::FileSource::Attachment(g, c.task, f.message, f.index))

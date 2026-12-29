@@ -1,0 +1,320 @@
+// Home's grid, held to the cases `widgetGrid.test.ts` holds the Web client to, then a long run of random moves, sizes,
+// widgets come and gone at four widths: none lost, none over another, one alone at most, two rows changed by a move at
+// most, and the rows read back as they were kept.
+
+import "signals"
+
+// ("a+b L:c": rows, a Regular one bare)
+fn grid_read(text : String) -> Array[Array[WidgetPlace]] {
+  let rows : Array[Array[WidgetPlace]] = []
+  for row in text.split(" ") {
+    if row.length() == 0 {
+      continue
+    }
+    let out : Array[WidgetPlace] = []
+    for name in row.to_string().split("+") {
+      let n = name.to_string()
+      out.push(if n.starts_with("L:") { placed(n.replace("L:", ""), WidgetSize::Large) } else { placed(n, WidgetSize::Regular) })
+    }
+    rows.push(out)
+  }
+  rows
+}
+
+// (the rows once the widget `id` is taken off: read again from the places of the others, as Home does)
+fn grid_without(rows : Array[Array[WidgetPlace]], id : String) -> Array[Array[WidgetPlace]] {
+  let left : Array[WidgetPlace] = []
+  for p in widget_places(rows) {
+    if p.id != id {
+      left.push(p)
+    }
+  }
+  widget_rows(left)
+}
+
+fn grid_said(rows : Array[Array[WidgetPlace]]) -> String {
+  let out : Array[String] = []
+  for row in rows {
+    let names : Array[String] = []
+    for p in row {
+      names.push((if p.size == WidgetSize::Large { "L:" } else { "" }) + p.id)
+    }
+    out.push(names.join("+"))
+  }
+  out.join(" ")
+}
+
+fn grid_is(rows : Array[Array[WidgetPlace]], want : String) -> Unit {
+  debug_assert(grid_said(rows) == want, grid_said(rows) + " is not " + want)
+}
+
+fn grid_flat(_id : String) -> Double {
+  0.0
+}
+
+test "home grid: rows read back as they are kept, and one Regular by itself at most" {
+  for text in ["", "a", "a+b", "a L:b c+d", "L:a L:b c+d e"] {
+    grid_is(widget_rows(widget_places(grid_read(text))), text)
+  }
+  grid_is(widget_rows(widget_places(grid_read("a L:b c L:d e"))), "a+c L:b L:d e")
+  grid_is(widget_rows(widget_places(grid_read("L:a c d e f"))), "L:a c+d e+f")
+}
+
+test "home grid: a Regular on a Regular trades places, any other drop trades the rows" {
+  grid_is(widget_moved(grid_read("a+b L:c d+e"), "a", "e"), "e+b L:c d+a")
+  grid_is(widget_moved(grid_read("a+b"), "a", "b"), "b+a")
+  grid_is(widget_moved(grid_read("a+b L:c L:d"), "a", "c"), "L:c a+b L:d")
+  grid_is(widget_moved(grid_read("L:c L:d a"), "d", "c"), "L:d L:c a")
+  grid_is(widget_moved(grid_read("a b+c"), "a", "a"), "a b+c")
+  grid_is(widget_moved(grid_read("a b+c"), "a", "gone"), "a b+c")
+}
+
+test "home grid: a row nobody moved stays, also with one alone above a pair" {
+  let up = widget_moved(widget_moved(grid_read("a+b L:c d"), "c", "d"), "c", "a")
+  grid_is(up, "L:c d a+b")
+  grid_is(widget_rows(widget_places(up)), "L:c d a+b")
+}
+
+test "home grid: a grown widget keeps its row, the ones left close up, a new one is on top" {
+  grid_is(widget_resized(grid_read("a+b c"), "a", WidgetSize::Large), "L:a b+c")
+  grid_is(widget_resized(grid_read("a L:b"), "b", WidgetSize::Regular), "b+a")
+  grid_is(grid_without(grid_read("a+b L:c d"), "a"), "b+d L:c")
+  grid_is(widget_inserted(grid_read("a+b"), "n", WidgetSize::Large), "L:n a+b")
+  grid_is(widget_inserted(grid_read("L:a b"), "n", WidgetSize::Regular), "n+b L:a")
+}
+
+test "home grid: steps by key, and stays where nothing is that way" {
+  let rows = grid_read("a+b L:c d")
+  grid_is(widget_stepped(rows, "a", 1, 0), "b+a L:c d")
+  grid_is(widget_stepped(rows, "a", 0, 1), "L:c a+b d")
+  grid_is(widget_stepped(rows, "d", 0, -1), "a+b d L:c")
+  for s in [("a", -1, 0), ("b", 1, 0), ("b", 0, -1), ("d", 0, 1)] {
+    debug_assert(widget_stepped(rows, s.0, s.1, s.2) == rows, s.0 + " stays")
+  }
+}
+
+test "home grid: sizes, places, and what is under the middle" {
+  let tall = fn(id : String) -> Double { if id == "c" { 90.0 } else if id == "d" { 210.0 } else { 900.0 } }
+  let p = grid_plan(grid_read("a+b L:c L:d L:e"), 320.0, tall)
+  let at = fn(id : String) -> (Double, Double, Double, Double) {
+    match p.cell(id) {
+      Some(c) => (c.x, c.y, c.w, c.h)
+      None => (-1.0, -1.0, -1.0, -1.0)
+    }
+  }
+  debug_assert(at("a") == (0.0, 0.0, 154.0, 154.0) && at("b") == (166.0, 0.0, 154.0, 154.0), "two squares")
+  debug_assert(at("c") == (0.0, 166.0, 320.0, 154.0) && at("d") == (0.0, 332.0, 320.0, 210.0) && at("e") == (0.0, 554.0, 320.0, 320.0), "one cell to two")
+  debug_assert(p.height == 874.0 && grid_plan([], 320.0, tall).height == 0.0, "no gap after the last")
+  let q = grid_plan(grid_read("a+b L:c"), 320.0, grid_flat)
+  debug_assert(q.under("a", 243.0, 77.0) == Some("b") && q.under("a", 160.0, 243.0) == Some("c"), "over another's middle")
+  debug_assert(q.under("a", 77.0, 77.0) == None && q.under("a", 172.0, 77.0) == None, "never itself, nor an edge")
+  let two = grid_plan(grid_read("L:a L:b L:c"), 652.0, grid_flat, groups=2)
+  debug_assert(two.cells[1].x == 332.0 && two.cells[1].w == 320.0 && two.cells[2].y == 166.0 && two.height == 320.0, "two groups on a wide page")
+}
+
+// (a small generator, the same run every time)
+fn grid_next(s : signals::Ref[Int64], most : Int) -> Int {
+  s.v = s.v * 6364136223846793005L + 1442695040888963407L
+  (((s.v >> 33) & 0x7FFFFFFFL) % most.to_int64()).to_int()
+}
+
+test "home grid: 80,000 random steps lose nothing, lay nothing over another, and move no more than they may" {
+  let seed = signals::ref_new(20261227L)
+  let widths = [284.0, 320.0, 401.5, 652.0]
+  let talls : Map[String, Double] = Map::new()
+  let tall = fn(id : String) -> Double { talls.get(id).unwrap_or(0.0) }
+  let mut rows : Array[Array[WidgetPlace]] = []
+  let mut made = 0
+  for step in 0..<80000 {
+    let flat = widget_places(rows)
+    let k = grid_next(seed, 100)
+    let before = rows
+    if flat.length() < 3 || (k < 8 && flat.length() < 40) {
+      let id = "w\{made}"
+      made += 1
+      talls.set(id, grid_next(seed, 500).to_double())
+      rows = widget_inserted(rows, id, if grid_next(seed, 3) == 0 { WidgetSize::Large } else { WidgetSize::Regular })
+    } else if k < 15 {
+      let id = flat[grid_next(seed, flat.length())].id
+      talls.remove(id)
+      rows = grid_without(rows, id)
+    } else if k < 35 {
+      let one = flat[grid_next(seed, flat.length())]
+      rows = widget_resized(rows, one.id, if one.size == WidgetSize::Large { WidgetSize::Regular } else { WidgetSize::Large })
+    } else {
+      rows = widget_moved(rows, flat[grid_next(seed, flat.length())].id, flat[grid_next(seed, flat.length())].id)
+      let mut changed = 0
+      for r in 0..<rows.length() {
+        if rows[r] != before[r] {
+          changed += 1
+        }
+      }
+      debug_assert(rows.length() == before.length() && changed <= 2, "step \{step}: two rows at most")
+      // (so the page's height is the same all through a drag, and nothing round the grid is laid out again)
+      let w = widths[step % 3]
+      debug_assert((grid_plan(before, w, tall).height - grid_plan(rows, w, tall).height).abs() < 0.000001, "step \{step}: a move keeps the height")
+    }
+    let seen : Map[String, Bool] = Map::new()
+    let mut alone = 0
+    for row in rows {
+      if row_open(row) {
+        alone += 1
+      }
+      for p in row {
+        debug_assert(talls.contains(p.id) && !seen.contains(p.id), "step \{step}: " + p.id + " is one of them, once")
+        seen.set(p.id, true)
+      }
+    }
+    debug_assert(seen.length() == talls.length(), "step \{step}: none lost")
+    debug_assert(alone <= 1, "step \{step}: one alone at most")
+    debug_assert(widget_rows(widget_places(rows)) == rows, "step \{step}: read back as kept")
+    let w = widths[step % 4]
+    let p = grid_plan(rows, w, tall, groups=if w > 600.0 { 2 } else { 1 })
+    debug_assert(p.cells.length() == seen.length(), "step \{step}: a cell each")
+    for i in 0..<p.cells.length() {
+      let a = p.cells[i]
+      debug_assert(a.x >= 0.0 && a.y >= 0.0 && a.x + a.w <= w + 0.001 && a.y + a.h <= p.height + 0.001, "step \{step}: inside the grid")
+      for j in (i + 1)..<p.cells.length() {
+        let b = p.cells[j]
+        debug_assert(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, "step \{step}: " + a.id + " over " + b.id)
+      }
+    }
+  }
+}
+
+test "home grid drag: Large grabbed on right half inserts cleanly below and above a lone Regular card" {
+  let tall = fn(id : String) -> Double { if id == "a" { 300.0 } else { 0.0 } }
+  let w = 320.0
+  // [L:a (0..300), b (312..466)]: b is 154px tall in the left column only.
+  // Moving L:a down with right-shifted px (e.g. px = 60.0) still targets b's full row band.
+  let rows0 = grid_read("L:a b")
+  let rows1 = drag_widget_rows(rows0, w, tall, "a", 60.0, 100.0)
+  grid_is(rows1, "b L:a")
+  // Stationary or micro-jitter at the swap point never bounces back.
+  for dy in [-12.0, -4.0, 0.0, 4.0, 12.0] {
+    grid_is(drag_widget_rows(rows1, w, tall, "a", 60.0, 100.0 + dy), "b L:a")
+  }
+  // Dragging tall L:a (300px) back UP above short b (154px) triggers well inside the grid (py = 65 > 0),
+  // regardless of right-shifted px.
+  let rows2 = drag_widget_rows(rows1, w, tall, "a", 80.0, 65.0)
+  grid_is(rows2, "L:a b")
+  for dy in [-12.0, 0.0, 12.0] {
+    grid_is(drag_widget_rows(rows2, w, tall, "a", 80.0, 65.0 + dy), "L:a b")
+  }
+}
+
+test "home grid drag: two Large cards swap cleanly with zero bounce-back oscillation" {
+  let tall = fn(id : String) -> Double { if id == "a" || id == "b" { 240.0 } else if id == "c" { 300.0 } else { 0.0 } }
+  let w = 320.0
+  let rows0 = grid_read("L:a L:b")
+  // Below threshold (mid = 126, hys = 20.16 => T_down = 146.16): stays in place.
+  grid_is(drag_widget_rows(rows0, w, tall, "a", 0.0, 140.0), "L:a L:b")
+  // Past threshold: swaps immediately.
+  let rows1 = drag_widget_rows(rows0, w, tall, "a", 0.0, 148.0)
+  grid_is(rows1, "L:b L:a")
+  // Micro-jitter around the swap point (up to -35px) never oscillates back.
+  for py in [148.0, 145.0, 130.0, 115.0, 155.0] {
+    grid_is(drag_widget_rows(rows1, w, tall, "a", 0.0, py), "L:b L:a")
+  }
+  // Pulling back up past T_up (126 - 20.16 = 105.84) swaps back cleanly.
+  let rows2 = drag_widget_rows(rows1, w, tall, "a", 0.0, 104.0)
+  grid_is(rows2, "L:a L:b")
+  // Unequal heights: tall Large (300) vs short Large (154).
+  let u0 = grid_read("L:c L:d")
+  let u1 = drag_widget_rows(u0, w, tall, "c", 0.0, 100.0)
+  grid_is(u1, "L:d L:c")
+  grid_is(drag_widget_rows(u1, w, tall, "c", 0.0, 95.0), "L:d L:c")
+  grid_is(drag_widget_rows(u1, w, tall, "c", 0.0, 65.0), "L:c L:d")
+}
+
+test "home grid drag: Large + Regular + Large mixed grid steps smoothly top -> middle -> bottom -> top" {
+  let tall = fn(id : String) -> Double { if id == "a" || id == "c" { 240.0 } else { 0.0 } }
+  let w = 320.0
+  let mut rows = grid_read("L:a b L:c")
+  // Sweep py down in 10px increments while held on the right side (px = 40.0).
+  let mut saw_middle = false
+  let mut saw_bottom = false
+  for step in 0..<41 {
+    let py = step.to_double() * 10.0
+    rows = drag_widget_rows(rows, w, tall, "a", 40.0, py)
+    let s = grid_said(rows)
+    if s == "b L:a L:c" {
+      saw_middle = true
+    } else if s == "b L:c L:a" {
+      saw_bottom = true
+    }
+    debug_assert(s != "L:c b L:a", "must never teleport L:c above b at py=\{py}")
+  }
+  debug_assert(saw_middle && saw_bottom, "visited middle and bottom states")
+  grid_is(rows, "b L:c L:a")
+  // Sweep back up to top.
+  let mut saw_middle_up = false
+  for step in 0..<41 {
+    let py = (40 - step).to_double() * 10.0
+    rows = drag_widget_rows(rows, w, tall, "a", 40.0, py)
+    if grid_said(rows) == "b L:a L:c" {
+      saw_middle_up = true
+    }
+  }
+  debug_assert(saw_middle_up, "visited middle on the way back up")
+  grid_is(rows, "L:a b L:c")
+  // Single fast jump from top straight to bottom preserves relative order of b and L:c.
+  grid_is(drag_widget_rows(grid_read("L:a b L:c"), w, tall, "a", 40.0, 360.0), "b L:c L:a")
+}
+
+test "home grid drag: Regular <-> Regular horizontal, cross-row, diagonal, and Regular <-> Large" {
+  let tall = fn(_id : String) -> Double { 240.0 }
+  let w = 320.0
+  // Same-row left <-> right with hysteresis.
+  let r0 = grid_read("a+b L:c d+e")
+  let r1 = drag_widget_rows(r0, w, tall, "a", 100.0, 0.0)
+  grid_is(r1, "b+a L:c d+e")
+  grid_is(drag_widget_rows(r1, w, tall, "a", 95.0, 0.0), "b+a L:c d+e")
+  grid_is(drag_widget_rows(r1, w, tall, "a", 65.0, 0.0), "a+b L:c d+e")
+  // Regular dragged down onto Large swaps whole rows without bounce.
+  let r2 = drag_widget_rows(r0, w, tall, "a", 0.0, 150.0)
+  grid_is(r2, "L:c a+b d+e")
+  grid_is(drag_widget_rows(r2, w, tall, "a", 0.0, 145.0), "L:c a+b d+e")
+  // Regular dragged down into next Regular row swaps cells (same col or diagonal).
+  let r3 = drag_widget_rows(r2, w, tall, "a", 0.0, 360.0)
+  grid_is(r3, "L:c d+b a+e")
+  let diag = drag_widget_rows(grid_read("a+b c+d"), w, tall, "a", 120.0, 120.0)
+  grid_is(diag, "d+b c+a")
+  grid_is(drag_widget_rows(diag, w, tall, "a", 120.0, 120.0), "d+b c+a")
+}
+
+
+test "home grid trailing slot: 0, 1, 2, mixed, and 64 widgets without mutating plan" {
+  let tall = fn(_id : String) -> Double { 220.0 }
+  let w = 328.0 // side = 158, gap = 12
+  let empty_rows : Array[Array[WidgetPlace]] = []
+  let empty_plan = grid_plan(empty_rows, w, tall)
+  let (s0, h0) = grid_trailing_slot(empty_rows, empty_plan, w)
+  debug_assert(s0.x == 0.0 && s0.y == 0.0 && s0.w == 158.0 && s0.h == 158.0 && h0 == 158.0, "empty slot")
+  debug_assert(empty_plan.cells.length() == 0, "plan untouched")
+
+  let r1 = grid_read("a")
+  let p1 = grid_plan(r1, w, tall)
+  let (s1, h1) = grid_trailing_slot(r1, p1, w)
+  debug_assert(s1.x == 170.0 && s1.y == 0.0 && s1.w == 158.0 && h1 == 158.0, "one regular -> right col")
+
+  let r2 = grid_read("a+b")
+  let p2 = grid_plan(r2, w, tall)
+  let (s2, h2) = grid_trailing_slot(r2, p2, w)
+  debug_assert(s2.x == 0.0 && s2.y == 170.0 && h2 == 328.0, "two regular -> next row left")
+
+  let rm = grid_read("L:a b")
+  let pm = grid_plan(rm, w, tall)
+  let (sm, hm) = grid_trailing_slot(rm, pm, w)
+  debug_assert(sm.x == 170.0 && sm.y == 232.0 && hm == 390.0, "large + regular -> right col")
+
+  let many_places : Array[WidgetPlace] = []
+  for i in 0..<64 {
+    many_places.push(WidgetPlace::{ id: "w\{i}", size: WidgetSize::Regular, beside: i % 2 == 1 })
+  }
+  let r64 = widget_rows(many_places)
+  let p64 = grid_plan(r64, w, tall)
+  let (s64, h64) = grid_trailing_slot(r64, p64, w)
+  debug_assert(s64.x == 0.0 && s64.y == p64.height + grid_gap && h64 == p64.height + grid_gap + 158.0, "64 widgets -> next row left")
+  debug_assert(p64.cells.length() == 64, "64 cells untouched")
+}

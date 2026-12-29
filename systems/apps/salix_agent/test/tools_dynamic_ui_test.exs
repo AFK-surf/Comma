@@ -360,30 +360,45 @@ defmodule SalixAgent.Tools.DynamicUITest do
     }
   end
 
-  test "create extracts an optional concise title from card data, top-level data, or HTML heading" do
-    ctx = %{agent_id: "agt1_title_test"}
+  test "create extracts an optional concise title from declarative views and CIR code" do
+    ctx = %{agent_id: "agt1_title_test", intelligent_ui_enabled: true}
 
-    {card_result, _events} = DynamicUI.create(legacy_place_card(), ctx)
-    card_block = Jason.decode!(card_result)["content"]
-    assert card_block["title"] == "Cafés near Jing'an Temple"
-
-    top_level =
-      Map.merge(input(), %{
-        "data" => %{"title" => "  Nearby  8  Cafés\n", "temperature" => "27 °C"}
-      })
-
-    {top_result, _events} = DynamicUI.create(top_level, ctx)
-    assert Jason.decode!(top_result)["content"]["title"] == "Nearby 8 Cafés"
-
-    html_heading =
-      html_only(
-        "<div class=\"widget-head\"><h2 class=\"widget-title\">Weather Forecast</h2></div><p>27 °C</p>"
+    {view_result, _events} =
+      DynamicUI.create(
+        %{
+          "view" => %{
+            "type" => "surface",
+            "title" => "Weather Forecast",
+            "children" => [%{"type" => "text", "text" => "27 °C"}]
+          },
+          "summary" => "27 °C"
+        },
+        ctx
       )
 
-    {html_result, _events} = DynamicUI.create(html_heading, ctx)
-    assert Jason.decode!(html_result)["content"]["title"] == "Weather Forecast"
+    assert Jason.decode!(view_result)["content"]["title"] == "Weather Forecast"
 
-    {plain_result, _events} = DynamicUI.create(input(), ctx)
+    {cir_result, _events} =
+      DynamicUI.create(
+        %{
+          "code" =>
+            ~s(<UI title="Nearby 8 Cafés" summary="8 cafés"><Surface><Text>8 cafés</Text></Surface></UI>),
+          "summary" => "8 cafés"
+        },
+        ctx
+      )
+
+    assert Jason.decode!(cir_result)["content"]["title"] == "Nearby 8 Cafés"
+
+    {plain_result, _events} =
+      DynamicUI.create(
+        %{
+          "view" => %{"type" => "text", "text" => "27 °C"},
+          "summary" => "27 °C"
+        },
+        ctx
+      )
+
     refute Map.has_key?(Jason.decode!(plain_result)["content"], "title")
   end
 
@@ -802,13 +817,13 @@ defmodule SalixAgent.Tools.DynamicUITest do
 
       assert string_role_err["error"] == "invalid_dynamic_ui"
 
-      # Worker role keeps legacy html/script/data compatibility.
-      {worker_res, _worker_events} =
+      # Worker role also freezes legacy html/script writes in favor of CIR code / declarative view.
+      worker_err =
         DynamicUI.create(input(), %{agent_id: "agt1_worker_ui", role: "worker"})
+        |> Jason.decode!()
 
-      worker_block = Jason.decode!(worker_res)["content"]
-      assert worker_block["type"] == "dynamic_ui"
-      assert worker_block["version"] == 1
+      assert worker_err["error"] == "invalid_dynamic_ui"
+      assert worker_err["field"] == "view"
     end
   end
 
@@ -949,6 +964,12 @@ defmodule SalixAgent.Tools.DynamicUITest do
       assert Enum.all?(ids, &is_binary/1)
       assert Enum.uniq(ids) == ids
 
+      # Outer and nested tabs nodes receive distinct tree-wide incrementing IDs
+      nested_filled = filled["items"] |> Enum.at(2) |> Map.fetch!("body") |> hd()
+      assert is_binary(filled["id"])
+      assert is_binary(nested_filled["id"])
+      assert filled["id"] != nested_filled["id"]
+
       # A tab with no label, or two of one id, is still the author's to answer.
       assert {:error, "view", _, _} =
                validated(%{"type" => "tabs", "items" => [%{"body" => [text()]}]})
@@ -991,9 +1012,20 @@ defmodule SalixAgent.Tools.DynamicUITest do
       assert home["expanded"] == ["rows", "all", "three"]
       assert home["chat"] == home["expanded"]
 
-      own = shown.([at.("all", "$size=expanded"), at.("message", "$size=chat")])
-      assert own["chat"] == ["message"]
-      assert own["expanded"] == ["all"]
+      # Per-node completion: a sibling mentioning `chat` (e.g. `$size!=chat` or `$size=chat`)
+      # does not suppress completion on other nodes, and `$size!=regular|large|expanded` maps to chat-only.
+      mixed =
+        shown.([
+          at.("all", "$size=expanded"),
+          at.("home only", "$size!=chat"),
+          at.("chat only", "$size!=regular|large|expanded"),
+          at.("message", "$size=chat")
+        ])
+
+      assert mixed["expanded"] == ["all", "home only"]
+      assert mixed["chat"] == ["all", "chat only", "message"]
+      assert mixed["regular"] == ["home only"]
+      assert mixed["large"] == ["home only"]
     end
 
     test "keeps the title of an inset as a label at its top" do
@@ -1059,7 +1091,7 @@ defmodule SalixAgent.Tools.DynamicUITest do
             %{"type" => "list", "items" => []},
             %{"type" => "list", "items" => List.duplicate(%{"title" => "Row"}, 25)},
             list(%{"subtitle" => "No title"}),
-            list(%{"title" => "Row", "icon" => "rocket"}),
+            list(%{"title" => "Row", "icon" => 123}),
             list(%{"title" => "Row", "at" => "yesterday"}),
             list(%{"title" => "Row", "action" => %{"openUrl" => "http://example.com"}}),
             list(%{"title" => "Row", "action" => %{"expand" => false}}),
@@ -1073,6 +1105,166 @@ defmodule SalixAgent.Tools.DynamicUITest do
                  "view" => Map.put(surface([text()]), "density", "tight"),
                  "summary" => "s"
                })
+    end
+
+    test "normalizes harmless icon, enum casing, whitespace, and badge slips without rejecting" do
+      view = %{
+        "type" => "surface",
+        "title" => "GitHub Stars",
+        "icon" => "rocket",
+        "tone" => " Brand ",
+        "density" => " Compact ",
+        "badge" => %{"label" => " Live "},
+        "observedAt" => " 2026-12-28T02:00:00Z ",
+        "children" => [
+          %{
+            "type" => "stack",
+            "gap" => " MD ",
+            "children" => [
+              %{
+                "type" => "list",
+                "items" => [
+                  %{
+                    "title" => "design-dna",
+                    "icon" => " GitHub ",
+                    "status" => " Active ",
+                    "badge" => %{"label" => "2,371"}
+                  },
+                  %{
+                    "title" => "Weather",
+                    "icon" => "partly_cloudy"
+                  },
+                  %{
+                    "title" => "Unknown icon dropped",
+                    "icon" => "sparkles"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+
+      assert {:ok, %{"version" => 5, "view" => normalized}} =
+               home(%{"view" => view, "summary" => "GitHub stars: 2,371"})
+
+      refute Map.has_key?(normalized, "icon")
+      assert normalized["tone"] == "brand"
+      assert normalized["density"] == "compact"
+      assert normalized["badge"] == "Live"
+      assert normalized["observedAt"] == "2026-12-28T02:00:00Z"
+
+      [%{"gap" => "md", "children" => [%{"items" => [item1, item2, item3]}]}] =
+        normalized["children"]
+
+      assert item1["icon"] == "github"
+      assert item1["status"] == "active"
+      assert item1["badge"] == "2,371"
+      assert item2["icon"] == "partly-cloudy"
+      refute Map.has_key?(item3, "icon")
+    end
+  end
+
+  describe "Intelligent UI CIR v1 code and Worker html/script freeze" do
+    test "ui.create gates restricted JSX code behind feature flag and compiles to CIR v1 (version 6) when enabled" do
+      code = """
+      <UI title="Deployments" icon="activity" summary="3 active deploys">
+        const data = useData({ count: 1 });
+        const [expanded, setExpanded] = useState(false, { persist: true });
+        <Surface>
+          <Stack>
+            <Metric label="Deploys" value={data.count} />
+            <Toggle bind="expanded" label="Details" onChange={() => setExpanded(!expanded)} />
+          </Stack>
+        </Surface>
+      </UI>
+      """
+
+      # Default (flag off) rejects code so <= Level 5 clients are never blinded
+      assert {:error, "code", reason, _} =
+               DynamicUI.validate(
+                 %{"code" => code, "summary" => "3 active deploys"},
+                 declarative_only: true
+               )
+
+      assert reason =~ "not enabled"
+
+      # Enabled via context flag compiles cleanly to CIR v1 (version 6)
+      {res_json, _events} =
+        DynamicUI.create(
+          %{
+            "code" => code,
+            "data" => %{"count" => 3},
+            "summary" => "3 active deploys"
+          },
+          %{agent_id: "agt1_cir_create", role: "worker", intelligent_ui_enabled: true}
+        )
+
+      res = Jason.decode!(res_json)
+      assert is_binary(res["ui_ref"])
+      assert res["content"]["version"] == 6
+      assert res["content"]["title"] == "Deployments"
+      assert res["content"]["summary"] == "3 active deploys"
+      assert String.starts_with?(res["content"]["path"], "/.salix/ui/")
+    end
+
+    test "ui.create freezes legacy html/script writes for Worker role as well as Router" do
+      for role <- ["worker", "router"] do
+        res_json =
+          DynamicUI.create(
+            %{
+              "html" => "<p>Legacy HTML</p>",
+              "script" => "comma.request('hi')",
+              "summary" => "Legacy"
+            },
+            %{agent_id: "agt1_freeze_#{role}", role: role}
+          )
+
+        res = Jason.decode!(res_json)
+        assert res["error"] == "invalid_dynamic_ui"
+        assert res["reason"] =~ "frozen"
+      end
+    end
+
+    test "R4 P1: unpinned chat ui.create with >2 metrics succeeds without triggering Home tile budget" do
+      code = """
+      <UI title="Chat Metrics" summary="3 metrics in chat">
+        <Surface>
+          <Metric label="A" value={1} />
+          <Metric label="B" value={2} />
+          <Metric label="C" value={3} />
+        </Surface>
+      </UI>
+      """
+
+      {res_json, _events} =
+        DynamicUI.create(
+          %{"code" => code, "summary" => "3 metrics in chat"},
+          %{
+            agent_id: "agt1_chat_3m",
+            group_id: "grp_chat_3m",
+            role: "worker",
+            intelligent_ui_enabled: true
+          }
+        )
+
+      res = Jason.decode!(res_json)
+      assert is_binary(res["ui_ref"])
+      assert res["content"]["version"] == 6
+    end
+
+    test "IntelligentUI enabled replaces 9.2 KB legacy manual with <=110-word generalized guide" do
+      guide = DynamicUI.intelligent_ui_manual()
+      words = guide |> String.split(~r/\s+/, trim: true) |> length()
+      assert words <= 110
+
+      legacy_router = DynamicUI.router_manual(true, false)
+      cir_router = DynamicUI.router_manual(true, true)
+      assert byte_size(cir_router) < byte_size(legacy_router) - 6_000
+
+      legacy_worker = DynamicUI.manual(true, false)
+      cir_worker = DynamicUI.manual(true, true)
+      assert byte_size(cir_worker) < byte_size(legacy_worker) - 6_000
     end
   end
 end

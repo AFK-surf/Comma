@@ -282,7 +282,8 @@ defmodule BillingStripe.Events do
            }),
          {:ok, prior_tier} <- BillingStripe.Payments.prior_tier(invoice),
          {:ok, prior_invoice} <- BillingStripe.Payments.prior_invoice(invoice),
-         periods <- paid_periods(invoice, period, package.billing_period, prior_tier),
+         reset? <- cycle_reset?(invoice, line, package.billing_period, prior_tier),
+         periods <- paid_periods(invoice, period, package.billing_period, prior_tier, reset?),
          :ok <- sync_provider_customer(metadata, invoice),
          subscription_id <- subscription_id(invoice),
          {:ok, result} <-
@@ -305,7 +306,8 @@ defmodule BillingStripe.Events do
              payment
              |> Map.merge(period)
              |> Map.put(:prior_tier, prior_tier)
-             |> Map.put(:prior_invoice, prior_invoice),
+             |> Map.put(:prior_invoice, prior_invoice)
+             |> Map.merge(reset_target(result, reset?)),
              payment.paid_at
            ),
          {:ok, _} <- reconcile_subscription(subscription_id, event_id) do
@@ -552,7 +554,23 @@ defmodule BillingStripe.Events do
     end)
   end
 
-  defp paid_periods(invoice, period, _billing_period, prior_tier) when is_integer(prior_tier) do
+  # A monthly upgrade restarts the billing cycle: Stripe invoices the full new
+  # price, with no proration line. The invoice alone decides, so a replay agrees.
+  defp cycle_reset?(invoice, line, billing_period, prior_tier) do
+    prorated? =
+      line["proration"] == true or
+        get_in(line, ["parent", "subscription_item_details", "proration"]) == true
+
+    invoice["billing_reason"] == "subscription_update" and is_nil(prior_tier) and
+      billing_period == "month" and not prorated?
+  end
+
+  # The reset invoice pays only for the cycle that carries its own key.
+  defp reset_target(%{cycles: [%{id: id}]}, true), do: %{supersede: true, cycle_ids: [id]}
+  defp reset_target(_result, false), do: %{}
+
+  defp paid_periods(invoice, period, _billing_period, prior_tier, _reset?)
+       when is_integer(prior_tier) do
     # A paid upgrade allocates within existing paid cycles. Rebuilding from a
     # proration date shifts monthly anchors and can duplicate annual cycles.
     repo = SystemsRuntime.fetch_env!(:billing_stripe, :repo)
@@ -583,16 +601,19 @@ defmodule BillingStripe.Events do
     end)
   end
 
-  defp paid_periods(invoice, period, billing_period, nil) do
+  defp paid_periods(invoice, period, billing_period, nil, reset?) do
     # Clover invoice lines contain a price id under pricing.price_details,
     # not an expanded recurring Price. Cadence is already owned by our catalog.
     if billing_period == "year" do
       monthly_periods(period.valid_from, period.expires_at)
       |> Enum.map(&Map.put(&1, :source_event_id, required(invoice, "id")))
     else
+      # The replaced cycle can start in the same month, or even the same second.
+      key = cycle_key(period.valid_from)
+
       [
         %{
-          cycle_key: cycle_key(period.valid_from),
+          cycle_key: if(reset?, do: "#{key}@#{required(invoice, "id")}", else: key),
           valid_from: period.valid_from,
           expires_at: period.expires_at,
           source_event_id: required(invoice, "id")

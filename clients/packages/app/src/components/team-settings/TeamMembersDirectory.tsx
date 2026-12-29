@@ -18,7 +18,6 @@ import { cx } from "@comma/ui/components/utils";
 import { useId } from "react";
 import {
   bindingBadge,
-  formatUsd,
   memberActionGroup,
   memberActions,
   memberBindingState,
@@ -26,7 +25,12 @@ import {
   type MemberAction,
   type MemberBindingState,
 } from "./teamMembers";
-import { formatCount, roleLabel, type Messages } from "./teamSettingsPrimitives";
+import {
+  formatCredits,
+  formatCount,
+  roleLabel,
+  type Messages,
+} from "./teamSettingsPrimitives";
 import { MemberAvatar } from "./MemberAvatar";
 import "./TeamMembersDirectory.css";
 
@@ -55,7 +59,7 @@ function MemberUsage({
       <span className="text-tertiary">{m.team_settings_member_usage_empty()}</span>
     );
 
-  const used = formatUsd(locale, usage.monthly_used_credits, true);
+  const used = formatCredits(locale, usage.monthly_used_credits);
   const cap = usage.cap_credits;
   const near = cap !== null && cap > 0 && usage.monthly_used_credits >= cap * nearCap;
   return (
@@ -73,7 +77,10 @@ function MemberUsage({
       >
         {cap === null
           ? m.team_settings_member_usage_used({ used })
-          : m.team_settings_member_usage_value({ used, cap: formatUsd(locale, cap) })}
+          : m.team_settings_member_usage_value({
+              used,
+              cap: formatCredits(locale, cap),
+            })}
       </span>
     </span>
   );

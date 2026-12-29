@@ -9,6 +9,8 @@ export type UserAvatarProps = {
   displayName?: string | undefined;
   email: string;
   size?: UserAvatarSize;
+  /** Fills the initials shown without a picture. */
+  tint?: string;
 };
 
 export function getUserDisplayName({
@@ -31,6 +33,7 @@ export function UserAvatar({
   displayName,
   email,
   size = "sm",
+  tint,
 }: UserAvatarProps) {
   const name = getUserDisplayName({ displayName, email });
   const compact = size === "compact";
@@ -46,6 +49,7 @@ export function UserAvatar({
       name={name}
       size={compact ? "xs" : size}
       {...(avatarUrl ? { src: avatarUrl } : {})}
+      {...(tint ? { tint } : {})}
     />
   );
 }

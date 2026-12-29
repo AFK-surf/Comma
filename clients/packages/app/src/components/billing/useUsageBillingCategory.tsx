@@ -5,9 +5,11 @@ import {
   useCall,
   useTopic,
   type BillingChangePreview,
+  type BillingAutoTopupSettings,
   type BillingPlan,
   type BillingReturn,
 } from "@comma/core-client";
+import { Button } from "@comma/ui/components/Button";
 import { LoadingIndicator } from "@comma/ui/components/LoadingIndicator";
 import { formatDisplayCredits } from "@comma/core/billing-display";
 import { formatDate } from "@comma/i18n";
@@ -16,15 +18,15 @@ import { Badge } from "@comma/ui/components/Badge";
 import { Dialog } from "@comma/ui/components/dialog";
 import type { SettingsCategoryDefinition } from "@comma/ui/components/settings";
 import type { SettingsPanelItem } from "@comma/ui/components/settings-panel";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   openNativePlatformExternalUrl,
   openNativePlatformExternalUrlFromUserAction,
 } from "../../nativePlatformActions";
+import { BillingAutoTopupDialog } from "./BillingAutoTopupDialog";
 import { billingEntry, captureCommaBilling } from "../../analytics/client";
 import { useWorkspacePreference } from "../activeWorkspace";
 import {
-  BillingAllowanceMeter,
   type BillingPeriod,
   billingPeriods,
   BillingPeriodTabs,
@@ -34,6 +36,7 @@ import {
   subscriptionPlanDetail,
   subscriptionPrice,
   subscriptionStatusLabel,
+  isLegacyMonthlyPlan,
 } from "./BillingSettings";
 
 export const TEAMS_ORIGINS: Record<CommaChannel, string> = {
@@ -41,12 +44,6 @@ export const TEAMS_ORIGINS: Record<CommaChannel, string> = {
   staging: "https://teams-staging.bridge.surf",
   dev: "http://127.0.0.1:4101",
 };
-
-/** Where the personal app sends a team buyer to purchase Comma for Teams seats. */
-export function teamsSignupUrl(channel: CommaChannel, zh: boolean): string {
-  const query = zh ? "from=personal&locale=zh_Hans" : "from=personal";
-  return `${TEAMS_ORIGINS[channel]}/signup/teams?${query}`;
-}
 
 /** Where Stripe sends the person back to. */
 function billingReturn(): BillingReturn {
@@ -75,30 +72,47 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
   const workspace = ready?.workspace;
   const plans = ready?.plans ?? [];
   const summary = ready?.summary;
-  const allowance = ready?.allowance ?? undefined;
   const [code, setCode] = useState("");
   const [pending, setPending] = useState<string>();
   // An error stays with the page whose action raised it.
   const [error, setError] = useState<{ key: string; message: string }>();
   const [notice, setNotice] = useState<string>();
-  const [changeQuote, setChangeQuote] = useState<{
+  const [storedQuote, setChangeQuote] = useState<{
+    workspace: string;
     plan: BillingPlan;
     preview: BillingChangePreview;
     request: string;
   }>();
   const [billingPeriod, setBillingPeriod] = useState<BillingPeriod>("month");
 
+  const [billingDialog, setBillingDialog] = useState<{
+    workspace: string;
+    kind: "balance" | "packs" | "topup";
+  }>();
+  const [packKey, setPackKey] = useState("");
+  const [autoTopup, setAutoTopup] = useState<{
+    workspace: string;
+    settings: BillingAutoTopupSettings;
+  }>();
+  const workspaceId = workspace?.id;
+  const changeQuote = storedQuote?.workspace === workspaceId ? storedQuote : undefined;
+  const recordAutoTopup = useCallback(
+    (settings: BillingAutoTopupSettings) => {
+      if (workspaceId) setAutoTopup({ workspace: workspaceId, settings });
+    },
+    [workspaceId]
+  );
+
   const activeSubscription = summary?.active_subscription;
   const isActivePlan = (plan: BillingPlan) =>
     activeSubscription?.package_code === plan.package_code &&
     activeSubscription.package_version === plan.package_version;
   const activePlan = activeSubscription?.plan ?? undefined;
-  // A subscription to a plan no longer sold changes to nothing: the server takes no switch from it
-  // (`plan_not_purchasable`). It keeps its plan, renewal, portal and a scheduled downgrade's undoing.
-  const activeOnSale = !activeSubscription || plans.some((plan) => isActivePlan(plan));
+  const activeOnSale = !activeSubscription || plans.some(isActivePlan);
+  const legacyMonthly = !activeOnSale && isLegacyMonthlyPlan(activePlan);
   const availablePeriods = billingPeriods.filter(
     (period) =>
-      activeOnSale &&
+      (activeOnSale || legacyMonthly) &&
       (!activePlan || activePlan.billing_period === period) &&
       plans.some(
         (plan) => plan.mode === "subscription" && plan.billing_period === period
@@ -112,13 +126,26 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
   const subscriptionPlans = plans.filter(
     (plan) => plan.mode === "subscription" && plan.billing_period === period
   );
-  const creditPacks = plans.filter((plan) => plan.mode === "payment");
+  const creditPacks = plans
+    .filter((plan) => plan.mode === "payment")
+    .toSorted((left, right) => left.amount_minor - right.amount_minor);
+  const permanentPacks = creditPacks.filter(
+    (plan) => plan.package_code === "comma_credits" && plan.grant_period === "permanent"
+  );
+  const visibleDialog =
+    billingDialog?.workspace === workspace?.id ? billingDialog?.kind : undefined;
+  const closeBillingDialog = () =>
+    setBillingDialog((current) =>
+      current?.workspace === workspaceId ? undefined : current
+    );
+  const showBillingDialog = (kind: "balance" | "packs" | "topup") => {
+    if (workspace) setBillingDialog({ workspace: workspace.id, kind });
+  };
   const loading = enabled && billing.status === "loading";
   const opening = zh ? "正在打开…" : "Opening…";
 
   // A return from Stripe: the core reads the balance on a backoff, as the webhook can trail the browser.
   const returns = useBillingReturn(enabled);
-  const workspaceId = workspace?.id;
   useEffect(() => {
     if (returns === 0 || !workspaceId) return;
     void call("billing.returned", { workspace: workspaceId }).catch(() => undefined);
@@ -221,6 +248,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
           }
         );
         if (!checkoutWindow.current) desktopCheckoutOpened = true;
+        if (plan.mode === "payment") closeBillingDialog();
       } catch (reason) {
         // The web opens its window before it asks for the checkout: a blocked
         // window fails before the request. The server reports why a request
@@ -241,7 +269,12 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
         workspace: workspace.id,
         plan: plan.plan_key,
       });
-      setChangeQuote({ plan, preview: quote.preview, request: quote.request });
+      setChangeQuote({
+        workspace: workspace.id,
+        plan,
+        preview: quote.preview,
+        request: quote.request,
+      });
     });
   };
 
@@ -349,7 +382,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
           }
         : {}),
     },
-    ...(activeSubscription && !activeOnSale && !loading
+    ...(activeSubscription && !activeOnSale && !legacyMonthly && !loading
       ? [
           {
             id: "billing.plan.legacy",
@@ -377,57 +410,68 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     ? new Date(summary.non_llm_credits_expires_at)
     : undefined;
 
-  // The balance includes the grants that pay for hosted models. The subscription expiry is a separate fact.
+  const grants = summary?.active_grants ?? [];
+  const cycleBalance = grants.reduce(
+    (sum, grant) =>
+      grant.source_type === "subscription_cycle" ||
+      grant.source_type === "redeem_subscription_cycle"
+        ? sum + grant.remaining_credits
+        : sum,
+    0
+  );
+  const permanentBalance = grants.reduce(
+    (sum, grant) =>
+      grant.package_code === "comma_credits" && !grant.expires_at
+        ? sum + grant.remaining_credits
+        : sum,
+    0
+  );
+  const total = summary?.current_credits ?? 0;
   const balanceRows: SettingsPanelItem[] = [
     {
       id: "billing.credits.balance",
-      title: loading
-        ? "—"
-        : formatDisplayCredits(summary?.current_credits ?? 0, locale),
-      description: [
-        workspace?.name,
-        allowance
-          ? zh
-            ? `有效额度初始共 ${formatDisplayCredits(allowance.total, locale)} credits`
-            : `${formatDisplayCredits(allowance.total, locale)} original credits across active grants`
-          : zh
-            ? "当前余额"
-            : "Current balance",
-        creditExpiry,
-      ]
-        .filter(Boolean)
-        .join(" · "),
+      title: m.settings_credits_balance(),
+      layout: "stack",
       keywords: ["credits", "balance", "余额"],
-      ...(allowance
-        ? {
-            control: {
-              type: "custom" as const,
-              content: <BillingAllowanceMeter allowance={allowance} zh={zh} />,
-            },
-          }
-        : {}),
+      control: {
+        type: "custom",
+        content: (
+          <div className="flex w-full flex-col gap-sm tabular-nums">
+            <p className="text-display-xs font-semibold text-primary">
+              {summary ? formatDisplayCredits(total, locale) : "—"}{" "}
+              <span className="text-sm font-normal text-tertiary">credits</span>
+            </p>
+            {summary && total > 0 && (
+              <div
+                className="flex h-1.5 overflow-hidden rounded-full bg-secondary"
+                aria-hidden="true"
+              >
+                <div
+                  className="bg-fg-primary"
+                  style={{ width: `${Math.min(100, (cycleBalance / total) * 100)}%` }}
+                />
+                <div
+                  className="bg-fg-quaternary"
+                  style={{
+                    width: `${Math.min(100, (permanentBalance / total) * 100)}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        ),
+      },
     },
-    ...(!loading && nonLlmCredits > 0
-      ? [
-          {
-            id: "billing.credits.nonLlm",
-            title: formatDisplayCredits(nonLlmCredits, locale),
-            description: [
-              zh
-                ? "仅用于云端沙箱和存储，不能用于模型调用"
-                : "For cloud sandboxes and storage only, not hosted models",
-              nonLlmExpiry
-                ? zh
-                  ? `到期日：${formatDate(nonLlmExpiry, locale, { dateStyle: "medium" })}`
-                  : `Expires ${formatDate(nonLlmExpiry, locale, { dateStyle: "medium" })}`
-                : undefined,
-            ]
-              .filter(Boolean)
-              .join(" · "),
-            keywords: ["credits", "sandbox", "storage", "沙箱", "存储"],
-          },
-        ]
-      : []),
+    {
+      id: "billing.credits.details",
+      title: m.settings_billing_balance_details(),
+      control: {
+        type: "button",
+        label: m.settings_billing_view_details(),
+        disabled: !summary,
+        onPress: () => showBillingDialog("balance"),
+      },
+    },
   ];
 
   // Subscription plans: the period switch is the card's first row, then one
@@ -465,7 +509,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                 ? {
                     type: "custom",
                     content: (
-                      <Badge color="success" size="sm">
+                      <Badge color="gray" size="sm">
                         {zh ? "当前套餐" : "Current plan"}
                       </Badge>
                     ),
@@ -475,7 +519,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                     label:
                       pending === plan.plan_key
                         ? opening
-                        : subscriptionActionLabel(plan, activePlan, zh),
+                        : subscriptionActionLabel(plan, activePlan, zh, legacyMonthly),
                     disabled: loading || pending === plan.plan_key,
                     onPress: () =>
                       activeSubscription
@@ -515,9 +559,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     });
     const description =
       preview.effect === "upgrade"
-        ? zh
-          ? `立即收取差价 ${due}。付款成功后升档。原定降档将被取消，付款失败不自动恢复。`
-          : `Pay ${due} now. The upgrade applies after payment. This cancels any scheduled downgrade, which is not restored if payment fails.`
+        ? m.settings_billing_upgrade_confirmation({ due })
         : preview.effect === "downgrade"
           ? zh
             ? `${nextBill} 下次续费时降档。当前已付期间的套餐和额度保留。`
@@ -555,7 +597,31 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
                 onPress: confirmSubscriptionChange,
               },
             ]}
-          />
+          >
+            {preview.effect === "upgrade" && (
+              <dl className="flex flex-col gap-sm text-sm tabular-nums">
+                <div className="flex flex-wrap justify-between gap-sm">
+                  <dt>{m.settings_billing_upgrade_due()}</dt>
+                  <dd>{due}</dd>
+                </div>
+                <div className="flex flex-wrap justify-between gap-sm">
+                  <dt>{m.settings_billing_upgrade_new_allowance()}</dt>
+                  <dd>
+                    {formatDisplayCredits(changeQuote.plan.grant_credits, locale)}{" "}
+                    credits
+                  </dd>
+                </div>
+                <div className="flex flex-wrap justify-between gap-sm">
+                  <dt>{m.settings_billing_balance_subscription()}</dt>
+                  <dd>{formatDisplayCredits(cycleBalance, locale)} credits</dd>
+                </div>
+                <div className="flex flex-wrap justify-between gap-sm">
+                  <dt>{m.settings_billing_permanent_packs()}</dt>
+                  <dd>{formatDisplayCredits(permanentBalance, locale)} credits</dd>
+                </div>
+              </dl>
+            )}
+          </Dialog>
         ),
       },
     });
@@ -631,56 +697,176 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     ),
   ];
 
-  // When the credits of packs bought before expire: a balance fact, shown whether or not packs are still sold.
-  if (paidPackExpiries.length > 0) {
-    balanceRows.push({
-      id: "billing.packs.paid-expiry",
-      title: zh ? "已购充值包有效至" : "Purchased credits expire",
-      description: paidPackExpiries.join(", "),
-    });
-  }
-
-  // Credit packs: one row per pack.
+  const selectedPack =
+    creditPacks.find((plan) => plan.plan_key === packKey) ?? creditPacks[0];
+  const settings =
+    autoTopup?.workspace === workspaceId ? autoTopup?.settings : undefined;
   const packRows: SettingsPanelItem[] = [
-    ...(creditPacks.length > 0
-      ? creditPacks.map(
-          (plan): SettingsPanelItem => ({
-            id: `billing.packs.${plan.plan_key}`,
-            title: plan.name,
-            description: zh
-              ? `一次性 · 到账 ${formatDisplayCredits(plan.grant_credits, locale)} credits · 预计 ${estimatedPackEnd} UTC 月底到期，以实际付款月份为准`
-              : `One-time · ${formatDisplayCredits(plan.grant_credits, locale)} credits · Estimated expiry: end of ${estimatedPackEnd} UTC, based on the payment month`,
-            keywords: ["buy", "credits", "充值"],
+    {
+      id: "billing.packs.choose",
+      title: permanentPacks.length
+        ? m.settings_billing_permanent_packs()
+        : m.settings_add_credits(),
+      ...(permanentPacks.length
+        ? { description: m.settings_billing_permanent_pack_detail() }
+        : {}),
+      control: {
+        type: "button",
+        label: m.settings_billing_view_packs(),
+        disabled: !creditPacks.length,
+        onPress: () => showBillingDialog("packs"),
+      },
+    },
+    ...(permanentPacks.length
+      ? [
+          {
+            id: "billing.topup",
+            title: m.settings_billing_auto_topup(),
+            ...(settings
+              ? {
+                  description: settings.enabled
+                    ? m.settings_billing_topup_enabled()
+                    : m.settings_billing_topup_disabled(),
+                }
+              : {}),
             control: {
-              type: "button",
-              label: pending === plan.plan_key ? opening : formatPrice(plan, locale),
-              disabled: loading || pending === plan.plan_key,
-              onPress: () => startCheckout(plan),
+              type: "button" as const,
+              label: m.settings_manage(),
+              onPress: () => showBillingDialog("topup"),
             },
-          })
-        )
-      : [
-          emptyRow(
-            "billing.packs.empty",
-            m.settings_add_credits(),
-            loading ? (
-              <LoadingIndicator
-                label={zh ? "正在加载充值包…" : "Loading credit packs…"}
-              />
-            ) : zh ? (
-              "暂无可用充值包。"
-            ) : (
-              "No credit packs available."
-            )
-          ),
-        ]),
+          },
+        ]
+      : []),
     ...errorRow(
       "billing.packs.error",
       errorFor((key) => packKeys.has(key))
     ),
   ];
 
-  const hasHostedSubscriptions = plans.some((plan) => plan.mode === "subscription");
+  const billingOverlay =
+    visibleDialog && workspaceId ? (
+      visibleDialog === "topup" ? (
+        <BillingAutoTopupDialog
+          key={workspaceId}
+          workspace={workspaceId}
+          packs={permanentPacks}
+          onClose={closeBillingDialog}
+          onSave={recordAutoTopup}
+          onManagePayment={openPortal}
+          paymentError={errorFor((key) => key === "portal")}
+          paymentPending={pending === "portal"}
+        />
+      ) : visibleDialog === "packs" ? (
+        <Dialog
+          isOpen
+          title={m.settings_billing_view_packs()}
+          onOpenChange={(open) => {
+            if (!open && !pending) closeBillingDialog();
+          }}
+          isDismissable={!pending}
+          actions={[
+            {
+              label: m.settings_profile_cancel(),
+              hierarchy: "secondary-gray",
+              disabled: !!pending,
+              onPress: closeBillingDialog,
+            },
+            {
+              label: selectedPack
+                ? m.settings_billing_pack_pay({
+                    price: formatPrice(selectedPack, locale),
+                  })
+                : m.settings_billing_view_packs(),
+              hierarchy: "primary",
+              pending: !!pending,
+              disabled: !selectedPack,
+              onPress: () => {
+                if (selectedPack) startCheckout(selectedPack);
+              },
+            },
+          ]}
+        >
+          <div className="flex flex-col gap-sm tabular-nums">
+            {creditPacks.map((plan) => (
+              <Button
+                key={plan.plan_key}
+                aria-pressed={selectedPack === plan}
+                hierarchy={selectedPack === plan ? "primary" : "secondary-gray"}
+                disabled={!!pending}
+                onPress={() => setPackKey(plan.plan_key)}
+              >
+                <span className="tabular-nums">
+                  {formatPrice(plan, locale)} ·{" "}
+                  {formatDisplayCredits(plan.grant_credits, locale)} credits
+                </span>
+              </Button>
+            ))}
+            {selectedPack && (
+              <p className="text-sm text-secondary">
+                {selectedPack.grant_period === "permanent"
+                  ? m.settings_billing_permanent_pack_detail()
+                  : m.settings_billing_pack_expiry({ date: estimatedPackEnd })}
+              </p>
+            )}
+            {errorFor((key) => packKeys.has(key)) && (
+              <p role="alert" className="text-sm text-error-primary">
+                {shownError?.message}
+              </p>
+            )}
+          </div>
+        </Dialog>
+      ) : (
+        <Dialog
+          isOpen
+          title={m.settings_billing_balance_details()}
+          onOpenChange={(open) => {
+            if (!open) closeBillingDialog();
+          }}
+        >
+          <dl className="flex flex-col gap-sm tabular-nums">
+            <div>
+              <dt>{m.settings_billing_balance_subscription()}</dt>
+              <dd>
+                {formatDisplayCredits(cycleBalance, locale)} credits
+                {creditExpiry && ` · ${creditExpiry}`}
+              </dd>
+            </div>
+            <div>
+              <dt>{m.settings_billing_permanent_packs()}</dt>
+              <dd>{formatDisplayCredits(permanentBalance, locale)} credits</dd>
+            </div>
+            {total > cycleBalance + permanentBalance && (
+              <div>
+                <dt>{m.settings_billing_balance_other()}</dt>
+                <dd>
+                  {formatDisplayCredits(
+                    total - cycleBalance - permanentBalance,
+                    locale
+                  )}{" "}
+                  credits
+                </dd>
+              </div>
+            )}
+            {paidPackExpiries.length > 0 && (
+              <div>
+                <dt>{zh ? "已购充值包有效至" : "Purchased credits expire"}</dt>
+                <dd>{paidPackExpiries.join(", ")}</dd>
+              </div>
+            )}
+            {nonLlmCredits > 0 && (
+              <div>
+                <dt>{m.settings_billing_balance_cloud()}</dt>
+                <dd>
+                  {formatDisplayCredits(nonLlmCredits, locale)} credits
+                  {nonLlmExpiry &&
+                    ` · ${formatDate(nonLlmExpiry, locale, { dateStyle: "medium" })}`}
+                </dd>
+              </div>
+            )}
+          </dl>
+        </Dialog>
+      )
+    ) : null;
 
   if (summary?.managed_by_org) {
     const teamPool = summary.team_pool;
@@ -917,13 +1103,10 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     id: "usage-billing",
     icon: "usage-billing",
     label: m.settings_usage_billing(),
+    overlay: billingOverlay,
     sections: [
+      { id: "billing.credits", title: "", items: balanceRows },
       { id: "billing.plan", title: m.settings_your_plan(), items: planRows },
-      {
-        id: "billing.credits",
-        title: m.settings_credits_balance(),
-        items: balanceRows,
-      },
       // A subscriber whose plan is no longer sold and has nothing to switch to keeps the plan card above (its plan,
       // status, portal and cancel) and sees no empty list of plans.
       ...(availablePeriods.length > 0 || !activeSubscription || loading
@@ -936,7 +1119,7 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
           ]
         : []),
       // No packs on sale: no packs card at all (an action of a pack card that failed still shows there).
-      ...(creditPacks.length > 0 || loading || errorFor((key) => packKeys.has(key))
+      ...(creditPacks.length > 0 || errorFor((key) => packKeys.has(key))
         ? [{ id: "billing.packs", title: m.settings_add_credits(), items: packRows }]
         : []),
       {
@@ -967,41 +1150,6 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
           },
         ],
       },
-      ...(hasHostedSubscriptions
-        ? [
-            {
-              id: "billing.teams",
-              title: "Comma for Teams",
-              items: [
-                {
-                  id: "billing.teams.buy",
-                  title: zh ? "购买团队席位" : "Buy seats for your team",
-                  description: zh
-                    ? "为团队开通独立组织，100 席位起按季通过 Stripe 计费。"
-                    : "Create a separate team organization, billed quarterly from 100 seats through Stripe.",
-                  keywords: [
-                    "teams",
-                    "seats",
-                    "organization",
-                    "enterprise",
-                    "团队",
-                    "席位",
-                    "组织",
-                  ],
-                  control: {
-                    type: "button" as const,
-                    label: zh ? "购买席位" : "Buy seats",
-                    onPress: () => {
-                      void openNativePlatformExternalUrl(
-                        teamsSignupUrl(getActiveCommaConfig().channel, zh)
-                      );
-                    },
-                  },
-                },
-              ],
-            },
-          ]
-        : []),
     ],
   };
 }

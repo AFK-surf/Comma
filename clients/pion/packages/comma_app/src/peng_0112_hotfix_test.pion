@@ -236,10 +236,11 @@ test "dock: Router Chat's open question leads it with Question, Answer and +N; A
   t.click(view::Role::Button, label=msg("chat_dock_action_answer"))
   t.run_for(800.0)
   debug_assert(hf_count(t, prompt) == 2 && t.query(view::Role::Group, label=msg("chat_reply_thread")) is Some(_), "Answer opened the question's thread, its card in it: " + hf_words(t).join(" | "))
-  // (+1 opens what waits: the question, then the Task)
+  // (+1 opens what waits: the question, then the Task; the popover card row omits the kind label)
   t.click(view::Role::Button, label=msg("chat_dock_attention_more_aria", args=[("formattedCount", "2")]))
   t.run_for(400.0)
   debug_assert(t.query(view::Role::Button, label=msg("tasks_open", args=[("title", "Approve the outage summary")])) is Some(_), "the Task to review in the popover: " + hf_words(t).join(" | "))
+  debug_assert(hf_count(t, msg("chat_dock_card_question")) == 1, "popover card row omits kind label (only focus bar keeps it): " + hf_words(t).join(" | "))
   // (answered: the Task takes the focus bar back)
   m.act(comma_app_state::AppAction::CardsLoaded([comma_app_state::CardMark::{ id: "q1", state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), answer: comma_app_state::CardAnswer::Picked("yes") } }]))
   t.run_for(400.0)
@@ -292,36 +293,3 @@ fn hf_long_brief() -> comma_app_state::RoutineItem {
   }
 }
 
-test "to decide: a long source is cut short with its arrow inside the card; brief original shows directly in full" {
-  for w in [1440.0, 960.0] {
-    hf_reset()
-    let m = comma_app_state::AppModel::new(tasks=[])
-    let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h=900.0, theme=comma_ui::ui_theme, platform=0)
-    t.run_for(400.0)
-    m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
-      ..comma_app_state::routines_none,
-      workspace: "w",
-      state: "fresh",
-      has_snapshot: true,
-      cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [hf_long_brief()] }],
-    }))
-    t.run_for(500.0)
-    t.click(view::Role::Button, label=greeting_subtitle(m))
-    t.run_for(400.0)
-    let open = t.get(view::Role::Button, has="Open in Gmail").rect
-    let title = hf_drawn_rect(t, "Investigate the production L4ES control plane /readyz multi-region probe failure")
-    let mut card = (0.0, 0.0, 0.0, 0.0)
-    for d in t.drawn() {
-      if d.ground == comma_ui::colors().main_panel_bg && d.x <= title.0 && title.0 + title.2 <= d.x + d.w && d.y <= title.1 && d.w > card.2 {
-        card = (d.x, d.y, d.w, d.h)
-      }
-    }
-    debug_assert(card.2 > 0.0, "the card is drawn at \{w}")
-    debug_assert(hf_right(open) <= hf_right(card) - comma_tokens::space_2xl + 0.5, "the source and its arrow end inside the card's padding at \{w}: \{hf_r(open)} in \{hf_r(card)}")
-    debug_assert(open.2 <= card.2 * 0.7 + 0.5 && open.1 + open.3 <= title.1, "the source takes at most 70% of its line, over the title at \{w}: \{hf_r(open)}")
-    debug_assert(hf_apart(title, open), "the title and the source do not overlap at \{w}: \{hf_r(title)} \{hf_r(open)}")
-    // Brief shows original message directly without an "Original" toggle (#7112).
-    debug_assert(t.query(view::Role::Button, label=msg("home_review_brief_original_toggle")) is None, "no Original toggle at \{w}")
-    t.dispose()
-  }
-}

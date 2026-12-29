@@ -16,6 +16,7 @@ export type VisibleReplyDraftFrame = {
   sourceMessageIds: readonly string[];
   text: string;
   threadRootMessageId?: string | undefined;
+  ui?: unknown;
 };
 
 type CancelledReplyFence = {
@@ -29,6 +30,10 @@ type ReplyIdentity = Pick<CancelledReplyFence, "responseKey" | "sourceMessageIds
 export type VisibleReplyPresentationState = {
   activeDraft: ChatAssistantDraft | undefined;
   activeDraftIncarnation: number | undefined;
+  /** Monotonic high-water mark for ALL event revisions on the active response. */
+  activeMaxRevision?: number | undefined;
+  /** Monotonic high-water mark for streaming `ui` updates on the active response. */
+  activeUiRevision?: number | undefined;
   /** At most one cancellation crosses one reconnect to fence queued duplicates. */
   cancelledReplyFence: CancelledReplyFence | undefined;
   incarnation: number;
@@ -125,23 +130,58 @@ export function reduceVisibleReplyDraft(
       return unchanged(state);
     }
 
+    const highUiRev = state.activeUiRevision;
+    const prevMaxRev =
+      state.activeMaxRevision !== undefined
+        ? active.revision !== undefined
+          ? Math.max(state.activeMaxRevision, active.revision)
+          : state.activeMaxRevision
+        : active.revision;
+    const nextMaxRev =
+      frame.revision !== undefined
+        ? prevMaxRev !== undefined
+          ? Math.max(prevMaxRev, frame.revision)
+          : frame.revision
+        : prevMaxRev;
+    const staleRev =
+      frame.revision !== undefined &&
+      ((prevMaxRev !== undefined && frame.revision < prevMaxRev) ||
+        (highUiRev !== undefined && frame.revision < highUiRev));
     const merged = mergeCumulativeFrame(
       active,
       state.activeDraftIncarnation === incarnation,
       frame
     );
+    const acceptUi =
+      frame.ui !== undefined &&
+      (highUiRev === undefined ||
+        frame.revision === undefined ||
+        frame.revision >= highUiRev);
+    const nextUi = acceptUi ? (frame.ui === null ? undefined : frame.ui) : active.ui;
+    const nextUiRev = acceptUi
+      ? frame.revision !== undefined
+        ? Math.max(highUiRev ?? frame.revision, frame.revision)
+        : highUiRev
+      : highUiRev;
+    const nextStatus: ChatAssistantDraft["status"] =
+      frame.kind === "completed" && !staleRev ? "completed" : "streaming";
     const nextDraft = toDraft(
       frame,
       merged.text,
-      frame.kind === "completed" ? "completed" : "streaming",
+      nextStatus,
       merged.revision,
-      frame.threadRootMessageId ?? active.threadRootMessageId
+      frame.threadRootMessageId ?? active.threadRootMessageId,
+      nextUi
     );
-    if (sameDraft(active, nextDraft)) {
+    if (
+      sameDraft(active, nextDraft) &&
+      nextUiRev === highUiRev &&
+      nextMaxRev === state.activeMaxRevision
+    ) {
       return unchanged(state);
     }
 
-    return changed(state, nextDraft, incarnation);
+    return changed(state, nextDraft, incarnation, nextUiRev, nextMaxRev);
   }
 
   if (frame.kind === "cancelled") {
@@ -170,8 +210,17 @@ export function reduceVisibleReplyDraft(
 
   return changed(
     state,
-    toDraft(frame, frame.text, "streaming", frame.revision, frame.threadRootMessageId),
-    incarnation
+    toDraft(
+      frame,
+      frame.text,
+      "streaming",
+      frame.revision,
+      frame.threadRootMessageId,
+      frame.ui === null ? undefined : frame.ui
+    ),
+    incarnation,
+    frame.ui !== undefined ? frame.revision : undefined,
+    frame.revision
   );
 }
 
@@ -192,6 +241,8 @@ export function reconcileVisibleReplySnapshot(
     ...state,
     activeDraft: undefined,
     activeDraftIncarnation: undefined,
+    activeMaxRevision: undefined,
+    activeUiRevision: undefined,
     incarnation,
     snapshotReady: true,
   };
@@ -208,6 +259,8 @@ export function reconcileVisibleReplySnapshot(
       ...ready,
       activeDraft: sameResponse ? state.activeDraft : undefined,
       activeDraftIncarnation: sameResponse ? state.activeDraftIncarnation : undefined,
+      activeMaxRevision: sameResponse ? state.activeMaxRevision : undefined,
+      activeUiRevision: sameResponse ? state.activeUiRevision : undefined,
     },
     incarnation,
     participantDraft
@@ -307,12 +360,19 @@ function mergeCumulativeFrame(
     };
   }
 
+  if (current.text === next.text) {
+    const rev =
+      current.revision !== undefined && next.revision !== undefined
+        ? Math.max(current.revision, next.revision)
+        : (next.revision ?? current.revision);
+    return { revision: rev, text: current.text };
+  }
   if (next.text.startsWith(current.text)) {
     return { revision: next.revision, text: next.text };
   }
   if (current.text.startsWith(next.text)) {
     return {
-      revision: current.text === next.text ? next.revision : undefined,
+      revision: current.revision,
       text: current.text,
     };
   }
@@ -321,7 +381,7 @@ function mergeCumulativeFrame(
   // retaining the visible prefix avoids both regression and a full repaint.
   // The full-prefix scan is only the recovery path for a revision gap or a
   // legacy frame; continuous revision+delta frames stay O(delta).
-  return { revision: undefined, text: current.text };
+  return { revision: current.revision, text: current.text };
 }
 
 function toDraft(
@@ -329,7 +389,8 @@ function toDraft(
   text: string,
   status: ChatAssistantDraft["status"],
   revision: number | undefined,
-  threadRootMessageId: string | undefined
+  threadRootMessageId: string | undefined,
+  ui?: unknown
 ): ChatAssistantDraft {
   return {
     conversationId: frame.conversationId,
@@ -340,22 +401,41 @@ function toDraft(
     status,
     text,
     ...(threadRootMessageId ? { threadRootMessageId } : {}),
+    ...(ui !== undefined ? { ui } : {}),
   };
 }
 
 function changed(
   state: VisibleReplyPresentationState,
   activeDraft: ChatAssistantDraft,
-  incarnation: number
+  incarnation: number,
+  activeUiRevision: number | undefined,
+  activeMaxRevision: number | undefined
 ): VisibleReplyDraftReduction {
   return {
-    presentation: { ...state, activeDraft, activeDraftIncarnation: incarnation },
+    presentation: {
+      ...state,
+      activeDraft,
+      activeDraftIncarnation: incarnation,
+      activeMaxRevision,
+      activeUiRevision,
+    },
     restartStream: false,
   };
 }
 
 function unchanged(state: VisibleReplyPresentationState): VisibleReplyDraftReduction {
   return { presentation: state, restartStream: false };
+}
+
+function sameUiValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  try {
+    return JSON.stringify(left) === JSON.stringify(right);
+  } catch {
+    return false;
+  }
 }
 
 function sameDraft(left: ChatAssistantDraft, right: ChatAssistantDraft) {
@@ -367,6 +447,7 @@ function sameDraft(left: ChatAssistantDraft, right: ChatAssistantDraft) {
     left.status === right.status &&
     left.text === right.text &&
     left.threadRootMessageId === right.threadRootMessageId &&
+    sameUiValue(left.ui, right.ui) &&
     sameOrderedIds(left.sourceMessageIds, right.sourceMessageIds)
   );
 }

@@ -526,7 +526,7 @@ fn nt_load_due_meeting(r : Run, id : String, url : String) -> Unit {
     html_link: "",
     source_toolkit: "googlecalendar",
     bot_eligible: true,
-    attendee_count: 0,
+    attendee_count: 0, attendees: [],
   }
   r.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{
     calendar_connected: true,
@@ -546,7 +546,7 @@ test "personal meeting bot enforces pref+workspace gating, normalizes provisioni
   let n = m.clock.get()
   let url = "https://meet.google.com/abc-defg-hij"
   let prefix = "/v1/comma/groups/g_demo/personal-meetings"
-  let event = comma_app_state::UpcomingMeetingItem::{ id: "ev", occurrence_key: "ev:one", title: "Review", start_ms: n + 60000L, end_ms: n + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let event = comma_app_state::UpcomingMeetingItem::{ id: "ev", occurrence_key: "ev:one", title: "Review", start_ms: n + 60000L, end_ms: n + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] }
   m.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [event], loading: false, error: false }))
   t.run_shown(300.0)
   debug_assert(t.query(view::Role::Button, label=comma_app::msg("upcoming_meeting_send_bot")).is_some(), "Send bot shown by default on personal workspace")
@@ -595,7 +595,7 @@ test "personal meeting bot enforces pref+workspace gating, normalizes provisioni
   let (t2, _) = nt_window(r2)
   hold2.on = true
   let n2 = m2.clock.get()
-  let event2 = comma_app_state::UpcomingMeetingItem::{ id: "ev2", occurrence_key: "ev2:one", title: "Review 2", start_ms: n2 + 60000L, end_ms: n2 + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let event2 = comma_app_state::UpcomingMeetingItem::{ id: "ev2", occurrence_key: "ev2:one", title: "Review 2", start_ms: n2 + 60000L, end_ms: n2 + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] }
   m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
   m2.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [event2], loading: false, error: false }))
   t2.run_shown(300.0)
@@ -639,7 +639,7 @@ test "personal meeting bot: failed leave 503 re-enables retry, stale list GET ca
   let (t, _) = nt_window(r)
   hold.on = true
   let n = m.clock.get()
-  let ev = comma_app_state::UpcomingMeetingItem::{ id: "ev-r", occurrence_key: "ev-r:1", title: "Retry test", start_ms: n + 60000L, end_ms: n + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let ev = comma_app_state::UpcomingMeetingItem::{ id: "ev-r", occurrence_key: "ev-r:1", title: "Retry test", start_ms: n + 60000L, end_ms: n + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] }
   r.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [ev], loading: false, error: false }))
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
   let _ = r.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
@@ -667,7 +667,7 @@ test "personal meeting bot: failed leave 503 re-enables retry, stale list GET ca
   let (t2, _) = nt_window(r2)
   hold2.on = true
   let n2 = m2.clock.get()
-  let ev2 = comma_app_state::UpcomingMeetingItem::{ id: "ev-g", occurrence_key: "ev-g:1", title: "Gen test", start_ms: n2 + 60000L, end_ms: n2 + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let ev2 = comma_app_state::UpcomingMeetingItem::{ id: "ev-g", occurrence_key: "ev-g:1", title: "Gen test", start_ms: n2 + 60000L, end_ms: n2 + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] }
   r2.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [ev2], loading: false, error: false }))
   m2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
   // Keep initial GET ?limit=20 unanswered while clicking Send bot
@@ -782,7 +782,7 @@ test "personal meeting bot: recorder survives reminder unsubscribe, stale GET re
   let (t3, _) = nt_window(r3)
   hold3.on = true
   let n3 = m3.clock.get()
-  let ev3 = comma_app_state::UpcomingMeetingItem::{ id: "ev-l", occurrence_key: "ev-l:1", title: "Leave race", start_ms: n3 + 60000L, end_ms: n3 + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let ev3 = comma_app_state::UpcomingMeetingItem::{ id: "ev-l", occurrence_key: "ev-l:1", title: "Leave race", start_ms: n3 + 60000L, end_ms: n3 + 3600000L, meeting_url: url, meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] }
   r3.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [ev3], loading: false, error: false }))
   m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
   let _ = r3.app.host.respond("GET", prefix + "/settings", 200, "{\"enabled\":true,\"revision\":1}")
@@ -1122,7 +1122,7 @@ test "local recording warning yields started meetings to upcoming reminder B, Jo
     html_link: "",
     source_toolkit: "googlecalendar",
     bot_eligible: true,
-    attendee_count: 0,
+    attendee_count: 0, attendees: [],
   }
   let ev_b = comma_app_state::UpcomingMeetingItem::{
     id: "ev-b",
@@ -1135,7 +1135,7 @@ test "local recording warning yields started meetings to upcoming reminder B, Jo
     html_link: "",
     source_toolkit: "googlecalendar",
     bot_eligible: true,
-    attendee_count: 0,
+    attendee_count: 0, attendees: [],
   }
   r.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{
     calendar_connected: true,
@@ -1164,7 +1164,7 @@ test "local recording warning yields started meetings to upcoming reminder B, Jo
   debug_assert(t.query(view::Role::Region, label="Meeting B").is_some(), "upcoming Meeting B becomes primary reminder card during warning")
 
   // Clicking Join on primary card opens Meeting B's URL (not Meeting A's)
-  t.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_join_google_meet"))
+  t.click(view::Role::Button, label=comma_app::msg("upcoming_meeting_join_google_meet"), within=t.get(view::Role::Region, label="Meeting B"))
   r.b.sync()
   t.run_shown(100.0)
   debug_assert(r.opened.length() == 1 && r.opened[0] == url_b, "Join during warning opens Meeting B URL, got len=\{r.opened.length()} first=\{if r.opened.length() > 0 { r.opened[0] } else { "" }}")
@@ -1214,7 +1214,7 @@ test "meetingHideRecorder still surfaces in-app Open Settings and Stop when susp
     html_link: "",
     source_toolkit: "googlecalendar",
     bot_eligible: true,
-    attendee_count: 0,
+    attendee_count: 0, attendees: [],
   }
   r.b.act(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{
     calendar_connected: true,

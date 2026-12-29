@@ -34,6 +34,7 @@ fn main() -> Int {
   if mono != "" {
     let _ = ui::face_add(hostapi::face_code, mono, weight=0)
   }
+  let _ = comma_ui::apply_default_cjk_face()
   // (a dialog's panel and a toast fade in over the page's words as Comma's do (dialog-enter, toast-enter): those
   // pairs are the motion itself, and the command palette's list and preview fading in over Home's deck add theirs; the
   // pictures are taken once it has settled)
@@ -124,7 +125,6 @@ fn main() -> Int {
   failed += passage_shots(dir, wanted)
   failed += point_ask_morph_shots(dir, wanted)
   failed += tray_chat_shots(dir, wanted)
-  failed += home_reel_step_shots(dir, wanted)
   failed += home_card_shots(dir, wanted)
   failed += chat_file_shots(dir, wanted)
   failed += notebook_shots(dir, wanted)
@@ -132,6 +132,7 @@ fn main() -> Int {
   failed += quick_cua_shots(dir, wanted)
   failed += wave_c_shots(dir, wanted)
   failed += reply_thread_shots(dir, wanted)
+  failed += media_placeholder_shots(dir, wanted)
   failed += call_captions_shots(dir, wanted)
   failed += chat_lists_shots(dir, wanted)
   failed += filter_submenus_shots(dir, wanted)
@@ -144,6 +145,8 @@ fn main() -> Int {
   failed += component_state_matrix_shots(dir, wanted)
   failed += whiteboard_shots(dir, wanted)
   failed += shell_split_shots(dir, wanted)
+  failed += space_theme_shots(dir, wanted)
+  failed += home_spaces_shots(dir, wanted)
   let pages = shot_pages()
   // (two pictures on one page number would render as one another: refused before any is drawn)
   let fault = match shot_pages_fault(pages) {

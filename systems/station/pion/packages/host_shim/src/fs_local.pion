@@ -1,0 +1,754 @@
+// The station's `fs.*`, `text.*` and `proc.run` ops answered here in Pion (`station_fs_ops`) rather than by the
+// shell, once a `World` is set for them (`set_world`, `with_fs_workers`; without one they go to the shell, which
+// answers them as a stand-in shell does or refuses them): `shell_sync` and `shell_call_blocking` on the caller's
+// thread, `shell_call` on a pool of worker threads (`with_fs_workers`, else on the caller's), so a big file or a slow
+// program never holds the thread that asked.
+// Each shell's run is an `Epoch`: an op is taken under one (never while a stop drains), counted there, and its
+// native calls (zstd, the echo below) reach that run's shell only while the epoch's gate is open. An answer made here
+// is kept by its run and id, and the shell is asked an op it has not (`__local_fs__:<run>`) under the same id: its
+// refusal comes back through the shell's own completion path, on the lane that id belongs to, and wakes whoever
+// waits there; `wait` / `wait_side` hand the answer of that run and id in its place, once, pass every other
+// completion untouched, and drop an echo of a run that ended. A stop, or a start that replaces the shell, is one at a
+// time (`LIFE`, `quiesce_local`): no op taken, the run's ops settled, its text readers let go, its gate closed once
+// its native calls are back; the shell is stopped or started with that closed epoch still current, and only then
+// `resume_local` begins the next. A call asked without waiting while it stops is refused with no echo (nothing comes
+// for it); a client's own call (`ShellClient`) goes by `shell_call_blocking` and is answered as stopped at once.
+
+import "station_fs_ops"
+
+let LOCAL_ECHO : String = "__local_fs__:"
+
+let WORLD : Mutex[Option[World]] = Mutex::new(None)
+
+/// An epoch's gate: closed once its shell is about to stop; its native calls (zstd, an echo's `sth_shell_call`)
+/// under way.
+struct Gate {
+  mut closed : Bool
+  mut native_active : Int
+}
+
+/// An epoch's ops taken and not yet settled, and whether a stop drains them.
+struct Work {
+  mut busy : Int
+  mut draining : Bool
+  mut told : Bool
+}
+
+/// One run of the shell.
+struct Epoch {
+  run : Int
+  gate : Mutex[Gate]
+  /// Told as its last native call returns once the gate closed.
+  native_zero : Channel[Int]
+  work : Mutex[Work]
+  /// Told once as its last op settles while a stop drains it.
+  settled : Channel[Int]
+}
+
+fn new_epoch(run : Int) -> Epoch {
+  Epoch::{
+    run,
+    gate: Mutex::new(Gate::{ closed: false, native_active: 0 }),
+    native_zero: Channel::new(4),
+    work: Mutex::new(Work::{ busy: 0, draining: false, told: false }),
+    settled: Channel::new(4),
+  }
+}
+
+/// The epoch ops are taken under, and whether a stop is under way (none taken then).
+struct Taking {
+  mut epoch : Epoch
+  mut draining : Bool
+}
+
+let TAKING : Mutex[Taking] = Mutex::new(Taking::{ epoch: new_epoch(0), draining: false })
+
+/// Answers made here, by `<run>:<id>`: (error, json).
+let LOCAL_DONE : Mutex[Map[String, (String, String)]] = Mutex::new(Map::new())
+
+/// Stops and replacing starts, one at a time.
+let LIFE : Mutex[Int] = Mutex::new(0)
+
+/// How long a stop waits for the ops under way before going on without them (their answers dropped, their native
+/// calls refused at the closed gate): fail open. Native calls under way are waited for whole: each is short.
+let QUIESCE_MOST_MS : Int64 = 30000L
+
+struct FsTask {
+  id : Int64
+  epoch : Epoch
+  op : String
+  json : String
+  bytes : Option[ImmBytes]
+}
+
+let POOL : Mutex[Option[Channel[Option[FsTask]]]] = Mutex::new(None)
+
+let FS_WORKERS : Int = 8
+
+/// The `World` the ops use; every program that starts the shell sets it first (or runs in `with_fs_workers`).
+pub fn set_world(w : World) -> Unit {
+  WORLD.set(Some(w))
+}
+
+pub fn world() -> Option[World] {
+  WORLD.with_lock(fn(v : Option[World]) -> Option[World] { v })
+}
+
+fn is_local(op : String) -> Bool {
+  station_fs_ops::is_op(op) && world().is_some()
+}
+
+fn current_epoch() -> Epoch {
+  TAKING.with_lock(fn(t : Taking) -> Epoch { t.epoch })
+}
+
+fn current_run() -> Int {
+  TAKING.with_lock(fn(t : Taking) -> Int { t.epoch.run })
+}
+
+/// One op taken under the epoch it runs in; none while a stop drains.
+fn take_local() -> Option[Epoch] {
+  TAKING.with_lock(fn(t : Taking) -> Option[Epoch] {
+    if t.draining {
+      return None
+    }
+    t.epoch.work.with_lock(fn(k : Work) -> Unit { k.busy = k.busy + 1 })
+    Some(t.epoch)
+  })
+}
+
+/// Whether `op` is one of the station's own ops answered here (`station_fs_ops`, with a `World` set).
+pub fn is_local_op(op : String) -> Bool {
+  is_local(op)
+}
+
+fn settle_local(ep : Epoch) -> Unit {
+  let tell = ep.work.with_lock(fn(k : Work) -> Bool {
+    k.busy = k.busy - 1
+    if k.draining && k.busy == 0 && !k.told {
+      k.told = true
+      return true
+    }
+    false
+  })
+  if tell {
+    ep.settled.send(0)
+  }
+}
+
+/// `f` run as a native call of `ep`'s shell: none once its gate closed.
+fn native[T](ep : Epoch, f : () -> T) -> Option[T] {
+  let open = ep.gate.with_lock(fn(g : Gate) -> Bool {
+    if g.closed {
+      return false
+    }
+    g.native_active = g.native_active + 1
+    true
+  })
+  if !open {
+    return None
+  }
+  let out = f()
+  let tell = ep.gate.with_lock(fn(g : Gate) -> Bool {
+    g.native_active = g.native_active - 1
+    g.closed && g.native_active == 0
+  })
+  if tell {
+    ep.native_zero.send(0)
+  }
+  Some(out)
+}
+
+/// Begins a stop or a replacing start, holding `LIFE` until `resume_local`: 1. no op taken; 2. the epoch's ops under
+/// way settled (at most `QUIESCE_MOST_MS`); 3. its text readers let go (its zstd still reaching its shell); 4. its
+/// gate closed and its native calls under way back; 5. its answers let go. The shell is then stopped or started with
+/// the closed epoch still the current one (nothing reaches a shell meanwhile), and `resume_local` begins the next.
+fn quiesce_local() -> Unit {
+  let _ = LIFE.lock()
+  let old = TAKING.with_lock(fn(t : Taking) -> Epoch {
+    t.draining = true
+    t.epoch
+  })
+  let busy = old.work.with_lock(fn(k : Work) -> Int {
+    k.draining = true
+    k.busy
+  })
+  let started = unsafe { sth_now_ms() }
+  if busy > 0 {
+    while old.work.with_lock(fn(k : Work) -> Int { k.busy }) > 0 {
+      let left = QUIESCE_MOST_MS - (unsafe { sth_now_ms() } - started)
+      if left <= 0L {
+        break
+      }
+      let _ = old.settled.recv_timeout(if left > 1000L { 1000L } else { left })
+    }
+  }
+  match world() {
+    Some(w) => station_fs_ops::close_all_texts(w, codec(old))
+    None => ()
+  }
+  close_gate(old)
+  LOCAL_DONE.with_lock(fn(m : Map[String, (String, String)]) -> Unit { m.clear() })
+}
+
+/// `ep`'s gate closed, once its native calls under way are back (each is short: waited for whole).
+fn close_gate(ep : Epoch) -> Unit {
+  let active = ep.gate.with_lock(fn(g : Gate) -> Int {
+    g.closed = true
+    g.native_active
+  })
+  if active > 0 {
+    while ep.gate.with_lock(fn(g : Gate) -> Int { g.native_active }) > 0 {
+      let _ = ep.native_zero.recv_timeout(100L)
+    }
+  }
+}
+
+/// After the shell was stopped or started: the next run begins and ops are taken again.
+fn resume_local() -> Unit {
+  TAKING.with_lock(fn(t : Taking) -> Unit {
+    t.epoch = new_epoch(t.epoch.run + 1)
+    t.draining = false
+  })
+  LIFE.unlock()
+}
+
+/// A zstd call of `epoch`'s shell, refused once its gate closed (never one of a shell that took its place).
+fn zstd_call(epoch : Epoch, op : String, json : String, input : Option[Bytes]) -> Result[ShellDone, String] {
+  let d = match native(epoch, fn() -> ShellDone { shell_call_blocking(op, json, input) }) {
+    Some(d) => d
+    None => return Err(station_fs_ops::STOPPED)
+  }
+  if d.error.length() > 0 {
+    return Err(d.error)
+  }
+  Ok(d)
+}
+
+fn zstd_bytes(epoch : Epoch, op : String, json : String, input : Bytes) -> Result[Bytes, String] {
+  let d = zstd_call(epoch, op, json, Some(input))?
+  Ok(d.bytes.unwrap_or(Bytes::new(0)))
+}
+
+fn zstd_unpack_local_with(
+  input : Bytes,
+  max_bytes : Int64,
+  open : (Epoch) -> Result[Int64, String],
+  push : (Epoch, String, Bytes) -> Result[(String, Bytes), String],
+  close : (Epoch, Int64) -> Unit,
+) -> Option[Result[Bytes, String]] {
+  if world().is_none() || max_bytes <= 0L {
+    return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return None
+  }
+  if input.length() == 0 {
+    settle_local(epoch)
+    return Some(Err("empty zstd input"))
+  }
+  let res = match open(epoch) {
+    Err(e) => Err(e)
+    Ok(id) => {
+      let out = match push(epoch, "{\"id\":" + id.to_string() + ",\"most\":" + max_bytes.to_string() + "}", input) {
+        Err(e) => Err(e)
+        Ok((json, bytes)) => {
+          let whole = match base_codec::json_parse(json) {
+            base_codec::JsonParseResult::Ok(j) =>
+            match base_codec::json_get(j, "whole") {
+              Some(base_codec::Json::Bool(b)) => b
+              _ => false
+            }
+            base_codec::JsonParseResult::Err(_) => false
+          }
+          if whole { Ok(bytes) } else { Err("truncated zstd frame") }
+        }
+      }
+      close(epoch, id)
+      out
+    }
+  }
+  settle_local(epoch)
+  Some(res)
+}
+
+/// Unpack zstd bytes in-process via a pooled streaming decoder under the current epoch gate, capped at `max_bytes`.
+/// Returns `None` when `world()` is unset, `max_bytes <= 0`, or the shell epoch is draining.
+pub fn zstd_unpack_local(input : Bytes, max_bytes : Int64) -> Option[Result[Bytes, String]] {
+  zstd_unpack_local_with(
+    input,
+    max_bytes,
+    fn(epoch : Epoch) -> Result[Int64, String] { id_in(zstd_call(epoch, "zstd.open", "{}", None)?.json) },
+    fn(epoch : Epoch, json : String, raw : Bytes) -> Result[(String, Bytes), String] {
+      let d = zstd_call(epoch, "zstd.push", json, Some(raw))?
+      Ok((d.json, d.bytes.unwrap_or(Bytes::new(0))))
+    },
+    fn(epoch : Epoch, id : Int64) -> Unit {
+      let _ = zstd_call(epoch, "zstd.close", "{\"id\":" + id.to_string() + "}", None)
+    },
+  )
+}
+
+fn id_in(json : String) -> Result[Int64, String] {
+  match base_codec::json_parse(json) {
+    base_codec::JsonParseResult::Ok(j) =>
+    match base_codec::json_get(j, "id") {
+      Some(base_codec::Json::Num(n, _)) => Ok(n.to_int64())
+      _ => Err("the shell answered no id")
+    }
+    base_codec::JsonParseResult::Err(e) => Err(e)
+  }
+}
+
+/// The shell's zstd for the ops of `epoch`.
+fn codec(epoch : Epoch) -> station_fs_ops::Codec {
+  station_fs_ops::Codec::{
+    // One frame at level 3 made as a streaming encoder makes it with the size unknown (Rust `zstd::encode_all`, the
+    // window level 3 has then), so a file written here is the bytes the shell wrote.
+    compress: fn(input : Bytes) -> Result[Bytes, String] {
+      let d = zstd_call(epoch, "zstd.stream", "{\"level\":3,\"window\":21}", None)?
+      let id = id_in(d.json)?
+      let out = zstd_bytes(epoch, "zstd.push", "{\"id\":" + id.to_string() + ",\"finish\":true}", input)
+      let _ = zstd_call(epoch, "zstd.close", "{\"id\":" + id.to_string() + "}", None)
+      out
+    },
+    unpack: fn(input : Bytes) -> Result[Bytes, String] { zstd_bytes(epoch, "zstd.unpack", "{\"most\":9223372036854775806}", input) },
+    open: fn() -> Result[Int64, String] { id_in(zstd_call(epoch, "zstd.open", "{}", None)?.json) },
+    // What the next piece holds, `TEXT_PART` at most a call (`more`: there is more of it, asked with an empty piece).
+    push: fn(id : Int64, input : ImmBytes) -> Result[(ImmBytes, Bool), String] {
+      let d = zstd_call(epoch, "zstd.push", "{\"id\":" + id.to_string() + ",\"chunk\":" + station_fs_ops::TEXT_PART.to_string() + "}", Some(input.to_bytes()))?
+      let more = match base_codec::json_parse(d.json) {
+        base_codec::JsonParseResult::Ok(j) =>
+        match base_codec::json_get(j, "more") {
+          Some(base_codec::Json::Bool(b)) => b
+          _ => false
+        }
+        base_codec::JsonParseResult::Err(_) => false
+      }
+      let out = match d.bytes {
+        Some(b) => b.take_imm()
+        None => ImmBytes::new()
+      }
+      Ok((out, more))
+    },
+    close: fn(id : Int64) -> Unit {
+      let _ = zstd_call(epoch, "zstd.close", "{\"id\":" + id.to_string() + "}", None)
+    },
+    alive: fn() -> Bool { TAKING.with_lock(fn(t : Taking) -> Bool { !t.draining && t.epoch.run == epoch.run }) },
+  }
+}
+
+/// (error, json) of an op taken already, as a shell's completion carries them.
+fn answer_of(epoch : Epoch, op : String, json : String, bytes : Option[Bytes], stopped : () -> Bool = fn() -> Bool { false }) -> (String, String) {
+  let r = match world() {
+    Some(w) =>
+    match station_fs_ops::parse_args(json) {
+      Ok(a) => station_fs_ops::run(w, codec(epoch), op, a, bytes, stopped=stopped)
+      Err(e) => Err(e)
+    }
+    None => Err(op + " needs host_shim::set_world")
+  }
+  match r {
+    Ok(v) => ("", station_fs_ops::stringify(v))
+    Err(e) => (if e.length() == 0 { "failed" } else { e }, "")
+  }
+}
+
+fn run_local(op : String, json : String, bytes : Option[Bytes], stopped : () -> Bool = fn() -> Bool { false }) -> (String, String) {
+  match take_local() {
+    None => (station_fs_ops::STOPPED, "")
+    Some(epoch) => {
+      let out = answer_of(epoch, op, json, bytes, stopped)
+      settle_local(epoch)
+      out
+    }
+  }
+}
+
+fn sync_local(op : String, json : String, stopped : () -> Bool) -> String {
+  let (error, answer) = run_local(op, json, None, stopped=stopped)
+  if error.length() > 0 {
+    return station_fs_ops::envelope(Err(error))
+  }
+  "{\"value\":" + answer + "}"
+}
+
+let LOCAL_TEXT_OPS : AtomicInt = AtomicInt::new(0)
+
+/// Total in-process `text_open_local` / `text_next_local` / `text_close_local` calls that entered `station_fs_ops`.
+pub fn local_text_ops_count() -> Int {
+  LOCAL_TEXT_OPS.load()
+}
+
+/// Read-only in-process check of whether reader `id` ended cleanly at EOF without swallowed errors.
+/// Returns `None` when `world()` is unset, draining, closed, or failed; does not increment `LOCAL_TEXT_OPS`.
+pub fn text_clean_eof_kind_local(id : Int64) -> Option[Bool] {
+  if world().is_none() {
+    return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return None
+  }
+  let res = station_fs_ops::text_clean_eof_kind(id)
+  settle_local(epoch)
+  res
+}
+
+/// Read-only in-process check of whether reader `id` replaced any ill-formed UTF-8 bytes with U+FFFD.
+/// Returns `None` when `world()` is unset, draining, or the reader is missing/removed; does not increment `LOCAL_TEXT_OPS`.
+pub fn text_had_invalid_utf8_local(id : Int64) -> Option[Bool] {
+  if world().is_none() {
+    return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return None
+  }
+  let res = station_fs_ops::text_had_invalid_utf8(id)
+  settle_local(epoch)
+  res
+}
+
+/// `station_fs_ops::text_handle_stamp` of reader `id`, as `text_stat_stamp_local` gives a path's. `None` when `world()` is
+/// unset or draining too; does not increment `LOCAL_TEXT_OPS`.
+pub fn text_handle_stamp_local(id : Int64) -> Option[(Bool, Int64, Int64, Int64, Int, Int64, Int)] {
+  let w = world()?
+  let epoch = take_local()?
+  let stamp = station_fs_ops::text_handle_stamp(w, id)
+  settle_local(epoch)
+  let st = stamp?
+  Some((st.is_zst, st.size, st.ino, st.mtime_ms, st.mtime_nsec, st.ctime_ms, st.ctime_nsec))
+}
+
+/// Stat a transcript path (or `.zst` fallback) directly in-process when a `World` is set and not draining.
+/// Returns `None` when `world()` is unset or draining (fail-open; `text_open_local` handles `STOPPED`/fallback).
+pub fn text_stat_local(path : String) -> Option[Option[station_fs_ops::TextFileStamp]] {
+  let w = match world() {
+    Some(v) => v
+    None => return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return None
+  }
+  let stamp = station_fs_ops::text_stat(w, path)
+  settle_local(epoch)
+  Some(stamp)
+}
+
+/// Tuple projection of `text_stat_local` so callers without a direct `station_fs_ops` dependency stay lean:
+/// `(is_zst, size, ino, mtime_ms, mtime_nsec, ctime_ms, ctime_nsec)`.
+pub fn text_stat_stamp_local(path : String) -> Option[Option[(Bool, Int64, Int64, Int64, Int, Int64, Int)]] {
+  match text_stat_local(path) {
+    None => None
+    Some(None) => Some(None)
+    Some(Some(st)) => Some(Some((st.is_zst, st.size, st.ino, st.mtime_ms, st.mtime_nsec, st.ctime_ms, st.ctime_nsec)))
+  }
+}
+
+fn text_open_local_with(
+  path : String,
+  lines : Bool,
+  make_codec : (Epoch) -> station_fs_ops::Codec,
+) -> Option[Result[Option[Int64], String]] {
+  let w = match world() {
+    Some(v) => v
+    None => return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return Some(Err(station_fs_ops::STOPPED))
+  }
+  let _ = LOCAL_TEXT_OPS.fetch_add(1)
+  let res = station_fs_ops::text_open(w, make_codec(epoch), path, lines)
+  settle_local(epoch)
+  Some(res)
+}
+
+fn text_next_local_with(
+  id : Int64,
+  make_codec : (Epoch) -> station_fs_ops::Codec,
+) -> Option[Result[Option[String], String]] {
+  let w = match world() {
+    Some(v) => v
+    None => return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return Some(Err(station_fs_ops::STOPPED))
+  }
+  let _ = LOCAL_TEXT_OPS.fetch_add(1)
+  let res = station_fs_ops::text_next(w, make_codec(epoch), id)
+  settle_local(epoch)
+  Some(res)
+}
+
+fn text_close_local_with(id : Int64, make_codec : (Epoch) -> station_fs_ops::Codec) -> Bool {
+  let w = match world() {
+    Some(v) => v
+    None => return false
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return true
+  }
+  let _ = LOCAL_TEXT_OPS.fetch_add(1)
+  station_fs_ops::text_close(w, make_codec(epoch), id)
+  settle_local(epoch)
+  true
+}
+
+/// Open a transcript reader directly in-process when a `World` is set, bypassing JSON serialization round-trips.
+/// Returns `None` when `world()` is unset so callers fall back to `shell_sync_json("text.open", ...)`.
+pub fn text_open_local(path : String, lines : Bool) -> Option[Result[Option[Int64], String]] {
+  text_open_local_with(path, lines, codec)
+}
+
+/// Read the next chunk from an in-process transcript reader when a `World` is set.
+/// Returns `None` when `world()` is unset so callers fall back to `shell_sync_json("text.next", ...)`.
+pub fn text_next_local(id : Int64) -> Option[Result[Option[String], String]] {
+  text_next_local_with(id, codec)
+}
+
+/// Close an in-process transcript reader when a `World` is set.
+/// Returns `false` when `world()` is unset so callers fall back to `shell_sync_json("text.close", ...)`.
+/// While draining, `quiesce_local` releases every reader via `close_all_texts`, so returning `true` avoids blocking or leaking.
+pub fn text_close_local(id : Int64) -> Bool {
+  text_close_local_with(id, codec)
+}
+
+/// In-process `fs.stat` when a `World` is set (`None` when unset; `Some(Err(STOPPED))` when draining).
+pub fn fs_stat_local(path : String, follow : Bool = true, tell : Bool = false) -> Option[Result[Option[String], String]] {
+  let w = match world() {
+    Some(v) => v
+    None => return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return Some(Err(station_fs_ops::STOPPED))
+  }
+  let res = station_fs_ops::stat_kind(w, path, follow, tell)
+  settle_local(epoch)
+  Some(res)
+}
+
+/// In-process `fs.readdir` (names only) when a `World` is set (`None` when unset; `Some(Err(STOPPED))` when draining).
+pub fn fs_readdir_local(path : String, tell : Bool = false) -> Option[Result[Option[Array[String]], String]] {
+  let w = match world() {
+    Some(v) => v
+    None => return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return Some(Err(station_fs_ops::STOPPED))
+  }
+  let res = station_fs_ops::readdir_names(w, path, station_fs_ops::sort_readdir_default(), tell)
+  settle_local(epoch)
+  Some(res)
+}
+
+/// In-process `fs.readdir` with entry kinds (`types: true`) when a `World` is set (`None` when unset; `Some(Err(STOPPED))` when draining).
+pub fn fs_readdir_typed_local(path : String, tell : Bool = false) -> Option[Result[Option[Array[(String, String)]], String]] {
+  let w = match world() {
+    Some(v) => v
+    None => return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return Some(Err(station_fs_ops::STOPPED))
+  }
+  let res = station_fs_ops::readdir_typed(w, path, station_fs_ops::sort_readdir_default(), tell)
+  settle_local(epoch)
+  Some(res)
+}
+
+/// In-process `fs.realpath` when a `World` is set (`None` when unset; `Some(Err(STOPPED))` when draining).
+pub fn fs_realpath_local(path : String, tell : Bool = false) -> Option[Result[Option[String], String]] {
+  let w = match world() {
+    Some(v) => v
+    None => return None
+  }
+  let epoch = match take_local() {
+    Some(ep) => ep
+    None => return Some(Err(station_fs_ops::STOPPED))
+  }
+  let res = station_fs_ops::realpath_str(w, path, tell)
+  settle_local(epoch)
+  Some(res)
+}
+
+fn echo(id : Int64, run : Int) -> Unit {
+  let op = LOCAL_ECHO + run.to_string()
+  // Rust requires a non-null JSON pointer even for a zero-length slice.
+  let ptr = unsafe { op.as_cstr() }
+  unsafe { sth_shell_call(id, ptr, ptr, 0L, ptr, 0L, 0) }
+  let _ = op.length()
+}
+
+fn key_of(run : Int, id : Int64) -> String {
+  run.to_string() + ":" + id.to_string()
+}
+
+/// An answer kept for `id` of `ep`'s run, and that run's shell asked under it so the answer's lane wakes; nothing
+/// for a run that ended (its gate closed), nor kept where no shell runs (the echo then comes back as the shell's own
+/// `no shell`, as any call does).
+fn done_local(id : Int64, ep : Epoch, error : String, json : String) -> Unit {
+  let _ = native(ep, fn() -> Unit {
+    let kept = unsafe { sth_shell_active() } != 0 && LOCAL_DONE.with_lock(fn(m : Map[String, (String, String)]) -> Bool {
+      if current_run() != ep.run {
+        return false
+      }
+      m.set(key_of(ep.run, id), (error, json))
+      true
+    })
+    if kept || (unsafe { sth_shell_active() }) == 0 {
+      echo(id, ep.run)
+    }
+  })
+}
+
+/// An op asked without waiting: answered here under the run it is taken in; where no shell runs, the shell's own
+/// `no shell` as for any call; refused while the shell stops (nothing comes for it, as for any call a stopping shell
+/// drops).
+fn call_local(id : Int64, op : String, json : String, bytes : Option[Bytes]) -> Unit {
+  if (unsafe { sth_shell_active() }) == 0 {
+    native_call(id, op, json, bytes)
+    return
+  }
+  let epoch = match take_local() {
+    Some(e) => e
+    None => return
+  }
+  let pool = POOL.with_lock(fn(v : Option[Channel[Option[FsTask]]]) -> Option[Channel[Option[FsTask]]] { v })
+  match pool {
+    Some(ch) => {
+      let held : Option[ImmBytes] = match bytes {
+        Some(b) => Some(b.to_imm())
+        None => None
+      }
+      let _ = ch.send(Some(FsTask::{ id, epoch, op, json, bytes: held }))
+    }
+    None => {
+      let (error, answer) = answer_of(epoch, op, json, bytes)
+      done_local(id, epoch, error, answer)
+      settle_local(epoch)
+    }
+  }
+}
+
+/// The run an echo names, none for any other completion.
+fn echo_run(error : String) -> Option[Int] {
+  let prefix = "no operation " + LOCAL_ECHO
+  if !error.starts_with(prefix) {
+    return None
+  }
+  let b = error.to_bytes().slice(prefix.length(), error.length())
+  let neg = b.length() > 0 && b[0].to_int() == 45
+  let mut v = 0
+  for i in (if neg { 1 } else { 0 })..<b.length() {
+    let c = b[i].to_int()
+    if c < 48 || c > 57 {
+      return Some(-1)
+    }
+    v = v * 10 + (c - 48)
+  }
+  Some(if neg { -v } else { v })
+}
+
+/// What a waiter is handed for a completion: itself; for an echo of the current run, the answer kept for its id
+/// (refused as stopped where none is); nothing for an echo of a run that ended, which the waiter passes over.
+fn local_or(e : Option[HostEvent]) -> (Bool, Option[HostEvent]) {
+  match e {
+    Some(HostEvent::ShellDone(d)) =>
+    match echo_run(d.error) {
+      None => (true, e)
+      Some(echo) => {
+        if echo != current_run() {
+          return (false, None)
+        }
+        let k = key_of(echo, d.id)
+        let kept = LOCAL_DONE.with_lock(fn(m : Map[String, (String, String)]) -> Option[(String, String)] {
+          let v = m.get(k)
+          if v.is_some() {
+            let _ = m.remove(k)
+          }
+          v
+        })
+        match kept {
+          Some((error, json)) => (true, Some(HostEvent::ShellDone(ShellDone::{ id: d.id, error, json, bytes: None })))
+          None => (true, Some(HostEvent::ShellDone(ShellDone::{ id: d.id, error: station_fs_ops::STOPPED, json: "", bytes: None })))
+        }
+      }
+    }
+    _ => (true, e)
+  }
+}
+
+/// The next event of a lane (`side`: the side lane's), waiting `ms` at most in all (-1: until one comes or the shell
+/// stops), an echo of a run that ended passed over (with `ms` 0, none then).
+fn next_event(side : Bool, ms : Int64) -> Option[HostEvent] {
+  let until = if ms < 0L { -1L } else { unsafe { sth_now_ms() } + ms }
+  while true {
+    let left = if ms < 0L {
+      -1L
+    } else {
+      let l = until - unsafe { sth_now_ms() }
+      if l < 0L { 0L } else { l }
+    }
+    let out_len = unsafe { ptr_alloc(8L) }
+    unsafe { ptr_write_i64(out_len, 0L, 0L) }
+    let p = if side { unsafe { sth_wait_side(left, out_len) } } else { unsafe { sth_wait(left, out_len) } }
+    let (hand, out) = local_or(unsafe { take_event(p, out_len) })
+    if hand {
+      return out
+    }
+    if ms == 0L {
+      return None
+    }
+  }
+  None
+}
+
+fn fs_worker(ch : Channel[Option[FsTask]]) -> Unit {
+  while true {
+    match ch.recv() {
+      Some(Some(t)) => {
+        // (one of a run that ended is not done: no one waits for it any more)
+        if t.epoch.run == current_run() {
+          let bytes : Option[Bytes] = match t.bytes {
+            Some(b) => Some(b.to_bytes())
+            None => None
+          }
+          let (error, json) = answer_of(t.epoch, t.op, t.json, bytes)
+          done_local(t.id, t.epoch, error, json)
+        }
+        settle_local(t.epoch)
+      }
+      _ => break
+    }
+  }
+}
+
+/// `body` run with `w` set for the ops and `shell_call`'s ops answered on worker threads, which end once it returns.
+pub fn with_fs_workers[T](w : World, body : () -> T) -> T {
+  set_world(w)
+  let ch : Channel[Option[FsTask]] = Channel::new(65536)
+  let mut out : Option[T] = None
+  scope(w, fn(s : Scope) -> Unit {
+    for _i in 0..<FS_WORKERS {
+      spawn(s, fn() -> Unit { fs_worker(ch) })
+    }
+    POOL.set(Some(ch))
+    out = Some(body())
+    POOL.set(None)
+    for _i in 0..<FS_WORKERS {
+      ch.send(None)
+    }
+  })
+  match out {
+    Some(v) => v
+    None => abort("with_fs_workers: body gave nothing")
+  }
+}

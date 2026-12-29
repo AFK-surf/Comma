@@ -331,4 +331,54 @@ defmodule SalixStore.SlackGroupTriageTest do
     assert %{rows: [["failed", "effect_unknown"]]} =
              Repo.query!("SELECT state, error_code FROM slack_group_triage_batches")
   end
+
+  test "file_attachments preserves valid id, ignores invalid id, and stays compatible without id" do
+    msg =
+      Map.put(message("1795080030.000100"), :file_attachments, [
+        %{"id" => "F0123ABC_def-1", "name" => "shot.png", "kind" => "image"},
+        %{"id" => "bad id/with spaces", "name" => "spec.pdf", "kind" => "pdf"},
+        %{"name" => "legacy.txt", "kind" => "text"}
+      ])
+
+    assert {:ok, :appended, id} =
+             SlackGroupTriage.append_ambient_message(context(), msg, at(0))
+
+    assert {:ok, [batch]} = SlackGroupTriage.claim_due_batches("w1", 8, at(10_000))
+    assert [stored] = batch.messages_json
+
+    assert stored["file_attachments"] == [
+             %{"id" => "F0123ABC_def-1", "name" => "shot.png", "kind" => "image"},
+             %{"name" => "spec.pdf", "kind" => "pdf"},
+             %{"name" => "legacy.txt", "kind" => "text"}
+           ]
+
+    named = Map.put(stored, "sender_name", "Alice")
+
+    assert :ok =
+             SlackGroupTriage.complete_batch(
+               batch.id,
+               "w1",
+               %{
+                 state: "applied",
+                 decision_kind: "delegate",
+                 reason_code: "cmft_router",
+                 messages_json: [named]
+               },
+               at(11_000)
+             )
+
+    assert [[persisted]] =
+             Repo.query!(
+               "SELECT messages_json FROM slack_group_triage_batches WHERE id = $1",
+               [id]
+             ).rows
+
+    assert [%{"file_attachments" => persisted_files}] = persisted
+
+    assert persisted_files == [
+             %{"id" => "F0123ABC_def-1", "name" => "shot.png", "kind" => "image"},
+             %{"name" => "spec.pdf", "kind" => "pdf"},
+             %{"name" => "legacy.txt", "kind" => "text"}
+           ]
+  end
 end

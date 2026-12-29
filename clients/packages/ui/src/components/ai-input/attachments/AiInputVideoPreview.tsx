@@ -47,8 +47,10 @@ const StagedVideo = ({ name, src }: Omit<AiInputVideoPreviewVideo, "id">) => {
         }}
         onPause={controller.handlePause}
         onPlay={controller.handlePlay}
+        onPlaying={controller.handlePlaying}
         onRateChange={controller.handleRateChange}
         onTimeUpdate={controller.handleTimeUpdate}
+        onWaiting={controller.handleWaiting}
         playsInline
         preload="metadata"
         ref={controller.bindMediaElement}

@@ -22,7 +22,7 @@
 #   file's last number on Linux). Each release's code is higher than the last.
 # --version (COMMA_VERSION, default 0.1.<code>): the version people see, <major>.<minor>.<patch>[-<suffix>].
 # COMMA_FEED_BASE: the public base URL of the release feeds (src/release.pion: `<base>/comma/pion/<channel>/<platform>/
-#   release.json`); without it the build asks no feed unless told one (--update-feed, COMMA_UPDATE_FEED).
+#   latest-<platform>.json`); without it the build asks no feed unless told one (--update-feed, COMMA_UPDATE_FEED).
 # --prebuilt: a release build of comma_desktop made already (this script then builds nothing).
 # --notch-host (COMMA_NOTCH_HOST): the notch's helper made already; without it, built here
 #   (clients/apps/electron/native/macos/NotchHost, `swift build -c release`, as the Electron app's). macOS only.
@@ -123,6 +123,18 @@ case "$identity" in
   *) echo "package.sh: --identity must be own or inherit (got '$identity')" >&2; exit 2 ;;
 esac
 
+if [ -n "${COMMA_UPDATE_NEXT_PUBLIC_KEY:-}" ] && [ -z "${COMMA_UPDATE_PUBLIC_KEY:-}" ]; then
+  echo "package.sh: COMMA_UPDATE_NEXT_PUBLIC_KEY without COMMA_UPDATE_PUBLIC_KEY" >&2
+  exit 1
+fi
+# (32 bytes in canonical base64, as publish-release.mjs checks: the app takes no feed at all over one malformed key)
+for name in COMMA_UPDATE_PUBLIC_KEY COMMA_UPDATE_NEXT_PUBLIC_KEY; do
+  if [ -n "${!name:-}" ] && ! [[ "${!name}" =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]]; then
+    echo "package.sh: $name is no Ed25519 public key (32 bytes in base64)" >&2
+    exit 1
+  fi
+done
+
 here="$(cd "$(dirname "$0")/.." && pwd)"
 clients="$(cd "$here/../../.." && pwd)"
 repo="$(cd "$clients/.." && pwd)"
@@ -217,16 +229,18 @@ icons="${ICON_DIR:-$clients/apps/electron/build/icons/$channel}"
 # The build's identity (src/release.pion) into build.json $2, JSON-escaped by Node or Python, whichever is here: $1 the
 # identity the packed program said (packed_identity), never --identity's word. Also the release's PostHog project key and
 # host (COMMA_POSTHOG_KEY, COMMA_POSTHOG_HOST: "" when not given, and the app then sends no analytics; never printed)
-# and the commit it was built from (COMMA_BUILD_SHA, else GITHUB_SHA, else this checkout's HEAD; "unknown" unless 40 hex).
+# and the commit it was built from (COMMA_BUILD_SHA, else GITHUB_SHA, else this checkout's HEAD; "unknown" unless 40 hex),
+# and the public keys the update feed is signed with (COMMA_UPDATE_PUBLIC_KEY, and COMMA_UPDATE_NEXT_PUBLIC_KEY while a
+# rotation goes on: base64; none, and the build takes no feed at all).
 write_build_json() {
   local sha="${COMMA_BUILD_SHA:-${GITHUB_SHA:-}}"
   [ -n "$sha" ] || sha="$(git -C "$repo" rev-parse HEAD 2> /dev/null || true)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || sha=unknown
   if command -v node > /dev/null 2>&1; then
-    node -e 'const [v,c,ch,b,id,o,s]=process.argv.slice(1),e=process.env;require("fs").writeFileSync(o,JSON.stringify({version:v,versionCode:Number(c),channel:ch,feedBase:b,identity:id,posthogKey:e.COMMA_POSTHOG_KEY||"",posthogHost:e.COMMA_POSTHOG_HOST||"",buildSha:s},null,2)+"\n")' \
+    node -e 'const [v,c,ch,b,id,o,s]=process.argv.slice(1),e=process.env;require("fs").writeFileSync(o,JSON.stringify({version:v,versionCode:Number(c),channel:ch,feedBase:b,identity:id,posthogKey:e.COMMA_POSTHOG_KEY||"",posthogHost:e.COMMA_POSTHOG_HOST||"",buildSha:s,...(e.COMMA_UPDATE_PUBLIC_KEY?{updateKeys:{active:e.COMMA_UPDATE_PUBLIC_KEY,...(e.COMMA_UPDATE_NEXT_PUBLIC_KEY?{next:e.COMMA_UPDATE_NEXT_PUBLIC_KEY}:{})}}:{})},null,2)+"\n")' \
       "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$1" "$2" "$sha"
   else
-    python3 -c 'import json,os,sys;v,c,ch,b,id,o,s=sys.argv[1:];e=os.environ;open(o,"w").write(json.dumps({"version":v,"versionCode":int(c),"channel":ch,"feedBase":b,"identity":id,"posthogKey":e.get("COMMA_POSTHOG_KEY",""),"posthogHost":e.get("COMMA_POSTHOG_HOST",""),"buildSha":s},indent=2)+"\n")' \
+    python3 -c 'import json,os,sys;v,c,ch,b,id,o,s=sys.argv[1:];e=os.environ;open(o,"w").write(json.dumps({"version":v,"versionCode":int(c),"channel":ch,"feedBase":b,"identity":id,"posthogKey":e.get("COMMA_POSTHOG_KEY",""),"posthogHost":e.get("COMMA_POSTHOG_HOST",""),"buildSha":s,**({"updateKeys":dict([("active",e["COMMA_UPDATE_PUBLIC_KEY"])]+([("next",e["COMMA_UPDATE_NEXT_PUBLIC_KEY"])] if e.get("COMMA_UPDATE_NEXT_PUBLIC_KEY") else []))} if e.get("COMMA_UPDATE_PUBLIC_KEY") else {})},indent=2)+"\n")' \
       "$version" "$code" "$channel" "${COMMA_FEED_BASE:-}" "$1" "$2" "$sha"
   fi
 }
@@ -721,10 +735,15 @@ NODEENT
       wait "$ST_DMG"
       signed="Developer ID, notarized"
     fi
+    # Derive a deterministic per-build timestamp from --version-code (2020-01-01 00:00:00 UTC + 2 * code,
+    # matching ZIP's 2-second DOS resolution) so macOS LaunchServices always sees a distinct `.app`
+    # directory mtime after an in-place update and refreshes its cached executable inode / AMFI Launch
+    # Constraint (preventing Code 4 Launch Constraint Violation on macOS 27.3+).
+    archive_mtime=$((1577836800 + code * 2))
     # (the updater's release file: the stapled app when notarized, packed in parallel with the tar.gz archive)
-    python3 "$archive" "$app" "$zip" &
+    python3 "$archive" "$app" "$zip" --mtime "$archive_mtime" &
     PID_ZIP=$!
-    python3 "$archive" "$app" "$tgz" &
+    python3 "$archive" "$app" "$tgz" --mtime "$archive_mtime" &
     PID_TGZ=$!
     wait "$PID_ZIP"
     wait "$PID_TGZ"

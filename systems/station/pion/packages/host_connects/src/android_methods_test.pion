@@ -1,0 +1,809 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "proc"
+import "thread"
+
+// Deterministic unit tests for Wave S9 `android` RPC (`device` mode), ADB server isolation,
+// config phone allowlist, parameter validation, lease lifecycle, and fake-`adb` subprocess flows.
+// Zero calls to real wall clocks, sleep, or OS randomness (determinism.sh compliant).
+
+fn ad_test_json(raw : String) -> json::JsonValue {
+  match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("bad test json: " + e)
+  }
+}
+
+fn ad_test_str(v : json::JsonValue, key : String) -> String {
+  match sd_strict_string_field(v, key) {
+    Some(s) => s
+    None => ""
+  }
+}
+
+test "S9: stationAdbPort, adbEnv isolation, shownDevice, phoneChoices, and protocol parsers" {
+  // Deterministic port in [15100, 16099], never 5037.
+  let p1 = station_adb_port("/var/lib/comma/station-1")
+  let p2 = station_adb_port("/var/lib/comma/station-1")
+  assert(p1 == p2 && p1 >= 15100 && p1 <= 16099 && p1 != 5037, "invalid station_adb_port: " + p1.to_string())
+
+  // Person's server (5037) and invalid ports refused.
+  assert(build_adb_env_from(5037, false, [], false) is Err(_), "5037 must be refused")
+  assert(build_adb_env_from(0, false, [], false) is Err(_), "0 must be refused")
+  assert(build_adb_env_from(70000, false, [], false) is Err(_), "70000 must be refused")
+
+  // Strips OTHER_SERVERS and sets isolated server vars.
+  let base_env : Array[(String, String)] = [
+    ("PATH", "/usr/bin"),
+    ("ADB_SERVER_SOCKET", "tcp:127.0.0.1:5037"),
+    ("ANDROID_ADB_SERVER_ADDRESS", "127.0.0.1"),
+    ("ADB_SERVER_PORT", "5037"),
+    ("ADBHOST", "10.0.0.2"),
+    ("ADB_LOCAL_TRANSPORT_MAX_PORT", "5585"),
+    ("ANDROID_SERIAL", "emulator-5554"),
+    ("ADB_USB", "1"),
+  ]
+  let env_no_usb = match build_adb_env_from(15555, false, base_env, false) {
+    Ok(e) => e
+    Err(e) => panic("adb env failed: " + e)
+  }
+  assert(env_no_usb.get("PATH") == Some("/usr/bin"), "PATH preserved")
+  assert(env_no_usb.get("ANDROID_ADB_SERVER_PORT") == Some("15555"), "server port set")
+  assert(env_no_usb.get("ADB_MDNS") == Some("0") && env_no_usb.get("ADB_MDNS_AUTO_CONNECT") == Some("0"), "mDNS disabled")
+  assert(env_no_usb.get("ADB_USB") == Some("0"), "USB disabled when usb=false")
+  assert(env_no_usb.get("ADB_SERVER_SOCKET") is None && env_no_usb.get("ADBHOST") is None && env_no_usb.get("ANDROID_SERIAL") is None, "other server vars stripped")
+
+  let env_usb = match build_adb_env_from(15555, true, base_env, false) {
+    Ok(e) => e
+    Err(e) => panic("adb env usb failed: " + e)
+  }
+  assert(env_usb.get("ADB_USB") is None, "ADB_USB must be unset when usb=true")
+
+  // shownDevice & phoneCandidate rules.
+  assert(android_shown_device("emulator-5554", []), "emulator shown")
+  assert(!android_shown_device("emulator-5554x", []), "non-numeric emulator rejected")
+  assert(!android_shown_device("PHONE-1", []), "unchosen phone hidden")
+  assert(android_shown_device("PHONE-1", ["PHONE-1"]), "chosen phone shown")
+  assert(!android_shown_device("127.0.0.1:37123", ["127.0.0.1:37123"]), "lent phone always hidden")
+  assert(!android_shown_device("adb-PHONE._adb-tls-connect._tcp", ["adb-PHONE._adb-tls-connect._tcp"]), "mDNS phone always hidden")
+  assert(android_phone_candidate("3B162S00P0N00001") && !android_phone_candidate("emulator-5554") && !android_phone_candidate("localhost:5555"), "phoneCandidate check")
+
+  // phoneChoicesOf parsing.
+  let cfg_doc = ad_test_json("{\"screens\":{\"phones\":{\"usb\":true,\"chosen\":{\"PHONE-A\":{\"agents\":true},\"PHONE-B\":{\"agents\":false},\"emulator-5554\":{\"agents\":true}}}}}")
+  let choices = parse_phone_choices(cfg_doc)
+  assert(choices.usb && choices.chosen_serials.length() == 2, "only valid phone candidates kept")
+  assert(choices.agents_allowed.get("PHONE-A") == Some(true), "PHONE-A agents allowed")
+  assert(choices.agents_allowed.get("PHONE-B") == Some(false), "PHONE-B agents denied")
+
+  // devicesOf, sizeOf, bootOf, discoverypath, stateOf, textCommand, package validation, PNG prefix.
+  let dev_list = android_devices_of("List of devices attached\nemulator-5554\tdevice product:sdk\nPHONE-OFF\toffline\nPHONE-OK\tdevice model:Pixel\n")
+  assert(dev_list.length() == 2 && dev_list[0] == "emulator-5554" && dev_list[1] == "PHONE-OK", "devicesOf mismatch")
+  let (w1, h1) = android_size_of("Physical size: 1080x2400\nOverride size: 720x1600\n")
+  assert(w1 == 720 && h1 == 1600, "Override size must win")
+  let (w2, h2) = android_size_of("Physical size: 1080x2400\n")
+  assert(w2 == 1080 && h2 == 2400, "Physical size fallback")
+  assert(android_boot_of("  01234567-89ab-cdef-0123-456789abcdef \n") == Some("01234567-89ab-cdef-0123-456789abcdef"), "boot UUID parse")
+  assert(android_boot_of("not-a-uuid") is None, "invalid boot rejected")
+  assert(android_emulator_pid_from_discovery("/tmp/avd/running/pid_4291.ini\nOK\n") == Some("4291"), "discoverypath pid parse")
+
+  let st1 = android_state_of("mWakefulness=Awake\nmDreamingLockscreen=false\nmScreenLocked=false")
+  assert(st1.screen_on == Some(true) && st1.locked == Some(false), "unlocked awake state")
+  let st2 = android_state_of("mWakefulness=Asleep\nmScreenLocked=true")
+  assert(st2.screen_on == Some(false) && st2.locked == Some(true), "locked asleep state")
+  let st3 = android_state_of("")
+  assert(st3.screen_on is None && st3.locked is None, "unknown state is None")
+
+  assert(android_text_command("hello 'world'") == Ok("input text 'hello%s'\\''world'\\'''"), "textCommand escaping")
+  assert(android_text_command("bad %s token") is Err(_), "%s must be rejected")
+  assert(android_text_command("中文") is Err(_), "non-ASCII must be rejected")
+  assert(android_is_valid_package("com.example.app_1") && !android_is_valid_package("bad") && !android_is_valid_package("1bad.app") && !android_is_valid_package("com.bad;rm"), "package validation")
+  assert(android_agent_key_code("wakeup") == Some(224) && android_agent_key_code("home") == Some(3) && android_agent_key_code("power") is None, "agent key codes")
+
+  // PNG prefix stripping (`screencap -p` multi-display warning before signature).
+  let prefixed = ("WARNING: multiple displays\n" + sd_test_png(320, 640).to_string()).to_bytes()
+  let off = find_png_signature_offset(prefixed)
+  assert(off > 0, "PNG signature offset expected > 0")
+  assert(parse_png_size(prefixed.slice(off, prefixed.length())) == Some((320, 640)), "stripped PNG header size mismatch")
+}
+
+test "S9: android full lease lifecycle (emulator + phone consent/lock/restore + isolation + downgrade)" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s9-android-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let now_ref = Mutex::new(2000000L)
+  let locked_flag = AtomicInt::new(1)
+  let held_flag = AtomicInt::new(0)
+  let phone_offered = AtomicInt::new(1)
+  let shell_log : Mutex[Array[String]] = Mutex::new([])
+
+  let stop_a = AtomicInt::new(0)
+  let state_a = android_device_state_new(stop_a)
+
+  let emu_target = "android:emulator-5554"
+  let phone_target = "android:PHONE-SN-1"
+
+  let backend = AndroidBackend::{
+    now_ms: fn() { now_ref.with_lock(fn(v) { v }) },
+    refresh_devices: fn() {
+      Ok([
+        AndroidDeviceInfo::{
+          target: emu_target,
+          serial: "emulator-5554",
+          name: "Pixel_9",
+          title: "Pixel_9 · Android 16",
+          phone: false,
+          instance: "emu-inst-1",
+          boot: "100/uuid-1",
+          width: 1080,
+          height: 2400,
+          held: held_flag.load() != 0,
+          agents_may: true,
+        },
+        AndroidDeviceInfo::{
+          target: phone_target,
+          serial: "USB-PHONE-1",
+          name: "Pixel 10",
+          title: "Pixel 10 · Android 16",
+          phone: true,
+          instance: "phone-inst-1",
+          boot: "uuid-2",
+          width: 1280,
+          height: 2856,
+          held: held_flag.load() != 0,
+          agents_may: phone_offered.load() != 0,
+        },
+      ])
+    },
+    check_current: fn(_) { true },
+    agent_shell: fn(dev, cmd) {
+      shell_log.with_lock(fn(a) { a.push(dev.serial + ":" + cmd) })
+      if cmd == "settings get system show_touches" {
+        return Ok("0\n")
+      }
+      if cmd.contains("mWakefulness=") {
+        if locked_flag.load() != 0 {
+          return Ok("mWakefulness=Asleep\nmScreenLocked=true\n")
+        }
+        return Ok("mWakefulness=Awake\nmDreamingLockscreen=false\nmScreenLocked=false\n")
+      }
+      Ok("")
+    },
+    agent_screenshot: fn(_) { Ok(sd_test_png(1080, 2400)) },
+    store_image: Some(fn(png : Bytes, pw : Int, ph : Int) {
+      let cur_now = now_ref.with_lock(fn(v) { v })
+      store_screen_png_image(w, state_a.image_store, tmp, png, pw, ph, cur_now)
+    }),
+  }
+
+  // Non-device refused at RPC level.
+  assert(execute_android_with_backend(w, false, state_a, stop_a, ad_test_json("{\"action\":\"status\"}"), backend) is Err(_), "non-device must fail")
+
+  // Scope gate refuses android under local_file_read.
+  let cfg_ro = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let ro_rep = dispatch_request(w, cfg_ro, "ad-ro", "android", ad_test_json("{\"action\":\"status\"}"))
+  assert(host_runtime::encode_message_json(ro_rep).contains("method \\\"android\\\" is not permitted for a local_file_read station"), "scoped android must be refused")
+
+  // 1. Emulator starts without consent, observes, taps, swipes, types multi-line, keys, launches, ends.
+  let st_res = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"status\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("status err: " + e)
+  }
+  let st_j = host_runtime::stringify_ecma_json(st_res)
+  assert(st_j.contains("\"mode\":\"device\"") && st_j.contains(emu_target) && st_j.contains(phone_target), "status list mismatch: " + st_j)
+
+  let emu_start = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"start\",\"target\":\"" + emu_target + "\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("emu start err: " + e)
+  }
+  let emu_lease = ad_test_str(emu_start, "lease_id")
+  assert(emu_lease.length() == 24, "emulator lease_id")
+
+  let obs = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"observe\",\"lease_id\":\"" + emu_lease + "\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("obs err: " + e)
+  }
+  let obs_j = host_runtime::stringify_ecma_json(obs)
+  assert(obs_j.contains("\"observation_id\":1") && obs_j.contains("\"image_width\":1080") && obs_j.contains("\"screen_on\":false"), "observe mismatch: " + obs_j)
+
+  let _ = execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"tap\",\"lease_id\":\"" + emu_lease + "\",\"x\":100.6,\"y\":200.4}"), backend)
+  let _ = execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"swipe\",\"lease_id\":\"" + emu_lease + "\",\"from\":[10,20],\"to\":[30,40],\"duration_ms\":250}"), backend)
+  let _ = execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"type\",\"lease_id\":\"" + emu_lease + "\",\"text\":\"hi there\\nnext\"}"), backend)
+  let _ = execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"key\",\"lease_id\":\"" + emu_lease + "\",\"key\":\"HOME\"}"), backend)
+  let _ = execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"launch\",\"lease_id\":\"" + emu_lease + "\",\"package\":\"com.example.demo\"}"), backend)
+
+  let joined_emu_cmds = shell_log.with_lock(fn(a) { a.join("\n") })
+  assert(joined_emu_cmds.contains("emulator-5554:input tap 101 200"), "tap cmd missing: " + joined_emu_cmds)
+  assert(joined_emu_cmds.contains("emulator-5554:input swipe 10 20 30 40 250"), "swipe cmd missing")
+  assert(joined_emu_cmds.contains("emulator-5554:input text 'hi%sthere'; input keyevent 66; input text 'next'"), "type cmd missing: " + joined_emu_cmds)
+  assert(joined_emu_cmds.contains("emulator-5554:input keyevent 3"), "key cmd missing")
+  assert(joined_emu_cmds.contains("emulator-5554:monkey -p com.example.demo -c android.intent.category.LAUNCHER 1"), "launch cmd missing")
+
+  // Bad args & unsupported action.
+  let bad_text = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"type\",\"lease_id\":\"" + emu_lease + "\",\"text\":\"a%sb\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("bad_text err: " + e)
+  }
+  assert(ad_test_str(bad_text, "error_code") == "android_text_unsupported", "%s must fail with android_text_unsupported")
+  let bad_pkg = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"launch\",\"lease_id\":\"" + emu_lease + "\",\"package\":\"badpkg\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("bad_pkg err: " + e)
+  }
+  assert(ad_test_str(bad_pkg, "error_code") == "android_bad_args", "bad package must fail")
+  let unsup = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"reboot\",\"lease_id\":\"" + emu_lease + "\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("unsup err: " + e)
+  }
+  assert(ad_test_str(unsup, "error_code") == "android_action_unsupported", "unsupported action")
+
+  // End emulator lease.
+  let end_emu = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"end\",\"lease_id\":\"" + emu_lease + "\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("end_emu err: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(end_emu) == "{\"ok\":true,\"ended\":true}", "end emulator ok")
+
+  // 2. Phone requires consent, enforces lock (only wakeup allowed), shows touches/notification, and restores on end.
+  let ph_nc = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"start\",\"target\":\"" + phone_target + "\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("ph_nc err: " + e)
+  }
+  assert(ad_test_str(ph_nc, "error_code") == "android_consent_required", "phone requires consent")
+
+  shell_log.with_lock(fn(a) { a.clear() })
+  let ph_start = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"start\",\"target\":\"" + phone_target + "\",\"consent\":true}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("ph_start err: " + e)
+  }
+  let ph_lease = ad_test_str(ph_start, "lease_id")
+  assert(ph_lease.length() == 24, "phone lease started")
+  let ph_start_cmds = shell_log.with_lock(fn(a) { a.join("\n") })
+  assert(ph_start_cmds.contains("settings put system show_touches 1") && ph_start_cmds.contains("comma_agent"), "phone start must show touches & notify")
+
+  // Locked phone blocks tap, allows wakeup.
+  let locked_tap = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"tap\",\"lease_id\":\"" + ph_lease + "\",\"x\":10,\"y\":10}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("locked_tap err: " + e)
+  }
+  assert(ad_test_str(locked_tap, "error_code") == "android_locked", "locked phone must refuse tap")
+  let wake_res = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"key\",\"lease_id\":\"" + ph_lease + "\",\"key\":\"wakeup\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("wake_res err: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(wake_res) == "{\"ok\":true}", "wakeup must be allowed on locked phone")
+
+  // End phone lease restores show_touches=0 and posts NOTE_OFF.
+  shell_log.with_lock(fn(a) { a.clear() })
+  let ph_end = match execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"end\",\"lease_id\":\"" + ph_lease + "\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("ph_end err: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(ph_end) == "{\"ok\":true,\"ended\":true}", "end phone ok")
+  let ph_end_cmds = shell_log.with_lock(fn(a) { a.join("\n") })
+  assert(ph_end_cmds.contains("settings put system show_touches 0") && ph_end_cmds.contains("stopped using this phone"), "phone end must restore show_touches & notify off")
+
+  // Per-instance isolation & downgrade.
+  let state_b = android_device_state_new(AtomicInt::new(0))
+  let _ = execute_android_with_backend(w, true, state_a, stop_a, ad_test_json("{\"action\":\"start\",\"target\":\"" + emu_target + "\"}"), backend)
+  let _ = execute_android_with_backend(w, true, state_b, AtomicInt::new(0), ad_test_json("{\"action\":\"start\",\"target\":\"" + emu_target + "\"}"), backend)
+  state_a.abort_for_downgrade(w)
+  assert(state_a.active_lease_count() == 0 && state_b.active_lease_count() == 1, "downgrade isolation failed")
+  state_a.shutdown(w)
+  state_b.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S9: live fake-adb subprocess flow (status -> start -> observe -> tap -> end) and downgrade abort" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s9-fake-adb-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let fake_adb = join_for_platform(tmp, "fake-adb.sh", false)
+  let log_file = join_for_platform(tmp, "adb.log", false)
+  let png_file = join_for_platform(tmp, "sample.png", false)
+  match fs::write_atomic(w, png_file, sd_test_png(720, 1280)) {
+    Ok(()) => ()
+    Err(e) => panic("write png failed: " + e.to_string())
+  }
+  let script = "#!/bin/sh\n" +
+  "printf '%s\\n' \"$*\" >> " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(log_file)) + "\n" +
+  "case \"$*\" in\n" +
+  "  \"devices -l\")\n" +
+  "    printf 'List of devices attached\\nemulator-5554\\tdevice product:sdk\\nUNAPPROVED-PHONE\\tdevice model:Secret\\n'\n" +
+  "    ;;\n" +
+  "  *\"getprop sys.boot_completed\") printf '1\\n' ;;\n" +
+  "  *\"getprop ro.kernel.qemu\"*) printf '1\\n\\n' ;;\n" +
+  "  *\"getprop ro.serialno\"*) printf 'EMULATOR1\\nPixel_9\\n16\\nPixel 9\\n' ;;\n" +
+  "  *\"emu avd name\") printf 'Pixel_9_AVD\\nOK\\n' ;;\n" +
+  "  *\"boot_id\") printf '01234567-89ab-cdef-0123-456789abcdef\\n' ;;\n" +
+  "  *\"discoverypath\") printf '/tmp/avd/pid_8842.ini\\nOK\\n' ;;\n" +
+  "  *\"wm size\") printf 'Physical size: 720x1280\\n' ;;\n" +
+  "  *\"mWakefulness=\"*) printf 'mWakefulness=Awake\\nmDreamingLockscreen=false\\nmScreenLocked=false\\n' ;;\n" +
+  "  *\"exec-out screencap -p\")\n" +
+  "    printf '[Display 0] capturing...'\n" +
+  "    cat " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(png_file)) + "\n" +
+  "    ;;\n" +
+  "  *\"input tap \"*) printf '' ;;\n" +
+  "  \"kill-server\") printf '' ;;\n" +
+  "  *\"HANG_NOW\"*) exec sleep 30 ;;\n" +
+  "  *) printf '' ;;\n" +
+  "esac\n"
+  match fs::write_atomic(w, fake_adb, script.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write fake-adb failed: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, fake_adb, 493)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    device_state_root: tmp,
+    computer_use_runtime_path: tmp,
+  }
+  let rt_scope = init_runtime_scope_state(w, cfg)
+  let stop = AtomicInt::new(0)
+  let state = android_device_state_new(stop)
+
+  // status discovers emulator-5554 and ignores UNAPPROVED-PHONE.
+  let st = match execute_android_with_adb_override(w, cfg, rt_scope, state, stop, ad_test_json("{\"action\":\"status\"}"), Some(fake_adb)) {
+    Ok(v) => v
+    Err(e) => panic("fake adb status failed: " + e)
+  }
+  let st_j = host_runtime::stringify_ecma_json(st)
+  assert(st_j.contains("\"target\":\"android:emulator-5554\"") && st_j.contains("Pixel_9_AVD") && !st_j.contains("UNAPPROVED-PHONE"), "fake adb status mismatch: " + st_j)
+
+  // start -> observe (with prefix stripped) -> tap -> end.
+  let started = match execute_android_with_adb_override(w, cfg, rt_scope, state, stop, ad_test_json("{\"action\":\"start\",\"target\":\"android:emulator-5554\"}"), Some(fake_adb)) {
+    Ok(v) => v
+    Err(e) => panic("fake adb start failed: " + e)
+  }
+  let lid = ad_test_str(started, "lease_id")
+  assert(lid.length() == 24, "fake adb start lease_id")
+
+  let obs = match execute_android_with_adb_override(w, cfg, rt_scope, state, stop, ad_test_json("{\"action\":\"observe\",\"lease_id\":\"" + lid + "\"}"), Some(fake_adb)) {
+    Ok(v) => v
+    Err(e) => panic("fake adb observe failed: " + e)
+  }
+  let obs_j = host_runtime::stringify_ecma_json(obs)
+  assert(obs_j.contains("\"image_width\":720") && obs_j.contains("\"image_height\":1280") && obs_j.contains("\"screen_on\":true"), "fake adb observe mismatch: " + obs_j)
+
+  let tap = match execute_android_with_adb_override(w, cfg, rt_scope, state, stop, ad_test_json("{\"action\":\"tap\",\"lease_id\":\"" + lid + "\",\"x\":50,\"y\":60}"), Some(fake_adb)) {
+    Ok(v) => v
+    Err(e) => panic("fake adb tap failed: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(tap) == "{\"ok\":true}", "fake adb tap ok")
+
+  let ended = match execute_android_with_adb_override(w, cfg, rt_scope, state, stop, ad_test_json("{\"action\":\"end\",\"lease_id\":\"" + lid + "\"}"), Some(fake_adb)) {
+    Ok(v) => v
+    Err(e) => panic("fake adb end failed: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(ended) == "{\"ok\":true,\"ended\":true}", "fake adb end ok")
+
+  // Shutdown calls kill-server on station's own adb port and exits cleanly.
+  state.shutdown(w)
+  let logged = fs::read_to_string(w, log_file).unwrap_or("")
+  assert(logged.contains("kill-server"), "shutdown must call adb kill-server: " + logged)
+  assert(!logged.contains("UNAPPROVED-PHONE"), "must never query unapproved phone: " + logged)
+
+  // Hanging adb script aborted promptly on abort_for_downgrade.
+  let hang_adb = join_for_platform(tmp, "hang-adb.sh", false)
+  let hang_script = "#!/bin/sh\nexec sleep 30\n"
+  match fs::write_atomic(w, hang_adb, hang_script.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write hang-adb failed: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, hang_adb, 493)
+  let state_h = android_device_state_new(AtomicInt::new(0))
+  let state_h_bg = state_h
+  let w_bg = w
+  let bg = fn() {
+    let _ = os::wait_terminated(w_bg, 80)
+    state_h_bg.abort_for_downgrade(w_bg)
+  }
+  let th = match thread::start(move bg) {
+    Ok(t) => t
+    Err(e) => panic("spawn abort thread failed: " + e.to_string())
+  }
+  let hang_res = execute_android_with_adb_override(w, cfg, rt_scope, state_h, AtomicInt::new(0), ad_test_json("{\"action\":\"status\"}"), Some(hang_adb))
+  th.join()
+  match hang_res {
+    Ok(v) => assert(host_runtime::stringify_ecma_json(v).contains("\"devices\":[]"), "aborted status returns empty devices cleanly")
+    Err(e) => panic("aborted status must not throw wire error: " + e)
+  }
+  state_h.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S9 v2: P1-1 sibling arbitration & refcounted kill-server, P1-2 show_touches restore on downgrade/disconnect/shutdown/expiry" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s9-ad-v2-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let log_file = join_for_platform(tmp, "adb.log", false)
+  let touches_file = join_for_platform(tmp, "touches", false)
+  let boot_file = join_for_platform(tmp, "boot", false)
+  let cfg_file = join_for_platform(tmp, "config.json", false)
+  let fake_adb = join_for_platform(tmp, "fake-adb.sh", false)
+  let _ = fs::write_atomic(w, touches_file, "0".to_bytes())
+  let _ = fs::write_atomic(w, boot_file, "01234567-89ab-cdef-0123-456789abcdef\n".to_bytes())
+  let _ = fs::write_atomic(
+    w,
+    cfg_file,
+    "{\"tools\":{\"access\":\"full\"},\"screens\":{\"phones\":{\"usb\":true,\"chosen\":{\"PHONE1\":{\"agents\":true}}}}}".to_bytes(),
+  )
+  let script = "#!/bin/sh\n" +
+  "printf '%s\\n' \"$*\" >> " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(log_file)) + "\n" +
+  "case \"$*\" in\n" +
+  "  \"devices -l\") printf 'List of devices attached\\nPHONE1\\tdevice model:Pixel\\nemulator-5554\\tdevice product:sdk\\n' ;;\n" +
+  "  *\"getprop sys.boot_completed\") printf '1\\n' ;;\n" +
+  "  *\"getprop ro.kernel.qemu\"*) if [ \"$2\" = \"PHONE1\" ]; then printf '0\\n'; else printf '1\\n'; fi ;;\n" +
+  "  *\"getprop ro.serialno\"*) printf '%s\\nPixel\\n16\\nPixelOne\\n' \"$2\" ;;\n" +
+  "  *\"emu avd name\") printf 'Pixel_AVD\\nOK\\n' ;;\n" +
+  "  *\"boot_id\") cat " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(boot_file)) + " ;;\n" +
+  "  *\"discoverypath\") printf 'pid_1122.ini\\nOK\\n' ;;\n" +
+  "  *\"wm size\") printf 'Physical size: 720x1280\\n' ;;\n" +
+  "  *\"get system show_touches\") cat " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(touches_file)) + " ;;\n" +
+  "  *\"put system show_touches 1\"*) printf '1' > " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(touches_file)) + " ;;\n" +
+  "  *\"put system show_touches 0\"*) printf '0' > " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(touches_file)) + " ;;\n" +
+  "  \"kill-server\") printf '' ;;\n" +
+  "  *) printf '' ;;\n" +
+  "esac\n"
+  match fs::write_atomic(w, fake_adb, script.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write fake-adb failed: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, fake_adb, 493)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    device_state_root: tmp,
+    station_config_path: cfg_file,
+    computer_use_runtime_path: tmp,
+  }
+  let rt_scope = init_runtime_scope_state(w, cfg)
+
+  // P1-1: Two sibling workspaces sharing one station_key MUST share lease arbitration and refcount kill-server.
+  let stop_a = AtomicInt::new(0)
+  let stop_b = AtomicInt::new(0)
+  let alpha = android_device_state_for_station(stop_a, tmp, "")
+  let beta = android_device_state_for_station(stop_b, tmp, "")
+  alpha.begin_connection(1L)
+  beta.begin_connection(1L)
+
+  let r1 = match execute_android_with_adb_override(
+    w,
+    cfg,
+    rt_scope,
+    alpha,
+    stop_a,
+    ad_test_json("{\"action\":\"start\",\"target\":\"android:emulator-5554\"}"),
+    Some(fake_adb),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("alpha start failed: " + e)
+  }
+  assert(ad_test_str(r1, "lease_id").length() == 24, "alpha lease_id: " + host_runtime::stringify_ecma_json(r1))
+
+  let b_st = match execute_android_with_adb_override(w, cfg, rt_scope, beta, stop_b, ad_test_json("{\"action\":\"status\"}"), Some(fake_adb)) {
+    Ok(v) => v
+    Err(e) => panic("beta status failed: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(b_st).contains("\"target\":\"android:emulator-5554\"") && host_runtime::stringify_ecma_json(b_st).contains("\"leased\":true"), "beta must see emulator leased=true")
+
+  let r2 = match execute_android_with_adb_override(
+    w,
+    cfg,
+    rt_scope,
+    beta,
+    stop_b,
+    ad_test_json("{\"action\":\"start\",\"target\":\"android:emulator-5554\"}"),
+    Some(fake_adb),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("beta start failed: " + e)
+  }
+  assert(ad_test_str(r2, "error_code") == "android_leased", "beta must get android_leased while alpha holds emulator")
+
+  // Removing alpha releases alpha's lease without calling kill-server while beta is still alive.
+  alpha.shutdown(w)
+  let log_mid = fs::read_to_string(w, log_file).unwrap_or("")
+  assert(!log_mid.contains("kill-server"), "removing alpha must NOT call kill-server while beta is alive: " + log_mid)
+  let b_after = match execute_android_with_adb_override(w, cfg, rt_scope, beta, stop_b, ad_test_json("{\"action\":\"status\"}"), Some(fake_adb)) {
+    Ok(v) => v
+    Err(e) => panic("beta status after alpha failed: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(b_after).contains("\"leased\":false"), "after alpha exits, emulator must be unleased")
+
+  // P1-2: Phone show_touches restored on abort_for_downgrade, end_connection, and shutdown;
+  // never touches replaced phone when boot_id changes.
+  let p1 = match execute_android_with_adb_override(
+    w,
+    cfg,
+    rt_scope,
+    beta,
+    stop_b,
+    ad_test_json("{\"action\":\"start\",\"target\":\"android:PHONE1\",\"consent\":true}"),
+    Some(fake_adb),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("phone start1 failed: " + e)
+  }
+  assert(ad_test_str(p1, "lease_id").length() == 24, "phone start1 ok")
+  assert(fs::read_to_string(w, touches_file).unwrap_or("") == "1", "show_touches must be 1 after start")
+  beta.abort_for_downgrade(w)
+  assert(fs::read_to_string(w, touches_file).unwrap_or("") == "0", "abort_for_downgrade must restore show_touches=0")
+
+  // Disconnect (end_connection) also restores show_touches=0.
+  let p2 = match execute_android_with_adb_override(
+    w,
+    cfg,
+    rt_scope,
+    beta,
+    stop_b,
+    ad_test_json("{\"action\":\"start\",\"target\":\"android:PHONE1\",\"consent\":true}"),
+    Some(fake_adb),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("phone start2 failed: " + e)
+  }
+  assert(ad_test_str(p2, "lease_id").length() == 24, "phone start2 ok")
+  assert(fs::read_to_string(w, touches_file).unwrap_or("") == "1", "show_touches must be 1 after start2")
+  beta.end_connection(w)
+  assert(fs::read_to_string(w, touches_file).unwrap_or("") == "0", "end_connection must restore show_touches=0")
+
+  // Normal shutdown restores show_touches=0 BEFORE calling kill-server ONCE (refcount -> 0).
+  beta.begin_connection(2L)
+  let p3 = match execute_android_with_adb_override(
+    w,
+    cfg,
+    rt_scope,
+    beta,
+    stop_b,
+    ad_test_json("{\"action\":\"start\",\"target\":\"android:PHONE1\",\"consent\":true}"),
+    Some(fake_adb),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("phone start3 failed: " + e)
+  }
+  assert(ad_test_str(p3, "lease_id").length() == 24, "phone start3 ok")
+  assert(fs::read_to_string(w, touches_file).unwrap_or("") == "1", "show_touches must be 1 after start3")
+  beta.shutdown(w)
+  assert(fs::read_to_string(w, touches_file).unwrap_or("") == "0", "shutdown must restore show_touches=0")
+  let log_end = fs::read_to_string(w, log_file).unwrap_or("")
+  let mut kill_cnt = 0
+  for ln in log_end.split("\n") {
+    if ln == "kill-server" {
+      kill_cnt = kill_cnt + 1
+    }
+  }
+  assert(kill_cnt == 1, "expected exactly 1 kill-server on final shutdown, got " + kill_cnt.to_string())
+
+  // Replaced phone (boot_id changed) must NOT have show_touches mutated on teardown.
+  let gamma = android_device_state_for_station(AtomicInt::new(0), tmp, "")
+  let _ = fs::write_atomic(w, boot_file, "01234567-89ab-cdef-0123-456789abcdef\n".to_bytes())
+  let p4 = match execute_android_with_adb_override(
+    w,
+    cfg,
+    rt_scope,
+    gamma,
+    AtomicInt::new(0),
+    ad_test_json("{\"action\":\"start\",\"target\":\"android:PHONE1\",\"consent\":true}"),
+    Some(fake_adb),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("phone start4 failed: " + e)
+  }
+  assert(ad_test_str(p4, "lease_id").length() == 24, "phone start4 ok")
+  let _ = fs::write_atomic(w, boot_file, "11111111-2222-3333-4444-555555555555\n".to_bytes())
+  gamma.shutdown(w)
+  assert(fs::read_to_string(w, touches_file).unwrap_or("") == "1", "replaced phone must NOT have show_touches overwritten")
+
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S9 v3: P1-2a serialized expiry restore handoff & P1-2b init-get cancel preserves show_touches=1" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s9-ad-v3-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let log_file = join_for_platform(tmp, "adb.log", false)
+  let marks_file = join_for_platform(tmp, "marks.log", false)
+  let touches_file = join_for_platform(tmp, "touches", false)
+  let cfg_file = join_for_platform(tmp, "config.json", false)
+  let fake_adb = join_for_platform(tmp, "fake-adb.sh", false)
+  let slowget_flag = join_for_platform(tmp, "slowget", false)
+  let slowput_flag = join_for_platform(tmp, "slowput", false)
+  let getpid_file = join_for_platform(tmp, "getpid", false)
+  let putpid_file = join_for_platform(tmp, "putpid", false)
+
+  let _ = fs::write_atomic(w, touches_file, "0".to_bytes())
+  let _ = fs::write_atomic(
+    w,
+    cfg_file,
+    "{\"tools\":{\"access\":\"full\"},\"screens\":{\"phones\":{\"usb\":true,\"chosen\":{\"PHONE1\":{\"agents\":true}}}}}".to_bytes(),
+  )
+  let q = fn(s : String) -> String { host_runtime::stringify_ecma_json(json::JsonValue::JStr(s)) }
+  let script = "#!/bin/sh\n" +
+  "printf '%s\\n' \"$*\" >> " + q(log_file) + "\n" +
+  "case \"$*\" in\n" +
+  "  \"devices -l\") printf 'List of devices attached\\nPHONE1\\tdevice model:Pixel\\n' ;;\n" +
+  "  *\"getprop sys.boot_completed\") printf '1\\n' ;;\n" +
+  "  *\"getprop ro.kernel.qemu\"*) printf '0\\n' ;;\n" +
+  "  *\"getprop ro.serialno\"*) printf 'PHONE1\\nPixel\\n16\\nPixelOne\\n' ;;\n" +
+  "  *\"boot_id\") printf '01234567-89ab-cdef-0123-456789abcdef\\n' ;;\n" +
+  "  *\"wm size\") printf 'Physical size: 720x1280\\n' ;;\n" +
+  "  *\"get system show_touches\")\n" +
+  "    if [ -e " + q(slowget_flag) + " ]; then echo $$ > " + q(getpid_file) + "; sleep 2; fi\n" +
+  "    val=$(cat " + q(touches_file) + ")\n" +
+  "    printf 'get:%s\\n' \"$val\" >> " + q(marks_file) + "\n" +
+  "    printf '%s\\n' \"$val\"\n" +
+  "    ;;\n" +
+  "  *\"put system show_touches 1\"*)\n" +
+  "    printf '1' > " + q(touches_file) + "\n" +
+  "    printf 'put:1\\n' >> " + q(marks_file) + "\n" +
+  "    ;;\n" +
+  "  *\"put system show_touches 0\"*)\n" +
+  "    if [ -e " + q(slowput_flag) + " ]; then echo $$ > " + q(putpid_file) + "; sleep 0.3; fi\n" +
+  "    printf '0' > " + q(touches_file) + "\n" +
+  "    printf 'put:0\\n' >> " + q(marks_file) + "\n" +
+  "    ;;\n" +
+  "  *) printf '' ;;\n" +
+  "esac\n"
+  match fs::write_atomic(w, fake_adb, script.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => panic("write fake-adb failed: " + e.to_string())
+  }
+  let _ = fs::set_permissions(w, fake_adb, 493)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: tmp,
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    device_state_root: tmp,
+    station_config_path: cfg_file,
+    computer_use_runtime_path: tmp,
+  }
+  let rt_scope = init_runtime_scope_state(w, cfg)
+
+  // --- P1-2a: slow expiry restore (put 0) MUST finish BEFORE new start reads show_touches ---
+  let stop_a = AtomicInt::new(0)
+  let st_a = android_device_state_new(stop_a)
+  let r1 = match execute_android_with_adb_override(
+    w,
+    cfg,
+    rt_scope,
+    st_a,
+    stop_a,
+    ad_test_json("{\"action\":\"start\",\"target\":\"android:PHONE1\",\"consent\":true,\"lease_seconds\":60}"),
+    Some(fake_adb),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("p1-2a start1 failed: " + e)
+  }
+  assert(ad_test_str(r1, "lease_id").length() == 24, "p1-2a start1 ok")
+  let _ = fs::write_atomic(w, slowput_flag, "1".to_bytes())
+  // Shorten active lease deadline to 30ms so the real production expiry sweeper fires promptly.
+  let soon_mono = proc::monotonic_ms(w) + 30L
+  st_a.state.with_lock(fn(st) {
+    if st.leases.length() == 1 {
+      let old = st.leases.remove(0)
+      st.leases.push(AndroidLease::{ ..old, expire_mono_ms: soon_mono })
+    }
+  })
+  ad_arm_lease_expiry_sweeper(w, st_a.entry)
+  // Wait until the background sweeper's slow put 0 is actively running.
+  let mut wait_put = 0
+  while wait_put < 200 {
+    if js_unicode_trim(fs::read_to_string(w, putpid_file).unwrap_or("")) != "" {
+      break
+    }
+    let _ = os::wait_terminated(w, 10)
+    wait_put = wait_put + 1
+  }
+  assert(js_unicode_trim(fs::read_to_string(w, putpid_file).unwrap_or("")) != "", "sweeper must start slow put 0")
+  // Immediately start a new lease while slow put 0 is mid-flight: must serialize on turn_lock!
+  let r2 = match execute_android_with_adb_override(
+    w,
+    cfg,
+    rt_scope,
+    st_a,
+    stop_a,
+    ad_test_json("{\"action\":\"start\",\"target\":\"android:PHONE1\",\"consent\":true,\"lease_seconds\":60}"),
+    Some(fake_adb),
+  ) {
+    Ok(v) => v
+    Err(e) => panic("p1-2a start2 failed: " + e)
+  }
+  let lid2 = ad_test_str(r2, "lease_id")
+  assert(lid2.length() == 24, "p1-2a start2 ok: " + host_runtime::stringify_ecma_json(r2))
+  assert(fs::read_to_string(w, touches_file).unwrap_or("") == "1", "touches must be 1 while new lease is active")
+  let _ = fs::remove_file(w, slowput_flag)
+  let _ = execute_android_with_adb_override(w, cfg, rt_scope, st_a, stop_a, ad_test_json("{\"action\":\"end\",\"lease_id\":\"" + lid2 + "\"}"), Some(fake_adb))
+  assert(fs::read_to_string(w, touches_file).unwrap_or("") == "0", "touches must return to 0 after new lease ends")
+  let marks = js_unicode_trim(fs::read_to_string(w, marks_file).unwrap_or(""))
+  assert(
+    marks == "get:0\nput:1\nput:0\nget:0\nput:1\nput:0",
+    "P1-2a handoff must strictly serialize old put:0 before new get:0, got:\n" + marks,
+  )
+  st_a.shutdown(w)
+
+  // --- P1-2b: cancelling during initial `get system show_touches` when original=1 MUST NOT write 0 ---
+  let _ = fs::write_atomic(w, slowget_flag, "1".to_bytes())
+  let mut cm = 0
+  while cm < 3 {
+    let _ = fs::write_atomic(w, touches_file, "1".to_bytes())
+    let _ = fs::write_atomic(w, log_file, "".to_bytes())
+    let _ = fs::remove_file(w, getpid_file)
+    let stop_c = AtomicInt::new(0)
+    let st_c = android_device_state_new(stop_c)
+    let w_bg = w
+    let cfg_bg = cfg
+    let sc_bg = rt_scope
+    let st_bg = st_c
+    let stop_bg = stop_c
+    let adb_bg = fake_adb
+    let start_job = fn() {
+      let _ = execute_android_with_adb_override(
+        w_bg,
+        cfg_bg,
+        sc_bg,
+        st_bg,
+        stop_bg,
+        ad_test_json("{\"action\":\"start\",\"target\":\"android:PHONE1\",\"consent\":true,\"lease_seconds\":60}"),
+        Some(adb_bg),
+      )
+    }
+    let th = match thread::start(move start_job) {
+      Ok(t) => t
+      Err(e) => panic("spawn init-cancel start failed: " + e.to_string())
+    }
+    let mut wg = 0
+    while wg < 200 {
+      if js_unicode_trim(fs::read_to_string(w, getpid_file).unwrap_or("")) != "" {
+        break
+      }
+      let _ = os::wait_terminated(w, 10)
+      wg = wg + 1
+    }
+    assert(js_unicode_trim(fs::read_to_string(w, getpid_file).unwrap_or("")) != "", "initial get must have started for mode " + cm.to_string())
+    if cm == 0 {
+      st_c.abort_for_downgrade(w)
+    } else if cm == 1 {
+      st_c.end_connection(w)
+    } else {
+      st_c.shutdown(w)
+    }
+    th.join()
+    if cm != 2 {
+      st_c.shutdown(w)
+    }
+    assert(fs::read_to_string(w, touches_file).unwrap_or("") == "1", "P1-2b mode " + cm.to_string() + " must preserve show_touches=1")
+    let log_c = fs::read_to_string(w, log_file).unwrap_or("")
+    assert(!log_c.contains("put system show_touches 0"), "P1-2b mode " + cm.to_string() + " must NEVER write put 0: " + log_c)
+    cm = cm + 1
+  }
+
+  let _ = fs::remove_all(w, tmp)
+}

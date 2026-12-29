@@ -19,6 +19,7 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
     private let notificationSetup: (@MainActor (PhoneAppDelegate, CommaStore) throws -> Void)?
     private var bootstrapTask: Task<Void, Never>?
     private var foregroundTask: Task<Void, Never>?
+    private var foregroundRevision = 0
     private(set) var activityConfigurationTask: Task<Void, Never>?
     private var appleCredentialObservation: AnyCancellable?
     /// The App Store's transactions as they arrive (renewals, approved Ask to Buy), from launch on.
@@ -140,18 +141,37 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         let worker = Task { [weak self] in
             guard let self else { return }
             defer { self.foregroundTask = nil }
-            await self.bootstrap()
-            guard self.sceneActive, let value = self.store else { return }
-            PhonePairingBridge.shared.sessionChanged(value.session)
-            await value.resume()
-            guard self.sceneActive else { value.suspend(); return }
-            self.workspaceChanged()
-            self.synchronizeBadge()
-            await self.activityConfigurationTask?.value
-            guard self.sceneActive else { value.suspend(); return }
-            await self.activity.retry()
-            await self.liveStatusActivity.retry()
-            await value.refreshLiveStatuses()
+            while true {
+                let revision = self.foregroundRevision
+                await self.bootstrap()
+                if self.foregroundRevision != revision {
+                    if self.sceneActive { continue }
+                    return
+                }
+                guard self.sceneActive, let value = self.store else { return }
+                PhonePairingBridge.shared.sessionChanged(value.session)
+                await value.resume()
+                if self.foregroundRevision != revision {
+                    if self.sceneActive { continue }
+                    value.suspend()
+                    return
+                }
+                guard self.sceneActive else { value.suspend(); return }
+                self.workspaceChanged()
+                self.synchronizeBadge()
+                await self.activityConfigurationTask?.value
+                if self.foregroundRevision != revision {
+                    if self.sceneActive { continue }
+                    value.suspend()
+                    return
+                }
+                guard self.sceneActive else { value.suspend(); return }
+                await self.activity.retry()
+                await self.liveStatusActivity.retry()
+                await value.refreshLiveStatuses()
+                if self.sceneActive && self.foregroundRevision != revision { continue }
+                return
+            }
         }
         foregroundTask = worker
         await worker.value
@@ -279,6 +299,7 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
     }
 
     func foreground() {
+        if !sceneActive { foregroundRevision += 1 }
         sceneActive = true
         badgeRetryCount = 0
         synchronize()
@@ -286,7 +307,12 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
         synchronizeBadge()
     }
 
-    func background() { sceneActive = false; badgeRevision += 1; store?.suspend() }
+    func background() {
+        if sceneActive { foregroundRevision += 1 }
+        sceneActive = false
+        badgeRevision += 1
+        store?.suspend()
+    }
 
     func applicationDidEnterBackground(_ application: UIApplication) { background() }
 }

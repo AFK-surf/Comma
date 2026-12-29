@@ -190,6 +190,8 @@ elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle
   # for character, and none at this package's own place (where the one that runs could be the other copy).
   win_identity="own"
   if grep -Eq '"identity"[[:space:]]*:[[:space:]]*"inherit"' "$res/build.json" 2>/dev/null; then win_identity="inherit"; fi
+  win_channel="staging"
+  if grep -Eq '"channel"[[:space:]]*:[[:space:]]*"prod"' "$res/build.json" 2>/dev/null; then win_channel="prod"; fi
   if [ "$win_identity" = "inherit" ]; then
     # (relative to the package root; the Electron app's resources are `dist/native` as `resources/native`,
     # clients/apps/electron/forge.config.ts:199-200)
@@ -225,6 +227,7 @@ elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle
     for p in "${own_paths[@]}"; do
       if [ -e "$bundle/$p" ]; then err "inheriting build has $p, this package's own place: the Electron app's is the only one"; fi
     done
+    check_file_nonempty "$bundle/invar-updater.exe" "inheriting build: Invar's update helper"
     if [ "$staging_full" -eq 1 ]; then
       for p in "${electron_paths[@]}"; do check_file_nonempty "$bundle/$p" "inheriting build: $p (the Electron app's path)"; done
       # bundle.sh:60: Station's skills, a directory
@@ -239,6 +242,26 @@ elif win_exe="$(for n in Comma.exe comma.exe comma-staging.exe; do [ -f "$bundle
     check_file_nonempty "$res/native/win32/$arch/cua-driver-uia.exe" "cua-driver-uia.exe ($arch)"
     check_file_nonempty "$res/native/win32/$arch/cua-cursor-theme.exe" "cua-cursor-theme.exe ($arch)"
     check_file_nonempty "$res/native/win32/$arch/cursor-themes/comma.brand.cua-theme" "comma.brand.cua-theme ($arch)"
+  fi
+  win_st_rel="resources"
+  if [ "$win_identity" = "inherit" ]; then win_st_rel="resources/native/station"; fi
+  if [ "$win_channel" = "prod" ]; then
+    for staging_bin in comma-qcc-driver.exe comma-station-pion.exe; do
+      leaks="$(cd "$bundle" && find . -iname "$staging_bin" | sed 's|^\./||' | sort)"
+      if [ -n "$leaks" ]; then
+        err "prod Windows build must not ship staging-only binary $staging_bin (found: $leaks)"
+      fi
+    done
+  elif [ "$staging_full" -eq 1 ]; then
+    for staging_bin in comma-qcc-driver.exe comma-station-pion.exe; do
+      expected_rel="$win_st_rel/station/$staging_bin"
+      check_file_nonempty "$bundle/$expected_rel" "$staging_bin ($win_identity staging)"
+      found_rel="$(cd "$bundle" && find . -iname "$staging_bin" | sed 's|^\./||' | sort)"
+      found_count="$(printf '%s\n' "$found_rel" | sed '/^$/d' | wc -l | tr -d ' ')"
+      if [ "$found_count" -ne 1 ] || [ "$found_rel" != "$expected_rel" ]; then
+        err "staging Windows build must contain exactly one $staging_bin at $expected_rel (found $found_count: $found_rel)"
+      fi
+    done
   fi
 else
   kind="linux"

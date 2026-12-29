@@ -6,10 +6,43 @@ Admission, grant issuance, refunds, and selection paths are covered by `billing_
 
 - PostgreSQL grants own balances; ClickHouse is analytics only and never feeds admission, issuance, or compensation. Delayed dashboards cannot prove credits. Fee admission: `BillingCore.FeeControl.authorize/1` ([paid-work admission](architecture/DOMAIN_CONCEPTS.md#paid-work-admission)).
 - Plan, package, and provider lookup keys are stable product identity; Stripe IDs are synced mappings. Migrations never sync providers.
-- Only confirmed cash grants credits, one Grant per invoice or PaymentIntent allocation. Upgrades grant the prorated positive difference (rounded down). Full refunds and lost disputes revoke unspent and future rights; open disputes suspend them; partial refunds keep credits.
-- Subscription changes keep cadence; a downgrade applies at renewal; failed payments keep the current tier. An unknown change result blocks another change.
+- Only confirmed cash grants credits, one Grant per invoice or PaymentIntent allocation. A paid monthly upgrade revokes the old cycle's subscription credits and issues the new plan's full credits; packs and redeemed credits stay. Full refunds and lost disputes revoke unspent and future rights; open disputes suspend them; partial refunds keep credits.
+- Subscription changes keep cadence. By owner decision, a monthly upgrade (a higher price) charges the full new price at once and restarts the billing cycle, with no refund or credit for the unused old cycle. Annual plans cannot upgrade. A downgrade applies at renewal; failed payments keep the current tier. An unknown change result blocks another change.
 - Comma Recharge expires at UTC month end; CFT [organization top-ups](architecture/DOMAIN_CONCEPTS.md#team-workspace-credit-pool) never expire ([cutover task](../systems/apps/bridge_for_teams_core/lib/mix/tasks/cue.org_pool_cutover.ex)).
 - Redeem codes bind a Package Version; monthly packages have one Cycle and annual ones twelve, each expiring at Cycle end. Repair missing annual Cycles through the subscription command with the original redemption identity.
+
+## Credit multipliers
+
+A Grant's `usage_credits.credit_multipliers` snapshot sets the credits spent per list-price credit.
+Lookup reads at most three keys, in this order: `<kind>:<catalog model>`, `<kind>:<sku>`, `<kind>:*`. Usage that matches no key uses 1×.
+`*` is valid only as the whole target. The normalizer refuses `*` alone and prefix patterns such as `llm:deepseek-*`.
+Use a positive finite decimal string. In lowest terms, its numerator can have only 2 and 5 as prime factors, so its reciprocal also terminates.
+The ledger's remainder table stores the fractional credit after applying the multiplier, with `0 <= r < 1`.
+
+A charge event can name a `channel`. On `external_api`, two rules apply:
+
+- Only a Grant with `usage_credits.external_api` set to `true` pays for the usage. An absent key means `false`. The normalizer refuses a value that is not a boolean.
+- Lookup skips `<kind>:*`. The two exact keys still apply; other usage uses 1×.
+
+Comma Personal v2 costs USD 9.90 per month before tax and grants 10,000 displayed credits per paid period.
+Its Grant charges the DeepSeek Flash preset catalog models at 0.125×, including their failover routes.
+Personal v1 keeps its 80,000 displayed credits per paid period and its 1× rate.
+Both versions use the same package-level hosted model policy.
+
+Internal subscription redemption uses the UTC month start. Personal v2 codes first redeem on January 1, 2027.
+Stripe purchases use the paid period in the invoice.
+
+## Media job credit holds
+
+`BillingCore.MediaJobs` holds credits while a paid media job runs. Grants hold in settlement order, each the most that the job can cost there, for every possible rounding remainder.
+A job holds its whole upper bound or it does not start, and it does not start after its deadline. A hold writes no ledger row and starts no top-up.
+
+- Admission, charges, balances, and revocation use `remaining_credits - held_credits`.
+- Success charges the real usage, first from the Grants that held it. This applies even if a Grant was revoked, suspended, or expired after the job started. Usage up to the job's list price limit is never paid by other Grants and never becomes grace. Usage above the limit is ordinary usage.
+- Failure releases the hold and charges nothing.
+- An upgrade or a refund does not wait for a job. It takes the credits that are not held and reports the rest as unapplied. A Grant that is reduced in full becomes `revoked`, so credits released later cannot be spent.
+- After the lease expires, another worker can take over the job and ask the provider for the result. Only the deadline ends a job as `failed` without that result. After the deadline, a submission or a settlement releases the hold and charges nothing.
+- In a Team pool window, a hold on a disputed or refunded Grant counts as consumed. When the job ends, the window is reconciled again. Consumed, spendable, and planned credits together never exceed the window's entitlement because of a hold.
 
 ## Comma BYOK
 
@@ -38,7 +71,7 @@ Comma Admin Billing holds a database list of at most 100 provider/SKU pairs (emp
 - `BillingCore.Entitlements.Policy` `llm_models` is not this authority. A signup grant is unrestricted, and merged grants are unrestricted when any grant is.
 - Model choice ([SalixAgent.HostedModelPolicy](../systems/apps/salix_agent/lib/salix_agent/hosted_model_policy.ex), the Group's billing account): only platform choices are limited: a tier's platform model ("Comma"), a platform-served model, a choice with the platform Router mark, and in a Team Workspace its catalog choices. One outside the allowlist runs its `default_model` on platform keys, or the first allowed model a platform key serves; nothing serves is `hosted_model_unavailable`. This covers a followed default, a kept Agent choice, an old Session choice, and a Group's default Task model. A new Session choice outside it is `model_not_in_plan`. The Tenant's own Profiles and station runtimes are not limited. A CFT swarm without an override keeps its unrestricted class.
 - Narrowing: Routers list no platform-served model outside the allowlist, so a QCC `gpt-6.1-terra` override falls back. The platform route table keeps only allowed routes; one or none left runs the built-in model. A CFT organization may store and is offered only allowed platform models; its own `allowed_models` only narrow further. A platform Router's mixed route asks before its platform keys in both billings (`LLMMetering.platform_admit_fun/1`, set by every dispatching entry): the fee check in `deduct`, the allowance alone in `record`. A refusal, or a dispatch without the check, keeps only the Tenant's own candidates.
-- Platform services: a restricted account gets no platform `analyze_config` or `vision_describer_config` outside the allowlist (titles and suggestions use the Agent's model; image reads use native image input only), no platform image or video generation (the Tenant's own Codex image generation stays), no platform station runtime unless the allowlist has the `worker` tier model, and meeting notes on the Agent's model unless the allowlist has the `summary` tier model. Title generation, like Standing Memory, bills the session's account or else the Group's billing owner, and sends no platform call without one. The CFT dashboard's What's new note (`Salix.Bindings.WhatsNewModel`) is platform release content: the platform pays, and no customer account owns it.
+- A restricted account can use platform analysis, vision description, image generation, and video generation only for models in its allowlist. Generation on the Tenant's credentials stays available. If the allowlist excludes the analysis model, titles and suggestions use the Agent's model. Without an allowed vision describer, image reads use native image input. Platform station runtimes require the `worker` tier model in the allowlist. Meeting notes use the Agent's model unless the allowlist includes the `summary` tier model. Title generation, like Standing Memory, bills the session's account or else the Group's billing owner, and sends no platform call without one. The CFT dashboard's What's new note (`Salix.Bindings.WhatsNewModel`) is platform release content: the platform pays, and no customer account owns it.
 - Comma Admin (`/v1/comma/admin/billing/hosted-models`, `/v1/comma/admin/organizations/:org_id/hosted-models`): reads, a preview, and receipted, audited writes at `expected_revision` (409 on another). An allowlist saves only when its ids and families are in the catalog, a platform key serves its `default_model`, and every `(provider, sku)` a platform key sends for its served models has a current token price for each component metering charges and the catalog price names (`input`, `output`, and `cache_read` or `cache_write` where named; a `(provider, sku)` priced by context tier needs both tiers, any other the bare component). Keys or prices that cannot be read refuse the save.
 
 ## Subscription accounts
@@ -50,7 +83,7 @@ Local setup: [Development](development.md#local-subscription-setup), [model swit
 ## Sandbox starts
 
 The Workspace pays for a [sandbox Task](compute-devices.md#coding-sandboxes)'s VM: `vm`, provider `l4es`, SKU `sandbox-<size>` (`SalixWeb.CodingSandboxes.authorize/5`). A placement refusal creates no Task; a wake refusal leaves it stopped. Running time is metered in 15-minute segments; a `sandbox_keepalive` refusal stops the sandbox.
-Unpriced usage is `pending_pricing`, then `expired_unpriced` after 31 days. Set the first price's `effective_at` to the charging start; earlier intervals are `waived_pre_pricing`.
+Unpriced usage is waived at ingest as `waived_missing_pricing` with zero credits and an audit snapshot in `pending_meter_charges`, and is never retroactively charged. Set the first price's `effective_at` to the charging start; earlier intervals are `waived_pre_pricing`.
 
 ## Runtime agent pages
 

@@ -241,6 +241,8 @@ enum Timer {
   DeviceSetupWatch(Int, Int)
   // Settings › Compute's next read while something prepares (compute.pion): (lease_gen, visit).
   Compute(Int, Int)
+  // Settings › Team Workspace › Usage coalesced trailing overview refresh (team.pion): (team_epoch, workspace_id).
+  TeamOverviewRefresh(Int, String)
   // A batch whose answer is wanted has had none for `KEEP_ANSWER_MS` (`keep_batch`): its id.
   KeepAnswer(Int)
 }
@@ -578,7 +580,6 @@ pub struct Core {
   mut workspaces_answered : Int
   mut point_to_ask_enabled : Bool
   mut proactivity_enabled : Bool
-  mut home_spaces_enabled : Bool
   mut desktop_flags_request : Int
   mut desktop_request : Option[Int]
   desktop_writes : Array[(String, Bool)]
@@ -683,6 +684,7 @@ pub struct Core {
   mut obt : ObTasksState
   mut rec : RecState
   mut upcoming : UpcomingMeetingsState
+  home_rows : HomeLayoutState
   mut devices : DevicesState
   // A Task's details changed by hand, its run and Worker sessions (task_places.pion).
   mut task_edits : TaskEditsState
@@ -795,6 +797,10 @@ fn new_tasks_state() -> TasksState {
   }
 }
 
+pub fn Core::is_mobile(self : Core) -> Bool {
+  self.info.client_kind == comma_protocol::ClientKind::Ios || self.info.client_kind == comma_protocol::ClientKind::Android
+}
+
 pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
   let kind = match info.client_kind {
     comma_protocol::ClientKind::Web => comma_protocol::AuthorityKind::WebCookie
@@ -857,7 +863,6 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     workspaces_answered: -1,
     point_to_ask_enabled: false,
     proactivity_enabled: false,
-    home_spaces_enabled: false,
     desktop_flags_request: -1,
     desktop_request: None,
     desktop_writes: [],
@@ -921,6 +926,7 @@ pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
     obt: new_ob_tasks_state(),
     rec: new_rec_state(),
     upcoming: new_upcoming_meetings_state(),
+    home_rows: new_home_layout_state(),
     devices: new_devices_state(),
     task_edits: new_task_edits(),
     conn: new_conn_state(),
@@ -1267,6 +1273,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
   self.observe_task_feed()
   self.settle_open_feed_replies()
   self.observe_location_sharing()
+  self.observe_home_layout()
   // (where the host stays on, the account's workspaces follow the stations hosting their unfinished Tasks)
   self.keep_stations_linked()
   self.stepping = false
@@ -1436,6 +1443,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::DevicesPoll(gen, visit) => self.on_devices_poll(gen, visit)
     Timer::DevicesExpiry(gen, visit) => self.on_devices_expiry(gen, visit)
     Timer::Compute(gen, visit) => self.on_compute_timer(gen, visit)
+    Timer::TeamOverviewRefresh(epoch, ws) => self.on_team_overview_timer(epoch, ws)
     Timer::KeepAnswer(id) => self.on_keep_deadline(id)
     Timer::Meeting(t) => self.on_meeting_timer(t)
     Timer::VoiceCall(t) => self.on_voice_call_timer(t)
@@ -1848,7 +1856,7 @@ fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
     self.extra.mesh_at_launch = self.extra.prefs.get("computerMesh").unwrap_or("on")
   }
   self.stations_start(entries)
-  self.meeting_start(entries)
+  self.meeting_start(entries, self.store_whole)
   self.restore_cache(entries)
   self.legacy_core_start(entries)
   self.start_session()

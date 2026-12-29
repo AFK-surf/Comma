@@ -3,23 +3,25 @@ import {
   ChatPanelFile,
   ChatPanelImageComparisons,
   ChatPanelImageGroup,
+  ChatPanelMediaSurfaceProvider,
   type ChatPanelImageCompareImage,
   type ChatPanelImageGroupImage,
 } from "@comma/ui/components/chat-panel";
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useMemo, useState } from "react";
 import type {
   ChatAttachment,
   ChatImagePreviewRef,
   LocalFilePreview,
 } from "@comma/core/chat";
-import {
-  ChatImageGeneratingCard,
-  ChatImageRevealOverlay,
-} from "../activity/ChatImageGeneratingCard";
-import { ChatImageRevealContext } from "../activity/chatImageGenerationLifecycle";
+import { ChatMediaGeneratingCard } from "../activity/ChatMediaGeneratingCard";
+import { useMediaLanding } from "../activity/useMediaLanding";
+import { MessageInlineAudio } from "../inline/MessageInlineAudio";
 import { MessageInlineVideo } from "../inline/MessageInlineVideo";
 import type { BeforeAfterImagePair } from "../rows/assistant/messageMarkdownImages";
-import { ThreadFileSourceContext } from "../threadContexts";
+import {
+  ThreadFileSourceContext,
+  ThreadKeepMessageMountedContext,
+} from "../threadContexts";
 import { AttachmentPill } from "./AttachmentPill";
 import { AttachmentPreviewCard, opensAsPreviewCard } from "./AttachmentPreviewCard";
 import { attachmentLabel, formatAttachmentSize } from "./attachmentLabels";
@@ -28,7 +30,7 @@ import { useImageGroupReveal } from "./images/useImageGroupReveal";
 import { useImagePreviews, type ImagePreviews } from "./images/useImagePreviews";
 import { useImagePreviewTargets } from "./images/useImagePreviewTargets";
 import { useAttachmentFileActions } from "./useAttachmentFileActions";
-import { useInlineVideos } from "./useInlineVideos";
+import { useInlineMedia } from "./useInlineMedia";
 import { useNearViewportActivation } from "./useNearViewportActivation";
 
 export function MessageAttachments({
@@ -65,12 +67,12 @@ export function MessageAttachments({
   // place; a user's own files keep their pills.
   const inlineMediaSection = section === "all";
   const sourceContext = useContext(ThreadFileSourceContext);
-  const revealContext = useContext(ChatImageRevealContext);
-  const shouldRevealMessage =
-    fromAgent &&
-    inlineMediaSection &&
-    revealContext?.revealMessageIds.has(messageId) === true;
-  const completedRevealImageIdsRef = useRef<Set<string>>(new Set());
+  const keepMessageMounted = useContext(ThreadKeepMessageMountedContext);
+  const keepMounted = useMemo(
+    () => keepMessageMounted && (() => keepMessageMounted(messageId)),
+    [keepMessageMounted, messageId]
+  );
+  const landsLive = fromAgent && inlineMediaSection;
   // The mounted message owns the deck and its loaded images. Scrolling only
   // gates unfinished acquisitions; it must not reset the presentation.
   const [imageGroupExpanded, setImageGroupExpanded] = useState(false);
@@ -81,13 +83,13 @@ export function MessageAttachments({
     onPreviewLocalFile,
     showImages,
   });
-  const { handleVideoUnavailable, inlineVideos } = useInlineVideos(
+  const { handleMediaUnavailable, inlineMedia } = useInlineMedia(
     attachments,
     inlineMediaSection,
     sourceContext
   );
   const { imageGroupActivated, nearViewport, previewElementRef } =
-    useNearViewportActivation(targets.previewImages, inlineVideos);
+    useNearViewportActivation(targets.previewImages, inlineMedia);
   const images = useImagePreviews({
     attachments,
     fromAgent,
@@ -175,68 +177,34 @@ export function MessageAttachments({
   // neither hold overlays nor block `markRevealed`.
   const collapsedStackVisibleLimit =
     rawDisplayEntries.length > 3 && !imageGroupExpanded ? 3 : rawDisplayEntries.length;
-  const visibleRevealIdsKey = rawDisplayEntries
-    .flatMap((entry, visibleIndex) =>
+  const imageLanding = useMediaLanding({
+    enabled: landsLive,
+    ids: rawDisplayEntries.flatMap((entry, visibleIndex) =>
       entry.kind === "ready" && visibleIndex < collapsedStackVisibleLimit
         ? [entry.imageId]
         : []
-    )
-    .join("\n");
-  const visibleRevealIds = useMemo(
-    () => (visibleRevealIdsKey ? visibleRevealIdsKey.split("\n") : []),
-    [visibleRevealIdsKey]
-  );
-  const markRevealedIfComplete = useCallback(() => {
-    if (!shouldRevealMessage || !imageGroupSettled) return;
-    if (visibleRevealIds.every((id) => completedRevealImageIdsRef.current.has(id))) {
-      revealContext?.markRevealed(messageId);
-    }
-  }, [
-    imageGroupSettled,
+    ),
+    kind: "image",
     messageId,
-    revealContext,
-    shouldRevealMessage,
-    visibleRevealIds,
-  ]);
-  const handleImageRevealComplete = useCallback(
-    (imageId: string) => {
-      completedRevealImageIdsRef.current.add(imageId);
-      markRevealedIfComplete();
-    },
-    [markRevealedIfComplete]
-  );
-  useEffect(() => {
-    markRevealedIfComplete();
-  }, [markRevealedIfComplete]);
+    settled: imageGroupSettled,
+  });
   const displayImages: ChatPanelImageGroupImage[] = rawDisplayEntries.map(
     (entry, visibleIndex) => {
       const isVisibleSlot = visibleIndex < collapsedStackVisibleLimit;
       if (entry.kind === "ready") {
-        if (
-          shouldRevealMessage &&
-          isVisibleSlot &&
-          !completedRevealImageIdsRef.current.has(entry.imageId)
-        ) {
-          return {
-            ...entry.ready.image,
-            overlay: (
-              <ChatImageRevealOverlay
-                nodeId={entry.imageId}
-                onComplete={() => handleImageRevealComplete(entry.imageId)}
-              />
-            ),
-          };
-        }
-        return entry.ready.image;
+        const overlay = imageLanding.overlay(entry.imageId);
+        return overlay ? { ...entry.ready.image, overlay } : entry.ready.image;
       }
       return {
         alt: attachmentLabel(entry.attachment, messagesApi),
         id: entry.imageId,
         loading: true,
         src: "",
-        ...(shouldRevealMessage && isVisibleSlot
+        ...(imageLanding.landing && isVisibleSlot
           ? {
-              overlay: <ChatImageGeneratingCard fill nodeId={entry.imageId} />,
+              overlay: (
+                <ChatMediaGeneratingCard fill kind="image" nodeId={entry.imageId} />
+              ),
             }
           : {}),
       };
@@ -247,7 +215,7 @@ export function MessageAttachments({
       ? []
       : attachments.flatMap((attachment, position) =>
           targets.imagePositions.has(position) ||
-          inlineVideos.some((video) => video.position === position)
+          inlineMedia.some((media) => media.position === position)
             ? []
             : [{ attachment, position }]
         );
@@ -262,6 +230,28 @@ export function MessageAttachments({
     attachments,
     messageId,
     sourceContext
+  );
+
+  const inlineIds = (kind: "audio" | "video") =>
+    inlineMedia.flatMap((media) =>
+      media.kind === kind ? [String(media.position)] : []
+    );
+  const videoLanding = useMediaLanding({
+    enabled: landsLive,
+    ids: inlineIds("video"),
+    kind: "video",
+    messageId,
+  });
+  const audioLanding = useMediaLanding({
+    enabled: landsLive,
+    ids: inlineIds("audio"),
+    kind: "audio",
+    messageId,
+  });
+  const { landed: audioLanded } = audioLanding;
+  const handleAudioLanded = useCallback(
+    (position: number) => audioLanded(String(position)),
+    [audioLanded]
   );
 
   return (
@@ -312,34 +302,52 @@ export function MessageAttachments({
           count={placeholderImageCount}
           expanded={imageGroupExpanded}
           renderCardOverlay={
-            shouldRevealMessage
+            imageLanding.landing
               ? (index) => (
-                  <ChatImageGeneratingCard fill nodeId={`${messageId}:${index}`} />
+                  <ChatMediaGeneratingCard
+                    fill
+                    kind="image"
+                    nodeId={`${messageId}:${index}`}
+                  />
                 )
               : undefined
           }
         />
       ) : null}
-      {sourceContext
-        ? inlineVideos.flatMap(({ mediaType, position }) => {
+      {inlineMedia.length > 0 ? (
+        <ChatPanelMediaSurfaceProvider keepMounted={keepMounted}>
+          {inlineMedia.map((media) => {
+            const { kind, position } = media;
             const source = fileSources.get(position);
-            return source
-              ? [
-                  <MessageInlineVideo
-                    active={imageGroupActivated}
-                    beginAttempt={beginAttempt}
-                    fromAgent={fromAgent}
-                    key={`video:${position}`}
-                    mediaType={mediaType}
-                    onUnavailable={handleVideoUnavailable}
-                    position={position}
-                    source={source}
-                    testId={`chat-attachment-video-${messageId}-${position}`}
-                  />,
-                ]
-              : [];
-          })
-        : null}
+            if (!source) return null;
+            const shared = {
+              active: imageGroupActivated,
+              beginAttempt,
+              onUnavailable: handleMediaUnavailable,
+              position,
+              source,
+              testId: `chat-attachment-${kind}-${messageId}-${position}`,
+            };
+            return media.kind === "video" ? (
+              <MessageInlineVideo
+                {...shared}
+                fromAgent={fromAgent}
+                key={`video:${position}`}
+                mediaType={media.mediaType}
+                overlay={videoLanding.overlay(String(position))}
+              />
+            ) : (
+              <MessageInlineAudio
+                {...shared}
+                key={`audio:${position}`}
+                landing={audioLanding.landing}
+                mediaType={media.mediaType}
+                onLanded={handleAudioLanded}
+              />
+            );
+          })}
+        </ChatPanelMediaSurfaceProvider>
+      ) : null}
       {fileAttachments.length > 0 ? (
         <div className="comma-chat-file-card-column">
           {fileAttachments.map(({ attachment, position }) => {

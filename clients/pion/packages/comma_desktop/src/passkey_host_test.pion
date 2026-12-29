@@ -390,7 +390,7 @@ test "passkey page: a request from the main frame shows the dialog; the page's c
   let done = book.take_settled()
   debug_assert(pk_named(done, "NotAllowedError") && done[0].document == pk_d1 && done[0].id == 1 && book.prompt(1) is None, "the page's cancel ends it")
   match passkey_settle_script(pages, done[0]) {
-    Some(js) => debug_assert(js == "globalThis.__commaPasskeys?.settle(\"" + pk_d1 + "\", 1, " + comma_host::passkey_outcome_json(done[0].outcome) + ")", "the outcome as JSON to the document that asked: \{js}")
+    Some(js) => debug_assert(js == "window.__commaPasskeys?.settle(\"" + pk_d1 + "\", 1, " + comma_host::passkey_outcome_json(done[0].outcome) + ")", "the outcome as JSON to the document that asked: \{js}")
     None => abort("not handed back")
   }
 }
@@ -454,6 +454,10 @@ test "passkey page: a new document, a closed tab or another account ends the req
 
 test "passkey page: through Invar's browser view: the guard as its preload, the page's words with the web view's origin, the outcome run in its main frame" {
   debug_assert(browser_passkey_bridged(0) && !browser_passkey_bridged(3) && !browser_passkey_bridged(5), "a bridge only where the web view gives the origin (macOS)")
+  debug_assert(browser_passkey_preload(0).ends_with("(undefined, undefined, false, bridge);\n"), "macOS passes the bridge to the passkey guard")
+  debug_assert(browser_passkey_preload(3).ends_with("(undefined, undefined, true, undefined);\n"), "Windows leaves passkeys to the system dialog and never passes the bridge")
+  debug_assert(browser_passkey_preload(5).ends_with("(undefined, undefined, false, undefined);\n"), "Linux never passes the bridge to the passkey guard")
+  debug_assert(!browser_page_preload(3).contains(", bridge);") && !browser_page_preload(5).contains(", bridge);"), "non-macOS page preloads never hand the bridge to the passkey guard")
   let book = comma_host::BrowserPasskeys::new(pk_keys)
   let pages = PasskeyPages::new()
   let preload = browser_passkey_preload(0)
@@ -488,7 +492,7 @@ test "passkey page: through Invar's browser view: the guard as its preload, the 
   t.frame()
   let ran = t.view_scripts(v.id())
   let shown = ran.join(" | ")
-  debug_assert(ran.length() == 1 && ran[0].starts_with("globalThis.__commaPasskeys?.settle(\"" + pk_d1 + "\", 1, {\"error\":"), "the outcome run in the page: \{shown}")
+  debug_assert(ran.length() == 1 && ran[0].starts_with("window.__commaPasskeys?.settle(\"" + pk_d1 + "\", 1, {\"error\":"), "the outcome run in the page: \{shown}")
   t.dispose()
 }
 

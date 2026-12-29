@@ -1,0 +1,642 @@
+// Single SQLite persistence layer for `station_tasks_core` over `station_store` (`station.db` v12).
+//
+// Uses the authoritative `<data_dir>/station.db` (`PRAGMA user_version = 12`) via `station_store::Store::open`,
+// keeping all task/session/thread/entry/delivery/post data in native v12 tables and only Pion-specific
+// turn runtime metadata in `pion_turn_*` sidecar tables updated in the same `BEGIN IMMEDIATE` transaction.
+// Preserves the OS-kernel exclusive ownership guard (`station_tasks.owner.db` in `BEGIN EXCLUSIVE`).
+
+import "base_codec"
+import "fs"
+import "rand"
+import "sql_db"
+import "station_store"
+
+pub let STATION_DB_FILENAME : String = "station.db"
+pub let OWNER_DB_FILENAME : String = "station_tasks.owner.db"
+pub let DEFAULT_BUSY_TIMEOUT_MS : Int = 5000
+
+// ── In-process live turn registry & local ownership map ──────────────────────
+
+struct LiveTurnRegistry {
+  mut boot_id : String
+  mut next_id : Int64
+  active : Map[String, Bool]
+  local_owners : Map[String, String]
+}
+
+let LIVE_TURNS : Mutex[LiveTurnRegistry] = Mutex::new(LiveTurnRegistry::{
+  boot_id: "",
+  next_id: 0L,
+  active: Map::new(),
+  local_owners: Map::new(),
+})
+
+pub fn ensure_boot_id(w : World) -> Unit {
+  let candidate = match rand::random_hex(w, 12) {
+    Ok(h) => h
+    Err(_) => "boot"
+  }
+  LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> Unit {
+    if reg.boot_id == "" {
+      reg.boot_id = candidate
+    }
+  })
+}
+
+fn next_handle_id() -> String {
+  LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> String {
+    if reg.boot_id == "" {
+      reg.boot_id = "mem"
+    }
+    reg.next_id = reg.next_id + 1L
+    reg.boot_id + ":h" + reg.next_id.to_string()
+  })
+}
+
+pub fn register_live_turn_token() -> String {
+  LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> String {
+    if reg.boot_id == "" {
+      reg.boot_id = "mem"
+    }
+    reg.next_id = reg.next_id + 1L
+    let tok = reg.boot_id + ":" + reg.next_id.to_string()
+    reg.active.set(tok, true)
+    tok
+  })
+}
+
+pub fn unregister_live_turn_token(token : String) -> Unit {
+  if token == "" {
+    return
+  }
+  LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> Unit {
+    reg.active.remove(token)
+  })
+}
+
+pub fn is_live_turn_token(token : String) -> Bool {
+  if token == "" {
+    return false
+  }
+  LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> Bool {
+    match reg.active.get(token) {
+      Some(true) => true
+      _ => false
+    }
+  })
+}
+
+// ── Cross-process OS-kernel exclusive OwnerGuard ─────────────────────────────
+
+/// Pluggable exclusive turn-ownership guard for a data directory.
+/// File-backed stores use a non-blocking OS-kernel exclusive lock (`station_tasks.owner.db`
+/// in `BEGIN EXCLUSIVE` with `wait_ms=0`), automatically released by the OS kernel on exit/crash.
+pub struct OwnerGuard {
+  pub try_acquire : () -> Result[Bool, String]
+  pub release : () -> Unit
+  pub is_held : () -> Bool
+}
+
+fn make_file_owner_guard(owner_key : String, owner_db_path : String, handle_id : String) -> OwnerGuard {
+  let held_db : Array[Option[sql_db::Db]] = [None]
+  let is_held_fn = fn() -> Bool {
+    !(held_db[0] is None)
+  }
+  let try_acquire_fn = fn() -> Result[Bool, String] {
+    if !(held_db[0] is None) {
+      return Ok(true)
+    }
+    // 1. Reserve in-process ownership first so POSIX fcntl locks are never dropped
+    //    by a second handle in the same process opening and closing the same inode.
+    let claimed_local = LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> Bool {
+      match reg.local_owners.get(owner_key) {
+        Some(existing) if existing != handle_id => false
+        _ => {
+          reg.local_owners.set(owner_key, handle_id)
+          true
+        }
+      }
+    })
+    if !claimed_local {
+      return Ok(false)
+    }
+    // 2. Acquire non-blocking OS-kernel exclusive lock via SQLite BEGIN EXCLUSIVE (wait_ms=0).
+    let odb = match sql_db::Db::create_isolated(owner_db_path, wait_ms=0) {
+      Ok(d) => d
+      Err(e) => {
+        LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> Unit {
+          if reg.local_owners.get(owner_key) == Some(handle_id) {
+            reg.local_owners.remove(owner_key)
+          }
+        })
+        if sql_db::is_busy(e) {
+          return Ok(false)
+        }
+        return Err("open owner lock db: " + e.message)
+      }
+    }
+    let _ = odb.set_busy_timeout_ms(0)
+    match odb.exec("BEGIN EXCLUSIVE") {
+      Ok(_) => {
+        held_db[0] = Some(odb)
+        Ok(true)
+      }
+      Err(e) => {
+        odb.close()
+        LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> Unit {
+          if reg.local_owners.get(owner_key) == Some(handle_id) {
+            reg.local_owners.remove(owner_key)
+          }
+        })
+        if sql_db::is_busy(e) {
+          Ok(false)
+        } else {
+          Err("acquire owner lock: " + e.message)
+        }
+      }
+    }
+  }
+  let release_fn = fn() -> Unit {
+    match held_db[0] {
+      Some(odb) => {
+        let _ = odb.exec("ROLLBACK")
+        odb.close()
+        held_db[0] = None
+      }
+      None => ()
+    }
+    LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> Unit {
+      if reg.local_owners.get(owner_key) == Some(handle_id) {
+        reg.local_owners.remove(owner_key)
+      }
+    })
+  }
+  OwnerGuard::{ try_acquire: try_acquire_fn, release: release_fn, is_held: is_held_fn }
+}
+
+fn make_memory_owner_guard(owner_key : String, handle_id : String) -> OwnerGuard {
+  let held = [false]
+  let try_acquire_fn = fn() -> Result[Bool, String] {
+    if held[0] {
+      return Ok(true)
+    }
+    let ok = LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> Bool {
+      match reg.local_owners.get(owner_key) {
+        Some(existing) if existing != handle_id => false
+        _ => {
+          reg.local_owners.set(owner_key, handle_id)
+          true
+        }
+      }
+    })
+    if ok {
+      held[0] = true
+    }
+    Ok(ok)
+  }
+  let release_fn = fn() -> Unit {
+    held[0] = false
+    LIVE_TURNS.with_lock(fn(reg : LiveTurnRegistry) -> Unit {
+      if reg.local_owners.get(owner_key) == Some(handle_id) {
+        reg.local_owners.remove(owner_key)
+      }
+    })
+  }
+  OwnerGuard::{ try_acquire: try_acquire_fn, release: release_fn, is_held: fn() -> Bool { held[0] } }
+}
+
+// ── Pion-only runtime sidecar tables inside `station.db` v12 ─────────────────
+
+fn pion_turn_schema_ddl() -> String {
+  let lines = [
+    "CREATE TABLE IF NOT EXISTS pion_turn_sessions (",
+    "  session_key TEXT PRIMARY KEY,",
+    "  peer TEXT NOT NULL,",
+    "  task TEXT NOT NULL,",
+    "  slot TEXT NOT NULL,",
+    "  is_primary INTEGER NOT NULL DEFAULT 0,",
+    "  state TEXT NOT NULL DEFAULT 'idle',",
+    "  turn_phase TEXT NOT NULL DEFAULT 'idle',",
+    "  state_since_ms INTEGER,",
+    "  last_failure TEXT,",
+    "  last_turn_outcome TEXT,",
+    "  generation INTEGER NOT NULL DEFAULT 1,",
+    "  owner_token TEXT,",
+    "  updated_at INTEGER NOT NULL",
+    ");",
+    "CREATE TABLE IF NOT EXISTS pion_turn_delivery_meta (",
+    "  session_key TEXT NOT NULL,",
+    "  thread INTEGER NOT NULL,",
+    "  n INTEGER NOT NULL,",
+    "  in_flight_gen INTEGER,",
+    "  auto_run INTEGER NOT NULL DEFAULT 1,",
+    "  PRIMARY KEY (session_key, thread, n)",
+    ");",
+    "CREATE INDEX IF NOT EXISTS idx_pion_running_profiles ON sessions(profile) WHERE running=1;",
+    "CREATE INDEX IF NOT EXISTS idx_pion_turn_delivery_meta_inflight ON pion_turn_delivery_meta (session_key, in_flight_gen);",
+    "CREATE TABLE IF NOT EXISTS pion_turn_entry_meta (",
+    "  thread INTEGER NOT NULL,",
+    "  n INTEGER NOT NULL,",
+    "  host_seq INTEGER,",
+    "  author_session TEXT,",
+    "  PRIMARY KEY (thread, n)",
+    ");",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_pion_turn_entry_host_seq ON pion_turn_entry_meta (thread, host_seq) WHERE host_seq IS NOT NULL;",
+    "CREATE TABLE IF NOT EXISTS proactive_local_cli_preferences (",
+    "  user_id TEXT NOT NULL,",
+    "  workspace_id TEXT NOT NULL,",
+    "  device_id TEXT NOT NULL,",
+    "  runtime TEXT NOT NULL,",
+    "  enabled INTEGER NOT NULL,",
+    "  updated_at INTEGER NOT NULL,",
+    "  PRIMARY KEY (user_id, workspace_id, device_id, runtime)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS proactive_local_cli_confirmations (",
+    "  action_generation TEXT PRIMARY KEY,",
+    "  user_id TEXT NOT NULL,",
+    "  workspace_id TEXT NOT NULL,",
+    "  device_id TEXT NOT NULL,",
+    "  runtime TEXT NOT NULL,",
+    "  target_dir TEXT NOT NULL,",
+    "  expires_at INTEGER NOT NULL,",
+    "  recorded_at INTEGER NOT NULL",
+    ");",
+    "CREATE INDEX IF NOT EXISTS proactive_local_cli_confirmations_expiry ON proactive_local_cli_confirmations (expires_at);",
+    "CREATE TABLE IF NOT EXISTS proactive_local_cli_choices (",
+    "  user_id TEXT NOT NULL,",
+    "  workspace_id TEXT NOT NULL,",
+    "  device_id TEXT NOT NULL,",
+    "  runtime TEXT NOT NULL,",
+    "  target_dir TEXT NOT NULL,",
+    "  updated_at INTEGER NOT NULL,",
+    "  PRIMARY KEY (user_id, workspace_id, device_id)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS proactive_local_cli_revisions (",
+    "  user_id TEXT NOT NULL,",
+    "  workspace_id TEXT NOT NULL,",
+    "  device_id TEXT NOT NULL,",
+    "  revision INTEGER NOT NULL,",
+    "  PRIMARY KEY (user_id, workspace_id, device_id)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS proactive_local_cli_consumed (",
+    "  action_generation TEXT PRIMARY KEY,",
+    "  peer TEXT NOT NULL,",
+    "  task TEXT NOT NULL,",
+    "  user_id TEXT NOT NULL,",
+    "  workspace_id TEXT NOT NULL,",
+    "  device_id TEXT NOT NULL,",
+    "  runtime TEXT NOT NULL,",
+    "  target_dir TEXT NOT NULL,",
+    "  session_id TEXT NOT NULL DEFAULT '',",
+    "  consumed_at INTEGER NOT NULL",
+    ");",
+  ]
+  let sb = StringBuilder::new()
+  for i in 0..<lines.length() {
+    if i > 0 {
+      sb.write_byte(10 as Byte)
+    }
+    sb.write_string(lines[i])
+  }
+  sb.to_string()
+}
+
+/// Single SQLite database handle backing `TaskEngine`, `SessionHub`, and `LocalAdmin`,
+/// anchored on `<data_dir>/station.db` (`station_store` v12).
+pub struct TaskDb {
+  db : sql_db::Db
+  db_path : String
+  real_dir_fn : (String) -> Option[String]
+  owner_guard : OwnerGuard
+  mut closed : Bool
+}
+
+pub fn is_absolute_dir_path(path : String) -> Bool {
+  let b = path.to_bytes()
+  if b.length() == 0 {
+    return false
+  }
+  if b[0].to_int() == 47 {
+    return true
+  }
+  if b.length() >= 3 {
+    let c0 = b[0].to_int()
+    let is_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+    let c1 = b[1].to_int()
+    let c2 = b[2].to_int()
+    if is_alpha && c1 == 58 && (c2 == 47 || c2 == 92) {
+      return true
+    }
+  }
+  false
+}
+
+fn normalize_lexical_abs_path(path : String) -> Option[String] {
+  if !is_absolute_dir_path(path) {
+    return None
+  }
+  let b = path.to_bytes()
+  let mut prefix = "/"
+  let mut start = 1
+  if b[0].to_int() != 47 {
+    prefix = b.slice(0, 2).to_string() + "\\"
+    start = 3
+  }
+  let parts : Array[String] = []
+  let mut i = start
+  let mut seg_start = start
+  while i <= b.length() {
+    let is_sep = i == b.length() || b[i].to_int() == 47 || b[i].to_int() == 92
+    if is_sep {
+      if i > seg_start {
+        let seg = b.slice(seg_start, i).to_string()
+        if seg == "." {
+          ()
+        } else if seg == ".." {
+          if parts.length() > 0 {
+            let _ = parts.pop()
+          }
+        } else {
+          parts.push(seg)
+        }
+      }
+      seg_start = i + 1
+    }
+    i = i + 1
+  }
+  if parts.length() == 0 {
+    return Some(prefix)
+  }
+  let sep = if prefix == "/" { "/" } else { "\\" }
+  let sb = StringBuilder::new()
+  sb.write_string(prefix)
+  for idx in 0..<parts.length() {
+    if idx > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(parts[idx])
+  }
+  Some(sb.to_string())
+}
+
+fn real_directory_on_disk(w : World, path : String) -> Option[String] {
+  if !is_absolute_dir_path(path) {
+    return None
+  }
+  let real = match fs::canonicalize_existing(w, path) {
+    Ok(r) => r
+    Err(_) => return None
+  }
+  match fs::stat(w, real) {
+    Ok(m) if m.kind is fs::FileKind::Dir => Some(real)
+    _ => None
+  }
+}
+
+pub fn station_db_path(data_dir : String) -> String {
+  path_join(data_dir, STATION_DB_FILENAME)
+}
+
+/// Path to the authoritative station database (`<data_dir>/station.db`).
+pub fn task_db_path(data_dir : String) -> String {
+  station_db_path(data_dir)
+}
+
+fn init_pion_turn_tables(db : sql_db::Db, is_memory : Bool, busy_timeout_ms : Int) -> Result[Unit, String] {
+  match db.set_busy_timeout_ms(busy_timeout_ms) {
+    Ok(_) => ()
+    Err(e) => return Err("set_busy_timeout: " + e.message)
+  }
+  if !is_memory {
+    match db.set_synchronous_normal() {
+      Ok(_) => ()
+      Err(e) => return Err("set_synchronous_normal: " + e.message)
+    }
+  }
+  match db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, String] {
+      match d.exec(pion_turn_schema_ddl()) {
+        Ok(_) => Ok(())
+        Err(e) => Err("init pion_turn schema: " + e.message)
+      }
+    },
+    fn(e : sql_db::SqlError) -> String { "init pion_turn schema tx: " + e.message },
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+pub fn TaskDb::open(
+  w : World,
+  data_dir : String,
+  busy_timeout_ms : Int = DEFAULT_BUSY_TIMEOUT_MS,
+  owner_guard : Option[OwnerGuard] = None,
+) -> Result[TaskDb, String] {
+  ensure_boot_id(w)
+  match fs::create_dir_all(w, data_dir) {
+    Ok(_) => ()
+    Err(e) => return Err("mkdir " + data_dir + ": " + e.message)
+  }
+  let db_path = station_db_path(data_dir)
+  let owner_db_path = path_join(data_dir, OWNER_DB_FILENAME)
+  let wait_ms = if busy_timeout_ms < 0 { 0 } else { busy_timeout_ms }
+  let store = match station_store::Store::open(w, db_path, None, fn() -> Int64 { 0L }) {
+    Ok(s) => s
+    Err(e) => return Err("open station.db " + db_path + ": " + e.message)
+  }
+  let db = store.db()
+  match init_pion_turn_tables(db, false, wait_ms) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return Err(e)
+    }
+  }
+  let real_dir_fn = fn(p : String) -> Option[String] {
+    real_directory_on_disk(w, p)
+  }
+  let hid = next_handle_id()
+  let og = match owner_guard {
+    Some(g) => g
+    None => make_file_owner_guard(owner_db_path, owner_db_path, hid)
+  }
+  Ok(TaskDb::{ db, db_path, real_dir_fn, owner_guard: og, closed: false })
+}
+
+pub fn TaskDb::open_memory(
+  owner_guard : Option[OwnerGuard] = None,
+  real_dir : Option[(String) -> Option[String]] = None,
+) -> Result[TaskDb, String] {
+  let db = match sql_db::Db::create_isolated(":memory:", wait_ms=DEFAULT_BUSY_TIMEOUT_MS) {
+    Ok(d) => d
+    Err(e) => return Err("open memory sqlite: " + e.message)
+  }
+  match station_store::init_schema(db, ":memory:") {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return Err("init station.db v12 schema: " + e.message)
+    }
+  }
+  match init_pion_turn_tables(db, true, DEFAULT_BUSY_TIMEOUT_MS) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return Err(e)
+    }
+  }
+  let hid = next_handle_id()
+  let og = match owner_guard {
+    Some(g) => g
+    None => make_memory_owner_guard("mem:" + hid, hid)
+  }
+  let rdf = match real_dir {
+    Some(f) => f
+    None => normalize_lexical_abs_path
+  }
+  Ok(TaskDb::{
+    db,
+    db_path: ":memory:",
+    real_dir_fn: rdf,
+    owner_guard: og,
+    closed: false,
+  })
+}
+
+pub fn TaskDb::db(self : TaskDb) -> sql_db::Db {
+  self.db
+}
+
+pub fn TaskDb::path(self : TaskDb) -> String {
+  self.db_path
+}
+
+pub fn TaskDb::is_closed(self : TaskDb) -> Bool {
+  self.closed
+}
+
+pub fn TaskDb::real_dir(self : TaskDb, p : String) -> Option[String] {
+  (self.real_dir_fn)(p)
+}
+
+pub fn TaskDb::is_dir(self : TaskDb, p : String) -> Bool {
+  !(self.real_dir(p) is None)
+}
+
+pub fn TaskDb::owner_guard(self : TaskDb) -> OwnerGuard {
+  self.owner_guard
+}
+
+pub fn TaskDb::try_acquire_ownership(self : TaskDb) -> Result[Bool, String] {
+  if self.closed {
+    return Err("closed")
+  }
+  (self.owner_guard.try_acquire)()
+}
+
+pub fn TaskDb::release_ownership(self : TaskDb) -> Unit {
+  (self.owner_guard.release)()
+}
+
+pub fn TaskDb::close(self : TaskDb) -> Result[Unit, String] {
+  if self.closed {
+    return Ok(())
+  }
+  self.closed = true
+  (self.owner_guard.release)()
+  self.db.close()
+  Ok(())
+}
+
+/// Runs `f` inside a single SQLite `BEGIN IMMEDIATE ... COMMIT` transaction (rollback on error).
+pub fn TaskDb::tx[T](self : TaskDb, f : (sql_db::Db) -> Result[T, String]) -> Result[T, String] {
+  if self.closed {
+    return Err("database is closed")
+  }
+  self.db.tx_err(f, fn(e : sql_db::SqlError) -> String { e.message })
+}
+
+/// Runs `f` inside `BEGIN IMMEDIATE ... COMMIT` returning `Result[T, TaskError]`.
+pub fn TaskDb::tx_task[T](self : TaskDb, f : (sql_db::Db) -> Result[T, TaskError]) -> Result[T, TaskError] {
+  if self.closed {
+    return Err(task_err("closed", "database is closed"))
+  }
+  self.db.tx_err(f, fn(e : sql_db::SqlError) -> TaskError { task_err("storage_error", e.message) })
+}
+
+pub fn TaskDb::load_kv(self : TaskDb, key : String) -> Result[Option[String], String] {
+  if self.closed {
+    return Err("database is closed")
+  }
+  let mut found : Option[String] = None
+  match self.db.each_row_args(
+    "SELECT value FROM meta WHERE key = ?",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(cur.str(0))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(e.message)
+  }
+}
+
+pub fn TaskDb::save_kv(self : TaskDb, key : String, val_str : String) -> Result[Unit, String] {
+  self.tx(fn(d : sql_db::Db) -> Result[Unit, String] {
+    match d.run_args(
+      "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [sql_db::SqlArg::Str(key), sql_db::SqlArg::Str(val_str)],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+  })
+}
+
+// ── SQLite argument & JSON array helpers ─────────────────────────────────────
+
+pub fn sql_opt_str(v : Option[String]) -> sql_db::SqlArg {
+  match v {
+    Some(s) => sql_db::SqlArg::Str(s)
+    None => sql_db::SqlArg::Null
+  }
+}
+
+pub fn sql_opt_i64(v : Option[Int64]) -> sql_db::SqlArg {
+  match v {
+    Some(n) => sql_db::SqlArg::I64(n)
+    None => sql_db::SqlArg::Null
+  }
+}
+
+pub fn sql_bool(b : Bool) -> sql_db::SqlArg {
+  sql_db::SqlArg::I64(if b { 1L } else { 0L })
+}
+
+pub fn encode_str_list(items : Array[String]) -> String {
+  base_codec::json_stringify(jstr_arr(items))
+}
+
+pub fn decode_str_list(raw : String) -> Array[String] {
+  match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Arr(arr)) => {
+      let out : Array[String] = []
+      for item in arr {
+        match item {
+          base_codec::Json::Str(s) => out.push(s)
+          _ => ()
+        }
+      }
+      out
+    }
+    _ => []
+  }
+}
+
+pub fn decode_opt_str_list(raw : Option[String]) -> Option[Array[String]] {
+  match raw {
+    Some(s) => Some(decode_str_list(s))
+    None => None
+  }
+}

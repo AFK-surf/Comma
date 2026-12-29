@@ -23,6 +23,7 @@ config :salix_im, group_coverage_dashboard_names_since: ~U[1970-01-01 00:00:00Z]
 # to a host other than this machine fails the test that made it
 # (SystemsRuntime.NetworkGuard, docs/testing.md#no-real-network).
 config :systems_runtime, network_guard: true
+config :comma_core, :home_weather_disable_network, true
 
 # Provider endpoints in tests are loopback mock listeners, so the
 # public-host egress gate is off unless a test binds it on
@@ -209,7 +210,6 @@ config :salix_im, :directory_sync, false
 # Collaborative Task pre-wake gate timers run only when a test opts in.
 config :salix_im, :collaboration_wake_gate_enabled, false
 config :salix_im, :group_triage_intake_gate, nil
-config :salix_im, :group_triage_fork, nil
 # The meeting projection's drift audit lists the shared S3 fake every 5 minutes
 # beside every test, and a SystemsSim world that hosts the fake fails on a call
 # from outside it. A test starts its own auditor (salix_meet_test.exs).
@@ -220,7 +220,8 @@ config :comma_web,
   api_token: "test-token",
   session_cookie: [secure: false],
   colab_install_reconciler_enabled: false,
-  whiteboard_ai_activity_tick: false
+  whiteboard_ai_activity_tick: false,
+  home_widget_refresh_sweep: false
 
 config :comma_core, :auth,
   challenge_store: Comma.AuthChallengeStore.Memory,
@@ -339,7 +340,9 @@ config :billing_apple,
   bundle_id: "surf.comma.test"
 
 config :billing_core, :pending_charge_worker_enabled, false
+config :billing_core, :media_job_sweeper_enabled, false
 config :billing_core, :llm_usage_worker_enabled, false
+config :billing_core, :pricing_coverage_cache_ttl_ms, 0
 
 config :billing_core, BillingCore.Repo,
   after_connect: {SystemsRuntime.DbClock, :after_connect, []},
@@ -418,7 +421,8 @@ config :salix_web,
   cloud_vm_archive_gc: false,
   coding_sandboxes: false,
   l4es_recent: false,
-  llm_usage_rollup: false
+  llm_usage_rollup: false,
+  twilio_balance: false
 
 config :salix_agent,
   subscription_quota_worker: false,
@@ -608,6 +612,7 @@ config :salix_im,
   telegram_api_base_url: "http://127.0.0.1:1",
   slack_api_base_url: "http://127.0.0.1:1/api",
   slack_files_base_url: "http://127.0.0.1:1",
+  lark_audience_mod: SalixIM.TestSupport.HomeAudience,
   lark_api_base_url: "http://127.0.0.1:1/open-apis",
   lark_socket_base_url: "http://127.0.0.1:1",
   wecom_socket_url: "ws://127.0.0.1:1",

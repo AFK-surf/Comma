@@ -1,0 +1,812 @@
+// A workspace's Home as the server keeps it (`/v1/comma/workspaces/:workspace_id/home`, `CommaWeb.HomeLayoutEndpoints`):
+// its Spaces, the widgets in each, and what a change says of them. One change is read the same way whether it is the
+// answer to a write of this device's or the event of another's.
+
+import "json"
+
+///|
+/// A Space as the server keeps it; its theme as the JSON text it came as ("" none).
+#derive(Eq)
+pub struct HomeSpaceRow {
+  pub id : String
+  pub name : String
+  pub icon : String
+  pub theme : String
+  pub sort_order : Int
+  pub is_default : Bool
+  pub revision : Int64
+  pub created_at : Int64
+}
+
+///|
+/// One thing done in a widget's page (`home_widget_records`): its name in the page's state, its value as JSON text, and
+/// when. They are the widget's, whichever version of its page is there.
+#derive(Eq)
+pub struct HomeRecordRow {
+  pub key : String
+  pub value : String
+  pub updated_at : Int64
+}
+
+///|
+/// A widget as the server keeps it. `kind`: builtin | loop_ui | schedule_ui | custom_ui; `phase`: working | pinned |
+/// done | archived; `col` 1 stands beside the one before it; `ui` is its page as JSON text ("" none) and
+/// `ui_ref` that page's id, `view_rev` counting its versions; `state` what else is kept with it, as JSON text;
+/// `records` what was done in its page.
+#derive(Eq)
+pub struct HomeWidgetRow {
+  pub id : String
+  pub space_id : String
+  pub kind : String
+  pub size : String
+  pub sort_order : Int
+  pub col : Int
+  pub title : String
+  pub phase : String
+  pub placement_owner : String
+  pub ui_ref : String
+  pub ui : String
+  pub view_rev : Int64
+  pub loop_id : String
+  pub schedule_id : String
+  pub conversation_id : String
+  pub source_loop_task_id : String
+  pub message_id : String
+  pub builtin : String
+  pub state : String
+  pub records : Array[HomeRecordRow]
+  pub revision : Int64
+  pub created_at : Int64
+  pub updated_at : Int64
+}
+
+///|
+/// The whole of it, each list in the order it is shown; `dismissed`: Home's own widgets taken off.
+#derive(Eq)
+pub struct HomeLayoutRows {
+  pub spaces : Array[HomeSpaceRow]
+  pub widgets : Array[HomeWidgetRow]
+  pub dismissed : Array[String]
+  pub dismissed_loops : Array[String]
+  pub revision : Int64
+  pub snapshot_revision : Int64
+  pub deleted_widget_revs : Array[(String, Int64)]
+  pub deleted_space_revs : Array[(String, Int64)]
+}
+
+///|
+/// One write: its method, its path under `home/`, its body as JSON text ("" none).
+#derive(Eq)
+pub struct HomeRequest {
+  pub verb : String
+  pub tail : String
+  pub body : String
+}
+
+///|
+/// As much as the server keeps of a widget's page: how many things, how long a name, how much in one (UTF-8 bytes).
+pub let HOME_RECORDS_MAX : Int = 256
+
+pub let HOME_RECORD_KEY_MAX : Int = 128
+
+pub let HOME_RECORD_MAX_BYTES : Int = 16384
+
+///|
+/// What the write of `records` (name, value as JSON text) done in the page of `widget` is.
+pub fn home_records_request(widget : String, records : Array[(String, String)]) -> HomeRequest {
+  let out : Array[(String, json::Json)] = []
+  for r in records {
+    out.push((r.0, kept_json(r.1)))
+  }
+  HomeRequest::{ verb: "PUT", tail: "widgets/" + enc(widget) + "/records", body: encode(jobj([("records", jobj(out))])) }
+}
+
+///|
+/// The one write that sets what `self` and then `next` do; None where they are not both parts of the same thing. Each
+/// says only what it sets, so the later one's is on top.
+pub fn HomeRequest::joined(self : HomeRequest, next : HomeRequest) -> Option[HomeRequest] {
+  if self.verb != next.verb || self.tail != next.tail || (self.verb != "PATCH" && self.verb != "PUT") {
+    return None
+  }
+  Some(HomeRequest::{ ..self, body: encode(json_over(kept_json(self.body), kept_json(next.body), deep=self.verb == "PUT")) })
+}
+
+// (`top`'s fields over `under`'s; `deep`: those of an object in both, one by one)
+fn json_over(under : json::Json, top : json::Json, deep~ : Bool) -> json::Json {
+  match (under, top) {
+    (json::Json::Object(a), json::Json::Object(b)) => {
+      let out : Array[(String, json::Json)] = []
+      for key in a.keys() {
+        let was = a.get(key).unwrap_or(json::Json::Null)
+        out.push((key, match b.get(key) { Some(now) => if deep { json_over(was, now, deep=false) } else { now }; None => was }))
+      }
+      for key in b.keys() {
+        if a.get(key) is None {
+          out.push((key, b.get(key).unwrap_or(json::Json::Null)))
+        }
+      }
+      jobj(out)
+    }
+    _ => top
+  }
+}
+
+///|
+/// Where a workspace's Home is.
+pub fn home_layout_path(ws : String, tail : String) -> String {
+  "/v1/comma/workspaces/" + enc(ws) + "/home/" + tail
+}
+
+fn text_at(v : json::Json, key : String) -> String {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn whole_at(v : json::Json, key : String) -> Int64 {
+  match v.get(key) {
+    Some(json::Json::Int(i)) => i
+    Some(json::Json::Float(f)) => f.to_int64()
+    _ => 0L
+  }
+}
+
+fn part_at(v : json::Json, key : String) -> json::Json {
+  match v.get(key) {
+    Some(json::Json::Object(o)) => json::Json::Object(o)
+    _ => json::Json::Null
+  }
+}
+
+fn true_at(v : json::Json, key : String) -> Bool {
+  match v.get(key) {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
+}
+
+fn kept_text(v : json::Json) -> String {
+  match v {
+    json::Json::Null => ""
+    _ => encode(v)
+  }
+}
+
+///|
+/// JSON text kept in a row, read (Null: none, or not JSON).
+pub fn kept_json(text : String) -> json::Json {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+}
+
+fn list_at(v : json::Json, key : String) -> Array[json::Json] {
+  match v.get(key) {
+    Some(json::Json::Array(a)) => a
+    _ => []
+  }
+}
+
+fn texts_at(v : json::Json, key : String) -> Array[String] {
+  let out : Array[String] = []
+  for x in list_at(v, key) {
+    match x {
+      json::Json::Str(s) => out.push(s)
+      _ => ()
+    }
+  }
+  out
+}
+
+// (one with no id is none; one from a newer server keeps what this client can read)
+fn space_row(v : json::Json) -> Option[HomeSpaceRow] {
+  let id = text_at(v, "id")
+  if id == "" {
+    return None
+  }
+  Some(HomeSpaceRow::{
+    id,
+    name: text_at(v, "name"),
+    icon: text_at(v, "icon"),
+    theme: kept_text(part_at(v, "theme")),
+    sort_order: whole_at(v, "sort_order").to_int(),
+    is_default: true_at(v, "is_default"),
+    revision: whole_at(v, "revision"),
+    created_at: whole_at(v, "created_at"),
+  })
+}
+
+fn record_rows(v : json::Json) -> Array[HomeRecordRow] {
+  let out : Array[HomeRecordRow] = []
+  for x in list_at(v, "records") {
+    let key = text_at(x, "key")
+    if key != "" && x.get("value") is Some(value) {
+      out.push(HomeRecordRow::{ key, value: encode(value), updated_at: whole_at(x, "updated_at") })
+    }
+  }
+  out
+}
+
+fn widget_row(v : json::Json) -> Option[HomeWidgetRow] {
+  let (id, space_id) = (text_at(v, "id"), text_at(v, "space_id"))
+  if id == "" || space_id == "" {
+    return None
+  }
+  Some(HomeWidgetRow::{
+    id,
+    space_id,
+    kind: text_at(v, "kind"),
+    size: text_at(v, "size"),
+    sort_order: whole_at(v, "sort_order").to_int(),
+    col: whole_at(v, "col").to_int(),
+    title: text_at(v, "title"),
+    phase: text_at(v, "phase"),
+    placement_owner: text_at(v, "placement_owner"),
+    ui_ref: text_at(v, "ui_ref"),
+    ui: kept_text(part_at(v, "ui_payload")),
+    view_rev: whole_at(v, "view_rev"),
+    loop_id: text_at(v, "loop_id"),
+    schedule_id: text_at(v, "schedule_id"),
+    conversation_id: text_at(v, "source_conversation_id"),
+    source_loop_task_id: text_at(v, "source_loop_task_id"),
+    message_id: text_at(v, "source_message_id"),
+    builtin: text_at(v, "builtin_type"),
+    state: kept_text(part_at(v, "state_json")),
+    records: record_rows(v),
+    revision: whole_at(v, "revision"),
+    created_at: whole_at(v, "created_at"),
+    updated_at: whole_at(v, "updated_at"),
+  })
+}
+
+fn space_before(a : HomeSpaceRow, b : HomeSpaceRow) -> Bool {
+  a.sort_order < b.sort_order || (a.sort_order == b.sort_order && a.created_at < b.created_at)
+}
+
+fn widget_before(a : HomeWidgetRow, b : HomeWidgetRow) -> Bool {
+  if a.sort_order != b.sort_order {
+    return a.sort_order < b.sort_order
+  }
+  if a.col != b.col {
+    return a.col < b.col
+  }
+  a.created_at < b.created_at
+}
+
+// `row` in place of the one of its id, unless that one is newer; then the list in order (each stands by its order, the
+// equal ones as they stood).
+fn put_space(rows : Array[HomeSpaceRow], row : HomeSpaceRow) -> Unit {
+  for i in 0..<rows.length() {
+    if rows[i].id == row.id {
+      if rows[i].revision > row.revision {
+        return
+      }
+      let _ = rows.remove(i)
+      break
+    }
+  }
+  let mut at = rows.length()
+  while at > 0 && space_before(row, rows[at - 1]) {
+    at -= 1
+  }
+  rows.insert(at, row)
+}
+
+fn put_widget(rows : Array[HomeWidgetRow], row : HomeWidgetRow, records~ : Bool = true) -> Unit {
+  let mut row = row
+  for i in 0..<rows.length() {
+    if rows[i].id == row.id {
+      if rows[i].revision > row.revision {
+        return
+      }
+      let was = rows.remove(i)
+      if !records {
+        row = HomeWidgetRow::{ ..row, records: was.records }
+      }
+      break
+    }
+  }
+  let mut at = rows.length()
+  while at > 0 && widget_before(row, rows[at - 1]) {
+    at -= 1
+  }
+  rows.insert(at, row)
+}
+
+///|
+/// Top-level numeric `revision` on a layout snapshot or event (`None` when omitted).
+pub fn home_layout_revision(v : json::Json) -> Option[Int64] {
+  match v.get("revision") {
+    Some(json::Json::Int(n)) => Some(n)
+    Some(json::Json::Float(f)) => Some(f.to_int64())
+    _ => None
+  }
+}
+
+fn tombstone_rev(revs : Array[(String, Int64)], id : String) -> Int64 {
+  for entry in revs {
+    if entry.0 == id {
+      return entry.1
+    }
+  }
+  0L
+}
+
+fn record_tombstone(revs : Array[(String, Int64)], id : String, rev : Int64) -> Unit {
+  if id == "" || rev <= 0L {
+    return
+  }
+  for i in 0..<revs.length() {
+    if revs[i].0 == id {
+      if rev > revs[i].1 {
+        revs[i] = (id, rev)
+      }
+      return
+    }
+  }
+  revs.push((id, rev))
+}
+
+fn clear_tombstone_if_newer(revs : Array[(String, Int64)], id : String, rev : Int64) -> Unit {
+  for i in 0..<revs.length() {
+    if revs[i].0 == id {
+      if rev > revs[i].1 {
+        let _ = revs.remove(i)
+      }
+      return
+    }
+  }
+}
+
+fn tombstone_rows(v : json::Json, key : String) -> Array[(String, Int64)] {
+  let out : Array[(String, Int64)] = []
+  for x in list_at(v, key) {
+    let id = text_at(x, "id")
+    let rev = whole_at(x, "revision")
+    if id != "" && rev > 0L {
+      record_tombstone(out, id, rev)
+    }
+  }
+  out
+}
+
+fn encode_tombstones(revs : Array[(String, Int64)]) -> json::Json {
+  let out : Array[json::Json] = []
+  for entry in revs {
+    out.push(jobj([("id", jstr(entry.0)), ("revision", jint(entry.1))]))
+  }
+  json::Json::Array(out)
+}
+
+fn space_exists(rows : Array[HomeSpaceRow], id : String) -> Option[HomeSpaceRow] {
+  for r in rows {
+    if r.id == id {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn widget_exists(rows : Array[HomeWidgetRow], id : String) -> Option[HomeWidgetRow] {
+  for r in rows {
+    if r.id == id {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn can_accept_space(rows : Array[HomeSpaceRow], row : HomeSpaceRow, deleted : Array[(String, Int64)], snap_rev : Int64, strict_snapshot~ : Bool = false) -> Bool {
+  let del_rev = tombstone_rev(deleted, row.id)
+  if del_rev > 0L && row.revision <= del_rev {
+    return false
+  }
+  match space_exists(rows, row.id) {
+    Some(existing) => row.revision >= existing.revision
+    None =>
+      if snap_rev <= 0L {
+        true
+      } else if strict_snapshot {
+        row.revision > snap_rev
+      } else {
+        row.revision >= snap_rev
+      }
+  }
+}
+
+fn can_accept_widget(rows : Array[HomeWidgetRow], row : HomeWidgetRow, deleted : Array[(String, Int64)], snap_rev : Int64, strict_snapshot~ : Bool = false) -> Bool {
+  let del_rev = tombstone_rev(deleted, row.id)
+  if del_rev > 0L && row.revision <= del_rev {
+    return false
+  }
+  match widget_exists(rows, row.id) {
+    Some(existing) => row.revision >= existing.revision
+    None =>
+      if snap_rev <= 0L {
+        true
+      } else if strict_snapshot {
+        row.revision > snap_rev
+      } else {
+        row.revision >= snap_rev
+      }
+  }
+}
+
+///|
+/// The whole layout (`GET home/layout`, the stream's `snapshot`); None: not one.
+pub fn decode_home_layout(v : json::Json) -> Option[HomeLayoutRows] {
+  if !(v.get("spaces") is Some(json::Json::Array(_))) || !(v.get("widgets") is Some(json::Json::Array(_))) {
+    return None
+  }
+  let spaces : Array[HomeSpaceRow] = []
+  let mut rev = whole_at(v, "revision")
+  for x in list_at(v, "spaces") {
+    match space_row(x) {
+      Some(r) => {
+        if r.revision > rev { rev = r.revision }
+        put_space(spaces, r)
+      }
+      None => ()
+    }
+  }
+  let widgets : Array[HomeWidgetRow] = []
+  for x in list_at(v, "widgets") {
+    match widget_row(x) {
+      Some(r) => {
+        if r.revision > rev { rev = r.revision }
+        put_widget(widgets, r)
+      }
+      None => ()
+    }
+  }
+  if spaces.length() == 0 {
+    return None
+  }
+  let snap_rev = match v.get("snapshot_revision") {
+    Some(json::Json::Int(n)) => n
+    Some(json::Json::Float(f)) => f.to_int64()
+    _ => rev
+  }
+  Some(HomeLayoutRows::{
+    spaces,
+    widgets,
+    dismissed: texts_at(v, "dismissed_builtin_types"),
+    dismissed_loops: texts_at(v, "dismissed_loop_conversation_ids"),
+    revision: rev,
+    snapshot_revision: snap_rev,
+    deleted_widget_revs: tombstone_rows(v, "deleted_widget_revs"),
+    deleted_space_revs: tombstone_rows(v, "deleted_space_revs"),
+  })
+}
+
+///|
+/// Merge a newer server snapshot (`incoming` at `snap_rev`) against the current local `self`:
+/// retain tombstones `>= snap_rev`, filter out tombstoned entities from `incoming`, and keep
+/// local entities whose revision is strictly newer than `snap_rev`.
+pub fn HomeLayoutRows::merge_snapshot(self : HomeLayoutRows, incoming : HomeLayoutRows, snap_rev : Int64) -> HomeLayoutRows {
+  let kept_space_revs : Array[(String, Int64)] = []
+  for entry in self.deleted_space_revs {
+    if entry.1 >= snap_rev {
+      record_tombstone(kept_space_revs, entry.0, entry.1)
+    }
+  }
+  for entry in incoming.deleted_space_revs {
+    if entry.1 >= snap_rev {
+      record_tombstone(kept_space_revs, entry.0, entry.1)
+    }
+  }
+  let kept_widget_revs : Array[(String, Int64)] = []
+  for entry in self.deleted_widget_revs {
+    if entry.1 >= snap_rev {
+      record_tombstone(kept_widget_revs, entry.0, entry.1)
+    }
+  }
+  for entry in incoming.deleted_widget_revs {
+    if entry.1 >= snap_rev {
+      record_tombstone(kept_widget_revs, entry.0, entry.1)
+    }
+  }
+  let spaces : Array[HomeSpaceRow] = []
+  let mut max_rev = if incoming.revision > snap_rev { incoming.revision } else { snap_rev }
+  for s in incoming.spaces {
+    let eff = if s.revision > snap_rev { s.revision } else { snap_rev }
+    let del_rev = tombstone_rev(kept_space_revs, s.id)
+    if !(del_rev > 0L && eff <= del_rev) {
+      put_space(spaces, s)
+      if s.revision > max_rev { max_rev = s.revision }
+    }
+  }
+  for s in self.spaces {
+    let keep = match space_exists(spaces, s.id) {
+      Some(inc) => s.revision > inc.revision
+      None => s.revision > snap_rev
+    }
+    if keep {
+      let del_rev = tombstone_rev(kept_space_revs, s.id)
+      if !(del_rev > 0L && s.revision <= del_rev) {
+        put_space(spaces, s)
+        if s.revision > max_rev { max_rev = s.revision }
+      }
+    }
+  }
+  let widgets : Array[HomeWidgetRow] = []
+  for w in incoming.widgets {
+    let eff = if w.revision > snap_rev { w.revision } else { snap_rev }
+    let del_rev = tombstone_rev(kept_widget_revs, w.id)
+    if !(del_rev > 0L && eff <= del_rev) {
+      put_widget(widgets, w)
+      if w.revision > max_rev { max_rev = w.revision }
+    }
+  }
+  for w in self.widgets {
+    let keep = match widget_exists(widgets, w.id) {
+      Some(inc) => w.revision > inc.revision
+      None => w.revision > snap_rev
+    }
+    if keep {
+      let del_rev = tombstone_rev(kept_widget_revs, w.id)
+      if !(del_rev > 0L && w.revision <= del_rev) {
+        put_widget(widgets, w)
+        if w.revision > max_rev { max_rev = w.revision }
+      }
+    }
+  }
+  let next_snap = if self.snapshot_revision > snap_rev { self.snapshot_revision } else { snap_rev }
+  HomeLayoutRows::{
+    spaces,
+    widgets,
+    dismissed: incoming.dismissed,
+    dismissed_loops: incoming.dismissed_loops,
+    revision: max_rev,
+    snapshot_revision: next_snap,
+    deleted_widget_revs: kept_widget_revs,
+    deleted_space_revs: kept_space_revs,
+  }
+}
+
+///|
+/// The layout after the change `v` says (a write's answer, or an event `layout_changed`): what it holds is put in
+/// place, what it deleted is gone.
+pub fn HomeLayoutRows::after(self : HomeLayoutRows, v : json::Json) -> HomeLayoutRows {
+  let spaces = self.spaces.copy()
+  let widgets = self.widgets.copy()
+  let deleted_widget_revs = self.deleted_widget_revs.copy()
+  let deleted_space_revs = self.deleted_space_revs.copy()
+  let snap_rev = self.snapshot_revision
+  let mut dismissed = self.dismissed
+  let mut dismissed_loops = self.dismissed_loops
+  let mut rev = self.revision
+  let ev_type = text_at(v, "type")
+  let has_top_rev = home_layout_revision(v) is Some(_)
+  let top_rev = whole_at(v, "revision")
+  if top_rev > rev {
+    rev = top_rev
+  }
+  let one = part_at(v, "space")
+  let some = list_at(v, "spaces")
+  let strict_space_snapshot = ev_type == "space.updated" || ev_type == "spaces.reordered"
+  for x in if one is json::Json::Null { some } else { [one] } {
+    match space_row(x) {
+      Some(r) => {
+        if ev_type == "space.created" || ev_type == "" {
+          clear_tombstone_if_newer(deleted_space_revs, r.id, r.revision)
+        }
+        if can_accept_space(spaces, r, deleted_space_revs, snap_rev, strict_snapshot=strict_space_snapshot) {
+          if r.revision > rev { rev = r.revision }
+          put_space(spaces, r)
+        }
+      }
+      None => ()
+    }
+  }
+  let one = part_at(v, "widget")
+  let some = list_at(v, "widgets")
+  let top_records = v.get("records") is Some(json::Json::Array(_))
+  let strict_widget_snapshot = ev_type == "widget.updated" || ev_type == "widget.ui_refreshed" || ev_type == "widget.state_updated" || ev_type == "widgets.reordered"
+  let is_widget_create = ev_type == "widget.created" || ev_type == ""
+  for x in if one is json::Json::Null { some } else { [one] } {
+    match widget_row(x) {
+      Some(r) => {
+        if is_widget_create {
+          clear_tombstone_if_newer(deleted_widget_revs, r.id, r.revision)
+        }
+        if can_accept_widget(widgets, r, deleted_widget_revs, snap_rev, strict_snapshot=strict_widget_snapshot) {
+          if r.revision > rev { rev = r.revision }
+          // (what only places a widget says nothing of its records: they stay; an explicit empty array clears them)
+          let has_records = x.get("records") is Some(json::Json::Array(_))
+          let row = if !has_records && !(one is json::Json::Null) && top_records { HomeWidgetRow::{ ..r, records: record_rows(v) } } else { r }
+          put_widget(widgets, row, records=has_records || (!(one is json::Json::Null) && top_records))
+          if is_widget_create {
+            if row.builtin != "" && dismissed.contains(row.builtin) {
+              let left : Array[String] = []
+              for name in dismissed {
+                if name != row.builtin {
+                  left.push(name)
+                }
+              }
+              dismissed = left
+            }
+            let loop_conv = if (row.kind == "loop_ui" || row.kind == "schedule_ui" || row.loop_id != "" || row.schedule_id != "") && row.conversation_id != "" { row.conversation_id } else { "" }
+            if loop_conv != "" && dismissed_loops.contains(loop_conv) {
+              let left : Array[String] = []
+              for id in dismissed_loops {
+                if id != loop_conv {
+                  left.push(id)
+                }
+              }
+              dismissed_loops = left
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  // (a Space's widgets go to the end of the one named, in the order it says)
+  let home = text_at(v, "moved_to_space_id")
+  if home != "" {
+    let gone = text_at(v, "space_id")
+    let stale_space_delete = match space_exists(spaces, gone) {
+      Some(existing) => has_top_rev && existing.revision > top_rev
+      None => false
+    }
+    if !stale_space_delete {
+      let mut existing_rev = 0L
+      for i in 0..<spaces.length() {
+        if spaces[i].id == gone {
+          existing_rev = spaces[i].revision
+          let _ = spaces.remove(i)
+          break
+        }
+      }
+      let del_rev = if has_top_rev { if top_rev > existing_rev { top_rev } else { existing_rev } } else { existing_rev }
+      record_tombstone(deleted_space_revs, gone, del_rev)
+      let mut last = -1
+      for w in widgets {
+        if w.space_id == home && w.sort_order > last {
+          last = w.sort_order
+        }
+      }
+      for id in texts_at(v, "moved_widget_ids") {
+        for i in 0..<widgets.length() {
+          if widgets[i].id == id && widgets[i].space_id == gone && (!has_top_rev || widgets[i].revision < top_rev) {
+            last += 1
+            let w = widgets.remove(i)
+            put_widget(widgets, HomeWidgetRow::{ ..w, space_id: home, sort_order: last })
+            break
+          }
+        }
+      }
+    }
+  }
+  if ev_type == "widget.deleted" || true_at(v, "deleted") {
+    let gone = text_at(v, "widget_id")
+    let stale_widget_delete = match widget_exists(widgets, gone) {
+      Some(existing) => has_top_rev && existing.revision > top_rev
+      None => false
+    }
+    if !stale_widget_delete {
+      let mut existing_rev = 0L
+      for i in 0..<widgets.length() {
+        if widgets[i].id == gone {
+          let w = widgets.remove(i)
+          existing_rev = w.revision
+          if w.builtin != "" && !dismissed.contains(w.builtin) {
+            dismissed = dismissed.copy()
+            dismissed.push(w.builtin)
+          }
+          let loop_conv = if (w.kind == "loop_ui" || w.kind == "schedule_ui" || w.loop_id != "" || w.schedule_id != "") && w.conversation_id != "" { w.conversation_id } else { "" }
+          if loop_conv != "" && !dismissed_loops.contains(loop_conv) {
+            dismissed_loops = dismissed_loops.copy()
+            dismissed_loops.push(loop_conv)
+          }
+          break
+        }
+      }
+      let del_rev = if has_top_rev { if top_rev > existing_rev { top_rev } else { existing_rev } } else { existing_rev }
+      record_tombstone(deleted_widget_revs, gone, del_rev)
+    }
+  }
+  HomeLayoutRows::{ spaces, widgets, dismissed, dismissed_loops, revision: rev, snapshot_revision: snap_rev, deleted_widget_revs, deleted_space_revs }
+}
+
+///|
+/// What the answer to `DELETE home/<tail>` says of this layout: the widget gone, or the Space, its widgets gone to the
+/// first one's end. None for another path, or where the first Space is not known.
+pub fn HomeLayoutRows::deleted(self : HomeLayoutRows, tail : String) -> Option[json::Json] {
+  if tail.starts_with("widgets/") {
+    return Some(jobj([("deleted", json::Json::Bool(true)), ("widget_id", jstr(tail.slice(8, tail.length())))]))
+  }
+  if !tail.starts_with("spaces/") {
+    return None
+  }
+  let gone = tail.slice(7, tail.length())
+  let moved : Array[json::Json] = []
+  for w in self.widgets {
+    if w.space_id == gone {
+      moved.push(jstr(w.id))
+    }
+  }
+  for s in self.spaces {
+    if s.is_default && s.id != gone {
+      return Some(jobj([("space_id", jstr(gone)), ("moved_to_space_id", jstr(s.id)), ("moved_widget_ids", json::Json::Array(moved))]))
+    }
+  }
+  None
+}
+
+///|
+/// The layout as `decode_home_layout` reads it: what this device keeps of it.
+pub fn encode_home_layout(l : HomeLayoutRows) -> json::Json {
+  let spaces : Array[json::Json] = []
+  for s in l.spaces {
+    spaces.push(jobj([
+      ("id", jstr(s.id)),
+      ("name", jstr(s.name)),
+      ("icon", jstr(s.icon)),
+      ("theme", kept_json(s.theme)),
+      ("sort_order", jint(s.sort_order.to_int64())),
+      ("is_default", json::Json::Bool(s.is_default)),
+      ("revision", jint(s.revision)),
+      ("created_at", jint(s.created_at)),
+    ]))
+  }
+  let widgets : Array[json::Json] = []
+  for w in l.widgets {
+    let records : Array[json::Json] = []
+    for r in w.records {
+      records.push(jobj([("key", jstr(r.key)), ("value", kept_json(r.value)), ("updated_at", jint(r.updated_at))]))
+    }
+    widgets.push(jobj([
+      ("id", jstr(w.id)),
+      ("space_id", jstr(w.space_id)),
+      ("kind", jstr(w.kind)),
+      ("size", jstr(w.size)),
+      ("sort_order", jint(w.sort_order.to_int64())),
+      ("col", jint(w.col.to_int64())),
+      ("title", jstr(w.title)),
+      ("phase", jstr(w.phase)),
+      ("placement_owner", jstr(w.placement_owner)),
+      ("ui_ref", jstr(w.ui_ref)),
+      ("ui_payload", kept_json(w.ui)),
+      ("view_rev", jint(w.view_rev)),
+      ("loop_id", jstr(w.loop_id)),
+      ("schedule_id", jstr(w.schedule_id)),
+      ("source_conversation_id", jstr(w.conversation_id)),
+      ("source_message_id", jstr(w.message_id)),
+      ("builtin_type", jstr(w.builtin)),
+      ("state_json", kept_json(w.state)),
+      ("records", json::Json::Array(records)),
+      ("revision", jint(w.revision)),
+      ("created_at", jint(w.created_at)),
+      ("updated_at", jint(w.updated_at)),
+    ]))
+  }
+  let dismissed : Array[json::Json] = []
+  for name in l.dismissed {
+    dismissed.push(jstr(name))
+  }
+  let dismissed_loops : Array[json::Json] = []
+  for id in l.dismissed_loops {
+    dismissed_loops.push(jstr(id))
+  }
+  let fields : Array[(String, json::Json)] = [
+    ("spaces", json::Json::Array(spaces)),
+    ("widgets", json::Json::Array(widgets)),
+    ("dismissed_builtin_types", json::Json::Array(dismissed)),
+    ("dismissed_loop_conversation_ids", json::Json::Array(dismissed_loops)),
+    ("revision", jint(l.revision)),
+  ]
+  if l.snapshot_revision != l.revision {
+    fields.push(("snapshot_revision", jint(l.snapshot_revision)))
+  }
+  if l.deleted_widget_revs.length() > 0 {
+    fields.push(("deleted_widget_revs", encode_tombstones(l.deleted_widget_revs)))
+  }
+  if l.deleted_space_revs.length() > 0 {
+    fields.push(("deleted_space_revs", encode_tombstones(l.deleted_space_revs)))
+  }
+  jobj(fields)
+}

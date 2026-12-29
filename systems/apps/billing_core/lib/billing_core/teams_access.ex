@@ -7,13 +7,21 @@ defmodule BillingCore.TeamsAccess do
 
   def self_serve_seat_product, do: {@seat_package, @seat_version, @seat_lookup}
 
+  @seat_v2 "2027-01-monthly"
+  @seat_v2_lookup "bridge_team_workspace_seat_monthly_v2"
+
+  def self_serve_seat_products do
+    [self_serve_seat_product(), {@seat_package, @seat_v2, @seat_v2_lookup}]
+  end
+
   @doc false
   def self_serve_seat_price_sql do
     """
     EXISTS (
       SELECT 1 FROM billing_provider_prices
-      WHERE provider = 'stripe' AND provider_lookup_key = '#{@seat_lookup}'
-        AND package_code = '#{@seat_package}' AND package_version = '#{@seat_version}'
+      WHERE provider = 'stripe' AND package_code = '#{@seat_package}'
+        AND (package_version, provider_lookup_key) IN
+          (('#{@seat_version}', '#{@seat_lookup}'), ('#{@seat_v2}', '#{@seat_v2_lookup}'))
     )
     """
   end
@@ -65,7 +73,7 @@ defmodule BillingCore.TeamsAccess do
                     WHERE a.enabled AND c.billing_account_id = a.id
                       AND c.status <> 'replaced' AND c.period_start <= $2 AND c.period_end > $2
                       AND s.source_type = 'stripe_subscription' AND s.package_code = '#{@seat_package}'
-                      AND s.package_version = '#{@seat_version}'
+                      AND s.package_version IN ('#{@seat_version}', '#{@seat_v2}')
                   ),
                   s.status, s.source_metadata
            FROM account a
@@ -74,7 +82,7 @@ defmodule BillingCore.TeamsAccess do
              FROM billing_subscriptions
              WHERE a.enabled AND billing_account_id = a.id
                AND source_type = 'stripe_subscription' AND package_code = '#{@seat_package}'
-               AND package_version = '#{@seat_version}'
+               AND package_version IN ('#{@seat_version}', '#{@seat_v2}')
                AND status IN ('active', 'trialing', 'past_due', 'unpaid', 'paused')
              ORDER BY updated_at DESC, id DESC LIMIT 1
            ) s ON TRUE
@@ -163,7 +171,8 @@ defmodule BillingCore.TeamsAccess do
     cycles
     |> Enum.flat_map(fn [starts, ends, metadata] ->
       for {_, source} <- paid_seat_sources(metadata || %{}),
-          source["package_code"] == @seat_package and source["package_version"] == @seat_version,
+          source["package_code"] == @seat_package and
+            source["package_version"] in [@seat_version, @seat_v2],
           source_active?(source, starts, ends, now),
           source["teams_seats"] > 0,
           do: source["teams_seats"]
@@ -268,7 +277,7 @@ defmodule BillingCore.TeamsAccess do
       JOIN billing_subscriptions s ON s.id = c.subscription_id
       WHERE c.billing_account_id = a.id AND c.period_end > $2 AND c.status <> 'replaced'
         AND s.source_type = 'stripe_subscription' AND s.package_code = '#{@seat_package}'
-        AND s.package_version = '#{@seat_version}'
+        AND s.package_version IN ('#{@seat_version}', '#{@seat_v2}')
     ) END
     """
   end

@@ -50,6 +50,32 @@ defmodule SalixAgent.ToolDisclosure do
     im_api.internal.read_conversation
   )
 
+  # High-frequency read-only IM tools shown as one-line summaries for standard
+  # Routers and ordinary Workers when the corresponding IM provider is connected
+  # and authorized for the session. Unconnected platforms occupy zero slots.
+  @standard_im_read_summary_tools ~w(
+    im_api.slack.search
+    im_api.slack.get_channel_history
+    im_api.slack.get_thread_replies
+    im_api.slack.list_channels
+    im_api.slack.get_user_info
+    im_api.slack.message_search
+    im_api.feishu.search_messages
+    im_api.feishu.get_chat_history
+    im_api.feishu.get_thread_replies
+    im_api.feishu.list_chats
+    im_api.feishu.get_user
+    im_api.lark.search_messages
+    im_api.lark.get_chat_history
+    im_api.lark.get_thread_replies
+    im_api.lark.list_chats
+    im_api.lark.get_user
+    im_api.qq.search_messages
+  )
+
+  @doc false
+  def standard_im_read_summary_tools, do: @standard_im_read_summary_tools
+
   # Pre-disclosed only for Worker sessions holding a `triage_investigation` grant.
   # Non-triage tools remain callable and helpable but stay hidden from the
   # initial prompt listing to keep uncached per-batch Triage prompts lean.
@@ -175,7 +201,7 @@ defmodule SalixAgent.ToolDisclosure do
       """
       ## Tool Disclosure
 
-      #{runtime_call_instruction(runtime_kind)} Every listed tool is callable and has a help manual unless a line under it says otherwise. A tool listed with one line and no schema: read it with help before its first call in this session.#{router_only_preamble}
+      #{runtime_call_instruction(runtime_kind)} #{runtime_help_instruction(runtime_kind)}#{router_only_preamble}
 
       #{rendered}
       """
@@ -336,7 +362,15 @@ defmodule SalixAgent.ToolDisclosure do
     triage_investigation? =
       normalize_role(role) == "worker" and triage_investigation_context?(ctx)
 
+    preset_reflection? =
+      normalize_role(role) == "worker" and preset_reflection_context?(ctx)
+
     quick_cua? = runtime_kind == :internal and SalixAgent.RoundConfig.quick_cua_worker?(role, ctx)
+
+    home_widget_intent? =
+      not quick_cua? and not triage_investigation? and not preset_reflection? and
+        SalixAgent.HomeSpaces.enabled?(ctx) and
+        home_widget_intent?(ctx)
 
     candidate_list =
       all_candidates()
@@ -355,7 +389,7 @@ defmodule SalixAgent.ToolDisclosure do
       |> Enum.filter(&SalixAgent.PluginPolicy.allowed_tool?(ctx, &1["name"]))
       |> Enum.filter(&SalixAgent.RecommendationPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.GuestPolicy.allowed_disclosure?(ctx, &1))
-      |> Enum.filter(&SalixAgent.HomeSpacesPolicy.allowed_disclosure?(ctx, &1))
+      |> Enum.filter(&SalixAgent.HomeSpaces.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.CollaborationPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.PrivacyCftPolicy.allowed_disclosure?(ctx, &1))
       |> Enum.filter(&SalixAgent.CrossSwarmAskPolicy.allowed_disclosure?(ctx, &1))
@@ -373,7 +407,14 @@ defmodule SalixAgent.ToolDisclosure do
       |> Enum.with_index()
       |> Enum.map(fn {candidate, index} -> Map.put(candidate, "__order__", index) end)
 
-    visibility = if quick_cua?, do: :quick_cua, else: triage_investigation?
+    visibility =
+      cond do
+        quick_cua? -> :quick_cua
+        triage_investigation? -> true
+        preset_reflection? -> :preset_reflection
+        home_widget_intent? -> :home_widget_intent
+        true -> false
+      end
 
     tools =
       candidate_list
@@ -395,6 +436,7 @@ defmodule SalixAgent.ToolDisclosure do
     cond do
       quick_cua? -> Map.put(disclosure, "quick_cua", true)
       triage_investigation? -> Map.put(disclosure, "triage_investigation", true)
+      preset_reflection? -> Map.put(disclosure, "preset_reflection", true)
       true -> disclosure
     end
   end
@@ -556,6 +598,14 @@ defmodule SalixAgent.ToolDisclosure do
     "Call the session controls `wait_for` and `end_turn` directly. Call other business tools through the single outer LLM tool named `call`. In that outer call's arguments, set `tool` to the target canonical tool, for example `fs.read_file` or `help`, and set `params` to that target tool's JSON object parameters. If the target tool and valid parameters are already known, call it directly. To inspect a tool, call target tool `help` with params like {\"tool\":\"fs.read_file\"}."
   end
 
+  defp runtime_help_instruction(:external) do
+    "Every listed tool is callable unless a line under it says otherwise. Tools already in your MCP tool list already carry their full input schema—call them directly without calling `cft_tool_help` first; only use `cft_tool_search`, `cft_tool_help`, and `cft_tool_call` for tools not in your MCP tool list."
+  end
+
+  defp runtime_help_instruction(_runtime_kind) do
+    "Every listed tool is callable and has a help manual unless a line under it says otherwise. A tool listed with one line and no schema: read it with help before its first call in this session."
+  end
+
   defp runtime_examples(examples, runtime_kind) when is_map(examples) do
     key =
       cond do
@@ -670,6 +720,7 @@ defmodule SalixAgent.ToolDisclosure do
       "__registry__" => candidate["__source__"] == :registry
     }
     |> maybe_put_safety(candidate["safety"])
+    |> maybe_put_external_safe(candidate)
     |> maybe_mark_router_only(candidate, role)
   end
 
@@ -697,6 +748,12 @@ defmodule SalixAgent.ToolDisclosure do
     do: Map.put(disclosure, "safety", safety)
 
   defp maybe_put_safety(disclosure, _safety), do: disclosure
+
+  # Read back when the tool is called (`SalixAgent.ExternalChatPolicy`).
+  defp maybe_put_external_safe(disclosure, %{"external_safe" => true}),
+    do: Map.put(disclosure, "external_safe", true)
+
+  defp maybe_put_external_safe(disclosure, _candidate), do: disclosure
 
   defp callable_surface?(name, :internal) when name in @internal_controls, do: true
   defp callable_surface?(name, _runtime_kind) when name in @internal_controls, do: false
@@ -788,7 +845,7 @@ defmodule SalixAgent.ToolDisclosure do
     |> maybe_reject_family("personal_im.", fn ->
       SalixAgent.Tools.PersonalIMSend.disclosed?(ctx)
     end)
-    |> maybe_reject_family("video.generate", fn -> video_configured?(ctx) end)
+    |> reject_unconfigured_media(ctx)
     |> reject_unconfigured_colab(ctx)
     |> reject_unconfigured_asc(ctx)
   end
@@ -888,22 +945,31 @@ defmodule SalixAgent.ToolDisclosure do
     end
   end
 
-  defp video_configured?(ctx) do
+  defp reject_unconfigured_media(candidates, ctx) do
+    has_image? = Enum.any?(candidates, &(&1["name"] == "image.generate"))
+    has_video? = Enum.any?(candidates, &(&1["name"] == "video.generate"))
     agent = Map.get(ctx, :agent_id, Map.get(ctx, "agent_id"))
 
-    if is_nil(SystemsRuntime.get_env(:salix_agent, :media_resolver)) or
+    if (not has_image? and not has_video?) or
+         is_nil(SystemsRuntime.get_env(:salix_agent, :media_resolver)) or
          not is_binary(agent) or agent == "" do
-      true
+      candidates
     else
       case SalixAgent.MediaResolver.resolve(agent) do
         {:ok, media} when is_map(media) ->
-          SalixAgent.MediaResolver.generation_configured?(media["video_config"])
+          keep_image? = SalixAgent.MediaResolver.generation_configured?(media["image_config"])
+          keep_video? = SalixAgent.MediaResolver.generation_configured?(media["video_config"])
+
+          Enum.reject(candidates, fn candidate ->
+            (candidate["name"] == "image.generate" and not keep_image?) or
+              (candidate["name"] == "video.generate" and not keep_video?)
+          end)
 
         {:ok, nil} ->
-          false
+          Enum.reject(candidates, &(&1["name"] in ~w(image.generate video.generate)))
 
         _ ->
-          true
+          candidates
       end
     end
   end
@@ -1020,7 +1086,84 @@ defmodule SalixAgent.ToolDisclosure do
 
   defp triage_investigation_origin?(_origin), do: false
 
+  defp preset_reflection_context?(ctx) when is_map(ctx) do
+    preset_reflection_origin?(SalixStore.ActingPerson.origin(ctx)) or
+      Enum.any?(
+        List.wrap(ctx[:trusted_origins] || ctx["trusted_origins"]),
+        &preset_reflection_origin?/1
+      )
+  end
+
+  defp preset_reflection_context?(_ctx), do: false
+
+  defp preset_reflection_origin?(origin) when is_map(origin),
+    do: origin["preset_reflection"] == true
+
+  defp preset_reflection_origin?(_origin), do: false
+
+  @preset_reflection_summary_tools ~w(
+    im_api.internal.read_conversation
+    im_api.internal.search_conversations
+  )
+
+  @home_widget_manual_tools ~w(ui.create ui.update home.widget.pin home.widget.update)
+  @home_widget_intent_re ~r/(?:^|\s)\/?new[\s-]+widget\b|\bhome\s+widget\b|\b(?:refresh|update|edit|reply\s+to)\s+(?:this\s+|the\s+)?(?:home\s+)?widget\b|target_widget_id\s*:\s*hwg_[0-9a-f-]{36}|(?:新建|创建|编辑|刷新|更新|回复)\s*(?:卡片|组件|widget)/iu
+
+  @doc """
+  Returns true when the current turn context indicates Home Widget creation or
+  editing intent (such as `/New widget`, `New widget for ...`, Refresh/Reply,
+  a `target_widget_id: hwg_<uuid>` marker, or an explicit `widget_id` /
+  `home_widget_id` / `home_widget_intent` marker), allowing `ToolDisclosure` to
+  promote `ui.create`, `ui.update`, `home.widget.pin`, and `home.widget.update`
+  directly to `@manual` visibility so the first round needs zero `tool.help` calls.
+  """
+  def home_widget_intent?(ctx) when is_map(ctx) do
+    ctx[:home_widget_intent] == true or
+      ctx["home_widget_intent"] == true or
+      present_widget_intent_text?(
+        ctx[:user_message] || ctx["user_message"] || ctx[:input_text] || ctx["input_text"] ||
+          ctx[:turn_text] || ctx["turn_text"]
+      ) or
+      home_widget_intent_origin?(SalixStore.ActingPerson.origin(ctx)) or
+      home_widget_intent_origin?(ctx[:origin] || ctx["origin"]) or
+      Enum.any?(
+        List.wrap(ctx[:trusted_origins] || ctx["trusted_origins"]),
+        &home_widget_intent_origin?/1
+      )
+  end
+
+  def home_widget_intent?(_ctx), do: false
+
+  defp home_widget_intent_origin?(origin) when is_map(origin) do
+    origin["home_widget_intent"] == true or
+      present_non_empty?(origin["widget_id"]) or
+      present_non_empty?(origin["home_widget_id"]) or
+      present_non_empty?(origin["target_widget_id"]) or
+      present_widget_intent_text?(origin["command"] || origin["text"] || origin["message_text"])
+  end
+
+  defp home_widget_intent_origin?(_origin), do: false
+
+  defp present_widget_intent_text?(text) when is_binary(text),
+    do: Regex.match?(@home_widget_intent_re, text)
+
+  defp present_widget_intent_text?(_), do: false
+
+  defp present_non_empty?(val) when is_binary(val), do: String.trim(val) != ""
+  defp present_non_empty?(_), do: false
+
   defp default_visibility(_candidate, "worker", :quick_cua), do: @summary
+
+  defp default_visibility(%{"name" => name}, "worker", :preset_reflection)
+       when name in @preset_reflection_summary_tools,
+       do: @summary
+
+  defp default_visibility(%{"name" => name}, _role, :home_widget_intent)
+       when name in @home_widget_manual_tools,
+       do: @manual
+
+  defp default_visibility(candidate, role, :home_widget_intent),
+    do: default_visibility(candidate, role, false)
 
   defp default_visibility(%{"name" => name}, _role, true)
        when name in @triage_manual_tools or name in @triage_common_manual_tools,
@@ -1038,6 +1181,10 @@ defmodule SalixAgent.ToolDisclosure do
 
   defp default_visibility(%{"name" => name}, "router", false)
        when name in @router_summary_im_tools,
+       do: @summary
+
+  defp default_visibility(%{"name" => name}, role, false)
+       when role in ["router", "worker"] and name in @standard_im_read_summary_tools,
        do: @summary
 
   defp default_visibility(candidate, _role, _triage_investigation?),

@@ -1,0 +1,1976 @@
+// Coding-session checkout producer plus `task.diff` and `task.pull_request`
+// mirroring `Cue/systems/station/src/tasks/coding.ts` & `tasks.ts:1957-1979`.
+//
+// Subprocess lifecycle follows the host_connects cleanup discipline:
+// `new_process_group: true`, `kill_group_on_reap: true` (with fallback),
+// `kill_child_tree_force` on timeout/cancel, `child_wait_timeout`, and `child_close`.
+
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "station_fs_ops"
+import "thread"
+
+pub let CODING_DIFF_MAX_BYTES : Int = 2 * 1024 * 1024
+pub let CODING_DIFF_MAX_FILES : Int = 1000
+pub let CODING_DIFF_MAX_COMMITS : Int = 100
+pub let DEFAULT_SANDBOX_GITHUB_TOKEN_PATH : String = "/run/sbx/secrets/SBX_GITHUB_TOKEN"
+let CODING_GIT_TIMEOUT_MS : Int64 = 600000L
+let CODING_QUICK_TIMEOUT_MS : Int64 = 30000L
+let CODING_CMD_MAX_OUTPUT : Int = 64 * 1024 * 1024
+
+pub struct CodingRepo {
+  pub owner : String
+  pub name : String
+  pub base_ref : String
+  pub branch : String
+  pub pull_request : Option[Int64]
+  pub isolated : Bool
+  pub primary_branch : Option[String]
+}
+
+fn is_valid_repo_name_part(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() == 0 || b.length() > 100 || s == "." || s == ".." {
+    return false
+  }
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int() & 0xFF
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 45
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn is_valid_git_ref_name(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() == 0 || b.length() > 255 {
+    return false
+  }
+  if s.starts_with("/") || s.ends_with("/") || s.ends_with(".lock") || s.contains("..") || s.contains("//") {
+    return false
+  }
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int() & 0xFF
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 || c == 47 || c == 45
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Validates `start.repo` matching `Cue/systems/station/src/tasks/coding.ts:44-50,84-104`.
+/// Strictly validates JSON types (no numeric-to-string coercion; `isolated` must be Bool if present).
+/// Returns `Ok(None)` when `start.repo` is absent or null; returns `Err` when present and malformed.
+pub fn parse_coding_repo_from_start(start : json::JsonValue) -> Result[Option[CodingRepo], String] {
+  let r = match json_get_field(start, "repo") {
+    None | Some(json::JsonValue::JNull) => return Ok(None)
+    Some(v) => v
+  }
+  match r {
+    json::JsonValue::JObj(_) => ()
+    _ => return Err("invalid start.repo: must be an object")
+  }
+  let owner = match json_get_field(r, "owner") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => return Err("invalid start.repo: owner must be a string")
+  }
+  let name = match json_get_field(r, "name") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => return Err("invalid start.repo: name must be a string")
+  }
+  let branch = match json_get_field(r, "branch") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => return Err("invalid start.repo: branch must be a string")
+  }
+  let base_ref = match json_get_field(r, "base_ref") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => return Err("invalid start.repo: base_ref must be a string")
+  }
+  if !is_valid_repo_name_part(owner) || !is_valid_repo_name_part(name) {
+    return Err("invalid start.repo: invalid owner or name")
+  }
+  if !is_valid_git_ref_name(branch) {
+    return Err("invalid start.repo: invalid branch")
+  }
+  if !is_valid_git_ref_name(base_ref) {
+    return Err("invalid start.repo: invalid base_ref")
+  }
+  let pull_request : Option[Int64] = match json_get_field(r, "pull_request") {
+    None | Some(json::JsonValue::JNull) => None
+    Some(json::JsonValue::JInt(n)) if n > 0L && n <= 9007199254740991L => Some(n)
+    Some(json::JsonValue::JFloat(d)) if d > 0.0 && d <= 9007199254740991.0 && d.to_int64().to_double() == d => Some(d.to_int64())
+    _ => return Err("invalid start.repo: invalid pull_request")
+  }
+  let isolated = match json_get_field(r, "isolated") {
+    None => false
+    Some(json::JsonValue::JBool(b)) => b
+    Some(_) => return Err("invalid start.repo: isolated must be a boolean")
+  }
+  let primary_branch : Option[String] = match json_get_field(r, "primary_branch") {
+    None | Some(json::JsonValue::JNull) => None
+    Some(json::JsonValue::JStr(pb)) if is_valid_git_ref_name(pb) => Some(pb)
+    _ => return Err("invalid start.repo: invalid primary_branch")
+  }
+  Ok(
+    Some(CodingRepo::{
+      owner,
+      name,
+      base_ref,
+      branch,
+      pull_request,
+      isolated,
+      primary_branch,
+    }),
+  )
+}
+
+fn coding_pending_path(workspace : String) -> String {
+  coding_join(coding_dirname(workspace), "coding_pending.json")
+}
+
+/// Atomically persists pending coding checkout intent to `<dirname(workspace)>/coding_pending.json`
+/// so restarts or subsequent `task.put` turns never launch a CLI in an empty uncloned workspace.
+pub fn write_coding_pending(w : World, workspace : String, repo : CodingRepo) -> Result[Unit, String] {
+  coding_mkdir_p(w, coding_dirname(workspace))?
+  let fields : Array[json::JsonField] = [
+    json::field("owner", json::JsonValue::JStr(repo.owner)),
+    json::field("name", json::JsonValue::JStr(repo.name)),
+    json::field("base_ref", json::JsonValue::JStr(repo.base_ref)),
+    json::field("branch", json::JsonValue::JStr(repo.branch)),
+  ]
+  match repo.pull_request {
+    Some(pr) => fields.push(json::field("pull_request", json::JsonValue::JInt(pr)))
+    None => ()
+  }
+  if repo.isolated {
+    fields.push(json::field("isolated", json::JsonValue::JBool(true)))
+  }
+  match repo.primary_branch {
+    Some(pb) => fields.push(json::field("primary_branch", json::JsonValue::JStr(pb)))
+    None => ()
+  }
+  let content = json::stringify(json::JsonValue::JObj(fields))
+  write_atomic_retry_win(w, coding_pending_path(workspace), content.to_bytes())
+}
+
+/// Three-state disk read result for `coding.json` and `coding_pending.json`.
+/// Only strict `NotFound` (`ENOENT`) yields `Absent`; any permission, directory, I/O, or JSON
+/// corruption yields `Error(msg)` so coding guards always fail-closed instead of falling into `NotCoding`.
+pub enum CodingDiskRead[T] {
+  Absent
+  Present(T)
+  Error(String)
+}
+
+/// Three-state reader for `<dirname(workspace)>/coding_pending.json`.
+pub fn read_coding_pending_state(w : World, workspace : String) -> CodingDiskRead[CodingRepo] {
+  if workspace.trim() == "" {
+    return CodingDiskRead::Absent
+  }
+  let raw = match fs::read_file(w, coding_pending_path(workspace)) {
+    Ok(b) => station_fs_ops::lossy(b)
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => return CodingDiskRead::Absent
+    Err(e) => return CodingDiskRead::Error("read coding_pending.json: " + e.to_string())
+  }
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => return CodingDiskRead::Error("invalid coding_pending.json: " + e.to_string())
+  }
+  let wrapped = json::JsonValue::JObj([json::field("repo", doc)])
+  match parse_coding_repo_from_start(wrapped) {
+    Ok(Some(r)) => CodingDiskRead::Present(r)
+    Ok(None) => CodingDiskRead::Error("invalid coding_pending.json: empty repo")
+    Err(msg) => CodingDiskRead::Error("invalid coding_pending.json: " + msg)
+  }
+}
+
+/// Reads `<dirname(workspace)>/coding_pending.json` if present and valid.
+pub fn read_coding_pending(w : World, workspace : String) -> Option[CodingRepo] {
+  match read_coding_pending_state(w, workspace) {
+    CodingDiskRead::Present(r) => Some(r)
+    _ => None
+  }
+}
+
+fn remove_coding_pending(w : World, workspace : String) -> Unit {
+  if workspace.trim() != "" {
+    let _ = fs::remove_file(w, coding_pending_path(workspace))
+  }
+}
+
+/// Unified reuse verification for both live re-invite and restart recovery paths:
+/// requires `ensure_coding_uploads_excluded` to succeed before clearing `coding_pending.json`.
+fn verify_reused_checkout(w : World, kept : CodingCheckout, workspace : String) -> Result[Unit, String] {
+  ensure_coding_uploads_excluded(w, kept.clone)?
+  remove_coding_pending(w, workspace)
+  Ok(())
+}
+
+fn coding_repo_matches(a : CodingRepo, b : CodingRepo) -> Bool {
+  a.owner == b.owner &&
+  a.name == b.name &&
+  a.base_ref == b.base_ref &&
+  a.branch == b.branch &&
+  a.isolated == b.isolated &&
+  a.primary_branch == b.primary_branch
+}
+
+fn coding_checkout_matches_repo(c : CodingCheckout, r : CodingRepo) -> Bool {
+  c.owner == r.owner &&
+  c.name == r.name &&
+  c.base_ref == r.base_ref &&
+  c.branch == r.branch &&
+  c.isolated == r.isolated &&
+  c.primary_branch == r.primary_branch
+}
+
+/// Write-Once per `session_id` guard executed inside `task.invite`'s DB transaction before committing.
+/// Serialized via `state_lock` with checkout worker completion so in-flight workers and re-invites
+/// cannot race on `coding_pending.json`.
+/// Returns `Ok(Some(pending_path))` ONLY when this call freshly created `coding_pending.json`
+/// (so caller unlinks it on SQLite statement/COMMIT rollback), or `Ok(None)` when reusing an
+/// existing matching `coding.json` or `coding_pending.json` without overwriting it.
+pub fn CodingManager::prepare_before_commit(
+  self : CodingManager,
+  w : World,
+  workspace : String,
+  repo : CodingRepo,
+) -> Result[Option[String], String] {
+  if !self.is_enabled() {
+    return Ok(None)
+  }
+  self.state_lock.with_lock(fn(_) {
+    match read_coding_checkout_state(w, workspace) {
+      CodingDiskRead::Error(msg) => return Err(msg)
+      CodingDiskRead::Present(kept) => {
+        if !coding_checkout_matches_repo(kept, repo) {
+          return Err("coding session repo conflict (use replace=true)")
+        }
+        if coding_path_exists(w, coding_join(kept.worktree, ".git")) {
+          verify_reused_checkout(w, kept, workspace)?
+          return Ok(None)
+        }
+      }
+      CodingDiskRead::Absent => ()
+    }
+    match read_coding_pending_state(w, workspace) {
+      CodingDiskRead::Error(msg) => return Err(msg)
+      CodingDiskRead::Present(existing) => {
+        if !coding_repo_matches(existing, repo) {
+          return Err("coding session repo conflict (use replace=true)")
+        }
+        return Ok(None)
+      }
+      CodingDiskRead::Absent => ()
+    }
+    write_coding_pending(w, workspace, repo)?
+    Ok(Some(coding_pending_path(workspace)))
+  })
+}
+
+/// Unlinks a freshly-created `coding_pending.json` when the enclosing `task.invite` SQLite
+/// transaction rolls back (statement or COMMIT failure). Never called for pre-existing markers.
+pub fn CodingManager::rollback_created_pending(self : CodingManager, w : World, pending_path : String) -> Unit {
+  if pending_path.trim() == "" {
+    return
+  }
+  self.state_lock.with_lock(fn(_) {
+    let _ = fs::remove_file(w, pending_path)
+  })
+}
+
+pub enum CodingPrepareState {
+  NotCoding
+  Pending
+  Ready
+  Failed(String)
+}
+
+struct CodingPrepareSlot {
+  workspace : String
+  done : AtomicInt
+  err : Mutex[Option[String]]
+  worker : Mutex[Option[thread::Thread]]
+}
+
+pub struct CodingManager {
+  enabled : AtomicInt
+  state_lock : Mutex[Unit]
+  clone_locks : Mutex[Map[String, Mutex[Unit]]]
+  push_locks : Mutex[Map[String, Mutex[Unit]]]
+  remote_overrides : Mutex[Map[String, String]]
+  gh_override : Mutex[Option[String]]
+  token_file_override : Mutex[Option[String]]
+  gh_config_dir_override : Mutex[Option[String]]
+  prepares : Mutex[Map[String, CodingPrepareSlot]]
+}
+
+pub fn coding_manager_with_options(
+  token_file : Option[String] = None,
+  gh_config_dir : Option[String] = None,
+) -> CodingManager {
+  CodingManager::{
+    enabled: AtomicInt::new(0),
+    state_lock: Mutex::new(()),
+    clone_locks: Mutex::new(Map::new()),
+    push_locks: Mutex::new(Map::new()),
+    remote_overrides: Mutex::new(Map::new()),
+    gh_override: Mutex::new(None),
+    token_file_override: Mutex::new(token_file),
+    gh_config_dir_override: Mutex::new(gh_config_dir),
+    prepares: Mutex::new(Map::new()),
+  }
+}
+
+pub fn coding_manager_new() -> CodingManager {
+  coding_manager_with_options()
+}
+
+pub fn CodingManager::set_remote_override(self : CodingManager, owner : String, name : String, remote_url : String) -> Unit {
+  self.remote_overrides.with_lock(fn(m) { m.set(owner + "/" + name, remote_url) })
+}
+
+pub fn CodingManager::set_gh_override(self : CodingManager, gh_bin : Option[String]) -> Unit {
+  let _ = self.gh_override.replace_with(fn(_) { (gh_bin, ()) })
+}
+
+pub fn CodingManager::set_token_file_override(self : CodingManager, path : Option[String]) -> Unit {
+  let _ = self.token_file_override.replace_with(fn(_) { (path, ()) })
+}
+
+pub fn CodingManager::set_gh_config_dir_override(self : CodingManager, path : Option[String]) -> Unit {
+  let _ = self.gh_config_dir_override.replace_with(fn(_) { (path, ()) })
+}
+
+pub fn CodingManager::token_file(self : CodingManager) -> String {
+  match self.token_file_override.with_lock(fn(v) { v }) {
+    Some(p) if p.trim() != "" => p
+    _ => DEFAULT_SANDBOX_GITHUB_TOKEN_PATH
+  }
+}
+
+/// Strips leading and trailing ECMAScript whitespace (all 25 WhiteSpace + LineTerminator
+/// code points including UTF-8 BOM `\u{FEFF}` and NBSP `\u{00A0}`), matching JS `.trim()`.
+pub fn trim_js_whitespace(s : String) -> String {
+  ecma_trim_ws(s)
+}
+
+fn read_sandbox_github_token(w : World, path : String) -> Option[String] {
+  match fs::read_file(w, path) {
+    Ok(b) => {
+      let tok = trim_js_whitespace(station_fs_ops::lossy(b))
+      if tok == "" { None } else { Some(tok) }
+    }
+    Err(_) => None
+  }
+}
+
+/// Latched enable state set by `CodingManager::begin(w)` (mirrors Node `if (coding.begin()) { hub.coding = coding; }`).
+pub fn CodingManager::is_enabled(self : CodingManager) -> Bool {
+  self.enabled.load() != 0
+}
+
+fn coding_default_gh_config_dir(w : World) -> String {
+  let home = match env_get(w, "HOME") {
+    Some(h) if h.trim() != "" => h.trim()
+    _ =>
+    match env_get(w, "USERPROFILE") {
+      Some(h) if h.trim() != "" => h.trim()
+      _ => ""
+    }
+  }
+  if home == "" {
+    ""
+  } else {
+    coding_join(coding_join(home, ".config"), "gh")
+  }
+}
+
+/// Makes `gh` use the sandbox's proxy token if a non-empty sandbox token file exists,
+/// latching `enabled` on success and failing closed on any `hosts.yml` setup error.
+/// Mirrors Node `Coding.begin()` (`systems/station/src/tasks/coding.ts:146-162`).
+pub fn CodingManager::begin(self : CodingManager, w : World) -> Result[Bool, String] {
+  let token = match read_sandbox_github_token(w, self.token_file()) {
+    Some(t) => t
+    None => {
+      self.enabled.store(0)
+      return Ok(false)
+    }
+  }
+  let gh_dir = match self.gh_config_dir_override.with_lock(fn(v) { v }) {
+    Some(d) if d.trim() != "" => d.trim()
+    _ => coding_default_gh_config_dir(w)
+  }
+  if gh_dir == "" {
+    self.enabled.store(0)
+    return Err("unable to resolve gh config directory")
+  }
+  match fs::create_dir_all(w, gh_dir) {
+    Ok(()) => ()
+    Err(e) => {
+      self.enabled.store(0)
+      return Err("mkdir " + gh_dir + ": " + e.to_string())
+    }
+  }
+  if !fs::is_windows() {
+    match fs::set_permissions(w, gh_dir, 448) {
+      Ok(()) => ()
+      Err(e) => {
+        self.enabled.store(0)
+        return Err("chmod " + gh_dir + ": " + e.to_string())
+      }
+    }
+  }
+  let hosts_path = coding_join(gh_dir, "hosts.yml")
+  let hosts_body = "github.com:\n    oauth_token: " + token + "\n    git_protocol: https\n"
+  match write_atomic_retry_win(w, hosts_path, hosts_body.to_bytes()) {
+    Ok(()) => ()
+    Err(e) => {
+      self.enabled.store(0)
+      return Err("write " + hosts_path + ": " + e)
+    }
+  }
+  if !fs::is_windows() {
+    match fs::set_permissions(w, hosts_path, 384) {
+      Ok(()) => ()
+      Err(e) => {
+        self.enabled.store(0)
+        return Err("chmod " + hosts_path + ": " + e.to_string())
+      }
+    }
+  }
+  self.enabled.store(1)
+  Ok(true)
+}
+
+fn CodingManager::resolve_remote(self : CodingManager, owner : String, name : String) -> String {
+  match self.remote_overrides.with_lock(fn(m) { m.get(owner + "/" + name) }) {
+    Some(url) if url.trim() != "" => url
+    _ => "https://github.com/" + owner + "/" + name + ".git"
+  }
+}
+
+fn CodingManager::resolve_gh(self : CodingManager) -> String {
+  match self.gh_override.with_lock(fn(v) { v }) {
+    Some(p) if p.trim() != "" => p
+    _ => "gh"
+  }
+}
+
+fn CodingManager::clone_lock_for(self : CodingManager, clone_path : String) -> Mutex[Unit] {
+  self.clone_locks.with_lock(fn(m) {
+    match m.get(clone_path) {
+      Some(lk) => lk
+      None => {
+        let lk = Mutex::new(())
+        m.set(clone_path, lk)
+        lk
+      }
+    }
+  })
+}
+
+fn CodingManager::push_lock_for(self : CodingManager, workspace : String) -> Mutex[Unit] {
+  self.push_locks.with_lock(fn(m) {
+    match m.get(workspace) {
+      Some(lk) => lk
+      None => {
+        let lk = Mutex::new(())
+        m.set(workspace, lk)
+        lk
+      }
+    }
+  })
+}
+
+/// Starts asynchronous, per-repository serialized checkout preparation for a coding session.
+/// Assumes `coding_pending.json` was already written via `prepare_before_commit` (or read from disk
+/// during restart recovery) and never overwrites it; deletes it under `state_lock` only after `coding.json` lands.
+/// Wakes `cmd_ch` once finished so `TaskRunner` starts the session's first turn (or posts notice on failure).
+pub fn CodingManager::start_prepare(
+  self : CodingManager,
+  w : World,
+  repos_dir : String,
+  session_key : String,
+  workspace : String,
+  repo : CodingRepo,
+  cmd_ch : Channel[TasksRuntimeCmd],
+) -> Unit {
+  if !self.is_enabled() {
+    return
+  }
+  // Already prepared and valid on disk?
+  let reuse_res : Result[Bool, String] = self.state_lock.with_lock(fn(_) {
+    match read_coding_checkout_state(w, workspace) {
+      CodingDiskRead::Error(msg) => Err(msg)
+      CodingDiskRead::Present(kept) if coding_path_exists(w, coding_join(kept.worktree, ".git")) => {
+        verify_reused_checkout(w, kept, workspace)?
+        Ok(true)
+      }
+      _ => Ok(false)
+    }
+  })
+  match reuse_res {
+    Ok(true) => return
+    Ok(false) => ()
+    Err(msg) => {
+      let fail_slot = CodingPrepareSlot::{
+        workspace,
+        done: AtomicInt::new(1),
+        err: Mutex::new(Some(msg)),
+        worker: Mutex::new(None),
+      }
+      self.prepares.with_lock(fn(m) { m.set(session_key, fail_slot) })
+      let _ = cmd_ch.send(TasksRuntimeCmd::Wake)
+      return
+    }
+  }
+  let already_pending = self.prepares.with_lock(fn(m) {
+    match m.get(session_key) {
+      Some(sl) if sl.done.load() == 0 => true
+      _ => false
+    }
+  })
+  if already_pending {
+    return
+  }
+  let slot = CodingPrepareSlot::{
+    workspace,
+    done: AtomicInt::new(0),
+    err: Mutex::new(None),
+    worker: Mutex::new(None),
+  }
+  let old_slot = self.prepares.with_lock(fn(m) {
+    let prev = m.get(session_key)
+    m.set(session_key, slot)
+    prev
+  })
+  match old_slot {
+    Some(prev) => {
+      let th_opt = prev.worker.replace_with(fn(t) { (None, t) })
+      match th_opt {
+        Some(t) => t.join()
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let mgr = self
+  let w_bg = w
+  let repos_bg = repos_dir
+  let ws_bg = workspace
+  let repo_bg = repo
+  let ch_bg = cmd_ch
+  let sl_bg = slot
+  let job = fn() {
+    let clone_path = coding_join(coding_join(coding_join(repos_bg, "github.com"), repo_bg.owner), repo_bg.name)
+    let lk = mgr.clone_lock_for(clone_path)
+    let remote_url = mgr.resolve_remote(repo_bg.owner, repo_bg.name)
+    let res = lk.with_lock(fn(_) {
+      coding_checkout_make(w_bg, repos_bg, ws_bg, repo_bg, remote_url, AtomicInt::new(0))
+    })
+    match res {
+      Ok(_) => mgr.state_lock.with_lock(fn(_) { remove_coding_pending(w_bg, ws_bg) })
+      Err(e) => {
+        // Keep `coding_pending.json` on disk so subsequent restarts/turns retry rather than running empty.
+        let _ = sl_bg.err.replace_with(fn(_) { (Some(e), ()) })
+      }
+    }
+    sl_bg.done.store(1)
+    let _ = ch_bg.send(TasksRuntimeCmd::Wake)
+  }
+  match thread::start(move job) {
+    Ok(th) => {
+      let _ = slot.worker.replace_with(fn(_) { (Some(th), ()) })
+    }
+    Err(e) => {
+      let _ = slot.err.replace_with(fn(_) { (Some("spawn checkout thread failed: " + e.to_string()), ()) })
+      slot.done.store(1)
+      let _ = cmd_ch.send(TasksRuntimeCmd::Wake)
+    }
+  }
+}
+
+pub fn CodingManager::prepare_state(self : CodingManager, session_key : String) -> CodingPrepareState {
+  let slot_opt = self.prepares.with_lock(fn(m) { m.get(session_key) })
+  match slot_opt {
+    None => CodingPrepareState::NotCoding
+    Some(sl) =>
+    if sl.done.load() == 0 {
+      CodingPrepareState::Pending
+    } else {
+      match sl.err.with_lock(fn(e) { e }) {
+        Some(msg) => CodingPrepareState::Failed(msg)
+        None => CodingPrepareState::Ready
+      }
+    }
+  }
+}
+
+/// Clears a consumed `Failed` slot from memory while leaving `coding_pending.json` on disk
+/// so a subsequent turn (or restart) will retry checkout preparation.
+pub fn CodingManager::clear_failed(self : CodingManager, session_key : String) -> Unit {
+  let old = self.prepares.with_lock(fn(m) {
+    match m.get(session_key) {
+      Some(sl) if sl.done.load() != 0 && sl.err.with_lock(fn(e) { e is Some(_) }) => {
+        let _ = m.remove(session_key)
+        Some(sl)
+      }
+      _ => None
+    }
+  })
+  match old {
+    Some(sl) => {
+      let th_opt = sl.worker.replace_with(fn(t) { (None, t) })
+      match th_opt {
+        Some(t) => t.join()
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+/// Checks in-memory state first; uses three-state disk reads (`Absent` / `Present` / `Error`)
+/// so I/O, permission, JSON corruption, or `.git/info/exclude` write errors always fail-closed
+/// (`Failed(msg)`) and never fall into `NotCoding` to launch a CLI in an empty directory.
+pub fn CodingManager::ensure_pending_from_disk(
+  self : CodingManager,
+  w : World,
+  data_dir : String,
+  session_key : String,
+  workspace : String,
+  cmd_ch : Channel[TasksRuntimeCmd],
+) -> CodingPrepareState {
+  if !self.is_enabled() {
+    return CodingPrepareState::NotCoding
+  }
+  match self.prepare_state(session_key) {
+    CodingPrepareState::NotCoding => {
+      if workspace.trim() == "" {
+        return CodingPrepareState::NotCoding
+      }
+      let disk_check : Result[Option[CodingRepo], String] = self.state_lock.with_lock(fn(_) {
+        match read_coding_checkout_state(w, workspace) {
+          CodingDiskRead::Error(msg) => return Err(msg)
+          CodingDiskRead::Present(kept) if coding_path_exists(w, coding_join(kept.worktree, ".git")) => {
+            verify_reused_checkout(w, kept, workspace)?
+            return Ok(None)
+          }
+          _ => ()
+        }
+        match read_coding_pending_state(w, workspace) {
+          CodingDiskRead::Error(msg) => Err(msg)
+          CodingDiskRead::Present(repo) => Ok(Some(repo))
+          CodingDiskRead::Absent => Ok(None)
+        }
+      })
+      match disk_check {
+        Err(msg) => CodingPrepareState::Failed(msg)
+        Ok(Some(repo)) => {
+          self.start_prepare(w, fs::join(data_dir, "repos"), session_key, workspace, repo, cmd_ch)
+          self.prepare_state(session_key)
+        }
+        Ok(None) =>
+        match read_coding_checkout_state(w, workspace) {
+          CodingDiskRead::Present(_) => CodingPrepareState::Ready
+          CodingDiskRead::Error(msg) => CodingPrepareState::Failed(msg)
+          CodingDiskRead::Absent => CodingPrepareState::NotCoding
+        }
+      }
+    }
+    st => st
+  }
+}
+
+/// Waits for any in-flight checkout targeting `workspace` before serving `task.diff` / `task.pull_request`.
+pub fn CodingManager::wait_for_workspace(self : CodingManager, w : World, workspace : String, stop : AtomicInt) -> Result[Unit, String] {
+  let slot_opt = self.prepares.with_lock(fn(m) {
+    for k in m.keys() {
+      match m.get(k) {
+        Some(sl) if sl.workspace == workspace => return Some(sl)
+        _ => ()
+      }
+    }
+    None
+  })
+  match slot_opt {
+    None => Ok(())
+    Some(sl) => {
+      while sl.done.load() == 0 {
+        if stop.load() != 0 {
+          return Err("checkout cancelled")
+        }
+        let _ = sleep_cancellable_ms(w, stop, 20L)
+      }
+      match sl.err.with_lock(fn(e) { e }) {
+        Some(msg) => Err(msg)
+        None => Ok(())
+      }
+    }
+  }
+}
+
+pub fn CodingManager::join_all(self : CodingManager) -> Unit {
+  let all = self.prepares.with_lock(fn(m) {
+    let out : Array[CodingPrepareSlot] = []
+    for k in m.keys() {
+      match m.get(k) {
+        Some(sl) => out.push(sl)
+        None => ()
+      }
+    }
+    m.clear()
+    out
+  })
+  for sl in all {
+    let th_opt = sl.worker.replace_with(fn(t) { (None, t) })
+    match th_opt {
+      Some(t) => t.join()
+      None => ()
+    }
+  }
+}
+
+pub struct CodingCheckout {
+  pub owner : String
+  pub name : String
+  pub base_ref : String
+  pub branch : String
+  pub worktree : String
+  pub clone : String
+  pub pull_request : Option[Int64]
+  pub isolated : Bool
+  pub primary_branch : Option[String]
+}
+
+struct CodingCmdResult {
+  exit_code : Int
+  stdout : String
+  stderr : String
+}
+
+struct CodingFileChange {
+  path : String
+  status : String
+  mut additions : Int
+  mut deletions : Int
+  mut patch : Option[String]
+}
+
+struct CodingCommit {
+  sha : String
+  title : String
+  author : String
+  at : String
+}
+
+fn coding_dirname(path : String) -> String {
+  dirname_for_platform(path, fs::is_windows())
+}
+
+fn coding_join(a : String, b : String) -> String {
+  join_for_platform(a, b, fs::is_windows())
+}
+
+fn coding_json_path(workspace : String) -> String {
+  coding_join(coding_dirname(workspace), "coding.json")
+}
+
+fn coding_path_exists(w : World, path : String) -> Bool {
+  match fs::lstat(w, path) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+fn coding_is_dir(w : World, path : String) -> Bool {
+  match fs::stat(w, path) {
+    Ok(st) => st.kind == fs::FileKind::Dir
+    Err(_) => false
+  }
+}
+
+fn coding_dir_is_empty(w : World, path : String) -> Bool {
+  match fs::read_dir(w, path) {
+    Ok(entries) => entries.length() == 0
+    Err(_) => false
+  }
+}
+
+fn coding_mkdir_p(w : World, path : String) -> Result[Unit, String] {
+  match fs::create_dir_all(w, path) {
+    Ok(_) => Ok(())
+    Err(e) => Err("mkdir " + path + ": " + e.to_string())
+  }
+}
+
+fn coding_env(w : World) -> Map[String, String] {
+  let env = build_exec_env(w, None)
+  let is_win = fs::is_windows()
+  let upper : Map[String, String] = Map::new()
+  if is_win {
+    for k in env.keys() {
+      upper.set(ascii_upper(k), k)
+    }
+  }
+  env_set_with_platform_case(env, upper, "GIT_TERMINAL_PROMPT", "0", is_win)
+  env_set_with_platform_case(env, upper, "GH_PROMPT_DISABLED", "1", is_win)
+  env
+}
+
+fn resolve_coding_program(w : World, program : String, env : Map[String, String]) -> String {
+  if fs::is_windows() {
+    match find_win_command(w, program, env) {
+      Some(p) => p
+      None => program
+    }
+  } else {
+    match find_posix_command(w, program, env) {
+      Some(p) => p
+      None => program
+    }
+  }
+}
+
+fn drain_coding_stream(
+  w : World,
+  child : proc::Child,
+  is_stderr : Bool,
+  cancel : AtomicInt,
+  limit : Int,
+) -> String {
+  let sb = StringBuilder::new()
+  let mut kept = 0
+  while cancel.load() == 0 {
+    let step = if is_stderr {
+      proc::child_read_stderr_timeout(w, child, 65536, 50)
+    } else {
+      proc::child_read_stdout_timeout(w, child, 65536, 50)
+    }
+    match step {
+      Ok(proc::ReadChunk::Data(chunk)) => {
+        let rem = limit - kept
+        if rem > 0 {
+          if chunk.length() <= rem {
+            sb.write_bytes(chunk)
+            kept = kept + chunk.length()
+          } else {
+            sb.write_bytes(chunk.slice(0, rem))
+            kept = limit
+          }
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => break
+      Err(_) => break
+    }
+  }
+  let raw = sb.to_string().to_bytes()
+  station_fs_ops::lossy(raw)
+}
+
+fn run_coding_cmd(
+  w : World,
+  program : String,
+  args : Array[String],
+  cwd : String,
+  timeout_ms : Int64,
+  stop : AtomicInt,
+) -> Result[CodingCmdResult, String] {
+  let env = coding_env(w)
+  let resolved = resolve_coding_program(w, program, env)
+  let argv : Array[String] = [resolved]
+  for a in args {
+    argv.push(a)
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    cwd: cwd,
+    env_set: env,
+    clear_env: true,
+    new_process_group: true,
+    kill_group_on_reap: true,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(_) => {
+      let fb_opts = proc::SpawnOptions::{ ..opts, kill_group_on_reap: false }
+      match proc::start(w, argv, fb_opts) {
+        Ok(c) => c
+        Err(e) => return Err(spawn_io_error_message(e, program))
+      }
+    }
+  }
+
+  let cancel = AtomicInt::new(0)
+  let out_ch : Channel[String] = Channel::new(1)
+  let err_ch : Channel[String] = Channel::new(1)
+
+  let w_out = w
+  let c_out = child
+  let cancel_out = cancel
+  let ch_out = out_ch
+  let out_job = fn() {
+    let s = drain_coding_stream(w_out, c_out, false, cancel_out, CODING_CMD_MAX_OUTPUT)
+    let _ = ch_out.send(s)
+  }
+  let out_th = match thread::start(move out_job) {
+    Ok(th) => th
+    Err(e) => {
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      proc::child_close(w, child)
+      return Err("coding: spawn stdout reader failed: " + e.to_string())
+    }
+  }
+
+  let w_err = w
+  let c_err = child
+  let cancel_err = cancel
+  let ch_err = err_ch
+  let err_job = fn() {
+    let s = drain_coding_stream(w_err, c_err, true, cancel_err, CODING_CMD_MAX_OUTPUT)
+    let _ = ch_err.send(s)
+  }
+  let err_th = match thread::start(move err_job) {
+    Ok(th) => th
+    Err(e) => {
+      cancel.store(1)
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      proc::child_close(w, child)
+      out_th.join()
+      return Err("coding: spawn stderr reader failed: " + e.to_string())
+    }
+  }
+
+  let start_ms = proc::monotonic_ms(w)
+  let mut timed_out = false
+  let mut stopped = false
+  let mut wait_failed = false
+  let mut exit_code = -1
+  while true {
+    if stop.load() != 0 {
+      stopped = true
+      break
+    }
+    let elapsed = proc::monotonic_ms(w) - start_ms
+    let rem = timeout_ms - elapsed
+    if rem <= 0L {
+      timed_out = true
+      break
+    }
+    let wait_slice = if rem > 100L { 100 } else { rem.to_int() }
+    match proc::child_wait_timeout(w, child, wait_slice) {
+      Ok(Some(st)) => {
+        exit_code = st.code().unwrap_or(-1)
+        break
+      }
+      Ok(None) => ()
+      Err(_) => {
+        wait_failed = true
+        break
+      }
+    }
+  }
+
+  if timed_out || stopped || wait_failed {
+    cancel.store(1)
+    kill_child_tree_force(w, child)
+    let _ = proc::child_wait_timeout(w, child, 2000)
+  }
+
+  out_th.join()
+  err_th.join()
+  proc::child_close(w, child)
+
+  let stdout = match out_ch.recv_timeout(0L) {
+    Ok(Some(s)) => s
+    _ => ""
+  }
+  let stderr = match err_ch.recv_timeout(0L) {
+    Ok(Some(s)) => s
+    _ => ""
+  }
+  if stopped {
+    return Err(program + " cancelled")
+  }
+  if timed_out {
+    return Err(program + " timed out after " + (timeout_ms / 1000L).to_string() + "s")
+  }
+  if wait_failed {
+    return Err(program + " wait failed")
+  }
+  Ok(CodingCmdResult::{ exit_code, stdout, stderr })
+}
+
+fn run_git_ok(
+  w : World,
+  cwd : String,
+  args : Array[String],
+  timeout_ms : Int64,
+  stop : AtomicInt,
+) -> Result[CodingCmdResult, String] {
+  let res = run_coding_cmd(w, "git", args, cwd, timeout_ms, stop)?
+  if res.exit_code != 0 {
+    let sub = if args.length() > 0 { args[0] } else { "" }
+    let detail = res.stderr.trim()
+    let short = if detail.length() > 500 { detail.slice(0, 500) } else { detail }
+    return Err("git " + sub + " failed (" + res.exit_code.to_string() + "): " + short)
+  }
+  Ok(res)
+}
+
+fn git_ref_exists(w : World, cwd : String, ref_name : String, stop : AtomicInt) -> Bool {
+  match run_coding_cmd(w, "git", ["rev-parse", "--verify", "--quiet", ref_name], cwd, CODING_QUICK_TIMEOUT_MS, stop) {
+    Ok(r) => r.exit_code == 0
+    Err(_) => false
+  }
+}
+
+/// Ensures `<clone>/.git/info/exclude` ignores `/uploads/` and `/.comma-station-instructions.md`
+/// without modifying repository files (mirrors `coding.ts:386-399`).
+/// Propagates write errors rather than swallowing them.
+pub fn ensure_coding_uploads_excluded(w : World, clone : String) -> Result[Unit, String] {
+  let git_dir = coding_join(clone, ".git")
+  if !coding_is_dir(w, git_dir) {
+    return Ok(())
+  }
+  let info_dir = coding_join(git_dir, "info")
+  let exclude_path = coding_join(info_dir, "exclude")
+  let existing = match fs::read_file(w, exclude_path) {
+    Ok(b) => station_fs_ops::lossy(b)
+    Err(_) => ""
+  }
+  let mut has_uploads = false
+  let mut has_inst = false
+  for raw_line in split_lines_lf(existing) {
+    let t = raw_line.trim()
+    if t == "/uploads/" {
+      has_uploads = true
+    } else if t == "/.comma-station-instructions.md" {
+      has_inst = true
+    }
+  }
+  if has_uploads && has_inst {
+    return Ok(())
+  }
+  coding_mkdir_p(w, info_dir)?
+  let sb = StringBuilder::new()
+  sb.write_string(existing)
+  if existing.length() > 0 && !existing.ends_with("\n") {
+    sb.write_string("\n")
+  }
+  if !has_uploads {
+    sb.write_string("/uploads/\n")
+  }
+  if !has_inst {
+    sb.write_string("/.comma-station-instructions.md\n")
+  }
+  match fs::write_file(w, exclude_path, sb.to_string().to_bytes()) {
+    Ok(_) => Ok(())
+    Err(e) => Err("write .git/info/exclude: " + e.to_string())
+  }
+}
+
+fn split_lines_lf(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let b = s.to_bytes()
+  let mut start = 0
+  let mut i = 0
+  while i < b.length() {
+    if (b[i].to_int() & 0xFF) == 10 {
+      let mut end = i
+      if end > start && (b[end - 1].to_int() & 0xFF) == 13 {
+        end = end - 1
+      }
+      out.push(station_fs_ops::lossy(b.slice(start, end)))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if start <= b.length() {
+    let mut end = b.length()
+    if end > start && (b[end - 1].to_int() & 0xFF) == 13 {
+      end = end - 1
+    }
+    out.push(station_fs_ops::lossy(b.slice(start, end)))
+  }
+  out
+}
+
+fn split_by_byte(s : String, sep : Int) -> Array[String] {
+  let out : Array[String] = []
+  let b = s.to_bytes()
+  let mut start = 0
+  let mut i = 0
+  while i < b.length() {
+    if (b[i].to_int() & 0xFF) == sep {
+      out.push(station_fs_ops::lossy(b.slice(start, i)))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  out.push(station_fs_ops::lossy(b.slice(start, b.length())))
+  out
+}
+
+/// Three-state reader for `<dirname(workspace)>/coding.json`.
+pub fn read_coding_checkout_state(w : World, workspace : String) -> CodingDiskRead[CodingCheckout] {
+  if workspace.trim() == "" {
+    return CodingDiskRead::Absent
+  }
+  let raw = match fs::read_file(w, coding_json_path(workspace)) {
+    Ok(b) => station_fs_ops::lossy(b)
+    Err(e) if e.kind == ioerr::ErrorKind::NotFound => return CodingDiskRead::Absent
+    Err(e) => return CodingDiskRead::Error("read coding.json: " + e.to_string())
+  }
+  let doc = match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => return CodingDiskRead::Error("invalid coding.json: " + e.to_string())
+  }
+  let owner = match json_get_field(doc, "owner") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  let name = match json_get_field(doc, "name") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  let base_ref = match json_get_field(doc, "base_ref") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  let branch = match json_get_field(doc, "branch") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  let worktree = match json_get_field(doc, "worktree") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  let clone = match json_get_field(doc, "clone") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  if owner == "" || name == "" || base_ref == "" || branch == "" || worktree == "" || clone == "" {
+    return CodingDiskRead::Error("invalid coding.json: missing required fields")
+  }
+  let pull_request = match json_get_field(doc, "pull_request") {
+    Some(json::JsonValue::JInt(n)) if n > 0L => Some(n)
+    Some(json::JsonValue::JFloat(d)) if d > 0.0 => Some(d.to_int64())
+    _ => None
+  }
+  let isolated = match json_get_field(doc, "isolated") {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+  let primary_branch = match json_get_field(doc, "primary_branch") {
+    Some(json::JsonValue::JStr(s)) if s.trim() != "" => Some(s.trim())
+    _ => None
+  }
+  CodingDiskRead::Present(CodingCheckout::{
+    owner,
+    name,
+    base_ref,
+    branch,
+    worktree,
+    clone,
+    pull_request,
+    isolated,
+    primary_branch,
+  })
+}
+
+/// Reads `<dirname(workspace)>/coding.json` if present and valid.
+pub fn read_coding_checkout(w : World, workspace : String) -> Option[CodingCheckout] {
+  match read_coding_checkout_state(w, workspace) {
+    CodingDiskRead::Present(c) => Some(c)
+    _ => None
+  }
+}
+
+fn write_coding_checkout(w : World, workspace : String, c : CodingCheckout) -> Result[Unit, String] {
+  coding_mkdir_p(w, coding_dirname(workspace))?
+  let fields : Array[json::JsonField] = [
+    json::field("owner", json::JsonValue::JStr(c.owner)),
+    json::field("name", json::JsonValue::JStr(c.name)),
+    json::field("base_ref", json::JsonValue::JStr(c.base_ref)),
+    json::field("branch", json::JsonValue::JStr(c.branch)),
+    json::field("worktree", json::JsonValue::JStr(c.worktree)),
+    json::field("clone", json::JsonValue::JStr(c.clone)),
+  ]
+  match c.pull_request {
+    Some(pr) => fields.push(json::field("pull_request", json::JsonValue::JInt(pr)))
+    None => ()
+  }
+  if c.isolated {
+    fields.push(json::field("isolated", json::JsonValue::JBool(true)))
+  }
+  match c.primary_branch {
+    Some(pb) => fields.push(json::field("primary_branch", json::JsonValue::JStr(pb)))
+    None => ()
+  }
+  let content = json::stringify(json::JsonValue::JObj(fields))
+  match fs::write_file(w, coding_json_path(workspace), content.to_bytes()) {
+    Ok(_) => Ok(())
+    Err(e) => Err("write coding.json: " + e.to_string())
+  }
+}
+
+fn coding_base_ref(w : World, clone : String, base : String, stop : AtomicInt) -> Result[String, String] {
+  if git_ref_exists(w, clone, "refs/remotes/origin/" + base, stop) {
+    return Ok("origin/" + base)
+  }
+  if git_ref_exists(w, clone, base + "^{commit}", stop) {
+    return Ok(base)
+  }
+  Err("there is no branch, tag or commit " + base + " in the repository")
+}
+
+fn coding_isolated_base_ref(w : World, clone : String, repo : CodingRepo, stop : AtomicInt) -> Result[String, String] {
+  match repo.primary_branch {
+    Some(pb) => {
+      if git_ref_exists(w, clone, "refs/heads/" + pb, stop) {
+        return Ok("refs/heads/" + pb)
+      }
+      if git_ref_exists(w, clone, "refs/remotes/origin/" + pb, stop) {
+        return Ok("origin/" + pb)
+      }
+    }
+    None => ()
+  }
+  coding_base_ref(w, clone, repo.base_ref, stop)
+}
+
+/// Real coding checkout & `coding.json` producer matching `coding.ts:223-283`.
+/// Creates or reuses canonical clone under `<repos_dir>/github.com/<owner>/<name>`,
+/// attaches the session worktree at `workspace`, excludes `/uploads/`, and writes `coding.json`.
+pub fn coding_checkout_make(
+  w : World,
+  repos_dir : String,
+  workspace : String,
+  repo : CodingRepo,
+  remote_url : String,
+  stop : AtomicInt,
+) -> Result[CodingCheckout, String] {
+  match read_coding_checkout(w, workspace) {
+    Some(kept) if coding_path_exists(w, coding_join(kept.worktree, ".git")) => {
+      ensure_coding_uploads_excluded(w, kept.clone)?
+      return Ok(kept)
+    }
+    _ => ()
+  }
+  let clone = coding_join(coding_join(coding_join(repos_dir, "github.com"), repo.owner), repo.name)
+  if coding_path_exists(w, coding_join(workspace, ".git")) {
+    let cur = match run_coding_cmd(w, "git", ["rev-parse", "--abbrev-ref", "HEAD"], workspace, CODING_QUICK_TIMEOUT_MS, stop) {
+      Ok(r) if r.exit_code == 0 => r.stdout.trim()
+      _ => ""
+    }
+    if cur == repo.branch {
+      ensure_coding_uploads_excluded(w, clone)?
+      let recovered = CodingCheckout::{
+        owner: repo.owner,
+        name: repo.name,
+        base_ref: repo.base_ref,
+        branch: repo.branch,
+        worktree: workspace,
+        clone: clone,
+        pull_request: repo.pull_request,
+        isolated: repo.isolated,
+        primary_branch: repo.primary_branch,
+      }
+      write_coding_checkout(w, workspace, recovered)?
+      return Ok(recovered)
+    }
+    return Err("workspace " + workspace + " already holds branch " + cur + ", refusing to overwrite for " + repo.branch)
+  }
+
+  if !coding_path_exists(w, coding_join(clone, ".git")) {
+    let clone_parent = coding_dirname(clone)
+    coding_mkdir_p(w, clone_parent)?
+    let url = if remote_url.trim() != "" {
+      remote_url
+    } else {
+      "https://github.com/" + repo.owner + "/" + repo.name + ".git"
+    }
+    let clone_args = if url.starts_with("http://") || url.starts_with("https://") {
+      ["clone", "--filter=blob:none", "--no-checkout", url, clone]
+    } else {
+      ["clone", "--no-checkout", url, clone]
+    }
+    let _ = run_git_ok(w, clone_parent, clone_args, CODING_GIT_TIMEOUT_MS, stop)?
+  }
+
+  let _ = run_git_ok(w, clone, ["fetch", "--prune", "origin"], CODING_GIT_TIMEOUT_MS, stop)?
+  if coding_is_dir(w, workspace) && coding_dir_is_empty(w, workspace) {
+    let _ = fs::remove_dir(w, workspace)
+  }
+  coding_mkdir_p(w, coding_dirname(workspace))?
+
+  if repo.isolated {
+    if git_ref_exists(w, clone, "refs/heads/" + repo.branch, stop) {
+      let _ = run_git_ok(w, clone, ["worktree", "add", workspace, repo.branch], CODING_GIT_TIMEOUT_MS, stop)?
+    } else {
+      let from = coding_isolated_base_ref(w, clone, repo, stop)?
+      let _ = run_git_ok(w, clone, ["worktree", "add", "-b", repo.branch, workspace, from], CODING_GIT_TIMEOUT_MS, stop)?
+    }
+  } else {
+    let pushed = git_ref_exists(w, clone, "refs/remotes/origin/" + repo.branch, stop)
+    let local_exists = git_ref_exists(w, clone, "refs/heads/" + repo.branch, stop)
+    if local_exists {
+      let _ = run_git_ok(w, clone, ["worktree", "add", workspace, repo.branch], CODING_GIT_TIMEOUT_MS, stop)?
+    } else {
+      let from = if pushed {
+        "origin/" + repo.branch
+      } else {
+        coding_base_ref(w, clone, repo.base_ref, stop)?
+      }
+      let _ = run_git_ok(w, clone, ["worktree", "add", "-b", repo.branch, workspace, from], CODING_GIT_TIMEOUT_MS, stop)?
+    }
+    if pushed {
+      let _ = run_git_ok(w, workspace, ["branch", "--set-upstream-to", "origin/" + repo.branch], CODING_QUICK_TIMEOUT_MS, stop)?
+    }
+  }
+
+  ensure_coding_uploads_excluded(w, clone)?
+  let checkout = CodingCheckout::{
+    owner: repo.owner,
+    name: repo.name,
+    base_ref: repo.base_ref,
+    branch: repo.branch,
+    worktree: workspace,
+    clone: clone,
+    pull_request: repo.pull_request,
+    isolated: repo.isolated,
+    primary_branch: repo.primary_branch,
+  }
+  write_coding_checkout(w, workspace, checkout)?
+  Ok(checkout)
+}
+
+fn is_valid_full_sha40(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() != 40 {
+    return false
+  }
+  let mut i = 0
+  while i < 40 {
+    let c = b[i].to_int() & 0xFF
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn coding_merge_base(w : World, c : CodingCheckout, stop : AtomicInt) -> String {
+  let base = match coding_base_ref(w, c.clone, c.base_ref, stop) {
+    Ok(b) => b
+    Err(_) => "HEAD"
+  }
+  match run_coding_cmd(w, "git", ["merge-base", "HEAD", base], c.worktree, CODING_QUICK_TIMEOUT_MS, stop) {
+    Ok(r) if r.exit_code == 0 && r.stdout.trim() != "" => r.stdout.trim()
+    _ => "HEAD"
+  }
+}
+
+fn coding_parse_commits(log_out : String) -> Array[CodingCommit] {
+  let out : Array[CodingCommit] = []
+  for raw_rec in split_by_byte(log_out, 0x1E) {
+    let rec = raw_rec.trim()
+    if rec == "" {
+      continue
+    }
+    let parts = split_by_byte(rec, 0x1F)
+    let sha = if parts.length() > 0 { parts[0] } else { "" }
+    let title = if parts.length() > 1 { parts[1] } else { "" }
+    let author = if parts.length() > 2 { parts[2] } else { "" }
+    let at = if parts.length() > 3 { parts[3] } else { "" }
+    out.push(CodingCommit::{ sha, title, author, at })
+  }
+  out
+}
+
+fn parse_nonneg_int_decimal(s : String) -> Int {
+  let t = s.trim()
+  let b = t.to_bytes()
+  if b.length() == 0 {
+    return 0
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int() & 0xFF
+    if c < 48 || c > 57 {
+      return 0
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  v
+}
+
+fn coding_status_from_code(code : String) -> String {
+  if code.starts_with("A") {
+    "added"
+  } else if code.starts_with("M") || code.starts_with("T") {
+    "modified"
+  } else if code.starts_with("D") {
+    "deleted"
+  } else if code.starts_with("R") {
+    "renamed"
+  } else if code.starts_with("C") {
+    "copied"
+  } else {
+    "modified"
+  }
+}
+
+fn coding_parse_changes(name_status : String, numstat : String) -> Array[CodingFileChange] {
+  let files : Array[CodingFileChange] = []
+  let parts = split_by_byte(name_status, 0)
+  let mut i = 0
+  while i < parts.length() && parts[i] != "" {
+    let code = parts[i]
+    let renamed = code.starts_with("R") || code.starts_with("C")
+    let path_idx = if renamed { i + 2 } else { i + 1 }
+    if path_idx < parts.length() {
+      files.push(CodingFileChange::{
+        path: parts[path_idx],
+        status: coding_status_from_code(code),
+        additions: 0,
+        deletions: 0,
+        patch: None,
+      })
+    }
+    i = i + (if renamed { 3 } else { 2 })
+  }
+  let counts = split_by_byte(numstat, 0)
+  let mut k = 0
+  let mut j = 0
+  while j < counts.length() && counts[j] != "" {
+    let cols = split_by_byte(counts[j], 9)
+    let add = if cols.length() > 0 { cols[0] } else { "0" }
+    let del = if cols.length() > 1 { cols[1] } else { "0" }
+    let path_col = if cols.length() > 2 { cols[2] } else { "" }
+    let step = if path_col == "" { 3 } else { 1 }
+    if k < files.length() {
+      files[k].additions = parse_nonneg_int_decimal(add)
+      files[k].deletions = parse_nonneg_int_decimal(del)
+    }
+    k = k + 1
+    j = j + step
+  }
+  files
+}
+
+fn count_added_patch_lines(patch : String) -> Int {
+  let mut count = 0
+  for line in split_lines_lf(patch) {
+    if line.starts_with("+") && !line.starts_with("+++") {
+      count = count + 1
+    }
+  }
+  count
+}
+
+fn coding_ahead(w : World, c : CodingCheckout, stop : AtomicInt) -> Result[Int, String] {
+  let range = if git_ref_exists(w, c.worktree, "refs/remotes/origin/" + c.branch, stop) {
+    "origin/" + c.branch + "..HEAD"
+  } else {
+    coding_merge_base(w, c, stop) + "..HEAD"
+  }
+  let res = run_git_ok(w, c.worktree, ["rev-list", "--count", range], CODING_QUICK_TIMEOUT_MS, stop)?
+  Ok(parse_nonneg_int_decimal(res.stdout))
+}
+
+fn coding_push(w : World, c : CodingCheckout, stop : AtomicInt) -> Result[Bool, String] {
+  if c.isolated {
+    return Err("isolated secondary sessions cannot push directly; hand changes to the primary session")
+  }
+  let ahead = coding_ahead(w, c, stop)?
+  if ahead == 0 {
+    return Ok(false)
+  }
+  let _ = run_git_ok(
+    w,
+    c.worktree,
+    ["push", "--set-upstream", "origin", "HEAD:refs/heads/" + c.branch],
+    CODING_GIT_TIMEOUT_MS,
+    stop,
+  )?
+  Ok(true)
+}
+
+/// Core `task.diff` implementation operating on a resolved coding session workspace.
+pub fn coding_diff_workspace(
+  w : World,
+  workspace : String,
+  commit : String,
+  uncommitted_only : Bool,
+  stop : AtomicInt,
+) -> Result[json::JsonValue, String] {
+  let c = match read_coding_checkout(w, workspace) {
+    Some(ch) => ch
+    None => return Err("no coding session takes part in this task here")
+  }
+  if commit != "" && !is_valid_full_sha40(commit) {
+    return Err("a commit is named by its full sha")
+  }
+  ensure_coding_uploads_excluded(w, c.clone)?
+  let base = coding_merge_base(w, c, stop)
+  let log_res = run_git_ok(
+    w,
+    c.worktree,
+    [
+      "log",
+      "--max-count=" + CODING_DIFF_MAX_COMMITS.to_string(),
+      "--format=%H%x1f%s%x1f%an%x1f%cI%x1e",
+      base + "..HEAD",
+    ],
+    CODING_QUICK_TIMEOUT_MS,
+    stop,
+  )?
+  let commits = coding_parse_commits(log_res.stdout)
+  let status_res = run_git_ok(w, c.worktree, ["status", "--porcelain"], CODING_QUICK_TIMEOUT_MS, stop)?
+  let uncommitted = status_res.stdout.trim() != ""
+  if commit != "" {
+    let mut found = false
+    for k in commits {
+      if k.sha == commit {
+        found = true
+        break
+      }
+    }
+    if !found {
+      return Err("that commit is not one of the session branch's")
+    }
+  }
+
+  let range : Array[String] = if commit != "" {
+    [commit + "^", commit]
+  } else if uncommitted_only {
+    ["HEAD"]
+  } else {
+    [base]
+  }
+  let with_new = commit == ""
+
+  let numstat_args : Array[String] = ["diff", "--numstat", "-z", "--find-renames"]
+  for r in range {
+    numstat_args.push(r)
+  }
+  let numstat_res = run_git_ok(w, c.worktree, numstat_args, CODING_QUICK_TIMEOUT_MS, stop)?
+
+  let names_args : Array[String] = ["diff", "--name-status", "-z", "--find-renames"]
+  for r in range {
+    names_args.push(r)
+  }
+  let names_res = run_git_ok(w, c.worktree, names_args, CODING_QUICK_TIMEOUT_MS, stop)?
+
+  let files = coding_parse_changes(names_res.stdout, numstat_res.stdout)
+  if with_new {
+    let untracked_res = run_git_ok(
+      w,
+      c.worktree,
+      ["ls-files", "--others", "--exclude-standard", "-z"],
+      CODING_QUICK_TIMEOUT_MS,
+      stop,
+    )?
+    for p in split_by_byte(untracked_res.stdout, 0) {
+      if p != "" {
+        files.push(CodingFileChange::{
+          path: p,
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          patch: None,
+        })
+      }
+    }
+  }
+
+  let mut bytes = 0
+  let mut truncated = files.length() > CODING_DIFF_MAX_FILES
+  let shown_len = if files.length() > CODING_DIFF_MAX_FILES { CODING_DIFF_MAX_FILES } else { files.length() }
+  for idx in 0..<shown_len {
+    if bytes >= CODING_DIFF_MAX_BYTES {
+      truncated = true
+      break
+    }
+    let f = files[idx]
+    let patch_text = if with_new && f.status == "added" && f.additions == 0 && f.deletions == 0 {
+      // `git diff --no-index` exits 1 when differences exist; capture stdout regardless of exit code 1.
+      let r = run_coding_cmd(w, "git", ["diff", "--no-index", "--", "/dev/null", f.path], c.worktree, CODING_QUICK_TIMEOUT_MS, stop)?
+      r.stdout
+    } else {
+      let diff_args : Array[String] = ["diff", "--find-renames"]
+      for rv in range {
+        diff_args.push(rv)
+      }
+      diff_args.push("--")
+      diff_args.push(f.path)
+      let r = run_git_ok(w, c.worktree, diff_args, CODING_QUICK_TIMEOUT_MS, stop)?
+      r.stdout
+    }
+    if f.status == "added" && f.additions == 0 {
+      f.additions = count_added_patch_lines(patch_text)
+    }
+    if bytes + patch_text.length() > CODING_DIFF_MAX_BYTES {
+      truncated = true
+      continue
+    }
+    bytes = bytes + patch_text.length()
+    f.patch = Some(patch_text)
+  }
+
+  let files_json : Array[json::JsonValue] = []
+  for idx in 0..<shown_len {
+    let f = files[idx]
+    let patch_val = match f.patch {
+      Some(p) => json::JsonValue::JStr(p)
+      None => json::JsonValue::JNull
+    }
+    files_json.push(
+      json::JsonValue::JObj([
+        json::field("path", json::JsonValue::JStr(f.path)),
+        json::field("status", json::JsonValue::JStr(f.status)),
+        json::field("additions", json::JsonValue::JInt(f.additions.to_int64())),
+        json::field("deletions", json::JsonValue::JInt(f.deletions.to_int64())),
+        json::field("patch", patch_val),
+      ]),
+    )
+  }
+  let commits_json : Array[json::JsonValue] = []
+  for k in commits {
+    commits_json.push(
+      json::JsonValue::JObj([
+        json::field("sha", json::JsonValue::JStr(k.sha)),
+        json::field("title", json::JsonValue::JStr(k.title)),
+        json::field("author", json::JsonValue::JStr(k.author)),
+        json::field("at", json::JsonValue::JStr(k.at)),
+      ]),
+    )
+  }
+
+  Ok(
+    json::JsonValue::JObj([
+      json::field("base", json::JsonValue::JStr(c.base_ref)),
+      json::field("branch", json::JsonValue::JStr(c.branch)),
+      json::field("files", json::JsonValue::JArr(files_json)),
+      json::field("truncated", json::JsonValue::JBool(truncated)),
+      json::field("commits", json::JsonValue::JArr(commits_json)),
+      json::field("uncommitted", json::JsonValue::JBool(uncommitted)),
+    ]),
+  )
+}
+
+fn coding_pr_status(
+  w : World,
+  c : CodingCheckout,
+  stop : AtomicInt,
+  gh_program : String = "gh",
+) -> Option[(String, Int64, String, String)] {
+  let repo = c.owner + "/" + c.name
+  let res = match run_coding_cmd(
+    w,
+    gh_program,
+    ["pr", "view", c.branch, "--repo", repo, "--json", "url,number,title,state,isDraft,mergeable,statusCheckRollup"],
+    c.worktree,
+    CODING_QUICK_TIMEOUT_MS,
+    stop,
+  ) {
+    Ok(r) if r.exit_code == 0 => r
+    _ => return None
+  }
+  let doc = match json::parse(res.stdout) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let url = extract_string_param(doc, "url")
+  let num = match json_get_field(doc, "number") {
+    Some(json::JsonValue::JInt(n)) => n
+    Some(json::JsonValue::JFloat(d)) => d.to_int64()
+    _ => return None
+  }
+  if url == "" {
+    return None
+  }
+  let title = extract_string_param(doc, "title")
+  let raw_state = extract_string_param(doc, "state")
+  let is_draft = match json_get_field(doc, "isDraft") {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+  let state = if raw_state == "MERGED" {
+    "merged"
+  } else if raw_state == "CLOSED" {
+    "closed"
+  } else if is_draft {
+    "draft"
+  } else {
+    "open"
+  }
+  Some((url, num, title, state))
+}
+
+fn coding_carried_pr(
+  w : World,
+  c : CodingCheckout,
+  sha : String,
+  stop : AtomicInt,
+  gh_program : String = "gh",
+) -> Result[Option[(String, Int64, String, Bool)], String] {
+  let unknown = "GitHub could not say whether another pull request already proposes the branch"
+  let res = match run_coding_cmd(
+    w,
+    gh_program,
+    ["api", "repos/" + c.owner + "/" + c.name + "/commits/" + sha + "/pulls"],
+    c.worktree,
+    CODING_QUICK_TIMEOUT_MS,
+    stop,
+  ) {
+    Ok(r) if r.exit_code == 0 => r
+    _ => return Err(unknown)
+  }
+  let pulls = match json::parse(res.stdout) {
+    Ok(json::JsonValue::JArr(arr)) => arr
+    _ => return Err(unknown)
+  }
+  let mut merged_match : Option[(String, Int64, String, Bool)] = None
+  for item in pulls {
+    let head_obj = match json_get_field(item, "head") {
+      Some(v) => v
+      None => continue
+    }
+    let head_sha = extract_string_param(head_obj, "sha")
+    let head_ref = extract_string_param(head_obj, "ref")
+    if head_sha != sha || head_ref == c.branch {
+      continue
+    }
+    let html_url = extract_string_param(item, "html_url")
+    let num = match json_get_field(item, "number") {
+      Some(json::JsonValue::JInt(n)) => n
+      Some(json::JsonValue::JFloat(d)) => d.to_int64()
+      _ => continue
+    }
+    if html_url == "" {
+      continue
+    }
+    let title = extract_string_param(item, "title")
+    let state = extract_string_param(item, "state")
+    if state == "open" {
+      return Ok(Some((html_url, num, title, false)))
+    }
+    let has_merged_at = match json_get_field(item, "merged_at") {
+      Some(json::JsonValue::JStr(_)) => true
+      _ => false
+    }
+    if has_merged_at && merged_match is None {
+      merged_match = Some((html_url, num, title, true))
+    }
+  }
+  Ok(merged_match)
+}
+
+fn coding_default_pr_title(w : World, c : CodingCheckout, stop : AtomicInt) -> String {
+  let base = coding_merge_base(w, c, stop)
+  match run_coding_cmd(w, "git", ["log", "--reverse", "--format=%s", base + "..HEAD"], c.worktree, CODING_QUICK_TIMEOUT_MS, stop) {
+    Ok(r) if r.exit_code == 0 => {
+      for line in split_lines_lf(r.stdout) {
+        let t = line.trim()
+        if t != "" {
+          return t
+        }
+      }
+      c.branch
+    }
+    _ => c.branch
+  }
+}
+
+/// Core `task.pull_request` implementation operating on a resolved coding session workspace.
+pub fn coding_pull_request_workspace(
+  w : World,
+  workspace : String,
+  title_opt : String,
+  body_opt : Option[String],
+  draft : Bool,
+  stop : AtomicInt,
+  gh_program : String = "gh",
+) -> Result[json::JsonValue, String] {
+  let c = match read_coding_checkout(w, workspace) {
+    Some(ch) => ch
+    None => return Err("no coding session takes part in this task here")
+  }
+  if c.isolated {
+    return Err("isolated secondary sessions cannot open pull requests directly; hand changes to the primary session")
+  }
+  let _ = coding_push(w, c, stop)?
+  let pushed_res = match run_coding_cmd(
+    w,
+    "git",
+    ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/" + c.branch],
+    c.worktree,
+    CODING_QUICK_TIMEOUT_MS,
+    stop,
+  ) {
+    Ok(r) if r.exit_code == 0 && r.stdout.trim() != "" => r.stdout.trim()
+    _ => return Err("the session branch has no commits to propose")
+  }
+  let repo = c.owner + "/" + c.name
+  match coding_pr_status(w, c, stop, gh_program=gh_program) {
+    Some((url, num, pr_title, state)) if state == "open" || state == "draft" => {
+      return Ok(
+        json::JsonValue::JObj([
+          json::field("url", json::JsonValue::JStr(url)),
+          json::field("number", json::JsonValue::JInt(num)),
+          json::field("title", json::JsonValue::JStr(pr_title)),
+        ]),
+      )
+    }
+    _ => ()
+  }
+  match coding_carried_pr(w, c, pushed_res, stop, gh_program=gh_program)? {
+    Some((url, num, pr_title, false)) => {
+      return Ok(
+        json::JsonValue::JObj([
+          json::field("url", json::JsonValue::JStr(url)),
+          json::field("number", json::JsonValue::JInt(num)),
+          json::field("title", json::JsonValue::JStr(pr_title)),
+        ]),
+      )
+    }
+    Some((_, num, _, true)) => {
+      return Err("the branch's work is merged already, in #" + num.to_string())
+    }
+    None => ()
+  }
+  let title = if title_opt.trim() != "" {
+    title_opt.trim()
+  } else {
+    coding_default_pr_title(w, c, stop)
+  }
+  let body = match body_opt {
+    Some(b) => b
+    None => "Opened from a Comma coding session."
+  }
+  let args : Array[String] = [
+    "pr",
+    "create",
+    "--repo",
+    repo,
+    "--head",
+    c.branch,
+    "--base",
+    c.base_ref,
+    "--title",
+    title,
+    "--body",
+    body,
+  ]
+  if draft {
+    args.push("--draft")
+  }
+  let made = run_coding_cmd(w, gh_program, args, c.worktree, CODING_QUICK_TIMEOUT_MS * 2L, stop)?
+  if made.exit_code != 0 {
+    let err_txt = made.stderr.trim()
+    let short = if err_txt.length() > 300 { err_txt.slice(0, 300) } else { err_txt }
+    return Err("gh pr create failed: " + short)
+  }
+  let lines = split_lines_lf(made.stdout.trim())
+  let url = if lines.length() > 0 { lines[lines.length() - 1].trim() } else { "" }
+  let url_parts = split_by_byte(url, 47)
+  let last_seg = if url_parts.length() > 0 { url_parts[url_parts.length() - 1].trim() } else { "" }
+  let num_val = match parse_positive_i64(last_seg) {
+    Some(n) => json::JsonValue::JInt(n)
+    None => json::JsonValue::JNull
+  }
+  Ok(
+    json::JsonValue::JObj([
+      json::field("url", json::JsonValue::JStr(url)),
+      json::field("number", num_val),
+      json::field("title", json::JsonValue::JStr(title)),
+    ]),
+  )
+}
+
+/// RPC dispatcher for `task.diff` and `task.pull_request`.
+pub fn dispatch_task_coding(
+  w : World,
+  data_hub : StationDataHub,
+  peer : String,
+  method : String,
+  params : json::JsonValue,
+  stop : AtomicInt,
+) -> Result[json::JsonValue, String] {
+  if !data_hub.coding.is_enabled() {
+    return Err("no coding session takes part in this task here")
+  }
+  let task = extract_string_param(params, "task").trim()
+  let asked_slot = extract_string_param(params, "slot").trim()
+  let workspace = match data_hub.resolve_coding_workspace(peer, task, asked_slot) {
+    Ok(Some(ws)) => ws
+    Ok(None) => return Err("no coding session takes part in this task here")
+    Err(e) => return Err(e)
+  }
+  data_hub.coding.wait_for_workspace(w, workspace, stop)?
+  match read_coding_checkout_state(w, workspace) {
+    CodingDiskRead::Error(msg) => return Err(msg)
+    CodingDiskRead::Present(_) => ()
+    CodingDiskRead::Absent =>
+    match read_coding_pending_state(w, workspace) {
+      CodingDiskRead::Error(msg) => return Err(msg)
+      CodingDiskRead::Present(repo) => {
+        let repos_dir = fs::join(data_hub.data_dir, "repos")
+        let clone_path = coding_join(coding_join(coding_join(repos_dir, "github.com"), repo.owner), repo.name)
+        let lk = data_hub.coding.clone_lock_for(clone_path)
+        let remote_url = data_hub.coding.resolve_remote(repo.owner, repo.name)
+        let _ = lk.with_lock(fn(_) {
+          coding_checkout_make(w, repos_dir, workspace, repo, remote_url, stop)
+        })?
+        remove_coding_pending(w, workspace)
+      }
+      CodingDiskRead::Absent => ()
+    }
+  }
+  if method == "task.diff" {
+    let commit = extract_string_param(params, "commit").trim()
+    let uncommitted = match json_get_field(params, "uncommitted") {
+      Some(json::JsonValue::JBool(b)) => b
+      _ => false
+    }
+    return coding_diff_workspace(w, workspace, commit, uncommitted, stop)
+  }
+  let title = extract_string_param(params, "title").trim()
+  let body = match json_get_field(params, "body") {
+    Some(json::JsonValue::JStr(s)) => Some(s)
+    _ => None
+  }
+  let draft = match json_get_field(params, "draft") {
+    Some(json::JsonValue::JBool(b)) => b
+    _ => false
+  }
+  let push_lk = data_hub.coding.push_lock_for(workspace)
+  let gh_bin = data_hub.coding.resolve_gh()
+  push_lk.with_lock(fn(_) {
+    coding_pull_request_workspace(w, workspace, title, body, draft, stop, gh_program=gh_bin)
+  })
+}

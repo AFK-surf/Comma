@@ -995,7 +995,8 @@ defmodule SalixIM.Provider.Lark do
         {:ok, nil}
 
       path ->
-        with {:ok, upload} <- read_agent_upload_stream(agent_id, path, params["blob_ref"]),
+        with {:ok, upload} <-
+               read_agent_upload_stream(agent_id, path, params["blob_ref"], params["file_name"]),
              kind = if(image?(upload.filename), do: "image", else: "file"),
              :ok <- validate_upload_size(kind, upload.size) do
           {:ok, Map.put(upload, :kind, kind)}
@@ -1379,8 +1380,9 @@ defmodule SalixIM.Provider.Lark do
   defp upload_media(connect, upload),
     do: API.upload_file(connect, upload.filename, upload.stream, upload.size)
 
-  defp read_agent_upload_stream(agent_id, path, blob_ref) do
+  defp read_agent_upload_stream(agent_id, path, blob_ref, file_name) do
     path = str(path)
+    preferred_name = blank_default(str(file_name), Path.basename(path))
 
     cond do
       path == "" ->
@@ -1393,7 +1395,7 @@ defmodule SalixIM.Provider.Lark do
         case SalixIM.Ports.AgentWorkspace.read_ref_stream(
                agent_id,
                blob_ref,
-               Path.basename(path)
+               preferred_name
              ) do
           {:ok, stream, size, filename}
           when is_integer(size) and size >= 0 and is_binary(filename) ->
@@ -1414,7 +1416,8 @@ defmodule SalixIM.Provider.Lark do
              %{
                stream: stream,
                size: size,
-               filename: blank_default(filename, Path.basename(path))
+               filename:
+                 blank_default(str(file_name), blank_default(filename, Path.basename(path)))
              }}
 
           {:error, :not_found} ->

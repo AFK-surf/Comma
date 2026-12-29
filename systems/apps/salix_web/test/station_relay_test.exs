@@ -421,10 +421,76 @@ defmodule SalixWeb.StationRelayTest do
     assert held(target) == 2
   end
 
+  # The reasons the relay counts, in the process that drops the packet: here the test itself.
+  defp count_drops do
+    id = {__MODULE__, SystemsRuntime.Proc.make_ref()}
+    event = [:comma_product, :client_relay, :drop]
+    :ok = SystemsRuntime.Telemetry.attach(id, event, &__MODULE__.record_drop/4, nil)
+    on_exit(fn -> SystemsRuntime.Telemetry.detach(id) end)
+  end
+
+  def record_drop(_event, %{count: 1}, %{reason: reason} = metadata, _config)
+      when map_size(metadata) == 1,
+      do: Process.put(:drops, Map.update(Process.get(:drops, %{}), reason, 1, &(&1 + 1)))
+
+  defp drops, do: Process.delete(:drops) || %{}
+
+  test "each packet a limit loses is counted by that limit; a halt and a socket gone are not limits" do
+    count_drops()
+    {pa, ka} = keypair()
+    {pc, kc} = keypair()
+    scope = {"t", "drops"}
+    target = holding(pc, kc, scope)
+    {:ok, relay} = StationRelay.register("a", "c", signed(pa, ka, "a", "c"), scope)
+    packet = <<1, pc::binary, "p">>
+
+    # The mailbox has room for 128, so two of these do not go in.
+    for _ <- 1..130, do: StationRelay.outgoing(relay, packet)
+    assert held(target) == 128
+    assert drops() == %{"mailbox_full" => 2}
+
+    # One packet a window, then two over it; then a second carrier the budget does not reach.
+    SystemsRuntime.put_env(:salix_web, :station_relay_node_budget, {1 <<< 40, 4})
+    SystemsClock.advance(250)
+    nobody = <<1, SystemsRuntime.Proc.random_bytes(32)::binary, "p">>
+    for _ <- 1..3, do: StationRelay.outgoing(relay, nobody)
+    assert drops() == %{"node_budget" => 2}
+
+    {pd, kd} = keypair()
+    holding(pd, kd, scope)
+    holding(pd, kd, scope)
+    SystemsClock.advance(250)
+    StationRelay.outgoing(relay, <<1, pd::binary, "p">>)
+    assert drops() == %{"node_budget" => 1}
+
+    SystemsRuntime.put_env(:salix_web, :station_relay_node_budget, {1 <<< 40, 1 <<< 40})
+
+    full = %{
+      relay
+      | window_start: SystemsClock.monotonic_time(:millisecond),
+        window_packets: 4095
+    }
+
+    full = StationRelay.outgoing(full, nobody)
+    assert drops() == %{}
+    assert StationRelay.outgoing(full, nobody) == full
+    assert drops() == %{"rate_limit" => 1}
+
+    SystemsRuntime.put_env(:salix_web, :station_relay_stopped, true)
+    StationRelay.outgoing(relay, nobody)
+    assert drops() == %{}
+
+    # Over its rate and halted: the rate is met first.
+    StationRelay.outgoing(full, nobody)
+    assert drops() == %{"rate_limit" => 1}
+  end
+
   test "a socket gone drops the packet" do
+    count_drops()
     gone = SystemsRuntime.Proc.spawn(fn -> :ok end)
     ref = SystemsRuntime.Proc.monitor(gone)
     settle_receive({:DOWN, ^ref, :process, ^gone, _})
     assert StationRelay.deliver(gone, {:station_relay_packet, "a", {"t", "g"}, "p"}) == :dropped
+    assert drops() == %{}
   end
 end

@@ -38,22 +38,29 @@ defmodule CommaWeb.CommaMessageResourceTest do
     group_id = workspace["default_group_id"]
     worker_id = workspace["default_worker_agent_id"]
 
-    # A bars card needs runtime level 2, so the block and the payload carry version 2.
-    assert {:ok, %{"version" => 2} = payload} =
-             SalixAgent.Tools.DynamicUI.validate(%{
-               "html" => "<section id='sources'></section>",
-               "script" => "comma.card('sources', 'bars', comma.data.sources);",
-               "data" => %{
-                 "sources" => %{
-                   "title" => "Sources",
-                   "items" => [%{"label" => "Direct", "value" => 128}]
-                 }
-               },
-               "summary" => "Direct: 128 visitors"
-             })
+    params = %{
+      "view" => %{
+        "type" => "surface",
+        "title" => "Sources",
+        "children" => [
+          %{
+            "type" => "chart",
+            "chart" => "bar",
+            "labels" => ["Direct"],
+            "values" => [128]
+          }
+        ]
+      },
+      "summary" => "Direct: 128 visitors"
+    }
+
+    assert {:ok, %{"version" => version} = payload} =
+             SalixAgent.Tools.DynamicUI.validate(params)
+
+    assert version >= 4
 
     bytes = Jason.encode!(payload)
-    {result, events} = SalixAgent.Tools.DynamicUI.create(payload, %{agent_id: worker_id})
+    {result, events} = SalixAgent.Tools.DynamicUI.create(params, %{agent_id: worker_id})
     block = Jason.decode!(result)["content"]
     ui_ref = block["ui_ref"]
     path = block["path"]
@@ -98,7 +105,7 @@ defmodule CommaWeb.CommaMessageResourceTest do
                "type" => "dynamic_ui",
                "ui_ref" => ^ui_ref,
                "blob_ref" => ref,
-               "version" => 2,
+               "version" => ^version,
                "title" => "Sources"
              }
            ] =

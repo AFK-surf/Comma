@@ -1,11 +1,18 @@
 defmodule SalixAgent.CatalogDispatchTest do
   use SystemsClock.Case, async: false
 
-  alias SalixAgent.{AccountPool, ModelChoice, PlatformRouter}
+  alias SalixAgent.{AccountPool, ModelChoice, Models, PlatformRouter}
   alias SalixAgent.SubscriptionStore, as: Store
 
   setup do
     {:ok, tenant: SalixStore.Ids.new_tenant_id()}
+  end
+
+  test "the legacy production Fireworks request uses the GLM-5.2 catalog id" do
+    for provider <- ~w(openai fireworks) do
+      assert {:ok, "glm-5-2"} =
+               Models.catalog_id(provider, "accounts/fireworks/models/glm-5p2")
+    end
   end
 
   test "an API-key Profile for a catalog source seals its key and shows only a hint", %{
@@ -1382,6 +1389,152 @@ defmodule SalixAgent.CatalogDispatchTest do
 
       assert {:ok, %{"priority" => -5}} =
                key(platform, "openai", "sk-proj-platform-direct-2222", %{"priority" => -5})
+    end
+
+    test "a route override replaces the default request and protocol until cleared",
+         %{tenant: tenant, platform_key: openrouter} do
+      model = "gpt-5.6-sol"
+      platform = AccountPool.platform_tenant()
+
+      assert {:ok, %{"model" => default, "protocol" => "chat_completions"}} =
+               Models.route(model, "openrouter")
+
+      assert {:ok, _, ^default, "chat_completions"} = AccountPool.platform_key(model)
+
+      overrides = %{
+        model => %{"request" => "openai/Provider-Deployment", "protocol" => "anthropic"}
+      }
+
+      assert {:ok, %{"route_overrides" => ^overrides} = updated} =
+               set(openrouter, %{"route_overrides" => overrides})
+
+      assert {:ok, %{"route_overrides" => ^overrides}} = stored(updated)
+
+      assert {:ok, _, "openai/Provider-Deployment", "anthropic"} =
+               AccountPool.platform_key(model)
+
+      assert {:error, :conflict} = set(openrouter, %{"route_overrides" => %{}})
+
+      for bad <- [
+            nil,
+            %{model => %{"request" => "wrong protocol", "protocol" => "responses"}},
+            %{model => %{"request" => "", "protocol" => "anthropic"}},
+            %{"unknown-catalog-id" => overrides[model]}
+          ] do
+        assert {:error, :invalid_input} = set(updated, %{"route_overrides" => bad})
+      end
+
+      assert {:error, :invalid_input} =
+               key(tenant, "openrouter", "sk-or-v1-tenant-invalid", %{
+                 "route_overrides" => overrides
+               })
+
+      {:ok, tenant_key} = key(tenant, "openrouter", "sk-or-v1-tenant-default")
+
+      assert {:error, :invalid_input} =
+               AccountPool.update(tenant, tenant_key["id"], %{
+                 "route_overrides" => overrides,
+                 "version" => tenant_key["version"]
+               })
+
+      assert {:ok, %{"route_overrides" => %{}}} = set(updated, %{"route_overrides" => %{}})
+      assert {:ok, _, ^default, "chat_completions"} = AccountPool.platform_key(model)
+      assert AccountPool.profile_serves?(platform, openrouter["id"], model)
+    end
+
+    test "a legacy Custom Profile can bind a catalog model using its single endpoint" do
+      platform = AccountPool.platform_tenant()
+      model = "gpt-5.1-thinking"
+
+      assert {:ok, profile} =
+               AccountPool.create(platform, %{
+                 "credential_kind" => "provider_api_key",
+                 "name" => "Legacy gateway",
+                 "connection" => %{
+                   "endpoint" => "https://gateway.example.test/v1",
+                   "protocol" => "openai_responses",
+                   "auth_scheme" => "bearer"
+                 },
+                 "credentials" => %{"api_key" => "test-legacy-key"}
+               })
+
+      overrides = %{model => %{"request" => "Legacy-Deployment", "protocol" => "responses"}}
+      assert {:ok, _} = set(profile, %{"route_overrides" => overrides})
+      assert {:ok, record, "Legacy-Deployment", "responses"} = AccountPool.platform_key(model)
+      assert record["id"] == profile["id"]
+    end
+
+    test "bindings for missing Cloudflare and OpenRouter routes enter priority failover",
+         %{tenant: tenant, platform_key: openrouter} do
+      platform = AccountPool.platform_tenant()
+      model = "gpt-5.1-thinking"
+      cloudflare = "cloudflare-ai-gateway"
+      assert :error = Models.route(model, cloudflare)
+      assert :error = Models.route(model, "openrouter")
+      assert {:error, :platform_model_unavailable} = AccountPool.platform_key(model)
+
+      cf_override = %{
+        model => %{"request" => "openai/Primary-Deployment", "protocol" => "responses"}
+      }
+
+      assert {:ok, %{"route_overrides" => ^cf_override} = cf} =
+               key(platform, cloudflare, "test-cloudflare-key", %{
+                 "base_url" =>
+                   "https://gateway.ai.cloudflare.com/v1/test-account/test-gateway/openai",
+                 "protocol" => "responses",
+                 "priority" => 20,
+                 "route_overrides" => cf_override
+               })
+
+      or_override = %{
+        model => %{"request" => "openai/Fallback-Deployment", "protocol" => "chat_completions"}
+      }
+
+      assert {:ok, openrouter} = set(openrouter, %{"route_overrides" => or_override})
+
+      assert {:ok, _} = PlatformRouter.put(tenant, %{"model" => model, "billing" => "record"})
+      route = marked_route(tenant, model)
+      assert {:ok, [entry]} = AccountPool.platform_catalog_models([%{"id" => model}])
+      assert entry["id"] == model
+
+      assert {:ok, %{"profiles" => profiles}} = AccountPool.platform_snapshot(%{})
+      assert Enum.all?(profiles, &(model in &1["served_models"]))
+
+      assert {:ok, all_routes} = AccountPool.platform_routes(model)
+
+      assert Enum.map(all_routes, &{&1["key_id"], &1["sku"], &1["protocol"]}) == [
+               {cf["id"], "openai/primary-deployment", "responses"},
+               {openrouter["id"], "openai/fallback-deployment", "chat_completions"}
+             ]
+
+      assert {:ok, chosen, "openai/Primary-Deployment", "responses"} =
+               AccountPool.platform_key(model)
+
+      assert chosen["id"] == cf["id"]
+
+      assert {:ok, opts} =
+               AccountPool.dispatch(route, fn opts ->
+                 if opts["provider"] == cloudflare do
+                   assert opts["model"] == "openai/Primary-Deployment"
+                   assert opts["protocol"] == "responses"
+                   {:error, %{"status" => 429}}
+                 else
+                   {:ok, opts}
+                 end
+               end)
+
+      assert opts["provider"] == "openrouter"
+      assert opts["model"] == "openai/Fallback-Deployment"
+      assert opts["protocol"] == "chat_completions"
+      assert opts["catalog_model"] == model
+
+      assert {:ok, _} = set(cf, %{"disabled_models" => [model]})
+      assert {:ok, [fallback]} = AccountPool.platform_routes(model)
+      assert fallback["key_id"] == openrouter["id"]
+
+      assert {:ok, _} = set(openrouter, %{"disabled_models" => [model]})
+      assert {:ok, []} = AccountPool.platform_catalog_models([%{"id" => model}])
+      assert {:error, :platform_model_unavailable} = AccountPool.platform_key(model)
     end
 
     test "one edit renames, reprioritizes and rekeys a key together, or changes nothing",

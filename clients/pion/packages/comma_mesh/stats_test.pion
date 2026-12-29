@@ -1,0 +1,341 @@
+// Deterministic zero-PII telemetry tests for `comma_mesh`:
+// virtual monotonic clock, zero real sleep, exact counter & 8-bucket P50/P95 verification.
+
+test "mesh stats: 8-bucket latency histogram P50/P95 and merge" {
+  let h = LatencyHist::new()
+  debug_assert(h.percentile(50) == 0L && h.percentile(95) == 0L, "empty")
+  // 20 samples: 10 in <=25ms, 8 in <=100ms, 1 in <=500ms, 1 in >5000ms (10000ms bucket).
+  for _ in 0..<10 { h.record(20L) }
+  for _ in 0..<8 { h.record(80L) }
+  h.record(400L)
+  h.record(7500L)
+  // rank(50) = (20*50+99)/100 = 10 -> b0 (25ms)
+  // rank(95) = (20*95+99)/100 = 19 -> b3 (500ms)
+  debug_assert(h.percentile(50) == 25L, "p50=" + h.percentile(50).to_string())
+  debug_assert(h.percentile(95) == 500L, "p95=" + h.percentile(95).to_string())
+
+  let a = MeshWindowStats::new()
+  a.record_conn_ms(10L)
+  a.record_conn_ms(200L)
+  let b = MeshWindowStats::new()
+  b.record_conn_ms(900L)
+  b.record_conn_ms(3000L)
+  let s1 = a.take_snapshot(1000L).to_sample()
+  let s2 = b.take_snapshot(2000L).to_sample()
+  let merged = MeshWindowStats::new()
+  merged.merge_sample(s1)
+  merged.merge_sample(s2)
+  debug_assert(merged.window_ms == 3000L, "window_ms")
+  debug_assert(merged.conn_ms_max == 3000L, "conn_ms_max")
+  // 4 samples: [10, 200, 900, 3000] -> rank(50)=2 -> 250ms, rank(95)=4 -> 5000ms.
+  debug_assert(merged.conn_ms_p50 == 250L, "merged p50=" + merged.conn_ms_p50.to_string())
+  debug_assert(merged.conn_ms_p95 == 5000L, "merged p95=" + merged.conn_ms_p95.to_string())
+}
+
+test "mesh stats: MeshHub tracks dial, errors, ask, stream stalls, via dwell/switches, carry, and resets on take_stats" {
+  let mut now = 1000L
+  let c = MeshCaller::new()
+  let h = MeshHub::new(c, HV_EP, now_ms=fn() { now })
+
+  // 1) Successful dial + hello (elapsed 120ms -> 250ms bucket, max 120ms).
+  h.hold("st1@w", "st1", [], [], "c1")
+  now = 1050L
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "st1@w", 0), json: json::Json::obj([("id", json::Json::Int(10L))]), error: "", bytes: None })
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "st1@w", 1), json: json::Json::obj([("id", json::Json::Int(11L))]), error: "", bytes: None })
+  now = 1120L
+  let welcome = match mesh_encode_frame(mesh_control_json(MeshControl::Welcome)) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "st1@w", 3), json: json::Json::Null, error: "", bytes: Some(welcome) })
+
+  // 2) Path dwell & switches: direct 300ms -> relay 700ms -> salix 500ms (2 switches).
+  hv_say(h, "st1@w", "{\"via\":\"direct\",\"closed\":false}")
+  now = 1420L
+  hv_say(h, "st1@w", "{\"via\":\"relay\",\"closed\":false}")
+  now = 2120L
+  hv_say(h, "st1@w", "{\"via\":\"salix\",\"closed\":false}")
+  now = 2620L
+
+  // 3) Connect errors: unreachable, timeout, refused.
+  h.hold("st2@w", "st2", [], [], "c2")
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "st2@w", 0), json: json::Json::Null, error: "dial failed", bytes: None })
+
+  h.hold("st3@w", "st3", [], [], "c3")
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "st3@w", 0), json: json::Json::obj([("id", json::Json::Int(30L))]), error: "", bytes: None })
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "st3@w", 1), json: json::Json::obj([("id", json::Json::Int(31L))]), error: "", bytes: None })
+  let dl3 = hv_get(h, "st3@w").handshake_deadline
+  h.check_deadlines(dl3)
+
+  h.hold("st4@w", "st4", [], [], "c4")
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "st4@w", 0), json: json::Json::obj([("id", json::Json::Int(40L))]), error: "", bytes: None })
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "st4@w", 1), json: json::Json::obj([("id", json::Json::Int(41L))]), error: "", bytes: None })
+  let refused = match mesh_encode_frame(mesh_control_json(MeshControl::Refused("forbidden", "no"))) { Ok(b) => b; Err(_) => Bytes::new(0) }
+  h.handle_answer(MeshAnswer::{ id: hv_find_link_op(h, "st4@w", 3), json: json::Json::Null, error: "", bytes: Some(refused) })
+
+  // 4) Asks: 1 ok (80ms -> 100ms bucket), 1 stream stall (failed before head_seen), 1 stream failed after head_seen.
+  let ask = MeshAsk::{ link: "st1@w", station: "st1", relays: [], ips: [], credential: "c1", method: "GET", path: "/x", headers: [], body: Bytes::new(0), timeout_ms: 10000 }
+  h.ask(1, ask)
+  now = 2700L
+  h.finish(1, MeshOutcome::Answered(200, [], Bytes::new(0)))
+
+  h.stream(2, ask)
+  now = 2750L
+  h.finish(2, MeshOutcome::Failed("timeout", "stalled"))
+
+  h.stream(3, ask)
+  match h.asks.get(3) {
+    Some(st) => st.head_seen = true
+    None => debug_assert(false, "ask 3 present")
+  }
+  now = 2800L
+  h.finish(3, MeshOutcome::Failed("disconnected", "mid-stream"))
+
+  // 5) Carry ok + carry err.
+  h.carry(101, "https://example.test/c", "t1")
+  let mut carry_ok_op = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnCarry(101, false)) => carry_ok_op = k
+      _ => ()
+    }
+  }
+  h.handle_answer(MeshAnswer::{ id: carry_ok_op, json: json::Json::obj([("id", json::Json::Int(501L))]), error: "", bytes: None })
+
+  h.carry(102, "https://example.test/c", "t2")
+  let mut carry_err_op = -1L
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnCarry(102, false)) => carry_err_op = k
+      _ => ()
+    }
+  }
+  h.handle_answer(MeshAnswer::{ id: carry_err_op, json: json::Json::Null, error: "bad ticket", bytes: None })
+
+  // Take stats snapshot without live driver IPC.
+  let st = h.take_stats(pull_driver=false)
+  debug_assert(st.window_ms == 1800L, "window_ms=" + st.window_ms.to_string())
+  debug_assert(st.conn_ok == 1, "conn_ok=" + st.conn_ok.to_string())
+  debug_assert(st.conn_err_unreachable == 1, "conn_err_unreachable")
+  debug_assert(st.conn_err_timeout == 1, "conn_err_timeout")
+  debug_assert(st.conn_err_refused == 1, "conn_err_refused")
+  debug_assert(st.conn_ms_max == 120L && st.conn_ms_p50 == 250L && st.conn_ms_p95 == 250L, "conn latency")
+  debug_assert(st.ask_ok == 1 && st.ask_err_timeout == 1 && st.ask_err_disconnected == 1, "ask counts")
+  debug_assert(st.ask_ms_p95 == 100L, "ask_ms_p95=" + st.ask_ms_p95.to_string())
+  debug_assert(st.stream_stalls == 1, "only pre-head stream failure counts as stall: " + st.stream_stalls.to_string())
+  debug_assert(st.via_direct_ms == 300L && st.via_relay_ms == 700L && st.via_salix_ms == 680L, "via dwell: " + st.via_salix_ms.to_string())
+  debug_assert(st.via_switches == 2, "via_switches=" + st.via_switches.to_string())
+  debug_assert(st.carry_ok == 1 && st.carry_err == 1, "carry counts")
+
+  // Second snapshot with no new activity clears incremental counters.
+  let st2 = h.take_stats(pull_driver=false)
+  debug_assert(st2.conn_ok == 0 && st2.ask_ok == 0 && st2.stream_stalls == 0 && st2.via_switches == 0 && st2.carry_ok == 0, "cleared")
+}
+
+test "mesh stats: buffer drops (udp_port, home_relay, salix_carrier) and driver stats round-trip" (w : World) {
+  scope(w, fn(s : Scope) -> Unit {
+    let host = alone(s)
+    // 1) home_relay drop when away and queue exceeds relay_queue_away.
+    let (r_url, r_target) = match relay_name("https://relay.example.test") {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+    let dst = match iroh_relay::EndpointId::from_bytes(peer(8)) {
+      Some(id) => id
+      None => panic("bad endpoint id")
+    }
+    let roots = Roots::{ store: None }
+    let relay = Relay::new(host.waiter.tcp, roots, r_url, r_target, peer(7), true, 0L)
+    the_gate.clear_stats_dirty()
+    the_gate.set_stats_watch(true)
+    for _ in 0..<(relay_queue_away + 3) {
+      relay.put(RelayPacket::{ dst, ecn: 0, data: Bytes::new(64) }, 100L)
+    }
+    debug_assert(the_gate.is_stats_dirty(), "home_relay drop marks stats_dirty")
+    debug_assert(relay.take_pkt_drops() == 3 && relay.take_pkt_drops() == 0, "home_relay pkt_drops")
+
+    // 2) udp_port drop when stuck queue is non-empty and stuck_bytes exceeds stuck_most.
+    let port = match UdpPort::open(host.waiter, true) {
+      Ok(p) => p
+      Err(e) => panic(e)
+    }
+    let to = udp::SocketAddr::new(udp::IpAddr::v4(127, 0, 0, 1), 9999)
+    port.stuck.push(Stuck::{ to, data: Bytes::new(64), off: 0, segment: 64, ecn: 0 })
+    port.stuck_bytes = stuck_most
+    port.tx_to = to
+    port.run_count = 1
+    port.run_len = 128
+    port.run_seg = 64
+    the_gate.clear_stats_dirty()
+    port.end_run()
+    debug_assert(the_gate.is_stats_dirty(), "udp_port drop marks stats_dirty")
+    debug_assert(port.take_pkt_drops() == 2 && port.take_pkt_drops() == 0, "udp_port pkt_drops")
+    the_gate.clear_stats_dirty()
+    the_gate.set_stats_watch(false)
+    port.close()
+
+    // 3) salix_carrier pkt_drops drain.
+    let sc = SalixCarriers::new(host.waiter.tcp, roots, peer(7))
+    sc.pkt_drops = 4
+    debug_assert(sc.take_pkt_drops() == 4 && sc.take_pkt_drops() == 0, "salix_carrier pkt_drops")
+
+    host.end()
+  })
+
+  // 4) Driver stats JSON round-trip preserves stream_limit_hits, all 3 drop counters, mesh_items_max, poller_table_full.
+  let src = MeshWindowStats::new()
+  src.bind_ok = 1
+  src.net_changes = 2
+  src.stream_open_ok = 10
+  src.stream_limit_hits = 3
+  src.pkt_drops_udp_stuck = 4
+  src.pkt_drops_home_relay = 5
+  src.pkt_drops_salix_unsent = 6
+  src.mesh_items_max = 12
+  src.poller_table_full = 1
+  let j = json::Json::obj(driver_stats_fields(src))
+  let dst = MeshWindowStats::new()
+  merge_driver_stats_json(dst, j)
+  debug_assert(
+    dst.bind_ok == 1 && dst.net_changes == 2 && dst.stream_open_ok == 10 && dst.stream_limit_hits == 3 &&
+    dst.pkt_drops_udp_stuck == 4 && dst.pkt_drops_home_relay == 5 && dst.pkt_drops_salix_unsent == 6 &&
+    dst.mesh_items_max == 12 && dst.poller_table_full == 1,
+    "driver stats json round-trip",
+  )
+}
+
+test "mesh stats: async request_stats caps at 1 in-flight, reset_stats clears via dwell, cancel/refused excluded from stream_stalls, and P95 Int64 safe" {
+  // 1) P95 Int64 overflow safety & mesh_items_max baseline does not trigger has_activity.
+  let big = LatencyHist::new()
+  big.b0 = 50000000
+  big.b3 = 50000000
+  debug_assert(big.percentile(50) == 25L && big.percentile(95) == 500L, "Int64 percentile rank")
+  let idle = MeshWindowStats::new()
+  idle.mesh_items_max = 1
+  debug_assert(!idle.has_activity() && !idle.to_sample().has_activity(), "baseline mesh_items_max alone is idle")
+
+  // 2) Async request_stats: at most 1 in flight, merges driver reply, reset_stats drops stale reply and resets via_since.
+  let mut now = 1000L
+  let c = MeshCaller::new()
+  let h = MeshHub::new(c, HV_EP, now_ms=fn() { now })
+  let _ = hv_link(h, "st1@w", 10L)
+  hv_say(h, "st1@w", "{\"via\":\"direct\",\"closed\":false}")
+  now = 1500L
+
+  // Cancel and Refused on streaming asks must NOT increment stream_stalls.
+  let ask = MeshAsk::{ link: "st1@w", station: "st1", relays: [], ips: [], credential: "c1", method: "GET", path: "/s", headers: [], body: Bytes::new(0), timeout_ms: 10000 }
+  h.stream(10, ask)
+  h.cancel(10)
+  h.stream(11, ask)
+  h.finish(11, MeshOutcome::Refused("forbidden", "no"))
+
+  h.request_stats(5)
+  let first_id = h.stats_in_flight
+  debug_assert(first_id >= 0L, "in-flight stats op created")
+  // Second request while one is in flight is a no-op.
+  h.request_stats(5)
+  debug_assert(h.stats_in_flight == first_id, "at most 1 in-flight stats op")
+  h.handle_answer(MeshAnswer::{
+    id: first_id,
+    json: json::Json::obj([("stream_open_ok", json::Json::Int(4L)), ("stream_limit_hits", json::Json::Int(2L))]),
+    error: "",
+    bytes: None,
+  })
+  debug_assert(h.stats_in_flight == -1L, "cleared after reply")
+  let ready = h.take_ready_stats()
+  debug_assert(ready.length() == 1 && ready[0].0 == 5, "one ready sample for gen 5")
+  debug_assert(ready[0].1.stream_stalls == 0, "cancel and refused excluded from stream_stalls")
+  debug_assert(ready[0].1.stream_open_ok == 4 && ready[0].1.stream_limit_hits == 2 && ready[0].1.via_direct_ms == 500L, "merged hub+driver")
+
+  // Consent off -> dwell while off -> reset_stats on re-enable -> no leaked dwell or stale in-flight reply.
+  now = 5000L
+  h.request_stats(5)
+  let stale_id = h.stats_in_flight
+  h.reset_stats()
+  // Late reply from before reset_stats is ignored.
+  h.handle_answer(MeshAnswer::{
+    id: stale_id,
+    json: json::Json::obj([("stream_open_ok", json::Json::Int(99L))]),
+    error: "",
+    bytes: None,
+  })
+  debug_assert(h.take_ready_stats().length() == 0, "stale stats reply dropped after reset_stats")
+  now = 5200L
+  let after = h.take_stats(pull_driver=false)
+  debug_assert(after.via_direct_ms == 200L, "only post-reset dwell counted: " + after.via_direct_ms.to_string())
+  // Production-shape idle snapshot (steady link dwell + baseline endpoint item, zero events) is NOT activity.
+  after.mesh_items_max = 1
+  after.open_fds_max = 42
+  after.via_direct_ms = 60000L
+  debug_assert(!after.has_activity() && !after.to_sample().has_activity(), "idle dwell + baseline item must not trigger activity")
+  debug_assert(!h.has_pending_stats(), "clean hub reports no pending stats so mesh loop sleeps without fixed tick")
+}
+
+test "mesh stats: cross-consent in-flight connect and ask skip off-period latency" {
+  let mut now = 1000L
+  let h = MeshHub::new(MeshCaller::new(), MeshEndpoint::{ handle: 1L, id: "ep-1" }, now_ms=fn() { now })
+  let ask_req = MeshAsk::{
+    link: "s1@w1", station: "s1", relays: [], ips: [], credential: "tok",
+    method: "GET", path: "/ping", headers: [], body: Bytes::new(0), timeout_ms: 30000,
+  }
+  // Start dial + ask at t=1000 while analytics off.
+  h.ask(1, ask_req)
+  let l = match h.links.get("s1@w1") { Some(l) => l; None => abort("link missing") }
+  // Advance 9000ms while consent is off, then re-enable (reset_stats increments stats_gen).
+  now = 10000L
+  h.reset_stats()
+  // Complete dial + ask at t=10050 (business flow unaffected, but off-period duration must NOT leak).
+  now = 10050L
+  h.ready(l)
+  h.finish(1, MeshOutcome::Answered(200, [], Bytes::new(0)))
+  let snap = h.take_stats(pull_driver=false)
+  debug_assert(snap.conn_ok == 1 && snap.ask_ok == 1, "post-reset completions still counted")
+  debug_assert(snap.conn_ms_max == 0L && snap.conn_ms_p50 == 0L && snap.conn_ms_p95 == 0L, "off-period connect latency skipped")
+  debug_assert(snap.ask_ms_p95 == 0L, "off-period ask latency skipped")
+}
+
+test "mesh stats: account reset unblocks stats_in_flight and ignores late stats reply" {
+  let mut now = 1000L
+  let h = MeshHub::new(MeshCaller::new(), MeshEndpoint::{ handle: 1L, id: "ep-1" }, now_ms=fn() { now })
+  h.stats.ask_ok = 3
+  h.request_stats(5)
+  let old_id = h.stats_in_flight
+  debug_assert(old_id >= 0L, "first request in flight")
+
+  // Account switch reset cancels in-flight stats and merges pending hub stats back.
+  h.reset()
+  debug_assert(h.stats_in_flight == -1L, "reset clears stats_in_flight")
+
+  // Late reply for pre-reset stats request is ignored.
+  h.handle_answer(MeshAnswer::{
+    id: old_id,
+    json: json::Json::obj([("stream_open_ok", json::Json::Int(99L))]),
+    error: "",
+    bytes: None,
+  })
+  debug_assert(h.take_ready_stats().length() == 0, "stale pre-reset reply ignored")
+
+  // Subsequent request_stats succeeds and preserves the pre-reset hub stats.
+  now = 2000L
+  h.request_stats(5)
+  let new_id = h.stats_in_flight
+  debug_assert(new_id >= 0L && new_id != old_id, "second request started after reset")
+  h.handle_answer(MeshAnswer::{
+    id: new_id,
+    json: json::Json::obj([("stream_open_ok", json::Json::Int(2L))]),
+    error: "",
+    bytes: None,
+  })
+  let ready = h.take_ready_stats()
+  debug_assert(ready.length() == 1 && ready[0].0 == 5, "second request completed")
+  debug_assert(ready[0].1.ask_ok == 3 && ready[0].1.stream_open_ok == 2, "hub + driver stats intact after reset")
+}
+
+test "mesh stats: driver dirty flag marks hub pending stats without fixed tick" {
+  let h = MeshHub::new(MeshCaller::new(), MeshEndpoint::{ handle: 1L, id: "ep-1" }, now_ms=fn() { 1000L })
+  the_gate.clear_stats_dirty()
+  debug_assert(!h.has_pending_stats(), "clean initially")
+  the_gate.set_stats_watch(true)
+  the_gate.mark_stats_dirty()
+  debug_assert(h.has_pending_stats(), "driver dirty surfaces via has_pending_stats")
+  the_gate.clear_stats_dirty()
+  the_gate.set_stats_watch(false)
+  debug_assert(!h.has_pending_stats(), "cleared after driver stats taken")
+}

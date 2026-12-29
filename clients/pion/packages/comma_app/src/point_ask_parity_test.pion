@@ -963,3 +963,27 @@ test "B10 bridge panel rejects microphone even when the host allows it" {
   }
   t.dispose()
 }
+
+test "point_ask parity: Windows bundle IDs resolve brand keys and Windows shortcut defaults to Ctrl+Alt+Space" {
+  debug_assert(resolve_point_to_ask_app_key("win.chrome", "") == "chrome", "win.chrome")
+  debug_assert(resolve_point_to_ask_app_key("win.slack", "") == "slack", "win.slack")
+  debug_assert(resolve_point_to_ask_app_key("win.code", "") == "vscode", "win.code")
+  debug_assert(resolve_point_to_ask_app_key("win.code-insiders", "") == "vscode", "win.code-insiders")
+  debug_assert(resolve_point_to_ask_app_key("win.feishu", "") == "feishu", "win.feishu")
+  debug_assert(resolve_point_to_ask_app_key("win.wechat", "") == "wechat", "win.wechat")
+  debug_assert(resolve_point_to_ask_app_key("win.weixin", "") == "wechat", "win.weixin")
+  debug_assert(resolve_point_to_ask_app_key("win.discord", "") == "discord", "win.discord")
+  debug_assert(resolve_point_to_ask_app_key("win.olk", "") == "outlook", "win.olk")
+
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Windows)
+  debug_assert(m.point_to_ask_shortcut() == "Ctrl+Alt+Space", "Windows default shortcut")
+  debug_assert(m.shortcut_clearable("point_to_ask"), "Windows default shortcut is clearable")
+  let _ = m.clear_shortcut("point_to_ask")
+  debug_assert(m.point_to_ask_shortcut() == "" && !m.shortcut_clearable("point_to_ask"), "cleared Windows shortcut")
+
+  debug_assert(comma_app_state::point_to_ask_default_for(comma_app_state::Platform::MacOS) == "Alt+Cmd+Space", "macOS default")
+  debug_assert(comma_app_state::point_to_ask_default_for(comma_app_state::Platform::Windows) == "Ctrl+Alt+Space", "Windows default")
+  debug_assert(comma_app_state::point_to_ask_default_for(comma_app_state::Platform::Linux) == "Alt+Cmd+Space", "Linux preserves default")
+  let lm = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Linux)
+  debug_assert(lm.point_to_ask_shortcut() == "" && !lm.shortcut_clearable("point_to_ask"), "Linux inactive shortcut")
+}

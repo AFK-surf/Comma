@@ -820,6 +820,22 @@ pub fn keep_app_face(back : () -> Unit) -> Unit {
 }
 
 ///|
+/// Register macOS PingFang SC as the CJK companion for `face_ui` (and `face_text` by Invar's default inheritance)
+/// with a +25 weight offset so Comma's 450 regular weight resolves to PingFang SC Medium (500), matching Electron's
+/// CSS font matching (`450 -> 500`, `500 -> 500`, `600 -> 600`, `400 -> 400`) instead of Core Text's thinner internal
+/// variable `.PingFangUITextSC` at wght=450. On platforms without PingFang SC this clears any companion and returns
+/// `false`.
+pub fn apply_default_cjk_face() -> Bool {
+  if ui::face_add_family(hostapi::face_ui_cjk, "PingFang SC") {
+    ui::face_set_cjk(hostapi::face_ui, hostapi::face_ui_cjk, weight_off=25)
+    true
+  } else {
+    ui::face_set_cjk_none(hostapi::face_ui)
+    false
+  }
+}
+
+///|
 /// The font family every word of the app is set in from now on (Settings › Appearance › Font family, `fontFamily`:
 /// commaAppearance.tsx puts it at the head of `--font-sans`): one installed on this machine (@ui.face_add_family), or
 /// "" for Comma's own. Its glyphs it lacks fall back as the system's do.
@@ -828,12 +844,16 @@ pub fn set_font_family(family : String) -> Unit {
     return
   }
   if family != "" && ui::face_add_family(hostapi::face_ui, family) {
+    ui::face_set_cjk_none(hostapi::face_ui)
     font_family_said.v = family
   } else if family == "" {
     font_family_said.v = ""
     match app_face_back.v {
       Some(back) => back()
-      None => ui::face_clear(hostapi::face_ui)
+      None => {
+        ui::face_clear(hostapi::face_ui)
+        ui::face_set_cjk_none(hostapi::face_ui)
+      }
     }
   }
 }
@@ -1024,7 +1044,14 @@ pub fn row_ground(on : Bool, lit : Double) -> Int64 {
 pub fn chrome_surface() -> Int64 {
   let c = colors()
   match theme_scope_now() {
-    Some(s) if s.is_chrome() && s.is_dark() => mix(chrome_ink(true, 100.0), 0.07, c.bg_window)
+    Some(s) if s.is_chrome() => window_surface()
     _ => c.bg_primary
   }
+}
+
+///|
+/// A card's ground on the window's own, where it is asked: `bg-primary` in light, 7% of the ink over the ground in dark.
+pub fn window_surface() -> Int64 {
+  let c = colors()
+  if is_dark() { mix(chrome_ink(true, 100.0), 0.07, c.bg_window) } else { c.bg_primary }
 }

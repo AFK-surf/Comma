@@ -12,8 +12,10 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
 
   @product TeamsAccess.self_serve_seat_product()
   @package elem(@product, 0)
-  @version elem(@product, 1)
-  @lookup elem(@product, 2)
+  @products TeamsAccess.self_serve_seat_products()
+  @versions Enum.map(@products, &elem(&1, 1))
+  @version elem(List.last(@products), 1)
+  @lookup elem(List.last(@products), 2)
   @amount 8_000
   @credits_per_seat 80_000_000
   @events ~w(invoice.paid invoice.payment_failed checkout.session.completed checkout.session.async_payment_succeeded customer.subscription.created customer.subscription.updated customer.subscription.deleted customer.subscription.paused customer.subscription.resumed customer.subscription.pending_update_applied customer.subscription.pending_update_expired)
@@ -21,27 +23,37 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
   def catalog do
     %{
       packages: [%{code: @package, surface: "bridge", name: "Team Workspace", status: "active"}],
-      versions: [
-        %{
-          package_code: @package,
-          version: @version,
-          surface: "bridge",
-          name: "Team Workspace",
-          kind: "subscription",
-          billing_period: "month",
-          grant_period: "current_period",
-          grant_credits: 0,
-          currency: "usd",
-          amount_minor: @amount,
-          tax_behavior: "exclusive",
-          usage_policy: %{},
-          provider_lookup_key: @lookup,
-          effective_at: ~U[2026-12-01 00:00:00Z],
-          status: "active"
-        }
-      ]
+      versions:
+        Enum.map(@products, fn {code, version, lookup} ->
+          %{
+            package_code: code,
+            version: version,
+            surface: "bridge",
+            name: "Team Workspace",
+            kind: "subscription",
+            billing_period: "month",
+            grant_period: "current_period",
+            grant_credits: 0,
+            currency: "usd",
+            amount_minor: @amount,
+            tax_behavior: "exclusive",
+            usage_policy: seat_terms(version),
+            provider_lookup_key: lookup,
+            effective_at: seat_effective_at(version),
+            status: "active"
+          }
+        end)
     }
   end
+
+  defp seat_terms(@version) do
+    %{"usage_credits" => %{"external_api" => true, "credit_multipliers" => %{"llm:*" => "0.8"}}}
+  end
+
+  defp seat_terms(_), do: %{}
+
+  defp seat_effective_at(@version), do: ~U[2026-12-29 00:00:00Z]
+  defp seat_effective_at(_), do: ~U[2026-12-01 00:00:00Z]
 
   @doc "Sync the seat price on the existing Teams Product. Dry-run does not write."
   def sync(opts \\ []) do
@@ -264,7 +276,7 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
     with {:ok, _} <- self_serve_org(org),
          {:ok, quantity} <- quantity(params),
          :ok <- check_target(org, quantity),
-         {:ok, price} <- price() do
+         {:ok, price} <- checkout_price() do
       {:ok, {org, quantity, price}}
     end
   end
@@ -277,22 +289,47 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
   defp quantity(%{"quantity" => n}) when is_integer(n) and n in 1..2_147_483_647, do: {:ok, n}
   defp quantity(_), do: {:error, :invalid_team_seat_quantity}
 
-  defp price do
-    case BillingCommerce.get_provider_plan(%{
-           surface: "bridge",
-           provider: "stripe",
-           provider_lookup_key: @lookup,
-           synced_only: true
-         }) do
-      {:ok, %{package_code: @package, package_version: @version, provider_price_id: id}} ->
-        {:ok, id}
-
-      _ ->
-        {:error, :team_seat_price_not_configured}
+  defp price_for_version(version) do
+    with {_, ^version, lookup} <- Enum.find(@products, &(elem(&1, 1) == version)),
+         {:ok, %{package_code: @package, package_version: ^version, provider_price_id: id}}
+         when is_binary(id) <-
+           BillingCommerce.get_provider_plan(%{
+             surface: "bridge",
+             provider: "stripe",
+             provider_lookup_key: lookup,
+             synced_only: true
+           }) do
+      {:ok, id}
+    else
+      _ -> {:error, :team_seat_price_not_configured}
     end
   end
 
-  defp create_checkout(org, quantity, price, return_url) do
+  defp checkout_price do
+    now = SystemsClock.utc_now()
+
+    Enum.find_value(
+      Enum.reverse(@versions),
+      {:error, :team_seat_price_not_configured},
+      fn version ->
+        with true <- DateTime.compare(now, seat_effective_at(version)) != :lt,
+             {:ok, id} <- price_for_version(version) do
+          {:ok, {version, id}}
+        else
+          _ -> nil
+        end
+      end
+    )
+  end
+
+  defp mapped_prices do
+    for version <- @versions,
+        {:ok, id} <- [price_for_version(version)],
+        into: %{},
+        do: {id, version}
+  end
+
+  defp create_checkout(org, quantity, {version, price}, return_url) do
     owner = %{
       billing_account_id: org.billing_account_id,
       product_owner_id: org.id,
@@ -306,7 +343,7 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
           customer_id: customer.provider_customer_id,
           mode: "subscription",
           package_code: @package,
-          package_version: @version,
+          package_version: version,
           provider_price_id: price,
           tax_behavior: "exclusive",
           billing_mode: "classic",
@@ -328,19 +365,18 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
   defp reserve_change(org, params) do
     with {:ok, _} <- self_serve_org(org),
          {:ok, target} <- quantity(params),
-         {:ok, key} <- operation_key(params["operation_key"]),
-         {:ok, price} <- price() do
+         {:ok, key} <- operation_key(params["operation_key"]) do
       billing_action(org.billing_account_id, fn _account ->
         SQL.query!(
           repo(),
           """
           SELECT s.id FROM billing_subscriptions s
           WHERE s.billing_account_id = $1 AND s.source_type = 'stripe_subscription'
-            AND s.package_code = $2 AND s.package_version = $3
+            AND s.package_code = $2 AND s.package_version = ANY($3)
             AND s.source_metadata->'seat_change_receipts' ? $4
           LIMIT 1
           """,
-          [org.billing_account_id, @package, @version, key],
+          [org.billing_account_id, @package, @versions, key],
           timeout: 1_000
         ).rows
         |> case do
@@ -348,7 +384,8 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
             replay_change(id, key, target)
 
           [] ->
-            with {:ok, sub} <- current_subscription(org.billing_account_id) do
+            with {:ok, sub} <- current_subscription(org.billing_account_id),
+                 {:ok, price} <- price_for_version(sub.package_version) do
               reserve_or_resume(org, sub, target, price, key)
             end
         end
@@ -380,19 +417,26 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
   defp current_subscription(account_id) do
     case query(
            """
-           SELECT id, source_id, status, source_metadata
+           SELECT id, source_id, status, source_metadata, package_version
            FROM billing_subscriptions
            WHERE billing_account_id = $1 AND source_type = 'stripe_subscription'
-             AND package_code = $2 AND package_version = $3
+             AND package_code = $2 AND package_version = ANY($3)
              AND status <> 'canceled'
              AND (status = 'active' OR source_metadata ? 'change_operation')
            ORDER BY (source_metadata ? 'change_operation') DESC, updated_at DESC, id DESC
            LIMIT 1 FOR UPDATE
            """,
-           [account_id, @package, @version]
+           [account_id, @package, @versions]
          ) do
-      [[id, source_id, status, metadata]] ->
-        {:ok, %{id: id, source_id: source_id, status: status, metadata: metadata}}
+      [[id, source_id, status, metadata, version]] ->
+        {:ok,
+         %{
+           id: id,
+           source_id: source_id,
+           status: status,
+           metadata: metadata,
+           package_version: version
+         }}
 
       [] ->
         {:error, :team_seat_subscription_required}
@@ -1245,13 +1289,15 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
       when type in @events do
     metadata = Events.billing_metadata(object)
 
-    with {:ok, price} <- price(),
-         true <- seat_event?(object, metadata, price),
+    prices = mapped_prices()
+
+    with true <- map_size(prices) > 0 and seat_event?(object, metadata, prices),
          id when is_binary(id) <- subscription_id(type, object),
          revision = subscription_revision(id),
          {:ok, config} <- TeamsPricing.config(),
          {:ok, sub} <- config.api.retrieve_subscription(id, %{}, config.opts),
-         {:ok, item} <- seat_item(sub, price),
+         {:ok, item} <- seat_item(sub, prices),
+         price = object_id(item["price"]),
          {:ok, {sub, item, revision}} <-
            prepare_terminal_event(config, event, sub, item, revision),
          {:ok, invoice} <- prepare_invoice(config, event, sub, item, price),
@@ -1448,10 +1494,13 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
   defp settle_terminal_invoice(config, sub, item, op, invoice),
     do: reconcile_invoice(config, sub, item, op, invoice)
 
-  defp seat_event?(object, metadata, price) do
+  defp seat_event?(object, metadata, prices) do
     metadata["package_code"] == @package or
-      Enum.any?(get_in(object, ["items", "data"]) || [], &(object_id(&1["price"]) == price)) or
-      Enum.any?(get_in(object, ["lines", "data"]) || [], &(line_price(&1) == price))
+      Enum.any?(
+        get_in(object, ["items", "data"]) || [],
+        &Map.has_key?(prices, object_id(&1["price"]))
+      ) or
+      Enum.any?(get_in(object, ["lines", "data"]) || [], &Map.has_key?(prices, line_price(&1)))
   end
 
   defp subscription_id("customer.subscription." <> _, object), do: object["id"]
@@ -1466,7 +1515,9 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
   defp seat_item(sub, price) do
     case get_in(sub, ["items", "data"]) do
       [%{"id" => id, "quantity" => n} = item] when is_binary(id) and is_integer(n) and n >= 0 ->
-        if object_id(item["price"]) == price,
+        actual = object_id(item["price"])
+
+        if actual == price or (is_map(price) and Map.has_key?(price, actual)),
           do: {:ok, item},
           else: {:error, :team_seat_price_mismatch}
 
@@ -1617,7 +1668,8 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
                                                                                                          86_400)
 
     with true <- invoice_paid?,
-         {:ok, existing_key} <- purchase_key(account_id, account, sub, item, invoice),
+         {:ok, version} <- Map.fetch(mapped_prices(), object_id(item["price"])),
+         {:ok, existing_key} <- purchase_key(account_id, account, sub, item, invoice, version),
          {:ok, %{subscription: local, cycles: [cycle]}} <-
            Subscriptions.create_subscription(%{
              billing_account_id: account_id,
@@ -1625,7 +1677,7 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
              product_owner_id: account.org,
              surface: "bridge",
              package_code: @package,
-             package_version: @version,
+             package_version: version,
              source_type: "stripe_subscription",
              source_id: sub["id"],
              source_event_id: invoice.id,
@@ -1643,11 +1695,12 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
       record_allocation(local, cycle, invoice, invoice.quantity)
     else
       false -> {:error, :invalid_team_seat_invoice}
+      :error -> {:error, :team_seat_price_mismatch}
       {:error, _} = error -> error
     end
   end
 
-  defp purchase_key(account_id, account, sub, item, invoice) do
+  defp purchase_key(account_id, account, sub, item, invoice, version) do
     case subscription_row(account_id, sub["id"]) do
       {:ok, _} ->
         {:ok, nil}
@@ -1660,6 +1713,8 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
         if is_binary(key) and get_in(sub, ["metadata", "subscription_checkout_key"]) == key and
              pending["plan"] == expected["provider_price_id"] and
              expected["package_code"] == @package and
+             expected["package_version"] == version and
+             expected["provider_price_id"] == object_id(item["price"]) and
              expected["customer_id"] == object_id(sub["customer"]) and
              expected["quantity"] == invoice.quantity and item["quantity"] == invoice.quantity do
           {:ok, key}
@@ -1684,7 +1739,10 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
     )
 
     with {:ok, package} <-
-           PackageCatalog.get_package_version(%{package_code: @package, version: @version}),
+           PackageCatalog.get_package_version(%{
+             package_code: @package,
+             version: local.package_version
+           }),
          {:ok, _} <-
            PaidCycles.record_invoice(
              local,
@@ -1803,9 +1861,9 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
       """
       SELECT id, updated_at, source_metadata FROM billing_subscriptions
       WHERE source_type = 'stripe_subscription' AND source_id = $1
-        AND package_code = $2 AND package_version = $3
+        AND package_code = $2 AND package_version = ANY($3)
       """,
-      [source_id, @package, @version]
+      [source_id, @package, @versions]
     )
   end
 
@@ -1818,15 +1876,16 @@ defmodule BridgeForTeams.TeamWorkspaceSeats do
   defp subscription_row(account_id, source_id) do
     case query(
            """
-           SELECT id, billing_account_id, source_metadata FROM billing_subscriptions
+           SELECT id, billing_account_id, source_metadata, package_version FROM billing_subscriptions
            WHERE billing_account_id = $1 AND source_id = $2 AND source_type = 'stripe_subscription'
-             AND package_code = $3 AND package_version = $4
+             AND package_code = $3 AND package_version = ANY($4)
            FOR UPDATE
            """,
-           [account_id, source_id, @package, @version]
+           [account_id, source_id, @package, @versions]
          ) do
-      [[id, account, metadata]] ->
-        {:ok, %{id: id, billing_account_id: account, metadata: metadata}}
+      [[id, account, metadata, version]] ->
+        {:ok,
+         %{id: id, billing_account_id: account, metadata: metadata, package_version: version}}
 
       [] ->
         {:error, :not_found}

@@ -19,7 +19,7 @@ PROD_HASH = "c7e7d4f27d598fe802e58997ad26b43ad6ce35c87ea8320f21d6e6f4eb5c8ef3"
 STAGING_RUN = 52102043073
 STAGING_CODE = 1103
 STAGING_ZIP = f"Comma-Staging-{STAGING_CODE}-x64-win.zip"
-ROWS = ("9032", "9119", "9166", "9053", "9071", "9079", "9002", "9105", "9110", "9126", "9156")
+ROWS = ("9032", "9119", "9166", "9053", "9071", "9079", "9002", "9105", "9110", "9126", "9156", "webview2")
 KNOWN_MISMATCH = {}
 AUTO_CLOSE_SECONDS = 10
 REMAINING = ["physical GPU", "native Chinese IME", "physical microphone", "in-place upgrade of a real install"]
@@ -199,7 +199,7 @@ def summarize_rows(raw, summary):
                 raise ValueError("incomplete evidence")
         except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
             row.update(outcome="blocked", error=f"Missing or incomplete observation ({type(exc).__name__}). See diagnostics.")
-        issue = "#9032/#9040/#9045" if number == "9032" else "#" + number
+        issue = "#9032/#9040/#9045" if number == "9032" else ("#" + number if number.isdigit() else number)
         row.update(number=number, issue=issue, commit_sha=SHA, package_run=PROD_RUN,
                    env=ENV, status="partial", remaining=REMAINING)
         write_json(path, row)

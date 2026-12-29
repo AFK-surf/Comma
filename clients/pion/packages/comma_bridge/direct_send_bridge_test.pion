@@ -30,3 +30,70 @@ test "bridge direct send: Home's question goes apart from the composer; taken or
   debug_assert(signals::untracked(fn() { m.direct_send_state("qa-b2") }) == Some((2, "refused")), "nothing to send into: refused")
   r.b.assert_current()
 }
+
+test "E1 S-7: bridge direct_to_model emits DirectSendMadeNothing before DirectSendSaid on immediate refusal and false on failed row" {
+  // 1. Real core with Home unresolved -> made_nothing is ALREADY true at the exact moment state 2 arrives.
+  let r = cua_rig()
+  let m = r.b.model
+  m.tray_chat_mounted(true)
+  debug_assert(signals::untracked(fn() { m.more.home_conversation.get() }) == "", "E1 S-7: precondition Home unresolved")
+  let seen_when_2 : signals::Ref[Option[Bool]] = signals::ref_new(None)
+  let dispose_obs = signals::effect(fn() {
+    match m.direct_send_state("e1-s7-ref") {
+      Some((2, _)) if seen_when_2.v is None => seen_when_2.v = Some(signals::untracked(fn() { m.direct_send_made_nothing("e1-s7-ref") }))
+      _ => ()
+    }
+  })
+  r.b.act(comma_app_state::AppAction::SendDirect("home", "hello", "e1-s7-ref", ""))
+  r.b.sync()
+  dispose_obs()
+  debug_assert(seen_when_2.v == Some(true), "E1 S-7: direct_send_made_nothing must already be true at the instant state 2 arrives (ordering)")
+  debug_assert(signals::untracked(fn() { m.direct_send_state("e1-s7-ref") }) == Some((2, "refused")), "E1 S-7: unresolved Home refused state")
+  debug_assert(signals::untracked(fn() { m.direct_send_made_nothing("e1-s7-ref") }), "E1 S-7: immediate refusal must mark direct_send_made_nothing")
+
+  // 2. Resolve Home conversation, clear session probe, send to Home, answer POST /messages with 503 (row exists and failed) -> made_nothing false.
+  let _ = r.host.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s-1\",\"user\":{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  r.host.cmd(comma_core::CoreCmd::OpenHomeChat)
+  debug_assert(r.host.respond("POST", comma_protocol::assistant_chat_path("g-1"), 200, "{\"group_id\":\"g-1\",\"id\":\"c-home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "E1 S-7: assistant chat resolved")
+  let _ = r.host.stream_push("/v1/comma/groups/g-1/conversations/c-home/events?message_limit=24", "data: {\"type\":\"snapshot\",\"group_id\":\"g-1\",\"id\":\"c-home\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}\n\n")
+  r.sigs.apply(r.host.core)
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.more.home_conversation.get() }) == "c-home", "E1 S-7: Home resolved to c-home")
+  r.b.act(comma_app_state::AppAction::SendDirect("home", "row-fails", "e1-s7-row", ""))
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.direct_send_state("e1-s7-row") }) == Some((0, "")), "E1 S-7: row send in-flight")
+  let core_st = r.host.core.direct_send_status("e1-s7-row")
+  let post_path = comma_protocol::send_message_path("g-1", "c-home")
+  debug_assert(r.host.respond("POST", post_path, 503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"later\"}}"), "E1 S-7: 503 response delivered (core_st=(\{core_st.0}, \{core_st.1}), post_path=\{post_path})")
+  r.sigs.apply(r.host.core)
+  r.b.sync()
+  let st = signals::untracked(fn() { m.direct_send_state("e1-s7-row") })
+  debug_assert(match st { Some((2, _)) => true; _ => false }, "E1 S-7: row failure must settle to state 2")
+  debug_assert(!signals::untracked(fn() { m.direct_send_made_nothing("e1-s7-row") }), "E1 S-7: failed row must NOT mark direct_send_made_nothing")
+  r.b.assert_current()
+}
+
+test "E1 G1: without tray_chat_mounted, bridge immediate refusal skips DirectSendMadeNothing and rev delta is 1 less than when mounted" {
+  // Without panel mounted.
+  let r0 = cua_rig()
+  let m0 = r0.b.model
+  debug_assert(!m0.tray_chat_here(), "E1 G1: precondition unmounted")
+  let rev0_before = signals::untracked(fn() { m0.rev.get() })
+  r0.b.act(comma_app_state::AppAction::SendDirect("home", "hello", "g1-off", ""))
+  r0.b.sync()
+  let drev_off = signals::untracked(fn() { m0.rev.get() }) - rev0_before
+  debug_assert(signals::untracked(fn() { m0.direct_send_state("g1-off") }) == Some((2, "refused")), "E1 G1: DirectSendSaid still arrives when unmounted")
+  debug_assert(!signals::untracked(fn() { m0.direct_send_made_nothing("g1-off") }), "E1 G1: no made_nothing mark when unmounted")
+
+  // With panel mounted.
+  let r1 = cua_rig()
+  let m1 = r1.b.model
+  m1.tray_chat_mounted(true)
+  let rev1_before = signals::untracked(fn() { m1.rev.get() })
+  r1.b.act(comma_app_state::AppAction::SendDirect("home", "hello", "g1-on", ""))
+  r1.b.sync()
+  let drev_on = signals::untracked(fn() { m1.rev.get() }) - rev1_before
+  debug_assert(signals::untracked(fn() { m1.direct_send_state("g1-on") }) == Some((2, "refused")), "E1 G1: DirectSendSaid arrives when mounted")
+  debug_assert(signals::untracked(fn() { m1.direct_send_made_nothing("g1-on") }), "E1 G1: made_nothing mark set when mounted")
+  debug_assert(drev_on == drev_off + 1, "E1 G1: mounted m.rev delta must be exactly +1 vs unmounted: off=\{drev_off} on=\{drev_on}")
+}

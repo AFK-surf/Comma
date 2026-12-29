@@ -1,0 +1,744 @@
+// P-730 end-to-end bridge + UI test for station-hosted Task in-conversation Find & message context loading:
+// SearchOpen/SearchType on station:mac-1:7 -> unloaded hit -> MoreCmd::MessageContext -> multi-page station mesh
+// read-back -> ready: -> target message scrolled into sight; synchronous already-loaded ready:; failure releases
+// loading without retry loop; navigating away mid-flight cancels cleanly.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "ui"
+import "view"
+
+let sfc_conv : String = "station:mac-1:7"
+
+fn sfc_entry(n : Int, text : String) -> String {
+  "{\"n\":\{n},\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t\{n}\",\"at\":\{1720000000 + n},\"text\":\"\{text}\"}"
+}
+
+fn sfc_range(from : Int, to : Int, needle_at~ : Int = -1) -> String {
+  let out : Array[String] = []
+  for n in from..<to {
+    let text = if n == needle_at { "Station needle \{n} found" } else { "Station log \{n}" }
+    out.push(sfc_entry(n, text))
+  }
+  out.join(",")
+}
+
+struct SfcRig {
+  o : Oan
+  known : Map[Int, Bool]
+  ctx_waits : Array[(Int, String)]
+  mut opened : Int
+}
+
+fn SfcRig::pump(self : SfcRig, latest : String) -> Unit {
+  let h = self.o.host
+  let _ = h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_oan\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"relay-first\"}")
+  while self.opened < h.mesh_opens.length() {
+    h.mesh_opened(h.mesh_opens[self.opened].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+    self.opened += 1
+  }
+  for s in h.waiting() {
+    if s.req.method == "POST" && s.req.path.contains("/station-credential") {
+      h.answer_id(s.id, 200, [], "{\"credential\":\"cred_1\",\"expires_at\":9999999999}".to_bytes())
+    }
+  }
+  for a in h.mesh_asks.copy() {
+    let (id, req) = a
+    if self.known.contains(id) {
+      continue
+    }
+    self.known.set(id, true)
+    if req.path == "/threads/7" {
+      h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1050}".to_bytes()))
+    } else if req.path.starts_with("/threads/7/entries?before=") {
+      self.ctx_waits.push((id, req.path))
+    } else if req.path.starts_with("/threads/7/entries?limit=") {
+      h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + latest + "]}").to_bytes()))
+    } else if req.path.starts_with("/threads/7/entries?after=") {
+      h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], "{\"last\":1050,\"entries\":[]}".to_bytes()))
+    }
+  }
+}
+
+fn sfc_open(latest : String) -> SfcRig {
+  let o = oan_signed_in()
+  o.host.core.set_station_mesh(true)
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations?archive=include", 200, "{\"data\":[]}")
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"mac-1\",\"device_id\":\"dev_mac_1\",\"thread\":\"7\",\"task\":null,\"title\":\"Local build\",\"status\":\"active\",\"created_by\":\"u_oan\",\"created_at\":100,\"last_activity_at\":500,\"runtime\":\"claude\",\"model\":\"sonnet\",\"labels\":[],\"url\":null,\"rev\":3}]}")
+  o.settle()
+  o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(sfc_conv))))
+  let r = SfcRig::{ o, known: Map::new(), ctx_waits: [], opened: 0 }
+  for _ in 0..<40 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(r.ctx_waits.length() == 0, "opened on latest page with 0 before= asks")
+  r
+}
+
+fn sfc_visible(o : Oan, words : String) -> Bool {
+  for d in o.t.drawn() {
+    if d.alpha > 0.5 && d.words.contains(words) && d.y > 40.0 && d.y + d.h < 820.0 {
+      return true
+    }
+  }
+  false
+}
+
+fn sfc_flash(o : Oan, words : String) -> Bool {
+  let drawings = o.t.drawn()
+  let ink = comma_ui::colors().utility_brand_50
+  for d in drawings {
+    if d.alpha > 0.5 && d.words.contains(words) && d.y > 40.0 && d.y + d.h < 820.0 {
+      for f in drawings {
+        if f.ground == ink && f.alpha > 0.0 && d.x >= f.x && d.x < f.x + f.w && d.y >= f.y && d.y < f.y + f.h {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+test "station find context e2e: unloaded find hit fetches multi-page station history and brings target into sight" {
+  let latest = sfc_range(1001, 1051, needle_at=1020)
+  let r = sfc_open(latest)
+  let o = r.o
+  let target = sfc_conv + ":42"
+  let loaded_hit = sfc_conv + ":1020"
+
+  o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen(sfc_conv)))
+  o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("needle")))
+  o.settle()
+  let search_path = comma_protocol::conversation_search_path("g_p", sfc_conv, "needle")
+  debug_assert(o.host.respond("GET", search_path, 200, "{\"data\":[{\"message_id\":\"" + target + "\"},{\"message_id\":\"" + loaded_hit + "\"}]}"), "search answered")
+  for _ in 0..<10 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(r.ctx_waits.length() == 1 && r.ctx_waits[0].1 == "/threads/7/entries?before=1001&limit=500", "page 1 asked: \{r.ctx_waits.length()}")
+  debug_assert(o.b.model.change_of("reply-context:" + sfc_conv).starts_with("loading:"), "bridge loading state: " + o.b.model.change_of("reply-context:" + sfc_conv))
+  debug_assert(o.host.core.context_loading(sfc_conv), "core loading")
+
+  // Answer page 1 (501..1000) -> page 2 asked automatically, still loading.
+  let ask1 = r.ctx_waits[0].0
+  r.ctx_waits.clear()
+  o.host.mesh_done(ask1, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + sfc_range(501, 1001) + "]}").to_bytes()))
+  for _ in 0..<6 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(r.ctx_waits.length() == 1 && r.ctx_waits[0].1 == "/threads/7/entries?before=501&limit=500", "page 2 asked: \{r.ctx_waits.length()}")
+  debug_assert(o.b.model.change_of("reply-context:" + sfc_conv).starts_with("loading:"), "still loading across page 2")
+
+  // Answer page 2 (1..500 with needle at 42) -> ready and scrolled into sight.
+  let ask2 = r.ctx_waits[0].0
+  r.ctx_waits.clear()
+  o.host.mesh_done(ask2, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + sfc_range(1, 501, needle_at=42) + "]}").to_bytes()))
+  for _ in 0..<20 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(r.ctx_waits.length() == 0, "no extra mesh asks after target found")
+  debug_assert(!o.host.core.context_loading(sfc_conv), "core finished loading")
+  debug_assert(o.b.model.change_of("reply-context:" + sfc_conv).starts_with("ready:") && o.b.model.change_of("reply-context:" + sfc_conv).ends_with(":" + target), "bridge ready: " + o.b.model.change_of("reply-context:" + sfc_conv))
+  debug_assert(sfc_visible(o, "Station needle 42 found"), "target message scrolled into sight")
+  o.t.dispose()
+}
+
+test "station find context e2e: already-loaded target settles synchronously as ready without mesh ask" {
+  let latest = sfc_range(1001, 1051, needle_at=1020)
+  let r = sfc_open(latest)
+  let o = r.o
+  let loaded = sfc_conv + ":1020"
+  o.b.more_effect(comma_app_state::MoreCmd::MessageContext(sfc_conv, loaded))
+  r.pump(latest)
+  debug_assert(r.ctx_waits.length() == 0, "0 mesh asks for already-loaded target")
+  debug_assert(!o.host.core.context_loading(sfc_conv), "not loading")
+  let state = o.b.model.change_of("reply-context:" + sfc_conv)
+  debug_assert(state.starts_with("ready:") && state.ends_with(":" + loaded), "synchronous ready state: " + state)
+  o.t.dispose()
+}
+
+test "station find context e2e: offline failure releases loading cleanly and next loaded match still jumps" {
+  let latest = sfc_range(1001, 1051, needle_at=1020)
+  let r = sfc_open(latest)
+  let o = r.o
+  let target = sfc_conv + ":42"
+  let loaded_hit = sfc_conv + ":1020"
+
+  o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen(sfc_conv)))
+  o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("needle")))
+  o.settle()
+  let search_path = comma_protocol::conversation_search_path("g_p", sfc_conv, "needle")
+  debug_assert(o.host.respond("GET", search_path, 200, "{\"data\":[{\"message_id\":\"" + target + "\"},{\"message_id\":\"" + loaded_hit + "\"}]}"), "search answered")
+  for _ in 0..<10 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(r.ctx_waits.length() == 1, "one context ask")
+  let ask = r.ctx_waits[0].0
+  r.ctx_waits.clear()
+  o.host.mesh_done(ask, comma_core::MeshResult::MeshFailed("unreachable", "Station offline"))
+  for _ in 0..<10 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(r.ctx_waits.length() == 0, "no retry storm on failure")
+  debug_assert(!o.host.core.context_loading(sfc_conv), "core loading released")
+  let state = o.b.model.change_of("reply-context:" + sfc_conv)
+  debug_assert(state.starts_with("failed:") && state.ends_with(":" + target), "bridge failed state: " + state)
+
+  // Stepping to the next match (already loaded 1020) succeeds cleanly.
+  o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchMove(1)))
+  for _ in 0..<20 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(r.ctx_waits.length() == 0 && sfc_visible(o, "Station needle 1020 found"), "next match brought into sight")
+  o.t.dispose()
+}
+
+test "station find context e2e: navigating away mid-flight cancels in-flight context load cleanly" {
+  let latest = sfc_range(1001, 1051)
+  let r = sfc_open(latest)
+  let o = r.o
+  let target = sfc_conv + ":42"
+
+  o.b.more_effect(comma_app_state::MoreCmd::MessageContext(sfc_conv, target))
+  for _ in 0..<6 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(r.ctx_waits.length() == 1 && o.host.core.context_loading(sfc_conv), "context ask in flight")
+  let ask = r.ctx_waits[0].0
+  r.ctx_waits.clear()
+
+  o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  for _ in 0..<6 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(!o.host.core.context_loading(sfc_conv), "closing chat clears context_loading")
+  o.host.mesh_done(ask, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + sfc_range(1, 51, needle_at=42) + "]}").to_bytes()))
+  for _ in 0..<6 {
+    o.settle()
+    r.pump(latest)
+  }
+  debug_assert(r.ctx_waits.length() == 0 && !o.host.core.context_loading(sfc_conv), "late reply ignored after navigating away")
+  o.t.dispose()
+}
+
+test "station find context e2e (P1-1): reply thread falls back to ordinary LoadOlder when 500-entry context fails or returns empty" {
+  for failure in ["first500", "firstEmpty"] {
+    let latest = rts_pages(101, 151, fn(n : Int) -> (String, String) {
+      if n == 110 { ("agent", "\"answers\":60") } else if n == 120 { ("agent", "\"answers\":110") } else { ("person", "") }
+    })
+    let older = rts_pages(51, 101, fn(_n : Int) -> (String, String) { ("person", "") })
+    ui::words_over_known([("reply_thread_station_bridge_test.pion", 1)])
+    let r = rts_opened(latest, loc="reply_thread_station_bridge_test.pion")
+    let o = r.o
+    o.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: rts_conv, message_id: rts_conv + ":110", from: "a", excerpt: "Station message 110" }))
+    let mut large = 0
+    let mut small = 0
+    for frame in 0..<120 {
+      o.settle()
+      if frame >= 14 {
+        for a in o.host.mesh_asks.copy() {
+          if !a.1.path.starts_with("/threads/7/entries?before=") { continue }
+          if a.1.path.ends_with("&limit=500") {
+            large += 1
+            if failure == "first500" {
+              o.host.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(500, [], "{\"error\":\"unavailable\"}".to_bytes()))
+            } else {
+              o.host.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], "{\"last\":150,\"entries\":[]}".to_bytes()))
+            }
+          } else {
+            small += 1
+            o.host.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":150,\"entries\":[" + older + "]}").to_bytes()))
+          }
+        }
+      }
+    }
+    debug_assert(large == 1 && small == 1, "\{failure}: expected 1 context500 + 1 fallback50, got \{large}/\{small}")
+    debug_assert(rts_gathered(o, "Station message 60 here") && rts_gathered(o, "Station message 110 here"), "\{failure}: root 60 and reply 110 visible in thread")
+    debug_assert(!o.host.core.context_loading(rts_conv), "\{failure}: context loading released")
+    o.t.dispose()
+  }
+}
+
+test "station find context e2e (P1-2): Electron short ids (7:42, 7:1020) scroll into sight and highlight on both Find and Activity RevealStep" {
+  for kind in ["find", "step"] {
+    for target in ["7:42", "7:1020"] {
+      let latest = sfc_range(1001, 1051, needle_at=1020)
+      let r = sfc_open(latest)
+      let o = r.o
+      let words = if target == "7:42" { "Station needle 42 found" } else { "Station needle 1020 found" }
+      debug_assert(!sfc_visible(o, words), "\{kind} \{target}: initially off screen")
+      if kind == "find" {
+        o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen(sfc_conv)))
+        o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("needle")))
+        o.settle()
+        let search_path = comma_protocol::conversation_search_path("g_p", sfc_conv, "needle")
+        debug_assert(o.host.respond("GET", search_path, 200, "{\"data\":[{\"message_id\":\"" + target + "\"}]}"), "\{kind} \{target}: search answered")
+      } else {
+        o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep(sfc_conv, target)))
+      }
+      let mut reads = 0
+      let mut seen = 0
+      let mut lit = 0
+      for _ in 0..<70 {
+        o.settle()
+        r.pump(latest)
+        for ask in r.ctx_waits {
+          reads += 1
+          let from = if ask.1.contains("before=1001") { 501 } else { 1 }
+          let to = if from == 501 { 1001 } else { 501 }
+          o.host.mesh_done(ask.0, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + sfc_range(from, to, needle_at=42) + "]}").to_bytes()))
+        }
+        r.ctx_waits.clear()
+        if sfc_visible(o, words) {
+          seen += 1
+          if sfc_flash(o, words) { lit += 1 }
+        }
+      }
+      let expect_reads = if target == "7:42" { 2 } else { 0 }
+      debug_assert(reads == expect_reads, "\{kind} \{target}: reads=\{reads} expected=\{expect_reads}")
+      debug_assert(seen >= 30 && lit >= 20 && sfc_visible(o, words), "\{kind} \{target}: scrolled and highlighted (seen=\{seen}/70 lit=\{lit}/70)")
+      o.t.dispose()
+    }
+  }
+}
+
+test "station find context e2e (P1-3): Find injected after reopen before first summary waits for refresh and then jumps and highlights" {
+  let latest = sfc_range(1001, 1051)
+  let r = sfc_open(latest)
+  let o = r.o
+  o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  for _ in 0..<8 {
+    o.settle()
+    r.pump(latest)
+  }
+  // Reopen the same station task without pumping its summary/latest page yet.
+  o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(sfc_conv))))
+  for _ in 0..<10 { o.settle() }
+  debug_assert(o.b.model.chat_loading.get(), "reopened station task must show chat_loading before first refresh")
+  match o.host.core.chat_view(sfc_conv) {
+    Some(v) => debug_assert(!v.history_known && v.loading, "reopened chat resets history_known")
+    None => debug_assert(false, "reopened chat present")
+  }
+  let target = sfc_conv + ":42"
+  o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen(sfc_conv)))
+  o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("needle")))
+  o.settle()
+  let search_path = comma_protocol::conversation_search_path("g_p", sfc_conv, "needle")
+  debug_assert(o.host.respond("GET", search_path, 200, "{\"data\":[{\"message_id\":\"" + target + "\"}]}"), "search answered before reopen summary")
+  for _ in 0..<10 { o.settle() }
+  debug_assert(!o.b.model.change_of("reply-context:" + sfc_conv).starts_with("failed:"), "must wait for reopen refresh instead of failing early: " + o.b.model.change_of("reply-context:" + sfc_conv))
+
+  // Release reopen summary/refresh and answer context pages -> target scrolled and highlighted.
+  let mut reads = 0
+  let mut seen = 0
+  let mut lit = 0
+  for _ in 0..<70 {
+    o.settle()
+    r.pump(latest)
+    for ask in r.ctx_waits {
+      reads += 1
+      let from = if ask.1.contains("before=1001") { 501 } else { 1 }
+      let to = if from == 501 { 1001 } else { 501 }
+      o.host.mesh_done(ask.0, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + sfc_range(from, to, needle_at=42) + "]}").to_bytes()))
+    }
+    r.ctx_waits.clear()
+    if sfc_visible(o, "Station needle 42 found") {
+      seen += 1
+      if sfc_flash(o, "Station needle 42 found") { lit += 1 }
+    }
+  }
+  debug_assert(reads == 2 && seen >= 30 && lit >= 20 && sfc_visible(o, "Station needle 42 found"), "reopen Find loaded and highlighted (reads=\{reads} seen=\{seen}/70 lit=\{lit}/70)")
+  o.t.dispose()
+}
+
+test "station find context e2e (P2-1 & P2-2): [[comma-context]] and malformed entries/pages fail cleanly without moving cursor" {
+  for how in ["internal", "missing_required", "missing_last", "missing_n"] {
+    let latest = sfc_range(1001, 1051)
+    let r = sfc_open(latest)
+    let o = r.o
+    let target = sfc_conv + ":42"
+    o.b.more_effect(comma_app_state::MoreCmd::MessageContext(sfc_conv, target))
+    for _ in 0..<16 {
+      o.settle()
+      r.pump(latest)
+      for a in r.ctx_waits {
+        let body = match how {
+          "internal" => "{\"last\":1050,\"entries\":[" + sfc_entry(42, "[[comma-context]] internal") + "]}"
+          "missing_required" => "{\"last\":1050,\"entries\":[{\"n\":42}]}"
+          "missing_last" => "{\"entries\":[" + sfc_entry(42, "held") + "]}"
+          _ => "{\"last\":1050,\"entries\":[{\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"no seq\"}]}"
+        }
+        o.host.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], body.to_bytes()))
+      }
+      r.ctx_waits.clear()
+    }
+    let state = o.b.model.change_of("reply-context:" + sfc_conv)
+    let cursor = match o.host.core.chat_view(sfc_conv) { Some(v) => v.older_cursor; None => "" }
+    debug_assert(state.starts_with("failed:") && !o.host.core.context_contains(sfc_conv, target), "\{how}: must fail (state=\{state})")
+    if how != "internal" {
+      debug_assert(cursor == "1001", "\{how}: bad page must not advance cursor (got \{cursor})")
+    }
+    o.t.dispose()
+  }
+}
+
+fn sfc_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+fn sfc_reply_btn_label(key : String) -> String {
+  comma_app::msg("chat_reply_view", args=[("message", comma_app::msg(key))])
+}
+
+fn sfc_reply_btn_state(o : Oan, key : String) -> String {
+  let found = o.t.all(view::Role::Button, label=sfc_reply_btn_label(key))
+  if found.length() == 0 {
+    "missing"
+  } else if found[0].disabled {
+    "disabled"
+  } else {
+    "enabled"
+  }
+}
+
+fn sfc_before_asks(o : Oan) -> Int {
+  let mut n = 0
+  for a in o.host.mesh_asks {
+    if a.1.path.starts_with("/threads/7/entries?before=") {
+      n += 1
+    }
+  }
+  n
+}
+
+fn sfc_override_reply_link(o : Oan, src : String, target : String, role~ : String = "") -> Unit {
+  let senders : Array[comma_app_state::ChatSender] = []
+  for s in o.b.model.more.chat_senders.get() {
+    if s.message != src {
+      senders.push(s)
+    } else {
+      senders.push(comma_app_state::ChatSender::{
+        message: s.message,
+        role: if role != "" { role } else { s.role },
+        actor: s.actor,
+        participant: s.participant,
+        name: s.name,
+        platform: s.platform,
+        root: target,
+      })
+    }
+  }
+  o.b.fed(comma_app_state::MoreFeed::ChatReplies([comma_app_state::ReplyLink::{ message: src, reply_to: target, thread_root: target }]))
+  o.b.fed(comma_app_state::MoreFeed::ChatSenders(senders))
+}
+
+test "station find context e2e (P1-A): Zod 4.6.7 Unicode code point bounds allow 100k-cp emoji/CJK and reject >100k-cp" {
+  let cases : Array[(String, String, Bool)] = [
+    ("cjk_33334", sfc_repeat("甲", 33334), true),
+    ("emoji_25001", sfc_repeat("😀", 25001), true),
+    ("emoji_50001", sfc_repeat("😀", 50001), true),
+    ("ascii_99999_emoji", sfc_repeat("a", 99999) + "😀", true),
+    ("emoji_100001", sfc_repeat("😀", 100001), false),
+  ]
+  for tc in cases {
+    let (label, payload, expect_ok) = tc
+    let latest = sfc_range(101, 151)
+    let r = rts_opened(latest)
+    let o = r.o
+    o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen(rts_conv)))
+    o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("needle")))
+    o.settle()
+    let path = comma_protocol::conversation_search_path("g_p", rts_conv, "needle")
+    debug_assert(o.host.respond("GET", path, 200, "{\"data\":[{\"message_id\":\"7:60\"}]}"), "\{label}: search hit delivered")
+    let target = "Station needle 60 found"
+    let older = sfc_range(51, 101, needle_at=60).replace("Station log 90\"", payload + "\"")
+    let page = "{\"last\":150,\"entries\":[" + older + "]}"
+    let mut seen = 0
+    let mut lit = 0
+    for _ in 0..<45 {
+      o.settle()
+      for a in o.host.mesh_asks.copy() {
+        if !a.1.path.starts_with("/threads/7/entries?before=") { continue }
+        o.host.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], page.to_bytes()))
+      }
+      if sfc_visible(o, target) {
+        seen += 1
+        if sfc_flash(o, target) { lit += 1 }
+      }
+    }
+    let cursor = match o.host.core.chat_view(rts_conv) { Some(v) => v.older_cursor; None => "" }
+    let state = o.b.model.change_of("reply-context:" + rts_conv)
+    if expect_ok {
+      debug_assert(state.starts_with("ready:") && cursor == "51" && seen >= 20 && lit >= 15, "\{label}: expected visible+flash (state=\{state} cursor=\{cursor} seen=\{seen} lit=\{lit})")
+    } else {
+      debug_assert(state.starts_with("failed:") && cursor == "101" && seen == 0, "\{label}: expected reject (state=\{state} cursor=\{cursor} seen=\{seen})")
+    }
+    o.t.dispose()
+  }
+}
+
+test "station find context e2e (P1-C): unresolved :ts: quote preview stays unavailable and never triggers failed load" {
+  let latest = rts_pages(101, 151, fn(n : Int) -> (String, String) {
+    if n == 145 {
+      ("person", "\"quotes\":[{\"ts\":\"t60\",\"text\":\"Station message\"}]")
+    } else if n == 147 {
+      ("agent", "\"answers\":146")
+    } else if n == 149 {
+      ("agent", "\"answers\":145")
+    } else {
+      ("person", "")
+    }
+  })
+  let r = rts_opened(latest)
+  let o = r.o
+  for _ in 0..<6 { o.settle() }
+  debug_assert(sfc_reply_btn_state(o, "chat_reply_unavailable") == "disabled", "synthetic :ts: preview must be disabled unavailable")
+  debug_assert(sfc_reply_btn_state(o, "chat_reply_load_earlier") == "missing", "synthetic :ts: must not offer load-earlier button")
+  debug_assert(sfc_reply_btn_state(o, "chat_reply_load_failed") == "missing", "synthetic :ts: must not show load-failed")
+  debug_assert(o.b.model.ui.notice.get() is None, "synthetic :ts: must not emit failure notice")
+  debug_assert(sfc_before_asks(o) == 0, "synthetic :ts: must issue zero mesh context asks")
+  o.t.dispose()
+}
+
+test "station find context e2e (P2-D): ECMAScript ws + quoted [[comma-context]] + blank+quotes stay unprojected, attachment-only succeeds" {
+  let make_row = fn(mode : String) -> String {
+    let quote = match mode {
+      "partial" | "ideographic_quoted_ctx" | "blank_quoted" => "\"quotes\":[{\"ts\":\"t59\",\"text\":\"partial\"}]"
+      "quoted" | "ws_quoted" => "\"quotes\":[{\"text\":\"excerpt\"}]"
+      "file" | "file_ws" => "\"attachments\":[{\"name\":\"a.txt\",\"path\":\"a.txt\",\"size\":2}]"
+      _ => ""
+    }
+    let raw = rts_entry(60, if mode == "agent" { "agent" } else { "person" }, quote)
+    let title = "Station message 60 here"
+    if mode == "null" { return raw.replace("\"text\":\"" + title + "\"", "\"text\":null") }
+    if mode == "absent" { return raw.replace(",\"text\":\"" + title + "\"", "") }
+    let body = match mode {
+      "partial" | "quoted" => "[[comma-context]] hidden-marker"
+      "ideographic_ctx" | "ideographic_quoted_ctx" => "\u{3000}[[comma-context]] hidden-marker"
+      "nbsp_ctx" => "\u{00A0}[[comma-context]] hidden-marker"
+      "emspace_ctx" => "\u{2003}[[comma-context]] hidden-marker"
+      "blank" | "blank_quoted" | "file" | "agent" => ""
+      "spaces" => "   "
+      "non_ascii_ws" | "ws_quoted" => "\u{3000}\u{00A0}\u{2003}"
+      "file_ws" => "\u{3000}"
+      _ => "[[comma-protocol]] hidden-marker"
+    }
+    raw.replace(title, body)
+  }
+  let modes = [
+    "partial", "quoted", "ideographic_ctx", "nbsp_ctx", "emspace_ctx", "ideographic_quoted_ctx",
+    "blank", "spaces", "non_ascii_ws", "blank_quoted", "ws_quoted", "null", "absent", "agent",
+    "protocol", "file", "file_ws",
+  ]
+  for mode in modes {
+    let expect_ok = mode == "file" || mode == "file_ws"
+    let r = rts_opened(rts_pages(101, 151, fn(_n : Int) -> (String, String) { ("person", "") }))
+    let o = r.o
+    let target = rts_conv + ":60"
+    let key = "reply-context:" + rts_conv
+    o.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep(rts_conv, "7:60")))
+    for _ in 0..<4 { o.settle() }
+    let text = rts_pages(51, 101, fn(_n : Int) -> (String, String) { ("person", "") }).replace(rts_entry(60, "person", ""), make_row(mode))
+    for a in o.host.mesh_asks.copy() {
+      if a.1.path.starts_with("/threads/7/entries?before=101&") {
+        o.host.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":150,\"entries\":[" + text + "]}").to_bytes()))
+      }
+    }
+    let mut painted_hidden = 0
+    for _ in 0..<30 {
+      o.settle()
+      for d in o.t.drawn() {
+        if d.words.contains("hidden-marker") || d.words.contains("[[comma-context]]") {
+          painted_hidden += 1
+        }
+      }
+    }
+    let mut indexed = false
+    for x in o.b.model.thread_messages(rts_conv) {
+      if x.id == target { indexed = true }
+    }
+    let async_state = o.b.model.change_of(key)
+    o.b.more_effect(comma_app_state::MoreCmd::MessageContext(rts_conv, target))
+    let sync_state = o.b.model.change_of(key)
+    debug_assert(painted_hidden == 0, "\{mode}: hidden marker must never paint")
+    debug_assert(indexed == expect_ok, "\{mode}: indexed expected \{expect_ok}")
+    debug_assert(o.host.core.context_contains(rts_conv, target) == expect_ok, "\{mode}: context_contains expected \{expect_ok}")
+    let want_prefix = if expect_ok { "ready:" } else { "failed:" }
+    debug_assert(async_state.starts_with(want_prefix) && sync_state.starts_with(want_prefix), "\{mode}: states async=\{async_state} sync=\{sync_state}")
+    o.t.dispose()
+  }
+}
+
+test "station find context e2e (P2-E): malformed 500-entry context falls back to valid 50-entry LoadOlder, both-bad keeps cursor" {
+  for mode in ["recover", "both_bad"] {
+    let latest = rts_pages(101, 151, fn(n : Int) -> (String, String) {
+      if n == 110 { ("agent", "\"answers\":60") } else if n == 120 { ("agent", "\"answers\":110") } else { ("person", "") }
+    })
+    let older = rts_pages(51, 101, fn(_n : Int) -> (String, String) { ("person", "") })
+    let valid = "{\"last\":150,\"entries\":[" + older + "]}"
+    let bad = valid.replace("\"n\":59,", "\"n\":59,\"attachments\":[{\"name\":\"missing path\"}],")
+    ui::words_over_known([("station_find_context_e2e_test.pion", 1)])
+    let r = rts_opened(latest, loc="station_find_context_e2e_test.pion")
+    let o = r.o
+    o.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{
+      thread: rts_conv,
+      message_id: rts_conv + ":110",
+      from: "a",
+      excerpt: "Station message 110",
+    }))
+    let mut ctx_asks = 0
+    let mut older_asks = 0
+    for frame in 0..<100 {
+      o.settle()
+      if frame < 14 { continue }
+      for a in o.host.mesh_asks.copy() {
+        if !a.1.path.starts_with("/threads/7/entries?before=") { continue }
+        if a.1.path.ends_with("&limit=500") {
+          ctx_asks += 1
+          o.host.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], bad.to_bytes()))
+        } else {
+          older_asks += 1
+          let body = if mode == "recover" { valid } else { bad }
+          o.host.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], body.to_bytes()))
+        }
+      }
+    }
+    let cursor = match o.host.core.chat_view(rts_conv) { Some(v) => v.older_cursor; None => "" }
+    if mode == "recover" {
+      debug_assert(ctx_asks == 1 && older_asks >= 1 && cursor == "51" && rts_gathered(o, "Station message 60 here"), "recover failed (ctx=\{ctx_asks} older=\{older_asks} cursor=\{cursor})")
+    } else {
+      debug_assert(ctx_asks == 1 && older_asks == 1 && cursor == "101" && !o.host.core.context_contains(rts_conv, "7:60"), "both_bad moved cursor (ctx=\{ctx_asks} older=\{older_asks} cursor=\{cursor})")
+    }
+    o.t.dispose()
+  }
+}
+
+test "station find context e2e (P2-F): short reply preview IDs normalize before lookup, loading disable, double-click guard, fail retry, and real click reveal" {
+  // 1) Already-loaded short ID `7:1020` shows actual preview (no load-earlier button).
+  {
+    let latest = rts_pages(1001, 1051, fn(n : Int) -> (String, String) {
+      if n == 1049 { ("agent", "\"answers\":1020") } else { ("person", "") }
+    })
+    let r = sfc_open(latest)
+    let o = r.o
+    sfc_override_reply_link(o, rts_conv + ":1049", "7:1020")
+    for _ in 0..<6 { o.settle() }
+    debug_assert(sfc_reply_btn_state(o, "chat_reply_load_earlier") == "missing", "shortHeld 7:1020 must show loaded preview, not load-earlier")
+    let mut held_btn : Option[(Double, Double, Double, Double)] = None
+    for btn in o.t.all(view::Role::Button) {
+      if btn.label.contains("Station message 1020 here") && !btn.disabled {
+        held_btn = Some(btn.rect)
+        break
+      }
+    }
+    debug_assert(held_btn is Some(_), "shortHeld 7:1020 preview button must be enabled with target excerpt")
+    match held_btn {
+      Some(b) => {
+        o.t.tap(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+        for _ in 0..<30 { o.settle() }
+        debug_assert(sfc_visible(o, "Station message 1020 here"), "shortHeld 7:1020 click scrolls loaded target into sight")
+      }
+      None => ()
+    }
+    debug_assert(sfc_before_asks(o) == 0, "shortHeld 7:1020 click sends zero mesh requests")
+    o.t.dispose()
+  }
+
+  // 2) Unloadable station IDs stay disabled unavailable (zero load-earlier buttons).
+  for bad_id in ["8:42", "station:another:7:42", rts_conv + ":ts:t42", "7:042", "7:9007199254740992"] {
+    let latest = rts_pages(1001, 1051, fn(n : Int) -> (String, String) {
+      if n == 1049 { ("agent", "\"answers\":42") } else { ("person", "") }
+    })
+    let r = sfc_open(latest)
+    let o = r.o
+    sfc_override_reply_link(o, rts_conv + ":1049", bad_id)
+    for _ in 0..<6 { o.settle() }
+    debug_assert(sfc_reply_btn_state(o, "chat_reply_load_earlier") == "missing", "\{bad_id}: must not offer load-earlier")
+    debug_assert(sfc_reply_btn_state(o, "chat_reply_unavailable") == "disabled", "\{bad_id}: must show disabled unavailable")
+    o.t.dispose()
+  }
+
+  // 3) Real preview click on short ID `7:42`: single-click reveal, disabled loading preventing double-click, fail retry, and user member preview.
+  for mode in ["short", "shortDouble", "shortFail", "shortUser"] {
+    let latest = rts_pages(1001, 1051, fn(n : Int) -> (String, String) {
+      if n == 1049 {
+        if mode == "shortUser" { ("person", "\"quotes\":[{\"ts\":\"t42\",\"text\":\"q\"}]") } else { ("agent", "\"answers\":42") }
+      } else {
+        ("person", "")
+      }
+    })
+    let r = sfc_open(latest)
+    let o = r.o
+    let key = "reply-context:" + rts_conv
+    if mode == "shortUser" {
+      o.b.fed(comma_app_state::MoreFeed::ChatQuestionAnswers([rts_conv + ":1049"]))
+      sfc_override_reply_link(o, rts_conv + ":1049", "7:42", role="self")
+    } else {
+      sfc_override_reply_link(o, rts_conv + ":1049", "7:42")
+    }
+    for _ in 0..<6 { o.settle() }
+    let hits = o.t.all(view::Role::Button, label=sfc_reply_btn_label("chat_reply_load_earlier"))
+    debug_assert(hits.length() == 1 && !hits[0].disabled, "\{mode}: load-earlier button must be enabled")
+    let b = hits[0].rect
+    o.t.tap(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+    for _ in 0..<4 { o.settle() }
+    debug_assert(sfc_reply_btn_state(o, "common_loading") == "disabled", "\{mode}: button must transition to disabled loading")
+    debug_assert(sfc_before_asks(o) == 1, "\{mode}: exactly 1 request after first click")
+    if mode == "shortDouble" {
+      o.t.tap(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+      for _ in 0..<3 { o.settle() }
+      debug_assert(sfc_before_asks(o) == 1, "shortDouble: disabled button must block duplicate concurrent ask")
+    }
+    let words = "Station message 42 here"
+    let mut total_pages = 0
+    let mut seen = 0
+    let mut lit = 0
+    let mut muted = 0
+    o.t.move_to(2.0, 2.0)
+    for _ in 0..<70 {
+      for a in o.host.mesh_asks.copy() {
+        if !a.1.path.starts_with("/threads/7/entries?before=") { continue }
+        total_pages += 1
+        if mode == "shortFail" {
+          o.host.mesh_done(a.0, comma_core::MeshResult::MeshFailed("unreachable", "offline"))
+        } else {
+          let first = a.1.path.contains("before=1001")
+          let older = rts_pages(if first { 501 } else { 1 }, if first { 1001 } else { 501 }, fn(_n : Int) -> (String, String) { ("person", "") })
+          o.host.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + older + "]}").to_bytes()))
+        }
+      }
+      o.settle()
+      if sfc_visible(o, words) { seen += 1 }
+      for d in o.t.drawn() {
+        if d.y < 40.0 || d.y + d.h > 820.0 { continue }
+        if d.words.contains(words) && d.alpha > 0.99 { lit += 1 }
+        if d.words.contains("Station message 43 here") && d.alpha < 0.8 { muted += 1 }
+      }
+    }
+    if mode == "shortFail" {
+      debug_assert(sfc_reply_btn_state(o, "chat_reply_load_failed") == "enabled", "shortFail: must show enabled retry button")
+      debug_assert(o.b.model.change_of(key).starts_with("failed:") && total_pages == 1, "shortFail: failed state after 1 ask")
+    } else {
+      debug_assert(total_pages == 2 && seen >= 30 && lit >= 20, "\{mode}: short reply must scroll & highlight 42 (pages=\{total_pages} seen=\{seen}/70 lit=\{lit} muted=\{muted})")
+      if mode != "shortUser" {
+        debug_assert(muted >= 1, "\{mode}: reply spotlight must dim neighbor 43 (muted=\{muted})")
+      }
+    }
+    o.t.dispose()
+  }
+}

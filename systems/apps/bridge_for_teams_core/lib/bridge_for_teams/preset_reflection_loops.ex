@@ -1,12 +1,11 @@
 defmodule BridgeForTeams.PresetReflectionLoops do
-  @moduledoc "Installs two persistent reflection Tasks and renders each eligible wake."
+  @moduledoc "Installs one persistent reflection Task and renders each eligible wake."
   require Logger
   alias BridgeForTeams.ProactiveReflection
   alias BridgeForTeams.Salix.Client
 
   @presets [
-    {"2h", "Proactive reflection (every 2 hours)", %{"every_minutes" => 120}},
-    {"daily", "Daily reflection", %{"cron" => "15 2 * * *", "timezone" => "UTC"}}
+    {"2h", "Proactive reflection", %{"every_minutes" => 120}}
   ]
 
   def ensure_seeded(opts), do: ProactiveReflection.batch(opts, &seed/4)
@@ -63,14 +62,22 @@ defmodule BridgeForTeams.PresetReflectionLoops do
       ])
 
   # A deleted Task retains its reservation. Never recreate it.
-  defp task(%{"disposition" => "reserved_task_unavailable"}, _, _, _), do: {:skip, :unavailable}
+  defp task(%{"disposition" => "reserved_task_unavailable"}, group, _, %{
+         "client_request_id" => key
+       }) do
+    Logger.debug("preset reflection task unavailable group=#{group} key=#{key}")
+    {:skip, :unavailable}
+  end
+
   defp task(%{"disposition" => "created"} = request, _, _, _), do: {:ok, request}
   defp task(%{"disposition" => other}, _, _, _), do: {:error, {:unexpected_disposition, other}}
   defp task(_, _, _, _), do: {:error, {:unexpected_disposition, nil}}
 
-  def wake(group, cadence) do
-    if ProactiveReflection.Worker.presets?(),
-      do: ProactiveReflection.preset_prompt(group, cadence, SystemsClock.utc_now()),
-      else: {:skip, :mode_legacy}
+  def enabled?, do: ProactiveReflection.Worker.enabled?()
+
+  def wake(group, cadence, wake_ctx \\ %{}) do
+    if enabled?(),
+      do: ProactiveReflection.preset_prompt(group, cadence, SystemsClock.utc_now(), wake_ctx),
+      else: {:skip, :disabled}
   end
 end

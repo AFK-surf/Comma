@@ -1,0 +1,1256 @@
+// Cross-platform unit & real loopback HTTP E2E tests for `station_cli`.
+// Zero `if fs::is_windows() { return () }` skips, zero real-clock/sleep/OS-random calls (`scripts/determinism.sh` compliant).
+
+import "base_codec"
+import "crypto"
+import "fs"
+import "http"
+import "os"
+import "proc"
+import "thread"
+
+fn test_seed(tag : Int) -> Bytes {
+  let sb = StringBuilder::new()
+  for i in 0..<32 {
+    sb.write_byte(((i * 7 + tag * 13 + 5) & 0xFF).to_byte())
+  }
+  sb.to_string().to_bytes()
+}
+
+fn make_test_dir(w : World, prefix : String) -> String {
+  match fs::create_temp_dir(w, fs::temp_dir(w), prefix) {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+}
+
+fn make_test_ports(w : World, seed_tag : Int) -> CliPorts {
+  let seed = test_seed(seed_tag)
+  CliPorts::{
+    ..default_cli_ports(w),
+    random_bytes: fn(n : Int) -> Result[Bytes, String] {
+      if n == 32 {
+        Ok(seed)
+      } else {
+        let sb = StringBuilder::new()
+        for i in 0..<n {
+          sb.write_byte(((i + seed_tag) & 0xFF).to_byte())
+        }
+        Ok(sb.to_string().to_bytes())
+      }
+    },
+    pid_alive: fn(_pid : Int) -> Bool { false },
+    is_launcher: fn(_pid : Int) -> Bool { false },
+    ask_launcher_hup: fn(_pid : Int) -> Result[Unit, String] { Err("no launcher") },
+    wait_for_file: fn(_path : String, _wait_ms : Int64) -> Option[String] { None },
+  }
+}
+
+fn write_raw_http_response(
+  w : World,
+  cfd : Int,
+  status : Int,
+  content_type : String,
+  body : String,
+) -> Unit {
+  let sb = StringBuilder::new()
+  sb.write_string("HTTP/1.1 ")
+  sb.write_string(status.to_string())
+  sb.write_string(" ")
+  sb.write_string(http::status_text_for(status))
+  sb.write_string("\r\nContent-Type: ")
+  sb.write_string(content_type)
+  sb.write_string("\r\nContent-Length: ")
+  sb.write_string(body.length().to_string())
+  sb.write_string("\r\nConnection: close\r\n\r\n")
+  sb.write_string(body)
+  let wire = sb.to_string()
+  let mut off = 0
+  while off < wire.length() {
+    let chunk = if off == 0 { wire } else { wire.slice(off, wire.length()) }
+    let n = tcp_write(w, cfd, chunk)
+    if n <= 0 {
+      break
+    }
+    off = off + n
+  }
+}
+
+test "cli dispatch: is_cli_command, find_command, and usage exit 2"(w : World) {
+  assert(is_cli_command("enroll"), "enroll")
+  assert(is_cli_command("status"), "status")
+  assert(is_cli_command("id"), "id")
+  assert(is_cli_command("channel"), "channel")
+  assert(is_cli_command("comma-client"), "comma-client")
+  assert(is_cli_command("computer-use"), "computer-use")
+  assert(!is_cli_command("run"), "run is not in station_cli")
+  assert(!is_cli_command("unknown"), "unknown")
+
+  match find_command(["--data", "/tmp/x", "status"]) {
+    Some((cmd, idx)) => assert(cmd == "status" && idx == 2, "skip valued flag before cmd")
+    None => panic("expected status")
+  }
+  match find_command(["--with-parent", "id"]) {
+    Some((cmd, idx)) => assert(cmd == "id" && idx == 1, "--with-parent takes no value")
+    None => panic("expected id")
+  }
+
+  let env : Map[String, String] = Map::new()
+  let r_empty = dispatch_cli_with_ports(w, [], env, "", make_test_ports(w, 1))
+  assert(r_empty.exit_code == 2 && r_empty.stderr.contains("usage: comma-station"), "empty args exit 2")
+  let r_bad = dispatch_cli_with_ports(w, ["bogus"], env, "", make_test_ports(w, 1))
+  assert(r_bad.exit_code == 2 && r_bad.stderr.contains("usage: comma-station"), "unknown cmd exit 2")
+}
+
+test "id command: generates Ed25519 secret.key, stable reload, --json, and rejects bad length"(w : World) {
+  let dir = make_test_dir(w, "cli-id-")
+  let ports = make_test_ports(w, 3)
+
+  let r1 = run_id_with_ports(w, dir, false, ports)
+  assert(r1.exit_code == 0, "id should succeed: " + r1.stderr)
+  let id1 = r1.stdout.trim()
+  assert(id1.length() == 64, "id must be 64 hex chars: " + id1)
+
+  let kp = match crypto::Ed25519KeyPair::from_seed(test_seed(3)) {
+    Ok(k) => k
+    Err(e) => panic("from_seed failed: " + crypto::crypto_error_message(e))
+  }
+  assert(id1 == crypto::bytes_to_hex(kp.public_key()), "id must equal Ed25519 pubkey hex")
+
+  // Reloading with a different random seed still returns the persisted key's id.
+  let r2 = run_id_with_ports(w, dir, true, make_test_ports(w, 99))
+  assert(r2.exit_code == 0, "id --json should succeed")
+  assert(r2.stdout == "{\"id\":\"" + id1 + "\"}\n", "unexpected json: " + r2.stdout)
+
+  // Corrupt key length -> exit 1.
+  let bad_dir = make_test_dir(w, "cli-id-bad-")
+  match write_private_bytes(w, key_path(bad_dir), "short".to_bytes()) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let r3 = run_id_with_ports(w, bad_dir, false, ports)
+  assert(r3.exit_code == 1 && r3.stderr.contains("not 32 bytes"), "corrupt key must fail")
+
+  let _ = fs::remove_all(w, dir)
+  let _ = fs::remove_all(w, bad_dir)
+}
+
+test "channel command: default, app CHANNEL fallback, config persistence, bad input, and running station HUP"(w : World) {
+  let dir = make_test_dir(w, "cli-ch-")
+  let app_dir = make_test_dir(w, "cli-app-")
+  let env : Map[String, String] = Map::new()
+  let ports = make_test_ports(w, 4)
+
+  // Default is stable.
+  let r0 = run_channel_with_ports(w, dir, ["channel"], env, false, ports)
+  assert(r0.exit_code == 0 && r0.stdout == "stable\n", "default channel stable: " + r0.stdout)
+
+  // App CHANNEL fallback when config has no updateChannel.
+  match write_private_text(w, fs::join(app_dir, "CHANNEL"), "beta\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let r1 = run_channel_with_ports(w, dir, ["channel", "--app", app_dir], env, false, ports)
+  assert(r1.exit_code == 0 && r1.stdout == "beta\n", "app CHANNEL fallback: " + r1.stdout)
+
+  // Set channel writes config.json preserving existing keys.
+  match write_private_text(w, fs::join(dir, "config.json"), "{\"language\":\"en\"}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let r2 = run_channel_with_ports(w, dir, ["channel", "beta"], env, false, ports)
+  assert(r2.exit_code == 0 && r2.stdout == "beta\n", "set beta: " + r2.stderr)
+  let cfg_raw = match fs::read_to_string(w, fs::join(dir, "config.json")) {
+    Ok(s) => s
+    Err(e) => panic(e.to_string())
+  }
+  assert(cfg_raw.contains("\"language\": \"en\"") && cfg_raw.contains("\"updateChannel\": \"beta\""), "config preserved: " + cfg_raw)
+
+  // Invalid channel name -> exit 1 (English because language=en).
+  let r_bad = run_channel_with_ports(w, dir, ["channel", "nightly"], env, false, ports)
+  assert(r_bad.exit_code == 1 && r_bad.stderr.contains("channel must be stable or beta, not nightly"), "bad channel: " + r_bad.stderr)
+
+  // Too many positionals -> exit 2.
+  let r_usage = run_channel_with_ports(w, dir, ["channel", "stable", "beta"], env, false, ports)
+  assert(r_usage.exit_code == 2, "too many args exit 2")
+
+  // Running station with channel:1 uses channel-ask + HUP + channel-answer.
+  match write_private_text(w, fs::join(fs::join(dir, "run"), "station.json"), "{\"pid\":4242,\"channel\":1}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let hup_called = AtomicInt::new(0)
+  let live_ports = CliPorts::{
+    ..ports,
+    pid_alive: fn(p : Int) -> Bool { p == 4242 },
+    is_launcher: fn(p : Int) -> Bool { p == 4242 },
+    ask_launcher_hup: fn(p : Int) -> Result[Unit, String] {
+      assert(p == 4242, "hup pid")
+      let _ = hup_called.fetch_add(1)
+      let ask_text = match fs::read_to_string(w, fs::join(fs::join(dir, "run"), CHANNEL_ASK)) {
+        Ok(t) => t
+        Err(e) => panic("missing channel-ask: " + e.to_string())
+      }
+      assert(ask_text == "stable", "channel-ask contents")
+      Ok(())
+    },
+    wait_for_file: fn(_p : String, _ms : Int64) -> Option[String] { Some("ok\n") },
+  }
+  let r_live = run_channel_with_ports(w, dir, ["channel", "stable"], env, true, live_ports)
+  assert(r_live.exit_code == 0 && hup_called.load() == 1, "HUP path succeeded: " + r_live.stderr)
+
+  let _ = fs::remove_all(w, dir)
+  let _ = fs::remove_all(w, app_dir)
+}
+
+test "status command: unjoined, running+online, removed(4004), and --json"(w : World) {
+  let dir = make_test_dir(w, "cli-status-")
+  let env : Map[String, String] = Map::new()
+  let ports = make_test_ports(w, 5)
+
+  match write_private_text(w, fs::join(dir, "config.json"), "{\"language\":\"en\"}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+
+  // 1. Unjoined + not running.
+  let r0 = run_status_with_ports(w, dir, env, false, ports)
+  assert(r0.exit_code == 0, "status unjoined ok")
+  assert(r0.stdout.contains("Station: not running"), "not running: " + r0.stdout)
+  assert(r0.stdout.contains("Workspace: not joined"), "not joined: " + r0.stdout)
+
+  // 2. Enrolled + running + online.
+  let st = CloudState::{
+    provider: Some(Provider::Comma),
+    origin: "https://salix.example.com",
+    station: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    workspace: "ws_123",
+    workspace_was: None,
+    workspace_name: "Acme Workspace",
+    name: "dev-box",
+    relay_url: "https://relay.example.com",
+    relay_urls: ["https://relay.example.com"],
+    grant_keys: base_codec::json_null(),
+    peers: [],
+    revocations: [],
+    gateway_keys: Some(["gw1"]),
+    removed_at: None,
+    removed_code: None,
+  }
+  match write_cloud_state(w, dir, st) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match write_private_text(w, fs::join(fs::join(dir, "run"), "station.json"), "{\"pid\":7777,\"version\":\"0.1.42\"}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match write_private_text(w, fs::join(fs::join(dir, "run"), "presence.json"), "{\"online\":true,\"at\":1735689600}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let alive_ports = CliPorts::{ ..ports, pid_alive: fn(p : Int) -> Bool { p == 7777 } }
+  let r1 = run_status_with_ports(w, dir, env, false, alive_ports)
+  assert(r1.exit_code == 0, "status running ok")
+  assert(r1.stdout.contains("Station: running (pid 7777, version 0.1.42)"), "running line: " + r1.stdout)
+  assert(r1.stdout.contains("Workspace: Acme Workspace (ws_123)"), "workspace line: " + r1.stdout)
+  assert(r1.stdout.contains("Station name: dev-box (abcdef012345)"), "name line: " + r1.stdout)
+  assert(r1.stdout.contains("Online: yes (since 2025-01-01T00:00:00.000Z)"), "online line: " + r1.stdout)
+  assert(r1.stdout.contains("Work: running"), "working line: " + r1.stdout)
+
+  let r1_json = run_status_with_ports(w, dir, env, true, alive_ports)
+  assert(r1_json.exit_code == 0 && r1_json.stdout.contains("\"enrolled\":true") && r1_json.stdout.contains("\"online\":true"), "status json: " + r1_json.stdout)
+
+  // 3. Removed (4004) + not running.
+  let st_rem = CloudState::{ ..st, removed_at: Some(1735689600L), removed_code: Some(4004) }
+  match write_cloud_state(w, dir, st_rem) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let r2 = run_status_with_ports(w, dir, env, false, ports)
+  assert(r2.exit_code == 0, "status removed ok")
+  assert(r2.stdout.contains("Removed: from workspace “Acme Workspace”, 2025-01-01T00:00:00.000Z, the cloud said so as it closed the connection (4004)"), "removed line: " + r2.stdout)
+  assert(r2.stdout.contains("Online: no (the station isn't running)"), "offline not running: " + r2.stdout)
+  assert(!r2.stdout.contains("Work: running"), "removed station must not say Work: running")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "enroll loopback HTTP: Ed25519 signature, 401 invalid_signature prefix fallback, cloud.json + device.json"(w : World) {
+  let dir = make_test_dir(w, "cli-enroll-sf-")
+  let env : Map[String, String] = Map::new()
+  match write_private_text(w, fs::join(dir, "config.json"), "{\"language\":\"en\"}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+
+  let kp = match crypto::Ed25519KeyPair::from_seed(test_seed(11)) {
+    Ok(k) => k
+    Err(e) => panic(crypto::crypto_error_message(e))
+  }
+  let expected_pub = kp.public_key()
+  let expected_id = crypto::bytes_to_hex(expected_pub)
+  let verified_attempts = AtomicInt::new(0)
+
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  assert(port > 0, "tcp_local_port failed")
+  let origin = "http://127.0.0.1:" + port.to_string()
+
+  let w_srv = w
+  let srv_origin = origin
+  let srv_id = expected_id
+  let srv_attempts = verified_attempts
+  let job = fn() {
+    let srv_pub = match crypto::hex_to_bytes(srv_id) {
+      Some(b) => b
+      None => panic("bad pub hex")
+    }
+    for idx in 0..<2 {
+      let cfd = tcp_accept(w_srv, listen_fd)
+      if cfd < 0 {
+        break
+      }
+      match http::read_http_request(w_srv, cfd) {
+        Ok(req) => {
+          assert(req.method == "POST" && req.path == "/v1/stations/enroll", "path=" + req.path)
+          let j = match base_codec::json_parse(req.body) {
+            base_codec::JsonParseResult::Ok(v) => v
+            base_codec::JsonParseResult::Err(e) => panic("bad enroll json: " + e)
+          }
+          let tok = cli_json_str(base_codec::json_get(j, "token"), "")
+          let st_id = cli_json_str(base_codec::json_get(j, "station"), "")
+          let sig_hex = cli_json_str(base_codec::json_get(j, "signature"), "")
+          assert(tok == "tok-sf-1" && st_id == srv_id, "token/station mismatch")
+          let sig_bytes = match crypto::hex_to_bytes(sig_hex) {
+            Some(b) => b
+            None => panic("bad sig hex")
+          }
+          if idx == 0 {
+            let msg0 = "stillfail-station-enroll-v1:" + srv_origin + ":tok-sf-1:" + srv_id
+            assert(crypto::ed25519_verify(srv_pub, msg0.to_bytes(), sig_bytes), "first attempt must verify under stillfail prefix")
+            let _ = srv_attempts.fetch_add(1)
+            write_raw_http_response(w_srv, cfd, 401, "application/json", "{\"error\":\"invalid_signature\"}")
+          } else {
+            let msg1 = "ember-station-enroll-v1:" + srv_origin + ":tok-sf-1:" + srv_id
+            assert(crypto::ed25519_verify(srv_pub, msg1.to_bytes(), sig_bytes), "second attempt must verify under ember prefix")
+            let _ = srv_attempts.fetch_add(1)
+            let resp_json = "{\"workspace\":\"ws_sf\",\"workspace_name\":\"SF Team\",\"name\":\"pvg-box\",\"relay_url\":\"https://r1.example.com\",\"relay_urls\":[\"https://r1.example.com\"],\"grant_keys\":{\"k\":1},\"connector\":{\"token\":\"conn-tok-1\",\"name\":\"pvg-box\",\"workspace_id\":\"ws_sf\",\"server\":\"https://salix.example.com\"}}"
+            write_raw_http_response(w_srv, cfd, 200, "application/json", resp_json)
+          }
+        }
+        Err(_) => ()
+      }
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("thread start failed: " + e.to_string())
+  }
+
+  let ports = make_test_ports(w, 11)
+  let res = run_enroll_with_ports(w, dir, ["enroll", origin + "/", "tok-sf-1"], env, false, ports)
+  let _ = th.join()
+
+  assert(res.exit_code == 0, "enroll should succeed: " + res.stderr)
+  assert(verified_attempts.load() == 2, "must have verified both stillfail and ember attempts")
+  assert(res.stdout.contains("Joined workspace “SF Team”; this station is called “pvg-box”"), "stdout: " + res.stdout)
+
+  let cloud_st = match read_cloud_state(w, dir) {
+    Ok(Some(s)) => s
+    _ => panic("cloud.json not written")
+  }
+  assert(cloud_st.provider.is_none(), "stillfail omits provider")
+  assert(cloud_st.workspace == "ws_sf" && cloud_st.station == expected_id && cloud_st.origin == origin, "cloud.json fields")
+
+  let dev_path = fs::join(fs::join(fs::join(dir, "connector"), "instances"), "device.json")
+  let dev_raw = match fs::read_to_string(w, dev_path) {
+    Ok(s) => s
+    Err(e) => panic("device.json missing: " + e.to_string())
+  }
+  assert(dev_raw.contains("\"connector_token\": \"conn-tok-1\""), "device.json token: " + dev_raw)
+  assert(dev_raw.contains("\"workspace_id\": \"ws_sf\""), "device.json workspace: " + dev_raw)
+  assert(dev_raw.contains("\"server\": \"https://salix.example.com\""), "device.json server: " + dev_raw)
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "enroll loopback HTTP: comma provider + --token-file + 410 and 405 error mapping"(w : World) {
+  let dir = make_test_dir(w, "cli-enroll-comma-")
+  let env : Map[String, String] = Map::new()
+  match write_private_text(w, fs::join(dir, "config.json"), "{\"language\":\"en\"}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let tok_file = fs::join(dir, "enroll.tok")
+  match write_private_text(w, tok_file, "  tok-comma-9  \n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  assert(port > 0, "tcp_local_port failed")
+  let w_srv = w
+  let job = fn() {
+    for idx in 0..<3 {
+      let cfd = tcp_accept(w_srv, listen_fd)
+      if cfd < 0 {
+        break
+      }
+      match http::read_http_request(w_srv, cfd) {
+        Ok(req) => {
+          assert(req.path == "/v1/comma/stations/enroll", "comma enroll path: " + req.path)
+          if idx == 0 {
+            write_raw_http_response(w_srv, cfd, 200, "application/json", "{\"workspace\":\"ws_c\",\"workspace_was\":[\"ws_old\"],\"workspace_name\":\"Comma WS\",\"name\":\"mac-1\",\"relay_urls\":[\"https://cr1.example.com\"],\"gateway_keys\":[\"gk1\"]}")
+          } else if idx == 1 {
+            write_raw_http_response(w_srv, cfd, 410, "application/json", "{\"error\":\"token_expired_or_used\"}")
+          } else {
+            write_raw_http_response(w_srv, cfd, 405, "application/json", "{\"error\":\"method_not_allowed\"}")
+          }
+        }
+        Err(_) => ()
+      }
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("thread start failed: " + e.to_string())
+  }
+
+  let origin = "http://127.0.0.1:" + port.to_string()
+  let ports = make_test_ports(w, 12)
+
+  let r0 = run_enroll_with_ports(w, dir, ["enroll", origin, "--token-file", tok_file, "--provider", "comma"], env, true, ports)
+  assert(r0.exit_code == 0 && r0.stdout.contains("\"workspace\":\"ws_c\""), "comma enroll ok: " + r0.stderr)
+  let st = match read_cloud_state(w, dir) {
+    Ok(Some(s)) => s
+    _ => panic("cloud.json missing")
+  }
+  assert(st.provider == Some(Provider::Comma), "provider must be comma")
+  assert(st.relay_url == "https://cr1.example.com", "comma relay_url defaults to relay_urls[0]")
+
+  let r410 = run_enroll_with_ports(w, dir, ["enroll", origin, "used-tok", "--provider", "comma"], env, false, ports)
+  assert(r410.exit_code == 1 && r410.stderr.contains("single-use and has expired or already been used"), "410 msg: " + r410.stderr)
+
+  let r405 = run_enroll_with_ports(w, dir, ["enroll", origin, "rej-tok", "--provider", "comma"], env, false, ports)
+  assert(r405.exit_code == 1 && r405.stderr.contains("enrollment was rejected"), "405 msg: " + r405.stderr)
+
+  let _ = th.join()
+
+  let r_u1 = run_enroll_with_ports(w, dir, ["enroll", origin, "tok", "--token-file", tok_file], env, false, ports)
+  assert(r_u1.exit_code == 2, "both pos token and --token-file -> exit 2")
+  let r_u2 = run_enroll_with_ports(w, dir, ["enroll", origin, "tok", "--provider", "bogus"], env, false, ports)
+  assert(r_u2.exit_code == 2, "invalid provider -> exit 2")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "computer-use command: usage exit 2, --json validation, and live dispatch to host_connects"(w : World) {
+  let env : Map[String, String] = Map::new()
+
+  let r_empty = run_computer_use(w, [], env)
+  assert(r_empty.exit_code == 2 && r_empty.stderr.contains("usage: computer-use"), "missing action exit 2")
+
+  let r_bad_json = run_computer_use(w, ["mode_help", "--json", "[1,2]"], env)
+  assert(r_bad_json.exit_code == 2 && r_bad_json.stderr.contains("--json must be a JSON object"), "array json exit 2")
+
+  let r_syntax = run_computer_use(w, ["mode_help", "--json", "{bad"], env)
+  assert(r_syntax.exit_code == 2 && r_syntax.stderr.contains("--json must be a JSON object"), "invalid json exit 2")
+
+  let r_help = run_computer_use(w, ["mode_help", "--json", "{}"], env)
+  assert(r_help.exit_code == 0, "mode_help exit 0: " + r_help.stderr)
+  assert(r_help.stdout.contains("\"ok\":true") && r_help.stdout.contains("ComputerUse"), "mode_help output: " + r_help.stdout)
+
+  let r_self = run_computer_use(w, ["get_app_state", "--json", "{\"args\":{\"app\":\"Comma\"}}"], env)
+  assert(r_self.exit_code == 0, "self-target returns JSON exit 0")
+  assert(r_self.stdout.contains("\"ok\":false") && r_self.stdout.contains("computer_use_self_target"), "self-target guard: " + r_self.stdout)
+}
+
+test "comma-client loopback HTTP: Main Control (/v1/*), auth, 4xx, 1 MiB cap, and exit 2"(w : World) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  assert(port > 0, "tcp_local_port failed")
+  let w_srv = w
+  let job = fn() {
+    for idx in 0..<6 {
+      let cfd = tcp_accept(w_srv, listen_fd)
+      if cfd < 0 {
+        break
+      }
+      match http::read_http_request(w_srv, cfd) {
+        Ok(req) => {
+          let auth = http::header(req, "authorization").unwrap_or("")
+          assert(auth == "Bearer tok-main-secret", "bearer header mismatch: " + auth)
+          if idx == 0 {
+            assert(req.method == "GET" && req.path == "/v1/modules", "modules path")
+            write_raw_http_response(w_srv, cfd, 200, "application/json", "[\"browser\",\"settings\"]")
+          } else if idx == 1 {
+            assert(req.method == "GET" && req.path == "/v1/modules/my%2Fmod", "describe encoded path: " + req.path)
+            write_raw_http_response(w_srv, cfd, 200, "application/json", "{\"name\":\"my/mod\"}")
+          } else if idx == 2 {
+            assert(req.method == "POST" && req.path == "/v1/invoke", "invoke path")
+            assert(req.body.contains("\"module\":\"browser\"") && req.body.contains("\"api\":\"open\""), "invoke body: " + req.body)
+            write_raw_http_response(w_srv, cfd, 200, "application/json", "{\"ok\":true}")
+          } else if idx == 3 {
+            assert(req.method == "POST" && req.path == "/v1/mcp/mac-apps", "mcp path: " + req.path)
+            write_raw_http_response(w_srv, cfd, 200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
+          } else if idx == 4 {
+            write_raw_http_response(w_srv, cfd, 403, "application/json", "{\"error\":\"forbidden\"}")
+          } else {
+            let sb = StringBuilder::new()
+            for _ in 0..<1048600 {
+              sb.write_byte(97.to_byte())
+            }
+            write_raw_http_response(w_srv, cfd, 200, "application/json", sb.to_string())
+          }
+        }
+        Err(_) => ()
+      }
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("thread start failed: " + e.to_string())
+  }
+
+  let env : Map[String, String] = Map::new()
+  env.set(COMMA_CLIENT_CONTROL_URL_ENV, "http://127.0.0.1:" + port.to_string() + "/")
+  env.set(COMMA_CLIENT_CONTROL_TOKEN_ENV, "tok-main-secret")
+
+  let r0 = run_comma_client(w, ["modules"], env, "")
+  assert(r0.exit_code == 0 && r0.stdout == "[\"browser\",\"settings\"]\n", "modules: " + r0.stderr)
+
+  let r1 = run_comma_client(w, ["describe", "my/mod"], env, "")
+  assert(r1.exit_code == 0 && r1.stdout == "{\"name\":\"my/mod\"}\n", "describe: " + r1.stderr)
+
+  let r2 = run_comma_client(w, ["call", "browser", "open", "--json", "{\"url\":\"https://example.com\"}"], env, "")
+  assert(r2.exit_code == 0 && r2.stdout == "{\"ok\":true}\n", "call: " + r2.stderr)
+
+  let r3 = run_comma_client(w, ["mcp", "mac-apps", "--json", "{\"jsonrpc\":\"2.0\",\"id\":1}"], env, "")
+  assert(r3.exit_code == 0 && r3.stdout.contains("\"jsonrpc\":\"2.0\""), "mcp: " + r3.stderr)
+
+  let r4 = run_comma_client(w, ["modules"], env, "")
+  assert(r4.exit_code == 1 && r4.stderr.contains("Comma client API returned HTTP 403"), "403: " + r4.stderr)
+
+  let r5 = run_comma_client(w, ["modules"], env, "")
+  assert(r5.exit_code == 1 && r5.stderr.contains("Comma client response exceeds limit"), "1 MiB cap: " + r5.stderr)
+
+  let _ = th.join()
+
+  let r_bad = run_comma_client(w, ["call", "browser", "open", "--json", "not-json"], env, "")
+  assert(r_bad.exit_code == 2, "bad json exit 2")
+  let r_unk = run_comma_client(w, ["bogus"], env, "")
+  assert(r_unk.exit_code == 2, "unknown cmd exit 2")
+  let r_help = run_comma_client(w, ["--help"], Map::new(), "")
+  assert(r_help.exit_code == 0 && r_help.stdout.contains("usage (Comma desktop)"), "help exit 0")
+  let r_noenv = run_comma_client(w, ["modules"], Map::new(), "")
+  assert(r_noenv.exit_code == 1 && r_noenv.stderr.contains("unavailable in this environment"), "no env exit 1")
+}
+
+test "comma-client loopback HTTP: Station MCP (/mcp) tools, describe, call, exec, 4xx, 2 MiB cap, and exit 2"(w : World) {
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  assert(port > 0, "tcp_local_port failed")
+  let w_srv = w
+  let job = fn() {
+    for idx in 0..<6 {
+      let cfd = tcp_accept(w_srv, listen_fd)
+      if cfd < 0 {
+        break
+      }
+      match http::read_http_request(w_srv, cfd) {
+        Ok(req) => {
+          assert(req.method == "POST" && req.path == "/mcp", "mcp path: " + req.path)
+          assert(http::header(req, "authorization").unwrap_or("") == "Bearer tok-mcp-secret", "mcp bearer")
+          if idx == 0 || idx == 1 {
+            let tools_json = "[{\"name\":\"env.exec\",\"description\":\"run\"},{\"name\":\"cal.list\",\"description\":\"list\"}]"
+            let rpc = base_codec::json_obj([
+              ("jsonrpc", base_codec::json_str("2.0")),
+              ("id", base_codec::json_int(1)),
+              (
+                "result",
+                base_codec::json_obj([
+                  ("content", base_codec::json_arr([base_codec::json_obj([("type", base_codec::json_str("text")), ("text", base_codec::json_str(tools_json))])])),
+                ]),
+              ),
+            ])
+            write_raw_http_response(w_srv, cfd, 200, "application/json", base_codec::json_stringify(rpc))
+          } else if idx == 2 {
+            assert(req.body.contains("\"name\":\"salix_call\"") && req.body.contains("\"tool\":\"cal.list\""), "salix_call body: " + req.body)
+            write_raw_http_response(w_srv, cfd, 200, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"events\\\":[]}\"}]}}")
+          } else if idx == 3 {
+            assert(req.body.contains("\"tool\":\"env.exec\""), "exec tool")
+            assert(req.body.contains("\"env_var\":\"GH_TOKEN\"") && req.body.contains("\"value\":\"access_token\""), "cred: " + req.body)
+            assert(req.body.contains("echo 'hello world'"), "quoted cmd: " + req.body)
+            let exec_out = "{\"stdout\":\"hi\\n\",\"stderr\":\"warn\\n\",\"exit_code\":7}"
+            let rpc = base_codec::json_obj([
+              ("jsonrpc", base_codec::json_str("2.0")),
+              ("id", base_codec::json_int(1)),
+              (
+                "result",
+                base_codec::json_obj([
+                  ("content", base_codec::json_arr([base_codec::json_obj([("type", base_codec::json_str("text")), ("text", base_codec::json_str(exec_out))])])),
+                ]),
+              ),
+            ])
+            write_raw_http_response(w_srv, cfd, 200, "application/json", base_codec::json_stringify(rpc))
+          } else if idx == 4 {
+            write_raw_http_response(w_srv, cfd, 401, "application/json", "{\"error\":\"unauthorized\"}")
+          } else {
+            let sb = StringBuilder::new()
+            for _ in 0..<2097200 {
+              sb.write_byte(98.to_byte())
+            }
+            write_raw_http_response(w_srv, cfd, 200, "application/json", sb.to_string())
+          }
+        }
+        Err(_) => ()
+      }
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic("thread start failed: " + e.to_string())
+  }
+
+  let env : Map[String, String] = Map::new()
+  env.set(STATION_MCP_URL_ENV, "http://127.0.0.1:" + port.to_string() + "/mcp")
+  env.set(STATION_MCP_TOKEN_ENV, "tok-mcp-secret")
+
+  let r0 = run_comma_client(w, ["tools"], env, "")
+  assert(r0.exit_code == 0 && r0.stdout.contains("\"env.exec\""), "tools: " + r0.stderr)
+
+  let r1 = run_comma_client(w, ["describe", "env.exec"], env, "")
+  assert(r1.exit_code == 0 && r1.stdout == "{\"name\":\"env.exec\",\"description\":\"run\"}\n", "describe: " + r1.stdout)
+
+  let r2 = run_comma_client(w, ["call", "cal.list", "--json", "{\"days\":7}"], env, "")
+  assert(r2.exit_code == 0 && r2.stdout == "{\"events\":[]}\n", "call: " + r2.stdout)
+
+  let r3 = run_comma_client(
+    w,
+    ["exec", "--credential", "github/work=GH_TOKEN", "--env", "FOO=bar", "--timeout", "30", "--", "echo", "hello world"],
+    env,
+    "",
+  )
+  assert(r3.exit_code == 7 && r3.stdout == "hi\n" && r3.stderr == "warn\n", "exec exit/io: code=" + r3.exit_code.to_string() + " out=" + r3.stdout + " err=" + r3.stderr)
+
+  let r4 = run_comma_client(w, ["tools"], env, "")
+  assert(r4.exit_code == 1 && r4.stderr.contains("station's MCP endpoint returned HTTP 401"), "mcp 401: " + r4.stderr)
+
+  let r5 = run_comma_client(w, ["tools"], env, "")
+  assert(r5.exit_code == 1 && r5.stderr.contains("station's response exceeds limit"), "2 MiB cap: " + r5.stderr)
+
+  let _ = th.join()
+
+  let r_bad_exec = run_comma_client(w, ["exec", "--credential", "bad-spec", "--", "echo", "x"], env, "")
+  assert(r_bad_exec.exit_code == 2, "bad credential exit 2")
+  let r_no_cmd = run_comma_client(w, ["exec", "--credential", "github/work=GH_TOKEN", "--"], env, "")
+  assert(r_no_cmd.exit_code == 2, "missing command exit 2")
+}
+
+test "node-pion cross-read parity: cloud.json, station.json, presence offline, zh status, and manual redirect"(w : World) {
+  let dir = make_test_dir(w, "cli-parity-")
+  let env : Map[String, String] = Map::new()
+  let ports = make_test_ports(w, 21)
+
+  // Node-written 32-byte Ed25519 seed (0x01 * 32) -> RFC 8032 / Node crypto known public key hex.
+  let seed_sb = StringBuilder::new()
+  for _ in 0..<32 {
+    seed_sb.write_byte(1.to_byte())
+  }
+  match write_private_bytes(w, key_path(dir), seed_sb.to_string().to_bytes()) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let r_id = run_id_with_ports(w, dir, false, ports)
+  assert(r_id.exit_code == 0, "id parity ok")
+  let expected_node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+  assert(r_id.stdout == expected_node_id + "\n", "Ed25519 pubkey must match Node crypto 1:1, got: " + r_id.stdout)
+
+  // Node-written cloud.json (exact format from systems/station/src/cloud/state.ts:writeState).
+  let node_cloud_json = "{\n  \"provider\": \"comma\",\n  \"origin\": \"https://salix.comma.surf\",\n  \"station\": \"" +
+  expected_node_id +
+  "\",\n  \"workspace\": \"ws_node\",\n  \"workspace_was\": [\n    \"ws_prev\"\n  ],\n  \"workspace_name\": \"Node WS\",\n  \"name\": \"node-host\",\n  \"relay_url\": \"https://r.comma.surf\",\n  \"relay_urls\": [\n    \"https://r.comma.surf\"\n  ],\n  \"grant_keys\": null,\n  \"peers\": [],\n  \"revocations\": [],\n  \"gateway_keys\": [\n    \"gw_a\"\n  ]\n}"
+  match write_private_text(w, cloud_state_path(dir), node_cloud_json) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match write_private_text(w, fs::join(fs::join(dir, "run"), "station.json"), "{\"pid\":9999,\"version\":\"0.1.99\",\"channel\":1}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match write_private_text(w, fs::join(fs::join(dir, "run"), "presence.json"), "{\"online\":false,\"error\":\"dns failed\"}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match write_private_text(w, fs::join(dir, "config.json"), "{\"updateChannel\":\"beta\"}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+
+  // Default zh status reads Node-written cloud.json, station.json, presence.json.
+  let alive_ports = CliPorts::{ ..ports, pid_alive: fn(p : Int) -> Bool { p == 9999 } }
+  let r_zh = run_status_with_ports(w, dir, env, false, alive_ports)
+  assert(r_zh.exit_code == 0, "zh status ok: " + r_zh.stderr)
+  assert(r_zh.stdout.contains("station：在运行（pid 9999，版本 0.1.99）"), "zh running: " + r_zh.stdout)
+  assert(r_zh.stdout.contains("workspace：Node WS（ws_node）"), "zh ws: " + r_zh.stdout)
+  assert(r_zh.stdout.contains("在线：否（dns failed）"), "zh offline why: " + r_zh.stdout)
+
+  let r_ch = run_channel_with_ports(w, dir, ["channel"], env, false, ports)
+  assert(r_ch.exit_code == 0 && r_ch.stdout == "beta\n", "reads Node config.json updateChannel: " + r_ch.stdout)
+
+  // Verify redirect: manual does NOT follow 302 in comma-client & COMMA_CLIENT_ENDPOINT alias works.
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let w_srv = w
+  let job = fn() {
+    let cfd = tcp_accept(w_srv, listen_fd)
+    if cfd >= 0 {
+      let _ = http::read_http_request(w_srv, cfd)
+      let raw = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/never\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+      let _ = tcp_write(w_srv, cfd, raw)
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => panic(e.to_string())
+  }
+  let alias_env : Map[String, String] = Map::new()
+  alias_env.set(COMMA_CLIENT_ENDPOINT_ENV, "http://127.0.0.1:" + port.to_string())
+  alias_env.set(COMMA_CLIENT_TOKEN_ENV, "tok-alias")
+  let r_302 = run_comma_client(w, ["modules"], alias_env, "")
+  let _ = th.join()
+  assert(r_302.exit_code == 0 && r_302.stdout == "{}\n", "302 must not follow redirect: " + r_302.stderr)
+
+  let _ = fs::remove_all(w, dir)
+}
+
+fn find_test_python(w : World) -> String {
+  let candidates = if fs::is_windows() { ["python", "python3"] } else { ["python3", "python"] }
+  for i in 0..<candidates.length() {
+    match proc::look_path(w, candidates[i]) {
+      Ok(p) if p != "" => return p
+      _ => ()
+    }
+  }
+  panic("python interpreter required for station_cli code-act tests")
+}
+
+test "R1 P1 #1: comma run executes local comma-runner --code-act protocol (0-call, rpc, logs, truncated, timeout, ok=false)"(w : World) {
+  let dir = make_test_dir(w, "cli-codeact-")
+  let py = find_test_python(w)
+  let script_path = fs::join(dir, "mock_code_act.py")
+  let py_src = "import json, sys\n" +
+  "if '--code-act' not in sys.argv:\n" +
+  "  sys.exit(2)\n" +
+  "line = sys.stdin.readline()\n" +
+  "init = json.loads(line)\n" +
+  "assert init.get('type') == 'init' and init.get('mode') == 'browser'\n" +
+  "code = init.get('code', '')\n" +
+  "if code == 'return 42':\n" +
+  "  print(json.dumps({'type':'done','ok':True,'result':42}), flush=True)\n" +
+  "elif code == 'rpc_and_logs':\n" +
+  "  print(json.dumps({'type':'log','line':'step 1'}), flush=True)\n" +
+  "  print(json.dumps({'type':'log','line':'step 2'}), flush=True)\n" +
+  "  print(json.dumps({'type':'rpc','id':1,'kind':'browser','module':'browser','api':'open','input':{'url':'https://example.com'}}), flush=True)\n" +
+  "  res = json.loads(sys.stdin.readline())\n" +
+  "  assert res.get('type') == 'rpc_res' and res.get('id') == 1 and res.get('ok') is True\n" +
+  "  print(json.dumps({'type':'done','ok':True,'result':{'got':res.get('value')},'truncated':True}), flush=True)\n" +
+  "elif code == 'fail_case':\n" +
+  "  print(json.dumps({'type':'done','ok':False,'error':'boom'}), flush=True)\n" +
+  "elif code == 'hang_timeout':\n" +
+  "  sys.stdin.readline()\n" +
+  "else:\n" +
+  "  print(json.dumps({'type':'done','ok':False,'error':'unknown code'}), flush=True)\n"
+  match write_private_text(w, script_path, py_src) {
+    Ok(_) => ()
+    Err(e) => panic("write mock_code_act.py failed: " + e)
+  }
+  let wrapper_path = if fs::is_windows() {
+    let p = fs::join(dir, "mock_runner.cmd")
+    let cmd_src = "@echo off\r\n\"" + py + "\" \"" + script_path + "\" %*\r\n"
+    match write_private_text(w, p, cmd_src) {
+      Ok(_) => p
+      Err(e) => panic("write mock_runner.cmd failed: " + e)
+    }
+  } else {
+    let p = fs::join(dir, "mock_runner.sh")
+    let sh_src = "#!/bin/sh\nexec \"" + py + "\" \"" + script_path + "\" \"$@\"\n"
+    let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, create: true, truncate: true, mode: 493 }
+    let f = match fs::open(w, p, opts) {
+      Ok(file) => file
+      Err(e) => panic("open mock_runner.sh failed: " + e.to_string())
+    }
+    match fs::write_str(w, f, sh_src) {
+      Ok(_) => ()
+      Err(e) => panic("write mock_runner.sh failed: " + e.to_string())
+    }
+    let _ = fs::file_set_permissions(w, f, 493) // 0755
+    let _ = fs::close(w, f)
+    p
+  }
+
+  let env : Map[String, String] = Map::new()
+  env.set(COMMA_CLIENT_CONTROL_URL_ENV, "http://127.0.0.1:9")
+  env.set(COMMA_CLIENT_CONTROL_TOKEN_ENV, "tok-codeact")
+  env.set("COMMA_RUNNER_BIN", wrapper_path)
+
+  let mut http_calls = 0
+  let ports = CliPorts::{
+    ..default_cli_ports(w),
+    http: fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      http_calls = http_calls + 1
+      assert(req.method == "POST" && req.url == "http://127.0.0.1:9/v1/invoke", "rpc invoke url: " + req.url)
+      let body_str = match req.body {
+        Some(b) => bytes_to_raw_string(b)
+        None => ""
+      }
+      assert(body_str.contains("\"module\":\"browser\"") && body_str.contains("\"api\":\"open\""), "rpc body: " + body_str)
+      Ok(CliHttpResponse::{ status: 200, headers: [], body: "{\"opened\":true}".to_bytes() })
+    },
+  }
+
+  // 1) Zero-call `return 42`: must NOT touch HTTP at all, calls=0, result=42.
+  let r_zero = run_comma_client_with_ports(w, ["run", "--code", "return 42"], env, "", ports)
+  assert(r_zero.exit_code == 0, "return 42 exit 0: " + r_zero.stdout + r_zero.stderr)
+  assert(http_calls == 0, "return 42 must make 0 HTTP calls, got " + http_calls.to_string())
+  assert(r_zero.stdout.contains("\"ok\":true") && r_zero.stdout.contains("\"result\":42") && r_zero.stdout.contains("\"calls\":0"), "return 42 json: " + r_zero.stdout)
+
+  // 2) RPC forwarding + log collection + truncated: true.
+  let r_rpc = run_comma_client_with_ports(w, ["run", "--code", "rpc_and_logs"], env, "", ports)
+  assert(r_rpc.exit_code == 0, "rpc_and_logs exit 0: " + r_rpc.stdout + r_rpc.stderr)
+  assert(http_calls == 1, "rpc_and_logs must make 1 HTTP call, got " + http_calls.to_string())
+  assert(r_rpc.stdout.contains("\"calls\":1"), "calls=1: " + r_rpc.stdout)
+  assert(r_rpc.stdout.contains("\"step 1\"") && r_rpc.stdout.contains("\"step 2\""), "logs: " + r_rpc.stdout)
+  assert(r_rpc.stdout.contains("\"opened\":true"), "rpc value: " + r_rpc.stdout)
+  assert(r_rpc.stdout.contains("\"truncated\":true"), "truncated: " + r_rpc.stdout)
+
+  // 3) ok: false exits 1.
+  let r_fail = run_comma_client_with_ports(w, ["run", "--code", "fail_case"], env, "", ports)
+  assert(r_fail.exit_code == 1, "fail_case exit 1")
+  assert(r_fail.stdout.contains("\"ok\":false") && r_fail.stdout.contains("\"error\":\"boom\""), "fail json: " + r_fail.stdout)
+
+  // 4) Timeout kills child and exits 1.
+  let r_to = run_comma_client_with_ports(w, ["run", "--code", "hang_timeout", "--timeout", "100"], env, "", ports)
+  assert(r_to.exit_code == 1, "timeout exit 1")
+  assert(r_to.stdout.contains("\"ok\":false") && r_to.stdout.contains("timed out"), "timeout json: " + r_to.stdout)
+
+  // 5) Empty code rejected with exit 1.
+  let r_empty = run_comma_client_with_ports(w, ["run", "--code", "   "], env, "", ports)
+  assert(r_empty.exit_code == 1 && r_empty.stdout.contains("\"ok\":false"), "empty code exit 1: " + r_empty.stdout)
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "R1 P1 #2: Windows is_launcher matcher (.exe, -w, case-insensitive) and launcher pipe name"(w : World) {
+  let _ = w
+  assert(is_launcher_exe_name("C:\\Program Files\\Comma\\COMMA-STATION.EXE"), "windows uppercase .exe")
+  assert(is_launcher_exe_name("C:\\Users\\u\\comma-station-w.exe"), "windows -w.exe")
+  assert(is_launcher_exe_name("/usr/local/bin/stillfail-station"), "posix stillfail-station")
+  assert(is_launcher_exe_name("/opt/StillFail-Station-W"), "mixed case -w")
+  assert(is_launcher_exe_name("D:\\bin\\ember-station.exe"), "ember-station.exe")
+  assert(is_launcher_exe_name("ember-station-w.EXE"), "ember-station-w.EXE")
+  assert(!is_launcher_exe_name("/usr/bin/comma-station-helper"), "reject extra suffix")
+  assert(!is_launcher_exe_name("C:\\Windows\\System32\\cmd.exe"), "reject cmd.exe")
+  assert(!is_launcher_exe_name("my-comma-station.exe"), "reject prefix")
+  assert(windows_launcher_pipe_name(4321) == "\\\\.\\pipe\\comma-station-launcher-4321", "pipe name")
+}
+
+test "R1 P1 #3: comma-client exec sends real absolute cwd in working_dir"(w : World) {
+  let orig_cwd = match os::cwd(w) {
+    Ok(d) => d
+    Err(e) => panic("os::cwd failed: " + e.to_string())
+  }
+  let dir = make_test_dir(w, "cli-cwd-")
+  let sub = fs::join(dir, "nested-subdir")
+  match fs::create_dir_all(w, sub) {
+    Ok(_) => ()
+    Err(e) => panic("create_dir_all failed: " + e.to_string())
+  }
+  match os::chdir(w, sub) {
+    Ok(_) => ()
+    Err(e) => panic("os::chdir failed: " + e.to_string())
+  }
+  let expected_cwd = match os::cwd(w) {
+    Ok(d) => d
+    Err(e) => {
+      let _ = os::chdir(w, orig_cwd)
+      panic("os::cwd in sub failed: " + e.to_string())
+    }
+  }
+
+  let listen_fd = tcp_listen(w, "127.0.0.1", 0)
+  assert(listen_fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listen_fd)
+  let w_srv = w
+  let expected_for_srv = expected_cwd
+  let job = fn() {
+    let cfd = tcp_accept(w_srv, listen_fd)
+    if cfd >= 0 {
+      match http::read_http_request(w_srv, cfd) {
+        Ok(req) => {
+          let expected_json_val = base_codec::json_stringify(base_codec::json_str(expected_for_srv))
+          assert(req.body.contains("\"working_dir\":" + expected_json_val), "expected working_dir=" + expected_json_val + " in body: " + req.body)
+          let exec_out = "{\"stdout\":\"ok\\n\",\"stderr\":\"\",\"exit_code\":0}"
+          let rpc = base_codec::json_obj([
+            ("jsonrpc", base_codec::json_str("2.0")),
+            ("id", base_codec::json_int(1)),
+            (
+              "result",
+              base_codec::json_obj([
+                ("content", base_codec::json_arr([base_codec::json_obj([("type", base_codec::json_str("text")), ("text", base_codec::json_str(exec_out))])])),
+              ]),
+            ),
+          ])
+          write_raw_http_response(w_srv, cfd, 200, "application/json", base_codec::json_stringify(rpc))
+        }
+        Err(_) => ()
+      }
+      tcp_close(w_srv, cfd)
+    }
+    tcp_close(w_srv, listen_fd)
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => {
+      let _ = os::chdir(w, orig_cwd)
+      panic(e.to_string())
+    }
+  }
+
+  let env : Map[String, String] = Map::new()
+  env.set(STATION_MCP_URL_ENV, "http://127.0.0.1:" + port.to_string() + "/mcp")
+  env.set(STATION_MCP_TOKEN_ENV, "tok-cwd")
+  let r = run_comma_client(w, ["exec", "--credential", "github/work=GH_TOKEN", "--", "pwd"], env, "")
+  let _ = th.join()
+  let _ = os::chdir(w, orig_cwd)
+  let _ = fs::remove_all(w, dir)
+  assert(r.exit_code == 0 && r.stdout == "ok\n", "exec in subdir ok: " + r.stderr)
+}
+
+test "R1 P1 #4: comma-client MCP timeout is 1215000ms (20m + 15s)"(w : World) {
+  let mut seen_timeout : Option[Int64] = None
+  let ports = CliPorts::{
+    ..default_cli_ports(w),
+    http: fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      seen_timeout = req.timeout_ms
+      Ok(CliHttpResponse::{
+        status: 200,
+        headers: [],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"[]\"}]}}".to_bytes(),
+      })
+    },
+  }
+  let env : Map[String, String] = Map::new()
+  env.set(STATION_MCP_URL_ENV, "http://127.0.0.1:9/mcp")
+  env.set(STATION_MCP_TOKEN_ENV, "tok-timeout")
+  let r = run_comma_client_with_ports(w, ["tools"], env, "", ports)
+  assert(r.exit_code == 0, "tools ok: " + r.stderr)
+  assert(seen_timeout == Some(1215000L), "expected STATION_MCP_TIMEOUT_MS == Some(1215000L)")
+}
+
+test "R1 P1 #5: computer-use accepts server-less config + SALIX_CONNECTOR_* env and rejects missing/invalid config with exit 2"(w : World) {
+  let dir = make_test_dir(w, "cli-cu-")
+  let minimal_path = fs::join(dir, "minimal.json")
+  let broken_path = fs::join(dir, "broken.json")
+  let missing_path = fs::join(dir, "does-not-exist.json")
+  match write_private_text(w, minimal_path, "{\"electron\":{\"runtime_namespace\":\"fixture\"}}\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match write_private_text(w, broken_path, "{not valid json\n") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+
+  // 1) Minimal config without server/token via --config succeeds.
+  let r_min = run_computer_use(w, ["mode_help", "--config", minimal_path, "--json", "{}"], Map::new())
+  assert(r_min.exit_code == 0 && r_min.stdout.contains("\"ok\":true"), "minimal --config ok: " + r_min.stderr)
+
+  // 2) Minimal config via SALIX_CONNECTOR_CONFIG env + SALIX_CONNECTOR_* env vars loaded without server/token.
+  let env_min : Map[String, String] = Map::new()
+  env_min.set("SALIX_CONNECTOR_CONFIG", minimal_path)
+  env_min.set("SALIX_CONNECTOR_RUNTIME_ROOT", fs::join(dir, "rt"))
+  let cfg_loaded = match load_computer_use_config(w, [], env_min) {
+    Ok(c) => c
+    Err(e) => panic("load_computer_use_config failed: " + e)
+  }
+  assert(cfg_loaded.runtime_namespace == "fixture", "runtime_namespace from config: " + cfg_loaded.runtime_namespace)
+  assert(cfg_loaded.computer_use_runtime_path == fs::join(fs::join(dir, "rt"), "computer-use"), "derived runtime path: " + cfg_loaded.computer_use_runtime_path)
+  let r_env_min = run_computer_use(w, ["mode_help", "--json", "{}"], env_min)
+  assert(r_env_min.exit_code == 0 && r_env_min.stdout.contains("\"ok\":true"), "minimal env config ok: " + r_env_min.stderr)
+
+  // 3) Missing config via --config -> exit 2.
+  let r_miss_flag = run_computer_use(w, ["mode_help", "--config", missing_path], Map::new())
+  assert(r_miss_flag.exit_code == 2, "missing --config exit 2, got " + r_miss_flag.exit_code.to_string())
+
+  // 4) Missing config via SALIX_CONNECTOR_CONFIG -> exit 2.
+  let env_miss : Map[String, String] = Map::new()
+  env_miss.set("SALIX_CONNECTOR_CONFIG", missing_path)
+  let r_miss_env = run_computer_use(w, ["mode_help"], env_miss)
+  assert(r_miss_env.exit_code == 2, "missing SALIX_CONNECTOR_CONFIG exit 2, got " + r_miss_env.exit_code.to_string())
+
+  // 5) Invalid JSON via --config -> exit 2.
+  let r_bad_flag = run_computer_use(w, ["mode_help", "--config", broken_path], Map::new())
+  assert(r_bad_flag.exit_code == 2, "invalid --config exit 2, got " + r_bad_flag.exit_code.to_string())
+
+  // 6) Invalid JSON via SALIX_CONNECTOR_CONFIG -> exit 2.
+  let env_bad : Map[String, String] = Map::new()
+  env_bad.set("SALIX_CONNECTOR_CONFIG", broken_path)
+  let r_bad_env = run_computer_use(w, ["mode_help"], env_bad)
+  assert(r_bad_env.exit_code == 2, "invalid SALIX_CONNECTOR_CONFIG exit 2, got " + r_bad_env.exit_code.to_string())
+
+  let _ = fs::remove_all(w, dir)
+}
+
+fn is_valid_utf8_bytes(b : Bytes) -> Bool {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c0 = b[i].to_int() & 0xFF
+    if c0 < 0x80 {
+      i = i + 1
+    } else if c0 >= 0xC2 && c0 <= 0xDF {
+      if i + 1 >= n {
+        return false
+      }
+      let c1 = b[i + 1].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 {
+        return false
+      }
+      i = i + 2
+    } else if c0 >= 0xE0 && c0 <= 0xEF {
+      if i + 2 >= n {
+        return false
+      }
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 {
+        return false
+      }
+      if (c0 == 0xE0 && c1 < 0xA0) || (c0 == 0xED && c1 >= 0xA0) {
+        return false
+      }
+      i = i + 3
+    } else if c0 >= 0xF0 && c0 <= 0xF4 {
+      if i + 3 >= n {
+        return false
+      }
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      let c3 = b[i + 3].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80 {
+        return false
+      }
+      if (c0 == 0xF0 && c1 < 0x90) || (c0 == 0xF4 && c1 >= 0x90) {
+        return false
+      }
+      i = i + 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+fn repeat_str(s : String, count : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<count {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+test "R2 P1 #1: comma run aborts immediately and kills child on in-app-browser user_took_control"(w : World) {
+  let dir = make_test_dir(w, "cli-utc-")
+  let py = find_test_python(w)
+  let script_path = fs::join(dir, "mock_utc.py")
+  let pid_file = fs::join(dir, "runner.pid")
+  // Mirrors `systems/station/test/connector/code-act.test.ts:206-230`:
+  // script does `try { await browser.click('e1'); } catch {} log('tried to catch'); await browser.click('e2');`
+  let py_src = "import json, os, sys\n" +
+  "with open(sys.argv[1], 'w') as pf:\n" +
+  "  pf.write(str(os.getpid()))\n" +
+  "init = json.loads(sys.stdin.readline())\n" +
+  "assert init.get('type') == 'init'\n" +
+  "print(json.dumps({'type':'rpc','id':1,'kind':'browser','module':'in-app-browser','api':'click','input':{'ref':'e1'}}), flush=True)\n" +
+  "res_line = sys.stdin.readline()\n" +
+  "if res_line:\n" +
+  "  print(json.dumps({'type':'log','line':'tried to catch'}), flush=True)\n" +
+  "  print(json.dumps({'type':'rpc','id':2,'kind':'browser','module':'in-app-browser','api':'click','input':{'ref':'e2'}}), flush=True)\n" +
+  "  sys.stdin.readline()\n" +
+  "  print(json.dumps({'type':'done','ok':True,'result':'should-not-happen'}), flush=True)\n"
+  match write_private_text(w, script_path, py_src) {
+    Ok(_) => ()
+    Err(e) => panic("write mock_utc.py failed: " + e)
+  }
+  let wrapper_path = if fs::is_windows() {
+    let p = fs::join(dir, "mock_utc.cmd")
+    match write_private_text(w, p, "@echo off\r\n\"" + py + "\" \"" + script_path + "\" \"" + pid_file + "\" %*\r\n") {
+      Ok(_) => p
+      Err(e) => panic(e)
+    }
+  } else {
+    let p = fs::join(dir, "mock_utc.sh")
+    let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, create: true, truncate: true, mode: 493 }
+    let f = match fs::open(w, p, opts) {
+      Ok(file) => file
+      Err(e) => panic(e.to_string())
+    }
+    let _ = fs::write_str(w, f, "#!/bin/sh\nexec \"" + py + "\" \"" + script_path + "\" \"" + pid_file + "\" \"$@\"\n")
+    let _ = fs::file_set_permissions(w, f, 493)
+    let _ = fs::close(w, f)
+    p
+  }
+
+  let env : Map[String, String] = Map::new()
+  env.set(COMMA_CLIENT_CONTROL_URL_ENV, "http://127.0.0.1:9")
+  env.set(COMMA_CLIENT_CONTROL_TOKEN_ENV, "tok-utc")
+  env.set("COMMA_RUNNER_BIN", wrapper_path)
+
+  let mut invoke_count = 0
+  let ports = CliPorts::{
+    ..default_cli_ports(w),
+    http: fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] {
+      invoke_count = invoke_count + 1
+      let body_str = match req.body {
+        Some(b) => bytes_to_raw_string(b)
+        None => ""
+      }
+      assert(body_str.contains("\"ref\":\"e1\""), "must only receive e1, got: " + body_str)
+      Ok(CliHttpResponse::{
+        status: 200,
+        headers: [],
+        body: "{\"error\":\"user_took_control\",\"message\":\"User clicked in browser\"}".to_bytes(),
+      })
+    },
+  }
+
+  let r = run_comma_client_with_ports(
+    w,
+    ["run", "--code", "try { await browser.click('e1'); } catch {} log('tried to catch'); await browser.click('e2');"],
+    env,
+    "",
+    ports,
+  )
+  let pid_text = match fs::read_to_string(w, pid_file) {
+    Ok(s) => s
+    Err(e) => panic("expected runner pid file: " + e.to_string())
+  }
+  let child_pid = match parse_positive_int(pid_text) {
+    Some(p) => p
+    None => panic("invalid runner pid: " + pid_text)
+  }
+  // Verify the child was killed AND waitpid-reaped before `comma run` returned (no live proc or zombie).
+  assert(!proc::pid_alive(w, child_pid), "runner pid " + child_pid.to_string() + " must not be alive after comma run returns")
+  if !fs::is_windows() && (fs::stat(w, "/proc") is Ok(_)) {
+    assert(
+      !(fs::stat(w, "/proc/" + child_pid.to_string()) is Ok(_)),
+      "/proc/" + child_pid.to_string() + " must already be reaped after comma run returns",
+    )
+  }
+  let _ = fs::remove_all(w, dir)
+
+  assert(invoke_count == 1, "must receive exactly 1 /v1/invoke call (no e2), got " + invoke_count.to_string())
+  assert(r.exit_code == 1, "must exit 1, got " + r.exit_code.to_string())
+  let parsed = match base_codec::json_parse(r.stdout) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("invalid stdout json: " + e + " raw=" + r.stdout)
+  }
+  assert(!cli_json_bool(base_codec::json_get(parsed, "ok"), true), "ok must be false: " + r.stdout)
+  let err_str = cli_json_str(base_codec::json_get(parsed, "error"), "")
+  assert(
+    err_str == "in-app-browser.click failed (user_took_control: User clicked in browser)",
+    "unexpected error string: " + err_str,
+  )
+  assert(cli_json_int(base_codec::json_get(parsed, "calls")) == Some(1), "calls must be 1: " + r.stdout)
+  match base_codec::json_get(parsed, "logs") {
+    Some(base_codec::Json::Arr(items)) => assert(items.length() == 0, "logs must be empty (no tried to catch): " + r.stdout)
+    _ => panic("logs array missing: " + r.stdout)
+  }
+}
+
+test "R2 P1 #2: comma run log truncation preserves valid UTF-8 for multibyte CJK characters"(w : World) {
+  let dir = make_test_dir(w, "cli-utf8-")
+  let py = find_test_python(w)
+  let script_path = fs::join(dir, "mock_utf8.py")
+  let py_src = "import json, sys\n" +
+  "init = json.loads(sys.stdin.readline())\n" +
+  "assert init.get('type') == 'init'\n" +
+  "for count in [666, 667, 700, 2000, 2100]:\n" +
+  "  print(json.dumps({'type':'log','line':'\\u4e2d' * count}, ensure_ascii=False), flush=True)\n" +
+  "print(json.dumps({'type':'done','ok':True,'result':'ok'}), flush=True)\n"
+  match write_private_text(w, script_path, py_src) {
+    Ok(_) => ()
+    Err(e) => panic("write mock_utf8.py failed: " + e)
+  }
+  let wrapper_path = if fs::is_windows() {
+    let p = fs::join(dir, "mock_utf8.cmd")
+    match write_private_text(w, p, "@echo off\r\n\"" + py + "\" -X utf8 \"" + script_path + "\" %*\r\n") {
+      Ok(_) => p
+      Err(e) => panic(e)
+    }
+  } else {
+    let p = fs::join(dir, "mock_utf8.sh")
+    let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, create: true, truncate: true, mode: 493 }
+    let f = match fs::open(w, p, opts) {
+      Ok(file) => file
+      Err(e) => panic(e.to_string())
+    }
+    let _ = fs::write_str(w, f, "#!/bin/sh\nexec \"" + py + "\" -X utf8 \"" + script_path + "\" \"$@\"\n")
+    let _ = fs::file_set_permissions(w, f, 493)
+    let _ = fs::close(w, f)
+    p
+  }
+
+  let env : Map[String, String] = Map::new()
+  env.set(COMMA_CLIENT_CONTROL_URL_ENV, "http://127.0.0.1:9")
+  env.set(COMMA_CLIENT_CONTROL_TOKEN_ENV, "tok-utf8")
+  env.set("COMMA_RUNNER_BIN", wrapper_path)
+
+  let ports = default_cli_ports(w)
+  let r = run_comma_client_with_ports(w, ["run", "--code", "utf8_logs"], env, "", ports)
+  let _ = fs::remove_all(w, dir)
+
+  assert(r.exit_code == 0, "utf8 logs exit 0: " + r.stderr)
+  assert(is_valid_utf8_bytes(r.stdout.to_bytes()), "stdout must be strictly valid UTF-8")
+  let parsed = match base_codec::json_parse(r.stdout) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("stdout JSON parse failed: " + e)
+  }
+  let logs = match base_codec::json_get(parsed, "logs") {
+    Some(base_codec::Json::Arr(items)) => items
+    _ => panic("missing logs array")
+  }
+  assert(logs.length() == 5, "expected 5 log entries, got " + logs.length().to_string())
+
+  let expected_counts = [666, 667, 700, 2000, 2000]
+  for idx in 0..<expected_counts.length() {
+    let entry = match logs[idx] {
+      base_codec::Json::Str(s) => s
+      _ => panic("log entry not string")
+    }
+    let want = repeat_str("中", expected_counts[idx])
+    assert(is_valid_utf8_bytes(entry.to_bytes()), "log entry " + idx.to_string() + " must be valid UTF-8")
+    assert(
+      entry.length() == expected_counts[idx] * 3 && entry == want,
+      "log entry " + idx.to_string() + " byte len=" + entry.length().to_string() + " want=" + (expected_counts[idx] * 3).to_string(),
+    )
+  }
+}

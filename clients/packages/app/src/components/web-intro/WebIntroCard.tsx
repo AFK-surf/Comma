@@ -17,6 +17,8 @@ import { commaDesktopDownloadUrl } from "../DesktopAppPrompt";
 import { OnboardingSwap } from "../onboarding/OnboardingCard";
 import { commaSidebarRailWidth } from "../shellGeometry";
 import { openNativePlatformExternalUrl } from "../../nativePlatformActions";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
+import { useWebIntroHeld } from "./holdWebIntro";
 import { WebIntroMotion, layerPosition, type WebIntroScene } from "./WebIntroMotion";
 
 type Messages = ReturnType<typeof useCommaMessages>;
@@ -71,6 +73,9 @@ export function WebIntroCard({ userId }: { userId: string }) {
   const [closed, setClosed] = useState(false);
   // Closed, and still playing its exit.
   const [leaving, setLeaving] = useState(false);
+  // Something is being done where it lies: it steps aside for that long.
+  const away = useWebIntroHeld() || leaving;
+  const homeSpaces = useHomeSpacesEnabled();
   const cardRef = useRef<HTMLElement | null>(null);
   // Where focus was before it entered the card; closing returns it there.
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -144,17 +149,21 @@ export function WebIntroCard({ userId }: { userId: string }) {
 
   return (
     <aside
-      aria-hidden={leaving || undefined}
+      aria-hidden={away || undefined}
       aria-label={m.web_intro_label()}
       className={cx(
-        "fixed bottom-3xl z-40",
+        "fixed z-40",
+        // Clear of the bar at the foot of Home's left side, where there is one.
+        homeSpaces
+          ? "bottom-[calc(var(--shell-footer-height)+var(--spacing-md))]"
+          : "bottom-3xl",
         "left-[calc(var(--comma-web-intro-rail-width)+var(--spacing-2xl))] max-w-[calc(100vw-var(--comma-web-intro-rail-width)-var(--spacing-2xl)*2)]",
         "flex w-[var(--container-xxs)] flex-col gap-lg",
         "comma-web-intro-card rounded-2xl bg-popup-secondary p-md"
       )}
-      data-leaving={leaving || undefined}
+      data-leaving={away || undefined}
       data-testid="web-intro-card"
-      inert={leaving || undefined}
+      inert={away || undefined}
       ref={attachCard}
       style={
         {

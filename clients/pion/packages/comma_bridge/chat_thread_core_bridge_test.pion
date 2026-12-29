@@ -112,7 +112,7 @@ test "reply joins: a send not yet taken joins by the message it replies to, the 
   let rows = ctb_rows(["{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"user-lin\",\"content\":[{\"type\":\"text\",\"text\":\"Go\"}]}"])
   rows.push(comma_core::ChatRow::Outgoing(comma_core::PendingSend::{ client_request_id: "crid-1", text: "a reply", status: comma_core::SendStatus::Sending, created_at: 0L, message_type: None }))
   rows.push(comma_core::ChatRow::Outgoing(comma_core::PendingSend::{ client_request_id: "crid-2", text: "a plain send", status: comma_core::SendStatus::Sending, created_at: 0L, message_type: None }))
-  rows.push(comma_core::ChatRow::Draft(comma_protocol::AssistantDraft::{ conversation_id: "c", draft_id: "d1", response_key: "r1", revision: None, source_message_ids: ["m1", "crid-1"], status: comma_protocol::DraftStatus::Streaming, text: "streaming" }))
+  rows.push(comma_core::ChatRow::Draft(comma_protocol::AssistantDraft::{ conversation_id: "c", draft_id: "d1", response_key: "r1", revision: None, source_message_ids: ["m1", "crid-1"], status: comma_protocol::DraftStatus::Streaming, text: "streaming", ui_json: None }))
   let joins = chat_reply_joins_of(rows, fn(crid : String) -> Option[String] { if crid == "crid-1" { Some("m1") } else { None } })
   debug_assert(joins == [
     comma_app_state::ReplyLink::{ message: "crid-1", reply_to: "m1", thread_root: "" },
@@ -221,4 +221,39 @@ test "P-419 R3: question_answer preview targeting Q != reply_to P != thread_root
   let previews = chat_reply_previews_of_view(v)
   debug_assert(previews.length() == 1, "expected 1 matching question_answer preview, got \{previews.length()}")
   debug_assert(previews[0].0 == "u-qa" && previews[0].1.message_id == "q9" && previews[0].1.text == "Ship release?", "u-qa keeps preview for q9 even when reply_to=p1 and thread_root=r0")
+}
+
+test "R2 P1-A: chat_replies_of_view keeps thread_root empty when server omits thread_root_message_id" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"u1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u-1\",\"content\":[{\"type\":\"text\",\"text\":\"start\"}]}",
+    "{\"message_id\":\"w1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"reply_to_message_id\":\"u1\",\"content\":[{\"type\":\"text\",\"text\":\"step 1\"}]}",
+    "{\"message_id\":\"w2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"reply_to_message_id\":\"w1\",\"content\":[{\"type\":\"text\",\"text\":\"step 2\"}]}",
+    "{\"message_id\":\"u2\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u-1\",\"reply_to_message_id\":\"u1\",\"content\":[{\"type\":\"text\",\"text\":\"user reply\"}]}",
+    "{\"message_id\":\"r1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-r\",\"reply_to_message_id\":\"u1\",\"thread_root_message_id\":\"u1\",\"content\":[{\"type\":\"text\",\"text\":\"explicit root\"}]}",
+  ])
+  let v = comma_core::ChatView::{ hosted: false, conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let links = chat_replies_of_view(v)
+  debug_assert(links.length() == 4, "expected 4 reply links")
+  debug_assert(links[0] == comma_app_state::ReplyLink::{ message: "w1", reply_to: "u1", thread_root: "" }, "w1 thread_root stays empty")
+  debug_assert(links[1] == comma_app_state::ReplyLink::{ message: "w2", reply_to: "w1", thread_root: "" }, "w2 thread_root stays empty")
+  debug_assert(links[2] == comma_app_state::ReplyLink::{ message: "u2", reply_to: "u1", thread_root: "" }, "u2 thread_root stays empty")
+  debug_assert(links[3] == comma_app_state::ReplyLink::{ message: "r1", reply_to: "u1", thread_root: "u1" }, "r1 keeps explicit server thread_root")
+}
+
+test "R2 P1-B: chat_reply_joins_of skips unthreaded streaming draft unless collab or parent is threaded" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"u1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u-1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}",
+    "{\"message_id\":\"a1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"text\",\"text\":\"first bubble\"}]}",
+  ])
+  rows.push(comma_core::ChatRow::Draft(comma_protocol::AssistantDraft::{ conversation_id: "t1", draft_id: "d1", response_key: "rk1", revision: None, source_message_ids: ["u1"], status: comma_protocol::DraftStatus::Streaming, text: "second bubble", ui_json: None }))
+  let non_collab = chat_reply_joins_of(rows, fn(_crid : String) -> Option[String] { None }, collab=false)
+  debug_assert(non_collab.length() == 0, "unthreaded non-collab draft must not join source_message_ids")
+  let collab_joins = chat_reply_joins_of(rows, fn(_crid : String) -> Option[String] { None }, collab=true)
+  debug_assert(collab_joins == [comma_app_state::ReplyLink::{ message: "draft:d1", reply_to: "u1", thread_root: "" }], "collab draft still joins")
+  let direct_rows = ctb_rows([
+    "{\"message_id\":\"u1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u-1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}",
+  ])
+  direct_rows.push(comma_core::ChatRow::Draft(comma_protocol::AssistantDraft::{ conversation_id: "t1", draft_id: "d1", response_key: "rk1", revision: None, source_message_ids: ["u1"], status: comma_protocol::DraftStatus::Streaming, text: "first bubble", ui_json: None }))
+  let direct_joins = chat_reply_joins_of(direct_rows, fn(_crid : String) -> Option[String] { None }, collab=false)
+  debug_assert(direct_joins == [comma_app_state::ReplyLink::{ message: "draft:d1", reply_to: "u1", thread_root: "" }], "direct reply draft after user message keeps streaming reply join")
 }

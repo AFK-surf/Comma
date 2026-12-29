@@ -88,10 +88,17 @@ pub let TRAY_CHAT_ICON_GLYPH_INSET : Double = 2.05
 pub let TRAY_CHAT_ICON_DISC_SHARE : Double = 0.8
 
 ///|
-/// Home-size box side of the flying `product_mark_node` in logical points (`36 / 0.8 = 45 pt`): `ui_svg::svg_node`
-/// rasterizes small SVGs at their resting layout size and locks that texture during `View::scale` animations, so the
-/// mark is laid out at its 36 pt home disc size (90×90 px @ 2x) and scaled down to `TRAY_CHAT_ICON_GLYPH_SIZE` at rest.
-pub let TRAY_CHAT_MARK_BOX_SIZE : Double = TRAY_CHAT_AVATAR_SIZE / TRAY_CHAT_ICON_DISC_SHARE
+/// Box side of the Comma logo inside the 36 pt avatar container and of the single flying `product_mark_node`
+/// (`comma_tokens::space_3xl`): `ui_svg::svg_node` rasterizes small SVGs once at their laid-out size and locks that
+/// texture during `View::scale` animations. Because home (`TRAY_CHAT_LOGO_DISC`) is the largest runtime state, laying
+/// out at this box draws 1:1 at home and downscale-only everywhere else.
+pub let TRAY_CHAT_MARK_BOX_SIZE : Double = comma_tokens::space_3xl
+
+///|
+/// Disc diameter in logical points of the Comma logo inside the 36 pt avatar container: the disc of
+/// `product_mark_node` in a `TRAY_CHAT_MARK_BOX_SIZE` box (`TRAY_CHAT_MARK_BOX_SIZE * TRAY_CHAT_ICON_DISC_SHARE`),
+/// chosen as a product design size rather than measured from a reference recording.
+pub let TRAY_CHAT_LOGO_DISC : Double = TRAY_CHAT_MARK_BOX_SIZE * TRAY_CHAT_ICON_DISC_SHARE
 
 ///|
 /// Resting horizontal centre of the logo mark in the panel header: stays at `rest_cx` (vertical flight, zero x drift)
@@ -263,8 +270,8 @@ pub let TRAY_CALL_COMPOSER_STIFFNESS : Double = 322.0
 pub let TRAY_CALL_MINI_H : Double = comma_ui::tw(5.5)
 
 ///|
-/// Menu bar call capsule face diameter in logical points (17.6 pt so the product-mark box `17.6 / 0.8 = 22.0 pt` = 44 px @2x).
-pub let TRAY_CALL_MINI_FACE : Double = 17.6
+/// Menu bar call capsule face diameter in logical points (reference: ≈17.5 pt).
+pub let TRAY_CALL_MINI_FACE : Double = 17.5
 
 ///|
 pub let TRAY_CALL_MINI_GAP : Double = comma_ui::tw(1.25)
@@ -378,8 +385,8 @@ pub fn tray_chat_shell_alpha(scale : Double) -> Double {
 
 ///|
 /// Ink colour of the single flying Comma logo mark: `menu_ink` for `p <= 0.15`, `primary` for `p >= 0.45`, linear
-/// between the two, then mixed by `cp` towards `white` when entering the black voice-call capsule.
-pub fn tray_chat_mark_ink(p : Double, cp : Double, menu_ink : Int64, primary : Int64, white : Int64) -> Int64 {
+/// between the two, then mixed by `cp` towards `primary` (in a call the logo sits on the solid round avatar disc).
+pub fn tray_chat_mark_ink(p : Double, cp : Double, menu_ink : Int64, primary : Int64) -> Int64 {
   let base = if p <= TRAY_CHAT_CROSSFADE_START {
     menu_ink
   } else if p >= TRAY_CHAT_CROSSFADE_END {
@@ -392,9 +399,28 @@ pub fn tray_chat_mark_ink(p : Double, cp : Double, menu_ink : Int64, primary : I
   if c <= 0.0 {
     base
   } else if c >= 1.0 {
-    white
+    primary
   } else {
-    comma_ui::mix(white, c, base)
+    comma_ui::mix(primary, c, base)
+  }
+}
+
+///|
+/// Disc diameter in logical points of the single flying Comma logo mark (`TRAY_CHAT_ICON_GLYPH_SIZE ->
+/// TRAY_CHAT_LOGO_DISC` in chat, `TRAY_CHAT_LOGO_DISC * shell_s` in call).
+pub fn tray_chat_mark_disc(p : Double, cp : Double, shell_s : Double) -> Double {
+  tray_lerp(tray_lerp(TRAY_CHAT_ICON_GLYPH_SIZE, TRAY_CHAT_LOGO_DISC, p), TRAY_CHAT_LOGO_DISC * shell_s, cp)
+}
+
+///|
+/// Crossfade alpha for the flying Router avatar container given flight progress `p` (`0` = icon, `1` = avatar).
+pub fn tray_chat_avatar_alpha(p : Double) -> Double {
+  if p <= TRAY_CHAT_CROSSFADE_START {
+    0.0
+  } else if p >= TRAY_CHAT_CROSSFADE_END {
+    1.0
+  } else {
+    (p - TRAY_CHAT_CROSSFADE_START) / (TRAY_CHAT_CROSSFADE_END - TRAY_CHAT_CROSSFADE_START)
   }
 }
 
@@ -877,7 +903,7 @@ fn tray_chat_column(
     Some(c) => c
     None => return
   }
-  video_surface.provide_is(col, VideoSurface::{ active: open, return_to_surface: None })
+  player_surface.provide_is(col, PlayerSurface::{ active: open, return_to_surface: fn() { None } })
   chat_narrow.provide_by(col, fn() { true })
   let messages = fn() { m.chat.get() }
   let ts = thread_scroll()
@@ -960,9 +986,9 @@ pub fn tray_chat_tree(
   placement : () -> TrayChatPlacement,
   focused : () -> Bool,
   callbacks : TrayChatCallbacks,
-  call_failed? : () -> Int,
 ) -> Unit {
   let init_t0 = hostapi::now()
+  m.tray_chat_mounted(true)
   let layer = own_layer(root, None)
   let f = Frame::{ layer, model: m }
   let is_mac = m.platform == comma_app_state::Platform::MacOS
@@ -1021,18 +1047,23 @@ pub fn tray_chat_tree(
   let reveal_takers = signals::ref_new(0)
   let reveal_done = signals::ref_new(0)
   let pending_sends : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let record_pending_send = fn(key : String, words : String) {
+    let next = signals::untracked(fn() { pending_sends.get() }).copy()
+    next.push((key, words))
+    pending_sends.set(next)
+  }
   root.reacts(fn() { (m.ui.workspace_gen.get(), m.account.get().email, m.route.get() == comma_app_state::Route::Login) }, fn(_now) {
     draft_field.set("")
     pending_sends.set([])
   }, at_start=false)
   root.reacts(fn() {
     let entries = pending_sends.get()
-    let out : Array[(String, Option[(Int, String)])] = []
+    let out : Array[(String, Option[(Int, String)], Bool)] = []
     for entry in entries {
-      out.push((entry.0, m.direct_send_state(entry.0)))
+      out.push((entry.0, m.direct_send_state(entry.0), m.direct_send_made_nothing(entry.0)))
     }
     out
-  }, fn(now : Array[(String, Option[(Int, String)])]) {
+  }, fn(now : Array[(String, Option[(Int, String)], Bool)]) {
     if now.length() == 0 {
       return
     }
@@ -1044,18 +1075,18 @@ pub fn tray_chat_tree(
       for item in now {
         if item.0 == entry.0 {
           match item.1 {
-            Some((2, reason)) => {
+            Some((0, _)) => ()
+            Some((2, _)) if item.2 => {
               resolved = true
               changed = true
-              if (reason == "refused" || reason == "busy" || reason == "signed_out") && draft_field.text() == "" {
+              if draft_field.text() == "" {
                 draft_field.set(entry.1)
               }
             }
-            Some((1, _)) => {
+            _ => {
               resolved = true
               changed = true
             }
-            _ => ()
           }
           break
         }
@@ -1156,16 +1187,17 @@ pub fn tray_chat_tree(
   let call0 = signals::untracked(fn() { call_said().active })
   let col_on = signals::signal(init_open && !call0)
   let call_on = signals::signal(call0)          // the panel shows the call (follows the model, set in one reaction)
-  // Optional call-end-failure counter (wired to the host's call state in PR-D; omitted = no subscription).
-  match call_failed {
-    Some(cf) =>
-      root.reacts(cf, fn(n : Int) {
-        if n > 0 {
-          handoff_to_main()
-        }
-      }, at_start=false)
-    None => ()
-  }
+  // (what the bridge says of a call's end as a failure is a toast in the main window; the panel shows no toasts
+  // and hands over to that window as `end_failed` grows)
+  root.reacts(fn() { m.more.desktop_call.get().end_failed }, fn(n : Int) {
+    if n > 0 {
+      handoff_to_main()
+    }
+  }, at_start=false)
+  // While the panel is open, expanded and the key window, Router Chat is in front of the person so replies count as read.
+  root.reacts(fn() { open() && expanded.get() && focused() }, fn(front : Bool) {
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TrayChatFront(front)))
+  })
   let call_glass = signals::signal(false)       // T8: the capsule stands over its glass and the composer
   let call_from_h = signals::signal(0.0)        // the chat panel's height as the call started
   let call_e = comma_ui::Eased::new(if call0 { 1.0 } else { 0.0 })      // 0 the chat panel, 1 the capsule's outline
@@ -1328,6 +1360,8 @@ pub fn tray_chat_tree(
   let _ = root.owns(fn() {
     cancel_timers()
     ui::remove_before_frame(hit_hook)
+    m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TrayChatFront(false)))
+    m.tray_chat_mounted(false)
   })
 
   // Keep hit rects synced with compact composer height / expanded / call state / placement changes while open.
@@ -1537,7 +1571,14 @@ pub fn tray_chat_tree(
             voice_on: fn() { !call_active_memo() },
             cancel_dictation: fn() { cancel_dictation_rev.get() },
             chip: fn(thread : String, s : comma_app_state::ChatSuggestion) {
-              m.act(comma_app_state::AppAction::ChooseSuggestionDirect(thread, s.id, next_tray_direct_key()))
+              match m.suggestion_prompt(thread, s.id) {
+                Some(prompt) => {
+                  let key = next_tray_direct_key()
+                  m.act(comma_app_state::AppAction::ChooseSuggestionDirect(thread, s.id, key))
+                  record_pending_send(key, prompt)
+                }
+                None => m.act(comma_app_state::AppAction::ChooseSuggestionDirect(thread, s.id, ""))
+              }
             },
             reveal_takers: reveal_takers,
             reveal_done: reveal_done,
@@ -1552,11 +1593,7 @@ pub fn tray_chat_tree(
               draft_field,
               open,
               fn() { open() && focused() && (!call_on.get() || call_glass.get()) },
-              fn(key : String, words : String) {
-                let next = signals::untracked(fn() { pending_sends.get() }).copy()
-                next.push((key, words))
-                pending_sends.set(next)
-              },
+              record_pending_send,
             )
           })
           // A press, a key or the wheel in the panel reads Router Chat's newest reply as in Home's column, while the
@@ -1977,7 +2014,10 @@ pub fn tray_chat_tree(
     })
   })
 
-  // Layer 2: Unscaled, unclipped flight layer (`^` chevron + single flying Router logo mark + name pill).
+  // Layer 2: Unscaled, unclipped flight layer (2a `^` chevron -> 2b avatar container -> 2c name pill -> 2d single
+  // flying logo mark). System glass pieces punch destination-out holes that erase earlier canvas paint, so 2d paints
+  // last after all holes (no hard clipping during flight), while 2b paints before 2c so the later-painted name pill
+  // glass piece sits 4 pt over the container's bottom edge.
   let _ = root.box(fn(flight : view::View) -> Unit {
     flight_ref.v = Some(flight)
     let _ = flight
@@ -2004,9 +2044,9 @@ pub fn tray_chat_tree(
     let flight_side = fn() -> Double {
       tray_lerp(TRAY_CHAT_ICON_GLYPH_SIZE, TRAY_CHAT_AVATAR_SIZE, flight_p())
     }
-    // Where the canvas mark's box is laid out: the whole device pixel nearest its place at rest (home box size
-    // `TRAY_CHAT_MARK_BOX_SIZE` so `ui_svg` rasterizes at full 36 pt disc resolution and scales down cleanly). What
-    // is left of that place, and the flight, are drawn off it exactly.
+    // Where the canvas mark's box is laid out: the whole device pixel nearest its place at rest (laid-out box size
+    // `TRAY_CHAT_MARK_BOX_SIZE`, so `ui_svg` rasterizes once, draws 1:1 at home, and only downscales elsewhere).
+    // What is left of that place, and the flight, are drawn off it exactly.
     let icon_laid = fn() -> (Double, Double) {
       let p = placement()
       let s = if flight.pixel_scale() > 0.0 { flight.pixel_scale() } else { 1.0 }
@@ -2072,43 +2112,106 @@ pub fn tray_chat_tree(
       let _ = comma_ui::icon_node(chev, ic("ChevronTopSmallIcon"), TRAY_CHAT_CHEVRON_SIZE, menu_ink)
     })
 
-    // 2b. Single flying Comma logo mark (no container/glass piece; disc scales 14.9 -> 36 pt, rests at panel top or
-    // inside the black call capsule, painted before 2c so the name pill covers its bottom 4 pt).
-    let _ = flight.box(fn(mark : view::View) -> Unit {
-      let mark_ink = fn() -> Int64 {
-        let c = comma_ui::colors()
-        tray_chat_mark_ink(flight_p(), cp(), menu_ink(), c.text_primary, c.text_white)
-      }
-      let _ = mark
+    // 2b. Flying Router avatar container (36 pt glass/solid circle; scales 14.9 -> 36 and fades in over p ∈ [0.15, 0.45],
+    // painted before 2c so the name pill overlaps its bottom 4 pt; carries no logo of its own — 2d paints the single logo).
+    let _ = flight.box(fn(av : view::View) -> Unit {
+      let _ = av
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
-        .size(TRAY_CHAT_MARK_BOX_SIZE, TRAY_CHAT_MARK_BOX_SIZE)
+        .size(TRAY_CHAT_AVATAR_SIZE, TRAY_CHAT_AVATAR_SIZE)
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .lies_along(view::Live::Is(view::Lies::Middle))
         .points(view::Live::Is(false))
-        // Laid out where it rests and flown from there by an exact drawn offset: a small vector picture is put on
-        // whole device pixels wherever it is laid out, and one flown by its `offset` lands a pixel at a time.
-        .offset(view::Live::By(icon_laid))
-        .drawn_off(view::Live::By(fn() {
-          let (lx, ly) = icon_laid()
-          (av_cx() - TRAY_CHAT_MARK_BOX_SIZE * 0.5 - lx, av_cy() - TRAY_CHAT_MARK_BOX_SIZE * 0.5 - ly)
-        }), exact=true)
+        .offset(view::Live::By(fn() {
+          (av_cx() - TRAY_CHAT_AVATAR_SIZE * 0.5, av_cy() - TRAY_CHAT_AVATAR_SIZE * 0.5)
+        }))
         .scale(view::Live::By(fn() { av_side() / TRAY_CHAT_AVATAR_SIZE }), about=view::Pivot::At(0.5, 0.5))
-        .alpha(view::Live::By(fn() { tray_chat_mark_alpha(handoff_e.shown(flight), tray_chat_shell_alpha(shell_s()), cp()) }))
-      mark.switch_by(fn() { open() && router_typing(m) }, fn(slot : view::View, busy : Bool) -> Unit {
-        let _ = slot
-          .fill()
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .lies_along(view::Live::Is(view::Lies::Middle))
-        if busy {
-          let _ = comma_logo_animation_node(slot, TRAY_CHAT_AVATAR_SIZE, mark_ink)
-        } else {
-          let _ = comma_ui::product_mark_node(slot, side=TRAY_CHAT_MARK_BOX_SIZE, ink=mark_ink, label="")
-        }
-      })
+        .alpha(view::Live::By(fn() { tray_lerp(tray_chat_avatar_alpha(flight_p()), tray_chat_shell_alpha(shell_s()), cp()) }))
+      // (on the system's glass: a system glass piece when the host supports it — fading out by `cp` as the solid
+      // call-capsule ground, edge, and shadow fade in continuously by `cp` — or a film on the `lg` fallback path
+      // where glass cannot overlap the name capsule)
+      let av_on_bg = fn() -> Bool { is_mac && backdrop_on.get() }
+      let av_on_glass = fn() -> Bool { av_on_bg() && cp() < 0.999 }
+      let av_piece_mode = fn() -> Bool { comma_ui::backdrop_glass_pieces() && av_on_bg() }
+      comma_ui::face(
+        av,
+        fn() { TRAY_CHAT_AVATAR_SIZE * 0.5 },
+        fn() {
+          let c = comma_ui::colors()
+          let dark = comma_ui::is_dark()
+          let solid = if dark { c.bg_popup_secondary } else { c.bg_popup_primary }
+          if av_on_glass() {
+            if comma_ui::backdrop_glass_pieces() {
+              comma_ui::alpha(solid, tray_clamp01(cp()))
+            } else {
+              comma_ui::mix(solid, tray_clamp01(cp()), glass_film_ground(true, dark, solid, dense=tray_clamp01(expand_e.shown(av))))
+            }
+          } else {
+            solid
+          }
+        },
+        edge=fn() {
+          let g = fly_g()
+          if g <= 0.001 {
+            (0.0, 0L)
+          } else if av_piece_mode() {
+            let s = g * tray_clamp01(cp())
+            if s <= 0.001 {
+              (0.0, 0L)
+            } else {
+              (comma_tokens::border_width_default, comma_ui::alpha(comma_ui::colors().border_primary, s))
+            }
+          } else {
+            let (w, ink) = glass_film_edge(av_on_glass(), comma_ui::is_dark(), (comma_tokens::border_width_default, comma_ui::colors().border_primary))
+            (w, comma_ui::alpha(ink, g))
+          }
+        },
+        shadow=fn() {
+          let g = fly_g()
+          if g <= 0.001 {
+            []
+          } else if av_piece_mode() {
+            let s = g * tray_clamp01(cp())
+            if s <= 0.001 {
+              []
+            } else {
+              let base = comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm)
+              if s >= 0.999 {
+                base
+              } else {
+                let out : Array[comma_tokens::ShadowLayer] = []
+                for l in base {
+                  out.push(comma_tokens::ShadowLayer::{ ..l, color: comma_ui::alpha(l.color, s) })
+                }
+                out
+              }
+            }
+          } else {
+            let base = glass_film_shadow(av_on_glass(), comma_ui::is_dark(), comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm))
+            if g >= 0.999 {
+              base
+            } else {
+              let out : Array[comma_tokens::ShadowLayer] = []
+              for l in base {
+                out.push(comma_tokens::ShadowLayer::{ ..l, color: comma_ui::alpha(l.color, g) })
+              }
+              out
+            }
+          }
+        },
+      )
+      if comma_ui::backdrop_glass_pieces() {
+        comma_ui::backdrop_glass_capsule(
+          av,
+          av_on_bg,
+          radius=fn() { TRAY_CHAT_AVATAR_SIZE * 0.5 },
+          strength=fn() { 1.0 - tray_clamp01(cp()) },
+        )
+      }
     })
 
-    // 2c. Name pill riding with the mark (height 28, overlaps mark bottom by 4 pt; accessible expand/collapse button).
-    // Painted after 2b so the name pill (or its system glass piece hole) covers the bottom 4 pt of the logo.
+    // 2c. Name pill riding with the avatar container (height 28, overlaps container bottom by 4 pt; accessible
+    // expand/collapse button). At home the logo disc sits `14 - TRAY_CHAT_LOGO_DISC / 2` above the pill top and paints
+    // after it in 2d.
     let _ = flight.box(fn(pill_wrap : view::View) -> Unit {
       let pill_a = fn() -> Double {
         if call_on.get() {
@@ -2199,6 +2302,48 @@ pub fn tray_chat_tree(
       )
       let _ = pill_btn.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=pill_action_label(), expanded=expanded.get())) }))
       pill_ref.v = Some(pill_btn)
+    })
+
+    // 2d. Single flying Comma logo mark (painted last after all system glass destination-out holes so it is never
+    // erased during flight; disc scales `TRAY_CHAT_ICON_GLYPH_SIZE -> TRAY_CHAT_LOGO_DISC` in chat,
+    // `TRAY_CHAT_LOGO_DISC * shell_s` in call, and follows the container in fly_mode).
+    let _ = flight.box(fn(mark : view::View) -> Unit {
+      let mark_ink = fn() -> Int64 {
+        tray_chat_mark_ink(flight_p(), cp(), menu_ink(), comma_ui::colors().text_primary)
+      }
+      let mark_disc = fn() -> Double {
+        if fly_mode.get() {
+          TRAY_CHAT_LOGO_DISC * tray_call_fly_avatar(cap_box(), fly_sz()).2 / TRAY_CHAT_AVATAR_SIZE
+        } else {
+          tray_chat_mark_disc(flight_p(), cp(), shell_s())
+        }
+      }
+      let _ = mark
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .size(TRAY_CHAT_MARK_BOX_SIZE, TRAY_CHAT_MARK_BOX_SIZE)
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .points(view::Live::Is(false))
+        // Laid out where it rests and flown from there by an exact drawn offset: a small vector picture is put on
+        // whole device pixels wherever it is laid out, and one flown by its `offset` lands a pixel at a time.
+        .offset(view::Live::By(icon_laid))
+        .drawn_off(view::Live::By(fn() {
+          let (lx, ly) = icon_laid()
+          (av_cx() - TRAY_CHAT_MARK_BOX_SIZE * 0.5 - lx, av_cy() - TRAY_CHAT_MARK_BOX_SIZE * 0.5 - ly)
+        }), exact=true)
+        .scale(view::Live::By(fn() { mark_disc() / TRAY_CHAT_LOGO_DISC }), about=view::Pivot::At(0.5, 0.5))
+        .alpha(view::Live::By(fn() { tray_chat_mark_alpha(handoff_e.shown(flight), tray_chat_shell_alpha(shell_s()), cp()) }))
+      mark.switch_by(fn() { open() && router_typing(m) }, fn(slot : view::View, busy : Bool) -> Unit {
+        let _ = slot
+          .fill()
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+        if busy {
+          let _ = comma_logo_animation_node(slot, TRAY_CHAT_LOGO_DISC, mark_ink)
+        } else {
+          let _ = comma_ui::product_mark_node(slot, side=TRAY_CHAT_MARK_BOX_SIZE, ink=mark_ink, label="")
+        }
+      })
     })
   })
 
@@ -2573,13 +2718,11 @@ pub fn tray_chat_tree(
 }
 
 ///|
-/// The call as the menu bar says it: a black capsule, the white Router logo mark (disc `TRAY_CALL_MINI_FACE`) and
-/// `label` (the call's length; "" before it connects: the mark alone).
+/// The call as the menu bar says it: a black capsule, the Router's face and `label` (the call's length; "" before it
+/// connects: the face alone).
 pub fn tray_call_mini(parent : view::View, label : String) -> Unit {
   let pad = (TRAY_CALL_MINI_H - TRAY_CALL_MINI_FACE) * 0.5
   let (w, h) = tray_call_mini_size(label)
-  let mini_mark_box = TRAY_CALL_MINI_FACE / TRAY_CHAT_ICON_DISC_SHARE
-  let inset = (TRAY_CALL_MINI_FACE - mini_mark_box) * 0.5
   let _ = parent.box(fn(pill : view::View) -> Unit {
     let _ = pill
       .width(view::Live::Is(Some(w)))
@@ -2594,17 +2737,24 @@ pub fn tray_call_mini(parent : view::View, label : String) -> Unit {
         .width(view::Live::Is(Some(TRAY_CALL_MINI_FACE)))
         .height(view::Live::Is(Some(TRAY_CALL_MINI_FACE)))
         .shrink(view::Live::Is(0.0))
-      let _ = slot.box(fn(mark : view::View) -> Unit {
-        let _ = mark
+      let inset = (TRAY_CALL_MINI_FACE - TRAY_CHAT_AVATAR_SIZE) * 0.5
+      let _ = slot.box(fn(av : view::View) -> Unit {
+        let _ = av
           .over(view::Live::Is(true), edges=(Some(inset), Some(inset), None, None))
-          .width(view::Live::Is(Some(mini_mark_box)))
-          .height(view::Live::Is(Some(mini_mark_box)))
+          .width(view::Live::Is(Some(TRAY_CHAT_AVATAR_SIZE)))
+          .height(view::Live::Is(Some(TRAY_CHAT_AVATAR_SIZE)))
+          .radius(view::Live::Is(TRAY_CHAT_AVATAR_SIZE * 0.5))
+          .ground(view::Live::By(fn() {
+            let c = comma_ui::colors()
+            if comma_ui::is_dark() { c.bg_popup_secondary } else { c.bg_popup_primary }
+          }))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .lies_along(view::Live::Is(view::Lies::Middle))
+          .scale(view::Live::Is(TRAY_CALL_MINI_FACE / TRAY_CHAT_AVATAR_SIZE), about=view::Pivot::At(0.5, 0.5))
         let _ = comma_ui::product_mark_node(
-          mark,
-          side=mini_mark_box,
-          ink=fn() { comma_ui::colors().text_white },
+          av,
+          side=TRAY_CHAT_MARK_BOX_SIZE,
+          ink=fn() { comma_ui::colors().text_primary },
           label="",
         )
       })

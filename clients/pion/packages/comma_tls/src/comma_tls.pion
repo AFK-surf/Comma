@@ -49,6 +49,7 @@ extern "C" fn comma_local_ipc_write(h : Int, buf : Ptr, len : Int, timeout_ms : 
 extern "C" fn comma_local_ipc_read(h : Int, buf : Ptr, cap : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_local_ipc_close(h : Int) -> Unit
 extern "C" fn comma_local_ipc_listen(addr : Ptr) -> Int
+extern "C" fn comma_local_ipc_listen_private(addr : Ptr) -> Int
 extern "C" fn comma_local_ipc_accept(lh : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_local_ipc_listener_close(lh : Int) -> Unit
 extern "C" fn comma_local_ipc_serve_once_async(lh : Int, resp : Ptr, resp_len : Int, delay_ms : Int, out_req : Ptr, out_cap : Int, out_len : Ptr) -> Int
@@ -657,18 +658,47 @@ fn duplex_wrap_tls_impl(
   timeout_ms : Int,
   intr : Interrupt,
   waker : DuplexWaker,
+  deadline_us : Int64,
 ) -> Result[DuplexConn, String] {
+  if intr.fired() {
+    plain_close(w, fd, intr)
+    return Err("cancelled")
+  }
+  // The socket timeouts in Schannel and OpenSSL restart with every send/receive.
+  // One guard covers the whole blocking call, capped by the original dial deadline.
+  let budget = if timeout_ms > 0 { timeout_ms } else { 15000 }
+  let until = clock_monotonic_us() + budget.to_int64() * 1000L
+  let end = if deadline_us > 0L && deadline_us < until { deadline_us } else { until }
+  let left = (end - clock_monotonic_us() + 999L) / 1000L
+  if left <= 0L {
+    plain_close(w, fd, intr)
+    return Err("handshake_timeout")
+  }
+  let watchdog = SockDeadline::arm(fd, left.to_int())
+  if watchdog.handle == 0L {
+    plain_close(w, fd, intr)
+    return Err("handshake_watchdog_failed")
+  }
   let err_cap = 256
   let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
   unsafe { ptr_write_i32(err_buf, 0L, 0) }
-  let h = unsafe { comma_duplex_tls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, timeout_ms, err_buf, err_cap) }
+  let h = unsafe { comma_duplex_tls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, left.to_int(), err_buf, err_cap) }
   let _ = host.length()
+  // Disarm and shutdown serialize on the guard's lock. If its thread was
+  // scheduled late, the clock still vetoes a late success. Neither the raw
+  // descriptor nor its new owner may be released or published before this.
+  let timed_out = watchdog.disarm() || clock_monotonic_us() >= end
   let elen = unsafe { comma_cstr_len(err_buf, err_cap) }
   let err_s = if elen > 0 { unsafe { bytes_from_ptr(err_buf, elen) }.to_string() } else { "" }
   unsafe { ptr_free(err_buf) }
-  if h <= 0 {
-    plain_close(w, fd, intr)
-    return Err(if intr.fired() { "cancelled" } else if err_s != "" { err_s } else { "tls_handshake_failed" })
+  if h <= 0 || timed_out || intr.fired() {
+    if h <= 0 {
+      plain_close(w, fd, intr)
+    } else {
+      intr.detach()
+      unsafe { comma_duplex_close(h) }
+    }
+    return Err(if intr.fired() { "cancelled" } else if timed_out { "handshake_timeout" } else if err_s != "" { err_s } else { "tls_handshake_failed" })
   }
   waker.attach(h)
   let cap = 65536
@@ -682,8 +712,9 @@ pub fn duplex_wrap_tls(
   timeout_ms : Int,
   intr : Interrupt,
   waker : DuplexWaker,
+  deadline_us~ : Int64 = 0L,
 ) -> Result[DuplexConn, String] {
-  duplex_wrap_tls_impl(w, fd, host, true, timeout_ms, intr, waker)
+  duplex_wrap_tls_impl(w, fd, host, true, timeout_ms, intr, waker, deadline_us)
 }
 
 // Test-only insecure TLS duplex wrap for loopback self-signed WSS verification (never used for production URLs).
@@ -694,8 +725,9 @@ pub fn duplex_wrap_tls_insecure_for_test(
   timeout_ms : Int,
   intr : Interrupt,
   waker : DuplexWaker,
+  deadline_us~ : Int64 = 0L,
 ) -> Result[DuplexConn, String] {
-  duplex_wrap_tls_impl(w, fd, host, false, timeout_ms, intr, waker)
+  duplex_wrap_tls_impl(w, fd, host, false, timeout_ms, intr, waker, deadline_us)
 }
 
 // Waits for TLS-pending data, socket readability/writability, wakeup pipe, or timeout_ms.
@@ -795,6 +827,12 @@ pub fn MacTlsConn::read(self : MacTlsConn) -> Bytes {
   let out = if n > 0 { unsafe { bytes_from_ptr(buf, n) } } else { Bytes::new(0) }
   unsafe { ptr_free(buf) }
   out
+}
+
+// Limit only a stalled send. The TLS handle keeps its existing read timeout
+// (zero on a new connection), so an idle WebSocket may still read indefinitely.
+pub fn MacTlsConn::set_write_timeout(self : MacTlsConn, timeout_ms : Int) -> Bool {
+  unsafe { comma_mactls_set_timeout(self.handle, 1, timeout_ms) } == 0
 }
 
 pub fn MacTlsConn::write_bytes(self : MacTlsConn, data : Bytes) -> Result[Unit, String] {
@@ -996,12 +1034,61 @@ pub fn test_local_ipc_finish_write(c : LocalIpcConn) -> Bool {
   unsafe { comma_test_local_ipc_finish_write(c.handle) } == 0
 }
 
+extern "C" fn comma_test_local_ipc_path_mode(addr : Ptr) -> Int
+extern "C" fn comma_test_local_ipc_temp_dir(out : Ptr, cap : Int) -> Int
+extern "C" fn comma_test_local_ipc_touch_file(path : Ptr) -> Int
+extern "C" fn comma_test_local_ipc_cleanup(path : Ptr) -> Unit
+
+/// For tests, Unix only. Return the bound Unix socket's permission bits (`mode & 0o777`), or `-1`.
+pub fn test_local_ipc_path_mode(addr : String) -> Int {
+  let mode = unsafe { comma_test_local_ipc_path_mode(addr.as_cstr()) }
+  let _ = addr.length()
+  mode
+}
+
+/// For tests. Create a private temp directory on POSIX, or a per-PID Named Pipe prefix on Windows.
+pub fn test_local_ipc_temp_dir() -> String {
+  let buf = unsafe { ptr_alloc(256L) }
+  let n = unsafe { comma_test_local_ipc_temp_dir(buf, 256) }
+  let out = if n > 0 && n < 256 { unsafe { bytes_from_ptr(buf, n) }.to_string() } else { "" }
+  unsafe { ptr_free(buf) }
+  out
+}
+
+/// For tests, Unix only. Create a regular file at `path`.
+pub fn test_local_ipc_touch_file(path : String) -> Bool {
+  let rc = unsafe { comma_test_local_ipc_touch_file(path.as_cstr()) }
+  let _ = path.length()
+  rc == 0
+}
+
+/// For tests, Unix only. Unlink a file or remove an empty directory.
+pub fn test_local_ipc_cleanup(path : String) -> Unit {
+  unsafe { comma_test_local_ipc_cleanup(path.as_cstr()) }
+  let _ = path.length()
+}
+
 pub fn LocalIpcConn::close(self : LocalIpcConn) -> Unit {
   unsafe { comma_local_ipc_close(self.handle) }
 }
 
 pub fn local_ipc_listen(addr : String) -> Result[LocalIpcListener, String] {
   let lh = unsafe { comma_local_ipc_listen(addr.as_cstr()) }
+  let _ = addr.length()
+  if lh > 0 {
+    Ok(LocalIpcListener::{ handle: lh })
+  } else {
+    Err("listen_failed")
+  }
+}
+
+/// Listen on a private local IPC endpoint:
+/// - Windows: Named Pipe with current-user SID DACL (`D:P(A;;GA;;;<sid>)`), `PIPE_REJECT_REMOTE_CLIENTS`,
+///   and `FILE_FLAG_FIRST_PIPE_INSTANCE` on creation (rejecting remote clients and pipe squatting).
+/// - Unix: Unix domain socket restricted to owner-only `0600` before `listen()`, refusing symlinks, foreign files,
+///   and active same-UID listeners, and verifying `(st_dev, st_ino)` before unlinking on close.
+pub fn local_ipc_listen_private(addr : String) -> Result[LocalIpcListener, String] {
+  let lh = unsafe { comma_local_ipc_listen_private(addr.as_cstr()) }
   let _ = addr.length()
   if lh > 0 {
     Ok(LocalIpcListener::{ handle: lh })

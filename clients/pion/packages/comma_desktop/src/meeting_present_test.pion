@@ -289,3 +289,483 @@ test "MoreHost: a recording over before the answer is kept in the earlier one's 
     r.t.dispose()
   }
 }
+
+test "R2 (B30) v2: M2 pending-question discard settles immediately without waiting for reply, surfaces write failure, and never inherits cancelled path on late Continue" {
+  // 1. Running capture (during_start=false) × (fails=false/true) × (same=false/true)
+  for fails in [false, true] {
+    for same in [false, true] {
+      let tag = "running fails=\{fails} same=\{same}"
+      let r = ask_rig("auto")
+      r.see(80000L, mpd_zoom())
+      let key = r.mh.meeting_key
+      let path = r.audio.active_path
+      let c = r.b.ports.core
+      debug_assert(r.asked().is_some() && path != "" && r.mh.meeting && !r.mh.starting, tag + ": running under pending ask")
+      r.audio.heard(AudioEv::Started(16000, 1))
+      r.app.host.store_fails = fails
+      mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+      r.app.host.store_fails = false
+      r.audio.heard(AudioEv::Cancelled)
+      frames(r.t)
+      r.mh.sync_lane()
+      let saved_now = r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+      let can_start_now = signals::untracked(fn() { r.b.model.meeting_can_start() })
+      if !fails {
+        debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::NotRecording, tag + ": exits Uploading immediately without reply")
+        debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) == Ok(true), tag + ": ready=Ok(true) immediately")
+        debug_assert(!r.mh.waits() && can_start_now && r.asked().is_some(), tag + ": waits=false can_start=true asked=true")
+        debug_assert(!saved_now.contains(path) && c.meeting_interrupted().length() == 0, tag + ": path_on_disk=false interrupted=0")
+      } else {
+        debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed(_, _), tag + ": immediately surfaces UploadFailed")
+        debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) is Err(_), tag + ": ready=Err immediately")
+        debug_assert(!r.mh.waits() && can_start_now && r.asked().is_some(), tag + ": waits=false can_start=true asked=true on failure")
+        debug_assert(saved_now.contains(path) && c.meeting_interrupted().length() == 0 && c.meeting_path_blocked_from_recovery(c.meeting_account(), path), tag + ": path_on_disk=true blocked_in_process=true")
+      }
+      r.answer(same)
+      let saved_after = r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+      debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) == Ok(true), tag + ": ready=Ok(true) after reply")
+      debug_assert(!r.mh.waits() && r.asked().is_none() && !saved_after.contains(path) && c.meeting_interrupted().length() == 0, tag + ": clean after reply")
+      // Stale UploadFailed automatically recovers to NotRecording once late reply clears disk.
+      debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::NotRecording, tag + ": UI recovered to NotRecording after reply")
+      r.t.dispose()
+    }
+  }
+
+  // 2. Starting capture (during_start=true) × (fails=false/true) × (same=false/true)
+  for fails in [false, true] {
+    for same in [false, true] {
+      let tag = "during_start fails=\{fails} same=\{same}"
+      let r = ask_rig("auto")
+      r.app.host.store_keep_held = true
+      r.see(80000L, mpd_zoom())
+      let key = r.mh.meeting_key
+      let path = r.audio.active_path
+      let c = r.b.ports.core
+      debug_assert(r.mh.starting && path != "", tag + ": starting with path")
+      mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+      debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::Uploading(_), tag + ": Uploading before ack")
+      debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) == Ok(false), tag + ": Ok(false) before ack")
+      debug_assert(r.mh.waits(), tag + ": waits=true before ack")
+      r.app.host.store_fails = fails
+      r.app.host.answer_kept()
+      r.app.host.store_fails = false
+      r.mh.sync_lane()
+      frames(r.t)
+      let saved_now = r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+      let can_start_now = signals::untracked(fn() { r.b.model.meeting_can_start() })
+      if !fails {
+        debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::NotRecording, tag + ": NotRecording after ack without reply")
+        debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) == Ok(true), tag + ": ready=Ok(true) after ack")
+        debug_assert(!r.mh.waits() && can_start_now && r.asked().is_some(), tag + ": waits=false can_start=true asked=true")
+        debug_assert(!saved_now.contains(path) && c.meeting_interrupted().length() == 0, tag + ": path_on_disk=false interrupted=0")
+      } else {
+        debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed(_, _), tag + ": UploadFailed immediately on Cancelled write failure")
+        debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) is Err(_), tag + ": ready=Err on Cancelled write failure")
+        debug_assert(!r.mh.waits() && can_start_now && r.asked().is_some(), tag + ": waits=false can_start=true on failure")
+        debug_assert(saved_now.contains(path) && c.meeting_interrupted().length() == 0 && c.meeting_path_blocked_from_recovery(c.meeting_account(), path), tag + ": path_on_disk=true blocked_in_process=true before reply")
+      }
+      if r.asked().is_some() { r.answer(same) }
+      let saved_after = r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+      debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) == Ok(true), tag + ": ready=Ok(true) after late Continue")
+      debug_assert(!saved_after.contains(path) && c.meeting_interrupted().length() == 0, tag + ": late Continue never inherits cancelled path")
+      debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::NotRecording, tag + ": stale UploadFailed cleared after late Continue")
+      for e in c.meeting_entries() {
+        debug_assert(e.capture_path != path, tag + ": no entry carries cancelled path")
+      }
+      r.t.dispose()
+    }
+  }
+
+  // 3. Explicit retry of failed M2 discard BEFORE answering the resume prompt succeeds cleanly.
+  let r = ask_rig("auto")
+  r.see(80000L, mpd_zoom())
+  let key = r.mh.meeting_key
+  let path = r.audio.active_path
+  let c = r.b.ports.core
+  r.audio.heard(AudioEv::Started(16000, 1))
+  r.app.host.store_fails = true
+  mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+  r.app.host.store_fails = false
+  r.audio.heard(AudioEv::Cancelled)
+  frames(r.t)
+  r.mh.sync_lane()
+  debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed(_, _), "failed discard shows UploadFailed")
+  debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) is Err(_), "ready=Err before retry")
+  // Retry Discard while M2 ask still stands -> clears rejected, rewrites journal, transitions to NotRecording.
+  mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+  frames(r.t)
+  r.mh.sync_lane()
+  debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::NotRecording, "retry discard transitions to NotRecording")
+  debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) == Ok(true), "ready=Ok(true) after retry")
+  debug_assert(!r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path), "path cleared from disk after retry")
+  r.t.dispose()
+}
+
+test "R2 (B30) v3: startup StoreKeep timeout under M2 prompt re-writes clearing snapshot instead of falsely confirming Ok(true), and late reply clears stale UploadFailed" {
+  // Initial Note(key, path) wrote to disk and timed out at 30,001ms; clearing snapshot succeeds -> disk clean & fresh restart interrupted=0.
+  for clear_fails in [false, true] {
+    let tag = "timeout clear_fails=\{clear_fails}"
+    let r = ask_rig("auto")
+    r.app.host.store_keep_held = true
+    r.see(80000L, mpd_zoom())
+    let key = r.mh.meeting_key
+    let path = r.audio.active_path
+    let c = r.b.ports.core
+    debug_assert(r.mh.starting && path != "", tag + ": starting with path")
+    debug_assert(r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path), tag + ": initial StoreKeep already hit disk")
+    mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+    debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::Uploading(_), tag + ": waiting before timeout")
+    // Hold clearing write too when clear_fails==false so we observe Ok(false) before ACK, or fail it immediately when clear_fails==true.
+    r.app.host.store_keep_held = !clear_fails
+    r.app.host.store_fails = clear_fails
+    r.app.host.advance(comma_core::KEEP_ANSWER_MS + 1L)
+    r.app.host.store_fails = false
+    r.mh.sync_lane()
+    frames(r.t)
+    if !clear_fails {
+      // Clearing snapshot was issued and is currently held -> MUST NOT falsely confirm before ACK.
+      debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) == Ok(false), tag + ": waits for clearing snapshot ACK")
+      debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::Uploading(_) && r.mh.waits(), tag + ": UI still waiting for clear ACK")
+      r.app.host.answer_kept()
+      r.mh.sync_lane()
+      frames(r.t)
+      let disk = r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+      debug_assert(!disk.contains(path), tag + ": clearing snapshot overwrote disk path")
+      debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::NotRecording && !r.mh.waits(), tag + ": confirmed only after clear ACK")
+      debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) == Ok(true), tag + ": ready=Ok(true) after clear ACK")
+      // Fresh restart from disk snapshot must find 0 interrupted recordings.
+      let fresh = ask_app("auto", disk, r.old)
+      debug_assert(fresh.b.ports.core.meeting_interrupted().length() == 0, tag + ": fresh restart has 0 interrupted")
+      fresh.t.dispose()
+    } else {
+      // Clearing snapshot failed -> MUST report Err and UploadFailed (never Ok(true) / NotRecording).
+      debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) is Err(_), tag + ": Err when clearing write fails")
+      debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::UploadFailed(_, _) && !r.mh.waits(), tag + ": UploadFailed surfaced")
+      // Late answer clears disk -> automatically clears stale UploadFailed back to NotRecording.
+      r.answer(false)
+      let disk_after = r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+      debug_assert(!disk_after.contains(path), tag + ": late answer cleared disk path")
+      debug_assert(c.meeting_discard_ready(c.meeting_account(), key, path) == Ok(true), tag + ": ready=Ok(true) after late answer")
+      debug_assert(recorder(r.b) is comma_app_state::MeetingRecorder::NotRecording, tag + ": stale UploadFailed auto-cleared to NotRecording")
+    }
+    r.t.dispose()
+  }
+}
+
+test "R2 (B30) v4 P1-4: discard intent survives logout and same-account re-login across held StoreKeep timeout (M2/manual x saw/missed signout, u_2 isolation, and next-login recovery after clear failure)" {
+  let sign_in_as = fn(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, uid : String, email : String) {
+    app.host.cmd(comma_core::CoreCmd::RequestEmailCode(email))
+    debug_assert(app.host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_" + uid + "\",\"expires_in\":600}"), uid + ": login")
+    app.host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+    debug_assert(app.host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + uid + "\",\"token\":\"tok_" + uid + "\",\"user\":{\"id\":\"" + uid + "\",\"email\":\"" + email + "\",\"name\":\"User\"}}"), uid + ": verify")
+    b.sync()
+  }
+
+  // Case 1 & 2: Full 2x2 matrix (M2 prompt / manual start) x (Host sees SignOut / Host misses SignOut).
+  for mode in ["m2_host_saw_signout", "m2_host_missed_signout", "manual_host_saw_signout", "manual_host_missed_signout"] {
+    let is_manual = mode.starts_with("manual_")
+    let host_sees_signout = !mode.contains("missed")
+    let r = ask_rig("auto")
+    r.app.host.store_keep_held = true
+    if is_manual {
+      mo_do(r.b, comma_app_state::MeetingEvent::StartManual(80000L))
+      frames(r.t)
+      r.mh.sync_lane()
+    } else {
+      r.see(80000L, mpd_zoom())
+    }
+    let key = r.mh.meeting_key
+    let path = r.audio.active_path
+    let c = r.b.ports.core
+    let u1_acct = c.meeting_account()
+    debug_assert(r.mh.starting && path != "", mode + ": starting with path")
+    debug_assert(r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path), mode + ": initial StoreKeep hit disk")
+
+    // User clicks Discard while initial StoreKeep ACK is held.
+    mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+    debug_assert(c.meeting_discard_ready(u1_acct, key, path) == Ok(false), mode + ": Ok(false) before logout")
+
+    // Before 30,001ms timeout: SignOut and re-sign-in as the SAME account (u_demo).
+    r.app.host.cmd(comma_core::CoreCmd::SignOut)
+    r.b.sync()
+    if host_sees_signout {
+      r.mh.check_session_isolation()
+      frames(r.t)
+    }
+    sign_in_as(r.app, r.b, "u_demo", "lin@example.com")
+    r.mh.check_session_isolation()
+    frames(r.t)
+
+    // MUST NOT falsely report Ok(true) before the held write times out and a Clear snapshot is ACKed.
+    debug_assert(c.meeting_discard_ready(u1_acct, key, path) == Ok(false), mode + ": still Ok(false) after same-account re-login before timeout")
+
+    // Advance past 30,001ms -> old StoreKeep times out, Core AUTOMATICALLY issues Clear write.
+    r.app.host.store_keep_held = true
+    r.app.host.advance(comma_core::KEEP_ANSWER_MS + 1L)
+    r.b.sync()
+    r.mh.sync_lane()
+    frames(r.t)
+    // While Clear write is still in flight (held), MUST still return Ok(false).
+    debug_assert(c.meeting_discard_ready(u1_acct, key, path) == Ok(false), mode + ": still Ok(false) while Clear write awaits ACK")
+
+    // Now ACK the Clear write -> disk is clean, ready=Ok(true), fresh restart has 0 interrupted.
+    r.app.host.answer_kept()
+    r.b.sync()
+    r.mh.sync_lane()
+    frames(r.t)
+    let disk = r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+    debug_assert(!disk.contains(path), mode + ": Clear snapshot removed abandoned path from disk")
+    debug_assert(c.meeting_discard_ready(u1_acct, key, path) == Ok(true), mode + ": ready=Ok(true) after Clear ACK")
+    let fresh = ask_app("auto", disk, r.old)
+    debug_assert(fresh.b.ports.core.meeting_interrupted().length() == 0, mode + ": fresh restart finds 0 interrupted recordings")
+    fresh.t.dispose()
+    r.t.dispose()
+  }
+
+  // Case 3: Different-account isolation (u_1 discards -> signs out -> u_2 signs in -> timeout fires ->
+  // u_2 neither adopts nor touches u_1's journal; when u_1 later returns, u_1 auto-clears disk cleanly).
+  let r3 = ask_rig("auto")
+  r3.app.host.store_keep_held = true
+  r3.see(80000L, mpd_zoom())
+  let key3 = r3.mh.meeting_key
+  let path3 = r3.audio.active_path
+  let c3 = r3.b.ports.core
+  let u1_acct3 = c3.meeting_account()
+  debug_assert(r3.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path3), "u2-iso: initial write on disk")
+  mo_do(r3.b, comma_app_state::MeetingEvent::Discard)
+  r3.app.host.cmd(comma_core::CoreCmd::SignOut)
+  sign_in_as(r3.app, r3.b, "u_2", "other@example.com")
+  r3.mh.check_session_isolation()
+  frames(r3.t)
+  // Advance past timeout while signed in as u_2: u_2 must NOT adopt u_1's recording or clear u_1's pending clear.
+  r3.app.host.store_keep_held = false
+  r3.app.host.advance(comma_core::KEEP_ANSWER_MS + 1L)
+  r3.b.sync()
+  r3.mh.sync_lane()
+  frames(r3.t)
+  debug_assert(c3.meeting_interrupted().length() == 0, "u2-iso: u_2 sees zero interrupted recordings from u_1")
+  // Now u_2 signs out and u_demo signs back in -> u_demo's pending_clears auto-drives Clear snapshot.
+  r3.app.host.cmd(comma_core::CoreCmd::SignOut)
+  sign_in_as(r3.app, r3.b, "u_demo", "lin@example.com")
+  r3.mh.check_session_isolation()
+  r3.mh.sync_lane()
+  frames(r3.t)
+  let disk3 = r3.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  debug_assert(!disk3.contains(path3), "u2-iso: u_1 returning auto-cleared abandoned path from disk")
+  debug_assert(c3.meeting_discard_ready(u1_acct3, key3, path3) == Ok(true), "u2-iso: u_1 ready=Ok(true) after auto-clear")
+  let fresh3 = ask_app("auto", disk3, r3.old)
+  debug_assert(fresh3.b.ports.core.meeting_interrupted().length() == 0, "u2-iso: fresh restart as u_1 has 0 interrupted")
+  fresh3.t.dispose()
+  r3.t.dispose()
+
+  // Case 4: Clear write fails on first re-login -> surfaces Err without spinning -> next login retries and clears disk cleanly.
+  let r4 = ask_rig("auto")
+  r4.app.host.store_keep_held = true
+  r4.see(80000L, mpd_zoom())
+  let key4 = r4.mh.meeting_key
+  let path4 = r4.audio.active_path
+  let c4 = r4.b.ports.core
+  let u1_acct4 = c4.meeting_account()
+  mo_do(r4.b, comma_app_state::MeetingEvent::Discard)
+  r4.app.host.cmd(comma_core::CoreCmd::SignOut)
+  r4.mh.check_session_isolation()
+  sign_in_as(r4.app, r4.b, "u_demo", "lin@example.com")
+  r4.mh.check_session_isolation()
+  frames(r4.t)
+  // First auto-clear attempt fails on disk write.
+  r4.app.host.store_keep_held = false
+  r4.app.host.store_fails = true
+  r4.app.host.advance(comma_core::KEEP_ANSWER_MS + 1L)
+  r4.app.host.store_fails = false
+  r4.b.sync()
+  r4.mh.sync_lane()
+  frames(r4.t)
+  debug_assert(c4.meeting_discard_ready(u1_acct4, key4, path4) is Err(_), "clear-fail: surfaces Err when auto-clear fails")
+  debug_assert(r4.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path4), "clear-fail: abandoned path still on disk after failed clear")
+  // Next sign-out + re-login clears `clear_failed` for u_demo and auto-drives Clear to completion.
+  r4.app.host.cmd(comma_core::CoreCmd::SignOut)
+  r4.mh.check_session_isolation()
+  sign_in_as(r4.app, r4.b, "u_demo", "lin@example.com")
+  r4.mh.check_session_isolation()
+  r4.mh.sync_lane()
+  frames(r4.t)
+  let disk4 = r4.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  debug_assert(!disk4.contains(path4), "clear-fail: next login auto-cleared abandoned path from disk")
+  debug_assert(c4.meeting_discard_ready(u1_acct4, key4, path4) == Ok(true), "clear-fail: ready=Ok(true) after next-login recovery")
+  let fresh4 = ask_app("auto", disk4, r4.old)
+  debug_assert(fresh4.b.ports.core.meeting_interrupted().length() == 0, "clear-fail: fresh restart has 0 interrupted")
+  fresh4.t.dispose()
+  r4.t.dispose()
+}
+
+fn paused_ask_rig(mode : String) -> (AskRig, comma_protocol::MeetingEntry) {
+  let (app, b, _, _, _, t) = lane_rig(Map::new(), [])
+  (b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Enter("us.zoom.xos:1", "Zoom", 0, false)))
+  let old = b.ports.core.meeting_occurrence("us.zoom.xos:1")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(old, "awaiting_recording", 0)), "paused seed entered")
+  (b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Change("us.zoom.xos:1", "recording", "")))
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + old, 200, lane_receipt(old, "recording", 1)), "paused seed recording v1")
+  (b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Change("us.zoom.xos:1", "paused", "")))
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + old, 200, lane_receipt(old, "paused", 2)), "paused seed paused v2")
+  let baseline = mo_entry(b, old)
+  let journal = app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  t.dispose()
+  (ask_app(mode, journal, old), baseline)
+}
+
+fn assert_paused_preserved(r : AskRig, baseline : comma_protocol::MeetingEntry, tag : String) -> Unit {
+  let e = mo_entry(r.b, baseline.occurrence_id)
+  debug_assert(e.occurrence_id == baseline.occurrence_id && e.account == baseline.account && e.key == baseline.key && e.app == baseline.app &&
+    e.action == "paused" && e.version == 2 && e.capture_path == "" && e.final_.is_none() &&
+    e.started_at == baseline.started_at && e.archive_date == baseline.archive_date && e.workspace == baseline.workspace,
+    tag + ": prior paused row preserved field-for-field in memory")
+  match e.receipt {
+    Some(rec) => debug_assert(rec.phase == "paused" && rec.version == 2 && rec.task_id == "t_meet", tag + ": prior receipt preserved")
+    None => debug_assert(false, tag + ": prior receipt missing")
+  }
+  let disk = r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  let decoded = match comma_protocol::decode_meeting_journal(disk) { Ok(xs) => xs; Err(_) => [] }
+  let mut found = false
+  for de in decoded {
+    if de.occurrence_id == baseline.occurrence_id {
+      found = true
+      debug_assert(de.action == "paused" && de.version == 2 && de.capture_path == "" && de.receipt == baseline.receipt &&
+        de.started_at == baseline.started_at && de.archive_date == baseline.archive_date,
+        tag + ": prior paused row preserved field-for-field on disk")
+    }
+  }
+  debug_assert(found, tag + ": prior paused row present on disk")
+  debug_assert(r.said(baseline.occurrence_id) == "", tag + ": zero control POSTs sent to prior paused task: " + r.said(baseline.occurrence_id))
+}
+
+test "R2 (B30) v3 P1-2: M2 borrowed paused(v2, receipt) row preserved across same-account re-login, second account switch, late ACK, timeout, and failed running discard (M8 LocalSlot intact)" {
+  let sign_in_as = fn(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, uid : String, email : String) {
+    app.host.cmd(comma_core::CoreCmd::RequestEmailCode(email))
+    debug_assert(app.host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_" + uid + "\",\"expires_in\":600}"), uid + ": login")
+    app.host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+    debug_assert(app.host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_" + uid + "\",\"token\":\"tok_" + uid + "\",\"user\":{\"id\":\"" + uid + "\",\"email\":\"" + email + "\",\"name\":\"User\"}}"), uid + ": verify")
+    b.sync()
+  }
+
+  // 1. Stay in original session (startup discard behind held Note, late ACK).
+  {
+    let (r, baseline) = paused_ask_rig("auto")
+    r.app.host.store_keep_held = true
+    r.see(80000L, mpd_zoom())
+    let path = r.audio.active_path
+    debug_assert(r.mh.starting && path != "" && r.asked().is_some(), "same-sess: starting under M2 ask")
+    mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+    r.app.host.store_keep_held = false
+    r.app.host.answer_kept()
+    r.mh.sync_lane()
+    frames(r.t)
+    assert_paused_preserved(r, baseline, "same-sess")
+    debug_assert(!r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path), "same-sess: borrowed path cleared")
+    r.t.dispose()
+  }
+
+  // 2. Full matrix: (relogin_u1 / switch_u2) x (saw_signout / missed_signout) x (late_ack / timeout).
+  for target in ["u1", "u2"] {
+    for saw in [true, false] {
+      for timed_out in [false, true] {
+        let tag = "p1-2 target=\{target} saw=\{saw} timeout=\{timed_out}"
+        let (r, baseline) = paused_ask_rig("auto")
+        r.app.host.store_keep_held = true
+        r.see(80000L, mpd_zoom())
+        let key = r.mh.meeting_key
+        let path = r.audio.active_path
+        let u1_acct = r.b.ports.core.meeting_account()
+        debug_assert(r.mh.starting && path != "" && r.asked().is_some(), tag + ": starting under M2 ask")
+        mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+        r.app.host.cmd(comma_core::CoreCmd::SignOut)
+        r.b.sync()
+        if saw {
+          r.mh.check_session_isolation()
+          frames(r.t)
+        }
+        if target == "u1" {
+          sign_in_as(r.app, r.b, "u_demo", "lin@example.com")
+        } else {
+          sign_in_as(r.app, r.b, "u_2", "other@example.com")
+        }
+        r.mh.check_session_isolation()
+        frames(r.t)
+        let disk_before_event = r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+        r.app.host.store_keep_held = false
+        if timed_out {
+          r.app.host.advance(comma_core::KEEP_ANSWER_MS + 1L)
+        } else {
+          r.app.host.answer_kept()
+        }
+        r.b.sync()
+        r.mh.sync_lane()
+        frames(r.t)
+        if target == "u2" {
+          debug_assert(r.b.ports.core.meeting_interrupted().length() == 0, tag + ": u2 never claims u1 recording")
+          if timed_out {
+            debug_assert(r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("") == disk_before_event, tag + ": timeout keeps disk untouched while in u2")
+          }
+          // Return to u1 -> auto-clears any remaining timeout artifact while keeping prior paused row intact.
+          r.app.host.cmd(comma_core::CoreCmd::SignOut)
+          r.mh.check_session_isolation()
+          sign_in_as(r.app, r.b, "u_demo", "lin@example.com")
+          r.mh.check_session_isolation()
+          r.mh.sync_lane()
+          frames(r.t)
+        }
+        assert_paused_preserved(r, baseline, tag)
+        debug_assert(!r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path), tag + ": borrowed path cleared from disk")
+        debug_assert(r.b.ports.core.meeting_discard_ready(u1_acct, key, path) == Ok(true), tag + ": discard ready")
+        r.t.dispose()
+      }
+    }
+  }
+
+  // 3. Running capture under M2 ask -> discard write fails -> same-account re-login auto-clears ONLY borrowed path.
+  {
+    let (r, baseline) = paused_ask_rig("auto")
+    r.see(80000L, mpd_zoom())
+    let key = r.mh.meeting_key
+    let path = r.audio.active_path
+    let u1_acct = r.b.ports.core.meeting_account()
+    r.audio.heard(AudioEv::Started(16000, 1))
+    r.app.host.store_fails = true
+    mo_do(r.b, comma_app_state::MeetingEvent::Discard)
+    r.app.host.store_fails = false
+    r.audio.heard(AudioEv::Cancelled)
+    r.mh.sync_lane()
+    frames(r.t)
+    debug_assert(r.b.ports.core.meeting_discard_ready(u1_acct, key, path) is Err(_), "running-fail: Err before re-login")
+    r.app.host.cmd(comma_core::CoreCmd::SignOut)
+    r.mh.check_session_isolation()
+    sign_in_as(r.app, r.b, "u_demo", "lin@example.com")
+    r.mh.check_session_isolation()
+    r.mh.sync_lane()
+    frames(r.t)
+    assert_paused_preserved(r, baseline, "running-fail-relogin")
+    debug_assert(!r.app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path), "running-fail-relogin: borrowed path cleared")
+    debug_assert(r.b.ports.core.meeting_discard_ready(u1_acct, key, path) == Ok(true), "running-fail-relogin: ready=Ok(true)")
+    r.t.dispose()
+  }
+
+  // 4. M8 positive control: unstarted new LocalSlot (no server receipt, not borrowing prior) is still removed
+  //    when background audio thread emits Cancelled(u1, path) after switching to u2.
+  {
+    let (app, b, a, mh, _, t) = lane_rig(Map::new(), [])
+    mo_do(b, comma_app_state::MeetingEvent::StartManual(1000L))
+    let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
+    let path = a.active_path
+    let u1_acct = b.ports.core.meeting_account()
+    debug_assert(occ != "" && path != "" && mo_entry(b, occ).receipt.is_none(), "m8-ctrl: unsubmitted local slot")
+    app.host.cmd(comma_core::CoreCmd::SignOut)
+    sign_in_as(app, b, "u_2", "other@example.com")
+    mh.check_session_isolation()
+    frames(t)
+    (b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Cancelled(u1_acct, path)))
+    mh.sync_lane()
+    frames(t)
+    debug_assert(!app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("").contains(path), "m8-ctrl: unsubmitted local slot removed on cross-account Cancelled")
+    debug_assert(b.ports.core.meeting_entries().length() == 0, "m8-ctrl: local slot entry removed")
+    t.dispose()
+  }
+}

@@ -1,0 +1,249 @@
+// A widget of Home opened whole beside the conversation (`SideTab::Widget`), and what the chat says of a page that may
+// stand on Home. A page is the same one in the chat, on Home and here: what is done in one shows in the others.
+//
+// The chat, its sidebar and this panel are drawn in the app's appearance (which follows the active Space's mode when
+// Home Spaces is enabled), without taking on the Space's chrome tint.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The most what is opened is wide, before it is centred (`max-width: 640px`, its padding in it).
+let open_most : Double = comma_ui::tw(160.0) - 2.0 * comma_tokens::space_xl
+
+fn widget_icon(w : comma_app_state::HomeWidget) -> String {
+  match w.kind {
+    comma_app_state::HomeWidgetKind::HomeBuiltin("collabs") => "PeopleGroupIcon"
+    comma_app_state::HomeWidgetKind::HomeBuiltin(_) => "CalendarIcon"
+    comma_app_state::HomeWidgetKind::HomeLoop(_, _) => "ArrowsRepeatIcon"
+    comma_app_state::HomeWidgetKind::HomePage => "SparklesIcon"
+  }
+}
+
+// (the inks of a widget's parts outside every Space, in the app's appearance, on the ground `card`; let go of with `v`)
+fn app_ink(v : view::View, card~ : () -> Int64 = fn() { comma_ui::colors().main_panel_bg }) -> SpaceInk {
+  SpaceInk::{ tokens: v.memo_by(fn() {
+    let mode = if comma_ui::is_dark() { comma_app_state::SpaceThemeMode::ThemeDark } else { comma_app_state::SpaceThemeMode::ThemeLight }
+    comma_app_state::SpaceChromeTokens::{
+      ..comma_app_state::derive_space_chrome_tokens(comma_app_state::SpaceTheme::{ ..comma_app_state::SpaceTheme::plain(), mode }, comma_ui::is_dark()),
+      card: card(),
+    }
+  }, fn(a, b) { a == b }) }
+}
+
+fn widget_open_panel(p : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  let widget = fn() { m.home_widget(id) }
+  let _ = p.box(fn(panel : view::View) -> Unit {
+    let _ = panel
+    .fill()
+    .min_height(view::Live::Is(Some(0.0)))
+    .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=match widget() { Some(w) => widget_title(w); None => "" })) }))
+    let _ = panel.box(fn(line : view::View) -> Unit {
+      let _ = line
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::End))
+      .height(view::Live::Is(Some(comma_tokens::space_4xl)))
+      .shrink(view::Live::Is(0.0))
+      .padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+      line.show(fn() { match widget() { Some(w) => !w.making(); None => false } }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = comma_ui::button_node(slot, fn() { msg("chat_share_image_dialog_title") }, fn() {
+          match signals::untracked(widget) {
+            Some(w) => open_widget_share_image(m, w, signals::untracked(fn() { m.clock.get() }))
+            None => ()
+          }
+        }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, leading=ic("ShareIcon"), icon_only=true)
+      })
+    })
+    panel.switch_by(fn() { match widget() { Some(w) => Some(w.kind); None => None } }, fn(k : view::View, kind : Option[comma_app_state::HomeWidgetKind]) -> Unit {
+      let _ = k.fill().min_height(view::Live::Is(Some(0.0)))
+      k.scrolls(view::Scroll::new(), fn(page : view::View) -> Unit {
+        let _ = page.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_3xl)))
+        let _ = page.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = row.box(fn(c : view::View) -> Unit {
+            let _ = c.width(view::Live::Is(Some(open_most))).max_width(view::Live::Is(Some(open_most)), within=true).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            match kind {
+              Some(comma_app_state::HomeWidgetKind::HomeBuiltin("meetings")) => MeetingsCard::new(c, f, app_ink(c)).whole(c)
+              Some(comma_app_state::HomeWidgetKind::HomeBuiltin(_)) => HomeCollabs::new(c, m).large(c, f, app_ink(c), fn() { 0.0 })
+              Some(comma_app_state::HomeWidgetKind::HomePage) => page_live(c, m, widget, ViewSize::Expanded, None)
+              // (a Loop's opens as its Task)
+              _ => ()
+            }
+          })
+        })
+      }) |> ignore
+    })
+  })
+}
+
+// ---- In the chat
+
+// (what a page is called: its message's name, else its own)
+fn generated_title(w : comma_app_state::UiWidget) -> String {
+  if w.title != "" {
+    return w.title
+  }
+  match parse_declarative_view(w.payload_json) {
+    DeclarativeParse::Declarative(root, _) => root.get_str("title").unwrap_or(w.summary)
+    DeclarativeParse::Cir(doc) => cir_title(doc).unwrap_or(w.summary)
+    _ => w.summary
+  }
+}
+
+fn add_to_space_label(space_label : String) -> String {
+  let home = msg("nav_home")
+  if space_label == "" || space_label == home {
+    msg("home_widget_add_to_home")
+  } else {
+    msg("home_widget_add_to_space", args=[("space", space_label)])
+  }
+}
+
+///|
+/// A generated UI in the chat, and under it the way to Home while it is not there (`AddToHome.tsx`). One already pinned
+/// to a Home Space or being made for Home renders nothing in the chat stream (no receipt pill).
+///|
+/// Whether a generated UI part is hidden in the chat stream because it is already pinned to a Home Space
+/// or belongs to an in-flight Home widget request turn.
+fn ui_widget_hidden_in_chat(m : comma_app_state::AppModel, w : comma_app_state::UiWidget) -> Bool {
+  let h = m.spaces_home
+  w.content_id != "" &&
+  h.ready.get() &&
+  (m.home_widget_of_page(w.content_id) is Some(_) || m.home_awaits(w.message_id))
+}
+
+///|
+/// Whether an assistant message has no visible content left in the chat stream because it consists
+/// solely of hidden Home-pinned/awaited `UiWidget` parts (and optional blank text) with no files.
+fn message_all_hidden_widgets(m : comma_app_state::AppModel, msg : comma_app_state::Message, has_files : Bool) -> Bool {
+  if has_files || msg.parts.length() == 0 {
+    return false
+  }
+  let mut has_hidden_widget = false
+  for p in msg.parts {
+    match p {
+      comma_app_state::Part::Card(comma_app_state::Card::UiWidget(w)) =>
+        if ui_widget_hidden_in_chat(m, w) {
+          has_hidden_widget = true
+        } else {
+          return false
+        }
+      comma_app_state::Part::Said(text) =>
+        if text.trim().length() > 0 {
+          return false
+        }
+      _ => return false
+    }
+  }
+  has_hidden_widget
+}
+
+fn ui_widget_card(parent : view::View, m : comma_app_state::AppModel, w : comma_app_state::UiWidget) -> view::View {
+  parent.box(fn(card : view::View) -> Unit {
+    let h = m.spaces_home
+    let hidden_in_chat = card.memo_by(fn() {
+      ui_widget_hidden_in_chat(m, w)
+    }, fn(a, b) { a == b })
+    card.switch_by(hidden_in_chat, fn(slot : view::View, hidden : Bool) -> Unit {
+      if hidden {
+        return
+      }
+      let _ = ui_widget_node(slot, m, w)
+      if w.content_id == "" {
+        return
+      }
+      let offered = slot.memo_by(fn() {
+        h.ready.get() && m.home_widget_of_page(w.content_id) is None && !m.home_awaits(w.message_id)
+      }, fn(a, b) { a == b })
+      slot.show(offered, at_once=true, fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+      // (the Space picked, else the one open)
+      let chosen = signals::signal("")
+      let target = fn() -> String {
+        let to = chosen.get()
+        if h.layout.get().space(to) is Some(_) { to } else { h.active.get() }
+      }
+      let target_name = fn() -> String {
+        match h.layout.get().space(target()) {
+          Some(s) => space_name(s)
+          None => msg("nav_home")
+        }
+      }
+      let layer = layer_over(foot, chat_layer())
+      let multi = fn() -> Bool { layer is Some(_) && h.layout.get().spaces.length() > 1 }
+      let add_label = fn() -> String {
+        if multi() { add_to_space_label(target_name()) } else { msg("home_widget_add_to_home") }
+      }
+      // Unified 28px rounded pill (single button when 1 Space; split pill with 1px divider + chevron when >1 Space).
+      let _ = foot.box(fn(pill : view::View) -> Unit {
+        let _ = pill
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+        .clips(view::Live::Is(true))
+        comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+        let _ = plain_button(pill, add_label, fn() {
+          let layout = h.layout.untracked()
+          let space = layout.space(signals::untracked(target)).unwrap_or(layout.home())
+          let name = generated_title(w)
+          m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesAdd(comma_app_state::HomeWidget::{
+            ..comma_app_state::HomeWidget::new("", space.id, comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Large, title=if name == "" { msg("home_widget_menu") } else { name }),
+            page: Some(w),
+            source: w.message_id,
+          }, space_name(space))))
+        }, fn(b : view::View) {
+          let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+          let _ = b
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_xs))
+          .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+          .padding(view::Live::By(fn() { (comma_tokens::space_md, 0.0, if multi() { comma_tokens::space_sm } else { comma_tokens::space_md }, 0.0) }))
+          .ground(view::Live::By(fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.bg_primary) }))
+          .ring(view::Live::By(fn() { if b.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
+          let _ = comma_ui::icon_node(b, ic("SquareGridCircleIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_secondary })
+          let _ = words_node(b, add_label, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        }, hover_ground=false)
+        match layer {
+          Some(l) => pill.show(multi, at_once=true, fn(split : view::View) -> Unit {
+            let _ = split.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_ui::tw(7.0))))
+            let _ = split.box(fn(sep : view::View) -> Unit {
+              let _ = sep.width(view::Live::Is(Some(comma_tokens::border_width_default))).height(view::Live::Is(Some(comma_ui::tw(4.0)))).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+            })
+            let open = signals::signal(false)
+            let aria = fn() -> String { msg("home_widget_in_space", args=[("space", target_name())]) }
+            let chev = plain_button(split, aria, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, fn(b : view::View) {
+              let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || open.get() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+              let _ = b
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+              .padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_sm, 0.0)))
+              .ground(view::Live::By(fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(b), c.bg_primary) }))
+              .ring(view::Live::By(fn() { if b.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_gray()) } else { (0.0, 0.0, 0L) } }))
+              let _ = comma_ui::icon_node(b, ic("ChevronDownSmallIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_tertiary })
+            }, hover_ground=false)
+            comma_ui::menu_node(l, chev, open, fn() {
+              let rows : Array[comma_ui::MenuRow] = []
+              for s in h.layout.get().spaces {
+                let id = s.id
+                rows.push(space_menu_row(s, fn() { comma_ui::cause(fn() { chosen.set(id) }) }, filled=space_icons_filled(m), checked=id == target()))
+              }
+              rows
+            }, label=msg("home_space_region"), width=comma_ui::tw(48.0))
+          })
+          None => ()
+        }
+      })
+    })
+    })
+  })
+}

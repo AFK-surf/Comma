@@ -1,7 +1,9 @@
 defmodule SalixAgent.PrivacyCftPolicy do
   @moduledoc """
-  Fail-closed tool allowlist for the Agents of a `privacy` Group: the global
-  privacy Feishu / Lark bot of a CFT organization.
+  Fail-closed tool allowlist for the Agents that answer one chat on their
+  own: every Agent of a `privacy` Group (the global privacy Feishu / Lark bot
+  of a CFT organization), and in any other Group the Workers of its external
+  Feishu, Lark and Telegram chats.
 
   Each chat the bot is in has its own Worker (`purpose` `privacy_cft_worker`)
   and its own Task (`SalixIM.PrivacyCftRouter`). The Worker's scope
@@ -27,19 +29,24 @@ defmodule SalixAgent.PrivacyCftPolicy do
       runs one, and never with the app's identity. A scope without
       `chat_type`, or with any other value, is not a private chat.
     * `:external` - a Worker of an external chat, or of a chat whose kind
-      could not be read. As `:internal`, without `/org`, without the
-      organization and Group skills, and without the sign-in.
+      could not be read. As `:internal`, without the organization and Group
+      skills and without the sign-in, and with only what
+      `SalixAgent.ExternalChatPolicy` allows every external chat in place of
+      `/org`: files under `/org/external` and read-only MCP tools marked for
+      external chats. A Telegram chat has no history to read.
     * `:unbound` - any other Agent of a `privacy` Group, or a Worker whose
       scope is missing or unreadable. Only the public web.
 
   Nothing else is offered or run: no `/memory`, no other conversations, no
-  other chats, no files outside `/org`, no stations, no Loops, no MCP, no
-  writes. A Worker answers in its own Task (`im_api.internal.send_message`
+  other chats, no files outside `/org`, no stations, no Loops, no other MCP
+  tool, no writes. A Worker answers in its own Task (`im_api.internal.send_message`
   takes only a Conversation the Agent is a participant of); the Task's
   provider Participant carries that answer to the chat.
 
   `SalixAgent.AgentControl` keeps the purpose immutable.
   """
+
+  alias SalixAgent.ExternalChatPolicy
 
   @purpose "privacy_cft_worker"
 
@@ -93,7 +100,7 @@ defmodule SalixAgent.PrivacyCftPolicy do
   end
 
   defp bound_scope?(%{"provider" => provider, "connect_id" => connect, "chat_id" => chat})
-       when provider in ["feishu", "lark"] and is_binary(connect) and connect != "" and
+       when provider in ["feishu", "lark", "telegram"] and is_binary(connect) and connect != "" and
               is_binary(chat) and chat != "",
        do: true
 
@@ -130,6 +137,9 @@ defmodule SalixAgent.PrivacyCftPolicy do
   @doc "Whether this round runs under the privacy policy."
   def restricted?(ctx), do: policy(ctx) != :ordinary
 
+  @doc "Whether this round is an Agent of a `privacy` Group bound to no chat."
+  def unbound?(ctx), do: policy(ctx) == :unbound
+
   @doc "Whether this round may see the organization and Group skills and `/org`."
   def organization_context?(ctx), do: policy(ctx) in [:ordinary, :internal]
 
@@ -144,7 +154,8 @@ defmodule SalixAgent.PrivacyCftPolicy do
         name in @common
 
       :external ->
-        name in @common or name in @worker or chat_read?(ctx, name)
+        name in @common or name in @worker or chat_read?(ctx, name) or
+          ExternalChatPolicy.allowed_tool?(ctx, name)
 
       :internal ->
         name in @common or name in @worker or name in @sign_in or chat_read?(ctx, name) or
@@ -155,13 +166,23 @@ defmodule SalixAgent.PrivacyCftPolicy do
     end
   end
 
-  def allowed_disclosure?(ctx, candidate) when is_map(candidate),
-    do: allowed_tool?(ctx, candidate["name"])
+  def allowed_disclosure?(ctx, candidate) when is_map(candidate) do
+    allowed_tool?(ctx, candidate["name"]) or
+      (policy(ctx) == :external and ExternalChatPolicy.allowed_entry?(candidate))
+  end
+
+  @doc "The chat of an `:external` round (`SalixAgent.ExternalChatPolicy.scope/1`), else `nil`."
+  @spec external_scope(map()) :: map() | nil
+  def external_scope(ctx) do
+    if policy(ctx) == :external,
+      do: ctx |> scope() |> Map.take(~w(provider connect_id chat_id chat_type))
+  end
 
   @doc """
   `:ok`, or `{:error, :blocked}` for a call this round may not make. A chat
   read must name the Worker's own connect and chat. A file read must name a
-  path under `/org` (an `:internal` Worker only) or under the skills mount.
+  path under `/org` or the skills mount for an `:internal` Worker, and under
+  `/org/external` for an `:external` one.
   """
   def authorize_call(ctx, name, args) do
     name = to_string(name || "")
@@ -172,6 +193,8 @@ defmodule SalixAgent.PrivacyCftPolicy do
       not is_map(args) -> {:error, :blocked}
       chat_read?(ctx, name) -> own_chat(ctx, args)
       personal_doc_read?(ctx, name) -> own_connect(ctx, args)
+      name in @common or name in @worker -> :ok
+      policy(ctx) == :external -> ExternalChatPolicy.authorize_call(name, args)
       name in @org_reads -> readable_path(ctx, name, args)
       true -> :ok
     end
@@ -209,7 +232,8 @@ defmodule SalixAgent.PrivacyCftPolicy do
   @doc "Whether `path` is the skills mount or under it, after `.` and `..` are resolved."
   def skills_path?(path), do: under?(path, @skills_prefix)
 
-  defp under?(path, prefix) when is_binary(path) do
+  @doc "Whether `path` is `prefix` or under it, after `.` and `..` are resolved."
+  def under?(path, prefix) when is_binary(path) do
     if String.starts_with?(path, "/") and String.valid?(path) and
          not String.contains?(path, [<<0>>, "\\"]) do
       expanded = Path.expand(path, "/")
@@ -219,16 +243,13 @@ defmodule SalixAgent.PrivacyCftPolicy do
     end
   end
 
-  defp under?(_path, _prefix), do: false
+  def under?(_path, _prefix), do: false
 
   @doc """
   Whether a write to the Organization Drive may run in this round: never
   under the privacy policy, whatever the tool.
   """
   def organization_write?(ctx), do: policy(ctx) == :ordinary
-
-  @doc "Whether an Organization Drive read may run in this round."
-  def organization_read?(ctx), do: organization_context?(ctx)
 
   defp chat_read?(ctx, name) do
     case scope(ctx) do

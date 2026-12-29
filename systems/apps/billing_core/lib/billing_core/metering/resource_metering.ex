@@ -2,43 +2,84 @@ defmodule BillingCore.ResourceMetering do
   @moduledoc """
   VM/storage resource metering seam.
 
-  Callers pass already-attributed facts. The seam writes the typed analytics row
-  first through a mockable sink, then charges through the shared charge engine.
-  Missing owners are reported as unattributed rows and are not charged.
+  Callers pass already-attributed facts. The seam charges through the shared
+  charge engine first, then writes the typed analytics row best-effort through
+  a mockable sink. Missing owners are reported as unattributed rows and are not
+  charged.
   """
 
-  alias BillingCore.Charges
+  require Logger
 
   def meter_vm_interval(attrs), do: meter(:vm, attrs)
   def meter_storage_sample(attrs), do: meter(:storage, attrs)
 
   defp meter(kind, attrs) do
     row = typed_row(kind, attrs)
-    _ = shadow_fee_control(kind, attrs)
 
-    with {:ok, _} <- sink(attrs).insert([row]) do
+    result =
       cond do
         owner_present?(attrs) and billable_meter?(kind, attrs) ->
           charge(kind, attrs)
 
         owner_present?(attrs) ->
-          uncharged_result(:pending_pricing, row, attrs)
+          {:pending_pricing, row}
 
         true ->
-          uncharged_result(:unattributed, row, attrs)
+          {:unattributed, row}
       end
-    end
+
+    _ = emit_analytics(kind, row, attrs)
+    result
   end
 
-  defp uncharged_result(status, row, %{state: %BillingCore.State{} = state}),
-    do: {status, row, state}
+  defp emit_analytics(kind, row, attrs) do
+    case sink(attrs) do
+      false ->
+        :ok
 
-  defp uncharged_result(status, row, _attrs), do: {status, row}
+      nil ->
+        :ok
 
-  defp charge(kind, %{state: %BillingCore.State{}} = attrs) do
-    attrs
-    |> Map.put(:resource_kind, kind)
-    |> Charges.charge_meter_event()
+      SalixAnalytics.TypedSinkWorker ->
+        case SalixAnalytics.TypedSinkWorker.enqueue([row]) do
+          :ok ->
+            :ok
+
+          other ->
+            Logger.warning(
+              "resource metering analytics enqueue failed kind=#{inspect(kind)} source_key=#{inspect(attrs[:source_key])} reason=#{inspect(other)}"
+            )
+
+            :ok
+        end
+
+      sink_mod ->
+        case sink_mod.insert([row]) do
+          {:ok, _} ->
+            :ok
+
+          other ->
+            Logger.warning(
+              "resource metering analytics write failed kind=#{inspect(kind)} source_key=#{inspect(attrs[:source_key])} reason=#{inspect(other)}"
+            )
+
+            :ok
+        end
+    end
+  rescue
+    exception ->
+      Logger.warning(
+        "resource metering analytics write raised kind=#{inspect(kind)} source_key=#{inspect(attrs[:source_key])} error=#{inspect(exception.__struct__)}"
+      )
+
+      :ok
+  catch
+    kind_err, reason ->
+      Logger.warning(
+        "resource metering analytics write exited kind=#{inspect(kind)} source_key=#{inspect(attrs[:source_key])} kind=#{inspect(kind_err)} reason=#{inspect(reason)}"
+      )
+
+      :ok
   end
 
   defp charge(kind, attrs) do
@@ -167,44 +208,12 @@ defmodule BillingCore.ResourceMetering do
   defp timestamp_ms(value) when is_integer(value), do: DateTime.from_unix!(value, :millisecond)
   defp timestamp_ms(value), do: value
 
+  defp sink(%{typed_sink: false}), do: nil
+
   defp sink(attrs),
     do:
       attrs[:typed_sink] ||
         SystemsRuntime.get_env(:billing_core, :typed_sink, SalixAnalytics.TypedSinkWorker)
-
-  defp shadow_fee_control(kind, attrs) do
-    context =
-      attrs
-      |> common()
-      |> Map.put(:entrypoint, attrs[:entrypoint] || default_entrypoint(kind))
-      |> Map.put(:source_key, "fee:#{kind}:#{attrs[:source_key]}")
-
-    if not owner_present?(attrs) do
-      :ok
-    else
-      BillingCore.FeeControl.check_cached(%{
-        billing_account_id: context.billing_account_id,
-        resource_kind: kind,
-        provider: attrs[:provider],
-        sku: attrs[:sku],
-        repo: attrs[:repo],
-        sql_runner: attrs[:sql_runner],
-        estimated_credits: attrs[:estimated_credits] || 0,
-        balance_snapshot: attrs[:balance_snapshot] || 0,
-        typed_sink: attrs[:fee_control_typed_sink] || attrs[:typed_sink],
-        row_context: context,
-        source: "resource_metering",
-        source_key: context.source_key,
-        force_refresh: attrs[:force_refresh] || fee_env(:force_refresh),
-        probe: attrs[:probe],
-        probe_rate: attrs[:probe_rate] || fee_env(:probe_rate)
-      })
-    end
-  rescue
-    _ -> :ok
-  catch
-    _, _ -> :ok
-  end
 
   defp default_entrypoint(:vm), do: "cloud_vm_sweeper"
   defp default_entrypoint(:storage), do: "storage_snapshot"
@@ -212,7 +221,4 @@ defmodule BillingCore.ResourceMetering do
   defp default_component(:storage), do: :byte_second
   defp default_meter_unit(:vm), do: :second
   defp default_meter_unit(:storage), do: :byte_second
-
-  defp fee_env(key),
-    do: SystemsRuntime.get_env(:billing_core, :fee_control, []) |> Keyword.get(key)
 end

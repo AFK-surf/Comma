@@ -60,7 +60,7 @@ defmodule SalixIM.OperatorAudience do
   alias SalixIM.Provider.Lark.API, as: LarkAPI
   alias SalixIM.Provider.OperationRegistry
   alias SalixIM.Provider.Slack.API, as: SlackAPI
-  alias SalixIM.Provider.Slack.AudiencePlacement
+  alias SalixIM.Provider.Slack.{AudiencePlacement, WorkspaceMember}
 
   @type audience :: :internal_only | :external | :unknown
   @type ignore_reason :: :external_chat | :audience_unknown
@@ -569,6 +569,19 @@ defmodule SalixIM.OperatorAudience do
     event_type = trim(metadata["event_type"])
 
     cond do
+      event_type == "onboarding_report" ->
+        if sender_id != "" or trim(metadata["sender_id"]) != "" do
+          {:error, {:ignored, :audience_unknown}}
+        else
+          case trim(metadata["recipient_user_id"]) do
+            "" ->
+              {:error, {:ignored, :audience_unknown}}
+
+            recipient_id ->
+              admit_slack_onboarding_recipient(connect, recipient_id, opts)
+          end
+        end
+
       sender_id != "" ->
         case classify_slack_user(connect, sender_id, opts) do
           :internal_only -> :ok
@@ -624,6 +637,34 @@ defmodule SalixIM.OperatorAudience do
 
   defp admit_inbound_sender(_provider, _connect, _metadata, _source_message_id, _opts),
     do: {:error, {:ignored, :audience_unknown}}
+
+  defp admit_slack_onboarding_recipient(connect, recipient_id, opts) do
+    if Regex.match?(@slack_user_id_regex, recipient_id) do
+      deadline_ms = Keyword.get(opts, :deadline_ms)
+
+      fetch_user =
+        Keyword.get(opts, :fetch_user, &live_slack_user_record(connect, &1, deadline_ms))
+
+      case fetch_user.(recipient_id) do
+        {:ok, %{"id" => ^recipient_id} = user} ->
+          cond do
+            WorkspaceMember.full_member?(connect, user) ->
+              :ok
+
+            user["deleted"] == true or user["is_invited_user"] == true ->
+              {:error, {:ignored, :audience_unknown}}
+
+            true ->
+              {:error, {:ignored, :external_chat}}
+          end
+
+        _unavailable ->
+          {:error, {:ignored, :audience_unknown}}
+      end
+    else
+      {:error, {:ignored, :audience_unknown}}
+    end
+  end
 
   defp slack_triage_app_handoff?(connect, metadata, source_message_id) do
     message_ts = trim(metadata["message_ts"])
@@ -1332,6 +1373,30 @@ defmodule SalixIM.OperatorAudience do
   # ---------------------------------------------------------------------------
   # Slack live reads
   # ---------------------------------------------------------------------------
+
+  defp live_slack_user_record(connect, user_id, deadline_ms) do
+    case slack_deadline_opts(deadline_ms) do
+      :expired ->
+        :error
+
+      req_opts ->
+        case SlackAPI.request_form(
+               SlackAPI.installation(connect),
+               "users.info",
+               [user: user_id],
+               req_opts
+             ) do
+          %{"user" => %{} = user} -> {:ok, user}
+          _other -> :error
+        end
+    end
+  rescue
+    exception in [SlackAPI.Error, ArgumentError] ->
+      Logger.debug("operator audience: slack users.info failed: #{Exception.message(exception)}")
+      :error
+  catch
+    _kind, _reason -> :error
+  end
 
   defp live_slack_placement(connect, user_id, deadline_ms) do
     case slack_deadline_opts(deadline_ms) do

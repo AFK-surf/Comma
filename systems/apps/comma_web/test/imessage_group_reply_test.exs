@@ -1778,6 +1778,616 @@ defmodule CommaWeb.IMessageGroupReplyTest do
       refute Map.has_key?(user_msg, :native_content_trusted)
       assert user_msg.content =~ "@Comma look at this [attachment]"
     end
+
+    test "replied-to video attaches keyframes + transcript, stages raw video into requester VFS, and marks relative ages",
+         %{resolved_alice: %{workspace: workspace} = resolved} do
+      test_pid = self()
+
+      {ev, base_msg} =
+        group_mention_event("msg-video-reply-1", @alice, "check social media coverage on this")
+
+      msg =
+        base_msg
+        |> Map.put("reply_to_message_id", "msg-parent-video")
+        |> Map.put("created_at", "2026-12-28T06:39:54Z")
+
+      replied_video = %{
+        "id" => "msg-parent-video",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T06:39:19Z",
+        "sentBy" => %{"id" => @alice_user, "handle" => @alice},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-video-1"}
+      }
+
+      old_tweet = %{
+        "id" => "msg-old-tweet",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-27T13:00:00Z",
+        "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+        "content" => %{"type" => "text", "text" => "https://x.com/example/status/1"}
+      }
+
+      raw_video_bytes = "REAL_MOV_CONTAINER_BYTES_123456"
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev, msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 get_message: fn "msg-parent-video" -> {:ok, replied_video} end,
+                 list_space_messages: fn @group_space, @agent_user, 25 ->
+                   {:ok, [replied_video, old_tweet]}
+                 end,
+                 fetch_media: fn "att-video-1" ->
+                   {:ok,
+                    %{
+                      kind: :video,
+                      attachment_id: "att-video-1",
+                      name: "IMG_1736.mov",
+                      mime: "video/quicktime",
+                      size: byte_size(raw_video_bytes),
+                      duration_ms: 12_400,
+                      has_audio?: true,
+                      raw_bytes: raw_video_bytes,
+                      frames: [
+                        %{timestamp_ms: 1_550, mime: "image/jpeg", data: "jpg-frame-1"},
+                        %{timestamp_ms: 6_200, mime: "image/jpeg", data: "jpg-frame-2"},
+                        %{timestamp_ms: 10_850, mime: "image/jpeg", data: "jpg-frame-3"}
+                      ]
+                    }}
+                 end,
+                 transcribe_video: fn ^raw_video_bytes, "IMG_1736.mov" ->
+                   send(test_pid, {:transcribed, "IMG_1736.mov"})
+                   {:ok, %{transcript: "Breaking news from downtown launch event."}}
+                 end,
+                 llm_complete: fn [sys_msg, user_msg] = messages, tools, _opts, _id ->
+                   send(test_pid, {:video_llm, sys_msg, user_msg, messages, tools})
+                   {:final, "Here is the latest coverage of the downtown launch event."}
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-vid-1"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert_received {:transcribed, "IMG_1736.mov"}
+      assert_received {:video_llm, _sys_msg, user_msg, messages, tools}
+      assert user_msg.native_content_trusted == true
+
+      blocks = Jason.decode!(user_msg.content)
+      assert length(blocks) == 4
+      [%{"type" => "text", "text" => prompt_text} | image_blocks] = blocks
+
+      assert [staged_path] =
+               SalixAgent.AgentWorkspace.list(
+                 workspace["router_agent_id"],
+                 "/imessage/group_attachments/"
+               )
+
+      assert String.ends_with?(staged_path, "IMG_1736.mov")
+
+      assert {:ok, ^raw_video_bytes} =
+               SalixAgent.AgentWorkspace.read(workspace["router_agent_id"], staged_path)
+
+      assert prompt_text =~ staged_path
+      assert prompt_text =~ "Breaking news from downtown launch event."
+      assert prompt_text =~ "-17h"
+      assert prompt_text =~ "-35s"
+
+      assert Enum.map(image_blocks, &get_in(&1, ["image_url", "url"])) == [
+               "data:image/jpeg;base64," <> Base.encode64("jpg-frame-1"),
+               "data:image/jpeg;base64," <> Base.encode64("jpg-frame-2"),
+               "data:image/jpeg;base64," <> Base.encode64("jpg-frame-3")
+             ]
+
+      for {protocol, model} <- [
+            {"chat", "deepseek-flash"},
+            {"responses", "gpt-6.1-sol"},
+            {"anthropic", "claude-sonnet-4-6"}
+          ] do
+        cfg =
+          SalixVerifiedKernel.Provider.Request.config(
+            %{"protocol" => protocol, "model" => model},
+            "sk-test",
+            nil
+          )
+
+        body =
+          SalixVerifiedKernel.Provider.Request.body(protocol, cfg, messages, tools, :complete)
+
+        case protocol do
+          "chat" ->
+            user_out = Enum.find(body["messages"], &(&1["role"] == "user"))
+            assert Enum.count(user_out["content"], &(&1["type"] == "image_url")) == 3
+
+          "responses" ->
+            user_out = Enum.find(body["input"], &(&1["role"] == "user"))
+            assert Enum.count(user_out["content"], &(&1["type"] == "input_image")) == 3
+
+          "anthropic" ->
+            user_out = Enum.find(body["messages"], &(&1["role"] == "user"))
+            assert Enum.count(user_out["content"], &(&1["type"] == "image")) == 3
+        end
+      end
+
+      episode_path =
+        "/memory/episodes/" <> Date.to_iso8601(DateTime.to_date(SystemsClock.utc_now())) <> ".md"
+
+      assert {:ok, episode_body} =
+               SalixAgent.AgentWorkspace.read(workspace["router_agent_id"], episode_path)
+
+      assert episode_body =~ "msg-video-reply-1"
+      assert episode_body =~ staged_path
+      refute episode_body =~ Base.encode64("jpg-frame-1")
+    end
+
+    test "oversized videos and unsupported files stay text-only and expose filenames and failure reasons",
+         %{resolved_alice: resolved} do
+      test_pid = self()
+      {ev, base_msg} = group_mention_event("msg-unreadable-1", @alice, "summarize this")
+
+      msg =
+        base_msg
+        |> Map.put("reply_to_message_id", "msg-huge-vid")
+        |> Map.put("created_at", "2026-12-28T06:45:00Z")
+
+      replied_video = %{
+        "id" => "msg-huge-vid",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T06:44:40Z",
+        "sentBy" => %{"id" => @alice_user, "handle" => @alice},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-huge-vid"}
+      }
+
+      pdf_msg = %{
+        "id" => "msg-pdf-old",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T05:44:00Z",
+        "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-pdf-old"}
+      }
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev, msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 get_message: fn "msg-huge-vid" -> {:ok, replied_video} end,
+                 list_space_messages: fn @group_space, @agent_user, 25 ->
+                   {:ok, [replied_video, pdf_msg]}
+                 end,
+                 fetch_media: fn
+                   "att-huge-vid" ->
+                     {:unreadable,
+                      %{
+                        attachment_id: "att-huge-vid",
+                        kind: "video",
+                        name: "huge.mov",
+                        mime: "video/quicktime",
+                        size: 50 * 1024 * 1024,
+                        reason: :oversized
+                      }}
+
+                   "att-pdf-old" ->
+                     {:unreadable,
+                      %{
+                        attachment_id: "att-pdf-old",
+                        kind: "pdf",
+                        name: "spec.pdf",
+                        mime: "application/pdf",
+                        size: 1024,
+                        reason: :unsupported_format
+                      }}
+                 end,
+                 llm_complete: fn [_sys, user_msg], _tools, _opts, _id ->
+                   send(test_pid, {:unreadable_user, user_msg})
+                   {:final, "That video is too large for me to view directly."}
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-unr-1"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert_received {:unreadable_user, user_msg}
+      refute Map.has_key?(user_msg, :native_content_trusted)
+      assert user_msg.content =~ "spec.pdf"
+      assert user_msg.content =~ "unsupported_format"
+      assert user_msg.content =~ "huge.mov"
+      assert user_msg.content =~ "oversized"
+      refute user_msg.content =~ "[attachment]"
+    end
+
+    test "priority video still stages raw bytes when preview fails, while background videos and nil-id items are not staged or transcribed",
+         %{resolved_alice: %{workspace: workspace} = resolved} do
+      test_pid = self()
+      {ev, base_msg} = group_mention_event("msg-stage-decoupled-1", @alice, "save this clip")
+
+      msg =
+        base_msg
+        |> Map.put("reply_to_message_id", "msg-priority-vid")
+        |> Map.put("created_at", "2026-12-28T06:50:00Z")
+
+      priority_video = %{
+        "id" => "msg-priority-vid",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T06:49:45Z",
+        "sentBy" => %{"id" => @alice_user, "handle" => @alice},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-priority-timeout"}
+      }
+
+      bg_video = %{
+        "id" => "msg-bg-vid",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T06:48:00Z",
+        "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-bg-vid"}
+      }
+
+      raw_priority = "RAW_PRIORITY_MOV_BYTES"
+      raw_bg = "RAW_BACKGROUND_MOV_BYTES"
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev, msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 get_message: fn "msg-priority-vid" -> {:ok, priority_video} end,
+                 list_space_messages: fn @group_space, @agent_user, 25 ->
+                   {:ok, [priority_video, bg_video]}
+                 end,
+                 fetch_media: fn
+                   "att-priority-timeout" ->
+                     {:unreadable,
+                      %{
+                        attachment_id: "att-priority-timeout",
+                        kind: "video",
+                        name: "timeout_clip.mov",
+                        mime: "video/quicktime",
+                        size: byte_size(raw_priority),
+                        reason: :video_preview_timeout,
+                        raw_bytes: raw_priority
+                      }}
+
+                   "att-bg-vid" ->
+                     {:ok,
+                      %{
+                        kind: :video,
+                        attachment_id: "att-bg-vid",
+                        name: "other_member.mov",
+                        mime: "video/quicktime",
+                        size: byte_size(raw_bg),
+                        duration_ms: 5_000,
+                        has_audio?: true,
+                        raw_bytes: raw_bg,
+                        frames: [%{timestamp_ms: 1_000, mime: "image/jpeg", data: "bg-jpg"}]
+                      }}
+                 end,
+                 transcribe_video: fn _bytes, filename ->
+                   send(test_pid, {:transcribed, filename})
+                   {:ok, %{transcript: "should not run for background"}}
+                 end,
+                 llm_complete: fn [_sys, user_msg], _tools, _opts, _id ->
+                   send(test_pid, {:decoupled_user, user_msg})
+                   {:final, "Saved your video even though preview timed out."}
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-dec-1"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      refute_received {:transcribed, "other_member.mov"}
+      assert_received {:decoupled_user, user_msg}
+
+      [%{"type" => "text", "text" => prompt_text} | image_blocks] =
+        Jason.decode!(user_msg.content)
+
+      assert Enum.map(image_blocks, &get_in(&1, ["image_url", "url"])) == [
+               "data:image/jpeg;base64," <> Base.encode64("bg-jpg")
+             ]
+
+      # Only the replied-to priority video is staged in requester VFS; background video is not.
+      assert [staged_path] =
+               SalixAgent.AgentWorkspace.list(
+                 workspace["router_agent_id"],
+                 "/imessage/group_attachments/"
+               )
+
+      assert String.ends_with?(staged_path, "timeout_clip.mov")
+      assert prompt_text =~ staged_path
+
+      assert {:ok, ^raw_priority} =
+               SalixAgent.AgentWorkspace.read(workspace["router_agent_id"], staged_path)
+
+      # When trigger has no reply_to_message_id, a history item with nil id must never be treated as replied_parent.
+      {ev2, msg2} = group_mention_event("msg-nil-parent-1", @alice, "hello group")
+
+      nil_id_item = %{
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-nil-id-vid"}
+      }
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev2, msg2, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 list_space_messages: fn @group_space, @agent_user, 25 -> {:ok, [nil_id_item]} end,
+                 fetch_media: fn "att-nil-id-vid" ->
+                   {:ok,
+                    %{
+                      kind: :video,
+                      attachment_id: "att-nil-id-vid",
+                      name: "nil_id.mov",
+                      mime: "video/quicktime",
+                      size: 10,
+                      duration_ms: 4_000,
+                      has_audio?: true,
+                      raw_bytes: "0123456789",
+                      frames: [%{timestamp_ms: 1_000, mime: "image/jpeg", data: "nil-jpg"}]
+                    }}
+                 end,
+                 stage_attachment: fn _agent, path, _bytes, _ctx ->
+                   send(test_pid, {:unexpected_stage, path})
+                   {:ok, path}
+                 end,
+                 transcribe_video: fn _bytes, filename ->
+                   send(test_pid, {:unexpected_transcribe, filename})
+                   {:ok, %{transcript: "unexpected"}}
+                 end,
+                 llm_complete: fn [_sys, user_msg2], _tools, _opts, _id ->
+                   send(test_pid, {:nil_parent_user, user_msg2})
+                   {:final, "Hi!"}
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-nil-1"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      refute_received {:unexpected_stage, _}
+      refute_received {:unexpected_transcribe, _}
+      assert_received {:nil_parent_user, user_msg2}
+      [_text_block | nil_images] = Jason.decode!(user_msg2.content)
+
+      assert Enum.map(nil_images, &get_in(&1, ["image_url", "url"])) == [
+               "data:image/jpeg;base64," <> Base.encode64("nil-jpg")
+             ]
+
+      assert [^staged_path] =
+               SalixAgent.AgentWorkspace.list(
+                 workspace["router_agent_id"],
+                 "/imessage/group_attachments/"
+               )
+    end
+
+    test "evicting an older background video under the 8 KiB rendered history budget drops its frames and keeps indices aligned",
+         %{resolved_alice: resolved} do
+      test_pid = self()
+      {ev, base_msg} = group_mention_event("msg-evict-1", @alice, "explain this clip")
+
+      msg =
+        base_msg
+        |> Map.put("reply_to_message_id", "msg-parent-evict")
+        |> Map.put("created_at", "2026-12-28T07:00:00Z")
+
+      old_bg_video = %{
+        "id" => "msg-old-bg",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T06:55:00Z",
+        "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-old-bg"}
+      }
+
+      parent_video = %{
+        "id" => "msg-parent-evict",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T06:56:00Z",
+        "sentBy" => %{"id" => @alice_user, "handle" => @alice},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-parent-evict"}
+      }
+
+      # 15 recent filler messages * ~490 bytes ~= 7.4 KiB: fits with old_bg_video before transcript expansion,
+      # but once parent_video expands its 1,100-byte transcript, old_bg_video is evicted.
+      fillers =
+        for i <- 1..15 do
+          %{
+            "id" => "msg-fill-#{i}",
+            "space" => %{"id" => @group_space},
+            "status" => "received",
+            "createdAt" =>
+              "2026-12-28T06:57:#{String.pad_leading(Integer.to_string(i), 2, "0")}Z",
+            "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+            "content" => %{
+              "type" => "text",
+              "text" => "filler-#{i}-" <> String.duplicate("x", 455)
+            }
+          }
+        end
+
+      long_transcript = String.duplicate("spoken transcript segment ", 45)
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev, msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 get_message: fn "msg-parent-evict" -> {:ok, parent_video} end,
+                 list_space_messages: fn @group_space, @agent_user, 25 ->
+                   {:ok, Enum.reverse([old_bg_video, parent_video | fillers])}
+                 end,
+                 fetch_media: fn
+                   "att-parent-evict" ->
+                     {:ok,
+                      %{
+                        kind: :video,
+                        attachment_id: "att-parent-evict",
+                        name: "replied.mov",
+                        mime: "video/quicktime",
+                        size: 32,
+                        duration_ms: 8_000,
+                        has_audio?: true,
+                        raw_bytes: "REPLIED_RAW_BYTES",
+                        frames: [
+                          %{timestamp_ms: 2_000, mime: "image/jpeg", data: "parent-jpg-1"},
+                          %{timestamp_ms: 6_000, mime: "image/jpeg", data: "parent-jpg-2"}
+                        ]
+                      }}
+
+                   "att-old-bg" ->
+                     {:ok,
+                      %{
+                        kind: :video,
+                        attachment_id: "att-old-bg",
+                        name: "evicted_bg.mov",
+                        mime: "video/quicktime",
+                        size: 32,
+                        duration_ms: 6_000,
+                        has_audio?: false,
+                        raw_bytes: "BG_RAW_BYTES",
+                        frames: [
+                          %{timestamp_ms: 1_500, mime: "image/jpeg", data: "bg-evicted-jpg-1"},
+                          %{timestamp_ms: 4_500, mime: "image/jpeg", data: "bg-evicted-jpg-2"}
+                        ]
+                      }}
+                 end,
+                 transcribe_video: fn "REPLIED_RAW_BYTES", "replied.mov" ->
+                   {:ok, %{transcript: long_transcript}}
+                 end,
+                 llm_complete: fn [_sys, user_msg], _tools, _opts, _id ->
+                   send(test_pid, {:evict_user, user_msg})
+                   {:final, "Explained replied clip."}
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-ev-1"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert_received {:evict_user, user_msg}
+
+      [%{"type" => "text", "text" => prompt_text} | image_blocks] =
+        Jason.decode!(user_msg.content)
+
+      # Only the surviving replied-parent frames are attached; evicted background frames are stripped.
+      assert Enum.map(image_blocks, &get_in(&1, ["image_url", "url"])) == [
+               "data:image/jpeg;base64," <> Base.encode64("parent-jpg-1"),
+               "data:image/jpeg;base64," <> Base.encode64("parent-jpg-2")
+             ]
+
+      # Evicted background video is absent from both prompt and images, and image indices stay in 1..2.
+      refute prompt_text =~ "evicted_bg.mov"
+      referenced_indices = Regex.scan(~r/\[image (\d+)\]/, prompt_text) |> Enum.map(&List.last/1)
+      assert referenced_indices == ["1", "2"]
+
+      [history_block | _] = String.split(prompt_text, "\n\n", parts: 2)
+      [_header | history_lines] = String.split(history_block, "\n")
+      assert byte_size(Enum.join(history_lines, "\n")) <= 8_192
+    end
+
+    test "exhausted media deadline stages priority video while skipping optional transcription and remaining attachments",
+         %{resolved_alice: %{workspace: workspace} = resolved} do
+      test_pid = self()
+      {ev, base_msg} = group_mention_event("msg-deadline-1", @alice, "check slow video")
+
+      msg =
+        base_msg
+        |> Map.put("reply_to_message_id", "msg-slow-parent")
+        |> Map.put("created_at", "2026-12-28T07:05:00Z")
+
+      slow_parent = %{
+        "id" => "msg-slow-parent",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T07:04:50Z",
+        "sentBy" => %{"id" => @alice_user, "handle" => @alice},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-slow-parent"}
+      }
+
+      second_item = %{
+        "id" => "msg-slow-second",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T07:04:40Z",
+        "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-slow-second"}
+      }
+
+      third_item = %{
+        "id" => "msg-never-third",
+        "space" => %{"id" => @group_space},
+        "status" => "received",
+        "createdAt" => "2026-12-28T07:04:30Z",
+        "sentBy" => %{"id" => @bob_user, "handle" => @bob},
+        "content" => %{"type" => "attachment", "attachmentId" => "att-never-third"}
+      }
+
+      raw_slow = "SLOW_PRIORITY_VIDEO_BYTES"
+
+      assert :ok =
+               IMessageGroupReply.run_reply(ev, msg, resolved,
+                 resolve_subscription: fn _ -> {:ok, %{key: "package:comma_personal"}} end,
+                 llm_resolver: fn _ -> {:ok, %{"model" => "deepseek-flash"}} end,
+                 admit_billing: fn _, _ -> :ok end,
+                 get_message: fn "msg-slow-parent" -> {:ok, slow_parent} end,
+                 list_space_messages: fn @group_space, @agent_user, 25 ->
+                   {:ok, [slow_parent, second_item, third_item]}
+                 end,
+                 fetch_media: fn id, fetch_opts ->
+                   send(test_pid, {:fetched_media, id, fetch_opts})
+
+                   case id do
+                     "att-slow-parent" ->
+                       # Leave only 1s (< 2s ASR threshold) of the 25s group media budget.
+                       SystemsClock.advance(24_000)
+
+                       {:ok,
+                        %{
+                          kind: :video,
+                          attachment_id: "att-slow-parent",
+                          name: "slow.mov",
+                          mime: "video/quicktime",
+                          size: byte_size(raw_slow),
+                          duration_ms: 8_000,
+                          has_audio?: true,
+                          raw_bytes: raw_slow,
+                          frames: [%{timestamp_ms: 2_000, mime: "image/jpeg", data: "slow-jpg"}]
+                        }}
+
+                     "att-slow-second" ->
+                       # Exhaust the remaining 1s so subsequent attachments are not started.
+                       SystemsClock.advance(2_000)
+                       {:error, :video_preview_timeout}
+                   end
+                 end,
+                 transcribe_video: fn _bytes, filename ->
+                   send(test_pid, {:unexpected_asr, filename})
+                   {:ok, %{transcript: "should be skipped under tight budget"}}
+                 end,
+                 llm_complete: fn [_sys, _user_msg], _tools, _opts, _id ->
+                   {:final, "Checked within budget."}
+                 end,
+                 send_group_reply: fn _, _, _, _, _ -> {:ok, %{"message_id" => "sent-dl-1"}} end
+               )
+
+      assert_received {:group_reply_outcome, "replied"}
+      assert_received {:fetched_media, "att-slow-parent", opts1}
+      assert is_integer(opts1[:deadline_ms])
+      assert opts1[:extract_frames] == true
+      assert_received {:fetched_media, "att-slow-second", _opts2}
+      refute_received {:fetched_media, "att-never-third", _}
+      refute_received {:unexpected_asr, _}
+
+      assert [staged_path] =
+               SalixAgent.AgentWorkspace.list(
+                 workspace["router_agent_id"],
+                 "/imessage/group_attachments/"
+               )
+
+      assert {:ok, ^raw_slow} =
+               SalixAgent.AgentWorkspace.read(workspace["router_agent_id"], staged_path)
+    end
   end
 
   # ---- helpers ----

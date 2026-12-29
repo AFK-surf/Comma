@@ -5,3 +5,4 @@ version = "0.1.0"
 [dependencies]
 http = { workspace = true }
 json = { workspace = true }
+base64 = { workspace = true }

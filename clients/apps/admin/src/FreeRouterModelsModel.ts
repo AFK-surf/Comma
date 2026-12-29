@@ -66,130 +66,152 @@ export function canAddFreeRouterModel(state: FreeRouterModelsState) {
   );
 }
 
-export const makeFreeRouterModelsModel = Effect.gen(function* () {
-  const api = yield* AdminApi;
-  const failures = yield* makeFailures;
-  const confirmation = yield* makeConfirmation;
-  const state = yield* SubscriptionRef.make<FreeRouterModelsState>({
-    error: undefined,
-    models: [],
-    notice: undefined,
-    policy: undefined,
-    provider: "",
-    sku: "",
-  });
-  const loading = yield* FiberHandle.make();
+export const makeFreeRouterModelsModel = makeFreeRouterEditor();
 
-  const update = (change: (current: FreeRouterModelsState) => FreeRouterModelsState) =>
-    SubscriptionRef.update(state, change);
+export function makeFreeRouterEditor(unified = false) {
+  return Effect.gen(function* () {
+    const api = yield* AdminApi;
+    const failures = yield* makeFailures;
+    const confirmation = yield* makeConfirmation;
+    const state = yield* SubscriptionRef.make<FreeRouterModelsState>({
+      error: undefined,
+      models: [],
+      notice: undefined,
+      policy: undefined,
+      provider: "",
+      sku: "",
+    });
+    const loading = yield* FiberHandle.make();
 
-  const load = Effect.gen(function* () {
-    yield* update((current) => ({ ...current, error: undefined, policy: undefined }));
-    yield* api.getFreeRouterModels.pipe(
-      Effect.matchEffect({
-        onFailure: (error) =>
-          failures
-            .read(error, messages.admin_free_load_error())
-            .pipe(
-              Effect.flatMap((message) =>
-                message
-                  ? update((current) => ({ ...current, error: message }))
-                  : Effect.void
-              )
-            ),
-        onSuccess: (policy) =>
-          update((current) => ({ ...current, models: policy.models, policy })),
-      })
-    );
-  });
-  const reload = FiberHandle.run(loading, load).pipe(Effect.asVoid);
-  yield* reload;
+    const update = (
+      change: (current: FreeRouterModelsState) => FreeRouterModelsState
+    ) => SubscriptionRef.update(state, change);
 
-  const save = (key: string, reason: string) =>
-    Effect.gen(function* () {
-      const { models, policy } = yield* SubscriptionRef.get(state);
-      if (!policy) return;
-      const saved = yield* api
-        .updateFreeRouterModels(
-          { revision: policy.revision, models },
-          {
-            confirmation: updateFreeRouterModelsConfirmation,
-            idempotencyKey: key,
-            reason,
-          }
-        )
-        .pipe(
+    const load = Effect.gen(function* () {
+      yield* update((current) => ({ ...current, error: undefined, policy: undefined }));
+      yield* (
+        unified
+          ? api.getPlatformDefaults.pipe(
+              Effect.map((defaults) => defaults.free_router_models)
+            )
+          : api.getFreeRouterModels
+      ).pipe(
+        Effect.matchEffect({
+          onFailure: (error) =>
+            failures
+              .read(error, messages.admin_free_load_error())
+              .pipe(
+                Effect.flatMap((message) =>
+                  message
+                    ? update((current) => ({ ...current, error: message }))
+                    : Effect.void
+                )
+              ),
+          onSuccess: (policy) =>
+            update((current) => ({ ...current, models: policy.models, policy })),
+        })
+      );
+    });
+    const reload = FiberHandle.run(loading, load).pipe(Effect.asVoid);
+    if (!unified) yield* reload;
+
+    const save = (key: string, reason: string) =>
+      Effect.gen(function* () {
+        const { models, policy } = yield* SubscriptionRef.get(state);
+        if (!policy) return;
+        const draft = { revision: policy.revision, models };
+        const metadata = {
+          confirmation: unified
+            ? "update-platform-defaults:platform"
+            : updateFreeRouterModelsConfirmation,
+          idempotencyKey: key,
+          reason,
+        };
+        const saved = yield* (
+          unified
+            ? api
+                .writeModelControl(
+                  { kind: "defaults", payload: { free_router_models: draft } },
+                  metadata
+                )
+                .pipe(
+                  Effect.andThen(api.getPlatformDefaults),
+                  Effect.map((defaults) => defaults.free_router_models)
+                )
+            : api.updateFreeRouterModels(draft, metadata)
+        ).pipe(
           Effect.catch((error) =>
             failures
               .command(error)
               .pipe(Effect.flatMap((message) => Effect.fail(message)))
           )
         );
-      yield* update((current) => ({
-        ...current,
-        models: saved.models,
-        notice: messages.admin_free_saved(),
-        policy: saved,
-      }));
-    });
-
-  const model: FreeRouterModelsModel = {
-    state,
-    confirmation,
-    reload,
-    setField: (field, value) => update((current) => ({ ...current, [field]: value })),
-    addModel: update((current) => {
-      const next = {
-        provider: current.provider.trim().toLowerCase(),
-        sku: current.sku.trim().toLowerCase(),
-      };
-      if (!next.provider || !next.sku || current.models.length >= maxModels)
-        return current;
-      const present = current.models.some(
-        (entry) => entry.provider === next.provider && entry.sku === next.sku
-      );
-      return {
-        ...current,
-        models: present ? current.models : [...current.models, next],
-        provider: "",
-        sku: "",
-      };
-    }),
-    removeModel: (index) =>
-      update((current) => ({
-        ...current,
-        models: current.models.filter((_, position) => position !== index),
-      })),
-    dismissNotice: update((current) => ({ ...current, notice: undefined })),
-    review: Effect.gen(function* () {
-      const current = yield* SubscriptionRef.get(state);
-      if (!freeRouterModelsChanged(current)) return;
-      const { added, removed } = freeRouterModelChanges(current);
-      yield* confirmation.open({
-        changes: [
-          ...added.map((name) => ({
-            label: name,
-            before: messages.admin_charged(),
-            after: messages.admin_free(),
-          })),
-          ...removed.map((name) => ({
-            label: name,
-            before: messages.admin_free(),
-            after: messages.admin_charged(),
-          })),
-        ],
-        explanation: messages.admin_free_explanation(),
-        keyPrefix: "free-router-models",
-        run: save,
-        title: messages.admin_free_save_title(),
-        typed: "free models",
+        yield* update((current) => ({
+          ...current,
+          models: saved.models,
+          notice: messages.admin_free_saved(),
+          policy: saved,
+        }));
       });
-    }),
-    discard: update((current) =>
-      current.policy
-        ? { ...current, models: current.policy.models, provider: "", sku: "" }
-        : current
-    ),
-  };
-  return model;
-});
+
+    const model: FreeRouterModelsModel = {
+      state,
+      confirmation,
+      reload,
+      setField: (field, value) => update((current) => ({ ...current, [field]: value })),
+      addModel: update((current) => {
+        const next = {
+          provider: current.provider.trim().toLowerCase(),
+          sku: current.sku.trim().toLowerCase(),
+        };
+        if (!next.provider || !next.sku || current.models.length >= maxModels)
+          return current;
+        const present = current.models.some(
+          (entry) => entry.provider === next.provider && entry.sku === next.sku
+        );
+        return {
+          ...current,
+          models: present ? current.models : [...current.models, next],
+          provider: "",
+          sku: "",
+        };
+      }),
+      removeModel: (index) =>
+        update((current) => ({
+          ...current,
+          models: current.models.filter((_, position) => position !== index),
+        })),
+      dismissNotice: update((current) => ({ ...current, notice: undefined })),
+      review: Effect.gen(function* () {
+        const current = yield* SubscriptionRef.get(state);
+        if (!freeRouterModelsChanged(current)) return;
+        const { added, removed } = freeRouterModelChanges(current);
+        yield* confirmation.open({
+          changes: [
+            ...added.map((name) => ({
+              label: name,
+              before: messages.admin_charged(),
+              after: messages.admin_free(),
+            })),
+            ...removed.map((name) => ({
+              label: name,
+              before: messages.admin_free(),
+              after: messages.admin_charged(),
+            })),
+          ],
+          explanation: messages.admin_free_explanation(),
+          keyPrefix: "free-router-models",
+          run: save,
+          title: messages.admin_free_save_title(),
+          typed: "free models",
+        });
+      }),
+      discard: update((current) =>
+        current.policy
+          ? { ...current, models: current.policy.models, provider: "", sku: "" }
+          : current
+      ),
+    };
+    return model;
+  });
+}

@@ -2288,15 +2288,24 @@ fn Core::on_work_http(self : Core, gen : Int, req : WorkReq, r : HttpResult, tim
               ("name", rep.name),
               ("source_node_id", rep.source_node_id),
             ]
+            if rep.natural_w > 0 && rep.natural_h > 0 {
+              says.push(("natural_w", rep.natural_w.to_string()))
+              says.push(("natural_h", rep.natural_h.to_string()))
+            }
             if rep.layers.length() > 0 {
               let arr : Array[json::Json] = []
               for ly in rep.layers {
-                arr.push(json::Json::obj([
+                let fields : Array[(String, json::Json)] = [
                   ("file_path", json::Json::Str(ly.file_path)),
                   ("mime_type", json::Json::Str(ly.mime_type)),
                   ("name", json::Json::Str(ly.name)),
                   ("size", json::Json::Int(ly.size)),
-                ]))
+                ]
+                if ly.natural_w > 0 && ly.natural_h > 0 {
+                  fields.push(("natural_w", json::Json::Int(ly.natural_w.to_int64())))
+                  fields.push(("natural_h", json::Json::Int(ly.natural_h.to_int64())))
+                }
+                arr.push(json::Json::obj(fields))
               }
               match json::stringify(json::Json::Array(arr)) {
                 Ok(s) => says.push(("layers_json", s))

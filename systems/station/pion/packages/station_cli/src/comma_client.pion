@@ -1,0 +1,954 @@
+// `comma-client` subcommand (the `comma` CLI agents run).
+// 1:1 with `systems/station/src/connector/comma-client-cli.ts` and `systems/station/src/connector/cli.ts:15-37`.
+// Supports BOTH routes:
+//   1. Main Control API (`COMMA_CLIENT_CONTROL_URL`/`COMMA_CLIENT_ENDPOINT` + `COMMA_CLIENT_CONTROL_TOKEN`/`COMMA_CLIENT_TOKEN`)
+//      -> `modules`, `describe <module>`, `call <module> <api> [--json '<object>']`, `run ...`, `mcp <server> [--json '<object>']`
+//   2. Station MCP endpoint (`COMMA_STATION_MCP_URL` + `COMMA_STATION_MCP_TOKEN`)
+//      -> `tools`, `describe <tool>`, `call <tool> [--json '<object>']`, `exec --credential ... -- <cmd> [args...]`
+
+import "base_codec"
+import "fs"
+import "host_connects"
+import "os"
+import "proc"
+
+pub let COMMA_CLIENT_CONTROL_URL_ENV : String = "COMMA_CLIENT_CONTROL_URL"
+pub let COMMA_CLIENT_CONTROL_TOKEN_ENV : String = "COMMA_CLIENT_CONTROL_TOKEN"
+pub let COMMA_CLIENT_ENDPOINT_ENV : String = "COMMA_CLIENT_ENDPOINT"
+pub let COMMA_CLIENT_TOKEN_ENV : String = "COMMA_CLIENT_TOKEN"
+pub let STATION_MCP_URL_ENV : String = "COMMA_STATION_MCP_URL"
+pub let STATION_MCP_TOKEN_ENV : String = "COMMA_STATION_MCP_TOKEN"
+
+pub let MAX_RESPONSE_BYTES : Int64 = 1048576L
+pub let MAX_MCP_RESPONSE_BYTES : Int64 = 2097152L
+pub let CLIENT_CONTROL_TIMEOUT_MS : Int64 = 30000L
+pub let STATION_MCP_TIMEOUT_MS : Int64 = 1215000L
+
+pub let CODE_ACT_MAX_CODE_BYTES : Int = 131072
+pub let CODE_ACT_DEFAULT_TIMEOUT_MS : Int = 30000
+pub let CODE_ACT_MIN_TIMEOUT_MS : Int = 10
+pub let CODE_ACT_MAX_TIMEOUT_MS : Int = 110000
+pub let CODE_ACT_MAX_LOGS : Int = 200
+pub let CODE_ACT_MAX_LOG_LINE_LEN : Int = 2000
+
+pub let COMMA_CLIENT_USAGE : String = "usage (Comma desktop): comma modules | comma describe <module> | comma call <module> <api> [--json '<object>'] | comma run [--code '<js>' | - | <file.js>] [--timeout <ms>]\nusage (Salix, from a sandbox): comma tools | comma describe <tool> | comma call <tool> [--json '<object>'] | comma exec --credential <provider>/<alias>[:client_id]=<ENV_VAR> [--env <NAME>=<value>] [--timeout <seconds>] -- <command> [args...]"
+
+let EXEC_USAGE : String = "usage: comma exec --credential <provider>/<alias>[:client_id]=<ENV_VAR> [--env <NAME>=<value>] [--timeout <seconds>] -- <command> [args...]"
+let RUN_USAGE : String = "usage: comma run [--code '<js>' | - | <file.js>] [--timeout <ms>]"
+
+fn env_first(env : Map[String, String], primary : String, fallback : String) -> String {
+  match env.get(primary) {
+    Some(v) if v.trim() != "" => return v.trim()
+    _ => ()
+  }
+  match env.get(fallback) {
+    Some(v) if v.trim() != "" => v.trim()
+    _ => ""
+  }
+}
+
+fn comma_err(code : Int, msg : String) -> CliResult {
+  CliResult::err(code, "comma: " + msg + "\n")
+}
+
+fn parse_json_option(args : Array[String], from : Int, usage_text : String) -> Result[base_codec::Json, (Int, String)] {
+  let mut input = "{}"
+  let mut i = from
+  while i < args.length() {
+    if args[i] != "--json" || i + 1 >= args.length() {
+      return Err((2, usage_text))
+    }
+    input = args[i + 1]
+    i = i + 2
+  }
+  match base_codec::json_parse(input) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Obj(fields)) => Ok(base_codec::Json::Obj(fields))
+    _ => Err((2, "--json must be a JSON object"))
+  }
+}
+
+// ── Main Control HTTP helpers ──
+
+fn client_control_request(
+  ports : CliPorts,
+  method : String,
+  url : String,
+  token : String,
+  body : Option[base_codec::Json],
+  accept : Option[String],
+  timeout_ms : Option[Int64],
+) -> Result[base_codec::Json, String] {
+  let headers : Array[(String, String)] = [("authorization", "Bearer " + token)]
+  let body_bytes : Option[Bytes] = match body {
+    Some(j) => {
+      headers.push(("content-type", "application/json"))
+      Some(base_codec::json_stringify(j).to_bytes())
+    }
+    None => None
+  }
+  match accept {
+    Some(a) => headers.push(("accept", a))
+    None => ()
+  }
+  let req = CliHttpRequest::{
+    method: method,
+    url: url,
+    headers: headers,
+    body: body_bytes,
+    timeout_ms: timeout_ms,
+    redirect: "manual",
+    max_bytes: Some(MAX_RESPONSE_BYTES),
+  }
+  let resp = match (ports.http)(req) {
+    Ok(r) => r
+    Err(e) => {
+      if e.contains("response exceeds limit") {
+        return Err("Comma client response exceeds limit")
+      }
+      return Err(e)
+    }
+  }
+  if resp.body.length().to_int64() > MAX_RESPONSE_BYTES {
+    return Err("Comma client response exceeds limit")
+  }
+  if resp.status >= 400 {
+    return Err("Comma client API returned HTTP " + resp.status.to_string())
+  }
+  if resp.body.length() == 0 {
+    return Ok(base_codec::json_null())
+  }
+  match base_codec::json_parse(resp.body_text()) {
+    base_codec::JsonParseResult::Ok(j) => Ok(j)
+    base_codec::JsonParseResult::Err(e) => Err("invalid JSON from Comma client API: " + e)
+  }
+}
+
+fn parse_run_args(
+  w : World,
+  args : Array[String],
+  stdin_text : String,
+  cwd : String,
+) -> Result[(String, Option[Int]), (Int, String)] {
+  let mut code : Option[String] = None
+  let mut from_stdin = false
+  let mut file_path : Option[String] = None
+  let mut timeout_ms : Option[Int] = None
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if a == "--code" || a == "-e" {
+      if i + 1 >= args.length() {
+        return Err((2, RUN_USAGE))
+      }
+      code = Some(args[i + 1])
+      i = i + 2
+    } else if a == "--timeout" {
+      if i + 1 >= args.length() {
+        return Err((2, RUN_USAGE))
+      }
+      match parse_positive_int(args[i + 1]) {
+        Some(ms) => timeout_ms = Some(ms)
+        None => return Err((2, "--timeout must be a positive number of milliseconds"))
+      }
+      i = i + 2
+    } else if a == "-" {
+      from_stdin = true
+      i = i + 1
+    } else if !a.starts_with("-") && file_path.is_none() && code.is_none() {
+      file_path = Some(a)
+      i = i + 1
+    } else {
+      return Err((2, RUN_USAGE))
+    }
+  }
+  match code {
+    Some(c) => return Ok((c, timeout_ms))
+    None => ()
+  }
+  if from_stdin {
+    return Ok((stdin_text, timeout_ms))
+  }
+  match file_path {
+    Some(p) => {
+      let resolved = if p.starts_with("/") || (p.length() >= 2 && p.code_unit_at(1) == 58) { p } else { fs::join(cwd, p) }
+      match fs::read_to_string(w, resolved) {
+        Ok(content) => Ok((content, timeout_ms))
+        Err(e) => Err((1, "cannot read " + resolved + ": " + e.to_string()))
+      }
+    }
+    None => Err((2, RUN_USAGE))
+  }
+}
+
+// ── Local `comma-runner --code-act` execution (aligned with `connector/code-act.ts:725-880`) ──
+
+fn dir_of_path(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i) & 0xFF
+    if c == 47 || c == 92 {
+      last = i
+    }
+  }
+  if last <= 0 {
+    ""
+  } else {
+    path.slice(0, last)
+  }
+}
+
+pub fn resolve_code_act_runner(w : World, env : Map[String, String]) -> Option[String] {
+  match env.get("COMMA_RUNNER_BIN") {
+    Some(v) if v.trim() != "" => return Some(v.trim())
+    _ => ()
+  }
+  match os::current_exe(w) {
+    Ok(exe) => {
+      let dir = dir_of_path(exe)
+      if dir != "" {
+        let name = if fs::is_windows() { "comma-runner.exe" } else { "comma-runner" }
+        let candidate = fs::join(dir, name)
+        if (fs::stat(w, candidate) is Ok(_)) {
+          return Some(candidate)
+        }
+      }
+      None
+    }
+    Err(_) => None
+  }
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values on a valid UTF-8 boundary
+/// (never splitting a multi-byte UTF-8 sequence).
+pub fn truncate_utf8_chars(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 {
+    return ""
+  }
+  let n = s.length()
+  let mut i = 0
+  let mut chars = 0
+  while i < n {
+    let b = s.code_unit_at(i) & 0xFF
+    let step = if b < 0x80 {
+      1
+    } else if (b & 0xE0) == 0xC0 {
+      2
+    } else if (b & 0xF0) == 0xE0 {
+      3
+    } else if (b & 0xF8) == 0xF0 {
+      4
+    } else {
+      1
+    }
+    let next = if i + step <= n { i + step } else { n }
+    if chars >= max_chars {
+      return s.slice(0, i)
+    }
+    chars = chars + 1
+    i = next
+  }
+  s
+}
+
+fn clamp_code_act_timeout(timeout_opt : Option[Int]) -> Int {
+  match timeout_opt {
+    None => CODE_ACT_DEFAULT_TIMEOUT_MS
+    Some(ms) => {
+      if ms < CODE_ACT_MIN_TIMEOUT_MS {
+        CODE_ACT_MIN_TIMEOUT_MS
+      } else if ms > CODE_ACT_MAX_TIMEOUT_MS {
+        CODE_ACT_MAX_TIMEOUT_MS
+      } else {
+        ms
+      }
+    }
+  }
+}
+
+fn format_code_act_result(
+  ok : Bool,
+  result : Option[base_codec::Json],
+  error : Option[String],
+  logs : Array[String],
+  calls : Int,
+  truncated : Bool,
+) -> CliResult {
+  let log_items : Array[base_codec::Json] = []
+  for i in 0..<logs.length() {
+    log_items.push(base_codec::json_str(logs[i]))
+  }
+  let fields : Array[(String, base_codec::Json)] = [("ok", base_codec::json_bool(ok))]
+  match result {
+    Some(r) => fields.push(("result", r))
+    None => ()
+  }
+  match error {
+    Some(e) => fields.push(("error", base_codec::json_str(e)))
+    None => ()
+  }
+  fields.push(("logs", base_codec::json_arr(log_items)))
+  fields.push(("calls", base_codec::json_int(calls)))
+  if truncated {
+    fields.push(("truncated", base_codec::json_bool(true)))
+  }
+  let out = base_codec::json_stringify(base_codec::json_obj(fields)) + "\n"
+  CliResult::{ exit_code: if ok { 0 } else { 1 }, stdout: out, stderr: "" }
+}
+
+fn reap_code_act_child(w : World, child : proc::Child) -> Unit {
+  proc::child_close_stdin(w, child)
+  host_connects::kill_child_tree_force(w, child)
+  let _ = proc::child_wait_timeout(w, child, 2000)
+  proc::child_close(w, child)
+}
+
+fn run_local_code_act(
+  w : World,
+  code : String,
+  timeout_opt : Option[Int],
+  endpoint : String,
+  token : String,
+  env : Map[String, String],
+  ports : CliPorts,
+) -> CliResult {
+  let logs : Array[String] = []
+  if code.trim() == "" {
+    return format_code_act_result(false, None, Some("code must not be empty"), logs, 0, false)
+  }
+  if code.to_bytes().length() > CODE_ACT_MAX_CODE_BYTES {
+    return format_code_act_result(false, None, Some("code exceeds 128 KiB limit"), logs, 0, false)
+  }
+  let timeout_ms = clamp_code_act_timeout(timeout_opt)
+  let runner = match resolve_code_act_runner(w, env) {
+    Some(r) => r
+    None => return format_code_act_result(false, None, Some("comma-runner binary not found (set COMMA_RUNNER_BIN)"), logs, 0, false)
+  }
+  let low_runner = ascii_lower_str(runner)
+  let argv : Array[String] = if fs::is_windows() && (low_runner.ends_with(".cmd") || low_runner.ends_with(".bat")) {
+    ["cmd.exe", "/c", runner, "--code-act"]
+  } else {
+    [runner, "--code-act"]
+  }
+  let spawn_opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    new_process_group: true,
+    kill_group_on_reap: true,
+  }
+  let child = match proc::child_spawn(w, argv, spawn_opts) {
+    Ok(c) => c
+    Err(e) => return format_code_act_result(false, None, Some("failed to start comma-runner: " + e.to_string()), logs, 0, false)
+  }
+  let init_msg = base_codec::json_obj([
+    ("type", base_codec::json_str("init")),
+    ("mode", base_codec::json_str("browser")),
+    ("code", base_codec::json_str(code)),
+    ("timeoutMs", base_codec::json_int(timeout_ms)),
+  ])
+  match proc::child_write_stdin_str(w, child, base_codec::json_stringify(init_msg) + "\n") {
+    Ok(_) => ()
+    Err(e) => {
+      reap_code_act_child(w, child)
+      return format_code_act_result(false, None, Some("failed to write init to comma-runner: " + e.to_string()), logs, 0, false)
+    }
+  }
+  let deadline = proc::monotonic_ms(w) + timeout_ms.to_int64()
+  let mut pending = ""
+  let mut calls = 0
+  let mut done = false
+  let mut out_res = format_code_act_result(false, None, Some("comma-runner exited without a result"), logs, 0, false)
+  while !done {
+    let rem64 = deadline - proc::monotonic_ms(w)
+    if rem64 <= 0L {
+      out_res = format_code_act_result(false, None, Some("code-act timed out after " + timeout_ms.to_string() + "ms"), logs, calls, false)
+      break
+    }
+    let slice_ms = if rem64 > 250L { 250 } else { rem64.to_int() }
+    match proc::child_read_stdout_timeout(w, child, 65536, slice_ms) {
+      Ok(proc::ReadChunk::Data(chunk)) => {
+        pending = pending + bytes_to_raw_string(chunk)
+        while !done {
+          let nl = pending.index_of("\n")
+          if nl < 0 {
+            break
+          }
+          let raw_line = pending.slice(0, nl)
+          pending = pending.slice(nl + 1, pending.length())
+          let line = if raw_line.ends_with("\r") {
+            raw_line.slice(0, raw_line.length() - 1).trim()
+          } else {
+            raw_line.trim()
+          }
+          if line == "" {
+            continue
+          }
+          let msg = match base_codec::json_parse(line) {
+            base_codec::JsonParseResult::Ok(j) => j
+            _ => continue
+          }
+          let msg_type = cli_json_str(base_codec::json_get(msg, "type"), "")
+          if msg_type == "log" {
+            if logs.length() < CODE_ACT_MAX_LOGS {
+              let raw_log = cli_json_str(base_codec::json_get(msg, "line"), "")
+              logs.push(truncate_utf8_chars(raw_log, CODE_ACT_MAX_LOG_LINE_LEN))
+            }
+          } else if msg_type == "rpc" {
+            let rpc_id = base_codec::json_get(msg, "id").unwrap_or(base_codec::json_int(0))
+            let module_name = cli_json_str(base_codec::json_get(msg, "module"), "")
+            let api_name = cli_json_str(base_codec::json_get(msg, "api"), "")
+            let input_val = match base_codec::json_get(msg, "input") {
+              Some(base_codec::Json::Obj(fs)) => base_codec::Json::Obj(fs)
+              _ => base_codec::json_obj([])
+            }
+            calls = calls + 1
+            let invoke_body = base_codec::json_obj([
+              ("module", base_codec::json_str(module_name)),
+              ("api", base_codec::json_str(api_name)),
+              ("input", input_val),
+            ])
+            let rem_rpc = deadline - proc::monotonic_ms(w)
+            let rpc_timeout = if rem_rpc <= 0L {
+              1L
+            } else if rem_rpc < CLIENT_CONTROL_TIMEOUT_MS {
+              rem_rpc
+            } else {
+              CLIENT_CONTROL_TIMEOUT_MS
+            }
+            let reply = match client_control_request(
+              ports,
+              "POST",
+              endpoint + "/v1/invoke",
+              token,
+              Some(invoke_body),
+              None,
+              Some(rpc_timeout),
+            ) {
+              Ok(v) => {
+                if module_name == "in-app-browser" &&
+                (base_codec::json_get(v, "error") is Some(base_codec::Json::Str(err_code))) &&
+                err_code == "user_took_control" {
+                  let detail = match base_codec::json_get(v, "message") {
+                    Some(base_codec::Json::Str(m)) if m != "" => ": " + m
+                    _ => ""
+                  }
+                  let fatal_err = "in-app-browser." + api_name + " failed (user_took_control" + detail + ")"
+                  out_res = format_code_act_result(false, None, Some(fatal_err), logs, calls, false)
+                  done = true
+                  break
+                }
+                base_codec::json_obj([
+                  ("type", base_codec::json_str("rpc_res")),
+                  ("id", rpc_id),
+                  ("ok", base_codec::json_bool(true)),
+                  ("value", v),
+                ])
+              }
+              Err(e) => base_codec::json_obj([
+                ("type", base_codec::json_str("rpc_res")),
+                ("id", rpc_id),
+                ("ok", base_codec::json_bool(false)),
+                ("error", base_codec::json_str(e)),
+              ])
+            }
+            let _ = proc::child_write_stdin_str(w, child, base_codec::json_stringify(reply) + "\n")
+          } else if msg_type == "done" {
+            let ok = cli_json_bool(base_codec::json_get(msg, "ok"), false)
+            let result_opt = base_codec::json_get(msg, "result")
+            let err_opt : Option[String] = match base_codec::json_get(msg, "error") {
+              Some(base_codec::Json::Str(s)) => Some(s)
+              _ => None
+            }
+            let truncated = cli_json_bool(base_codec::json_get(msg, "truncated"), false)
+            out_res = format_code_act_result(ok, result_opt, err_opt, logs, calls, truncated)
+            done = true
+          }
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => {
+        if !done {
+          out_res = format_code_act_result(false, None, Some("comma-runner exited without a result"), logs, calls, false)
+        }
+        break
+      }
+      Err(e) => {
+        out_res = format_code_act_result(false, None, Some("comma-runner read error: " + e.to_string()), logs, calls, false)
+        break
+      }
+    }
+  }
+  reap_code_act_child(w, child)
+  out_res
+}
+
+fn run_main_commands(
+  w : World,
+  args : Array[String],
+  endpoint : String,
+  token : String,
+  env : Map[String, String],
+  stdin_text : String,
+  ports : CliPorts,
+) -> CliResult {
+  let sub = args[0]
+  if sub == "modules" {
+    if args.length() != 1 {
+      return comma_err(2, "usage: comma modules")
+    }
+    match client_control_request(ports, "GET", endpoint + "/v1/modules", token, None, None, Some(CLIENT_CONTROL_TIMEOUT_MS)) {
+      Ok(v) => CliResult::ok(base_codec::json_stringify(v) + "\n")
+      Err(e) => comma_err(1, e)
+    }
+  } else if sub == "describe" {
+    if args.length() != 2 || args[1].trim() == "" {
+      return comma_err(2, "usage: comma describe <module>")
+    }
+    let path = endpoint + "/v1/modules/" + host_connects::url_encode_component(args[1])
+    match client_control_request(ports, "GET", path, token, None, None, Some(CLIENT_CONTROL_TIMEOUT_MS)) {
+      Ok(v) => CliResult::ok(base_codec::json_stringify(v) + "\n")
+      Err(e) => comma_err(1, e)
+    }
+  } else if sub == "call" {
+    let call_usage = "usage: comma call <module> <api> [--json '<object>']"
+    if args.length() < 3 {
+      return comma_err(2, call_usage)
+    }
+    let obj = match parse_json_option(args, 3, call_usage) {
+      Ok(o) => o
+      Err((code, msg)) => return comma_err(code, msg)
+    }
+    let body = base_codec::json_obj([
+      ("module", base_codec::json_str(args[1])),
+      ("api", base_codec::json_str(args[2])),
+      ("input", obj),
+    ])
+    match client_control_request(ports, "POST", endpoint + "/v1/invoke", token, Some(body), None, Some(CLIENT_CONTROL_TIMEOUT_MS)) {
+      Ok(v) => CliResult::ok(base_codec::json_stringify(v) + "\n")
+      Err(e) => comma_err(1, e)
+    }
+  } else if sub == "mcp" {
+    let mcp_usage = "usage: comma mcp <server> [--json '<object>']"
+    if args.length() < 2 || args[1].trim() == "" {
+      return comma_err(2, mcp_usage)
+    }
+    let obj = match parse_json_option(args, 2, mcp_usage) {
+      Ok(o) => o
+      Err((code, msg)) => return comma_err(code, msg)
+    }
+    let url = endpoint + "/v1/mcp/" + host_connects::url_encode_component(args[1])
+    match client_control_request(ports, "POST", url, token, Some(obj), Some("application/json, text/event-stream"), None) {
+      Ok(v) => CliResult::ok(base_codec::json_stringify(v) + "\n")
+      Err(e) => comma_err(1, e)
+    }
+  } else if sub == "run" {
+    let rest : Array[String] = []
+    for i in 1..<args.length() {
+      rest.push(args[i])
+    }
+    let (code, timeout_opt) = match parse_run_args(w, rest, stdin_text, ports.cwd) {
+      Ok(v) => v
+      Err((c, msg)) => return comma_err(c, msg)
+    }
+    run_local_code_act(w, code, timeout_opt, endpoint, token, env, ports)
+  } else {
+    comma_err(2, "unknown comma command \"" + sub + "\"")
+  }
+}
+
+// ── Station MCP HTTP helpers & `comma exec` parser ──
+
+fn station_mcp_request(
+  ports : CliPorts,
+  url : String,
+  token : String,
+  message : base_codec::Json,
+) -> Result[base_codec::Json, String] {
+  let req = CliHttpRequest::{
+    method: "POST",
+    url: url,
+    headers: [
+      ("authorization", "Bearer " + token),
+      ("content-type", "application/json"),
+      ("accept", "application/json, text/event-stream"),
+    ],
+    body: Some(base_codec::json_stringify(message).to_bytes()),
+    timeout_ms: Some(STATION_MCP_TIMEOUT_MS),
+    redirect: "manual",
+    max_bytes: Some(MAX_MCP_RESPONSE_BYTES),
+  }
+  let resp = match (ports.http)(req) {
+    Ok(r) => r
+    Err(e) => {
+      if e.contains("response exceeds limit") {
+        return Err("the station's response exceeds limit")
+      }
+      return Err(e)
+    }
+  }
+  if resp.body.length().to_int64() > MAX_MCP_RESPONSE_BYTES {
+    return Err("the station's response exceeds limit")
+  }
+  if resp.status >= 400 {
+    return Err("the station's MCP endpoint returned HTTP " + resp.status.to_string())
+  }
+  if resp.body.length() == 0 {
+    return Ok(base_codec::json_null())
+  }
+  match base_codec::json_parse(resp.body_text()) {
+    base_codec::JsonParseResult::Ok(j) => Ok(j)
+    base_codec::JsonParseResult::Err(e) => Err("invalid JSON from station MCP endpoint: " + e)
+  }
+}
+
+fn call_mcp_tool(
+  ports : CliPorts,
+  url : String,
+  token : String,
+  id : Int,
+  name : String,
+  tool_args : base_codec::Json,
+) -> Result[String, String] {
+  let msg = base_codec::json_obj([
+    ("jsonrpc", base_codec::json_str("2.0")),
+    ("id", base_codec::json_int(id)),
+    ("method", base_codec::json_str("tools/call")),
+    (
+      "params",
+      base_codec::json_obj([
+        ("name", base_codec::json_str(name)),
+        ("arguments", tool_args),
+      ]),
+    ),
+  ])
+  let resp = station_mcp_request(ports, url, token, msg)?
+  match base_codec::json_get(resp, "error") {
+    Some(err_v) => {
+      match err_v {
+        base_codec::Json::Null => ()
+        _ => {
+          let err_msg = match base_codec::json_get(err_v, "message") {
+            Some(base_codec::Json::Str(s)) => s
+            _ => base_codec::json_stringify(err_v)
+          }
+          return Err(err_msg)
+        }
+      }
+    }
+    None => ()
+  }
+  let res = base_codec::json_get(resp, "result").unwrap_or(base_codec::json_null())
+  let sb = StringBuilder::new()
+  match base_codec::json_get(res, "content") {
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        match base_codec::json_get(items[i], "text") {
+          Some(base_codec::Json::Str(t)) => sb.write_string(t)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let text = sb.to_string()
+  if cli_json_bool(base_codec::json_get(res, "isError"), false) {
+    return Err(if text != "" { text } else { "the tool failed" })
+  }
+  Ok(text)
+}
+
+fn is_env_var_name(s : String) -> Bool {
+  if s == "" {
+    return false
+  }
+  let c0 = s.code_unit_at(0)
+  let ok0 = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95
+  if !ok0 {
+    return false
+  }
+  for i in 1..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn is_safe_shell_word(s : String) -> Bool {
+  if s == "" {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c == 95 || c == 64 || c == 37 || c == 43 || c == 61 || c == 58 || c == 44 || c == 46 || c == 47 || c == 45
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+pub fn shell_quote_word(word : String) -> String {
+  if is_safe_shell_word(word) {
+    return word
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("'")
+  for i in 0..<word.length() {
+    let c = word.code_unit_at(i)
+    if c == 39 {
+      sb.write_string("'\\''")
+    } else {
+      sb.write_byte((c & 0xFF).to_byte())
+    }
+  }
+  sb.write_string("'")
+  sb.to_string()
+}
+
+fn parse_credential_spec(spec : String) -> Option[base_codec::Json] {
+  let eq_idx = spec.index_of("=")
+  if eq_idx <= 0 {
+    return None
+  }
+  let lhs = spec.slice(0, eq_idx)
+  let env_var = spec.slice(eq_idx + 1, spec.length())
+  if !is_env_var_name(env_var) {
+    return None
+  }
+  let slash_idx = lhs.index_of("/")
+  if slash_idx <= 0 {
+    return None
+  }
+  let provider = lhs.slice(0, slash_idx)
+  if provider.contains("=") {
+    return None
+  }
+  let after_slash = lhs.slice(slash_idx + 1, lhs.length())
+  if after_slash == "" {
+    return None
+  }
+  let (alias, val_kind) = if after_slash.ends_with(":client_id") {
+    let a = after_slash.slice(0, after_slash.length() - 10)
+    (a, "client_id")
+  } else {
+    (after_slash, "access_token")
+  }
+  if alias == "" || alias.contains(":") || alias.contains("=") {
+    return None
+  }
+  Some(base_codec::json_obj([
+    ("env_var", base_codec::json_str(env_var)),
+    ("provider", base_codec::json_str(provider)),
+    ("alias", base_codec::json_str(alias)),
+    ("value", base_codec::json_str(val_kind)),
+  ]))
+}
+
+fn parse_exec_request(args : Array[String], cwd : String) -> Result[base_codec::Json, (Int, String)] {
+  let creds : Array[base_codec::Json] = []
+  let env_fields : Array[(String, base_codec::Json)] = []
+  let mut timeout_opt : Option[Int] = None
+  let mut idx = 0
+  while idx < args.length() && args[idx] != "--" {
+    if idx + 1 >= args.length() {
+      return Err((2, EXEC_USAGE))
+    }
+    let flag = args[idx]
+    let flag_val = args[idx + 1]
+    if flag == "--credential" {
+      match parse_credential_spec(flag_val) {
+        Some(c) => creds.push(c)
+        None => return Err((2, EXEC_USAGE))
+      }
+    } else if flag == "--env" {
+      let eq = flag_val.index_of("=")
+      if eq <= 0 {
+        return Err((2, EXEC_USAGE))
+      }
+      let k = flag_val.slice(0, eq)
+      let v = flag_val.slice(eq + 1, flag_val.length())
+      if !is_env_var_name(k) {
+        return Err((2, EXEC_USAGE))
+      }
+      env_fields.push((k, base_codec::json_str(v)))
+    } else if flag == "--timeout" {
+      match parse_positive_int(flag_val) {
+        Some(t) => timeout_opt = Some(t)
+        None => return Err((2, EXEC_USAGE))
+      }
+    } else {
+      return Err((2, EXEC_USAGE))
+    }
+    idx = idx + 2
+  }
+  if idx >= args.length() || args[idx] != "--" {
+    return Err((2, EXEC_USAGE))
+  }
+  let cmd_words : Array[String] = []
+  let mut j = idx + 1
+  while j < args.length() {
+    cmd_words.push(shell_quote_word(args[j]))
+    j = j + 1
+  }
+  if cmd_words.length() == 0 || creds.length() == 0 {
+    return Err((2, EXEC_USAGE))
+  }
+  let cmd_sb = StringBuilder::new()
+  for k in 0..<cmd_words.length() {
+    if k > 0 {
+      cmd_sb.write_string(" ")
+    }
+    cmd_sb.write_string(cmd_words[k])
+  }
+  let req_fields : Array[(String, base_codec::Json)] = [
+    ("device_id", base_codec::json_str("self")),
+    ("environment", base_codec::json_str("self")),
+    ("description", base_codec::json_str("comma exec")),
+    ("command", base_codec::json_str(cmd_sb.to_string())),
+    ("credential_env", base_codec::json_arr(creds)),
+    ("env", base_codec::json_obj(env_fields)),
+  ]
+  match timeout_opt {
+    Some(t) => req_fields.push(("timeout", base_codec::json_int(t)))
+    None => ()
+  }
+  if cwd != "" {
+    req_fields.push(("working_dir", base_codec::json_str(cwd)))
+  }
+  Ok(base_codec::json_obj(req_fields))
+}
+
+fn ensure_trailing_nl(s : String) -> String {
+  if s.ends_with("\n") { s } else { s + "\n" }
+}
+
+fn run_salix_commands(
+  args : Array[String],
+  url : String,
+  token : String,
+  ports : CliPorts,
+) -> CliResult {
+  let sub = args[0]
+  if sub == "tools" {
+    if args.length() != 1 {
+      return comma_err(2, "usage: comma tools")
+    }
+    let text = match call_mcp_tool(ports, url, token, 1, "salix_tools", base_codec::json_obj([])) {
+      Ok(t) => t
+      Err(e) => return comma_err(1, e)
+    }
+    match base_codec::json_parse(text) {
+      base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => CliResult::ok(base_codec::json_stringify(base_codec::Json::Arr(xs)) + "\n")
+      base_codec::JsonParseResult::Ok(_) => CliResult::ok("[]\n")
+      _ => comma_err(1, "the station answered salix_tools with something other than its tools")
+    }
+  } else if sub == "describe" {
+    if args.length() != 2 || args[1].trim() == "" {
+      return comma_err(2, "usage: comma describe <tool>")
+    }
+    let text = match call_mcp_tool(ports, url, token, 1, "salix_tools", base_codec::json_obj([])) {
+      Ok(t) => t
+      Err(e) => return comma_err(1, e)
+    }
+    let tools = match base_codec::json_parse(text) {
+      base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => xs
+      base_codec::JsonParseResult::Ok(_) => []
+      _ => return comma_err(1, "the station answered salix_tools with something other than its tools")
+    }
+    for i in 0..<tools.length() {
+      if cli_json_str(base_codec::json_get(tools[i], "name"), "") == args[1] {
+        return CliResult::ok(base_codec::json_stringify(tools[i]) + "\n")
+      }
+    }
+    comma_err(1, "no Salix tool \"" + args[1] + "\" is available here; comma tools lists them")
+  } else if sub == "call" {
+    let call_usage = "usage: comma call <tool> [--json '<object>']"
+    if args.length() < 2 || args[1].trim() == "" || args[1].starts_with("-") {
+      return comma_err(2, call_usage)
+    }
+    let obj = match parse_json_option(args, 2, call_usage) {
+      Ok(o) => o
+      Err((code, msg)) => return comma_err(code, msg)
+    }
+    let call_args = base_codec::json_obj([
+      ("tool", base_codec::json_str(args[1])),
+      ("args", obj),
+    ])
+    match call_mcp_tool(ports, url, token, 1, "salix_call", call_args) {
+      Ok(text) => CliResult::ok(ensure_trailing_nl(text))
+      Err(e) => comma_err(1, e)
+    }
+  } else if sub == "exec" {
+    let rest : Array[String] = []
+    for i in 1..<args.length() {
+      rest.push(args[i])
+    }
+    let exec_req = match parse_exec_request(rest, ports.cwd) {
+      Ok(r) => r
+      Err((code, msg)) => return comma_err(code, msg)
+    }
+    let call_args = base_codec::json_obj([
+      ("tool", base_codec::json_str("env.exec")),
+      ("args", exec_req),
+    ])
+    let text = match call_mcp_tool(ports, url, token, 1, "salix_call", call_args) {
+      Ok(t) => t
+      Err(e) => return comma_err(1, e)
+    }
+    match base_codec::json_parse(text) {
+      base_codec::JsonParseResult::Ok(j) => match cli_json_int(base_codec::json_get(j, "exit_code")) {
+        Some(ec) => CliResult::{
+          exit_code: ec,
+          stdout: cli_json_str(base_codec::json_get(j, "stdout"), ""),
+          stderr: cli_json_str(base_codec::json_get(j, "stderr"), ""),
+        }
+        None => CliResult::ok(ensure_trailing_nl(text))
+      }
+      _ => CliResult::ok(ensure_trailing_nl(text))
+    }
+  } else {
+    comma_err(2, "unknown comma command \"" + sub + "\"")
+  }
+}
+
+pub fn run_comma_client(
+  w : World,
+  args : Array[String],
+  env : Map[String, String],
+  stdin_text : String,
+) -> CliResult {
+  run_comma_client_with_ports(w, args, env, stdin_text, default_cli_ports(w))
+}
+
+pub fn run_comma_client_with_ports(
+  w : World,
+  args : Array[String],
+  env : Map[String, String],
+  stdin_text : String,
+  ports : CliPorts,
+) -> CliResult {
+  if args.length() == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+    return CliResult::ok(COMMA_CLIENT_USAGE + "\n")
+  }
+  let endpoint = strip_trailing_slashes(env_first(env, COMMA_CLIENT_CONTROL_URL_ENV, COMMA_CLIENT_ENDPOINT_ENV))
+  let token = env_first(env, COMMA_CLIENT_CONTROL_TOKEN_ENV, COMMA_CLIENT_TOKEN_ENV)
+  if endpoint != "" && token != "" {
+    return run_main_commands(w, args, endpoint, token, env, stdin_text, ports)
+  }
+  let mcp_url = match env.get(STATION_MCP_URL_ENV) {
+    Some(v) => v.trim()
+    None => ""
+  }
+  let mcp_token = match env.get(STATION_MCP_TOKEN_ENV) {
+    Some(v) => v.trim()
+    None => ""
+  }
+  if mcp_url != "" && mcp_token != "" {
+    return run_salix_commands(args, mcp_url, mcp_token, ports)
+  }
+  comma_err(1, "Comma client control is unavailable in this environment")
+}

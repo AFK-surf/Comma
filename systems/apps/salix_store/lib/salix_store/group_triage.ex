@@ -72,6 +72,7 @@ defmodule SalixStore.GroupTriage do
   @investigation_check_ms 30_000
   @max_page 50
   @bearer ~r/Bearer\s+\S+/i
+  @file_attachment_id ~r/\A[A-Za-z0-9_-]{1,64}\z/
 
   @batch_columns ~w(
     id tenant_id provider group_id connect_id router_agent_id chat_id chat_name thread_key
@@ -1256,85 +1257,6 @@ defmodule SalixStore.GroupTriage do
     end
   end
 
-  @doc """
-  Counts recent settled operator wake/router batches in the same chat whose
-  messages are all bot/app-authored, bounded to the newest 50 rows since
-  `since_naive` using the chat recency index.
-  """
-  @spec count_recent_operator_bot_wakes(
-          String.t(),
-          String.t(),
-          String.t(),
-          String.t(),
-          NaiveDateTime.t(),
-          keyword()
-        ) :: {:ok, non_neg_integer()} | {:error, term()}
-  def count_recent_operator_bot_wakes(
-        tenant_id,
-        provider,
-        connect_id,
-        chat_id,
-        %NaiveDateTime{} = since_naive,
-        opts \\ []
-      ) do
-    t = family(opts)
-
-    reason_codes =
-      Keyword.get(opts, :reason_codes, [
-        "operator_wake",
-        "operator_fork_escalate",
-        "cmft_router"
-      ])
-
-    fork_clause =
-      if "operator_wake" in reason_codes,
-        do:
-          "\n                 OR (decision_kind = 'reply' AND reason_code = 'operator_fork_reply')",
-        else: ""
-
-    if provider in t.providers do
-      case Repo.query(
-             """
-             SELECT messages_json FROM #{t.batches}
-             WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
-               AND inserted_at >= $5
-               AND state = 'applied'
-               AND (
-                 (decision_kind = 'delegate' AND reason_code = ANY($6::text[]))#{fork_clause}
-               )
-             ORDER BY inserted_at DESC
-             LIMIT 50
-             """,
-             [tenant_id, provider, connect_id, chat_id, since_naive, reason_codes]
-           ) do
-        {:ok, %{rows: rows}} ->
-          count =
-            Enum.count(rows, fn
-              [messages] when is_list(messages) and messages != [] ->
-                Enum.all?(messages, &app_sender?(&1, provider))
-
-              _other ->
-                false
-            end)
-
-          {:ok, count}
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-    else
-      {:error, :invalid}
-    end
-  end
-
-  defp app_sender?(%{"sender_type" => "app"}, _provider), do: true
-  defp app_sender?(%{"sender_type" => "user"}, _provider), do: false
-
-  defp app_sender?(%{} = message, "slack"),
-    do: not Regex.match?(~r/^[UW][A-Z0-9]+$/, to_string(message["sender_id"] || ""))
-
-  defp app_sender?(_message, _provider), do: false
-
   @doc "One settled batch of a Router Agent with its redacted message text, for an audited reveal."
   @spec get_batch_for_reveal(String.t(), String.t(), String.t(), keyword()) ::
           {:ok, batch()} | {:error, :not_found | term()}
@@ -1523,11 +1445,28 @@ defmodule SalixStore.GroupTriage do
     files
     |> Enum.take(10)
     |> Enum.flat_map(fn
-      %{"name" => name, "kind" => kind}
+      %{"name" => name, "kind" => kind} = file
       when is_binary(name) and is_binary(kind) and
              kind in ~w(image pdf text audio video file) ->
         trimmed = name |> redact() |> bounded(128)
-        if trimmed != "", do: [%{"name" => trimmed, "kind" => kind}], else: []
+
+        if trimmed != "" do
+          entry = %{"name" => trimmed, "kind" => kind}
+
+          case file["id"] do
+            id when is_binary(id) ->
+              trimmed_id = String.trim(id)
+
+              if Regex.match?(@file_attachment_id, trimmed_id),
+                do: [Map.put(entry, "id", trimmed_id)],
+                else: [entry]
+
+            _other ->
+              [entry]
+          end
+        else
+          []
+        end
 
       _other ->
         []

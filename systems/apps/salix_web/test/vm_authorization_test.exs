@@ -67,6 +67,75 @@ defmodule SalixWeb.VMAuthorizationTest do
     assert :ok = BillingCore.VoiceMetering.authorize(%{owner_snapshot: %{}})
   end
 
+  test "voice, VM and storage admission use the price of one metering step" do
+    repo = BillingCore.Repo
+    account = unique_account_id("ba_step")
+    owner = vm_billing_owner(account, account)
+    now = SystemsClock.utc_now()
+
+    assert :ok =
+             BillingCore.Accounts.ensure_account(%{
+               billing_account_id: account,
+               surface: "bridge",
+               product_owner_type: "organization",
+               product_owner_id: account
+             })
+
+    assert {:ok, _} =
+             BillingCore.Credits.issue_grant(%{
+               repo: repo,
+               billing_account_id: account,
+               credits: 900,
+               valid_from: DateTime.add(now, -60),
+               source_type: "test",
+               source_id: account,
+               source_event_id: account,
+               idempotency_key: account
+             })
+
+    for {kind, provider, sku, component, unit, rate} <- [
+          {"voice", "openai", "voice-step", "model_seconds", "second", 16},
+          {"vm", "step-vm", "step", "runtime", "second", 2},
+          {"storage", "step-store", "step", "byte_second", "byte_second", 2}
+        ] do
+      repo.query!(
+        """
+        INSERT INTO meter_pricing_catalog
+          (id, resource_kind, provider, sku, component, meter_unit, usd_micros_per_unit,
+           credits_per_usd, effective_at, version)
+        VALUES ($1, $2, $3, $4, $5, $6, $7::integer, 1000000, $8, 'step')
+        """,
+        ["step-" <> kind, kind, provider, sku, component, unit, rate, DateTime.add(now, -60)]
+      )
+    end
+
+    voice = %{repo: repo, sku: "voice-step", owner_snapshot: owner}
+    vm = %{provider: "step-vm", sku: "step", billing_owner: owner}
+    storage = %{provider: "step-store", sku: "step", byte_seconds: 451, billing_context: owner}
+
+    for result <- [
+          BillingCore.VoiceMetering.authorize(voice),
+          SalixWeb.VMAuthorization.BillingCore.authorize_vm(vm),
+          SalixAgent.StorageAuthorization.BillingCore.authorize_write(storage)
+        ] do
+      assert {:error, {:billing_unavailable, %{reason: "insufficient_credits"}}} = result
+    end
+
+    assert :ok = BillingCore.VoiceMetering.authorize(%{voice | sku: "unpriced-step"})
+    assert :ok = SalixWeb.VMAuthorization.BillingCore.authorize_vm(%{vm | sku: "unpriced-step"})
+
+    assert :ok =
+             SalixAgent.StorageAuthorization.BillingCore.authorize_write(%{
+               storage
+               | byte_seconds: 450
+             })
+
+    assert :ok =
+             SalixAgent.StorageAuthorization.BillingCore.authorize_write(
+               Map.delete(storage, :byte_seconds)
+             )
+  end
+
   test "denied VM authorization emits observable fee-control projection rows" do
     assert {:error, {:billing_unavailable, decision}} =
              SalixWeb.VMAuthorization.BillingCore.authorize_vm(%{
@@ -227,7 +296,7 @@ defmodule SalixWeb.VMAuthorizationTest do
 
   defmodule ProjectionSink do
     # Fee-control checks reach the sink through the nonblocking enqueue path
-    # (BillingCore.FeeControl.Server); its rescue would hide a missing clause.
+    # (BillingCore.FeeControl); its rescue would hide a missing clause.
     def enqueue(rows, _opts) do
       _ = insert(rows)
       :ok
@@ -289,7 +358,7 @@ defmodule SalixWeb.VMAuthorizationTest do
       BillingCore.Credits.issue_grant(%{
         repo: BillingCore.Repo,
         billing_account_id: pool_ba,
-        credits: 1_000,
+        credits: 100_000,
         valid_from: valid_from,
         expires_at: expires_at,
         source_type: "team_workspace_pool",
@@ -311,7 +380,7 @@ defmodule SalixWeb.VMAuthorizationTest do
         workspace_id: "ws_" <> org_id,
         binding_id: "bind_" <> org_id,
         binding_version: 1,
-        cap_credits: 400,
+        cap_credits: 100_000,
         actor_user_id: "admin_1",
         at: DateTime.add(at, -3600)
       })

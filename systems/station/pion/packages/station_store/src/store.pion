@@ -1,0 +1,1619 @@
+// Core Cue `station.db` Store: open/schema/archive + sessions/threads/entries/deliveries/reads.
+// 100% faithful port of the core CRUD surface in `systems/station/src/store/store.ts`.
+
+import "base_codec"
+import "fs"
+import "sql_db"
+
+let ARCHIVE_CACHE_MAX : Int = 32
+
+pub struct Store {
+  db : sql_db::Db
+  archive_dir : String
+  temp_archive_dir : Option[String]
+  clock : () -> Int64
+  archived : Array[(Int64, Array[EntryRow])]
+}
+
+fn flag_arg(b : Bool) -> sql_db::SqlArg {
+  sql_db::SqlArg::I64(if b { 1L } else { 0L })
+}
+
+fn opt_flag_arg(b : Option[Bool]) -> sql_db::SqlArg {
+  match b {
+    Some(v) => flag_arg(v)
+    None => sql_db::SqlArg::Null
+  }
+}
+
+fn opt_str_arg(s : Option[String]) -> sql_db::SqlArg {
+  match s {
+    Some(v) => sql_db::SqlArg::Str(v)
+    None => sql_db::SqlArg::Null
+  }
+}
+
+fn opt_i64_arg(n : Option[Int64]) -> sql_db::SqlArg {
+  match n {
+    Some(v) => sql_db::SqlArg::I64(v)
+    None => sql_db::SqlArg::Null
+  }
+}
+
+fn opt_json_arg(v : Option[base_codec::Json]) -> sql_db::SqlArg {
+  match v {
+    Some(j) => sql_db::SqlArg::Str(base_codec::json_stringify(j))
+    None => sql_db::SqlArg::Null
+  }
+}
+
+fn opt_str_list_arg(v : Option[Array[String]]) -> sql_db::SqlArg {
+  match v {
+    Some(items) => sql_db::SqlArg::Str(base_codec::json_stringify(str_array_to_json(items)))
+    None => sql_db::SqlArg::Null
+  }
+}
+
+fn opt_bool_cur(cur : sql_db::RowCursor, idx : Int) -> Option[Bool] {
+  if cur.is_null(idx) {
+    None
+  } else {
+    Some(cur.raw_i64(idx) != 0L)
+  }
+}
+
+fn read_session_cursor(cur : sql_db::RowCursor) -> SessionRow {
+  // SELECT key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, fast,
+  //        runtime_session_id, workspace, cwd, token, running, created_at, last_active_at, archived_at,
+  //        archived_by, shown_at, host FROM sessions
+  let scope_raw = cur.str(2)
+  SessionRow::{
+    key: cur.str(0),
+    connect: cur.str(1),
+    session_scope: if scope_raw == "all" { "all" } else { "thread" },
+    title: cur.opt_str(3),
+    created_by: cur.opt_str(4),
+    runtime: cur.str(5),
+    profile: cur.str(6),
+    profile_pinned: cur.is_one(7),
+    model: cur.opt_str(8),
+    effort: cur.opt_str(9),
+    fast: opt_bool_cur(cur, 10),
+    runtime_session_id: cur.opt_str(11),
+    workspace: cur.str(12),
+    cwd: cur.opt_str(13),
+    token: cur.str(14),
+    running: cur.is_one(15),
+    created_at: cur.raw_i64(16),
+    last_active_at: cur.raw_i64(17),
+    archived_at: cur.opt_i64(18),
+    archived_by: cur.opt_str(19),
+    shown_at: cur.opt_i64(20),
+    host: cur.opt_str(21),
+  }
+}
+
+let SESSION_COLS : String =
+"key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, fast, runtime_session_id, workspace, cwd, token, running, created_at, last_active_at, archived_at, archived_by, shown_at, host"
+
+fn read_thread_cursor(cur : sql_db::RowCursor) -> ThreadRow {
+  // SELECT id, surface, channel, thread_ts, title, auto_title, created_by, created_at, home, hidden_at, hidden_by, shown_at
+  ThreadRow::{
+    id: cur.raw_i64(0),
+    surface: cur.str(1),
+    channel: cur.str(2),
+    thread_ts: cur.str(3),
+    title: cur.opt_str(4),
+    auto_title: cur.opt_str(5),
+    created_by: cur.opt_str(6),
+    created_at: cur.raw_i64(7),
+    home: cur.opt_str(8),
+    hidden_at: cur.opt_i64(9),
+    hidden_by: cur.opt_str(10),
+    shown_at: cur.opt_i64(11),
+  }
+}
+
+let THREAD_COLS : String =
+"id, surface, channel, thread_ts, title, auto_title, created_by, created_at, home, hidden_at, hidden_by, shown_at"
+
+fn read_entry_cursor(cur : sql_db::RowCursor) -> EntryRow {
+  // SELECT agent_identity, thread, n, kind, target, ts, author_kind, author, text, attachments, quotes,
+  //        declared, client, profile, options, card, at, milestones, deliver_to_slots, visible_to_slots
+  EntryRow::{
+    agent_identity: parsed_json(cur.opt_str(0)),
+    thread: cur.raw_i64(1),
+    n: cur.raw_i64(2),
+    kind: entry_kind(cur.str(3)),
+    target: cur.opt_i64(4),
+    ts: cur.opt_str(5),
+    author_kind: author_kind(cur.str(6)),
+    author: cur.str(7),
+    text: cur.opt_str(8),
+    attachments: from_json_attachments(cur.opt_str(9)),
+    quotes: from_json_quotes(cur.opt_str(10)),
+    declared: cur.opt_str(11),
+    client: cur.opt_str(12),
+    profile: cur.opt_str(13),
+    options: parsed_json(cur.opt_str(14)),
+    card: parsed_json(cur.opt_str(15)),
+    at: cur.raw_i64(16),
+    milestones: stored_milestones(cur.opt_str(17)),
+    deliver_to_slots: stored_deliver_to_slots(cur.opt_str(18)),
+    visible_to_slots: stored_deliver_to_slots(cur.opt_str(19)),
+  }
+}
+
+let ENTRY_COLS : String =
+"agent_identity, thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, milestones, deliver_to_slots, visible_to_slots"
+
+fn read_message_cursor(cur : sql_db::RowCursor) -> MessageRow {
+  // SELECT agent_identity, thread, n, ts, author_kind, author, text, attachments, quotes, declared, client, created_at, edited_at
+  MessageRow::{
+    agent_identity: parsed_json(cur.opt_str(0)),
+    thread: cur.raw_i64(1),
+    n: cur.raw_i64(2),
+    ts: cur.str(3),
+    author_kind: author_kind(cur.str(4)),
+    author: cur.str(5),
+    text: cur.str(6),
+    attachments: from_json_attachments(cur.opt_str(7)),
+    quotes: from_json_quotes(cur.opt_str(8)),
+    declared: cur.opt_str(9),
+    client: cur.opt_str(10),
+    created_at: cur.raw_i64(11),
+    edited_at: cur.opt_i64(12),
+  }
+}
+
+let MERGED_COLS : String =
+"agent_identity, thread, n, ts, author_kind, author, text, attachments, quotes, declared, client, created_at, edited_at"
+
+/// Open the store at `path` (`":memory:"` supported), verifying `user_version == 12`, creating/upgrading
+/// the schema in exact `store.ts:open` order. Closes `db` on any initialization error.
+pub fn Store::open(
+  w : World,
+  path : String,
+  archive : Option[String],
+  clock : () -> Int64,
+) -> Result[Store, StoreError] {
+  let memory = path == ":memory:"
+  if !memory {
+    let parent = path_dirname(path)
+    if parent.length() > 0 && parent != "." {
+      match fs::create_dir_all(w, parent) {
+        Ok(_) => ()
+        Err(e) => return Err(store_err("io_error", "mkdir " + parent + ": " + e.message))
+      }
+    }
+  }
+  let db = match sql_db::Db::create(path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(sql_err(e))
+  }
+  match init_schema(db, path) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return Err(e)
+    }
+  }
+  let (archive_dir, temp_archive_dir) = match archive {
+    Some(dir) => (dir, None)
+    None =>
+    if memory {
+      match fs::create_temp_dir(w, fs::temp_dir(w), "comma-station-archive-*") {
+        Ok(dir) => (dir, Some(dir))
+        Err(e) => {
+          db.close()
+          return Err(store_err("io_error", "mkdtemp archive dir: " + e.message))
+        }
+      }
+    } else {
+      (fs::join(path_dirname(path), "archive"), None)
+    }
+  }
+  Ok(Store::{
+    db: db,
+    archive_dir: archive_dir,
+    temp_archive_dir: temp_archive_dir,
+    clock: clock,
+    archived: [],
+  })
+}
+
+pub fn Store::close(self : Store, w : World) -> Unit {
+  self.db.close()
+  match self.temp_archive_dir {
+    Some(dir) => {
+      let _ = fs::remove_all(w, dir)
+    }
+    None => ()
+  }
+}
+
+pub fn Store::db(self : Store) -> sql_db::Db {
+  self.db
+}
+
+pub fn Store::archive_dir(self : Store) -> String {
+  self.archive_dir
+}
+
+pub fn Store::now(self : Store) -> Int64 {
+  (self.clock)()
+}
+
+// ── sessions ──
+
+pub fn Store::get_session(self : Store, key : String) -> Result[Option[SessionRow], StoreError] {
+  let mut found : Option[SessionRow] = None
+  match self.db.each_row_args(
+    "SELECT " + SESSION_COLS + " FROM sessions WHERE key = ?",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(read_session_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::session_by_token(self : Store, token : String) -> Result[Option[SessionRow], StoreError] {
+  let mut found : Option[SessionRow] = None
+  match self.db.each_row_args(
+    "SELECT " + SESSION_COLS + " FROM sessions WHERE token = ?",
+    [sql_db::SqlArg::Str(token)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(read_session_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::list_sessions(self : Store) -> Result[Array[SessionRow], StoreError] {
+  let out : Array[SessionRow] = []
+  match self.db.each_row_args(
+    "SELECT " + SESSION_COLS + " FROM sessions ORDER BY last_active_at DESC",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      out.push(read_session_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::insert_session(self : Store, s : NewSession) -> Result[Unit, StoreError] {
+  let eff_scope = match s.session_scope {
+    Some(sc) => sc
+    None => "thread"
+  }
+  match self.db.run_args(
+    "INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, created_at, last_active_at, told_notes, fast, host) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::Str(s.key),
+      sql_db::SqlArg::Str(s.connect),
+      sql_db::SqlArg::Str(eff_scope),
+      opt_str_arg(s.title),
+      opt_str_arg(s.created_by),
+      sql_db::SqlArg::Str(s.runtime),
+      sql_db::SqlArg::Str(s.profile),
+      flag_arg(s.profile_pinned),
+      opt_str_arg(s.model),
+      opt_str_arg(s.effort),
+      sql_db::SqlArg::Str(s.workspace),
+      opt_str_arg(s.cwd),
+      opt_str_arg(s.runtime_session_id),
+      sql_db::SqlArg::Str(s.token),
+      sql_db::SqlArg::I64(s.created_at),
+      sql_db::SqlArg::I64(s.last_active_at),
+      sql_db::SqlArg::I64(LATEST_MIGRATION_NOTE),
+      opt_flag_arg(s.fast),
+      opt_str_arg(s.host),
+    ],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_session_profile(
+  self : Store,
+  key : String,
+  profile : String,
+  pinned : Bool,
+) -> Result[Unit, StoreError] {
+  match self.db.run_args(
+    "UPDATE sessions SET profile = ?1, profile_pinned = ?2 WHERE key = ?3",
+    [sql_db::SqlArg::Str(profile), flag_arg(pinned), sql_db::SqlArg::Str(key)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_session_model(
+  self : Store,
+  key : String,
+  model : Option[String],
+  effort : Option[String],
+) -> Result[Unit, StoreError] {
+  match self.db.run_args(
+    "UPDATE sessions SET model = ?1, effort = ?2 WHERE key = ?3",
+    [opt_str_arg(model), opt_str_arg(effort), sql_db::SqlArg::Str(key)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_session_fast(self : Store, key : String, fast : Option[Bool]) -> Result[Unit, StoreError] {
+  match self.db.run_args(
+    "UPDATE sessions SET fast = ?1 WHERE key = ?2",
+    [opt_flag_arg(fast), sql_db::SqlArg::Str(key)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_title(self : Store, key : String, title : Option[String]) -> Result[Unit, StoreError] {
+  match self.db.run_args(
+    "UPDATE sessions SET title = ?1 WHERE key = ?2",
+    [opt_str_arg(title), sql_db::SqlArg::Str(key)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_runtime_session_id(self : Store, key : String, id : String) -> Result[Unit, StoreError] {
+  match self.db.run_args(
+    "UPDATE sessions SET runtime_session_id = ?1 WHERE key = ?2",
+    [sql_db::SqlArg::Str(id), sql_db::SqlArg::Str(key)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_running(self : Store, key : String, running : Bool) -> Result[Unit, StoreError] {
+  match self.db.run_args(
+    "UPDATE sessions SET running = ?1, last_active_at = ?2 WHERE key = ?3",
+    [flag_arg(running), sql_db::SqlArg::I64(self.now()), sql_db::SqlArg::Str(key)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::touch(self : Store, key : String) -> Result[Unit, StoreError] {
+  match self.db.run_args(
+    "UPDATE sessions SET last_active_at = ? WHERE key = ?",
+    [sql_db::SqlArg::I64(self.now()), sql_db::SqlArg::Str(key)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_archived(
+  self : Store,
+  w : World,
+  key : String,
+  archived : Bool,
+  by : String,
+) -> Result[Unit, StoreError] {
+  let now = self.now()
+  self.db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      if archived {
+        match d.run_args(
+          "UPDATE sessions SET archived_at = ?, archived_by = ? WHERE key = ?",
+          [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(by), sql_db::SqlArg::Str(key)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+      } else {
+        let shown = if by == MANUAL { Some(now) } else { None }
+        match d.run_args(
+          "UPDATE sessions SET archived_at = NULL, archived_by = NULL, shown_at = COALESCE(?, shown_at) WHERE key = ?",
+          [opt_i64_arg(shown), sql_db::SqlArg::Str(key)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+      }
+      match d.run_args(
+        "UPDATE threads SET hidden_at = ?, hidden_by = ? WHERE home = ?",
+        [
+          if archived { sql_db::SqlArg::I64(now) } else { sql_db::SqlArg::Null },
+          if archived { sql_db::SqlArg::Str(by) } else { sql_db::SqlArg::Null },
+          sql_db::SqlArg::Str(key),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      Ok(())
+    },
+    sql_err,
+  )?
+  let threads = self.session_threads(key)?
+  for i in 0..<threads.length() {
+    self.file_away(w, threads[i].thread.id)?
+  }
+  Ok(())
+}
+
+// ── threads ──
+
+pub fn Store::get_thread(self : Store, id : Int64) -> Result[Option[ThreadRow], StoreError] {
+  let mut found : Option[ThreadRow] = None
+  match self.db.each_row_args(
+    "SELECT " + THREAD_COLS + " FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(id)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(read_thread_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::thread_at(
+  self : Store,
+  surface : String,
+  channel : String,
+  thread_ts : String,
+) -> Result[Option[ThreadRow], StoreError] {
+  let mut found : Option[ThreadRow] = None
+  match self.db.each_row_args(
+    "SELECT " + THREAD_COLS + " FROM threads WHERE surface = ? AND channel = ? AND thread_ts = ?",
+    [sql_db::SqlArg::Str(surface), sql_db::SqlArg::Str(channel), sql_db::SqlArg::Str(thread_ts)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(read_thread_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::threads_at(self : Store, channel : String, thread_ts : String) -> Result[Array[ThreadRow], StoreError] {
+  let out : Array[ThreadRow] = []
+  match self.db.each_row_args(
+    "SELECT " + THREAD_COLS + " FROM threads WHERE channel = ? AND thread_ts = ? ORDER BY id",
+    [sql_db::SqlArg::Str(channel), sql_db::SqlArg::Str(thread_ts)],
+    fn(cur : sql_db::RowCursor) {
+      out.push(read_thread_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::list_threads(self : Store) -> Result[Array[ThreadRow], StoreError] {
+  let out : Array[ThreadRow] = []
+  match self.db.each_row_args(
+    "SELECT " + THREAD_COLS + " FROM threads ORDER BY id",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      out.push(read_thread_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::open_thread(
+  self : Store,
+  surface : String,
+  channel : String,
+  thread_ts : String,
+  title : Option[String],
+  created_by : Option[String],
+) -> Result[ThreadRow, StoreError] {
+  self.open_thread_of(surface, channel, thread_ts, title, created_by, None)
+}
+
+pub fn Store::open_thread_of(
+  self : Store,
+  surface : String,
+  channel : String,
+  thread_ts : String,
+  title : Option[String],
+  created_by : Option[String],
+  home : Option[String],
+) -> Result[ThreadRow, StoreError] {
+  match self.db.run_args(
+    "INSERT OR IGNORE INTO threads (surface, channel, thread_ts, title, created_by, created_at, home) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::Str(surface),
+      sql_db::SqlArg::Str(channel),
+      sql_db::SqlArg::Str(thread_ts),
+      opt_str_arg(title),
+      opt_str_arg(created_by),
+      sql_db::SqlArg::I64(self.now()),
+      opt_str_arg(home),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  match self.thread_at(surface, channel, thread_ts)? {
+    Some(t) => Ok(t)
+    None => Err(store_err("thread_not_made", "thread " + surface + " " + channel + "/" + thread_ts + " not made"))
+  }
+}
+
+pub fn Store::join_thread(
+  self : Store,
+  thread : Int64,
+  session : String,
+  connect : String,
+) -> Result[Bool, StoreError] {
+  match self.db.run_args(
+    "INSERT OR IGNORE INTO thread_sessions (thread, session, connect, joined_at) VALUES (?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::I64(thread),
+      sql_db::SqlArg::Str(session),
+      sql_db::SqlArg::Str(connect),
+      sql_db::SqlArg::I64(self.now()),
+    ],
+  ) {
+    Ok(changes) => Ok(changes > 0)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::leave_thread(self : Store, thread : Int64, session : String) -> Result[Bool, StoreError] {
+  self.db.tx_err(
+    fn(d : sql_db::Db) -> Result[Bool, StoreError] {
+      let gone = match d.run_args(
+        "DELETE FROM thread_sessions WHERE thread = ? AND session = ?",
+        [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(session)],
+      ) {
+        Ok(c) => c > 0
+        Err(e) => return Err(sql_err(e))
+      }
+      if gone {
+        match d.run_args(
+          "DELETE FROM task_session_slots WHERE thread = ? AND session = ?",
+          [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(session)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+        match d.run_args(
+          "DELETE FROM deliveries WHERE thread = ? AND session = ? AND delivered_at IS NULL",
+          [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(session)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+      }
+      Ok(gone)
+    },
+    sql_err,
+  )
+}
+
+pub fn Store::thread_sessions(self : Store, thread : Int64) -> Result[Array[Membership], StoreError] {
+  let out : Array[Membership] = []
+  match self.db.each_row_args(
+    "SELECT thread, session, connect, joined_at FROM thread_sessions WHERE thread = ? ORDER BY joined_at, rowid",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      out.push(Membership::{
+        thread: cur.raw_i64(0),
+        session: cur.str(1),
+        connect: cur.str(2),
+        joined_at: cur.raw_i64(3),
+      })
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::session_threads(self : Store, session : String) -> Result[Array[SessionThread], StoreError] {
+  let out : Array[SessionThread] = []
+  match self.db.each_row_args(
+    "SELECT t.id, t.surface, t.channel, t.thread_ts, t.title, t.auto_title, t.created_by, t.created_at, t.home, t.hidden_at, t.hidden_by, t.shown_at, ts.connect FROM thread_sessions ts JOIN threads t ON t.id = ts.thread WHERE ts.session = ? ORDER BY ts.joined_at DESC, ts.rowid DESC",
+    [sql_db::SqlArg::Str(session)],
+    fn(cur : sql_db::RowCursor) {
+      out.push(SessionThread::{ thread: read_thread_cursor(cur), connect: cur.str(12) })
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_thread_title(self : Store, thread : Int64, title : Option[String]) -> Result[Unit, StoreError] {
+  match self.db.run_args(
+    "UPDATE threads SET title = ?1 WHERE id = ?2",
+    [opt_str_arg(title), sql_db::SqlArg::I64(thread)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_thread_hidden(
+  self : Store,
+  w : World,
+  thread : Int64,
+  hidden : Bool,
+  by : String,
+) -> Result[Unit, StoreError] {
+  let now = self.now()
+  if hidden {
+    match self.db.run_args(
+      "UPDATE threads SET hidden_at = ?, hidden_by = ? WHERE id = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(by), sql_db::SqlArg::I64(thread)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  } else {
+    let shown = if by == MANUAL { Some(now) } else { None }
+    match self.db.run_args(
+      "UPDATE threads SET hidden_at = NULL, hidden_by = NULL, shown_at = COALESCE(?, shown_at) WHERE id = ?",
+      [opt_i64_arg(shown), sql_db::SqlArg::I64(thread)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  }
+  self.file_away(w, thread)
+}
+
+pub fn Store::is_thread_archived(self : Store, thread : Int64) -> Result[Bool, StoreError] {
+  let mut archived = false
+  match self.db.each_row_args(
+    "SELECT archived_at FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      archived = !cur.is_null(0)
+    },
+  ) {
+    Ok(_) => Ok(archived)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+fn Store::out_of_lists(self : Store, thread : Int64) -> Result[Bool, StoreError] {
+  let mut exists = false
+  let mut hidden = false
+  match self.db.each_row_args(
+    "SELECT hidden_at FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      exists = true
+      hidden = !cur.is_null(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if !exists {
+    return Ok(false)
+  }
+  if hidden {
+    return Ok(true)
+  }
+  let mut shown = false
+  match self.db.each_row_args(
+    "SELECT 1 FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ? AND s.archived_at IS NULL LIMIT 1",
+    [sql_db::SqlArg::I64(thread)],
+    fn(_cur : sql_db::RowCursor) {
+      shown = true
+    },
+  ) {
+    Ok(_) => Ok(!shown)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+fn Store::drop_archive_cache(self : Store, thread : Int64) -> Unit {
+  let kept : Array[(Int64, Array[EntryRow])] = []
+  for i in 0..<self.archived.length() {
+    if self.archived[i].0 != thread {
+      kept.push(self.archived[i])
+    }
+  }
+  self.archived.clear()
+  for i in 0..<kept.length() {
+    self.archived.push(kept[i])
+  }
+}
+
+fn Store::archived_entries(self : Store, w : World, thread : Int64) -> Result[Array[EntryRow], StoreError] {
+  let mut found_idx = -1
+  for i in 0..<self.archived.length() {
+    if self.archived[i].0 == thread {
+      found_idx = i
+      break
+    }
+  }
+  if found_idx >= 0 {
+    let cached = self.archived[found_idx]
+    let rest : Array[(Int64, Array[EntryRow])] = []
+    for i in 0..<self.archived.length() {
+      if i != found_idx {
+        rest.push(self.archived[i])
+      }
+    }
+    self.archived.clear()
+    for i in 0..<rest.length() {
+      self.archived.push(rest[i])
+    }
+    self.archived.push(cached)
+    return Ok(cached.1)
+  }
+  let entries = read_archive(w, thread_file(self.archive_dir, thread))?
+  if self.archived.length() >= ARCHIVE_CACHE_MAX {
+    let trimmed : Array[(Int64, Array[EntryRow])] = []
+    for i in 1..<self.archived.length() {
+      trimmed.push(self.archived[i])
+    }
+    self.archived.clear()
+    for i in 0..<trimmed.length() {
+      self.archived.push(trimmed[i])
+    }
+  }
+  self.archived.push((thread, entries))
+  Ok(entries)
+}
+
+fn insert_entry_in(d : sql_db::Db, e : EntryRow) -> Result[Unit, StoreError] {
+  match d.run_args(
+    "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      sql_db::SqlArg::I64(e.thread),
+      sql_db::SqlArg::I64(e.n),
+      sql_db::SqlArg::Str(e.kind),
+      opt_i64_arg(e.target),
+      opt_str_arg(e.ts),
+      sql_db::SqlArg::Str(e.author_kind),
+      sql_db::SqlArg::Str(e.author),
+      opt_str_arg(e.text),
+      opt_str_arg(json_list_attachments(e.attachments)),
+      opt_str_arg(json_list_quotes(e.quotes)),
+      opt_str_arg(e.declared),
+      opt_str_arg(e.client),
+      opt_str_arg(e.profile),
+      opt_json_arg(e.options),
+      opt_json_arg(e.card),
+      sql_db::SqlArg::I64(e.at),
+      opt_json_arg(e.agent_identity),
+      opt_str_list_arg(e.milestones),
+      opt_str_list_arg(e.deliver_to_slots),
+      opt_str_list_arg(e.visible_to_slots),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(err) => return Err(sql_err(err))
+  }
+  match e.ts {
+    Some(ts_val) if ts_val.length() > 0 =>
+    match d.run_args(
+      "INSERT OR IGNORE INTO entry_ts_index (thread, ts, n) VALUES (?, ?, ?)",
+      [sql_db::SqlArg::I64(e.thread), sql_db::SqlArg::Str(ts_val), sql_db::SqlArg::I64(e.n)],
+    ) {
+      Ok(_) => ()
+      Err(err) => return Err(sql_err(err))
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+pub fn Store::archive_thread(self : Store, w : World, thread : Int64) -> Result[Unit, StoreError] {
+  let entries : Array[EntryRow] = []
+  match self.db.each_row_args(
+    "SELECT " + ENTRY_COLS + " FROM entries WHERE thread = ? ORDER BY n",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      entries.push(read_entry_cursor(cur))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let path = thread_file(self.archive_dir, thread)
+  write_compressed(w, path, archive_text(entries))?
+  let now = self.now()
+  let res = self.db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      match d.run_args(
+        "INSERT OR IGNORE INTO entry_ts_index (thread, ts, n) SELECT thread, ts, n FROM entries WHERE thread = ? AND ts IS NOT NULL AND ts <> ''",
+        [sql_db::SqlArg::I64(thread)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match d.run_args("DELETE FROM entries WHERE thread = ?", [sql_db::SqlArg::I64(thread)]) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match d.run_args(
+        "UPDATE threads SET archived_at = ?, ts_indexed = 1 WHERE id = ?",
+        [sql_db::SqlArg::I64(now), sql_db::SqlArg::I64(thread)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      Ok(())
+    },
+    sql_err,
+  )
+  match res {
+    Ok(_) => {
+      self.drop_archive_cache(thread)
+      Ok(())
+    }
+    Err(e) => {
+      let _ = fs::remove_file(w, path)
+      Err(e)
+    }
+  }
+}
+
+pub fn Store::restore_thread(self : Store, w : World, thread : Int64) -> Result[Unit, StoreError] {
+  let entries = self.archived_entries(w, thread)?
+  self.db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      for i in 0..<entries.length() {
+        insert_entry_in(d, entries[i])?
+      }
+      match d.run_args("UPDATE threads SET archived_at = NULL WHERE id = ?", [sql_db::SqlArg::I64(thread)]) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      Ok(())
+    },
+    sql_err,
+  )?
+  self.drop_archive_cache(thread)
+  let _ = fs::remove_file(w, thread_file(self.archive_dir, thread))
+  Ok(())
+}
+
+fn Store::file_away(self : Store, w : World, thread : Int64) -> Result[Unit, StoreError] {
+  let out = self.out_of_lists(thread)?
+  let filed = self.is_thread_archived(thread)?
+  if out && !filed {
+    self.archive_thread(w, thread)
+  } else if !out && filed {
+    self.restore_thread(w, thread)
+  } else {
+    Ok(())
+  }
+}
+
+fn Store::bring_back(self : Store, w : World, entry : EntryRow) -> Result[Unit, StoreError] {
+  if entry.kind != "message" || entry.author_kind == "ember" {
+    return Ok(())
+  }
+  let thread = match self.get_thread(entry.thread)? {
+    Some(t) => t
+    None => return Ok(())
+  }
+  let archived_keys : Array[String] = []
+  if entry.author_kind == "agent" {
+    match self.db.each_row_args(
+      "SELECT key FROM sessions WHERE key = ? AND archived_at IS NOT NULL",
+      [sql_db::SqlArg::Str(entry.author)],
+      fn(cur : sql_db::RowCursor) {
+        archived_keys.push(cur.str(0))
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  } else {
+    match self.db.each_row_args(
+      "SELECT s.key FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ? AND s.archived_at IS NOT NULL",
+      [sql_db::SqlArg::I64(entry.thread)],
+      fn(cur : sql_db::RowCursor) {
+        archived_keys.push(cur.str(0))
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  }
+  for i in 0..<archived_keys.length() {
+    self.set_archived(w, archived_keys[i], false, AUTO)?
+  }
+  if thread.hidden_at is Some(_) && thread.home is None {
+    self.set_thread_hidden(w, thread.id, false, AUTO)?
+  }
+  Ok(())
+}
+
+// ── entries ──
+
+fn Store::entry_at(self : Store, w : World, thread : Int64, ts : String) -> Result[Option[Int64], StoreError] {
+  if self.is_thread_archived(thread)? {
+    let entries = self.archived_entries(w, thread)?
+    for i in 0..<entries.length() {
+      match entries[i].ts {
+        Some(t) if t == ts => return Ok(Some(entries[i].n))
+        _ => ()
+      }
+    }
+    return Ok(None)
+  }
+  let mut found : Option[Int64] = None
+  match self.db.each_row_args(
+    "SELECT n FROM entries WHERE thread = ? AND ts = ?",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(ts)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(cur.raw_i64(0))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+fn Store::append_entry(self : Store, w : World, raw_entry : EntryRow) -> Result[EntryRow, StoreError] {
+  let mut agent_identity = raw_entry.agent_identity
+  if raw_entry.kind == "message" && raw_entry.author_kind == "agent" {
+    let mut found_sess = false
+    let mut model : Option[String] = None
+    let mut effort : Option[String] = None
+    match self.db.each_row_args(
+      "SELECT model, effort FROM sessions WHERE key = ?",
+      [sql_db::SqlArg::Str(raw_entry.author)],
+      fn(cur : sql_db::RowCursor) {
+        found_sess = true
+        model = cur.opt_str(0)
+        effort = cur.opt_str(1)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    agent_identity = if found_sess {
+      Some(
+        base_codec::json_obj([
+          (
+            "model",
+            match model {
+              Some(s) => base_codec::json_str(s)
+              None => base_codec::json_null()
+            },
+          ),
+          (
+            "effort",
+            match effort {
+              Some(s) => base_codec::json_str(s)
+              None => base_codec::json_null()
+            },
+          ),
+        ]),
+      )
+    } else {
+      None
+    }
+  }
+  if self.is_thread_archived(raw_entry.thread)? {
+    self.restore_thread(w, raw_entry.thread)?
+  }
+  let written = self.db.tx_err(
+    fn(d : sql_db::Db) -> Result[EntryRow, StoreError] {
+      let mut max_n : Int64 = 0L
+      match d.each_row_args(
+        "SELECT MAX(n) AS n FROM entries WHERE thread = ?",
+        [sql_db::SqlArg::I64(raw_entry.thread)],
+        fn(cur : sql_db::RowCursor) {
+          max_n = cur.i64(0, 0L)
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      let next_entry = EntryRow::{
+        agent_identity: agent_identity,
+        thread: raw_entry.thread,
+        n: max_n + 1L,
+        kind: raw_entry.kind,
+        target: raw_entry.target,
+        ts: raw_entry.ts,
+        author_kind: raw_entry.author_kind,
+        author: raw_entry.author,
+        text: raw_entry.text,
+        attachments: raw_entry.attachments,
+        quotes: raw_entry.quotes,
+        declared: raw_entry.declared,
+        client: raw_entry.client,
+        profile: raw_entry.profile,
+        options: raw_entry.options,
+        card: raw_entry.card,
+        at: raw_entry.at,
+        milestones: raw_entry.milestones,
+        deliver_to_slots: raw_entry.deliver_to_slots,
+        visible_to_slots: raw_entry.visible_to_slots,
+      }
+      insert_entry_in(d, next_entry)?
+      if next_entry.kind == "message" && next_entry.author_kind == "person" {
+        match d.run_args(
+          "UPDATE task_index SET marked = NULL WHERE thread = ? AND marked IS NOT NULL",
+          [sql_db::SqlArg::I64(next_entry.thread)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+      }
+      Ok(next_entry)
+    },
+    sql_err,
+  )?
+  self.bring_back(w, written)?
+  Ok(written)
+}
+
+pub fn Store::insert_message(self : Store, w : World, m : NewMessage) -> Result[(Int64, Bool), StoreError] {
+  match self.entry_at(w, m.thread, m.ts)? {
+    Some(existing) => return Ok((existing, false))
+    None => ()
+  }
+  let only = only_milestones(m)
+  let card = m.card
+  let options = m.options
+  let eff_options = match options {
+    Some(o) => Some(o)
+    None =>
+    match card {
+      Some(c) =>
+      match base_codec::json_get(c, "type") {
+        Some(base_codec::Json::Str(t)) if t == "options" => base_codec::json_get(c, "options")
+        _ => None
+      }
+      None => None
+    }
+  }
+  let eff_card = match card {
+    Some(c) => Some(c)
+    None =>
+    match options {
+      Some(o) => Some(options_card(o))
+      None => None
+    }
+  }
+  let eff_ms = match m.milestones {
+    Some(xs) if xs.length() > 0 => Some(xs)
+    _ => None
+  }
+  let entry = EntryRow::{
+    agent_identity: None,
+    thread: m.thread,
+    n: 0L,
+    kind: if only { "milestone" } else { "message" },
+    target: None,
+    ts: Some(m.ts),
+    author_kind: author_kind(m.author_kind),
+    author: m.author,
+    text: if only { None } else { Some(m.text) },
+    attachments: m.attachments,
+    quotes: m.quotes,
+    declared: m.declared,
+    client: m.client,
+    profile: m.profile,
+    options: eff_options,
+    card: eff_card,
+    at: match m.at { Some(t) => t; None => self.now() },
+    milestones: eff_ms,
+    deliver_to_slots: m.deliver_to_slots,
+    visible_to_slots: m.visible_to_slots,
+  }
+  let written = self.append_entry(w, entry)?
+  Ok((written.n, true))
+}
+
+pub fn Store::edit_message(
+  self : Store,
+  w : World,
+  surface : String,
+  channel : String,
+  thread_ts : String,
+  ts : String,
+  text : String,
+) -> Result[Option[Int64], StoreError] {
+  let thread = match self.thread_at(surface, channel, thread_ts)? {
+    Some(t) => t
+    None => return Ok(None)
+  }
+  let msg = match self.message_at(w, thread.id, ts)? {
+    Some(m) => m
+    None => return Ok(None)
+  }
+  if msg.text == text {
+    return Ok(None)
+  }
+  let edit_entry = EntryRow::{
+    agent_identity: None,
+    thread: msg.thread,
+    n: 0L,
+    kind: "edit",
+    target: Some(msg.n),
+    ts: None,
+    author_kind: msg.author_kind,
+    author: msg.author,
+    text: Some(text),
+    attachments: msg.attachments,
+    quotes: msg.quotes,
+    declared: None,
+    client: None,
+    profile: None,
+    options: None,
+    card: None,
+    at: self.now(),
+    milestones: None,
+    deliver_to_slots: None,
+    visible_to_slots: None,
+  }
+  let _ = self.append_entry(w, edit_entry)?
+  Ok(Some(msg.thread))
+}
+
+pub fn Store::last_entry(self : Store, w : World, thread : Int64) -> Result[Int64, StoreError] {
+  if self.is_thread_archived(thread)? {
+    let entries = self.archived_entries(w, thread)?
+    if entries.length() == 0 {
+      return Ok(0L)
+    }
+    return Ok(entries[entries.length() - 1].n)
+  }
+  let mut max_n : Int64 = 0L
+  match self.db.each_row_args(
+    "SELECT MAX(n) AS n FROM entries WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      max_n = cur.i64(0, 0L)
+    },
+  ) {
+    Ok(_) => Ok(max_n)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::entries_between(
+  self : Store,
+  w : World,
+  thread : Int64,
+  from_n : Int64,
+  to_n : Int64,
+) -> Result[Array[EntryRow], StoreError] {
+  if self.is_thread_archived(thread)? {
+    let entries = self.archived_entries(w, thread)?
+    let out : Array[EntryRow] = []
+    for i in 0..<entries.length() {
+      let e = entries[i]
+      if e.n >= from_n && e.n <= to_n {
+        out.push(e)
+      }
+    }
+    return Ok(out)
+  }
+  let out : Array[EntryRow] = []
+  match self.db.each_row_args(
+    "SELECT " + ENTRY_COLS + " FROM entries WHERE thread = ? AND n >= ? AND n <= ? ORDER BY n",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(from_n), sql_db::SqlArg::I64(to_n)],
+    fn(cur : sql_db::RowCursor) {
+      out.push(read_entry_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::entries_after(self : Store, w : World, thread : Int64, n : Int64) -> Result[Array[EntryRow], StoreError] {
+  self.entries_between(w, thread, n + 1L, I64_MAX)
+}
+
+pub fn Store::entries_before(
+  self : Store,
+  w : World,
+  thread : Int64,
+  n : Option[Int64],
+  limit : Int,
+) -> Result[Array[EntryRow], StoreError] {
+  let before = match n {
+    Some(v) => v
+    None => I64_MAX
+  }
+  if self.is_thread_archived(thread)? {
+    let entries = self.archived_entries(w, thread)?
+    let filtered : Array[EntryRow] = []
+    for i in 0..<entries.length() {
+      if entries[i].n < before {
+        filtered.push(entries[i])
+      }
+    }
+    let start = if filtered.length() > limit { filtered.length() - limit } else { 0 }
+    let out : Array[EntryRow] = []
+    for i in start..<filtered.length() {
+      out.push(filtered[i])
+    }
+    return Ok(out)
+  }
+  let rev : Array[EntryRow] = []
+  match self.db.each_row_args(
+    "SELECT " + ENTRY_COLS + " FROM entries WHERE thread = ? AND n < ? ORDER BY n DESC LIMIT ?",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(before), sql_db::SqlArg::I64(limit.to_int64())],
+    fn(cur : sql_db::RowCursor) {
+      rev.push(read_entry_cursor(cur))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let out : Array[EntryRow] = []
+  let mut k = rev.length() - 1
+  while k >= 0 {
+    out.push(rev[k])
+    k = k - 1
+  }
+  Ok(out)
+}
+
+pub fn Store::message_at(
+  self : Store,
+  w : World,
+  thread : Int64,
+  ts : String,
+) -> Result[Option[MessageRow], StoreError] {
+  if self.is_thread_archived(thread)? {
+    let msgs = merge_entries(self.archived_entries(w, thread)?)
+    for i in 0..<msgs.length() {
+      if msgs[i].ts == ts {
+        return Ok(Some(msgs[i]))
+      }
+    }
+    return Ok(None)
+  }
+  let mut found : Option[MessageRow] = None
+  match self.db.each_row_args(
+    "SELECT " + MERGED_COLS + " FROM merged WHERE thread = ? AND ts = ?",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(ts)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(read_message_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::messages_before(
+  self : Store,
+  w : World,
+  thread : Int64,
+  n : Option[Int64],
+  limit : Int,
+) -> Result[Array[MessageRow], StoreError] {
+  let before = match n {
+    Some(v) => v
+    None => I64_MAX
+  }
+  if self.is_thread_archived(thread)? {
+    let msgs = merge_entries(self.archived_entries(w, thread)?)
+    let filtered : Array[MessageRow] = []
+    for i in 0..<msgs.length() {
+      if msgs[i].n < before {
+        filtered.push(msgs[i])
+      }
+    }
+    let start = if filtered.length() > limit { filtered.length() - limit } else { 0 }
+    let out : Array[MessageRow] = []
+    for i in start..<filtered.length() {
+      out.push(filtered[i])
+    }
+    return Ok(out)
+  }
+  let rev : Array[MessageRow] = []
+  match self.db.each_row_args(
+    "SELECT " + MERGED_COLS + " FROM merged WHERE thread = ? AND n < ? ORDER BY n DESC LIMIT ?",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(before), sql_db::SqlArg::I64(limit.to_int64())],
+    fn(cur : sql_db::RowCursor) {
+      rev.push(read_message_cursor(cur))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let out : Array[MessageRow] = []
+  let mut k = rev.length() - 1
+  while k >= 0 {
+    out.push(rev[k])
+    k = k - 1
+  }
+  Ok(out)
+}
+
+pub fn Store::last_message(self : Store, w : World, thread : Int64) -> Result[Option[MessageRow], StoreError] {
+  if self.is_thread_archived(thread)? {
+    let msgs = merge_entries(self.archived_entries(w, thread)?)
+    if msgs.length() == 0 {
+      return Ok(None)
+    }
+    return Ok(Some(msgs[msgs.length() - 1]))
+  }
+  let mut found : Option[MessageRow] = None
+  match self.db.each_row_args(
+    "SELECT " + MERGED_COLS + " FROM merged WHERE thread = ? ORDER BY n DESC LIMIT 1",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      found = Some(read_message_cursor(cur))
+    },
+  ) {
+    Ok(_) => Ok(found)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::entry_n_by_ts(
+  self : Store,
+  w : World,
+  thread : Int64,
+  ts : String,
+) -> Result[Option[Int64], StoreError] {
+  let mut indexed : Option[Int64] = None
+  match self.db.each_row_args(
+    "SELECT n FROM entry_ts_index WHERE thread = ? AND ts = ?",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(ts)],
+    fn(cur : sql_db::RowCursor) {
+      indexed = Some(cur.raw_i64(0))
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  match indexed {
+    Some(n) => return Ok(Some(n))
+    None => ()
+  }
+  if !self.is_thread_archived(thread)? {
+    let mut hot : Option[Int64] = None
+    match self.db.each_row_args(
+      "SELECT n FROM entries WHERE thread = ? AND ts = ?",
+      [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(ts)],
+      fn(cur : sql_db::RowCursor) {
+        hot = Some(cur.raw_i64(0))
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    match hot {
+      Some(n) => {
+        match self.db.run_args(
+          "INSERT OR IGNORE INTO entry_ts_index (thread, ts, n) VALUES (?, ?, ?)",
+          [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(ts), sql_db::SqlArg::I64(n)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+        return Ok(Some(n))
+      }
+      None => return Ok(None)
+    }
+  }
+  let mut ts_indexed = false
+  match self.db.each_row_args(
+    "SELECT ts_indexed FROM threads WHERE id = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      ts_indexed = cur.is_one(0)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  if ts_indexed {
+    return Ok(None)
+  }
+  let entries = read_archive(w, thread_file(self.archive_dir, thread))?
+  self.db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      for i in 0..<entries.length() {
+        match entries[i].ts {
+          Some(ets) if ets.length() > 0 =>
+          match d.run_args(
+            "INSERT OR IGNORE INTO entry_ts_index (thread, ts, n) VALUES (?, ?, ?)",
+            [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(ets), sql_db::SqlArg::I64(entries[i].n)],
+          ) {
+            Ok(_) => ()
+            Err(e) => return Err(sql_err(e))
+          }
+          _ => ()
+        }
+      }
+      match d.run_args("UPDATE threads SET ts_indexed = 1 WHERE id = ?", [sql_db::SqlArg::I64(thread)]) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      Ok(())
+    },
+    sql_err,
+  )?
+  let mut after : Option[Int64] = None
+  match self.db.each_row_args(
+    "SELECT n FROM entry_ts_index WHERE thread = ? AND ts = ?",
+    [sql_db::SqlArg::I64(thread), sql_db::SqlArg::Str(ts)],
+    fn(cur : sql_db::RowCursor) {
+      after = Some(cur.raw_i64(0))
+    },
+  ) {
+    Ok(_) => Ok(after)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+// ── deliveries ──
+
+pub fn Store::runs_on(self : Store, thread : Int64) -> Result[Option[String], StoreError] {
+  let mut station : Option[String] = None
+  match self.db.each_row_args(
+    "SELECT station FROM task_runs WHERE thread = ?",
+    [sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      station = cur.opt_str(0)
+    },
+  ) {
+    Ok(_) => Ok(station)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::deliver(
+  self : Store,
+  thread : Int64,
+  n : Int64,
+  sessions : Array[String],
+) -> Result[Array[String], StoreError] {
+  match self.runs_on(thread)? {
+    Some(_) => return Ok([])
+    None => ()
+  }
+  let added : Array[String] = []
+  for i in 0..<sessions.length() {
+    let s = sessions[i]
+    let changes = match self.db.run_args(
+      "INSERT OR IGNORE INTO deliveries (thread, n, session) VALUES (?, ?, ?)",
+      [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(n), sql_db::SqlArg::Str(s)],
+    ) {
+      Ok(c) => c
+      Err(e) => return Err(sql_err(e))
+    }
+    if changes > 0 {
+      added.push(s)
+    }
+  }
+  Ok(added)
+}
+
+pub fn Store::pending_messages(self : Store, session : String) -> Result[Array[PendingMessage], StoreError] {
+  let out : Array[PendingMessage] = []
+  match self.db.each_row_args(
+    "SELECT m.agent_identity, m.thread, m.n, m.ts, m.author_kind, m.author, m.text, m.attachments, m.quotes, m.declared, m.client, m.created_at, m.edited_at, t.surface, t.channel, t.thread_ts, ts.connect FROM deliveries d JOIN merged m ON m.thread = d.thread AND m.n = d.n JOIN threads t ON t.id = d.thread JOIN thread_sessions ts ON ts.thread = t.id AND ts.session = d.session WHERE d.session = ? AND d.delivered_at IS NULL ORDER BY d.rowid",
+    [sql_db::SqlArg::Str(session)],
+    fn(cur : sql_db::RowCursor) {
+      out.push(PendingMessage::{
+        message: read_message_cursor(cur),
+        surface: cur.str(13),
+        channel: cur.str(14),
+        thread_ts: cur.str(15),
+        connect: cur.str(16),
+      })
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::mark_delivered(
+  self : Store,
+  session : String,
+  messages : Array[(Int64, Int64)],
+) -> Result[Unit, StoreError] {
+  let now = self.now()
+  for i in 0..<messages.length() {
+    let (thread, n) = messages[i]
+    match self.db.run_args(
+      "UPDATE deliveries SET delivered_at = ? WHERE thread = ? AND n = ? AND session = ? AND delivered_at IS NULL",
+      [
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(thread),
+        sql_db::SqlArg::I64(n),
+        sql_db::SqlArg::Str(session),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  }
+  Ok(())
+}
+
+pub fn Store::mark_undelivered(
+  self : Store,
+  session : String,
+  messages : Array[(Int64, Int64)],
+) -> Result[Unit, StoreError] {
+  for i in 0..<messages.length() {
+    let (thread, n) = messages[i]
+    match self.db.run_args(
+      "UPDATE deliveries SET delivered_at = NULL WHERE thread = ? AND n = ? AND session = ?",
+      [sql_db::SqlArg::I64(thread), sql_db::SqlArg::I64(n), sql_db::SqlArg::Str(session)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  }
+  Ok(())
+}
+
+pub fn Store::sessions_with_pending(self : Store) -> Result[Array[String], StoreError] {
+  let out : Array[String] = []
+  match self.db.each_row_args(
+    "SELECT DISTINCT session FROM deliveries WHERE delivered_at IS NULL",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      out.push(cur.str(0))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+// ── reads ──
+
+pub fn Store::read_position(self : Store, viewer : String, thread : Int64) -> Result[Int64, StoreError] {
+  let mut pos : Int64 = 0L
+  match self.db.each_row_args(
+    "SELECT n FROM reads WHERE viewer = ? AND thread = ?",
+    [sql_db::SqlArg::Str(viewer), sql_db::SqlArg::I64(thread)],
+    fn(cur : sql_db::RowCursor) {
+      pos = cur.raw_i64(0)
+    },
+  ) {
+    Ok(_) => Ok(pos)
+    Err(e) => Err(sql_err(e))
+  }
+}
+
+pub fn Store::set_read(self : Store, viewer : String, thread : Int64, n : Int64) -> Result[Int64, StoreError] {
+  match self.db.run_args(
+    "INSERT INTO reads (viewer, thread, n, at) VALUES (?, ?, ?, ?) ON CONFLICT (viewer, thread) DO UPDATE SET n = MAX(n, excluded.n), at = excluded.at",
+    [
+      sql_db::SqlArg::Str(viewer),
+      sql_db::SqlArg::I64(thread),
+      sql_db::SqlArg::I64(n),
+      sql_db::SqlArg::I64(self.now()),
+    ],
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  self.read_position(viewer, thread)
+}

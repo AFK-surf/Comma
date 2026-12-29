@@ -1,0 +1,4471 @@
+// High-level SQLite database wrapper over `sqlite_ffi`, matching `station/mb/src/sql/sql.mbt`
+// external observable behavior 1:1 (prepared statement cache, exact parameter binding & column
+// decoding, WHATWG lossy UTF-8, errmsg timing, and transaction-safe `Db::tx`).
+
+import "base_codec"
+import "host_shim"
+import "sqlite_ffi"
+
+pub fn has_search_match() -> Bool { sqlite_ffi::has_search_match() }
+
+/// The last connection id given. 64 bits: one of 32 comes round in a process that opens connections for months, and what
+/// is kept by an old one's id would be taken for the new one's.
+let CONN_SEQ : Mutex[Array[Int64]] = Mutex::new([0L])
+
+fn next_conn_seq() -> Int64 {
+  CONN_SEQ.with_lock(fn(at : Array[Int64]) -> Int64 { at[0] = at[0] + 1L; at[0] })
+}
+
+pub let KEPT_MOST : Int = 256
+
+/// What a long-lived read connection runs as it opens (`reader_data::Reader::db_now`, the members' read lane's
+/// `ReadConn::attach` in station-host): a page cache of 16 MiB (SQLite's default is 2 MiB; the writer keeps 32 MiB) and
+/// temporary b-trees (a `DISTINCT`, an `ORDER BY` with no index, `IN (SELECT ...)`) in memory, not in a file.
+/// The cache fills only as pages are read, and is held to 16 MiB a read connection (more only while its statements hold
+/// more at once). The Pion station's lanes are at most 4 of them (fast `clamp(cores - 1, 1, 2)` + slow 1 or 2): 4 x 16
+/// MiB = 64 MiB; its other long-lived readers open so too, and each connection holds its own parsed schema besides (about
+/// 4 MiB), so one its thread leaves idle lets both go (`Db::rest`), and all let their pages go when the host's memory is
+/// short (`Db::release_all_memory`). The Node station keeps one in each `stillfail-pion --data` reader, of 8 + 2 x
+/// `STILLFAIL_READERS` (2 unless set: read/pool.ts lines) = 12: 12 x 16 MiB = 192 MiB. Either is far under the 20 GiB a
+/// station's memory may reach.
+pub let READ_CONN_PRAGMAS : String = "PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;"
+
+/// What the station's one resident writer (the sessions actor's connection) runs as it opens, as store.ts `open` does:
+/// a page cache of 32 MiB (`CACHE_KIB`), temporary b-trees in memory, the log written into the database by that
+/// connection only past 10,000 pages (`WAL_PAGES`: SQLite's 1,000 held one commit 6 s on a station, the checkpoint
+/// worker writing it off that thread every 30 s), and the log's file cut back to 64 MiB once written (`WAL_KEEP_BYTES`).
+pub let WRITER_CONN_PRAGMAS : String = "PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY; PRAGMA wal_autocheckpoint = 10000; PRAGMA journal_size_limit = 67108864;"
+
+/// What any other connection that writes runs as it opens (`WRITER_CONN_PRAGMAS` without the cache): a commit of its
+/// own never writes the log into the database before the resident writer would.
+pub let WRITER_WAL_PRAGMAS : String = "PRAGMA wal_autocheckpoint = 10000; PRAGMA journal_size_limit = 67108864;"
+
+pub fn safe_most() -> Int64 {
+  // 2^53 - 1 = 9007199254740991
+  (1.to_int64() << 53.to_int64()) - 1.to_int64()
+}
+
+pub struct SqlError {
+  pub code : Int
+  pub message : String
+}
+
+pub fn sql_error(code : Int, message : String) -> SqlError {
+  SqlError::{ code: code, message: message }
+}
+
+fn is_tx_control_sql(sql : String) -> Bool {
+  if sql.contains(";") {
+    return false
+  }
+  sql == "BEGIN" ||
+  sql == "BEGIN DEFERRED" ||
+  sql == "BEGIN IMMEDIATE" ||
+  sql == "COMMIT" ||
+  sql.starts_with("SAVEPOINT ") ||
+  sql.starts_with("RELEASE ")
+}
+
+/// Strictly tokenizes a single-statement rollback candidate: rejects comments, internal semicolons,
+/// quotes, or any non-identifier punctuation, allowing at most one trailing semicolon.
+fn rollback_words(sql : String) -> Option[Array[String]] {
+  if sql.contains("--") || sql.contains("/*") {
+    return None
+  }
+  let mut end = sql.length()
+  while end > 0 && tg_is_space(sql.code_unit_at(end - 1)) {
+    end -= 1
+  }
+  if end > 0 && sql.code_unit_at(end - 1) == 59 {
+    end -= 1
+    while end > 0 && tg_is_space(sql.code_unit_at(end - 1)) {
+      end -= 1
+    }
+  }
+  let words : Array[String] = []
+  let mut i = 0
+  while i < end {
+    while i < end && tg_is_space(sql.code_unit_at(i)) {
+      i += 1
+    }
+    if i >= end {
+      break
+    }
+    if !tg_is_ident(sql.code_unit_at(i)) {
+      return None
+    }
+    let start = i
+    while i < end && tg_is_ident(sql.code_unit_at(i)) {
+      i += 1
+    }
+    words.push(tg_ascii_lower(sql.slice(start, i)))
+  }
+  Some(words)
+}
+
+fn is_rollback_sql(sql : String) -> Bool {
+  match rollback_words(sql) {
+    Some(words) =>
+    words.length() == 1 && words[0] == "rollback" ||
+    words.length() == 2 && words[0] == "rollback" && words[1] == "transaction"
+    None => false
+  }
+}
+
+fn is_rollback_to_sql(sql : String) -> Bool {
+  match rollback_words(sql) {
+    Some(words) => {
+      if words.length() < 3 || words[0] != "rollback" {
+        return false
+      }
+      let mut idx = 1
+      if words[idx] == "transaction" {
+        idx += 1
+      }
+      if idx >= words.length() || words[idx] != "to" {
+        return false
+      }
+      idx += 1
+      if idx < words.length() && words[idx] == "savepoint" {
+        idx += 1
+      }
+      idx + 1 == words.length() && words[idx].length() > 0
+    }
+    None => false
+  }
+}
+
+/// Whether `sql` may commit the transaction open (`COMMIT`, `END`, or a `RELEASE` of its outermost savepoint),
+/// whatever its case.
+fn is_commit_word(sql : String) -> Bool {
+  let t = sql.trim()
+  for w in ["COMMIT", "END", "RELEASE"] {
+    if t.length() >= w.length() {
+      let mut same = true
+      for i in 0..<w.length() {
+        let c = t.code_unit_at(i)
+        if (if c >= 97 && c <= 122 { c - 32 } else { c }) != w.code_unit_at(i) {
+          same = false
+          break
+        }
+      }
+      if same && (t.length() == w.length() || !tg_is_ident(t.code_unit_at(w.length()))) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+/// Whether `sql` begins or ends a transaction or savepoint, whatever its case (schema.pion `schema_note`).
+fn is_tx_word(sql : String) -> Bool {
+  let t = sql.trim()
+  let words = ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]
+  for w in words {
+    if t.length() >= w.length() {
+      let mut same = true
+      for i in 0..<w.length() {
+        let c = t.code_unit_at(i)
+        if (if c >= 97 && c <= 122 { c - 32 } else { c }) != w.code_unit_at(i) {
+          same = false
+          break
+        }
+      }
+      if same {
+        return true
+      }
+    }
+  }
+  false
+}
+
+/// Returns `true` when `sql` contains any `;` outside trailing whitespace and trailing `;` characters.
+/// Intentionally avoids SQL lexing so no syntax edge case can disguise a multi-statement batch.
+fn sql_has_internal_semicolon(sql : String) -> Bool {
+  let mut end = sql.length()
+  while end > 0 && { let u = sql.code_unit_at(end - 1); tg_is_space(u) || u == 59 } {
+    end -= 1
+  }
+  for i in 0..<end {
+    if sql.code_unit_at(i) == 59 {
+      return true
+    }
+  }
+  false
+}
+
+// The statement that begins a write transaction, waiting for the lock on the store.
+fn takes_write_lock(sql : String) -> Bool { sql == "BEGIN IMMEDIATE" }
+
+/// Whether `sql` begins a transaction (`BEGIN ...` or top-level `SAVEPOINT ...`), case-insensitive.
+fn is_begin_or_savepoint_word(sql : String) -> Bool {
+  let (w0, _) = tg_next_word(sql, 0)
+  w0 == "begin" || w0 == "savepoint"
+}
+
+struct KeptStmt {
+  stmt : sqlite_ffi::Stmt
+  /// The SQL it was prepared from (its key in `Kept`) and its slot in `Kept`'s recency list.
+  sql : String
+  mut slot : Int
+  names : Array[String]
+  reads_only : Bool
+  /// Its SQL's fingerprint (meter.pion) and its entry in the connection's meter, made as it is prepared and again
+  /// after each take of the meter (`meter_done`).
+  print : sqlite_ffi::Print
+  mut entry : Int
+}
+
+/// A cached SELECT * may acquire new column names when its first step recompiles it after a schema change.
+fn refresh_kept_names(kept : KeptStmt) -> Int {
+  let re = kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_REPREPARE, true)
+  let count = kept.stmt.column_count()
+  if re > 0 || count != kept.names.length() {
+    kept.names.clear()
+    for i in 0..<count { kept.names.push(decode_utf8_lossy_bytes(kept.stmt.column_name_bytes(i))) }
+  }
+  kept.names.length()
+}
+
+/// A connection's prepared statements, least recently used let go first, one at a time (`Db::prepared`): a connection
+/// over its most never finalizes every statement at once, so the statements it runs again and again stay prepared
+/// however many one-off ones pass through. Recency is a doubly linked list over slot indices (`prev`/`next`, -1 for
+/// none; `head` the one used last, `tail` the one let go next), so a use and a letting go are O(1) and no statement
+/// refers to another (no RC cycle).
+struct Kept {
+  by_sql : Map[String, KeptStmt]
+  slots : Array[Option[KeptStmt]]
+  prev : Array[Int]
+  next : Array[Int]
+  free : Array[Int]
+  mut head : Int
+  mut tail : Int
+  mut live : Int
+}
+
+fn Kept::new() -> Kept {
+  Kept::{ by_sql: Map::new(), slots: [], prev: [], next: [], free: [], head: -1, tail: -1, live: 0 }
+}
+
+fn Kept::unlink(self : Kept, s : Int) -> Unit {
+  let p = self.prev[s]
+  let n = self.next[s]
+  if p >= 0 { self.next[p] = n } else { self.head = n }
+  if n >= 0 { self.prev[n] = p } else { self.tail = p }
+  self.prev[s] = -1
+  self.next[s] = -1
+}
+
+fn Kept::to_front(self : Kept, s : Int) -> Unit {
+  self.prev[s] = -1
+  self.next[s] = self.head
+  if self.head >= 0 { self.prev[self.head] = s } else { self.tail = s }
+  self.head = s
+}
+
+/// `sql`'s statement, now the one used last.
+fn Kept::take(self : Kept, sql : String) -> Option[KeptStmt] {
+  match self.by_sql.get(sql) {
+    Some(k) => {
+      if self.head != k.slot {
+        self.unlink(k.slot)
+        self.to_front(k.slot)
+      }
+      Some(k)
+    }
+    None => None
+  }
+}
+
+fn Kept::add(self : Kept, k : KeptStmt) -> Unit {
+  let s = match self.free.pop() {
+    Some(f) => f
+    None => {
+      self.slots.push(None)
+      self.prev.push(-1)
+      self.next.push(-1)
+      self.slots.length() - 1
+    }
+  }
+  k.slot = s
+  self.slots[s] = Some(k)
+  self.to_front(s)
+  self.by_sql.set(k.sql, k)
+  self.live = self.live + 1
+}
+
+/// Finalizes the statement used least recently. Called only while no streaming cursor steps on the connection
+/// (`iter_depth == 0`): every other statement is reset as its call ends, so none let go here is stepping.
+fn Kept::drop_last(self : Kept) -> Unit {
+  let s = self.tail
+  if s < 0 { return }
+  self.unlink(s)
+  match self.slots[s] {
+    Some(k) => {
+      self.by_sql.remove(k.sql)
+      let _ = k.stmt.finalize()
+    }
+    None => ()
+  }
+  self.slots[s] = None
+  self.free.push(s)
+  self.live = self.live - 1
+}
+
+/// Finalizes every statement (the connection closing, or its schema replaced whole by a backup).
+fn Kept::drop_all(self : Kept) -> Unit {
+  for i in 0..<self.slots.length() {
+    match self.slots[i] {
+      Some(k) => { let _ = k.stmt.finalize() }
+      None => ()
+    }
+  }
+  self.by_sql.clear()
+  self.slots.clear()
+  self.prev.clear()
+  self.next.clear()
+  self.free.clear()
+  self.head = -1
+  self.tail = -1
+  self.live = 0
+}
+
+pub struct Db {
+  raw : sqlite_ffi::Db
+  /// What it was opened by (`""` for a mock): with the file's identity, what `sqlite_master` is shared under
+  /// between connections (schema.pion's `schema_file_key`).
+  path : String
+  kept : Kept
+  /// How many statements this connection prepared (each a miss of `kept`).
+  mut prepares : Int
+  mut changed : Int
+  mut isolated_shared_writes : Bool
+  mut closed : Bool
+  mut observer : Option[(String, Array[base_codec::Json], Int, Int) -> Unit]
+  mut timing : Option[(String, String, Int64, Int, Option[String]) -> Unit]
+  mut timing_clock : Option[() -> Int64]
+  mut timing_global : Bool
+  mut timing_label : String
+  /// What is left (ms) of all this connection may wait for others' locks (`lock_waits_most`), -1 with no such bound.
+  mut lock_left : Int64
+  /// When that bound begins (`clock_monotonic_us`, 0 not yet), and how long it is (ms); None once it began.
+  mut lock_from : Option[(() -> Int64, Int64)]
+  mut lock_began_us : Int64
+  /// How long (ms) this connection waits for another's lock, as `open_db` and `set_busy_timeout_ms` left it: known here,
+  /// for a statement asking SQLite would be one more on every connection it is asked on.
+  mut busy_ms : Int
+  /// What SQLite's layer puts back as a stop word or a budget that waits is let go of (`stq_stop_on`,
+  /// `stq_budget_arm`), -1 with neither.
+  mut busy_held : Int
+  /// What `sqlite_master` holds, kept across reads while SQLite's schema cookie stays as it was (schema.pion).
+  schema : SchemaKnown
+  /// Whether a table has a column (`has_column`, keyed `table.column`), kept as `schema` is, under `cols_cookie`.
+  cols : Map[String, Bool]
+  mut cols_cookie : Int64
+  mut iter_depth : Int
+  mut iter_publish_on_exit : Bool
+  mut raw_handle_exposed : Bool
+  mut no_ckpt_on_close : Bool
+  /// A budget armed on the connection by a call `*_within` (meter.pion's contract): no test ceiling armed beside it.
+  mut armed : Bool
+  /// The test's ceiling armed for the statement stepping now (`meter_start`), and whether it ran out.
+  mut strict_armed : Bool
+  mut strict_out : Option[String]
+  /// The fingerprints of `exec`'s statements and of those run under a budget, with their meter entries (`print_for`).
+  exec_prints : Map[String, (sqlite_ffi::Print, Int)]
+  /// When the statement measured last ended (µs, -1 once read): the timing's end (`timing_end`), one clock read for both.
+  mut ended_us : Int64
+  /// An armed budget ran out (`*_within`): till the call that armed it ends, every new query and write fails
+  /// (`preempted_error`) and only what closes a transaction runs, so a read that swallowed the error makes no answer
+  /// of what it did not read.
+  mut sticky : Bool
+  /// How many prepared statements this connection keeps (`KEPT_MOST` unless `set_kept_most` said fewer), the least
+  /// recently used let go first (`Kept`): every kept one holds a slot of `sqlite_ffi`'s process-wide statement table.
+  mut kept_most : Int
+  /// The word this connection was stopped on (`stop_on`): once said, no new statement starts here (only what closes a
+  /// transaction), and SQLite gives up the one running at its next look.
+  mut stop_word : Option[Ptr]
+  // (its handle may serve another job once closed: reuse.pion)
+  mut brief : Bool
+  /// `LET_GO` as this connection last looked (`let_go_asked`).
+  mut let_go_seen : Int
+  /// What every table's write generation counts beside its own (table_gen.pion): a write whose table is not known, a
+  /// rollback, a backup or a close.
+  mut any_table_gen : Int64
+  mut pending_outflow_chats_write : Bool
+  mut pending_mesh_announcements_write : Bool
+  mut pending_thread_ws_write : Bool
+  mut pending_job_ws_write : Bool
+  mut pending_jobs_schedule_write : Bool
+  mut pending_projects_live_write : Bool
+  /// What this connection wrote that may change the live projects and tags and has not told: everything, or the
+  /// threads and sessions its writes named; the one the statement running names; whether the statement running tells
+  /// what it wrote by its rows (1: each one's `key`, 2: each one's `id`) and touched them; a commit of them under way
+  /// (`begin_projects_live_commit`).
+  mut pending_projects_live_all : Bool
+  pending_projects_live_touches : Array[ProjectsLiveTouch]
+  mut projects_live_touch : Option[ProjectsLiveTouch]
+  mut projects_live_returning : Int
+  mut projects_live_returning_hit : Bool
+  mut answers_returning : Int
+  mut answers_returning_hit : Bool
+  mut outflow_returning : Int
+  mut outflow_returning_hit : Bool
+  mut committing_projects_live : Bool
+  mut pending_opened_view_write : Bool
+  mut pending_opened_view_all : Bool
+  mut pending_opened_view_all_opened : Bool
+  pending_opened_view_touches : Array[OpenedViewTouch]
+  mut opened_view_touch : Option[OpenedViewTouch]
+  mut opened_view_returning_sessions : Option[Bool]
+  /// A commit that may change the opened chats view is under way on this connection (table_gen.pion
+  /// `begin_opened_view_commit`): the process's `opened_view_committing` held up till it ends.
+  mut committing_opened_view : Bool
+  /// The opened chats view's generation and ring seq as a read snapshot (`read_snapshot_err`, `read_snapshot_within`)
+  /// began on it, none once anything was written in it or it ended (`opened_view_cache_gens`).
+  mut read_snap_opened_gen : Option[(Int, Int)]
+  /// What this connection wrote that may change the cards answered and has not told: every thread, or those
+  /// `run_thread_entry` named; the thread the statement running names; a commit of them under way
+  /// (`begin_answers_commit`); their generation as a read snapshot began on it (`answers_cache_gen`).
+  mut pending_answers_all : Bool
+  pending_answers_threads : Array[Int64]
+  mut answers_thread : Option[Int64]
+  mut committing_answers : Bool
+  mut read_snap_answers_gen : Option[Int]
+  mut thread_project_returning_hit : Bool
+  pending_thread_project_threads : Array[Int64]
+  mut pending_thread_project_all : Bool
+  mut pending_thread_project_write : Bool
+  mut committing_thread_project : Bool
+  mut read_snap_thread_project_gen : Option[(Int, Int)]
+  mut pending_rig_adds_write : Bool
+  mut committing_rig_adds : Bool
+  mut pending_identities_write : Bool
+  mut pending_account_emails_write : Bool
+  mut pending_chat_shares_write : Bool
+  mut committing_identities : Bool
+  mut committing_account_emails : Bool
+  mut committing_chat_shares : Bool
+  mut read_snap_identities_gen : Option[Int]
+  mut read_snap_account_emails_gen : Option[Int]
+  mut read_snap_chat_shares_gen : Option[Int]
+  mut pending_session_paths_write : Bool
+  mut committing_session_paths : Bool
+  mut pending_sessions_conv_write : Bool
+  mut committing_sessions_conv : Bool
+  pending_profile_status_touches : Array[ProfileStatusTouch]
+  mut profile_status_touch : ProfileStatusTouch
+  mut pending_profile_status_write : Bool
+  mut committing_profile_status : Bool
+  mut pending_pending_cards_write : Bool
+  mut committing_pending_cards : Bool
+  mut pending_search_threads_write : Bool
+  mut committing_search_threads : Bool
+  mut pending_search_jobs_write : Bool
+  mut committing_search_jobs : Bool
+  mut pending_search_entries_write : Bool
+  mut committing_search_entries : Bool
+  mut pending_jobs_added_write : Bool
+  mut pending_jobs_added_all : Bool
+  pending_jobs_added_ids : Array[String]
+  mut jobs_added_touch : Option[String]
+  mut committing_jobs_added : Bool
+  /// What this connection wrote that may change an outflowChats answer and has not told (table_gen.pion
+  /// `outflow_chats_touched_since`): every chat, or the threads and sessions its writers named; the thread or session
+  /// the statement running names (`run_thread_entry`, `run_outflow_thread`, `run_outflow_session`); a commit of them
+  /// under way (`begin_outflow_commit`); their generation and last commit told as a read snapshot began on it
+  /// (`outflow_chats_cache_gen`).
+  mut pending_outflow_all : Bool
+  mut pending_outflow_all_reason : Int
+  mut pending_outflow_all_shared_src : Int
+  pending_outflow_threads : Array[Int64]
+  pending_outflow_sessions : Array[String]
+  mut outflow_thread : Option[Int64]
+  mut outflow_session : Option[String]
+  mut committing_outflow : Bool
+  mut read_snap_outflow_gen : Option[(Int, Int)]
+  mut pending_usage_15m_hist_write : Bool
+  /// A commit that may change past usage groups is under way on this connection (table_gen.pion
+  /// `begin_usage_15m_commit`): the process's `usage_15m_committing` held up till it ends.
+  mut committing_usage_15m : Bool
+  /// Past usage groups' generation as a read snapshot began on it, none once anything was written in it or it ended
+  /// (`usage_15m_cache_gen`).
+  mut read_snap_usage_gen : Option[(Int, Int)]
+  /// The sessions made through `run_usage_session` this connection wrote and has not told (table_gen.pion
+  /// `usage_15m_sessions_since`), with nothing else that may change past usage groups; a commit of them under way
+  /// (`begin_usage_15m_sess_commit`): the process's `usage_15m_committing` held up till they are told.
+  pending_usage_15m_sessions : Array[String]
+  mut committing_usage_15m_sess : Bool
+  /// The statement running is a call added or grown (`run_usage_monotonic`): it moves no past usage groups' generation.
+  mut usage_monotonic : Bool
+  /// What this connection wrote that may change usage's quarters and is not told yet (table_gen.pion `USAGE_RANGE_*`,
+  /// 0 none), in [`pending_usage_lo`, `pending_usage_hi`].
+  mut pending_usage_range : Int
+  mut pending_usage_lo : Int64
+  mut pending_usage_hi : Int64
+  /// A commit that may change usage's quarters is under way on this connection (`usage_range_committing`).
+  mut committing_usage_range : Bool
+  /// The quarters the statement running may change, as its writer named them (`run_usage_monotonic_at`,
+  /// `run_usage_cache_range`): none, all.
+  mut usage_range_at : Option[(Int64, Int64)]
+  /// The sessions this connection made (`run_usage_session`) and has not told, and the one the statement running makes.
+  pending_usage_sessions : Array[String]
+  mut usage_range_session : Option[String]
+  /// Each table's own write generation, by the table a single-table write names (table_gen.pion).
+  table_gens : Map[String, Int64]
+  /// Process-level file commit stamp tracking (file_stamp.pion).
+  opened_file_key : Option[String]
+  /// Normalized path and packed NUL-delimited needle computed once at open time.
+  norm_path : String
+  path_needle : String
+  /// Process-unique connection id that never exposes `raw.handle` or sets `conn_has_untrusted_temp`.
+  conn_seq : Int64
+  mut conn_has_temp : Bool
+  mut conn_has_untrusted_temp : Bool
+  mut query_only : Bool
+  mut skipped_readonly_temp_probe : Bool
+  mut tx_notes_enabled : Bool
+  tx_notes_pending : Array[(Int64, Int64, String)]
+  tx_notes_committed : Array[(Int64, Int64, String)]
+  tx_notes_savepoints : Array[(String, Int)]
+  mut tx_notes_was_auto : Bool
+  mut tx_notes_sql : String
+  mut in_read_snapshot : Bool
+  mut read_snap_ext_token : Option[(String, Int)]
+  mut tx_before_tc : Int64
+  mut tx_before_cw : Int64
+  mut tx_had_write : Bool
+  mut tx_untracked_write : Bool
+  mut file_commit_active : Bool
+  mut file_commit_key : String
+  mut file_commit_before_tc : Int64
+  mut file_commit_before_cw : Int64
+  mut file_commit_untracked : Bool
+}
+
+pub fn Db::set_query_observer(
+  self : Db,
+  obs : Option[(String, Array[base_codec::Json], Int, Int) -> Unit],
+) -> Unit {
+  self.observer = obs
+}
+
+/// Parse an exact signed 64-bit decimal integer with strict overflow rejection
+/// (full Int64 range `[-9223372036854775808, 9223372036854775807]`, no silent wrap).
+pub fn parse_int64_strict(text : String) -> Option[Int64] {
+  let n = text.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  let mut neg = false
+  if text.code_unit_at(0) == 45 {
+    neg = true
+    i = 1
+  }
+  if i >= n {
+    return None
+  }
+  let max64 = (0x7FFFFFFF.to_int64() << 32.to_int64()) | (0xFFFF.to_int64() << 16.to_int64()) | 0xFFFF.to_int64()
+  let min64 = -max64 - 1.to_int64()
+  let ten = 10.to_int64()
+  let min_div10 = min64 / ten
+  let max_last = if neg { 8.to_int64() } else { 7.to_int64() }
+  let mut acc : Int64 = 0.to_int64()
+  while i < n {
+    let c = text.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    let d = (c - 48).to_int64()
+    if acc < min_div10 || (acc == min_div10 && d > max_last) {
+      return None
+    }
+    acc = acc * ten - d
+    i = i + 1
+  }
+  if neg {
+    Some(acc)
+  } else {
+    Some(-acc)
+  }
+}
+
+/// Whether `d` is finite, falls in `[-2^63, 2^63)`, and equals `floor(d)`.
+pub fn double_is_i64_integer(d : Double) -> Bool {
+  if is_nan_or_inf(d) {
+    return false
+  }
+  let bound = 9223372036854775808.0
+  if d < -bound || d >= bound {
+    return false
+  }
+  d.to_int64().to_double() == d
+}
+
+/// Aligns strictly with MB `sql.mbt:436-441`: database busy or locked.
+pub fn is_busy(err : SqlError) -> Bool {
+  err.message.contains("database is locked") || err.message.contains("is locked")
+}
+
+/// Whether `repr` is a pure signed decimal integer literal (optional `-`, digits only; no `.`/`e`/`E`).
+pub fn is_pure_integer_repr(repr : String) -> Bool {
+  let n = repr.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  if repr.code_unit_at(0) == 45 {
+    i = 1
+  }
+  if i >= n {
+    return false
+  }
+  while i < n {
+    let c = repr.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Convert a JSON array element to a BLOB byte, 1:1 matching `sql.mbt:268`:
+/// `Number(b, ..) if b >= 0.0 && b == b.floor() => b.to_int64().to_byte()`, else `0x00`.
+/// Non-negative integers >= 2^63 (and +Inf) saturate to INT64_MAX (0x7fff_ffff_ffff_ffff),
+/// whose low byte is `0xFF`.
+pub fn json_blob_byte(item : base_codec::Json) -> Byte {
+  match item {
+    base_codec::Json::Num(b, _) => {
+      if b != b || b < 0.0 {
+        0 as Byte
+      } else if b >= 9223372036854775808.0 {
+        // Covers both finite >= 2^63 (all exact integers in IEEE-754) and +Inf:
+        // MoonBit `Double::to_int64()` saturates to INT64_MAX -> low byte 0xFF.
+        255 as Byte
+      } else if b.to_int64().to_double() == b {
+        (b.to_int64() & 0xFF.to_int64()).to_int() as Byte
+      } else {
+        0 as Byte
+      }
+    }
+    _ => 0 as Byte
+  }
+}
+
+/// Format an Int64 column value as `base_codec::Json`, 1:1 matching `sql.mbt:348-352`:
+/// attach exact decimal `repr` only when `|v| > SAFE_MOST` (9007199254740991), else empty `repr`.
+pub fn int64_to_json(v : Int64) -> base_codec::Json {
+  let lim = safe_most()
+  if v > lim || v < -lim {
+    base_codec::Json::Num(v.to_double(), v.to_string())
+  } else {
+    base_codec::Json::Num(v.to_double(), "")
+  }
+}
+
+/// Normalize a `base_codec::json_parse` result to match MoonBit `@json.parse` `repr` semantics:
+/// - Keep raw `repr` for non-finite parsed numbers (e.g. `1e400`, `-1e400`),
+/// - Keep raw `repr` for pure integer literals outside `[-SAFE_MOST, SAFE_MOST]` (including > Int64),
+/// - Clear `repr` to `""` for all other parsed numbers (`1.0`, `1e2`, `-0`, `0.00001`, `1e20`, `1e-7`, `42`).
+pub fn normalize_parsed_json(j : base_codec::Json) -> base_codec::Json {
+  match j {
+    base_codec::Json::Num(d, repr) => {
+      if repr.length() == 0 {
+        base_codec::Json::Num(d, "")
+      } else if is_nan_or_inf(d) {
+        base_codec::Json::Num(d, repr)
+      } else if is_pure_integer_repr(repr) {
+        match parse_int64_strict(repr) {
+          None => base_codec::Json::Num(d, repr)
+          Some(v) => {
+            let lim = safe_most()
+            if v > lim || v < -lim {
+              base_codec::Json::Num(d, repr)
+            } else {
+              base_codec::Json::Num(d, "")
+            }
+          }
+        }
+      } else {
+        base_codec::Json::Num(d, "")
+      }
+    }
+    base_codec::Json::Arr(items) => {
+      let out : Array[base_codec::Json] = []
+      for i in 0..<items.length() {
+        out.push(normalize_parsed_json(items[i]))
+      }
+      base_codec::Json::Arr(out)
+    }
+    base_codec::Json::Obj(fields) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for i in 0..<fields.length() {
+        let (k, v) = fields[i]
+        out.push((k, normalize_parsed_json(v)))
+      }
+      base_codec::Json::Obj(out)
+    }
+    other => other
+  }
+}
+
+/// Parse JSON with MoonBit `@json.parse`-aligned numeric `repr` semantics.
+pub fn parse_json(raw : String) -> base_codec::JsonParseResult {
+  match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(j) => base_codec::JsonParseResult::Ok(normalize_parsed_json(j))
+    base_codec::JsonParseResult::Err(e) => base_codec::JsonParseResult::Err(e)
+  }
+}
+
+fn json_hex_lower(v : Int) -> Byte {
+  if v < 10 { (48 + v) as Byte } else { (87 + v) as Byte }
+}
+
+// Single-pass JSON string escaping matching `base_codec::json_stringify` byte-for-byte.
+fn write_json_string(sb : StringBuilder, s : String) -> Unit {
+  sb.write_byte(34 as Byte) // '"'
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b >= 0x20 && b != 34 && b != 92 {
+      let mut j = i + 1
+      while j < n {
+        let c = s.code_unit_at(j)
+        if c < 0x20 || c == 34 || c == 92 {
+          break
+        }
+        j = j + 1
+      }
+      if j - i >= 4 {
+        sb.write_substring(s, i, j)
+      } else {
+        for k in i..<j {
+          sb.write_byte(s.code_unit_at(k) as Byte)
+        }
+      }
+      i = j
+      continue
+    }
+    if b == 34 {
+      sb.write_string("\\\"")
+    } else if b == 92 {
+      sb.write_string("\\\\")
+    } else if b == 8 {
+      sb.write_string("\\b")
+    } else if b == 12 {
+      sb.write_string("\\f")
+    } else if b == 10 {
+      sb.write_string("\\n")
+    } else if b == 13 {
+      sb.write_string("\\r")
+    } else if b == 9 {
+      sb.write_string("\\t")
+    } else {
+      sb.write_string("\\u00")
+      sb.write_byte(json_hex_lower((b >> 4) & 0xF))
+      sb.write_byte(json_hex_lower(b & 0xF))
+    }
+    i = i + 1
+  }
+  sb.write_byte(34 as Byte)
+}
+
+fn write_u64_digits(sb : StringBuilder, v : Int64) -> Unit {
+  if v < 10L {
+    sb.write_byte((48 + v.to_int()) as Byte)
+    return
+  }
+  if v < 100L {
+    let n = v.to_int()
+    sb.write_byte((48 + n / 10) as Byte)
+    sb.write_byte((48 + n % 10) as Byte)
+    return
+  }
+  let mut p : Int64 = 100L
+  while p <= v / 10L {
+    p = p * 10L
+  }
+  let mut rem = v
+  while p > 0L {
+    let d = (rem / p).to_int()
+    sb.write_byte((48 + d) as Byte)
+    rem = rem % p
+    p = p / 10L
+  }
+}
+
+/// Write a signed 64-bit decimal integer directly to `sb` with zero heap allocation.
+pub fn write_i64(sb : StringBuilder, v : Int64) -> Unit {
+  if v == 0L {
+    sb.write_byte(48 as Byte)
+    return
+  }
+  if v > 0L {
+    write_u64_digits(sb, v)
+    return
+  }
+  if v == -v {
+    sb.write_string("-9223372036854775808")
+    return
+  }
+  sb.write_byte(45 as Byte)
+  write_u64_digits(sb, -v)
+}
+
+/// Single-pass JSON string escaping matching `base_codec::json_stringify` byte-for-byte.
+pub fn write_json_str(sb : StringBuilder, s : String) -> Unit {
+  write_json_string(sb, s)
+}
+
+fn write_json_value(sb : StringBuilder, j : base_codec::Json, fmt_num : (Double) -> String) -> Unit {
+  match j {
+    base_codec::Json::Null => sb.write_string("null")
+    base_codec::Json::Bool(b) => sb.write_string(if b { "true" } else { "false" })
+    base_codec::Json::Num(d, repr) => {
+      if repr.length() > 0 {
+        sb.write_string(repr)
+      } else if d == 0.0 {
+        sb.write_byte(48 as Byte)
+      } else if d >= -9007199254740991.0 && d <= 9007199254740991.0 {
+        let iv = d.to_int64()
+        if iv.to_double() == d {
+          write_i64(sb, iv)
+        } else {
+          sb.write_string(fmt_num(d))
+        }
+      } else if is_nan_or_inf(d) {
+        sb.write_string("null")
+      } else {
+        sb.write_string(fmt_num(d))
+      }
+    }
+    base_codec::Json::Str(s) => write_json_string(sb, s)
+    base_codec::Json::Arr(items) => {
+      sb.write_byte(91 as Byte) // '['
+      for i in 0..<items.length() {
+        if i > 0 {
+          sb.write_byte(44 as Byte)
+        }
+        write_json_value(sb, items[i], fmt_num)
+      }
+      sb.write_byte(93 as Byte) // ']'
+    }
+    base_codec::Json::Obj(fields) => {
+      sb.write_byte(123 as Byte) // '{'
+      for i in 0..<fields.length() {
+        if i > 0 {
+          sb.write_byte(44 as Byte)
+        }
+        let (k, v) = fields[i]
+        write_json_string(sb, k)
+        sb.write_byte(58 as Byte) // ':'
+        write_json_value(sb, v, fmt_num)
+      }
+      sb.write_byte(125 as Byte) // '}'
+    }
+  }
+}
+
+/// Write a `Double` directly as JSON matching `stringify_json(base_codec::json_num(d))` byte-for-byte.
+pub fn write_json_num(sb : StringBuilder, d : Double) -> Unit {
+  if d == 0.0 {
+    sb.write_byte(48 as Byte)
+  } else if d >= -9007199254740991.0 && d <= 9007199254740991.0 {
+    let iv = d.to_int64()
+    if iv.to_double() == d {
+      write_i64(sb, iv)
+    } else {
+      sb.write_string(sqlite_ffi::format_js_double(d))
+    }
+  } else if is_nan_or_inf(d) {
+    sb.write_string("null")
+  } else {
+    sb.write_string(sqlite_ffi::format_js_double(d))
+  }
+}
+
+/// Write a `base_codec::Json` value directly to `sb` matching `stringify_json` byte-for-byte.
+pub fn write_json_val(sb : StringBuilder, j : base_codec::Json) -> Unit {
+  write_json_value(sb, j, sqlite_ffi::format_js_double)
+}
+
+/// Single-pass JSON stringifier with caller-supplied non-integer double formatter
+/// (enables pure-Pion unit tests without linking `sqlite_ffi`).
+pub fn stringify_json_with(j : base_codec::Json, fmt_num : (Double) -> String) -> String {
+  let sb = StringBuilder::new()
+  write_json_value(sb, j, fmt_num)
+  sb.to_string()
+}
+
+/// Stringify a `base_codec::Json` value matching MoonBit / ECMAScript `Json::stringify()`
+/// in a single pass with zero tree cloning and zero C FFI for safe integers.
+pub fn stringify_json(j : base_codec::Json) -> String {
+  let sb = StringBuilder::new()
+  write_json_value(sb, j, sqlite_ffi::format_js_double)
+  sb.to_string()
+}
+
+/// Format a Double column value as `base_codec::Json` (non-finite -> Null).
+pub fn double_to_json(d : Double) -> base_codec::Json {
+  if is_nan_or_inf(d) {
+    base_codec::json_null()
+  } else {
+    base_codec::json_num(d)
+  }
+}
+
+/// A row's column, null where it has none (matching `sql.mbt:493`).
+pub fn row_val(row : Map[String, base_codec::Json], name : String) -> base_codec::Json {
+  match row.get(name) {
+    Some(v) => v
+    None => base_codec::json_null()
+  }
+}
+
+/// A row's small integer column; -1 where it is no number (matching `sql.mbt:499`).
+pub fn row_int(row : Map[String, base_codec::Json], name : String) -> Int {
+  match row.get(name) {
+    Some(base_codec::Json::Num(n, _)) => n.to_int()
+    _ => -1
+  }
+}
+
+// ── Connection lifecycle & operations ──
+
+fn reset_stmt(stmt : sqlite_ffi::Stmt) -> Unit {
+  let _ = stmt.reset()
+  let _ = stmt.clear_bindings()
+}
+
+fn Db::errmsg(self : Db) -> String {
+  decode_utf8_lossy_bytes(self.raw.errmsg_bytes())
+}
+
+// `kept`: an open connection to use and the key of the file it is on. It serves only where that is the file at `path`
+// both before and after: replaced since it was taken, it is closed and the one there now opened.
+fn open_db(path : String, extra_flags : Int, wait_ms : Int, kept~ : Option[(sqlite_ffi::Db, String)] = None) -> Result[Db, SqlError] {
+  let key_before = file_stamp_key_for_path(path)
+  match kept {
+    Some((raw, key)) => if key_before != Some(key) {
+      let lost_dms = file_open_conns_begin_close(key, no_ckpt_on_close=NO_CKPT_ON_CLOSE_ALL.load() != 0)
+      let _ = raw.close()
+      file_open_conns_end_close(key, lost_dms)
+      return open_db(path, extra_flags, wait_ms)
+    }
+    None => ()
+  }
+  let base_flags = sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_URI | sqlite_ffi::OPEN_NO_MUTEX
+  let flags = extra_flags | base_flags
+  let no_ckpt_before = NO_CKPT_ON_CLOSE_ALL.load() != 0
+  let opened = match kept { Some((d, _)) => Ok(d); None => sqlite_ffi::Db::open(path, flags, busy_timeout_ms=wait_ms) }
+  let initial_raw = match opened {
+    Ok(d) => d
+    Err(e) => {
+      let msg = decode_utf8_lossy_bytes(sqlite_ffi::errstr_bytes(e.code))
+      return Err(SqlError::{ code: e.code, message: msg })
+    }
+  }
+  let (raw, opened_key) = if extra_flags == 0 {
+    let key_after = file_stamp_key_for_path(path)
+    if kept is Some(_) && key_after != key_before {
+      match kept {
+        Some((_, key)) => {
+          let lost_dms = file_open_conns_begin_close(key, no_ckpt_on_close=NO_CKPT_ON_CLOSE_ALL.load() != 0)
+          let _ = initial_raw.close()
+          file_open_conns_end_close(key, lost_dms)
+        }
+        None => {
+          let _ = initial_raw.close()
+        }
+      }
+      return open_db(path, extra_flags, wait_ms)
+    }
+    let k = if key_before == key_after { key_after } else { None }
+    (initial_raw, k)
+  } else if !file_stamp_eligible_path(path) {
+    (initial_raw, None)
+  } else {
+    match key_before {
+      Some(_) => {
+        let key_after = file_stamp_key_for_path(path)
+        let k = if key_before == key_after { key_after } else { None }
+        (initial_raw, k)
+      }
+      None => {
+        let _ = initial_raw.close()
+        let re_before = file_stamp_key_for_path(path)
+        match sqlite_ffi::Db::open(path, base_flags, busy_timeout_ms=wait_ms) {
+          Ok(reopened) => {
+            let re_after = file_stamp_key_for_path(path)
+            let k = match re_before {
+              Some(_) if re_before == re_after => re_after
+              _ => None
+            }
+            (reopened, k)
+          }
+          Err(_) => {
+            match sqlite_ffi::Db::open(path, flags, busy_timeout_ms=wait_ms) {
+              Ok(fallback_raw) => (fallback_raw, None)
+              Err(e) => {
+                let msg = decode_utf8_lossy_bytes(sqlite_ffi::errstr_bytes(e.code))
+                return Err(SqlError::{ code: e.code, message: msg })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  // Without the planner's stability guarantee, clearing a kept statement's bindings (`reset_stmt`) has SQLite compile it
+  // again at its next use: one with `LIMIT ?`, and from 3.54 on one that joins or sorts and says a column equals a parameter.
+  let _ = raw.set_qpsg(true)
+  let norm_path = if file_stamp_eligible_path(path) { normalize_db_path(path) } else { "" }
+  let path_needle = file_stamp_path_needle(norm_path)
+  if kept is None {
+    match opened_key {
+      Some(k) => file_open_conns_inc(k)
+      None => ()
+    }
+  }
+  let db = Db::{
+    raw: raw,
+    path: path,
+    kept: Kept::new(),
+    prepares: 0,
+    changed: 0,
+    isolated_shared_writes: false,
+    closed: false,
+    observer: None,
+    timing: None,
+    timing_clock: None,
+    timing_global: false,
+    timing_label: "",
+    lock_left: -1L,
+    lock_from: None,
+    lock_began_us: 0L,
+    busy_ms: wait_ms,
+    busy_held: -1,
+    schema: SchemaKnown::new(),
+    cols: Map::new(),
+    cols_cookie: -1L,
+    iter_depth: 0,
+    iter_publish_on_exit: false,
+    raw_handle_exposed: false,
+    no_ckpt_on_close: no_ckpt_before || NO_CKPT_ON_CLOSE_ALL.load() != 0,
+    armed: false,
+    strict_armed: false,
+    strict_out: None,
+    exec_prints: Map::new(),
+    ended_us: -1L,
+    sticky: false,
+    kept_most: KEPT_MOST,
+    stop_word: None,
+    brief: false,
+    let_go_seen: LET_GO.load(),
+    any_table_gen: 0L,
+    pending_outflow_chats_write: false,
+    pending_mesh_announcements_write: false,
+    pending_thread_ws_write: false,
+    pending_job_ws_write: false,
+    pending_jobs_schedule_write: false,
+    pending_projects_live_write: false,
+    pending_projects_live_all: false,
+    pending_projects_live_touches: [],
+    projects_live_touch: None,
+    projects_live_returning: 0,
+    projects_live_returning_hit: false,
+    answers_returning: 0,
+    answers_returning_hit: false,
+    outflow_returning: 0,
+    outflow_returning_hit: false,
+    committing_projects_live: false,
+    pending_opened_view_write: false,
+    pending_opened_view_all: false,
+    pending_opened_view_all_opened: false,
+    pending_opened_view_touches: [],
+    opened_view_touch: None,
+    opened_view_returning_sessions: None,
+    committing_opened_view: false,
+    read_snap_opened_gen: None,
+    pending_answers_all: false,
+    pending_answers_threads: [],
+    answers_thread: None,
+    committing_answers: false,
+    read_snap_answers_gen: None,
+    thread_project_returning_hit: false,
+    pending_thread_project_threads: [],
+    pending_thread_project_all: false,
+    pending_thread_project_write: false,
+    committing_thread_project: false,
+    read_snap_thread_project_gen: None,
+    pending_rig_adds_write: false,
+    committing_rig_adds: false,
+    pending_identities_write: false,
+    pending_account_emails_write: false,
+    pending_chat_shares_write: false,
+    committing_identities: false,
+    committing_account_emails: false,
+    committing_chat_shares: false,
+    read_snap_identities_gen: None,
+    read_snap_account_emails_gen: None,
+    read_snap_chat_shares_gen: None,
+    pending_session_paths_write: false,
+    committing_session_paths: false,
+    pending_sessions_conv_write: false,
+    committing_sessions_conv: false,
+    pending_profile_status_touches: [],
+    profile_status_touch: ProfileStatusTouch::All,
+    pending_profile_status_write: false,
+    committing_profile_status: false,
+    pending_pending_cards_write: false,
+    committing_pending_cards: false,
+    pending_search_threads_write: false,
+    committing_search_threads: false,
+    pending_search_jobs_write: false,
+    committing_search_jobs: false,
+    pending_search_entries_write: false,
+    committing_search_entries: false,
+    pending_jobs_added_write: false,
+    pending_jobs_added_all: false,
+    pending_jobs_added_ids: [],
+    jobs_added_touch: None,
+    committing_jobs_added: false,
+    pending_outflow_all: false,
+    pending_outflow_all_reason: OUTFLOW_ALL_REASON_NONE,
+    pending_outflow_all_shared_src: OUTFLOW_SHARED_NONE,
+    pending_outflow_threads: [],
+    pending_outflow_sessions: [],
+    outflow_thread: None,
+    outflow_session: None,
+    committing_outflow: false,
+    read_snap_outflow_gen: None,
+    pending_usage_15m_hist_write: false,
+    committing_usage_15m: false,
+    read_snap_usage_gen: None,
+    pending_usage_15m_sessions: [],
+    committing_usage_15m_sess: false,
+    usage_monotonic: false,
+    pending_usage_range: 0,
+    pending_usage_lo: 0L,
+    pending_usage_hi: 0L,
+    committing_usage_range: false,
+    usage_range_at: None,
+    pending_usage_sessions: [],
+    usage_range_session: None,
+    table_gens: Map::new(),
+    opened_file_key: opened_key,
+    norm_path,
+    path_needle,
+    conn_seq: next_conn_seq(),
+    conn_has_temp: false,
+    conn_has_untrusted_temp: false,
+    query_only: false,
+    skipped_readonly_temp_probe: false,
+    tx_notes_enabled: false,
+    tx_notes_pending: [],
+    tx_notes_committed: [],
+    tx_notes_savepoints: [],
+    tx_notes_was_auto: false,
+    tx_notes_sql: "",
+    in_read_snapshot: false,
+    read_snap_ext_token: None,
+    tx_before_tc: 0L,
+    tx_before_cw: 0L,
+    tx_had_write: false,
+    tx_untracked_write: false,
+    file_commit_active: false,
+    file_commit_key: "",
+    file_commit_before_tc: 0L,
+    file_commit_before_cw: 0L,
+    file_commit_untracked: false,
+  }
+  // Connection-local setup cannot change table contents. Going through Db::exec would invalidate
+  // every shared generation on each attach because it treats an unknown write target conservatively.
+  match db.set_synchronous_normal() {
+    Ok(_) => Ok(db)
+    Err(e) => {
+      db.close()
+      Err(sql_error(e.code, e.message))
+    }
+  }
+}
+
+/// The log written into the database as far as no reader's snapshot holds it, waiting for no one
+/// (`SQLITE_CHECKPOINT_PASSIVE`): `(rc, log_frames, checkpointed_frames)` as `sqlite3_wal_checkpoint_v2` says them.
+pub fn Db::wal_checkpoint_passive(self : Db) -> (Int, Int, Int) {
+  let res = self.raw.wal_checkpoint(sqlite_ffi::CKPT_PASSIVE)
+  (res.rc, res.log_frames, res.checkpointed_frames)
+}
+
+/// Checkpoints and truncates the WAL file (`SQLITE_CHECKPOINT_TRUNCATE`).
+pub fn Db::wal_checkpoint_truncate(self : Db) -> (Int, Int, Int) {
+  let res = self.raw.wal_checkpoint(sqlite_ffi::CKPT_TRUNCATE)
+  (res.rc, res.log_frames, res.checkpointed_frames)
+}
+
+/// Open an existing SQLite database (no OPEN_CREATE; missing file returns raw SQLite errstr).
+pub fn Db::attach(path : String, wait_ms : Int = 250) -> Result[Db, SqlError] {
+  open_db(path, 0, wait_ms)
+}
+
+/// Open or create a SQLite database (with OPEN_CREATE; supports `:memory:`).
+/// What other connections knew of a file once at `path` is let go (a file made again there may take its inode).
+pub fn Db::create(path : String, wait_ms : Int = 250) -> Result[Db, SqlError] {
+  let pre_id = file_stamp_key_for_path(path)
+  drop_brief(path=path)
+  let db = open_db(path, sqlite_ffi::OPEN_CREATE, wait_ms)?
+  shared_schema_forget_path_with_id(path, pre_id)
+  file_stamp_forget_path_with_id(path, pre_id)
+  bump_all_shared_writes(src=OUTFLOW_SHARED_CREATE)
+  Ok(db)
+}
+
+/// Only for separate files whose writes cannot change any shared main-database answer.
+/// All writers of that file must use the same isolation policy.
+pub fn Db::attach_isolated(path : String, wait_ms : Int = 250) -> Result[Db, SqlError] {
+  let db = open_db(path, 0, wait_ms)?
+  db.isolated_shared_writes = true
+  Ok(db)
+}
+
+/// Create or reopen a separate file, invalidating only its own schema and file stamp.
+pub fn Db::create_isolated(path : String, wait_ms : Int = 250) -> Result[Db, SqlError] {
+  let pre_id = file_stamp_key_for_path(path)
+  drop_brief(path=path)
+  let db = open_db(path, sqlite_ffi::OPEN_CREATE, wait_ms)?
+  db.isolated_shared_writes = true
+  shared_schema_forget_path_with_id(path, pre_id)
+  file_stamp_forget_path_with_id(path, pre_id)
+  Ok(db)
+}
+
+pub fn Db::is_isolated_shared_writes(self : Db) -> Bool { self.isolated_shared_writes }
+
+/// File identity (`"file:<dev>:<ino>"`) from `stat`, or `None` when missing/inaccessible.
+pub fn file_id_of(path : String) -> Option[String] {
+  sqlite_ffi::file_id(path)
+}
+
+/// File metadata `(file_id, file_size, mtime_ns)` for a regular file, or `None` if missing/inaccessible.
+pub fn file_stat_of(path : String) -> Option[(String, Int64, Int64)] {
+  sqlite_ffi::file_stat(path)
+}
+
+/// Unlinks a file if present; returns `true` when deleted or already absent. A connection kept on it for later jobs is
+/// closed first: Windows removes no file one is open on.
+pub fn unlink_file(path : String) -> Bool {
+  let pre_id = file_stamp_key_for_path(path)
+  drop_brief(path=path)
+  let ok = sqlite_ffi::unlink_file(path)
+  if ok {
+    shared_schema_forget_path_with_id(path, pre_id)
+    file_stamp_forget_path_with_id(path, pre_id)
+  }
+  ok
+}
+
+/// Flushes a file's contents and metadata to durable storage.
+pub fn fsync_file(path : String) -> Bool {
+  sqlite_ffi::fsync_file(path)
+}
+
+/// Reads a small regular file up to `max_bytes`.
+pub fn read_small_file(path : String, max_bytes : Int) -> Option[String] {
+  sqlite_ffi::read_small_file(path, max_bytes)
+}
+
+/// Atomically writes UTF-8 text via temp file + fsync + rename.
+pub fn write_file_atomic(path : String, content : String) -> Bool {
+  sqlite_ffi::write_file_atomic(path, content)
+}
+
+/// Pure-Pion sentinel `Db` handle for unit tests that inject a custom `close_db` transport
+/// without linking `sqlite_ffi` C FFI symbols.
+pub fn Db::mock_for_test(handle : Int64) -> Db {
+  Db::{
+    raw: sqlite_ffi::Db::{ handle: handle },
+    path: "",
+    kept: Kept::new(),
+    prepares: 0,
+    changed: 0,
+    isolated_shared_writes: false,
+    closed: false,
+    observer: None,
+    timing: None,
+    timing_clock: None,
+    timing_global: false,
+    timing_label: "",
+    lock_left: -1L,
+    lock_from: None,
+    lock_began_us: 0L,
+    busy_ms: 0,
+    busy_held: -1,
+    schema: SchemaKnown::new(),
+    cols: Map::new(),
+    cols_cookie: -1L,
+    iter_depth: 0,
+    iter_publish_on_exit: false,
+    raw_handle_exposed: false,
+    no_ckpt_on_close: false,
+    armed: false,
+    strict_armed: false,
+    strict_out: None,
+    exec_prints: Map::new(),
+    ended_us: -1L,
+    sticky: false,
+    kept_most: KEPT_MOST,
+    stop_word: None,
+    brief: false,
+    let_go_seen: LET_GO.load(),
+    any_table_gen: 0L,
+    pending_outflow_chats_write: false,
+    pending_mesh_announcements_write: false,
+    pending_thread_ws_write: false,
+    pending_job_ws_write: false,
+    pending_jobs_schedule_write: false,
+    pending_projects_live_write: false,
+    pending_projects_live_all: false,
+    pending_projects_live_touches: [],
+    projects_live_touch: None,
+    projects_live_returning: 0,
+    projects_live_returning_hit: false,
+    answers_returning: 0,
+    answers_returning_hit: false,
+    outflow_returning: 0,
+    outflow_returning_hit: false,
+    committing_projects_live: false,
+    pending_opened_view_write: false,
+    pending_opened_view_all: false,
+    pending_opened_view_all_opened: false,
+    pending_opened_view_touches: [],
+    opened_view_touch: None,
+    opened_view_returning_sessions: None,
+    committing_opened_view: false,
+    read_snap_opened_gen: None,
+    pending_answers_all: false,
+    pending_answers_threads: [],
+    answers_thread: None,
+    committing_answers: false,
+    read_snap_answers_gen: None,
+    thread_project_returning_hit: false,
+    pending_thread_project_threads: [],
+    pending_thread_project_all: false,
+    pending_thread_project_write: false,
+    committing_thread_project: false,
+    read_snap_thread_project_gen: None,
+    pending_rig_adds_write: false,
+    committing_rig_adds: false,
+    pending_identities_write: false,
+    pending_account_emails_write: false,
+    pending_chat_shares_write: false,
+    committing_identities: false,
+    committing_account_emails: false,
+    committing_chat_shares: false,
+    read_snap_identities_gen: None,
+    read_snap_account_emails_gen: None,
+    read_snap_chat_shares_gen: None,
+    pending_session_paths_write: false,
+    committing_session_paths: false,
+    pending_sessions_conv_write: false,
+    committing_sessions_conv: false,
+    pending_profile_status_touches: [],
+    profile_status_touch: ProfileStatusTouch::All,
+    pending_profile_status_write: false,
+    committing_profile_status: false,
+    pending_pending_cards_write: false,
+    committing_pending_cards: false,
+    pending_search_threads_write: false,
+    committing_search_threads: false,
+    pending_search_jobs_write: false,
+    committing_search_jobs: false,
+    pending_search_entries_write: false,
+    committing_search_entries: false,
+    pending_jobs_added_write: false,
+    pending_jobs_added_all: false,
+    pending_jobs_added_ids: [],
+    jobs_added_touch: None,
+    committing_jobs_added: false,
+    pending_outflow_all: false,
+    pending_outflow_all_reason: OUTFLOW_ALL_REASON_NONE,
+    pending_outflow_all_shared_src: OUTFLOW_SHARED_NONE,
+    pending_outflow_threads: [],
+    pending_outflow_sessions: [],
+    outflow_thread: None,
+    outflow_session: None,
+    committing_outflow: false,
+    read_snap_outflow_gen: None,
+    pending_usage_15m_hist_write: false,
+    committing_usage_15m: false,
+    read_snap_usage_gen: None,
+    pending_usage_15m_sessions: [],
+    committing_usage_15m_sess: false,
+    usage_monotonic: false,
+    pending_usage_range: 0,
+    pending_usage_lo: 0L,
+    pending_usage_hi: 0L,
+    committing_usage_range: false,
+    usage_range_at: None,
+    pending_usage_sessions: [],
+    usage_range_session: None,
+    table_gens: Map::new(),
+    opened_file_key: None,
+    norm_path: "",
+    path_needle: "",
+    conn_seq: next_conn_seq(),
+    conn_has_temp: false,
+    conn_has_untrusted_temp: false,
+    query_only: false,
+    skipped_readonly_temp_probe: false,
+    tx_notes_enabled: false,
+    tx_notes_pending: [],
+    tx_notes_committed: [],
+    tx_notes_savepoints: [],
+    tx_notes_was_auto: false,
+    tx_notes_sql: "",
+    in_read_snapshot: false,
+    read_snap_ext_token: None,
+    tx_before_tc: 0L,
+    tx_before_cw: 0L,
+    tx_had_write: false,
+    tx_untracked_write: false,
+    file_commit_active: false,
+    file_commit_key: "",
+    file_commit_before_tc: 0L,
+    file_commit_before_cw: 0L,
+    file_commit_untracked: false,
+  }
+}
+
+/// What the connection was opened by (`""` for a mock, `":memory:"` for a store of its own).
+pub fn Db::path(self : Db) -> String {
+  self.path
+}
+
+/// File identity (`dev:ino`) captured when the connection opened, without the path suffix.
+/// Returns `None` for non-file DBs or when an attach raced with a path replacement.
+pub fn Db::opened_file_id(self : Db) -> Option[String] {
+  match self.opened_file_key {
+    Some(k) => {
+      let n = k.length()
+      for i in 0..<n {
+        if k.code_unit_at(i) == 0 {
+          return Some(k.slice(0, i))
+        }
+      }
+      Some(k)
+    }
+    None => None
+  }
+}
+
+/// Active cursor iteration depth on this connection (`> 0` inside `each_row*` callbacks).
+pub fn Db::iter_depth(self : Db) -> Int {
+  self.iter_depth
+}
+
+/// Whether `handle_id()` was ever called on this connection (allowing raw `sqlite_ffi` access
+/// that bypasses `sql_db` transaction/cursor tracking).
+pub fn Db::is_handle_exposed(self : Db) -> Bool {
+  self.raw_handle_exposed
+}
+
+/// This connection's handle: never another's of the process, as sqlite_ffi's slot generations only grow.
+pub fn Db::handle_id(self : Db) -> Int64 {
+  // The slot can be used through sqlite_ffi without going through schema_note.
+  self.raw_handle_exposed = true
+  self.conn_has_untrusted_temp = true
+  self.raw.handle
+}
+
+/// Process-unique identifier for this `Db` instance without exposing `raw.handle` or disabling schema caching.
+pub fn Db::conn_token(self : Db) -> Int64 {
+  self.conn_seq
+}
+
+/// Whether this connection has run an unwhitelisted `PRAGMA`, DDL, or handle exposure that prevents
+/// trusting reserved temp snapshots for the rest of its lifetime.
+pub fn Db::has_untrusted_temp(self : Db) -> Bool {
+  self.conn_has_untrusted_temp
+}
+
+pub fn Db::is_closed(self : Db) -> Bool {
+  self.closed
+}
+
+pub fn Db::close(self : Db) -> Unit {
+  if self.closed {
+    return
+  }
+  let brief = self.brief_now()
+  self.closed = true
+  self.query_only = false
+  self.tx_notes_pending.clear()
+  self.tx_notes_committed.clear()
+  self.tx_notes_savepoints.clear()
+  self.tx_notes_sql = ""
+  self.any_table_gen = self.any_table_gen + 1L
+  self.kept.drop_all()
+  self.schema.forget()
+  self.forget_cols()
+  let parked = brief && keep_brief(self.raw, self.opened_file_key, self.path, self.norm_path)
+  let closing_key = if !parked { self.opened_file_key } else { None }
+  let lost_dms = match closing_key {
+    Some(key) => file_open_conns_begin_close(key, no_ckpt_on_close=self.no_ckpt_on_close || self.raw_handle_exposed || NO_CKPT_ON_CLOSE_ALL.load() != 0)
+    None => false
+  }
+  if !parked { let _ = self.raw.close() }
+  // A short-lived reader has no writes to publish. Invalidate only outstanding writes on close.
+  self.publish_shared_writes()
+  self.pending_opened_view_all_opened = false
+  self.end_opened_view_commit()
+  self.end_projects_live_commit()
+  self.read_snap_opened_gen = None
+  self.end_answers_commit()
+  self.read_snap_answers_gen = None
+  self.pending_thread_project_threads.clear()
+  self.pending_thread_project_write = false
+  self.pending_thread_project_all = false
+  self.thread_project_returning_hit = false
+  self.end_thread_project_commit()
+  self.read_snap_thread_project_gen = None
+  self.end_rig_adds_commit()
+  self.end_identities_commit()
+  self.end_account_emails_commit()
+  self.end_chat_shares_commit()
+  self.read_snap_identities_gen = None
+  self.read_snap_account_emails_gen = None
+  self.read_snap_chat_shares_gen = None
+  self.end_session_paths_commit()
+  self.end_sessions_conv_commit()
+  self.end_profile_status_commit()
+  self.end_pending_cards_commit()
+  self.end_search_threads_commit()
+  self.end_search_jobs_commit()
+  self.end_search_entries_commit()
+  self.end_jobs_added_commit()
+  self.end_outflow_commit()
+  self.read_snap_outflow_gen = None
+  self.end_usage_15m_commit()
+  self.end_usage_15m_sess_commit()
+  self.end_usage_range_commit()
+  self.read_snap_usage_gen = None
+  self.end_file_commit(false)
+  match closing_key {
+    Some(key) => file_open_conns_end_close(key, lost_dms)
+    None => ()
+  }
+  self.in_read_snapshot = false
+  self.read_snap_ext_token = None
+  self.iter_publish_on_exit = false
+  self.tx_untracked_write = false
+  self.tx_had_write = false
+}
+
+/// The opened chats view's generation and ring seq (`opened_view_write_gen`, `opened_view_told_seq`) a cache of it
+/// may be read or kept under on this connection now: none for a store of no file of its own, a connection closed,
+/// stopped or out of its budget, while a commit of this process that may change it is under way, and within a
+/// transaction but a read snapshot's in which nothing was written and the generation stayed as it began.
+pub fn Db::opened_view_cache_gens(self : Db) -> Option[(Int, Int)] {
+  if self.closed || self.sticky || self.stop_said() || self.path == "" || self.path == ":memory:" || self.path.starts_with("file:") || self.schema.dirty {
+    return None
+  }
+  if self.raw.autocommit() {
+    return capture_opened_view_gens()
+  }
+  match self.read_snap_opened_gen {
+    Some((g, s)) => if !opened_view_committing() && opened_view_write_gen() == g { Some((g, s)) } else { None }
+    None => None
+  }
+}
+
+/// The opened chats view's generation (`opened_view_write_gen`) a cache of it may be read or kept under on this
+/// connection now.
+pub fn Db::opened_view_cache_gen(self : Db) -> Option[Int] {
+  match self.opened_view_cache_gens() {
+    Some((g, _)) => Some(g)
+    None => None
+  }
+}
+
+/// The cards answered's generation (`answers_write_gen`) a cache of them may be read or kept under on this connection
+/// now, none as for `opened_view_cache_gen`.
+pub fn Db::answers_cache_gen(self : Db) -> Option[Int] {
+  if self.closed || self.sticky || self.stop_said() || self.path == "" || self.path == ":memory:" || self.path.starts_with("file:") || self.schema.dirty {
+    return None
+  }
+  if self.raw.autocommit() {
+    return capture_answers_gen()
+  }
+  match self.read_snap_answers_gen {
+    Some(g) => if !answers_committing() && answers_write_gen() == g { Some(g) } else { None }
+    None => None
+  }
+}
+
+/// The `identities` generation (`identities_write_gen`) a cache may be read or kept under on this
+/// connection now, matching `answers_cache_gen` for both autocommit and `sql_db` read snapshots.
+pub fn Db::identities_cache_gen(self : Db) -> Option[Int] {
+  if self.closed || self.sticky || self.stop_said() || self.path == "" || self.path == ":memory:" || self.path.starts_with("file:") || self.schema.dirty {
+    return None
+  }
+  if self.raw.autocommit() {
+    return identities_cache_gen()
+  }
+  match self.read_snap_identities_gen {
+    Some(g) => if !identities_committing() && identities_write_gen() == g { Some(g) } else { None }
+    None => None
+  }
+}
+
+/// The `account_emails` generation (`account_emails_write_gen`) a cache may be read or kept under on this
+/// connection now, matching `answers_cache_gen` for both autocommit and `sql_db` read snapshots.
+pub fn Db::account_emails_cache_gen(self : Db) -> Option[Int] {
+  if self.closed || self.sticky || self.stop_said() || self.path == "" || self.path == ":memory:" || self.path.starts_with("file:") || self.schema.dirty {
+    return None
+  }
+  if self.raw.autocommit() {
+    return account_emails_cache_gen()
+  }
+  match self.read_snap_account_emails_gen {
+    Some(g) => if !account_emails_committing() && account_emails_write_gen() == g { Some(g) } else { None }
+    None => None
+  }
+}
+
+/// The `chat_shares` generation (`chat_shares_write_gen`) a cache may be read or kept under on this
+/// connection now, matching `identities_cache_gen` for both autocommit and `sql_db` read snapshots.
+pub fn Db::chat_shares_cache_gen(self : Db) -> Option[Int] {
+  if self.closed || self.sticky || self.stop_said() || self.path == "" || self.path == ":memory:" || self.path.starts_with("file:") || self.schema.dirty {
+    return None
+  }
+  if self.raw.autocommit() {
+    return chat_shares_cache_gen()
+  }
+  match self.read_snap_chat_shares_gen {
+    Some(g) => if !chat_shares_committing() && chat_shares_write_gen() == g { Some(g) } else { None }
+    None => None
+  }
+}
+
+/// The inode-based file key captured when this connection opened (0 syscall, `None` for `:memory:` / non-stat files).
+pub fn Db::opened_file_key(self : Db) -> Option[String] {
+  self.opened_file_key
+}
+
+/// The `threads.project` generation (`thread_project_write_gen`) a cache may be read or kept under on this connection
+/// now, none as for `opened_view_cache_gen`.
+pub fn Db::thread_project_cache_gen(self : Db) -> Option[Int] {
+  match self.thread_project_cache_gens() { Some((g, _)) => Some(g); None => None }
+}
+
+pub fn Db::thread_project_cache_gens(self : Db) -> Option[(Int, Int)] {
+  if self.closed || self.sticky || self.stop_said() || self.path == "" || self.path == ":memory:" || self.path.starts_with("file:") || self.schema.dirty {
+    return None
+  }
+  if self.raw.autocommit() {
+    return capture_thread_project_gens()
+  }
+  match self.read_snap_thread_project_gen {
+    Some((g, seq)) => if !thread_project_committing() && thread_project_write_gen() == g { Some((g, seq)) } else { None }
+    None => None
+  }
+}
+
+/// The outflowChats generation and the number of the last commit told (`outflow_chats_touched_since`) a cache of its
+/// chats may be read or kept under on this connection now, none as for `opened_view_cache_gen`: in a read snapshot,
+/// what they were as it began while the generation stays.
+pub fn Db::outflow_chats_cache_gen(self : Db) -> Option[(Int, Int)] {
+  if self.closed || self.sticky || self.stop_said() || self.path == "" || self.path == ":memory:" || self.path.starts_with("file:") || self.schema.dirty {
+    return None
+  }
+  if self.raw.autocommit() {
+    return capture_outflow_gen()
+  }
+  match self.read_snap_outflow_gen {
+    Some((g, s)) => if !outflow_chats_committing() && outflow_chats_write_gen() == g { Some((g, s)) } else { None }
+    None => None
+  }
+}
+
+/// Past usage groups' generation (`usage_15m_hist_gen`) a cache of them may be read or kept under on this connection
+/// now, none as for `opened_view_cache_gen`.
+pub fn Db::usage_15m_cache_gen(self : Db) -> Option[Int] {
+  match self.usage_15m_cache_gens() {
+    Some((h, _)) => Some(h)
+    None => None
+  }
+}
+
+/// Past usage groups' generation and that of the sessions made since (`usage_15m_sess_gen`) a cache of them may be
+/// read or kept under on this connection now, none as for `opened_view_cache_gen`.
+pub fn Db::usage_15m_cache_gens(self : Db) -> Option[(Int, Int)] {
+  if self.closed || self.sticky || self.stop_said() || self.path == "" || self.path == ":memory:" || self.path.starts_with("file:") || self.schema.dirty {
+    return None
+  }
+  if self.raw.autocommit() {
+    return capture_usage_15m_gens()
+  }
+  match self.read_snap_usage_gen {
+    Some((h, g)) => if !usage_15m_committing() && usage_15m_hist_gen() == h && usage_15m_sess_gen() == g { Some((h, g)) } else { None }
+    None => None
+  }
+}
+
+/// Keeps at most `most` prepared statements on this connection (1 at least, `KEPT_MOST` at most): a connection that
+/// lives as long as the process and is one of several (the members' read lane's) takes fewer of the statement table.
+pub fn Db::set_kept_most(self : Db, most : Int) -> Unit {
+  self.kept_most = if most < 1 { 1 } else if most > KEPT_MOST { KEPT_MOST } else { most }
+}
+
+/// A stop word for `Db::stop_on`, not said yet: never freed, as a connection may read it till it closes.
+pub fn stop_word() -> Ptr {
+  sqlite_ffi::alloc_len_buf()
+}
+
+/// Turns a stop word (`stop_word`) into a `Send`-safe integer handle for another thread (`stop_word_from_id`).
+pub unsafe fn stop_word_id(word : Ptr) -> Int64 {
+  let cell = ptr_alloc(8L)
+  ptr_write_ptr(cell, 0L, word)
+  let addr = ptr_read_i64(cell, 0L)
+  ptr_free(cell)
+  addr
+}
+
+/// Recovers the stop word (`stop_word`) from `stop_word_id`.
+pub fn stop_word_from_id(id : Int64) -> Ptr {
+  let cell = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(cell, 0L, id) }
+  let word = unsafe { ptr_read_ptr(cell, 0L) }
+  unsafe { ptr_free(cell) }
+  word
+}
+
+/// `word` said (any thread): every connection stopped on it gives up what it runs and waits for.
+pub unsafe fn stop_word_say(word : Ptr) -> Unit {
+  sqlite_ffi::word_store(word, 1L)
+}
+
+/// Whether `word` was said.
+pub unsafe fn stop_word_said(word : Ptr) -> Bool {
+  sqlite_ffi::word_load(word) > 0L
+}
+
+/// `sqlite_ffi::Db::stop_on`: while `word` is above 0 every statement here fails and every wait for a lock gives up (a
+/// `*_within` call ends `Out`, `by` "stop"). Called by the connection's thread outside any `*_within` call.
+pub unsafe fn Db::stop_on(self : Db, word : Ptr) -> Bool {
+  if self.raw.stop_on(word) != 0 { return false }
+  if self.stop_word is None { self.busy_held = self.busy_ms }
+  self.stop_word = Some(word)
+  true
+}
+
+/// Clears the stop word (`stop_on`) on this connection and restores its SQLite busy timeout.
+/// Called by the connection's thread outside any `*_within` call.
+pub fn Db::stop_off(self : Db) -> Bool {
+  if !self.raw.stop_off() { return false }
+  self.stop_word = None
+  self.busy_back()
+  true
+}
+
+/// Whether the word this connection was stopped on was said: a statement is not begun then (`exec`, `prepared`).
+fn Db::stop_said(self : Db) -> Bool {
+  match self.stop_word { Some(w) => unsafe { stop_word_said(w) }; None => false }
+}
+
+/// `sqlite_ffi::table_use`: connections now, most at once, statements now, most at once.
+pub fn table_use() -> (Int64, Int64, Int64, Int64) {
+  sqlite_ffi::table_use()
+}
+
+/// `sqlite_ffi::memory_used`: the bytes SQLite's allocator holds now, the whole process's.
+pub fn memory_used() -> Int64 {
+  sqlite_ffi::memory_used()
+}
+
+/// `sqlite_ffi::memory_highwater`: the most it has held, set to now when `reset`.
+pub fn memory_highwater(reset~ : Bool = false) -> Int64 {
+  sqlite_ffi::memory_highwater(reset=reset)
+}
+
+/// Lets go of the clean pages this connection's caches keep (`sqlite_ffi::Db::release_memory`), on its thread while
+/// it is idle: what it reads next comes from the OS's cache again. Nothing for a connection closed; never throws.
+pub fn Db::release_memory(self : Db) -> Unit {
+  if self.closed { return }
+  let _ = self.raw.release_memory()
+}
+
+/// How many times all connections of the process were asked for their pages (`release_all_memory`).
+let LET_GO : AtomicInt = AtomicInt::new(0)
+
+/// `release_memory`, and every other connection of the process lets its own go before its next statement, as one left
+/// idle does when it rests: for a host whose memory is under pressure. Each connection keeps its pages in a cache of its
+/// own (scripts/native.ts `STATION_SQLITE`) that its own thread alone may touch, so this waits for none.
+pub fn Db::release_all_memory(self : Db) -> Unit {
+  let _ = LET_GO.fetch_add(1)
+  self.let_go_asked()
+}
+
+// Before each statement: the pages let go where all were asked for theirs since this connection last looked.
+fn Db::let_go_asked(self : Db) -> Unit {
+  let asked = LET_GO.load()
+  if asked == self.let_go_seen { return }
+  self.let_go_seen = asked
+  self.release_memory()
+}
+
+/// `release_memory` for a connection its thread leaves idle: its kept statements and its parsed schema go too
+/// (`sqlite_ffi::Db::rest`), which each connection holds for itself and which is most of what an idle one costs. It
+/// stays open: `query_only`, its stop word, its waits and what is kept by `conn_token` or `data_version` stand as they
+/// were, and its next statement reads the schema again (tens of ms on a store of many triggers, as opening it anew).
+/// Only the pages where it is in a transaction, a cursor steps on it, a budget is armed or its stop was said.
+pub fn Db::rest(self : Db) -> Unit {
+  if self.closed { return }
+  if self.iter_depth > 0 || self.armed || self.stop_said() || !self.raw.autocommit() {
+    self.release_memory()
+    return
+  }
+  self.kept.drop_all()
+  let _ = self.raw.rest()
+  rest_brief()
+}
+
+/// What `has_column` kept let go (a backup replacing the schema whole, or the connection closing).
+fn Db::forget_cols(self : Db) -> Unit {
+  self.cols.clear()
+  self.cols_cookie = -1L
+}
+
+/// Whether `table` has a column named `column` (`pragma_table_info`), kept across reads as what `has_schema` answers
+/// is (schema.pion): while the schema cookie stays, and nothing seen while this connection has a write of its own open.
+/// What one connection learned is shared with the others on the same file under that cookie (`SHARED_SCHEMA_COLS`). A
+/// read asking it of every page (readops' `/entries`) asks SQLite once.
+pub fn Db::has_column(self : Db, table : String, column : String) -> Result[Bool, SqlError] {
+  match self.has_columns([(table, column)]) {
+    Ok(got) => Ok(got[0])
+    Err(e) => Err(e)
+  }
+}
+
+fn Db::table_column_names(self : Db, table : String) -> Result[Map[String, Bool], SqlError] {
+  let rows = self.all_rows("SELECT name FROM pragma_table_info(?1)", [base_codec::json_str(table)])?
+  let cols : Map[String, Bool] = Map::new()
+  for i in 0..<rows.length() {
+    if rows[i].length() > 0 {
+      match rows[i][0] {
+        base_codec::Json::Str(name) => cols.set(name, true)
+        _ => ()
+      }
+    }
+  }
+  Ok(cols)
+}
+
+/// `has_column` of each `(table, column)`, in order, the schema cookie read once for all of them (and once more after
+/// what SQLite had to be asked, to keep it). Cache misses are grouped per table so each table runs
+/// `SELECT name FROM pragma_table_info(?1)` at most once and populates every existing column plus missing queried ones.
+pub fn Db::has_columns(self : Db, queries : Array[(String, String)]) -> Result[Array[Bool], SqlError] {
+  let out : Array[Bool] = []
+  if queries.length() == 0 {
+    return Ok(out)
+  }
+  // An unqualified column lookup sees a TEMP table before main. Its columns
+  // cannot be read from or kept under main's cookie, even on this connection.
+  if (self.conn_has_untrusted_temp && self.conn_has_temp) || !self.schema_usable()? {
+    let loaded : Map[String, Map[String, Bool]] = Map::new()
+    for q in queries {
+      let cols = match loaded.get(q.0) {
+        Some(c) => c
+        None => {
+          let c = self.table_column_names(q.0)?
+          loaded.set(q.0, c)
+          c
+        }
+      }
+      out.push(cols.contains(q.1))
+    }
+    return Ok(out)
+  }
+  if self.cols_cookie != self.schema.cookie {
+    self.cols.clear()
+    self.cols_cookie = self.schema.cookie
+  }
+  let cookie = self.schema.cookie
+  let file_key = self.schema_file_key()
+  // Resolve local cache keys once; batch any local misses into a single SHARED_SCHEMA_COLS lock acquisition.
+  let keys : Array[Option[String]] = []
+  let local_misses : Array[String] = []
+  for q in queries {
+    let key = column_cache_key(q.0, q.1)
+    keys.push(key)
+    match key {
+      Some(k) if !self.cols.contains(k) => local_misses.push(k)
+      _ => ()
+    }
+  }
+  let shared_hits : Map[String, Bool] = match file_key {
+    Some(fk) if local_misses.length() > 0 => shared_schema_cols_get_many(fk, cookie, local_misses)
+    _ => Map::new()
+  }
+  let loaded_tables : Map[String, Map[String, Bool]] = Map::new()
+  let temp_loaded : Map[String, Map[String, Bool]] = Map::new()
+  let asked : Array[(String, Bool)] = []
+  let asked_seen : Map[String, Bool] = Map::new()
+  for i in 0..<queries.length() {
+    let q = queries[i]
+    let key = match keys[i] {
+      Some(k) => k
+      None => {
+        let cols = match temp_loaded.get(q.0) {
+          Some(c) => c
+          None => {
+            let c = self.table_column_names(q.0)?
+            temp_loaded.set(q.0, c)
+            c
+          }
+        }
+        out.push(cols.contains(q.1))
+        continue
+      }
+    }
+    match self.cols.get(key) {
+      Some(b) => {
+        out.push(b)
+        continue
+      }
+      None => ()
+    }
+    match shared_hits.get(key) {
+      Some(b) => {
+        self.cols.set(key, b)
+        out.push(b)
+        continue
+      }
+      None => ()
+    }
+    let cols = match loaded_tables.get(q.0) {
+      Some(c) => c
+      None => {
+        let c = self.table_column_names(q.0)?
+        for cname in c.keys() {
+          let ckey = q.0 + "\u{0}" + cname
+          if !asked_seen.contains(ckey) {
+            asked_seen.set(ckey, true)
+            asked.push((ckey, true))
+          }
+        }
+        loaded_tables.set(q.0, c)
+        c
+      }
+    }
+    let has = cols.contains(q.1)
+    if !has && !asked_seen.contains(key) {
+      asked_seen.set(key, true)
+      asked.push((key, false))
+    }
+    out.push(has)
+  }
+  if asked.length() > 0 && self.schema_still()? && self.cols_cookie == self.schema.cookie {
+    for a in asked {
+      self.cols.set(a.0, a.1)
+    }
+    match file_key {
+      Some(fk) => shared_schema_col_put(fk, cookie, asked, path=self.path)
+      None => ()
+    }
+  }
+  Ok(out)
+}
+
+// Numbered TEMP snapshots can come and go without changing main's cookie.
+fn column_cache_key(table : String, column : String) -> Option[String] {
+  if table.length() > "history_session_snapshot_".length() && is_reserved_readonly_temp_snapshot_name(tg_ascii_lower(table)) { return None }
+  Some(table + "\u{0}" + column)
+}
+
+pub fn Db::kept_len(self : Db) -> Int {
+  self.kept.live
+}
+
+/// How many statements this connection prepared since it opened: each one a miss of its statement cache.
+pub fn Db::prepares(self : Db) -> Int {
+  self.prepares
+}
+
+/// How many times SQLite compiled the kept statement of `sql` again, -1 where it is not kept. A read's names look at this
+/// too and start it over, a write's never do.
+pub fn Db::recompiles(self : Db, sql : String) -> Int {
+  match self.kept.by_sql.get(sql) {
+    Some(kept) => kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_REPREPARE, false)
+    None => -1
+  }
+}
+
+pub fn Db::autocommit(self : Db) -> Bool {
+  self.raw.autocommit()
+}
+
+/// This store made, page for page, what `src` is (`sqlite_ffi::Db::backup_from`): whole or, failing, unchanged.
+/// Neither may have a transaction open, and no streaming cursor (`each_row` / `each_ordered`) may be stepping on this
+/// connection. On success, what this connection knew of its schema and its prepared statement cache are cleared so
+/// statements prepare again against the new schema.
+pub fn Db::backup_from(self : Db, src : Db) -> Result[Unit, SqlError] {
+  if self.closed || src.closed {
+    return Err(sql_error(21, "backup over a closed connection"))
+  }
+  self.backup_from_raw(src.raw)
+}
+
+/// A private in-memory database used only as a backup source. The pool serializes copies and eviction.
+/// Keep only the SQLite handle here. A Db's observers and prepared statements belong to its creating thread.
+pub struct BackupTemplate {
+  raw : sqlite_ffi::Db
+}
+
+pub fn Db::into_backup_template(self : Db) -> Option[BackupTemplate] {
+  if self.closed || self.path != ":memory:" || self.iter_depth > 0 { return None }
+  self.kept.drop_all()
+  self.closed = true
+  Some(BackupTemplate::{ raw: self.raw })
+}
+
+pub fn BackupTemplate::close(self : BackupTemplate) -> Unit {
+  let _ = self.raw.close()
+}
+
+pub fn Db::backup_from_template(self : Db, src : BackupTemplate) -> Result[Unit, SqlError] {
+  if self.closed { return Err(sql_error(21, "backup over a closed connection")) }
+  self.backup_from_raw(src.raw)
+}
+
+fn Db::backup_from_raw(self : Db, src : sqlite_ffi::Db) -> Result[Unit, SqlError] {
+  if self.path != "" { drop_brief(path=self.path) }
+  self.conn_has_untrusted_temp = true
+  self.brief = false
+  if self.iter_depth > 0 {
+    return Err(sql_error(21, "backup while a cursor is stepping on this connection"))
+  }
+  self.changed = self.changed + 1
+  self.any_table_gen = self.any_table_gen + 1L
+  let done = self.raw.backup_from(src)
+  self.schema.forget()
+  self.forget_cols()
+  match done {
+    Ok(_) => {
+      shared_schema_forget_path(self.path)
+      file_stamp_forget_path(self.path)
+      if !self.isolated_shared_writes { bump_all_shared_writes(src=OUTFLOW_SHARED_CREATE) }
+      self.kept.drop_all()
+      Ok(())
+    }
+    Err(e) => Err(sql_error(e.code, e.message))
+  }
+}
+
+pub fn Db::total_changes(self : Db) -> Int64 {
+  self.raw.total_changes()
+}
+
+pub fn Db::exec(self : Db, sql : String) -> Result[Unit, SqlError] {
+  if (self.sticky || self.stop_said()) && !closes_tx(sql) {
+    return Err(preempted_error())
+  }
+  self.let_go_asked()
+  self.changed = self.changed + 1
+  let was_auto = self.raw.autocommit()
+  match self.observer {
+    Some(cb) => cb(sql, [], 0, 0)
+    None => ()
+  }
+  // (what may change the opened chats view held as committing while SQLite commits it: schema_after_exec lets go)
+  self.start_tx_notes(sql)
+  let set_read_only = self.before_pragma(sql)
+  // A batch starting with transaction control may skip note_file_write_sql.
+  if !self.conn_has_temp && sql.contains(";") && is_tx_word(sql) && sql_creates_temp_or_attach(sql) {
+    self.conn_has_temp = true
+  }
+  let is_rb = is_rollback_sql(sql)
+  let is_rb_to = !is_rb && is_rollback_to_sql(sql)
+  let multi = sql_has_internal_semicolon(sql) && !is_non_shared_ddl(sql)
+  let single_tx_ctrl = !multi && is_tx_control_sql(sql)
+  let snapshot = if is_rb || is_rb_to { false } else { self.note_snapshot_sql(sql, false) }
+  if snapshot {
+    // No main write to bracket.
+  } else if is_rb || is_rb_to {
+    // Rollbacks never start a file commit wave or mark a transaction written.
+  } else if self.readonly_temp_probe(sql) {
+    self.skipped_readonly_temp_probe = true
+  } else {
+    if sql.contains(";") {
+      self.begin_chat_shares_commit()
+    }
+    if was_auto && !multi && is_begin_or_savepoint_word(sql) {
+      self.tx_before_tc = self.raw.total_changes()
+      self.tx_before_cw = self.raw.cache_writes()
+      self.tx_had_write = false
+      self.tx_untracked_write = false
+    } else if !single_tx_ctrl && (was_auto || multi) {
+      let untracked = self.note_file_write_sql(sql)
+      self.begin_file_commit(self.raw.total_changes(), self.raw.cache_writes(), untracked || multi)
+      if multi || !is_non_shared_ddl(sql) {
+        let touches = match sql_write_target_table(sql) {
+          Some(tbl) => opened_view_write_touches(tbl, sql)
+          None => true
+        }
+        if touches { self.begin_opened_view_commit() }
+        let plive = match sql_write_target_table(sql) {
+          Some(tbl) => projects_live_write_touches(tbl, sql)
+          None => true
+        }
+        if plive { self.begin_projects_live_commit() }
+        let answers = match sql_write_target_table(sql) {
+          Some(tbl) => answers_write_touches(tbl, sql)
+          None => true
+        }
+        if answers { self.begin_answers_commit() }
+        let tproj = match sql_write_target_table(sql) {
+          Some(tbl) => thread_project_write_touches(tbl, sql)
+          None => true
+        }
+        if tproj { self.begin_thread_project_commit() }
+        let rig_adds = match sql_write_target_table(sql) {
+          Some(tbl) => tbl == "rig_adds"
+          None => true
+        }
+        if rig_adds { self.begin_rig_adds_commit() }
+        let identities = match sql_write_target_table(sql) {
+          Some(tbl) => tbl == "identities"
+          None => true
+        }
+        if identities { self.begin_identities_commit() }
+        let account_emails = match sql_write_target_table(sql) {
+          Some(tbl) => tbl == "account_emails"
+          None => true
+        }
+        if account_emails { self.begin_account_emails_commit() }
+        let chat_shares = match sql_write_target_table(sql) {
+          Some(tbl) => tbl == "chat_shares"
+          None => true
+        }
+        if chat_shares { self.begin_chat_shares_commit() }
+        let session_paths = match sql_write_target_table(sql) {
+          Some(tbl) => session_paths_write_touches(tbl, sql)
+          None => true
+        }
+        if session_paths { self.begin_session_paths_commit() }
+        let sessions_conv = match sql_write_target_table(sql) {
+          Some(tbl) => sessions_conv_write_touches(tbl, sql)
+          None => true
+        }
+        if sessions_conv { self.begin_sessions_conv_commit() }
+        let profile_status = match sql_write_target_table(sql) {
+          Some(tbl) => tbl == "profile_status"
+          None => true
+        }
+        if profile_status { self.begin_profile_status_commit() }
+        let pending_cards = match sql_write_target_table(sql) {
+          Some(tbl) => pending_cards_write_touches(tbl, sql)
+          None => true
+        }
+        if pending_cards { self.begin_pending_cards_commit() }
+        let search_threads = match sql_write_target_table(sql) {
+          Some(tbl) => search_threads_write_touches(tbl, sql)
+          None => true
+        }
+        if search_threads { self.begin_search_threads_commit() }
+        let search_jobs = match sql_write_target_table(sql) {
+          Some(tbl) => search_jobs_write_touches(tbl, sql)
+          None => true
+        }
+        if search_jobs { self.begin_search_jobs_commit() }
+        let search_entries = match sql_write_target_table(sql) {
+          Some(tbl) => search_entries_write_touches(tbl, sql)
+          None => true
+        }
+        if search_entries { self.begin_search_entries_commit() }
+        let jobs_added = match sql_write_target_table(sql) {
+          Some(tbl) => jobs_added_write_touches(tbl, sql)
+          None => true
+        }
+        if jobs_added { self.begin_jobs_added_commit() }
+        let outflow = match sql_write_target_table(sql) {
+          Some(tbl) => outflow_chats_write_touches(tbl, sql)
+          None => true
+        }
+        if outflow { self.begin_outflow_commit() }
+        let hist = match sql_write_target_table(sql) {
+          Some(tbl) => usage_15m_hist_touches(tbl, sql)
+          None => true
+        }
+        if hist { self.begin_usage_15m_commit() }
+        let ranged = match sql_write_target_table(sql) {
+          Some(tbl) => usage_range_kinds(tbl, sql) != 0
+          None => true
+        }
+        if ranged { self.begin_usage_range_commit() }
+      }
+    } else if !was_auto && is_commit_word(sql) {
+      if self.tx_had_write {
+        self.begin_file_commit(self.tx_before_tc, self.tx_before_cw, self.tx_untracked_write)
+      }
+      if self.pending_opened_view_write { self.begin_opened_view_commit() }
+      if self.pending_projects_live_write { self.begin_projects_live_commit() }
+      if self.has_pending_answers() { self.begin_answers_commit() }
+      if self.pending_thread_project_write { self.begin_thread_project_commit() }
+      if self.pending_rig_adds_write { self.begin_rig_adds_commit() }
+      if self.pending_identities_write { self.begin_identities_commit() }
+      if self.pending_account_emails_write { self.begin_account_emails_commit() }
+      if self.pending_chat_shares_write { self.begin_chat_shares_commit() }
+      if self.pending_session_paths_write { self.begin_session_paths_commit() }
+      if self.pending_sessions_conv_write { self.begin_sessions_conv_commit() }
+      if self.pending_profile_status_write { self.begin_profile_status_commit() }
+      if self.pending_pending_cards_write { self.begin_pending_cards_commit() }
+      if self.pending_search_threads_write { self.begin_search_threads_commit() }
+      if self.pending_search_jobs_write { self.begin_search_jobs_commit() }
+      if self.pending_search_entries_write { self.begin_search_entries_commit() }
+      if self.pending_jobs_added_write { self.begin_jobs_added_commit() }
+      if self.pending_outflow_chats_write { self.begin_outflow_commit() }
+      if self.pending_usage_15m_hist_write { self.begin_usage_15m_commit() }
+      if !self.pending_usage_15m_hist_write && self.pending_usage_15m_sessions.length() > 0 { self.begin_usage_15m_sess_commit() }
+      if self.has_pending_usage_range() { self.begin_usage_range_commit() }
+    } else if !was_auto && !single_tx_ctrl {
+      self.tx_had_write = true
+      if self.note_file_write_sql(sql) {
+        self.tx_untracked_write = true
+      }
+    }
+  }
+  // (the test's ceiling armed where nothing else is, as for a prepared statement: `meter_start`)
+  let ms0 = self.meter_start()
+  let off = ms0 < 0L
+  let began = if off { -1L } else { ms0 / 2L }
+  let strict = !off && (ms0 & 1L) == 1L
+  let t0 = self.timing_t0(ms0)
+  let done = self.raw.exec(sql)
+  if set_read_only && done is Ok(_) { self.query_only = true }
+  let exec_err = match done { Ok(_) => 0; Err(e) => e.code }
+  if snapshot {
+    self.flush_shared_writes_with(done is Ok(_), err_code=exec_err)
+  } else {
+    self.schema_after_exec(sql, was_auto, done is Ok(_), err_code=exec_err, is_rb=is_rb, is_rb_to=is_rb_to, multi=multi)
+  }
+  let mut over : Option[String] = None
+  if !off {
+    // (sqlite3_exec's statements are its own: their steps as an armed budget saw them)
+    let steps = if self.armed || strict { self.raw.budget_steps() } else { 0L }
+    let by = if strict {
+      self.strict_armed = false
+      self.raw.budget_disarm()
+    } else if self.armed {
+      self.raw.budget_by()
+    } else {
+      0
+    }
+    let failed_rc = match done { Ok(_) => 0; Err(e) => e.code }
+    let ended = clock_monotonic_us()
+    self.ended_us = ended
+    let (p, entry) = self.print_for(sql)
+    let out = budget_stopped(failed_rc, by)
+    if out && self.armed {
+      // (a write interrupted rolled its transaction back whole: nothing after it goes on as if it stood)
+      self.sticky = true
+    }
+    if out && strict {
+      over = Some("over the test budget of " + sqlite_ffi::meter_strict().to_string() + " steps: " + p.fp + " " + p.text)
+    }
+    if self.raw.meter_note_exec(entry, steps, ended - began, ended, out) == sqlite_ffi::METER_STALE {
+      // (the meter taken since its entry was looked up: looked up again, for this one and those after)
+      let again = self.raw.meter_entry(p)
+      self.exec_prints.set(sql, (p, again))
+      let _ = self.raw.meter_note_exec(again, steps, ended - began, ended, out)
+    }
+  }
+  match done {
+    Ok(_) => {
+      self.timing_finish("exec", sql, t0, -1, None)
+      Ok(())
+    }
+    Err(e) => {
+      let msg = match over { Some(m) => m; None => self.errmsg() }
+      self.timing_finish("exec", sql, t0, -1, Some(msg))
+      Err(SqlError::{ code: e.code, message: msg })
+    }
+  }
+}
+
+/// Runs `sql`, connection-local `PRAGMA`s alone, straight on SQLite as `open_db` its `synchronous`: they change no
+/// table, so neither a table's generation nor the process's shared write generations move (`Db::exec` takes a statement
+/// naming no table as a write to every one, and every cache of the process kept by them would be let go).
+fn Db::conn_pragmas(self : Db, sql : String) -> Result[Unit, SqlError] {
+  if self.closed {
+    return Err(sql_error(21, "pragma on a closed connection"))
+  }
+  if self.sticky || self.stop_said() {
+    return Err(preempted_error())
+  }
+  // (settings another job must not find)
+  self.brief = false
+  // (told the query observer as `Db::exec` tells it: a test's account of what ran)
+  match self.observer {
+    Some(cb) => cb(sql, [], 0, 0)
+    None => ()
+  }
+  match self.raw.exec(sql) {
+    Ok(_) => Ok(())
+    Err(e) => Err(SqlError::{ code: e.code, message: self.errmsg() })
+  }
+}
+
+/// A long-lived read connection's page cache and temporary b-trees (`READ_CONN_PRAGMAS`), and with `query_only` its
+/// writes refused (`PRAGMA query_only = ON`), moving no write generation (`Db::conn_pragmas`).
+pub fn Db::set_read_pragmas(self : Db, query_only~ : Bool = false) -> Result[Unit, SqlError] {
+  if query_only {
+    self.conn_pragmas("PRAGMA query_only = ON; " + READ_CONN_PRAGMAS)?
+    self.query_only = true
+    Ok(())
+  } else {
+    self.conn_pragmas(READ_CONN_PRAGMAS)
+  }
+}
+
+/// The resident writer's `WRITER_CONN_PRAGMAS`, moving no write generation (`Db::conn_pragmas`).
+pub fn Db::set_writer_pragmas(self : Db) -> Result[Unit, SqlError] {
+  self.conn_pragmas(WRITER_CONN_PRAGMAS)
+}
+
+/// A page cache of at most `kib` KiB (`PRAGMA cache_size = -kib`, above 0), moving no write generation.
+pub fn Db::set_cache_size_kib(self : Db, kib : Int) -> Result[Unit, SqlError] {
+  if kib <= 0 {
+    return Err(sql_error(1, "cache size must be above 0 KiB"))
+  }
+  self.conn_pragmas("PRAGMA cache_size = -" + kib.to_string())
+}
+
+let NO_CKPT_ON_CLOSE_ALL : AtomicInt = AtomicInt::new(0)
+
+/// During station handover, skip close checkpoints across all connections in this process, none kept for later jobs from
+/// then on. `false` puts back the checkpoints alone: keeping begins again as the station starts (`set_brief_refused`).
+pub fn set_no_ckpt_on_close_all(enable : Bool) -> Unit {
+  NO_CKPT_ON_CLOSE_ALL.store(if enable { 1 } else { 0 })
+  sqlite_ffi::set_no_ckpt_on_close_all(enable)
+  if enable { set_brief_refused(true) }
+}
+
+/// Skip the last connection's synchronous WAL checkpoint. The next opener can read the committed frames.
+pub fn Db::set_no_ckpt_on_close(self : Db, enable : Bool) -> Bool {
+  if self.closed { return false }
+  self.brief = false
+  let ok = self.raw.set_no_ckpt_on_close(enable)
+  if ok { self.no_ckpt_on_close = enable }
+  ok
+}
+
+/// Waits for another's lock up to `ms` (`PRAGMA busy_timeout`, 0 none), moving no write generation.
+pub fn Db::set_busy_timeout_ms(self : Db, ms : Int) -> Result[Unit, SqlError] {
+  if ms < 0 {
+    return Err(sql_error(1, "busy timeout must not be below 0 ms"))
+  }
+  // (nor longer than is left of `lock_waits_most`: a step that waited for less puts back what it found)
+  let most = self.lock_most(ms)
+  self.conn_pragmas(busy_pragma(most))?
+  self.busy_ms = most
+  Ok(())
+}
+
+/// The file's journal a write-ahead log (`PRAGMA journal_mode = WAL`, kept in the file), moving no write generation.
+pub fn Db::set_journal_wal(self : Db) -> Result[Unit, SqlError] {
+  let pre = file_stamp_read(self.path)
+  let out = self.conn_pragmas("PRAGMA journal_mode = WAL")
+  if out is Ok(_) {
+    let post = file_stamp_read(self.path)
+    file_stamp_keep_wal_noop_or_forget(self.path, pre, post)
+  }
+  out
+}
+
+/// Refuses (`on`) or lets again this connection's writes (`PRAGMA query_only`), moving no write generation.
+pub fn Db::set_query_only(self : Db, on : Bool) -> Result[Unit, SqlError] {
+  self.conn_pragmas(if on { "PRAGMA query_only = ON" } else { "PRAGMA query_only = OFF" })?
+  self.query_only = on
+  Ok(())
+}
+
+/// Disables fsync during unpublished scratch builds (`PRAGMA synchronous = OFF`), moving no write generation.
+pub fn Db::set_synchronous_off(self : Db) -> Result[Unit, SqlError] {
+  self.conn_pragmas("PRAGMA synchronous = OFF")
+}
+
+/// Syncs at a WAL checkpoint, not every commit (`PRAGMA synchronous = NORMAL`), moving no write generation.
+pub fn Db::set_synchronous_normal(self : Db) -> Result[Unit, SqlError] {
+  self.conn_pragmas("PRAGMA synchronous = NORMAL")
+}
+
+/// Syncs every transaction commit (`PRAGMA synchronous = FULL`), moving no write generation.
+pub fn Db::set_synchronous_full(self : Db) -> Result[Unit, SqlError] {
+  self.conn_pragmas("PRAGMA synchronous = FULL")
+}
+
+/// Truncates the journal left after a checkpoint to at most `bytes` (`PRAGMA journal_size_limit`, -1 none), moving no
+/// write generation.
+pub fn Db::set_journal_size_limit(self : Db, bytes : Int64) -> Result[Unit, SqlError] {
+  if bytes < -1L {
+    return Err(sql_error(1, "journal size limit must not be below -1"))
+  }
+  self.conn_pragmas("PRAGMA journal_size_limit = " + bytes.to_string())
+}
+
+/// Keeps temporary tables and b-trees in memory (`PRAGMA temp_store = MEMORY`), moving no write generation.
+pub fn Db::set_temp_store_memory(self : Db) -> Result[Unit, SqlError] {
+  self.conn_pragmas("PRAGMA temp_store = MEMORY")
+}
+
+/// Sets memory-mapped I/O size in bytes (`PRAGMA mmap_size`, 0 disables), moving no write generation.
+pub fn Db::set_mmap_size(self : Db, bytes : Int64) -> Result[Unit, SqlError] {
+  if bytes < 0L {
+    return Err(sql_error(1, "mmap size must not be below 0 bytes"))
+  }
+  self.conn_pragmas("PRAGMA mmap_size = " + bytes.to_string())
+}
+
+/// A secondary writer uses the same checkpoint policy as the resident writer.
+pub fn Db::set_writer_wal_pragmas(self : Db) -> Result[Unit, SqlError] {
+  self.conn_pragmas(WRITER_WAL_PRAGMAS)
+}
+
+/// Configure the store in one call so an error stops the remaining settings.
+pub fn Db::set_store_open_pragmas(
+  self : Db,
+  wait_ms : Int,
+  cache_kib : Int,
+  wal_pages : Int,
+  journal_size_limit : Int,
+) -> Result[Unit, SqlError] {
+  if wait_ms < 0 || cache_kib <= 0 || wal_pages < 0 || journal_size_limit < -1 {
+    return Err(sql_error(1, "invalid store connection settings"))
+  }
+  let pre = file_stamp_read(self.path)
+  let most = self.lock_most(wait_ms)
+  let out = self.conn_pragmas(
+    busy_pragma(most) +
+    "; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;" +
+    " PRAGMA cache_size = -" +
+    cache_kib.to_string() +
+    "; PRAGMA wal_autocheckpoint = " +
+    wal_pages.to_string() +
+    "; PRAGMA journal_size_limit = " +
+    journal_size_limit.to_string() +
+    ";",
+  )
+  if out is Ok(_) {
+    self.busy_ms = most
+    let post = file_stamp_read(self.path)
+    file_stamp_keep_wal_noop_or_forget(self.path, pre, post)
+  }
+  out
+}
+
+/// A file written once and thrown away if anything fails (a replica's export): no journal, no sync, a page cache of
+/// `cache_kib` KiB (above 0) and temporary b-trees on disk, moving no write generation.
+pub fn Db::set_offline_export_pragmas(self : Db, cache_kib : Int) -> Result[Unit, SqlError] {
+  if cache_kib <= 0 {
+    return Err(sql_error(1, "cache size must be above 0 KiB"))
+  }
+  let out = self.conn_pragmas(
+    "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA cache_size = -" +
+    cache_kib.to_string() +
+    "; PRAGMA temp_store = FILE;",
+  )
+  if out is Ok(_) { file_stamp_forget_path(self.path) }
+  out
+}
+
+// Matches `station/mb/src/sql/sql.mbt:286-302` 1:1.
+// Bound JSON values must come from `sql_db::parse_json`, `int64_to_json`, or explicit
+// `json_int`/`json_num` constructors; passing raw un-normalized `base_codec::json_parse`
+// output preserves `repr` on e.g. `1.0` and would bind it as SQLite REAL instead of INTEGER.
+fn bind_number(stmt : sqlite_ffi::Stmt, at : Int, d : Double, repr : String) -> Int {
+  if repr.length() > 0 {
+    match parse_int64_strict(repr) {
+      Some(v) => stmt.bind_int64(at, v)
+      None => stmt.bind_double(at, d)
+    }
+  } else if is_nan_or_inf(d) {
+    stmt.bind_null(at)
+  } else if double_is_i64_integer(d) {
+    stmt.bind_int64(at, d.to_int64())
+  } else {
+    stmt.bind_double(at, d)
+  }
+}
+
+// Prepares/caches `sql` and binds `params`. Callers must pass JSON produced by
+// `sql_db::parse_json`, `int64_to_json`, or `json_int`/`json_num` (never raw
+// un-normalized `base_codec::json_parse` output, which keeps `repr` on `1.0` and
+// would bind it as REAL).
+fn pragma_taints_untrusted_temp(sql : String) -> Bool {
+  sql_starts(sql, "pragma") &&
+  sql != "PRAGMA schema_version" &&
+  sql != "PRAGMA data_version" &&
+  sql != "PRAGMA page_count" &&
+  sql != "PRAGMA page_size"
+}
+
+fn Db::prepared(self : Db, sql : String, params : Array[base_codec::Json]) -> Result[KeptStmt, SqlError] {
+  if self.sticky || self.stop_said() {
+    return Err(preempted_error())
+  }
+  self.let_go_asked()
+  if (self.brief || !self.conn_has_untrusted_temp) && pragma_taints_untrusted_temp(sql) { self.conn_has_untrusted_temp = true; self.brief = false }
+  // Some PRAGMAs take effect during prepare, even if binding then fails.
+  if self.query_only && sql_starts(sql, "pragma") { let _ = self.before_pragma(sql) }
+  let kept = match self.kept.take(sql) {
+    Some(k) => k
+    None => {
+      let stmt = match self.raw.prepare(sql) {
+        Ok(s) => s
+        Err(e) => return Err(SqlError::{ code: e.code, message: self.errmsg() })
+      }
+      let col_count = stmt.column_count()
+      let names : Array[String] = []
+      for i in 0..<col_count {
+        names.push(decode_utf8_lossy_bytes(stmt.column_name_bytes(i)))
+      }
+      self.prepares = self.prepares + 1
+      // Over its most, the statements used least recently are let go one by one (back to the most, as nested
+      // queries may have grown it past). Never while a streaming cursor (`each_row` / `each_ordered`) steps: the one
+      // it steps, and those of the cursors around it, may be any of them; the cache grows till the cursor ends.
+      if self.iter_depth == 0 {
+        while self.kept.live >= self.kept_most {
+          self.kept.drop_last()
+        }
+      }
+      let p = sqlite_ffi::print_of(sql)
+      let k = KeptStmt::{
+        stmt: stmt,
+        sql: sql,
+        slot: -1,
+        names: names,
+        reads_only: stmt.readonly(),
+        print: p,
+        entry: self.raw.meter_entry(p),
+      }
+      self.kept.add(k)
+      k
+    }
+  }
+  let needed = kept.stmt.bind_parameter_count()
+  if needed != params.length() {
+    return Err(
+      SqlError::{
+        code: sqlite_ffi::SQLITE_MISUSE,
+        message: "Wrong number of parameters passed to query. Got " +
+        params.length().to_string() +
+        ", needed " +
+        needed.to_string(),
+      },
+    )
+  }
+  for i in 0..<params.length() {
+    let at = i + 1
+    let p = params[i]
+    let rc = match p {
+      base_codec::Json::Null => kept.stmt.bind_null(at)
+      base_codec::Json::Bool(true) => kept.stmt.bind_int64(at, 1.to_int64())
+      base_codec::Json::Bool(false) => kept.stmt.bind_int64(at, 0.to_int64())
+      base_codec::Json::Num(d, repr) => bind_number(kept.stmt, at, d, repr)
+      base_codec::Json::Str(s) => kept.stmt.bind_text(at, s)
+      base_codec::Json::Arr(items) => {
+        let buf = Bytes::new(items.length())
+        for j in 0..<items.length() {
+          buf[j] = json_blob_byte(items[j])
+        }
+        kept.stmt.bind_blob(at, buf)
+      }
+      base_codec::Json::Obj(_) => kept.stmt.bind_text(at, stringify_json(p))
+    }
+    if rc != sqlite_ffi::SQLITE_OK {
+      reset_stmt(kept.stmt)
+      return Err(SqlError::{ code: rc, message: self.errmsg() })
+    }
+  }
+  Ok(kept)
+}
+
+unsafe fn read_column_value(stmt : sqlite_ffi::Stmt, index : Int, len_buf : Ptr) -> base_codec::Json {
+  let ty = stmt.column_type(index)
+  if ty == sqlite_ffi::COL_INTEGER {
+    int64_to_json(stmt.column_int64(index))
+  } else if ty == sqlite_ffi::COL_FLOAT {
+    double_to_json(stmt.column_double(index))
+  } else if ty == sqlite_ffi::COL_TEXT {
+    base_codec::json_str(decode_utf8_lossy_bytes(stmt.column_text_bytes_with(index, len_buf)))
+  } else if ty == sqlite_ffi::COL_BLOB {
+    let b = stmt.column_blob_with(index, len_buf)
+    let items : Array[base_codec::Json] = []
+    for j in 0..<b.length() {
+      items.push(base_codec::json_int(b[j].to_int() & 0xFF))
+    }
+    base_codec::json_arr(items)
+  } else {
+    base_codec::json_null()
+  }
+}
+
+/// Zero-boxing parameter binding value for hot BLOB/integer sidecar queries and writes.
+pub enum SqlArg {
+  Null
+  I64(Int64)
+  Str(String)
+  Blob(Bytes)
+}
+
+fn sql_args_to_json(params : Array[SqlArg]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for i in 0..<params.length() {
+    match params[i] {
+      SqlArg::Null => out.push(base_codec::json_null())
+      SqlArg::I64(v) => out.push(int64_to_json(v))
+      SqlArg::Str(s) => out.push(base_codec::json_str(s))
+      SqlArg::Blob(b) => {
+        let items : Array[base_codec::Json] = []
+        for j in 0..<b.length() {
+          items.push(base_codec::json_int(b[j].to_int() & 0xFF))
+        }
+        out.push(base_codec::json_arr(items))
+      }
+    }
+  }
+  out
+}
+
+fn Db::prepared_args(self : Db, sql : String, params : Array[SqlArg]) -> Result[KeptStmt, SqlError] {
+  if self.sticky || self.stop_said() {
+    return Err(preempted_error())
+  }
+  self.let_go_asked()
+  if (self.brief || !self.conn_has_untrusted_temp) && pragma_taints_untrusted_temp(sql) { self.conn_has_untrusted_temp = true; self.brief = false }
+  if self.query_only && sql_starts(sql, "pragma") { let _ = self.before_pragma(sql) }
+  let kept = match self.kept.take(sql) {
+    Some(k) => k
+    None => {
+      let stmt = match self.raw.prepare(sql) {
+        Ok(s) => s
+        Err(e) => return Err(SqlError::{ code: e.code, message: self.errmsg() })
+      }
+      let col_count = stmt.column_count()
+      let names : Array[String] = []
+      for i in 0..<col_count {
+        names.push(decode_utf8_lossy_bytes(stmt.column_name_bytes(i)))
+      }
+      self.prepares = self.prepares + 1
+      if self.iter_depth == 0 {
+        while self.kept.live >= self.kept_most {
+          self.kept.drop_last()
+        }
+      }
+      let p = sqlite_ffi::print_of(sql)
+      let k = KeptStmt::{
+        stmt: stmt,
+        sql: sql,
+        slot: -1,
+        names: names,
+        reads_only: stmt.readonly(),
+        print: p,
+        entry: self.raw.meter_entry(p),
+      }
+      self.kept.add(k)
+      k
+    }
+  }
+  let needed = kept.stmt.bind_parameter_count()
+  if needed != params.length() {
+    return Err(
+      SqlError::{
+        code: sqlite_ffi::SQLITE_MISUSE,
+        message: "Wrong number of parameters passed to query. Got " +
+        params.length().to_string() +
+        ", needed " +
+        needed.to_string(),
+      },
+    )
+  }
+  for i in 0..<params.length() {
+    let at = i + 1
+    let rc = match params[i] {
+      SqlArg::Null => kept.stmt.bind_null(at)
+      SqlArg::I64(v) => kept.stmt.bind_int64(at, v)
+      SqlArg::Str(s) => kept.stmt.bind_text(at, s)
+      SqlArg::Blob(b) => kept.stmt.bind_blob(at, b)
+    }
+    if rc != sqlite_ffi::SQLITE_OK {
+      reset_stmt(kept.stmt)
+      return Err(SqlError::{ code: rc, message: self.errmsg() })
+    }
+  }
+  Ok(kept)
+}
+
+/// Execute a non-query statement with zero-boxing `SqlArg` parameters; returns number of changed rows.
+/// Connections with `isolated_shared_writes == true` never touch shared `table_gen` counters.
+pub fn Db::run_args(self : Db, sql : String, params : Array[SqlArg]) -> Result[Int, SqlError] {
+  self.changed = self.changed + 1
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
+  let kept = match self.prepared_args(sql, params) {
+    Ok(k) => k
+    Err(e) => {
+      match self.observer {
+        Some(obs) => obs(sql, sql_args_to_json(params), -1, 0)
+        None => ()
+      }
+      self.meter_abort(ms0)
+      self.timing_finish("run", sql, t0, -1, Some(e.message))
+      return Err(e)
+    }
+  }
+  self.schema_note(sql, kept.reads_only)
+  let rc = kept.stmt.step()
+  let obs_vm = self.meter_done(kept, ms0, rc)
+  let outcome : Result[Int, SqlError] = if rc == sqlite_ffi::SQLITE_ROW {
+    Err(
+      SqlError::{
+        code: rc,
+        message: "Execute returned results - did you mean to call query?",
+      },
+    )
+  } else if rc != sqlite_ffi::SQLITE_DONE {
+    Err(self.stmt_error(rc))
+  } else {
+    Ok(self.raw.changes())
+  }
+  let run_err = match outcome { Ok(_) => 0; Err(e) => e.code }
+  reset_stmt(kept.stmt)
+  self.flush_shared_writes_with(outcome is Ok(_), err_code=run_err)
+  match self.observer {
+    Some(obs) => obs(sql, sql_args_to_json(params), 0, obs_vm)
+    None => ()
+  }
+  let failed = match outcome { Ok(_) => None; Err(e) => Some(e.message) }
+  self.timing_finish("run", sql, t0, -1, failed)
+  outcome
+}
+
+/// Stream every row with zero-boxing `SqlArg` parameters and zero per-row container allocation.
+pub fn Db::each_row_args(self : Db, sql : String, params : Array[SqlArg], on_row : (RowCursor) -> Unit) -> Result[Unit, SqlError] {
+  self.each_row_args_while(sql, params, fn(cur : RowCursor) -> Bool {
+    on_row(cur)
+    true
+  })
+}
+
+/// Stream rows with zero-boxing `SqlArg` parameters until `on_row` returns `false`.
+pub fn Db::each_row_args_while(self : Db, sql : String, params : Array[SqlArg], on_row : (RowCursor) -> Bool) -> Result[Unit, SqlError] {
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
+  let kept = match self.prepared_args(sql, params) {
+    Ok(k) => k
+    Err(e) => {
+      match self.observer {
+        Some(obs) => obs(sql, sql_args_to_json(params), -1, 0)
+        None => ()
+      }
+      self.meter_abort(ms0)
+      self.timing_finish("all", sql, t0, -1, Some(e.message))
+      return Err(e)
+    }
+  }
+  if !kept.reads_only {
+    self.changed = self.changed + 1
+  }
+  self.schema_note(sql, kept.reads_only)
+  let len_buf = sqlite_ffi::alloc_len_buf()
+  let cur = RowCursor::{ stmt: kept.stmt, len_buf: len_buf }
+  let mut count = 0
+  self.iter_depth = self.iter_depth + 1
+  while true {
+    let rc = kept.stmt.step()
+    if rc == sqlite_ffi::SQLITE_ROW {
+      count = count + 1
+      if !on_row(cur) { break }
+    } else if rc == sqlite_ffi::SQLITE_DONE {
+      break
+    } else {
+      let _ = self.meter_done(kept, ms0, rc)
+      let err = self.stmt_error(rc)
+      self.iter_depth = self.iter_depth - 1
+      unsafe { sqlite_ffi::free_ptr(len_buf) }
+      reset_stmt(kept.stmt)
+      self.flush_shared_writes_with(false, err_code=err.code)
+      self.timing_finish("all", sql, t0, -1, Some(err.message))
+      return Err(err)
+    }
+  }
+  self.iter_depth = self.iter_depth - 1
+  unsafe { sqlite_ffi::free_ptr(len_buf) }
+  let obs_vm = self.meter_done(kept, ms0, sqlite_ffi::SQLITE_DONE)
+  reset_stmt(kept.stmt)
+  self.flush_shared_writes()
+  match self.observer {
+    Some(obs) => obs(sql, sql_args_to_json(params), count, obs_vm)
+    None => ()
+  }
+  self.timing_finish("all", sql, t0, count, None)
+  Ok(())
+}
+
+/// Execute a non-query statement with parameters; returns number of changed rows.
+pub fn Db::run(self : Db, sql : String, params : Array[base_codec::Json]) -> Result[Int, SqlError] {
+  self.run_with_profile_touch(sql, params, ProfileStatusTouch::All)
+}
+
+/// Only for statements whose rows and triggers all name this one profile.
+pub fn Db::run_profile_status_profile(self : Db, sql : String, params : Array[base_codec::Json], profile : String) -> Result[Int, SqlError] {
+  if !is_profile_status_profile_sql(sql) { return self.run(sql, params) }
+  self.run_with_profile_touch(sql, params, ProfileStatusTouch::Profile(profile))
+}
+
+fn Db::run_with_profile_touch(self : Db, sql : String, params : Array[base_codec::Json], touch : ProfileStatusTouch) -> Result[Int, SqlError] {
+  self.changed = self.changed + 1
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
+  let kept = match self.prepared(sql, params) {
+    Ok(k) => k
+    Err(e) => {
+      match self.observer {
+        Some(obs) => obs(sql, params, -1, 0)
+        None => ()
+      }
+      self.meter_abort(ms0)
+      self.timing_finish("run", sql, t0, -1, Some(e.message))
+      return Err(e)
+    }
+  }
+  self.profile_status_touch = touch
+  self.schema_note(sql, kept.reads_only)
+  self.profile_status_touch = ProfileStatusTouch::All
+  let rc = kept.stmt.step()
+  let obs_vm = self.meter_done(kept, ms0, rc)
+  let outcome : Result[Int, SqlError] = if rc == sqlite_ffi::SQLITE_ROW {
+    Err(
+      SqlError::{
+        code: rc,
+        message: "Execute returned results - did you mean to call query?",
+      },
+    )
+  } else if rc != sqlite_ffi::SQLITE_DONE {
+    Err(self.stmt_error(rc))
+  } else {
+    Ok(self.raw.changes())
+  }
+  let run_err = match outcome { Ok(_) => 0; Err(e) => e.code }
+  reset_stmt(kept.stmt)
+  self.flush_shared_writes_with(outcome is Ok(_), err_code=run_err)
+  match self.observer {
+    Some(obs) => obs(sql, params, 0, obs_vm)
+    None => ()
+  }
+  let failed = match outcome { Ok(_) => None; Err(e) => Some(e.message) }
+  self.timing_finish("run", sql, t0, -1, failed)
+  outcome
+}
+
+/// `Db::run` of a call added to `usage` or grown there (its calls, tokens or timing only up, its day and group as they
+/// were): what it changes of a past day moves `usage_15m`'s totals, which the past usage groups' cache reads, so it
+/// moves no `usage_15m_hist_gen`. Any other statement runs as `Db::run` runs it.
+pub fn Db::run_usage_monotonic(self : Db, sql : String, params : Array[base_codec::Json]) -> Result[Int, SqlError] {
+  if !is_usage_monotonic_sql(sql) {
+    return self.run(sql, params)
+  }
+  self.usage_monotonic = true
+  let out = self.run(sql, params)
+  self.usage_monotonic = false
+  out
+}
+
+/// `Db::run_usage_monotonic` of a call whose row's own `at` is in quarter `at_quarter`: what it changes of usage's
+/// quarters is that quarter's alone (`usage_range_touched`), so what is kept of the others stands.
+pub fn Db::run_usage_monotonic_at(self : Db, sql : String, params : Array[base_codec::Json], at_quarter : Int64) -> Result[Int, SqlError] {
+  if !is_usage_monotonic_sql(sql) {
+    return self.run(sql, params)
+  }
+  self.usage_range_at = Some((at_quarter, at_quarter))
+  let out = self.run_usage_monotonic(sql, params)
+  self.usage_range_at = None
+  out
+}
+
+/// `Db::run` of one plain `INSERT INTO sessions` making the session `session_key`: what it may change of usage's
+/// quarters is what is kept of that key alone (`usage_range_sessions`), which the insert's triggers take to its
+/// workspace, and of the opened chats view is `OpenedViewTouch::SessionInserted(session_key)`. Any other statement
+/// runs as `Db::run` runs it, every session taken as moved.
+pub fn Db::run_usage_session(self : Db, sql : String, params : Array[base_codec::Json], session_key : String) -> Result[Int, SqlError] {
+  let (w0, p0) = tg_next_word(sql, 0)
+  let (w1, _) = tg_next_word(sql, p0)
+  if w0 != "insert" || w1 != "into" || sql_write_target_table(sql) != Some("sessions") || session_key.contains("\u{0}") {
+    return self.run(sql, params)
+  }
+  self.usage_range_session = Some(session_key)
+  if is_plain_insert_sessions_sql(sql) {
+    self.outflow_session = Some(session_key)
+    self.opened_view_touch = Some(OpenedViewTouch::SessionInserted(session_key))
+    self.projects_live_touch = Some(ProjectsLiveTouch::Session(session_key))
+  }
+  let out = self.run(sql, params)
+  self.outflow_session = None
+  self.usage_range_session = None
+  self.opened_view_touch = None
+  self.projects_live_touch = None
+  out
+}
+
+/// `Db::run` of a single-statement `INSERT [OR ...] INTO jobs ... VALUES (...)` adding `job_id` alone
+/// (`is_job_insert_sql`). Any non-matching statement runs as `Db::run` (conservative `JobAddedTouch::All`).
+pub fn Db::run_job_insert(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  job_id : String,
+) -> Result[Int, SqlError] {
+  if job_id == "" || !is_job_insert_sql(sql) {
+    return self.run(sql, params)
+  }
+  self.jobs_added_touch = Some(job_id)
+  let out = self.run(sql, params)
+  self.jobs_added_touch = None
+  out
+}
+
+/// `Db::run` of a plain `UPDATE opened_chats SET ...`, or with `affects_waiting` a plain `DELETE FROM opened_chats`,
+/// writing child `child_key`'s rows alone (`is_opened_view_child_sql`). When `!affects_waiting`, the `SET` list must not
+/// touch `state`, `led`, parent/child keys, or rowid aliases. Any non-matching `opened_chats` statement runs as
+/// `Db::run` (conservative `AllOpened`).
+pub fn Db::run_opened_view_child(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  child_key : String,
+  affects_waiting : Bool,
+) -> Result[Int, SqlError] {
+  if !is_opened_view_child_sql(sql, affects_waiting) {
+    return self.run(sql, params)
+  }
+  self.opened_view_touch = Some(OpenedViewTouch::Child(child_key, affects_waiting))
+  let out = self.run(sql, params)
+  self.opened_view_touch = None
+  out
+}
+
+/// `Db::run` of a plain `UPDATE opened_chats SET ...`, or with `affects_waiting` a plain `DELETE FROM opened_chats`,
+/// writing local parent `parent_key`'s rows alone (`parent_station = ''`, `is_opened_view_child_sql`). When
+/// `!affects_waiting`, the `SET` list must not touch `state`, `led`, parent/child keys, or rowid aliases. Any
+/// non-matching `opened_chats` statement runs as `Db::run` (conservative `AllOpened`).
+pub fn Db::run_opened_view_parent(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  parent_key : String,
+  affects_waiting : Bool,
+) -> Result[Int, SqlError] {
+  if !is_opened_view_child_sql(sql, affects_waiting) {
+    return self.run(sql, params)
+  }
+  self.opened_view_touch = Some(OpenedViewTouch::Parent(parent_key, affects_waiting))
+  let out = self.run(sql, params)
+  self.opened_view_touch = None
+  out
+}
+
+/// `Db::run` of an `INSERT` into `opened_chats` linking `parent_key` and `child_key`, or with `affects_waiting` a plain
+/// `UPDATE opened_chats SET ...` of that one row (`is_opened_view_link_sql`). Any non-matching `opened_chats`
+/// statement runs as `Db::run` (conservative `AllOpened`).
+pub fn Db::run_opened_view_link(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  parent_key : String,
+  child_key : String,
+  affects_waiting : Bool,
+) -> Result[Int, SqlError] {
+  if !is_opened_view_link_sql(sql, affects_waiting) {
+    return self.run(sql, params)
+  }
+  self.opened_view_touch = Some(OpenedViewTouch::Link(parent_key, child_key, affects_waiting))
+  let out = self.run(sql, params)
+  self.opened_view_touch = None
+  out
+}
+
+/// `Db::run` of a plain `UPDATE sessions SET ...`, or with `affects_waiting` a plain `DELETE FROM sessions`, writing
+/// `session_key` alone (`is_opened_view_session_sql`). When `!affects_waiting`, the `SET` list must not touch `key`,
+/// `archived_at`, or rowid aliases.
+/// Any non-matching statement runs as `Db::run` (conservative `All`).
+pub fn Db::run_opened_view_session(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  session_key : String,
+  affects_waiting : Bool,
+) -> Result[Int, SqlError] {
+  if !is_opened_view_session_sql(sql, affects_waiting) {
+    return self.run(sql, params)
+  }
+  self.opened_view_touch = Some(OpenedViewTouch::Session(session_key, affects_waiting))
+  self.projects_live_touch = if session_key.contains("\u{0}") { None } else { Some(ProjectsLiveTouch::Session(session_key)) }
+  if session_key.length() > 0 && !session_key.contains("\u{0}") { self.outflow_session = Some(session_key) }
+  let out = self.run(sql, params)
+  self.outflow_session = None
+  self.opened_view_touch = None
+  self.projects_live_touch = None
+  out
+}
+
+/// `Db::all` of a plain `UPDATE sessions SET ... RETURNING key, ...` (`is_opened_view_session_sql`).
+/// Records per-key `OpenedViewTouch::Session(k, affects_waiting)` for returned rows (0 rows = 0 touches;
+/// missing/empty `"key"` or > `OPENED_VIEW_TOUCHES_MOST` rows degrades conservatively to `All`).
+/// Any non-matching statement runs as `Db::all` (conservative `All`).
+pub fn Db::all_opened_view_sessions(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  affects_waiting : Bool,
+) -> Result[Array[Map[String, base_codec::Json]], SqlError] {
+  if !is_opened_view_session_sql(sql, affects_waiting) {
+    return self.all(sql, params)
+  }
+  self.opened_view_returning_sessions = Some(affects_waiting)
+  self.outflow_returning = 4
+  self.projects_live_returning = 1
+  let out = self.all(sql, params)
+  self.opened_view_returning_sessions = None
+  self.outflow_returning = 0
+  self.outflow_returning_hit = false
+  self.projects_live_returning = 0
+  self.thread_project_returning_hit = false
+  self.projects_live_returning_hit = false
+  out
+}
+
+/// `Db::run` of one write of thread `thread_id`'s rows alone (`is_projects_live_thread_sql`): its `threads` row
+/// (`UPDATE` not moving its `id`, `DELETE`) or its members (`thread_sessions`: an `INSERT [OR IGNORE]`, its
+/// `ON CONFLICT (thread, session)` moving neither, an `UPDATE` moving neither, a `DELETE`). What it may change of the
+/// live projects and tags is `ProjectsLiveTouch::Thread(thread_id)`; any other statement runs as `Db::run` runs it,
+/// everything taken as moved.
+pub fn Db::run_projects_live_thread(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  thread_id : Int64,
+) -> Result[Int, SqlError] {
+  if !is_projects_live_thread_sql(sql) {
+    return self.run(sql, params)
+  }
+  self.projects_live_touch = Some(ProjectsLiveTouch::Thread(thread_id))
+  if is_outflow_thread_sql(sql) { self.outflow_thread = Some(thread_id) }
+  if is_plain_delete_sql(sql, "threads") { self.answers_thread = Some(thread_id) }
+  let out = self.run(sql, params)
+  self.outflow_thread = None
+  self.answers_thread = None
+  self.projects_live_touch = None
+  out
+}
+
+/// As `run_projects_live_thread` when the JSON number names an exact thread id.
+pub fn Db::run_projects_live_thread_json(self : Db, sql : String, params : Array[base_codec::Json], thread : base_codec::Json) -> Result[Int, SqlError] {
+  match outflow_thread_of(thread) {
+    Some(t) => self.run_projects_live_thread(sql, params, t)
+    None => self.run(sql, params)
+  }
+}
+
+/// `Db::all` of a plain `UPDATE threads SET ... RETURNING id, ...` not moving its `id`
+/// (`is_projects_live_threads_returning_sql`): each row returned tells `ProjectsLiveTouch::Thread(id)` (none for no
+/// row; everything for a row with no integer `id`, more than `PROJECTS_LIVE_TOUCHES_MOST` or a failed step). Any other
+/// statement runs as `Db::all` runs it, everything taken as moved.
+pub fn Db::all_projects_live_threads(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+) -> Result[Array[Map[String, base_codec::Json]], SqlError] {
+  if !is_projects_live_threads_returning_sql(sql) {
+    return self.all(sql, params)
+  }
+  self.projects_live_returning = 2
+  if outflow_returning_mode(sql) == 1 { self.outflow_returning = 1 }
+  let out = self.all(sql, params)
+  self.outflow_returning = 0
+  self.outflow_returning_hit = false
+  self.projects_live_returning = 0
+  self.thread_project_returning_hit = false
+  self.projects_live_returning_hit = false
+  out
+}
+
+/// `Db::run` of one write of session `session_key`'s rows alone (`is_projects_live_session_sql`): its members
+/// (`thread_sessions`: an `UPDATE` moving neither `thread` nor `session`, a `DELETE`), its `handed_over` row (an
+/// `INSERT [OR IGNORE | OR REPLACE]`, its `ON CONFLICT (session)` moving no `session`, a `DELETE`) or its `sessions` row
+/// (an `UPDATE` not moving its `key`). What it may change of the live projects and tags is
+/// `ProjectsLiveTouch::Session(session_key)`; any other statement runs as `Db::run` runs it, everything taken as moved.
+pub fn Db::run_projects_live_session(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  session_key : String,
+) -> Result[Int, SqlError] {
+  if session_key.length() == 0 || session_key.contains("\u{0}") || !is_projects_live_session_sql(sql) {
+    return self.run(sql, params)
+  }
+  self.projects_live_touch = Some(ProjectsLiveTouch::Session(session_key))
+  let out = self.run(sql, params)
+  self.projects_live_touch = None
+  out
+}
+
+/// `Db::run` of one write of thread `thread`'s rows alone (`is_thread_entry_sql`: an `INSERT [OR IGNORE] INTO`
+/// `entries`, `deliveries` or `closed_cards`, an `UPDATE` of `entries` or `deliveries` moving none to another thread, a delete from
+/// any of the three tables): what it may change of the cards answered is that thread's alone (`answers_touched_since`). The caller
+/// names the thread every row it writes is of. Any other statement runs as `Db::run` runs it, every thread taken as
+/// changed.
+pub fn Db::run_thread_entry(self : Db, sql : String, params : Array[base_codec::Json], thread : Int64) -> Result[Int, SqlError] {
+  if !is_thread_entry_sql(sql) {
+    return self.run(sql, params)
+  }
+  self.answers_thread = Some(thread)
+  self.outflow_thread = Some(thread)
+  let out = self.run(sql, params)
+  self.answers_thread = None
+  self.outflow_thread = None
+  out
+}
+
+/// `Db::each_row` of one write of thread `thread`'s rows alone (`is_thread_entry_sql`),
+/// stepping through every row (including `RETURNING`) to `SQLITE_DONE` while scoping
+/// both `answers_touched_since` and `outflow_chats_touched_since` to `thread`.
+pub fn Db::each_row_thread_entry(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+  thread : Int64,
+  on_row : (RowCursor) -> Unit,
+) -> Result[Unit, SqlError] {
+  if !is_thread_entry_sql(sql) {
+    return self.each_row(sql, params, on_row)
+  }
+  self.answers_thread = Some(thread)
+  self.outflow_thread = Some(thread)
+  let out = self.each_row(sql, params, on_row)
+  self.answers_thread = None
+  self.outflow_thread = None
+  out
+}
+
+/// `Db::run_thread_entry` of the thread `thread` names, where it is an integer a double holds exactly; any other runs
+/// as `Db::run` runs it.
+pub fn Db::run_thread_entry_json(self : Db, sql : String, params : Array[base_codec::Json], thread : base_codec::Json) -> Result[Int, SqlError] {
+  match thread {
+    base_codec::Json::Num(d, _) if d == d.floor() && d >= -9007199254740991.0 && d <= 9007199254740991.0 =>
+    self.run_thread_entry(sql, params, d.to_int64())
+    _ => self.run(sql, params)
+  }
+}
+
+/// The thread a JSON value names, where it is an integer a double holds exactly.
+fn outflow_thread_of(thread : base_codec::Json) -> Option[Int64] {
+  match thread {
+    base_codec::Json::Num(d, _) if d == d.floor() && d >= -9007199254740991.0 && d <= 9007199254740991.0 => Some(d.to_int64())
+    _ => None
+  }
+}
+
+/// `Db::run` of one write of thread `thread`'s rows alone (`is_outflow_thread_sql`):
+/// what it may change of an outflowChats answer is that chat's alone (`outflow_chats_touched_since`). The caller names
+/// the thread every row it writes is of. Any other statement runs as `Db::run` runs it, every chat taken as changed.
+pub fn Db::run_outflow_thread(self : Db, sql : String, params : Array[base_codec::Json], thread : Int64) -> Result[Int, SqlError] {
+  if is_plain_delete_sql(sql, "threads") { return self.run_projects_live_thread(sql, params, thread) }
+  if !is_outflow_thread_sql(sql) {
+    return self.run(sql, params)
+  }
+  self.outflow_thread = Some(thread)
+  let out = self.run(sql, params)
+  self.outflow_thread = None
+  out
+}
+
+/// `Db::run_outflow_thread` of the thread `thread` names (an integer a double holds exactly); any other runs as
+/// `Db::run` runs it.
+pub fn Db::run_outflow_thread_json(self : Db, sql : String, params : Array[base_codec::Json], thread : base_codec::Json) -> Result[Int, SqlError] {
+  match outflow_thread_of(thread) {
+    Some(t) => self.run_outflow_thread(sql, params, t)
+    None => self.run(sql, params)
+  }
+}
+
+/// `Db::first` (a write with `RETURNING`) as `Db::run_outflow_thread` tells it.
+pub fn Db::first_outflow_thread(self : Db, sql : String, params : Array[base_codec::Json], thread : base_codec::Json) -> Result[Option[Map[String, base_codec::Json]], SqlError] {
+  match outflow_thread_of(thread) {
+    Some(t) if is_outflow_thread_sql(sql) => {
+      self.outflow_thread = Some(t)
+      let out = self.first(sql, params)
+      self.outflow_thread = None
+      out
+    }
+    _ => self.first(sql, params)
+  }
+}
+
+/// `Db::all` (a write with `RETURNING`) as `Db::run_outflow_thread` tells it.
+pub fn Db::all_outflow_thread(self : Db, sql : String, params : Array[base_codec::Json], thread : base_codec::Json) -> Result[Array[Map[String, base_codec::Json]], SqlError] {
+  match outflow_thread_of(thread) {
+    Some(t) if is_outflow_thread_sql(sql) => {
+      self.outflow_thread = Some(t)
+      let out = self.all(sql, params)
+      self.outflow_thread = None
+      out
+    }
+    _ => self.all(sql, params)
+  }
+}
+
+/// `Db::run` of one write of session `session_key`'s turns alone (`is_outflow_session_sql`: a delete, an insert or
+/// an `UPDATE turns` moving no turn to another session): what it may change of an outflowChats answer is what its
+/// chats read of that session's latest turn (`outflow_chats_touched_since`). The caller names the session every turn
+/// it writes is of. Any other statement runs as `Db::run` runs it, every chat taken as changed.
+pub fn Db::run_outflow_session(self : Db, sql : String, params : Array[base_codec::Json], session_key : String) -> Result[Int, SqlError] {
+  if session_key.length() == 0 || !is_outflow_session_sql(sql) {
+    return self.run(sql, params)
+  }
+  self.outflow_session = Some(session_key)
+  let out = self.run(sql, params)
+  self.outflow_session = None
+  out
+}
+
+/// `Db::first` (a write with `RETURNING`) as `Db::run_outflow_session` tells it.
+pub fn Db::first_outflow_session(self : Db, sql : String, params : Array[base_codec::Json], session_key : String) -> Result[Option[Map[String, base_codec::Json]], SqlError] {
+  if !is_outflow_session_sql(sql) {
+    return self.first(sql, params)
+  }
+  self.outflow_session = Some(session_key)
+  let out = self.first(sql, params)
+  self.outflow_session = None
+  out
+}
+
+/// `Db::all` (a write with `RETURNING`) as `Db::run_outflow_session` tells it.
+pub fn Db::all_outflow_session(self : Db, sql : String, params : Array[base_codec::Json], session_key : String) -> Result[Array[Map[String, base_codec::Json]], SqlError] {
+  if !is_outflow_session_sql(sql) {
+    return self.all(sql, params)
+  }
+  self.outflow_session = Some(session_key)
+  let out = self.all(sql, params)
+  self.outflow_session = None
+  out
+}
+
+/// Write turns and name the affected sessions from the same statement. The caller must return
+/// the unmodified session_key of every row. An absent column or an invalid key drops all chats.
+pub fn Db::all_outflow_sessions(self : Db, sql : String, params : Array[base_codec::Json]) -> Result[Array[Map[String, base_codec::Json]], SqlError] {
+  if !is_outflow_session_sql(sql) { return self.all(sql, params) }
+  self.outflow_returning = 3
+  let out = self.all(sql, params)
+  self.outflow_returning = 0
+  self.outflow_returning_hit = false
+  out
+}
+
+/// `Db::run` of a write to `usage_cache_15m` or `usage_cache_dirty` alone that changes what a read of the cache
+/// statistic gives of the quarters [`lo`, `hi`] alone (`usage_range_touched`). Any other statement runs as `Db::run`
+/// runs it, all quarters taken as changed.
+pub fn Db::run_usage_cache_range(self : Db, sql : String, params : Array[base_codec::Json], lo : Int64, hi : Int64) -> Result[Int, SqlError] {
+  match sql_write_target_table(sql) {
+    Some("usage_cache_15m") | Some("usage_cache_dirty") => ()
+    _ => return self.run(sql, params)
+  }
+  self.usage_range_at = Some((lo, hi))
+  let out = self.run(sql, params)
+  self.usage_range_at = None
+  out
+}
+
+/// Execute a query and return all rows keyed by column name (later duplicate column overwrites earlier).
+pub fn Db::all(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+) -> Result[Array[Map[String, base_codec::Json]], SqlError] {
+  self.all_timed("all", true, sql, params)
+}
+
+fn Db::all_timed(
+  self : Db,
+  op : String,
+  emit_rows : Bool,
+  sql : String,
+  params : Array[base_codec::Json],
+) -> Result[Array[Map[String, base_codec::Json]], SqlError] {
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
+  let kept = match self.prepared(sql, params) {
+    Ok(k) => k
+    Err(e) => {
+      match self.observer {
+        Some(obs) => obs(sql, params, -1, 0)
+        None => ()
+      }
+      self.meter_abort(ms0)
+      self.timing_finish(op, sql, t0, -1, Some(e.message))
+      return Err(e)
+    }
+  }
+  if !kept.reads_only {
+    self.changed = self.changed + 1
+  }
+  self.schema_note(sql, kept.reads_only)
+  let len_buf = sqlite_ffi::alloc_len_buf()
+  let rows : Array[Map[String, base_codec::Json]] = []
+  let mut ncols = -1
+  while true {
+    let rc = kept.stmt.step()
+    if rc == sqlite_ffi::SQLITE_ROW {
+      if ncols < 0 { ncols = refresh_kept_names(kept) }
+      let row : Map[String, base_codec::Json] = Map::new()
+      for i in 0..<ncols {
+        row.set(kept.names[i], unsafe { read_column_value(kept.stmt, i, len_buf) })
+      }
+      rows.push(row)
+    } else if rc == sqlite_ffi::SQLITE_DONE {
+      break
+    } else {
+      let _ = self.meter_done(kept, ms0, rc)
+      let err = self.stmt_error(rc)
+      unsafe { sqlite_ffi::free_ptr(len_buf) }
+      reset_stmt(kept.stmt)
+      if !kept.reads_only && self.opened_view_returning_sessions is Some(_) {
+        self.note_opened_view_returning_failed()
+      }
+      if !kept.reads_only && self.projects_live_returning != 0 {
+        self.note_projects_live_returning_failed()
+      }
+      if !kept.reads_only && self.answers_returning != 0 {
+        self.note_answers_returning_failed()
+      }
+      if !kept.reads_only && self.outflow_returning != 0 {
+        self.note_outflow_returning_failed()
+      }
+      self.flush_shared_writes_with(false, err_code=err.code)
+      self.timing_finish(op, sql, t0, -1, Some(err.message))
+      return Err(err)
+    }
+  }
+  unsafe { sqlite_ffi::free_ptr(len_buf) }
+  let obs_vm = self.meter_done(kept, ms0, sqlite_ffi::SQLITE_DONE)
+  reset_stmt(kept.stmt)
+  match self.opened_view_returning_sessions {
+    Some(aw) if !kept.reads_only => self.note_opened_view_returning_rows(rows, aw)
+    _ => ()
+  }
+  if !kept.reads_only && self.projects_live_returning != 0 {
+    self.note_projects_live_returning_rows(rows)
+  }
+  if !kept.reads_only && self.answers_returning != 0 {
+    self.note_answers_returning_rows(rows)
+  }
+  if !kept.reads_only && self.outflow_returning != 0 {
+    self.note_outflow_returning_rows(rows, kept.names)
+  }
+  self.flush_shared_writes()
+  match self.observer {
+    Some(obs) => obs(sql, params, rows.length(), obs_vm)
+    None => ()
+  }
+  self.timing_finish(op, sql, t0, if emit_rows { rows.length() } else { -1 }, None)
+  Ok(rows)
+}
+
+/// Zero-allocation streaming cursor over the current SQLite result row inside `Db::each_row`.
+pub struct RowCursor {
+  stmt : sqlite_ffi::Stmt
+  len_buf : Ptr
+}
+
+pub fn RowCursor::is_null(self : RowCursor, index : Int) -> Bool {
+  self.stmt.column_type(index) == sqlite_ffi::COL_NULL
+}
+
+pub fn RowCursor::opt_i64(self : RowCursor, index : Int) -> Option[Int64] {
+  let ty = self.stmt.column_type(index)
+  if ty == sqlite_ffi::COL_INTEGER { Some(self.stmt.column_int64(index)) }
+  else if ty == sqlite_ffi::COL_NULL { None }
+  else if ty == sqlite_ffi::COL_FLOAT { Some(self.stmt.column_double(index).to_int64()) }
+  else if ty == sqlite_ffi::COL_TEXT { base_codec::parse_int64_str(self.str(index)) }
+  else { None }
+}
+
+pub fn RowCursor::raw_i64(self : RowCursor, index : Int) -> Int64 {
+  self.stmt.column_int64(index)
+}
+
+/// Returns the integer value strictly when SQLite's storage class for `index` is `INTEGER`.
+pub fn RowCursor::strict_i64(self : RowCursor, index : Int) -> Option[Int64] {
+  if self.stmt.column_type(index) == sqlite_ffi::COL_INTEGER {
+    Some(self.stmt.column_int64(index))
+  } else {
+    None
+  }
+}
+
+/// Returns the raw SQLite column storage class constant (`sqlite_ffi::COL_*`).
+pub fn RowCursor::col_type(self : RowCursor, index : Int) -> Int {
+  self.stmt.column_type(index)
+}
+
+/// Reads a BLOB column directly into `Bytes` reusing the cursor's length buffer (no JSON array boxing).
+pub fn RowCursor::blob(self : RowCursor, index : Int) -> Bytes {
+  if self.stmt.column_type(index) == sqlite_ffi::COL_BLOB {
+    unsafe { self.stmt.column_blob_with(index, self.len_buf) }
+  } else {
+    Bytes::new(0)
+  }
+}
+
+pub fn RowCursor::i64(self : RowCursor, index : Int, fallback : Int64) -> Int64 {
+  match self.opt_i64(index) { Some(v) => v; None => fallback }
+}
+
+pub fn RowCursor::str(self : RowCursor, index : Int) -> String {
+  if self.stmt.column_type(index) == sqlite_ffi::COL_TEXT { decode_utf8_lossy_bytes(unsafe { self.stmt.column_text_bytes_with(index, self.len_buf) }) } else { "" }
+}
+
+pub fn RowCursor::opt_str(self : RowCursor, index : Int) -> Option[String] {
+  if self.stmt.column_type(index) == sqlite_ffi::COL_TEXT {
+    Some(decode_utf8_lossy_bytes(unsafe { self.stmt.column_text_bytes_with(index, self.len_buf) }))
+  } else {
+    None
+  }
+}
+
+pub fn RowCursor::is_one(self : RowCursor, index : Int) -> Bool {
+  let ty = self.stmt.column_type(index)
+  if ty == sqlite_ffi::COL_INTEGER {
+    self.stmt.column_int64(index) == 1L
+  } else if ty == sqlite_ffi::COL_FLOAT {
+    self.stmt.column_double(index) == 1.0
+  } else {
+    false
+  }
+}
+
+/// Read numeric column `index` as `Double`, returning `0.0` for non-numeric/NULL cells (matching `col_num`).
+pub fn RowCursor::double(self : RowCursor, index : Int) -> Double {
+  let ty = self.stmt.column_type(index)
+  if ty == sqlite_ffi::COL_INTEGER {
+    self.stmt.column_int64(index).to_double()
+  } else if ty == sqlite_ffi::COL_FLOAT {
+    self.stmt.column_double(index)
+  } else {
+    0.0
+  }
+}
+
+/// Read boolean flag column `index`: NULL -> false, numeric -> != 0.0, other non-null -> true (matching `group_of_row`).
+pub fn RowCursor::is_truthy(self : RowCursor, index : Int) -> Bool {
+  let ty = self.stmt.column_type(index)
+  if ty == sqlite_ffi::COL_NULL {
+    false
+  } else if ty == sqlite_ffi::COL_INTEGER {
+    self.stmt.column_int64(index) != 0L
+  } else if ty == sqlite_ffi::COL_FLOAT {
+    self.stmt.column_double(index) != 0.0
+  } else {
+    true
+  }
+}
+
+pub fn RowCursor::write_json_nonempty_or_null(self : RowCursor, sb : StringBuilder, index : Int) -> Unit {
+  let ty = self.stmt.column_type(index)
+  if ty == sqlite_ffi::COL_NULL {
+    sb.write_string("null")
+  } else if ty == sqlite_ffi::COL_TEXT {
+    let s = decode_utf8_lossy_bytes(unsafe { self.stmt.column_text_bytes_with(index, self.len_buf) })
+    if s.length() == 0 {
+      sb.write_string("null")
+    } else {
+      write_json_string(sb, s)
+    }
+  } else {
+    self.write_json(sb, index)
+  }
+}
+
+pub fn RowCursor::json(self : RowCursor, index : Int) -> base_codec::Json {
+  unsafe { read_column_value(self.stmt, index, self.len_buf) }
+}
+
+/// Write column `index` directly as JSON matching `stringify_json(cur.json(index))` byte-for-byte
+/// with zero intermediate `base_codec::Json` allocation.
+pub fn RowCursor::write_json(self : RowCursor, sb : StringBuilder, index : Int) -> Unit {
+  let ty = self.stmt.column_type(index)
+  if ty == sqlite_ffi::COL_INTEGER {
+    write_i64(sb, self.stmt.column_int64(index))
+  } else if ty == sqlite_ffi::COL_TEXT {
+    write_json_string(sb, decode_utf8_lossy_bytes(unsafe { self.stmt.column_text_bytes_with(index, self.len_buf) }))
+  } else if ty == sqlite_ffi::COL_NULL {
+    sb.write_string("null")
+  } else if ty == sqlite_ffi::COL_FLOAT {
+    let d = self.stmt.column_double(index)
+    if is_nan_or_inf(d) {
+      sb.write_string("null")
+    } else if d == 0.0 {
+      sb.write_byte(48 as Byte)
+    } else if d >= -9007199254740991.0 && d <= 9007199254740991.0 {
+      let iv = d.to_int64()
+      if iv.to_double() == d {
+        write_i64(sb, iv)
+      } else {
+        sb.write_string(sqlite_ffi::format_js_double(d))
+      }
+    } else {
+      sb.write_string(sqlite_ffi::format_js_double(d))
+    }
+  } else if ty == sqlite_ffi::COL_BLOB {
+    let b = unsafe { self.stmt.column_blob_with(index, self.len_buf) }
+    sb.write_byte(91 as Byte)
+    for j in 0..<b.length() {
+      if j > 0 {
+        sb.write_byte(44 as Byte)
+      }
+      write_i64(sb, (b[j].to_int() & 0xFF).to_int64())
+    }
+    sb.write_byte(93 as Byte)
+  } else {
+    sb.write_string("null")
+  }
+}
+
+/// Execute a query and return all rows as positional column arrays in SQL column order
+/// (avoids per-row `Map` allocations and string hashing on high-row-count fixed-schema queries).
+pub fn Db::all_rows(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+) -> Result[Array[Array[base_codec::Json]], SqlError] {
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
+  let kept = match self.prepared(sql, params) {
+    Ok(k) => k
+    Err(e) => {
+      match self.observer {
+        Some(obs) => obs(sql, params, -1, 0)
+        None => ()
+      }
+      self.meter_abort(ms0)
+      self.timing_finish("all", sql, t0, -1, Some(e.message))
+      return Err(e)
+    }
+  }
+  if !kept.reads_only {
+    self.changed = self.changed + 1
+  }
+  self.schema_note(sql, kept.reads_only)
+  let len_buf = sqlite_ffi::alloc_len_buf()
+  let rows : Array[Array[base_codec::Json]] = []
+  let mut ncols = -1
+  while true {
+    let rc = kept.stmt.step()
+    if rc == sqlite_ffi::SQLITE_ROW {
+      if ncols < 0 { ncols = refresh_kept_names(kept) }
+      let row : Array[base_codec::Json] = []
+      for i in 0..<ncols {
+        row.push(unsafe { read_column_value(kept.stmt, i, len_buf) })
+      }
+      rows.push(row)
+    } else if rc == sqlite_ffi::SQLITE_DONE {
+      break
+    } else {
+      let _ = self.meter_done(kept, ms0, rc)
+      let err = self.stmt_error(rc)
+      unsafe { sqlite_ffi::free_ptr(len_buf) }
+      reset_stmt(kept.stmt)
+      self.flush_shared_writes_with(false, err_code=err.code)
+      self.timing_finish("all", sql, t0, -1, Some(err.message))
+      return Err(err)
+    }
+  }
+  unsafe { sqlite_ffi::free_ptr(len_buf) }
+  let obs_vm = self.meter_done(kept, ms0, sqlite_ffi::SQLITE_DONE)
+  reset_stmt(kept.stmt)
+  self.flush_shared_writes()
+  match self.observer {
+    Some(obs) => obs(sql, params, rows.length(), obs_vm)
+    None => ()
+  }
+  self.timing_finish("all", sql, t0, rows.length(), None)
+  Ok(rows)
+}
+
+/// Execute a query and return all rows as ordered `(column_name, value)` pairs in SQL column order
+/// (later duplicate column updates the existing slot in-place, matching MoonBit `Map` / JS object order).
+pub fn Db::all_ordered(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+) -> Result[Array[Array[(String, base_codec::Json)]], SqlError] {
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
+  let kept = match self.prepared(sql, params) {
+    Ok(k) => k
+    Err(e) => {
+      match self.observer {
+        Some(obs) => obs(sql, params, -1, 0)
+        None => ()
+      }
+      self.meter_abort(ms0)
+      self.timing_finish("all", sql, t0, -1, Some(e.message))
+      return Err(e)
+    }
+  }
+  if !kept.reads_only {
+    self.changed = self.changed + 1
+  }
+  self.schema_note(sql, kept.reads_only)
+  let len_buf = sqlite_ffi::alloc_len_buf()
+  let rows : Array[Array[(String, base_codec::Json)]] = []
+  let mut ncols = -1
+  while true {
+    let rc = kept.stmt.step()
+    if rc == sqlite_ffi::SQLITE_ROW {
+      if ncols < 0 { ncols = refresh_kept_names(kept) }
+      let row : Array[(String, base_codec::Json)] = []
+      for i in 0..<ncols {
+        let name = kept.names[i]
+        let v = unsafe { read_column_value(kept.stmt, i, len_buf) }
+        let mut updated = false
+        for j in 0..<row.length() {
+          if row[j].0 == name {
+            row[j] = (name, v)
+            updated = true
+            break
+          }
+        }
+        if !updated {
+          row.push((name, v))
+        }
+      }
+      rows.push(row)
+    } else if rc == sqlite_ffi::SQLITE_DONE {
+      break
+    } else {
+      let _ = self.meter_done(kept, ms0, rc)
+      let err = self.stmt_error(rc)
+      unsafe { sqlite_ffi::free_ptr(len_buf) }
+      reset_stmt(kept.stmt)
+      self.flush_shared_writes_with(false, err_code=err.code)
+      self.timing_finish("all", sql, t0, -1, Some(err.message))
+      return Err(err)
+    }
+  }
+  unsafe { sqlite_ffi::free_ptr(len_buf) }
+  let obs_vm = self.meter_done(kept, ms0, sqlite_ffi::SQLITE_DONE)
+  reset_stmt(kept.stmt)
+  self.flush_shared_writes()
+  match self.observer {
+    Some(obs) => obs(sql, params, rows.length(), obs_vm)
+    None => ()
+  }
+  self.timing_finish("all", sql, t0, rows.length(), None)
+  Ok(rows)
+}
+
+/// Execute a query fully (supporting `RETURNING`) and return its first row, if any.
+pub fn Db::first(
+  self : Db,
+  sql : String,
+  params : Array[base_codec::Json],
+) -> Result[Option[Map[String, base_codec::Json]], SqlError] {
+  match self.all_timed("get", false, sql, params) {
+    Ok(rows) => if rows.length() > 0 { Ok(Some(rows[0])) } else { Ok(None) }
+    Err(e) => Err(e)
+  }
+}
+
+/// Generalized write-transaction entry point allowing callers to distinguish SQLite errors
+/// (`map_sql`) from application errors while still guaranteeing `ROLLBACK` on body or `COMMIT` failure.
+pub fn Db::tx_err[T, E](
+  self : Db,
+  f : (Db) -> Result[T, E],
+  map_sql : (SqlError) -> E,
+) -> Result[T, E] {
+  match self.exec("BEGIN IMMEDIATE") {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql(e))
+  }
+  match f(self) {
+    Err(e) => {
+      let _ = self.exec("ROLLBACK")
+      Err(e)
+    }
+    Ok(v) => {
+      match self.exec("COMMIT") {
+        Ok(_) => Ok(v)
+        Err(e) => {
+          let _ = self.exec("ROLLBACK")
+          Err(map_sql(e))
+        }
+      }
+    }
+  }
+}
+
+/// The sole write-transaction entry point: `BEGIN IMMEDIATE`, run `f`, `COMMIT`.
+/// On `f` error OR `COMMIT` error, best-effort `ROLLBACK` and return the original error.
+pub fn Db::tx[T](self : Db, f : (Db) -> Result[T, SqlError]) -> Result[T, SqlError] {
+  self.tx_err(f, fn(e : SqlError) -> SqlError { e })
+}
+
+/// Deferred read-snapshot transaction (`BEGIN`, i.e. `DEFERRED`) exclusively for read-only
+/// snapshots on `stillfail.db` (e.g. `locate`, `replica-export`).
+/// FORBIDDEN for writes on `stillfail.db` (use `Db::tx` / `Db::tx_err` with `BEGIN IMMEDIATE`).
+/// - On `BEGIN` failure: returns `Err(map_sql(err))`.
+/// - On `f()` returning `Ok(v)`: runs `COMMIT`; if `COMMIT` fails, cleans up via
+///   `rollback_if_in_tx()` and propagates `Err(map_sql(commit_err))` (never swallows error).
+/// - On `f()` returning `Err(e)`: best-effort `COMMIT` + `rollback_if_in_tx()`, preserving `Err(e)`.
+pub fn Db::deferred_tx_err[T, E](
+  self : Db,
+  map_sql : (SqlError) -> E,
+  f : () -> Result[T, E],
+) -> Result[T, E] {
+  match self.exec("BEGIN") {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql(e))
+  }
+  let res = f()
+  match res {
+    Ok(v) => {
+      match self.exec("COMMIT") {
+        Ok(_) => Ok(v)
+        Err(commit_err) => {
+          let _ = self.rollback_if_in_tx()
+          Err(map_sql(commit_err))
+        }
+      }
+    }
+    Err(e) => {
+      let _ = self.exec("COMMIT")
+      let _ = self.rollback_if_in_tx()
+      Err(e)
+    }
+  }
+}
+
+/// Deferred write transaction (`BEGIN`) exclusively for private temporary writable databases
+/// (`Folded` in `replica-export` / `replica-restore`, never `stillfail.db`).
+/// Always finishes with best-effort `COMMIT` (swallowing commit error) + `rollback_if_in_tx()`.
+pub fn Db::with_temp_write_tx[T, E](
+  self : Db,
+  map_sql : (SqlError) -> E,
+  f : () -> Result[T, E],
+) -> Result[T, E] {
+  match self.exec("BEGIN") {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql(e))
+  }
+  let res = f()
+  let _ = self.exec("COMMIT")
+  let _ = self.rollback_if_in_tx()
+  res
+}
+
+/// Deferred read-snapshot transaction (`BEGIN .. COMMIT`) matching `station/mb/src/reader/main.mbt:142-144`:
+/// - On `BEGIN` failure: returns `Err(map_sql(err))`.
+/// - Propagates callback errors from `f()`.
+/// - Ignores post-read `COMMIT` errors, and ALWAYS calls `rollback_if_in_tx()` if `COMMIT` fails
+///   so subsequent `BEGIN` calls on the same connection never fail.
+pub fn Db::read_snapshot_err[T, E](
+  self : Db,
+  map_sql : (SqlError) -> E,
+  f : () -> Result[T, E],
+) -> Result[T, E] {
+  let was_auto = self.raw.autocommit()
+  let ext_token = if was_auto && !self.tx_had_write { self.external_write_token() } else { None }
+  let snap_gen = if was_auto { capture_opened_view_gens() } else { None }
+  let answers_gen = if was_auto { capture_answers_gen() } else { None }
+  let identities_gen = if was_auto { identities_cache_gen() } else { None }
+  let account_emails_gen = if was_auto { account_emails_cache_gen() } else { None }
+  let chat_shares_gen = if was_auto { chat_shares_cache_gen() } else { None }
+  let thread_project_gen = if was_auto { capture_thread_project_gens() } else { None }
+  let outflow_gen = if was_auto { capture_outflow_gen() } else { None }
+  let usage_gen = if was_auto { capture_usage_15m_gens() } else { None }
+  match self.exec("BEGIN") {
+    Ok(_) => ()
+    Err(e) => return Err(map_sql(e))
+  }
+  if was_auto {
+    self.in_read_snapshot = true
+    self.read_snap_ext_token = ext_token
+  }
+  self.read_snap_opened_gen = snap_gen
+  self.read_snap_answers_gen = answers_gen
+  self.read_snap_identities_gen = identities_gen
+  self.read_snap_account_emails_gen = account_emails_gen
+  self.read_snap_chat_shares_gen = chat_shares_gen
+  self.read_snap_thread_project_gen = thread_project_gen
+  self.read_snap_outflow_gen = outflow_gen
+  self.read_snap_usage_gen = usage_gen
+  let res = f()
+  if was_auto {
+    self.in_read_snapshot = false
+    self.read_snap_ext_token = None
+  }
+  self.read_snap_opened_gen = None
+  self.read_snap_answers_gen = None
+  self.read_snap_identities_gen = None
+  self.read_snap_account_emails_gen = None
+  self.read_snap_chat_shares_gen = None
+  self.read_snap_thread_project_gen = None
+  self.read_snap_outflow_gen = None
+  self.read_snap_usage_gen = None
+  match self.exec("COMMIT") {
+    Ok(_) => ()
+    Err(_) => {
+      let _ = self.rollback_if_in_tx()
+    }
+  }
+  res
+}
+
+/// The anchor session key for `key`'s conversation (`conv ?? key`, aligned with `sql/conversations.mbt:18-26`).
+/// Returns `key` when the row is absent, `conv` is NULL, or `conv` is empty string.
+pub fn conversation_of(db : Db, key : String) -> Result[String, SqlError] {
+  match db.first("SELECT conv FROM sessions WHERE key = ?", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => {
+      match row_val(r, "conv") {
+        base_codec::Json::Str(c) => if c != "" { Ok(c) } else { Ok(key) }
+        _ => Ok(key)
+      }
+    }
+    Ok(None) => Ok(key)
+    Err(e) => Err(e)
+  }
+}
+
+/// All owned sessions belonging to conversation `anchor` (`conv = anchor OR key = anchor`),
+/// 1:1 aligned with `station/mb/src/sql/conversations.mbt:31-48`.
+/// Inlines `owned_ws_sql` directly to avoid any upward dependency on `station_conv`.
+pub fn members_of(
+  db : Db,
+  anchor : String,
+  limit : Option[Int] = None,
+) -> Result[Array[String], SqlError] {
+  let owned_ws_sql = "(ws IS NULL OR (ws NOT LIKE 'handed:%' AND ws NOT LIKE 'coming:%'))"
+  let (sql, args) = match limit {
+    Some(n) => (
+      "SELECT key FROM sessions WHERE conv = ?1 AND " +
+      owned_ws_sql +
+      " UNION SELECT key FROM sessions WHERE key = ?1 AND " +
+      owned_ws_sql +
+      " LIMIT ?2",
+      [base_codec::json_str(anchor), base_codec::json_num(n.to_double())],
+    )
+    None => (
+      "SELECT key FROM sessions WHERE conv = ?1 AND " +
+      owned_ws_sql +
+      " UNION SELECT key FROM sessions WHERE key = ?1 AND " +
+      owned_ws_sql,
+      [base_codec::json_str(anchor)],
+    )
+  }
+  let rows = match db.all(sql, args) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let out : Array[String] = []
+  for i in 0..<rows.length() {
+    match row_val(rows[i], "key") {
+      base_codec::Json::Str(k) => out.push(k)
+      _ => ()
+    }
+  }
+  Ok(out)
+}
+
+/// Emergency rollback guard: if a transaction is open (`!self.autocommit()`), execute `ROLLBACK`
+/// and verify autocommit is restored. No-op `Ok(())` when already in autocommit mode.
+/// If `ROLLBACK` returns an error (e.g. SQLite already auto-rolled back), re-check `autocommit()`
+/// and return `Ok(())` if autocommit is already restored.
+pub fn Db::rollback_if_in_tx(self : Db) -> Result[Unit, SqlError] {
+  if self.autocommit() {
+    return Ok(())
+  }
+  match self.exec("ROLLBACK") {
+    Ok(_) => {
+      if self.autocommit() {
+        Ok(())
+      } else {
+        Err(sql_error(1, "transaction remained open after ROLLBACK"))
+      }
+    }
+    Err(e) => if self.autocommit() { Ok(()) } else { Err(e) }
+  }
+}
+
+/// Nestable savepoint with rollback on error and error-propagating `RELEASE`:
+/// - On `body` `Err(e)`: best-effort `ROLLBACK TO <name>` + `RELEASE <name>` (preserving outer tx), returns `Err(e)`.
+/// - On `body` `Ok(v)`: `RELEASE <name>`; if `RELEASE` fails, best-effort `ROLLBACK TO <name>` + `RELEASE <name>`
+///   and returns `Err(map_err(re))`.
+/// Note: `name` must be a constant SQLite identifier, and any writes inside `body` must be nested
+/// inside an outer `Db::tx` / `Db::tx_err` (which opens `BEGIN IMMEDIATE`).
+pub fn Db::savepoint_err[T, E](
+  self : Db,
+  name : String,
+  body : (Db) -> Result[T, E],
+  map_err : (SqlError) -> E,
+) -> Result[T, E] {
+  match self.exec("SAVEPOINT " + name) {
+    Ok(_) => ()
+    Err(e) => return Err(map_err(e))
+  }
+  match body(self) {
+    Err(e) => {
+      let _ = self.exec("ROLLBACK TO " + name)
+      let _ = self.exec("RELEASE " + name)
+      Err(e)
+    }
+    Ok(v) => {
+      match self.exec("RELEASE " + name) {
+        Ok(_) => Ok(v)
+        Err(re) => {
+          let _ = self.exec("ROLLBACK TO " + name)
+          let _ = self.exec("RELEASE " + name)
+          Err(map_err(re))
+        }
+      }
+    }
+  }
+}
+
+/// Nestable read-snapshot savepoint matching `said/said.mbt` and `vaultuses/steps.mbt`:
+/// executes `SAVEPOINT <name>`, runs `body`, and always executes best-effort `RELEASE <name>`
+/// (swallowing release errors on both `Ok` and `Err` paths).
+/// Note: `name` must be a constant SQLite identifier, and any writes inside `body` must be nested
+/// inside an outer `Db::tx` / `Db::tx_err` (which opens `BEGIN IMMEDIATE`).
+pub fn Db::savepoint_swallow_err[T, E](
+  self : Db,
+  name : String,
+  body : (Db) -> Result[T, E],
+  map_err : (SqlError) -> E,
+) -> Result[T, E] {
+  let was_auto = self.raw.autocommit()
+  let ext_token = if was_auto && !self.tx_had_write { self.external_write_token() } else { None }
+  match self.exec("SAVEPOINT " + name) {
+    Ok(_) => ()
+    Err(e) => return Err(map_err(e))
+  }
+  if was_auto {
+    self.in_read_snapshot = true
+    self.read_snap_ext_token = ext_token
+  }
+  let res = body(self)
+  if was_auto {
+    self.in_read_snapshot = false
+    self.read_snap_ext_token = None
+  }
+  let _ = self.exec("RELEASE " + name)
+  res
+}
+
+pub fn Db::schema_version(self : Db) -> Result[base_codec::Json, SqlError] {
+  match self.schema_cookie() {
+    Ok(c) => Ok(int64_to_json(c))
+    Err(e) => Err(e)
+  }
+}
+
+pub fn Db::schema_version_i64(self : Db) -> Result[Int64, SqlError] {
+  self.schema_cookie()
+}
+
+/// Whether `entries_target` is a valid BINARY `(thread, target)` index usable with `INDEXED BY entries_target`.
+/// Shared single source of truth for `builders_legacy` and `station_store` (propagates `SqlError` on metadata read).
+pub fn Db::has_old_edit_index(self : Db) -> Result[Bool, SqlError] {
+  let columns = match self.all(
+    "SELECT name,coll FROM pragma_index_xinfo('entries_target') WHERE \"key\"=1 ORDER BY seqno",
+    [],
+  ) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  if columns.length() != 2 {
+    return Ok(false)
+  }
+  let a = columns[0]
+  let b = columns[1]
+  if !base_codec::json_eq(row_val(a, "name"), base_codec::json_str("thread")) ||
+  !base_codec::json_eq(row_val(a, "coll"), base_codec::json_str("BINARY")) ||
+  !base_codec::json_eq(row_val(b, "name"), base_codec::json_str("target")) ||
+  !base_codec::json_eq(row_val(b, "coll"), base_codec::json_str("BINARY")) {
+    return Ok(false)
+  }
+  match self.all(
+    "EXPLAIN QUERY PLAN SELECT MAX(n) FROM entries INDEXED BY entries_target WHERE thread=? AND target=?",
+    [base_codec::json_num(0.0), base_codec::json_num(0.0)],
+  ) {
+    Ok(_) => Ok(true)
+    Err(_) => Ok(false)
+  }
+}
+
+// The budgeted transactions of meter.pion (`Db::*_within`): here, as every transaction this package begins is.
+
+/// Whether `sql` only closes a transaction or savepoint (what runs after a budget ran out).
+fn closes_tx(sql : String) -> Bool {
+  let t = sql.trim()
+  t == "COMMIT" || t == "ROLLBACK" || t == "END" || t.starts_with("RELEASE ") || t.starts_with("ROLLBACK TO ")
+}
+
+/// `f` as a step of its own under `budget`: `BEGIN IMMEDIATE`, `f`, `COMMIT`, the budget armed throughout. Refused
+/// (`in_transaction`) while a transaction is open on the connection, which an interrupted write would roll back with
+/// it; out of its budget, the step rolled back whole.
+pub fn Db::tx_within[T](self : Db, b : Budget, f : (Db) -> Result[T, SqlError]) -> Within[T] {
+  if self.armed {
+    return Within::Refused("step_open")
+  }
+  if !self.raw.autocommit() {
+    return Within::Refused("in_transaction")
+  }
+  let spent = spent_at_start(b)
+  if spent != 0 {
+    return Within::Out(Preempted::{ by: by_name(spent), steps: 0L, ms: 0L, fp: "" })
+  }
+  let t0 = clock_monotonic_us()
+  self.arm(b)
+  match self.exec("BEGIN IMMEDIATE") {
+    Ok(_) => ()
+    Err(e) => return self.begin_failed(e, t0)
+  }
+  let body = f(self)
+  let by = self.raw.budget_by()
+  if by != 0 {
+    let out = self.preempted_by(by, t0, "")
+    // (let go of before the step is ended, which the spent budget would stop again)
+    let _ = self.disarm()
+    if !self.raw.autocommit() {
+      let _ = self.exec("ROLLBACK")
+    }
+    return Within::Out(out)
+  }
+  let _ = self.disarm()
+  match body {
+    Err(e) => {
+      let _ = self.exec("ROLLBACK")
+      Within::Failed(e)
+    }
+    Ok(v) =>
+    match self.exec("COMMIT") {
+      Ok(_) => Within::Done(v)
+      Err(e) => {
+        let _ = self.rollback_if_in_tx()
+        Within::Failed(e)
+      }
+    }
+  }
+}
+
+/// `f` as a read snapshot under `budget` (`BEGIN`, `f`, `COMMIT`, as `read_snapshot_err`), its end made whatever `f`
+/// did: out of its budget, every query `f` asks after that fails, the snapshot is closed, and the answer is `Out`
+/// whatever `f` made of the error (a read that swallowed it answers nothing). Refused while a transaction is open.
+pub fn Db::read_snapshot_within[T](self : Db, b : Budget, f : () -> T) -> Within[T] {
+  if self.armed {
+    return Within::Refused("step_open")
+  }
+  if !self.raw.autocommit() {
+    return Within::Refused("in_transaction")
+  }
+  let spent = spent_at_start(b)
+  if spent != 0 {
+    return Within::Out(Preempted::{ by: by_name(spent), steps: 0L, ms: 0L, fp: "" })
+  }
+  let t0 = clock_monotonic_us()
+  let ext_token = if !self.tx_had_write { self.external_write_token() } else { None }
+  let snap_gen = capture_opened_view_gens()
+  let answers_gen = capture_answers_gen()
+  let identities_gen = identities_cache_gen()
+  let account_emails_gen = account_emails_cache_gen()
+  let chat_shares_gen = chat_shares_cache_gen()
+  let thread_project_gen = capture_thread_project_gens()
+  let outflow_gen = capture_outflow_gen()
+  let usage_gen = capture_usage_15m_gens()
+  self.arm(b)
+  match self.exec("BEGIN") {
+    Ok(_) => ()
+    Err(e) => return self.begin_failed(e, t0)
+  }
+  self.in_read_snapshot = true
+  self.read_snap_ext_token = ext_token
+  self.read_snap_opened_gen = snap_gen
+  self.read_snap_answers_gen = answers_gen
+  self.read_snap_identities_gen = identities_gen
+  self.read_snap_account_emails_gen = account_emails_gen
+  self.read_snap_chat_shares_gen = chat_shares_gen
+  self.read_snap_thread_project_gen = thread_project_gen
+  self.read_snap_outflow_gen = outflow_gen
+  self.read_snap_usage_gen = usage_gen
+  let res = f()
+  self.in_read_snapshot = false
+  self.read_snap_ext_token = None
+  self.read_snap_opened_gen = None
+  self.read_snap_answers_gen = None
+  self.read_snap_identities_gen = None
+  self.read_snap_account_emails_gen = None
+  self.read_snap_chat_shares_gen = None
+  self.read_snap_thread_project_gen = None
+  self.read_snap_outflow_gen = None
+  self.read_snap_usage_gen = None
+  let by = self.raw.budget_by()
+  let out = if by != 0 { Some(self.preempted_by(by, t0, "")) } else { None }
+  // (let go of before the snapshot is ended, which the spent budget would stop again)
+  let _ = self.disarm()
+  match self.exec("COMMIT") {
+    Ok(_) => ()
+    Err(_) => {
+      let _ = self.rollback_if_in_tx()
+    }
+  }
+  match out {
+    Some(p) => Within::Out(p)
+    None => Within::Done(res)
+  }
+}
+
+/// Return the actual id of each thread written, or thread for membership and delivery writes.
+/// Callers must return the unmodified column for every affected row.
+pub fn Db::all_outflow_threads(self : Db, sql : String, params : Array[base_codec::Json]) -> Result[Array[Map[String, base_codec::Json]], SqlError] {
+  let mode = outflow_returning_mode(sql)
+  if mode == 0 { return self.all(sql, params) }
+  if is_projects_live_threads_returning_sql(sql) { return self.all_projects_live_threads(sql, params) }
+  self.outflow_returning = mode
+  if sql_write_target_table(sql) == Some("thread_sessions") {
+    self.projects_live_returning = 3
+  } else {
+    self.answers_returning = mode
+  }
+  let out = self.all(sql, params)
+  self.outflow_returning = 0
+  self.outflow_returning_hit = false
+  self.answers_returning = 0
+  self.answers_returning_hit = false
+  self.projects_live_returning = 0
+  self.thread_project_returning_hit = false
+  self.projects_live_returning_hit = false
+  out
+}
+
+// SQLite ignores leading comments as well as whitespace.
+fn sql_trivia(s : String, start : Int) -> Int {
+  let mut i = start
+  let n = s.length()
+  while i < n {
+    let c = s.code_unit_at(i)
+    if tg_is_space(c) || c == 12 || c == 65279 {
+      i += 1
+    } else if c == 45 && i + 1 < n && s.code_unit_at(i + 1) == 45 {
+      i += 2
+      while i < n && s.code_unit_at(i) != 10 { i += 1 }
+    } else if c == 47 && i + 1 < n && s.code_unit_at(i + 1) == 42 {
+      i += 2
+      while i + 1 < n && !(s.code_unit_at(i) == 42 && s.code_unit_at(i + 1) == 47) { i += 1 }
+      if i + 1 >= n { return n }
+      i += 2
+    } else { break }
+  }
+  i
+}
+
+// Compare a lowercase ASCII keyword in place. SQLite treats '$' and non-ASCII
+// characters as part of an identifier, so neither can end a keyword.
+fn sql_word_at(s : String, start : Int, word : String) -> Bool {
+  let end = start + word.length()
+  if end > s.length() { return false }
+  for i in 0..<word.length() {
+    if (s.code_unit_at(start + i) | 32) != word.code_unit_at(i) { return false }
+  }
+  if end == s.length() { return true }
+  let c = s.code_unit_at(end)
+  !tg_is_ident(c) && c != 36 && c < 128
+}
+
+fn sql_first(s : String) -> Int {
+  let mut i = sql_trivia(s, 0)
+  while i < s.length() && s.code_unit_at(i) == 59 { i = sql_trivia(s, i + 1) }
+  i
+}
+
+fn sql_starts(s : String, word : String) -> Bool {
+  let i = sql_first(s)
+  i < s.length() && (s.code_unit_at(i) | 32) == word.code_unit_at(0) && sql_word_at(s, i, word)
+}
+
+// Split only outside SQL quotes and comments. Keep quoted keywords distinct from syntax.
+fn control_tokens(s : String) -> Array[Array[(String, Bool)]] {
+  let result : Array[Array[(String, Bool)]] = []
+  let mut row : Array[(String, Bool)] = []
+  let n = s.length()
+  let mut i = sql_trivia(s, 0)
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c == 59 {
+      if row.length() > 0 { result.push(row); row = [] }
+      i += 1
+    } else if c == 39 || c == 34 || c == 96 || c == 91 {
+      let end = if c == 91 { 93 } else { c }
+      let buf = StringBuilder::new()
+      i += 1
+      let mut start = i
+      while i < n {
+        if s.code_unit_at(i) == end {
+          buf.write_string(s.slice(start, i))
+          i += 1
+          if c == 91 || i >= n || s.code_unit_at(i) != end { break }
+          start = i
+        }
+        i += 1
+      }
+      row.push((note_name(buf.to_string()), true))
+    } else {
+      let start = i
+      while i < n {
+        let u = s.code_unit_at(i)
+        if !tg_is_ident(u) && u != 36 && u < 128 { break }
+        i += 1
+      }
+      if i == start { i += 1 }
+      row.push((note_name(s.slice(start, i)), false))
+    }
+    i = sql_trivia(s, i)
+  }
+  if row.length() > 0 { result.push(row) }
+  result
+}
+
+// SQLite folds ASCII in savepoint names, preserving all non-ASCII bytes.
+fn note_name(s : String) -> String {
+  let buf = StringBuilder::new()
+  let bytes = s.to_bytes()
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int()
+    buf.write_byte(if c >= 65 && c <= 90 { (c + 32).to_byte() } else { bytes[i] })
+  }
+  buf.to_string()
+}
+
+// Only the two history readers own these names. An arbitrary TEMP name could
+// shadow a main table while the schema cookie and the shared caches stand.
+fn is_reserved_readonly_temp_snapshot_name(name : String) -> Bool {
+  for prefix in ["history_session_snapshot_", "history_runtime_snapshot_"] {
+    if !name.starts_with(prefix) || name.length() == prefix.length() { continue }
+    for i in prefix.length()..<name.length() {
+      let c = name.code_unit_at(i)
+      if c < 48 || c > 57 { return false }
+    }
+    return true
+  }
+  false
+}
+
+fn snapshot_statement(sql : String) -> Array[(String, Bool)] {
+  if sql.contains("--") || sql.contains("/*") || sql.contains("\u{0}") { return [] }
+  let end = sql.trim()
+  for i in 0..<end.length() {
+    if end.code_unit_at(i) == 59 && i + 1 != end.length() { return [] }
+  }
+  let rows = control_tokens(sql)
+  if rows.length() != 1 { return [] }
+  rows[0]
+}
+
+fn is_pure_temp_table_as_select_sql(sql : String) -> Bool {
+  let row = snapshot_statement(sql)
+  if row.length() < 7 || row[0].0 != "create" || (row[1].0 != "temp" && row[1].0 != "temporary") || row[2].0 != "table" { return false }
+  let name = if row[3].0 == "if" && row[4].0 == "not" && row[5].0 == "exists" { 6 } else { 3 }
+  if row.length() <= name + 3 { return false }
+  for i in 0..<(name + 3) {
+    if row[i].1 { return false }
+  }
+  if !is_reserved_readonly_temp_snapshot_name(row[name].0) || row[name + 1].0 != "as" { return false }
+  if row[name + 2].0 != "select" && row[name + 2].0 != "with" { return false }
+  for i in (name + 3)..<row.length() {
+    if row[i].1 { continue }
+    match row[i].0 {
+      "create" | "insert" | "update" | "delete" | "replace" | "drop" | "alter" | "attach" | "detach" |
+      "pragma" | "vacuum" | "reindex" | "begin" | "commit" | "rollback" | "savepoint" | "release" => return false
+      _ => ()
+    }
+  }
+  true
+}
+
+fn is_drop_temp_table_sql(sql : String) -> Bool {
+  let row = snapshot_statement(sql)
+  if row.length() < 5 || row[0].0 != "drop" || row[1].0 != "table" { return false }
+  for token in row { if token.1 { return false } }
+  let schema = if row[2].0 == "if" && row[3].0 == "exists" { 4 } else { 2 }
+  row.length() == schema + 3 && row[schema].0 == "temp" && row[schema + 1].0 == "." &&
+  is_reserved_readonly_temp_snapshot_name(row[schema + 2].0)
+}
+
+// A DROP can cascade through a foreign key to a TEMP trigger writing main.
+// Once arbitrary DDL or an attachment was possible, never trust this handle
+// again, even across rollback. SQLite calls ATTACH and some PRAGMAs readonly.
+fn Db::note_snapshot_sql(self : Db, sql : String, readonly : Bool) -> Bool {
+  if self.conn_has_untrusted_temp && !self.brief { return false }
+  if readonly && (sql_starts(sql, "select") || sql_starts(sql, "with")) && !sql.contains(";") { return false }
+  if readonly && sql_starts(sql, "pragma") && !pragma_taints_untrusted_temp(sql) { return false }
+  if is_tx_control_sql(sql) || sql == "ROLLBACK" { return false }
+  if !self.query_only && ((sql_starts(sql, "create") && is_pure_temp_table_as_select_sql(sql)) ||
+    (sql_starts(sql, "drop") && is_drop_temp_table_sql(sql))) {
+    self.conn_has_temp = true
+    return true
+  }
+  if is_pure_dml_sql(sql) {
+    let lower = note_name(sql)
+    if !lower.contains("temp") && !lower.contains("attach") { return false }
+  }
+  self.conn_has_untrusted_temp = true
+  self.brief = false
+  false
+}
+
+fn Db::readonly_temp_probe(self : Db, sql : String) -> Bool {
+  if !self.query_only { return false }
+  let i = sql_trivia(sql, 0)
+  if i >= sql.length() || (sql.code_unit_at(i) | 32) != 99 || !sql_word_at(sql, i, "create") { return false }
+  let j = sql_trivia(sql, i + 6)
+  let len = if sql_word_at(sql, j, "temp") { 4 } else if sql_word_at(sql, j, "temporary") { 9 } else { return false }
+  if !sql_word_at(sql, sql_trivia(sql, j + len), "table") { return false }
+  // A separator inside a comment or a quoted name is also reason to fall back.
+  for k in 0..<sql.length() {
+    if sql.code_unit_at(k) == 59 { return sql_trivia(sql, k + 1) == sql.length() }
+  }
+  true
+}
+
+// Return true only when a successful exec proves the connection is query-only.
+fn Db::before_pragma(self : Db, sql : String) -> Bool {
+  let pos = sql_first(sql)
+  let c = if pos < sql.length() { sql.code_unit_at(pos) | 32 } else { 0 }
+  if c == 97 && sql_word_at(sql, pos, "attach") { self.conn_has_temp = true }
+  if c == 112 && sql_word_at(sql, pos, "pragma") {
+    let statements = control_tokens(sql)
+    if statements.length() == 1 {
+      let row = statements[0]
+      for token in row {
+        if !token.1 && (token.0 == "=" || token.0 == "(") {
+          self.query_only = false
+          return row.length() == 4 && row[1].0 == "query_only" && row[2].0 == "=" &&
+          !row[3].1 && (row[3].0 == "on" || row[3].0 == "true" || row[3].0 == "1")
+        }
+      }
+      return false
+    }
+  }
+  if self.query_only && !self.readonly_temp_probe(sql) && !is_tx_control_sql(sql) && !is_pure_dml_sql(sql) {
+    self.query_only = false
+  }
+  false
+}
+
+/// Opt this connection into transaction-scoped notes. No other connection sees them.
+pub fn Db::enable_tx_notes(self : Db) -> Unit {
+  self.tx_notes_enabled = true
+}
+
+pub fn Db::record_tx_note(self : Db, a : Int64, b : Int64, text : String) -> Bool {
+  if !self.tx_notes_enabled || self.closed { return false }
+  let notes = if self.raw.autocommit() { self.tx_notes_committed } else { self.tx_notes_pending }
+  notes.push((a, b, text))
+  true
+}
+
+pub fn Db::take_tx_notes(self : Db) -> Array[(Int64, Int64, String)] {
+  if !self.tx_notes_enabled || self.tx_notes_committed.length() == 0 { return [] }
+  let out : Array[(Int64, Int64, String)] = []
+  for note in self.tx_notes_committed { out.push(note) }
+  self.tx_notes_committed.clear()
+  out
+}
+
+fn Db::start_tx_notes(self : Db, sql : String) -> Unit {
+  if !self.tx_notes_enabled { return }
+  // With no notes or savepoints, only a SAVEPOINT can affect a later note.
+  // Keep batches: SQLite can open a savepoint after the first statement.
+  if self.tx_notes_pending.length() == 0 && self.tx_notes_savepoints.length() == 0 &&
+  !sql_starts(sql, "savepoint") && !sql.contains(";") {
+    return
+  }
+  self.tx_notes_was_auto = self.raw.autocommit()
+  self.tx_notes_sql = sql
+}
+
+fn Db::end_tx_notes(self : Db, commit : Bool) -> Unit {
+  if commit {
+    for note in self.tx_notes_pending { self.tx_notes_committed.push(note) }
+  }
+  self.tx_notes_pending.clear()
+  self.tx_notes_savepoints.clear()
+}
+
+fn Db::finish_tx_notes(self : Db, sql : String, was_auto : Bool, succeeded : Bool) -> Unit {
+  self.tx_notes_sql = ""
+  if self.closed { self.end_tx_notes(false); self.tx_notes_committed.clear(); return }
+  let auto = self.raw.autocommit()
+  let stack = self.tx_notes_savepoints
+  let pending = self.tx_notes_pending
+  let i0 = sql_first(sql)
+  let c = if i0 < sql.length() { sql.code_unit_at(i0) | 32 } else { 0 }
+  let control = match c {
+    98 => sql_word_at(sql, i0, "begin")
+    99 => sql_word_at(sql, i0, "commit")
+    101 => sql_word_at(sql, i0, "end")
+    114 => sql_word_at(sql, i0, "release") || sql_word_at(sql, i0, "rollback")
+    115 => sql_word_at(sql, i0, "savepoint")
+    _ => false
+  }
+  if !control && !sql.contains(";") {
+    if !was_auto && auto { self.end_tx_notes(false) }
+    return
+  }
+  let statements = control_tokens(sql)
+  if !succeeded {
+    if auto || statements.length() > 1 { self.end_tx_notes(false) }
+    return
+  }
+  for row in statements {
+    let word = row[0].0
+    let last = row[row.length() - 1].0
+    if word == "savepoint" {
+      stack.push((last, pending.length()))
+    } else if word == "release" || word == "rollback" {
+      let at = if row.length() > 1 && row[1].0 == "transaction" { 2 } else { 1 }
+      if word == "rollback" && (at >= row.length() || row[at].0 != "to") {
+        self.end_tx_notes(false)
+        continue
+      }
+      let mut i = stack.length() - 1
+      while i >= 0 && stack[i].0 != last { i -= 1 }
+      if i < 0 {
+        self.end_tx_notes(false)
+        continue
+      }
+      if word == "rollback" {
+        while pending.length() > stack[i].1 { let _ = pending.pop() }
+        i += 1
+      }
+      while stack.length() > i { let _ = stack.pop() }
+    }
+  }
+  if auto {
+    let last = if statements.length() == 0 { "" } else { statements[statements.length() - 1][0].0 }
+    self.end_tx_notes(last == "commit" || last == "end" || last == "release")
+  }
+}

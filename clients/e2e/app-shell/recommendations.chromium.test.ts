@@ -3,7 +3,7 @@ import {
   settings,
   source,
 } from "./fixtures/web-app/routes/recommendations-data";
-import { expect, test } from "./support/page";
+import { expect, test, type Locator } from "./support/page";
 import {
   stepUntil,
   stepUntilAnimationsFinish,
@@ -139,10 +139,9 @@ test("a rejected real refresh replaces stale mock recommendations with canonical
 
   await expect(page.getByRole("heading", { name: greetingHeading })).toBeVisible();
   await page.getByTestId("fp-greeting-subtitle").click();
-  // One card shows at a time; the counter names the deck's size.
-  const counter = page.getByTestId("fp-deck-counter");
+  const deckItems = page.locator(".comma-space-deck-list > li");
   const cards = page.getByTestId("fp-card-feed");
-  await expect(counter).toHaveText("1 / 6");
+  await expect(deckItems).toHaveCount(6);
 
   const refreshControl = page.getByTestId("fp-refresh-briefing");
   await expect(refreshControl).toBeVisible();
@@ -197,23 +196,22 @@ test("failed generation and unreadable refresh retain the briefing until an auth
   await page.setViewportSize({ width: 1440, height: 900 });
   await app.open(page);
   await page.getByTestId("fp-greeting-subtitle").click();
-  // One card shows at a time; the counter names the deck's size.
-  const counter = page.getByTestId("fp-deck-counter");
+  const deckItems = page.locator(".comma-space-deck-list > li");
   const cards = page.getByTestId("fp-card-feed");
-  await expect(counter).toHaveText("1 / 6");
+  await expect(deckItems).toHaveCount(6);
 
   const refresh = page.getByTestId("fp-refresh-briefing");
   await refresh.click();
   // The failed refresh keeps the previous briefing without a notice.
   await expect(page.getByTestId("routine-problem-toast")).toHaveCount(0);
-  await expect(counter).toHaveText("1 / 6");
+  await expect(deckItems).toHaveCount(6);
 
   await refresh.click();
   await eventually(
     async () => (await calls()).readFailures,
     (value) => expect(value).toBeGreaterThan(0)
   );
-  await expect(counter).toHaveText("1 / 6");
+  await expect(deckItems).toHaveCount(6);
   await expect(page.getByText("Routines are unavailable")).toHaveCount(0);
 
   await refresh.click();
@@ -521,4 +519,51 @@ test("decision choices stay under the pointer and leave room to ask Comma", asyn
   expect(await top()).toBeCloseTo(before, 0);
   const ask = page.locator('input[data-testid^="fp-ask-"]');
   expect((await ask.boundingBox())!.width).toBeGreaterThan(140);
+});
+
+test("the deck widens Home's left side to read it, and gives the width back", async ({
+  page,
+}) => {
+  await app.stub().call("setRecommendations", { name: "rejected-refresh" });
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await app.open(page);
+  const side = page.getByTestId("home-sidebar");
+  const width = async () => (await side.boundingBox())!.width;
+  await expect(page.getByTestId("fp-greeting-subtitle")).toBeEnabled();
+  await stepUntilAnimationsFinish();
+  const own = await width();
+  expect(own).toBeLessThan(416);
+
+  await page.getByTestId("fp-greeting-subtitle").click();
+  await expect(page.getByRole("region", { name: "6 items to decide" })).toBeVisible();
+  await eventually(width, (value) => expect(value).toBeCloseTo(416, 0));
+
+  await page.getByTestId("home-space-back").click();
+  await expect(page.getByTestId("fp-deck-sheet")).toHaveCount(0);
+  await eventually(width, (value) => expect(value).toBeCloseTo(own, 0));
+});
+
+const middle = async (thing: Locator) => {
+  const { height, y } = (await thing.boundingBox())!;
+  return y + height / 2;
+};
+
+test("Home's Spaces and what adds to it optically bottom-align with the account 11px above the window's edge", async ({
+  page,
+}) => {
+  await app.stub().call("setRecommendations", { name: "empty" });
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await app.open(page);
+  await expect(page.getByTestId("home-space-add")).toBeVisible();
+  await stepUntilAnimationsFinish();
+  const account = await middle(
+    page.getByRole("button", { name: "Account", exact: true })
+  );
+  const dot = await middle(page.getByTestId("home-space-dot"));
+  const add = await middle(page.getByTestId("home-space-add"));
+  // 24px rail avatar bottom and 16px space icon's 14px optical glyph bottom both sit 11px above the window edge.
+  expect(dot).toBe(account + 5);
+  expect(add).toBe(account + 5);
+  expect(840 - (account + 12)).toBe(11);
+  expect(840 - (dot + 7)).toBe(11);
 });

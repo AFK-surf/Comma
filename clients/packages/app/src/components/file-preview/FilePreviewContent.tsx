@@ -443,23 +443,35 @@ function MediaPreview({
   sourceKey?: string | undefined;
   url: string;
 }) {
-  if (kind === "audio")
-    return (
-      <ChatPanelAudio
-        className="w-full"
-        src={url}
-        {...(sourceKey ? { sourceKey } : {})}
-      />
-    );
+  const messages = useCommaMessages();
+  const [failedUrl, setFailedUrl] = useState<string>();
+  // A renewed URL is tried again.
+  if (failedUrl === url) return <p role="alert">{messages.file_preview_failed()}</p>;
   return (
-    <ChatPanelVideo
-      className="w-full max-w-full"
-      crossOrigin={crossOrigin ? "anonymous" : undefined}
-      {...(sourceKey ? { sourceKey } : {})}
-      src={url}
-      poster=""
-      alt={fileName}
-      previewTitle={fileName}
-    />
+    <div
+      className="contents"
+      onErrorCapture={(event) => {
+        if (event.target instanceof HTMLMediaElement) setFailedUrl(url);
+      }}
+    >
+      {kind === "audio" ? (
+        <ChatPanelAudio
+          className="w-full"
+          label={fileName}
+          src={url}
+          {...(sourceKey ? { sourceKey } : {})}
+        />
+      ) : (
+        <ChatPanelVideo
+          className="w-full max-w-full"
+          crossOrigin={crossOrigin ? "anonymous" : undefined}
+          {...(sourceKey ? { sourceKey } : {})}
+          src={url}
+          poster=""
+          alt={fileName}
+          previewTitle={fileName}
+        />
+      )}
+    </div>
   );
 }

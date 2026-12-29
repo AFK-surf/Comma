@@ -512,13 +512,30 @@ defmodule BillingCore.TeamWorkspacePools do
     balance
   end
 
+  @doc """
+  Reconciles the pool windows whose credits a payment refund or dispute counted
+  while the media job of `held` still held some of them. The caller has released
+  the holds and owns the pool's account lock.
+  """
+  def reconcile_released_holds!(_repo, %{reconcile_grant_ids: []}), do: :ok
+
+  def reconcile_released_holds!(repo, held) do
+    SystemsRuntime.fetch_env!(:billing_core, :pool_release_callback).reconcile_released_holds!(
+      repo,
+      held.payer_id,
+      held.reconcile_grant_ids,
+      "media_job:" <> held.job_id,
+      held.now
+    )
+  end
+
   @doc false
   def pool_balance_at(repo, sql, pool_id, at) do
     [[balance]] =
       sql.query!(
         repo,
         """
-        SELECT COALESCE(SUM(GREATEST(remaining_credits, 0)), 0)::bigint
+        SELECT COALESCE(SUM(GREATEST(remaining_credits - held_credits, 0)), 0)::bigint
         FROM credit_grants
         WHERE billing_account_id = $1
           AND status = 'active'

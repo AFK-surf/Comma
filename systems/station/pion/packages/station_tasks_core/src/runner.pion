@@ -1,0 +1,267 @@
+import "sql_db"
+import "base_codec"
+
+/// Active slot metadata for a Task thread (`task_session_slots`).
+pub struct TaskSlotInfo {
+  pub slot : String
+  pub session : String
+  pub is_primary : Bool
+}
+
+/// Send only immutable launch data out of the DB actor. Never pass a cursor,
+/// TaskDb, or the mutable delivery batch across a thread boundary.
+pub struct TaskLaunch {
+  pub session : String
+  pub peer : String
+  pub task : String
+  pub generation : Int64
+  pub address : String
+  pub runtime : String
+  pub model : Option[String]
+  pub effort : Option[String]
+  pub workspace : String
+  pub cwd : String
+  pub profile : String
+  pub resume : Option[String]
+  pub prompt : String
+  pub through : Int64
+  pub slots : ImmArray[TaskSlotInfo]
+}
+
+/// Escape XML/HTML attribute values (`&`, `"`, `<`, `>`), aligned with Node `instructions.ts`.
+pub fn escape_message_attr(value : String) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < value.length() {
+    let cu = value.code_unit_at(i)
+    if cu == 38 {
+      sb.write_string("&amp;")
+    } else if cu == 34 {
+      sb.write_string("&quot;")
+    } else if cu == 60 {
+      sb.write_string("&lt;")
+    } else if cu == 62 {
+      sb.write_string("&gt;")
+    } else {
+      sb.write_string(value.slice(i, i + 1))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// Format a single inbound message into the Node-compatible `<message ...>` envelope.
+pub fn format_message_envelope(
+  via : String,
+  connect : String,
+  thread : String,
+  from : String,
+  ts : String,
+  text : String,
+  is_bot : Bool = false,
+) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("<message via=\"")
+  sb.write_string(escape_message_attr(via))
+  sb.write_string("\" connect=\"")
+  sb.write_string(escape_message_attr(connect))
+  sb.write_string("\" thread=\"")
+  sb.write_string(escape_message_attr(thread))
+  sb.write_string("\" from=\"")
+  sb.write_string(escape_message_attr(from))
+  sb.write_string("\"")
+  if is_bot {
+    sb.write_string(" bot")
+  }
+  sb.write_string(" ts=\"")
+  sb.write_string(escape_message_attr(ts))
+  sb.write_string("\">\n")
+  sb.write_string(text)
+  sb.write_string("\n</message>")
+  sb.to_string()
+}
+
+fn format_launch_prompt(
+  db : sql_db::Db,
+  thread_id : Int64,
+  via : String,
+  connect : String,
+  address : String,
+  messages : Array[PendingDelivery],
+) -> String {
+  let meta : Map[Int64, (String, String)] = Map::new()
+  if messages.length() > 0 {
+    let mut min_n = messages[0].seq
+    let mut max_n = messages[0].seq
+    for m in messages {
+      if m.seq < min_n { min_n = m.seq }
+      if m.seq > max_n { max_n = m.seq }
+    }
+    let _ = db.each_row_args(
+      "SELECT n, IFNULL(ts, ''), IFNULL(author_kind, 'person') FROM entries WHERE thread = ? AND n >= ? AND n <= ?",
+      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(min_n), sql_db::SqlArg::I64(max_n)],
+      fn(c : sql_db::RowCursor) {
+        meta.set(c.raw_i64(0), (c.str(1), c.str(2)))
+      },
+    )
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<messages.length() {
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    let delivery = messages[i]
+    let (entry_ts, author_kind) = match meta.get(delivery.seq) {
+      Some(pair) => pair
+      None => ("", "person")
+    }
+    let ts = if entry_ts != "" {
+      entry_ts
+    } else {
+      match delivery.host_seq {
+        Some(hs) => hs.to_string() + ".000000"
+        None => delivery.seq.to_string() + ".000000"
+      }
+    }
+    let is_bot = author_kind == "agent" || author_kind == "ember"
+    let from = if delivery.author != "" {
+      delivery.author
+    } else if author_kind == "agent" {
+      "another agent"
+    } else if author_kind == "ember" {
+      "ember"
+    } else {
+      ""
+    }
+    sb.write_string(format_message_envelope(via, connect, address, from, ts, delivery.text, is_bot = is_bot))
+  }
+  sb.to_string()
+}
+
+fn load_active_task_slots(db : sql_db::Db, thread_id : Int64) -> ImmArray[TaskSlotInfo] {
+  let out : Array[TaskSlotInfo] = []
+  let _ = db.each_row_args(
+    "SELECT ts.slot, ts.session, ts.is_primary FROM task_session_slots ts JOIN thread_sessions m ON m.thread = ts.thread AND m.session = ts.session LEFT JOIN pion_turn_sessions ps ON ps.session_key = ts.session WHERE ts.thread = ? AND IFNULL(ps.state, 'idle') != 'stopped' ORDER BY ts.is_primary DESC, ts.slot ASC",
+    [sql_db::SqlArg::I64(thread_id)],
+    fn(c : sql_db::RowCursor) {
+      out.push(TaskSlotInfo::{ slot: c.str(0), session: c.str(1), is_primary: c.is_one(2) })
+    },
+  )
+  out.to_imm()
+}
+
+pub fn TaskEngine::launch_data(self : TaskEngine, b : BegunTurn) -> Result[TaskLaunch, String] {
+  let req = b.req
+  let mut result : Option[TaskLaunch] = None
+  let mut thread_id = 0L
+  // Include exactly this generation's prompt in lastDeliveredSeq. New puts
+  // arriving during the turn must remain unacknowledged.
+  // Local ember pages (`req.peer == ""`) match `t.surface = 'ember'` and track
+  // `through` by `d.n`; remote tasks (`req.peer != ""`) keep exact `tasks_elsewhere` semantics.
+  let query_res = if req.peer == "" {
+    self.db.db().each_row_args(
+      "SELECT t.channel,t.thread_ts,s.runtime,s.model,s.effort,COALESCE(s.cwd,s.workspace),s.profile,s.runtime_session_id,COALESCE(MAX(d.n),0),s.workspace,t.id FROM sessions s JOIN deliveries d ON d.session=s.key JOIN threads t ON t.id=d.thread LEFT JOIN pion_turn_delivery_meta m ON m.session_key=s.key AND m.thread=d.thread AND m.n=d.n WHERE s.key=? AND t.surface='ember' AND (t.channel || '/' || t.thread_ts)=? AND (d.delivered_at IS NOT NULL OR m.in_flight_gen=?) GROUP BY t.id",
+      [sql_db::SqlArg::Str(req.session_key), sql_db::SqlArg::Str(req.task), sql_db::SqlArg::I64(req.generation)],
+      fn(c : sql_db::RowCursor) {
+        let empty_slots : Array[TaskSlotInfo] = []
+        let addr = c.str(0) + "/" + c.str(1)
+        thread_id = c.raw_i64(10)
+        result = Some(TaskLaunch::{ session: req.session_key, peer: req.peer, task: req.task, generation: req.generation, address: addr, runtime: c.str(2), model: c.opt_str(3), effort: c.opt_str(4), workspace: c.str(9), cwd: c.str(5), profile: c.str(6), resume: c.opt_str(7), prompt: "", through: c.raw_i64(8), slots: empty_slots.to_imm() })
+      },
+    )
+  } else {
+    self.db.db().each_row_args(
+      "SELECT t.channel,t.thread_ts,s.runtime,s.model,s.effort,COALESCE(s.cwd,s.workspace),s.profile,s.runtime_session_id,COALESCE(MAX(CAST(e.ts AS INTEGER)),0),s.workspace,t.id FROM sessions s JOIN deliveries d ON d.session=s.key JOIN threads t ON t.id=d.thread JOIN tasks_elsewhere te ON te.thread=t.id JOIN entries e ON e.thread=d.thread AND e.n=d.n LEFT JOIN pion_turn_delivery_meta m ON m.session_key=s.key AND m.thread=d.thread AND m.n=d.n WHERE s.key=? AND te.station=? AND te.task=? AND (d.delivered_at IS NOT NULL OR m.in_flight_gen=?) GROUP BY t.id",
+      [sql_db::SqlArg::Str(req.session_key), sql_db::SqlArg::Str(req.peer), sql_db::SqlArg::Str(req.task), sql_db::SqlArg::I64(req.generation)],
+      fn(c : sql_db::RowCursor) {
+        let empty_slots : Array[TaskSlotInfo] = []
+        let addr = c.str(0) + "/" + c.str(1)
+        thread_id = c.raw_i64(10)
+        result = Some(TaskLaunch::{ session: req.session_key, peer: req.peer, task: req.task, generation: req.generation, address: addr, runtime: c.str(2), model: c.opt_str(3), effort: c.opt_str(4), workspace: c.str(9), cwd: c.str(5), profile: c.str(6), resume: c.opt_str(7), prompt: "", through: c.raw_i64(8), slots: empty_slots.to_imm() })
+      },
+    )
+  }
+  match query_res {
+    Err(e) => Err(e.message)
+    Ok(_) => match result {
+      Some(v) => {
+        let via = if req.peer == "" { "web" } else { "task" }
+        let connect = if req.peer == "" { "ember" } else { "task" }
+        let prompt = format_launch_prompt(self.db.db(), thread_id, via, connect, v.address, req.messages)
+        let slots = load_active_task_slots(self.db.db(), thread_id)
+        Ok(TaskLaunch::{ ..v, prompt, slots })
+      }
+      None => Err("task binding disappeared")
+    }
+  }
+}
+
+pub fn TaskEngine::record_tool(
+  self : TaskEngine,
+  b : BegunTurn,
+  args : base_codec::Json,
+  seq : Option[Int64],
+  through : Int64,
+  is_post : Bool = false,
+) -> Result[Option[String], String] {
+  let req = b.req
+  if !self.hub.is_turn_active(req.session_key, req.generation) { return Err("stale turn") }
+  let kind = jget_trimmed_str(args, "kind")
+  let text = jget_trimmed_str(args, "text")
+  let ms = jget_str_array(args, "milestones").unwrap_or([])
+  let mut written_ts : Option[String] = match seq {
+    Some(n) => Some(n.to_string() + ".000000")
+    None => None
+  }
+  let should_commit = seq is Some(_) || (is_post && req.peer == "")
+  if should_commit {
+    let ans = if (text == "" && base_codec::json_get(args, "attachments") is None) || base_codec::json_get(args, "cannot_start") is Some(_) {
+      None
+    } else {
+      Some(through)
+    }
+    let (_, committed_ts) = self.commit_assistant_reply(
+      req,
+      text,
+      if kind == "" { None } else { Some(kind) },
+      ms,
+      remote_seq = seq,
+      attachments = match base_codec::json_get(args, "attachments") { Some(a) => Some(base_codec::json_stringify(a)); None => None },
+      answered = ans,
+    )?
+    written_ts = Some(committed_ts)
+  }
+  if kind == "" { return Ok(written_ts) }
+  match jget_str(args, "about") {
+    Some(ts) => {
+      let found = if req.peer == "" {
+        task_row_exists(
+          self.db.db(),
+          "SELECT 1 FROM entries e JOIN threads th ON th.id=e.thread LEFT JOIN pion_turn_entry_meta m ON m.thread=e.thread AND m.n=e.n WHERE th.surface='ember' AND (th.channel || '/' || th.thread_ts)=? AND e.ts=? AND e.author_kind='agent' AND (e.author=? OR m.author_session=?) AND length(trim(e.text))>0",
+          [sql_db::SqlArg::Str(req.task), sql_db::SqlArg::Str(ts), sql_db::SqlArg::Str(req.session_key), sql_db::SqlArg::Str(req.session_key)],
+        )
+      } else {
+        task_row_exists(
+          self.db.db(),
+          "SELECT 1 FROM entries e JOIN tasks_elsewhere t ON t.thread=e.thread LEFT JOIN pion_turn_entry_meta m ON m.thread=e.thread AND m.n=e.n WHERE t.station=? AND t.task=? AND e.ts=? AND e.author_kind='agent' AND (e.author=? OR m.author_session=?) AND length(trim(e.text))>0",
+          [sql_db::SqlArg::Str(req.peer), sql_db::SqlArg::Str(req.task), sql_db::SqlArg::Str(ts), sql_db::SqlArg::Str(req.session_key), sql_db::SqlArg::Str(req.session_key)],
+        )
+      }
+      if !(found is Ok(true)) { return Err("about must identify your question in this conversation") }
+    }
+    None => ()
+  }
+  let need = jget_str(args, if kind == "all_done" { "done" } else { "need" })
+  match self.db.db().run_args("UPDATE turns SET declared=?,need=?,wait_for=?,wait_seconds=? WHERE id=? AND session_key=? AND ended_at IS NULL", [sql_db::SqlArg::Str(kind), sql_opt_str(need), sql_opt_str(jget_str(args, "for")), sql_opt_i64(jget_int64(args, "seconds")), sql_db::SqlArg::Str(b.turn_token), sql_db::SqlArg::Str(req.session_key)]) {
+    Err(e) => Err(e.message)
+    Ok(_) => Ok(written_ts)
+  }
+}
+
+pub fn TaskEngine::started_agent(self : TaskEngine, b : BegunTurn, resume : Option[String]) -> Result[Unit, String] {
+  self.hub.mark_turn_started(b.req.session_key, b.req.generation)?
+  match self.db.db().run_args("UPDATE sessions SET runtime_session_id=COALESCE(?,runtime_session_id) WHERE key=?", [sql_opt_str(resume), sql_db::SqlArg::Str(b.req.session_key)]) {
+    Err(e) => Err(e.message)
+    Ok(_) => Ok(())
+  }
+}

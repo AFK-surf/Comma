@@ -856,7 +856,7 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthController do
   def create_from_invite(conn, params) do
     signup = params["signup"] || params
 
-    with {:ok, %{user: user}} <-
+    with {:ok, %{user: user, org: org}} <-
            OrgCreationInvites.redeem_invite_code(signup["invite_code"], signup,
              audit: true,
              request_id: request_id(conn)
@@ -865,7 +865,7 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthController do
       conn
       |> DashAuth.put_token_in_session(token)
       |> put_flash(:info, Gettext.gettext(BridgeForTeamsWeb.Gettext, "Organization created."))
-      |> redirect(to: "/")
+      |> redirect(to: "/onboarding/team?" <> URI.encode_query(%{"org" => org.slug}))
     else
       _ ->
         conn

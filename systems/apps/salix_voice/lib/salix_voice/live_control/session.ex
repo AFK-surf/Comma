@@ -9,7 +9,7 @@ defmodule SalixVoice.LiveControl.Session do
   @fatal ~w(user_takeover lease_lost screen_locked outcome_unknown)
   @errors @fatal ++
             ~w(secure_input permission_denied capture_failed unsupported_action transport_error invalid_frame bounds model_unavailable)
-  @reasons @errors ++ ~w(stale_target geom_changed duplicate_action_id wait_timeout)
+  @reasons @errors ++ ~w(stale_target geom_changed duplicate_action_id wait_timeout cancelled)
   @raw_reasons @reasons ++
                  ~w(step_failed command_failed command_timeout max_steps too_many_rejections handoff_in_progress unsupported_platform invalid_action model_response)
   @handoff_reasons ~w(complex multi_file history background approval unsafe)
@@ -35,6 +35,7 @@ defmodule SalixVoice.LiveControl.Session do
       worker: nil,
       timer: nil,
       acting: false,
+      acting_action_id: nil,
       pending: nil,
       cancel_current: false,
       deferred_idle: [],
@@ -75,6 +76,7 @@ defmodule SalixVoice.LiveControl.Session do
   def handle_cast({:cancel_command, nil}, %{timer: nil} = s), do: {:noreply, clear_prefetch(s)}
 
   def handle_cast({:cancel_command, nil}, %{acting: true} = s) do
+    maybe_cancel_act(s)
     deferred = if s.pending, do: [s.pending.id | s.deferred_idle], else: s.deferred_idle
     {:noreply, %{s | pending: nil, cancel_current: true, deferred_idle: deferred}}
   end
@@ -84,8 +86,10 @@ defmodule SalixVoice.LiveControl.Session do
   def handle_cast({:cancel_command, id}, %{pending: %{id: id}} = s),
     do: {:noreply, %{s | pending: nil, deferred_idle: [id | s.deferred_idle]}}
 
-  def handle_cast({:cancel_command, id}, %{timer: t, id: id, acting: true} = s) when t != nil,
-    do: {:noreply, %{s | cancel_current: true}}
+  def handle_cast({:cancel_command, id}, %{timer: t, id: id, acting: true} = s) when t != nil do
+    maybe_cancel_act(s)
+    {:noreply, %{s | cancel_current: true}}
+  end
 
   def handle_cast({:cancel_command, id}, %{timer: t, id: id} = s) when t != nil,
     do: finish(s, nil, false, nil, nil, s.id)
@@ -154,12 +158,15 @@ defmodule SalixVoice.LiveControl.Session do
 
   # From admission through the receipt only the latest intent can change.
   defp intent(request, %{acting: true, pending: %{id: old_id}} = s) when old_id != request.id do
+    maybe_cancel_act(s)
     deferred = [old_id | s.deferred_idle]
     {:noreply, %{s | pending: request, cancel_current: true, deferred_idle: deferred}}
   end
 
-  defp intent(request, %{acting: true} = s),
-    do: {:noreply, %{s | pending: request, cancel_current: true}}
+  defp intent(request, %{acting: true} = s) do
+    maybe_cancel_act(s)
+    {:noreply, %{s | pending: request, cancel_current: true}}
+  end
 
   defp intent(cmd, s) do
     if s.timer != nil and is_binary(s[:id]) and s.id != cmd.id, do: emit_idle(s, s.id)
@@ -181,16 +188,27 @@ defmodule SalixVoice.LiveControl.Session do
 
   @impl true
   def handle_call(
-        {pid, :begin_act, deadline},
+        {pid, :begin_act, deadline, action_id},
         {pid, _},
         %{worker: pid, acting: false, pending: nil} = s
       ) do
-    if expired?(deadline), do: {:reply, :expired, s}, else: {:reply, :ok, %{s | acting: true}}
+    if expired?(deadline),
+      do: {:reply, :expired, s},
+      else: {:reply, {:ok, action_id}, %{s | acting: true, acting_action_id: action_id}}
   end
 
   def handle_call({pid, :end_act, barrier}, {pid, _}, %{worker: pid, acting: true} = s) do
     for id <- Enum.reverse(s.deferred_idle), do: emit_idle(s, id)
-    next = %{s | acting: false, pending: nil, cancel_current: false, deferred_idle: []}
+
+    next = %{
+      s
+      | acting: false,
+        acting_action_id: nil,
+        pending: nil,
+        cancel_current: false,
+        deferred_idle: []
+    }
+
     next = %{next | worker: nil, barrier: barrier}
 
     cond do
@@ -466,6 +484,22 @@ defmodule SalixVoice.LiveControl.Session do
     Logger.warning("live_control.error session_id=#{s.session_id} code=#{c} raw_reason=#{raw}")
   end
 
+  defp maybe_cancel_act(%{
+         cancel_current: false,
+         acting_action_id: action_id,
+         target: target,
+         device: device
+       })
+       when is_binary(action_id) and action_id != "" and target != nil do
+    if function_exported?(device, :cancel_act, 2) do
+      Proc.spawn(fn -> attempt(fn -> device.cancel_act(target, %{action_id: action_id}) end) end)
+    end
+
+    :ok
+  end
+
+  defp maybe_cancel_act(_), do: :ok
+
   defp lost(s, r, raw \\ nil) do
     c = code(r)
     log_error(s, c, raw || r)
@@ -475,7 +509,15 @@ defmodule SalixVoice.LiveControl.Session do
       c -> push(s, P.error(c))
     end
 
-    {:stop, :normal, %{s | acting: false, pending: nil, cancel_current: false, deferred_idle: []}}
+    {:stop, :normal,
+     %{
+       s
+       | acting: false,
+         acting_action_id: nil,
+         pending: nil,
+         cancel_current: false,
+         deferred_idle: []
+     }}
   end
 
   defp interrupted(%{acting: true} = s, reason), do: lost(s, "outcome_unknown", reason)
@@ -508,7 +550,15 @@ defmodule SalixVoice.LiveControl.Session do
     idle = if warm && is_nil(code), do: SystemsClock.start_timer(200, Proc.self(), :idle_prefetch)
     recent = record_cmd(s.recent_commands, code || (warm && "done"), hist)
 
-    s = %{clear_prefetch(s) | worker: nil, timer: nil, acting: false, pending: nil}
+    s = %{
+      clear_prefetch(s)
+      | worker: nil,
+        timer: nil,
+        acting: false,
+        acting_action_id: nil,
+        pending: nil
+    }
+
     s = %{s | cancel_current: false, deferred_idle: [], idle_prefetch: idle}
     {:noreply, %{s | recent_commands: recent}}
   end
@@ -931,6 +981,10 @@ defmodule SalixVoice.LiveControl.Session do
           sticky = ctx[:fallback] == true or meta[:sticky_fallback] == true
           next(Map.put(ctx, :fallback, sticky), a, f, timing, opts)
 
+        {:ok, action_id} ->
+          sticky = ctx[:fallback] == true or meta[:sticky_fallback] == true
+          next(Map.put(ctx, :fallback, sticky), a, f, timing, opts, action_id)
+
         :abort ->
           :abort
       end
@@ -960,8 +1014,10 @@ defmodule SalixVoice.LiveControl.Session do
   defp admit(_s, %{"type" => "wait", "ms" => _}, deadline),
     do: if(expired?(deadline), do: :expired, else: :ok)
 
-  defp admit(s, _, deadline),
-    do: Server.call(s.owner, {Proc.self(), :begin_act, deadline}, :infinity)
+  defp admit(s, _, deadline) do
+    action_id = Proc.uuid()
+    Server.call(s.owner, {Proc.self(), :begin_act, deadline, action_id}, :infinity)
+  end
 
   defp next(s, %{"type" => "done", "say" => say} = a, _, timing, _) do
     step(s, a, timing, nil, nil)
@@ -1006,9 +1062,9 @@ defmodule SalixVoice.LiveControl.Session do
     end
   end
 
-  defp next(s, a, f, timing, opts) do
+  defp next(s, a, f, timing, opts, action_id) do
     status(s, "acting", s.step)
-    id = Proc.uuid()
+    id = action_id || Proc.uuid()
     terminal = a["done"] == true
     say = a["say"]
     device_action = Map.drop(a, ~w(done say))

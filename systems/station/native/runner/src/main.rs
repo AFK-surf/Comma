@@ -20,6 +20,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 
+#[cfg(feature = "code-act-qjs")]
+mod code_act;
 mod lan_script;
 
 #[cfg_attr(unix, path = "sys/unix.rs")]
@@ -36,6 +38,12 @@ enum Signal {
     Int,
 }
 
+#[cfg(feature = "code-act-qjs")]
+const USAGE: &str = "usage: comma-runner --dir <run/runners> --id <id> [--cwd <dir>] -- <program> <args…>
+       comma-runner --lan-script
+       comma-runner --code-act
+       (Windows) comma-runner --job -- <program> <args…>";
+#[cfg(not(feature = "code-act-qjs"))]
 const USAGE: &str = "usage: comma-runner --dir <run/runners> --id <id> [--cwd <dir>] -- <program> <args…>
        comma-runner --lan-script
        (Windows) comma-runner --job -- <program> <args…>";
@@ -120,6 +128,16 @@ fn main() {
     // A LAN script for the station's lan_script (lan_script.rs), over stdin and stdout.
     if raw.first().map(String::as_str) == Some("--lan-script") {
         std::process::exit(lan_script::serve());
+    }
+    // An isolated Code-Act script (code_act.rs, QuickJS-NG), over stdin and stdout.
+    if raw.first().map(String::as_str) == Some("--code-act") {
+        #[cfg(feature = "code-act-qjs")]
+        std::process::exit(code_act::serve());
+        #[cfg(not(feature = "code-act-qjs"))]
+        {
+            eprintln!("comma-runner: --code-act is disabled in this build (rebuild with --features code-act-qjs)");
+            std::process::exit(2);
+        }
     }
     // Windows only: a job's process group (see sys::run_job).
     #[cfg(windows)]

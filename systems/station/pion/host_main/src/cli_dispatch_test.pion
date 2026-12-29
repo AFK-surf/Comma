@@ -1,0 +1,143 @@
+// Unit tests for `host_main` CLI wiring (`HOST_VERSION_LINE`, `needs_stdin`, `read_bounded_chunks`, `collect_env`, and command routing).
+
+import "fs"
+import "os"
+import "station_cli"
+
+test "host_main cli wiring: version line advertises all 7 commands"(w : World) {
+  let _ = w
+  assert(
+    HOST_VERSION_LINE == "comma-station-pion 0.1.0 roles:full commands:run,enroll,status,id,channel,comma-client,computer-use",
+    "HOST_VERSION_LINE mismatch: " + HOST_VERSION_LINE,
+  )
+}
+
+test "host_main cli wiring: needs_stdin only for comma-client run with dash"(w : World) {
+  let _ = w
+  // True cases: comma-client run reading script from stdin
+  assert(station_cli::needs_stdin(["comma-client", "run", "-"]), "comma-client run -")
+  assert(station_cli::needs_stdin(["comma-client", "run", "--timeout", "5000", "-"]), "timeout before dash")
+  assert(station_cli::needs_stdin(["comma-client", "run", "-", "--timeout", "5000"]), "timeout after dash")
+  assert(station_cli::needs_stdin(["--data", "/tmp/x", "comma-client", "run", "-"]), "leading --data before comma-client run -")
+
+  // False cases: must never block reading stdin
+  assert(!station_cli::needs_stdin(["comma-client", "run", "--code", "return 1"]), "--code")
+  assert(!station_cli::needs_stdin(["comma-client", "run", "-e", "return 1", "-"]), "-e overrides dash")
+  assert(!station_cli::needs_stdin(["comma-client", "run", "script.js"]), "file arg")
+  assert(!station_cli::needs_stdin(["comma-client", "run", "--timeout", "bad", "-"]), "invalid timeout")
+  assert(!station_cli::needs_stdin(["comma-client", "run", "--bogus", "-"]), "unknown flag")
+  assert(!station_cli::needs_stdin(["comma-client", "run"]), "missing script arg")
+  assert(!station_cli::needs_stdin(["comma-client", "modules"]), "modules")
+  assert(!station_cli::needs_stdin(["comma-client", "tools"]), "tools")
+  assert(!station_cli::needs_stdin(["comma-client", "describe", "mod"]), "describe")
+  assert(!station_cli::needs_stdin(["comma-client", "call", "mod", "api"]), "call")
+  assert(!station_cli::needs_stdin(["comma-client", "exec", "--credential", "gh/a=T", "--", "echo", "hi"]), "exec")
+  assert(!station_cli::needs_stdin(["comma-client", "--help"]), "help")
+  assert(!station_cli::needs_stdin(["comma-client"]), "bare comma-client")
+  assert(!station_cli::needs_stdin(["id", "--json"]), "id")
+  assert(!station_cli::needs_stdin(["--data", "/tmp/x", "id", "--json"]), "leading --data id")
+  assert(!station_cli::needs_stdin(["status", "--json"]), "status")
+  assert(!station_cli::needs_stdin(["enroll", "https://c.test", "tok"]), "enroll")
+  assert(!station_cli::needs_stdin(["channel", "staging", "--json"]), "channel")
+  assert(!station_cli::needs_stdin(["computer-use"]), "computer-use")
+  assert(!station_cli::needs_stdin(["run", "--app", "/a", "--data", "/d"]), "run")
+  assert(!station_cli::needs_stdin(["bogus-cmd"]), "bogus")
+  assert(!station_cli::needs_stdin([]), "empty")
+}
+
+test "host_main cli wiring: read_bounded_chunks propagates read errors instead of treating them as EOF"(w : World) {
+  let _ = w
+  // Multi-chunk normal EOF succeeds.
+  let mut step_ok = 0
+  let ok_res = read_bounded_chunks(
+    fn(_want : Int) -> Result[Option[Bytes], String] {
+      step_ok = step_ok + 1
+      if step_ok == 1 {
+        Ok(Some("return 1".to_bytes()))
+      } else if step_ok == 2 {
+        Ok(Some(" + 2;".to_bytes()))
+      } else {
+        Ok(None)
+      }
+    },
+    1024,
+  )
+  match ok_res {
+    Ok(text) => assert(text == "return 1 + 2;", "expected full text, got: " + text)
+    Err(e) => panic("unexpected error: " + e)
+  }
+
+  // Partial read followed by read error (e.g. EAGAIN) must return Err, never truncated Ok.
+  let mut step_err = 0
+  let err_res = read_bounded_chunks(
+    fn(_want : Int) -> Result[Option[Bytes], String] {
+      step_err = step_err + 1
+      if step_err == 1 {
+        Ok(Some("return 1".to_bytes()))
+      } else {
+        Err("resource temporarily unavailable")
+      }
+    },
+    1024,
+  )
+  match err_res {
+    Ok(text) => panic("expected Err on stdin read failure, got Ok: " + text)
+    Err(msg) => assert(
+      msg.contains("failed to read stdin:") && msg.contains("resource temporarily unavailable"),
+      "unexpected error message: " + msg,
+    )
+  }
+
+  // Respects max_bytes bound cleanly.
+  let bounded = read_bounded_chunks(
+    fn(want : Int) -> Result[Option[Bytes], String] {
+      assert(want == 4, "expected remaining bound 4, got " + want.to_string())
+      Ok(Some("abcd".to_bytes()))
+    },
+    4,
+  )
+  match bounded {
+    Ok(text) => assert(text == "abcd", "expected bounded text abcd, got: " + text)
+    Err(e) => panic("unexpected error: " + e)
+  }
+}
+
+test "host_main cli wiring: collect_env preserves exact key-value pairs"(w : World) {
+  let key = "COMMA_HOST_MAIN_CLI_TEST_ENV"
+  let expected = "val-with=equals:and/slashes"
+  let _ = os::env_set(w, key, expected)
+  let env = collect_env(w)
+  let _ = os::env_unset(w, key)
+  match env.get(key) {
+    Some(got) => assert(got == expected, "env value mismatch: " + got)
+    None => panic("expected collect_env to preserve " + key)
+  }
+}
+
+test "host_main cli wiring: find_command and dispatch_cli handle leading --data and id/status/channel"(w : World) {
+  let dir = match fs::create_temp_dir(w, fs::temp_dir(w), "host-main-cli-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let env : Map[String, String] = Map::new()
+
+  let leading = ["--data", dir, "id", "--json"]
+  match station_cli::find_command(leading) {
+    Some((cmd, idx)) => assert(cmd == "id" && idx == 2 && station_cli::is_cli_command(cmd), "leading --data id")
+    None => panic("expected id")
+  }
+  let r1 = station_cli::dispatch_cli(w, leading, env, "")
+  assert(r1.exit_code == 0, "id failed: " + r1.stderr)
+  assert(r1.stdout.ends_with("\n") && !r1.stdout.ends_with("\n\n"), "id json single trailing nl")
+
+  let r2 = station_cli::dispatch_cli(w, ["id", "--data", dir, "--json"], env, "")
+  assert(r2.exit_code == 0 && r2.stdout == r1.stdout, "id output stable across flag order")
+
+  let r_status = station_cli::dispatch_cli(w, ["status", "--data", dir, "--json"], env, "")
+  assert(r_status.exit_code == 0 && r_status.stdout.contains("\"enrolled\":false"), "status unenrolled")
+
+  let r_chan = station_cli::dispatch_cli(w, ["channel", "--data", dir, "beta", "--json"], env, "")
+  assert(r_chan.exit_code == 0 && r_chan.stdout.contains("\"channel\":\"beta\""), "channel beta: " + r_chan.stdout + r_chan.stderr)
+
+  let _ = fs::remove_all(w, dir)
+}

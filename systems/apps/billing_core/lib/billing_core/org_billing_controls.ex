@@ -23,16 +23,27 @@ defmodule BillingCore.OrgBillingControls do
   @doc false
   def repo, do: SystemsRuntime.get_env(:billing_core, :repo, BillingCore.Repo)
 
-  def get(org_id) do
-    case SQL.query!(
-           repo(),
-           """
-           SELECT daily_spend_cap_credits, monthly_spend_cap_credits, alert_thresholds_pct,
-                  alert_channels, alert_targets
-           FROM team_workspace_pools WHERE org_id = $1
-           """,
-           [org_id]
-         ).rows do
+  def get(org_id, opts \\ []) when is_list(opts) do
+    query_opts =
+      case Keyword.get(opts, :timeout) do
+        t when is_integer(t) and t > 0 -> [timeout: t]
+        _ -> []
+      end
+
+    sql = """
+      SELECT daily_spend_cap_credits, monthly_spend_cap_credits, alert_thresholds_pct,
+             alert_channels, alert_targets
+      FROM team_workspace_pools WHERE org_id = $1
+    """
+
+    result =
+      if query_opts == [] do
+        SQL.query!(repo(), sql, [org_id])
+      else
+        SQL.query!(repo(), sql, [org_id], query_opts)
+      end
+
+    case result.rows do
       [[daily, monthly, thresholds, channels, targets]] ->
         {:ok,
          %{

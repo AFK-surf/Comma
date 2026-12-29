@@ -147,11 +147,22 @@ import CommaCore
         XCTAssertFalse(model.showStoreSection)
         XCTAssertFalse(model.showPlansSection)
         XCTAssertFalse(model.showCreditPacksSection)
+        XCTAssertTrue(model.showRestorePurchases)
+
+        harness.core.on("billing.storeRestore") { _ in ["recorded": 1] }
+        await model.restore()
+        XCTAssertEqual(model.notice, .restored(1))
+        XCTAssertFalse(model.showStoreSection)
+
+        harness.core.publish("billing", PhoneRoutineUsageFixtures.storeBilling(provider: "stripe"))
+        try await ready { model.managedElsewhere }
+        XCTAssertFalse(model.showRestorePurchases)
 
         // A redeemed code (`comma`) does not mark the matching App Store plan as current.
         harness.core.publish("billing", PhoneRoutineUsageFixtures.storeBilling(provider: "comma"))
-        try await ready { model.subscriptionPlans.count == 3 }
+        try await ready { model.subscriptionPlans.count == 3 && !model.managedElsewhere }
         XCTAssertTrue(model.showStoreSection)
+        XCTAssertTrue(model.showRestorePurchases)
         XCTAssertFalse(model.isCurrent(model.subscriptionPlans[0]))
 
         harness.core.on("billing.storePurchase") { _ in ["status": "unrecordable"] }

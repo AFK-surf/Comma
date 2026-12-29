@@ -43,6 +43,7 @@ public final class DaemonCursor {
     private var lastFrameTime: CFTimeInterval = 0
     private var activeCAGlide = false
     internal private(set) var debugPanelResizeCount = 0
+    internal private(set) var lastAppliedSharingType: NSWindow.SharingType = .readOnly
     internal var clock: () -> CFTimeInterval = { CACurrentMediaTime() }
     private var dragTrail: CursorDragTrail?
     private lazy var driver = CursorFrameDriver { [weak self] in self?.frame() }
@@ -54,6 +55,7 @@ public final class DaemonCursor {
     public var ownerToken: UUID? {
         didSet {
             guard (oldValue == nil) != (ownerToken == nil) else { return }
+            lastAppliedSharingType = overlaySharingType
             panel?.sharingType = overlaySharingType
             VirtualDesktopClickRipple.shared.updateSharingType(overlaySharingType)
         }
@@ -937,6 +939,7 @@ public final class DaemonCursor {
             backing: .buffered,
             defer: false
         )
+        lastAppliedSharingType = overlaySharingType
         newPanel.sharingType = overlaySharingType
         newPanel.isReleasedWhenClosed = false
         newPanel.hidesOnDeactivate = false

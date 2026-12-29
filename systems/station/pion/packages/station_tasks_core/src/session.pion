@@ -1,0 +1,1211 @@
+// Minimal pure-Pion SessionHub state machine backed directly by `station.db` v12 (`TaskDb`).
+//
+// Invariants:
+// - Cross-process turn ownership: both `recover_stale_turns()` and `begin_turn()`
+//   must acquire `TaskDb`'s OS-kernel exclusive `OwnerGuard`, returning `Err("owner_held")`
+//   without touching a live process's running turn.
+// - Unstarted (`starting`) vs started (`running`) separation: `begin_turn` marks a turn
+//   `starting`; `mark_started` / `post_reply` / `post_milestone` transition it to `running`.
+//   If `CannotStart` or a write-lock failure leaves a turn in `starting`, recovery restores
+//   unanswered inputs back to pending instead of deleting them as `aborted`.
+// - Capacity conservation: `max_pending` counts both queued (`in_flight_gen IS NULL`) and
+//   recoverable unstarted (`turn_phase = 'starting'`) rows.
+// - Single-DB single-tx: native v12 `sessions`, `entries`, and `deliveries` tables are the sole
+//   authoritative source of truth; `pion_turn_sessions` and `pion_turn_delivery_meta` store only
+//   Pion-specific runtime metadata updated in the same `BEGIN IMMEDIATE` transaction.
+// - Zero swallowed SQLite errors: every statement error rolls back and propagates; live
+//   tokens are never unregistered before commit succeeds.
+
+import "sql_db"
+import "base_codec"
+import "station_store"
+
+/// Input passed to a pluggable turn executor (`TurnExecutor::run`).
+pub struct TurnRequest {
+  pub session_key : String
+  pub peer : String
+  pub task : String
+  pub slot : String
+  pub generation : Int64
+  pub messages : Array[PendingDelivery]
+}
+
+/// Sink callbacks passed into `TurnExecutor::run`.
+pub struct TurnSink {
+  pub mark_started : () -> Result[Unit, String]
+  pub post_reply : (String, Option[String], Array[String]) -> Result[Int64, String]
+  pub post_milestone : (String) -> Result[Unit, String]
+  pub is_cancelled : () -> Bool
+}
+
+/// Result returned by `TurnExecutor::run`.
+pub enum TurnExecOutcome {
+  Completed(Option[DeclaredState])
+  Failed(String)
+  CannotStart(String)
+  Cancelled
+  TimedOut
+}
+
+/// Pluggable executor interface for running a session turn.
+pub struct TurnExecutor {
+  pub run : (TurnRequest, TurnSink) -> TurnExecOutcome
+  pub cancel : (String, Int64) -> Unit
+}
+
+pub fn noop_turn_executor() -> TurnExecutor {
+  TurnExecutor::{
+    run: fn(_req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_key : String, _gen : Int64) -> Unit { () },
+  }
+}
+
+/// Result of `begin_turn`, carrying the generation-fenced request and live turn token.
+pub struct BegunTurn {
+  pub req : TurnRequest
+  pub turn_token : String
+}
+
+/// SQLite-backed session state machine.
+pub struct SessionHub {
+  db : TaskDb
+  clock : () -> Int64
+  executor : TurnExecutor
+  max_pending : Int
+  owned_tokens : Array[String]
+}
+
+pub fn SessionHub::new(
+  db : TaskDb,
+  clock : () -> Int64,
+  executor : TurnExecutor,
+  max_pending : Int = DEFAULT_MAX_PENDING,
+) -> SessionHub {
+  let cap = if max_pending <= 0 { DEFAULT_MAX_PENDING } else { max_pending }
+  SessionHub::{ db, clock, executor, max_pending: cap, owned_tokens: [] }
+}
+
+pub fn SessionHub::max_pending(self : SessionHub) -> Int {
+  self.max_pending
+}
+
+fn SessionHub::track_token(self : SessionHub, token : String) -> Unit {
+  for t in self.owned_tokens {
+    if t == token {
+      return
+    }
+  }
+  self.owned_tokens.push(token)
+}
+
+fn SessionHub::untrack_token(self : SessionHub, token : String) -> Unit {
+  let kept : Array[String] = []
+  for t in self.owned_tokens {
+    if t != token {
+      kept.push(t)
+    }
+  }
+  self.owned_tokens.clear()
+  for t in kept {
+    self.owned_tokens.push(t)
+  }
+}
+
+/// Releases all live turn tokens registered by this handle (used on `close()`).
+pub fn SessionHub::release_all_tokens(self : SessionHub) -> Unit {
+  for tok in self.owned_tokens {
+    unregister_live_turn_token(tok)
+  }
+  self.owned_tokens.clear()
+}
+
+/// Releases owned tokens and ownership guard (does not close the underlying DB unless called via `TaskEngine::close`).
+pub fn SessionHub::release_ownership(self : SessionHub) -> Unit {
+  self.release_all_tokens()
+  self.db.release_ownership()
+}
+
+fn ensure_pion_turn_session_in_tx(
+  d : sql_db::Db,
+  key : String,
+  now : Int64,
+) -> Result[Option[(String, String, String, String, String, Int64, String)], String] {
+  let mut found = false
+  let mut peer = ""
+  let mut task = ""
+  let mut slot = ""
+  let mut state_s = "idle"
+  let mut phase_s = "idle"
+  let mut cur_gen = 1L
+  let mut cur_tok = ""
+  match d.each_row_args(
+    "SELECT peer, task, slot, state, turn_phase, generation, owner_token FROM pion_turn_sessions WHERE session_key = ?",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      found = true
+      peer = cur.str(0)
+      task = cur.str(1)
+      slot = cur.str(2)
+      state_s = cur.str(3)
+      phase_s = cur.str(4)
+      cur_gen = cur.raw_i64(5)
+      cur_tok = cur.opt_str(6).unwrap_or("")
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  if found {
+    return Ok(Some((peer, task, slot, state_s, phase_s, cur_gen, cur_tok)))
+  }
+  // Lazily bootstrap pion_turn_sessions for a Node-created native session/slot.
+  let mut is_primary = false
+  match d.each_row_args(
+    "SELECT te.station, te.task, ts.slot, ts.is_primary FROM task_session_slots ts JOIN thread_sessions m ON m.thread = ts.thread AND m.session = ts.session JOIN tasks_elsewhere te ON te.thread = ts.thread JOIN sessions s ON s.key = ts.session WHERE ts.session = ? LIMIT 1",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      found = true
+      peer = cur.str(0)
+      task = cur.str(1)
+      slot = cur.str(2)
+      is_primary = cur.is_one(3)
+    },
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message)
+  }
+  if !found {
+    match d.each_row_args(
+      "SELECT t.channel || '/' || t.thread_ts FROM thread_sessions m JOIN threads t ON t.id = m.thread JOIN sessions s ON s.key = m.session WHERE m.session = ? AND t.surface = 'ember' LIMIT 1",
+      [sql_db::SqlArg::Str(key)],
+      fn(cur : sql_db::RowCursor) {
+        found = true
+        peer = ""
+        task = cur.str(0)
+        slot = "lead"
+        is_primary = true
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+  }
+  if !found {
+    return Ok(None)
+  }
+  match d.run_args(
+    "INSERT OR IGNORE INTO pion_turn_sessions (session_key, peer, task, slot, is_primary, state, turn_phase, state_since_ms, generation, updated_at) VALUES (?, ?, ?, ?, ?, 'idle', 'idle', ?, 1, ?)",
+    [
+      sql_db::SqlArg::Str(key),
+      sql_db::SqlArg::Str(peer),
+      sql_db::SqlArg::Str(task),
+      sql_db::SqlArg::Str(slot),
+      sql_bool(is_primary),
+      sql_db::SqlArg::I64(now),
+      sql_db::SqlArg::I64(now),
+    ],
+  ) {
+    Ok(_) => Ok(Some((peer, task, slot, "idle", "idle", 1L, "")))
+    Err(e) => Err(e.message)
+  }
+}
+
+fn prune_orphan_delivery_meta_in_tx(d : sql_db::Db, session_key : String) -> Result[Unit, String] {
+  match d.run_args(
+    "DELETE FROM pion_turn_delivery_meta WHERE session_key = ? AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.session = pion_turn_delivery_meta.session_key AND d.thread = pion_turn_delivery_meta.thread AND d.n = pion_turn_delivery_meta.n AND d.delivered_at IS NULL)",
+    [sql_db::SqlArg::Str(session_key)],
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message)
+  }
+}
+
+fn load_pending_rows_with_keys(
+  d : sql_db::Db,
+  key : String,
+) -> Result[(Array[PendingDelivery], Array[(Int64, Int64)], Bool), String] {
+  let out : Array[PendingDelivery] = []
+  let keys : Array[(Int64, Int64)] = []
+  let mut has_auto_run = false
+  match d.each_row_args(
+    "SELECT COALESCE(te.task, t.channel || '/' || t.thread_ts), d.n, CASE WHEN te.thread IS NULL THEN NULL WHEN em.host_seq IS NOT NULL THEN em.host_seq WHEN e.ts IS NOT NULL AND CAST(e.ts AS INTEGER) > 0 THEN CAST(e.ts AS INTEGER) ELSE NULL END, e.author, IFNULL(e.text, ''), e.at, d.thread, IFNULL(m.auto_run, 1),e.attachments FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n JOIN threads t ON t.id = d.thread LEFT JOIN tasks_elsewhere te ON te.thread = d.thread LEFT JOIN pion_turn_entry_meta em ON em.thread = d.thread AND em.n = d.n LEFT JOIN pion_turn_delivery_meta m ON m.session_key = d.session AND m.thread = d.thread AND m.n = d.n WHERE d.session = ? AND d.delivered_at IS NULL AND m.in_flight_gen IS NULL AND (te.thread IS NOT NULL OR t.surface = 'ember') ORDER BY d.thread ASC, d.n ASC",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      let mut text = cur.str(4)
+      match cur.opt_str(8) {
+        Some(raw) => match base_codec::json_parse(raw) {
+          Ok(base_codec::Json::Arr(files)) => { for f in files {
+            let path = jget_trimmed_str(f,"path")
+            let mut i = path.length()
+            while i>0 && path.code_unit_at(i-1)!=47 && path.code_unit_at(i-1)!=92 { i=i-1 }
+            if i<path.length() { text=text+"\n[Attachment: uploads/"+path.slice(i,path.length())+"]" }
+          } }
+          _ => ()
+        }
+        None => ()
+      }
+      out.push(PendingDelivery::{
+        task: cur.str(0),
+        seq: cur.raw_i64(1),
+        host_seq: cur.opt_i64(2),
+        author: cur.str(3),
+        text,
+        at: cur.raw_i64(5),
+      })
+      keys.push((cur.raw_i64(6), cur.raw_i64(1)))
+      if cur.raw_i64(7) != 0L {
+        has_auto_run = true
+      }
+    },
+  ) {
+    Ok(_) => Ok((out, keys, has_auto_run))
+    Err(e) => Err(e.message)
+  }
+}
+
+fn load_pending_rows(d : sql_db::Db, key : String) -> Result[Array[PendingDelivery], String] {
+  let (rows, _, _) = load_pending_rows_with_keys(d, key)?
+  Ok(rows)
+}
+
+fn slot_answered_in_tx(d : sql_db::Db, peer : String, task : String, slot : String) -> Result[Int64, String] {
+  let mut ans = 0L
+  match d.each_row_args(
+    "SELECT ts.answered FROM task_session_slots ts JOIN tasks_elsewhere te ON te.thread = ts.thread WHERE te.station = ? AND te.task = ? AND ts.slot = ?",
+    [sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(task), sql_db::SqlArg::Str(slot)],
+    fn(cur : sql_db::RowCursor) {
+      ans = cur.raw_i64(0)
+    },
+  ) {
+    Ok(_) => Ok(ans)
+    Err(e) => Err(e.message)
+  }
+}
+
+fn mark_inflight_deliveries_done(
+  d : sql_db::Db,
+  session_key : String,
+  gen_opt : Option[Int64],
+  now : Int64,
+) -> Result[Unit, String] {
+  match gen_opt {
+    Some(g) => {
+      match d.run_args(
+        "UPDATE deliveries SET delivered_at = ? WHERE session = ? AND delivered_at IS NULL AND EXISTS (SELECT 1 FROM pion_turn_delivery_meta m WHERE m.session_key = deliveries.session AND m.thread = deliveries.thread AND m.n = deliveries.n AND m.in_flight_gen = ?)",
+        [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(session_key), sql_db::SqlArg::I64(g)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      match d.run_args(
+        "DELETE FROM pion_turn_delivery_meta WHERE session_key = ? AND in_flight_gen = ?",
+        [sql_db::SqlArg::Str(session_key), sql_db::SqlArg::I64(g)],
+      ) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e.message)
+      }
+    }
+    None => {
+      match d.run_args(
+        "UPDATE deliveries SET delivered_at = ? WHERE session = ? AND delivered_at IS NULL AND EXISTS (SELECT 1 FROM pion_turn_delivery_meta m WHERE m.session_key = deliveries.session AND m.thread = deliveries.thread AND m.n = deliveries.n AND m.in_flight_gen IS NOT NULL)",
+        [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(session_key)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      match d.run_args(
+        "DELETE FROM pion_turn_delivery_meta WHERE session_key = ? AND in_flight_gen IS NOT NULL",
+        [sql_db::SqlArg::Str(session_key)],
+      ) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e.message)
+      }
+    }
+  }
+}
+
+fn restore_unstarted_inflight(
+  d : sql_db::Db,
+  session_key : String,
+  peer : String,
+  task : String,
+  slot : String,
+  gen_opt : Option[Int64],
+  now : Int64,
+) -> Result[Unit, String] {
+  let ans = slot_answered_in_tx(d, peer, task, slot)?
+  if ans > 0L {
+    match gen_opt {
+      Some(g) =>
+      match d.run_args(
+        "UPDATE deliveries SET delivered_at = ? WHERE session = ? AND delivered_at IS NULL AND EXISTS (SELECT 1 FROM pion_turn_delivery_meta m WHERE m.session_key = deliveries.session AND m.thread = deliveries.thread AND m.n = deliveries.n AND m.in_flight_gen = ?) AND EXISTS (SELECT 1 FROM entries e WHERE e.thread = deliveries.thread AND e.n = deliveries.n AND e.ts IS NOT NULL AND e.ts GLOB '[0-9]*' AND CAST(e.ts AS INTEGER) <= ?)",
+        [
+          sql_db::SqlArg::I64(now),
+          sql_db::SqlArg::Str(session_key),
+          sql_db::SqlArg::I64(g),
+          sql_db::SqlArg::I64(ans),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+      None =>
+      match d.run_args(
+        "UPDATE deliveries SET delivered_at = ? WHERE session = ? AND delivered_at IS NULL AND EXISTS (SELECT 1 FROM pion_turn_delivery_meta m WHERE m.session_key = deliveries.session AND m.thread = deliveries.thread AND m.n = deliveries.n AND m.in_flight_gen IS NOT NULL) AND EXISTS (SELECT 1 FROM entries e WHERE e.thread = deliveries.thread AND e.n = deliveries.n AND e.ts IS NOT NULL AND e.ts GLOB '[0-9]*' AND CAST(e.ts AS INTEGER) <= ?)",
+        [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(session_key), sql_db::SqlArg::I64(ans)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+    }
+  }
+  prune_orphan_delivery_meta_in_tx(d, session_key)?
+  match gen_opt {
+    Some(g) =>
+    match d.run_args(
+      "UPDATE pion_turn_delivery_meta SET in_flight_gen = NULL WHERE session_key = ? AND in_flight_gen = ?",
+      [sql_db::SqlArg::Str(session_key), sql_db::SqlArg::I64(g)],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+    None =>
+    match d.run_args(
+      "UPDATE pion_turn_delivery_meta SET in_flight_gen = NULL WHERE session_key = ? AND in_flight_gen IS NOT NULL",
+      [sql_db::SqlArg::Str(session_key)],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+  }
+}
+
+/// Acquires OS-kernel exclusive ownership and recovers any `running` sessions left by a dead process.
+/// Returns `Err("owner_held")` if another live handle or process owns the data directory.
+/// Unstarted (`turn_phase = 'starting'`) turns restore unanswered inputs to pending;
+/// started (`turn_phase = 'running'`) turns delete in-flight inputs and record `aborted`.
+pub fn SessionHub::recover_stale_turns(self : SessionHub) -> Result[Int, String] {
+  let acquired = self.db.try_acquire_ownership()?
+  if !acquired {
+    return Err("owner_held")
+  }
+  let now = (self.clock)()
+  self.db.tx(fn(d : sql_db::Db) -> Result[Int, String] {
+    let stale : Array[(String, String, String, String, String)] = []
+    match d.each_row_args(
+      "SELECT session_key, peer, task, slot, owner_token, turn_phase FROM pion_turn_sessions WHERE state = 'running'",
+      [],
+      fn(cur : sql_db::RowCursor) {
+        let skey = cur.str(0)
+        let peer = cur.str(1)
+        let task = cur.str(2)
+        let slot = cur.str(3)
+        let tok = cur.opt_str(4).unwrap_or("")
+        let phase = cur.str(5)
+        if !is_live_turn_token(tok) {
+          stale.push((skey, peer, task, slot, phase))
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    for item in stale {
+      let (skey, peer, task, slot, phase) = item
+      match d.run_args("UPDATE turns SET ended_at=?,outcome='aborted' WHERE session_key=? AND ended_at IS NULL AND id=(SELECT owner_token FROM pion_turn_sessions WHERE session_key=?)", [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(skey), sql_db::SqlArg::Str(skey)]) {
+        Err(e) => return Err(e.message)
+        Ok(_) => ()
+      }
+      if phase == "starting" {
+        restore_unstarted_inflight(d, skey, peer, task, slot, None, now)?
+        match d.run_args(
+          "UPDATE pion_turn_sessions SET state = 'idle', turn_phase = 'idle', generation = generation + 1, owner_token = NULL, state_since_ms = ?, last_turn_outcome = 'cannot_start', updated_at = ? WHERE session_key = ?",
+          [sql_db::SqlArg::I64(now), sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(skey)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      } else {
+        mark_inflight_deliveries_done(d, skey, None, now)?
+        match d.run_args(
+          "UPDATE pion_turn_sessions SET state = 'idle', turn_phase = 'idle', generation = generation + 1, owner_token = NULL, state_since_ms = ?, last_turn_outcome = 'aborted', updated_at = ? WHERE session_key = ?",
+          [sql_db::SqlArg::I64(now), sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(skey)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      match d.run_args(
+        "UPDATE sessions SET running = 0, last_active_at = ? WHERE key = ?",
+        [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(skey)],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+    }
+    // Prune any orphan delivery metadata left behind after Node processed deliveries.
+    match d.run_args(
+      "DELETE FROM pion_turn_delivery_meta WHERE NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.session = pion_turn_delivery_meta.session_key AND d.thread = pion_turn_delivery_meta.thread AND d.n = pion_turn_delivery_meta.n AND d.delivered_at IS NULL)",
+      [],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    Ok(stale.length())
+  })
+}
+
+pub fn SessionHub::create_session(
+  self : SessionHub,
+  key : String,
+  peer : String,
+  task : String,
+  slot : String,
+  is_primary : Bool = true,
+  runtime : String = "codex",
+  model : String = "default",
+  workspace : String = "",
+) -> Result[Unit, String] {
+  let now = (self.clock)()
+  self.db.tx(fn(d : sql_db::Db) -> Result[Unit, String] {
+    match d.run_args(
+      "INSERT OR IGNORE INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at, told_notes) VALUES (?, ?, 'thread', NULL, NULL, ?, 'default', 0, ?, NULL, ?, NULL, NULL, ?, 0, ?, ?, ?)",
+      [
+        sql_db::SqlArg::Str(key),
+        sql_db::SqlArg::Str(peer),
+        sql_db::SqlArg::Str(runtime),
+        sql_db::SqlArg::Str(model),
+        sql_db::SqlArg::Str(workspace),
+        sql_db::SqlArg::Str("tok:" + key),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(station_store::LATEST_MIGRATION_NOTE),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO pion_turn_sessions (session_key, peer, task, slot, is_primary, state, turn_phase, state_since_ms, generation, updated_at) VALUES (?, ?, ?, ?, ?, 'idle', 'idle', ?, 1, ?)",
+      [
+        sql_db::SqlArg::Str(key),
+        sql_db::SqlArg::Str(peer),
+        sql_db::SqlArg::Str(task),
+        sql_db::SqlArg::Str(slot),
+        sql_bool(is_primary),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(now),
+      ],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+  })
+}
+
+pub fn SessionHub::get_session(self : SessionHub, key : String) -> Option[SessionMeta] {
+  if self.db.is_closed() {
+    return None
+  }
+  let d = self.db.db()
+  let mut found : Option[SessionMeta] = None
+  let _ = d.each_row_args(
+    "SELECT s.key, IFNULL(ps.peer, IFNULL(te.station, s.connect)), IFNULL(ps.task, IFNULL(te.task, '')), IFNULL(ps.slot, IFNULL(ts.slot, 'lead')), IFNULL(ps.is_primary, IFNULL(ts.is_primary, 0)), IFNULL(s.runtime, 'codex'), IFNULL(s.model, 'default'), IFNULL(s.workspace, ''), IFNULL(ps.state, 'idle'), ps.state_since_ms, ps.last_failure, ps.last_turn_outcome, IFNULL(ps.generation, 1), s.created_at, IFNULL(ps.updated_at, s.last_active_at) FROM sessions s LEFT JOIN pion_turn_sessions ps ON ps.session_key = s.key LEFT JOIN task_session_slots ts ON ts.session = s.key LEFT JOIN tasks_elsewhere te ON te.thread = ts.thread WHERE s.key = ? LIMIT 1",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      let pending = match load_pending_rows(d, key) {
+        Ok(rows) => rows
+        Err(_) => []
+      }
+      found = Some(SessionMeta::{
+        key: cur.str(0),
+        peer: cur.str(1),
+        task: cur.str(2),
+        slot: cur.str(3),
+        is_primary: cur.is_one(4),
+        runtime: cur.str(5),
+        model: cur.str(6),
+        workspace: cur.str(7),
+        state: session_state_from_str(cur.str(8)),
+        state_since_ms: cur.opt_i64(9),
+        last_failure: cur.opt_str(10),
+        last_turn_outcome: cur.opt_str(11),
+        generation: cur.raw_i64(12),
+        created_at_ms: cur.raw_i64(13),
+        updated_at_ms: cur.raw_i64(14),
+        pending,
+      })
+    },
+  )
+  found
+}
+
+pub fn SessionHub::status(self : SessionHub, key : String) -> SessionStatus {
+  if self.db.is_closed() {
+    return gone_status()
+  }
+  let now = (self.clock)()
+  let d = self.db.db()
+  let mut out = gone_status()
+  let _ = d.each_row_args(
+    "SELECT IFNULL(ps.state, 'idle'), ps.state_since_ms, ps.last_failure, ps.last_turn_outcome, (SELECT COUNT(*) FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n LEFT JOIN pion_turn_delivery_meta m ON m.session_key = d.session AND m.thread = d.thread AND m.n = d.n WHERE d.session = s.key AND d.delivered_at IS NULL AND m.in_flight_gen IS NULL) FROM sessions s LEFT JOIN pion_turn_sessions ps ON ps.session_key = s.key WHERE s.key = ?",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      let st = session_state_from_str(cur.str(0))
+      let since = cur.opt_i64(1)
+      let for_ms = match since {
+        Some(t0) if st == SessionState::Running || st == SessionState::Waiting => {
+          let diff = now - t0
+          Some(if diff < 0L { 0L } else { diff })
+        }
+        _ => None
+      }
+      out = SessionStatus::{
+        state: st,
+        pending: cur.raw_i64(4).to_int(),
+        for_ms,
+        last_failure: cur.opt_str(2),
+        last_turn_outcome: cur.opt_str(3),
+      }
+    },
+  )
+  out
+}
+
+/// Checks whether a non-stopped session has any queued (`in_flight_gen IS NULL`) native delivery
+/// with `auto_run = 1` (defaulting to `1` when no `pion_turn_delivery_meta` row exists).
+pub fn SessionHub::should_auto_continue(self : SessionHub, key : String) -> Result[Bool, String] {
+  if self.db.is_closed() {
+    return Err("database is closed")
+  }
+  let mut go = false
+  match self.db.db().each_row_args(
+    "SELECT 1 FROM sessions s LEFT JOIN pion_turn_sessions ps ON ps.session_key = s.key WHERE s.key = ? AND IFNULL(ps.state, 'idle') != 'stopped' AND EXISTS (SELECT 1 FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n LEFT JOIN pion_turn_delivery_meta m ON m.session_key = d.session AND m.thread = d.thread AND m.n = d.n WHERE d.session = s.key AND d.delivered_at IS NULL AND m.in_flight_gen IS NULL AND IFNULL(m.auto_run, 1) = 1)",
+    [sql_db::SqlArg::Str(key)],
+    fn(_cur : sql_db::RowCursor) {
+      go = true
+    },
+  ) {
+    Ok(_) => Ok(go)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Read-only query returning session keys that have at least one queued (`in_flight_gen IS NULL`)
+/// unanswered native delivery with `auto_run = 1` ready for host activation / continuation.
+pub fn SessionHub::sessions_pending_auto_run(self : SessionHub) -> Result[Array[String], String] {
+  if self.db.is_closed() {
+    return Err("database is closed")
+  }
+  let out : Array[String] = []
+  match self.db.db().each_row_args(
+    "SELECT s.key FROM sessions s LEFT JOIN pion_turn_sessions ps ON ps.session_key = s.key WHERE IFNULL(ps.state, 'idle') != 'stopped' AND EXISTS (SELECT 1 FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n LEFT JOIN pion_turn_delivery_meta m ON m.session_key = d.session AND m.thread = d.thread AND m.n = d.n WHERE d.session = s.key AND d.delivered_at IS NULL AND m.in_flight_gen IS NULL AND IFNULL(m.auto_run, 1) = 1) ORDER BY s.key ASC",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      out.push(cur.str(0))
+    },
+  ) {
+    Ok(_) => Ok(out)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Enqueues a pending delivery for `key`, strictly verifying `session.task == delivery.task`
+/// and conserving `max_pending` across queued + recoverable `starting` rows.
+pub fn SessionHub::enqueue(
+  self : SessionHub,
+  key : String,
+  delivery : PendingDelivery,
+  auto_run : Bool = false,
+) -> Result[Int, String] {
+  let now = (self.clock)()
+  let cap = self.max_pending
+  self.db.tx(fn(d : sql_db::Db) -> Result[Int, String] {
+    let (peer, bound_task, _slot, state_s, phase_s, _gen, _tok) = match ensure_pion_turn_session_in_tx(d, key, now)? {
+      Some(row) => row
+      None => return Err("unknown_session")
+    }
+    if bound_task != delivery.task {
+      return Err("session_task_mismatch")
+    }
+    if state_s == "stopped" {
+      return Err("session_stopped")
+    }
+    let mut thread_id = 0L
+    match d.each_row_args(
+      "SELECT thread FROM tasks_elsewhere WHERE station = ? AND task = ?",
+      [sql_db::SqlArg::Str(peer), sql_db::SqlArg::Str(bound_task)],
+      fn(cur : sql_db::RowCursor) {
+        thread_id = cur.raw_i64(0)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    if thread_id <= 0L {
+      return Err("unknown_session")
+    }
+    let mut count = 0
+    match d.each_row_args(
+      "SELECT COUNT(*) FROM deliveries d JOIN entries e ON e.thread = d.thread AND e.n = d.n LEFT JOIN pion_turn_delivery_meta m ON m.session_key = d.session AND m.thread = d.thread AND m.n = d.n WHERE d.session = ? AND d.delivered_at IS NULL AND (m.in_flight_gen IS NULL OR ? = 'starting')",
+      [sql_db::SqlArg::Str(key), sql_db::SqlArg::Str(phase_s)],
+      fn(cur : sql_db::RowCursor) {
+        count = cur.raw_i64(0).to_int()
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    if count >= cap {
+      return Err("queue_full")
+    }
+    let ts_arg = match delivery.host_seq {
+      Some(h) => sql_db::SqlArg::Str(h.to_string() + ".000000")
+      None => sql_db::SqlArg::Null
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (?, ?, 'message', NULL, ?, 'person', ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL)",
+      [
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(delivery.seq),
+        ts_arg,
+        sql_db::SqlArg::Str(delivery.author),
+        sql_db::SqlArg::Str(delivery.text),
+        sql_db::SqlArg::I64(delivery.at),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "INSERT OR IGNORE INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, ?, NULL)",
+      [sql_db::SqlArg::I64(thread_id), sql_db::SqlArg::I64(delivery.seq), sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "INSERT INTO pion_turn_delivery_meta (session_key, thread, n, in_flight_gen, auto_run) VALUES (?, ?, ?, NULL, ?) ON CONFLICT(session_key, thread, n) DO UPDATE SET in_flight_gen = NULL, auto_run = excluded.auto_run",
+      [
+        sql_db::SqlArg::Str(key),
+        sql_db::SqlArg::I64(thread_id),
+        sql_db::SqlArg::I64(delivery.seq),
+        sql_bool(auto_run),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "UPDATE pion_turn_sessions SET updated_at = ? WHERE session_key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "UPDATE sessions SET last_active_at = ? WHERE key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => Ok(count + 1)
+      Err(e) => Err(e.message)
+    }
+  })
+}
+
+pub fn SessionHub::cancel_turn(self : SessionHub, key : String) -> Result[Bool, String] {
+  let now = (self.clock)()
+  let (cancelled, old_gen, old_tok) = self.db.tx(fn(d : sql_db::Db) -> Result[(Bool, Int64, String), String] {
+    let mut found = false
+    let mut was_running = false
+    let mut old_gen = 0L
+    let mut old_tok = ""
+    match d.each_row_args(
+      "SELECT state, generation, owner_token FROM pion_turn_sessions WHERE session_key = ?",
+      [sql_db::SqlArg::Str(key)],
+      fn(cur : sql_db::RowCursor) {
+        found = true
+        was_running = cur.str(0) == "running"
+        old_gen = cur.raw_i64(1)
+        old_tok = cur.opt_str(2).unwrap_or("")
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    if !found || !was_running {
+      return Ok((false, 0L, ""))
+    }
+    mark_inflight_deliveries_done(d, key, None, now)?
+    match d.run_args(
+      "UPDATE pion_turn_sessions SET state = 'idle', turn_phase = 'idle', generation = generation + 1, owner_token = NULL, state_since_ms = ?, last_turn_outcome = 'cancelled', updated_at = ? WHERE session_key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "UPDATE sessions SET running = 0, last_active_at = ? WHERE key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => Ok((true, old_gen, old_tok))
+      Err(e) => Err(e.message)
+    }
+  })?
+  if cancelled {
+    unregister_live_turn_token(old_tok)
+    self.untrack_token(old_tok)
+    (self.executor.cancel)(key, old_gen)
+  }
+  Ok(cancelled)
+}
+
+pub fn SessionHub::stop_session(self : SessionHub, key : String) -> Result[Bool, String] {
+  let now = (self.clock)()
+  let (stopped, was_running, old_gen, old_tok) = self.db.tx(fn(d : sql_db::Db) -> Result[(Bool, Bool, Int64, String), String] {
+    let (_peer, _task, _slot, state_s, _phase_s, old_gen, old_tok) = match ensure_pion_turn_session_in_tx(d, key, now)? {
+      Some(row) => row
+      None => return Ok((false, false, 0L, ""))
+    }
+    let was_running = state_s == "running"
+    match d.run_args(
+      "UPDATE pion_turn_sessions SET state = 'stopped', turn_phase = 'idle', generation = generation + 1, owner_token = NULL, state_since_ms = ?, last_turn_outcome = 'stopped', updated_at = ? WHERE session_key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "UPDATE sessions SET running = 0, last_active_at = ? WHERE key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "DELETE FROM deliveries WHERE session = ? AND delivered_at IS NULL",
+      [sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "DELETE FROM pion_turn_delivery_meta WHERE session_key = ?",
+      [sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => Ok((true, was_running, old_gen, old_tok))
+      Err(e) => Err(e.message)
+    }
+  })?
+  if stopped {
+    unregister_live_turn_token(old_tok)
+    self.untrack_token(old_tok)
+    if was_running {
+      (self.executor.cancel)(key, old_gen)
+    }
+  }
+  Ok(stopped)
+}
+
+pub fn SessionHub::is_turn_active(self : SessionHub, key : String, generation : Int64) -> Bool {
+  if self.db.is_closed() {
+    return false
+  }
+  let mut active = false
+  let _ = self.db.db().each_row_args(
+    "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ?",
+    [sql_db::SqlArg::Str(key)],
+    fn(cur : sql_db::RowCursor) {
+      if cur.str(0) == "running" && cur.raw_i64(1) == generation {
+        active = true
+      }
+    },
+  )
+  active
+}
+
+/// Transitions an active generation from `starting` to `running` once the executor begins work.
+pub fn SessionHub::mark_turn_started(self : SessionHub, key : String, generation : Int64) -> Result[Unit, String] {
+  let now = (self.clock)()
+  self.db.tx(fn(d : sql_db::Db) -> Result[Unit, String] {
+    let mut active = false
+    match d.each_row_args(
+      "SELECT state, generation FROM pion_turn_sessions WHERE session_key = ?",
+      [sql_db::SqlArg::Str(key)],
+      fn(cur : sql_db::RowCursor) {
+        if cur.str(0) == "running" && cur.raw_i64(1) == generation {
+          active = true
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    if !active {
+      return Err("stale generation")
+    }
+    match d.run_args(
+      "UPDATE pion_turn_sessions SET turn_phase = 'running', updated_at = ? WHERE session_key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e.message)
+    }
+  })
+}
+
+/// Acquires OS-kernel ownership, atomically claims all currently queued (`in_flight_gen IS NULL`)
+/// messages for `key`, and transitions the session to `running` (`turn_phase = 'starting'`).
+/// When `require_auto_run` is true, claims only if at least one queued row has `auto_run = 1`.
+pub fn SessionHub::begin_turn(
+  self : SessionHub,
+  key : String,
+  require_auto_run : Bool = false,
+) -> Result[Option[BegunTurn], String] {
+  let acquired = self.db.try_acquire_ownership()?
+  if !acquired {
+    return Err("owner_held")
+  }
+  let now = (self.clock)()
+  let turn_token = register_live_turn_token()
+  let res = self.db.tx(fn(d : sql_db::Db) -> Result[Option[BegunTurn], String] {
+    let (peer, task, slot, state_s, phase_s, init_gen, cur_tok) = match ensure_pion_turn_session_in_tx(d, key, now)? {
+      Some(row) => row
+      None => return Err("unknown_session")
+    }
+    let mut cur_gen = init_gen
+    if state_s == "stopped" {
+      return Err("session_stopped")
+    }
+    if state_s == "running" {
+      if is_live_turn_token(cur_tok) {
+        return Err("session_busy")
+      }
+      // Ownership is held by us; recover dead-process lease in place.
+      cur_gen = cur_gen + 1L
+      if phase_s == "starting" {
+        restore_unstarted_inflight(d, key, peer, task, slot, None, now)?
+      } else {
+        mark_inflight_deliveries_done(d, key, None, now)?
+      }
+    }
+    prune_orphan_delivery_meta_in_tx(d, key)?
+    let (batch, batch_keys, has_auto_run) = load_pending_rows_with_keys(d, key)?
+    if batch.length() == 0 || (require_auto_run && !has_auto_run) {
+      if state_s == "running" {
+        let rec_outcome = if phase_s == "starting" { "cannot_start" } else { "aborted" }
+        match d.run_args(
+          "UPDATE pion_turn_sessions SET state = 'idle', turn_phase = 'idle', generation = ?, owner_token = NULL, state_since_ms = ?, last_turn_outcome = ?, updated_at = ? WHERE session_key = ?",
+          [
+            sql_db::SqlArg::I64(cur_gen),
+            sql_db::SqlArg::I64(now),
+            sql_db::SqlArg::Str(rec_outcome),
+            sql_db::SqlArg::I64(now),
+            sql_db::SqlArg::Str(key),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+        match d.run_args(
+          "UPDATE sessions SET running = 0, last_active_at = ? WHERE key = ?",
+          [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      return Ok(None)
+    }
+    let next_gen = cur_gen + 1L
+    match d.run_args(
+      "UPDATE pion_turn_sessions SET state = 'running', turn_phase = 'starting', generation = ?, owner_token = ?, state_since_ms = ?, updated_at = ? WHERE session_key = ?",
+      [
+        sql_db::SqlArg::I64(next_gen),
+        sql_db::SqlArg::Str(turn_token),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::I64(now),
+        sql_db::SqlArg::Str(key),
+      ],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args(
+      "UPDATE sessions SET running = 1, last_active_at = ? WHERE key = ?",
+      [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    match d.run_args("INSERT INTO turns(id,session_key,kind,started_at) VALUES(?,?,'turn',?)", [sql_db::SqlArg::Str(turn_token), sql_db::SqlArg::Str(key), sql_db::SqlArg::I64(now)]) {
+      Err(e) => return Err(e.message)
+      Ok(_) => ()
+    }
+    for pair in batch_keys {
+      let (tid, seq_n) = pair
+      match d.run_args(
+        "INSERT INTO pion_turn_delivery_meta (session_key, thread, n, in_flight_gen, auto_run) VALUES (?, ?, ?, ?, 1) ON CONFLICT(session_key, thread, n) DO UPDATE SET in_flight_gen = excluded.in_flight_gen",
+        [
+          sql_db::SqlArg::Str(key),
+          sql_db::SqlArg::I64(tid),
+          sql_db::SqlArg::I64(seq_n),
+          sql_db::SqlArg::I64(next_gen),
+        ],
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+    }
+    Ok(Some(BegunTurn::{
+      req: TurnRequest::{ session_key: key, peer, task, slot, generation: next_gen, messages: batch },
+      turn_token,
+    }))
+  })
+  match res {
+    Ok(Some(b)) => {
+      self.track_token(turn_token)
+      Ok(Some(b))
+    }
+    Ok(None) => {
+      unregister_live_turn_token(turn_token)
+      Ok(None)
+    }
+    Err(e) => {
+      unregister_live_turn_token(turn_token)
+      Err(e)
+    }
+  }
+}
+
+/// Atomically completes a begun turn if its generation is still active.
+/// Never unregisters `turn_token` unless the SQLite transaction commits cleanly.
+pub fn SessionHub::finish_turn(
+  self : SessionHub,
+  key : String,
+  generation : Int64,
+  turn_token : String,
+  outcome : TurnExecOutcome,
+) -> Result[Bool, String] {
+  let now = (self.clock)()
+  let committed = self.db.tx(fn(d : sql_db::Db) -> Result[Bool, String] {
+    let mut active = false
+    let mut peer = ""
+    let mut task = ""
+    let mut slot = ""
+    match d.each_row_args(
+      "SELECT state, generation, peer, task, slot FROM pion_turn_sessions WHERE session_key = ?",
+      [sql_db::SqlArg::Str(key)],
+      fn(cur : sql_db::RowCursor) {
+        if cur.str(0) == "running" && cur.raw_i64(1) == generation {
+          active = true
+          peer = cur.str(2)
+          task = cur.str(3)
+          slot = cur.str(4)
+        }
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    let outcome_label = match outcome {
+      TurnExecOutcome::Completed(_) => "completed"
+      TurnExecOutcome::CannotStart(_) => "cannot_start"
+      TurnExecOutcome::Failed(_) | TurnExecOutcome::TimedOut => "failed"
+      TurnExecOutcome::Cancelled => "aborted"
+    }
+    match d.run_args("UPDATE turns SET ended_at=?,outcome=? WHERE id=? AND session_key=? AND ended_at IS NULL", [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(outcome_label), sql_db::SqlArg::Str(turn_token), sql_db::SqlArg::Str(key)]) {
+      Err(e) => return Err(e.message)
+      Ok(_) => ()
+    }
+    if !active {
+      return Ok(false)
+    }
+    match outcome {
+      TurnExecOutcome::CannotStart(reason) => {
+        restore_unstarted_inflight(d, key, peer, task, slot, Some(generation), now)?
+        let fail_msg = truncate_chars(reason, LAST_FAILURE_CHARS)
+        match d.run_args(
+          "UPDATE pion_turn_sessions SET state = 'cannot_start', turn_phase = 'idle', owner_token = NULL, state_since_ms = ?, last_failure = ?, last_turn_outcome = 'cannot_start', updated_at = ? WHERE session_key = ?",
+          [
+            sql_db::SqlArg::I64(now),
+            sql_db::SqlArg::Str(fail_msg),
+            sql_db::SqlArg::I64(now),
+            sql_db::SqlArg::Str(key),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+        match d.run_args(
+          "UPDATE sessions SET running = 0, last_active_at = ? WHERE key = ?",
+          [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+        ) {
+          Ok(_) => Ok(true)
+          Err(e) => Err(e.message)
+        }
+      }
+      _ => {
+        mark_inflight_deliveries_done(d, key, Some(generation), now)?
+        let (next_state, out_label, fail_opt, bump_gen) : (String, String, Option[String], Bool) = match outcome {
+          TurnExecOutcome::Completed(Some(DeclaredState::Waiting(_))) => ("waiting", "completed", None, false)
+          TurnExecOutcome::Completed(_) => ("idle", "completed", None, false)
+          TurnExecOutcome::Failed(msg) => ("idle", "failed", Some(truncate_chars(msg, LAST_FAILURE_CHARS)), false)
+          TurnExecOutcome::Cancelled => ("idle", "cancelled", None, true)
+          TurnExecOutcome::TimedOut => ("idle", "timed_out", Some("turn timed out"), true)
+          TurnExecOutcome::CannotStart(_) => ("cannot_start", "cannot_start", None, false)
+        }
+        let next_gen = if bump_gen { generation + 1L } else { generation }
+        match d.run_args(
+          "UPDATE pion_turn_sessions SET state = ?, turn_phase = 'idle', generation = ?, owner_token = NULL, state_since_ms = ?, last_failure = ?, last_turn_outcome = ?, updated_at = ? WHERE session_key = ?",
+          [
+            sql_db::SqlArg::Str(next_state),
+            sql_db::SqlArg::I64(next_gen),
+            sql_db::SqlArg::I64(now),
+            sql_opt_str(fail_opt),
+            sql_db::SqlArg::Str(out_label),
+            sql_db::SqlArg::I64(now),
+            sql_db::SqlArg::Str(key),
+          ],
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+        match d.run_args(
+          "UPDATE sessions SET running = 0, last_active_at = ? WHERE key = ?",
+          [sql_db::SqlArg::I64(now), sql_db::SqlArg::Str(key)],
+        ) {
+          Ok(_) => Ok(true)
+          Err(e) => Err(e.message)
+        }
+      }
+    }
+  })?
+  unregister_live_turn_token(turn_token)
+  self.untrack_token(turn_token)
+  Ok(committed)
+}
+
+/// Runs an already-begun turn with exact injected-clock timeout fencing across all sink callbacks.
+/// Propagates `finish_turn` storage errors instead of swallowing them.
+pub fn SessionHub::execute_begun_turn(
+  self : SessionHub,
+  begun : BegunTurn,
+  timeout_ms : Option[Int64],
+  on_reply : (TurnRequest, String, Option[String], Array[String]) -> Result[Int64, String],
+  on_milestone : (TurnRequest, String) -> Result[Unit, String],
+) -> Result[TurnExecOutcome, String] {
+  let req = begun.req
+  let turn_token = begun.turn_token
+  let started_at = (self.clock)()
+  let deadline : Option[Int64] = match timeout_ms {
+    Some(ms) if ms > 0L => Some(started_at + ms)
+    Some(_) => Some(started_at)
+    None => None
+  }
+  let timed_out_flag = [false]
+  let timeout_err : Array[Option[String]] = [None]
+  let check_timeout = fn() -> Bool {
+    if timed_out_flag[0] {
+      return true
+    }
+    match deadline {
+      Some(dl) =>
+      if (self.clock)() >= dl {
+        timed_out_flag[0] = true
+        match self.finish_turn(req.session_key, req.generation, turn_token, TurnExecOutcome::TimedOut) {
+          Ok(_) => ()
+          Err(e) => timeout_err[0] = Some(e)
+        }
+        (self.executor.cancel)(req.session_key, req.generation)
+        true
+      } else {
+        false
+      }
+      None => false
+    }
+  }
+  let sink = TurnSink::{
+    mark_started: fn() -> Result[Unit, String] {
+      if check_timeout() {
+        return Err("turn timed out")
+      }
+      self.mark_turn_started(req.session_key, req.generation)
+    },
+    post_reply: fn(text : String, declared : Option[String], milestones : Array[String]) -> Result[Int64, String] {
+      if check_timeout() {
+        return Err("turn timed out")
+      }
+      if !self.is_turn_active(req.session_key, req.generation) {
+        return Err("stale generation")
+      }
+      on_reply(req, text, declared, milestones)
+    },
+    post_milestone: fn(text : String) -> Result[Unit, String] {
+      if check_timeout() {
+        return Err("turn timed out")
+      }
+      if !self.is_turn_active(req.session_key, req.generation) {
+        return Err("stale generation")
+      }
+      on_milestone(req, text)
+    },
+    is_cancelled: fn() -> Bool {
+      if check_timeout() {
+        return true
+      }
+      !self.is_turn_active(req.session_key, req.generation)
+    },
+  }
+  if check_timeout() {
+    match timeout_err[0] {
+      Some(e) => {
+        unregister_live_turn_token(turn_token)
+        self.untrack_token(turn_token)
+        return Err(e)
+      }
+      None => return Ok(TurnExecOutcome::TimedOut)
+    }
+  }
+  let raw_outcome = (self.executor.run)(req, sink)
+  if check_timeout() {
+    match timeout_err[0] {
+      Some(e) => {
+        unregister_live_turn_token(turn_token)
+        self.untrack_token(turn_token)
+        return Err(e)
+      }
+      None => return Ok(TurnExecOutcome::TimedOut)
+    }
+  }
+  match self.finish_turn(req.session_key, req.generation, turn_token, raw_outcome) {
+    Ok(_) => Ok(raw_outcome)
+    Err(e) => {
+      // Executor has already returned; clear live liveness token so the session is
+      // recoverable in-place on the next `recover_stale_turns()` or `begin_turn()`.
+      unregister_live_turn_token(turn_token)
+      self.untrack_token(turn_token)
+      Err(e)
+    }
+  }
+}
+
+/// Convenience wrapper: `begin_turn` + `execute_begun_turn`.
+pub fn SessionHub::run_next_turn(
+  self : SessionHub,
+  key : String,
+  timeout_ms : Option[Int64],
+  on_reply : (TurnRequest, String, Option[String], Array[String]) -> Result[Int64, String],
+  on_milestone : (TurnRequest, String) -> Result[Unit, String],
+  require_auto_run : Bool = false,
+) -> Result[Option[TurnExecOutcome], String] {
+  match self.begin_turn(key, require_auto_run=require_auto_run)? {
+    None => Ok(None)
+    Some(begun) => {
+      let out = self.execute_begun_turn(begun, timeout_ms, on_reply, on_milestone)?
+      Ok(Some(out))
+    }
+  }
+}

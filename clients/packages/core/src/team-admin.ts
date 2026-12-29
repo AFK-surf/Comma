@@ -6,10 +6,13 @@
 // or capability itself. Writes answer the server's error code (`CoreError.code`) for the UI to word.
 //
 // Bounds: one read in flight per shown topic (`Live`); each write is one request, then one read of each shown topic of
-// that workspace. The slug check is one request per call (the UI debounces it; the server rate limits it).
+// that workspace. Automatic Usage-tab / window-return refreshes pass `overviewOnly: true` with `minIntervalMs` (5 s),
+// bounding interactive refreshes to at most one `GET …/team-admin/overview` per workspace every 5 s (singleflight while
+// in flight, never reading `members`, never triggered by other tabs). The slug check is one request per call (the UI
+// debounces it; the server rate limits it).
 import { lazySchema } from "@comma/chat-contract";
 import { CoreError, Priority, type Topic, type Value } from "@comma/core-kernel";
-import { Effect, Result } from "effect";
+import { Duration, Effect, type Fiber, Result } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
 import type {
@@ -384,6 +387,14 @@ function nonNegativeInt(raw: unknown, name: string): number {
   return v;
 }
 
+function optionalNonNegativeInt(raw: unknown, name: string): number | undefined {
+  if (!has(raw, name)) return undefined;
+  const v = (raw as Record<string, unknown>)[name];
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0)
+    throw CoreError.invalid(`${name} is a non-negative integer`);
+  return v;
+}
+
 /** `PATCH …/general`: only the fields given, in the server's names. */
 function generalBody(p: unknown): Record<string, unknown> {
   const body: Record<string, unknown> = {};
@@ -459,6 +470,13 @@ export class TeamAdmin {
   readonly #live: Live;
   readonly #overviews = new Map<string, TeamAdminValue>();
   readonly #pages = new Map<string, TeamAdminMembersValue>();
+  readonly #overviewSeq = new Map<string, number>();
+  readonly #overviewColdSeq = new Map<string, number>();
+  readonly #overviewInFlight = new Map<string, Set<number>>();
+  readonly #overviewReadAt = new Map<string, number>();
+  readonly #overviewTrailingFiber = new Map<string, Fiber.Fiber<unknown, unknown>>();
+  readonly #overviewTrailingMinInterval = new Map<string, number>();
+  #nextOverviewSeq = 0;
   #accountKey: string | null = null;
 
   constructor(ctx: Ctx, workspaces: Workspaces) {
@@ -468,10 +486,17 @@ export class TeamAdmin {
     const { kernel } = ctx;
 
     kernel.source("teamAdmin", {
-      start: (topic) => this.#live.run(topic, this.#loadOverview(topic)),
+      start: (topic) =>
+        this.#live.run(topic, this.#loadOverview(topic, { coldStart: true })),
       stop: (topic) => {
+        const workspace = String(topic.workspace);
         this.#live.stop(topic);
-        this.#overviews.delete(String(topic.workspace));
+        this.#cancelOverviewTrailing(workspace);
+        this.#overviews.delete(workspace);
+        this.#overviewSeq.delete(workspace);
+        this.#overviewColdSeq.delete(workspace);
+        this.#overviewInFlight.delete(workspace);
+        this.#overviewReadAt.delete(workspace);
       },
       compute: (topic): Value => ({
         ok:
@@ -495,8 +520,13 @@ export class TeamAdmin {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
       this.#accountKey = key;
+      this.#cancelAllOverviewTrailing();
       this.#overviews.clear();
       this.#pages.clear();
+      this.#overviewSeq.clear();
+      this.#overviewColdSeq.clear();
+      this.#overviewInFlight.clear();
+      this.#overviewReadAt.clear();
       for (const topic of this.#topics()) {
         this.#live.stop(topic);
         kernel.store.invalidate(topic);
@@ -519,7 +549,27 @@ export class TeamAdmin {
 
     kernel.calls({
       "teamAdmin.refresh": {
-        run: (p) => this.#reread(text(p, "workspace")).pipe(Effect.as(null)),
+        run: (p) => {
+          const workspace = text(p, "workspace");
+          const raw = p as {
+            overviewOnly?: unknown;
+            cancel?: unknown;
+            reuseColdStart?: unknown;
+          } | null;
+          if (raw?.cancel === true) {
+            this.#cancelOverviewTrailing(workspace);
+            this.#overviewColdSeq.delete(workspace);
+            return Effect.succeed(null);
+          }
+          const overviewOnly = raw?.overviewOnly === true;
+          const minIntervalMs = optionalNonNegativeInt(p, "minIntervalMs");
+          const reuseColdStart = raw?.reuseColdStart === true;
+          return this.#reread(workspace, {
+            overviewOnly,
+            minIntervalMs,
+            reuseColdStart,
+          }).pipe(Effect.as(null));
+        },
       },
       "teamAdmin.updateGeneral": {
         doing: true,
@@ -714,13 +764,125 @@ export class TeamAdmin {
       : this.#loadMembers(topic);
   }
 
-  /** Every shown topic of `workspace` reads again; a failed read shows on its page. */
-  #reread(workspace: string): Effect.Effect<void> {
-    return Effect.forEach(
-      this.#topics().filter((t) => String(t.workspace) === workspace),
-      (topic) => this.#load(topic),
-      { concurrency: "unbounded" }
-    ).pipe(Effect.asVoid);
+  #cancelOverviewTrailing(workspace: string): void {
+    this.#overviewTrailingMinInterval.delete(workspace);
+    const fiber = this.#overviewTrailingFiber.get(workspace);
+    if (fiber) {
+      this.#overviewTrailingFiber.delete(workspace);
+      this.#ctx.runner.interrupt(fiber);
+    }
+  }
+
+  #cancelAllOverviewTrailing(): void {
+    for (const fiber of this.#overviewTrailingFiber.values()) {
+      this.#ctx.runner.interrupt(fiber);
+    }
+    this.#overviewTrailingFiber.clear();
+    this.#overviewTrailingMinInterval.clear();
+  }
+
+  #scheduleOverviewTrailing(
+    workspace: string,
+    topic: Topic,
+    minIntervalMs: number
+  ): void {
+    if (!this.#live.live(topic)) return;
+    const lastRead = this.#overviewReadAt.get(workspace);
+    const delay =
+      lastRead === undefined
+        ? 0
+        : Math.max(0, minIntervalMs - (this.#ctx.now() - lastRead));
+    if (delay <= 0) {
+      this.#cancelOverviewTrailing(workspace);
+      if ((this.#overviewInFlight.get(workspace)?.size ?? 0) === 0) {
+        this.#live.run(topic, this.#loadOverview(topic));
+      }
+      return;
+    }
+    const prev = this.#overviewTrailingFiber.get(workspace);
+    if (prev) {
+      this.#overviewTrailingFiber.delete(workspace);
+      this.#ctx.runner.interrupt(prev);
+    }
+    this.#overviewTrailingMinInterval.set(workspace, minIntervalMs);
+    let selfFiber: Fiber.Fiber<unknown, unknown> | null = null;
+    selfFiber = this.#ctx.runner.fork(
+      Effect.sleep(Duration.millis(delay)).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            if (
+              selfFiber === null ||
+              this.#overviewTrailingFiber.get(workspace) !== selfFiber
+            ) {
+              return;
+            }
+            this.#overviewTrailingFiber.delete(workspace);
+            this.#overviewTrailingMinInterval.delete(workspace);
+            if (
+              !this.#live.live(topic) ||
+              (this.#overviewInFlight.get(workspace)?.size ?? 0) > 0
+            ) {
+              return;
+            }
+            this.#live.run(topic, this.#loadOverview(topic));
+          })
+        )
+      )
+    );
+    this.#overviewTrailingFiber.set(workspace, selfFiber);
+  }
+
+  /**
+   * Every shown topic of `workspace` reads again; a failed read shows on its page.
+   * When `minIntervalMs > 0`, throttled overview refreshes coalesce any visit during an in-flight read or
+   * cooldown into at most one trailing read at the earliest allowed instant, and stay bounded to at most
+   * one GET per `minIntervalMs` per workspace.
+   */
+  #reread(
+    workspace: string,
+    opts: {
+      overviewOnly?: boolean | undefined;
+      minIntervalMs?: number | undefined;
+      reuseColdStart?: boolean | undefined;
+    } = {}
+  ): Effect.Effect<void> {
+    const minIntervalMs = opts.minIntervalMs;
+    const topics = this.#topics().filter((t) => {
+      if (String(t.workspace) !== workspace) return false;
+      if (opts.overviewOnly && t.topic !== "teamAdmin") return false;
+      if (t.topic === "teamAdmin") {
+        if (minIntervalMs !== undefined && minIntervalMs > 0) {
+          const coldSeq = this.#overviewColdSeq.get(workspace);
+          const canReuseCold =
+            opts.reuseColdStart === true &&
+            coldSeq !== undefined &&
+            this.#overviewSeq.get(workspace) === coldSeq;
+          if ((this.#overviewInFlight.get(workspace)?.size ?? 0) > 0) {
+            if (canReuseCold) {
+              this.#overviewColdSeq.delete(workspace);
+              return false;
+            }
+            this.#overviewTrailingMinInterval.set(workspace, minIntervalMs);
+            return false;
+          }
+          const lastRead = this.#overviewReadAt.get(workspace);
+          if (lastRead !== undefined && this.#ctx.now() - lastRead < minIntervalMs) {
+            if (canReuseCold) {
+              this.#overviewColdSeq.delete(workspace);
+              return false;
+            }
+            this.#scheduleOverviewTrailing(workspace, t, minIntervalMs);
+            return false;
+          }
+        }
+        this.#cancelOverviewTrailing(workspace);
+      }
+      return true;
+    });
+    if (topics.length === 0) return Effect.void;
+    return Effect.forEach(topics, (topic) => this.#load(topic), {
+      concurrency: "unbounded",
+    }).pipe(Effect.asVoid);
   }
 
   #request<S extends z.ZodType>(
@@ -739,31 +901,75 @@ export class TeamAdmin {
       );
   }
 
-  #loadOverview(topic: Topic): Effect.Effect<void> {
+  #loadOverview(
+    topic: Topic,
+    opts: { coldStart?: boolean | undefined } = {}
+  ): Effect.Effect<void> {
     const workspace = String(topic.workspace);
+    this.#cancelOverviewTrailing(workspace);
+    const seq = ++this.#nextOverviewSeq;
+    this.#overviewSeq.set(workspace, seq);
+    if (opts.coldStart) {
+      this.#overviewColdSeq.set(workspace, seq);
+    } else {
+      this.#overviewColdSeq.delete(workspace);
+    }
+    let inFlight = this.#overviewInFlight.get(workspace);
+    if (!inFlight) {
+      inFlight = new Set<number>();
+      this.#overviewInFlight.set(workspace, inFlight);
+    }
+    inFlight.add(seq);
+    const tracked = inFlight;
     return Effect.gen({ self: this }, function* () {
       const read = yield* this.#request(
         "GET",
         `${adminPath(workspace)}/overview`,
         overviewSchema
-      ).pipe(Effect.result);
-      if (!this.#live.live(topic)) return;
-      const was = this.#overviews.get(workspace);
-      const next: TeamAdminValue = Result.isSuccess(read)
-        ? {
-            status: "ready",
-            workspace,
-            overview: read.success as TeamAdminOverview,
-            error: null,
-          }
-        : {
-            status: was?.overview ? "ready" : "error",
-            workspace,
-            overview: was?.overview ?? null,
-            error: errorCode(read.failure),
-          };
-      this.#overviews.set(workspace, next);
-      this.#ctx.kernel.store.invalidate(topic);
+      ).pipe(
+        Effect.result,
+        Effect.ensuring(
+          Effect.sync(() => {
+            tracked.delete(seq);
+            if (
+              tracked.size === 0 &&
+              this.#overviewInFlight.get(workspace) === tracked
+            ) {
+              this.#overviewInFlight.delete(workspace);
+            }
+          })
+        )
+      );
+      if (!this.#live.live(topic)) {
+        return;
+      }
+      if (this.#overviewSeq.get(workspace) === seq) {
+        this.#overviewReadAt.set(workspace, this.#ctx.now());
+        const was = this.#overviews.get(workspace);
+        const next: TeamAdminValue = Result.isSuccess(read)
+          ? {
+              status: "ready",
+              workspace,
+              overview: read.success as TeamAdminOverview,
+              error: null,
+            }
+          : {
+              status: was?.overview ? "ready" : "error",
+              workspace,
+              overview: was?.overview ?? null,
+              error: errorCode(read.failure),
+            };
+        this.#overviews.set(workspace, next);
+        this.#ctx.kernel.store.invalidate(topic);
+      }
+      const pendingMin = this.#overviewTrailingMinInterval.get(workspace);
+      if (
+        pendingMin !== undefined &&
+        (this.#overviewInFlight.get(workspace)?.size ?? 0) === 0
+      ) {
+        this.#overviewTrailingMinInterval.delete(workspace);
+        this.#scheduleOverviewTrailing(workspace, topic, pendingMin);
+      }
     });
   }
 

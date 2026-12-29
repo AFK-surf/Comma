@@ -35,6 +35,8 @@ pub struct DraftFrame {
   pub text : String
   // The thread root this draft replies into, when streaming a Router thread reply.
   pub thread_root_message_id : Option[String]
+  // Optional streaming UI payload JSON (CIR v1 or declarative UI, single object or array).
+  pub ui_json : Option[String]
 }
 
 pub enum DraftStatus {
@@ -51,6 +53,7 @@ pub struct AssistantDraft {
   pub source_message_ids : Array[String]
   pub status : DraftStatus
   pub text : String
+  pub ui_json : Option[String]
 }
 
 pub struct CancelledFence {
@@ -62,7 +65,9 @@ pub struct CancelledFence {
 pub struct DraftPresentation {
   pub active : Option[AssistantDraft]
   pub active_incarnation : Option[Int]
+  pub active_max_revision : Option[Int64]
   pub active_thread_root : Option[String]
+  pub active_ui_revision : Option[Int64]
   pub cancelled_fence : Option[CancelledFence]
   pub incarnation : Int
   pub snapshot_ready : Bool
@@ -77,7 +82,9 @@ pub fn idle_draft_presentation() -> DraftPresentation {
   DraftPresentation::{
     active: None,
     active_incarnation: None,
+    active_max_revision: None,
     active_thread_root: None,
+    active_ui_revision: None,
     cancelled_fence: None,
     incarnation: 0,
     snapshot_ready: false,
@@ -124,10 +131,11 @@ fn same_draft(a : AssistantDraft, b : AssistantDraft) -> Bool {
   opt_i64_eq(a.revision, b.revision) &&
   status_eq(a.status, b.status) &&
   a.text == b.text &&
+  a.ui_json == b.ui_json &&
   same_ordered_ids(a.source_message_ids, b.source_message_ids)
 }
 
-fn to_draft(frame : DraftFrame, text : String, status : DraftStatus, revision : Option[Int64]) -> AssistantDraft {
+fn to_draft(frame : DraftFrame, text : String, status : DraftStatus, revision : Option[Int64], ui_json : Option[String]) -> AssistantDraft {
   AssistantDraft::{
     conversation_id: frame.conversation_id,
     draft_id: frame.draft_id,
@@ -136,6 +144,7 @@ fn to_draft(frame : DraftFrame, text : String, status : DraftStatus, revision : 
     source_message_ids: frame.source_message_ids.copy(),
     status,
     text,
+    ui_json,
   }
 }
 
@@ -143,9 +152,9 @@ fn unchanged(state : DraftPresentation) -> DraftReduction {
   DraftReduction::{ presentation: state, restart_stream: false }
 }
 
-fn changed(state : DraftPresentation, draft : AssistantDraft, incarnation : Int, thread_root : Option[String]) -> DraftReduction {
+fn changed(state : DraftPresentation, draft : AssistantDraft, incarnation : Int, thread_root : Option[String], ui_rev : Option[Int64], max_rev : Option[Int64]) -> DraftReduction {
   DraftReduction::{
-    presentation: DraftPresentation::{ ..state, active: Some(draft), active_incarnation: Some(incarnation), active_thread_root: thread_root },
+    presentation: DraftPresentation::{ ..state, active: Some(draft), active_incarnation: Some(incarnation), active_max_revision: max_rev, active_thread_root: thread_root, active_ui_revision: ui_rev },
     restart_stream: false,
   }
 }
@@ -171,12 +180,19 @@ fn merge_cumulative(current : AssistantDraft, same_incarnation : Bool, next : Dr
     }
     _ => ()
   }
+  if current.text == next.text {
+    let rev = match (current.revision, next.revision) {
+      (Some(cr), Some(nr)) => Some(if nr > cr { nr } else { cr })
+      (None, nr) => nr
+      (cr, None) => cr
+    }
+    return (rev, current.text)
+  }
   if next.text.starts_with(current.text) {
     return (next.revision, next.text)
   }
   if current.text.starts_with(next.text) {
-    let rev = if current.text == next.text { next.revision } else { None }
-    return (rev, current.text)
+    return (current.revision, current.text)
   }
   (None, current.text)
 }
@@ -224,20 +240,64 @@ pub fn reduce_draft(state : DraftPresentation, incarnation : Int, frame : DraftF
         Some(i) => i == incarnation
         None => false
       }
+      let high_ui_rev = state.active_ui_revision
+      let prev_max_rev = match (state.active_max_revision, active.revision) {
+        (Some(mr), Some(ar)) => Some(if mr > ar { mr } else { ar })
+        (Some(mr), None) => Some(mr)
+        (None, ar) => ar
+      }
+      let next_max_rev = match (prev_max_rev, frame.revision) {
+        (Some(mr), Some(nr)) => Some(if nr > mr { nr } else { mr })
+        (None, nr) => nr
+        (mr, None) => mr
+      }
+      let stale_rev = match frame.revision {
+        Some(nr) => {
+          let stale_max = match prev_max_rev { Some(cr) => nr < cr; None => false }
+          let stale_ui = match high_ui_rev { Some(cr) => nr < cr; None => false }
+          stale_max || stale_ui
+        }
+        None => false
+      }
       let (rev, text) = merge_cumulative(active, same_inc, frame)
       let status = match frame.kind {
-        DraftFrameKind::Completed => DraftStatus::Completed
+        DraftFrameKind::Completed if !stale_rev => DraftStatus::Completed
         _ => DraftStatus::Streaming
       }
-      let next = to_draft(frame, text, status, rev)
+      let accept_ui = match frame.ui_json {
+        None => false
+        Some(_) => match (high_ui_rev, frame.revision) {
+          (Some(cr), Some(nr)) => nr >= cr
+          _ => true
+        }
+      }
+      let next_ui = if accept_ui {
+        match frame.ui_json {
+          Some("null") => None
+          Some(u) => Some(u)
+          None => active.ui_json
+        }
+      } else {
+        active.ui_json
+      }
+      let next_ui_rev = if accept_ui {
+        match (high_ui_rev, frame.revision) {
+          (Some(cr), Some(nr)) => Some(if nr > cr { nr } else { cr })
+          (None, Some(nr)) => Some(nr)
+          _ => high_ui_rev
+        }
+      } else {
+        high_ui_rev
+      }
+      let next = to_draft(frame, text, status, rev, next_ui)
       let next_root = match frame.thread_root_message_id {
         Some(r) => Some(r)
         None => state.active_thread_root
       }
-      if same_draft(active, next) && state.active_thread_root == next_root {
+      if same_draft(active, next) && state.active_thread_root == next_root && opt_i64_eq(high_ui_rev, next_ui_rev) && opt_i64_eq(state.active_max_revision, next_max_rev) {
         return unchanged(state)
       }
-      return changed(state, next, incarnation, next_root)
+      return changed(state, next, incarnation, next_root, next_ui_rev, next_max_rev)
     } else {
       if is_cancel {
         return unchanged(state)
@@ -249,13 +309,17 @@ pub fn reduce_draft(state : DraftPresentation, incarnation : Int, frame : DraftF
       if !is_started {
         return unchanged(state)
       }
-      changed(state, to_draft(frame, frame.text, DraftStatus::Streaming, frame.revision), incarnation, frame.thread_root_message_id)
+      let init_ui = match frame.ui_json { Some("null") => None; other => other }
+      let init_ui_rev = match frame.ui_json { Some(_) => frame.revision; None => None }
+      changed(state, to_draft(frame, frame.text, DraftStatus::Streaming, frame.revision, init_ui), incarnation, frame.thread_root_message_id, init_ui_rev, frame.revision)
     }
     None => {
       if is_cancel || !is_started {
         return unchanged(state)
       }
-      changed(state, to_draft(frame, frame.text, DraftStatus::Streaming, frame.revision), incarnation, frame.thread_root_message_id)
+      let init_ui = match frame.ui_json { Some("null") => None; other => other }
+      let init_ui_rev = match frame.ui_json { Some(_) => frame.revision; None => None }
+      changed(state, to_draft(frame, frame.text, DraftStatus::Streaming, frame.revision, init_ui), incarnation, frame.thread_root_message_id, init_ui_rev, frame.revision)
     }
   }
 }
@@ -273,7 +337,9 @@ pub fn reconcile_draft_snapshot(
     ..state,
     active: None,
     active_incarnation: None,
+    active_max_revision: None,
     active_thread_root: None,
+    active_ui_revision: None,
     incarnation,
     snapshot_ready: true,
   }
@@ -288,7 +354,7 @@ pub fn reconcile_draft_snapshot(
         None => false
       }
       let base = if same {
-        DraftPresentation::{ ..ready, active: state.active, active_incarnation: state.active_incarnation, active_thread_root: state.active_thread_root }
+        DraftPresentation::{ ..ready, active: state.active, active_incarnation: state.active_incarnation, active_max_revision: state.active_max_revision, active_thread_root: state.active_thread_root, active_ui_revision: state.active_ui_revision }
       } else {
         ready
       }

@@ -20,6 +20,8 @@ struct PhoneLoginView: View {
     private var challengeID: String? { store.signIn?.challengeID }
     private var providerLink: Bool { store.signIn?.linkingApple == true || store.signIn?.linkingGoogle == true }
     private var resendDeadline: Date { store.resendAt ?? .distantPast }
+    private var sessionBlocked: Bool { store.sessionProblem != nil }
+    private var visibleLocalError: String? { sessionBlocked ? nil : localError }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -77,6 +79,13 @@ struct PhoneLoginView: View {
         .onChange(of: store.signIn?.email) { _, address in
             if let address { email = address }
         }
+        .onChange(of: store.sessionProblem) { _, _ in
+            localError = nil
+        }
+        .onChange(of: challengeID) { _, _ in
+            code = ""
+            codeError = nil
+        }
     }
 
     // MARK: Email stage
@@ -88,13 +97,13 @@ struct PhoneLoginView: View {
             Button {
                 Task {
                     localError = nil
-                    if let problem = await store.signInWithGoogle() { localError = problem.message }
+                    if let problem = await store.signInWithGoogle(), !sessionBlocked { localError = problem.message }
                 }
             } label: {
                 Label { Text("Sign in with Google") } icon: { Image("GoogleSignIn").renderingMode(.original) }
             }
             .buttonStyle(CommaButtonStyle(hierarchy: .secondary))
-            .disabled(signingInWithApple || requestingCode || store.loading)
+            .disabled(signingInWithApple || requestingCode || store.loading || sessionBlocked)
             .accessibilityIdentifier("googleSignIn")
 
             AppleSignInButton(style: colorScheme == .dark ? .white : .whiteOutline) {
@@ -105,7 +114,7 @@ struct PhoneLoginView: View {
             // system's at the corners.
             .clipShape(Capsule())
             .overlay { if colorScheme != .dark { Capsule().strokeBorder(.black, lineWidth: 1).allowsHitTesting(false) } }
-            .disabled(signingInWithApple || requestingCode || store.loading)
+            .disabled(signingInWithApple || requestingCode || store.loading || sessionBlocked)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("Email").font(.subheadline.weight(.medium)).foregroundStyle(CommaTheme.textSecondary)
@@ -120,6 +129,7 @@ struct PhoneLoginView: View {
                     .background(CommaTheme.bgTertiary, in: Capsule())
                     .overlay(Capsule().strokeBorder(CommaTheme.errorBorder, lineWidth: 1).opacity(emailInvalid ? 1 : 0))
                     .onChange(of: email) { _, _ in emailInvalid = false; localError = nil }
+                    .disabled(requestingCode || store.loading || sessionBlocked)
                     .accessibilityLabel("Email")
                     .accessibilityIdentifier("emailAddress")
                 if emailInvalid {
@@ -136,13 +146,13 @@ struct PhoneLoginView: View {
                 }
             }
             .buttonStyle(CommaButtonStyle())
-            .disabled(trimmedEmail.isEmpty || requestingCode || store.loading)
+            .disabled(trimmedEmail.isEmpty || requestingCode || store.loading || sessionBlocked)
             .accessibilityIdentifier("requestEmailCode")
 
             if let problem = store.sessionProblem {
                 InlineError(message: problem.message, retry: { Task { await store.retrySession() } })
             }
-            if let message = localError {
+            if let message = visibleLocalError {
                 Text(message).font(.subheadline).foregroundStyle(CommaTheme.errorPrimary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -155,13 +165,13 @@ struct PhoneLoginView: View {
                         Button {
                             Task {
                                 localError = nil
-                                if let problem = await store.switchAccount(to: account.id) { localError = problem.message }
+                                if let problem = await store.switchAccount(to: account.id), !sessionBlocked { localError = problem.message }
                             }
                         } label: {
                             Text("Continue as \(account.email)")
                         }
                         .buttonStyle(CommaButtonStyle(hierarchy: .secondary))
-                        .disabled(signingInWithApple || requestingCode || store.loading)
+                        .disabled(signingInWithApple || requestingCode || store.loading || sessionBlocked)
                         .accessibilityIdentifier("continueAsKeptAccount")
                     }
                 }
@@ -198,7 +208,7 @@ struct PhoneLoginView: View {
         }
         .animation(CommaMotion.stateChange, value: emailInvalid)
         .announcing(emailInvalid ? String(localized: "Please enter a valid email address.") : nil)
-        .announcing(localError)
+        .announcing(visibleLocalError)
     }
 
     // MARK: Verification stage
@@ -247,18 +257,38 @@ struct PhoneLoginView: View {
 
     // MARK: Actions
 
+    enum VerifyErrorOutcome: Equatable {
+        case emailStage(localError: String?)
+        case verificationStage(codeError: String)
+    }
+
+    static func verifyErrorOutcome(problem: SignInProblem, challengeStillActive: Bool, sessionBlocked: Bool) -> VerifyErrorOutcome {
+        if !challengeStillActive || problem == .googleLinked || problem == .appleLinked {
+            return .emailStage(localError: sessionBlocked ? nil : problem.message)
+        }
+        return .verificationStage(codeError: problem.message)
+    }
+
     private func verify(_ value: String) async {
         guard challengeID != nil, value.count == VerificationCodeInput.length, !store.loading else { return }
         guard let problem = await store.verify(code: value) else { return }
-        withAnimation(CommaMotion.stateChange) { codeError = problem.message }
-        // The wrong digits shake, then clear so the next try starts in the first cell, as a passcode does.
-        try? await Task.sleep(for: .milliseconds(450))
-        if codeError != nil, code == value { code = "" }
+        switch Self.verifyErrorOutcome(problem: problem, challengeStillActive: challengeID != nil, sessionBlocked: sessionBlocked) {
+        case .emailStage(let message):
+            code = ""
+            codeError = nil
+            if let message { localError = message }
+            return
+        case .verificationStage(let message):
+            withAnimation(CommaMotion.stateChange) { codeError = message }
+            // The wrong digits shake, then clear so the next try starts in the first cell, as a passcode does.
+            try? await Task.sleep(for: .milliseconds(450))
+            if codeError != nil, code == value { code = "" }
+        }
     }
 
     private func requestCode(resend: Bool = false) async {
         let address = trimmedEmail
-        guard !address.isEmpty, !requestingCode else { return }
+        guard !address.isEmpty, !requestingCode, !sessionBlocked else { return }
         guard address.wholeMatch(of: /[^\s@]+@[^\s@]+\.[^\s@]+/) != nil else {
             emailInvalid = true
             return
@@ -268,7 +298,11 @@ struct PhoneLoginView: View {
         localError = nil
         defer { requestingCode = false }
         if let problem = await store.requestEmailCode(email: address) {
-            if resend { codeError = problem.message } else { localError = problem.message }
+            if resend {
+                codeError = problem.message
+            } else if !sessionBlocked {
+                localError = problem.message
+            }
             return
         }
         email = address
@@ -280,7 +314,7 @@ struct PhoneLoginView: View {
         signingInWithApple = true
         localError = nil
         defer { signingInWithApple = false }
-        if let problem = await store.signInWithApple() { localError = problem.message }
+        if let problem = await store.signInWithApple(), !sessionBlocked { localError = problem.message }
     }
 }
 
@@ -296,7 +330,12 @@ private struct AppleSignInButton: UIViewRepresentable {
         return button
     }
 
-    func updateUIView(_ view: ASAuthorizationAppleIDButton, context: Context) { context.coordinator.action = action }
+    func updateUIView(_ view: ASAuthorizationAppleIDButton, context: Context) {
+        context.coordinator.action = action
+        let enabled = context.environment.isEnabled
+        view.isEnabled = enabled
+        view.alpha = enabled ? 1 : 0.4
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator(action: action) }
 

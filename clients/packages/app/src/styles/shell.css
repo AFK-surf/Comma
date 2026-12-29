@@ -5,12 +5,14 @@
 
 /* One ground under the window bar, the icon rail and a page's sidebar. A Space
    sets its colour and what lies over it; nothing else on the chrome paints a
-   ground, so a gradient runs through all three without a seam. */
+   ground, so a gradient runs through all three without a seam. It is written
+   once, as `--comma-space-*`, on what stands around them (SpaceChromeFrame). */
 .comma-chrome {
-  --comma-chrome-bg: var(--color-bg-window);
-  --comma-chrome-image: none;
+  --comma-chrome-bg: var(--comma-space-bg, var(--color-bg-window));
+  --comma-chrome-image: var(--comma-space-image, none);
+  --comma-chrome-grain: var(--comma-space-grain, 0);
   /* A card on the chrome, such as one in Home's sidebar. */
-  --comma-chrome-surface: var(--color-bg-primary);
+  --comma-chrome-surface: var(--comma-space-surface, var(--color-bg-primary));
   /* The row at the foot: a sidebar's footer and the rail's avatar share its
      middle, which is the chat composer's. */
   --comma-chrome-footer-height: var(--shell-footer-height);
@@ -19,9 +21,15 @@
   /* All that stands on the ground is ink at some share of it, so any ground
      shows through. A Space sets the words' shares for its own ground. */
   --comma-chrome-ink: var(--color-base-black);
-  --comma-chrome-ink-primary: var(--shell-ink-primary);
-  --comma-chrome-ink-secondary: var(--shell-ink-secondary);
-  --comma-chrome-ink-tertiary: var(--shell-ink-tertiary);
+  --comma-chrome-ink-primary: var(--comma-space-ink-primary, var(--shell-ink-primary));
+  --comma-chrome-ink-secondary: var(
+    --comma-space-ink-secondary,
+    var(--shell-ink-secondary)
+  );
+  --comma-chrome-ink-tertiary: var(
+    --comma-space-ink-tertiary,
+    var(--shell-ink-tertiary)
+  );
   --comma-chrome-fg: color-mix(
     in srgb,
     var(--comma-chrome-ink) var(--comma-chrome-ink-primary),
@@ -95,13 +103,21 @@
 
   @variant dark {
     --comma-chrome-ink: var(--color-base-white);
-    --comma-chrome-ink-primary: var(--shell-ink-primary-dark);
-    --comma-chrome-ink-secondary: var(--shell-ink-secondary-dark);
-    --comma-chrome-ink-tertiary: var(--shell-ink-tertiary-dark);
-    --comma-chrome-surface: color-mix(
-      in srgb,
-      var(--comma-chrome-ink) 7%,
-      var(--comma-chrome-bg)
+    --comma-chrome-ink-primary: var(
+      --comma-space-ink-primary,
+      var(--shell-ink-primary-dark)
+    );
+    --comma-chrome-ink-secondary: var(
+      --comma-space-ink-secondary,
+      var(--shell-ink-secondary-dark)
+    );
+    --comma-chrome-ink-tertiary: var(
+      --comma-space-ink-tertiary,
+      var(--shell-ink-tertiary-dark)
+    );
+    --comma-chrome-surface: var(
+      --comma-space-surface,
+      color-mix(in srgb, var(--comma-chrome-ink) 7%, var(--comma-chrome-bg))
     );
   }
 }
@@ -248,7 +264,7 @@
    tinted, by the window transparency; the shell under it is clear, so the two
    tints do not stack. The material follows the system appearance: when the
    chrome's own scheme differs, the ground is opaque. */
-:root[data-home-spaces][data-comma-window-material] .comma-app-shell {
+:root[data-comma-window-material] .comma-app-shell {
   background-color: transparent;
 }
 
@@ -505,15 +521,17 @@
   visibility: hidden;
 }
 
-/* The seam rides the sidebar's trailing inset, and stops at the route's edge
-   when the sidebar is folded: where a reader looks for the way back. */
+/* The seam is centered on the main panel's leading edge while expanded, and
+   clamps flush at the route's edge when the sidebar is folded. */
 .comma-route-sidebar-handle {
+  --comma-seam-hit-width: 10px;
+
   position: absolute;
   z-index: 2;
   top: 0;
   bottom: 0;
-  left: max(0px, calc(100% - var(--shell-sidebar-inset-end)));
-  width: var(--shell-sidebar-inset-end);
+  left: max(0px, calc(100% - var(--comma-seam-hit-width) / 2));
+  width: var(--comma-seam-hit-width);
   grid-column: 1 / 2;
   padding: 0;
   border: 0;

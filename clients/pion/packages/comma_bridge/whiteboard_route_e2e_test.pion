@@ -1,0 +1,170 @@
+// End-to-end desktop/Web shell routing tests mounted through the real `comma_bridge::render_app` entry point:
+// 1. Opening a Task whiteboard from Home Router Chat switches to `task_detail_page`, keeps a single Router, opens the
+//    whiteboard, and skips cross-route ghost flight animations.
+// 2. Returning to Home keeps `sidebar.host == "home"` so clicking the same Task card opens `SideTab::Task`.
+// 3. Opening a whiteboard, Cmd-clicking a Task (`open_task_page`), or expanding a sidebar Task (`ExpandTask`) from a
+//    non-Home route with the floating Router open collapses the floating Router and preserves any active Tasks filter.
+// 4. Direct `Route::Chat(tid)` on desktop/Web `render_app` normalizes to `Route::Tasks(..., Some(tid))`, and
+//    `Home <-> Tasks <-> Drive` switching works directly through `comma_app::route_page`.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn wb_e2e_shows(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+test "render_app whiteboard route E2E: Home -> Task detail + whiteboard (no double Router, no ghost flight), Home Task card still opens, floating Router collapses & preserves Tasks filter" {
+  let tid = "t-cat-bridge-e2e"
+  let task_title = "Bridge Cat Task"
+  let (_app, b) = tbb_demo([tbb_task(tid, task_title, "in_progress", 1000)])
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("whiteboardEnabled", "true"))))
+  let m = b.model
+  m.chat.set([
+    comma_app_state::Message::{
+      id: "hm-b-1",
+      from: "Comma",
+      at_ms: 100L,
+      parts: [comma_app_state::Part::TaskCard(tid), comma_app_state::Part::Markdown("Bridge Router cat reply")],
+    },
+  ])
+  let bid = comma_app_state::default_conversation_board_id(tid)
+  let slot = m.board_slot(bid, title="Whiteboard", conversation_id=tid)
+  slot.load_state = comma_app_state::BoardLoadState::Loaded
+
+  let t = tbb_tree(b)
+  t.run_for(500.0)
+
+  // 1) Home Router Chat -> Open in Whiteboard with a FlightSource
+  debug_assert(signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Home, "starts on Home")
+  debug_assert(!signals::untracked(fn() { m.floating_router_visible() }), "Home has no floating Router")
+  let src = comma_app_state::FlightSource::{
+    x: 240.0,
+    y: 320.0,
+    w: 180.0,
+    h: 120.0,
+    corner: 12.0,
+    picture: "att:hm-b-1:0",
+    picture_w: 640.0,
+    picture_h: 480.0,
+  }
+  let _ = m.open_or_focus_media_in_board(
+    tid,
+    "cat.png",
+    "/uploads/aaaaaaaaaaaaaaaaaaaaaa-cat.png",
+    "att:hm-b-1:0",
+    "image/png",
+    640,
+    480,
+    "hm-b-1",
+    0,
+    false,
+    0,
+    1000L,
+    source=src,
+    source_conversation_id="home",
+  )
+  t.run_shown(400.0)
+  debug_assert(
+    signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(m.tasks_view.untracked(), None, Some(tid)),
+    "navigated to Route::Tasks(..., None, Some(tid))",
+  )
+  debug_assert(
+    signals::untracked(fn() { m.right_sidebar_open.get() }) && m.sidebar_view().active() == "board:" + bid,
+    "whiteboard tab open: open=\{signals::untracked(fn() { m.right_sidebar_open.get() })} active=\{m.sidebar_view().active()} want=board:\{bid} host=\{signals::untracked(fn() { m.sidebar.host.get() })}",
+  )
+  debug_assert(wb_e2e_shows(t, task_title), "render_app renders task_detail_page header")
+  debug_assert(!wb_e2e_shows(t, "Bridge Router cat reply"), "Home Router Chat is gone")
+  debug_assert(!signals::untracked(fn() { m.router_open() }) && !wb_e2e_shows(t, comma_app::msg("router_floating_title")), "no double Router")
+  debug_assert(m.board_flight_now() is None, "cross-route open skips ghost flight animation")
+
+  // 2) Return to Home -> sidebar host is "home" -> clicking same Task card opens SideTab::Task(tid)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.sidebar.host.get() }) == "home", "Home sidebar host restored")
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(tid)))
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.right_sidebar_open.get() }) && m.sidebar_view().active() == "task:" + tid, "Task card opens SideTab::Task(tid)")
+
+  // 3) Filtered Tasks + floating Router open -> Open in Whiteboard / open_task_page / ExpandTask all collapse Router & preserve filter
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, Some(comma_app_state::TaskState::InProgress), None)))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  t.run_shown(400.0)
+  debug_assert(signals::untracked(fn() { m.router_open() }) && wb_e2e_shows(t, comma_app::msg("router_floating_title")), "floating Router visible on filtered Tasks")
+  let _ = m.open_or_focus_media_in_board(
+    tid,
+    "cat.png",
+    "/uploads/aaaaaaaaaaaaaaaaaaaaaa-cat.png",
+    "att:hm-b-1:0",
+    "image/png",
+    640,
+    480,
+    "hm-b-1",
+    0,
+    false,
+    0,
+    2000L,
+    source=src,
+    source_conversation_id="home",
+  )
+  t.run_shown(400.0)
+  debug_assert(
+    signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, Some(comma_app_state::TaskState::InProgress), Some(tid)),
+    "whiteboard open preserves Tasks view and status filter",
+  )
+  debug_assert(!signals::untracked(fn() { m.router_open() }) && !wb_e2e_shows(t, comma_app::msg("router_floating_title")), "floating Router auto-collapsed")
+  debug_assert(m.board_flight_now() is None, "floating Router whiteboard open skips ghost flight")
+
+  // Switching primary rail Drive <-> Tasks keeps floating Router open when not drilling into a Task
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, Some(comma_app_state::TaskState::Done), None)))
+  t.run_shown(300.0)
+  debug_assert(signals::untracked(fn() { m.router_open() }), "switching rail places keeps floating Router open")
+
+  // open_task_page from floating Router collapses Router and preserves filter
+  comma_app::open_task_page(m, tid)
+  t.run_shown(300.0)
+  debug_assert(
+    signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, Some(comma_app_state::TaskState::Done), Some(tid)),
+    "open_task_page preserves filter",
+  )
+  debug_assert(!signals::untracked(fn() { m.router_open() }), "open_task_page collapses floating Router")
+
+  // ExpandTask collapses Router and preserves filter
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, Some(comma_app_state::TaskState::InProgress), None)))
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(tid)))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::ExpandTask(tid)))
+  t.run_shown(300.0)
+  debug_assert(
+    signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(comma_app_state::TasksView::List, Some(comma_app_state::TaskState::InProgress), Some(tid)),
+    "ExpandTask preserves filter",
+  )
+  debug_assert(!signals::untracked(fn() { m.router_open() }), "ExpandTask collapses floating Router")
+
+  // 4) Defensive normalization in render_app: Route::Chat(tid) normalizes to Route::Tasks(..., Some(tid))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat(tid)))
+  t.run_shown(400.0)
+  debug_assert(
+    signals::untracked(fn() { m.route.get() }) == comma_app_state::Route::Tasks(m.tasks_view.untracked(), None, Some(tid)),
+    "render_app normalizes Route::Chat(tid) to Route::Tasks(..., None, Some(tid))",
+  )
+  debug_assert(wb_e2e_shows(t, task_title) && !wb_e2e_shows(t, "Bridge Router cat reply"), "normalized Route::Chat renders task_detail_page")
+
+  t.dispose()
+}

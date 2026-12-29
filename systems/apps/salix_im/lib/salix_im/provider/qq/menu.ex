@@ -129,7 +129,7 @@ defmodule SalixIM.Provider.QQ.Menu do
         {:error,
          "the name #{name} is too long: QQ takes #{@max_name_width} characters, and a Chinese character counts as two"}
 
-      String.downcase(name) in ["clear" | control_commands()] ->
+      String.downcase(name) in ["clear", "schedules" | control_commands()] ->
         {:error, "#{name} is a control command and cannot be a menu item"}
 
       width(description) > @max_description_width ->
@@ -195,6 +195,7 @@ defmodule SalixIM.Provider.QQ.Menu do
   def help_text(connect, chat_type) when is_map(connect) do
     commands = [
       "/status — 查看当前模型和上下文用量",
+      "/schedules — 查看当前公开的定时任务与后台循环",
       "/compact — 开启新的上下文代（同一会话，不写摘要；文字指令 handover 同效）",
       "/help — 查看本说明"
     ]

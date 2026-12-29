@@ -1,0 +1,9 @@
+[package]
+name = "connector_wire_probe"
+version = "0.1.0"
+
+[dependencies]
+host_runtime = { path = "../host_runtime" }
+json = { workspace = true }
+fs = { workspace = true }
+os = { workspace = true }

@@ -10,6 +10,8 @@ export type Face = {
   name: string | null;
   email: string | null;
   avatar: TaskRequestContact["avatar"];
+  /** Fills the initials of a face without a picture. */
+  tint?: string | undefined;
 };
 
 const nameOf = (person: Face) => person.name || person.email || "";
@@ -217,6 +219,7 @@ function StackedAvatar({
     >
       <UserAvatar
         {...(url ? { avatarUrl: url } : {})}
+        {...(person.tint ? { tint: person.tint } : {})}
         displayName={nameOf(person)}
         email={person.email ?? ""}
         size={size === "2xs" ? "xs" : size}

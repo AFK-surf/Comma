@@ -1,0 +1,298 @@
+// How Home's cards are drawn (web `home-spaces.css`): one card for every widget, the running Tasks and the first run's
+// sentences, its inks those of the Space it stands in.
+//
+// A card is 20 round; what is set into it stands 8 from its edge and is 12 round, so the two corners share a centre.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+let widget_corner : Double = comma_tokens::radius_3xl
+
+let widget_pad : Double = comma_tokens::space_lg
+
+let widget_well_inset : Double = comma_tokens::space_md
+
+let widget_well_corner : Double = widget_corner - widget_well_inset
+
+// (`.comma-widget-value`: `font-size: 24px; line-height: 32px; letter-spacing: -0.02em`)
+let widget_value_role : comma_tokens::TypeRole = comma_tokens::TypeRole::{ size: 24.0, line: comma_ui::tw(8.0), tracking: -0.02 }
+
+// (`.comma-meeting-title`: `text-sm`, `line-height: 18px`: words of two lines on a card)
+let widget_words_role : comma_tokens::TypeRole = comma_tokens::TypeRole::{ ..comma_tokens::type_scale_text_sm, line: 18.0 }
+
+let widget_row_height : Double = comma_ui::tw(7.0)
+
+///|
+/// The inks of one Space's cards and of what stands on its ground, each read where it is drawn.
+pub struct SpaceInk {
+  tokens : () -> comma_app_state::SpaceChromeTokens
+}
+
+fn SpaceInk::primary(self : SpaceInk) -> Int64 {
+  let t = (self.tokens)()
+  t.ink_at(t.primary)
+}
+
+fn SpaceInk::secondary(self : SpaceInk) -> Int64 {
+  let t = (self.tokens)()
+  t.ink_at(t.secondary)
+}
+
+fn SpaceInk::tertiary(self : SpaceInk) -> Int64 {
+  let t = (self.tokens)()
+  t.ink_at(t.tertiary)
+}
+
+// (`--space-mark`, `--space-dim`: a mark on a card, and one that stands back; never words)
+fn SpaceInk::mark(self : SpaceInk) -> Int64 {
+  let t = (self.tokens)()
+  t.ink_at(if t.is_dark { 0.13 } else { 0.09 })
+}
+
+fn SpaceInk::dim(self : SpaceInk) -> Int64 {
+  (self.tokens)().ink_at(0.26)
+}
+
+fn SpaceInk::line(self : SpaceInk) -> Int64 {
+  (self.tokens)().line()
+}
+
+fn SpaceInk::card(self : SpaceInk) -> Int64 {
+  space_card_ground((self.tokens)())
+}
+
+// (`--space-well`, set into a card: 4% of the ink in light, 6% in dark; `lit` as far as the pointer lit it)
+fn SpaceInk::well(self : SpaceInk, lit~ : Double = 0.0) -> Int64 {
+  let t = (self.tokens)()
+  t.ink_at((if t.is_dark { 0.06 } else { 0.04 }) + 0.04 * lit)
+}
+
+///|
+/// How something stands, as a colour says it: it runs or is on (green), it is about to be (orange), it is next or being
+/// worked on (blue).
+#derive(Eq)
+enum WidgetTone {
+  ToneOn
+  ToneSoon
+  ToneNext
+}
+
+// (`--space-green`, `--space-orange`, `--space-blue`)
+fn SpaceInk::tone(self : SpaceInk, tone : WidgetTone) -> Int64 {
+  let dark = (self.tokens)().is_dark
+  let c = comma_ui::colors_as(dark)
+  match tone {
+    WidgetTone::ToneOn => if dark { c.text_success_primary } else { c.fg_success_primary }
+    WidgetTone::ToneSoon => if dark { c.fg_warning_secondary } else { c.fg_warning_primary }
+    WidgetTone::ToneNext => if dark { comma_ui::mix(comma_tokens::palette_brand_400, 0.45, c.utility_blue_300) } else { comma_tokens::palette_brand_400 }
+  }
+}
+
+// (`--space-press`)
+fn SpaceInk::press(self : SpaceInk) -> Int64 {
+  (self.tokens)().selected()
+}
+
+fn SpaceInk::hover(self : SpaceInk, lit : Double) -> Int64 {
+  comma_ui::alpha((self.tokens)().hover(), lit)
+}
+
+fn lerp_shadow_layer(a : comma_tokens::ShadowLayer, b : comma_tokens::ShadowLayer, t : Double) -> comma_tokens::ShadowLayer {
+  let k = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+  let ar = ((a.color >> 24) & 0xFFL).to_double()
+  let ag = ((a.color >> 16) & 0xFFL).to_double()
+  let ab = ((a.color >> 8) & 0xFFL).to_double()
+  let aa = (a.color & 0xFFL).to_double()
+  let br = ((b.color >> 24) & 0xFFL).to_double()
+  let bg = ((b.color >> 16) & 0xFFL).to_double()
+  let bb = ((b.color >> 8) & 0xFFL).to_double()
+  let ba = (b.color & 0xFFL).to_double()
+  let r = (ar + (br - ar) * k + 0.5).to_int64() & 0xFFL
+  let g = (ag + (bg - ag) * k + 0.5).to_int64() & 0xFFL
+  let bl = (ab + (bb - ab) * k + 0.5).to_int64() & 0xFFL
+  let al = (aa + (ba - aa) * k + 0.5).to_int64() & 0xFFL
+  comma_tokens::ShadowLayer::{
+    x: a.x + (b.x - a.x) * k,
+    y: a.y + (b.y - a.y) * k,
+    blur: a.blur + (b.blur - a.blur) * k,
+    spread: a.spread + (b.spread - a.spread) * k,
+    color: (r << 24) | (g << 16) | (bl << 8) | al,
+  }
+}
+
+fn lerp_elevation(from : Array[comma_tokens::ShadowLayer], to : Array[comma_tokens::ShadowLayer], t : Double) -> Array[comma_tokens::ShadowLayer] {
+  if t <= 0.0 {
+    return from
+  }
+  if t >= 1.0 {
+    return to
+  }
+  let n = if from.length() > to.length() { from.length() } else { to.length() }
+  let out : Array[comma_tokens::ShadowLayer] = []
+  for i in 0..<n {
+    let a = if i < from.length() { from[i] } else { comma_tokens::ShadowLayer::{ x: to[i].x, y: to[i].y, blur: to[i].blur, spread: to[i].spread, color: to[i].color & 0xFFFFFF00L } }
+    let b = if i < to.length() { to[i] } else { comma_tokens::ShadowLayer::{ x: from[i].x, y: from[i].y, blur: from[i].blur, spread: from[i].spread, color: from[i].color & 0xFFFFFF00L } }
+    out.push(lerp_shadow_layer(a, b, t))
+  }
+  out
+}
+
+// A card's skin on `v`: its ground, its half-point edge and its low shadow (not where what it shows brings its own,
+// `edged`). `held`: how far it is lifted off the grid; `lit`: continuous 0.0..1.0 spotlight progress while its menu
+// veil is visible (smoothly interpolates shadow_xs <-> shadow_xl with zero one-frame snap).
+fn widget_skin(v : view::View, ink : SpaceInk, corner~ : Double = widget_corner, held~ : () -> Double = fn() { 0.0 }, lit~ : () -> Double = fn() { 0.0 }, edged~ : () -> Bool = fn() { true }) -> Unit {
+  comma_ui::face(
+    v,
+    fn() { corner },
+    fn() { ink.card() },
+    edge=fn() { (comma_tokens::border_width_0_5, if edged() { ink.line() } else { 0L }) },
+    shadow=fn() {
+      let base = if !edged() && held() <= 0.0 {
+        []
+      } else if held() > 0.0 {
+        comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg)
+      } else {
+        comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs)
+      }
+      let k = lit()
+      if k > 0.0 {
+        lerp_elevation(base, comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl), k)
+      } else {
+        base
+      }
+    },
+  )
+}
+
+// What is set into a card, in `v`.
+fn widget_well(v : view::View, ink : SpaceInk, lit~ : () -> Double = fn() { 0.0 }) -> Unit {
+  let _ = v.radius(view::Live::Is(widget_well_corner)).ground(view::Live::By(fn() { ink.well(lit=lit()) }))
+}
+
+// A card's first line: its icon, its name, and at its end what `tail` makes, which gives way to the card's own button
+// as far as `covered` says. `marked` false: no icon, the name at the card's edge. `open`: what a press of the name shows.
+fn widget_head(v : view::View, ink : SpaceInk, icon : (view::View) -> Unit, title : () -> String, tail~ : (view::View) -> Unit = fn(_v : view::View) { () }, covered~ : () -> Double = fn() { 0.0 }, marked~ : Bool = true, open? : () -> Unit) -> Unit {
+  let _ = v.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line)))
+    .shrink(view::Live::Is(0.0))
+    if marked {
+      let _ = h.box(fn(i : view::View) -> Unit {
+        let _ = i.width(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        icon(i)
+      })
+    }
+    let name = fn(v : view::View) -> view::View { words_node(v, title, comma_tokens::type_scale_text_sm, fn() { ink.primary() }, weight=comma_tokens::weight_medium, max_lines=1) }
+    let t = match open {
+      Some(go) => plain_button(h, title, go, fn(b : view::View) { let _ = name(b) }, hover_ground=false)
+      None => name(h)
+    }
+    let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    let _ = h.box(fn(e : view::View) -> Unit {
+      let _ = e.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { 1.0 - covered() }))
+      tail(e)
+    })
+  })
+}
+
+// (a glyph of a card's first line, in the ink of what the card is about)
+fn widget_glyph(name : String, ink : () -> Int64) -> (view::View) -> Unit {
+  fn(v : view::View) { let _ = comma_ui::icon_node(v, ic(name), comma_ui::tw(3.5), ink) }
+}
+
+// An app's logo in its own colours on a white tile, `side` across (its corner a quarter of it, as app icons are).
+fn app_tile(v : view::View, ink : SpaceInk, name : String, side : Double, pad~ : Double = side * 0.19) -> Unit {
+  let _ = v.box(fn(t : view::View) -> Unit {
+    let _ = t
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .points(view::Live::Is(false))
+    comma_ui::face(t, fn() { side / 4.0 }, fn() { comma_tokens::palette_alpha_white100 }, edge=fn() { (comma_tokens::border_width_0_5, ink.line()) })
+    // (a mark of one ink is dark on it: the tile is white in the dark too)
+    let _ = comma_ui::brand_logo_node(t, name, side - 2.0 * pad, ink=fn() { comma_ui::colors_as(false).text_primary })
+  })
+}
+
+// A value and its unit on one baseline; no unit, the value alone. `tone`: how what it says stands, where that has one.
+fn widget_value(v : view::View, ink : SpaceInk, value : () -> String, unit : () -> String, tone~ : () -> Option[WidgetTone] = fn() { None }) -> Unit {
+  let _ = v.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+    let _ = words_node(r, value, widget_value_role, fn() { match tone() { Some(t) => ink.tone(t); None => ink.primary() } }, weight=comma_tokens::weight_semibold, max_lines=1, tabular=true)
+    r.show(fn() { unit() != "" }, at_once=true, fn(u : view::View) -> Unit {
+      // (its line ends 4 under the value's baseline's, where the two roles' baselines meet)
+      let _ = u.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xs)))
+      let _ = words_node(u, unit, comma_tokens::type_scale_text_sm, fn() { ink.tertiary() }, weight=comma_tokens::weight_medium, max_lines=1)
+    })
+  })
+}
+
+// A card's own button: `first`, filled with the ink (the one thing to do now); else as what is set into a card.
+fn widget_button(v : view::View, ink : SpaceInk, label : () -> String, press : () -> Unit, first~ : () -> Bool = fn() { false }, height~ : Double = comma_ui::tw(7.0), corner~ : Double = comma_tokens::radius_md, pad~ : Double = comma_tokens::space_lg, wide~ : Bool = false) -> view::View {
+  plain_button(v, label, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .height(view::Live::Is(Some(height)))
+    .padding(view::Live::Is((pad, 0.0, pad, 0.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .radius(view::Live::Is(corner))
+    .ground(view::Live::By(fn() {
+      if first() { comma_ui::alpha(ink.primary(), 1.0 - 0.12 * hand.shown(b)) } else { ink.well(lit=hand.shown(b)) }
+    }))
+    if !wide {
+      let _ = b.shrink(view::Live::Is(0.0))
+    }
+    comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+    let w = words_node(b, label, comma_tokens::type_scale_text_sm, fn() { if first() { ink.card() | 0xFFL } else { ink.primary() } }, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+  })
+}
+
+///|
+/// A place at the corner of the card `v`, `inset` from its edges, there as far as `shown`.
+/// Uses `group_alpha` so the floating pill's shadow never bleeds through its surface while fading.
+fn corner_slot(v : view::View, inset : Double, shown : () -> Double, make : (view::View) -> Unit) -> Unit {
+  let _ = v.box(fn(slot : view::View) -> Unit {
+    let _ = slot.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).group_alpha(view::Live::By(shown)).points(view::Live::By(fn() { shown() > 0.01 }))
+    make(slot)
+  })
+}
+
+// (`.comma-widget-corner`: 28 square floating pill, on the card's own ground with 0.5px edge and shadow-xs)
+let corner_side : Double = comma_ui::tw(7.0)
+
+///|
+/// The button at a card's corner; `on`: what it opens is open; `ground`: the card's own where that is not `ink`'s.
+fn corner_part(v : view::View, ink : SpaceInk, label : () -> String, icon : () -> String, press : () -> Unit, on~ : () -> Bool = fn() { false }, ground~ : () -> Int64 = fn() { ink.card() }) -> view::View {
+  plain_button(v, label, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || on() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b
+    .size(corner_side, corner_side)
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(
+      b,
+      fn() { comma_tokens::radius_full },
+      fn() { comma_ui::mix(ink.primary(), 0.05 * hand.shown(b), ground()) },
+      edge=fn() { (comma_tokens::border_width_0_5, ink.line()) },
+      shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+    )
+    b.switch_by(icon, contents=true, fn(g : view::View, name : String) -> Unit {
+      let _ = comma_ui::icon_node(g, ic(name), comma_tokens::space_xl, fn() { comma_ui::mix(ink.primary(), hand.shown(b), ink.tertiary()) })
+    })
+  }, hover_ground=false)
+}

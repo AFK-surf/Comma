@@ -1,0 +1,456 @@
+// What Home's widgets show but Meetings (home_meetings_card.pion): Collaborations, a Loop, a page Comma made, and one
+// it is making. Each has a first line (its icon and name), what it says, and at its foot how it stands.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// ---- Collaborations
+
+///|
+/// The collaborations Home shows, and leaving one: gone from here as it is asked, back where that is refused.
+struct HomeCollabs {
+  rows : () -> Array[DailyCollab]
+  leave : (String) -> Unit
+}
+
+fn HomeCollabs::new(owner : view::View, m : comma_app_state::AppModel) -> HomeCollabs {
+  let leaving : signals::Signal[Array[String]] = signals::signal([])
+  owner.reacts(fn() { m.more.changes.get() }, fn(changes : Array[(String, String)]) {
+    let now = leaving.untracked()
+    if now.length() == 0 {
+      return
+    }
+    let kept : Array[String] = []
+    for id in now {
+      let mut state = ""
+      for c in changes {
+        if c.0 == "answer:" + id {
+          state = c.1
+        }
+      }
+      if state == "sending" || state == "" {
+        kept.push(id)
+      }
+    }
+    if kept.length() != now.length() {
+      comma_ui::cause(fn() { leaving.set(kept) })
+    }
+  })
+  let leave = fn(id : String) {
+    if id == "" {
+      return
+    }
+    let next = leaving.untracked().copy()
+    if !next.contains(id) {
+      next.push(id)
+    }
+    comma_ui::cause(fn() { leaving.set(next) })
+    more_do(m, comma_app_state::MoreCmd::AnswerCollaboration(id, "leave"))
+  }
+  let rows_now = fn() {
+    let _ = locale()
+    let feed = m.settings_feed.get()
+    let gone = leaving.get()
+    let shown : Array[comma_app_state::CollabRow] = []
+    for c in feed.collabs.unwrap_or([]) {
+      if !gone.contains(c.id) {
+        shown.push(c)
+      }
+    }
+    daily_collabs(m.salix_tasks(), m.more.task_meta.get(), shown, feed.people.unwrap_or([]), m.more.work.me.get())
+  }
+  // (one reader of the settings and Tasks for all that shows them: these are written often, the rows seldom)
+  let rows : signals::Signal[Array[DailyCollab]] = signals::signal(signals::untracked(rows_now))
+  owner.reacts(rows_now, fn(now : Array[DailyCollab]) {
+    if rows.untracked() != now {
+      rows.set(now)
+    }
+  })
+  HomeCollabs::{ rows: fn() { rows.get() }, leave }
+}
+
+fn collabs_large_face(
+  v : view::View,
+  m : comma_app_state::AppModel,
+  ink : SpaceInk,
+  rows : () -> Array[DailyCollab],
+  covered : () -> Double,
+  f? : Frame,
+  leave? : (String) -> Unit,
+  static_preview~ : Bool = false,
+) -> Unit {
+  let _ = v.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_xs))
+  widget_head(v, ink, widget_glyph("PeopleGroupIcon", fn() { ink.tone(WidgetTone::ToneOn) }), fn() { msg("home_daily_collabs") }, covered~, tail=fn(e) { widget_count(e, ink, fn() { rows().length() }) })
+  v.show(fn() { rows().length() == 0 }, at_once=true, fn(n : view::View) -> Unit {
+    let _ = n.padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+    let _ = words_node(n, fn() { msg("home_widget_no_collabs") }, widget_words_role, fn() { ink.secondary() }, wrap=true)
+  })
+  if static_preview {
+    v.switch_by(rows, fn(list_wrap : view::View, items : Array[DailyCollab]) -> Unit {
+      if items.length() == 0 {
+        return
+      }
+      daily_list(list_wrap, fn(list) {
+        let mut shown = 0
+        for item in items {
+          if shown >= 3 {
+            break
+          }
+          shown += 1
+          collab_row_draw(list, m, item, None, static_preview=true)
+        }
+      })
+    })
+  } else {
+    match (f, leave) {
+      (Some(frame), Some(on_leave)) => collabs_group(v, frame, rows, on_leave, headed=false)
+      _ => ()
+    }
+  }
+}
+
+fn HomeCollabs::large(self : HomeCollabs, v : view::View, f : Frame, ink : SpaceInk, covered : () -> Double) -> Unit {
+  collabs_large_face(v, f.model, ink, self.rows, covered, f=f, leave=self.leave, static_preview=false)
+}
+
+fn collabs_regular_face(
+  v : view::View,
+  m : comma_app_state::AppModel,
+  ink : SpaceInk,
+  rows : () -> Array[DailyCollab],
+  covered : () -> Double,
+  static_preview~ : Bool = false,
+) -> Unit {
+  let body = fn(b : view::View) {
+    let _ = b.fill().padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad)))
+    widget_head(b, ink, widget_glyph("PeopleGroupIcon", fn() { ink.tone(WidgetTone::ToneOn) }), fn() { msg("home_daily_collabs") }, covered~)
+    let _ = spring_node(b)
+    b.switch_by(rows, fn(foot : view::View, list : Array[DailyCollab]) -> Unit {
+      let _ = foot.gap(view::Live::Is(comma_tokens::space_xxs))
+      if list.length() == 0 {
+        let _ = words_node(foot, fn() { msg("home_widget_no_collabs") }, widget_words_role, fn() { ink.secondary() }, wrap=true, max_lines=2)
+        return
+      }
+      let _ = foot.box(fn(r : view::View) -> Unit {
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        widget_value(r, ink, fn() { "\{list.length()}" }, fn() { "" })
+        let _ = spring_node(r)
+        let (names, pictures) : (Array[String], Array[String]) = ([], [])
+        for x in list {
+          for face in x.faces {
+            if !names.contains(face.name) {
+              names.push(face.name)
+              pictures.push(face.avatar)
+            }
+          }
+        }
+        let _ = face_stack(r, names, surface=fn() { ink.card() }, max=3, pictures~, model=m)
+      })
+      let _ = words_node(foot, fn() { list[0].title }, comma_tokens::type_scale_text_xs, fn() { ink.tertiary() }, wrap=true, max_lines=2)
+    })
+  }
+  if static_preview {
+    let _ = v.box(body)
+  } else {
+    let count = fn() { rows().length() }
+    let _ = plain_button(v, fn() { msg("home_daily_collabs") + ", \{count()}" }, fn() {
+      let current = signals::untracked(rows)
+      if current.length() > 0 && !current[0].invited && current[0].task_id != "" {
+        (open_task_of(m))(current[0].task_id)
+      } else {
+        m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+      }
+    }, body)
+  }
+}
+
+fn HomeCollabs::regular(self : HomeCollabs, v : view::View, f : Frame, ink : SpaceInk, covered : () -> Double) -> Unit {
+  collabs_regular_face(v, f.model, ink, self.rows, covered, static_preview=false)
+}
+
+// (how many there are, at the end of a card's first line)
+fn widget_count(v : view::View, ink : SpaceInk, count : () -> Int) -> Unit {
+  v.show(fn() { count() > 0 }, at_once=true, fn(n : view::View) -> Unit {
+    let _ = words_node(n, fn() { "\{count()}" }, comma_tokens::type_scale_text_xs, fn() { ink.tertiary() }, tabular=true)
+  })
+}
+
+// ---- A Loop
+
+// (how a Loop's card stands at its foot: its glyph, what it says, whether that is a failure, and whether it runs now)
+#derive(Eq)
+struct LoopFoot {
+  glyph : comma_ui::LoopGlyph
+  words : String
+  failed : Bool
+  running : Bool
+}
+
+fn loop_foot(m : comma_app_state::AppModel, task : comma_app_state::TaskItem, static_preview~ : Bool = false) -> LoopFoot {
+  let meta = if static_preview { signals::untracked(fn() { meta_of(m, task.id) }) } else { meta_of(m, task.id) }
+  let running = if static_preview { false } else { activity_card_mark(m, task.id).1 }
+  match loop_stop(task.state, meta) {
+    Some((words, failed)) => return LoopFoot::{ glyph: if failed { comma_ui::LoopGlyph::LoopFailed } else { comma_ui::LoopGlyph::LoopPaused }, words, failed, running: false }
+    None => ()
+  }
+  let standing = loop_standing(task.state, meta)
+  let glyph = match standing { Some(s) => s.glyph; None => comma_ui::LoopGlyph::LoopOther }
+  let now = if static_preview { signals::untracked(fn() { m.clock.get() }) } else { m.clock.get() }
+  let words = if running {
+    msg("home_widget_loop_running")
+  } else if task.report.trim(" \t\r\n").length() == 0 {
+    match standing { Some(s) if s.next_run != "" => s.next_run; Some(s) if s.text != "" => s.text; _ => msg("home_widget_loop_waiting") }
+  } else {
+    msg("home_widget_loop_checked", args=[("time", relative_words(task.updated_ms, now))])
+  }
+  LoopFoot::{ glyph, words, failed: false, running }
+}
+
+///|
+/// Shared Loop card face used by both Home (`static_preview=false`) and chat reply thumbnails
+/// (`static_preview=true`: zero `m.clock` ticks, zero `task_status_spin`, zero `on_layout` signal writes,
+/// and optional session-shared `task_override` to avoid per-card `m.tasks` fan-out).
+fn loop_card_face(
+  v : view::View,
+  m : comma_app_state::AppModel,
+  ink : SpaceInk,
+  id : String,
+  title : String,
+  large : Bool,
+  covered : () -> Double,
+  static_preview~ : Bool = false,
+  task_override? : () -> Option[comma_app_state::TaskItem],
+) -> Unit {
+  let task = v.memo_by(fn() -> Option[comma_app_state::TaskItem] {
+    match task_override {
+      Some(get) => get()
+      None => {
+        for t in m.tasks.get() {
+          if t.id == id {
+            return Some(t)
+          }
+        }
+        None
+      }
+    }
+  }, fn(a, b) { a == b })
+  let foot = v.memo_by(fn() {
+    let _ = locale()
+    match task() { Some(t) => loop_foot(m, t, static_preview~); None => LoopFoot::{ glyph: comma_ui::LoopGlyph::LoopOther, words: msg("home_widget_loop_waiting"), failed: false, running: false } }
+  }, fn(a, b) { a == b })
+  let name = fn() { match task() { Some(t) if t.title != "" => t.title; _ => title } }
+  let said = fn() { match task() { Some(t) => preview_line(t.report.trim(" \t\r\n").to_string(), 400); None => "" } }
+  let body = fn(b : view::View) {
+    let _ = b.fill()
+    let _ = b.box(fn(top : view::View) -> Unit {
+      if static_preview {
+        let _ = top
+        .fill()
+        .min_height(view::Live::Is(Some(0.0)))
+        .clips(view::Live::Is(true))
+        .padding(view::Live::Is((widget_pad, widget_pad, widget_pad, comma_tokens::space_xs)))
+        .gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = top.box(fn(head_box : view::View) -> Unit {
+          let _ = head_box.shrink(view::Live::Is(0.0))
+          if large {
+            widget_head(head_box, ink, widget_glyph("ArrowsRepeatIcon", fn() { ink.tone(WidgetTone::ToneOn) }), name, covered~)
+          } else {
+            let _ = words_node(head_box, name, widget_words_role, fn() { ink.primary() }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
+          }
+        })
+        let _ = words_node(top, said, widget_words_role, fn() { ink.secondary() }, wrap=true, max_lines=if large { 4 } else { 3 })
+      } else {
+        let max_cap = if large { 8 } else { 3 }
+        let top_h : signals::Ref[Double] = signals::ref_new(0.0)
+        let head_h : signals::Ref[Double] = signals::ref_new(if large { 20.0 } else { 36.0 })
+        let body_lines : signals::Signal[Int] = signals::signal(if large { 6 } else { 3 })
+        let recompute_lines = fn() {
+          if top_h.v <= 0.0 {
+            return
+          }
+          let avail_h = top_h.v - widget_pad - comma_tokens::space_xs - head_h.v - comma_tokens::space_xs
+          let raw = ((avail_h + 0.5) / 18.0).to_int()
+          let clamped = if raw < 1 { 1 } else if raw > max_cap { max_cap } else { raw }
+          if body_lines.untracked() != clamped {
+            body_lines.set(clamped)
+          }
+        }
+        let _ = top
+        .fill()
+        .min_height(view::Live::Is(Some(0.0)))
+        .clips(view::Live::Is(true))
+        .padding(view::Live::Is((widget_pad, widget_pad, widget_pad, comma_tokens::space_xs)))
+        .gap(view::Live::Is(comma_tokens::space_xs))
+        .on_layout(fn(_x : Double, _y : Double, _w : Double, h : Double) {
+          if top_h.v != h {
+            top_h.v = h
+            recompute_lines()
+          }
+        })
+        let _ = top.box(fn(head_box : view::View) -> Unit {
+          let _ = head_box.shrink(view::Live::Is(0.0)).on_layout(fn(_x : Double, _y : Double, _w : Double, h : Double) {
+            if head_h.v != h {
+              head_h.v = h
+              recompute_lines()
+            }
+          })
+          if large {
+            widget_head(head_box, ink, widget_glyph("ArrowsRepeatIcon", fn() { ink.tone(WidgetTone::ToneOn) }), name, covered~)
+          } else {
+            let _ = words_node(head_box, name, widget_words_role, fn() { ink.primary() }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
+          }
+        })
+        top.switch_by(fn() { body_lines.get() }, contents=true, fn(slot : view::View, lines : Int) -> Unit {
+          let _ = words_node(slot, said, widget_words_role, fn() { ink.secondary() }, wrap=true, max_lines=lines)
+        })
+      }
+    })
+    let _ = b.box(fn(end : view::View) -> Unit {
+      let _ = end.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((widget_pad, comma_tokens::space_sm, widget_pad, widget_pad)))
+      end.switch_by(fn() { (foot().glyph, !static_preview && foot().running) }, fn(g : view::View, k : (comma_ui::LoopGlyph, Bool)) -> Unit {
+        if k.1 {
+          comma_ui::task_status_spin(comma_ui::icon_node(g, ic("LoaderIcon"), comma_ui::tw(3.5), fn() { ink.tone(WidgetTone::ToneNext) }))
+        } else {
+          let _ = comma_ui::loop_glyph_node(g, k.0, comma_ui::tw(3.5))
+        }
+      })
+      let w = words_node(end, fn() { foot().words }, comma_tokens::type_scale_text_xs, fn() { if foot().failed { comma_ui::colors().text_error_primary } else { ink.tertiary() } }, max_lines=1, tabular=true)
+      let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    })
+  }
+  if static_preview {
+    let _ = v.box(body)
+  } else {
+    let _ = plain_button(v, fn() { name() + ", " + foot().words }, fn() { (open_task_of(m))(id) }, body)
+  }
+}
+
+///|
+/// A Loop's card: what it said last, and at its foot when it checked, that it is checking, or why it stopped. A press
+/// opens its Task.
+fn loop_card(v : view::View, f : Frame, ink : SpaceInk, id : String, title : String, large : Bool, covered : () -> Double) -> Unit {
+  loop_card_face(v, f.model, ink, id, title, large, covered, static_preview=false)
+}
+
+// ---- A page Comma made, and one it is making
+
+// (what Home reads its day from has answered: before that nothing is said to be missing)
+fn home_settled(m : comma_app_state::AppModel) -> Bool {
+  m.recommendations.get().state != "" || m.upcoming_meetings.get().calendar_connected
+}
+
+fn has_app(m : comma_app_state::AppModel, keys : Array[String]) -> Bool {
+  for s in daily_source_rows(m) {
+    if keys.contains(app_key(s.app_id)) {
+      return true
+    }
+  }
+  false
+}
+
+fn home_has_calendar(m : comma_app_state::AppModel) -> Bool {
+  if m.upcoming_meetings.get().calendar_connected {
+    return true
+  }
+  for s in daily_sources(m) {
+    if calendar_capable_app(s) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The card of a widget being made: nothing but the grid over it (`making_over`) while Comma makes it, said aloud. One
+/// that waits for an app says which, and connects it; one that could not be made is asked for again, or let go.
+fn making_card(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[comma_app_state::HomeWidget], covered : () -> Double) -> Unit {
+  let m = f.model
+  let act = fn(a : comma_app_state::SpacesAct) { m.act(comma_app_state::AppAction::Spaces(a)) }
+  let _ = v.fill().padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad))).gap(view::Live::Is(comma_tokens::space_md))
+  let glyph = widget_glyph("SparklesIcon", fn() { ink.tertiary() })
+  let stands = making_stands(v, widget)
+  v.switch_by(stands, fn(b : view::View, now : MakingIs) -> Unit {
+    let _ = b.fill().gap(view::Live::Is(comma_tokens::space_md))
+    match now {
+      MakingIs::MakingNow => {
+        let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("home_widget_making"))) }))
+      }
+      MakingIs::MakingFailed => {
+        widget_head(b, ink, glyph, fn() { match widget() { Some(w) => w.title; None => "" } }, covered~)
+        let _ = words_node(b, fn() { msg("home_widget_make_failed") }, widget_words_role, fn() { ink.secondary() }, wrap=true)
+        let _ = spring_node(b)
+        let _ = b.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+          let id = fn() -> String { match signals::untracked(widget) { Some(w) => w.id; None => "" } }
+          let _ = widget_button(r, ink, fn() { msg("tasks_try_again") }, fn() { act(comma_app_state::SpacesAct::SpacesAskAgain(id())) })
+          let _ = text_button(r, fn() { msg("people_cancel") }, fn() { act(comma_app_state::SpacesAct::SpacesRemove(id(), "")) }, comma_tokens::type_scale_text_sm, fn() { ink.secondary() }, weight=comma_tokens::weight_medium, pad=(comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs), wash=fn() { ink.hover(1.0) })
+        })
+      }
+    }
+  })
+}
+
+// (whether a page is drawn as a card of its own: a `surface`, which fills the tile with its ground, edge and name. A
+// page of any other shape is set into Home's card)
+fn page_is_card(w : comma_app_state::HomeWidget) -> Bool {
+  match w.page {
+    Some(p) =>
+      match parse_declarative_view(p.payload_json) {
+        DeclarativeParse::Declarative(root, _) => root.get_str("type") == Some("surface")
+        DeclarativeParse::Cir(doc) => cir_root(doc).get_str("type") == Some("Surface")
+        _ => false
+      }
+    None => false
+  }
+}
+
+///|
+/// A page Comma made, as a tile (`ViewSize::Regular` or `Large`). Regular tiles open on card press; Large tiles already
+/// show their full surface in-place and only open the side drawer on an explicit `{ "expand": true }` action or context menu.
+fn page_tile(v : view::View, f : Frame, ink : SpaceInk, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, covered : () -> Double) -> Unit {
+  let m = f.model
+  let name = fn() { match widget() { Some(w) => w.title; None => "" } }
+  let open = fn() {
+    match signals::untracked(widget) { Some(w) => m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesExpand(w.id))); None => () }
+  }
+  let body = fn(b : view::View) -> Unit {
+    let _ = duv_tile_part(b, size)
+    b.switch_by(fn() { match widget() { Some(w) => Some(page_is_card(w)); None => None } }, fn(face : view::View, own : Option[Bool]) -> Unit {
+      let _ = duv_tile_part(face, size)
+      guard own is Some(own) else { return }
+      if !own {
+        let _ = face.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad))).gap(view::Live::Is(comma_tokens::space_md))
+        widget_head(face, ink, widget_glyph("SparklesIcon", fn() { ink.tone(WidgetTone::ToneNext) }), name, covered~)
+      }
+      let at = face.box(fn(at : view::View) -> Unit { let _ = duv_tile_part(at, size) })
+      page_live(at, m, widget, size, Some(open))
+    })
+  }
+  if size == ViewSize::Large {
+    let _ = v.box(body)
+  } else {
+    let _ = plain_button(v, name, open, body)
+  }
+}
+
+// (the page of `widget` in `v`, kept as it goes from one version to the next)
+fn page_live(v : view::View, m : comma_app_state::AppModel, widget : () -> Option[comma_app_state::HomeWidget], size : ViewSize, expand : Option[() -> Unit]) -> Unit {
+  guard signals::untracked(widget) is Some(w) && w.page is Some(first) else { return }
+  // (one taken off stays as it was while it leaves)
+  let kept = signals::ref_new(first)
+  let page = v.memo_by(fn() {
+    match widget() {
+      Some(w) => match w.page { Some(p) => kept.v = p; None => () }
+      None => ()
+    }
+    kept.v
+  }, fn(a, b) { a == b })
+  // (a tile's drawings take the Space's colour, Plain's the ink; opened whole it stands outside every Space)
+  let themed = fn() -> Bool { size.is_tile() && comma_ui::theme_sample() is Some(_) }
+  ui_widget_live_node(v, m, page, size=fn() { size }, themed~, expand?=expand, widget_id=fn() { match signals::untracked(widget) { Some(w) => w.id; None => "" } })
+}

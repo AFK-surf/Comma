@@ -855,4 +855,56 @@ defmodule CommaWeb.RecommendationOutlookMemberSourceTest do
     refute Map.has_key?(r429, :source_lanes)
     refute_received {:chunk_fid, "r7"}
   end
+
+  test "Calendar selects isAllDay and preserves it only for all-day events" do
+    test_pid = self()
+
+    request = fn "GET", url, _opts ->
+      uri = URI.parse(url)
+      query = URI.decode_query(uri.query || "")
+
+      case uri.path do
+        "/v1.0/me" ->
+          {:ok, %{"id" => "user-1", "mail" => "me@example.com"}}
+
+        "/v1.0/me/calendarView" ->
+          send(test_pid, {:calendar_select, query["$select"]})
+
+          {:ok,
+           %{
+             "value" => [
+               %{
+                 "id" => "allday-1",
+                 "subject" => "My Birthday",
+                 "isAllDay" => true,
+                 "start" => %{"dateTime" => "2026-12-28T00:00:00.0000000", "timeZone" => "UTC"},
+                 "end" => %{"dateTime" => "2026-12-29T00:00:00.0000000", "timeZone" => "UTC"},
+                 "webLink" => "https://outlook.office.com/calendar/allday-1",
+                 "organizer" => %{"emailAddress" => %{"address" => "me@example.com"}}
+               },
+               %{
+                 "id" => "timed-1",
+                 "subject" => "Design review",
+                 "isAllDay" => false,
+                 "start" => %{"dateTime" => "2026-12-28T10:00:00.0000000", "timeZone" => "UTC"},
+                 "end" => %{"dateTime" => "2026-12-28T10:30:00.0000000", "timeZone" => "UTC"},
+                 "webLink" => "https://outlook.office.com/calendar/timed-1",
+                 "organizer" => %{"emailAddress" => %{"address" => "me@example.com"}}
+               }
+             ]
+           }}
+
+        _ ->
+          {:ok, %{"value" => []}}
+      end
+    end
+
+    assert {:ok, %{"items" => items}, _} = Source.read(request, ~U[2026-12-28 08:00:00Z])
+    assert_received {:calendar_select, select}
+    assert select =~ "isAllDay"
+
+    by_id = Map.new(items, &{&1["id"], &1})
+    assert by_id["allday-1"]["isAllDay"] == true
+    refute Map.has_key?(by_id["timed-1"], "isAllDay")
+  end
 end

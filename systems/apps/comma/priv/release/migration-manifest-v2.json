@@ -9190,6 +9190,45 @@
       "repair": "concurrent_index_retry"
     },
     {
+      "id": "salix-20261227030000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261227030000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261227030000_add_stats_row_count_to_stations.exs",
+      "checksum": "sha256:6fa2df0f6d7f86564847f4bf80c507c835dad42ef26f089b512c98c0e2ce721b",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "timeoutSeconds": 60,
+        "lockBudgetSeconds": 5
+      },
+      "postconditions": [
+        "postgres.column/salix_stations.stats_row_count=present",
+        "postgres.column/salix_stillfail_stations.stats_row_count=present"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261227030100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261227030100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261227030100_index_salix_station_stats_index_evict.exs",
+      "checksum": "sha256:6ab5d0aeda4a7761aed017684be89bdf35382a7b3bb811920437c6d9e6772632",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "postgres.index/salix_station_stats_index_station_task_evict_idx=valid",
+        "postgres.index/salix_station_stats_index_station_usage_evict_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
       "id": "salix-20261227050000",
       "owner": "salix_store",
       "store": "postgres",
@@ -9240,6 +9279,174 @@
         "postgres.column/comma_user_desktop_flags.home_spaces_enabled=present"
       ],
       "repair": "rerun_step"
+    },
+    {
+      "id": "billing-20261228000101",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261228000101,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261228000101_seed_gpt62_and_gpt63_pricing.exs",
+      "checksum": "sha256:163d69cb64e68fb09957ee83b56337e59182a64ef5e73d0732f95fad6823fe2c",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.meter_pricing_catalog/openai:gpt-6.2-sol-gpt-6.2-astra-and-gpt-6.3-astra=prices-seeded",
+        "billing_core.meter_pricing_catalog/cloudflare-ai-gateway:gpt-6.2-sol-gpt-6.2-astra-and-gpt-6.3-astra=prices-seeded",
+        "billing_core.meter_pricing_catalog/openrouter:gpt-6.2-sol-gpt-6.2-astra-and-gpt-6.3-astra=prices-seeded",
+        "billing_core.meter_pricing_catalog/vercel-ai-gateway:gpt-6.2-sol-gpt-6.2-astra-and-gpt-6.3-astra=prices-seeded",
+        "billing_core.meter_pricing_catalog/opencode:gpt-6.2-sol-gpt-6.2-astra-and-gpt-6.3-astra=prices-seeded",
+        "billing_core.meter_pricing_catalog/azure-openai:gpt-6.2-sol-and-gpt-6.2-astra=prices-seeded"
+      ]
+    },
+    {
+      "id": "billing-20261228130000",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261228130000,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261228130000_seed_router_token_prices.exs",
+      "checksum": "sha256:db81f6b9887355f65e60a4948ccc989d0eef2fbf9c5ec9e0f9725c894c59ef30",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.meter_pricing_catalog/openrouter:deepseek/deepseek-v4.1-flash-1017=prices-seeded",
+        "billing_core.meter_pricing_catalog/openrouter:deepseek/deepseek-v4.1-flash-1214=prices-seeded",
+        "billing_core.meter_pricing_catalog/openrouter:deepseek/deepseek-v4.1-flash=prices-seeded",
+        "billing_core.meter_pricing_catalog/cloudflare-ai-gateway:google-ai-studio/gemini-4-helium=prices-seeded"
+      ]
+    },
+    {
+      "id": "billing-20261229024500",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261229024500,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261229024500_relax_stripe_event_payload_digest.exs",
+      "checksum": "sha256:031f27c16583e8fd383aea0b406855cfcb94dab9da67ef86985fb68c9a911fb2",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "postgres.column/billing_stripe_events.payload_digest=nullable"
+      ]
+    },
+    {
+      "id": "salix-20261229010000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261229010000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261229010000_add_home_widget_seed_keys.exs",
+      "checksum": "sha256:08b16d2b5d116051daf2f5d7aed1d45e36da7768d4c1328aea20d3255f6e8f4e",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/home_widgets.seed_key=present-nullable",
+        "postgres.column/home_spaces.dismissed_seed_keys=present",
+        "postgres.column/home_workspace_revisions.defaults_seeded_at=present-nullable"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261229010100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261229010100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261229010100_index_home_widgets_seed_key.exs",
+      "checksum": "sha256:3e479840c838e466727882b62795cd3b366bd0bdeb139dc693ca48a2c68dc55d",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "postgres.index/home_widgets_workspace_seed_key_uidx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "billing-20261229130000",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261229130000,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261229130000_create_billing_media_jobs.exs",
+      "checksum": "sha256:4e878453d7e9c82df8bd5b0447974f0a7c29444ff995f3d4e334b6c6350fd709",
+      "postconditions": [
+        "postgres.column/credit_grants.held_credits=ready",
+        "postgres.constraint/credit_grants_held_credits_check=present",
+        "postgres.table/billing_media_jobs=ready",
+        "postgres.index/billing_media_jobs_account_idempotency_uidx=ready",
+        "postgres.index/billing_media_jobs_deadline_idx=ready",
+        "postgres.index/billing_media_jobs_lease_idx=ready"
+      ]
+    },
+    {
+      "id": "billing-20261229130100",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261229130100,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261229130100_validate_credit_grants_held_credits.exs",
+      "checksum": "sha256:1e53e5fbdeb3a9118211f7239235692576dca8fd09c77ba1506ddec2c2245868",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "postgres.constraint/credit_grants_held_credits_check=validated"
+      ]
+    },
+    {
+      "id": "billing-20261229130400",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261229130400,
+      "phase": "expand",
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261229130400_add_personal_auto_topup_settings.exs",
+      "checksum": "sha256:5bb046052a52d05cc13a4a7dd8b00557a8a0f439f74e5f0fdb462b1c0beee860",
+      "postconditions": [
+        "postgres.column/billing_one_time_purchases.period_end=nullable",
+        "postgres.column/org_auto_topup_jobs.org_id=nullable",
+        "billing_core.migration-ledger/20261229130400=personal-auto-topup-settings-ready"
+      ]
+    },
+    {
+      "id": "billing-20261229130401",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261229130401,
+      "phase": "expand",
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261229130401_index_personal_auto_topup_jobs.exs",
+      "checksum": "sha256:ead882b7a9bfafdd3d3c4fb426b58af0dafc3b8add711e1eb9a0df210c1780b1",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 900
+      },
+      "postconditions": [
+        "postgres.index/org_auto_topup_jobs_org_inflight_v2_uidx=valid",
+        "postgres.index/org_auto_topup_jobs_personal_inflight_uidx=valid",
+        "postgres.index/org_auto_topup_jobs_personal_completed_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "billing-20261229160000",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261229160000,
+      "phase": "expand",
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261229160000_add_package_multiplier_overrides.exs",
+      "checksum": "sha256:0d94dc600117b772d0caa56a9c4b5cc1a71dfbbc8d422d442b08fecbb17867a9",
+      "postconditions": [
+        "postgres.column/billing_package_versions.credit_multipliers_override=ready",
+        "postgres.column/billing_package_versions.override_revision=ready",
+        "postgres.column/billing_package_versions.override_updated_at=ready",
+        "postgres.column/billing_package_versions.override_updated_by_command_id=ready"
+      ]
     }
   ],
   "orderingConstraints": [
@@ -9418,6 +9625,26 @@
     {
       "before": "salix-20261220150000",
       "after": "salix-20261220150100"
+    },
+    {
+      "before": "salix-20261227050000",
+      "after": "salix-20261229010000"
+    },
+    {
+      "before": "salix-20261229010000",
+      "after": "salix-20261229010100"
+    },
+    {
+      "before": "billing-20261229130100",
+      "after": "billing-20261229130400"
+    },
+    {
+      "before": "billing-20261229130400",
+      "after": "billing-20261229130401"
+    },
+    {
+      "before": "billing-20261229130401",
+      "after": "billing-20261229160000"
     }
   ]
 }

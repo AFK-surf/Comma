@@ -8,6 +8,7 @@ defmodule SalixAgent.AudioTranscriber do
         }
 
   @type result :: %{
+          optional(:media_job) => :exempt | map(),
           transcript: String.t(),
           duration_seconds: pos_integer(),
           chunks: [chunk()]
@@ -33,7 +34,8 @@ defmodule SalixAgent.AudioTranscriber do
                 locale: String.t(),
                 max_audio_bytes: pos_integer(),
                 max_duration_seconds: pos_integer(),
-                batch_timeout_ms: pos_integer()
+                batch_timeout_ms: pos_integer(),
+                media_billing_context: map()
               ]
             ) ::
               {:ok, result()} | {:error, term()}
@@ -48,13 +50,30 @@ defmodule SalixAgent.AudioTranscriber do
         {:error, :asr_not_configured}
 
       module ->
-        if opts != [] and function_exported?(module, :transcribe, 3),
-          do: module.transcribe(agent_id, path, opts),
-          else: module.transcribe(agent_id, path)
+        dispatch(module, agent_id, path, opts)
     end
   end
 
   def transcribe(_agent_id, _path, _opts), do: {:error, :invalid_asr_source}
+
+  defp dispatch(module, agent_id, path, opts) do
+    loaded? = Code.ensure_loaded?(module)
+    supports_opts? = loaded? and function_exported?(module, :transcribe, 3)
+
+    cond do
+      Keyword.has_key?(opts, :media_billing_context) and not supports_opts? ->
+        {:error, {:asr_billing, :unsupported_transcriber}}
+
+      opts != [] and supports_opts? ->
+        module.transcribe(agent_id, path, opts)
+
+      loaded? ->
+        module.transcribe(agent_id, path)
+
+      true ->
+        {:error, :asr_not_configured}
+    end
+  end
 
   @doc """
   What a log line may say about a failed transcription: the step that failed

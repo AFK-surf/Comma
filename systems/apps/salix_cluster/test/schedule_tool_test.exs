@@ -22,7 +22,14 @@ defmodule SalixCluster.ScheduleToolTest do
     @behaviour SalixAgent.Tools.ImRouter
 
     def set_owner(pid), do: SystemsRuntime.PersistentTerm.put({__MODULE__, :owner}, pid)
-    def clear_owner, do: SystemsRuntime.PersistentTerm.erase({__MODULE__, :owner})
+
+    def set_chat_history(messages) when is_list(messages),
+      do: SystemsRuntime.PersistentTerm.put({__MODULE__, :chat_history}, messages)
+
+    def clear_owner do
+      SystemsRuntime.PersistentTerm.erase({__MODULE__, :owner})
+      SystemsRuntime.PersistentTerm.erase({__MODULE__, :chat_history})
+    end
 
     @impl true
     def list_connects(_agent_id),
@@ -34,6 +41,15 @@ defmodule SalixCluster.ScheduleToolTest do
        %{
          "provider" => "feishu",
          "apis" => [
+           %{
+             "name" => "feishu.get_chat_history",
+             "safety" => "read",
+             "description" => "Read recent messages in a Feishu chat.",
+             "parameters" => %{
+               "chat_id" => "Required source chat ID."
+             },
+             "required_params" => ["chat_id"]
+           },
            %{
              "name" => "feishu.send_text",
              "description" => "Send a proactive Feishu group message.",
@@ -58,8 +74,127 @@ defmodule SalixCluster.ScheduleToolTest do
         {:im_provider_call, agent_id, provider, api, args}
       )
 
-      {:ok, %{"message_id" => "om_scheduled"}}
+      case api do
+        "feishu.get_chat_history" ->
+          history = SystemsRuntime.PersistentTerm.get({__MODULE__, :chat_history}, [])
+          {:ok, %{"messages" => history}}
+
+        _ ->
+          {:ok, %{"message_id" => "om_scheduled"}}
+      end
     end
+  end
+
+  defmodule SourceDrivenCheckbackLLM do
+    @behaviour SalixAgent.LLM
+
+    @impl true
+    def complete(messages, _tools) do
+      completed =
+        messages
+        |> Enum.reverse()
+        |> Enum.take_while(&(to_string(field(&1, :role)) != "user"))
+        |> Enum.reverse()
+        |> Enum.flat_map(&completed_tool_results/1)
+
+      case List.last(completed) do
+        nil ->
+          {:assistant, "checking latest chat history",
+           [
+             %{
+               id: next_id("read"),
+               name: "call",
+               args: %{
+                 "tool" => "im_api.feishu.get_chat_history",
+                 "params" => %{"connect_id" => "fs-reminders", "chat_id" => "oc_team"}
+               }
+             }
+           ]}
+
+        last_content ->
+          case Jason.decode(last_content) do
+            {:ok, %{"messages" => history}} when is_list(history) ->
+              if Enum.any?(history, &(&1["answered"] == true)) do
+                {:assistant, "already answered, staying silent", [done_call()]}
+              else
+                {:assistant, "still unanswered, posting verified answer",
+                 [
+                   %{
+                     id: next_id("send"),
+                     name: "call",
+                     args: %{
+                       "tool" => "im_api.feishu.send_text",
+                       "params" => %{
+                         "connect_id" => "fs-reminders",
+                         "receive_id" => "oc_team",
+                         "text" => "Verified answer after checkback",
+                         "mentions" => [],
+                         "mention_all" => false
+                       }
+                     }
+                   }
+                 ]}
+              end
+
+            _ ->
+              {:assistant, "done", [done_call()]}
+          end
+      end
+    end
+
+    @impl true
+    def complete_stream(messages, tools, _on_delta), do: complete(messages, tools)
+
+    @impl true
+    def complete_stream(messages, tools, _on_delta, _opts), do: complete(messages, tools)
+
+    defp completed_tool_results(msg) do
+      role = to_string(field(msg, :role))
+      content = content_text(field(msg, :content))
+
+      case {role, Jason.decode(content)} do
+        {"runtime", {:ok, %{"type" => "tool_call_completed", "result" => %{"content" => body}}}}
+        when is_binary(body) ->
+          [body]
+
+        {"tool", {:ok, %{"status" => "running"}}} ->
+          []
+
+        {"tool", _} ->
+          [content]
+
+        _ ->
+          []
+      end
+    end
+
+    defp done_call do
+      %{
+        id: next_id("end_turn"),
+        name: "end_turn",
+        args: %{"outcome" => "done", "no_reply" => true}
+      }
+    end
+
+    defp next_id(prefix),
+      do: "#{prefix}_#{SystemsRuntime.Proc.unique_integer([:positive, :monotonic])}"
+
+    defp content_text(value) when is_binary(value), do: value
+
+    defp content_text(blocks) when is_list(blocks) do
+      Enum.map_join(blocks, "\n", fn
+        %{"text" => text} when is_binary(text) -> text
+        %{text: text} when is_binary(text) -> text
+        text when is_binary(text) -> text
+        other -> inspect(other)
+      end)
+    end
+
+    defp content_text(nil), do: ""
+    defp content_text(other), do: inspect(other)
+
+    defp field(msg, key) when is_map(msg),
+      do: Map.get(msg, key, Map.get(msg, Atom.to_string(key)))
   end
 
   setup do
@@ -455,6 +590,211 @@ defmodule SalixCluster.ScheduleToolTest do
       assert message.content =~ "im_api.feishu.send_text"
       assert message.content =~ "receive_id=\"oc_team\""
       assert :ok = SalixAgent.TestSupport.await_session_quiet(ctx.agent_id, ctx.session_id)
+    end
+
+    test "own_work deferred checkback deduplicates, enforces one-shot run_at, fires once, auto-deletes, and allows reuse after firing" do
+      agent_id = SalixAgent.TestSupport.new_agent_id()
+
+      router =
+        SalixAgent.TestSupport.create_control_agent!(agent_id, %{
+          "name" => "Checkback Router",
+          "role" => "router"
+        })
+
+      {:ok, session_id} = SalixStore.RuntimeIds.persisted_router_session_id(router)
+      {:ok, _pid} = SalixAgent.Fleet.ensure_started(agent_id, create: false)
+
+      SystemsRuntime.put_env(:salix_agent, :im_provider_mod, FakeIMProvider)
+      SystemsRuntime.put_env(:salix_agent, :llm, SourceDrivenCheckbackLLM)
+      FakeIMProvider.set_owner(SystemsRuntime.Proc.self())
+      FakeIMProvider.set_chat_history([%{"message_id" => "om_q1", "text" => "open question"}])
+
+      group_id = router["group_id"]
+
+      person_a = %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "source_message_id" => "slack:C_TEAM:1.0",
+        "source_participant_id" => "U_A",
+        "agent_group_id" => group_id,
+        "principal_ref" => %{"connect_id" => "sl_1", "subject_id" => "U_A"}
+      }
+
+      person_b = %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "source_message_id" => "slack:C_TEAM:2.0",
+        "source_participant_id" => "U_B",
+        "agent_group_id" => group_id,
+        "principal_ref" => %{"connect_id" => "sl_1", "subject_id" => "U_B"}
+      }
+
+      base_ctx =
+        %{
+          agent_id: agent_id,
+          session_id: session_id,
+          group_id: group_id,
+          tenant_id: router["tenant_id"],
+          role: "router",
+          runtime_kind: :internal,
+          source_message_ids: [person_a["source_message_id"], person_b["source_message_id"]],
+          trusted_origins: [person_a, person_b],
+          acting: :unnamed,
+          visible_reply_guard: :clean,
+          visible_reply_phase: :clean
+        }
+        |> SalixAgent.TestSupport.with_plugin_projection()
+
+      dispatch_ctx =
+        Map.put(
+          base_ctx,
+          :tool_disclosure,
+          SalixAgent.ToolDisclosure.materialize("router", :internal, base_ctx)
+        )
+
+      call_schedule = fn args ->
+        [res] =
+          SalixAgent.SessionToolDispatch.execute(
+            [%{"id" => "chk1", "name" => "schedule.create", "args" => args}],
+            dispatch_ctx
+          )
+
+        res
+      end
+
+      dedupe_key = "checkback:C_TEAM:1.0"
+      prompt1 = "Re-check unanswered question in C_TEAM thread 1.0"
+
+      # 1. own_work: true + run_at + dedupe_key succeeds with no ifc_creator and no receipt.
+      res1 =
+        call_schedule.(%{
+          "own_work" => true,
+          "run_at" => "2027-01-02T10:10:00Z",
+          "dedupe_key" => dedupe_key,
+          "prompt" => prompt1
+        })
+
+      refute res1.error
+      sched1 = Jason.decode!(res1.content)
+      id1 = sched1["id"]
+      run_at1 = sched1["run_at"]
+      assert sched1["receipt"] == %{"status" => "not_sent"}
+      refute Map.has_key?(sched1, "deduplicated")
+      assert {:ok, stored1} = Schedules.get(id1)
+      refute Map.has_key?(stored1, "ifc_creator")
+
+      # 2. Duplicate call with the same dedupe_key returns deduplicated: true and same id.
+      res_dup =
+        call_schedule.(%{
+          "own_work" => true,
+          "run_at" => "2027-01-02T10:15:00Z",
+          "dedupe_key" => dedupe_key,
+          "prompt" => "duplicate prompt"
+        })
+
+      refute res_dup.error
+      sched_dup = Jason.decode!(res_dup.content)
+      assert sched_dup["id"] == id1
+      assert sched_dup["deduplicated"] == true
+      assert sched_dup["receipt"] == %{"status" => "not_sent", "reason" => "deduplicated"}
+      assert {:ok, [%{"id" => ^id1}]} = Schedules.list_by_agents([agent_id])
+
+      # 3. own_work: true with interval_minutes, cron, or missing dedupe_key fails and writes nothing.
+      for bad_args <- [
+            %{
+              "own_work" => true,
+              "interval_minutes" => 5,
+              "dedupe_key" => "checkback:bad:interval",
+              "prompt" => "bad"
+            },
+            %{
+              "own_work" => true,
+              "cron" => "*/5 * * * *",
+              "dedupe_key" => "checkback:bad:cron",
+              "prompt" => "bad"
+            },
+            %{
+              "own_work" => true,
+              "run_at" => "2027-01-02T10:20:00Z",
+              "prompt" => "missing dedupe key"
+            }
+          ] do
+        bad_res = call_schedule.(bad_args)
+        assert bad_res.error
+      end
+
+      assert {:ok, [%{"id" => ^id1}]} = Schedules.list_by_agents([agent_id])
+
+      # 4. Advance clock and run_once: fires once into Router session, reads source,
+      # replies once, auto-deletes, and second sweep does not re-send.
+      assert {:ok, %{fired: [^id1], failed: []}} = Schedules.run_once(now: run_at1)
+
+      settle_receive(
+        {:im_provider_call, ^agent_id, "feishu", "feishu.get_chat_history",
+         %{
+           "connect_id" => "fs-reminders",
+           "params" => %{"chat_id" => "oc_team"}
+         }}
+      )
+
+      settle_receive(
+        {:im_provider_call, ^agent_id, "feishu", "feishu.send_text",
+         %{
+           "connect_id" => "fs-reminders",
+           "params" => %{
+             "receive_id" => "oc_team",
+             "text" => "Verified answer after checkback",
+             "mentions" => [],
+             "mention_all" => false
+           }
+         }}
+      )
+
+      assert {:error, :not_found} = Schedules.get(id1)
+      assert {:ok, %{fired: [], already_fired: []}} = Schedules.run_once(now: run_at1 + 1)
+      settle_refute_receive({:im_provider_call, ^agent_id, "feishu", "feishu.send_text", _}, 300)
+
+      session_ctx = %{agent_id: agent_id, session_id: session_id}
+      assert eventually(fn -> user_message_count(session_ctx, prompt1) == 1 end)
+      assert :ok = SalixAgent.TestSupport.await_session_quiet(agent_id, session_id)
+
+      # 5. After auto-deletion, a future run_at with the same dedupe_key creates,
+      # fires once, reads updated source showing an answer, and stays silent.
+      FakeIMProvider.set_chat_history([
+        %{"message_id" => "om_q1", "text" => "open question"},
+        %{"message_id" => "om_a1", "text" => "already answered", "answered" => true}
+      ])
+
+      prompt2 = "Re-check follow-up question in C_TEAM thread 1.0"
+
+      res2 =
+        call_schedule.(%{
+          "own_work" => true,
+          "run_at" => "2027-01-02T11:10:00Z",
+          "dedupe_key" => dedupe_key,
+          "prompt" => prompt2
+        })
+
+      refute res2.error
+      sched2 = Jason.decode!(res2.content)
+      id2 = sched2["id"]
+      run_at2 = sched2["run_at"]
+      assert id2 == id1
+      refute Map.has_key?(sched2, "deduplicated")
+      assert {:ok, %{fired: [^id2], failed: []}} = Schedules.run_once(now: run_at2)
+
+      settle_receive(
+        {:im_provider_call, ^agent_id, "feishu", "feishu.get_chat_history",
+         %{
+           "connect_id" => "fs-reminders",
+           "params" => %{"chat_id" => "oc_team"}
+         }}
+      )
+
+      settle_refute_receive({:im_provider_call, ^agent_id, "feishu", "feishu.send_text", _}, 300)
+      assert {:error, :not_found} = Schedules.get(id2)
+      assert eventually(fn -> user_message_count(session_ctx, prompt2) == 1 end)
+      assert :ok = SalixAgent.TestSupport.await_session_quiet(agent_id, session_id)
     end
   end
 

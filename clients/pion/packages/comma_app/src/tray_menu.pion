@@ -743,7 +743,7 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
       push_row(rows, row_ids, "action:quick-cua", TrayRowKind::ActionRow(msg("electron_tray_quick_control_computer"), tray_shortcut_display(keys, m.platform), TrayMenuAction::QuickCua, false, false, false, false, "", false))
     _ => ()
   }
-  if mac && signed_in && extras.point_to_ask_enabled {
+  if (mac || win) && signed_in && extras.point_to_ask_enabled {
     push_row(rows, row_ids, "action:point-ask", TrayRowKind::ActionRow(msg("electron_tray_point_to_ask"), extras.point_to_ask_hint, TrayMenuAction::PointAsk, false, false, false, false, "", false))
   }
 

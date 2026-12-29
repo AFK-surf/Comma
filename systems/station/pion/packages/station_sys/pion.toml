@@ -1,0 +1,42 @@
+[package]
+name = "station_sys"
+version = "0.1.0"
+
+[dependencies]
+host_shim = { workspace = true }
+fs = { workspace = true }
+os = { workspace = true }
+rand = { workspace = true }
+ioerr = { workspace = true }
+
+[link.linux]
+c_sources = ["native/station_sys.c"]
+libs = ["pthread", "dl", "m"]
+
+[link.macos]
+c_sources = ["native/station_sys.c"]
+frameworks = ["CoreServices"]
+libs = ["pthread", "m"]
+
+[link.windows]
+c_sources = ["native/station_sys.c"]
+libs = ["ws2_32", "bcrypt", "advapi32", "kernel32", "iphlpapi", "shell32"]
+
+[link.test.linux]
+c_sources = [
+  "../host_shim/native/station_host.c",
+  "../host_shim/native/host_shell_test_stub.c",
+]
+
+[link.test.macos]
+c_sources = [
+  "../host_shim/native/station_host.c",
+  "../host_shim/native/host_shell_test_stub.c",
+]
+
+[link.test.windows]
+c_sources = [
+  "../host_shim/native/station_host.c",
+  "../host_shim/native/host_shell_test_stub.c",
+]
+libs = ["shell32", "kernel32"]

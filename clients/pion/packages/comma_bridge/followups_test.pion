@@ -579,25 +579,11 @@ test "Home revisit e2e: background refresh delivering 0-card fresh snapshot in s
 }
 
 fn br_open_reel(t : ui::Tester, m : comma_app_state::AppModel) -> Unit {
-  if t.query(view::Role::Dialog, label="Decisions") is Some(_) {
+  if t.query(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing")) is Some(_) {
     return
   }
-  let sub = comma_app::greeting_subtitle(m)
-  if sub != "" && t.query(view::Role::Button, label=sub) is Some(_) {
-    t.click(view::Role::Button, label=sub)
-    t.run_shown(300.0)
-    return
-  }
-  let pill = comma_app::msg("home_deck_title")
-  if t.query(view::Role::Button, label=pill) is None {
-    let collapse = comma_app::msg("home_collapse_panel", args=[("panel", comma_app::msg("home_greet_panel"))])
-    if t.query(view::Role::Button, label=collapse) is Some(_) {
-      t.click(view::Role::Button, label=collapse)
-      t.run_shown(500.0)
-    }
-  }
-  t.click(view::Role::Button, label=pill)
-  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneDecide)))
+  t.run_shown(400.0)
 }
 
 fn r2_card_visible(t : ui::Tester) -> Bool {

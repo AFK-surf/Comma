@@ -631,11 +631,39 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTasks do
 
     recurrence =
       case SchedulePresentation.to_agent_recurrence(params) do
-        {:ok, _recurrence} -> SchedulePresentation.recurrence(params)
-        {:error, _invalid} -> nil
+        {:ok, %{"cron" => cron, "timezone" => timezone}} ->
+          if cron_reachable?(cron, timezone),
+            do: SchedulePresentation.recurrence(params),
+            else: nil
+
+        {:ok, _recurrence} ->
+          SchedulePresentation.recurrence(params)
+
+        {:error, _invalid} ->
+          nil
       end
 
     {:ok, %{"recurrence" => recurrence}}
+  end
+
+  defp cron_reachable?(cron, timezone) do
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    with {:ok, ce} <- Crontab.CronExpression.Parser.parse(cron),
+         {:ok, utc} <- DateTime.from_unix(now_ms, :millisecond),
+         {:ok, zoned} <- DateTime.shift_zone(utc, timezone),
+         from =
+           zoned
+           |> DateTime.to_naive()
+           |> then(&%{&1 | second: 0, microsecond: {0, 0}})
+           |> NaiveDateTime.add(60, :second),
+         {:ok, _next} <- Crontab.Scheduler.get_next_run_date(ce, from) do
+      true
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
   end
 
   defp form_params(params) do

@@ -18,7 +18,13 @@ import type { Topic, Value } from "@comma/core-kernel";
 import { Effect, type Fiber } from "effect";
 import type { FileStreamValue } from "./contract.ts";
 import type { Ctx } from "./ctx.ts";
-import { fileRequest, fileSourceSchema, hasMediaUrl, mintMediaUrl } from "./files.ts";
+import {
+  cachedMediaUrl,
+  evictMediaUrl,
+  fileRequest,
+  fileSourceSchema,
+  hasMediaUrl,
+} from "./files.ts";
 import type { DesktopPorts } from "./host.ts";
 
 const TOPIC = "fileStream";
@@ -153,8 +159,13 @@ export class FileStreams {
           else yield* Effect.ignore(ports.closeStream(url));
           return;
         }
+        let previousUrl: string | null = null;
         for (;;) {
-          const media = yield* mintMediaUrl(this.#ctx, account, request.path);
+          if (previousUrl !== null) {
+            evictMediaUrl(account, request.path, previousUrl);
+          }
+          const media = yield* cachedMediaUrl(this.#ctx, account, request.path);
+          previousUrl = media.url;
           if (!current()) return;
           const url = ports
             ? yield* ports.openStream({ url: media.url, type: request.type })
@@ -231,7 +242,11 @@ function streamRequest(
     if (!parsed.success) return null;
     const request = fileRequest(parsed.data, ctx, activeWorkspaceId);
     return request.method === "GET"
-      ? { path: request.path, type, attachment: hasMediaUrl(parsed.data) }
+      ? {
+          path: request.path,
+          type,
+          attachment: hasMediaUrl(parsed.data, ctx, activeWorkspaceId),
+        }
       : null;
   } catch {
     return null;

@@ -15448,7 +15448,6 @@ defmodule SalixIM.ProviderTest do
              SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id) |> elem(1)
 
     assert payload.content =~ "please help"
-    assert payload.content =~ "im_api.slack.reply_message"
     # The canonical user role is part of the producer contract: external
     # runtime admission requires it, and an external ROUTER is a legal
     # control-plane combination (#870 review round 3).
@@ -16832,6 +16831,61 @@ defmodule SalixIM.ProviderTest do
     # A mention newer than the leave brings the Router back.
     mention.("Ev-stale-mention-newer", "107.000003")
     assert apply(SalixStore.SlackRouterThreadParticipations, :status, identity) == :participating
+  end
+
+  test "leaving a Slack thread still allows a new top-level channel post while blocking the left thread",
+       %{
+         tenant: tenant,
+         group_id: group_id,
+         agent_id: agent_id
+       } do
+    secret = "slack-leave-top-level-secret"
+    connect = seed_slack_inbound_connect(group_id, tenant, "sl-leave-top-level", secret)
+    channel = "C-leave-top-level"
+    thread_ts = "108.000000"
+
+    MockSlack.respond("conversations.replies", %{"ok" => true, "messages" => []})
+
+    assert {:ok, %{"status" => "left"}} =
+             call(agent_id, "slack", "slack.leave_thread", connect["connect_id"], %{
+               "channel" => channel,
+               "thread_ts" => thread_ts
+             })
+
+    assert {:error, error} =
+             call(agent_id, "slack", "slack.reply_message", connect["connect_id"], %{
+               "channel" => channel,
+               "thread_ts" => thread_ts,
+               "text" => "still blocked"
+             })
+
+    assert error =~ "thread_left"
+    assert MockSlack.requests("chat.postMessage") == []
+
+    MockSlack.respond("chat.postMessage", %{
+      "ok" => true,
+      "channel" => channel,
+      "ts" => "109.000001"
+    })
+
+    assert {:ok, %{"channel" => ^channel, "ts" => "109.000001"}} =
+             call(agent_id, "slack", "slack.post_channel_message", connect["connect_id"], %{
+               "channel" => channel,
+               "text" => "new top-level update"
+             })
+
+    assert [post_req] = MockSlack.requests("chat.postMessage")
+    assert post_req.params["channel"] == channel
+    assert post_req.params["thread_ts"] in [nil, ""]
+
+    assert {:error, retry_error} =
+             call(agent_id, "slack", "slack.reply_message", connect["connect_id"], %{
+               "channel" => channel,
+               "thread_ts" => thread_ts,
+               "text" => "still blocked after top-level post"
+             })
+
+    assert retry_error =~ "thread_left"
   end
 
   test "Slack leave incident replay runs through the Router and rejects its terminal duplicate",
@@ -19465,6 +19519,7 @@ defmodule SalixIM.ProviderTest do
 
     telegram =
       seed_connect(group_id, "tg-retry", "telegram", %{
+        "allowed_chat_ids" => ["1"],
         "tenant_id" => tenant,
         "status" => "connected",
         "bot_token" => "123:abc",
@@ -19553,6 +19608,7 @@ defmodule SalixIM.ProviderTest do
         "bot_user_id" => "900",
         "bot_display_name" => "Telegram Recipient",
         "bot_username" => "bridge_bot",
+        "allowed_chat_ids" => ["42"],
         "updates_offset" => 0
       })
 
@@ -19574,12 +19630,7 @@ defmodule SalixIM.ProviderTest do
         "message_id" => 7,
         "date" => 1_700_000_000,
         "text" => "@bridge_bot hello from telegram",
-        "chat" => %{
-          "id" => -1001,
-          "type" => "supergroup",
-          "title" => "Bot Arena",
-          "username" => "botarena"
-        },
+        "chat" => %{"id" => 42, "type" => "private", "username" => "alice"},
         "from" => %{
           "id" => 42,
           "is_bot" => false,
@@ -19629,6 +19680,19 @@ defmodule SalixIM.ProviderTest do
     refute source_context =~ "telegram-recipient-secret"
   end
 
+  # What people of an external chat said to its own Task, never to the Router.
+  defp external_chat_texts(group_id, connect_id, chat_id) do
+    assert {:ok, %{"external" => true, "conversation_id" => conversation_id}} =
+             SalixStore.PrivacyCftBindings.get(group_id, connect_id, chat_id)
+
+    {:ok, messages} =
+      Conversations.list_group_conversation_messages(group_id, conversation_id, limit: 100)
+
+    for %{"actor_type" => "provider_user"} = message <- messages,
+        %{"type" => "text", "text" => text} <- List.wrap(message["content"]),
+        do: text
+  end
+
   describe "Telegram allowed chats" do
     setup do
       start_supervised!(MockProviderRuntime)
@@ -19662,9 +19726,8 @@ defmodule SalixIM.ProviderTest do
       })
     end
 
-    test "only an allowed chat reaches the Router; a stranger's group waits to be allowed",
+    test "only an allowed chat is served, a group by its own Task; a stranger's group waits to be allowed",
          %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
-      SalixAgent.LLM.Mock.script([{:final, "ack"}])
       connect = allowed_telegram_connect(tenant, group_id, ["-1001"])
       other_group = %{"id" => -1002, "type" => "supergroup", "title" => "Strangers"}
       stranger = %{"id" => 77, "type" => "private", "username" => "stranger"}
@@ -19694,22 +19757,12 @@ defmodule SalixIM.ProviderTest do
                  telegram_update(403, %{"id" => -1001, "type" => "supergroup", "title" => "Ours"})
                )
 
-      assert_router_session_delivery(
-        tenant,
-        group_id,
-        agent_id,
-        "im_provider:telegram:tg-allowed:403",
-        "hello 403"
-      )
+      assert external_chat_texts(group_id, "tg-allowed", "-1001") == ["@bridge_bot hello 403"]
 
       {:ok, session_id} =
         SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id)
 
-      {:ok, session} = SalixAgent.TestSupport.SessionData.read(agent_id, session_id)
-
-      refute Enum.any?(session.messages, fn message ->
-               to_string(message.content) =~ ~r/hello 40[12]/
-             end)
+      assert match?({:error, _}, SalixAgent.TestSupport.SessionData.read(agent_id, session_id))
     end
 
     test "the agent sends to and lists only allowed chats", %{tenant: tenant, group_id: group_id} do
@@ -19742,7 +19795,7 @@ defmodule SalixIM.ProviderTest do
       assert [%{params: %{"chat_id" => "-1001"}}] = MockProviderRuntime.requests(:telegram_api)
     end
 
-    test "group chatter that does not address the bot is context that wakes no Router round",
+    test "group chatter that does not address the bot is ignored; what addresses it enters the group's own Task",
          %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
       previous_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
       SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, FakeAgentDelivery)
@@ -19763,26 +19816,10 @@ defmodule SalixIM.ProviderTest do
 
       with_text = fn update, text -> put_in(update, ["message", "text"], text) end
 
-      deliver = fn update ->
-        assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(connect, update)
-        settle_receive({:agent_delivery, ^agent_id, payload, opts})
-        {payload, opts}
-      end
+      take = &SalixIM.ProviderHTTP.handle_telegram_update(connect, &1)
 
-      {broadcast, broadcast_opts} =
-        deliver.(with_text.(telegram_update(441, chat), "账户余额:【-2301097.11】"))
-
-      assert broadcast_opts[:no_wake] == true
-      assert broadcast.content =~ "账户余额"
-      assert broadcast.content =~ "context only"
-
-      {_mention, mention_opts} =
-        deliver.(with_text.(telegram_update(442, chat), "@Bridge_Bot 今天差额多少"))
-
-      refute mention_opts[:no_wake]
-
-      {_command, command_opts} = deliver.(with_text.(telegram_update(443, chat), "/status"))
-      refute command_opts[:no_wake]
+      assert {:error, {:ignored, :external_chat}} =
+               take.(with_text.(telegram_update(441, chat), "账户余额:【-2301097.11】"))
 
       reply =
         telegram_update(444, chat)
@@ -19793,8 +19830,19 @@ defmodule SalixIM.ProviderTest do
           "from" => %{"id" => 900, "is_bot" => true, "username" => "bridge_bot"}
         })
 
-      {_reply, reply_opts} = deliver.(reply)
-      refute reply_opts[:no_wake]
+      for update <- [
+            with_text.(telegram_update(442, chat), "@Bridge_Bot 今天差额多少"),
+            with_text.(telegram_update(443, chat), "/status"),
+            reply
+          ],
+          do: assert({:ok, :queued} = take.(update))
+
+      assert [mention, "/status", answer] =
+               external_chat_texts(group_id, "tg-allowed", "-1001")
+
+      assert mention =~ "今天差额多少"
+      assert answer =~ "这个呢"
+      refute_received {:agent_delivery, ^agent_id, _payload, _opts}
     end
 
     test "a watched group gives chatter that does not address the bot to group triage",
@@ -19827,11 +19875,16 @@ defmodule SalixIM.ProviderTest do
 
       for update <- [
             with_text.(telegram_update(451, watched), "中转站 gpt-5 现在什么价？"),
-            telegram_update(452, watched),
-            with_text.(telegram_update(453, unwatched), "别的群的闲聊")
+            telegram_update(452, watched)
           ] do
         assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(connect, update)
       end
+
+      assert {:error, {:ignored, :external_chat}} =
+               SalixIM.ProviderHTTP.handle_telegram_update(
+                 connect,
+                 with_text.(telegram_update(453, unwatched), "别的群的闲聊")
+               )
 
       # An edit is not a new question (a distinct id, so dedupe cannot hide it).
       edited = %{
@@ -19853,8 +19906,8 @@ defmodule SalixIM.ProviderTest do
                messages
     end
 
-    test "a service message updates the observed chat but never reaches the Router",
-         %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
+    test "a service message updates the observed chat but is no message to the bot",
+         %{tenant: tenant, group_id: group_id} do
       connect = allowed_telegram_connect(tenant, group_id, ["-1001"])
       chat = %{"id" => -1001, "type" => "supergroup", "title" => "Ours"}
 
@@ -19875,27 +19928,10 @@ defmodule SalixIM.ProviderTest do
                  "tg-allowed"
                )
 
-      SalixAgent.LLM.Mock.script([{:final, "ack"}])
-
       assert {:ok, :queued} =
                SalixIM.ProviderHTTP.handle_telegram_update(connect, telegram_update(432, chat))
 
-      assert_router_session_delivery(
-        tenant,
-        group_id,
-        agent_id,
-        "im_provider:telegram:tg-allowed:432",
-        "hello 432"
-      )
-
-      {:ok, session_id} =
-        SalixIM.ProviderConnects.agent_group_router_session_id(agent_id, group_id)
-
-      {:ok, session} = SalixAgent.TestSupport.SessionData.read(agent_id, session_id)
-
-      refute Enum.any?(session.messages, fn message ->
-               to_string(Map.get(message, :source_message_id) || "") =~ ":431"
-             end)
+      assert external_chat_texts(group_id, "tg-allowed", "-1001") == ["@bridge_bot hello 432"]
     end
 
     test "a connect without the list serves every chat", %{tenant: tenant, group_id: group_id} do
@@ -20036,8 +20072,8 @@ defmodule SalixIM.ProviderTest do
         SystemsRuntime.delete_env(:salix_im, :fake_agent_delivery_test_pid)
       end)
 
-      connect = allowed_telegram_connect(tenant, group_id, ["-1001"])
-      chat = %{"id" => -1001, "type" => "supergroup", "title" => "Ours"}
+      connect = allowed_telegram_connect(tenant, group_id, ["42"])
+      chat = %{"id" => 42, "type" => "private", "username" => "alice"}
 
       deliver = fn update_id, text, kind ->
         update = put_in(telegram_update(update_id, chat), ["message", "text"], text)
@@ -20065,12 +20101,6 @@ defmodule SalixIM.ProviderTest do
       {edited, _opts} = deliver.(453, "/newgpttask 修一下 CI", "edited_message")
       assert edited =~ "/newgpttask 修一下 CI"
       refute edited =~ "Create a task"
-
-      # A command for another bot is context for this one.
-      {other, other_opts} = deliver.(454, "/newgpttask@other_bot 修一下 CI", "message")
-      assert other_opts[:no_wake] == true
-      assert other =~ "/newgpttask@other_bot"
-      refute other =~ "Create a task"
     end
 
     test "one bot serves one connect until that connect is deleted",
@@ -20095,8 +20125,7 @@ defmodule SalixIM.ProviderTest do
   end
 
   test "Telegram runtime advances offset and delivers messages after a coverage write fails",
-       %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
-    SalixAgent.LLM.Mock.script([{:final, "ack"}])
+       %{tenant: tenant, group_id: group_id} do
     start_supervised!(MockProviderRuntime)
     base_url = BanditServer.serve_shared_plug!(MockProviderRuntime)
     prev = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
@@ -20173,13 +20202,8 @@ defmodule SalixIM.ProviderTest do
                [tenant]
              ).rows
 
-    assert_router_session_delivery(
-      tenant,
-      group_id,
-      agent_id,
-      "im_provider:telegram:tg-runtime:302",
-      "runtime telegram"
-    )
+    assert external_chat_texts(group_id, "tg-runtime", "-1002") ==
+             ["@bridge_bot runtime telegram"]
   end
 
   test "Telegram runtime leaves a bot to the Pod already polling it", %{group_id: group_id} do

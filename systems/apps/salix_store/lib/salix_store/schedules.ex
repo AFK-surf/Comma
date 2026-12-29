@@ -110,6 +110,8 @@ defmodule SalixStore.Schedules do
         %Row{} = row ->
           case fun.(to_record(row)) do
             {:ok, record, next_fire_at} when is_integer(next_fire_at) ->
+              record = maybe_clear_widget_archive_markers(record, row)
+
               updates =
                 record
                 |> row_map(next_fire_at)
@@ -201,6 +203,57 @@ defmodule SalixStore.Schedules do
     _ -> {:error, :unavailable}
   end
 
+  @doc """
+  Point read scoped to a Group/Workspace owner:
+  - `receiver == "task"` rows must bind `payload->>'agent_group_id' == group_id`.
+  - non-task rows (`receiver != "task"`) must belong to an agent in `salix_agents`
+    whose `group_id == group_id`.
+  Never trusts caller-controlled `attrs`.
+  """
+  @spec get_group_owned(String.t(), String.t()) ::
+          {:ok, sched_record()} | {:error, :not_found} | {:error, :unavailable}
+  def get_group_owned(id, group_id)
+      when is_binary(id) and id != "" and is_binary(group_id) and group_id != "" do
+    case Repo.one(group_owned_query(id, group_id)) do
+      nil -> {:error, :not_found}
+      %Row{} = row -> {:ok, to_record(row)}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  def get_group_owned(_id, _group_id), do: {:error, :not_found}
+
+  @doc false
+  def group_owned_query(id, group_id) do
+    Row
+    |> where(
+      [r],
+      r.id == ^id and
+        ((r.receiver == "task" and
+            fragment("? ->> 'agent_group_id' = ?", r.payload, ^group_id)) or
+           (r.receiver != "task" and
+              fragment(
+                "EXISTS (SELECT 1 FROM salix_agents a WHERE a.agent_id = ? AND a.group_id = ?)",
+                r.agent_id,
+                ^group_id
+              )))
+    )
+  end
+
+  @doc """
+  Whether a schedule row/record may be exclusively owned by a HomeWidget.
+  Heartbeat schedules and Task-receiver schedules cannot be owned by a widget.
+  """
+  @spec widget_ownable?(%Row{} | sched_record()) :: boolean()
+  def widget_ownable?(%Row{kind: "heartbeat"}), do: false
+  def widget_ownable?(%Row{receiver: "task"}), do: false
+  def widget_ownable?(%Row{}), do: true
+  def widget_ownable?(%{"kind" => "heartbeat"}), do: false
+  def widget_ownable?(%{"receiver" => "task"}), do: false
+  def widget_ownable?(%{}), do: true
+  def widget_ownable?(_), do: false
+
   defp agent_owned_query(id, agent_id),
     do: Row |> where([r], r.id == ^id and r.receiver != "task" and r.agent_id == ^agent_id)
 
@@ -287,24 +340,132 @@ defmodule SalixStore.Schedules do
   end
 
   @doc """
+  At most `limit` Schedules paused due to `widget_archived` whose pause
+  timestamp is at or before `cutoff_ms` (after the Undo grace period) and
+  that have zero active HomeWidget references.
+  """
+  @spec list_widget_archived_expired(integer(), pos_integer()) ::
+          {:ok, [sched_record()]} | {:error, :unavailable}
+  def list_widget_archived_expired(cutoff_ms, limit \\ 20)
+      when is_integer(cutoff_ms) and limit > 0 and limit <= 200 do
+    rows =
+      from(r in Row,
+        where:
+          r.status == "paused" and
+            fragment("? ->> 'paused_by' = 'widget_archived'", r.attrs) and
+            fragment(
+              "coalesce((? ->> 'paused_at')::bigint, ?) <= ?",
+              r.attrs,
+              r.updated_at,
+              ^cutoff_ms
+            ) and
+            fragment(
+              "NOT EXISTS (SELECT 1 FROM home_widgets w WHERE w.schedule_id = ? AND w.archived_at IS NULL)",
+              r.id
+            ),
+        order_by: [asc: r.updated_at, asc: r.id],
+        limit: ^limit
+      )
+      |> Repo.all()
+      |> Enum.map(&to_record/1)
+
+    {:ok, rows}
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  Atomically delete a Schedule only if it is still paused due to `widget_archived`,
+  past `cutoff_ms` (when provided), and has zero active HomeWidget references.
+  """
+  @spec delete_widget_archived_if_still_paused(String.t(), integer() | nil) ::
+          :ok | {:error, :not_found} | {:error, :unavailable}
+  def delete_widget_archived_if_still_paused(id, cutoff_ms \\ nil) when is_binary(id) do
+    base =
+      from(r in Row,
+        where:
+          r.id == ^id and r.status == "paused" and
+            fragment("? ->> 'paused_by' = 'widget_archived'", r.attrs) and
+            fragment(
+              "NOT EXISTS (SELECT 1 FROM home_widgets w WHERE w.schedule_id = ? AND w.archived_at IS NULL)",
+              r.id
+            )
+      )
+
+    query =
+      if is_integer(cutoff_ms) do
+        from(r in base,
+          where:
+            fragment(
+              "coalesce((? ->> 'paused_at')::bigint, ?) <= ?",
+              r.attrs,
+              r.updated_at,
+              ^cutoff_ms
+            )
+        )
+      else
+        base
+      end
+
+    case Repo.delete_all(query) do
+      {1, _} -> :ok
+      {0, _} -> {:error, :not_found}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  end
+
+  @doc """
   Status-only update (pause/resume). Recurrence fields are untouched, so the
   stored `next_fire_at` bound stays valid and no recurrence math is needed —
   callers without the cron evaluator (salix_agent) stay correct.
+
+  Clears any stale `widget_archived` pause markers in `attrs` atomically in
+  the same UPDATE so a manually resumed/re-paused schedule is never reaped.
   """
   @spec set_status(String.t(), String.t(), integer() | nil) ::
           {:ok, sched_record()} | {:error, :not_found} | {:error, :unavailable}
   def set_status(id, status, updated_at \\ nil)
       when is_binary(id) and is_binary(status) do
-    updates =
+    query =
       case updated_at do
-        nil -> [status: status]
-        ms when is_integer(ms) -> [status: status, updated_at: ms]
+        nil ->
+          from(r in Row,
+            where: r.id == ^id,
+            update: [
+              set: [
+                status: ^status,
+                attrs:
+                  fragment(
+                    "CASE WHEN coalesce(?, '{}'::jsonb) ->> 'paused_by' = 'widget_archived' THEN coalesce(?, '{}'::jsonb) - 'paused_by' - 'paused_by_widget_id' - 'paused_at' ELSE coalesce(?, '{}'::jsonb) END",
+                    r.attrs,
+                    r.attrs,
+                    r.attrs
+                  )
+              ]
+            ]
+          )
+
+        ms when is_integer(ms) ->
+          from(r in Row,
+            where: r.id == ^id,
+            update: [
+              set: [
+                status: ^status,
+                updated_at: ^ms,
+                attrs:
+                  fragment(
+                    "CASE WHEN coalesce(?, '{}'::jsonb) ->> 'paused_by' = 'widget_archived' THEN coalesce(?, '{}'::jsonb) - 'paused_by' - 'paused_by_widget_id' - 'paused_at' ELSE coalesce(?, '{}'::jsonb) END",
+                    r.attrs,
+                    r.attrs,
+                    r.attrs
+                  )
+              ]
+            ]
+          )
       end
 
-    {count, _} =
-      Row
-      |> where([r], r.id == ^id)
-      |> Repo.update_all(set: updates)
+    {count, _} = Repo.update_all(query, [])
 
     case count do
       1 -> get(id)
@@ -312,6 +473,18 @@ defmodule SalixStore.Schedules do
     end
   rescue
     _ -> {:error, :unavailable}
+  end
+
+  defp maybe_clear_widget_archive_markers(record, %Row{status: prev_status, attrs: prev_attrs}) do
+    prev_widget_archived? =
+      is_map(prev_attrs) and prev_attrs["paused_by"] == "widget_archived"
+
+    if record["status"] != prev_status and prev_widget_archived? and
+         record["paused_by"] == "widget_archived" do
+      Map.drop(record, ["paused_by", "paused_by_widget_id", "paused_at"])
+    else
+      record
+    end
   end
 
   @archive_pause_marker "archive"

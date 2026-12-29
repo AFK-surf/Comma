@@ -277,8 +277,11 @@ pub fn agent_browser_panel_node(
   f : Frame,
   place : comma_app_state::AgentBrowserPlace,
   drag_bar~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  drag_move? : (view::Drag) -> Unit,
+  drag_cancel~ : () -> Unit = fn() { () },
+  dragging_window~ : () -> Bool = fn() { false },
 ) -> Unit {
-  agent_browser_panel_in(parent, f.layer, f.model, place, drag_bar~)
+  agent_browser_panel_in(parent, f.layer, f.model, place, drag_bar~, drag_move?=drag_move, drag_cancel~, dragging_window~)
 }
 
 ///|
@@ -290,6 +293,9 @@ pub fn agent_browser_panel_in(
   m : comma_app_state::AppModel,
   place : comma_app_state::AgentBrowserPlace,
   drag_bar~ : (view::View) -> Unit = fn(_v : view::View) { () },
+  drag_move? : (view::Drag) -> Unit,
+  drag_cancel~ : () -> Unit = fn() { () },
+  dragging_window~ : () -> Bool = fn() { false },
   allow_pop_out~ : Bool = true,
 ) -> Unit {
   let floating = place == comma_app_state::AgentBrowserPlace::Floating
@@ -447,6 +453,60 @@ pub fn agent_browser_panel_in(
             }
           },
         )
+        // While floating and read-only, let dragging across the wide address bar move the window instead of
+        // getting swallowed by text selection; a plain click still focuses the read-only field for copy.
+        match drag_move {
+          Some(on_move) if floating => {
+            addr.show(fn() { !ab_controlling() }, fn(cover : view::View) -> Unit {
+              let down_at : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
+              let moved : signals::Ref[Bool] = signals::ref_new(false)
+              let _ = cover
+              .over(view::Live::Is(true))
+              .cursor(view::Live::By(fn() { Some(if dragging_window() { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
+              .owns(fn() {
+                if down_at.v is Some(_) {
+                  down_at.v = None
+                  moved.v = false
+                  drag_cancel()
+                }
+              })
+              .on_drag(fn(d : view::Drag) -> Unit {
+                match d.kind {
+                  view::DragIs::Down => {
+                    down_at.v = Some((d.wx, d.wy))
+                    moved.v = false
+                    on_move(d)
+                  }
+                  view::DragIs::Moved => {
+                    match down_at.v {
+                      Some((sx, sy)) if (d.wx - sx).abs() > 3.0 || (d.wy - sy).abs() > 3.0 => moved.v = true
+                      _ => ()
+                    }
+                    on_move(d)
+                  }
+                  view::DragIs::Up => {
+                    let was_click = !moved.v && (match down_at.v {
+                      Some((sx, sy)) => (d.wx - sx).abs() <= 3.0 && (d.wy - sy).abs() <= 3.0
+                      None => false
+                    })
+                    down_at.v = None
+                    moved.v = false
+                    on_move(d)
+                    if was_click {
+                      let _ = input.ask_focus()
+                    }
+                  }
+                  _ => {
+                    down_at.v = None
+                    moved.v = false
+                    on_move(d)
+                  }
+                }
+              }, captures=true)
+            })
+          }
+          _ => ()
+        }
         // (control taken of a browser on no page yet: the address takes typing, AgentBrowserPanel.tsx `focusAddress`)
         addr.reacts(fn() { ab_controlling() && ab_tab_url(m.agent_browser.get()) == "" }, fn(on : Bool) -> Unit { if on { let _ = input.ask_focus() } })
       })
@@ -575,6 +635,13 @@ pub fn agent_browser_panel_in(
         }
         had.v = here
       })
+      let screen_dragging_window : signals::Ref[Bool] = signals::ref_new(false)
+      screen.owns(fn() {
+        if screen_dragging_window.v {
+          screen_dragging_window.v = false
+          drag_cancel()
+        }
+      })
       let _ = screen
       .fills_across(view::Live::Is(true))
       .height(view::Live::By(fn() {
@@ -587,8 +654,31 @@ pub fn agent_browser_panel_in(
       }))
       .shrink(view::Live::Is(0.0))
       .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-      .cursor(view::Live::By(fn() { if ab_controlling() { Some(view::Cursor::Hand) } else { None } }))
+      .cursor(view::Live::By(fn() {
+        if ab_controlling() {
+          Some(view::Cursor::Hand)
+        } else if floating && drag_move is Some(_) {
+          Some(if dragging_window() { view::Cursor::Grabbing } else { view::Cursor::Grab })
+        } else {
+          None
+        }
+      }))
       .on_drag(fn(d : view::Drag) -> Unit {
+        match drag_move {
+          Some(on_move) if floating => {
+            if d.kind == view::DragIs::Down && !signals::untracked(ab_controlling) {
+              screen_dragging_window.v = true
+            }
+            if screen_dragging_window.v {
+              on_move(d)
+              if d.kind == view::DragIs::Up || d.kind == view::DragIs::Off {
+                screen_dragging_window.v = false
+              }
+              return
+            }
+          }
+          _ => ()
+        }
         let at = place(d.wx, d.wy)
         match d.kind {
           view::DragIs::Down => {
@@ -634,36 +724,54 @@ pub fn agent_browser_panel_in(
         signals::untracked(ab_controlling)
       })
 
-      // Live decoded JPEG frame drawn inside the viewport (`useBrowserStream.ts`), releasing each key on swap/unmount.
-      screen.switch_by(
+      // Live decoded JPEG frame drawn inside the viewport (`useBrowserStream.ts`).
+      // Reuse one stable `mem:` key per panel and update its bytes in place via `ui::add_image` so Invar keeps the
+      // previous decoded texture as a stand-in (`image_cache_renew`) while the next JPEG decodes asynchronously,
+      // preventing 1-frame blank flashes between screencast frames.
+      ab_frame_serial.v = ab_frame_serial.v + 1
+      let frame_img_key = "mem:agent-browser/frame-" + ab_frame_serial.v.to_string()
+      let frame_loaded : signals::Ref[Bool] = signals::ref_new(false)
+      let frame_shown : signals::Signal[Bool] = signals::signal(false)
+      screen.owns(fn() {
+        if frame_loaded.v {
+          ui::forget_image(frame_img_key)
+          frame_loaded.v = false
+        }
+      })
+      screen.reacts(
         fn() {
           if !ab_has_frame() {
             return (0, "")
           }
           let fr = m.agent_browser_frame.get()
-          if fr.data != "" {
-            (fr.seq, fr.data)
-          } else {
-            (0, "")
-          }
+          (fr.seq, fr.data)
         },
-        fn(frame_slot : view::View, pair : (Int, String)) -> Unit {
+        fn(pair : (Int, String)) -> Unit {
           let (_, data) = pair
           if data == "" {
+            if frame_loaded.v {
+              ui::forget_image(frame_img_key)
+              frame_loaded.v = false
+            }
+            frame_shown.set(false)
             return
           }
           let bytes = ab_b64_decode(data)
           if bytes.length() == 0 {
             return
           }
-          ab_frame_serial.v = ab_frame_serial.v + 1
-          let img_key = "mem:agent-browser/frame-" + ab_frame_serial.v.to_string()
-          ui::add_image(img_key, bytes)
-          frame_slot.owns(fn() { ui::forget_image(img_key) })
+          ui::add_image(frame_img_key, bytes)
+          frame_loaded.v = true
+          frame_shown.set(true)
+        },
+      )
+      screen.show(
+        fn() { frame_shown.get() },
+        fn(frame_slot : view::View) -> Unit {
           let _ = frame_slot
           .over(view::Live::Is(true))
           .points(view::Live::Is(false))
-          .image(view::Live::Is(Some((img_key, "", 0))))
+          .image(view::Live::Is(Some((frame_img_key, "", 0))))
           .image_contains(view::Live::Is(true))
           .image_fades(view::Live::Is(false))
         },
@@ -1011,34 +1119,61 @@ pub fn floating_agent_browser_overlay(f : Frame) -> Unit {
           .width(view::Live::By(fn() { Some(placed().width) }))
           .shrink(view::Live::Is(0.0))
           let move_origin : signals::Ref[Option[(Double, Double, Double, Double, Double)]] = signals::ref_new(None)
+          let move_did_shift : signals::Ref[Bool] = signals::ref_new(false)
+          let dragging_window : signals::Signal[Bool] = signals::signal(false)
+          let cancel_move = fn() -> Unit {
+            move_origin.v = None
+            move_did_shift.v = false
+            dragging_window.set(false)
+          }
+          let on_move = fn(d : view::Drag) -> Unit {
+            match d.kind {
+              view::DragIs::Down => {
+                let p = signals::untracked(placed)
+                move_origin.v = Some((d.wx, d.wy, p.x, p.y, p.width))
+                move_did_shift.v = false
+                dragging_window.set(true)
+              }
+              view::DragIs::Moved | view::DragIs::Up => {
+                match move_origin.v {
+                  Some((sx, sy, px, py, pw)) => {
+                    let dx = d.wx - sx
+                    let dy = d.wy - sy
+                    if dx != 0.0 || dy != 0.0 || move_did_shift.v {
+                      move_did_shift.v = true
+                      m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetSpot(
+                        comma_app_state::FloatingSpot::{ x: px + dx, y: py + dy, width: pw }
+                      )))
+                    }
+                  }
+                  None => ()
+                }
+                if d.kind == view::DragIs::Up {
+                  let shifted = move_did_shift.v
+                  cancel_move()
+                  if shifted {
+                    let kept = signals::untracked(placed)
+                    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetSpot(
+                      comma_app_state::FloatingSpot::{ x: kept.x, y: kept.y, width: kept.width }
+                    )))
+                  }
+                }
+              }
+              _ => cancel_move()
+            }
+          }
           agent_browser_panel_node(
             wrap,
             f,
             comma_app_state::AgentBrowserPlace::Floating,
             drag_bar=fn(bar : view::View) -> Unit {
-              let _ = bar.on_drag(fn(d : view::Drag) -> Unit {
-                match d.kind {
-                  view::DragIs::Down => {
-                    let p = signals::untracked(placed)
-                    move_origin.v = Some((d.wx, d.wy, p.x, p.y, p.width))
-                  }
-                  view::DragIs::Moved | view::DragIs::Up => {
-                    match move_origin.v {
-                      Some((sx, sy, px, py, pw)) => {
-                        m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetSpot(
-                          comma_app_state::FloatingSpot::{ x: px + (d.wx - sx), y: py + (d.wy - sy), width: pw }
-                        )))
-                      }
-                      None => ()
-                    }
-                    if d.kind == view::DragIs::Up {
-                      move_origin.v = None
-                    }
-                  }
-                  _ => move_origin.v = None
-                }
-              })
+              let _ = bar
+              .cursor(view::Live::By(fn() { Some(if dragging_window.get() { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
+              .on_drag(on_move, whole=true, captures=true)
             },
+            drag_move=on_move,
+            drag_cancel=cancel_move,
+            dragging_window=fn() { dragging_window.get() },
           )
           // Bottom-right corner resize handle (`FloatingAgentBrowser.tsx:225-233`).
           let resize_origin : signals::Ref[Option[(Double, Double, Double, Double)]] = signals::ref_new(None)
@@ -1065,11 +1200,15 @@ pub fn floating_agent_browser_overlay(f : Frame) -> Unit {
                   }
                   if d.kind == view::DragIs::Up {
                     resize_origin.v = None
+                    let kept = signals::untracked(placed)
+                    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetSpot(
+                      comma_app_state::FloatingSpot::{ x: kept.x, y: kept.y, width: kept.width }
+                    )))
                   }
                 }
                 _ => resize_origin.v = None
               }
-            })
+            }, captures=true)
           })
         })
       })

@@ -402,7 +402,7 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert Enum.map(request["recent_context"], & &1["message_id"]) == Enum.take(earlier, -10)
   end
 
-  test "an outside channel still reads workspace knowledge, while hiding team context and still.fail state",
+  test "an outside channel reads no workspace knowledge, team context or still.fail state",
        %{
          connect: connect,
          router: router
@@ -440,7 +440,7 @@ defmodule SalixIM.GroupTriageSlackTest do
     assert_received {:evaluated, request, _identity}
     refute Map.has_key?(request, "team_context")
     refute Map.has_key?(request, "stillfail_session")
-    assert_received :knowledge_read
+    refute_received :knowledge_read
 
     # Inside, the same question also hears the session waits for a person's login.
     internal()
@@ -454,6 +454,7 @@ defmodule SalixIM.GroupTriageSlackTest do
 
     assert [{_id, "applied"}] = run(knowledge)
     assert_received {:evaluated, inside, _identity}
+    assert_received :knowledge_read
 
     assert inside["stillfail_session"] == %{
              "state" => "waiting_for_person",
@@ -2925,5 +2926,900 @@ defmodule SalixIM.GroupTriageSlackTest do
       assert trimmed_content =~ "please check staging 503"
       refute trimmed_content =~ "filler-1 "
     end
+
+    test "observe_slack preserves valid file id for file_share and image-only messages without storing urls",
+         %{connect: connect} do
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(100), %{
+            "subtype" => "file_share",
+            "text" => "check this error",
+            "files" => [
+              %{
+                "id" => "F099IMG1",
+                "name" => "err.png",
+                "mimetype" => "image/png",
+                "url_private_download" => "https://files.slack.com/files-pri/T1-F099IMG1/err.png"
+              },
+              %{
+                "id" => "bad/id with spaces",
+                "name" => "notes.txt",
+                "mimetype" => "text/plain"
+              }
+            ]
+          })
+        )
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(101), %{
+            "text" => "",
+            "files" => [%{"id" => "F099IMG2", "name" => "pure.png", "mimetype" => "image/png"}]
+          })
+        )
+
+      {:ok, [batch]} =
+        SalixStore.SlackGroupTriage.claim_due_batches("holder", 10,
+          now: DateTime.add(SystemsClock.utc_now(), 120, :second)
+        )
+
+      assert [msg1, msg2] = batch.messages_json
+
+      assert msg1["file_attachments"] == [
+               %{"id" => "F099IMG1", "name" => "err.png", "kind" => "image"},
+               %{"name" => "notes.txt", "kind" => "text"}
+             ]
+
+      assert msg2["file_attachments"] == [
+               %{"id" => "F099IMG2", "name" => "pure.png", "kind" => "image"}
+             ]
+    end
+
+    test "CMFT :router hand_to_router passes lazy attachments and makes zero files.info calls on silent batches",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+
+      SlackApi.route("files.info", fn params ->
+        SystemsRuntime.Proc.send(owner, {:files_info_called, params["file"]})
+
+        {:ok,
+         %{
+           "id" => params["file"],
+           "name" => "err.png",
+           "mimetype" => "image/png",
+           "size" => 42,
+           "url_private_download" => "https://files.slack.com/files-pri/T1-F0LAZY1/err.png"
+         }}
+      end)
+
+      # 1. Silent batch: intake gate silences -> zero files.info calls.
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(110), %{
+            "subtype" => "file_share",
+            "text" => "meme",
+            "files" => [%{"id" => "F0SILENT1", "name" => "meme.png", "mimetype" => "image/png"}]
+          })
+        )
+
+      handoff = fn _group, _content, _metadata, _source_id, enqueue_opts ->
+        SystemsRuntime.Proc.send(
+          owner,
+          {:router_attachments, Keyword.get(enqueue_opts, :attachments)}
+        )
+
+        {:ok, :queued}
+      end
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 intake_gate: fn _, _ -> {:silence, "ambient_chatter"} end,
+                 router_handoff: handoff
+               )
+
+      refute_received {:files_info_called, _}
+      refute_received {:router_attachments, _}
+
+      # 2. Actionable batch: attachments descriptor passed lazily; files.info only runs inside to_blob.
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(111), %{
+            "subtype" => "file_share",
+            "text" => "staging 502 screenshot",
+            "files" => [%{"id" => "F0LAZY1", "name" => "err.png", "mimetype" => "image/png"}]
+          })
+        )
+
+      streamer = fn agent_id, _connect, url ->
+        SystemsRuntime.Proc.send(owner, {:streamed, agent_id, url})
+        {:ok, %{"key" => "blob_key_1", "sha256" => "abc", "size" => 42}}
+      end
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 router_handoff: handoff,
+                 file_streamer: streamer
+               )
+
+      assert_received {:router_attachments, [descriptor]}
+      # Lazy: files.info has not been called yet during hand_to_router.
+      refute_received {:files_info_called, _}
+      assert descriptor["provider"] == "slack"
+      assert descriptor["file_name"] == "err.png"
+      assert String.starts_with?(descriptor["path"], "/slack/attachments/")
+      assert String.ends_with?(descriptor["path"], "-err.png")
+
+      assert {:ok, staged} = descriptor["to_blob"].("agt_router")
+      assert_received {:files_info_called, "F0LAZY1"}
+
+      assert_received {:streamed, "agt_router",
+                       "https://files.slack.com/files-pri/T1-F0LAZY1/err.png"}
+
+      assert staged.ref == %{"key" => "blob_key_1", "sha256" => "abc", "size" => 42}
+      assert staged.file_name == "err.png"
+      assert staged.mime_type == "image/png"
+      assert staged.size == 42
+    end
+
+    test "CMFT :router thread hand-off includes root attachments, deduplicates, caps at 10, and handles stage errors",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+      root = ts(120)
+
+      SlackApi.route("conversations.replies", fn _params ->
+        {:ok,
+         %{
+           "messages" => [
+             %{
+               "ts" => root,
+               "user" => "U0ALICE",
+               "text" => "root report",
+               "files" => [
+                 %{"id" => "F0DUP", "name" => "dup.png", "mimetype" => "image/png"},
+                 %{"id" => "F0ROOT1", "name" => "root.png", "mimetype" => "image/png"},
+                 %{"name" => "legacy_no_id.png", "mimetype" => "image/png"}
+               ]
+             },
+             %{
+               "ts" => ts(121),
+               "user" => "U0BOB",
+               "text" => "middle reply",
+               "files" => [
+                 %{"id" => "F0NONROOT", "name" => "ignored_mid.png", "mimetype" => "image/png"}
+               ]
+             }
+           ],
+           "next_cursor" => ""
+         }}
+      end)
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(122), %{
+            "thread_ts" => root,
+            "text" => "follow up with files",
+            "files" => [
+              %{"id" => "F0DUP", "name" => "dup.png", "mimetype" => "image/png"},
+              %{"id" => "F0EXT", "name" => "ext.png", "mimetype" => "image/png"},
+              %{"id" => "F0NOURL", "name" => "nourl.png", "mimetype" => "image/png"},
+              %{"id" => "F0BIG", "name" => "big.bin", "mimetype" => "application/octet-stream"},
+              %{"id" => "F0ERR", "name" => "err.png", "mimetype" => "image/png"},
+              %{"id" => "F0BADSHAPE", "name" => "bad.png", "mimetype" => "image/png"},
+              %{"id" => "F0EXTRA7", "name" => "f7.png", "mimetype" => "image/png"},
+              %{"id" => "F0EXTRA8", "name" => "f8.png", "mimetype" => "image/png"},
+              %{"id" => "F0EXTRA9", "name" => "f9.png", "mimetype" => "image/png"},
+              %{"id" => "F0EXTRA10", "name" => "f10.png", "mimetype" => "image/png"}
+            ]
+          })
+        )
+
+      SlackApi.route("files.info", fn %{"file" => fid} ->
+        case fid do
+          "F0EXT" ->
+            {:ok,
+             %{
+               "id" => "F0EXT",
+               "name" => "ext.png",
+               "is_external" => true,
+               "url_private_download" => "https://external.example/ext.png"
+             }}
+
+          "F0NOURL" ->
+            {:ok, %{"id" => "F0NOURL", "name" => "nourl.png"}}
+
+          "F0BIG" ->
+            {:ok,
+             %{
+               "id" => "F0BIG",
+               "name" => "big.bin",
+               "size" => SalixIM.SlackFiles.max_bytes() + 1,
+               "url_private_download" => "https://files.slack.com/files-pri/T1-F0BIG/big.bin"
+             }}
+
+          "F0ERR" ->
+            {:error, "file_not_found"}
+
+          "F0BADSHAPE" ->
+            {:ok, "not_a_map"}
+
+          other ->
+            {:ok,
+             %{
+               "id" => other,
+               "name" => "#{other}.png",
+               "mimetype" => "image/png",
+               "size" => 10,
+               "url_private_download" => "https://files.slack.com/files-pri/T1-#{other}/f.png"
+             }}
+        end
+      end)
+
+      handoff = fn _group, _content, _metadata, _source_id, enqueue_opts ->
+        SystemsRuntime.Proc.send(
+          owner,
+          {:thread_attachments, Keyword.get(enqueue_opts, :attachments)}
+        )
+
+        {:ok, :queued}
+      end
+
+      assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+      assert_received {:thread_attachments, attachments}
+
+      # 10 batch files fill the cap of 10 (root file F0ROOT1 is beyond cap, non-root F0NONROOT ignored).
+      assert length(attachments) == 10
+      names = Enum.map(attachments, & &1["file_name"])
+      assert Enum.count(names, &(&1 == "dup.png")) == 1
+      refute "ignored_mid.png" in names
+      refute "legacy_no_id.png" in names
+
+      by_name = Map.new(attachments, &{&1["file_name"], &1})
+      assert {:error, :missing_download_url} = by_name["ext.png"]["to_blob"].("agt_1")
+      assert {:error, :missing_download_url} = by_name["nourl.png"]["to_blob"].("agt_1")
+      assert {:error, {:size_limit, _, _}} = by_name["big.bin"]["to_blob"].("agt_1")
+      assert {:error, "file_not_found"} = by_name["err.png"]["to_blob"].("agt_1")
+      assert {:error, :invalid_file_info} = by_name["bad.png"]["to_blob"].("agt_1")
+
+      # When batch has < 10 files, root file IS included (and deduplicated against batch).
+      batch_with_room = %{
+        tenant_id: connect["tenant_id"],
+        router_agent_id: "agt_router",
+        connect_id: connect["connect_id"],
+        chat_id: @channel,
+        thread_key: root,
+        messages_json: [
+          %{
+            "message_id" => ts(123),
+            "file_attachments" => [
+              %{"id" => "F0DUP", "name" => "dup.png", "kind" => "image"},
+              %{"name" => "legacy_only.png", "kind" => "image"}
+            ]
+          }
+        ]
+      }
+
+      recent = [
+        %{
+          "message_id" => root,
+          "file_attachments" => [
+            %{"id" => "F0DUP", "name" => "dup.png", "kind" => "image"},
+            %{"id" => "F0ROOT1", "name" => "root.png", "kind" => "image"}
+          ]
+        },
+        %{
+          "message_id" => ts(121),
+          "file_attachments" => [
+            %{"id" => "F0NONROOT", "name" => "mid.png", "kind" => "image"}
+          ]
+        }
+      ]
+
+      room_attachments =
+        GroupTriage.Slack.router_attachments(batch_with_room, connect, recent, [])
+
+      assert Enum.map(room_attachments, & &1["file_name"]) == ["dup.png", "root.png"]
+
+      # Missing bot_token without :provider_call returns :missing_provider_credential.
+      no_token_connect = Map.put(connect, "bot_token", "")
+
+      [no_tok_att] =
+        GroupTriage.Slack.router_attachments(batch_with_room, no_token_connect, [], [])
+
+      assert {:error, :missing_provider_credential} = no_tok_att["to_blob"].("agt_1")
+    end
+  end
+
+  ## Outside chats
+
+  defmodule OwnerAlertsSpy do
+    @moduledoc false
+    def owner_alert(group_id, kind, ref, facts) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.fetch_env!(:salix_im, :lark_triage_test_owner),
+        {:owner_alert, group_id, kind, ref, facts}
+      )
+
+      :ok
+    end
+  end
+
+  @other_channel "C0OTHERRD"
+
+  defp add_channel(ctx, chat_id) do
+    {:ok, _chat} =
+      Store.add_or_enable_chat(%{
+        tenant_id: ctx.tenant,
+        provider: "slack",
+        connect_id: ctx.connect["connect_id"],
+        group_id: ctx.group,
+        chat_id: chat_id,
+        chat_name: "customer"
+      })
+  end
+
+  # What the model would keep of the message: the fact it states, grounded on it.
+  defp keeps(target, value),
+    do:
+      decide(%{
+        "kind" => "silence",
+        "reason_code" => "no_useful_addition",
+        "context_candidates" => [
+          %{
+            "kind" => "project_fact",
+            "subject" => "order 20261",
+            "value" => value,
+            "confidence" => "explicit",
+            "source_message_ids" => [target]
+          }
+        ]
+      })
+
+  defp kept_values,
+    do:
+      Repo.query!("SELECT payload->>'value' FROM triage_context_entries ORDER BY 1").rows
+      |> List.flatten()
+
+  for {audience, info} <- [
+        {"outside", {:ok, %{"is_shared" => true, "is_ext_shared" => true}}},
+        {"unknown", {:error, "ratelimited"}}
+      ] do
+    @info info
+
+    test "#{audience} channels A and B: a fact A states about an order reaches neither B nor the workspace",
+         ctx do
+      Repo.query!("DELETE FROM triage_context_entries")
+      add_channel(ctx, @other_channel)
+      project = "prj_ab_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      knowledge = [knowledge_scope: {:ok, %{project_id: project, agent_id: "agt_ab"}}]
+
+      # Control: the same fact stated inside is kept, and read back.
+      inside = ts(0)
+      :ok = GroupTriage.Slack.observe_slack(ctx.connect, event(inside))
+      keeps(inside, "refund approved inside")
+      assert [{_id, "applied"}] = run(knowledge)
+      assert_received {:evaluated, _request, _identity}
+      assert kept_values() == ["refund approved inside"]
+
+      SlackApi.route("conversations.info", fn _ -> @info end)
+
+      a = ts(60)
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          ctx.connect,
+          event(a, %{"text" => "order 20261: my key leaked, account lin@example.com"})
+        )
+
+      keeps(a, "key leaked, account lin@example.com")
+      assert [{_id, "applied"}] = run(knowledge)
+      assert_received {:evaluated, from_a, _identity}
+      refute Map.has_key?(from_a, "team_knowledge")
+
+      b = ts(120)
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          ctx.connect,
+          event(b, %{"channel" => @other_channel, "text" => "what happened to order 20261?"})
+        )
+
+      decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+      assert [{_id, "applied"}] = run(knowledge)
+      assert_received {:evaluated, from_b, _identity}
+      refute Map.has_key?(from_b, "team_knowledge")
+      refute inspect(from_b) =~ "lin@example.com"
+      refute inspect(from_b) =~ "refund approved inside"
+
+      assert kept_values() == ["refund approved inside"]
+    end
+
+    test "#{audience} channel: the shared Router gets neither the batch nor a knowledge query",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+      SlackApi.route("conversations.info", fn _ -> @info end)
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(0)))
+
+      handoff = fn _group, _content, _metadata, _source, enqueue_opts ->
+        SystemsRuntime.Proc.send(owner, {:handed_off, enqueue_opts})
+        {:ok, :queued}
+      end
+
+      gate = fn _request, _opts ->
+        SystemsRuntime.Proc.send(owner, :gate_called)
+        :pass
+      end
+
+      assert [{_id, "stale"}] =
+               run(voice_port: RouterVoice, router_handoff: handoff, intake_gate: gate)
+
+      assert [["", _ids, "stale", "audience_changed", nil]] = batches()
+      refute_received {:handed_off, _opts}
+      refute_received :gate_called
+      refute_received {:evaluated, _request, _identity}
+    end
+  end
+
+  test "a channel that lets outside people in after the evaluation keeps nothing of the batch",
+       %{connect: connect} do
+    Repo.query!("DELETE FROM triage_context_entries")
+    project = "prj_turn_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    target = ts(0)
+    :ok = GroupTriage.Slack.observe_slack(connect, event(target))
+    keeps(target, "internal fact")
+
+    # The first read, before the evaluation, says internal; every later one shared.
+    SlackApi.route("conversations.info", fn _ ->
+      earlier = length(SlackApi.calls("conversations.info"))
+      {:ok, %{"is_shared" => earlier > 1, "is_ext_shared" => earlier > 1}}
+    end)
+
+    assert [{_id, "applied"}] =
+             run(knowledge_scope: {:ok, %{project_id: project, agent_id: "agt_turn"}})
+
+    assert_received {:evaluated, _request, _identity}
+    assert kept_values() == []
+  end
+
+  ## Checks that call no model
+
+  test "a batch of emoji only calls neither the gate nor the evaluator", %{
+    connect: connect
+  } do
+    owner = SystemsRuntime.Proc.self()
+
+    gate = fn _request, _opts ->
+      SystemsRuntime.Proc.send(owner, :gate_called)
+      :pass
+    end
+
+    handoff = fn _group, _content, _metadata, _source, _opts ->
+      SystemsRuntime.Proc.send(owner, :handed_off)
+      {:ok, :queued}
+    end
+
+    decide(%{"kind" => "reply", "text" => "hi"})
+
+    for voice <- [[], [voice_port: RouterVoice, router_handoff: handoff]] do
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(1), %{"text" => "👍🏽 🎉 :tada:"}))
+      assert [{_id, "applied"}] = run([intake_gate: gate] ++ voice)
+    end
+
+    refute_received :gate_called
+    refute_received :handed_off
+    refute_received {:evaluated, _request, _identity}
+    assert SlackApi.calls("chat.postMessage") == []
+
+    # Words, numbers and punctuation are content, with an emoji or not.
+    for {text, n} <- Enum.with_index(["500", "?", "down 🔥", "掉线"]) do
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(10 + n), %{"text" => text}))
+      run(intake_gate: gate)
+      assert_received :gate_called
+    end
+  end
+
+  defp alert(offset, text),
+    do:
+      event(ts(offset), %{"subtype" => "bot_message", "bot_id" => "B0PAGER", "text" => text})
+      |> Map.delete("user")
+
+  test "an alert channel is evaluated up to its limit; a person in the batch lifts it", %{
+    connect: connect
+  } do
+    owner = SystemsRuntime.Proc.self()
+
+    gate = fn _request, _opts ->
+      SystemsRuntime.Proc.send(owner, :gate_called)
+      :pass
+    end
+
+    limited = [intake_gate: gate, operator_bot_wake_limit: 2]
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+
+    # Nothing to judge, so nothing spent of the limit.
+    for n <- 0..3 do
+      :ok = GroupTriage.Slack.observe_slack(connect, alert(n, ":white_check_mark:"))
+      assert [{_id, "applied"}] = run(limited)
+    end
+
+    refute_received :gate_called
+
+    # Silence after an evaluation spends it as an answer would.
+    for n <- 10..11 do
+      :ok = GroupTriage.Slack.observe_slack(connect, alert(n, "api 5xx > 5%"))
+      assert [{_id, "applied"}] = run(limited)
+      assert_received :gate_called
+      assert_received {:evaluated, _request, _identity}
+    end
+
+    :ok = GroupTriage.Slack.observe_slack(connect, alert(12, "api 5xx > 6%"))
+    assert [{_id, "applied"}] = run(limited)
+    assert ["", _ids, "applied", "bot_rate_limited", nil] = List.last(batches())
+    refute_received :gate_called
+    refute_received {:evaluated, _request, _identity}
+
+    # A person asks about the next one.
+    :ok = GroupTriage.Slack.observe_slack(connect, alert(20, "api 5xx > 7%"))
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(21), %{"text" => "who is on this?"}))
+    assert [{_id, "applied"}] = run(limited)
+    assert_received :gate_called
+    assert_received {:evaluated, _request, _identity}
+
+    # Past the window an alert is evaluated again.
+    :ok = GroupTriage.Slack.observe_slack(connect, alert(30, "api 5xx > 8%"))
+    later = DateTime.add(SystemsClock.utc_now(), 700, :second)
+    assert [{_id, _state}] = run([now: later] ++ limited)
+    assert_received :gate_called
+  end
+
+  test "an outside or unreadable channel's bots reach no model", %{connect: connect} do
+    owner = SystemsRuntime.Proc.self()
+
+    gate = fn _request, _opts ->
+      SystemsRuntime.Proc.send(owner, :gate_called)
+      :pass
+    end
+
+    for {info, n} <-
+          Enum.with_index([
+            {:ok, %{"is_shared" => true, "is_ext_shared" => true}},
+            {:error, "ratelimited"}
+          ]) do
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      SlackApi.route("conversations.info", fn _ -> info end)
+      :ok = GroupTriage.Slack.observe_slack(connect, alert(n, "api 5xx > 5%"))
+      assert [{_id, "applied"}] = run(intake_gate: gate)
+      assert [["", _ids, "applied", "no_useful_addition", nil]] = batches()
+    end
+
+    refute_received :gate_called
+    refute_received {:evaluated, _request, _identity}
+  end
+
+  test "a Group that cannot pay for the gate gets no dearer step, and no retry", %{
+    connect: connect
+  } do
+    owner = SystemsRuntime.Proc.self()
+
+    handoff = fn _group, _content, _metadata, _source, _opts ->
+      SystemsRuntime.Proc.send(owner, :handed_off)
+      {:ok, :queued}
+    end
+
+    decide(%{"kind" => "reply", "text" => "hi"})
+    broke = [intake_gate: fn _request, _opts -> :billing_unavailable end]
+
+    for {voice, n} <-
+          Enum.with_index([[], [voice_port: RouterVoice, router_handoff: handoff]]) do
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(n)))
+      assert [{_id, "applied"}] = run(broke ++ voice)
+      assert [["", _ids, "applied", "billing_unavailable", nil]] = batches()
+    end
+
+    refute_received :handed_off
+    refute_received {:evaluated, _request, _identity}
+    assert SlackApi.calls("chat.postMessage") == []
+  end
+
+  test "outside batches past the Group's limit reach no model; its owners get the counts without content",
+       %{connect: connect, group: group} do
+    owner = SystemsRuntime.Proc.self()
+    previous = SystemsRuntime.get_env(:salix_agent, :owner_alerts)
+    SystemsRuntime.put_env(:salix_agent, :owner_alerts, OwnerAlertsSpy)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :owner_alerts, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :owner_alerts)
+    end)
+
+    shared()
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+
+    gate = fn _request, _opts ->
+      SystemsRuntime.Proc.send(owner, :gate_called)
+      :pass
+    end
+
+    for n <- 1..4 do
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(n), %{
+            "thread_ts" => ts(0, n),
+            "text" => "order 2026#{n} still fails, lin@example.com"
+          })
+        )
+    end
+
+    burst = [intake_gate: gate, external_burst: [limit: 1]]
+    assert Enum.frequencies_by(run(burst), &elem(&1, 1)) == %{"applied" => 1, "retry" => 3}
+    assert_received :gate_called
+    assert_received {:evaluated, _request, _identity}
+    refute_received :gate_called
+    refute_received {:evaluated, _request, _identity}
+
+    # Each that waits is told at once: no later batch is needed for that.
+    for _ <- 1..3 do
+      assert_received {:owner_alert, ^group, "external_message_burst", "group_triage", facts}
+      assert facts == %{"deferred" => 1, "limit" => 1, "window_seconds" => 60}
+    end
+
+    refute_received {:owner_alert, _, _, _, _}
+
+    # Their leases lapse and they come back: one is taken, the others are let go.
+    later = DateTime.add(SystemsClock.utc_now(), 190, :second)
+    results = run([now: later] ++ burst)
+    assert Enum.frequencies_by(results, &elem(&1, 1)) == %{"applied" => 1, "stale" => 2}
+
+    for _ <- 1..2 do
+      assert_received {:owner_alert, ^group, "external_message_burst", "group_triage", facts}
+      assert facts == %{"shed" => 1, "limit" => 1, "window_seconds" => 60}
+    end
+
+    refute_received {:owner_alert, _, _, _, _}
+
+    # An internal channel has no such limit.
+    internal()
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(400)))
+    assert [{_id, "applied"}] = run([now: DateTime.add(later, 1, :second)] ++ burst)
+    assert Enum.any?(batches(), &match?([_, _, "stale", "external_burst_shed", nil], &1))
+  end
+
+  defmodule OwnerAlertsDown do
+    @moduledoc false
+    def owner_alert(_group_id, _kind, _ref, _facts), do: raise("database unavailable")
+  end
+
+  test "a backlogged outside batch waits before it is let go, and is let go only once that is told",
+       %{connect: connect, group: group} do
+    previous = SystemsRuntime.get_env(:salix_agent, :owner_alerts)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :owner_alerts, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :owner_alerts)
+    end)
+
+    SystemsRuntime.put_env(:salix_agent, :owner_alerts, OwnerAlertsSpy)
+    shared()
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(0)))
+
+    at = fn seconds, opts ->
+      run([now: DateTime.add(SystemsClock.utc_now(), seconds, :second)] ++ opts)
+    end
+
+    full = [external_burst: [limit: 0]]
+
+    # First claimed 200 s after it was written: its age sheds nothing.
+    assert [{id, "retry"}] = at.(200, full)
+    assert_received {:owner_alert, ^group, _, _, %{"deferred" => 1}}
+
+    # Still no place, and the loss cannot be recorded: it is kept.
+    SystemsRuntime.put_env(:salix_agent, :owner_alerts, OwnerAlertsDown)
+    assert [{^id, "retry"}] = at.(330, full)
+
+    SystemsRuntime.put_env(:salix_agent, :owner_alerts, OwnerAlertsSpy)
+    assert [{^id, "stale"}] = at.(460, full)
+    assert_received {:owner_alert, ^group, _, _, %{"shed" => 1}}
+    refute_received {:evaluated, _request, _identity}
+
+    # One that waited past the evaluation's own age limit is still evaluated.
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(1)))
+    assert [{waited, "retry"}] = at.(200, full)
+    assert [{^waited, "applied"}] = at.(330, [])
+    assert_received {:evaluated, _request, _identity}
+  end
+
+  defmodule UnstoredOutcome do
+    @moduledoc false
+    # Claims as the store does, and loses each outcome before it is stored.
+    defdelegate claim_due_batches(holder, limit, opts), to: SalixStore.SlackGroupTriage
+    defdelegate take_investigations(limit, opts), to: SalixStore.SlackGroupTriage
+    def complete_batch(_id, _holder, _outcome, _opts), do: {:error, :unavailable}
+  end
+
+  defp alerts_to_test do
+    previous = SystemsRuntime.get_env(:salix_agent, :owner_alerts)
+    SystemsRuntime.put_env(:salix_agent, :owner_alerts, OwnerAlertsSpy)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :owner_alerts, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :owner_alerts)
+    end)
+  end
+
+  defp run_at(seconds, opts),
+    do: run([now: DateTime.add(SystemsClock.utc_now(), seconds, :second)] ++ opts)
+
+  test "a batch let go is let go once, though its outcome is not stored and a place is free later",
+       %{connect: connect, group: group} do
+    alerts_to_test()
+    shared()
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(0)))
+    full = [external_burst: [limit: 0]]
+
+    assert [{id, "retry"}] = run_at(60, full)
+    assert_received {:owner_alert, ^group, _, _, %{"deferred" => 1}}
+
+    assert [{^id, "unsettled"}] = run_at(190, [stores: [UnstoredOutcome]] ++ full)
+    assert_received {:owner_alert, ^group, _, _, %{"shed" => 1}}
+
+    assert [{^id, "stale"}] = run_at(320, [])
+    assert [["", _ids, "stale", "external_burst_shed", nil]] = batches()
+    refute_received {:owner_alert, _, _, _, _}
+    refute_received {:evaluated, _request, _identity}
+  end
+
+  test "an outside batch is evaluated twice at most, however often it waits or lapses", %{
+    connect: connect
+  } do
+    alerts_to_test()
+    shared()
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+    :ok = GroupTriage.Slack.observe_slack(connect, event(ts(0)))
+    lapses = [stores: [UnstoredOutcome]]
+
+    assert [{id, "unsettled"}] = run_at(60, lapses)
+    assert_received {:evaluated, _request, _identity}
+
+    assert [{^id, "retry"}] = run_at(190, lapses ++ [external_burst: [limit: 0]])
+    refute_received {:evaluated, _request, _identity}
+
+    assert [{^id, "unsettled"}] = run_at(320, lapses)
+    assert_received {:evaluated, _request, _identity}
+
+    assert [{^id, "unsettled"}] = run_at(450, lapses)
+    assert [{^id, "failed"}] = run_at(580, [])
+    assert [["", _ids, "failed", nil, "evaluation_failed"]] = batches()
+    refute_received {:evaluated, _request, _identity}
+  end
+
+  test "a batch let go or spent an hour ago does not come back as new", %{connect: connect} do
+    owner = SystemsRuntime.Proc.self()
+    alerts_to_test()
+    shared()
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+
+    gate = fn _request, _opts ->
+      SystemsRuntime.Proc.send(owner, :gate_called)
+      :pass
+    end
+
+    lapses = [stores: [UnstoredOutcome], intake_gate: gate]
+    full = [external_burst: [limit: 0]]
+
+    # One is shed, the other spends its two places; no outcome is stored.
+    for {steps, n} <- Enum.with_index([[full, full], [[], []]]) do
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(n)))
+      for {step, i} <- Enum.with_index(steps), do: run_at(60 + i * 130, lapses ++ step)
+
+      if step_evaluates?(steps) do
+        for _ <- 1..2 do
+          assert_received :gate_called
+          assert_received {:evaluated, _request, _identity}
+        end
+      else
+        assert_received {:owner_alert, _, _, _, %{"deferred" => 1}}
+        assert_received {:owner_alert, _, _, _, %{"shed" => 1}}
+      end
+
+      assert [{_id, "failed"}] = run_at(3_800, intake_gate: gate)
+      assert [["", _ids, "failed", nil, "evaluation_failed"]] = batches()
+      refute_received :gate_called
+      refute_received {:evaluated, _request, _identity}
+      refute_received {:owner_alert, _, _, _, _}
+    end
+  end
+
+  defp step_evaluates?(steps), do: Enum.all?(steps, &(&1 == []))
+
+  test "a batch let go stays so when its channel is internal again", %{
+    connect: connect,
+    group: group
+  } do
+    decide(%{"kind" => "reply", "text" => "hi"})
+    full = [external_burst: [limit: 0]]
+
+    # Its loss was recorded, or could not be.
+    for {told?, n} <- Enum.with_index([true, false]) do
+      alerts_to_test()
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      shared()
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(n)))
+      assert [{id, "retry"}] = run_at(60, full)
+      assert_received {:owner_alert, ^group, _, _, %{"deferred" => 1}}
+
+      unless told?, do: SystemsRuntime.put_env(:salix_agent, :owner_alerts, OwnerAlertsDown)
+      assert [{^id, _unsettled}] = run_at(190, [stores: [UnstoredOutcome]] ++ full)
+      if told?, do: assert_received({:owner_alert, ^group, _, _, %{"shed" => 1}})
+
+      internal()
+      SystemsRuntime.put_env(:salix_agent, :owner_alerts, OwnerAlertsSpy)
+      burst = SalixStore.Keys.ctl_group_triage_burst(group)
+      :ok = SalixStore.S3.Fake.set_fault({:fail, 503, :get, burst})
+      assert [{^id, "retry"}] = run_at(320, [])
+
+      assert [{^id, "stale"}] = run_at(450, [])
+      assert [["", _ids, "stale", "external_burst_shed", nil]] = batches()
+      unless told?, do: assert_received({:owner_alert, ^group, _, _, %{"shed" => 1}})
+      refute_received {:owner_alert, _, _, _, _}
+      refute_received {:evaluated, _request, _identity}
+    end
+  end
+
+  # A bot-only batch of its own thread, so that several are due at once.
+  defp bot_batch(connect, n, text) do
+    :ok =
+      GroupTriage.store_ambient(
+        "slack",
+        connect["tenant_id"],
+        connect["connect_id"],
+        @channel,
+        ts(n),
+        %{
+          message_id: ts(n),
+          sender_id: "B0PAGER",
+          sender_type: "app",
+          sender_name: "Pager",
+          text: text,
+          sent_at_ms: (SlackApi.epoch() + n) * 1_000
+        }
+      )
+  end
+
+  test "one place left admits one of two alerts at once; emoji batches push no spent place out",
+       %{connect: connect} do
+    decide(%{"kind" => "silence", "reason_code" => "no_useful_addition"})
+    limited = [operator_bot_wake_limit: 2]
+
+    bot_batch(connect, 0, "api 5xx > 5%")
+    assert [{_id, "applied"}] = run(limited)
+    assert_received {:evaluated, _request, _identity}
+
+    # More of them than the 50 newest batches of the chat.
+    for n <- 1..52, do: bot_batch(connect, n, ":white_check_mark:")
+    for _ <- 1..13, do: assert(length(run(limited)) == 4)
+
+    for n <- 60..61, do: bot_batch(connect, n, "api 5xx > 6%")
+    assert [{_, "applied"}, {_, "applied"}] = run(limited)
+    assert_received {:evaluated, _request, _identity}
+    refute_received {:evaluated, _request, _identity}
+    assert Enum.count(batches(), &(Enum.at(&1, 3) == "bot_rate_limited")) == 1
   end
 end

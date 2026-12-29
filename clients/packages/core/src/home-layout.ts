@@ -3,7 +3,7 @@
 // (`confirmed` server state + ordered `pending` mutations -> display state).
 import { lazySchema } from "@comma/chat-contract";
 import { CoreError, type Topic, type Value } from "@comma/core-kernel";
-import { Effect, Semaphore } from "effect";
+import { Deferred, Effect, Fiber, Semaphore } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
 import type {
@@ -12,6 +12,7 @@ import type {
   HomeSpaceTheme,
   HomeWidget,
   HomeWidgetKind,
+  HomeWidgetPhase,
   HomeWidgetRecord,
   HomeWidgetSize,
 } from "./contract.ts";
@@ -21,6 +22,9 @@ import type { Workspaces } from "./workspaces.ts";
 
 const homePath = (ws: string) => route`/v1/comma/workspaces/${ws}/home`;
 const MAX_BACKOFF_MS = 15_000;
+const RECORD_SAVE_THROTTLE_MS = 300;
+const REFRESH_TIMEOUT_MS = 45_000;
+const EMPTY_REFRESHING_IDS: readonly string[] = [];
 
 const themePointSchema = z.object({
   x: z.number(),
@@ -58,7 +62,9 @@ const homeWidgetRecordSchema = z.object({
   by: z.string(),
 });
 
-const homeWidgetSchema = lazySchema(() =>
+// Wire widget schema preserves `records === undefined` (field omitted on partial updates)
+// distinct from `records: []` (explicitly cleared records).
+const homeWidgetWireSchema = lazySchema(() =>
   z.object({
     id: z.string(),
     workspace_id: z.string(),
@@ -79,24 +85,38 @@ const homeWidgetSchema = lazySchema(() =>
     view_rev: z.number().optional().default(1),
     loop_id: z.string().nullable().optional(),
     schedule_id: z.string().nullable().optional(),
+    source_loop_task_id: z.string().nullable().optional(),
     source_conversation_id: z.string().nullable().optional(),
     source_message_id: z.string().nullable().optional(),
     builtin_type: z.string().nullable().optional(),
     state_json: z.record(z.string(), z.unknown()).optional().default({}),
-    records: z.array(homeWidgetRecordSchema).optional().default([]),
+    records: z.array(homeWidgetRecordSchema).optional(),
     revision: z.number(),
     created_at: z.number(),
     updated_at: z.number(),
   })
 );
 
+type HomeWidgetWire = Omit<HomeWidget, "records"> & {
+  records?: HomeWidgetRecord[] | undefined;
+};
+
+const normalizeWireWidget = (
+  wire: HomeWidgetWire,
+  fallbackRecords: HomeWidgetRecord[] = []
+): HomeWidget => ({
+  ...wire,
+  records: wire.records !== undefined ? wire.records : fallbackRecords,
+});
+
 const layoutSnapshotSchema = lazySchema(() =>
   z.object({
     workspace_id: z.string(),
     revision: z.number(),
     spaces: z.array(homeSpaceSchema),
-    widgets: z.array(homeWidgetSchema),
+    widgets: z.array(homeWidgetWireSchema),
     dismissed_builtin_types: z.array(z.string()).optional().default([]),
+    dismissed_loop_conversation_ids: z.array(z.string()).optional().default([]),
   })
 );
 
@@ -115,15 +135,17 @@ const deleteSpaceResponseSchema = lazySchema(() =>
   })
 );
 
-const widgetResponseSchema = lazySchema(() => z.object({ widget: homeWidgetSchema }));
+const widgetResponseSchema = lazySchema(() =>
+  z.object({ widget: homeWidgetWireSchema })
+);
 
 const widgetsResponseSchema = lazySchema(() =>
-  z.object({ widgets: z.array(homeWidgetSchema) })
+  z.object({ widgets: z.array(homeWidgetWireSchema) })
 );
 
 const widgetRecordsResponseSchema = lazySchema(() =>
   z.object({
-    widget: homeWidgetSchema,
+    widget: homeWidgetWireSchema,
     records: z.array(homeWidgetRecordSchema),
   })
 );
@@ -132,6 +154,17 @@ const deleteWidgetResponseSchema = lazySchema(() =>
   z.object({
     deleted: z.boolean(),
     widget_id: z.string(),
+    revision: z.number().optional(),
+  })
+);
+
+const refreshWidgetResponseSchema = lazySchema(() =>
+  z.object({
+    status: z.enum(["refreshed", "queued", "in_progress"]),
+    mode: z.enum(["loop", "onboarding", "builtin", "background"]),
+    deduped: z.boolean().optional().default(false),
+    widget_id: z.string(),
+    widget: homeWidgetWireSchema.optional(),
   })
 );
 
@@ -147,8 +180,8 @@ const sseChangedEventSchema = lazySchema(() =>
       revision: z.number().optional(),
       space: homeSpaceSchema.optional(),
       spaces: z.array(homeSpaceSchema).optional(),
-      widget: homeWidgetSchema.optional(),
-      widgets: z.array(homeWidgetSchema).optional(),
+      widget: homeWidgetWireSchema.optional(),
+      widgets: z.array(homeWidgetWireSchema).optional(),
       records: z.array(homeWidgetRecordSchema).optional(),
     })
     .passthrough()
@@ -160,12 +193,14 @@ type CachedLayout = {
   spaces: HomeSpace[];
   widgets: HomeWidget[];
   dismissedBuiltinTypes?: string[];
+  dismissedLoopConversationIds?: string[];
 };
 
 type LayoutState = {
   spaces: HomeSpace[];
   widgets: HomeWidget[];
   dismissedBuiltinTypes: string[];
+  dismissedLoopConversationIds: string[];
   activeSpaceId: string | null;
   revision: number;
 };
@@ -183,10 +218,38 @@ type Shown = {
   failure: "unavailable" | null;
 };
 
+type LocallyCommitted = {
+  spaces: Map<string, HomeSpace>;
+  widgets: Map<string, HomeWidget>;
+};
+
+type PendingRecordBatch = {
+  entries: Record<string, unknown>;
+  mutationIds: number[];
+  deferred: Deferred.Deferred<HomeWidget, CoreError>;
+};
+
 const keyOf = (topic: Topic) => String(topic.workspace ?? "");
+const widgetTombstoneKey = (id: string) => `widget:${id}`;
+const spaceTombstoneKey = (id: string) => `space:${id}`;
 
 const defaultSpaceId = (spaces: HomeSpace[]): string | null =>
   spaces.find((s) => s.is_default)?.id ?? spaces[0]?.id ?? null;
+
+/** Select the adjacent Space in sort_order (next, else previous, else default) when the active Space is deleted. */
+const neighborSpaceId = (
+  spaces: readonly HomeSpace[],
+  deletedSpaceId: string,
+  remaining: HomeSpace[]
+): string | null => {
+  const index = spaces.findIndex((s) => s.id === deletedSpaceId);
+  if (index >= 0) {
+    return (
+      remaining[index]?.id ?? remaining[index - 1]?.id ?? defaultSpaceId(remaining)
+    );
+  }
+  return defaultSpaceId(remaining);
+};
 
 const sortSpaces = (spaces: HomeSpace[]): HomeSpace[] =>
   spaces.toSorted((a, b) => a.sort_order - b.sort_order || a.created_at - b.created_at);
@@ -199,12 +262,82 @@ const sortWidgets = (widgets: HomeWidget[]): HomeWidget[] =>
       a.created_at - b.created_at
   );
 
+const loopConversationIdOf = (
+  w: Pick<
+    HomeWidget,
+    | "kind"
+    | "loop_id"
+    | "schedule_id"
+    | "source_loop_task_id"
+    | "source_conversation_id"
+  >
+): string | null => {
+  if (w.source_loop_task_id) return w.source_loop_task_id;
+  return (w.kind === "loop_ui" ||
+    w.kind === "schedule_ui" ||
+    Boolean(w.loop_id) ||
+    Boolean(w.schedule_id)) &&
+    w.source_conversation_id
+    ? w.source_conversation_id
+    : null;
+};
+
+/** Without the widget. One of Home's own or a loop-bound widget is dismissed with it, or it would be placed again. */
+const withoutWidget = (state: LayoutState, widgetId: string): LayoutState => {
+  const removed = state.widgets.find((w) => w.id === widgetId);
+  const type = removed?.builtin_type;
+  const loopConvId = removed ? loopConversationIdOf(removed) : null;
+  return {
+    ...state,
+    widgets: state.widgets.filter((w) => w.id !== widgetId),
+    dismissedBuiltinTypes:
+      type && !state.dismissedBuiltinTypes.includes(type)
+        ? [...state.dismissedBuiltinTypes, type]
+        : state.dismissedBuiltinTypes,
+    dismissedLoopConversationIds:
+      loopConvId && !state.dismissedLoopConversationIds.includes(loopConvId)
+        ? [...state.dismissedLoopConversationIds, loopConvId]
+        : state.dismissedLoopConversationIds,
+  };
+};
+
+const isTombstoned = (
+  deletedRevisions: ReadonlyMap<string, number> | undefined,
+  tombstoneKey: string,
+  revision: number
+): boolean => {
+  const deletedRev = deletedRevisions?.get(tombstoneKey);
+  return deletedRev !== undefined && revision <= deletedRev;
+};
+
+const canAcceptSpace = (
+  spaces: readonly HomeSpace[],
+  incoming: Pick<HomeSpace, "id" | "revision">,
+  deletedRevisions?: ReadonlyMap<string, number>,
+  lastSnapshotRevision = 0
+): boolean => {
+  if (
+    isTombstoned(deletedRevisions, spaceTombstoneKey(incoming.id), incoming.revision)
+  ) {
+    return false;
+  }
+  const existing = spaces.find((s) => s.id === incoming.id);
+  if (existing) {
+    return incoming.revision >= existing.revision;
+  }
+  if (lastSnapshotRevision > 0 && incoming.revision <= lastSnapshotRevision) {
+    return false;
+  }
+  return true;
+};
+
 const mergeSpaceByRevision = (
   spaces: HomeSpace[],
-  incoming: HomeSpace
+  incoming: HomeSpace,
+  deletedRevisions?: ReadonlyMap<string, number>,
+  lastSnapshotRevision = 0
 ): HomeSpace[] => {
-  const existing = spaces.find((s) => s.id === incoming.id);
-  if (existing && existing.revision > incoming.revision) {
+  if (!canAcceptSpace(spaces, incoming, deletedRevisions, lastSnapshotRevision)) {
     return spaces;
   }
   return sortSpaces([...spaces.filter((s) => s.id !== incoming.id), incoming]);
@@ -212,50 +345,90 @@ const mergeSpaceByRevision = (
 
 const mergeSpacesByRevision = (
   spaces: HomeSpace[],
-  incomingList: HomeSpace[]
+  incomingList: HomeSpace[],
+  deletedRevisions?: ReadonlyMap<string, number>,
+  lastSnapshotRevision = 0
 ): HomeSpace[] => {
-  const byId = new Map(incomingList.map((s) => [s.id, s]));
+  const byId = new Map(
+    incomingList
+      .filter((s) => canAcceptSpace(spaces, s, deletedRevisions, lastSnapshotRevision))
+      .map((s) => [s.id, s])
+  );
   const updated = spaces.map((s) => {
     const fresh = byId.get(s.id);
     return fresh && fresh.revision >= s.revision ? fresh : s;
   });
   const existingIds = new Set(spaces.map((s) => s.id));
-  for (const s of incomingList) {
+  for (const s of byId.values()) {
     if (!existingIds.has(s.id)) updated.push(s);
   }
   return sortSpaces(updated);
 };
 
+const canAcceptWidget = (
+  widgets: readonly HomeWidget[],
+  incoming: Pick<HomeWidgetWire, "id" | "revision">,
+  deletedRevisions?: ReadonlyMap<string, number>,
+  lastSnapshotRevision = 0
+): boolean => {
+  if (
+    isTombstoned(deletedRevisions, widgetTombstoneKey(incoming.id), incoming.revision)
+  ) {
+    return false;
+  }
+  const existing = widgets.find((w) => w.id === incoming.id);
+  if (existing) {
+    return incoming.revision >= existing.revision;
+  }
+  if (lastSnapshotRevision > 0 && incoming.revision <= lastSnapshotRevision) {
+    return false;
+  }
+  return true;
+};
+
 const mergeWidgetByRevision = (
   widgets: HomeWidget[],
-  incoming: HomeWidget,
-  overrideRecords?: HomeWidgetRecord[]
+  incoming: HomeWidgetWire,
+  overrideRecords?: HomeWidgetRecord[],
+  deletedRevisions?: ReadonlyMap<string, number>,
+  lastSnapshotRevision = 0
 ): HomeWidget[] => {
-  const existing = widgets.find((w) => w.id === incoming.id);
-  if (existing && existing.revision > incoming.revision) {
+  if (!canAcceptWidget(widgets, incoming, deletedRevisions, lastSnapshotRevision)) {
     return widgets;
   }
+  const existing = widgets.find((w) => w.id === incoming.id);
+  const records =
+    overrideRecords !== undefined
+      ? overrideRecords
+      : incoming.records !== undefined
+        ? incoming.records
+        : (existing?.records ?? []);
   const merged: HomeWidget = {
     ...incoming,
-    records:
-      overrideRecords ??
-      (incoming.records.length > 0 ? incoming.records : (existing?.records ?? [])),
+    records,
   };
   return sortWidgets([...widgets.filter((w) => w.id !== merged.id), merged]);
 };
 
 const mergeWidgetsByRevision = (
   widgets: HomeWidget[],
-  incomingList: HomeWidget[]
+  incomingList: HomeWidgetWire[],
+  deletedRevisions?: ReadonlyMap<string, number>
 ): HomeWidget[] => {
-  const byId = new Map(incomingList.map((w) => [w.id, w]));
+  const byId = new Map(
+    incomingList
+      .filter(
+        (w) => !isTombstoned(deletedRevisions, widgetTombstoneKey(w.id), w.revision)
+      )
+      .map((w) => [w.id, w])
+  );
   return sortWidgets(
     widgets.map((w) => {
       const fresh = byId.get(w.id);
       if (!fresh || fresh.revision < w.revision) return w;
       return {
         ...fresh,
-        records: fresh.records.length > 0 ? fresh.records : w.records,
+        records: fresh.records !== undefined ? fresh.records : w.records,
       };
     })
   );
@@ -282,8 +455,23 @@ export class HomeLayout {
   readonly #workspaces: Workspaces;
   readonly #live: Live;
   readonly #shown = new Map<string, Shown>();
-  readonly #mutationSeq = new Map<string, number>();
-  readonly #entityLocks = new Map<string, Semaphore.Semaphore>();
+  // Single FIFO serial write queue per workspace.
+  readonly #workspaceQueues = new Map<string, Semaphore.Semaphore>();
+  // Deletion tombstones per workspace (`widget:<id>` / `space:<id>` -> revision).
+  readonly #deletedRevisions = new Map<string, Map<string, number>>();
+  // Highest full-snapshot revision applied per workspace; absent entities at <= this rev stay absent.
+  readonly #lastSnapshotRevision = new Map<string, number>();
+  // Dismissed builtin high-water marks per workspace (`builtin_type` -> revision).
+  readonly #dismissedBuiltinRevisions = new Map<string, Map<string, number>>();
+  readonly #dismissedLoopRevisions = new Map<string, Map<string, number>>();
+  // Entities committed by local writes so an older in-flight SSE snapshot never drops them.
+  readonly #locallyCommitted = new Map<string, LocallyCommitted>();
+  readonly #refreshing = new Map<string, Set<string>>();
+  readonly #refreshSnapshot = new Map<string, readonly string[]>();
+  readonly #refreshTimers = new Map<string, Fiber.Fiber<void, never>>();
+  // Coalesced tail record saves (`${ws}:${widgetId}` -> batch).
+  readonly #pendingRecordSaves = new Map<string, PendingRecordBatch>();
+  readonly #lastRecordFlushAt = new Map<string, number>();
   readonly #inFlightCreates = new Set<string>();
   #accountKey: string | null = null;
   #tempSeq = 0;
@@ -302,7 +490,12 @@ export class HomeLayout {
       },
       stop: (topic) => {
         this.#live.stop(topic);
-        this.#shown.delete(keyOf(topic));
+        const stoppedKey = keyOf(topic);
+        this.#shown.delete(stoppedKey);
+        const ws = String(topic.workspace ?? "");
+        if (ws && !this.#topicsForWorkspace(ws).some((t) => keyOf(t) !== stoppedKey)) {
+          this.#clearAllRefresh(ws);
+        }
       },
       compute: (topic): Value => ({ ok: this.#value(topic) }),
     });
@@ -311,9 +504,21 @@ export class HomeLayout {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
       this.#accountKey = key;
-      this.#mutationSeq.clear();
-      this.#entityLocks.clear();
+      this.#workspaceQueues.clear();
+      this.#deletedRevisions.clear();
+      this.#lastSnapshotRevision.clear();
+      this.#dismissedBuiltinRevisions.clear();
+      this.#dismissedLoopRevisions.clear();
+      this.#locallyCommitted.clear();
+      this.#pendingRecordSaves.clear();
+      this.#lastRecordFlushAt.clear();
       this.#inFlightCreates.clear();
+      for (const timer of this.#refreshTimers.values()) {
+        Effect.runFork(Fiber.interrupt(timer));
+      }
+      this.#refreshTimers.clear();
+      this.#refreshing.clear();
+      this.#refreshSnapshot.clear();
       for (const topic of this.#topics()) {
         this.#live.stop(topic);
         this.#shown.set(keyOf(topic), this.#initShown(String(topic.workspace ?? "")));
@@ -368,6 +573,7 @@ export class HomeLayout {
           const createDedupeKey = `createSpace:${ws}:${clientId ?? name}`;
           const tempId = clientId ?? `tmp_hsp_${ctx.now()}_${++this.#tempSeq}`;
           const now = ctx.now();
+          const snapRevAtStart = this.#lastSnapshotRevision.get(ws) ?? 0;
           const optimistic: HomeSpace = {
             id: tempId,
             workspace_id: ws,
@@ -391,7 +597,6 @@ export class HomeLayout {
 
           return this.#runOptimistic(
             ws,
-            `space:${ws}:${tempId}`,
             (state) => ({
               ...state,
               spaces: sortSpaces([
@@ -415,17 +620,46 @@ export class HomeLayout {
                   }
                 )
                 .pipe(Effect.map((r) => r.space)),
-            (confirmed, created) => ({
-              ...confirmed,
-              spaces: sortSpaces([
-                ...confirmed.spaces.filter(
-                  (s) => s.id !== tempId && s.id !== created.id
+            (confirmed, created) => {
+              const withoutTemp =
+                tempId !== created.id
+                  ? confirmed.spaces.filter((s) => s.id !== tempId)
+                  : confirmed.spaces;
+              const tombstones = this.#deletedRevisions.get(ws);
+              const lastSnapRev = this.#lastSnapshotRevision.get(ws) ?? 0;
+              const effectiveSnapRev = lastSnapRev > snapRevAtStart ? lastSnapRev : 0;
+              if (!canAcceptSpace(withoutTemp, created, tombstones, effectiveSnapRev)) {
+                const activeSpaceId =
+                  confirmed.activeSpaceId === tempId
+                    ? withoutTemp.some((s) => s.id === created.id)
+                      ? created.id
+                      : defaultSpaceId(withoutTemp)
+                    : confirmed.activeSpaceId;
+                return {
+                  ...confirmed,
+                  spaces: withoutTemp,
+                  activeSpaceId,
+                  revision: Math.max(confirmed.revision, created.revision),
+                };
+              }
+              this.#clearTombstoneIfNewer(
+                ws,
+                spaceTombstoneKey(created.id),
+                created.revision
+              );
+              this.#recordCommittedSpace(ws, created);
+              return {
+                ...confirmed,
+                spaces: mergeSpaceByRevision(
+                  withoutTemp,
+                  created,
+                  tombstones,
+                  effectiveSnapRev
                 ),
-                created,
-              ]),
-              activeSpaceId: created.id,
-              revision: Math.max(confirmed.revision, created.revision),
-            }),
+                activeSpaceId: created.id,
+                revision: Math.max(confirmed.revision, created.revision),
+              };
+            },
             { dedupeCreateKey: createDedupeKey }
           );
         },
@@ -455,7 +689,6 @@ export class HomeLayout {
 
           return this.#runOptimistic(
             ws,
-            `space:${ws}:${spaceId}`,
             (state) => ({
               ...state,
               spaces: sortSpaces(
@@ -485,11 +718,23 @@ export class HomeLayout {
                   body
                 )
                 .pipe(Effect.map((r) => r.space)),
-            (confirmed, updated) => ({
-              ...confirmed,
-              spaces: mergeSpaceByRevision(confirmed.spaces, updated),
-              revision: Math.max(confirmed.revision, updated.revision),
-            })
+            (confirmed, updated) => {
+              const spaces = mergeSpaceByRevision(
+                confirmed.spaces,
+                updated,
+                this.#deletedRevisions.get(ws),
+                this.#lastSnapshotRevision.get(ws) ?? 0
+              );
+              const merged = spaces.find(
+                (s) => s.id === updated.id && s.revision === updated.revision
+              );
+              if (merged) this.#recordCommittedSpace(ws, merged);
+              return {
+                ...confirmed,
+                spaces,
+                revision: Math.max(confirmed.revision, updated.revision),
+              };
+            }
           );
         },
       },
@@ -522,25 +767,30 @@ export class HomeLayout {
               spaces: nextSpaces,
               widgets: nextWidgets,
               activeSpaceId:
-                state.activeSpaceId === spaceId ? defId : state.activeSpaceId,
+                state.activeSpaceId === spaceId
+                  ? neighborSpaceId(state.spaces, spaceId, nextSpaces)
+                  : state.activeSpaceId,
             };
           };
 
           return this.#runOptimistic(
             ws,
-            `space:${ws}:${spaceId}`,
             applyDelete,
             (account) =>
-              ctx.api
-                .request(
-                  account,
-                  "DELETE",
-                  `${homePath(ws)}/spaces/${encodeURIComponent(spaceId)}`,
-                  deleteSpaceResponseSchema
-                )
-                .pipe(Effect.as(null)),
-            (confirmed) => applyDelete(confirmed)
-          );
+              ctx.api.request(
+                account,
+                "DELETE",
+                `${homePath(ws)}/spaces/${encodeURIComponent(spaceId)}`,
+                deleteSpaceResponseSchema
+              ),
+            (confirmed, res) =>
+              this.#applySpaceDeleted(ws, confirmed, {
+                spaceId,
+                movedToSpaceId: res.moved_to_space_id,
+                movedWidgetIds: res.moved_widget_ids,
+                revision: res.revision,
+              })
+          ).pipe(Effect.as(null));
         },
       },
 
@@ -558,7 +808,6 @@ export class HomeLayout {
 
           return this.#runOptimistic(
             ws,
-            `spaces:reorder:${ws}`,
             (state) => ({
               ...state,
               spaces: sortSpaces(
@@ -579,10 +828,24 @@ export class HomeLayout {
                 .pipe(Effect.map((r) => r.spaces)),
             (confirmed, spaces) => {
               let rev = confirmed.revision;
-              for (const s of spaces) rev = Math.max(rev, s.revision);
+              for (const s of spaces) {
+                rev = Math.max(rev, s.revision);
+              }
+              const mergedSpaces = mergeSpacesByRevision(
+                confirmed.spaces,
+                spaces,
+                this.#deletedRevisions.get(ws),
+                this.#lastSnapshotRevision.get(ws) ?? 0
+              );
+              for (const s of spaces) {
+                const merged = mergedSpaces.find(
+                  (item) => item.id === s.id && item.revision === s.revision
+                );
+                if (merged) this.#recordCommittedSpace(ws, merged);
+              }
               return {
                 ...confirmed,
-                spaces: mergeSpacesByRevision(confirmed.spaces, spaces),
+                spaces: mergedSpaces,
                 revision: rev,
               };
             }
@@ -602,7 +865,7 @@ export class HomeLayout {
             col?: number;
             title?: string;
             icon?: string;
-            phase?: "working" | "pinned" | "done";
+            phase?: HomeWidgetPhase;
             uiRef?: string;
             uiPayload?: Record<string, unknown>;
             loopId?: string;
@@ -618,6 +881,7 @@ export class HomeLayout {
             typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : undefined;
           const tempId = clientId ?? `tmp_hwg_${ctx.now()}_${++this.#tempSeq}`;
           const now = ctx.now();
+          const snapRevAtStart = this.#lastSnapshotRevision.get(ws) ?? 0;
 
           const body: Record<string, unknown> = { kind };
           if (clientId) body.id = clientId;
@@ -641,23 +905,41 @@ export class HomeLayout {
 
           return this.#runOptimistic(
             ws,
-            `widget:${ws}:${tempId}`,
             (state) => {
               const targetSpace =
                 raw.spaceId ?? state.activeSpaceId ?? defaultSpaceId(state.spaces);
               if (!targetSpace) return state;
-              const nextOrder =
-                state.widgets
-                  .filter((w) => w.space_id === targetSpace)
-                  .reduce((m, w) => Math.max(m, w.sort_order), -1) + 1;
+              const targetOrder = raw.sortOrder ?? 0;
+              const targetCol = raw.col ?? 0;
+              const targetSize = raw.size ?? "regular";
+              const occupied = new Set<string>(
+                targetSize === "large"
+                  ? [`${targetOrder}:0`, `${targetOrder}:1`]
+                  : [`${targetOrder}:${targetCol}`]
+              );
+              const existingInSpace = sortWidgets(
+                state.widgets.filter(
+                  (w) => w.space_id === targetSpace && w.id !== tempId
+                )
+              );
+              const shiftedById = new Map<string, number>();
+              for (const w of existingInSpace) {
+                let order = w.sort_order;
+                const cols = w.size === "large" ? [0, 1] : [w.col ?? 0];
+                while (cols.some((c) => occupied.has(`${order}:${c}`))) {
+                  order += 1;
+                }
+                for (const c of cols) occupied.add(`${order}:${c}`);
+                if (order !== w.sort_order) shiftedById.set(w.id, order);
+              }
               const optimistic: HomeWidget = {
                 id: tempId,
                 workspace_id: ws,
                 space_id: targetSpace,
                 kind,
-                size: raw.size ?? "regular",
-                sort_order: raw.sortOrder ?? nextOrder,
-                col: raw.col ?? 0,
+                size: targetSize,
+                sort_order: targetOrder,
+                col: targetCol,
                 title: raw.title ?? "Widget",
                 icon: raw.icon ?? null,
                 phase: raw.phase ?? "pinned",
@@ -679,9 +961,22 @@ export class HomeLayout {
               return {
                 ...state,
                 widgets: sortWidgets([
-                  ...state.widgets.filter((w) => w.id !== tempId),
+                  ...state.widgets
+                    .filter((w) => w.id !== tempId)
+                    .map((w) => {
+                      const next = shiftedById.get(w.id);
+                      return next !== undefined ? { ...w, sort_order: next } : w;
+                    }),
                   optimistic,
                 ]),
+                dismissedBuiltinTypes: raw.builtinType
+                  ? state.dismissedBuiltinTypes.filter((t) => t !== raw.builtinType)
+                  : state.dismissedBuiltinTypes,
+                dismissedLoopConversationIds: raw.sourceConversationId
+                  ? state.dismissedLoopConversationIds.filter(
+                      (id) => id !== raw.sourceConversationId
+                    )
+                  : state.dismissedLoopConversationIds,
               };
             },
             (account) =>
@@ -693,17 +988,63 @@ export class HomeLayout {
                   widgetResponseSchema,
                   body
                 )
-                .pipe(Effect.map((r) => r.widget)),
-            (confirmed, created) => ({
-              ...confirmed,
-              widgets: sortWidgets([
-                ...confirmed.widgets.filter(
-                  (w) => w.id !== tempId && w.id !== created.id
+                .pipe(Effect.map((r) => normalizeWireWidget(r.widget))),
+            (confirmed, created) => {
+              const withoutTemp =
+                tempId !== created.id
+                  ? confirmed.widgets.filter((w) => w.id !== tempId)
+                  : confirmed.widgets;
+              const tombstones = this.#deletedRevisions.get(ws);
+              const lastSnapRev = this.#lastSnapshotRevision.get(ws) ?? 0;
+              const effectiveSnapRev = lastSnapRev > snapRevAtStart ? lastSnapRev : 0;
+              if (
+                !canAcceptWidget(withoutTemp, created, tombstones, effectiveSnapRev)
+              ) {
+                return {
+                  ...confirmed,
+                  widgets: withoutTemp,
+                  revision: Math.max(confirmed.revision, created.revision),
+                };
+              }
+              this.#clearTombstoneIfNewer(
+                ws,
+                widgetTombstoneKey(created.id),
+                created.revision
+              );
+              this.#recordCommittedWidget(ws, created);
+              const restoredBuiltin = created.builtin_type ?? raw.builtinType;
+              if (restoredBuiltin) {
+                this.#clearDismissedBuiltinIfNewer(
+                  ws,
+                  restoredBuiltin,
+                  created.revision
+                );
+              }
+              const restoredLoop =
+                loopConversationIdOf(created) ?? raw.sourceConversationId;
+              if (restoredLoop) {
+                this.#clearDismissedLoopIfNewer(ws, restoredLoop, created.revision);
+              }
+              return {
+                ...confirmed,
+                widgets: mergeWidgetByRevision(
+                  withoutTemp,
+                  created,
+                  created.records,
+                  tombstones,
+                  effectiveSnapRev
                 ),
-                created,
-              ]),
-              revision: Math.max(confirmed.revision, created.revision),
-            })
+                dismissedBuiltinTypes: restoredBuiltin
+                  ? confirmed.dismissedBuiltinTypes.filter((t) => t !== restoredBuiltin)
+                  : confirmed.dismissedBuiltinTypes,
+                dismissedLoopConversationIds: restoredLoop
+                  ? confirmed.dismissedLoopConversationIds.filter(
+                      (id) => id !== restoredLoop
+                    )
+                  : confirmed.dismissedLoopConversationIds,
+                revision: Math.max(confirmed.revision, created.revision),
+              };
+            }
           );
         },
       },
@@ -716,12 +1057,13 @@ export class HomeLayout {
             patch?: {
               title?: string;
               icon?: string | null;
-              phase?: "working" | "pinned" | "done";
+              phase?: HomeWidgetPhase;
               size?: HomeWidgetSize;
               spaceId?: string;
               sortOrder?: number;
               col?: number;
               uiRef?: string;
+              uiPayload?: Record<string, unknown>;
               stateJson?: Record<string, unknown>;
               baseViewRev?: number;
             };
@@ -738,13 +1080,13 @@ export class HomeLayout {
           if (patch.sortOrder !== undefined) body.sort_order = patch.sortOrder;
           if (patch.col !== undefined) body.col = patch.col;
           if (patch.uiRef !== undefined) body.ui_ref = patch.uiRef;
+          if (patch.uiPayload !== undefined) body.ui_payload = patch.uiPayload;
           if (patch.stateJson !== undefined) body.state_json = patch.stateJson;
           if (patch.baseViewRev !== undefined) body.base_view_rev = patch.baseViewRev;
           const now = ctx.now();
 
           return this.#runOptimistic(
             ws,
-            `widget:${ws}:${widgetId}`,
             (state) => ({
               ...state,
               widgets: sortWidgets(
@@ -764,6 +1106,9 @@ export class HomeLayout {
                           : {}),
                         ...(patch.col !== undefined ? { col: patch.col } : {}),
                         ...(patch.uiRef !== undefined ? { ui_ref: patch.uiRef } : {}),
+                        ...(patch.uiPayload !== undefined
+                          ? { ui_payload: patch.uiPayload }
+                          : {}),
                         ...(patch.stateJson !== undefined
                           ? { state_json: patch.stateJson }
                           : {}),
@@ -783,10 +1128,26 @@ export class HomeLayout {
                   body
                 )
                 .pipe(Effect.map((r) => r.widget)),
-            (confirmed, updated) => ({
-              ...confirmed,
-              widgets: mergeWidgetByRevision(confirmed.widgets, updated),
-              revision: Math.max(confirmed.revision, updated.revision),
+            (confirmed, updated) => {
+              const widgets = mergeWidgetByRevision(
+                confirmed.widgets,
+                updated,
+                undefined,
+                this.#deletedRevisions.get(ws),
+                this.#lastSnapshotRevision.get(ws) ?? 0
+              );
+              const merged = widgets.find((w) => w.id === updated.id);
+              if (merged) this.#recordCommittedWidget(ws, merged);
+              return {
+                ...confirmed,
+                widgets,
+                revision: Math.max(confirmed.revision, updated.revision),
+              };
+            }
+          ).pipe(
+            Effect.map((wire) => {
+              const existing = this.#findConfirmedWidget(ws, wire.id);
+              return normalizeWireWidget(wire, existing?.records ?? []);
             })
           );
         },
@@ -800,23 +1161,85 @@ export class HomeLayout {
 
           return this.#runOptimistic(
             ws,
-            `widget:${ws}:${widgetId}`,
-            (state) => ({
-              ...state,
-              widgets: state.widgets.filter((w) => w.id !== widgetId),
-            }),
+            (state) => withoutWidget(state, widgetId),
             (account) =>
-              ctx.api
+              ctx.api.request(
+                account,
+                "DELETE",
+                `${homePath(ws)}/widgets/${encodeURIComponent(widgetId)}`,
+                deleteWidgetResponseSchema
+              ),
+            (confirmed, res) =>
+              this.#applyWidgetDeleted(ws, confirmed, {
+                widgetId,
+                revision: res.revision,
+              })
+          ).pipe(Effect.as(null));
+        },
+      },
+
+      "homeLayout.refreshWidget": {
+        run: (p) => {
+          const raw = (p ?? {}) as { workspace?: unknown; widgetId?: unknown };
+          const ws = this.#requireString(raw.workspace, "workspace");
+          const widgetId = this.#requireString(raw.widgetId, "widgetId");
+
+          return ctx.session.account().pipe(
+            Effect.flatMap((account) => {
+              this.#markRefreshing(ws, widgetId);
+              return ctx.api
                 .request(
                   account,
-                  "DELETE",
-                  `${homePath(ws)}/widgets/${encodeURIComponent(widgetId)}`,
-                  deleteWidgetResponseSchema
+                  "POST",
+                  `${homePath(ws)}/widgets/${encodeURIComponent(widgetId)}/refresh`,
+                  refreshWidgetResponseSchema,
+                  { body: {} }
                 )
-                .pipe(Effect.as(null)),
-            (confirmed) => ({
-              ...confirmed,
-              widgets: confirmed.widgets.filter((w) => w.id !== widgetId),
+                .pipe(
+                  Effect.tapError(() =>
+                    Effect.sync(() => {
+                      this.#clearRefreshing(ws, widgetId);
+                    })
+                  ),
+                  Effect.flatMap((res) => {
+                    if (res.status === "refreshed" && res.widget) {
+                      const wire = res.widget;
+                      const existing = this.#topicsForWorkspace(ws)
+                        .map((t) =>
+                          this.#shown
+                            .get(keyOf(t))
+                            ?.confirmed.widgets.find((w) => w.id === wire.id)
+                        )
+                        .find((w) => w !== undefined);
+                      const normalized = normalizeWireWidget(
+                        wire,
+                        existing?.records ?? []
+                      );
+                      this.#applyRefreshedWidget(account, ws, normalized);
+                      this.#clearRefreshing(ws, widgetId);
+                      return Effect.succeed({
+                        status: res.status as "refreshed" | "queued" | "in_progress",
+                        mode: res.mode,
+                        deduped: res.deduped,
+                        widget_id: res.widget_id,
+                        widget: normalized,
+                      });
+                    }
+                    const base = {
+                      status: res.status as "refreshed" | "queued" | "in_progress",
+                      mode: res.mode,
+                      deduped: res.deduped,
+                      widget_id: res.widget_id,
+                    };
+                    if (res.status === "refreshed") {
+                      this.#clearRefreshing(ws, widgetId);
+                      return Effect.succeed(base);
+                    }
+                    return this.#scheduleRefreshTimeout(ws, widgetId).pipe(
+                      Effect.as(base)
+                    );
+                  })
+                );
             })
           );
         },
@@ -842,7 +1265,6 @@ export class HomeLayout {
 
           return this.#runOptimistic(
             ws,
-            `widgets:reorder:${ws}`,
             (state) => ({
               ...state,
               widgets: sortWidgets(
@@ -880,12 +1302,30 @@ export class HomeLayout {
             (confirmed, updatedWidgets) => {
               let rev = confirmed.revision;
               for (const w of updatedWidgets) rev = Math.max(rev, w.revision);
+              const widgets = mergeWidgetsByRevision(
+                confirmed.widgets,
+                updatedWidgets,
+                this.#deletedRevisions.get(ws)
+              );
+              for (const w of updatedWidgets) {
+                const merged = widgets.find((item) => item.id === w.id);
+                if (merged) this.#recordCommittedWidget(ws, merged);
+              }
               return {
                 ...confirmed,
-                widgets: mergeWidgetsByRevision(confirmed.widgets, updatedWidgets),
+                widgets,
                 revision: rev,
               };
             }
+          ).pipe(
+            Effect.map((wires) =>
+              wires.map((w) =>
+                normalizeWireWidget(
+                  w,
+                  this.#findConfirmedWidget(ws, w.id)?.records ?? []
+                )
+              )
+            )
           );
         },
       },
@@ -904,54 +1344,171 @@ export class HomeLayout {
           if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
             throw CoreError.invalid("records or stateJson object is required");
           }
-          const now = ctx.now();
+          return this.#saveWidgetStateQueued(ws, widgetId, entries);
+        },
+      },
+    });
+  }
 
-          return this.#runOptimistic(
-            ws,
-            `widget:records:${ws}:${widgetId}`,
-            (state) => ({
-              ...state,
-              widgets: state.widgets.map((w) => {
-                if (w.id !== widgetId) return w;
-                const recordMap = new Map<string, HomeWidgetRecord>(
-                  w.records.map((r) => [r.key, r])
-                );
-                for (const [k, v] of Object.entries(entries)) {
-                  recordMap.set(k, {
-                    widget_id: widgetId,
-                    key: k,
-                    value: v,
-                    updated_at: now,
-                    by: "user",
-                  });
-                }
-                return {
-                  ...w,
-                  state_json: { ...w.state_json, ...entries },
-                  records: [...recordMap.values()],
-                  updated_at: now,
-                };
-              }),
-            }),
-            (account) =>
-              ctx.api
+  #saveWidgetStateQueued(
+    ws: string,
+    widgetId: string,
+    entries: Record<string, unknown>
+  ): Effect.Effect<HomeWidget, CoreError> {
+    const ctx = this.#ctx;
+    const now = ctx.now();
+    const mutationId = ++this.#tempSeq;
+    const pendingEntry: PendingMutation = {
+      id: mutationId,
+      apply: (state) => ({
+        ...state,
+        widgets: state.widgets.map((w) => {
+          if (w.id !== widgetId) return w;
+          const recordMap = new Map<string, HomeWidgetRecord>(
+            w.records.map((r) => [r.key, r])
+          );
+          for (const [k, v] of Object.entries(entries)) {
+            if (v === null) {
+              recordMap.delete(k);
+            } else {
+              recordMap.set(k, {
+                widget_id: widgetId,
+                key: k,
+                value: v,
+                updated_at: now,
+                by: "user",
+              });
+            }
+          }
+          return {
+            ...w,
+            state_json: { ...w.state_json, ...entries },
+            records: [...recordMap.values()],
+            updated_at: now,
+          };
+        }),
+      }),
+    };
+
+    return ctx.session.account().pipe(
+      Effect.flatMap((account) =>
+        Effect.gen({ self: this }, function* () {
+          // Apply optimistic update immediately on every call.
+          for (const topic of this.#topicsForWorkspace(ws)) {
+            const shown = this.#shown.get(keyOf(topic));
+            if (shown) {
+              shown.pending.push(pendingEntry);
+              ctx.kernel.store.invalidate(topic);
+            }
+          }
+
+          const batchKey = `${ws}:${widgetId}`;
+          const deferred = yield* Deferred.make<HomeWidget, CoreError>();
+          const existingBatch = this.#pendingRecordSaves.get(batchKey);
+          if (existingBatch) {
+            // Tail-coalesce into the unstarted batch for this widget.
+            existingBatch.entries = { ...existingBatch.entries, ...entries };
+            existingBatch.mutationIds.push(mutationId);
+            return yield* Deferred.await(existingBatch.deferred);
+          }
+
+          const batch: PendingRecordBatch = {
+            entries: { ...entries },
+            mutationIds: [mutationId],
+            deferred,
+          };
+          this.#pendingRecordSaves.set(batchKey, batch);
+
+          const clearBatchPending = () => {
+            const ids = new Set(batch.mutationIds);
+            for (const topic of this.#topicsForWorkspace(ws)) {
+              const shown = this.#shown.get(keyOf(topic));
+              if (shown) {
+                shown.pending = shown.pending.filter((m) => !ids.has(m.id));
+                ctx.kernel.store.invalidate(topic);
+              }
+            }
+          };
+
+          const lastFlush = this.#lastRecordFlushAt.get(batchKey);
+          const waitMs =
+            lastFlush !== undefined
+              ? Math.max(0, RECORD_SAVE_THROTTLE_MS - (ctx.now() - lastFlush))
+              : 0;
+          if (waitMs > 0) {
+            yield* Effect.sleep(waitMs);
+          }
+
+          const sem = this.#workspaceQueue(ws);
+          return yield* sem.withPermits(1)(
+            Effect.gen({ self: this }, function* () {
+              // Detach batch before sending so subsequent writes start a fresh batch.
+              if (this.#pendingRecordSaves.get(batchKey) === batch) {
+                this.#pendingRecordSaves.delete(batchKey);
+              }
+
+              // If the widget was deleted (tombstoned) before this queued PUT runs,
+              // drop the write without sending it so the deleted card never resurrects.
+              if (this.#deletedRevisions.get(ws)?.has(widgetTombstoneKey(widgetId))) {
+                clearBatchPending();
+                const err = new CoreError("not_found", "widget deleted", 404);
+                yield* Deferred.fail(batch.deferred, err);
+                return yield* Effect.fail(err);
+              }
+
+              const result = yield* ctx.api
                 .request(
                   account,
                   "PUT",
                   `${homePath(ws)}/widgets/${encodeURIComponent(widgetId)}/records`,
                   widgetRecordsResponseSchema,
-                  { records: entries }
+                  { records: batch.entries }
                 )
-                .pipe(Effect.map((r) => r.widget)),
-            (confirmed, updated) => ({
-              ...confirmed,
-              widgets: mergeWidgetByRevision(confirmed.widgets, updated),
-              revision: Math.max(confirmed.revision, updated.revision),
+                .pipe(
+                  Effect.map((r) => ({ ok: true as const, res: r })),
+                  Effect.catch((err) => Effect.succeed({ ok: false as const, err }))
+                );
+
+              this.#lastRecordFlushAt.set(batchKey, ctx.now());
+
+              if (!result.ok) {
+                clearBatchPending();
+                yield* Deferred.fail(batch.deferred, result.err);
+                return yield* Effect.fail(result.err);
+              }
+
+              const { widget: wireWidget, records } = result.res;
+              const mergedWidget = normalizeWireWidget(wireWidget, records);
+              const ids = new Set(batch.mutationIds);
+              for (const topic of this.#topicsForWorkspace(ws)) {
+                const shown = this.#shown.get(keyOf(topic));
+                if (!shown) continue;
+                const widgets = mergeWidgetByRevision(
+                  shown.confirmed.widgets,
+                  wireWidget,
+                  records,
+                  this.#deletedRevisions.get(ws),
+                  this.#lastSnapshotRevision.get(ws) ?? 0
+                );
+                const committed = widgets.find((w) => w.id === wireWidget.id);
+                if (committed) this.#recordCommittedWidget(ws, committed);
+                shown.confirmed = {
+                  ...shown.confirmed,
+                  widgets,
+                  revision: Math.max(shown.confirmed.revision, wireWidget.revision),
+                };
+                shown.pending = shown.pending.filter((m) => !ids.has(m.id));
+                this.#persistCache(account, ws, shown);
+                ctx.kernel.store.invalidate(topic);
+              }
+
+              yield* Deferred.succeed(batch.deferred, mergedWidget);
+              return mergedWidget;
             })
           );
-        },
-      },
-    });
+        })
+      )
+    );
   }
 
   #initShown(workspace: string): Shown {
@@ -959,6 +1516,7 @@ export class HomeLayout {
       spaces: [],
       widgets: [],
       dismissedBuiltinTypes: [],
+      dismissedLoopConversationIds: [],
       activeSpaceId: null,
       revision: 0,
     };
@@ -980,6 +1538,8 @@ export class HomeLayout {
           confirmed.spaces = sortSpaces(cached.spaces);
           confirmed.widgets = sortWidgets(cached.widgets);
           confirmed.dismissedBuiltinTypes = cached.dismissedBuiltinTypes ?? [];
+          confirmed.dismissedLoopConversationIds =
+            cached.dismissedLoopConversationIds ?? [];
           confirmed.revision = cached.revision ?? 0;
         }
         const savedActive = account.doc<string>(`homeLayout:activeSpace:${ws}`)?.value;
@@ -1012,19 +1572,14 @@ export class HomeLayout {
         shown.workspace = ws;
 
         let stopLoop = false;
-        const seqBefore = this.#mutationSeq.get(ws) ?? 0;
         yield* Effect.scoped(
           Effect.gen({ self: this }, function* () {
             const body = yield* ctx.api.stream(account, `${homePath(ws)}/events`);
             backoff = 1_000;
             yield* readEvents(body, (value, event) =>
               Effect.sync(() => {
-                if (
-                  (this.#mutationSeq.get(ws) ?? 0) !== seqBefore &&
-                  event === "snapshot"
-                ) {
-                  return;
-                }
+                // Never drop SSE snapshot frames; `#applySnapshot` merges safely with
+                // locally committed higher revisions, tombstones, and pending mutations.
                 this.#handleSseFrame(topic, account, ws, value, event);
               })
             );
@@ -1088,76 +1643,107 @@ export class HomeLayout {
     if (!parsed.success) return;
     const ev = parsed.data;
     const rev = ev.revision ?? 0;
+    const tombstones = this.#deletedRevisions.get(ws);
+    const lastSnapRev = this.#lastSnapshotRevision.get(ws) ?? 0;
     let next = shown.confirmed;
 
     if (ev.type === "space.created" || ev.type === "space.updated") {
       if (ev.space) {
+        if (ev.type === "space.created") {
+          this.#clearTombstoneIfNewer(
+            ws,
+            spaceTombstoneKey(ev.space.id),
+            ev.space.revision
+          );
+        }
         next = {
           ...next,
-          spaces: mergeSpaceByRevision(next.spaces, ev.space),
+          spaces: mergeSpaceByRevision(next.spaces, ev.space, tombstones, lastSnapRev),
         };
       }
     } else if (ev.type === "space.deleted" && ev.space_id) {
-      const nextSpaces = next.spaces.filter((s) => s.id !== ev.space_id);
-      let nextWidgets = next.widgets;
-      if (ev.moved_to_space_id && Array.isArray(ev.moved_widget_ids)) {
-        const targetSpaceId = ev.moved_to_space_id;
-        const movedSet = new Set(ev.moved_widget_ids);
-        let nextOrder =
-          next.widgets
-            .filter((w) => w.space_id === targetSpaceId && !movedSet.has(w.id))
-            .reduce((m, w) => Math.max(m, w.sort_order), -1) + 1;
-        const orderById = new Map<string, number>();
-        for (const wid of ev.moved_widget_ids) {
-          orderById.set(wid, nextOrder++);
-        }
-        nextWidgets = sortWidgets(
-          next.widgets.map((w) =>
-            orderById.has(w.id)
-              ? { ...w, space_id: targetSpaceId, sort_order: orderById.get(w.id)! }
-              : w
-          )
-        );
-      }
+      next = this.#applySpaceDeleted(ws, next, {
+        spaceId: ev.space_id,
+        movedToSpaceId: ev.moved_to_space_id,
+        movedWidgetIds: ev.moved_widget_ids,
+        revision: ev.revision,
+      });
+    } else if (ev.type === "spaces.reordered" && ev.spaces) {
       next = {
         ...next,
-        spaces: nextSpaces,
-        widgets: nextWidgets,
-        activeSpaceId:
-          next.activeSpaceId === ev.space_id
-            ? defaultSpaceId(nextSpaces)
-            : next.activeSpaceId,
+        spaces: mergeSpacesByRevision(next.spaces, ev.spaces, tombstones, lastSnapRev),
       };
-    } else if (ev.type === "spaces.reordered" && ev.spaces) {
-      next = { ...next, spaces: mergeSpacesByRevision(next.spaces, ev.spaces) };
     } else if (
       ev.type === "widget.created" ||
       ev.type === "widget.updated" ||
       ev.type === "widget.state_updated" ||
       ev.type === "widget.ui_refreshed"
     ) {
+      const updatedId = ev.widget?.id ?? ev.widget_id;
+      if (updatedId && ev.type !== "widget.created") {
+        this.#clearRefreshing(ws, updatedId);
+      }
       if (ev.widget) {
-        next = {
-          ...next,
-          widgets: mergeWidgetByRevision(next.widgets, ev.widget, ev.records),
-        };
+        if (ev.type === "widget.created") {
+          this.#clearTombstoneIfNewer(
+            ws,
+            widgetTombstoneKey(ev.widget.id),
+            ev.widget.revision
+          );
+        }
+        if (canAcceptWidget(next.widgets, ev.widget, tombstones, lastSnapRev)) {
+          const restoredBuiltin =
+            ev.type === "widget.created" ? ev.widget.builtin_type : null;
+          if (restoredBuiltin) {
+            this.#clearDismissedBuiltinIfNewer(ws, restoredBuiltin, ev.widget.revision);
+          }
+          const evLoop =
+            ev.type === "widget.created" ? loopConversationIdOf(ev.widget) : null;
+          if (evLoop) {
+            this.#clearDismissedLoopIfNewer(ws, evLoop, ev.widget.revision);
+          }
+          next = {
+            ...next,
+            widgets: mergeWidgetByRevision(
+              next.widgets,
+              ev.widget,
+              ev.records,
+              tombstones,
+              lastSnapRev
+            ),
+            ...(restoredBuiltin
+              ? {
+                  dismissedBuiltinTypes: next.dismissedBuiltinTypes.filter(
+                    (t) => t !== restoredBuiltin
+                  ),
+                }
+              : {}),
+            ...(evLoop
+              ? {
+                  dismissedLoopConversationIds:
+                    next.dismissedLoopConversationIds.filter((id) => id !== evLoop),
+                }
+              : {}),
+          };
+        }
       }
     } else if (ev.type === "widget.deleted" && ev.widget_id) {
-      next = {
-        ...next,
-        widgets: next.widgets.filter((w) => w.id !== ev.widget_id),
-      };
+      this.#clearRefreshing(ws, ev.widget_id);
+      next = this.#applyWidgetDeleted(ws, next, {
+        widgetId: ev.widget_id,
+        revision: ev.revision,
+      });
     } else if (ev.type === "widgets.reordered" && ev.widgets) {
       next = {
         ...next,
-        widgets: mergeWidgetsByRevision(next.widgets, ev.widgets),
+        widgets: mergeWidgetsByRevision(next.widgets, ev.widgets, tombstones),
       };
     }
 
     shown.confirmed = { ...next, revision: Math.max(next.revision, rev) };
     shown.loaded = true;
     shown.failure = null;
-    this.#persistCache(account, ws, shown.confirmed);
+    this.#persistCache(account, ws, shown);
     this.#ctx.kernel.store.invalidate(topic);
   }
 
@@ -1169,14 +1755,83 @@ export class HomeLayout {
       workspace_id: string;
       revision: number;
       spaces: HomeSpace[];
-      widgets: HomeWidget[];
+      widgets: HomeWidgetWire[];
       dismissed_builtin_types?: string[];
+      dismissed_loop_conversation_ids?: string[];
     }
   ): void {
     const shown = this.#shown.get(keyOf(topic));
     if (!shown) return;
 
-    const spaces = sortSpaces(snapshot.spaces);
+    // Watermark gate: drop regressive snapshots whose top-level numeric revision trails confirmed.
+    if (
+      shown.loaded &&
+      typeof snapshot.revision === "number" &&
+      snapshot.revision < shown.confirmed.revision
+    ) {
+      return;
+    }
+
+    const tombstones = this.#deletedRevisions.get(ws);
+    this.#lastSnapshotRevision.set(
+      ws,
+      Math.max(this.#lastSnapshotRevision.get(ws) ?? 0, snapshot.revision)
+    );
+    // Filter out entities that were deleted locally at a revision >= snapshot.revision.
+    let spaces = sortSpaces(
+      snapshot.spaces.filter(
+        (s) =>
+          !isTombstoned(
+            tombstones,
+            spaceTombstoneKey(s.id),
+            Math.max(s.revision, snapshot.revision)
+          )
+      )
+    );
+    let widgets = sortWidgets(
+      snapshot.widgets
+        .filter(
+          (w) =>
+            !isTombstoned(
+              tombstones,
+              widgetTombstoneKey(w.id),
+              Math.max(w.revision, snapshot.revision)
+            )
+        )
+        .map((w) => normalizeWireWidget(w))
+    );
+
+    // Retain locally committed entities whose revision is strictly newer than the snapshot.
+    const committed = this.#locallyCommitted.get(ws);
+    let maxRevision = snapshot.revision;
+    if (committed) {
+      for (const [id, space] of committed.spaces) {
+        if (space.revision > snapshot.revision) {
+          spaces = mergeSpaceByRevision(spaces, space, tombstones);
+          maxRevision = Math.max(maxRevision, space.revision);
+        } else {
+          committed.spaces.delete(id);
+        }
+      }
+      for (const [id, widget] of committed.widgets) {
+        if (widget.revision > snapshot.revision) {
+          widgets = mergeWidgetByRevision(widgets, widget, widget.records, tombstones);
+          maxRevision = Math.max(maxRevision, widget.revision);
+        } else {
+          committed.widgets.delete(id);
+        }
+      }
+    }
+
+    // Prune tombstones superseded by a strictly newer snapshot.
+    if (tombstones) {
+      for (const [tKey, delRev] of tombstones) {
+        if (delRev < snapshot.revision) {
+          tombstones.delete(tKey);
+        }
+      }
+    }
+
     let activeSpaceId = shown.confirmed.activeSpaceId;
     if (!activeSpaceId || !spaces.some((s) => s.id === activeSpaceId)) {
       const savedActive = account.doc<string>(`homeLayout:activeSpace:${ws}`)?.value;
@@ -1186,33 +1841,156 @@ export class HomeLayout {
           : defaultSpaceId(spaces);
     }
 
-    // An authoritative server snapshot always replaces confirmed state so
-    // deletions or reconnects never leave stale cards behind.
+    const dismissedSet = new Set(snapshot.dismissed_builtin_types ?? []);
+    const dismissedBuiltins = this.#dismissedBuiltinRevisions.get(ws);
+    if (dismissedBuiltins) {
+      for (const [builtinType, dismissedRev] of dismissedBuiltins) {
+        if (dismissedRev >= snapshot.revision) {
+          dismissedSet.add(builtinType);
+        } else {
+          dismissedBuiltins.delete(builtinType);
+        }
+      }
+    }
+
+    const dismissedLoopSet = new Set(snapshot.dismissed_loop_conversation_ids ?? []);
+    const dismissedLoops = this.#dismissedLoopRevisions.get(ws);
+    if (dismissedLoops) {
+      for (const [loopConvId, dismissedRev] of dismissedLoops) {
+        if (dismissedRev >= snapshot.revision) {
+          dismissedLoopSet.add(loopConvId);
+        } else {
+          dismissedLoops.delete(loopConvId);
+        }
+      }
+    }
+
+    this.#reconcileRefreshingOnSnapshot(ws, shown.confirmed.widgets, widgets);
     shown.confirmed = {
       spaces,
-      widgets: sortWidgets(snapshot.widgets),
-      dismissedBuiltinTypes: snapshot.dismissed_builtin_types ?? [],
+      widgets,
+      dismissedBuiltinTypes: [...dismissedSet],
+      dismissedLoopConversationIds: [...dismissedLoopSet],
       activeSpaceId,
-      revision: snapshot.revision,
+      revision: maxRevision,
     };
     shown.loaded = true;
     shown.failure = null;
-    this.#persistCache(account, ws, shown.confirmed);
+    this.#persistCache(account, ws, shown);
     this.#ctx.kernel.store.invalidate(topic);
   }
 
-  #entitySemaphore(key: string): Semaphore.Semaphore {
-    let sem = this.#entityLocks.get(key);
+  #workspaceQueue(ws: string): Semaphore.Semaphore {
+    let sem = this.#workspaceQueues.get(ws);
     if (!sem) {
       sem = Semaphore.makeUnsafe(1);
-      this.#entityLocks.set(key, sem);
+      this.#workspaceQueues.set(ws, sem);
     }
     return sem;
   }
 
+  #recordTombstone(ws: string, key: string, revision: number): void {
+    let map = this.#deletedRevisions.get(ws);
+    if (!map) {
+      map = new Map();
+      this.#deletedRevisions.set(ws, map);
+    }
+    map.set(key, Math.max(map.get(key) ?? 0, revision));
+    const committed = this.#locallyCommitted.get(ws);
+    if (committed) {
+      if (key.startsWith("widget:")) {
+        committed.widgets.delete(key.slice("widget:".length));
+      } else if (key.startsWith("space:")) {
+        committed.spaces.delete(key.slice("space:".length));
+      }
+    }
+  }
+
+  #clearTombstoneIfNewer(ws: string, key: string, revision: number): void {
+    const map = this.#deletedRevisions.get(ws);
+    if (!map) return;
+    const delRev = map.get(key);
+    if (delRev !== undefined && revision > delRev) {
+      map.delete(key);
+    }
+  }
+
+  #recordDismissedBuiltin(ws: string, builtinType: string, revision: number): void {
+    let map = this.#dismissedBuiltinRevisions.get(ws);
+    if (!map) {
+      map = new Map();
+      this.#dismissedBuiltinRevisions.set(ws, map);
+    }
+    map.set(builtinType, Math.max(map.get(builtinType) ?? 0, revision));
+  }
+
+  #clearDismissedBuiltinIfNewer(
+    ws: string,
+    builtinType: string,
+    revision: number
+  ): void {
+    const map = this.#dismissedBuiltinRevisions.get(ws);
+    if (!map) return;
+    const dismissedRev = map.get(builtinType);
+    if (dismissedRev !== undefined && revision > dismissedRev) {
+      map.delete(builtinType);
+    }
+  }
+
+  #recordDismissedLoop(ws: string, loopConvId: string, revision: number): void {
+    let map = this.#dismissedLoopRevisions.get(ws);
+    if (!map) {
+      map = new Map();
+      this.#dismissedLoopRevisions.set(ws, map);
+    }
+    map.set(loopConvId, Math.max(map.get(loopConvId) ?? 0, revision));
+  }
+
+  #clearDismissedLoopIfNewer(ws: string, loopConvId: string, revision: number): void {
+    const map = this.#dismissedLoopRevisions.get(ws);
+    if (!map) return;
+    const dismissedRev = map.get(loopConvId);
+    if (dismissedRev !== undefined && revision > dismissedRev) {
+      map.delete(loopConvId);
+    }
+  }
+
+  #recordCommittedSpace(ws: string, space: HomeSpace): void {
+    let committed = this.#locallyCommitted.get(ws);
+    if (!committed) {
+      committed = { spaces: new Map(), widgets: new Map() };
+      this.#locallyCommitted.set(ws, committed);
+    }
+    const prev = committed.spaces.get(space.id);
+    if (!prev || space.revision >= prev.revision) {
+      committed.spaces.set(space.id, space);
+    }
+  }
+
+  #recordCommittedWidget(ws: string, widget: HomeWidget): void {
+    let committed = this.#locallyCommitted.get(ws);
+    if (!committed) {
+      committed = { spaces: new Map(), widgets: new Map() };
+      this.#locallyCommitted.set(ws, committed);
+    }
+    const prev = committed.widgets.get(widget.id);
+    if (!prev || widget.revision >= prev.revision) {
+      committed.widgets.set(widget.id, widget);
+    }
+  }
+
+  #findConfirmedWidget(ws: string, widgetId: string): HomeWidget | undefined {
+    for (const topic of this.#topicsForWorkspace(ws)) {
+      const found = this.#shown
+        .get(keyOf(topic))
+        ?.confirmed.widgets.find((w) => w.id === widgetId);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
   #runOptimistic<R>(
     ws: string,
-    entityKey: string,
     applyOptimistic: (state: LayoutState) => LayoutState,
     request: (
       account: ReturnType<Ctx["session"]["current"]> & object
@@ -1233,8 +2011,6 @@ export class HomeLayout {
             this.#inFlightCreates.add(dedupeCreateKey);
           }
 
-          const seq = (this.#mutationSeq.get(ws) ?? 0) + 1;
-          this.#mutationSeq.set(ws, seq);
           const mutationId = ++this.#tempSeq;
           const pendingEntry: PendingMutation = {
             id: mutationId,
@@ -1254,18 +2030,18 @@ export class HomeLayout {
             shown.pending = shown.pending.filter((m) => m.id !== mutationId);
           };
 
-          const sem = this.#entitySemaphore(entityKey);
+          const sem = this.#workspaceQueue(ws);
           return yield* sem
             .withPermits(1)(request(account))
             .pipe(
               Effect.tap((res) =>
                 Effect.sync(() => {
-                  for (const topic of topics) {
+                  for (const topic of this.#topicsForWorkspace(ws)) {
                     const shown = this.#shown.get(keyOf(topic));
                     if (shown) {
                       shown.confirmed = commitConfirmed(shown.confirmed, res);
                       removePending(shown);
-                      this.#persistCache(account, ws, shown.confirmed);
+                      this.#persistCache(account, ws, shown);
                       ctx.kernel.store.invalidate(topic);
                     }
                   }
@@ -1273,7 +2049,7 @@ export class HomeLayout {
               ),
               Effect.tapError(() =>
                 Effect.sync(() => {
-                  for (const topic of topics) {
+                  for (const topic of this.#topicsForWorkspace(ws)) {
                     const shown = this.#shown.get(keyOf(topic));
                     if (shown) {
                       removePending(shown);
@@ -1295,6 +2071,94 @@ export class HomeLayout {
     );
   }
 
+  #applySpaceDeleted(
+    ws: string,
+    state: LayoutState,
+    params: {
+      spaceId: string;
+      movedToSpaceId?: string | undefined;
+      movedWidgetIds?: string[] | undefined;
+      revision?: number | undefined;
+    }
+  ): LayoutState {
+    const { spaceId, movedToSpaceId, movedWidgetIds, revision } = params;
+    const existingSpace = state.spaces.find((s) => s.id === spaceId);
+    if (revision !== undefined && existingSpace && existingSpace.revision > revision) {
+      return state;
+    }
+    const delRev = revision ?? existingSpace?.revision ?? 0;
+    if (delRev > 0) {
+      this.#recordTombstone(ws, spaceTombstoneKey(spaceId), delRev);
+    }
+    const nextSpaces = state.spaces.filter((s) => s.id !== spaceId);
+    let nextWidgets = state.widgets;
+    if (movedToSpaceId && Array.isArray(movedWidgetIds)) {
+      const qualifyingIds = movedWidgetIds.filter((wid) => {
+        const w = state.widgets.find((item) => item.id === wid);
+        return (
+          w !== undefined &&
+          w.space_id === spaceId &&
+          (revision === undefined || w.revision < revision)
+        );
+      });
+      if (qualifyingIds.length > 0) {
+        const movedSet = new Set(qualifyingIds);
+        let nextOrder =
+          state.widgets
+            .filter((w) => w.space_id === movedToSpaceId && !movedSet.has(w.id))
+            .reduce((m, w) => Math.max(m, w.sort_order), -1) + 1;
+        const orderById = new Map<string, number>();
+        for (const wid of qualifyingIds) {
+          orderById.set(wid, nextOrder++);
+        }
+        nextWidgets = sortWidgets(
+          state.widgets.map((w) =>
+            orderById.has(w.id)
+              ? { ...w, space_id: movedToSpaceId, sort_order: orderById.get(w.id)! }
+              : w
+          )
+        );
+      }
+    }
+    return {
+      ...state,
+      spaces: nextSpaces,
+      widgets: nextWidgets,
+      activeSpaceId:
+        state.activeSpaceId === spaceId
+          ? neighborSpaceId(state.spaces, spaceId, nextSpaces)
+          : state.activeSpaceId,
+      revision: Math.max(state.revision, revision ?? 0),
+    };
+  }
+
+  #applyWidgetDeleted(
+    ws: string,
+    state: LayoutState,
+    params: { widgetId: string; revision?: number | undefined }
+  ): LayoutState {
+    const { widgetId, revision } = params;
+    const existing = state.widgets.find((w) => w.id === widgetId);
+    if (revision !== undefined && existing && existing.revision > revision) {
+      return state;
+    }
+    const delRev = revision ?? existing?.revision ?? 0;
+    if (delRev > 0) {
+      this.#recordTombstone(ws, widgetTombstoneKey(widgetId), delRev);
+      if (existing?.builtin_type) {
+        this.#recordDismissedBuiltin(ws, existing.builtin_type, delRev);
+      }
+      const existingLoop = existing ? loopConversationIdOf(existing) : null;
+      if (existingLoop) {
+        this.#recordDismissedLoop(ws, existingLoop, delRev);
+      }
+    }
+    return {
+      ...withoutWidget(state, widgetId),
+      revision: Math.max(state.revision, revision ?? 0),
+    };
+  }
+
   #clearForRevokedAccess(
     topic: Topic,
     account: ReturnType<Ctx["session"]["current"]> & object,
@@ -1306,12 +2170,19 @@ export class HomeLayout {
       spaces: [],
       widgets: [],
       dismissedBuiltinTypes: [],
+      dismissedLoopConversationIds: [],
       activeSpaceId: null,
       revision: 0,
     };
     shown.pending = [];
     shown.loaded = false;
+    this.#clearAllRefresh(ws);
     shown.failure = "unavailable";
+    this.#deletedRevisions.delete(ws);
+    this.#lastSnapshotRevision.delete(ws);
+    this.#dismissedBuiltinRevisions.delete(ws);
+    this.#dismissedLoopRevisions.delete(ws);
+    this.#locallyCommitted.delete(ws);
     account.deleteDoc(`homeLayout:${ws}`);
     account.deleteDoc(`homeLayout:activeSpace:${ws}`);
     this.#ctx.kernel.store.invalidate(topic);
@@ -1320,8 +2191,11 @@ export class HomeLayout {
   #persistCache(
     account: ReturnType<Ctx["session"]["current"]> & object,
     ws: string,
-    state: LayoutState
+    shown: Shown
   ): void {
+    // Never overwrite local persistence cache with partial state before initial load completes.
+    if (!shown.loaded) return;
+    const state = shown.confirmed;
     const now = this.#ctx.now();
     account.putDoc(
       `homeLayout:${ws}`,
@@ -1331,6 +2205,7 @@ export class HomeLayout {
         spaces: state.spaces,
         widgets: state.widgets,
         dismissedBuiltinTypes: state.dismissedBuiltinTypes,
+        dismissedLoopConversationIds: state.dismissedLoopConversationIds,
       },
       now
     );
@@ -1370,22 +2245,152 @@ export class HomeLayout {
         spaces: [],
         widgets: [],
         dismissedBuiltinTypes: [],
+        dismissedLoopConversationIds: [],
         activeSpaceId: null,
         revision: 0,
         failure: null,
       };
     }
     const state = projectState(shown);
+    const refreshingWidgetIds = shown.workspace
+      ? (this.#refreshSnapshot.get(shown.workspace) ?? EMPTY_REFRESHING_IDS)
+      : EMPTY_REFRESHING_IDS;
     return {
       workspace: shown.workspace || null,
       loaded: shown.loaded,
       spaces: state.spaces,
       widgets: state.widgets,
       dismissedBuiltinTypes: state.dismissedBuiltinTypes,
+      dismissedLoopConversationIds: state.dismissedLoopConversationIds,
       activeSpaceId: state.activeSpaceId,
       revision: state.revision,
       failure: shown.failure,
+      refreshingWidgetIds,
     };
+  }
+
+  #markRefreshing(ws: string, widgetId: string): void {
+    let set = this.#refreshing.get(ws);
+    if (!set) {
+      set = new Set<string>();
+      this.#refreshing.set(ws, set);
+    }
+    if (set.has(widgetId)) return;
+    set.add(widgetId);
+    this.#refreshSnapshot.set(ws, [...set]);
+    this.#invalidateWorkspace(ws);
+  }
+
+  #clearRefreshing(ws: string, widgetId: string): void {
+    const timerKey = `${ws}:${widgetId}`;
+    const timer = this.#refreshTimers.get(timerKey);
+    if (timer) {
+      this.#refreshTimers.delete(timerKey);
+      Effect.runFork(Fiber.interrupt(timer));
+    }
+    const set = this.#refreshing.get(ws);
+    if (!set || !set.delete(widgetId)) return;
+    if (set.size === 0) {
+      this.#refreshing.delete(ws);
+      this.#refreshSnapshot.delete(ws);
+    } else {
+      this.#refreshSnapshot.set(ws, [...set]);
+    }
+    this.#invalidateWorkspace(ws);
+  }
+
+  #clearAllRefresh(ws: string): void {
+    const set = this.#refreshing.get(ws);
+    if (!set) return;
+    for (const wid of set) {
+      const timerKey = `${ws}:${wid}`;
+      const timer = this.#refreshTimers.get(timerKey);
+      if (timer) {
+        this.#refreshTimers.delete(timerKey);
+        Effect.runFork(Fiber.interrupt(timer));
+      }
+    }
+    this.#refreshing.delete(ws);
+    this.#refreshSnapshot.delete(ws);
+  }
+
+  #reconcileRefreshingOnSnapshot(
+    ws: string,
+    prevWidgets: readonly HomeWidget[],
+    nextWidgets: readonly HomeWidget[]
+  ): void {
+    const set = this.#refreshing.get(ws);
+    if (!set || set.size === 0) return;
+    const prevById = new Map<string, HomeWidget>();
+    for (const w of prevWidgets) prevById.set(w.id, w);
+    const nextById = new Map<string, HomeWidget>();
+    for (const w of nextWidgets) nextById.set(w.id, w);
+    for (const wid of set) {
+      const next = nextById.get(wid);
+      if (!next) {
+        this.#clearRefreshing(ws, wid);
+        continue;
+      }
+      const prev = prevById.get(wid);
+      if (prev && (next.revision > prev.revision || next.view_rev > prev.view_rev)) {
+        this.#clearRefreshing(ws, wid);
+      }
+    }
+  }
+
+  #scheduleRefreshTimeout(ws: string, widgetId: string): Effect.Effect<void> {
+    const timerKey = `${ws}:${widgetId}`;
+    const existing = this.#refreshTimers.get(timerKey);
+    if (existing) return Effect.void;
+    return Effect.forkDetach(
+      Effect.sleep(REFRESH_TIMEOUT_MS).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            this.#refreshTimers.delete(timerKey);
+            this.#clearRefreshing(ws, widgetId);
+          })
+        )
+      )
+    ).pipe(
+      Effect.tap((fiber) =>
+        Effect.sync(() => {
+          this.#refreshTimers.set(timerKey, fiber);
+        })
+      ),
+      Effect.asVoid
+    );
+  }
+
+  #applyRefreshedWidget(
+    account: ReturnType<Ctx["session"]["current"]> & object,
+    ws: string,
+    widget: HomeWidget
+  ): void {
+    const tombstones = this.#deletedRevisions.get(ws);
+    const lastSnapRev = this.#lastSnapshotRevision.get(ws) ?? 0;
+    for (const topic of this.#topicsForWorkspace(ws)) {
+      const shown = this.#shown.get(keyOf(topic));
+      if (!shown) continue;
+      shown.confirmed = {
+        ...shown.confirmed,
+        widgets: mergeWidgetByRevision(
+          shown.confirmed.widgets,
+          widget,
+          widget.records,
+          tombstones,
+          lastSnapRev
+        ),
+        revision: Math.max(shown.confirmed.revision, widget.revision),
+      };
+      this.#persistCache(account, ws, shown);
+      this.#ctx.kernel.store.invalidate(topic);
+    }
+  }
+
+  #invalidateWorkspace(ws: string): void {
+    for (const topic of this.#topicsForWorkspace(ws)) {
+      this.#ctx.kernel.store.invalidate(topic);
+    }
   }
 
   #requireString(value: unknown, field: string): string {

@@ -129,6 +129,8 @@ pub struct BoardSlot {
   pub engine : comma_board::BoardEngine
   pub collab : comma_board::CollabSession
   pub paint_rev : signals::Signal[Int]
+  // (240Hz AI cursor & collab overlay animation ticks: only collab overlay & cursor pills subscribe, zero full-board fan-out)
+  pub collab_paint_rev : signals::Signal[Int]
   pub chrome_rev : signals::Signal[Int]
   // (collab presence/follow/status chrome changes: presence stack, Follow bar, reconnect/read-only banner)
   pub collab_rev : signals::Signal[Int]
@@ -160,9 +162,15 @@ pub struct BoardSlot {
   // Recent "Send to Chat" reference watch so newly arrived Assistant media auto-lands beside `source_node_id`.
   pub mut chat_return_watch : Option[BoardChatReturnWatch]
   // In-memory source `(file_path, title)` for in-flight/failed AI edits so retry still works if the reference node is deleted.
+  // For cropped edits, this is populated ONLY after the cropped PNG (`wb-crop-*`) lands — never with the uncropped original.
   pub failed_edit_sources : Map[String, (String, String)]
+  // Tracks placeholder node IDs whose edit originated from a cropped image so Retry never silently falls back to the uncropped original.
+  pub cropped_edit_nodes : Map[String, Bool]
   // Optimistic 0ms local preview media keys (`node_id -> "wb-local:<node_id>"`) for dropped/pasted images while uploading.
   pub local_previews : Map[String, String]
+  // Live 1ms monotonic clock hook mounted by `whiteboard_panel_node` (`(mount_token, fn() -> Int64)`), so idle-wake
+  // WS frames (`wb_ws`/`wb_rt_ticket`/`wb_pin`/`wb_image_op`) share the exact same 1ms clock as the render loop.
+  pub mut live_now_fn : Option[(Int, () -> Int64)]
 }
 
 ///|
@@ -183,6 +191,8 @@ pub fn BoardSlot::new(
 ) -> BoardSlot {
   let paint_rev = signals::signal(0)
   paint_rev.set_broadcast(true)
+  let collab_paint_rev = signals::signal(0)
+  collab_paint_rev.set_broadcast(true)
   let chrome_rev = signals::signal(0)
   chrome_rev.set_broadcast(true)
   let collab_rev = signals::signal(0)
@@ -191,6 +201,7 @@ pub fn BoardSlot::new(
     engine: comma_board::BoardEngine::new(doc, revision~),
     collab: comma_board::CollabSession::new(comma_board::CollabPeerInfo::empty()),
     paint_rev,
+    collab_paint_rev,
     chrome_rev,
     collab_rev,
     canvas_rev: signals::signal(0),
@@ -216,7 +227,29 @@ pub fn BoardSlot::new(
     viewport_h: 0.0,
     chat_return_watch: None,
     failed_edit_sources: Map::new(),
+    cropped_edit_nodes: Map::new(),
     local_previews: Map::new(),
+    live_now_fn: None,
+  }
+}
+
+///|
+/// Unified monotonic 1ms timestamp for this board slot: uses the mounted panel's live monotonic clock when present,
+/// never falling behind `fallback` or `collab.last_now_ms`.
+pub fn BoardSlot::now_ms(self : BoardSlot, fallback : Int64) -> Int64 {
+  let live = match self.live_now_fn {
+    Some((_, f)) => f()
+    None => fallback
+  }
+  let best = if live > fallback { live } else { fallback }
+  if best > self.collab.last_now_ms { best } else { self.collab.last_now_ms }
+}
+
+fn AppModel::board_now_ms(self : AppModel, board_id : String) -> Int64 {
+  let fallback = signals::untracked(fn() { self.ask_now() })
+  match self.more.whiteboard.slots.get(board_id) {
+    Some(slot) => slot.now_ms(fallback)
+    None => fallback
   }
 }
 
@@ -231,6 +264,12 @@ pub fn BoardSlot::set_error(self : BoardSlot, err : String) -> Unit {
 ///|
 pub fn BoardSlot::bump_paint(self : BoardSlot) -> Unit {
   self.paint_rev.set(signals::untracked(fn() { self.paint_rev.get() }) + 1)
+}
+
+///|
+/// Collab animation frame tick: repaints only collab overlay & AI cursor pills without touching board cards or grid.
+pub fn BoardSlot::bump_collab_paint(self : BoardSlot) -> Unit {
+  self.collab_paint_rev.set(signals::untracked(fn() { self.collab_paint_rev.get() }) + 1)
 }
 
 ///|
@@ -743,10 +782,13 @@ pub fn AppModel::open_or_focus_media_in_board(
   source_blob_uuid~ : String = "",
 ) -> String {
   let sidebar_was_open = signals::untracked(fn() { self.right_sidebar_open.get() })
+  let router_was_open = signals::untracked(fn() { self.ui.router_open.get() })
+  let crossing_route = router_was_open ||
+    (conversation_id != "" && conversation_id != "home" && conversation_id != new_task_thread && self.route_task_id() != conversation_id)
   let board_id = self.show_conversation_board(conversation_id, default_title)
   match source {
-    Some(src) => self.begin_board_flight(board_id, src, sidebar_was_open, media_key)
-    None => self.end_board_flight()
+    Some(src) if !crossing_route => self.begin_board_flight(board_id, src, sidebar_was_open, media_key)
+    _ => self.end_board_flight()
   }
   let eff_src_conv = if source_conversation_id != "" { source_conversation_id } else { conversation_id }
   let eff_blob = if source_blob_uuid != "" {
@@ -760,11 +802,7 @@ pub fn AppModel::open_or_focus_media_in_board(
 
 // The Task id currently shown as the main route ("" on Home / Places / New task).
 fn AppModel::route_task_id(self : AppModel) -> String {
-  let id = match signals::untracked(fn() { self.route.get() }) {
-    Route::Chat(id) | Route::InboxOpen(id) | Route::Tasks(_, _, Some(id)) => id
-    _ => ""
-  }
-  if id != "" && id != "home" && id != new_task_thread { id } else { "" }
+  signals::untracked(fn() { self.route.get() }).open_task_id().unwrap_or("")
 }
 
 // World coordinates of the board's current viewport centre (None if neither canvas nor window size is known).
@@ -815,10 +853,13 @@ fn find_existing_media_node(
 
 // Task `conversation_id`'s board as the sidebar's tab, read unless it is here. Its id.
 // If the main route is not currently on `conversation_id` (e.g. Home with `SideTab::Task` open in the sidebar),
-// navigates to `Route::Chat(conversation_id)` first so the board opens beside that Task's detail view.
+// navigates to `Route::Tasks(..., None, Some(conversation_id))` first so the board opens beside that Task's detail view.
+// Also collapses the floating Router window if open so it never covers the newly opened Task detail + whiteboard.
 fn AppModel::show_conversation_board(self : AppModel, conversation_id : String, default_title : String) -> String {
   if conversation_id != "" && conversation_id != "home" && conversation_id != new_task_thread && self.route_task_id() != conversation_id {
-    self.act(AppAction::Navigate(Route::Chat(conversation_id)))
+    self.open_task_detail(conversation_id)
+  } else if signals::untracked(fn() { self.ui.router_open.get() }) {
+    (act_within.v)(fn() { self.set_router_open(false) })
   }
   let board_id = default_conversation_board_id(conversation_id)
   let existed = self.more.whiteboard.slots.contains(board_id)
@@ -1024,7 +1065,7 @@ fn AppModel::put_image_on_board(
         _ => ()
       }
     }
-    match signals::untracked(fn() { self.media_of(media_key) }) {
+    match self.media_peek(media_key) {
       Some(MediaState::MediaHere(bytes, mt)) if bytes.length() > 0 => {
         let up_key = "wb-add-" + now_ms.to_string() + "-" + self.more.whiteboard.next_seq().to_string()
         let raw_name = if title != "" { title } else { "image_" + now_ms.to_string() }
@@ -1232,6 +1273,7 @@ pub fn AppModel::remove_board_task_watches(self : AppModel, board_id : String, n
     Some(slot) => {
       for nid in node_ids {
         slot.failed_edit_sources.remove(nid)
+        slot.cropped_edit_nodes.remove(nid)
       }
     }
     None => ()
@@ -1296,11 +1338,21 @@ fn AppModel::dispatch_board_edit(self : AppModel, w : PendingBoardTaskWatch, fil
 
 // (watch `w` in, any other of its placeholder's let go of; then asked, by its crop's upload first where it has one)
 fn AppModel::begin_board_edit(self : AppModel, w : PendingBoardTaskWatch, now_ms : Int64, crop_bytes : Option[Bytes]) -> Unit {
-  if comma_board::is_valid_upload_path(w.source_file_path) {
-    match self.more.whiteboard.slots.get(w.board_id) {
-      Some(slot) => slot.failed_edit_sources.set(w.node_id, (w.source_file_path, w.source_title))
-      None => ()
-    }
+  let has_crop_bytes = match crop_bytes {
+    Some(bytes) if bytes.length() > 0 => true
+    _ => false
+  }
+  match self.more.whiteboard.slots.get(w.board_id) {
+    Some(slot) =>
+      if has_crop_bytes {
+        // Mark as cropped and clear any stale fallback so a failed crop upload can never retry with the uncropped original.
+        // The immutable uploaded `wb-crop-*` path is written back to `failed_edit_sources` upon `wb_upload` success.
+        slot.cropped_edit_nodes.set(w.node_id, true)
+        slot.failed_edit_sources.remove(w.node_id)
+      } else if comma_board::is_valid_upload_path(w.source_file_path) {
+        slot.failed_edit_sources.set(w.node_id, (w.source_file_path, w.source_title))
+      }
+    None => ()
   }
   let keep : Array[PendingBoardTaskWatch] = []
   for x in signals::untracked(fn() { self.more.whiteboard.pending_tasks.get() }) {
@@ -1336,6 +1388,10 @@ fn AppModel::begin_board_edit(self : AppModel, w : PendingBoardTaskWatch, now_ms
   }
 }
 
+fn board_edit_required_slots(action : String) -> Int {
+  if action == "split_layers" { 2 } else { 1 }
+}
+
 ///|
 /// Spawns a skeleton placeholder to the right of `source_node_id` and asks its edit inside the board's own Task (see
 /// `PendingBoardTaskWatch`); a cropped source (`crop_bytes`) is uploaded as its crop's PNG first.
@@ -1361,6 +1417,13 @@ pub fn AppModel::start_board_edit_task(
   if task == "" || task == "home" || !comma_board::is_valid_upload_path(src.asset.file_path) {
     slot.set_error("whiteboard_error_pin")
     slot.bump_chrome()
+    return None
+  }
+  let needed = board_edit_required_slots(action)
+  if !slot.engine.has_capacity_for(needed) {
+    slot.set_error("whiteboard_error_capacity")
+    slot.bump_chrome()
+    self.say("Whiteboard card limit reached (2,000)", title_zh="白板卡片数量已达上限（2000）", tone=NoticeTone::NoticeWarning)
     return None
   }
   let seq = self.more.whiteboard.next_seq()
@@ -1398,9 +1461,18 @@ pub fn AppModel::start_board_edit_task(
       status: "running",
       prompt: if prompt != "" { Some(prompt) } else { None },
       error: None,
+      source_cropped: match crop_bytes {
+        Some(cb) if cb.length() > 0 => true
+        _ => false
+      },
     }),
   }
-  let _ = slot.engine.add_node(node, select=true, now_ms)
+  if !slot.engine.add_node(node, select=true, now_ms) {
+    slot.set_error("whiteboard_error_capacity")
+    slot.bump_chrome()
+    self.say("Whiteboard card limit reached (2,000)", title_zh="白板卡片数量已达上限（2000）", tone=NoticeTone::NoticeWarning)
+    return None
+  }
   slot.engine.start_birth_anim(placeholder_id, src.id, src.x + src.w * 0.65, src.y, now_ms.to_double())
   slot.bump_chrome()
   self.save_board(board_id)
@@ -1438,16 +1510,44 @@ pub fn AppModel::can_retry_board_node(self : AppModel, board_id : String, node_i
   if is_transient_local_drop_node(placeholder) {
     return false
   }
-  match placeholder.pending_task {
-    Some(_) => ()
+  let pt = match placeholder.pending_task {
+    Some(p) => p
     None => return false
   }
-  match placeholder.lineage.parent_node_id {
-    Some(pid) if pid != "" =>
-      match slot.engine.find_node(pid) {
-        Some(src) if comma_board::is_valid_upload_path(src.asset.file_path) => return true
-        _ => ()
-      }
+  let parent_node = match placeholder.lineage.parent_node_id {
+    Some(pid) if pid != "" => slot.engine.find_node(pid)
+    _ => None
+  }
+  let parent_is_cropped = match parent_node {
+    Some(s) => !s.crop.is_full()
+    None => false
+  }
+  let has_persisted_crop = match placeholder.source_file_path {
+    Some(fp) if comma_board::is_valid_upload_path(fp) => true
+    _ => false
+  }
+  let was_cropped =
+    slot.cropped_edit_nodes.get(node_id) == Some(true) ||
+    has_persisted_crop ||
+    pt.source_cropped ||
+    pt.error == Some("whiteboard_error_crop") ||
+    parent_is_cropped
+  if was_cropped {
+    match slot.failed_edit_sources.get(node_id) {
+      Some((fp, _)) if comma_board::is_valid_upload_path(fp) => return true
+      _ => ()
+    }
+    if has_persisted_crop {
+      return true
+    }
+    match parent_node {
+      Some(src) if !src.crop.is_full() && comma_board::is_valid_upload_path(src.asset.file_path) => return true
+      _ => ()
+    }
+    return false
+  }
+  match parent_node {
+    Some(src) if comma_board::is_valid_upload_path(src.asset.file_path) => return true
     _ => ()
   }
   match slot.failed_edit_sources.get(node_id) {
@@ -1481,14 +1581,66 @@ pub fn AppModel::retry_board_edit_task(
     Some(p) => p
     None => return false
   }
+  if pt.action == "split_layers" && !slot.engine.has_capacity_for(1) {
+    slot.set_error("whiteboard_error_capacity")
+    slot.bump_chrome()
+    self.say("Whiteboard card limit reached (2,000)", title_zh="白板卡片数量已达上限（2000）", tone=NoticeTone::NoticeWarning)
+    return false
+  }
   let parent_id = placeholder.lineage.parent_node_id.unwrap_or("")
-  let (src_id, src_path, src_title) = match (if parent_id != "" { slot.engine.find_node(parent_id) } else { None }) {
-    Some(s) => (s.id, s.asset.file_path, s.title)
-    None =>
-      match slot.failed_edit_sources.get(placeholder_node_id) {
-        Some((fp, st)) => (parent_id, fp, st)
-        None => return false
-      }
+  let parent_node = if parent_id != "" { slot.engine.find_node(parent_id) } else { None }
+  let parent_is_cropped = match parent_node {
+    Some(s) => !s.crop.is_full()
+    None => false
+  }
+  let persisted_crop = match placeholder.source_file_path {
+    Some(fp) if comma_board::is_valid_upload_path(fp) => Some(fp)
+    _ => None
+  }
+  let was_cropped =
+    slot.cropped_edit_nodes.get(placeholder_node_id) == Some(true) ||
+    persisted_crop is Some(_) ||
+    pt.source_cropped ||
+    pt.error == Some("whiteboard_error_crop") ||
+    parent_is_cropped
+  let (src_id, src_path, src_title, effective_crop_bytes) = if was_cropped {
+    match slot.failed_edit_sources.get(placeholder_node_id) {
+      Some((fp, st)) if comma_board::is_valid_upload_path(fp) => (parent_id, fp, st, None)
+      _ =>
+        match persisted_crop {
+          Some(fp) => {
+            let st = match parent_node { Some(s) => s.title; None => placeholder.title }
+            (parent_id, fp, st, None)
+          }
+          None =>
+            match crop_bytes {
+              Some(cb) if cb.length() > 0 =>
+                match parent_node {
+                  Some(s) if !s.crop.is_full() && comma_board::is_valid_upload_path(s.asset.file_path) =>
+                    (s.id, s.asset.file_path, s.title, Some(cb))
+                  _ => {
+                    slot.set_error("whiteboard_error_crop")
+                    slot.bump_chrome()
+                    return false
+                  }
+                }
+              _ => {
+                slot.set_error("whiteboard_error_crop")
+                slot.bump_chrome()
+                return false
+              }
+            }
+        }
+    }
+  } else {
+    match parent_node {
+      Some(s) => (s.id, s.asset.file_path, s.title, crop_bytes)
+      None =>
+        match slot.failed_edit_sources.get(placeholder_node_id) {
+          Some((fp, st)) => (parent_id, fp, st, crop_bytes)
+          None => return false
+        }
+    }
   }
   let task = slot.engine.doc.conversation_id
   if task == "" || task == "home" || !comma_board::is_valid_upload_path(src_path) {
@@ -1516,7 +1668,7 @@ pub fn AppModel::retry_board_edit_task(
     pinning: false,
     sent: false,
     seen: [],
-  }, now_ms, crop_bytes)
+  }, now_ms, effective_crop_bytes)
   true
 }
 
@@ -1968,12 +2120,14 @@ fn AppModel::finish_board_task_watch(
   task_id : String,
   file_path : Option[String],
   mime_type : String,
+  natural_w~ : Int = 0,
+  natural_h~ : Int = 0,
   error : Option[String],
   now_ms : Int64,
 ) -> Unit {
   match self.more.whiteboard.slots.get(board_id) {
     Some(slot) => {
-      if slot.engine.resolve_pending_task(task_id, file_path, mime_type, 0, 0, error, now_ms) {
+      if slot.engine.resolve_pending_task(task_id, file_path, mime_type, natural_w, natural_h, error, now_ms) {
         slot.bump_chrome()
         self.save_board(board_id)
       }
@@ -1981,12 +2135,24 @@ fn AppModel::finish_board_task_watch(
     None => ()
   }
   let keep : Array[PendingBoardTaskWatch] = []
+  let mut finished_node_id = ""
   for w in signals::untracked(fn() { self.more.whiteboard.pending_tasks.get() }) {
     if w.task_id != task_id {
       keep.push(w)
+    } else {
+      finished_node_id = w.node_id
     }
   }
   self.more.whiteboard.pending_tasks.set(keep)
+  if error is None && finished_node_id != "" {
+    match self.more.whiteboard.slots.get(board_id) {
+      Some(slot) => {
+        slot.failed_edit_sources.remove(finished_node_id)
+        slot.cropped_edit_nodes.remove(finished_node_id)
+      }
+      None => ()
+    }
+  }
 }
 
 // --- Loop 4: Whiteboard Selection -> Chat Composer Pills -------------------------------------------------------------
@@ -2020,6 +2186,61 @@ pub fn board_picture_name(title : String, picture : Bytes, index : Int, count : 
     _ => ".png"
   }
   (if t == "" { "whiteboard-node" } else { b.to_string() }) + (if count > 1 { "-" + (index + 1).to_string() } else { "" }) + ending
+}
+
+fn wb_ascii_lower(s : String) -> String {
+  let b = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      b.write_byte((c + 32).to_byte())
+    } else {
+      b.write_byte(c.to_byte())
+    }
+  }
+  b.to_string()
+}
+
+///|
+/// Upload filename for a staged board selection sent to a collaborative Task: preserves real video extensions
+/// (`.mp4`/`.mov`/`.webm`/`.m4v`/`.mkv`) from MIME type or `file_path`, and delegates images to `board_picture_name`.
+pub fn board_media_upload_name(title : String, file_path : String, bytes : Bytes, mime : String, index : Int, count : Int) -> String {
+  let lower_mime = wb_ascii_lower(mime)
+  let lower_path = wb_ascii_lower(file_path)
+  let video_ext = if lower_mime == "video/quicktime" || lower_path.ends_with(".mov") {
+    ".mov"
+  } else if lower_mime == "video/webm" || lower_path.ends_with(".webm") {
+    ".webm"
+  } else if lower_path.ends_with(".m4v") {
+    ".m4v"
+  } else if lower_path.ends_with(".mkv") {
+    ".mkv"
+  } else if lower_mime.starts_with("video/") || lower_path.ends_with(".mp4") {
+    ".mp4"
+  } else {
+    ""
+  }
+  if video_ext == "" {
+    return board_picture_name(title, bytes, index, count)
+  }
+  let t = title.trim(" \t\r\n").to_string()
+  let b = StringBuilder::new()
+  let mut from = 0
+  let mut dot = -1
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c == 0x5C || c == 0x2F || c == 0x3A || c == 0x2A || c == 0x3F || c == 0x22 || c == 0x3C || c == 0x3E || c == 0x7C {
+      if from < i || i == 0 { b.write_string(t.slice(from, i).to_string() + "_") }
+      from = i + 1
+      dot = -1
+    } else if c == 0x2E {
+      dot = i
+    } else if !((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)) {
+      dot = -1
+    }
+  }
+  b.write_string(t.slice(from, if dot >= from && dot + 1 < t.length() { dot } else { t.length() }).to_string())
+  (if t == "" { "whiteboard-video" } else { b.to_string() }) + (if count > 1 { "-" + (index + 1).to_string() } else { "" }) + video_ext
 }
 
 // (a node staged again: a crop of it still on its way is of what was staged before, and its answer changes nothing now)
@@ -2096,7 +2317,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
       match self.more.whiteboard.pending_pins.get(e.key) {
         Some(pin) => {
           self.more.whiteboard.pending_pins.remove(e.key)
-          let now = signals::untracked(fn() { self.ask_now() })
+          let now = self.board_now_ms(pin.board_id)
           let path = e.said("path")
           if pin.batch_id != "" {
             self.on_batch_pin_done(pin.batch_id, pin, if e.ok && comma_board::is_valid_upload_path(path) { Some(path) } else { None }, now)
@@ -2204,7 +2425,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
       match self.more.whiteboard.pending_uploads.get(e.key) {
         Some(up) => {
           self.more.whiteboard.pending_uploads.remove(e.key)
-          let now = signals::untracked(fn() { self.ask_now() })
+          let now = self.board_now_ms(up.board_id)
           let path = e.said("path")
           let valid = e.ok && comma_board::is_valid_upload_path(path)
           match up.intent {
@@ -2216,7 +2437,26 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
               if valid {
                 // (its placeholder deleted meanwhile: asked no more)
                 match its {
-                  Some(w) => self.dispatch_board_edit(w, path)
+                  Some(w) => {
+                    // Persist the actual uploaded `wb-crop-*` path into both in-memory retry cache and the node's
+                    // persisted `source_file_path` so cold-loaded retries still replay the exact cropped input.
+                    match self.more.whiteboard.slots.get(w.board_id) {
+                      Some(slot) => {
+                        slot.failed_edit_sources.set(w.node_id, (path, w.source_title))
+                        if slot.engine.set_node_source_file_path(w.node_id, Some(path), now) {
+                          self.save_board(w.board_id)
+                        }
+                      }
+                      None => ()
+                    }
+                    let updated = PendingBoardTaskWatch::{ ..w, source_file_path: path }
+                    let next_tasks : Array[PendingBoardTaskWatch] = []
+                    for x in signals::untracked(fn() { self.more.whiteboard.pending_tasks.get() }) {
+                      next_tasks.push(if x.task_id == w.task_id { updated } else { x })
+                    }
+                    self.more.whiteboard.pending_tasks.set(next_tasks)
+                    self.dispatch_board_edit(updated, path)
+                  }
                   None => ()
                 }
               } else {
@@ -2362,7 +2602,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
             // P1-4: Never mark remote/collaborator running cards failed on remote `rev` reload.
             // Only reconcile after `hello.activities` has arrived (and past the 300s grace window).
             if !was_rev_reload && slot.rt_hello_received {
-              let now = signals::untracked(fn() { self.ask_now() })
+              let now = slot.now_ms(signals::untracked(fn() { self.ask_now() }))
               let _ = self.reconcile_orphaned_image_ops(e.key, now)
             }
             if slot.pending_media_opens.length() > 0 {
@@ -2477,8 +2717,8 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
       }
       match its {
         Some(w) => {
-          let now = signals::untracked(fn() { self.ask_now() })
-          let parsed_layers : Array[(String, String, String)] = []
+          let now = self.board_now_ms(w.board_id)
+          let parsed_layers : Array[(String, String, String, Int, Int)] = []
           let layers_raw = e.said("layers_json")
           if e.ok && layers_raw != "" {
             match json::parse(layers_raw) {
@@ -2488,7 +2728,15 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
                     Some(fp) if comma_board::is_valid_upload_path(fp) => {
                       let mt = item.get_str("mime_type").unwrap_or("image/png")
                       let nm = item.get_str("name").unwrap_or("")
-                      parsed_layers.push((fp, if mt != "" { mt } else { "image/png" }, nm))
+                      let lnw = match item.get("natural_w") {
+                        Some(json::Json::Int(n)) if n > 0L => n.to_int()
+                        _ => 0
+                      }
+                      let lnh = match item.get("natural_h") {
+                        Some(json::Json::Int(n)) if n > 0L => n.to_int()
+                        _ => 0
+                      }
+                      parsed_layers.push((fp, if mt != "" { mt } else { "image/png" }, nm, lnw, lnh))
                     }
                     _ => ()
                   }
@@ -2498,8 +2746,23 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
             }
           }
           if e.ok && parsed_layers.length() > 1 {
+            let can_fit_all = match self.more.whiteboard.slots.get(w.board_id) {
+              Some(slot) => slot.engine.can_complete_split_layers(w.node_id, parsed_layers.length() - 1)
+              None => true
+            }
+            if !can_fit_all {
+              self.finish_board_task_watch(w.board_id, w.task_id, None, "image/png", Some("whiteboard_error_capacity"), now)
+              match self.more.whiteboard.slots.get(w.board_id) {
+                Some(slot) => {
+                  slot.set_error("whiteboard_error_capacity")
+                  slot.bump_chrome()
+                }
+                None => ()
+              }
+              self.say("Whiteboard card limit reached (2,000)", title_zh="白板卡片数量已达上限（2000）", tone=NoticeTone::NoticeWarning)
+            } else {
             let ly0 = parsed_layers[0]
-            self.finish_board_task_watch(w.board_id, w.task_id, Some(ly0.0), ly0.1, None, now)
+            self.finish_board_task_watch(w.board_id, w.task_id, Some(ly0.0), ly0.1, natural_w=ly0.3, natural_h=ly0.4, None, now)
             match self.more.whiteboard.slots.get(w.board_id) {
               Some(slot) => {
                 let anchor_node = match slot.engine.find_node(w.node_id) {
@@ -2509,7 +2772,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
                 let src_opt = slot.engine.find_node(w.source_node_id)
                 let mut added_any = false
                 let extra_count = parsed_layers.length() - 1
-                let (dw, dh, nw, nh) = match anchor_node {
+                let (dw, dh, fallback_nw, fallback_nh) = match anchor_node {
                   Some(an) => (an.w, an.h, an.natural_w, an.natural_h)
                   None => (320.0, 320.0, 0, 0)
                 }
@@ -2533,6 +2796,8 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
                 }
                 for idx in 1..<parsed_layers.length() {
                   let ly = parsed_layers[idx]
+                  let nw = if ly.3 > 0 { ly.3 } else { fallback_nw }
+                  let nh = if ly.4 > 0 { ly.4 } else { fallback_nh }
                   let (px, py) = if idx - 1 < positions.length() {
                     positions[idx - 1]
                   } else {
@@ -2584,11 +2849,19 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
               }
               None => ()
             }
+            }
           } else {
             let path = if parsed_layers.length() == 1 { parsed_layers[0].0 } else { e.said("file_path") }
             if e.ok && comma_board::is_valid_upload_path(path) {
               let mime = if parsed_layers.length() == 1 { parsed_layers[0].1 } else { e.said("mime_type") }
-              self.finish_board_task_watch(w.board_id, w.task_id, Some(path), if mime != "" { mime } else { "image/png" }, None, now)
+              let (nw, nh) = if parsed_layers.length() == 1 {
+                (parsed_layers[0].3, parsed_layers[0].4)
+              } else {
+                let w_val = match json::parse(e.said("natural_w")) { Ok(json::Json::Int(v)) if v > 0L => v.to_int(); _ => 0 }
+                let h_val = match json::parse(e.said("natural_h")) { Ok(json::Json::Int(v)) if v > 0L => v.to_int(); _ => 0 }
+                (w_val, h_val)
+              }
+              self.finish_board_task_watch(w.board_id, w.task_id, Some(path), if mime != "" { mime } else { "image/png" }, natural_w=nw, natural_h=nh, None, now)
             } else {
               self.finish_board_task_watch(w.board_id, w.task_id, None, "image/png", Some("whiteboard_status_failed"), now)
             }
@@ -2640,7 +2913,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
         Some(slot) => {
           slot.rt_ticket_in_flight = false
           if e.ok {
-            let now = signals::untracked(fn() { self.ask_now() })
+            let now = slot.now_ms(signals::untracked(fn() { self.ask_now() }))
             let conn_id = e.said("conn_id")
             let server_now_ms = parse_i64_or_zero(e.said("server_now_ms"))
             let actor = comma_board::CollabPeerInfo::{
@@ -2670,7 +2943,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
             slot.collab.conn_state = comma_board::CollabConnState::ReadOnlyEnded
             slot.bump_collab()
           } else {
-            let now = signals::untracked(fn() { self.ask_now() })
+            let now = slot.now_ms(signals::untracked(fn() { self.ask_now() }))
             match slot.collab.on_ws_close(1006, now) {
               comma_board::CollabConnState::Reconnecting(_, next_ms) => slot.rt_reconnect_at_ms = next_ms
               _ => slot.rt_reconnect_at_ms = 0L
@@ -2685,7 +2958,7 @@ fn AppModel::on_board_work_ended(self : AppModel, e : WorkEnd) -> Bool {
     "wb_ws" => {
       match self.more.whiteboard.slots.get(e.key) {
         Some(slot) => {
-          let now = signals::untracked(fn() { self.ask_now() })
+          let now = slot.now_ms(signals::untracked(fn() { self.ask_now() }))
           if e.task == "open" {
             slot.rt_ws_connected = true
             slot.rt_reconnect_at_ms = 0L
@@ -2810,7 +3083,7 @@ pub fn AppModel::sync_board_chat_returns(self : AppModel) -> Unit {
     }
     ""
   }
-  let now = signals::untracked(fn() { self.ask_now() })
+  let now = slot.now_ms(signals::untracked(fn() { self.ask_now() }))
   let mut changed = false
   for msg in msgs {
     if watch.seen_msg_ids.contains(msg.id) {
@@ -2828,7 +3101,7 @@ pub fn AppModel::sync_board_chat_returns(self : AppModel) -> Unit {
     let mut handled_any = false
     for f in files {
       let is_img = chat_file_previews_as_image(f)
-      let is_vid = f.kind == "video" || chat_file_plays_inline(f)
+      let is_vid = f.kind == "video" || chat_file_plays_as(f) == Some(ChatMediaKind::Video)
       if !is_img && !is_vid {
         continue
       }

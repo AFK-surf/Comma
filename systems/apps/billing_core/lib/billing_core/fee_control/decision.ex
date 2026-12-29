@@ -3,7 +3,7 @@ defmodule BillingCore.FeeControl.Decision do
 
   defstruct decision_id: nil,
             billing_account_id: nil,
-            mode: :shadow,
+            mode: :enforce,
             allowed?: true,
             would_block: false,
             reason: "allowed",

@@ -1,0 +1,32 @@
+[package]
+name = "station_cli"
+version = "0.1.0"
+
+[dependencies]
+host_runtime = { path = "../../host_runtime" }
+host_connects = { path = "../host_connects" }
+station_fs_ops = { workspace = true }
+station_sys = { workspace = true }
+base_codec = { workspace = true }
+comma_tls = { workspace = true }
+crypto = { workspace = true }
+http = { workspace = true }
+net = { workspace = true }
+dial = { workspace = true }
+json = { workspace = true }
+fs = { workspace = true }
+os = { workspace = true }
+proc = { workspace = true }
+rand = { workspace = true }
+thread = { workspace = true }
+ioerr = { workspace = true }
+
+[link.test.linux]
+c_sources = ["../host_shim/native/station_host.c", "../host_shim/native/host_shell_test_stub.c"]
+
+[link.test.macos]
+c_sources = ["../host_shim/native/station_host.c", "../host_shim/native/host_shell_test_stub.c"]
+
+[link.test.windows]
+c_sources = ["../host_shim/native/station_host.c", "../host_shim/native/host_shell_test_stub.c"]
+libs = ["shell32", "kernel32"]

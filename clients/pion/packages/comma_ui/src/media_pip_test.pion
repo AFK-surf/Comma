@@ -77,6 +77,100 @@ test "P-380 automatic window, sticky on scroll back, suppress reopening until se
   t.dispose()
 }
 
+fn pip_sound_labels() -> PipLabels {
+  PipLabels::{ title: "Mini player", expand: "", back: "Jump to message", close: "Close", playing: "", here: "" }
+}
+
+test "a sound's own window follows it out of view and goes once its bar is seen again" {
+  let m = player::Media::new(key="pip-sound")
+  let pip = signals::signal(false)
+  let seen = signals::signal(true)
+  let returning = signals::signal(false)
+  let returns = signals::ref_new(0)
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(440.0)))
+      let _ = media_player_node(row, layer, m, kind=MediaKind::Audio, label="intro.mp3", labels=pip_sound_labels, pip~, returning~, seen=fn() { seen.get() }, return_to=fn() { returns.v = returns.v + 1 })
+    })
+  })
+  let id = plt_opened(t, m)
+  let mini = fn() { t.query(view::Role::Region, label="Mini player") }
+  seen.set(false)
+  t.run_shown(400.0)
+  debug_assert(mini() is None, "a paused sound stays in its place")
+  seen.set(true)
+  t.set_player(id, playing=true)
+  t.run_shown(400.0)
+  debug_assert(mini() is None, "playing in view")
+  seen.set(false)
+  t.run_shown(500.0)
+  let win = t.get(view::Role::Region, label="Mini player")
+  debug_assert(near(win.rect.2, tw(80.0)) && near(win.rect.0 + win.rect.2, 900.0 - comma_tokens::space_xl) && near(win.rect.1, comma_tokens::space_xl), "container-xxs wide, xl from the top right")
+  let play = t.get(view::Role::Button, label="Pause", within=win).rect
+  debug_assert(near(play.1 + play.3 / 2.0, win.rect.1 + win.rect.3 - 22.0), "the bar, 44 high, ends where the window does")
+  // (its volume opens there alone, not at the bar it left too)
+  t.click(view::Role::Button, label="Volume 100%", within=win)
+  t.run_shown(300.0)
+  debug_assert(t.all(view::Role::Slider, label="Audio volume").length() == 1, "one volume slider")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  // (paused there it stays, and plays on from there)
+  t.click(view::Role::Button, label="Pause", within=win)
+  debug_assert(t.views().contains("control \{id} 2 0"), "paused from it")
+  t.set_player(id, playing=false)
+  t.run_shown(400.0)
+  debug_assert(mini() is Some(_), "stays while paused")
+  t.set_player(id, playing=true)
+  t.run_shown(200.0)
+  seen.set(true)
+  // (it fades all the way out: never dropped while it can still be seen)
+  let mut faint = 1.0
+  for _i in 0..<50 {
+    t.run_shown(10.0)
+    if ui::view_tree() is Some(tree) {
+      tree.group_alpha_bound_each(fn(_id, ga) { if ga > 0.0 && ga < faint { faint = ga } })
+    }
+  }
+  debug_assert(faint < 0.2, "faded out, not cut: \{faint}")
+  debug_assert(mini() is None && !pip.get(), "gone once its bar is seen")
+  debug_assert(m.status().playing, "and it plays on")
+  for action in ["Jump to message", "Close"] {
+    seen.set(false)
+    t.run_shown(500.0)
+    t.click(view::Role::Button, label=action, within=t.get(view::Role::Region, label="Mini player"))
+    t.run_shown(500.0)
+    debug_assert(mini() is None, "closed by " + action)
+    seen.set(true)
+    t.run_shown(200.0)
+  }
+  debug_assert(returns.v == 1, "only the way back reveals it")
+  t.dispose()
+}
+
+test "a sound's window is kept inside a narrow one, and takes the place of a video's" {
+  set_dark(Some(false))
+  let m = player::Media::new(key="pip-narrow")
+  let clip = player::Media::new(key="pip-narrow-clip")
+  let pip = signals::signal(false)
+  let other = signals::signal(true)
+  let layer = Layer::new()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    layer_node(root, layer)
+    let _ = media_player_node(root, layer, clip, pip=other)
+    let _ = media_player_node(root, layer, m, kind=MediaKind::Audio, label="a-very-long-name-that-would-never-fit-in-so-narrow-a-window.mp3", labels=pip_sound_labels, pip~, seen=fn() { false })
+  }, w=280.0, h=500.0, theme=ui_theme, platform=0)
+  t.run_shown(400.0)
+  debug_assert(other.get(), "the video floats")
+  pip.set(true)
+  t.run_shown(500.0)
+  debug_assert(!other.get(), "one window at a time")
+  let r = rect_of(t, view::Role::Region, "Mini player")
+  debug_assert(near(r.0, comma_tokens::space_md) && near(r.2, 280.0 - 2.0 * comma_tokens::space_md), "md in at both sides")
+  let close = rect_of(t, view::Role::Button, "Close")
+  debug_assert(close.0 + close.2 <= r.0 + r.2 && near(close.2, comma_tokens::space_3xl), "the name gives way to Close")
+  t.dispose()
+}
+
 test "P-380 replacement calls the outgoing pause callback once" {
   let first = signals::signal(true)
   let last = signals::signal(false)

@@ -25,15 +25,15 @@
     {
       "op": "check",
       "id": "mid_open",
-      "nodes": ["home.headline", "sidebar.panel"],
+      "nodes": ["sidebar.panel"],
       "expect": { "sidebarOpen": true }
     },
     { "op": "act", "kind": "toggle_sidebar", "target": "shell.sidebar_toggle" },
     {
       "op": "check",
       "id": "reversed",
-      "nodes": ["home.headline", "sidebar.panel"],
-      "expect": { "sidebarOpen": false, "headlineRestored": true }
+      "nodes": ["sidebar.panel"],
+      "expect": { "sidebarOpen": false }
     },
     { "op": "settle", "maxFrames": 32 },
     {

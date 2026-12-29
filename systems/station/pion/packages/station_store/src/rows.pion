@@ -1,0 +1,860 @@
+// Store row types, constants, JSON validators/serializers, and SQLite row decoders.
+// 100% faithful port of `systems/station/src/store/rows.ts`.
+
+import "base_codec"
+import "sql_db"
+
+pub let SCHEMA_VERSION : Int = 12
+pub let LATEST_MIGRATION_NOTE : Int64 = 30L
+pub let COMMA_STATION_SURFACE : String = "ember"
+pub let MANUAL : String = "manual"
+pub let AUTO : String = "auto"
+pub let I64_MAX : Int64 = 9223372036854775807L
+pub let MAX_MILESTONES : Int = 20
+pub let MAX_MILESTONE_CHARS : Int = 80
+
+pub struct StoreError {
+  pub code : String
+  pub message : String
+}
+
+pub fn store_err(code : String, message : String) -> StoreError {
+  StoreError::{ code: code, message: message }
+}
+
+pub fn sql_err(e : sql_db::SqlError) -> StoreError {
+  StoreError::{ code: "sqlite_" + e.code.to_string(), message: e.message }
+}
+
+pub fn slack_surface(connect : String, team_id : Option[String]) -> String {
+  match team_id {
+    Some(t) if t.length() > 0 => "slack:" + t
+    _ => "slack:" + connect
+  }
+}
+
+pub struct NewSession {
+  pub key : String
+  pub connect : String
+  pub session_scope : Option[String]
+  pub title : Option[String]
+  pub created_by : Option[String]
+  pub runtime : String
+  pub profile : String
+  pub profile_pinned : Bool
+  pub model : Option[String]
+  pub effort : Option[String]
+  pub fast : Option[Bool]
+  pub workspace : String
+  pub cwd : Option[String]
+  pub runtime_session_id : Option[String]
+  pub token : String
+  pub created_at : Int64
+  pub last_active_at : Int64
+  pub host : Option[String]
+}
+
+pub struct SessionRow {
+  pub key : String
+  pub connect : String
+  pub session_scope : String
+  pub title : Option[String]
+  pub created_by : Option[String]
+  pub runtime : String
+  pub profile : String
+  pub profile_pinned : Bool
+  pub model : Option[String]
+  pub effort : Option[String]
+  pub fast : Option[Bool]
+  pub runtime_session_id : Option[String]
+  pub workspace : String
+  pub cwd : Option[String]
+  pub token : String
+  pub running : Bool
+  pub created_at : Int64
+  pub last_active_at : Int64
+  pub archived_at : Option[Int64]
+  pub archived_by : Option[String]
+  pub shown_at : Option[Int64]
+  pub host : Option[String]
+}
+
+pub struct ThreadRow {
+  pub id : Int64
+  pub surface : String
+  pub channel : String
+  pub thread_ts : String
+  pub title : Option[String]
+  pub auto_title : Option[String]
+  pub created_by : Option[String]
+  pub created_at : Int64
+  pub home : Option[String]
+  pub hidden_at : Option[Int64]
+  pub hidden_by : Option[String]
+  pub shown_at : Option[Int64]
+}
+
+pub struct Membership {
+  pub thread : Int64
+  pub session : String
+  pub connect : String
+  pub joined_at : Int64
+}
+
+pub struct SessionThread {
+  pub thread : ThreadRow
+  pub connect : String
+}
+
+pub struct Attachment {
+  pub name : String
+  pub path : String
+  pub size : Int64
+  pub width : Option[Int64]
+  pub height : Option[Int64]
+  pub thumbhash : Option[String]
+}
+
+pub struct Quote {
+  pub author : String
+  pub text : String
+  pub comment : String
+  pub ts : Option[String]
+  pub role : Option[String]
+  pub file : Option[String]
+}
+
+pub struct EntryRow {
+  pub agent_identity : Option[base_codec::Json]
+  pub thread : Int64
+  pub n : Int64
+  pub kind : String
+  pub target : Option[Int64]
+  pub ts : Option[String]
+  pub author_kind : String
+  pub author : String
+  pub text : Option[String]
+  pub attachments : Array[Attachment]
+  pub quotes : Array[Quote]
+  pub declared : Option[String]
+  pub client : Option[String]
+  pub profile : Option[String]
+  pub options : Option[base_codec::Json]
+  pub card : Option[base_codec::Json]
+  pub at : Int64
+  pub milestones : Option[Array[String]]
+  pub deliver_to_slots : Option[Array[String]]
+  pub visible_to_slots : Option[Array[String]]
+}
+
+pub struct MessageRow {
+  pub agent_identity : Option[base_codec::Json]
+  pub thread : Int64
+  pub n : Int64
+  pub ts : String
+  pub author_kind : String
+  pub author : String
+  pub text : String
+  pub attachments : Array[Attachment]
+  pub quotes : Array[Quote]
+  pub declared : Option[String]
+  pub client : Option[String]
+  pub created_at : Int64
+  pub edited_at : Option[Int64]
+}
+
+pub struct NewMessage {
+  pub thread : Int64
+  pub ts : String
+  pub author_kind : String
+  pub author : String
+  pub text : String
+  pub attachments : Array[Attachment]
+  pub quotes : Array[Quote]
+  pub declared : Option[String]
+  pub client : Option[String]
+  pub profile : Option[String]
+  pub card : Option[base_codec::Json]
+  pub options : Option[base_codec::Json]
+  pub at : Option[Int64]
+  pub milestones : Option[Array[String]]
+  pub deliver_to_slots : Option[Array[String]]
+  pub visible_to_slots : Option[Array[String]]
+}
+
+pub struct PendingMessage {
+  pub message : MessageRow
+  pub surface : String
+  pub channel : String
+  pub thread_ts : String
+  pub connect : String
+}
+
+pub fn new_message(
+  thread : Int64,
+  ts : String,
+  author_kind : String,
+  author : String,
+  text : String,
+) -> NewMessage {
+  NewMessage::{
+    thread: thread,
+    ts: ts,
+    author_kind: author_kind,
+    author: author,
+    text: text,
+    attachments: [],
+    quotes: [],
+    declared: None,
+    client: None,
+    profile: None,
+    card: None,
+    options: None,
+    at: None,
+    milestones: None,
+    deliver_to_slots: None,
+    visible_to_slots: None,
+  }
+}
+
+pub fn only_milestones(m : NewMessage) -> Bool {
+  let has_ms = match m.milestones {
+    Some(xs) => xs.length() > 0
+    None => false
+  }
+  has_ms &&
+  m.text.length() == 0 &&
+  m.attachments.length() == 0 &&
+  m.card is None &&
+  m.options is None
+}
+
+pub fn options_card(options : base_codec::Json) -> base_codec::Json {
+  base_codec::json_obj([
+    ("type", base_codec::json_str("options")),
+    ("options", options),
+  ])
+}
+
+pub fn card_of_entry(e : EntryRow) -> Option[base_codec::Json] {
+  match e.card {
+    Some(c) => Some(c)
+    None =>
+    match e.options {
+      Some(o) => Some(options_card(o))
+      None => None
+    }
+  }
+}
+
+pub fn parsed_json(text : Option[String]) -> Option[base_codec::Json] {
+  match text {
+    None => None
+    Some(raw) =>
+    match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(v) => Some(v)
+      base_codec::JsonParseResult::Err(_) => None
+    }
+  }
+}
+
+pub fn card_of(card : Option[String], options : Option[String]) -> Option[base_codec::Json] {
+  match parsed_json(card) {
+    Some(c) => Some(c)
+    None =>
+    match parsed_json(options) {
+      Some(o) => Some(options_card(o))
+      None => None
+    }
+  }
+}
+
+pub fn author_kind(s : String) -> String {
+  if s == "agent" {
+    "agent"
+  } else if s == "ember" || s == "stillfail" {
+    "ember"
+  } else {
+    "person"
+  }
+}
+
+pub fn entry_kind(kind : String) -> String {
+  if kind == "edit" {
+    "edit"
+  } else if kind == "milestone" {
+    "milestone"
+  } else {
+    "message"
+  }
+}
+
+fn json_as_u64(v : base_codec::Json) -> Option[Int64] {
+  match v {
+    base_codec::Json::Num(d, repr) => {
+      if repr.length() > 0 {
+        match base_codec::parse_int64_str(repr) {
+          Some(n) if n >= 0L => Some(n)
+          _ => None
+        }
+      } else if sql_db::double_is_i64_integer(d) {
+        let n = d.to_int64()
+        if n >= 0L { Some(n) } else { None }
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn json_as_u32(v : base_codec::Json) -> Option[Int64] {
+  match json_as_u64(v) {
+    Some(n) if n <= 4294967295L => Some(n)
+    _ => None
+  }
+}
+
+fn json_as_i64(v : base_codec::Json) -> Option[Int64] {
+  match v {
+    base_codec::Json::Num(d, repr) => {
+      if repr.length() > 0 {
+        base_codec::parse_int64_str(repr)
+      } else if sql_db::double_is_i64_integer(d) {
+        Some(d.to_int64())
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+pub fn parse_attachment(v : base_codec::Json) -> Result[Attachment, StoreError] {
+  match v {
+    base_codec::Json::Obj(_) => ()
+    _ => return Err(store_err("invalid_attachment", "attachment"))
+  }
+  let name = match base_codec::json_get(v, "name") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err(store_err("invalid_attachment", "attachment"))
+  }
+  let path = match base_codec::json_get(v, "path") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err(store_err("invalid_attachment", "attachment"))
+  }
+  let size = match base_codec::json_get(v, "size") {
+    Some(sv) =>
+    match json_as_u64(sv) {
+      Some(n) => n
+      None => return Err(store_err("invalid_attachment", "attachment"))
+    }
+    None => return Err(store_err("invalid_attachment", "attachment"))
+  }
+  let width = match base_codec::json_get(v, "width") {
+    None | Some(base_codec::Json::Null) => None
+    Some(wv) =>
+    match json_as_u32(wv) {
+      Some(n) => Some(n)
+      None => return Err(store_err("invalid_attachment", "attachment"))
+    }
+  }
+  let height = match base_codec::json_get(v, "height") {
+    None | Some(base_codec::Json::Null) => None
+    Some(hv) =>
+    match json_as_u32(hv) {
+      Some(n) => Some(n)
+      None => return Err(store_err("invalid_attachment", "attachment"))
+    }
+  }
+  let thumbhash = match base_codec::json_get(v, "thumbhash") {
+    None | Some(base_codec::Json::Null) => None
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => return Err(store_err("invalid_attachment", "attachment"))
+  }
+  Ok(Attachment::{
+    name: name,
+    path: path,
+    size: size,
+    width: width,
+    height: height,
+    thumbhash: thumbhash,
+  })
+}
+
+pub fn attachment_to_json(a : Attachment) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("name", base_codec::json_str(a.name)),
+    ("path", base_codec::json_str(a.path)),
+    ("size", base_codec::json_int64(a.size)),
+  ]
+  match a.width {
+    Some(w) => fields.push(("width", base_codec::json_int64(w)))
+    None => ()
+  }
+  match a.height {
+    Some(h) => fields.push(("height", base_codec::json_int64(h)))
+    None => ()
+  }
+  match a.thumbhash {
+    Some(th) => fields.push(("thumbhash", base_codec::json_str(th)))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+pub fn parse_quote(v : base_codec::Json) -> Result[Quote, StoreError] {
+  match v {
+    base_codec::Json::Obj(_) => ()
+    _ => return Err(store_err("invalid_quote", "quote"))
+  }
+  let author = match base_codec::json_get(v, "author") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err(store_err("invalid_quote", "quote"))
+  }
+  let text = match base_codec::json_get(v, "text") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err(store_err("invalid_quote", "quote"))
+  }
+  let comment = match base_codec::json_get(v, "comment") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return Err(store_err("invalid_quote", "quote"))
+  }
+  let ts = match base_codec::json_get(v, "ts") {
+    None | Some(base_codec::Json::Null) => None
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => return Err(store_err("invalid_quote", "quote"))
+  }
+  let role = match base_codec::json_get(v, "role") {
+    None | Some(base_codec::Json::Null) => None
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => return Err(store_err("invalid_quote", "quote"))
+  }
+  let file = match base_codec::json_get(v, "file") {
+    None | Some(base_codec::Json::Null) => None
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => return Err(store_err("invalid_quote", "quote"))
+  }
+  Ok(Quote::{
+    author: author,
+    text: text,
+    comment: comment,
+    ts: ts,
+    role: role,
+    file: file,
+  })
+}
+
+pub fn quote_to_json(q : Quote) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("author", base_codec::json_str(q.author)),
+    ("text", base_codec::json_str(q.text)),
+    ("comment", base_codec::json_str(q.comment)),
+  ]
+  match q.ts {
+    Some(s) => fields.push(("ts", base_codec::json_str(s)))
+    None => ()
+  }
+  match q.role {
+    Some(s) => fields.push(("role", base_codec::json_str(s)))
+    None => ()
+  }
+  match q.file {
+    Some(s) => fields.push(("file", base_codec::json_str(s)))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+pub fn from_json_attachments(text : Option[String]) -> Array[Attachment] {
+  match parsed_json(text) {
+    Some(base_codec::Json::Arr(items)) => {
+      let out : Array[Attachment] = []
+      for i in 0..<items.length() {
+        match parse_attachment(items[i]) {
+          Ok(a) => out.push(a)
+          Err(_) => return []
+        }
+      }
+      out
+    }
+    _ => []
+  }
+}
+
+pub fn from_json_quotes(text : Option[String]) -> Array[Quote] {
+  match parsed_json(text) {
+    Some(base_codec::Json::Arr(items)) => {
+      let out : Array[Quote] = []
+      for i in 0..<items.length() {
+        match parse_quote(items[i]) {
+          Ok(q) => out.push(q)
+          Err(_) => return []
+        }
+      }
+      out
+    }
+    _ => []
+  }
+}
+
+pub fn json_list_attachments(items : Array[Attachment]) -> Option[String] {
+  if items.length() == 0 {
+    return None
+  }
+  let arr : Array[base_codec::Json] = []
+  for i in 0..<items.length() {
+    arr.push(attachment_to_json(items[i]))
+  }
+  Some(base_codec::json_stringify(base_codec::json_arr(arr)))
+}
+
+pub fn json_list_quotes(items : Array[Quote]) -> Option[String] {
+  if items.length() == 0 {
+    return None
+  }
+  let arr : Array[base_codec::Json] = []
+  for i in 0..<items.length() {
+    arr.push(quote_to_json(items[i]))
+  }
+  Some(base_codec::json_stringify(base_codec::json_arr(arr)))
+}
+
+pub fn stored_milestones_json(jval : Option[base_codec::Json]) -> Option[Array[String]] {
+  let list = match jval {
+    Some(base_codec::Json::Str(raw)) => parsed_json(Some(raw))
+    other => other
+  }
+  match list {
+    Some(base_codec::Json::Arr(items)) => {
+      let titles : Array[String] = []
+      for i in 0..<items.length() {
+        match items[i] {
+          base_codec::Json::Str(s) => titles.push(s)
+          _ => ()
+        }
+      }
+      if titles.length() == 0 { None } else { Some(titles) }
+    }
+    _ => None
+  }
+}
+
+pub fn stored_milestones(text : Option[String]) -> Option[Array[String]] {
+  stored_milestones_json(parsed_json(text))
+}
+
+pub fn stored_deliver_to_slots_json(jval : Option[base_codec::Json]) -> Option[Array[String]] {
+  let list = match jval {
+    Some(base_codec::Json::Str(raw)) => parsed_json(Some(raw))
+    other => other
+  }
+  match list {
+    Some(base_codec::Json::Arr(items)) => {
+      let slots : Array[String] = []
+      for i in 0..<items.length() {
+        match items[i] {
+          base_codec::Json::Str(s) if s.length() > 0 => slots.push(s)
+          _ => ()
+        }
+      }
+      Some(slots)
+    }
+    _ => None
+  }
+}
+
+pub fn stored_deliver_to_slots(text : Option[String]) -> Option[Array[String]] {
+  stored_deliver_to_slots_json(parsed_json(text))
+}
+
+fn is_ascii_ws(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+fn collapse_ws(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut in_word = false
+  let mut need_space = false
+  for i in 0..<s.length() {
+    let ch = s.code_unit_at(i)
+    if is_ascii_ws(ch) {
+      if in_word {
+        in_word = false
+        need_space = true
+      }
+    } else {
+      if need_space {
+        sb.write_byte(32 as Byte)
+        need_space = false
+      }
+      sb.write_byte(ch.to_byte())
+      in_word = true
+    }
+  }
+  sb.to_string()
+}
+
+fn utf8_code_point_len(s : String) -> Int {
+  let mut count = 0
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let b = s.code_unit_at(i) & 0xFF
+    if (b & 0xC0) != 0x80 {
+      count = count + 1
+    }
+    i = i + 1
+  }
+  count
+}
+
+pub fn milestone_titles(value : Option[base_codec::Json]) -> Result[Option[Array[String]], StoreError] {
+  match value {
+    None | Some(base_codec::Json::Null) => Ok(None)
+    Some(base_codec::Json::Arr(items)) => {
+      if items.length() > MAX_MILESTONES {
+        return Err(
+          store_err(
+            "invalid_milestones",
+            "a post carries at most 20 milestones: one per batch when the items are many",
+          ),
+        )
+      }
+      let titles : Array[String] = []
+      for i in 0..<items.length() {
+        let collapsed = match items[i] {
+          base_codec::Json::Str(s) => collapse_ws(s)
+          _ => ""
+        }
+        if collapsed.length() == 0 || utf8_code_point_len(collapsed) > MAX_MILESTONE_CHARS {
+          return Err(
+            store_err(
+              "invalid_milestones",
+              "each milestone is one line of 1 to 80 characters naming what was finished",
+            ),
+          )
+        }
+        titles.push(collapsed)
+      }
+      if titles.length() == 0 { Ok(None) } else { Ok(Some(titles)) }
+    }
+    _ => Err(store_err("invalid_milestones", "milestones must be a list of titles"))
+  }
+}
+
+pub fn merge_entries(entries : Array[EntryRow]) -> Array[MessageRow] {
+  let messages : Array[MessageRow] = []
+  let idx_by_n : Map[Int64, Int] = Map::new()
+  for i in 0..<entries.length() {
+    let e = entries[i]
+    if e.kind == "message" {
+      let msg = MessageRow::{
+        agent_identity: e.agent_identity,
+        thread: e.thread,
+        n: e.n,
+        ts: match e.ts { Some(s) => s; None => "" },
+        author_kind: e.author_kind,
+        author: e.author,
+        text: match e.text { Some(s) => s; None => "" },
+        attachments: e.attachments,
+        quotes: e.quotes,
+        declared: e.declared,
+        client: e.client,
+        created_at: e.at,
+        edited_at: None,
+      }
+      match idx_by_n.get(e.n) {
+        Some(pos) => messages[pos] = msg
+        None => {
+          idx_by_n.set(e.n, messages.length())
+          messages.push(msg)
+        }
+      }
+    } else {
+      match e.target {
+        Some(target_n) =>
+        match idx_by_n.get(target_n) {
+          Some(pos) => {
+            let cur = messages[pos]
+            messages[pos] = MessageRow::{
+              agent_identity: cur.agent_identity,
+              thread: cur.thread,
+              n: cur.n,
+              ts: cur.ts,
+              author_kind: cur.author_kind,
+              author: cur.author,
+              text: match e.text { Some(s) => s; None => "" },
+              attachments: e.attachments,
+              quotes: e.quotes,
+              declared: cur.declared,
+              client: cur.client,
+              created_at: cur.created_at,
+              edited_at: Some(e.at),
+            }
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+  }
+  // Insertion sort ascending by `n` (entries are usually already ordered).
+  let mut i = 1
+  while i < messages.length() {
+    let key = messages[i]
+    let mut j = i - 1
+    while j >= 0 && messages[j].n > key.n {
+      messages[j + 1] = messages[j]
+      j = j - 1
+    }
+    messages[j + 1] = key
+    i = i + 1
+  }
+  messages
+}
+
+pub fn str_array_to_json(items : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for i in 0..<items.length() {
+    out.push(base_codec::json_str(items[i]))
+  }
+  base_codec::json_arr(out)
+}
+
+fn opt_str_json(v : Option[String]) -> base_codec::Json {
+  match v {
+    Some(s) => base_codec::json_str(s)
+    None => base_codec::json_null()
+  }
+}
+
+fn opt_i64_json(v : Option[Int64]) -> base_codec::Json {
+  match v {
+    Some(n) => base_codec::json_int64(n)
+    None => base_codec::json_null()
+  }
+}
+
+fn opt_bool_json(v : Option[Bool]) -> base_codec::Json {
+  match v {
+    Some(b) => base_codec::json_bool(b)
+    None => base_codec::json_null()
+  }
+}
+
+pub fn session_to_json(s : SessionRow) -> base_codec::Json {
+  base_codec::json_obj([
+    ("key", base_codec::json_str(s.key)),
+    ("connect", base_codec::json_str(s.connect)),
+    ("scope", base_codec::json_str(s.session_scope)),
+    ("title", opt_str_json(s.title)),
+    ("createdBy", opt_str_json(s.created_by)),
+    ("runtime", base_codec::json_str(s.runtime)),
+    ("profile", base_codec::json_str(s.profile)),
+    ("profilePinned", base_codec::json_bool(s.profile_pinned)),
+    ("model", opt_str_json(s.model)),
+    ("effort", opt_str_json(s.effort)),
+    ("fast", opt_bool_json(s.fast)),
+    ("runtimeSessionId", opt_str_json(s.runtime_session_id)),
+    ("workspace", base_codec::json_str(s.workspace)),
+    ("cwd", opt_str_json(s.cwd)),
+    ("token", base_codec::json_str(s.token)),
+    ("running", base_codec::json_bool(s.running)),
+    ("createdAt", base_codec::json_int64(s.created_at)),
+    ("lastActiveAt", base_codec::json_int64(s.last_active_at)),
+    ("archivedAt", opt_i64_json(s.archived_at)),
+    ("archivedBy", opt_str_json(s.archived_by)),
+    ("shownAt", opt_i64_json(s.shown_at)),
+    ("host", opt_str_json(s.host)),
+  ])
+}
+
+pub fn thread_to_json(t : ThreadRow) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id", base_codec::json_int64(t.id)),
+    ("surface", base_codec::json_str(t.surface)),
+    ("channel", base_codec::json_str(t.channel)),
+    ("threadTs", base_codec::json_str(t.thread_ts)),
+    ("title", opt_str_json(t.title)),
+    ("autoTitle", opt_str_json(t.auto_title)),
+    ("createdBy", opt_str_json(t.created_by)),
+    ("createdAt", base_codec::json_int64(t.created_at)),
+    ("home", opt_str_json(t.home)),
+    ("hiddenAt", opt_i64_json(t.hidden_at)),
+    ("hiddenBy", opt_str_json(t.hidden_by)),
+    ("shownAt", opt_i64_json(t.shown_at)),
+  ])
+}
+
+pub fn membership_to_json(m : Membership) -> base_codec::Json {
+  base_codec::json_obj([
+    ("thread", base_codec::json_int64(m.thread)),
+    ("session", base_codec::json_str(m.session)),
+    ("connect", base_codec::json_str(m.connect)),
+    ("joinedAt", base_codec::json_int64(m.joined_at)),
+  ])
+}
+
+pub fn session_thread_to_json(st : SessionThread) -> base_codec::Json {
+  base_codec::json_obj([
+    ("thread", thread_to_json(st.thread)),
+    ("connect", base_codec::json_str(st.connect)),
+  ])
+}
+
+pub fn message_to_json(m : MessageRow) -> base_codec::Json {
+  let atts : Array[base_codec::Json] = []
+  for i in 0..<m.attachments.length() {
+    atts.push(attachment_to_json(m.attachments[i]))
+  }
+  let qts : Array[base_codec::Json] = []
+  for i in 0..<m.quotes.length() {
+    qts.push(quote_to_json(m.quotes[i]))
+  }
+  base_codec::json_obj([
+    (
+      "agentIdentity",
+      match m.agent_identity {
+        Some(v) => v
+        None => base_codec::json_null()
+      },
+    ),
+    ("thread", base_codec::json_int64(m.thread)),
+    ("n", base_codec::json_int64(m.n)),
+    ("ts", base_codec::json_str(m.ts)),
+    ("authorKind", base_codec::json_str(m.author_kind)),
+    ("author", base_codec::json_str(m.author)),
+    ("text", base_codec::json_str(m.text)),
+    ("attachments", base_codec::json_arr(atts)),
+    ("quotes", base_codec::json_arr(qts)),
+    ("declared", opt_str_json(m.declared)),
+    ("client", opt_str_json(m.client)),
+    ("createdAt", base_codec::json_int64(m.created_at)),
+    ("editedAt", opt_i64_json(m.edited_at)),
+  ])
+}
+
+pub fn pending_message_to_json(p : PendingMessage) -> base_codec::Json {
+  base_codec::json_obj([
+    ("message", message_to_json(p.message)),
+    ("surface", base_codec::json_str(p.surface)),
+    ("channel", base_codec::json_str(p.channel)),
+    ("threadTs", base_codec::json_str(p.thread_ts)),
+    ("connect", base_codec::json_str(p.connect)),
+  ])
+}
+
+pub fn json_opt_i64(j : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(j, key) {
+    None | Some(base_codec::Json::Null) => None
+    Some(v) => json_as_i64(v)
+  }
+}
+
+pub fn json_opt_str(j : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}

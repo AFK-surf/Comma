@@ -39,6 +39,8 @@ int32_t comma_cstr_len(const char *s, int32_t cap) {
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <sddl.h>
+#include <wchar.h>
 #include <security.h>
 #include <schannel.h>
 #include <wincrypt.h>
@@ -1085,6 +1087,7 @@ void comma_duplex_close(int32_t h) {
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
@@ -2366,6 +2369,13 @@ int32_t comma_mactls_read_timeout(int32_t h, uint8_t *buf, int32_t cap, int32_t 
 #define COMMA_LOCAL_IPC_MAX 64
 
 #ifdef _WIN32
+#ifndef PIPE_REJECT_REMOTE_CLIENTS
+#define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
+#endif
+#ifndef FILE_FLAG_FIRST_PIPE_INSTANCE
+#define FILE_FLAG_FIRST_PIPE_INSTANCE 0x00080000
+#endif
+
 typedef struct {
     HANDLE handle;
     int is_server;
@@ -2373,10 +2383,84 @@ typedef struct {
 
 typedef struct {
     wchar_t *waddr;
+    int private_ipc;
+    wchar_t *sddl;
+    HANDLE prebound_pipe;
+    uint64_t gen;
 } comma_local_ipc_listener_t;
 
 static comma_local_ipc_conn_t *comma_local_ipc_conns[COMMA_LOCAL_IPC_MAX + 1];
 static comma_local_ipc_listener_t *comma_local_ipc_listeners[COMMA_LOCAL_IPC_MAX + 1];
+static uint64_t comma_local_ipc_next_gen = 1;
+
+/* Protected DACL granting Generic All only to the current process's user SID (no inherited ACEs,
+ * no Everyone or Anonymous access), matching Station's Windows launcher/runner Security::this_user. */
+static wchar_t *comma_ipc_current_user_sddl(void) {
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return NULL;
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, NULL, 0, &size);
+    if (size == 0 || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        CloseHandle(token);
+        return NULL;
+    }
+    TOKEN_USER *user = (TOKEN_USER *)malloc(size);
+    if (!user) {
+        CloseHandle(token);
+        return NULL;
+    }
+    if (!GetTokenInformation(token, TokenUser, user, size, &size)) {
+        free(user);
+        CloseHandle(token);
+        return NULL;
+    }
+    CloseHandle(token);
+    LPWSTR sid_str = NULL;
+    if (!ConvertSidToStringSidW(user->User.Sid, &sid_str) || !sid_str) {
+        free(user);
+        return NULL;
+    }
+    free(user);
+    const wchar_t *prefix = L"D:P(A;;GA;;;";
+    const wchar_t *suffix = L")";
+    size_t plen = wcslen(prefix);
+    size_t slen = wcslen(sid_str);
+    size_t ulen = wcslen(suffix);
+    wchar_t *sddl = (wchar_t *)malloc((plen + slen + ulen + 1) * sizeof(wchar_t));
+    if (sddl) {
+        memcpy(sddl, prefix, plen * sizeof(wchar_t));
+        memcpy(sddl + plen, sid_str, slen * sizeof(wchar_t));
+        memcpy(sddl + plen + slen, suffix, (ulen + 1) * sizeof(wchar_t));
+    }
+    LocalFree(sid_str);
+    return sddl;
+}
+
+static HANDLE comma_ipc_pipe_create_with_sddl(const wchar_t *waddr, const wchar_t *sddl, int first) {
+    if (!waddr || !sddl) return INVALID_HANDLE_VALUE;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL) || !sd) {
+        return INVALID_HANDLE_VALUE;
+    }
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = (DWORD)sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0);
+    DWORD pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    HANDLE pipe = CreateNamedPipeW(
+        waddr,
+        open_mode,
+        pipe_mode,
+        PIPE_UNLIMITED_INSTANCES,
+        65536,
+        65536,
+        0,
+        &sa);
+    LocalFree(sd);
+    return pipe;
+}
 
 static wchar_t *comma_ipc_wide(const char *s) {
     if (!s || !*s) return NULL;
@@ -2559,10 +2643,14 @@ int32_t comma_local_ipc_listen(const char *addr) {
         return -1;
     }
     l->waddr = waddr;
+    l->private_ipc = 0;
+    l->sddl = NULL;
+    l->prebound_pipe = INVALID_HANDLE_VALUE;
     comma_tls_slot_lock();
     int32_t lh = -1;
     for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
         if (!comma_local_ipc_listeners[i]) {
+            l->gen = comma_local_ipc_next_gen++;
             comma_local_ipc_listeners[i] = l;
             lh = i;
             break;
@@ -2576,32 +2664,132 @@ int32_t comma_local_ipc_listen(const char *addr) {
     return lh;
 }
 
+int32_t comma_local_ipc_listen_private(const char *addr) {
+    wchar_t *waddr = comma_ipc_wide(addr);
+    if (!waddr) return -1;
+    wchar_t *sddl = comma_ipc_current_user_sddl();
+    if (!sddl) {
+        free(waddr);
+        return -1;
+    }
+    /* Create the first pipe instance immediately with FILE_FLAG_FIRST_PIPE_INSTANCE,
+     * current-user SID DACL, and PIPE_REJECT_REMOTE_CLIENTS so pipe squatting fails closed. */
+    HANDLE first_pipe = comma_ipc_pipe_create_with_sddl(waddr, sddl, 1);
+    if (first_pipe == INVALID_HANDLE_VALUE) {
+        free(sddl);
+        free(waddr);
+        return -1;
+    }
+    comma_local_ipc_listener_t *l = (comma_local_ipc_listener_t *)calloc(1, sizeof *l);
+    if (!l) {
+        CloseHandle(first_pipe);
+        free(sddl);
+        free(waddr);
+        return -1;
+    }
+    l->waddr = waddr;
+    l->private_ipc = 1;
+    l->sddl = sddl;
+    l->prebound_pipe = first_pipe;
+    comma_tls_slot_lock();
+    int32_t lh = -1;
+    for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
+        if (!comma_local_ipc_listeners[i]) {
+            l->gen = comma_local_ipc_next_gen++;
+            comma_local_ipc_listeners[i] = l;
+            lh = i;
+            break;
+        }
+    }
+    comma_tls_slot_unlock();
+    if (lh < 0) {
+        CloseHandle(first_pipe);
+        free(sddl);
+        free(waddr);
+        free(l);
+    }
+    return lh;
+}
+
 /* The listener's next pipe, there to be connected to from now on; INVALID_HANDLE_VALUE where it cannot be made. */
-static HANDLE comma_local_ipc_pipe_new(int32_t lh) {
+static HANDLE comma_local_ipc_pipe_new(int32_t lh, uint64_t *out_gen) {
+    if (out_gen) *out_gen = 0;
     if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return INVALID_HANDLE_VALUE;
     comma_tls_slot_lock();
     comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
+    if (l && l->private_ipc && l->prebound_pipe != INVALID_HANDLE_VALUE) {
+        HANDLE prebound = l->prebound_pipe;
+        l->prebound_pipe = INVALID_HANDLE_VALUE;
+        if (out_gen) *out_gen = l->gen;
+        comma_tls_slot_unlock();
+        return prebound;
+    }
+    int is_private = (l && l->private_ipc) ? 1 : 0;
+    if (l && out_gen) *out_gen = l->gen;
     wchar_t *waddr = (l && l->waddr) ? _wcsdup(l->waddr) : NULL;
+    wchar_t *sddl = (l && l->private_ipc && l->sddl) ? _wcsdup(l->sddl) : NULL;
     comma_tls_slot_unlock();
-    if (!waddr) return INVALID_HANDLE_VALUE;
-    HANDLE pipe = CreateNamedPipeW(
-        waddr,
-        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-        PIPE_UNLIMITED_INSTANCES,
-        65536,
-        65536,
-        0,
-        NULL);
+    if (!waddr) {
+        free(sddl);
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    if (is_private) {
+        pipe = comma_ipc_pipe_create_with_sddl(waddr, sddl, 0);
+    } else {
+        pipe = CreateNamedPipeW(
+            waddr,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            65536,
+            65536,
+            0,
+            NULL);
+    }
+    free(sddl);
     free(waddr);
     return pipe;
 }
 
+/* Keep a standby pipe instance open for private listeners so the pipe name never has a 0-instance gap
+ * where another process could squat it or a racing client could see ERROR_FILE_NOT_FOUND. */
+static void comma_local_ipc_pipe_replenish(int32_t lh, uint64_t gen) {
+    if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX || gen == 0) return;
+    comma_tls_slot_lock();
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[lh];
+    if (!l || l->gen != gen || !l->private_ipc || l->prebound_pipe != INVALID_HANDLE_VALUE || !l->waddr || !l->sddl) {
+        comma_tls_slot_unlock();
+        return;
+    }
+    wchar_t *waddr = _wcsdup(l->waddr);
+    wchar_t *sddl = _wcsdup(l->sddl);
+    comma_tls_slot_unlock();
+    if (!waddr || !sddl) {
+        free(sddl);
+        free(waddr);
+        return;
+    }
+    HANDLE next = comma_ipc_pipe_create_with_sddl(waddr, sddl, 0);
+    free(sddl);
+    free(waddr);
+    if (next == INVALID_HANDLE_VALUE) return;
+    comma_tls_slot_lock();
+    l = comma_local_ipc_listeners[lh];
+    if (l && l->gen == gen && l->private_ipc && l->prebound_pipe == INVALID_HANDLE_VALUE) {
+        l->prebound_pipe = next;
+        next = INVALID_HANDLE_VALUE;
+    }
+    comma_tls_slot_unlock();
+    if (next != INVALID_HANDLE_VALUE) CloseHandle(next);
+}
+
 /* The connection to `pipe` (its own from here on, closed where none comes): as comma_local_ipc_accept. */
-static int32_t comma_local_ipc_pipe_accept(HANDLE pipe, int32_t timeout_ms) {
+static int32_t comma_local_ipc_pipe_accept(HANDLE pipe, int32_t timeout_ms, int32_t replenish_lh, uint64_t replenish_gen) {
     if (pipe == INVALID_HANDLE_VALUE) return -1;
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!ev) {
+        if (replenish_lh > 0) comma_local_ipc_pipe_replenish(replenish_lh, replenish_gen);
         CloseHandle(pipe);
         return -1;
     }
@@ -2631,6 +2819,7 @@ static int32_t comma_local_ipc_pipe_accept(HANDLE pipe, int32_t timeout_ms) {
         }
     }
     CloseHandle(ev);
+    if (replenish_lh > 0) comma_local_ipc_pipe_replenish(replenish_lh, replenish_gen);
     if (!connected) {
         CloseHandle(pipe);
         return timed_out ? 0 : -1;
@@ -2645,7 +2834,9 @@ static int32_t comma_local_ipc_pipe_accept(HANDLE pipe, int32_t timeout_ms) {
 }
 
 int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
-    return comma_local_ipc_pipe_accept(comma_local_ipc_pipe_new(lh), timeout_ms);
+    uint64_t gen = 0;
+    HANDLE pipe = comma_local_ipc_pipe_new(lh, &gen);
+    return comma_local_ipc_pipe_accept(pipe, timeout_ms, lh, gen);
 }
 
 void comma_local_ipc_listener_close(int32_t lh) {
@@ -2655,6 +2846,8 @@ void comma_local_ipc_listener_close(int32_t lh) {
     comma_local_ipc_listeners[lh] = NULL;
     comma_tls_slot_unlock();
     if (!l) return;
+    if (l->prebound_pipe != INVALID_HANDLE_VALUE) CloseHandle(l->prebound_pipe);
+    free(l->sddl);
     free(l->waddr);
     free(l);
 }
@@ -2666,6 +2859,9 @@ typedef struct {
 typedef struct {
     int fd;
     char path[256];
+    int check_inode;
+    dev_t dev;
+    ino_t ino;
 } comma_local_ipc_listener_t;
 
 static comma_local_ipc_conn_t *comma_local_ipc_conns[COMMA_LOCAL_IPC_MAX + 1];
@@ -2881,6 +3077,124 @@ int32_t comma_local_ipc_listen(const char *addr) {
     return lh;
 }
 
+/* Probe an existing same-UID Unix socket with a short non-blocking connect.
+ * Returns 0 ONLY when confirmed dead/stale (ECONNREFUSED or ENOENT); returns 1 if an active
+ * listener responds or on any uncertain error (fail-closed: never unlink an active listener). */
+static int comma_ipc_posix_socket_active(const char *addr, size_t alen) {
+    int pfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (pfd < 0) return 1;
+    comma_ipc_prep_fd(pfd);
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof sun);
+    sun.sun_family = AF_UNIX;
+    memcpy(sun.sun_path, addr, alen + 1);
+    int r = connect(pfd, (struct sockaddr *)&sun, (socklen_t)sizeof(sun));
+    if (r == 0) {
+        close(pfd);
+        return 1;
+    }
+    int err = errno;
+    if (err == ECONNREFUSED || err == ENOENT) {
+        close(pfd);
+        return 0;
+    }
+    if (err == EINPROGRESS || err == EAGAIN) {
+        int64_t deadline = comma_ipc_mono_ms() + 100;
+        for (;;) {
+            int64_t rem = deadline - comma_ipc_mono_ms();
+            if (rem <= 0) {
+                close(pfd);
+                return 1;
+            }
+            struct pollfd p;
+            p.fd = pfd;
+            p.events = POLLOUT;
+            p.revents = 0;
+            int pr = poll(&p, 1, (int)rem);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr > 0) {
+                int so_err = 0;
+                socklen_t slen = (socklen_t)sizeof(so_err);
+                if (getsockopt(pfd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 &&
+                    (so_err == ECONNREFUSED || so_err == ENOENT)) {
+                    close(pfd);
+                    return 0;
+                }
+            }
+            close(pfd);
+            return 1;
+        }
+    }
+    close(pfd);
+    return 1;
+}
+
+int32_t comma_local_ipc_listen_private(const char *addr) {
+    if (!addr || !*addr) return -1;
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof sun);
+    size_t alen = strlen(addr);
+    if (alen >= sizeof(sun.sun_path) || alen >= sizeof(((comma_local_ipc_listener_t *)0)->path)) return -1;
+    struct stat st;
+    if (lstat(addr, &st) == 0) {
+        /* Never unlink a non-socket, symlink, another user's socket, or a live listener. */
+        if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) return -1;
+        if (comma_ipc_posix_socket_active(addr, alen)) return -1;
+        if (unlink(addr) != 0 && errno != ENOENT) return -1;
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    comma_ipc_prep_fd(fd);
+    (void)fchmod(fd, 0600);
+    sun.sun_family = AF_UNIX;
+    memcpy(sun.sun_path, addr, alen + 1);
+    if (bind(fd, (struct sockaddr *)&sun, (socklen_t)sizeof(sun)) != 0) {
+        close(fd);
+        return -1;
+    }
+    /* Restrict permissions to owner-only 0600 and verify ownership/mode before listen()
+     * so no peer can connect while the socket has broader permissions. */
+    if (chmod(addr, 0600) != 0 ||
+        lstat(addr, &st) != 0 ||
+        !S_ISSOCK(st.st_mode) ||
+        st.st_uid != geteuid() ||
+        (st.st_mode & 0777) != 0600 ||
+        listen(fd, 16) != 0) {
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
+    comma_local_ipc_listener_t *l = (comma_local_ipc_listener_t *)calloc(1, sizeof *l);
+    if (!l) {
+        close(fd);
+        (void)unlink(addr);
+        return -1;
+    }
+    l->fd = fd;
+    l->check_inode = 1;
+    l->dev = st.st_dev;
+    l->ino = st.st_ino;
+    memcpy(l->path, addr, alen + 1);
+    comma_tls_slot_lock();
+    int32_t lh = -1;
+    for (int32_t i = 1; i <= COMMA_LOCAL_IPC_MAX; i++) {
+        if (!comma_local_ipc_listeners[i]) {
+            comma_local_ipc_listeners[i] = l;
+            lh = i;
+            break;
+        }
+    }
+    comma_tls_slot_unlock();
+    if (lh < 0) {
+        close(fd);
+        (void)unlink(addr);
+        free(l);
+    }
+    return lh;
+}
+
 int32_t comma_local_ipc_accept(int32_t lh, int32_t timeout_ms) {
     if (lh <= 0 || lh > COMMA_LOCAL_IPC_MAX) return -1;
     comma_tls_slot_lock();
@@ -2926,7 +3240,16 @@ void comma_local_ipc_listener_close(int32_t lh) {
     comma_tls_slot_unlock();
     if (!l) return;
     if (l->fd >= 0) close(l->fd);
-    if (l->path[0] != '\0') (void)unlink(l->path);
+    if (l->path[0] != '\0') {
+        if (l->check_inode) {
+            struct stat st;
+            if (lstat(l->path, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_dev == l->dev && st.st_ino == l->ino) {
+                (void)unlink(l->path);
+            }
+        } else {
+            (void)unlink(l->path);
+        }
+    }
     free(l);
 }
 #endif
@@ -2980,13 +3303,68 @@ int32_t comma_test_local_ipc_finish_write(int32_t h) {
 #endif
 }
 
+/* For tests, Unix only: return the socket file's permission bits (mode & 0777), or -1 on error/Windows. */
+int32_t comma_test_local_ipc_path_mode(const char *addr) {
+#ifdef _WIN32
+    (void)addr;
+    return -1;
+#else
+    if (!addr || !*addr) return -1;
+    struct stat st;
+    if (lstat(addr, &st) != 0 || !S_ISSOCK(st.st_mode)) return -1;
+    return (int32_t)(st.st_mode & 0777);
+#endif
+}
+
+/* For tests: create a private temp directory on POSIX (or return a per-PID pipe prefix on Windows). */
+int32_t comma_test_local_ipc_temp_dir(char *out, int32_t cap) {
+    if (!out || cap <= 16) return -1;
+#ifdef _WIN32
+    int n = snprintf(out, (size_t)cap, "\\\\.\\pipe\\comma-ipc-priv-%lu", (unsigned long)GetCurrentProcessId());
+    return (n > 0 && n < cap) ? n : -1;
+#else
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base || strlen(base) > 64) base = "/tmp";
+    size_t blen = strlen(base);
+    while (blen > 1 && base[blen - 1] == '/') blen--;
+    int n = snprintf(out, (size_t)cap, "%.*s/comma-ipc-XXXXXX", (int)blen, base);
+    if (n <= 0 || n >= cap) return -1;
+    if (!mkdtemp(out)) return -1;
+    return (int32_t)strlen(out);
+#endif
+}
+
+/* For tests, Unix only: create an empty regular file at `path` (0 for ok, -1 on error/Windows). */
+int32_t comma_test_local_ipc_touch_file(const char *path) {
+#ifdef _WIN32
+    (void)path;
+    return -1;
+#else
+    if (!path || !*path) return -1;
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return -1;
+    close(fd);
+    return 0;
+#endif
+}
+
+/* For tests, Unix only: remove a file or empty directory created by comma_test_local_ipc_temp_dir. */
+void comma_test_local_ipc_cleanup(const char *path) {
+#ifdef _WIN32
+    (void)path;
+#else
+    if (!path || !*path) return;
+    if (unlink(path) != 0) (void)rmdir(path);
+#endif
+}
+
 /* Cross-platform background one-shot loopback server helper for unit/E2E tests. */
 typedef struct {
 #ifdef _WIN32
     HANDLE pipe; /* made before its thread starts, so a caller that connects at once finds it */
-#else
-    int32_t lh;
+    uint64_t gen;
 #endif
+    int32_t lh;
     char *resp;
     int32_t resp_len;
     int32_t delay_ms;
@@ -2997,7 +3375,7 @@ typedef struct {
 
 static void comma_ipc_serve_run(comma_ipc_serve_arg_t *arg) {
 #ifdef _WIN32
-    int32_t ch = comma_local_ipc_pipe_accept(arg->pipe, 3000);
+    int32_t ch = comma_local_ipc_pipe_accept(arg->pipe, 3000, arg->lh, arg->gen);
 #else
     int32_t ch = comma_local_ipc_accept(arg->lh, 3000);
 #endif
@@ -3062,9 +3440,7 @@ int32_t comma_local_ipc_serve_once_async(
     if (lh <= 0) return -1;
     comma_ipc_serve_arg_t *arg = (comma_ipc_serve_arg_t *)calloc(1, sizeof(comma_ipc_serve_arg_t));
     if (!arg) return -1;
-#ifndef _WIN32
     arg->lh = lh;
-#endif
     arg->delay_ms = delay_ms;
     arg->out_req = out_req;
     arg->out_cap = out_cap;
@@ -3079,10 +3455,13 @@ int32_t comma_local_ipc_serve_once_async(
         arg->resp_len = resp_len;
     }
 #ifdef _WIN32
-    arg->pipe = comma_local_ipc_pipe_new(lh);
+    arg->pipe = comma_local_ipc_pipe_new(lh, &arg->gen);
     HANDLE th = arg->pipe == INVALID_HANDLE_VALUE ? NULL : CreateThread(NULL, 0, comma_ipc_serve_win_thread, arg, 0, NULL);
     if (!th) {
-        if (arg->pipe != INVALID_HANDLE_VALUE) CloseHandle(arg->pipe);
+        if (arg->pipe != INVALID_HANDLE_VALUE) {
+            comma_local_ipc_pipe_replenish(lh, arg->gen);
+            CloseHandle(arg->pipe);
+        }
         free(arg->resp);
         free(arg);
         return -1;

@@ -377,6 +377,14 @@ defmodule SalixStore.ConfigJsonTest do
 
     assert {:salix_store, :s3_conditional_delete, :native} in env
     assert {:salix_store, :s3_atomic_operations, :s3} in env
+    assert {:salix_store, :finch_pool, [count: 2, size: 64]} in env
+
+    assert ConfigJson.salix_repo_opts(json) == [
+             pool_size: 8,
+             queue_target: 150,
+             queue_interval: 2_000
+           ]
+
     assert {:salix_cluster, :strategy, "kubernetes_dns"} in env
     assert {:salix_analytics, :clickhouse_url, "http://clickhouse:8123"} in env
     assert {:salix_meet, :runtime_base_url, "http://meeting-runtime:8080"} in env
@@ -466,6 +474,81 @@ defmodule SalixStore.ConfigJsonTest do
       assert ConfigJson.team_memory_view_env(invalid) == [
                {:salix_im, :team_memory_view, [max_bytes: 0]}
              ]
+    end
+  end
+
+  describe "salix_repo_opts and storage.finch" do
+    test "salix_repo_opts applies defaults, overrides, release-job settings, and fails closed on invalid values" do
+      assert ConfigJson.salix_repo_opts(%{}) == [
+               pool_size: 8,
+               queue_target: 150,
+               queue_interval: 2_000
+             ]
+
+      assert ConfigJson.salix_repo_opts(%{}, true) == [pool_size: 3, timeout: 120_000]
+
+      assert ConfigJson.salix_repo_opts(%{
+               "salix" => %{
+                 "database" => %{
+                   "pool_size" => 24,
+                   "queue_target" => 250,
+                   "queue_interval" => "3500"
+                 }
+               }
+             }) == [pool_size: 24, queue_target: 250, queue_interval: 3_500]
+
+      for bad <- [
+            %{"salix" => %{"database" => %{"pool_size" => 0}}},
+            %{"salix" => %{"database" => %{"pool_size" => 300}}},
+            %{"salix" => %{"database" => %{"queue_target" => -1}}},
+            %{"salix" => %{"database" => %{"queue_target" => "fast"}}},
+            %{"salix" => %{"database" => %{"queue_interval" => 0}}},
+            %{"salix" => %{"database" => %{"queue_interval" => 700_000}}}
+          ] do
+        assert_raise ArgumentError, fn -> ConfigJson.salix_repo_opts(bad) end
+      end
+    end
+
+    test "storage.finch omits absent/empty sections, maps valid bounds, and fails closed on invalid input" do
+      refute Enum.any?(ConfigJson.app_env(%{}), fn {_app, key, _val} -> key == :finch_pool end)
+
+      refute Enum.any?(ConfigJson.app_env(%{"storage" => %{"finch" => %{}}}), fn {_app, key, _val} ->
+               key == :finch_pool
+             end)
+
+      env = ConfigJson.app_env(%{"storage" => %{"finch" => %{"size" => 96, "count" => 4}}})
+      assert {:salix_store, :finch_pool, [count: 4, size: 96]} in env
+
+      for bad <- [
+            %{"storage" => %{"finch" => nil}},
+            %{"storage" => %{"finch" => "big"}},
+            %{"storage" => %{"finch" => %{"size" => 0}}},
+            %{"storage" => %{"finch" => %{"size" => 3_000}}},
+            %{"storage" => %{"finch" => %{"count" => 0}}},
+            %{"storage" => %{"finch" => %{"count" => 65}}},
+            %{"storage" => %{"finch" => %{"size" => 64, "unknown" => 1}}}
+          ] do
+        assert_raise ArgumentError, fn -> ConfigJson.app_env(bad) end
+      end
+    end
+
+    test "SalixStore.Application.finch_pool_opts defaults to [size: 64, count: 2] and applies overrides" do
+      prev = SystemsRuntime.get_env(:salix_store, :finch_pool)
+
+      on_exit(fn ->
+        if is_nil(prev),
+          do: SystemsRuntime.delete_env(:salix_store, :finch_pool),
+          else: SystemsRuntime.put_env(:salix_store, :finch_pool, prev)
+      end)
+
+      SystemsRuntime.delete_env(:salix_store, :finch_pool)
+      assert SalixStore.Application.finch_pool_opts() == [size: 64, count: 2]
+
+      SystemsRuntime.put_env(:salix_store, :finch_pool, size: 100, count: 3)
+      assert SalixStore.Application.finch_pool_opts() == [size: 100, count: 3]
+
+      SystemsRuntime.put_env(:salix_store, :finch_pool, size: 0, count: :bad)
+      assert SalixStore.Application.finch_pool_opts() == [size: 64, count: 2]
     end
   end
 

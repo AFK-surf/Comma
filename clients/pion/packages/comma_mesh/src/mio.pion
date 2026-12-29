@@ -74,6 +74,10 @@ fn Waiter::new(s : Scope) -> Result[Waiter, String] {
   Ok(Waiter::{ tcp, aside, poller, events: [], heard: [], next: 0 })
 }
 
+fn Waiter::take_poller_table_full(self : Waiter) -> Int {
+  self.tcp.take_table_full()
+}
+
 fn Waiter::close(self : Waiter) -> Unit {
   self.tcp.stop(self.aside)
   self.poller.close()

@@ -83,6 +83,7 @@ import { registerFiles } from "./files.ts";
 import { LoopbackSignIns } from "./sign-in-loopback.ts";
 import { Models } from "./models.ts";
 import { RouterKeys } from "./router-keys.ts";
+import { registerWorkspaceApiKeys } from "./workspace-api-keys.ts";
 import { RouterThreads } from "./router-threads.ts";
 import { TeamAdmin } from "./team-admin.ts";
 import { Tailnet } from "./tailnet.ts";
@@ -359,6 +360,7 @@ export class Core {
     this.telegram = new Telegram(ctx, this.workspaces);
     this.linear = new Linear(ctx);
     this.routerKeys = new RouterKeys(ctx, this.workspaces);
+    registerWorkspaceApiKeys(ctx);
     this.taskRequests = new TaskRequests(ctx, this.workspaces);
     this.teamWorkspaces = new TeamWorkspaces(ctx, this.workspaces, this.taskRequests);
     this.teamAdmin = new TeamAdmin(ctx, this.workspaces);

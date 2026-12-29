@@ -1,0 +1,273 @@
+import "fs"
+import "ioerr"
+
+fn valid_span(offset : Int64, len : Int64) -> Bool {
+  offset >= 0L && len >= 0L && len <= 2147483647L && offset <= 9223372036854775807L - len
+}
+
+fn read_at_all(w : World, f : fs::File, offset : Int64, len : Int64) -> Result[Bytes, Int] {
+  if !valid_span(offset, len) { return Err(-6) }
+  let buf = Bytes::new(len.to_int())
+  let mut done = match fs::read_at(w, f, offset, buf) {
+    Ok(n) => n
+    Err(e) => return Err(fs_code(e))
+  }
+  if done == buf.length() { return Ok(buf) }
+  if done == 0 { return Ok(Bytes::new(0)) }
+  while done < buf.length() {
+    let dst = Bytes::new(buf.length() - done)
+    let n = checked(fs::read_at(w, f, offset + done.to_int64(), dst))?
+    if n == 0 { return Ok(buf.slice(0, done)) }
+    dst.blit_to(buf, 0, done, n)
+    done = done + n
+  }
+  Ok(buf)
+}
+
+fn write_at_all(w : World, f : fs::File, offset : Int64, data : Bytes) -> Result[Unit, Int] {
+  let mut done = 0
+  while done < data.length() {
+    let src = if done == 0 { data } else { data.slice(done, data.length()) }
+    let n = checked(fs::write_at(w, f, offset + done.to_int64(), src))?
+    if n == 0 { return Err(-1) }
+    done = done + n
+  }
+  Ok(())
+}
+
+pub fn read_range(path : String, offset : Int64, len : Int64) -> Option[Bytes] {
+  let w = require_world()
+  let f = match fs::open(w, path, fs::OpenOptions::{ ..fs::open_options(), nonblock: true }) { Ok(v) => v; Err(_) => return None }
+  let out = maybe(read_at_all(w, f, offset, len))
+  let _ = fs::close(w, f)
+  out
+}
+
+pub fn truncate_in_place(path : String, size : Int64 = 0.to_int64()) -> Bool {
+  if size < 0L { return false }
+  let w = require_world()
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, nonblock: true, nofollow: fs::is_windows() }
+  let f = match fs::open(w, path, opts) { Ok(v) => v; Err(_) => return false }
+  let ok = regular(w, f).is_ok() && fs::set_len(w, f, size).is_ok()
+  let _ = fs::close(w, f)
+  ok
+}
+
+fn file_mode(mode : Int) -> Int { if mode > 0 { mode & 511 } else { 384 } }
+
+pub fn write_file_mode(
+  path : String,
+  data : Bytes,
+  mode : Int = 384,
+  append : Bool = false,
+) -> Bool {
+  let w = require_world()
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, append, create: true, truncate: !append, mode: file_mode(mode), nonblock: true, nofollow: fs::is_windows() }
+  let f = match fs::open(w, path, opts) { Ok(v) => v; Err(_) => return false }
+  let ok = fs::write_all(w, f, data).is_ok()
+  let _ = fs::close(w, f)
+  ok
+}
+
+let STRICT_OPTS : fs::OpenOptions = fs::OpenOptions::{ ..fs::open_options(), nonblock: true }
+
+pub enum StrictReadErr {
+  NotFound
+  PermissionDenied
+  TooLarge
+  Other
+}
+
+pub fn read_file_strict(path : String) -> Result[Bytes, StrictReadErr] {
+  read_file_strict_capped(path, 1073741824L)
+}
+
+pub struct ReadOnlyFile {
+  pub handle : Int64
+  pub size : Int64
+}
+
+fn read_capped(w : World, f : fs::File, limit : Int64) -> Result[Bytes, Int] {
+  let meta = regular(w, f)?
+  let cap = if limit > 2147483647L { 2147483647 } else { limit.to_int() }
+  if meta.size > cap.to_int64() { return Err(-6) }
+  let mut buf = Bytes::new(meta.size.to_int())
+  let mut n = 0
+  // Size is a hint: virtual files can report zero, and a writer may append.
+  while true {
+    if n == buf.length() {
+      let probe = Bytes::new(1)
+      match fs::read_into(w, f, probe, 0, 1) { Ok(0) => return Ok(buf); Ok(_) => (); Err(e) => return Err(fs_code(e)) }
+      if n == cap { return Err(-6) }
+      let grow = if n < 4096 { 4096 } else if n > cap / 2 { cap } else { n * 2 }
+      let larger = Bytes::new(if grow > cap { cap } else { grow })
+      buf.blit_to(larger, 0, 0, n)
+      larger[n] = probe[0]
+      n = n + 1
+      buf = larger
+    } else {
+      let got = match fs::read_into(w, f, buf, n, buf.length() - n) { Ok(v) => v; Err(e) => return Err(fs_code(e)) }
+      if got == 0 { return Ok(buf.slice(0, n)) }
+      n = n + got
+    }
+  }
+  Err(-1)
+}
+
+pub fn read_file_strict_capped(path : String, max_bytes : Int64) -> Result[Bytes, StrictReadErr] {
+  if max_bytes < 0L { return Err(StrictReadErr::Other) }
+  let w = require_world()
+  let f = match fs::open(w, path, STRICT_OPTS) {
+    Ok(v) => v
+    Err(e) => return Err(match fs_code(e) { -2 => StrictReadErr::NotFound; -3 => StrictReadErr::PermissionDenied; _ => StrictReadErr::Other })
+  }
+  let result = read_capped(w, f, if max_bytes > 1073741824L { 1073741824L } else { max_bytes })
+  let _ = fs::close(w, f)
+  match result { Ok(b) => Ok(b); Err(c) => Err(if c == -6 { StrictReadErr::TooLarge } else { StrictReadErr::Other }) }
+}
+
+fn parent_prefix(path : String) -> String {
+  let mut i = path.length()
+  while i > 0 {
+    let c = path.code_unit_at(i - 1)
+    if c == 47 || (fs::is_windows() && c == 92) { return path.slice(0, i) }
+    i = i - 1
+  }
+  if fs::is_windows() && path.length() >= 2 && path.code_unit_at(1) == 58 {
+    let c = path.code_unit_at(0)
+    if (65 <= c && c <= 90) || (97 <= c && c <= 122) { return path.slice(0, 2) }
+  }
+  ""
+}
+
+fn exclusive_opts(mode : Int) -> fs::OpenOptions {
+  fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, create_new: true, nofollow: true, nonblock: true, mode }
+}
+
+fn flush_temp(w : World, f : fs::File, data : Bytes, mode : Int, sync : Bool) -> Bool {
+  let ok = fs::write_all(w, f, data).is_ok() && (mode < 0 || fs::is_windows() || fs::file_set_permissions(w, f, mode & 511).is_ok()) && (!sync || fs::sync(w, f).is_ok())
+  fs::close(w, f).is_ok() && ok
+}
+
+// Match station_ops::rename_retrying. ResourceBusy also covers unrelated
+// device and pipe errors, so only retry sharing and lock violations.
+fn rename_retrying(
+  windows : Bool,
+  op : () -> Result[Unit, ioerr::IoError],
+  wait : (Int) -> Unit,
+) -> Result[Unit, ioerr::IoError] {
+  let mut result = op()
+  if !windows || result.is_ok() { return result }
+  for ms in [20, 40, 80, 160] {
+    match result {
+      Ok(_) => return result
+      Err(e) => {
+        if e.kind != ioerr::ErrorKind::PermissionDenied && e.code != 32 && e.code != 33 {
+          return result
+        }
+      }
+    }
+    wait(ms)
+    result = op()
+  }
+  result
+}
+
+fn finish_temp(w : World, tmp : String, published : Bool) -> Bool {
+  if !published {
+    let _ = fs::remove_file(w, tmp)
+  }
+  published
+}
+
+pub fn write_file_atomic(path : String, data : Bytes, mode : Int = 384, sync~ : Bool = true) -> Bool {
+  let w = require_world()
+  let prefix = parent_prefix(path)
+  let opts = exclusive_opts(if mode < 0 { 438 } else { mode & 511 })
+  for _ in 0..<8 {
+    let hex = match random_hex(8) { Ok(v) => v; Err(_) => return false }
+    let tmp = prefix + ".sf-tmp." + hex + ".part"
+    match fs::open(w, tmp, opts) {
+      Err(e) => if fs_code(e) != -7 { return false }
+      Ok(f) => {
+        let published = flush_temp(w, f, data, mode, sync) && (if fs::is_windows() {
+          // timer: wait only for transient Windows rename locks.
+          rename_retrying(true, fn() { fs::rename(w, tmp, path) }, fn(ms) { sleep_ms(w, ms) })
+        } else {
+          fs::rename(w, tmp, path)
+        }).is_ok()
+        if !finish_temp(w, tmp, published) { return false }
+        return !sync || fs::is_windows() || fs::sync_dir(w, if prefix == "" { "." } else { prefix }).is_ok()
+      }
+    }
+  }
+  false
+}
+
+fn update_file(w : World, f : fs::File, offset : Int64, data : Bytes, at_least : Option[Int64], truncate_to : Option[Int64], sync : Bool) -> Result[(Int64, Bool), Int] {
+  let m = regular(w, f)?
+  match at_least { Some(n) => if m.size < n { return Ok((m.size, true)) }; None => () }
+  write_at_all(w, f, offset, data)?
+  match truncate_to { Some(n) => if n >= 0L { checked(fs::set_len(w, f, n))? }; None => () }
+  if sync { checked(fs::sync(w, f))? }
+  let after = checked(fs::file_metadata(w, f))?
+  Ok((after.size, false))
+}
+
+fn finish_put(w : World, f : fs::File, offset : Int64, data : Bytes, at_least : Option[Int64], truncate_to : Option[Int64], sync : Bool) -> Result[(Int64, Bool), Int] {
+  let result = update_file(w, f, offset, data, at_least, truncate_to, sync)
+  checked(fs::close(w, f))?
+  result
+}
+
+pub fn write_at(
+  path : String,
+  offset : Int64,
+  data : Bytes,
+  create : Bool,
+  at_least : Option[Int64],
+  truncate_to : Option[Int64],
+  sync : Bool,
+) -> Result[(Int64, Bool), Int] {
+  if !valid_span(offset, data.length().to_int64()) { return Err(-6) }
+  let w = require_world()
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create, truncate: create, nonblock: true, nofollow: fs::is_windows() || path.ends_with(".part"), mode: 420 }
+  let f = match checked(fs::open(w, path, opts)) { Ok(v) => v; Err(c) => return Err(if fs::is_windows() && c == -4 { -5 } else { c }) }
+  finish_put(w, f, offset, data, at_least, truncate_to, sync)
+}
+
+let RO_OPTS : fs::OpenOptions = fs::OpenOptions::{ ..fs::open_options(), nonblock: true, nofollow: true }
+
+fn finish_ro(w : World, f : fs::File) -> Result[ReadOnlyFile, Int] {
+  match regular(w, f) {
+    Ok(m) => Ok(ReadOnlyFile::{ handle: register_file(w, f, false), size: m.size })
+    Err(c) => { let _ = fs::close(w, f); Err(c) }
+  }
+}
+
+pub fn file_open_ro(path : String) -> Result[ReadOnlyFile, Int] {
+  let w = require_world()
+  // Windows must allow non-surrogate reparse points such as cloud files.
+  let opened = if fs::is_windows() { fs::open(w, path, RO_OPTS) } else { fs::open_read_nofollow(w, path) }
+  match opened { Ok(f) => finish_ro(w, f); Err(e) => Err(fs_code(e)) }
+}
+
+pub fn ReadOnlyFile::pread(self : ReadOnlyFile, offset : Int64, len : Int64) -> Result[Bytes, Int] {
+  if self.handle <= 0L || !valid_span(offset, len) { return Err(-6) }
+  let stream = match borrow_file(self.handle, false) { Some(v) => v; None => return Err(-2) }
+  let result = stream.with_lock(fn(s) { read_at_all(s.world, s.file, offset, len) })
+  let _ = release_file(self.handle, false, false)
+  result
+}
+
+pub fn ReadOnlyFile::close(self : ReadOnlyFile) -> Bool { release_file(self.handle, false, true) }
+
+pub fn file_pwrite(handle : Int64, offset : Int64, data : Bytes) -> Result[Unit, Int] {
+  if handle <= 0L || !valid_span(offset, data.length().to_int64()) { return Err(-6) }
+  let stream = match borrow_file(handle, true) { Some(v) => v; None => return Err(-2) }
+  let result = stream.with_lock(fn(s) { write_at_all(s.world, s.file, offset, data) })
+  let _ = release_file(handle, true, false)
+  result
+}
+
+pub fn file_rw_close(handle : Int64) -> Bool { release_file(handle, true, true) }

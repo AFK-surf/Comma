@@ -398,6 +398,34 @@ test "Share: in a person's own workspace Create public link copies the new link 
   t.dispose()
 }
 
+test "Share: dialog height stays stable across LinkReading, LinkShared, LinkCopied, LinkNone and LinkRefused" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[])
+  let t = page(m)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("task_share_button"))
+  t.run_for(300.0)
+  let share_label = msg("task_share_title", args=[("title", "冒烟任务")])
+  let r_loading = t.get(view::Role::Dialog, label=share_label).rect
+  more_fed(m, comma_app_state::MoreFeed::Share(comma_app_state::ShareRow::{ task: "t-smoke", file: "", state: comma_app_state::LinkState::LinkShared("https://share.example.com/t/stable", 0, false), busy: false }))
+  t.run_for(200.0)
+  let r_shared = t.get(view::Role::Dialog, label=share_label).rect
+  debug_assert((r_shared.1 - r_loading.1).abs() < 0.01 && (r_shared.3 - r_loading.3).abs() < 0.01, "LinkReading -> LinkShared must not jump height: loading=(\{r_loading.1},\{r_loading.3}) shared=(\{r_shared.1},\{r_shared.3})")
+  t.click(view::Role::Button, label=msg("task_share_copy"))
+  t.run_for(200.0)
+  let r_copied = t.get(view::Role::Dialog, label=share_label).rect
+  debug_assert((r_copied.1 - r_loading.1).abs() < 0.01 && (r_copied.3 - r_loading.3).abs() < 0.01, "Copy link -> Link copied must not jump height: loading=(\{r_loading.1},\{r_loading.3}) copied=(\{r_copied.1},\{r_copied.3})")
+  more_fed(m, comma_app_state::MoreFeed::Share(comma_app_state::ShareRow::{ task: "t-smoke", file: "", state: comma_app_state::LinkState::LinkNone, busy: false }))
+  t.run_for(200.0)
+  let r_none = t.get(view::Role::Dialog, label=share_label).rect
+  debug_assert((r_none.1 - r_loading.1).abs() < 0.01 && (r_none.3 - r_loading.3).abs() < 0.01, "LinkNone must match skeleton height: loading=(\{r_loading.1},\{r_loading.3}) none=(\{r_none.1},\{r_none.3})")
+  more_fed(m, comma_app_state::MoreFeed::Share(comma_app_state::ShareRow::{ task: "t-smoke", file: "", state: comma_app_state::LinkState::LinkRefused("network"), busy: false }))
+  t.run_for(200.0)
+  let r_refused = t.get(view::Role::Dialog, label=share_label).rect
+  debug_assert((r_refused.1 - r_loading.1).abs() < 0.01 && (r_refused.3 - r_loading.3).abs() < 0.01, "LinkRefused must match skeleton height: loading=(\{r_loading.1},\{r_loading.3}) refused=(\{r_refused.1},\{r_refused.3})")
+  reset_chat_dialogs()
+  t.dispose()
+}
+
 test "Question card keys: ↓ and ↑ move one pick between the choices and on into the Other words" {
   let card = keys_question()
   let m = comma_app_state::AppModel::new(chat=[keys_msg(card)], tasks=[])

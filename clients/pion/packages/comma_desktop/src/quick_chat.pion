@@ -203,7 +203,7 @@ fn quick_chat_capture(mac : Bool) -> String {
 pub fn quick_chat_fx_spec(bounds : (Double, Double, Double, Double), mac~ : Bool = false) -> String {
   let (x, y, w, h) = bounds
   let n = fn(d : Double) { d.to_string() }
-  "{\"what\":\"" + quick_chat_fx_what + "\",\"role\":\"quick-chat-fx\",\"title\":\"Quick Chat\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":true," + quick_chat_capture(mac) + ",\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+  "{\"what\":\"" + quick_chat_fx_what + "\",\"role\":\"quick-chat-fx\",\"title\":\"Quick Chat\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"floating\",\"ignoresMouseEvents\":true," + quick_chat_capture(mac) + ",\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
 }
 
 ///|
@@ -226,7 +226,7 @@ pub fn quick_chat_panel_rect(work : (Double, Double, Double, Double)) -> (Double
 pub fn quick_chat_panel_spec(work : (Double, Double, Double, Double), mac~ : Bool = false) -> String {
   let (px, py, pw, ph) = quick_chat_panel_rect(work)
   let n = fn(d : Double) { d.to_string() }
-  "{\"what\":\"" + quick_chat_what + "\",\"role\":\"quick-chat\",\"title\":\"Quick Chat\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false," + quick_chat_capture(mac) + ",\"x\":" + n(px) + ",\"y\":" + n(py) + ",\"w\":" + n(pw) + ",\"h\":" + n(ph) + "}"
+  "{\"what\":\"" + quick_chat_what + "\",\"role\":\"quick-chat\",\"title\":\"Quick Chat\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"floating\",\"ignoresMouseEvents\":false," + quick_chat_capture(mac) + ",\"x\":" + n(px) + ",\"y\":" + n(py) + ",\"w\":" + n(pw) + ",\"h\":" + n(ph) + "}"
 }
 
 ///|

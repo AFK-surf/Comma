@@ -20,7 +20,6 @@ defmodule Comma.DesktopFeatureFlags do
     RuntimeError,
     Postgrex.Error,
     DBConnection.ConnectionError,
-    DBConnection.OwnershipError,
     DBConnection.TransactionError
   ]
 
@@ -56,6 +55,7 @@ defmodule Comma.DesktopFeatureFlags do
     case :ets.lookup(__MODULE__, key) do
       [{:policy, at, _, values}] when t >= at and t - at < @ttl -> values
       [{{:personal, _}, at, pair}] when t >= at and t - at < @ttl -> pair
+      [{{:group_owner, _}, at, owner_id}] when t >= at and t - at < @ttl -> {:ok, owner_id}
       _ -> nil
     end
   end
@@ -70,6 +70,16 @@ defmodule Comma.DesktopFeatureFlags do
   def handle_call({:personal, id}, _, s),
     do: {:reply, cached({:personal, id}) || load_user(id), s}
 
+  def handle_call({:group_owner, group_id}, _, s) do
+    owner_id =
+      case cached({:group_owner, group_id}) do
+        {:ok, id} -> id
+        nil -> load_group_owner(group_id)
+      end
+
+    {:reply, owner_id, s}
+  end
+
   def handle_call({:publish, policy}, _, state) do
     case :ets.lookup(__MODULE__, :policy) do
       [{:policy, _, rev, _}] when rev > policy.revision -> :ok
@@ -80,17 +90,20 @@ defmodule Comma.DesktopFeatureFlags do
   end
 
   defp load do
-    case fetch() do
+    case fetch_raw() do
       {:ok, row} -> cache(row.revision, Map.take(row, @keys))
+      # Do not negative-cache test sandbox ownership errors in the node-global table.
+      {:error, :ownership_error} -> %{}
       _ -> cache(-1, %{})
     end
   rescue
+    DBConnection.OwnershipError -> %{}
     _ -> cache(-1, %{})
   catch
     _, _ -> cache(-1, %{})
   end
 
-  defp query_personal(id) do
+  defp fetch_personal(id) do
     q =
       from(f in @table,
         where: f.user_id == ^id,
@@ -98,33 +111,80 @@ defmodule Comma.DesktopFeatureFlags do
       )
 
     with {p, a, h} <- read(&Repo.one(q, &1)),
-         do: {p == true, a == true, h == true},
-         else: (_ -> {false, false, false})
+         do: {:ok, {p == true, a == true, h == true}},
+         else: (_ -> {:ok, {false, false, false}})
   rescue
-    _ -> {false, false, false}
+    DBConnection.OwnershipError -> {:error, :ownership_error}
+    _ -> {:ok, {false, false, false}}
   catch
-    _, _ -> {false, false, false}
+    _, _ -> {:ok, {false, false, false}}
+  end
+
+  defp query_personal(id) do
+    case fetch_personal(id) do
+      {:ok, pair} -> pair
+      {:error, :ownership_error} -> {false, false, false}
+    end
   end
 
   defp load_user(id) do
-    pair = query_personal(id)
-    t = now()
+    case fetch_personal(id) do
+      {:ok, pair} ->
+        t = now()
+        evict_if_full(t, {:personal, id})
+        :ets.insert(__MODULE__, {{:personal, id}, t, pair})
+        pair
 
+      {:error, :ownership_error} ->
+        {false, false, false}
+    end
+  end
+
+  defp fetch_group_owner(group_id) do
+    q =
+      from(w in "comma_workspaces",
+        where: w.salix_group_id == ^group_id,
+        select: w.owner_user_id,
+        limit: 1
+      )
+
+    {:ok, read(&Repo.one(q, &1))}
+  rescue
+    DBConnection.OwnershipError -> {:error, :ownership_error}
+    _ -> {:ok, nil}
+  catch
+    _, _ -> {:ok, nil}
+  end
+
+  defp load_group_owner(group_id) do
+    case fetch_group_owner(group_id) do
+      {:ok, owner_id} ->
+        t = now()
+        evict_if_full(t, {:group_owner, group_id})
+        :ets.insert(__MODULE__, {{:group_owner, group_id}, t, owner_id})
+        owner_id
+
+      {:error, :ownership_error} ->
+        nil
+    end
+  end
+
+  defp evict_if_full(t, incoming_key) do
     if :ets.info(__MODULE__, :size) >= @max_entries do
       :ets.select_delete(__MODULE__, [
         {{{:personal, :_}, :"$1", :_}, [{:orelse, {:"=<", :"$1", t - @ttl}, {:>, :"$1", t}}],
+         [true]},
+        {{{:group_owner, :_}, :"$1", :_}, [{:orelse, {:"=<", :"$1", t - @ttl}, {:>, :"$1", t}}],
          [true]}
       ])
 
       if :ets.info(__MODULE__, :size) >= @max_entries and
-           not :ets.member(__MODULE__, {:personal, id}) do
-        with {[v], _} <- :ets.select(__MODULE__, [{{{:personal, :"$1"}, :_, :_}, [], [:"$1"]}], 1),
-             do: :ets.delete(__MODULE__, {:personal, v})
+           not :ets.member(__MODULE__, incoming_key) do
+        with {[key], _} <-
+               :ets.select(__MODULE__, [{{:"$1", :_, :_}, [{:is_tuple, :"$1"}], [:"$1"]}], 1),
+             do: :ets.delete(__MODULE__, key)
       end
     end
-
-    :ets.insert(__MODULE__, {{:personal, id}, t, pair})
-    pair
   end
 
   defp invalidate_personal(id) do
@@ -156,6 +216,28 @@ defmodule Comma.DesktopFeatureFlags do
 
   def home_spaces_enabled?(user_or_id),
     do: Comma.HomeSpaces.Availability.enabled_for?(user_or_id)
+
+  @doc "Cached lookup of `comma_workspaces.owner_user_id` for a `salix_group_id`."
+  @spec group_owner_id(String.t() | nil) :: String.t() | nil
+  def group_owner_id(group_id) when is_binary(group_id) and group_id != "" do
+    if Repo.in_transaction?() do
+      case fetch_group_owner(group_id) do
+        {:ok, owner_id} -> owner_id
+        {:error, :ownership_error} -> nil
+      end
+    else
+      case cached({:group_owner, group_id}) do
+        {:ok, owner_id} -> owner_id
+        nil -> Server.call(__MODULE__, {:group_owner, group_id}, 1_500)
+      end
+    end
+  rescue
+    ArgumentError -> nil
+  catch
+    :exit, _ -> nil
+  end
+
+  def group_owner_id(_), do: nil
 
   def update_personal(%{"kind" => "guest"}, _attrs), do: {:error, :forbidden}
 
@@ -234,15 +316,23 @@ defmodule Comma.DesktopFeatureFlags do
   defp config(key) when key in @off, do: SystemsRuntime.get_env(:comma_core, key, false) == true
   defp config(key), do: SystemsRuntime.get_env(:comma_core, key)
 
-  defp fetch do
+  defp fetch_raw do
     case read(&Repo.get(__MODULE__, 1, &1)) do
       nil -> {:error, :desktop_flags_unavailable}
       row -> {:ok, row}
     end
   rescue
+    DBConnection.OwnershipError -> {:error, :ownership_error}
     _ in @fetch_errors -> {:error, :desktop_flags_unavailable}
   catch
     :exit, _ -> {:error, :desktop_flags_unavailable}
+  end
+
+  defp fetch do
+    case fetch_raw() do
+      {:error, :ownership_error} -> {:error, :desktop_flags_unavailable}
+      result -> result
+    end
   end
 
   def get_policy do

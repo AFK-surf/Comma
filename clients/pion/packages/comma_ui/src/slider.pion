@@ -176,6 +176,8 @@ pub fn settings_slider_field_node(
   let drag_last_t = signals::ref_new(0.0)
   let drag_last_v = signals::ref_new(init_v)
   let drag_vel = signals::ref_new(0.0)
+  let drag_origin_wx = signals::ref_new(0.0)
+  let drag_width = signals::ref_new(1.0)
   let pending_key_val : signals::Ref[Option[Double]] = signals::ref_new(None)
   let pending_key_cancel : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
   let field_h = comma_tokens::space_4xl + comma_tokens::space_xs
@@ -282,16 +284,13 @@ pub fn settings_slider_field_node(
         Some(view::said(view::Role::Slider, label=label(), value=spoken, range=(least, now, most), actions=acts))
       }))
       // Elastic rubber-band shift when dragged past `least` or `most` (SettingsSliderField.tsx).
+      // `View::shift` takes fractions of the node's own `(width, height)`, not pixels.
       .shift(view::Live::By(fn() {
         let ov = slider_clamp_d(overscroll.shown(s), -rubber_band_distance, rubber_band_distance)
         if ov.abs() < 0.01 {
           return (0.0, 0.0)
         }
-        let (w, _) = s.laid_size()
-        if w <= 0.0 {
-          return (0.0, 0.0)
-        }
-        ((ov / span) * settings_slider_field_stretch * w * 0.5, 0.0)
+        ((ov / span) * settings_slider_field_stretch * 0.5, 0.0)
       }), ends=fn() { overscroll.end() })
       .ring(view::Live::By(fn() { if s.focused() && !hand.v { (focus_ring_width(), 0.0, focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
       .on_step(fn(by : Int) -> Unit {
@@ -316,7 +315,17 @@ pub fn settings_slider_field_node(
             }
             flush_key_commit()
             let _ = s.ask_focus()
-            let pointed = slider_clamp_d(least + (d.x / d.w) * span, least, most)
+            // Anchor the unshifted window-space origin and width at press so elastic `.shift()`
+            // cannot feed back into `d.x` on subsequent `Moved` events.
+            let prev_ov = slider_clamp_d(overscroll.shown(s), -rubber_band_distance, rubber_band_distance)
+            let prev_shift_px = if prev_ov.abs() < 0.01 {
+              0.0
+            } else {
+              (prev_ov / span) * settings_slider_field_stretch * 0.5 * d.w
+            }
+            drag_origin_wx.v = d.wx - d.x - prev_shift_px
+            drag_width.v = d.w
+            let pointed = slider_clamp_d(least + ((d.wx - drag_origin_wx.v) / drag_width.v) * span, least, most)
             let (cur, is_snapped) = settings_slider_shape(
               pointed,
               least,
@@ -339,10 +348,10 @@ pub fn settings_slider_field_node(
             on_change(settled)
           }
           view::DragIs::Moved => {
-            if !signals::untracked(fn() { dragging.get() }) || d.w <= 0.0 {
+            if !signals::untracked(fn() { dragging.get() }) || drag_width.v <= 0.0 {
               return
             }
-            let pulled = least + (d.x / d.w) * span
+            let pulled = least + ((d.wx - drag_origin_wx.v) / drag_width.v) * span
             let (cur, is_snapped) = settings_slider_shape(
               pulled,
               least,
@@ -377,8 +386,8 @@ pub fn settings_slider_field_node(
               return
             }
             let settled = drag_settled.v
-            let overshot = (settled - drag_current.v).abs() > 0.001
-            if overshot {
+            let past_bounds = drag_current.v < least || drag_current.v > most || overscroll.shown(s).abs() > 0.001
+            if past_bounds {
               if ui::reduced_motion() {
                 overscroll.put(0.0)
               } else {
@@ -387,12 +396,12 @@ pub fn settings_slider_field_node(
                   stiffness=settings_slider_spring_stiffness,
                   threshold=settings_slider_spring_threshold,
                 )
-                overscroll.go_by(s, 0.0, spec, velocity=drag_vel.v)
+                overscroll.go_by(s, 0.0, spec)
               }
             } else {
               overscroll.put(0.0)
             }
-            glide_to(s, settled, if overshot { Some(drag_vel.v) } else { None })
+            glide_to(s, settled, None)
             on_change(settled)
             commit_if_changed(settled)
             dragging.set(false)
@@ -460,26 +469,36 @@ pub fn settings_slider_field_node(
             alpha(colors().text_primary, a)
           }))
         })
-        let _ = track.box(fn(detent : view::View) -> Unit {
-          let detent_w = comma_tokens::space_xxs
-          let detent_h = comma_tokens::space_lg
-          let _ = detent
-          .over_at(view::Live::By(fn() {
-            let (tw_px, th_px) = track.laid_size()
-            let left = tw_px * default_fraction - detent_w * 0.5
-            let top = (th_px - detent_h) * 0.5
-            (Some(left), Some(top), None, None)
-          }))
-          .width(view::Live::Is(Some(detent_w)))
-          .height(view::Live::Is(Some(detent_h)))
-          .radius(view::Live::Is(comma_tokens::radius_full))
-          .points(view::Live::Is(false))
-          .alpha(view::Live::By(fn() { detent_alpha.shown(s) }))
-          .ground(view::Live::By(fn() {
-            let c = colors()
-            if snapped.get() { c.fg_brand_primary } else { c.fg_disabled }
-          }))
-        })
+        if default_fraction > 0.0 && default_fraction < 1.0 {
+          let _ = track.box(fn(detent : view::View) -> Unit {
+            let detent_w = comma_tokens::space_xxs
+            let detent_h = comma_tokens::space_lg
+            let _ = detent
+            .over_at(view::Live::By(fn() {
+              let (tw_px, th_px) = match track.laid_size_told() {
+                Some(sz) => sz
+                None => track.laid_size()
+              }
+              let left = tw_px * default_fraction - detent_w * 0.5
+              let top = (th_px - detent_h) * 0.5
+              (Some(left), Some(top), None, None)
+            }))
+            .width(view::Live::Is(Some(detent_w)))
+            .height(view::Live::Is(Some(detent_h)))
+            .radius(view::Live::Is(comma_tokens::radius_full))
+            .points(view::Live::Is(false))
+            .alpha(view::Live::By(fn() {
+              match track.laid_size_told() {
+                Some((tw_px, th_px)) if tw_px > 0.0 && th_px > 0.0 => detent_alpha.shown(s)
+                _ => 0.0
+              }
+            }))
+            .ground(view::Live::By(fn() {
+              let c = colors()
+              if snapped.get() { c.fg_brand_primary } else { c.fg_disabled }
+            }))
+          })
+        }
       })
       let _ = s.box(fn(lbl : view::View) -> Unit {
         let _ = lbl

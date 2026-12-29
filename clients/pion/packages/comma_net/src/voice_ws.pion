@@ -33,6 +33,9 @@ let VOICE_HANDSHAKE_TIMEOUT_MS : Int64 = 15000L
 
 let VOICE_GRACEFUL_CLOSE_TIMEOUT_MS : Int64 = 1000L
 
+// Maximum wait for one TLS write, independent of the local hangup window.
+let VOICE_MACTLS_WRITE_TIMEOUT_MS : Int = 1000
+
 let VOICE_MAX_PCM_QUEUE : Int = 64
 
 // A text-only call's keep-alive: 20 ms of `pcm16_24k` silence, every 15 s.
@@ -388,19 +391,21 @@ fn VoiceCallSlot::take_audio_started(self : VoiceCallSlot) -> Bool {
   had
 }
 
-fn VoiceCallSlot::attach(self : VoiceCallSlot, conn_id : Int, q : VoiceOutboundQueue) -> Bool {
-  if self.revoked.load() != 0 {
-    return false
-  }
-  let mut ok = false
-  self.conn.with_lock(fn(arr : Array[(Int, VoiceOutboundQueue)]) -> Unit {
-    if self.revoked.load() == 0 {
+fn VoiceCallSlot::attach(self : VoiceCallSlot, conn_id : Int, q : VoiceOutboundQueue, deadline_us~ : Int64 = 0L, now_us~ : () -> Int64 = fn() { clock_monotonic_us() }) -> Bool {
+  // Commit establishment under the same lock as a hangup during the handshake.
+  // Check the clock after acquiring the slot, even for a frame-free upgrade.
+  self.conn.with_lock(fn(arr : Array[(Int, VoiceOutboundQueue)]) -> Bool {
+    q.mu.with_lock(fn(state : OutboundState) -> Bool {
+      if self.revoked.load() != 0 || state.aborted || state.closing || q.intr.fired() ||
+        (deadline_us > 0L && now_us() >= deadline_us) {
+        return false
+      }
+      state.established = true
       arr.clear()
       arr.push((conn_id, q))
-      ok = true
-    }
+      true
+    })
   })
-  ok
 }
 
 fn VoiceCallSlot::detach_if(self : VoiceCallSlot, conn_id : Int) -> Unit {
@@ -701,8 +706,8 @@ fn VoiceSocketManager::open(
   })
 }
 
-fn remaining_ms(deadline_us : Int64) -> Int {
-  let rem = (deadline_us - clock_monotonic_us()) / 1000L
+fn remaining_ms(deadline_us : Int64, now_us~ : () -> Int64 = fn() { clock_monotonic_us() }) -> Int {
+  let rem = (deadline_us - now_us()) / 1000L
   if rem <= 0L { 0 } else if rem > 60000L { 60000 } else { rem.to_int() }
 }
 
@@ -746,9 +751,9 @@ fn open_voice_transport(
   }
   if comma_tls::duplex_tls_supported() {
     let res = if insecure_test && is_loopback_host(origin.host) {
-      comma_tls::duplex_wrap_tls_insecure_for_test(w, fd, origin.host, rem2, intr, waker)
+      comma_tls::duplex_wrap_tls_insecure_for_test(w, fd, origin.host, rem2, intr, waker, deadline_us~)
     } else {
-      comma_tls::duplex_wrap_tls(w, fd, origin.host, rem2, intr, waker)
+      comma_tls::duplex_wrap_tls(w, fd, origin.host, rem2, intr, waker, deadline_us~)
     }
     match res {
       Ok(d) => Ok(VoiceTransport::Duplex(d))
@@ -773,18 +778,22 @@ fn duplex_write_all_bounded(
   data : Bytes,
   deadline_us : Int64,
   intr : comma_tls::Interrupt,
+  now_us~ : () -> Int64 = fn() { clock_monotonic_us() },
 ) -> Result[Unit, String] {
   let mut off = 0
   while off < data.length() {
     if intr.fired() {
       return Err("cancelled")
     }
+    if now_us() >= deadline_us {
+      return Err("handshake_timeout")
+    }
     let n = d.write_slice(data, off)?
     if n > 0 {
       off = off + n
       continue
     }
-    let rem = remaining_ms(deadline_us)
+    let rem = remaining_ms(deadline_us, now_us~)
     if rem <= 0 {
       return Err("handshake_timeout")
     }
@@ -797,10 +806,13 @@ fn duplex_write_all_bounded(
     if intr.fired() {
       return Err("cancelled")
     }
+    if now_us() >= deadline_us {
+      return Err("handshake_timeout")
+    }
     if d.flush()? {
       return Ok(())
     }
-    let rem = remaining_ms(deadline_us)
+    let rem = remaining_ms(deadline_us, now_us~)
     if rem <= 0 {
       return Err("handshake_timeout")
     }
@@ -981,9 +993,16 @@ fn dispatch_ws_step(
   }
 }
 
-fn publish_voice_ws_opened(conn_id : Int, slot : VoiceCallSlot, out_q : VoiceOutboundQueue, events : Channel[NetEvent], subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL) -> (Bool, Bool) {
-  out_q.mark_established()
-  if !slot.attach(conn_id, out_q) { return (false, false) }
+fn publish_voice_ws_opened(
+  conn_id : Int,
+  slot : VoiceCallSlot,
+  out_q : VoiceOutboundQueue,
+  events : Channel[NetEvent],
+  subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
+  deadline_us~ : Int64 = 0L,
+  now_us~ : () -> Int64 = fn() { clock_monotonic_us() },
+) -> (Bool, Bool) {
+  if !slot.attach(conn_id, out_q, deadline_us~, now_us~) { return (false, false) }
   events.send(ws_ev_opened(conn_id, subprotocol))
   (true, subprotocol == comma_protocol::VOICE_SUBPROTOCOL)
 }
@@ -996,8 +1015,10 @@ fn publish_and_start_audio(
   out_q : VoiceOutboundQueue,
   events : Channel[NetEvent],
   subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
+  deadline_us~ : Int64 = 0L,
+  now_us~ : () -> Int64 = fn() { clock_monotonic_us() },
 ) -> Bool {
-  let (opened, start_media) = publish_voice_ws_opened(conn_id, slot, out_q, events, subprotocol~)
+  let (opened, start_media) = publish_voice_ws_opened(conn_id, slot, out_q, events, subprotocol~, deadline_us~, now_us~)
   if !opened { return false }
   if !start_media { return true }
   if slot.text_only {
@@ -1116,9 +1137,15 @@ fn run_duplex_ws(
   out_q : VoiceOutboundQueue,
   events : Channel[NetEvent],
   subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
+  now_us~ : () -> Int64 = fn() { clock_monotonic_us() },
 ) -> Unit {
   // 1. Write HTTP 101 upgrade request within handshake deadline.
-  match duplex_write_all_bounded(d, req.to_bytes(), hs_deadline_us, intr) {
+  if out_q.is_aborted() || slot.revoked.load() != 0 {
+    hs_done.store(1)
+    d.close()
+    return
+  }
+  match duplex_write_all_bounded(d, req.to_bytes(), hs_deadline_us, intr, now_us~) {
     Ok(_) => ()
     Err(why) => {
       hs_done.store(1)
@@ -1134,6 +1161,10 @@ fn run_duplex_ws(
   let mut head_end = -1
   let mut hs_err = "handshake_eof"
   while !intr.fired() && !out_q.is_aborted() && head_end < 0 {
+    if now_us() >= hs_deadline_us {
+      hs_err = "handshake_timeout"
+      break
+    }
     match d.read() {
       Err(_) => break
       Ok(Some(chunk)) => {
@@ -1147,7 +1178,7 @@ fn run_duplex_ws(
         }
       }
       Ok(None) => {
-        let rem = remaining_ms(hs_deadline_us)
+        let rem = remaining_ms(hs_deadline_us, now_us~)
         if rem <= 0 {
           hs_err = "handshake_timeout"
           break
@@ -1155,6 +1186,13 @@ fn run_duplex_ws(
         let _ = d.wait(false, if rem > 50 { 50 } else { rem })
       }
     }
+  }
+  if now_us() >= hs_deadline_us {
+    hs_err = "handshake_timeout"
+    head_end = -1
+  } else if intr.fired() || out_q.is_aborted() || slot.revoked.load() != 0 {
+    hs_err = "cancelled"
+    head_end = -1
   }
   if head_end < 0 {
     hs_done.store(1)
@@ -1188,7 +1226,7 @@ fn run_duplex_ws(
   // 3. Send opening protocol frame (`session.start` or `session.resume`) when required before publishing connection.
   if first_frame != "" {
     let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
-    match duplex_write_all_bounded(d, f, hs_deadline_us, intr) {
+    match duplex_write_all_bounded(d, f, hs_deadline_us, intr, now_us~) {
       Ok(_) => ()
       Err(why) => {
         hs_done.store(1)
@@ -1201,7 +1239,14 @@ fn run_duplex_ws(
     }
   }
   hs_done.store(1)
-  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events, subprotocol~) {
+  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events, subprotocol~, deadline_us=hs_deadline_us, now_us~) {
+    if now_us() >= hs_deadline_us {
+      d.close()
+      if !out_q.is_aborted() {
+        events.send(ws_ev_closed(conn_id, 1006, "handshake_timeout", subprotocol))
+      }
+      return
+    }
     // Call was cancelled during handshake: send Close(1000) best-effort and close.
     let f = ws_encode_client_frame_seeded(0x8, ws_close_payload(Some(1000)), os_random_i64())
     let _ = duplex_write_all_bounded(d, f, clock_monotonic_us() + 200000L, intr)
@@ -1398,7 +1443,7 @@ fn run_mactls_ws(
   req : String,
   expected_accept : String,
   first_frame : String,
-  _hs_deadline_us : Int64,
+  hs_deadline_us : Int64,
   hs_done : AtomicInt,
   conn_id : Int,
   slot : VoiceCallSlot,
@@ -1406,7 +1451,19 @@ fn run_mactls_ws(
   out_q : VoiceOutboundQueue,
   events : Channel[NetEvent],
   subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
+  now_us~ : () -> Int64 = fn() { clock_monotonic_us() },
 ) -> Unit {
+  // shutdown(fd) alone can leave a pending Network.framework send waiting
+  // on the relay. Bound writes from the upgrade onward, keeping idle reads unlimited.
+  if !sc.set_write_timeout(VOICE_MACTLS_WRITE_TIMEOUT_MS) {
+    hs_done.store(1)
+    intr.fire()
+    sc.close()
+    if !out_q.is_aborted() {
+      events.send(ws_ev_closed(conn_id, 1006, "write_timeout_setup_failed", subprotocol))
+    }
+    return
+  }
   match sc.write_bytes(req.to_bytes()) {
     Ok(_) => ()
     Err(_) => {
@@ -1477,26 +1534,40 @@ fn run_mactls_ws(
     }
   }
   hs_done.store(1)
-  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events, subprotocol~) {
-    // Call was already cancelled during handshake handoff: release immediately without an unbounded blocking Close write.
+  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events, subprotocol~, deadline_us=hs_deadline_us, now_us~) {
+    // The watchdog fires the interrupt without aborting the queue. Tell the
+    // core about a timeout at handoff unless the caller cancelled the call.
     intr.fire()
     sc.close()
+    if !out_q.is_aborted() && slot.revoked.load() == 0 {
+      events.send(ws_ev_closed(conn_id, 1006, "handshake_timeout", subprotocol))
+    }
     return
   }
 
   let rtt_probe = VoiceRttProbe::new()
   rtt_probe.maybe_ping(slot, out_q, clock_monotonic_us() / 1000L)
-  let reader_done = AtomicInt::new(0)
+  // Zero while reading. Once a Close or a protocol error ends the reader,
+  // the writer gets a short chance to send the reply, even if already blocked.
+  let reply_deadline = Mutex::new(0L)
   let writer_done = AtomicInt::new(0)
   let close_info : Mutex[Array[(Int, String)]] = Mutex::new([])
 
   // Child scope guarantees writer, watchdog, and reader ALL exit before `sc.close()`!
   scope(w, fn(cs : Scope) -> Unit {
-    // Independent graceful-close watchdog: counts `VOICE_GRACEFUL_CLOSE_TIMEOUT_MS` strictly from close-request time
-    // and cancels any stalled in-flight `sc.write_bytes` / `sc.read` via `intr.fire()` + `out_q.abort_now()`.
+    // The local hangup and the end of the peer's stream have independent
+    // deadlines. Only the former owns the queue's closing/aborted flags.
     spawn(cs, fn() -> Unit {
-      while reader_done.load() == 0 || writer_done.load() == 0 {
+      while true {
+        let reply_by = reply_deadline.with_lock(fn(at : Int64) { at })
+        if reply_by != 0L && writer_done.load() != 0 {
+          return
+        }
         if out_q.is_aborted() || intr.fired() {
+          intr.fire()
+          return
+        }
+        if reply_by != 0L && clock_monotonic_us() >= reply_by {
           intr.fire()
           return
         }
@@ -1523,7 +1594,7 @@ fn run_mactls_ws(
             if is_close {
               let dl = out_q.close_deadline_us(VOICE_GRACEFUL_CLOSE_TIMEOUT_MS)
               let deadline = if dl > 0L { dl } else { clock_monotonic_us() + VOICE_GRACEFUL_CLOSE_TIMEOUT_MS * 1000L }
-              while reader_done.load() == 0 && !intr.fired() && clock_monotonic_us() < deadline {
+              while reply_deadline.with_lock(fn(at : Int64) { at == 0L }) && !intr.fired() && clock_monotonic_us() < deadline {
                 sleep_ms(w, 10)
               }
               intr.fire()
@@ -1531,7 +1602,8 @@ fn run_mactls_ws(
             }
           }
           None => {
-            if reader_done.load() != 0 {
+            // A reply may have arrived between pop_next and observing the reader end.
+            if reply_deadline.with_lock(fn(at : Int64) { at != 0L }) && !out_q.has_pending() {
               break
             }
             sleep_ms(w, 2)
@@ -1570,11 +1642,13 @@ fn run_mactls_ws(
       }
       let chunk = sc.read()
       if chunk.length() == 0 {
+        // A peer that half-closed TCP may never drain our pending write.
+        intr.fire()
         break
       }
       dec.feed(chunk)
     }
-    reader_done.store(1)
+    reply_deadline.set(clock_monotonic_us() + 200000L)
   })
 
   slot.detach_if(conn_id)

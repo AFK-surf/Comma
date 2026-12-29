@@ -60,9 +60,27 @@ test "signed media transport: only a range, no credentials or image negotiation"
       let wire = comma_protocol::ascii_lower(b.to_string())
       debug_assert(wire.starts_with("get /file?sig=test http/1.1\r\n") && wire.contains("\r\nrange: bytes=2-5\r\n"), wire)
       debug_assert(!wire.contains("\r\nauthorization:") && !wire.contains("\r\ncookie:") && !wire.contains("\r\naccept:"), wire)
+      debug_assert(wire.contains("\r\nconnection: keep-alive\r\n"), "signed media reuses pinned keep-alive")
     }
     Err(e) => debug_assert(false, e)
   }
+  match web_get_request(origin, "/pic.png", None) {
+    Ok(b) => {
+      let wire = comma_protocol::ascii_lower(b.to_string())
+      debug_assert(wire.contains("\r\nconnection: close\r\n"), "untrusted web image stays single-use close")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  let pk = pinned_pool_key(origin, "93.184.216.34")
+  let ak = pool_key(origin, ImmArray::from_array([ProxyChoice::Direct]))
+  debug_assert(pk.starts_with("pinned:") && pk != ak, "pinned pool key strictly isolated from API pool key")
+}
+
+test "signed media transport: pinned_dns_cache normalizes host case and evicts cleanly" (w : World) {
+  pinned_dns_put(w, "CDN.Example.ORG", "93.184.216.34")
+  debug_assert(pinned_dns_lookup(w, "cdn.example.org") == Some("93.184.216.34"), "case-insensitive cache hit")
+  pinned_dns_evict("CDN.EXAMPLE.ORG")
+  debug_assert(pinned_dns_lookup(w, "cdn.example.org") is None, "evicted cleanly")
 }
 
 test "signed media transport: stop at an oversized head or the first overflowing chunk" {

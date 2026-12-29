@@ -1,0 +1,142 @@
+import "json"
+
+fn home_json(text : String) -> json::Json {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(_) => abort("not JSON")
+  }
+}
+
+let home_two : String = "{\"spaces\":[{\"id\":\"b\",\"name\":\"Launch\",\"sort_order\":1,\"revision\":1},{\"id\":\"a\",\"name\":\"Home\",\"sort_order\":0,\"is_default\":true,\"revision\":1},{\"name\":\"no id\"}],\"widgets\":[{\"id\":\"w2\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"size\":\"regular\",\"sort_order\":1,\"col\":1,\"revision\":3},{\"id\":\"w1\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"size\":\"regular\",\"sort_order\":0,\"revision\":1},{\"id\":\"m\",\"space_id\":\"a\",\"kind\":\"builtin\",\"builtin_type\":\"meetings\",\"size\":\"large\",\"sort_order\":0,\"revision\":1}],\"dismissed_builtin_types\":[\"connect_apps\"]}"
+
+fn home_rows() -> HomeLayoutRows {
+  match decode_home_layout(home_json(home_two)) {
+    Some(l) => l
+    None => abort("no layout")
+  }
+}
+
+fn home_ids(l : HomeLayoutRows) -> String {
+  let out : Array[String] = []
+  for s in l.spaces {
+    out.push(s.id + ":")
+    for w in l.widgets {
+      if w.space_id == s.id {
+        out.push(w.id)
+      }
+    }
+  }
+  out.join(" ")
+}
+
+test "home layout: read in its order, kept and read again the same" {
+  let l = home_rows()
+  assert(home_ids(l) == "a: m b: w1 w2", "home_ids(l)")
+  assert(l.dismissed == ["connect_apps"], "l.dismissed")
+  assert(decode_home_layout(encode_home_layout(l)) == Some(l), "holds")
+  assert(decode_home_layout(home_json("{\"spaces\":[],\"widgets\":[]}")) is None, "holds")
+  assert(decode_home_layout(home_json("{\"error\":\"x\"}")) is None, "holds")
+}
+
+test "home layout: a change is put in place, an older one is not" {
+  let l = home_rows()
+  let moved = l.after(home_json("{\"type\":\"widgets.reordered\",\"widgets\":[{\"id\":\"w2\",\"space_id\":\"a\",\"sort_order\":0,\"col\":0,\"revision\":4,\"created_at\":-1}]}"))
+  assert(home_ids(moved) == "a: w2 m b: w1", "home_ids(moved)")
+  let late = moved.after(home_json("{\"type\":\"widget.updated\",\"widget\":{\"id\":\"w2\",\"space_id\":\"b\",\"sort_order\":9,\"revision\":3}}"))
+  assert(home_ids(late) == "a: w2 m b: w1", "home_ids(late)")
+  let ordered = l.after(home_json("{\"spaces\":[{\"id\":\"b\",\"name\":\"Launch\",\"sort_order\":0,\"revision\":2},{\"id\":\"a\",\"name\":\"Home\",\"sort_order\":1,\"is_default\":true,\"revision\":2}]}"))
+  assert(home_ids(ordered) == "b: w1 w2 a: m", "home_ids(ordered)")
+}
+
+test "home layout: a deleted Space's widgets go to the end of the one named; Home's own is remembered as taken off" {
+  let l = home_rows()
+  let gone = l.after(home_json("{\"space_id\":\"b\",\"moved_to_space_id\":\"a\",\"moved_widget_ids\":[\"w1\",\"w2\"],\"revision\":5}"))
+  assert(home_ids(gone) == "a: m w1 w2", "home_ids(gone)")
+  // (the same said twice, by the answer and by the event, changes nothing more)
+  assert(gone.after(home_json("{\"type\":\"space.deleted\",\"space_id\":\"b\",\"moved_to_space_id\":\"a\",\"moved_widget_ids\":[\"w1\",\"w2\"]}")) == gone, "holds")
+  let off = l.after(home_json("{\"deleted\":true,\"widget_id\":\"m\"}"))
+  assert(home_ids(off) == "a: b: w1 w2", "home_ids(off)")
+  assert(off.dismissed == ["connect_apps", "meetings"], "off.dismissed")
+  let back = off.after(home_json("{\"type\":\"widget.created\",\"widget\":{\"id\":\"m\",\"space_id\":\"a\",\"kind\":\"builtin\",\"builtin_type\":\"meetings\",\"revision\":3}}"))
+  assert(back.dismissed == ["connect_apps"], "back.dismissed")
+}
+
+test "home layout: a page's records are read, kept, and stay where a change says nothing of them" {
+  let l = home_rows().after(home_json("{\"widget\":{\"id\":\"w1\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"revision\":2,\"records\":[{\"key\":\"cups\",\"value\":{\"n\":2},\"updated_at\":7},{\"value\":1}]}}"))
+  let of = fn(x : HomeLayoutRows) -> Array[HomeRecordRow] {
+    for w in x.widgets { if w.id == "w1" { return w.records } }
+    []
+  }
+  assert(of(l) == [HomeRecordRow::{ key: "cups", value: "{\"n\":2}", updated_at: 7L }], "read")
+  assert(decode_home_layout(encode_home_layout(l)) == Some(l), "kept")
+  let moved = l.after(home_json("{\"type\":\"widgets.reordered\",\"widgets\":[{\"id\":\"w1\",\"space_id\":\"a\",\"sort_order\":3,\"revision\":4}]}"))
+  assert(home_ids(moved) == "a: m w1 b: w2" && of(moved) == of(l), "moved with them")
+  let none = l.after(home_json("{\"widget\":{\"id\":\"w1\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"revision\":4,\"records\":[]}}"))
+  assert(of(none) == [], "none left")
+  let top_empty = l.after(home_json("{\"widget\":{\"id\":\"w1\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"revision\":5},\"records\":[]}"))
+  assert(of(top_empty) == [], "top-level empty records clears")
+}
+
+test "home layout: placement_owner and working phase round-trip" {
+  let raw = "{\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"hwg_00000000-0000-4000-8000-000000000001\",\"space_id\":\"a\",\"kind\":\"custom_ui\",\"size\":\"large\",\"sort_order\":0,\"title\":\"Weather\",\"phase\":\"working\",\"placement_owner\":\"user\",\"revision\":1}]}"
+  let l = match decode_home_layout(home_json(raw)) {
+    Some(x) => x
+    None => abort("decode")
+  }
+  assert(l.widgets.length() == 1 && l.widgets[0].phase == "working" && l.widgets[0].placement_owner == "user", "decoded")
+  assert(decode_home_layout(encode_home_layout(l)) == Some(l), "round-trip")
+}
+
+test "home layout: delayed delete after restore is ignored" {
+  let off = home_rows().after(home_json("{\"type\":\"widget.deleted\",\"widget_id\":\"m\",\"revision\":4}"))
+  let back = off.after(home_json("{\"type\":\"widget.created\",\"widget\":{\"id\":\"m\",\"space_id\":\"a\",\"kind\":\"builtin\",\"builtin_type\":\"meetings\",\"revision\":5}}"))
+  assert(home_ids(back) == "a: m b: w1 w2", "restore succeeded")
+  assert(!back.dismissed.contains("meetings"), "restore cleared dismissed")
+  let late = back.after(home_json("{\"type\":\"widget.deleted\",\"widget_id\":\"m\",\"revision\":4}"))
+  assert(home_ids(late) == home_ids(back), "old delete removed restored widget")
+}
+
+test "home layout: delayed update after removal stays removed and keeps dismissal" {
+  let gone = home_rows().after(home_json("{\"type\":\"widget.deleted\",\"widget_id\":\"m\",\"revision\":4}"))
+  assert(gone.dismissed.contains("meetings"), "removed")
+  let late = gone.after(home_json("{\"type\":\"widget.updated\",\"widget\":{\"id\":\"m\",\"space_id\":\"a\",\"kind\":\"builtin\",\"builtin_type\":\"meetings\",\"revision\":3}}"))
+  assert(home_ids(late) == home_ids(gone), "old update restored removed widget")
+  assert(late.dismissed.contains("meetings"), "old update cleared dismissal")
+}
+
+test "home layout: widget absent from newer snapshot stays absent on stale update" {
+  let snap = match decode_home_layout(home_json("{\"revision\":4,\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[]}")) {
+    Some(x) => x
+    None => abort("decode")
+  }
+  let late = snap.after(home_json("{\"type\":\"widget.updated\",\"widget\":{\"id\":\"m\",\"space_id\":\"a\",\"kind\":\"builtin\",\"builtin_type\":\"meetings\",\"revision\":2}}"))
+  assert(late.widgets.length() == 0, "stale update resurrected absent widget")
+}
+
+test "home layout: delayed space.deleted does not override a newer widget move" {
+  let snap = match decode_home_layout(home_json("{\"revision\":1,\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"sort_order\":0,\"is_default\":true,\"revision\":1},{\"id\":\"b\",\"name\":\"B\",\"sort_order\":1,\"revision\":1},{\"id\":\"c\",\"name\":\"C\",\"sort_order\":2,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"size\":\"regular\",\"sort_order\":0,\"revision\":1}]}")) {
+    Some(x) => x
+    None => abort("decode")
+  }
+  let moved = snap.after(home_json("{\"type\":\"widget.updated\",\"widget\":{\"id\":\"w1\",\"space_id\":\"c\",\"kind\":\"custom_ui\",\"size\":\"regular\",\"sort_order\":0,\"revision\":3}}"))
+  let late = moved.after(home_json("{\"type\":\"space.deleted\",\"space_id\":\"b\",\"moved_to_space_id\":\"a\",\"moved_widget_ids\":[\"w1\"],\"revision\":2}"))
+  assert(home_ids(late) == "a: c: w1", "delayed space delete overrode newer move")
+}
+
+test "home layout: encode/decode round-trip holds with tombstones and snapshot_revision" {
+  let gone = home_rows().after(home_json("{\"type\":\"widget.deleted\",\"widget_id\":\"m\",\"revision\":4}"))
+  assert(decode_home_layout(encode_home_layout(gone)) == Some(gone), "round-trip with tombstones")
+}
+
+test "home layout: merge_snapshot retains newer tombstones and higher-revision entities" {
+  let gone = home_rows().after(home_json("{\"type\":\"widget.deleted\",\"widget_id\":\"m\",\"revision\":5}"))
+  let promoted = gone.after(home_json("{\"type\":\"widget.updated\",\"widget\":{\"id\":\"w1\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"size\":\"regular\",\"sort_order\":0,\"title\":\"New\",\"revision\":6}}"))
+  let snap = match decode_home_layout(home_json("{\"revision\":4,\"spaces\":[{\"id\":\"a\",\"name\":\"Home\",\"sort_order\":0,\"is_default\":true,\"revision\":1},{\"id\":\"b\",\"name\":\"Launch\",\"sort_order\":1,\"revision\":1}],\"widgets\":[{\"id\":\"m\",\"space_id\":\"a\",\"kind\":\"builtin\",\"builtin_type\":\"meetings\",\"revision\":1},{\"id\":\"w1\",\"space_id\":\"b\",\"kind\":\"custom_ui\",\"title\":\"Old\",\"revision\":2}]}")) {
+    Some(x) => x
+    None => abort("decode")
+  }
+  let merged = promoted.merge_snapshot(snap, 4L)
+  assert(home_ids(merged) == "a: b: w1", "tombstoned m stayed out")
+  assert(merged.widgets[0].title == "New" && merged.widgets[0].revision == 6L, "higher-rev w1 kept")
+  assert(merged.deleted_widget_revs == [("m", 5L)], "tombstone >= snap_rev retained")
+}

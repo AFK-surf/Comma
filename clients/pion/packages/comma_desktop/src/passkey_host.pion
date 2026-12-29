@@ -628,9 +628,10 @@ pub let browser_passkey_guard : String = include_str("browser_page_webauthn.js")
 
 ///|
 /// The preload a sidebar web view on `platform` (`hostapi::platform`) runs: the guard called as the Electron app calls
-/// it (browser-page-preload.ts), Windows' requests left to Windows' own dialog.
+/// it (browser-page-preload.ts), Windows' requests left to Windows' own dialog; the app's `bridge` (browser_page_once.js)
+/// given to it only where it is a broker (`browser_passkey_bridged`).
 pub fn browser_passkey_preload(platform : Int) -> String {
-  "\"use strict\";(" + browser_passkey_guard + "\n)(undefined, undefined, " + (if platform == 3 { "true" } else { "false" }) + ");\n"
+  "\"use strict\";(" + browser_passkey_guard + "\n)(undefined, undefined, " + (if platform == 3 { "true" } else { "false" }) + ", " + (if browser_passkey_bridged(platform) { "bridge" } else { "undefined" }) + ");\n"
 }
 
 ///|
@@ -864,5 +865,5 @@ pub fn passkey_settle_script(pages : PasskeyPages, s : comma_host::PasskeySettle
   if !passkey_document_ok(s.document) || pages.of(s.tab) != s.document {
     return None
   }
-  Some("globalThis.__commaPasskeys?.settle(" + comma_host::json_quote(s.document) + ", " + s.id.to_string() + ", " + comma_host::passkey_outcome_json(s.outcome) + ")")
+  Some("window.__commaPasskeys?.settle(" + comma_host::json_quote(s.document) + ", " + s.id.to_string() + ", " + comma_host::passkey_outcome_json(s.outcome) + ")")
 }

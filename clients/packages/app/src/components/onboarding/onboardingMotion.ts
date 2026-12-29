@@ -464,7 +464,7 @@ export const sweepClearMs = Math.round(
 );
 
 /** Reduced motion clears the screen under a quick white flash instead. */
-export const flashMs = motionDuration.dialogEnter + motionDuration.dialogExit;
+export const flashMs = motionDuration.onboardingFlash;
 export const flashClearMs = motionDuration.stateChange;
 
 /** A straight rise, from `from` to `to` pixels down the screen. */

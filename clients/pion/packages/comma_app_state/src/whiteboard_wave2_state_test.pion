@@ -85,7 +85,7 @@ test "Wave 2: Router Chat media opens target Task whiteboard, pins from home_con
     source_conversation_id="conv_home_1",
   )
   debug_assert(got_bid == bid, "opened target task board")
-  debug_assert(signals::untracked(fn() { m.route.get() }) == Route::Chat(task_id), "navigated to target Task route")
+  debug_assert(signals::untracked(fn() { m.route.get() }) == Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some(task_id)), "navigated to target Task route")
   let mut pin_key = ""
   let mut pin_conv = ""
   for c in cmds {

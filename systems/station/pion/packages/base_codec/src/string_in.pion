@@ -1,0 +1,8 @@
+pub fn string_in(xs : ImmArray[String], x : String) -> Bool {
+  for item in xs {
+    if item == x {
+      return true
+    }
+  }
+  false
+}

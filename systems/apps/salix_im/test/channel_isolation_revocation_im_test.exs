@@ -320,7 +320,7 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
              )
   end
 
-  test "GroupTriage.process_batch -> persist_context: unified workspace writes, cross-channel read & supersede, external chats, and paused/disabled guards",
+  test "GroupTriage.process_batch -> persist_context: unified workspace writes, cross-channel read & supersede, an external chat reads and writes none, and paused/disabled guards",
        ctx do
     conn_id = "con_e2e_1"
     put_slack_connect(ctx, conn_id)
@@ -393,6 +393,7 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
         %{
           "message_id" => msg_id_a,
           "sender_id" => "U_INT_1",
+          "sender_type" => "user",
           "text" => "部署策略 仅内部灰度",
           "sent_at_ms" => t0_ms + 10_000,
           "sent_at_verified" => true
@@ -423,6 +424,7 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
           %{
             "message_id" => msg_id_b,
             "sender_id" => "U_INT_2",
+            "sender_type" => "user",
             "text" => "部署策略 全量灰度",
             "sent_at_ms" => t0_ms + 20_000,
             "sent_at_verified" => true
@@ -561,7 +563,7 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
     assert_received {:eval_knowledge, seen_a}
     assert Enum.any?(seen_a, &(&1["subject"] == "部署策略" and &1["value"] == "全量灰度"))
 
-    # 3. External chat also reads unified workspace knowledge and attaches context_write.
+    # 3. An external chat is evaluated without workspace knowledge, and its candidates are not kept.
     ext_provider_call = fn prov, ten, conn, method, params ->
       case method do
         "conversations.info" ->
@@ -579,8 +581,9 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
       )
 
     assert_received {:eval_knowledge, seen_ext}
-    assert Enum.any?(seen_ext, &(&1["subject"] == "部署策略" and &1["value"] == "全量灰度"))
-    assert outcome_ext[:context_write][:connect_resync_epoch] == 0
+    assert outcome_ext.state == "applied"
+    assert seen_ext == []
+    assert outcome_ext[:context_write] == nil
 
     # 4. Paused voice, missing connect_resync_epoch, and mismatched epoch strictly write 0 rows.
     defmodule PausedVoice do

@@ -524,4 +524,88 @@ class WorkspacePagesModelTest {
         assertTrue(model.instructionsChanged)
         assertEquals("grp_test_1", h.core.called("systemFiles.writeInstructions").single().getString("group"))
     }
+
+    @Test
+    fun modelsIsPaidOnlyChecksEnabledServingProfiles() {
+        h.core.publish("models", json(
+            "workspace" to "wsp_test",
+            "catalog" to json("sources" to json()),
+            "profiles" to JSONArray()
+                .put(json("id" to "p_sub_on", "subscription" to true, "disabled" to false))
+                .put(json("id" to "p_sub_off", "subscription" to true, "disabled" to true))
+                .put(json("id" to "p_key_on", "subscription" to false, "disabled" to false))
+                .put(json("id" to "p_key_off", "subscription" to false, "disabled" to true)),
+            "models" to JSONArray()
+                .put(json("id" to "m_key", "name" to "Key Only", "vendor" to "V", "serving" to JSONArray(listOf("p_key_on"))))
+                .put(json("id" to "m_key_sub_off", "name" to "Key With Off Sub", "vendor" to "V", "serving" to JSONArray(listOf("p_key_on", "p_sub_off"))))
+                .put(json("id" to "m_sub", "name" to "Sub Only", "vendor" to "V", "serving" to JSONArray(listOf("p_sub_on"))))
+                .put(json("id" to "m_mixed", "name" to "Mixed", "vendor" to "V", "serving" to JSONArray(listOf("p_sub_on", "p_key_on"))))
+                .put(json("id" to "m_disabled", "name" to "Disabled", "vendor" to "V", "serving" to JSONArray(listOf("p_key_off")))),
+        ))
+        val model = ModelsModel(h.scope).also { it.follow() }
+        assertFalse(model.isPaidOnly(null))
+        assertFalse(model.isPaidOnly("m_unknown"))
+        assertTrue(model.isPaidOnly("m_key"))
+        assertTrue(model.isPaidOnly("m_key_sub_off"))
+        assertFalse(model.isPaidOnly("m_sub"))
+        assertFalse(model.isPaidOnly("m_mixed"))
+        assertFalse(model.isPaidOnly("m_disabled"))
+    }
+
+    @Test
+    fun pickModelAutoEnablesAndResetsAllowPaidAndPreservesCompatibleProfile() {
+        h.core.publish("models", json(
+            "workspace" to "wsp_test",
+            "catalog" to json("sources" to json()),
+            "profiles" to JSONArray()
+                .put(json("id" to "p_sub", "subscription" to true, "disabled" to false))
+                .put(json("id" to "p_key", "subscription" to false, "disabled" to false)),
+            "models" to JSONArray()
+                .put(json("id" to "m_key_1", "name" to "Key 1", "vendor" to "V", "serving" to JSONArray(listOf("p_key"))))
+                .put(json("id" to "m_key_2", "name" to "Key 2", "vendor" to "V", "serving" to JSONArray(listOf("p_key"))))
+                .put(json("id" to "m_sub", "name" to "Sub", "vendor" to "V", "serving" to JSONArray(listOf("p_sub")))),
+        ))
+        val model = ModelsModel(h.scope).also { it.follow() }
+
+        // Default -> paid-only turns allowPaid on automatically.
+        val (s1, auto1) = ModelSelection().pickModel("m_key_1", model::accountsFor, model::isPaidOnly, wasAutoPaid = false)
+        assertEquals("catalog", s1.kind)
+        assertEquals("m_key_1", s1.model)
+        assertNull(s1.profile)
+        assertTrue(s1.allowPaid)
+        assertTrue(auto1)
+
+        // Auto-paid -> subscription-served model resets allowPaid back to false.
+        val (s2, auto2) = s1.pickModel("m_sub", model::accountsFor, model::isPaidOnly, wasAutoPaid = auto1)
+        assertEquals("m_sub", s2.model)
+        assertFalse(s2.allowPaid)
+        assertFalse(auto2)
+
+        // Auto-paid -> default resets allowPaid back to false.
+        val (sDefault, autoDefault) = s1.pickModel(null, model::accountsFor, model::isPaidOnly, wasAutoPaid = auto1)
+        assertEquals("builtin", sDefault.kind)
+        assertNull(sDefault.model)
+        assertFalse(sDefault.allowPaid)
+        assertFalse(autoDefault)
+
+        // Manual allowPaid = true stays true when switching to a subscription-served model.
+        val manual = s1.copy(allowPaid = true)
+        val (sManual, autoManual) = manual.pickModel("m_sub", model::accountsFor, model::isPaidOnly, wasAutoPaid = false)
+        assertTrue(sManual.allowPaid)
+        assertFalse(autoManual)
+
+        // Pinned compatible profile stays across models and skips auto-paid.
+        val pinnedKey = ModelSelection(kind = "catalog", model = "m_key_1", profile = "p_key", allowPaid = false)
+        val (sPinned, autoPinned) = pinnedKey.pickModel("m_key_2", model::accountsFor, model::isPaidOnly, wasAutoPaid = false)
+        assertEquals("p_key", sPinned.profile)
+        assertFalse(sPinned.allowPaid)
+        assertFalse(autoPinned)
+
+        // Pinned incompatible profile clears and auto-enables allowPaid on a paid-only model.
+        val pinnedSub = ModelSelection(kind = "catalog", model = "m_sub", profile = "p_sub", allowPaid = false)
+        val (sCleared, autoCleared) = pinnedSub.pickModel("m_key_1", model::accountsFor, model::isPaidOnly, wasAutoPaid = false)
+        assertNull(sCleared.profile)
+        assertTrue(sCleared.allowPaid)
+        assertTrue(autoCleared)
+    }
 }

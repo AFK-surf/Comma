@@ -29,6 +29,8 @@
 # beside the program, where it looks first (src/main.pion `use_fonts`). makensis comes from PATH or NSIS's default
 # install folder. -VelopackLibc (COMMA_VELOPACK_LIBC, inherit only):
 # Velopack 1.2.0's velopack_libc_1.2.0.zip, else downloaded from that release; checked against the pinned digests.
+# -UpdateHelper (COMMA_UPDATE_HELPER, inherit only): `invar-updater.exe`, which puts the signed feed's builds in place,
+# made from packages/comma_update_helper; built here when PIONC is set and none is given.
 # -DrillOnly (inherit only): a build for a local drill, packed with no feed base; otherwise an inheriting build needs
 # COMMA_FEED_BASE as an https:// base.
 param(
@@ -41,12 +43,14 @@ param(
   [string]$VersionCode = "",
   [string]$SynchBin = "",
   [string]$StationBundle = "",
+  [string]$QccDriverBin = "",
+  [string]$StationPionBin = "",
   [string]$CuaDriverDir = "",
   [string]$SkydiveHost = "",
   [string]$VelopackLibc = "",
+  [string]$UpdateHelper = "",
   [switch]$DrillOnly,
   [switch]$StagingFull,
-  [switch]$RawSetup,
   [switch]$SkipStrip,
   [ValidateSet("lzma", "zlib", "off")][string]$Compressor = "lzma",
   [string]$AudioDir = ""
@@ -170,6 +174,7 @@ if ($Exe) {
   Copy-Item -LiteralPath $Unstripped -Destination $Program -Force
 }
 $Stripped = $false
+$Strip = ""
 if (-not $SkipStrip) {
   $Strip = Find-Tool "llvm-strip" @("C:\Program Files\LLVM\bin\llvm-strip.exe")
   if ($Strip) {
@@ -287,6 +292,18 @@ $BuildSha = $(if ($env:COMMA_BUILD_SHA) { $env:COMMA_BUILD_SHA } elseif ($env:GI
 if ($BuildSha -cnotmatch '^[0-9a-f]{40}$') { $BuildSha = "unknown" }
 $Build = [ordered]@{ version = $Version; versionCode = [int]$VersionCode; channel = $Channel; feedBase = $FeedBase; identity = $Packed
   posthogKey = "$env:COMMA_POSTHOG_KEY"; posthogHost = "$env:COMMA_POSTHOG_HOST"; buildSha = $BuildSha }
+# (the public keys the update feed is signed with, base64: the one in use and the one a rotation goes to. None: the
+# build takes no signed feed, so it has no updates, and an inheriting one stays with Velopack)
+if ($env:COMMA_UPDATE_NEXT_PUBLIC_KEY -and -not $env:COMMA_UPDATE_PUBLIC_KEY) { throw "package-win: COMMA_UPDATE_NEXT_PUBLIC_KEY without COMMA_UPDATE_PUBLIC_KEY" }
+# (32 bytes in canonical base64, as publish-release.mjs checks: the app takes no feed at all over one malformed key)
+foreach ($updateKeyVar in "COMMA_UPDATE_PUBLIC_KEY", "COMMA_UPDATE_NEXT_PUBLIC_KEY") {
+  $updateKeyText = [Environment]::GetEnvironmentVariable($updateKeyVar)
+  if ($updateKeyText -and $updateKeyText -cnotmatch '^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=\z') { throw "package-win: $updateKeyVar is no Ed25519 public key (32 bytes in base64)" }
+}
+if ($env:COMMA_UPDATE_PUBLIC_KEY) {
+  $Build.updateKeys = [ordered]@{ active = $env:COMMA_UPDATE_PUBLIC_KEY }
+  if ($env:COMMA_UPDATE_NEXT_PUBLIC_KEY) { $Build.updateKeys.next = $env:COMMA_UPDATE_NEXT_PUBLIC_KEY }
+}
 [System.IO.File]::WriteAllText($BuildJson, (($Build | ConvertTo-Json) + "`n"), $Utf8)
 
 # The portable folder and its zip.
@@ -329,6 +346,14 @@ $SkydiveReq = $IsStagingFull -or ($env:COMMA_SKYDIVE_REQUIRED -eq "1")
 $StationRoot = if ($Identity -ceq "inherit") { "resources/native/station" } else { "resources" }
 $CuaRoot = if ($Identity -ceq "inherit") { "resources/native/win32/x64/native/windows" } else { "resources/native/win32/x64" }
 if (-not $StationBundle -and $env:COMMA_STATION_BUNDLE) { $StationBundle = $env:COMMA_STATION_BUNDLE }
+if (-not $QccDriverBin -and $env:COMMA_QCC_DRIVER_BIN) { $QccDriverBin = $env:COMMA_QCC_DRIVER_BIN }
+if (-not $StationPionBin -and $env:COMMA_STATION_PION_BIN) { $StationPionBin = $env:COMMA_STATION_PION_BIN }
+if ($Channel -cne "staging" -and ($QccDriverBin -or $StationPionBin)) {
+  throw "package-win: -QccDriverBin and -StationPionBin are staging-only (got -Channel '$Channel')"
+}
+if (($QccDriverBin -or $StationPionBin) -and -not $StationBundle) {
+  throw "package-win: -QccDriverBin and -StationPionBin require -StationBundle"
+}
 $StationBytes = [long]0
 if ($StationBundle) {
   $stLauncher = Join-Path $StationBundle "mesh/target/release/comma-station.exe"
@@ -347,6 +372,27 @@ if ($StationBundle) {
   }
   Copy-Item -Recurse -Force -LiteralPath (Join-Path $StationBundle "node") -Destination (Join-Path $stRoot "node")
   Copy-Item -Recurse -Force -LiteralPath (Join-Path $StationBundle "station") -Destination (Join-Path $stRoot "station")
+  $stStationDir = Join-Path $stRoot "station"
+  if ($Channel -ceq "staging") {
+    $QccReq = $IsStagingFull -or ($env:COMMA_QCC_DRIVER_REQUIRED -eq "1")
+    $PionStationReq = $IsStagingFull -or ($env:COMMA_STATION_PION_REQUIRED -eq "1")
+    if ($QccDriverBin) {
+      if (-not (Test-Path -LiteralPath $QccDriverBin) -or (SizeOf $QccDriverBin) -le 0) {
+        throw "package-win: comma-qcc-driver.exe missing or empty at $QccDriverBin"
+      }
+      Copy-Item -LiteralPath $QccDriverBin -Destination (Join-Path $stStationDir "comma-qcc-driver.exe") -Force
+    } elseif ($QccReq -and (-not (Test-Path -LiteralPath (Join-Path $stStationDir "comma-qcc-driver.exe")) -or (SizeOf (Join-Path $stStationDir "comma-qcc-driver.exe")) -le 0)) {
+      throw "package-win: staging full build requires comma-qcc-driver.exe (-QccDriverBin / COMMA_QCC_DRIVER_BIN)"
+    }
+    if ($StationPionBin) {
+      if (-not (Test-Path -LiteralPath $StationPionBin) -or (SizeOf $StationPionBin) -le 0) {
+        throw "package-win: comma-station-pion.exe missing or empty at $StationPionBin"
+      }
+      Copy-Item -LiteralPath $StationPionBin -Destination (Join-Path $stStationDir "comma-station-pion.exe") -Force
+    } elseif ($PionStationReq -and (-not (Test-Path -LiteralPath (Join-Path $stStationDir "comma-station-pion.exe")) -or (SizeOf (Join-Path $stStationDir "comma-station-pion.exe")) -le 0)) {
+      throw "package-win: staging full build requires comma-station-pion.exe (-StationPionBin / COMMA_STATION_PION_BIN)"
+    }
+  }
   $stBin = Join-Path $StationBundle "bin"
   if (Test-Path -LiteralPath $stBin) {
     Copy-Item -Recurse -Force -LiteralPath $stBin -Destination (Join-Path $stRoot "bin")
@@ -452,6 +498,7 @@ $VelopackZipSha = "547262ed7a1ab1ff62f580aa53851ede2f1a451ac61b8974eb7bc01117488
 $VelopackDllSha = "c36d8b984639a8af9d3397088d3ffb8213fe1bd0917f555cf0c6e33f014403ec"
 $VelopackDllName = "velopack_libc_win_x64_msvc.dll"
 $VelopackBytes = [long]0
+$HelperBytes = [long]0
 if ($Identity -ceq "inherit") {
   if (-not $VelopackLibc -and $env:COMMA_VELOPACK_LIBC) { $VelopackLibc = $env:COMMA_VELOPACK_LIBC }
   $vpZip = $VelopackLibc
@@ -473,14 +520,36 @@ if ($Identity -ceq "inherit") {
   Copy-Item -LiteralPath (Join-Path $Here "assets/third_party/velopack/LICENSE") -Destination (Join-Path $Pkg "licenses/velopack.txt") -Force
   $VelopackBytes = SizeOf (Join-Path $Pkg $VelopackDllName)
   Remove-Item -Recurse -Force -LiteralPath $vpDir
+  # Invar's update helper beside the program, under the name src/fixed_layout.pion looks for.
+  if (-not $UpdateHelper -and $env:COMMA_UPDATE_HELPER) { $UpdateHelper = $env:COMMA_UPDATE_HELPER }
+  if (-not $UpdateHelper) {
+    if (-not $env:PIONC) { throw "package-win: an inheriting build needs its update helper: set PIONC, or pass -UpdateHelper" }
+    $UpdateHelper = Join-Path $OutDir "invar-updater.exe"
+    Invoke-Checked $env:PIONC @("build", "--release", "-o", ($UpdateHelper -replace '\\', '/'), ((Join-Path $Clients "pion/packages/comma_update_helper") -replace '\\', '/'))
+  }
+  if (-not (Test-Path -LiteralPath $UpdateHelper -PathType Leaf)) { throw "package-win: no update helper at $UpdateHelper" }
+  $HelperPath = Join-Path $Pkg "invar-updater.exe"
+  Copy-Item -LiteralPath $UpdateHelper -Destination $HelperPath -Force
+  if ($Strip) { Invoke-Checked $Strip @("--strip-all", $HelperPath) }
+  $HelperSaid = "$(& $HelperPath --version)"
+  if ($LASTEXITCODE -ne 0 -or $HelperSaid -notmatch 'fixed-layout') { throw "package-win: the update helper cannot update the fixed layout ('$HelperSaid')" }
+  $HelperBytes = SizeOf $HelperPath
+}
+
+if ($Channel -cne "staging") {
+  $leaks = Get-ChildItem -Path $Pkg -Recurse -File -Force -ErrorAction Stop |
+    Where-Object { $_.Name -ieq "comma-qcc-driver.exe" -or $_.Name -ieq "comma-station-pion.exe" }
+  if ($leaks) {
+    $leakPaths = ($leaks | ForEach-Object { $_.FullName }) -join ", "
+    throw "package-win: prod channel must not ship staging-only binaries (found: $leakPaths)"
+  }
 }
 
 $Zip = Join-Path $OutDir "$Name.zip"
 $Installer = $Identity -eq "own"
 $Setup = Join-Path $OutDir "$Name-Setup.exe"
-$RawSetupPath = Join-Path $OutDir "$Name-Setup.raw.exe"
 # (what an earlier packing in this folder left under these names: an inheriting build makes none of them)
-foreach ($f in @($Zip, $Setup, $RawSetupPath)) { if (Test-Path -LiteralPath $f) { Remove-Item -Force -LiteralPath $f } }
+foreach ($f in @($Zip, $Setup)) { if (Test-Path -LiteralPath $f) { Remove-Item -Force -LiteralPath $f } }
 
 # The installer: per user (%LOCALAPPDATA%\Programs\<install name>), Start menu shortcut, uninstaller, solid LZMA. It is
 # also what the app's updater runs (Invar's win_update.h): `--updated /S` puts the new build in place as the app quits;
@@ -513,13 +582,8 @@ $Ends = (Get-ChildItem -LiteralPath $Pkg -Recurse -File -Filter *.exe | Where-Ob
 $NsisCompressor = if ($Compressor -ceq "off") { "SetCompress off" } elseif ($Compressor -ceq "zlib") { "SetCompressor zlib" } else { "SetCompressor /SOLID lzma" }
 @"
 Unicode true
-!ifdef RAW_SETUP
-SetCompress off
-OutFile "$RawSetupPath"
-!else
 $NsisCompressor
 OutFile "$Setup"
-!endif
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 Name "$AppName"
@@ -781,7 +845,7 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\$UninstallKey"
 SectionEnd
 "@ | Set-Content -LiteralPath $Nsi -Encoding utf8
-# Run portable .zip, compressed LZMA NSIS setup, and optional uncompressed raw NSIS setup concurrently.
+# Run portable .zip and compressed LZMA NSIS setup concurrently.
 function Start-Bg([string]$File, [string[]]$ArgList) {
   $psi = [System.Diagnostics.ProcessStartInfo]::new()
   $psi.FileName = $File
@@ -796,9 +860,6 @@ if ($Installer) {
   $archive = Join-Path $Clients "../systems/station/scripts/package-archive.py"
   $Procs += @{ Name = "zip"; Proc = (Start-Bg $py @($archive, $Pkg, $Zip)) }
   $Procs += @{ Name = "makensis"; Proc = (Start-Bg $MakeNsis @("/V2", $Nsi)) }
-}
-if ($Installer -and $RawSetup) {
-  $Procs += @{ Name = "makensis-raw"; Proc = (Start-Bg $MakeNsis @("/V2", "/DRAW_SETUP", $Nsi)) }
 }
 foreach ($item in $Procs) {
   $item.Proc.WaitForExit()
@@ -846,12 +907,12 @@ Row "icon.ico (in the program)" (SizeOf $Icon)
 if ($StationBytes -gt 0) { Row "comma-station bundle" $StationBytes }
 if ($SynchBytes -gt 0) { Row "synch.exe" $SynchBytes }
 if ($VelopackBytes -gt 0) { Row $VelopackDllName $VelopackBytes }
+if ($HelperBytes -gt 0) { Row "invar-updater.exe" $HelperBytes }
 if ($CuaBytes -gt 0) { Row "cua-driver" $CuaBytes }
 Row "portable folder (all files)" ((Get-ChildItem -LiteralPath $Pkg -Recurse -File | Measure-Object -Sum Length).Sum)
 if ($Installer) {
   Row "$Name.zip" (SizeOf $Zip)
   Row "$Name-Setup.exe" (SizeOf $Setup)
-  if ($RawSetup) { Row "$Name-Setup.raw.exe" (SizeOf $RawSetupPath) }
   Write-Host "release_file $Setup"
 } else {
   Write-Host "program_folder $Pkg"

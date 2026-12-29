@@ -1,0 +1,1011 @@
+// The windows the sidebar browser's pages open (browser_popup.pion): which open, as what, and what goes with them.
+
+import "comma_app"
+import "comma_app_state"
+import "hostapi"
+import "signals"
+import "ui"
+
+let bp_page : String = "https://shop.example/a"
+
+let bp_idp : String = "https://accounts.example/o/oauth2/auth"
+
+// (an App of the Workspace shown: another's takes the tabs of this one with it)
+let bp_app : String = "https://app.comma.surf/#/apps/w_1/a_1/run"
+
+let bp_now : signals::Ref[Double] = signals::ref_new(0.0)
+
+// (a tab at `bp_page`, in front; popups in windows of their own; the pages' clock `bp_now`)
+fn bp_rig(download_dir~ : () -> String = fn() { "/output" }) -> (BrowserRig, Int, Int) {
+  browser_pages.clear()
+  browser_popup_reserved.clear()
+  browser_page_clock.v = fn() { bp_now.v }
+  let rig = browser_rig(bridge=bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal"), bh_ws("w_2", "Team", "team")]), download_dir~, exists=fn(_) { false })
+  rig.t.set_windows_in_process(true)
+  let tab = rig.open(bp_page)
+  (rig, tab, rig.view(tab))
+}
+
+// (web view `id`'s page asks for a window at `url`, a person's press in it `age` ms ago, a moment after the last: a new
+// press, else press `press`)
+fn bp_opens(rig : BrowserRig, id : Int, url : String, age~ : Double = -1.0, press? : Int64, size? : (Double, Double)) -> Option[Int] {
+  bp_now.v = bp_now.v + 1.0
+  rig.t.browser_opens_window(id, url, size?=size, input_age_ms=age, input_seq?=press)
+}
+
+fn bp_popup(rig : BrowserRig, id : Int, url~ : String = bp_idp) -> Int {
+  match bp_opens(rig, id, url, age=0.0) {
+    Some(p) => {
+      rig.t.frame()
+      p
+    }
+    None => panic("no popup")
+  }
+}
+
+fn bp_scripts(rig : BrowserRig, view : Int, words : String) -> Int {
+  let mut n = 0
+  for s in rig.t.view_scripts(view) {
+    if s.contains(words) { n += 1 }
+  }
+  n
+}
+
+fn bp_done(rig : BrowserRig) -> Unit {
+  rig.done()
+  browser_popup_reserved.clear()
+  rig.t.set_browser_popup_supported(true)
+  rig.t.set_browser_isolated_world_supported(true)
+}
+
+// Old: the sign-in's page took the tab, so the page that waited for its answer was gone.
+test "browser popup: P-525 a sign-in opens in a window of its own in the tab's partition, the tab left as it is, and closes itself" {
+  let (rig, tab, id) = bp_rig()
+  let p = match bp_opens(rig, id, bp_idp, age=0.0, size=(480.0, 620.0)) { Some(p) => p; None => panic("no popup") }
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(rig.now(tab).url == bp_page && rig.t.browser_popups(id) == [p], "the tab stays: " + rig.now(tab).url)
+  debug_assert(rig.t.browser_partition(p) == rig.t.browser_partition(id) && rig.t.browser_persistent(p), "the tab's partition")
+  debug_assert(rig.t.windows_framework().length() == 1, "a window of its own")
+  // (its page's schemes go by the tab's rule: no app opened, the popup where it is)
+  rig.t.browser_follows(p, "comma-connector://callback")
+  rig.t.frame()
+  debug_assert(rig.t.opened().is_empty() && rig.t.browser_popups(id) == [p], "no app's link")
+  let _ = bp_opens(rig, p, "https://accounts.example/consent", age=0.0)
+  rig.t.frame()
+  let pages = browser_pages.length()
+  rig.t.browser_window_closes(p)
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(rig.t.browser_popups(id).is_empty() && rig.t.windows_framework().is_empty(), "closed by its page")
+  debug_assert(pages == 3 && browser_pages.length() == 1, "nothing kept of it: \{pages} \{browser_pages.length()}")
+  debug_assert(rig.now(tab).url == bp_page && rig.view(tab) == id, "the tab as it was")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 a window is as large as its page asked, else as the Electron app's, and says whose page it is" {
+  let (rig, tab, _) = bp_rig()
+  let asked = browser_popup_spec(rig.b, tab, Some(480.0), Some(620.0), 0)
+  let plain = browser_popup_spec(rig.b, tab, None, None, 0)
+  debug_assert((asked.w, asked.h) == (480.0, 620.0) && (plain.w, plain.h) == (800.0, 600.0), "its size: \{asked.w} \{plain.w}")
+  debug_assert(asked.title == "" && asked.window, "the framework's window, its address its title")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 one press opens one window, within five seconds; none with no press, nor for what is no web page" {
+  let (rig, _, id) = bp_rig()
+  let mut press = 0L
+  let opens = fn(url : String, age : Double) { bp_opens(rig, id, url, age~, press~) is Some(_) }
+  debug_assert(!opens(bp_idp, -1.0), "unprompted")
+  press = 1L
+  bp_now.v = 60000.0
+  for url in ["", "about:blank", "blob:https://shop.example/1", "file:///etc/passwd", "javascript:1", "mailto:lin@example.com"] {
+    debug_assert(!opens(url, 0.0), "refused: " + url)
+  }
+  debug_assert(opens(bp_idp, 10.0), "what was refused spent nothing")
+  // (the same press: asked again at once, and seconds later, the window idle since)
+  debug_assert(!opens(bp_idp, 11.0), "one press, one window")
+  bp_now.v = bp_now.v + 3000.0
+  debug_assert(!opens(bp_idp, 3012.0), "nor later")
+  press = 2L
+  debug_assert(opens(bp_idp, 5.0), "the next press")
+  bp_now.v = 120000.0
+  press = 3L
+  debug_assert(opens(bp_idp, 5000.0), "a page that asked its server first")
+  bp_now.v = 180000.0
+  press = 4L
+  debug_assert(!opens(bp_idp, 5001.0), "too late")
+  bp_done(rig)
+}
+
+// Old: which press it was went by its age, and one press opened as many windows as were asked for within a step of the
+// Windows clock, all told an age of 0.
+test "browser popup: P-525 one press opens one window where the host's clock goes on 15.625 ms at a time" {
+  let (rig, _, id) = bp_rig()
+  let tick = fn(at : Double) { (at / 15.625).floor() * 15.625 }
+  let asks = fn(pressed : Double, after : Double, press : Int64) {
+    bp_now.v = pressed + after
+    match rig.t.browser_opens_window(id, bp_idp, input_age_ms=(tick(bp_now.v) - tick(pressed)).floor(), input_seq=press) {
+      Some(p) => {
+        rig.t.browser_window_closes(p)
+        rig.t.frame()
+        true
+      }
+      None => false
+    }
+  }
+  let mut opened = 0
+  for after in [3.0, 6.0, 9.0, 12.0, 15.0, 20.0, 40.0] {
+    if asks(3000000.0, after, 1L) { opened += 1 }
+  }
+  debug_assert(opened == 1, "seven asked for after one press: \{opened} opened")
+  // (the press at each place within a step, a window asked for 4 ms and 150 ms after it)
+  let mut first = 0
+  let mut second = 0
+  for k in 0..<125 {
+    let pressed = 4000000.0 + k.to_double() * 10000.125
+    if asks(pressed, 4.0, (k + 2).to_int64()) { first += 1 }
+    if asks(pressed, 150.0, (k + 2).to_int64()) { second += 1 }
+  }
+  debug_assert(first == 125 && second == 0, "each press its one: \{first} \{second}")
+  // (two presses within one step are two)
+  debug_assert(asks(9000000.0, 1.0, 200L) && asks(9000000.0, 2.0, 201L), "a press of its own each")
+  bp_done(rig)
+}
+
+// Old: the tab's page world held nonces, and a popup or same-origin opener race could read them.
+// New: privileged channels live exclusively in `invar-app` isolated world; neither the tab's page world nor any popup gets them.
+test "browser popup: P-525 a popup is given nothing of the agent's, nor is one it opens" {
+  let (rig, tab, id) = bp_rig()
+  let agent_nonce = browser_agent_nonce(tab)
+  let meet_nonce = browser_meeting_tab(tab).nonce
+  let p = bp_popup(rig, id, url="https://shop.example/b")
+  let q = bp_popup(rig, p)
+  let tab_iso = rig.t.browser_isolated_preload(id).unwrap_or("")
+  let tab_page = rig.t.browser_preload(id).unwrap_or("")
+  debug_assert(rig.t.browser_isolated_bridged(id) && tab_iso.contains(agent_nonce) && tab_iso.contains(meet_nonce) && tab_iso.contains("Symbol.for(\"comma.inspect\")"), "the tab's isolated world holds agent, meeting and inspector")
+  debug_assert(tab_page == browser_page_preload(hostapi::platform()) && !tab_page.contains(agent_nonce) && !tab_page.contains(meet_nonce) && !tab_page.contains("comma.agentHost") && !tab_page.contains("comma.meeting") && !tab_page.contains("comma.inspect"), "the tab's page world holds zero privileged channels or nonces")
+  for view in [p, q] {
+    let given = rig.t.browser_preload(view).unwrap_or("")
+    debug_assert(given == browser_page_preload(hostapi::platform()) && !given.contains(agent_nonce) && !given.contains(meet_nonce), "popup page preload has zero nonces")
+    debug_assert(rig.t.browser_isolated_preload(view) is None && !rig.t.browser_isolated_bridged(view), "popup has no isolated world preload or bridge")
+  }
+  bp_done(rig)
+}
+
+// Old: told by the last frame's clock, a press long before was a moment ago in a window with nothing to draw.
+test "browser popup: P-525 the pages' clock goes on while no frame is drawn" {
+  let (rig, _, _) = bp_rig()
+  let from = browser_page_time()
+  let mut turns = 0
+  while browser_page_time() - from < 2.0 && turns < 100000000 {
+    turns += 1
+  }
+  debug_assert(browser_page_time() - from >= 2.0, "it stands still")
+  bp_done(rig)
+}
+
+// Old: the page's own word of a press was taken, so any script opened windows without end.
+test "browser popup: P-525 what a page says of itself opens nothing, its own or a frame's" {
+  let (rig, tab, id) = bp_rig()
+  for words in ["{\"commaInput\":1}", "{\"commaInput\":1,\"view\":\{id}}", "{\"commaPage\":1,\"document\":\"0123456789abcdef0123456789abcdef\"}"] {
+    for main in [true, false] {
+      rig.t.browser_page_says(id, words, main_frame=main)
+      rig.t.frame()
+      debug_assert(bp_opens(rig, id, bp_idp) is None, "opened by a word: " + words)
+    }
+  }
+  // (WebKit takes a script the app runs in the page for a person's gesture: none here)
+  debug_assert(rig.t.browser_opens_window(id, bp_idp, gesture=true) is None, "the engine's word of a gesture")
+  debug_assert(rig.now(tab).url == bp_page, "the tab stays")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 on Windows the web engine's word stands for a key it tells the host nothing of, once in five seconds" {
+  let (rig, tab, _) = bp_rig()
+  let view = match browser_view_of(tab) { Some(v) => v.view; None => panic("no view") }
+  let opens = fn(platform : Int, gesture : Bool) {
+    browser_window_asked(rig.b, tab, ui::WindowRequest::{ url: bp_idp, gesture, input_age_ms: -1.0, input_seq: 0L, name: None, w: None, h: None, x: None, y: None, from: view }, platform) is ui::WindowAnswer::Popup(_)
+  }
+  debug_assert(!opens(0, true) && !opens(3, false), "Windows alone, and a gesture alone")
+  debug_assert(opens(3, true) && !opens(3, true), "one")
+  bp_now.v = bp_now.v + 5000.0
+  debug_assert(!opens(3, true), "it may be the same yet")
+  bp_now.v = bp_now.v + 1.0
+  debug_assert(opens(3, true), "another by now")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 a popup's own windows go by its own presses, and all close with the tab" {
+  let (rig, tab, id) = bp_rig()
+  let p = bp_popup(rig, id)
+  debug_assert(bp_opens(rig, p, "https://accounts.example/consent") is None, "the tab's press is not the popup's")
+  let q = bp_popup(rig, p, url="https://accounts.example/consent")
+  debug_assert(bp_opens(rig, id, bp_idp, age=0.0) is Some(_), "nor is the popup's window the tab's")
+  rig.t.frame()
+  debug_assert(rig.t.browser_popups(p) == [q] && rig.t.browser_partition(q) == rig.t.browser_partition(id), "one under the other")
+  rig.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("page:\{tab}")))
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(rig.t.browser_partition(p) is None && rig.t.browser_partition(q) is None && rig.t.windows_framework().is_empty(), "closed with the tab")
+  debug_assert(browser_pages.is_empty(), "nothing kept of them")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 an App's address asked for as a window opens the app here, pressed or not, from a popup too" {
+  let (rig, tab, id) = bp_rig()
+  debug_assert(bp_opens(rig, id, bp_app) is None, "no window")
+  rig.t.frame()
+  debug_assert(bal_open(rig.b) == "w_1/a_1" && rig.now(tab).url == bp_page, "the app here: " + bal_open(rig.b))
+  bp_done(rig)
+  let (rig2, _, id2) = bp_rig()
+  debug_assert(bp_opens(rig2, id2, "https://app.comma.surf/#/apps/%20/a_1/run", age=5.0) is None && bal_open(rig2.b) == "", "one whose ids do not hold: no window either")
+  let p = match bp_opens(rig2, id2, bp_idp, age=6.0) { Some(p) => p; None => panic("the press was spent") }
+  rig2.t.frame()
+  debug_assert(bp_opens(rig2, p, bp_app) is None, "nor from a popup")
+  rig2.t.frame()
+  debug_assert(bal_open(rig2.b) == "w_1/a_1" && rig2.t.browser_popups(id2) == [p], "the app here: " + bal_open(rig2.b))
+  bp_done(rig2)
+}
+
+// Old: a page nobody touched, in a tab put away among them, took the person to an App, or said that one cannot be opened,
+// as often as it liked: each word of its own or window asked for did.
+test "browser popup: P-525 a page nobody touches has an App opened three times and no more, by a link, a window or its address together" {
+  let (rig, tab, id) = bp_rig()
+  let opened = fn(ask : () -> Unit) -> Bool {
+    bp_now.v = bp_now.v + 40000.0
+    rig.b.model.app_running.set(None)
+    ask()
+    rig.t.frame()
+    bal_open(rig.b) == "w_1/a_1"
+  }
+  let link = fn(age : Double) { fn() { rig.t.browser_page_says(id, bal_word(bp_app, false), input_age_ms=age) } }
+  let window = fn(age : Double) { fn() { let _ = bp_opens(rig, id, bp_app, age~) } }
+  let lands = fn() { rig.t.browser_page_says(id, bal_word(bp_app, true)) }
+  debug_assert(opened(link(-1.0)) && opened(window(-1.0)) && opened(lands), "three, of one count")
+  debug_assert(!opened(link(-1.0)) && !opened(window(-1.0)) && !opened(lands), "no more by any way")
+  // (a press from before the last is none of its own)
+  debug_assert(!opened(link(1.0e9)), "an old press")
+  debug_assert(opened(link(20.0)) && opened(window(20.0)) && opened(link(20.0)) && opened(link(20.0)) && opened(link(20.0)), "each followed by a person opens")
+  // (one whose ids do not hold: said as often, no more)
+  let bad = "https://app.comma.surf/#/apps/%20/a_1/run"
+  let says = fn() -> Bool {
+    bp_now.v = bp_now.v + 40000.0
+    rig.b.model.ui.notice.set(None)
+    rig.t.browser_page_says(id, bal_word(bad, false))
+    rig.t.frame()
+    signals::untracked(fn() { rig.b.model.ui.notice.get() }) is Some(_)
+  }
+  debug_assert(says() && says() && !says(), "said twice more after the press that opened one")
+  debug_assert(rig.now(tab).url == bp_page, "the tab where it was")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 a tab has eight popups at a time, those of its popups among them; another tab its own" {
+  let (rig, _, id) = bp_rig()
+  let first = bp_popup(rig, id)
+  let mut last = first
+  for _ in 1..<browser_popups_max {
+    last = bp_popup(rig, last)
+  }
+  debug_assert(browser_popups_max == 8 && bp_opens(rig, id, bp_idp, age=0.0, press=900L) is None && bp_opens(rig, last, bp_idp, age=0.0, press=900L) is None, "no ninth, from the tab or a popup")
+  let other = rig.open("https://shop.example/other")
+  debug_assert(bp_opens(rig, rig.view(other), bp_idp, age=0.0) is Some(_), "another tab's")
+  rig.t.browser_window_closes(last)
+  rig.t.frame()
+  rig.t.frame()
+  // (what was refused spent no press)
+  debug_assert(bp_opens(rig, id, bp_idp, age=0.0, press=900L) is Some(_), "one closed: one more")
+  bp_done(rig)
+}
+
+// Old: what a popup's page asked for before the app was given the popup was kept for good where it closed first.
+test "browser popup: P-525 nothing is kept of a popup closed before it was given to the app" {
+  let (rig, tab, id) = bp_rig()
+  let kept = bp_popup(rig, id)
+  let p = match bp_opens(rig, id, bp_idp, age=0.0) { Some(p) => p; None => panic("no popup") }
+  let _ = bp_opens(rig, p, "https://accounts.example/consent")
+  debug_assert(browser_pages.length() == 3, "the tab, a popup and this one: \{browser_pages.length()}")
+  rig.t.browser_window_fails(p, "no window")
+  rig.t.frame()
+  rig.t.frame()
+  let left : Array[Int] = []
+  for page in browser_pages {
+    debug_assert(page.tab == tab, "this tab's")
+    left.push(page.view)
+  }
+  debug_assert(left == [id, kept], "the tab and the popup left: \{left.length()}")
+  bp_done(rig)
+}
+
+// Old: a popup's words were its tab's, so another site's page could answer the agent for it.
+test "browser popup: P-525 a popup's page says nothing for its tab: not to the agent, not for a passkey; a link to an App it does" {
+  let r = ba_rig()
+  r.t.set_windows_in_process(true)
+  browser_pages.clear()
+  let (tab, vid, _) = r.opened()
+  let p = match r.t.browser_opens_window(vid, bp_idp, input_age_ms=0.0) { Some(p) => p; None => panic("no popup") }
+  r.t.frame()
+  let doc = match ba_tab_of(tab) { Some(t) => (t.doc, t.docs, t.took); None => panic("no tab") }
+  let nonce = browser_agent_nonce(tab)
+  r.t.browser_page_says(p, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"evil\",\"state\":\"start\"}")
+  r.t.browser_page_says(p, "{\"commaAgent\":1,\"nonce\":\"" + nonce + "\",\"doc\":\"" + doc.0 + "\",\"takeover\":true}")
+  r.t.frame()
+  debug_assert((match ba_tab_of(tab) { Some(t) => (t.doc, t.docs, t.took) == doc; None => false }), "the agent's tab as it was")
+  r.t.dispose()
+  let (rig, tab, id) = bp_rig()
+  let p = bp_popup(rig, id)
+  let unserved = "__commaPasskeys?.unserved(\"d-1\")"
+  let heard : Array[Int] = []
+  browser_passkey_said.push(fn(t, _, _, _) { heard.push(t) })
+  rig.t.browser_page_says(p, "{\"type\":\"document\",\"document\":\"d-1\"}")
+  rig.t.frame()
+  debug_assert(bp_scripts(rig, p, unserved) == 1, "its guard is told no phone answers it")
+  rig.t.browser_page_says(p, "{\"type\":\"request\",\"document\":\"d-1\",\"id\":1}")
+  rig.t.frame()
+  debug_assert(bp_scripts(rig, p, unserved) == 2, "as it asks, too")
+  rig.t.browser_page_says(p, "{\"type\":\"document\",\"document\":\"d-1\"}", main_frame=false)
+  rig.t.browser_page_says(p, "{\"type\":\"document\",\"document\":\"\\\");alert(1)//\"}")
+  rig.t.frame()
+  debug_assert(bp_scripts(rig, p, "__commaPasskeys") == 2 && heard.is_empty(), "neither a frame's word nor what is no id is answered, and none is the tab's")
+  rig.t.browser_page_says(id, "{\"type\":\"document\",\"document\":\"d-1\"}")
+  rig.t.frame()
+  debug_assert(bp_scripts(rig, id, "unserved") == 0, "the tab's own is")
+  let _ = browser_passkey_said.pop()
+  rig.t.browser_page_says(p, bal_word(bp_app, false))
+  rig.t.frame()
+  debug_assert(bal_open(rig.b) == "w_1/a_1" && rig.now(tab).url == bp_page, "the app here: " + bal_open(rig.b))
+  bp_done(rig)
+}
+
+test "browser popup: P-525 a popup that got to an App's address opens it and goes back, or blank where it had shown nothing" {
+  let (rig, tab, id) = bp_rig()
+  let p = bp_popup(rig, id)
+  rig.t.browser_follows(p, "https://accounts.example/done")
+  rig.t.browser_follows(p, bp_app)
+  rig.t.browser_page_says(p, bal_word(bp_app, true), main_frame=false)
+  rig.t.frame()
+  debug_assert(bal_open(rig.b) == "", "a frame's own address is not the popup's")
+  rig.t.browser_page_says(p, bal_word(bp_app, true))
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(bal_open(rig.b) == "w_1/a_1", "the app here: " + bal_open(rig.b))
+  debug_assert(bp_at(rig, p) == "https://accounts.example/done" && rig.now(tab).url == bp_page, "back, the tab as it was: " + bp_at(rig, p))
+  let q = bp_popup(rig, id, url="https://accounts.example/go")
+  // (its first page itself: nothing before it)
+  rig.t.browser_page_says(q, bal_word(bp_app, true))
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(bp_scripts(rig, q, browser_blank) == 1 && bp_scripts(rig, p, browser_blank) == 0, "blank")
+  bp_done(rig)
+}
+
+// (where web view `view` is: its history walked as the host was told it)
+fn bp_at(rig : BrowserRig, view : Int) -> String {
+  let hist : Array[String] = []
+  let mut at = -1
+  for line in rig.t.views() {
+    let mut to = ""
+    for before in ["browser \{view} go ", "site load \{view} "] {
+      if line.starts_with(before) { to = line.slice(before.length(), line.length()).to_string() }
+    }
+    if line.contains(" window \{view} ") { to = line.split(" ")[4] }
+    if to != "" {
+      while hist.length() > at + 1 {
+        let _ = hist.pop()
+      }
+      hist.push(to)
+      at += 1
+    } else if line.starts_with("control \{view} 5 ") && at > 0 {
+      at -= 1
+    }
+  }
+  if at < 0 { "" } else { hist[at] }
+}
+
+// A page, pressed once at `pressed`, that gets to a run address again by itself each time it is gone back to.
+fn bp_loops(rig : BrowserRig, view : Int, from : String, times : Int, pressed : Double) -> Int {
+  let mut app = 0
+  for _ in 0..<times {
+    bp_now.v = bp_now.v + 40000.0
+    rig.t.browser_follows(view, bp_app)
+    rig.t.browser_page_says(view, bal_word(bp_app, true), input_age_ms=bp_now.v - pressed)
+    rig.t.frame()
+    rig.t.frame()
+    if bp_at(rig, view) == from { app += 1 }
+  }
+  app
+}
+
+test "browser popup: P-525 a page that gets to an App's address again by itself is left on a blank page, a popup's and a tab's" {
+  let (rig, _, id) = bp_rig()
+  let from = "https://accounts.example/again"
+  let p = bp_popup(rig, id)
+  for view in [p, id] {
+    rig.t.browser_follows(view, from)
+    rig.t.frame()
+    let pressed = bp_now.v
+    debug_assert(bp_loops(rig, view, from, 3, pressed) == 3, "gone back from, however long each takes")
+    rig.b.model.app_running.set(None)
+    rig.t.browser_follows(view, bp_app)
+    rig.t.browser_page_says(view, bal_word(bp_app, true))
+    rig.t.frame()
+    rig.t.frame()
+    debug_assert(bal_open(rig.b) == "", "no app opened: " + bal_open(rig.b))
+    debug_assert(bp_scripts(rig, view, browser_blank) == 1 && bp_at(rig, view) == bp_app, "then blank: " + bp_at(rig, view))
+    rig.t.browser_follows(view, "about:blank")
+    // (a person's press in it: three more)
+    bp_now.v = bp_now.v + 1000.0
+    rig.t.browser_follows(view, from)
+    rig.t.browser_follows(view, bp_app)
+    rig.t.browser_page_says(view, bal_word(bp_app, true), input_age_ms=20.0)
+    rig.t.frame()
+    rig.t.frame()
+    debug_assert(bp_at(rig, view) == from && bp_loops(rig, view, from, 5, bp_now.v - 20.0) == 2, "pressed: back again, then as before")
+  }
+  bp_done(rig)
+}
+
+test "browser popup: P-525 a page nobody ever pressed in is gone back from three times and no more" {
+  let (rig, _, id) = bp_rig()
+  let from = "https://shop.example/never"
+  rig.t.browser_follows(id, from)
+  rig.t.frame()
+  // (a press yet to come: the host tells of none)
+  debug_assert(bp_loops(rig, id, from, 5, 1.0e15) == 3 && bp_scripts(rig, id, browser_blank) == 2, "blank from the fourth on")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 a press gives a page its landings back only where it came over 50 ms after the last" {
+  let (rig, _, id) = bp_rig()
+  let from = "https://shop.example/step"
+  rig.t.browser_follows(id, from)
+  rig.t.frame()
+  let lands = fn(pressed_after : Double) -> Bool {
+    let last = bp_now.v
+    bp_now.v = last + 400.0
+    rig.t.browser_follows(id, bp_app)
+    rig.t.browser_page_says(id, bal_word(bp_app, true), input_age_ms=400.0 - pressed_after)
+    rig.t.frame()
+    rig.t.frame()
+    let back = bp_at(rig, id) == from
+    rig.t.browser_follows(id, from)
+    rig.t.frame()
+    back
+  }
+  debug_assert(lands(0.0) && lands(0.0) && lands(0.0), "three")
+  // (within a step of a coarse clock the press may be the one the last landing came of)
+  debug_assert(!lands(15.625) && !lands(50.0), "no later than a step: still blank")
+  debug_assert(lands(51.0) && lands(0.0) && lands(0.0) && !lands(0.0), "later: three more")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 an address given to the tab gives its landings back; its own run address is not its popup's" {
+  let (rig, tab, id) = bp_rig()
+  let v = match browser_view_of(tab) { Some(v) => v; None => panic("no view") }
+  let _ = bp_loops(rig, id, bp_page, 5, -1.0e9)
+  debug_assert(bp_scripts(rig, id, browser_blank) == 2, "left blank: \{bp_scripts(rig, id, browser_blank)} \{bp_at(rig, id)}")
+  v.sends("https://shop.example/b")
+  rig.t.frame()
+  debug_assert(bp_loops(rig, id, "https://shop.example/b", 4, -1.0e9) == 3, "as many again")
+  let p = bp_popup(rig, id)
+  rig.t.browser_follows(p, "https://accounts.example/done")
+  v.sends(bp_app)
+  rig.t.browser_page_says(id, bal_word(bp_app, true))
+  rig.t.browser_follows(p, bp_app)
+  rig.t.browser_page_says(p, bal_word(bp_app, true))
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(bp_at(rig, id) == bp_app && bp_at(rig, p) == "https://accounts.example/done", "the tab's shown, the popup gone back: " + bp_at(rig, p))
+  bp_done(rig)
+}
+
+test "browser popup: P-525 a popup's page is given no microphone and no camera, the tab's asks as before" {
+  let (rig, _, id) = bp_rig()
+  let p = bp_popup(rig, id)
+  let ask = rig.t.browser_asks_media(p, "https://accounts.example", ["audio"])
+  rig.t.frame()
+  debug_assert(rig.t.browser_media_answers(p) == [(ask, false)] && rig.sites.waiting() == 0 && media_asks.is_empty(), "refused, nobody asked")
+  let _ = rig.t.browser_asks_media(id, "https://shop.example", ["audio"])
+  rig.t.frame()
+  debug_assert(rig.sites.waiting() == 1, "the tab's is asked of the person")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 a popup's download is saved as the tab's; closed before its end, its name is free again, another's kept" {
+  let (rig, tab, id) = bp_rig()
+  let v = match browser_view_of(tab) { Some(v) => v; None => panic("no view") }
+  let p = bp_popup(rig, id)
+  let q = bp_popup(rig, id)
+  rig.t.browser_downloads(id, "data:,own", name="own.txt")
+  rig.t.browser_downloads(p, "data:,one", name="report.txt")
+  rig.t.browser_downloads(q, "data:,two", name="other.txt")
+  rig.t.frame()
+  debug_assert(v.downloads.length() == 3 && browser_reserved.length() == 3, "each given a name: \{v.downloads.length()}")
+  rig.t.browser_window_closes(p)
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(v.downloads.length() == 2 && browser_reserved.length() == 2, "its own let go of alone: \{v.downloads.length()}")
+  bp_done(rig)
+}
+
+test "browser popup: P-525 on a host with no popups a window pressed for goes on in the tab, one unprompted nowhere" {
+  let (rig0, _, _) = bp_rig()
+  rig0.t.set_browser_popup_supported(false)
+  let tab = rig0.open("https://shop.example/b")
+  let id = rig0.view(tab)
+  let _ = bp_opens(rig0, id, "https://ads.example/")
+  rig0.t.frame()
+  debug_assert(rig0.now(tab).url == "https://shop.example/b", "unprompted: " + rig0.now(tab).url)
+  let _ = bp_opens(rig0, id, "https://shop.example/c", age=0.0)
+  rig0.t.frame()
+  rig0.t.frame()
+  debug_assert(rig0.now(tab).url == "https://shop.example/c", "in the tab: " + rig0.now(tab).url)
+  bp_done(rig0)
+}
+
+test "browser popup: P-525 the agent's click or key is a press in its tab's page alone" {
+  let r = ba_rig()
+  r.t.set_windows_in_process(true)
+  browser_pages.clear()
+  browser_page_clock.v = fn() { bp_now.v }
+  let (_, vid, ts) = r.opened()
+  debug_assert(r.t.browser_opens_window(vid, bp_idp) is None, "unprompted")
+  let _ = r.call("click", "{\"tabId\":\"" + ts + "\",\"ref\":\"@e1\"}")
+  bp_now.v = bp_now.v + 1.0
+  let p = match r.t.browser_opens_window(vid, bp_idp) { Some(p) => p; None => panic("no popup") }
+  r.t.frame()
+  debug_assert(r.t.browser_opens_window(vid, bp_idp) is None, "one click, one window")
+  let _ = r.call("click", "{\"tabId\":\"" + ts + "\",\"ref\":\"@e1\"}")
+  debug_assert(r.t.browser_opens_window(p, bp_idp) is None, "a popup's page was not clicked")
+  r.t.dispose()
+  for late in [5000.0, 5001.0] {
+    let r = ba_rig()
+    r.t.set_windows_in_process(true)
+    browser_pages.clear()
+    let (_, vid, ts) = r.opened()
+    let _ = r.call("press", "{\"tabId\":\"" + ts + "\",\"key\":\"Enter\"}")
+    bp_now.v = bp_now.v + late
+    debug_assert((r.t.browser_opens_window(vid, bp_idp) is Some(_)) == (late == 5000.0), "a key of its, \{late} ms before")
+    r.t.dispose()
+  }
+}
+
+// Old: a popup's dialog took the place of its tab's, which was dismissed unseen, and any popup closed took the one there.
+test "browser popup: P-525 eight dialogs of a tab's popups wait for the agent, the next is dismissed at once" {
+  let r = ba_rig()
+  r.t.set_windows_in_process(true)
+  browser_pages.clear()
+  let (tab, vid, _) = r.opened()
+  let p = match r.t.browser_opens_window(vid, bp_idp, input_age_ms=0.0) { Some(p) => p; None => panic("no popup") }
+  r.t.frame()
+  for k in 0..=browser_popups_max {
+    let _ = r.t.browser_asks_dialog(p, "alert", bp_idp, "\{k}")
+    r.t.frame()
+  }
+  let waiting = fn() { match ba_tab_of(tab) { Some(t) => t.waiting.length(); None => -1 } }
+  debug_assert(waiting() == 8 && r.t.browser_dialog_answers(p).is_empty(), "one in front, eight behind: \{waiting()}")
+  let ask = r.t.browser_asks_dialog(p, "confirm", bp_idp, "more")
+  r.t.frame()
+  debug_assert(waiting() == 8 && r.t.browser_dialog_answers(p) == [(ask, false, "")], "dismissed: \{waiting()}")
+  r.t.dispose()
+}
+
+// (privileged calls run exclusively in `invar-app` isolated world, never in the page world, and ask `window` not `globalThis`)
+test "browser popup: P-525 what the app runs in a page asks its own side of `window`" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let _ = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  browser_meeting_ask(tab, 1)
+  r.t.frame()
+  for s in r.t.view_scripts(vid) {
+    debug_assert(!s.contains(browser_agent_nonce(tab)) && !s.contains(browser_meeting_tab(tab).nonce) && !s.contains("comma.agentHost") && !s.contains("comma.meeting") && !s.contains("comma.inspect"), "page world never receives privileged script: " + s)
+  }
+  let mut ran = 0
+  for s in r.t.view_isolated_scripts(vid) {
+    if s.contains(browser_agent_nonce(tab)) || s.contains(browser_meeting_tab(tab).nonce) {
+      ran += 1
+      debug_assert(s.contains("window[Symbol.for(\"comma.") && s.contains("try{") && !s.contains("globalThis"), "isolated run: " + s)
+    }
+  }
+  debug_assert(ran >= 2, "both asked in isolated world: \{ran}")
+  let picks = BrowserInspections::new("pick")
+  let starts = picks.start(1, fn(_) { () })
+  debug_assert(starts.contains("window[Symbol.for(\"comma.inspect\")") && starts.contains("try{") && !starts.contains("globalThis"), "the picker's: " + starts)
+  r.t.dispose()
+}
+
+test "browser popup: P-525 a popup's dialog waits behind its tab's, and goes with that popup alone" {
+  let r = ba_rig()
+  r.t.set_windows_in_process(true)
+  browser_pages.clear()
+  browser_page_clock.v = fn() { bp_now.v }
+  let (tab, vid, ts) = r.opened()
+  let popup = fn() {
+    bp_now.v = bp_now.v + 1.0
+    match r.t.browser_opens_window(vid, bp_idp, input_age_ms=0.0) { Some(p) => p; None => panic("no popup") }
+  }
+  let p = popup()
+  let q = popup()
+  r.t.frame()
+  let front = fn() { match ba_tab_of(tab) { Some(t) => match t.dialog { Some(d) => d.message; None => "" }; None => "no tab" } }
+  let ask = fn(view : Int, words : String) {
+    let _ = r.t.browser_asks_dialog(view, "alert", bp_idp, words)
+    r.t.frame()
+  }
+  ask(p, "p")
+  ask(q, "q")
+  debug_assert(front() == "p", "the first: " + front())
+  ask(vid, "tab")
+  debug_assert(front() == "tab" && r.t.browser_dialog_answers(p).is_empty(), "the tab's in front, none dismissed: " + front())
+  let s = popup()
+  r.t.frame()
+  ask(s, "s")
+  r.t.browser_window_closes(s)
+  r.t.frame()
+  r.t.frame()
+  debug_assert(front() == "tab", "another popup's going takes none of these: " + front())
+  let _ = r.call("dialog", "{\"tabId\":\"" + ts + "\",\"action\":\"dismiss\"}")
+  debug_assert(front() == "p" && r.t.browser_dialog_answers(vid).length() == 1, "the next one's turn: " + front())
+  r.t.browser_window_closes(p)
+  r.t.frame()
+  r.t.frame()
+  debug_assert(front() == "q", "gone with its popup, the one behind it next: " + front())
+  r.t.browser_window_closes(q)
+  r.t.frame()
+  r.t.frame()
+  debug_assert(front() == "", "and gone with its own: " + front())
+  r.t.dispose()
+}
+
+// Neon P2-1: popup quota is reserved synchronously on `WindowAnswer::Popup` before `opened` fires,
+// eliminating same-frame >8 bursts and releasing accurately on `Failed`, `Unsupported`, pre-`opened` close, and tab close.
+test "browser popup: P2-1 same-frame popup burst is capped at eight before opened fires, and failed or unsupported releases its slot" {
+  let (rig, tab, id) = bp_rig()
+  let opened : Array[Int] = []
+  for k in 1..=10 {
+    match bp_opens(rig, id, bp_idp, age=0.0, press=k.to_int64()) {
+      Some(p) => opened.push(p)
+      None => ()
+    }
+  }
+  debug_assert(opened.length() == browser_popups_max, "same-frame burst capped at 8 before any frame runs: \{opened.length()}")
+  debug_assert(browser_popups_open(tab) == browser_popups_max, "all 8 slots reserved: \{browser_popups_open(tab)}")
+  // (one fails before `opened`: its reserved slot is released immediately on `closed(Failed)`)
+  rig.t.browser_window_fails(opened[0], "no window")
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(browser_popups_open(tab) == browser_popups_max - 1, "failed pre-opened popup released its slot: \{browser_popups_open(tab)}")
+  debug_assert(bp_opens(rig, id, bp_idp, age=0.0, press=99L) is Some(_), "one new popup can now take the released slot")
+  debug_assert(bp_opens(rig, id, bp_idp, age=0.0, press=100L) is None, "ninth still denied")
+  // (closing the parent tab clears all open and pending-reserved slots)
+  rig.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("page:\{tab}")))
+  rig.t.frame()
+  rig.t.frame()
+  debug_assert(browser_popups_open(tab) == 0 && browser_popup_reserved.get(tab) is None, "tab close clears all reservations")
+  // (direct Unsupported close releases its slot without ever calling opened)
+  let tab2 = rig.open("https://shop.example/u")
+  let spec = browser_popup_spec(rig.b, tab2, None, None, 0)
+  debug_assert(browser_popups_open(tab2) == 1, "reserved synchronously: \{browser_popups_open(tab2)}")
+  match spec.closed {
+    Some(f) => f(ui::PopupClosed::Unsupported)
+    None => panic("missing closed callback")
+  }
+  debug_assert(browser_popups_open(tab2) == 0 && browser_popup_reserved.get(tab2) is None, "Unsupported released reservation cleanly")
+  bp_done(rig)
+}
+
+// Fail-closed when `ui::browser_isolated_world_supported()` is false:
+// normal browsing opens cleanly without degrading Agent/Meeting/Inspector into page world, and privileged automation & popups are refused.
+test "browser popup: isolated world unsupported fails closed without degrading privileged channels into page world" {
+  let r = ba_rig()
+  r.t.set_windows_in_process(true)
+  r.t.set_browser_isolated_world_supported(false)
+  browser_pages.clear()
+  browser_popup_reserved.clear()
+  browser_page_clock.v = fn() { bp_now.v }
+  install_browser_inspect()
+  // (normal browsing still opens without isolated_preload/isolated_said)
+  let v = match browser_view_at(r.b, 77, bp_page, browser_agent_files[0]) {
+    Some(v) => v
+    None => panic("normal browsing view must still open when isolated world is unsupported")
+  }
+  let vid = v.view.id()
+  r.t.frame()
+  debug_assert(v.view.here() && v.view.page_error() == "" && !v.isolated, "normal view opened un-isolated")
+  debug_assert(r.t.browser_isolated_preload(vid) is None && !r.t.browser_isolated_bridged(vid), "no isolated preload or bridge attached")
+  let page_preload = r.t.browser_preload(vid).unwrap_or("")
+  let agent_nonce = browser_agent_nonce(77)
+  let meet_nonce = browser_meeting_tab(77).nonce
+  debug_assert(!page_preload.contains(agent_nonce) && !page_preload.contains(meet_nonce) && !page_preload.contains("comma.agentHost") && !page_preload.contains("comma.meeting") && !page_preload.contains("comma.inspect"), "never degrades privileged channels into page world")
+  // (inspector refuses fail-closed without sending any script or hanging)
+  let pick_out : Array[String] = []
+  browser_inspect_start(77, fn(res) { pick_out.push(bi_said(res)) })
+  debug_assert(pick_out.length() == 1 && pick_out[0].starts_with("unavailable "), "inspector refuses fail-closed: " + pick_out.join(","))
+  r.t.browser_page_says(vid, "{\"commaAgent\":1,\"nonce\":\"" + agent_nonce + "\",\"doc\":\"evil\",\"state\":\"start\"}")
+  r.t.browser_page_says(vid, "{\"commaMeeting\":1,\"nonce\":\"" + meet_nonce + "\",\"doc\":\"m1\",\"here\":true}")
+  r.t.frame()
+  debug_assert(ba_tab_of(77) is None && browser_meeting_tab(77).doc == "", "page world cannot feed agent or meeting")
+  // (meeting ask sends zero scripts anywhere)
+  browser_meeting_ask(77, 1)
+  r.t.frame()
+  debug_assert(r.t.view_scripts(vid).is_empty() && r.t.view_isolated_scripts(vid).is_empty(), "meeting sends no script to un-isolated tab")
+  // (popups are denied fail-closed)
+  debug_assert(r.t.browser_opens_window(vid, bp_idp, input_age_ms=0.0) is None, "popups denied fail-closed when isolated world is unsupported")
+  // (agent open-tab, list-targets, and snapshot refuse fail-closed immediately without hanging)
+  let opened = r.ok(r.call("open-tab", "{\"url\":\"" + bp_page + "\"}"), "open-tab fail-closed")
+  debug_assert(opened.get_str("error") == Some("browser_operation_failed"), "open-tab refused fail-closed")
+  let targets = r.ok(r.call("list-targets", "{}"), "list-targets fail-closed").get_array("targets").unwrap_or([json::Json::null()])
+  debug_assert(targets.is_empty(), "un-isolated tabs are not exposed to agent list-targets")
+  let snap = r.ok(r.call("snapshot", "{\"tabId\":\"77\"}"), "snapshot fail-closed")
+  debug_assert(snap.get_str("error") == Some("browser_operation_failed"), "snapshot on un-isolated tab refused fail-closed")
+  browser_close(v)
+  browser_views.clear()
+  for hook in browser_pick_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_pick_hook.clear()
+  comma_app::set_browser_inspect(None)
+  r.t.set_browser_isolated_world_supported(true)
+  r.t.dispose()
+}
+
+// P1-1 ③: host-side document invalidation on cross-origin navigation.
+// When the main frame navigates from origin A to origin B and B has not reported in through the isolated world yet,
+// host immediately invalidates A's document identity and refuses actions (e.g. `fill` text) without sending any script to B.
+test "browser popup: P1-1 cross-origin navigation invalidates agent doc on host and blocks fill before new isolated doc reports" {
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  let asked_before = r.asked(vid)
+  // (tab navigates cross-origin to B, e.g. via popup `window.opener.location`; B does not report `start`)
+  r.t.browser_follows(vid, "https://evil.example/clobber")
+  r.t.frame()
+  // (fill targeting CSS selector with secret text must fail immediately with document_changed, sending ZERO scripts to B)
+  let fill = r.ok(r.call("fill", "{\"tabId\":\"" + ts + "\",\"target\":\"#i1\",\"text\":\"S3CRET_CROSS_ORIGIN\"}"), "fill refused")
+  debug_assert(fill.get_str("error") == Some("document_changed"), "cross-origin fill refused: " + comma_protocol::encode(fill))
+  debug_assert(r.asked(vid) == asked_before, "zero isolated scripts sent to B after cross-origin navigation: \{r.asked(vid)} vs \{asked_before}")
+  for s in r.t.view_isolated_scripts(vid) {
+    debug_assert(!s.contains("S3CRET_CROSS_ORIGIN"), "fill text never sent to B: " + s)
+  }
+  // (ref from A is stale immediately too)
+  let by_ref = r.ok(r.call("click", "{\"tabId\":\"" + ts + "\",\"ref\":\"@e1\"}"), "stale ref")
+  debug_assert(by_ref.get_str("error") == Some("stale_element") && r.asked(vid) == asked_before, "stale ref refused without script")
+  // (snapshot waits without sending any script until B's isolated world reports start + ready)
+  let snap = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  r.t.frame()
+  debug_assert(r.reply(snap) is None && r.asked(vid) == asked_before, "snapshot waits for B isolated world without sending script")
+  r.doc(tab, vid, "dB", "ready")
+  r.t.frame()
+  debug_assert(r.asked(vid) == asked_before + 1, "once B reports ready, snapshot asks B: \{r.asked(vid)}")
+  let (nonce, req) = ba_req(tab)
+  r.t.browser_isolated_says(vid, ba_word(nonce, req, ba_shot_result, doc="dB"))
+  r.t.frame()
+  let got = r.ok(snap, "snapshot on B")
+  debug_assert(got.get_str("error") is None && got.get_str("snapshot") is Some(_), "snapshot on B succeeded")
+  // (same-document #hash move does NOT invalidate t.doc)
+  r.t.browser_follows(vid, "https://evil.example/clobber#section")
+  r.t.frame()
+  let after_hash = r.asked(vid)
+  let fill_same = r.call("fill", "{\"tabId\":\"" + ts + "\",\"target\":\"#i1\",\"text\":\"ok-same-doc\",\"observe\":false}")
+  r.t.frame()
+  debug_assert(r.asked(vid) == after_hash + 1, "same-document hash move keeps t.doc live")
+  let (_, req2) = ba_req(tab)
+  r.t.browser_isolated_says(vid, ba_word(nonce, req2, "{\"x\":1,\"y\":2,\"next\":3}", doc="dB"))
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.ok(fill_same, "same doc fill").get_str("error") is None, "same-doc fill completed")
+  r.t.dispose()
+}
+
+fn bp_agent_word(tab : Int, doc : String, state : String) -> String {
+  "{\"commaAgent\":1,\"nonce\":\"" + browser_agent_nonce(tab) + "\",\"doc\":\"" + doc + "\",\"state\":\"" + state + "\"}"
+}
+
+fn bp_agent_live(tab : Int, doc : String) -> Bool {
+  match ba_tab_of(tab) {
+    Some(t) => t.doc == doc && !t.doc_invalidated
+    None => false
+  }
+}
+
+fn bp_agent_click_posts(r : BaRig, tab : Int, vid : Int) -> Bool {
+  let before = r.asked(vid)
+  let flag = AtomicInt::new(0)
+  let id = r.send("click", "{\"tabId\":\"" + tab.to_string() + "\",\"target\":\"#go\",\"observe\":false}", flag)
+  r.t.frame()
+  r.t.frame()
+  let answered = r.reply(id) is Some(_)
+  let posted = r.asked(vid) > before
+  flag.store(1)
+  r.t.frame()
+  !answered && posted
+}
+
+// P1-2 regressions: Invar delivers `isolated_said` before updating `page_at()` within the same frame; same-origin
+// navigations, `pushState`/`replaceState`, and non-committing loads (downloads / 204) must never invalidate the live
+// document or stall actions, while cross-origin loads (including Windows/Linux `origin="null"`) still fail closed.
+test "browser popup: P1-2 new document speaking in the same read as commit stays live for immediate actions (same-origin, cross-origin, null origin)" {
+  for scenario in [("https://shop.example/b", None), ("https://other.example/b", None), ("https://other.example/b", Some("null"))] {
+    let (to, origin) = scenario
+    let r = ba_rig()
+    let (tab, vid, _) = r.opened()
+    r.t.browser_page(vid, loading=true)
+    r.t.frame()
+    r.t.browser_follows(vid, to)
+    r.t.browser_isolated_says(vid, bp_agent_word(tab, "d2", "start"), origin?=origin)
+    r.t.frame()
+    r.t.frame()
+    debug_assert(bp_agent_live(tab, "d2"), "new doc stays live on " + to)
+    debug_assert(bp_agent_click_posts(r, tab, vid), "immediate click posts after same-read commit on " + to)
+    r.t.dispose()
+  }
+  // (start + ready in same read while images still load: snapshot asks immediately without waiting for load end)
+  let r = ba_rig()
+  let (tab, vid, ts) = r.opened()
+  r.t.browser_page(vid, loading=true)
+  r.t.frame()
+  r.t.browser_follows(vid, "https://shop.example/b")
+  r.t.browser_isolated_says(vid, bp_agent_word(tab, "d2", "start"))
+  r.t.browser_isolated_says(vid, bp_agent_word(tab, "d2", "ready"))
+  r.t.frame()
+  r.t.frame()
+  debug_assert(bp_agent_live(tab, "d2"), "doc live while still loading")
+  let before = r.asked(vid)
+  let _ = r.call("snapshot", "{\"tabId\":\"" + ts + "\"}")
+  r.t.frame()
+  debug_assert(r.asked(vid) > before, "snapshot asked immediately while document loads")
+  r.t.dispose()
+}
+
+test "browser popup: P1-2 replaceState while loading and pushState followed by download or 204 keep document live" {
+  // (replaceState while document is still loading)
+  let r1 = ba_rig()
+  let open_id = r1.call("open-tab", "{\"url\":\"https://shop.example/a\"}")
+  let tab1 = signals::untracked(fn() { r1.b.model.ui.browser_at.get() })
+  let vid1 = ba_view(tab1).id()
+  r1.t.browser_page(vid1, loading=true)
+  r1.t.frame()
+  r1.t.browser_isolated_says(vid1, bp_agent_word(tab1, "d1", "start"))
+  r1.t.frame()
+  r1.t.browser_isolated_says(vid1, bp_agent_word(tab1, "d1", "ready"))
+  r1.t.frame()
+  r1.t.frame()
+  debug_assert(r1.ok(open_id, "open-tab").get_str("error") is None, "open-tab ready")
+  r1.t.browser_push_state(vid1, "https://shop.example/a?lang=en")
+  r1.t.frame()
+  r1.t.frame()
+  debug_assert(bp_agent_live(tab1, "d1") && bp_agent_click_posts(r1, tab1, vid1), "replaceState while loading keeps doc live")
+  r1.t.dispose()
+
+  // (pushState followed by download or 204/stop; plus cached/bfcache doc adopted whole then download)
+  for ends in ["download", "nothing"] {
+    let r = ba_rig()
+    let (tab, vid, _) = r.opened()
+    r.t.browser_push_state(vid, "https://shop.example/a/orders")
+    r.t.frame()
+    r.t.frame()
+    r.t.browser_page(vid, loading=true)
+    r.t.frame()
+    r.t.frame()
+    if ends == "download" {
+      r.t.browser_downloads(vid, "https://shop.example/files/report.pdf", name="report.pdf")
+    } else {
+      r.t.browser_page(vid, loading=false)
+    }
+    r.t.frame()
+    r.t.frame()
+    debug_assert(bp_agent_live(tab, "d1") && bp_agent_click_posts(r, tab, vid), "pushState then " + ends + " keeps doc live")
+    r.t.dispose()
+  }
+
+  let r2 = ba_rig()
+  let (tab2, vid2, _) = r2.opened()
+  r2.t.browser_follows(vid2, "https://shop.example/b")
+  r2.t.browser_isolated_says(vid2, bp_agent_word(tab2, "d2", "start"))
+  r2.t.browser_isolated_says(vid2, bp_agent_word(tab2, "d2", "ready"))
+  r2.t.frame()
+  r2.t.frame()
+  r2.t.browser_page(vid2, loading=true)
+  r2.t.frame()
+  r2.t.frame()
+  r2.t.browser_downloads(vid2, "https://shop.example/files/report.pdf", name="report.pdf")
+  r2.t.frame()
+  r2.t.frame()
+  debug_assert(bp_agent_live(tab2, "d2") && bp_agent_click_posts(r2, tab2, vid2), "cached same-read doc survives later download")
+  r2.t.dispose()
+}
+
+test "browser popup: P1-2 in-flight click and receipt snapshot survive download without false navigation or dropped abort/takeover" {
+  // (G: click in flight, download starts, caller cancels -> not failed as navigated, abort reaches page)
+  let r1 = ba_rig()
+  let (tab1, vid1, ts1) = r1.opened()
+  r1.t.browser_push_state(vid1, "https://shop.example/a/orders")
+  r1.t.frame()
+  let flag = AtomicInt::new(0)
+  let cid = r1.send("click", "{\"tabId\":\"" + ts1 + "\",\"target\":\"#far\"}", flag)
+  r1.t.frame()
+  debug_assert(r1.last_script(vid1).contains(",\"click\",") && r1.last_script(vid1).contains("\"expectDoc\":\"d1\""), "click posted")
+  r1.t.browser_page(vid1, loading=true)
+  r1.t.frame()
+  r1.t.frame()
+  debug_assert(r1.reply(cid) is None && bp_agent_live(tab1, "d1"), "in-flight click not spuriously failed during download load")
+  flag.store(1)
+  r1.t.frame()
+  r1.t.frame()
+  r1.t.browser_downloads(vid1, "https://shop.example/files/report.pdf", name="report.pdf")
+  r1.t.frame()
+  r1.t.frame()
+  let mut aborts = 0
+  for s in r1.t.view_isolated_scripts(vid1) {
+    if s.contains(",0,\"abort\",") { aborts = aborts + 1 }
+  }
+  debug_assert(aborts == 1, "canceled in-flight click tells page to abort: \{aborts}")
+  r1.t.dispose()
+
+  // (H: user takes control during download load -> click answered user_took_control and page told taken:true)
+  let r2 = ba_rig()
+  let (tab2, vid2, ts2) = r2.opened()
+  r2.t.browser_push_state(vid2, "https://shop.example/a/orders")
+  r2.t.frame()
+  let cid2 = r2.call("click", "{\"tabId\":\"" + ts2 + "\",\"target\":\"#go\"}")
+  r2.t.browser_page(vid2, loading=true)
+  r2.t.frame()
+  r2.t.frame()
+  r2.b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::TakeControl(tab2)))
+  r2.t.frame()
+  r2.t.frame()
+  let taken_ans = r2.ok(cid2, "taken click")
+  r2.t.browser_downloads(vid2, "https://shop.example/files/report.pdf", name="report.pdf")
+  r2.t.frame()
+  r2.t.frame()
+  let mut told_taken = false
+  for s in r2.t.view_isolated_scripts(vid2) {
+    if s.contains("\"taken\":true") { told_taken = true }
+  }
+  debug_assert(taken_ans.get_str("error") == Some("user_took_control") && told_taken, "take-control during download informs page")
+  r2.t.dispose()
+
+  // (N: click on file link after pushState -> receipt snapshot completes and next click runs)
+  let r3 = ba_rig()
+  let (tab3, vid3, ts3) = r3.opened()
+  r3.t.browser_push_state(vid3, "https://shop.example/a/orders")
+  r3.t.frame()
+  r3.t.frame()
+  let cid3 = r3.call("click", "{\"tabId\":\"" + ts3 + "\",\"target\":\"#export\"}")
+  r3.says(tab3, vid3, "{\"x\":10,\"y\":20,\"next\":2}")
+  let (nonce, req) = ba_req(tab3)
+  r3.t.browser_page(vid3, loading=true)
+  r3.t.frame()
+  r3.t.frame()
+  r3.t.browser_downloads(vid3, "https://shop.example/export.csv", name="export.csv")
+  r3.t.frame()
+  r3.t.browser_isolated_says(vid3, ba_word(nonce, req, ba_shot_result))
+  r3.t.frame()
+  r3.t.frame()
+  let receipt_ans = r3.ok(cid3, "click receipt after download")
+  debug_assert(receipt_ans.get_str("error") is None && receipt_ans.get_str("snapshot") is Some(_), "click receipt succeeded after download")
+  debug_assert(bp_agent_live(tab3, "d1") && bp_agent_click_posts(r3, tab3, vid3), "next click runs after download receipt")
+  r3.t.dispose()
+}
+
+test "browser popup: P1-2 cross-origin invalidation still blocks fill when host reports origin null (Windows/Linux)" {
+  let r = ba_rig()
+  let open_id = r.call("open-tab", "{\"url\":\"https://shop.example/a\"}")
+  let tab = signals::untracked(fn() { r.b.model.ui.browser_at.get() })
+  let vid = ba_view(tab).id()
+  let ts = tab.to_string()
+  r.t.frame()
+  r.t.browser_isolated_says(vid, bp_agent_word(tab, "d1", "ready"), origin="null")
+  r.t.frame()
+  r.t.frame()
+  debug_assert(r.ok(open_id, "open-tab").get_str("error") is None, "open-tab with null origin")
+  let before = r.asked(vid)
+  r.t.browser_follows(vid, "https://evil.example/clobber")
+  r.t.frame()
+  let fill = r.ok(r.call("fill", "{\"tabId\":\"" + ts + "\",\"target\":\"#i1\",\"text\":\"S3CRET_NULL_ORIGIN\"}"), "fill refused")
+  debug_assert(fill.get_str("error") == Some("document_changed") && r.asked(vid) == before, "cross-origin fill blocked under null-origin host")
+  for s in r.t.view_isolated_scripts(vid) {
+    debug_assert(!s.contains("S3CRET_NULL_ORIGIN"), "fill text never sent across origin: " + s)
+  }
+  r.t.dispose()
+}

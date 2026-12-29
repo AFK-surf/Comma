@@ -401,9 +401,7 @@ fn profile_page_body(c : view::View, f : Frame, id : String) -> Unit {
       section(pg, msg("settings_providers_manage"), fn(card : view::View) {
         row(card, msg("settings_providers_enabled"), msg("settings_providers_enabled_hint"), fn(x : view::View) {
           let _ = comma_ui::toggle_node(x, fn() { !p.disabled && !expired }, fn(on : Bool) {
-            if !expired && on && !m.profile_notice_seen() {
-              open_dialog(m, comma_app_state::SettingsDialog::EnableProfile(id, false))
-            } else if !expired {
+            if !expired {
               act_do(m, comma_app_state::SettingsCmd::ChangeProfile(id, "disabled", if on { "false" } else { "true" }))
             }
           }, fn() { msg("settings_providers_enabled") }, disabled=fn() { expired })
@@ -599,7 +597,7 @@ fn connect_page_body(c : view::View, f : Frame, e : comma_app_state::PresetRow, 
     return
   }
   if method == "subscription" {
-    connect_sign_in(c, m, name, back_label, back, title, msg("settings_providers_signin_hint"), msg("settings_providers_signin"), fn() {
+    connect_sign_in(c, m, name, back_label, back, title, msg("settings_providers_signin_hint") + " " + msg("settings_providers_enable_hint"), msg("settings_providers_signin"), fn() {
       act_do(m, comma_app_state::SettingsCmd::SignInBegin(e.subscription_source, "", ""))
     })
   } else {
@@ -705,7 +703,7 @@ fn connect_key_form(c : view::View, f : Frame, e : comma_app_state::PresetRow, n
     let code = refused.get()
     if code == "" || changed.get() { "" } else { provider_error_words(if code == "key_rejected" && e.discover { "discover_error" } else { code }, name) }
   }
-  models_head(c, back_label, back, title, description=fn() { msg("settings_providers_connect_hint") })
+  models_head(c, back_label, back, title, description=fn() { msg("settings_providers_connect_hint") + " " + msg("settings_providers_enable_hint") })
   section(c, "", fn(card : view::View) {
     if e.base_url {
       field_row(card, msg("settings_providers_base_url"), if e.discover { msg("settings_providers_endpoint_hint") } else { "" }, fn(x : view::View) {

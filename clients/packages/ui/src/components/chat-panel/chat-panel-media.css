@@ -1,4 +1,38 @@
 @layer components {
+  /* Unified frosted glass material for media overlay controls (1:1 with Pion #9442). */
+  .chat-panel-image-toolbar,
+  .chat-panel-whiteboard-entry[data-surface="image"] {
+    --chat-panel-image-glass-backdrop: blur(16px) saturate(1.5);
+    --chat-panel-image-glass-bg: rgba(255, 255, 255, 0.78);
+    --chat-panel-image-glass-bg-hover: rgba(255, 255, 255, 0.9);
+    --chat-panel-image-glass-bg-active: rgba(240, 242, 245, 0.9);
+    --chat-panel-image-glass-border: rgba(0, 0, 0, 0.09);
+    --chat-panel-image-glass-fg: #1f2329;
+    --chat-panel-image-glass-action-hover: rgba(0, 0, 0, 0.06);
+  }
+
+  :is(.dark, [data-theme="Dark mode"])
+    :is(.chat-panel-image-toolbar, .chat-panel-whiteboard-entry[data-surface="image"]) {
+    --chat-panel-image-glass-bg: rgba(22, 25, 34, 0.77);
+    --chat-panel-image-glass-bg-hover: rgba(36, 41, 54, 0.86);
+    --chat-panel-image-glass-bg-active: rgba(29, 33, 44, 0.86);
+    --chat-panel-image-glass-border: rgba(255, 255, 255, 0.14);
+    --chat-panel-image-glass-fg: #f3f4f6;
+    --chat-panel-image-glass-action-hover: rgba(255, 255, 255, 0.1);
+  }
+
+  .chat-panel-media-player[data-kind="video"],
+  .chat-panel-video-pip-actions,
+  .chat-panel-whiteboard-entry[data-surface="video"] {
+    --chat-panel-video-glass-backdrop: blur(16px) saturate(1.4);
+    --chat-panel-video-glass-bg: rgba(18, 21, 29, 0.74);
+    --chat-panel-video-glass-bg-hover: rgba(34, 39, 52, 0.85);
+    --chat-panel-video-glass-bg-active: rgba(26, 30, 41, 0.85);
+    --chat-panel-video-glass-border: rgba(255, 255, 255, 0.14);
+    --chat-panel-video-glass-fg: #f3f4f6;
+    --chat-panel-video-glass-control-hover: rgba(255, 255, 255, 0.14);
+  }
+
   .chat-panel-audio,
   .chat-panel-file {
     width: 100%;
@@ -54,16 +88,17 @@
     min-height: 40px;
     border: 0;
     border-radius: var(--radius-xl);
-    background: var(--color-markdown-sound-video-bg-player-bar);
-    backdrop-filter: blur(var(--blur-lg));
-    box-shadow: inset 0 0 0 var(--border-width-0-5)
-      var(--color-markdown-sound-video-bar-border);
-    color: var(--color-markdown-sound-video-icon-primary);
-    --chat-panel-media-control-fg: var(--color-markdown-sound-video-icon-primary);
-    --chat-panel-media-control-hover: var(--color-markdown-sound-video-bg-hover);
-    --chat-panel-media-control-hover-fg: var(--color-markdown-sound-video-bg-tracker);
-    --chat-panel-media-text-fg: var(--color-markdown-sound-video-text-primary);
-    --chat-panel-media-speed-fg: var(--color-markdown-sound-video-text-primary);
+    background: var(--chat-panel-video-glass-bg);
+    backdrop-filter: var(--chat-panel-video-glass-backdrop);
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--chat-panel-video-glass-border),
+      var(--shadow-sm);
+    color: var(--chat-panel-video-glass-fg);
+    --chat-panel-media-control-fg: var(--chat-panel-video-glass-fg);
+    --chat-panel-media-control-hover: var(--chat-panel-video-glass-control-hover);
+    --chat-panel-media-control-hover-fg: var(--chat-panel-video-glass-fg);
+    --chat-panel-media-text-fg: var(--chat-panel-video-glass-fg);
+    --chat-panel-media-speed-fg: var(--chat-panel-video-glass-fg);
     --chat-panel-media-progress-active: var(--color-markdown-sound-video-bg-tracker);
   }
 
@@ -80,6 +115,7 @@
       color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
       background-color var(--motion-duration-state-change)
         var(--motion-easing-smooth-out),
+      opacity var(--motion-duration-state-change) var(--motion-easing-smooth-out),
       scale var(--motion-duration-state-change) var(--motion-easing-smooth-out);
   }
 
@@ -119,7 +155,11 @@
   }
 
   @media (hover: hover) and (pointer: fine) {
-    :is(.chat-panel-media-player, .chat-panel-video-pip-actions)
+    :is(
+        .chat-panel-media-player,
+        .chat-panel-video-pip-actions,
+        .chat-panel-audio-pip-head
+      )
       .chat-panel-media-control:not(:disabled):not([aria-disabled="true"]):hover {
       background-color: var(--chat-panel-media-control-hover);
       color: var(--chat-panel-media-control-hover-fg);
@@ -869,11 +909,12 @@
     border-radius: var(--radius-xl);
     opacity: 0;
     pointer-events: none;
-    background: var(--color-markdown-image-bg-primary);
-    backdrop-filter: blur(var(--blur-lg));
-    box-shadow: inset 0 0 0 var(--border-width-0-5)
-      var(--color-markdown-image-bar-border);
-    color: var(--color-markdown-image-icon-primary);
+    background: var(--chat-panel-image-glass-bg);
+    backdrop-filter: var(--chat-panel-image-glass-backdrop);
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--chat-panel-image-glass-border),
+      var(--shadow-sm);
+    color: var(--chat-panel-image-glass-fg);
     transform: translate3d(0, calc(var(--spacing-xs) * -1), 0);
     transition:
       opacity var(--motion-duration-feedback-in) var(--motion-easing-surface-smooth-out),
@@ -965,7 +1006,7 @@
 
   @media (hover: hover) and (pointer: fine) {
     .chat-panel-image-action:not(:disabled):not([aria-disabled="true"]):hover {
-      background: var(--color-markdown-image-hover);
+      background: var(--chat-panel-image-glass-action-hover);
     }
   }
 
@@ -1094,34 +1135,15 @@
     display: contents;
   }
 
-  /* A playing video continues here while its own frame is out of view. Script
+  /* What plays continues here while its own player is out of view. Script
      writes the position as `translate`; entry and exit use `opacity` and
      `scale` from the corner the window is docked to. */
-  .chat-panel-video-pip {
-    --chat-panel-video-frame-ratio: clamp(
-      calc(9 / 16),
-      var(--chat-panel-video-aspect-ratio),
-      calc(21 / 9)
-    );
-    --chat-panel-video-pip-max-inline-size: var(--container-xs);
-
+  .chat-panel-pip {
     position: fixed;
     z-index: var(--z-index-picture-in-picture);
     top: 0;
     left: 0;
-    width: max(
-      calc(var(--container-xxs) - var(--spacing-4xl)),
-      min(
-        var(--chat-panel-video-pip-max-inline-size),
-        calc(
-          var(--chat-panel-video-pip-max-inline-size) * 9 / 16 *
-            var(--chat-panel-video-frame-ratio)
-        )
-      )
-    );
-    aspect-ratio: var(--chat-panel-video-frame-ratio);
     border-radius: var(--radius-xl);
-    background: var(--color-markdown-sound-video-bg-preview);
     box-shadow:
       0 0 0 var(--border-width-0-5) var(--color-border-primary),
       var(--shadow-lg);
@@ -1143,13 +1165,13 @@
     }
   }
 
-  .chat-panel-video-pip[data-dragging="true"] {
+  .chat-panel-pip[data-dragging="true"] {
     cursor: grabbing;
   }
 
   /* Moved by something other than the reader's hand (the meeting recorder
      arriving, settling, or leaving; a drop onto it): slide, don't jump. */
-  .chat-panel-video-pip[data-settling="true"] {
+  .chat-panel-pip[data-settling="true"] {
     transition:
       opacity var(--motion-duration-picture-in-picture-enter)
         var(--motion-easing-surface-smooth-out),
@@ -1158,9 +1180,62 @@
       translate var(--motion-duration-spatial-move) var(--motion-easing-spatial-move);
   }
 
-  .chat-panel-video-pip[data-leaving="true"] {
+  .chat-panel-pip[data-leaving="true"] {
     pointer-events: none;
     transition: none;
+  }
+
+  .chat-panel-video-pip {
+    --chat-panel-video-frame-ratio: clamp(
+      calc(9 / 16),
+      var(--chat-panel-video-aspect-ratio),
+      calc(21 / 9)
+    );
+    --chat-panel-video-pip-max-inline-size: var(--container-xs);
+
+    width: max(
+      calc(var(--container-xxs) - var(--spacing-4xl)),
+      min(
+        var(--chat-panel-video-pip-max-inline-size),
+        calc(
+          var(--chat-panel-video-pip-max-inline-size) * 9 / 16 *
+            var(--chat-panel-video-frame-ratio)
+        )
+      )
+    );
+    aspect-ratio: var(--chat-panel-video-frame-ratio);
+    background: var(--color-markdown-sound-video-bg-preview);
+  }
+
+  /* A sound's window is its player on the same card, its name above it. */
+  .chat-panel-audio-pip {
+    width: min(var(--container-xxs), calc(100vw - 2 * var(--spacing-md)));
+    background: var(--color-bg-popup-secondary);
+  }
+
+  .chat-panel-audio-pip-head {
+    --chat-panel-media-control-fg: var(--color-markdown-audio-control-primary);
+    --chat-panel-media-control-hover: var(--color-markdown-image-hover);
+    --chat-panel-media-control-hover-fg: var(--chat-panel-media-control-fg);
+
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-xs);
+    padding: calc(var(--spacing-md) + var(--spacing-xxs))
+      calc(var(--spacing-md) + var(--spacing-xxs)) 0 var(--spacing-xl);
+  }
+
+  .chat-panel-audio-pip-title {
+    overflow: hidden;
+    min-width: 0;
+    flex: 1;
+    margin: 0;
+    color: var(--color-markdown-text-primary);
+    font-size: var(--text-xs);
+    font-weight: var(--font-weight-medium);
+    line-height: var(--text-xs--line-height);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .chat-panel-video-pip-frame {
@@ -1171,9 +1246,9 @@
   }
 
   .chat-panel-video-pip-actions {
-    --chat-panel-media-control-fg: var(--color-markdown-sound-video-icon-primary);
-    --chat-panel-media-control-hover: var(--color-markdown-sound-video-bg-hover);
-    --chat-panel-media-control-hover-fg: var(--color-markdown-sound-video-bg-tracker);
+    --chat-panel-media-control-fg: var(--chat-panel-video-glass-fg);
+    --chat-panel-media-control-hover: var(--chat-panel-video-glass-control-hover);
+    --chat-panel-media-control-hover-fg: var(--chat-panel-video-glass-fg);
 
     position: absolute;
     z-index: 2;
@@ -1184,11 +1259,12 @@
     gap: var(--spacing-xs);
     padding: var(--spacing-xs);
     border-radius: var(--radius-lg);
-    background: var(--color-markdown-sound-video-bg-player-bar);
-    backdrop-filter: blur(var(--blur-lg));
-    box-shadow: inset 0 0 0 var(--border-width-0-5)
-      var(--color-markdown-sound-video-bar-border);
-    color: var(--color-markdown-sound-video-icon-primary);
+    background: var(--chat-panel-video-glass-bg);
+    backdrop-filter: var(--chat-panel-video-glass-backdrop);
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--chat-panel-video-glass-border),
+      var(--shadow-sm);
+    color: var(--chat-panel-video-glass-fg);
     cursor: default;
     opacity: 0;
     pointer-events: none;
@@ -1374,32 +1450,78 @@
     justify-content: flex-end;
     height: 28px;
     min-width: 28px;
-    padding: 0 6.5px;
+    padding: 0 11px 0 8px;
     border: 0;
     border-radius: 14px;
     pointer-events: auto;
     cursor: pointer;
     overflow: hidden;
-    backdrop-filter: blur(var(--blur-lg));
+    outline: none;
+    backdrop-filter: var(--chat-panel-image-glass-backdrop);
     transition:
-      padding 200ms var(--motion-easing-drawer),
       opacity 160ms var(--motion-easing-surface-smooth-out),
       background-color 160ms var(--motion-easing-surface-smooth-out);
   }
 
   .chat-panel-whiteboard-entry[data-surface="image"] {
-    background: var(--color-markdown-image-bg-primary);
+    background: var(--chat-panel-image-glass-bg);
+    backdrop-filter: var(--chat-panel-image-glass-backdrop);
     box-shadow:
-      inset 0 0 0 var(--border-width-0-5) var(--color-markdown-image-bar-border),
-      var(--shadow-xs);
-    color: var(--color-markdown-image-icon-primary);
+      inset 0 0 0 var(--border-width-0-5) var(--chat-panel-image-glass-border),
+      var(--shadow-sm);
+    color: var(--chat-panel-image-glass-fg);
   }
 
   .chat-panel-whiteboard-entry[data-surface="video"] {
-    background: var(--color-markdown-sound-video-bg-player-bar);
-    box-shadow: inset 0 0 0 var(--border-width-0-5)
-      var(--color-markdown-sound-video-bar-border);
-    color: var(--color-markdown-sound-video-icon-primary);
+    background: var(--chat-panel-video-glass-bg);
+    backdrop-filter: var(--chat-panel-video-glass-backdrop);
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--chat-panel-video-glass-border),
+      var(--shadow-sm);
+    color: var(--chat-panel-video-glass-fg);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .chat-panel-whiteboard-entry {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .chat-panel-image:hover .chat-panel-whiteboard-entry,
+    .chat-panel-image:focus-within .chat-panel-whiteboard-entry,
+    .chat-panel-video-stage:hover > .chat-panel-whiteboard-entry,
+    .chat-panel-video-stage:focus-within > .chat-panel-whiteboard-entry {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .chat-panel-whiteboard-entry[data-surface="image"]:hover {
+      background: var(--chat-panel-image-glass-bg-hover);
+    }
+
+    .chat-panel-whiteboard-entry[data-surface="video"]:hover {
+      background: var(--chat-panel-video-glass-bg-hover);
+    }
+  }
+
+  .chat-panel-whiteboard-entry[data-surface="image"]:active {
+    background: var(--chat-panel-image-glass-bg-active);
+  }
+
+  .chat-panel-whiteboard-entry[data-surface="video"]:active {
+    background: var(--chat-panel-video-glass-bg-active);
+  }
+
+  .chat-panel-whiteboard-entry:focus-visible {
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--chat-panel-image-glass-border),
+      var(--shadow-focus-gray-shadow-xs);
+  }
+
+  .chat-panel-whiteboard-entry[data-surface="video"]:focus-visible {
+    box-shadow:
+      inset 0 0 0 var(--border-width-0-5) var(--chat-panel-video-glass-border),
+      var(--shadow-focus-gray-shadow-xs);
   }
 
   .chat-panel-whiteboard-entry-icon {
@@ -1410,63 +1532,35 @@
 
   .chat-panel-whiteboard-entry-label {
     display: inline-block;
-    max-width: 0;
-    opacity: 0;
+    max-width: 112px;
+    opacity: 1;
     overflow: hidden;
     white-space: nowrap;
     font-size: 12px;
     font-weight: 500;
     line-height: 1;
-    margin-left: 0;
-    transition:
-      max-width 200ms var(--motion-easing-drawer),
-      opacity 160ms var(--motion-easing-drawer),
-      margin-left 200ms var(--motion-easing-drawer);
-  }
-
-  @media (hover: hover) and (pointer: fine) {
-    .chat-panel-whiteboard-entry:hover,
-    .chat-panel-whiteboard-entry:focus-visible {
-      padding: 0 11px 0 8px;
-    }
-
-    .chat-panel-whiteboard-entry:hover .chat-panel-whiteboard-entry-label,
-    .chat-panel-whiteboard-entry:focus-visible .chat-panel-whiteboard-entry-label {
-      max-width: 112px;
-      opacity: 1;
-      margin-left: 5px;
-    }
+    margin-left: 5px;
   }
 
   /* Narrow card (< 200px): stay 28x28 icon-only with tooltip */
-  [data-narrow-card="true"] .chat-panel-whiteboard-entry:hover,
-  [data-narrow-card="true"] .chat-panel-whiteboard-entry:focus-visible {
+  [data-narrow-card="true"] .chat-panel-whiteboard-entry {
     padding: 0 6.5px;
   }
 
-  [data-narrow-card="true"]
-    .chat-panel-whiteboard-entry:hover
-    .chat-panel-whiteboard-entry-label,
-  [data-narrow-card="true"]
-    .chat-panel-whiteboard-entry:focus-visible
-    .chat-panel-whiteboard-entry-label {
+  [data-narrow-card="true"] .chat-panel-whiteboard-entry-label {
     max-width: 0;
     opacity: 0;
     margin-left: 0;
   }
 
-  /* Video card: hide entry while actively playing and NOT hovered */
+  /* Video card (< 200px): stay 28x28 icon-only with tooltip */
   @container (max-width: 199px) {
-    .chat-panel-video-stage > .chat-panel-whiteboard-entry:hover,
-    .chat-panel-video-stage > .chat-panel-whiteboard-entry:focus-visible {
+    .chat-panel-video-stage > .chat-panel-whiteboard-entry {
       padding: 0 6.5px;
     }
 
     .chat-panel-video-stage
-      > .chat-panel-whiteboard-entry:hover
-      .chat-panel-whiteboard-entry-label,
-    .chat-panel-video-stage
-      > .chat-panel-whiteboard-entry:focus-visible
+      > .chat-panel-whiteboard-entry
       .chat-panel-whiteboard-entry-label {
       max-width: 0;
       opacity: 0;
@@ -1741,6 +1835,35 @@
       transform: translate3d(0, 0, 0);
     }
   }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .chat-panel-image-toolbar,
+    .chat-panel-whiteboard-entry[data-surface="image"] {
+      --chat-panel-image-glass-backdrop: none;
+      --chat-panel-image-glass-bg: #ffffff;
+      --chat-panel-image-glass-bg-hover: #f5f6f8;
+      --chat-panel-image-glass-bg-active: #ebedf0;
+    }
+
+    :is(.dark, [data-theme="Dark mode"])
+      :is(
+        .chat-panel-image-toolbar,
+        .chat-panel-whiteboard-entry[data-surface="image"]
+      ) {
+      --chat-panel-image-glass-bg: #161922;
+      --chat-panel-image-glass-bg-hover: #242936;
+      --chat-panel-image-glass-bg-active: #1d212c;
+    }
+
+    .chat-panel-media-player[data-kind="video"],
+    .chat-panel-video-pip-actions,
+    .chat-panel-whiteboard-entry[data-surface="video"] {
+      --chat-panel-video-glass-backdrop: none;
+      --chat-panel-video-glass-bg: #12151d;
+      --chat-panel-video-glass-bg-hover: #222734;
+      --chat-panel-video-glass-bg-active: #1a1e29;
+    }
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1792,7 +1915,7 @@
       var(--motion-easing-smooth-out) !important;
   }
 
-  .chat-panel-video-pip {
+  .chat-panel-pip {
     transition: opacity var(--motion-duration-picture-in-picture-enter)
       var(--motion-easing-smooth-out) !important;
   }

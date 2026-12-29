@@ -1,0 +1,210 @@
+// `enroll` subcommand.
+// Ported 1:1 from `AFK-surf/monoid` `station_cli/src/enroll.pion:33,107,266`
+// and Cue `systems/station/src/cli.ts:16-99`.
+
+import "base_codec"
+import "fs"
+
+pub struct EnrollResult {
+  pub workspace : String
+  pub workspace_name : String
+  pub name : String
+  pub station : String
+  pub wrote_device_instance : Bool
+}
+
+pub fn enroll_failure(lang : CliLang, plane_name : String, status : Int, text : String) -> String {
+  let err_code = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) => cli_json_str(base_codec::json_get(j, "error"), "")
+    _ => ""
+  }
+  if status == 410 || err_code == "token_expired_or_used" {
+    return tr(lang, "station.cli.enrollTokenUsed", [
+      ("plane", plane_name),
+      ("status", status.to_string()),
+      ("detail", text),
+    ])
+  }
+  if status == 405 {
+    return tr(lang, "station.cli.enrollRejected", [
+      ("plane", plane_name),
+      ("status", status.to_string()),
+      ("detail", text),
+    ])
+  }
+  plane_name + " answered " + status.to_string() + ": " + text
+}
+
+/// Redeem a one-time enroll token at `origin + plane.enroll_path`, with 401 `invalid_signature` prefix fallback.
+pub fn redeem_enroll(
+  origin : String,
+  token : String,
+  provider : Provider,
+  key : StationKey,
+  version : String,
+  lang : CliLang,
+  ports : CliPorts,
+) -> Result[base_codec::Json, String] {
+  let plane = spec_of(provider)
+  let url = origin + plane.enroll_path
+  let mut last_status = 0
+  let mut last_text = ""
+  let mut pi = 0
+  while pi < plane.enroll_prefixes.length() {
+    let prefix = plane.enroll_prefixes[pi]
+    let sig_msg = prefix + "-station-enroll-v1:" + origin + ":" + token + ":" + key.id
+    let sig = key.sign(sig_msg)?
+    let req_body = base_codec::json_stringify(base_codec::json_obj([
+      ("token", base_codec::json_str(token)),
+      ("station", base_codec::json_str(key.id)),
+      ("signature", base_codec::json_str(sig)),
+      ("version", base_codec::json_str(version)),
+    ]))
+    let req = CliHttpRequest::{
+      method: "POST",
+      url: url,
+      headers: [("content-type", "application/json")],
+      body: Some(req_body.to_bytes()),
+      timeout_ms: Some(20000L),
+      redirect: "follow",
+      max_bytes: None,
+    }
+    let resp = (ports.http)(req)?
+    last_status = resp.status
+    last_text = resp.body_text()
+    if pi == plane.enroll_prefixes.length() - 1 || resp.status != 401 {
+      break
+    }
+    let err_code = match base_codec::json_parse(last_text) {
+      base_codec::JsonParseResult::Ok(j) => cli_json_str(base_codec::json_get(j, "error"), "")
+      _ => ""
+    }
+    if err_code != "invalid_signature" {
+      return Err(enroll_failure(lang, plane.name, resp.status, last_text))
+    }
+    pi = pi + 1
+  }
+  if last_status < 200 || last_status >= 300 {
+    return Err(enroll_failure(lang, plane.name, last_status, last_text))
+  }
+  match base_codec::json_parse(last_text) {
+    base_codec::JsonParseResult::Ok(j) => Ok(j)
+    base_codec::JsonParseResult::Err(e) => Err("invalid enroll response JSON: " + e)
+  }
+}
+
+/// Enroll a station with a one-time token, writing `mesh/cloud.json` and optional `connector/instances/device.json`.
+pub fn enroll_station(
+  w : World,
+  data : String,
+  origin : String,
+  token : String,
+  provider : Provider,
+  version : String,
+  lang : CliLang,
+  ports : CliPorts,
+) -> Result[EnrollResult, String] {
+  let key = load_key(w, data, ports.random_bytes)?
+  let body = redeem_enroll(origin, token, provider, key, version, lang, ports)?
+  let state = placed_state(origin, key.id, body, provider)
+  write_cloud_state(w, data, state)?
+  let mut wrote_device = false
+  match base_codec::json_get(body, "connector") {
+    Some(conn) => match base_codec::json_get(conn, "token") {
+      Some(base_codec::Json::Str(_)) => {
+        write_device_instance(w, data, origin, conn)?
+        wrote_device = true
+      }
+      _ => ()
+    }
+    None => ()
+  }
+  Ok(EnrollResult::{
+    workspace: state.workspace,
+    workspace_name: state.workspace_name,
+    name: state.name,
+    station: key.id,
+    wrote_device_instance: wrote_device,
+  })
+}
+
+fn enroll_positionals(args : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<args.length() {
+    let a = args[i]
+    let skip_val = if i > 0 {
+      let p = args[i - 1]
+      p == "--data" || p == "--provider" || p == "--token-file" || p == "--app"
+    } else {
+      false
+    }
+    if !a.starts_with("--") && !skip_val {
+      out.push(a)
+    }
+  }
+  out
+}
+
+/// `comma-station enroll <cloud> (<token> | --token-file PATH) [--provider stillfail|comma] [--data DIR] [--app DIR] [--json]`
+pub fn run_enroll(
+  w : World,
+  data_dir : String,
+  args : Array[String],
+  env : Map[String, String],
+) -> CliResult {
+  let (clean, as_json) = strip_bool_flag(args, "--json")
+  run_enroll_with_ports(w, data_dir, clean, env, as_json, default_cli_ports(w))
+}
+
+pub fn run_enroll_with_ports(
+  w : World,
+  data_dir : String,
+  args : Array[String],
+  env : Map[String, String],
+  as_json : Bool,
+  ports : CliPorts,
+) -> CliResult {
+  let pos = enroll_positionals(args)
+  let base_idx = if pos.length() > 0 && pos[0] == "enroll" { 1 } else { 0 }
+  let raw_origin = if pos.length() > base_idx { pos[base_idx] } else { "" }
+  let has_pos_token = pos.length() > base_idx + 1
+  let token = match flag_value(args, "--token-file") {
+    Some(_) if has_pos_token => return CliResult::err(2, cli_usage() + "\n")
+    Some(path) => match fs::read_to_string(w, path) {
+      Ok(text) => text.trim()
+      Err(_) => return CliResult::err(2, "Cannot read enrollment token file.\n")
+    }
+    None => if has_pos_token { pos[base_idx + 1] } else { "" }
+  }
+  let provider_str = flag_value(args, "--provider").unwrap_or("stillfail")
+  let valid_provider = provider_str == "stillfail" || provider_str == "comma"
+  if raw_origin == "" || token == "" || !valid_provider {
+    return CliResult::err(2, cli_usage() + "\n")
+  }
+  let origin = strip_trailing_slashes(raw_origin)
+  let provider = provider_of(provider_str)
+  let version = resolve_version(w, args, ports.default_app)
+  let lang = resolve_lang(w, data_dir, env)
+  match enroll_station(w, data_dir, origin, token, provider, version, lang, ports) {
+    Ok(res) => {
+      if as_json {
+        let out = base_codec::json_stringify(base_codec::json_obj([
+          ("workspace", base_codec::json_str(res.workspace)),
+          ("workspaceName", base_codec::json_str(res.workspace_name)),
+          ("name", base_codec::json_str(res.name)),
+          ("station", base_codec::json_str(res.station)),
+        ]))
+        CliResult::ok(out + "\n")
+      } else {
+        let short_id = if res.station.length() >= 12 { res.station.slice(0, 12) } else { res.station }
+        let line = tr(lang, "station.cli.joined", [
+          ("workspace", res.workspace_name),
+          ("name", res.name),
+          ("id", short_id),
+        ])
+        CliResult::ok(line + "\n")
+      }
+    }
+    Err(e) => CliResult::err(1, "Error: " + e + "\n")
+  }
+}

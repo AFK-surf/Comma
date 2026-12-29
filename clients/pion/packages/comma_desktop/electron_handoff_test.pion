@@ -153,12 +153,185 @@ test "electron handoff: where the Electron app keeps its data and its key, and t
   }
   debug_assert(electron_user_data_dir(DesktopOs::MacOS, env, comma_protocol::CommaChannel::Staging) == "/Users/lin/Library/Application Support/@comma-staging", "macOS staging")
   debug_assert(electron_user_data_dir(DesktopOs::Windows, env, comma_protocol::CommaChannel::Prod) == "C:\\Users\\lin\\AppData\\Roaming\\@comma", "Windows prod")
-  debug_assert(electron_safe_storage(comma_protocol::CommaChannel::Staging) == ("Comma Staging Safe Storage", "Comma Staging"), "staging key")
-  debug_assert(electron_safe_storage(comma_protocol::CommaChannel::Prod) == ("Comma Safe Storage", "Comma"), "prod key")
+  debug_assert(electron_safe_storage(comma_protocol::CommaChannel::Staging) == ("Comma Staging Safe Storage", "Comma Staging Key"), "staging key")
+  debug_assert(electron_safe_storage(comma_protocol::CommaChannel::Prod) == ("Comma Safe Storage", "Comma Key"), "prod key")
+  debug_assert(electron_safe_storage(comma_protocol::CommaChannel::Dev) == ("Comma Dev Safe Storage", "Comma Dev Key"), "dev key")
   debug_assert(electron_instance_file("ws_1-0123456789ab.json") && electron_instance_file("ws_1-0123456789ab.json.status.json"), "the Electron app's")
   // (the Electron app's own names may start with `ws-` too: only files listed in its directory before it moved go)
   debug_assert(electron_instance_file("ws-team.json"), "an Electron name with ws-")
   debug_assert(!electron_instance_file("static.json") && !electron_instance_file("static.json.status.json") && !electron_instance_file(".tmp.json"), "the static connector's, and temporary files")
+}
+
+test "electron handoff: macOS safeStorage lookup tries \"<App> Key\" first, falls back to \"<App>\" only when missing, and zeros returned bytes" {
+  let staging = comma_protocol::CommaChannel::Staging
+  // 1. Primary item found: only 1 keychain query, no fallback, and returned Bytes are zeroed
+  let calls1 : Array[(String, String)] = []
+  let raw1 = "primary-pw".to_bytes()
+  let r1 = resolve_macos_safe_storage_password(staging, fn(service : String, account : String) {
+    calls1.push((service, account))
+    (0, Some(raw1))
+  })
+  debug_assert(r1 == Ok(Some("primary-pw")), "primary found")
+  debug_assert(calls1 == [("Comma Staging Safe Storage", "Comma Staging Key")], "primary found queries once")
+  for i in 0..<raw1.length() {
+    debug_assert(raw1[i] == (0).to_byte(), "primary bytes zeroed")
+  }
+
+  // 2. Primary missing (-25300) -> fallback found: 2 queries in order, fallback Bytes zeroed
+  let calls2 : Array[(String, String)] = []
+  let raw2 = "legacy-pw".to_bytes()
+  let r2 = resolve_macos_safe_storage_password(staging, fn(service : String, account : String) {
+    calls2.push((service, account))
+    if account == "Comma Staging Key" {
+      (-25300, None)
+    } else {
+      (0, Some(raw2))
+    }
+  })
+  debug_assert(r2 == Ok(Some("legacy-pw")), "fallback found")
+  debug_assert(
+    calls2 == [("Comma Staging Safe Storage", "Comma Staging Key"), ("Comma Staging Safe Storage", "Comma Staging")],
+    "fallback queries primary then legacy",
+  )
+  for i in 0..<raw2.length() {
+    debug_assert(raw2[i] == (0).to_byte(), "fallback bytes zeroed")
+  }
+
+  // 3. Both primary and fallback missing (-25300): 2 queries, Ok(None)
+  let calls3 : Array[(String, String)] = []
+  let r3 = resolve_macos_safe_storage_password(staging, fn(service : String, account : String) {
+    calls3.push((service, account))
+    (-25300, None)
+  })
+  debug_assert(r3 == Ok(None), "both missing")
+  debug_assert(
+    calls3 == [("Comma Staging Safe Storage", "Comma Staging Key"), ("Comma Staging Safe Storage", "Comma Staging")],
+    "both missing queries twice",
+  )
+
+  // 4. Primary denied (-128 / -25293 / -25308) or failed (-4 / 0+empty): only 1 query, never falls back
+  let primary_errors : Array[(Int, Option[Bytes])] = [
+    (-128, None),
+    (-25293, None),
+    (-25308, None),
+    (-4, None),
+    (0, Some(Bytes::new(0))),
+    (0, None),
+  ]
+  for pair in primary_errors {
+    let calls4 : Array[(String, String)] = []
+    let r4 = resolve_macos_safe_storage_password(staging, fn(service : String, account : String) {
+      calls4.push((service, account))
+      pair
+    })
+    debug_assert(r4 == Err("the keychain did not answer"), "primary error returns Err")
+    debug_assert(calls4 == [("Comma Staging Safe Storage", "Comma Staging Key")], "primary error never falls back")
+  }
+
+  // 5. Primary missing (-25300) and fallback denied (-128): 2 queries, Err
+  let calls5 : Array[(String, String)] = []
+  let r5 = resolve_macos_safe_storage_password(staging, fn(service : String, account : String) {
+    calls5.push((service, account))
+    if account == "Comma Staging Key" {
+      (-25300, None)
+    } else {
+      (-128, None)
+    }
+  })
+  debug_assert(r5 == Err("the keychain did not answer"), "fallback denied returns Err")
+  debug_assert(
+    calls5 == [("Comma Staging Safe Storage", "Comma Staging Key"), ("Comma Staging Safe Storage", "Comma Staging")],
+    "fallback denied queries twice",
+  )
+}
+
+test "electron handoff: electron_sealed_opener_with routes through \"<App> Key\" + fallback and caches Found/Missing/Denied per launch" (w : World) {
+  let staging = comma_protocol::CommaChannel::Staging
+  let sealed = encrypt_chromium_cbc_cookie(ENVELOPE, chromium_cookie_key("opener-pw"), "", 0)
+
+  // 1. Primary Found: opener called twice -> only 1 keychain query, both calls open ENVELOPE
+  let calls_found : Array[(String, String)] = []
+  let op_found = electron_sealed_opener_with(w, DesktopOs::MacOS, staging, "", "/", read_keychain=fn(s : String, a : String) {
+    calls_found.push((s, a))
+    (0, Some("opener-pw".to_bytes()))
+  })
+  debug_assert(op_found(sealed) == Ok(Some(ENVELOPE)), "first call opens with primary")
+  debug_assert(op_found(sealed) == Ok(Some(ENVELOPE)), "second call uses cached primary")
+  debug_assert(calls_found == [("Comma Staging Safe Storage", "Comma Staging Key")], "Found queried once")
+
+  // 2. Primary Missing -> Fallback Found: opener called twice -> 2 queries total (primary then legacy), cached on 2nd call
+  let calls_fb : Array[(String, String)] = []
+  let op_fb = electron_sealed_opener_with(w, DesktopOs::MacOS, staging, "", "/", read_keychain=fn(s : String, a : String) {
+    calls_fb.push((s, a))
+    if a == "Comma Staging Key" {
+      (-25300, None)
+    } else {
+      (0, Some("opener-pw".to_bytes()))
+    }
+  })
+  debug_assert(op_fb(sealed) == Ok(Some(ENVELOPE)), "first call opens with fallback")
+  debug_assert(op_fb(sealed) == Ok(Some(ENVELOPE)), "second call uses cached fallback")
+  debug_assert(
+    calls_fb == [("Comma Staging Safe Storage", "Comma Staging Key"), ("Comma Staging Safe Storage", "Comma Staging")],
+    "Fallback queried primary+legacy once",
+  )
+
+  // 3. Both Missing: opener called twice -> cached Ok(None), no repeat query on 2nd call
+  let calls_miss : Array[(String, String)] = []
+  let op_miss = electron_sealed_opener_with(w, DesktopOs::MacOS, staging, "", "/", read_keychain=fn(s : String, a : String) {
+    calls_miss.push((s, a))
+    (-25300, None)
+  })
+  debug_assert(op_miss(sealed) == Ok(None), "first call missing")
+  debug_assert(op_miss(sealed) == Ok(None), "second call cached missing")
+  debug_assert(
+    calls_miss == [("Comma Staging Safe Storage", "Comma Staging Key"), ("Comma Staging Safe Storage", "Comma Staging")],
+    "Missing cached across calls",
+  )
+
+  // 4. Primary Denied (-128): opener called twice -> cached Err, only 1 keychain query total, no fallback
+  let calls_denied : Array[(String, String)] = []
+  let op_denied = electron_sealed_opener_with(w, DesktopOs::MacOS, staging, "", "/", read_keychain=fn(s : String, a : String) {
+    calls_denied.push((s, a))
+    (-128, None)
+  })
+  debug_assert(op_denied(sealed) == Err("the keychain did not answer"), "first call denied")
+  debug_assert(op_denied(sealed) == Err("the keychain did not answer"), "second call cached denied")
+  debug_assert(calls_denied == [("Comma Staging Safe Storage", "Comma Staging Key")], "Denied queried once, no fallback")
+}
+
+test "electron handoff: shared opener across login handoff and legacy_core_take prompts keychain only once per launch on denial, and retries next launch" (w : World) {
+  let staging = comma_protocol::CommaChannel::Staging
+  let (pion, electron) = lct_dirs()
+  let sealed = encrypt_chromium_cbc_cookie(ENVELOPE, chromium_cookie_key("launch-pw"), "", 0)
+  debug_assert(native_write_private(electron + "/secure-session.bin", sealed), "write synthetic secure-session.bin")
+  lkt_devices(w, electron, [("d_1", false, lkt_sealed(lkt_record("d_1", "one", true)))])
+
+  // Launch 1: denied (-128). Both login handoff and legacy_core_take share one opener -> exactly 1 keychain call total.
+  let calls : Array[(String, String)] = []
+  let secrets1 = comma_net::MemorySecretStore::new() as dyn comma_net::SecretStore
+  let shared1 = electron_sealed_opener_with(w, DesktopOs::MacOS, staging, electron, "/", read_keychain=fn(s : String, a : String) {
+    calls.push((s, a))
+    (-128, None)
+  })
+  let login1 = import_electron_sign_ins(w, DesktopOs::MacOS, staging, electron, "/", secrets1, false, fn() { true }, open_sealed=Some(shared1))
+  debug_assert(login1 == "retry", "login handoff retries on denial: " + login1)
+  let _ = legacy_core_take(w, LegacyProfile::ProfileThere(electron), "/", pion, secrets1, shared1, log=fn(_ : String) { () })
+  debug_assert(calls == [("Comma Staging Safe Storage", "Comma Staging Key")], "launch 1 prompts keychain exactly once across login handoff + legacy_core_take")
+
+  // Launch 2: fresh opener retries once across login handoff + legacy_core_take (still 1 query in launch 2, 2 total).
+  let secrets2 = comma_net::MemorySecretStore::new() as dyn comma_net::SecretStore
+  let shared2 = electron_sealed_opener_with(w, DesktopOs::MacOS, staging, electron, "/", read_keychain=fn(s : String, a : String) {
+    calls.push((s, a))
+    (-128, None)
+  })
+  let login2 = import_electron_sign_ins(w, DesktopOs::MacOS, staging, electron, "/", secrets2, false, fn() { true }, open_sealed=Some(shared2))
+  debug_assert(login2 == "retry", "launch 2 login handoff retries on denial: " + login2)
+  let _ = legacy_core_take(w, LegacyProfile::ProfileThere(electron), "/", pion, secrets2, shared2, log=fn(_ : String) { () })
+  debug_assert(
+    calls == [("Comma Staging Safe Storage", "Comma Staging Key"), ("Comma Staging Safe Storage", "Comma Staging Key")],
+    "launch 2 retries once with fresh opener",
+  )
 }
 
 test "electron handoff: the window and --electron-handoff run it only for the build's own identity, channel and data" {

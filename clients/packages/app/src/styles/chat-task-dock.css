@@ -1123,6 +1123,14 @@
   visibility: hidden;
 }
 
+/* Collapse the inactive activity slot when immediately followed by a live
+   media placeholder so the card does not inherit a 68px gap. */
+.comma-chat-activity-slot[data-active="false"]:has(
+    + .comma-chat-media-generating-card
+  ) {
+  display: none;
+}
+
 /* An error is a notice card rather than a one-line participant status. Let its
    shared 44px frame (and any wrapped copy) define the slot's block size. */
 .comma-chat-activity-slot[data-state="error"] {
@@ -1670,7 +1678,7 @@
   }
 }
 
-@keyframes comma-chat-image-skeleton-in {
+@keyframes comma-chat-media-generating-in {
   from {
     opacity: 0;
   }
@@ -1679,37 +1687,78 @@
   }
 }
 
-/* Live chat image generation skeleton card (`mode: 0` normal-map + OKLCH wave).
-   Matches single-image card geometry: 320x240 (4:3), 12px radius, 0.5px hairline.
+/* An image, a video or a sound being made, in the box its medium comes in: a
+   single image's card (320x240, 12px radius), the player's first 16:9 frame
+   (.comma-chat-inline-video) or its bar (.comma-chat-inline-audio).
    Total separation from the activity bubble bottom is 20px (13px clear below the
    7px thinking-bubble tail); inside `.comma-chat-turn` we subtract the parent's
-   `--comma-chat-turn-row-gap` so the combined spacing stays exactly 20px. */
-.comma-chat-image-generating-card {
+   `--comma-chat-turn-row-gap` so the combined spacing stays exactly 20px. A video
+   and a sound stand at 16px, as under a reply's one line: what comes in takes the
+   place without a hop. */
+.comma-chat-media-generating-card {
+  --comma-chat-media-gap: var(--spacing-2xl);
+
   position: relative;
   display: block;
   width: min(320px, 100%);
-  max-width: 100%;
+  /* A reply's room (.comma-chat-message-assistant's end column and its gap):
+     in a narrow column a card is as wide as what comes in its place. */
+  max-width: calc(100% - 28px - var(--spacing-md));
   aspect-ratio: 4 / 3;
-  margin-top: var(--spacing-2xl);
+  margin-top: var(--comma-chat-media-gap);
   border: 0.5px solid rgba(17, 24, 39, 0.12);
   border-radius: var(--radius-xl);
   overflow: hidden;
   box-sizing: border-box;
-  animation: comma-chat-image-skeleton-in 220ms var(--motion-easing-smooth-out) both;
+  animation: comma-chat-media-generating-in 220ms var(--motion-easing-smooth-out) both;
 }
 
-.comma-chat-turn > .comma-chat-image-generating-card {
-  margin-top: calc(var(--spacing-2xl) - var(--comma-chat-turn-row-gap, 0px));
+.comma-chat-media-generating-card:is([data-kind="video"], [data-kind="audio"]) {
+  --comma-chat-media-gap: var(--spacing-xl);
 }
 
-:is(.dark, [data-theme="Dark mode"]) .comma-chat-image-generating-card {
+.comma-chat-media-generating-card[data-kind="video"] {
+  width: min(var(--container-sm), 100%);
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-md);
+}
+
+/* Its player draws its own box. */
+.comma-chat-media-generating-card[data-kind="audio"] {
+  width: min(var(--container-sm), 100%);
+  aspect-ratio: auto;
+  border: 0;
+  overflow: visible;
+}
+
+.comma-chat-turn > .comma-chat-media-generating-card {
+  margin-top: calc(var(--comma-chat-media-gap) - var(--comma-chat-turn-row-gap, 0px));
+}
+
+.comma-chat-activity-slot[data-active="false"] + .comma-chat-media-generating-card {
+  margin-top: calc(var(--spacing-lg) - var(--comma-chat-turn-row-gap, 0px));
+}
+
+.comma-chat-turn
+  > .comma-chat-activity-slot[data-active="false"]:first-child
+  + .comma-chat-media-generating-card {
+  margin-top: var(--spacing-lg);
+}
+
+/* Media made at once stand one under the other. */
+.comma-chat-media-generating-card + .comma-chat-media-generating-card {
+  margin-top: calc(var(--spacing-lg) - var(--comma-chat-turn-row-gap, 0px));
+}
+
+:is(.dark, [data-theme="Dark mode"]) .comma-chat-media-generating-card {
   border-color: rgba(255, 255, 255, 0.12);
 }
 
-.comma-chat-image-generating-card--fill {
+.comma-chat-media-generating-card--fill {
   position: absolute;
   inset: 0;
   width: 100%;
+  max-width: none;
   height: 100%;
   aspect-ratio: auto;
   margin-top: 0;
@@ -1719,13 +1768,11 @@
   animation: none;
 }
 
-.comma-chat-image-generating-card-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.comma-chat-image-reveal-canvas {
+/* `mediaStage` puts a canvas in it while it is in sight. Out of flow: a canvas'
+   own size is the pixels drawn for it, which must never size the column. */
+.comma-chat-media-generating-card-canvas,
+.comma-chat-media-landing-canvas,
+.comma-chat-media-canvas {
   position: absolute;
   inset: 0;
   display: block;
@@ -1735,12 +1782,19 @@
   pointer-events: none;
 }
 
+/* Over the player's controls, which come out with the video. Its stage clips it:
+   rounded twice, its corners would let the video through. */
+.comma-chat-media-landing-canvas[data-kind="video"] {
+  z-index: 5;
+  border-radius: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .comma-chat-image-generating-card {
+  .comma-chat-media-generating-card {
     animation: none;
   }
 }
 
-:root[data-comma-reduced-motion="true"] .comma-chat-image-generating-card {
+:root[data-comma-reduced-motion="true"] .comma-chat-media-generating-card {
   animation: none;
 }

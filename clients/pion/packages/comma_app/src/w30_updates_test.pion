@@ -38,11 +38,13 @@ test "w30 ui P-467: About Check for Updates keeps host-confirmed v1, clears inva
   t.click(view::Role::Button, label~)
   t.run_for(500.0)
   debug_assert(fx.length() == 2 && fx[1] == comma_app_state::Effect::CheckUpdates, "retry emits Effect::CheckUpdates")
-  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateFailed("disk full")))
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::UpdateStorageError))
   t.run_for(500.0)
   debug_assert(!ssa_node(t, view::Role::Button, label).disabled, "button re-enabled after failure")
   debug_assert(!shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.2.0")])), "stale v1 toast removed on failure")
-  debug_assert(shows(t, "Could not check for updates"), "failure toast shown")
+  debug_assert(shows(t, "Could not save the update"), "failure toast shown")
+
+  debug_assert(!shows(t, "Check your connection and try again."), "disk failure must not ask for a network retry")
 
   // Restore v1, then simulate automatic check invalidating v1 (update_asked == false): stale v1 toast dismissed
   m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::ReadyOnRestart("0.2.0")))
@@ -64,5 +66,26 @@ test "w30 ui P-467: About Check for Updates keeps host-confirmed v1, clears inva
   t.run_for(500.0)
   debug_assert(!ssa_node(t, view::Role::Button, label).disabled, "button enabled again in ReadyOnRestart(v2)")
   debug_assert(shows(t, msg("update_ready_description", args=[("productName", "Comma"), ("version", "0.3.0")])), "v2 ready toast shown")
+  t.dispose()
+}
+
+test "an untrusted update is silent in the background and reports a failed manual check" {
+  let m = comma_app_state::AppModel::new(update=comma_app_state::UpdateView::UpdateIdle, tasks=[])
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::About))
+  let t = page(m)
+  t.run_for(500.0)
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Checking))
+  t.run_for(500.0)
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Untrusted))
+  t.run_for(500.0)
+  debug_assert(!shows(t, "Could not check for updates"), "background verification failure stays silent")
+  t.click(view::Role::Button, label=msg("settings_about_check_updates"))
+  t.run_for(500.0)
+  debug_assert(shows(t, "Checking for updates…"), "manual check shows progress")
+  m.act(comma_app_state::AppAction::UpdateState(comma_app_state::UpdateView::Untrusted))
+  t.run_for(500.0)
+  debug_assert(!shows(t, "Checking for updates…"), "manual check toast dismissed")
+  debug_assert(shows(t, "Could not check for updates"), "manual verification failure has feedback")
+  debug_assert(!shows(t, "Check your connection and try again.") && !shows(t, msg("update_ready_title")), "no network advice or download offer for an untrusted update")
   t.dispose()
 }

@@ -432,20 +432,43 @@ defmodule AlertRouter.Catalog do
       team: "comma",
       service: "platform_model",
       family: "availability",
-      summary: "平台模型账户余额不足",
-      impact: "平台 DeepSeek 账户余额低于阈值，很快会用完；用完后用平台模型的成员都会停下。",
-      firing_latest: "平台 DeepSeek key 中最低的余额持续 10 分钟低于阈值。",
+      summary: "平台账户余额不足",
+      impact: "平台出钱的账户（DeepSeek、Kimi、OpenRouter 模型账户或 Twilio）余额低于阈值，很快会用完；用完后对应功能对所有成员停下。",
+      firing_latest: "某个供应商的平台账户中最低的余额持续 10 分钟低于阈值。",
       evidence_values: %{
-        "threshold" => "< 1,000 元，或 < 140 美元",
+        "threshold" => "模型账户 < 1,000 元或 < 140 美元；Twilio < 20 美元",
         "duration" => "10 分钟",
-        "sample_count" => "每 5 分钟读一次余额，取各 key 中最低的"
+        "sample_count" => "每 5 分钟读一次余额，按 provider、币种取各 key 中最低的"
       },
       first_checks: [
-        "在 Metrics Explorer 按 kind（币种）看 salix_llm_platform_account_balance",
-        "到 DeepSeek 开放平台给平台账户充值",
+        "在 Metrics Explorer 按 provider、kind（币种）看 salix_llm_platform_account_balance",
+        "到该供应商控制台给平台账户充值（DeepSeek、Kimi 开放平台、OpenRouter Credits、Twilio Billing）",
         "充值后 5 分钟内余额 gauge 回到阈值以上"
       ],
       runbook: @github_runbook
+    },
+    ["gcp_monitoring", "comma_alerting", "platform_service_account_failed"] => %{
+      source: "gcp_monitoring",
+      source_accounts: [:staging, :production],
+      environments: ~w(staging production),
+      priority: "P1",
+      team: "comma",
+      service: "salix_agent",
+      family: "availability",
+      summary: "平台外部服务账户被拒（欠费或 key 失效）",
+      impact: "平台出钱的外部服务（Exa 搜索、转写、Decide、媒体生成、语音、Twilio、Postmark）拒绝调用：对应功能对所有成员停下，只有运维能修。",
+      firing_latest: "平台外部服务以额度用完或 key 被拒拒绝了一次调用。",
+      evidence_values: %{
+        "threshold" => ">= 1 次 platform_service_account_failed",
+        "duration" => "达到事件门槛",
+        "sample_count" => "按 service、reason 分开；限流和供应商故障不计入"
+      },
+      first_checks: [
+        "在 Logs 里按 platform_service_account_failed 看 service、reason、http_status",
+        "quota_exhausted：到该服务控制台充值（Exa 为 dashboard.exa.ai → Billing）",
+        "credentials_rejected：确认平台配置里的 key 未被吊销或轮换"
+      ],
+      runbook: @salix_agent_runtime_runbook
     },
     ["gcp_monitoring", "comma_alerting", "recording_asr_failed"] => %{
       source: "gcp_monitoring",

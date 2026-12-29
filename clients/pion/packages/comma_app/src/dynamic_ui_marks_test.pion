@@ -3,6 +3,7 @@
 import "comma_app_state"
 import "comma_icons"
 import "json"
+import "pixels"
 import "signals"
 import "ui"
 import "view"
@@ -133,5 +134,58 @@ test "declarative UI keeps the tab turned to as a new version puts other tabs be
   now.set(du_live_view(tabs("New") + "," + tabs("Main")))
   t.draw()
   debug_assert(ux_word_rect(t, "Main panel B") is Some(_) && ux_word_rect(t, "New panel A") is Some(_), "each its own")
+  t.dispose()
+}
+
+test "declarative UI validates public https App Logo URLs, renders them left of tile title, and keeps laid == 0 across load/fallback" {
+  let good = "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/aa/bb/cc/AppIcon.png"
+  debug_assert(duv_is_https_icon_url(Some(good)), "public https URL accepted")
+  for bad in [
+    "http://example.com/icon.png",
+    "https://localhost/icon.png",
+    "https://localhost./icon.png",
+    "https://foo.local./icon.png",
+    "https://example.com./icon.png",
+    "https://127.0.0.1/icon.png",
+    "https://127.1/icon.png",
+    "https://0177.0.0.1/icon.png",
+    "https://0x7f.0.0.1/icon.png",
+    "https://192.168.1.5/icon.png",
+    "https://user:pass@example.com/icon.png",
+    "https://example.com/icon with space.png",
+    "https://example.com\\@127.0.0.1/icon.png",
+  ] {
+    debug_assert(!duv_is_https_icon_url(Some(bad)), "rejected bad url: \{bad}")
+  }
+  let m = comma_app_state::AppModel::new()
+  let payload = dm_view("", "{\"type\":\"metric\",\"value\":\"42\"}", more="\"title\":\"App Store\",\"icon\":\"" + good + "\",")
+  let t = du_tile(m, payload, ViewSize::Regular, 220.0, 180.0)
+  let title_rect = match ux_word_rect(t, "APP STORE") {
+    Some(r) => r
+    None => match ux_word_rect(t, "App Store") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  }
+  debug_assert(title_rect.0 > 24.0, "title shifted right to leave room for left logo: \{title_rect.0}")
+  // Transitioning media to MediaHere (valid 2x2 PNG) or MediaRefused keeps title rect identical (zero layout shift).
+  let key = web_picture_key(good)
+  let png_2x2 = pixels::png(2, 2, FixedArray::make(16, b'\xFF'))
+  t.draw()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(png_2x2, "image/png")))))
+  t.draw()
+  let logo = t.get(view::Role::Image, label="widget-logo:" + good).rect
+  let title_after = match ux_word_rect(t, "APP STORE") {
+    Some(r) => r
+    None => match ux_word_rect(t, "App Store") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  }
+  debug_assert(logo.0 + logo.2 <= title_after.0 + 1.0, "logo stands to the left of tile title: logo=\{logo.0}+\{logo.2} title=\{title_after.0}")
+  debug_assert(logo.0 + logo.2 < 220.0 - 36.0, "logo stays clear of top-right 36x36 hover menu zone")
+  debug_assert((title_after.0 - title_rect.0).abs() <= 0.5 && (title_after.1 - title_rect.1).abs() <= 0.5, "no layout shift when logo loads")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaRefused("network")))))
+  t.draw()
+  let title_fallback = match ux_word_rect(t, "APP STORE") {
+    Some(r) => r
+    None => match ux_word_rect(t, "App Store") { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+  }
+  debug_assert(t.query(view::Role::Image, label="widget-logo:" + good) is None, "fallback replaces broken image")
+  debug_assert((title_fallback.0 - title_rect.0).abs() <= 0.5 && (title_fallback.1 - title_rect.1).abs() <= 0.5, "no layout shift on fallback")
   t.dispose()
 }

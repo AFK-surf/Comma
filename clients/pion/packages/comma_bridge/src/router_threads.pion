@@ -572,7 +572,39 @@ fn Bridge::rt_pane_of(self : Bridge, root : String) -> comma_app_state::ThreadPa
   let streaming = match v.assistant_draft {
     Some(d) => {
       let clean = comma_protocol::strip_comma_protocol_markers(d.text)
-      if clean != "" { Some(comma_app_state::Message::{ id: "draft:" + d.draft_id, from: "Comma", at_ms: 0L, parts: [comma_app_state::Part::Markdown(clean)] }) } else { None }
+      let parts : Array[comma_app_state::Part] = []
+      match d.ui_json {
+        Some(raw_ui) if raw_ui != "null" => {
+          let push_ui = fn(idx : Int, j : json::Json) {
+            let valid_ui = j.get_str("format") == Some("cir/1") || !(j.get("view") is None)
+            if !valid_ui { return }
+            match json::stringify(j) {
+              Ok(s) => {
+                parts.push(comma_app_state::Part::Card(comma_app_state::Card::UiWidget(comma_app_state::UiWidget::{
+                  id: "draft-ui:" + d.draft_id + ":" + idx.to_string(),
+                  message_id: "draft:" + d.draft_id,
+                  thread: l.conv,
+                  title: j.get_str("title").unwrap_or(""),
+                  summary: j.get_str("summary").unwrap_or(""),
+                  content_id: "",
+                  state_key: "",
+                  payload_json: s,
+                  origin_task_id: "",
+                })))
+              }
+              Err(_) => ()
+            }
+          }
+          match json::parse(raw_ui) {
+            Ok(json::Json::Array(xs)) => { for i, x in xs { push_ui(i, x) } }
+            Ok(obj) if obj is json::Json::Object(_) => push_ui(0, obj)
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+      if clean != "" { parts.push(comma_app_state::Part::Markdown(clean)) }
+      if parts.length() > 0 { Some(comma_app_state::Message::{ id: "draft:" + d.draft_id, from: "Comma", at_ms: 0L, parts }) } else { None }
     }
     None => None
   }

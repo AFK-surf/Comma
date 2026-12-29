@@ -28,6 +28,8 @@ import {
 } from "react";
 import { CommaUiThemeProvider, type CommaUiThemeName } from "./commaUiTheme";
 import { useCommaClientSettings } from "./commaClientSettings";
+import { useHomeSpacesShown } from "./homeSpacesFlag";
+import { useWornSpaceTheme } from "./home/spaces/spaceWorn";
 
 export type CommaThemePreference =
   | "default"
@@ -290,23 +292,40 @@ export function CommaAppearanceProvider({
   const preferences = clientSettings.settings.appearance;
   const [systemTheme, setSystemTheme] = useState(systemThemeName);
   const systemReducedMotion = useSystemReducedMotion();
+  const homeSpacesShown = useHomeSpacesShown();
+  const wornSpaceTheme = useWornSpaceTheme();
+  const spaceThemeActive = homeSpacesShown && !colorScheme;
   const themePreference: CommaThemePreference = colorScheme
     ? colorScheme === "dark"
       ? "dark"
       : "default"
-    : preferences.theme;
-  const resolvedTheme = resolveThemeName(
-    themePreference,
-    systemTheme,
-    preferences.customScheme
-  );
-  const resolvedCommaThemeSeed = resolveCommaThemeSeed(
-    themePreference,
-    systemTheme,
-    preferences.customHue,
-    preferences.customChroma,
-    preferences.customLightness
-  );
+    : spaceThemeActive
+      ? wornSpaceTheme.mode === "dark"
+        ? "dark"
+        : wornSpaceTheme.mode === "light"
+          ? "light"
+          : systemTheme === "Dark mode"
+            ? "dark"
+            : "default"
+      : preferences.theme;
+  const resolvedTheme = spaceThemeActive
+    ? wornSpaceTheme.mode === "dark"
+      ? "Dark mode"
+      : wornSpaceTheme.mode === "light"
+        ? "Light mode"
+        : systemTheme
+    : resolveThemeName(themePreference, systemTheme, preferences.customScheme);
+  const resolvedCommaThemeSeed = spaceThemeActive
+    ? resolvedTheme === "Dark mode"
+      ? darkSeed
+      : lightSeed
+    : resolveCommaThemeSeed(
+        themePreference,
+        systemTheme,
+        preferences.customHue,
+        preferences.customChroma,
+        preferences.customLightness
+      );
   const reducedMotionEnabled = preferences.reducedMotion || systemReducedMotion;
 
   const updatePreferences = useCallback(

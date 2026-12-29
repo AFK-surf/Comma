@@ -50,6 +50,13 @@ pub struct EarlierMeeting {
   mut told : String
 }
 
+// An explicit user discard waiting for its durable journal commit before confirming completion to the UI.
+struct PendingMeetingDiscard {
+  account : String
+  key : String
+  path : String
+}
+
 ///|
 /// The host's side of the pages' asks: what it waits on.
 pub struct MoreHost {
@@ -86,6 +93,12 @@ pub struct MoreHost {
   mut starting : Bool
   mut detached : Option[(String, String)]
   mut stopping : Bool
+  mut discarding : Option[PendingMeetingDiscard]
+  mut failed_discard : Option[PendingMeetingDiscard]
+  // Process-local explicit discard tombstones keyed by `account + "\u0000" + path`, kept across
+  // session transitions so late `SavedInterrupted` / inspect / save callbacks never resurrect or
+  // export an explicitly discarded capture into Drive.
+  discarded_captures : Map[String, Bool]
   mut meeting_session : Int
   mut meeting_key : String
   mut meeting_seq : Int
@@ -207,6 +220,9 @@ pub fn MoreHost::new(bridge : comma_bridge::Bridge, desk? : DeskHost, audio? : A
     starting: false,
     detached: None,
     stopping: false,
+    discarding: None,
+    failed_discard: None,
+    discarded_captures: Map::new(),
     meeting_session: -1,
     meeting_key: "",
     meeting_seq: 0,
@@ -528,6 +544,10 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::DiscardMeeting => {
       if self.stopping { return }
       if self.meeting {
+        let key = self.meeting_key
+        let account = self.pending_account
+        let path = match self.audio { Some(a) => a.active_path; None => "" }
+        let was_starting = self.starting
         match self.audio {
           Some(a) =>
             if self.starting {
@@ -536,9 +556,44 @@ pub fn MoreHost::effect(self : MoreHost, c : comma_app_state::MoreCmd) -> Unit {
             } else { a.cancel() }
           None => ()
         }
-        if self.meeting_key != "" {
-          self.lane(comma_core::MeetingCmd::Change(self.meeting_key, "discard", ""))
+        self.meeting = false
+        self.stopping = false
+        self.meeting_session = -1
+        self.saving = MeetingSave::NotSaving
+        self.told_status = ""
+        self.discarding = Some(PendingMeetingDiscard::{ account, key, path })
+        self.failed_discard = None
+        if account != "" && path != "" {
+          self.mark_capture_discarded(account, path)
         }
+        if was_starting && path != "" && self.bridge.ports.core.meeting_occurrence(key) == "" {
+          self.lane(comma_core::MeetingCmd::Cancelled(account, path))
+        } else if key != "" {
+          self.lane(comma_core::MeetingCmd::Change(key, "discard", ""))
+        }
+        self.settle_discard()
+        return
+      }
+      if self.discarding.is_some() {
+        self.settle_discard()
+        return
+      }
+      match self.failed_discard {
+        Some(d) if d.account == self.pending_account => {
+          self.failed_discard = None
+          self.discarding = Some(d)
+          if d.account != "" && d.path != "" {
+            self.mark_capture_discarded(d.account, d.path)
+          }
+          if d.key != "" && self.bridge.ports.core.meeting_occurrence(d.key) != "" {
+            self.lane(comma_core::MeetingCmd::Change(d.key, "discard", ""))
+          } else if d.path != "" {
+            self.lane(comma_core::MeetingCmd::Cancelled(d.account, d.path))
+          }
+          self.settle_discard()
+          return
+        }
+        _ => self.failed_discard = None
       }
       self.meeting = false
       self.stopping = false
@@ -684,6 +739,7 @@ fn MoreHost::start_recording_for(self : MoreHost, detected_key : String, detecte
         let day = if saved_day != "" { saved_day } else { comma_protocol::meeting_archive_date(now, offset) }
         self.follow_earlier()
         if a.prepare(false, "recording/" + day) {
+          self.failed_discard = None
           self.starting = true
           self.meeting = true
           self.stopping = false
@@ -752,22 +808,117 @@ fn MoreHost::recording_warning(self : MoreHost, why : String) -> Unit {
     actions=[("settings_meeting_recovery_open_folder", comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenRecordingsFolder)))])
 }
 
+fn MoreHost::is_capture_discarded(self : MoreHost, account : String, path : String) -> Bool {
+  if account == "" || path == "" {
+    return false
+  }
+  if self.bridge.ports.core.meeting_path_blocked_from_recovery(account, path) {
+    return true
+  }
+  if self.discarded_captures.contains(account + "\u{0}" + path) {
+    return true
+  }
+  match self.discarding {
+    Some(d) if d.account == account && d.path == path => return true
+    _ => ()
+  }
+  match self.failed_discard {
+    Some(d) if d.account == account && d.path == path => return true
+    _ => ()
+  }
+  false
+}
+
+fn MoreHost::mark_capture_discarded(self : MoreHost, account : String, path : String) -> Unit {
+  if account == "" || path == "" {
+    return
+  }
+  self.discarded_captures.set(account + "\u{0}" + path, true)
+  self.read_errors.remove(path)
+  for tag in self.inspections.keys() {
+    if self.inspections.get(tag) is Some((_, pending, _)) && pending == path {
+      self.inspections.remove(tag)
+    }
+  }
+  let keep_unasked : Array[(String, String, Int64, Int64, Int, Int, Bool)] = []
+  for u in self.unasked {
+    if u.1 != path { keep_unasked.push(u) }
+  }
+  self.unasked = keep_unasked
+  let keep_saving : Array[RecordingKept] = []
+  for k in self.keeping {
+    if !(k.account == account && k.wav == path) {
+      keep_saving.push(k)
+    }
+  }
+  self.keeping = keep_saving
+}
+
+fn MoreHost::settle_discard(self : MoreHost) -> Unit {
+  let d = match self.discarding {
+    Some(d) => d
+    None => return
+  }
+  if d.account != self.pending_account || self.session_gen() < 0 {
+    self.discarding = None
+    return
+  }
+  match self.bridge.ports.core.meeting_discard_ready(d.account, d.key, d.path) {
+    Ok(true) => {
+      self.discarding = None
+      if self.meeting_key == d.key {
+        self.meeting_key = ""
+      }
+      self.policy.mark_stopped()
+      if signals::untracked(fn() { self.bridge.model.more.meeting.get() }) != comma_app_state::MeetingRecorder::NotRecording {
+        self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Unqueued))
+      }
+    }
+    Ok(false) => {
+      if signals::untracked(fn() { self.bridge.model.more.meeting.get() }) == comma_app_state::MeetingRecorder::NotRecording {
+        self.bridge.model.more.meeting.set(comma_app_state::MeetingRecorder::Uploading(0L))
+      }
+      self.follow_meeting()
+    }
+    Err(why) => {
+      self.discarding = None
+      self.failed_discard = Some(d)
+      if self.meeting_key == d.key {
+        self.meeting_key = ""
+      }
+      self.policy.mark_stopped()
+      self.bridge.model.more.meeting.set(comma_app_state::MeetingRecorder::UploadFailed(why, 0L))
+      self.recording_warning(why)
+    }
+  }
+}
+
 fn MoreHost::detach_meeting(self : MoreHost) -> Unit {
-  if !self.meeting && !self.stopping { return }
+  if !self.meeting && !self.stopping && self.discarding.is_none() {
+    self.failed_discard = None
+    return
+  }
+  let pending_discard = self.discarding
+  self.discarding = None
+  self.failed_discard = None
   self.meeting = false
   self.stopping = false
   self.meeting_session = -1
   match self.audio {
     Some(a) => {
-      let path = a.active_path
+      let path = if a.active_path != "" { a.active_path } else { match pending_discard { Some(d) => d.path; None => "" } }
       if self.starting {
         self.starting = false
         a.release_start()
         (self.bridge.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Cancelled(self.pending_account, path)))
       } else if path != "" {
-        self.detached = Some((self.pending_account, path))
-        a.detached = true
-        a.cancel()
+        if signals::untracked(fn() { a.phase.get() }) != RecPhase::RecIdle {
+          self.detached = Some((self.pending_account, path))
+          a.detached = true
+          a.cancel()
+        } else if pending_discard.is_some() {
+          (self.bridge.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Cancelled(self.pending_account, path)))
+        }
       }
     }
     None => ()
@@ -780,7 +931,8 @@ fn MoreHost::recording_idle(self : MoreHost, a : AudioHost) -> Unit {
     self.detached = None
     a.detached = false
     if a.last_said == "cancelled" || a.last_said == "no audio" || a.last_said == "denied" ||
-      a.last_said == "unavailable" || a.last_said.starts_with("failed:") {
+      a.last_said == "unavailable" || a.last_said.starts_with("failed:") ||
+      self.is_capture_discarded(account, path) {
       self.lane(comma_core::MeetingCmd::Cancelled(account, path))
     } else if account == self.pending_account && account != "" {
       // A rapid sign-in skipped the active path. Inspect just this file once the handle is closed.
@@ -839,7 +991,7 @@ fn MoreHost::follow(self : MoreHost) -> Unit {
 /// Whether the host looks each frame (a picture, a reveal, a stopped meeting's file); a meeting under way does not count,
 /// nor its Task's sync: the lane's answers wake the window themselves and `Shell::follow_meetings` reads them then.
 pub fn MoreHost::waits(self : MoreHost) -> Bool {
-  self.grab_for != None || self.reveals.length() > 0 || self.opens.length() > 0 || self.stopping
+  self.grab_for != None || self.reveals.length() > 0 || self.opens.length() > 0 || self.stopping || self.discarding.is_some()
 }
 
 ///|
@@ -1090,6 +1242,23 @@ pub fn MoreHost::sync_lane(self : MoreHost) -> Unit {
   let core = self.bridge.ports.core
   self.hook_utility()
   if self.starting { self.launch_capture() }
+  if self.discarding.is_some() { self.settle_discard() }
+  match self.failed_discard {
+    Some(d) =>
+      if d.account != self.pending_account || self.session_gen() < 0 {
+        self.failed_discard = None
+      } else if core.meeting_discard_ready(d.account, d.key, d.path) == Ok(true) {
+        self.failed_discard = None
+        if !self.meeting && !self.starting && !self.stopping {
+          match signals::untracked(fn() { self.bridge.model.more.meeting.get() }) {
+            comma_app_state::MeetingRecorder::UploadFailed(_, _) =>
+              self.act(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Unqueued))
+            _ => ()
+          }
+        }
+      }
+    None => ()
+  }
   // (the outputs an archive job read: written next to the recording, each once)
   self.remove_spent()
   for wr in core.meeting_take_writes() {
@@ -1478,6 +1647,10 @@ fn MoreHost::read_failed(self : MoreHost, key : String, path : String) -> Unit {
 }
 
 fn MoreHost::inspected(self : MoreHost, key : String, path : String, files : ImmArray[(String, WavInspect)]) -> Unit {
+  if self.is_capture_discarded(self.pending_account, path) {
+    self.read_errors.remove(path)
+    return
+  }
   let mut outcome = WavInspect::ReadFailed("missing_reply")
   for f in files.to_array() { if f.0 == path { outcome = f.1; break } }
   self.read_errors.remove(path)
@@ -1543,7 +1716,7 @@ pub fn MoreHost::recover_meetings(self : MoreHost) -> Unit {
       self.recover_inspecting = false
       for kp in self.bridge.ports.core.meeting_interrupted() {
         if kp.1 != a.active_path && !(kp.0 == self.meeting_key && (self.meeting || self.saving == MeetingSave::Inspecting)) &&
-          !self.keeps(kp.1) { self.recover_paths.push(kp.1) }
+          !self.keeps(kp.1) && !self.is_capture_discarded(self.pending_account, kp.1) { self.recover_paths.push(kp.1) }
       }
       self.recover_until = (self.mono_ms)() + MEETING_INSPECT_MS
       ui::wake_after(MEETING_INSPECT_MS.to_double())
@@ -1724,6 +1897,7 @@ fn MoreHost::sync_earlier(self : MoreHost) -> Unit {
 /// A recording on its way to the file it is kept as: what the lane is told of it then.
 pub struct RecordingKept {
   id : Int
+  account : String
   key : String
   wav : String
   recover : Bool
@@ -1766,6 +1940,10 @@ fn MoreHost::keeps(self : MoreHost, wav : String) -> Bool {
 
 // The recording `wav` (of the meeting `key`; `recover`: one a crash left) kept as its file, then told to the lane.
 fn MoreHost::keep_recording(self : MoreHost, key : String, wav : String, recover : Bool, size : Int64, ms : Int64, ch : Int, rate : Int, smart : Bool) -> Unit {
+  let account = self.pending_account
+  if self.is_capture_discarded(account, wav) {
+    return
+  }
   // (asked again while it is under way: one file, one Task)
   if self.keeps(wav) {
     return
@@ -1780,10 +1958,15 @@ fn MoreHost::keep_recording(self : MoreHost, key : String, wav : String, recover
   match keep {
     Some(keep) => {
       self.keep_seq = self.keep_seq + 1
-      self.keeping.push(RecordingKept::{ id: self.keep_seq, key: keep.key, wav, recover, size, ms, ch, rate, smart, keep, space: "", until: -1L, asked: false })
+      self.keeping.push(RecordingKept::{ id: self.keep_seq, account, key: keep.key, wav, recover, size, ms, ch, rate, smart, keep, space: "", until: -1L, asked: false })
       self.look_keeping(-1L)
     }
-    None => self.finalize_kept(key, wav, recover, wav, base_name(wav), size, ms, ch, rate, smart, "")
+    None =>
+      if self.saver is None {
+        self.finalize_kept(key, wav, recover, wav, base_name(wav), size, ms, ch, rate, smart, "")
+      } else if !self.is_capture_discarded(account, wav) {
+        self.finalize_kept(key, wav, recover, wav, base_name(wav), size, ms, ch, rate, smart, "")
+      }
   }
 }
 
@@ -1797,6 +1980,13 @@ pub fn MoreHost::look_keeping(self : MoreHost, now_ms : Int64) -> Unit {
   }
   for k in self.keeping.copy() {
     if k.asked {
+      continue
+    }
+    // Re-verify account, explicit discard status, and task ownership before starting save/encode.
+    if k.account != self.pending_account || self.session_gen() < 0 ||
+      self.is_capture_discarded(k.account, k.wav) ||
+      self.bridge.ports.core.meeting_keep_as(k.key, k.wav) is None {
+      let _ = self.kept_as(k.id)
       continue
     }
     // (its workspace may have been listed since)
@@ -1857,6 +2047,16 @@ fn MoreHost::kept(self : MoreHost, ev : MeetingSaveEv) -> Unit {
     MeetingSaveEv::Kept(id, path, name, size, why) =>
       match self.kept_as(id) {
         Some(k) => {
+          // Re-verify account, explicit discard status, and task ownership BEFORE notifying Drive
+          // (`d.took`) or submitting `Recover`/`Finalize`; reclaim any stale encoded M4A immediately.
+          if k.account != self.pending_account || self.session_gen() < 0 ||
+            self.is_capture_discarded(k.account, k.wav) ||
+            self.bridge.ports.core.meeting_keep_as(k.key, k.wav) is None {
+            if path != "" && path != k.wav {
+              self.discard_files([path])
+            }
+            return
+          }
           if why != "" {
             hostapi::log("meeting recording: kept as WAV (" + why + ")")
           }
@@ -1879,6 +2079,11 @@ fn MoreHost::kept(self : MoreHost, ev : MeetingSaveEv) -> Unit {
     MeetingSaveEv::Failed(id, why) =>
       match self.kept_as(id) {
         Some(k) => {
+          if k.account != self.pending_account || self.session_gen() < 0 ||
+            self.is_capture_discarded(k.account, k.wav) ||
+            self.bridge.ports.core.meeting_keep_as(k.key, k.wav) is None {
+            return
+          }
           hostapi::log("meeting recording: not kept under its name (" + why + ")")
           self.finalize_kept(k.key, k.wav, k.recover, k.wav, base_name(k.wav), k.size, k.ms, k.ch, k.rate, k.smart, "")
         }
@@ -1890,6 +2095,12 @@ fn MoreHost::kept(self : MoreHost, ev : MeetingSaveEv) -> Unit {
 
 // The kept file of the recording `wav` told to the lane.
 fn MoreHost::finalize_kept(self : MoreHost, key : String, wav : String, recover : Bool, path : String, name : String, size : Int64, ms : Int64, ch : Int, rate : Int, smart : Bool, space : String) -> Unit {
+  if self.is_capture_discarded(self.pending_account, wav) {
+    if path != "" && path != wav {
+      self.discard_files([path])
+    }
+    return
+  }
   if key != "" && key == self.meeting_key {
     if self.saving == MeetingSave::Inspecting {
       self.saving = MeetingSave::Syncing

@@ -176,9 +176,13 @@ defmodule Comma.ReleasePlan do
     migrations
   end
 
-  defp catalog_digest do
+  @doc false
+  def catalog_digest(
+        meter_catalog \\ apply(Module.concat([BillingCore, PriceCatalog]), :contents!, [])
+      ) do
     catalog = apply(Module.concat([Comma, Billing, PricingV1]), :catalog, [])
-    :crypto.hash(:sha256, apply(Jason, :encode!, [catalog])) |> Base.encode16(case: :lower)
+    catalog_parts = [apply(Jason, :encode!, [catalog]), meter_catalog]
+    :crypto.hash(:sha256, apply(Jason, :encode!, [catalog_parts])) |> Base.encode16(case: :lower)
   end
 
   defp catalog_current? do
@@ -189,10 +193,11 @@ defmodule Comma.ReleasePlan do
         apply(Ecto.Migrator, :with_repo, [
           repo,
           fn started ->
-            apply(Module.concat([BillingCommerce]), :pricing_catalog_current?, [
-              catalog,
-              [repo: started]
-            ])
+            apply(Module.concat([BillingCore, PriceCatalog]), :current?, [started]) and
+              apply(Module.concat([BillingCommerce]), :pricing_catalog_current?, [
+                catalog,
+                [repo: started]
+              ])
           end
         ])
 

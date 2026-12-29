@@ -12,7 +12,9 @@ browsers. Work on the user's Mac.
 ## Download
 
 Run `yt-dlp` with `env.exec` on the user's device:
-`yt-dlp --cookies-from-browser chrome -o "%(title)s.%(ext)s" "<douyin url>"`.
+`yt-dlp -S "vcodec:h264,res,acodec:m4a" --merge-output-format mp4 --cookies-from-browser chrome -o "%(title)s.%(ext)s" "<douyin url>"`
+(H.264 and AAC in MP4 so the video plays on iPhone and Safari; verify with
+`ffprobe` and remux/transcode per `service-access/SKILL.md` if needed).
 - Douyin needs fresh cookies, even without login. If yt-dlp reports
   "Fresh cookies are needed", ask the user to open douyin.com in Chrome once,
   then retry.

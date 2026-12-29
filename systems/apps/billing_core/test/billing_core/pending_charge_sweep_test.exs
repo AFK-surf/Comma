@@ -4,6 +4,8 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
   import ExUnit.CaptureLog
   import SystemsClock.Assertions, only: [settle_receive: 1]
 
+  require SystemsRuntime.Proc
+
   alias BillingCore.Metering.PricingBackfill
 
   @repo BillingCore.Repo
@@ -100,7 +102,7 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
       ]
     }
 
-    # Seed the saved pending fact as the pre-fix engine did when its price was absent.
+    # Seed a pool_window_grant_pending fact to verify replay charges retained usage once at the right tier.
 
     BillingCore.Repo.query!(
       "INSERT INTO pending_meter_charges (id,billing_account_id,source_key,resource_kind,provider,sku,meter_snapshot,status,metered_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9)",
@@ -111,7 +113,7 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
         e.resource_kind,
         e.provider,
         e.sku,
-        Jason.encode!(e),
+        Jason.encode!(Map.put(e, :pending_reason, "pool_window_grant_pending")),
         e.metered_at,
         DateTime.add(e.metered_at, 86400)
       ]
@@ -136,17 +138,16 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
              ).rows
   end
 
-  test "a failed (unpriced) charge is backed off, not deleted" do
+  test "a failed grant-pending charge is backed off, not deleted" do
     account_id = ensure_account("example-ba-backoff")
-    seed_pending(account_id, "usage_backoff")
+    seed_grant_pending_retryable(account_id, "usage_backoff")
 
     now = ~U[2026-07-09 12:00:00Z]
     summary = PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
 
     assert summary.selected_count == 1
     assert summary.charged_count == 0
-    assert summary.backed_off_count == 1
-    assert summary.failed_count == 0
+    assert summary.failed_count == 1
 
     row = pending_row(account_id, "usage_backoff")
     assert row.status == "pending"
@@ -156,7 +157,7 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
   test "backoff grows exponentially across successive sweeps" do
     account_id = ensure_account("example-ba-progression")
-    seed_pending(account_id, "usage_progression")
+    seed_grant_pending_retryable(account_id, "usage_progression")
 
     now1 = ~U[2026-07-09 12:00:00Z]
     PricingBackfill.run(%{repo: @repo, now: now1, limit: 100})
@@ -177,7 +178,11 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
   test "a charge whose next_attempt_at is in the future is not selected" do
     account_id = ensure_account("example-ba-due-only")
-    seed_pending(account_id, "usage_future", attempts: 1, next_attempt_after_seconds: 3600)
+
+    seed_grant_pending_retryable(account_id, "usage_future",
+      attempts: 1,
+      next_attempt_after_seconds: 3600
+    )
 
     now = ~U[2026-07-09 12:00:00Z]
     summary = PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
@@ -188,12 +193,19 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
     assert %{attempts: 1} = pending_row(account_id, "usage_future")
   end
 
-  test "a credit top-up requeues that account's backed-off charges" do
+  test "a credit top-up requeues only that account's pool_window_grant_pending charges" do
     account_id = ensure_account("example-ba-topup")
     other_id = ensure_account("example-ba-topup-other")
     now = database_now()
-    seed_pending(account_id, "usage_topup", metered_at: now)
-    seed_pending(other_id, "usage_other", metered_at: now)
+    seed_grant_pending_retryable(account_id, "usage_topup", metered_at: now)
+    seed_grant_pending_retryable(other_id, "usage_other", metered_at: now)
+
+    # A legacy non-grant pending row on the same account must NOT be requeued by top-up.
+    seed_pending(account_id, "usage_legacy_unpriced",
+      metered_at: now,
+      attempts: 3,
+      next_attempt_after_seconds: 3600
+    )
 
     PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
 
@@ -201,6 +213,18 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
     assert %{attempts: 1, next_attempt_at: other_backed_off} =
              pending_row(other_id, "usage_other")
+
+    assert %{status: "waived_missing_pricing"} = pending_row(account_id, "usage_legacy_unpriced")
+
+    # Seed another legacy non-grant pending row right before top-up to verify Credits.issue_grant ignores it.
+    seed_pending(account_id, "usage_legacy_unpriced_2",
+      metered_at: now,
+      attempts: 2,
+      next_attempt_after_seconds: 3600
+    )
+
+    assert %{attempts: 2, next_attempt_at: legacy_next} =
+             pending_row(account_id, "usage_legacy_unpriced_2")
 
     assert not is_nil(backed_off)
 
@@ -227,6 +251,10 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
     assert DateTime.compare(requeued.next_attempt_at, after_top_up) in [:eq, :lt]
     assert DateTime.compare(requeued.next_attempt_at, backed_off) == :lt
 
+    # Legacy non-grant row on the same account must be untouched by issue_grant.
+    assert %{attempts: 2, next_attempt_at: ^legacy_next} =
+             pending_row(account_id, "usage_legacy_unpriced_2")
+
     # Other accounts must be untouched.
     assert %{attempts: 1, next_attempt_at: ^other_backed_off} =
              pending_row(other_id, "usage_other")
@@ -234,9 +262,9 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
   test "ensure_account is hoisted: one read-only check per account and zero upserts on existing accounts" do
     account_id = ensure_account("example-ba-hoist")
-    seed_pending(account_id, "usage_hoist_1")
-    seed_pending(account_id, "usage_hoist_2")
-    seed_pending(account_id, "usage_hoist_3")
+    seed_grant_pending_retryable(account_id, "usage_hoist_1")
+    seed_grant_pending_retryable(account_id, "usage_hoist_2")
+    seed_grant_pending_retryable(account_id, "usage_hoist_3")
 
     :ets.new(:sweep_account_upserts, [:named_table, :public, :set])
 
@@ -254,8 +282,8 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
   test "rows one replica's sweep claimed are not replayed by another replica's sweep" do
     account_id = ensure_account("example-ba-concurrent")
-    seed_pending(account_id, "usage_concurrent_1")
-    seed_pending(account_id, "usage_concurrent_2")
+    seed_grant_pending_retryable(account_id, "usage_concurrent_1")
+    seed_grant_pending_retryable(account_id, "usage_concurrent_2")
 
     now = ~U[2026-07-09 12:00:00Z]
     :ets.new(:concurrent_sweep, [:named_table, :public, :set])
@@ -277,35 +305,35 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
   test "a row whose replay raises is backed off without stopping the sweep" do
     account_id = ensure_account("example-ba-poison")
 
-    seed_pending(account_id, "usage_poison",
+    seed_grant_pending(account_id, "usage_poison",
       snapshot: %{"meter_components" => [%{"component" => 1, "quantity" => 1}]}
     )
 
-    seed_pending(account_id, "usage_after_poison")
+    seed_grant_pending_retryable(account_id, "usage_after_poison")
 
     now = ~U[2026-07-09 12:00:00Z]
     summary = PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
 
     assert summary.selected_count == 2
-    assert summary.backed_off_count == 1
-    assert summary.failed_count == 1
-    assert [{"exception:" <> _exception, 1}] = Map.to_list(summary.failed_reasons)
+    assert summary.failed_count == 2
+    assert Map.has_key?(summary.failed_reasons, "billing_account_surface_mismatch")
     assert %{attempts: 1, status: "pending"} = pending_row(account_id, "usage_poison")
     assert %{attempts: 1, status: "pending"} = pending_row(account_id, "usage_after_poison")
   end
 
-  test "a sweep summary names the missing price and the failure of the rows it backs off" do
+  test "a sweep summary names the failure reasons and waives unpriced rows" do
     account_id = ensure_account("example-ba-reasons")
     seed_pending(account_id, "usage_unpriced_1")
     seed_pending(account_id, "usage_unpriced_2")
     other_id = ensure_account("example-ba-reasons-other")
-    seed_pending(other_id, "usage_wrong_surface", snapshot: %{"surface" => "bridge"})
+    seed_grant_pending_retryable(other_id, "usage_wrong_surface")
 
     summary =
       PricingBackfill.run(%{repo: @repo, now: ~U[2026-07-09 12:00:00Z], limit: 100})
 
-    assert summary.selected_count == 3
-    assert summary.unpriced == %{"unpriced_provider/unpriced_sku" => 2}
+    assert summary.selected_count == 1
+    assert summary.waived_count == 2
+    assert summary.waived_missing_count == 2
     assert summary.failed_reasons == %{"billing_account_surface_mismatch" => 1}
   end
 
@@ -371,7 +399,7 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
           {"other", ~U[2026-07-09 11:00:00Z],
            interval(~U[2026-07-09 10:00:00Z], 3_600, Map.put(runtime, "provider", "other-cloud"))}
         ] do
-      seed_pending(account_id, key,
+      seed_grant_pending(account_id, key,
         metered_at: ended,
         resource_kind: opts["resource_kind"] || "vm",
         provider: opts["provider"] || "l4es",
@@ -410,9 +438,9 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
     assert %{
              selected_count: 6,
              charged_count: 3,
-             waived_count: 2,
-             backed_off_count: 1,
-             unpriced: %{"other-cloud/sandbox-charging-start" => 1}
+             waived_count: 3,
+             waived_missing_count: 1,
+             backed_off_count: 0
            } = PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
 
     assert %{"across" => 1_200, "subsecond" => 2, "storage" => 60} = ledger(account_id)
@@ -421,7 +449,7 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
       assert %{status: "waived_pre_pricing", attempts: 0} = pending_row(account_id, key)
     end
 
-    assert %{status: "pending", attempts: 1} = pending_row(account_id, "other")
+    assert %{status: "waived_missing_pricing", attempts: 0} = pending_row(account_id, "other")
 
     # Final: a later sweep selects nothing, and a live retry after the sweep
     # stays waived.
@@ -528,27 +556,31 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
     ingest_log =
       capture_log(fn ->
-        assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(event)
+        assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: false}} =
+                 BillingCore.RepoCharges.charge_meter_event(event)
       end)
 
     assert ingest_log =~
-             ~s(billing meter event missing pricing provider="unpriced_provider" sku="unpriced_model_x" resource_kind="llm")
+             ~s[billing meter event missing pricing (waived) provider="unpriced_provider" sku="unpriced_model_x" resource_kind="llm"]
 
     refute ingest_log =~ account_id
     refute ingest_log =~ source_key
 
     assert [{%{count: 1}, %{surface: "comma", phase: "ingest"}}] = :ets.tab2list(events)
+    assert %{status: "waived_missing_pricing"} = pending_row(account_id, source_key)
+    assert ledger(account_id) == %{}
 
     :ets.delete_all_objects(events)
 
     retry_log =
       capture_log(fn ->
-        assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(event)
+        assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: true}} =
+                 BillingCore.RepoCharges.charge_meter_event(event)
 
         assert %{
-                 selected_count: 1,
-                 backed_off_count: 1,
-                 unpriced: %{"unpriced_provider/unpriced_model_x" => 1}
+                 selected_count: 0,
+                 waived_count: 0,
+                 backed_off_count: 0
                } =
                  PricingBackfill.run(%{repo: @repo, now: ~U[2026-07-09 12:00:00Z], limit: 10})
       end)
@@ -557,15 +589,15 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
     assert :ets.tab2list(events) == []
   end
 
-  test "a single unpriced row warns through PendingChargeWorker on attempt 5 across real backoff" do
+  test "unpriced ingest is immediately waived and PendingChargeWorker sweeps zero backlog" do
     account_id = ensure_account("example-ba-solo-unpriced-warn")
     metered_at = ~U[2026-07-09 12:00:00Z]
 
-    assert {:pending, _} =
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: false}} =
              BillingCore.RepoCharges.charge_meter_event(%{
                repo: @repo,
                billing_account_id: account_id,
-               source_key: "solo-unpriced-backoff",
+               source_key: "solo-unpriced-waived",
                surface: "comma",
                product_owner_type: "workspace",
                product_owner_id: account_id,
@@ -575,26 +607,16 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
                actor_type: "system",
                resource_kind: "llm",
                provider: "unpriced_provider",
-               sku: "unpriced_solo_backoff",
+               sku: "unpriced_solo_waived",
                metered_at: metered_at,
                meter_components: [%{component: :input, meter_unit: :token, quantity: 100}]
              })
 
-    # Real schedule: attempt 1 at +0s (next +60s), 2 at +60s (next +300s),
-    # 3 at +360s (next +1800s), 4 at +2160s (next +7200s), 5 at +9360s.
-    offsets = [0, 30, 60, 120, 360, 600, 2160, 3000, 9360, 30960]
-    calls = :counters.new(1, [])
+    assert %{status: "waived_missing_pricing", attempts: 0} =
+             pending_row(account_id, "solo-unpriced-waived")
 
     run = fn opts ->
-      idx = :counters.get(calls, 1)
-      :counters.add(calls, 1, 1)
-      offset = Enum.fetch!(offsets, idx)
-
-      PricingBackfill.run(%{
-        repo: @repo,
-        now: DateTime.add(metered_at, offset, :second),
-        limit: opts[:limit]
-      })
+      PricingBackfill.run(%{repo: @repo, now: metered_at, limit: opts[:limit]})
     end
 
     log =
@@ -607,23 +629,17 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
             interval_ms: :timer.hours(1)
           )
 
-        Enum.reduce(offsets, state, fn _offset, acc_state ->
-          {:noreply, next_state} =
-            BillingCore.Metering.PendingChargeWorker.handle_info(:run, acc_state)
+        {:noreply, next_state} =
+          BillingCore.Metering.PendingChargeWorker.handle_info(:run, state)
 
-          next_state
-        end)
+        assert next_state.stuck_sweeps == 0
       end)
 
-    assert %{attempts: 6} = pending_row(account_id, "solo-unpriced-backoff")
-
-    assert length(Regex.scan(~r/billing pending charges remain unpriced/, log)) == 1
-
-    assert log =~
-             ~s(billing pending charges remain unpriced sweeps=1 unpriced=1 selected=1 charged=0 pending=1 backed_off=1 failed=0 top_unpriced="unpriced_provider/unpriced_solo_backoff"/1 max_unpriced_attempts=5)
+    refute log =~ "billing pending charges remain unpriced"
+    refute log =~ "backlog made no progress"
   end
 
-  test "missing_pricing clears a stale pool_window_grant_pending reason from snapshot and return" do
+  test "missing_pricing waives a stale pool_window_grant_pending row and clears pending_reason" do
     account_id = ensure_account("example-ba-stale-grant-reason")
     source_key = "stale-grant-reason"
     metered_at = ~U[2026-07-09 12:00:00Z]
@@ -667,18 +683,19 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
 
     assert %{
              selected_count: 1,
-             backed_off_count: 1,
-             unpriced: %{"unpriced_provider/unpriced_stale_grant" => 1},
-             max_unpriced_attempts: 1,
-             pending: [next_pending]
+             waived_count: 1,
+             waived_missing_count: 1,
+             backed_off_count: 0,
+             pending_count: 0
            } = PricingBackfill.run(%{repo: @repo, now: metered_at, limit: 100})
 
-    refute Map.has_key?(next_pending, :pending_reason)
+    assert %{status: "waived_missing_pricing", attempts: 0} = pending_row(account_id, source_key)
+    assert ledger(account_id) == %{}
 
-    assert [[snapshot_json, expires_at]] =
+    assert [[snapshot_json]] =
              Ecto.Adapters.SQL.query!(
                @repo,
-               "SELECT meter_snapshot, expires_at FROM pending_meter_charges WHERE billing_account_id = $1 AND source_key = $2",
+               "SELECT meter_snapshot FROM pending_meter_charges WHERE billing_account_id = $1 AND source_key = $2",
                [account_id, source_key]
              ).rows
 
@@ -686,7 +703,6 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
       if is_binary(snapshot_json), do: Jason.decode!(snapshot_json), else: snapshot_json
 
     refute Map.has_key?(snapshot, "pending_reason")
-    assert DateTime.diff(expires_at, metered_at, :day) <= 32
   end
 
   test "an expired L4ES source key stays expired after pricing starts" do
@@ -713,10 +729,27 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
       metered_at: metered_at
     }
 
-    assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(event)
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO pending_meter_charges (
+        id, billing_account_id, source_key, resource_kind, provider, sku,
+        meter_snapshot, status, metered_at, expires_at, inserted_at
+      ) VALUES ($1, $2, $3, 'vm', 'l4es', $4, $5::text::jsonb, 'expired_unpriced', $6, $7, now())
+      """,
+      [
+        "pmc_expired_l4es_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        account_id,
+        source_key,
+        sku,
+        Jason.encode!(PricingBackfill.meter_snapshot(event)),
+        metered_at,
+        DateTime.add(metered_at, 31, :day)
+      ]
+    )
+
     start = DateTime.add(metered_at, 31, :day)
     later = DateTime.add(start, 1, :second)
-    assert %{expired_count: 1} = PricingBackfill.run(%{repo: @repo, now: later})
     seed_sandbox_price(sku, start)
 
     assert {:ok,
@@ -818,11 +851,43 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
         meter_components: [%{component: "runtime", quantity: 1, meter_unit: "second"}]
     }
 
-    assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(event)
-    assert {:pending, _} = BillingCore.RepoCharges.charge_meter_event(pre_price)
-
     assert {:ok, _pool} =
              BillingCore.TeamWorkspacePools.ensure_pool(org_id, account_id, repo: @repo)
+
+    :ok =
+      BillingCore.Accounts.ensure_account(%{
+        repo: @repo,
+        billing_account_id: account_id,
+        surface: "bridge",
+        required_surface: "bridge",
+        product_owner_type: "organization",
+        product_owner_id: org_id
+      })
+
+    for pending_ev <- [event, pre_price] do
+      Ecto.Adapters.SQL.query!(
+        @repo,
+        """
+        INSERT INTO pending_meter_charges (
+          id, billing_account_id, source_key, resource_kind, provider, sku,
+          meter_snapshot, status, metered_at, expires_at, inserted_at
+        ) VALUES ($1, $2, $3, 'vm', 'l4es', $4, $5::text::jsonb, 'pending', $6, $7, now())
+        """,
+        [
+          "pmc_l4es_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+          account_id,
+          pending_ev.source_key,
+          pending_ev.sku,
+          Jason.encode!(
+            PricingBackfill.meter_snapshot(
+              Map.put(pending_ev, :pending_reason, "pool_window_grant_pending")
+            )
+          ),
+          pending_ev.metered_at,
+          DateTime.add(pending_ev.metered_at, 365 * 86_400, :second)
+        ]
+      )
+    end
 
     seed_sandbox_price(event.sku, start)
     seed_sandbox_price("sandbox-other-size", ~U[2026-07-09 00:00:00Z])
@@ -839,6 +904,20 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
              )
 
     assert sku == event.sku
+
+    assert [[waived_snapshot_json]] =
+             Ecto.Adapters.SQL.query!(
+               @repo,
+               "SELECT meter_snapshot FROM pending_meter_charges WHERE billing_account_id = $1 AND source_key = $2",
+               [account_id, pre_price.source_key]
+             ).rows
+
+    waived_snapshot =
+      if is_binary(waived_snapshot_json),
+        do: Jason.decode!(waived_snapshot_json),
+        else: waived_snapshot_json
+
+    refute Map.has_key?(waived_snapshot, "pending_reason")
 
     assert {:ok, %{charged_credits: 2}} =
              BillingCore.RepoCharges.charge_meter_event(%{
@@ -875,6 +954,747 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
                      ]}
 
     settle_receive({:org_billing_alert, %{org_id: ^org_id, metered_at: ^metered_at}})
+  end
+
+  test "regression: team workspace member $5 cap is never breached by retroactive pricing on missing-pricing calls" do
+    events = :ets.new(:cap_regression_missing_events, [:duplicate_bag, :public])
+    handler_id = "cap-regression-missing-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:billing, :pricing, :missing],
+        fn _event, measurements, metadata, _config ->
+          :ets.insert(events, {measurements, metadata})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+    org_id = "org_cap_reg_#{uniq}"
+    ws_id = "ws_cap_reg_#{uniq}"
+    bft_user_id = "bft_cap_reg_#{uniq}"
+    comma_user_id = "usr_cap_reg_#{uniq}"
+    org_ba = "ba_teams_#{org_id}"
+    pool_ba = "ba_team_pool_#{org_id}"
+    member_ba = "ba_team_ws_#{ws_id}"
+    w_start = ~U[2026-12-01 00:00:00Z]
+    w_end = ~U[2027-01-01 00:00:00Z]
+    metered_at = ~U[2026-12-10 12:00:00Z]
+
+    assert {:ok, _pool} =
+             BillingCore.TeamWorkspacePools.ensure_pool(org_id, org_ba, repo: @repo)
+
+    window_id = "tpw_cap_reg_#{uniq}"
+
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO team_workspace_pool_windows (
+        id, org_id, pool_billing_account_id, window_index, period_start, period_end, inserted_at
+      ) VALUES ($1, $2, $3, 0, $4, $5, now())
+      """,
+      [window_id, org_id, pool_ba, w_start, w_end]
+    )
+
+    {:ok, _grant} =
+      BillingCore.Credits.issue_grant(%{
+        repo: @repo,
+        billing_account_id: pool_ba,
+        credits: 50_000_000,
+        valid_from: w_start,
+        expires_at: w_end,
+        source_type: "team_workspace_pool",
+        source_id: "grant_cap_reg_#{uniq}",
+        source_event_id: "grant_cap_reg_#{uniq}",
+        idempotency_key: "test:grant_cap_reg_#{uniq}",
+        metadata: %{"team_workspace_pool_test" => true}
+      })
+
+    # Member monthly cap = $5 (5,000,000 credits)
+    assert {:ok, _cap} =
+             BillingCore.TeamWorkspacePools.upsert_member_cap(%{
+               repo: @repo,
+               org_id: org_id,
+               bft_user_id: bft_user_id,
+               comma_user_id: comma_user_id,
+               workspace_id: ws_id,
+               member_billing_account_id: member_ba,
+               pool_billing_account_id: pool_ba,
+               binding_id: "bind_cap_reg_#{uniq}",
+               binding_version: 1,
+               cap_credits: 5_000_000,
+               actor_user_id: "admin_1",
+               at: w_start
+             })
+
+    # Seed priced model and consume $3.64 (3,640,000 credits)
+    priced_sku = "priced-model-#{uniq}"
+
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO meter_pricing_catalog (
+        id, resource_kind, provider, sku, component, meter_unit,
+        usd_micros_per_unit, effective_at, version
+      ) VALUES ($1, 'llm', 'openai', $2, 'input', 'token', 1, $3, 'v1')
+      """,
+      ["price_#{priced_sku}", priced_sku, w_start]
+    )
+
+    assert {:ok, %{charged_credits: 3_640_000}} =
+             BillingCore.RepoCharges.charge_meter_event(%{
+               repo: @repo,
+               billing_account_id: member_ba,
+               source_key: "priced_call_#{uniq}",
+               resource_kind: "llm",
+               provider: "openai",
+               sku: priced_sku,
+               metered_at: metered_at,
+               authorized_at: metered_at,
+               binding_version: 1,
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: ws_id,
+               typed_sink: false,
+               meter_components: [%{component: :input, meter_unit: :token, quantity: 3_640_000}]
+             })
+
+    # Now make 10 calls to an unpriced model totaling $29.26 (29,260,000 credits at retroactive rate)
+    unpriced_sku = "unpriced-frontier-#{uniq}"
+
+    unpriced_events =
+      for i <- 1..10 do
+        %{
+          repo: @repo,
+          billing_account_id: member_ba,
+          source_key: "unpriced_call_#{uniq}_#{i}",
+          resource_kind: "llm",
+          provider: "deepseek",
+          sku: unpriced_sku,
+          metered_at: DateTime.add(metered_at, i, :second),
+          authorized_at: metered_at,
+          binding_version: 1,
+          surface: "comma",
+          product_owner_type: "workspace",
+          product_owner_id: ws_id,
+          typed_sink: false,
+          meter_components: [%{component: :input, meter_unit: :token, quantity: 2_926_000}]
+        }
+      end
+
+    for ev <- unpriced_events do
+      assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: false}} =
+               BillingCore.RepoCharges.charge_meter_event(ev)
+
+      assert %{status: "waived_missing_pricing"} = pending_row(member_ba, ev.source_key)
+    end
+
+    assert length(:ets.tab2list(events)) == 10
+
+    assert Enum.all?(:ets.tab2list(events), fn {m, meta} ->
+             m == %{count: 1} and meta.surface == "comma" and meta.phase == "ingest"
+           end)
+
+    # Insert retroactive pricing with effective_at BEFORE metered_at
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO meter_pricing_catalog (
+        id, resource_kind, provider, sku, component, meter_unit,
+        usd_micros_per_unit, effective_at, version
+      ) VALUES ($1, 'llm', 'deepseek', $2, 'input', 'token', 1, $3, 'v1')
+      """,
+      ["price_#{unpriced_sku}", unpriced_sku, w_start]
+    )
+
+    # Run PricingBackfill + retry same source_key -> zero retroactive charges!
+    assert %{charged_count: 0, selected_count: 0, waived_count: 0} =
+             PricingBackfill.run(%{
+               repo: @repo,
+               now: DateTime.add(metered_at, 60, :second),
+               limit: 100
+             })
+
+    :ets.delete_all_objects(events)
+
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: true}} =
+             BillingCore.RepoCharges.charge_meter_event(hd(unpriced_events))
+
+    assert :ets.tab2list(events) == []
+
+    # Member usage stays at $3.64 (3,640,000), never breaching the $5 (5,000,000) cap.
+    assert [[3_640_000]] =
+             Ecto.Adapters.SQL.query!(
+               @repo,
+               """
+               SELECT used_credits FROM team_workspace_member_usage_windows
+               WHERE org_id = $1 AND bft_user_id = $2 AND window_id = $3
+               """,
+               [org_id, bft_user_id, window_id]
+             ).rows
+
+    priced_key = "priced_call_#{uniq}"
+    assert %{^priced_key => 3_640_000} = ledger(member_ba)
+    assert map_size(ledger(member_ba)) == 1
+  end
+
+  test "regression: legacy non-grant pending rows are waived to waived_missing_pricing even when retroactive pricing exists" do
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+    account_id = ensure_account("example-ba-legacy-sweep-#{uniq}")
+    sku = "legacy-priced-#{uniq}"
+    now = ~U[2026-12-10 12:00:00Z]
+
+    # Retroactive pricing exists before metered_at
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO meter_pricing_catalog (
+        id, resource_kind, provider, sku, component, meter_unit,
+        usd_micros_per_unit, effective_at, version
+      ) VALUES ($1, 'llm', 'deepseek', $2, 'input', 'token', 1, $3, 'v1')
+      """,
+      ["price_#{sku}", sku, ~U[2026-01-01 00:00:00Z]]
+    )
+
+    # Seed one unexpired and one expired legacy pending row (NOT pool_window_grant_pending)
+    seed_pending(account_id, "legacy_unexpired_#{uniq}",
+      metered_at: ~U[2026-12-09 12:00:00Z],
+      provider: "deepseek",
+      sku: sku,
+      snapshot: %{
+        "meter_components" => [
+          %{"component" => "input", "meter_unit" => "token", "quantity" => 10_000}
+        ]
+      }
+    )
+
+    seed_pending(account_id, "legacy_expired_#{uniq}",
+      metered_at: ~U[2026-06-01 12:00:00Z],
+      provider: "deepseek",
+      sku: sku,
+      snapshot: %{
+        "meter_components" => [
+          %{"component" => "input", "meter_unit" => "token", "quantity" => 20_000}
+        ]
+      }
+    )
+
+    summary = PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
+    assert summary.charged_count == 0
+    assert summary.selected_count == 0
+    assert summary.waived_count == 2
+    assert summary.waived_missing_count == 2
+
+    assert %{status: "waived_missing_pricing"} =
+             pending_row(account_id, "legacy_unexpired_#{uniq}")
+
+    assert %{status: "waived_missing_pricing"} = pending_row(account_id, "legacy_expired_#{uniq}")
+    assert ledger(account_id) == %{}
+
+    # PendingChargeWorker treats waived progress as healthy (stuck_sweeps stays 0)
+    {:ok, state} =
+      BillingCore.Metering.PendingChargeWorker.init(
+        enabled: false,
+        run: fn _opts -> summary end,
+        stuck_sweep_threshold: 1,
+        interval_ms: :timer.hours(1)
+      )
+
+    {:noreply, next_state} = BillingCore.Metering.PendingChargeWorker.handle_info(:run, state)
+    assert next_state.stuck_sweeps == 0
+  end
+
+  test "regression: pool_window_grant_pending row is preserved and settled once grant lands" do
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+    org_id = "org_grant_keep_#{uniq}"
+    org_ba = "ba_teams_#{org_id}"
+    pool_ba = "ba_team_pool_#{org_id}"
+    ws_id = "ws_grant_keep_#{uniq}"
+    member_ba = "ba_team_ws_#{ws_id}"
+    w_start = ~U[2026-12-01 00:00:00Z]
+    w_end = ~U[2027-01-01 00:00:00Z]
+    metered_at = ~U[2026-12-10 12:00:00Z]
+
+    assert {:ok, _pool} =
+             BillingCore.TeamWorkspacePools.ensure_pool(org_id, org_ba, repo: @repo)
+
+    window_id = "tpw_grant_keep_#{uniq}"
+
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO team_workspace_pool_windows (
+        id, org_id, pool_billing_account_id, window_index, period_start, period_end, inserted_at
+      ) VALUES ($1, $2, $3, 0, $4, $5, now())
+      """,
+      [window_id, org_id, pool_ba, w_start, w_end]
+    )
+
+    # Create a planned allocation on this window so the charge enters pool_window_grant_pending
+    alloc_id = "tpa_keep_#{uniq}"
+
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO team_workspace_pool_allocations (
+        id, org_id, pool_billing_account_id, window_id, provider, payment_key,
+        target_seats, delta_credits, status, inserted_at, updated_at
+      ) VALUES ($1, $2, $3, $4, 'stripe', $5, 10, 10000000, 'planned', now(), now())
+      """,
+      [alloc_id, org_id, pool_ba, window_id, "pi_keep_#{uniq}"]
+    )
+
+    assert {:ok, _cap} =
+             BillingCore.TeamWorkspacePools.upsert_member_cap(%{
+               repo: @repo,
+               org_id: org_id,
+               bft_user_id: "bft_keep_#{uniq}",
+               comma_user_id: "usr_keep_#{uniq}",
+               workspace_id: ws_id,
+               member_billing_account_id: member_ba,
+               pool_billing_account_id: pool_ba,
+               binding_id: "bind_keep_#{uniq}",
+               binding_version: 1,
+               cap_credits: 5_000_000,
+               actor_user_id: "admin_1",
+               at: w_start
+             })
+
+    sku = "grant-keep-sku-#{uniq}"
+
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO meter_pricing_catalog (
+        id, resource_kind, provider, sku, component, meter_unit,
+        usd_micros_per_unit, effective_at, version
+      ) VALUES ($1, 'llm', 'openai', $2, 'input', 'token', 1, $3, 'v1')
+      """,
+      ["price_#{sku}", sku, w_start]
+    )
+
+    source_key = "grant_pending_call_#{uniq}"
+
+    assert {:pending, %{status: "pending", pending_reason: "pool_window_grant_pending"}} =
+             BillingCore.RepoCharges.charge_meter_event(%{
+               repo: @repo,
+               billing_account_id: member_ba,
+               source_key: source_key,
+               resource_kind: "llm",
+               provider: "openai",
+               sku: sku,
+               metered_at: metered_at,
+               authorized_at: metered_at,
+               binding_version: 1,
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: ws_id,
+               typed_sink: false,
+               meter_components: [%{component: :input, meter_unit: :token, quantity: 25_000}]
+             })
+
+    # Sweep while allocation is still pending -> NOT waived, stays pending & backed off
+    assert %{selected_count: 1, charged_count: 0, waived_count: 0, pending_count: 1} =
+             PricingBackfill.run(%{repo: @repo, now: metered_at, limit: 100})
+
+    assert %{status: "pending", attempts: 1} = pending_row(member_ba, source_key)
+
+    # Mark allocation active + issue pool grant -> sweep settles and charges!
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      "UPDATE team_workspace_pool_allocations SET status = 'active' WHERE id = $1",
+      [alloc_id]
+    )
+
+    {:ok, _grant} =
+      BillingCore.Credits.issue_grant(%{
+        repo: @repo,
+        billing_account_id: pool_ba,
+        credits: 10_000_000,
+        valid_from: w_start,
+        expires_at: w_end,
+        source_type: "team_workspace_pool",
+        source_id: "grant_keep_#{uniq}",
+        source_event_id: "grant_keep_#{uniq}",
+        idempotency_key: "test:grant_keep_#{uniq}",
+        metadata: %{"team_workspace_pool_test" => true}
+      })
+
+    assert %{selected_count: 1, charged_count: 1, waived_count: 0, pending_count: 0} =
+             PricingBackfill.run(%{
+               repo: @repo,
+               now: DateTime.add(metered_at, 120, :second),
+               limit: 100
+             })
+
+    assert %{^source_key => 25_000} = ledger(member_ba)
+  end
+
+  test "regression: live retry on same source_key waives legacy non-grant pending and keeps expired_unpriced zero-credit for all providers" do
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+    account_id = ensure_account("example-ba-live-retry-legacy-#{uniq}")
+    now = ~U[2026-12-10 12:00:00Z]
+
+    {:ok, _grant} =
+      BillingCore.Credits.issue_grant(%{
+        repo: @repo,
+        billing_account_id: account_id,
+        idempotency_key: "grant-live-retry-#{uniq}",
+        source_type: "manual_topup",
+        credits: 1_000_000,
+        valid_from: ~U[2026-01-01 00:00:00Z],
+        expires_at: ~U[2027-01-01 00:00:00Z],
+        policy_snapshot: %{}
+      })
+
+    # Seed pricing for both non-fenced LLM and fenced L4ES
+    l4es_sku = "sandbox-live-retry-#{uniq}"
+    seed_sandbox_price(l4es_sku, ~U[2026-01-01 00:00:00Z])
+
+    llm_sku = "anthropic/claude-opus-5.5"
+
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO meter_pricing_catalog (
+        id, resource_kind, provider, sku, component, meter_unit,
+        usd_micros_per_unit, effective_at, version
+      ) VALUES ($1, 'llm', 'openrouter', $2, 'input', 'token', 10, $3, 'v1')
+      ON CONFLICT DO NOTHING
+      """,
+      ["price_or_opus_#{uniq}", llm_sku, ~U[2026-01-01 00:00:00Z]]
+    )
+
+    # 1. Legacy non-grant pending for non-fenced LLM (openrouter)
+    llm_key = "legacy_llm_retry_#{uniq}"
+
+    seed_pending(account_id, llm_key,
+      metered_at: now,
+      resource_kind: "llm",
+      provider: "openrouter",
+      sku: llm_sku,
+      snapshot: %{
+        "meter_components" => [
+          %{"component" => "input", "meter_unit" => "token", "quantity" => 10_000}
+        ]
+      }
+    )
+
+    # 2. Legacy non-grant pending for fenced provider (l4es)
+    l4es_key = "legacy_l4es_retry_#{uniq}"
+
+    seed_pending(account_id, l4es_key,
+      metered_at: now,
+      resource_kind: "vm",
+      provider: "l4es",
+      sku: l4es_sku,
+      snapshot: %{"component" => "runtime", "meter_unit" => "second", "quantity" => 600}
+    )
+
+    # 3. expired_unpriced for non-fenced LLM (openrouter)
+    expired_key = "expired_llm_retry_#{uniq}"
+
+    Ecto.Adapters.SQL.query!(
+      @repo,
+      """
+      INSERT INTO pending_meter_charges (
+        id, billing_account_id, source_key, resource_kind, provider, sku,
+        meter_snapshot, status, metered_at, expires_at, inserted_at
+      ) VALUES ($1, $2, $3, 'llm', 'openrouter', $4, $5::text::jsonb, 'expired_unpriced', $6, $7, now())
+      """,
+      [
+        "pmc_exp_llm_#{uniq}",
+        account_id,
+        expired_key,
+        llm_sku,
+        Jason.encode!(%{
+          "billing_account_id" => account_id,
+          "source_key" => expired_key,
+          "resource_kind" => "llm",
+          "provider" => "openrouter",
+          "sku" => llm_sku
+        }),
+        now,
+        DateTime.add(now, 31, :day)
+      ]
+    )
+
+    # Live retries WITHOUT running PricingBackfill.run: all must settle at 0 credits!
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: true}} =
+             BillingCore.RepoCharges.charge_meter_event(%{
+               repo: @repo,
+               billing_account_id: account_id,
+               source_key: llm_key,
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: account_id,
+               resource_kind: "llm",
+               provider: "openrouter",
+               sku: llm_sku,
+               metered_at: now,
+               typed_sink: false,
+               meter_components: [%{component: :input, meter_unit: :token, quantity: 10_000}]
+             })
+
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: true}} =
+             BillingCore.RepoCharges.charge_meter_event(%{
+               repo: @repo,
+               billing_account_id: account_id,
+               source_key: l4es_key,
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: account_id,
+               resource_kind: "vm",
+               provider: "l4es",
+               sku: l4es_sku,
+               component: :runtime,
+               meter_unit: :second,
+               quantity: 600,
+               metered_at: now,
+               typed_sink: false
+             })
+
+    assert {:ok, %{status: "expired_unpriced", charged_credits: 0, idempotent: true}} =
+             BillingCore.RepoCharges.charge_meter_event(%{
+               repo: @repo,
+               billing_account_id: account_id,
+               source_key: expired_key,
+               surface: "comma",
+               product_owner_type: "workspace",
+               product_owner_id: account_id,
+               resource_kind: "llm",
+               provider: "openrouter",
+               sku: llm_sku,
+               metered_at: now,
+               typed_sink: false,
+               meter_components: [%{component: :input, meter_unit: :token, quantity: 10_000}]
+             })
+
+    assert %{status: "waived_missing_pricing"} = pending_row(account_id, llm_key)
+    assert %{status: "waived_missing_pricing"} = pending_row(account_id, l4es_key)
+    assert %{status: "expired_unpriced"} = pending_row(account_id, expired_key)
+    assert ledger(account_id) == %{}
+
+    assert [[1_000_000]] =
+             Ecto.Adapters.SQL.query!(
+               @repo,
+               "SELECT remaining_credits FROM credit_grants WHERE billing_account_id = $1",
+               [account_id]
+             ).rows
+  end
+
+  test "regression: pool_window_grant_pending_sql classifies all 5 meter_snapshot jsonb shapes accurately" do
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+    account_id = ensure_account("example-ba-jsonb-shapes-#{uniq}")
+    now = ~U[2026-12-10 12:00:00Z]
+    expires_at = DateTime.add(now, 30, :day)
+
+    insert_raw = fn source_key, jsonb_sql, param ->
+      Ecto.Adapters.SQL.query!(
+        @repo,
+        """
+        INSERT INTO pending_meter_charges (
+          id, billing_account_id, source_key, resource_kind, provider, sku,
+          meter_snapshot, status, metered_at, expires_at, inserted_at
+        ) VALUES ($1, $2, $3, 'llm', 'openai', 'gpt-test', #{jsonb_sql}, 'pending', $5, $6, now())
+        """,
+        ["pmc_shape_#{source_key}", account_id, source_key, param, now, expires_at]
+      )
+    end
+
+    # 1. JSONB object with top-level pending_reason -> recognized as grant pending (surface mismatch keeps it pending)
+    key_obj = "shape_obj_#{uniq}"
+
+    insert_raw.(
+      key_obj,
+      "$4::jsonb",
+      %{
+        "billing_account_id" => account_id,
+        "source_key" => key_obj,
+        "surface" => "bridge",
+        "product_owner_type" => "workspace",
+        "product_owner_id" => account_id,
+        "resource_kind" => "llm",
+        "provider" => "openai",
+        "sku" => "gpt-test",
+        "metered_at" => DateTime.to_iso8601(now),
+        "pending_reason" => "pool_window_grant_pending"
+      }
+    )
+
+    # 2. JSONB string with spaces around colon -> recognized as grant pending
+    key_str_space = "shape_str_space_#{uniq}"
+
+    str_space_payload =
+      ~s({"billing_account_id": "#{account_id}", "source_key": "#{key_str_space}", "surface": "bridge", "product_owner_type": "workspace", "product_owner_id": "#{account_id}", "resource_kind": "llm", "provider": "openai", "sku": "gpt-test", "metered_at": "#{DateTime.to_iso8601(now)}", "pending_reason": "pool_window_grant_pending"})
+
+    insert_raw.(key_str_space, "to_jsonb($4::text)", str_space_payload)
+
+    # 3. Nested owner_snapshot.pending_reason -> NOT recognized (waived)
+    key_nested = "shape_nested_#{uniq}"
+
+    insert_raw.(
+      key_nested,
+      "$4::jsonb",
+      %{
+        "billing_account_id" => account_id,
+        "source_key" => key_nested,
+        "owner_snapshot" => %{"pending_reason" => "pool_window_grant_pending"}
+      }
+    )
+
+    # 4. Underscore substitution in JSONB string -> NOT recognized (waived)
+    key_underscore = "shape_underscore_#{uniq}"
+
+    insert_raw.(
+      key_underscore,
+      "to_jsonb($4::text)",
+      ~s({"pending_reason":"poolXwindowXgrantXpending"})
+    )
+
+    # 5. Malformed JSON string -> does NOT error and NOT recognized (waived)
+    key_broken = "shape_broken_#{uniq}"
+    insert_raw.(key_broken, "to_jsonb($4::text)", "{broken")
+
+    summary = PricingBackfill.run(%{repo: @repo, now: now, limit: 100})
+
+    assert summary.selected_count == 2
+    assert summary.waived_missing_count == 3
+
+    assert %{status: "pending", attempts: 1} = pending_row(account_id, key_obj)
+    assert %{status: "pending", attempts: 1} = pending_row(account_id, key_str_space)
+    assert %{status: "waived_missing_pricing"} = pending_row(account_id, key_nested)
+    assert %{status: "waived_missing_pricing"} = pending_row(account_id, key_underscore)
+    assert %{status: "waived_missing_pricing"} = pending_row(account_id, key_broken)
+  end
+
+  test "regression: Credits.issue_grant skips locked pending_meter_charges rows without AB-BA deadlock" do
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+    account_id = "example-ba-skip-locked-#{uniq}"
+    locked_key = "grant_locked_#{uniq}"
+    unlocked_key = "grant_unlocked_#{uniq}"
+    now = ~U[2026-12-10 12:00:00Z]
+    parent = SystemsRuntime.Proc.self()
+
+    Ecto.Adapters.SQL.Sandbox.checkin(@repo)
+    Ecto.Adapters.SQL.Sandbox.mode(@repo, :auto)
+    on_exit(fn -> Ecto.Adapters.SQL.Sandbox.mode(@repo, :manual) end)
+
+    try do
+      ensure_account(account_id)
+
+      seed_grant_pending(account_id, locked_key,
+        metered_at: now,
+        attempts: 2,
+        next_attempt_after_seconds: 3600
+      )
+
+      seed_grant_pending(account_id, unlocked_key,
+        metered_at: now,
+        attempts: 2,
+        next_attempt_after_seconds: 3600
+      )
+
+      tx_a =
+        Task.async(fn ->
+          @repo.transaction(fn ->
+            Ecto.Adapters.SQL.query!(
+              @repo,
+              """
+              SELECT id
+              FROM pending_meter_charges
+              WHERE billing_account_id = $1 AND source_key = $2
+              FOR UPDATE
+              """,
+              [account_id, locked_key]
+            )
+
+            SystemsRuntime.Proc.send(parent, :tx_a_locked_pending)
+
+            SystemsRuntime.Proc.receive do
+              :tx_b_done -> :ok
+            end
+
+            Ecto.Adapters.SQL.query!(
+              @repo,
+              "SELECT id FROM billing_accounts WHERE id = $1 FOR NO KEY UPDATE",
+              [account_id]
+            )
+
+            :ok
+          end)
+        end)
+
+      try do
+        SystemsRuntime.Proc.receive do
+          :tx_a_locked_pending -> :ok
+        end
+
+        assert {:ok, {:ok, %{idempotent: false}}} =
+                 @repo.transaction(fn ->
+                   Ecto.Adapters.SQL.query!(
+                     @repo,
+                     "SELECT id FROM billing_accounts WHERE id = $1 FOR UPDATE",
+                     [account_id]
+                   )
+
+                   BillingCore.Credits.issue_grant(%{
+                     repo: @repo,
+                     billing_account_id: account_id,
+                     idempotency_key: "topup-skip-locked-#{uniq}",
+                     source_type: "manual_topup",
+                     credits: 5_000_000,
+                     valid_from: now,
+                     expires_at: DateTime.add(now, 30 * 24 * 3600, :second),
+                     policy_snapshot: %{}
+                   })
+                 end)
+
+        SystemsRuntime.Proc.send(tx_a.pid, :tx_b_done)
+        assert {:ok, :ok} = Task.await(tx_a, :infinity)
+      after
+        Task.shutdown(tx_a, :brutal_kill)
+      end
+
+      # Locked row was skipped (no deadlock), unlocked row was requeued.
+      assert %{attempts: 2} = pending_row(account_id, locked_key)
+      assert %{attempts: 0} = pending_row(account_id, unlocked_key)
+    after
+      Ecto.Adapters.SQL.query!(
+        @repo,
+        "DELETE FROM credit_grant_events WHERE billing_account_id = $1",
+        [account_id]
+      )
+
+      Ecto.Adapters.SQL.query!(
+        @repo,
+        "DELETE FROM credit_grants WHERE billing_account_id = $1",
+        [account_id]
+      )
+
+      Ecto.Adapters.SQL.query!(
+        @repo,
+        "DELETE FROM credit_balances WHERE billing_account_id = $1",
+        [account_id]
+      )
+
+      Ecto.Adapters.SQL.query!(
+        @repo,
+        "DELETE FROM pending_meter_charges WHERE billing_account_id = $1",
+        [account_id]
+      )
+
+      Ecto.Adapters.SQL.query!(
+        @repo,
+        "DELETE FROM billing_accounts WHERE id = $1",
+        [account_id]
+      )
+
+      Ecto.Adapters.SQL.Sandbox.mode(@repo, :manual)
+    end
   end
 
   defp seed_sandbox_price(sku, effective_at) do
@@ -920,8 +1740,33 @@ defmodule BillingCore.Metering.PendingChargeSweepTest do
     account_id
   end
 
-  # Inserts a pending charge with no matching pricing catalog row so the sweep
-  # keeps it pending (missing_pricing) and applies backoff.
+  # Inserts a pool_window_grant_pending charge.
+  defp seed_grant_pending(account_id, source_key, opts) do
+    snapshot =
+      Map.merge(
+        %{"pending_reason" => "pool_window_grant_pending"},
+        Keyword.get(opts, :snapshot, %{})
+      )
+
+    seed_pending(account_id, source_key, Keyword.put(opts, :snapshot, snapshot))
+  end
+
+  # Inserts a pool_window_grant_pending charge with a mismatched surface so
+  # replay fails with a retryable error and applies backoff.
+  defp seed_grant_pending_retryable(account_id, source_key, opts \\ []) do
+    snapshot =
+      Map.merge(
+        %{
+          "pending_reason" => "pool_window_grant_pending",
+          "surface" => "bridge"
+        },
+        Keyword.get(opts, :snapshot, %{})
+      )
+
+    seed_pending(account_id, source_key, Keyword.put(opts, :snapshot, snapshot))
+  end
+
+  # Inserts a legacy non-grant pending charge.
   defp seed_pending(account_id, source_key, opts \\ []) do
     id = "pending_" <> Base.encode16(SystemsRuntime.Proc.random_bytes(8), case: :lower)
     metered_at = Keyword.get(opts, :metered_at, ~U[2026-07-01 00:00:00Z])

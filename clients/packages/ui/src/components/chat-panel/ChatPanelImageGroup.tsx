@@ -21,7 +21,7 @@ import {
   CopyIcon,
   DownloadIcon,
   LoadingCircleIcon,
-  SquareGridCircleIcon,
+  ShapesPlusXSquareCircleIcon,
 } from "../icons";
 import { copyWithFeedback } from "../toast";
 import {
@@ -1042,6 +1042,7 @@ export const ChatPanelImageGroup = ({
                 <button
                   aria-label={messages.image_context_add_to_whiteboard()}
                   className="chat-panel-whiteboard-entry"
+                  data-shared-hidden={sharedHidden ? "true" : undefined}
                   data-surface="image"
                   data-testid="chat-media-whiteboard-entry"
                   onClick={(event) => {
@@ -1052,7 +1053,7 @@ export const ChatPanelImageGroup = ({
                   title={messages.image_context_add_to_whiteboard()}
                   type="button"
                 >
-                  <SquareGridCircleIcon className="chat-panel-whiteboard-entry-icon" />
+                  <ShapesPlusXSquareCircleIcon className="chat-panel-whiteboard-entry-icon" />
                   <span className="chat-panel-whiteboard-entry-label">
                     {messages.whiteboard_edit_entry()}
                   </span>
@@ -1109,7 +1110,7 @@ export const ChatPanelImageGroup = ({
                   title={messages.image_context_add_to_whiteboard()}
                   type="button"
                 >
-                  <SquareGridCircleIcon className="chat-panel-whiteboard-entry-icon" />
+                  <ShapesPlusXSquareCircleIcon className="chat-panel-whiteboard-entry-icon" />
                   <span className="chat-panel-whiteboard-entry-label">
                     {messages.whiteboard_edit_entry()}
                   </span>
@@ -1121,6 +1122,11 @@ export const ChatPanelImageGroup = ({
             <button
               aria-label={messages.image_context_add_to_whiteboard()}
               className="chat-panel-whiteboard-entry chat-panel-whiteboard-entry-stacked"
+              data-shared-hidden={
+                !openingFlightWaiting && sharedFlight?.index === front
+                  ? "true"
+                  : undefined
+              }
               data-surface="image"
               data-testid="chat-media-whiteboard-entry"
               onClick={(event) => {
@@ -1131,7 +1137,7 @@ export const ChatPanelImageGroup = ({
               title={messages.image_context_add_to_whiteboard()}
               type="button"
             >
-              <SquareGridCircleIcon className="chat-panel-whiteboard-entry-icon" />
+              <ShapesPlusXSquareCircleIcon className="chat-panel-whiteboard-entry-icon" />
               <span className="chat-panel-whiteboard-entry-label">
                 {messages.whiteboard_edit_entry()}
               </span>
@@ -1195,7 +1201,7 @@ export const ChatPanelImageGroup = ({
                     title={messages.image_context_add_to_whiteboard()}
                     type="button"
                   >
-                    <SquareGridCircleIcon className="size-4 shrink-0" />
+                    <ShapesPlusXSquareCircleIcon className="size-4 shrink-0" />
                     <span>{messages.whiteboard_edit_entry()}</span>
                   </button>
                 ) : null}

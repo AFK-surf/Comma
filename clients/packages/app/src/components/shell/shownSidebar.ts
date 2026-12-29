@@ -33,15 +33,14 @@ export function toggleShownSidebar() {
   if (current && !current.crowded) current.toggle();
 }
 
-function subscribe(listener: () => void) {
+export const readShownSidebar = () => current;
+
+/** Hears of another sidebar, and of each change of the one there is. */
+export function subscribeShownSidebar(listener: () => void) {
   listeners.add(listener);
   return () => void listeners.delete(listener);
 }
 
 /** Null on a page that has no sidebar. */
 export const useShownSidebar = () =>
-  useSyncExternalStore(
-    subscribe,
-    () => current,
-    () => null
-  );
+  useSyncExternalStore(subscribeShownSidebar, readShownSidebar, () => null);

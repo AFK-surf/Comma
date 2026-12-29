@@ -365,7 +365,7 @@ defmodule SalixAgent.ProactiveImageDispatchTest do
     refute inspect(result) =~ "SENSITIVE_FRAME_BYTES"
   end
 
-  test "generate_image filters input_fidelity consistently between EventArchive and wire payload",
+  test "generate_image filters model-unsupported options consistently between EventArchive and wire payload",
        %{tenant: tenant} do
     add_codex_account!(tenant, "acct_cap")
 
@@ -422,7 +422,7 @@ defmodule SalixAgent.ProactiveImageDispatchTest do
 
     assert [gpt2_wire] = Agent.get(codex_bodies, & &1)
     assert gpt2_wire["model"] == "gpt-image-2"
-    assert gpt2_wire["background"] == "transparent"
+    refute Map.has_key?(gpt2_wire, "background")
     assert gpt2_wire["output_format"] == "png"
     assert gpt2_wire["size"] == "1024x1536"
     refute Map.has_key?(gpt2_wire, "input_fidelity")
@@ -432,7 +432,7 @@ defmodule SalixAgent.ProactiveImageDispatchTest do
       |> Enum.find(&(&1.boundary == :llm_request and &1.round_id == "wb:gpt2"))
 
     gpt2_opts = gpt2_archived.payload["options"]["image_options"]
-    assert gpt2_opts["background"] == "transparent"
+    refute Map.has_key?(gpt2_opts, "background")
     assert gpt2_opts["format"] == "png"
     assert gpt2_opts["size"] == "1024x1536"
     refute Map.has_key?(gpt2_opts, "input_fidelity")

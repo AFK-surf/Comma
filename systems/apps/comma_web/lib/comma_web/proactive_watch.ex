@@ -202,6 +202,9 @@ defmodule CommaWeb.ProactiveWatch do
             request in [current["request_id"] | current["loop_requests"] || []] ->
           {:ok, :duplicate}
 
+        implicit? and SalixIM.MailInteraction.scope_suppressed?(conversation, owner, command) ->
+          {:ok, :duplicate}
+
         is_integer(quiet_until_ms) ->
           case CommaWeb.ProactiveDeferredDelivery.enqueue_implicit_watch(
                  %{

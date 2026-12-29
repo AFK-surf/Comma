@@ -15,6 +15,7 @@ defmodule CommaWeb.StationEndpoints do
 
   alias Comma.Stations
   alias Comma.Stations.{Config, Notices, Signature}
+  alias CommaProduct.Telemetry
   alias SalixStore.Stations.Events
   alias CommaWeb.{StationPresence, StationReleases}
 
@@ -200,32 +201,36 @@ defmodule CommaWeb.StationEndpoints do
 
   # A ticket for the client relay socket (`CommaWeb.ClientRelaySocket`), and where to open it.
   def relay_ticket(conn, workspace_id) do
-    with_user(conn, fn user, session ->
-      with origin when is_binary(origin) <- CommaWeb.StationOrigin.of(conn),
-           {:ok, ticket} <- Stations.relay_ticket(user, session, workspace_id) do
-        url =
-          origin
-          |> String.replace_prefix("https://", "wss://")
-          # nosem: javascript.lang.security.detect-insecure-websocket -- the scheme follows the site's own origin (https gives wss://)
-          |> String.replace_prefix("http://", "ws://")
+    counted(conn, "relay_ticket", fn client ->
+      with_user(conn, fn user, session ->
+        with origin when is_binary(origin) <- CommaWeb.StationOrigin.of(conn),
+             {:ok, ticket} <- Stations.relay_ticket(user, session, workspace_id, client) do
+          url =
+            origin
+            |> String.replace_prefix("https://", "wss://")
+            # nosem: javascript.lang.security.detect-insecure-websocket -- the scheme follows the site's own origin (https gives wss://)
+            |> String.replace_prefix("http://", "ws://")
 
-        json(conn, 200, Map.put(ticket, "url", url <> "/v1/comma/station-relay"))
-      else
-        nil -> json(conn, 503, %{error: "stations_unavailable"})
-        {:error, :rate_limited, _} -> json(conn, 429, %{error: "rate_limited"})
-        error -> error(conn, error)
-      end
+          json(conn, 200, Map.put(ticket, "url", url <> "/v1/comma/station-relay"))
+        else
+          nil -> json(conn, 503, %{error: "stations_unavailable"})
+          {:error, :rate_limited, _} -> json(conn, 429, %{error: "rate_limited"})
+          error -> error(conn, error)
+        end
+      end)
     end)
   end
 
   def relay(conn), do: CommaWeb.ClientRelaySocket.upgrade(conn)
 
   def me(conn) do
-    with_user(conn, fn user, session ->
-      case Stations.me(user, session) do
-        {:ok, me} -> json(conn, 200, me)
-        error -> error(conn, error)
-      end
+    counted(conn, "stations_me", fn _client ->
+      with_user(conn, fn user, session ->
+        case Stations.me(user, session) do
+          {:ok, me} -> json(conn, 200, me)
+          error -> error(conn, error)
+        end
+      end)
     end)
   end
 
@@ -267,11 +272,13 @@ defmodule CommaWeb.StationEndpoints do
   end
 
   def credential(conn, workspace_id) do
-    with_user(conn, fn user, session ->
-      case Stations.issue_credential(user, session, workspace_id, conn.body_params || %{}) do
-        {:ok, credential} -> json(conn, 200, credential)
-        error -> error(conn, error)
-      end
+    counted(conn, "credential", fn _client ->
+      with_user(conn, fn user, session ->
+        case Stations.issue_credential(user, session, workspace_id, conn.body_params || %{}) do
+          {:ok, credential} -> json(conn, 200, credential)
+          error -> error(conn, error)
+        end
+      end)
     end)
   end
 
@@ -408,6 +415,26 @@ defmodule CommaWeb.StationEndpoints do
       Map.get(reach, station.id, %{})
     )
   end
+
+  # Counts a client's mesh request by how it was answered; one that raises is an error.
+  defp counted(conn, kind, fun) do
+    client = Telemetry.mesh_client(List.first(get_req_header(conn, "x-comma-client")))
+
+    try do
+      answered = fun.(client)
+      Telemetry.emit_station_mesh_request(kind, client, mesh_outcome(answered.status))
+      answered
+    catch
+      class, reason ->
+        Telemetry.emit_station_mesh_request(kind, client, "error")
+        :erlang.raise(class, reason, __STACKTRACE__)
+    end
+  end
+
+  defp mesh_outcome(200), do: "ok"
+  defp mesh_outcome(429), do: "rate_limited"
+  defp mesh_outcome(503), do: "unavailable"
+  defp mesh_outcome(_status), do: "error"
 
   defp with_user(conn, fun) do
     case conn.assigns do

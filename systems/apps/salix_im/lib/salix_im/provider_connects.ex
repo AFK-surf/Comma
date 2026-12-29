@@ -642,6 +642,32 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
+  @doc """
+  Validate local Slack connect preconditions (group existence, member_scope,
+  inbound_agent_id, and inbound_tasks) before making external Slack API calls.
+  """
+  @spec validate_slack_im_connect_preconditions(String.t(), String.t(), map()) ::
+          :ok | {:error, term()}
+  def validate_slack_im_connect_preconditions(tenant_id, group_id, attrs) when is_map(attrs) do
+    with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
+         :ok <- validate_slack_member_scope_attr(attrs),
+         {:ok, _inbound_agent, _inbound_tasks} <- resolve_slack_inbound(group, attrs) do
+      :ok
+    end
+  end
+
+  defp validate_slack_member_scope_attr(%{"member_scope" => nil}), do: :ok
+  defp validate_slack_member_scope_attr(%{"member_scope" => ""}), do: :ok
+
+  defp validate_slack_member_scope_attr(%{"member_scope" => scope})
+       when scope in ["organization", "external"],
+       do: :ok
+
+  defp validate_slack_member_scope_attr(%{"member_scope" => _other}),
+    do: {:error, :invalid_member_scope}
+
+  defp validate_slack_member_scope_attr(_attrs), do: :ok
+
   def create_slack_im_connect(tenant_id, group_id, attrs) when is_map(attrs) do
     with {:ok, group} <- GroupDirectory.get_group(group_id, tenant_id),
          :ok <-
@@ -689,6 +715,7 @@ defmodule SalixIM.ProviderConnects do
           "inbound_event_not_before_ms",
           attrs["inbound_event_not_before_ms"]
         )
+        |> maybe_put_nonblank("initiator_email", attrs["initiator_email"])
         |> put_inbound_tasks(inbound_tasks)
         |> maybe_put_slack_auto_join(attrs["auto_join_public_channels"])
 
@@ -763,6 +790,7 @@ defmodule SalixIM.ProviderConnects do
               |> maybe_put_nonblank("client_id", attrs["client_id"])
               |> maybe_put_nonblank("client_secret", attrs["client_secret"])
               |> maybe_put_nonblank("signing_secret", attrs["signing_secret"])
+              |> maybe_put_nonblank("initiator_email", attrs["initiator_email"])
               |> Map.put("inbound_agent_id", inbound_agent["agent_id"])
               |> put_inbound_tasks(inbound_tasks)
               |> maybe_reset_slack_oauth(new_oauth_state)
@@ -2359,6 +2387,643 @@ defmodule SalixIM.ProviderConnects do
     |> public_result()
   end
 
+  @welcome_in_flight_lease_ms 120_000
+  @welcome_max_attempts 3
+  @join_suppression_max_entries 64
+
+  @doc """
+  Atomically claims a persistent welcome-DM delivery state slot on the Slack
+  connect record for `receipt_key`, issuing a unique `claim_id` fenced by
+  `expected_generation`.
+
+  State transitions:
+    * absent / retryable `failed_definite` (attempts < #{@welcome_max_attempts}) -> `{:ok, {:send, entry}}`
+    * `ambiguous` or expired `in_flight` -> `{:ok, {:reconcile, entry}}`
+    * `sent` -> `{:error, :already_sent}`
+    * active `in_flight` within lease -> `{:error, :in_flight}`
+    * `failed_definite` at max attempts -> `{:error, :max_attempts_reached}`
+    * mismatched `connect_generation` -> `{:error, :stale_connect_generation}`
+  """
+  def claim_slack_onboarding_welcome_receipt(
+        group_id,
+        connect_id,
+        expected_generation,
+        receipt_key,
+        operation_ref,
+        opts \\ []
+      )
+      when is_binary(group_id) and is_binary(connect_id) and is_binary(expected_generation) and
+             is_binary(receipt_key) and is_binary(operation_ref) and is_list(opts) do
+    key = Keys.ctl_im_connect(group_id, connect_id)
+    lease_ms = Keyword.get(opts, :lease_ms, @welcome_in_flight_lease_ms)
+    max_attempts = Keyword.get(opts, :max_attempts, @welcome_max_attempts)
+    oldest_ts = Keyword.get(opts, :oldest_ts)
+    claim_id = ULID.generate()
+    now = Keyword.get(opts, :now_ms, now())
+
+    case CasRecord.update(key, fn
+           nil ->
+             {:error, :not_found}
+
+           %{"provider" => "slack"} = current ->
+             if expected_generation != "" and current["connect_generation"] != expected_generation do
+               {:error, :stale_connect_generation}
+             else
+               receipts =
+                 if is_map(current["onboarding_welcome_receipts"]),
+                   do: current["onboarding_welcome_receipts"],
+                   else: %{}
+
+               existing = Map.get(receipts, receipt_key)
+
+               decide_welcome_claim(
+                 current,
+                 receipts,
+                 existing,
+                 receipt_key,
+                 operation_ref,
+                 expected_generation,
+                 claim_id,
+                 oldest_ts,
+                 lease_ms,
+                 max_attempts,
+                 now
+               )
+             end
+
+           _other ->
+             {:error, :not_found}
+         end) do
+      {:ok, rec} ->
+        entry = get_in(rec, ["onboarding_welcome_receipts", receipt_key]) || %{}
+        mode = if entry["reconcile_required"] == true, do: :reconcile, else: :send
+        {:ok, {mode, entry}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp decide_welcome_claim(
+         current,
+         receipts,
+         existing,
+         receipt_key,
+         operation_ref,
+         expected_generation,
+         claim_id,
+         oldest_ts,
+         lease_ms,
+         max_attempts,
+         now
+       ) do
+    status = is_map(existing) && existing["status"]
+    attempts = (is_map(existing) && is_integer(existing["attempts"]) && existing["attempts"]) || 0
+
+    claimed_at =
+      (is_map(existing) && is_integer(existing["claimed_at"]) && existing["claimed_at"]) || 0
+
+    sending_at =
+      (is_map(existing) && is_integer(existing["sending_at"]) && existing["sending_at"]) ||
+        claimed_at
+
+    lease_anchor = if status == "sending", do: sending_at, else: claimed_at
+
+    next_retry_at =
+      is_map(existing) && is_integer(existing["next_retry_at"]) && existing["next_retry_at"]
+
+    cond do
+      status == "sent" ->
+        {:error, :already_sent}
+
+      status in ["in_flight", "sending"] and now - lease_anchor < lease_ms ->
+        {:error, :in_flight}
+
+      status in ["failed_definite", "ambiguous"] and is_integer(next_retry_at) and
+          next_retry_at > now ->
+        {:error, {:retry_not_due, next_retry_at}}
+
+      status == "failed_definite" and attempts >= max_attempts ->
+        {:error, :max_attempts_reached}
+
+      status in ["ambiguous", "in_flight", "sending"] ->
+        # An expired `"sending"` receipt crossed the pre-POST fence and may have
+        # already dispatched `chat.postMessage`: lock it to reconcile-only so a
+        # subsequent empty history lookup stays `ambiguous` instead of resending.
+        reconcile_only? = status == "sending" or existing["reconcile_only"] == true
+
+        entry =
+          existing
+          |> Map.merge(%{
+            "status" => "in_flight",
+            "claim_id" => claim_id,
+            "operation_ref" => existing["operation_ref"] || operation_ref,
+            "generation" => expected_generation,
+            "attempts" => attempts,
+            "claimed_at" => now,
+            "reconcile_required" => true,
+            "reconcile_only" => reconcile_only?
+          })
+
+        current
+        |> Map.put("onboarding_welcome_receipts", Map.put(receipts, receipt_key, entry))
+        |> Map.put("updated_at", now)
+
+      true ->
+        entry = %{
+          "status" => "in_flight",
+          "claim_id" => claim_id,
+          "operation_ref" => operation_ref,
+          "generation" => expected_generation,
+          "attempts" => attempts + 1,
+          "claimed_at" => now,
+          "oldest_ts" => (is_map(existing) && existing["oldest_ts"]) || oldest_ts,
+          "reconcile_required" => false,
+          "reconcile_only" => false
+        }
+
+        current
+        |> Map.put("onboarding_welcome_receipts", Map.put(receipts, receipt_key, entry))
+        |> Map.put("updated_at", now)
+    end
+  end
+
+  @doc """
+  Final pre-POST CAS fence: verifies `expected_generation`, `claim_id`,
+  `status == "in_flight"`, and an unexpired lease before flipping the receipt to
+  `"sending"`. Returns `{:error, :stale_claim}` if another worker took over or
+  the lease expired, aborting before `chat.postMessage` is called.
+  """
+  def confirm_slack_onboarding_welcome_sending(
+        group_id,
+        connect_id,
+        expected_generation,
+        receipt_key,
+        claim_id,
+        opts \\ []
+      )
+      when is_binary(group_id) and is_binary(connect_id) and is_binary(expected_generation) and
+             is_binary(receipt_key) and is_binary(claim_id) and is_list(opts) do
+    key = Keys.ctl_im_connect(group_id, connect_id)
+    lease_ms = Keyword.get(opts, :lease_ms, @welcome_in_flight_lease_ms)
+    channel_id = non_blank_binary(Keyword.get(opts, :channel_id))
+    now = Keyword.get(opts, :now_ms, now())
+
+    case CasRecord.update(key, fn
+           nil ->
+             {:error, :not_found}
+
+           %{"provider" => "slack"} = current ->
+             receipts =
+               if is_map(current["onboarding_welcome_receipts"]),
+                 do: current["onboarding_welcome_receipts"],
+                 else: %{}
+
+             existing = Map.get(receipts, receipt_key)
+
+             claimed_at =
+               (is_map(existing) && is_integer(existing["claimed_at"]) && existing["claimed_at"]) ||
+                 0
+
+             cond do
+               expected_generation != "" and current["connect_generation"] != expected_generation ->
+                 {:error, :stale_claim}
+
+               not is_map(existing) or existing["status"] != "in_flight" or
+                   existing["claim_id"] != claim_id ->
+                 {:error, :stale_claim}
+
+               now - claimed_at >= lease_ms ->
+                 {:error, :stale_claim}
+
+               true ->
+                 next_entry =
+                   existing
+                   |> Map.merge(%{
+                     "status" => "sending",
+                     "channel_id" => channel_id || existing["channel_id"],
+                     "sending_at" => now,
+                     "updated_at" => now
+                   })
+
+                 current
+                 |> Map.put(
+                   "onboarding_welcome_receipts",
+                   Map.put(receipts, receipt_key, next_entry)
+                 )
+                 |> Map.put("updated_at", now)
+             end
+
+           _other ->
+             {:error, :not_found}
+         end) do
+      {:ok, _rec} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Increments `attempts` before a post-reconciliation resend, fenced by
+  `expected_generation`, `claim_id`, and `max_attempts`.
+  """
+  def reserve_slack_onboarding_welcome_retry_send(
+        group_id,
+        connect_id,
+        expected_generation,
+        receipt_key,
+        claim_id,
+        opts \\ []
+      )
+      when is_binary(group_id) and is_binary(connect_id) and is_binary(expected_generation) and
+             is_binary(receipt_key) and is_binary(claim_id) and is_list(opts) do
+    key = Keys.ctl_im_connect(group_id, connect_id)
+    max_attempts = Keyword.get(opts, :max_attempts, @welcome_max_attempts)
+    now = now()
+
+    case CasRecord.update(key, fn
+           nil ->
+             {:error, :not_found}
+
+           %{"provider" => "slack"} = current ->
+             receipts =
+               if is_map(current["onboarding_welcome_receipts"]),
+                 do: current["onboarding_welcome_receipts"],
+                 else: %{}
+
+             existing = Map.get(receipts, receipt_key)
+
+             attempts =
+               (is_map(existing) && is_integer(existing["attempts"]) && existing["attempts"]) || 0
+
+             cond do
+               expected_generation != "" and current["connect_generation"] != expected_generation ->
+                 {:error, :stale_claim}
+
+               not is_map(existing) or existing["status"] != "in_flight" or
+                   existing["claim_id"] != claim_id ->
+                 {:error, :stale_claim}
+
+               attempts >= max_attempts ->
+                 {:error, :max_attempts_reached}
+
+               true ->
+                 next_entry =
+                   existing
+                   |> Map.merge(%{
+                     "attempts" => attempts + 1,
+                     "reconcile_required" => false,
+                     "updated_at" => now
+                   })
+
+                 current
+                 |> Map.put(
+                   "onboarding_welcome_receipts",
+                   Map.put(receipts, receipt_key, next_entry)
+                 )
+                 |> Map.put("updated_at", now)
+             end
+
+           _other ->
+             {:error, :not_found}
+         end) do
+      {:ok, rec} ->
+        {:ok, get_in(rec, ["onboarding_welcome_receipts", receipt_key]) || %{}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Settles a claimed welcome-DM receipt to `sent`, `ambiguous`, or `failed_definite`.
+
+  Enforces `expected_generation`, matching `claim_id`, and `status in ["in_flight", "sending"]`;
+  a `sent` receipt is never overwritten. Returns `{:error, :stale_claim}` if fenced.
+  """
+  def settle_slack_onboarding_welcome_receipt(
+        group_id,
+        connect_id,
+        expected_generation,
+        receipt_key,
+        claim_id,
+        settlement
+      )
+      when is_binary(group_id) and is_binary(connect_id) and is_binary(expected_generation) and
+             is_binary(receipt_key) and is_binary(claim_id) do
+    key = Keys.ctl_im_connect(group_id, connect_id)
+    now = now()
+
+    case CasRecord.update(key, fn
+           nil ->
+             {:error, :not_found}
+
+           %{"provider" => "slack"} = current ->
+             receipts =
+               if is_map(current["onboarding_welcome_receipts"]),
+                 do: current["onboarding_welcome_receipts"],
+                 else: %{}
+
+             existing = Map.get(receipts, receipt_key)
+
+             cond do
+               expected_generation != "" and current["connect_generation"] != expected_generation ->
+                 {:error, :stale_claim}
+
+               not is_map(existing) or existing["status"] == "sent" ->
+                 {:error, :stale_claim}
+
+               existing["status"] not in ["in_flight", "sending"] or
+                   existing["claim_id"] != claim_id ->
+                 {:error, :stale_claim}
+
+               true ->
+                 next_entry = apply_welcome_settlement(existing, settlement, now)
+
+                 current
+                 |> Map.put(
+                   "onboarding_welcome_receipts",
+                   Map.put(receipts, receipt_key, next_entry)
+                 )
+                 |> Map.put("updated_at", now)
+             end
+
+           _other ->
+             {:error, :not_found}
+         end) do
+      {:ok, _rec} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp apply_welcome_settlement(base, {:sent, ts, channel_id}, now) do
+    base
+    |> Map.merge(%{
+      "status" => "sent",
+      "ts" => ts,
+      "channel_id" => channel_id || base["channel_id"],
+      "sent_at" => now,
+      "reconcile_required" => false,
+      "reconcile_only" => false,
+      "next_retry_at" => nil
+    })
+  end
+
+  defp apply_welcome_settlement(base, {:ambiguous, channel_id, reason, next_retry_at}, now) do
+    base
+    |> Map.merge(%{
+      "status" => "ambiguous",
+      "channel_id" => channel_id || base["channel_id"],
+      "last_error" => reason,
+      "reconcile_required" => true,
+      "reconcile_only" => base["status"] == "sending" or base["reconcile_only"] == true,
+      "next_retry_at" => next_retry_at,
+      "updated_at" => now
+    })
+  end
+
+  defp apply_welcome_settlement(base, {:failed_definite, reason, next_retry_at}, now) do
+    base
+    |> Map.merge(%{
+      "status" => "failed_definite",
+      "last_error" => reason,
+      "reconcile_required" => false,
+      "next_retry_at" => next_retry_at,
+      "updated_at" => now
+    })
+  end
+
+  @doc """
+  Records a cross-replica short-lived batch-join greeting suppression marker on
+  the Slack connect record under `channel_id => %{op_id => %{generation, expires_at}}`.
+  Prunes expired entries and evicts oldest `op_id` entries beyond
+  #{@join_suppression_max_entries} total without overwriting concurrent joins.
+  """
+  def put_slack_onboarding_join_suppression(
+        group_id,
+        connect_id,
+        channel_id,
+        generation,
+        op_id,
+        ttl_ms \\ 300_000
+      )
+      when is_binary(group_id) and is_binary(connect_id) and is_binary(channel_id) and
+             is_binary(op_id) and is_integer(ttl_ms) and ttl_ms > 0 do
+    key = Keys.ctl_im_connect(group_id, connect_id)
+    now = now()
+
+    case CasRecord.update(key, fn
+           nil ->
+             {:error, :not_found}
+
+           %{"provider" => "slack"} = current ->
+             suppressions =
+               current["onboarding_join_suppressions"]
+               |> prune_join_suppressions(now)
+               |> put_channel_op_suppression(channel_id, op_id, %{
+                 "generation" => generation,
+                 "expires_at" => now + ttl_ms
+               })
+               |> bound_join_suppressions(@join_suppression_max_entries)
+
+             current
+             |> Map.put("onboarding_join_suppressions", suppressions)
+             |> Map.put("updated_at", now)
+
+           _other ->
+             {:error, :not_found}
+         end) do
+      {:ok, _rec} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Conditionally removes only `op_id` under `channel_id`, preserving any sibling
+  concurrent join operations for the same channel.
+  """
+  def delete_slack_onboarding_join_suppression(group_id, connect_id, channel_id, op_id)
+      when is_binary(group_id) and is_binary(connect_id) and is_binary(channel_id) and
+             is_binary(op_id) do
+    key = Keys.ctl_im_connect(group_id, connect_id)
+    now = now()
+
+    case CasRecord.update(key, fn
+           nil ->
+             {:error, :not_found}
+
+           %{"provider" => "slack"} = current ->
+             suppressions =
+               current["onboarding_join_suppressions"]
+               |> prune_join_suppressions(now)
+               |> delete_channel_op_suppression(channel_id, op_id)
+
+             current
+             |> Map.put("onboarding_join_suppressions", suppressions)
+             |> Map.put("updated_at", now)
+
+           _other ->
+             {:error, :not_found}
+         end) do
+      {:ok, _rec} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "Returns true when `channel_id` has at least one active cross-replica batch-join suppression on `connect`."
+  def slack_onboarding_join_suppressed?(connect, channel_id)
+      when is_map(connect) and is_binary(channel_id) do
+    channel_id = String.trim(channel_id)
+    now = now()
+    current_gen = non_blank_binary(connect["connect_generation"])
+
+    connect
+    |> get_in(["onboarding_join_suppressions", channel_id])
+    |> normalize_channel_ops()
+    |> Enum.any?(fn {_op_id, entry} ->
+      active_join_suppression_entry?(entry, now, current_gen)
+    end)
+  end
+
+  def slack_onboarding_join_suppressed?(_connect, _channel_id), do: false
+
+  @doc """
+  Checks and single-use consumes one active batch-join suppression marker for
+  `channel_id` on `connect`. Distinguishes `{:ok, :suppressed}`,
+  `{:ok, :not_suppressed}`, and `{:error, reason}` (storage/CAS failure).
+  """
+  def consume_slack_onboarding_join_suppression(connect, channel_id)
+      when is_map(connect) and is_binary(channel_id) do
+    channel_id = String.trim(channel_id)
+    group_id = non_blank_binary(connect["group_id"])
+    connect_id = non_blank_binary(connect["connect_id"])
+
+    cond do
+      group_id == nil or connect_id == nil ->
+        {:ok, :not_suppressed}
+
+      not slack_onboarding_join_suppressed?(connect, channel_id) ->
+        {:ok, :not_suppressed}
+
+      true ->
+        key = Keys.ctl_im_connect(group_id, connect_id)
+        now = now()
+        current_gen = non_blank_binary(connect["connect_generation"])
+
+        case CasRecord.update(key, fn
+               %{"provider" => "slack"} = current ->
+                 suppressions =
+                   prune_join_suppressions(current["onboarding_join_suppressions"], now)
+
+                 ops = Map.get(suppressions, channel_id, %{})
+
+                 matching_op_id =
+                   ops
+                   |> Enum.filter(fn {_id, entry} ->
+                     active_join_suppression_entry?(entry, now, current_gen)
+                   end)
+                   |> Enum.min_by(fn {_id, entry} -> entry["expires_at"] || 0 end, fn -> nil end)
+                   |> case do
+                     {id, _entry} -> id
+                     nil -> nil
+                   end
+
+                 if is_binary(matching_op_id) do
+                   updated =
+                     delete_channel_op_suppression(suppressions, channel_id, matching_op_id)
+
+                   current
+                   |> Map.put("onboarding_join_suppressions", updated)
+                   |> Map.put("updated_at", now)
+                 else
+                   {:error, :not_suppressed}
+                 end
+
+               nil ->
+                 {:error, :not_found}
+
+               _other ->
+                 {:error, :not_found}
+             end) do
+          {:ok, _rec} -> {:ok, :suppressed}
+          {:error, :not_suppressed} -> {:ok, :not_suppressed}
+          {:error, reason} -> {:error, reason}
+        end
+    end
+  end
+
+  def consume_slack_onboarding_join_suppression(_connect, _channel_id), do: {:ok, :not_suppressed}
+
+  defp active_join_suppression_entry?(%{"expires_at" => exp} = entry, now, current_gen)
+       when is_integer(exp) and exp > now do
+    gen = non_blank_binary(entry["generation"])
+    gen == nil or current_gen == nil or gen == current_gen
+  end
+
+  defp active_join_suppression_entry?(_entry, _now, _current_gen), do: false
+
+  defp normalize_channel_ops(%{"expires_at" => _} = legacy_single) do
+    %{"legacy" => legacy_single}
+  end
+
+  defp normalize_channel_ops(ops) when is_map(ops), do: ops
+  defp normalize_channel_ops(_other), do: %{}
+
+  defp put_channel_op_suppression(suppressions, channel_id, op_id, entry) do
+    ops =
+      suppressions
+      |> Map.get(channel_id)
+      |> normalize_channel_ops()
+      |> Map.put(op_id, entry)
+
+    Map.put(suppressions, channel_id, ops)
+  end
+
+  defp delete_channel_op_suppression(suppressions, channel_id, op_id) do
+    ops =
+      suppressions
+      |> Map.get(channel_id)
+      |> normalize_channel_ops()
+      |> Map.delete(op_id)
+
+    if map_size(ops) == 0,
+      do: Map.delete(suppressions, channel_id),
+      else: Map.put(suppressions, channel_id, ops)
+  end
+
+  defp prune_join_suppressions(map, now) when is_map(map) do
+    Enum.reduce(map, %{}, fn {channel_id, raw_ops}, acc ->
+      valid_ops =
+        raw_ops
+        |> normalize_channel_ops()
+        |> Map.reject(fn {_op_id, entry} ->
+          not is_map(entry) or not is_integer(entry["expires_at"]) or entry["expires_at"] <= now
+        end)
+
+      if map_size(valid_ops) > 0, do: Map.put(acc, channel_id, valid_ops), else: acc
+    end)
+  end
+
+  defp prune_join_suppressions(_other, _now), do: %{}
+
+  defp bound_join_suppressions(map, max_entries) do
+    flat =
+      for {channel_id, ops} <- map,
+          {op_id, entry} <- normalize_channel_ops(ops) do
+        {channel_id, op_id, entry}
+      end
+
+    if length(flat) <= max_entries do
+      map
+    else
+      flat
+      |> Enum.sort_by(fn {_ch, _op, entry} -> entry["expires_at"] || 0 end, :desc)
+      |> Enum.take(max_entries)
+      |> Enum.reduce(%{}, fn {ch, op, entry}, acc ->
+        put_channel_op_suppression(acc, ch, op, entry)
+      end)
+    end
+  end
+
   def list_slack_bot_identity_backfill_candidates(limit \\ 100, cursor \\ nil),
     do: scan_slack_connect_page(limit, cursor, &slack_bot_identity_backfill_candidate?/1)
 
@@ -3422,6 +4087,9 @@ defmodule SalixIM.ProviderConnects do
              metadata,
              trim(source_message_id)
            ),
+         # An external Feishu, Lark or Telegram chat is answered by its own
+         # Worker. Neither the Router nor a control command sees what it says.
+         :none <- SalixIM.PrivacyCftRouter.take(group, metadata, trim(source_message_id), opts),
          # A `<salix-command>` block in what the SENDER TYPED is an instruction
          # to Salix, not agent input. Interception is here — the single funnel
          # every provider inbound crosses — so no provider can deliver such a
@@ -3516,7 +4184,7 @@ defmodule SalixIM.ProviderConnects do
              payload,
              metadata
            ) do
-        {:ok, _status} ->
+        {:ok, appended} ->
           SalixIM.QQTiming.measure("inbound_status", fn ->
             SalixIM.PrivateChatStatus.record_inbound(
               group_id,
@@ -3539,7 +4207,15 @@ defmodule SalixIM.ProviderConnects do
             )
           end
 
-          {:ok, :queued}
+          if Keyword.get(opts, :return_inserted?, false) do
+            {:ok,
+             %{
+               status: :queued,
+               inserted: is_map(appended) and Map.get(appended, "inserted") == true
+             }}
+          else
+            {:ok, :queued}
+          end
 
         {:error, reason} ->
           {:error, reason}
@@ -3801,11 +4477,15 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
+  @doc """
+  Forgets the WeChat reply context a refused send used. `:ok` when this call
+  forgot it, `:unchanged` when it was gone or a newer one had replaced it.
+  """
   def clear_wechat_im_context(group_id, connect_id, expected_context_token) do
     expected = trim(expected_context_token)
 
     if expected == "" or trim(group_id) == "" or trim(connect_id) == "" do
-      :ok
+      :unchanged
     else
       update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
         if rec["provider"] == "wechat" and is_nil(rec["deleted_at"]) and
@@ -3815,12 +4495,12 @@ defmodule SalixIM.ProviderConnects do
           |> Map.delete("latest_context_message_id")
           |> Map.put("updated_at", now())
         else
-          {:unchanged, rec}
+          {:error, :context_replaced}
         end
       end)
       |> case do
         {:ok, _} -> :ok
-        {:error, :not_found} -> :ok
+        {:error, reason} when reason in [:not_found, :context_replaced] -> :unchanged
         other -> other
       end
     end

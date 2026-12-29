@@ -1,0 +1,206 @@
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "share_qr_svg caches identical SVG strings across calls" {
+  let first = share_qr_svg(comma_ios_store_url, true, "#1A1B1E")
+  let second = share_qr_svg(comma_ios_store_url, true, "#1A1B1E")
+  assert(first is Some(_), "expected iOS QR SVG")
+  assert(first == second, "expected cached QR SVG to match")
+}
+
+test "widget_share_poster_height stays balanced for regular and large widgets" {
+  let h_reg = widget_share_poster_height(comma_app_state::WidgetSize::Regular)
+  let h_large = widget_share_poster_height(comma_app_state::WidgetSize::Large)
+  assert(h_reg >= 520.0, "regular poster height >= 520")
+  assert(h_large >= h_reg, "large poster height >= regular")
+  assert(h_large <= 760.0, "large poster height <= 760")
+}
+
+test "open_widget_share_image ignores making widgets and opens ready widgets" {
+  reset_share_image()
+  let m = comma_app_state::AppModel::new()
+  let making_w = comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new("w-making", "home", comma_app_state::HomeWidgetKind::HomePage, comma_app_state::WidgetSize::Regular, title="Loading"),
+    asked: Some(comma_app_state::HomeWidgetAsk::{ text: "weather", sent: "weather", at_ms: 1000L, failed: false, thread: "home" }),
+  }
+  open_widget_share_image(m, making_w, 1798514600000L)
+  assert(!signals::untracked(fn() { sh_share_image_open.get() }), "making widget should not open share dialog")
+
+  let ready_w = comma_app_state::HomeWidget::new("w-meetings", "home", comma_app_state::HomeWidgetKind::HomeBuiltin("meetings"), comma_app_state::WidgetSize::Large, title="Upcoming Meetings")
+  open_widget_share_image(m, ready_w, 1798514600000L)
+  assert(signals::untracked(fn() { sh_share_image_open.get() }), "ready widget should open share dialog")
+  match signals::untracked(fn() { sh_share_image_target.get() }) {
+    Some(ShareImageTarget::ShareWidget(wp, date)) => {
+      assert(wp.widget.id == "w-meetings", "widget id should match")
+      assert(date.length() == 10, "swiss date should be YYYY.MM.DD")
+    }
+    _ => assert(false, "expected ShareWidget target")
+  }
+  reset_share_image()
+  assert(!signals::untracked(fn() { sh_share_image_open.get() }), "reset_share_image should close dialog")
+  assert(signals::untracked(fn() { sh_share_image_target.get() is None }), "reset_share_image should clear target payload")
+}
+
+test "widget_share_poster_node enforces Space theme_scope across App Dark + Light Space and App Light + Dark Space" {
+  reset_share_image()
+  let m = comma_app_state::AppModel::new()
+  let light_theme = comma_app_state::SpaceTheme::{
+    mode: comma_app_state::SpaceThemeMode::ThemeLight,
+    points: [(0.25, 0.25), (0.78, 0.72)],
+    intensity: 0.45,
+    grain: 0.0,
+  }
+  let dark_theme = comma_app_state::SpaceTheme::{
+    mode: comma_app_state::SpaceThemeMode::ThemeDark,
+    points: [(0.2, 0.3), (0.5, 0.6), (0.85, 0.2)],
+    intensity: 0.5,
+    grain: 0.0,
+  }
+  let w = comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(
+      "w-surface",
+      "home",
+      comma_app_state::HomeWidgetKind::HomePage,
+      comma_app_state::WidgetSize::Regular,
+      title="Weather",
+    ),
+    page: Some(comma_app_state::UiWidget::{
+      id: "u-weather",
+      message_id: "m-weather",
+      thread: "home",
+      title: "Weather",
+      summary: "Weather",
+      content_id: "",
+      state_key: "state-weather",
+      payload_json: "{\"version\":1,\"summary\":\"Weather\",\"view\":{\"type\":\"surface\",\"title\":\"Tokyo\",\"children\":[{\"type\":\"metric\",\"label\":\"Temp\",\"value\":21,\"unit\":\"C\"}]}}",
+      origin_task_id: "",
+    }),
+  }
+  let wp_light = WidgetSharePayload::{ widget: w, title: "Weather", space_name: "Morning", theme: light_theme, is_dark: true }
+  let wp_dark = WidgetSharePayload::{ widget: w, title: "Weather", space_name: "Night", theme: dark_theme, is_dark: false }
+
+  // Poster ground and ThemeScope follow resolved Space theme tokens (not inverted app dark flag).
+  let light_ground = widget_share_poster_ground(wp_light)
+  let dark_ground = widget_share_poster_ground(wp_dark)
+  assert(light_ground != dark_ground, "light and dark Space poster grounds must differ")
+  assert(dark_ground != sh_paper, "dark Space poster ground must not fall back to white sh_paper")
+  assert(page_is_card(w), "surface declarative widget should report page_is_card=true for single border")
+
+  // Verify theme_scope resolves Light for Light Space even under App Dark, and Dark for Dark Space even under App Light.
+  let light_scoped_dark = comma_ui::theme_scope(widget_share_poster_scope(wp_light), fn() { comma_ui::is_dark() })
+  let dark_scoped_dark = comma_ui::theme_scope(widget_share_poster_scope(wp_dark), fn() { comma_ui::is_dark() })
+  assert(!light_scoped_dark, "Light Space poster scope must resolve to light mode even when app/system is dark")
+  assert(dark_scoped_dark, "Dark Space poster scope must resolve to dark mode even when app/system is light")
+
+  // Mount full dialog with both Light Space and Dark 3-stop Space payloads cleanly.
+  let t = page(m, w=1200.0, h=860.0)
+  sh_share_image_target.set(Some(ShareImageTarget::ShareWidget(wp_light, "2026.12.29")))
+  sh_share_image_open.set(true)
+  t.frame()
+  t.frame()
+  for d in t.drawn() {
+    assert(d.words != "Morning", "poster footer must not draw Space name subtitle")
+  }
+  sh_share_image_target.set(Some(ShareImageTarget::ShareWidget(wp_dark, "2026.12.29")))
+  t.frame()
+  t.frame()
+  for d in t.drawn() {
+    assert(d.words != "Night", "poster footer must not draw Space name subtitle in dark mode")
+  }
+  reset_share_image()
+}
+
+test "share_qr_svg cache stays bounded across >16 entries" {
+  for i in 0..<24 {
+    let _ = share_qr_svg("https://comma.surf/t/\{i}", true, "#1A1B1E")
+  }
+  assert(sh_qr_svg_cache.length() <= sh_qr_svg_cache_max, "QR SVG cache must stay bounded")
+}
+
+test "widget poster background presets and custom RGB-to-SpaceTheme preserve contrast and reset cleanly" {
+  reset_share_image()
+  assert(sh_widget_poster_presets.length() >= 7, "expected at least 7 curated poster presets")
+
+  // Extreme light (#FFFFFF), extreme dark (#000000), bright yellow (#FFFF00), deep blue (#0B1B4D).
+  let white_t = widget_poster_rgb_to_space_theme(255, 255, 255)
+  assert(white_t.mode == comma_app_state::SpaceThemeMode::ThemeLight, "white must resolve to ThemeLight")
+  assert(white_t.points.length() == 0, "achromatic white maps to plain light")
+
+  let black_t = widget_poster_rgb_to_space_theme(0, 0, 0)
+  assert(black_t.mode == comma_app_state::SpaceThemeMode::ThemeDark, "black must resolve to ThemeDark")
+  assert(black_t.points.length() == 0, "achromatic black maps to plain dark")
+
+  let yellow_t = widget_poster_rgb_to_space_theme(255, 255, 0)
+  assert(yellow_t.mode == comma_app_state::SpaceThemeMode::ThemeLight, "bright yellow must resolve to ThemeLight")
+  assert(yellow_t.points.length() == 1, "saturated yellow produces wheel point")
+
+  let deep_blue_t = widget_poster_rgb_to_space_theme(11, 27, 77)
+  assert(deep_blue_t.mode == comma_app_state::SpaceThemeMode::ThemeDark, "deep blue must resolve to ThemeDark")
+  assert(deep_blue_t.points.length() == 1, "saturated deep blue produces wheel point")
+
+  // Switching background bumps sh_copy_gen so in-flight exports cannot write stale colors, and reset clears override.
+  let gen_before = sh_copy_gen.v
+  set_widget_poster_theme_override(Some(deep_blue_t))
+  assert(sh_copy_gen.v > gen_before, "changing poster background must bump sh_copy_gen")
+  assert(signals::untracked(fn() { sh_widget_poster_theme.get() is Some(_) }), "override signal should be set")
+
+  set_widget_poster_theme_override(None)
+  assert(signals::untracked(fn() { sh_widget_poster_theme.get() is None }), "restoring default should clear override")
+
+  set_widget_poster_theme_override(Some(yellow_t))
+  reset_share_image()
+  assert(signals::untracked(fn() { sh_widget_poster_theme.get() is None }), "reset_share_image must clear theme override")
+  assert(!signals::untracked(fn() { sh_widget_custom_picker_open.get() }), "reset_share_image must close custom picker")
+  assert(!signals::untracked(fn() { sh_widget_custom_dark.get() }), "reset_share_image must reset custom dark toggle")
+}
+
+test "switching widget poster background color repaints with zero layout reflow (laid == 0)" {
+  reset_share_image()
+  let m = comma_app_state::AppModel::new()
+  let w = comma_app_state::HomeWidget::{
+    ..comma_app_state::HomeWidget::new(
+      "w-laid-zero",
+      "home",
+      comma_app_state::HomeWidgetKind::HomePage,
+      comma_app_state::WidgetSize::Regular,
+      title="Weather",
+    ),
+    page: Some(comma_app_state::UiWidget::{
+      id: "u-laid",
+      message_id: "m-laid",
+      thread: "home",
+      title: "Weather",
+      summary: "Weather",
+      content_id: "",
+      state_key: "state-laid",
+      payload_json: "{\"version\":1,\"summary\":\"Weather\",\"view\":{\"type\":\"surface\",\"title\":\"Tokyo\",\"children\":[{\"type\":\"metric\",\"label\":\"Temp\",\"value\":21,\"unit\":\"C\"}]}}",
+      origin_task_id: "",
+    }),
+  }
+  let wp = WidgetSharePayload::{
+    widget: w,
+    title: "Weather",
+    space_name: "Morning",
+    theme: comma_app_state::SpaceTheme::plain(),
+    is_dark: false,
+  }
+  let t = page(m, w=1200.0, h=860.0)
+  sh_share_image_target.set(Some(ShareImageTarget::ShareWidget(wp, "2026.12.29")))
+  sh_share_image_open.set(true)
+  t.run_for(400.0)
+  let _ = t.frame_perf().tree_laid
+  // Switch through presets and back to default: pure paint update, zero layout passes.
+  set_widget_poster_theme_override(Some(sh_widget_poster_presets[1].1))
+  t.frame()
+  assert(t.frame_perf().tree_laid == 0, "switching to Ink preset must cause zero layout reflow")
+  set_widget_poster_theme_override(Some(sh_widget_poster_presets[6].1))
+  t.frame()
+  assert(t.frame_perf().tree_laid == 0, "switching to Aurora 3-stop preset must cause zero layout reflow")
+  set_widget_poster_theme_override(None)
+  t.frame()
+  assert(t.frame_perf().tree_laid == 0, "restoring Space default must cause zero layout reflow")
+  reset_share_image()
+}

@@ -1,0 +1,980 @@
+// Verbatim Cue `station.db` schema (`user_version = 12`), `merged` view, all 11 `add_*_columns`
+// in-place upgrades (in exact `store.ts:open` order), and `arrival_target_slots`.
+// 100% faithful port of `systems/station/src/store/schema.ts`.
+
+import "base_codec"
+import "sql_db"
+
+fn join_lines(lines : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<lines.length() {
+    if i > 0 {
+      sb.write_byte(10 as Byte)
+    }
+    sb.write_string(lines[i])
+  }
+  sb.to_string()
+}
+
+/// Complete `SCHEMA` DDL verbatim from `systems/station/src/store/schema.ts`.
+pub fn schema_ddl() -> String {
+  join_lines([
+    "",
+    "CREATE TABLE IF NOT EXISTS archive_suggestions (",
+    "  thread INTEGER PRIMARY KEY,",
+    "  version INTEGER NOT NULL,",
+    "  at INTEGER NOT NULL",
+    ");",
+    "CREATE TABLE IF NOT EXISTS archive_policy (",
+    "  id INTEGER PRIMARY KEY,",
+    "  at INTEGER NOT NULL,",
+    "  policy TEXT NOT NULL,",
+    "  author TEXT NOT NULL,",
+    "  summary TEXT NOT NULL",
+    ");",
+    "CREATE TABLE IF NOT EXISTS archive_verdicts (",
+    "  thread INTEGER PRIMARY KEY,",
+    "  version INTEGER NOT NULL,",
+    "  at INTEGER NOT NULL,",
+    "  verdict TEXT NOT NULL",
+    ");",
+    "CREATE TABLE IF NOT EXISTS decision_checks (",
+    "  id INTEGER PRIMARY KEY,",
+    "  session TEXT NOT NULL,",
+    "  created_at INTEGER NOT NULL,",
+    "  result TEXT NOT NULL",
+    ");",
+    "CREATE TABLE IF NOT EXISTS sessions (",
+    "  key TEXT PRIMARY KEY,",
+    "  connect TEXT NOT NULL,",
+    "  scope TEXT NOT NULL,",
+    "  title TEXT,",
+    "  created_by TEXT,",
+    "  runtime TEXT NOT NULL,",
+    "  profile TEXT NOT NULL,",
+    "  profile_pinned INTEGER NOT NULL DEFAULT 0,",
+    "  model TEXT,",
+    "  effort TEXT,",
+    "  fast INTEGER,",
+    "  runtime_session_id TEXT,",
+    "  workspace TEXT NOT NULL,",
+    "  token TEXT NOT NULL UNIQUE,",
+    "  running INTEGER NOT NULL DEFAULT 0,",
+    "  created_at INTEGER NOT NULL,",
+    "  last_active_at INTEGER NOT NULL,",
+    "  archived_at INTEGER,",
+    "  archived_by TEXT,",
+    "  shown_at INTEGER,",
+    "  cwd TEXT,",
+    "  host TEXT",
+    ");",
+    "CREATE TABLE IF NOT EXISTS threads (",
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,",
+    "  surface TEXT NOT NULL,",
+    "  channel TEXT NOT NULL,",
+    "  thread_ts TEXT NOT NULL,",
+    "  title TEXT,",
+    "  created_by TEXT,",
+    "  created_at INTEGER NOT NULL,",
+    "  archived_at INTEGER,",
+    "  home TEXT,",
+    "  hidden_at INTEGER,",
+    "  hidden_by TEXT,",
+    "  shown_at INTEGER,",
+    "  auto_title TEXT,",
+    "  auto_title_n INTEGER,",
+    "  auto_title_changes INTEGER NOT NULL DEFAULT 0,",
+    "  UNIQUE (surface, channel, thread_ts)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS thread_sessions (",
+    "  thread INTEGER NOT NULL,",
+    "  session TEXT NOT NULL,",
+    "  connect TEXT NOT NULL,",
+    "  joined_at INTEGER NOT NULL,",
+    "  PRIMARY KEY (thread, session)",
+    ");",
+    "CREATE INDEX IF NOT EXISTS thread_sessions_session ON thread_sessions (session);",
+    "CREATE TABLE IF NOT EXISTS entries (",
+    "  thread INTEGER NOT NULL,",
+    "  n INTEGER NOT NULL,",
+    "  kind TEXT NOT NULL,",
+    "  target INTEGER,",
+    "  ts TEXT,",
+    "  author_kind TEXT NOT NULL,",
+    "  author TEXT NOT NULL,",
+    "  text TEXT,",
+    "  attachments TEXT,",
+    "  quotes TEXT,",
+    "  declared TEXT,",
+    "  at INTEGER NOT NULL,",
+    "  client TEXT,",
+    "  profile TEXT,",
+    "  options TEXT,",
+    "  card TEXT,",
+    "  PRIMARY KEY (thread, n)",
+    ");",
+    "CREATE UNIQUE INDEX IF NOT EXISTS entries_ts ON entries (thread, ts) WHERE ts IS NOT NULL;",
+    "CREATE INDEX IF NOT EXISTS entries_target ON entries (thread, target) WHERE target IS NOT NULL;",
+    "CREATE TABLE IF NOT EXISTS deliveries (",
+    "  thread INTEGER NOT NULL,",
+    "  n INTEGER NOT NULL,",
+    "  session TEXT NOT NULL,",
+    "  delivered_at INTEGER,",
+    "  PRIMARY KEY (thread, n, session)",
+    ");",
+    "CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries (session) WHERE delivered_at IS NULL;",
+    "CREATE INDEX IF NOT EXISTS deliveries_session ON deliveries (session, thread);",
+    "CREATE TABLE IF NOT EXISTS reads (",
+    "  viewer TEXT NOT NULL,",
+    "  thread INTEGER NOT NULL,",
+    "  n INTEGER NOT NULL,",
+    "  at INTEGER NOT NULL,",
+    "  PRIMARY KEY (viewer, thread)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS profile_status (",
+    "  profile TEXT PRIMARY KEY,",
+    "  check_json TEXT, checked_at INTEGER,",
+    "  quota_json TEXT, quota_at INTEGER",
+    ");",
+    "CREATE TABLE IF NOT EXISTS bindings (",
+    "  connect TEXT PRIMARY KEY,",
+    "  session_key TEXT NOT NULL",
+    ");",
+    "CREATE TABLE IF NOT EXISTS turns (",
+    "  id TEXT PRIMARY KEY,",
+    "  session_key TEXT NOT NULL,",
+    "  kind TEXT NOT NULL,",
+    "  started_at INTEGER NOT NULL,",
+    "  ended_at INTEGER,",
+    "  outcome TEXT,",
+    "  detail TEXT,",
+    "  declared TEXT,",
+    "  wait_seconds INTEGER,",
+    "  wait_for TEXT,",
+    "  need TEXT,",
+    "  about_thread INTEGER,",
+    "  about_n INTEGER,",
+    "  about_ts TEXT",
+    ");",
+    "CREATE TABLE IF NOT EXISTS processes (",
+    "  pgid INTEGER PRIMARY KEY,",
+    "  started_at INTEGER NOT NULL,",
+    "  runtime TEXT NOT NULL,",
+    "  label TEXT NOT NULL",
+    ");",
+    "CREATE TABLE IF NOT EXISTS jobs (",
+    "  id TEXT PRIMARY KEY,",
+    "  session_key TEXT NOT NULL,",
+    "  name TEXT NOT NULL,",
+    "  command TEXT NOT NULL,",
+    "  cwd TEXT NOT NULL,",
+    "  port INTEGER,",
+    "  token TEXT NOT NULL UNIQUE,",
+    "  state TEXT NOT NULL,",
+    "  pgid INTEGER,",
+    "  exit_code INTEGER,",
+    "  started_at INTEGER NOT NULL,",
+    "  ended_at INTEGER,",
+    "  restarts INTEGER NOT NULL DEFAULT 0,",
+    "  log TEXT NOT NULL,",
+    "  watch INTEGER NOT NULL DEFAULT 0",
+    ");",
+    "CREATE INDEX IF NOT EXISTS jobs_by_session ON jobs (session_key);",
+    "CREATE TABLE IF NOT EXISTS job_notices (",
+    "  job_id TEXT NOT NULL,",
+    "  at INTEGER NOT NULL,",
+    "  text TEXT NOT NULL",
+    ");",
+    "CREATE INDEX IF NOT EXISTS job_notices_by_job ON job_notices (job_id, at);",
+    "CREATE TABLE IF NOT EXISTS identities (",
+    "  viewer TEXT NOT NULL,",
+    "  slack_user TEXT NOT NULL,",
+    "  at INTEGER NOT NULL,",
+    "  PRIMARY KEY (viewer, slack_user)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS pins (",
+    "  viewer TEXT NOT NULL,",
+    "  session TEXT NOT NULL,",
+    "  at INTEGER NOT NULL,",
+    "  PRIMARY KEY (viewer, session)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS widget_states (",
+    "  session TEXT NOT NULL,",
+    "  path TEXT NOT NULL,",
+    "  state TEXT NOT NULL,",
+    "  model TEXT,",
+    "  updated_at INTEGER NOT NULL,",
+    "  told_at INTEGER,",
+    "  PRIMARY KEY (session, path)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS items (",
+    "  thread INTEGER NOT NULL,",
+    "  key TEXT NOT NULL,",
+    "  session TEXT NOT NULL,",
+    "  title TEXT NOT NULL,",
+    "  state TEXT NOT NULL,",
+    "  waiting_on TEXT,",
+    "  ask TEXT,",
+    "  detail TEXT,",
+    "  evidence INTEGER,",
+    "  created_at INTEGER NOT NULL,",
+    "  updated_at INTEGER NOT NULL,",
+    "  PRIMARY KEY (thread, key)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS dismissed (",
+    "  viewer TEXT NOT NULL,",
+    "  thread INTEGER NOT NULL,",
+    "  n INTEGER NOT NULL,",
+    "  at INTEGER NOT NULL,",
+    "  PRIMARY KEY (viewer, thread, n)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS kept_chats (",
+    "  viewer TEXT NOT NULL,",
+    "  thread INTEGER NOT NULL,",
+    "  PRIMARY KEY (viewer, thread)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS closed_cards (",
+    "  thread INTEGER NOT NULL,",
+    "  n INTEGER NOT NULL,",
+    "  viewer TEXT NOT NULL,",
+    "  at INTEGER NOT NULL,",
+    "  PRIMARY KEY (thread, n)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS usage (",
+    "  id TEXT PRIMARY KEY,",
+    "  at INTEGER NOT NULL,",
+    "  session TEXT NOT NULL,",
+    "  turn TEXT,",
+    "  thread INTEGER,",
+    "  person TEXT,",
+    "  profile TEXT,",
+    "  runtime TEXT NOT NULL,",
+    "  model TEXT,",
+    "  subagent INTEGER NOT NULL DEFAULT 0,",
+    "  fast INTEGER NOT NULL DEFAULT 0,",
+    "  input INTEGER NOT NULL,",
+    "  cache_read INTEGER NOT NULL,",
+    "  cache_write INTEGER NOT NULL,",
+    "  cache_write_long INTEGER NOT NULL,",
+    "  output INTEGER NOT NULL",
+    ");",
+    "CREATE INDEX IF NOT EXISTS usage_at ON usage (at);",
+    "CREATE TABLE IF NOT EXISTS runtime_sessions (",
+    "  session_key TEXT NOT NULL,",
+    "  id TEXT NOT NULL,",
+    "  profile TEXT,",
+    "  at INTEGER NOT NULL,",
+    "  PRIMARY KEY (session_key, id)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS usage_files (",
+    "  path TEXT PRIMARY KEY,",
+    "  session TEXT,",
+    "  offset INTEGER NOT NULL,",
+    "  model TEXT",
+    ");",
+    "CREATE TABLE IF NOT EXISTS task_sessions (",
+    "  thread INTEGER NOT NULL,",
+    "  station TEXT NOT NULL,",
+    "  session TEXT NOT NULL,",
+    "  joined_at INTEGER NOT NULL,",
+    "  sent INTEGER NOT NULL DEFAULT 0,",
+    "  start TEXT,",
+    "  answered INTEGER,",
+    "  PRIMARY KEY (thread, station, session)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS task_posts (",
+    "  thread INTEGER NOT NULL,",
+    "  station TEXT NOT NULL,",
+    "  session TEXT NOT NULL,",
+    "  key TEXT NOT NULL,",
+    "  n INTEGER NOT NULL,",
+    "  PRIMARY KEY (thread, station, session, key)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS task_runs (",
+    "  thread INTEGER PRIMARY KEY,",
+    "  station TEXT NOT NULL,",
+    "  at INTEGER NOT NULL",
+    ");",
+    "CREATE TABLE IF NOT EXISTS tasks_elsewhere (",
+    "  thread INTEGER PRIMARY KEY,",
+    "  station TEXT NOT NULL,",
+    "  task TEXT NOT NULL,",
+    "  fetched INTEGER NOT NULL DEFAULT 0,",
+    "  answered INTEGER NOT NULL DEFAULT 0,",
+    "  UNIQUE (station, task)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS task_arrivals (",
+    "  thread INTEGER NOT NULL,",
+    "  seq INTEGER NOT NULL,",
+    "  message TEXT NOT NULL,",
+    "  PRIMARY KEY (thread, seq)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS task_arrival_slots (",
+    "  thread INTEGER NOT NULL,",
+    "  seq INTEGER NOT NULL,",
+    "  slot TEXT NOT NULL,",
+    "  PRIMARY KEY (thread, seq, slot)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS task_arrival_counts (",
+    "  thread INTEGER NOT NULL,",
+    "  slot TEXT NOT NULL,",
+    "  pending_count INTEGER NOT NULL DEFAULT 0,",
+    "  PRIMARY KEY (thread, slot)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS task_session_slots (",
+    "  thread INTEGER NOT NULL,",
+    "  slot TEXT NOT NULL,",
+    "  session TEXT NOT NULL,",
+    "  is_primary INTEGER NOT NULL DEFAULT 0,",
+    "  answered INTEGER NOT NULL DEFAULT 0,",
+    "  PRIMARY KEY (thread, slot)",
+    ");",
+    "CREATE INDEX IF NOT EXISTS task_session_slots_session ON task_session_slots (session);",
+    "CREATE TABLE IF NOT EXISTS task_slot_deliveries (",
+    "  thread INTEGER NOT NULL,",
+    "  seq INTEGER NOT NULL,",
+    "  slot TEXT NOT NULL,",
+    "  session TEXT NOT NULL DEFAULT '',",
+    "  delivered_at INTEGER NOT NULL,",
+    "  PRIMARY KEY (thread, seq, slot, session)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS task_invite_decisions (",
+    "  invite_id TEXT PRIMARY KEY,",
+    "  group_id TEXT NOT NULL,",
+    "  conversation_id TEXT NOT NULL,",
+    "  slot TEXT NOT NULL,",
+    "  decision TEXT NOT NULL,",
+    "  reason TEXT NOT NULL,",
+    "  created_at INTEGER NOT NULL",
+    ");",
+    "CREATE INDEX IF NOT EXISTS task_invite_decisions_conv ON task_invite_decisions (group_id, conversation_id);",
+    "CREATE TABLE IF NOT EXISTS task_revoked_claims (",
+    "  station TEXT NOT NULL,",
+    "  task TEXT NOT NULL,",
+    "  slot TEXT NOT NULL,",
+    "  claim_token TEXT NOT NULL,",
+    "  revoked_at INTEGER NOT NULL,",
+    "  PRIMARY KEY (station, task, slot, claim_token)",
+    ");",
+    "CREATE TABLE IF NOT EXISTS meta (",
+    "  key TEXT PRIMARY KEY,",
+    "  value TEXT NOT NULL",
+    ");",
+    "CREATE TABLE IF NOT EXISTS task_index (",
+    "  thread INTEGER PRIMARY KEY,",
+    "  rev INTEGER NOT NULL,",
+    "  json TEXT NOT NULL,",
+    "  removed INTEGER NOT NULL DEFAULT 0,",
+    "  marked TEXT,",
+    "  host TEXT",
+    ");",
+    "CREATE INDEX IF NOT EXISTS task_index_rev ON task_index (rev);",
+    "CREATE TABLE IF NOT EXISTS stats_index (",
+    "  key TEXT PRIMARY KEY,",
+    "  source TEXT NOT NULL,",
+    "  kind TEXT NOT NULL,",
+    "  rev INTEGER NOT NULL,",
+    "  json TEXT NOT NULL,",
+    "  removed INTEGER NOT NULL DEFAULT 0",
+    ");",
+    "CREATE INDEX IF NOT EXISTS stats_index_rev ON stats_index (rev);",
+    "",
+  ])
+}
+
+/// Complete `MERGED` view DDL verbatim from `systems/station/src/store/schema.ts`.
+pub fn merged_view_ddl() -> String {
+  join_lines([
+    "CREATE VIEW merged AS",
+    "  SELECT m.thread, m.n, m.ts, m.author_kind, m.author,",
+    "    CASE WHEN e.n IS NULL THEN m.text ELSE e.text END AS text,",
+    "    CASE WHEN e.n IS NULL THEN m.attachments ELSE e.attachments END AS attachments,",
+    "    CASE WHEN e.n IS NULL THEN m.quotes ELSE e.quotes END AS quotes,",
+    "    m.declared, m.client, m.agent_identity, m.at AS created_at, e.at AS edited_at",
+    "  FROM entries m",
+    "  LEFT JOIN entries e ON e.thread = m.thread",
+    "    AND e.n = (SELECT MAX(x.n) FROM entries x WHERE x.thread = m.thread AND x.target = m.n)",
+    "  WHERE m.kind = 'message';",
+  ])
+}
+
+fn ensure_column(db : sql_db::Db, table : String, column : String, kind : String) -> Result[Unit, StoreError] {
+  let exists = match db.has_column(table, column) {
+    Ok(b) => b
+    Err(e) => return Err(sql_err(e))
+  }
+  if !exists {
+    match db.exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + kind) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  }
+  Ok(())
+}
+
+/// 1. `addArchiveColumns`
+pub fn add_archive_columns(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "sessions", "archived_by", "TEXT")?
+  ensure_column(db, "sessions", "shown_at", "INTEGER")?
+  ensure_column(db, "sessions", "cwd", "TEXT")?
+  ensure_column(db, "sessions", "fast", "INTEGER")?
+  ensure_column(db, "sessions", "host", "TEXT")?
+  ensure_column(db, "task_index", "host", "TEXT")?
+  ensure_column(db, "turns", "wait_seconds", "INTEGER")?
+  ensure_column(db, "turns", "wait_for", "TEXT")?
+  ensure_column(db, "sessions", "told_notes", "INTEGER")?
+  ensure_column(db, "turns", "need", "TEXT")?
+  ensure_column(db, "turns", "about_thread", "INTEGER")?
+  ensure_column(db, "turns", "about_n", "INTEGER")?
+  ensure_column(db, "turns", "about_ts", "TEXT")?
+  ensure_column(db, "turns", "profile", "TEXT")?
+  ensure_column(db, "turns", "person", "TEXT")?
+  ensure_column(db, "turns", "thread", "INTEGER")?
+  let has_home = match db.has_column("threads", "home") {
+    Ok(b) => b
+    Err(e) => return Err(sql_err(e))
+  }
+  if has_home {
+    return Ok(())
+  }
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      match d.exec("ALTER TABLE threads ADD COLUMN home TEXT") {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match d.exec("ALTER TABLE threads ADD COLUMN hidden_at INTEGER") {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match d.exec("ALTER TABLE threads ADD COLUMN hidden_by TEXT") {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match d.exec("ALTER TABLE threads ADD COLUMN shown_at INTEGER") {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match d.exec(
+        "UPDATE threads SET home = (SELECT ts.session FROM thread_sessions ts WHERE ts.thread = threads.id ORDER BY ts.joined_at, ts.rowid LIMIT 1) WHERE surface = 'ember' AND id = (SELECT MIN(t2.id) FROM threads t2 JOIN thread_sessions ts2 ON ts2.thread = t2.id WHERE t2.surface = 'ember' AND ts2.session = (SELECT ts.session FROM thread_sessions ts WHERE ts.thread = threads.id ORDER BY ts.joined_at, ts.rowid LIMIT 1))",
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match d.exec("UPDATE sessions SET archived_by = 'manual' WHERE archived_at IS NOT NULL AND archived_by IS NULL") {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      match d.exec(
+        "UPDATE threads SET hidden_at = (SELECT archived_at FROM sessions WHERE key = threads.home), hidden_by = 'manual' WHERE home IN (SELECT key FROM sessions WHERE archived_at IS NOT NULL)",
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      Ok(())
+    },
+    sql_err,
+  )
+}
+
+/// 2. `addClientColumn`
+pub fn add_client_column(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "entries", "agent_identity", "TEXT")?
+  ensure_column(db, "entries", "client", "TEXT")?
+  ensure_column(db, "entries", "profile", "TEXT")?
+  ensure_column(db, "entries", "options", "TEXT")?
+  ensure_column(db, "entries", "card", "TEXT")?
+  match db.exec("CREATE INDEX IF NOT EXISTS entries_options ON entries (thread, n) WHERE options IS NOT NULL") {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  match db.exec("CREATE INDEX IF NOT EXISTS entries_cards ON entries (thread, n) WHERE card IS NOT NULL") {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  match db.exec(
+    "CREATE INDEX IF NOT EXISTS entries_people_at ON entries (at) WHERE author_kind = 'person' AND kind = 'message'",
+  ) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  let has_client = match db.has_column("merged", "client") {
+    Ok(b) => b
+    Err(e) => return Err(sql_err(e))
+  }
+  let has_ident = match db.has_column("merged", "agent_identity") {
+    Ok(b) => b
+    Err(e) => return Err(sql_err(e))
+  }
+  if !has_client || !has_ident {
+    db.tx_err(
+      fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+        match d.exec("DROP VIEW IF EXISTS merged") {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+        match d.exec(merged_view_ddl()) {
+          Ok(_) => ()
+          Err(e) => return Err(sql_err(e))
+        }
+        Ok(())
+      },
+      sql_err,
+    )?
+  }
+  Ok(())
+}
+
+/// 3. `addAutoTitleColumns`
+pub fn add_auto_title_columns(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "threads", "auto_title", "TEXT")?
+  ensure_column(db, "threads", "auto_title_n", "INTEGER")?
+  ensure_column(db, "threads", "auto_title_changes", "INTEGER NOT NULL DEFAULT 0")
+}
+
+/// 4. `addWatchColumn`
+pub fn add_watch_column(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "jobs", "watch", "INTEGER NOT NULL DEFAULT 0")
+}
+
+/// 5. `addTaskSentColumn`
+pub fn add_task_sent_column(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "task_sessions", "sent", "INTEGER NOT NULL DEFAULT 0")
+}
+
+/// 6. `addTaskStartColumn`
+pub fn add_task_start_column(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "task_sessions", "start", "TEXT")
+}
+
+/// 7. `addTaskAnsweredColumn`
+pub fn add_task_answered_column(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "tasks_elsewhere", "answered", "INTEGER NOT NULL DEFAULT 0")?
+  ensure_column(db, "task_sessions", "answered", "INTEGER")
+}
+
+/// 8. `addTaskLabelsColumn`
+pub fn add_task_labels_column(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "task_index", "labels", "TEXT")
+}
+
+/// 9. `addMilestonesColumn`
+pub fn add_milestones_column(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "entries", "milestones", "TEXT")
+}
+
+/// 10. `addRuntimeSessionRuntimeColumn`
+pub fn add_runtime_session_runtime_column(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "runtime_sessions", "runtime", "TEXT")
+}
+
+/// Exact port of `schema.ts:arrivalTargetSlots`.
+pub fn arrival_target_slots(message : Option[base_codec::Json]) -> Array[String] {
+  let msg = match message {
+    Some(v) => v
+    None => return ["*"]
+  }
+  let deliver_opt : Option[Array[String]] = match base_codec::json_get(msg, "deliver_to_slots") {
+    Some(base_codec::Json::Arr(items)) => {
+      let seen : Map[String, Bool] = Map::new()
+      let list : Array[String] = []
+      for i in 0..<items.length() {
+        match items[i] {
+          base_codec::Json::Str(s) if s.length() > 0 =>
+          if !seen.contains(s) {
+            seen.set(s, true)
+            list.push(s)
+          }
+          _ => ()
+        }
+      }
+      Some(list)
+    }
+    _ => None
+  }
+  let visible_opt : Option[Array[String]] = match base_codec::json_get(msg, "visible_to_slots") {
+    Some(base_codec::Json::Arr(items)) => {
+      let seen : Map[String, Bool] = Map::new()
+      let list : Array[String] = []
+      for i in 0..<items.length() {
+        match items[i] {
+          base_codec::Json::Str(s) if s.length() > 0 =>
+          if !seen.contains(s) {
+            seen.set(s, true)
+            list.push(s)
+          }
+          _ => ()
+        }
+      }
+      Some(list)
+    }
+    _ => None
+  }
+  match (deliver_opt, visible_opt) {
+    (None, None) => ["*"]
+    (Some(d), Some(v)) => {
+      let vis_set : Map[String, Bool] = Map::new()
+      for i in 0..<v.length() {
+        vis_set.set(v[i], true)
+      }
+      let out : Array[String] = []
+      for i in 0..<d.length() {
+        if vis_set.contains(d[i]) {
+          out.push(d[i])
+        }
+      }
+      out
+    }
+    (Some(d), None) => d
+    (None, Some(v)) => v
+  }
+}
+
+struct SlotInfo {
+  session : String
+  answered : Int64
+}
+
+/// 11. `addMultiSessionTaskColumns`
+pub fn add_multi_session_task_columns(db : sql_db::Db) -> Result[Unit, StoreError] {
+  ensure_column(db, "entries", "deliver_to_slots", "TEXT")?
+  ensure_column(db, "entries", "visible_to_slots", "TEXT")?
+  ensure_column(db, "tasks_elsewhere", "roster", "TEXT")?
+  ensure_column(db, "sessions", "person", "TEXT")?
+  ensure_column(db, "task_session_slots", "claim_token", "TEXT")?
+  ensure_column(db, "task_session_slots", "claim_shared", "INTEGER NOT NULL DEFAULT 0")?
+  let has_committed = match db.has_column("task_session_slots", "claim_committed") {
+    Ok(b) => b
+    Err(e) => return Err(sql_err(e))
+  }
+  if !has_committed {
+    match db.exec("ALTER TABLE task_session_slots ADD COLUMN claim_committed INTEGER NOT NULL DEFAULT 0") {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    match db.exec("UPDATE task_session_slots SET claim_committed = 1 WHERE claim_token IS NULL OR claim_shared = 1") {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  }
+  ensure_column(db, "task_session_slots", "invite_id", "TEXT")?
+  ensure_column(db, "threads", "ts_indexed", "INTEGER NOT NULL DEFAULT 0")?
+  // Verbatim indentation from `schema.ts:addMultiSessionTaskColumns` so `sqlite_master.sql` matches byte-for-byte.
+  let claims_ddl = join_lines([
+    "",
+    "    CREATE TABLE IF NOT EXISTS task_session_claims (",
+    "      thread INTEGER NOT NULL,",
+    "      slot TEXT NOT NULL,",
+    "      session TEXT NOT NULL,",
+    "      claim_token TEXT NOT NULL,",
+    "      committed INTEGER NOT NULL DEFAULT 0,",
+    "      PRIMARY KEY (thread, slot, claim_token)",
+    "    );",
+    "    CREATE TABLE IF NOT EXISTS task_revoked_claims (",
+    "      station TEXT NOT NULL,",
+    "      task TEXT NOT NULL,",
+    "      slot TEXT NOT NULL,",
+    "      claim_token TEXT NOT NULL,",
+    "      revoked_at INTEGER NOT NULL,",
+    "      PRIMARY KEY (station, task, slot, claim_token)",
+    "    );",
+    "    CREATE TABLE IF NOT EXISTS entry_ts_index (",
+    "      thread INTEGER NOT NULL,",
+    "      ts TEXT NOT NULL,",
+    "      n INTEGER NOT NULL,",
+    "      PRIMARY KEY (thread, ts)",
+    "    );",
+    "  ",
+  ])
+  match db.exec(claims_ddl) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  ensure_column(db, "task_session_claims", "committed", "INTEGER NOT NULL DEFAULT 0")?
+  let has_deliv_session = match db.has_column("task_slot_deliveries", "session") {
+    Ok(b) => b
+    Err(e) => return Err(sql_err(e))
+  }
+  if !has_deliv_session {
+    let migrate_deliv = join_lines([
+      "",
+      "      ALTER TABLE task_slot_deliveries RENAME TO task_slot_deliveries_old;",
+      "      CREATE TABLE task_slot_deliveries (",
+      "        thread INTEGER NOT NULL,",
+      "        seq INTEGER NOT NULL,",
+      "        slot TEXT NOT NULL,",
+      "        session TEXT NOT NULL DEFAULT '',",
+      "        delivered_at INTEGER NOT NULL,",
+      "        PRIMARY KEY (thread, seq, slot, session)",
+      "      );",
+      "      INSERT INTO task_slot_deliveries (thread, seq, slot, session, delivered_at)",
+      "      SELECT thread, seq, slot, '', delivered_at FROM task_slot_deliveries_old;",
+      "      DROP TABLE task_slot_deliveries_old;",
+      "    ",
+    ])
+    match db.exec(migrate_deliv) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+  }
+  let arrivals_ddl = join_lines([
+    "",
+    "    CREATE TABLE IF NOT EXISTS task_arrival_slots (",
+    "      thread INTEGER NOT NULL,",
+    "      seq INTEGER NOT NULL,",
+    "      slot TEXT NOT NULL,",
+    "      PRIMARY KEY (thread, seq, slot)",
+    "    );",
+    "    CREATE TABLE IF NOT EXISTS task_arrival_counts (",
+    "      thread INTEGER NOT NULL,",
+    "      slot TEXT NOT NULL,",
+    "      pending_count INTEGER NOT NULL DEFAULT 0,",
+    "      PRIMARY KEY (thread, slot)",
+    "    );",
+    "  ",
+  ])
+  match db.exec(arrivals_ddl) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  // Deterministically rebuild task_arrival_slots & task_arrival_counts inside one transaction.
+  db.tx_err(
+    fn(d : sql_db::Db) -> Result[Unit, StoreError] {
+      match d.exec("DELETE FROM task_arrival_slots; DELETE FROM task_arrival_counts;") {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      let arrivals : Array[(Int64, Int64, String)] = []
+      match d.each_row_args(
+        "SELECT thread, seq, message FROM task_arrivals",
+        [],
+        fn(cur : sql_db::RowCursor) {
+          arrivals.push((cur.raw_i64(0), cur.raw_i64(1), cur.str(2)))
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      if arrivals.length() == 0 {
+        return Ok(())
+      }
+      let slots_by_thread : Map[Int64, Map[String, SlotInfo]] = Map::new()
+      let slot_order_by_thread : Map[Int64, Array[String]] = Map::new()
+      match d.each_row_args(
+        "SELECT thread, slot, session, answered FROM task_session_slots",
+        [],
+        fn(cur : sql_db::RowCursor) {
+          let tid = cur.raw_i64(0)
+          let slot = cur.str(1)
+          let sess = cur.str(2)
+          let ans = cur.i64(3, 0L)
+          match slots_by_thread.get(tid) {
+            Some(m) => {
+              if !m.contains(slot) {
+                match slot_order_by_thread.get(tid) {
+                  Some(ord) => ord.push(slot)
+                  None => ()
+                }
+              }
+              m.set(slot, SlotInfo::{ session: sess, answered: ans })
+            }
+            None => {
+              let m : Map[String, SlotInfo] = Map::new()
+              m.set(slot, SlotInfo::{ session: sess, answered: ans })
+              slots_by_thread.set(tid, m)
+              slot_order_by_thread.set(tid, [slot])
+            }
+          }
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      let elsewhere_answered : Map[Int64, Int64] = Map::new()
+      match d.each_row_args(
+        "SELECT thread, answered FROM tasks_elsewhere",
+        [],
+        fn(cur : sql_db::RowCursor) {
+          elsewhere_answered.set(cur.raw_i64(0), cur.i64(1, 0L))
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      let delivered_set : Map[String, Bool] = Map::new()
+      match d.each_row_args(
+        "SELECT thread, seq, slot, session FROM task_slot_deliveries",
+        [],
+        fn(cur : sql_db::RowCursor) {
+          let key = cur.raw_i64(0).to_string() + ":" + cur.raw_i64(1).to_string() + ":" + cur.str(2) + ":" + cur.str(3)
+          delivered_set.set(key, true)
+        },
+      ) {
+        Ok(_) => ()
+        Err(e) => return Err(sql_err(e))
+      }
+      for i in 0..<arrivals.length() {
+        let (tid, seq, msg_raw) = arrivals[i]
+        let raw_slots = match base_codec::json_parse(msg_raw) {
+          base_codec::JsonParseResult::Ok(parsed) => arrival_target_slots(Some(parsed))
+          base_codec::JsonParseResult::Err(_) => ["*"]
+        }
+        match slots_by_thread.get(tid) {
+          Some(thread_slots) if thread_slots.length() > 0 => {
+            let mut has_star = false
+            for j in 0..<raw_slots.length() {
+              if raw_slots[j] == "*" {
+                has_star = true
+                break
+              }
+            }
+            let expanded = if has_star {
+              match slot_order_by_thread.get(tid) {
+                Some(ord) => ord
+                None => []
+              }
+            } else {
+              raw_slots
+            }
+            let seen : Map[String, Bool] = Map::new()
+            for j in 0..<expanded.length() {
+              let s = expanded[j]
+              if seen.contains(s) {
+                continue
+              }
+              seen.set(s, true)
+              match thread_slots.get(s) {
+                Some(info) => {
+                  if seq <= info.answered {
+                    continue
+                  }
+                  let dkey = tid.to_string() + ":" + seq.to_string() + ":" + s + ":" + info.session
+                  if delivered_set.contains(dkey) {
+                    continue
+                  }
+                }
+                None => ()
+              }
+              let changes = match d.run_args(
+                "INSERT OR IGNORE INTO task_arrival_slots (thread, seq, slot) VALUES (?, ?, ?)",
+                [sql_db::SqlArg::I64(tid), sql_db::SqlArg::I64(seq), sql_db::SqlArg::Str(s)],
+              ) {
+                Ok(c) => c
+                Err(e) => return Err(sql_err(e))
+              }
+              if changes > 0 {
+                match d.run_args(
+                  "INSERT INTO task_arrival_counts (thread, slot, pending_count) VALUES (?, ?, 1) ON CONFLICT (thread, slot) DO UPDATE SET pending_count = pending_count + 1",
+                  [sql_db::SqlArg::I64(tid), sql_db::SqlArg::Str(s)],
+                ) {
+                  Ok(_) => ()
+                  Err(e) => return Err(sql_err(e))
+                }
+              }
+            }
+          }
+          _ => {
+            let ans = match elsewhere_answered.get(tid) {
+              Some(v) => v
+              None => 0L
+            }
+            if seq <= ans {
+              continue
+            }
+            let seen : Map[String, Bool] = Map::new()
+            for j in 0..<raw_slots.length() {
+              let s = raw_slots[j]
+              if seen.contains(s) {
+                continue
+              }
+              seen.set(s, true)
+              let changes = match d.run_args(
+                "INSERT OR IGNORE INTO task_arrival_slots (thread, seq, slot) VALUES (?, ?, ?)",
+                [sql_db::SqlArg::I64(tid), sql_db::SqlArg::I64(seq), sql_db::SqlArg::Str(s)],
+              ) {
+                Ok(c) => c
+                Err(e) => return Err(sql_err(e))
+              }
+              if changes > 0 {
+                match d.run_args(
+                  "INSERT INTO task_arrival_counts (thread, slot, pending_count) VALUES (?, ?, 1) ON CONFLICT (thread, slot) DO UPDATE SET pending_count = pending_count + 1",
+                  [sql_db::SqlArg::I64(tid), sql_db::SqlArg::Str(s)],
+                ) {
+                  Ok(_) => ()
+                  Err(e) => return Err(sql_err(e))
+                }
+              }
+            }
+          }
+        }
+      }
+      Ok(())
+    },
+    sql_err,
+  )
+}
+
+/// Initialize pragmas, guard schema version == 12, create base schema, run all 11 `add_*_columns`
+/// in exact `store.ts:open` order, and stamp `PRAGMA user_version = 12`.
+pub fn init_schema(db : sql_db::Db, path : String) -> Result[Unit, StoreError] {
+  match db.set_busy_timeout_ms(5000) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  // Check existing schema version BEFORE `PRAGMA journal_mode = WAL` so opening an incompatible
+  // (e.g. newer user_version > 12) database never mutates file bytes or creates `-wal`/`-shm` sidecars.
+  let has_tables = match db.has_schema("table", "sessions") {
+    Ok(b) => b
+    Err(e) => return Err(sql_err(e))
+  }
+  if has_tables {
+    let mut version : Int64 = 0L
+    match db.each_row_args(
+      "PRAGMA user_version",
+      [],
+      fn(cur : sql_db::RowCursor) {
+        version = cur.raw_i64(0)
+      },
+    ) {
+      Ok(_) => ()
+      Err(e) => return Err(sql_err(e))
+    }
+    if version != SCHEMA_VERSION.to_int64() {
+      return Err(
+        store_err(
+          "schema_version_mismatch",
+          path +
+          " has schema version " +
+          version.to_string() +
+          "; this station uses " +
+          SCHEMA_VERSION.to_string() +
+          ". Move its data by hand, or move it aside.",
+        ),
+      )
+    }
+  }
+  match db.set_journal_wal() {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  match db.exec(schema_ddl()) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  add_archive_columns(db)?
+  add_client_column(db)?
+  add_auto_title_columns(db)?
+  add_watch_column(db)?
+  add_task_sent_column(db)?
+  add_task_start_column(db)?
+  add_task_answered_column(db)?
+  add_task_labels_column(db)?
+  add_milestones_column(db)?
+  add_runtime_session_runtime_column(db)?
+  add_multi_session_task_columns(db)?
+  match db.exec("PRAGMA user_version = " + SCHEMA_VERSION.to_string()) {
+    Ok(_) => ()
+    Err(e) => return Err(sql_err(e))
+  }
+  Ok(())
+}

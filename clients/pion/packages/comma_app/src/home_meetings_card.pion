@@ -1,0 +1,1156 @@
+// Home's Meetings card (`home/HomeMeetingsFace.tsx`): today on one rail. Each meeting is a stretch of it as long as the
+// meeting, a needle stands at now, and the one ahead is said in front: how soon it is, the app it is held in, its name,
+// who comes and, from five minutes before till it ends, the way in. The colour says how it stands: green while it goes
+// on, orange once it is due, blue until then; every other colour is an app's or a face's.
+//
+// What is a meeting today, and where a press on one goes, is home_desk.pion's (`daily_meetings_with_upcoming`).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// How a meeting stands at a moment of the day.
+#derive(Eq)
+pub enum MeetingStanding {
+  MeetingOver
+  MeetingOn
+  MeetingNext
+  MeetingLater
+}
+
+///|
+/// A meeting on the day's rail: the minutes of the day it goes from and till; both `untimed` for one with no time, or a
+/// whole day long.
+#derive(Eq)
+pub struct MeetingSlot {
+  pub meeting : DailyMeeting
+  pub from : Int
+  pub till : Int
+  pub standing : MeetingStanding
+  // The calendar's own words of it, where a calendar said it.
+  pub event : Option[comma_app_state::UpcomingMeetingItem]
+}
+
+///|
+/// Today's meetings at `now` (a minute of the day), in their order, on a rail from the hour `from` to the hour `to`.
+#derive(Eq)
+pub struct MeetingsDay {
+  pub slots : Array[MeetingSlot]
+  pub now : Int
+  pub from : Int
+  pub to : Int
+  // The one said in front; -1 none left.
+  pub front : Int
+}
+
+let day_minutes : Int = 1440
+
+// (one only read in a briefing says no end: an hour)
+let meeting_minutes : Int = 60
+
+// (it is due, and the way in shows, this long before it starts)
+let meeting_due_minutes : Int = 5
+
+let day_from_hour : Int = 9
+
+let day_to_hour : Int = 18
+
+// (the minutes of today an event is from and till, one over midnight for as much of it as is today; None for one a whole
+// day long)
+fn event_minutes(e : comma_app_state::UpcomingMeetingItem, today : Int64) -> Option[(Int, Int)] {
+  let of_day = fn(ms : Int64) -> Int {
+    let (day, minute) = local_day_minute(ms)
+    if day < today { 0 } else if day > today { day_minutes } else { minute }
+  }
+  if e.end_ms <= e.start_ms {
+    let from = of_day(e.start_ms)
+    return Some((from, if from + meeting_minutes > day_minutes { day_minutes } else { from + meeting_minutes }))
+  }
+  if e.end_ms - e.start_ms >= 86400000L {
+    return None
+  }
+  let (from, till) = (of_day(e.start_ms), of_day(e.end_ms))
+  Some((from, if till < from { from } else { till }))
+}
+
+///|
+/// The day `meetings` make at the moment `now`; `events`, what the calendars said of them.
+pub fn meetings_day(meetings : Array[DailyMeeting], events : Array[comma_app_state::UpcomingMeetingItem], now : Int64) -> MeetingsDay {
+  let (today, minute) = local_day_minute(now)
+  let slots : Array[MeetingSlot] = []
+  let mut from = day_from_hour
+  let mut to = day_to_hour
+  let mut on = -1
+  let mut next = -1
+  let mut later = -1
+  for x in meetings {
+    let mut event : Option[comma_app_state::UpcomingMeetingItem] = None
+    for e in events {
+      if x.id == "meeting:upcoming:" + e.occurrence_key {
+        event = Some(e)
+        break
+      }
+    }
+    let at = slots.length()
+    let time = match event {
+      Some(e) => event_minutes(e, today)
+      None => if x.minute == untimed { None } else { Some((x.minute, if x.minute + meeting_minutes > day_minutes { day_minutes } else { x.minute + meeting_minutes })) }
+    }
+    match time {
+      None => {
+        if later < 0 { later = at }
+        slots.push(MeetingSlot::{ meeting: x, from: untimed, till: untimed, standing: MeetingStanding::MeetingLater, event })
+      }
+      Some((start, till)) => {
+        if start / 60 < from { from = start / 60 }
+        if (till + 59) / 60 > to { to = (till + 59) / 60 }
+        let standing = if till <= minute {
+          MeetingStanding::MeetingOver
+        } else if start <= minute {
+          MeetingStanding::MeetingOn
+        } else if next >= 0 {
+          MeetingStanding::MeetingLater
+        } else {
+          MeetingStanding::MeetingNext
+        }
+        match standing {
+          MeetingStanding::MeetingOn => if on < 0 { on = at }
+          MeetingStanding::MeetingNext => next = at
+          MeetingStanding::MeetingLater => if later < 0 { later = at }
+          MeetingStanding::MeetingOver => ()
+        }
+        slots.push(MeetingSlot::{ meeting: x, from: start, till, standing, event })
+      }
+    }
+  }
+  MeetingsDay::{ slots, now: minute, from, to, front: if on >= 0 { on } else if next >= 0 { next } else { later } }
+}
+
+///|
+/// Whether the meeting is due: from five minutes before it starts till it ends.
+pub fn MeetingsDay::due(self : MeetingsDay, s : MeetingSlot) -> Bool {
+  s.from != untimed && s.standing != MeetingStanding::MeetingOver && s.from - self.now <= meeting_due_minutes
+}
+
+///|
+/// The meeting said in front.
+pub fn MeetingsDay::ahead(self : MeetingsDay) -> Option[MeetingSlot] {
+  if self.front < 0 { None } else { Some(self.slots[self.front]) }
+}
+
+///|
+/// The others, at most `most`: what is over makes way first where they do not all fit.
+pub fn MeetingsDay::rest(self : MeetingsDay, most : Int) -> Array[MeetingSlot] {
+  let others : Array[MeetingSlot] = []
+  let mut over = 0
+  for i, s in self.slots {
+    if i != self.front {
+      others.push(s)
+      if s.standing == MeetingStanding::MeetingOver {
+        over += 1
+      }
+    }
+  }
+  let from = others.length() - most
+  let from = if from > over { over } else if from < 0 { 0 } else { from }
+  let out : Array[MeetingSlot] = []
+  for i in from..<others.length() {
+    if out.length() < most {
+      out.push(others[i])
+    }
+  }
+  out
+}
+
+///|
+/// How soon a meeting is, as it is said large.
+#derive(Eq)
+pub enum MeetingSoon {
+  // Within the hour: how many minutes.
+  SoonMinutes(Int)
+  // Later: when.
+  SoonAt(String)
+  // It goes on.
+  SoonNow
+}
+
+///|
+/// How soon the meeting in front is; None where there is none, or it says no time.
+pub fn MeetingsDay::soon(self : MeetingsDay) -> Option[MeetingSoon] {
+  match self.ahead() {
+    Some(s) =>
+      if s.standing == MeetingStanding::MeetingOn {
+        Some(MeetingSoon::SoonNow)
+      } else if s.from != untimed && s.from - self.now <= 60 {
+        Some(MeetingSoon::SoonMinutes(if s.from - self.now < 1 { 1 } else { s.from - self.now }))
+      } else if s.from != untimed {
+        Some(MeetingSoon::SoonAt(minute_words(s.from)))
+      } else if s.meeting.time != "" {
+        Some(MeetingSoon::SoonAt(s.meeting.time))
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
+fn in_chinese() -> Bool {
+  locale() == comma_i18n::Locale::ZhCn
+}
+
+fn day_half(minute : Int) -> String {
+  if minute / 60 % 24 < 12 { "AM" } else { "PM" }
+}
+
+fn bare_minute_words(minute : Int) -> String {
+  let hour = minute / 60 % 24
+  if in_chinese() { hour.to_string() + ":" + clock_two(minute % 60) } else { ((hour + 11) % 12 + 1).to_string() + ":" + clock_two(minute % 60) }
+}
+
+///|
+/// A minute of the day as the reader's language writes it: "2:30 PM", "14:30".
+pub fn minute_words(minute : Int) -> String {
+  bare_minute_words(minute) + (if in_chinese() { "" } else { " " + day_half(minute) })
+}
+
+///|
+/// From when to when, the half of the day said once where both are in it.
+pub fn span_words(from : Int, till : Int) -> String {
+  if in_chinese() {
+    let two = fn(m : Int) { clock_two(m / 60 % 24) + ":" + clock_two(m % 60) }
+    return two(from) + "–" + two(till)
+  }
+  (if day_half(from) == day_half(till) { bare_minute_words(from) } else { minute_words(from) }) + " – " + minute_words(till)
+}
+
+fn hour_words(hour : Int) -> String {
+  if in_chinese() { "\{hour % 24}时" } else { ((hour + 11) % 12 + 1).to_string() + " " + day_half(hour * 60) }
+}
+
+///|
+/// How pressing the meeting in front is, as its colour says it.
+fn MeetingsDay::tone(self : MeetingsDay) -> WidgetTone {
+  match self.ahead() {
+    Some(s) if s.standing == MeetingStanding::MeetingOn => WidgetTone::ToneOn
+    Some(s) if self.due(s) => WidgetTone::ToneSoon
+    _ => WidgetTone::ToneNext
+  }
+}
+
+// (`.comma-meeting-line`: 6 high, 3 above and under it, where the needle is 12)
+let rail_line : Double = comma_ui::tw(1.5)
+
+let rail_tall : Double = comma_ui::tw(3.0)
+
+///|
+/// The rail's parts in `width`: the way itself, each timed meeting's stretch, and the needle at now while the rail holds
+/// it. Paint alone.
+fn day_rail(day : MeetingsDay, width : Double, ink : SpaceInk) -> Array[paint::Rect] {
+  let span = ((day.to - day.from) * 60).to_double()
+  let at = fn(minute : Int) -> Double { width * (minute - day.from * 60).to_double() / span }
+  let bar = fn(x : Double, y : Double, w : Double, h : Double, color : Int64) -> paint::Rect {
+    let r = (if w < h { w } else { h }) / 2.0
+    paint::rect(x, y, w, h, color~, corners=(r, r, r, r))
+  }
+  let y = (rail_tall - rail_line) / 2.0
+  let out = [bar(0.0, y, width, rail_line, ink.mark())]
+  for s in day.slots {
+    if s.from == untimed {
+      continue
+    }
+    // (`width: max(4px, calc(<share> - 1px))`: two that follow each other stand a point apart)
+    let w = at(s.till) - at(s.from) - 1.0
+    let color = match s.standing {
+      MeetingStanding::MeetingOver => ink.dim()
+      MeetingStanding::MeetingOn => ink.tone(WidgetTone::ToneOn)
+      MeetingStanding::MeetingNext => ink.tone(if day.tone() == WidgetTone::ToneSoon { WidgetTone::ToneSoon } else { WidgetTone::ToneNext })
+      MeetingStanding::MeetingLater => comma_ui::alpha(ink.tone(WidgetTone::ToneNext), 0.45)
+    }
+    out.push(bar(at(s.from), y, if w < comma_tokens::space_xs { comma_tokens::space_xs } else { w }, rail_line, color))
+  }
+  if day.now >= day.from * 60 && day.now <= day.to * 60 {
+    // (`box-shadow: 0 0 0 1.5px var(--space-card)`: it reads over a stretch of any colour)
+    let x = at(day.now) - comma_tokens::space_xxs / 2.0
+    out.push(bar(x - 1.5, -1.5, comma_tokens::space_xxs + 3.0, rail_tall + 3.0, ink.card()))
+    out.push(bar(x, 0.0, comma_tokens::space_xxs, rail_tall, ink.primary()))
+  }
+  out
+}
+
+///|
+/// The hours written under a rail: three to five of them, evenly apart.
+pub fn day_hours(day : MeetingsDay) -> Array[Int] {
+  let hours = day.to - day.from
+  let mut step = 6
+  for every in [4, 3, 2, 1] {
+    if hours <= every * 4 {
+      step = every
+    }
+  }
+  let out : Array[Int] = []
+  let mut h = (day.from + step - 1) / step * step
+  while h <= day.to {
+    out.push(h)
+    h += step
+  }
+  out
+}
+
+// (what a press on the meeting in front is called)
+fn day_words(day : MeetingsDay) -> String {
+  match day.ahead() {
+    Some(s) =>
+    s.meeting.title + (match day.soon() {
+      Some(MeetingSoon::SoonNow) => ", " + msg("upcoming_meeting_now")
+      Some(MeetingSoon::SoonMinutes(n)) => ", \{n} " + minutes_unit()
+      Some(MeetingSoon::SoonAt(at)) => ", " + at
+      None => ""
+    })
+    None => msg("home_widget_no_meetings")
+  }
+}
+
+fn minutes_unit() -> String {
+  if in_chinese() { "分钟" } else { "min" }
+}
+
+///|
+/// What Home's Meetings card shows.
+struct MeetingsCard {
+  f : Option[Frame]
+  model : comma_app_state::AppModel
+  ink : SpaceInk
+  day : () -> MeetingsDay
+  // Whether a calendar is read, and whether that is known yet.
+  calendar : () -> Bool
+  settled : () -> Bool
+  static_preview : Bool
+}
+
+fn MeetingsCard::new(v : view::View, f : Frame, ink : SpaceInk) -> MeetingsCard {
+  let m = f.model
+  // Ensure workspace contacts/people are loaded when Home's Meetings card mounts so colleague avatars
+  // resolve even if the user never opens Settings or the People page.
+  v.reacts(fn() { (m.spaces_home.layout.get().key, m.settings_feed.get().people is None) }, fn(k : (String, Bool)) {
+    if k.0 != "" && k.1 {
+      act_do(m, comma_app_state::SettingsCmd::OpenArea("people"))
+    }
+  })
+  let day = v.memo_by(fn() {
+    let feed = m.recommendations.get()
+    let now = m.clock.get()
+    let events = m.upcoming_meetings.get().meetings
+    meetings_day(daily_meetings_with_upcoming(deck_routines(m), events, now, links=feed.summary_links, sources=feed.known_sources, most=meetings_most), events, now)
+  }, fn(a, b) { a == b })
+  let settled = v.memo_by(fn() { home_settled(m) }, fn(a, b) { a == b })
+  let calendar = v.memo_by(fn() { !settled() || day().slots.length() > 0 || home_has_calendar(m) }, fn(a, b) { a == b })
+  MeetingsCard::{ f: Some(f), model: m, ink, day, calendar, settled, static_preview: false }
+}
+
+///|
+/// Read-only static Meetings card for chat thumbnails: reuses the exact same view primitives with
+/// a session-shared `day` snapshot, zero `m.clock` ticks, zero reactions, and no interactive buttons.
+fn MeetingsCard::new_static(model : comma_app_state::AppModel, ink : SpaceInk, day : () -> MeetingsDay) -> MeetingsCard {
+  MeetingsCard::{
+    f: None,
+    model,
+    ink,
+    day,
+    calendar: fn() { true },
+    settled: fn() { true },
+    static_preview: true,
+  }
+}
+
+///|
+/// Whether there is something to show: meetings today, or a calendar to connect. With no app connected at all the way to
+/// them is under the grid already, and says it for the calendar too.
+fn MeetingsCard::says(self : MeetingsCard) -> Bool {
+  (self.day)().slots.length() > 0 || !(self.calendar)()
+}
+
+let meetings_most : Int = 32
+
+let meetings_rows : Int = 5
+
+// (where a press on a meeting goes: its card among the decisions, else its page)
+fn meeting_press(m : comma_app_state::AppModel, x : DailyMeeting) -> Option[() -> Unit] {
+  if x.review_item_id != "" {
+    Some(fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem(x.review_item_id))) })
+  } else if x.href != "" {
+    Some(fn() { open_in_comma(m, x.href, x.source_id) })
+  } else {
+    None
+  }
+}
+
+// (its room, once it is due)
+fn meeting_way_in(day : MeetingsDay, s : MeetingSlot) -> Option[comma_app_state::UpcomingMeetingItem] {
+  match s.event { Some(e) if e.meeting_url != "" && day.due(s) => Some(e); _ => None }
+}
+
+// (`.comma-meeting-join`: `wide`, all of the card's foot, with the name of the room in it)
+fn meeting_join(v : view::View, m : comma_app_state::AppModel, e : comma_app_state::UpcomingMeetingItem, wide~ : Bool = false) -> Unit {
+  let words = fn() { if wide { upcoming_join_label(e) } else { msg("home_widget_join") } }
+  let b = plain_button(v, fn() { upcoming_join_label(e) }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(e.meeting_url))) }, fn(b : view::View) {
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .height(view::Live::Is(Some(comma_ui::tw(if wide { 7.0 } else { 6.0 }))))
+    .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .radius(view::Live::Is(if wide { widget_well_corner } else { comma_tokens::radius_md }))
+    .ground(view::Live::Is(comma_tokens::palette_brand_400))
+    comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+    let w = words_node(b, words, comma_tokens::type_scale_text_xs, fn() { comma_tokens::palette_alpha_white100 }, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+  }, hover_ground=false)
+  if !wide {
+    let _ = b.shrink(view::Live::Is(0.0))
+  }
+}
+
+///|
+/// What goes on in a meeting that is due: Comma's bot in it, or this device recording it ("" nothing).
+fn meeting_kept(m : comma_app_state::AppModel, s : MeetingSlot) -> String {
+  guard s.event is Some(e) else { return "" }
+  match active_bot_for_meeting(e, m.personal_meeting_bots.get()) {
+    Some(b) => bot_status_label(b.status)
+    None =>
+    if m.more.meeting.get() is comma_app_state::MeetingRecorder::Recording(_, _) && m.more.meeting_occurrence_key.get() == e.occurrence_key {
+      msg("ui_meeting_recorder_recording")
+    } else {
+      ""
+    }
+  }
+}
+
+fn meeting_kept_node(v : view::View, card : MeetingsCard, s : MeetingSlot) -> Unit {
+  if card.static_preview {
+    return
+  }
+  let kept = fn() { meeting_kept(card.model, s) }
+  v.show(fn() { kept() != "" }, at_once=true, fn(k : view::View) -> Unit {
+    let _ = k.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let _ = words_node(k, kept, comma_tokens::type_scale_text_xs, fn() { card.ink.tone(WidgetTone::ToneOn) }, max_lines=1)
+  })
+}
+
+// The app a meeting is held in by its own logo; the calendar's where it is in none.
+fn meeting_mark(v : view::View, card : MeetingsCard, s : MeetingSlot, side : Double) -> Unit {
+  let name = match s.event {
+    Some(e) =>
+    match e.meeting_platform {
+      "google_meet" => "GoogleMeetAppTileLogo"
+      "zoom" => "ZoomAppTileLogo"
+      "teams" => "MicrosoftTeamsAppTileLogo"
+      "lark" => "feishu"
+      "" => e.source_toolkit
+      other => other
+    }
+    None => s.meeting.app
+  }
+  let _ = v.box(fn(i : view::View) -> Unit {
+    let _ = i.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    if name == "" || comma_ui::brand_logo_node(i, name, side) is None {
+      let _ = comma_ui::icon_node(i, ic("CalendarIcon"), side, fn() { card.ink.tertiary() })
+    }
+  })
+}
+
+// (what the initials of someone outside the workspace are filled with (`meetingFaces.ts`); white is read on each)
+let face_tints : Array[Int64] = [0x2F6BFFFFL, 0x0A8558FFL, 0xC2570CFFL, 0x7A4DFFFFL, 0xC9356FFFL, 0x0B7F9EFFL, 0x9A6400FFL, 0xA03BC4FFL]
+
+///|
+/// The colour that stays someone's own, by their address or name (FNV-1a, 32 bits).
+pub fn face_tint(key : String) -> Int64 {
+  let mut sum = 0x811C9DC5L
+  for i in 0..<key.length() {
+    sum = ((sum ^ key.code_unit_at(i).to_int64()) * 0x01000193L) & 0xFFFFFFFFL
+  }
+  face_tints[((sum >> 24) % 8L).to_int()]
+}
+
+// Who else is in a meeting: their faces, a colleague's own picture, else their initials on a colour of theirs, and how
+// many more; how many alone where the calendar names nobody.
+fn meeting_faces(v : view::View, card : MeetingsCard, s : MeetingSlot, size : comma_ui::AvatarSize, most : Int) -> Unit {
+  guard s.event is Some(e) else { return }
+  let m = card.model
+  let named : Array[(String, String)] = []
+  for a in e.attendees {
+    if a.0 != "" || a.1 != "" {
+      named.push(a)
+    }
+  }
+  let total = if e.attendee_count > named.length() { e.attendee_count } else { named.length() }
+  if total == 0 {
+    return
+  }
+  let under = fn() { card.ink.card() }
+  let _ = v.box(fn(r : view::View) -> Unit {
+    let _ = r
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=if total > 1 { msg("upcoming_meeting_people_invited", args=[("count", total.to_string())]) } else { msg("upcoming_meeting_one_person_invited") })) }))
+    if named.length() == 0 {
+      // (`gap: 3px`)
+      let _ = r.gap(view::Live::Is(3.0))
+      let _ = comma_ui::icon_node(r, ic("PeopleGroupIcon"), comma_ui::tw(3.5), fn() { card.ink.tertiary() })
+      let _ = words_node(r, fn() { total.to_string() }, comma_tokens::type_scale_text_xs, fn() { card.ink.tertiary() }, max_lines=1, tabular=true)
+      return
+    }
+    let ring = if size == comma_ui::AvatarSize::Avatar2xs { 1.0 } else { 2.0 }
+    // (two letters stay clear of the next face's edge, in the middle of what that leaves to see
+    // (`.comma-meeting-faces .comma-user-avatar > span`: 8px, a row's 7px, `translate: -1.5px 0` but on the last))
+    let letters = if size == comma_ui::AvatarSize::Avatar2xs { 7.0 } else { 8.0 }
+    let room = if total > most { most - 1 } else { most }
+    let shown = if named.length() > room { room } else { named.length() }
+    for i in 0..<shown {
+      let (name, email) = named[i]
+      let who = if name != "" { name } else { email }
+      let tint = face_tint(lower_ascii(if email != "" { email } else { name }))
+      let _ = r.box(fn(c : view::View) -> Unit {
+        let _ = c
+        .padding(view::Live::Is((ring, ring, ring, ring)))
+        .margin(view::Live::Is((if i == 0 { -ring } else { -comma_tokens::space_xxs - 2.0 * ring }, -ring, if i + 1 == total { -ring } else { 0.0 }, -ring)))
+        .shrink(view::Live::Is(0.0))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .ground(view::Live::By(under))
+        let picture = face_picture(c, m, fn() { colleague_avatar(m, email) })
+        let _ = comma_ui::avatar_node(c, fn() { who }, size~, src=picture, tint=fn() { if picture() is Some(_) { None } else { Some(tint) } }, letters_size=letters, letters_shift=if i + 1 == total { 0.0 } else { -1.5 })
+      })
+    }
+    if total > shown {
+      face_rest(r, total - shown, size, ring, under)
+    }
+  })
+}
+
+// (the picture's media key of whoever has the address `email` in this workspace; "" nobody, or none of theirs)
+fn colleague_avatar(m : comma_app_state::AppModel, email : String) -> String {
+  if email == "" {
+    return ""
+  }
+  let address = lower_ascii(email)
+  let feed = m.settings_feed.get()
+  for p in feed.people.unwrap_or([]) {
+    if lower_ascii(p.email) == address && p.avatar != "" {
+      return p.avatar
+    }
+  }
+  for p in m.more.team.get().members {
+    if lower_ascii(p.email) == address && p.avatar != "" {
+      return p.avatar
+    }
+  }
+  for page in feed.requests_pages {
+    for p in page.1.people.unwrap_or([]) {
+      if lower_ascii(p.email) == address && p.avatar != "" {
+        return p.avatar
+      }
+    }
+  }
+  if feed.avatar_id != "" && lower_ascii(m.account.get().email) == address {
+    return own_avatar_key(feed.avatar_id)
+  }
+  ""
+}
+
+fn slot_link(s : Option[MeetingSlot]) -> Option[(String, String)] {
+  match s {
+    Some(s) if s.meeting.href != "" => Some((s.meeting.href, s.meeting.source_id))
+    _ => None
+  }
+}
+
+// (`.comma-meeting-when`: `28px/32px`, `-0.03em`; in one cell a time of the day is 22)
+fn when_role(size : Double) -> comma_tokens::TypeRole {
+  comma_tokens::TypeRole::{ size, line: comma_tokens::space_4xl, tracking: -0.03 }
+}
+
+// How soon the meeting in front is: a figure and its unit, a time of the day, or that it goes on, as a badge.
+fn MeetingsCard::soon_node(self : MeetingsCard, v : view::View, small~ : Bool) -> Unit {
+  let day = self.day
+  let tone = fn() { self.ink.tone(day().tone()) }
+  v.switch_by(fn() { day().soon() }, fn(w : view::View, soon : Option[MeetingSoon]) -> Unit {
+    let _ = w.shrink(view::Live::Is(0.0))
+    // (the figure stands 4 higher in one cell, its line taller than it is)
+    let up = if small { -comma_tokens::space_xs } else { 0.0 }
+    match soon {
+      Some(MeetingSoon::SoonMinutes(n)) => {
+        let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(3.0)).margin(view::Live::Is((0.0, up, 0.0, 0.0)))
+        let _ = words_node(w, fn() { n.to_string() }, when_role(28.0), tone, weight=comma_tokens::weight_semibold, max_lines=1, tabular=true)
+        let _ = w.box(fn(u : view::View) -> Unit {
+          // (the two baselines meet)
+          let _ = u.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_xxs)))
+          let _ = words_node(u, minutes_unit, comma_tokens::TypeRole::{ ..comma_tokens::type_scale_text_sm, tracking: 0.0 }, tone, weight=comma_tokens::weight_medium, max_lines=1)
+        })
+      }
+      Some(MeetingSoon::SoonAt(at)) => {
+        let _ = w.margin(view::Live::Is((0.0, up, 0.0, 0.0)))
+        let _ = words_node(w, fn() { at }, when_role(if small { 22.0 } else { 28.0 }), tone, weight=comma_tokens::weight_semibold, max_lines=1, tabular=true)
+      }
+      Some(MeetingSoon::SoonNow) => {
+        // (`height: 24px; padding-inline: 9px 10px; margin-block: 0 4px`)
+        let _ = w
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_sm))
+        .height(view::Live::Is(Some(comma_ui::tw(6.0))))
+        .margin(view::Live::Is((0.0, 0.0, 0.0, if small { comma_tokens::space_xs } else { 0.0 })))
+        .padding(view::Live::Is((9.0, 0.0, 10.0, 0.0)))
+        .radius(view::Live::Is(comma_tokens::radius_xl))
+        .ground(view::Live::By(fn() { comma_ui::alpha(tone(), 0.13) }))
+        let _ = w.box(fn(dot : view::View) -> Unit { let _ = dot.size(rail_line, rail_line).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(tone)) })
+        let _ = words_node(w, fn() { msg("upcoming_meeting_now") }, comma_tokens::TypeRole::{ ..comma_tokens::type_scale_text_sm, tracking: 0.0 }, tone, weight=comma_tokens::weight_semibold, max_lines=1)
+      }
+      None => ()
+    }
+  })
+}
+
+// (`.comma-meeting-title`: `line-height: 18px`)
+let meeting_title_role : comma_tokens::TypeRole = comma_tokens::TypeRole::{ ..comma_tokens::type_scale_text_sm, line: comma_ui::tw(4.5) }
+
+// The rail, `width` across inside its well: its stretches and needle, and with `hours` the hours under it.
+fn MeetingsCard::rail_node(self : MeetingsCard, v : view::View, width : () -> Double, hours : Bool) -> Unit {
+  let _ = v.box(fn(r : view::View) -> Unit {
+    let _ = r.height(view::Live::Is(Some(rail_tall))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).rects(view::Live::By(fn() { day_rail((self.day)(), width(), self.ink) }))
+  })
+  if !hours {
+    return
+  }
+  // (`height: 12px; margin-top: 6px; font-size: 10px`)
+  let role = comma_tokens::TypeRole::{ size: 10.0, line: comma_ui::tw(3.0), tracking: 0.0 }
+  let _ = v.box(fn(line : view::View) -> Unit {
+    let _ = line.height(view::Live::Is(Some(comma_ui::tw(3.0)))).margin(view::Live::Is((0.0, comma_tokens::space_sm - (rail_tall - rail_line) / 2.0, 0.0, 0.0))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    line.switch_by(fn() { let d = (self.day)(); (d.from, d.to) }, fn(row : view::View, _k : (Int, Int)) -> Unit {
+      let day = signals::untracked(self.day)
+      let at = day_hours(day)
+      let wide = comma_ui::tw(12.0)
+      for i, h in at {
+        let share = (h - day.from).to_double() / (day.to - day.from).to_double()
+        // (the first and the last stand inside the rail's ends)
+        let back = if i == 0 { 0.0 } else if i == at.length() - 1 { wide } else { wide / 2.0 }
+        let _ = row.box(fn(l : view::View) -> Unit {
+          let _ = l
+          .over_xy(0.0, 0.0)
+          .width(view::Live::Is(Some(wide)))
+          .lines_up(view::Live::Is(Some(if i == 0 { view::Along::Start } else if i == at.length() - 1 { view::Along::End } else { view::Along::Middle })))
+          .offset(view::Live::By(fn() { (width() * share - back, 0.0) }))
+          let _ = words_node(l, fn() { hour_words(h) }, role, fn() { self.ink.tertiary() }, max_lines=1, tabular=true)
+        })
+      }
+    })
+  })
+}
+
+///|
+/// The card in one cell, `side` across: how soon the next one is, what it is and who comes, and under them the day it is
+/// in, or the way in once it is due.
+fn MeetingsCard::regular(self : MeetingsCard, v : view::View, side : () -> Double, link : WidgetLinks, covered : () -> Double) -> Unit {
+  let m = self.model
+  let _ = v.fill()
+  v.switch_by(self.calendar, fn(c : view::View, connected : Bool) -> Unit {
+    let _ = c.fill()
+    if !connected {
+      self.connect(c, headed=false, covered~)
+      return
+    }
+    let _ = c.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad))).gap(view::Live::Is(comma_tokens::space_xs))
+    let ahead = fn() { (self.day)().ahead() }
+    c.switch_by(ahead, fn(top : view::View, s : Option[MeetingSlot]) -> Unit {
+      let _ = top.fill().min_height(view::Live::Is(Some(0.0)))
+      guard s is Some(s) else {
+        self.none_left(top)
+        return
+      }
+      let look = fn(b : view::View) {
+        let _ = b.box(fn(line : view::View) -> Unit {
+          let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          self.soon_node(line, small=true)
+          let _ = spring_node(line)
+          let _ = line.box(fn(mark : view::View) -> Unit {
+            // (it gives its place to the card's own button)
+            let _ = mark.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { 1.0 - covered() }))
+            meeting_mark(mark, self, s, comma_ui::tw(6.0))
+          })
+        })
+        let t = words_node(b, fn() { s.meeting.title }, meeting_title_role, fn() { self.ink.primary() }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
+        let _ = t.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+        let _ = b.box(fn(about : view::View) -> Unit {
+          let _ = about.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+          meeting_faces(about, self, s, comma_ui::AvatarSize::AvatarCompact, 4)
+          meeting_kept_node(about, self, s)
+        })
+      }
+      if self.static_preview {
+        let _ = top.box(look)
+      } else {
+        let body = match meeting_press(m, s.meeting) {
+          Some(go) => plain_button(top, fn() { day_words((self.day)()) }, go, look, hover_ground=false)
+          None => top.box(look)
+        }
+        link.of(body, fn() { slot_link(Some(s)) })
+      }
+    })
+    let _ = c.box(fn(foot : view::View) -> Unit {
+      let inset = -(widget_pad - widget_well_inset)
+      let _ = foot.margin(view::Live::Is((inset, 0.0, inset, inset))).shrink(view::Live::Is(0.0))
+      if self.static_preview {
+        self.rail_well(foot, fn() { side() - 2.0 * widget_well_inset }, false)
+      } else {
+        foot.switch_by(fn() { let d = (self.day)(); match d.ahead() { Some(s) => meeting_way_in(d, s); None => None } }, fn(w : view::View, due : Option[comma_app_state::UpcomingMeetingItem]) -> Unit {
+          match due {
+            Some(e) => meeting_join(w, m, e, wide=true)
+            None => self.rail_well(w, fn() { side() - 2.0 * widget_well_inset }, false)
+          }
+        })
+      }
+    })
+  })
+}
+
+// (the rail set into the card, the well `width` across)
+fn MeetingsCard::rail_well(self : MeetingsCard, v : view::View, width : () -> Double, hours : Bool) -> Unit {
+  let pad = comma_tokens::space_md
+  let _ = v.box(fn(w : view::View) -> Unit {
+    let _ = w.padding(view::Live::Is((pad, pad, pad, pad))).shrink(view::Live::Is(0.0))
+    widget_well(w, self.ink)
+    self.rail_node(w, fn() { width() - 2.0 * pad }, hours)
+  })
+}
+
+fn MeetingsCard::none_left(self : MeetingsCard, v : view::View) -> Unit {
+  // (nothing is said to be missing before it is known)
+  v.show(self.settled, at_once=true, fn(n : view::View) -> Unit {
+    let _ = words_node(n, fn() { msg("home_widget_no_meetings") }, widget_words_role, fn() { self.ink.secondary() }, wrap=true, max_lines=3)
+  })
+}
+
+///|
+/// The card across the grid, `width` wide: the one ahead with the way in beside it, the rail with its hours, and the
+/// others by name. A press of its name opens the whole day (`open`).
+fn MeetingsCard::large(self : MeetingsCard, v : view::View, width : () -> Double, link : WidgetLinks, covered : () -> Double, open~ : () -> Unit) -> Unit {
+  v.switch_by(self.calendar, fn(c : view::View, connected : Bool) -> Unit {
+    if !connected {
+      self.connect(c, headed=true, covered~)
+      return
+    }
+    let _ = c.padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad)))
+    self.day_long(c, fn() { width() - 2.0 * widget_pad }, link, covered, meetings_rows, open~)
+  })
+}
+
+///|
+/// The whole day, as tall as it is, with every other meeting under its rail.
+fn MeetingsCard::whole(self : MeetingsCard, v : view::View) -> Unit {
+  let width = signals::signal(0.0)
+  let _ = v.on_layout(fn(_x : Double, _y : Double, _w : Double, _h : Double) {
+    let w = v.laid_size().0
+    if width.untracked() != w {
+      width.set(w)
+    }
+  })
+  // (a meeting's own link alone has a menu here)
+  let links = WidgetLinks::new()
+  let menu = comma_ui::ContextMenu::new()
+  let asked = signals::ref_new(None)
+  let _ = v.on_menu(fn(ev : view::Menu) {
+    asked.v = links.asked(v)
+    if asked.v is Some(_) {
+      menu.open_at(ev.x, ev.y)
+    }
+  })
+  let m = self.model
+  match self.f {
+    Some(f) => comma_ui::context_menu_node(f.layer, v, menu, fn() { match asked.v { Some(link) => link_entries(m, link); None => [] } }, label=msg("home_widget_menu"))
+    None => ()
+  }
+  self.day_long(v, fn() { width.get() }, links, fn() { 0.0 }, meetings_most)
+}
+
+fn MeetingsCard::day_long(self : MeetingsCard, v : view::View, width : () -> Double, link : WidgetLinks, covered : () -> Double, most : Int, open? : () -> Unit) -> Unit {
+  let head_open = if self.static_preview { None } else { open }
+  widget_head(v, self.ink, fn(g : view::View) { self.calendar_mark(g, comma_tokens::space_xl) }, fn() { msg("home_daily_meetings") }, covered~, tail=fn(e) { widget_count(e, self.ink, fn() { (self.day)().slots.length() }) }, open?=head_open)
+  v.switch_by(self.calendar, fn(c : view::View, connected : Bool) -> Unit {
+    let _ = c.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
+    if !connected {
+      self.connect(c, headed=false)
+      return
+    }
+    let _ = c.gap(view::Live::Is(comma_tokens::space_lg))
+    let _ = c.box(fn(h : view::View) -> Unit {
+      h.switch_by(fn() { (self.day)().ahead() }, fn(h : view::View, s : Option[MeetingSlot]) -> Unit { match s { Some(s) => self.hero(h, s, link); None => self.none_left(h) } })
+    })
+    let _ = c.box(fn(r : view::View) -> Unit {
+      let inset = widget_pad - widget_well_inset
+      let _ = r.margin(view::Live::Is((-inset, 0.0, -inset, 0.0)))
+      self.rail_well(r, fn() { width() + 2.0 * inset }, true)
+    })
+    c.show(fn() { (self.day)().rest(1).length() > 0 }, at_once=true, fn(list : view::View) -> Unit {
+      let _ = list.margin(view::Live::Is((0.0, -comma_tokens::space_xs, 0.0, -comma_tokens::space_xs)))
+      list.each(fn() { (self.day)().rest(most) }, fn(s : MeetingSlot) { s.meeting.id }, fn(r : view::View, s : signals::Signal[MeetingSlot]) -> Unit { self.row(r, s, link) }, at_once=true)
+    })
+  })
+}
+
+// (the calendar the day is read from, by its own logo; a plain one where that is not known)
+fn MeetingsCard::calendar_mark(self : MeetingsCard, v : view::View, side : Double) -> Unit {
+  let m = self.model
+  v.switch_by(fn() {
+    if self.static_preview {
+      for s in (self.day)().slots {
+        match s.event {
+          Some(e) if comma_icons::brand_logo_for(e.source_toolkit) is Some(_) => return e.source_toolkit
+          _ => ()
+        }
+      }
+      return ""
+    }
+    for e in m.upcoming_meetings.get().meetings {
+      if comma_icons::brand_logo_for(e.source_toolkit) is Some(_) {
+        return e.source_toolkit
+      }
+    }
+    for s in daily_sources(m) {
+      if calendar_capable_app(s) && comma_icons::brand_logo_for(s) is Some(_) {
+        return s
+      }
+    }
+    ""
+  }, fn(g : view::View, name : String) -> Unit {
+    if name == "" || comma_ui::brand_logo_node(g, name, side) is None {
+      let _ = comma_ui::icon_node(g, ic("CalendarIcon"), side, fn() { self.ink.tertiary() })
+    }
+  })
+}
+
+// The one ahead: how soon it is with who comes, and under it the app it is held in, its name and time.
+fn MeetingsCard::hero(self : MeetingsCard, h : view::View, s : MeetingSlot, link : WidgetLinks) -> Unit {
+  let m = self.model
+  let look = fn(b : view::View) {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_xs))
+    let _ = b.box(fn(n : view::View) -> Unit {
+      // (as tall with the badge as with the figure: nothing under it steps as the meeting begins)
+      let _ = n.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(when_role(28.0).line)))
+      self.soon_node(n, small=false)
+      let _ = spring_node(n)
+      meeting_faces(n, self, s, comma_ui::AvatarSize::AvatarCompact, 4)
+    })
+    let _ = b.box(fn(about : view::View) -> Unit {
+      let _ = about.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
+      meeting_mark(about, self, s, comma_tokens::space_xl)
+      let t = words_node(about, fn() { s.meeting.title }, meeting_title_role, fn() { self.ink.primary() }, weight=comma_tokens::weight_medium, max_lines=1)
+      let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      meeting_kept_node(about, self, s)
+      let _ = spring_node(about)
+      let end = if s.event is Some(_) && s.from != untimed { fn() { span_words(s.from, s.till) } } else { fn() { if s.event is None { s.meeting.meta } else { "" } } }
+      if signals::untracked(end) != "" {
+        let w = words_node(about, end, comma_tokens::type_scale_text_xs, fn() { self.ink.tertiary() }, max_lines=1, tabular=true)
+        let _ = w.shrink(view::Live::Is(0.0))
+      }
+    })
+  }
+  if self.static_preview {
+    let body = h.box(look)
+    let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    return
+  }
+  // (with no way in, nothing is held off the card's edge for it)
+  let way_in = h.memo_by(fn() { meeting_way_in((self.day)(), s) }, fn(a, b) { a == b })
+  let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::By(fn() { if way_in() is Some(_) { comma_tokens::space_lg } else { 0.0 } }))
+  let body = match meeting_press(m, s.meeting) {
+    Some(go) => plain_button(h, fn() { day_words((self.day)()) }, go, look, hover_ground=false)
+    None => h.box(look)
+  }
+  let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+  link.of(body, fn() { slot_link(Some(s)) })
+  h.switch_by(way_in, fn(j : view::View, e : Option[comma_app_state::UpcomingMeetingItem]) -> Unit {
+    let _ = j.shrink(view::Live::Is(0.0))
+    match e { Some(e) => meeting_join(j, m, e); None => () }
+  })
+}
+
+fn MeetingsCard::row(self : MeetingsCard, r : view::View, s : signals::Signal[MeetingSlot], link : WidgetLinks) -> Unit {
+  let m = self.model
+  let over = fn() { s.get().standing == MeetingStanding::MeetingOver }
+  let start = fn() { let k = s.get(); if k.from == untimed { k.meeting.time } else { minute_words(k.from) } }
+  let row_content = fn(b : view::View) {
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .height(view::Live::Is(Some(widget_row_height)))
+    .margin(view::Live::Is((-comma_tokens::space_sm, 0.0, -comma_tokens::space_sm, 0.0)))
+    .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    b.switch_by(fn() { s.get() }, fn(k : view::View, at : MeetingSlot) -> Unit {
+      let _ = k.shrink(view::Live::Is(0.0)).alpha(view::Live::Is(if at.standing == MeetingStanding::MeetingOver { 0.45 } else { 1.0 }))
+      meeting_mark(k, self, at, comma_tokens::space_xl)
+    })
+    let t = words_node(b, fn() { s.get().meeting.title }, comma_tokens::type_scale_text_sm, fn() { if over() { self.ink.tertiary() } else { self.ink.primary() } }, max_lines=1)
+    let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    b.switch_by(fn() { let k = s.get(); if k.standing == MeetingStanding::MeetingOver { None } else { Some(k) } }, fn(k : view::View, at : Option[MeetingSlot]) -> Unit {
+      let _ = k.shrink(view::Live::Is(0.0))
+      match at { Some(at) => meeting_faces(k, self, at, comma_ui::AvatarSize::Avatar2xs, 3); None => () }
+    })
+    let w = words_node(b, start, comma_tokens::type_scale_text_xs, fn() { if s.get().standing == MeetingStanding::MeetingOn { self.ink.tone(WidgetTone::ToneOn) } else { self.ink.tertiary() } }, max_lines=1, tabular=true)
+    let _ = w.shrink(view::Live::Is(0.0))
+  }
+  if self.static_preview {
+    let b = r.box(row_content)
+    let _ = b.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    return
+  }
+  let way_in = r.memo_by(fn() { meeting_way_in((self.day)(), s.get()) }, fn(a, b) { a == b })
+  let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::By(fn() { if way_in() is Some(_) { comma_tokens::space_xs } else { 0.0 } }))
+  let b = plain_button(r, fn() { s.get().meeting.title + (if start() == "" { "" } else { ", " + start() }) }, fn() {
+    match meeting_press(m, s.untracked().meeting) { Some(go) => go(); None => () }
+  }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { meeting_press(m, s.get().meeting) is Some(_) }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b.ground(view::Live::By(fn() { self.ink.hover(hand.shown(b)) }))
+    row_content(b)
+  }, hover_ground=false)
+  let _ = b.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+  link.of(b, fn() { slot_link(Some(s.get())) })
+  r.switch_by(way_in, fn(j : view::View, e : Option[comma_app_state::UpcomingMeetingItem]) -> Unit {
+    let _ = j.shrink(view::Live::Is(0.0))
+    match e { Some(e) => meeting_join(j, m, e); None => () }
+  })
+}
+
+let calendar_flip_logos : Array[String] = [
+  "GoogleCalendarProviderLogo",
+  "OutlookProviderLogo",
+  "GoogleMeetProviderLogo",
+  "ZoomProviderLogo",
+  "MicrosoftTeamsProviderLogo",
+  "FeishuProviderLogo",
+]
+
+let calendar_flip_slot_ms : Double = 2500.0
+
+let calendar_flip_turn_ms : Double = 500.0
+
+let calendar_flip_half_pi : Double = 1.5707963267948966
+
+#derive(Eq)
+struct CalendarFlipFrame {
+  logo : Int
+  flipping : Bool
+  angle : Double
+  tz : Double
+  tint : Int64
+  alpha : Double
+}
+
+fn calendar_flip_rest(logo : Int) -> CalendarFlipFrame {
+  CalendarFlipFrame::{ logo, flipping: false, angle: 0.0, tz: 0.0, tint: 0xFFFFFFFFL, alpha: 1.0 }
+}
+
+fn calendar_flip_turn_frame(from_slot : Int, u0 : Double) -> CalendarFlipFrame {
+  let count = calendar_flip_logos.length()
+  let slot = ((from_slot % count) + count) % count
+  let u = if u0 < 0.0 { 0.0 } else if u0 > 1.0 { 1.0 } else { u0 }
+  if u <= 0.0 {
+    return calendar_flip_rest(slot)
+  } else if u >= 1.0 {
+    return calendar_flip_rest((slot + 1) % count)
+  }
+  let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+  let max_rad = calendar_flip_half_pi * 0.96
+  if e < 0.5 {
+    let p = e * 2.0
+    let shade = 1.0 - 0.16 * p
+    let c = (shade * 255.0 + 0.5).to_int64() & 0xFFL
+    let alpha = if p > 0.88 { 1.0 - (p - 0.88) / 0.12 * 0.15 } else { 1.0 }
+    CalendarFlipFrame::{
+      logo: slot,
+      flipping: true,
+      angle: p * max_rad,
+      tz: -4.0 * p,
+      tint: (c << 24) | (c << 16) | (c << 8) | 0xFFL,
+      alpha,
+    }
+  } else {
+    let p = (e - 0.5) * 2.0
+    let inv = 1.0 - p
+    let shade = 0.84 + 0.16 * p
+    let c = (shade * 255.0 + 0.5).to_int64() & 0xFFL
+    let alpha = if p < 0.12 { 0.85 + p / 0.12 * 0.15 } else { 1.0 }
+    CalendarFlipFrame::{
+      logo: (slot + 1) % count,
+      flipping: true,
+      angle: -inv * max_rad,
+      tz: -4.0 * inv,
+      tint: (c << 24) | (c << 16) | (c << 8) | 0xFFL,
+      alpha,
+    }
+  }
+}
+
+// 3D-flipping calendar & meeting app logo tile: 100% GPU perspective + paint-only alpha swap (laid == 0).
+// Uses single-slot cycle_step(2500ms, active_ms=500ms) so Tree::resident_next() sleeps straight through
+// each 2000ms hold with zero idle 60Hz wakeups.
+fn calendar_flip_tile(v : view::View, ink : SpaceInk, side : Double, active~ : Bool = true) -> Unit {
+  let pad = (side * 0.18).round()
+  let logo_side = side - 2.0 * pad
+  let corner = side / 4.0
+  let active_end = calendar_flip_turn_ms / calendar_flip_slot_ms
+  let _ = v.box(fn(stage : view::View) -> Unit {
+    let _ = stage
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    let cycle = if active { Some(stage.cycle_step(calendar_flip_slot_ms, active_ms=calendar_flip_turn_ms)) } else { None }
+    let turn = signals::ref_new(0)
+    let last_phase = signals::ref_new(-1.0)
+    let frame = stage.memo_by(fn() {
+      if !active || ui::reduced_motion() {
+        return calendar_flip_rest(0)
+      }
+      match cycle {
+        Some(c) => {
+          let phase = c.phase()
+          if last_phase.v >= active_end - 0.0005 && phase < active_end - 0.0005 {
+            turn.v += 1
+          }
+          last_phase.v = phase
+          if turn.v == 0 || phase >= active_end - 0.0005 {
+            calendar_flip_rest(turn.v % calendar_flip_logos.length())
+          } else {
+            calendar_flip_turn_frame(turn.v - 1, phase / active_end)
+          }
+        }
+        None => calendar_flip_rest(0)
+      }
+    }, fn(a, b) { a == b })
+    let tile = stage.box(fn(t : view::View) -> Unit {
+      let _ = t
+      .width(view::Live::Is(Some(side)))
+      .height(view::Live::Is(Some(side)))
+      .points(view::Live::Is(false))
+      comma_ui::face(
+        t,
+        fn() { corner },
+        fn() { comma_tokens::palette_alpha_white100 },
+        edge=fn() { (comma_tokens::border_width_0_5, ink.line()) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+      )
+      for idx in 0..<calendar_flip_logos.length() {
+        let name = calendar_flip_logos[idx]
+        let _ = t.box(fn(slot : view::View) -> Unit {
+          let _ = slot
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .points(view::Live::Is(false))
+          .alpha(view::Live::By(fn() { if frame().logo == idx { 1.0 } else { 0.0 } }))
+          let _ = comma_ui::brand_logo_node(slot, name, logo_side, ink=fn() { comma_ui::colors_as(false).text_primary })
+        })
+      }
+    })
+    ui::perspective_3d(tile, fn() {
+      let f = frame()
+      if !f.flipping {
+        ui::Perspective3D::of()
+      } else {
+        ui::Perspective3D::of(
+          rotate_y=f.angle,
+          perspective=320.0,
+          translate_z=f.tz,
+          tint=f.tint,
+          alpha=f.alpha,
+          radius=corner,
+        )
+      }
+    })
+  })
+}
+
+fn connect_cta_pill(v : view::View, ink : SpaceInk, lit : () -> Double, wide~ : Bool = false) -> Unit {
+  let _ = v.box(fn(pill : view::View) -> Unit {
+    let _ = pill
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .height(view::Live::Is(Some(if wide { comma_ui::tw(7.0) } else { comma_ui::tw(7.5) })))
+    .padding(view::Live::Is((if wide { comma_tokens::space_md } else { comma_tokens::space_lg }, 0.0, if wide { comma_tokens::space_md } else { comma_tokens::space_lg }, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .ground(view::Live::By(fn() { comma_ui::alpha(ink.primary(), 1.0 - 0.12 * lit()) }))
+    .points(view::Live::Is(false))
+    if !wide {
+      let _ = pill.shrink(view::Live::Is(0.0))
+    }
+    let _ = words_node(
+      pill,
+      fn() { msg("settings_providers_connect") },
+      if wide { comma_tokens::type_scale_text_xs } else { comma_tokens::type_scale_text_sm },
+      fn() { ink.card() | 0xFFL },
+      weight=comma_tokens::weight_medium,
+      max_lines=1,
+    )
+  })
+}
+
+// No calendar read yet: whole card is clickable to open the calendar connect menu, with a 3D-flipping app tile and
+// explicit Connect CTA button. `headed`: includes the Meetings header row (2x1 large card).
+fn MeetingsCard::connect(self : MeetingsCard, v : view::View, headed~ : Bool, covered~ : () -> Double = fn() { 0.0 }) -> Unit {
+  let open = signals::signal(false)
+  let words = fn() { msg("home_daily_meetings_connect") }
+  let b = plain_button(v, words, fn() { calendar_connect_press(self.model, open) }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || open.get() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b.fill().radius(view::Live::Is(widget_corner))
+    if headed {
+      let _ = b.padding(view::Live::Is((widget_well_inset, widget_pad, widget_well_inset, widget_well_inset))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = b.box(fn(h : view::View) -> Unit {
+        let head_inset = widget_pad - widget_well_inset
+        let _ = h.padding(view::Live::Is((head_inset, 0.0, head_inset, 0.0))).shrink(view::Live::Is(0.0))
+        widget_head(h, self.ink, fn(g : view::View) { self.calendar_mark(g, comma_tokens::space_xl) }, fn() { msg("home_daily_meetings") }, covered~)
+      })
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w
+        .fill()
+        .min_height(view::Live::Is(Some(comma_ui::tw(24.0))))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_md))
+        .padding(view::Live::Is((widget_pad, widget_pad, widget_pad, widget_pad)))
+        widget_well(w, self.ink, lit=fn() { hand.shown(b) })
+        calendar_flip_tile(w, self.ink, comma_ui::tw(10.0), active=!self.static_preview)
+        let copy = words_node(w, words, widget_words_role, fn() { self.ink.primary() }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
+        let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        connect_cta_pill(w, self.ink, fn() { hand.shown(b) }, wide=false)
+      })
+    } else {
+      let _ = b.padding(view::Live::Is((widget_well_inset, widget_well_inset, widget_well_inset, widget_well_inset)))
+      let _ = b.box(fn(w : view::View) -> Unit {
+        let _ = w
+        .fill()
+        .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+        .gap(view::Live::Is(comma_tokens::space_sm))
+        widget_well(w, self.ink, lit=fn() { hand.shown(b) })
+        calendar_flip_tile(w, self.ink, comma_ui::tw(9.0), active=!self.static_preview)
+        let _ = words_node(w, words, comma_tokens::type_scale_text_xs, fn() { self.ink.primary() }, weight=comma_tokens::weight_medium, wrap=true, max_lines=2)
+        let _ = spring_node(w)
+        connect_cta_pill(w, self.ink, fn() { hand.shown(b) }, wide=true)
+      })
+    }
+  }, hover_ground=false)
+  match self.f {
+    Some(f) => calendar_connect_menu(f, b, open)
+    None => ()
+  }
+}

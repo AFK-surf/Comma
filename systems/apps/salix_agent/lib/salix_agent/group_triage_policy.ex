@@ -16,7 +16,9 @@ defmodule SalixAgent.GroupTriagePolicy do
       chat's history and the batch's thread, `/org` and the skills mount
       (`SalixAgent.PrivacyCftPolicy.org_path?/1`), and the Task's own answer;
     * `:external` (outside members, or not known): the chat's history and
-      the batch's thread, and the Task's own answer. No file;
+      the batch's thread, the Task's own answer, and what
+      `SalixAgent.ExternalChatPolicy` allows every external chat: files under
+      `/org/external` and read-only MCP tools marked for external chats;
     * `:unbound` (no single trusted Task, or a scope that cannot be read):
       `help` and the async tool-call controls only.
 
@@ -24,18 +26,19 @@ defmodule SalixAgent.GroupTriagePolicy do
   connect (or none), as the app (no `account`): Feishu and Lark
   `get_chat_history` (`chat_id`) and `get_thread_replies` (`thread_id`),
   Slack `get_channel_history` (`channel`) and `get_thread_replies`
-  (`channel` and `ts`). `im_api.internal.send_message`
+  (`channel` and `ts`). Telegram has no read of a chat's history, so a
+  Telegram investigation works from the messages in its Task. `im_api.internal.send_message`
   must name the round's own Task. Everything else is neither offered nor run:
   no document, drive, wiki, sheet, Base, directory or other chat, no web, no
   message, reaction, card or thread binding in any chat, no write, Task,
-  Loop, sandbox, station, credential or MCP tool.
+  Loop, sandbox, station, credential or other MCP tool.
 
   `SalixAgent.RoundConfig` puts the policy on every round of an Agent with
   this purpose, and `SalixAgent.AgentControl` keeps the purpose and the
   settings that widen tools fixed.
   """
 
-  alias SalixAgent.PrivacyCftPolicy
+  alias SalixAgent.{ExternalChatPolicy, PrivacyCftPolicy}
 
   @purpose "group_triage_worker"
   @controls ~w(help tool_call.get_result tool_call.get_status tool_call.cancel)
@@ -55,7 +58,8 @@ defmodule SalixAgent.GroupTriagePolicy do
     "slack" => %{
       "get_channel_history" => [{"channel", "chat_id"}],
       "get_thread_replies" => [{"channel", "chat_id"}, {"ts", "thread_key"}]
-    }
+    },
+    "telegram" => %{}
   }
 
   @doc "The purpose that marks a group triage investigation Worker."
@@ -85,6 +89,19 @@ defmodule SalixAgent.GroupTriagePolicy do
   @spec skills_visible?(term()) :: boolean()
   def skills_visible?(ctx), do: level(ctx) not in [:external, :unbound]
 
+  @doc "Whether this is a triage Worker's round that may not read the organization's own `/org`."
+  @spec restricted?(map()) :: boolean()
+  def restricted?(ctx), do: policy(ctx) == :read_only and level(ctx) != :internal
+
+  @doc "The chat of an `:external` round (`SalixAgent.ExternalChatPolicy.scope/1`), else `nil`."
+  @spec external_scope(map()) :: map() | nil
+  def external_scope(ctx) do
+    if level(ctx) == :external do
+      {:bound, _conversation_id, scope} = task_scope(ctx)
+      Map.take(scope, ~w(provider connect_id chat_id))
+    end
+  end
+
   def allowed_tool?(ctx, name) do
     name = to_string(name || "")
 
@@ -97,18 +114,23 @@ defmodule SalixAgent.GroupTriagePolicy do
 
       level ->
         name in @controls or name == @answer or chat_read(ctx, name) != nil or
-          (level == :internal and name in @file_reads)
+          if(level == :internal,
+            do: name in @file_reads,
+            else: ExternalChatPolicy.allowed_tool?(ctx, name)
+          )
     end
   end
 
-  def allowed_disclosure?(ctx, candidate) when is_map(candidate),
-    do: allowed_tool?(ctx, candidate["name"])
+  def allowed_disclosure?(ctx, candidate) when is_map(candidate) do
+    allowed_tool?(ctx, candidate["name"]) or
+      (level(ctx) == :external and ExternalChatPolicy.allowed_entry?(candidate))
+  end
 
   @doc """
   `:ok`, or `{:error, :blocked}` for a call this round may not make: a tool
   outside its level, an answer into another Conversation, a read of another
   chat or thread, through another connect or a person's account, or a file
-  outside `/org` and the skills mount.
+  outside `/org` and the skills mount (`/org/external` in an external chat).
   """
   def authorize_call(ctx, name, args) do
     name = to_string(name || "")
@@ -118,8 +140,9 @@ defmodule SalixAgent.GroupTriagePolicy do
       level(ctx) == :ordinary or name in @controls -> :ok
       not is_map(args) -> {:error, :blocked}
       name == @answer -> own_task(ctx, args)
-      name in @file_reads -> readable_path(name, args)
-      true -> own_chat(ctx, chat_read(ctx, name), args)
+      operation = chat_read(ctx, name) -> own_chat(ctx, operation, args)
+      level(ctx) == :external -> ExternalChatPolicy.authorize_call(name, args)
+      true -> readable_path(name, args)
     end
   end
 

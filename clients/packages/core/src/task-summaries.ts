@@ -81,6 +81,7 @@ function fromItem(item: ProductInboxItem): TaskSummary {
           },
         }
       : {}),
+    ...(item.imageGeneration ? { image_generation: true } : {}),
     ...(item.clientPlatform === undefined
       ? {}
       : { client_platform: item.clientPlatform }),

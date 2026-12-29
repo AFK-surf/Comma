@@ -573,7 +573,10 @@ describe("Whiteboard End-to-End Integration", () => {
         name: "up.png",
         size: 1024,
       })),
-      fetchGroupFileBlob: vi.fn(async () => null),
+      fetchGroupFileBlob: vi.fn(
+        async () =>
+          new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" })
+      ),
       runImageOp,
     };
 
@@ -629,6 +632,12 @@ describe("Whiteboard End-to-End Integration", () => {
         };
       });
 
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    vi.stubGlobal("createImageBitmap", async () => ({
+      width: 600,
+      height: 800,
+      close: () => {},
+    }));
     try {
       render(
         <CommaI18nProvider locale="zh-CN">
@@ -742,6 +751,11 @@ describe("Whiteboard End-to-End Integration", () => {
       });
     } finally {
       rectSpy.mockRestore();
+      if (origCreateImageBitmap) {
+        vi.stubGlobal("createImageBitmap", origCreateImageBitmap);
+      } else {
+        vi.unstubAllGlobals();
+      }
     }
   });
 
@@ -866,6 +880,7 @@ describe("Whiteboard End-to-End Integration", () => {
     renderPanel(mockApi, "cnv1_fail", "wb_fail");
 
     const removeBgBtn = await screen.findByTestId("whiteboard-action-remove-bg");
+    removeBgBtn.focus();
     fireEvent.click(removeBgBtn);
 
     // Whiteboard failed toast appears automatically above the dock with labeled Retry and Dismiss (no Delete)
@@ -1066,7 +1081,8 @@ describe("Whiteboard End-to-End Integration", () => {
       expect(putCount).toBe(1);
     });
 
-    // Now nudge selected local node -> triggers 2nd PUT; MUST still include n_from_other_tab!
+    // Now focus whiteboard and nudge selected local node -> triggers 2nd PUT; MUST still include n_from_other_tab!
+    screen.getByTestId("whiteboard-panel").focus();
     fireEvent.keyDown(window, { key: "ArrowRight" });
     await waitFor(() => {
       expect(putCount).toBe(2);
@@ -1115,8 +1131,9 @@ describe("Whiteboard End-to-End Integration", () => {
     );
 
     const user = userEvent.setup();
-    await screen.findByTestId("whiteboard-empty-state");
     const panel = screen.getByTestId("whiteboard-panel");
+    await waitFor(() => expect(panel).toHaveAttribute("data-board-ready", "true"));
+    expect(screen.queryByTestId("whiteboard-empty-state")).toBeNull();
     expect(panel).toHaveAttribute("data-canvas-background", "#EFEFF2");
 
     const gridToggle = screen.getByRole("button", { name: "隐藏网格" });
@@ -1206,8 +1223,8 @@ describe("Whiteboard End-to-End Integration", () => {
     );
 
     const user = userEvent.setup();
-    await screen.findByTestId("whiteboard-empty-state");
     const panel = screen.getByTestId("whiteboard-panel");
+    await waitFor(() => expect(panel).toHaveAttribute("data-board-ready", "true"));
     await user.click(screen.getByRole("button", { name: "画布背景" }));
     const pad = await screen.findByTestId("whiteboard-bg-sv");
     const hue = screen.getByTestId("whiteboard-bg-hue");
@@ -2333,11 +2350,18 @@ describe("Whiteboard End-to-End Integration", () => {
       const uploadGroupFile = vi.fn(async () => {
         throw new Error("should use stream for >9.5MB");
       });
-      const uploadGroupFileStream = vi.fn(async () => ({
-        path: "/uploads/cccccccccccccccccccccc-retina.png",
-        name: "retina.png",
-        size: LARGE_IMAGE_STREAM_THRESHOLD_BYTES + 100,
-      }));
+      let resolveStreamCalled!: () => void;
+      const streamCalled = new Promise<void>((resolve) => {
+        resolveStreamCalled = resolve;
+      });
+      const uploadGroupFileStream = vi.fn(async () => {
+        resolveStreamCalled();
+        return {
+          path: "/uploads/cccccccccccccccccccccc-retina.png",
+          name: "retina.png",
+          size: LARGE_IMAGE_STREAM_THRESHOLD_BYTES + 100,
+        };
+      });
       const mockApi: WhiteboardClient = {
         getWhiteboard: vi.fn(async () => ({
           kind: "ok" as const,
@@ -2360,7 +2384,12 @@ describe("Whiteboard End-to-End Integration", () => {
       };
 
       renderPanel(mockApi, "cnv1_ps", "wb_paste_stream");
-      await screen.findByTestId("whiteboard-empty-state");
+      await waitFor(() =>
+        expect(screen.getByTestId("whiteboard-panel")).toHaveAttribute(
+          "data-board-ready",
+          "true"
+        )
+      );
 
       // Large PNG (>9.5MB) pasted with empty filename -> normalized to image.png and streamed!
       const largeBytes = new Uint8Array(LARGE_IMAGE_STREAM_THRESHOLD_BYTES + 16);
@@ -2377,10 +2406,14 @@ describe("Whiteboard End-to-End Integration", () => {
         value: { files: [largeFile], items: [] },
       });
       act(() => {
+        screen.getByTestId("whiteboard-panel").focus();
         window.dispatchEvent(pasteEvt);
       });
 
-      await waitFor(() => expect(uploadGroupFileStream).toHaveBeenCalledTimes(1));
+      // Wait for the real event rather than waitFor(): the test fake clock
+      // burns all waitFor ticks before WebCrypto finishes hashing 9.5 MB.
+      await streamCalled;
+      expect(uploadGroupFileStream).toHaveBeenCalledTimes(1);
       expect(uploadGroupFileStream).toHaveBeenCalledWith(
         "grp_1",
         expect.any(Blob),

@@ -273,7 +273,7 @@ test "UX Gate 3: all right sidebars (Chat, Drive, Apps, Home deck) drag-resize a
   th.run_shown(300.0)
   let greet_g = th.get(view::Role::Group, label=msg("home_greet_panel"))
   let gw0 = greet_g.rect.2
-  let gx = greet_g.rect.0 + greet_g.rect.2 - comma_tokens::shell_sidebar_inset_end / 2.0
+  let gx = greet_g.rect.0 + greet_g.rect.2
   let gy = greet_g.rect.1 + greet_g.rect.3 * 0.5
   th.move_to(gx, gy)
   th.run_shown(50.0)

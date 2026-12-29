@@ -202,6 +202,7 @@ test "local paths: the message waits while its files are looked at; what is left
 
 test "local paths: a message takes fifty files from this computer beside its uploads; those on their way count; one past them is said" {
   let b = signed_in()
+  b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
   let t = blank()
   let w = held_worker()
   let h = install_files(b, w.worker)
@@ -236,19 +237,21 @@ test "local paths: a message takes fifty files from this computer beside its upl
 
 test "local paths: the files from this computer past 1 GiB together are all left out; pictures and files named by their path are not" {
   let b = signed_in()
+  b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
   let t = blank()
   let w = held_worker()
   let h = install_files(b, w.worker)
   let left : Array[Refusal] = []
   let said = fn(_a : Bool, r : Array[Refusal]) { left.extend(r) }
   let part = 400000000.0
-  // (not connected: every one uploaded)
+  // (local-file staging ready, not routed by path: 1 GiB local-files total enforced)
   take_dropped_paths(b, "home", [lph_drop("a.mov", part), lph_drop("b.mov", part), lph_drop("shot.gif", 9.0), lph_drop("c.mov", part)], said, by_path=true)
   debug_assert(left == [Refusal::OverTotal("a.mov"), Refusal::OverTotal("b.mov"), Refusal::OverTotal("c.mov")], "none of the three")
   debug_assert(refusal_words(left).contains("3 past the 1 GB"), refusal_words(left))
   debug_assert(lph_files(b, "home").contains(("shot.gif", "")) && lph_files(b, "home").contains(("a.mov", "failed")), "the picture stays, each file said")
   // (what the message holds already counts)
   let c = signed_in()
+  c.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
   left.clear()
   take_dropped_paths(c, "home", [lph_drop("a.mov", part), lph_drop("b.mov", part)], said)
   debug_assert(left.length() == 0 && lph_files(c, "home").length() == 2, "two of them fit")
@@ -256,6 +259,7 @@ test "local paths: the files from this computer past 1 GiB together are all left
   debug_assert(left == [Refusal::OverTotal("c.mov")], "not a third")
   // (1 GiB to the byte fits, one more does not)
   let e = signed_in()
+  e.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
   left.clear()
   take_dropped_paths(e, "home", [lph_drop("a.mov", 536870912.0), lph_drop("b.mov", 536870912.0)], said)
   debug_assert(left.length() == 0 && lph_files(e, "home") == [("a.mov", ""), ("b.mov", "")], "exactly 1 GiB")
@@ -334,6 +338,7 @@ test "local paths: where the worker takes nothing more, the file is uploaded and
 
 test "local paths: files let go beside a picture count while it is made to fit, and are taken after it beside many uploads" {
   let b = signed_in()
+  b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
   let t = blank()
   let w = held_worker()
   let h = install_files(b, w.worker)
@@ -360,6 +365,7 @@ test "local paths: files let go beside a picture count while it is made to fit, 
 test "local paths: beside seven uploads, files from this computer leave the eighth's place to a picture or a file read" {
   let full = fn() -> comma_bridge::Bridge {
     let b = signed_in()
+    b.on_local_files_send(fn(_ws : String) { true }, fn(_id : Int, _ws : String, _conv : String, _words : String, _files : Array[(String, String, String)]) { () })
     let uploads : Array[(String, Bytes)] = []
     for i in 0..<7 { uploads.push(("up" + i.to_string() + ".txt", bytes_of(1))) }
     b.picked_for("home", comma_app_state::PickFor::PickAttach, uploads)

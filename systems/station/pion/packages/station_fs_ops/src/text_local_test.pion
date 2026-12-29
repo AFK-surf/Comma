@@ -1,0 +1,688 @@
+// Parity tests for typed `text_open` / `text_next` / `text_close` vs JSON `op_text_*`.
+
+import "base_codec"
+import "fs"
+
+fn tl_read_all_typed(w : World, codec : Codec, path : String, lines : Bool) -> (Option[Int64], Array[String]) {
+  let id = match text_open(w, codec, path, lines) {
+    Ok(Some(v)) => v
+    Ok(None) => return (None, [])
+    Err(e) => panic("text_open failed: " + e)
+  }
+  let out : Array[String] = []
+  while true {
+    match text_next(w, codec, id) {
+      Ok(Some(s)) => out.push(s)
+      Ok(None) => break
+      Err(e) => panic("text_next failed: " + e)
+    }
+  }
+  check(text_next(w, codec, id) is Ok(None), "typed stays at EOF")
+  text_close(w, codec, id)
+  // Repeated close must be idempotent.
+  text_close(w, codec, id)
+  match text_next(w, codec, id) {
+    Err(e) => check(contains(e, "no reader"), "typed closed error: " + e)
+    Ok(_) => panic("typed text_next succeeded after close")
+  }
+  (Some(id), out)
+}
+
+fn tl_read_all_json(w : World, codec : Codec, path : String, lines : Bool) -> (Option[Int64], Array[String]) {
+  let opened = match op_text_open(w, codec, args([("path", jstr(path)), ("lines", base_codec::json_bool(lines))])) {
+    Ok(v) => v
+    Err(e) => panic("op_text_open failed: " + e)
+  }
+  let id = match base_codec::json_get(opened, "id") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => return (None, [])
+  }
+  let out : Array[String] = []
+  while true {
+    match op_text_next(w, codec, args([("id", jint(id))])) {
+      Ok(base_codec::Json::Str(s)) => out.push(s)
+      Ok(base_codec::Json::Null) => break
+      Ok(_) => panic("unexpected op_text_next json")
+      Err(e) => panic("op_text_next failed: " + e)
+    }
+  }
+  check(op_text_next(w, codec, args([("id", jint(id))])) is Ok(base_codec::Json::Null), "json stays at EOF")
+  let _ = op_text_close(w, codec, args([("id", jint(id))]))
+  let _ = op_text_close(w, codec, args([("id", jint(id))]))
+  match op_text_next(w, codec, args([("id", jint(id))])) {
+    Err(e) => check(contains(e, "no reader"), "json closed error: " + e)
+    Ok(_) => panic("json op_text_next succeeded after close")
+  }
+  (Some(id), out)
+}
+
+fn tl_assert_same_parts(a : Array[String], b : Array[String], label : String) -> Unit {
+  check(a.length() == b.length(), label + " part count mismatch")
+  for i in 0..<a.length() {
+    check(a[i] == b[i], label + " part " + i.to_string() + " mismatch")
+  }
+}
+
+test "typed text_open/text_next/text_close match op_text_* across utf8, lossy, zst, missing, and stopped" (w : World) {
+  let dir = tmp(w)
+  let c = z()
+
+  // 1. Plain UTF-8 (lines=true and lines=false)
+  let utf8_path = p(dir, "plain.jsonl")
+  put_file(w, utf8_path, "{\"a\":\"hello 中文 🚀\"}\n{\"b\":2}\nunterminated".to_bytes())
+  let (_, tl_lines) = tl_read_all_typed(w, c, utf8_path, true)
+  let (_, j_lines) = tl_read_all_json(w, c, utf8_path, true)
+  tl_assert_same_parts(tl_lines, j_lines, "utf8 lines=true")
+  check(tl_lines.length() == 1 && tl_lines[0] == "{\"a\":\"hello 中文 🚀\"}\n{\"b\":2}\n", "utf8 lines content")
+
+  let (_, tl_raw) = tl_read_all_typed(w, c, utf8_path, false)
+  let (_, j_raw) = tl_read_all_json(w, c, utf8_path, false)
+  tl_assert_same_parts(tl_raw, j_raw, "utf8 lines=false")
+  check(tl_raw.length() == 1 && tl_raw[0] == "{\"a\":\"hello 中文 🚀\"}\n{\"b\":2}\nunterminated", "utf8 raw content")
+
+  // 2. Invalid UTF-8 lossy replacement
+  let bad_path = p(dir, "bad.bin")
+  let bad_bytes = Bytes::new(14)
+  bad_bytes[0] = 97 as Byte // a
+  bad_bytes[1] = 0x80 as Byte // stray continuation
+  bad_bytes[2] = 0xE4 as Byte // truncated 3-byte lead
+  bad_bytes[3] = 0xB8 as Byte
+  bad_bytes[4] = 98 as Byte // b
+  bad_bytes[5] = 0xC0 as Byte // overlong
+  bad_bytes[6] = 0xAF as Byte
+  bad_bytes[7] = 10 as Byte // \n
+  bad_bytes[8] = 0xE4 as Byte // 中
+  bad_bytes[9] = 0xB8 as Byte
+  bad_bytes[10] = 0xAD as Byte
+  bad_bytes[11] = 0xFF as Byte
+  bad_bytes[12] = 99 as Byte // c
+  bad_bytes[13] = 10 as Byte // \n
+  put_file(w, bad_path, bad_bytes)
+  let (_, tl_bad_l) = tl_read_all_typed(w, c, bad_path, true)
+  let (_, j_bad_l) = tl_read_all_json(w, c, bad_path, true)
+  tl_assert_same_parts(tl_bad_l, j_bad_l, "lossy lines=true")
+  check(tl_bad_l.length() == 1 && tl_bad_l[0] == "a\u{FFFD}\u{FFFD}b\u{FFFD}\u{FFFD}\n中\u{FFFD}c\n", "lossy exact replacement")
+  let (_, tl_bad_r) = tl_read_all_typed(w, c, bad_path, false)
+  let (_, j_bad_r) = tl_read_all_json(w, c, bad_path, false)
+  tl_assert_same_parts(tl_bad_r, j_bad_r, "lossy lines=false")
+
+  // 3. `.zst` fallback (stand-in codec returns 5 bytes at a time)
+  let zst_base = p(dir, "packed")
+  put_file(w, zst_base + ".zst", "alpha\nbeta 中文\ngamma\n".to_bytes())
+  let (_, tl_zst_l) = tl_read_all_typed(w, c, zst_base, true)
+  let (_, j_zst_l) = tl_read_all_json(w, c, zst_base, true)
+  tl_assert_same_parts(tl_zst_l, j_zst_l, "zst lines=true")
+  check(tl_zst_l.length() == 1 && tl_zst_l[0] == "alpha\nbeta 中文\ngamma\n", "zst lines content")
+  let (_, tl_zst_r) = tl_read_all_typed(w, c, zst_base, false)
+  let (_, j_zst_r) = tl_read_all_json(w, c, zst_base, false)
+  tl_assert_same_parts(tl_zst_r, j_zst_r, "zst lines=false")
+
+  // 4. Missing file -> Ok(None)
+  let missing_path = p(dir, "does-not-exist")
+  let (m_id_t, _) = tl_read_all_typed(w, c, missing_path, false)
+  let (m_id_j, _) = tl_read_all_json(w, c, missing_path, false)
+  check(m_id_t.is_none() && m_id_j.is_none(), "missing returns None")
+
+  // 5. Dead codec -> Err(STOPPED)
+  let dead_codec = Codec::{
+    compress: fake_compress,
+    unpack: fake_unpack,
+    open: fake_open,
+    push: fake_push,
+    close: fake_close,
+    alive: fake_dead,
+  }
+  match text_open(w, dead_codec, utf8_path, false) {
+    Err(e) => check(e == STOPPED, "dead codec returns STOPPED: " + e)
+    Ok(_) => panic("dead codec unexpectedly opened reader")
+  }
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "text_stat matches text_open resolution order, directory guard, and TextFileStamp::eq" (w : World) {
+  let dir = tmp(w)
+  let plain = p(dir, "both.jsonl")
+  put_file(w, plain, "hello".to_bytes())
+  put_file(w, plain + ".zst", "compressed-placeholder".to_bytes())
+  let st_plain = match text_stat(w, plain) {
+    Some(s) => s
+    None => panic("expected plain stamp")
+  }
+  check(!st_plain.is_zst && st_plain.size == 5L && st_plain.mtime_ms > 0L, "plain preferred over .zst")
+  check(st_plain.eq(st_plain), "stamp self-equality")
+
+  let zst_only = p(dir, "only")
+  put_file(w, zst_only + ".zst", "1234567".to_bytes())
+  let st_zst = match text_stat(w, zst_only) {
+    Some(s) => s
+    None => panic("expected zst stamp")
+  }
+  check(st_zst.is_zst && st_zst.size == 7L && st_zst.mtime_ms > 0L, "zst fallback stamp")
+  check(!st_plain.eq(st_zst), "plain and zst stamps differ")
+
+  // Directory must return None even when a sibling `<dir>.zst` regular file exists.
+  let sub_dir = p(dir, "adir")
+  let _ = fs::create_dir(w, sub_dir)
+  put_file(w, sub_dir + ".zst", "should-not-resolve".to_bytes())
+  check(text_stat(w, sub_dir).is_none(), "directory must return None")
+
+  // Missing file and directory-as-.zst must return None.
+  check(text_stat(w, p(dir, "missing")).is_none(), "missing returns None")
+  let zst_dir = p(dir, "zdir")
+  let _ = fs::create_dir(w, zst_dir + ".zst")
+  check(text_stat(w, zst_dir).is_none(), "zst directory returns None")
+
+  // Modifying content changes stamp equality.
+  put_file(w, plain, "hello world!".to_bytes())
+  let st_plain2 = match text_stat(w, plain) {
+    Some(s) => s
+    None => panic("expected updated plain stamp")
+  }
+  check(!st_plain.eq(st_plain2) && st_plain2.size == 12L, "modified file changes stamp")
+
+  // Field-level inequality checks.
+  check(!st_plain.eq(TextFileStamp::{ ..st_plain, is_zst: true }), "is_zst diff")
+  check(!st_plain.eq(TextFileStamp::{ ..st_plain, size: st_plain.size + 1L }), "size diff")
+  check(!st_plain.eq(TextFileStamp::{ ..st_plain, ino: st_plain.ino + 1L }), "ino diff")
+  check(!st_plain.eq(TextFileStamp::{ ..st_plain, mtime_ms: st_plain.mtime_ms + 1L }), "mtime_ms diff")
+  check(!st_plain.eq(TextFileStamp::{ ..st_plain, mtime_nsec: st_plain.mtime_nsec + 1 }), "mtime_nsec diff")
+  check(!st_plain.eq(TextFileStamp::{ ..st_plain, ctime_ms: st_plain.ctime_ms + 1L }), "ctime_ms diff")
+  check(!st_plain.eq(TextFileStamp::{ ..st_plain, ctime_nsec: st_plain.ctime_nsec + 1 }), "ctime_nsec diff")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "text_handle_stamp says what the opened file is, whatever its path names" (w : World) {
+  let dir = tmp(w)
+  let c = z()
+  let path = p(dir, "a.jsonl")
+  put_file(w, path, "first".to_bytes())
+  put_file(w, p(dir, "b.jsonl"), "another".to_bytes())
+  let st = match text_stat(w, path) {
+    Some(s) => s
+    None => panic("no stamp")
+  }
+  let id = match text_open(w, c, path, false) {
+    Ok(Some(i)) => i
+    _ => panic("open")
+  }
+  let same = fn(want : TextFileStamp) -> Bool {
+    match text_handle_stamp(w, id) {
+      Some(s) => s.eq(want)
+      None => false
+    }
+  }
+  check(same(st), "the path's own")
+  check(fs::rename(w, path, p(dir, "aside.jsonl")) is Ok(_) && fs::rename(w, p(dir, "b.jsonl"), path) is Ok(_), "swap")
+  let moved = match text_stat(w, p(dir, "aside.jsonl")) {
+    Some(s) => s
+    None => panic("no stamp")
+  }
+  check(same(moved) && moved.size == 5L, "still the first file")
+  check(text_stat(w, path).unwrap_or(st).size == 7L, "though the path names another")
+  text_close(w, c, id)
+  check(text_handle_stamp(w, id).is_none(), "let go")
+  put_file(w, p(dir, "z") + ".zst", "zz".to_bytes())
+  let zid = match text_open(w, c, p(dir, "z"), false) {
+    Ok(Some(i)) => i
+    _ => panic("open zst")
+  }
+  let z = text_handle_stamp(w, zid)
+  check(z.unwrap_or(st).is_zst && z.unwrap_or(st).eq(text_stat(w, p(dir, "z")).unwrap_or(st)), "the packed one's")
+  text_close(w, c, zid)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "text_clean_eof_kind rejects truncated invalid-utf8 plain, too_long, and zst push errors" (w : World) {
+  let dir = tmp(w)
+  let c = z()
+
+  // 1. Plain invalid UTF-8 read cleanly to exact size -> Some(false) before close, None after close.
+  let bad = Bytes::new(6)
+  bad[0] = 0xFF as Byte
+  bad[1] = 0xFE as Byte
+  bad[2] = 0x80 as Byte
+  bad[3] = 0xC0 as Byte
+  bad[4] = 0xE0 as Byte
+  bad[5] = 0xF5 as Byte
+  let bad_path = p(dir, "bad.bin")
+  put_file(w, bad_path, bad)
+  let id_ok = match text_open(w, c, bad_path, false) {
+    Ok(Some(v)) => v
+    _ => panic("open bad_path failed")
+  }
+  check(text_clean_eof_kind(id_ok).is_none(), "not yet EOF")
+  check(text_next(w, c, id_ok) is Ok(Some(_)), "read lossy chunk")
+  check(text_next(w, c, id_ok) is Ok(None), "reach clean EOF")
+  check(text_clean_eof_kind(id_ok) == Some(false), "clean plain EOF -> Some(false)")
+  text_close(w, c, id_ok)
+  check(text_clean_eof_kind(id_ok).is_none(), "closed plain -> None")
+
+  // 2. Plain invalid UTF-8 with `left > file size` (simulating premature Ok(0) truncation despite lossy 1B->3B inflation) -> None.
+  let f_trunc = match fs::open_read(w, bad_path) {
+    Ok(f) => f
+    Err(e) => panic("open_read bad_path failed: " + ioe(e))
+  }
+  let r_trunc = Mutex::new(new_reader(move f_trunc, 10L, -1L, false))
+  let id_trunc = NEXT_TEXT.fetch_add(1).to_int64()
+  TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Unit {
+    m.set(id_trunc, TextSlot::{ io: r_trunc, users: 0, removed: false, clean_eof_kind: AtomicInt::new(0), had_invalid_utf8: AtomicInt::new(0) })
+  })
+  match text_next(w, c, id_trunc) {
+    Ok(Some(s)) => check(s.length() == 18, "lossy expanded 6B -> 18B: " + s.length().to_string())
+    _ => panic("expected expanded lossy chunk")
+  }
+  check(text_next(w, c, id_trunc) is Ok(None), "truncated plain still ends with Ok(None)")
+  check(text_clean_eof_kind(id_trunc).is_none(), "truncated invalid-utf8 plain must return None")
+  text_close(w, c, id_trunc)
+
+  // 3. Plain invalid UTF-8 with `too_long` (using per-reader `most`, zero global TEXT_MOST_NOW mutation) -> None.
+  let long_bad = Bytes::new(24)
+  for i in 0..<24 {
+    long_bad[i] = 0xFF as Byte
+  }
+  let long_path = p(dir, "long-bad.bin")
+  put_file(w, long_path, long_bad)
+  let f_long = match fs::open_read(w, long_path) {
+    Ok(f) => f
+    Err(e) => panic("open_read long_path failed: " + ioe(e))
+  }
+  let r_long = Mutex::new(TextReader::{ ..new_reader(move f_long, 24L, -1L, true), most: 16 })
+  let id_long = NEXT_TEXT.fetch_add(1).to_int64()
+  TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Unit {
+    m.set(id_long, TextSlot::{ io: r_long, users: 0, removed: false, clean_eof_kind: AtomicInt::new(0), had_invalid_utf8: AtomicInt::new(0) })
+  })
+  check(text_next(w, c, id_long) is Err(_), "too_long returns Err")
+  check(text_clean_eof_kind(id_long).is_none(), "too_long reader must return None")
+  text_close(w, c, id_long)
+
+  // 4. `.zst` clean EOF -> Some(true); `.zst` push error -> None.
+  let zst_base = p(dir, "z")
+  put_file(w, zst_base + ".zst", "abcdefghij".to_bytes())
+  let id_z_ok = match text_open(w, c, zst_base, false) {
+    Ok(Some(v)) => v
+    _ => panic("open zst ok failed")
+  }
+  check(text_next(w, c, id_z_ok) is Ok(Some(_)), "zst ok chunk")
+  check(text_next(w, c, id_z_ok) is Ok(None), "zst ok EOF")
+  check(text_clean_eof_kind(id_z_ok) == Some(true), "clean zst EOF -> Some(true)")
+  text_close(w, c, id_z_ok)
+
+  let push_calls = [0]
+  let fail_codec = Codec::{
+    compress: fake_compress,
+    unpack: fake_unpack,
+    open: fake_open,
+    push: fn(_id : Int64, input : ImmBytes) -> Result[(ImmBytes, Bool), String] {
+      push_calls[0] = push_calls[0] + 1
+      if push_calls[0] == 1 {
+        Ok((input.slice(0, if input.length() < 4 { input.length() } else { 4 }), false))
+      } else {
+        Err("zstd corrupt")
+      }
+    },
+    close: fake_close,
+    alive: fake_alive,
+  }
+  let big_zst_base = p(dir, "z-err")
+  put_file(w, big_zst_base + ".zst", Bytes::new(ZSTD_PIECE + 16))
+  let id_z_err = match text_open(w, fail_codec, big_zst_base, false) {
+    Ok(Some(v)) => v
+    _ => panic("open zst err failed")
+  }
+  check(text_next(w, fail_codec, id_z_err) is Ok(Some(_)), "zst partial chunk before error")
+  check(text_next(w, fail_codec, id_z_err) is Ok(None), "zst push error still returns Ok(None)")
+  check(text_clean_eof_kind(id_z_err).is_none(), "failed zst push must return None")
+  text_close(w, fail_codec, id_z_err)
+
+  let _ = fs::remove_all(w, dir)
+}
+
+fn tl_fill_ascii_lines(size : Int) -> Bytes {
+  let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa\n".to_bytes()
+  let out = Bytes::new(size)
+  let mut pos = 0
+  while pos < size {
+    let rem = size - pos
+    let take = if rem < line.length() { rem } else { line.length() }
+    line.blit_to(out, 0, pos, take)
+    pos = pos + take
+  }
+  out[size - 1] = 10 as Byte
+  out
+}
+
+fn tl_concat_parts(parts : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<parts.length() {
+    sb.write_string(parts[i])
+  }
+  sb.to_string()
+}
+
+test "text_reader exact-size plain fast path covers small, 200K, 4.5M, multi-chunk, utf8 split, and lossy" (w : World) {
+  let dir = tmp(w)
+  let c = z()
+
+  // Small (< 64 KiB), 200 KiB, 4.5 MiB single-chunk plain files
+  let sizes = [2048, 204800, 4718592]
+  for i in 0..<sizes.length() {
+    let sz = sizes[i]
+    let path = p(dir, "exact_" + sz.to_string() + ".jsonl")
+    let data = tl_fill_ascii_lines(sz)
+    // Inject an invalid UTF-8 byte near the start in the 200 KiB file to verify lossy path too
+    if sz == 204800 {
+      data[17] = 0xFF as Byte
+    }
+    put_file(w, path, data)
+    let (_, raw_typed) = tl_read_all_typed(w, c, path, false)
+    let (_, raw_json) = tl_read_all_json(w, c, path, false)
+    tl_assert_same_parts(raw_typed, raw_json, "plain raw " + sz.to_string())
+    check(raw_typed.length() == 1, "single chunk for " + sz.to_string())
+    let expected_len = if sz == 204800 { sz + 2 } else { sz }
+    check(raw_typed[0].length() == expected_len, "plain raw len " + sz.to_string())
+  }
+
+  // Multi-chunk plain file (> TEXT_PART) with a 3-byte UTF-8 character straddling TEXT_PART
+  let big_len = TEXT_PART + 4096
+  let big = tl_fill_ascii_lines(big_len)
+  big[TEXT_PART - 1] = 0xE4 as Byte
+  big[TEXT_PART] = 0xB8 as Byte
+  big[TEXT_PART + 1] = 0xAD as Byte
+  big[TEXT_PART + 2] = 10 as Byte
+  let big_path = p(dir, "plain_split.jsonl")
+  put_file(w, big_path, big)
+  let (_, big_raw_typed) = tl_read_all_typed(w, c, big_path, false)
+  let (_, big_raw_json) = tl_read_all_json(w, c, big_path, false)
+  tl_assert_same_parts(big_raw_typed, big_raw_json, "plain split raw")
+  check(big_raw_typed.length() >= 2, "plain split produces >=2 chunks")
+  let joined = tl_concat_parts(big_raw_typed)
+  check(joined.length() == big_len, "plain split total length preserved")
+  check(joined == big.to_string(), "plain split exact content preserved")
+  check(contains(joined, "中"), "plain split preserves multibyte utf8")
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "text_reader zst handles append past initial hint, too_long, raw 512K split utf8, and push error" (w : World) {
+  let dir = tmp(w)
+  let c = z()
+
+  // 1. `.zst` appended after open (grows beyond initial `zst_hint`, including past 4 KiB probe)
+  let grow_base = p(dir, "grow")
+  let initial = tl_fill_ascii_lines(512)
+  let appended = tl_fill_ascii_lines(12288)
+  put_file(w, grow_base + ".zst", initial)
+  let id_grow = match text_open(w, c, grow_base, false) {
+    Ok(Some(v)) => v
+    _ => panic("open grow failed")
+  }
+  match fs::open_append(w, grow_base + ".zst") {
+    Ok(f) => {
+      match fs::write_all(w, f, appended) {
+        Ok(()) => ()
+        Err(e) => panic("append failed: " + ioe(e))
+      }
+      let _ = fs::close(w, f)
+    }
+    Err(e) => panic("open_append failed: " + ioe(e))
+  }
+  let got_grow : Array[String] = []
+  while true {
+    match text_next(w, c, id_grow) {
+      Ok(Some(s)) => got_grow.push(s)
+      Ok(None) => break
+      Err(e) => panic("grow next failed: " + e)
+    }
+  }
+  check(tl_concat_parts(got_grow).length() == initial.length() + appended.length(), "grow read all appended bytes")
+  check(text_clean_eof_kind(id_grow) == Some(true), "grow clean zst EOF -> Some(true)")
+  text_close(w, c, id_grow)
+
+  // 2. `.zst` single output chunk exceeding `most` triggers Err and clean_eof_kind is None
+  let zbig_base = p(dir, "zbig")
+  put_file(w, zbig_base + ".zst", Bytes::new(32))
+  let f_zbig = match fs::open_read(w, zbig_base + ".zst") {
+    Ok(f) => f
+    Err(e) => panic("open_read zbig failed: " + ioe(e))
+  }
+  let r_zbig = Mutex::new(TextReader::{ ..new_reader(move f_zbig, -1L, 1L, false), most: 16, zst_hint: 32L })
+  let id_zbig = NEXT_TEXT.fetch_add(1).to_int64()
+  TEXTS.with_lock(fn(m : Map[Int64, TextSlot]) -> Unit {
+    m.set(id_zbig, TextSlot::{ io: r_zbig, users: 0, removed: false, clean_eof_kind: AtomicInt::new(0), had_invalid_utf8: AtomicInt::new(0) })
+  })
+  match text_next(w, c, id_zbig) {
+    Err(e) => check(contains(e, "a line of more than 16 bytes"), "zst too_long message: " + e)
+    Ok(_) => panic("expected too_long Err on zst chunk > most")
+  }
+  check(text_clean_eof_kind(id_zbig).is_none(), "zst too_long clean_eof_kind must be None")
+  text_close(w, c, id_zbig)
+
+  // 3. Multi-chunk `.zst` with UTF-8 split at 512 KiB boundary for both lines=false and lines=true
+  let total_out = ZSTD_RAW_YIELD + 65536
+  let payload = tl_fill_ascii_lines(total_out)
+  payload[ZSTD_RAW_YIELD - 1] = 0xE4 as Byte
+  payload[ZSTD_RAW_YIELD] = 0xB8 as Byte
+  payload[ZSTD_RAW_YIELD + 1] = 0xAD as Byte
+  payload[ZSTD_RAW_YIELD + 2] = 10 as Byte
+  let payload_imm = payload.to_imm()
+  let pos_ref = [0]
+  let chunk_codec = Codec::{
+    compress: fake_compress,
+    unpack: fake_unpack,
+    open: fn() -> Result[Int64, String] {
+      pos_ref[0] = 0
+      Ok(1L)
+    },
+    push: fn(_id : Int64, _input : ImmBytes) -> Result[(ImmBytes, Bool), String] {
+      let cur = pos_ref[0]
+      if cur >= payload_imm.length() {
+        return Ok((ImmBytes::new(), false))
+      }
+      let rem = payload_imm.length() - cur
+      let take = if rem > ZSTD_PIECE { ZSTD_PIECE } else { rem }
+      let piece = payload_imm.slice(cur, cur + take)
+      pos_ref[0] = cur + take
+      Ok((piece, pos_ref[0] < payload_imm.length()))
+    },
+    close: fake_close,
+    alive: fake_alive,
+  }
+  let split_base = p(dir, "zsplit")
+  put_file(w, split_base + ".zst", Bytes::new(4096))
+  let (_, zr_typed) = tl_read_all_typed(w, chunk_codec, split_base, false)
+  let (_, zr_json) = tl_read_all_json(w, chunk_codec, split_base, false)
+  tl_assert_same_parts(zr_typed, zr_json, "zst 512k raw split")
+  check(zr_typed.length() >= 2, "zst raw early-stop yields >=2 chunks")
+  let zr_joined = tl_concat_parts(zr_typed)
+  check(zr_joined.length() == total_out, "zst raw total len")
+  check(zr_joined == payload.to_string(), "zst raw split exact content")
+  check(contains(zr_joined, "中"), "zst raw split preserves multibyte utf8")
+
+  let (_, zl_typed) = tl_read_all_typed(w, chunk_codec, split_base, true)
+  let (_, zl_json) = tl_read_all_json(w, chunk_codec, split_base, true)
+  tl_assert_same_parts(zl_typed, zl_json, "zst lines split")
+  let zl_joined = tl_concat_parts(zl_typed)
+  check(contains(zl_joined, "中"), "zst lines split preserves multibyte utf8")
+  check(zl_joined == payload.to_string(), "zst lines split exact content")
+
+  // 4. `.zst` mid-stream push error returns None clean_eof_kind
+  let err_calls = [0]
+  let err_codec = Codec::{
+    compress: fake_compress,
+    unpack: fake_unpack,
+    open: fake_open,
+    push: fn(_id : Int64, input : ImmBytes) -> Result[(ImmBytes, Bool), String] {
+      err_calls[0] = err_calls[0] + 1
+      if err_calls[0] == 1 {
+        Ok((input, false))
+      } else {
+        Err("corrupt frame")
+      }
+    },
+    close: fake_close,
+    alive: fake_alive,
+  }
+  let err_base = p(dir, "zerr2")
+  put_file(w, err_base + ".zst", Bytes::new(ZSTD_PIECE + 64))
+  let id_err = match text_open(w, err_codec, err_base, false) {
+    Ok(Some(v)) => v
+    _ => panic("open err_base failed")
+  }
+  check(text_next(w, err_codec, id_err) is Ok(Some(_)), "partial chunk before zst err")
+  check(text_next(w, err_codec, id_err) is Ok(None), "zst err ends Ok(None)")
+  check(text_clean_eof_kind(id_err).is_none(), "zst err clean_eof_kind must be None")
+  text_close(w, err_codec, id_err)
+
+  let _ = fs::remove_all(w, dir)
+}
+
+test "lossy_range_checked and text_had_invalid_utf8 distinguish literal U+FFFD from invalid UTF-8 bytes" (w : World) {
+  let dir = tmp(w)
+  let c = z()
+
+  // 1. Direct lossy_range_checked checks.
+  let valid_bytes = "hello 中文 🚀\n".to_bytes()
+  let (s_valid, bad_valid) = lossy_range_checked(valid_bytes, 0, valid_bytes.length())
+  check(!bad_valid && s_valid == "hello 中文 🚀\n", "pure valid utf8")
+
+  let fffd_bytes = "before \u{FFFD} after\n".to_bytes()
+  let (s_fffd, bad_fffd) = lossy_range_checked(fffd_bytes, 0, fffd_bytes.length())
+  check(!bad_fffd && s_fffd == "before \u{FFFD} after\n", "literal U+FFFD is valid utf8")
+
+  let inv80 = Bytes::new(3)
+  inv80[0] = 97 as Byte
+  inv80[1] = 0x80 as Byte
+  inv80[2] = 98 as Byte
+  let (s_inv80, bad_inv80) = lossy_range_checked(inv80, 0, inv80.length())
+  check(bad_inv80 && s_inv80 == "a\u{FFFD}b", "0x80 flagged invalid utf8")
+
+  let invfe = Bytes::new(3)
+  invfe[0] = 97 as Byte
+  invfe[1] = 0xFE as Byte
+  invfe[2] = 98 as Byte
+  let (s_invfe, bad_invfe) = lossy_range_checked(invfe, 0, invfe.length())
+  check(bad_invfe && s_invfe == "a\u{FFFD}b", "0xFE flagged invalid utf8")
+
+  // 2. text_had_invalid_utf8 on pure valid UTF-8, literal U+FFFD, 0x80, and 0xFE.
+  let p_valid = p(dir, "valid.jsonl")
+  put_file(w, p_valid, valid_bytes)
+  let id_valid = match text_open(w, c, p_valid, false) { Ok(Some(v)) => v; _ => panic("open valid") }
+  check(text_next(w, c, id_valid) is Ok(Some(_)) && text_next(w, c, id_valid) is Ok(None), "read valid")
+  check(text_had_invalid_utf8(id_valid) == Some(false), "valid file -> Some(false)")
+  text_close(w, c, id_valid)
+  check(text_had_invalid_utf8(id_valid).is_none(), "closed valid -> None")
+
+  let p_fffd = p(dir, "literal_fffd.jsonl")
+  put_file(w, p_fffd, fffd_bytes)
+  let id_fffd = match text_open(w, c, p_fffd, false) { Ok(Some(v)) => v; _ => panic("open fffd") }
+  check(text_next(w, c, id_fffd) is Ok(Some(s)) && s == "before \u{FFFD} after\n", "read literal fffd")
+  check(text_next(w, c, id_fffd) is Ok(None), "eof literal fffd")
+  check(text_had_invalid_utf8(id_fffd) == Some(false), "literal U+FFFD file -> Some(false)")
+  text_close(w, c, id_fffd)
+  check(text_had_invalid_utf8(id_fffd).is_none(), "closed fffd -> None")
+
+  for case in [(p(dir, "inv80.jsonl"), inv80, "0x80"), (p(dir, "invfe.jsonl"), invfe, "0xFE")] {
+    let (fp, raw, label) = case
+    put_file(w, fp, raw)
+    let id_bad = match text_open(w, c, fp, false) { Ok(Some(v)) => v; _ => panic("open " + label) }
+    check(text_next(w, c, id_bad) is Ok(Some(s)) && s == "a\u{FFFD}b", "read " + label)
+    check(text_next(w, c, id_bad) is Ok(None), "eof " + label)
+    check(text_had_invalid_utf8(id_bad) == Some(true), label + " file -> Some(true)")
+    text_close(w, c, id_bad)
+    check(text_had_invalid_utf8(id_bad).is_none(), "closed " + label + " -> None")
+  }
+
+  // 3. Multi-byte UTF-8 (literal U+FFFD 0xEF 0xBF 0xBD) straddling TEXT_PART (8 MiB) boundary.
+  let split_len = TEXT_PART + 64
+  let split_bytes = tl_fill_ascii_lines(split_len)
+  split_bytes[TEXT_PART - 1] = 0xEF as Byte
+  split_bytes[TEXT_PART] = 0xBF as Byte
+  split_bytes[TEXT_PART + 1] = 0xBD as Byte
+  split_bytes[TEXT_PART + 2] = 10 as Byte
+  let p_split = p(dir, "split_fffd.jsonl")
+  put_file(w, p_split, split_bytes)
+  let id_split = match text_open(w, c, p_split, false) { Ok(Some(v)) => v; _ => panic("open split fffd") }
+  let parts : Array[String] = []
+  while true {
+    match text_next(w, c, id_split) {
+      Ok(Some(s)) => parts.push(s)
+      Ok(None) => break
+      Err(e) => panic("split fffd next: " + e)
+    }
+  }
+  check(parts.length() >= 2, "split fffd spans >= 2 parts")
+  check(text_had_invalid_utf8(id_split) == Some(false), "split literal U+FFFD -> Some(false)")
+  check(tl_concat_parts(parts) == split_bytes.to_string(), "split literal U+FFFD exact content")
+  text_close(w, c, id_split)
+
+  // 4. Invalid byte sequence straddling TEXT_PART (8 MiB) boundary.
+  let split_bad_bytes = tl_fill_ascii_lines(TEXT_PART + 64)
+  split_bad_bytes[TEXT_PART - 1] = 0xE4 as Byte
+  split_bad_bytes[TEXT_PART] = 0xB8 as Byte
+  split_bad_bytes[TEXT_PART + 1] = 0x20 as Byte
+  let p_split_bad = p(dir, "split_bad.jsonl")
+  put_file(w, p_split_bad, split_bad_bytes)
+  let id_split_bad = match text_open(w, c, p_split_bad, false) { Ok(Some(v)) => v; _ => panic("open split bad") }
+  let split_bad_parts : Array[String] = []
+  while true {
+    match text_next(w, c, id_split_bad) {
+      Ok(Some(s)) => split_bad_parts.push(s)
+      Ok(None) => break
+      Err(e) => panic("split bad next: " + e)
+    }
+  }
+  check(split_bad_parts.length() >= 2, "split bad spans >= 2 parts")
+  check(text_had_invalid_utf8(id_split_bad) == Some(true), "split invalid utf8 -> Some(true)")
+  check(tl_concat_parts(split_bad_parts) == lossy_range_checked(split_bad_bytes, 0, split_bad_bytes.length()).0, "split invalid utf8 exact lossy content")
+  text_close(w, c, id_split_bad)
+
+  // 5. Truncated multi-byte UTF-8 sequence at EOF (bare 0xE4 0xB8).
+  let trunc_bytes = Bytes::new(5)
+  trunc_bytes[0] = 111 as Byte // o
+  trunc_bytes[1] = 107 as Byte // k
+  trunc_bytes[2] = 32 as Byte // ' '
+  trunc_bytes[3] = 0xE4 as Byte
+  trunc_bytes[4] = 0xB8 as Byte
+  let p_trunc = p(dir, "trunc_utf8.jsonl")
+  put_file(w, p_trunc, trunc_bytes)
+  let id_trunc = match text_open(w, c, p_trunc, false) { Ok(Some(v)) => v; _ => panic("open trunc utf8") }
+  check(text_next(w, c, id_trunc) is Ok(Some(s)) && s == "ok \u{FFFD}", "read trunc utf8")
+  check(text_next(w, c, id_trunc) is Ok(None), "eof trunc utf8")
+  check(text_had_invalid_utf8(id_trunc) == Some(true), "trunc utf8 at EOF -> Some(true)")
+  text_close(w, c, id_trunc)
+
+  // 6. Invalid UTF-8 bytes under lines=true mode.
+  let lines_bad = "first X line\nsecond valid line\n".to_bytes()
+  lines_bad[6] = 0x80 as Byte
+  let p_lines_bad = p(dir, "lines_bad.jsonl")
+  put_file(w, p_lines_bad, lines_bad)
+  let id_lines_bad = match text_open(w, c, p_lines_bad, true) { Ok(Some(v)) => v; _ => panic("open lines bad") }
+  check(text_next(w, c, id_lines_bad) is Ok(Some(s)) && s == "first \u{FFFD} line\nsecond valid line\n", "read lines bad")
+  check(text_next(w, c, id_lines_bad) is Ok(None), "eof lines bad")
+  check(text_had_invalid_utf8(id_lines_bad) == Some(true), "lines=true invalid utf8 -> Some(true)")
+  text_close(w, c, id_lines_bad)
+
+  // 7. Sticky had_invalid_utf8: invalid prefix part followed by purely valid tail part keeps Some(true).
+  let sticky_bytes = tl_fill_ascii_lines(TEXT_PART + 128)
+  sticky_bytes[10] = 0x80 as Byte
+  let p_sticky = p(dir, "sticky_bad.jsonl")
+  put_file(w, p_sticky, sticky_bytes)
+  let id_sticky = match text_open(w, c, p_sticky, false) { Ok(Some(v)) => v; _ => panic("open sticky bad") }
+  check(text_next(w, c, id_sticky) is Ok(Some(_)), "sticky first part")
+  check(text_had_invalid_utf8(id_sticky) == Some(true), "sticky true after invalid first part")
+  let mut sticky_parts = 1
+  while true {
+    match text_next(w, c, id_sticky) {
+      Ok(Some(_)) => sticky_parts = sticky_parts + 1
+      Ok(None) => break
+      Err(e) => panic("sticky next: " + e)
+    }
+  }
+  check(sticky_parts >= 2, "sticky spans >= 2 parts")
+  check(text_had_invalid_utf8(id_sticky) == Some(true), "sticky stays Some(true) after valid tail")
+  text_close(w, c, id_sticky)
+
+  let _ = fs::remove_all(w, dir)
+}

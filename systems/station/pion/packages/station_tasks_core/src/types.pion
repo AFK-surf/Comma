@@ -1,0 +1,349 @@
+// Core domain types and JSON helpers for the pure-Pion Comma Station
+// minimal session state machine, LocalAdmin protocol, and task vertical slice.
+
+import "base_codec"
+import "os"
+
+pub let MAX_TASK_TEXT_CHARS : Int = 200000
+pub let MAX_TASK_KEY_BYTES : Int = 128
+pub let READ_LIMIT : Int = 100
+pub let PUT_LIMIT : Int = 100
+pub let LAST_FAILURE_CHARS : Int = 200
+pub let DEFAULT_MAX_PENDING : Int = 64
+
+/// Lifecycle state of a session (`systems/station/src/sessions/actor.ts` + SP-4 spine).
+#derive(Eq)
+pub enum SessionState {
+  Idle
+  Running
+  Waiting
+  Stopped
+  CannotStart
+  Gone
+}
+
+pub fn session_state_to_str(s : SessionState) -> String {
+  match s {
+    SessionState::Idle => "idle"
+    SessionState::Running => "running"
+    SessionState::Waiting => "waiting"
+    SessionState::Stopped => "stopped"
+    SessionState::CannotStart => "cannot_start"
+    SessionState::Gone => "gone"
+  }
+}
+
+pub fn session_state_from_str(s : String) -> SessionState {
+  if s == "running" {
+    SessionState::Running
+  } else if s == "waiting" {
+    SessionState::Waiting
+  } else if s == "stopped" {
+    SessionState::Stopped
+  } else if s == "cannot_start" || s == "error" {
+    SessionState::CannotStart
+  } else if s == "gone" {
+    SessionState::Gone
+  } else {
+    SessionState::Idle
+  }
+}
+
+pub fn session_state_rank(s : SessionState) -> Int {
+  match s {
+    SessionState::Running => 4
+    SessionState::Waiting => 3
+    SessionState::CannotStart => 2
+    SessionState::Idle => 1
+    SessionState::Stopped => 0
+    SessionState::Gone => 0
+  }
+}
+
+/// How an agent ended its turn (`actor.ts` `DeclaredState`).
+#derive(Eq)
+pub enum DeclaredState {
+  AllDone
+  NeedHelp
+  Waiting(Int)
+}
+
+pub fn declared_to_str(d : DeclaredState) -> String {
+  match d {
+    DeclaredState::AllDone => "all_done"
+    DeclaredState::NeedHelp => "need_help"
+    DeclaredState::Waiting(_) => "waiting"
+  }
+}
+
+pub fn parse_declared(kind : String, wait_secs : Int) -> Option[DeclaredState] {
+  if kind == "all_done" || kind == "final" {
+    Some(DeclaredState::AllDone)
+  } else if kind == "need_human" || kind == "need_help" || kind == "block" || kind == "need_decision" {
+    Some(DeclaredState::NeedHelp)
+  } else if kind == "waiting" {
+    Some(DeclaredState::Waiting(if wait_secs < 0 { 0 } else { wait_secs }))
+  } else {
+    None
+  }
+}
+
+/// Read-only status view returned by `task.status` (`actor.ts` `SessionStatus`).
+pub struct SessionStatus {
+  pub state : SessionState
+  pub pending : Int
+  pub for_ms : Option[Int64]
+  pub last_failure : Option[String]
+  pub last_turn_outcome : Option[String]
+}
+
+pub fn gone_status() -> SessionStatus {
+  SessionStatus::{
+    state: SessionState::Gone,
+    pending: 0,
+    for_ms: None,
+    last_failure: None,
+    last_turn_outcome: None,
+  }
+}
+
+pub fn session_status_to_json(st : SessionStatus) -> base_codec::Json {
+  base_codec::json_obj([
+    ("state", base_codec::json_str(session_state_to_str(st.state))),
+    ("pending", base_codec::json_int(st.pending)),
+    ("for_ms", jopt_int64(st.for_ms)),
+    ("last_failure", jopt_str(st.last_failure)),
+    ("last_turn_outcome", jopt_str(st.last_turn_outcome)),
+  ])
+}
+
+/// A queued message waiting to be delivered to a session turn.
+pub struct PendingDelivery {
+  pub task : String
+  pub seq : Int64
+  pub host_seq : Option[Int64]
+  pub author : String
+  pub text : String
+  pub at : Int64
+}
+
+/// Persisted metadata for a single session.
+pub struct SessionMeta {
+  pub key : String
+  pub peer : String
+  pub task : String
+  pub slot : String
+  pub is_primary : Bool
+  pub runtime : String
+  pub model : String
+  pub workspace : String
+  pub state : SessionState
+  pub state_since_ms : Option[Int64]
+  pub last_failure : Option[String]
+  pub last_turn_outcome : Option[String]
+  pub generation : Int64
+  pub created_at_ms : Int64
+  pub updated_at_ms : Int64
+  pub pending : Array[PendingDelivery]
+}
+
+/// Persisted transcript message (`tasks.ts` `entries`).
+pub struct TranscriptMessage {
+  pub seq : Int64
+  pub ts : String
+  pub author_kind : String
+  pub author : String
+  pub author_session : Option[String]
+  pub text : String
+  pub at : Int64
+  pub declared : Option[String]
+  pub milestones : Array[String]
+  pub visible_to_slots : Option[Array[String]]
+  pub deliver_to_slots : Option[Array[String]]
+  pub idempotency_key : Option[String]
+  pub host_seq : Option[Int64]
+}
+
+/// Structured error returned by task engine operations.
+pub struct TaskError {
+  pub code : String
+  pub message : String
+}
+
+pub fn task_err(code : String, message : String) -> TaskError {
+  TaskError::{ code, message }
+}
+
+// ── Path & string helpers ────────────────────────────────────────────────────
+
+pub fn is_win() -> Bool {
+  os::os_name() == "windows"
+}
+
+pub fn path_join(base : String, child : String) -> String {
+  if base == "" {
+    return child
+  }
+  let sep = if is_win() { "\\" } else { "/" }
+  let b = base.to_bytes()
+  let last = b[b.length() - 1].to_int()
+  if last == 47 || last == 92 {
+    base + child
+  } else {
+    base + sep + child
+  }
+}
+
+pub fn truncate_chars(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 {
+    return ""
+  }
+  let b = s.to_bytes()
+  if b.length() <= max_chars {
+    return s
+  }
+  let mut i = 0
+  let mut count = 0
+  while i < b.length() && count < max_chars {
+    let lead = b[i].to_int() & 0xFF
+    let step = if lead < 0x80 {
+      1
+    } else if (lead & 0xE0) == 0xC0 {
+      2
+    } else if (lead & 0xF0) == 0xE0 {
+      3
+    } else {
+      4
+    }
+    if i + step > b.length() {
+      break
+    }
+    i = i + step
+    count = count + 1
+  }
+  b.slice(0, i).to_string()
+}
+
+pub fn utf8_char_count(s : String) -> Int {
+  let b = s.to_bytes()
+  let mut i = 0
+  let mut count = 0
+  while i < b.length() {
+    let lead = b[i].to_int() & 0xFF
+    let step = if lead < 0x80 {
+      1
+    } else if (lead & 0xE0) == 0xC0 {
+      2
+    } else if (lead & 0xF0) == 0xE0 {
+      3
+    } else {
+      4
+    }
+    if i + step > b.length() {
+      i = b.length()
+    } else {
+      i = i + step
+    }
+    count = count + 1
+  }
+  count
+}
+
+// ── JSON convenience helpers over `base_codec::Json` ─────────────────────────
+
+pub fn jopt_str(v : Option[String]) -> base_codec::Json {
+  match v {
+    Some(s) => base_codec::json_str(s)
+    None => base_codec::json_null()
+  }
+}
+
+pub fn jopt_int64(v : Option[Int64]) -> base_codec::Json {
+  match v {
+    Some(n) => base_codec::json_int64(n)
+    None => base_codec::json_null()
+  }
+}
+
+pub fn jstr_arr(items : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for item in items {
+    out.push(base_codec::json_str(item))
+  }
+  base_codec::json_arr(out)
+}
+
+pub fn jget_str(j : base_codec::Json, key : String) -> Option[String] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+pub fn jget_trimmed_str(j : base_codec::Json, key : String) -> String {
+  match jget_str(j, key) {
+    Some(s) => s.trim().to_string()
+    None => ""
+  }
+}
+
+pub fn jget_bool(j : base_codec::Json, key : String) -> Option[Bool] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Bool(b)) => Some(b)
+    _ => None
+  }
+}
+
+pub fn jget_int64(j : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Num(d, _)) => {
+      if d < -9007199254740991.0 || d > 9007199254740991.0 {
+        return None
+      }
+      let n = d.to_int64()
+      if n.to_double() == d {
+        Some(n)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+pub fn jget_nonneg_int64(j : base_codec::Json, key : String) -> Option[Int64] {
+  match jget_int64(j, key) {
+    Some(n) if n >= 0L && n <= 9007199254740991L => Some(n)
+    _ => None
+  }
+}
+
+pub fn jget_arr(j : base_codec::Json, key : String) -> Option[Array[base_codec::Json]] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Arr(a)) => Some(a)
+    _ => None
+  }
+}
+
+pub fn jget_obj(j : base_codec::Json, key : String) -> Option[Array[(String, base_codec::Json)]] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Obj(fields)) => Some(fields)
+    _ => None
+  }
+}
+
+pub fn jget_str_array(j : base_codec::Json, key : String) -> Option[Array[String]] {
+  match jget_arr(j, key) {
+    Some(arr) => {
+      let out : Array[String] = []
+      for item in arr {
+        match item {
+          base_codec::Json::Str(s) => out.push(s)
+          _ => ()
+        }
+      }
+      Some(out)
+    }
+    None => None
+  }
+}

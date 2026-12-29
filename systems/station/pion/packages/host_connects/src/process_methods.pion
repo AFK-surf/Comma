@@ -1,0 +1,1143 @@
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "proc"
+import "station_fs_ops"
+import "thread"
+
+pub let MAX_PROCESS_BYTES : Int = 2097152
+pub let PROCESS_WRITE_TIMEOUT_MS : Int64 = 30000L
+pub let PROCESS_STOP_GRACE_MS : Int64 = 2000L
+pub let MAX_MANAGED_PROCESSES : Int = 128
+
+/// Base environment allowlist for `process_start`, mirroring
+/// `systems/station/src/connector/processes.ts:PROCESS_START_BASE_ENV`.
+pub fn is_process_start_base_env(key : String) -> Bool {
+  let u = ascii_upper(key)
+  u == "PATH" ||
+  u == "HOME" ||
+  u == "USER" ||
+  u == "LOGNAME" ||
+  u == "SHELL" ||
+  u == "TMPDIR" ||
+  u == "TEMP" ||
+  u == "TMP" ||
+  u == "LANG" ||
+  u == "LC_ALL" ||
+  u == "LC_CTYPE" ||
+  u == "SSL_CERT_FILE" ||
+  u == "SSL_CERT_DIR" ||
+  u == "NODE_EXTRA_CA_CERTS" ||
+  u == "SYSTEMROOT" ||
+  u == "WINDIR" ||
+  u == "COMSPEC" ||
+  u == "PATHEXT" ||
+  u == "USERPROFILE" ||
+  u == "USERNAME" ||
+  u == "APPDATA" ||
+  u == "LOCALAPPDATA" ||
+  u == "PROGRAMDATA" ||
+  u == "PROGRAMFILES" ||
+  u == "HOMEDRIVE" ||
+  u == "HOMEPATH"
+}
+
+/// Build a `process_start` environment: filtered host allowlist, then caller's `params.env`.
+/// Mirrors `systems/station/src/connector/processes.ts:processStartEnv`.
+pub fn build_process_start_env(w : World, extra : Option[json::JsonValue]) -> Map[String, String] {
+  let is_win = fs::is_windows()
+  let env : Map[String, String] = Map::new()
+  let upper_to_key : Map[String, String] = Map::new()
+  for pair in os::environ(w) {
+    if is_process_start_base_env(pair.0) {
+      env_set_with_platform_case(env, upper_to_key, pair.0, pair.1, is_win)
+    }
+  }
+  match extra {
+    Some(json::JsonValue::JObj(entries)) => {
+      for entry in entries {
+        env_set_with_platform_case(env, upper_to_key, entry.key, js_string_coerce(entry.value), is_win)
+      }
+    }
+    _ => ()
+  }
+  env
+}
+
+/// Base-36 encoding for auto-generated process names (`proc-${nowMs.toString(36)}`).
+pub fn int64_to_base36(value : Int64) -> String {
+  if value == 0L {
+    return "0"
+  }
+  let mut v = if value < 0L { -value } else { value }
+  let digits : Array[Int] = []
+  while v > 0L {
+    digits.push((v % 36L).to_int())
+    v = v / 36L
+  }
+  let sb = StringBuilder::new()
+  let mut i = digits.length() - 1
+  while i >= 0 {
+    let d = digits[i]
+    let c = if d < 10 { 48 + d } else { 97 + (d - 10) }
+    sb.write_byte(c.to_byte())
+    i = i - 1
+  }
+  sb.to_string()
+}
+
+/// Map POSIX signal number to Node `ManagedProcess.finish` wording:
+/// `SIGKILL -> "killed"`, `SIGINT -> "interrupt"`, others `SIG*`.
+pub fn format_signal_error(sig : Int) -> String {
+  if sig == 9 {
+    "signal: killed"
+  } else if sig == 2 {
+    "signal: interrupt"
+  } else if sig == 15 {
+    "signal: SIGTERM"
+  } else if sig == 1 {
+    "signal: SIGHUP"
+  } else if sig == 3 {
+    "signal: SIGQUIT"
+  } else if sig == 6 {
+    "signal: SIGABRT"
+  } else if sig == 11 {
+    "signal: SIGSEGV"
+  } else if sig == 13 {
+    "signal: SIGPIPE"
+  } else if sig == 14 {
+    "signal: SIGALRM"
+  } else {
+    "signal: SIG" + sig.to_string()
+  }
+}
+
+struct WaiterEntry {
+  id : Int
+  ch : Channel[Int]
+}
+
+struct RingState {
+  data : String
+  base_offset : Int64
+  next_offset : Int64
+  waiters : Array[WaiterEntry]
+}
+
+pub struct ProcessReadResult {
+  pub data : String
+  pub offset : Int64
+  pub next_offset : Int64
+  pub truncated : Bool
+}
+
+/// Bounded per-stream ring buffer (`MAX_PROCESS_BYTES` = 2 MiB) mirroring `processes.ts:ProcessOutput`.
+pub struct ProcessOutputRing {
+  inner : Mutex[RingState]
+  next_wid : AtomicInt
+}
+
+pub fn process_output_ring_new() -> ProcessOutputRing {
+  ProcessOutputRing::{
+    inner: Mutex::new(
+      RingState::{
+        data: "",
+        base_offset: 0L,
+        next_offset: 0L,
+        waiters: [],
+      },
+    ),
+    next_wid: AtomicInt::new(1),
+  }
+}
+
+fn append_bounded_str(existing : String, chunk : Bytes, max_bytes : Int) -> (String, Int64) {
+  let e_len = existing.length()
+  let c_len = chunk.length()
+  let total = e_len + c_len
+  if total <= max_bytes {
+    let sb = StringBuilder::new()
+    if e_len > 0 {
+      sb.write_string(existing)
+    }
+    if c_len > 0 {
+      sb.write_bytes(chunk)
+    }
+    return (sb.to_string(), 0L)
+  }
+  let drop = total - max_bytes
+  if drop >= e_len {
+    let c_start = drop - e_len
+    let sb = StringBuilder::new()
+    sb.write_bytes(chunk.slice(c_start, c_len))
+    return (sb.to_string(), drop.to_int64())
+  }
+  let sb = StringBuilder::new()
+  sb.write_string(existing.slice(drop, e_len))
+  sb.write_bytes(chunk)
+  (sb.to_string(), drop.to_int64())
+}
+
+pub fn ProcessOutputRing::append(self : ProcessOutputRing, chunk : Bytes) -> Unit {
+  if chunk.length() == 0 {
+    return
+  }
+  let wake = self.inner.replace_with(fn(st) {
+    let (next_data, dropped) = append_bounded_str(st.data, chunk, MAX_PROCESS_BYTES)
+    let next_st = RingState::{
+      data: next_data,
+      base_offset: st.base_offset + dropped,
+      next_offset: st.next_offset + chunk.length().to_int64(),
+      waiters: [],
+    }
+    (move next_st, st.waiters)
+  })
+  for w in wake {
+    let _ = w.ch.send(1)
+  }
+}
+
+pub fn ProcessOutputRing::wake_all(self : ProcessOutputRing) -> Unit {
+  let wake = self.inner.replace_with(fn(st) {
+    (
+      RingState::{
+        data: st.data,
+        base_offset: st.base_offset,
+        next_offset: st.next_offset,
+        waiters: [],
+      },
+      st.waiters,
+    )
+  })
+  for w in wake {
+    let _ = w.ch.send(1)
+  }
+}
+
+pub fn ProcessOutputRing::add_waiter(self : ProcessOutputRing, ch : Channel[Int]) -> Int {
+  let id = self.next_wid.fetch_add(1)
+  self.inner.with_lock(fn(st) {
+    st.waiters.push(WaiterEntry::{ id: id, ch: ch })
+  })
+  id
+}
+
+pub fn ProcessOutputRing::remove_waiter(self : ProcessOutputRing, id : Int) -> Unit {
+  if id <= 0 {
+    return
+  }
+  self.inner.with_lock(fn(st) {
+    let mut i = 0
+    while i < st.waiters.length() {
+      if st.waiters[i].id == id {
+        let _ = st.waiters.remove(i)
+        break
+      }
+      i = i + 1
+    }
+  })
+}
+
+/// Read ring buffer using IEEE-754 `Double` offset arithmetic matching `processes.ts:ProcessOutput.read`.
+/// Prevents any `Int32` overflow or wraparound on large/negative offsets.
+pub fn ProcessOutputRing::read(
+  self : ProcessOutputRing,
+  from_d : Double,
+  max_d : Double,
+  tail_d : Double,
+) -> ProcessReadResult {
+  self.inner.with_lock(fn(st) {
+    let base_d = st.base_offset.to_double()
+    let next_d = st.next_offset.to_double()
+    let mut eff_from = if tail_d > 0.0 { next_d - tail_d } else { from_d }
+    if eff_from < base_d {
+      eff_from = base_d
+    }
+    if eff_from > next_d {
+      eff_from = next_d
+    }
+    let mut start = (eff_from - base_d).to_int()
+    let data_len = st.data.length()
+    if start < 0 {
+      start = 0
+    } else if start > data_len {
+      start = data_len
+    }
+    let mut end = data_len
+    if max_d > 0.0 && start.to_double() + max_d < end.to_double() {
+      end = (start.to_double() + max_d).to_int()
+      if end < start {
+        end = start
+      } else if end > data_len {
+        end = data_len
+      }
+    }
+    let read_base = st.base_offset + start.to_int64()
+    let read_next = st.base_offset + end.to_int64()
+    let slice = if end > start { st.data.slice(start, end).to_bytes() } else { Bytes::new(0) }
+    let truncated = read_base.to_double() > from_d && tail_d <= 0.0
+    ProcessReadResult::{
+      data: station_fs_ops::lossy(slice),
+      offset: read_base,
+      next_offset: read_next,
+      truncated: truncated,
+    }
+  })
+}
+
+struct StdinWriteReq {
+  data : String
+  close_after : Bool
+  reply : Channel[Result[Int, String]]
+}
+
+struct StdinWriterState {
+  ch : Option[Channel[StdinWriteReq]]
+  th : Option[thread::Thread]
+  closed : Bool
+}
+
+struct ProcLifecycle {
+  status : String
+  has_exit_code : Bool
+  exit_code : Int
+  exit_error : String
+  next_waiter_id : Int
+  exit_waiters : Array[WaiterEntry]
+}
+
+pub struct ManagedProcess {
+  pub name : String
+  pub started_at : Int64
+  pub pid : Int
+  child_handle : Mutex[Option[proc::Child]]
+  lifecycle : Mutex[ProcLifecycle]
+  next_exit_wid : AtomicInt
+  pub stdout : ProcessOutputRing
+  pub stderr : ProcessOutputRing
+  stdin_slot : Mutex[Unit]
+  stdin_writer : Mutex[StdinWriterState]
+}
+
+fn managed_process_new(name : String, started_at : Int64, child : proc::Child) -> ManagedProcess {
+  ManagedProcess::{
+    name: name,
+    started_at: started_at,
+    pid: child.pid,
+    child_handle: Mutex::new(Some(child)),
+    lifecycle: Mutex::new(
+      ProcLifecycle::{
+        status: "running",
+        has_exit_code: false,
+        exit_code: 0,
+        exit_error: "",
+        next_waiter_id: 1,
+        exit_waiters: [],
+      },
+    ),
+    next_exit_wid: AtomicInt::new(1),
+    stdout: process_output_ring_new(),
+    stderr: process_output_ring_new(),
+    stdin_slot: Mutex::new(()),
+    stdin_writer: Mutex::new(StdinWriterState::{ ch: None, th: None, closed: false }),
+  }
+}
+
+fn ManagedProcess::kill_tree(self : ManagedProcess, w : World) -> Unit {
+  self.child_handle.with_lock(fn(opt) {
+    match opt {
+      Some(c) => kill_child_tree_force(w, c)
+      None => ()
+    }
+  })
+}
+
+fn ManagedProcess::signal_tree(self : ManagedProcess, w : World, sig : Int) -> Unit {
+  self.child_handle.with_lock(fn(opt) {
+    match opt {
+      Some(c) => {
+        let _ = proc::child_signal_tree(w, c, sig)
+      }
+      None => ()
+    }
+  })
+}
+
+fn ManagedProcess::close_child(self : ManagedProcess, w : World) -> Unit {
+  let taken = self.child_handle.replace_with(fn(opt) { (None, opt) })
+  match taken {
+    Some(c) => proc::child_close(w, c)
+    None => ()
+  }
+}
+
+pub fn ManagedProcess::is_running(self : ManagedProcess) -> Bool {
+  self.lifecycle.with_lock(fn(lc) { lc.status == "running" || lc.status == "starting" })
+}
+
+fn ManagedProcess::summary_fields(self : ManagedProcess) -> Array[json::JsonField] {
+  self.lifecycle.with_lock(fn(lc) {
+    let out : Array[json::JsonField] = [
+      json::field("process_name", json::JsonValue::JStr(self.name)),
+      json::field("status", json::JsonValue::JStr(lc.status)),
+      json::field("started_at", json::JsonValue::JInt(self.started_at)),
+    ]
+    if self.pid > 0 {
+      out.push(json::field("pid", json::JsonValue::JInt(self.pid.to_int64())))
+    }
+    if lc.has_exit_code {
+      out.push(json::field("exit_code", json::JsonValue::JInt(lc.exit_code.to_int64())))
+    }
+    if lc.exit_error != "" {
+      out.push(json::field("error", json::JsonValue::JStr(lc.exit_error)))
+    }
+    out
+  })
+}
+
+pub fn ManagedProcess::summary_json(self : ManagedProcess) -> json::JsonValue {
+  json::JsonValue::JObj(self.summary_fields())
+}
+
+fn ManagedProcess::add_exit_waiter(self : ManagedProcess, ch : Channel[Int]) -> Int {
+  let id = self.next_exit_wid.fetch_add(1)
+  self.lifecycle.with_lock(fn(lc) {
+    lc.exit_waiters.push(WaiterEntry::{ id: id, ch: ch })
+  })
+  id
+}
+
+fn ManagedProcess::remove_exit_waiter(self : ManagedProcess, id : Int) -> Unit {
+  if id <= 0 {
+    return
+  }
+  self.lifecycle.with_lock(fn(lc) {
+    let mut i = 0
+    while i < lc.exit_waiters.length() {
+      if lc.exit_waiters[i].id == id {
+        let _ = lc.exit_waiters.remove(i)
+        break
+      }
+      i = i + 1
+    }
+  })
+}
+
+fn ManagedProcess::close_stdin_writer(self : ManagedProcess) -> Option[thread::Thread] {
+  let (ch_opt, th_opt) = self.stdin_writer.replace_with(fn(sw) {
+    (StdinWriterState::{ ch: None, th: None, closed: true }, (sw.ch, sw.th))
+  })
+  match ch_opt {
+    Some(ch) => ch.close()
+    None => ()
+  }
+  th_opt
+}
+
+fn ManagedProcess::finish(self : ManagedProcess, st : proc::ExitStatus) -> Unit {
+  let (next_status, next_code, next_err) = match st {
+    proc::ExitStatus::Exited(c) => {
+      if c == 0 {
+        ("exited", 0, "")
+      } else {
+        ("failed", c, "exit status " + c.to_string())
+      }
+    }
+    proc::ExitStatus::Signaled(sig) => ("failed", -1, format_signal_error(sig))
+  }
+  let wake = self.lifecycle.replace_with(fn(lc) {
+    if lc.status != "running" && lc.status != "starting" {
+      (lc, [])
+    } else {
+      (
+        ProcLifecycle::{
+          status: next_status,
+          has_exit_code: true,
+          exit_code: next_code,
+          exit_error: next_err,
+          next_waiter_id: lc.next_waiter_id,
+          exit_waiters: [],
+        },
+        lc.exit_waiters,
+      )
+    }
+  })
+  for w in wake {
+    let _ = w.ch.send(1)
+  }
+  self.stdout.wake_all()
+  self.stderr.wake_all()
+}
+
+fn ManagedProcess::ensure_stdin_writer(self : ManagedProcess, w : World) -> Result[Channel[StdinWriteReq], String] {
+  let existing = self.stdin_writer.with_lock(fn(sw) { (sw.ch, sw.closed) })
+  match existing {
+    (Some(ch), false) => return Ok(ch)
+    (_, true) => return Err("process \"" + self.name + "\" is not running")
+    (None, false) => ()
+  }
+  let child_opt = self.child_handle.with_lock(fn(opt) { opt })
+  let child_in = match child_opt {
+    Some(c) => c
+    None => return Err("process \"" + self.name + "\" is not running")
+  }
+  let ch : Channel[StdinWriteReq] = Channel::new(4)
+  let w_in = w
+  let ch_in = ch
+  let job = fn() {
+    while true {
+      match ch_in.recv() {
+        None => break
+        Some(req) => {
+          let mut res : Result[Int, String] = Ok(0)
+          if req.data.length() > 0 {
+            res = match proc::child_write_stdin(w_in, child_in, req.data.to_bytes()) {
+              Ok(n) => Ok(n)
+              Err(e) => Err(e.message)
+            }
+          }
+          if req.close_after {
+            proc::child_close_stdin(w_in, child_in)
+          }
+          let _ = req.reply.send(res)
+        }
+      }
+    }
+  }
+  let th = match thread::start(move job) {
+    Ok(t) => t
+    Err(e) => {
+      ch.close()
+      return Err("spawn stdin writer failed: " + e.to_string())
+    }
+  }
+  let installed = self.stdin_writer.replace_with(fn(sw) {
+    if sw.closed {
+      (sw, false)
+    } else {
+      match sw.ch {
+        Some(_) => (sw, false)
+        None => (StdinWriterState::{ ch: Some(ch), th: Some(th), closed: false }, true)
+      }
+    }
+  })
+  if !installed {
+    ch.close()
+    th.join()
+    let again = self.stdin_writer.with_lock(fn(sw) { sw.ch })
+    match again {
+      Some(c) => return Ok(c)
+      None => return Err("process \"" + self.name + "\" is not running")
+    }
+  }
+  Ok(ch)
+}
+
+fn ManagedProcess::wait_exited_ms(self : ManagedProcess, w : World, timeout_ms : Int64) -> Bool {
+  if !self.is_running() {
+    return true
+  }
+  let wake_ch : Channel[Int] = Channel::new(2)
+  let wid = self.add_exit_waiter(wake_ch)
+  if !self.is_running() {
+    self.remove_exit_waiter(wid)
+    return true
+  }
+  let deadline = proc::monotonic_ms(w) + timeout_ms
+  while self.is_running() {
+    let now = proc::monotonic_ms(w)
+    if now >= deadline {
+      break
+    }
+    let left = deadline - now
+    let slice = if left > 50L { 50L } else { left }
+    let _ = wake_ch.recv_timeout(slice)
+  }
+  self.remove_exit_waiter(wid)
+  !self.is_running()
+}
+
+struct TableState {
+  procs : Map[String, ManagedProcess]
+  order : Array[String]
+}
+
+struct TrackedWatcher {
+  done : AtomicInt
+  handle : thread::Thread
+}
+
+/// Thread-safe bounded managed process table shared by a connector instance.
+pub struct ProcessTable {
+  fence : Mutex[Unit]
+  state : Mutex[TableState]
+  watchers : Mutex[Array[TrackedWatcher]]
+  stop : AtomicInt
+  pub live_control : LiveControlHandle
+  pub computer_use : ComputerUseHandle
+  pub meeting : MeetingManager
+  pub runtime_inventory : RuntimeInventoryState
+  pub screen_device : ScreenDeviceState
+  pub android_device : AndroidDeviceState
+  pub mesh_turn : MeshTurnState
+}
+
+pub fn process_table_new_with_station(
+  stop : AtomicInt,
+  desktop_control : DesktopControlHandle,
+  station_key : String,
+  runtime_path : String,
+  mesh_turn : MeshTurnState,
+) -> ProcessTable {
+  ProcessTable::{
+    fence: Mutex::new(()),
+    state: Mutex::new(TableState::{ procs: Map::new(), order: [] }),
+    watchers: Mutex::new([]),
+    stop: stop,
+    live_control: live_control_handle_new_with_desktop_control(desktop_control),
+    computer_use: computer_use_handle_new_with_desktop_control(desktop_control),
+    meeting: meeting_manager_new(stop),
+    runtime_inventory: runtime_inventory_new_with_stop(stop),
+    screen_device: screen_device_state_for_station(stop, desktop_control, station_key, runtime_path),
+    android_device: android_device_state_for_station(stop, station_key, runtime_path),
+    mesh_turn: mesh_turn,
+  }
+}
+
+pub fn process_table_new_with_desktop_control(
+  stop : AtomicInt,
+  desktop_control : DesktopControlHandle,
+) -> ProcessTable {
+  process_table_new_with_station(stop, desktop_control, "", "", mesh_turn_state_new())
+}
+
+pub fn process_table_new(stop : AtomicInt) -> ProcessTable {
+  process_table_new_with_desktop_control(stop, default_desktop_control())
+}
+
+/// Reap finished watcher threads (joining outside the mutex) to free native OS thread handles.
+pub fn ProcessTable::reap_finished_watchers(self : ProcessTable) -> Int {
+  let finished = self.watchers.replace_with(fn(arr) {
+    let keep : Array[TrackedWatcher] = []
+    let done_handles : Array[thread::Thread] = []
+    for tw in arr {
+      if tw.done.load() != 0 {
+        done_handles.push(tw.handle)
+      } else {
+        keep.push(tw)
+      }
+    }
+    (move keep, done_handles.to_imm())
+  })
+  let count = finished.length()
+  for th in finished {
+    th.join()
+  }
+  count
+}
+
+/// Number of currently tracked (not yet joined) watcher handles.
+pub fn ProcessTable::tracked_watcher_count(self : ProcessTable) -> Int {
+  self.watchers.with_lock(fn(arr) { arr.length() })
+}
+
+fn ProcessTable::lookup(self : ProcessTable, name : String) -> Result[ManagedProcess, String] {
+  if name == "" {
+    return Err("'process_name' is required")
+  }
+  self.state.with_lock(fn(st) {
+    match st.procs.get(name) {
+      Some(p) => Ok(p)
+      None => Err("process \"" + name + "\" not found")
+    }
+  })
+}
+
+pub fn ProcessTable::wake_waiters(self : ProcessTable) -> Unit {
+  let list = self.state.with_lock(fn(st) {
+    let out : Array[ManagedProcess] = []
+    for k in st.procs.keys() {
+      match st.procs.get(k) {
+        Some(p) => out.push(p)
+        None => ()
+      }
+    }
+    out.to_imm()
+  })
+  for p in list {
+    p.stdout.wake_all()
+    p.stderr.wake_all()
+  }
+}
+
+fn ProcessTable::kill_all_internal(self : ProcessTable, w : World) -> Unit {
+  let list = self.state.with_lock(fn(st) {
+    let out : Array[ManagedProcess] = []
+    for k in st.procs.keys() {
+      match st.procs.get(k) {
+        Some(p) => out.push(p)
+        None => ()
+      }
+    }
+    out.to_imm()
+  })
+  for p in list {
+    if p.is_running() {
+      p.kill_tree(w)
+    }
+  }
+  for p in list {
+    let _ = p.wait_exited_ms(w, 5000L)
+  }
+}
+
+/// Kill every running managed process under the scope-downgrade fence (`connector.ts:1053-1054`).
+pub fn ProcessTable::kill_all_for_scope_downgrade(self : ProcessTable, w : World) -> Unit {
+  self.live_control.close_for_downgrade(w)
+  self.computer_use.close_for_downgrade(w)
+  self.meeting.close_for_downgrade()
+  self.screen_device.abort_for_downgrade(w)
+  self.android_device.abort_for_downgrade(w)
+  self.fence.with_lock(fn(_) {
+    self.kill_all_internal(w)
+  })
+  let _ = self.reap_finished_watchers()
+}
+
+/// Stop every managed process and join all watcher threads before connector exit.
+pub fn ProcessTable::shutdown(self : ProcessTable, w : World) -> Unit {
+  self.live_control.shutdown(w)
+  self.computer_use.shutdown(w)
+  self.meeting.shutdown()
+  self.runtime_inventory.shutdown()
+  self.screen_device.shutdown(w)
+  self.android_device.shutdown(w)
+  self.mesh_turn.ended()
+  self.wake_waiters()
+  self.fence.with_lock(fn(_) {
+    self.kill_all_internal(w)
+  })
+  let ws = self.watchers.replace_with(fn(arr) { ([], arr) })
+  for tw in ws {
+    tw.handle.join()
+  }
+}
+
+fn sort_strings_lex(items : Array[String]) -> Unit {
+  let mut i = 1
+  while i < items.length() {
+    let cur = items[i]
+    let mut j = i - 1
+    while j >= 0 && items[j] > cur {
+      items[j + 1] = items[j]
+      j = j - 1
+    }
+    items[j + 1] = cur
+    i = i + 1
+  }
+}
+
+fn drain_managed_pipe(
+  w : World,
+  child : proc::Child,
+  is_stderr : Bool,
+  ring : ProcessOutputRing,
+  cancel : AtomicInt,
+) -> Unit {
+  while cancel.load() == 0 {
+    let step = if is_stderr {
+      proc::child_read_stderr_timeout(w, child, 65536, 50)
+    } else {
+      proc::child_read_stdout_timeout(w, child, 65536, 50)
+    }
+    match step {
+      Ok(proc::ReadChunk::Data(chunk)) => ring.append(chunk)
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => break
+      Err(_) => break
+    }
+  }
+}
+
+/// Execute `process_start` RPC mirroring `connector.ts:404-427` & `processes.ts:spawnManaged`.
+pub fn execute_process_start(
+  w : World,
+  root : String,
+  scope_state : RuntimeScopeState,
+  table : ProcessTable,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let _ = table.reap_finished_watchers()
+  let raw_name = extract_string_param(params, "process_name")
+  let name = if raw_name != "" { raw_name } else { "proc-" + int64_to_base36(clock_now_ms(w)) }
+  let command = extract_string_param(params, "command")
+  if command == "" {
+    return Err("'command' is required")
+  }
+  if command.contains("\u{0}") {
+    return Err("The argument 'command' must not contain null bytes")
+  }
+  let already_running = table.state.with_lock(fn(st) {
+    match st.procs.get(name) {
+      Some(p) => p.is_running()
+      None => false
+    }
+  })
+  if already_running {
+    return Err("process \"" + name + "\" is already running")
+  }
+  let raw_cwd = extract_default_string_param(params, "working_dir", ".")
+  let mut cwd = resolve_path_in_root(w, root, raw_cwd)?
+  let root_grants = extract_js_string_array_param(params, "root_grants")
+  let enforce_root = extract_bool_param(params, "enforce_root")
+  if enforce_root || root_grants.length() > 0 {
+    cwd = granted_working_dir(w, root, cwd, root_grants)?
+  }
+  let args = extract_js_string_array_param(params, "args")
+  let argv : Array[String] = [command]
+  for a in args {
+    if a.contains("\u{0}") {
+      return Err("The argument 'args' must not contain null bytes")
+    }
+    argv.push(a)
+  }
+  let env = build_process_start_env(w, json_get_field(params, "env"))
+
+  table.fence.with_lock(fn(_) {
+    if scope_state.current_scope() == SCOPE_LOCAL_FILE_READ {
+      return Err("process start is not permitted for a " + SCOPE_LOCAL_FILE_READ + " station")
+    }
+    // Re-check duplicate running and enforce bounded table cap under fence.
+    let cap_check = table.state.with_lock(fn(st) {
+      match st.procs.get(name) {
+        Some(p) if p.is_running() => return Err("process \"" + name + "\" is already running")
+        _ => ()
+      }
+      if st.procs.get(name) is None && st.order.length() >= MAX_MANAGED_PROCESSES {
+        // Evict oldest exited/failed entries to keep table bounded.
+        let mut evicted = false
+        let mut i = 0
+        while i < st.order.length() {
+          let k = st.order[i]
+          match st.procs.get(k) {
+            Some(p) if !p.is_running() => {
+              let _ = st.procs.remove(k)
+              let _ = st.order.remove(i)
+              evicted = true
+              break
+            }
+            None => {
+              let _ = st.order.remove(i)
+              evicted = true
+              break
+            }
+            _ => i = i + 1
+          }
+        }
+        if !evicted && st.order.length() >= MAX_MANAGED_PROCESSES {
+          return Err("managed process limit reached")
+        }
+      }
+      Ok(())
+    })
+    match cap_check {
+      Err(e) => return Err(e)
+      Ok(()) => ()
+    }
+
+    let opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      cwd: cwd,
+      env_set: env,
+      clear_env: true,
+      new_process_group: true,
+      stdin: proc::Stdio::Pipe,
+      stdout: proc::Stdio::Pipe,
+      stderr: proc::Stdio::Pipe,
+    }
+    let child = match proc::start(w, argv, opts) {
+      Ok(c) => c
+      Err(e) => return Err(spawn_io_error_message(e, command))
+    }
+    let started_at = clock_now_ms(w)
+    let mproc = managed_process_new(name, started_at, child)
+
+    let eof_ch : Channel[Int] = Channel::new(2)
+    let drain_cancel = AtomicInt::new(0)
+    let w_out = w
+    let c_out = child
+    let r_out = mproc.stdout
+    let eof_out = eof_ch
+    let cancel_out = drain_cancel
+    let out_job = fn() {
+      drain_managed_pipe(w_out, c_out, false, r_out, cancel_out)
+      let _ = eof_out.send(1)
+    }
+    let out_th = match thread::start(move out_job) {
+      Ok(th) => th
+      Err(e) => {
+        kill_child_tree_force(w, child)
+        let _ = proc::child_wait_timeout(w, child, 2000)
+        proc::child_close(w, child)
+        return Err("process_start: spawn stdout reader failed: " + e.to_string())
+      }
+    }
+
+    let w_err = w
+    let c_err = child
+    let r_err = mproc.stderr
+    let eof_err = eof_ch
+    let cancel_err = drain_cancel
+    let err_job = fn() {
+      drain_managed_pipe(w_err, c_err, true, r_err, cancel_err)
+      let _ = eof_err.send(2)
+    }
+    let err_th = match thread::start(move err_job) {
+      Ok(th) => th
+      Err(e) => {
+        drain_cancel.store(1)
+        kill_child_tree_force(w, child)
+        let _ = proc::child_wait_timeout(w, child, 2000)
+        out_th.join()
+        proc::child_close(w, child)
+        return Err("process_start: spawn stderr reader failed: " + e.to_string())
+      }
+    }
+
+    let watch_done = AtomicInt::new(0)
+    let w_watch = w
+    let c_watch = child
+    let p_watch = mproc
+    let eof_watch = eof_ch
+    let cancel_watch = drain_cancel
+    let done_watch = watch_done
+    let watch_job = fn() {
+      let st = match proc::child_wait(w_watch, c_watch) {
+        Ok(s) => s
+        Err(_) => proc::ExitStatus::Exited(-1)
+      }
+      // Wait briefly for stdout/stderr readers to drain buffered bytes to EOF before finishing.
+      let mut eofs = 0
+      let drain_deadline = proc::monotonic_ms(w_watch) + 500L
+      while eofs < 2 {
+        let left = drain_deadline - proc::monotonic_ms(w_watch)
+        if left <= 0L {
+          break
+        }
+        match eof_watch.recv_timeout(left) {
+          Ok(Some(_)) => eofs = eofs + 1
+          Ok(None) => break
+          Err(_) => break
+        }
+      }
+      // Stop pipe readers and close OS handles before marking watcher done and notifying waiters.
+      if eofs < 2 {
+        p_watch.kill_tree(w_watch)
+      }
+      cancel_watch.store(1)
+      out_th.join()
+      err_th.join()
+      let stdin_th = p_watch.close_stdin_writer()
+      match stdin_th {
+        Some(t) => t.join()
+        None => ()
+      }
+      p_watch.close_child(w_watch)
+      done_watch.store(1)
+      p_watch.finish(st)
+    }
+    let watch_th = match thread::start(move watch_job) {
+      Ok(th) => th
+      Err(e) => {
+        drain_cancel.store(1)
+        kill_child_tree_force(w, child)
+        let _ = proc::child_wait_timeout(w, child, 2000)
+        out_th.join()
+        err_th.join()
+        proc::child_close(w, child)
+        return Err("process_start: spawn exit watcher failed: " + e.to_string())
+      }
+    }
+
+    table.state.with_lock(fn(st) {
+      let mut found = false
+      for k in st.order {
+        if k == name {
+          found = true
+          break
+        }
+      }
+      if !found {
+        st.order.push(name)
+      }
+      st.procs.set(name, mproc)
+    })
+    table.watchers.with_lock(fn(ws) { ws.push(TrackedWatcher::{ done: watch_done, handle: watch_th }) })
+    Ok(mproc.summary_json())
+  })
+}
+
+/// Execute `process_list` RPC mirroring `processes.ts:list`.
+pub fn execute_process_list(table : ProcessTable) -> Result[json::JsonValue, String] {
+  let _ = table.reap_finished_watchers()
+  let procs = table.state.with_lock(fn(st) {
+    let names : Array[String] = []
+    for k in st.procs.keys() {
+      names.push(k)
+    }
+    sort_strings_lex(names)
+    let out : Array[ManagedProcess] = []
+    for k in names {
+      match st.procs.get(k) {
+        Some(p) => out.push(p)
+        None => ()
+      }
+    }
+    out.to_imm()
+  })
+  let out_arr : Array[json::JsonValue] = []
+  for p in procs {
+    out_arr.push(p.summary_json())
+  }
+  Ok(json::JsonValue::JObj([json::field("processes", json::JsonValue::JArr(out_arr))]))
+}
+
+/// Execute `process_write` RPC mirroring `processes.ts:write` (plus optional `close_stdin`/`eof`).
+pub fn execute_process_write(
+  w : World,
+  table : ProcessTable,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let name = extract_string_param(params, "process_name")
+  let mproc = table.lookup(name)?
+  if !mproc.is_running() {
+    return Err("process \"" + mproc.name + "\" is not running")
+  }
+  let mut data = extract_string_param(params, "data")
+  if extract_bool_param(params, "append_newline") {
+    data = data + "\n"
+  }
+  let close_after = extract_bool_param(params, "close_stdin") || extract_bool_param(params, "eof")
+  if data == "" && !close_after {
+    return Ok(json::JsonValue::JObj([json::field("bytes_written", json::JsonValue::JInt(0L))]))
+  }
+  mproc.stdin_slot.with_lock(fn(_) {
+    if !mproc.is_running() {
+      return Err("process \"" + mproc.name + "\" is not running")
+    }
+    let ch = mproc.ensure_stdin_writer(w)?
+    let reply_ch : Channel[Result[Int, String]] = Channel::new(1)
+    let req = StdinWriteReq::{ data: data, close_after: close_after, reply: reply_ch }
+    if !ch.send(req) {
+      return Err("process \"" + mproc.name + "\" is not running")
+    }
+    let deadline = proc::monotonic_ms(w) + PROCESS_WRITE_TIMEOUT_MS
+    while true {
+      let now = proc::monotonic_ms(w)
+      if now >= deadline {
+        return Err("process stdin write timed out")
+      }
+      if table.stop.load() != 0 {
+        return Err("process stdin write cancelled")
+      }
+      let left = deadline - now
+      let slice = if left > 50L { 50L } else { left }
+      match reply_ch.recv_timeout(slice) {
+        Ok(Some(Ok(n))) => {
+          return Ok(json::JsonValue::JObj([json::field("bytes_written", json::JsonValue::JInt(n.to_int64()))]))
+        }
+        Ok(Some(Err(e))) => return Err(e)
+        Ok(None) => return Err("process \"" + mproc.name + "\" is not running")
+        Err(_) => ()
+      }
+    }
+    Err("process stdin write timed out")
+  })
+}
+
+/// Execute `process_tail` RPC mirroring `processes.ts:tail` with IEEE-754 Double offset math.
+pub fn execute_process_tail(
+  w : World,
+  table : ProcessTable,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let name = extract_string_param(params, "process_name")
+  let mproc = table.lookup(name)?
+  let stream_name = extract_default_string_param(params, "stream", "stdout")
+  if stream_name != "stdout" && stream_name != "stderr" {
+    return Err("'stream' must be stdout or stderr")
+  }
+  let ring = if stream_name == "stdout" { mproc.stdout } else { mproc.stderr }
+  let from_d = extract_js_int_param(params, "from_offset", 0.0)
+  let mut max_d = extract_js_int_param(params, "max_bytes", 65536.0)
+  if max_d <= 0.0 {
+    max_d = 65536.0
+  }
+  let tail_d = extract_js_int_param(params, "tail_bytes", 0.0)
+  let wait_d = extract_js_int_param(params, "wait_seconds", 0.0)
+
+  let mut read = ring.read(from_d, max_d, tail_d)
+  if read.data == "" && mproc.is_running() && wait_d > 0.0 {
+    let wait_ms = if wait_d >= 31536000.0 { 31536000000L } else { wait_d.to_int64() * 1000L }
+    let deadline = proc::monotonic_ms(w) + wait_ms
+    let wake_ch : Channel[Int] = Channel::new(4)
+    let r_wid = ring.add_waiter(wake_ch)
+    let e_wid = mproc.add_exit_waiter(wake_ch)
+    read = ring.read(from_d, max_d, tail_d)
+    if read.data == "" && mproc.is_running() {
+      while true {
+        let now = proc::monotonic_ms(w)
+        if now >= deadline || table.stop.load() != 0 {
+          break
+        }
+        let left = deadline - now
+        let slice = if left > 50L { 50L } else { left }
+        match wake_ch.recv_timeout(slice) {
+          Ok(_) => break
+          Err(_) => {
+            if !mproc.is_running() {
+              break
+            }
+          }
+        }
+      }
+      read = ring.read(from_d, max_d, tail_d)
+    }
+    ring.remove_waiter(r_wid)
+    mproc.remove_exit_waiter(e_wid)
+  }
+
+  let fields = mproc.summary_fields()
+  fields.push(json::field("stream", json::JsonValue::JStr(stream_name)))
+  fields.push(json::field("offset", json::JsonValue::JInt(read.offset)))
+  fields.push(json::field("next_offset", json::JsonValue::JInt(read.next_offset)))
+  fields.push(json::field("data", json::JsonValue::JStr(read.data)))
+  fields.push(json::field("truncated", json::JsonValue::JBool(read.truncated)))
+  Ok(json::JsonValue::JObj(fields))
+}
+
+/// Execute `process_stop` RPC mirroring `processes.ts:stop` (SIGINT -> 2s grace -> SIGKILL on POSIX;
+/// immediate JobObject termination on Windows; idempotent when already exited).
+pub fn execute_process_stop(
+  w : World,
+  table : ProcessTable,
+  params : json::JsonValue,
+) -> Result[json::JsonValue, String] {
+  let name = extract_string_param(params, "process_name")
+  let mproc = table.lookup(name)?
+  if mproc.is_running() && mproc.pid > 0 {
+    if fs::is_windows() {
+      mproc.kill_tree(w)
+      let _ = mproc.wait_exited_ms(w, 5000L)
+    } else {
+      mproc.signal_tree(w, proc::SIGINT)
+      if !mproc.wait_exited_ms(w, PROCESS_STOP_GRACE_MS) {
+        mproc.kill_tree(w)
+        let _ = mproc.wait_exited_ms(w, 5000L)
+      }
+    }
+  }
+  let _ = table.reap_finished_watchers()
+  Ok(mproc.summary_json())
+}

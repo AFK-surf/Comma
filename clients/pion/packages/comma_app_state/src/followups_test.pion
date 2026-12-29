@@ -319,3 +319,89 @@ test "ChooseSuggestionDirect emits SendDirect and clears suggestions without Sen
   debug_assert(m.suggestions_of("home").length() == 0, "suggestions cleared")
   debug_assert(m.direct_send_state("tray-chat-99") == Some((0, "")), "direct send state tracked as pending")
 }
+
+test "E1 S-8: DirectSendMadeNothing records key, caps at newest 16, records model self-refusal (empty & archived), and bare DirectSendSaid does not record" {
+  let m = fu_model()
+  m.tray_chat_mounted(true)
+  // Bare DirectSendSaid never marks made_nothing.
+  let _ = m.dispatch(AppAction::DirectSendSaid("k-bare", 2, "refused"))
+  debug_assert(!m.direct_send_made_nothing("k-bare"), "bare DirectSendSaid must not record made_nothing")
+
+  // Model self-refusal (empty words) records made_nothing + (2, "refused").
+  let fx = m.dispatch(AppAction::SendDirect("home", "   ", "k-self", ""))
+  debug_assert(fx.length() == 0, "empty words self-refused with no effect")
+  debug_assert(m.direct_send_state("k-self") == Some((2, "refused")), "self-refused state")
+  debug_assert(m.direct_send_made_nothing("k-self"), "self-refused must record made_nothing")
+
+  // Model self-refusal (archived task) also records made_nothing + (2, "refused").
+  ats_say(m, true)
+  let fx_arch = m.dispatch(AppAction::SendDirect("t-q4", "hello archived", "k-arch", ""))
+  debug_assert(fx_arch.length() == 0, "archived task self-refused with no effect")
+  debug_assert(m.direct_send_state("k-arch") == Some((2, "refused")), "archived self-refused state")
+  debug_assert(m.direct_send_made_nothing("k-arch"), "archived self-refused must record made_nothing")
+
+  // DirectSendMadeNothing records and caps at newest 16.
+  for i in 0..<20 {
+    let _ = m.dispatch(AppAction::DirectSendMadeNothing("k-\{i}"))
+  }
+  debug_assert(!m.direct_send_made_nothing("k-self"), "k-self evicted past 16")
+  debug_assert(!m.direct_send_made_nothing("k-0") && !m.direct_send_made_nothing("k-3"), "oldest 4 evicted")
+  debug_assert(m.direct_send_made_nothing("k-4") && m.direct_send_made_nothing("k-19"), "newest 16 retained")
+}
+
+test "E1 G3: without tray_chat_mounted, empty and archived SendDirect self-refusal skip made_nothing mark; with mounted, both record it" {
+  let m = fu_model()
+  ats_say(m, true)
+  debug_assert(!m.tray_chat_here(), "precondition: no panel mounted")
+
+  let _ = m.dispatch(AppAction::SendDirect("home", "   ", "g3-empty-off", ""))
+  debug_assert(m.direct_send_state("g3-empty-off") == Some((2, "refused")), "unmounted empty self-refusal state unchanged")
+  debug_assert(!m.direct_send_made_nothing("g3-empty-off"), "unmounted empty self-refusal must NOT mark made_nothing")
+
+  let _ = m.dispatch(AppAction::SendDirect("t-q4", "hello", "g3-arch-off", ""))
+  debug_assert(m.direct_send_state("g3-arch-off") == Some((2, "refused")), "unmounted archived self-refusal state unchanged")
+  debug_assert(!m.direct_send_made_nothing("g3-arch-off"), "unmounted archived self-refusal must NOT mark made_nothing")
+
+  m.tray_chat_mounted(true)
+  let _ = m.dispatch(AppAction::SendDirect("home", "   ", "g3-empty-on", ""))
+  let _ = m.dispatch(AppAction::SendDirect("t-q4", "hello", "g3-arch-on", ""))
+  debug_assert(m.direct_send_made_nothing("g3-empty-on"), "mounted empty self-refusal marks made_nothing")
+  debug_assert(m.direct_send_made_nothing("g3-arch-on"), "mounted archived self-refusal marks made_nothing")
+}
+
+test "E1 S-8b: reusing a previously refused key clears its old made_nothing mark, and duplicate mark deduplicates and moves key to newest" {
+  let m = fu_model()
+  m.tray_chat_mounted(true)
+  // 1. Key self-refused (made_nothing == true), then reused in a valid SendDirect -> mark cleared; row failure keeps it false.
+  let _ = m.dispatch(AppAction::SendDirect("home", "   ", "k-reuse", ""))
+  debug_assert(m.direct_send_made_nothing("k-reuse"), "precondition: self-refused marked")
+  let fx = m.dispatch(AppAction::SendDirect("home", "real words", "k-reuse", ""))
+  debug_assert(fx == [Effect::SendDirect("home", "real words", "k-reuse", "")], "reused key emitted SendDirect")
+  debug_assert(!m.direct_send_made_nothing("k-reuse"), "reusing key in SendDirect must clear old made_nothing mark")
+  let _ = m.dispatch(AppAction::DirectSendSaid("k-reuse", 2, "network"))
+  debug_assert(!m.direct_send_made_nothing("k-reuse"), "row failure on reused key keeps made_nothing false")
+
+  // 2. Same for ChooseSuggestionDirect reusing a previously marked key.
+  let _ = m.dispatch(AppAction::DirectSendMadeNothing("k-sug-reuse"))
+  debug_assert(m.direct_send_made_nothing("k-sug-reuse"), "precondition: k-sug-reuse marked")
+  let _ = m.dispatch(AppAction::SuggestionsLoaded("home", "r1", [sug("a")]))
+  let fx2 = m.dispatch(AppAction::ChooseSuggestionDirect("home", "a", "k-sug-reuse"))
+  debug_assert(fx2 == [Effect::SendDirect("home", "P a", "k-sug-reuse", "")], "ChooseSuggestionDirect emitted")
+  debug_assert(!m.direct_send_made_nothing("k-sug-reuse"), "reusing key in ChooseSuggestionDirect must clear old made_nothing mark")
+
+  // 3. Marking the same key twice keeps one entry (does not consume two of the 16 slots) and moves it to newest (kills removing `if k != key`).
+  let m2 = fu_model()
+  let _ = m2.dispatch(AppAction::DirectSendMadeNothing("k-first"))
+  let _ = m2.dispatch(AppAction::DirectSendMadeNothing("k-dup"))
+  let _ = m2.dispatch(AppAction::DirectSendMadeNothing("k-dup"))
+  for i in 0..<14 {
+    let _ = m2.dispatch(AppAction::DirectSendMadeNothing("k-pad-\{i}"))
+  }
+  debug_assert(m2.direct_send_made_nothing("k-first"), "deduplicating k-dup must keep k-first inside the 16-entry window")
+  debug_assert(m2.direct_send_made_nothing("k-dup"), "k-dup must stay in the 16-entry window")
+  // Re-marking k-first promotes it to newest; adding one more key evicts k-dup, NOT k-first.
+  let _ = m2.dispatch(AppAction::DirectSendMadeNothing("k-first"))
+  let _ = m2.dispatch(AppAction::DirectSendMadeNothing("k-extra"))
+  debug_assert(m2.direct_send_made_nothing("k-first"), "re-marked k-first must be promoted to newest and survive")
+  debug_assert(!m2.direct_send_made_nothing("k-dup"), "k-dup must be evicted after k-first is promoted")
+}

@@ -44,11 +44,26 @@ type RowProps = Pick<
 
 type ReplyThreadOverlayProps = {
   assistantDraft: ChatAssistantDraft | undefined;
+  hiddenMessageIds?: ReadonlySet<string> | undefined;
   messages: readonly ChatMessage[];
   onExit: () => void;
   rows: RowProps;
   selection: ReplyThreadSelection | undefined;
 };
+
+/**
+ * Collects the full reply-thread parent-chain closure first so follow-ups targeting a
+ * hidden widget-only reply never drop out of the thread, then filters out hidden rows.
+ */
+export function visibleReplyThreadMessages(
+  messages: readonly ChatMessage[],
+  rootId: string,
+  hiddenMessageIds?: ReadonlySet<string>
+): ChatMessage[] {
+  const members = replyThreadMessages(messages, rootId);
+  if (!hiddenMessageIds || hiddenMessageIds.size === 0) return members;
+  return members.filter((message) => !hiddenMessageIds.has(message.messageId));
+}
 
 /**
  * iMessage-style reply thread. The thread's messages leave their places in
@@ -130,6 +145,7 @@ function ReplyThreadLayer({
   advance,
   assistantDraft,
   closing,
+  hiddenMessageIds,
   inertHolds,
   leaving,
   messages,
@@ -154,8 +170,12 @@ function ReplyThreadLayer({
   const layerRef = useRef<HTMLElement>(null);
   const columnRef = useRef<HTMLDivElement>(null);
   const computedSnapshot = useMemo(() => {
-    const members = replyThreadMessages(messages, rootId);
-    const draft = replyThreadDraft(assistantDraft, members);
+    const rawMembers = replyThreadMessages(messages, rootId);
+    const draft = replyThreadDraft(assistantDraft, rawMembers);
+    const members =
+      hiddenMessageIds && hiddenMessageIds.size > 0
+        ? rawMembers.filter((message) => !hiddenMessageIds.has(message.messageId))
+        : rawMembers;
     const all = draft ? [...members, draft] : members;
     const keys = new Map<string, string>();
     for (const message of all) {
@@ -165,15 +185,16 @@ function ReplyThreadLayer({
       draftId: draft?.messageId,
       rowKeyByMessageId: keys,
       thread: all,
+      threadDraft: draft ? assistantDraft : undefined,
     };
-  }, [assistantDraft, messages, rootId]);
+  }, [assistantDraft, hiddenMessageIds, messages, rootId]);
   // Freeze the rendered thread snapshot once exit starts so incoming messages or
   // streaming tokens neither mount un-animated rows nor restart exit flights.
   const snapshotRef = useRef(computedSnapshot);
   if (!closing && !leaving) {
     snapshotRef.current = computedSnapshot;
   }
-  const { draftId, rowKeyByMessageId, thread } =
+  const { draftId, rowKeyByMessageId, thread, threadDraft } =
     closing || leaving ? snapshotRef.current : computedSnapshot;
   const rowKeyByMessageIdRef = useRef(computedSnapshot.rowKeyByMessageId);
   rowKeyByMessageIdRef.current = computedSnapshot.rowKeyByMessageId;
@@ -733,6 +754,7 @@ function ReplyThreadLayer({
               {...rowRelationship(message.messageId)}
               {...rows}
               chainState={undefined}
+              draft={message.messageId === draftId ? threadDraft : undefined}
               message={message}
               referenceMode="link"
               showActions={false}

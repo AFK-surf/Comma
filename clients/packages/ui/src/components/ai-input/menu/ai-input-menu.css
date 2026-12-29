@@ -128,6 +128,79 @@
   stroke: currentColor;
 }
 
+/*
+ * Slash command token pill (Neutral Soft Pill, 6px soft corner, 3:4 optical
+ * icon/text padding): monochrome cool-slate fill separates action commands
+ * (Computer use, Browser use, New task, New app) from blue inline @mentions.
+ */
+[data-ai-input-token][data-variant="command"] {
+  align-items: center;
+  gap: var(--spacing-xs);
+  height: 22px;
+  line-height: 20px;
+  padding: 0 7px 0 5px;
+  border-radius: var(--radius-sm);
+  background-color: color-mix(in srgb, var(--color-text-primary) 6%, transparent);
+  box-shadow: inset 0 0 0 var(--border-width-0-5)
+    color-mix(in srgb, var(--color-text-primary) 6%, transparent);
+  color: var(--color-text-primary);
+  transition:
+    background-color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
+    box-shadow var(--motion-duration-state-change) var(--motion-easing-smooth-out);
+}
+
+[data-ai-input-token][data-variant="command"] .comma-ai-input-token-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--color-text-secondary);
+}
+
+[data-ai-input-token][data-variant="command"] .comma-ai-input-token-icon svg,
+[data-ai-input-token][data-variant="command"] .comma-ai-input-token-icon img {
+  width: 14px;
+  height: 14px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [data-ai-input-token][data-variant="command"]:hover {
+    background-color: color-mix(in srgb, var(--color-text-primary) 9.5%, transparent);
+  }
+}
+
+[data-ai-input-token][data-variant="command"][data-active="true"],
+[data-ai-input-token][data-variant="command"]:focus-visible {
+  background-color: color-mix(in srgb, var(--color-text-primary) 13%, transparent);
+  box-shadow:
+    inset 0 0 0 1px var(--color-border-strong),
+    var(--shadow-focus-gray);
+}
+
+:is(.dark, [data-theme="Dark mode"]) [data-ai-input-token][data-variant="command"] {
+  background-color: color-mix(in srgb, var(--color-text-primary) 9%, transparent);
+  box-shadow: inset 0 0 0 var(--border-width-0-5)
+    color-mix(in srgb, var(--color-text-primary) 9%, transparent);
+}
+
+:is(.dark, [data-theme="Dark mode"])
+  [data-ai-input-token][data-variant="command"]
+  .comma-ai-input-token-icon {
+  color: var(--color-text-tertiary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(.dark, [data-theme="Dark mode"])
+    [data-ai-input-token][data-variant="command"]:hover {
+    background-color: color-mix(in srgb, var(--color-text-primary) 13%, transparent);
+  }
+}
+
+:is(.dark, [data-theme="Dark mode"])
+  [data-ai-input-token][data-variant="command"][data-active="true"],
+:is(.dark, [data-theme="Dark mode"])
+  [data-ai-input-token][data-variant="command"]:focus-visible {
+  background-color: color-mix(in srgb, var(--color-text-primary) 18%, transparent);
+}
+
 /* Product marks sit on a constant-white tile so they keep their original
    colors on both themes — the same treatment as the briefing's inline chips
    (.comma-recommendation-inline-source). The xxs inset yields a 16px glyph on

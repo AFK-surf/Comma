@@ -667,8 +667,8 @@ describe("WhiteboardPanel Wave 2: atomic batch dedup, canvas context menu, and l
     fireEvent.keyDown(input, { key: "]" });
     expect(putCalls).toHaveLength(0);
 
-    // Blur input and press `]` on window -> brings n1 to front
-    input.blur();
+    // Return focus to whiteboard panel and press `]` -> brings n1 to front
+    screen.getByTestId("whiteboard-panel").focus();
     act(() => {
       fireEvent.keyDown(window, { key: "]" });
     });

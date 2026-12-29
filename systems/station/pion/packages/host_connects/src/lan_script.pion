@@ -1,0 +1,1045 @@
+import "base64"
+import "comma_tls"
+import "fs"
+import "ioerr"
+import "json"
+import "net"
+import "os"
+import "proc"
+import "station_fs_ops"
+import "thread"
+
+// `lan_script` (Micro QuickJS runner via `comma-runner --lan-script`) and `tcp_request` (`lan.tcp`),
+// mirroring `systems/station/src/connector/lan-script.ts` and `systems/station/src/platform/processes.ts`.
+
+pub let LAN_SCRIPT_API : Int = 3
+pub let LAN_SCRIPT_MAX_SOURCE_BYTES : Int = 65536
+pub let LAN_SCRIPT_MAX_RESULT_BYTES : Int = 65536
+pub let LAN_SCRIPT_DEFAULT_TIMEOUT_MS : Int = 10000
+pub let LAN_SCRIPT_MIN_TIMEOUT_MS : Int = 1000
+pub let LAN_SCRIPT_MAX_TIMEOUT_MS : Int = 30000
+pub let LAN_SCRIPT_HEAP_BYTES : Int = 1048576
+pub let LAN_SCRIPT_MAX_REQUEST_BYTES : Int = 1048576
+pub let LAN_SCRIPT_GRACE_MS : Int = 2000
+
+pub let LAN_TCP_DEFAULT_TIMEOUT_MS : Int = 10000
+pub let LAN_TCP_MAX_TIMEOUT_MS : Int = 30000
+pub let LAN_TCP_DEFAULT_IDLE_MS : Int = 2000
+pub let LAN_TCP_MAX_BYTES : Int = 65536
+
+pub fn lan_script_capability_json() -> json::JsonValue {
+  json::JsonValue::JObj([
+    json::field("api", json::JsonValue::JInt(LAN_SCRIPT_API.to_int64())),
+    json::field("max_source_bytes", json::JsonValue::JInt(LAN_SCRIPT_MAX_SOURCE_BYTES.to_int64())),
+    json::field("max_result_bytes", json::JsonValue::JInt(LAN_SCRIPT_MAX_RESULT_BYTES.to_int64())),
+    json::field("max_timeout_ms", json::JsonValue::JInt(LAN_SCRIPT_MAX_TIMEOUT_MS.to_int64())),
+    json::field("heap_bytes", json::JsonValue::JInt(LAN_SCRIPT_HEAP_BYTES.to_int64())),
+    json::field("max_request_bytes", json::JsonValue::JInt(LAN_SCRIPT_MAX_REQUEST_BYTES.to_int64())),
+  ])
+}
+
+fn runner_binary_name(is_win : Bool) -> String {
+  if is_win { "comma-runner.exe" } else { "comma-runner" }
+}
+
+fn file_exists_regular(w : World, path : String) -> Bool {
+  if path == "" {
+    return false
+  }
+  match fs::stat(w, path) {
+    Ok(info) => info.kind != fs::FileKind::Dir
+    Err(_) => false
+  }
+}
+
+/// Locate the `comma-runner` binary, honoring `COMMA_STATION_RUNNER` first, then
+/// beside the running station executable, then cargo release locations.
+/// Mirrors `systems/station/src/platform/processes.ts:runnerBinary`.
+pub fn resolve_runner_binary(w : World) -> Result[String, String] {
+  let is_win = fs::is_windows()
+  let name = runner_binary_name(is_win)
+  let checked : Array[String] = []
+
+  let env_path = lookup_env(w, "COMMA_STATION_RUNNER")
+  if env_path != "" {
+    checked.push(env_path)
+    if file_exists_regular(w, env_path) {
+      return Ok(env_path)
+    }
+  }
+
+  match os::current_exe(w) {
+    Ok(exe) => {
+      let mut dir = dirname_for_platform(exe, is_win)
+      let beside = join_for_platform(dir, name, is_win)
+      checked.push(beside)
+      if file_exists_regular(w, beside) {
+        return Ok(beside)
+      }
+      let mut depth = 0
+      while depth < 6 {
+        let rel1 = join_for_platform(
+          join_for_platform(
+            join_for_platform(join_for_platform(dir, "native", is_win), "runner", is_win),
+            "target",
+            is_win,
+          ),
+          join_for_platform("release", name, is_win),
+          is_win,
+        )
+        checked.push(rel1)
+        if file_exists_regular(w, rel1) {
+          return Ok(rel1)
+        }
+        let rel2 = join_for_platform(
+          join_for_platform(
+            join_for_platform(
+              join_for_platform(
+                join_for_platform(join_for_platform(dir, "systems", is_win), "station", is_win),
+                "native",
+                is_win,
+              ),
+              "runner",
+              is_win,
+            ),
+            "target",
+            is_win,
+          ),
+          join_for_platform("release", name, is_win),
+          is_win,
+        )
+        if file_exists_regular(w, rel2) {
+          return Ok(rel2)
+        }
+        let parent = dirname_for_platform(dir, is_win)
+        if parent == dir {
+          break
+        }
+        dir = parent
+        depth = depth + 1
+      }
+    }
+    Err(_) => ()
+  }
+
+  match os::cwd(w) {
+    Ok(cwd_dir) => {
+      let c1 = join_for_platform(
+        join_for_platform(
+          join_for_platform(join_for_platform(cwd_dir, "native", is_win), "runner", is_win),
+          "target",
+          is_win,
+        ),
+        join_for_platform("release", name, is_win),
+        is_win,
+      )
+      checked.push(c1)
+      if file_exists_regular(w, c1) {
+        return Ok(c1)
+      }
+      let c2 = join_for_platform(
+        join_for_platform(
+          join_for_platform(
+            join_for_platform(
+              join_for_platform(join_for_platform(cwd_dir, "systems", is_win), "station", is_win),
+              "native",
+              is_win,
+            ),
+            "runner",
+            is_win,
+          ),
+          "target",
+          is_win,
+        ),
+        join_for_platform("release", name, is_win),
+        is_win,
+      )
+      checked.push(c2)
+      if file_exists_regular(w, c2) {
+        return Ok(c2)
+      }
+    }
+    Err(_) => ()
+  }
+
+  Err("comma-runner is not there (looked at " + checked.join(", ") + ")")
+}
+
+/// Extract strict `allowed_hosts` array: non-empty array of non-empty strings, else `None`.
+/// Mirrors `lan-script.ts:hostsParam`.
+pub fn parse_allowed_hosts_param(params : json::JsonValue) -> Option[Array[String]] {
+  match json_get_field(params, "allowed_hosts") {
+    Some(json::JsonValue::JArr(items)) if items.length() > 0 => {
+      let out : Array[String] = []
+      for item in items {
+        match item {
+          json::JsonValue::JStr(s) if s != "" => out.push(s)
+          _ => return None
+        }
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+/// Extract the target host from a script's `lan.*` callback for `allowed_hosts` checking.
+/// Mirrors `lan-script.ts:callHost`.
+pub fn extract_lan_call_host(method : String, params : json::JsonValue) -> Option[String] {
+  if method == "http_request" {
+    let raw_url = extract_string_param(params, "url")
+    match parse_http_url(raw_url) {
+      Ok(u) => return Some(u.hostname_unbracketed)
+      Err(_) => return None
+    }
+  }
+  if method == "udp_request" || method == "tcp_request" {
+    match json_get_field(params, "host") {
+      Some(json::JsonValue::JStr(h)) => return Some(h)
+      _ => return None
+    }
+  }
+  None
+}
+
+fn clamp_strict_int_param(params : json::JsonValue, key : String, fallback : Int, min_v : Int, max_v : Int) -> Int {
+  match json_get_field(params, key) {
+    Some(json::JsonValue::JInt(n)) => {
+      if n < min_v.to_int64() {
+        min_v
+      } else if n > max_v.to_int64() {
+        max_v
+      } else {
+        n.to_int()
+      }
+    }
+    Some(json::JsonValue::JFloat(d)) => {
+      if d != d || (d - d) != 0.0 {
+        return fallback
+      }
+      let t = d.to_int64()
+      if t.to_double() != d {
+        return fallback
+      }
+      if t < min_v.to_int64() {
+        min_v
+      } else if t > max_v.to_int64() {
+        max_v
+      } else {
+        t.to_int()
+      }
+    }
+    _ => fallback
+  }
+}
+
+fn parse_strict_port_param(params : json::JsonValue) -> Option[Int] {
+  match json_get_field(params, "port") {
+    Some(json::JsonValue::JInt(n)) if n >= 1L && n <= 65535L => Some(n.to_int())
+    Some(json::JsonValue::JFloat(d)) => {
+      if d != d || (d - d) != 0.0 {
+        return None
+      }
+      let t = d.to_int64()
+      if t.to_double() == d && t >= 1L && t <= 65535L {
+        Some(t.to_int())
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+/// Execute `tcp_request` (`lan.tcp`) mirroring `systems/station/src/connector/lan-script.ts:tcpRequest`.
+/// Uses interruptible `comma_tls::plain_connect_timeout`, shares a single absolute `deadline_ms`,
+/// and registers with `cancels` so station shutdown aborts in-flight dial/read immediately.
+pub fn execute_tcp_request_pinned_with_cancel(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+) -> Result[json::JsonValue, String] {
+  let intr = comma_tls::Interrupt::new()
+  let cancel_guard = enter_request_cancel(stop, cancels, intr)
+  let res = execute_tcp_request_inner(w, params, stop, outer_deadline_ms, pinned_ip, intr)
+  cancel_guard.leave()
+  res
+}
+
+pub fn execute_tcp_request_pinned(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+) -> Result[json::JsonValue, String] {
+  execute_tcp_request_pinned_with_cancel(w, params, stop, None, outer_deadline_ms, pinned_ip)
+}
+
+fn execute_tcp_request_inner(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+  pinned_ip : Option[String],
+  intr : comma_tls::Interrupt,
+) -> Result[json::JsonValue, String] {
+  let host = match json_get_field(params, "host") {
+    Some(json::JsonValue::JStr(h)) => h
+    _ => ""
+  }
+  if host == "" {
+    return Err("'host' is required")
+  }
+  let port = match parse_strict_port_param(params) {
+    Some(p) => p
+    None => return Err("'port' must be a whole number between 1 and 65535")
+  }
+  let encoded = match json_get_field(params, "send_b64") {
+    None => ""
+    Some(json::JsonValue::JNull) => ""
+    Some(json::JsonValue::JStr(s)) => s
+    _ => return Err("'send_b64' is not valid standard base64")
+  }
+  let send_bytes = match decode_strict_base64(encoded) {
+    Some(b) => b
+    None => return Err("'send_b64' is not valid standard base64")
+  }
+  let timeout_ms = clamp_strict_int_param(params, "timeout_ms", LAN_TCP_DEFAULT_TIMEOUT_MS, 100, LAN_TCP_MAX_TIMEOUT_MS)
+  let idle_ms = clamp_strict_int_param(params, "idle_ms", LAN_TCP_DEFAULT_IDLE_MS, 0, LAN_TCP_MAX_TIMEOUT_MS)
+  let max_bytes = clamp_strict_int_param(params, "max_bytes", LAN_TCP_MAX_BYTES, 0, LAN_TCP_MAX_BYTES)
+  let close_write = extract_bool_param(params, "close_write")
+
+  let mut deadline_ms = proc::monotonic_ms(w) + timeout_ms.to_int64()
+  if outer_deadline_ms > 0L && outer_deadline_ms < deadline_ms {
+    deadline_ms = outer_deadline_ms
+  }
+
+  if stop.load() != 0 || intr.fired() {
+    return Err("the script was stopped")
+  }
+  let address = match pinned_ip {
+    Some(ip) => {
+      if !lan_address(ip) {
+        return Err("lan calls reach only the gateway's local network, not " + ip)
+      }
+      without_brackets(ip)
+    }
+    None => {
+      let resolve_rem = remaining_ms_mon(w, deadline_ms)
+      if resolve_rem <= 0 {
+        return Err("connect to " + host + ":" + port.to_string() + " timed out")
+      }
+      match lan_resolve(w, host, resolve_rem, intr) {
+        Ok(addr) => addr
+        Err(e) => {
+          if stop.load() != 0 || intr.fired() {
+            return Err("the script was stopped")
+          }
+          if remaining_ms_mon(w, deadline_ms) <= 0 {
+            return Err("connect to " + host + ":" + port.to_string() + " timed out")
+          }
+          return Err(e)
+        }
+      }
+    }
+  }
+
+  if stop.load() != 0 || intr.fired() {
+    return Err("the script was stopped")
+  }
+  let conn_rem = remaining_ms_mon(w, deadline_ms)
+  if conn_rem <= 0 {
+    return Err("connect to " + address + ":" + port.to_string() + " timed out")
+  }
+  let fd = match comma_tls::plain_connect_timeout(w, address, port, conn_rem, intr) {
+    Ok(f) => f
+    Err(_) => {
+      if stop.load() != 0 || intr.fired() {
+        return Err("the script was stopped")
+      }
+      if remaining_ms_mon(w, deadline_ms) <= 0 {
+        return Err("connect to " + address + ":" + port.to_string() + " timed out")
+      }
+      return Err("connect to " + address + ":" + port.to_string() + " refused: nothing is listening on that port")
+    }
+  }
+
+  if !tcp_set_nonblock(w, fd, true) {
+    comma_tls::plain_close(w, fd, intr)
+    return Err(address + ":" + port.to_string() + ": failed to set non-blocking mode")
+  }
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => {
+      comma_tls::plain_close(w, fd, intr)
+      return Err(e)
+    }
+  }
+  if !net::poller_add(w, poller, fd, net::EV_READ | net::EV_WRITE) {
+    net::poller_close(w, poller)
+    comma_tls::plain_close(w, fd, intr)
+    return Err("failed to register TCP socket on poller")
+  }
+
+  // Write `send_bytes` if non-empty.
+  let mut off = 0
+  while off < send_bytes.length() {
+    if stop.load() != 0 || intr.fired() {
+      let _ = net::poller_del(w, poller, fd)
+      net::poller_close(w, poller)
+      comma_tls::plain_close(w, fd, intr)
+      return Err("the script was stopped")
+    }
+    let rem = remaining_ms_mon(w, deadline_ms)
+    if rem <= 0 {
+      let _ = net::poller_del(w, poller, fd)
+      net::poller_close(w, poller)
+      comma_tls::plain_close(w, fd, intr)
+      return Ok(
+        json::JsonValue::JObj([
+          json::field("data_b64", json::JsonValue::JStr("")),
+          json::field("closed", json::JsonValue::JBool(false)),
+          json::field("truncated", json::JsonValue::JBool(false)),
+          json::field("timed_out", json::JsonValue::JBool(true)),
+        ]),
+      )
+    }
+    match net::tcp_write_bytes_nb_result(w, fd, send_bytes, off) {
+      net::IoResult::Bytes(n) if n > 0 => off = off + n
+      net::IoResult::Bytes(_) => ()
+      net::IoResult::WouldBlock => {
+        let _ = net::poller_mod(w, poller, fd, net::EV_WRITE)
+        let slice = if rem > 50 { 50 } else { rem }
+        let _ = net::poller_wait_result(w, poller, slice)
+      }
+      _ => {
+        let _ = net::poller_del(w, poller, fd)
+        net::poller_close(w, poller)
+        comma_tls::plain_close(w, fd, intr)
+        if stop.load() != 0 || intr.fired() {
+          return Err("the script was stopped")
+        }
+        return Err(address + ":" + port.to_string() + ": write failed")
+      }
+    }
+  }
+
+  if close_write {
+    let _ = tcp_shutdown_write(w, fd)
+  }
+  let _ = net::poller_mod(w, poller, fd, net::EV_READ)
+
+  // Read until peer closes, `max_bytes` exceeded, `idle_ms` passes, or `deadline_ms` passes.
+  let out = StringBuilder::new()
+  let mut got = 0
+  let mut closed_flag = false
+  let mut truncated_flag = false
+  let mut timed_out_flag = false
+  let mut idle_deadline_ms = if idle_ms > 0 { proc::monotonic_ms(w) + idle_ms.to_int64() } else { 0L }
+
+  while true {
+    if stop.load() != 0 || intr.fired() {
+      let _ = net::poller_del(w, poller, fd)
+      net::poller_close(w, poller)
+      comma_tls::plain_close(w, fd, intr)
+      return Err("the script was stopped")
+    }
+    if proc::monotonic_ms(w) >= deadline_ms {
+      timed_out_flag = true
+      break
+    }
+    let mut drained = false
+    let mut done = false
+    while !done {
+      if stop.load() != 0 || intr.fired() {
+        let _ = net::poller_del(w, poller, fd)
+        net::poller_close(w, poller)
+        comma_tls::plain_close(w, fd, intr)
+        return Err("the script was stopped")
+      }
+      if proc::monotonic_ms(w) >= deadline_ms {
+        timed_out_flag = true
+        done = true
+        break
+      }
+      let sb = StringBuilder::new()
+      match net::tcp_read_nb_result(w, fd, sb, 65536) {
+        net::IoResult::Bytes(n) if n > 0 => {
+          drained = true
+          let chunk = sb.to_string().to_bytes()
+          let room = max_bytes - got
+          if got + n > max_bytes {
+            if room > 0 {
+              out.write_bytes(chunk.slice(0, room))
+            }
+            truncated_flag = true
+            done = true
+          } else {
+            out.write_bytes(chunk)
+            got = got + n
+            if idle_ms > 0 {
+              idle_deadline_ms = proc::monotonic_ms(w) + idle_ms.to_int64()
+            }
+          }
+        }
+        net::IoResult::Eof => {
+          closed_flag = true
+          done = true
+        }
+        net::IoResult::WouldBlock => break
+        _ => {
+          let _ = net::poller_del(w, poller, fd)
+          net::poller_close(w, poller)
+          comma_tls::plain_close(w, fd, intr)
+          if stop.load() != 0 || intr.fired() {
+            return Err("the script was stopped")
+          }
+          return Err(address + ":" + port.to_string() + ": read failed")
+        }
+      }
+    }
+    if done {
+      break
+    }
+    let now = proc::monotonic_ms(w)
+    if now >= deadline_ms {
+      timed_out_flag = true
+      break
+    }
+    if idle_ms > 0 && now >= idle_deadline_ms {
+      break
+    }
+    if !drained {
+      let rem_total = deadline_ms - now
+      let mut wait_ms = rem_total
+      if idle_ms > 0 {
+        let rem_idle = idle_deadline_ms - now
+        if rem_idle < wait_ms {
+          wait_ms = rem_idle
+        }
+      }
+      if wait_ms <= 0L {
+        continue
+      }
+      let slice = if wait_ms > 50L { 50 } else { wait_ms.to_int() }
+      let _ = net::poller_wait_result(w, poller, slice)
+    }
+  }
+
+  let _ = net::poller_del(w, poller, fd)
+  net::poller_close(w, poller)
+  comma_tls::plain_close(w, fd, intr)
+
+  Ok(
+    json::JsonValue::JObj([
+      json::field("data_b64", json::JsonValue::JStr(base64::encode(out.to_string().to_bytes()))),
+      json::field("closed", json::JsonValue::JBool(closed_flag)),
+      json::field("truncated", json::JsonValue::JBool(truncated_flag)),
+      json::field("timed_out", json::JsonValue::JBool(timed_out_flag)),
+    ]),
+  )
+}
+
+pub fn execute_tcp_request_bounded(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  outer_deadline_ms : Int64,
+) -> Result[json::JsonValue, String] {
+  execute_tcp_request_pinned_with_cancel(w, params, stop, None, outer_deadline_ms, None)
+}
+
+fn dispatch_lan_script_call(
+  w : World,
+  method : String,
+  call_params : json::JsonValue,
+  allowed_hosts : Option[Array[String]],
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+  deadline_ms : Int64,
+) -> Result[json::JsonValue, String] {
+  if stop.load() != 0 {
+    return Err("the script was stopped")
+  }
+  if remaining_ms_mon(w, deadline_ms) <= 0 {
+    return Err("the script timed out")
+  }
+  let mut pinned_ip : Option[String] = None
+  match allowed_hosts {
+    Some(allowed) => {
+      match extract_lan_call_host(method, call_params) {
+        Some(host) => {
+          let ip = require_allowed_host_bounded(w, host, allowed, stop, deadline_ms, cancels)?
+          pinned_ip = Some(ip)
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  if stop.load() != 0 {
+    return Err("the script was stopped")
+  }
+  if remaining_ms_mon(w, deadline_ms) <= 0 {
+    return Err("the script timed out")
+  }
+  if method == "http_request" {
+    match json_get_field(call_params, "response_mode") {
+      Some(json::JsonValue::JNull) | None => ()
+      Some(_) => return Err("response_mode is not available to scripts")
+    }
+    return execute_lan_http_request_pinned_with_cancel(w, call_params, stop, cancels, deadline_ms, pinned_ip)
+  }
+  if method == "udp_request" {
+    return execute_udp_request_pinned_with_cancel(w, call_params, stop, cancels, deadline_ms, pinned_ip)
+  }
+  if method == "tcp_request" {
+    return execute_tcp_request_pinned_with_cancel(w, call_params, stop, cancels, deadline_ms, pinned_ip)
+  }
+  let name = if method.length() > 40 { method.slice(0, 40) } else { method }
+  Err("this gateway has no " + name)
+}
+
+fn drain_runner_stderr(w : World, child : proc::Child, cancel : AtomicInt) -> String {
+  let sb = StringBuilder::new()
+  let mut kept = 0
+  let limit = 2048
+  while cancel.load() == 0 {
+    match proc::child_read_stderr_timeout(w, child, 1024, 50) {
+      Ok(proc::ReadChunk::Data(chunk)) => {
+        let rem = limit - kept
+        if rem > 0 {
+          if chunk.length() <= rem {
+            sb.write_bytes(chunk)
+            kept = kept + chunk.length()
+          } else {
+            sb.write_bytes(chunk.slice(0, rem))
+            kept = limit
+          }
+        }
+      }
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => break
+      Err(_) => break
+    }
+  }
+  station_fs_ops::lossy(sb.to_string().to_bytes())
+}
+
+fn find_newline_in_arr(buf : Array[Byte], start : Int) -> Int {
+  let mut i = start
+  while i < buf.length() {
+    if (buf[i].to_int() & 0xFF) == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn write_child_stdin_all(
+  w : World,
+  child : proc::Child,
+  data : Bytes,
+  stop : AtomicInt,
+  deadline_ms : Int64,
+) -> Result[Unit, String] {
+  let total = data.length()
+  let mut off = 0
+  while off < total {
+    if stop.load() != 0 {
+      return Err("stopped")
+    }
+    if proc::monotonic_ms(w) >= deadline_ms {
+      return Err("timed_out")
+    }
+    let slice = if off == 0 { data } else { data.slice(off, total) }
+    match proc::child_write_stdin(w, child, slice) {
+      Ok(n) if n > 0 => off = off + n
+      Ok(_) => return Err("short write (0 bytes) to script runner stdin")
+      Err(e) => return Err(e.to_string())
+    }
+  }
+  Ok(())
+}
+
+/// Execute `lan_script` mirroring `systems/station/src/connector/lan-script.ts:lanScript`.
+/// Arms a deadline/stop supervisor BEFORE writing runner stdin so large (>64 KiB) payloads
+/// written to a non-reading runner can never deadlock past `timeout_ms + grace_ms` or `stop`.
+pub fn execute_lan_script_with_options(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+  runner_override : Option[String],
+  grace_ms_override : Option[Int],
+) -> Result[json::JsonValue, String] {
+  let source = extract_string_param(params, "source")
+  if source == "" {
+    return Err("'source' is required")
+  }
+  if source.to_bytes().length() > LAN_SCRIPT_MAX_SOURCE_BYTES {
+    return Err("'source' is longer than " + LAN_SCRIPT_MAX_SOURCE_BYTES.to_string() + " bytes")
+  }
+  let mut timeout_d = extract_js_int_param(params, "timeout_ms", LAN_SCRIPT_DEFAULT_TIMEOUT_MS.to_double())
+  if timeout_d < LAN_SCRIPT_MIN_TIMEOUT_MS.to_double() {
+    timeout_d = LAN_SCRIPT_MIN_TIMEOUT_MS.to_double()
+  }
+  if timeout_d > LAN_SCRIPT_MAX_TIMEOUT_MS.to_double() {
+    timeout_d = LAN_SCRIPT_MAX_TIMEOUT_MS.to_double()
+  }
+  let timeout_ms = timeout_d.to_int()
+  let allowed_hosts = parse_allowed_hosts_param(params)
+  let args_val = match json_get_field(params, "args") {
+    Some(v) => v
+    None => json::JsonValue::JNull
+  }
+
+  let request_obj = json::JsonValue::JObj([
+    json::field("source", json::JsonValue::JStr(source)),
+    json::field("args", args_val),
+    json::field("timeout_ms", json::JsonValue::JInt(timeout_ms.to_int64())),
+    json::field("heap_bytes", json::JsonValue::JInt(LAN_SCRIPT_HEAP_BYTES.to_int64())),
+    json::field("max_result_bytes", json::JsonValue::JInt(LAN_SCRIPT_MAX_RESULT_BYTES.to_int64())),
+  ])
+  let request_line = json::stringify(request_obj) + "\n"
+  let request_bytes = request_line.to_bytes()
+  if request_bytes.length() > LAN_SCRIPT_MAX_REQUEST_BYTES {
+    return Err("lan_script request exceeds " + LAN_SCRIPT_MAX_REQUEST_BYTES.to_string() + " bytes")
+  }
+
+  if stop.load() != 0 {
+    return Err("the script was stopped")
+  }
+
+  let runner_path = match runner_override {
+    Some(p) => p
+    None => resolve_runner_binary(w)?
+  }
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    new_process_group: true,
+    stdin: proc::Stdio::Pipe,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+  }
+  let child = match proc::start(w, [runner_path, "--lan-script"], opts) {
+    Ok(c) => c
+    Err(e) => return Err(spawn_io_error_message(e, runner_path))
+  }
+
+  let grace_ms = match grace_ms_override {
+    Some(g) if g >= 0 => g
+    _ => LAN_SCRIPT_GRACE_MS
+  }
+  let limit_ms = timeout_ms + grace_ms
+  let deadline_ms = proc::monotonic_ms(w) + limit_ms.to_int64()
+
+  let stderr_cancel = AtomicInt::new(0)
+  let stderr_ch : Channel[String] = Channel::new(1)
+  let w_err = w
+  let c_err = child
+  let cancel_err = stderr_cancel
+  let ch_err = stderr_ch
+  let err_job = fn() {
+    let text = drain_runner_stderr(w_err, c_err, cancel_err)
+    let _ = ch_err.send(text)
+  }
+  let err_th = match thread::start(move err_job) {
+    Ok(th) => th
+    Err(e) => {
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      proc::child_close(w, child)
+      return Err("lan_script: spawn stderr reader failed: " + e.to_string())
+    }
+  }
+
+  // Watchdog armed BEFORE any stdin write: if `stop` fires or `deadline_ms` expires while
+  // writing a >64 KiB payload or waiting on runner I/O, it closes stdin (waking `poll` inside
+  // `proc::child_write_stdin`) and force-kills the child process group immediately.
+  let wd_done : Channel[Int] = Channel::new(1)
+  let wd_reason = AtomicInt::new(0)
+  let w_wd = w
+  let c_wd = child
+  let stop_wd = stop
+  let reason_wd = wd_reason
+  let ch_wd = wd_done
+  let dl_wd = deadline_ms
+  let wd_job = fn() {
+    while true {
+      if stop_wd.load() != 0 {
+        reason_wd.store(1)
+        proc::child_close_stdin(w_wd, c_wd)
+        kill_child_tree_force(w_wd, c_wd)
+        break
+      }
+      let rem = dl_wd - proc::monotonic_ms(w_wd)
+      if rem <= 0L {
+        reason_wd.store(2)
+        proc::child_close_stdin(w_wd, c_wd)
+        kill_child_tree_force(w_wd, c_wd)
+        break
+      }
+      let slice = if rem > 20L { 20L } else { rem }
+      match ch_wd.recv_timeout(slice) {
+        Ok(_) => break
+        Err(_) => ()
+      }
+    }
+  }
+  let wd_th = match thread::start(move wd_job) {
+    Ok(th) => th
+    Err(e) => {
+      proc::child_close_stdin(w, child)
+      kill_child_tree_force(w, child)
+      let _ = proc::child_wait_timeout(w, child, 2000)
+      stderr_cancel.store(1)
+      err_th.join()
+      proc::child_close(w, child)
+      return Err("lan_script: spawn watchdog thread failed: " + e.to_string())
+    }
+  }
+
+  let cleanup_child = fn(force_kill : Bool) -> (Option[proc::ExitStatus], String) {
+    let _ = wd_done.send(1)
+    wd_done.close()
+    wd_th.join()
+    proc::child_close_stdin(w, child)
+    if force_kill {
+      kill_child_tree_force(w, child)
+    }
+    let wait_budget = if force_kill { 2000 } else { 200 }
+    let st = match proc::child_wait_timeout(w, child, wait_budget) {
+      Ok(Some(s)) => Some(s)
+      _ => {
+        kill_child_tree_force(w, child)
+        match proc::child_wait_timeout(w, child, 1000) {
+          Ok(Some(s)) => Some(s)
+          _ => None
+        }
+      }
+    }
+    stderr_cancel.store(1)
+    err_th.join()
+    let stderr_text = match stderr_ch.recv_timeout(0L) {
+      Ok(Some(s)) => s
+      _ => ""
+    }
+    proc::child_close(w, child)
+    (st, stderr_text)
+  }
+
+  let format_write_failure = fn(err_str : String) -> String {
+    let (st, stderr_text) = cleanup_child(true)
+    let r = wd_reason.load()
+    if stop.load() != 0 || r == 1 {
+      return "the script was stopped"
+    }
+    if proc::monotonic_ms(w) >= deadline_ms || r == 2 {
+      return "the script did not finish in " + limit_ms.to_string() + " ms"
+    }
+    let code_str = match st {
+      Some(proc::ExitStatus::Exited(c)) => c.to_string()
+      Some(proc::ExitStatus::Signaled(_)) => "null"
+      None => "null"
+    }
+    let trimmed_err = stderr_text.trim()
+    let suffix = if trimmed_err != "" {
+      ": " + trimmed_err
+    } else if err_str != "" {
+      ": " + err_str
+    } else {
+      ""
+    }
+    "the script runner exited (" + code_str + ")" + suffix
+  }
+
+  // Send initial NDJSON request line to runner stdin under active deadline/stop supervision.
+  match write_child_stdin_all(w, child, request_bytes, stop, deadline_ms) {
+    Ok(()) => ()
+    Err(e) => return Err(format_write_failure(e))
+  }
+
+  let mut stdout_buf : Array[Byte] = []
+  let mut stdout_pos = 0
+
+  while true {
+    // Process all complete lines currently buffered.
+    while true {
+      let nl = find_newline_in_arr(stdout_buf, stdout_pos)
+      if nl < 0 {
+        if stdout_buf.length() - stdout_pos > LAN_SCRIPT_MAX_REQUEST_BYTES {
+          let _ = cleanup_child(true)
+          return Err("the script runner output line exceeded " + LAN_SCRIPT_MAX_REQUEST_BYTES.to_string() + " bytes")
+        }
+        break
+      }
+      let mut line_end = nl
+      if line_end > stdout_pos && (stdout_buf[line_end - 1].to_int() & 0xFF) == 13 {
+        line_end = line_end - 1
+      }
+      if line_end - stdout_pos > LAN_SCRIPT_MAX_REQUEST_BYTES {
+        let _ = cleanup_child(true)
+        return Err("the script runner output line exceeded " + LAN_SCRIPT_MAX_REQUEST_BYTES.to_string() + " bytes")
+      }
+      let line = slice_arr_bytes(stdout_buf, stdout_pos, line_end).to_string()
+      stdout_pos = nl + 1
+      if line == "" {
+        continue
+      }
+      let msg = match json::parse(line) {
+        Ok(v) => v
+        Err(_) => {
+          let _ = cleanup_child(true)
+          return Err("the script runner wrote something other than JSON")
+        }
+      }
+      match msg {
+        json::JsonValue::JObj(_) => ()
+        _ => {
+          let _ = cleanup_child(true)
+          return Err("the script runner wrote something other than JSON")
+        }
+      }
+      match json_get_field(msg, "done") {
+        Some(done_val) => {
+          let _ = cleanup_child(false)
+          return Ok(done_val)
+        }
+        None => ()
+      }
+      let method = extract_string_param(msg, "call")
+      let call_params = match json_get_field(msg, "params") {
+        Some(json::JsonValue::JObj(fs)) => json::JsonValue::JObj(fs)
+        _ => json::JsonValue::JObj([])
+      }
+      let call_res = dispatch_lan_script_call(w, method, call_params, allowed_hosts, stop, cancels, deadline_ms)
+      if stop.load() != 0 || wd_reason.load() == 1 {
+        let _ = cleanup_child(true)
+        return Err("the script was stopped")
+      }
+      if proc::monotonic_ms(w) >= deadline_ms || wd_reason.load() == 2 {
+        let _ = cleanup_child(true)
+        return Err("the script did not finish in " + limit_ms.to_string() + " ms")
+      }
+      let reply_obj = match call_res {
+        Ok(res) => json::JsonValue::JObj([json::field("result", res)])
+        Err(err_msg) => json::JsonValue::JObj([json::field("error", json::JsonValue::JStr(err_msg))])
+      }
+      let reply_bytes = (json::stringify(reply_obj) + "\n").to_bytes()
+      match write_child_stdin_all(w, child, reply_bytes, stop, deadline_ms) {
+        Ok(()) => ()
+        Err(e) => return Err(format_write_failure(e))
+      }
+    }
+
+    let (c_buf, c_pos) = compact_arr_if_needed(stdout_buf, stdout_pos)
+    stdout_buf = c_buf
+    stdout_pos = c_pos
+
+    if stop.load() != 0 || wd_reason.load() == 1 {
+      let _ = cleanup_child(true)
+      return Err("the script was stopped")
+    }
+    let rem = remaining_ms_mon(w, deadline_ms)
+    if rem <= 0 || wd_reason.load() == 2 {
+      let _ = cleanup_child(true)
+      return Err("the script did not finish in " + limit_ms.to_string() + " ms")
+    }
+    let slice = if rem > 50 { 50 } else { rem }
+    match proc::child_read_stdout_timeout(w, child, 65536, slice) {
+      Ok(proc::ReadChunk::Data(chunk)) => push_bytes_to_arr(stdout_buf, chunk)
+      Ok(proc::ReadChunk::Timeout) => ()
+      Ok(proc::ReadChunk::Eof) => {
+        if stop.load() != 0 || wd_reason.load() == 1 {
+          let _ = cleanup_child(true)
+          return Err("the script was stopped")
+        }
+        if proc::monotonic_ms(w) >= deadline_ms || wd_reason.load() == 2 {
+          let _ = cleanup_child(true)
+          return Err("the script did not finish in " + limit_ms.to_string() + " ms")
+        }
+        // Handle a final trailing line without `\n` if present.
+        if stdout_pos < stdout_buf.length() {
+          let tail_line = slice_arr_bytes(stdout_buf, stdout_pos, stdout_buf.length()).to_string().trim()
+          if tail_line != "" {
+            match json::parse(tail_line) {
+              Ok(v) => {
+                match json_get_field(v, "done") {
+                  Some(done_val) => {
+                    let _ = cleanup_child(false)
+                    return Ok(done_val)
+                  }
+                  None => ()
+                }
+              }
+              Err(_) => {
+                let _ = cleanup_child(true)
+                return Err("the script runner wrote something other than JSON")
+              }
+            }
+          }
+        }
+        let (st, stderr_text) = cleanup_child(false)
+        let code_str = match st {
+          Some(proc::ExitStatus::Exited(c)) => c.to_string()
+          Some(proc::ExitStatus::Signaled(_)) => "null"
+          None => "null"
+        }
+        let trimmed_err = stderr_text.trim()
+        let suffix = if trimmed_err != "" { ": " + trimmed_err } else { "" }
+        return Err("the script runner exited (" + code_str + ")" + suffix)
+      }
+      Err(_) => {
+        if stop.load() != 0 || wd_reason.load() == 1 {
+          let _ = cleanup_child(true)
+          return Err("the script was stopped")
+        }
+        if proc::monotonic_ms(w) >= deadline_ms || wd_reason.load() == 2 {
+          let _ = cleanup_child(true)
+          return Err("the script did not finish in " + limit_ms.to_string() + " ms")
+        }
+        let (st, stderr_text) = cleanup_child(true)
+        let code_str = match st {
+          Some(proc::ExitStatus::Exited(c)) => c.to_string()
+          _ => "null"
+        }
+        let trimmed_err = stderr_text.trim()
+        let suffix = if trimmed_err != "" { ": " + trimmed_err } else { "" }
+        return Err("the script runner exited (" + code_str + ")" + suffix)
+      }
+    }
+  }
+  Err("unreachable")
+}
+
+pub fn execute_lan_script_with_runner(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  runner_override : Option[String],
+) -> Result[json::JsonValue, String] {
+  execute_lan_script_with_options(w, params, stop, None, runner_override, None)
+}
+
+pub fn execute_lan_script_with_cancel(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+  cancels : Option[RequestCancelRegistry],
+) -> Result[json::JsonValue, String] {
+  execute_lan_script_with_options(w, params, stop, cancels, None, None)
+}
+
+pub fn execute_lan_script_with_stop(
+  w : World,
+  params : json::JsonValue,
+  stop : AtomicInt,
+) -> Result[json::JsonValue, String] {
+  execute_lan_script_with_options(w, params, stop, None, None, None)
+}

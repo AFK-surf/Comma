@@ -31,78 +31,97 @@ import {
 } from "./HostedModelsModel";
 
 /** The Hosted models page: one policy per plan, edited, previewed, then saved after review. */
-export function HostedModelsView({ model }: { model: HostedModelsModel }) {
+export function HostedModelsView({
+  model,
+  embedded = false,
+}: {
+  model: HostedModelsModel;
+  embedded?: boolean;
+}) {
   const run = useAdminCommand();
   const { error, notice, overview, selected } = useAdminState(model.state);
   const editors = useAdminState(model.editors);
   const busy = useAdminState(model.confirmation.state, confirmationBusy);
   const editor = editors[selected];
 
+  const content = (
+    <>
+      {error ? (
+        <AdminState
+          message={error}
+          onAction={() => run(model.reload)}
+          title={messages.admin_hosted_load_failed()}
+          tone="error"
+        />
+      ) : null}
+      {notice ? (
+        <AdminNotice message={notice} onDismiss={() => run(model.dismissNotice)} />
+      ) : null}
+      {!overview && !error ? (
+        <AdminState title={messages.admin_loading_models()} />
+      ) : null}
+      {overview ? (
+        <div className="admin-page-sections">
+          <AdminSection title={messages.admin_hosted_plans()}>
+            <div className="admin-row">
+              <div className="admin-row-end">
+                {hostedModelPlanKeys.map((key) => (
+                  <Button
+                    hierarchy={key === selected ? "primary" : "secondary-gray"}
+                    isDisabled={busy}
+                    key={key}
+                    onPress={() => run(model.select(key))}
+                    size="medium"
+                  >
+                    {hostedModelPlanLabel(key)}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          </AdminSection>
+          {editor ? (
+            <HostedPolicyEditorView busy={busy} editor={editor} key={selected} />
+          ) : null}
+        </div>
+      ) : null}
+    </>
+  );
   return (
     <section
       aria-label={messages.admin_section_hosted_models()}
-      className="admin-workspace admin-settings-page"
+      className={
+        embedded ? "admin-page-sections" : "admin-workspace admin-settings-page"
+      }
     >
-      <AdminPageHeader
-        actions={
-          <Button
-            hierarchy="secondary-gray"
-            isDisabled={busy}
-            onPress={() => run(model.reload)}
-            size="medium"
-          >
-            {messages.admin_reload()}
-          </Button>
-        }
-        description={messages.admin_hosted_description()}
-        title={messages.admin_section_hosted_models()}
-      />
-      <ScrollArea
-        className="admin-page-scroll"
-        contentClassName="admin-page-scroll-content"
-        edgeEffect="none"
-        orientation="vertical"
-        scrollbarVisibility="hover"
-      >
-        {error ? (
-          <AdminState
-            message={error}
-            onAction={() => run(model.reload)}
-            title={messages.admin_hosted_load_failed()}
-            tone="error"
+      {!embedded ? (
+        <>
+          <AdminPageHeader
+            actions={
+              <Button
+                hierarchy="secondary-gray"
+                isDisabled={busy}
+                onPress={() => run(model.reload)}
+                size="medium"
+              >
+                {messages.admin_reload()}
+              </Button>
+            }
+            description={messages.admin_hosted_description()}
+            title={messages.admin_section_hosted_models()}
           />
-        ) : null}
-        {notice ? (
-          <AdminNotice message={notice} onDismiss={() => run(model.dismissNotice)} />
-        ) : null}
-        {!overview && !error ? (
-          <AdminState title={messages.admin_loading_models()} />
-        ) : null}
-        {overview ? (
-          <div className="admin-page-sections">
-            <AdminSection title={messages.admin_hosted_plans()}>
-              <div className="admin-row">
-                <div className="admin-row-end">
-                  {hostedModelPlanKeys.map((key) => (
-                    <Button
-                      hierarchy={key === selected ? "primary" : "secondary-gray"}
-                      isDisabled={busy}
-                      key={key}
-                      onPress={() => run(model.select(key))}
-                      size="medium"
-                    >
-                      {hostedModelPlanLabel(key)}
-                    </Button>
-                  ))}
-                </div>
-              </div>
-            </AdminSection>
-            {editor ? (
-              <HostedPolicyEditorView busy={busy} editor={editor} key={selected} />
-            ) : null}
-          </div>
-        ) : null}
-      </ScrollArea>
+          <ScrollArea
+            className="admin-page-scroll"
+            contentClassName="admin-page-scroll-content"
+            edgeEffect="none"
+            orientation="vertical"
+            scrollbarVisibility="hover"
+          >
+            {content}
+          </ScrollArea>
+        </>
+      ) : (
+        content
+      )}
       {editor ? (
         <HostedPolicySaveBar
           busy={busy}

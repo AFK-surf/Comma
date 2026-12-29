@@ -229,6 +229,7 @@ fn models_category(col : view::View, phone : Phone) -> Unit {
     let _ = mobile_ui::SectionHeader(s, title=said("settings_providers_agents"))
     for which in ["router", "task"] {
       let key = "model:" + which
+      let auto_paid : signals::Signal[Option[String]] = signals::signal(None)
       let now = fn() { match feed() { Some(v) => if which == "router" { v.router } else { v.task }; None => ("", "", "", false) } }
       choice_row(s, phone, if which == "router" { fn() { "Comma" } } else { said("settings_providers_worker") }, fn() {
         let out = [("", comma_app::msg("settings_providers_builtin"))]
@@ -238,9 +239,38 @@ fn models_category(col : view::View, phone : Phone) -> Unit {
         }
         out
       }, fn() { now().0 }, fn(id) {
-        // (another model: its effort and account its own defaults; whether paid credits may be used stays)
-        set_do(m, comma_app_state::SettingsCmd::SetModel(which, id, "", "", signals::untracked(now).3))
+        let (model, pinned, _, paid) = signals::untracked(now)
+        if model == id { return }
+        guard signals::untracked(feed) is Some(v) else { return }
+        let mut profile = ""
+        if id != "" && pinned != "" {
+          for p in comma_app::model_serving(v.models, v.profiles, id) {
+            if p.id == pinned { profile = pinned; break }
+          }
+        }
+        let allowed = paid && signals::untracked(fn() { auto_paid.get() }) != Some(model)
+        let auto = !allowed && id != "" && profile == "" && comma_app::model_paid_only(v, id)
+        auto_paid.set(if auto { Some(id) } else { None })
+        set_do(m, comma_app_state::SettingsCmd::SetModel(which, id, profile, "", allowed || auto))
       }, disabled=fn() { m.settings_busy(key) })
+      s.show(fn() {
+        let (model, pinned, _, _) = now()
+        if model == "" || pinned != "" { return false }
+        guard feed() is Some(v) else { return false }
+        let mut subscription = false
+        let mut api_key = false
+        for p in comma_app::model_serving(v.models, v.profiles, model) {
+          subscription = subscription || p.subscription
+          api_key = api_key || !p.subscription
+        }
+        subscription && api_key
+      }, fn(row : view::View) -> Unit {
+        let _ = mobile_ui::ToggleRow(row, title=said("settings_providers_allow_paid"), subtitle=said("settings_providers_allow_paid_on"), on=fn() { now().3 }, on_change=fn(on) {
+          let (model, pinned, effort, _) = signals::untracked(now)
+          auto_paid.set(None)
+          set_do(m, comma_app_state::SettingsCmd::SetModel(which, model, pinned, effort, on))
+        }, disabled=fn() { m.settings_busy(key) })
+      }, at_once=true)
     }
     trouble(s, fn() { if m.settings_failed("model:router") || m.settings_failed("model:task") { comma_app::msg("phone_couldnt_change_the_model") } else { "" } })
     let _ = mobile_ui::SectionHeader(s, title=said("settings_providers_profiles"))

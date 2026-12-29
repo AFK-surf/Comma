@@ -1,0 +1,1119 @@
+// SP-5a Part 1 tests:
+// - Single authoritative `<data_dir>/station.db` v12 (`station_store`) + zero `station_tasks.db`
+// - 9 `task.*` wire contracts + `hello_payload`
+// - Cross-platform real OS `LocalAdminServer` transport round-trip (UDS / Windows Named Pipe)
+// - Astra R3 P2 regression test (`mark_started()` after starting-phase retry + manual B)
+// - All 12 Fable R1 adversarial probes (`adv-01`..`adv-11` + two-process dispatcher) adapted to v12
+
+import "base_codec"
+import "fs"
+import "os"
+import "proc"
+import "sql_db"
+import "station_store"
+
+fn sp5a_spawn_role(w : World, role : String, dir : String) -> proc::Child {
+  let self_exe = match os::current_exe(w) {
+    Ok(p) => p
+    Err(e) => panic("current_exe: " + e.message)
+  }
+  let _ = os::env_set(w, "STC_TWO_PROC_ROLE", role)
+  let _ = os::env_set(w, "STC_TWO_PROC_DIR", dir)
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    clear_env: false,
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::Null,
+    stderr: proc::Stdio::Null,
+  }
+  let res = proc::start(w, [self_exe, "0"], opts)
+  let _ = os::env_unset(w, "STC_TWO_PROC_ROLE")
+  let _ = os::env_unset(w, "STC_TWO_PROC_DIR")
+  match res {
+    Ok(c) => c
+    Err(e) => panic("spawn " + role + ": " + e.message)
+  }
+}
+
+fn sp5a_wait_child(w : World, c : proc::Child) -> Option[Bool] {
+  let out = match proc::child_wait_timeout(w, c, 15000) {
+    Ok(Some(st)) => Some(st.success())
+    _ => None
+  }
+  proc::child_close(w, c)
+  out
+}
+
+fn sp5a_say(task : String, text : String, key : String, auto_run : Bool) -> base_codec::Json {
+  base_codec::json_obj([
+    ("task", base_codec::json_str(task)),
+    ("text", base_codec::json_str(text)),
+    ("key", base_codec::json_str(key)),
+    ("auto_run", base_codec::json_bool(auto_run)),
+  ])
+}
+
+fn sp5a_open(w : World, dir : String, ex : TurnExecutor) -> TaskEngine {
+  match TaskEngine::open(w, dir, fixed_clock, ex) {
+    Ok(v) => v
+    Err(x) => panic("sp5a open: " + x)
+  }
+}
+
+fn sp5a_admin_call(la : LocalAdmin, method : String, target : String, body : String) -> LocalAdminResponse {
+  la.handle(LocalAdminRequest::{
+    method,
+    target,
+    headers: [("Authorization", "Bearer tok")],
+    body,
+  })
+}
+
+fn sp5a_str_contains(haystack : String, needle : String) -> Bool {
+  haystack.contains(needle)
+}
+
+// ── 1. Single authoritative station.db v12 (zero station_tasks.db) ───────────
+
+test "sp5a: single authoritative station.db v12, no station_tasks.db, readable by station_store" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = sp5a_open(w, dir, noop_turn_executor())
+  let inv = must_ok_json(
+    e.dispatch("salix", "task.invite", parse_j("{\"start\":{},\"task\":\"T-v12\",\"title\":\"Single DB\"}")),
+    "invite",
+  )
+  let sk = match jget_str(inv, "session") {
+    Some(s) => s
+    None => panic("missing session")
+  }
+  let _ = must_ok_json(
+    e.dispatch("salix", "task.say", sp5a_say("T-v12", "hello v12", "k-v12", false)),
+    "say",
+  )
+  // Check PRAGMA user_version == 12
+  let mut ver = -1L
+  let _ = e.db().db().each_row_args("PRAGMA user_version", [], fn(cur : sql_db::RowCursor) {
+    ver = cur.raw_i64(0)
+  })
+  check(ver == 12L, "PRAGMA user_version must stay 12")
+  let _ = e.close()
+
+  // Verify station.db exists and station_tasks.db does NOT exist.
+  check(fs::read_file(w, path_join(dir, "station.db")) is Ok(_), "station.db must exist")
+  check(fs::read_file(w, path_join(dir, "station_tasks.db")) is Err(_), "station_tasks.db must not be created")
+
+  // Verify station_store::Store::open reads the exact same station.db v12 cleanly.
+  let st = match station_store::Store::open(w, path_join(dir, "station.db"), None, fixed_clock) {
+    Ok(s) => s
+    Err(err) => panic("station_store open failed: " + err.message)
+  }
+  check(st.get_session(sk) is Ok(Some(_)), "station_store sees session written by TaskEngine")
+  let _ = st.close(w)
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 2. task.* wire contracts + hello_payload ─────────────────────────────────
+
+test "sp5a: task.* wire contracts and hello_payload" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = sp5a_open(w, dir, noop_turn_executor())
+
+  // task.invite validation: empty task -> "task is required"
+  match e.dispatch("salix", "task.invite", parse_j("{}")) {
+    Err(err) => check(sp5a_str_contains(err.message, "task is required"), "invite missing task error")
+    Ok(_) => panic("invite without task must fail")
+  }
+  check(e.dispatch("salix", "task.invite", parse_j("{\"task\":\"no-start\"}")) is Err(_), "reject missing start")
+  // task.invite validation: join:true without primary -> "no_active_primary"
+  match e.dispatch("salix", "task.invite", parse_j("{\"start\":{},\"task\":\"T-join\",\"join\":true}")) {
+    Err(err) => check(sp5a_str_contains(err.message, "no_active_primary"), "join without primary error")
+    Ok(_) => panic("join without primary must fail")
+  }
+  // task.invite success -> { session, slot, thread }
+  let inv = must_ok_json(
+    e.dispatch("salix", "task.invite", parse_j("{\"start\":{},\"task\":\"T-wire\",\"title\":\"Wire Test\"}")),
+    "invite lead",
+  )
+  check(jget_str(inv, "slot") == Some("lead"), "default slot is lead")
+  check(jget_str(inv, "session") is Some(_), "session returned")
+  check(jget_str(inv, "thread") is Some(_), "thread returned")
+  // secondary join:true succeeds once primary exists
+  let inv2 = must_ok_json(
+    e.dispatch("salix", "task.invite", parse_j("{\"start\":{},\"task\":\"T-wire\",\"slot\":\"helper\",\"join\":true,\"claim_token\":\"proof\",\"invite_id\":\"invite-1\"}")),
+    "invite helper join",
+  )
+  check(jget_str(inv2, "slot") == Some("helper"), "helper slot returned")
+
+  // task.put unknown task -> { unknown: true, gone: true }
+  let put_unk = must_ok_json(
+    e.dispatch("salix", "task.put", parse_j("{\"task\":\"T-missing\",\"through\":1,\"messages\":[]}")),
+    "put unknown",
+  )
+  check(jget_bool(put_unk, "unknown") == Some(true), "unknown task has unknown=true")
+  check(jget_bool(put_unk, "gone") == Some(true), "unknown task has gone=true")
+
+  // task.put with object author + answered watermark skipping seq <= answered from pending queue
+  let put_ok = must_ok_json(
+    e.dispatch(
+      "salix",
+      "task.put",
+      parse_j(
+        "{\"task\":\"T-wire\",\"through\":2,\"answered\":1,\"confirmed_claims\":[{\"slot\":\"helper\",\"session\":\"sess:salix:T-wire:helper\",\"claim_token\":\"proof\"}],\"messages\":[{\"seq\":1,\"text\":\"old-answered\",\"author\":{\"kind\":\"human\",\"id\":\"u1\",\"email\":\"lin@example.com\"}},{\"seq\":2,\"text\":\"fresh-msg\",\"author\":{\"kind\":\"human\",\"id\":\"u1\"}}]}",
+      ),
+    ),
+    "put object author",
+  )
+  check(jget_int64(put_ok, "through") == Some(2L), "put through == 2")
+  check(jget_arr(put_ok, "present_slots") is Some(_), "present_slots is array")
+  let claims = jget_arr(put_ok, "confirmed_claims").unwrap_or([])
+  check(claims.length() == 1 && jget_str(claims[0], "claim_token") == Some("proof"), "commit exact claim")
+  let rollback = must_ok_json(
+    e.dispatch("salix", "task.leave", parse_j("{\"task\":\"T-wire\",\"slot\":\"helper\",\"session\":\"sess:salix:T-wire:helper\",\"claim_token\":\"proof\"}")),
+    "rollback committed claim",
+  )
+  check(jget_bool(rollback, "kept") == Some(true) && jget_bool(rollback, "removed") == Some(false), "retain committed helper")
+  let files = parse_j("{\"task\":\"T-wire\",\"through\":4,\"messages\":[{\"seq\":3,\"text\":\"partial\"},{\"seq\":4,\"text\":\"file\",\"files\":[{\"name\":\"note.txt\"}]}]}")
+  check(e.dispatch("salix", "task.put", files) is Err(_), "reject the page when file size and index are missing")
+  // seq=1 was persisted in entries, but only seq=2 queued for lead
+  check(pending_texts(e, "sess:salix:T-wire:lead") == "[\"fresh-msg\"]", "seq <= answered skipped from queue")
+
+  // task.status returns slots as JSON array
+  let st = must_ok_json(
+    e.dispatch("salix", "task.status", parse_j("{\"task\":\"T-wire\",\"all\":true}")),
+    "status",
+  )
+  match jget_arr(st, "slots") {
+    Some(arr) => check(arr.length() == 2, "status slots has 2 entries")
+    None => panic("status.slots must be JSON array")
+  }
+  // task.status unknown -> state=gone, pending=0, slots=[]
+  let st_unk = must_ok_json(
+    e.dispatch("salix", "task.status", parse_j("{\"task\":\"T-missing\"}")),
+    "status unknown",
+  )
+  check(jget_str(st_unk, "state") == Some("gone"), "unknown status is gone")
+  check(jget_int64(st_unk, "pending") == Some(0L), "unknown pending == 0")
+
+  // task.history -> { start, total, entries, usage }
+  let hist = must_ok_json(
+    e.dispatch("salix", "task.history", parse_j("{\"task\":\"T-wire\"}")),
+    "history",
+  )
+  check(jget_int64(hist, "start") == Some(0L), "history start == 0")
+  check(jget_int64(hist, "total") == Some(0L), "no execution history before first turn")
+  match jget_arr(hist, "entries") {
+    Some(arr) => check(arr.length() == 0, "no execution entries")
+    None => panic("history entries missing")
+  }
+
+  let native = e.db().db()
+  check(native.exec("INSERT INTO turns(id,session_key,kind,started_at,detail) VALUES ('t','sess:salix:T-wire:helper','turn',1000,'helper ran'); INSERT INTO usage(id,at,session,runtime,input,cache_read,cache_write,cache_write_long,output) VALUES('u',1000,'sess:salix:T-wire:helper','codex',20,3,0,0,5)") is Ok(_), "native helper turn")
+  let helper_history = must_ok_json(e.dispatch("salix","task.history",parse_j("{\"task\":\"T-wire\",\"slot\":\"helper\"}")), "helper history")
+  check(jget_int64(helper_history,"total") == Some(1L) && base_codec::json_stringify(helper_history).contains("helper ran"), "selected turn")
+  check(jget_int64(base_codec::json_get(helper_history,"usage").unwrap_or(base_codec::json_null()),"outputTokens") == Some(5L), "session usage")
+  let primary = must_ok_json(e.dispatch("salix","task.history",parse_j("{\"task\":\"T-wire\"}")), "primary history")
+  check(jget_int64(primary,"total") == Some(0L), "primary cannot see helper history")
+  // task.read & task.say on unknown task -> error containing "no Task"
+  match e.dispatch("salix", "task.read", parse_j("{\"task\":\"T-missing\"}")) {
+    Err(err) => check(sp5a_str_contains(err.message, "no Task"), "task.read unknown error")
+    Ok(_) => panic("task.read unknown must fail")
+  }
+  match e.dispatch("salix", "task.say", sp5a_say("T-missing", "hi", "k1", false)) {
+    Err(err) => check(sp5a_str_contains(err.message, "no Task"), "task.say unknown error")
+    Ok(_) => panic("task.say unknown must fail")
+  }
+  // task.say idempotency via task_posts
+  let say1 = must_ok_json(
+    e.dispatch("salix", "task.say", sp5a_say("T-wire", "reply-once", "k-dup", false)),
+    "say1",
+  )
+  let say2 = must_ok_json(
+    e.dispatch("salix", "task.say", sp5a_say("T-wire", "reply-once", "k-dup", false)),
+    "say2",
+  )
+  check(jget_int64(say1, "seq") == jget_int64(say2, "seq"), "task.say dedup returns same seq")
+
+  check(
+    e.dispatch("salix", "task.login_answer", parse_j("{\"login\":\"nope\"}")) is Err(_),
+    "task.login_answer not stubbed",
+  )
+
+  // hello_payload includes active task with fetched watermark
+  let hello = match e.hello_payload("salix") {
+    Ok(j) => j
+    Err(err) => panic("hello_payload: " + err.message)
+  }
+  match jget_arr(hello, "tasks") {
+    Some(arr) => {
+      check(arr.length() == 1, "hello_payload has 1 active task")
+      check(jget_str(arr[0], "task") == Some("T-wire"), "hello_payload task id")
+      check(jget_int64(arr[0], "fetched") == Some(2L), "hello_payload fetched watermark == 2")
+    }
+    None => panic("hello_payload.tasks missing")
+  }
+
+  // task.leave validation + transition to gone
+  match e.dispatch("salix", "task.leave", parse_j("{}")) {
+    Err(err) => check(sp5a_str_contains(err.message, "task is required"), "leave missing task error")
+    Ok(_) => panic("leave without task must fail")
+  }
+  let _ = must_ok_json(
+    e.dispatch("salix", "task.leave", parse_j("{\"task\":\"T-wire\"}")),
+    "leave",
+  )
+  let st_gone = must_ok_json(
+    e.dispatch("salix", "task.status", parse_j("{\"task\":\"T-wire\"}")),
+    "status after leave",
+  )
+  check(jget_str(st_gone, "state") == Some("gone"), "status after leave is gone")
+  let put_gone = must_ok_json(
+    e.dispatch("salix", "task.put", parse_j("{\"task\":\"T-wire\",\"through\":3,\"messages\":[]}")),
+    "put after leave",
+  )
+  check(jget_bool(put_gone, "gone") == Some(true), "put after leave returns gone=true")
+
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "sp5a: Node->Pion->Node->Pion single station.db interop (seqTs + no shadow replay)" (w : World) {
+  let dir = make_tmp_dir(w)
+  let db_path = path_join(dir, "station.db")
+  let sk = "sess:salix:T-interop:lead"
+
+  // 1. Pure native Node v12 writes via station_store::Store::open (ZERO pion_turn_* rows).
+  let st1 = match station_store::Store::open(w, db_path, None, fixed_clock) {
+    Ok(s) => s
+    Err(err) => panic("store open 1: " + err.message)
+  }
+  let d1 = st1.db()
+  check(
+    d1.exec(
+      "INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at) VALUES (1, 'task', 'salix', 'T-interop', 'Interop Task', 'u1', 1000);",
+    ) is Ok(_),
+    "insert native thread",
+  )
+  check(
+    d1.exec(
+      "INSERT INTO tasks_elsewhere (thread, station, task, fetched, answered) VALUES (1, 'salix', 'T-interop', 9, 0);",
+    ) is Ok(_),
+    "insert native tasks_elsewhere",
+  )
+  check(
+    d1.exec(
+      "INSERT INTO sessions (key, connect, scope, title, created_by, runtime, profile, profile_pinned, model, effort, workspace, cwd, runtime_session_id, token, running, created_at, last_active_at, told_notes) VALUES ('sess:salix:T-interop:lead', 'salix', 'thread', 'Interop Task', 'u1', 'codex', 'default', 0, 'default', NULL, '', NULL, NULL, 'tok:interop', 0, 1000, 1000, 1);",
+    ) is Ok(_),
+    "insert native session",
+  )
+  check(
+    d1.exec(
+      "INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, 'sess:salix:T-interop:lead', 'salix', 1000);",
+    ) is Ok(_),
+    "insert native thread_sessions",
+  )
+  check(
+    d1.exec(
+      "INSERT INTO task_session_slots (thread, slot, session, is_primary, answered, claim_token, claim_shared, claim_committed, invite_id) VALUES (1, 'lead', 'sess:salix:T-interop:lead', 1, 0, NULL, 0, 1, NULL);",
+    ) is Ok(_),
+    "insert native task_session_slots",
+  )
+  check(
+    d1.exec(
+      "INSERT INTO entries (thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, options, card, at, agent_identity, milestones, deliver_to_slots, visible_to_slots) VALUES (1, 1, 'message', NULL, '9.000000', 'person', 'u1', 'from-node-9', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1000, NULL, NULL, NULL, NULL);",
+    ) is Ok(_),
+    "insert native entry seq=9",
+  )
+  check(
+    d1.exec(
+      "INSERT INTO deliveries (thread, n, session, delivered_at) VALUES (1, 1, 'sess:salix:T-interop:lead', NULL);",
+    ) is Ok(_),
+    "insert native delivery seq=9",
+  )
+  let _ = st1.close(w)
+
+  // 2. Pion opens the Node-populated DB (still zero pion_turn_* rows for this session).
+  let e1 = sp5a_open(w, dir, noop_turn_executor())
+  let status1 = must_ok_json(
+    e1.dispatch("salix", "task.status", parse_j("{\"task\":\"T-interop\"}")),
+    "status sees Node slot",
+  )
+  check(jget_str(status1, "state") == Some("idle"), "Node slot state is idle (not gone)")
+  check(jget_int64(status1, "pending") == Some(1L), "Node slot pending == 1")
+
+  // Real Salix task.put omits `auto_run` and `ts`; also passes `answered: 1` which must NOT clear seq=9!
+  let put10 = must_ok_json(
+    e1.dispatch(
+      "salix",
+      "task.put",
+      parse_j("{\"task\":\"T-interop\",\"through\":10,\"answered\":1,\"messages\":[{\"seq\":9,\"text\":\"from-node-9\"},{\"seq\":10,\"text\":\"from-salix-10\"}]}"),
+    ),
+    "Salix task.put seq=10 without auto_run/ts",
+  )
+  check(jget_int64(put10, "through") == Some(10L), "through advanced to 10")
+  // Verify entries.ts for seq=10 is exact Node seqTs format "10.000000"
+  let mut ts10 = ""
+  let _ = e1.db().db().each_row_args(
+    "SELECT IFNULL(ts, '') FROM entries WHERE thread = 1 AND text = 'from-salix-10'",
+    [],
+    fn(cur : sql_db::RowCursor) {
+      ts10 = cur.str(0)
+    },
+  )
+  check(ts10 == "10.000000", "entries.ts matches Node seqTs '10.000000'")
+
+  // Verify sessions_pending_auto_run includes the Node+Salix session
+  let auto_list1 = match e1.sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(err) => panic("sessions_pending_auto_run: " + err.message)
+  }
+  check(auto_list1.length() == 1 && auto_list1[0].2 == sk, "sessions_pending_auto_run includes Node+Salix session")
+
+  // Verify begin_turn(require_auto_run=true) claims BOTH seq=9 (not wiped by answered=1!) and seq=10
+  let begun = match e1.hub().begin_turn(sk, require_auto_run=true) {
+    Ok(Some(b)) => b
+    Ok(None) => panic("expected begin_turn to claim Node+Salix messages")
+    Err(err) => panic("begin_turn err: " + err)
+  }
+  check(begun.req.messages.length() == 2, "claimed both seq=9 and seq=10")
+  check(begun.req.messages[0].text == "from-node-9" && begun.req.messages[0].host_seq == Some(9L), "first msg is Node seq=9")
+  check(begun.req.messages[1].text == "from-salix-10" && begun.req.messages[1].host_seq == Some(10L), "second msg is Salix seq=10")
+
+  // Simulate unstarted exit (CannotStart) so pion_turn_delivery_meta rows remain in DB, then close Pion.
+  check(
+    e1.hub().finish_turn(sk, begun.req.generation, begun.turn_token, TurnExecOutcome::CannotStart("handover to node")) is Ok(true),
+    "finish_turn CannotStart",
+  )
+  let _ = e1.close()
+
+  // 3. Simulate Node fallback processing and answering all deliveries (deliberately leaving pion_turn_* untouched!).
+  let st2 = match station_store::Store::open(w, db_path, None, fixed_clock) {
+    Ok(s) => s
+    Err(err) => panic("store open 2: " + err.message)
+  }
+  let d2 = st2.db()
+  check(d2.exec("UPDATE deliveries SET delivered_at = 2000 WHERE session = 'sess:salix:T-interop:lead';") is Ok(_), "Node marks deliveries done")
+  check(d2.exec("UPDATE task_session_slots SET answered = 10 WHERE thread = 1 AND slot = 'lead';") is Ok(_), "Node advances slot answered")
+  check(d2.exec("UPDATE tasks_elsewhere SET answered = 10 WHERE thread = 1;") is Ok(_), "Node advances task answered")
+  let _ = st2.close(w)
+
+  // 4. Reopen Pion: must see ZERO pending, EMPTY sessions_pending_auto_run, and NothingPending on begin_turn!
+  let e2 = sp5a_open(w, dir, noop_turn_executor())
+  let auto_list2 = match e2.sessions_pending_auto_run() {
+    Ok(xs) => xs
+    Err(err) => panic("sessions_pending_auto_run after Node fallback: " + err.message)
+  }
+  check(auto_list2.length() == 0, "no shadow auto-run after Node answered")
+  let status2 = must_ok_json(
+    e2.dispatch("salix", "task.status", parse_j("{\"task\":\"T-interop\"}")),
+    "status after Node fallback",
+  )
+  check(jget_int64(status2, "pending") == Some(0L), "pending == 0 after Node fallback")
+  match e2.hub().begin_turn(sk) {
+    Ok(None) => ()
+    Ok(Some(_)) => panic("shadow replay detected after Node fallback!")
+    Err(err) => panic("unexpected begin_turn err: " + err)
+  }
+  let _ = e2.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 3. Cross-platform real OS LocalAdminServer transport round-trip ──────────
+
+test "sp5a: LocalAdminServer real OS transport round-trip (200, 401, clean close)" (w : World) {
+  let dir = make_tmp_dir(w)
+  let srv_child = sp5a_spawn_role(w, "local_admin_server", dir)
+  check(wait_for_file(w, path_join(dir, "la-ready"), 200), "local_admin_server bound and ready")
+
+  let addr = match fs::read_file(w, local_admin_address_path(dir)) {
+    Ok(b) => b.to_string().trim()
+    Err(e) => panic("read local-admin.address: " + e.message)
+  }
+  let tok = match fs::read_file(w, local_admin_token_path(dir)) {
+    Ok(b) => b.to_string().trim()
+    Err(e) => panic("read local-admin.token: " + e.message)
+  }
+  check(tok.to_bytes().length() == 64, "token is 64 hex chars")
+
+  // 1. Valid Bearer token -> 200 OK JSON
+  let req_ok = "GET /local/accounts HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok + "\r\nContent-Length: 0\r\n\r\n"
+  let resp_ok = match local_admin_client_exchange(addr, req_ok) {
+    Ok(s) => s
+    Err(e) => panic("valid request failed: " + e)
+  }
+  check(sp5a_str_contains(resp_ok, "HTTP/1.1 200"), "valid token returns 200 OK")
+  check(sp5a_str_contains(resp_ok, "\"workspaces\""), "200 response contains JSON workspaces")
+
+  // 2. Wrong Bearer token -> 401 Unauthorized
+  let req_bad = "GET /local/accounts HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrongtoken\r\nContent-Length: 0\r\n\r\n"
+  let resp_bad = match local_admin_client_exchange(addr, req_bad) {
+    Ok(s) => s
+    Err(e) => panic("wrong token request failed: " + e)
+  }
+  check(sp5a_str_contains(resp_bad, "HTTP/1.1 401"), "wrong token returns 401 Unauthorized")
+
+  // 3. Missing Authorization header -> 401 Unauthorized
+  let req_noauth = "GET /local/accounts HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+  let resp_noauth = match local_admin_client_exchange(addr, req_noauth) {
+    Ok(s) => s
+    Err(e) => panic("missing token request failed: " + e)
+  }
+  check(sp5a_str_contains(resp_noauth, "HTTP/1.1 401"), "missing token returns 401 Unauthorized")
+
+  // 4. Invalid Content-Length (negative / non-numeric) -> 400 Bad Request
+  let req_neg_cl = "POST /local/accounts HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok + "\r\nContent-Length: -5\r\n\r\n"
+  let resp_neg_cl = match local_admin_client_exchange(addr, req_neg_cl) {
+    Ok(s) => s
+    Err(e) => panic("neg Content-Length request failed: " + e)
+  }
+  check(sp5a_str_contains(resp_neg_cl, "HTTP/1.1 400"), "negative Content-Length returns 400")
+
+  let req_bad_cl = "POST /local/accounts HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + tok + "\r\nContent-Length: 12abc\r\n\r\n"
+  let resp_bad_cl = match local_admin_client_exchange(addr, req_bad_cl) {
+    Ok(s) => s
+    Err(e) => panic("non-numeric Content-Length request failed: " + e)
+  }
+  check(sp5a_str_contains(resp_bad_cl, "HTTP/1.1 400"), "non-numeric Content-Length returns 400")
+
+  // 5. Signal server to close and verify clean socket/address release
+  check(fs::write_file(w, path_join(dir, "la-stop"), "1".to_bytes()) is Ok(_), "write la-stop")
+  check(sp5a_wait_child(w, srv_child) == Some(true), "server exited cleanly")
+  check(wait_for_file(w, path_join(dir, "la-closed"), 50), "server finished close")
+  check(fs::read_file(w, local_admin_address_path(dir)) is Err(_), "address file removed on close")
+  check(local_admin_client_exchange(addr, req_ok) is Err(_), "connect fails after close")
+  let _ = fs::remove_all(w, dir)
+}
+
+fn sp5a_bind_listener(w : World, dir : String, token : String) -> LocalAdminServer {
+  let admin = match LocalAdmin::new(token, fixed_clock, []) {
+    Ok(a) => a
+    Err(e) => panic("admin: " + e)
+  }
+  match LocalAdminServer::bind(w, dir, admin) {
+    Ok(v) => v
+    Err(e) => panic("bind: " + e)
+  }
+}
+
+fn sp5a_check_listener(w : World, srv : LocalAdminServer, token : String) -> Unit {
+  let addr = srv.address()
+  let req = "GET /local/accounts HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + token + "\r\nContent-Length: 0\r\n\r\n"
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let response = match local_admin_client_exchange(addr, req) {
+        Ok(r) => r
+        Err(e) => panic("request: " + e)
+      }
+      check(sp5a_str_contains(response, "HTTP/1.1 200"), "active listener accepts its token")
+    })
+    check(srv.serve_one(5000) is Ok(true), "active listener served request")
+  })
+}
+
+test "sp5a: POSIX LocalAdminServer handoff preserves the successor socket and address" (w : World) {
+  if is_win() {
+    return
+  }
+  let dir = make_tmp_dir(w)
+  check_admin_handoff(w, dir)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "sp5a: long POSIX data directory publishes a stable short socket across handoff" (w : World) {
+  if is_win() { return }
+  let root = make_tmp_dir(w)
+  let mut dir = root
+  while dir.to_bytes().length() <= 110 {
+    dir = path_join(dir, "long-admin-directory")
+  }
+  check(local_admin_socket_path(dir).starts_with("/tmp/comma-la-"), "short address")
+  check_admin_handoff(w, dir)
+  let _ = fs::remove_all(w, root)
+}
+
+fn check_admin_handoff(w : World, dir : String) -> Unit {
+  let first = sp5a_bind_listener(w, dir, "first")
+  sp5a_check_listener(w, first, "first")
+  let second = sp5a_bind_listener(w, dir, "second")
+  sp5a_check_listener(w, second, "second")
+  first.stop()
+  first.close(w)
+  check(fs::lstat(w, local_admin_socket_path(dir)) is Ok(_), "successor socket remains")
+  let published = match fs::read_file(w, local_admin_address_path(dir)) {
+    Ok(b) => b.to_string().trim().to_string()
+    Err(e) => panic(e.message)
+  }
+  check(published == second.address() && published == first.address(), "published address remains stable")
+  sp5a_check_listener(w, second, "second")
+  second.stop()
+  second.close(w)
+  check(fs::lstat(w, local_admin_socket_path(dir)) is Err(_), "owner removed socket")
+  check(fs::lstat(w, local_admin_address_path(dir)) is Err(_), "owner removed address")
+}
+
+test "sp5a: LocalAdminServer multithreaded stop -> join -> close while serve_one is blocked" (w : World) {
+  let dir = make_tmp_dir(w)
+  let tok = match ensure_local_admin_token(w, dir, None) {
+    Ok(t) => t
+    Err(e) => panic("token: " + e)
+  }
+  let stopper_ch : Channel[LocalAdminStopHandle] = Channel::new(1)
+  let res_ch : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let admin = match LocalAdmin::new(tok, fixed_clock, []) {
+        Ok(a) => a
+        Err(e) => panic("admin: " + e)
+      }
+      let srv = match LocalAdminServer::bind(w, dir, admin) {
+        Ok(v) => v
+        Err(e) => panic("bind: " + e)
+      }
+      stopper_ch.send(srv.stop_handle())
+      let handled = match srv.serve_one(10000) {
+        Ok(h) => h
+        Err(e) => panic("serve_one error: " + e)
+      }
+      srv.close(w)
+      check(srv.is_closed(), "server marked closed after wake + close")
+      let _ = admin.close()
+      res_ch.send(handled)
+    })
+    let stopper = match stopper_ch.recv() {
+      Some(st) => st
+      None => panic("missing stop handle")
+    }
+    let _ = os::wait_terminated(w, 100)
+    stopper.stop()
+  })
+  check(res_ch.recv() == Some(false), "blocked serve_one woke cleanly on stop() with Ok(false)")
+  check(fs::read_file(w, local_admin_address_path(dir)) is Err(_), "address file removed after close")
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 4. Astra R3 P2 regression: starting-phase retry + manual B before mark_started ──
+
+test "sp5a: Astra R3 P2 - starting-phase retry A and manual B before mark_started does not auto-run B" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran : Array[String] = []
+  let drv = TurnExecutor::{
+    run: fn(req : TurnRequest, sink : TurnSink) -> TurnExecOutcome {
+      // Turn is still in `starting` phase (mark_started has NOT been called yet!).
+      // Second handle retries task.say(A, auto_run=true) and enqueues manual B (auto_run=false).
+      let b = sp5a_open(w, dir, noop_turn_executor())
+      let _ = must_ok_json(
+        b.dispatch("salix", "task.say", sp5a_say("T-r3-p2", "A", "ka", true)),
+        "second handle retry A while starting",
+      )
+      let _ = must_ok_json(
+        b.dispatch("salix", "task.say", sp5a_say("T-r3-p2", "B", "kb", false)),
+        "second handle enqueue manual B while starting",
+      )
+      let _ = b.close()
+      // NOW mark_started() happens AFTER the retry & manual B enqueue.
+      check((sink.mark_started)() is Ok(_), "mark_started succeeds")
+      for m in req.messages {
+        ran.push(m.text)
+      }
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let a = sp5a_open(w, dir, drv)
+  let sk = match a.open_task("salix", "T-r3-p2") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(
+    a.dispatch("salix", "task.say", sp5a_say("T-r3-p2", "A", "ka", true)),
+    "say A auto_run=true",
+  )
+  // Only A must have executed; manual B must stay pending without auto-activation!
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"A\"]", "only A executed; B not auto-run")
+  check(pending_texts(a, sk) == "[\"B\"]", "manual B remains pending")
+  check(a.hub().should_auto_continue(sk) is Ok(false), "B has no auto_run intent")
+  let _ = a.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+// ── 5. Fable R1 12 adversarial probes (adv-01 .. adv-11 + two-process roles) ──
+
+test "adv-01: auto_run intent preserved after turn dies in starting phase (handle close)" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran : Array[String] = []
+  let o = sp5a_open(w, dir, record_executor(ran))
+  let f = sp5a_open(w, dir, noop_turn_executor())
+  let sk = match o.open_task("salix", "T") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  check(o.recover_stale_turns() is Ok(0), "owner acquires lock")
+  let _ = must_ok_json(
+    f.dispatch("salix", "task.say", sp5a_say("T", "auto-input", "ka", true)),
+    "front.say auto_run=true",
+  )
+  check(ran.length() == 0, "not executed yet")
+  check(o.hub().begin_turn(sk) is Ok(Some(_)), "owner claims turn in starting phase")
+  let _ = o.close()
+  let _ = f.close()
+
+  let ran2 : Array[String] = []
+  let c = sp5a_open(w, dir, record_executor(ran2))
+  check(c.recover_stale_turns() is Ok(1), "restart recovers 1 starting turn")
+  check(c.hub().should_auto_continue(sk) is Ok(true), "auto_run intent preserved after starting crash")
+  let _ = must_ok_json(
+    c.dispatch("salix", "task.say", sp5a_say("T", "auto-input", "ka", true)),
+    "retry same key triggers execution",
+  )
+  check(base_codec::json_stringify(jstr_arr(ran2)) == "[\"auto-input\"]", "auto-input executed on retry")
+
+  let d = sp5a_open(w, dir, noop_turn_executor())
+  match d.recover_stale_turns() {
+    Err(err) => check(err.code == "owner_held", "second handle gets owner_held")
+    Ok(_) => panic("second handle must not recover while c holds owner")
+  }
+  let _ = d.close()
+
+  let _ = must_ok_json(
+    c.dispatch("salix", "task.say", sp5a_say("T", "new-input", "kb", true)),
+    "new say executes",
+  )
+  check(base_codec::json_stringify(jstr_arr(ran2)) == "[\"auto-input\",\"new-input\"]", "new-input executed")
+  let _ = c.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "adv-02: real two-process crash in starting phase preserves auto_run intent" (w : World) {
+  let dir = make_tmp_dir(w)
+  let child = sp5a_spawn_role(w, "adv_crash_starting", dir)
+  check(sp5a_wait_child(w, child) == Some(false), "crash_starting child exited non-zero")
+  check(wait_for_file(w, path_join(dir, "in-executor"), 10), "child reached executor")
+
+  let ran : Array[String] = []
+  let c = sp5a_open(w, dir, record_executor(ran))
+  let sk = "sess:salix:T:lead"
+  check(c.hub().status(sk).state == SessionState::Running, "standby open leaves crashed turn Running")
+  check(c.recover_stale_turns() is Ok(1), "recover_stale_turns recovers 1 crashed turn")
+  check(c.hub().should_auto_continue(sk) is Ok(true), "auto_run preserved after process crash")
+  let _ = must_ok_json(
+    c.dispatch("salix", "task.say", sp5a_say("T", "auto-input", "ka", true)),
+    "retry executes recovered input",
+  )
+  check(base_codec::json_stringify(jstr_arr(ran)) == "[\"auto-input\"]", "auto-input executed")
+  let _ = c.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "adv-03: say(auto_run) with failing finish_turn propagates error and allows cancel recovery" (w : World) {
+  let dir = make_tmp_dir(w)
+  let blocker : Array[Option[sql_db::Db]] = [None]
+  let runs = [0]
+  let driver = TurnExecutor::{
+    run: fn(_req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      runs[0] = runs[0] + 1
+      if runs[0] == 1 {
+        let bdb = match sql_db::Db::create_isolated(task_db_path(dir), wait_ms=0) {
+          Ok(d) => d
+          Err(e) => panic("open blocker: " + e.message)
+        }
+        let _ = bdb.exec("BEGIN IMMEDIATE")
+        blocker[0] = Some(bdb)
+      }
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let e = match TaskEngine::open(w, dir, fixed_clock, driver, busy_timeout_ms=0) {
+    Ok(v) => v
+    Err(x) => panic(x)
+  }
+  let sk = match e.open_task("salix", "T") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  // finish_turn hits SQLITE_BUSY -> say1 returns storage error rather than silently swallowing it
+  check(e.dispatch("salix", "task.say", sp5a_say("T", "m1", "k1", true)) is Err(_), "finish_turn busy surfaces Err")
+  match blocker[0] {
+    Some(bdb) => {
+      let _ = bdb.exec("ROLLBACK")
+      bdb.close()
+      blocker[0] = None
+    }
+    None => ()
+  }
+  check(runs[0] == 1, "executor ran once")
+  check(e.hub().status(sk).state == SessionState::Running, "session still Running until cancelled/recovered")
+  check(e.hub().cancel_turn(sk) is Ok(true), "cancel_turn releases stuck turn")
+  check(e.hub().status(sk).state == SessionState::Idle, "session returns to Idle after cancel")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "adv-04: task.put with stopped slot delivers only to active slots and marks all-stopped task gone" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = sp5a_open(w, dir, noop_turn_executor())
+  let lead = match e.open_task("salix", "T2", slot="lead") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let helper = match e.open_task("salix", "T2", slot="helper") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  check(e.hub().stop_session(helper) is Ok(true), "stop helper")
+  let put1 = "{\"task\":\"T2\",\"through\":1,\"messages\":[{\"seq\":1,\"text\":\"broadcast-1\"}]}"
+  let r1 = must_ok_json(e.dispatch("salix", "task.put", parse_j(put1)), "put broadcast seq1")
+  check(pending_texts(e, lead) == "[\"broadcast-1\"]", "lead received broadcast-1")
+  check(jget_arr(r1, "present_slots") is Some(_), "present_slots returned")
+  // Duplicate broadcast is idempotent
+  let _ = must_ok_json(e.dispatch("salix", "task.put", parse_j(put1)), "put broadcast seq1 again")
+  check(pending_texts(e, lead) == "[\"broadcast-1\"]", "no duplicate delivery to lead")
+  // Targeted deliver_to_slots=[lead] for same seq is also deduplicated
+  let put2 = "{\"task\":\"T2\",\"through\":1,\"messages\":[{\"seq\":1,\"text\":\"broadcast-1\",\"deliver_to_slots\":[\"lead\"]}]}"
+  let _ = must_ok_json(e.dispatch("salix", "task.put", parse_j(put2)), "put targeted seq1")
+  check(pending_texts(e, lead) == "[\"broadcast-1\"]", "targeted duplicate suppressed")
+  // Reopen helper slot succeeds
+  check(e.open_task("salix", "T2", slot="helper") is Ok(_), "reopen helper")
+
+  // Single-slot task stopped -> task.put returns gone=true, status returns state=gone
+  let solo = match e.open_task("salix", "T1") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  check(e.hub().stop_session(solo) is Ok(true), "stop solo")
+  let put3 = "{\"task\":\"T1\",\"through\":1,\"messages\":[{\"seq\":1,\"text\":\"only\"}]}"
+  let r3 = must_ok_json(e.dispatch("salix", "task.put", parse_j(put3)), "single-slot put")
+  check(jget_bool(r3, "gone") == Some(true), "all-stopped task.put returns gone=true")
+  let st3 = must_ok_json(e.dispatch("salix", "task.status", parse_j("{\"task\":\"T1\"}")), "single-slot status")
+  check(jget_str(st3, "state") == Some("gone"), "all-stopped task.status returns gone")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "adv-05: non-owner handle cancels and stops a live owner turn and fences late replies" (w : World) {
+  let dir = make_tmp_dir(w)
+  let step = [0]
+  let saw_cancelled = [false, false]
+  let late_reply_err = [false, false]
+  let driver = TurnExecutor::{
+    run: fn(req : TurnRequest, sink : TurnSink) -> TurnExecOutcome {
+      step[0] = step[0] + 1
+      let idx = step[0] - 1
+      let b = sp5a_open(w, dir, noop_turn_executor())
+      if step[0] == 1 {
+        check(b.recover_stale_turns() is Err(_), "standby recover_stale_turns rejected")
+        check(b.hub().cancel_turn(req.session_key) is Ok(true), "standby cancel_turn succeeds")
+      } else {
+        check(b.hub().stop_session(req.session_key) is Ok(true), "standby stop_session succeeds")
+      }
+      let _ = b.close()
+      saw_cancelled[idx] = (sink.is_cancelled)()
+      late_reply_err[idx] = (sink.post_reply)("late reply", None, []) is Err(_)
+      TurnExecOutcome::Completed(None)
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let a = sp5a_open(w, dir, driver)
+  let sk = match a.open_task("salix", "T") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(a.dispatch("salix", "task.say", sp5a_say("T", "m1", "k1", true)), "say1")
+  check(saw_cancelled[0], "turn1 sink.is_cancelled observed true")
+  check(late_reply_err[0], "turn1 late reply fenced")
+  check(a.hub().status(sk).state == SessionState::Idle, "turn1 idle after cancel")
+
+  let _ = must_ok_json(a.dispatch("salix", "task.say", sp5a_say("T", "m2", "k2", true)), "say2")
+  check(saw_cancelled[1], "turn2 sink.is_cancelled observed true")
+  check(late_reply_err[1], "turn2 late reply fenced")
+  check(a.hub().status(sk).state == SessionState::Stopped, "turn2 stopped")
+  let _ = a.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "adv-06: unstarted inputs on TimedOut and Failed before mark_started" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran : Array[String] = []
+  let e = sp5a_open(w, dir, record_executor(ran))
+  let sk = match e.open_task("salix", "T") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(e.dispatch("salix", "task.say", sp5a_say("T", "m1", "k1", false)), "say m1")
+  match e.drain_session_turn("T", sk, Some(0L)) {
+    Ok(Some(TurnExecOutcome::TimedOut)) => ()
+    _ => panic("expected TimedOut with timeout_ms=0")
+  }
+  check(ran.length() == 0, "executor did not run on timeout=0")
+  check(e.hub().status(sk).state == SessionState::Idle, "session idle after timeout")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+
+  let dir2 = make_tmp_dir(w)
+  let failing = TurnExecutor::{
+    run: fn(_req : TurnRequest, _sink : TurnSink) -> TurnExecOutcome {
+      TurnExecOutcome::Failed("spawn failed before start")
+    },
+    cancel: fn(_k : String, _g : Int64) -> Unit { () },
+  }
+  let e2 = sp5a_open(w, dir2, failing)
+  let sk2 = match e2.open_task("salix", "T") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let _ = must_ok_json(e2.dispatch("salix", "task.say", sp5a_say("T", "m2", "k2", false)), "say m2")
+  match e2.drain_session_turn("T", sk2, None) {
+    Ok(Some(TurnExecOutcome::Failed(_))) => ()
+    _ => panic("expected Failed outcome")
+  }
+  check(e2.hub().status(sk2).state == SessionState::Idle, "session idle after Failed")
+  let _ = e2.close()
+  let _ = fs::remove_all(w, dir2)
+}
+
+test "adv-07: LocalAdmin consent routes, scope isolation, expired confirmation pruning, close safety" (w : World) {
+  let dir = make_tmp_dir(w)
+  let now = [1000000L]
+  let clock = fn() -> Int64 { now[0] }
+  let db = match TaskDb::open(w, dir) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let la = match LocalAdmin::new("tok", clock, [], db=Some(db)) {
+    Ok(a) => a
+    Err(e) => panic(e)
+  }
+  let scope1 = "\"user_id\":\"u\",\"workspace_id\":\"w1\",\"device_id\":\"d1\""
+  check(
+    sp5a_admin_call(la, "PUT", "/local/proactive-cli/preferences", "{" + scope1 + ",\"runtime\":\"codex\",\"enabled\":true,\"revision\":0}").status == 200,
+    "enable codex rev0",
+  )
+  // Scope isolation: w2 must not see w1's enabled=true
+  let other_prefs = sp5a_admin_call(la, "GET", "/local/proactive-cli/preferences?user_id=u&workspace_id=w2&device_id=d1", "")
+  check(other_prefs.status == 200 && !sp5a_str_contains(other_prefs.body, "\"enabled\":true"), "other scope isolated")
+
+  let conf = fn(gen : String, target_dir : String, expires : Int64, remembered : Bool) -> String {
+    "{\"action_generation\":\"" + gen + "\",\"expires_at_ms\":" + expires.to_string() + ",\"remembered\":" + (if remembered { "true" } else { "false" }) +
+    ",\"binding\":{" + scope1 + ",\"runtime\":\"codex\",\"target_dir\":" + base_codec::json_stringify(base_codec::json_str(target_dir)) + "}}"
+  }
+  check(sp5a_admin_call(la, "POST", "/local/proactive-cli/confirmations", conf("g-a", dir, 1060000L, false)).status == 200, "conf g-a")
+  check(sp5a_admin_call(la, "POST", "/local/proactive-cli/confirmations", conf("g-b", dir, 1060000L, false)).status == 200, "conf g-b")
+  check(la.confirmation_count() == 2, "2 active confirmations")
+  check(db.db().exec("INSERT INTO proactive_local_cli_consumed(action_generation,peer,task,user_id,workspace_id,device_id,runtime,target_dir,consumed_at) VALUES('spent','peer','t','u','w1','d1','codex','tmp',1000)") is Ok(_), "native consumed record")
+  check(sp5a_admin_call(la,"POST","/local/proactive-cli/confirmations",conf("spent",dir,1060000L,false)).status == 409, "reject consumed generation")
+  // Advance clock by 1 hour: earlier confirmations expired and must be pruned on next POST
+  now[0] = 1000000L + 3600000L
+  check(sp5a_admin_call(la, "POST", "/local/proactive-cli/confirmations", conf("g-late", dir, now[0] + 60000L, false)).status == 200, "conf g-late")
+  check(la.confirmation_count() == 1, "expired confirmations pruned on POST")
+
+  // Unauthorized returns 401
+  check(
+    la.handle(LocalAdminRequest::{ method: "GET", target: "/local/accounts", headers: [("Authorization", "Bearer nope")], body: "" }).status == 401,
+    "unauthorized 401",
+  )
+  // Close with external db does NOT close external db
+  check(la.close() is Ok(_), "close external db admin")
+  check(sp5a_admin_call(la, "GET", "/local/proactive-cli/choice?user_id=u&workspace_id=w1&device_id=d1", "").status == 200, "external db still usable")
+  let _ = db.close()
+
+  // In-memory LocalAdmin double-close & handle-after-close safety
+  let mem = match LocalAdmin::new("tok", clock, []) {
+    Ok(a) => a
+    Err(e) => panic(e)
+  }
+  check(mem.close() is Ok(_), "mem close #1")
+  check(mem.close() is Ok(_), "mem close #2 idempotent")
+  let closed_status = sp5a_admin_call(mem, "GET", "/local/proactive-cli/choice?user_id=u&workspace_id=w1&device_id=d1", "").status
+  check(closed_status == 500 || closed_status == 503, "mem handle after close returns 5xx cleanly")
+  check(mem.confirmation_count() == 0, "mem confirmation_count after close == 0")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "adv-08: empty token file recovery and platform address formatting" (w : World) {
+  let dir = make_tmp_dir(w)
+  check(fs::write_file(w, local_admin_token_path(dir), "".to_bytes()) is Ok(_), "write empty token file")
+  let t1 = match ensure_local_admin_token(w, dir, None) {
+    Ok(s) => s
+    Err(e) => panic("recover empty token: " + e)
+  }
+  check(t1.to_bytes().length() == 64, "recovered token is 64 hex chars")
+  let t2 = match ensure_local_admin_token(w, dir, None) {
+    Ok(s) => s
+    Err(e) => panic("second token read: " + e)
+  }
+  check(t1 == t2, "second call returns same token")
+  check(local_admin_address("/data/x", "linux") == "/data/x/run/local-admin.sock", "linux unix socket address")
+  let win_addr = local_admin_address("C:\\Users\\lin\\AppData\\Local\\Comma", "windows")
+  check(sp5a_str_contains(win_addr, "\\\\.\\pipe\\comma-station-local-admin-"), "windows named pipe prefix")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "adv-09: shared session keys and ownership by first caller" (w : World) {
+  let dir = make_tmp_dir(w)
+  let ran_a : Array[String] = []
+  let a = sp5a_open(w, dir, record_executor(ran_a))
+  check(a.open_task("salix", "TK", slot="lead", session_key=Some("S")) is Ok("S"), "slot lead with key S")
+  check(a.open_task("salix", "TK", slot="s2", session_key=Some("S")) is Ok("S"), "slot s2 with key S")
+  let _ = must_ok_json(
+    a.dispatch("salix", "task.put", parse_j("{\"task\":\"TK\",\"through\":1,\"messages\":[{\"seq\":1,\"text\":\"once\"}]}")),
+    "put broadcast to TK",
+  )
+  check(pending_texts(a, "S") == "[\"once\"]", "shared session key S receives broadcast once")
+
+  let sk = match a.open_task("salix", "T") {
+    Ok(k) => k
+    Err(x) => panic(x.message)
+  }
+  let ran_b : Array[String] = []
+  let b = sp5a_open(w, dir, record_executor(ran_b))
+  check(b.recover_stale_turns() is Ok(0), "b becomes owner while a is idle")
+  let _ = must_ok_json(a.dispatch("salix", "task.say", sp5a_say("T", "from-a", "k1", true)), "a.say queues")
+  check(ran_a.length() == 0 && ran_b.length() == 0, "neither executed on non-owner say")
+  match a.drain_session_turn("T", sk, None) {
+    Err(err) => check(err.code == "owner_held", "a.drain rejected with owner_held")
+    Ok(_) => panic("a.drain must fail while b holds owner")
+  }
+  check(b.drain_session_turn("T", sk, None) is Ok(Some(_)), "b.drain executes")
+  check(base_codec::json_stringify(jstr_arr(ran_b)) == "[\"from-a\"]", "b executed from-a")
+  let _ = a.close()
+  let _ = b.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "adv-10: real two-process standby cancel fences owner late reply" (w : World) {
+  let dir = make_tmp_dir(w)
+  let owner = sp5a_spawn_role(w, "adv_hold_running", dir)
+  check(wait_for_file(w, path_join(dir, "ready"), 200), "owner reached running")
+  let standby = sp5a_spawn_role(w, "adv_standby_cancel", dir)
+  check(sp5a_wait_child(w, standby) == Some(true), "standby exited cleanly")
+  let standby_obs = match fs::read_file(w, path_join(dir, "standby-obs")) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("missing standby-obs: " + e.message)
+  }
+  check(standby_obs == "Ok(true)", "standby cancel returned Ok(true)")
+  check(fs::write_file(w, path_join(dir, "go-on"), "1".to_bytes()) is Ok(_), "write go-on")
+  check(sp5a_wait_child(w, owner) == Some(true), "owner exited cleanly")
+  let owner_obs = match fs::read_file(w, path_join(dir, "owner-obs")) {
+    Ok(b) => b.to_string()
+    Err(e) => panic("missing owner-obs: " + e.message)
+  }
+  check(sp5a_str_contains(owner_obs, "owner.post1=Ok(2)"), "owner first reply persisted")
+  check(sp5a_str_contains(owner_obs, "owner.is_cancelled_after=true"), "owner saw cancellation")
+  check(sp5a_str_contains(owner_obs, "owner.post2=Err"), "owner second reply fenced")
+
+  let c = sp5a_open(w, dir, noop_turn_executor())
+  let msgs = match c.read_all_messages("salix", "T") {
+    Ok(xs) => xs
+    Err(x) => panic(x)
+  }
+  check(msgs.length() == 2 && msgs[1].text == "owner-reply-1", "only owner-reply-1 persisted")
+  let _ = c.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "adv-11: TaskEngine double close and use after close are safe" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = sp5a_open(w, dir, noop_turn_executor())
+  let _ = e.open_task("salix", "T")
+  check(e.close() is Ok(_), "close #1 Ok")
+  check(e.close() is Ok(_), "close #2 idempotent Ok")
+  check(e.dispatch("salix", "task.status", parse_j("{\"task\":\"T\"}")) is Err(_), "status after close returns Err")
+  check(e.dispatch("salix", "task.say", sp5a_say("T", "x", "k", false)) is Err(_), "say after close returns Err")
+  check(e.hub().status("sess:salix:T:lead").state == SessionState::Gone, "hub.status after close returns Gone safely")
+  let _ = fs::remove_all(w, dir)
+}
+
+test "sp5a: committed claim survives rollback, repeated confirmation and reinvite" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = sp5a_open(w, dir, noop_turn_executor())
+  let _ = must_ok_json(e.dispatch("salix", "task.invite", parse_j("{\"task\":\"withsession\",\"start\":{\"requester\":\"u\",\"runtime\":\"codex\"}}")), "withsession-lead")
+  let _ = must_ok_json(e.dispatch("salix", "task.invite", parse_j("{\"task\":\"withsession\",\"start\":{\"requester\":\"u\",\"runtime\":\"codex\"},\"join\":true,\"slot\":\"helper\",\"claim_token\":\"k\"}")), "withsession-add-k")
+  let initial = must_ok_json(e.dispatch("salix", "task.put", parse_j("{\"task\":\"withsession\",\"through\":1,\"confirmed_claims\":[{\"slot\":\"helper\",\"session\":\"sess:salix:withsession:helper\",\"claim_token\":\"k\"}],\"messages\":[{\"seq\":1,\"text\":\"m1\",\"deliver_to_slots\":[\"helper\"]}]}")), "withsession-first")
+  let rollback = must_ok_json(e.dispatch("salix", "task.leave", parse_j("{\"task\":\"withsession\",\"slot\":\"helper\",\"session\":\"sess:salix:withsession:helper\",\"claim_token\":\"k\"}")), "withsession-leave")
+  check(jget_arr(initial, "confirmed_claims").unwrap_or([]).length() == 1, "claim confirmed")
+  check(jget_bool(rollback, "kept") == Some(true), "committed claim retained")
+  check(task_row_exists(e.db().db(), "SELECT 1 FROM task_revoked_claims LIMIT 1", []) is Ok(false), "no revoked claims")
+  let replayed = must_ok_json(e.dispatch("salix", "task.put", parse_j("{\"task\":\"withsession\",\"through\":1,\"confirmed_claims\":[{\"slot\":\"helper\",\"session\":\"sess:salix:withsession:helper\",\"claim_token\":\"k\"}],\"messages\":[]}")), "withsession-repeat")
+  let reinvited = must_ok_json(e.dispatch("salix", "task.invite", parse_j("{\"task\":\"withsession\",\"start\":{\"requester\":\"u\",\"runtime\":\"codex\"},\"join\":true,\"slot\":\"helper\",\"claim_token\":\"k\"}")), "withsession-retry")
+  check(jget_arr(replayed, "confirmed_claims").unwrap_or([]).length() == 1, "confirmation replayed")
+  check(jget_str(reinvited, "session") == Some("sess:salix:withsession:helper"), "same helper rejoined")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "sp5a: retired sender broadcast reaches committed lead while helper claim is pending" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = sp5a_open(w, dir, noop_turn_executor())
+  let _ = must_ok_json(e.dispatch("salix", "task.invite", parse_j("{\"task\":\"mixed\",\"start\":{\"requester\":\"u\",\"runtime\":\"codex\"}}")), "mixed-lead")
+  let _ = must_ok_json(e.dispatch("salix", "task.invite", parse_j("{\"task\":\"mixed\",\"start\":{\"requester\":\"u\",\"runtime\":\"codex\"},\"join\":true,\"slot\":\"helper\",\"claim_token\":\"pending\"}")), "mixed-add-pending")
+  let _ = must_ok_json(e.dispatch("salix", "task.put", parse_j("{\"task\":\"mixed\",\"through\":1,\"messages\":[{\"seq\":1,\"text\":\"m1\",\"author\":{\"kind\":\"agent\",\"id\":\"a\",\"session\":\"retired-secondary\"}}]}")), "broadcast")
+  let lead = must_ok_json(e.dispatch("salix", "task.status", parse_j("{\"task\":\"mixed\",\"slot\":\"lead\"}")), "mixed-lead-state")
+  let helper = must_ok_json(e.dispatch("salix", "task.status", parse_j("{\"task\":\"mixed\",\"slot\":\"helper\"}")), "mixed-helper-state")
+  check(jget_int64(lead, "pending") == Some(1L) && jget_int64(helper, "pending") == Some(0L), "only lead receives broadcast")
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "sp5a: plain reinvite keeps helper but rollback revokes its pending claim" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = sp5a_open(w, dir, noop_turn_executor())
+  let rpc = fn(method : String, body : String) -> base_codec::Json {
+    must_ok_json(e.dispatch("salix", method, parse_j(body)), method)
+  }
+  let _ = rpc("task.invite", "{\"task\":\"plain\",\"start\":{}}")
+  let invite = "{\"task\":\"plain\",\"start\":{},\"join\":true,\"slot\":\"helper\",\"claim_token\":\"A\"}"
+  let pending = rpc("task.invite", invite)
+  let plain = rpc("task.invite", "{\"task\":\"plain\",\"start\":{},\"join\":true,\"slot\":\"helper\"}")
+  check(jget_str(plain, "session") == jget_str(pending, "session"), "reuse helper")
+  let undo = rpc("task.leave", "{\"task\":\"plain\",\"slot\":\"helper\",\"claim_token\":\"A\"}")
+  check(jget_bool(undo, "kept") == Some(true), "keep helper")
+  check(task_row_exists(e.db().db(), "SELECT 1 FROM task_revoked_claims WHERE station='salix' AND task='plain' AND slot='helper' AND claim_token='A'", []) is Ok(true), "revoke pending token")
+  let removed = rpc("task.leave", "{\"task\":\"plain\",\"slot\":\"helper\"}")
+  check(jget_bool(removed, "removed") == Some(true), "remove retained helper")
+  match e.dispatch("salix", "task.invite", parse_j(invite)) {
+    Err(err) => check(err.code == "claim_revoked", "reject revoked token")
+    Ok(_) => panic("late invite recreated helper")
+  }
+  let _ = e.close()
+  let _ = fs::remove_all(w, dir)
+}
+
+test "sp5b answered watermarks clear only the targeted pending arrivals" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = sp5a_open(w, dir, noop_turn_executor())
+  let _ = must_ok_json(e.dispatch("salix","task.invite",parse_j("{\"start\":{},\"task\":\"T\"}")),"invite")
+  let page = parse_j("{\"task\":\"T\",\"messages\":[{\"seq\":1,\"text\":\"first\",\"files\":[{\"index\":0,\"name\":\"note\",\"size\":12}],\"deliver_to_slots\":[\"lead\",\"lead\"]}]}")
+  let _ = must_ok_json(e.dispatch("salix","task.put",page),"queue")
+  let _ = must_ok_json(e.dispatch("salix","task.put",parse_j("{\"task\":\"T\",\"messages\":[{\"seq\":2,\"text\":\"next\"}]}")),"queue later page")
+  let status = fn() -> Int64 {
+    let result = must_ok_json(e.dispatch("salix","task.status",parse_j("{\"task\":\"T\",\"slot\":\"lead\"}")),"status")
+    jget_int64(result,"pending").unwrap_or(-1L)
+  }
+  check(status()==2L,"count the slot once plus the wildcard")
+  let _ = must_ok_json(e.dispatch("salix","task.put",parse_j("{\"task\":\"T\",\"answered_by_slot\":{\"lead\":1}}")),"slot answer")
+  check(status()==1L,"wildcard still queued")
+  let _ = must_ok_json(e.dispatch("salix","task.put",parse_j("{\"task\":\"T\",\"answered\":2}")),"global answer")
+  check(status()==0L,"global answer clears the wildcard")
+  let _ = e.close()
+  let _ = fs::remove_all(w,dir)
+}
+
+test "sp5b replacement preserves secondary and rejects incompatible reuse" (w : World) {
+  let dir = make_tmp_dir(w)
+  let e = sp5a_open(w,dir,noop_turn_executor())
+  let invite = fn(raw : String) { e.dispatch("salix","task.invite",parse_j(raw)) }
+  let old = must_ok_json(invite("{\"task\":\"T\",\"start\":{\"runtime\":\"claude\",\"profile\":\"work\",\"effort\":\"high\",\"model\":\"m\"}}"),"lead")
+  let helper = "{\"task\":\"T\",\"slot\":\"helper\",\"join\":true,\"start\":{}}"
+  let other = must_ok_json(invite(helper),"join")
+  for field in ["runtime","model","profile","effort"] {
+    match invite("{\"task\":\"T\",\"start\":{\""+field+"\":\"different\"}}") {
+      Err(e) => check(e.code=="slot_config_conflict",field)
+      Ok(_) => panic("expected conflict")
+    }
+  }
+  check(invite("{\"task\":\"T\",\"slot\":\"helper\",\"replace\":true,\"start\":{}}") is Err(_),"role")
+  let fresh = must_ok_json(invite("{\"task\":\"T\",\"replace\":true,\"start\":{}}"),"replace")
+  check(jget_str(old,"session")!=jget_str(fresh,"session"),"fresh lead")
+  check(jget_str(other,"session")==jget_str(must_ok_json(invite(helper),"reuse"),"session"),"secondary survives")
+  let _ = e.close()
+  let _ = fs::remove_all(w,dir)
+}

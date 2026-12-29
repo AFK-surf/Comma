@@ -598,3 +598,138 @@ fn sv_core() -> (comma_core::FakeHost, comma_bridge::Bridge, comma_core::CoreSig
   })
   (host, b, sigs)
 }
+
+fn r8_desktop_seed_journal(team : Bool) -> String {
+  let (host, _, _) = sv_core()
+  host.now = 1791558900000L
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "r8 seed login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "r8 seed verify")
+  let both = "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"id\":\"ws_t\",\"group_id\":\"g_t\",\"name\":\"Acme\",\"kind\":\"team\",\"status\":\"ready\"}]}"
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, both), "r8 seed workspaces")
+  let key = "manual:r8:1"
+  let m4a_name = "Meeting 2026-10-09 14.30-15.15.m4a"
+  let m4a_path = "/drive/recording/2026-10-09/" + m4a_name
+  host.files.set(SV_WAV, 640044L)
+  host.files.set(m4a_path, 500000L)
+  host.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Enter(key, "", 0, false)))
+  let old_occ = host.core.meeting_occurrence(key)
+  let p_tasks = "/v1/comma/groups/g_1/meeting-tasks"
+  let mk_rec = fn(g : String, tid : String, occ : String, phase : String, ver : Int) -> String {
+    "{\"group_id\":\"" + g + "\",\"task_id\":\"" + tid + "\",\"status\":\"active\",\"meeting\":{\"occurrence_id\":\"" + occ +
+    "\",\"name\":\"Meeting\",\"archive_date\":\"2026-10-09\",\"started_at\":1791556200000,\"phase\":\"" + phase +
+    "\",\"version\":" + ver.to_string() + "}}"
+  }
+  debug_assert(host.respond("POST", p_tasks, 200, mk_rec("g_1", "t_p", old_occ, "awaiting_recording", 0)), "r8 seed enter")
+  host.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Change(key, "recording", SV_WAV)))
+  debug_assert(host.respond("POST", p_tasks + "/" + old_occ, 200, mk_rec("g_1", "t_p", old_occ, "recording", 1)), "r8 seed recording")
+  host.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Finalize(key, m4a_path, m4a_name, 500000L, 60000L, 1, 16000, true, "comma-drive")))
+  if team {
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/uploads", 403, "{}"), "r8 seed refuse personal upload")
+    host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_t"))
+    host.cmd(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::Retry(true, old_occ, true)))
+    let team_occ = host.core.meeting_occurrence(key)
+    let t_tasks = "/v1/comma/groups/g_t/meeting-tasks"
+    debug_assert(host.respond("POST", t_tasks, 200, mk_rec("g_t", "t_team", team_occ, "awaiting_recording", 0)), "r8 seed team enter")
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_t/uploads", 201, "{\"upload_id\":\"up_t\",\"part_size\":8388608}"), "r8 seed team up")
+    debug_assert(host.respond("PUT", "/v1/comma/groups/g_t/uploads/up_t/parts/1", 200, "{\"etag\":\"e1\"}"), "r8 seed team part")
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_t/uploads/up_t/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-m\",\"name\":\"" + m4a_name + "\",\"size\":500000}"), "r8 seed team complete")
+    debug_assert(host.respond("POST", t_tasks + "/" + team_occ, 200, mk_rec("g_t", "t_team", team_occ, "processing", 2)), "r8 seed team processing")
+  } else {
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_p\",\"part_size\":8388608}"), "r8 seed pers up")
+    debug_assert(host.respond("PUT", "/v1/comma/groups/g_1/uploads/up_p/parts/1", 200, "{\"etag\":\"e1\"}"), "r8 seed pers part")
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/uploads/up_p/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-m\",\"name\":\"" + m4a_name + "\",\"size\":500000}"), "r8 seed pers complete")
+    debug_assert(host.respond("POST", p_tasks + "/" + old_occ, 200, mk_rec("g_1", "t_p", old_occ, "processing", 2)), "r8 seed pers processing")
+  }
+  host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+}
+
+test "MoreHost R8: team-migrated archive writes stay in /data/recordings with zero Drive Took across workspace timings, while confirmed personal writes to /drive with Took" {
+  let team_journal = r8_desktop_seed_journal(true)
+  let personal_journal = r8_desktop_seed_journal(false)
+  let both_ws = "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"id\":\"ws_t\",\"group_id\":\"g_t\",\"name\":\"Acme\",\"kind\":\"team\",\"status\":\"ready\"}]}"
+  let stem = "Meeting 2026-10-09 14.30-15.15"
+  for mode in ["team_after_job", "team_after_att0", "team_never", "personal_confirmed"] {
+    let is_team = mode != "personal_confirmed"
+    let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+    let (host, b, sigs) = sv_core()
+    host.store.set(comma_protocol::MEETING_JOURNAL_KEY, if is_team { team_journal } else { personal_journal })
+    host.start()
+    host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), mode + ": login")
+    host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), mode + ": verify")
+    let settle = fn() { let _ = sigs.apply(host.core); b.sync() }
+    settle()
+    let written : Array[String] = []
+    let util : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+      match cmd {
+        AudioUtilCmd::RepairRecordings(_, _, notify, ep) => emit(AudioEv::Repaired(0, notify, ep))
+        AudioUtilCmd::WriteFile(id, path, bytes) => {
+          written.push(path + "=" + bytes.to_array().length().to_string())
+          emit(AudioEv::Wrote(id, true))
+        }
+        _ => ()
+      }
+    })
+    let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_c : AudioCmd, _e : (AudioEv) -> Unit) { () })
+    let mh = MoreHost::new(b, audio=AudioHost::new(b, worker, "/data/recordings", util_worker=util), reveal=fn(_p : String) { true })
+    let asks : Array[(MeetingSaveAsk, AtomicInt, (MeetingSaveEv) -> Unit)] = []
+    let took : Array[String] = []
+    sv_wire(mh, asks, [], took, signals::ref_new(RecordingDriveAt::DriveAt("comma-drive", "/drive")), [])
+    mh.check_session_isolation()
+    frames(t)
+    mh.sync_lane()
+    frames(t)
+    debug_assert(host.core.meeting_jobs() == (1, 0) && !host.core.workspaces_answered(), mode + ": job started before workspaces answered")
+
+    if mode == "team_after_job" || mode == "personal_confirmed" {
+      debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, both_ws), mode + ": workspaces answered before task read")
+      settle()
+    }
+
+    let group = if is_team { "g_t" } else { "g_1" }
+    let tid = if is_team { "t_team" } else { "t_p" }
+    let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[{\"message_id\":\"m1\",\"seq\":3,\"actor_type\":\"agent\",\"content\":[" +
+      "{\"type\":\"file\",\"file_name\":\"" + stem + ".transcript.txt\"}," +
+      "{\"type\":\"file\",\"file_name\":\"" + stem + ".transcript.json\"}," +
+      "{\"type\":\"file\",\"file_name\":\"" + stem + ".summary.md\"}" +
+      "]}]}"
+    debug_assert(host.respond("GET", "/v1/comma/groups/" + group + "/conversations/" + tid, 200, task), mode + ": task read")
+
+    for i in 0..<3 {
+      if i == 1 && mode == "team_after_att0" {
+        debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, both_ws), mode + ": workspaces answered after att0")
+        settle()
+      }
+      let body = if i == 2 { "# Notes\n" } else { "out_" + i.to_string() }
+      debug_assert(host.respond("GET", "/v1/comma/groups/" + group + "/conversations/" + tid + "/messages/m1/attachments/" + i.to_string(), 200, body), mode + ": att " + i.to_string())
+      mh.sync_lane()
+      frames(t)
+      mh.sync_lane()
+      frames(t)
+    }
+
+    debug_assert(written.length() == 3, mode + ": 3 outputs written, got " + written.join(", "))
+    if is_team {
+      for w in written {
+        debug_assert(w.starts_with("/data/recordings/recording/2026-10-09/" + stem + "."), mode + ": must write under /data/recordings, got " + w)
+        debug_assert(!w.starts_with("/drive/"), mode + ": zero writes to /drive")
+      }
+      debug_assert(took.length() == 0, mode + ": zero Drive Took notifications, got " + took.join(", "))
+    } else {
+      for w in written {
+        debug_assert(w.starts_with("/drive/recording/2026-10-09/" + stem + "."), mode + ": personal must write under /drive, got " + w)
+        debug_assert(!w.starts_with("/data/recordings/"), mode + ": personal must not write under /data/recordings")
+      }
+      debug_assert(took.length() == 3, mode + ": 3 Drive Took notifications, got " + took.join(", "))
+      for tk in took {
+        debug_assert(tk.starts_with("comma-drive:recording/2026-10-09/" + stem + "."), mode + ": Drive Took path " + tk)
+      }
+    }
+    debug_assert(host.core.meeting_jobs() == (0, 0), mode + ": job finished")
+    t.dispose()
+  }
+}

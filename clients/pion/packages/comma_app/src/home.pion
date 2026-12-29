@@ -822,7 +822,7 @@ fn home_link_menu(layer : comma_ui::Layer, anchor : view::View, m : comma_app_st
 }
 
 // (Reactive link context menu: reads current URL on open and on each menu item click, covering both URL updates and `"" -> url`)
-fn home_link_menu_live(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, url_fn : () -> String, keys? : view::View, allow~ : () -> Bool = fn() { true }, in_comma~ : (String) -> Unit) -> Unit {
+fn home_link_menu_live(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, url_fn : () -> String, keys? : view::View, keys_allow~ : () -> Bool = fn() { true }, allow~ : () -> Bool = fn() { true }, in_comma~ : (String) -> Unit) -> Unit {
   let cm = comma_ui::ContextMenu::new()
   let _ = anchor.on_menu(fn(ev : view::Menu) {
     if signals::untracked(url_fn) == "" {
@@ -830,7 +830,7 @@ fn home_link_menu_live(layer : comma_ui::Layer, anchor : view::View, m : comma_a
     }
     // Invar routes menu keys from the focus. The pointer may be over a different control.
     if ev.by == view::MenuBy::Keys {
-      if keys.unwrap_or(anchor).has_focus_within() {
+      if keys.unwrap_or(anchor).has_focus_within() && keys_allow() {
         cm.open_at(0.0, anchor.laid_size().1)
       }
     } else if allow() {
@@ -1650,10 +1650,10 @@ fn briefing_sources(m : comma_app_state::AppModel) -> Array[comma_app_state::Rou
 // marks (`sm` apart, each on a 20 round tile, hairline border-primary and shadow-xs, bg-primary (dark: bg-tertiary),
 // `padding xxs`: the sources' own, else Linear, Slack, GitHub and Google Drive), one line of copy (text-sm on 1.55,
 // secondary, 340 at most) and, with no source, Connect apps, `md` apart; cleared, its words alone)
-fn deck_empty_node(e : view::View, m : comma_app_state::AppModel, which : Int, celebrate~ : Bool = false) -> Unit {
+fn deck_empty_node(e : view::View, m : comma_app_state::AppModel, which : Int, celebrate~ : Bool = false, small~ : Bool = false) -> Unit {
   let _ = e.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_4xl, comma_tokens::space_5xl, comma_tokens::space_4xl, comma_tokens::space_5xl)))
   if which == 5 {
-    let _ = cleared_node(e, msg("home_deck_cleared_title"), msg("home_deck_cleared_detail"), celebrate)
+    let _ = cleared_node(e, msg("home_deck_cleared_title"), msg("home_deck_cleared_detail"), celebrate, small~)
     return
   }
   let names = { let own = daily_source_logos(m); if own.length() > 0 { own } else { ["Linear", "Slack", "GitHub", "Google Drive"] } }
@@ -1705,9 +1705,10 @@ pub fn empty_thread(parent : view::View) -> view::View {
 // Chat, a message sent following its foot again. Its composer lit
 // while files are held over it (ConversationView.tsx `conversationDrop`); words the host gave back (its chat could not
 // be resolved) put back in its composer.
-fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::Message], live : Bool, narrow~ : () -> Bool = fn() { false }, focus_when~ : () -> Bool = fn() { false }, refocus_when~ : () -> Bool = fn() { false }, surface? : VideoSurface) -> Unit {
+fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::Message], live : Bool, narrow~ : () -> Bool = fn() { false }, focus_when~ : () -> Bool = fn() { false }, refocus_when~ : () -> Bool = fn() { false }, surface? : PlayerSurface) -> Unit {
   let m = f.model
-  video_surface.provide_is(col, surface.unwrap_or(VideoSurface::{ active: fn() { m.router_open() }, return_to_surface: None }))
+  let eff_surface = surface.unwrap_or(PlayerSurface::{ active: fn() { m.router_open() }, return_to_surface: fn() { None } })
+  player_surface.provide_is(col, eff_surface)
   chat_narrow.provide_by(col, narrow)
   provide_outgoing_composer(col)
   let messages = if live { fn() { m.chat.get() } } else { fn() { chat } }
@@ -1757,7 +1758,7 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
           // .comma-chat-thread top padding and .comma-chat-column gap before the trailing slot.
           let _ = fb.padding(view::Live::Is((0.0, chat_thread_inset, 0.0, comma_tokens::space_2xl)))
           let _ = empty_thread(fb)
-        })
+        }, active=eff_surface.active)
       } else {
         followed_thread_node(tv, messages, m, "home", ts)
       }
@@ -1775,8 +1776,7 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
     // (the task dock over the composer whether the chat is empty or not: ConversationView.tsx `showTaskDock` holds for
     // Home's variant)
     chat_dock_node(a, m, "home", messages, f.layer)
-    composer_drop_room(a, held)
-  }, model=m, field=field)
+  }, drops=held, model=m, field=field)
   router_attended_node(col, m)
   // (a Router thread opened or stepped to: its root marked and brought into view in the chat, ConversationView.tsx
   // `revealThreadRoot`)
@@ -1882,26 +1882,18 @@ fn composer_drop_room(a : view::View, held : () -> Bool) -> Unit {
 
 ///|
 /// Home in `parent` (RouteSplit + HomeLayout, HomeFirstPrinciples.tsx):
-/// Its sidebar: Greeting + Daily Reminders.
+/// Its sidebar: its Spaces of widgets, the decisions a pane of it (home_spaces.pion).
 /// Its canvas: Embedded Router Chat (393px floor), and beside it the rail of an open Router thread, for which the
-/// sidebar gives way where the route cannot hold all three. The Decision Deck opens in a popup.
+/// sidebar gives way where the route cannot hold all three.
 pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::Message], deck_viewport~ : Double = 1440.0, live~ : Bool = false, active~ : () -> Bool = fn() { true }) -> Unit {
-  let m = f.model
-  parent.switch_by(fn() { m.home_spaces_enabled() }, fn(slot : view::View, unified : Bool) -> Unit {
-    let _ = slot.fill()
-    if !unified {
-      legacy_home_page(slot, f, chat, deck_viewport~, live~, active~)
-      return
-    }
-    unified_home_page(slot, f, chat, deck_viewport~, live~, active~)
-  })
+  unified_home_page(parent, f, chat, deck_viewport~, live~, active~)
 }
 
 fn unified_home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::Message], deck_viewport~ : Double = 1440.0, live~ : Bool = false, active~ : () -> Bool = fn() { true }) -> Unit {
   let m = f.model
-  let surface = VideoSurface::{
+  let surface = PlayerSurface::{
     active,
-    return_to_surface: Some(fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home)) }),
+    return_to_surface: fn() { Some(fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home)) }) },
   }
   let onboarding_hold = fn() {
     match m.more.onboarding.get() {
@@ -1942,83 +1934,14 @@ fn unified_home_page(parent : view::View, f : Frame, chat : Array[comma_app_stat
         None => ()
       }
     })
-    // Decisions open as a horizontal row of cards (`HomeReel`, `#7112` `d4b3369244`).
-    let reel_open : signals::Signal[Bool] = signals::signal(false)
-    // (said to the window, which blurs behind it: shell.pion `app_frame`; this Home's own signal, as one just left may
-    // still be on its way out as the next is made)
-    desk.reacts(fn() { reel_open.get() }, fn(on : Bool) { m.ui.deck_open.set(on) }, at_start=false)
-    let _ = desk.owns(fn() {
-      if signals::untracked(fn() { reel_open.get() }) {
-        m.ui.deck_open.set(false)
-      }
-    })
-    let reel_shown = fn() { reel_open.get() }
-    let scrim = comma_ui::opening(desk, reel_shown, reel_scrim_ms, reel_close_ms, in_ease=reel_ease_out, out_ease=reel_ease_out)
-    let reel_active_id : signals::Signal[String] = signals::signal("")
-    let reel_just_cleared : signals::Signal[Bool] = signals::signal(false)
-    let reel_prev_count : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { deck_count(m) }))
-    let reel_prev_user_act : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { m.ui.deck_user_act.get() }))
-    let reel_prev_ws : signals::Ref[(Int, String)] = signals::ref_new(signals::untracked(fn() { (m.ui.workspace_gen.get(), m.ui.workspace_id.get()) }))
-    desk.reacts(fn() { (deck_count(m), m.ui.deck_user_act.get(), m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.recommendations.get().has_snapshot, m.recommendations.get().state, m.recommendations.get().refreshing) }, fn(st : (Int, Int, Int, String, Bool, String, Bool)) -> Unit {
-      let (cnt, uact, wgen, wid, has_snap, rstate, refreshing) = st
-      let before = reel_prev_count.v
-      let prev_act = reel_prev_user_act.v
-      let prev_ws = reel_prev_ws.v
-      reel_prev_count.v = cnt
-      reel_prev_user_act.v = uact
-      reel_prev_ws.v = (wgen, wid)
-      let same_ws = prev_ws == (wgen, wid)
-      let revoked = !has_snap && (rstate == "" || rstate == "empty")
-      if !same_ws || cnt > 0 || revoked || (refreshing && before == 0) {
-        if signals::untracked(fn() { reel_just_cleared.get() }) {
-          reel_just_cleared.set(false)
-        }
-      } else if before > 0 && uact != prev_act && has_snap {
-        reel_just_cleared.set(true)
-      }
-    }, at_start=false)
-    desk.reacts(fn() { reel_open.get() }, fn(is_open : Bool) -> Unit {
-      if !is_open && signals::untracked(fn() { reel_just_cleared.get() }) {
-        reel_just_cleared.set(false)
-      }
-    }, at_start=false)
-    let focus_seen : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { m.ui.deck_focus_id.get().0 }))
-    desk.reacts(fn() { m.ui.deck_focus_id.get() }, fn(req : (Int, String)) -> Unit {
-      let (n, id) = req
-      if n != focus_seen.v && id != "" {
-        focus_seen.v = n
-        reel_active_id.set(id)
-        reel_open.set(true)
-      }
-    }, at_start=false)
-    // (the cards' drafts and choices, Home's own (HomeFirstPrinciples.tsx's state), one set per workspace)
-    let drafts = desk.memo_by(fn() {
-      let _ = (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get())
-      DeckLocal::new(leave=fn() { comma_ui::cause(fn() { reel_open.set(false) }) })
-    }, fn(_a, _b) { false })
-    desk.reacts(active, fn(on : Bool) -> Unit {
-      if !on {
-        reel_open.set(false)
-      }
-    }, at_start=false)
-    // (homeDeskCollapse.ts `subscribeHomeDeckOpen`: the decisions asked for from elsewhere, once Home is the page shown)
-    desk.reacts(fn() { active() && m.ui.deck_open_asked.get() }, fn(asked : Bool) -> Unit {
-      if asked {
-        m.ui.deck_open_asked.set(false)
-        reel_open.set(true)
-      }
-    })
+    let open_decide = home_decide_opens(desk, f, active)
     // (a docked thread asks the canvas for its room and the chat's: the sidebar gives way to it)
     let thread_docked = desk.memo_by(fn() { m.rt_enabled() && m.rt.open.get() != None && !m.home_thread_over.get() }, fn(a, b) { a == b })
     route_split(
       desk,
       f,
       comma_app_state::SidebarPage::HomeSide,
-      fn(side : view::View, split : PageSplit) -> Unit {
-        // (what it says in line with the other sidebars' titles and rows: a row's own inset past the sidebar's)
-        let _ = side.padding(view::Live::Is((comma_tokens::shell_sidebar_inset_start + comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::shell_sidebar_inset_end + comma_tokens::space_lg, comma_tokens::shell_footer_inset)))
-        greeting_node(side, f, false, fn() { split.route() }, deck_shown=fn() { reel_open.get() }, expand_deck=fn() { comma_ui::cause(fn() { reel_open.set(true) }) })
-      },
+      fn(side : view::View, split : PageSplit) -> Unit { home_spaces_node(side, f, split) },
       fn(col : view::View, split : PageSplit) -> Unit {
       let _ = col.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
       let chat_col = col.box(fn(chat_col : view::View) -> Unit {
@@ -2141,11 +2064,7 @@ fn unified_home_page(parent : view::View, f : Frame, chat : Array[comma_app_stat
         .over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some(comma_tokens::space_lg), None, None))
         .alpha(view::Live::By(pill_reveal))
         .presses(view::Live::By(fn() { pill_reveal() > 0.5 }))
-        let _ = plain_button(pill_slot, fn() { msg("home_deck_title") }, fn() {
-          comma_ui::cause(fn() {
-            reel_open.set(true)
-          })
-        }, fn(b : view::View) {
+        let _ = plain_button(pill_slot, fn() { msg("home_deck_title") }, open_decide, fn(b : view::View) {
           let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
           comma_ui::press_scale(b, 0.97)
           let _ = b
@@ -2181,21 +2100,14 @@ fn unified_home_page(parent : view::View, f : Frame, chat : Array[comma_app_stat
         })
       })
       },
-      shows=fn() { "chat" },
+      // (a composer turned to a widget is shown where the route has room for one of the two alone, and the column again
+      // as it was once that is over)
+      shows=fn() { if m.writes_about("home") is Some(_) { "widget" } else { "chat" } },
       wants=fn() { if thread_docked() { comma_app_state::home_thread_canvas_width } else { 0.0 } },
       least=fn() { m.side_min.get() },
       active~,
     )
     let _ = deck_viewport
-    home_reel_node(
-      f,
-      reel_shown,
-      fn() { reel_open.set(false) },
-      scrim=scrim,
-      drafts,
-      active_id=reel_active_id,
-      celebrate=fn() { reel_just_cleared.get() },
-    )
     })
   })
 }

@@ -496,6 +496,103 @@ function Test-Math {
   Save-Frame "literal-dollars"
 }
 
+function Test-HtmlPreview {
+  Open-Task docs
+  $item = Find-DocumentButton "preview.html"
+  $beforeReq = Read-Count "preview.html"
+  Press-Node $item left 550
+  $fetched = Wait-Request "preview.html" 5000 $beforeReq
+  $afterReq = Read-Count "preview.html"
+  Assert-Row "retrieved preview.html from the chat attachment" ($fetched -and $afterReq -gt $beforeReq) @{
+    before=$beforeReq; after=$afterReq; button=(Describe-Node $item) } -Required
+  $slot = Wait-Node "^file-preview-html:" "^Group$" 8000 -Optional
+  $sourceFallback = Match-Node "^file-preview-html-source:"
+  $offlineNotice = Match-Node "^file-preview-html-offline-notice$"
+  Assert-Row "HTML preview mounted natively without source fallback or offline notice" (
+    $null -ne $slot -and $slot.visible -and $slot.w -ge 80 -and $slot.h -ge 80 -and !$sourceFallback -and !$offlineNotice) @{
+      slot=Describe-Node $slot; source_fallback=Describe-Node $sourceFallback; offline_notice=Describe-Node $offlineNotice } -Required
+
+  # WebView2 CompositionController initialization and first paint happen asynchronously after the slot mounts.
+  $paintEnd = $Clock.ElapsedMilliseconds + 12000
+  do {
+    $null = Read-Pixels
+    $minPx = [Math]::Max(400, [int][Math]::Ceiling($slot.w * $slot.h * 0.15))
+    $probe = $script:Pixels.Region($slot.x, $slot.y, $slot.w, $slot.h, 30, 136, 229, 12)
+    if ($probe[0] -ge $minPx) { break }
+    Start-Sleep -Milliseconds 300
+    try {
+      Read-Tree
+      $latest = Match-Node "^file-preview-html:" "^Group$"
+      if ($latest -and $latest.name -ceq $slot.name -and $latest.w -ge 80 -and $latest.h -ge 80) { $slot = $latest }
+    } catch { }
+  } while ($Clock.ElapsedMilliseconds -lt $paintEnd)
+
+  Save-Frame "mounted"
+  $mountedSlot = Match-Node "^file-preview-html:" "^Group$"
+  $mountedSource = Match-Node "^file-preview-html-source:"
+  $mountedOffline = Match-Node "^file-preview-html-offline-notice$"
+  $bounds = if ($mountedSlot) { $script:Pixels.Region($mountedSlot.x, $mountedSlot.y, $mountedSlot.w, $mountedSlot.h, 30, 136, 229, 12) } else { @(0,0,0,0,0) }
+  $minPx = if ($mountedSlot) { [Math]::Max(400, [int][Math]::Ceiling($mountedSlot.w * $mountedSlot.h * 0.15)) } else { 400 }
+  Assert-Row "mounted frame keeps native HTML slot without source fallback or offline notice" (
+    $null -ne $mountedSlot -and $mountedSlot.visible -and $mountedSlot.name -ceq $slot.name -and
+    $mountedSlot.w -ge 80 -and $mountedSlot.h -ge 80 -and !$mountedSource -and !$mountedOffline) @{
+      expected_slot=$slot.name; slot=Describe-Node $mountedSlot
+      source_fallback=Describe-Node $mountedSource; offline_notice=Describe-Node $mountedOffline }
+  Assert-Row "WebView2 painted offline HTML #1e88e5 pixels inside preview slot" ($null -ne $mountedSlot -and $bounds[0] -ge $minPx) @{
+    matched_pixels=$bounds[0]; min_pixels=$minPx; box=$bounds[1..4]; rgb=@(30,136,229); slot=Describe-Node $mountedSlot }
+  $boxNode = if ($mountedSlot) { $mountedSlot } else { $slot }
+  $mountedBox = @{ x = $boxNode.x; y = $boxNode.y; w = $boxNode.w; h = $boxNode.h; px = $bounds[0] }
+
+  # Hover the preview.html tab to reveal its close button; never credit collapsing the right sidebar as closing the tab.
+  $tab = Match-Node "^preview\.html$" "Tab|RadioItem|RadioButton|Button"
+  if ($tab) { Press-Node $tab move 200 }
+  $closeBtn = Wait-Node "^Close preview\.html$" "^Button$" 3000 -Optional
+  if (!$closeBtn) {
+    $toggle = Match-Node "^Toggle right sidebar$" "^Button$"
+    if ($toggle) { try { Press-Node $toggle left 300 } catch { } }
+    Assert-Row "close button available for preview.html tab" $false @{
+      tab=Describe-Node $tab; fallback_cleanup_toggled=([bool]$toggle) } -Required
+  }
+  Assert-Row "close button available for preview.html tab" $true (Describe-Node $closeBtn)
+  Press-Node $closeBtn left 600
+  $maxResidual = [Math]::Max(20, [int][Math]::Floor($mountedBox.w * $mountedBox.h * 0.01))
+  $closeEnd = $Clock.ElapsedMilliseconds + 4000
+  do {
+    try { Read-Tree } catch { }
+    $null = Read-Pixels
+    $rem = $script:Pixels.Region($mountedBox.x, $mountedBox.y, $mountedBox.w, $mountedBox.h, 30, 136, 229, 12)
+    $pixelsCleared = $rem[0] -le $maxResidual -and ($mountedBox.px -le 0 -or $rem[0] -lt ($mountedBox.px * 0.1))
+    $leftSlot = Match-Node "^file-preview-html:"
+    $leftSource = Match-Node "^file-preview-html-source:"
+    $leftTab = Match-Node "^preview\.html$" "Tab|TabItem|RadioItem|RadioButton|Button"
+    $leftClose = Match-Node "^Close preview\.html$" "^Button$"
+    $leftOffline = Match-Node "^file-preview-html-offline-notice$"
+    $chat = Match-Node "^Conversation$"
+    if (!$leftSlot -and !$leftSource -and !$leftTab -and !$leftClose -and !$leftOffline -and
+        $pixelsCleared -and $null -ne $chat -and $chat.visible -and $chat.w -gt 0 -and $chat.h -gt 0) { break }
+    Start-Sleep -Milliseconds 170
+  } while ($Clock.ElapsedMilliseconds -lt $closeEnd)
+
+  Focus-Window
+  Save-Frame "closed"
+  $leftSlot = Match-Node "^file-preview-html:"
+  $leftSource = Match-Node "^file-preview-html-source:"
+  $leftTab = Match-Node "^preview\.html$" "Tab|TabItem|RadioItem|RadioButton|Button"
+  $leftClose = Match-Node "^Close preview\.html$" "^Button$"
+  $leftOffline = Match-Node "^file-preview-html-offline-notice$"
+  $afterClose = $script:Pixels.Region($mountedBox.x, $mountedBox.y, $mountedBox.w, $mountedBox.h, 30, 136, 229, 12)
+  $cleared = $afterClose[0] -le $maxResidual -and ($mountedBox.px -le 0 -or $afterClose[0] -lt ($mountedBox.px * 0.1))
+  $chat = Match-Node "^Conversation$"
+  Assert-Row "HTML preview dismissed cleanly with old slot pixels cleared and responsive conversation" (
+    !$leftSlot -and !$leftSource -and !$leftTab -and !$leftClose -and !$leftOffline -and
+    $cleared -and $null -ne $chat -and $chat.visible -and $chat.w -gt 0 -and $chat.h -gt 0) @{
+      slot=Describe-Node $leftSlot; source=Describe-Node $leftSource
+      tab=Describe-Node $leftTab; close_button=Describe-Node $leftClose
+      offline_notice=Describe-Node $leftOffline
+      residual_pixels=$afterClose[0]; max_residual=$maxResidual; mounted_pixels=$mountedBox.px
+      mounted_box=$mountedBox; chat=Describe-Node $chat }
+}
+
 function Invoke-WinVmCases {
   Invoke-Observation "9032" 46 "Check focus rings, other menu shortcuts and tab switching." { Test-MenuKeys }
   Invoke-Observation "9119" 55 "Check keyboard focus ring and pointer dismissal visually." { Test-ContextMenu }
@@ -508,4 +605,5 @@ function Invoke-WinVmCases {
   Invoke-Observation "9110" 53 "Check glyph stability, persistence, read-only and diff views." { Test-Table }
   Invoke-Observation "9126" 55 "Inspect Python and Rust syntax and document preview. Other languages and performance remain." { Test-Code }
   Invoke-Observation "9156" 34 "Inspect inline layout, equation clarity and literal dollars. Links, devices and streaming remain." { Test-Math }
+  Invoke-Observation "webview2" 45 "Inspect offline WebView2 HTML preview mount, #1e88e5 render and clean tab dismissal." { Test-HtmlPreview }
 }

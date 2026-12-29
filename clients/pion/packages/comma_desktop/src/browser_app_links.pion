@@ -8,6 +8,7 @@ import "comma_app_state"
 import "comma_bridge"
 import "json"
 import "signals"
+import "ui"
 
 let browser_app_links_source : String = include_str("browser_page_app_links.js")
 
@@ -16,15 +17,16 @@ let browser_app_link_word : String = "{\"commaAppLink\":1,"
 // (the longest word heard: an address and its few marks)
 let browser_app_link_said_max : Int = 16384
 
-/// The preload that stops a Mini App's run address in the page. Linux's host hears a page's main frame alone.
+/// The part of the preload that stops a Mini App's run address in the page, over the app's `bridge`
+/// (browser_page_once.js): what it answers hangs its listeners again. Linux's host hears a page's main frame alone.
 pub fn browser_app_links_preload(platform : Int) -> String {
   // (origins of our own, with nothing to escape in them)
   let origins = "[\"" + comma_app_state::mini_app_run_origins().join("\",\"") + "\"]"
-  "(" + browser_app_links_source + "\n)(" + origins + "," + (if platform == 0 || platform == 3 { "true" } else { "false" }) + ");\n"
+  "(" + browser_app_links_source + "\n)(" + origins + "," + (if platform == 0 || platform == 3 { "true" } else { "false" }) + ",bridge)"
 }
 
-// (tab `tab`'s page said `words`: whether they were these)
-fn browser_app_link_heard(bridge : comma_bridge::Bridge, tab : Int, words : String, main_frame : Bool) -> Bool {
+// (the page of `view`, tab `tab`'s or a popup's of it, said `words`: whether they were these)
+fn browser_app_link_heard(bridge : comma_bridge::Bridge, tab : Int, view : ui::NativeView, words : String, main_frame : Bool) -> Bool {
   if !words.starts_with(browser_app_link_word) {
     return false
   }
@@ -41,20 +43,30 @@ fn browser_app_link_heard(bridge : comma_bridge::Bridge, tab : Int, words : Stri
     None => return true
   }
   if o.get("landed") is Some(json::Json::Bool(true)) {
+    if !main_frame {
+      return true
+    }
     match browser_view_of(tab) {
       // (the address the tab was sent to by the person or the agent is shown as any page is: a load of the app's own is
       // no navigation of the page's)
-      Some(v) if main_frame => {
-        if comma_app_state::parse_mini_app_run_link(v.sent_to) == Some(link) {
-          v.sent_there = true
-          return true
-        }
-        let (_, can_back, _, _, _) = signals::untracked(fn() { v.view.page_at() })
-        if can_back { v.view.go_back() } else { v.view.stop_loading() }
+      Some(v) if v.view.id() == view.id() && comma_app_state::parse_mini_app_run_link(v.sent_to) == Some(link) => {
+        v.sent_there = true
+        return true
       }
-      _ => return true
+      _ => ()
     }
+    if !browser_landed(tab, view) {
+      return true
+    }
+  } else if !browser_app_spent(tab, view.id(), view.last_input_age_ms(), main_frame) {
+    return true
   }
+  browser_app_link_opens(bridge, link, url)
+  true
+}
+
+// (`handleMiniAppRunUrl`: the app opened here, or why it cannot be)
+fn browser_app_link_opens(bridge : comma_bridge::Bridge, link : comma_app_state::MiniAppRunLink, url : String) -> Unit {
   match link {
     comma_app_state::MiniAppRunLink::RunLink(_, _) =>
       bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url)))
@@ -66,7 +78,6 @@ fn browser_app_link_heard(bridge : comma_bridge::Bridge, tab : Int, words : Stri
         comma_app_state::NoticeTone::NoticeFailed,
       )))
   }
-  true
 }
 
 // (each frame: a tab whose page left the run address it was sent to has it no more, so a page that gets there again is

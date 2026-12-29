@@ -34,13 +34,79 @@ defmodule SalixAgent.BrowserExpiredReconcileTest do
           {:push, {:text, Jason.encode!(%{id: msg["id"], result: %{sessionId: "sess-1"}})}, owner}
 
         "Page.navigate" ->
-          # Drop the socket after receiving a mutating command so outcome is genuinely unknown.
-          {:stop, :normal, owner}
+          if msg["params"]["url"] == "https://bad-dns.invalid" do
+            {:push,
+             {:text,
+              Jason.encode!(%{
+                id: msg["id"],
+                result: %{errorText: "net::ERR_NAME_NOT_RESOLVED"}
+              })}, owner}
+          else
+            # Drop the socket after receiving a mutating command so outcome is genuinely unknown.
+            {:stop, :normal, owner}
+          end
+
+        "Page.handleJavaScriptDialog" ->
+          {:push,
+           [
+             {:text, Jason.encode!(%{id: msg["id"], result: %{}})},
+             {:text,
+              Jason.encode!(%{
+                method: "Page.javascriptDialogClosed",
+                sessionId: msg["sessionId"],
+                params: %{result: true}
+              })}
+           ], owner}
+
+        "Target.getTargetInfo" ->
+          {:push,
+           {:text,
+            Jason.encode!(%{
+              id: msg["id"],
+              result: %{targetInfo: %{url: "https://example.test"}}
+            })}, owner}
+
+        "Page.getFrameTree" ->
+          {:push,
+           {:text,
+            Jason.encode!(%{
+              id: msg["id"],
+              result: %{frameTree: %{frame: %{id: "frame-1"}}}
+            })}, owner}
+
+        "Page.createIsolatedWorld" ->
+          {:push,
+           {:text,
+            Jason.encode!(%{
+              id: msg["id"],
+              result: %{executionContextId: 1}
+            })}, owner}
+
+        "Runtime.evaluate" ->
+          {:push,
+           {:text,
+            Jason.encode!(%{
+              id: msg["id"],
+              result: %{
+                result: %{
+                  value: %{
+                    url: "https://example.test",
+                    title: "Example",
+                    text: "ok",
+                    truncated: false,
+                    next: 1
+                  }
+                }
+              }
+            })}, owner}
 
         _ ->
           {:push, {:text, Jason.encode!(%{id: msg["id"], result: %{}})}, owner}
       end
     end
+
+    def handle_info({:push_event, event}, owner),
+      do: {:push, {:text, Jason.encode!(event)}, owner}
 
     def handle_info(_, owner), do: {:ok, owner}
   end
@@ -247,5 +313,134 @@ defmodule SalixAgent.BrowserExpiredReconcileTest do
     FakeProvider.set_mode(:crash_status)
     assert {:error, _} = Browser.reconcile_expired(fresh)
     assert BrowserBindings.get(owner2).status == "ready"
+  end
+
+  test "human controller can handle JS dialog and return_control even while a dialog is open" do
+    owner = fresh_owner()
+    row = seed_ready_binding(owner)
+    on_exit(fn -> Driver.stop(row) end)
+    FakeProvider.set_mode(:live)
+
+    assert {:ok, _} = Browser.execute(owner, "take_control", %{}, "human")
+    assert {:ok, %{"tabs" => [%{"tab_id" => tab}]}} = Browser.execute(owner, "tabs", %{}, "human")
+
+    socket = drain_latest_cdp_socket()
+    {:ok, driver} = Driver.observe(row)
+
+    # Page opens a prompt dialog; human handles it via the dialog operation.
+    SystemsRuntime.Proc.send(
+      socket,
+      {:push_event,
+       %{
+         "method" => "Page.javascriptDialogOpening",
+         "sessionId" => "sess-1",
+         "params" => %{"type" => "prompt", "message" => "Name?", "defaultPrompt" => "Ada"}
+       }}
+    )
+
+    wait_dialog(driver, tab, true)
+
+    assert {:ok, %{"handled_dialog" => %{"type" => "prompt", "message" => "Name?"}}} =
+             Browser.execute(
+               owner,
+               "dialog",
+               %{"tab_id" => tab, "action" => "accept", "prompt_text" => "Grace"},
+               "human"
+             )
+
+    wait_dialog(driver, tab, false)
+
+    # Page opens another alert dialog; human calls return_control without dismissing it.
+    SystemsRuntime.Proc.send(
+      socket,
+      {:push_event,
+       %{
+         "method" => "Page.javascriptDialogOpening",
+         "sessionId" => "sess-1",
+         "params" => %{"type" => "alert", "message" => "Still open", "defaultPrompt" => ""}
+       }}
+    )
+
+    wait_dialog(driver, tab, true)
+
+    assert {:ok,
+            %{"dialog_open" => true, "dialog" => %{"type" => "alert", "message" => "Still open"}}} =
+             Browser.execute(owner, "return_control", %{"tab_id" => tab}, "human")
+
+    updated = BrowserBindings.get(owner)
+    assert updated.control == "agent"
+    assert is_nil(updated.controller)
+    assert is_nil(updated.pending)
+  end
+
+  test "BrowserBindings.heartbeat does not revive an expired lease" do
+    owner = fresh_owner()
+    seed_ready_binding(owner)
+
+    {:ok, claimed} = BrowserBindings.claim(owner, "human", "take_control")
+
+    {:ok, _} =
+      BrowserBindings.finish(claimed, %{
+        control: "human",
+        controller: "human",
+        controller_expires_at: DateTime.add(SystemsClock.utc_now(), 10, :second)
+      })
+
+    assert {:ok, extended} = BrowserBindings.heartbeat(owner, "human")
+    assert DateTime.compare(extended, SystemsClock.utc_now()) == :gt
+
+    expired_at = DateTime.add(SystemsClock.utc_now(), -5, :second)
+
+    SalixStore.Repo.update_all(BrowserBindings.query(owner),
+      set: [controller_expires_at: expired_at]
+    )
+
+    assert :expired = BrowserBindings.heartbeat(owner, "human")
+
+    assert DateTime.compare(
+             BrowserBindings.get(owner).controller_expires_at,
+             SystemsClock.utc_now()
+           ) == :lt
+  end
+
+  test "navigate errorText returns navigation_failed and releases pending lock" do
+    owner = fresh_owner()
+    row = seed_ready_binding(owner)
+    on_exit(fn -> Driver.stop(row) end)
+    FakeProvider.set_mode(:live)
+
+    assert {:ok, %{"tabs" => [%{"tab_id" => tab}]}} = Browser.execute(owner, "tabs", %{}, "human")
+
+    assert {:error, "navigation_failed"} =
+             Browser.execute(
+               owner,
+               "navigate",
+               %{"tab_id" => tab, "url" => "https://bad-dns.invalid"},
+               :agent
+             )
+
+    current = BrowserBindings.get(owner)
+    assert current.status == "ready"
+    assert is_nil(current.pending)
+  end
+
+  defp drain_latest_cdp_socket(latest \\ nil) do
+    receive do
+      {:cdp, pid, _} -> drain_latest_cdp_socket(pid)
+    after
+      0 -> latest || flunk("expected CDP socket message")
+    end
+  end
+
+  defp wait_dialog(driver, tab, expected?, attempts \\ 50) do
+    {:ok, dialog} = Driver.dialog(driver, tab)
+
+    if not is_nil(dialog) == expected? do
+      :ok
+    else
+      if attempts <= 0, do: flunk("timed out waiting for dialog state #{expected?}")
+      SystemsClock.sleep(10)
+      wait_dialog(driver, tab, expected?, attempts - 1)
+    end
   end
 end

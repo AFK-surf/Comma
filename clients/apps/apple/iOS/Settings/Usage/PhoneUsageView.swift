@@ -79,7 +79,25 @@ struct PhoneUsageView: View {
                     }
                 }
             }
+            if let notice = model.notice {
+                let isWarning = notice == .managedElsewhere || notice == .unrecordable
+                SettingsSection {
+                    SettingsNote {
+                        CentralIcon(isWarning ? "central-exclamation-triangle" : "icon-check", size: 20, relativeTo: .body)
+                            .foregroundStyle(isWarning ? CommaTheme.errorPrimary : CommaTheme.brandSolid)
+                    } message: {
+                        noticeText(notice).font(.subheadline).foregroundStyle(CommaTheme.textPrimary)
+                    }.surfaceRowFrame(vertical: GroupedSurface.inset)
+                }
+            }
             if model.showStoreSection { store }
+            if model.showRestorePurchases {
+                SettingsSection {
+                    Button { Task { await model.restore() } } label: {
+                        SettingsRow(Text("Restore purchases"), icon: "central-arrow-rotate-counter-clockwise", role: .action)
+                    }.buttonStyle(SurfaceRowButtonStyle())
+                }
+            }
             if !model.grants.isEmpty {
                 SettingsSection(Text("Credit balances")) {
                     ForEach(Array(model.grants.enumerated()), id: \.offset) { _, grant in
@@ -97,19 +115,8 @@ struct PhoneUsageView: View {
         }
     }
 
-    /// Plans and credit packs the App Store sells, restore and the App Store's own management.
+    /// Plans and credit packs the App Store sells, and the App Store's own management.
     @ViewBuilder private var store: some View {
-        if let notice = model.notice {
-            let isWarning = notice == .managedElsewhere || notice == .unrecordable
-            SettingsSection {
-                SettingsNote {
-                    CentralIcon(isWarning ? "central-exclamation-triangle" : "icon-check", size: 20, relativeTo: .body)
-                        .foregroundStyle(isWarning ? CommaTheme.errorPrimary : CommaTheme.brandSolid)
-                } message: {
-                    noticeText(notice).font(.subheadline).foregroundStyle(CommaTheme.textPrimary)
-                }.surfaceRowFrame(vertical: GroupedSurface.inset)
-            }
-        }
         if model.showPlansSection {
             SettingsSection(Text("Plans"), footer: Text(model.managedElsewhere
                 ? LocalizedStringKey("Your subscription was bought outside the App Store. Change or cancel it where you bought it.")
@@ -130,11 +137,6 @@ struct PhoneUsageView: View {
             SettingsSection(Text("Credit packs"), footer: Text("Pack credits expire at the end of the month you buy them in (UTC).")) {
                 ForEach(model.creditPacks, id: \.self) { plan in purchaseRow(plan) }
             }
-        }
-        SettingsSection {
-            Button { Task { await model.restore() } } label: {
-                SettingsRow(Text("Restore purchases"), icon: "central-arrow-rotate-counter-clockwise", role: .action)
-            }.buttonStyle(SurfaceRowButtonStyle())
         }
     }
 
@@ -196,7 +198,7 @@ struct PhoneUsageView: View {
         switch source {
         case "subscription_cycle", "redeem_subscription_cycle": Text("Subscription credits")
         case "comma_signup": Text("Welcome credits")
-        case "credit_pack", "purchase", "apple_purchase", "google_purchase", "stripe_checkout": Text("Credit pack")
+        case "credit_pack", "purchase", "apple_purchase", "google_purchase", "stripe_checkout", "top_up", "internal_top_up", "redeem_one_time": Text("Credit pack")
         default: Text("Credits")
         }
     }

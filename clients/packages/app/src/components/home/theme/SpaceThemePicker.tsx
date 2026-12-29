@@ -316,6 +316,35 @@ export interface SpaceThemePickerProps {
   isClosing?: boolean;
 }
 
+type Messages = ReturnType<typeof useCommaMessages>;
+
+const presetLabelsOf = (m: Messages): Record<SpaceThemePresetName, string> => ({
+  plain: m.space_theme_preset_plain(),
+  mist: m.space_theme_preset_mist(),
+  linen: m.space_theme_preset_linen(),
+  sand: m.space_theme_preset_sand(),
+  blush: m.space_theme_preset_blush(),
+  clay: m.space_theme_preset_clay(),
+  wisteria: m.space_theme_preset_wisteria(),
+  glacier: m.space_theme_preset_glacier(),
+  sage: m.space_theme_preset_sage(),
+  midnight: m.space_theme_preset_midnight(),
+  plum: m.space_theme_preset_plum(),
+  dusk: m.space_theme_preset_dusk(),
+  peony: m.space_theme_preset_peony(),
+  honey: m.space_theme_preset_honey(),
+  moss: m.space_theme_preset_moss(),
+  forest: m.space_theme_preset_forest(),
+  seaglass: m.space_theme_preset_seaglass(),
+  aurora: m.space_theme_preset_aurora(),
+});
+
+/** What a theme is called: the preset it is, or Custom. */
+export function spaceThemeName(m: Messages, { points }: Pick<SpaceTheme, "points">) {
+  const preset = presetOf(points);
+  return preset ? presetLabelsOf(m)[preset] : m.space_theme_custom();
+}
+
 /** Picks a Space's theme. Holds only the panel's content and ground: the caller places it. */
 export function SpaceThemePicker({
   value,
@@ -981,26 +1010,7 @@ export function SpaceThemePicker({
     intensity: m.space_theme_intensity(),
     grain: m.space_theme_grain(),
   };
-  const presetLabels: Record<SpaceThemePresetName, string> = {
-    plain: m.space_theme_preset_plain(),
-    mist: m.space_theme_preset_mist(),
-    linen: m.space_theme_preset_linen(),
-    sand: m.space_theme_preset_sand(),
-    blush: m.space_theme_preset_blush(),
-    clay: m.space_theme_preset_clay(),
-    wisteria: m.space_theme_preset_wisteria(),
-    glacier: m.space_theme_preset_glacier(),
-    sage: m.space_theme_preset_sage(),
-    midnight: m.space_theme_preset_midnight(),
-    plum: m.space_theme_preset_plum(),
-    dusk: m.space_theme_preset_dusk(),
-    peony: m.space_theme_preset_peony(),
-    honey: m.space_theme_preset_honey(),
-    moss: m.space_theme_preset_moss(),
-    forest: m.space_theme_preset_forest(),
-    seaglass: m.space_theme_preset_seaglass(),
-    aurora: m.space_theme_preset_aurora(),
-  };
+  const presetLabels = presetLabelsOf(m);
   const chosen = presetOf(theme.points);
 
   return (
@@ -1019,7 +1029,7 @@ export function SpaceThemePicker({
     >
       <div className="comma-space-theme-picker__head">
         <div className="comma-space-theme-picker__name">
-          <span>{chosen ? presetLabels[chosen] : m.space_theme_custom()}</span>
+          <span>{spaceThemeName(m, theme)}</span>
           <span aria-hidden="true">{m.space_theme_custom()}</span>
         </div>
         <ButtonGroup

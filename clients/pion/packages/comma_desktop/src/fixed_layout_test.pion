@@ -1,0 +1,94 @@
+import "base64"
+import "comma_app_state"
+import "crypto"
+
+let bridge_root : String = "C:\\Users\\lin\\AppData\\Local\\surf.comma.desktop.staging"
+
+fn bridge_install(current~ : String = bridge_root + "\\current") -> VeloInstall {
+  VeloInstall::{ root: bridge_root, current, id: "surf.comma.desktop.staging", version: "2.0.0-pion.9", channel: "staging" }
+}
+
+fn bridge_build(keys~ : String = "", feed_base~ : String = "https://releases.example.com") -> BuildInfo {
+  parse_build_info("{\"version\":\"2.0.0-pion.9\",\"versionCode\":109,\"channel\":\"staging\",\"identity\":\"inherit\",\"feedBase\":\"" + feed_base + "\",\"updateKeys\":{\"active\":\"" + keys + "\"}}").unwrap_or(dev_build())
+}
+
+// (a folder's names and kinds; a write makes a plain file unless `sticks` is false)
+fn bridge_folder(there : Map[String, String], sticks~ : Bool = true) -> ((String) -> String, (String) -> Bool, signals::Ref[Int]) {
+  let writes = signals::ref_new(0)
+  let kind_of = fn(path : String) { there.get(path).unwrap_or("none") }
+  let write = fn(path : String) {
+    writes.v = writes.v + 1
+    if sticks { there.set(path, "file:1:2") }
+    sticks
+  }
+  (kind_of, write, writes)
+}
+
+test "a Velopack install is marked once as Invar's fixed layout" {
+  let there : Map[String, String] = Map::new()
+  let (kind_of, write, writes) = bridge_folder(there)
+  debug_assert(mark_layout_with(bridge_install(), kind_of, write) is Ok(_), "the first start marks it")
+  debug_assert(there.get(bridge_root + "\\.updater-fixed-layout") == Some("file:1:2"), "the mark is in the install's root")
+  debug_assert(mark_layout_with(bridge_install(), kind_of, write) is Ok(_), "a later start finds it")
+  debug_assert(writes.v == 1, "and writes nothing")
+  // (the updater's own folders beside the mark are what a marked install has)
+  there.set(bridge_root + "\\lkg", "dir")
+  debug_assert(mark_layout_with(bridge_install(), kind_of, write) is Ok(_), "marked before the updater made lkg")
+}
+
+test "a folder that could lose someone's files, or cannot be told, is never marked" {
+  for case in [("lkg", "dir"), ("staged", "dir"), ("lkg", "unknown"), ("staged", "other"), (".updater-fixed-layout", "dir"), (".updater-fixed-layout", "other"), (".updater-fixed-layout", "unknown")] {
+    let there : Map[String, String] = Map::new()
+    there.set(bridge_root + "\\" + case.0, case.1)
+    let (kind_of, write, writes) = bridge_folder(there)
+    debug_assert(mark_layout_with(bridge_install(), kind_of, write) is Err(_) && writes.v == 0, case.0 + " is " + case.1)
+  }
+  let (kind_of, write, writes) = bridge_folder(Map::new())
+  debug_assert(mark_layout_with(bridge_install(current=bridge_root + "\\app-2.0.0"), kind_of, write) is Err(_) && writes.v == 0, "not run from current")
+  let (kind_of, write, _) = bridge_folder(Map::new(), sticks=false)
+  debug_assert(mark_layout_with(bridge_install(), kind_of, write) is Err(_), "a mark that was not written is not claimed")
+}
+
+test "the signed feed is asked only with a key, a feed, the helper and the mark" {
+  let marked = signals::ref_new(0)
+  let mark = fn() -> Result[Unit, String] {
+    marked.v = marked.v + 1
+    Ok(())
+  }
+  let ask = fn(info : BuildInfo, helper : String) { unified_feed_with(info, bridge_install(), helper, mark) }
+  debug_assert(ask(bridge_build(), "file:1:2") is Err(_), "no key")
+  debug_assert(ask(bridge_build(keys="a", feed_base=""), "file:1:2") is Err(_), "no feed")
+  debug_assert(ask(bridge_build(keys="a"), "none") is Err(_), "no helper")
+  debug_assert(marked.v == 0, "nothing is marked for a build that stays with Velopack")
+  match ask(bridge_build(keys="a"), "file:1:2") {
+    Ok(url) => debug_assert(url.starts_with("https://releases.example.com/comma/pion/staging-inherit/win-x64/latest-"), url)
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(marked.v == 1, "marked")
+  debug_assert(unified_feed_with(bridge_build(keys="a"), bridge_install(), "file:1:2", fn() { Err("refused") }) is Err(_), "an unmarked install stays with Velopack")
+}
+
+test "Velopack is asked only where the signed feed has no manifest" {
+  let seed = "11111111111111111111111111111111".to_bytes()
+  let key = base64::encode(crypto::ed25519_public_key(seed).unwrap_or("".to_bytes()))
+  let keys = UpdateKeys::{ active: key, next: "" }
+  let url = "https://updates.example.com/latest.json"
+  let run = fn(answer : Result[Option[String], String]) -> (Int, Option[UpdateEv]) {
+    let asked = signals::ref_new(0)
+    let said : signals::Ref[Option[UpdateEv]] = signals::ref_new(None)
+    bridge_step(
+      fn() { answer },
+      fn(text : String) { assess_update_feed(text, url, 239, keys, "staging", 1900000000L) },
+      fn() { asked.v = asked.v + 1 },
+      fn(ev : UpdateEv) { said.v = Some(ev) },
+    )
+    (asked.v, said.v)
+  }
+  debug_assert(run(Ok(None)) is (1, None), "no manifest: Velopack's feed")
+  match run(Ok(Some(signed_update_test_feed(seed, "staging")))) {
+    (0, Some(ev)) => assert_pinned_update(ev)
+    _ => debug_assert(false, "a signed manifest is the answer")
+  }
+  debug_assert(run(Ok(Some(update_test_feed("staging") + ",\"versionCode\":240}"))) is (0, Some(UpdateEv::FeedFailed(comma_app_state::UpdateView::Untrusted))), "an unsigned manifest is refused, never passed on to Velopack")
+  debug_assert(run(Err("the feed answered 503")) is (0, Some(UpdateEv::FeedFailed(comma_app_state::UpdateView::UpdateNetworkError))), "a failed request is no missing manifest")
+}

@@ -802,8 +802,12 @@ describe("chat task panel", () => {
 
     await user.click(screen.getByTestId("chat-dock-attention-toggle"));
     expect(screen.getByTestId("chat-dock-attention-popover")).toBeVisible();
-    expect(screen.getByTestId("chat-dock-card-row-request:req_1")).toBeVisible();
-    expect(screen.getByTestId("chat-dock-card-row-question:msg_q1")).toBeVisible();
+    const secretRow = screen.getByTestId("chat-dock-card-row-request:req_1");
+    expect(secretRow).toBeVisible();
+    expect(secretRow).not.toHaveTextContent("Secret");
+    const questionRow = screen.getByTestId("chat-dock-card-row-question:msg_q1");
+    expect(questionRow).toBeVisible();
+    expect(questionRow).not.toHaveTextContent("Question");
     expect(screen.getByTestId("chat-task-item-cnv_review_1")).toBeVisible();
 
     await user.click(screen.getByTestId("chat-dock-card-row-question:msg_q1"));
@@ -1453,6 +1457,10 @@ describe("chat task panel", () => {
     // Open attention popover: dismissible rows expose Dismiss; non-dismissible decide question does not.
     await user.click(screen.getByTestId("chat-dock-attention-toggle"));
     expect(screen.getByTestId("chat-dock-attention-popover")).toBeVisible();
+    for (const id of ["msg_q1", "msg_q2", "msg_q3"]) {
+      const row = screen.getByTestId(`chat-dock-card-row-question:${id}`);
+      expect(row).not.toHaveTextContent("Question");
+    }
     const rowDismiss = screen.getByTestId("chat-dock-card-row-dismiss-question:msg_q2");
     expect(rowDismiss).toHaveAccessibleName("Dismiss: Is this yours to handle?");
     expect(

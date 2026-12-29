@@ -21,6 +21,8 @@ export interface AiInputRichTokenSegment {
    * the glyph is tinted to the token's text color.
    */
   iconMarkup?: string;
+  /** Visual variant for the rendered composer pill. */
+  variant?: "default" | "command";
   /** Text sent through the backwards-compatible string submission API. */
   plainText: string;
   data?: unknown;
@@ -50,6 +52,8 @@ export interface AiInputMenuItem {
   tokenLabel?: string;
   /** The token's glyph, when it is not the row's own icon. */
   tokenIconMarkup?: string;
+  /** Visual variant for the inserted composer pill. */
+  tokenVariant?: "default" | "command";
   /** Defaults to `${trigger}${id}`. */
   plainText?: string;
   /** Insert editable text instead of an atomic mention token. */

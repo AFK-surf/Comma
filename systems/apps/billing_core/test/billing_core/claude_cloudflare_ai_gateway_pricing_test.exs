@@ -3,13 +3,13 @@ defmodule BillingCore.ClaudeCloudflareAiGatewayPricingTest do
 
   use SystemsClock.Test, scope: ["Elixir.SalixStore", "Elixir.BillingCore"]
 
-  alias BillingCore.{Charges, State}
+  alias BillingCore.{Repo, RepoCharges}
 
   @catalog Path.expand("../../../salix_agent/priv/model_catalog.json", __DIR__)
 
   setup do
-    unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
-    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: true)
+    unless SystemsRuntime.Proc.whereis(Repo), do: start_supervised!(Repo)
+    owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Repo, shared: true)
     on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
   end
 
@@ -36,30 +36,47 @@ defmodule BillingCore.ClaudeCloudflareAiGatewayPricingTest do
     at = ~U[2026-11-30 00:00:00Z]
     short = [input: 89_000, cache_read: 10_000, cache_write: 1_000, output: 1_000]
     long = [input: 89_001, cache_read: 10_000, cache_write: 1_000, output: 1_000]
-    state = State.new(pricing_catalog: catalog("claude-haiku-5-5"))
 
-    for {usage, credits} <- [{short, 9_625}, {long, 48_125}] do
-      assert {:ok, %{charged_credits: ^credits}, _} =
-               Charges.charge_meter_event(%{
-                 state: state,
-                 billing_account_id: "pricing-test",
-                 source_key: "usage",
-                 resource_kind: "llm",
-                 provider: "cloudflare-ai-gateway",
-                 sku: "claude-haiku-5-5",
-                 metered_at: at,
-                 quantity: 0,
-                 typed_sink: false,
-                 meter_components:
-                   Enum.map(usage, fn {c, n} ->
-                     %{component: to_string(c), quantity: n, meter_unit: "token"}
-                   end)
-               })
+    for {usage, credits, rates} <- [
+          {short, 9_625, [0.1, 0.01, 0.125, 0.5]},
+          {long, 48_125, [0.5, 0.05, 0.625, 2.5]}
+        ] do
+      uniq = SystemsRuntime.Proc.unique_integer([:positive])
+
+      event = %{
+        repo: Repo,
+        billing_account_id: "acct_haiku_gateway_#{uniq}",
+        source_key: "haiku_gateway:#{uniq}",
+        resource_kind: "llm",
+        provider: "cloudflare-ai-gateway",
+        sku: "claude-haiku-5-5",
+        metered_at: at,
+        surface: "comma",
+        product_owner_type: "workspace",
+        product_owner_id: "ws_haiku_gateway_#{uniq}",
+        typed_sink: false,
+        meter_components:
+          Enum.map(usage, fn {component, quantity} ->
+            %{component: component, quantity: quantity, meter_unit: :token}
+          end)
+      }
+
+      assert {:ok,
+              %{id: id, status: "grace", charged_credits: ^credits, pricing_components: priced}} =
+               RepoCharges.charge_meter_event(event)
+
+      assert Enum.map(priced, &{&1.component, &1.quantity, &1.usd_micros_per_unit}) ==
+               Enum.map(Enum.zip(usage, rates), fn {{component, quantity}, rate} ->
+                 {component, quantity, rate}
+               end)
+
+      assert {:ok, %{id: ^id, status: "grace", charged_credits: ^credits, idempotent: true}} =
+               RepoCharges.charge_meter_event(event)
     end
   end
 
   defp prices(sku, provider) do
-    BillingCore.Repo.query!(
+    Repo.query!(
       """
       SELECT component, usd_micros_per_unit::text, effective_at, expires_at
       FROM meter_pricing_catalog
@@ -69,20 +86,5 @@ defmodule BillingCore.ClaudeCloudflareAiGatewayPricingTest do
       [provider, sku]
     ).rows
     |> Enum.map(&List.to_tuple/1)
-  end
-
-  defp catalog(sku) do
-    for {component, amount, effective_at, expires_at} <- prices(sku, "cloudflare-ai-gateway") do
-      %{
-        resource_kind: "llm",
-        provider: "cloudflare-ai-gateway",
-        sku: sku,
-        component: component,
-        meter_unit: "token",
-        usd_micros_per_unit: amount |> Float.parse() |> elem(0),
-        effective_at: effective_at,
-        expires_at: expires_at
-      }
-    end
   end
 end

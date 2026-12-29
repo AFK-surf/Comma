@@ -752,6 +752,8 @@ defmodule SalixIM.ConversationMessage do
       # A group triage investigation's chat scope, which its Worker's tools are
       # held to (`SalixAgent.GroupTriagePolicy`).
       "conversation_group_triage" => get_in(conversation, ["metadata", "group_triage"]),
+      # The chat its answers may go to (`SalixIM.PrivacyCftRouter.authorize_delivery/1`).
+      "conversation_privacy_cft" => get_in(conversation, ["metadata", "privacy_cft"]),
       "conversation_proactive_reflection" =>
         get_in(conversation, ["metadata", "proactive_reflection"]),
       "conversation_voice_device_access_denied" =>

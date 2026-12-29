@@ -67,8 +67,8 @@ pub fn wb_collab_emit_live(
 
 ///|
 /// Advances multi-AI cursor timers/expiry and `live` drag settle springs by `dt`.
-/// Strictly `.Paint`-only (`slot.bump_paint()`, zero layout invalidation). Only bumps `collab_rev` when an
-/// activity is pruned after its fade-out finishes. Returns `false` when idle so the frame ticker stops (`idle_2s == 0`).
+/// Strictly `.Paint`-only (`slot.bump_collab_paint()`, zero layout invalidation and zero board-wide `paint_rev` fan-out).
+/// Only bumps `collab_rev` when an activity is pruned after its fade-out finishes. Returns `false` when idle so the frame ticker stops (`idle_2s == 0`).
 pub fn wb_collab_tick(
   model : comma_app_state::AppModel,
   board_id : String,
@@ -88,7 +88,7 @@ pub fn wb_collab_tick(
   if pruned_any {
     slot.bump_collab()
   } else if still_animating {
-    slot.bump_paint()
+    slot.bump_collab_paint()
   }
   still_animating
 }

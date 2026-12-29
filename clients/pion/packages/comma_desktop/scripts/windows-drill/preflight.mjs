@@ -18,10 +18,14 @@
 //     node preflight.mjs --github-output "$GITHUB_OUTPUT"
 //   TRIGGER_RUN_NUMBER=... PUBLIC_BASE=https://... node preflight.mjs --resolve-auto-realhop --github-output "$GITHUB_OUTPUT"
 
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { dirname, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { signedRelease } from "../publish-release.mjs";
+import { signFeed } from "./standalone-feed.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TWOHOP = resolve(HERE, "twohop.ps1");
@@ -61,15 +65,19 @@ export const TWO_HOP_MODES = [
   "twohopt2",
   "twohophand",
   "twohopqc",
+  "twohoppa",
   "twohoplent",
   "twohoprest",
   "restart-now",
+  "unified",
   "realhop",
 ];
 // restart-standalone.ps1: two builds with an identity of their own (the comma-pion-<channel>-win-x64 artifacts), no
 // Electron app and no hop 1. transition_run is the build whose button is pressed, fix_run the newer one it takes.
 export const STANDALONE_MODES = ["restart-now-standalone"];
-const FIX_REQUIRED_MODES = new Set(["twohopqc", "twohophand", "twohoph1", "twohoph2", "restart-now"]);
+const FIX_REQUIRED_MODES = new Set(["twohopqc", "twohoppa", "twohophand", "twohoph1", "twohoph2", "restart-now", "unified"]);
+// (the build after the bridge)
+const THIRD_REQUIRED_MODES = new Set(["unified"]);
 const LOOPBACK_HOP1_MODES = new Set([
   "twohop",
   "twohopplain",
@@ -78,9 +86,11 @@ const LOOPBACK_HOP1_MODES = new Set([
   "twohoph2",
   "twohophand",
   "twohopqc",
+  "twohoppa",
   "twohoplent",
   "twohoprest",
   "restart-now",
+  "unified",
 ]);
 
 function parseBool(v) {
@@ -265,6 +275,9 @@ export function planAndValidateInputs(raw) {
   for (const mode of twohop) {
     if (FIX_REQUIRED_MODES.has(mode) && !isDigits(fixRun)) {
       throw new Error(`${mode} requires a numeric fix_run (got '${fixRun}')`);
+    }
+    if (THIRD_REQUIRED_MODES.has(mode) && !isDigits(thirdRun)) {
+      throw new Error(`${mode} requires a numeric third_run (got '${thirdRun}')`);
     }
   }
 
@@ -669,7 +682,42 @@ foreach ($c in @(
   $said = ""; try { & $path @loop @more -Hop1Override -RestartNow } catch { $said = $_.Exception.Message }
   if ($said -notlike $c.says) { throw "restart-now input refusal: expected '$($c.says)', got '$said'" }
 }
-foreach ($dep in @("hop2-faults.ps1", "restart-now.ps1", "restart-standalone.ps1", "quickchat-probe.ps1", "settings-check.ps1", "core-check.ps1", "firewall.ps1", "release-verify.ps1", "hand-verify.ps1", "hand-verify-check.ps1", "lsun-batch-verify.ps1", "lsun-batch-verify-check.ps1",
+# (twohoppa: refused without a fix package, and beside conflicting modes)
+foreach ($c in @(
+  @{ more = @{}; says = "scenario requires -Fix*" },
+  @{ more = @{ Fix = "fix"; QuickChat = $true }; says = "-PointAsk runs the Point to Ask*" },
+  @{ more = @{ Fix = "fix"; Lent = $true }; says = "-PointAsk runs the Point to Ask*" },
+  @{ more = @{ Fix = "fix"; HandApply = $true }; says = "-PointAsk runs the Point to Ask*" },
+  @{ more = @{ Fix = "fix"; BreakRoute = $true }; says = "-PointAsk runs the Point to Ask*" },
+  @{ more = @{ Fix = "fix"; Fault = "t1" }; says = "-PointAsk runs the Point to Ask*" },
+  @{ more = @{ Fix = "fix"; RestMinutes = 1 }; says = "-PointAsk runs the Point to Ask*" }
+)) {
+  $call = $loop.Clone()
+  foreach ($k in $c.more.Keys) { $call[$k] = $c.more[$k] }
+  $said = ""; try { & $path @call -Hop1Override -PointAsk } catch { $said = $_.Exception.Message }
+  if ($said -notlike $c.says) { throw "twohoppa input refusal: expected '$($c.says)', got '$said'" }
+}
+$PionData = "C:/keep/pion-data"; $HostLogs = "C:/keep/host-logs"
+. (Join-Path (Split-Path -Parent $path) "pointask-probe-check.ps1")
+if ($PionData -cne "C:/keep/pion-data" -or $HostLogs -cne "C:/keep/host-logs") { throw "dot-sourcing pointask-probe-check.ps1 must not overwrite caller PionData/HostLogs" }
+if (@(Test-PointAskProbe $null | Where-Object { $_.ok }).Count -ne 0) { throw "Test-PointAskProbe null must fail all 3 checks" }
+$paWin32 = @([pscustomobject]@{ FrameworkId = "Win32"; IsButton = $true; Name = "Close" })
+$paOpen = @([pscustomobject]@{ FrameworkId = "mbui"; IsButton = $true; Name = "Close settings" })
+$paMain = @([pscustomobject]@{ FrameworkId = "mbui"; IsButton = $true; Name = "New chat" })
+$paSt = @{ n = 0; esc = 0 }
+if (Wait-SettingsModalClosed { $paSt.n++; if ($paSt.n -eq 1) { return $paWin32 }; return $paOpen } { $paSt.esc++ } @("Close settings") @("Keyboard shortcuts") @("Point to Ask") 100 15) { throw "Wait-SettingsModalClosed must not pass on Win32-only then settings-open" }
+if ($paSt.esc -ne 1) { throw "Wait-SettingsModalClosed must send Esc once when settings still open" }
+if (Wait-SettingsModalClosed { @() } { } @("Close settings") @("Keyboard shortcuts") @("Point to Ask") 60 15) { throw "Wait-SettingsModalClosed must fail on empty tree" }
+if (-not (Wait-SettingsModalClosed { $paMain } { } @("Close settings") @("Keyboard shortcuts") @("Point to Ask") 60 15)) { throw "Wait-SettingsModalClosed must pass on mbui non-settings snapshot" }
+foreach ($c in @(
+  @{ more = @{ Fix = "fix" }; says = "-Unified requires*" },
+  @{ more = @{ Fix = "fix"; Third = "third"; RestartNow = $true }; says = "-Unified follows*" }
+)) {
+  $more = $c.more
+  $said = ""; try { & $path @loop @more -Hop1Override -Unified } catch { $said = $_.Exception.Message }
+  if ($said -notlike $c.says) { throw "unified input refusal: expected '$($c.says)', got '$said'" }
+}
+foreach ($dep in @("hop2-faults.ps1", "restart-now.ps1", "unified-hop.ps1", "restart-standalone.ps1", "quickchat-probe.ps1", "pointask-probe.ps1", "pointask-probe-check.ps1", "settings-check.ps1", "core-check.ps1", "firewall.ps1", "release-verify.ps1", "hand-verify.ps1", "hand-verify-check.ps1", "lsun-batch-verify.ps1", "lsun-batch-verify-check.ps1",
                    "winvm-btier.ps1", "winvm-cases.ps1", "winvm-btier-check.ps1")) {
   $depPath = Join-Path (Split-Path -Parent $path) $dep
   if (-not (Test-Path -LiteralPath $depPath -PathType Leaf)) {
@@ -758,7 +806,7 @@ $ending | Add-Member ScriptMethod WaitForExit { param($Ms) $this.gone }
 if (Restart-Ended $ending) { throw "Restart-Ended: a process still ending taken for ended" }
 $ending.gone = $true
 if (-not (Restart-Ended $ending)) { throw "Restart-Ended: an ended process not seen" }
-foreach ($fn in @("Read-Release", "Assert-Newer", "Read-Package", "Read-HandOver", "Test-RestartStandalone")) {
+foreach ($fn in @("Read-Release", "New-Feed", "Assert-Newer", "Read-Package", "Read-HandOver", "Test-RestartStandalone")) {
   $node = $aloneAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
   if (-not $node) { throw "missing function $fn in restart-standalone.ps1" }
   Invoke-Expression $node.Extent.Text
@@ -790,15 +838,14 @@ $rel = Join-Path ([System.IO.Path]::GetTempPath()) "comma-preflight-$([guid]::Ne
 $null = New-Item -ItemType Directory -Path $rel
 try {
   $said = ""; try { $null = Read-Release $rel "source" } catch { $said = $_.Exception.Message }
-  if ($said -notlike "source: no release.json*") { throw "a folder without a release: got '$said'" }
+  if ($said -notlike "source: no build.json*") { throw "a folder without a release: got '$said'" }
   $setup = Join-Path $rel "Comma-Staging-42-x64-win.exe"
   [System.IO.File]::WriteAllText($setup, "setup")
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $z = [System.IO.Compression.ZipFile]::Open(($setup -replace '\\.exe$', '.zip'), "Create")
   foreach ($n in @("Comma.exe", "resources/native/win32/x64/synch.exe", "resources/build.json")) { $w = [System.IO.StreamWriter]::new($z.CreateEntry("Comma-windows-x86_64/$n").Open()); $w.Write("x"); $w.Dispose() }
   $z.Dispose()
-  $sum = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
-  [System.IO.File]::WriteAllText((Join-Path $rel "release.json"), (@{ version = "0.1.42"; versionCode = 42; file = "Comma-Staging-42-x64-win.exe"; sha256 = $sum; size = 5 } | ConvertTo-Json))
+  [System.IO.File]::WriteAllText((Join-Path $rel "build.json"), (@{ version = "0.1.42"; build = 42; file = "Comma-Staging-42-x64-win.exe" } | ConvertTo-Json))
   $r = Read-Release $rel "source"
   if ($r.code -ne 42 -or $r.setup -cne $setup) { throw "Read-Release: $($r | ConvertTo-Json -Compress)" }
   $pkg = Read-Package $r.zip
@@ -806,9 +853,9 @@ try {
   Assert-Newer ([pscustomobject]@{ code = 41 }) $r
   $said = ""; try { Assert-Newer $r $r } catch { $said = $_.Exception.Message }
   if ($said -notlike "*is not newer*") { throw "the same build twice: got '$said'" }
-  [System.IO.File]::WriteAllText($setup, "other")
-  $said = ""; try { $null = Read-Release $rel "target" } catch { $said = $_.Exception.Message }
-  if ($said -notlike "target: *its release.json says*") { throw "a changed installer: got '$said'" }
+  New-Feed $r (Join-Path $rel "feed")
+  $fed = Get-Content -Raw -LiteralPath (Join-Path $rel "feed/release.json") | ConvertFrom-Json
+  if ($fed.versionCode -ne 42 -or $fed.size -ne 5 -or $fed.sha256 -cne (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $rel "feed/$($fed.file)")).Hash.ToLowerInvariant()) { throw "New-Feed: $($fed | ConvertTo-Json -Compress)" }
 } finally { Remove-Item -Recurse -Force -LiteralPath $rel }
 $funcs = @("Test-IsMainAppProcess", "Test-RestWindowComplete", "Format-Invariant", "Pion-Number", "Ver-Compare", "Test-RealHop2", "Real-ReadCap", "Channel-Paths")
 foreach ($fn in $funcs) {
@@ -1191,6 +1238,11 @@ async function runSelfTest() {
     "must be newer than bridge version",
   );
   mustThrow(
+    "unified missing third_run",
+    () => planAndValidateInputs({ scenarios: "unified", transition_run: "48864534597", fix_run: "48864534598", hop1_override: "true" }),
+    "unified requires a numeric third_run",
+  );
+  mustThrow(
     "twohophand missing fix_run",
     () => planAndValidateInputs({ scenarios: "twohophand", transition_run: "48864534597", hop1_override: "true" }),
     "requires a numeric fix_run",
@@ -1211,6 +1263,21 @@ async function runSelfTest() {
     () => planAndValidateInputs({ scenarios: "restart-now", transition_run: "48864534597", fix_run: "48864534598" }),
     "require hop1_override=true",
   );
+  // twohoppa: opt-in only, requires fix_run and hop1_override=true
+  for (const asked of ["twohoppa", "twohopqc,twohoppa"]) {
+    const p = planAndValidateInputs({ scenarios: asked, transition_run: "48864534597", fix_run: "48864534598", hop1_override: "true" });
+    if (p.twohop.join() !== asked || p.scenarios.length !== 0) throw new Error(`self-test FAIL [${asked}]: ${JSON.stringify(p)}`);
+  }
+  mustThrow(
+    "twohoppa missing fix_run",
+    () => planAndValidateInputs({ scenarios: "twohoppa", transition_run: "48864534597", hop1_override: "true" }),
+    "requires a numeric fix_run",
+  );
+  mustThrow(
+    "twohoppa without hop1_override",
+    () => planAndValidateInputs({ scenarios: "twohoppa", transition_run: "48864534597", fix_run: "48864534598" }),
+    "require hop1_override=true",
+  );
   if (planAndValidateInputs({ scenarios: "all" }).twohop.length !== 0) throw new Error("self-test FAIL [all runs no two-hop scenario]");
 
   // restart-now-standalone: a job of its own, by name only; two different runs of own-identity builds, no hop 1
@@ -1224,6 +1291,22 @@ async function runSelfTest() {
     for (const l of ['standalone=["restart-now-standalone"]', "transition_run=48864534597", "fix_run=48864534598", `channel=${channel}`]) {
       if (!out.includes(l)) throw new Error(`self-test FAIL [restart-now-standalone, handed to its job]: no ${l} in ${out.join(" | ")}`);
     }
+  }
+  // (its feed: signed for the channel by the key left in the installed build.json, whose other words stay)
+  const feedDir = mkdtempSync(join(tmpdir(), "comma-preflight-"));
+  try {
+    const [build, manifest] = [join(feedDir, "build.json"), join(feedDir, "release.json")];
+    const words = { version: "0.1.42", versionCode: 42, file: "Comma-Staging-42-x64-win.exe", sha256: "ab".repeat(32), size: 5 };
+    writeFileSync(build, `\uFEFF${JSON.stringify({ version: "0.1.41", versionCode: 41, updateKeys: { active: "real", next: "real2" } })}`);
+    writeFileSync(manifest, JSON.stringify(words));
+    signFeed(build, manifest, "staging");
+    const { updateKeys, ...rest } = JSON.parse(readFileSync(build, "utf8"));
+    const signed = signedRelease(readFileSync(manifest, "utf8"), [updateKeys.active], { kind: "comma-desktop-windows-x64", channel: "staging" });
+    if (signed.build !== 42 || signed.file !== words.file || updateKeys.next || JSON.stringify(rest) !== '{"version":"0.1.41","versionCode":41}') {
+      throw new Error(`self-test FAIL [restart-now-standalone, its signed feed]: ${JSON.stringify({ signed, updateKeys, rest })}`);
+    }
+  } finally {
+    rmSync(feedDir, { recursive: true, force: true });
   }
   if (planAndValidateInputs({ scenarios: "all" }).standalone.length !== 0) throw new Error("self-test FAIL [all runs no standalone scenario]");
   mustThrow("restart-now-standalone missing fix_run", () => planAndValidateInputs({ ...alone, fix_run: "" }), "requires numeric transition_run and fix_run");

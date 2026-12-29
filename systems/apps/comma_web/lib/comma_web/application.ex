@@ -153,7 +153,8 @@ defmodule CommaWeb.Application do
         [
           CommaWeb.ProactiveFileThread,
           {SystemsRuntime.TaskSupervisor, name: CommaWeb.ProactiveFileThread.Tasks},
-          {SystemsRuntime.TaskSupervisor, name: CommaWeb.ProactiveEvidence.Tasks}
+          {SystemsRuntime.TaskSupervisor, name: CommaWeb.ProactiveEvidence.Tasks},
+          CommaWeb.HomeWidgetRefresh
         ] ++
         [{SystemsRuntime.TaskSupervisor, name: CommaWeb.LinearAgent.TaskSupervisor}] ++
         [

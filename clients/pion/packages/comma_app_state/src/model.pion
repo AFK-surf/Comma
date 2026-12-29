@@ -344,6 +344,8 @@ pub enum Effect {
   AgentBrowser(AgentBrowserFx)
   // What Router Chat threads ask of the core (router_threads.pion).
   RouterThreads(RtFx)
+  // What Home's Spaces ask of the core (home_spaces.pion).
+  Spaces(SpacesFx)
 }
 
 ///|
@@ -467,6 +469,8 @@ pub enum AppAction {
   SendDirect(String, String, String, String)
   // How the send under a key went: 0 going, 1 taken, 2 failed, with why.
   DirectSendSaid(String, Int, String)
+  // Refused at once, no row of it made anywhere; told before its `DirectSendSaid(key, 2, why)`.
+  DirectSendMadeNothing(String)
   SignOut
   AccountLoaded(Account)
   ChatLoaded(String, Array[Message])
@@ -725,6 +729,8 @@ pub enum AppAction {
   AgentBrowser(AgentBrowserAct)
   // Router Chat threads on Home (router_threads.pion).
   RouterThreads(RtAct)
+  // Home's Spaces and widgets (home_spaces.pion).
+  Spaces(SpacesAct)
 }
 
 ///|
@@ -947,6 +953,7 @@ pub struct AppModel {
   shortcut_seq_state : signals::Signal[(String, Array[String])]
   // (the chord held while a shortcut is recorded, by its target: kept once its key is let go)
   shortcut_preview_state : signals::Signal[Option[(String, KeyPress)]]
+  pub point_to_ask_rebind_seq : signals::Signal[Int]
   // Settings › Model & API's page (models_page.pion): its rows, or one of its second-level pages in their place.
   models_page : signals::Signal[ModelsPage]
   // What went wrong there, by what was changed.
@@ -1003,6 +1010,8 @@ pub struct AppModel {
   // The sends made apart from a composer (AppAction::SendDirect) as they stand: (key, 0 going / 1 taken / 2 failed,
   // why): every one going, and the newest 16 ended.
   direct_sends : signals::Signal[Array[(String, Int, String)]]
+  // Keys of direct sends refused before any row was made anywhere (newest 16): `AppAction::DirectSendMadeNothing`.
+  direct_sends_nothing : signals::Signal[Array[String]]
   // This device's sends made when the floating Router was last opened (AppModel::set_router_open): the send that opens
   // it, made after, is the one it keeps in view; one made before is not.
   router_opened_at : signals::Signal[Int]
@@ -1094,6 +1103,8 @@ pub struct AppModel {
   new_task_open : signals::Signal[Bool]
   // Router Chat threads on Home (router_threads.pion).
   rt : RouterThreadsModel
+  // Home's Spaces and widgets (home_spaces.pion).
+  spaces_home : HomeSpacesModel
 }
 
 ///|
@@ -1227,7 +1238,8 @@ pub fn AppModel::new(
     drive_spaces: signals::signal(spaces),
     new_task: signals::signal(None),
     new_tasks: 0,
-    settings_feed: signals::signal(settings_feed_empty),
+    // (each of a Settings page's rows reads it, and the shell for the Home it shows)
+    settings_feed: signals::broadcast_signal(settings_feed_empty),
     settings_net: signals::signal(settings_net_empty),
     devices: signals::signal(devices_feed_empty),
     computers_watched: signals::signal(0),
@@ -1245,6 +1257,7 @@ pub fn AppModel::new(
     settings_dialog: signals::signal(SettingsDialog::NoDialog),
     shortcut_seq_state: signals::signal(("", [])),
     shortcut_preview_state: signals::signal(None),
+    point_to_ask_rebind_seq: signals::signal(0),
     models_page: signals::signal(ModelsPage::ModelsRoot),
     models_refusals: signals::signal(models_refusals_none),
     models_checks: signals::ref_new([]),
@@ -1280,6 +1293,7 @@ pub fn AppModel::new(
     sent_rows: signals::signal([]),
     sends_made: signals::signal(0),
     direct_sends: signals::signal([]),
+    direct_sends_nothing: signals::signal([]),
     router_opened_at: signals::signal(0),
     new_task_devices: signals::signal([]),
     new_task_roster: signals::signal(None),
@@ -1332,6 +1346,7 @@ pub fn AppModel::new(
     quick_chat: QuickChatModel::new(),
     new_task_open: signals::signal(false),
     rt: RouterThreadsModel::new(),
+    spaces_home: HomeSpacesModel::new(),
   }
   m.rt_watch_route()
   m.refold()
@@ -1339,9 +1354,9 @@ pub fn AppModel::new(
 }
 
 ///|
-/// Whether the unified Home Spaces shell (`home_spaces_enabled` desktop flag) is active.
-pub fn AppModel::home_spaces_enabled(self : AppModel) -> Bool {
-  self.settings_feed.get().home_spaces_enabled
+/// Home Spaces & Widgets is generally available for every window.
+pub fn AppModel::home_spaces_enabled(_self : AppModel) -> Bool {
+  true
 }
 
 ///|
@@ -2494,6 +2509,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         self.ui.attachments.set([])
         self.ui.draft.set((0, ""))
         self.ui.draft_queue.clear()
+        if self.ui.tray_chat_front.untracked() {
+          self.ui.tray_chat_front.set(false)
+        }
         self.rich.quotes.set([])
         self.rich.last_sent_quotes.clear()
         self.attachment_order.clear()
@@ -2744,6 +2762,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.draft_queue.clear()
       self.ui.screen_recent.clear()
       self.ui.router_open.set(false)
+      if self.ui.tray_chat_front.untracked() {
+        self.ui.tray_chat_front.set(false)
+      }
       self.ui.workspace_gen.set(signals::untracked(fn() { self.ui.workspace_gen.get() }) + 1)
       self.ui.workspaces.set([])
       self.ui.workspace_id.set("")
@@ -2884,18 +2905,27 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::SendTo(thread, words) => self.send_to_thread(thread, words)
     AppAction::SendDirect(thread, words, key, replaces) => {
       if words.trim(" \t\r\n").to_string() == "" || signals::untracked(fn() { self.task_archived(thread) }) {
+        if self.tray_chat_here() {
+          self.direct_send_mark_nothing(key)
+        }
         self.direct_send_set(key, 2, "refused")
         return []
       }
+      self.direct_send_clear_nothing(key)
       self.direct_send_set(key, 0, "")
       [Effect::SendDirect(thread, words, key, replaces)]
     }
+    AppAction::DirectSendMadeNothing(key) => {
+      self.direct_send_mark_nothing(key)
+      none
+    }
     AppAction::DirectSendSaid(key, state, why) => {
       self.direct_send_set(key, state, why)
+      self.refresh_sent(key, state)
       if state == 2 {
         self.control_released(key)
       }
-      none
+      self.follow_asks()
     }
     AppAction::SignOut => [Effect::SignOut]
     AppAction::AccountLoaded(a) => {
@@ -2930,7 +2960,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         }
         self.sent_rows.set(next)
       }
-      none
+      self.follow_asks()
     }
     AppAction::ChatLoaded(id, msgs) => {
       self.settle_asks(msgs)
@@ -2948,7 +2978,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if id == "home" {
         self.chat.set(msgs)
       }
-      none
+      self.follow_asks()
     }
     AppAction::ThreadTitleLoaded(id, title) => {
       if id != "" && title != "" {
@@ -2966,7 +2996,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::Clock(ms) => {
       self.clock.set(ms)
-      none
+      self.follow_asks()
     }
     AppAction::InboxStep(step) => {
       let current = match signals::untracked(fn() { self.route.get() }) { Route::InboxOpen(id) => Some(id); _ => None }
@@ -3157,6 +3187,11 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
           more
         }
         PaletteEntry::PaletteMenu(c) => self.run_menu_command(c)
+        // (on Home, now or as soon as it shows: its page brings its left side back and does it)
+        PaletteEntry::PaletteHome(c) => {
+          self.spaces_home.asked.set(Some(c))
+          self.dispatch(AppAction::Navigate(Route::Home))
+        }
         PaletteEntry::PaletteMeetingBot => self.dispatch(AppAction::Settings(SettingsAction::Dialog(SettingsDialog::MeetingBotJoin)))
         PaletteEntry::PaletteAction(s) => shortcut_effect(self, s)
         PaletteEntry::PaletteFile(id) =>
@@ -3820,6 +3855,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::Rich(x) => self.apply_rich(x)
     AppAction::QuickChat(x) => self.apply_quick_chat(x)
     AppAction::RouterThreads(x) => self.apply_rt(x)
+    AppAction::Spaces(x) => self.apply_spaces(x)
   }
 }
 
@@ -3927,6 +3963,42 @@ fn AppModel::open_task_link(self : AppModel, l : AppLink) -> Array[Effect] {
     AppLink::LinkTask(_, group, task) | AppLink::LinkInbox(_, group, task) => if group != "" { [Effect::More(MoreCmd::OpenTaskIn(group, task))] } else { [] }
     _ => []
   }
+}
+
+///|
+/// The desktop/Web Task detail route for `task_id`: preserves the active `Tasks` view and status filter when already on
+/// `Route::Tasks`, otherwise uses the saved `tasks_view` with no filter.
+pub fn AppModel::task_detail_route(self : AppModel, task_id : String) -> Route {
+  match signals::untracked(fn() { self.route.get() }) {
+    Route::Tasks(view, filter, _) => Route::Tasks(view, filter, Some(task_id))
+    _ => Route::Tasks(signals::untracked(fn() { self.tasks_view.get() }), None, Some(task_id))
+  }
+}
+
+///|
+/// Navigates to `task_id`'s full Task detail page (`task_detail_route`), collapsing the floating Router window if open
+/// so it never covers the opened Task detail or whiteboard. Returns the resulting `Effect`s for callers inside
+/// `dispatch` (such as `SidebarAct::ExpandTask`).
+pub fn AppModel::navigate_to_task_detail(self : AppModel, task_id : String) -> Array[Effect] {
+  let fx = self.dispatch(AppAction::Navigate(self.task_detail_route(task_id)))
+  if signals::untracked(fn() { self.ui.router_open.get() }) {
+    self.set_router_open(false)
+  }
+  fx
+}
+
+///|
+/// Navigates to `task_id`'s full Task detail page through `act_within` and delivers effects to sinks (for UI and model
+/// entry points outside `dispatch`).
+pub fn AppModel::open_task_detail(self : AppModel, task_id : String) -> Unit {
+  (act_within.v)(fn() {
+    let fx = self.navigate_to_task_detail(task_id)
+    for e in fx {
+      for f in self.sinks {
+        f(e)
+      }
+    }
+  })
 }
 
 ///|
@@ -4046,7 +4118,8 @@ pub fn AppModel::ask_local(self : AppModel, id : String) -> AskLocal {
 /// The moment the request cards count their time left from: the host's clock as last told for them, else the model's.
 pub fn AppModel::ask_now(self : AppModel) -> Int64 {
   let n = self.asks_now.get()
-  if n > 0L { n } else { self.clock.get() }
+  let c = self.clock.get()
+  if n > c { n } else { c }
 }
 
 // (the values a card sent are let go once the server took them: its request no longer has an answer on its way nor a

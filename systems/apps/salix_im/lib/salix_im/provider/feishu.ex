@@ -272,7 +272,12 @@ defmodule SalixIM.Provider.Feishu do
     with :ok <- require_media_target(api, params),
          :ok <- require_param(params, "path"),
          {:ok, upload} <-
-           read_agent_upload_stream(agent_id, params["path"], params["blob_ref"]),
+           read_agent_upload_stream(
+             agent_id,
+             params["path"],
+             params["blob_ref"],
+             params["file_name"]
+           ),
          :ok <- validate_upload_size(media_api, upload.size),
          {:ok, resolved_target} <-
            if(api == "feishu.reply_file",
@@ -1296,7 +1301,8 @@ defmodule SalixIM.Provider.Feishu do
         {:ok, nil}
 
       path ->
-        with {:ok, upload} <- read_agent_upload_stream(agent_id, path, params["blob_ref"]),
+        with {:ok, upload} <-
+               read_agent_upload_stream(agent_id, path, params["blob_ref"], params["file_name"]),
              api = if(image?(upload.filename), do: "feishu.send_image", else: "feishu.send_file"),
              :ok <- validate_upload_size(api, upload.size) do
           {:ok, Map.put(upload, :api, api)}
@@ -1509,8 +1515,9 @@ defmodule SalixIM.Provider.Feishu do
   defp upload_media(connect, "feishu.send_file", filename, stream, size),
     do: API.upload_file(connect, filename, stream, size)
 
-  defp read_agent_upload_stream(agent_id, path, blob_ref) do
+  defp read_agent_upload_stream(agent_id, path, blob_ref, file_name) do
     path = str(path)
+    preferred_name = blank_default(str(file_name), Path.basename(path))
 
     cond do
       path == "" ->
@@ -1523,7 +1530,7 @@ defmodule SalixIM.Provider.Feishu do
         case SalixIM.Ports.AgentWorkspace.read_ref_stream(
                agent_id,
                blob_ref,
-               Path.basename(path)
+               preferred_name
              ) do
           {:ok, stream, size, filename}
           when is_integer(size) and size >= 0 and is_binary(filename) ->
@@ -1544,7 +1551,8 @@ defmodule SalixIM.Provider.Feishu do
              %{
                stream: stream,
                size: size,
-               filename: blank_default(filename, Path.basename(path))
+               filename:
+                 blank_default(str(file_name), blank_default(filename, Path.basename(path)))
              }}
 
           {:error, :not_found} ->

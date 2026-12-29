@@ -35,6 +35,11 @@ defmodule SalixWeb.LiveControl.DeviceAdapter do
   @impl true
   def act(t, payload), do: call(t, "act", payload)
   @impl true
+  def cancel_act(t, payload) do
+    with {:ok, _} <- call(t, "cancel_act", payload), do: :ok
+  end
+
+  @impl true
   def heartbeat(t) do
     with {:ok, _} <- call(t, "heartbeat", %{}), do: :ok
   end

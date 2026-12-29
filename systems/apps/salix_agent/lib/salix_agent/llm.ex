@@ -205,21 +205,30 @@ defmodule SalixAgent.LLM do
         |> maybe_put("max_account_attempts", Keyword.get(opts, :max_account_attempts))
         |> Map.put("model_purpose", Keyword.get(opts, :model_purpose, :image_generation))
 
-      images =
-        Enum.map(Keyword.get(opts, :input_images, []), fn img ->
-          %{
-            "type" => "input_image",
-            "image_url" => "data:" <> img.mime_type <> ";base64," <> Base.encode64(img.data)
-          }
-        end)
+      input_images = Keyword.get(opts, :input_images, [])
 
-      metered_call(:generate_image, route, wrapped_call, nil, %{
-        messages: [
+      archive_messages = fn ->
+        images =
+          Enum.map(input_images, fn img ->
+            mime = img[:mime_type] || img["mime_type"] || "image/png"
+            data = img[:data] || img["data"] || <<>>
+
+            %{
+              "type" => "input_image",
+              "image_url" => "data:" <> mime <> ";base64," <> Base.encode64(data)
+            }
+          end)
+
+        [
           %{
             "role" => "user",
             "content" => [%{"type" => "input_text", "text" => prompt}] ++ images
           }
-        ],
+        ]
+      end
+
+      metered_call(:generate_image, route, wrapped_call, nil, %{
+        messages: archive_messages,
         tools: [],
         identity: identity
       })
@@ -828,9 +837,12 @@ defmodule SalixAgent.LLM do
         opt(llm_opts, :entrypoint) || ctx(billing_context, "entrypoint") || "llm_dispatch",
       actor_type: opt(llm_opts, :actor_type) || ctx(billing_context, "actor_type") || "system",
       model: opt(llm_opts, :model),
+      catalog_model: opt(llm_opts, :catalog_model),
+      channel: opt(llm_opts, :channel),
       protocol: opt(llm_opts, :protocol),
       provider: LLMProvider.provider(llm_opts),
       tenant_account_pool: SalixAgent.AccountPool.owns_route?(llm_opts),
+      platform_route: SalixAgent.AccountPool.platform_route?(llm_opts),
       credential_scope: opt(llm_opts, :credential_scope),
       billing_context: billing_context,
       salix_agent_id: agent_id,

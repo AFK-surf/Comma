@@ -1072,9 +1072,9 @@ defmodule Comma.OpenThreads do
   owner opens it again. It takes the profile lock that recording holds, so a
   correction and an extraction never overwrite each other.
   """
-  def set_status(profile_id, id, status, now \\ SystemsClock.utc_now())
+  def set_status(profile_id, id, status, now \\ SystemsClock.utc_now(), expected_version \\ nil)
 
-  def set_status(profile_id, id, status, now)
+  def set_status(profile_id, id, status, now, expected_version)
       when is_binary(profile_id) and is_binary(id) and status in @statuses do
     with {:ok, uuid} <- Ecto.UUID.cast(id) do
       # The extraction records under this lock, so a correction lands wholly
@@ -1086,6 +1086,9 @@ defmodule Comma.OpenThreads do
 
         case Repo.get_by(OpenThread, id: uuid, profile_id: profile_id) do
           %OpenThread{} = thread ->
+            if expected_version && review_version(thread) != expected_version,
+              do: Repo.rollback(:proactive_target_required)
+
             corrected_at = if status == "open", do: nil, else: now
 
             thread
@@ -1106,7 +1109,7 @@ defmodule Comma.OpenThreads do
     end
   end
 
-  def set_status(_profile_id, _id, _status, _now), do: {:error, :invalid_open_thread}
+  def set_status(_profile_id, _id, _status, _now, _version), do: {:error, :invalid_open_thread}
 
   @doc "Deletes all of the profile's threads."
   def purge(profile_id) when is_binary(profile_id) do

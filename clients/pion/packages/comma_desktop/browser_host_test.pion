@@ -124,6 +124,8 @@ test "browser P1-292, P1-177: a tab is a web view of the open web itself, never 
   debug_assert(rig.t.browser_partition(id) == Some("comma-browser") && rig.t.browser_persistent(id), "a browser view, its data kept on the device: \{rig.t.browser_partition(id).unwrap_or("none")}")
   debug_assert(rig.now(tab).url == "https://github.com/login" && !rig.now(tab).can_back && !rig.now(tab).can_forward, "at its address, a first page")
   rig.t.browser_follows(id, "https://github.com/session", user_gesture=true)
+  // (signal that the destination document has committed in the isolated world while subresources are still loading)
+  rig.t.browser_isolated_says(id, "{}")
   rig.t.browser_page(id, title="Sign in", loading=true)
   rig.t.browser_progress(id, 0.4)
   rig.t.frame(ms=16.0)

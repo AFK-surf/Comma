@@ -531,3 +531,78 @@ test("live control validates batch and key.repeat, uses 15s batch timeout, and f
   assert.equal(timedOut.reason, "transport_error");
   assert.equal(timedOut.elapsed_ms, 15_000);
 });
+
+test("cancel_act forwards concurrently with in-flight act without closing session and acks when not ready", unix, async (t) => {
+  const f = await fixture(t);
+  // Invalid action_id -> invalid_params
+  assert.equal((await f.call("cancel_act", { action_id: " " })).code, "invalid_params");
+  // Not ready / unopened -> immediate ack without touching daemon
+  assert.deepEqual(await f.call("cancel_act", { action_id: "a1" }), ack);
+  assert.equal(f.seen.length, 0);
+
+  const { socket } = await f.open();
+  const inFlight = f.call("act", click);
+  const { message: actReq } = await f.next();
+  assert.equal(actReq.op, "act");
+
+  const cancelling = f.call("cancel_act", { action_id: "a1" });
+  const { message: cancelReq } = await f.next();
+  assert.deepEqual(cancelReq, { id: cancelReq.id, op: "cancel_act", action_id: "a1" });
+  socket.write(line({ ...ack, id: cancelReq.id }));
+  assert.deepEqual(await cancelling, { ...ack, id: cancelReq.id });
+
+  // Session remains alive and in-flight act still resolves cleanly
+  const cancelledReceipt = {
+    ...unknown, id: actReq.id, outcome: "posted", reason: "cancelled", post_action_ts_ms: 55, elapsed_ms: 10,
+  };
+  socket.write(line(cancelledReceipt));
+  assert.deepEqual(await inFlight, cancelledReceipt);
+
+  const hb = f.call("heartbeat");
+  const { message: hbReq } = await f.next();
+  socket.write(line({ ...ack, id: hbReq.id }));
+  assert.deepEqual(await hb, { ...ack, id: hbReq.id });
+});
+
+test("cancel_act error from legacy daemon or 1500ms timeout never closes session or breaks in-flight act", unix, async (t) => {
+  const f = await fixture(t);
+  const { socket } = await f.open();
+
+  // 1) Legacy daemon returns unsupported_action -> session stays open, in-flight act completes normally
+  const act1 = f.call("act", { ...click, action_id: "legacy-a1" });
+  const { message: act1Req } = await f.next();
+  const cancel1 = f.call("cancel_act", { action_id: "legacy-a1" });
+  const { message: cancel1Req } = await f.next();
+  const unsupported = { id: cancel1Req.id, ok: false, type: "error", code: "unsupported_action", message: "Unsupported op: cancel_act" };
+  socket.write(line(unsupported));
+  assert.deepEqual(await cancel1, unsupported);
+
+  const receipt1 = { ...unknown, id: act1Req.id, action_id: "legacy-a1", outcome: "posted", reason: null, post_action_ts_ms: 60, elapsed_ms: 5 };
+  socket.write(line(receipt1));
+  assert.deepEqual(await act1, receipt1);
+
+  // 2) cancel_act times out at 1500ms -> pending cleaned up, session stays open, in-flight act completes normally
+  const act2 = f.call("act", { ...click, action_id: "timeout-a2" });
+  const { message: act2Req } = await f.next();
+  let cancelSettled = false;
+  const cancel2 = f.call("cancel_act", { action_id: "timeout-a2" }).then((r) => { cancelSettled = true; return r; });
+  const { message: cancel2Req } = await f.next();
+  await f.advance(1499);
+  assert.equal(cancelSettled, false);
+  await f.advance(1);
+  const cancel2Reply = await cancel2;
+  assert.equal(cancel2Reply.type, "error");
+  assert.equal(cancel2Reply.code, "transport_error");
+
+  // Late ack for timed-out cancel_act is ignored; in-flight act2 still succeeds
+  socket.write(line({ ...ack, id: cancel2Req.id }));
+  const receipt2 = { ...unknown, id: act2Req.id, action_id: "timeout-a2", outcome: "posted", reason: null, post_action_ts_ms: 65, elapsed_ms: 1600 };
+  socket.write(line(receipt2));
+  assert.deepEqual(await act2, receipt2);
+
+  // Heartbeat confirms session is still open
+  const hb = f.call("heartbeat");
+  const { message: hbReq } = await f.next();
+  socket.write(line({ ...ack, id: hbReq.id }));
+  assert.deepEqual(await hb, { ...ack, id: hbReq.id });
+});

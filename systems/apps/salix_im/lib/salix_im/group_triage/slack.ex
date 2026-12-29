@@ -53,6 +53,7 @@ defmodule SalixIM.GroupTriage.Slack do
   @ts ~r/\A([0-9]{1,12})\.([0-9]{1,6})\z/
   @channel_id ~r/\A[CG][A-Z0-9]{2,30}\z/
   @user_id ~r/\A[UW][A-Z0-9]{2,30}\z/
+  @file_id ~r/\A[A-Za-z0-9_-]{1,64}\z/
   @user_mention ~r/<@([UW][A-Z0-9]{2,30})(?:\|[^>\r\n]*)?>/
   @max_context_messages 10
   @max_context_text_bytes 500
@@ -1015,7 +1016,12 @@ defmodule SalixIM.GroupTriage.Slack do
           |> bounded(@max_attachment_name_bytes)
 
         if redacted_name != "" do
-          [%{"name" => redacted_name, "kind" => classify_file_kind(file)}]
+          entry = %{"name" => redacted_name, "kind" => classify_file_kind(file)}
+          id = text(file["id"])
+
+          if id != "" and Regex.match?(@file_id, id),
+            do: [Map.put(entry, "id", id)],
+            else: [entry]
         else
           []
         end
@@ -1459,6 +1465,161 @@ defmodule SalixIM.GroupTriage.Slack do
   @impl true
   def router_reacts?, do: true
 
+  @impl true
+  def router_attachments(batch, connect, recent_context, opts) do
+    batch
+    |> collect_router_files(recent_context)
+    |> Enum.map(fn {msg_ts, %{"id" => file_id, "name" => name}} ->
+      %{
+        "provider" => "slack",
+        "path" =>
+          SalixIM.SlackFiles.vfs_path(batch.chat_id, msg_ts, %{
+            "id" => file_id,
+            "name" => name
+          }),
+        "file_name" => name,
+        "to_blob" => fn agent_id ->
+          stage_router_file(agent_id, batch, connect, msg_ts, file_id, opts)
+        end
+      }
+    end)
+  end
+
+  defp collect_router_files(batch, recent_context) do
+    thread_key = text(Map.get(batch, :thread_key))
+
+    root_messages =
+      if thread_key != "" do
+        recent_context
+        |> List.wrap()
+        |> Enum.filter(&(is_map(&1) and text(&1["message_id"]) == thread_key))
+      else
+        []
+      end
+
+    batch_messages = batch |> Map.get(:messages_json, []) |> List.wrap() |> Enum.filter(&is_map/1)
+
+    (batch_messages ++ root_messages)
+    |> Enum.reduce_while({[], MapSet.new()}, fn msg, acc ->
+      msg_ts = text(msg["message_id"])
+
+      if msg_ts == "" do
+        {:cont, acc}
+      else
+        msg
+        |> Map.get("file_attachments")
+        |> List.wrap()
+        |> Enum.reduce_while(acc, fn
+          %{"id" => raw_id} = file, {list, seen} ->
+            file_id = text(raw_id)
+
+            cond do
+              length(list) >= @max_file_attachments ->
+                {:halt, {list, seen}}
+
+              file_id == "" or not Regex.match?(@file_id, file_id) or
+                  MapSet.member?(seen, file_id) ->
+                {:cont, {list, seen}}
+
+              true ->
+                name = text(file["name"]) |> then(&if(&1 == "", do: file_id, else: &1))
+
+                {:cont,
+                 {[{msg_ts, %{"id" => file_id, "name" => name}} | list],
+                  MapSet.put(seen, file_id)}}
+            end
+
+          _other, inner_acc ->
+            {:cont, inner_acc}
+        end)
+        |> then(fn {list, _seen} = next ->
+          if length(list) >= @max_file_attachments, do: {:halt, next}, else: {:cont, next}
+        end)
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  defp stage_router_file(agent_id, batch, connect, msg_ts, file_id, opts) do
+    if not is_function(Keyword.get(opts, :provider_call), 5) and text(connect["bot_token"]) == "" do
+      {:error, :missing_provider_credential}
+    else
+      with {:ok, raw_file} <- call(batch, connect, "files.info", %{"file" => file_id}, opts),
+           {:ok, file} <- normalize_file_info(raw_file, file_id) do
+        url = SalixIM.SlackFiles.download_url(file)
+
+        cond do
+          url == "" ->
+            {:error, :missing_download_url}
+
+          SalixIM.SlackFiles.oversized?(file) ->
+            {:error, {:size_limit, file["size"], SalixIM.SlackFiles.max_bytes()}}
+
+          true ->
+            case stream_file_to_blob(agent_id, connect, url, opts) do
+              {:ok, ref} ->
+                {:ok,
+                 %{
+                   ref: ref,
+                   path: SalixIM.SlackFiles.vfs_path(batch.chat_id, msg_ts, file),
+                   file_name: SalixIM.SlackFiles.name(file),
+                   mime_type: SalixIM.SlackFiles.mime(file),
+                   size: file["size"]
+                 }}
+
+              {:error, reason} ->
+                {:error, reason}
+            end
+        end
+      else
+        {:error, reason} -> {:error, reason}
+        _other -> {:error, :invalid_file_info}
+      end
+    end
+  rescue
+    exception ->
+      Logger.warning(
+        "group_triage_slack_attachment_stage_failed class=#{inspect(exception.__struct__)}"
+      )
+
+      {:error, :attachment_stage_failed}
+  end
+
+  defp normalize_file_info(%{} = file, fallback_file_id) do
+    optional_strings = ~w(id name title mimetype url_private_download url_private)
+
+    with true <- Enum.all?(optional_strings, &(is_nil(file[&1]) or is_binary(file[&1]))),
+         true <- is_nil(file["is_external"]) or is_boolean(file["is_external"]),
+         true <- is_nil(file["size"]) or is_integer(file["size"]) do
+      normalized_id =
+        case file["id"] do
+          id when is_binary(id) ->
+            trimmed = String.trim(id)
+            if trimmed == "", do: fallback_file_id, else: trimmed
+
+          nil ->
+            fallback_file_id
+        end
+
+      {:ok, Map.put(file, "id", normalized_id)}
+    else
+      _invalid -> {:error, :invalid_file_info}
+    end
+  end
+
+  defp normalize_file_info(_other, _fallback_file_id), do: {:error, :invalid_file_info}
+
+  defp stream_file_to_blob(agent_id, connect, url, opts) do
+    case Keyword.get(opts, :file_streamer) do
+      fun when is_function(fun, 3) ->
+        fun.(agent_id, connect, url)
+
+      nil ->
+        SalixIM.SlackFiles.stream_to_blob(agent_id, API.installation(connect), url)
+    end
+  end
+
   # One live Slack Web API call; `:provider_call` replaces it in tests.
   defp call(batch, connect, operation, params, opts) do
     case Keyword.get(opts, :provider_call) do
@@ -1483,6 +1644,9 @@ defmodule SalixIM.GroupTriage.Slack do
       case operation do
         "users.info" ->
           API.user_info(token, params["user"])
+
+        "files.info" ->
+          API.file_info(token, params["file"])
 
         "emoji.list" ->
           API.request_form(token, "emoji.list", %{})["emoji"]

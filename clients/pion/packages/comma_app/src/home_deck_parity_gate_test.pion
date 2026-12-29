@@ -235,27 +235,6 @@ test "home: files held over Router Chat light its composer (138 tall, the dashed
 
 // --- P2-200: only text-list cards decide -----------------------------------------------------------------------------
 
-test "to decide: a media-list card, or one of a template the app does not draw, makes no card in HomeReel; a text-list's rows do" {
-  let m = comma_app_state::AppModel::new(tasks=[])
-  let t = hd_page(m)
-  let media = comma_app_state::RoutineItem::{ ..hd_row("p-1", "Poster one", "https://example.com/p1"), image_url: "https://cdn.example.com/p1.png" }
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([
-    hd_card("c-m", "media-list@1", [media]),
-    hd_card("c-x", "chart@2", [], fallback="3 launches shipped this week."),
-    hd_card("c-t", "text-list@1", [hd_row("r-t", "Reply to Dana", "https://mail.google.com/mail/u/0/#inbox/m1")]),
-  ])))
-  t.run_for(400.0)
-  debug_assert(deck_routines(m).length() == 1 && t.query(view::Role::Button, label=greeting_subtitle(m)) is Some(_), "one to decide: " + hd_words(t).join(" | "))
-  hd_open_reel(t, m)
-  debug_assert(t.query(view::Role::Status, label="1 / 1") is Some(_) && hd_shows(t, "Reply to Dana"), "the text-list row, alone in the reel: " + hd_words(t).join(" | "))
-  debug_assert(!hd_shows(t, "Poster one") && !hd_shows(t, "3 launches shipped this week.") && t.query(view::Role::Image, label="Poster one") is None, "nothing of the others: " + hd_words(t).join(" | "))
-  // (only those: the reel is cleared, never an empty card)
-  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c-m", "media-list@1", [media])])))
-  t.run_shown(400.0)
-  debug_assert(deck_routines(m).length() == 0 && hd_shows(t, msg("home_deck_cleared_title")), "cleared: " + hd_words(t).join(" | "))
-  t.dispose()
-}
-
 // --- P2-302: the dock's N running ----------------------------------------------------------------------------------
 
 test "home: the dock's N running counts the Tasks Router Chat made, not the workspace's; its focus bar keeps every review" {
@@ -325,11 +304,11 @@ test "home: the workspace being made and the chat not read are said with Retry; 
   t.dispose()
 }
 
-// (the real Home's decisions reel, opened from the greeting's count)
+// (the real Home's decisions pane, opened in the unified Home sidebar)
 fn hd_open_reel(t : ui::Tester, m : comma_app_state::AppModel) -> Unit {
-  hd_press(t, greeting_subtitle(m))
+  m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneDecide)))
   t.run_shown(400.0)
-  debug_assert(t.query(view::Role::Dialog, label=msg("home_deck_decisions")) is Some(_), "HomeReel open: " + hd_words(t).join(" | "))
+  debug_assert(t.query(view::Role::Button, label=msg("home_review_refresh_briefing")) is Some(_), "Decisions pane open: " + hd_words(t).join(" | "))
 }
 
 // (Leave it on the reel's card)
@@ -534,17 +513,6 @@ test "home two-col: dragging left Greet seam far right caps Greet width and keep
   debug_assert(chat_width >= comma_app_state::home_content_min_width - 0.5, "Router Chat preserved floor: got \{chat_width}")
   let saved = m.pref(comma_app_state::sidebar_width_pref, "").to_int()
   debug_assert(saved is Some(v) && (v.to_double() - greet_after.2).abs() <= 1.5, "the kept width matches clamped width: pref=\{m.pref(comma_app_state::sidebar_width_pref, "")} actual=\{greet_after.2}")
-  t.dispose()
-}
-
-test "home three-col: left rail footer matches the composer's height and aligns bottom with composer" {
-  let m = comma_app_state::AppModel::new(tasks=[hd_task("t-loop", "Weekly digest", comma_app_state::TaskState::Loops)])
-  let t = hd_page(m)
-  let btn = t.get(view::Role::Button, label=msg("home_daily_sources_add")).rect
-  let composer = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
-  // (`calc(36px + var(--border-width-default) + var(--border-width-default))`, half a point each at 2x)
-  debug_assert((btn.3 - (36.0 + 2.0 * comma_tokens::border_width_0_5)).abs() < 0.01, "daily footer action matches the composer's height: got \{btn.3}")
-  debug_assert((btn.1 + btn.3 - (composer.1 + composer.3)).abs() <= 10.0, "daily footer aligns with center composer bottom: footer=\{btn.1 + btn.3} composer=\{composer.1 + composer.3}")
   t.dispose()
 }
 

@@ -196,10 +196,9 @@ defmodule SalixAgent.AgentModel do
   Under a restricted hosted model allowance (`SalixAgent.HostedModelPolicy`)
   of the Agent's Group, the platform's `analyze_config` and
   `vision_describer_config` stay only when the allowance allows their
-  models, and the platform's `image_config` and
-  `video_config` are removed. Without an analyze model, titles and
+  models, and platform image and video configurations must be in the allowlist. Without an analyze model, titles and
   suggestions use the Agent's own governed model (`SalixAgent.AnalyzeLLM`).
-  Image generation on the Tenant's own Codex subscription stays.
+  Generation on Tenant credentials stays available.
   """
   @spec resolve_media_for_agent(String.t()) :: {:ok, map() | nil} | {:error, term()}
   def resolve_media_for_agent(agent_id) do
@@ -229,8 +228,9 @@ defmodule SalixAgent.AgentModel do
     media
     |> Map.update("analyze_config", %{}, &allowed_config(&1, policy))
     |> Map.update("vision_describer_config", %{}, &allowed_config(&1, policy))
-    |> Map.update("image_config", %{}, &tenant_media_only/1)
-    |> Map.put("video_config", %{})
+    |> Map.update("image_config", %{}, &allowed_config(&1, policy))
+    |> Map.put("image_ops_config", %{})
+    |> Map.update("video_config", %{}, &allowed_config(&1, policy))
   end
 
   # A platform model config the allowance allows, else none.
@@ -241,10 +241,6 @@ defmodule SalixAgent.AgentModel do
   end
 
   defp allowed_config(_config, _policy), do: %{}
-
-  # The Tenant's own Codex subscription pool pays for its image generation.
-  defp tenant_media_only(%{"credential_scope" => "tenant"} = config), do: config
-  defp tenant_media_only(_config), do: %{}
 
   @doc "A label for following the platform model of `role`, naming that model."
   @spec default_label(term()) :: String.t()

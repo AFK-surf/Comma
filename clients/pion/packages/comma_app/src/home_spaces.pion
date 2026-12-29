@@ -1,0 +1,1090 @@
+// Home's left column: the day and the Space's name, what waits for a decision, what runs now, the Spaces' pages side by
+// side, and the bar they are told apart by. What is pushed over it is home_space_panes.pion's.
+//
+// Only the names and the pages are a Space's: they move with it (home_pager.pion). The day, the decisions and what runs
+// now belong to no Space and stand still.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+// (the bar's hit areas, web `size-7`)
+let bar_hit : Double = comma_ui::tw(7.0)
+
+// (as many Spaces show their icon; past it the far ones are dots, but these many beside the one shown)
+let bar_icons_shown : Int = 7
+
+let bar_icons_beside : Int = 2
+
+// (`w-3.5`: a dot among icons; `size-[5px]`: the dot)
+let bar_dot_hit : Double = comma_ui::tw(3.5)
+
+let bar_dot : Double = 5.0
+
+// (the ring round an icon with the focus is drawn past it: so much room for it at either end of the row)
+let bar_ring_room : Double = comma_tokens::space_xs
+
+// (as many running Tasks show; one where the window is this low)
+let running_shown : Int = 3
+
+let running_low : Double = 640.0
+
+// (one over before this never shows: it would only flash)
+let running_settles_ms : Double = 1000.0
+
+// (one icon of the bar makes way for another)
+let bar_step_ms : Double = 200.0
+
+// The bar reaches the window's edge (`.comma-space-bar`): its middle is `shell_space_bar_drop` under the middle of the
+// footer row the account stands in, `shell_footer_inset` over that edge.
+let bar_high : Double = comma_tokens::shell_footer_height + comma_tokens::shell_footer_inset - comma_tokens::shell_space_bar_drop
+
+let bar_top : Double = comma_tokens::shell_space_bar_drop - comma_tokens::shell_footer_inset
+
+// (as tall as its buttons can be there with nothing of them cut at the page's foot)
+let bar_tile : Double = comma_ui::tw(6.5)
+
+// (what a card stands from either edge of the column, the sidebar's two insets evened out: the Spaces turn as wide as
+// it is)
+let column_inset : Double = (comma_tokens::shell_sidebar_inset_start + comma_tokens::shell_sidebar_inset_end) / 2.0
+
+// (as a page's list ends under the bar: `--space-fade-foot`)
+let page_fade_foot : Double = comma_ui::tw(7.0)
+
+// (what stands under something that grew or went is there, and drawn on its way: `homeMoves`, `homeEasing`)
+let way_ms : Double = 320.0
+
+let way_ease : comma_tokens::Bezier = comma_tokens::ease_surface_smooth_out
+
+///|
+/// The column as its parts share it.
+struct HomeColumn {
+  f : Frame
+  pager : HomePager
+  split : PageSplit
+  // How wide the column is laid out, and how wide with the decisions in it. One reader each of what the window gives the
+  // column: that is written with every step of a drag, and read by all that stands in it.
+  rest : () -> Double
+  rest_wide : () -> Double
+  dock : SpaceDock
+  // The Space whose name is being written, "" none.
+  renaming : signals::Signal[String]
+  // The Space whose theme is being picked, and whether the panel is open.
+  theming : signals::Signal[String]
+  theme_open : signals::Signal[Bool]
+  // The Space whose icon is being picked from the bar/menu, "" none.
+  icon_picking : signals::Signal[String]
+  adding : signals::Signal[Bool]
+  // The icon of the bar in the hand.
+  carry : signals::Signal[Option[BarCarry]]
+  // The inks of what is no Space's: the nearer one's, or those of the one being made.
+  ink : SpaceInk
+}
+
+// (which icon it is, how far it is from its place, and the place it would take)
+#derive(Eq)
+struct BarCarry {
+  id : String
+  off : Double
+  to : Int
+}
+
+// (`read` for the many who read it here: a signal of the column's own, written only as the value is another. A memo would
+// have what `read` reads tell every one of them at each write)
+fn told_apart(v : view::View, read : () -> Double) -> () -> Double {
+  let own = signals::broadcast_signal(signals::untracked(read))
+  v.reacts(read, fn(now : Double) { if now != own.untracked() { own.set(now) } })
+  fn() { own.get() }
+}
+
+///|
+/// What is asked of Home's left column from elsewhere on `desk`, the page with it: the decisions, a pane of it, and what the
+/// palette names. The way to open the decisions.
+fn home_decide_opens(desk : view::View, f : Frame, active : () -> Bool) -> () -> Unit {
+  let m = f.model
+  // (the cards' drafts and choices, Home's own, one set per workspace)
+  let drafts = desk.memo_by(fn() {
+    let _ = (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get())
+    DeckLocal::new()
+  }, fn(_a, _b) { false })
+  home_drafts.provide(desk, view::Live::By(fn() { Some(drafts()) }))
+  // To decide, asked for from anywhere: in the left column, brought back first where it is folded away.
+  let shell = signals::untracked(fn() { shell_split.get(desk) })
+  let unfold = fn() {
+    match shell {
+      Some(sp) => {
+        let p = sp.pages[comma_app_state::SidebarPage::HomeSide.index()]
+        if !signals::untracked(fn() { p.shown(p.route()) }) {
+          p.toggle()
+        }
+      }
+      None => ()
+    }
+  }
+  let open_decide = fn() {
+    unfold()
+    m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneDecide)))
+  }
+  // (what the palette asked of the left side)
+  desk.reacts(fn() { if active() && m.spaces_home.ready.get() { m.spaces_home.asked.get() } else { None } }, fn(asked : Option[comma_app_state::HomeCommand]) -> Unit {
+    if asked is Some(c) {
+      unfold()
+      m.act(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesCommand(c)))
+    }
+  })
+  let focus_seen : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { m.ui.deck_focus_id.get().0 }))
+  desk.reacts(fn() { m.ui.deck_focus_id.get() }, fn(req : (Int, String)) -> Unit {
+    let (n, id) = req
+    if n != focus_seen.v && id != "" {
+      focus_seen.v = n
+      open_decide()
+    }
+  }, at_start=false)
+  desk.reacts(fn() { active() && m.ui.deck_open_asked.get() }, fn(asked : Bool) -> Unit {
+    if asked {
+      m.ui.deck_open_asked.set(false)
+      open_decide()
+    }
+  })
+  desk.reacts(fn() { m.spaces_home.pane.get() == comma_app_state::SpacesPane::PaneDecide }, fn(on : Bool) { m.side_min.set(if on { decide_least } else { 0.0 }) })
+  open_decide
+}
+
+///|
+/// The left column in `side`, the sidebar of Home.
+fn home_spaces_node(side : view::View, f : Frame, split : PageSplit) -> Unit {
+  let m = f.model
+  let h = m.spaces_home
+  let pager = match signals::untracked(fn() { home_pager.get(side) }) { Some(p) => p; None => HomePager::new(side, m) }
+  let nearer = side.memo_by(fn() { pager.nearest(side) }, fn(a, b) { a == b })
+  let near_tokens = space_tokens(fn() { home_theme_shown(m, if h.pane.get() == comma_app_state::SpacesPane::PaneNewSpace { space_draft_id } else { nearer() }) })
+  let c = HomeColumn::{
+    f,
+    pager,
+    split,
+    rest: told_apart(side, fn() { split.side_at_rest() }),
+    rest_wide: told_apart(side, fn() { split.side_at_rest(least=decide_least) }),
+    dock: SpaceDock::new(),
+    renaming: signals::signal(""),
+    theming: signals::signal(h.active.untracked()),
+    theme_open: signals::signal(false),
+    icon_picking: signals::signal(""),
+    adding: signals::signal(false),
+    carry: signals::broadcast_signal(None),
+    ink: SpaceInk::{ tokens: near_tokens },
+  }
+  let _ = side.box(fn(room : view::View) -> Unit {
+    // (cut at the seam as it is drawn: what is pushed out is seen to it while the column goes back to its width)
+    let _ = room.fill().min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).ground_drawn(view::Live::By(fn() { edges_drawn(0.0, split.lead(split.route(), room)) }))
+    // (⌘⌥← and →, or with Ctrl: the Space before and after, before a field that would move its caret by them)
+    let _ = room.on_key_first(fn(k : view::Key) -> Bool {
+      let by = if k.code == ui::key_code_right { 1 } else if k.code == ui::key_code_left { -1 } else { 0 }
+      if by == 0 || (k.mods != ui::mod_alt + ui::mod_cmd && k.mods != ui::mod_alt + ui::mod_ctrl) || room.shown_nowhere() || h.layout.untracked().spaces.length() < 2 {
+        return false
+      }
+      c.act(comma_app_state::SpacesAct::SpacesStep(by))
+      true
+    })
+    let _ = room.box(fn(stage : view::View) -> Unit {
+      let _ = stage
+      .fill()
+      .min_height(view::Live::Is(Some(0.0)))
+      // (To decide widens the column over it: what it covers keeps its own width)
+      .width(view::Live::By(fn() { Some((c.rest)()) }))
+      .padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+      pager.stands_under(stage)
+      // (a press of the second button on what is no widget's opens the menu its icon in the bar opens too)
+      let menu = comma_ui::ContextMenu::new()
+      let _ = comma_ui::context_menu_on(stage, menu)
+      comma_ui::context_menu_node(f.layer, stage, menu, fn() { c.space_entries(nearer()) }, label=msg("home_space_region"))
+      c.head(stage)
+      let way = comma_ui::Eased::new(0.0)
+      let running = c.running(stage, way)
+      c.pages(stage, way, running)
+    })
+    c.panes(room)
+  })
+  c.bar(side)
+  c.theme_picker(side)
+  c.says_ready(side)
+  side.reacts(fn() { h.theme_asked.get() }, fn(asked : Bool) -> Unit {
+    if asked {
+      h.theme_asked.set(false)
+      c.pick_theme(h.active.untracked())
+    }
+  })
+  // (Escape ends arranging, as Done does; a name being written has it first)
+  c.escape_closes(side, fn() { h.editing.get() && c.renaming.get() == "" }, fn() { c.act(comma_app_state::SpacesAct::SpacesEditing(false)) })
+}
+
+// Escape in `v`, while `open`, closes it, but first what floats over it, as the window asks its page before its layer: the
+// theme's panel, wherever the focus is, and by its own keys what else has the focus in it (a menu).
+fn HomeColumn::escape_closes(self : HomeColumn, v : view::View, open : () -> Bool, close : () -> Unit) -> Unit {
+  comma_ui::escape_closes(v, fn() { open() && (self.theme_open.get() || self.icon_picking.get() != "" || !self.f.layer.node().has_focus_within()) }, fn() {
+    if self.theme_open.untracked() {
+      comma_ui::cause(fn() { self.theme_open.set(false) })
+    } else if self.icon_picking.untracked() != "" {
+      comma_ui::cause(fn() { self.icon_picking.set("") })
+    } else {
+      close()
+    }
+  })
+}
+
+// (a widget Comma was asked for is there: said once, to those who do not see its card change)
+fn HomeColumn::says_ready(self : HomeColumn, side : view::View) -> Unit {
+  let m = self.f.model
+  let waited : signals::Ref[Array[String]] = signals::ref_new([])
+  let said = signals::signal("")
+  side.reacts(fn() -> (Array[String], Array[(String, String)]) {
+    let making : Array[String] = []
+    let made : Array[(String, String)] = []
+    for w in m.spaces_home.layout.get().widgets {
+      if w.making() {
+        making.push(w.id)
+      } else if w.page is Some(_) {
+        made.push((m.home_face(w.id), w.title))
+      }
+    }
+    (making, made)
+  }, fn(now : (Array[String], Array[(String, String)])) -> Unit {
+    for x in now.1 {
+      if waited.v.contains(x.0) {
+        said.set(msg("home_widget_is_ready", args=[("title", x.1)]))
+      }
+    }
+    waited.v = now.0
+  })
+  let _ = side.box(fn(line : view::View) -> Unit {
+    let _ = line
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .says(view::Live::By(fn() { let words = said.get(); if words == "" { None } else { Some(view::said(view::Role::Status, label=words)) } }))
+  })
+}
+
+fn HomeColumn::act(self : HomeColumn, a : comma_app_state::SpacesAct) -> Unit {
+  self.f.model.act(comma_app_state::AppAction::Spaces(a))
+}
+
+///|
+/// How wide a card across the column is.
+fn HomeColumn::width(self : HomeColumn) -> Double {
+  (self.rest)() - 2.0 * column_inset
+}
+
+// (what stands on the column's own card line)
+fn column_insets(v : view::View, top~ : Double = 0.0, foot~ : Double = 0.0, text~ : Bool = false) -> Unit {
+  let more = if text { widget_pad } else { 0.0 }
+  let _ = v.padding(view::Live::Is((column_inset + more, top, column_inset + more, foot)))
+}
+
+// ---- The head
+
+fn HomeColumn::head(self : HomeColumn, stage : view::View) -> Unit {
+  let m = self.f.model
+  let _ = stage.box(fn(head : view::View) -> Unit {
+    let _ = head.shrink(view::Live::Is(0.0))
+    column_insets(head, text=true)
+    let _ = words_node(head, fn() { greeting_date(m.clock.get(), locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_scale_text_sm, fn() { self.ink.tertiary() }, tabular=true)
+    let _ = head.box(fn(t : view::View) -> Unit {
+      let _ = t
+      .height(view::Live::Is(Some(comma_tokens::type_scale_text_lg.line)))
+      .clips(view::Live::Is(true))
+      self.title(t)
+    })
+    let _ = head.box(fn(s : view::View) -> Unit {
+      let _ = s.margin(view::Live::Is((-comma_tokens::space_sm, 0.0, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+      self.decide_button(s)
+    })
+  })
+}
+
+///|
+/// How many decisions wait, as the way to them says it.
+pub fn decide_words(m : comma_app_state::AppModel) -> String {
+  let n = deck_count(m)
+  if n == 0 {
+    return msg("home_decide_none")
+  }
+  comma_i18n::plural(locale(), comma_i18n::require_key("home_greeting_pending"), n, [("count", n.to_string())])
+}
+
+// (with nothing waiting it still leads to them: there the briefing is read again, or given something to read)
+fn HomeColumn::decide_button(self : HomeColumn, s : view::View) -> Unit {
+  let m = self.f.model
+  let _ = plain_button(s, fn() { decide_words(m) }, fn() { self.act(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneDecide)) }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b
+    .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs)))
+    .radius(view::Live::Is(comma_tokens::radius_sm))
+    .ground(view::Live::By(fn() { self.ink.hover(hand.shown(b)) }))
+    comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+    let _ = words_node(b, fn() { decide_words(m) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::mix(self.ink.primary(), hand.shown(b), self.ink.tertiary()) }, tabular=true)
+  }, hover_ground=false)
+}
+
+// The name of the active Space over its page: the greeting over the first one until it is given a name of its own.
+fn HomeColumn::title(self : HomeColumn, v : view::View) -> Unit {
+  let m = self.f.model
+  let active = fn() -> String { m.spaces_home.active.get() }
+  let space = fn() -> Option[comma_app_state::HomeSpace] { m.spaces_home.layout.get().space(active()) }
+  let kept = signals::ref_new("")
+  let name = v.memo_by(fn() {
+    match space() {
+      Some(s) => kept.v = if s.name == "" { greeting_title(greeting_name(m.account.get()), m.clock.get()) } else { s.name }
+      None => ()
+    }
+    kept.v
+  }, fn(a, b) { a == b })
+  v.switch_by(fn() { let id = active(); if self.renaming.get() == id { id } else { "" } }, fn(t : view::View, writes : String) -> Unit {
+    if writes != "" {
+      self.rename_field(t, writes)
+    } else {
+      let _ = words_node(t, name, comma_tokens::type_scale_text_lg, fn() { self.ink.primary() }, weight=comma_tokens::weight_semibold, max_lines=1)
+    }
+  })
+}
+
+// The name written where it stands: Enter and leaving it keep it, Escape does not; no words, the first Space's greeting
+// again.
+fn HomeColumn::rename_field(self : HomeColumn, v : view::View, id : String) -> Unit {
+  let m = self.f.model
+  let was = match signals::untracked(fn() { m.spaces_home.layout.get().space(id) }) { Some(s) => s.name; None => "" }
+  let field = ui::Field::new(text=was)
+  let done = signals::ref_new(false)
+  let end = fn(keeps : Bool) {
+    if done.v {
+      return
+    }
+    done.v = true
+    let to = comma_app_state::clean_space_name(field.text())
+    match signals::untracked(fn() { m.spaces_home.layout.get().space(id) }) {
+      Some(s) if keeps && to != s.name && (to != "" || s.is_default) => self.act(comma_app_state::SpacesAct::SpacesUpdate(comma_app_state::HomeSpace::{ ..s, name: to }))
+      _ => ()
+    }
+    comma_ui::cause(fn() { self.renaming.set("") })
+  }
+  let role = comma_tokens::type_scale_text_lg
+  let t = ui::field(
+    v,
+    field,
+    placeholder=msg("home_space_name"),
+    label=msg("home_space_name"),
+    max_length=comma_app_state::home_space_name_limit,
+    enter_sends=true,
+    submitted=fn(_s : String) { end(true) },
+    size_by=fn() { role.size },
+    line=role.line,
+    weight=comma_tokens::weight_semibold,
+    colors_by=fn() { (self.ink.primary(), self.ink.tertiary(), self.ink.primary()) },
+  )
+  field.set_selection(0, was.length())
+  let _ = t.ask_focus()
+  comma_ui::escape_closes(v, fn() { true }, fn() { end(false) })
+  v.reacts(fn() { t.focused() }, fn(on : Bool) { if !on { end(true) } }, at_start=false)
+}
+
+// ---- What runs now
+
+#derive(Eq)
+struct RunningTask {
+  id : String
+  title : String
+  since : Int64
+}
+
+// (every Task that runs, the one begun last first, one with others among Collaborations left out)
+fn running_tasks(m : comma_app_state::AppModel) -> Array[RunningTask] {
+  let metas = m.more.task_meta.get()
+  let out : Array[RunningTask] = []
+  for t in daily_todos(m.salix_tasks(), metas~, most=0) {
+    let since = match comma_app_state::task_meta(metas, t.id) { Some(x) if x.created_ms > 0L => x.created_ms; _ => t.updated_ms }
+    let mut at = out.length()
+    while at > 0 && out[at - 1].since < since {
+      at -= 1
+    }
+    out.insert(at, RunningTask::{ id: t.id, title: t.title, since })
+  }
+  out
+}
+
+///|
+/// How long something runs, at one glance ("4m", "2h", "3d"); nothing under a minute.
+pub fn running_for(ms : Int64, zh : Bool) -> String {
+  let minutes = ms / 60000L
+  if minutes < 1L {
+    ""
+  } else if minutes < 60L {
+    minutes.to_string() + (if zh { "分钟" } else { "m" })
+  } else if minutes < 1440L {
+    (minutes / 60L).to_string() + (if zh { "小时" } else { "h" })
+  } else {
+    (minutes / 1440L).to_string() + (if zh { "天" } else { "d" })
+  }
+}
+
+// (`tasks` without those come within the last second: one so short never shows)
+fn settled_tasks(v : view::View, tasks : () -> Array[RunningTask]) -> () -> Array[RunningTask] {
+  let known : Map[String, Bool] = Map::new()
+  let fresh : signals::Signal[Array[String]] = signals::signal([])
+  let ids = fn() -> Array[String] { let out : Array[String] = []; for t in tasks() { out.push(t.id) }; out }
+  for id in signals::untracked(ids) {
+    known.set(id, true)
+  }
+  v.reacts(ids, fn(now : Array[String]) -> Unit {
+    // (one that ended is not one that is known: started again, it settles again)
+    for id in known.keys() {
+      if !now.contains(id) {
+        known.remove(id)
+      }
+    }
+    let come : Array[String] = []
+    for id in now {
+      if !known.contains(id) {
+        known.set(id, true)
+        come.push(id)
+      }
+    }
+    if come.length() == 0 {
+      return
+    }
+    let all = fresh.untracked().copy()
+    all.extend(come)
+    fresh.set(all)
+    let _ = ui::after(v, running_settles_ms, fn() {
+      let left : Array[String] = []
+      for id in fresh.untracked() {
+        if !come.contains(id) {
+          left.push(id)
+        }
+      }
+      comma_ui::cause(fn() { fresh.set(left) })
+    })
+  }, at_start=false)
+  fn() {
+    let held = fresh.get()
+    let out : Array[RunningTask] = []
+    for t in tasks() {
+      if !held.contains(t.id) && known.contains(t.id) {
+        out.push(t)
+      }
+    }
+    out
+  }
+}
+
+// The Tasks running, on one card over every Space's widgets, and the line between the two: it takes no hand, and is not
+// there while nothing runs. The room it takes changes at once; what stands under it is drawn on its way (`way`). Says
+// whether something runs.
+fn HomeColumn::running(self : HomeColumn, stage : view::View, way : comma_ui::Eased) -> () -> Bool {
+  let m = self.f.model
+  let ink = self.ink
+  let now = settled_tasks(stage, fn() { running_tasks(m) })
+  // (while a card is in the hand it waits: nothing moves under the hand)
+  let kept : signals::Ref[Array[RunningTask]] = signals::ref_new([])
+  let tasks = stage.memo_by(fn() {
+    if !self.dock.held.get() {
+      kept.v = now()
+    }
+    kept.v
+  }, fn(a, b) { a == b })
+  let most = stage.memo_by(fn() { if m.window.get().1 < running_low { 1 } else { running_shown } }, fn(a, b) { a == b })
+  let some = stage.memo_by(fn() { tasks().length() > 0 }, fn(a, b) { a == b })
+  let shown = fn() -> Int { let (n, k) = (tasks().length(), most()); if n < k { n } else { k } }
+  let list_top = comma_tokens::space_sm
+  let card_pad = comma_tokens::space_sm
+  let card_gap = comma_tokens::space_sm
+  let card_height = widget_row_height + 2.0 * card_pad
+  let tall = fn() -> Double {
+    let n = shown()
+    if n == 0 {
+      0.0
+    } else {
+      2.0 * comma_tokens::space_lg + comma_tokens::type_scale_text_xs.line + list_top + n.to_double() * card_height + (n - 1).to_double() * card_gap + comma_tokens::border_width_0_5
+    }
+  }
+  let was = signals::ref_new(signals::untracked(tall))
+  stage.reacts(tall, fn(h : Double) -> Unit {
+    let from = signals::untracked(fn() { way.shown(stage) }) + was.v - h
+    was.v = h
+    way.put(if ui::reduced_motion() { 0.0 } else { from })
+    if !ui::reduced_motion() {
+      way.go(stage, 0.0, way_ms, way_ease)
+    }
+  }, at_start=false)
+  let _ = stage.box(fn(slot : view::View) -> Unit {
+    let _ = slot.shrink(view::Live::Is(0.0)).height(view::Live::By(fn() { Some(tall()) }))
+    column_insets(slot, top=0.0)
+    slot.show(some, at_once=true, fn(part : view::View) -> Unit {
+      let _ = part
+      .padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("home_daily_todos"))) }))
+      let _ = part.box(fn(head : view::View) -> Unit {
+        let _ = head
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_sm))
+        .height(view::Live::Is(Some(comma_tokens::type_scale_text_xs.line)))
+        .padding(view::Live::Is((widget_pad, 0.0, widget_pad, 0.0)))
+        let heading = words_node(head, fn() { msg("home_daily_todos") }, comma_tokens::type_scale_text_xs, fn() { ink.tertiary() }, max_lines=1)
+        let _ = heading.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        let more = fn() { tasks().length() - most() }
+        head.show(fn() { more() > 0 }, at_once=true, fn(n : view::View) -> Unit {
+          let words = fn() { msg("home_running_more", args=[("count", more().to_string())]) }
+          let _ = n.shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, -comma_tokens::space_xs, -comma_tokens::space_sm, -comma_tokens::space_xs)))
+          let _ = plain_button(n, words, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Tasks))) }, fn(b : view::View) {
+            let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+            let _ = b
+            .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs)))
+            .radius(view::Live::Is(comma_tokens::radius_md))
+            .ground(view::Live::By(fn() { ink.hover(hand.shown(b)) }))
+            let _ = words_node(b, words, comma_tokens::type_scale_text_xs, fn() { comma_ui::mix(ink.primary(), hand.shown(b), ink.tertiary()) }, tabular=true)
+          }, hover_ground=false)
+        })
+      })
+      let made = signals::ref_new(false)
+      let _ = part.after_layout(fn() { made.v = true })
+      let _ = part.box(fn(rows : view::View) -> Unit {
+        let _ = rows
+        .margin(view::Live::Is((0.0, list_top, 0.0, 0.0)))
+        .gap(view::Live::Is(card_gap))
+        rows.each(fn() {
+          let out : Array[RunningTask] = []
+          for t in tasks() {
+            if out.length() < most() {
+              out.push(t)
+            }
+          }
+          out
+        }, fn(t : RunningTask) -> String { t.id }, fn(card : view::View, t : signals::Signal[RunningTask]) -> Unit {
+          let _ = card
+          .padding(view::Live::Is((card_pad, card_pad, card_pad, card_pad)))
+          // (it is no Space's: the menu of the one under it does not open on it)
+          .on_menu(fn(_at : view::Menu) { () })
+          widget_skin(card, ink)
+          self.running_row(card, t)
+          if made.v {
+            let come = comma_ui::Eased::new(0.0)
+            come.go(card, 1.0, card_new_ms, comma_tokens::ease_smooth_out)
+            let _ = card.group_alpha(view::Live::By(fn() { come.shown(card) }))
+          }
+        }, at_once=true)
+      })
+      // (`--space-rule`: 10% of black, of white where the chrome is dark)
+      let _ = part.box(fn(line : view::View) -> Unit {
+        let _ = line
+        .margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+        .height(view::Live::Is(Some(comma_tokens::border_width_0_5)))
+        .ground(view::Live::By(fn() { if (ink.tokens)().is_dark { comma_tokens::palette_alpha_white10 } else { comma_tokens::palette_alpha_black10 } }))
+      })
+    })
+  })
+  some
+}
+
+fn HomeColumn::running_row(self : HomeColumn, v : view::View, t : signals::Signal[RunningTask]) -> Unit {
+  let m = self.f.model
+  let ink = self.ink
+  let _ = plain_button(v, fn() { t.get().title }, fn() { (open_task_of(m))(t.untracked().id) }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .height(view::Live::Is(Some(widget_row_height)))
+    .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_xl))
+    .ground(view::Live::By(fn() { ink.hover(hand.shown(b)) }))
+    comma_ui::task_status_spin(comma_ui::icon_node(b, ic("LoaderIcon"), comma_tokens::space_xl, fn() { ink.secondary() }))
+    let w = words_node(b, fn() { t.get().title }, comma_tokens::type_scale_text_sm, fn() { ink.primary() }, max_lines=1)
+    let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    let ran = words_node(b, fn() { running_for(m.clock.get() - t.get().since, locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_scale_text_xs, fn() { ink.tertiary() }, tabular=true)
+    let _ = ran.shrink(view::Live::Is(0.0))
+  }, hover_ground=false)
+}
+
+// ---- The pages
+
+// (`way`: how far they still are from where they stand, once what runs over them took more room or less)
+fn HomeColumn::pages(self : HomeColumn, stage : view::View, way : comma_ui::Eased, _running : () -> Bool) -> Unit {
+  let _ = stage.box(fn(track : view::View) -> Unit {
+    let _ = track.fill().min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).drawn_off(view::Live::By(fn() { (0.0, way.shown(track)) }))
+    track.each(fn() { self.pager.pages.get() }, fn(p : (String, Int)) -> String { p.0 }, fn(page : view::View, at : signals::Signal[(String, Int)]) -> Unit {
+      let id = at.untracked().0
+      let m = self.f.model
+      let _ = page.over(view::Live::Is(true))
+      self.pager.goes_with(page, id, fn() { at.get().1 }, fn() { self.width() })
+      comma_ui::theme_scope(space_theme_scope(fn() { home_theme_shown(m, id) }), fn() { self.page(page, id) })
+    }, at_once=true)
+    self.pager.follows_hand(track, self.rest)
+  })
+}
+
+fn HomeColumn::page(self : HomeColumn, page : view::View, id : String) -> Unit {
+  let m = self.f.model
+  let ink = SpaceInk::{ tokens: space_tokens(fn() { home_theme_shown(m, id) }) }
+  let grid = HomeGrid::new(page, self.f, id, ink, fn() { self.width() }, self.dock)
+  // (what goes on over the top or under the foot fades there)
+  let _ = page.fades(view::Live::By(fn() {
+    let at = grid.scroll.drawn(page.tree)
+    let rest = grid.scroll.reach() - at
+    let part = fn(gone : Double, most : Double) -> Double { if gone < 0.0 { 0.0 } else if gone > most { most } else { gone } }
+    (0.0, part(at, comma_tokens::space_lg), 0.0, part(rest, page_fade_foot))
+  }))
+  page.scrolls(grid.scroll, fn(list : view::View) -> Unit {
+    column_insets(list, top=comma_tokens::space_lg, foot=page_fade_foot)
+    grid.node(list)
+  }) |> ignore
+}
+
+// ---- A Space's menu
+
+fn HomeColumn::space_entries(self : HomeColumn, id : String) -> Array[comma_ui::ContextEntry] {
+  let out : Array[comma_ui::ContextEntry] = []
+  for row in self.space_menu_rows(id) {
+    out.push(comma_ui::context_row(row))
+  }
+  out
+}
+
+fn HomeColumn::space_menu_rows(self : HomeColumn, id : String) -> Array[comma_ui::MenuRow] {
+  let m = self.f.model
+  let h = m.spaces_home
+  let s = match h.layout.get().space(id) { Some(s) if h.ready.get() => s; _ => return [] }
+  let row = fn(label : String, icon : String, press : () -> Unit, divided : Bool, danger : Bool) -> comma_ui::MenuRow {
+    comma_ui::menu_item(label, press, icon=ic(icon), divided~, danger~)
+  }
+  let editing = h.editing.get()
+  // (the menu of a Space not open says nothing to the one that is: what is done in a Space goes to it first)
+  let go = fn() { self.act(comma_app_state::SpacesAct::SpacesOpen(id)) }
+  let out = [
+    row(msg(if editing { "home_space_edit_done" } else { "home_space_edit" }), "LayoutGridIcon", fn() {
+      go()
+      self.act(comma_app_state::SpacesAct::SpacesEditing(!editing))
+    }, false, false),
+    row(msg("home_space_theme_open"), "PaintBrushIcon", fn() {
+      go()
+      self.pick_theme(id)
+    }, false, false),
+    row(msg("home_space_change_icon"), "SparklesIcon", fn() {
+      go()
+      self.pick_icon(id)
+    }, false, false),
+    row(msg("home_space_rename"), "EditBigIcon", fn() {
+      go()
+      comma_ui::cause(fn() {
+        self.theme_open.set(false)
+        self.icon_picking.set("")
+        self.renaming.set(id)
+      })
+    }, false, false),
+  ]
+  if !s.is_default {
+    out.push(row(msg("home_space_delete"), "TrashCanIcon", fn() { self.act(comma_app_state::SpacesAct::SpacesDelete(id)) }, false, true))
+  }
+  out.push(row(msg("home_space_apps"), "ArrowUpRightIcon", fn() { connect_apps(m) }, true, false))
+  out
+}
+
+fn HomeColumn::pick_theme(self : HomeColumn, id : String) -> Unit {
+  comma_ui::cause(fn() {
+    self.icon_picking.set("")
+    self.renaming.set("")
+    self.theming.set(id)
+    self.theme_open.set(true)
+  })
+}
+
+fn HomeColumn::pick_icon(self : HomeColumn, id : String) -> Unit {
+  comma_ui::cause(fn() {
+    self.theme_open.set(false)
+    self.renaming.set("")
+    self.icon_picking.set(id)
+  })
+}
+
+// The panel a theme is picked in, for the Space `theming` says (one being made too): it shows over the whole window's
+// ground as it is picked.
+fn HomeColumn::theme_picker(self : HomeColumn, side : view::View) -> Unit {
+  let m = self.f.model
+  let h = m.spaces_home
+  let now = fn() { h.active.get() }
+  // (what is tried on a Space being made is kept with it, as long as its form is there; on any other it is let go of,
+  // which shows its own again)
+  let drafted = fn(t : comma_app_state::SpaceTheme) {
+    let making = self.theming.untracked() == space_draft_id && h.pane.untracked() == comma_app_state::SpacesPane::PaneNewSpace
+    self.act(comma_app_state::SpacesAct::SpacesTry(if making { Some((space_draft_id, t)) } else { None }))
+  }
+  space_theme_picker_node(
+    self.f.layer,
+    side,
+    self.theme_open,
+    fn() { home_theme_shown(m, self.theming.get()) },
+    fn(t : comma_app_state::SpaceTheme) { self.act(comma_app_state::SpacesAct::SpacesTry(Some((self.theming.untracked(), t)))) },
+    fn(t : comma_app_state::SpaceTheme) {
+      let id = self.theming.untracked()
+      match signals::untracked(fn() { h.layout.get().space(id) }) {
+        Some(s) => self.act(comma_app_state::SpacesAct::SpacesUpdate(comma_app_state::HomeSpace::{ ..s, theme: t }))
+        None => drafted(t)
+      }
+    },
+    beside=side,
+    cancel=drafted,
+  )
+  side.reacts(fn() { (now(), h.pane.get()) }, fn(to : (String, comma_app_state::SpacesPane)) {
+    // (the Space it was asked for in another's place comes with it)
+    let its = to.0 == self.theming.untracked() && to.1 == comma_app_state::SpacesPane::PaneWidgets
+    if self.theme_open.untracked() && !its {
+      comma_ui::cause(fn() { self.theme_open.set(false) })
+    }
+    let icon_id = self.icon_picking.untracked()
+    let icon_its = to.0 == icon_id && to.1 == comma_app_state::SpacesPane::PaneWidgets
+    if icon_id != "" && !icon_its {
+      comma_ui::cause(fn() { self.icon_picking.set("") })
+    }
+  }, at_start=false)
+}
+
+// ---- The bar
+
+fn HomeColumn::bar(self : HomeColumn, side : view::View) -> Unit {
+  let m = self.f.model
+  let h = m.spaces_home
+  let _ = side.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .height(view::Live::Is(Some(bar_high)))
+    .shrink(view::Live::Is(0.0))
+    .width(view::Live::By(fn() { Some((self.rest)()) }))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("home_space_region"))) }))
+    column_insets(bar, top=bar_top)
+    let making = fn() { h.pane.get() == comma_app_state::SpacesPane::PaneNewSpace }
+    // (how wide the button at its end is by now: the icons, in the middle, keep as much free on either side)
+    let end_wide = signals::signal(bar_hit)
+    let _ = bar.box(fn(seat : view::View) -> Unit {
+      let made = seat.memo_by(fn() {
+        let all = h.layout.get().spaces
+        let mut w = 0.0
+        for i in 0..<all.length() {
+          w += self.bar_place(i, all, making)
+        }
+        w
+      }, fn(a, b) { a == b })
+      let wide = fn() { made() + (if making() { bar_hit } else { 0.0 }) + 2.0 * bar_ring_room }
+      // (as many as fit; past that the row scrolls, and what is out of sight is out of reach)
+      let shown = seat.memo_by(fn() {
+        let room = (self.rest)() - 2.0 * (column_inset + end_wide.get())
+        let w = wide()
+        if w < room { w } else if room > 0.0 { room } else { 0.0 }
+      }, fn(a, b) { a == b })
+      // (they stay centred: one more or one less is laid out at once, and the row goes over to its new middle)
+      let was = signals::ref_new(signals::untracked(shown))
+      let shift = motion::NodeWay::new(0.0)
+      seat.reacts(shown, fn(w : Double) {
+        let from = signals::untracked(fn() { shift.shown(seat) }) + (w - was.v) / 2.0
+        was.v = w
+        if ui::reduced_motion() { shift.put(0.0) } else { shift.go_from(seat, from, 0.0, travel_spring()) }
+      }, at_start=false)
+      let scroll = view::Scroll::across()
+      self.dock.seat.v = Some(seat)
+      let _ = seat
+      .width(view::Live::By(fn() { Some(shown()) }))
+      .height(view::Live::Is(Some(comma_tokens::shell_footer_height)))
+      .drawn_off(view::Live::By(fn() { (self.widened(seat) * 0.5 + shift.shown(seat), 0.0) }), exact=true)
+      .fades(view::Live::By(fn() {
+        let at = scroll.drawn(seat.tree)
+        let rest = scroll.reach() - at
+        let part = fn(gone : Double) -> Double { if gone < 0.0 { 0.0 } else if gone > bar_hit { bar_hit } else { gone } }
+        (part(at), 0.0, part(rest), 0.0)
+      }))
+      // (the one shown in sight, and what is beside it: the one being made stands last)
+      seat.reacts(fn() {
+        let all = h.layout.get().spaces
+        let active = h.active.get()
+        let mut at = (0.0, 0.0)
+        let mut x = bar_ring_room
+        for i in 0..<all.length() {
+          let w = self.bar_place(i, all, making)
+          if all[i].id == active {
+            at = (x, x + w)
+          }
+          x += w
+        }
+        (if making() { (x, x + bar_hit) } else { at }, shown())
+      }, fn(to : ((Double, Double), Double)) {
+        let (place, room) = to
+        let (from, end) = place
+        let at = scroll.drawn_now()
+        let next = if from - bar_hit < at { from - bar_hit } else if end + bar_hit > at + room { end + bar_hit - room } else { at }
+        if next != at {
+          scroll.spring_to(next)
+        }
+      })
+      let _ = seat.scrolls(scroll, fn(icons : view::View) -> Unit {
+        let _ = icons
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .width(view::Live::By(fn() { Some(wide()) }))
+        .height(view::Live::Is(Some(comma_tokens::shell_footer_height)))
+        .padding(view::Live::Is((bar_ring_room, 0.0, bar_ring_room, 0.0)))
+        icons.each(fn() { h.layout.get().spaces }, fn(s : comma_app_state::HomeSpace) -> String { s.id }, fn(v : view::View, s : signals::Signal[comma_app_state::HomeSpace]) -> Unit { self.bar_icon(v, s, making) }, at_once=true)
+        // (the one being made stands last, lit, in the room the row keeps for it)
+        icons.show(making, leave=push_leave_ms, fn(v : view::View) -> Unit {
+          let _ = v
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .offset(view::Live::By(fn() { (made() + bar_ring_room, 0.0) }))
+          .width(view::Live::Is(Some(bar_hit)))
+          .height(view::Live::Is(Some(comma_tokens::shell_footer_height)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .alpha(view::Live::By(fn() { self.pager.making.shown(v) }))
+          let icon = v.memo_by(fn() { (self.pager.draft_icon.get(), space_icons_filled(self.f.model)) }, fn(a, b) { a == b })
+          v.switch_by(icon, fn(i : view::View, k : (String, Bool)) -> Unit { space_icon_view(i, k.0, false, comma_tokens::space_xl, fn() { self.ink.primary() }, filled=k.1) })
+        })
+      }, slop=ui::touch_slop())
+    })
+    self.bar_end(bar, end_wide)
+  })
+}
+
+// How much wider the column is now than the bar is laid out: To decide widens it, and the bar goes with its edge.
+fn HomeColumn::widened(self : HomeColumn, v : view::View) -> Double {
+  ((self.rest_wide)() - (self.rest)()) * self.pager.wide.shown(v)
+}
+
+// (whether the Space at `i` of the bar is a dot: alone, or far from the one shown where there are many)
+fn HomeColumn::bar_dotted(self : HomeColumn, i : Int, all : Array[comma_app_state::HomeSpace], making : () -> Bool) -> Bool {
+  if all.length() + (if making() { 1 } else { 0 }) < 2 {
+    return true
+  }
+  if all.length() <= bar_icons_shown {
+    return false
+  }
+  let active = self.f.model.spaces_home.active.get()
+  for k in 0..<all.length() {
+    if all[k].id == active {
+      return (i - k).abs() > bar_icons_beside
+    }
+  }
+  true
+}
+
+// (how wide the Space at `i` of the bar is there)
+fn HomeColumn::bar_place(self : HomeColumn, i : Int, all : Array[comma_app_state::HomeSpace], making : () -> Bool) -> Double {
+  if all.length() > 1 && self.bar_dotted(i, all, making) { bar_dot_hit } else { bar_hit }
+}
+
+fn HomeColumn::bar_icon(self : HomeColumn, v : view::View, s : signals::Signal[comma_app_state::HomeSpace], making : () -> Bool) -> Unit {
+  let m = self.f.model
+  let h = m.spaces_home
+  let id = s.untracked().id
+  let dot = v.memo_by(fn() {
+    let all = h.layout.get().spaces
+    for i in 0..<all.length() {
+      if all[i].id == id {
+        return self.bar_dotted(i, all, making)
+      }
+    }
+    false
+  }, fn(a, b) { a == b })
+  let alone = v.memo_by(fn() { h.layout.get().spaces.length() < 2 }, fn(a, b) { a == b })
+  let menu_open = signals::signal(false)
+  let anchor = plain_button(v, fn() { space_name(s.get()) }, fn() { self.act(comma_app_state::SpacesAct::SpacesOpen(id)) }, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+    let _ = b
+    .width(view::Live::By(fn() { Some(if dot() && !alone() { bar_dot_hit } else { bar_hit }) }))
+    .height(view::Live::Is(Some(bar_tile)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .ground(view::Live::By(fn() { if self.dock.over.get() == id { self.ink.press() } else { self.ink.hover(hand.shown(b)) } }))
+    comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+    let _ = b.box(fn(mark : view::View) -> Unit {
+      let _ = mark.alpha(view::Live::By(fn() {
+        let share = if making() { 0.0 } else { self.pager.share(id, mark) }
+        let lit = hand.shown(mark)
+        0.45 + 0.55 * (if lit > share { lit } else { share })
+      }))
+      mark.switch_by(fn() { (dot(), s.get().icon, s.get().is_default, space_icons_filled(m)) }, fn(g : view::View, k : (Bool, String, Bool, Bool)) -> Unit {
+        if signals::untracked(dot) {
+          let _ = g.width(view::Live::Is(Some(bar_dot))).height(view::Live::Is(Some(bar_dot))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { self.ink.primary() }))
+        } else {
+          space_icon_view(g, s.untracked().icon, s.untracked().is_default, comma_tokens::space_xl, fn() { self.ink.primary() }, filled=k.3)
+        }
+      })
+    })
+  }, hover_ground=false)
+  let _ = anchor.says(view::Live::By(fn() { Some(view::said(view::Role::Tab, label=space_name(s.get()), selected=h.active.get() == id)) }))
+  self.dock.icons.push((id, anchor))
+  let _ = v.owns(fn() {
+    let mut i = 0
+    while i < self.dock.icons.length() {
+      if self.dock.icons[i].0 == id { let _ = self.dock.icons.remove(i) } else { i += 1 }
+    }
+  })
+  comma_ui::tooltip_node(self.f.layer, anchor, fn() { space_name(s.get()) }, side=view::Side::Top, disabled=fn() { alone() || self.carry.get() is Some(_) })
+  self.reorders(v, anchor, id, making)
+  // (its menu opens cleanly above the bottom Space button so it never covers the bar's icons)
+  let _ = anchor.on_menu(fn(_at : view::Menu) { comma_ui::cause(fn() { menu_open.set(true) }) })
+  comma_ui::menu_node(self.f.layer, anchor, menu_open, fn() { self.space_menu_rows(id) }, label=msg("home_space_region"), width=comma_ui::tw(48.0), side=view::Side::Top, along=view::Along::Middle)
+  let picking = signals::signal(false)
+  v.reacts(fn() { self.icon_picking.get() == id }, fn(on : Bool) {
+    if picking.untracked() != on {
+      picking.set(on)
+    }
+  })
+  v.reacts(fn() { picking.get() }, fn(on : Bool) {
+    if !on && self.icon_picking.untracked() == id {
+      self.icon_picking.set("")
+    }
+  }, at_start=false)
+  self.space_icon_picker_popup(anchor, picking, fn() {
+    let cur = s.get()
+    effective_space_icon(cur.icon, cur.is_default)
+  }, fn(choice : String) {
+    match signals::untracked(fn() { h.layout.get().space(id) }) {
+      Some(cur) if cur.icon != choice =>
+        self.act(comma_app_state::SpacesAct::SpacesUpdate(comma_app_state::HomeSpace::{ ..cur, icon: choice }))
+      _ => ()
+    }
+    comma_ui::cause(fn() { self.icon_picking.set("") })
+  }, side=view::Side::Top, along=view::Along::Middle)
+}
+
+// (the middle of each icon's place along the row)
+fn HomeColumn::bar_places(self : HomeColumn, making : () -> Bool) -> Array[Double] {
+  let all = self.f.model.spaces_home.layout.get().spaces
+  let out : Array[Double] = []
+  let mut x = 0.0
+  for i in 0..<all.length() {
+    let w = self.bar_place(i, all, making)
+    out.push(x + w / 2.0)
+    x += w
+  }
+  out
+}
+
+// An icon carried along the bar, no further than its first place and its last: those it passes step aside, and it takes
+// the place it is let go nearest to.
+fn HomeColumn::reorders(self : HomeColumn, v : view::View, anchor : view::View, id : String, making : () -> Bool) -> Unit {
+  let h = self.f.model.spaces_home
+  let aside = comma_ui::Eased::new(0.0)
+  let steps = fn() -> Option[Double] {
+    match self.carry.get() {
+      Some(c) if c.id != id => {
+        let ids : Array[String] = []
+        for s in h.layout.get().spaces {
+          ids.push(s.id)
+        }
+        let (from, i, places) = (place_of(ids, c.id), place_of(ids, id), self.bar_places(making))
+        Some(if from < i && i <= c.to { places[i - 1] - places[i] } else if c.to <= i && i < from { places[i + 1] - places[i] } else { 0.0 })
+      }
+      _ => None
+    }
+  }
+  // (let go, each is where it stands by then: at once, as the order is another)
+  v.reacts(steps, fn(to : Option[Double]) -> Unit {
+    match to {
+      Some(d) if !ui::reduced_motion() => aside.go(v, d, bar_step_ms, comma_tokens::ease_surface_smooth_out)
+      Some(d) => aside.put(d)
+      None => aside.put(0.0)
+    }
+  }, at_start=false)
+  let _ = v.drawn_off(view::Live::By(fn() { (match self.carry.get() { Some(c) if c.id == id => c.off; _ => aside.shown(v) }, 0.0) }))
+  let from = signals::ref_new(0.0)
+  let _ = anchor.claims(fn(x : Double, y : Double) -> Bool { ui::pointing() != ui::Pointing::Finger && x.abs() > grab_slop && x.abs() > y.abs() && signals::untracked(fn() { h.layout.get().spaces.length() > 1 }) })
+  let _ = anchor.on_drag(fn(d : view::Drag) {
+    match d.kind {
+      view::DragIs::Down => from.v = d.wx
+      view::DragIs::Moved => {
+        let here = place_of(self.pager.order(), id)
+        let places = signals::untracked(fn() { self.bar_places(making) })
+        if here < 0 {
+          return
+        }
+        let at = places[here] + d.wx - from.v
+        let last = places[places.length() - 1]
+        let at = if at < places[0] { places[0] } else if at > last { last } else { at }
+        let mut to = here
+        for i, p in places {
+          if (p - at).abs() < (places[to] - at).abs() {
+            to = i
+          }
+        }
+        comma_ui::cause(fn() { self.carry.set(Some(BarCarry::{ id, off: at - places[here], to })) })
+      }
+      view::DragIs::Off => comma_ui::cause(fn() { self.carry.set(None) })
+      view::DragIs::Up => {
+        let was = self.carry.untracked()
+        comma_ui::cause(fn() {
+          signals::batch(fn() {
+            self.carry.set(None)
+            match was {
+              Some(c) if c.id == id && c.to != place_of(self.pager.order(), id) => self.act(comma_app_state::SpacesAct::SpacesMove(id, c.to))
+              _ => ()
+            }
+          })
+        })
+      }
+    }
+  })
+}
+
+// The bar's end: one button that adds; the same closes what it opened; while the widgets are arranged, Done.
+fn HomeColumn::bar_end(self : HomeColumn, bar : view::View, wide : signals::Signal[Double]) -> Unit {
+  let m = self.f.model
+  let h = m.spaces_home
+  let open = fn() { h.pane.get() != comma_app_state::SpacesPane::PaneWidgets }
+  let _ = bar.box(fn(end : view::View) -> Unit {
+    let _ = end
+    .drawn_off(view::Live::By(fn() { (self.widened(end), 0.0) }), exact=true)
+    .over(view::Live::Is(true), edges=(None, Some(bar_top), Some(column_inset), Some(0.0)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .on_layout(fn(_x : Double, _y : Double, w : Double, _h : Double) { if w != wide.untracked() { wide.set(w) } })
+    end.switch_by(fn() { h.editing.get() }, fn(v : view::View, editing : Bool) -> Unit {
+      if editing {
+        let _ = widget_button(v, self.ink, fn() { msg("home_space_done") }, fn() { self.act(comma_app_state::SpacesAct::SpacesEditing(false)) }, first=fn() { true }, height=bar_tile, pad=comma_tokens::space_md)
+        return
+      }
+      let label = fn() { msg(if open() || self.adding.get() { "common_close" } else { "home_space_add" }) }
+      let b = plain_button(v, label, fn() {
+        if signals::untracked(open) {
+          self.act(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneWidgets))
+        } else {
+          comma_ui::cause(fn() { self.adding.set(!self.adding.untracked()) })
+        }
+      }, fn(b : view::View) {
+        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) || self.adding.get() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+        let turned = comma_ui::eased_by(b, fn() { open() || self.adding.get() }, 200.0, comma_tokens::ease_surface_smooth_out)
+        let _ = b
+        .width(view::Live::Is(Some(bar_hit)))
+        .height(view::Live::Is(Some(bar_tile)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .radius(view::Live::Is(comma_tokens::radius_md))
+        .ground(view::Live::By(fn() { self.ink.hover(hand.shown(b)) }))
+        comma_ui::press_scale(b, comma_tokens::motion_scale_pressed)
+        let plus = comma_ui::icon_node(b, ic("PlusSmallIcon"), comma_tokens::space_2xl, fn() { self.ink.secondary() })
+        // (an eighth of a turn: the plus is a cross)
+        let _ = plus.turn(view::Live::By(fn() { 3.141592653589793 / 4.0 * turned.shown(plus) }))
+      }, hover_ground=false)
+      let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), expanded=self.adding.get())) }))
+      comma_ui::menu_node(self.f.layer, b, self.adding, fn() {
+        [
+          comma_ui::menu_item(msg("home_space_new"), fn() { self.act(comma_app_state::SpacesAct::SpacesPaneAct(comma_app_state::SpacesPane::PaneNewSpace)) }, icon=ic("LayersTwoIcon")),
+          comma_ui::menu_item(msg("home_widget_new"), fn() { write_about(self.f.model, "") }, icon=ic("SquareGridCircleIcon")),
+        ]
+      }, label=msg("home_space_add"), width=comma_ui::tw(44.0), side=view::Side::Top, along=view::Along::End)
+    })
+  })
+}

@@ -47,12 +47,15 @@ defmodule SalixIM.GroupTriage.Telemetry do
     connect_unavailable
     bot_rate_limited
     bot_rate_limit_check_failed
+    external_burst_deferred
+    external_burst_shed
+    external_burst_check_failed
     source_check_failed
     send_authority_check_failed
     none
     other
   )
-  @gate_outcomes ~w(silence_chatter silence_no_addition investigate unconfigured error other)
+  @gate_outcomes ~w(silence_chatter silence_no_addition investigate billing_unavailable unconfigured error other)
   @ingest_stages ~w(source_lookup append other)
   @team_memory_view_variants ~w(recency channel_priority topic_index other)
 

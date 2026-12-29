@@ -16,6 +16,8 @@ pub struct MixedLocalSend {
   cloud_orders : Array[Int]
   // (of `cloud_files`, those from this computer that are no pictures (`DraftAttachment::is_local`), and their bytes)
   cloud_disk : Map[String, Int64]
+  // (original byte sizes of all `cloud_files`, independent of whether they occupy a local-file slot)
+  cloud_sizes : Map[String, Int64]
   local_items : Array[(String, String, String, String, Int64)]
   mut local_blocks : Option[Array[(String, String, String, Int64)]]
 }
@@ -37,6 +39,8 @@ pub struct LocalModelsBridge {
   mut on_local_files_send : Option[(Int, String, String, String, Array[(String, String, String)]) -> Unit]
   // (the host told of each committed message's local files: it binds their snapshots, Main's `markBound`)
   mut on_local_files_committed : Option[(Array[String]) -> Unit]
+  // Desktop local-file image preview hook: reads an `lfi1_` snapshot off the render thread and answers `(bytes, mime)`.
+  mut on_local_file_preview : Option[(String, (Result[(Bytes, String), String]) -> Unit) -> Unit]
   // thread -> [(key, path, name, media_type, size)]
   staged_local_files : Map[String, Array[(String, String, String, String, Int64)]]
   // req_id -> (conv, thread, text, reply_to, [(key, path, name, media_type, size)]) preserved while snapshot/register is in flight
@@ -59,6 +63,7 @@ pub fn LocalModelsBridge::new() -> LocalModelsBridge {
     on_local_files_ready: None,
     on_local_files_send: None,
     on_local_files_committed: None,
+    on_local_file_preview: None,
     staged_local_files: Map::new(),
     in_flight_local_files: Map::new(),
     mixed_sends: [],
@@ -216,6 +221,7 @@ fn Bridge::restore_cloud_items(
   cloud_orders : Array[Int],
   cloud_named : Array[(String, String)],
   cloud_disk : Map[String, Int64],
+  cloud_sizes : Map[String, Int64],
 ) -> Unit {
   let existing = self.more.attachments.of(thread)
   let items = existing.items.copy()
@@ -241,7 +247,7 @@ fn Bridge::restore_cloud_items(
       items.push(comma_app_state::DraftAttachment::{
         key,
         name: pair.0,
-        size: cloud_disk.get(key).unwrap_or(1L),
+        size: cloud_sizes.get(key).unwrap_or(cloud_disk.get(key).unwrap_or(1L)),
         pasted: false,
         disk: cloud_disk.contains(key),
         status: comma_app_state::AttachmentStatus::Uploaded(pair.1),
@@ -265,12 +271,13 @@ fn Bridge::restore_unavailable_local_send(
   cloud_orders~ : Array[Int] = [],
   cloud_named~ : Array[(String, String)] = [],
   cloud_disk~ : Map[String, Int64] = Map::new(),
+  cloud_sizes~ : Map[String, Int64] = Map::new(),
 ) -> Unit {
   if self.can_restore_local_send(conv, thread, text, reply_to, local_items) {
     let cur_draft = signals::untracked(fn() { self.model.draft_for(thread) })
     self.restore_local_items(thread, local_items)
     if cloud_named.length() > 0 {
-      self.restore_cloud_items(thread, cloud_files, cloud_orders, cloud_named, cloud_disk)
+      self.restore_cloud_items(thread, cloud_files, cloud_orders, cloud_named, cloud_disk, cloud_sizes)
     }
     if text != "" && cur_draft == "" {
       self.model_do(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft(thread, text))))
@@ -341,6 +348,7 @@ fn Bridge::flush_mixed_local_sends(self : Bridge) -> Unit {
             cloud_orders=ms.cloud_orders,
             cloud_named=cloud_named,
             cloud_disk=ms.cloud_disk,
+            cloud_sizes=ms.cloud_sizes,
           )
           changed = true
           continue
@@ -487,6 +495,15 @@ pub fn Bridge::on_local_files_committed(self : Bridge, f : (Array[String]) -> Un
   self.extra.local_models.on_local_files_committed = Some(f)
 }
 
+///|
+/// Registers the desktop host's async reader for opaque local-file snapshot (`lfi1_…`) image previews.
+pub fn Bridge::on_local_file_preview(
+  self : Bridge,
+  f : (String, (Result[(Bytes, String), String]) -> Unit) -> Unit,
+) -> Unit {
+  self.extra.local_models.on_local_file_preview = Some(f)
+}
+
 // (each committed message's local files to the host, once; taken and dropped where no host binds them)
 fn Bridge::committed_local_files_from_core(self : Bridge) -> Unit {
   for refs in self.ports.core.take_committed_local_files() {
@@ -504,11 +521,6 @@ pub fn Bridge::on_local_files_send(
 ) -> Unit {
   self.extra.local_models.on_local_files_ready = Some(ready)
   self.extra.local_models.on_local_files_send = Some(send)
-}
-
-fn is_local_image_name(name : String) -> Bool {
-  let lo = comma_protocol::ascii_lower(name)
-  lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".gif") || lo.ends_with(".webp") || lo.ends_with(".heic") || lo.ends_with(".heif") || lo.ends_with(".bmp")
 }
 
 fn guess_local_media_type(name : String) -> String {
@@ -606,10 +618,13 @@ fn Bridge::has_mixed_cloud_upload(self : Bridge, key : String) -> Bool {
 
 // (a file from this computer, `size` bytes, on its way only once its message had been sent)
 fn Bridge::note_mixed_disk_upload(self : Bridge, key : String, name : String, size : Int64) -> Unit {
-  if comma_app_state::is_upload_image(name) { return }
+  let is_img = comma_app_state::is_local_image_name(name)
   for ms in self.extra.local_models.mixed_sends {
     for cf in ms.cloud_files {
-      if cf.1 == key { ms.cloud_disk.set(key, size) }
+      if cf.1 == key {
+        ms.cloud_sizes.set(key, size)
+        if !is_img { ms.cloud_disk.set(key, size) }
+      }
     }
   }
 }
@@ -645,10 +660,14 @@ fn Bridge::try_send_mixed_local_files(
   self.more.attachments = self.more.attachments.with(thread, atts)
   let cloud_orders : Array[Int] = []
   let cloud_disk : Map[String, Int64] = Map::new()
+  let cloud_sizes : Map[String, Int64] = Map::new()
   for cf in cloud_files {
     cloud_orders.push(self.model.attachment_order_of(cf.1))
     for d in atts.items {
-      if d.key == cf.1 && d.disk { cloud_disk.set(d.key, d.size) }
+      if d.key == cf.1 {
+        cloud_sizes.set(d.key, d.size)
+        if d.disk { cloud_disk.set(d.key, d.size) }
+      }
     }
   }
   self.extra.local_models.mixed_sends.push(MixedLocalSend::{
@@ -660,6 +679,7 @@ fn Bridge::try_send_mixed_local_files(
     cloud_files: cloud_files.copy(),
     cloud_orders,
     cloud_disk,
+    cloud_sizes,
     local_items: staged,
     local_blocks: None,
   })

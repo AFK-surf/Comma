@@ -1,0 +1,2445 @@
+// Positive formal-entrypoint E2E tests for SP-5c (v3):
+// - P1-1: Real `TaskRunner` wakes local `ember` page on `task.say` -> fake Claude CLI calls real
+//   MCP `chat_post` -> extracts exact persisted `entries.ts` -> calls `chat_state(need_human, about=ts)`
+//   in the same turn -> `task.read` reads reply + idempotent key + remote task regression.
+// - P1-2: Formal `task.invite(start.requester + start.repo)` auto-creates checkout & `coding.json`
+//   (strict JSON types, no pre-filled workspace, no manual `coding.json`) -> `task.diff` ->
+//   `task.pull_request` (create/reuse/merged/isolated) + restart recovery via `coding_pending.json`
+//   on direct `task.put` without re-invite.
+// - P1-3 & P1-4: Production `login` MCP tool (ZERO manual `set_flags`) -> real `Password:` prompt
+//   refusal, legitimate retry resetting `verifying`, concurrent double-paste atomicity,
+//   stdout-closed-while-alive child not prematurely killed, and 24 short-lived logins with zero
+//   leaked monitor threads.
+
+import "fs"
+import "json"
+import "proc"
+import "station_tasks_core"
+import "thread"
+
+fn sp5c_run_git(w : World, cwd : String, args : Array[String]) -> String {
+  let stop = AtomicInt::new(0)
+  match run_git_ok(w, cwd, args, 30000L, stop) {
+    Ok(r) => r.stdout.trim()
+    Err(e) => panic("git failed in " + cwd + ": " + e)
+  }
+}
+
+fn sp5c_init_bare_remote_with_seed(w : World, root : String) -> (String, String) {
+  let bare = coding_join(root, "remote.git")
+  let seed = coding_join(root, "seed")
+  assert(coding_mkdir_p(w, bare) is Ok(()), "mkdir bare")
+  assert(coding_mkdir_p(w, seed) is Ok(()), "mkdir seed")
+  let _ = sp5c_run_git(w, bare, ["init", "--bare", "-b", "main"])
+  let _ = sp5c_run_git(w, seed, ["init", "-b", "main"])
+  let _ = sp5c_run_git(w, seed, ["config", "user.name", "Test User"])
+  let _ = sp5c_run_git(w, seed, ["config", "user.email", "lin@example.com"])
+  assert(fs::write_file(w, coding_join(seed, "README.md"), "hello\n".to_bytes()) is Ok(()), "write README")
+  let _ = sp5c_run_git(w, seed, ["add", "README.md"])
+  let _ = sp5c_run_git(w, seed, ["commit", "-m", "initial commit"])
+  let _ = sp5c_run_git(w, seed, ["remote", "add", "origin", bare])
+  let _ = sp5c_run_git(w, seed, ["push", "-u", "origin", "main"])
+  let base_sha = sp5c_run_git(w, seed, ["rev-parse", "HEAD"])
+  (bare, base_sha)
+}
+
+fn sp5c_enable_coding_sandbox(w : World, data_hub : StationDataHub, root : String) -> (String, String) {
+  let tok_path = coding_join(root, "sbx_github_token")
+  let gh_dir = coding_join(root, "gh_config")
+  assert(fs::write_file(w, tok_path, "sbxgh_test_token\n".to_bytes()) is Ok(()), "write test sandbox token")
+  data_hub.coding.set_token_file_override(Some(tok_path))
+  data_hub.coding.set_gh_config_dir_override(Some(gh_dir))
+  assert(data_hub.coding.begin(w) == Ok(true), "coding.begin() must return Ok(true) with non-empty sandbox token")
+  (tok_path, gh_dir)
+}
+
+fn sp5c_write_spy_gh_stub(w : World, dir : String, name : String, marker_path : String) -> String {
+  if fs::is_windows() {
+    let path = coding_join(dir, name + ".cmd")
+    let body = "@echo off\r\necho called > \"" + marker_path + "\"\r\nexit /b 1\r\n"
+    assert(fs::write_file(w, path, body.to_bytes()) is Ok(()), "write windows spy gh stub")
+    path
+  } else {
+    let path = coding_join(dir, name)
+    let body = "#!/bin/sh\nprintf 'called\\n' > " + json::stringify(json::JsonValue::JStr(marker_path)) + "\nexit 1\n"
+    assert(fs::write_file(w, path, body.to_bytes()) is Ok(()), "write posix spy gh stub")
+    let stop = AtomicInt::new(0)
+    let _ = run_coding_cmd(w, "chmod", ["+x", path], dir, 10000L, stop)
+    path
+  }
+}
+
+fn sp5c_write_gh_stub(w : World, dir : String, name : String, mode : String) -> String {
+  if fs::is_windows() {
+    let path = coding_join(dir, name + ".cmd")
+    let body = if mode == "create" {
+      "@echo off\r\nif \"%1\"==\"pr\" if \"%2\"==\"view\" exit /b 1\r\nif \"%1\"==\"api\" (\r\n  echo []\r\n  exit /b 0\r\n)\r\nif \"%1\"==\"pr\" if \"%2\"==\"create\" (\r\n  echo https://github.com/acme/demo/pull/42\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n"
+    } else if mode == "reuse" {
+      "@echo off\r\nif \"%1\"==\"pr\" if \"%2\"==\"view\" (\r\n  echo {\"url\":\"https://github.com/acme/demo/pull/19\",\"number\":19,\"title\":\"Existing PR\",\"state\":\"OPEN\",\"isDraft\":false,\"mergeable\":\"MERGEABLE\",\"statusCheckRollup\":[]}\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n"
+    } else {
+      "@echo off\r\nsetlocal enabledelayedexpansion\r\nif \"%1\"==\"pr\" if \"%2\"==\"view\" exit /b 1\r\nif \"%1\"==\"api\" (\r\n  for /f \"tokens=5 delims=/\" %%s in (\"%2\") do set SHA=%%s\r\n  echo [{\"html_url\":\"https://github.com/acme/demo/pull/77\",\"number\":77,\"title\":\"Merged Elsewhere\",\"state\":\"closed\",\"merged_at\":\"2026-12-29T00:00:00Z\",\"head\":{\"sha\":\"!SHA!\",\"ref\":\"other/branch\"}}]\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n"
+    }
+    assert(fs::write_file(w, path, body.to_bytes()) is Ok(()), "write windows gh stub")
+    path
+  } else {
+    let path = coding_join(dir, name)
+    let body = if mode == "create" {
+      "#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then exit 1; fi\nif [ \"$1\" = \"api\" ]; then echo '[]'; exit 0; fi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then echo 'https://github.com/acme/demo/pull/42'; exit 0; fi\nexit 1\n"
+    } else if mode == "reuse" {
+      "#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then echo '{\"url\":\"https://github.com/acme/demo/pull/19\",\"number\":19,\"title\":\"Existing PR\",\"state\":\"OPEN\",\"isDraft\":false,\"mergeable\":\"MERGEABLE\",\"statusCheckRollup\":[]}'; exit 0; fi\nexit 1\n"
+    } else {
+      "#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then exit 1; fi\nif [ \"$1\" = \"api\" ]; then\n  SHA=$(echo \"$2\" | cut -d/ -f5)\n  printf '[{\"html_url\":\"https://github.com/acme/demo/pull/77\",\"number\":77,\"title\":\"Merged Elsewhere\",\"state\":\"closed\",\"merged_at\":\"2026-12-29T00:00:00Z\",\"head\":{\"sha\":\"%s\",\"ref\":\"other/branch\"}}]\n' \"$SHA\"\n  exit 0\nfi\nexit 1\n"
+    }
+    assert(fs::write_file(w, path, body.to_bytes()) is Ok(()), "write posix gh stub")
+    let stop = AtomicInt::new(0)
+    let _ = run_coding_cmd(w, "chmod", ["+x", path], dir, 10000L, stop)
+    path
+  }
+}
+
+fn sp5c_write_py_script(w : World, dir : String, name : String, py_body : String) -> Array[String] {
+  let py_path = coding_join(dir, name + ".py")
+  assert(fs::write_file(w, py_path, py_body.to_bytes()) is Ok(()), "write " + name + ".py")
+  if fs::is_windows() {
+    let cmd_path = coding_join(dir, name + ".cmd")
+    let cmd_body = "@echo off\r\npython \"" + py_path + "\" %*\r\n"
+    assert(fs::write_file(w, cmd_path, cmd_body.to_bytes()) is Ok(()), "write " + name + ".cmd")
+    [cmd_path]
+  } else {
+    let sh_path = coding_join(dir, name + ".sh")
+    let sh_body = "#!/bin/sh\nexec python3 \"" + py_path + "\" \"$@\"\n"
+    assert(fs::write_file(w, sh_path, sh_body.to_bytes()) is Ok(()), "write " + name + ".sh")
+    let stop = AtomicInt::new(0)
+    let _ = run_coding_cmd(w, "chmod", ["+x", sh_path], dir, 10000L, stop)
+    [sh_path]
+  }
+}
+
+fn sp5c_write_login_echo_script(w : World, dir : String, name : String, wait_after : Bool) -> Array[String] {
+  if fs::is_windows() {
+    let path = coding_join(dir, name + ".cmd")
+    let body = if wait_after {
+      "@echo off\r\nsetlocal enabledelayedexpansion\r\nset /p line=\r\nping -n 30 127.0.0.1 >nul\r\n"
+    } else {
+      "@echo off\r\nsetlocal enabledelayedexpansion\r\necho STDERR_READY 1>&2\r\nset /p line=\r\necho GOT:!line!\r\n"
+    }
+    assert(fs::write_file(w, path, body.to_bytes()) is Ok(()), "write windows login helper")
+    [path]
+  } else {
+    let path = coding_join(dir, name + ".sh")
+    let body = if wait_after {
+      "#!/bin/sh\nIFS= read -r line\nsleep 30\n"
+    } else {
+      "#!/bin/sh\necho 'STDERR_READY' >&2\nIFS= read -r line\nprintf 'GOT:%s\\n' \"$line\"\n"
+    }
+    assert(fs::write_file(w, path, body.to_bytes()) is Ok(()), "write posix login helper")
+    let stop = AtomicInt::new(0)
+    let _ = run_coding_cmd(w, "chmod", ["+x", path], dir, 10000L, stop)
+    [path]
+  }
+}
+
+/// Fake Claude CLI that:
+/// 1) Calls real MCP `chat_post` (without `kind`),
+/// 2) Extracts the exact persisted `entries.ts` from `"Posted to ... ts <TS>"`,
+/// 3) Immediately calls `chat_state(kind="need_human", about=<TS>)` in the SAME turn (P1-1 cross-ref check),
+/// 4) Optionally writes its `os.getcwd()` to `cwd_marker_file` so tests can verify the CLI ran in the cloned worktree.
+fn sp5c_write_fake_claude(
+  w : World,
+  dir : String,
+  reply_text : String,
+  test_need_human_about : Bool = true,
+  cwd_marker_file : String = "",
+) -> String {
+  let cwd_snip = if cwd_marker_file != "" {
+    "with open(" + json::stringify(json::JsonValue::JStr(cwd_marker_file)) + ", 'w', encoding='utf-8') as cf:\n" +
+    "    cf.write(os.getcwd())\n"
+  } else {
+    ""
+  }
+  let post_and_state = if test_need_human_about {
+    "def mcp_call(rid, name, arguments):\n" +
+    "    req_body = json.dumps({'jsonrpc': '2.0', 'id': rid, 'method': 'tools/call', 'params': {'name': name, 'arguments': arguments}}).encode('utf-8')\n" +
+    "    req = urllib.request.Request(url, data=req_body, headers=headers, method='POST')\n" +
+    "    with urllib.request.urlopen(req, timeout=10) as resp:\n" +
+    "        data = json.loads(resp.read().decode('utf-8'))\n" +
+    "        if data.get('result', {}).get('isError'):\n" +
+    "            sys.stderr.write('MCP_ERR:' + json.dumps(data) + '\\n')\n" +
+    "            sys.exit(12)\n" +
+    "        return data['result']['content'][0]['text']\n" +
+    "posted = mcp_call(1, 'chat_post', {'text': " + json::stringify(json::JsonValue::JStr(reply_text)) + "})\n" +
+    "m = re.search(r'\\bts\\s+(\\S+)$', posted.strip())\n" +
+    "if not m:\n" +
+    "    sys.stderr.write('MISSING_TS:' + posted + '\\n')\n" +
+    "    sys.exit(13)\n" +
+    "mcp_call(2, 'chat_state', {'kind': 'need_human', 'need': 'Confirm the posted question', 'about': m.group(1)})\n"
+  } else {
+    "req_body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'chat_post', 'arguments': {'text': " + json::stringify(json::JsonValue::JStr(reply_text)) + ", 'kind': 'all_done', 'done': 'Verified coding worktree execution'}}}).encode('utf-8')\n" +
+    "req = urllib.request.Request(url, data=req_body, headers=headers, method='POST')\n" +
+    "with urllib.request.urlopen(req, timeout=10) as resp:\n" +
+    "    data = json.loads(resp.read().decode('utf-8'))\n" +
+    "    if data.get('result', {}).get('isError'):\n" +
+    "        sys.stderr.write('MCP_ERR:' + json.dumps(data) + '\\n')\n" +
+    "        sys.exit(12)\n"
+  }
+  let py_body =
+  "import json, os, re, sys, urllib.request\n" +
+  "sid = ''\n" +
+  "mcp_file = ''\n" +
+  "args = sys.argv[1:]\n" +
+  "i = 0\n" +
+  "while i < len(args):\n" +
+  "    a = args[i]\n" +
+  "    if a.startswith('--session-id='):\n" +
+  "        sid = a[len('--session-id='):]\n" +
+  "    elif a == '--mcp-config' and i + 1 < len(args):\n" +
+  "        i += 1\n" +
+  "        mcp_file = args[i]\n" +
+  "    i += 1\n" +
+  "sys.stdin.readline()\n" +
+  cwd_snip +
+  "with open(mcp_file, 'r', encoding='utf-8') as f:\n" +
+  "    cfg = json.load(f)\n" +
+  "srv = next(iter(cfg['mcpServers'].values()))\n" +
+  "url = srv['url']\n" +
+  "headers = {}\n" +
+  "for k, v in srv.get('headers', {}).items():\n" +
+  "    headers[k] = re.sub(r'\\$\\{([^}]+)\\}', lambda m: os.environ.get(m.group(1), ''), v)\n" +
+  "headers['Content-Type'] = 'application/json'\n" +
+  post_and_state +
+  "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': sid}), flush=True)\n" +
+  "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': sid, 'result': 'ok'}), flush=True)\n" +
+  "sys.exit(0)\n"
+  sp5c_write_py_script(w, dir, "fake_claude", py_body)[0]
+}
+
+test "SP-5c P1-1 E2E: real TaskRunner wakes local ember page, chat_post returns real entries.ts accepted by same-turn chat_state(need_human, about=ts), idempotent key, remote regression" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5c-p1-1-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+
+  // Deterministic fixed clock satisfies `pion-test-clock`.
+  let seed_eng = match station_tasks_core::TaskEngine::open(
+    w,
+    data_dir,
+    fn() { 1_700_000_001_000L },
+    station_tasks_core::noop_turn_executor(),
+  ) {
+    Ok(e) => e
+    Err(e) => panic("open seed TaskEngine failed: " + e)
+  }
+  assert(
+    seed_eng.open_local_page(
+      "EMBER",
+      "1700000001.000001",
+      session_key = Some("sess-local-sched-1"),
+      runtime = "claude",
+      workspace = coding_join(tmp, "ws-local"),
+    ) is Ok(_),
+    "open_local_page failed",
+  )
+  let _ = seed_eng.close()
+
+  let reply_marker = "Local ember question from real TaskRunner"
+  let fake_claude = sp5c_write_fake_claude(w, tmp, reply_marker, test_need_human_about = true)
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.set_test_claude_bin(Some(fake_claude))
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  let say1 = dispatch_request(
+    w,
+    cfg,
+    "say-sched-1",
+    "task.say",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("EMBER/1700000001.000001")),
+      json::field("text", json::JsonValue::JStr("Hello real TaskRunner")),
+      json::field("key", json::JsonValue::JStr("k-sched-1")),
+    ]),
+  )
+  assert(msg_get_str(say1, "error") == "", "task.say failed: " + host_runtime::encode_message_json(say1))
+
+  // Poll `task.read` until the real TaskRunner -> fake Claude -> MCP `chat_post` + `chat_state(need_human, about=ts)` completes.
+  let deadline = proc::monotonic_ms(w) + 15000L
+  let mut read_raw = ""
+  let mut saw_reply = false
+  while proc::monotonic_ms(w) < deadline {
+    let rd = dispatch_request(
+      w,
+      cfg,
+      "read-sched-1",
+      "task.read",
+      json::JsonValue::JObj([
+        json::field("task", json::JsonValue::JStr("EMBER/1700000001.000001")),
+        json::field("limit", json::JsonValue::JInt(20L)),
+      ]),
+    )
+    read_raw = host_runtime::encode_message_json(rd)
+    if read_raw.contains(reply_marker) {
+      saw_reply = true
+      break
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 100L)
+  }
+  assert(saw_reply, "real TaskRunner did not commit local ember reply via MCP chat_post + chat_state(about): " + read_raw)
+  assert(!read_raw.contains("The agent turn failed."), "same-turn chat_state(need_human, about=ts) must succeed: " + read_raw)
+
+  // Same-key `task.say` is idempotent and must NOT re-trigger a second turn or duplicate message.
+  let say_dup = dispatch_request(
+    w,
+    cfg,
+    "say-sched-dup",
+    "task.say",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("EMBER/1700000001.000001")),
+      json::field("text", json::JsonValue::JStr("Hello real TaskRunner")),
+      json::field("key", json::JsonValue::JStr("k-sched-1")),
+    ]),
+  )
+  assert(msg_get_str(say_dup, "error") == "", "duplicate task.say failed")
+  let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 300L)
+  let rd_after = dispatch_request(
+    w,
+    cfg,
+    "read-sched-2",
+    "task.read",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("EMBER/1700000001.000001")),
+      json::field("limit", json::JsonValue::JInt(20L)),
+    ]),
+  )
+  let rd_after_raw = host_runtime::encode_message_json(rd_after)
+  match json::parse(rd_after_raw) {
+    Ok(doc) => {
+      let res = json_get_field(doc, "result").unwrap_or(json::JsonValue::JNull)
+      match json_get_field(res, "messages") {
+        Some(json::JsonValue::JArr(arr)) => {
+          assert(arr.length() == 2, "expected exactly 1 user + 1 assistant message, got " + arr.length().to_string() + ": " + rd_after_raw)
+        }
+        _ => panic("missing messages array: " + rd_after_raw)
+      }
+    }
+    Err(e) => panic("parse task.read response failed: " + e.to_string())
+  }
+
+  // Remote task (`peer != ""`) regression.
+  let inv_rem = dispatch_request(
+    w,
+    cfg,
+    "rem-inv-1",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-remote-reg-1")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field("start", json::JsonValue::JObj([json::field("requester", json::JsonValue::JStr("alice"))])),
+    ]),
+  )
+  assert(msg_get_str(inv_rem, "error") == "", "remote task.invite regression failed: " + host_runtime::encode_message_json(inv_rem))
+  let st_rem = dispatch_request(
+    w,
+    cfg,
+    "rem-st-1",
+    "task.status",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-remote-reg-1"))]),
+  )
+  assert(msg_get_str(st_rem, "error") == "", "remote task.status regression failed")
+
+  data_hub.set_test_claude_bin(None)
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "SP-5c P1-2 E2E: formal task.invite(start.repo) auto-creates checkout & coding.json, strict JSON types, task.diff, task.pull_request, and restart recovery on direct task.put" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5c-p1-2-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let (bare, base_sha) = sp5c_init_bare_remote_with_seed(w, tmp)
+  let data_dir = coding_join(tmp, "data")
+  let stubs_dir = coding_join(tmp, "stubs")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, stubs_dir) is Ok(()), "mkdir stubs")
+
+  let gh_create = sp5c_write_gh_stub(w, stubs_dir, "gh_create", "create")
+  let gh_reuse = sp5c_write_gh_stub(w, stubs_dir, "gh_reuse", "reuse")
+  let gh_merged = sp5c_write_gh_stub(w, stubs_dir, "gh_merged", "merged")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  let _ = sp5c_enable_coding_sandbox(w, data_hub, tmp)
+  data_hub.coding.set_remote_override("acme", "demo", bare)
+  data_hub.coding.set_gh_override(Some(gh_create))
+
+  // 0. Strict JSON type & malformed `start.repo` rejections (P2-1).
+  let bad_num_branch = dispatch_request(
+    w,
+    cfg,
+    "inv-bad-num",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-bad-num")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JInt(123L)),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(bad_num_branch, "error").contains("branch must be a string"), "numeric branch must be rejected")
+
+  let bad_iso_type = dispatch_request(
+    w,
+    cfg,
+    "inv-bad-iso",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-bad-iso")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/ok")),
+              json::field("isolated", json::JsonValue::JStr("yes")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(bad_iso_type, "error").contains("isolated must be a boolean"), "non-bool isolated must be rejected")
+
+  let bad_iso_null = dispatch_request(
+    w,
+    cfg,
+    "inv-bad-iso-null",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-bad-iso-null")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/ok")),
+              json::field("isolated", json::JsonValue::JNull),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(bad_iso_null, "error").contains("isolated must be a boolean"), "explicit isolated:null must be rejected")
+
+  // 1. Formal `task.invite` with `start.requester + start.repo` (NO pre-filled `workspace`, NO manual `coding.json`).
+  let inv1 = dispatch_request(
+    w,
+    cfg,
+    "inv-prod-1",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-prod")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/sp5c-prod-lead")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv1, "error") == "", "invite lead failed: " + host_runtime::encode_message_json(inv1))
+
+  let diff_initial = dispatch_request(
+    w,
+    cfg,
+    "diff-init",
+    "task.diff",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-coding-prod"))]),
+  )
+  let diff_init_raw = host_runtime::encode_message_json(diff_initial)
+  assert(msg_get_str(diff_initial, "error") == "", "initial task.diff after auto-prepare failed: " + diff_init_raw)
+  assert(diff_init_raw.contains("\"branch\":\"feat/sp5c-prod-lead\""), "expected auto-prepared branch: " + diff_init_raw)
+
+  let peer = resolve_profile_host_id(cfg)
+  let ws_primary = match data_hub.resolve_coding_workspace(peer, "T-coding-prod", "lead") {
+    Ok(Some(ws)) if ws != "" => ws
+    Ok(_) => panic("expected non-empty persisted workspace for lead")
+    Err(e) => panic("resolve_coding_workspace failed: " + e)
+  }
+  assert(read_coding_checkout(w, ws_primary) is Some(_), "coding.json must be auto-created on disk")
+  assert(read_coding_pending(w, ws_primary) is None, "coding_pending.json must be removed after coding.json lands")
+
+  // Committed + uncommitted + untracked + excluded /uploads/.
+  let _ = sp5c_run_git(w, ws_primary, ["config", "user.name", "Test User"])
+  let _ = sp5c_run_git(w, ws_primary, ["config", "user.email", "lin@example.com"])
+  assert(fs::write_file(w, coding_join(ws_primary, "committed.txt"), "line1\nline2\n".to_bytes()) is Ok(()), "write committed")
+  let _ = sp5c_run_git(w, ws_primary, ["add", "committed.txt"])
+  let _ = sp5c_run_git(w, ws_primary, ["commit", "-m", "implement prod feature"])
+  let commit1 = sp5c_run_git(w, ws_primary, ["rev-parse", "HEAD"])
+  assert(commit1 != base_sha, "commit1 should advance HEAD")
+
+  assert(fs::write_file(w, coding_join(ws_primary, "README.md"), "hello\nupdated\n".to_bytes()) is Ok(()), "edit README")
+  assert(fs::write_file(w, coding_join(ws_primary, "untracked.txt"), "brand new\n".to_bytes()) is Ok(()), "write untracked")
+  assert(coding_mkdir_p(w, coding_join(ws_primary, "uploads")) is Ok(()), "mkdir uploads")
+  assert(fs::write_file(w, coding_join(coding_join(ws_primary, "uploads"), "ignored.bin"), "secret".to_bytes()) is Ok(()), "write uploads")
+
+  // Invite secondary isolated slot via formal `task.invite(start.repo)`.
+  let inv2 = dispatch_request(
+    w,
+    cfg,
+    "inv-prod-2",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-prod")),
+      json::field("slot", json::JsonValue::JStr("worker")),
+      json::field("join", json::JsonValue::JBool(true)),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("comma-sessions/t-prod/worker")),
+              json::field("isolated", json::JsonValue::JBool(true)),
+              json::field("primary_branch", json::JsonValue::JStr("feat/sp5c-prod-lead")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv2, "error") == "", "invite isolated worker failed: " + host_runtime::encode_message_json(inv2))
+
+  let diff_all = dispatch_request(
+    w,
+    cfg,
+    "diff-1",
+    "task.diff",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-coding-prod"))]),
+  )
+  let diff_all_raw = host_runtime::encode_message_json(diff_all)
+  assert(msg_get_str(diff_all, "error") == "", "task.diff all failed: " + diff_all_raw)
+  assert(diff_all_raw.contains("\"committed.txt\""), "committed file missing")
+  assert(diff_all_raw.contains("\"README.md\""), "uncommitted modified file missing")
+  assert(diff_all_raw.contains("\"untracked.txt\""), "untracked file missing")
+  assert(!diff_all_raw.contains("uploads/ignored.bin"), "/uploads/ must be excluded from task.diff")
+  assert(diff_all_raw.contains("\"uncommitted\":true"), "uncommitted flag must be true")
+
+  let diff_worker = dispatch_request(
+    w,
+    cfg,
+    "diff-2",
+    "task.diff",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-prod")),
+      json::field("slot", json::JsonValue::JStr("worker")),
+    ]),
+  )
+  let diff_worker_raw = host_runtime::encode_message_json(diff_worker)
+  assert(msg_get_str(diff_worker, "error") == "", "worker diff failed: " + diff_worker_raw)
+  assert(diff_worker_raw.contains("\"branch\":\"comma-sessions/t-prod/worker\""), "worker branch expected: " + diff_worker_raw)
+
+  let diff_commit = dispatch_request(
+    w,
+    cfg,
+    "diff-3",
+    "task.diff",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-prod")),
+      json::field("commit", json::JsonValue::JStr(commit1)),
+    ]),
+  )
+  let diff_commit_raw = host_runtime::encode_message_json(diff_commit)
+  assert(msg_get_str(diff_commit, "error") == "", "commit diff failed: " + diff_commit_raw)
+  assert(diff_commit_raw.contains("\"committed.txt\""), "commit diff must include committed.txt")
+  assert(!diff_commit_raw.contains("\"untracked.txt\""), "commit diff must exclude untracked files")
+
+  let bad_sha = dispatch_request(
+    w,
+    cfg,
+    "diff-4",
+    "task.diff",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-prod")),
+      json::field("commit", json::JsonValue::JStr("not-a-40-hex-sha")),
+    ]),
+  )
+  assert(msg_get_str(bad_sha, "error").contains("a commit is named by its full sha"), "invalid sha error mismatch")
+
+  // 2. Formal `task.pull_request` through `dispatch_request` (create -> reuse -> merged -> isolated refusal).
+  let pr_create = dispatch_request(
+    w,
+    cfg,
+    "pr-1",
+    "task.pull_request",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-prod")),
+      json::field("body", json::JsonValue::JStr("Body")),
+    ]),
+  )
+  let pr_create_raw = host_runtime::encode_message_json(pr_create)
+  assert(msg_get_str(pr_create, "error") == "", "task.pull_request create failed: " + pr_create_raw)
+  assert(pr_create_raw.contains("https://github.com/acme/demo/pull/42"), "created PR url mismatch: " + pr_create_raw)
+  assert(pr_create_raw.contains("\"number\":42"), "created PR number mismatch: " + pr_create_raw)
+  assert(pr_create_raw.contains("\"title\":\"implement prod feature\""), "default PR title mismatch: " + pr_create_raw)
+  let stop = AtomicInt::new(0)
+  assert(git_ref_exists(w, bare, "refs/heads/feat/sp5c-prod-lead", stop), "branch must be pushed to local bare remote")
+
+  data_hub.coding.set_gh_override(Some(gh_reuse))
+  let pr_reuse = dispatch_request(
+    w,
+    cfg,
+    "pr-2",
+    "task.pull_request",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-coding-prod"))]),
+  )
+  let pr_reuse_raw = host_runtime::encode_message_json(pr_reuse)
+  assert(msg_get_str(pr_reuse, "error") == "", "task.pull_request reuse failed: " + pr_reuse_raw)
+  assert(pr_reuse_raw.contains("https://github.com/acme/demo/pull/19"), "reused PR url mismatch: " + pr_reuse_raw)
+
+  data_hub.coding.set_gh_override(Some(gh_merged))
+  let pr_merged = dispatch_request(
+    w,
+    cfg,
+    "pr-3",
+    "task.pull_request",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-coding-prod"))]),
+  )
+  assert(
+    msg_get_str(pr_merged, "error").contains("the branch's work is merged already, in #77"),
+    "merged refusal mismatch: " + host_runtime::encode_message_json(pr_merged),
+  )
+
+  data_hub.coding.set_gh_override(Some(gh_create))
+  let pr_iso = dispatch_request(
+    w,
+    cfg,
+    "pr-4",
+    "task.pull_request",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-prod")),
+      json::field("slot", json::JsonValue::JStr("worker")),
+    ]),
+  )
+  assert(
+    msg_get_str(pr_iso, "error").contains("isolated secondary sessions cannot open pull requests directly"),
+    "isolated refusal mismatch: " + host_runtime::encode_message_json(pr_iso),
+  )
+
+  // 3. P1-2 restart recovery regression:
+  //    Invite with missing base_ref -> checkout fails, `coding_pending.json` persists ->
+  //    stop & recreate runtime (clearing in-memory prepare map) -> create branch on bare remote ->
+  //    direct `task.put` (NO re-invite!) -> auto-checkout succeeds, CLI runs in real cloned worktree, `task.diff` works!
+  let inv_restart = dispatch_request(
+    w,
+    cfg,
+    "inv-restart-1",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-restart")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("future-base")),
+              json::field("branch", json::JsonValue::JStr("feat/after-restart")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv_restart, "error") == "", "invite restart task failed: " + host_runtime::encode_message_json(inv_restart))
+  let ws_restart = match data_hub.resolve_coding_workspace(peer, "T-coding-restart", "lead") {
+    Ok(Some(ws)) if ws != "" => ws
+    _ => panic("expected persisted workspace for restart task")
+  }
+  // Wait for initial checkout attempt to fail (since `future-base` does not exist yet).
+  let _ = data_hub.coding.wait_for_workspace(w, ws_restart, AtomicInt::new(0))
+  assert(read_coding_checkout(w, ws_restart) is None, "coding.json must NOT exist when base_ref is missing")
+  assert(read_coding_pending(w, ws_restart) is Some(_), "coding_pending.json MUST persist after failed checkout")
+
+  // Simulate station restart: stop runtime (joins & clears in-memory `prepares`).
+  hub_guard.stop_and_join()
+
+  // Now push `future-base` to the local bare remote.
+  let seed_dir = coding_join(tmp, "seed")
+  let _ = sp5c_run_git(w, seed_dir, ["checkout", "-b", "future-base"])
+  let _ = sp5c_run_git(w, seed_dir, ["push", "-u", "origin", "future-base"])
+
+  // Restart runtime with fake Claude CLI recording its `cwd` to `cwd_marker`, and activate a route for `peer`.
+  let cwd_marker = coding_join(tmp, "cli_cwd.txt")
+  let fake_claude_restart = sp5c_write_fake_claude(w, tmp, "Ran in cloned worktree", test_need_human_about = false, cwd_marker_file = cwd_marker)
+  data_hub.set_test_claude_bin(Some(fake_claude_restart))
+  let hub_guard2 = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("restart start_station_tasks_hub failed: " + e)
+  }
+  let q_out : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk_out : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let lease = data_hub.posts.activate(peer, q_out, wk_out, 1L)
+
+  // Send direct `task.put` WITHOUT re-inviting!
+  let put_after = dispatch_request(
+    w,
+    cfg,
+    "put-restart-1",
+    "task.put",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-coding-restart")),
+      json::field("through", json::JsonValue::JInt(1L)),
+      json::field(
+        "messages",
+        json::JsonValue::JArr([
+          json::JsonValue::JObj([
+            json::field("seq", json::JsonValue::JInt(1L)),
+            json::field("text", json::JsonValue::JStr("Start coding after restart")),
+            json::field(
+              "author",
+              json::JsonValue::JObj([
+                json::field("kind", json::JsonValue::JStr("user")),
+                json::field("id", json::JsonValue::JStr("alice")),
+              ]),
+            ),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(put_after, "error") == "", "direct task.put after restart failed: " + host_runtime::encode_message_json(put_after))
+
+  // Wait until `coding.json` is created AND fake Claude CLI writes its `cwd` marker.
+  let restart_deadline = proc::monotonic_ms(w) + 15000L
+  let mut cli_cwd = ""
+  while proc::monotonic_ms(w) < restart_deadline {
+    match fs::read_file(w, cwd_marker) {
+      Ok(b) if b.length() > 0 => {
+        cli_cwd = station_fs_ops::lossy(b).trim()
+        break
+      }
+      _ => ()
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 50L)
+  }
+  assert(cli_cwd != "", "fake CLI did not launch after restart recovery")
+  assert(read_coding_checkout(w, ws_restart) is Some(_), "coding.json must exist after restart recovery")
+  assert(read_coding_pending(w, ws_restart) is None, "coding_pending.json must be cleaned up after recovery")
+  assert(coding_path_exists(w, coding_join(cli_cwd, "README.md")), "CLI must run in real cloned worktree, not empty dir: cwd=" + cli_cwd)
+
+  // `task.diff` also succeeds on the recovered checkout.
+  let diff_recovered = dispatch_request(
+    w,
+    cfg,
+    "diff-recovered",
+    "task.diff",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-coding-restart"))]),
+  )
+  assert(msg_get_str(diff_recovered, "error") == "", "task.diff after restart recovery failed: " + host_runtime::encode_message_json(diff_recovered))
+
+  let _ = data_hub.posts.disconnect(peer, lease)
+  data_hub.set_test_claude_bin(None)
+  data_hub.coding.set_gh_override(None)
+  hub_guard2.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "SP-5c P1-3 & P1-4 E2E: production login MCP tool (real Password refusal, retry reset, double-paste atomicity, closed-stdout alive, 24x zero-leak threads)" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5c-login-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: tmp,
+    station_config_path: coding_join(tmp, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+
+  // 0. Production MCP `tool_schemas()` MUST expose `login`.
+  let schemas_raw = json::stringify(tool_schemas())
+  assert(schemas_raw.contains("\"name\":\"login\""), "tool_schemas must register production login tool")
+
+  // 1. Missing login returns normal JSON `{error: "no_such_login"}` (not RPC error).
+  let miss = dispatch_request(
+    w,
+    cfg,
+    "la-1",
+    "task.login_answer",
+    json::JsonValue::JObj([
+      json::field("login", json::JsonValue::JStr("missing-id")),
+      json::field("cancel", json::JsonValue::JBool(true)),
+    ]),
+  )
+  assert(msg_get_str(miss, "error") == "", "missing login must be normal response, not RPC error")
+  assert(host_runtime::encode_message_json(miss).contains("\"error\":\"no_such_login\""), "expected no_such_login")
+
+  // 2. Real `Password:` prompt detection via production MCP `login` tool (NO manual `set_flags`!).
+  let argv_secret = sp5c_write_py_script(
+    w,
+    tmp,
+    "login_secret",
+    "import sys\nsys.stdout.write('Enter Password:\\n')\nsys.stdout.flush()\nsys.stdin.readline()\n",
+  )
+  let sec_cmd_arr : Array[json::JsonValue] = []
+  for a in argv_secret { sec_cmd_arr.push(json::JsonValue::JStr(a)) }
+  let sec_start = match data_hub.logins.run_tool(
+    w,
+    "sess-mcp-1",
+    tmp,
+    json::JsonValue::JObj([
+      json::field("command", json::JsonValue::JArr(sec_cmd_arr)),
+      json::field("reason", json::JsonValue::JStr("Test secret prompt detection")),
+    ]),
+  ) {
+    Ok(s) => s
+    Err(e) => panic("start secret login failed: " + e)
+  }
+  let sec_id = split_lines_lf(sec_start)[0].slice(4, split_lines_lf(sec_start)[0].length()).trim()
+  // Wait briefly until `Password:` is observed in output.
+  let sec_dl = proc::monotonic_ms(w) + 2000L
+  while proc::monotonic_ms(w) < sec_dl {
+    match data_hub.logins.snapshot(sec_id) {
+      Some(s) if s.secret => break
+      _ => ()
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 20L)
+  }
+  // `login(id, paste: true)` MUST refuse when prompt asks for Password.
+  match data_hub.logins.run_tool(
+    w,
+    "sess-mcp-1",
+    tmp,
+    json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(sec_id)),
+      json::field("paste", json::JsonValue::JBool(true)),
+    ]),
+  ) {
+    Err(e) => assert(e.contains("asks for a secret"), "paste:true secret refusal mismatch: " + e)
+    Ok(s) => panic("expected paste:true refusal on Password prompt, got: " + s)
+  }
+  // `login(id, input)` MUST also refuse.
+  match data_hub.logins.run_tool(
+    w,
+    "sess-mcp-1",
+    tmp,
+    json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(sec_id)),
+      json::field("input", json::JsonValue::JStr("pw")),
+    ]),
+  ) {
+    Err(e) => assert(e.contains("asks for a secret"), "input secret refusal mismatch: " + e)
+    Ok(s) => panic("expected input refusal on Password prompt, got: " + s)
+  }
+  // `task.login_answer` MUST return `{error: "not_waiting"}`.
+  let sec_rpc = dispatch_request(
+    w,
+    cfg,
+    "la-sec",
+    "task.login_answer",
+    json::JsonValue::JObj([
+      json::field("login", json::JsonValue::JStr(sec_id)),
+      json::field("value", json::JsonValue::JStr("SHOULD-NOT-SEND")),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(sec_rpc).contains("\"error\":\"not_waiting\""), "secret prompt must return not_waiting")
+  let _ = data_hub.logins.run_tool(
+    w,
+    "sess-mcp-1",
+    tmp,
+    json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(sec_id)),
+      json::field("cancel", json::JsonValue::JBool(true)),
+    ]),
+  )
+
+  // 3. Legitimate retry resets `verifying` + concurrent double-paste atomicity!
+  let argv_retry = sp5c_write_py_script(
+    w,
+    tmp,
+    "login_retry",
+    "import sys\nsys.stderr.write('STDERR_READY\\n')\nsys.stderr.flush()\nsys.stdout.write('Paste code:\\n')\nsys.stdout.flush()\nl1 = sys.stdin.readline().strip()\nsys.stdout.write('GOT1:' + l1 + '\\nRetry code:\\n')\nsys.stdout.flush()\nl2 = sys.stdin.readline().strip()\nsys.stdout.write('GOT2:' + l2 + '\\n')\nsys.stdout.flush()\n",
+  )
+  let retry_arr : Array[json::JsonValue] = []
+  for a in argv_retry { retry_arr.push(json::JsonValue::JStr(a)) }
+  let start_out = match data_hub.logins.run_tool(
+    w,
+    "sess-mcp-1",
+    tmp,
+    json::JsonValue::JObj([
+      json::field("command", json::JsonValue::JArr(retry_arr)),
+      json::field("reason", json::JsonValue::JStr("Sign in with retry")),
+    ]),
+  ) {
+    Ok(s) => s
+    Err(e) => panic("login MCP tool start failed: " + e)
+  }
+  let lid = split_lines_lf(start_out)[0].slice(4, split_lines_lf(start_out)[0].length()).trim()
+
+  // Mark waiting for first paste via production MCP `login(id, paste: true)`.
+  let paste1 = match data_hub.logins.run_tool(
+    w,
+    "sess-mcp-1",
+    tmp,
+    json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(lid)),
+      json::field("paste", json::JsonValue::JBool(true)),
+    ]),
+  ) {
+    Ok(s) => s
+    Err(e) => panic("paste 1 failed: " + e)
+  }
+  assert(paste1.contains("status: waiting_paste"), "expected waiting_paste: " + paste1)
+
+  // Concurrent double-paste on first prompt: EXACTLY ONE succeeds.
+  let ch1 : Channel[String] = Channel::new(1)
+  let ch2 : Channel[String] = Channel::new(1)
+  let w1 = w
+  let cfg1 = cfg
+  let lid_a = lid
+  let c1 = ch1
+  let j1 = fn() {
+    let r = dispatch_request(
+      w1,
+      cfg1,
+      "la-race-1",
+      "task.login_answer",
+      json::JsonValue::JObj([
+        json::field("login", json::JsonValue::JStr(lid_a)),
+        json::field("value", json::JsonValue::JStr("CODE-1A")),
+      ]),
+    )
+    let _ = c1.send(host_runtime::encode_message_json(r))
+  }
+  let w2 = w
+  let cfg2 = cfg
+  let lid_b = lid
+  let c2 = ch2
+  let j2 = fn() {
+    let r = dispatch_request(
+      w2,
+      cfg2,
+      "la-race-2",
+      "task.login_answer",
+      json::JsonValue::JObj([
+        json::field("login", json::JsonValue::JStr(lid_b)),
+        json::field("value", json::JsonValue::JStr("CODE-1B")),
+      ]),
+    )
+    let _ = c2.send(host_runtime::encode_message_json(r))
+  }
+  let th1 = match thread::start(move j1) { Ok(t) => t; Err(e) => panic(e.to_string()) }
+  let th2 = match thread::start(move j2) { Ok(t) => t; Err(e) => panic(e.to_string()) }
+  let r1 = ch1.recv().unwrap_or("")
+  let r2 = ch2.recv().unwrap_or("")
+  th1.join()
+  th2.join()
+  let ok1 = r1.contains("\"ok\":true")
+  let ok2 = r2.contains("\"ok\":true")
+  assert((ok1 && !ok2) || (!ok1 && ok2), "concurrent double-paste must allow exactly ONE winner: r1=" + r1 + " r2=" + r2)
+  let loser = if ok1 { r2 } else { r1 }
+  assert(loser.contains("\"error\":\"not_waiting\""), "loser must receive not_waiting: " + loser)
+
+  // Wait for child to print `Retry code:`.
+  let retry_dl = proc::monotonic_ms(w) + 3000L
+  let mut saw_retry = false
+  while proc::monotonic_ms(w) < retry_dl {
+    match data_hub.logins.snapshot(lid) {
+      Some(s) if s.output.contains("Retry code:") && s.verifying => {
+        saw_retry = true
+        break
+      }
+      _ => ()
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 20L)
+  }
+  assert(saw_retry, "expected verifying state + Retry code prompt after first paste")
+
+  // Second `login(id, paste: true)` resets `verifying` so legitimate second `task.login_answer` succeeds!
+  let paste2 = match data_hub.logins.run_tool(
+    w,
+    "sess-mcp-1",
+    tmp,
+    json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(lid)),
+      json::field("paste", json::JsonValue::JBool(true)),
+    ]),
+  ) {
+    Ok(s) => s
+    Err(e) => panic("second paste:true failed: " + e)
+  }
+  assert(paste2.contains("status: waiting_paste"), "retry paste must clear verifying: " + paste2)
+  let ans2 = dispatch_request(
+    w,
+    cfg,
+    "la-retry-2",
+    "task.login_answer",
+    json::JsonValue::JObj([
+      json::field("login", json::JsonValue::JStr(lid)),
+      json::field("value", json::JsonValue::JStr("CODE-2")),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(ans2).contains("\"ok\":true"), "second paste must return {ok: true}")
+
+  let exit_dl = proc::monotonic_ms(w) + 3000L
+  let mut saw_got2 = false
+  let mut saw_stderr = false
+  while proc::monotonic_ms(w) < exit_dl {
+    match data_hub.logins.snapshot(lid) {
+      Some(s) => {
+        if s.output.contains("STDERR_READY") { saw_stderr = true }
+        if s.output.contains("GOT2:CODE-2") && !s.active {
+          saw_got2 = true
+          break
+        }
+      }
+      None => ()
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 20L)
+  }
+  assert(saw_got2, "child must receive second pasted code and exit 0")
+  assert(saw_stderr, "stderr must be drained alongside stdout")
+
+  // 4. P1-4 regression 1: Child closes stdout immediately, prompts on stderr, blocks on stdin ->
+  //    MUST stay active after >250ms (NOT killed on stdout EOF), then exits 0 after `task.login_answer`!
+  let argv_closed_out = sp5c_write_py_script(
+    w,
+    tmp,
+    "login_closed_stdout",
+    "import os, sys\nos.close(1)\nsys.stderr.write('Enter code on stderr:\\n')\nsys.stderr.flush()\nline = sys.stdin.readline().strip()\nsys.stderr.write('STDERR_GOT:' + line + '\\n')\nsys.stderr.flush()\n",
+  )
+  let closed_arr : Array[json::JsonValue] = []
+  for a in argv_closed_out { closed_arr.push(json::JsonValue::JStr(a)) }
+  let closed_start = match data_hub.logins.run_tool(
+    w,
+    "sess-mcp-1",
+    tmp,
+    json::JsonValue::JObj([
+      json::field("command", json::JsonValue::JArr(closed_arr)),
+      json::field("reason", json::JsonValue::JStr("Closed stdout test")),
+    ]),
+  ) {
+    Ok(s) => s
+    Err(e) => panic("start closed-stdout login failed: " + e)
+  }
+  let lid_closed = split_lines_lf(closed_start)[0].slice(4, split_lines_lf(closed_start)[0].length()).trim()
+  // Sleep >250ms after stdout is closed; child MUST remain active!
+  let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 260L)
+  match data_hub.logins.snapshot(lid_closed) {
+    Some(s) => assert(s.active && !s.cancelled, "child with closed stdout must remain alive until process exits")
+    None => panic("missing snapshot for closed-stdout child")
+  }
+  let _ = match data_hub.logins.run_tool(
+    w,
+    "sess-mcp-1",
+    tmp,
+    json::JsonValue::JObj([
+      json::field("id", json::JsonValue::JStr(lid_closed)),
+      json::field("paste", json::JsonValue::JBool(true)),
+    ]),
+  ) {
+    Ok(s) => s
+    Err(e) => panic("paste on closed-stdout child failed: " + e)
+  }
+  let closed_ans = dispatch_request(
+    w,
+    cfg,
+    "la-closed-1",
+    "task.login_answer",
+    json::JsonValue::JObj([
+      json::field("login", json::JsonValue::JStr(lid_closed)),
+      json::field("value", json::JsonValue::JStr("ALIVE-OK")),
+    ]),
+  )
+  assert(host_runtime::encode_message_json(closed_ans).contains("\"ok\":true"), "closed-stdout paste must succeed")
+  let closed_dl = proc::monotonic_ms(w) + 3000L
+  let mut closed_ok = false
+  while proc::monotonic_ms(w) < closed_dl {
+    match data_hub.logins.snapshot(lid_closed) {
+      Some(s) if !s.active && s.exit_code == Some(0) && s.output.contains("STDERR_GOT:ALIVE-OK") => {
+        closed_ok = true
+        break
+      }
+      _ => ()
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 20L)
+  }
+  assert(closed_ok, "closed-stdout child must read pasted value and exit 0")
+
+  // 5. P1-4 regression 2: 24 consecutive short-lived logins -> zero leaked monitor threads!
+  let argv_short = sp5c_write_login_echo_script(w, tmp, "login_short", false)
+  let short_arr : Array[json::JsonValue] = []
+  for a in argv_short { short_arr.push(json::JsonValue::JStr(a)) }
+  for i in 0..<24 {
+    let sid = "short-login-" + i.to_string()
+    let _ = match data_hub.logins.start_session(w, sid, "sess-short", "short", argv_short, tmp, paste = true, secret = false) {
+      Ok(id) => id
+      Err(e) => panic("short login " + i.to_string() + " start failed: " + e)
+    }
+    let r = dispatch_request(
+      w,
+      cfg,
+      "la-short-" + i.to_string(),
+      "task.login_answer",
+      json::JsonValue::JObj([
+        json::field("login", json::JsonValue::JStr(sid)),
+        json::field("value", json::JsonValue::JStr("OK")),
+      ]),
+    )
+    assert(host_runtime::encode_message_json(r).contains("\"ok\":true"), "short login answer failed")
+  }
+  let leak_dl = proc::monotonic_ms(w) + 5000L
+  while proc::monotonic_ms(w) < leak_dl {
+    data_hub.logins.reap_retired()
+    if data_hub.logins.active_count() == 0 && data_hub.logins.retired_thread_count() == 0 {
+      break
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 20L)
+  }
+  assert(data_hub.logins.active_count() == 0, "all 24 short logins must be evicted from active entries")
+  assert(data_hub.logins.retired_thread_count() == 0, "all 24 short login monitor threads must be joined (zero stack leaks)")
+
+  data_hub.logins.cancel_all(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn sp5c_wait_and_ack_cannot_start_notice(
+  w : World,
+  posts : TaskOutboundBridge,
+  peer : String,
+  lease : Int,
+  q : Mutex[Array[OutboundFrame]],
+) -> String {
+  let dl = proc::monotonic_ms(w) + 5000L
+  while proc::monotonic_ms(w) < dl {
+    let popped : Option[String] = q.with_lock(fn(arr) {
+      if arr.length() > 0 {
+        let first = arr[0].text
+        let rest : Array[OutboundFrame] = []
+        for i in 1..<arr.length() {
+          rest.push(arr[i])
+        }
+        arr.clear()
+        for f in rest {
+          arr.push(f)
+        }
+        Some(first)
+      } else {
+        None
+      }
+    })
+    match popped {
+      Some(txt) => {
+        match json::parse(txt) {
+          Ok(v) => {
+            let rid = json_get_str(v, "id").unwrap_or("")
+            if rid != "" {
+              let ack = host_runtime::connector_message(
+                [
+                  json::field("type", json::JsonValue::JStr("response")),
+                  json::field("id", json::JsonValue::JStr(rid)),
+                  json::field("result", json::JsonValue::JObj([json::field("seq", json::JsonValue::JInt(99L))])),
+                ],
+                None,
+              )
+              posts.complete(peer, lease, ack)
+            }
+          }
+          Err(_) => ()
+        }
+        if txt.contains("\"cannot_start\":") {
+          return txt
+        }
+      }
+      None => {
+        let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 25L)
+      }
+    }
+  }
+  panic("expected outbound cannot_start notice")
+}
+
+test "SP-5c v4 P1-1 & P2-1 E2E: Write-Before-Commit zero ghost session on unwritable sessions/, three-state fail-closed on unreadable coding_pending.json, and reuse exclude-failure block" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5c-v4-wbc-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let (bare, _) = sp5c_init_bare_remote_with_seed(w, tmp)
+
+  // --- Regression 1: Write-Before-Commit (`sessions/` unwritable -> invite fails, ZERO DB session) ---
+  let data1 = coding_join(tmp, "data1")
+  assert(coding_mkdir_p(w, data1) is Ok(()), "mkdir data1")
+  let sessions1 = coding_join(data1, "sessions")
+  if fs::is_windows() {
+    // On Windows, a regular file at `sessions` deterministically blocks subdirectory creation.
+    assert(fs::write_file(w, sessions1, "block".to_bytes()) is Ok(()), "block sessions file")
+  } else {
+    assert(coding_mkdir_p(w, sessions1) is Ok(()), "mkdir sessions1")
+    assert(fs::set_permissions(w, sessions1, 365) is Ok(()), "chmod 0555 sessions1")
+  }
+  let cfg1 = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data1,
+    station_config_path: coding_join(data1, "config.json"),
+    conn_scope: "",
+  }
+  let hub1 = match start_station_tasks_hub(w, data1) {
+    Ok(g) => g
+    Err(e) => panic("start hub1 failed: " + e)
+  }
+  let data_hub1 = acquire_station_data_hub(resolve_station_data_dir(cfg1))
+  let _ = sp5c_enable_coding_sandbox(w, data_hub1, tmp)
+  data_hub1.coding.set_remote_override("acme", "demo", bare)
+
+  let inv_blocked = dispatch_request(
+    w,
+    cfg1,
+    "inv-ro-1",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wbc-ghost")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/wbc-ghost")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv_blocked, "error") != "", "task.invite MUST fail when sessions/ is unwritable")
+
+  // Restore sessions/ permissions, restart runtime, and verify ZERO ghost session exists in station.db!
+  hub1.stop_and_join()
+  if fs::is_windows() {
+    let _ = fs::remove_file(w, sessions1)
+  } else {
+    assert(fs::set_permissions(w, sessions1, 493) is Ok(()), "chmod 0755 sessions1")
+  }
+  let hub1_after = match start_station_tasks_hub(w, data1) {
+    Ok(g) => g
+    Err(e) => panic("restart hub1 failed: " + e)
+  }
+  let st_ghost = dispatch_request(
+    w,
+    cfg1,
+    "st-ghost",
+    "task.status",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-wbc-ghost"))]),
+  )
+  let st_ghost_raw = host_runtime::encode_message_json(st_ghost)
+  assert(
+    st_ghost_raw.contains("\"state\":\"gone\"") && st_ghost_raw.contains("\"slots\":[]"),
+    "no ghost session may remain in station.db after failed Write-Before-Commit: " + st_ghost_raw,
+  )
+  let put_ghost = dispatch_request(
+    w,
+    cfg1,
+    "put-ghost",
+    "task.put",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wbc-ghost")),
+      json::field("text", json::JsonValue::JStr("should not run")),
+      json::field("key", json::JsonValue::JStr("k-wbc-ghost")),
+    ]),
+  )
+  let put_ghost_raw = host_runtime::encode_message_json(put_ghost)
+  assert(
+    put_ghost_raw.contains("\"gone\":true") || put_ghost_raw.contains("\"error\""),
+    "task.put after failed Write-Before-Commit must see no session: " + put_ghost_raw,
+  )
+  hub1_after.stop_and_join()
+
+  // --- Regression 2: Unreadable/corrupt `coding_pending.json` fails closed on restart `task.put` (no CLI launch), recovers when restored ---
+  let data2 = coding_join(tmp, "data2")
+  assert(coding_mkdir_p(w, data2) is Ok(()), "mkdir data2")
+  let cfg2 = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data2,
+    station_config_path: coding_join(data2, "config.json"),
+    conn_scope: "",
+  }
+  let hub2 = match start_station_tasks_hub(w, data2) {
+    Ok(g) => g
+    Err(e) => panic("start hub2 failed: " + e)
+  }
+  let data_hub2 = acquire_station_data_hub(resolve_station_data_dir(cfg2))
+  let peer2 = resolve_profile_host_id(cfg2)
+  let _ = sp5c_enable_coding_sandbox(w, data_hub2, tmp)
+  data_hub2.coding.set_remote_override("acme", "demo", bare)
+
+  let inv_fc = dispatch_request(
+    w,
+    cfg2,
+    "inv-fc-1",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-fc-pending")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("future-fc")),
+              json::field("branch", json::JsonValue::JStr("feat/fc-pending")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv_fc, "error") == "", "invite T-fc-pending failed: " + host_runtime::encode_message_json(inv_fc))
+  let ws_fc = match data_hub2.resolve_coding_workspace(peer2, "T-fc-pending", "lead") {
+    Ok(Some(ws)) if ws != "" => ws
+    _ => panic("missing workspace for T-fc-pending")
+  }
+  let _ = data_hub2.coding.wait_for_workspace(w, ws_fc, AtomicInt::new(0))
+  hub2.stop_and_join()
+
+  // Push `future-fc` to bare remote, then make `coding_pending.json` unreadable (0000 on POSIX / corrupt JSON on Windows).
+  let seed_dir = coding_join(tmp, "seed")
+  let _ = sp5c_run_git(w, seed_dir, ["checkout", "-b", "future-fc"])
+  let _ = sp5c_run_git(w, seed_dir, ["push", "-u", "origin", "future-fc"])
+  let pend_path = coding_pending_path(ws_fc)
+  let saved_pend = match fs::read_file(w, pend_path) {
+    Ok(b) => b
+    Err(e) => panic("read saved coding_pending.json failed: " + e.to_string())
+  }
+  if fs::is_windows() {
+    assert(fs::write_file(w, pend_path, "{corrupt".to_bytes()) is Ok(()), "corrupt pending json")
+  } else {
+    assert(fs::set_permissions(w, pend_path, 0) is Ok(()), "chmod 0000 coding_pending.json")
+  }
+
+  let cwd_fc = coding_join(tmp, "cwd_fc.txt")
+  let fake_fc = sp5c_write_fake_claude(w, tmp, "Recovered after pending fix", test_need_human_about = false, cwd_marker_file = cwd_fc)
+  data_hub2.set_test_claude_bin(Some(fake_fc))
+  let hub2_r = match start_station_tasks_hub(w, data2) {
+    Ok(g) => g
+    Err(e) => panic("restart hub2 failed: " + e)
+  }
+  let q2 : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk2 : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let lease2 = data_hub2.posts.activate(peer2, q2, wk2, 1L)
+
+  let put_fc1 = dispatch_request(
+    w,
+    cfg2,
+    "put-fc-1",
+    "task.put",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-fc-pending")),
+      json::field("through", json::JsonValue::JInt(1L)),
+      json::field(
+        "messages",
+        json::JsonValue::JArr([
+          json::JsonValue::JObj([
+            json::field("seq", json::JsonValue::JInt(1L)),
+            json::field("text", json::JsonValue::JStr("Should fail closed")),
+            json::field("author", json::JsonValue::JObj([json::field("kind", json::JsonValue::JStr("user")), json::field("id", json::JsonValue::JStr("alice"))])),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(put_fc1, "error") == "", "put_fc1 failed")
+  let _ = sp5c_wait_and_ack_cannot_start_notice(w, data_hub2.posts, peer2, lease2, q2)
+  let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 200L)
+  assert(!coding_path_exists(w, cwd_fc), "CLI MUST NOT launch when coding_pending.json is unreadable/corrupt")
+  let diff_fc_err = dispatch_request(
+    w,
+    cfg2,
+    "diff-fc-err",
+    "task.diff",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-fc-pending"))]),
+  )
+  assert(msg_get_str(diff_fc_err, "error").contains("coding_pending.json"), "task.diff must surface coding_pending.json error")
+
+  // Restore `coding_pending.json`, send seq 2 -> auto-recovers checkout & launches CLI in real cloned worktree!
+  if fs::is_windows() {
+    assert(fs::write_file(w, pend_path, saved_pend) is Ok(()), "restore pending json")
+  } else {
+    assert(fs::set_permissions(w, pend_path, 420) is Ok(()), "chmod 0644 coding_pending.json")
+  }
+  let put_fc2 = dispatch_request(
+    w,
+    cfg2,
+    "put-fc-2",
+    "task.put",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-fc-pending")),
+      json::field("through", json::JsonValue::JInt(2L)),
+      json::field(
+        "messages",
+        json::JsonValue::JArr([
+          json::JsonValue::JObj([
+            json::field("seq", json::JsonValue::JInt(2L)),
+            json::field("text", json::JsonValue::JStr("Recover now")),
+            json::field("author", json::JsonValue::JObj([json::field("kind", json::JsonValue::JStr("user")), json::field("id", json::JsonValue::JStr("alice"))])),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(put_fc2, "error") == "", "put_fc2 failed")
+  let fc_dl = proc::monotonic_ms(w) + 15000L
+  let mut fc_cwd = ""
+  while proc::monotonic_ms(w) < fc_dl {
+    match fs::read_file(w, cwd_fc) {
+      Ok(b) if b.length() > 0 => {
+        fc_cwd = station_fs_ops::lossy(b).trim()
+        break
+      }
+      _ => ()
+    }
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 50L)
+  }
+  assert(fc_cwd != "" && coding_path_exists(w, coding_join(fc_cwd, "README.md")), "restored coding_pending.json must recover checkout and launch CLI in worktree")
+
+  let _ = data_hub2.posts.disconnect(peer2, lease2)
+  data_hub2.set_test_claude_bin(None)
+  hub2_r.stop_and_join()
+
+  // --- Regression 3: Restart reuse path with unwritable `.git/info/exclude` (replaced by dir) blocks CLI launch ---
+  let data3 = coding_join(tmp, "data3")
+  assert(coding_mkdir_p(w, data3) is Ok(()), "mkdir data3")
+  let cfg3 = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data3,
+    station_config_path: coding_join(data3, "config.json"),
+    conn_scope: "",
+  }
+  let hub3 = match start_station_tasks_hub(w, data3) {
+    Ok(g) => g
+    Err(e) => panic("start hub3 failed: " + e)
+  }
+  let data_hub3 = acquire_station_data_hub(resolve_station_data_dir(cfg3))
+  let peer3 = resolve_profile_host_id(cfg3)
+  let _ = sp5c_enable_coding_sandbox(w, data_hub3, tmp)
+  data_hub3.coding.set_remote_override("acme", "demo", bare)
+
+  let inv_ex = dispatch_request(
+    w,
+    cfg3,
+    "inv-ex-1",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-exclude-fail")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/exclude-fail")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv_ex, "error") == "", "invite T-exclude-fail failed")
+  let ws_ex = match data_hub3.resolve_coding_workspace(peer3, "T-exclude-fail", "lead") {
+    Ok(Some(ws)) if ws != "" => ws
+    _ => panic("missing workspace for T-exclude-fail")
+  }
+  assert(data_hub3.coding.wait_for_workspace(w, ws_ex, AtomicInt::new(0)) is Ok(()), "initial checkout must succeed")
+  let checkout_ex = match read_coding_checkout(w, ws_ex) {
+    Some(c) => c
+    None => panic("missing coding.json for T-exclude-fail")
+  }
+  hub3.stop_and_join()
+
+  // Replace `<clone>/.git/info/exclude` with a directory so writing exclude fails on all OSes.
+  let exclude_path = coding_join(coding_join(coding_join(checkout_ex.clone, ".git"), "info"), "exclude")
+  let _ = fs::remove_file(w, exclude_path)
+  assert(coding_mkdir_p(w, exclude_path) is Ok(()), "replace exclude with dir")
+
+  let cwd_ex = coding_join(tmp, "cwd_ex.txt")
+  let fake_ex = sp5c_write_fake_claude(w, tmp, "Should not run", test_need_human_about = false, cwd_marker_file = cwd_ex)
+  data_hub3.set_test_claude_bin(Some(fake_ex))
+  let hub3_r = match start_station_tasks_hub(w, data3) {
+    Ok(g) => g
+    Err(e) => panic("restart hub3 failed: " + e)
+  }
+  let q3 : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk3 : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let lease3 = data_hub3.posts.activate(peer3, q3, wk3, 1L)
+
+  let put_ex = dispatch_request(
+    w,
+    cfg3,
+    "put-ex-1",
+    "task.put",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-exclude-fail")),
+      json::field("through", json::JsonValue::JInt(1L)),
+      json::field(
+        "messages",
+        json::JsonValue::JArr([
+          json::JsonValue::JObj([
+            json::field("seq", json::JsonValue::JInt(1L)),
+            json::field("text", json::JsonValue::JStr("Must block on exclude failure")),
+            json::field("author", json::JsonValue::JObj([json::field("kind", json::JsonValue::JStr("user")), json::field("id", json::JsonValue::JStr("alice"))])),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(put_ex, "error") == "", "put_ex failed")
+  let _ = sp5c_wait_and_ack_cannot_start_notice(w, data_hub3.posts, peer3, lease3, q3)
+  let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 200L)
+  assert(!coding_path_exists(w, cwd_ex), "CLI MUST NOT launch on restart reuse when .git/info/exclude is unwritable")
+
+  let _ = data_hub3.posts.disconnect(peer3, lease3)
+  data_hub3.set_test_claude_bin(None)
+  hub3_r.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+fn sp5c_sqlite_exec(w : World, db_path : String, sql : String, cwd : String) -> String {
+  let py = if fs::is_windows() { "python" } else { "python3" }
+  let code = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nc.executescript(sys.argv[2])\nc.commit()\nc.close()\n"
+  match run_coding_cmd(w, py, ["-c", code, db_path, sql], cwd, 15000L, AtomicInt::new(0)) {
+    Ok(r) if r.exit_code == 0 => r.stdout.trim()
+    Ok(r) => panic("sqlite exec failed: " + r.stderr + " " + r.stdout)
+    Err(e) => panic("sqlite exec err: " + e)
+  }
+}
+
+fn sp5c_sqlite_query_scalar(w : World, db_path : String, sql : String, cwd : String) -> String {
+  let py = if fs::is_windows() { "python" } else { "python3" }
+  let code = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1])\nrow = c.execute(sys.argv[2]).fetchone()\nprint('' if row is None else row[0])\nc.close()\n"
+  match run_coding_cmd(w, py, ["-c", code, db_path, sql], cwd, 15000L, AtomicInt::new(0)) {
+    Ok(r) if r.exit_code == 0 => r.stdout.trim()
+    Ok(r) => panic("sqlite query failed: " + r.stderr + " " + r.stdout)
+    Err(e) => panic("sqlite query err: " + e)
+  }
+}
+
+fn sp5c_count_pending_files(w : World, root : String) -> Int {
+  let py = if fs::is_windows() { "python" } else { "python3" }
+  let code = "import os, sys\nn = 0\nfor d, _, fs in os.walk(sys.argv[1]):\n    if 'coding_pending.json' in fs:\n        n += 1\nprint(n)\n"
+  match run_coding_cmd(w, py, ["-c", code, root], root, 15000L, AtomicInt::new(0)) {
+    Ok(r) if r.exit_code == 0 =>
+    match r.stdout.trim().to_int() {
+      Some(n) => n
+      None => panic("invalid pending count: " + r.stdout)
+    }
+    Ok(r) => panic("count pending failed: " + r.stderr)
+    Err(e) => panic("count pending err: " + e)
+  }
+}
+
+test "SP-5c v5 P1-1 E2E: Write-Once coding_pending.json, rollback unlink on SQLite failure, and in-flight re-invite conflict rejection" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "sp5c-v5-wo-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let (bare, _) = sp5c_init_bare_remote_with_seed(w, tmp)
+  let seed_dir = coding_join(tmp, "seed")
+
+  // --- Case 1: Existing coding session re-invite + SQLite UPDATE rollback preserves original pending intent ---
+  let data1 = coding_join(tmp, "data1")
+  assert(coding_mkdir_p(w, data1) is Ok(()), "mkdir data1")
+  let cfg1 = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data1,
+    station_config_path: coding_join(data1, "config.json"),
+    conn_scope: "",
+  }
+  let hub1 = match start_station_tasks_hub(w, data1) {
+    Ok(g) => g
+    Err(e) => panic("start hub1 failed: " + e)
+  }
+  let data_hub1 = acquire_station_data_hub(resolve_station_data_dir(cfg1))
+  let peer1 = resolve_profile_host_id(cfg1)
+  let _ = sp5c_enable_coding_sandbox(w, data_hub1, tmp)
+  data_hub1.coding.set_remote_override("acme", "demo", bare)
+
+  // Initial invite with missing base_ref so checkout fails and `coding_pending.json` stays on disk with `feat/original`.
+  let inv_orig = dispatch_request(
+    w,
+    cfg1,
+    "inv-orig-1",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wo-existing")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("future-orig")),
+              json::field("branch", json::JsonValue::JStr("feat/original")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv_orig, "error") == "", "initial invite failed")
+  let ws_orig = match data_hub1.resolve_coding_workspace(peer1, "T-wo-existing", "lead") {
+    Ok(Some(ws)) if ws != "" => ws
+    _ => panic("missing workspace for T-wo-existing")
+  }
+  let _ = data_hub1.coding.wait_for_workspace(w, ws_orig, AtomicInt::new(0))
+  match read_coding_pending(w, ws_orig) {
+    Some(r) => assert(r.branch == "feat/original", "expected feat/original pending")
+    None => panic("expected coding_pending.json to remain after failed initial checkout")
+  }
+
+  // Install BEFORE UPDATE trigger on `sessions` to force SQLite rollback AFTER `before_invite_commit`.
+  let db1 = coding_join(data1, "station.db")
+  let _ = sp5c_sqlite_exec(
+    w,
+    db1,
+    "CREATE TRIGGER test_abort_sess_update BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'injected_update_rollback'); END;",
+    tmp,
+  )
+
+  // Re-invite with DIFFERENT branch: must be rejected with repo conflict and NEVER overwrite `coding_pending.json`.
+  let reinv_diff = dispatch_request(
+    w,
+    cfg1,
+    "inv-orig-diff",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wo-existing")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("future-orig")),
+              json::field("branch", json::JsonValue::JStr("feat/rejected-branch")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(
+    msg_get_str(reinv_diff, "error").contains("coding session repo conflict"),
+    "conflicting re-invite must be rejected: " + host_runtime::encode_message_json(reinv_diff),
+  )
+
+  // Re-invite with SAME branch: hits trigger rollback, must NOT delete or corrupt existing `coding_pending.json`.
+  let reinv_same_rb = dispatch_request(
+    w,
+    cfg1,
+    "inv-orig-same-rb",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wo-existing")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("future-orig")),
+              json::field("branch", json::JsonValue::JStr("feat/original")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(
+    msg_get_str(reinv_same_rb, "error").contains("injected_update_rollback"),
+    "same-branch re-invite must fail on injected trigger: " + host_runtime::encode_message_json(reinv_same_rb),
+  )
+  match read_coding_pending(w, ws_orig) {
+    Some(r) => assert(r.branch == "feat/original", "existing coding_pending.json must remain intact after rollback")
+    None => panic("existing coding_pending.json must NOT be deleted on re-invite rollback")
+  }
+
+  // Drop trigger, push `future-orig`, restart hub, send `task.put` -> recovers and checks out `feat/original`.
+  let _ = sp5c_sqlite_exec(w, db1, "DROP TRIGGER test_abort_sess_update;", tmp)
+  hub1.stop_and_join()
+  let _ = sp5c_run_git(w, seed_dir, ["checkout", "-b", "future-orig"])
+  let _ = sp5c_run_git(w, seed_dir, ["push", "-u", "origin", "future-orig"])
+  let cwd_orig = coding_join(tmp, "cwd_orig.txt")
+  let fake_orig = sp5c_write_fake_claude(w, tmp, "Recovered original", test_need_human_about = false, cwd_marker_file = cwd_orig)
+  data_hub1.set_test_claude_bin(Some(fake_orig))
+  let hub1_r = match start_station_tasks_hub(w, data1) {
+    Ok(g) => g
+    Err(e) => panic("restart hub1 failed: " + e)
+  }
+  let q1 : Mutex[Array[OutboundFrame]] = Mutex::new([])
+  let wk1 : Mutex[Option[WsWaker]] = Mutex::new(None)
+  let lease1 = data_hub1.posts.activate(peer1, q1, wk1, 1L)
+  let put_orig = dispatch_request(
+    w,
+    cfg1,
+    "put-orig-1",
+    "task.put",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wo-existing")),
+      json::field("through", json::JsonValue::JInt(1L)),
+      json::field(
+        "messages",
+        json::JsonValue::JArr([
+          json::JsonValue::JObj([
+            json::field("seq", json::JsonValue::JInt(1L)),
+            json::field("text", json::JsonValue::JStr("Start original")),
+            json::field("author", json::JsonValue::JObj([json::field("kind", json::JsonValue::JStr("user")), json::field("id", json::JsonValue::JStr("alice"))])),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(put_orig, "error") == "", "put_orig failed")
+  let dl1 = proc::monotonic_ms(w) + 15000L
+  while proc::monotonic_ms(w) < dl1 && !coding_path_exists(w, cwd_orig) {
+    let _ = sleep_cancellable_ms(w, AtomicInt::new(0), 50L)
+  }
+  assert(coding_path_exists(w, cwd_orig), "restart recovery must launch CLI after original branch appears")
+  match read_coding_checkout(w, ws_orig) {
+    Some(c) => assert(c.branch == "feat/original", "recovered checkout must be on feat/original, got " + c.branch)
+    None => panic("missing coding.json after restart recovery")
+  }
+  let _ = data_hub1.posts.disconnect(peer1, lease1)
+  data_hub1.set_test_claude_bin(None)
+  hub1_r.stop_and_join()
+
+  // --- Case 2: New coding session SQLite INSERT rollback leaves 0 DB rows AND 0 orphan `coding_pending.json` ---
+  let data2 = coding_join(tmp, "data2")
+  assert(coding_mkdir_p(w, data2) is Ok(()), "mkdir data2")
+  let cfg2 = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data2,
+    station_config_path: coding_join(data2, "config.json"),
+    conn_scope: "",
+  }
+  let hub2 = match start_station_tasks_hub(w, data2) {
+    Ok(g) => g
+    Err(e) => panic("start hub2 failed: " + e)
+  }
+  let data_hub2 = acquire_station_data_hub(resolve_station_data_dir(cfg2))
+  let _ = sp5c_enable_coding_sandbox(w, data_hub2, tmp)
+  data_hub2.coding.set_remote_override("acme", "demo", bare)
+  let db2 = coding_join(data2, "station.db")
+  let _ = sp5c_sqlite_exec(
+    w,
+    db2,
+    "CREATE TRIGGER test_abort_sess_insert BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'injected_insert_rollback'); END;",
+    tmp,
+  )
+  let inv_new_rb = dispatch_request(
+    w,
+    cfg2,
+    "inv-new-rb",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wo-new-rb")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/orphan-check")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(
+    msg_get_str(inv_new_rb, "error").contains("injected_insert_rollback"),
+    "new coding invite must fail on injected insert trigger: " + host_runtime::encode_message_json(inv_new_rb),
+  )
+  hub2.stop_and_join()
+  let total_rows = sp5c_sqlite_query_scalar(
+    w,
+    db2,
+    "SELECT (SELECT COUNT(*) FROM threads) + (SELECT COUNT(*) FROM tasks_elsewhere) + (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM thread_sessions) + (SELECT COUNT(*) FROM task_session_slots) + (SELECT COUNT(*) FROM pion_turn_sessions) + (SELECT COUNT(*) FROM entries);",
+    tmp,
+  )
+  assert(total_rows == "0", "all 7 tables must have 0 rows after INSERT rollback, got " + total_rows)
+  assert(sp5c_count_pending_files(w, data2) == 0, "0 orphan coding_pending.json files allowed after INSERT rollback")
+
+  // --- Case 3: In-flight clone re-invite (same branch idempotent; different branch rejected; in-flight clone finishes intact) ---
+  let data3 = coding_join(tmp, "data3")
+  assert(coding_mkdir_p(w, data3) is Ok(()), "mkdir data3")
+  let cfg3 = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data3,
+    station_config_path: coding_join(data3, "config.json"),
+    conn_scope: "",
+  }
+  let hub3 = match start_station_tasks_hub(w, data3) {
+    Ok(g) => g
+    Err(e) => panic("start hub3 failed: " + e)
+  }
+  let data_hub3 = acquire_station_data_hub(resolve_station_data_dir(cfg3))
+  let peer3 = resolve_profile_host_id(cfg3)
+  let _ = sp5c_enable_coding_sandbox(w, data_hub3, tmp)
+  data_hub3.coding.set_remote_override("acme", "demo", bare)
+
+  // Hold the repo's clone lock on a helper thread so the checkout worker is deterministically in-flight.
+  let clone_path3 = coding_join(coding_join(coding_join(fs::join(data3, "repos"), "github.com"), "acme"), "demo")
+  let clone_lk = data_hub3.coding.clone_lock_for(clone_path3)
+  let held_ch : Channel[Unit] = Channel::new(1)
+  let release_ch : Channel[Unit] = Channel::new(1)
+  let hold_job = fn() {
+    clone_lk.with_lock(fn(_) {
+      let _ = held_ch.send(())
+      let _ = release_ch.recv()
+    })
+  }
+  let holder = match thread::start(move hold_job) {
+    Ok(th) => th
+    Err(e) => panic("spawn lock holder failed: " + e.to_string())
+  }
+  let _ = held_ch.recv()
+
+  let inv_if1 = dispatch_request(
+    w,
+    cfg3,
+    "inv-if-1",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wo-inflight")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/inflight-a")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv_if1, "error") == "", "in-flight initial invite failed")
+  let ws_if = match data_hub3.resolve_coding_workspace(peer3, "T-wo-inflight", "lead") {
+    Ok(Some(ws)) if ws != "" => ws
+    _ => panic("missing workspace for T-wo-inflight")
+  }
+  // Same-branch re-invite while in-flight: idempotent success without overwriting pending intent.
+  let inv_if_same = dispatch_request(
+    w,
+    cfg3,
+    "inv-if-same",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wo-inflight")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/inflight-a")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv_if_same, "error") == "", "same-branch in-flight re-invite must succeed")
+
+  // Different-branch re-invite while in-flight: rejected with repo conflict; pending marker stays `feat/inflight-a`.
+  let inv_if_diff = dispatch_request(
+    w,
+    cfg3,
+    "inv-if-diff",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-wo-inflight")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field("runtime", json::JsonValue::JStr("claude")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/inflight-b")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(
+    msg_get_str(inv_if_diff, "error").contains("coding session repo conflict"),
+    "different-branch in-flight re-invite must be rejected: " + host_runtime::encode_message_json(inv_if_diff),
+  )
+  match read_coding_pending(w, ws_if) {
+    Some(r) => assert(r.branch == "feat/inflight-a", "pending marker must still be feat/inflight-a")
+    None => panic("pending marker must remain present while worker is in-flight")
+  }
+
+  // Release lock and confirm in-flight worker completes cleanly on `feat/inflight-a` and removes pending marker.
+  let _ = release_ch.send(())
+  holder.join()
+  assert(data_hub3.coding.wait_for_workspace(w, ws_if, AtomicInt::new(0)) is Ok(()), "in-flight checkout must finish cleanly")
+  match read_coding_checkout(w, ws_if) {
+    Some(c) => assert(c.branch == "feat/inflight-a", "completed checkout must be feat/inflight-a")
+    None => panic("missing coding.json after in-flight checkout completion")
+  }
+  assert(read_coding_pending(w, ws_if) is None, "coding_pending.json must be removed after checkout completion")
+
+  hub3.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Gap-PR-1 E2E: desktop default (missing or empty sandbox token) ignores start.repo with zero git/gh calls, no coding_pending.json, and exact task.diff/task.pull_request refusal" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "gap1-desktop-gate-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let stubs_dir = coding_join(tmp, "stubs")
+  let gh_dir = coding_join(tmp, "gh_config")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, stubs_dir) is Ok(()), "mkdir stubs")
+
+  let spy_marker = coding_join(tmp, "gh_called.marker")
+  let gh_spy = sp5c_write_spy_gh_stub(w, stubs_dir, "gh_spy", spy_marker)
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  // Exercise the unmodified desktop default (`/run/sbx/secrets/SBX_GITHUB_TOKEN`) unless running inside an actual sandbox.
+  if coding_path_exists(w, DEFAULT_SANDBOX_GITHUB_TOKEN_PATH) {
+    let missing_tok = coding_join(tmp, "missing_sbx_token")
+    data_hub.coding.set_token_file_override(Some(missing_tok))
+  }
+  data_hub.coding.set_gh_config_dir_override(Some(gh_dir))
+  data_hub.coding.set_gh_override(Some(gh_spy))
+  // Also verify default constructor points at `/run/sbx/secrets/SBX_GITHUB_TOKEN`.
+  assert(
+    coding_manager_new().token_file() == DEFAULT_SANDBOX_GITHUB_TOKEN_PATH,
+    "default token_file must be /run/sbx/secrets/SBX_GITHUB_TOKEN",
+  )
+  assert(!data_hub.coding.is_enabled(), "coding must be disabled before begin")
+  assert(data_hub.coding.begin(w) == Ok(false), "coding.begin() must return Ok(false) when token file is missing")
+  assert(!data_hub.coding.is_enabled(), "coding must remain disabled when token file is missing")
+  assert(!coding_path_exists(w, coding_join(gh_dir, "hosts.yml")), "hosts.yml must not be created when disabled")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  // Formal `task.invite` with `start.repo`: succeeds on desktop, ignores repo, writes zero coding files, invokes zero git/gh.
+  let inv = dispatch_request(
+    w,
+    cfg,
+    "gap1-inv-1",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-desktop-coding-ignored")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/desktop-ignored")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv, "error") == "", "desktop task.invite with start.repo must succeed: " + host_runtime::encode_message_json(inv))
+  assert(sp5c_count_pending_files(w, data_dir) == 0, "desktop must write zero coding_pending.json files")
+  assert(!coding_path_exists(w, coding_join(data_dir, "repos")), "desktop must not create repos/ or run git clone")
+
+  let diff_res = dispatch_request(
+    w,
+    cfg,
+    "gap1-diff-1",
+    "task.diff",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-desktop-coding-ignored"))]),
+  )
+  assert(
+    msg_get_str(diff_res, "error") == "no coding session takes part in this task here",
+    "desktop task.diff error mismatch: " + host_runtime::encode_message_json(diff_res),
+  )
+
+  let pr_res = dispatch_request(
+    w,
+    cfg,
+    "gap1-pr-1",
+    "task.pull_request",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-desktop-coding-ignored"))]),
+  )
+  assert(
+    msg_get_str(pr_res, "error") == "no coding session takes part in this task here",
+    "desktop task.pull_request error mismatch: " + host_runtime::encode_message_json(pr_res),
+  )
+  assert(!coding_path_exists(w, spy_marker), "desktop must never invoke gh")
+
+  // Empty / whitespace-only token file must also keep coding disabled.
+  let empty_tok = coding_join(tmp, "empty_sbx_token")
+  assert(fs::write_file(w, empty_tok, "   \n\t  ".to_bytes()) is Ok(()), "write empty token")
+  data_hub.coding.set_token_file_override(Some(empty_tok))
+  assert(data_hub.coding.begin(w) == Ok(false), "begin() must return Ok(false) for whitespace-only token file")
+  assert(!data_hub.coding.is_enabled(), "whitespace-only token file must keep coding disabled")
+  let diff_empty = dispatch_request(
+    w,
+    cfg,
+    "gap1-diff-empty",
+    "task.diff",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-desktop-coding-ignored"))]),
+  )
+  assert(
+    msg_get_str(diff_empty, "error") == "no coding session takes part in this task here",
+    "empty-token task.diff error mismatch: " + host_runtime::encode_message_json(diff_empty),
+  )
+  assert(!coding_path_exists(w, spy_marker), "empty-token must never invoke gh")
+
+  data_hub.coding.set_gh_override(None)
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Gap-PR-1 E2E: non-empty sandbox token enables CodingManager::begin() hosts.yml and full checkout/diff/pull_request flow" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "gap1-sandbox-enabled-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let (bare, _) = sp5c_init_bare_remote_with_seed(w, tmp)
+  let data_dir = coding_join(tmp, "data")
+  let stubs_dir = coding_join(tmp, "stubs")
+  let gh_dir = coding_join(tmp, "gh_config")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+  assert(coding_mkdir_p(w, stubs_dir) is Ok(()), "mkdir stubs")
+  assert(coding_mkdir_p(w, gh_dir) is Ok(()), "mkdir gh_dir")
+  // Seed a stale hosts.yml to verify `begin()` overwrites it with the fresh sandbox token.
+  let hosts_path = coding_join(gh_dir, "hosts.yml")
+  assert(fs::write_file(w, hosts_path, "github.com:\n    oauth_token: ghu_old\n".to_bytes()) is Ok(()), "seed old hosts.yml")
+
+  let tok_path = coding_join(tmp, "given_sbx_token")
+  assert(fs::write_file(w, tok_path, "sbxgh_fresh_token\n".to_bytes()) is Ok(()), "write fresh token")
+  let gh_create = sp5c_write_gh_stub(w, stubs_dir, "gh_create", "create")
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.coding.set_token_file_override(Some(tok_path))
+  data_hub.coding.set_gh_config_dir_override(Some(gh_dir))
+  data_hub.coding.set_remote_override("acme", "demo", bare)
+  data_hub.coding.set_gh_override(Some(gh_create))
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+
+  let hosts_written = match fs::read_file(w, hosts_path) {
+    Ok(b) => station_fs_ops::lossy(b)
+    Err(e) => panic("read hosts.yml failed: " + e.to_string())
+  }
+  assert(hosts_written.contains("oauth_token: sbxgh_fresh_token"), "hosts.yml must contain fresh sandbox token: " + hosts_written)
+  assert(!hosts_written.contains("ghu_old"), "hosts.yml must overwrite stale token: " + hosts_written)
+
+  let inv = dispatch_request(
+    w,
+    cfg,
+    "gap1-sbx-inv",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-sandbox-coding-ok")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/sandbox-ok")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv, "error") == "", "sandbox task.invite failed: " + host_runtime::encode_message_json(inv))
+
+  let diff_res = dispatch_request(
+    w,
+    cfg,
+    "gap1-sbx-diff",
+    "task.diff",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-sandbox-coding-ok"))]),
+  )
+  let diff_raw = host_runtime::encode_message_json(diff_res)
+  assert(msg_get_str(diff_res, "error") == "", "sandbox task.diff failed: " + diff_raw)
+  assert(diff_raw.contains("\"branch\":\"feat/sandbox-ok\""), "expected feat/sandbox-ok branch: " + diff_raw)
+
+  let peer = resolve_profile_host_id(cfg)
+  let ws = match data_hub.resolve_coding_workspace(peer, "T-sandbox-coding-ok", "lead") {
+    Ok(Some(p)) if p != "" => p
+    _ => panic("expected persisted workspace for T-sandbox-coding-ok")
+  }
+  let _ = sp5c_run_git(w, ws, ["config", "user.name", "Test User"])
+  let _ = sp5c_run_git(w, ws, ["config", "user.email", "lin@example.com"])
+  assert(fs::write_file(w, coding_join(ws, "feature.txt"), "sandbox ok\n".to_bytes()) is Ok(()), "write feature.txt")
+  let _ = sp5c_run_git(w, ws, ["add", "feature.txt"])
+  let _ = sp5c_run_git(w, ws, ["commit", "-m", "add sandbox feature"])
+
+  let pr_res = dispatch_request(
+    w,
+    cfg,
+    "gap1-sbx-pr",
+    "task.pull_request",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-sandbox-coding-ok"))]),
+  )
+  let pr_raw = host_runtime::encode_message_json(pr_res)
+  assert(msg_get_str(pr_res, "error") == "", "sandbox task.pull_request failed: " + pr_raw)
+  assert(pr_raw.contains("https://github.com/acme/demo/pull/42"), "expected created PR url: " + pr_raw)
+
+  data_hub.coding.set_gh_override(None)
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Gap-PR-1 v2 E2E: Unicode whitespace and BOM-only token files keep coding disabled with zero checkout" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "gap1-v2-bom-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let data_dir = coding_join(tmp, "data")
+  let gh_dir = coding_join(tmp, "gh_config")
+  assert(coding_mkdir_p(w, data_dir) is Ok(()), "mkdir data")
+
+  let bom_tok = coding_join(tmp, "bom_only_token")
+  assert(fs::write_file(w, bom_tok, "\u{FEFF}".to_bytes()) is Ok(()), "write BOM-only token")
+
+  let cfg = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_dir,
+    station_config_path: coding_join(data_dir, "config.json"),
+    conn_scope: "",
+  }
+  let data_hub = acquire_station_data_hub(resolve_station_data_dir(cfg))
+  data_hub.coding.set_token_file_override(Some(bom_tok))
+  data_hub.coding.set_gh_config_dir_override(Some(gh_dir))
+
+  assert(data_hub.coding.begin(w) == Ok(false), "BOM-only token must return Ok(false)")
+  assert(!data_hub.coding.is_enabled(), "BOM-only token must leave coding disabled")
+  assert(!coding_path_exists(w, coding_join(gh_dir, "hosts.yml")), "BOM-only token must not write hosts.yml")
+
+  let hub_guard = match start_station_tasks_hub(w, data_dir) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub failed: " + e)
+  }
+  let inv = dispatch_request(
+    w,
+    cfg,
+    "gap1-bom-inv",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-bom-ignored")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/bom-ignored")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv, "error") == "", "BOM-only desktop invite must succeed: " + host_runtime::encode_message_json(inv))
+  assert(sp5c_count_pending_files(w, data_dir) == 0, "BOM-only invite must write zero coding_pending.json")
+  assert(!coding_path_exists(w, coding_join(data_dir, "repos")), "BOM-only invite must not clone repos")
+  let diff_res = dispatch_request(
+    w,
+    cfg,
+    "gap1-bom-diff",
+    "task.diff",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-bom-ignored"))]),
+  )
+  assert(
+    msg_get_str(diff_res, "error") == "no coding session takes part in this task here",
+    "BOM-only task.diff error mismatch: " + host_runtime::encode_message_json(diff_res),
+  )
+
+  // NBSP + CRLF token file also keeps coding disabled.
+  let nbsp_tok = coding_join(tmp, "nbsp_only_token")
+  assert(fs::write_file(w, nbsp_tok, "\u{00A0}\r\n".to_bytes()) is Ok(()), "write NBSP+CRLF token")
+  let mgr_nbsp = coding_manager_with_options(token_file = Some(nbsp_tok), gh_config_dir = Some(gh_dir))
+  assert(mgr_nbsp.begin(w) == Ok(false), "NBSP+CRLF token must return Ok(false)")
+  assert(!mgr_nbsp.is_enabled(), "NBSP+CRLF token must leave coding disabled")
+  assert(!coding_path_exists(w, coding_join(gh_dir, "hosts.yml")), "NBSP+CRLF token must not write hosts.yml")
+
+  hub_guard.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "Gap-PR-1 v2 E2E: begin() fails closed when gh_config_dir is occupied by a file, and latched disabled state ignores post-start token" (
+  w : World,
+) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "gap1-v2-latch-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+
+  // Case 1: `gh_config_dir` occupied by a regular file -> `begin(w)` returns Err, `is_enabled()` stays false,
+  // and `start_station_tasks_hub` propagates the startup failure.
+  let data_err = coding_join(tmp, "data_err")
+  assert(coding_mkdir_p(w, data_err) is Ok(()), "mkdir data_err")
+  let valid_tok = coding_join(tmp, "valid_tok")
+  assert(fs::write_file(w, valid_tok, "sbxgh_valid_token\n".to_bytes()) is Ok(()), "write valid token")
+  let gh_file_blocker = coding_join(tmp, "gh_is_a_file")
+  assert(fs::write_file(w, gh_file_blocker, "not-a-dir".to_bytes()) is Ok(()), "write gh blocker file")
+
+  let hub_err = acquire_station_data_hub(data_err)
+  hub_err.coding.set_token_file_override(Some(valid_tok))
+  hub_err.coding.set_gh_config_dir_override(Some(gh_file_blocker))
+  assert(hub_err.coding.begin(w) is Err(_), "begin() must return Err when gh_config_dir is a regular file")
+  assert(!hub_err.coding.is_enabled(), "is_enabled() must remain false after begin() error")
+  match start_station_tasks_hub(w, data_err) {
+    Ok(g) => {
+      g.stop_and_join()
+      panic("start_station_tasks_hub must fail when coding.begin() fails")
+    }
+    Err(msg) => assert(msg.contains("coding begin failed:"), "unexpected startup error: " + msg)
+  }
+
+  // Case 2: Startup without token latches disabled; writing a valid token AFTER startup does NOT enable coding.
+  let data_late = coding_join(tmp, "data_late")
+  let gh_late = coding_join(tmp, "gh_late")
+  assert(coding_mkdir_p(w, data_late) is Ok(()), "mkdir data_late")
+  let late_tok = coding_join(tmp, "late_sbx_token")
+  let cfg_late = ConnectorConfig::{
+    ..default_connector_config(),
+    root: data_late,
+    station_config_path: coding_join(data_late, "config.json"),
+    conn_scope: "",
+  }
+  let hub_late = acquire_station_data_hub(resolve_station_data_dir(cfg_late))
+  hub_late.coding.set_token_file_override(Some(late_tok))
+  hub_late.coding.set_gh_config_dir_override(Some(gh_late))
+
+  let guard_late = match start_station_tasks_hub(w, data_late) {
+    Ok(g) => g
+    Err(e) => panic("start_station_tasks_hub without token must succeed: " + e)
+  }
+  assert(!hub_late.coding.is_enabled(), "coding must be latched disabled at startup when token is absent")
+
+  // Create valid token file AFTER startup without re-running `begin()`.
+  assert(fs::write_file(w, late_tok, "sbxgh_arrived_late\n".to_bytes()) is Ok(()), "write post-start token")
+  assert(!hub_late.coding.is_enabled(), "post-start token must NOT flip latched disabled state")
+  assert(!coding_path_exists(w, coding_join(gh_late, "hosts.yml")), "post-start token must not write hosts.yml")
+
+  let inv_late = dispatch_request(
+    w,
+    cfg_late,
+    "gap1-late-inv",
+    "task.invite",
+    json::JsonValue::JObj([
+      json::field("task", json::JsonValue::JStr("T-late-token-ignored")),
+      json::field("slot", json::JsonValue::JStr("lead")),
+      json::field(
+        "start",
+        json::JsonValue::JObj([
+          json::field("requester", json::JsonValue::JStr("alice")),
+          json::field(
+            "repo",
+            json::JsonValue::JObj([
+              json::field("owner", json::JsonValue::JStr("acme")),
+              json::field("name", json::JsonValue::JStr("demo")),
+              json::field("base_ref", json::JsonValue::JStr("main")),
+              json::field("branch", json::JsonValue::JStr("feat/late-ignored")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  assert(msg_get_str(inv_late, "error") == "", "invite with post-start token must still succeed without checkout")
+  assert(sp5c_count_pending_files(w, data_late) == 0, "post-start token must write zero coding_pending.json")
+  let diff_late = dispatch_request(
+    w,
+    cfg_late,
+    "gap1-late-diff",
+    "task.diff",
+    json::JsonValue::JObj([json::field("task", json::JsonValue::JStr("T-late-token-ignored"))]),
+  )
+  assert(
+    msg_get_str(diff_late, "error") == "no coding session takes part in this task here",
+    "post-start token task.diff error mismatch: " + host_runtime::encode_message_json(diff_late),
+  )
+
+  guard_late.stop_and_join()
+  let _ = fs::remove_all(w, tmp)
+}

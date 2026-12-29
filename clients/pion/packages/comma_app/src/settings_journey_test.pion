@@ -54,23 +54,11 @@ test "Settings core: search programmatic sync, General/About/SystemPrompt, Priva
   })))
   t.run_for(200.0)
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
-  // Appearance: open Theme Studio, close Settings, reopen Appearance -> Theme Studio resets to closed
+  // Appearance shows Font size without legacy Theme Studio
   m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
   t.run_for(250.0)
-  t.click(view::Role::Button, label=msg("settings_theme_select") + ": " + msg("settings_theme_default"))
-  t.run_for(400.0)
-  t.click(view::Role::Option, label=msg("settings_theme_custom"))
-  t.run_for(300.0)
-  debug_assert(shows(t, msg("settings_theme_custom_hue")), "Theme Studio opened")
-  m.act(comma_app_state::AppAction::CloseSettings)
-  t.run_for(250.0)
-  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
-  t.run_for(250.0)
-  debug_assert(!shows(t, msg("settings_theme_custom_hue")) && shows(t, msg("settings_font_size")), "closing Settings resets Theme Studio to closed")
+  debug_assert(shows(t, msg("settings_font_size")), "Appearance shows Font size")
   t.dispose()
-  // (Custom chosen drew the app in its sample: Comma's own again for the tests after)
-  comma_ui::set_theme(None)
-  comma_ui::set_dark(Some(false))
 }
 
 test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + async failure banners & blank label guard" {
@@ -134,7 +122,7 @@ test "Settings extensions: Usage/Briefing/Labels/Models/Voice/Archived/Shared + 
   let (m, t, fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=feed)
   ui::words_over_known([("", 4)])
   // Usage & Billing: credits rendered + async redeem failure banner renders reactively
-  debug_assert(shows(t, "12,500"), "formatted credits shown")
+  debug_assert(shows(t, "12,500 credits"), "formatted credits shown")
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..feed,
     failed: Some(("billing:redeem", "redeem_code_expired")),

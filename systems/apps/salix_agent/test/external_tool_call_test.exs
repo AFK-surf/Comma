@@ -1697,6 +1697,25 @@ defmodule SalixAgent.ExternalToolCallTest do
       assert_received {:schedule_created, _id, sched_params}
       assert sched_params[:ifc_creator] == "provider_user|sl_1|U_ALICE"
 
+      # own_work schedule.create clears human A's identity and sends no receipt.
+      assert {:ok, %{error: false, content: own_sched_content}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "schedule.create",
+                 %{
+                   "run_at" => "2026-12-28T10:10:00Z",
+                   "prompt" => "Check unanswered question",
+                   "own_work" => true,
+                   "dedupe_key" => "checkback:C_A:T_A"
+                 },
+                 opts
+               )
+
+      assert_received {:schedule_created, _id, own_sched_params}
+      assert own_sched_params[:ifc_creator] == nil
+      assert %{"receipt" => %{"status" => "not_sent"}} = Jason.decode!(own_sched_content)
+
       # task_request.targets sees human A bound with human A's own backfilled source_message_id.
       assert {:ok, %{error: false}} =
                ExternalToolCall.execute(agent_id, @session, "task_request.targets", %{}, opts)
@@ -1820,6 +1839,44 @@ defmodule SalixAgent.ExternalToolCallTest do
       assert {:ok, %{error: false}} = create_task(agent_id, %{"own_work" => true}, opts)
       assert_received {:mixed_turn_task_create, own_args}
       assert own_args["tool_context"]["acting"] == %{"kind" => "none"}
+
+      # Explicit own_work: true schedule.create succeeds in multi-person batch,
+      # binds no creator, and sends no receipt.
+      assert {:ok, %{error: false, content: multi_own_sched_content}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "schedule.create",
+                 %{
+                   "run_at" => "2026-12-28T10:10:00Z",
+                   "prompt" => "Check unanswered question",
+                   "own_work" => true,
+                   "dedupe_key" => "checkback:C_MULTI:T_1"
+                 },
+                 opts
+               )
+
+      assert_received {:schedule_created, _id, multi_own_sched_params}
+      assert multi_own_sched_params[:ifc_creator] == nil
+      assert %{"receipt" => %{"status" => "not_sent"}} = Jason.decode!(multi_own_sched_content)
+
+      # own_work: true with cron is rejected and never creates a schedule.
+      assert {:ok, %{error: true, content: cron_err}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "schedule.create",
+                 %{
+                   "cron" => "*/5 * * * *",
+                   "prompt" => "Hidden recurring check",
+                   "own_work" => true,
+                   "dedupe_key" => "checkback:C_MULTI:cron"
+                 },
+                 opts
+               )
+
+      assert cron_err =~ "one-shot 'run_at'"
+      refute_received {:schedule_created, _, _}
     end
   end
 

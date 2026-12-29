@@ -82,7 +82,7 @@ defmodule BillingCommerce.ManualGrants do
          :ok <- validate_package_surface(package_version, required(attrs, :surface)),
          :ok <- ensure_account(repo, sql, account_id, attrs),
          :ok <- PackageCatalog.ensure_issuable(package_version, period.valid_from),
-         {:ok, policy} <- Policy.normalize(package_version.usage_policy) do
+         {:ok, policy} <- Policy.normalize(PackageCatalog.effective_usage_policy(package_version)) do
       case repo.transaction(fn ->
              case insert_manual_source(repo, sql, attrs, package_version, operator, period) do
                {:inserted, manual_source} ->
@@ -99,27 +99,13 @@ defmodule BillingCommerce.ManualGrants do
                  manual_source =
                    mark_issued!(repo, sql, manual_source, grant.id || grant[:id])
 
-                 wake_payload = %{
-                   billing_account_id: account_id,
-                   credit_grant_id: grant.id || grant[:id],
-                   source_type: source_type
-                 }
-
-                 {
-                   %{manual_grant: manual_source, grant: grant, idempotent: false},
-                   wake_payload
-                 }
+                 %{manual_grant: manual_source, grant: grant, idempotent: false}
 
                {:duplicate, manual_source} ->
-                 {%{manual_grant: manual_source, grant: nil, idempotent: true}, nil}
+                 %{manual_grant: manual_source, grant: nil, idempotent: true}
              end
            end) do
-        {:ok, {result, nil}} ->
-          project_manual_grant(result, attrs)
-          {:ok, result}
-
-        {:ok, {result, wake_payload}} ->
-          best_effort_wake(wake_payload)
+        {:ok, result} ->
           project_manual_grant(result, attrs)
           {:ok, result}
 
@@ -482,32 +468,6 @@ defmodule BillingCommerce.ManualGrants do
       credit_grant_id: credit_grant_id,
       status: status
     }
-  end
-
-  defp best_effort_wake(payload) do
-    case SystemsRuntime.get_env(
-           :billing_commerce,
-           :vm_resume_waker,
-           BillingCommerce.VMWake.SalixCloudVM
-         ) do
-      nil ->
-        :ok
-
-      {mod, fun} ->
-        safe_apply(mod, fun, [payload])
-
-      mod when is_atom(mod) ->
-        safe_apply(mod, :billing_grant_issued, [payload])
-    end
-  end
-
-  defp safe_apply(mod, fun, args) do
-    try do
-      apply(mod, fun, args)
-      :ok
-    catch
-      _, _ -> :ok
-    end
   end
 
   defp repo(attrs),

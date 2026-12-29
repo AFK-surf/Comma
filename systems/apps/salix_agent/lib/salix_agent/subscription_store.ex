@@ -82,6 +82,7 @@ defmodule SalixAgent.SubscriptionStore do
       "saved" => true,
       "actions" => ["edit_name", "edit_connection", "disable", "delete", "view_usage"]
     }
+    |> Map.merge(Map.take(record, ["route_overrides"]))
   end
 
   def public(%{"credential" => "subscription"} = record) do

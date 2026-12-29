@@ -1123,6 +1123,12 @@ pub fn CollabSession::mark_live_sent(self : CollabSession, now_ms : Int64) -> Un
 ///|
 /// Handles WebSocket close codes (`4004` -> read-only ended; `4008`/`4010`/drop -> exponential backoff reconnect).
 pub fn CollabSession::on_ws_close(self : CollabSession, code : Int, now_ms : Int64) -> CollabConnState {
+  let eff_now = if now_ms > self.last_now_ms {
+    self.last_now_ms = now_ms
+    now_ms
+  } else {
+    self.last_now_ms
+  }
   if code == collab_close_revoked {
     if self.ai_activities.length() > 0 {
       self.ai_activities.clear()
@@ -1137,7 +1143,7 @@ pub fn CollabSession::on_ws_close(self : CollabSession, code : Int, now_ms : Int
     _ => 1
   }
   let wait = collab_backoff_ms(next_attempt)
-  self.conn_state = CollabConnState::Reconnecting(next_attempt, now_ms + wait)
+  self.conn_state = CollabConnState::Reconnecting(next_attempt, eff_now + wait)
   self.conn_state
 }
 
@@ -1150,8 +1156,11 @@ pub fn CollabSession::on_server_msg(
   now_ms : Int64,
   local_dragging_ids~ : Array[String] = [],
 ) -> Option[String] {
-  if now_ms > self.last_now_ms {
+  let eff_now = if now_ms > self.last_now_ms {
     self.last_now_ms = now_ms
+    now_ms
+  } else {
+    self.last_now_ms
   }
   match msg {
     CollabServerMsg::Hello(conn_id, server_now_ms, revision, activities) => {
@@ -1159,7 +1168,7 @@ pub fn CollabSession::on_server_msg(
         self.local_conn_id = conn_id
       }
       if server_now_ms > 0L {
-        self.server_offset_ms = server_now_ms - now_ms
+        self.server_offset_ms = server_now_ms - eff_now
       }
       let prev_rev = self.last_rev
       let rev_changed = revision != "" && prev_rev != "" && revision != prev_rev
@@ -1178,12 +1187,12 @@ pub fn CollabSession::on_server_msg(
         present.set(a.id, true)
         match self.ai_activities.get(a.id) {
           Some(existing) => {
-            if existing.apply_update(a, now_ms) {
+            if existing.apply_update(a, eff_now) {
               activities_changed = true
             }
           }
           None => {
-            self.ai_activities.set(a.id, AiCursorState::new(a, now_ms, late_join=true))
+            self.ai_activities.set(a.id, AiCursorState::new(a, eff_now, late_join=true))
             activities_changed = true
           }
         }
@@ -1206,13 +1215,13 @@ pub fn CollabSession::on_server_msg(
     CollabServerMsg::AiActivity(a) => {
       match self.ai_activities.get(a.id) {
         Some(existing) => {
-          if existing.apply_update(a, now_ms) {
+          if existing.apply_update(a, eff_now) {
             self.ai_activities_ver += 1
           }
         }
         None => {
           if !a.phase.is_terminal() {
-            self.ai_activities.set(a.id, AiCursorState::new(a, now_ms, late_join=false))
+            self.ai_activities.set(a.id, AiCursorState::new(a, eff_now, late_join=false))
             self.ai_activities_ver += 1
           }
         }
@@ -1239,7 +1248,7 @@ pub fn CollabSession::on_server_msg(
             lt.target_y = op.y
             lt.target_w = op.w
             lt.target_h = op.h
-            lt.updated_ms = now_ms
+            lt.updated_ms = eff_now
             lt.settling = false
             found = true
             break
@@ -1270,7 +1279,7 @@ pub fn CollabSession::on_server_msg(
             cur_h: op.h,
             vx: 0.0,
             vy: 0.0,
-            updated_ms: now_ms,
+            updated_ms: eff_now,
             is_ghost: held_by_other,
             settling: false,
           })
@@ -1288,7 +1297,7 @@ pub fn CollabSession::on_server_msg(
     }
     CollabServerMsg::Pong(server_now_ms) => {
       if server_now_ms > 0L {
-        self.server_offset_ms = server_now_ms - now_ms
+        self.server_offset_ms = server_now_ms - eff_now
       }
       None
     }

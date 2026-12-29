@@ -1375,7 +1375,7 @@ defmodule CommaWeb.ProactiveBriefingTest do
     test "ordinary proposals fit the original trailing byte budget in one round" do
       now = ~U[2026-12-24 08:00:00Z]
 
-      for {source, bytes} <- [{"github", 1555}, {"gmail", 1540}, {"slack", 1566}] do
+      for {source, bytes} <- [{"github", 1823}, {"gmail", 1808}, {"slack", 1834}] do
         matter = %{
           "id" => "one",
           "title" => "Deployment",

@@ -1,8 +1,10 @@
+import "base64"
 import "comma_app_state"
 import "comma_protocol"
+import "crypto"
 import "updater"
 
-// A feed as scripts/gen-update-feed.mjs writes it (its test's first case), and the same with a delta from build 56.
+// An unsigned feed, and the same with a delta from build 56.
 let made_feed : String = "{\n  \"version\": \"0.1.57\",\n  \"versionCode\": 57,\n  \"file\": \"comma-desktop-staging-57-x64-linux.tar.gz\",\n  \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\n  \"size\": 3\n}\n"
 
 let made_feed_delta_no_raw : String = "{\n  \"version\": \"0.1.57\",\n  \"versionCode\": 57,\n  \"file\": \"comma-desktop-staging-57-x64-linux.tar.gz\",\n  \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\n  \"size\": 3,\n  \"deltas\": [\n    {\n      \"from\": 56,\n      \"file\": \"comma-desktop-staging-56-to-57-x64-linux.delta\",\n      \"sha256\": \"4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398\",\n      \"size\": 5\n    }\n  ]\n}\n"
@@ -21,20 +23,26 @@ test "release: the generator's feed is read whole by Invar's updater" {
   }
 }
 
+// (Invar's own choice of an artifact, on a feed read without its signature: the app reads none so, src/release.pion)
+fn unsigned_offer(text : String, from : Int) -> Result[Option[updater::SelectedArtifact], String] {
+  let feed = updater::parse_release_feed(text)?
+  updater::select_artifact(feed, from, trusted_raw=feed.raw)
+}
+
 test "release: an older build downloads the newer one, a delta where one is from it" {
-  match updater::check_for_update(made_feed, 56) {
+  match unsigned_offer(made_feed, 56) {
     Ok(Some(a)) => debug_assert(!a.is_delta && a.file == "comma-desktop-staging-57-x64-linux.tar.gz" && a.size == 3L, "the whole release")
     _ => debug_assert(false, "build 56 is offered 57")
   }
-  match updater::check_for_update(made_feed_delta, 56) {
+  match unsigned_offer(made_feed_delta, 56) {
     Ok(Some(a)) => debug_assert(a.is_delta && a.file == "comma-desktop-staging-56-to-57-x64-linux.delta" && a.from_version == 56, "the delta from 56")
     _ => debug_assert(false, "build 56 is offered its delta")
   }
-  match updater::check_for_update(made_feed_delta_no_raw, 56) {
+  match unsigned_offer(made_feed_delta_no_raw, 56) {
     Ok(Some(a)) => debug_assert(!a.is_delta && a.file == "comma-desktop-staging-57-x64-linux.tar.gz", "delta without raw falls back to full release")
     _ => debug_assert(false, "build 56 falls back to full release without raw")
   }
-  match updater::check_for_update(made_feed_delta, 55) {
+  match unsigned_offer(made_feed_delta, 55) {
     Ok(Some(a)) => debug_assert(!a.is_delta && a.file == "comma-desktop-staging-57-x64-linux.tar.gz", "no delta from 55: the whole release")
     _ => debug_assert(false, "build 55 is offered 57")
   }
@@ -44,21 +52,24 @@ test "release: an older build downloads the newer one, a delta where one is from
 }
 
 test "release: --check-feed says what a build would download, or why the feed is refused" {
-  match check_feed(made_feed_delta, 56) {
-    Ok(s) => debug_assert(s.contains("\"versionCode\":57") && s.contains("\"from\":56") && s.contains("\"delta\":true"), s)
+  let seed = "11111111111111111111111111111111".to_bytes()
+  let keys = UpdateKeys::{ active: base64::encode(crypto::ed25519_public_key(seed).unwrap_or("".to_bytes())), next: "" }
+  let ask = fn(common : String, from : Int) { check_feed(sign_update_test_feed(seed, common), from, keys~, channel="staging", now_unix=1900000000L) }
+  let feed = update_test_feed("staging")
+  let sha = "4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398"
+  let deltas = ",\"raw\":{\"sha256\":\"" + sha + "\",\"size\":10240},\"deltas\":[{\"from\":239,\"file\":\"app-239-to-240.delta\",\"sha256\":\"" + sha + "\",\"size\":5}]"
+  match ask(feed + deltas, 239) {
+    Ok(s) => debug_assert(s.contains("\"versionCode\":240") && s.contains("\"from\":239") && s.contains("\"delta\":true"), s)
     Err(e) => debug_assert(false, e)
   }
-  match check_feed(made_feed, 57) {
+  match ask(feed, 240) {
     Ok(s) => debug_assert(s.contains("\"download\":null"), s)
     Err(e) => debug_assert(false, e)
   }
-  let unsafe_file = "{\"version\":\"0.1.57\",\"versionCode\":57,\"file\":\"../comma_desktop\",\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"size\":3}"
-  let bad_digest = "{\"version\":\"0.1.57\",\"versionCode\":57,\"file\":\"a.tar.gz\",\"sha256\":\"BA7816BF\",\"size\":3}"
-  let no_code = "{\"version\":\"0.1.57\",\"file\":\"a.tar.gz\",\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"size\":3}"
-  debug_assert(check_feed(unsafe_file, 1).is_err(), "a file outside the feed's folder")
-  debug_assert(check_feed(bad_digest, 1).is_err(), "a digest that is not 64 lowercase hex")
-  debug_assert(check_feed(no_code, 1).is_err(), "no version code")
-  debug_assert(check_feed("not json", 1).is_err(), "not JSON")
+  debug_assert(ask(feed.replace("app.zip", "../app.zip"), 1).is_err(), "a file outside the feed's folder")
+  debug_assert(ask(feed.replace("aaaaaaaa", "AAAA"), 1).is_err(), "a digest that is not 64 lowercase hex")
+  debug_assert(check_feed(made_feed, 1, keys~, channel="staging").is_err(), "not signed")
+  debug_assert(check_feed("not json", 1, keys~, channel="staging").is_err(), "not JSON")
 }
 
 test "release: build.json says the version, the code, the channel and the feed base" {
@@ -76,11 +87,11 @@ test "release: build.json says the version, the code, the channel and the feed b
 }
 
 test "release: each channel and platform has its own feed, apart from Electron's" {
-  let staging = BuildInfo::{ commit: "", version: "0.1.57", version_code: 57, channel: comma_protocol::CommaChannel::Staging, feed_base: "https://dl.example.com/", identity: AppIdentity::Own }
+  let staging = BuildInfo::{ commit: "", version: "0.1.57", version_code: 57, channel: comma_protocol::CommaChannel::Staging, feed_base: "https://dl.example.com/", update_keys: UpdateKeys::empty(), identity: AppIdentity::Own }
   let prod = BuildInfo::{ ..staging, channel: comma_protocol::CommaChannel::Prod, feed_base: "https://dl.example.com" }
-  debug_assert(default_feed(staging, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging/mac-arm64/release.json", default_feed(staging, DesktopOs::MacOS))
-  debug_assert(default_feed(staging, DesktopOs::Linux) == "https://dl.example.com/comma/pion/staging/linux-x64/release.json", "linux")
-  debug_assert(default_feed(prod, DesktopOs::Windows) == "https://dl.example.com/comma/pion/prod/win-x64/release.json", "prod windows")
+  debug_assert(default_feed(staging, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging/mac-arm64/latest-macos-arm64.json", default_feed(staging, DesktopOs::MacOS))
+  debug_assert(default_feed(staging, DesktopOs::Linux) == "https://dl.example.com/comma/pion/staging/linux-x64/latest-linux-x64.json", "linux")
+  debug_assert(default_feed(prod, DesktopOs::Windows) == "https://dl.example.com/comma/pion/prod/win-x64/latest-windows-x64.json", "prod windows")
   debug_assert(default_feed(dev_build(), DesktopOs::MacOS) == "", "a dev build has no feed")
   debug_assert(default_feed(BuildInfo::{ ..staging, feed_base: "" }, DesktopOs::MacOS) == "", "packed without a feed base")
   // (--update-feed over COMMA_UPDATE_FEED over the build's own)
@@ -110,7 +121,7 @@ fn is_bad(o : Opts) -> Bool {
 }
 
 fn offers_nothing(feed : String, from : Int) -> Bool {
-  match updater::check_for_update(feed, from) {
+  match unsigned_offer(feed, from) {
     Ok(None) => true
     _ => false
   }
@@ -125,7 +136,7 @@ test "release: About says the packed build's version" {
 
 test "release: a delta says it makes the raw artifact where the feed names one" {
   let raw_sha = "4f4a9410ffcdf895c4adb880659e9b5c0dd1f23a30790684340b3eaacb045398"
-  match (updater::parse_release_feed(made_feed_delta), updater::check_for_update(made_feed_delta, 56)) {
+  match (updater::parse_release_feed(made_feed_delta), unsigned_offer(made_feed_delta, 56)) {
     (Ok(f), Ok(Some(a))) => {
       let j = delta_json("https://dl.example.com/f/", a, f)
       debug_assert(j.contains("\"url\":\"https://dl.example.com/f/comma-desktop-staging-56-to-57-x64-linux.delta\""), j)
@@ -133,7 +144,7 @@ test "release: a delta says it makes the raw artifact where the feed names one" 
     }
     _ => debug_assert(false, "the feed with raw is read")
   }
-  match (updater::parse_release_feed(made_feed_delta_no_raw), updater::check_for_update(made_feed_delta_no_raw, 56)) {
+  match (updater::parse_release_feed(made_feed_delta_no_raw), unsigned_offer(made_feed_delta_no_raw, 56)) {
     (Ok(f), Ok(Some(a))) => {
       let j = delta_json("https://dl.example.com/f/", a, f)
       debug_assert(j.contains("\"makes_sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"makes_size\":3"), j)
@@ -163,8 +174,8 @@ test "release: an inheriting build takes the Electron app's identity and keeps i
   debug_assert(app_id(inherit) == "surf.comma.desktop.staging" && app_id(prod) == "surf.comma.desktop", "inherited ids")
   debug_assert(app_id(own) == "surf.comma.desktop.pion.staging", "its own id")
   // a feed of its own, never the side-by-side build's
-  debug_assert(default_feed(inherit, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging-inherit/mac-arm64/release.json", default_feed(inherit, DesktopOs::MacOS))
-  debug_assert(default_feed(own, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging/mac-arm64/release.json", "own feed unchanged")
+  debug_assert(default_feed(inherit, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging-inherit/mac-arm64/latest-macos-arm64.json", default_feed(inherit, DesktopOs::MacOS))
+  debug_assert(default_feed(own, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging/mac-arm64/latest-macos-arm64.json", "own feed unchanged")
   // data and secrets apart from the side-by-side build's
   let env = fn(k : String) -> Option[String] {
     match k {

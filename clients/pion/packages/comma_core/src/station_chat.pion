@@ -16,6 +16,10 @@ import "json"
 
 /// A page of a station chat (`PAGE`).
 let STATION_CHAT_PAGE : Int = 50
+/// Entries per page when reading back for message context (`ACTIVITY_PAGE`, chat.ts:62,547).
+let STATION_CONTEXT_PAGE : Int = 500
+/// Maximum entries in one station entries page (`entriesSchema`, station-api.ts:249).
+let STATION_MAX_ENTRIES_PAGE : Int = 2000
 /// How often an open station chat reads what came since.
 let STATION_CHAT_POLL_MS : Int64 = 3000L
 /// The most of a message a quote of it holds (`QUOTE_MAX`).
@@ -53,6 +57,9 @@ struct StationOpen {
   mut first : Int64
   mut loading : Bool
   mut loading_older : Bool
+  // An ordinary `LoadOlder` requested while a `Context` read-back was in flight: fired once if the context read fails
+  // or makes no progress from its starting cursor, and cleared on progress, overwrite, or close.
+  mut older_queued : Bool
   mut error : Option[String]
   mut poll : Int
   mut runs_on : Option[comma_protocol::StationRunsOn]
@@ -71,10 +78,11 @@ pub enum StationChatRead {
   Refresh(Bool)
   // `#read`: the page before the first held (`older`); what came since the last held, read every while in place of
   // the station's events; and what came since, read once the station took a message sent (`#deliver`: its client
-  // request id)
+  // request id); and pages before the first held read back to a target seq (`messageContext`: req_id, target_seq, before_seq)
   Older
   Since
   Delivered(String)
+  Context(Int, Int64, Int64)
 }
 
 /// A message in a station chat's outbox (`Outgoing`, chat.ts:168-181): its client request id, its key (the station
@@ -148,12 +156,14 @@ fn Core::open_station_chat(self : Core, c : ChatState) -> Unit {
     first: 0L,
     loading: true,
     loading_older: false,
+    older_queued: false,
     error: None,
     poll: -1,
     runs_on: None,
     refreshed: false,
     opening: true,
   }
+  c.history_known = false
   self.stations.open.set(conv, o)
   // (an open chat follows its workspace's stations: chat.ts `#show`)
   self.hold_station_activity(o.ws, "chat:" + o.station + ":" + o.thread, None)
@@ -191,11 +201,370 @@ fn station_preview_entry_seq(conv : String, reveal : String) -> Option[Int64] {
   if n > 0L { Some(n) } else { None }
 }
 
+/// Parses a station chat message id for `messageContext` (`comma_protocol::station_message_seq`).
+fn station_context_entry_seq(conv : String, message : String) -> Option[Int64] {
+  comma_protocol::station_message_seq(conv, message)
+}
+
+/// Whether `s` fits within `max` Unicode code points, matching Zod 4.6.7 `.max(...)` (`v4/core/checks.js:271-274`,
+/// `station-api.ts`): fast-path on UTF-8 byte length (<= UTF-16 length <= code point count), then count UTF-8 lead
+/// bytes with early exit once exceeding `max`.
+fn station_str_within(s : String, max : Int) -> Bool {
+  let n = s.length()
+  if n <= max {
+    return true
+  }
+  let mut count = 0
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b < 0x80 || b >= 0xC0 {
+      count = count + 1
+      if count > max {
+        return false
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Byte width of an ECMAScript WhiteSpace / LineTerminator at UTF-8 offset `i`, or `0` if not whitespace.
+/// Matches `String.prototype.trim` / `trimStart` (ASCII 09..0D,20 + U+00A0, U+1680, U+2000..U+200A, U+2028,
+/// U+2029, U+202F, U+205F, U+3000, U+FEFF).
+fn station_es_ws_at(s : String, i : Int) -> Int {
+  let n = s.length()
+  if i >= n {
+    return 0
+  }
+  let b0 = s.code_unit_at(i)
+  if b0 == 0x20 || (b0 >= 0x09 && b0 <= 0x0D) {
+    return 1
+  }
+  if b0 == 0xC2 && i + 1 < n && s.code_unit_at(i + 1) == 0xA0 {
+    return 2
+  }
+  if i + 2 >= n {
+    return 0
+  }
+  let b1 = s.code_unit_at(i + 1)
+  let b2 = s.code_unit_at(i + 2)
+  if b0 == 0xE1 && b1 == 0x9A && b2 == 0x80 {
+    return 3
+  }
+  if b0 == 0xE2 {
+    if b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) {
+      return 3
+    }
+    if b1 == 0x81 && b2 == 0x9F {
+      return 3
+    }
+  }
+  if b0 == 0xE3 && b1 == 0x80 && b2 == 0x80 {
+    return 3
+  }
+  if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
+    return 3
+  }
+  0
+}
+
+fn station_trim_start_es(s : String) -> String {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let w = station_es_ws_at(s, i)
+    if w == 0 {
+      break
+    }
+    i = i + w
+  }
+  if i == 0 { s } else { s.slice(i, n).to_string() }
+}
+
+fn station_trim_es(s : String) -> String {
+  let start_trimmed = station_trim_start_es(s)
+  let n = start_trimmed.length()
+  let mut end = n
+  while end > 0 {
+    let b = start_trimmed.code_unit_at(end - 1)
+    if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+      end = end - 1
+    } else if end >= 2 && station_es_ws_at(start_trimmed, end - 2) == 2 {
+      end = end - 2
+    } else if end >= 3 && station_es_ws_at(start_trimmed, end - 3) == 3 {
+      end = end - 3
+    } else {
+      break
+    }
+  }
+  if end == n { start_trimmed } else { start_trimmed.slice(0, end).to_string() }
+}
+
+/// Whether `n` lies in JS `Number.isSafeInteger` range (`[-(2^53 - 1), 2^53 - 1]`), matching Zod `z.number().int()`.
+fn station_safe_int(n : Int64) -> Bool {
+  n >= -comma_protocol::STATION_MAX_SAFE_SEQ && n <= comma_protocol::STATION_MAX_SAFE_SEQ
+}
+
+/// Whether `v` is a finite JSON number (`Int` or finite `Float`), matching Zod `z.number()`.
+fn station_valid_num(v : json::Json) -> Bool {
+  match v {
+    json::Json::Int(_) => true
+    json::Json::Float(f) => f == f && f != (1.0 / 0.0) && f != (-1.0 / 0.0)
+    _ => false
+  }
+}
+
+/// Validates `card` against Electron's `cardSchema` (`station-api.ts:27-44`).
+fn station_valid_card(v : json::Json) -> Bool {
+  if !(v is json::Json::Object(_)) {
+    return false
+  }
+  match v.get("type") {
+    Some(json::Json::Str(s)) if station_str_within(s, 64) => ()
+    _ => return false
+  }
+  match v.get("options") {
+    None => ()
+    Some(json::Json::Array(xs)) if xs.length() <= 50 => {
+      for opt in xs {
+        if !(opt is json::Json::Object(_)) {
+          return false
+        }
+        match opt.get("label") {
+          Some(json::Json::Str(s)) if station_str_within(s, 4096) => ()
+          _ => return false
+        }
+        match opt.get("detail") {
+          None => ()
+          Some(json::Json::Str(s)) if station_str_within(s, 4096) => ()
+          _ => return false
+        }
+        match opt.get("recommended") {
+          None | Some(json::Json::Bool(_)) => ()
+          _ => return false
+        }
+        match opt.get("action") {
+          None => ()
+          Some(json::Json::Str(s)) if station_str_within(s, 64) => ()
+          _ => return false
+        }
+      }
+    }
+    _ => return false
+  }
+  match v.get("placeholder") {
+    None => ()
+    Some(json::Json::Str(s)) if station_str_within(s, 4096) => ()
+    _ => return false
+  }
+  match v.get("assignee") {
+    None => ()
+    Some(json::Json::Str(s)) if station_str_within(s, 4096) => ()
+    _ => return false
+  }
+  true
+}
+
+/// Validates a single station chat entry against Electron's `entrySchema` (`station-api.ts:201-246`).
+fn station_valid_entry(e : json::Json) -> Bool {
+  if !(e is json::Json::Object(_)) {
+    return false
+  }
+  match e.get("n") {
+    Some(json::Json::Int(n)) if station_safe_int(n) => ()
+    _ => return false
+  }
+  match e.get("kind") {
+    Some(json::Json::Str(k)) if k.length() > 0 && station_str_within(k, 32) => ()
+    _ => return false
+  }
+  match e.get("authorKind") {
+    Some(json::Json::Str(ak)) if station_str_within(ak, 64) => ()
+    _ => return false
+  }
+  match e.get("author") {
+    Some(json::Json::Str(au)) if station_str_within(au, 4096) => ()
+    _ => return false
+  }
+  match e.get("target") {
+    None | Some(json::Json::Null) => ()
+    Some(json::Json::Int(t)) if station_safe_int(t) => ()
+    _ => return false
+  }
+  match e.get("ts") {
+    None | Some(json::Json::Null) => ()
+    Some(json::Json::Str(s)) if station_str_within(s, 256) => ()
+    _ => return false
+  }
+  match e.get("authorName") {
+    None | Some(json::Json::Null) => ()
+    Some(json::Json::Str(s)) if station_str_within(s, 4096) => ()
+    _ => return false
+  }
+  match e.get("text") {
+    None | Some(json::Json::Null) => ()
+    Some(json::Json::Str(s)) if station_str_within(s, 100000) => ()
+    _ => return false
+  }
+  match e.get("attachments") {
+    None => ()
+    Some(json::Json::Array(xs)) if xs.length() <= 50 => {
+      for a in xs {
+        if !(a is json::Json::Object(_)) {
+          return false
+        }
+        match a.get("name") {
+          Some(json::Json::Str(s)) if station_str_within(s, 4096) => ()
+          _ => return false
+        }
+        match a.get("path") {
+          Some(json::Json::Str(s)) if station_str_within(s, 8192) => ()
+          _ => return false
+        }
+        match a.get("size") {
+          None => ()
+          Some(sv) if station_valid_num(sv) => ()
+          _ => return false
+        }
+      }
+    }
+    _ => return false
+  }
+  match e.get("quotes") {
+    None => ()
+    Some(json::Json::Array(xs)) if xs.length() <= 50 => {
+      for q in xs {
+        if !(q is json::Json::Object(_)) {
+          return false
+        }
+        match q.get("ts") {
+          None | Some(json::Json::Null) => ()
+          Some(json::Json::Str(s)) if station_str_within(s, 256) => ()
+          _ => return false
+        }
+        match q.get("author") {
+          None | Some(json::Json::Null) => ()
+          Some(json::Json::Str(s)) if station_str_within(s, 4096) => ()
+          _ => return false
+        }
+        match q.get("text") {
+          None | Some(json::Json::Null) => ()
+          Some(json::Json::Str(s)) if station_str_within(s, STATION_QUOTE_MAX * 2) => ()
+          _ => return false
+        }
+      }
+    }
+    _ => return false
+  }
+  match e.get("card") {
+    None => ()
+    Some(cv) if station_valid_card(cv) => ()
+    _ => return false
+  }
+  match e.get("ending") {
+    None => ()
+    Some(json::Json::Str(s)) if station_str_within(s, 64) => ()
+    _ => return false
+  }
+  match e.get("at") {
+    None => ()
+    Some(av) if station_valid_num(av) => ()
+    _ => return false
+  }
+  match e.get("milestones") {
+    None => ()
+    Some(json::Json::Array(xs)) if xs.length() <= 50 => {
+      for m in xs {
+        match m {
+          json::Json::Str(s) if station_str_within(s, 4096) => ()
+          _ => return false
+        }
+      }
+    }
+    _ => return false
+  }
+  match e.get("request") {
+    None | Some(json::Json::Bool(true)) => ()
+    _ => return false
+  }
+  match e.get("answers") {
+    None => ()
+    Some(json::Json::Int(a)) if station_safe_int(a) => ()
+    _ => return false
+  }
+  true
+}
+
+/// Validates a station entries response against Electron's `entriesSchema` (`station-api.ts:248-253`).
+fn station_valid_entries_page(v : json::Json) -> Bool {
+  if !(v is json::Json::Object(_)) {
+    return false
+  }
+  match v.get("last") {
+    Some(json::Json::Int(last)) if station_safe_int(last) => ()
+    _ => return false
+  }
+  match v.get("entries") {
+    Some(json::Json::Array(xs)) if xs.length() <= STATION_MAX_ENTRIES_PAGE => {
+      for e in xs {
+        if !station_valid_entry(e) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// Reads older station entries back to `message`'s seq (`stations/conversation.ts:742-763`, `chat.ts:409-415,541-552`).
+/// A new call supersedes any in-flight context read for this chat; invalid ids, closed openings, or targets already
+/// within the loaded window send no mesh request.
+fn Core::station_read_message_context(self : Core, c : ChatState, message : String) -> Unit {
+  let conv = c.conversation_id
+  let had_req = c.context_req >= 0
+  match self.stations.open.get(conv) {
+    Some(o) => o.older_queued = false
+    None => ()
+  }
+  let target_seq = match station_context_entry_seq(conv, message) {
+    Some(seq) => seq
+    None => {
+      if had_req {
+        c.context_req = -1
+        self.ver_chats = self.ver_chats + 1
+      }
+      return
+    }
+  }
+  let o = match self.stations.open.get(conv) {
+    Some(o) => o
+    None => {
+      if had_req {
+        c.context_req = -1
+        self.ver_chats = self.ver_chats + 1
+      }
+      return
+    }
+  }
+  if o.first <= 1L || o.first <= target_seq {
+    if had_req {
+      c.context_req = -1
+      self.ver_chats = self.ver_chats + 1
+    }
+    return
+  }
+  let req_id = self.fresh_id()
+  c.context_req = req_id
+  self.station_chat_read(conv, o, StationChatRead::Context(req_id, target_seq, o.first))
+}
+
 fn Core::station_preview_messages(self : Core, conv : String, group : String, rows : Array[json::Json]) -> Array[comma_protocol::SalixMessage] {
   let place = match station_chat_of(conv) { Some(p) => p; None => return [] }
   let entries : Map[Int64, json::Json] = Map::new()
   for e in rows { if e.get("n") is Some(json::Json::Int(n)) { entries.set(n, e) } }
-  let tmp = StationOpen::{ id: 0, ws: self.workspace_for_group(group).unwrap_or(""), station: place.0, thread: place.1, entries, shown: Map::new(), first: 0L, loading: false, loading_older: false, error: None, poll: -1, runs_on: None, refreshed: false, opening: false }
+  let tmp = StationOpen::{ id: 0, ws: self.workspace_for_group(group).unwrap_or(""), station: place.0, thread: place.1, entries, shown: Map::new(), first: 0L, loading: false, loading_older: false, older_queued: false, error: None, poll: -1, runs_on: None, refreshed: false, opening: false }
   self.station_chat_messages(conv, tmp)
 }
 
@@ -205,6 +574,7 @@ fn Core::station_chat_read(self : Core, conv : String, o : StationOpen, read : S
   let top = station_chat_top(o)
   let query = match read {
     StationChatRead::Older => if o.first > 1L { "?before=" + o.first.to_string() + "&limit=" + STATION_CHAT_PAGE.to_string() } else { return }
+    StationChatRead::Context(_, _, before) => if before > 1L { "?before=" + before.to_string() + "&limit=" + STATION_CONTEXT_PAGE.to_string() } else { return }
     StationChatRead::Refresh(true) => "?limit=" + STATION_CHAT_PAGE.to_string()
     _ => "?after=" + top.to_string()
   }
@@ -218,7 +588,17 @@ fn Core::station_chat_read(self : Core, conv : String, o : StationOpen, read : S
 /// The page before the first held, asked for by the person.
 fn Core::station_chat_older(self : Core, c : ChatState) -> Unit {
   match self.stations.open.get(c.conversation_id) {
-    Some(o) => if !o.loading_older { self.station_chat_read(c.conversation_id, o, StationChatRead::Older) }
+    Some(o) =>
+      if o.loading_older {
+        ()
+      } else if c.context_req >= 0 {
+        if o.first > 1L {
+          o.older_queued = true
+        }
+      } else {
+        o.older_queued = false
+        self.station_chat_read(c.conversation_id, o, StationChatRead::Older)
+      }
     None => ()
   }
 }
@@ -259,6 +639,13 @@ fn Core::station_chat_answered(self : Core, conv : String, id : Int, read : Stat
     Some(c) => c
     None => return
   }
+  match read {
+    StationChatRead::Context(req_id, _, _) =>
+      if !c.open || c.context_req != req_id {
+        return
+      }
+    _ => ()
+  }
   let v = match r {
     Ok(v) => v
     Err((code, message)) => {
@@ -269,6 +656,11 @@ fn Core::station_chat_answered(self : Core, conv : String, id : Int, read : Stat
   // (`#read`'s own check: a page that is no page fails as the station's answer would)
   match read {
     StationChatRead::Summary => ()
+    StationChatRead::Context(_, _, _) | StationChatRead::Older =>
+      if !station_valid_entries_page(v) {
+        self.station_chat_failed(c, o, read, "The station's messages are unreadable.")
+        return
+      }
     _ =>
       match v.get("entries") {
         Some(json::Json::Array(_)) => ()
@@ -300,23 +692,23 @@ fn Core::station_chat_answered(self : Core, conv : String, id : Int, read : Stat
   // (the latest page, or the page before the first held: nothing older when it came short)
   let from_top = match read {
     StationChatRead::Refresh(latest) => latest
-    StationChatRead::Older => true
+    StationChatRead::Older | StationChatRead::Context(_, _, _) => true
     _ => false
   }
   self.station_chat_hold(c, o, page)
+  let mut low = 0L
   if from_top {
-    let mut low = 0L
     for e in page {
       match e.get("n") {
-        Some(json::Json::Int(n)) => if low == 0L || n < low { low = n }
+        Some(json::Json::Int(n)) if n > 0L && station_safe_int(n) => if low == 0L || n < low { low = n }
         _ => ()
       }
     }
-    if low > 0L {
+    if low > 0L && (o.first == 0L || low < o.first) {
       o.first = low
-    } else if o.first == 0L {
+    } else if low == 0L && o.first == 0L {
       o.first = match v.get("last") {
-        Some(json::Json::Int(last)) => last + 1L
+        Some(json::Json::Int(last)) if last >= 0L && last < comma_protocol::STATION_MAX_SAFE_SEQ => last + 1L
         _ => 1L
       }
     }
@@ -328,6 +720,31 @@ fn Core::station_chat_answered(self : Core, conv : String, id : Int, read : Stat
       o.loading = false
       o.error = None
       o.refreshed = true
+    }
+    StationChatRead::Context(req_id, target_seq, before) => {
+      let progressed = low > 0L && low < before && o.first < before
+      if progressed {
+        o.older_queued = false
+      }
+      let more = progressed && o.first > 1L && o.first > target_seq
+      let mut fallback = false
+      if !more {
+        c.context_req = -1
+        if !progressed {
+          fallback = o.older_queued
+          o.older_queued = false
+        }
+      }
+      if more {
+        self.station_chat_changed(c, o)
+        self.station_chat_read(conv, o, StationChatRead::Context(req_id, target_seq, o.first))
+      } else if fallback && !o.loading_older && o.first > 1L {
+        self.station_chat_read(conv, o, StationChatRead::Older)
+        self.station_chat_changed(c, o)
+      } else {
+        self.station_chat_changed(c, o)
+      }
+      return
     }
     _ => ()
   }
@@ -374,6 +791,18 @@ fn Core::station_chat_failed(self : Core, c : ChatState, o : StationOpen, read :
       o.loading_older = false
       self.station_chat_changed(c, o)
     }
+    StationChatRead::Context(req_id, _, _) =>
+      if c.context_req == req_id {
+        c.context_req = -1
+        let fallback = o.older_queued
+        o.older_queued = false
+        if fallback && !o.loading_older && o.first > 1L {
+          self.station_chat_read(c.conversation_id, o, StationChatRead::Older)
+          self.station_chat_changed(c, o)
+        } else {
+          self.ver_chats = self.ver_chats + 1
+        }
+      }
   }
 }
 
@@ -389,7 +818,7 @@ fn Core::station_chat_next(self : Core, conv : String, o : StationOpen) -> Unit 
 fn Core::station_chat_hold(self : Core, c : ChatState, o : StationOpen, entries : Array[json::Json]) -> Unit {
   for e in entries {
     match e.get("n") {
-      Some(json::Json::Int(n)) => o.entries.set(n, e)
+      Some(json::Json::Int(n)) if station_safe_int(n) => o.entries.set(n, e)
       _ => ()
     }
   }
@@ -563,7 +992,7 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
   o.shown.clear()
   for e in station_messages_of(o.entries) {
     let kind = station_str(e, "kind")
-    if kind == "message" || kind == "" {
+    if kind == "message" {
       list.push(e)
     }
   }
@@ -623,7 +1052,7 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
             Some((tn, _)) => if answered < 0L { answered = tn }
             None => ()
           }
-          if !whole && words.trim() != "" {
+          if !whole && station_trim_es(words) != "" {
             shown.push(words)
           }
         }
@@ -659,9 +1088,24 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
       given = n
     }
     let name = station_str(e, "authorName").trim().to_string()
-    // (a person's quotes go before their words as the conversation's own quote block, which the thread shows as quotes)
-    let text = station_str(e, "text")
-    let words = if kind == "person" && shown.length() > 0 {
+    // (a person's quotes go before their words as the conversation's own quote block, which the thread shows as quotes;
+    // trim with full ECMAScript whitespace as Electron `stations/conversation.ts:324-325` does: empty/whitespace text
+    // without attachments drops quotes and produces no visible row, and `[[comma-context]]` stays hidden regardless of
+    // leading non-ASCII whitespace or quotes)
+    let raw_text = station_str(e, "text")
+    let trimmed_text = station_trim_es(raw_text)
+    let has_attachments = match e.get("attachments") {
+      Some(json::Json::Array(files)) => files.length() > 0
+      _ => false
+    }
+    let hidden_context = trimmed_text.starts_with(comma_protocol::COMMA_CONTEXT_MARKER)
+    let empty_without_attachments = trimmed_text == "" && !has_attachments
+    let protocol_only_without_attachments = !has_attachments && (kind != "person" || shown.length() == 0) && station_trim_es(comma_protocol::strip_comma_protocol_markers(trimmed_text)) == ""
+    let words = if empty_without_attachments || protocol_only_without_attachments {
+      ""
+    } else if hidden_context {
+      trimmed_text
+    } else if kind == "person" && shown.length() > 0 {
       let sb = StringBuilder::new()
       for q in shown {
         sb.write_string(comma_protocol::QUOTED_TEXT_HEADER + "\n")
@@ -670,10 +1114,10 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
         }
         sb.write_string("\n")
       }
-      sb.write_string(text)
+      sb.write_string(raw_text)
       sb.to_string()
     } else {
-      text
+      raw_text
     }
     let at = match e.get("at") {
       Some(json::Json::Int(t)) => Some(t.to_double())
@@ -749,7 +1193,7 @@ fn Core::station_chat_changed(self : Core, c : ChatState, o : StationOpen) -> Un
   c.loading_older = o.loading_older
   c.error = o.error
   c.has_older = o.first > 1L
-  if !o.loading {
+  if !o.loading && o.error.is_none() {
     c.history_known = true
   }
   self.ver_chats = self.ver_chats + 1

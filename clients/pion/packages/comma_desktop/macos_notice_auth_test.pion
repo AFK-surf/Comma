@@ -1,0 +1,427 @@
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// M-32: macOS first-banner notification authorization parity with Electron
+// (`clients/apps/electron/src/main/index.ts` + `message-notifications-platform.ts` + `message-notifications.ts`).
+
+fn m32_router_notice(tag : String, body : String) -> comma_app_state::RouterNotice {
+  comma_app_state::RouterNotice::{
+    tag,
+    title: "Comma",
+    body,
+    opens: comma_app_state::router_notice_opens("ws_1"),
+  }
+}
+
+fn m32_request(id : String, body : String) -> comma_app_state::RequestArrival {
+  comma_app_state::RequestArrival::{ id, name: "Kai", body }
+}
+
+fn m32_tags(t : ui::Tester) -> Array[String] {
+  let out : Array[String] = []
+  for n in t.notices() {
+    out.push(n.tag)
+  }
+  out
+}
+
+fn m32_set(b : comma_bridge::Bridge, k : String, v : String) -> Unit {
+  let _ = b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v))))
+}
+
+fn m32_get(b : comma_bridge::Bridge, k : String) -> String {
+  signals::untracked(fn() { b.model.pref(k, "") })
+}
+
+fn m32_spy(b : comma_bridge::Bridge, sh : Shell) -> (Array[String], Array[String]) {
+  let audio : Array[String] = []
+  let shown : Array[String] = []
+  let dw : ui::Worker[DeskCmd, DeskEv] = ui::Worker::inline(fn(cmd : DeskCmd, _emit : (DeskEv) -> Unit) {
+    match cmd {
+      DeskCmd::Play(path) => audio.push(path)
+      _ => ()
+    }
+  })
+  sh.attach(desk=DeskHost::new(b, dw, "", script_book([], [])), sounds="Sounds")
+  let h = hostapi::host()
+  let orig = h.nt_show
+  h.nt_show = fn(channel, tag, title, body, opens, silent) {
+    shown.push(tag)
+    orig(channel, tag, title, body, opens, silent)
+  }
+  (audio, shown)
+}
+
+fn m32_setup(perm : String, reply : Option[Bool], mac~ : Bool = true) -> (comma_bridge::Bridge, ui::Tester, Shell) {
+  let b = signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let t = ui::Tester::tree(fn(_root : view::View) { () })
+  t.set_notice_permission(perm)
+  t.set_notice_reply(reply)
+  t.app_state(true, false)
+  let mini = comma_host::install_mini_app_host(b, windows=false)
+  let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini, mac~)
+  (b, t, sh)
+}
+
+fn m32_paired_setup(perm : String, reply : Option[Bool]) -> (comma_bridge::Bridge, ui::Tester, Shell) {
+  let b = signed_in_bridge()
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let shells : Array[Shell] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let sys = fake_os()
+    let real = os_ports()
+    let ports = OsPorts::{ ..sys.ports(), notices: real.notices, notices_ask: real.notices_ask, notices_settings: real.notices_settings }
+    let o = install_os_system(b, ports~, mac=true)
+    let mini = comma_host::install_mini_app_host(b, windows=false)
+    let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini, mac=true)
+    b.on_shell(fn(e : comma_app_state::Effect) { if !o.effect(e) { sh.effect(e) } })
+    o.follow(root)
+    sh.follow(root)
+    shells.push(sh)
+  })
+  t.set_notice_permission(perm)
+  t.set_notice_reply(reply)
+  t.app_state(true, false)
+  t.frame(ms=16.0)
+  (b, t, shells[0])
+}
+
+test "M-32 row 1: macOS ask/default prompts once before notice_show, flushes on grant, refreshes permissions, and tracks delivered tags" {
+  // 1a: "ask" with Router reply
+  let (b, t, sh) = m32_setup("ask", Some(true), mac=true)
+  let (audio, shown) = m32_spy(b, sh)
+  sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:a", "First")]))
+  debug_assert(t.notice_asks() == 1, "ask: must request macOS notification authorization once")
+  debug_assert(shown.length() == 0 && audio.length() == 0, "ask: must not call notice_show or play before authorization settles")
+  t.frame(ms=16.0)
+  debug_assert(t.notice_asks() == 1, "ask: still only one authorization prompt after settle")
+  debug_assert(m32_tags(t) == ["reply:a"] && t.notices()[0].silent, "ask: pending banner flushed silently after grant")
+  debug_assert(audio == ["Sounds/notification.wav"], "ask: router sound played once after grant")
+  debug_assert(m32_get(b, "notificationPermission") == "", "ask: notificationPermission cleared on grant")
+  debug_assert(signals::untracked(fn() { b.model.host_permissions.get() }).notifications == comma_app_state::PermStatus::PermGranted, "ask: host_permissions refreshed to PermGranted")
+  // Returning to foreground cancels the flushed banner (proves self.delivered tracked it).
+  t.app_state(true, true)
+  t.frame(ms=16.0)
+  debug_assert(t.notices().length() == 0, "ask: returning to foreground cancels the flushed banner")
+  t.dispose()
+
+  // 1b: "default" with Task request
+  let (b2, t2, sh2) = m32_setup("default", Some(true), mac=true)
+  let (audio2, shown2) = m32_spy(b2, sh2)
+  sh2.effect(comma_app_state::Effect::RequestsArrived([m32_request("r1", "Please review")]))
+  debug_assert(t2.notice_asks() == 1, "default: must request authorization once")
+  debug_assert(shown2.length() == 0 && audio2.length() == 0, "default: must not post or play request sound before authorization")
+  t2.frame(ms=16.0)
+  debug_assert(m32_tags(t2) == ["comma:task-request:r1"] && t2.notices()[0].silent, "default: task request banner flushed after grant")
+  debug_assert(audio2 == ["Sounds/request.wav"], "default: request sound played once after grant")
+  debug_assert(signals::untracked(fn() { b2.model.host_permissions.get() }).notifications == comma_app_state::PermStatus::PermGranted, "default: host_permissions refreshed to PermGranted")
+  t2.dispose()
+}
+
+test "M-32 row 2: macOS ask with 2+ consecutive/mixed notifications prompts only once and flushes all in order without drop or duplicate" {
+  let (b, t, sh) = m32_setup("ask", None, mac=true)
+  let (audio, _shown) = m32_spy(b, sh)
+  sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:a", "First"), m32_router_notice("reply:b", "Second")]))
+  sh.effect(comma_app_state::Effect::RequestsArrived([m32_request("r1", "Review"), m32_request("r2", "Confirm")]))
+  // Dialog stays unanswered across frames while another batch arrives (including a tag replacement for reply:b).
+  t.frame(ms=16.0)
+  debug_assert(t.notice_asks() == 1 && t.notices().length() == 0 && audio.length() == 0, "still unanswered: single prompt, no banners or sounds yet")
+  sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:b", "Second updated"), m32_router_notice("reply:c", "Third")]))
+  debug_assert(t.notice_asks() == 1 && t.notices().length() == 0 && audio.length() == 0, "subsequent arrivals while awaiting must not re-prompt or play")
+  // User grants permission.
+  t.set_notice_permission("granted")
+  t.frame(ms=16.0)
+  debug_assert(t.notice_asks() == 1, "must have prompted exactly once across all batches")
+  let got = t.notices()
+  debug_assert(m32_tags(t) == ["reply:a", "comma:task-request:r1", "comma:task-request:r2", "reply:b", "reply:c"], "all banners flushed once in order with tag replacement")
+  debug_assert(got[3].body == "Second updated", "duplicate tag retains latest body")
+  debug_assert(audio == ["Sounds/notification.wav", "Sounds/request.wav"], "each notification kind sounds at most once per flush")
+  // Next frame must not duplicate already-flushed banners or sounds.
+  t.frame(ms=16.0)
+  debug_assert(t.notices().length() == 5 && audio.length() == 2, "no duplicate flush on subsequent frames")
+  t.dispose()
+}
+
+test "M-32 row 3: macOS ask denied clears pending banners, never posts or plays, and refreshes Settings to Denied" {
+  // 3a: "ask" -> user clicks Don't Allow ("denied")
+  let (b, t, sh) = m32_setup("ask", Some(false), mac=true)
+  let (audio, shown) = m32_spy(b, sh)
+  sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:a", "First")]))
+  sh.effect(comma_app_state::Effect::RequestsArrived([m32_request("r1", "Review")]))
+  debug_assert(t.notice_asks() == 1 && shown.length() == 0 && audio.length() == 0, "pending before denial: no show, no play")
+  t.frame(ms=16.0)
+  debug_assert(shown.length() == 0 && audio.length() == 0, "denied: pending banners discarded, zero notice_show and zero play")
+  debug_assert(m32_get(b, "notificationPermission") == "denied", "denied: Settings notificationPermission refreshed to denied")
+  debug_assert(signals::untracked(fn() { b.model.host_permissions.get() }).notifications == comma_app_state::PermStatus::PermDenied, "denied: host_permissions refreshed to PermDenied")
+  // Follow-up Router arrival after denial never re-prompts or posts.
+  sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:b", "After denial")]))
+  debug_assert(t.notice_asks() == 1 && shown.length() == 0 && audio.length() == 0, "post-denial Router arrival neither prompts nor posts")
+  t.dispose()
+
+  // 3b: "default" -> refused (FakeHost keeps perm="default" while answer=Some(false))
+  let (b2, t2, sh2) = m32_setup("default", Some(false), mac=true)
+  let (audio2, shown2) = m32_spy(b2, sh2)
+  sh2.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:stale", "Stale")]))
+  debug_assert(t2.notice_asks() == 1, "default: prompted once")
+  t2.frame(ms=16.0)
+  debug_assert(shown2.length() == 0 && audio2.length() == 0, "default refused: pending cleared, zero notice_show and zero play")
+  // Subsequent arrival can prompt again (in-flight was reset) and does not resurrect stale banner.
+  t2.set_notice_reply(Some(true))
+  sh2.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:new", "Fresh")]))
+  debug_assert(t2.notice_asks() == 2, "default after refusal: cleanly asks again on next banner")
+  t2.frame(ms=16.0)
+  debug_assert(m32_tags(t2) == ["reply:new"] && audio2 == ["Sounds/notification.wav"], "only the fresh banner posts and plays")
+  t2.dispose()
+}
+
+test "M-32 row 4: macOS ask pending banners are cleared when window comes to front or app enters quitting" {
+  // 4a: Foreground before authorization settles -> stale banner dropped even if user later leaves and grants.
+  let (b, t, sh) = m32_setup("ask", None, mac=true)
+  let (audio, shown) = m32_spy(b, sh)
+  sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:stale", "Stale")]))
+  sh.effect(comma_app_state::Effect::RequestsArrived([m32_request("r_stale", "Stale req")]))
+  debug_assert(t.notice_asks() == 1 && shown.length() == 0 && audio.length() == 0, "prompt in flight")
+  t.app_state(true, true)
+  t.frame(ms=16.0)
+  t.app_state(true, false)
+  t.set_notice_permission("granted")
+  t.frame(ms=16.0)
+  debug_assert(shown.length() == 0 && audio.length() == 0, "focus cleared pending banners and sounds before grant settled")
+  debug_assert(signals::untracked(fn() { b.model.host_permissions.get() }).notifications == comma_app_state::PermStatus::PermGranted, "permissions still refreshed to PermGranted")
+  // Fresh arrival after grant delivers immediately.
+  sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:fresh", "Fresh")]))
+  debug_assert(m32_tags(t) == ["reply:fresh"] && audio == ["Sounds/notification.wav"] && t.notice_asks() == 1, "post-grant banner posts immediately")
+  t.dispose()
+
+  // 4b: Focus and authorization result happen on the exact same frame -> stale banner suppressed, both Settings surfaces updated.
+  for granted in [true, false] {
+    let (b2, t2, sh2) = m32_paired_setup("ask", Some(granted))
+    let (audio2, shown2) = m32_spy(b2, sh2)
+    sh2.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:same", "Same frame")]))
+    debug_assert(t2.notice_asks() == 1, "prompted once")
+    t2.app_state(true, true)
+    let hp = signals::untracked(fn() { b2.model.host_permissions.get() })
+    let want = if granted { comma_app_state::PermStatus::PermGranted } else { comma_app_state::PermStatus::PermDenied }
+    debug_assert(hp.notifications == want, "same-frame focus + answer refreshes host_permissions")
+    debug_assert(m32_get(b2, "notificationPermission") == (if granted { "" } else { "denied" }), "same-frame refreshes notificationPermission")
+    debug_assert((m32_get(b2, "permission.notifications") == "true") == granted && m32_get(b2, "permissionPending") == "", "same-frame refreshes permission row and pending")
+    t2.app_state(true, false)
+    t2.frame(ms=16.0)
+    debug_assert(t2.notice_asks() == 1 && shown2.length() == 0 && audio2.length() == 0, "same-frame focus + result never shows or plays stale banner")
+    t2.dispose()
+  }
+
+  // 4c: App enters quitting while waiting -> pending banners cleared and grant never posts or plays them.
+  let (b3, t3, sh3) = m32_setup("ask", Some(true), mac=true)
+  let (audio3, shown3) = m32_spy(b3, sh3)
+  sh3.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:quit", "Quitting")]))
+  sh3.effect(comma_app_state::Effect::RequestsArrived([m32_request("rq", "Quitting req")]))
+  debug_assert(t3.notice_asks() == 1, "prompted once before quit")
+  sh3.enter_quitting(windows=false, mac=true)
+  t3.frame(ms=16.0)
+  debug_assert(shown3.length() == 0 && audio3.length() == 0, "quitting drops pending banners and sounds even if OS replies grant")
+  sh3.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:after_quit", "Late")]))
+  debug_assert(shown3.length() == 0 && audio3.length() == 0 && t3.notice_asks() == 1, "post-quit effects do nothing")
+  t3.dispose()
+}
+
+test "M-32 row 5: macOS granted/authorized posts directly with zero extra delay and zero notice_ask calls" {
+  debug_assert(notice_perm_granted("granted") && notice_perm_granted("authorized"), "both granted and authorized qualify for direct post")
+  debug_assert(!notice_perm_granted("ask") && !notice_perm_granted("default") && !notice_perm_granted("denied"), "non-granted words do not qualify")
+  let (b, t, sh) = m32_paired_setup("granted", None)
+  let (audio, shown) = m32_spy(b, sh)
+  sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:fast", "Immediate")]))
+  sh.effect(comma_app_state::Effect::RequestsArrived([m32_request("rf1", "Immediate req 1"), m32_request("rf2", "Immediate req 2")]))
+  // Verified immediately before any t.frame(): zero frame delay, zero notice_ask().
+  debug_assert(t.notice_asks() == 0, "granted: must never call notice_ask")
+  debug_assert(shown == ["reply:fast", "comma:task-request:rf1", "comma:task-request:rf2"], "granted: direct notice_show immediately")
+  debug_assert(audio == ["Sounds/notification.wav", "Sounds/request.wav"], "granted: one sound per batch immediately")
+  t.dispose()
+}
+
+test "M-32 row 6: macOS denied and unsupported never prompt, never post, preserve independent request sound fallback, and reflect in Settings" {
+  // 6a: denied
+  let (b1, t1, sh1) = m32_setup("denied", None, mac=true)
+  let (audio1, shown1) = m32_spy(b1, sh1)
+  debug_assert(m32_get(b1, "notificationPermission") == "denied", "denied reflected in Settings pref")
+  debug_assert(signals::untracked(fn() { b1.model.host_permissions.get() }).notifications == comma_app_state::PermStatus::PermDenied, "denied reflected in host_permissions")
+  sh1.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:d", "Blocked")]))
+  sh1.effect(comma_app_state::Effect::RequestsArrived([m32_request("rd", "Blocked req")]))
+  debug_assert(t1.notice_asks() == 0 && shown1.length() == 0, "denied: no ask, no banner")
+  debug_assert(audio1 == ["Sounds/request.wav"], "denied: independent request sound fallback preserved")
+  t1.dispose()
+
+  // 6b: unsupported
+  let (b2, t2, sh2) = m32_setup("unsupported", None, mac=true)
+  let (audio2, shown2) = m32_spy(b2, sh2)
+  debug_assert(m32_get(b2, "notificationPermission") == "unsupported", "unsupported reflected in Settings pref")
+  debug_assert(signals::untracked(fn() { b2.model.host_permissions.get() }).notifications == comma_app_state::PermStatus::PermUnreadable, "unsupported reflected in host_permissions")
+  sh2.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:u", "Blocked")]))
+  sh2.effect(comma_app_state::Effect::RequestsArrived([m32_request("ru", "Blocked req")]))
+  debug_assert(t2.notice_asks() == 0 && shown2.length() == 0, "unsupported: no ask, no banner")
+  debug_assert(audio2 == ["Sounds/request.wav"], "unsupported: independent request sound fallback preserved")
+  t2.dispose()
+
+  // 6c: foreground and systemNotifications=false on "ask" also preserve immediate request sound without asking
+  for mode in ["front", "off"] {
+    let (b3, t3, sh3) = m32_setup("ask", None, mac=true)
+    let (audio3, shown3) = m32_spy(b3, sh3)
+    if mode == "front" { t3.app_state(true, true) }
+    if mode == "off" { m32_set(b3, "systemNotifications", "false") }
+    sh3.effect(comma_app_state::Effect::RequestsArrived([m32_request("rx", "Fallback")]))
+    debug_assert(t3.notice_asks() == 0 && shown3.length() == 0 && audio3 == ["Sounds/request.wav"], "mode " + mode + ": immediate request sound fallback without ask")
+    t3.dispose()
+  }
+}
+
+test "M-32 row 7: Windows/Linux preserves direct notice_show and audio and never triggers macOS authorization flow" {
+  for perm in ["granted", "ask", "default", "pending", "unknown"] {
+    let (b, t, sh) = m32_setup(perm, None, mac=false)
+    let (audio, shown) = m32_spy(b, sh)
+    sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:win", "Direct")]))
+    sh.effect(comma_app_state::Effect::RequestsArrived([m32_request("rw1", "Direct req 1"), m32_request("rw2", "Direct req 2")]))
+    debug_assert(t.notice_asks() == 0, "non-macOS (" + perm + "): must never call notice_ask")
+    debug_assert(shown == ["reply:win", "comma:task-request:rw1", "comma:task-request:rw2"], "non-macOS (" + perm + "): direct notice_show unchanged")
+    debug_assert(audio == ["Sounds/notification.wav", "Sounds/request.wav"], "non-macOS (" + perm + "): direct sound unchanged")
+    t.dispose()
+  }
+}
+
+test "M-32 cross-surface: Settings Allow then background Router shares single in-flight notice_ask and flushes cleanly" {
+  let (b, t, sh) = m32_paired_setup("ask", None)
+  let (audio, shown) = m32_spy(b, sh)
+  t.app_state(true, true)
+  b.act(comma_app_state::AppAction::RequestHostPermission("notifications"))
+  debug_assert(t.notice_asks() == 1 && m32_get(b, "permissionPending") == "notifications", "Settings initiated single prompt")
+  t.app_state(true, false)
+  sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:one", "Hello")]))
+  t.frame(ms=16.0)
+  debug_assert(t.notice_asks() == 1 && shown.length() == 0 && audio.length() == 0, "background Router reuses Settings in-flight prompt without re-asking")
+  t.set_notice_permission("granted")
+  t.frame(ms=16.0)
+  debug_assert(t.notice_asks() == 1 && shown == ["reply:one"] && audio == ["Sounds/notification.wav"], "grant flushes buffered Router banner and sound once")
+  debug_assert(m32_get(b, "permissionPending") == "" && m32_get(b, "permission.notifications") == "true", "Settings status settled")
+  t.dispose()
+}
+
+test "M-32 cross-surface: Router prompt then foreground Settings Allow shares single notice_ask and converges on grant and deny" {
+  for granted in [true, false] {
+    let (b, t, sh) = m32_paired_setup("ask", None)
+    let (audio, shown) = m32_spy(b, sh)
+    sh.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:first", "Queued")]))
+    debug_assert(t.notice_asks() == 1, "Router initiated single prompt")
+    t.app_state(true, true)
+    b.act(comma_app_state::AppAction::RequestHostPermission("notifications"))
+    debug_assert(t.notice_asks() == 1 && m32_get(b, "permissionPending") == "notifications", "Settings Allow reuses in-flight Router prompt without calling notice_ask twice")
+    t.set_notice_permission(if granted { "granted" } else { "denied" })
+    t.frame(ms=16.0)
+    let hp = signals::untracked(fn() { b.model.host_permissions.get() })
+    let want = if granted { comma_app_state::PermStatus::PermGranted } else { comma_app_state::PermStatus::PermDenied }
+    debug_assert(t.notice_asks() == 1 && shown.length() == 0 && audio.length() == 0, "focused before settlement: zero stale banner or sound")
+    debug_assert(hp.notifications == want && m32_get(b, "permissionPending") == "", "Settings host_permissions and permissionPending converged")
+    debug_assert((m32_get(b, "permission.notifications") == "true") == granted, "Settings permission.notifications row converged")
+    debug_assert(m32_get(b, "notificationPermission") == (if granted { "" } else { "denied" }), "Settings notificationPermission converged")
+    t.dispose()
+  }
+}
+
+test "M-32 cross-surface: standalone Settings Allow grant/deny converges accurately and never steals ui::notice_answer" {
+  for granted in [true, false] {
+    let (b, t, _sh) = m32_paired_setup("ask", Some(granted))
+    t.app_state(true, true)
+    b.act(comma_app_state::AppAction::RequestHostPermission("notifications"))
+    debug_assert(t.notice_asks() == 1 && m32_get(b, "permissionPending") == "notifications", "Settings asked once")
+    t.frame(ms=16.0)
+    let hp = signals::untracked(fn() { b.model.host_permissions.get() })
+    let want = if granted { comma_app_state::PermStatus::PermGranted } else { comma_app_state::PermStatus::PermDenied }
+    debug_assert(hp.notifications == want && m32_get(b, "permissionPending") == "", "Settings status and pending settled")
+    debug_assert((m32_get(b, "permission.notifications") == "true") == granted, "Settings permission.notifications row matches")
+    debug_assert(m32_get(b, "notificationPermission") == (if granted { "" } else { "denied" }), "Settings notificationPermission matches")
+    debug_assert(signals::untracked(fn() { ui::notice_answer() }) == Some(granted), "independent one-shot ui::notice_answer() consumer still observes the answer")
+    t.dispose()
+  }
+}
+
+test "M-32 request audio gating: undecided macOS RequestsArrived plays zero audio until granted, and zero audio when denied or muted" {
+  // 1: "ask" -> denied => zero show, zero play
+  let (b1, t1, sh1) = m32_paired_setup("ask", Some(false))
+  let (a1, s1) = m32_spy(b1, sh1)
+  sh1.effect(comma_app_state::Effect::RequestsArrived([m32_request("r1", "Review"), m32_request("r2", "Confirm")]))
+  debug_assert(t1.notice_asks() == 1 && s1.length() == 0 && a1.length() == 0, "before refusal: no banner, no request sound")
+  t1.frame(ms=16.0)
+  debug_assert(t1.notice_asks() == 1 && s1.length() == 0 && a1.length() == 0, "after refusal: no banner, no request sound")
+  t1.dispose()
+
+  // 2: "pending" -> "default" -> granted => zero play while pending or dialog open, single request.wav on grant
+  let (b2, t2, sh2) = m32_setup("pending", Some(true), mac=true)
+  let (a2, s2) = m32_spy(b2, sh2)
+  sh2.effect(comma_app_state::Effect::RequestsArrived([m32_request("r1", "Review"), m32_request("r2", "Confirm")]))
+  debug_assert(t2.notice_asks() == 0 && s2.length() == 0 && a2.length() == 0, "pending readback: no ask, no show, no play")
+  t2.set_notice_permission("default")
+  t2.frame(ms=16.0)
+  debug_assert(t2.notice_asks() == 1 && s2.length() == 0 && a2.length() == 0, "dialog open on default: asked once, still no show or play")
+  t2.frame(ms=16.0)
+  debug_assert(t2.notice_asks() == 1 && s2 == ["comma:task-request:r1", "comma:task-request:r2"] && a2 == ["Sounds/request.wav"], "granted: flushed both banners and played request.wav once")
+  t2.dispose()
+
+  // 3: "ask" -> requestSound turned off before grant => banners flush silently
+  let (b3, t3, sh3) = m32_setup("ask", Some(true), mac=true)
+  let (a3, s3) = m32_spy(b3, sh3)
+  sh3.effect(comma_app_state::Effect::RequestsArrived([m32_request("r3", "Muted req")]))
+  m32_set(b3, "requestSound", "false")
+  t3.frame(ms=16.0)
+  debug_assert(s3 == ["comma:task-request:r3"] && a3.length() == 0, "requestSound turned off while waiting: banner flushed without sound")
+  t3.dispose()
+}
+
+test "M-32 edge cases: switch-off pruning prevents resurrection and skips prompt, plus bounded 64-item queue" {
+  // 1: Temporary switch-off across a frame permanently invalidates buffered Router banner.
+  let (b1, t1, sh1) = m32_setup("ask", None, mac=true)
+  let (a1, s1) = m32_spy(b1, sh1)
+  sh1.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:old", "Old")]))
+  m32_set(b1, "systemNotifications", "false")
+  t1.frame(ms=16.0)
+  m32_set(b1, "systemNotifications", "true")
+  t1.set_notice_permission("granted")
+  t1.frame(ms=16.0)
+  debug_assert(s1.length() == 0 && a1.length() == 0, "temporary switch-off across a frame drops stale buffered banner")
+  t1.dispose()
+
+  // 2: Startup "pending" settles to "ask" after routerNotifications turned off -> queue pruned, zero notice_ask().
+  let (b2, t2, sh2) = m32_setup("pending", None, mac=true)
+  let (a2, s2) = m32_spy(b2, sh2)
+  sh2.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("reply:boot", "Boot")]))
+  m32_set(b2, "routerNotifications", "false")
+  t2.frame(ms=16.0)
+  debug_assert(t2.notice_asks() == 0, "no ask while pending")
+  t2.set_notice_permission("ask")
+  t2.frame(ms=16.0)
+  debug_assert(t2.notice_asks() == 0 && s2.length() == 0 && a2.length() == 0, "all pending banners pruned before ask: zero notice_ask")
+  t2.dispose()
+
+  // 3: Bounded queue: enqueuing > MAX_PENDING_NOTICES keeps latest 64 in order with tag replacement and single Router sound.
+  debug_assert(notice_perm_needs_ask("undetermined"), "Electron alias supported")
+  let (b3, t3, sh3) = m32_setup("ask", None, mac=true)
+  let (a3, s3) = m32_spy(b3, sh3)
+  m32_set(b3, "requestSound", "false")
+  sh3.effect(comma_app_state::Effect::RequestsArrived([m32_request("r0", "Evicted req")]))
+  for i in 0..<64 {
+    sh3.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice(i.to_string(), "Body " + i.to_string())]))
+  }
+  sh3.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("3", "updated")]))
+  debug_assert(t3.notice_asks() == 1 && s3.length() == 0 && a3.length() == 0, "bounded: single prompt, nothing delivered yet")
+  sh3.effect(comma_app_state::Effect::NotifyRouter([m32_router_notice("64", "tail")]))
+  t3.set_notice_permission("granted")
+  t3.frame(ms=16.0)
+  debug_assert(s3.length() == MAX_PENDING_NOTICES && s3[0] == "1" && s3[1] == "2" && s3[2] == "4" && s3[62] == "3" && s3[63] == "64", "bounded 64-item queue with tag replacement at tail")
+  debug_assert(t3.notices()[62].body == "updated", "tag replacement preserves latest body")
+  debug_assert(t3.notice_asks() == 1 && a3 == ["Sounds/notification.wav"], "single Router sound played at flush")
+  t3.dispose()
+}

@@ -1,7 +1,7 @@
 // The media parts against the React sources, one test an item (E-11aa): the lightbox's side buttons
 // (chat-panel-image-filmstrip.css), the video's frame, times, volume, speeds and download (ChatPanelMediaPlayer.tsx,
 // MediaVolumeControl.tsx), the audio card (`.chat-panel-audio`), the video bar sliding in (`.chat-panel-video-stage >
-// .chat-panel-media-player`), picture in picture (ChatPanelVideoPictureInPicture.tsx), the player's keys and tooltips
+// .chat-panel-media-player`), picture in picture (ChatPanelPictureInPicture.tsx), the player's keys and tooltips
 // (MediaControlTooltip.tsx), the deck's throw and the card flying into the preview (ChatPanelImageGroup.tsx), and the
 // strip sliding (ChatPanelImageFilmstrip.tsx). Each reads what is drawn, frame by frame where it moves.
 
@@ -179,7 +179,7 @@ test "P2-104 video: its bar unseen off the frame, slid up to lg from its foot ov
   m.pin(media_status_at(8000.0, 64000.0, playing=true))
   let t = video_case(m, 480.0)
   let (vx, vy, vw, vh) = rect_of(t, view::Role::Group, "Media player")
-  let bar = fn() { drawn_in(t, (vx - 1.0, vy - 20.0, vw + 2.0, vh + 40.0), fn(d : view::Drawn) { d.ground == colors().markdown_sound_video_bg_player_bar && d.w > vw / 2.0 }) }
+  let bar = fn() { drawn_in(t, (vx - 1.0, vy - 20.0, vw + 2.0, vh + 40.0), fn(d : view::Drawn) { (match d.glass { Some(g) => g.blur > 0.0; None => false }) && d.w > vw / 2.0 }) }
   t.move_to(5.0, 5.0)
   t.run_shown(300.0)
   debug_assert(match bar() { Some(d) => d.alpha <= 0.001; None => true }, "unseen off the frame")
@@ -201,7 +201,7 @@ test "P2-104 video: its bar unseen off the frame, slid up to lg from its foot ov
   t.dispose()
 }
 
-// React: ChatPanelVideoPictureInPicture.tsx (dockedPlacement xl from the top right corner, the drag, clampPosition md,
+// React: ChatPanelPictureInPicture.tsx (dockedPlacement xl from the top right corner, the drag, clampPosition md,
 // Full window / the way back / Close)
 test "P2-105 picture in picture: xl from the top right, dragged and kept md in, three actions, Play here" {
   let m = player::Media::new(key="gate-pip")

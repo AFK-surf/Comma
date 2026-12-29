@@ -6,6 +6,8 @@ defmodule Comma.Billing.PricingV1 do
   @pro_plus_effective_at ~U[2026-09-30 00:00:00Z]
   @personal_effective_at ~U[2026-12-01 00:00:00Z]
   @personal_lookup_suffix "personal_monthly_v1"
+  @personal_v2_effective_at ~U[2026-12-29 00:00:00Z]
+  @personal_v2_lookup_suffix "personal_monthly_v2"
   @policy %{"llm_models" => %{"mode" => "unrestricted", "models" => []}}
 
   @spec catalog() :: map()
@@ -16,6 +18,9 @@ defmodule Comma.Billing.PricingV1 do
       packages: [
         package("comma_personal", "Comma Personal", "Comma monthly personal subscription."),
         package("comma_value", "Comma Value", "Comma subscription for regular personal usage."),
+        package("comma_plus", "Comma Plus", "Comma monthly subscription."),
+        package("comma_ultra", "Comma Ultra", "Comma monthly subscription."),
+        package("comma_credits", "Comma Credits", "One-time credits with no expiration."),
         package("comma_pro", "Comma Pro", "Comma subscription for heavier personal usage."),
         package(
           "comma_pro_plus",
@@ -56,6 +61,31 @@ defmodule Comma.Billing.PricingV1 do
           effective_at: @personal_effective_at,
           tax_behavior: "exclusive",
           channels: [:stripe]
+        }),
+        version(
+          "comma_personal",
+          "Comma Personal",
+          lookup_key(@personal_v2_lookup_suffix),
+          "subscription",
+          "month",
+          10_000_000,
+          "current_period",
+          990,
+          "Comma Personal: 10,000 credits per paid monthly period."
+        )
+        |> Map.merge(%{
+          version: "2026-12-29-monthly",
+          effective_at: @personal_v2_effective_at,
+          tax_behavior: "exclusive",
+          channels: [:stripe]
+        })
+        |> put_in([:usage_policy, "usage_credits"], %{
+          "mode" => "metered",
+          "credit_multipliers" =>
+            Map.new(
+              BillingCore.HostedModels.default_dsf_4_1_policy()["models"],
+              &{"llm:" <> &1, "0.125"}
+            )
         }),
         version(
           "comma_value",
@@ -185,10 +215,95 @@ defmodule Comma.Billing.PricingV1 do
         )
       ]
     }
+    |> Map.update!(:versions, &(&1 ++ commercial_versions()))
   end
 
   @doc "Lookup keys eligible for new purchases after their Stripe prices are enabled."
-  def purchasable_keys, do: [lookup_key(@personal_lookup_suffix)]
+  def purchasable_keys do
+    monthly_purchase_keys() ++ Enum.map(permanent_packs(), & &1.provider_lookup_key)
+  end
+
+  defp monthly_purchase_keys do
+    [
+      lookup_key(@personal_v2_lookup_suffix)
+      | Enum.map(commercial_monthlies(), & &1.provider_lookup_key)
+    ]
+  end
+
+  @doc """
+  Lookup keys eligible to initiate an in-place subscription change into a
+  currently purchasable plan: current purchasable keys plus historical monthly
+  personal tiers (excluding annual subscriptions and one-time credit packs).
+  """
+  def changeable_keys do
+    (monthly_purchase_keys() ++
+       [
+         lookup_key(@personal_lookup_suffix),
+         lookup_key("value_v1"),
+         lookup_key("pro_v1"),
+         lookup_key("pro_plus_v1"),
+         lookup_key("max_v1")
+       ])
+    |> Enum.uniq()
+  end
+
+  defp commercial_versions, do: commercial_monthlies() ++ permanent_packs()
+
+  defp commercial_monthlies do
+    [
+      commercial_monthly("plus", "Comma Plus", 5_000, 50_000_000, "1"),
+      commercial_monthly("pro", "Comma Pro", 10_000, 100_000_000, "0.8"),
+      commercial_monthly("ultra", "Comma Ultra", 50_000, 500_000_000, "0.64")
+    ]
+  end
+
+  defp commercial_monthly(code, name, cents, credits, multiplier) do
+    version(
+      "comma_" <> code,
+      name,
+      lookup_key(code <> "_monthly_2027_01"),
+      "subscription",
+      "month",
+      credits,
+      "current_period",
+      cents,
+      name <> " monthly subscription."
+    )
+    |> commercial_terms("2027-01-monthly", multiplier)
+  end
+
+  defp permanent_packs do
+    Enum.map([10, 50, 100, 500], fn dollars ->
+      version(
+        "comma_credits",
+        "Comma Credits",
+        lookup_key("credits_#{dollars}_v1"),
+        "one_time",
+        "once",
+        dollars * 1_000_000,
+        "permanent",
+        dollars * 100,
+        "One-time credits with no expiration."
+      )
+      |> commercial_terms("2027-01-#{dollars}", "1")
+    end)
+  end
+
+  defp commercial_terms(version, revision, multiplier) do
+    policy =
+      Map.put(version.usage_policy, "usage_credits", %{
+        "external_api" => true,
+        "credit_multipliers" => %{"llm:*" => multiplier}
+      })
+
+    Map.merge(version, %{
+      version: revision,
+      effective_at: @personal_v2_effective_at,
+      tax_behavior: "exclusive",
+      channels: [:stripe],
+      usage_policy: policy
+    })
+  end
 
   @doc "Find a version for a current or historical lookup key."
   def version_for_key(key) when is_binary(key) do

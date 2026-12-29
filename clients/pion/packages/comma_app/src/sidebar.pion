@@ -1567,7 +1567,7 @@ fn chat_media_menu(anchor : view::View, layer : comma_ui::Layer, m : comma_app_s
 
 // (what the panel reads an attachment's bytes for: a picture, HTML, text, a document)
 fn chat_file_drawn(cf : comma_app_state::ChatFile) -> Bool {
-  cf.kind == "image" || is_html_preview(cf.name, cf.mime) || is_chat_text_preview(cf.name, cf.mime) || is_chat_doc_preview(cf.name, cf.mime) || is_chat_archive(cf.name) || is_chat_notebook(cf.name) || is_chat_tiff(cf.name, cf.mime)
+  cf.kind == "image" || comma_app_state::chat_file_previews_as_image(cf) || is_html_preview(cf.name, cf.mime) || is_chat_text_preview(cf.name, cf.mime) || is_chat_doc_preview(cf.name, cf.mime) || is_chat_archive(cf.name) || is_chat_notebook(cf.name) || is_chat_tiff(cf.name, cf.mime)
 }
 
 // (a notebook, drawn as its cells (NotebookFilePreview), however it is typed: they often come as `application/json`)
@@ -1750,7 +1750,7 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
     match chat_file {
       // (asked as it is shown, as it comes back and once another view of it stopped its read. One that was here and is let
       // go of under it is asked once more, never each time: files that push each other out are not read without end)
-      Some(cf) if !cf.local && chat_file_drawn(cf) => {
+      Some(cf) if (!cf.local || comma_app_state::chat_file_previews_as_image(cf)) && chat_file_drawn(cf) => {
         read_for.clear()
         read_for.push(cf)
         body.reacts(fn() {
@@ -1832,7 +1832,7 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
           }
           None =>
             match chat_file {
-              Some(cf) if !cf.local => {
+              Some(cf) if !cf.local || comma_app_state::chat_file_previews_as_image(cf) => {
                 let cname = chat_file_label(cf)
                 let _ = comma_ui::shell_icon_button_node(acts, ic("DownloadIcon"), label, fn() {
                   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadChatFile(id, cname))))
@@ -1871,8 +1871,9 @@ fn preview_content(parent : view::View, m : comma_app_state::AppModel, id : Stri
       None =>
         match chat_file {
           Some(cf) =>
-            if cf.local {
-              chat_file_download_card(body, m, cf, id, if cf.path != "" { cf.path } else { msg("chat_local_file_reference") })
+            if cf.local && !comma_app_state::chat_file_previews_as_image(cf) {
+              let dp = comma_app_state::chat_file_display_path(cf)
+              chat_file_download_card(body, m, cf, id, if dp != "" { dp } else { msg("chat_local_file_reference") })
             } else if !chat_file_drawn(cf) {
               let meta = if cf.size > 0L { file_type_label(cf.name, cf.mime) + " · " + comma_app_state::size_label(cf.size) } else { file_type_label(cf.name, cf.mime) }
               chat_file_download_card(body, m, cf, id, meta)

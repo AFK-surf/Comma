@@ -497,7 +497,7 @@ function setupDirect(
     await host.time!.pass(ms);
     return asked;
   };
-  return { api: host.api, time: host.time!, seenMedia, read, readRange };
+  return { api: host.api, client, time: host.time!, seenMedia, read, readRange };
 }
 
 describe("reading attachments directly from signed media URLs", () => {
@@ -1183,6 +1183,119 @@ describe("collaborator whiteboard upload routing (P1-3)", () => {
       type: "image/png",
     });
     expect(host.api.seen("GET", "/v1/comma/groups/g_mine/files")).toHaveLength(1);
+    unsub();
+  });
+
+  it("mints a fresh signed media URL for each files.link call while files.readRange reuses the cache", async () => {
+    const t = setupDirect(() =>
+      Effect.succeed({
+        status: 206,
+        headers: [
+          ["content-type", "video/mp4"],
+          ["content-range", "bytes 0-3/8"],
+        ],
+        body: new Uint8Array([1, 2, 3, 4]),
+      })
+    );
+    const expiresAt = Math.floor(t.time.now() / 1000) + 3600;
+    let minted = 0;
+    t.api.on("POST", `${attachmentPath}/media`, () =>
+      json(200, {
+        url: `https://blobs.example.test/b/video?sig=mint-${++minted}`,
+        expires_at: expiresAt,
+      })
+    );
+
+    // Explicit files.link calls must always mint a fresh URL (browser download retries cannot evict Core's cache).
+    const firstLink = t.client.call("files.link", savedAttachment);
+    const secondLink = t.client.call("files.link", savedAttachment);
+    await t.time.pass(100);
+    expect(await firstLink).toEqual({
+      url: "https://blobs.example.test/b/video?sig=mint-1",
+    });
+    expect(await secondLink).toEqual({
+      url: "https://blobs.example.test/b/video?sig=mint-2",
+    });
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(2);
+
+    // Core-owned direct range reads still deduplicate and reuse cachedMediaUrl (1 mint across repeated calls).
+    expect(await t.readRange(savedAttachment, 0, 4)).toEqual({
+      value: {
+        bytes: new Uint8Array([1, 2, 3, 4]),
+        type: "video/mp4",
+        size: 8,
+      },
+    });
+    expect(await t.readRange(savedAttachment, 0, 4)).toEqual({
+      value: {
+        bytes: new Uint8Array([1, 2, 3, 4]),
+        type: "video/mp4",
+        size: 8,
+      },
+    });
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(3);
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(0);
+  });
+
+  it("never mints /media for collaborator whiteboard uploads (no server /media route)", async () => {
+    const host = new FakeHost();
+    host.readMediaUrl = () => {
+      throw new Error("collaborator whiteboard uploads must not use signed media URLs");
+    };
+    const core = startTestCore(host);
+    const client = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    core.observeSession(signedIn());
+    host.api.on(
+      "GET",
+      "/v1/comma/workspaces",
+      json(200, {
+        data: [
+          {
+            id: "ws_mine",
+            group_id: "g_mine",
+            name: "Personal",
+            kind: "standard",
+            status: "ready",
+          },
+        ],
+      })
+    );
+    const collabPath =
+      "/v1/comma/collaborations/g_host/t_shared/whiteboard/uploads/aaaaaaaaaaaaaaaaaaaaaa-clip.mp4";
+    host.api.on("GET", collabPath, {
+      status: 200,
+      headers: [["content-type", "video/mp4"]],
+      body: new Uint8Array([0, 0, 0, 24]),
+    });
+
+    const unsub = client.subscribe(
+      { topic: "workspace", prefer: "" },
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(50);
+
+    const source: FileSource = {
+      source: "group-file",
+      group: "g_host",
+      task: "t_shared",
+      path: "/uploads/aaaaaaaaaaaaaaaaaaaaaa-clip.mp4",
+    };
+    const read = client.call("files.read", source);
+    await host.time!.pass(50);
+    expect(await read).toEqual({
+      bytes: new Uint8Array([0, 0, 0, 24]),
+      type: "video/mp4",
+    });
+    expect(host.api.seen("POST", `${collabPath}/media`)).toEqual([]);
+    expect(host.api.seen("GET", collabPath)).toHaveLength(1);
+
+    const linkCall = client.call("files.link", source).catch((err) => err);
+    await host.time!.pass(50);
+    expect(await linkCall).toMatchObject({ code: "unsupported" });
+    expect(host.api.seen("POST", `${collabPath}/media`)).toEqual([]);
     unsub();
   });
 });

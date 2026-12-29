@@ -1415,6 +1415,21 @@ pub fn Core::context_loading(self : Core, conv : String) -> Bool {
 pub fn Core::context_contains(self : Core, conv : String, message : String) -> Bool {
   match self.chats.get(conv) {
     Some(c) => {
+      if comma_protocol::is_station_hosted_task_id(conv) {
+        if !c.open || !self.stations.open.contains(conv) {
+          return false
+        }
+        let canonical = match station_context_entry_seq(conv, message) {
+          Some(seq) => conv + ":" + seq.to_string()
+          None => return false
+        }
+        for item in c.messages {
+          if item.message_id == canonical {
+            return item.shown_in_transcript() && item.has_visible_transcript_row()
+          }
+        }
+        return false
+      }
       for item in c.context {
         if item.message_id == message { return !comma_protocol::hidden_runtime_message(item) }
       }
@@ -1425,13 +1440,19 @@ pub fn Core::context_contains(self : Core, conv : String, message : String) -> B
 }
 
 // Reads the messages around `message`, one the transcript does not hold, so the thread shows it in place
-// (useReplyHistory.ts `loadReplyTarget`, chat/message-context.ts `readMessageContext`): a new read stands for the one
-// under way; an answer without the message changes nothing. Only an open thread reads (`live`). (A Task its station
-// hosts is read back on its station in Electron (stations/conversation.ts `messageContext`), not here: its history is
-// not read here either.)
+// (useReplyHistory.ts `loadReplyTarget`, chat/message-context.ts `readMessageContext`, stations/conversation.ts
+// `messageContext`): a new read stands for the one under way; an answer without the message changes nothing. Only an
+// open thread reads (`live`). A Task its station hosts is read back on its station (`station_read_message_context`).
 fn Core::read_message_context(self : Core, conv : String, message : String) -> Unit {
   let c = match self.chats.get(conv) { Some(c) => c; None => return }
-  if !c.open || message == "" || comma_protocol::is_station_hosted_task_id(conv) {
+  if !c.open {
+    return
+  }
+  if comma_protocol::is_station_hosted_task_id(conv) {
+    self.station_read_message_context(c, message)
+    return
+  }
+  if message == "" {
     return
   }
   let gen = self.lease_gen()
@@ -2264,6 +2285,16 @@ pub fn Core::direct_send_status(self : Core, key : String) -> (Int, String) {
   }
 }
 
+///|
+/// Whether the send under `key` was refused at once before any row of it was made anywhere (`crid == ""` and
+/// `ended != ""`): only then has nothing entered the thread for the person to retry.
+pub fn Core::direct_send_made_nothing(self : Core, key : String) -> Bool {
+  match self.direct_of(key) {
+    Some(d) => d.crid == "" && d.ended != ""
+    None => false
+  }
+}
+
 fn Core::direct_state(self : Core, d : DirectSend) -> (Int, String) {
   if d.ended != "" {
     return (2, d.ended)
@@ -2949,6 +2980,8 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
       self.on_history_stream_opened(hs, id, status, body)
     } else if self.steps_owns_stream(id) {
       self.on_steps_stream_opened(id, status, body)
+    } else if self.home_layout_owns(id) {
+      self.on_home_layout_opened(id, status, body)
     } else {
       self.on_requests_stream_opened(id, status, body)
     }
@@ -2975,6 +3008,8 @@ fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
       self.on_history_stream_chunk(hs, id, bytes)
     } else if self.steps_owns_stream(id) {
       self.on_steps_stream_chunk(id, bytes)
+    } else if self.home_layout_owns(id) {
+      self.on_home_layout_chunk(bytes)
     } else {
       self.on_requests_stream_chunk(id, bytes)
     }
@@ -3003,6 +3038,8 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
       self.on_history_stream_ended(hs, id, reason)
     } else if self.steps_owns_stream(id) {
       self.on_steps_stream_ended(id, reason)
+    } else if self.home_layout_owns(id) {
+      self.on_home_layout_ended()
     } else {
       self.on_requests_stream_ended(id, reason)
     }
@@ -3059,6 +3096,7 @@ fn Core::on_chat_chunk(self : Core, c : ChatState, id : Int, bytes : Bytes) -> U
             (match (prev.active, c.presentation.active) {
               (Some(a), Some(b)) =>
                 a.draft_id == b.draft_id && a.response_key == b.response_key &&
+                a.ui_json == b.ui_json &&
                 a.status is comma_protocol::DraftStatus::Streaming && b.status is comma_protocol::DraftStatus::Streaming
               _ => false
             })
@@ -3101,6 +3139,7 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
           source_message_ids: ev.source_message_ids,
           text: ev.text.unwrap_or(""),
           thread_root_message_id: ev.thread_root_message_id,
+          ui_json: ev.ui_json,
         })
         c.presentation = red.presentation
         self.rt_observe_draft(c)
@@ -3355,7 +3394,7 @@ fn Core::apply_live_message_event(self : Core, c : ChatState, ev : comma_protoco
     if is_reply && fold_replies { note_folded_seen(c, m.message_id) }
     match self.notice_of(c, m, incoming_summary=ev.thread_summary) { Some(n) => self.push_chat_notices([n]); None => () }
   }
-  self.rt_observe_message(c, m, ev.thread_summary); self.ver_chats = self.ver_chats + 1
+  self.rt_observe_message(c, m, ev.thread_summary, from_live_stream=true); self.ver_chats = self.ver_chats + 1
   self.resume_held_after_probe()
 }
 

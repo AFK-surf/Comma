@@ -55,16 +55,22 @@ defmodule Comma.Billing.RouterModels do
 
   def normalize_models(models) when is_list(models) and length(models) <= @limit do
     if Enum.all?(models, fn
+         %{"catalog_id" => id} -> match?({:ok, _}, SalixAgent.Models.get(id))
          %{"provider" => provider, "sku" => sku} -> bounded?(provider) and bounded?(sku)
          _ -> false
        end) do
       normalized =
-        Enum.map(models, fn model ->
-          {provider, sku} = BillingCore.LLMMetering.model_key(model["provider"], model["sku"])
-          %{"provider" => provider, "sku" => sku}
+        Enum.map(models, fn
+          %{"catalog_id" => id} ->
+            %{"catalog_id" => id}
+
+          %{"provider" => provider, "sku" => sku} ->
+            {provider, sku} = BillingCore.LLMMetering.model_key(provider, sku)
+            %{"provider" => provider, "sku" => sku}
         end)
 
-      {:ok, normalized |> Enum.uniq() |> Enum.sort_by(&{&1["provider"], &1["sku"]})}
+      {:ok,
+       normalized |> Enum.uniq() |> Enum.sort_by(&{&1["catalog_id"], &1["provider"], &1["sku"]})}
     else
       {:error, :invalid_billing_policy}
     end
@@ -87,7 +93,7 @@ defmodule Comma.Billing.RouterModels do
                workspace.salix_tenant_id == fact[:tenant_id] and
                workspace.billing_owner_id == fact[:billing_account_id] and
                not metered_im_guest_workspace?(workspace) do
-            listed?(fact.provider, fact.sku)
+            listed?(fact[:catalog_id], fact.provider, fact.sku)
           else
             {:ok, false}
           end
@@ -110,13 +116,13 @@ defmodule Comma.Billing.RouterModels do
       with {:ok, %{models: [_ | _] = models}} <- get(),
            {:ok, config} when is_map(config) <-
              SalixAgent.AgentModel.resolve_llm_for_agent(agent_id) do
-        {provider, sku} =
-          BillingCore.LLMMetering.model_key(
-            SalixAgent.LLMProvider.provider(config),
-            config["model"]
-          )
-
-        {:ok, Enum.member?(models, %{"provider" => provider, "sku" => sku})}
+        {:ok,
+         matches?(
+           models,
+           config["catalog_model"],
+           SalixAgent.LLMProvider.provider(config),
+           config["model"]
+         )}
       else
         {:ok, %{models: []}} -> {:ok, false}
         {:ok, nil} -> {:ok, false}
@@ -128,12 +134,27 @@ defmodule Comma.Billing.RouterModels do
     end
   end
 
-  defp listed?(provider, sku) do
-    {provider, sku} = BillingCore.LLMMetering.model_key(provider, sku)
+  defp listed?(catalog_id, provider, sku) do
+    with {:ok, policy} <- get(), do: {:ok, matches?(policy.models, catalog_id, provider, sku)}
+  end
 
-    with {:ok, policy} <- get() do
-      {:ok, Enum.member?(policy.models, %{"provider" => provider, "sku" => sku})}
-    end
+  defp matches?(models, catalog_id, provider, sku) do
+    {provider, sku} = BillingCore.LLMMetering.model_key(provider, sku)
+    catalog_id = catalog_id || Comma.Billing.HostedModels.catalog_model(provider, sku)
+
+    Enum.any?(models, fn
+      %{"catalog_id" => id} ->
+        id == catalog_id
+
+      %{"provider" => ^provider, "sku" => ^sku} ->
+        true
+
+      %{"provider" => previous_provider, "sku" => previous_sku} when is_binary(catalog_id) ->
+        Comma.Billing.HostedModels.catalog_model(previous_provider, previous_sku) == catalog_id
+
+      _ ->
+        false
+    end)
   end
 
   defp metered_im_guest_workspace?(%Workspace{kind: "guest", id: workspace_id}),

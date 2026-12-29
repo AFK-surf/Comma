@@ -516,3 +516,36 @@ test "share_image: concurrent Save and Copy cancelled by reset_share_image witho
   reset_chat_dialogs()
   t.dispose()
 }
+
+test "share_image: export keeps exact 3x resolution (1320x1680) on compact viewport" {
+  let (m, _fx, t) = task_with([agent_msg("m-sh-compact", "Compact viewport export test.")])
+  let h = hostapi::host()
+  let prev_save = h.save_file
+  h.save_file = fn(_name : String, _data : Bytes) -> Bool { true }
+  let next_read_req = [2100]
+  hostapi::reset_layer_read_hook()
+  hostapi::set_layer_read_async_hooks(
+    fn(_lid : Int) -> Int {
+      next_read_req[0] = next_read_req[0] + 1
+      next_read_req[0]
+    },
+    fn(_req_id : Int, out : FixedArray[Byte], max_len : Int) -> Int {
+      sh_async_test_fill_rgba(out, max_len)
+    },
+    fn(_req_id : Int) -> Unit { () },
+  )
+
+  t.resize(400.0, 500.0)
+  sh_async_test_open(m, t)
+  t.click(view::Role::Button, label=msg("chat_share_image_save"))
+  t.frame(ms=16.0)
+  let snap = match sh_pending_save_snap.v { Some(s) => s; None => abort("expected pending save snap") }
+  let (pw, ph) = snap.phys_size()
+  debug_assert(pw == 1320 && ph == 1680, "export must stay exact 3x (1320x1680) on compact viewport: (\{pw}, \{ph})")
+
+  reset_share_image()
+  hostapi::reset_layer_read_hook()
+  h.save_file = prev_save
+  reset_chat_dialogs()
+  t.dispose()
+}

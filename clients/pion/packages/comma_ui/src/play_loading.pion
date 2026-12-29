@@ -1,0 +1,253 @@
+// The play triangle that opens into the loading ring, as one shape (chat-panel/playLoadingGlyph.ts, the same numbers in
+// both clients' tests): the triangle's outline rounds into a circle while a hole opens in its middle, and the ring that
+// is left is cut and draws back, leaving its three dots behind. Backwards, the ring closes into the triangle.
+//
+// A pure function of how far it is and of the ring's turn, so it goes back from anywhere without a jump. The triangle
+// never turns, only the cut does. Its outline is cut again only while it opens or closes: the ring at rest is turned
+// as a whole by the clock (`ui::cycle_spin`), from the phase the opening one drew its cut at.
+
+import "dmath"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// How long the triangle takes to open into the ring, or the ring to close.
+pub let play_loading_ms : Double = 360.0
+
+///|
+/// One turn of the ring.
+let loading_turn_ms : Double = 1000.0
+
+let play_loading_turn : Double = 6.283185307179586
+
+// (directions an outline is told in, clockwise from the top)
+let play_loading_steps : Int = 120
+
+let play_loading_middle : Double = 12.0
+
+// (the `playFilled` glyph to 0.06 of its 24 units: what a string around three circles (x, y, r) encloses, told from
+// `play_triangle_x`)
+let play_triangle_x : Double = 9.0
+
+let play_triangle_corners : Array[(Double, Double, Double)] = [(6.441, 5.642, 3.408), (17.4, 12.0, 3.627), (6.441, 18.358, 3.408)]
+
+// (the `progressRingOutlined` glyph: its line at the width icons have on the screen (1.5 of 20 pixels), and its dots)
+let loading_ring_radius : Double = 9.49
+
+let loading_ring_half : Double = 0.9
+
+let loading_ring_cut : Double = play_loading_turn / 3.0
+
+let loading_dot_radius : Double = 1.128
+
+let loading_dots_at : Double = 9.37
+
+let loading_dots : Array[Double] = [9.0 / 12.0, 10.0 / 12.0, 11.0 / 12.0]
+
+let play_triangle_reach : signals::Ref[Array[Double]] = signals::ref_new([])
+
+// (how far the triangle reaches from its middle in each direction)
+fn play_triangle() -> Array[Double] {
+  if play_triangle_reach.v.is_empty() {
+    let out : Array[Double] = []
+    for step in 0..<play_loading_steps {
+      let angle = step.to_double() / play_loading_steps.to_double() * play_loading_turn
+      let mut reach = 1.0e9
+      // (the nearest of the lines that touch it, one for each side they can touch it from)
+      for side in -88..<89 {
+        let normal = angle + side.to_double() / 360.0 * play_loading_turn
+        let mut away = -1.0e9
+        for c in play_triangle_corners {
+          let (x, y, r) = c
+          away = away.max((x - play_triangle_x) * dmath::sin(normal) - (y - play_loading_middle) * dmath::cos(normal) + r)
+        }
+        reach = reach.min(away / dmath::cos(normal - angle))
+      }
+      out.push(reach)
+    }
+    play_triangle_reach.v = out
+  }
+  play_triangle_reach.v
+}
+
+///|
+/// The shape's outlines in a box `24 k` square, filled by the nonzero rule. `open`: 0 the triangle, 1 the ring. `turn`:
+/// how far round the ring is, in turns.
+fn play_loading_outlines(open : Double, turn : Double, k : Double) -> Array[(Array[Double], Bool)] {
+  let steps = play_loading_steps.to_double()
+  let ease = fn(from : Double, to : Double, at : Double) -> Double {
+    let part = clamp01((at - from) / (to - from))
+    part * part * (3.0 - 2.0 * part)
+  }
+  let between = fn(from : Double, to : Double, part : Double) -> Double { from + (to - from) * part }
+  let round = ease(0.0, 0.7, open)
+  let hole = ease(0.06, 0.7, open)
+  let cut = ease(0.42, 1.0, open) * loading_ring_cut
+  let reach = play_triangle()
+  let center = between(play_triangle_x, play_loading_middle, round)
+  let start = turn * play_loading_turn
+  let outer = fn(angle : Double) -> Double {
+    let turns = angle / play_loading_turn
+    let at = (turns - turns.floor()) * steps
+    let step = at.floor().to_int()
+    let near = between(reach[step % play_loading_steps], reach[(step + 1) % play_loading_steps], at - at.floor())
+    between(near, loading_ring_radius + loading_ring_half, round)
+  }
+  let inner = fn(angle : Double) -> Double { hole * (outer(angle) - 2.0 * loading_ring_half) }
+  let out : Array[(Array[Double], Bool)] = []
+  let put = fn(line : Array[Double], angle : Double, radius : Double) {
+    line.push((center + dmath::sin(angle) * radius) * k)
+    line.push((play_loading_middle - dmath::cos(angle) * radius) * k)
+  }
+  if cut <= 0.0 {
+    let line : Array[Double] = []
+    for i in 0..<play_loading_steps {
+      let angle = i.to_double() / steps * play_loading_turn
+      put(line, angle, outer(angle))
+    }
+    out.push((line, true))
+    // (the other way round, so that it is a hole)
+    if hole > 0.0 {
+      let back : Array[Double] = []
+      for i in 0..<play_loading_steps {
+        let angle = -i.to_double() / steps * play_loading_turn
+        put(back, angle, inner(angle))
+      }
+      out.push((back, true))
+    }
+    return out
+  }
+  let end = start + play_loading_turn - cut
+  let line : Array[Double] = []
+  // (a round end, flatter while the cut is too narrow for two whole ones)
+  let round_end = fn(angle : Double, way : Double) {
+    let middle = (outer(angle) + inner(angle)) / 2.0
+    let half = (outer(angle) - inner(angle)) / 2.0
+    let long = half.min(cut * middle / 2.0)
+    for i in 1..<12 {
+      let part = i.to_double() / 24.0 * play_loading_turn
+      put(line, angle + way * long * dmath::sin(part) / middle, middle + way * half * dmath::cos(part))
+    }
+  }
+  for i in 0..<play_loading_steps + 1 {
+    let angle = between(start, end, i.to_double() / steps)
+    put(line, angle, outer(angle))
+  }
+  round_end(end, 1.0)
+  for i in 0..<play_loading_steps + 1 {
+    let angle = between(end, start, i.to_double() / steps)
+    put(line, angle, inner(angle))
+  }
+  round_end(start, -1.0)
+  out.push((line, true))
+  // (each dot comes out of the line as its end passes)
+  for dot in loading_dots {
+    let radius = loading_dot_radius * ease(play_loading_turn - cut, play_loading_turn - cut + play_loading_turn / 12.0, dot * play_loading_turn)
+    if radius <= 0.0 {
+      continue
+    }
+    let angle = start + dot * play_loading_turn
+    let x = center + dmath::sin(angle) * loading_dots_at
+    let y = play_loading_middle - dmath::cos(angle) * loading_dots_at
+    let ring : Array[Double] = []
+    for i in 0..<24 {
+      let a = i.to_double() / 24.0 * play_loading_turn
+      ring.push((x + dmath::sin(a) * radius) * k)
+      ring.push((y - dmath::cos(a) * radius) * k)
+    }
+    out.push((ring, true))
+  }
+  out
+}
+
+///|
+/// Play in `parent` while the `glyph` is Play, the turning ring while it is Loading, one opening into the other from
+/// where it is; `side` across, in `ink`. One that takes another's place turns on where that was. While Pause stands in
+/// its place it holds as it was, turning no more, and is at once what it should be when it comes back. With motion
+/// reduced one stands for the other at once, and the ring is still.
+fn play_loading_node(parent : view::View, glyph : () -> PlayGlyph, side : Double, ink : () -> Int64) -> view::View {
+  parent.box(fn(n : view::View) -> Unit {
+    let was = signals::ref_new(signals::untracked(glyph))
+    let at_first = was.v == PlayGlyph::Loading
+    let open = motion::Eased::new(if at_first { 1.0 } else { 0.0 })
+    // (whether it is the whole ring: the clock turns that one)
+    let rests = signals::signal(at_first)
+    let cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    // (the way it goes now and when that ends: how open it is tells the moment, and so the ring's turn)
+    let goes = signals::ref_new((at_first, 0.0))
+    n.reacts(glyph, fn(now : PlayGlyph) {
+      let covered = was.v == PlayGlyph::Pause
+      was.v = now
+      (cancel.v)()
+      cancel.v = fn() { () }
+      if now == PlayGlyph::Pause {
+        if rests.untracked() {
+          goes.v = (true, n.cause_at())
+          rests.set(false)
+        }
+        return
+      }
+      let on = now == PlayGlyph::Loading
+      if !on && !goes.v.0 {
+        return
+      }
+      // (turned round on its way it goes back as far as it came, so the ring turns on without a jump)
+      let left = (open.end() - n.cause_at()).max(0.0).min(play_loading_ms)
+      let ms = if covered || ui::reduced_motion() { 1.0 } else if left > 0.0 { play_loading_ms - left } else { play_loading_ms }
+      open.go_by(n, if on { 1.0 } else { 0.0 }, motion::tween_to(duration=ms.max(1.0), ease=motion::linear))
+      goes.v = (on, open.end())
+      if on {
+        cancel.v = n.at_moment(open.end(), fn() { rests.set(true) })
+      } else {
+        rests.set(false)
+      }
+    }, at_start=false)
+    n.reacts(fn() { rests.get() }, fn(on : Bool) {
+      if on { ui::cycle_spin(n, loading_turn_ms, in_box=true) } else { ui::cycle_look_clear(n) }
+    })
+    let _ = n
+    .width(view::Live::Is(Some(side)))
+    .height(view::Live::Is(Some(side)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .tint(view::Live::By(ink))
+    .shapes(view::Live::By(fn() {
+      let whole = rests.get()
+      let at = if whole { 1.0 } else { open.shown(n) }
+      let (opens, end) = goes.v
+      let turn = if whole { 0.0 } else { (end - (if opens { 1.0 - at } else { at }) * play_loading_ms) / loading_turn_ms }
+      [paint::shape_of(play_loading_outlines(at, turn, side / 24.0), fill=0xFFFFFFFFL)]
+    }))
+  })
+}
+
+///|
+#derive(Eq)
+enum PlayGlyph {
+  Play
+  Pause
+  Loading
+}
+
+// (a player's glyph (PlayPauseIcon.tsx), `side` across, in `ink`: Play and the ring are one, and it and Pause swap
+// (`.t-icon-swap`))
+fn play_glyph_node(parent : view::View, glyph : () -> PlayGlyph, side : Double, ink : () -> Int64) -> view::View {
+  parent.box(fn(n : view::View) -> Unit {
+    let _ = n.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    let paused = eased_by(n, fn() { glyph() == PlayGlyph::Pause }, comma_tokens::ms_icon_swap, comma_tokens::ease_icon_swap)
+    let layer = fn(share : (view::View) -> Double, draw : (view::View) -> view::View) {
+      let _ = n.box(fn(v : view::View) -> Unit {
+        let _ = v.over(view::Live::Is(true))
+        .alpha(view::Live::By(fn() { share(v) }))
+        .blur(view::Live::By(fn() { (1.0 - share(v)) * comma_tokens::css_icon_swap_blur }))
+        .scale(view::Live::By(fn() { comma_tokens::css_icon_swap_start_scale + (1.0 - comma_tokens::css_icon_swap_start_scale) * share(v) }))
+        let _ = draw(v)
+      })
+    }
+    layer(fn(v : view::View) { 1.0 - paused.shown(v) }, fn(v : view::View) { play_loading_node(v, glyph, side, ink) })
+    layer(fn(v : view::View) { paused.shown(v) }, fn(v : view::View) { icon_node(v, comma_icons::filled_pause, side, ink) })
+  })
+}

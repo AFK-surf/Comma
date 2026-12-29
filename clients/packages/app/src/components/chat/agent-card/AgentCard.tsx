@@ -21,6 +21,162 @@ export type AgentCardMorph = {
   receiptRef: (node: HTMLElement | null) => void;
 };
 
+/** Shared Question / AgentCard exit & continuous height-fold motion parameters. */
+export const AGENT_CARD_EXIT_MS = 130;
+export const AGENT_CARD_FOLD_MS = 240;
+export const AGENT_CARD_EXIT_EASING = "cubic-bezier(0.4, 0, 1, 1)";
+export const AGENT_CARD_FOLD_EASING = "cubic-bezier(0.32, 0.72, 0, 1)";
+export const AGENT_CARD_EXIT_SCALE = 0.985;
+
+/**
+ * Runs the Question / AgentCard exit fold on a surface container (`outer`) and its content (`inner`):
+ * folds `outer` height & bottom margin continuously to 0 over `AGENT_CARD_FOLD_MS` (`ease-drawer`)
+ * while fading `inner` out and scaling to `AGENT_CARD_EXIT_SCALE` over `AGENT_CARD_EXIT_MS` (`sharp-in`).
+ * Returns a cancel function so re-opening mid-exit interrupts cleanly.
+ */
+export interface AgentSurfaceSnapshot {
+  height: number;
+  marginBottom: string;
+  opacity: number;
+  transform: string;
+}
+
+export function readAgentSurfaceSnapshot(
+  outer: HTMLElement,
+  inner?: HTMLElement | null
+): AgentSurfaceSnapshot {
+  const target = inner ?? outer;
+  const outerStyle = getComputedStyle(outer);
+  const targetStyle = getComputedStyle(target);
+  const parsedOpacity = Number.parseFloat(targetStyle.opacity);
+  return {
+    height: outer.getBoundingClientRect().height,
+    marginBottom: outerStyle.marginBottom,
+    opacity: Number.isFinite(parsedOpacity) ? parsedOpacity : 1,
+    transform: targetStyle.transform || "none",
+  };
+}
+
+export function animateAgentSurfaceExit(
+  outer: HTMLElement,
+  inner?: HTMLElement | null,
+  from?: AgentSurfaceSnapshot
+): () => void {
+  if (typeof outer.animate !== "function") {
+    return () => {};
+  }
+  const height = from ? from.height : outer.getBoundingClientRect().height;
+  const marginBottom = from ? from.marginBottom : getComputedStyle(outer).marginBottom;
+  const fromOpacity = from ? from.opacity : 1;
+  const fromTransform = from ? from.transform : "scale(1)";
+  outer.style.overflow = "hidden";
+  const foldAnim = outer.animate(
+    [
+      { height: `${height}px`, marginBottom },
+      { height: "0px", marginBottom: "0px" },
+    ],
+    {
+      duration: AGENT_CARD_FOLD_MS,
+      easing: AGENT_CARD_FOLD_EASING,
+      fill: "forwards",
+    }
+  );
+  const target = inner ?? outer;
+  const fadeAnim = target.animate(
+    [
+      { opacity: fromOpacity, transform: fromTransform },
+      { opacity: 0, transform: `scale(${AGENT_CARD_EXIT_SCALE})` },
+    ],
+    {
+      duration: AGENT_CARD_EXIT_MS,
+      easing: AGENT_CARD_EXIT_EASING,
+      fill: "forwards",
+    }
+  );
+  return () => {
+    foldAnim.cancel();
+    fadeAnim.cancel();
+    outer.style.removeProperty("overflow");
+  };
+}
+
+export function animateAgentSurfaceReopen(
+  outer: HTMLElement,
+  inner: HTMLElement | null,
+  from: AgentSurfaceSnapshot,
+  onFinish?: () => void
+): () => void {
+  if (typeof outer.animate !== "function") {
+    return () => {};
+  }
+  const targetHeight = outer.getBoundingClientRect().height;
+  const targetMarginBottom = getComputedStyle(outer).marginBottom;
+  const needFold =
+    targetHeight > 0 &&
+    (Math.abs(targetHeight - from.height) >= 0.5 ||
+      from.marginBottom !== targetMarginBottom);
+  const needFade =
+    from.opacity < 0.99 || (from.transform !== "none" && from.transform !== "");
+  if (!needFold && !needFade) {
+    onFinish?.();
+    return () => {};
+  }
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    outer.style.removeProperty("overflow");
+    onFinish?.();
+  };
+
+  let remaining = (needFold ? 1 : 0) + (needFade ? 1 : 0);
+  const handleFinish = () => {
+    remaining -= 1;
+    if (remaining <= 0) cleanup();
+  };
+
+  let foldAnim: Animation | undefined;
+  if (needFold) {
+    outer.style.overflow = "hidden";
+    foldAnim = outer.animate(
+      [
+        { height: `${from.height}px`, marginBottom: from.marginBottom },
+        { height: `${targetHeight}px`, marginBottom: targetMarginBottom },
+      ],
+      {
+        duration: AGENT_CARD_FOLD_MS,
+        easing: AGENT_CARD_FOLD_EASING,
+        fill: "none",
+      }
+    );
+    foldAnim.addEventListener("finish", handleFinish, { once: true });
+  }
+
+  let fadeAnim: Animation | undefined;
+  if (needFade) {
+    const target = inner ?? outer;
+    fadeAnim = target.animate(
+      [
+        { opacity: from.opacity, transform: from.transform },
+        { opacity: 1, transform: "scale(1)" },
+      ],
+      {
+        duration: AGENT_CARD_FOLD_MS,
+        easing: AGENT_CARD_FOLD_EASING,
+        fill: "none",
+      }
+    );
+    fadeAnim.addEventListener("finish", handleFinish, { once: true });
+  }
+
+  return () => {
+    foldAnim?.cancel();
+    fadeAnim?.cancel();
+    cleanup();
+  };
+}
+
 const AgentCardMorphContext = createContext<AgentCardMorph | undefined>(undefined);
 
 function captureCardGhost(source: HTMLElement): HTMLDivElement {
@@ -127,9 +283,13 @@ export function useAgentCardMorph(): AgentCardMorph {
       ghost.animate(
         [
           { opacity: 1, transform: "scale(1)" },
-          { opacity: 0, transform: "scale(0.985)" },
+          { opacity: 0, transform: `scale(${AGENT_CARD_EXIT_SCALE})` },
         ],
-        { duration: 130, easing: "cubic-bezier(0.4, 0, 1, 1)", fill: "forwards" }
+        {
+          duration: AGENT_CARD_EXIT_MS,
+          easing: AGENT_CARD_EXIT_EASING,
+          fill: "forwards",
+        }
       );
     }
 
@@ -146,7 +306,7 @@ export function useAgentCardMorph(): AgentCardMorph {
           backgroundColor: "var(--color-bg-secondary)",
         },
       ],
-      { duration: 240, easing: "cubic-bezier(0.32, 0.72, 0, 1)" }
+      { duration: AGENT_CARD_FOLD_MS, easing: AGENT_CARD_FOLD_EASING }
     );
     const cleanup = () => {
       ghost?.remove();

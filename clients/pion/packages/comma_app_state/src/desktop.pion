@@ -424,6 +424,11 @@ pub enum UpdateView {
   Downloading(String, Int)
   ReadyOnRestart(String)
   UpdateFailed(String)
+  UpdateNetworkError
+  UpdateStorageError
+  UpdateBusy
+  UpdateNeedsRestart
+  Untrusted
 }
 
 ///|

@@ -8,6 +8,17 @@ defmodule BillingCore.Entitlements.Policy do
   (docs/billing-models.md#hosted-model-allowance). An unrestricted grant, such
   as a signup grant, makes the merged `llm_models` unrestricted, so a model
   limit written here would not hold.
+
+  `usage_credits.credit_multipliers` prices usage that a grant pays for:
+  `"<resource_kind>:<catalog model or sku>"` maps to the credits that the grant
+  spends for each credit of list price. Keys match exactly, and
+  `"<resource_kind>:*"` prices the rest of that kind; no other wildcard is
+  accepted. A value is a decimal string whose reciprocal also has a finite
+  decimal form, such as `"0.125"`, so that the ledger stores every amount
+  exactly. `"0.3"` and `"3"` are refused.
+
+  `usage_credits.external_api` is `true` only on a grant that may pay for usage
+  on the `external_api` channel. An absent key means `false`.
   """
 
   @default %{
@@ -17,6 +28,12 @@ defmodule BillingCore.Entitlements.Policy do
     "vm_concurrency" => %{"mode" => "unrestricted", "limit" => nil},
     "storage_hard_cap" => %{"mode" => "unrestricted", "bytes" => nil}
   }
+
+  @external_api_channel "external_api"
+
+  @max_multiplier_bytes 64
+  @max_multiplier_coefficient 1_000_000_000
+  @max_multiplier_exponent 12
 
   @spec default() :: map()
   def default, do: @default
@@ -81,15 +98,51 @@ defmodule BillingCore.Entitlements.Policy do
   def usage_mode(:unlimited_metered), do: :unlimited_metered
   def usage_mode(_value), do: :metered
 
-  @doc "Whether a grant with this policy can pay for the resource kind. No list means every kind."
-  @spec pays_for?(map() | nil, atom() | String.t() | nil) :: boolean()
-  def pays_for?(policy, resource_kind) do
-    usage_credits = (policy || %{})["usage_credits"] || (policy || %{})[:usage_credits] || %{}
+  @doc "Whether usage on this channel is an external API call."
+  @spec external_api?(atom() | String.t() | nil) :: boolean()
+  def external_api?(channel), do: channel in [@external_api_channel, :external_api]
 
-    case usage_credits["resource_kinds"] || usage_credits[:resource_kinds] do
-      nil -> true
-      kinds -> to_string(resource_kind) in kinds
+  @doc """
+  The credits that a grant with this policy spends for each credit of list
+  price. The catalog model decides before the sku, so that a call served by
+  another provider keeps its multiplier, and `"<resource_kind>:*"` decides last.
+  Usage without an entry costs 1.
+
+  With `channel: "external_api"` the `"<resource_kind>:*"` entry does not apply:
+  only an exact entry discounts an external API call.
+  """
+  @spec credit_multiplier(
+          map() | nil,
+          atom() | String.t() | nil,
+          String.t() | nil,
+          String.t() | nil,
+          keyword()
+        ) :: Decimal.t()
+  def credit_multiplier(policy, resource_kind, sku, catalog_model \\ nil, opts \\ []) do
+    with %{} = policy <- policy,
+         %{} = usage_credits <- policy["usage_credits"] || policy[:usage_credits],
+         %{} = multipliers <-
+           usage_credits["credit_multipliers"] || usage_credits[:credit_multipliers],
+         value when is_binary(value) <-
+           multiplier_entry(multipliers, resource_kind, catalog_model) ||
+             multiplier_entry(multipliers, resource_kind, sku) ||
+             kind_multiplier_entry(multipliers, resource_kind, opts[:channel]),
+         {:ok, multiplier} <- parse_multiplier(value) do
+      multiplier
+    else
+      _ -> Decimal.new(1)
     end
+  end
+
+  # A model named "*" must not reach the entry for the whole kind.
+  defp multiplier_entry(_multipliers, _resource_kind, target) when target in [nil, "", "*"],
+    do: nil
+
+  defp multiplier_entry(multipliers, resource_kind, target),
+    do: multipliers["#{resource_kind}:#{target}"]
+
+  defp kind_multiplier_entry(multipliers, resource_kind, channel) do
+    unless external_api?(channel), do: multipliers["#{resource_kind}:*"]
   end
 
   defp merge_llm_models([]), do: @default["llm_models"]
@@ -152,9 +205,16 @@ defmodule BillingCore.Entitlements.Policy do
     mode = to_string(attrs["mode"] || attrs[:mode] || "metered")
 
     case mode do
-      "metered" -> with_resource_kinds(%{"mode" => "metered"}, attrs)
-      "unlimited_metered" -> {:ok, %{"mode" => "unlimited_metered"}}
-      _ -> {:error, {:invalid_usage_credits, attrs}}
+      "metered" ->
+        with {:ok, usage_credits} <- with_resource_kinds(%{"mode" => "metered"}, attrs),
+             {:ok, usage_credits} <- with_credit_multipliers(usage_credits, attrs),
+             do: with_external_api(usage_credits, attrs)
+
+      "unlimited_metered" ->
+        with_external_api(%{"mode" => "unlimited_metered"}, attrs)
+
+      _ ->
+        {:error, {:invalid_usage_credits, attrs}}
     end
   end
 
@@ -174,6 +234,75 @@ defmodule BillingCore.Entitlements.Policy do
         {:error, {:invalid_usage_credits, attrs}}
     end
   end
+
+  defp with_credit_multipliers(usage_credits, attrs) do
+    # Only an absent key means no multipliers: `false` or null is a mistake.
+    case fetch_configured(attrs, "credit_multipliers", :credit_multipliers) do
+      :error ->
+        {:ok, usage_credits}
+
+      {:ok, %{} = multipliers} when map_size(multipliers) > 0 ->
+        entries = for {key, value} <- multipliers, do: {key, parse_multiplier(value)}
+
+        if Enum.all?(entries, fn {key, parsed} -> multiplier_key?(key) and parsed != :error end) do
+          normalized =
+            Map.new(entries, fn {key, {:ok, multiplier}} ->
+              {key, Decimal.to_string(multiplier)}
+            end)
+
+          {:ok, Map.put(usage_credits, "credit_multipliers", normalized)}
+        else
+          {:error, {:invalid_credit_multipliers, attrs}}
+        end
+
+      _ ->
+        {:error, {:invalid_credit_multipliers, attrs}}
+    end
+  end
+
+  # An absent key stays absent, so older snapshots keep their shape.
+  defp with_external_api(usage_credits, attrs) do
+    case fetch_configured(attrs, "external_api", :external_api) do
+      :error -> {:ok, usage_credits}
+      {:ok, value} when is_boolean(value) -> {:ok, Map.put(usage_credits, "external_api", value)}
+      _ -> {:error, {:invalid_usage_credits, attrs}}
+    end
+  end
+
+  defp fetch_configured(attrs, key, atom_key) do
+    with :error <- Map.fetch(attrs, key), do: Map.fetch(attrs, atom_key)
+  end
+
+  # `*` is accepted only as the whole target: `"llm:*"`, never `"llm:gpt-*"`.
+  defp multiplier_key?(key),
+    do: is_binary(key) and String.valid?(key) and key =~ ~r/\A[^\s:*]+:(?:\*|[^\s*]+)\z/u
+
+  # A multiplier in lowest terms. Its reciprocal is finite only when the
+  # coefficient has no prime factor besides 2 and 5.
+  defp parse_multiplier(value)
+       when is_binary(value) and byte_size(value) <= @max_multiplier_bytes do
+    with {%Decimal{sign: 1, coef: coefficient, exp: exponent}, ""}
+         when is_integer(coefficient) and coefficient > 0 <- Decimal.parse(value),
+         {coefficient, tens} = divide_out(coefficient, 10),
+         exponent = exponent + tens,
+         true <- coefficient <= @max_multiplier_coefficient,
+         true <- abs(exponent) <= @max_multiplier_exponent,
+         {without_twos, _} = divide_out(coefficient, 2),
+         {1, _} <- divide_out(without_twos, 5) do
+      {:ok, Decimal.new(1, coefficient, exponent)}
+    else
+      _ -> :error
+    end
+  end
+
+  defp parse_multiplier(_value), do: :error
+
+  defp divide_out(value, factor, count \\ 0)
+
+  defp divide_out(value, factor, count) when rem(value, factor) == 0,
+    do: divide_out(div(value, factor), factor, count + 1)
+
+  defp divide_out(value, _factor, count), do: {value, count}
 
   defp normalize_allowlist(nil), do: {:ok, @default["llm_models"]}
 

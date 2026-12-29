@@ -440,6 +440,22 @@ fn Core::ensure_held_pending(self : Core, c : ChatState, h : HeldSend) -> Unit {
   self.ver_chats = self.ver_chats + 1
 }
 
+///|
+/// Held attachment metadata `(name, upload_key, ready_path)` for an outgoing send `crid`, so the bridge can
+/// render optimistic image previews immediately while uploads or `POST /messages` are in flight.
+pub fn Core::held_attachments(self : Core, crid : String) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  match self.live.held_files.get(crid) {
+    Some(files) => {
+      for f in files {
+        out.push((f.name, f.upload_key, f.ready_path))
+      }
+    }
+    None => ()
+  }
+  out
+}
+
 fn Core::send_after_uploads(self : Core, thread : String, text : String, files : ImmArray[(String, String)]) -> Unit {
   let words = text.trim()
   if words == "" && files.length() == 0 {

@@ -95,6 +95,7 @@ pub struct Bridge {
   mut tasks_core_ver : Int
   mut inbox_core_key : (Int, Int, Int)
   mut scheme_seen : Option[comma_core::Theme]
+  mut space_mode_seen : Option[comma_app_state::SpaceThemeMode]
   mut locale_seen : Option[comma_core::LocalePref]
   mut login_seen : comma_app_state::LoginStage
   mut trouble_seen : comma_app_state::LoginTrouble
@@ -150,6 +151,8 @@ pub struct Bridge {
   // its resolution was last said to be, the words sent before it was known (given back should it fail), and the
   // Retries asked for that were taken.
   mut home_opened : Bool
+  // Home's Spaces and widgets (home_layout_wire.pion).
+  home_link : HomeLink
   mut home_projection : Option[(Int, Int, Int, Bool, comma_i18n::Locale)]
   mut home_deadline : Bool
   mut home_seen : Array[comma_app_state::Message]
@@ -305,6 +308,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     tasks_core_ver: -1,
     inbox_core_key: (-1, -1, -1),
     scheme_seen: None,
+    space_mode_seen: None,
     locale_seen: None,
     login_seen: signals::untracked(fn() { m.login.get() }),
     trouble_seen: comma_app_state::LoginTrouble::NoTrouble,
@@ -341,6 +345,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     location_answers: None,
     captcha_in_view: false,
     home_opened: false,
+    home_link: HomeLink::new(),
     home_projection: None,
     home_deadline: false,
     home_seen: [],
@@ -597,7 +602,13 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       Some(CardRef::AskRef(group, conv, req)) => send(comma_core::CoreCmd::SubmitRequest(group, conv, req, values.to_imm()))
       _ => ()
     }
-    comma_app_state::Effect::SaveUiState(key, kind, text) => send(comma_core::CoreCmd::SaveDynamicUiState(key, kind, text))
+    comma_app_state::Effect::SaveUiState(key, kind, text) => {
+      send(comma_core::CoreCmd::SaveDynamicUiState(key, kind, text))
+      // (what is done in a widget's page is the account's on every device)
+      if kind == "state" && self.model.home_widget(key) is Some(_) {
+        send(comma_core::CoreCmd::HomeLayout(comma_core::HomeLayoutCmd::Records(key, text)))
+      }
+    }
     comma_app_state::Effect::OpenUiLink(url) => if comma_app_state::dynamic_ui_link_ok(url) { (self.ports.open_url)(url) }
     comma_app_state::Effect::RetryUi(id) =>
     match self.card_ref(id) {
@@ -644,6 +655,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::QuickChat(fx) => self.quick_chat_effect(fx)
     comma_app_state::Effect::RouterThreads(fx) => self.rt_effect(fx)
     comma_app_state::Effect::AgentBrowser(fx) => self.agent_browser_fx(fx)
+    comma_app_state::Effect::Spaces(fx) => self.home_layout_effect(fx)
   }
   self.sync()
 }
@@ -824,6 +836,8 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.chat_seen = []
   self.title_seen = ("", "")
   self.home_opened = false
+  self.home_link.forget()
+  self.model_do(comma_app_state::AppAction::Spaces(comma_app_state::SpacesAct::SpacesNone))
   self.home_seen = []
   self.home_unread_seen = 0L
   self.home_latest_seen = ""
@@ -1334,6 +1348,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.locale_from_core()
     self.extra_from_core()
     self.followups_from_core()
+    self.home_layout_from_core()
     self.more_from_core()
     self.wire_from_core()
     self.quick_chat_from_core()
@@ -1346,11 +1361,13 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.scheme_seen = Some(st.theme)
     let scheme = scheme_of(st.theme)
     self.model_do(comma_app_state::AppAction::SetScheme(scheme))
-    // Desktop/Web default theme on first open is fixed Light (P2-347); phone clients and Custom+System follow OS.
-    if st.theme != comma_core::Theme::System || self.ports.core.is_phone() || self.model.theme.untracked() == comma_app_state::ThemeChoice::Custom {
-      apply_settings(st)
-    } else if comma_ui::dark_override() == None {
-      comma_ui::set_dark(Some(false))
+    if !self.model.home_spaces_enabled() {
+      // Desktop/Web default theme on first open is fixed Light (P2-347); phone clients and Custom+System follow OS.
+      if st.theme != comma_core::Theme::System || self.ports.core.is_phone() || self.model.theme.untracked() == comma_app_state::ThemeChoice::Custom {
+        apply_settings(st)
+      } else if comma_ui::dark_override() == None {
+        comma_ui::set_dark(Some(false))
+      }
     }
   }
   self.locale_from_core()
@@ -1548,25 +1565,77 @@ fn push_task_mentions(parts : Array[comma_app_state::Part], segments : Array[com
   }
 }
 
+// Normalize legacy first-line English/Chinese "New widget for ..." prefix into canonical "/new-widget ..."
+// so skill_mention_matches naturally emits Part::CopyBody and renders the inline command pill.
+fn normalize_legacy_new_widget_body(raw : String, has_home_widget_attached : Bool) -> String {
+  let nl = raw.index_of("\n")
+  let first = if nl >= 0 { raw.slice(0, nl).to_string() } else { raw }
+  let tail = if nl >= 0 { raw.slice(nl, raw.length()).to_string() } else { "" }
+  if first.starts_with("New widget for ") || first.starts_with("new widget for ") {
+    let rest = first.slice(15, first.length()).to_string()
+    let colon = rest.index_of(":")
+    if colon > 0 {
+      let after = rest.slice(colon + 1, rest.length()).trim(" ").to_string()
+      return "/new-widget " + after + tail
+    }
+    if has_home_widget_attached {
+      let sp = rest.index_of(" ")
+      if sp > 0 {
+        let after = rest.slice(sp + 1, rest.length()).trim(" ").to_string()
+        if after != "" {
+          return "/new-widget " + after + tail
+        }
+      }
+    }
+  }
+  if first.starts_with("新建小组件，放在「") {
+    let zh_colon = first.index_of("」：")
+    if zh_colon >= 0 {
+      let after = first.slice(zh_colon + 6, first.length()).trim(" ").to_string()
+      return "/new-widget " + after + tail
+    }
+    let asc_colon = first.index_of("」:")
+    if asc_colon >= 0 {
+      let after = first.slice(asc_colon + 4, first.length()).trim(" ").to_string()
+      return "/new-widget " + after + tail
+    }
+  }
+  raw
+}
+
 fn user_parts_of_decoded(decoded : comma_protocol::DecodedUserMessage) -> Array[comma_app_state::Part] {
   let parts : Array[comma_app_state::Part] = []
+  let mut has_home_widget_attached = false
   for q in decoded.quotes {
     parts.push(comma_app_state::Part::Quote(q))
   }
   for t in decoded.texts {
-    parts.push(comma_app_state::Part::AttachedText(t.source, t.text))
+    if t.source == "home_widget" {
+      has_home_widget_attached = true
+      match comma_app_state::parse_home_widget_reply(t.text) {
+        Some((wid, title, kind, subtitle, size)) => parts.push(comma_app_state::Part::WidgetReply(wid, title, kind, subtitle, size))
+        None => ()
+      }
+    } else {
+      parts.push(comma_app_state::Part::AttachedText(t.source, t.text))
+    }
+  }
+  let normalized_raw = if decoded.command is None {
+    normalize_legacy_new_widget_body(decoded.body, has_home_widget_attached)
+  } else {
+    decoded.body
   }
   let body = match decoded.command {
     Some(cmd) => "/" + cmd
-    None => comma_protocol::format_user_mentions(decoded.body)
+    None => comma_protocol::format_user_mentions(normalized_raw)
   }
   let named = body.contains("](comma:task/") && push_task_mentions(parts, comma_protocol::split_user_task_mentions(body))
   if !named && body.trim().to_string() != "" {
     parts.push(comma_app_state::Part::Said(body))
   }
   // (kept too where it names a `/skill`: what the bubble draws as mentions is read out of it, never out of the words)
-  if decoded.command is None && decoded.body.trim().to_string() != "" && (decoded.body != body || named || !comma_protocol::skill_mention_matches(decoded.body).is_empty()) {
-    parts.push(comma_app_state::Part::CopyBody(decoded.body))
+  if decoded.command is None && normalized_raw.trim().to_string() != "" && (normalized_raw != body || named || !comma_protocol::skill_mention_matches(normalized_raw).is_empty()) {
+    parts.push(comma_app_state::Part::CopyBody(normalized_raw))
   }
   parts
 }
@@ -1887,6 +1956,7 @@ fn thread_rows_of(
   collab_task~ : String = "",
 ) -> Array[comma_app_state::Message] {
   let out : Array[comma_app_state::Message] = []
+  let mut draft_from = comma_app_state::ASSISTANT_BRAND_NAME
   let held : Array[comma_protocol::SalixMessage] = []
   for r in rows {
     match r { comma_core::ChatRow::Message(msg) => held.push(msg); _ => () }
@@ -1936,6 +2006,7 @@ fn thread_rows_of(
               Some("delegator") | None => comma_app_state::ASSISTANT_BRAND_NAME
               Some(l) => l
             }
+            draft_from = from
             out.push(comma_app_state::Message::{ id: msg.message_id, from, at_ms: at, parts })
           }
         }
@@ -1949,8 +2020,47 @@ fn thread_rows_of(
       }
       comma_core::ChatRow::Draft(d) => {
         let clean = comma_protocol::strip_comma_protocol_markers(d.text)
+        let parts : Array[comma_app_state::Part] = []
+        match d.ui_json {
+          Some(raw_ui) if raw_ui != "null" => {
+            let push_ui = fn(idx : Int, j : json::Json) {
+              let valid_ui = j.get_str("format") == Some("cir/1") || !(j.get("view") is None)
+              if !valid_ui { return }
+              match json::stringify(j) {
+                Ok(s) => {
+                  let title = j.get_str("title").unwrap_or("")
+                  let summary = j.get_str("summary").unwrap_or("")
+                  parts.push(comma_app_state::Part::Card(comma_app_state::Card::UiWidget(comma_app_state::UiWidget::{
+                    id: "draft-ui:" + d.draft_id + ":" + idx.to_string(),
+                    message_id: "draft:" + d.draft_id,
+                    thread: conv_id,
+                    title,
+                    summary,
+                    content_id: "",
+                    state_key: "",
+                    payload_json: s,
+                    origin_task_id: "",
+                  })))
+                }
+                Err(_) => ()
+              }
+            }
+            match json::parse(raw_ui) {
+              Ok(json::Json::Array(xs)) => {
+                for i, x in xs { push_ui(i, x) }
+              }
+              Ok(obj) if obj is json::Json::Object(_) => push_ui(0, obj)
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+        // Keep Markdown as the trailing part so `tail_markdown_stream_delta` never tears down the row on token deltas.
         if clean != "" {
-          out.push(comma_app_state::Message::{ id: "draft:" + d.draft_id, from: "Comma", at_ms: 0L, parts: [comma_app_state::Part::Markdown(clean)] })
+          parts.push(comma_app_state::Part::Markdown(clean))
+        }
+        if parts.length() > 0 {
+          out.push(comma_app_state::Message::{ id: "draft:" + d.draft_id, from: draft_from, at_ms: 0L, parts })
         }
       }
     }
@@ -2026,6 +2136,10 @@ pub fn normalized_reply_fields(msg : comma_protocol::SalixMessage, hidden : Map[
 pub fn chat_senders_of(rows : Array[comma_core::ChatRow], me : String, task : Bool) -> Array[comma_app_state::ChatSender] {
   let out : Array[comma_app_state::ChatSender] = []
   let hidden = hidden_watch_replies(rows)
+  let default_assistant_role = if !task { "router" } else { "worker" }
+  let mut draft_actor = ""
+  let mut draft_participant = ""
+  let mut draft_name = ""
   for r in rows {
     match r {
       comma_core::ChatRow::Message(msg) => {
@@ -2058,12 +2172,30 @@ pub fn chat_senders_of(rows : Array[comma_core::ChatRow], me : String, task : Bo
           ""
         }
         let participant = msg.raw.get_str("participant_id").unwrap_or("")
+        if role == default_assistant_role {
+          draft_actor = actor
+          draft_participant = participant
+          draft_name = name
+        }
         out.push(comma_app_state::ChatSender::{ message: msg.message_id, role, actor, participant, name, platform, root })
       }
       comma_core::ChatRow::Outgoing(p) => {
         out.push(comma_app_state::ChatSender::{ message: p.client_request_id, role: "self", actor: me, participant: "", name: "", platform: false, root: p.client_request_id })
       }
-      comma_core::ChatRow::Draft(_) => ()
+      comma_core::ChatRow::Draft(d) => {
+        let clean = comma_protocol::strip_comma_protocol_markers(d.text)
+        if clean != "" || d.ui_json is Some(_) {
+          out.push(comma_app_state::ChatSender::{
+            message: "draft:" + d.draft_id,
+            role: default_assistant_role,
+            actor: draft_actor,
+            participant: draft_participant,
+            name: draft_name,
+            platform: false,
+            root: "",
+          })
+        }
+      }
     }
   }
   out
@@ -2244,6 +2376,7 @@ fn Bridge::from_model(self : Bridge) -> Unit {
     self.mini_from_model()
     self.extra_from_model()
     self.followups_from_model(route)
+    self.home_layout_from_model()
   }
   // Theme Studio: its scheme is the person's theme; a custom sample draws the app and keeps its hue.
   let studio = m.studio.get()
@@ -2257,14 +2390,38 @@ fn Bridge::from_model(self : Bridge) -> Unit {
       send(comma_core::CoreCmd::SetHue(studio.hue))
     }
   }
-  // (the theme chosen draws the app: its sample, and once a person chose one on this device (`theme` kept), light or
-  // dark where it says (including Custom+System -> None); initial Default -> Light is pinned once in sync())
-  let (dark, sample) = comma_app::appearance_of(m.theme.get(), studio)
-  if comma_ui::theme_sample() != sample {
-    comma_ui::set_theme(sample)
-  }
-  if m.pref("theme", "") != "" && comma_ui::dark_override() != dark {
-    comma_ui::set_dark(dark)
+  // Desktop and Web Home Spaces drive global appearance from the active Space Theme; mobile apps (iOS/Android)
+  // have no desktop Space Theme picker and keep driving appearance from Settings -> Appearance.
+  if m.home_spaces_enabled() && !self.ports.core.is_mobile() {
+    let mode = m.home_theme(m.spaces_home.active.get()).mode
+    if self.space_mode_seen != Some(mode) {
+      self.space_mode_seen = Some(mode)
+      if comma_ui::theme_sample() != None {
+        comma_ui::set_theme(None)
+      }
+      let dark = match mode {
+        comma_app_state::SpaceThemeMode::ThemeAuto => None
+        comma_app_state::SpaceThemeMode::ThemeLight => Some(false)
+        comma_app_state::SpaceThemeMode::ThemeDark => Some(true)
+      }
+      if comma_ui::dark_override() != dark {
+        comma_ui::set_dark(dark)
+      }
+    }
+  } else {
+    if self.space_mode_seen is Some(_) {
+      self.space_mode_seen = None
+      self.scheme_seen = None
+    }
+    // (the theme chosen draws the app: its sample, and once a person chose one on this device (`theme` kept), light or
+    // dark where it says (including Custom+System -> None); initial Default -> Light is pinned once in sync())
+    let (dark, sample) = comma_app::appearance_of(m.theme.get(), studio)
+    if comma_ui::theme_sample() != sample {
+      comma_ui::set_theme(sample)
+    }
+    if m.pref("theme", "") != "" && comma_ui::dark_override() != dark {
+      comma_ui::set_dark(dark)
+    }
   }
 }
 
@@ -2382,6 +2539,9 @@ fn Bridge::direct_to_model(self : Bridge) -> Unit {
       continue
     }
     if state != was {
+      if state == 2 && self.model.tray_chat_here() && self.ports.core.direct_send_made_nothing(key) {
+        self.model_do(comma_app_state::AppAction::DirectSendMadeNothing(key))
+      }
       self.model_do(comma_app_state::AppAction::DirectSendSaid(key, state, why))
     }
     if state == 0 {

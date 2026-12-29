@@ -246,6 +246,61 @@ defmodule BridgeForTeams.Orgs do
     end
   end
 
+  @schedules_url_query_timeout_ms 1_500
+
+  @doc "The dashboard Schedules URL of a Salix group, for `SalixIM.Ports.Organizations`."
+  @spec schedules_url(String.t()) :: String.t() | nil
+  def schedules_url(group_id) when is_binary(group_id) do
+    with {:ok, root_uri} <-
+           parse_public_root_uri(SystemsRuntime.get_env(:bridge_for_teams_web, :public_base_url)),
+         {slug, project_id}
+         when is_binary(slug) and slug != "" and is_binary(project_id) and project_id != "" <-
+           lookup_group_schedules_route(group_id) do
+      URI.to_string(%URI{
+        root_uri
+        | path: "/orgs/#{URI.encode(slug)}/projects/#{URI.encode(project_id)}/schedules"
+      })
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  catch
+    _, _ -> nil
+  end
+
+  def schedules_url(_group_id), do: nil
+
+  defp lookup_group_schedules_route(group_id) do
+    from(p in Project,
+      join: o in Organization,
+      on: o.id == p.org_id,
+      where: p.salix_group_id == ^group_id,
+      select: {o.slug, p.id},
+      limit: 1
+    )
+    |> Repo.one(timeout: @schedules_url_query_timeout_ms)
+  end
+
+  defp parse_public_root_uri(url) when is_binary(url) do
+    case url |> String.trim() |> URI.parse() do
+      %URI{
+        scheme: scheme,
+        host: host,
+        query: nil,
+        fragment: nil,
+        userinfo: nil
+      } = uri
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        {:ok, %URI{scheme: scheme, host: host, port: uri.port}}
+
+      _ ->
+        :error
+    end
+  end
+
+  defp parse_public_root_uri(_url), do: :error
+
   @doc "Update an organization."
   @spec update_org(Organization.t(), map(), keyword()) ::
           {:ok, Organization.t()} | {:error, Ecto.Changeset.t()}

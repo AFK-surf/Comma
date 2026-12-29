@@ -91,26 +91,17 @@ test "desktop flags: a write without a lease releases both waiting controls" {
   }
 }
 
-test "desktop flags: home_spaces_enabled defaults false, parses safely when absent, and toggles via PUT" {
+test "desktop flags: home_spaces_enabled is GA (on when signed in, cleared on sign-out)" {
   let h = qc_host(); let c = h.core
-  debug_assert(c.desktop_flags_ready() && !c.home_spaces_enabled(), "home_spaces_enabled defaults off")
+  debug_assert(c.desktop_flags_ready() && c.home_spaces_enabled() && c.extra().home_spaces_enabled, "home_spaces_enabled defaults on when signed in")
   let granted = point_list(",\"proactivity_enabled\":true,\"point_to_ask_enabled\":true,\"home_spaces_enabled\":true")
   c.on_workspaces(granted, request=c.fresh_id())
-  debug_assert(c.home_spaces_enabled() && c.extra().home_spaces_enabled, "workspaces grant enables home_spaces")
+  debug_assert(c.home_spaces_enabled() && c.extra().home_spaces_enabled, "home_spaces stays on")
   let cached = comma_protocol::encode(c.kept_json("workspaces").unwrap_or(granted))
-  debug_assert(!cached.contains("home_spaces_enabled"), "home_spaces_enabled is memory only")
-  // Server omitting home_spaces_enabled defaults it to false without breaking other flags.
+  debug_assert(!cached.contains("home_spaces_enabled"), "home_spaces_enabled is not persisted in cache")
+  // Server omitting home_spaces_enabled keeps Home Spaces enabled without breaking other flags.
   c.on_workspaces(point_list(",\"proactivity_enabled\":true,\"point_to_ask_enabled\":true"), request=c.fresh_id())
-  debug_assert(!c.home_spaces_enabled() && c.proactivity_enabled() && c.point_to_ask_enabled(), "absent home_spaces defaults false")
-  // Writing home_spaces_enabled succeeds when returned by server.
-  h.cmd(.SetDesktopFlag("home_spaces_enabled", true))
-  debug_assert(c.desktop_flag_saving("home_spaces_enabled") && pb_body(h, "PUT", flags_path) == "{\"home_spaces_enabled\":true}", "PUT body")
-  debug_assert(h.respond("PUT", flags_path, 200, "{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true,\"home_spaces_enabled\":true}"), "home_spaces PUT")
-  debug_assert(c.home_spaces_enabled() && !c.desktop_flag_saving("home_spaces_enabled"), "home_spaces enabled")
-  // Writing home_spaces_enabled against a server that omits the field fails cleanly and keeps previous value.
-  h.cmd(.SetDesktopFlag("home_spaces_enabled", false))
-  debug_assert(h.respond("PUT", flags_path, 200, flags_both), "missing home_spaces in PUT answer")
-  debug_assert(c.home_spaces_enabled() && c.desktop_flag_failed("home_spaces_enabled"), "missing field fails write cleanly")
+  debug_assert(c.home_spaces_enabled() && c.proactivity_enabled() && c.point_to_ask_enabled(), "home_spaces stays on when omitted")
   // Sign-out clears home_spaces_enabled.
   h.cmd(.SignOut)
   debug_assert(!c.home_spaces_enabled(), "cleared on sign-out")

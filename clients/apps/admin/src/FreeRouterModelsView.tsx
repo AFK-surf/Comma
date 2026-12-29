@@ -21,136 +21,153 @@ import {
 import { messages } from "@comma/i18n";
 
 /** The Free Router models page: edit the list, then save it after review. */
-export function FreeRouterModelsView({ model }: { model: FreeRouterModelsModel }) {
+export function FreeRouterModelsView({
+  model,
+  embedded = false,
+}: {
+  model: FreeRouterModelsModel;
+  embedded?: boolean;
+}) {
   const run = useAdminCommand();
   const state = useAdminState(model.state);
   const busy = useAdminState(model.confirmation.state, confirmationBusy);
   const { error, models, notice, policy, provider, sku } = state;
   const { added, removed } = freeRouterModelChanges(state);
 
+  const content = (
+    <>
+      {error ? (
+        <AdminState
+          message={error}
+          onAction={() => run(model.reload)}
+          title={messages.admin_free_load_failed()}
+          tone="error"
+        />
+      ) : null}
+      {notice ? (
+        <AdminNotice message={notice} onDismiss={() => run(model.dismissNotice)} />
+      ) : null}
+      {!policy && !error ? (
+        <AdminState title={messages.admin_loading_models()} />
+      ) : null}
+      {policy ? (
+        <div className="admin-page-sections">
+          <AdminSection
+            action={<span className="admin-section-note">{models.length} of 100</span>}
+            label={messages.admin_free_list()}
+            title={messages.admin_models()}
+          >
+            {models.length === 0 ? (
+              <AdminRow title={messages.admin_free_none()} />
+            ) : (
+              models.map((entry, index) => {
+                const name = `${entry.provider}/${entry.sku}`;
+                return (
+                  <AdminRow
+                    {...(added.includes(name)
+                      ? { description: messages.admin_added_unsaved() }
+                      : {})}
+                    key={name}
+                    title={<code>{name}</code>}
+                  >
+                    <CloseButton
+                      aria-label={messages.admin_remove_named({ name: entry.sku })}
+                      isDisabled={busy}
+                      onPress={() => run(model.removeModel(index))}
+                      size="lg"
+                    />
+                  </AdminRow>
+                );
+              })
+            )}
+            {removed.length ? (
+              <AdminRow
+                description={messages.admin_removed_unsaved()}
+                title={removed.join(", ")}
+              />
+            ) : null}
+          </AdminSection>
+
+          <AdminSection title={messages.admin_add_model_section()}>
+            <form
+              className="admin-row admin-row-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                run(model.addModel);
+              }}
+            >
+              <InputField
+                className="w-full"
+                hint={messages.admin_provider_hint()}
+                label={messages.admin_provider()}
+                maxLength={200}
+                onChange={(event) =>
+                  run(model.setField("provider", event.target.value))
+                }
+                placeholder="openai"
+                value={provider}
+              />
+              <InputField
+                className="w-full"
+                hint={messages.admin_sku_hint()}
+                label={messages.admin_sku()}
+                maxLength={200}
+                onChange={(event) => run(model.setField("sku", event.target.value))}
+                placeholder="gpt-5.6-luna"
+                value={sku}
+              />
+              <div className="admin-row-end">
+                <Button
+                  hierarchy="secondary-gray"
+                  isDisabled={busy || !canAddFreeRouterModel(state)}
+                  size="medium"
+                  type="submit"
+                >
+                  {messages.admin_add_model()}
+                </Button>
+              </div>
+            </form>
+          </AdminSection>
+        </div>
+      ) : null}
+    </>
+  );
   return (
     <section
       aria-label={messages.admin_section_free_models()}
-      className="admin-workspace admin-settings-page"
+      className={
+        embedded ? "admin-page-sections" : "admin-workspace admin-settings-page"
+      }
     >
-      <AdminPageHeader
-        actions={
-          <Button
-            hierarchy="secondary-gray"
-            isDisabled={busy}
-            onPress={() => run(model.reload)}
-            size="medium"
-          >
-            {messages.admin_reload()}
-          </Button>
-        }
-        description={messages.admin_free_description()}
-        title={messages.admin_section_free_models()}
-      />
-      <ScrollArea
-        className="admin-page-scroll"
-        contentClassName="admin-page-scroll-content"
-        edgeEffect="none"
-        orientation="vertical"
-        scrollbarVisibility="hover"
-      >
-        {error ? (
-          <AdminState
-            message={error}
-            onAction={() => run(model.reload)}
-            title={messages.admin_free_load_failed()}
-            tone="error"
-          />
-        ) : null}
-        {notice ? (
-          <AdminNotice message={notice} onDismiss={() => run(model.dismissNotice)} />
-        ) : null}
-        {!policy && !error ? (
-          <AdminState title={messages.admin_loading_models()} />
-        ) : null}
-        {policy ? (
-          <div className="admin-page-sections">
-            <AdminSection
-              action={
-                <span className="admin-section-note">{models.length} of 100</span>
-              }
-              label={messages.admin_free_list()}
-              title={messages.admin_models()}
-            >
-              {models.length === 0 ? (
-                <AdminRow title={messages.admin_free_none()} />
-              ) : (
-                models.map((entry, index) => {
-                  const name = `${entry.provider}/${entry.sku}`;
-                  return (
-                    <AdminRow
-                      {...(added.includes(name)
-                        ? { description: messages.admin_added_unsaved() }
-                        : {})}
-                      key={name}
-                      title={<code>{name}</code>}
-                    >
-                      <CloseButton
-                        aria-label={messages.admin_remove_named({ name: entry.sku })}
-                        isDisabled={busy}
-                        onPress={() => run(model.removeModel(index))}
-                        size="lg"
-                      />
-                    </AdminRow>
-                  );
-                })
-              )}
-              {removed.length ? (
-                <AdminRow
-                  description={messages.admin_removed_unsaved()}
-                  title={removed.join(", ")}
-                />
-              ) : null}
-            </AdminSection>
-
-            <AdminSection title={messages.admin_add_model_section()}>
-              <form
-                className="admin-row admin-row-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  run(model.addModel);
-                }}
+      {!embedded ? (
+        <>
+          <AdminPageHeader
+            actions={
+              <Button
+                hierarchy="secondary-gray"
+                isDisabled={busy}
+                onPress={() => run(model.reload)}
+                size="medium"
               >
-                <InputField
-                  className="w-full"
-                  hint={messages.admin_provider_hint()}
-                  label={messages.admin_provider()}
-                  maxLength={200}
-                  onChange={(event) =>
-                    run(model.setField("provider", event.target.value))
-                  }
-                  placeholder="openai"
-                  value={provider}
-                />
-                <InputField
-                  className="w-full"
-                  hint={messages.admin_sku_hint()}
-                  label={messages.admin_sku()}
-                  maxLength={200}
-                  onChange={(event) => run(model.setField("sku", event.target.value))}
-                  placeholder="gpt-5.6-luna"
-                  value={sku}
-                />
-                <div className="admin-row-end">
-                  <Button
-                    hierarchy="secondary-gray"
-                    isDisabled={busy || !canAddFreeRouterModel(state)}
-                    size="medium"
-                    type="submit"
-                  >
-                    {messages.admin_add_model()}
-                  </Button>
-                </div>
-              </form>
-            </AdminSection>
-          </div>
-        ) : null}
-      </ScrollArea>
+                {messages.admin_reload()}
+              </Button>
+            }
+            description={messages.admin_free_description()}
+            title={messages.admin_section_free_models()}
+          />
+          <ScrollArea
+            className="admin-page-scroll"
+            contentClassName="admin-page-scroll-content"
+            edgeEffect="none"
+            orientation="vertical"
+            scrollbarVisibility="hover"
+          >
+            {content}
+          </ScrollArea>
+        </>
+      ) : (
+        content
+      )}
       <AdminSaveBar
         canSave={freeRouterModelsChanged(state)}
         changes={added.length + removed.length}

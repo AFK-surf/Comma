@@ -1177,6 +1177,11 @@ defmodule SalixIM.Provider.Internal do
              do: :ok,
              else: {:error, "computer_use must be a boolean"}
            ),
+         :ok <-
+           if(Map.get(params, "image_generation", false) in [true, false],
+             do: :ok,
+             else: {:error, "image_generation must be a boolean"}
+           ),
          {:ok, parent_refs} <- task_create_parent_refs(scope, params),
          {:ok, loop} <-
            task_create_loop(
@@ -1322,7 +1327,9 @@ defmodule SalixIM.Provider.Internal do
             # The Worker's target hint, from the trusted call; never from tool arguments.
             |> put_present("voice_cua_device_id", voice_cua_device_id)
             # Selects the CUA model only; device access keeps its own policy.
-            |> put_present("computer_use", if(params["computer_use"] == true, do: true)),
+            |> put_present("computer_use", if(params["computer_use"] == true, do: true))
+            # Display hint so chat shows the dedicated image-generation placeholder immediately.
+            |> put_present("image_generation", if(params["image_generation"] == true, do: true)),
           "labels" => labels
         }
         |> put_present("loop", loop)
@@ -1973,7 +1980,9 @@ defmodule SalixIM.Provider.Internal do
           }
         end)
 
-      ConversationAttachments.bind_sender_files(scope.agent_id, blocks)
+      with {:ok, bound} <- ConversationAttachments.bind_sender_files(scope.agent_id, blocks) do
+        ConversationAttachments.normalize_video_attachments(scope.agent_id, bound)
+      end
     else
       {:error, "files must be non-empty VFS file paths"}
     end
@@ -2054,6 +2063,9 @@ defmodule SalixIM.Provider.Internal do
       {kind, path} ->
         cond do
           safe_prefixed_path?(path, @collaboration_task_root) ->
+            {:ok, block, existing_paths}
+
+          Map.get(block, "type") == "dynamic_ui" and safe_prefixed_path?(path, "/.salix/ui/") ->
             {:ok, block, existing_paths}
 
           safe_prefixed_path?(path, @collaboration_attachments_root) and promote? ->
@@ -5968,10 +5980,19 @@ defmodule SalixIM.Provider.Internal do
            internal_send_sender(scope, conversation),
          {:ok, content} <- SalixIM.ConversationQuestion.normalize_agent_content(content),
          {:ok, content} <- SalixIM.MacAppItem.normalize_agent_content(content),
+         {:ok, content} <-
+           SalixIM.InlineUI.normalize_agent_content(scope.agent_id, content,
+             client_request_id: client_request_id,
+             tool_call_id: Map.get(scope, :tool_call_id),
+             intelligent_ui_enabled: SalixStore.IntelligentUI.enabled?(scope)
+           ),
          {:ok, content} <- prepare_collaboration_send_files(scope, conversation, content),
          {:ok, content} <-
            SalixIM.SendTiming.measure("im_send_attachments", fn ->
-             ConversationAttachments.bind_sender_files(scope.agent_id, content)
+             with {:ok, bound} <-
+                    ConversationAttachments.bind_sender_files(scope.agent_id, content) do
+               ConversationAttachments.normalize_video_attachments(scope.agent_id, bound)
+             end
            end),
          attrs =
            %{

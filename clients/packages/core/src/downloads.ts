@@ -16,8 +16,13 @@ import type { Account } from "./account.ts";
 import type { DownloadValue, FileSource } from "./contract.ts";
 import type { Ctx } from "./ctx.ts";
 import {
+  cachedMediaUrl,
+  evictMediaUrl,
   fileRequest,
   fileSourceSchema,
+  hasMediaUrl,
+  isMediaDirectCoolingDown,
+  markMediaDirectCooldown,
   readHostedParts,
   type HostedFiles,
 } from "./files.ts";
@@ -237,20 +242,55 @@ export class Downloads {
       }
       // The request goes out for the session as it is now: `account()` brings the account's lease up to date (a
       // confirmed kept account, or a new generation of the same session).
-      const { lease } = yield* ctx.session.account();
-      const opened = yield* ports.open(
-        {
-          method: request.method,
-          path: request.path,
-          headers: "body" in request ? [["content-type", "application/json"]] : [],
-          body: "body" in request ? utf8(JSON.stringify(request.body)) : null,
-          lease,
-        },
-        path
-      );
-      if (opened.status === 401) ctx.session.rejected(lease, 401);
-      if (opened.status !== 200)
-        return [403, 404, 410].includes(opened.status) ? "unavailable" : "network";
+      const activeAccount = yield* ctx.session.account();
+      const { lease } = activeAccount;
+      let opened: { id: number; status: number; total: number | null } | null = null;
+      if (
+        request.method === "GET" &&
+        hasMediaUrl(source, ctx, this.activeWorkspaceId) &&
+        ports.openUrl &&
+        !isMediaDirectCoolingDown(ctx, activeAccount, request.path)
+      ) {
+        const media = yield* cachedMediaUrl(ctx, activeAccount, request.path).pipe(
+          Effect.catchIf(
+            (error) => error.code !== "signed_out" && error.status !== 401,
+            () => {
+              markMediaDirectCooldown(ctx, activeAccount, request.path);
+              return Effect.succeed(null);
+            }
+          )
+        );
+        if (media) {
+          const direct = yield* ports.openUrl(media.url, path, lease).pipe(
+            Effect.catch(() => {
+              if (evictMediaUrl(activeAccount, request.path, media.url))
+                markMediaDirectCooldown(ctx, activeAccount, request.path);
+              return Effect.succeed(null);
+            })
+          );
+          if (direct && direct.status === 200) {
+            opened = direct;
+          } else if (direct && direct.status !== 409) {
+            if (evictMediaUrl(activeAccount, request.path, media.url))
+              markMediaDirectCooldown(ctx, activeAccount, request.path);
+          }
+        }
+      }
+      if (!opened) {
+        opened = yield* ports.open(
+          {
+            method: request.method,
+            path: request.path,
+            headers: "body" in request ? [["content-type", "application/json"]] : [],
+            body: "body" in request ? utf8(JSON.stringify(request.body)) : null,
+            lease,
+          },
+          path
+        );
+        if (opened.status === 401) ctx.session.rejected(lease, 401);
+        if (opened.status !== 200)
+          return [403, 404, 410].includes(opened.status) ? "unavailable" : "network";
+      }
       running.total = expect?.size ?? opened.total;
       // Given up (cancelled, signed out), nothing of it stays.
       const written = yield* Effect.onInterrupt(

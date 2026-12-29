@@ -141,6 +141,8 @@ fn wbf_press(t : ui::Tester, nth~ : Int = 0) -> (Double, Double, Double, Double)
       from = Some(p)
     }
   }
+  // Desktop mouse mode reveals the top-right Whiteboard pill on card hover; move pointer onto the card first.
+  t.move_to(px, py)
   t.tap_once(px, py)
   match from {
     Some(p) => p

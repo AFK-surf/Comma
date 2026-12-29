@@ -1,0 +1,905 @@
+import "fs"
+import "host_runtime"
+import "json"
+
+// ---------------------------------------------------------------------------
+// 1:1 `config.json` validation mirroring `systems/station/src/accounts/check.ts`
+// and `systems/profiles/sources.json`, plus `task_models` computation mirroring
+// `systems/station/src/tasks/tasks.ts:420-434` and `accounts/sources.ts:154-184`.
+
+fn is_local_only_runtime(rt : String) -> Bool {
+  rt == "agy" ||
+  rt == "grok" ||
+  rt == "devin" ||
+  rt == "hermes" ||
+  rt == "kiro" ||
+  rt == "dsh" ||
+  rt == "pi" ||
+  rt == "cursor" ||
+  rt == "copilot"
+}
+
+fn is_valid_credential_kind(c : String) -> Bool {
+  c == "subscription" || c == "api_key" || c == "machine" || c == "env"
+}
+
+fn is_valid_protocol_kind(p : String) -> Bool {
+  p == "chat_completions" || p == "responses" || p == "anthropic"
+}
+
+/// Mirror `accounts/check.ts:idOk`: `^[a-z0-9][a-z0-9-]*$`.
+pub fn is_valid_config_id(id : String) -> Bool {
+  let n = id.length()
+  if n == 0 {
+    return false
+  }
+  let c0 = id.code_unit_at(0)
+  let first_ok = (c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57)
+  if !first_ok {
+    return false
+  }
+  let mut i = 1
+  while i < n {
+    let c = id.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn describe_json_type(v : json::JsonValue) -> String {
+  match v {
+    json::JsonValue::JNull => "null"
+    json::JsonValue::JStr(s) => "string " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(s))
+    json::JsonValue::JInt(n) => "integer `" + n.to_string() + "`"
+    json::JsonValue::JFloat(d) => "floating point `" + host_runtime::stringify_ecma_json(json::JsonValue::JFloat(d)) + "`"
+    json::JsonValue::JBool(b) => if b { "boolean `true`" } else { "boolean `false`" }
+    json::JsonValue::JArr(_) => "sequence"
+    json::JsonValue::JObj(_) => "map"
+  }
+}
+
+fn check_variant(
+  v : json::JsonValue,
+  expected : Array[String],
+  what : String,
+) -> Result[String, String] {
+  match v {
+    json::JsonValue::JStr(s) => {
+      for cand in expected {
+        if cand == s {
+          return Ok(s)
+        }
+      }
+      let quoted : Array[String] = []
+      for cand in expected {
+        quoted.push("`" + cand + "`")
+      }
+      let said = if quoted.length() == 2 {
+        quoted[0] + " or " + quoted[1]
+      } else {
+        "one of " + quoted.join(", ")
+      }
+      Err("unknown variant `" + s + "`, expected " + said)
+    }
+    _ => Err("invalid type: " + describe_json_type(v) + ", expected " + what)
+  }
+}
+
+fn check_optional_str(v : Option[json::JsonValue]) -> Result[Unit, String] {
+  match v {
+    None => Ok(())
+    Some(json::JsonValue::JNull) => Ok(())
+    Some(json::JsonValue::JStr(_)) => Ok(())
+    Some(other) => Err("invalid type: " + describe_json_type(other) + ", expected a string")
+  }
+}
+
+fn check_optional_bool(v : Option[json::JsonValue]) -> Result[Unit, String] {
+  match v {
+    None => Ok(())
+    Some(json::JsonValue::JNull) => Ok(())
+    Some(json::JsonValue::JBool(_)) => Ok(())
+    Some(other) => Err("invalid type: " + describe_json_type(other) + ", expected a boolean")
+  }
+}
+
+fn check_optional_str_array(v : Option[json::JsonValue]) -> Result[Unit, String] {
+  match v {
+    None => Ok(())
+    Some(json::JsonValue::JNull) => Ok(())
+    Some(json::JsonValue::JArr(items)) => {
+      for item in items {
+        match item {
+          json::JsonValue::JStr(_) => ()
+          _ => return Err("invalid type: expected a sequence of strings")
+        }
+      }
+      Ok(())
+    }
+    Some(_) => Err("invalid type: expected a sequence of strings")
+  }
+}
+
+fn check_optional_str_map(v : Option[json::JsonValue]) -> Result[Unit, String] {
+  match v {
+    None => Ok(())
+    Some(json::JsonValue::JNull) => Ok(())
+    Some(json::JsonValue::JObj(entries)) => {
+      for entry in entries {
+        match entry.value {
+          json::JsonValue::JStr(_) => ()
+          _ => return Err("invalid type: expected a map of strings")
+        }
+      }
+      Ok(())
+    }
+    Some(_) => Err("invalid type: expected a map of strings")
+  }
+}
+
+struct ApiSourceMeta {
+  id : String
+  name : String
+  endpoint_required : Bool
+  key_optional : Bool
+  has_anthropic : Bool
+  has_responses : Bool
+  has_chat : Bool
+  has_decision : Bool
+}
+
+fn find_api_source(id : String) -> Option[ApiSourceMeta] {
+  if id == "openai" {
+    Some(ApiSourceMeta::{ id: id, name: "OpenAI", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: true, has_chat: false, has_decision: false })
+  } else if id == "anthropic" {
+    Some(ApiSourceMeta::{ id: id, name: "Anthropic", endpoint_required: false, key_optional: false, has_anthropic: true, has_responses: false, has_chat: false, has_decision: false })
+  } else if id == "google" {
+    Some(ApiSourceMeta::{ id: id, name: "Google Gemini", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "xai" {
+    Some(ApiSourceMeta::{ id: id, name: "xAI", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: true, has_chat: false, has_decision: false })
+  } else if id == "mistral" {
+    Some(ApiSourceMeta::{ id: id, name: "Mistral", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "deepseek" {
+    Some(ApiSourceMeta::{ id: id, name: "DeepSeek", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "qwen" {
+    Some(ApiSourceMeta::{ id: id, name: "Qwen", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "qwen-cn" {
+    Some(ApiSourceMeta::{ id: id, name: "Qwen (China)", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "moonshotai" {
+    Some(ApiSourceMeta::{ id: id, name: "Kimi", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "moonshotai-cn" {
+    Some(ApiSourceMeta::{ id: id, name: "Kimi (China)", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "zai" {
+    Some(ApiSourceMeta::{ id: id, name: "Z.ai", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "zai-coding-cn" {
+    Some(ApiSourceMeta::{ id: id, name: "Z.ai Coding (China)", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "minimax" {
+    Some(ApiSourceMeta::{ id: id, name: "MiniMax", endpoint_required: false, key_optional: false, has_anthropic: true, has_responses: false, has_chat: false, has_decision: false })
+  } else if id == "minimax-cn" {
+    Some(ApiSourceMeta::{ id: id, name: "MiniMax (China)", endpoint_required: false, key_optional: false, has_anthropic: true, has_responses: false, has_chat: false, has_decision: false })
+  } else if id == "xiaomi" {
+    Some(ApiSourceMeta::{ id: id, name: "Xiaomi MiMo", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "ant-ling" {
+    Some(ApiSourceMeta::{ id: id, name: "Ant Ling", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "openrouter" {
+    Some(ApiSourceMeta::{ id: id, name: "OpenRouter", endpoint_required: false, key_optional: false, has_anthropic: true, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "vercel-ai-gateway" {
+    Some(ApiSourceMeta::{ id: id, name: "Vercel AI Gateway", endpoint_required: false, key_optional: false, has_anthropic: true, has_responses: false, has_chat: false, has_decision: false })
+  } else if id == "opencode" {
+    Some(ApiSourceMeta::{ id: id, name: "OpenCode Zen", endpoint_required: false, key_optional: false, has_anthropic: true, has_responses: true, has_chat: true, has_decision: false })
+  } else if id == "opencode-go" {
+    Some(ApiSourceMeta::{ id: id, name: "OpenCode Go", endpoint_required: false, key_optional: false, has_anthropic: true, has_responses: true, has_chat: true, has_decision: false })
+  } else if id == "cloudflare-workers-ai" {
+    Some(ApiSourceMeta::{ id: id, name: "Cloudflare Workers AI", endpoint_required: true, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "cloudflare-ai-gateway" {
+    Some(ApiSourceMeta::{ id: id, name: "Cloudflare AI Gateway", endpoint_required: true, key_optional: false, has_anthropic: true, has_responses: true, has_chat: true, has_decision: false })
+  } else if id == "azure-openai" {
+    Some(ApiSourceMeta::{ id: id, name: "Azure OpenAI", endpoint_required: true, key_optional: false, has_anthropic: false, has_responses: true, has_chat: true, has_decision: false })
+  } else if id == "groq" {
+    Some(ApiSourceMeta::{ id: id, name: "Groq", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "cerebras" {
+    Some(ApiSourceMeta::{ id: id, name: "Cerebras", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "together" {
+    Some(ApiSourceMeta::{ id: id, name: "Together AI", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "fireworks" {
+    Some(ApiSourceMeta::{ id: id, name: "Fireworks", endpoint_required: false, key_optional: false, has_anthropic: true, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "huggingface" {
+    Some(ApiSourceMeta::{ id: id, name: "Hugging Face", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "nvidia" {
+    Some(ApiSourceMeta::{ id: id, name: "NVIDIA", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "baseten" {
+    Some(ApiSourceMeta::{ id: id, name: "Baseten", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else if id == "custom" {
+    Some(ApiSourceMeta::{ id: id, name: "Custom", endpoint_required: true, key_optional: true, has_anthropic: true, has_responses: true, has_chat: true, has_decision: false })
+  } else if id == "jev" {
+    Some(ApiSourceMeta::{ id: id, name: "Jev", endpoint_required: false, key_optional: false, has_anthropic: false, has_responses: false, has_chat: false, has_decision: true })
+  } else if id == "ollama" {
+    Some(ApiSourceMeta::{ id: id, name: "Ollama", endpoint_required: true, key_optional: true, has_anthropic: false, has_responses: false, has_chat: true, has_decision: false })
+  } else {
+    None
+  }
+}
+
+fn clean_http_endpoint(raw : String) -> Option[String] {
+  let trimmed = strip_trailing_slashes(raw.trim())
+  if trimmed == "" {
+    return None
+  }
+  let rest = if trimmed.starts_with("https://") {
+    trimmed.slice(8, trimmed.length())
+  } else if trimmed.starts_with("http://") {
+    trimmed.slice(7, trimmed.length())
+  } else {
+    return None
+  }
+  if rest == "" || rest.starts_with("/") {
+    return None
+  }
+  let mut i = 0
+  while i < trimmed.length() {
+    let c = trimmed.code_unit_at(i)
+    if c <= 32 || c == 127 {
+      return None
+    }
+    i = i + 1
+  }
+  Some(trimmed)
+}
+
+struct ResolvedEndpoints {
+  has_anthropic : Bool
+  has_responses : Bool
+}
+
+fn resolve_api_source_endpoints(
+  meta : ApiSourceMeta,
+  endpoint : Option[String],
+  protocol : Option[String],
+) -> Option[ResolvedEndpoints] {
+  if meta.endpoint_required {
+    if endpoint is None {
+      return None
+    }
+    match protocol {
+      Some(p) => {
+        if !is_valid_protocol_kind(p) {
+          return None
+        }
+        if p == "anthropic" {
+          if !meta.has_anthropic { return None }
+          Some(ResolvedEndpoints::{ has_anthropic: true, has_responses: false })
+        } else if p == "responses" {
+          if !meta.has_responses { return None }
+          Some(ResolvedEndpoints::{ has_anthropic: false, has_responses: true })
+        } else {
+          if !meta.has_chat { return None }
+          Some(ResolvedEndpoints::{ has_anthropic: false, has_responses: false })
+        }
+      }
+      None => Some(ResolvedEndpoints::{ has_anthropic: meta.has_anthropic, has_responses: meta.has_responses })
+    }
+  } else {
+    Some(ResolvedEndpoints::{ has_anthropic: meta.has_anthropic, has_responses: meta.has_responses })
+  }
+}
+
+fn profile_access_kind(p : json::JsonValue) -> String {
+  let cred = match json_get_field(p, "credential") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => "env"
+  }
+  let src = match json_get_field(p, "source") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  if cred == "subscription" || cred == "machine" {
+    "subscription"
+  } else if cred == "api_key" {
+    if src == "opencode-go" {
+      "opencode-go"
+    } else if src == "anthropic" {
+      "anthropic-api"
+    } else {
+      "api-provider"
+    }
+  } else {
+    "env"
+  }
+}
+
+fn runtime_allows_access_kind(rt : String, kind : String) -> Bool {
+  if rt == "agy" {
+    kind == "subscription"
+  } else if is_local_only_runtime(rt) {
+    kind == "subscription" || kind == "env"
+  } else if rt == "claude" {
+    kind == "subscription" || kind == "opencode-go" || kind == "anthropic-api" || kind == "api-provider" || kind == "env"
+  } else if rt == "codex" {
+    kind == "subscription" || kind == "opencode-go" || kind == "api-provider" || kind == "env"
+  } else {
+    false
+  }
+}
+
+fn profile_needs_key(kind : String, provider : String) -> Bool {
+  let keyed = kind == "opencode-go" || kind == "anthropic-api" || kind == "api-provider"
+  if !keyed {
+    return false
+  }
+  if kind == "api-provider" && provider != "" {
+    match find_api_source(provider) {
+      Some(meta) if meta.key_optional => return false
+      _ => ()
+    }
+  }
+  true
+}
+
+/// Mirror `systems/station/src/agents/profiles.ts:profileRuntimes`.
+pub fn profile_runtimes_for_doc(p : json::JsonValue) -> Array[String] {
+  match json_get_field(p, "id") {
+    Some(json::JsonValue::JStr(_)) => ()
+    _ => return []
+  }
+  let rt = match json_get_field(p, "runtime") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  let cred = match json_get_field(p, "credential") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+  if rt == "agy" {
+    return if cred == "machine" { ["agy"] } else { [] }
+  }
+  if is_local_only_runtime(rt) {
+    return if cred == "machine" || cred == "subscription" || cred == "env" { [rt] } else { [] }
+  }
+  let kind = profile_access_kind(p)
+  if kind == "opencode-go" {
+    ["claude", "codex"]
+  } else if kind == "anthropic-api" {
+    ["claude"]
+  } else if kind == "api-provider" {
+    let provider = match json_get_field(p, "source") {
+      Some(json::JsonValue::JStr(s)) if s != "" => s
+      _ => return []
+    }
+    let meta = match find_api_source(provider) {
+      Some(m) => m
+      None => return []
+    }
+    let ep = match json_get_field(p, "endpoint") {
+      Some(json::JsonValue::JStr(s)) => clean_http_endpoint(s)
+      _ => None
+    }
+    let proto = match json_get_field(p, "protocol") {
+      Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+      _ => None
+    }
+    match resolve_api_source_endpoints(meta, ep, proto) {
+      None => []
+      Some(eps) => {
+        let out : Array[String] = []
+        if eps.has_anthropic { out.push("claude") }
+        if eps.has_responses { out.push("codex") }
+        out
+      }
+    }
+  } else if rt == "claude" || rt == "codex" {
+    [rt]
+  } else {
+    []
+  }
+}
+
+fn check_automatic_decisions(v : json::JsonValue) -> Result[Unit, String] {
+  let entries = match v {
+    json::JsonValue::JObj(es) => es
+    _ => return Err("invalid type: " + describe_json_type(v) + ", expected struct AutomaticDecisions")
+  }
+  for f in entries {
+    if f.key != "completion" {
+      return Err("unknown field `" + f.key + "`, expected `completion`")
+    }
+  }
+  match json_get_field(v, "completion") {
+    None => Ok(())
+    Some(rule) => {
+      let rfields = match rule {
+        json::JsonValue::JObj(es) => es
+        _ => return Err("invalid type: " + describe_json_type(rule) + ", expected struct DecisionRule")
+      }
+      for f in rfields {
+        if f.key != "enabled" && f.key != "model" {
+          return Err("unknown field `" + f.key + "`, expected `enabled` or `model`")
+        }
+      }
+      match json_get_field(rule, "enabled") {
+        None => ()
+        Some(json::JsonValue::JNull) => return Err("invalid type: null, expected a boolean")
+        Some(other) => check_optional_bool(Some(other))?
+      }
+      check_optional_str(json_get_field(rule, "model"))
+    }
+  }
+}
+
+/// Full 1:1 `config.json` validation mirroring `systems/station/src/accounts/check.ts:53-151`.
+pub fn check_station_config(raw : json::JsonValue) -> Result[Unit, String] {
+  match raw {
+    json::JsonValue::JObj(_) => ()
+    _ => return Err("invalid type: " + describe_json_type(raw) + ", expected struct RawConfig")
+  }
+
+  // `tools`
+  match json_get_field(raw, "tools") {
+    None => ()
+    Some(json::JsonValue::JNull) => ()
+    Some(tools) => {
+      match tools {
+        json::JsonValue::JObj(_) => ()
+        _ => return Err("invalid type: " + describe_json_type(tools) + ", expected struct RawTools")
+      }
+      match json_get_field(tools, "access") {
+        None => ()
+        Some(json::JsonValue::JStr(a)) if a == "off" || a == "read" || a == "full" => ()
+        Some(_) => return Err("tools.access: one of off, read, full")
+      }
+      check_optional_bool(json_get_field(tools, "computer"))?
+      check_optional_str(json_get_field(tools, "owner"))?
+    }
+  }
+
+  let runtimes_list : Array[String] = [
+    "claude", "codex", "agy", "grok", "devin", "hermes", "kiro", "dsh", "pi", "cursor", "copilot",
+  ]
+  let credentials_list : Array[String] = ["subscription", "api_key", "machine", "env"]
+
+  // `profiles`
+  let profiles = match json_get_field(raw, "profiles") {
+    None => []
+    Some(json::JsonValue::JNull) => []
+    Some(json::JsonValue::JArr(arr)) => arr
+    Some(other) => return Err("invalid type: " + describe_json_type(other) + ", expected a sequence")
+  }
+  let seen_profiles : Map[String, Bool] = Map::new()
+  for p in profiles {
+    match p {
+      json::JsonValue::JObj(_) => ()
+      _ => return Err("invalid type: " + describe_json_type(p) + ", expected struct RawProfile")
+    }
+    let pid = match json_get_field(p, "id") {
+      None => return Err("missing field `id`")
+      Some(json::JsonValue::JStr(s)) => s
+      Some(other) => return Err("invalid type: " + describe_json_type(other) + ", expected a string")
+    }
+    let phome = match json_get_field(p, "home") {
+      None => return Err("missing field `home`")
+      Some(json::JsonValue::JStr(s)) => s
+      Some(other) => return Err("invalid type: " + describe_json_type(other) + ", expected a string")
+    }
+    match json_get_field(p, "runtime") {
+      None => ()
+      Some(json::JsonValue::JNull) => ()
+      Some(v) => {
+        let _ = check_variant(v, runtimes_list, "a runtime")?
+      }
+    }
+    match json_get_field(p, "credential") {
+      None => ()
+      Some(json::JsonValue::JNull) => ()
+      Some(v) => {
+        let _ = check_variant(v, credentials_list, "a credential")?
+      }
+    }
+    check_optional_str(json_get_field(p, "source"))?
+    check_optional_str(json_get_field(p, "key"))?
+    check_optional_str(json_get_field(p, "endpoint"))?
+    check_optional_str(json_get_field(p, "protocol"))?
+    check_optional_bool(json_get_field(p, "background_on_message"))?
+    check_optional_bool(json_get_field(p, "fast"))?
+    check_optional_str(json_get_field(p, "name"))?
+    check_optional_str(json_get_field(p, "model"))?
+    check_optional_str_array(json_get_field(p, "models"))?
+    check_optional_str_array(json_get_field(p, "disabled_models"))?
+    check_optional_str_map(json_get_field(p, "env"))?
+
+    if !is_valid_config_id(pid) {
+      return Err(
+        "profile id " +
+        host_runtime::stringify_ecma_json(json::JsonValue::JStr(pid)) +
+        ": use lowercase letters, digits and dashes",
+      )
+    }
+    if phome == "" {
+      return Err("profile " + pid + ": home is required")
+    }
+    let kind = profile_access_kind(p)
+    let runtimes = profile_runtimes_for_doc(p)
+    let provider = match json_get_field(p, "source") {
+      Some(json::JsonValue::JStr(s)) if s != "" => s
+      _ => ""
+    }
+    let ep = match json_get_field(p, "endpoint") {
+      Some(json::JsonValue::JStr(s)) => clean_http_endpoint(s)
+      _ => None
+    }
+    let proto = match json_get_field(p, "protocol") {
+      Some(json::JsonValue::JStr(s)) if s != "" => Some(s)
+      _ => None
+    }
+    if kind == "api-provider" {
+      let meta = match find_api_source(provider) {
+        Some(m) => m
+        None => return Err("profile " + pid + ": api-provider needs a known provider")
+      }
+      if resolve_api_source_endpoints(meta, ep, proto) is None {
+        return Err("profile " + pid + ": " + meta.name + " needs an endpoint address")
+      }
+    } else if runtimes.length() == 0 {
+      return Err("profile " + pid + ": " + kind + " needs a runtime (claude or codex)")
+    }
+    for r in runtimes {
+      if !runtime_allows_access_kind(r, kind) {
+        return Err("profile " + pid + ": " + runtimes.join("/") + " cannot use access " + kind)
+      }
+    }
+    let key_str = match json_get_field(p, "key") {
+      Some(json::JsonValue::JStr(k)) => k.trim()
+      _ => ""
+    }
+    if profile_needs_key(kind, provider) && key_str == "" {
+      return Err("profile " + pid + ": access " + kind + " needs a key")
+    }
+    if seen_profiles.get(pid) is Some(true) {
+      return Err("duplicate profile id " + pid)
+    }
+    seen_profiles.set(pid, true)
+  }
+
+  // `connects`
+  let connects = match json_get_field(raw, "connects") {
+    None => []
+    Some(json::JsonValue::JNull) => []
+    Some(json::JsonValue::JArr(arr)) => arr
+    Some(other) => return Err("invalid type: " + describe_json_type(other) + ", expected a sequence")
+  }
+  let connect_runtimes : Array[String] = ["claude", "codex"]
+  let connect_modes : Array[String] = ["multi-session", "single-session"]
+  let seen_connects : Map[String, Bool] = Map::new()
+  for c in connects {
+    match c {
+      json::JsonValue::JObj(_) => ()
+      _ => return Err("invalid type: " + describe_json_type(c) + ", expected struct RawConnect")
+    }
+    let cid = match json_get_field(c, "id") {
+      None => return Err("missing field `id`")
+      Some(json::JsonValue::JStr(s)) => s
+      Some(other) => return Err("invalid type: " + describe_json_type(other) + ", expected a string")
+    }
+    let bind = match json_get_field(c, "bind") {
+      None => return Err("missing field `bind`")
+      Some(json::JsonValue::JObj(es)) => json::JsonValue::JObj(es)
+      Some(other) => return Err("invalid type: " + describe_json_type(other) + ", expected struct RawBind")
+    }
+    let rt = match json_get_field(bind, "runtime") {
+      None => return Err("missing field `runtime`")
+      Some(v) => check_variant(v, connect_runtimes, "a runtime")?
+    }
+    match json_get_field(c, "mode") {
+      None => ()
+      Some(json::JsonValue::JNull) => ()
+      Some(v) => {
+        let _ = check_variant(v, connect_modes, "a connect mode")?
+      }
+    }
+    check_optional_str(json_get_field(bind, "model"))?
+    check_optional_str(json_get_field(bind, "effort"))?
+    check_optional_str(json_get_field(bind, "profile"))?
+    if !is_valid_config_id(cid) {
+      return Err(
+        "connect id " +
+        host_runtime::stringify_ecma_json(json::JsonValue::JStr(cid)) +
+        ": use lowercase letters, digits and dashes",
+      )
+    }
+    let kind = match json_get_field(c, "kind") {
+      None => "slack"
+      Some(json::JsonValue::JNull) => "slack"
+      Some(json::JsonValue::JStr(s)) => s
+      Some(other) => return Err("connect " + cid + ": unknown kind " + host_runtime::stringify_ecma_json(other))
+    }
+    if kind != "slack" {
+      return Err("connect " + cid + ": unknown kind " + kind)
+    }
+    match json_get_field(bind, "effort") {
+      Some(json::JsonValue::JStr(eff)) if eff != "" && rt != "codex" => {
+        if eff != "low" && eff != "medium" && eff != "high" && eff != "max" {
+          return Err("connect " + cid + ": " + rt + " has no effort " + eff + "; use low, medium, high, max")
+        }
+      }
+      _ => ()
+    }
+    if seen_connects.get(cid) is Some(true) {
+      return Err("duplicate connect id " + cid)
+    }
+    seen_connects.set(cid, true)
+  }
+
+  // `mesh.port`
+  match json_get_field(raw, "mesh") {
+    Some(mesh_obj) =>
+    match json_get_field(mesh_obj, "port") {
+      None => ()
+      Some(json::JsonValue::JNull) => ()
+      Some(json::JsonValue::JInt(p)) if p >= 0L && p <= 65535L => ()
+      Some(other) => return Err("invalid mesh.port: " + describe_json_type(other))
+    }
+    None => ()
+  }
+
+  // `automaticDecisions`
+  match json_get_field(raw, "automaticDecisions") {
+    None => Ok(())
+    Some(json::JsonValue::JNull) => Ok(())
+    Some(dec) => check_automatic_decisions(dec)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `capabilities.task_models` computation mirroring `tasks/tasks.ts:420-434`
+// and `accounts/sources.ts:39-47, 141-184`.
+
+fn arr_contains_str(arr : Array[String], needle : String) -> Bool {
+  for s in arr {
+    if s == needle {
+      return true
+    }
+  }
+  false
+}
+
+fn profile_is_machine_doc(p : json::JsonValue) -> Bool {
+  match json_get_field(p, "credential") {
+    Some(json::JsonValue::JStr(s)) => s == "machine"
+    _ => false
+  }
+}
+
+fn profile_id_doc(p : json::JsonValue) -> String {
+  match json_get_field(p, "id") {
+    Some(json::JsonValue::JStr(s)) => s
+    _ => ""
+  }
+}
+
+fn profile_borrowed_host_doc(p : json::JsonValue) -> String {
+  match json_get_field(p, "share") {
+    Some(sh) =>
+    match json_get_field(sh, "borrowed") {
+      Some(json::JsonValue::JBool(true)) =>
+      match json_get_field(sh, "host") {
+        Some(json::JsonValue::JStr(h)) => h
+        _ => ""
+      }
+      _ => ""
+    }
+    None => ""
+  }
+}
+
+fn local_profile_serves_workspace_doc(
+  p : json::JsonValue,
+  rt : String,
+  workspace : String,
+  legacy_source : String,
+) -> Bool {
+  if workspace == "" {
+    return false
+  }
+  match json_get_field(p, "workspaces") {
+    Some(json::JsonValue::JArr(scopes)) => {
+      for item in scopes {
+        match item {
+          json::JsonValue::JStr(ws) if ws == workspace => return true
+          _ => ()
+        }
+      }
+      return false
+    }
+    _ => ()
+  }
+  if profile_is_machine_doc(p) {
+    return legacy_source == "local"
+  }
+  if profile_id_doc(p) == "local-model-" + rt {
+    return legacy_source == "endpoint"
+  }
+  false
+}
+
+fn account_source_for_ws_doc(doc : json::JsonValue, workspace : String, rt : String) -> String {
+  if workspace == "" {
+    return "none"
+  }
+  match json_get_field(doc, "accountSources") {
+    Some(sources) =>
+    match json_get_field(sources, workspace) {
+      Some(ws_obj) =>
+      match json_get_field(ws_obj, rt) {
+        Some(choice_obj) =>
+        match json_get_field(choice_obj, "source") {
+          Some(json::JsonValue::JStr(s)) if s == "none" || s == "local" || s == "endpoint" || s == "workspace" => s
+          _ => "none"
+        }
+        None => "none"
+      }
+      None => "none"
+    }
+    None => "none"
+  }
+}
+
+fn local_active_in_doc(doc : json::JsonValue, profiles : Array[json::JsonValue], rt : String) -> Bool {
+  let machine_id = "machine-" + rt
+  for p in profiles {
+    if profile_id_doc(p) == machine_id {
+      match json_get_field(p, "workspaces") {
+        Some(json::JsonValue::JArr(arr)) if arr.length() > 0 => return true
+        _ => ()
+      }
+    }
+  }
+  match json_get_field(doc, "accountSources") {
+    Some(json::JsonValue::JObj(ws_entries)) => {
+      for ws_f in ws_entries {
+        match json_get_field(ws_f.value, rt) {
+          Some(choice_obj) =>
+          match json_get_field(choice_obj, "source") {
+            Some(json::JsonValue::JStr(s)) if s == "local" => return true
+            _ => ()
+          }
+          None => ()
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn collect_profile_models(p : json::JsonValue, known : Array[String]) -> Unit {
+  match json_get_field(p, "models") {
+    Some(json::JsonValue::JArr(arr)) => {
+      for m in arr {
+        match m {
+          json::JsonValue::JStr(s) if !arr_contains_str(known, s) => known.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+/// Compute `capabilities.task_models` JSON object from a parsed `<data>/config.json` document.
+/// Mirrors `tasks/tasks.ts:420-434` and `accounts/sources.ts:154-184` 1:1.
+pub fn compute_task_models_from_doc(
+  doc : json::JsonValue,
+  managed_workload : Bool,
+  is_desktop_instance : Bool,
+  host : String,
+  workspace : String,
+) -> json::JsonValue {
+  let profiles = task_profiles(doc)
+  let distinct_runtimes = task_runtimes(profiles)
+  let fields : Array[json::JsonField] = []
+  for rt in distinct_runtimes {
+    let known : Array[String] = []
+    for p in eligible_task_profiles(doc,profiles,managed_workload,is_desktop_instance,host,workspace,rt) {
+      collect_profile_models(p,known)
+    }
+    let arr_vals : Array[json::JsonValue] = []
+    for m in known {
+      arr_vals.push(json::JsonValue::JStr(m))
+    }
+    fields.push(json::field(rt, json::JsonValue::JArr(arr_vals)))
+  }
+  json::JsonValue::JObj(fields)
+}
+
+/// Read `<data>/config.json` under `config_lock` and compute live `capabilities.task_models`.
+pub fn compute_task_models_for_config(
+  w : World,
+  cfg : ConnectorConfig,
+  config_lock : Mutex[Unit],
+) -> json::JsonValue {
+  let config_path = resolve_station_config_path(cfg)
+  if config_path == "" {
+    return json::JsonValue::JObj([])
+  }
+  let doc = config_lock.with_lock(fn(_) {
+    match read_config_doc(w, config_path) {
+      Ok(d) => d
+      Err(_) => json::JsonValue::JObj([])
+    }
+  })
+  let host = resolve_profile_host_id(cfg)
+  let ws = if cfg.is_desktop_instance { resolve_workspace_for_account_source(w, cfg) } else { "" }
+  compute_task_models_from_doc(
+    doc,
+    cfg.workload_credential != "",
+    cfg.is_desktop_instance,
+    host,
+    ws,
+  )
+}
+
+fn task_profiles(doc : json::JsonValue) -> Array[json::JsonValue] {
+  let profiles : Array[json::JsonValue] = match json_get_field(doc, "profiles") {
+    Some(json::JsonValue::JArr(arr)) => arr
+    _ => []
+  }
+  profiles
+}
+
+fn task_runtimes(profiles : Array[json::JsonValue]) -> Array[String] {
+  let distinct_runtimes : Array[String] = []
+  for p in profiles {
+    for rt in profile_runtimes_for_doc(p) {
+      if !arr_contains_str(distinct_runtimes, rt) {
+        distinct_runtimes.push(rt)
+      }
+    }
+  }
+  distinct_runtimes
+}
+
+fn eligible_task_profiles(doc : json::JsonValue, profiles : Array[json::JsonValue], managed_workload : Bool, is_desktop_instance : Bool, host : String, workspace : String, rt : String) -> Array[json::JsonValue] {
+  let candidates : Array[json::JsonValue] = []
+  if managed_workload {
+    for p in profiles {
+      if profile_borrowed_host_doc(p) == "salix" && arr_contains_str(profile_runtimes_for_doc(p), rt) {
+        candidates.push(p)
+      }
+    }
+  } else if is_desktop_instance && host.starts_with("salix:") {
+    let legacy = account_source_for_ws_doc(doc, workspace, rt)
+    // Lent profiles first, then eligible local device profiles (matching `sources.ts:169-175`).
+    for p in profiles {
+      if profile_borrowed_host_doc(p) == host && arr_contains_str(profile_runtimes_for_doc(p), rt) {
+        candidates.push(p)
+      }
+    }
+    for p in profiles {
+      if arr_contains_str(profile_runtimes_for_doc(p), rt) &&
+      (profile_is_machine_doc(p) || profile_id_doc(p) == "local-model-" + rt) &&
+      local_profile_serves_workspace_doc(p, rt, workspace, legacy) {
+        candidates.push(p)
+      }
+    }
+  } else {
+    let active = local_active_in_doc(doc, profiles, rt)
+    for p in profiles {
+      if !arr_contains_str(profile_runtimes_for_doc(p), rt) {
+        continue
+      }
+      if profile_is_machine_doc(p) {
+        if active {
+          candidates.push(p)
+        }
+      } else {
+        let bh = profile_borrowed_host_doc(p)
+        if !bh.starts_with("salix:") || bh == "salix:device" {
+          candidates.push(p)
+        }
+      }
+    }
+  }
+  candidates
+}

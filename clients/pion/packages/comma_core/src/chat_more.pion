@@ -34,6 +34,9 @@ pub enum ChatMoreCmd {
   CancelStationPreview(comma_protocol::FileSource)
   LoadThumbnail(comma_protocol::FileSource)
   LoadMedia(comma_protocol::FileSource)
+  // Seed locally-known image bytes into the bounded media LRU cache (e.g. just-uploaded sender image) so
+  // the landed message hits memory cache with 0 network requests.
+  SeedMedia(comma_protocol::FileSource, ImmArray[Byte], String)
   LoadMediaRange(comma_protocol::FileSource, Int64, Int64)
   // A span read let go of once its asker took it (the source, its offset).
   ForgetMediaRange(comma_protocol::FileSource, Int64)
@@ -656,10 +659,19 @@ fn Core::close_chat_more(self : Core) -> Unit {
 
 // --- Files ------------------------------------------------------------------------------------------------------------
 
+fn Core::media_cache_key(_self : Core, src : comma_protocol::FileSource, thumb~ : Bool = false) -> String {
+  let canonical = match src {
+    comma_protocol::FileSource::GroupFile(g, t, p) if t != "" && (comma_protocol::is_group_upload_path(p) || comma_protocol::is_task_file_path(p)) =>
+      comma_protocol::FileSource::GroupFile(g, "", p)
+    _ => src
+  }
+  comma_protocol::file_source_key(canonical) + (if thumb { "@thumb" } else { "" })
+}
+
 ///|
 /// What is known of a source's bytes (whole).
 pub fn Core::media(self : Core, src : comma_protocol::FileSource, thumb~ : Bool = false) -> MediaRead {
-  let key = comma_protocol::file_source_key(src) + (if thumb { "@thumb" } else { "" })
+  let key = self.media_cache_key(src, thumb~)
   let x = self.chatx
   for e in x.cache {
     if e.0 == key {
@@ -678,7 +690,7 @@ pub fn Core::media(self : Core, src : comma_protocol::FileSource, thumb~ : Bool 
 ///|
 /// The HTTP status the read of `src` was refused with, while it stands refused by the server (None else).
 pub fn Core::media_refused_status(self : Core, src : comma_protocol::FileSource) -> Option[Int] {
-  let key = comma_protocol::file_source_key(src)
+  let key = self.media_cache_key(src)
   match self.chatx.failed.get(key) {
     Some(_) => self.chatx.failed_status.get(key)
     None => None
@@ -746,7 +758,9 @@ pub fn Core::media_span_cache_size(self : Core) -> (Int, Int) {
   (self.chatx.spans.length(), self.chatx.spans_bytes)
 }
 
-fn Core::own_group(self : Core, group : String) -> Bool {
+///|
+/// Whether `group` is one of the signed-in user's own workspaces.
+pub fn Core::own_group(self : Core, group : String) -> Bool {
   for w in self.workspaces {
     if w.group_id == group {
       return true
@@ -1138,8 +1152,39 @@ fn Core::persist_icon(self : Core, owner_prefix : String, rel_key : String, span
   self.emit(Effect::StorePut(full_key, encoded))
 }
 
+fn Core::seed_media(self : Core, src : comma_protocol::FileSource, data : ImmArray[Byte], media_type : String) -> Unit {
+  if data.length() <= 0 || data.length() > comma_protocol::FILE_READ_MAX {
+    return
+  }
+  let mime = if media_type != "" {
+    media_type
+  } else {
+    match src {
+      comma_protocol::FileSource::GroupFile(_, _, p) => comma_protocol::infer_mime_from_name(p)
+      _ => ""
+    }
+  }
+  if !mime.starts_with("image/") {
+    return
+  }
+  let key = self.media_cache_key(src)
+  match self.cache_touch(key) {
+    Some(s) if s.bytes.length() > 0 => return
+    _ => ()
+  }
+  let bs = Bytes::new(data.length())
+  for i in 0..<data.length() {
+    bs[i] = data[i]
+  }
+  let x = self.chatx
+  x.failed.remove(key)
+  x.failed_status.remove(key)
+  self.cache_put(key, comma_protocol::FileSpan::{ is_thumbnail: false, bytes: bs, media_type: mime, size: bs.length().to_int64() })
+  self.bump_chatx()
+}
+
 fn Core::load_media(self : Core, src : comma_protocol::FileSource, thumb~ : Bool = false) -> Unit {
-  let key = comma_protocol::file_source_key(src) + (if thumb { "@thumb" } else { "" })
+  let key = self.media_cache_key(src, thumb~)
   let x = self.chatx
   match self.cache_touch(key) {
     Some(s) if s.bytes.length() > 0 => return self.bump_chatx()
@@ -2071,6 +2116,7 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
     ChatMoreCmd::CancelStationPreview(src) => self.cancel_station_files("", media=comma_protocol::file_source_key(src))
     ChatMoreCmd::LoadThumbnail(src) => self.load_media(src, thumb=true)
     ChatMoreCmd::LoadMedia(src) => self.load_media(src)
+    ChatMoreCmd::SeedMedia(src, data, mime) => self.seed_media(src, data, mime)
     ChatMoreCmd::DownloadMedia(key, src, name) => self.download_media(key, src, name)
     ChatMoreCmd::LoadMediaRange(src, offset, length) => self.load_span(src, offset, length)
     ChatMoreCmd::ForgetMediaRange(src, offset) => {

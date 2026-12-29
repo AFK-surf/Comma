@@ -60,6 +60,7 @@ export interface WhiteboardCardContextMenuReorderState {
 }
 
 export interface WhiteboardCardContextMenuProps {
+  portalScopeId?: string | undefined;
   triggerRef: RefObject<Element | null>;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
@@ -109,6 +110,7 @@ export const WhiteboardCardContextMenu = memo(function WhiteboardCardContextMenu
   canRetryFailed = false,
   isBusy = false,
   onAction,
+  portalScopeId,
 }: WhiteboardCardContextMenuProps) {
   const messages = useCommaMessages();
   const isMac = detectAppKeybindingPlatform() === "macos";
@@ -149,7 +151,11 @@ export const WhiteboardCardContextMenu = memo(function WhiteboardCardContextMenu
     if (single?.pending_task) {
       if (!capabilities.canWriteDoc) return [];
       const entries: MenuEntry[] = [];
-      if (single.pending_task.status === "failed" && canRetryFailed) {
+      if (
+        single.pending_task.status === "failed" &&
+        capabilities.canRunAiOps &&
+        canRetryFailed
+      ) {
         entries.push({
           id: "retry",
           label: messages.whiteboard_retry(),
@@ -358,6 +364,7 @@ export const WhiteboardCardContextMenu = memo(function WhiteboardCardContextMenu
 
   return (
     <MenuPopover
+      data-whiteboard-portal={portalScopeId}
       crossOffset={pointerOffsets?.crossOffset ?? 0}
       isOpen={isOpen}
       offset={pointerOffsets?.offset ?? 0}

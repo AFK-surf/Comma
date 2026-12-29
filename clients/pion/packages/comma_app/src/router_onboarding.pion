@@ -212,18 +212,26 @@ fn ob_intro_lines(m : comma_app_state::AppModel) -> Array[String] {
 /// The empty Router chat in `parent`: the task-first onboarding while there are tasks to show, else `fallback` (the
 /// empty thread). It tells the model it shows while it is there, and what moved for it as the plugins, the Routines
 /// or the tasks change.
-pub fn router_onboarding_thread(parent : view::View, m : comma_app_state::AppModel, fallback : (view::View) -> Unit) -> Unit {
+pub fn router_onboarding_thread(parent : view::View, m : comma_app_state::AppModel, fallback : (view::View) -> Unit, active~ : () -> Bool = fn() { true }) -> Unit {
   let _ = parent.box(fn(host : view::View) -> Unit {
     // (it takes the room the chat's column gives, never more: what it shows never widens the column or moves Home's
     // rails)
     let _ = host.fill().min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
-    // (mounted: it shows; let go: it no longer does)
+    // (shown while mounted and active; parked in EachKept or closed floating Router reports false)
+    let shown_sent = signals::ref_new(false)
+    let report = fn(on : Bool) -> Unit {
+      if on != shown_sent.v {
+        shown_sent.v = on
+        m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(on)))
+        if on {
+          m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterSync))
+        }
+      }
+    }
     // (told after the node is made: a dispatch never runs while nodes are being made)
-    let _ = ui::after(host, 0.0, fn() {
-      m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(true)))
-      m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterSync))
-    })
-    let _ = host.owns(fn() { m.act(comma_app_state::AppAction::RouterOnboarding(comma_app_state::RouterOnboardingAct::RouterShown(false))) })
+    let _ = ui::after(host, 0.0, fn() { report(signals::untracked(active)) })
+    host.reacts(active, fn(on : Bool) -> Unit { report(on) }, at_start=false)
+    let _ = host.owns(fn() { report(false) })
     // (what the thread's effects read: told once each time it moves)
     let inputs = host.memo_by(fn() {
       let ps = m.connected_platforms()

@@ -9,8 +9,10 @@
 // - Reveal (`mode = 1`): the resolved picture (its crop and the checkerboard under a transparent one) captured once
 //   into a snapshot, uncovered by a refracting wave from the bottom to the top over 1150 ms
 //   (`comma_board::reveal_anim_duration_ms`), then let go so the plain image draws again.
+// - A video being made in the chat, then uncovered (`mode = 2`; `media-placeholder.glsl` is its look,
+//   `chat_media_placeholder.pion` its place).
 //
-// One kit per whiteboard (`WbSkelKit`): the compiled pass, the normal map's texture (decoded once per process,
+// One kit per whiteboard or chat (`WbSkelKit`): the compiled pass, the normal map's texture (decoded once per process,
 // uploaded once per GPU surface epoch) and one beat every card draws on, stopped as soon as no card runs. Where the
 // host draws no layers (the Tester) none of it is made: the board keeps its flat skeleton and its sweep.
 
@@ -33,6 +35,20 @@ pub let wb_skel_reveal_edge : Double = 384.0
 ///|
 /// The shared beat's period, as `mesh_avatar_node`'s wave.
 pub let wb_skel_beat_ms : Double = 16.0
+
+///|
+/// The shader's clock starts over after this many seconds: a whole number of every light's and cloud's periods.
+let wb_skel_clock_wrap_s : Double = 14000.0
+
+///|
+/// What the skeleton layer draws (`mode`): a picture or a video being made.
+pub let wb_skel_image : Double = 0.0
+
+pub let wb_skel_video : Double = 2.0
+
+///|
+/// A video's ribs are sharp across and soft along: it renders an eighth of its height.
+let wb_skel_video_along : Double = 0.125
 
 ///|
 /// A card smaller than this on screen (points) is not drawn.
@@ -74,8 +90,13 @@ pub fn wb_normal_map_rgba() -> Option[Bytes] {
 ///|
 /// The portable GLSL ES 3.00 body (`ui::GpuPass::portable`): uniforms in `invar_u(0..3)` as `wb_skel_fill` packs them,
 /// the normal map in `invar_tex0`, the revealed picture in `invar_tex1`. Every sample takes level 0 explicitly, so the
-/// zone early-outs stay valid where derivatives in branches are not (WGSL).
+/// zone early-outs stay valid where derivatives in branches are not (WGSL). A video (`ml_video`)
+/// is `media_placeholder_glsl`'s, written in where `wb_brand_oklch` is known.
 pub fn wb_skeleton_shader() -> String {
+  wb_skeleton_shader_head() + media_placeholder_glsl.join("\n") + "\n" + wb_skeleton_shader_frag()
+}
+
+fn wb_skeleton_shader_head() -> String {
   "vec3 wb_oklch_to_srgb(float L, float C, float H_deg) {\n" +
   "  float rad = H_deg * 0.01745329252;\n" +
   "  float a = C * cos(rad);\n" +
@@ -120,7 +141,10 @@ pub fn wb_skeleton_shader() -> String {
   "  vec2 sg = 2.0 * step(vec2(0.5), h) - 1.0;\n" +
   "  vec4 raw = invar_tex0_lod(q, 0.0);\n" +
   "  return vec3((raw.rg * 2.0 - 1.0) * sg, raw.b);\n" +
-  "}\n" +
+  "}\n"
+}
+
+fn wb_skeleton_shader_frag() -> String {
   "vec3 wb_img(vec2 q, vec2 c0, vec2 c1) {\n" +
   "  return invar_tex1_lod(mix(c0, c1, clamp(q, vec2(0.0), vec2(1.0))), 0.0).rgb;\n" +
   "}\n" +
@@ -149,6 +173,7 @@ pub fn wb_skeleton_shader() -> String {
   "  vec3 frosted = dark < 0.5\n" +
   "    ? mix(bg, vec3(0.915, 0.922, 0.942), 0.52) + vec3((hgt - 0.5) * 0.11 + dif * 0.045 - 0.035)\n" +
   "    : mix(bg, vec3(0.165, 0.173, 0.200), 0.60) + vec3((hgt - 0.5) * 0.075 + dif * 0.035);\n" +
+  "  if (u0.y > 1.5) { return ml_video(uv, u2.zw, t, u0.z, frosted, nrm, hgt, dark, rm); }\n" +
   "  float rim = pow(max(0.0, 1.0 - nrm.z), 1.8);\n" +
   "  vec3 sheen = wb_brand_oklch(0.16 + 0.32 * hgt, 0.25) * rim * (dark < 0.5 ? 0.035 : 0.028);\n" +
   "  if (u0.y < 0.5) {\n" +
@@ -159,7 +184,7 @@ pub fn wb_skeleton_shader() -> String {
   "    float wy = mix(1.42, -0.44, eu);\n" +
   "    float wd = (uv.y - wy) + nrm.x * 0.065 + (hgt - 0.5) * 0.13;\n" +
   "    float env = exp(-(wd * wd) / (0.29 * 0.29)) * smoothstep(0.0, 0.12, usw) * (1.0 - smoothstep(0.84, 1.0, usw));\n" +
-  "    vec3 lv = normalize(vec3(0.24 * sin(t * 0.7), clamp(wy - uv.y, -0.6, 0.6) - 0.22, 0.78));\n" +
+  "    vec3 lv = normalize(vec3(0.24 * sin(t * 0.7180784), clamp(wy - uv.y, -0.6, 0.6) - 0.22, 0.78));\n" +
   "    vec3 hv = normalize(lv + vec3(0.0, 0.0, 1.0));\n" +
   "    float spec = pow(max(dot(nrm, hv), 0.0), 8.0);\n" +
   "    vec3 col;\n" +
@@ -261,7 +286,7 @@ pub fn wb_skel_reveal_scale(w : Double, h : Double, zoom : Double) -> Double {
 }
 
 ///|
-/// Writes the 16 uniforms in place (the spec's slots `u0..u15`): time (s, mod 600), mode, reveal progress, aspect;
+/// Writes the 16 uniforms in place (the spec's slots `u0..u15`): time (s, mod `wb_skel_clock_wrap_s`), mode, reveal progress, aspect;
 /// the ground's RGB and whether it is dark; seed, reduced motion, the crop (`0, 0, 1, 1`: the snapshot is already cropped)
 /// and the checker tiles (`0, 0`: the snapshot already holds the checkerboard).
 pub fn wb_skel_fill(
@@ -276,7 +301,7 @@ pub fn wb_skel_fill(
   reduced : Bool,
 ) -> Unit {
   let ts = t_ms / 1000.0
-  u[0] = ts - (ts / 600.0).floor() * 600.0
+  u[0] = ts - (ts / wb_skel_clock_wrap_s).floor() * wb_skel_clock_wrap_s
   u[1] = mode
   u[2] = reveal_p.max(0.0).min(1.0)
   u[3] = aspect.max(0.25).min(4.0)
@@ -295,7 +320,15 @@ pub fn wb_skel_fill(
 }
 
 ///|
-/// One whiteboard's GPU kit: the compiled pass and the normal map's texture, both bound to the board's canvas (gone
+/// The size in points a video's card `w x h` is drawn at (cap 2.0): as wide as it shows, its width at most
+/// `wb_skel_reveal_edge`.
+pub fn wb_skel_media_size(w : Double, h : Double, mode : Double) -> (Double, Double) {
+  let k = if w > wb_skel_reveal_edge { wb_skel_reveal_edge / w } else { 1.0 }
+  ((w * k).max(1.0), (h * k * if mode == wb_skel_video { wb_skel_video_along } else { 1.0 }).max(1.0))
+}
+
+///|
+/// One whiteboard's or chat's GPU kit: the compiled pass and the normal map's texture, both bound to the board's canvas (gone
 /// with it), and the one beat every running card draws on.
 pub struct WbSkelKit {
   owner : view::View
@@ -304,6 +337,8 @@ pub struct WbSkelKit {
   mut normal : Option[ui::ShaderTarget]
   mut normal_epoch : Int
   mut users : Int
+  // those that are over in a moment, and take every frame
+  mut quick : Int
   mut stop : Option[() -> Unit]
 }
 
@@ -316,6 +351,7 @@ pub fn WbSkelKit::new(owner : view::View) -> WbSkelKit {
     normal: None,
     normal_epoch: -1,
     users: 0,
+    quick: 0,
     stop: None,
   }
 }
@@ -364,9 +400,16 @@ pub fn WbSkelKit::normal_texture(self : WbSkelKit) -> Int {
 }
 
 ///|
-/// Joins the beat (started with its first user) and returns what leaves it; the last to leave stops it at once.
-pub fn WbSkelKit::join(self : WbSkelKit) -> () -> Unit {
+/// Joins the beat (started with its first user) and returns what leaves it; the last to leave stops it at once. While a
+/// `quick` user is on it, it comes with every frame of the screen.
+pub fn WbSkelKit::join(self : WbSkelKit, quick~ : Bool = false) -> () -> Unit {
   self.users = self.users + 1
+  if quick {
+    self.quick = self.quick + 1
+    if self.quick == 1 {
+      self.rest()
+    }
+  }
   if self.stop is None {
     self.tick()
   }
@@ -377,15 +420,26 @@ pub fn WbSkelKit::join(self : WbSkelKit) -> () -> Unit {
     }
     left.v = true
     self.users = self.users - 1
+    if quick {
+      self.quick = self.quick - 1
+    }
     if self.users <= 0 {
-      self.users = 0
-      match self.stop {
-        Some(f) => f()
-        None => ()
-      }
-      self.stop = None
+      self.rest()
     }
   }
+}
+
+fn WbSkelKit::rest(self : WbSkelKit) -> Unit {
+  match self.stop {
+    Some(f) => f()
+    None => ()
+  }
+  self.stop = None
+}
+
+fn WbSkelKit::period(self : WbSkelKit) -> Double {
+  let hz = hostapi::display_hz()
+  if self.quick > 0 && hz * wb_skel_beat_ms > 1000.0 { 1000.0 / hz } else { wb_skel_beat_ms }
 }
 
 fn WbSkelKit::tick(self : WbSkelKit) -> Unit {
@@ -393,11 +447,13 @@ fn WbSkelKit::tick(self : WbSkelKit) -> Unit {
     self.stop = None
     return
   }
-  self.stop = Some(ui::after(self.owner, wb_skel_beat_ms, fn() {
+  self.stop = Some(ui::after(self.owner, self.period(), fn() {
     self.stop = None
     if self.users > 0 {
       self.beat.set(self.beat.untracked() + 1)
-      self.tick()
+      if self.stop is None {
+        self.tick()
+      }
     }
   }, later=true))
 }
@@ -410,8 +466,9 @@ pub fn WbSkelKit::beating(self : WbSkelKit) -> Bool {
 
 ///|
 /// A running card's loading skeleton on the GPU, filling `parent`: drawn on the kit's beat while the card is on
-/// screen (`on_screen`), once only under reduced motion. `ok` is set false where it cannot draw, so the board shows
-/// its flat skeleton's sweep instead.
+/// screen (`on_screen`, asked on each beat; while `stands` is false it leaves the beat), one still frame under reduced
+/// motion. `ok` is set false where it cannot draw, so the board shows its flat skeleton's sweep instead. A
+/// video (`mode`) is uncovered here too: `land` says how far, None till then.
 pub fn wb_skeleton_gpu_layer(
   parent : view::View,
   kit : WbSkelKit,
@@ -421,41 +478,59 @@ pub fn wb_skeleton_gpu_layer(
   dark : () -> Bool,
   on_screen : () -> Bool,
   ok : signals::Signal[Bool],
+  mode~ : Double = wb_skel_image,
+  stands~ : () -> Bool = fn() { true },
+  land~ : () -> Option[Double] = fn() { None },
 ) -> Unit {
   let _ = parent.box(fn(g : view::View) -> Unit {
     let _ = g.over(view::Live::Is(true)).points(view::Live::Is(false))
-    let canvas = ui::GpuCanvas::new(g, cap=1.0)
+    let media = mode != wb_skel_image
+    let canvas = ui::GpuCanvas::new(g, cap=if media { 2.0 } else { 1.0 })
     let _ = canvas.show_in(g)
-    let seed = wb_skel_seed(nid)
+    let seed = if media { 0.0 } else { wb_skel_seed(nid) }
     let uniforms : Array[Double] = Array::make(16, 0.0)
     let inputs : Array[Int] = [0]
     let reduced = signals::untracked(fn() { ui::reduced_motion() })
     let draw = fn() -> Bool {
+      let (w, h) = size()
+      // (not laid out yet: drawn as it is)
+      if w <= 0.0 || h <= 0.0 {
+        return true
+      }
       let tex = kit.normal_texture()
       if tex == 0 {
         return false
       }
       inputs[0] = tex
-      let (w, h) = size()
-      let (pw, ph) = wb_skel_load_px(w, h)
-      wb_skel_fill(uniforms, g.cause_at(), 0.0, 0.0, w / h.max(1.0), ground(), dark(), seed, reduced)
+      let (pw, ph) = if media { wb_skel_media_size(w, h, mode) } else { wb_skel_load_px(w, h) }
+      wb_skel_fill(uniforms, g.cause_at(), mode, land().unwrap_or(0.0), w / h.max(1.0), ground(), dark(), seed, reduced)
+      if media {
+        uniforms[10] = w
+        uniforms[11] = h
+      }
       canvas.draw(kit.pass, pw, ph, uniforms~, inputs~)
     }
-    let fail = fn() {
-      if ok.untracked() {
+    let shown = fn() {
+      if !signals::untracked(draw) && ok.untracked() {
         ok.set(false)
       }
     }
     if reduced {
-      if !signals::untracked(fn() { draw() }) {
-        fail()
-      }
+      // (drawn again only as what the frame is made of changes)
+      g.reacts(fn() { (size(), ground(), dark(), g.pixel_scale(), ui::gpu_surface_epoch()) }, fn(_s : ((Double, Double), Int64, Bool, Double, Int)) { shown() }, at_start=true)
       return
     }
-    g.owns(kit.join())
-    g.reacts(fn() { kit.beat.get() }, fn(_b : Int) {
-      if on_screen() && !draw() {
-        fail()
+    let leave = signals::ref_new(fn() { () })
+    g.owns(fn() { (leave.v)() })
+    g.reacts(fn() { (stands(), land() is Some(_)) }, fn(s : (Bool, Bool)) {
+      let join = if s.0 { kit.join(quick=s.1) } else { fn() { () } }
+      (leave.v)()
+      leave.v = join
+    }, at_start=true)
+    // (another card may keep the beat going while this one is out of sight)
+    g.reacts(fn() { (kit.beat.get(), size()) }, fn(_b : (Int, (Double, Double))) {
+      if stands() && on_screen() {
+        shown()
       }
     }, at_start=true)
   })
@@ -517,7 +592,7 @@ pub fn wb_reveal_gpu_layer(
         _ => None
       }
     }
-    g.owns(kit.join())
+    g.owns(kit.join(quick=true))
     g.reacts(fn() { kit.beat.get() }, fn(_b : Int) {
       let p = match progress() {
         Some(p) => p

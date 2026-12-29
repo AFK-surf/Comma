@@ -1,0 +1,120 @@
+import "fs"
+import "json"
+import "base_codec"
+import "station_sys"
+import "agent_supervisor"
+
+let FILE_PART : Int64 = 262144L
+let MAX_TASK_FILE : Int64 = 1073741824L
+
+struct TaskFile {
+  name : String
+  path : String
+  size : Int64
+}
+
+struct Posting {
+  task : String
+  session : String
+  files : ImmArray[TaskFile]
+}
+
+fn task_safe_name(name : String) -> String {
+  let b = name.to_bytes()
+  let mut start = 0
+  while start < b.length() && b[start].to_int() == 46 { start = start+1 }
+  if start == b.length() { return "file" }
+  let mut end = start
+  while end < b.length() {
+    let c = b[end].to_int()
+    if end-start >= 176 && (c & 192) != 128 { break }
+    if c < 32 || c == 47 || c == 92 || (fs::is_windows() && (c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124)) { b[end] = 95.to_byte() }
+    end = end+1
+  }
+  b.slice(start,end).to_string()
+}
+
+fn task_file_size(w : World, path : String) -> Int64 {
+  match fs::stat(w,path) {
+    Ok(m) if m.kind is fs::FileKind::File => m.size
+    _ => -1L
+  }
+}
+
+fn stage_task_files(w : World, workspace : String, args : json::JsonValue) -> Result[Array[TaskFile],String] {
+  let paths = match json_get_field(args,"files") {
+    None => return Ok([])
+    Some(json::JsonValue::JArr(a)) if a.length() <= 10 => a
+    _ => return Err("files must be an array of at most 10 paths")
+  }
+  let dir = fs::join(workspace,"uploads")
+  let planned : Array[(String,TaskFile)] = []
+  let mut total = 0L
+  for item in paths {
+    let given = match item { json::JsonValue::JStr(s) if s != "" => s; _ => return Err("invalid attachment path") }
+    let src = station_sys::resolve_under(workspace,given)
+    let name = basename_for_platform(src,fs::is_windows())
+    let size = task_file_size(w,src)
+    if size < 0L { return Err("not a file: "+given) }
+    if size > MAX_TASK_FILE-total { return Err("attachments exceed 1 GiB total") }
+    total = total+size
+    let path = fs::join(dir,agent_supervisor::generate_uuid_v4()?+"-"+task_safe_name(name))
+    planned.push((src,TaskFile::{name,path,size}))
+  }
+  let files : Array[TaskFile] = []
+  if planned.length()>0 && fs::create_dir_all(w,dir) is Err(_) { return Err("cannot create uploads") }
+  for item in planned {
+    let (src,f) = item
+    match fs::copy_file_exclusive(w,src,f.path) {
+      Ok(n) if n == f.size => files.push(f)
+      result => {
+        if result is Ok(_) { let _ = fs::remove_file(w,f.path) }
+        for old in files { let _ = fs::remove_file(w,old.path) }
+        return Err("cannot stage "+f.name)
+      }
+    }
+  }
+  Ok(files)
+}
+
+fn task_file_json(files : Array[TaskFile], local : Bool) -> json::JsonValue {
+  let a : Array[json::JsonValue] = []
+  for f in files {
+    a.push(json::JsonValue::JObj([json::field("name",json::JsonValue::JStr(f.name)),json::field("size",json::JsonValue::JInt(f.size)),if local { json::field("path",json::JsonValue::JStr(f.path)) } else { json::field("index",json::JsonValue::JInt(a.length().to_int64())) }]))
+  }
+  json::JsonValue::JArr(a)
+}
+
+fn missing_part(reason : String) -> json::JsonValue {
+  json::JsonValue::JObj([json::field("missing",json::JsonValue::JStr(reason))])
+}
+
+// As in Monoid comma_proto_io, read only files of a pending post.
+fn TaskOutboundBridge::posted_file(self : TaskOutboundBridge, peer : String, params : json::JsonValue) -> json::JsonValue {
+  let key = json_get_str(params,"key").unwrap_or("")
+  let task = json_get_str(params,"task").unwrap_or("")
+  let index = match json_get_field(params,"index") { Some(json::JsonValue::JInt(n)) if n>=0L => n; _ => return missing_part("no such post") }
+  let offset = match json_get_field(params,"offset") { Some(json::JsonValue::JInt(n)) if n>=0L => n; _ => 0L }
+  let active = self.routes.with_lock(fn(routes) {
+    match routes.get(peer) {
+      Some(r) => r.posting.with_lock(fn(m) { m.get(key) })
+      None => None
+    }
+  })
+  let p = match active {
+    Some(v) if v.task == task && json_get_str(params,"session").unwrap_or(v.session) == v.session => v
+    _ => return missing_part("no such post")
+  }
+  if index >= p.files.length().to_int64() { return missing_part("no such file") }
+  let f = p.files[index.to_int()]
+  let len = if offset>=f.size { 0L } else if f.size-offset>FILE_PART { FILE_PART } else { f.size-offset }
+  match station_sys::read_range(f.path,if len == 0L { 0L } else { offset },len) {
+    Some(chunk) if chunk.length().to_int64() == len => json::JsonValue::JObj([
+      json::field("name",json::JsonValue::JStr(f.name)),
+      json::field("size",json::JsonValue::JInt(f.size)),
+      json::field("offset",json::JsonValue::JInt(offset)),
+      json::field("data",json::JsonValue::JStr(base_codec::base64_encode(chunk))),
+    ])
+    _ => missing_part("no longer on its station")
+  }
+}

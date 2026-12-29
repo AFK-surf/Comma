@@ -44,13 +44,27 @@ struct MoreLink {
   mut kept : Array[KeptFile]
   mut pictures_seen : Array[String]
   mut progress_seen : Array[(String, Int64)]
+  // Bounded local image bytes retained across Send -> upload -> SalixMessage transition so outgoing images
+  // stay rendered at 0ms and seed Core's media cache on upload completion (max 16 entries / 32 MB).
+  outgoing_pictures : Array[OutgoingPicture]
   // The dictation whose transcription the model waits on ("" none), and how many were sent (dictation.pion).
   mut dictating : String
   mut dictations : Int
 }
 
+struct OutgoingPicture {
+  key : String
+  workspace_id : String
+  bytes : Bytes
+  mime : String
+  mut seeded : Bool
+}
+
+let OUTGOING_PICTURES_MAX : Int = 16
+let OUTGOING_PICTURES_BYTES_MAX : Int = 33554432
+
 fn MoreLink::new() -> MoreLink {
-  MoreLink::{ opened: [], conn_ver: -1, seat_page_seen: 0, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::ThreadAttachments::new(), kept: [], pictures_seen: [], progress_seen: [], dictating: "", dictations: 0 }
+  MoreLink::{ opened: [], conn_ver: -1, seat_page_seen: 0, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::ThreadAttachments::new(), kept: [], pictures_seen: [], progress_seen: [], outgoing_pictures: [], dictating: "", dictations: 0 }
 }
 
 // Another account (or none): nothing of the one before is kept.
@@ -63,7 +77,81 @@ fn MoreLink::forget(self : MoreLink) -> Unit {
   self.kept = []
   self.pictures_seen = []
   self.progress_seen = []
+  self.outgoing_pictures.clear()
   self.dictating = ""
+}
+
+fn MoreLink::keep_outgoing_picture(self : MoreLink, key : String, workspace_id : String, bytes : Bytes, mime : String, seeded~ : Bool = false) -> Unit {
+  if key == "" || bytes.length() <= 0 || bytes.length() > comma_protocol::FILE_READ_MAX || !mime.starts_with("image/") {
+    return
+  }
+  let next : Array[OutgoingPicture] = []
+  let mut already_seeded = seeded
+  for p in self.outgoing_pictures {
+    if p.key != key {
+      next.push(p)
+    } else if p.seeded {
+      already_seeded = true
+    }
+  }
+  next.push(OutgoingPicture::{ key, workspace_id, bytes, mime, seeded: already_seeded })
+  let mut total = 0
+  for p in next {
+    total = total + p.bytes.length()
+  }
+  let mut drop = 0
+  while drop < next.length() - 1 && (next.length() - drop > OUTGOING_PICTURES_MAX || total > OUTGOING_PICTURES_BYTES_MAX) {
+    total = total - next[drop].bytes.length()
+    drop = drop + 1
+  }
+  self.outgoing_pictures.clear()
+  for i in drop..<next.length() {
+    self.outgoing_pictures.push(next[i])
+  }
+}
+
+fn MoreLink::outgoing_picture(self : MoreLink, key : String) -> Option[(Bytes, String)] {
+  for p in self.outgoing_pictures {
+    if p.key == key {
+      return Some((p.bytes, p.mime))
+    }
+  }
+  None
+}
+
+fn Bridge::seed_uploaded_image(self : Bridge, workspace_id : String, path : String, name : String, bytes : Bytes, mime~ : String = "", upload_key~ : String = "") -> Unit {
+  if path == "" || bytes.length() <= 0 || bytes.length() > comma_protocol::FILE_READ_MAX {
+    return
+  }
+  let resolved_mime = if mime != "" { mime } else { comma_protocol::infer_mime_from_name(name) }
+  if !resolved_mime.starts_with("image/") {
+    return
+  }
+  let core = self.ports.core
+  let mut group_id = if upload_key != "" { core.group_upload_group(upload_key).unwrap_or("") } else { "" }
+  if group_id == "" && workspace_id != "" {
+    for w in core.workspaces() {
+      if w.id == workspace_id {
+        group_id = w.group_id
+        break
+      }
+    }
+    // Never fall back to the active workspace when an explicit workspace_id was recorded:
+    // prevents cross-workspace cache pollution if the user switched workspaces mid-upload.
+    if group_id == "" {
+      return
+    }
+  }
+  if group_id == "" && upload_key == "" {
+    group_id = self.ws_group().1
+  }
+  if group_id == "" {
+    return
+  }
+  let src = comma_protocol::FileSource::GroupFile(group_id, "", path)
+  if core.media(src) is comma_core::MediaRead::MediaNone {
+    (self.ports.dispatch)(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::SeedMedia(src, to_imm(bytes), resolved_mime)))
+  }
 }
 
 ///|
@@ -201,7 +289,12 @@ fn Bridge::attachments_from_core(self : Bridge) -> Unit {
       match it.status {
         comma_app_state::AttachmentStatus::Uploading | comma_app_state::AttachmentStatus::Queued =>
           match core_st {
-            Some(comma_core::GroupUpload::Uploaded(p)) => next = next.uploaded(it.key, Ok(p))
+            Some(comma_core::GroupUpload::Uploaded(p)) => {
+              next = next.uploaded(it.key, Ok(p))
+              if x.file_kept(it.key) is Some(f) && f.bytes.length() > 0 && comma_app_state::kind_of_name(f.name) == comma_app_state::FileKind::KindImage {
+                self.seed_uploaded_image(f.workspace_id, p, f.name, f.bytes)
+              }
+            }
             Some(comma_core::GroupUpload::UploadFailed(e)) => next = next.uploaded(it.key, Err(e))
             _ =>
               match core.group_upload_progress(it.key) {
@@ -278,9 +371,23 @@ fn Bridge::keep_files(self : Bridge) -> Unit {
         on = true
       }
     }
+    let is_img = comma_app_state::kind_of_name(f.name) == comma_app_state::FileKind::KindImage
+    let upload_st = self.ports.core.group_upload(f.key)
+    let uploaded = upload_st is Some(comma_core::GroupUpload::Uploaded(_))
+    if is_img && f.bytes.length() > 0 {
+      let mut did_seed = false
+      match upload_st {
+        Some(comma_core::GroupUpload::Uploaded(p)) => {
+          self.seed_uploaded_image(f.workspace_id, p, f.name, f.bytes, upload_key=f.key)
+          did_seed = true
+        }
+        _ => ()
+      }
+      if !on {
+        x.keep_outgoing_picture(f.key, f.workspace_id, f.bytes, comma_protocol::infer_mime_from_name(f.name), seeded=did_seed)
+      }
+    }
     if on {
-      let is_img = comma_app_state::kind_of_name(f.name) == comma_app_state::FileKind::KindImage
-      let uploaded = self.ports.core.group_upload(f.key) is Some(comma_core::GroupUpload::Uploaded(_))
       // Release completed non-image raw-byte buffers promptly so uploaded files do not stay resident in RAM.
       let item = if !is_img && uploaded && f.bytes.length() > 0 && x.attachments.thread_of(f.key) != Some(comma_app_state::new_task_thread) {
         KeptFile::{ ..f, bytes: Bytes::new(0) }
@@ -561,25 +668,35 @@ pub fn Bridge::station_files_room(self : Bridge, thread : String) -> Option[Int]
   Some(if held < comma_app_state::STATION_FILES_MAX { comma_app_state::STATION_FILES_MAX - held } else { 0 })
 }
 
+///|
+/// Single source of truth for whether `thread` stages non-image disk paths via local-file snapshots
+/// (rather than uploading them against the per-message upload limit).
+pub fn Bridge::stages_local_files(self : Bridge, thread : String) -> Bool {
+  comma_app_state::takes_local_files(thread) && self.attachment_station(thread) == "" && comma_app_state::quick_chat_thread_workspace(thread).is_none() && self.ports.core.task_together(self.resolve_thread_conv(thread)).is_none() && self.local_files_ready_for(self.upload_workspace_for(thread))
+}
+
 // Apply the same limits to paths and bytes. Only admitted files consume slots or memory.
 // Screen selections (including their optional logs) have their own all-or-nothing admission.
-fn Bridge::admit_uploads(self : Bridge, thread : String, files : Array[(String, String, Int64)], pasted : Bool, buffered : Bool, limit : Int64, disk~ : Bool = false) -> Array[String] {
+fn Bridge::admit_uploads(self : Bridge, thread : String, files : Array[(String, String, Int64)], pasted : Bool, buffered : Bool, limit : Int64, local_flags~ : Option[Array[Bool]] = None) -> Array[String] {
   let all = self.more.attachments
   let draft = all.of(thread)
-  let apart = comma_app_state::takes_local_files(thread)
   let mut room = comma_app_state::ATTACHMENTS_MAX - draft.attachment_count(include_local=false) - signals::untracked(fn() { self.model.attachments_for(thread).length() })
   let mut local_room = comma_app_state::LOCAL_FILES_MAX - draft.local_files().0
   // (a station's Task: of both kinds together)
   let mut both = self.station_files_room(thread)
   let failures : Array[(String, String)] = []
   let fresh : Array[(String, String, Int64)] = []
+  let fresh_local : Array[Bool] = []
   let mut used_bytes = if buffered { self.more.buffered_bytes() } else { 0L }
   let mut skipped_limit = 0
   let mut skipped_local = 0
   let mut skipped_mem = 0
-  for f in files {
+  for i, f in files {
     if all.thread_of(f.0) is Some(_) { continue }
-    let local = apart && disk && !comma_app_state::is_upload_image(f.1)
+    let local = match local_flags {
+      Some(flags) => i < flags.length() && flags[i]
+      None => false
+    }
     let why = if f.2 > limit {
       comma_app::msg("chat_attachment_too_large", args=[("limit", comma_app_state::size_label(limit))])
     } else if both == Some(0) || (!local && room <= 0) {
@@ -593,6 +710,7 @@ fn Bridge::admit_uploads(self : Bridge, thread : String, files : Array[(String, 
       comma_app::msg("chat_attach_refused_budget", args=[("count", "1")])
     } else {
       fresh.push(f)
+      fresh_local.push(local)
       if local { local_room -= 1 } else { room -= 1 }
       if both is Some(n) { both = Some(n - 1) }
       if buffered { used_bytes += f.2 }
@@ -602,7 +720,7 @@ fn Bridge::admit_uploads(self : Bridge, thread : String, files : Array[(String, 
       failures.push((f.1, why))
     }
   }
-  let (next, start) = draft.add_uploads(fresh, pasted, max_bytes=limit, disk=disk && apart)
+  let (next, start) = draft.add_uploads(fresh, pasted, max_bytes=limit, local_flags=Some(fresh_local))
   self.more.attachments = all.with(thread, next)
   self.retain_refusals(thread, failures)
   if skipped_limit > 0 {
@@ -668,24 +786,28 @@ fn Bridge::send_kept(self : Bridge, thread : String, f : KeptFile) -> Unit {
 /// Local disk files dropped on or picked for `thread`'s composer: (key, name, local_path, size) each.
 /// Streamed in chunks from disk via `Effect::HttpFile` (`CoreCmd::UploadGroupFilePath`); no file bytes are held in
 /// bridge or core memory.
-pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(String, String, String, Int64)]) -> Unit {
+pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(String, String, String, Int64)], previews~ : Map[String, Bytes] = Map::new()) -> Unit {
   let station = self.attachment_station(thread)
   let limit = if station != "" { comma_app_state::station_file_limit } else { comma_app_state::ATTACHMENT_MAX_BYTES }
+  let use_local_snap = self.stages_local_files(thread)
   let sizes : Array[(String, String, Int64)] = []
-  for f in files { sizes.push((f.0, f.1, f.3)) }
-  let start = self.admit_uploads(thread, sizes, false, false, limit, disk=true)
+  let locals : Array[Bool] = []
+  for f in files {
+    sizes.push((f.0, f.1, f.3))
+    locals.push(use_local_snap && f.2 != "" && !comma_app_state::is_local_image_name(f.1))
+  }
+  let start = self.admit_uploads(thread, sizes, false, false, limit, local_flags=Some(locals))
   let ws = self.upload_workspace_for(thread)
   let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
-  let together = self.ports.core.task_together(self.resolve_thread_conv(thread)) is Some(_)
-  // (a new Task's files and a card's are uploaded, each: neither sends what is staged)
-  let use_local_snap = comma_app_state::takes_local_files(thread) && station == "" && !together && self.local_files_ready_for(ws)
+  let kept_ws = if explicit_ws != "" { explicit_ws } else { ws }
   for f in files {
     if start.contains(f.0) {
-      if use_local_snap && f.2 != "" && !is_local_image_name(f.1) {
+      if use_local_snap && f.2 != "" && !comma_app_state::is_local_image_name(f.1) {
         self.stage_local_file(thread, f.0, f.1, f.2, f.3)
         self.more.attachments = self.more.attachments.with(thread, self.more.attachments.of(thread).mark_local_staged(f.0))
       } else {
-        self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: Bytes::new(0), path: f.2, size: f.3, workspace_id: explicit_ws, photo: false })
+        let preview_bytes = previews.get(f.0).unwrap_or(Bytes::new(0))
+        self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: preview_bytes, path: f.2, size: f.3, workspace_id: kept_ws, photo: false })
         if station != "" {
           (self.ports.dispatch)(comma_core::CoreCmd::UploadStationFile(f.0, thread, station, f.1, f.2, f.3, ImmArray::new()))
         } else if !self.upload_to_task(thread, f.0, f.1, f.2, f.3, Bytes::new(0)) {

@@ -539,9 +539,15 @@ describe("board side", () => {
 
     const api = client();
     const view = render(tree(api, null));
-    await screen.findByTestId("whiteboard-empty-state");
+    await waitFor(() =>
+      expect(screen.getByTestId("whiteboard-panel")).toHaveAttribute(
+        "data-board-ready",
+        "true"
+      )
+    );
+    expect(screen.queryByTestId("whiteboard-empty-state")).toBeNull();
     const flightId = fly();
-    // The picture on its way is the board's content: no empty state under it.
+    // Empty canvas stays clean without empty-state copy before or during inbound flight.
     expect(screen.queryByTestId("whiteboard-empty-state")).toBeNull();
     view.rerender(
       tree(api, {

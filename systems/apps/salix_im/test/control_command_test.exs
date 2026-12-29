@@ -1070,14 +1070,15 @@ defmodule SalixIM.ControlCommandTest do
     setup [:ingress_setup, :noop_agent_delivery]
 
     test "telegram delivers a command as ordinary agent input", ctx do
-      connect = runtime_connect(ctx, "telegram", %{"bot_token" => "tg-token"})
+      connect =
+        runtime_connect(ctx, "telegram", %{"bot_token" => "tg-token", "allowed_chat_ids" => ["5"]})
 
       update = %{
         "update_id" => 4242,
         "message" => %{
           "message_id" => 7,
           "text" => "<salix-command>compact</salix-command>",
-          "chat" => %{"id" => 99, "type" => "group"},
+          "chat" => %{"id" => 5, "type" => "private"},
           "from" => %{"id" => 5, "username" => "alice"}
         }
       }

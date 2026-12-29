@@ -207,10 +207,22 @@ fn fw_collapse_breaks(s : String) -> String {
 /// `text` as a send into a Task together keeps it (forwardMessage.ts `forwardedText`).
 pub fn forwarded_text(text : String) -> String {
   let lines : Array[String] = []
+  let mut skip_home_widget = false
   // (FILE_LINE before INTERNAL_LINK, COMMA_URI and the paths, as the server's order cuts: a file line is known by its
   // path as written; none of those spans a line break, so each line is cut on its own)
   for l in fw_without_comma_fences(text).split("\n") {
     let line = l.to_string()
+    let trimmed = line.trim(" \t\r").to_string()
+    if trimmed == "Attached text from home_widget:" {
+      skip_home_widget = true
+      continue
+    }
+    if skip_home_widget {
+      if line.starts_with(">") {
+        continue
+      }
+      skip_home_widget = false
+    }
     let kept = if fw_file_line(line) { "" } else { fw_inline_clean(line) }
     if !fw_file_list_headers.contains(kept.trim(" \t\r\n").to_string()) {
       lines.push(kept)

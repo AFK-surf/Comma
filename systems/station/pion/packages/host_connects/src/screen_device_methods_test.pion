@@ -1,0 +1,1239 @@
+import "fs"
+import "host_runtime"
+import "json"
+import "os"
+import "proc"
+import "thread"
+
+// Deterministic unit tests for Wave S9 `screen_links`, `screen` (iOS Simulators),
+// JS Unicode trim, screenshot storage, and cancellable bounded subprocess execution.
+// Zero calls to real wall clocks, sleep, or OS randomness (determinism.sh compliant).
+
+fn sd_test_png(width : Int, height : Int) -> Bytes {
+  let sb = StringBuilder::new()
+  // 8-byte PNG signature
+  sb.write_byte(0x89.to_byte())
+  sb.write_byte(0x50.to_byte())
+  sb.write_byte(0x4E.to_byte())
+  sb.write_byte(0x47.to_byte())
+  sb.write_byte(0x0D.to_byte())
+  sb.write_byte(0x0A.to_byte())
+  sb.write_byte(0x1A.to_byte())
+  sb.write_byte(0x0A.to_byte())
+  // IHDR length (13)
+  sb.write_byte(0.to_byte())
+  sb.write_byte(0.to_byte())
+  sb.write_byte(0.to_byte())
+  sb.write_byte(13.to_byte())
+  // "IHDR"
+  sb.write_string("IHDR")
+  // width BE
+  sb.write_byte(((width >> 24) & 0xFF).to_byte())
+  sb.write_byte(((width >> 16) & 0xFF).to_byte())
+  sb.write_byte(((width >> 8) & 0xFF).to_byte())
+  sb.write_byte((width & 0xFF).to_byte())
+  // height BE
+  sb.write_byte(((height >> 24) & 0xFF).to_byte())
+  sb.write_byte(((height >> 16) & 0xFF).to_byte())
+  sb.write_byte(((height >> 8) & 0xFF).to_byte())
+  sb.write_byte((height & 0xFF).to_byte())
+  sb.to_string().to_bytes()
+}
+
+fn sd_test_json(raw : String) -> json::JsonValue {
+  match json::parse(raw) {
+    Ok(v) => v
+    Err(e) => panic("bad test json: " + e)
+  }
+}
+
+fn sd_test_str(v : json::JsonValue, key : String) -> String {
+  match sd_strict_string_field(v, key) {
+    Some(s) => s
+    None => ""
+  }
+}
+
+test "S9: js_unicode_trim, js_utf16_len, js_slice_utf16, and encodeURIComponent match ECMA-262" {
+  // NBSP (U+00A0), EM SPACE (U+2003), IDEOGRAPHIC SPACE (U+3000), BOM (U+FEFF), LINE SEP (U+2028)
+  let padded = "\u{FEFF}\u{00A0}\u{2003} \t hello\u{2028}world \u{3000}\r\n"
+  assert(js_unicode_trim(padded) == "hello\u{2028}world", "unicode trim failed")
+  assert(js_unicode_trim("\u{00A0}\u{1680}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}") == "", "all-ws must trim empty")
+  assert(js_contains_whitespace("a\u{00A0}b"), "NBSP must count as JS whitespace")
+  assert(js_contains_whitespace("a\u{3000}b"), "ideographic space must count as JS whitespace")
+  assert(!js_contains_whitespace("android:emulator-5554"), "plain serial has no whitespace")
+
+  // UTF-16 code unit length & slicing (4-byte emoji = 2 UTF-16 code units).
+  assert(js_utf16_len("abc") == 3, "ascii utf16 len")
+  assert(js_utf16_len("a\u{1F600}b") == 4, "surrogate pair utf16 len must be 4")
+  assert(js_slice_utf16("a\u{1F600}b", 2) == "a", "must not split surrogate pair")
+  assert(js_slice_utf16("a\u{1F600}b", 3) == "a\u{1F600}", "3 units fits a + emoji")
+
+  // encodeURIComponent parity for screen links.
+  assert(
+    screen_link("dev_1", "android:emulator-5554") == "comma:screen/dev_1/android%3Aemulator-5554",
+    "screen_link colon encoding mismatch",
+  )
+  assert(
+    screen_link("dev/a b", "simulator:0702F8CC-2E2A-4D0A-8401-C37FA01E1646") ==
+    "comma:screen/dev%2Fa%20b/simulator%3A0702F8CC-2E2A-4D0A-8401-C37FA01E1646",
+    "screen_link slash/space encoding mismatch",
+  )
+  assert(js_encode_uri_component("-_.!~*'()") == "-_.!~*'()", "unreserved URI chars must not be encoded")
+}
+
+test "S9: screen_links respects device_mode, scope gate, device_id, catalog filtering, and 24-item cap" (w : World) {
+  let stop = AtomicInt::new(0)
+  let cfg_dev = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Full,
+    conn_scope: "",
+  }
+  let scope_dev = init_runtime_scope_state(w, cfg_dev)
+  let pt_dev = process_table_new(stop)
+  let ss_dev = stream_session_new(stop, Mutex::new([]), Mutex::new(None))
+
+  // 1. Before connected (empty device_id) -> unavailable message.
+  let r_no_dev = dispatch_request_with_stream(
+    w,
+    cfg_dev,
+    scope_dev,
+    pt_dev,
+    ss_dev,
+    1L,
+    stop,
+    "sl-0",
+    "screen_links",
+    json::JsonValue::JObj([]),
+  ).reply
+  let j_no_dev = host_runtime::encode_message_json(r_no_dev)
+  assert(j_no_dev.contains("\"device_id\":\"\"") && j_no_dev.contains("does not know its device yet"), "before connected: " + j_no_dev)
+
+  // 2. Connected device without mesh catalog -> NOT_SERVED unavailable message.
+  ss_dev.open_generation(1L)
+  ss_dev.set_connected(
+    1L,
+    true,
+    StatusIdentity::{
+      run_id: "run-1",
+      device_id: "dev-bb-01",
+      connector_id: "conn-1",
+      owner_user_id: "usr-1",
+      generation: 1L,
+    },
+  )
+  let r_unserved = dispatch_request_with_stream(
+    w,
+    cfg_dev,
+    scope_dev,
+    pt_dev,
+    ss_dev,
+    1L,
+    stop,
+    "sl-1",
+    "screen_links",
+    json::JsonValue::JObj([]),
+  ).reply
+  let j_unserved = host_runtime::encode_message_json(r_unserved)
+  assert(
+    j_unserved.contains("\"device_id\":\"dev-bb-01\"") &&
+    j_unserved.contains("\"screens\":[]") &&
+    j_unserved.contains("\"bootable_simulators\":[]") &&
+    j_unserved.contains("\"startable_avds\":[]") &&
+    j_unserved.contains("this computer serves no screen views now"),
+    "unserved response mismatch: " + j_unserved,
+  )
+
+  // 3. Catalog with display, simulator, android phone, invalid entries (`app`, bad chars), and >24 avds -> `more: true`.
+  let screens_arr : Array[CatalogScreen] = [
+    CatalogScreen::{ id: "app", kind: "desktop", title: "App", phone: false },
+    CatalogScreen::{ id: "display", kind: "desktop", title: "Ignored", phone: false },
+    CatalogScreen::{ id: "android:emulator-5554", kind: "android", title: "Pixel 9 · Android 16", phone: false },
+    CatalogScreen::{ id: "android:PHONE123", kind: "android", title: "My Phone", phone: true },
+    CatalogScreen::{ id: "android:bad/slash", kind: "android", title: "Bad", phone: false },
+    CatalogScreen::{ id: "android:bad\u{00A0}ws", kind: "android", title: "BadWS", phone: false },
+    CatalogScreen::{ id: "simulator:0702F8CC-2E2A-4D0A-8401-C37FA01E1646", kind: "simulator", title: "", phone: false },
+  ]
+  let sims_arr : Array[BootableSimulator] = [
+    BootableSimulator::{ udid: "11111111-1111-1111-1111-111111111111", title: "iPhone 17 · iOS 26.2" },
+  ]
+  let avds_arr : Array[String] = []
+  let mut k = 0
+  while k < 26 {
+    avds_arr.push("Pixel_AVD_" + k.to_string())
+    k = k + 1
+  }
+  pt_dev.screen_device.set_catalog(
+    Some(
+      ScreenCatalog::{
+        screens: screens_arr.to_imm(),
+        simulators: sims_arr.to_imm(),
+        avds: avds_arr.to_imm(),
+        refused: "",
+        devices_unavailable: "no adb",
+      },
+    ),
+  )
+  let r_cat = dispatch_request_with_stream(
+    w,
+    cfg_dev,
+    scope_dev,
+    pt_dev,
+    ss_dev,
+    1L,
+    stop,
+    "sl-2",
+    "screen_links",
+    json::JsonValue::JObj([]),
+  ).reply
+  let j_cat = host_runtime::encode_message_json(r_cat)
+  assert(j_cat.contains("\"link\":\"comma:screen/dev-bb-01/display\",\"kind\":\"display\",\"title\":\"Display\""), "missing display link: " + j_cat)
+  assert(j_cat.contains("\"link\":\"comma:screen/dev-bb-01/android%3Aemulator-5554\""), "missing emulator link: " + j_cat)
+  assert(j_cat.contains("\"link\":\"comma:screen/dev-bb-01/android%3APHONE123\"") && j_cat.contains("\"phone\":true"), "missing phone link: " + j_cat)
+  assert(!j_cat.contains("bad%2Fslash") && !j_cat.contains("BadWS") && !j_cat.contains("\"title\":\"App\""), "invalid screens must be filtered: " + j_cat)
+  assert(j_cat.contains("\"more\":true"), "26 avds must set more:true: " + j_cat)
+  assert(!j_cat.contains("Pixel_AVD_24"), "avds must be capped at 24: " + j_cat)
+  assert(j_cat.contains("\"android_unavailable\":\"no adb\""), "missing android_unavailable: " + j_cat)
+
+  // 4. Non-device connection refused with exact Node message.
+  let cfg_wl = ConnectorConfig::{ ..default_connector_config(), device_mode: false, conn_scope: "" }
+  let r_wl = dispatch_request(w, cfg_wl, "sl-wl", "screen_links", json::JsonValue::JObj([]))
+  let j_wl = host_runtime::encode_message_json(r_wl)
+  assert(j_wl.contains("this connection is not a computer's own: it has no screens to link"), "non-device refusal mismatch: " + j_wl)
+
+  // 5. Scoped local_file_read (read/off) refused by scope gate.
+  let cfg_ro = ConnectorConfig::{
+    ..default_connector_config(),
+    device_mode: true,
+    device_access: AccessLevel::Read,
+    conn_scope: SCOPE_LOCAL_FILE_READ,
+  }
+  let r_ro = dispatch_request(w, cfg_ro, "sl-ro", "screen_links", json::JsonValue::JObj([]))
+  let j_ro = host_runtime::encode_message_json(r_ro)
+  assert(j_ro.contains("method \\\"screen_links\\\" is not permitted for a local_file_read station"), "scoped refusal mismatch: " + j_ro)
+
+  pt_dev.shutdown(w)
+}
+
+test "S9: simulator parsers (runtimeName, devicesOf, bootsOf, screenOf, SimInput)" {
+  assert(sim_runtime_name("com.apple.CoreSimulator.SimRuntime.iOS-26-2") == "iOS 26.2", "iOS runtime")
+  assert(sim_runtime_name("com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4") == "iOS 27.2", "single-device runtime")
+  assert(sim_runtime_name("com.apple.CoreSimulator.SimRuntime.xrOS-2-0") == "visionOS 2.0", "xrOS -> visionOS")
+
+  let sim_json = sd_test_json(
+    "{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-26-2\":[{\"udid\":\"0702f8cc-2e2a-4d0a-8401-c37fa01e1646\",\"name\":\"iPhone 17 Pro\",\"state\":\"Booted\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro\"},{\"udid\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"Off\",\"state\":\"Shutdown\",\"isAvailable\":false}],\"com.apple.CoreSimulator.SimRuntime.watchOS-11-0\":[{\"udid\":\"22222222-2222-2222-2222-222222222222\",\"name\":\"Watch\",\"state\":\"Booted\",\"isAvailable\":true}]}}",
+  )
+  let devs = sim_devices_of(sim_json)
+  assert(devs.length() == 1, "only available iOS device expected")
+  assert(devs[0].udid == "0702F8CC-2E2A-4D0A-8401-C37FA01E1646" && devs[0].booted && devs[0].runtime == "iOS 26.2", "parsed sim device mismatch")
+
+  let ps_text = "  1234 Mon Dec 28  9:10:11 2026 /Library/Developer/CoreSimulator/Runtime/launchd_sim /Users/u/Library/Developer/CoreSimulator/Devices/0702f8cc-2e2a-4d0a-8401-c37fa01e1646/data/var/run/launchd_bootstrap.plist\n"
+  let boots = sim_boots_of(ps_text)
+  match boots.get("0702F8CC-2E2A-4D0A-8401-C37FA01E1646") {
+    Some(b) => assert(b == "1234/Mon Dec 28 9:10:11 2026", "boot mismatch: " + b)
+    None => panic("expected boot entry")
+  }
+
+  let cap_json = sd_test_json("{\"capabilities\":{\"ScreenDimensionsCapability\":{\"main-screen-width\":1206,\"main-screen-height\":2622}}}")
+  let (sw, sh) = sim_screen_of(cap_json)
+  assert(sw == 1206 && sh == 2622, "screenOf mismatch")
+
+  // SimInput ASCII vs non-ASCII paste + device buttons.
+  let ops_ascii = sim_text_to_helper_ops("Hi")
+  assert(ops_ascii.length() == 6, "H (shift+down+up+shift_up) + i (down+up) = 6 ops")
+  let ops_uni = sim_text_to_helper_ops("你好")
+  assert(ops_uni.length() == 1 && host_runtime::stringify_ecma_json(ops_uni[0]).contains("\"op\":\"paste\""), "non-ASCII must paste")
+  match sim_key_to_helper_ops("home") {
+    Some(kops) => assert(kops.length() == 1 && host_runtime::stringify_ecma_json(kops[0]).contains("\"name\":\"home\""), "home button op")
+    None => panic("home key missing")
+  }
+  assert(sim_key_to_helper_ops("power") is None, "power key must be rejected")
+}
+
+test "S9: screen full lease lifecycle, observe PNG store, tap/swipe/type/key, hold, mid-swipe expiry & isolation" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s9-screen-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let now_ref = Mutex::new(1000000L)
+  let held_flag = AtomicInt::new(0)
+  let present_flag = AtomicInt::new(1)
+  let closed_views = AtomicInt::new(0)
+  let recorded_ops : Mutex[Array[String]] = Mutex::new([])
+
+  let udid = "0702F8CC-2E2A-4D0A-8401-C37FA01E1646"
+  let target = "simulator:" + udid
+  let stop_a = AtomicInt::new(0)
+  let state_a = screen_device_state_new(stop_a, default_desktop_control())
+
+  let make_backend = fn(here_flag : Bool, with_store : Bool) -> ScreenBackend {
+    let store_opt : Option[(Bytes, Int, Int) -> Result[json::JsonValue, String]] = if with_store {
+      Some(fn(png : Bytes, pw : Int, ph : Int) {
+        let cur_now = now_ref.with_lock(fn(v) { v })
+        store_screen_png_image(w, state_a.image_store, tmp, png, pw, ph, cur_now)
+      })
+    } else {
+      None
+    }
+    ScreenBackend::{
+      here: here_flag,
+      now_ms: fn() { now_ref.with_lock(fn(v) { v }) },
+      sleep_ms: fn(ms) {
+        now_ref.replace_with(fn(v) { (v + ms, ()) })
+        false
+      },
+      refresh_devices: fn() {
+        if present_flag.load() == 0 {
+          return Ok([])
+        }
+        Ok([
+          BootedSimulator::{
+            target: target,
+            udid: udid,
+            title: "iPhone 17 Pro · iOS 26.2",
+            instance: "boot-1",
+            boot: "1234/boot",
+            width: 1206,
+            height: 2622,
+            held: held_flag.load() != 0,
+          },
+        ])
+      },
+      check_current: fn(_) { present_flag.load() != 0 },
+      capture_png: fn(_) { Ok(sd_test_png(1206, 2622)) },
+      store_image: store_opt,
+      send_input_ops: fn(_, ops) {
+        recorded_ops.with_lock(fn(arr) {
+          for op in ops {
+            arr.push(host_runtime::stringify_ecma_json(op))
+          }
+        })
+        Ok(())
+      },
+      close_view: fn(_) { let _ = closed_views.fetch_add(1) },
+    }
+  }
+
+  let backend = make_backend(true, true)
+
+  // Non-device or !here refused at RPC level.
+  assert(execute_screen_with_backend(w, false, state_a, stop_a, sd_test_json("{\"action\":\"status\"}"), backend) is Err(_), "non-device must fail")
+  assert(execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"status\"}"), make_backend(false, true)) is Err(_), "!here must fail")
+
+  // status lists simulator.
+  let st_res = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"status\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("status failed: " + e)
+  }
+  let st_json = host_runtime::stringify_ecma_json(st_res)
+  assert(st_json.contains("\"ok\":true") && st_json.contains(target) && st_json.contains("\"leased\":false"), "status mismatch: " + st_json)
+
+  // start without consent -> screen_consent_required with title/target/instance.
+  let nc_res = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"start\",\"target\":\"" + target + "\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("start no-consent err: " + e)
+  }
+  assert(sd_test_str(nc_res, "error_code") == "screen_consent_required" && sd_test_str(nc_res, "instance") == "boot-1", "consent required mismatch")
+
+  // start with consent -> ok + lease_id.
+  let start_res = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"start\",\"target\":\"" + target + "\",\"consent\":true,\"lease_seconds\":600}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("start err: " + e)
+  }
+  let lease_id = sd_test_str(start_res, "lease_id")
+  assert(lease_id.length() == 24, "lease_id must be 24 hex chars: " + lease_id)
+
+  // duplicate start -> screen_leased.
+  let dup_res = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"start\",\"target\":\"" + target + "\",\"consent\":true}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("dup start err: " + e)
+  }
+  assert(sd_test_str(dup_res, "error_code") == "screen_leased", "duplicate lease must fail with screen_leased")
+
+  // observe stores real PNG on disk in temp dir and includes inline_image_base64.
+  let obs_res = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"observe\",\"lease_id\":\"" + lease_id + "\",\"lease_epoch\":1}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("observe err: " + e)
+  }
+  let img_path = sd_test_str(obs_res, "image_path")
+  assert(img_path.starts_with("capture-") && img_path.ends_with(".png"), "image_path mismatch: " + img_path)
+  assert(sd_test_str(obs_res, "inline_image_base64") != "", "small PNG must include inline_image_base64")
+
+  // observe without image store -> screen_environment_unavailable.
+  let obs_no_store = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"observe\",\"lease_id\":\"" + lease_id + "\"}"), make_backend(true, false)) {
+    Ok(v) => v
+    Err(e) => panic("obs_no_store err: " + e)
+  }
+  assert(sd_test_str(obs_no_store, "error_code") == "screen_environment_unavailable", "null store must fail")
+
+  // tap, type, key, bad args, unsupported action, stale epoch.
+  let tap_res = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"tap\",\"lease_id\":\"" + lease_id + "\",\"x\":603,\"y\":1311}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("tap err: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(tap_res) == "{\"ok\":true}", "tap ok")
+  let bad_xy = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"tap\",\"lease_id\":\"" + lease_id + "\",\"x\":5000,\"y\":1}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("bad_xy err: " + e)
+  }
+  assert(sd_test_str(bad_xy, "error_code") == "screen_bad_args", "out-of-bounds tap must be screen_bad_args")
+  let bad_key = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"key\",\"lease_id\":\"" + lease_id + "\",\"key\":\"power\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("bad_key err: " + e)
+  }
+  assert(sd_test_str(bad_key, "error_code") == "screen_bad_args", "power key must be screen_bad_args")
+  let unsup = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"install\",\"lease_id\":\"" + lease_id + "\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("unsup err: " + e)
+  }
+  assert(sd_test_str(unsup, "error_code") == "screen_action_unsupported", "install must be screen_action_unsupported")
+  let stale = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"tap\",\"lease_id\":\"" + lease_id + "\",\"lease_epoch\":99,\"x\":10,\"y\":10}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("stale err: " + e)
+  }
+  assert(sd_test_str(stale, "error_code") == "screen_lease_stale", "wrong epoch must be screen_lease_stale")
+
+  // held_by_person blocks input while observe still works.
+  held_flag.store(1)
+  let _ = execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"status\"}"), backend)
+  let held_tap = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"tap\",\"lease_id\":\"" + lease_id + "\",\"x\":10,\"y\":10}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("held_tap err: " + e)
+  }
+  assert(sd_test_str(held_tap, "error_code") == "screen_held_by_person", "held must block tap")
+  let held_obs = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"observe\",\"lease_id\":\"" + lease_id + "\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("held_obs err: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(held_obs).contains("\"held_by_person\":true"), "observe while held must report held_by_person:true")
+  held_flag.store(0)
+  let _ = execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"status\"}"), backend)
+
+  // Mid-swipe expiry MUST lift finger (touch end) and drop lease.
+  recorded_ops.with_lock(fn(a) { a.clear() })
+  now_ref.replace_with(fn(_) { (1000000L + 600000L - 500L, ()) })
+  let sw_exp = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"swipe\",\"lease_id\":\"" + lease_id + "\",\"from\":[603,2600],\"to\":[603,0],\"duration_ms\":5000}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("sw_exp err: " + e)
+  }
+  assert(sd_test_str(sw_exp, "error_code") == "screen_lease_expired", "mid-swipe expiry must return screen_lease_expired")
+  let last_op = recorded_ops.with_lock(fn(a) { if a.length() > 0 { a[a.length() - 1] } else { "" } })
+  assert(last_op.contains("\"type\":\"end\""), "mid-swipe expiry must lift finger with touch end, got: " + last_op)
+  assert(state_a.active_lease_count() == 0, "expired lease must be dropped")
+  assert(closed_views.load() >= 1, "expired lease must close view")
+
+  // Per-instance isolation & downgrade vs shutdown.
+  let state_b = screen_device_state_new(AtomicInt::new(0), default_desktop_control())
+  let sa2 = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"start\",\"target\":\"" + target + "\",\"consent\":true}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("sa2 err: " + e)
+  }
+  let sb1 = match execute_screen_with_backend(w, true, state_b, AtomicInt::new(0), sd_test_json("{\"action\":\"start\",\"target\":\"" + target + "\",\"consent\":true}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("sb1 err: " + e)
+  }
+  assert(sd_test_str(sa2, "lease_id") != "" && sd_test_str(sb1, "lease_id") != "", "both instances leased independently")
+  state_a.abort_for_downgrade(w)
+  assert(state_a.active_lease_count() == 0, "downgrade drops instance A leases")
+  assert(state_b.active_lease_count() == 1, "downgrade on A must NOT affect instance B")
+  // Re-widening A allows new leases; shutdown permanently closes A.
+  let sa3 = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"start\",\"target\":\"" + target + "\",\"consent\":true}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("sa3 err: " + e)
+  }
+  assert(sd_test_str(sa3, "lease_id") != "", "re-widened instance A can lease again")
+  state_a.shutdown(w)
+  let sa_shut = match execute_screen_with_backend(w, true, state_a, stop_a, sd_test_json("{\"action\":\"status\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("sa_shut err: " + e)
+  }
+  assert(sd_test_str(sa_shut, "error_code") == "screen_environment_unavailable", "shutdown must reject new requests")
+  state_b.shutdown(w)
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S9: run_bounded_command_cancellable enforces timeout, downgrade cancellation, and merged output cap" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let stop = AtomicInt::new(0)
+  let cancel_epoch = AtomicInt::new(0)
+
+  // 1. Timeout kills process tree promptly.
+  let r_to = run_bounded_command_cancellable(
+    w,
+    ["/bin/sh", "-c", "echo before; exec sleep 30"],
+    None,
+    120L,
+    65536,
+    true,
+    stop,
+    cancel_epoch,
+    0,
+  )
+  assert(r_to.timed_out && !r_to.cancelled, "expected timed_out=true")
+
+  // 2. Merged stdout + stderr byte cap triggers exceeded_limit and kills noisy child.
+  let r_cap = run_bounded_command_cancellable(
+    w,
+    ["/bin/sh", "-c", "while true; do printf '0123456789abcdef'; printf 'FEDCBA9876543210' >&2; done"],
+    None,
+    5000L,
+    512,
+    true,
+    stop,
+    cancel_epoch,
+    0,
+  )
+  assert(r_cap.exceeded_limit, "merged stdout+stderr cap must trigger exceeded_limit")
+  assert(r_cap.stdout.length() + r_cap.stderr.length() <= 512, "captured bytes must not exceed merged cap")
+
+  // 3. Concurrent downgrade (cancel_epoch bump) aborts long-running child immediately.
+  let ce2 = AtomicInt::new(0)
+  let ce2_bg = ce2
+  let w_bg = w
+  let bg = fn() {
+    let _ = os::wait_terminated(w_bg, 80)
+    let _ = ce2_bg.fetch_add(1)
+  }
+  let th = match thread::start(move bg) {
+    Ok(t) => t
+    Err(e) => panic("spawn thread failed: " + e.to_string())
+  }
+  let r_can = run_bounded_command_cancellable(
+    w,
+    ["/bin/sh", "-c", "exec sleep 30"],
+    None,
+    10000L,
+    65536,
+    true,
+    stop,
+    ce2,
+    0,
+  )
+  th.join()
+  assert(r_can.cancelled && !r_can.timed_out, "cancel_epoch bump must cancel running subprocess")
+}
+
+test "S9 v2: P1-2 expiry on status, P1-4 lift-before-close swipe order, P1-5 grandchild reap, P1-6 startup sweep" (w : World) {
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s9-v2-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  // P1-2 & P1-4: expired simulator lease reports leased=false on status, and mid-swipe expiry
+  // MUST lift finger (touch end with closed=0) BEFORE closing the view.
+  let udid = "0702F8CC-2E2A-4D0A-8401-C37FA01E1646"
+  let target = "simulator:" + udid
+  let sim = BootedSimulator::{
+    target: target,
+    udid: udid,
+    title: "iPhone 17 · iOS 26.2",
+    instance: "boot-v2",
+    boot: "1/boot",
+    width: 1206,
+    height: 2622,
+    held: false,
+  }
+  let now_ref = Mutex::new(1000000L)
+  let view_closed = AtomicInt::new(0)
+  let trace : Mutex[Array[String]] = Mutex::new([])
+  let stop = AtomicInt::new(0)
+  let state = screen_device_state_new(stop, default_desktop_control())
+  let backend = ScreenBackend::{
+    here: true,
+    now_ms: fn() { now_ref.with_lock(fn(v) { v }) },
+    sleep_ms: fn(ms) {
+      now_ref.replace_with(fn(v) { (v + ms, ()) })
+      false
+    },
+    refresh_devices: fn() { Ok([sim]) },
+    check_current: fn(_) { true },
+    capture_png: fn(_) { Ok(sd_test_png(1206, 2622)) },
+    store_image: None,
+    send_input_ops: fn(_, ops) {
+      for op in ops {
+        let k = sd_test_str(op, "type")
+        let cl = view_closed.load()
+        trace.with_lock(fn(a) { a.push("op:" + k + ":closed=" + cl.to_string()) })
+        if cl != 0 {
+          return Err("view already closed")
+        }
+      }
+      Ok(())
+    },
+    close_view: fn(_) {
+      view_closed.store(1)
+      trace.with_lock(fn(a) { a.push("close") })
+    },
+  }
+
+  // Start 60s lease -> advance clock to 61s -> status MUST sweep and report leased=false.
+  let s1 = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"start\",\"target\":\"" + target + "\",\"consent\":true,\"lease_seconds\":60}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("start1 err: " + e)
+  }
+  let lid1 = sd_test_str(s1, "lease_id")
+  assert(lid1.length() == 24, "lid1")
+  now_ref.replace_with(fn(_) { (1061000L, ()) })
+  let st1 = match execute_screen_with_backend(w, true, state, stop, sd_test_json("{\"action\":\"status\"}"), backend) {
+    Ok(v) => v
+    Err(e) => panic("status1 err: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(st1).contains("\"leased\":false"), "expired lease must report leased:false on status")
+
+  // P1-4: mid-swipe expiry lifts finger BEFORE close_view.
+  view_closed.store(0)
+  trace.with_lock(fn(a) { a.clear() })
+  let s2 = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"start\",\"target\":\"" + target + "\",\"consent\":true,\"lease_seconds\":60}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("start2 err: " + e)
+  }
+  let lid2 = sd_test_str(s2, "lease_id")
+  now_ref.replace_with(fn(_) { (1120975L, ()) })
+  let sw = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"swipe\",\"lease_id\":\"" + lid2 + "\",\"from\":[30,200],\"to\":[50,300],\"duration_ms\":64}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("swipe err: " + e)
+  }
+  assert(sd_test_str(sw, "error_code") == "screen_lease_expired", "expected screen_lease_expired")
+  let seq = trace.with_lock(fn(a) { a.join(",") })
+  assert(
+    seq == "op:begin:closed=0,op:move:closed=0,op:end:closed=0,close",
+    "mid-swipe expiry MUST send end with closed=0 BEFORE close, got: " + seq,
+  )
+  state.shutdown(w)
+
+  // P1-6: startup sweep deletes expired capture files, retains non-expired & foreign files.
+  let rt_dir = join_for_platform(tmp, "rt", fs::is_windows())
+  let shots_dir = join_for_platform(rt_dir, "screenshots", fs::is_windows())
+  match fs::create_dir_all(w, shots_dir) {
+    Ok(()) => ()
+    Err(e) => panic("mkdir shots: " + e.to_string())
+  }
+  let cap_a = join_for_platform(shots_dir, "capture-aaaaaaaaaaaaaaaa.png", fs::is_windows())
+  let foreign = join_for_platform(shots_dir, "foreign.txt", fs::is_windows())
+  let _ = fs::write_atomic(w, cap_a, sd_test_png(1, 1))
+  let _ = fs::write_atomic(w, foreign, "keep".to_bytes())
+  let cap_info = match fs::lstat(w, cap_a) {
+    Ok(i) => i
+    Err(e) => panic("lstat cap_a: " + e.to_string())
+  }
+  let store = screen_image_store_new()
+  // Before TTL expires -> kept with accurate next_exp.
+  let (rm0, next0) = sweep_screen_images_dir(w, store, rt_dir, cap_info.mtime_ms + SCREEN_IMAGE_TTL_MS - 1000L)
+  assert(rm0 == 0 && next0 == cap_info.mtime_ms + SCREEN_IMAGE_TTL_MS, "non-expired capture must be retained")
+  // Past TTL -> expired capture removed, foreign retained.
+  let (rm1, next1) = sweep_screen_images_dir(w, store, rt_dir, cap_info.mtime_ms + SCREEN_IMAGE_TTL_MS + 1000L)
+  assert(rm1 == 1 && next1 == 0L, "expired capture must be swept")
+  assert(fs::lstat(w, cap_a) is Err(_), "cap_a must be deleted")
+  assert(fs::read_to_string(w, foreign).unwrap_or("") == "keep", "foreign file must remain untouched")
+
+  // P1-5: kill_group_on_reap reaps background grandchildren immediately in BOTH pipe-owner and quiet-child modes.
+  if !fs::is_windows() {
+    let modes = ["pipe-owner", "quiet-child"]
+    for m in modes {
+      let pid_file = join_for_platform(tmp, "bg-" + m + ".pid", false)
+      let redir = if m == "quiet-child" { " >/dev/null 2>&1 " } else { " " }
+      let cmd = "sleep 5" + redir + "& echo $! > " + host_runtime::stringify_ecma_json(json::JsonValue::JStr(pid_file)) + "; exit 0"
+      let r = run_bounded_command_cancellable(w, ["/bin/sh", "-c", cmd], None, 2500L, 65536, true, AtomicInt::new(0), AtomicInt::new(0), 0)
+      assert(!r.timed_out && r.exit_code == 0, "grandchild mode " + m + " must finish promptly without timeout")
+      let bg_pid_s = js_unicode_trim(fs::read_to_string(w, pid_file).unwrap_or(""))
+      assert(bg_pid_s != "", "bg pid must be recorded for " + m)
+      let probe = run_bounded_command_cancellable(w, ["/bin/sh", "-c", "kill -0 " + bg_pid_s + " 2>/dev/null"], None, 2000L, 4096, true, AtomicInt::new(0), AtomicInt::new(0), 0)
+      assert(probe.exit_code != 0, "grandchild pid " + bg_pid_s + " (" + m + ") must be dead immediately after reap")
+    }
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S9 v2: P1-3 simulator helper handshake (accept/refuse/no-info), auth_token, and 1-connection 9-op reuse" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s9-hlp-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let udid = "0702F8CC-2E2A-4D0A-8401-C37FA01E1646"
+  let sim = BootedSimulator::{
+    target: "simulator:" + udid,
+    udid: udid,
+    title: "Fixture · iOS 26.2",
+    instance: "boot-1",
+    boot: "1/boot",
+    width: 1206,
+    height: 2622,
+    held: false,
+  }
+
+  // Helper modes: 0 = accept (1 conn, 9 ops), 1 = refuse ({error}), 2 = no-info (EOF).
+  let mut mode = 0
+  while mode < 3 {
+    let sock = join_for_platform(tmp, "h-" + mode.to_string() + ".sock", false)
+    let srv_fd = lc_ipc_unix_listen_path(sock)
+    assert(srv_fd > 0L, "listen failed for mode " + mode.to_string())
+    let conns = AtomicInt::new(0)
+    let ops_seen = AtomicInt::new(0)
+    let saw_auth = AtomicInt::new(0)
+    let srv_stop = AtomicInt::new(0)
+
+    let sfd = srv_fd
+    let m_bg = mode
+    let c_bg = conns
+    let o_bg = ops_seen
+    let a_bg = saw_auth
+    let st_bg = srv_stop
+    let srv_job = fn() {
+      while st_bg.load() == 0 {
+        let cfd = lc_ipc_unix_accept_fd(sfd, 100)
+        if cfd <= 0L {
+          continue
+        }
+        let _ = c_bg.fetch_add(1)
+        let mut carry = Bytes::new(0)
+        let mut got_header = false
+        while st_bg.load() == 0 {
+          match lc_ipc_read_some(cfd, 8192, 50) {
+            IpcReadResult::Data(chunk) => {
+              carry = sd_concat_bytes(carry, chunk)
+              if !got_header {
+                let txt = station_fs_ops::lossy(carry)
+                let nl = txt.index_of("\n")
+                if nl >= 0 {
+                  let hdr = txt.slice(0, nl)
+                  if hdr.contains("\"control\":\"screen.view\"") && hdr.contains("\"view\":") && hdr.contains("\"auth_token\":") {
+                    a_bg.store(1)
+                  }
+                  carry = carry.slice(nl + 1, carry.length())
+                  got_header = true
+                  if m_bg == 2 {
+                    break
+                  }
+                  let reply_json = if m_bg == 0 { "{\"width\":1206,\"height\":2622}" } else { "{\"error\":\"fixture refused view\"}" }
+                  let _ = lc_ipc_write_bytes_timeout(cfd, sd_encode_helper_message(1, reply_json.to_bytes()), 2000)
+                  if m_bg == 1 {
+                    break
+                  }
+                }
+              }
+              if got_header {
+                while carry.length() >= 5 {
+                  let b1 = carry[1].to_int() & 0xFF
+                  let b2 = carry[2].to_int() & 0xFF
+                  let b3 = carry[3].to_int() & 0xFF
+                  let b4 = carry[4].to_int() & 0xFF
+                  let plen = (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+                  if carry.length() < 5 + plen {
+                    break
+                  }
+                  let _ = o_bg.fetch_add(1)
+                  carry = carry.slice(5 + plen, carry.length())
+                }
+              }
+            }
+            IpcReadResult::Timeout => ()
+            IpcReadResult::Eof => break
+            IpcReadResult::Error => break
+          }
+        }
+        lc_ipc_close_handle(cfd)
+      }
+      lc_ipc_close_handle(sfd)
+    }
+    let th = match thread::start(move srv_job) {
+      Ok(t) => t
+      Err(e) => panic("spawn helper server failed: " + e.to_string())
+    }
+
+    let cfg = ConnectorConfig::{ ..default_connector_config(), computer_use_socket_path: sock }
+    let stop = AtomicInt::new(0)
+    let state = screen_device_state_new(stop, default_desktop_control())
+    let now_ref = Mutex::new(1000000L)
+    let backend = ScreenBackend::{
+      here: true,
+      now_ms: fn() { now_ref.with_lock(fn(v) { v }) },
+      sleep_ms: fn(ms) {
+        now_ref.replace_with(fn(v) { (v + ms, ()) })
+        false
+      },
+      refresh_devices: fn() { Ok([sim]) },
+      check_current: fn(_) { true },
+      capture_png: fn(_) { Ok(sd_test_png(1206, 2622)) },
+      store_image: None,
+      send_input_ops: fn(s, ops) { sd_lease_send_helper_sim_ops(w, cfg, state, s, ops, stop, 0) },
+      close_view: fn(_) { () },
+    }
+    let started = match execute_screen_with_backend(
+      w,
+      true,
+      state,
+      stop,
+      sd_test_json("{\"action\":\"start\",\"target\":\"simulator:" + udid + "\",\"consent\":true,\"lease_seconds\":60}"),
+      backend,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("start failed: " + e)
+    }
+    let lid = sd_test_str(started, "lease_id")
+    let tap_r = match execute_screen_with_backend(
+      w,
+      true,
+      state,
+      stop,
+      sd_test_json("{\"action\":\"tap\",\"lease_id\":\"" + lid + "\",\"x\":2.5,\"y\":0.5}"),
+      backend,
+    ) {
+      Ok(v) => v
+      Err(e) => panic("tap failed: " + e)
+    }
+    if mode == 0 {
+      assert(host_runtime::stringify_ecma_json(tap_r) == "{\"ok\":true}", "accept tap ok")
+      let sw_r = match execute_screen_with_backend(
+        w,
+        true,
+        state,
+        stop,
+        sd_test_json("{\"action\":\"swipe\",\"lease_id\":\"" + lid + "\",\"from\":[30,200],\"to\":[50,300],\"duration_ms\":64}"),
+        backend,
+      ) {
+        Ok(v) => v
+        Err(e) => panic("swipe failed: " + e)
+      }
+      assert(host_runtime::stringify_ecma_json(sw_r) == "{\"ok\":true}", "accept swipe ok")
+      let key_r = match execute_screen_with_backend(
+        w,
+        true,
+        state,
+        stop,
+        sd_test_json("{\"action\":\"key\",\"lease_id\":\"" + lid + "\",\"key\":\"home\"}"),
+        backend,
+      ) {
+        Ok(v) => v
+        Err(e) => panic("key failed: " + e)
+      }
+      assert(host_runtime::stringify_ecma_json(key_r) == "{\"ok\":true}", "accept key ok")
+      let _ = execute_screen_with_backend(w, true, state, stop, sd_test_json("{\"action\":\"end\",\"lease_id\":\"" + lid + "\"}"), backend)
+    } else if mode == 1 {
+      let tj = host_runtime::stringify_ecma_json(tap_r)
+      assert(tj.contains("screen_environment_unavailable") && tj.contains("fixture refused view"), "refuse mismatch: " + tj)
+    } else {
+      let tj = host_runtime::stringify_ecma_json(tap_r)
+      assert(tj.contains("screen_environment_unavailable") && tj.contains("helper ended the view"), "no-info mismatch: " + tj)
+    }
+    state.shutdown(w)
+    let _ = os::wait_terminated(w, 80)
+    srv_stop.store(1)
+    th.join()
+    assert(saw_auth.load() == 1, "mode " + mode.to_string() + " must send control+view+auth_token")
+    assert(conns.load() == 1, "mode " + mode.to_string() + " must open exactly 1 connection, got " + conns.load().to_string())
+    if mode == 0 {
+      assert(ops_seen.load() == 9, "accept mode must send all 9 ops over 1 connection, got " + ops_seen.load().to_string())
+    } else {
+      assert(ops_seen.load() == 0, "rejected mode " + mode.to_string() + " must send 0 ops, got " + ops_seen.load().to_string())
+    }
+    mode = mode + 1
+  }
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S9 v3: P1-4 real expiry sweeper serializes behind active swipe, lifts finger on conn 1, returns screen_lease_expired" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s9-p14-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let sock = join_for_platform(tmp, "sim.sock", false)
+  let srv_fd = lc_ipc_unix_listen_path(sock)
+  assert(srv_fd > 0L, "listen failed")
+
+  let conns = AtomicInt::new(0)
+  let begins = AtomicInt::new(0)
+  let ends = AtomicInt::new(0)
+  let last_op_type : Mutex[String] = Mutex::new("")
+  let srv_stop = AtomicInt::new(0)
+
+  let sfd = srv_fd
+  let c_bg = conns
+  let b_bg = begins
+  let e_bg = ends
+  let l_bg = last_op_type
+  let st_bg = srv_stop
+  let srv_job = fn() {
+    while st_bg.load() == 0 {
+      let cfd = lc_ipc_unix_accept_fd(sfd, 100)
+      if cfd <= 0L {
+        continue
+      }
+      let _ = c_bg.fetch_add(1)
+      let mut carry = Bytes::new(0)
+      let mut got_header = false
+      while st_bg.load() == 0 {
+        match lc_ipc_read_some(cfd, 8192, 50) {
+          IpcReadResult::Data(chunk) => {
+            carry = sd_concat_bytes(carry, chunk)
+            if !got_header {
+              let txt = station_fs_ops::lossy(carry)
+              let nl = txt.index_of("\n")
+              if nl >= 0 {
+                carry = carry.slice(nl + 1, carry.length())
+                got_header = true
+                let _ = lc_ipc_write_bytes_timeout(cfd, sd_encode_helper_message(1, "{\"width\":1206,\"height\":2622}".to_bytes()), 2000)
+              }
+            }
+            if got_header {
+              while carry.length() >= 5 {
+                let b1 = carry[1].to_int() & 0xFF
+                let b2 = carry[2].to_int() & 0xFF
+                let b3 = carry[3].to_int() & 0xFF
+                let b4 = carry[4].to_int() & 0xFF
+                let plen = (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+                if carry.length() < 5 + plen {
+                  break
+                }
+                let payload = station_fs_ops::lossy(carry.slice(5, 5 + plen))
+                if payload.contains("\"type\":\"begin\"") {
+                  let _ = b_bg.fetch_add(1)
+                  l_bg.set("begin")
+                } else if payload.contains("\"type\":\"move\"") {
+                  l_bg.set("move")
+                } else if payload.contains("\"type\":\"end\"") {
+                  let _ = e_bg.fetch_add(1)
+                  l_bg.set("end")
+                }
+                carry = carry.slice(5 + plen, carry.length())
+              }
+            }
+          }
+          IpcReadResult::Timeout => ()
+          IpcReadResult::Eof => break
+          IpcReadResult::Error => break
+        }
+      }
+      lc_ipc_close_handle(cfd)
+    }
+    lc_ipc_close_handle(sfd)
+  }
+  let th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn helper server failed: " + e.to_string())
+  }
+
+  let udid = "0702F8CC-2E2A-4D0A-8401-C37FA01E1646"
+  let sim = BootedSimulator::{
+    target: "simulator:" + udid,
+    udid: udid,
+    title: "Fixture",
+    instance: "boot-1",
+    boot: "1/boot",
+    width: 1206,
+    height: 2622,
+    held: false,
+  }
+  let cfg = ConnectorConfig::{ ..default_connector_config(), computer_use_socket_path: sock }
+  let stop = AtomicInt::new(0)
+  let state = screen_device_state_new(stop, default_desktop_control())
+  let backend = ScreenBackend::{
+    here: true,
+    now_ms: fn() { 1000000L },
+    sleep_ms: fn(ms) { sd_sleep_cancellable_ms(w, stop, state.cancel_epoch, 0, ms) },
+    refresh_devices: fn() { Ok([sim]) },
+    check_current: fn(_) { true },
+    capture_png: fn(_) { Ok(sd_test_png(1206, 2622)) },
+    store_image: None,
+    send_input_ops: fn(s, ops) { sd_lease_send_helper_sim_ops(w, cfg, state, s, ops, stop, 0) },
+    close_view: fn(_) { () },
+  }
+  let started = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"start\",\"target\":\"simulator:" + udid + "\",\"consent\":true,\"lease_seconds\":60}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("start err: " + e)
+  }
+  let lid = sd_test_str(started, "lease_id")
+  // First tap opens conn 1 (begin + end).
+  let tap_r = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"tap\",\"lease_id\":\"" + lid + "\",\"x\":2.5,\"y\":0.5}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("tap err: " + e)
+  }
+  assert(host_runtime::stringify_ecma_json(tap_r) == "{\"ok\":true}", "tap ok")
+
+  // Arm real expiry sweeper to fire 120ms from now, right in the middle of a 600ms swipe!
+  let exp_mono = proc::monotonic_ms(w) + 120L
+  state.state.with_lock(fn(st) {
+    if st.leases.length() == 1 {
+      let old = st.leases.remove(0)
+      st.leases.push(ScreenLease::{ ..old, expire_mono_ms: exp_mono })
+    }
+  })
+  sd_arm_lease_expiry_sweeper(w, state.entry)
+
+  let sw = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"swipe\",\"lease_id\":\"" + lid + "\",\"from\":[30,200],\"to\":[50,300],\"duration_ms\":600}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("swipe err: " + e)
+  }
+  assert(
+    sd_test_str(sw, "error_code") == "screen_lease_expired",
+    "mid-swipe real expiry MUST return screen_lease_expired, got: " + host_runtime::stringify_ecma_json(sw),
+  )
+  assert(state.active_lease_count() == 0, "lease must be dropped after mid-swipe expiry")
+  state.shutdown(w)
+  let _ = os::wait_terminated(w, 80)
+  srv_stop.store(1)
+  th.join()
+
+  assert(conns.load() == 1, "must stay on 1 single connection (never open conn 2), got " + conns.load().to_string())
+  assert(begins.load() == 2 && ends.load() == 2, "must receive balanced 2 begin / 2 end, got begin=" + begins.load().to_string() + " end=" + ends.load().to_string())
+  assert(last_op_type.with_lock(fn(v) { v }) == "end", "final op before EOF must be end, got: " + last_op_type.with_lock(fn(v) { v }))
+  let _ = fs::remove_all(w, tmp)
+}
+
+test "S9 v4: P1-4 fresh view ready after expiry sends 0 frames and returns screen_lease_expired" (w : World) {
+  if fs::is_windows() {
+    return
+  }
+  let tmp = match fs::create_temp_dir(w, fs::temp_dir(w), "pion-s9-v4-") {
+    Ok(d) => d
+    Err(e) => panic("create_temp_dir failed: " + e.to_string())
+  }
+  let sock = join_for_platform(tmp, "sim.sock", false)
+  let sfd = lc_ipc_unix_listen_path(sock)
+  assert(sfd > 0L, "listen fake helper socket")
+
+  let srv_stop = AtomicInt::new(0)
+  let conns = AtomicInt::new(0)
+  let total_ops = AtomicInt::new(0)
+  let stop_bg = srv_stop
+  let c_bg = conns
+  let ops_bg = total_ops
+  let srv_job = fn() {
+    while stop_bg.load() == 0 {
+      let cfd = lc_ipc_unix_accept_fd(sfd, 100)
+      if cfd <= 0L {
+        continue
+      }
+      let _ = c_bg.fetch_add(1)
+      let mut got_hdr = false
+      let mut carry = Bytes::new(0)
+      while stop_bg.load() == 0 {
+        match lc_ipc_read_some(cfd, 4096, 50) {
+          IpcReadResult::Data(chunk) => {
+            carry = sd_concat_bytes(carry, chunk)
+            if !got_hdr {
+              let txt = station_fs_ops::lossy(carry)
+              let nl = txt.index_of("\n")
+              if nl >= 0 {
+                got_hdr = true
+                carry = carry.slice(nl + 1, carry.length())
+                // Delay ready frame past the ~100ms lease expiry deadline using socket poll timeouts.
+                let mut wait_slices = 0
+                while wait_slices < 14 && stop_bg.load() == 0 {
+                  let _ = lc_ipc_read_some(cfd, 1, 20)
+                  wait_slices = wait_slices + 1
+                }
+                let ready_frame = sd_encode_helper_message(1, "{\"width\":1206,\"height\":2622}".to_bytes())
+                let _ = lc_ipc_write_bytes_timeout(cfd, ready_frame, 2000)
+              }
+            }
+            if got_hdr {
+              while carry.length() >= 5 {
+                let b1 = carry[1].to_int() & 0xFF
+                let b2 = carry[2].to_int() & 0xFF
+                let b3 = carry[3].to_int() & 0xFF
+                let b4 = carry[4].to_int() & 0xFF
+                let plen = (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+                if carry.length() < 5 + plen {
+                  break
+                }
+                let _ = ops_bg.fetch_add(1)
+                carry = carry.slice(5 + plen, carry.length())
+              }
+            }
+          }
+          IpcReadResult::Timeout => ()
+          IpcReadResult::Eof => break
+          IpcReadResult::Error => break
+        }
+      }
+      lc_ipc_close_handle(cfd)
+    }
+    lc_ipc_close_handle(sfd)
+  }
+  let th = match thread::start(move srv_job) {
+    Ok(t) => t
+    Err(e) => panic("spawn fake helper server failed: " + e.to_string())
+  }
+
+  let udid = "0702F8CC-2E2A-4D0A-8401-C37FA01E1646"
+  let sim_sized = BootedSimulator::{
+    target: "simulator:" + udid,
+    udid: udid,
+    title: "Fixture",
+    instance: "boot-1",
+    boot: "1/boot",
+    width: 1206,
+    height: 2622,
+    held: false,
+  }
+  let cfg = ConnectorConfig::{ ..default_connector_config(), computer_use_socket_path: sock }
+  let stop = AtomicInt::new(0)
+  let state = screen_device_state_new(stop, default_desktop_control())
+  let backend = ScreenBackend::{
+    here: true,
+    now_ms: fn() { 1000000L },
+    sleep_ms: fn(ms) { sd_sleep_cancellable_ms(w, stop, state.cancel_epoch, 0, ms) },
+    refresh_devices: fn() { Ok([sim_sized]) },
+    check_current: fn(_) { true },
+    capture_png: fn(_) { Ok(sd_test_png(1206, 2622)) },
+    store_image: Some(fn(_, pw, ph) {
+      Ok(
+        json::JsonValue::JObj([
+          json::field("ok", json::JsonValue::JBool(true)),
+          json::field("image_path", json::JsonValue::JStr("capture-v4.png")),
+          json::field("image_width", json::JsonValue::JInt(pw.to_int64())),
+          json::field("image_height", json::JsonValue::JInt(ph.to_int64())),
+        ]),
+      )
+    }),
+    send_input_ops: fn(s, ops) { sd_lease_send_helper_sim_ops(w, cfg, state, s, ops, stop, 0) },
+    close_view: fn(_) { () },
+  }
+
+  // Sub-case 1 (observe-first): observe sets screenshot size without opening view; swipe expires during kind=1 wait.
+  let s1 = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"start\",\"target\":\"simulator:" + udid + "\",\"consent\":true,\"lease_seconds\":60}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("start1 err: " + e)
+  }
+  let lid1 = sd_test_str(s1, "lease_id")
+  let obs1 = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"observe\",\"lease_id\":\"" + lid1 + "\"}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("obs1 err: " + e)
+  }
+  assert(sd_strict_bool_field(obs1, "ok"), "observe ok")
+  let exp1 = proc::monotonic_ms(w) + 100L
+  state.state.with_lock(fn(st) {
+    if st.leases.length() == 1 {
+      let old = st.leases.remove(0)
+      st.leases.push(ScreenLease::{ ..old, expire_mono_ms: exp1 })
+    }
+  })
+  sd_arm_lease_expiry_sweeper(w, state.entry)
+  let sw1 = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"swipe\",\"lease_id\":\"" + lid1 + "\",\"from\":[30,200],\"to\":[50,300],\"duration_ms\":600}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("swipe1 err: " + e)
+  }
+  assert(
+    sd_test_str(sw1, "error_code") == "screen_lease_expired",
+    "observe-first fresh-view expiry MUST return screen_lease_expired, got: " + host_runtime::stringify_ecma_json(sw1),
+  )
+  assert(state.active_lease_count() == 0, "lease 1 must be dropped after expiry")
+
+  // Sub-case 2 (pre-sized, no observe): direct swipe opens fresh view and expires during kind=1 wait.
+  let s2 = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"start\",\"target\":\"simulator:" + udid + "\",\"consent\":true,\"lease_seconds\":60}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("start2 err: " + e)
+  }
+  let lid2 = sd_test_str(s2, "lease_id")
+  let exp2 = proc::monotonic_ms(w) + 100L
+  state.state.with_lock(fn(st) {
+    if st.leases.length() == 1 {
+      let old = st.leases.remove(0)
+      st.leases.push(ScreenLease::{ ..old, expire_mono_ms: exp2 })
+    }
+  })
+  sd_arm_lease_expiry_sweeper(w, state.entry)
+  let sw2 = match execute_screen_with_backend(
+    w,
+    true,
+    state,
+    stop,
+    sd_test_json("{\"action\":\"swipe\",\"lease_id\":\"" + lid2 + "\",\"from\":[30,200],\"to\":[50,300],\"duration_ms\":600}"),
+    backend,
+  ) {
+    Ok(v) => v
+    Err(e) => panic("swipe2 err: " + e)
+  }
+  assert(
+    sd_test_str(sw2, "error_code") == "screen_lease_expired",
+    "pre-sized fresh-view expiry MUST return screen_lease_expired, got: " + host_runtime::stringify_ecma_json(sw2),
+  )
+  assert(state.active_lease_count() == 0, "lease 2 must be dropped after expiry")
+
+  state.shutdown(w)
+  let _ = os::wait_terminated(w, 80)
+  srv_stop.store(1)
+  th.join()
+
+  assert(conns.load() == 2, "expected 2 helper connections (one per sub-case), got " + conns.load().to_string())
+  assert(total_ops.load() == 0, "must send 0 input frames when lease expired during fresh view ready wait, got " + total_ops.load().to_string())
+  let _ = fs::remove_all(w, tmp)
+}

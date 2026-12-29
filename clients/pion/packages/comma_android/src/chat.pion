@@ -19,6 +19,9 @@ fn chat_tail(v : view::View) -> Double {
 ///| How far from the end (points) the way back to it stays, once shown.
 let latest_near : Double = mobile_tokens::sp_40
 
+// (the row under the messages: the media being made)
+let media_tail_key : String = "__media_tail__"
+
 ///| One message as its row shows it: where its run of one speaker starts, and the room over it.
 #derive(Eq)
 struct Turn {
@@ -42,10 +45,11 @@ fn turn_at(ms : Array[comma_app_state::Message], i : Int) -> Turn {
 
 ///| The conversation `messages` over the whole of `v`, under a bar and over a composer; `named`: each speaker's name over
 ///| their run (a task's chat, where more than one agent speaks).
-fn transcript(v : view::View, phone : Phone, messages : () -> Array[comma_app_state::Message], sc : view::Scroll, named~ : Bool, stands~ : () -> Double) -> Unit {
+fn transcript(v : view::View, phone : Phone, messages : () -> Array[comma_app_state::Message], sc : view::Scroll, named~ : Bool, thread~ : String = "home", stands~ : () -> Double) -> Unit {
   let place : view::ListPlace[String] = view::ListPlace::new()
   let lane = v.box(fn(lane : view::View) -> Unit {
     let _ = lane.fill()
+    let media = comma_app::ChatMediaTracker::attach(lane, phone.model, thread, messages)
     let all = lane.memo_by(fn() {
       let ms = messages()
       let keys : Array[String] = []
@@ -54,9 +58,18 @@ fn transcript(v : view::View, phone : Phone, messages : () -> Array[comma_app_st
         keys.push(m.id)
         at.set(m.id, i)
       }
+      if media.awaits() {
+        keys.push(media_tail_key)
+      }
       (ms, keys, at)
-    }, fn(a, b) { a.0 == b.0 })
+    }, fn(a, b) { a.0 == b.0 && a.1.length() == b.1.length() })
     let _ = lane.scrolls_window(sc, fn() { all().1 }, fn(row : view::View, id : String) -> Unit {
+      if id == media_tail_key {
+        let _ = mobile_ui::PageInset(row, children=fn(p : view::View) -> Unit {
+          comma_app::chat_media_generating_slot(p)
+        })
+        return
+      }
       let turn = row.memo(fn() {
         let (ms, _, at) = all()
         match at.get(id) {
@@ -121,6 +134,14 @@ fn turn_row(r : view::View, phone : Phone, turn : () -> Option[Turn], named : Bo
       their_part(pv, phone, part, existing_apps~)
     }
   }, at_once=true)
+  let msg_id = match signals::untracked(turn) { Some(t) => t.message.id; None => "" }
+  if msg_id != "" {
+    r.show(fn() { phone.model.files_of(msg_id).length() > 0 }, fn(fv : view::View) -> Unit {
+      let _ = mobile_ui::PageInset(fv, children=fn(p : view::View) -> Unit {
+        comma_app::message_files_node(p, phone.model, msg_id, mine=mine)
+      })
+    })
+  }
 }
 
 // Each part by its place and kind, so one that streams follows its words and is made once.
@@ -131,6 +152,7 @@ fn keyed_parts(parts : Array[comma_app_state::Part]) -> Array[(String, comma_app
       comma_app_state::Part::Said(_) => "said"
       comma_app_state::Part::Quote(_) => "quote"
       comma_app_state::Part::AttachedText(_, _) => "attached"
+      comma_app_state::Part::WidgetReply(_, _, _, _, _) => "widget_reply"
       comma_app_state::Part::Markdown(_) => "md"
       comma_app_state::Part::TaskMention(_, _, _) => "mention"
       comma_app_state::Part::TaskCard(id) => "task:" + id
@@ -147,7 +169,7 @@ fn keyed_parts(parts : Array[comma_app_state::Part]) -> Array[(String, comma_app
 ///| What the person said: a bubble; what they quoted or attached, small and grey at their side.
 fn my_part(v : view::View, phone : Phone, part : () -> comma_app_state::Part) -> Unit {
   match signals::untracked(part) {
-    comma_app_state::Part::Quote(_) | comma_app_state::Part::AttachedText(_, _) =>
+    comma_app_state::Part::Quote(_) | comma_app_state::Part::AttachedText(_, _) | comma_app_state::Part::WidgetReply(_, _, _, _, _) =>
       { let _ = mobile_ui::PageInset(v, below=mobile_tokens::sp_4, children=fn(p : view::View) -> Unit {
         let _ = p.lines_up(view::Live::Is(Some(view::Along::End)))
         let _ = mobile_ui::Footnote(p, text=fn() {
@@ -155,6 +177,10 @@ fn my_part(v : view::View, phone : Phone, part : () -> comma_app_state::Part) ->
             comma_app_state::Part::Quote(q) => q
             comma_app_state::Part::AttachedText("", t) => t
             comma_app_state::Part::AttachedText(src, t) => src + "\n" + t
+            comma_app_state::Part::WidgetReply(wid, title_snap, _, sub_snap, _) => {
+              let (title, sub) = comma_app::widget_reply_display(phone.model, wid, title_snap, sub_snap)
+              if sub != "" { title + "\n" + sub } else { title }
+            }
             _ => ""
           }
         }, lines=mobile_ui::Lines::Max(4), ink=mobile_ui::Ink::Tertiary)
@@ -203,9 +229,18 @@ fn their_part(v : view::View, phone : Phone, part : () -> comma_app_state::Part,
       let words = fn() { match part() { comma_app_state::Part::Said(w) => w; comma_app_state::Part::AttachedText(_, w) => w; _ => "" } }
       let _ = mobile_ui::MessageBubble(v, text=words, side=mobile_ui::MessageSide::Theirs, on_long_press=fn(from) { copy_menu(phone, from, words) })
     }
-    comma_app_state::Part::Quote(_) => {
+    comma_app_state::Part::Quote(_) | comma_app_state::Part::WidgetReply(_, _, _, _, _) => {
       let _ = mobile_ui::PageInset(v, children=fn(p : view::View) -> Unit {
-        let _ = mobile_ui::Footnote(p, text=fn() { match part() { comma_app_state::Part::Quote(w) => w; _ => "" } }, ink=mobile_ui::Ink::Tertiary)
+        let _ = mobile_ui::Footnote(p, text=fn() {
+          match part() {
+            comma_app_state::Part::Quote(w) => w
+            comma_app_state::Part::WidgetReply(wid, title_snap, _, sub_snap, _) => {
+              let (title, sub) = comma_app::widget_reply_display(phone.model, wid, title_snap, sub_snap)
+              if sub != "" { title + "\n" + sub } else { title }
+            }
+            _ => ""
+          }
+        }, ink=mobile_ui::Ink::Tertiary)
       })
     }
     comma_app_state::Part::TaskMention(_, id, _) => {
@@ -405,7 +440,7 @@ fn task_page(v : view::View, phone : Phone, id : String) -> Unit {
   let kept : signals::Signal[Option[comma_app_state::TaskItem]] = signals::signal(None)
   v.reacts(fn() { comma_app_state::find_task(m.tasks.get(), id) }, fn(t : Option[comma_app_state::TaskItem]) { if t != None { kept.set(t) } })
   let sc = view::Scroll::list()
-  transcript(v, phone, fn() { m.thread_messages(id) }, sc, named=true, stands=fn() { chat_tail(v) })
+  transcript(v, phone, fn() { m.thread_messages(id) }, sc, named=true, thread=id, stands=fn() { chat_tail(v) })
   let more = anchor()
   let _ = mobile_ui::NavBar(
     v,

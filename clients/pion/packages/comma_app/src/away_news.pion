@@ -49,10 +49,21 @@ fn home_news(frame : view::View, rows : () -> ThreadRows, flags : () -> Array[Bo
   marked
 }
 
-fn conversation_stamp(st : view::View, fresh : () -> Bool, time : () -> String) -> Unit {
+#derive(Eq)
+enum ReplyLinePlace {
+  LineNone
+  LineBubble
+  LineGutter
+}
+
+fn conversation_stamp(
+  st : view::View,
+  fresh : () -> Bool,
+  time : () -> String,
+  reply_line~ : () -> ReplyLinePlace = fn() { ReplyLinePlace::LineNone },
+) -> Unit {
   let _ = st.margin(view::Live::By(fn() {
-    let left = if fresh() { 0.0 } else { -chat_gutter(st) }
-    (left, 0.0, 0.0, comma_tokens::space_xl)
+    (-chat_gutter(st), 0.0, 0.0, comma_tokens::space_xl)
   }))
   st.switch_by(fresh, fn(line : view::View, is_new : Bool) -> Unit {
     if !is_new {
@@ -61,13 +72,38 @@ fn conversation_stamp(st : view::View, fresh : () -> Bool, time : () -> String) 
       return
     }
     let _ = line.row(true).lines_up(Some(view::Along::Middle)).gap(comma_tokens::space_lg)
-    let rule = fn(v : view::View) -> Unit {
-      let _ = v.grow(1.0).basis(0.0).height(comma_tokens::border_width_default).ground(view::Live::By(fn() { comma_ui::colors().border_brand }))
+    let rule_style = fn(v : view::View) -> Unit {
+      let _ = v.height(comma_tokens::border_width_default).ground(view::Live::By(fn() { comma_ui::colors().border_brand }))
     }
-    let _ = line.box(rule)
+    // Equal outer tracks keep "New" centred with normal timestamps (`chat-task-dock.css`);
+    // only the left rule indents past the avatar gutter and any vertical reply line crossing this row.
+    let _ = line.box(fn(left_track : view::View) -> Unit {
+      let _ = left_track.grow(1.0).basis(0.0).min_width(view::Live::Is(Some(0.0))).row(true).lines_up(Some(view::Along::Middle))
+      let _ = left_track.box(fn(spacer : view::View) -> Unit {
+        let _ = spacer.width(view::Live::By(fn() {
+          let gutter = chat_gutter(spacer)
+          let start = match reply_line() {
+            ReplyLinePlace::LineNone => gutter
+            ReplyLinePlace::LineBubble => gutter + reply_bubble_inset_x + comma_tokens::space_lg
+            ReplyLinePlace::LineGutter => {
+              let past_avatar = 12.0 + comma_tokens::space_lg // chat-task-dock.css: `max(var(--comma-chat-avatar-gutter), 12px + var(--spacing-lg))`
+              if gutter > past_avatar { gutter } else { past_avatar }
+            }
+          }
+          Some(start)
+        }))
+      })
+      let _ = left_track.box(fn(left_rule : view::View) -> Unit {
+        let _ = left_rule.grow(1.0).basis(0.0).min_width(view::Live::Is(Some(0.0)))
+        rule_style(left_rule)
+      })
+    })
     let _ = words_node(line, fn() { msg("chat_timestamp_new") }, comma_tokens::type_small, fn() {
       if comma_ui::is_dark() { comma_ui::colors().utility_brand_700 } else { comma_ui::colors().fg_brand_primary }
     }, weight=comma_tokens::weight_medium)
-    let _ = line.box(rule)
+    let _ = line.box(fn(right_rule : view::View) -> Unit {
+      let _ = right_rule.grow(1.0).basis(0.0)
+      rule_style(right_rule)
+    })
   })
 }

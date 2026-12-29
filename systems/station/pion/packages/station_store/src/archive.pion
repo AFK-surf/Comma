@@ -1,0 +1,401 @@
+// Archived threads as zstd-compressed JSONL files: `<archive>/threads/<id>.jsonl.zst`.
+// 100% faithful port of `systems/station/src/store/archive.ts`, using pure-Pion `zstd`.
+
+import "base_codec"
+import "fs"
+import "zstd"
+
+pub fn path_dirname(path : String) -> String {
+  let mut end = path.length()
+  while end > 1 && (path.code_unit_at(end - 1) == 47 || path.code_unit_at(end - 1) == 92) {
+    end = end - 1
+  }
+  let mut idx = end - 1
+  while idx >= 0 {
+    let ch = path.code_unit_at(idx)
+    if ch == 47 || ch == 92 {
+      if idx == 0 {
+        return path.slice(0, 1)
+      }
+      return path.slice(0, idx)
+    }
+    idx = idx - 1
+  }
+  "."
+}
+
+pub fn thread_file(archive_dir : String, thread : Int64) -> String {
+  fs::join(fs::join(archive_dir, "threads"), thread.to_string() + ".jsonl.zst")
+}
+
+/// Write `text` compressed with zstd level 3 to `<path>.tmp`, then atomically rename to `<path>`.
+pub fn write_compressed(w : World, path : String, text : String) -> Result[Unit, StoreError] {
+  let parent = path_dirname(path)
+  if parent.length() > 0 && parent != "." {
+    match fs::create_dir_all(w, parent) {
+      Ok(_) => ()
+      Err(e) => return Err(store_err("io_error", "mkdir " + parent + ": " + e.message))
+    }
+  }
+  let compressed = match zstd::compress_with_level(text.to_bytes(), 3) {
+    Ok(b) => b
+    Err(e) => return Err(store_err("zstd_compress_error", e.to_string()))
+  }
+  let tmp = path + ".tmp"
+  match fs::write_file(w, tmp, compressed) {
+    Ok(_) => ()
+    Err(e) => return Err(store_err("io_error", "write " + tmp + ": " + e.message))
+  }
+  match fs::move_path(w, tmp, path) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      let _ = fs::remove_file(w, tmp)
+      Err(store_err("io_error", "rename " + tmp + " -> " + path + ": " + e.message))
+    }
+  }
+}
+
+/// Read and zstd-decompress a file to UTF-8 text.
+pub fn read_compressed(w : World, path : String) -> Result[String, StoreError] {
+  let raw = match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(e) => return Err(store_err("io_error", "read " + path + ": " + e.message))
+  }
+  let decompressed = match zstd::decompress(raw) {
+    Ok(b) => b
+    Err(e) => return Err(store_err("zstd_decompress_error", e.to_string()))
+  }
+  Ok(decompressed.view(0, decompressed.length()).to_string())
+}
+
+/// Serialize `EntryRow` in exact `archive.ts:entryJson` field order, omitting `None` optional fields.
+pub fn entry_json(e : EntryRow) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = []
+  match e.agent_identity {
+    Some(v) => fields.push(("agentIdentity", v))
+    None => ()
+  }
+  fields.push(("thread", base_codec::json_int64(e.thread)))
+  fields.push(("n", base_codec::json_int64(e.n)))
+  fields.push(("kind", base_codec::json_str(e.kind)))
+  fields.push(
+    (
+      "target",
+      match e.target {
+        Some(t) => base_codec::json_int64(t)
+        None => base_codec::json_null()
+      },
+    ),
+  )
+  fields.push(
+    (
+      "ts",
+      match e.ts {
+        Some(s) => base_codec::json_str(s)
+        None => base_codec::json_null()
+      },
+    ),
+  )
+  fields.push(("authorKind", base_codec::json_str(e.author_kind)))
+  fields.push(("author", base_codec::json_str(e.author)))
+  fields.push(
+    (
+      "text",
+      match e.text {
+        Some(s) => base_codec::json_str(s)
+        None => base_codec::json_null()
+      },
+    ),
+  )
+  let atts : Array[base_codec::Json] = []
+  for i in 0..<e.attachments.length() {
+    atts.push(attachment_to_json(e.attachments[i]))
+  }
+  fields.push(("attachments", base_codec::json_arr(atts)))
+  let qts : Array[base_codec::Json] = []
+  for i in 0..<e.quotes.length() {
+    qts.push(quote_to_json(e.quotes[i]))
+  }
+  fields.push(("quotes", base_codec::json_arr(qts)))
+  fields.push(
+    (
+      "declared",
+      match e.declared {
+        Some(s) => base_codec::json_str(s)
+        None => base_codec::json_null()
+      },
+    ),
+  )
+  match e.client {
+    Some(s) => fields.push(("client", base_codec::json_str(s)))
+    None => ()
+  }
+  match e.profile {
+    Some(s) => fields.push(("profile", base_codec::json_str(s)))
+    None => ()
+  }
+  match e.options {
+    Some(v) => fields.push(("options", v))
+    None => ()
+  }
+  match e.card {
+    Some(v) => fields.push(("card", v))
+    None => ()
+  }
+  fields.push(("at", base_codec::json_int64(e.at)))
+  match e.milestones {
+    Some(ms) => fields.push(("milestones", str_array_to_json(ms)))
+    None => ()
+  }
+  match e.visible_to_slots {
+    Some(vs) => fields.push(("visibleToSlots", str_array_to_json(vs)))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+fn some_non_null(v : Option[base_codec::Json]) -> Option[base_codec::Json] {
+  match v {
+    None | Some(base_codec::Json::Null) => None
+    Some(x) => Some(x)
+  }
+}
+
+/// Deserialize an archived entry JSON object, strictly validating `kind`, `authorKind`, `attachments`, `quotes`.
+pub fn archived_entry(v : base_codec::Json) -> Result[EntryRow, StoreError] {
+  match v {
+    base_codec::Json::Obj(_) => ()
+    _ => return Err(store_err("invalid_archive_entry", "archived entry must be an object"))
+  }
+  let kind = match base_codec::json_get(v, "kind") {
+    Some(base_codec::Json::Str(k)) => k
+    _ => return Err(store_err("invalid_archive_entry", "unknown entry kind"))
+  }
+  if kind != "message" && kind != "edit" && kind != "milestone" {
+    return Err(store_err("invalid_archive_entry", "unknown entry kind " + kind))
+  }
+  let ak_raw = match base_codec::json_get(v, "authorKind") {
+    Some(base_codec::Json::Str(k)) => k
+    _ => return Err(store_err("invalid_archive_entry", "unknown author kind"))
+  }
+  if ak_raw != "person" && ak_raw != "agent" && ak_raw != "ember" && ak_raw != "stillfail" {
+    return Err(store_err("invalid_archive_entry", "unknown author kind " + ak_raw))
+  }
+  let thread = match json_opt_i64(v, "thread") {
+    Some(t) => t
+    None => return Err(store_err("invalid_archive_entry", "missing thread"))
+  }
+  let n = match json_opt_i64(v, "n") {
+    Some(x) => x
+    None => return Err(store_err("invalid_archive_entry", "missing n"))
+  }
+  let author = match json_opt_str(v, "author") {
+    Some(a) => a
+    None => return Err(store_err("invalid_archive_entry", "missing author"))
+  }
+  let at = match json_opt_i64(v, "at") {
+    Some(x) => x
+    None => return Err(store_err("invalid_archive_entry", "missing at"))
+  }
+  let attachments : Array[Attachment] = []
+  match base_codec::json_get(v, "attachments") {
+    None | Some(base_codec::Json::Null) => ()
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        attachments.push(parse_attachment(items[i])?)
+      }
+    }
+    _ => return Err(store_err("invalid_archive_entry", "invalid attachments"))
+  }
+  let quotes : Array[Quote] = []
+  match base_codec::json_get(v, "quotes") {
+    None | Some(base_codec::Json::Null) => ()
+    Some(base_codec::Json::Arr(items)) => {
+      for i in 0..<items.length() {
+        quotes.push(parse_quote(items[i])?)
+      }
+    }
+    _ => return Err(store_err("invalid_archive_entry", "invalid quotes"))
+  }
+  let vis = stored_deliver_to_slots_json(base_codec::json_get(v, "visibleToSlots"))
+  let ms = stored_milestones_json(base_codec::json_get(v, "milestones"))
+  Ok(EntryRow::{
+    agent_identity: some_non_null(base_codec::json_get(v, "agentIdentity")),
+    thread: thread,
+    n: n,
+    kind: kind,
+    target: json_opt_i64(v, "target"),
+    ts: json_opt_str(v, "ts"),
+    author_kind: author_kind(ak_raw),
+    author: author,
+    text: json_opt_str(v, "text"),
+    attachments: attachments,
+    quotes: quotes,
+    declared: json_opt_str(v, "declared"),
+    client: json_opt_str(v, "client"),
+    profile: json_opt_str(v, "profile"),
+    options: some_non_null(base_codec::json_get(v, "options")),
+    card: some_non_null(base_codec::json_get(v, "card")),
+    at: at,
+    milestones: ms,
+    deliver_to_slots: None,
+    visible_to_slots: vis,
+  })
+}
+
+/// Format entries as JSONL with trailing newline (matching `archive.ts:archiveText`).
+pub fn archive_text(entries : Array[EntryRow]) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<entries.length() {
+    sb.write_string(base_codec::json_stringify(entry_json(entries[i])))
+    sb.write_byte(10 as Byte)
+  }
+  sb.to_string()
+}
+
+/// Read and parse an entire `.jsonl.zst` archive file.
+pub fn read_archive(w : World, path : String) -> Result[Array[EntryRow], StoreError] {
+  let text = read_compressed(w, path)?
+  let out : Array[EntryRow] = []
+  for raw_line in text.split("\n") {
+    let line = if raw_line.ends_with("\r") {
+      raw_line.slice(0, raw_line.length() - 1)
+    } else {
+      raw_line
+    }
+    if line.length() == 0 {
+      continue
+    }
+    let parsed_val = match base_codec::json_parse(line) {
+      base_codec::JsonParseResult::Ok(j) => j
+      base_codec::JsonParseResult::Err(msg) =>
+      return Err(store_err("invalid_archive_json", "parse archive line: " + msg))
+    }
+    out.push(archived_entry(parsed_val)?)
+  }
+  Ok(out)
+}
+
+pub struct ReverseArchivePage {
+  pub entries : Array[EntryRow]
+  pub decoded : Int
+  pub exhausted : Bool
+  pub scanned_min_n : Option[Int64]
+}
+
+let JS_MAX_SAFE_INTEGER : Int64 = 9007199254740991L
+
+/// Bounded reverse reader for archived JSONL threads (matching `archive.ts:readArchiveBackwards`).
+pub fn read_archive_backwards(
+  w : World,
+  path : String,
+  before_n : Int64,
+  max_decode : Int,
+) -> Result[ReverseArchivePage, StoreError] {
+  if max_decode <= 0 {
+    return Ok(ReverseArchivePage::{ entries: [], decoded: 0, exhausted: false, scanned_min_n: None })
+  }
+  let raw = match fs::read_file(w, path) {
+    Ok(b) => b
+    Err(e) => return Err(store_err("io_error", "read " + path + ": " + e.message))
+  }
+  let buf = match zstd::decompress(raw) {
+    Ok(b) => b
+    Err(e) => return Err(store_err("zstd_decompress_error", e.to_string()))
+  }
+  let lines : Array[(Int, Int)] = []
+  let mut start = 0
+  let blen = buf.length()
+  let mut idx = 0
+  while idx <= blen {
+    if idx == blen || (buf[idx].to_int() & 0xFF) == 10 {
+      let mut end = idx
+      if end > start && (buf[end - 1].to_int() & 0xFF) == 13 {
+        end = end - 1
+      }
+      if end > start {
+        lines.push((start, end))
+      }
+      start = idx + 1
+    }
+    idx = idx + 1
+  }
+  if lines.length() == 0 {
+    return Ok(ReverseArchivePage::{ entries: [], decoded: 0, exhausted: true, scanned_min_n: None })
+  }
+  let cache : Map[Int, EntryRow] = Map::new()
+  let mut decoded = 0
+  let decode_at = fn(li : Int) -> Result[EntryRow, StoreError] {
+    match cache.get(li) {
+      Some(e) => Ok(e)
+      None => {
+        decoded = decoded + 1
+        let (s, e) = lines[li]
+        let line_str = buf.view(s, e).to_string()
+        let parsed_val = match base_codec::json_parse(line_str) {
+          base_codec::JsonParseResult::Ok(j) => j
+          base_codec::JsonParseResult::Err(msg) =>
+          return Err(store_err("invalid_archive_json", msg))
+        }
+        let ent = archived_entry(parsed_val)?
+        cache.set(li, ent)
+        Ok(ent)
+      }
+    }
+  }
+  let mut right = lines.length() - 1
+  if before_n != JS_MAX_SAFE_INTEGER && before_n < I64_MAX {
+    let mut lo = 0
+    let mut hi = lines.length() - 1
+    let mut best = -1
+    while lo <= hi {
+      let mid = (lo + hi) / 2
+      let ent = decode_at(mid)?
+      if ent.n < before_n {
+        best = mid
+        lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
+    }
+    right = best
+  }
+  if right < 0 {
+    return Ok(ReverseArchivePage::{ entries: [], decoded: decoded, exhausted: true, scanned_min_n: None })
+  }
+  let collected : Array[EntryRow] = []
+  let mut exhausted = true
+  let mut scanned_min : Option[Int64] = None
+  let mut page_scanned = 0
+  let mut cur = right
+  while cur >= 0 {
+    if page_scanned >= max_decode {
+      exhausted = false
+      break
+    }
+    let ent = decode_at(cur)?
+    if ent.n >= before_n {
+      cur = cur - 1
+      continue
+    }
+    page_scanned = page_scanned + 1
+    scanned_min = match scanned_min {
+      None => Some(ent.n)
+      Some(prev) => Some(if ent.n < prev { ent.n } else { prev })
+    }
+    collected.push(ent)
+    cur = cur - 1
+  }
+  let ordered : Array[EntryRow] = []
+  let mut k = collected.length() - 1
+  while k >= 0 {
+    ordered.push(collected[k])
+    k = k - 1
+  }
+  Ok(ReverseArchivePage::{
+    entries: ordered,
+    decoded: decoded,
+    exhausted: exhausted,
+    scanned_min_n: scanned_min,
+  })
+}

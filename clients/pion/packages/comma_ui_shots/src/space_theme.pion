@@ -1,0 +1,187 @@
+// A Space's theme: the window's left drawn in it, and the panel it is picked in open beside that (comma_app
+// space_theme.pion and space_theme_picker.pion), Plain and with one, two and three colours, light and dark:
+//
+//   space-theme-{plain,one,two,three}-{light,dark}.png
+//   space-theme-hover-{light,dark}.png     the pointer on the strength's slider
+//   space-theme-presets-{light,dark}.png   every preset, on a window's left
+//   space-theme-drag-{light,dark}.mp4   (COMMA_SHOTS_FILM=1) three colours turned together, then the strength and the grain
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "headless"
+import "signals"
+import "view"
+
+let space_shot_w : Double = 748.0
+
+let space_shot_h : Double = 560.0
+
+let space_shot_side : Double = 340.0
+
+fn space_theme_page(root : view::View, first : comma_app_state::SpaceTheme) -> Unit {
+  let kept = signals::signal(first)
+  let _ = root.box(fn(main : view::View) -> Unit {
+    let _ = main.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+  })
+  let layer = comma_ui::Layer::new()
+  let theme = fn() -> comma_app_state::SpaceTheme { kept.get() }
+  let tokens = comma_app::space_tokens(theme)
+  let open = signals::signal(false)
+  let anchor : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let side = comma_ui::theme_scope(comma_app::space_theme_scope(theme), fn() -> view::View {
+    root.box(fn(s : view::View) -> Unit {
+      let _ = s
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+      .width(view::Live::Is(Some(space_shot_side)))
+      .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_2xl, comma_tokens::space_lg, 0.0)))
+      .gap(view::Live::Is(comma_tokens::space_xs))
+      let _ = comma_app::space_ground_node(s, theme)
+      let words = fn(b : view::View, text : String, role : comma_tokens::TypeRole, weight : Int, share : () -> Double) -> Unit {
+        let _ = b.box(fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::Is(text), look=comma_ui::words_in(role, weight~)).ink(view::Live::By(fn() { tokens().ink_at(share()) }))
+        })
+      }
+      let row = fn(text : String, selected : Bool, share : () -> Double) -> view::View {
+        headless::button(s, fn() { text }, fn(_v : view::View) { comma_ui::cause(fn() { open.set(selected) }) }, fn(r : view::View, _b : headless::Button) -> Unit {
+          let _ = r
+          .height(view::Live::Is(Some(32.0)))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+          .radius(view::Live::Is(comma_tokens::radius_md))
+          .ground(view::Live::By(fn() { if selected { tokens().selected() } else { 0L } }))
+          words(r, text, comma_tokens::type_small, comma_tokens::weight_regular, share)
+        })
+      }
+      let _ = s.box(fn(b : view::View) -> Unit {
+        let _ = b.padding(view::Live::Is((10.0, 0.0, 10.0, comma_tokens::space_md)))
+        words(b, "Design", comma_tokens::type_small, comma_tokens::weight_semibold, fn() { tokens().primary })
+      })
+      let _ = s.box(fn(c : view::View) -> Unit {
+        let _ = c
+        .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)))
+        .gap(view::Live::Is(comma_tokens::space_xs))
+        .margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+        .radius(view::Live::Is(comma_tokens::radius_xl))
+        .ground(view::Live::By(fn() { tokens().card }))
+        .edge(view::Live::By(fn() { (1.0, tokens().line()) }))
+        words(c, "Launch review", comma_tokens::type_small, comma_tokens::weight_medium, fn() { tokens().primary })
+        words(c, "Today, 14:00", comma_tokens::type_mini, comma_tokens::weight_regular, fn() { tokens().secondary })
+      })
+      let _ = row("Inbox", false, fn() { tokens().primary })
+      anchor.v = Some(row("Space themes", true, fn() { tokens().primary }))
+      let _ = row("Weekly plan", false, fn() { tokens().secondary })
+      let _ = row("Yesterday", false, fn() { tokens().tertiary })
+    })
+  })
+  comma_ui::layer_node(root, layer)
+  comma_app::space_theme_picker_node(layer, anchor.v.unwrap_or(side), open, theme, fn(t) { kept.set(t) }, fn(t) { kept.set(t) }, beside=side)
+}
+
+let space_sheet_w : Double = 1248.0
+
+let space_sheet_h : Double = 640.0
+
+// (every preset, six in a row: its name, a card and the rows of a window's left on its ground)
+fn space_presets_page(root : view::View, made : (Int) -> comma_app_state::SpaceTheme) -> Unit {
+  let _ = root.box(fn(main : view::View) -> Unit {
+    let _ = main.over(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+  })
+  for i in 0..<comma_app_state::space_theme_presets.length() {
+    let theme = fn() -> comma_app_state::SpaceTheme { made(i) }
+    let tokens = comma_app::space_tokens(theme)
+    let name = comma_app_state::space_theme_presets[i].name
+    comma_ui::theme_scope(comma_app::space_theme_scope(theme), fn() -> Unit {
+      let _ = root.box(fn(s : view::View) -> Unit {
+        let _ = s
+        .over(view::Live::Is(true), edges=(Some(24.0 + (i % 6).to_double() * 204.0), Some(24.0 + (i / 6).to_double() * 204.0), None, None))
+        .width(view::Live::Is(Some(180.0)))
+        .height(view::Live::Is(Some(184.0)))
+        .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, 0.0)))
+        .gap(view::Live::Is(comma_tokens::space_xs))
+        .radius(view::Live::Is(comma_tokens::radius_xl))
+        .clips(view::Live::Is(true))
+        .edge(view::Live::By(fn() { (1.0, tokens().line()) }))
+        let _ = comma_app::space_ground_node(s, theme, room=fn() { (180.0, 184.0) })
+        let line = fn(text : String, ground : () -> Int64, weight : Int, share : () -> Double) -> Unit {
+          let _ = s.box(fn(r : view::View) -> Unit {
+            let _ = r
+            .height(view::Live::Is(Some(32.0)))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+            .radius(view::Live::Is(comma_tokens::radius_md))
+            .ground(view::Live::By(ground))
+            let _ = r.box(fn(w : view::View) -> Unit {
+              let _ = w.words(view::Live::Is(text), look=comma_ui::words_in(comma_tokens::type_small, weight~)).ink(view::Live::By(fn() { tokens().ink_at(share()) }))
+            })
+          })
+        }
+        line(name, fn() { 0L }, comma_tokens::weight_semibold, fn() { tokens().primary })
+        line("Launch review", fn() { tokens().card }, comma_tokens::weight_medium, fn() { tokens().primary })
+        line("Inbox", fn() { tokens().selected() }, comma_tokens::weight_regular, fn() { tokens().primary })
+        line("Yesterday", fn() { 0L }, comma_tokens::weight_regular, fn() { tokens().tertiary })
+      })
+    })
+  }
+}
+
+// (a hand on the first colour, a quarter round the wheel at a time and back, then over the strength's slider and the grain's, along each, past an end and a click; the presets turned back a page and on)
+let space_theme_drags : String = "tap Space themes\nwait 600\ndrag 544 186 -54 26 500\nwait 250\ndrag 490 212 -26 -54 500\nwait 250\ndrag 464 158 54 -26 500\nwait 400\nmove 540 352\nwait 500\nmove 540 390\nwait 500\ndrag 475 352 120 0 700\nwait 400\ndrag 480 390 130 0 700\nwait 300\ndrag 610 390 150 0 500\nwait 500\ntapxy 504 390\nwait 600\nmove 200 480\nwait 300\ntap Previous presets\nwait 700\ntap More presets\nwait 700"
+
+fn space_theme_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let of = fn(name : String) -> Int {
+    let mut at = 0
+    for i in 0..<comma_app_state::space_theme_presets.length() {
+      if comma_app_state::space_theme_presets[i].name == name {
+        at = i
+      }
+    }
+    at
+  }
+  let themes = [("plain", of("plain")), ("one", of("sage")), ("two", of("glacier")), ("three", of("dusk")), ("hover", of("dusk"))]
+  let mut failed = 0
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    let made = fn(i : Int) -> comma_app_state::SpaceTheme {
+      let plain = comma_app_state::SpaceTheme::plain()
+      comma_app_state::SpaceTheme::{ ..plain, mode: if dark { comma_app_state::SpaceThemeMode::ThemeDark } else { comma_app_state::SpaceThemeMode::ThemeLight } }.with_preset(comma_app_state::space_theme_presets[i])
+    }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(None)
+    let sheet = "space-theme-presets-\{mode}"
+    if wanted(sheet) {
+      let path = "\{dir}/\{sheet}.png"
+      let ok = film::picture(fn(root : view::View) { space_presets_page(root, made) }, path=path, w=space_sheet_w, h=space_sheet_h, scale=2.0, dark=dark, at=300.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+    for t in themes {
+      let (name, preset) = t
+      let name = "space-theme-\{name}-\{mode}"
+      if !wanted(name) {
+        continue
+      }
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(fn(root : view::View) { space_theme_page(root, made(preset)) }, path=path, w=space_shot_w, h=space_shot_h, scale=2.0, dark=dark, script=if t.0 == "hover" { "tap Space themes\nwait 600\nmove 540 352" } else { "tap Space themes" }, at=1500.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+      if name.starts_with("space-theme-three") && comma_ui_shots_film() {
+        let out = "\{dir}/space-theme-drag-\{mode}.mp4"
+        let ok = film::film(fn(root : view::View) { space_theme_page(root, made(preset)) }, script=space_theme_drags, out~, w=space_shot_w, h=space_shot_h, scale=2.0, dark=dark, prepare="wait 300", theme=comma_ui::ui_theme)
+        film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+        if !ok {
+          failed += 1
+        }
+      }
+    }
+  }
+  failed
+}

@@ -95,6 +95,8 @@ final class ConversationPane {
     @ObservationIgnored private var preSendDraftSave: [String: Task<Void, Never>] = [:]
     /// A read problem was reported, and no read has succeeded since.
     @ObservationIgnored private var problemReported = false
+    /// A `suspect-empty` sync warning was reported, and has not cleared since.
+    @ObservationIgnored private var suspectEmptyReported = false
     @ObservationIgnored private var hasInstalledState = false
     /// The files picked for the draft, by the core's attachment id: what their tiles show.
     @ObservationIgnored private var localFiles: [String: (file: AttachmentPayload, thumbnail: Data?)] = [:]
@@ -166,6 +168,11 @@ final class ConversationPane {
     /// The server permanently refused this conversation as gone or inaccessible.
     var isUnavailable: Bool {
         state.problem == .notFound || state.problem == .forbidden
+    }
+    /// Already-loaded conversation whose live stream has been reconnecting past Core's silent recovery window.
+    /// Shown as a quiet tappable status pill (aligned with Web/Desktop) instead of a failure toast.
+    var isSyncStale: Bool {
+        state.syncWarning == .stale && state.conversation != nil && !isUnavailable
     }
     var canSend: Bool { store?.session != nil && !closed && !isUnavailable }
 
@@ -470,13 +477,31 @@ final class ConversationPane {
             draftRestored = true
             restoreDraft(next.draft)
         }
+        // Align with Web/Desktop: network reconnects on an already-loaded conversation never pop a red error toast
+        // (once retries cross `STALE_WARNING_BACKOFF_MS`, `isSyncStale` shows a quiet tappable reconnecting pill).
+        // Initial load failures (`conversation == nil`) and non-network errors still report immediately.
+        let silentReconnect = next.problem == .network && next.conversation != nil
+        if next.syncWarning != .suspectEmpty {
+            suspectEmptyReported = false
+            if errorOrigin == .syncWarning { dismissError() }
+        }
         if next.problem == nil {
             // A read that succeeded; the core reading again after a failure passes through no problem while it reads.
             if next.loaded { problemReported = false }
-            if next.loaded, errorOrigin?.answeredByRead == true { dismissError() }
-        } else if let problem = next.problem, !problemReported, errorOrigin == nil {
+            if next.loaded, errorOrigin?.answeredByRead == true,
+               errorOrigin != .syncWarning || next.syncWarning != .suspectEmpty {
+                dismissError()
+            }
+            if next.syncWarning == .suspectEmpty, next.conversation != nil, !suspectEmptyReported, errorOrigin == nil {
+                suspectEmptyReported = true
+                error = String(localized: "Some messages may be missing. Retry to sync.")
+                errorOrigin = .syncWarning
+                errorRevision += 1
+            }
+        } else if let problem = next.problem, !silentReconnect, !problemReported,
+                  errorOrigin == nil || errorOrigin == .syncWarning {
             // Once until a read succeeds: the core reading again brings the problem back, perhaps named otherwise, and
-            // a dismissed toast stays dismissed.
+            // a dismissed toast stays dismissed. Fatal non-network errors override an active syncWarning toast.
             problemReported = true
             report(problem)
         }
@@ -501,8 +526,10 @@ final class ConversationPane {
         Task { _ = try? await call("refresh") }
     }
 
-    /// Reads again after a failed read.
+    /// Reads again after a failed read or sync warning; resets single-shot suppression so a persistent failure reports again.
     func retryRead() async {
+        problemReported = false
+        suspectEmptyReported = false
         dismissError()
         _ = try? await call("refresh")
     }
@@ -954,6 +981,8 @@ extension ConversationPane {
     enum ErrorOrigin: Equatable {
         /// A read of the conversation.
         case server
+        /// A sync consistency warning (`suspect-empty`) on an already-loaded conversation.
+        case syncWarning
         /// A change the member asked for that the server refused.
         case request
         /// The send, by request id, that could not be delivered.
@@ -966,7 +995,7 @@ extension ConversationPane {
         /// A later read of the conversation that works clears it.
         var answeredByRead: Bool {
             switch self {
-            case .server, .send: true
+            case .server, .syncWarning, .send: true
             case .request, .local, .attachment: false
             }
         }

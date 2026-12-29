@@ -243,7 +243,7 @@ defmodule SalixAgent.DecideTest do
     assert before.billing_context["billing_account_id"] == "decision-account"
   end
 
-  test "triage_intake_gate_call records settlement=record with slack_triage_gate attribution", %{
+  test "triage_intake_gate_call charges the Group with slack_triage_gate attribution", %{
     ctx: ctx
   } do
     args = DecideFixture.args()
@@ -253,11 +253,11 @@ defmodule SalixAgent.DecideTest do
     settle_receive({:decision_meter_before, before})
     assert before.entrypoint == "slack_triage_gate"
     assert before.actor_type == "system"
-    assert before.settlement == "record"
+    refute Map.get(before, :settlement) == "record"
     assert before.billing_context["billing_account_id"] == "decision-account"
   end
 
-  test "group_triage_intake_gate_call records settlement=record with group_triage_gate attribution",
+  test "group_triage_intake_gate_call charges the Group with group_triage_gate attribution",
        %{ctx: ctx} do
     args = DecideFixture.args()
     deadline = SystemsClock.monotonic_time(:millisecond) + 3_000
@@ -266,7 +266,7 @@ defmodule SalixAgent.DecideTest do
     settle_receive({:decision_meter_before, before})
     assert before.entrypoint == "group_triage_gate"
     assert before.actor_type == "system"
-    assert before.settlement == "record"
+    refute Map.get(before, :settlement) == "record"
     assert before.billing_context["billing_account_id"] == "decision-account"
   end
 

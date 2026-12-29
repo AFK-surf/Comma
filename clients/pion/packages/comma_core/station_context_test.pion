@@ -1,0 +1,686 @@
+// P-730: station-hosted Task message context (`Core::read_message_context` / `Core::context_contains`, aligned with
+// Electron `clients/packages/core/src/stations/conversation.ts:742-780` and `stations/chat.ts:409-415,541-552`):
+// multi-page read-back, invalid id rejection, already-loaded fast path, concurrent overwrite, error/empty/loop-guard
+// termination without clobbering chat error, and CloseChat / SignOut cleanup.
+
+import "comma_protocol"
+
+let scx_conv : String = "station:mac-1:7"
+
+fn scx_entry(n : Int, text : String) -> String {
+  "{\"n\":\{n},\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t\{n}\",\"at\":\{1720000000 + n},\"text\":\"\{text}\"}"
+}
+
+fn scx_range(from : Int, to : Int) -> String {
+  let out : Array[String] = []
+  for n in from..<to {
+    out.push(scx_entry(n, "msg-\{n}"))
+  }
+  out.join(",")
+}
+
+fn scx_open(last : Int, entries : String) -> FakeHost {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat("g_1", scx_conv))
+  linked(h)
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":\{last}}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":\{last},\"entries\":[" + entries + "]}").to_bytes()))
+  debug_assert(h.mesh_asks.length() == 0, "opened cleanly with no pending asks")
+  h
+}
+
+fn scx_ids(h : FakeHost) -> Array[String] {
+  let out : Array[String] = []
+  match h.core.chat_view(scx_conv) {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Message(m) => out.push(m.message_id)
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+test "station context (a): multi-page fetch loads unloaded history in seq order and stops once target is covered" {
+  let h = scx_open(1050, scx_range(1001, 1051))
+  debug_assert(!h.core.context_loading(scx_conv), "idle initially")
+  debug_assert(!h.core.context_contains(scx_conv, scx_conv + ":42"), "target not loaded yet")
+
+  h.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":42"))
+  debug_assert(h.core.context_loading(scx_conv), "context read pending")
+  debug_assert(h.mesh_asks.length() == 1, "one mesh page ask")
+  let (ask1, req1) = last_ask(h)
+  debug_assert(req1.method == "GET" && req1.path == "/threads/7/entries?before=1001&limit=500", "page 1 query: " + req1.path)
+  match h.core.chat_view(scx_conv) {
+    Some(v) => debug_assert(!v.loading_older, "context read does not hijack loading_older")
+    None => debug_assert(false, "open")
+  }
+
+  // LoadOlder while context read is in flight does not issue a duplicate before= request.
+  h.cmd(CoreCmd::LoadOlder(scx_conv))
+  debug_assert(h.mesh_asks.length() == 1, "no duplicate older ask while context read is in flight")
+
+  // Page 1 covers 501..1000: target 42 still not reached, so page 2 is issued automatically.
+  h.mesh_done(ask1, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(501, 1001) + "]}").to_bytes()))
+  debug_assert(h.core.context_loading(scx_conv), "still loading after intermediate page")
+  debug_assert(!h.core.context_contains(scx_conv, scx_conv + ":42"), "target not yet in view")
+  debug_assert(h.mesh_asks.length() == 1, "exactly one follow-up ask")
+  let (ask2, req2) = last_ask(h)
+  debug_assert(req2.method == "GET" && req2.path == "/threads/7/entries?before=501&limit=500", "page 2 query: " + req2.path)
+
+  // Page 2 covers 1..500: target 42 reached, loading ends, contiguous seq order, no boundary gap.
+  h.mesh_done(ask2, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(1, 501) + "]}").to_bytes()))
+  debug_assert(!h.core.context_loading(scx_conv), "loading done")
+  debug_assert(h.mesh_asks.length() == 0, "no further mesh asks")
+  debug_assert(h.core.context_contains(scx_conv, scx_conv + ":42"), "contains canonical target")
+  debug_assert(h.core.context_contains(scx_conv, "7:42"), "contains Electron thread:seq target")
+  let ids = scx_ids(h)
+  debug_assert(ids.length() == 1050 && ids[0] == scx_conv + ":1" && ids[41] == scx_conv + ":42" && ids[1049] == scx_conv + ":1050", "contiguous seq order: \{ids.length()}")
+  debug_assert(h.core.history_boundary(scx_conv) == "", "no history boundary gap")
+  match h.core.chat_view(scx_conv) {
+    Some(v) => debug_assert(!v.loading_older && v.error is None, "clean view state")
+    None => debug_assert(false, "open")
+  }
+
+  // Electron `<thread>:<seq>` format works and stops early when o.first <= target_seq even with o.first > 1.
+  let h2 = scx_open(650, scx_range(601, 651))
+  h2.cmd(CoreCmd::MessageContext(scx_conv, "7:250"))
+  debug_assert(h2.core.context_loading(scx_conv), "loading Electron format id")
+  let (e_ask, e_req) = last_ask(h2)
+  debug_assert(e_req.path == "/threads/7/entries?before=601&limit=500", "electron id query: " + e_req.path)
+  h2.mesh_done(e_ask, MeshResult::MeshAnswered(200, [], ("{\"last\":650,\"entries\":[" + scx_range(101, 601) + "]}").to_bytes()))
+  debug_assert(!h2.core.context_loading(scx_conv), "stops once o.first (101) <= target (250)")
+  debug_assert(h2.mesh_asks.length() == 0, "does not over-fetch 1..100")
+  debug_assert(h2.core.context_contains(scx_conv, "7:250") && h2.core.context_contains(scx_conv, scx_conv + ":250"), "target present")
+  // Once context read completes, LoadOlder works normally from the lowered o.first (101).
+  h2.cmd(CoreCmd::LoadOlder(scx_conv))
+  debug_assert(h2.mesh_asks.length() == 1 && last_ask(h2).1.path == "/threads/7/entries?before=101&limit=50", "LoadOlder works after context ends")
+}
+
+test "station context (b): invalid messageId and closed chats early-return with zero mesh requests" {
+  let h = scx_open(150, scx_range(101, 151))
+  let bad_ids = [
+    "",
+    "42",
+    scx_conv,
+    scx_conv + ":",
+    scx_conv + ":0",
+    scx_conv + ":-5",
+    scx_conv + ":abc",
+    scx_conv + ":1.5",
+    scx_conv + ":01",
+    "7:0",
+    "7:-1",
+    "7:01",
+    "7:9007199254740992",
+    scx_conv + ":9007199254740992",
+    scx_conv + ":ts:t5",
+    "station:other:7:5",
+    "99:5",
+  ]
+  for bad in bad_ids {
+    h.cmd(CoreCmd::MessageContext(scx_conv, bad))
+    debug_assert(!h.core.context_loading(scx_conv), "invalid id does not load: " + bad)
+    debug_assert(!h.core.context_contains(scx_conv, bad), "invalid id not contained: " + bad)
+    debug_assert(h.mesh_asks.length() == 0, "invalid id sends 0 asks: " + bad)
+  }
+
+  // Closed chat and unknown station chat send 0 asks.
+  h.cmd(CoreCmd::CloseChat(scx_conv))
+  h.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":42"))
+  debug_assert(!h.core.context_loading(scx_conv) && !h.core.context_contains(scx_conv, scx_conv + ":42") && h.mesh_asks.length() == 0, "closed chat ignored")
+  h.cmd(CoreCmd::MessageContext("station:mac-1:99", "station:mac-1:99:1"))
+  debug_assert(!h.core.context_loading("station:mac-1:99") && h.mesh_asks.length() == 0, "unknown chat ignored")
+}
+
+test "station context (c): target already inside loaded window or at chat start sends zero mesh requests" {
+  // Loaded 101..150, omitting seq 125 (deleted/absent within loaded window).
+  let rows : Array[String] = []
+  for n in 101..<151 {
+    if n != 125 {
+      rows.push(scx_entry(n, "msg-\{n}"))
+    }
+  }
+  let h = scx_open(150, rows.join(","))
+  h.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":120"))
+  debug_assert(h.mesh_asks.length() == 0 && !h.core.context_loading(scx_conv), "loaded canonical target needs 0 asks")
+  debug_assert(h.core.context_contains(scx_conv, scx_conv + ":120"), "loaded canonical target contained")
+  h.cmd(CoreCmd::MessageContext(scx_conv, "7:120"))
+  debug_assert(h.mesh_asks.length() == 0 && !h.core.context_loading(scx_conv), "loaded electron target needs 0 asks")
+  debug_assert(h.core.context_contains(scx_conv, "7:120"), "loaded electron target contained")
+  h.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":125"))
+  debug_assert(h.mesh_asks.length() == 0 && !h.core.context_loading(scx_conv), "missing seq inside loaded window needs 0 asks")
+  debug_assert(!h.core.context_contains(scx_conv, scx_conv + ":125"), "deleted seq not contained")
+
+  // Chat already loaded from seq 1 (o.first == 1).
+  let h_start = scx_open(20, scx_range(1, 21))
+  h_start.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":1"))
+  debug_assert(h_start.mesh_asks.length() == 0 && !h_start.core.context_loading(scx_conv) && h_start.core.context_contains(scx_conv, scx_conv + ":1"), "seq 1 already loaded")
+
+  // Chat still opening (o.first == 0): sends 0 context asks.
+  let h_opening = signed_in_host()
+  h_opening.cmd(CoreCmd::OpenChat("g_1", scx_conv))
+  linked(h_opening)
+  let before_asks = h_opening.mesh_asks.length()
+  h_opening.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":5"))
+  debug_assert(h_opening.mesh_asks.length() == before_asks && !h_opening.core.context_loading(scx_conv), "opening chat with o.first==0 sends no context ask")
+}
+
+test "station context (d): concurrent new target supersedes in-flight read and drops stale ok/err responses" {
+  // Case 1: stale Ok dropped while newer target completes across pages.
+  let h = scx_open(1050, scx_range(1001, 1051))
+  h.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":50"))
+  let ask1 = last_ask(h).0
+  h.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":20"))
+  let ask2 = last_ask(h).0
+  debug_assert(ask1 != ask2 && h.core.context_loading(scx_conv), "superseded ask gets new request")
+
+  // Deliver stale ask1 with Ok (fake entry 500): must be ignored, no merge, no extra ask, still loading.
+  h.mesh_done(ask1, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_entry(500, "stale-500") + "]}").to_bytes()))
+  debug_assert(h.core.context_loading(scx_conv), "stale ok does not finish new read")
+  debug_assert(!h.core.context_contains(scx_conv, scx_conv + ":500"), "stale entries are not merged")
+  debug_assert(h.mesh_asks.length() == 1 && h.mesh_asks[0].0 == ask2, "stale ok triggers no follow-up")
+
+  // Deliver ask2 page 1 then page 2 -> target 20 loads cleanly.
+  h.mesh_done(ask2, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(501, 1001) + "]}").to_bytes()))
+  let (ask3, req3) = last_ask(h)
+  debug_assert(req3.path == "/threads/7/entries?before=501&limit=500", "ask2 continues to page 2: " + req3.path)
+  h.mesh_done(ask3, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(1, 501) + "]}").to_bytes()))
+  debug_assert(!h.core.context_loading(scx_conv) && h.core.context_contains(scx_conv, scx_conv + ":20"), "new target loaded")
+
+  // Case 2: stale Err dropped while newer target is in flight.
+  let h2 = scx_open(1050, scx_range(1001, 1051))
+  h2.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":50"))
+  let e_ask1 = last_ask(h2).0
+  h2.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":20"))
+  let e_ask2 = last_ask(h2).0
+  h2.mesh_done(e_ask1, MeshResult::MeshFailed("unreachable", "stale offline"))
+  debug_assert(h2.core.context_loading(scx_conv), "stale err does not cancel newer read")
+  h2.mesh_done(e_ask2, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(1, 51) + "]}").to_bytes()))
+  debug_assert(!h2.core.context_loading(scx_conv) && h2.core.context_contains(scx_conv, scx_conv + ":20"), "newer read succeeds after stale err")
+
+  // Case 3: in-flight read superseded by an already-loaded target immediately clears loading and drops late reply.
+  let h3 = scx_open(1050, scx_range(1001, 1051))
+  h3.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":50"))
+  let s_ask1 = last_ask(h3).0
+  let ver_before = h3.core.version_chats()
+  h3.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":1020"))
+  debug_assert(!h3.core.context_loading(scx_conv), "superseded by loaded target clears loading")
+  debug_assert(h3.core.version_chats() > ver_before, "ver_chats bumps so bridge wakes up")
+  debug_assert(h3.core.context_contains(scx_conv, scx_conv + ":1020"), "loaded target ready")
+  h3.mesh_done(s_ask1, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_entry(50, "late-50") + "]}").to_bytes()))
+  debug_assert(!h3.core.context_contains(scx_conv, scx_conv + ":50") && h3.mesh_asks.length() == 0, "late reply ignored")
+
+  // Case 4: in-flight read superseded by invalid id immediately clears loading and drops late reply.
+  let h4 = scx_open(1050, scx_range(1001, 1051))
+  h4.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":50"))
+  let i_ask1 = last_ask(h4).0
+  let ver4 = h4.core.version_chats()
+  h4.cmd(CoreCmd::MessageContext(scx_conv, ""))
+  debug_assert(!h4.core.context_loading(scx_conv) && h4.core.version_chats() > ver4, "superseded by invalid id clears loading")
+  h4.mesh_done(i_ask1, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_entry(50, "late-50") + "]}").to_bytes()))
+  debug_assert(!h4.core.context_contains(scx_conv, scx_conv + ":50") && h4.mesh_asks.length() == 0, "late reply ignored after invalid overwrite")
+}
+
+test "station context (e): offline, http error, malformed json, empty page, non-decreasing seq, and deleted target terminate cleanly" {
+  let cases = ["offline", "http500", "bad_json", "empty", "non_decreasing", "missing_target"]
+  for how in cases {
+    let h = scx_open(1050, scx_range(1001, 1051))
+    h.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":42"))
+    debug_assert(h.core.context_loading(scx_conv), "\{how}: pending")
+    let ask = last_ask(h).0
+    let ver_before = h.core.version_chats()
+    match how {
+      "offline" => h.mesh_done(ask, MeshResult::MeshFailed("unreachable", "Station offline"))
+      "http500" => h.mesh_done(ask, MeshResult::MeshAnswered(500, [], "{\"error\":\"boom\"}".to_bytes()))
+      "bad_json" => h.mesh_done(ask, MeshResult::MeshAnswered(200, [], "{\"ok\":true}".to_bytes()))
+      "empty" => h.mesh_done(ask, MeshResult::MeshAnswered(200, [], "{\"last\":1050,\"entries\":[]}".to_bytes()))
+      "non_decreasing" => h.mesh_done(ask, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_entry(1001, "dup-1001") + "]}").to_bytes()))
+      _ => h.mesh_done(ask, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_entry(1, "only-1") + "]}").to_bytes()))
+    }
+    debug_assert(!h.core.context_loading(scx_conv), "\{how}: context_loading cleared")
+    debug_assert(!h.core.context_contains(scx_conv, scx_conv + ":42"), "\{how}: target not present")
+    debug_assert(h.core.version_chats() > ver_before, "\{how}: ver_chats bumped for bridge wakeup")
+    debug_assert(h.mesh_asks.length() == 0, "\{how}: no retry storm")
+    match h.core.chat_view(scx_conv) {
+      Some(v) => debug_assert(v.error is None && !v.loading, "\{how}: does not clobber chat error")
+      None => debug_assert(false, "\{how}: chat stays open")
+    }
+  }
+}
+
+test "station context (f): CloseChat, CloseChat+reopen, and SignOut clean up in-flight context reads" {
+  // CloseChat mid-flight drops late response.
+  let h1 = scx_open(1050, scx_range(1001, 1051))
+  h1.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":42"))
+  let ask1 = last_ask(h1).0
+  debug_assert(h1.core.context_loading(scx_conv), "pending before close")
+  h1.cmd(CoreCmd::CloseChat(scx_conv))
+  debug_assert(!h1.core.context_loading(scx_conv), "cleared on CloseChat")
+  debug_assert(!h1.core.context_contains(scx_conv, scx_conv + ":42"), "not contained when closed")
+  h1.mesh_done(ask1, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(1, 50) + "]}").to_bytes()))
+  debug_assert(!h1.core.context_loading(scx_conv) && h1.mesh_asks.length() == 0, "late answer dropped after CloseChat")
+
+  // CloseChat + immediate OpenChat: late answer from old opening cannot pollute new opening or clear new read.
+  let h2 = scx_open(1050, scx_range(1001, 1051))
+  h2.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":42"))
+  let old_ask = last_ask(h2).0
+  h2.cmd(CoreCmd::CloseChat(scx_conv))
+  h2.cmd(CoreCmd::OpenChat("g_1", scx_conv))
+  h2.mesh_done(last_ask(h2).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":1050}".to_bytes()))
+  h2.mesh_done(last_ask(h2).0, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(1001, 1051) + "]}").to_bytes()))
+  h2.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":10"))
+  let new_ask = last_ask(h2).0
+  h2.mesh_done(old_ask, MeshResult::MeshFailed("unreachable", "old opening failed"))
+  debug_assert(h2.core.context_loading(scx_conv), "old opening error cannot clear new opening context read")
+  h2.mesh_done(new_ask, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(1, 51) + "]}").to_bytes()))
+  debug_assert(!h2.core.context_loading(scx_conv) && h2.core.context_contains(scx_conv, scx_conv + ":10"), "new opening context read completes")
+
+  // SignOut mid-flight clears state and drops late response.
+  let h3 = scx_open(1050, scx_range(1001, 1051))
+  h3.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":42"))
+  let ask3 = last_ask(h3).0
+  h3.cmd(CoreCmd::SignOut)
+  debug_assert(!h3.core.context_loading(scx_conv) && !h3.core.context_contains(scx_conv, scx_conv + ":42"), "cleared on SignOut")
+  h3.mesh_done(ask3, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(1, 50) + "]}").to_bytes()))
+  debug_assert(!h3.core.context_loading(scx_conv) && h3.mesh_asks.length() == 0, "late answer dropped after SignOut")
+}
+
+test "station context (P1-1): queued LoadOlder falls back once when Context fails or returns empty, with no duplicate asks or retry storm" {
+  for how in ["http500", "empty"] {
+    let h = scx_open(150, scx_range(101, 151))
+    h.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":60"))
+    let ctx_ask = last_ask(h).0
+    debug_assert(h.mesh_asks.length() == 1 && last_ask(h).1.path == "/threads/7/entries?before=101&limit=500", "\{how}: context asked first")
+    // Queue LoadOlder while Context is in flight: zero parallel duplicate asks.
+    h.cmd(CoreCmd::LoadOlder(scx_conv))
+    debug_assert(h.mesh_asks.length() == 1, "\{how}: no parallel duplicate ask")
+    if how == "http500" {
+      h.mesh_done(ctx_ask, MeshResult::MeshAnswered(500, [], "{\"error\":\"unavailable\"}".to_bytes()))
+    } else {
+      h.mesh_done(ctx_ask, MeshResult::MeshAnswered(200, [], "{\"last\":150,\"entries\":[]}".to_bytes()))
+    }
+    debug_assert(!h.core.context_loading(scx_conv), "\{how}: context loading cleared")
+    debug_assert(h.mesh_asks.length() == 1 && last_ask(h).1.path == "/threads/7/entries?before=101&limit=50", "\{how}: queued LoadOlder fallback fired once")
+    let older_ask = last_ask(h).0
+    h.mesh_done(older_ask, MeshResult::MeshAnswered(200, [], ("{\"last\":150,\"entries\":[" + scx_range(51, 101) + "]}").to_bytes()))
+    debug_assert(h.core.context_contains(scx_conv, scx_conv + ":60") && h.mesh_asks.length() == 0, "\{how}: fallback loaded target 60 with no retry loop")
+  }
+  // If fallback itself also fails, no retry loop occurs.
+  let h_fail = scx_open(150, scx_range(101, 151))
+  h_fail.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":60"))
+  let c_ask = last_ask(h_fail).0
+  h_fail.cmd(CoreCmd::LoadOlder(scx_conv))
+  h_fail.mesh_done(c_ask, MeshResult::MeshFailed("unreachable", "offline"))
+  let f_ask = last_ask(h_fail).0
+  h_fail.mesh_done(f_ask, MeshResult::MeshFailed("unreachable", "still offline"))
+  debug_assert(h_fail.mesh_asks.length() == 0 && !h_fail.core.context_loading(scx_conv), "failed fallback stops cleanly")
+  // Overwriting the context request clears any stale queued older intent from the superseded read.
+  let h_over = scx_open(150, scx_range(101, 151))
+  h_over.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":60"))
+  let _ = last_ask(h_over).0
+  h_over.cmd(CoreCmd::LoadOlder(scx_conv))
+  h_over.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":40"))
+  let c2 = last_ask(h_over).0
+  h_over.mesh_done(c2, MeshResult::MeshAnswered(500, [], "{\"error\":\"boom\"}".to_bytes()))
+  debug_assert(h_over.mesh_asks.length() == 1, "superseded context does not trigger stale older fallback")
+}
+
+test "station context (P1-3): reopening a closed station task resets history_known until the new opening refreshes" {
+  let h = scx_open(150, scx_range(101, 151))
+  match h.core.chat_view(scx_conv) {
+    Some(v) => debug_assert(v.history_known && !v.loading, "known after first open")
+    None => debug_assert(false, "open")
+  }
+  h.cmd(CoreCmd::CloseChat(scx_conv))
+  h.cmd(CoreCmd::OpenChat("g_1", scx_conv))
+  match h.core.chat_view(scx_conv) {
+    Some(v) => debug_assert(!v.history_known && v.loading && v.error is None, "reopen resets history_known while loading")
+    None => debug_assert(false, "reopened")
+  }
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":150}".to_bytes()))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":150,\"entries\":[" + scx_range(101, 151) + "]}").to_bytes()))
+  match h.core.chat_view(scx_conv) {
+    Some(v) => debug_assert(v.history_known && !v.loading, "history_known restored after reopen refresh")
+    None => debug_assert(false, "open")
+  }
+}
+
+test "station context (P2-1 & P2-2): [[comma-context]] hidden messages are not ready, and malformed entries/pages fail without moving cursor" {
+  // P2-1: [[comma-context]] hidden message (both loaded synchronously and loaded asynchronously).
+  let h_sync = scx_open(150, scx_entry(120, "[[comma-context]] internal") + "," + scx_entry(121, "visible"))
+  debug_assert(!h_sync.core.context_contains(scx_conv, scx_conv + ":120"), "sync [[comma-context]] is hidden from transcript")
+  debug_assert(h_sync.core.context_contains(scx_conv, scx_conv + ":121"), "sync normal message is shown")
+  let h_async = scx_open(1050, scx_range(1001, 1051))
+  h_async.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":42"))
+  h_async.mesh_done(last_ask(h_async).0, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_entry(42, "[[comma-context]] internal") + "]}").to_bytes()))
+  debug_assert(!h_async.core.context_loading(scx_conv) && !h_async.core.context_contains(scx_conv, scx_conv + ":42"), "async [[comma-context]] not contained")
+
+  // P2-2: malformed entries (only n / missing n) and missing `last` reject before mutating o.first or holding entries.
+  let bad_pages = [
+    ("missing_required", "{\"last\":1050,\"entries\":[{\"n\":42}]}"),
+    ("missing_last", "{\"entries\":[" + scx_entry(42, "held") + "]}"),
+    ("missing_n", "{\"last\":1050,\"entries\":[{\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"text\":\"no seq\"}]}"),
+    ("empty_kind", "{\"last\":1050,\"entries\":[{\"n\":42,\"kind\":\"\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"text\":\"blank kind\"}]}"),
+  ]
+  for pair in bad_pages {
+    let (label, body) = pair
+    let h = scx_open(1050, scx_range(1001, 1051))
+    h.cmd(CoreCmd::MessageContext(scx_conv, scx_conv + ":42"))
+    let ver_before = h.core.version_chats()
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], body.to_bytes()))
+    debug_assert(!h.core.context_loading(scx_conv), "\{label}: loading cleared")
+    debug_assert(!h.core.context_contains(scx_conv, scx_conv + ":42"), "\{label}: not contained")
+    debug_assert(h.core.version_chats() > ver_before, "\{label}: ver_chats bumped")
+    debug_assert(h.mesh_asks.length() == 0, "\{label}: no follow-up asks")
+    let cursor = match h.core.chat_view(scx_conv) { Some(v) => v.older_cursor; None => "" }
+    debug_assert(cursor == "1001", "\{label}: cursor must stay 1001, got " + cursor)
+  }
+}
+
+test "station context (P2-3): parser enforces JS MAX_SAFE_INTEGER bound and out-of-order LoadOlder never rolls cursor back" {
+  // Exact MAX_SAFE_INTEGER boundary at parse time (not merely absence of mesh asks).
+  debug_assert(station_context_entry_seq(scx_conv, "7:9007199254740991") == Some(9007199254740991L), "2^53 - 1 short accepted")
+  debug_assert(station_context_entry_seq(scx_conv, scx_conv + ":9007199254740991") == Some(9007199254740991L), "2^53 - 1 canonical accepted")
+  debug_assert(station_context_entry_seq(scx_conv, "7:9007199254740992") is None, "2^53 short rejected")
+  debug_assert(station_context_entry_seq(scx_conv, scx_conv + ":9007199254740992") is None, "2^53 canonical rejected")
+  debug_assert(comma_protocol::canonical_station_message_id(scx_conv, "7:42") == scx_conv + ":42", "short normalizes to canonical")
+  debug_assert(comma_protocol::canonical_station_message_id(scx_conv, "99:42") == "99:42", "different thread unchanged")
+  debug_assert(comma_protocol::canonical_station_message_id(scx_conv, scx_conv + ":ts:t5") == scx_conv + ":ts:t5", "ts placeholder unchanged")
+
+  // Out-of-order Older (951..1000) arriving after Context (501..1000) must never roll o.first back from 501 to 951.
+  let h = scx_open(1050, scx_range(1001, 1051))
+  h.cmd(CoreCmd::LoadOlder(scx_conv))
+  let old_ask = last_ask(h).0
+  h.cmd(CoreCmd::MessageContext(scx_conv, "7:42"))
+  let ctx_ask1 = last_ask(h).0
+  h.mesh_done(ctx_ask1, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(501, 1001) + "]}").to_bytes()))
+  let (ctx_ask2, ctx_req2) = last_ask(h)
+  debug_assert(ctx_req2.path == "/threads/7/entries?before=501&limit=500", "context moved to before=501")
+  h.mesh_done(old_ask, MeshResult::MeshAnswered(200, [], ("{\"last\":1050,\"entries\":[" + scx_range(951, 1001) + "]}").to_bytes()))
+  let cursor = match h.core.chat_view(scx_conv) { Some(v) => v.older_cursor; None => "" }
+  debug_assert(cursor == "501", "cursor must stay 501, got " + cursor)
+  h.mesh_done(ctx_ask2, MeshResult::MeshFailed("unreachable", "temp"))
+  h.cmd(CoreCmd::LoadOlder(scx_conv))
+  debug_assert(last_ask(h).1.path == "/threads/7/entries?before=501&limit=50", "subsequent LoadOlder resumes from 501")
+}
+
+fn scx_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+test "station context (P1-A): Unicode code point string length bounds match Zod 4.6.7 on Context and LoadOlder" {
+  // Zod 4.6.7 (`v4/core/checks.js:271-274`) fast-paths UTF-16 <= max and otherwise counts Unicode code points
+  // (`util.codePointLength`), so 99,999*'a'+'😀' (100,000 cp / 100,001 UTF-16) and 😀×50,001..100,000 must pass.
+  let text_cases : Array[(String, String, Bool)] = [
+    ("cjk_33333", scx_repeat("甲", 33333), true),
+    ("cjk_33334", scx_repeat("甲", 33334), true),
+    ("emoji_25001", scx_repeat("😀", 25001), true),
+    ("emoji_50001", scx_repeat("😀", 50001), true),
+    ("ascii_99999_emoji", scx_repeat("a", 99999) + "😀", true),
+    ("ascii_100000_emoji", scx_repeat("a", 100000) + "😀", false),
+    ("emoji_100000", scx_repeat("😀", 100000), true),
+    ("emoji_100001", scx_repeat("😀", 100001), false),
+    ("ascii_100000", scx_repeat("a", 100000), true),
+    ("ascii_100001", scx_repeat("a", 100001), false),
+  ]
+  for tc in text_cases {
+    let (label, payload, expect_ok) = tc
+    let h = scx_open(150, scx_range(101, 151))
+    h.cmd(CoreCmd::MessageContext(scx_conv, "7:60"))
+    let page = "{\"last\":150,\"entries\":[" + scx_entry(60, "target") + "," + scx_entry(90, payload) + "]}"
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], page.to_bytes()))
+    let cursor = match h.core.chat_view(scx_conv) { Some(v) => v.older_cursor; None => "" }
+    debug_assert(!h.core.context_loading(scx_conv), "\{label}: loading cleared")
+    debug_assert(h.core.context_contains(scx_conv, "7:60") == expect_ok, "\{label}: held mismatch (expect=\{expect_ok})")
+    debug_assert(cursor == (if expect_ok { "60" } else { "101" }), "\{label}: cursor got " + cursor)
+  }
+
+  // Ordinary LoadOlder (`Older`) must also accept 100,000-code-point surrogate-pair entries without dropping the page.
+  for pair in [("older_ascii_99999_emoji", scx_repeat("a", 99999) + "😀"), ("older_emoji_100000", scx_repeat("😀", 100000))] {
+    let (label, payload) = pair
+    let h = scx_open(150, scx_range(101, 151))
+    h.cmd(CoreCmd::LoadOlder(scx_conv))
+    let (ask_id, req) = last_ask(h)
+    debug_assert(req.path == "/threads/7/entries?before=101&limit=50", "\{label}: LoadOlder path")
+    let page = "{\"last\":150,\"entries\":[" + scx_entry(60, "older-hit") + "," + scx_entry(90, payload) + "]}"
+    h.mesh_done(ask_id, MeshResult::MeshAnswered(200, [], page.to_bytes()))
+    let cursor = match h.core.chat_view(scx_conv) { Some(v) => v.older_cursor; None => "" }
+    debug_assert(cursor == "60" && h.core.context_contains(scx_conv, "7:60"), "\{label}: LoadOlder dropped valid 100,000-cp page (cursor=\{cursor})")
+  }
+
+  // authorName max = 4,096 code points (CJK 1,400 and emoji 2,049 pass; CJK 4,097 and emoji 4,097 fail).
+  for pair in [("authorName_cjk_ok", "甲", 1400, true), ("authorName_emoji_2049", "😀", 2049, true), ("authorName_cjk_over", "甲", 4097, false), ("authorName_emoji_4097", "😀", 4097, false)] {
+    let (label, ch, count, expect_ok) = pair
+    let h = scx_open(150, scx_range(101, 151))
+    h.cmd(CoreCmd::MessageContext(scx_conv, "7:60"))
+    let entry = "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"authorName\":\"" + scx_repeat(ch, count) + "\",\"ts\":\"t60\",\"at\":1720000060,\"text\":\"ok\"}"
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":150,\"entries\":[" + entry + "]}").to_bytes()))
+    debug_assert(h.core.context_contains(scx_conv, "7:60") == expect_ok, "\{label}: mismatch")
+  }
+
+  // ts max = 256 code points (CJK 86 and emoji 129 pass; CJK 257 and emoji 257 fail).
+  for pair in [("ts_cjk_ok", "甲", 86, true), ("ts_emoji_129", "😀", 129, true), ("ts_cjk_over", "甲", 257, false), ("ts_emoji_257", "😀", 257, false)] {
+    let (label, ch, count, expect_ok) = pair
+    let h = scx_open(150, scx_range(101, 151))
+    h.cmd(CoreCmd::MessageContext(scx_conv, "7:60"))
+    let entry = "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"" + scx_repeat(ch, count) + "\",\"at\":1720000060,\"text\":\"ok\"}"
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"last\":150,\"entries\":[" + entry + "]}").to_bytes()))
+    debug_assert(h.core.context_contains(scx_conv, "7:60") == expect_ok, "\{label}: mismatch")
+  }
+}
+
+test "station context (P1-B + P2-B + M26): JS safe integer bounds guard Context, Since poll, and initial refresh cursor" {
+  let unsafe_pos = "9007199254740992"
+  let unsafe_neg = "-9007199254740992"
+  for mode in ["n_pos", "n_neg", "last_pos", "last_neg", "target_pos", "target_neg", "answers_pos", "answers_neg"] {
+    let h = scx_open(150, scx_range(101, 151))
+    let base = scx_entry(61, "sibling")
+    let sibling = match mode {
+      "n_pos" => base.replace("\"n\":61,", "\"n\":" + unsafe_pos + ",")
+      "n_neg" => base.replace("\"n\":61,", "\"n\":" + unsafe_neg + ",")
+      "target_pos" => base.replace("\"n\":61,", "\"n\":61,\"target\":" + unsafe_pos + ",")
+      "target_neg" => base.replace("\"n\":61,", "\"n\":61,\"target\":" + unsafe_neg + ",")
+      "answers_pos" => base.replace("\"n\":61,", "\"n\":61,\"answers\":" + unsafe_pos + ",")
+      "answers_neg" => base.replace("\"n\":61,", "\"n\":61,\"answers\":" + unsafe_neg + ",")
+      _ => base
+    }
+    let last_str = if mode == "last_pos" { unsafe_pos } else if mode == "last_neg" { unsafe_neg } else { "150" }
+    let page = "{\"last\":" + last_str + ",\"entries\":[" + scx_entry(60, "target") + "," + sibling + "]}"
+    h.cmd(CoreCmd::MessageContext(scx_conv, "7:60"))
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], page.to_bytes()))
+    let cursor = match h.core.chat_view(scx_conv) { Some(v) => v.older_cursor; None => "" }
+    debug_assert(!h.core.context_loading(scx_conv), "\{mode}: loading cleared")
+    debug_assert(!h.core.context_contains(scx_conv, "7:60"), "\{mode}: target must not be held")
+    debug_assert(cursor == "101", "\{mode}: cursor must stay 101, got " + cursor)
+    let top = match h.core.stations.open.get(scx_conv) { Some(o) => station_chat_top(o); None => -1L }
+    debug_assert(top == 150L, "\{mode}: max entry key must stay 150, got " + top.to_string())
+    h.advance(3000L)
+    debug_assert(h.mesh_asks.length() == 1 && last_ask(h).1.path == "/threads/7/entries?after=150", "\{mode}: poll must stay after=150, got " + last_ask(h).1.path)
+  }
+
+  // M26 directional regression: Since incremental poll receiving n=2^53 must not store it in `o.entries` or poison
+  // the next `?after=` poll.
+  {
+    let h = scx_open(150, scx_range(101, 151))
+    h.advance(3000L)
+    let (poll1, req1) = last_ask(h)
+    debug_assert(req1.path == "/threads/7/entries?after=150", "M26: first Since poll must ask after=150")
+    let poisoned = "{\"last\":150,\"entries\":[" + scx_entry(151, "poison").replace("\"n\":151,", "\"n\":9007199254740992,") + "]}"
+    h.mesh_done(poll1, MeshResult::MeshAnswered(200, [], poisoned.to_bytes()))
+    let (top, has_unsafe) = match h.core.stations.open.get(scx_conv) {
+      Some(o) => (station_chat_top(o), o.entries.contains(9007199254740992L))
+      None => (-1L, true)
+    }
+    debug_assert(top == 150L && !has_unsafe, "M26: unsafe n=2^53 must not be held in o.entries (top=\{top})")
+    h.advance(3000L)
+    debug_assert(h.mesh_asks.length() == 1 && last_ask(h).1.path == "/threads/7/entries?after=150", "M26: next poll must stay after=150, got " + last_ask(h).1.path)
+  }
+
+  // P2-B initial refresh cursor bounds: only unsafe n=2^53 (0 held) or empty page with last=2^53 / 2^53-1 must clamp
+  // `o.first` to 1 and never emit `?before=9007199254740992` or `?before=9007199254740993`.
+  let init_cases : Array[(String, String)] = [
+    ("only_unsafe_n", "{\"last\":9007199254740992,\"entries\":[" + scx_entry(1, "bad").replace("\"n\":1,", "\"n\":9007199254740992,") + "]}"),
+    ("empty_last_2p53", "{\"last\":9007199254740992,\"entries\":[]}"),
+    ("empty_last_max_safe", "{\"last\":9007199254740991,\"entries\":[]}"),
+  ]
+  for tc in init_cases {
+    let (label, init_body) = tc
+    let h = signed_in_host()
+    h.cmd(CoreCmd::OpenChat("g_1", scx_conv))
+    linked(h)
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":0}".to_bytes()))
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], init_body.to_bytes()))
+    let first = match h.core.stations.open.get(scx_conv) { Some(o) => o.first; None => -1L }
+    let (cursor, has_older) = match h.core.chat_view(scx_conv) { Some(v) => (v.older_cursor, v.has_older); None => ("missing", true) }
+    debug_assert(first == 1L && cursor == "1" && !has_older, "\{label}: o.first must clamp to 1 with has_older=false (first=\{first} cursor=\{cursor} has_older=\{has_older})")
+    h.cmd(CoreCmd::LoadOlder(scx_conv))
+    h.cmd(CoreCmd::MessageContext(scx_conv, "7:1"))
+    debug_assert(h.mesh_asks.length() == 0, "\{label}: must emit zero unsafe ?before requests, got " + h.mesh_asks.length().to_string())
+  }
+
+  // Boundary control: 2^53 - 1 in `last` and safe `answers`/`target` are accepted.
+  let hc = scx_open(150, scx_range(101, 151))
+  let ok_entry = "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"ts\":\"t60\",\"at\":1720000060,\"answers\":59,\"text\":\"safe\"}"
+  hc.cmd(CoreCmd::MessageContext(scx_conv, "7:60"))
+  hc.mesh_done(last_ask(hc).0, MeshResult::MeshAnswered(200, [], ("{\"last\":9007199254740991,\"entries\":[" + ok_entry + "]}").to_bytes()))
+  debug_assert(hc.core.context_contains(scx_conv, "7:60"), "safe max int accepted")
+}
+
+test "station context (P2-D): ECMAScript whitespace + quoted [[comma-context]] stay hidden, empty+quotes without attachments not ready, attachment-only ready" {
+  let make_entry = fn(mode : String) -> String {
+    match mode {
+      "normal" => scx_entry(60, "visible marker")
+      "bare" => scx_entry(60, "[[comma-context]] hidden")
+      "padded" => scx_entry(60, "   [[comma-context]] hidden")
+      "ideographic_ctx" => scx_entry(60, "\u{3000}[[comma-context]] hidden")
+      "nbsp_ctx" => scx_entry(60, "\u{00A0}[[comma-context]] hidden")
+      "emspace_ctx" => scx_entry(60, "\u{2003}[[comma-context]] hidden")
+      "ideographic_quoted_ctx" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"quotes\":[{\"ts\":\"t59\",\"text\":\"partial\"}],\"text\":\"\u{3000}[[comma-context]] hidden\"}"
+      "partial" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"quotes\":[{\"ts\":\"t59\",\"text\":\"partial\"}],\"text\":\"[[comma-context]] hidden\"}"
+      "whole" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"quotes\":[{\"ts\":\"t59\",\"text\":\"Station message 59\"}],\"text\":\"[[comma-context]] hidden\"}"
+      "quoted" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"quotes\":[{\"text\":\"excerpt\"}],\"text\":\"[[comma-context]] hidden\"}"
+      "unloaded" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"quotes\":[{\"ts\":\"t22\",\"text\":\"excerpt\"}],\"text\":\"[[comma-context]] hidden\"}"
+      "blank" => scx_entry(60, "")
+      "spaces" => scx_entry(60, "   ")
+      "non_ascii_ws" => scx_entry(60, "\u{3000}\u{00A0}\u{2003}")
+      "blank_quoted" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"quotes\":[{\"ts\":\"t59\",\"text\":\"partial\"}],\"text\":\"\"}"
+      "ws_quoted" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"quotes\":[{\"text\":\"excerpt\"}],\"text\":\"\u{3000}  \u{2003}\"}"
+      "null" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"text\":null}"
+      "absent" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060}"
+      "agent_empty" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"ts\":\"t60\",\"at\":1720000060,\"text\":\"\"}"
+      "agent_non_ascii_ws" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"a\",\"ts\":\"t60\",\"at\":1720000060,\"text\":\"\u{3000}\u{00A0}\"}"
+      "protocol" => scx_entry(60, "[[comma-protocol]] internal")
+      "non_ascii_protocol" => scx_entry(60, "\u{3000}[[comma-protocol]] internal")
+      "file_non_ascii_ws" => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"attachments\":[{\"name\":\"a.txt\",\"path\":\"a.txt\",\"size\":2}],\"text\":\"\u{3000}\"}"
+      _ => "{\"n\":60,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p@example.com\",\"ts\":\"t60\",\"at\":1720000060,\"attachments\":[{\"name\":\"a.txt\",\"path\":\"a.txt\",\"size\":2}],\"text\":\"\"}"
+    }
+  }
+  let modes = [
+    "normal", "bare", "padded", "ideographic_ctx", "nbsp_ctx", "emspace_ctx", "ideographic_quoted_ctx",
+    "partial", "whole", "quoted", "unloaded", "blank", "spaces", "non_ascii_ws", "blank_quoted",
+    "ws_quoted", "null", "absent", "agent_empty", "agent_non_ascii_ws", "protocol", "non_ascii_protocol",
+    "file", "file_non_ascii_ws",
+  ]
+  for mode in modes {
+    let expect_ready = mode == "normal" || mode == "file" || mode == "file_non_ascii_ws"
+    let h = scx_open(150, scx_range(101, 151))
+    h.cmd(CoreCmd::MessageContext(scx_conv, "7:60"))
+    let page = "{\"last\":150,\"entries\":[" + scx_entry(59, "Station message 59") + "," + make_entry(mode) + "]}"
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], page.to_bytes()))
+    debug_assert(!h.core.context_loading(scx_conv), "\{mode}: loading cleared")
+    debug_assert(h.core.context_contains(scx_conv, "7:60") == expect_ready, "\{mode}: context_contains expected \{expect_ready}")
+    // Verify LoadOlder path also hides quoted / non-ASCII-ws [[comma-context]] and blank+quotes from transcript.
+    if mode == "partial" || mode == "quoted" || mode == "unloaded" || mode == "ideographic_ctx" || mode == "ideographic_quoted_ctx" || mode == "non_ascii_ws" || mode == "blank_quoted" || mode == "ws_quoted" {
+      let h2 = scx_open(150, scx_range(101, 151))
+      h2.cmd(CoreCmd::LoadOlder(scx_conv))
+      h2.mesh_done(last_ask(h2).0, MeshResult::MeshAnswered(200, [], page.to_bytes()))
+      debug_assert(!h2.core.context_contains(scx_conv, "7:60"), "\{mode}: LoadOlder must keep hidden")
+      match h2.core.chat_view(scx_conv) {
+        Some(v) => {
+          for row in v.rows {
+            match row {
+              ChatRow::Message(m) if m.message_id == scx_conv + ":60" => debug_assert(!m.has_visible_transcript_row(), "\{mode}: hidden/blank entry must not project a visible transcript row")
+              _ => ()
+            }
+          }
+        }
+        None => debug_assert(false, "chat view missing")
+      }
+    }
+  }
+}
+
+test "station context (P2-E): full entriesSchema validates all nested fields on Context and LoadOlder fallback pages" {
+  let good = scx_entry(42, "needle")
+  let sibling = scx_entry(41, "older")
+  let nested_cases : Array[(String, String, Bool)] = [
+    ("control", "\"request\":true,\"attachments\":[{\"name\":\"a\",\"path\":\"a\",\"size\":1}],\"quotes\":[{\"ts\":\"t40\",\"author\":\"p\",\"text\":\"ok\"}],\"card\":{\"type\":\"confirm\",\"options\":[{\"label\":\"Yes\",\"detail\":\"ok\",\"recommended\":true,\"action\":\"go\"}],\"placeholder\":\"type\",\"assignee\":\"p@example.com\"},\"ending\":\"done\",\"milestones\":[\"step 1\"],\"answers\":31", true),
+    ("bad_attachments", "\"attachments\":\"broken\"", false),
+    ("missing_path", "\"attachments\":[{\"name\":\"a\"}]", false),
+    ("bad_quotes", "\"quotes\":[{\"ts\":true}]", false),
+    ("bad_card", "\"card\":{\"type\":false}", false),
+    ("bad_ending", "\"ending\":3", false),
+    ("bad_answers", "\"answers\":\"bogus\"", false),
+    ("bad_milestones", "\"milestones\":[{}]", false),
+    ("bad_request", "\"request\":false", false),
+    ("bad_at", "\"at\":\"yesterday\"", false),
+  ]
+  for tc in nested_cases {
+    let (label, extra, expect_ok) = tc
+    let h = scx_open(150, scx_range(101, 151))
+    let second = if label == "bad_at" {
+      sibling.replace("\"at\":1720000041", extra)
+    } else {
+      sibling.replace("\"n\":41,", "\"n\":41," + extra + ",")
+    }
+    let page = "{\"last\":150,\"entries\":[" + second + "," + good + "]}"
+    h.cmd(CoreCmd::MessageContext(scx_conv, "7:42"))
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], page.to_bytes()))
+    let cursor = match h.core.chat_view(scx_conv) { Some(v) => v.older_cursor; None => "" }
+    debug_assert(!h.core.context_loading(scx_conv), "\{label}: loading cleared")
+    debug_assert(h.core.context_contains(scx_conv, "7:42") == expect_ok, "\{label}: held mismatch (expect=\{expect_ok})")
+    debug_assert(cursor == (if expect_ok { "41" } else { "101" }), "\{label}: cursor got " + cursor)
+  }
+
+  // Both 500-entry Context and 50-entry LoadOlder fallback receive bad pages: cursor must never advance.
+  let bad_bodies = [
+    ("bad_last", "{\"entries\":[" + scx_range(51, 101) + "]}"),
+    ("bad_kind", "{\"last\":150,\"entries\":[" + scx_entry(60, "x").replace("\"kind\":\"message\"", "\"kind\":\"\"") + "]}"),
+    ("one_field", "{\"last\":150,\"entries\":[{\"n\":60}]}"),
+    ("missing_path", "{\"last\":150,\"entries\":[" + scx_entry(59, "s").replace("\"n\":59,", "\"n\":59,\"attachments\":[{\"name\":\"a\"}],") + "," + scx_entry(60, "t") + "]}"),
+  ]
+  for pair in bad_bodies {
+    let (label, bad_body) = pair
+    let h = scx_open(150, scx_range(101, 151))
+    h.cmd(CoreCmd::MessageContext(scx_conv, "7:60"))
+    let ctx_ask = last_ask(h).0
+    h.cmd(CoreCmd::LoadOlder(scx_conv))
+    h.mesh_done(ctx_ask, MeshResult::MeshAnswered(200, [], bad_body.to_bytes()))
+    debug_assert(h.mesh_asks.length() == 1 && last_ask(h).1.path == "/threads/7/entries?before=101&limit=50", "\{label}: fallback asked")
+    h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], bad_body.to_bytes()))
+    let cursor = match h.core.chat_view(scx_conv) { Some(v) => v.older_cursor; None => "" }
+    debug_assert(cursor == "101" && !h.core.context_contains(scx_conv, "7:60"), "\{label}: both-bad must keep cursor 101, got " + cursor)
+    debug_assert(!h.core.context_loading(scx_conv) && h.mesh_asks.length() == 0, "\{label}: settled cleanly")
+  }
+
+  // 500-entry Context gets a bad nested page, then 50-entry LoadOlder fallback gets a valid page: recovers cleanly.
+  let h_rec = scx_open(150, scx_range(101, 151))
+  h_rec.cmd(CoreCmd::MessageContext(scx_conv, "7:60"))
+  let rec_ctx = last_ask(h_rec).0
+  h_rec.cmd(CoreCmd::LoadOlder(scx_conv))
+  let bad_nested = "{\"last\":150,\"entries\":[" + scx_entry(59, "s").replace("\"n\":59,", "\"n\":59,\"attachments\":[{\"name\":\"a\"}],") + "," + scx_entry(60, "t") + "]}"
+  h_rec.mesh_done(rec_ctx, MeshResult::MeshAnswered(200, [], bad_nested.to_bytes()))
+  debug_assert(h_rec.mesh_asks.length() == 1 && last_ask(h_rec).1.path == "/threads/7/entries?before=101&limit=50", "bad context triggers 50-entry fallback")
+  h_rec.mesh_done(last_ask(h_rec).0, MeshResult::MeshAnswered(200, [], ("{\"last\":150,\"entries\":[" + scx_range(51, 101) + "]}").to_bytes()))
+  let rec_cursor = match h_rec.core.chat_view(scx_conv) { Some(v) => v.older_cursor; None => "" }
+  debug_assert(rec_cursor == "51" && h_rec.core.context_contains(scx_conv, "7:60"), "50-entry fallback recovers cleanly (cursor=\{rec_cursor})")
+}

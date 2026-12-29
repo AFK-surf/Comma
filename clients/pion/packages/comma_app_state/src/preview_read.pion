@@ -110,7 +110,7 @@ pub fn AppModel::preview_ends(self : AppModel, key : String, f : ChatFile) -> Bo
       return false
     }
   }
-  match signals::untracked(fn() { self.media_of(key) }) {
+  match self.media_peek(key) {
     None | Some(MediaState::MediaHere(_, _)) => false
     _ => key.starts_with("att:station:") || preview_read(f.name, f.mime, f.size) != PreviewRead::OneRead
   }

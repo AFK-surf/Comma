@@ -288,7 +288,8 @@ class ServerTaskRepository internal constructor(
                 originThreadRootMessageId = wireText(item, "originThreadRootMessageId", "origin_thread_root_message_id"),
                 latestCollabMessage = readCollabMessage(item),
                 latestAgentText = wireText(item, "latestAgentText", "latest_agent_text"),
-                miniApp = readTaskMiniApp(item))
+                miniApp = readTaskMiniApp(item),
+                imageGeneration = item.optBoolean("imageGeneration", false) || item.optBoolean("image_generation", false))
         }
         return Listed(tasks, json.optBoolean("hasMore"), workspaces, json.optString("source"), json.optLong("lastSyncedAt"),
             json.optString("errorCode").takeIf { it.isNotEmpty() })
@@ -510,7 +511,8 @@ internal fun taskSummaryOf(row: JSONObject): TaskSummary? {
         originThreadRootMessageId = wireText(row, "originThreadRootMessageId", "origin_thread_root_message_id"),
         latestCollabMessage = readCollabMessage(row),
         latestAgentText = wireText(row, "latestAgentText", "latest_agent_text"),
-        miniApp = readTaskMiniApp(row))
+        miniApp = readTaskMiniApp(row),
+        imageGeneration = row.optBoolean("imageGeneration", false) || row.optBoolean("image_generation", false))
 }
 
 internal fun readTaskMiniApp(row: JSONObject): surf.comma.android.tasks.TaskMiniApp? {

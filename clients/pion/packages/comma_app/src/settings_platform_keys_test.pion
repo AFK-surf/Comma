@@ -57,17 +57,21 @@ test "Settings (P-42): General › Quick Chat says the platform's own trigger, a
   set_locale(comma_i18n::Locale::En)
 }
 
-test "Settings (P-42): Keyboard shortcuts shows Point to Ask's keys on the Mac only" {
+test "Settings (P-42): Keyboard shortcuts shows Point to Ask's keys on macOS and Windows, not Linux" {
   set_locale(comma_i18n::Locale::En)
-  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows, comma_app_state::Platform::Linux] {
     let mac = platform == comma_app_state::Platform::MacOS
-    let (_, t) = pk_settings(platform, comma_app_state::SettingsTab::KeyboardShortcuts)
-    debug_assert(pk_words(t).contains(msg("settings_debug_point_to_ask_title")) == mac, "mac=\{mac}: Point to Ask's shortcut row on the Mac only")
+    let supported = comma_app_state::point_to_ask_supported(platform)
+    let (m, t) = pk_settings(platform, comma_app_state::SettingsTab::KeyboardShortcuts)
+    debug_assert(pk_words(t).contains(msg("settings_debug_point_to_ask_title")) == supported, "supported=\{supported}: Point to Ask's shortcut row on macOS and Windows only")
+    if platform == comma_app_state::Platform::Windows {
+      debug_assert(m.point_to_ask_shortcut() == "Ctrl+Alt+Space", "Windows default Point to Ask shortcut: " + m.point_to_ask_shortcut())
+    }
     let tap = if mac { "Double-tap ⌘" } else { "Double-tap Ctrl" }
     debug_assert(pk_words(t).contains(msg("settings_quick_chat_description", args=[("trigger", tap)])), "mac=\{mac}: Quick Chat's keys")
     if !mac {
       for w in pk_words(t) {
-        debug_assert(!w.contains("⌘") && !w.contains("⌥"), "Windows Keyboard shortcuts names no Mac key: \{w}")
+        debug_assert(!w.contains("⌘") && !w.contains("⌥"), "non-Mac Keyboard shortcuts names no Mac key: \{w}")
       }
     }
     t.dispose()

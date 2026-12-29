@@ -18,7 +18,7 @@ fn umd_drawn_w(t : ui::Tester, w : String) -> Double {
 test "upcoming meeting: its card at the window's top right, Join over Record locally across it, its X at its top right" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let now = m.clock.get()
-  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Team stand-up", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0 }
+  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Team stand-up", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0, attendees: [] }
   let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
   let t = page(m)
@@ -50,7 +50,7 @@ test "upcoming meeting: its card at the window's top right, Join over Record loc
 test "upcoming meeting: the split control's parts fill it to its edge, square at the rule, their words in its middle" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let now = m.clock.get()
-  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Team stand-up", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0 }
+  let meeting = comma_app_state::UpcomingMeetingItem::{ id: "standup", occurrence_key: "standup:1", title: "Team stand-up", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "https://meet.google.com/abc-defg-hij", meeting_platform: "google_meet", html_link: "", source_toolkit: "googlecalendar", bot_eligible: true, attendee_count: 0, attendees: [] }
   let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [meeting], loading: false, error: false }))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("personalMeetingBotEnabled", "true"))))
@@ -152,7 +152,7 @@ test "upcoming meeting: the split control's parts fill it to its edge, square at
 test "upcoming meeting: more due, the next peeks under the card and brings itself to the front" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let now = m.clock.get()
-  let a = comma_app_state::UpcomingMeetingItem::{ id: "a", occurrence_key: "a:1", title: "Alpha sync", start_ms: now + 5L * 60000L, end_ms: now + 35L * 60000L, meeting_url: "https://zoom.us/j/1", meeting_platform: "zoom", html_link: "", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0 }
+  let a = comma_app_state::UpcomingMeetingItem::{ id: "a", occurrence_key: "a:1", title: "Alpha sync", start_ms: now + 5L * 60000L, end_ms: now + 35L * 60000L, meeting_url: "https://zoom.us/j/1", meeting_platform: "zoom", html_link: "", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 0, attendees: [] }
   let b = comma_app_state::UpcomingMeetingItem::{ ..a, id: "b", occurrence_key: "b:1", title: "Beta review", start_ms: now + 9L * 60000L }
   let c = comma_app_state::UpcomingMeetingItem::{ ..a, id: "c", occurrence_key: "c:1", title: "Gamma plan", start_ms: now + 14L * 60000L }
   let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [a, b, c], loading: false, error: false }))
@@ -216,7 +216,7 @@ test "dock: a Task to review leads it with the same +N toggle as a card's, its c
 test "upcoming meeting: one with no meeting link (a room on the calendar) is still recorded from its card; invitees follow the countdown" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let now = m.clock.get()
-  let room = comma_app_state::UpcomingMeetingItem::{ id: "room", occurrence_key: "room:1", title: "Design crit in room 4", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "", meeting_platform: "", html_link: "https://calendar.google.com/calendar/event?eid=r1", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 14 }
+  let room = comma_app_state::UpcomingMeetingItem::{ id: "room", occurrence_key: "room:1", title: "Design crit in room 4", start_ms: now + 12L * 60000L, end_ms: now + 42L * 60000L, meeting_url: "", meeting_platform: "", html_link: "https://calendar.google.com/calendar/event?eid=r1", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 14, attendees: [] }
   let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [room], loading: false, error: false }))
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
   let t = page(m)
@@ -233,7 +233,7 @@ test "upcoming meeting: one with no meeting link (a room on the calendar) is sti
 test "upcoming meeting: with the keyboard on the peek, the arrows go through the deck" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
   let now = m.clock.get()
-  let a = comma_app_state::UpcomingMeetingItem::{ id: "a", occurrence_key: "a:1", title: "Alpha sync", start_ms: now + 5L * 60000L, end_ms: now + 35L * 60000L, meeting_url: "https://zoom.us/j/1", meeting_platform: "zoom", html_link: "", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 1 }
+  let a = comma_app_state::UpcomingMeetingItem::{ id: "a", occurrence_key: "a:1", title: "Alpha sync", start_ms: now + 5L * 60000L, end_ms: now + 35L * 60000L, meeting_url: "https://zoom.us/j/1", meeting_platform: "zoom", html_link: "", source_toolkit: "googlecalendar", bot_eligible: false, attendee_count: 1, attendees: [] }
   let b = comma_app_state::UpcomingMeetingItem::{ ..a, id: "b", occurrence_key: "b:1", title: "Beta review", start_ms: now + 9L * 60000L }
   let c = comma_app_state::UpcomingMeetingItem::{ ..a, id: "c", occurrence_key: "c:1", title: "Gamma plan", start_ms: now + 14L * 60000L }
   let _ = m.dispatch(comma_app_state::AppAction::UpcomingMeetingsLoaded(comma_app_state::UpcomingMeetingsFeed::{ calendar_connected: true, meetings: [a, b, c], loading: false, error: false }))

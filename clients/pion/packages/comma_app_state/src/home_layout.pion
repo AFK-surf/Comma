@@ -1,0 +1,837 @@
+// A reader's Home (`home/spaces/homeLayoutModel.ts`): their Spaces, and the widgets standing in each. Pure: an edit
+// gives the next layout, two layouts give what has to be written for the one to become the other, so a move, a
+// deletion and its Undo are all kept the same way.
+//
+// The order of `spaces` is the order shown; the order of a Space's widgets is the order its rows are read in
+// (home_grid.pion).
+
+import "comma_protocol"
+
+///|
+/// What a widget shows: one of Home's own (`meetings`, `collabs`), a Loop's
+/// or a schedule's Task (its conversation, whether it is on a schedule), or a page Comma made.
+#derive(Eq)
+pub enum HomeWidgetKind {
+  HomeBuiltin(String)
+  HomeLoop(String, Bool)
+  HomePage
+}
+
+///|
+/// What the reader asked Comma to make: their words, the chat message that asks for it word for word, when, and
+/// whether it could not be made.
+#derive(Eq)
+pub struct HomeWidgetAsk {
+  pub text : String
+  pub sent : String
+  pub at_ms : Int64
+  pub failed : Bool
+  // The conversation it is asked in: "home", or a Task's.
+  pub thread : String
+}
+
+///|
+/// A request made in Home's own conversation.
+pub fn HomeWidgetAsk::new(text : String, sent : String, at_ms : Int64) -> HomeWidgetAsk {
+  HomeWidgetAsk::{ text, sent, at_ms, failed: false, thread: "home" }
+}
+
+///|
+/// A widget. `page` is the page Comma made (the chat, the widget and the work view open the same one); with `asked` and
+/// no page it is still being made and holds its place. `kept`: the reader placed or changed it, so it shows also while
+/// it has nothing to say. `removed_ms`: a Loop's, taken off Home (0: not): it stays known here, or Home would place it
+/// again for as long as it runs. Any other taken off is no more in the layout.
+#derive(Eq)
+pub struct HomeWidget {
+  pub id : String
+  pub space : String
+  pub kind : HomeWidgetKind
+  pub size : WidgetSize
+  pub beside : Bool
+  pub title : String
+  pub page : Option[UiWidget]
+  pub asked : Option[HomeWidgetAsk]
+  pub phase : String
+  pub placement_owner : String
+  pub kept : Bool
+  // The chat message it came of ("" none).
+  pub source : String
+  // The bound Loop's Task conversation id ("" none), orthogonal to `kind`.
+  pub loop_task : String
+  // The bound Loop id ("" none).
+  pub loop_id : String
+  // Whether bound to a schedule.
+  pub scheduled : Bool
+  pub removed_ms : Int64
+  // When its page was last new (0: nobody can say).
+  pub page_ms : Int64
+}
+
+///|
+/// A Space. `name` is empty for the first one until the reader names it (it shows the greeting).
+#derive(Eq)
+pub struct HomeSpace {
+  pub id : String
+  pub name : String
+  pub icon : String
+  pub theme : SpaceTheme
+  pub is_default : Bool
+}
+
+///|
+/// The Spaces and every widget. `key`: whose Home it is, so two devices that write down one of Home's own widgets
+/// write the same one; `dismissed`: Home's own widgets the reader took off; `dismissed_loops`: Loop conversation ids
+/// the reader took off.
+#derive(Eq)
+pub struct HomeLayout {
+  pub key : String
+  pub dismissed : Array[String]
+  pub dismissed_loops : Array[String]
+  pub spaces : Array[HomeSpace]
+  pub widgets : Array[HomeWidget]
+}
+
+///|
+/// As many Spaces, widgets in one Space, and characters in a name.
+pub let home_space_limit : Int = 24
+
+pub let home_space_widget_limit : Int = 64
+
+pub let home_space_name_limit : Int = 40
+
+///|
+/// The first Space's id before any is kept.
+pub let home_default_space : String = "home"
+
+// (how many Loops come to Home by themselves; more are the Tasks page's matter)
+let loops_placed : Int = 6
+
+///|
+/// A reader's Home before anything is kept: the one Space.
+pub fn HomeLayout::first() -> HomeLayout {
+  HomeLayout::{ key: "", dismissed: [], dismissed_loops: [], spaces: [HomeSpace::new(home_default_space, "", is_default=true)], widgets: [] }
+}
+
+///|
+/// A Space with Comma's own ground, which nobody chose for the first one.
+pub fn HomeSpace::new(id : String, name : String, icon~ : String = "", is_default~ : Bool = false) -> HomeSpace {
+  HomeSpace::{ id, name, icon, theme: if is_default { SpaceTheme::unset() } else { SpaceTheme::plain() }, is_default }
+}
+
+///|
+/// A widget standing in `space`, with nothing else said of it.
+pub fn HomeWidget::new(id : String, space : String, kind : HomeWidgetKind, size : WidgetSize, title~ : String = "") -> HomeWidget {
+  let (loop_task, scheduled) = match kind {
+    HomeWidgetKind::HomeLoop(task, sched) => (task, sched)
+    _ => ("", false)
+  }
+  HomeWidget::{ id, space, kind, size, beside: false, title, page: None, asked: None, phase: "pinned", placement_owner: "", kept: false, source: "", loop_task, loop_id: "", scheduled, removed_ms: 0L, page_ms: 0L }
+}
+
+///|
+/// Whether Comma is still making it (or could not).
+pub fn HomeWidget::making(self : HomeWidget) -> Bool {
+  self.phase == "working" || (self.asked is Some(_) && self.page is None)
+}
+
+fn HomeWidget::persisted(self : HomeWidget) -> Bool {
+  !self.making() || self.phase == "working"
+}
+
+fn HomeWidget::stands(self : HomeWidget, space : String) -> Bool {
+  self.space == space && self.removed_ms == 0L
+}
+
+fn space_at(spaces : Array[HomeSpace], id : String) -> Int {
+  for i in 0..<spaces.length() {
+    if spaces[i].id == id {
+      return i
+    }
+  }
+  -1
+}
+
+fn widget_at(widgets : Array[HomeWidget], id : String) -> Int {
+  for i in 0..<widgets.length() {
+    if widgets[i].id == id {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+/// The Space `id`.
+pub fn HomeLayout::space(self : HomeLayout, id : String) -> Option[HomeSpace] {
+  let i = space_at(self.spaces, id)
+  if i < 0 { None } else { Some(self.spaces[i]) }
+}
+
+///|
+/// The widget `id`, taken off Home or not.
+pub fn HomeLayout::widget(self : HomeLayout, id : String) -> Option[HomeWidget] {
+  let i = widget_at(self.widgets, id)
+  if i < 0 { None } else { Some(self.widgets[i]) }
+}
+
+///|
+/// The first Space, which stays: the greeting's, and where a deleted one's widgets go.
+pub fn HomeLayout::home(self : HomeLayout) -> HomeSpace {
+  for s in self.spaces {
+    if s.is_default {
+      return s
+    }
+  }
+  if self.spaces.length() > 0 { self.spaces[0] } else { HomeSpace::new(home_default_space, "", is_default=true) }
+}
+
+///|
+/// A Space's name as it is kept: one line, no spaces round it, at most `home_space_name_limit` characters.
+pub fn clean_space_name(name : String) -> String {
+  let out : Array[String] = []
+  let mut left = home_space_name_limit
+  let mut from = -1
+  let mut gap = false
+  let n = name.length()
+  let mut i = 0
+  // (a character is its first byte and those after it, 0x80 to 0xBF)
+  while i <= n {
+    let blank = i == n || name.code_unit_at(i) <= 0x20
+    let first = i < n && (name.code_unit_at(i) < 0x80 || name.code_unit_at(i) >= 0xC0)
+    if from >= 0 && (blank || (first && left == 0)) {
+      out.push(name.slice(from, i))
+      from = -1
+      gap = true
+    }
+    if left <= 0 && from < 0 {
+      break
+    }
+    if !blank && first {
+      if from < 0 {
+        // (one space between words, where a character still fits after it)
+        if gap {
+          if left < 2 {
+            break
+          }
+          out.push(" ")
+          left -= 1
+        }
+        from = i
+      }
+      left -= 1
+    }
+    i += 1
+  }
+  out.join("")
+}
+
+///|
+/// A change to a reader's Home. `shown` is what the Space shows now, the widgets Home placed by itself among them: the
+/// first change to a Space writes them down as seen, so what the reader did not touch does not move.
+#derive(Eq)
+pub enum HomeEdit {
+  SpaceCreate(HomeSpace)
+  // (its name, icon and theme, as this Space has them; which it is and whether it is the first stay)
+  SpaceUpdate(HomeSpace)
+  SpaceMove(String, Int)
+  // Its widgets go to the end of the first Space.
+  SpaceDelete(String)
+  // Takes a deletion back: the Space, where it stood, and the widgets that stood in it.
+  SpaceRestore(HomeSpace, Int, Array[WidgetPlace])
+  // These widgets stand in this Space, in this order and size: a move, a new size, one come from another Space or put
+  // back after it was removed.
+  WidgetsArrange(String, Array[WidgetPlace], Array[HomeWidget])
+  // A widget new to Home, on top of its Space, or under all of it (true).
+  WidgetAdd(HomeWidget, Array[HomeWidget], Bool)
+  WidgetRemove(String, Int64, Array[HomeWidget])
+  // Comma made the page the widget was waiting for.
+  WidgetMade(String, UiWidget)
+  // It could not be made, or is asked for again (when).
+  WidgetAsked(String, Bool, Int64)
+}
+
+fn write_down(widgets : Array[HomeWidget], shown : Array[HomeWidget]) -> Array[HomeWidget] {
+  let out = widgets.copy()
+  for w in shown {
+    if widget_at(widgets, w.id) < 0 {
+      out.push(w)
+    }
+  }
+  out
+}
+
+fn arrange(l : HomeLayout, space : String, places : Array[WidgetPlace]) -> HomeLayout {
+  if space_at(l.spaces, space) < 0 {
+    return l
+  }
+  let listed : Map[String, Bool] = Map::new()
+  let arranged : Array[HomeWidget] = []
+  for p in places {
+    let i = widget_at(l.widgets, p.id)
+    if i < 0 || listed.contains(p.id) {
+      continue
+    }
+    listed.set(p.id, true)
+    let w = l.widgets[i]
+    // (only what the reader moved here, sized or put back is theirs to keep)
+    arranged.push(HomeWidget::{ ..w, space, size: p.size, beside: p.beside, removed_ms: 0L, kept: w.kept || w.kind != HomeWidgetKind::HomePage && (w.space != space || w.size != p.size || w.removed_ms != 0L) })
+  }
+  // (a widget of the Space that is not listed, removed or with nothing to say now, keeps its place after the one it
+  // followed)
+  let mut before = ""
+  for w in l.widgets {
+    if w.space != space {
+      continue
+    }
+    if !listed.contains(w.id) {
+      let mut at = widget_at(arranged, before) + 1
+      while at < arranged.length() && arranged[at].beside {
+        at += 1
+      }
+      arranged.insert(at, HomeWidget::{ ..w, beside: false })
+    }
+    before = w.id
+  }
+  let mut standing = 0
+  let out : Array[HomeWidget] = []
+  for w in l.widgets {
+    if w.space != space && !listed.contains(w.id) {
+      out.push(w)
+    }
+  }
+  for w in arranged {
+    if w.removed_ms == 0L {
+      standing += 1
+    }
+    out.push(w)
+  }
+  if standing > home_space_widget_limit {
+    return l
+  }
+  let mut dismissed = l.dismissed
+  let mut dismissed_loops = l.dismissed_loops
+  for w in arranged {
+    dismissed = dismissed_but(dismissed, w.kind)
+    let lt = if w.loop_task != "" { w.loop_task } else { match w.kind { HomeWidgetKind::HomeLoop(t, _) => t; _ => "" } }
+    if lt != "" && dismissed_loops.contains(lt) {
+      let left : Array[String] = []
+      for id in dismissed_loops {
+        if id != lt {
+          left.push(id)
+        }
+      }
+      dismissed_loops = left
+    }
+  }
+  HomeLayout::{ ..l, widgets: out, dismissed, dismissed_loops }
+}
+
+///|
+/// How these widgets stand, as rows.
+pub fn widgets_rows(widgets : Array[HomeWidget]) -> Array[Array[WidgetPlace]] {
+  let places : Array[WidgetPlace] = []
+  for w in widgets {
+    places.push(WidgetPlace::{ id: w.id, size: w.size, beside: w.beside })
+  }
+  widget_rows(places)
+}
+
+///|
+/// Reconcile a snapshot of widget places (from drag start or undo) against the latest surviving widgets in that Space:
+/// drop ids that no longer exist, append widgets that arrived concurrently, and normalize 2-column row pairing.
+pub fn reconcile_places(places : Array[WidgetPlace], live : Array[HomeWidget]) -> Array[WidgetPlace] {
+  let alive : Map[String, Bool] = Map::new()
+  for w in live {
+    alive.set(w.id, true)
+  }
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[WidgetPlace] = []
+  for p in places {
+    if !alive.contains(p.id) || seen.contains(p.id) {
+      continue
+    }
+    seen.set(p.id, true)
+    out.push(p)
+  }
+  for w in live {
+    if !seen.contains(w.id) {
+      seen.set(w.id, true)
+      out.push(WidgetPlace::{ id: w.id, size: w.size, beside: false })
+    }
+  }
+  widget_places(widget_rows(out))
+}
+
+fn dismissed_but(dismissed : Array[String], kind : HomeWidgetKind) -> Array[String] {
+  let out : Array[String] = []
+  for name in dismissed {
+    if HomeWidgetKind::HomeBuiltin(name) != kind {
+      out.push(name)
+    }
+  }
+  out
+}
+
+fn with_widget(l : HomeLayout, at : Int, w : HomeWidget) -> HomeLayout {
+  let widgets = l.widgets.copy()
+  widgets[at] = w
+  HomeLayout::{ ..l, widgets }
+}
+
+///|
+/// The layout after `e`: the same one where it changes nothing or is not to be (a full Space, a name with nothing in
+/// it, one that is gone).
+pub fn HomeLayout::after(self : HomeLayout, e : HomeEdit) -> HomeLayout {
+  match e {
+    HomeEdit::SpaceCreate(s) => {
+      let name = clean_space_name(s.name)
+      if name == "" || self.spaces.length() >= home_space_limit || space_at(self.spaces, s.id) >= 0 {
+        return self
+      }
+      let spaces = self.spaces.copy()
+      spaces.push(HomeSpace::{ ..s, name, is_default: false })
+      HomeLayout::{ ..self, spaces }
+    }
+    HomeEdit::SpaceUpdate(s) => {
+      let i = space_at(self.spaces, s.id)
+      let name = clean_space_name(s.name)
+      // (only the first Space does without a name: it shows the greeting)
+      if i < 0 || (name == "" && !self.spaces[i].is_default) {
+        return self
+      }
+      let spaces = self.spaces.copy()
+      spaces[i] = HomeSpace::{ ..s, name, is_default: self.spaces[i].is_default }
+      HomeLayout::{ ..self, spaces }
+    }
+    HomeEdit::SpaceMove(id, to) => {
+      let i = space_at(self.spaces, id)
+      if i < 0 {
+        return self
+      }
+      let spaces = self.spaces.copy()
+      let s = spaces.remove(i)
+      spaces.insert(if to < 0 { 0 } else if to > spaces.length() { spaces.length() } else { to }, s)
+      HomeLayout::{ ..self, spaces }
+    }
+    HomeEdit::SpaceDelete(id) => {
+      let i = space_at(self.spaces, id)
+      let home = self.home().id
+      if i < 0 || id == home {
+        return self
+      }
+      let spaces = self.spaces.copy()
+      let _ = spaces.remove(i)
+      let widgets : Array[HomeWidget] = []
+      for w in self.widgets {
+        if w.space != id {
+          widgets.push(w)
+        }
+      }
+      for w in self.widgets {
+        if w.space == id {
+          widgets.push(HomeWidget::{ ..w, space: home })
+        }
+      }
+      HomeLayout::{ ..self, spaces, widgets }
+    }
+    HomeEdit::SpaceRestore(s, at, places) => {
+      if self.spaces.length() >= home_space_limit || space_at(self.spaces, s.id) >= 0 {
+        return self
+      }
+      let spaces = self.spaces.copy()
+      spaces.insert(if at < 0 { 0 } else if at > spaces.length() { spaces.length() } else { at }, s)
+      arrange(HomeLayout::{ ..self, spaces }, s.id, places)
+    }
+    HomeEdit::WidgetsArrange(space, places, shown) => arrange(HomeLayout::{ ..self, widgets: write_down(self.widgets, shown) }, space, places)
+    HomeEdit::WidgetAdd(w, shown, last) => {
+      let known = write_down(self.widgets, shown)
+      let i = widget_at(known, w.id)
+      if i >= 0 && known[i].stands(w.space) {
+        return self
+      }
+      let others : Array[HomeWidget] = []
+      let beneath : Array[HomeWidget] = []
+      for x in known {
+        if x.id != w.id {
+          others.push(x)
+          if x.stands(w.space) {
+            beneath.push(x)
+          }
+        }
+      }
+      if beneath.length() >= home_space_widget_limit {
+        return self
+      }
+      others.push(HomeWidget::{ ..w, beside: false, removed_ms: 0L, kept: true })
+      let rows = widgets_rows(beneath)
+      if last {
+        rows.push([WidgetPlace::{ id: w.id, size: w.size, beside: false }])
+      }
+      arrange(HomeLayout::{ ..self, widgets: others }, w.space, widget_places(if last { rows } else { widget_inserted(rows, w.id, w.size) }))
+    }
+    HomeEdit::WidgetRemove(id, _at_ms, shown) => {
+      let l = HomeLayout::{ ..self, widgets: write_down(self.widgets, shown) }
+      let i = widget_at(l.widgets, id)
+      if i < 0 || l.widgets[i].removed_ms != 0L {
+        return self
+      }
+      let w = l.widgets[i]
+      let widgets = l.widgets.copy()
+      let _ = widgets.remove(i)
+      let dismissed = match w.kind {
+        // (one of Home's own: that it was taken off is kept, or Home would place it again)
+        HomeWidgetKind::HomeBuiltin(name) => if l.dismissed.contains(name) { l.dismissed } else { let out = l.dismissed.copy(); out.push(name); out }
+        _ => l.dismissed
+      }
+      let loop_task = if w.loop_task != "" { w.loop_task } else { match w.kind { HomeWidgetKind::HomeLoop(task, _) => task; _ => "" } }
+      let dismissed_loops = if loop_task != "" && !l.dismissed_loops.contains(loop_task) {
+        let out = l.dismissed_loops.copy()
+        out.push(loop_task)
+        out
+      } else {
+        l.dismissed_loops
+      }
+      HomeLayout::{ ..l, widgets, dismissed, dismissed_loops }
+    }
+    HomeEdit::WidgetMade(id, page) => {
+      let i = widget_at(self.widgets, id)
+      if i < 0 || !self.widgets[i].making() {
+        return self
+      }
+      let w = self.widgets[i]
+      with_widget(self, i, HomeWidget::{ ..w, page: Some(page), asked: None, phase: "pinned", title: if page.title != "" { page.title } else { w.title } })
+    }
+    HomeEdit::WidgetAsked(id, failed, at_ms) => {
+      let i = widget_at(self.widgets, id)
+      if i < 0 || !self.widgets[i].making() {
+        return self
+      }
+      let w = self.widgets[i]
+      match w.asked {
+        // (a failure keeps when it was asked; asking again starts anew and persists as working)
+        // (asked for now: what it waited for is there)
+        Some(a) => with_widget(self, i, HomeWidget::{ ..w, phase: if failed { w.phase } else { "working" }, asked: Some(HomeWidgetAsk::{ ..a, failed, at_ms: if failed { a.at_ms } else { at_ms } }) })
+        None => self
+      }
+    }
+  }
+}
+
+///|
+/// What Home may place by itself: a Loop or a schedule running now (its Task's conversation, its name).
+#derive(Eq)
+pub struct HomeLoopSource {
+  pub id : String
+  pub title : String
+  pub scheduled : Bool
+}
+
+///|
+/// Home's own widgets, in the order Home places them; the Loops it finds come after.
+pub let home_builtins : Array[String] = ["meetings", "collabs"]
+
+///|
+/// Deterministic SHA-256 UUID v5 for auto-discovered `builtin` and `loop` widgets,
+/// identical to the server and Web clients (`hwg_xxxxxxxx-xxxx-5xxx-8xxx-xxxxxxxxxxxx`).
+pub fn deterministic_home_widget_id(workspace_id : String, kind : String, key : String) -> String {
+  let digest = comma_protocol::sha256(("comma:home_widget:" + workspace_id + ":" + kind + ":" + key).to_bytes())
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  sb.write_string("hwg_")
+  for i in 0..<16 {
+    if i == 4 || i == 6 || i == 8 || i == 10 {
+      sb.write_byte(b'-')
+    }
+    let mut b = digest[i].to_int() & 0xFF
+    if i == 6 {
+      b = (b & 0x0F) | 0x50
+    } else if i == 8 {
+      b = (b & 0x3F) | 0x80
+    }
+    sb.write_byte(digits.code_unit_at((b >> 4) & 0xF).to_byte())
+    sb.write_byte(digits.code_unit_at(b & 0xF).to_byte())
+  }
+  sb.to_string()
+}
+
+///|
+/// One of Home's own widgets, as Home places it (`key`: workspace id). Uses the deterministic SHA-256 UUID v5 shared
+/// with the server and Web client so `[POST, DELETE]` never splits ids.
+pub fn home_builtin_widget(key : String, name : String, space : String) -> HomeWidget {
+  let id = deterministic_home_widget_id(key, "builtin", name)
+  HomeWidget::new(id, space, HomeWidgetKind::HomeBuiltin(name), WidgetSize::Large)
+}
+
+///|
+/// A Loop's widget, as Home places it. Uses the deterministic SHA-256 UUID v5 shared with the server and Web client.
+pub fn home_loop_widget(l : HomeLoopSource, space : String, workspace_id~ : String = "") -> HomeWidget {
+  let id = deterministic_home_widget_id(workspace_id, "loop", l.id)
+  HomeWidget::new(id, space, HomeWidgetKind::HomeLoop(l.id, l.scheduled), WidgetSize::Regular, title=l.title)
+}
+
+///|
+/// The widgets of the Space `space`: those kept there, then, in the first Space, what Home places by itself (its own
+/// and the running Loops the reader neither placed nor removed). A Loop that is gone is left out.
+///|
+/// All Loop / task conversation ids linked to this widget across its kind,
+/// explicit loop bindings, and embedded UI page origin.
+pub fn HomeWidget::linked_loop_ids(self : HomeWidget) -> Array[String] {
+  let ids : Array[String] = []
+  match self.kind {
+    HomeWidgetKind::HomeLoop(id, _) => if id != "" { ids.push(id) }
+    _ => ()
+  }
+  if self.loop_task != "" {
+    ids.push(self.loop_task)
+  }
+  if self.loop_id != "" {
+    ids.push(self.loop_id)
+  }
+  match self.page {
+    Some(p) =>
+      if p.origin_task_id != "" && p.origin_task_id != "home" {
+        ids.push(p.origin_task_id)
+      }
+    None => ()
+  }
+  ids
+}
+
+///|
+pub fn HomeLayout::standing(self : HomeLayout, space : String, loops : Array[HomeLoopSource]) -> Array[HomeWidget] {
+  let running : Map[String, Bool] = Map::new()
+  for l in loops {
+    running.set(l.id, true)
+  }
+  // (Home's own by its name, a Loop by its linked_loop_ids / dismissed_loops)
+  let known : Map[String, Bool] = Map::new()
+  for name in self.dismissed {
+    known.set(name, true)
+  }
+  for id in self.dismissed_loops {
+    known.set(id, true)
+  }
+  let out : Array[HomeWidget] = []
+  for w in self.widgets {
+    let mut runs = true
+    for lid in w.linked_loop_ids() {
+      known.set(lid, true)
+    }
+    match w.kind {
+      HomeWidgetKind::HomeBuiltin(name) => known.set(name, true)
+      HomeWidgetKind::HomeLoop(task, _) => {
+        known.set(task, true)
+        // (one that left a page is still something to look at)
+        runs = running.contains(task) || (w.loop_task != "" && running.contains(w.loop_task)) || (w.loop_id != "" && running.contains(w.loop_id)) || w.page is Some(_)
+      }
+      HomeWidgetKind::HomePage =>
+        match w.page {
+          Some(p) if p.origin_task_id != "" => known.set(p.origin_task_id, true)
+          _ => ()
+        }
+    }
+    if runs && w.stands(space) {
+      out.push(w)
+    }
+  }
+  if self.home().id != space {
+    return out
+  }
+  for name in home_builtins {
+    if !known.contains(name) {
+      out.push(home_builtin_widget(self.key, name, space))
+    }
+  }
+  let mut n = 0
+  for l in loops {
+    if !known.contains(l.id) && n < loops_placed {
+      out.push(home_loop_widget(l, space, workspace_id=self.key))
+      n += 1
+    }
+  }
+  out
+}
+
+///|
+/// The layout the server has, `kept`, with what is this device's alone where `shown` has it, each after the one it
+/// followed there: the widgets still being made (in the first Space, where theirs is gone). One whose page the server
+/// has already (`kept` holds a widget come of the same message, see `source`) is that widget from now on.
+pub fn with_making(kept : HomeLayout, shown : HomeLayout) -> HomeLayout {
+  let widgets = kept.widgets.copy()
+  let mut changed = false
+  let before : Map[String, String] = Map::new()
+  for w in shown.widgets {
+    let after = before.get(w.space).unwrap_or("")
+    before.set(w.space, w.id)
+    if !w.making() {
+      continue
+    }
+    let existing = widget_at(widgets, w.id)
+    if existing >= 0 {
+      // Server already holds this placeholder: keep local `asked`/`source` while still `working`; once filled, take server's page.
+      if widgets[existing].phase == "working" && widgets[existing].page is None && w.asked is Some(a) {
+        let srv = widgets[existing]
+        let merged = HomeWidget::{ ..srv, asked: Some(a), source: if srv.source != "" { srv.source } else { w.source } }
+        if merged != srv {
+          widgets[existing] = merged
+          changed = true
+        }
+      }
+      continue
+    }
+    if come_of(kept.widgets, w.source) >= 0 {
+      continue
+    }
+    let space = if space_at(kept.spaces, w.space) < 0 { kept.home().id } else { w.space }
+    let mut at = widget_at(widgets, after) + 1
+    if at == 0 {
+      // (on top of its Space)
+      while at < widgets.length() && widgets[at].space != space {
+        at += 1
+      }
+    }
+    while at < widgets.length() && widgets[at].space == space && widgets[at].beside {
+      at += 1
+    }
+    widgets.insert(at, HomeWidget::{ ..w, space, beside: false })
+    changed = true
+  }
+  if !changed { kept } else { HomeLayout::{ ..kept, widgets } }
+}
+
+///|
+/// The widget come of the chat message `source` (-1 none).
+pub fn come_of(widgets : Array[HomeWidget], source : String) -> Int {
+  for i in 0..<widgets.length() {
+    if source != "" && widgets[i].source == source && !widgets[i].making() {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+/// One thing to write for a layout to be kept: a Space made or changed (with where it stands), taken away, or all of them
+/// in a new order; a widget made (with where it stands), changed in itself, let go for good, or some of them standing
+/// elsewhere (Space, order, beside, size).
+#derive(Eq)
+pub enum HomeWrite {
+  PutSpace(HomeSpace, Int, Bool)
+  DropSpace(String)
+  OrderSpaces(Array[String])
+  PutWidget(HomeWidget, Int, Bool)
+  DropWidget(String)
+  PlaceWidgets(Array[(HomeWidget, Int)])
+}
+
+fn orders(widgets : Array[HomeWidget]) -> Map[String, Int] {
+  let next : Map[String, Int] = Map::new()
+  let out : Map[String, Int] = Map::new()
+  for w in widgets {
+    let n = next.get(w.space).unwrap_or(0)
+    next.set(w.space, n + 1)
+    out.set(w.id, n)
+  }
+  out
+}
+
+fn space_ids(spaces : Array[HomeSpace]) -> Array[String] {
+  let out : Array[String] = []
+  for s in spaces {
+    out.push(s.id)
+  }
+  out
+}
+
+///|
+/// What has to be written, in this order, for the layout `was` to become `now`. A widget still being made is only this
+/// device's until its page is there; one taken off is let go of, and put back it is made again under its own id, which
+/// has the server bring back the one it let go of, with all that was kept with it: one write, the same however often it
+/// is sent.
+pub fn home_writes(was : HomeLayout, now : HomeLayout) -> Array[HomeWrite] {
+  let out : Array[HomeWrite] = []
+  // (Spaces come first, so a widget never stands in one that is not there)
+  for i, s in now.spaces {
+    let k = space_at(was.spaces, s.id)
+    if k < 0 {
+      out.push(HomeWrite::PutSpace(s, i, true))
+    } else if was.spaces[k] != s {
+      out.push(HomeWrite::PutSpace(s, i, false))
+    }
+  }
+  let (at_was, at_now) = (orders(was.widgets), orders(now.widgets))
+  let was_by : Map[String, HomeWidget] = Map::new()
+  for w in was.widgets {
+    was_by.set(w.id, w)
+  }
+  let moved : Array[(HomeWidget, Int)] = []
+  for w in now.widgets {
+    if !w.persisted() {
+      continue
+    }
+    let at = at_now.get(w.id).unwrap_or(0)
+    match was_by.get(w.id) {
+      Some(b) if b.persisted() => {
+        // (all of it but where it stands and local-only ask bookkeeping)
+        if HomeWidget::{ ..b, space: w.space, beside: w.beside, size: w.size, asked: w.asked, source: w.source, page_ms: w.page_ms } != w {
+          out.push(HomeWrite::PutWidget(w, at, false))
+        }
+        if w.removed_ms == 0L && (b.space != w.space || b.beside != w.beside || b.size != w.size || at_was.get(w.id) != Some(at)) {
+          moved.push((w, at))
+        }
+      }
+      _ => out.push(HomeWrite::PutWidget(w, at, true))
+    }
+  }
+  // (gone before the others close up)
+  for w in was.widgets {
+    if widget_at(now.widgets, w.id) < 0 && w.persisted() {
+      out.push(HomeWrite::DropWidget(w.id))
+    }
+  }
+  if moved.length() > 0 {
+    out.push(HomeWrite::PlaceWidgets(moved))
+  }
+  // (one of Home's own taken off before the server had it: it is said once, or Home would place it again)
+  for name in now.dismissed {
+    let mut said = was.dismissed.contains(name)
+    for w in was.widgets {
+      said = said || w.kind == HomeWidgetKind::HomeBuiltin(name)
+    }
+    if !said {
+      let w = home_builtin_widget(now.key, name, now.home().id)
+      out.push(HomeWrite::PutWidget(w, 0, true))
+      out.push(HomeWrite::DropWidget(w.id))
+    }
+  }
+  // (an auto-placed Loop taken off before the server had it: pin with deterministic UUID then DELETE so server records dismissal)
+  for task in now.dismissed_loops {
+    let mut said = was.dismissed_loops.contains(task)
+    for w in was.widgets {
+      said = said || w.loop_task == task || (w.kind is HomeWidgetKind::HomeLoop(t, _) && t == task)
+    }
+    if !said {
+      let w = home_loop_widget(HomeLoopSource::{ id: task, title: "", scheduled: false }, now.home().id, workspace_id=now.key)
+      out.push(HomeWrite::PutWidget(w, 0, true))
+      out.push(HomeWrite::DropWidget(w.id))
+    }
+  }
+  // (a Space goes only once its widgets stand elsewhere)
+  let left : Array[String] = []
+  for s in was.spaces {
+    if space_at(now.spaces, s.id) < 0 {
+      out.push(HomeWrite::DropSpace(s.id))
+    } else {
+      left.push(s.id)
+    }
+  }
+  for s in now.spaces {
+    if space_at(was.spaces, s.id) < 0 {
+      left.push(s.id)
+    }
+  }
+  if left != space_ids(now.spaces) {
+    out.push(HomeWrite::OrderSpaces(space_ids(now.spaces)))
+  }
+  out
+}

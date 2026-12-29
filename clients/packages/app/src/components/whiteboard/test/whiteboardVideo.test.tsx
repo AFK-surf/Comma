@@ -458,7 +458,8 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
       );
 
       const panel = await screen.findByTestId("whiteboard-panel");
-      await screen.findByTestId("whiteboard-empty-state");
+      await waitFor(() => expect(panel).toHaveAttribute("data-board-ready", "true"));
+      expect(screen.queryByTestId("whiteboard-empty-state")).toBeNull();
 
       // Drag overlay shows on dragenter & clears on drop
       fireEvent.dragEnter(panel, { dataTransfer: { types: ["Files"] } });
@@ -993,6 +994,7 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
       );
       const user = userEvent.setup();
       await screen.findByTestId("whiteboard-item-count");
+      screen.getByTestId("whiteboard-panel").focus();
       fireEvent.keyDown(window, { key: "a", metaKey: true });
       const toolbar = await screen.findByTestId("whiteboard-video-toolbar");
       const zoomBefore = zoomLabel();
@@ -1595,7 +1597,12 @@ describe("Whiteboard Video Nodes, Drag-and-Drop & Dedicated Video Toolbar (v6 §
       </CommaI18nProvider>
     );
 
-    await screen.findByTestId("whiteboard-empty-state");
+    await waitFor(() =>
+      expect(screen.getByTestId("whiteboard-panel")).toHaveAttribute(
+        "data-board-ready",
+        "true"
+      )
+    );
 
     enqueueIncomingWhiteboardImage({
       id: "inc-vid-1",

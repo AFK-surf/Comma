@@ -217,14 +217,57 @@ defmodule SalixIM.PhotonIMessage do
 
   def webhook_event(_raw_body), do: :ignore
 
-  defp bounded_failure_text(value) when is_binary(value) do
-    case String.trim(value) do
-      "" -> nil
-      trimmed -> String.slice(trimmed, 0, 240)
+  @doc """
+  Extracts safe, content-free metadata from a verified Photon webhook body that
+  `webhook_event/1` returned `:ignore` for, so status transitions or unexpected
+  event shapes remain observable without logging message content.
+  """
+  def ignored_webhook_summary(raw_body) when is_binary(raw_body) do
+    case Jason.decode(raw_body) do
+      {:ok, %{} = body} ->
+        object =
+          case get_in(body, ["data", "object"]) do
+            %{} = map -> map
+            _other -> %{}
+          end
+
+        %{
+          event_type: bounded_field_text(body["type"], 64) || "unknown",
+          platform: bounded_field_text(object["platform"], 32),
+          message_id: bounded_field_text(object["id"], 128),
+          space_id: bounded_field_text(space_id_from(object), 128),
+          content_type: bounded_field_text(content_type_from(object), 64),
+          message_status: bounded_field_text(object["status"], 64),
+          message_transport: message_transport(object)
+        }
+
+      {:ok, _other} ->
+        %{event_type: "non_object"}
+
+      {:error, _reason} ->
+        %{event_type: "invalid_json"}
     end
   end
 
-  defp bounded_failure_text(_value), do: nil
+  def ignored_webhook_summary(_raw_body), do: %{event_type: "invalid_body"}
+
+  defp bounded_failure_text(value), do: bounded_field_text(value, 240)
+
+  defp bounded_field_text(value, max_len) when is_binary(value) and is_integer(max_len) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> String.slice(trimmed, 0, max_len)
+    end
+  end
+
+  defp bounded_field_text(_value, _max_len), do: nil
+
+  defp space_id_from(%{"space" => %{"id" => id}}) when is_binary(id), do: id
+  defp space_id_from(%{"spaceId" => id}) when is_binary(id), do: id
+  defp space_id_from(_map), do: nil
+
+  defp content_type_from(%{"content" => %{"type" => type}}) when is_binary(type), do: type
+  defp content_type_from(_map), do: nil
 
   @doc "The received Message a verified webhook body carries, or nil."
   def webhook_message(raw_body) when is_binary(raw_body) do
@@ -518,6 +561,7 @@ defmodule SalixIM.PhotonIMessage do
              "bot_mentioned" => bot_mentioned,
              "reply_to_message_id" => msg["parentMessageId"]
            }
+           |> put_created_at(msg["createdAt"])
            |> put_message_transport(message_transport(msg))
        }}
     end
@@ -537,6 +581,11 @@ defmodule SalixIM.PhotonIMessage do
         nil
     end
   end
+
+  defp put_created_at(map, created_at) when is_binary(created_at) and created_at != "",
+    do: Map.put(map, "created_at", created_at)
+
+  defp put_created_at(map, _created_at), do: map
 
   defp put_message_transport(map, transport) when is_binary(transport),
     do: Map.put(map, "message_transport", transport)
@@ -815,8 +864,15 @@ defmodule SalixIM.PhotonIMessage do
   end
 
   @doc "Reads attachment metadata: content type, file name and size."
-  def get_attachment(attachment_id) when is_binary(attachment_id) and attachment_id != "" do
-    case request(:get, "/attachments/#{URI.encode_www_form(attachment_id)}") do
+  def get_attachment(attachment_id, opts \\ [])
+
+  def get_attachment(attachment_id, opts)
+      when is_binary(attachment_id) and attachment_id != "" do
+    case request(
+           :get,
+           "/attachments/#{URI.encode_www_form(attachment_id)}",
+           Keyword.take(opts, [:timeout_ms])
+         ) do
       {:ok, %{"contentType" => type} = attachment} when is_binary(type) ->
         {:ok,
          %{
@@ -834,7 +890,7 @@ defmodule SalixIM.PhotonIMessage do
     end
   end
 
-  def get_attachment(_attachment_id), do: {:error, :imessage_image_unavailable}
+  def get_attachment(_attachment_id, _opts), do: {:error, :imessage_image_unavailable}
 
   @doc """
   Streams an attachment into a blob. A download larger than `max_bytes`
@@ -922,9 +978,10 @@ defmodule SalixIM.PhotonIMessage do
       when is_binary(attachment_id) and attachment_id != "" and is_integer(max_bytes) and
              max_bytes > 0 do
     timeout_ms = Keyword.get(opts, :timeout_ms, @model_image_timeout_ms)
+    deadline_ms = opts[:deadline_ms]
 
     with :ok <- require_configured() do
-      response =
+      fetch = fn ->
         Req.get(url("/attachments/#{URI.encode_www_form(attachment_id)}/content"),
           headers: headers(),
           retry: false,
@@ -938,6 +995,9 @@ defmodule SalixIM.PhotonIMessage do
             cond do
               resp.status != 200 ->
                 {:halt, {req, Req.Response.put_private(resp, :photon_error, true)}}
+
+              is_integer(deadline_ms) and SystemsClock.monotonic_time(:millisecond) >= deadline_ms ->
+                {:halt, {req, Req.Response.put_private(resp, :photon_error, :timeout)}}
 
               size > max_bytes ->
                 {:halt,
@@ -956,6 +1016,13 @@ defmodule SalixIM.PhotonIMessage do
             end
           end
         )
+      end
+
+      response =
+        case SystemsClock.run_bounded(fetch, timeout_ms) do
+          {:ok, result} -> result
+          _exit_or_timeout -> {:error, :timeout}
+        end
 
       case response do
         {:ok, %{status: 200, private: private}} when not is_map_key(private, :photon_error) ->
@@ -966,6 +1033,12 @@ defmodule SalixIM.PhotonIMessage do
 
         {:ok, %{private: %{photon_error: {:size_limit, _, _} = limit}}} ->
           {:error, limit}
+
+        {:ok, %{private: %{photon_error: :timeout}}} ->
+          {:error, :timeout}
+
+        {:error, :timeout} ->
+          {:error, :timeout}
 
         _ ->
           {:error, :imessage_image_unavailable}
@@ -1006,6 +1079,245 @@ defmodule SalixIM.PhotonIMessage do
   end
 
   def fetch_image_for_model(_attachment_id, _opts), do: {:error, :imessage_image_unavailable}
+
+  @doc """
+  Fetches a Photon attachment for model input: prepares static images through
+  `SalixMedia.ImageInput` and short videos (`.mp4`/`.mov`/`.m4v`/`.webm`/`.mkv`,
+  up to 25 MiB) into sampled keyframes via `SalixMedia.VideoInput`. Non-visual,
+  oversized, or unreadable attachments return `{:unreadable, meta}` with explicit
+  metadata and failure reason instead of an opaque error.
+  """
+  def fetch_media_for_model(attachment_id, opts \\ [])
+
+  def fetch_media_for_model(attachment_id, opts)
+      when is_binary(attachment_id) and attachment_id != "" do
+    download_fun = Keyword.get(opts, :download_bytes, &download_attachment_bytes/3)
+    prepare_fun = Keyword.get(opts, :prepare_image, &SalixMedia.ImageInput.prepare/2)
+
+    extract_video_fun =
+      Keyword.get(opts, :extract_video_frames, &SalixMedia.VideoInput.extract_frames/3)
+
+    max_image_bytes = Keyword.get(opts, :max_source_bytes, @max_model_image_source_bytes)
+
+    max_video_bytes =
+      Keyword.get(opts, :max_video_source_bytes, SalixMedia.VideoInput.max_source_bytes())
+
+    max_video_frames = Keyword.get(opts, :max_video_frames, 4)
+
+    with {:ok, meta_timeout} <- stage_timeout_ms(opts, @model_image_timeout_ms),
+         {:ok, meta} when is_map(meta) <- fetch_attachment_meta(attachment_id, meta_timeout, opts) do
+      content_type = meta["content_type"]
+      name = meta["name"]
+      size = meta["size"]
+
+      cond do
+        match?({:ok, _mime}, model_image_mime(content_type, name)) ->
+          {:ok, mime} = model_image_mime(content_type, name)
+
+          with {:ok, dl_timeout} <- stage_timeout_ms(opts, @model_image_timeout_ms),
+               :ok <- check_model_image_size(size, max_image_bytes),
+               {:ok, bytes} <-
+                 download_fun.(
+                   attachment_id,
+                   max_image_bytes,
+                   Keyword.put(opts, :timeout_ms, dl_timeout)
+                 ),
+               {:ok, preview, preview_mime} <- prepare_fun.(bytes, mime) do
+            {:ok,
+             %{
+               kind: :image,
+               attachment_id: attachment_id,
+               mime: preview_mime,
+               data: preview,
+               name: name,
+               size: size
+             }}
+          else
+            {:error, reason} ->
+              {:unreadable,
+               unreadable_media(
+                 attachment_id,
+                 "image",
+                 meta,
+                 normalize_media_error(reason)
+               )}
+          end
+
+        match?({:ok, _mime}, SalixMedia.VideoInput.mime_for(content_type, name)) ->
+          {:ok, mime} = SalixMedia.VideoInput.mime_for(content_type, name)
+          extract_frames? = Keyword.get(opts, :extract_frames, true)
+
+          with {:ok, dl_timeout} <- stage_timeout_ms(opts, 20_000),
+               :ok <- check_model_image_size(size, max_video_bytes),
+               {:ok, bytes} <-
+                 download_fun.(
+                   attachment_id,
+                   max_video_bytes,
+                   Keyword.put(opts, :timeout_ms, dl_timeout)
+                 ) do
+            cond do
+              not extract_frames? ->
+                {:unreadable,
+                 unreadable_media(
+                   attachment_id,
+                   "video",
+                   meta,
+                   :preview_budget_exceeded
+                 )
+                 |> Map.put(:raw_bytes, bytes)}
+
+              deadline_insufficient?(opts[:deadline_ms], 1_000) ->
+                {:unreadable,
+                 unreadable_media(
+                   attachment_id,
+                   "video",
+                   meta,
+                   :video_preview_timeout
+                 )
+                 |> Map.put(:raw_bytes, bytes)}
+
+              true ->
+                extract_opts =
+                  [max_frames: max_video_frames]
+                  |> Keyword.merge(
+                    Keyword.take(opts, [:deadline_ms, :probe_timeout_ms, :extract_timeout_ms])
+                  )
+
+                case extract_video_fun.(bytes, mime, extract_opts) do
+                  {:ok, extracted} ->
+                    {:ok,
+                     %{
+                       kind: :video,
+                       attachment_id: attachment_id,
+                       mime: mime,
+                       name: name,
+                       size: size || byte_size(bytes),
+                       duration_ms: extracted.duration_ms,
+                       has_audio?: extracted.has_audio?,
+                       frames: extracted.frames,
+                       raw_bytes: bytes
+                     }}
+
+                  {:error, reason} ->
+                    {:unreadable,
+                     unreadable_media(
+                       attachment_id,
+                       "video",
+                       meta,
+                       normalize_media_error(reason)
+                     )
+                     |> Map.put(:raw_bytes, bytes)}
+                end
+            end
+          else
+            {:error, reason} ->
+              {:unreadable,
+               unreadable_media(
+                 attachment_id,
+                 "video",
+                 meta,
+                 normalize_media_error(reason)
+               )}
+          end
+
+        true ->
+          {:unreadable,
+           unreadable_media(
+             attachment_id,
+             classify_media_kind(content_type, name),
+             meta,
+             :unsupported_format
+           )}
+      end
+    else
+      {:error, reason} ->
+        {:unreadable,
+         %{
+           attachment_id: attachment_id,
+           kind: "attachment",
+           name: nil,
+           mime: nil,
+           size: nil,
+           reason: normalize_media_error(reason)
+         }}
+    end
+  end
+
+  def fetch_media_for_model(_attachment_id, _opts) do
+    {:unreadable,
+     %{
+       attachment_id: nil,
+       kind: "attachment",
+       name: nil,
+       mime: nil,
+       size: nil,
+       reason: :unavailable
+     }}
+  end
+
+  defp fetch_attachment_meta(attachment_id, timeout_ms, opts) do
+    case Keyword.fetch(opts, :get_attachment) do
+      {:ok, fun} when is_function(fun, 1) -> fun.(attachment_id)
+      {:ok, fun} when is_function(fun, 2) -> fun.(attachment_id, timeout_ms: timeout_ms)
+      :error -> get_attachment(attachment_id, timeout_ms: timeout_ms)
+    end
+  end
+
+  defp stage_timeout_ms(opts, default_ms) do
+    case opts[:deadline_ms] do
+      deadline_ms when is_integer(deadline_ms) ->
+        remaining = deadline_ms - SystemsClock.monotonic_time(:millisecond)
+
+        if remaining <= 0 do
+          {:error, :video_preview_timeout}
+        else
+          {:ok, min(default_ms, remaining)}
+        end
+
+      _ ->
+        {:ok, Keyword.get(opts, :timeout_ms, default_ms)}
+    end
+  end
+
+  defp deadline_insufficient?(deadline_ms, min_ms) when is_integer(deadline_ms) do
+    deadline_ms - SystemsClock.monotonic_time(:millisecond) < min_ms
+  end
+
+  defp deadline_insufficient?(_deadline_ms, _min_ms), do: false
+
+  defp unreadable_media(attachment_id, kind, meta, reason) do
+    %{
+      attachment_id: attachment_id,
+      kind: kind,
+      name: meta["name"],
+      mime: normalize_image_mime(meta["content_type"]),
+      size: meta["size"],
+      reason: reason
+    }
+  end
+
+  defp normalize_media_error({:size_limit, _, _}), do: :oversized
+  defp normalize_media_error(:imessage_image_unavailable), do: :unavailable
+  defp normalize_media_error(reason) when is_atom(reason), do: reason
+  defp normalize_media_error(_reason), do: :unavailable
+
+  defp classify_media_kind(content_type, name) do
+    mime = normalize_image_mime(content_type) || ""
+
+    ext =
+      if is_binary(name),
+        do: name |> String.trim() |> Path.extname() |> String.downcase(),
+        else: ""
+
+    cond do
+      mime == "image/gif" or ext == ".gif" -> "gif"
+      String.starts_with?(mime, "video/") -> "video"
+      String.starts_with?(mime, "audio/") -> "audio"
+      mime == "application/pdf" or ext == ".pdf" -> "pdf"
+      String.starts_with?(mime, "image/") -> "image"
+      true -> "file"
+    end
+  end
 
   defp check_model_image_size(size, max_bytes) when is_integer(size) and size > max_bytes,
     do: {:error, :oversized}
@@ -1403,10 +1715,12 @@ defmodule SalixIM.PhotonIMessage do
         reply_fallback_or_reject(sender_id, space_id, content, explicit_key, since, problem)
 
       {:error, {:photon, 422, %{"code" => "UNSUPPORTED_CONTENT"} = problem}} ->
-        if content["type"] == "reaction", do: reaction_unsupported(problem), else: sent(result)
+        if content["type"] == "reaction",
+          do: reaction_unsupported(problem),
+          else: sent(result, space_id, content)
 
       _ ->
-        result |> sent() |> offer_resend(content, key, since, parent_id)
+        result |> sent(space_id, content) |> offer_resend(content, key, since, parent_id)
     end
   end
 
@@ -1469,7 +1783,7 @@ defmodule SalixIM.PhotonIMessage do
   end
 
   # A 2xx replay can return a Message that already settled as failed.
-  defp sent({:ok, %{"id" => id, "status" => "failed"} = message})
+  defp sent({:ok, %{"id" => id, "status" => "failed"} = message}, _space_id, _content)
        when is_binary(id) and id != "" do
     problem = if is_map(message["failure"]), do: message["failure"], else: %{}
     status = problem["status"]
@@ -1487,15 +1801,34 @@ defmodule SalixIM.PhotonIMessage do
   end
 
   # A clear 4xx means Photon refused the request before acceptance.
-  defp sent({:ok, %{"id" => id} = message}) when is_binary(id) and id != "",
-    do: {:ok, Map.put(message, "message_id", id)}
+  defp sent({:ok, %{"id" => id} = message}, space_id, content)
+       when is_binary(id) and id != "" do
+    Logger.info("imessage_photon_message_accepted",
+      message_id: id,
+      space_id: bounded_field_text(space_id_from(message) || space_id, 128),
+      content_type:
+        bounded_field_text(
+          content_type_from(message) || (is_map(content) && content["type"]),
+          64
+        ),
+      message_status: bounded_field_text(message["status"], 64),
+      message_transport: message_transport(message)
+    )
 
-  defp sent({:error, :imessage_unavailable} = error), do: error
+    {:ok, Map.put(message, "message_id", id)}
+  end
 
-  defp sent({:error, {:photon, 409, %{"code" => "IDEMPOTENCY_REQUEST_IN_PROGRESS"}}} = result),
-    do: unknown(result)
+  defp sent({:error, :imessage_unavailable} = error, _space_id, _content), do: error
 
-  defp sent({:error, {:photon, status, problem}}) when status in 400..499 and status != 408 do
+  defp sent(
+         {:error, {:photon, 409, %{"code" => "IDEMPOTENCY_REQUEST_IN_PROGRESS"}}} = result,
+         _space_id,
+         _content
+       ),
+       do: unknown(result)
+
+  defp sent({:error, {:photon, status, problem}}, _space_id, _content)
+       when status in 400..499 and status != 408 do
     rejected(
       "imessage_send_rejected",
       "Photon refused this iMessage send (#{problem["code"] || status}). Nothing was sent. " <>
@@ -1504,7 +1837,7 @@ defmodule SalixIM.PhotonIMessage do
     )
   end
 
-  defp sent(result), do: unknown(result)
+  defp sent(result, _space_id, _content), do: unknown(result)
 
   # The log names what Photon answered. The Agent gets only the outcome.
   defp unknown(result) do

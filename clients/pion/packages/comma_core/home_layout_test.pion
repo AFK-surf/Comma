@@ -1,0 +1,306 @@
+// Home's Spaces and widgets in the core: followed over one stream, written one at a time.
+
+import "comma_protocol"
+
+let hl_events : String = "/v1/comma/workspaces/ws_1/home/events"
+let hl_snapshot : String = "event: snapshot\ndata: {\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[]}\n\n"
+
+fn hl_open() -> FakeHost {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Open))
+  debug_assert(h.stream_accept(hl_events, 200, ""), "one stream")
+  let _ = h.stream_push(hl_events, hl_snapshot)
+  h
+}
+
+fn hl_waiting(h : FakeHost) -> String {
+  let out : Array[String] = []
+  for r in h.waiting() {
+    if r.req.path.contains("/home/") && !r.req.path.contains("/events") {
+      out.push(r.req.method + " " + r.req.path.slice(31, r.req.path.length()))
+    }
+  }
+  out.join(" ")
+}
+
+fn hl_names(h : FakeHost) -> String {
+  let out : Array[String] = []
+  match h.core.home_layout().rows {
+    Some(rows) => { for s in rows.spaces { out.push(s.name) } }
+    None => ()
+  }
+  out.join(" ")
+}
+
+fn hl_space(id : String, name : String) -> comma_protocol::HomeRequest {
+  comma_protocol::HomeRequest::{ verb: "POST", tail: "spaces", body: "{\"id\":\"\{id}\",\"name\":\"\{name}\"}" }
+}
+
+test "home layout: writes go one at a time, each answer in the rows, others' changes too" {
+  let h = hl_open()
+  debug_assert(hl_names(h) == "Home", "the snapshot")
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_space("sp_2", "Launch"), hl_space("sp_3", "Trip")]))))
+  debug_assert(hl_waiting(h) == "POST spaces" && !h.core.home_layout().settled, "the first alone: " + hl_waiting(h))
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"space.created\",\"space\":{\"id\":\"sp_9\",\"name\":\"Books\",\"sort_order\":9,\"revision\":1}}\n\n")
+  debug_assert(hl_names(h) == "Home Books", "another device's: " + hl_names(h))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/spaces", 201, "{\"space\":{\"id\":\"sp_2\",\"name\":\"Launch\",\"sort_order\":1,\"revision\":1}}"), "first answered")
+  debug_assert(!h.core.home_layout().settled, "the second is on its way")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/spaces", 201, "{\"space\":{\"id\":\"sp_3\",\"name\":\"Trip\",\"sort_order\":2,\"revision\":1}}"), "second answered")
+  debug_assert(h.core.home_layout().settled && hl_names(h) == "Home Launch Trip Books", "all in: " + hl_names(h))
+  debug_assert(h.core.home_layout().failures == 0, "none refused")
+}
+
+test "home layout: a 4xx refused write keeps healthy SSE open, drops dependent writes, and reconciles via GET /layout" {
+  let h = hl_open()
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_space("sp_2", "Launch"), hl_patch("widgets/w1", "{\"title\":\"x\"}"), hl_space("sp_3", "Trip")]))))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/spaces", 422, "{\"error\":\"space_limit_reached\"}"), "refused")
+  // P1-5: SSE stays open, dependent queued writes are dropped, and one authoritative GET /layout is issued.
+  debug_assert(h.stream_open(hl_events), "healthy SSE must stay open on 4xx")
+  debug_assert(!h.core.home_layout().settled && h.core.home_layout().failures == 1, "reconciling before settled")
+  debug_assert(hl_waiting(h) == "GET layout", "only authoritative GET /layout waits: " + hl_waiting(h))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/home/layout", 200, "{\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":2}],\"widgets\":[]}"), "snapshot")
+  let v = h.core.home_layout()
+  debug_assert(v.settled && v.failures == 1 && hl_names(h) == "Home" && h.stream_open(hl_events), "settled cleanly with SSE intact")
+}
+
+test "home layout: a server that stays away drops what waits" {
+  let h = hl_open()
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_space("sp_2", "Launch"), hl_space("sp_3", "Trip")]))))
+  let mut tries = 0
+  while h.respond("POST", "/v1/comma/workspaces/ws_1/home/spaces", 503, "{}") {
+    tries += 1
+    debug_assert(tries < 50, "gives up")
+    h.advance(comma_protocol::AGENT_REQUESTS_RETRY_MS[comma_protocol::AGENT_REQUESTS_RETRY_MS.length() - 1])
+  }
+  let v = h.core.home_layout()
+  debug_assert(tries > 1 && v.settled && v.failures == 1 && hl_waiting(h) == "", "both dropped")
+}
+
+test "home layout: changes of one thing waiting one after the other go as one, not those on their way" {
+  let h = hl_open()
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_patch("spaces/sp_1", "{\"name\":\"A\"}")]))))
+  for name in ["B", "C"] {
+    h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_patch("spaces/sp_1", "{\"name\":\"\{name}\"}")]))))
+  }
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_patch("spaces/sp_1", "{\"icon\":\"sun\"}"), hl_patch("spaces/sp_2", "{\"icon\":\"sun\"}")]))))
+  let sent : Array[String] = []
+  for i in 1..<9 {
+    let body = hl_body(h)
+    if body == "" {
+      break
+    }
+    sent.push(body)
+    let path = if i == 3 { "sp_2" } else { "sp_1" }
+    debug_assert(h.respond("PATCH", "/v1/comma/workspaces/ws_1/home/spaces/" + path, 200, "{}"), "answered \{i}")
+  }
+  debug_assert(sent.length() == 3 && sent[0] == "{\"name\":\"A\"}" && h.core.home_layout().settled, sent.join(" "))
+  let both = comma_protocol::kept_json(sent[1])
+  debug_assert(both.get_str("name") == Some("C") && both.get_str("icon") == Some("sun"), sent[1])
+}
+
+test "home layout: an account it is not for keeps none of it on this device" {
+  for status in [401, 403, 404] {
+    let h = hl_open()
+    debug_assert(h.core.snapshot(home_layout_key("ws_1")) is Some(_), "kept")
+    let _ = h.stream_end(hl_events, None)
+    h.advance(comma_protocol::AGENT_REQUESTS_RETRY_MS[0])
+    debug_assert(h.stream_accept(hl_events, status, "{\"error\":\"not_found\"}"), "asked again")
+    debug_assert(h.core.home_layout().rows is None && h.core.snapshot(home_layout_key("ws_1")) is None, "\{status}: gone")
+    h.advance(60000L)
+    debug_assert(!h.stream_open(hl_events), "\{status}: not asked again")
+  }
+}
+
+let hl_page : String = "event: snapshot\ndata: {\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"ui_payload\":{\"version\":1,\"state\":{\"cups\":0,\"goal\":8}},\"revision\":1}]}\n\n"
+
+fn hl_did(h : FakeHost, state : String) -> Unit {
+  h.cmd(CoreCmd::SaveDynamicUiState("w1", "state", state))
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Records("w1", state)))
+}
+
+test "home layout: what is done in a page is sent at most every 300 ms, only what the server lacks" {
+  let h = hl_open()
+  let _ = h.stream_push(hl_events, hl_page)
+  let records = "/v1/comma/workspaces/ws_1/home/widgets/w1/records"
+  for n in 1..<20 {
+    hl_did(h, "{\"cups\":\{n},\"goal\":8}")
+    h.advance(10L)
+  }
+  debug_assert(hl_waiting(h) == "", "none yet")
+  h.advance(110L)
+  debug_assert(hl_waiting(h) == "PUT widgets/w1/records" && hl_body(h) == "{\"records\":{\"cups\":19}}", hl_body(h))
+  // (done while that is on its way: sent after it, and not taken back by its answer)
+  hl_did(h, "{\"cups\":20,\"goal\":8}")
+  h.advance(300L)
+  debug_assert(h.respond("PUT", records, 200, "{\"widget\":{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"ui_payload\":{\"version\":1,\"state\":{\"cups\":0,\"goal\":8}},\"revision\":2,\"records\":[{\"key\":\"cups\",\"value\":19,\"updated_at\":10}]}}"), "answered")
+  debug_assert(h.core.dynamic_ui_state("w1").0 == Some("{\"cups\":20,\"goal\":8}"), "what the reader did stays")
+  debug_assert(hl_body(h) == "{\"records\":{\"cups\":20}}", hl_body(h))
+  debug_assert(h.respond("PUT", records, 200, "{\"widget\":{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"ui_payload\":{\"version\":1,\"state\":{\"cups\":0,\"goal\":8}},\"revision\":3,\"records\":[{\"key\":\"cups\",\"value\":20,\"updated_at\":20}]}}"), "answered")
+  // (the same again is nothing new)
+  hl_did(h, "{\"cups\":20,\"goal\":8}")
+  h.advance(300L)
+  debug_assert(hl_waiting(h) == "" && h.core.home_layout().settled, "nothing to send")
+}
+
+test "home layout: server record deletion removes deleted keys from saved state while omitted records preserves them" {
+  let h = hl_open()
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: {\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"ui_payload\":{\"version\":1,\"state\":{\"cups\":0,\"goal\":8}},\"revision\":1,\"records\":[{\"key\":\"cups\",\"value\":5,\"updated_at\":10},{\"key\":\"note\",\"value\":\"hi\",\"updated_at\":10}]}]}\n\n")
+  let s0 = comma_protocol::kept_json(h.core.dynamic_ui_state("w1").0.unwrap_or("{}"))
+  debug_assert(s0.get("cups") is Some(json::Json::Int(5L)) && s0.get("note") is Some(json::Json::Str("hi")), "initial records applied")
+  // Omitted `records` (e.g. reorder) preserves existing keys.
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"widgets.reordered\",\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"sort_order\":0,\"revision\":2}]}\n\n")
+  let s1 = comma_protocol::kept_json(h.core.dynamic_ui_state("w1").0.unwrap_or("{}"))
+  debug_assert(s1.get("note") is Some(json::Json::Str("hi")), "omitted records kept note")
+  // Explicit `records` without `note` (physical deletion on server) removes `note` from saved state.
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"widget.updated\",\"widget\":{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"ui_payload\":{\"version\":1,\"state\":{\"cups\":0,\"goal\":8}},\"revision\":3,\"records\":[{\"key\":\"cups\",\"value\":5,\"updated_at\":10}]}}\n\n")
+  let s2 = comma_protocol::kept_json(h.core.dynamic_ui_state("w1").0.unwrap_or("{}"))
+  debug_assert(s2.get("cups") is Some(json::Json::Int(5L)) && s2.get("note") is None, "deleted key removed: " + h.core.dynamic_ui_state("w1").0.unwrap_or(""))
+  // Explicit empty `records: []` removes remaining synced keys too.
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"widget.updated\",\"widget\":{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"ui_payload\":{\"version\":1,\"state\":{\"cups\":0,\"goal\":8}},\"revision\":4,\"records\":[]}}\n\n")
+  let s3 = comma_protocol::kept_json(h.core.dynamic_ui_state("w1").0.unwrap_or("{}"))
+  debug_assert(s3.get("cups") is None && s3.get("goal") is Some(json::Json::Int(8L)), "empty records cleared cups while keeping base state: " + h.core.dynamic_ui_state("w1").0.unwrap_or(""))
+}
+
+fn hl_patch(tail : String, body : String) -> comma_protocol::HomeRequest {
+  comma_protocol::HomeRequest::{ verb: "PATCH", tail, body }
+}
+
+// (what the write on its way says; "" none)
+fn hl_body(h : FakeHost) -> String {
+  for r in h.waiting() {
+    if r.req.path.contains("/home/") && !r.req.path.contains("/events") {
+      return r.req.body.unwrap_or("")
+    }
+  }
+  ""
+}
+
+test "home layout: a passing failure is sent again, a widget gone already counts as deleted" {
+  let h = hl_open()
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_space("sp_2", "Launch"), comma_protocol::HomeRequest::{ verb: "DELETE", tail: "widgets/w1", body: "" }]))))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/spaces", 503, "{}"), "unavailable")
+  debug_assert(hl_waiting(h) == "" && !h.core.home_layout().settled, "waits")
+  h.advance(comma_protocol::AGENT_REQUESTS_RETRY_MS[0])
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/spaces", 201, "{\"space\":{\"id\":\"sp_2\",\"name\":\"Launch\",\"sort_order\":1,\"revision\":1}}"), "sent again")
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/home/widgets/w1", 404, "{\"error\":\"not_found\"}"), "gone")
+  debug_assert(h.core.home_layout().settled && h.core.home_layout().failures == 0, "both done")
+}
+
+test "home layout: let go of, nothing is followed or sent" {
+  let h = hl_open()
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([hl_space("sp_2", "Launch")]))))
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Close))
+  debug_assert(!h.stream_open(hl_events), "the stream is closed")
+  debug_assert(h.core.home_layout().rows is None && h.core.home_layout().failures == 1, "the write waiting is said not to be kept")
+}
+
+test "home layout: what another device deleted first does not come back, a Space's widgets kept" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Open))
+  debug_assert(h.stream_accept(hl_events, 200, ""), "one stream")
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: {\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1},{\"id\":\"sp_2\",\"name\":\"Trip\",\"sort_order\":1,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"sort_order\":0,\"revision\":1},{\"id\":\"w2\",\"space_id\":\"sp_2\",\"kind\":\"custom_ui\",\"sort_order\":0,\"revision\":1},{\"id\":\"w3\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"sort_order\":1,\"revision\":1}]}\n\n")
+  let widgets = fn() -> String {
+    let out : Array[String] = []
+    match h.core.home_layout().rows {
+      Some(rows) => { for w in rows.widgets { out.push(w.space_id + ":" + w.id) } }
+      None => ()
+    }
+    out.sort()
+    out.join(" ")
+  }
+  debug_assert(widgets() == "sp_1:w1 sp_1:w3 sp_2:w2", widgets())
+  let gone = fn(tail : String) -> comma_protocol::HomeRequest { comma_protocol::HomeRequest::{ verb: "DELETE", tail, body: "" } }
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([gone("widgets/w1"), gone("spaces/sp_2")]))))
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/home/widgets/w1", 404, "{\"error\":\"not_found\"}"), "the widget")
+  debug_assert(widgets() == "sp_1:w3 sp_2:w2", widgets())
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/home/spaces/sp_2", 404, "{\"error\":\"not_found\"}"), "the Space")
+  let v = h.core.home_layout()
+  debug_assert(hl_names(h) == "Home" && widgets() == "sp_1:w2 sp_1:w3", hl_names(h) + " " + widgets())
+  debug_assert(v.settled && v.failures == 0, "both done")
+}
+
+test "home layout: Home's Spaces are enabled on sign-in and follow /home/events immediately" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Open))
+  debug_assert(h.stream_accept(hl_events, 200, "") && h.stream_push(hl_events, hl_snapshot) && hl_names(h) == "Home", "on by default: followed")
+}
+
+test "home layout: Home's Spaces stay on while the list of workspaces cannot be read, and go with the account" {
+  let h = hl_open()
+  h.core.on_workspaces_error(comma_protocol::ApiError::{ code: "offline", message: "offline", status: None }, request=h.core.fresh_id())
+  h.advance(10L)
+  debug_assert(h.core.home_spaces_enabled() && h.stream_open(hl_events), "as last said")
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/sign-out", 200, "{}")
+  debug_assert(!h.core.home_spaces_enabled() && !h.stream_open(hl_events), "gone")
+}
+
+test "home layout: stale snapshot with lower top-level revision is dropped" {
+  let h = hl_open()
+  let fresh = "{\"revision\":5,\"spaces\":[{\"id\":\"s1\",\"name\":\"Home\",\"icon\":\"home\",\"theme\":{},\"sort_order\":0,\"is_default\":true,\"revision\":5,\"created_at\":1}],\"widgets\":[{\"id\":\"w_fresh\",\"space_id\":\"s1\",\"kind\":\"custom_ui\",\"size\":\"large\",\"sort_order\":0,\"col\":0,\"title\":\"Fresh\",\"phase\":\"pinned\",\"placement_owner\":\"user\",\"ui_ref\":\"u1\",\"ui_payload\":{\"version\":1},\"view_rev\":1,\"source_conversation_id\":\"\",\"source_message_id\":\"\",\"builtin_type\":\"\",\"state_json\":{},\"records\":[],\"revision\":5,\"created_at\":1,\"updated_at\":1}],\"dismissed_builtin_types\":[\"meetings\"]}"
+  let stale = "{\"revision\":2,\"spaces\":[{\"id\":\"s1\",\"name\":\"Old\",\"icon\":\"home\",\"theme\":{},\"sort_order\":0,\"is_default\":true,\"revision\":2,\"created_at\":1}],\"widgets\":[],\"dismissed_builtin_types\":[]}"
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: " + fresh + "\n\n")
+  match h.core.home_layout().rows {
+    Some(r) => debug_assert(r.revision == 5L && r.widgets.length() == 1 && r.dismissed == ["meetings"], "fresh snapshot applied")
+    None => abort("expected fresh snapshot")
+  }
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: " + stale + "\n\n")
+  match h.core.home_layout().rows {
+    Some(r) => debug_assert(r.revision == 5L && r.widgets.length() == 1 && r.dismissed == ["meetings"], "stale snapshot dropped")
+    None => abort("expected fresh snapshot retained")
+  }
+}
+
+test "home layout: DELETE 404 does not erase a widget recreated at a higher revision while in flight" {
+  let h = hl_open()
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: {\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Old\",\"sort_order\":0,\"revision\":2}]}\n\n")
+  let gone = comma_protocol::HomeRequest::{ verb: "DELETE", tail: "widgets/w1", body: "" }
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Write(ImmArray::from_array([gone]))))
+  // While DELETE is in flight, another device deletes and recreates w1 at revision 4.
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"widget.created\",\"widget\":{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Recreated\",\"sort_order\":0,\"revision\":4}}\n\n")
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/home/widgets/w1", 404, "{\"error\":\"not_found\"}"), "404 answered")
+  match h.core.home_layout().rows {
+    Some(r) => {
+      debug_assert(r.widgets.length() == 1 && r.widgets[0].id == "w1" && r.widgets[0].title == "Recreated" && r.widgets[0].revision == 4L, "recreated widget survived 404")
+    }
+    None => abort("expected rows")
+  }
+}
+
+test "home layout: snapshot merges active tombstones and retains higher-revision local entities" {
+  let h = hl_open()
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: {\"revision\":2,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"W1\",\"sort_order\":0,\"revision\":2}]}\n\n")
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"widget.deleted\",\"widget_id\":\"w1\",\"revision\":6}\n\n")
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"widget.created\",\"widget\":{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Fresh W2\",\"sort_order\":1,\"revision\":6}}\n\n")
+  // Snapshot at rev 6 still includes tombstoned w1 (rev 2 <= tombstone 6) and older w2 (rev 4).
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: {\"revision\":6,\"spaces\":[{\"id\":\"sp_1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"W1\",\"sort_order\":0,\"revision\":2},{\"id\":\"w2\",\"space_id\":\"sp_1\",\"kind\":\"custom_ui\",\"title\":\"Stale W2\",\"sort_order\":1,\"revision\":4}]}\n\n")
+  match h.core.home_layout().rows {
+    Some(r) => {
+      let mut has_w1 = false
+      let mut w2_title = ""
+      for w in r.widgets {
+        if w.id == "w1" { has_w1 = true }
+        if w.id == "w2" { w2_title = w.title }
+      }
+      debug_assert(!has_w1, "tombstoned w1 must not resurrect from snapshot")
+      debug_assert(w2_title == "Fresh W2", "newer w2 must not be downgraded by snapshot: " + w2_title)
+    }
+    None => abort("expected rows")
+  }
+}
+
+
+test "home layout: Refresh sends POST /home/widgets/:id/refresh, deduplicates, and clears on SSE widget.updated" {
+  let h = hl_open()
+  let _ = h.stream_push(hl_events, "event: snapshot\ndata: {\"revision\":1,\"spaces\":[{\"id\":\"s1\",\"name\":\"Home\",\"is_default\":true,\"revision\":1}],\"widgets\":[{\"id\":\"w1\",\"space_id\":\"s1\",\"kind\":\"custom_ui\",\"title\":\"Stats\",\"sort_order\":0,\"revision\":1}]}\n\n")
+  // First refresh dispatches POST /home/widgets/w1/refresh
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w1")))
+  debug_assert(h.core.home_layout().refreshing == ["w1"], "marked refreshing")
+  // Duplicate click while refreshing is coalesced client-side
+  h.cmd(CoreCmd::HomeLayout(HomeLayoutCmd::Refresh("w1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/home/widgets/w1/refresh", 202, "{\"status\":\"queued\",\"mode\":\"background\",\"deduped\":false,\"widget_id\":\"w1\"}"), "POST refresh responded")
+  debug_assert(h.core.home_layout().refreshing == ["w1"], "stays refreshing until SSE widget.updated")
+  // Deliver SSE widget.updated -> clears refreshing automatically
+  let _ = h.stream_push(hl_events, "event: layout_changed\ndata: {\"type\":\"widget.updated\",\"widget_id\":\"w1\",\"revision\":2,\"widget\":{\"id\":\"w1\",\"space_id\":\"s1\",\"kind\":\"custom_ui\",\"title\":\"Stats Fresh\",\"sort_order\":0,\"revision\":2}}\n\n")
+  debug_assert(h.core.home_layout().refreshing.length() == 0, "SSE widget.updated cleared refreshing")
+}

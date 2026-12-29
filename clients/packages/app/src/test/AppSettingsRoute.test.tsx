@@ -474,21 +474,15 @@ describe("AppSettingsRoute", () => {
     expect(suggest()).not.toBeChecked();
   });
 
-  it("turns Home Spaces on for this account from Debug", async () => {
+  it("does not show the retired Home Spaces & Widgets Debug toggle", async () => {
     const core = createScriptedCore({ calls: () => null });
     const list = { status: "ready", workspaces: [] };
     core.emit("workspaces", list);
     renderSettings(undefined, undefined, core);
     await user.click(screen.getByRole("button", { name: "Debug" }));
-    const name = "Enable Home Spaces & Widgets";
-    expect(screen.getByRole("switch", { name })).not.toBeChecked();
-    await user.click(screen.getByRole("switch", { name }));
-    expect(core.sentTo("workspace.updateDesktopFlags")).toEqual([
-      { home_spaces_enabled: true },
-    ]);
-    act(() => core.emit("workspaces", { ...list, homeSpacesEnabled: true }));
-    await flush();
-    expect(screen.getByRole("switch", { name })).toBeChecked();
+    expect(
+      screen.queryByRole("switch", { name: "Enable Home Spaces & Widgets" })
+    ).toBeNull();
   });
 
   it("hides desktop flags from guests even on a Debug link", async () => {

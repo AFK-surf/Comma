@@ -420,6 +420,133 @@ defmodule SalixIM.ProactiveReflectionWatchTest do
     {conversation_id, worker_pid, session_id, watch}
   end
 
+  test "reflection_wake_context tracks silent wakes, structured handoffs, and UTF-8 preview cap, and ConversationDelivery propagates preset_reflection" do
+    worker = "prt_worker_1"
+    wake_0055_ms = DateTime.to_unix(~U[2026-12-25 00:55:00Z], :millisecond)
+    handoff_0105_ms = DateTime.to_unix(~U[2026-12-25 01:05:00Z], :millisecond)
+    later_wake_ms = DateTime.to_unix(~U[2026-12-25 02:55:00Z], :millisecond)
+
+    silent_wake = %{
+      "seq" => 1,
+      "actor_type" => "system",
+      "source_message_id" => "loop:lp1:wake-1",
+      "metadata" => %{"message_type" => "task_loop_wake"},
+      "created_at" => wake_0055_ms,
+      "content" => "wake 1"
+    }
+
+    handoff_msg = %{
+      "seq" => 2,
+      "participant_id" => worker,
+      "created_at" => handoff_0105_ms,
+      "content" => [
+        %{"type" => "milestone", "title" => "核对进展"},
+        %{"type" => "tool_result", "text" => "should not be extracted"},
+        %{"type" => "text", "text" => String.duplicate("中文交接摘要", 30)}
+      ]
+    }
+
+    # (a) Silent wake only: last_wake_at_ms set, no last_handoff.
+    silent_only = SalixIM.ConversationActor.reflection_wake_context([silent_wake], worker)
+    assert silent_only == %{last_wake_at_ms: wake_0055_ms}
+
+    # (b) 00:55Z wake + 01:05Z handoff: last_wake_at_ms stays at 00:55Z (never 01:05Z).
+    ctx = SalixIM.ConversationActor.reflection_wake_context([silent_wake, handoff_msg], worker)
+    assert ctx.last_wake_at_ms == wake_0055_ms
+    assert ctx.last_handoff.at_ms == handoff_0105_ms
+    assert String.valid?(ctx.last_handoff.preview)
+    assert byte_size(ctx.last_handoff.preview) <= 200
+    assert ctx.last_handoff.preview =~ "中文交接摘要"
+    refute ctx.last_handoff.preview =~ "should not be extracted"
+
+    # Worker handoff without any quiet_wake leaves last_wake_at_ms absent.
+    handoff_only_ctx = SalixIM.ConversationActor.reflection_wake_context([handoff_msg], worker)
+    refute Map.has_key?(handoff_only_ctx, :last_wake_at_ms)
+    assert handoff_only_ctx.last_handoff.at_ms == handoff_0105_ms
+
+    # (c) Later silent wake advances last_wake_at_ms while preserving earlier last_handoff.
+    later_wake = %{
+      "seq" => 3,
+      "actor_type" => "system",
+      "source_message_id" => "loop:lp1:wake-2",
+      "metadata" => %{"message_type" => "task_loop_wake"},
+      "created_at" => later_wake_ms,
+      "content" => "wake 2"
+    }
+
+    later_ctx =
+      SalixIM.ConversationActor.reflection_wake_context(
+        [silent_wake, handoff_msg, later_wake],
+        worker
+      )
+
+    assert later_ctx.last_wake_at_ms == later_wake_ms
+    assert later_ctx.last_handoff.at_ms == handoff_0105_ms
+
+    # (d) Blank content / milestone-only ignored; ISO8601 created_at parsed cleanly.
+    iso_ms = DateTime.to_unix(~U[2026-12-25 04:00:00Z], :millisecond)
+
+    mixed_ctx =
+      SalixIM.ConversationActor.reflection_wake_context(
+        [
+          %{
+            "seq" => 1,
+            "actor_type" => "system",
+            "source_message_id" => "loop:lp1:wake-iso",
+            "metadata" => %{"message_type" => "task_loop_wake"},
+            "created_at" => "2026-12-25T04:00:00Z",
+            "content" => "wake iso"
+          },
+          %{
+            "seq" => 2,
+            "participant_id" => worker,
+            "created_at" => "2026-12-25T04:05:00Z",
+            "content" => "   "
+          },
+          %{
+            "seq" => 3,
+            "participant_id" => worker,
+            "created_at" => "2026-12-25T04:06:00Z",
+            "content" => [%{"type" => "milestone", "title" => "only milestone"}]
+          }
+        ],
+        worker
+      )
+
+    assert mixed_ctx == %{last_wake_at_ms: iso_ms}
+
+    # ConversationDelivery propagates preset_reflection: true only for preset reflection tasks.
+    base_rec = %{
+      "conversation_id" => SalixStore.Ids.new_conversation_id(),
+      "conversation_kind" => "agent_task",
+      "participant_id" => SalixStore.Ids.new_participant_id(),
+      "participant_agent_id" => "agt1_worker",
+      "participant_payload" => %{"session_id" => SalixStore.Ids.new_session_id()},
+      "message_id" => SalixStore.Ids.new_message_id(),
+      "message_seq" => 1,
+      "message_content" => "wake"
+    }
+
+    assert {:ok, "agt1_worker", preset_payload, _opts} =
+             SalixIM.ConversationDelivery.materialize_agent(
+               Map.put(base_rec, "conversation_proactive_reflection", %{
+                 "preset" => true,
+                 "cadence" => "2h"
+               })
+             )
+
+    assert preset_payload.trusted_origin["preset_reflection"] == true
+    assert preset_payload.trusted_origin["min_tier"] == "high"
+
+    assert {:ok, "agt1_worker", ordinary_payload, _opts} =
+             SalixIM.ConversationDelivery.materialize_agent(
+               Map.put(base_rec, "conversation_proactive_reflection", nil)
+             )
+
+    refute Map.has_key?(ordinary_payload.trusted_origin, "preset_reflection")
+    refute Map.has_key?(ordinary_payload.trusted_origin, "min_tier")
+  end
+
   defp watch_stop(watch, key) do
     case :sys.get_state(watch, :infinity).workers do
       %{^key => %{stop: stop}} -> stop

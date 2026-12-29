@@ -1,0 +1,935 @@
+import "flate"
+
+/// Maximum total compressed bytes accepted before aborting a 0-output / pathological
+/// compressed HTTP response stream (32 MiB > 3x `HTTP_REQUEST_MAX_BYTES`).
+let HTTP_DECODE_MAX_COMPRESSED_BYTES : Int = 32 * 1024 * 1024
+
+/// Maximum bytes emitted per streaming step before checking limits.
+let DECODE_PIECE_CAP : Int = 65536
+
+/// Internal error sentinel codes for `StreamDecoder`.
+let DEC_ERR_MORE : Int = 0
+let DEC_ERR_TRUNCATED : Int = 1
+
+/// Supported HTTP `Content-Encoding` transforms for plain `http_request`
+/// (matching Node `fetch` / RFC 9110 §8.4).
+pub enum HttpContentEncoding {
+  Gzip
+  Deflate
+}
+
+/// Parse one or more `Content-Encoding` header values into the ordered list of
+/// encodings to decode (returned in **decode order**, i.e., reverse of wire order).
+/// Ignores empty items and `"identity"`. Rejects unknown encodings explicitly.
+pub fn parse_http_content_encodings(
+  header_vals : Option[Array[String]],
+) -> Result[Array[HttpContentEncoding], String] {
+  let applied : Array[HttpContentEncoding] = []
+  match header_vals {
+    None => return Ok(applied)
+    Some(vals) => {
+      for raw in vals {
+        let parts = raw.split(",")
+        for part in parts {
+          let tok = ascii_lower(part.trim())
+          if tok == "" || tok == "identity" {
+            continue
+          }
+          if tok == "gzip" || tok == "x-gzip" {
+            applied.push(HttpContentEncoding::Gzip)
+          } else if tok == "deflate" {
+            applied.push(HttpContentEncoding::Deflate)
+          } else {
+            return Err("unsupported Content-Encoding: " + tok)
+          }
+        }
+      }
+    }
+  }
+  if applied.length() > 4 {
+    return Err("too many chained Content-Encoding layers")
+  }
+  // Decode in reverse order of application (RFC 9110 §8.4).
+  let decode_order : Array[HttpContentEncoding] = []
+  let mut i = applied.length() - 1
+  while i >= 0 {
+    decode_order.push(applied[i])
+    i = i - 1
+  }
+  Ok(decode_order)
+}
+
+/// Decoder framing mode.
+/// - `0`: RFC 1952 gzip (multi-member supported, CRC-32 + ISIZE checked)
+/// - `1`: HTTP `deflate` auto-detect (RFC 1950 zlib if valid 2-byte header, else raw RFC 1951)
+/// - `2`: RFC 1950 zlib (Adler-32 checked)
+/// - `3`: Raw RFC 1951 DEFLATE (no header/trailer)
+let MODE_GZIP : Int = 0
+let MODE_DEFLATE_AUTO : Int = 1
+let MODE_ZLIB : Int = 2
+let MODE_RAW_DEFLATE : Int = 3
+
+/// Decoder phases:
+/// - `0`: gzip 10-byte fixed header
+/// - `1`: gzip FEXTRA length
+/// - `2`: gzip FEXTRA payload (`left` bytes)
+/// - `3`: gzip FNAME (NUL-terminated)
+/// - `4`: gzip FCOMMENT (NUL-terminated)
+/// - `5`: gzip FHCRC (2 bytes)
+/// - `6`: DEFLATE block header
+/// - `7`: DEFLATE stored block payload (`left` bytes)
+/// - `8`: DEFLATE Huffman-coded data
+/// - `9`: gzip 8-byte trailer (CRC-32 + ISIZE)
+/// - `10`: deflate auto-detect (wait for first 2 bytes)
+/// - `11`: zlib 4-byte Adler-32 trailer
+/// - `12`: stream completed (zlib / raw deflate)
+struct StreamHuff {
+  count : FixedArray[Int]
+  symbol : FixedArray[Int]
+}
+
+fn stream_huff_new(n : Int) -> StreamHuff {
+  StreamHuff::{ count: FixedArray::make(16, 0), symbol: FixedArray::make(n, 0) }
+}
+
+struct StreamDecoder {
+  mut mode : Int
+  mut inp : Bytes
+  mut pos : Int
+  mut bitbuf : Int
+  mut bitcnt : Int
+  win : Bytes
+  mut wpos : Int
+  mut total_in : Int
+  max_in : Int
+  mut out : Bytes
+  mut out_len : Int
+  mut total_out : Int
+  mut crc_pos : Int
+  limit : Int
+  stop_on_limit : Bool
+  mut truncated : Bool
+  mut crc : UInt
+  mut adler : UInt
+  mut size : UInt
+  mut phase : Int
+  mut flags : Int
+  mut last : Int
+  mut left : Int
+  mut ended : Bool
+  mut fed : Bool
+  mut short : Bool
+  lc : StreamHuff
+  dc : StreamHuff
+}
+
+fn stream_decoder_new(
+  enc : HttpContentEncoding,
+  limit : Int,
+  stop_on_limit : Bool,
+) -> StreamDecoder {
+  let (mode, phase) = match enc {
+    HttpContentEncoding::Gzip => (MODE_GZIP, 0)
+    HttpContentEncoding::Deflate => (MODE_DEFLATE_AUTO, 10)
+  }
+  StreamDecoder::{
+    mode: mode,
+    inp: Bytes::new(0),
+    pos: 0,
+    bitbuf: 0,
+    bitcnt: 0,
+    win: Bytes::new(32768),
+    wpos: 0,
+    total_in: 0,
+    max_in: HTTP_DECODE_MAX_COMPRESSED_BYTES,
+    out: Bytes::new(0),
+    out_len: 0,
+    total_out: 0,
+    crc_pos: 0,
+    limit: limit,
+    stop_on_limit: stop_on_limit,
+    truncated: false,
+    crc: 0U,
+    adler: 1U,
+    size: 0U,
+    phase: phase,
+    flags: 0,
+    last: 0,
+    left: 0,
+    ended: false,
+    fed: false,
+    short: false,
+    lc: stream_huff_new(288),
+    dc: stream_huff_new(30),
+  }
+}
+
+fn sd_flush_checksum(z : StreamDecoder) -> Unit {
+  if z.out_len > z.crc_pos {
+    if z.mode == MODE_GZIP {
+      z.crc = flate::crc32_update_slice(z.crc, z.out, z.crc_pos, z.out_len)
+    } else if z.mode == MODE_ZLIB {
+      z.adler = flate::adler32_update_slice(z.adler, z.out, z.crc_pos, z.out_len)
+    }
+    z.crc_pos = z.out_len
+  }
+}
+
+fn sd_bits(z : StreamDecoder, need : Int) -> Int {
+  while z.bitcnt < need {
+    if z.pos >= z.inp.length() {
+      z.short = true
+      return 0
+    }
+    z.bitbuf = z.bitbuf | ((z.inp[z.pos].to_int() & 0xFF) << z.bitcnt)
+    z.pos = z.pos + 1
+    z.bitcnt = z.bitcnt + 8
+  }
+  let v = z.bitbuf & ((1 << need) - 1)
+  z.bitbuf = z.bitbuf >> need
+  z.bitcnt = z.bitcnt - need
+  v
+}
+
+fn sd_byte(z : StreamDecoder) -> Int {
+  if z.pos >= z.inp.length() {
+    z.short = true
+    return 0
+  }
+  let b = z.inp[z.pos].to_int() & 0xFF
+  z.pos = z.pos + 1
+  b
+}
+
+fn sd_put(z : StreamDecoder, b : Int) -> Result[Unit, Int] {
+  if z.short {
+    return Err(DEC_ERR_MORE)
+  }
+  if z.out_len >= z.limit || (!z.stop_on_limit && z.total_out >= z.limit) {
+    if z.stop_on_limit {
+      z.truncated = true
+      return Err(DEC_ERR_TRUNCATED)
+    }
+    return Err(14)
+  }
+  z.win[z.wpos & 32767] = b.to_byte()
+  z.wpos = if z.wpos >= 65535 { z.wpos - 32767 } else { z.wpos + 1 }
+  z.size = z.size + 1U
+  z.total_out = z.total_out + 1
+  if z.out_len >= z.out.length() {
+    let cur = z.out.length()
+    let mut next_cap = if cur < 1024 { 1024 } else { cur * 2 }
+    if next_cap > z.limit {
+      next_cap = z.limit
+    }
+    if next_cap <= z.out_len {
+      next_cap = z.out_len + 1
+    }
+    let next = Bytes::new(next_cap)
+    if z.out_len > 0 {
+      z.out.blit_to(next, 0, 0, z.out_len)
+    }
+    z.out = next
+  }
+  z.out[z.out_len] = b.to_byte()
+  z.out_len = z.out_len + 1
+  Ok(())
+}
+
+fn sd_hdr_crc(z : StreamDecoder, from : Int) -> Unit {
+  if z.pos > from {
+    z.crc = flate::crc32_update_slice(z.crc, z.inp, from, z.pos)
+  }
+}
+
+fn sd_construct(
+  h : StreamHuff,
+  lens : FixedArray[Int],
+  at : Int,
+  n : Int,
+  check : Int,
+) -> Result[Unit, Int] {
+  let mut i = 0
+  while i < 16 {
+    h.count[i] = 0
+    i = i + 1
+  }
+  i = 0
+  while i < n {
+    h.count[lens[at + i]] = h.count[lens[at + i]] + 1
+    i = i + 1
+  }
+  let mut left = 1
+  let mut len = 1
+  while len < 16 {
+    left = (left << 1) - h.count[len]
+    if left < 0 {
+      return Err(2)
+    }
+    len = len + 1
+  }
+  if left > 0 && check > 0 && (check == 1 || n - h.count[0] != h.count[1]) {
+    return Err(2)
+  }
+  let offs : FixedArray[Int] = FixedArray::make(16, 0)
+  len = 1
+  while len < 15 {
+    offs[len + 1] = offs[len] + h.count[len]
+    len = len + 1
+  }
+  i = 0
+  while i < n {
+    let l = lens[at + i]
+    if l != 0 {
+      h.symbol[offs[l]] = i
+      offs[l] = offs[l] + 1
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn sd_decode(z : StreamDecoder, h : StreamHuff) -> Result[Int, Int] {
+  let mut code = 0
+  let mut first = 0
+  let mut index = 0
+  let mut len = 1
+  while len < 16 {
+    code = code | sd_bits(z, 1)
+    let count = h.count[len]
+    if code - count < first {
+      return Ok(h.symbol[index + (code - first)])
+    }
+    index = index + count
+    first = (first + count) << 1
+    code = code << 1
+    len = len + 1
+  }
+  Err(2)
+}
+
+fn sd_len_extra(sym : Int) -> Int {
+  if sym < 8 || sym == 28 { 0 } else { (sym - 4) >> 2 }
+}
+
+fn sd_len_base(sym : Int) -> Int {
+  if sym < 8 {
+    sym + 3
+  } else if sym == 28 {
+    258
+  } else {
+    ((4 + (sym & 3)) << sd_len_extra(sym)) + 3
+  }
+}
+
+fn sd_dist_extra(sym : Int) -> Int {
+  if sym < 4 { 0 } else { (sym - 2) >> 1 }
+}
+
+fn sd_dist_base(sym : Int) -> Int {
+  if sym < 4 {
+    sym + 1
+  } else {
+    ((2 + (sym & 1)) << sd_dist_extra(sym)) + 1
+  }
+}
+
+fn sd_block_header(z : StreamDecoder) -> Result[Unit, Int] {
+  let last = sd_bits(z, 1)
+  let typ = sd_bits(z, 2)
+  if typ == 0 {
+    z.bitbuf = 0
+    z.bitcnt = 0
+    let len = sd_byte(z) | (sd_byte(z) << 8)
+    let nlen = sd_byte(z) | (sd_byte(z) << 8)
+    if z.short {
+      return Ok(())
+    }
+    if len != (nlen ^ 65535) {
+      return Err(3)
+    }
+    z.last = last
+    z.left = len
+    z.phase = 7
+    return Ok(())
+  }
+  let lens : FixedArray[Int] = FixedArray::make(320, 0)
+  let mut nlen = 288
+  let mut ndist = 30
+  if typ == 1 {
+    let mut i = 0
+    while i < 318 {
+      lens[i] = if i < 144 {
+        8
+      } else if i < 256 {
+        9
+      } else if i < 280 {
+        7
+      } else if i < 288 {
+        8
+      } else {
+        5
+      }
+      i = i + 1
+    }
+  } else if typ == 2 {
+    nlen = sd_bits(z, 5) + 257
+    ndist = sd_bits(z, 5) + 1
+    let ncode = sd_bits(z, 4) + 4
+    if nlen > 286 || ndist > 30 {
+      return Err(4)
+    }
+    let order : FixedArray[Int] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let mut i = 0
+    while i < ncode {
+      lens[order[i]] = sd_bits(z, 3)
+      i = i + 1
+    }
+    let cl = stream_huff_new(19)
+    sd_construct(cl, lens, 0, 19, 1)?
+    i = 0
+    while i < 19 {
+      lens[i] = 0
+      i = i + 1
+    }
+    i = 0
+    while i < nlen + ndist {
+      let sym = sd_decode(z, cl)?
+      if sym < 16 {
+        lens[i] = sym
+        i = i + 1
+      } else {
+        let mut len = 0
+        let mut rep = 0
+        if sym == 16 {
+          if i == 0 {
+            return Err(4)
+          }
+          len = lens[i - 1]
+          rep = 3 + sd_bits(z, 2)
+        } else if sym == 17 {
+          rep = 3 + sd_bits(z, 3)
+        } else {
+          rep = 11 + sd_bits(z, 7)
+        }
+        if i + rep > nlen + ndist {
+          return Err(4)
+        }
+        while rep > 0 {
+          lens[i] = len
+          i = i + 1
+          rep = rep - 1
+        }
+      }
+    }
+    if lens[256] == 0 {
+      return Err(4)
+    }
+  } else {
+    return Err(5)
+  }
+  if z.short {
+    return Ok(())
+  }
+  z.last = last
+  sd_construct(z.lc, lens, 0, nlen, typ * 2 - 2)?
+  sd_construct(z.dc, lens, nlen, ndist, typ * 2 - 2)?
+  z.phase = 8
+  Ok(())
+}
+
+fn sd_block_done(z : StreamDecoder) -> Unit {
+  if z.last == 1 {
+    z.bitbuf = 0
+    z.bitcnt = 0
+    if z.mode == MODE_GZIP {
+      z.phase = 9
+    } else if z.mode == MODE_ZLIB {
+      z.phase = 11
+    } else {
+      z.ended = true
+      z.phase = 12
+    }
+  } else {
+    z.phase = 6
+  }
+}
+
+fn sd_next_gzip_field(z : StreamDecoder, from : Int) -> Unit {
+  let mut p = from
+  while p <= 5 &&
+  (z.flags & (if p == 2 { 4 } else if p == 3 { 8 } else if p == 4 { 16 } else { 2 })) == 0 {
+    p = p + 1
+  }
+  z.phase = if p == 2 { 1 } else if p > 5 { 6 } else { p }
+  if p > 5 {
+    // Header done: reset member CRC-32 and checksum cursor for payload.
+    z.crc = 0U
+    z.crc_pos = z.out_len
+  }
+}
+
+fn sd_step(z : StreamDecoder) -> Result[Bool, Int] {
+  if z.pos >= z.inp.length() &&
+  (z.phase == 2 || z.phase == 3 || z.phase == 4 || (z.phase == 7 && z.left > 0)) {
+    return Ok(false)
+  }
+  if z.phase == 10 {
+    // HTTP `Content-Encoding: deflate` auto-detect: RFC 1950 zlib vs raw RFC 1951 DEFLATE.
+    if z.inp.length() - z.pos < 2 {
+      return Ok(false)
+    }
+    let cmf = z.inp[z.pos].to_int() & 0xFF
+    let flg = z.inp[z.pos + 1].to_int() & 0xFF
+    if flate::zlib_check_header(cmf, flg) == 0 && (flg & 0x20) == 0 {
+      z.mode = MODE_ZLIB
+      z.pos = z.pos + 2
+      z.adler = 1U
+      z.crc_pos = z.out_len
+      z.wpos = 0
+      z.phase = 6
+    } else {
+      z.mode = MODE_RAW_DEFLATE
+      z.wpos = 0
+      z.phase = 6
+    }
+    return Ok(true)
+  }
+  if z.phase == 12 {
+    if z.pos < z.inp.length() {
+      return Err(12)
+    }
+    return Ok(false)
+  }
+  if z.phase == 0 {
+    let a = sd_byte(z)
+    let b = sd_byte(z)
+    let m = sd_byte(z)
+    let flg = sd_byte(z)
+    let mut k = 0
+    while k < 6 {
+      let _ = sd_byte(z)
+      k = k + 1
+    }
+    if z.short {
+      return Ok(false)
+    }
+    if a != 31 || b != 139 {
+      return Err(if z.ended { 12 } else { 11 })
+    }
+    if m != 8 || (flg & 224) != 0 {
+      return Err(6)
+    }
+    z.flags = flg
+    z.size = 0U
+    z.crc = 0U
+    sd_hdr_crc(z, z.pos - 10)
+    z.wpos = 0
+    sd_next_gzip_field(z, 2)
+  } else if z.phase == 1 {
+    let n = sd_byte(z) | (sd_byte(z) << 8)
+    if z.short {
+      return Ok(false)
+    }
+    sd_hdr_crc(z, z.pos - 2)
+    z.left = n
+    z.phase = 2
+  } else if z.phase == 2 {
+    let from = z.pos
+    while z.left > 0 && z.pos < z.inp.length() {
+      z.pos = z.pos + 1
+      z.left = z.left - 1
+    }
+    sd_hdr_crc(z, from)
+    if z.left == 0 {
+      sd_next_gzip_field(z, 3)
+    }
+  } else if z.phase == 3 || z.phase == 4 {
+    let from = z.pos
+    let mut done = false
+    while !done && z.pos < z.inp.length() {
+      z.pos = z.pos + 1
+      done = (z.inp[z.pos - 1].to_int() & 0xFF) == 0
+    }
+    sd_hdr_crc(z, from)
+    if done {
+      sd_next_gzip_field(z, z.phase + 1)
+    }
+  } else if z.phase == 5 {
+    let h = sd_byte(z) | (sd_byte(z) << 8)
+    if z.short {
+      return Ok(false)
+    }
+    if h.to_uint() != (z.crc & 65535U) {
+      return Err(10)
+    }
+    sd_next_gzip_field(z, 6)
+  } else if z.phase == 6 {
+    sd_block_header(z)?
+  } else if z.phase == 7 {
+    if z.left == 0 {
+      sd_block_done(z)
+      return Ok(true)
+    }
+    let mut emitted = 0
+    while z.left > 0 && z.pos < z.inp.length() && emitted < DECODE_PIECE_CAP {
+      sd_put(z, z.inp[z.pos].to_int() & 0xFF)?
+      z.pos = z.pos + 1
+      z.left = z.left - 1
+      emitted = emitted + 1
+    }
+  } else if z.phase == 8 {
+    let sym = sd_decode(z, z.lc)?
+    if sym < 256 {
+      sd_put(z, sym)?
+    } else if sym == 256 {
+      if z.short {
+        return Ok(false)
+      }
+      sd_block_done(z)
+    } else {
+      let ls = sym - 257
+      if ls >= 29 {
+        return Err(7)
+      }
+      let len = sd_len_base(ls) + sd_bits(z, sd_len_extra(ls))
+      let ds = sd_decode(z, z.dc)?
+      if ds >= 30 {
+        return Err(8)
+      }
+      let dist = sd_dist_base(ds) + sd_bits(z, sd_dist_extra(ds))
+      if z.short {
+        return Ok(false)
+      }
+      if dist > z.wpos || dist > 32768 {
+        return Err(9)
+      }
+      let mut k = 0
+      while k < len {
+        sd_put(z, z.win[(z.wpos - dist) & 32767].to_int() & 0xFF)?
+        k = k + 1
+      }
+    }
+  } else if z.phase == 9 {
+    // Gzip 8-byte trailer: CRC-32 (LE) + ISIZE (LE)
+    let mut want : UInt = 0U
+    let mut isize : UInt = 0U
+    let mut k = 0
+    while k < 8 {
+      let v = sd_byte(z).to_uint() << ((k & 3) * 8)
+      if k < 4 {
+        want = want | v
+      } else {
+        isize = isize | v
+      }
+      k = k + 1
+    }
+    if z.short {
+      return Ok(false)
+    }
+    sd_flush_checksum(z)
+    if z.crc != want || z.size != isize {
+      return Err(10)
+    }
+    z.ended = true
+    z.phase = 0
+  } else {
+    // Zlib 4-byte Adler-32 trailer (BE)
+    let b0 = sd_byte(z).to_uint()
+    let b1 = sd_byte(z).to_uint()
+    let b2 = sd_byte(z).to_uint()
+    let b3 = sd_byte(z).to_uint()
+    if z.short {
+      return Ok(false)
+    }
+    sd_flush_checksum(z)
+    let want = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    if z.adler != want {
+      return Err(10)
+    }
+    z.ended = true
+    z.phase = 12
+  }
+  Ok(true)
+}
+
+fn sd_err_msg(mode : Int, code : Int) -> String {
+  let label = if mode == MODE_GZIP { "gzip" } else { "deflate" }
+  if code == 11 {
+    label + " body: invalid header"
+  } else if code == 12 {
+    label + " body: unexpected trailing data"
+  } else if code == 13 {
+    label + " body: truncated stream"
+  } else if code == 10 {
+    label + " body: checksum mismatch"
+  } else if code == 14 {
+    label + " body: compressed expansion exceeded limit"
+  } else {
+    label + " body: invalid compressed data"
+  }
+}
+
+/// Feed a compressed chunk into `z`. Returns `Ok(true)` if output hit `limit`
+/// and stopped early (`truncated`), `Ok(false)` to continue reading, or `Err(msg)`.
+fn StreamDecoder::feed(self : StreamDecoder, chunk : Bytes) -> Result[Bool, String] {
+  if chunk.length() == 0 {
+    return Ok(self.truncated)
+  }
+  self.fed = true
+  self.total_in = self.total_in + chunk.length()
+  if self.total_in > self.max_in {
+    return Err("compressed response body exceeded maximum input size")
+  }
+  let rest = self.inp.length() - self.pos
+  let next = Bytes::new(rest + chunk.length())
+  if rest > 0 {
+    self.inp.blit_to(next, self.pos, 0, rest)
+  }
+  chunk.blit_to(next, 0, rest, chunk.length())
+  self.inp = next
+  self.pos = 0
+  while true {
+    let p = self.pos
+    let bb = self.bitbuf
+    let bc = self.bitcnt
+    self.short = false
+    match sd_step(self) {
+      Ok(true) => {
+        if self.short {
+          self.pos = p
+          self.bitbuf = bb
+          self.bitcnt = bc
+          break
+        }
+      }
+      Ok(false) => {
+        if self.short {
+          self.pos = p
+          self.bitbuf = bb
+          self.bitcnt = bc
+        }
+        break
+      }
+      Err(code) => {
+        if code == DEC_ERR_TRUNCATED {
+          sd_flush_checksum(self)
+          return Ok(true)
+        }
+        if self.short || code == DEC_ERR_MORE {
+          self.pos = p
+          self.bitbuf = bb
+          self.bitcnt = bc
+          break
+        }
+        return Err(sd_err_msg(self.mode, code))
+      }
+    }
+  }
+  sd_flush_checksum(self)
+  Ok(false)
+}
+
+fn StreamDecoder::drain_output(self : StreamDecoder) -> Bytes {
+  if self.out_len == 0 {
+    return Bytes::new(0)
+  }
+  sd_flush_checksum(self)
+  let res = self.out.slice(0, self.out_len)
+  self.out_len = 0
+  self.crc_pos = 0
+  res
+}
+
+fn StreamDecoder::finish(self : StreamDecoder) -> Result[Unit, String] {
+  if self.truncated {
+    return Ok(())
+  }
+  if !self.fed {
+    return Ok(())
+  }
+  if self.phase == 10 {
+    // Only 1 byte was received in `deflate` auto-detect: attempt raw DEFLATE decode.
+    self.mode = MODE_RAW_DEFLATE
+    self.wpos = 0
+    self.phase = 6
+    while true {
+      let p = self.pos
+      let bb = self.bitbuf
+      let bc = self.bitcnt
+      self.short = false
+      match sd_step(self) {
+        Ok(true) =>
+        if self.short {
+          self.pos = p
+          self.bitbuf = bb
+          self.bitcnt = bc
+          break
+        }
+        Ok(false) => {
+          if self.short {
+            self.pos = p
+            self.bitbuf = bb
+            self.bitcnt = bc
+          }
+          break
+        }
+        Err(code) => {
+          if code == DEC_ERR_TRUNCATED {
+            return Ok(())
+          }
+          if self.short || code == DEC_ERR_MORE {
+            break
+          }
+          return Err(sd_err_msg(self.mode, code))
+        }
+      }
+    }
+  }
+  if self.mode == MODE_GZIP {
+    if self.phase == 0 && self.ended && self.pos < self.inp.length() {
+      return Err(sd_err_msg(self.mode, 12))
+    }
+    if self.phase != 0 || !self.ended {
+      return Err(sd_err_msg(self.mode, 13))
+    }
+  } else {
+    if self.phase != 12 || !self.ended {
+      return Err(sd_err_msg(self.mode, 13))
+    }
+    if self.pos < self.inp.length() {
+      return Err(sd_err_msg(self.mode, 12))
+    }
+  }
+  Ok(())
+}
+
+/// Unified bounded HTTP body accumulator:
+/// - Raw mode (`decoders.length() == 0`): accumulates up to `limit` bytes, stops immediately on byte `limit + 1`.
+/// - Encoded mode (`decoders.length() > 0`): streams wire chunks through one or more `StreamDecoder`s
+///   (decode order) and stops immediately on decompressed byte `limit + 1`.
+pub struct HttpBodySink {
+  limit : Int
+  decoders : Array[StreamDecoder]
+  raw_out : StringBuilder
+  mut raw_len : Int
+  mut truncated : Bool
+}
+
+pub fn http_body_sink_new(
+  limit : Int,
+  encodings : Array[HttpContentEncoding],
+) -> HttpBodySink {
+  let decs : Array[StreamDecoder] = []
+  let n = encodings.length()
+  let mut i = 0
+  while i < n {
+    let is_last = i == n - 1
+    let dec_limit = if is_last { limit } else { HTTP_DECODE_MAX_COMPRESSED_BYTES }
+    decs.push(stream_decoder_new(encodings[i], dec_limit, is_last))
+    i = i + 1
+  }
+  HttpBodySink::{
+    limit: limit,
+    decoders: decs,
+    raw_out: StringBuilder::new(),
+    raw_len: 0,
+    truncated: false,
+  }
+}
+
+/// Push a wire body chunk into the sink. Returns `Ok(true)` when `limit` has been
+/// exceeded and the caller should stop reading immediately (`truncated = true`).
+pub fn HttpBodySink::feed(self : HttpBodySink, chunk : Bytes) -> Result[Bool, String] {
+  if self.truncated {
+    return Ok(true)
+  }
+  if chunk.length() == 0 {
+    return Ok(false)
+  }
+  let n = self.decoders.length()
+  if n == 0 {
+    let room = self.limit - self.raw_len
+    if chunk.length() <= room {
+      self.raw_out.write_bytes(chunk)
+      self.raw_len = self.raw_len + chunk.length()
+      return Ok(false)
+    }
+    if room > 0 {
+      self.raw_out.write_bytes(chunk.slice(0, room))
+      self.raw_len = self.limit
+    }
+    self.truncated = true
+    return Ok(true)
+  }
+  if n == 1 {
+    let trunc = self.decoders[0].feed(chunk)?
+    if trunc {
+      self.truncated = true
+    }
+    return Ok(trunc)
+  }
+  let mut cur = chunk
+  let mut i = 0
+  while i < n {
+    let dec = self.decoders[i]
+    let trunc = dec.feed(cur)?
+    if i == n - 1 {
+      if trunc {
+        self.truncated = true
+      }
+      return Ok(trunc)
+    }
+    cur = dec.drain_output()
+    if cur.length() == 0 {
+      return Ok(false)
+    }
+    i = i + 1
+  }
+  Ok(false)
+}
+
+/// Finalize the sink on normal EOF (must NOT fail if already truncated).
+pub fn HttpBodySink::finish(self : HttpBodySink) -> Result[Unit, String] {
+  if self.truncated {
+    return Ok(())
+  }
+  let n = self.decoders.length()
+  if n == 0 {
+    return Ok(())
+  }
+  let mut i = 0
+  while i < n {
+    self.decoders[i].finish()?
+    if i + 1 < n {
+      let rem = self.decoders[i].drain_output()
+      if rem.length() > 0 {
+        let trunc = self.decoders[i + 1].feed(rem)?
+        if trunc {
+          self.truncated = true
+          return Ok(())
+        }
+      }
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+pub fn HttpBodySink::is_truncated(self : HttpBodySink) -> Bool {
+  self.truncated
+}
+
+pub fn HttpBodySink::take_bytes(self : HttpBodySink) -> Bytes {
+  let n = self.decoders.length()
+  if n == 0 {
+    self.raw_out.to_string().to_bytes()
+  } else {
+    let last = self.decoders[n - 1]
+    if last.out_len == 0 {
+      Bytes::new(0)
+    } else {
+      last.out.slice(0, last.out_len)
+    }
+  }
+}

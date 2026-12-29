@@ -1,0 +1,647 @@
+// What the filesystem says of a path: `fs.stat`, `fs.lstat`, `fs.meta`, `fs.readdir`, `fs.realpath`, `fs.readlink`
+// and `fs.scan`, each answering as `client/shell` answered (git show <pre-W32>:client/shell/src/fs_ops.rs).
+
+import "base_codec"
+import "crypto"
+import "fs"
+import "ioerr"
+import "os"
+
+fn kind_word(k : fs::FileKind) -> String {
+  match k {
+    fs::FileKind::Symlink => "link"
+    fs::FileKind::File => "file"
+    fs::FileKind::Dir => "dir"
+    fs::FileKind::Other => "other"
+  }
+}
+
+fn meta_of(w : World, path : String, follow : Bool) -> Result[fs::Metadata, ioerr::IoError] {
+  if follow { fs::stat(w, path) } else { fs::lstat(w, path) }
+}
+
+/// What an op that answers null for what it cannot look at says instead with `tell`: why, unless nothing is there.
+pub fn null_or_why(a : base_codec::Json, e : ioerr::IoError) -> Result[base_codec::Json, String] {
+  let nothing = ioerr::is_not_found(e) || ioerr::is_not_a_directory(e) || ioerr::is_kind(e, ioerr::ErrorKind::InvalidFilename)
+  if !nothing && bool_or(a, "tell", false) { Err(e.message) } else { Ok(base_codec::Json::Null) }
+}
+
+fn null_or_why_opt(tell : Bool, e : ioerr::IoError) -> Result[Option[String], String] {
+  let nothing = ioerr::is_not_found(e) || ioerr::is_not_a_directory(e) || ioerr::is_kind(e, ioerr::ErrorKind::InvalidFilename)
+  if !nothing && tell { Err(e.message) } else { Ok(None) }
+}
+
+/// A path's kind ("file", "dir", "link" when `!follow`, "other"); `None` when it cannot be looked at unless `tell`.
+pub fn stat_kind(w : World, path : String, follow : Bool, tell : Bool) -> Result[Option[String], String] {
+  match meta_of(w, path, follow) {
+    Ok(m) => Ok(Some(kind_word(m.kind)))
+    Err(e) => null_or_why_opt(tell, e)
+  }
+}
+
+/// A path's kind ("file", "dir", "link" with `lstat`, "other"); null when it cannot be looked at (`null_or_why`).
+pub fn op_stat(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  match stat_kind(w, path, !bool_or(a, "lstat", false), bool_or(a, "tell", false)) {
+    Ok(Some(k)) => Ok(jstr(k))
+    Ok(None) => Ok(base_codec::Json::Null)
+    Err(e) => Err(e)
+  }
+}
+
+/// Whole seconds and nanoseconds of a time std/fs gives as floored milliseconds and the nanoseconds of its second.
+fn secs_of(ms : Int64, nsec : Int) -> Int64 {
+  (ms - (nsec / 1000000).to_int64()) / 1000L
+}
+
+/// `sec * 1e3 + nsec / 1e6`, as libuv and Node join them (negative seconds before 1970).
+pub fn node_ms(ms : Int64, nsec : Int) -> Double {
+  secs_of(ms, nsec).to_double() * 1000.0 + nsec.to_double() / 1000000.0
+}
+
+fn mode_of(m : fs::Metadata) -> Int64 {
+  if is_win() {
+    if m.readonly { 292L } else { 438L }
+  } else {
+    m.raw_mode.to_int64()
+  }
+}
+
+/// lstat's (`follow`: stat's) kind, size, mode, inode, mtime and ctime in ms; null when nothing is there.
+pub fn op_lstat(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let follow = optional_bool(a, "follow", false)?
+  let path = str_of(a, "path")?
+  let m = match meta_of(w, path, follow) {
+    Ok(m) => m
+    Err(_) => return Ok(base_codec::Json::Null)
+  }
+  let (ino, mtime, ctime) = if is_win() {
+    let t = node_ms(m.mtime_ms, m.mtime_nsec)
+    (0L, t, t)
+  } else {
+    (m.ino, node_ms(m.mtime_ms, m.mtime_nsec), node_ms(m.ctime_ms, m.ctime_nsec))
+  }
+  Ok(
+    base_codec::json_obj([
+      ("kind", jstr(kind_word(m.kind))),
+      ("size", jint(m.size)),
+      ("mode", jint(mode_of(m))),
+      ("ino", jint(ino)),
+      ("mtimeMs", base_codec::json_num(mtime)),
+      // std/fs floors negative times too. For nonnegative times sec * 1000 + nsec / 1000000
+      // equals JS mtimeNs / 1000000n, even when Node's double rounds up.
+      ("mtimeFloorMs", jint(m.mtime_ms)),
+      ("ctimeMs", base_codec::json_num(ctime)),
+    ]),
+  )
+}
+
+/// Size, last write in whole ms and as Node's `mtimeMs` (none before 1970), links followed; null when it cannot be.
+pub fn op_meta(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let m = match fs::stat(w, path) {
+    Ok(m) => m
+    Err(e) => return null_or_why(a, e)
+  }
+  let secs = secs_of(m.mtime_ms, m.mtime_nsec)
+  let (whole, exact) = if secs < 0L {
+    (base_codec::Json::Null, base_codec::Json::Null)
+  } else {
+    (jint(secs * 1000L + (m.mtime_nsec / 1000000).to_int64()), base_codec::json_num(node_ms(m.mtime_ms, m.mtime_nsec)))
+  }
+  Ok(
+    base_codec::json_obj([
+      ("size", jint(m.size)),
+      ("mtimeMs", whole),
+      ("mtime", exact),
+      ("dir", base_codec::Json::Bool(m.kind == fs::FileKind::Dir)),
+    ]),
+  )
+}
+
+/// Whether `fs.readdir` sorts by lossy UTF-8 byte order by default (`disk: false`).
+pub fn sort_readdir_default() -> Bool {
+  !is_win()
+}
+
+fn listing_order(entries : Array[fs::DirEntry], sorted : Bool) -> (Array[String], Array[String], Array[Int]) {
+  let names : Array[String] = []
+  let kinds : Array[String] = []
+  let mut clean = true
+  for i in 0..<entries.length() {
+    let raw = entries[i].name.to_bytes()
+    if utf8_bad_at(raw, 0, raw.length()) >= 0 {
+      clean = false
+      names.push(lossy(raw))
+    } else {
+      names.push(entries[i].name)
+    }
+    kinds.push(kind_word(entries[i].kind))
+  }
+  let order : Array[Int] = []
+  if sorted && clean {
+    // (names as they are, so no two alike: sorted, each found again by its name)
+    let at : Map[String, Int] = Map::new()
+    for i in 0..<names.length() {
+      at.set(names[i], i)
+    }
+    let by_name = names.copy()
+    by_name.sort()
+    for i in 0..<by_name.length() {
+      order.push(at.get(by_name[i]).unwrap_or(i))
+    }
+  } else if sorted {
+    // (each name with its index after a NUL, which no name holds and every byte sorts after, ten digits wide: by
+    // the name's bytes, names alike once decoded in the order they came)
+    let keyed : Array[String] = []
+    for i in 0..<names.length() {
+      let digits = i.to_string()
+      keyed.push(names[i] + "\u{0}" + "0000000000".to_bytes().slice(0, 10 - digits.length()).to_string() + digits)
+    }
+    keyed.sort()
+    for i in 0..<keyed.length() {
+      let kb = keyed[i].to_bytes()
+      let mut at = kb.length() - 1
+      while at >= 0 && kb[at].to_int() != 0 {
+        at = at - 1
+      }
+      let mut idx = 0
+      for k in (at + 1)..<kb.length() {
+        idx = idx * 10 + (kb[k].to_int() - 48)
+      }
+      order.push(idx)
+    }
+  } else {
+    for i in 0..<names.length() {
+      order.push(i)
+    }
+  }
+  (names, kinds, order)
+}
+
+/// A directory's names (`sorted` by lossy UTF-8 bytes, ties keep disk order); `None` when it cannot be read unless `tell`.
+pub fn readdir_names(w : World, path : String, sorted : Bool, tell : Bool) -> Result[Option[Array[String]], String] {
+  let entries = match fs::read_dir_unsorted(w, path) {
+    Ok(es) => es
+    Err(e) =>
+    match null_or_why_opt(tell, e) {
+      Ok(_) => return Ok(None)
+      Err(msg) => return Err(msg)
+    }
+  }
+  let mut clean = true
+  let names : Array[String] = []
+  for i in 0..<entries.length() {
+    let raw = entries[i].name.to_bytes()
+    if utf8_bad_at(raw, 0, raw.length()) >= 0 {
+      clean = false
+      break
+    }
+    names.push(entries[i].name)
+  }
+  if clean {
+    if sorted {
+      names.sort()
+    }
+    return Ok(Some(names))
+  }
+  let (lossy_names, _, order) = listing_order(entries, sorted)
+  let out : Array[String] = []
+  for i in 0..<order.length() {
+    out.push(lossy_names[order[i]])
+  }
+  Ok(Some(out))
+}
+
+/// A directory's `(name, kind)` pairs (`sorted` by lossy UTF-8 bytes, ties keep disk order); `None` when it cannot be read unless `tell`.
+pub fn readdir_typed(w : World, path : String, sorted : Bool, tell : Bool) -> Result[Option[Array[(String, String)]], String] {
+  let entries = match fs::read_dir_unsorted(w, path) {
+    Ok(es) => es
+    Err(e) =>
+    match null_or_why_opt(tell, e) {
+      Ok(_) => return Ok(None)
+      Err(msg) => return Err(msg)
+    }
+  }
+  let (names, kinds, order) = listing_order(entries, sorted)
+  let out : Array[(String, String)] = []
+  for i in 0..<order.length() {
+    let k = order[i]
+    out.push((names[k], kinds[k]))
+  }
+  Ok(Some(out))
+}
+
+/// A directory's names (`types`: [name, kind], links not followed), sorted by the bytes of the names as given
+/// (lossy UTF-8) but on Windows or with `disk` (the file system's order); null when it cannot be read. (std/fs lists a
+/// directory whole or fails it: where the shell kept, with `disk`, what it had read before an entry failed, this is
+/// null.)
+pub fn op_readdir(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  let sorted = !is_win() && !bool_or(a, "disk", false)
+  let tell = bool_or(a, "tell", false)
+  if bool_or(a, "types", false) {
+    match readdir_typed(w, path, sorted, tell)? {
+      None => Ok(base_codec::Json::Null)
+      Some(pairs) => {
+        let out : Array[base_codec::Json] = []
+        for i in 0..<pairs.length() {
+          let (n, k) = pairs[i]
+          out.push(base_codec::Json::Arr([jstr(n), jstr(k)]))
+        }
+        Ok(base_codec::Json::Arr(out))
+      }
+    }
+  } else {
+    match readdir_names(w, path, sorted, tell)? {
+      None => Ok(base_codec::Json::Null)
+      Some(names) => {
+        let out : Array[base_codec::Json] = []
+        for i in 0..<names.length() {
+          out.push(jstr(names[i]))
+        }
+        Ok(base_codec::Json::Arr(out))
+      }
+    }
+  }
+}
+
+fn is_sep(c : Int) -> Bool {
+  c == 47 || (is_win() && c == 92)
+}
+
+/// A path's root and its other parts: `/`; on Windows `C:\`, a UNC share's `\\server\share\` (the share is
+/// part of the root, never looked at a part at a time), `C:` alone (relative to that drive's folder) or `\` alone
+/// (the current drive's root); "" for a relative path.
+fn split_path(p : String) -> (String, Array[String]) {
+  let b = p.to_bytes()
+  let mut root = ""
+  let mut i = 0
+  if is_win() && b.length() >= 2 && is_sep(b[0].to_int()) && is_sep(b[1].to_int()) {
+    // \\server\share\ (or \\?\C:\, \\.\pipe\): the two names after the leading separators are the root
+    let mut k = 2
+    let mut names = 0
+    while k < b.length() && names < 2 {
+      let s0 = k
+      while k < b.length() && !is_sep(b[k].to_int()) {
+        k = k + 1
+      }
+      if k > s0 {
+        names = names + 1
+      }
+      if k < b.length() {
+        k = k + 1
+      }
+    }
+    root = b.slice(0, k).to_string()
+    if !is_sep(b[k - 1].to_int()) {
+      root = root + "\\"
+    }
+    i = k
+  } else if is_win() && b.length() >= 2 && b[1].to_int() == 58 {
+    i = 2
+    root = b.slice(0, 2).to_string()
+    if b.length() > 2 && is_sep(b[2].to_int()) {
+      root = root + "\\"
+      i = 3
+    }
+  } else if b.length() > 0 && is_sep(b[0].to_int()) {
+    root = if is_win() { "\\" } else { "/" }
+    i = 1
+  }
+  let parts : Array[String] = []
+  let mut start = i
+  while i <= b.length() {
+    if i == b.length() || is_sep(b[i].to_int()) {
+      if i > start {
+        parts.push(b.slice(start, i).to_string())
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  (root, parts)
+}
+
+fn ascii_upper(c : Int) -> Int {
+  if c >= 97 && c <= 122 { c - 32 } else { c }
+}
+
+/// `path` made absolute as Rust's `std::path::absolute` makes it: against the working directory, a Windows drive's
+/// `C:foo` against that drive's (the working directory where it is on it, else the drive's root), `\foo` against the
+/// working directory's drive.
+fn absolute(w : World, path : String) -> Result[(String, Array[String]), String] {
+  let (root, parts) = split_path(path)
+  let complete = root.length() > 0 && !(is_win() && (root == "\\" || (root.length() == 2 && root.to_bytes()[1].to_int() == 58)))
+  if complete {
+    return Ok((root, parts))
+  }
+  let cwd = match os::cwd(w) {
+    Ok(c) => c
+    Err(e) => return Err(ioe(e))
+  }
+  let (croot, cparts) = split_path(cwd)
+  if root.length() == 0 {
+    for i in 0..<parts.length() {
+      cparts.push(parts[i])
+    }
+    return Ok((croot, cparts))
+  }
+  if root == "\\" {
+    // the working directory's drive (or share), its root
+    return Ok((croot, parts))
+  }
+  // `C:` and a relative rest: that drive's folder where the working directory is on it, else its root
+  let same = croot.length() >= 2 && ascii_upper(croot.to_bytes()[0].to_int()) == ascii_upper(root.to_bytes()[0].to_int()) && croot.to_bytes()[1].to_int() == 58
+  if same {
+    for i in 0..<parts.length() {
+      cparts.push(parts[i])
+    }
+    return Ok((croot, cparts))
+  }
+  Ok((root + "\\", parts))
+}
+
+fn join_parts(root : String, parts : Array[String]) -> String {
+  let sep = if is_win() { "\\" } else { "/" }
+  let sb = StringBuilder::new()
+  sb.write_string(root)
+  for i in 0..<parts.length() {
+    if i > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(parts[i])
+  }
+  sb.to_string()
+}
+
+/// `.` and `..` taken out by their names alone (Rust `lexical`, Node's path.resolve): `..` at the root stays there.
+fn lexical(root : String, parts : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<parts.length() {
+    let p = parts[i]
+    if p == "." {
+      continue
+    }
+    if p == ".." {
+      if out.length() > 0 {
+        let _ = out.pop()
+      }
+      continue
+    }
+    out.push(p)
+  }
+  let _ = root
+  out
+}
+
+/// A link's target without Windows' `\\?\` (as libuv's readlink gives it).
+fn plain(target : String) -> String {
+  let b = target.to_bytes()
+  let unc = "\\\\?\\UNC\\".to_bytes()
+  let long = "\\\\?\\".to_bytes()
+  if starts(b, unc) {
+    "\\\\" + b.slice(unc.length(), b.length()).to_string()
+  } else if starts(b, long) {
+    b.slice(long.length(), b.length()).to_string()
+  } else {
+    target
+  }
+}
+
+fn starts(b : Bytes, p : Bytes) -> Bool {
+  if b.length() < p.length() {
+    return false
+  }
+  for i in 0..<p.length() {
+    if b[i] != p[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// Node's realpathSync (lib/fs.js, its JavaScript one): the path made absolute, then each part from the root looked
+/// at (lstat) and a link replaced by its target resolved against the parts before it, again from the root.
+pub fn node_realpath(w : World, path : String) -> Result[String, String] {
+  // (an empty path is no path: Rust's `absolute("")` refuses it)
+  if path.length() == 0 {
+    return Err("empty path")
+  }
+  let (root0, parts0) = absolute(w, path)?
+  let mut root = root0
+  let mut parts = parts0
+  parts = lexical(root, parts)
+  let mut links = 0
+  let mut again = true
+  while again {
+    again = false
+    let done : Array[String] = []
+    let mut i = 0
+    while i < parts.length() {
+      done.push(parts[i])
+      let next = join_parts(root, done)
+      let m = match fs::lstat(w, next) {
+        Ok(m) => m
+        Err(e) => return Err(ioe(e))
+      }
+      if m.kind == fs::FileKind::Symlink {
+        links = links + 1
+        if links > 256 {
+          return Err("too many links")
+        }
+        let target = match fs::read_link(w, next) {
+          Ok(t) => plain(t)
+          Err(e) => return Err(ioe(e))
+        }
+        let _ = done.pop()
+        let (troot, tparts) = split_path(target)
+        let base : Array[String] = if troot.length() > 0 { [] } else { done }
+        if troot.length() > 0 {
+          // (a Windows target rooted with no drive, `\foo`, stays on the drive it was found on)
+          root = if is_win() && troot == "\\" && root.length() >= 2 && root.to_bytes()[1].to_int() == 58 { root.to_bytes().slice(0, 2).to_string() + "\\" } else { troot }
+        }
+        let joined : Array[String] = []
+        for k in 0..<base.length() {
+          joined.push(base[k])
+        }
+        for k in 0..<tparts.length() {
+          joined.push(tparts[k])
+        }
+        let resolved = lexical(root, joined)
+        for k in (i + 1)..<parts.length() {
+          resolved.push(parts[k])
+        }
+        parts = resolved
+        again = true
+        break
+      }
+      i = i + 1
+    }
+    if !again {
+      return Ok(join_parts(root, done))
+    }
+  }
+  Ok(join_parts(root, parts))
+}
+
+/// The path with its links resolved as Node's realpathSync resolves them; `None` when a part is not there unless `tell`.
+pub fn realpath_str(w : World, path : String, tell : Bool) -> Result[Option[String], String] {
+  match node_realpath(w, path) {
+    Ok(p) => Ok(Some(p))
+    Err(why) =>
+    match fs::stat(w, path) {
+      Ok(_) => if tell { Err(why) } else { Ok(None) }
+      Err(e) => null_or_why_opt(tell, e)
+    }
+  }
+}
+
+/// The path with its links resolved as Node's realpathSync resolves them; null when a part is not there.
+pub fn op_realpath(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  match realpath_str(w, path, bool_or(a, "tell", false)) {
+    Ok(Some(p)) => Ok(jstr(p))
+    Ok(None) => Ok(base_codec::Json::Null)
+    Err(e) => Err(e)
+  }
+}
+
+/// What a link points to; null when the path is no link or cannot be read.
+pub fn op_readlink(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let path = str_of(a, "path")?
+  match fs::read_link(w, path) {
+    Ok(t) => Ok(jstr(lossy(t.to_bytes())))
+    Err(_) => Ok(base_codec::Json::Null)
+  }
+}
+
+/// `blob <size>\0` and the file's bytes through SHA-1, read a MiB at a time; refused where it reads otherwise than
+/// `size` (changed while read).
+pub fn git_blob_of(w : World, f : fs::File, size : Int64, path : String) -> Result[String, String] {
+  let h = crypto::Sha1::new()
+  h.update(("blob " + size.to_string()).to_bytes())
+  h.update(Bytes::new(1))
+  // (a MiB at most, no more than the file and one byte past it: a small file's read never pays for a MiB)
+  let cap = if size >= 1048575L { 1048576 } else if size < 65535L { 65536 } else { size.to_int() + 1 }
+  let buf = Bytes::new(cap)
+  let mut read = 0L
+  while true {
+    let n = match fs::read_into(w, f, buf, 0, buf.length()) {
+      Ok(n) => n
+      Err(e) => return Err(ioe(e))
+    }
+    if n <= 0 {
+      break
+    }
+    read = read + n.to_int64()
+    h.update_slice(buf, 0, n)
+  }
+  if read != size {
+    return Err(path + " changed while it was read")
+  }
+  Ok(h.finalize_hex())
+}
+
+/// One path as `fs.scan` says it (`kind` "" where nothing is there; `extra_key` "hash", "link" or "").
+pub struct ScanRec {
+  kind : String
+  size : Int64
+  mode : Int64
+  dev : Int64
+  extra_key : String
+  extra : String
+}
+
+fn scan_none() -> ScanRec {
+  ScanRec::{ kind: "", size: 0L, mode: 0L, dev: 0L, extra_key: "", extra: "" }
+}
+
+/// `fs.scan` of one path: nothing where nothing is there, else {kind, size, mode, dev}, with `hash` a file's Git
+/// blob id (one of `most` bytes at most) or a link's target.
+pub fn scan_one(w : World, path : String, follow : Bool, hash : Bool, most : Int64) -> Result[ScanRec, String] {
+  let m = match meta_of(w, path, follow) {
+    Ok(m) => m
+    Err(_) => return Ok(scan_none())
+  }
+  let kind = kind_word(m.kind)
+  let mut extra_key = ""
+  let mut extra = ""
+  if hash && kind == "link" {
+    match fs::read_link(w, path) {
+      Ok(t) => {
+        extra_key = "link"
+        extra = lossy(t.to_bytes())
+      }
+      Err(e) => return Err(ioe(e))
+    }
+  } else if hash && kind == "file" && m.size <= most {
+    let f = match fs::open_read(w, path) {
+      Ok(f) => f
+      Err(e) => return Err(ioe(e))
+    }
+    let got = git_blob_of(w, f, m.size, path)
+    let _ = fs::close(w, f)
+    extra_key = "hash"
+    extra = got?
+  }
+  Ok(ScanRec::{ kind, size: m.size, mode: mode_of(m), dev: if is_win() { 0L } else { m.dev }, extra_key, extra })
+}
+
+fn scan_json(r : ScanRec) -> base_codec::Json {
+  if r.kind.length() == 0 {
+    return base_codec::Json::Null
+  }
+  let fields : Array[(String, base_codec::Json)] = [("kind", jstr(r.kind)), ("size", jint(r.size)), ("mode", jint(r.mode)), ("dev", jint(r.dev))]
+  if r.extra_key.length() > 0 {
+    fields.push((r.extra_key, jstr(r.extra)))
+  }
+  base_codec::json_obj(fields)
+}
+
+/// What lstat (`follow`: stat) says of each of `paths`, 8 at a time, in their order; a file that reads otherwise
+/// than its size, or a link that does not read, fails it (the first such in order).
+pub fn op_scan(w : World, a : base_codec::Json) -> Result[base_codec::Json, String] {
+  let paths = strs_of(a, "paths")
+  let follow = bool_or(a, "follow", false)
+  let hash = bool_or(a, "hash", false)
+  let most = u64_of(a, "most").unwrap_or(9223372036854775807L)
+  let n = paths.length()
+  let ps = paths.to_imm()
+  let next = AtomicInt::new(0)
+  let slots : Mutex[Map[Int, Result[ScanRec, String]]] = Mutex::new(Map::new())
+  // (threads only where files are read: an lstat apiece is quicker done in turn than a thread is started)
+  let workers = if !hash { 1 } else if n < 8 { n } else { 8 }
+  if workers <= 1 {
+    for i in 0..<n {
+      let r = scan_one(w, ps[i], follow, hash, most)
+      slots.with_lock(fn(m : Map[Int, Result[ScanRec, String]]) -> Unit { m.set(i, r) })
+    }
+  } else {
+    scope(w, fn(s : Scope) -> Unit {
+      for _k in 0..<workers {
+        spawn(s, fn() -> Unit {
+          while true {
+            let i = next.fetch_add(1)
+            if i >= n {
+              break
+            }
+            let r = scan_one(w, ps[i], follow, hash, most)
+            slots.with_lock(fn(m : Map[Int, Result[ScanRec, String]]) -> Unit { m.set(i, r) })
+          }
+        })
+      }
+    })
+  }
+  let out : Array[base_codec::Json] = []
+  for i in 0..<n {
+    let r = slots.with_lock(fn(m : Map[Int, Result[ScanRec, String]]) -> Result[ScanRec, String] {
+      match m.get(i) {
+        Some(v) => v
+        None => Ok(scan_none())
+      }
+    })
+    out.push(scan_json(r?))
+  }
+  Ok(base_codec::Json::Arr(out))
+}

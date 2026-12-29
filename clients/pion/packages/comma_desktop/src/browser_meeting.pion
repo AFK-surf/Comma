@@ -61,7 +61,7 @@ fn browser_meeting_tab(tab : Int) -> BrowserMeetingTab {
 ///|
 /// The preload part under tab `tab`'s nonce (made with its web view).
 pub fn browser_meeting_preload(tab : Int) -> String {
-  "(" + browser_meeting_source + "\n)(\"" + browser_meeting_tab(tab).nonce + "\");\n"
+  "(" + browser_meeting_source + "\n)(\"" + browser_meeting_tab(tab).nonce + "\",bridge);\n"
 }
 
 ///|
@@ -126,12 +126,12 @@ pub fn browser_meeting_pages() -> Array[BrowserMeetingPage] {
 }
 
 ///|
-/// Question `req` put to tab `tab`'s page.
+/// Question `req` put to tab `tab`'s page (in `invar-app` isolated world).
 pub fn browser_meeting_ask(tab : Int, req : Int) -> Unit {
   match browser_view_of(tab) {
-    Some(v) =>
-      v.view.script("globalThis.__commaMeeting&&globalThis.__commaMeeting.ask(\"" + browser_meeting_tab(tab).nonce + "\"," + req.to_string() + ")")
-    None => ()
+    Some(v) if v.isolated =>
+      v.view.isolated_script("(()=>{try{const h=window[Symbol.for(\"comma.meeting\")],f=h&&h.ask;if(typeof f===\"function\"){const a=[\"" + browser_meeting_tab(tab).nonce + "\"," + req.to_string() + "];f(a[0],a[1]);}}catch(_){}})();")
+    _ => ()
   }
 }
 

@@ -25,6 +25,7 @@ defmodule CommaCore.Application do
         [
           {SystemsRuntime.TaskSupervisor, name: Comma.TaskSupervisor},
           Comma.DesktopFeatureFlags,
+          Comma.HomeOnboarding.Weather.Cache,
           Comma.Ports.CmftControl.Cache,
           Comma.Notifications.APNs.Transport.finch_child_spec(),
           Comma.Notifications.APNs.ProviderToken

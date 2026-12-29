@@ -11,6 +11,7 @@ import {
   GlobeIcon,
   MacbookIcon,
   PhoneDynamicIslandIcon,
+  ShapesPlusXSquareCircleIcon,
   SquareGridCircleIcon,
 } from "@comma/ui/components/icons";
 import { DeviceScreenPanel } from "../remote-screen/DeviceScreenPanel";
@@ -122,6 +123,7 @@ import {
   parseSystemFileLink,
 } from "../links/useLinkPreview";
 import { AscPanel, type AscTaskTarget } from "../app-store-connect/AscPanel";
+import { HomeWidgetPanel } from "../home/spaces/HomeWidgetPanel";
 import { WhiteboardFlyPortal } from "../whiteboard/WhiteboardFlyPortal";
 import { WhiteboardPanel } from "../whiteboard/WhiteboardPanel";
 import { AscHandOffContext } from "../app-store-connect/AscKit";
@@ -152,6 +154,8 @@ const mailTabId = (previewId: string) => `${mailTabPrefix}${previewId}`;
 const ascTabPrefix = "asc:";
 const ascTabId = (pageId: string) => `${ascTabPrefix}${pageId}`;
 const whiteboardTabPrefix = "board:";
+/** One page at a time, so its tab has no id of its own. */
+const widgetTabId = "widget:";
 const whiteboardTabId = (boardId: string) => `${whiteboardTabPrefix}${boardId}`;
 const historyTabId = (pageId: string) => `${historyTabPrefix}${pageId}`;
 const changesTabPrefix = "changes:";
@@ -266,6 +270,7 @@ export function ChatSidebarSurface({
     closeAgentBrowser,
     closeAscPage,
     closeWhiteboard,
+    closeWidgetPage,
     duplicateBrowserPage,
     getNativeBrowserCapacityBlockedEpoch,
     isOpen,
@@ -291,6 +296,7 @@ export function ChatSidebarSurface({
     selectAgentBrowser,
     selectAscPage,
     selectWhiteboard,
+    selectWidgetPage,
     setTabPinned,
     trailingRef,
     updateBrowserPage,
@@ -543,6 +549,7 @@ export function ChatSidebarSurface({
     whiteboardPages.find(
       (page) => page.id === displayedSession?.activeWhiteboardPageId
     ) ?? whiteboardPages[0];
+  const widgetPage = displayedSession?.widgetPage;
   const activeBrowserPageId = displayedSession?.activeBrowserPageId;
   const activeBrowserPage =
     browserPages.find((page) => page.id === activeBrowserPageId) ?? browserPages[0];
@@ -567,6 +574,7 @@ export function ChatSidebarSurface({
     agentBrowser: agentBrowsers.length > 0,
     asc: ascPages.length > 0,
     whiteboard: whiteboardPages.length > 0,
+    widget: widgetPage !== undefined,
   };
   const activeSurface = availableSurfaces[requestedSurface]
     ? requestedSurface
@@ -578,6 +586,7 @@ export function ChatSidebarSurface({
           "mail",
           "asc",
           "whiteboard",
+          "widget",
           "app",
           "browser",
           "drive",
@@ -604,17 +613,19 @@ export function ChatSidebarSurface({
                 ? ascTabId(activeAscPage?.id ?? "")
                 : activeSurface === "whiteboard"
                   ? whiteboardTabId(activeWhiteboardPage?.id ?? "")
-                  : activeSurface === "app"
-                    ? `${appTabPrefix}${activeAppPage?.id ?? ""}`
-                    : activeSurface === "screen"
-                      ? `${screenTabPrefix}${activeScreenPage?.id ?? ""}`
-                      : activeSurface === "history"
-                        ? historyTabId(activeHistoryPage?.id ?? "")
-                        : activeSurface === "changes"
-                          ? changesTabId(activeChangesPage?.id ?? "")
-                          : activeSurface === "drive"
-                            ? driveTabId(activeDrivePreview?.id ?? "")
-                            : (activeBrowserPage?.id ?? browserPages[0]?.id ?? "");
+                  : activeSurface === "widget"
+                    ? widgetTabId
+                    : activeSurface === "app"
+                      ? `${appTabPrefix}${activeAppPage?.id ?? ""}`
+                      : activeSurface === "screen"
+                        ? `${screenTabPrefix}${activeScreenPage?.id ?? ""}`
+                        : activeSurface === "history"
+                          ? historyTabId(activeHistoryPage?.id ?? "")
+                          : activeSurface === "changes"
+                            ? changesTabId(activeChangesPage?.id ?? "")
+                            : activeSurface === "drive"
+                              ? driveTabId(activeDrivePreview?.id ?? "")
+                              : (activeBrowserPage?.id ?? browserPages[0]?.id ?? "");
 
   const expandChat = () => {
     if (!activeChat) return;
@@ -748,9 +759,20 @@ export function ChatSidebarSurface({
         panelId: `chat-sidebar-asc-panel-${page.id}`,
       };
     }),
+    ...(widgetPage
+      ? [
+          {
+            closable: true,
+            icon: <SquareGridCircleIcon className="size-4" />,
+            id: widgetTabId,
+            label: widgetPage.widget.title?.trim() || messages.home_widget_menu(),
+            panelId: "chat-sidebar-widget-panel",
+          },
+        ]
+      : []),
     ...whiteboardPages.map((page) => ({
       closable: true,
-      icon: <SquareGridCircleIcon className="size-4" />,
+      icon: <ShapesPlusXSquareCircleIcon className="size-4" />,
       id: whiteboardTabId(page.id),
       label: page.title?.trim() || messages.whiteboard_default_title(),
       panelId: `chat-sidebar-whiteboard-panel-${page.id}`,
@@ -820,6 +842,10 @@ export function ChatSidebarSurface({
       selectAscPage(displayedHost, tabId.slice(ascTabPrefix.length));
       return;
     }
+    if (tabId === widgetTabId) {
+      selectWidgetPage(displayedHost);
+      return;
+    }
     if (tabId.startsWith(whiteboardTabPrefix)) {
       selectWhiteboard(displayedHost, tabId.slice(whiteboardTabPrefix.length));
       return;
@@ -875,6 +901,10 @@ export function ChatSidebarSurface({
     }
     if (tabId.startsWith(ascTabPrefix)) {
       closeAscPage(displayedHost, tabId.slice(ascTabPrefix.length));
+      return;
+    }
+    if (tabId === widgetTabId) {
+      closeWidgetPage(displayedHost);
       return;
     }
     if (tabId.startsWith(whiteboardTabPrefix)) {
@@ -1110,6 +1140,22 @@ export function ChatSidebarSurface({
                 key={activeDrivePreview.id}
                 panelId={`chat-sidebar-drive-panel-${activeDrivePreview.id}`}
               />
+            ) : null}
+            {widgetPage ? (
+              <section
+                key={widgetPage.id}
+                role="tabpanel"
+                id="chat-sidebar-widget-panel"
+                aria-label={widgetPage.widget.title ?? messages.home_widget_menu()}
+                hidden={activeSurface !== "widget"}
+                style={{ display: activeSurface === "widget" ? "flex" : "none" }}
+                className="min-h-0 min-w-0 flex-1 flex-col"
+              >
+                <HomeWidgetPanel
+                  onOpenLink={(url) => openBrowser(displayedHost, { url })}
+                  page={widgetPage}
+                />
+              </section>
             ) : null}
             {whiteboardPages.map((page) => {
               const shown =

@@ -111,6 +111,15 @@ async function openWithStream(widgets: HomeWidget[], revision = 1) {
 }
 
 describe("HomeLayout core reactive source & optimistic mutations", () => {
+  it("asks for nothing of Home until a window shows it", async () => {
+    const t = setup();
+    await t.time.pass(120_000);
+    expect(t.api.requests.filter(({ path }) => path.includes("/home"))).toEqual([]);
+    t.watch<HomeLayoutValue>(topic);
+    await t.time.pass(100);
+    expect(t.api.requests.some(({ path }) => path.includes("/home"))).toBe(true);
+  });
+
   it("loads layout via REST fallback, creates space optimistically, and rolls back on failure", async () => {
     const t = setup(new FakeHost(), false);
     t.api.on("GET", layoutPath, () =>
@@ -180,16 +189,27 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
     expect(t.view().widgets[0]!.records[0]!.value).toBe(2);
   });
 
-  it("reconnect snapshot replaces local layout even if revision decreased", async () => {
+  it("reconnect snapshot replaces local layout when revision does not regress", async () => {
     const t = await openWithStream(
       [sampleWidget, { ...sampleWidget, id: "hwg_2", revision: 50 }],
       50
     );
     t.api.open(eventsPath)!.end();
     await t.time.pass(5000);
+    // A regressive snapshot (revision 1 < 50) is dropped by the watermark gate.
     t.api.open(eventsPath)!.named("snapshot", {
       workspace_id: wsId,
       revision: 1,
+      spaces: [defaultSpace],
+      widgets: [sampleWidget],
+    });
+    await t.time.pass(100);
+    expect(t.view().widgets.map((w) => w.id)).toEqual(["hwg_1", "hwg_2"]);
+
+    // A non-regressive reconnect snapshot (revision 51 >= 50) replaces the layout.
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 51,
       spaces: [defaultSpace],
       widgets: [sampleWidget],
     });
@@ -223,20 +243,17 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
         () => "failed"
       );
     await t.time.pass(10);
-    await t.client.call("homeLayout.pinWidget", {
+    const b = t.client.call("homeLayout.pinWidget", {
       workspace: wsId,
       kind: "custom_ui",
       title: "B",
     });
     await t.time.pass(100);
-    expect(
-      t
-        .view()
-        .widgets.map((w) => w.id)
-        .toSorted()
-    ).toEqual(["hwg_1", "hwg_2"]);
+    // Both the in-flight update and the queued optimistic pin are visible immediately.
+    expect(t.view().widgets).toHaveLength(2);
     release();
     expect(await a).toBe("failed");
+    await b;
     await t.time.pass(100);
     expect(
       t
@@ -315,7 +332,7 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
 
     const r1 = t.api.hold("PUT", put);
     const a = save({ name: "a" });
-    await t.time.pass(20);
+    await t.time.pass(50);
     const b = save({ name: "ab" });
     await t.time.pass(50);
     expect(val("name")).toBe("ab");
@@ -359,7 +376,7 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
 
     const r1 = t.api.hold("PUT", put);
     const a = save({ name: "x" });
-    await t.time.pass(20);
+    await t.time.pass(50);
     const b = save({ phone: "1" });
     await t.time.pass(50);
     const r2 = t.api.hold("PUT", put);
@@ -392,9 +409,9 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
         );
     const r1 = t.api.hold("PUT", put);
     const a = save({ name: "one" });
-    await t.time.pass(20);
+    await t.time.pass(50);
     const b = save({ name: "two" });
-    await t.time.pass(20);
+    await t.time.pass(50);
     r1();
     expect([await a, await b]).toEqual(["failed", "failed"]);
     await t.time.pass(100);
@@ -420,9 +437,9 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
           () => "failed"
         );
     const a = edit("one");
-    await t.time.pass(20);
+    await t.time.pass(50);
     const b = edit("two");
-    await t.time.pass(20);
+    await t.time.pass(50);
     r1();
     expect([await a, await b]).toEqual(["failed", "failed"]);
     await t.time.pass(100);
@@ -444,7 +461,7 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
         () => "ok",
         () => "failed"
       );
-    await t.time.pass(20);
+    await t.time.pass(50);
     const w = { ...sampleWidget, ui_ref: "ui_2", view_rev: 2, revision: 2 };
     t.api.open(eventsPath)!.named("layout_changed", {
       type: "widget.ui_refreshed",
@@ -485,6 +502,113 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
     expect({ r, posts: n }).toEqual({ r: ["ok", "refused"], posts: 1 });
   });
 
+  it("a removed widget of Home's own is dismissed at once, here and from elsewhere, so nothing places it again", async () => {
+    const own = (id: string, type: string): HomeWidget => ({
+      ...sampleWidget,
+      id,
+      kind: "builtin",
+      ui_ref: null,
+      builtin_type: type,
+    });
+    const t = await openWithStream([
+      own("hwg_meetings", "meetings"),
+      own("hwg_collabs", "collabs"),
+    ]);
+    t.api.on("DELETE", `${widgetsPath}/hwg_meetings`, () =>
+      json(200, { deleted: true, widget_id: "hwg_meetings" })
+    );
+    const removed = t.client.call("homeLayout.removeWidget", {
+      workspace: wsId,
+      widgetId: "hwg_meetings",
+    });
+    await t.time.pass(100);
+    await removed;
+    expect(t.view()).toMatchObject({
+      widgets: [{ id: "hwg_collabs" }],
+      dismissedBuiltinTypes: ["meetings"],
+    });
+
+    t.api.open(eventsPath)!.named("changed", {
+      type: "widget.deleted",
+      workspace_id: wsId,
+      widget_id: "hwg_collabs",
+      revision: 3,
+    });
+    await t.time.pass(100);
+    expect(t.view()).toMatchObject({
+      widgets: [],
+      dismissedBuiltinTypes: ["meetings", "collabs"],
+    });
+  });
+
+  it("pins a widget as off Home in one request", async () => {
+    const t = await openWithStream([]);
+    const bodies: unknown[] = [];
+    t.api.on("POST", widgetsPath, (request) => {
+      bodies.push(request.body);
+      return json(201, {
+        widget: {
+          ...sampleWidget,
+          id: "hwg_own",
+          kind: "builtin",
+          builtin_type: "meetings",
+          phase: "archived",
+        },
+      });
+    });
+    const pinned = t.client.call("homeLayout.pinWidget", {
+      workspace: wsId,
+      id: "hwg_own",
+      kind: "builtin",
+      builtinType: "meetings",
+      phase: "archived",
+    });
+    await t.time.pass(100);
+    await pinned;
+    expect(bodies).toHaveLength(1);
+    expect(JSON.stringify(bodies[0])).toContain("archived");
+    expect(t.view().widgets).toMatchObject([{ id: "hwg_own", phase: "archived" }]);
+  });
+
+  it("puts a widget back in its own place in the one request that pins it", async () => {
+    const t = await openWithStream([
+      { ...sampleWidget, id: "hwg_after", sort_order: 5 },
+    ]);
+    const bodies: Record<string, unknown>[] = [];
+    let answer: (() => void) | undefined;
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    t.api.on("POST", widgetsPath, async (request) => {
+      bodies.push(request.body as Record<string, unknown>);
+      await answered;
+      return json(201, {
+        widget: { ...sampleWidget, sort_order: 3, col: 1, revision: 9 },
+      });
+    });
+    const pinned = t.client.call("homeLayout.pinWidget", {
+      workspace: wsId,
+      id: "hwg_1",
+      kind: "custom_ui",
+      sortOrder: 3,
+      col: 1,
+      stateJson: { kept: true },
+    });
+    await t.time.pass(100);
+    // There at once, not under all the others until the store answers.
+    expect(t.view().widgets).toMatchObject([
+      { id: "hwg_1", sort_order: 3, col: 1 },
+      { id: "hwg_after" },
+    ]);
+    answer!();
+    await t.time.pass(100);
+    await pinned;
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({
+      sort_order: 3,
+      col: 1,
+      state_json: { kept: true },
+    });
+  });
+
   it("stale PATCH response (rev 2) does not overwrite newer SSE widget.updated (rev 3)", async () => {
     const t = await openWithStream([sampleWidget]);
     const path = `${widgetsPath}/hwg_1`;
@@ -499,7 +623,7 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
       widgetId: "hwg_1",
       patch: { title: "Old Patch" },
     });
-    await t.time.pass(20);
+    await t.time.pass(50);
 
     // Newer SSE rev 3 arrives while PATCH rev 2 is still in flight
     t.api.open(eventsPath)!.named("layout_changed", {
@@ -533,7 +657,7 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
       workspace: wsId,
       items: [{ id: "hwg_1", spaceId: "hsp_default", sortOrder: 2 }],
     });
-    await t.time.pass(20);
+    await t.time.pass(50);
 
     t.api.open(eventsPath)!.named("layout_changed", {
       type: "widget.updated",
@@ -644,7 +768,7 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
     expect(view().failure).toBe("unavailable");
 
     // Advance well past backoff to confirm reconnect loop stopped (no new stream opened)
-    await t.time.pass(10_000);
+    await t.time.pass(35_000);
     expect(t.api.open(eventsPath)).toBeUndefined();
 
     // Cold cache was wiped: a fresh core on the same host does not hydrate stale rows
@@ -688,5 +812,683 @@ describe("HomeLayout core reactive source & optimistic mutations", () => {
     expect(created.col).toBe(1);
     await t.time.pass(100);
     expect(t.view().widgets.find((w) => w.id === "hwg_placed")?.col).toBe(1);
+  });
+
+  it("never drops SSE snapshot during an in-flight mutation and keeps newer committed & pending entities", async () => {
+    const t = await openWithStream([sampleWidget], 1);
+    t.api.on("POST", widgetsPath, () =>
+      json(201, {
+        widget: {
+          ...sampleWidget,
+          id: "hwg_local",
+          title: "Local",
+          revision: 5,
+          sort_order: 1,
+        },
+      })
+    );
+    t.api.on("PATCH", `${widgetsPath}/hwg_1`, () =>
+      json(200, {
+        widget: { ...sampleWidget, title: "Renamed", revision: 6 },
+      })
+    );
+
+    // Commit a local widget at rev 5, then hold a PATCH on hwg_1.
+    await t.client.call("homeLayout.pinWidget", {
+      workspace: wsId,
+      id: "hwg_local",
+      kind: "custom_ui",
+      title: "Local",
+    });
+    const release = t.api.hold("PATCH", `${widgetsPath}/hwg_1`);
+    const patchDone = t.client.call("homeLayout.updateWidget", {
+      workspace: wsId,
+      widgetId: "hwg_1",
+      patch: { title: "Renamed" },
+    });
+    await t.time.pass(10);
+
+    // A non-regressive SSE snapshot at rev 5 arrives while PATCH is in flight;
+    // it carries a remote widget hwg_remote alongside hwg_local.
+    const localWidget: HomeWidget = {
+      ...sampleWidget,
+      id: "hwg_local",
+      title: "Local",
+      revision: 5,
+      sort_order: 1,
+    };
+    const remoteWidget: HomeWidget = {
+      ...sampleWidget,
+      id: "hwg_remote",
+      title: "Remote",
+      revision: 5,
+      sort_order: 2,
+    };
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 5,
+      spaces: [defaultSpace],
+      widgets: [sampleWidget, localWidget, remoteWidget],
+      dismissed_builtin_types: [],
+    });
+    await t.time.pass(50);
+
+    // Snapshot was NOT dropped during in-flight mutation: remoteWidget and hwg_local are
+    // present, and the pending optimistic rename on hwg_1 is re-projected on top.
+    expect(
+      t
+        .view()
+        .widgets.map((w) => w.id)
+        .toSorted()
+    ).toEqual(["hwg_1", "hwg_local", "hwg_remote"]);
+    expect(t.view().widgets.find((w) => w.id === "hwg_1")?.title).toBe("Renamed");
+
+    release();
+    await patchDone;
+    await t.time.pass(50);
+    expect(t.view().widgets.find((w) => w.id === "hwg_1")?.title).toBe("Renamed");
+  });
+
+  it("prevents deleted widgets from resurrecting via queued PUT /records or stale SSE", async () => {
+    const t = await openWithStream([sampleWidget], 1);
+    let putCalls = 0;
+    t.api.on("PUT", `${widgetsPath}/hwg_1/records`, () => {
+      putCalls += 1;
+      return json(200, {
+        widget: { ...sampleWidget, revision: 2, records: [rec("a", 1)] },
+        records: [rec("a", 1)],
+      });
+    });
+    t.api.on("DELETE", `${widgetsPath}/hwg_1`, () =>
+      json(200, { deleted: true, widget_id: "hwg_1", revision: 3 })
+    );
+
+    const releasePut = t.api.hold("PUT", `${widgetsPath}/hwg_1/records`);
+    const save1 = t.client
+      .call("homeLayout.saveWidgetState", {
+        workspace: wsId,
+        widgetId: "hwg_1",
+        records: { a: 1 },
+      })
+      .catch(() => null);
+    await t.time.pass(10);
+    // Queue removeWidget while first PUT is in flight, then another save after remove.
+    const del = t.client.call("homeLayout.removeWidget", {
+      workspace: wsId,
+      widgetId: "hwg_1",
+    });
+    const save2 = t.client
+      .call("homeLayout.saveWidgetState", {
+        workspace: wsId,
+        widgetId: "hwg_1",
+        records: { a: 2 },
+      })
+      .catch(() => null);
+
+    releasePut();
+    await Promise.all([save1, save2, del]);
+    await t.time.pass(400);
+
+    // Deleted widget must stay gone; second save must not resurrect it.
+    expect(t.view().widgets).toEqual([]);
+    expect(putCalls).toBe(1);
+
+    // A stale SSE widget.updated at revision <= 3 must also be ignored by the tombstone.
+    t.api.open(eventsPath)!.named("layout_changed", {
+      type: "widget.updated",
+      workspace_id: wsId,
+      widget: { ...sampleWidget, revision: 2 },
+      revision: 2,
+    });
+    await t.time.pass(50);
+    expect(t.view().widgets).toEqual([]);
+  });
+
+  it("distinguishes records: undefined (preserve) from records: [] (explicit clear)", async () => {
+    const withRecords: HomeWidget = {
+      ...sampleWidget,
+      revision: 2,
+      records: [rec("k", "v")],
+    };
+    const t = await openWithStream([withRecords], 2);
+    expect(t.view().widgets[0]!.records).toEqual([rec("k", "v")]);
+
+    // Update without records field: preserves existing records.
+    const { records: _omitted, ...withoutRecords } = withRecords;
+    t.api.open(eventsPath)!.named("layout_changed", {
+      type: "widget.updated",
+      workspace_id: wsId,
+      widget: { ...withoutRecords, title: "Updated Title", revision: 3 },
+      revision: 3,
+    });
+    await t.time.pass(50);
+    expect(t.view().widgets[0]!.title).toBe("Updated Title");
+    expect(t.view().widgets[0]!.records).toEqual([rec("k", "v")]);
+
+    // Update with explicit records: []: clears existing records.
+    t.api.open(eventsPath)!.named("layout_changed", {
+      type: "widget.updated",
+      workspace_id: wsId,
+      widget: { ...withRecords, title: "Cleared", records: [], revision: 4 },
+      revision: 4,
+    });
+    await t.time.pass(50);
+    expect(t.view().widgets[0]!.title).toBe("Cleared");
+    expect(t.view().widgets[0]!.records).toEqual([]);
+  });
+
+  it("removes restored builtin_type from dismissedBuiltinTypes on pinWidget", async () => {
+    const t = setup(new FakeHost(), true);
+    const view = t.watch<HomeLayoutValue>(topic);
+    await t.time.pass(100);
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 2,
+      spaces: [defaultSpace],
+      widgets: [],
+      dismissed_builtin_types: ["meetings", "collabs"],
+    });
+    await t.time.pass(50);
+    expect(view().dismissedBuiltinTypes).toEqual(["meetings", "collabs"]);
+
+    t.api.on("POST", widgetsPath, () =>
+      json(201, {
+        widget: {
+          ...sampleWidget,
+          id: "hwg_meetings",
+          kind: "builtin",
+          builtin_type: "meetings",
+          revision: 3,
+        },
+      })
+    );
+    await t.client.call("homeLayout.pinWidget", {
+      workspace: wsId,
+      id: "hwg_meetings",
+      kind: "builtin",
+      builtinType: "meetings",
+    });
+    await t.time.pass(50);
+    expect(view().dismissedBuiltinTypes).toEqual(["collabs"]);
+  });
+
+  it("does not overwrite local persistence cache before loaded === true", async () => {
+    const host = new FakeHost();
+    // Open with stream held so snapshot has not arrived yet (loaded === false).
+    const t1 = setup(host, true);
+    const view1 = t1.watch<HomeLayoutValue>(topic);
+    await t1.time.pass(50);
+    expect(view1().loaded).toBe(false);
+
+    // A mutation committed before the first snapshot must not persist an incomplete
+    // (loaded === false) confirmed layout to local storage.
+    t1.api.on("POST", widgetsPath, () =>
+      json(201, {
+        widget: { ...sampleWidget, id: "hwg_early", revision: 2 },
+      })
+    );
+    await t1.client.call("homeLayout.pinWidget", {
+      workspace: wsId,
+      id: "hwg_early",
+      kind: "custom_ui",
+      title: "Early",
+    });
+    await t1.time.pass(50);
+    expect(view1().loaded).toBe(false);
+    t1.client.close();
+
+    // Reopening on the same host sees no incomplete cached layout persisted.
+    const t2 = setup(host, true);
+    const view2 = t2.watch<HomeLayoutValue>(topic);
+    await t2.time.pass(50);
+    expect(view2().loaded).toBe(false);
+    expect(view2().widgets).toEqual([]);
+  });
+
+  it("drops regressive SSE/GET snapshots whose revision trails confirmed and prevents dismissed builtins from resurrecting", async () => {
+    const meetingsWidget: HomeWidget = {
+      ...sampleWidget,
+      id: "hwg_meetings",
+      kind: "builtin",
+      builtin_type: "meetings",
+      revision: 3,
+    };
+    const t = await openWithStream([meetingsWidget], 3);
+    t.api.on("DELETE", `${widgetsPath}/hwg_meetings`, () =>
+      json(200, { deleted: true, widget_id: "hwg_meetings", revision: 4 })
+    );
+    await t.client.call("homeLayout.removeWidget", {
+      workspace: wsId,
+      widgetId: "hwg_meetings",
+    });
+    await t.time.pass(50);
+    expect(t.view().revision).toBe(4);
+    expect(t.view().widgets).toEqual([]);
+    expect(t.view().dismissedBuiltinTypes).toEqual(["meetings"]);
+
+    // A regressive snapshot (revision 2 < confirmed 4) must be dropped completely.
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 2,
+      spaces: [{ ...defaultSpace, name: "Stale Home", revision: 2 }],
+      widgets: [meetingsWidget],
+      dismissed_builtin_types: [],
+    });
+    await t.time.pass(50);
+    expect(t.view().revision).toBe(4);
+    expect(t.view().spaces[0]!.name).toBe("Home");
+    expect(t.view().widgets).toEqual([]);
+    expect(t.view().dismissedBuiltinTypes).toEqual(["meetings"]);
+
+    // Even a same-revision snapshot missing `meetings` in dismissed_builtin_types must not resurrect it.
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 4,
+      spaces: [defaultSpace],
+      widgets: [],
+      dismissed_builtin_types: [],
+    });
+    await t.time.pass(50);
+    expect(t.view().dismissedBuiltinTypes).toContain("meetings");
+  });
+
+  it("forwards uiPayload in homeLayout.updateWidget", async () => {
+    const t = await openWithStream([sampleWidget], 1);
+    let capturedBody: Record<string, unknown> | undefined;
+    t.api.on("PATCH", `${widgetsPath}/hwg_1`, (req) => {
+      capturedBody = req.body as Record<string, unknown>;
+      return json(200, {
+        widget: {
+          ...sampleWidget,
+          phase: "pinned",
+          ui_payload: capturedBody.ui_payload,
+          revision: 2,
+        },
+      });
+    });
+    const payload = { version: 5, view: { type: "surface", title: "Rates" } };
+    await t.client.call("homeLayout.updateWidget", {
+      workspace: wsId,
+      widgetId: "hwg_1",
+      patch: { phase: "pinned", uiRef: "ui_1", uiPayload: payload },
+    });
+    expect(capturedBody?.ui_payload).toEqual(payload);
+    await t.time.pass(50);
+    expect(t.view().widgets[0]?.ui_payload).toEqual(payload);
+  });
+
+  const sendLayoutEvent = async (
+    t: Awaited<ReturnType<typeof openWithStream>>,
+    type: string,
+    revision: number,
+    data: Record<string, unknown> = {}
+  ) => {
+    t.api.open(eventsPath)!.named("layout_changed", {
+      workspace_id: wsId,
+      widget_id: sampleWidget.id,
+      type,
+      revision,
+      ...data,
+    });
+    await t.time.pass(50);
+  };
+
+  it("ignores stale widget.deleted after an undo restore at a higher revision", async () => {
+    const t = await openWithStream([sampleWidget]);
+    await sendLayoutEvent(t, "widget.deleted", 2);
+    expect(t.view().widgets).toHaveLength(0);
+    await sendLayoutEvent(t, "widget.created", 3, {
+      widget: { ...sampleWidget, revision: 3 },
+    });
+    expect(t.view().widgets[0]?.revision).toBe(3);
+    await sendLayoutEvent(t, "widget.deleted", 2);
+    expect(t.view().widgets.map((w) => w.revision)).toEqual([3]);
+  });
+
+  for (const binding of ["loop_id", "schedule_id"] as const) {
+    it(`preserves loop dismissal on rejected stale refresh (${binding})`, async () => {
+      const card: HomeWidget = {
+        ...sampleWidget,
+        [binding]: "source",
+        source_conversation_id: "task_a",
+      };
+      const t = await openWithStream([card]);
+      await sendLayoutEvent(t, "widget.deleted", 3);
+      expect(t.view().dismissedLoopConversationIds).toEqual(["task_a"]);
+      await sendLayoutEvent(t, "widget.ui_refreshed", 2, {
+        widget: { ...card, revision: 2 },
+      });
+      expect(t.view().widgets).toEqual([]);
+      expect(t.view().dismissedLoopConversationIds).toEqual(["task_a"]);
+    });
+  }
+
+  it("keeps widgets absent from a newer snapshot from resurrecting on stale updates", async () => {
+    const t = await openWithStream([sampleWidget]);
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 4,
+      spaces: [defaultSpace],
+      widgets: [],
+    });
+    await t.time.pass(50);
+    expect(t.view().widgets).toEqual([]);
+    await sendLayoutEvent(t, "widget.updated", 2, {
+      widget: { ...sampleWidget, revision: 2 },
+    });
+    expect(t.view().widgets.map((w) => w.revision)).toEqual([]);
+  });
+
+  it("clears dismissedBuiltinTypes when a remote widget.created restores a builtin", async () => {
+    const card: HomeWidget = {
+      ...sampleWidget,
+      kind: "builtin",
+      builtin_type: "meetings",
+      ui_ref: null,
+    };
+    const t = await openWithStream([card]);
+    await sendLayoutEvent(t, "widget.deleted", 2);
+    expect(t.view().dismissedBuiltinTypes).toEqual(["meetings"]);
+    await sendLayoutEvent(t, "widget.created", 3, {
+      widget: { ...card, revision: 3 },
+    });
+    expect(t.view().widgets[0]?.revision).toBe(3);
+    expect(t.view().dismissedBuiltinTypes).toEqual([]);
+  });
+
+  it("keeps a newer widget move intact when a delayed space.deleted arrives", async () => {
+    const t = await openWithStream([]);
+    const b: HomeSpace = { ...defaultSpace, id: "B", is_default: false, sort_order: 1 };
+    const c: HomeSpace = { ...b, id: "C", sort_order: 2 };
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 1,
+      spaces: [defaultSpace, b, c],
+      widgets: [{ ...sampleWidget, space_id: "B" }],
+    });
+    await t.time.pass(50);
+    await sendLayoutEvent(t, "widget.updated", 3, {
+      widget: { ...sampleWidget, space_id: "C", revision: 3 },
+    });
+    expect(t.view().widgets[0]?.space_id).toBe("C");
+    await sendLayoutEvent(t, "space.deleted", 2, {
+      space_id: "B",
+      moved_to_space_id: defaultSpace.id,
+      moved_widget_ids: [sampleWidget.id],
+    });
+    expect(t.view().widgets[0]?.space_id).toBe("C");
+  });
+
+  for (const deleted of [false, true]) {
+    it(
+      deleted
+        ? "prevents late POST widget response from overriding widget deletion"
+        : "prevents late POST widget response from overriding placeholder fill",
+      async () => {
+        const t = await openWithStream([]);
+        const draft: HomeWidget = {
+          ...sampleWidget,
+          revision: 2,
+          phase: "working",
+          ui_ref: null,
+        };
+        t.api.on("POST", widgetsPath, () => json(201, { widget: draft }));
+        const release = t.api.hold("POST", widgetsPath);
+        const pending = t.client.call("homeLayout.pinWidget", {
+          workspace: wsId,
+          id: draft.id,
+          kind: "custom_ui",
+          phase: "working",
+        });
+        await t.time.pass(50);
+        await sendLayoutEvent(t, "widget.created", 2, { widget: draft });
+        await sendLayoutEvent(
+          t,
+          deleted ? "widget.deleted" : "widget.updated",
+          3,
+          deleted ? {} : { widget: { ...sampleWidget, revision: 3, view_rev: 2 } }
+        );
+        release();
+        await pending;
+        await t.time.pass(100);
+        expect(t.view().revision).toBe(3);
+        expect(t.view().widgets.map((w) => w.phase)).toEqual(deleted ? [] : ["pinned"]);
+      }
+    );
+
+    it(
+      deleted
+        ? "prevents late POST space response from overriding space deletion"
+        : "prevents late POST space response from overriding space rename",
+      async () => {
+        const t = await openWithStream([]);
+        const draft: HomeSpace = {
+          ...defaultSpace,
+          id: "hsp_travel",
+          name: "Trip",
+          sort_order: 1,
+          revision: 2,
+          is_default: false,
+        };
+        t.api.on("POST", spacesPath, () => json(201, { space: draft }));
+        const release = t.api.hold("POST", spacesPath);
+        const pending = t.client.call("homeLayout.createSpace", {
+          workspace: wsId,
+          id: draft.id,
+          name: draft.name,
+        });
+        await t.time.pass(50);
+        await sendLayoutEvent(t, "space.created", 2, { space: draft });
+        await sendLayoutEvent(
+          t,
+          deleted ? "space.deleted" : "space.updated",
+          3,
+          deleted
+            ? {
+                space_id: draft.id,
+                moved_to_space_id: defaultSpace.id,
+                moved_widget_ids: [],
+              }
+            : { space: { ...draft, revision: 3, name: "Rome" } }
+        );
+        release();
+        await pending;
+        await t.time.pass(100);
+        expect(t.view().revision).toBe(3);
+        expect(t.view().spaces.map((s) => s.name)).toEqual(
+          deleted ? ["Home"] : ["Home", "Rome"]
+        );
+      }
+    );
+  }
+
+  it("selects the adjacent space on local and SSE space deletion", async () => {
+    const t = await openWithStream([]);
+    const b: HomeSpace = { ...defaultSpace, id: "B", is_default: false, sort_order: 1 };
+    const c: HomeSpace = { ...b, id: "C", sort_order: 2 };
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 1,
+      spaces: [defaultSpace, b, c],
+      widgets: [],
+    });
+    await t.time.pass(50);
+    await t.client.call("homeLayout.selectSpace", { workspace: wsId, spaceId: "B" });
+    await t.time.pass(50);
+    expect(t.view().activeSpaceId).toBe("B");
+    t.api.on("DELETE", `${spacesPath}/B`, () =>
+      json(200, {
+        deleted: true,
+        space_id: "B",
+        moved_to_space_id: defaultSpace.id,
+        moved_widget_ids: [],
+        revision: 2,
+      })
+    );
+    await t.client.call("homeLayout.deleteSpace", { workspace: wsId, spaceId: "B" });
+    await t.time.pass(50);
+    expect(t.view().spaces.map((s) => s.id)).toEqual([defaultSpace.id, "C"]);
+    expect(t.view().activeSpaceId).toBe("C");
+
+    // SSE deletion of the last space selects the previous neighbor.
+    await sendLayoutEvent(t, "space.deleted", 3, {
+      space_id: "C",
+      moved_to_space_id: defaultSpace.id,
+      moved_widget_ids: [],
+    });
+    expect(t.view().spaces.map((s) => s.id)).toEqual([defaultSpace.id]);
+    expect(t.view().activeSpaceId).toBe(defaultSpace.id);
+  });
+
+  it("serializes queued POST and DELETE using the client widget id", async () => {
+    const t = await openWithStream([]);
+    const id = sampleWidget.id;
+    const order: string[] = [];
+    t.api.on("POST", widgetsPath, (r) => {
+      order.push(`POST:${(r.body as { id?: string } | undefined)?.id}`);
+      return json(201, { widget: { ...sampleWidget, revision: 2 } });
+    });
+    t.api.on("DELETE", `${widgetsPath}/${id}`, () => {
+      order.push(`DELETE:${id}`);
+      return json(200, { deleted: true, widget_id: id, revision: 3 });
+    });
+    const release = t.api.hold("POST", widgetsPath);
+    const a = t.client.call("homeLayout.pinWidget", {
+      workspace: wsId,
+      id,
+      kind: "custom_ui",
+    });
+    const b = t.client.call("homeLayout.removeWidget", {
+      workspace: wsId,
+      widgetId: id,
+    });
+    await t.time.pass(50);
+    release();
+    await Promise.all([a, b]);
+    await t.time.pass(100);
+    expect(order).toEqual([`POST:${id}`, `DELETE:${id}`]);
+    expect(t.view().widgets).toEqual([]);
+  });
+
+  it("ignores stale HTTP DELETE widget response after remote restore at a higher revision", async () => {
+    const t = await openWithStream([sampleWidget]);
+    t.api.on("DELETE", `${widgetsPath}/${sampleWidget.id}`, () =>
+      json(200, { deleted: true, widget_id: sampleWidget.id, revision: 2 })
+    );
+    const release = t.api.hold("DELETE", `${widgetsPath}/${sampleWidget.id}`);
+    const removing = t.client.call("homeLayout.removeWidget", {
+      workspace: wsId,
+      widgetId: sampleWidget.id,
+    });
+    await t.time.pass(50);
+    await sendLayoutEvent(t, "widget.deleted", 2);
+    await sendLayoutEvent(t, "widget.created", 3, {
+      widget: { ...sampleWidget, revision: 3 },
+    });
+    release();
+    await removing;
+    await t.time.pass(50);
+    expect(t.view().widgets.map((w) => w.revision)).toEqual([3]);
+    expect(t.view().revision).toBe(3);
+  });
+
+  it("gates HTTP DELETE space widget migration by space ownership and revision", async () => {
+    const t = await openWithStream([]);
+    const b: HomeSpace = { ...defaultSpace, id: "B", is_default: false, sort_order: 1 };
+    const c: HomeSpace = { ...b, id: "C", sort_order: 2 };
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 1,
+      spaces: [defaultSpace, b, c],
+      widgets: [{ ...sampleWidget, space_id: "B", revision: 1 }],
+    });
+    await t.time.pass(50);
+    t.api.on("DELETE", `${spacesPath}/B`, () =>
+      json(200, {
+        deleted: true,
+        space_id: "B",
+        moved_to_space_id: defaultSpace.id,
+        moved_widget_ids: [sampleWidget.id],
+        revision: 2,
+      })
+    );
+    const release = t.api.hold("DELETE", `${spacesPath}/B`);
+    const deleting = t.client.call("homeLayout.deleteSpace", {
+      workspace: wsId,
+      spaceId: "B",
+    });
+    await t.time.pass(50);
+    await sendLayoutEvent(t, "widget.updated", 3, {
+      widget: { ...sampleWidget, space_id: "C", revision: 3 },
+    });
+    release();
+    await deleting;
+    await t.time.pass(50);
+    expect(t.view().widgets[0]?.space_id).toBe("C");
+  });
+
+  it("clears refreshingWidgetIds when the last workspace topic stops or account changes", async () => {
+    const t = setup(new FakeHost(), true);
+    const view1 = t.watch<HomeLayoutValue>(topic);
+    await t.time.pass(100);
+    t.api.open(eventsPath)!.named("snapshot", {
+      workspace_id: wsId,
+      revision: 1,
+      spaces: [defaultSpace],
+      widgets: [sampleWidget],
+    });
+    await t.time.pass(50);
+
+    t.api.on("POST", `${widgetsPath}/${sampleWidget.id}/refresh`, () =>
+      json(202, {
+        status: "queued",
+        mode: "background",
+        deduped: false,
+        widget_id: sampleWidget.id,
+      })
+    );
+    await t.client.call("homeLayout.refreshWidget", {
+      workspace: wsId,
+      widgetId: sampleWidget.id,
+    });
+    await t.time.pass(50);
+    expect(view1().refreshingWidgetIds).toEqual([sampleWidget.id]);
+
+    // Closing the last subscriber client + evicting idle topics triggers source.stop(topic) and clears #refreshing immediately (well before the 45s fallback timeout)
+    t.client.close();
+    await t.time.pass(50);
+    t.core.kernel.store.evictIdle();
+
+    const client2 = new CoreClient(inProcessOpener(t.core, t.host), {
+      schedule: () => undefined,
+    });
+    let afterStop: HomeLayoutValue | undefined;
+    client2.subscribe(
+      topic,
+      (v) => {
+        afterStop = v as HomeLayoutValue;
+      },
+      () => undefined
+    );
+    await t.time.pass(50);
+    expect(afterStop?.refreshingWidgetIds).toEqual([]);
+
+    // Re-trigger refresh then switch account via observeSession -> clears #refreshing across all workspaces
+    await client2.call("homeLayout.refreshWidget", {
+      workspace: wsId,
+      widgetId: sampleWidget.id,
+    });
+    await t.time.pass(50);
+    expect(afterStop?.refreshingWidgetIds).toEqual([sampleWidget.id]);
+
+    t.core.observeSession({
+      ...signedIn(),
+      generation: 2,
+      revision: 2,
+      principal: { email: "user2@example.com", userId: "user-2" },
+    });
+    await t.time.pass(50);
+    expect(afterStop?.refreshingWidgetIds).toEqual([]);
+    client2.close();
   });
 });

@@ -165,20 +165,5 @@ test "plain hover sweep: round feed actions and Custom Theme swatches keep a rou
     None => debug_assert(false, "feed_icon_action takes keyboard focus with a ring")
   }
   t_feed.dispose()
-
-  // 2. Custom Theme swatch: no gray hover box behind its chip; focused by Tab, its ring round as its chip.
-  let (_m, t) = spg_studio(comma_app_state::Studio::{ hue: 10.0, chroma: 0.12, lightness: 0.5, scheme: comma_app_state::Scheme::Light })
-  let group = ssa_node(t, view::Role::Group, msg("settings_theme_custom_swatches"))
-  let swatch = t.all(view::Role::Button, within=group)[2].rect
-  t.move_to(swatch.0 + swatch.2 * 0.5, swatch.1 + swatch.3 * 0.5)
-  t.run_for(300.0)
-  let swatch_grounds = phs_box_grounds_at(t, swatch)
-  debug_assert(swatch_grounds.length() == 0, "a hovered swatch paints no gray box, got \{swatch_grounds.length()}")
-  match phs_focus_ring_radius(t, swatch) {
-    Some(r) => debug_assert(r * 2.0 >= swatch.3 - 0.5, "a swatch's focus ring is round: radius \{r} for \{swatch.3} high")
-    None => debug_assert(false, "a swatch takes keyboard focus with a ring")
-  }
-  t.dispose()
-  ssa_end()
   ui::set_pointing(None)
 }

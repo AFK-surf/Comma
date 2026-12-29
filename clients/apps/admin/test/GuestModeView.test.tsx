@@ -65,7 +65,7 @@ it("loads guest mode and saves the edited policy with its revision", async () =>
     within(policy).getByRole("button", { name: "Open Free Router models" })
   );
   await settle();
-  expect(view.links.select).toHaveBeenCalledWith("free-models");
+  expect(view.links.openFreeRouterModels).toHaveBeenCalledOnce();
   expect(
     screen.queryByRole("region", { name: "Unsaved changes" })
   ).not.toBeInTheDocument();

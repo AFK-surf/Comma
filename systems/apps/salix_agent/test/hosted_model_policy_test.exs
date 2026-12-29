@@ -208,7 +208,10 @@ defmodule SalixAgent.HostedModelPolicyTest do
     end
   end
 
-  test "the Agent's execution choice and media follow the allowance", %{agent: agent} do
+  test "the Agent's execution choice and media follow the allowance", %{
+    agent: agent,
+    tenant: tenant
+  } do
     SystemsRuntime.put_env(:salix_agent, :agent_management_ports, HostedPorts)
     SalixAgent.TestSupport.configure_platform_models!("gpt-test")
 
@@ -227,12 +230,26 @@ defmodule SalixAgent.HostedModelPolicyTest do
       "provider_config" => %{"base_url" => "https://images.example.test/v1"}
     }
 
+    video = %{
+      "provider" => "openai",
+      "model" => "gpt-6.1-terra",
+      "provider_config" => %{"base_url" => "https://videos.example.test/v1"}
+    }
+
     analyze = %{"endpoint" => "https://api.openai.com/v1", "model" => "gpt-6.1-terra"}
     vision = %{"endpoint" => "https://api.openai.com/v1", "model" => "gpt-6.1-terra"}
+
+    quick_edit = %{
+      "provider" => "gemini",
+      "model" => "nano-banana-2.1",
+      "provider_config" => %{"base_url" => "https://gemini.example.test/v1beta"}
+    }
 
     assert {:ok, _} =
              SalixAgent.MediaSettings.put(%{
                "image_config" => image,
+               "image_ops_config" => %{"quick_edit" => quick_edit},
+               "video_config" => video,
                "analyze_config" => analyze,
                "vision_describer_config" => vision
              })
@@ -241,6 +258,7 @@ defmodule SalixAgent.HostedModelPolicyTest do
     assert media["analyze_config"] == %{}
     assert media["vision_describer_config"] == %{}
     assert media["image_config"] == %{}
+    assert media["image_ops_config"] == %{}
     assert media["video_config"] == %{}
 
     # Reading an image or `vision_query` resolves no platform describer: nothing reaches it.
@@ -250,10 +268,11 @@ defmodule SalixAgent.HostedModelPolicyTest do
     SystemsRuntime.put_env(:salix_agent, :hosted_model_test_policies, %{})
     assert {:ok, media} = AgentModel.resolve_media_for_agent(agent["agent_id"])
     assert media["image_config"] == image
+    assert media["image_ops_config"] == %{"quick_edit" => quick_edit}
     assert media["analyze_config"]["model"] == "gpt-6.1-terra"
     assert media["vision_describer_config"]["model"] == "gpt-6.1-terra"
 
-    # An allowance that lists the vision model keeps the describer.
+    # An allowance also passes through the generation routes it lists.
     SystemsRuntime.put_env(:salix_agent, :hosted_model_test_policies, %{
       @restricted => %{@dsf | "models" => ["gpt-6.1-terra" | @dsf["models"]]}
     })
@@ -261,6 +280,34 @@ defmodule SalixAgent.HostedModelPolicyTest do
     assert {:ok, media} = AgentModel.resolve_media_for_agent(agent["agent_id"])
     assert media["vision_describer_config"]["model"] == "gpt-6.1-terra"
     assert media["image_config"] == %{}
+    assert media["image_ops_config"] == %{}
+    assert media["video_config"] == video
+
+    tenant_video =
+      video |> Map.put("credential_scope", "tenant") |> Map.put("model", "private-video")
+
+    tenant_image = Map.put(image, "credential_scope", "tenant")
+
+    assert {:ok, _} =
+             SalixAgent.MediaSettings.put(%{
+               "image_config" => tenant_image,
+               "video_config" => tenant_video
+             })
+
+    assert {:ok, media} = AgentModel.resolve_media_for_agent(agent["agent_id"])
+    assert media["image_config"] == tenant_image
+    assert media["video_config"] == tenant_video
+
+    # A tenant served by its own Codex subscription never switches to platform image_ops_config.
+    SystemsRuntime.put_env(:salix_agent, :hosted_model_test_policies, %{})
+    add_codex_subscription(tenant)
+
+    {:ok, codex_choice} =
+      SalixAgent.ModelChoice.choose(%{"kind" => "catalog", "model" => "gpt-6.1-terra"}, tenant)
+
+    assert {:ok, codex_media} = SalixAgent.ModelChoice.media(codex_choice, tenant)
+    assert codex_media["image_config"]["credential_scope"] == "tenant"
+    assert codex_media["image_ops_config"] == %{}
   end
 
   test "the Router filter drops platform models outside the allowance; QCC terra falls back",

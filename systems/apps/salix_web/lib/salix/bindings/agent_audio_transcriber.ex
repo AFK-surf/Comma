@@ -4,7 +4,7 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
   @behaviour SalixAgent.AudioTranscriber
 
   alias Salix.Bindings.MeetingGlossary
-  alias SalixAgent.{DriveMount, FileBackend}
+  alias SalixAgent.{DriveMount, FileBackend, MediaBilling}
   alias SalixLlm.{AudioChunker, Transcribe}
 
   @max_audio_bytes AudioChunker.max_audio_bytes()
@@ -27,7 +27,10 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
       [voice: true] ++
         Keyword.take(opts, [:max_audio_bytes, :max_duration_seconds, :batch_timeout_ms])
 
+    billing_ctx = opts[:media_billing_context]
+
     with {:ok, cfg} <- config_fun.(),
+         cfg = billing_config(cfg, billing_ctx),
          :ok <- validate_agent_id(agent_id),
          :ok <- validate_path(path),
          {:ok, stream, size} <- open_audio_stream(stream_fun, agent_id, path),
@@ -39,10 +42,55 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
              size,
              Path.basename(path),
              prompt,
-             transcribe_opts
+             with_billing(transcribe_opts, billing_ctx, cfg)
            ) do
       {:ok, correct_transcript(result, corrections)}
     end
+  end
+
+  defp billing_config(cfg, nil), do: cfg
+
+  defp billing_config(cfg, _ctx) do
+    if MediaBilling.tenant_funded?(cfg), do: cfg, else: Map.delete(cfg, "fallback_model")
+  end
+
+  defp with_billing(opts, nil, _cfg), do: opts
+
+  defp with_billing(opts, ctx, cfg) do
+    Keyword.put(opts, :around_transcription, fn duration, transcribe ->
+      with {:ok, job} <-
+             MediaBilling.acquire(
+               ctx,
+               cfg,
+               "audio",
+               "model_seconds",
+               "second",
+               duration,
+               615_000
+             ) do
+        transcribe_with_hold(job, transcribe)
+      else
+        {:error, reason} -> {:error, {:asr_billing, reason}}
+      end
+    end)
+  end
+
+  defp transcribe_with_hold(%{idempotent: true}, _transcribe),
+    do: {:error, {:asr_billing, :already_started}}
+
+  defp transcribe_with_hold(job, transcribe) do
+    case transcribe.() do
+      {:ok, result} ->
+        {:ok, Map.put(result, :media_job, job)}
+
+      {:error, _} = error ->
+        MediaBilling.fail(job)
+        error
+    end
+  catch
+    kind, reason ->
+      MediaBilling.fail(job)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp open_audio_stream(stream_fun, agent_id, path) do
@@ -130,7 +178,17 @@ defmodule Salix.Bindings.AgentAudioTranscriber do
     transcriber = Keyword.get(opts, :transcriber, Transcribe)
     purpose = Keyword.get(opts, :purpose, :recording)
     {cfg_overrides, transcribe_opts} = asr_options(purpose)
-    transcribe_opts = Keyword.merge(transcribe_opts, Keyword.take(opts, [:transcribe_fun]))
+
+    transcribe_opts =
+      Keyword.merge(
+        transcribe_opts,
+        Keyword.take(opts, [
+          :transcribe_fun,
+          :max_audio_bytes,
+          :max_duration_seconds,
+          :batch_timeout_ms
+        ])
+      )
 
     with {:ok, cfg} <- config_fun.(),
          :ok <- validate_audio_stream_size(size) do

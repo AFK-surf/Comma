@@ -1,0 +1,3 @@
+sqlite3.c text eol=lf
+sqlite3.h text eol=lf
+verify_static_sqlite.sh text eol=lf

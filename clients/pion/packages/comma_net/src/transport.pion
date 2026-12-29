@@ -134,9 +134,9 @@ fn conn_is_readable_or_closed(c : Conn) -> Bool {
 }
 
 // Bounded HTTP/1.1 Keep-Alive connection pool (shared across NetHost workers; LIFO checkout for warmest sockets).
-let KEEP_ALIVE_MAX_TOTAL : Int = 8
+let KEEP_ALIVE_MAX_TOTAL : Int = 16
 
-let KEEP_ALIVE_MAX_PER_KEY : Int = 4
+let KEEP_ALIVE_MAX_PER_KEY : Int = 6
 
 let KEEP_ALIVE_IDLE_TTL_MS : Int64 = 25000L
 
@@ -451,6 +451,137 @@ fn exchange_routed(
   Err("keep-alive connection retry exhausted")
 }
 
+fn pinned_pool_key(o : Origin, address : String) -> String {
+  "pinned:" + o.scheme + "://" + o.host + ":" + o.port.to_string() + "@" + address
+}
+
+///|
+/// One exchange with `o` over a pinned HTTPS connection to `address` (a public IP chosen by `web_pin_target`),
+/// optionally reusing a dedicated pinned keep-alive pool keyed by `(scheme, host, port, pinned_ip)` so consecutive
+/// signed-media downloads from the same storage origin skip redundant TCP + TLS handshakes while preserving all
+/// SSRF invariants (never through a proxy, never plain http, always strict SNI + certificate verification, never
+/// sharing sockets with proxied/API pools).
+pub fn exchange_pinned_pooled(
+  w : World,
+  o : Origin,
+  address : String,
+  request : String,
+  intr : comma_tls::Interrupt,
+  connect_timeout_ms : Int,
+  on_event : (ResponseEvent) -> Bool,
+  pool~ : Bool = true,
+  on_dial~ : () -> Unit = fn() { () },
+) -> Result[Unit, String] {
+  if o.scheme != "https" {
+    return Err("not https")
+  }
+  let key = pinned_pool_key(o, address)
+  let mut attempt = 0
+  while attempt < 2 {
+    let mut from_pool = false
+    let c = match if pool && attempt == 0 { pool_checkout(w, key, intr) } else { None } {
+      Some(reused) => {
+        from_pool = true
+        reused
+      }
+      None => {
+        on_dial()
+        let deadline_us = clock_monotonic_us() + connect_timeout_ms.to_int64() * 1000L
+        let fd = comma_tls::plain_connect_timeout(w, address, o.port, connect_timeout_ms, intr)?
+        let left = ((deadline_us - clock_monotonic_us()) / 1000L).to_int()
+        if left <= 0 {
+          comma_tls::plain_close(w, fd, intr)
+          return Err("connect timed out")
+        }
+        let dl = comma_tls::SockDeadline::arm(fd, left)
+        let t = comma_tls::secure_over_with_deadline(w, fd, o.host, intr, dl)?
+        let conn = Conn::Secure(t)
+        if dl.disarm() {
+          conn_close(w, conn)
+          return Err("tls handshake timed out")
+        }
+        conn
+      }
+    }
+    match conn_write(w, c, request) {
+      Ok(_) => ()
+      Err(e) => {
+        conn_close(w, c)
+        if from_pool && !intr.fired() {
+          attempt = attempt + 1
+          continue
+        }
+        return Err(e)
+      }
+    }
+    let reader = ResponseReader::new()
+    let mut head_sent = false
+    let mut retry_stale = false
+    while !intr.fired() {
+      let data = if from_pool && !head_sent {
+        match c {
+          Conn::Secure(t) =>
+            match comma_tls::secure_read_timeout(w, t, connect_timeout_ms) {
+              comma_tls::TlsReadStep::Data(b) => b
+              comma_tls::TlsReadStep::Timeout => {
+                if !intr.fired() {
+                  retry_stale = true
+                }
+                break
+              }
+              comma_tls::TlsReadStep::Eof => Bytes::new(0)
+            }
+          Conn::Plain(_, _) => conn_read(w, c)
+        }
+      } else {
+        conn_read(w, c)
+      }
+      if data.length() == 0 && !head_sent && from_pool && !intr.fired() {
+        retry_stale = true
+        break
+      }
+      let events = match if data.length() == 0 { reader.close() } else { reader.feed(data) } {
+        Ok(evs) => evs
+        Err(e) => {
+          conn_close(w, c)
+          return Err(e)
+        }
+      }
+      for e in events {
+        match e {
+          ResponseEvent::Head(_, _) => head_sent = true
+          _ => ()
+        }
+        if !on_event(e) {
+          conn_close(w, c)
+          return Ok(())
+        }
+        match e {
+          ResponseEvent::End => {
+            if pool && reader.can_reuse() && !intr.fired() {
+              pool_park(w, key, c)
+            } else {
+              conn_close(w, c)
+            }
+            return Ok(())
+          }
+          _ => ()
+        }
+      }
+      if data.length() == 0 {
+        break
+      }
+    }
+    conn_close(w, c)
+    if retry_stale {
+      attempt = attempt + 1
+      continue
+    }
+    return if intr.fired() { Err("cancelled") } else { Ok(()) }
+  }
+  Err("keep-alive connection retry exhausted")
+}
+
 ///|
 /// One exchange with `o` over a connection of its own to `address` (a number `web_pin_target` chose): TCP to that
 /// address and the TLS handshake naming `o.host` (its certificate checked against it) within `connect_timeout_ms`
@@ -466,59 +597,7 @@ pub fn exchange_pinned(
   connect_timeout_ms : Int,
   on_event : (ResponseEvent) -> Bool,
 ) -> Result[Unit, String] {
-  if o.scheme != "https" {
-    return Err("not https")
-  }
-  let deadline_us = clock_monotonic_us() + connect_timeout_ms.to_int64() * 1000L
-  let fd = comma_tls::plain_connect_timeout(w, address, o.port, connect_timeout_ms, intr)?
-  let left = ((deadline_us - clock_monotonic_us()) / 1000L).to_int()
-  if left <= 0 {
-    comma_tls::plain_close(w, fd, intr)
-    return Err("connect timed out")
-  }
-  let dl = comma_tls::SockDeadline::arm(fd, left)
-  let t = comma_tls::secure_over_with_deadline(w, fd, o.host, intr, dl)?
-  let c = Conn::Secure(t)
-  if dl.disarm() {
-    conn_close(w, c)
-    return Err("tls handshake timed out")
-  }
-  match conn_write(w, c, request) {
-    Ok(_) => ()
-    Err(e) => {
-      conn_close(w, c)
-      return Err(e)
-    }
-  }
-  let reader = ResponseReader::new()
-  while !intr.fired() {
-    let data = conn_read(w, c)
-    let events = match if data.length() == 0 { reader.close() } else { reader.feed(data) } {
-      Ok(evs) => evs
-      Err(e) => {
-        conn_close(w, c)
-        return Err(e)
-      }
-    }
-    for e in events {
-      if !on_event(e) {
-        conn_close(w, c)
-        return Ok(())
-      }
-      match e {
-        ResponseEvent::End => {
-          conn_close(w, c)
-          return Ok(())
-        }
-        _ => ()
-      }
-    }
-    if data.length() == 0 {
-      break
-    }
-  }
-  conn_close(w, c)
-  if intr.fired() { Err("cancelled") } else { Ok(()) }
+  exchange_pinned_pooled(w, o, address, request, intr, connect_timeout_ms, on_event, pool=false)
 }
 
 // The platform TLS stack this build links (for diagnostics).

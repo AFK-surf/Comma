@@ -1,9 +1,68 @@
 [workspace]
-members = ["host_runtime", "host_main"]
-default-members = ["host_runtime", "host_main"]
+members = [
+  "host_runtime",
+  "host_main",
+  "connector_wire_probe",
+  "packages/base_codec",
+  "packages/station_fs_ops",
+  "packages/host_shim",
+  "packages/sqlite_ffi",
+  "packages/sql_db",
+  "packages/host_connects",
+  "packages/station_store",
+  "packages/station_sys",
+  "packages/agent_supervisor",
+  "packages/station_tasks_core",
+  "packages/station_cli",
+  "store_s2b_probe",
+]
+default-members = [
+  "host_runtime",
+  "host_main",
+  "packages/base_codec",
+  "packages/station_fs_ops",
+  "packages/host_shim",
+  "packages/sqlite_ffi",
+  "packages/sql_db",
+  "packages/host_connects",
+  "packages/station_store",
+  "packages/station_sys",
+  "packages/agent_supervisor",
+  "packages/station_tasks_core",
+  "packages/station_cli",
+]
+
+[native]
+allow_deps = ["crypto_accel", "comma_tls"]
 
 [workspace.dependencies]
 net = { std = true }
 http = { std = true }
 json = { std = true }
 fs = { std = true }
+ioerr = { std = true }
+os = { std = true }
+proc = { std = true }
+rand = { std = true }
+regex = { std = true }
+dial = { std = true }
+tls = { std = true }
+udp = { std = true }
+thread = { std = true }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.2", subdir = "packages/base64" }
+flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "flate-v0.1.17", subdir = "packages/flate" }
+zstd = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "zstd-v0.3.2", subdir = "packages/zstd" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.8", subdir = "packages/crypto" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto_accel-v0.1.17", subdir = "packages/crypto_accel" }
+websocket = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "websocket-v0.3.2", subdir = "packages/websocket" }
+base_codec = { path = "packages/base_codec" }
+station_fs_ops = { path = "packages/station_fs_ops" }
+host_shim = { path = "packages/host_shim" }
+sqlite_ffi = { path = "packages/sqlite_ffi" }
+sql_db = { path = "packages/sql_db" }
+station_store = { path = "packages/station_store" }
+station_sys = { path = "packages/station_sys" }
+agent_supervisor = { path = "packages/agent_supervisor" }
+station_tasks_core = { path = "packages/station_tasks_core" }
+station_cli = { path = "packages/station_cli" }
+comma_tls = { path = "../../../clients/pion/packages/comma_tls" }

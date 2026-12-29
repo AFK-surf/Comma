@@ -50,6 +50,24 @@ export const toolCommands: readonly ToolCommand[] = [
   },
 ];
 
+export const NEW_WIDGET_COMMAND_SKILL_ID = "new-widget";
+export const NEW_WIDGET_COMMAND_LABEL = "New widget";
+
+const newWidgetBubbleCommand: ToolCommand = {
+  skillId: NEW_WIDGET_COMMAND_SKILL_ID,
+  label: NEW_WIDGET_COMMAND_LABEL,
+  icon: <SquareGridCircleIcon className="size-4!" />,
+  describe: (messages) => messages.chat_command_new_widget(),
+};
+
 export function toolCommand(skillId: string) {
   return toolCommands.find((command) => command.skillId === skillId);
+}
+
+/** Command chip descriptor rendered inside user chat bubbles (includes `/new-widget`). */
+export function bubbleCommand(skillId: string): ToolCommand | undefined {
+  if (skillId.toLowerCase() === NEW_WIDGET_COMMAND_SKILL_ID) {
+    return newWidgetBubbleCommand;
+  }
+  return toolCommand(skillId);
 }

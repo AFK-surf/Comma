@@ -1,8 +1,9 @@
 defmodule SalixAgent.PlatformBalanceTest do
   @moduledoc """
-  The platform's DeepSeek balance reaches the low-balance alert's gauge: the
-  lowest balance of the platform's DeepSeek keys, per currency, read with each
-  key. Other providers' keys are not read.
+  The platform's model account balances reach the low-balance alert's gauge:
+  the lowest balance of the platform's DeepSeek, Moonshot/Kimi and OpenRouter
+  keys, per provider and currency, read with each key. Other providers' keys
+  are not read.
   """
   use SystemsClock.Case, async: false
 
@@ -139,6 +140,92 @@ defmodule SalixAgent.PlatformBalanceTest do
     assert %{{"deepseek", "cny"} => 0.0} == PlatformBalance.emit()
     assert_received {:balance, %{provider: "deepseek", kind: "cny"}, 0.0}
     refute_received {:balance, _, _}
+  end
+
+  test "publishes Moonshot balances in their platform's currency and OpenRouter's lower limit" do
+    platform = AccountPool.platform_tenant()
+
+    for {key, base_url, model} <- [
+          {"sk-kimi-cn-0123456789", "https://api.moonshot.cn/v1", "kimi-k2"},
+          {"sk-kimi-intl-0123456789", "https://api.moonshot.ai/v1", "kimi-k2"},
+          {"sk-or-v1-0123456789", "https://openrouter.ai/api/v1", "openai/gpt-6"}
+        ] do
+      {:ok, _} =
+        AccountPool.create(platform, %{
+          "credential_kind" => "provider_api_key",
+          "source" => "custom",
+          "api_key" => key,
+          "base_url" => base_url,
+          "protocol" => "chat_completions",
+          "models" => [model]
+        })
+    end
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      case {conn.host, conn.request_path} do
+        {"api.deepseek.com", "/user/balance"} ->
+          Req.Test.json(conn, %{
+            "balance_infos" => [%{"currency" => "CNY", "total_balance" => "5000.00"}]
+          })
+
+        {"api.moonshot.cn", "/v1/users/me/balance"} ->
+          Req.Test.json(conn, %{
+            "code" => 0,
+            "status" => true,
+            "data" => %{"available_balance" => 650.5, "cash_balance" => 650.5}
+          })
+
+        {"api.moonshot.ai", "/v1/users/me/balance"} ->
+          Req.Test.json(conn, %{
+            "code" => 0,
+            "status" => true,
+            "data" => %{"available_balance" => 320.0}
+          })
+
+        {"openrouter.ai", "/api/v1/credits"} ->
+          Req.Test.json(conn, %{"data" => %{"total_credits" => 500, "total_usage" => 380.25}})
+
+        {"openrouter.ai", "/api/v1/key"} ->
+          Req.Test.json(conn, %{"data" => %{"limit" => nil, "limit_remaining" => nil}})
+      end
+    end)
+
+    assert %{
+             {"deepseek", "cny"} => 5000.0,
+             {"kimi", "cny"} => 650.5,
+             {"kimi", "usd"} => 320.0,
+             {"openrouter", "usd"} => 119.75
+           } == PlatformBalance.emit()
+
+    assert_received {:balance, %{provider: "kimi", kind: "cny"}, 650.5}
+    assert_received {:balance, %{provider: "openrouter", kind: "usd"}, 119.75}
+  end
+
+  test "an OpenRouter key that cannot read the account publishes its own remaining limit" do
+    {:ok, _} =
+      AccountPool.create(AccountPool.platform_tenant(), %{
+        "credential_kind" => "provider_api_key",
+        "source" => "custom",
+        "api_key" => "sk-or-v1-limited-0123456789",
+        "base_url" => "https://openrouter.ai/api/v1",
+        "protocol" => "chat_completions",
+        "models" => ["openai/gpt-6"]
+      })
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      case {conn.host, conn.request_path} do
+        {"openrouter.ai", "/api/v1/credits"} ->
+          conn |> Plug.Conn.put_status(403) |> Req.Test.json(%{"error" => "forbidden"})
+
+        {"openrouter.ai", "/api/v1/key"} ->
+          Req.Test.json(conn, %{"data" => %{"limit" => 200, "limit_remaining" => 42.5}})
+
+        _ ->
+          conn |> Plug.Conn.put_status(500) |> Req.Test.json(%{})
+      end
+    end)
+
+    assert %{{"openrouter", "usd"} => 42.5} == PlatformBalance.emit()
   end
 
   test "a failed read publishes nothing, so the gauge keeps its last value" do

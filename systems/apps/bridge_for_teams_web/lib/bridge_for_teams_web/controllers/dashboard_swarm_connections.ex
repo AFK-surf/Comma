@@ -59,6 +59,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
   @app_name_limit 100
   @slack_create_app_base "https://api.slack.com/apps"
   @slack_fields ~w(app_name app_id client_id client_secret signing_secret inbound_agent_id inbound_tasks)
+  @slack_config_token_fields ~w(config_token app_name inbound_agent_id inbound_tasks)
   @member_scopes ~w(organization external)
   @grant_days [1, 7, 30]
 
@@ -1292,7 +1293,11 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
   def create_slack(org, user, project, role, params) do
     with :ok <- authorize_im(org, user, project, role, "integration.slack.created"),
          {:ok, scope} <- create_member_scope(params) do
-      attrs = params |> Map.take(@slack_fields) |> Map.put("member_scope", scope)
+      attrs =
+        params
+        |> Map.take(@slack_fields)
+        |> Map.put("member_scope", scope)
+        |> put_slack_initiator_email(params, user)
 
       case ProjectIMConnects.create_project_connect(
              org.id,
@@ -1304,6 +1309,37 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
         {:ok, _connect} ->
           {:ok,
            %{
+             "notice" =>
+               gettext("Slack connect created. Open the install URL to finish the OAuth install.")
+           }}
+
+        {:error, reason} ->
+          im_error(reason)
+      end
+    end
+  end
+
+  @doc "Create a Slack app and connect from a one-shot App Configuration Token."
+  def create_slack_from_config_token(org, user, project, role, params) do
+    with :ok <- authorize_im(org, user, project, role, "integration.slack.created"),
+         {:ok, scope} <- create_member_scope(params) do
+      attrs =
+        params
+        |> Map.take(@slack_config_token_fields)
+        |> Map.put("member_scope", scope)
+        |> put_slack_initiator_email(params, user)
+
+      case ProjectIMConnects.create_slack_connect_from_config_token(
+             org.id,
+             project.id,
+             attrs,
+             audit_opts(user)
+           ) do
+        {:ok, connect} ->
+          {:ok,
+           %{
+             "connect" => connect,
+             "oauth_url" => connect["oauth_url"],
              "notice" =>
                gettext("Slack connect created. Open the install URL to finish the OAuth install.")
            }}
@@ -1400,6 +1436,107 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
         {:ok, checks} -> {:ok, recorded(checks, user)}
         {:error, :connect_not_found} -> im_error(:connect_not_found)
         {:error, _reason} -> checks_failed(gettext("Could not run Slack calendar checks."))
+      end
+    end
+  end
+
+  @doc "Run one Slack connect's bot connectivity self-checks and record them for Health."
+  def run_slack_bot_checks(org, user, project, role, connect_id) do
+    with :ok <-
+           authorize_im(org, user, project, role, "integration.slack.bot_checks_run", %{
+             "operation" => "run_bot_checks",
+             "connect_id_configured" => present?(connect_id)
+           }) do
+      case RunChecks.run_slack_bot(org.id, project.id, connect_id: connect_id) do
+        {:ok, checks} -> {:ok, recorded(checks, user)}
+        {:error, :connect_not_found} -> im_error(:connect_not_found)
+        {:error, _reason} -> checks_failed(gettext("Could not run Slack bot checks."))
+      end
+    end
+  end
+
+  @doc "List non-archived public Slack channels visible to one connect (bounded)."
+  def list_slack_public_channels(org, user, project, role, connect_id) do
+    with :ok <-
+           authorize_im(org, user, project, role, "integration.slack.public_channels_listed", %{
+             "operation" => "list_public_channels",
+             "connect_id_configured" => present?(connect_id)
+           }) do
+      client = BridgeForTeams.Salix.Client.impl()
+
+      if function_exported?(client, :slack_public_channels, 1) do
+        case client.slack_public_channels(%{
+               "tenant_id" => org.salix_tenant_id,
+               "group_id" => project.salix_group_id,
+               "connect_id" => connect_id
+             }) do
+          {:ok, result} ->
+            {:ok, result}
+
+          {:error, :oauth_incomplete} ->
+            {:error, 422, "oauth_incomplete",
+             gettext("Complete the Slack OAuth install before listing public channels."), %{}}
+
+          {:error, {:slack_api_error, message}} ->
+            {:error, 502, "slack_api_error", message, %{}}
+
+          {:error, reason} when reason in [:unavailable, :timeout] ->
+            {:error, 503, "backend_unavailable",
+             gettext("Slack channel listing is temporarily unavailable. Retry shortly."), %{}}
+
+          {:error, reason} ->
+            im_error(reason)
+        end
+      else
+        {:error, 503, "backend_missing",
+         gettext("Slack channel listing is not available on this Salix runtime."), %{}}
+      end
+    end
+  end
+
+  @doc "Join up to 10 Slack public channels in one batch, optionally enabling group triage."
+  def join_slack_channels(org, user, project, role, connect_id, params) do
+    with :ok <-
+           authorize_im(org, user, project, role, "integration.slack.channels_joined", %{
+             "operation" => "join_channels",
+             "connect_id_configured" => present?(connect_id)
+           }) do
+      client = BridgeForTeams.Salix.Client.impl()
+
+      if function_exported?(client, :slack_join_channels, 1) do
+        case client.slack_join_channels(%{
+               "tenant_id" => org.salix_tenant_id,
+               "group_id" => project.salix_group_id,
+               "connect_id" => connect_id,
+               "channel_ids" => params["channel_ids"],
+               "enable_triage" => params["enable_triage"] == true,
+               "updated_by" => user.email || to_string(user.id)
+             }) do
+          {:ok, result} ->
+            {:ok, result}
+
+          {:error, :too_many_channels} ->
+            {:error, 422, "too_many_channels",
+             gettext("Select at most 10 Slack channels per batch."), %{}}
+
+          {:error, :invalid_channel_ids} ->
+            {:error, 422, "invalid_channel_ids",
+             gettext("Provide between 1 and 10 valid Slack channel IDs."), %{}}
+
+          {:error, :oauth_incomplete} ->
+            {:error, 422, "oauth_incomplete",
+             gettext("Complete the Slack OAuth install before joining channels."), %{}}
+
+          {:error, reason} when reason in [:unavailable, :timeout] ->
+            {:error, 503, "backend_unavailable",
+             gettext("Slack channel join is temporarily unavailable. Retry shortly."), %{}}
+
+          {:error, reason} ->
+            im_error(reason)
+        end
+      else
+        {:error, 503, "backend_missing",
+         gettext("Slack channel join is not available on this Salix runtime."), %{}}
       end
     end
   end
@@ -1835,6 +1972,55 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
          "This Feishu app is already connected to another Agent Swarm. Current limitation: one Feishu app can serve one Agent Swarm; delete the existing connect or use a different app."
        ), %{}}
 
+  defp im_error(:invalid_configuration_token),
+    do:
+      {:error, 422, "invalid_configuration_token",
+       gettext(
+         "The Slack configuration token is invalid or expired. Generate a new token and retry."
+       ), %{}}
+
+  defp im_error(:configuration_access_denied),
+    do:
+      {:error, 403, "configuration_access_denied",
+       gettext("This Slack account cannot create an app in that workspace."), %{}}
+
+  defp im_error(:invalid_manifest),
+    do:
+      {:error, 422, "invalid_manifest",
+       gettext("Slack rejected the generated app manifest. Retry or use manual setup."), %{}}
+
+  defp im_error({:rate_limited, seconds}),
+    do:
+      {:error, 429, "rate_limited",
+       gettext("Slack rate-limited app creation. Retry in %{seconds} seconds.",
+         seconds: seconds
+       ), %{"retry_after" => seconds}}
+
+  defp im_error({:slack_app_created_connect_failed, app_id}),
+    do:
+      {:error, 502, "slack_app_created_connect_failed",
+       gettext(
+         "Slack app %{app_id} was created, but connecting it failed. Open that app in Slack and finish setup manually instead of retrying.",
+         app_id: app_id
+       ), %{"app_id" => app_id}}
+
+  defp im_error(:slack_create_timeout),
+    do:
+      {:error, 504, "slack_create_timeout",
+       gettext(
+         "Slack did not respond in time while creating the app. Check api.slack.com/apps before retrying so you do not create a duplicate app."
+       ), %{}}
+
+  defp im_error(:slack_unavailable),
+    do:
+      {:error, 502, "slack_unavailable", gettext("Slack did not respond in time. Retry shortly."),
+       %{}}
+
+  defp im_error(:slack_provision_failed),
+    do:
+      {:error, 500, "slack_provision_failed",
+       gettext("Could not provision Slack app. Retry shortly or use manual setup."), %{}}
+
   defp im_error(:unavailable),
     do: {:error, 503, "runtime_unavailable", gettext("Salix is unavailable. Retry shortly."), %{}}
 
@@ -1973,4 +2159,22 @@ defmodule BridgeForTeamsWeb.DashboardSwarmConnections do
   end
 
   defp text(_value), do: nil
+
+  defp put_slack_initiator_email(attrs, params, user) do
+    initiator_email =
+      case params["initiator_email"] do
+        email when is_binary(email) and email != "" ->
+          case String.trim(email) do
+            "" -> user.email
+            trimmed -> trimmed
+          end
+
+        _other ->
+          user.email
+      end
+
+    if is_binary(initiator_email) and String.trim(initiator_email) != "",
+      do: Map.put(attrs, "initiator_email", String.trim(initiator_email)),
+      else: attrs
+  end
 end

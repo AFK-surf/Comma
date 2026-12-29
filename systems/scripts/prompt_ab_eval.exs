@@ -7,6 +7,8 @@
 #   mix run --no-start scripts/prompt_ab_eval.exs --mode l2 --out /tmp/base/l2.jsonl \
 #       --base-url http://10.77.0.1:8180/v1 --model deepseek-flash --runs 3 --arm base \
 #       [--judge-base-url URL] [--judge-model MODEL] [--judge-api-key-env VAR]
+#   Which answers become a ui.create view: add
+#       --fixtures apps/salix_agent/test/fixtures/prompt_ab/generative_ui_cases.json
 #   mix run --no-start scripts/prompt_ab_eval.exs --mode daily_brief --out /tmp/base/brief.jsonl \
 #       --base-url http://10.77.0.1:8180/v1 --model deepseek-flash --runs 2 --arm base
 
@@ -18,7 +20,7 @@ defmodule PromptAbEval.OfflineIMProvider do
 
     connects =
       if ctx[:triage_investigation] || ctx["triage_investigation"] ||
-           Process.get(:prompt_ab_triage, false) do
+           Process.get(:prompt_ab_triage, false) || Process.get(:prompt_ab_slack, false) do
         base ++ [%{"connect_id" => "imc_test", "provider" => "slack", "status" => "connected"}]
       else
         base
@@ -268,6 +270,8 @@ defmodule PromptAbEval do
         tool_call_details: [],
         help_calls: 0,
         visible_outputs: [],
+        valid_ui_refs: [],
+        delivered_ui_refs: [],
         triage_decision: nil,
         triage_errors: 0,
         plain_nudges: 0,
@@ -484,7 +488,8 @@ defmodule PromptAbEval do
 
   defp dispatch_inner("im.provider_apis_list", params, state) do
     state = record_call(state, "im.provider_apis_list", params)
-    provider = String.trim(to_string(params["provider"] || "internal"))
+    connect = Enum.find(state.im_connects, &(&1["connect_id"] == params["connect_id"]))
+    provider = String.trim(to_string(params["provider"] || connect["provider"] || "internal"))
     apis = Map.get(state.provider_apis, provider, [])
     {%{"provider" => provider, "apis" => apis}, state}
   end
@@ -492,6 +497,8 @@ defmodule PromptAbEval do
   defp dispatch_inner("im_api.internal.send_message", params, state) do
     text = extract_message_text(params["content"])
     state = record_call(state, "im_api.internal.send_message", params)
+    refs = for %{"type" => "dynamic_ui", "ui_ref" => ref} <- List.wrap(params["content"]), do: ref
+    state = %{state | delivered_ui_refs: state.delivered_ui_refs ++ refs}
 
     state =
       if text != "",
@@ -499,6 +506,36 @@ defmodule PromptAbEval do
         else: state
 
     {%{"ok" => true, "message_id" => "msg_#{length(state.tool_calls)}"}, state}
+  end
+
+  # The production check of the arguments; only the storage write is stubbed.
+  defp dispatch_inner("ui.create", params, state) do
+    state = record_call(state, "ui.create", params)
+
+    case SalixAgent.Tools.DynamicUI.validate(params, declarative_only: state.role == "router") do
+      {:ok, _payload} ->
+        ref = "ui_#{length(state.tool_calls)}"
+        summary = params["summary"]
+
+        block = %{
+          "type" => "dynamic_ui",
+          "version" => 4,
+          "ui_ref" => ref,
+          "summary" => summary,
+          "text" => summary
+        }
+
+        {%{"ui_ref" => ref, "content" => block},
+         %{state | valid_ui_refs: state.valid_ui_refs ++ [ref]}}
+
+      {:error, field, reason, suggestion} ->
+        {%{
+           "error" => "invalid_dynamic_ui",
+           "field" => field,
+           "reason" => reason,
+           "suggestion" => suggestion
+         }, state}
+    end
   end
 
   defp dispatch_inner("im_api.internal.triage.complete", params, state) do
@@ -542,6 +579,19 @@ defmodule PromptAbEval do
 
         {%{"accepted" => true, "delivery_status" => "pending"}, state}
     end
+  end
+
+  defp dispatch_inner("im_api.slack.reply_message" = tool, params, state) do
+    text = to_string(params["text"] || "")
+    state = record_call(state, tool, params)
+
+    state =
+      if text != "" or is_map(params["view"]),
+        do: %{state | visible_outputs: state.visible_outputs ++ [text]},
+        else: state
+
+    stub = %{"ok" => true, "ts" => "1700000001.000100"}
+    {resolve_stub_response((state.kase["tool_stubs"] || %{})[tool] || stub, params), state}
   end
 
   defp dispatch_inner(tool, params, state) do
@@ -643,6 +693,15 @@ defmodule PromptAbEval do
             "pass" => tool in state.tool_calls
           }
         end
+
+    # A rejected view, or one built and never sent, leaves the user without it.
+    checks =
+      if spec["delivers_view"] do
+        delivered = Enum.any?(state.delivered_ui_refs, &(&1 in state.valid_ui_refs))
+        checks ++ [%{"check" => "delivers_view", "pass" => delivered}]
+      else
+        checks
+      end
 
     checks =
       case spec["any_of_tools"] do
@@ -1289,6 +1348,7 @@ defmodule PromptAbEval do
 
     prev_im = Application.get_env(:salix_agent, :im_provider_mod)
     Process.put(:prompt_ab_triage, triage?)
+    Process.put(:prompt_ab_slack, v["slack_connect"] == true)
     Application.put_env(:salix_agent, :im_provider_mod, PromptAbEval.OfflineIMProvider)
 
     disclosure =
@@ -1305,6 +1365,7 @@ defmodule PromptAbEval do
         end)
       after
         Process.delete(:prompt_ab_triage)
+        Process.delete(:prompt_ab_slack)
 
         if is_nil(prev_im),
           do: Application.delete_env(:salix_agent, :im_provider_mod),
@@ -1419,7 +1480,7 @@ defmodule PromptAbEval do
     triage? = v["triage"] == true and (v["role"] || "router") == "worker"
 
     connects =
-      if triage? do
+      if triage? or v["slack_connect"] == true do
         [
           %{"connect_id" => "imc_internal", "provider" => "internal", "status" => "connected"},
           %{"connect_id" => "imc_test", "provider" => "slack", "status" => "connected"}

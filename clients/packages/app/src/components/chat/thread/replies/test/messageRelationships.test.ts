@@ -468,3 +468,240 @@ describe("message thread layout", () => {
     });
   });
 });
+
+const routerSpacingMsg = (id: string, target?: string, root?: string): ChatMessage => ({
+  messageId: id,
+  actorId: "ag-router",
+  actorRole: "router",
+  role: "assistant",
+  text: id,
+  replyToMessageId: target,
+  threadRootMessageId: root,
+  attachments: [],
+  refs: [],
+  delivery: "sent",
+  source: "server",
+});
+
+describe("message spacing classification (messageGapKind)", () => {
+  it("keeps coupled messages tight and widens gaps between unrelated groups", () => {
+    const u1: ChatMessage = {
+      ...message("u1", "user", undefined, undefined),
+      role: "user",
+      actorRole: undefined,
+      actorId: undefined,
+      threadRootMessageId: undefined,
+    };
+    const a1 = routerSpacingMsg("a1", "u1", "u1");
+    const a2 = routerSpacingMsg("a2", "u1", "u1");
+    const a3 = routerSpacingMsg("a3");
+    const a4 = routerSpacingMsg("a4", "u1", "u1");
+    const a5 = routerSpacingMsg("a5");
+
+    const { gaps } = messageRelationships(
+      [u1, a1, a2, a3, a4, a5],
+      new Set(),
+      "router"
+    );
+
+    expect(gaps.get("u1")).toBeUndefined();
+    expect(gaps.get("a1")).toBe("related");
+    expect(gaps.get("a2")).toBe("consecutive");
+    expect(gaps.get("a3")).toBe("unrelated");
+    expect(gaps.get("a4")).toBe("unrelated");
+    expect(gaps.get("a5")).toBe("unrelated");
+
+    const afterDelete = messageRelationships([u1, a1, a2, a4], new Set(), "router");
+    expect(afterDelete.gaps.get("a4")).toBe("consecutive");
+  });
+
+  it("handles peer workers in one thread, consecutive user messages, and explicit breaks", () => {
+    const u1: ChatMessage = {
+      ...message("u1", "user"),
+      role: "user",
+      actorRole: undefined,
+      actorId: undefined,
+      createdBy: "usr_a",
+      threadRootMessageId: undefined,
+    };
+    const u2: ChatMessage = {
+      ...u1,
+      messageId: "u2",
+    };
+    const u3OtherUser: ChatMessage = {
+      ...u1,
+      messageId: "u3",
+      createdBy: "usr_b",
+    };
+    const w1 = message("w1", "worker-a", "u1", "u1");
+    const w2 = message("w2", "worker-b", "u1", "u1");
+    const w3 = message("w3", "worker-b", "u1", "u1");
+
+    const { gaps } = messageRelationships(
+      [u1, u2, u3OtherUser, w1, w2, w3],
+      new Set(["w3"]),
+      "worker"
+    );
+
+    expect(gaps.get("u2")).toBe("consecutive");
+    expect(gaps.get("u3")).toBe("unrelated");
+    expect(gaps.get("w1")).toBe("unrelated");
+    expect(gaps.get("w2")).toBe("related");
+    expect(gaps.get("w3")).toBe("unrelated");
+  });
+});
+
+describe("P1 regressions: unthreaded multi-bubble, streaming draft parity, collab/pending replies, history boundary", () => {
+  it("keeps unthreaded Task/Worker consecutive multi-bubble replies tight (6px) while separating proactive notices (20px)", () => {
+    const u1: ChatMessage = {
+      ...message("u1", "user", undefined, undefined),
+      role: "user",
+      actorRole: undefined,
+      actorId: undefined,
+      createdBy: "u-1",
+    };
+    const w1: ChatMessage = {
+      ...routerSpacingMsg("w1"),
+      actorRole: "worker",
+      actorId: "ag-worker-1",
+    };
+    const w2: ChatMessage = {
+      ...routerSpacingMsg("w2"),
+      actorRole: "worker",
+      actorId: "ag-worker-1",
+    };
+    const notice: ChatMessage = {
+      ...routerSpacingMsg("n1"),
+      actorRole: "worker",
+      actorId: "ag-worker-1",
+      proactiveReceiptEligible: "code",
+    };
+    const w3: ChatMessage = {
+      ...routerSpacingMsg("w3"),
+      actorRole: "worker",
+      actorId: "ag-worker-1",
+    };
+
+    const { gaps } = messageRelationships([u1, w1, w2, notice, w3]);
+    expect(gaps.get("w1")).toBe("related");
+    expect(gaps.get("w2")).toBe("consecutive");
+    expect(gaps.get("n1")).toBe("unrelated");
+    expect(gaps.get("w3")).toBe("unrelated");
+
+    // Standalone proactive notice directly after user prompt is unrelated, not a direct reply.
+    const { gaps: proactiveAfterUser } = messageRelationships([u1, notice]);
+    expect(proactiveAfterUser.get("n1")).toBe("unrelated");
+  });
+
+  it("keeps streaming draft and committed message gaps identical (zero vertical jump)", () => {
+    const u1: ChatMessage = {
+      ...message("u1", "user", undefined, undefined),
+      role: "user",
+      actorRole: undefined,
+      actorId: undefined,
+      createdBy: "u-1",
+    };
+    const a1 = routerSpacingMsg("a1", "u1", "u1");
+    const streamingDraft: ChatMessage = {
+      ...routerSpacingMsg("draft-1", "u1", "u1"),
+      status: "streaming",
+    };
+    const committedA2 = routerSpacingMsg("a2", "u1", "u1");
+
+    const whileStreaming = messageRelationships(
+      [u1, a1, streamingDraft],
+      new Set(),
+      "router"
+    );
+    const afterCommit = messageRelationships(
+      [u1, a1, committedA2],
+      new Set(),
+      "router"
+    );
+    expect(whileStreaming.gaps.get("draft-1")).toBe("consecutive");
+    expect(afterCommit.gaps.get("a2")).toBe("consecutive");
+
+    // Unthreaded Task streaming draft (no replyTo/threadRoot) matches committed unthreaded bubble.
+    const w1: ChatMessage = {
+      ...routerSpacingMsg("w1"),
+      actorRole: "worker",
+      actorId: "ag-worker-1",
+    };
+    const unthreadedDraft: ChatMessage = {
+      ...routerSpacingMsg("draft-2"),
+      actorRole: "worker",
+      actorId: "ag-worker-1",
+      status: "streaming",
+    };
+    const committedW2: ChatMessage = {
+      ...routerSpacingMsg("w2"),
+      actorRole: "worker",
+      actorId: "ag-worker-1",
+    };
+    const taskStreaming = messageRelationships(
+      [u1, w1, unthreadedDraft],
+      new Set(),
+      "worker"
+    );
+    const taskCommitted = messageRelationships(
+      [u1, w1, committedW2],
+      new Set(),
+      "worker"
+    );
+    expect(taskStreaming.gaps.get("draft-2")).toBe("consecutive");
+    expect(taskCommitted.gaps.get("w2")).toBe("consecutive");
+  });
+
+  it("preserves coupling for collaborative replyTo without threadRoot and pending optimistic replies", () => {
+    const u1: ChatMessage = {
+      ...message("u1", "user", undefined, undefined),
+      role: "user",
+      actorRole: undefined,
+      actorId: undefined,
+      createdBy: "u-1",
+    };
+    const w1: ChatMessage = {
+      ...routerSpacingMsg("w1", "u1", undefined),
+      actorRole: "worker",
+      actorId: "ag-worker-1",
+    };
+    const w2: ChatMessage = {
+      ...routerSpacingMsg("w2", "u1", undefined),
+      actorRole: "worker",
+      actorId: "ag-worker-1",
+    };
+    const pendingUser: ChatMessage = {
+      ...u1,
+      messageId: "pending-1",
+      source: "pending",
+      replyToMessageId: "w2",
+    };
+    const { gaps } = messageRelationships(
+      [u1, w1, w2, pendingUser],
+      new Set(),
+      "worker",
+      {
+        alwaysPreviewAssistantReplies: true,
+      }
+    );
+    expect(gaps.get("w1")).toBe("related");
+    expect(gaps.get("w2")).toBe("consecutive");
+    // Assistant -> user is always a new turn boundary (unrelated) even when replying.
+    expect(gaps.get("pending-1")).toBe("unrelated");
+  });
+
+  it("treats historyBoundaryMessageId in breaks as unrelated even for consecutive same-user messages", () => {
+    const u1: ChatMessage = {
+      ...message("u1", "user", undefined, undefined),
+      role: "user",
+      actorRole: undefined,
+      actorId: undefined,
+      createdBy: "u-1",
+    };
+    const u2: ChatMessage = { ...u1, messageId: "u2" };
+    const withoutBoundary = messageRelationships([u1, u2]);
+    const withBoundary = messageRelationships([u1, u2], new Set(["u2"]));
+    expect(withoutBoundary.gaps.get("u2")).toBe("consecutive");
+    expect(withBoundary.gaps.get("u2")).toBe("unrelated");
+  });
+});

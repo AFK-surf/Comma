@@ -348,7 +348,7 @@ fn MentionMenu::open(self : MentionMenu, box : (Double, Double, Double, Double),
       }
     }
     comma_ui::hover_cards_wait(self.anchor, cm, wx, wy)
-    cm.open_under(box)
+    cm.open_under(fn() { box })
   })
 }
 

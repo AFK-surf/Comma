@@ -1,0 +1,321 @@
+// End-to-end bridge & state image performance & regression tests (Layers 1 & 2):
+// - Optimistic outgoing image display from frame 0 + 0-RTT seeded transition to SalixMessage
+// - 48-image session deadlock fix (image #49 loads even when 48 prior media entries are cached)
+// - Per-key fine-grained AppModel::media_of signal isolation (updating 1 of 48 images wakes 1 subscriber, not 48)
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+test "image perf L1: outgoing image renders optimistically at 0ms and transitions to landed message with 0 LoadMedia" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let mut hold_net = false
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      if hold_net {
+        app.host.cmd(c)
+        let _ = app.signals.apply(app.host.core)
+      } else {
+        app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+
+  // Hold network responses from here so upload & send stay genuinely in flight.
+  hold_net = true
+  let img_bytes = "PNG-FAKE-PAYLOAD-BYTES-24".to_bytes()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(
+    comma_app_state::MoreCmd::Attach("t-trip", [("paste-1", "shot.png", img_bytes)], true),
+  )))
+  debug_assert(app.host.find("POST", attach_route).is_some(), "upload started")
+
+  // Hit Send while upload is STILL in flight -> QueueSend creates ChatRow::Outgoing + held_attachments.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::QueueSend("t-trip", "look at this", [("shot.png", "paste-1")])))
+  b.sync()
+
+  // Layer 1 optimistic display: outgoing message's image is ALREADY in chat_files AND MediaHere in model!
+  let files_now = signals::untracked(fn() { b.model.more.chat_files.get() })
+  let mut found_optimistic = false
+  for f in files_now {
+    if f.name == "shot.png" && comma_app_state::chat_file_previews_as_image(f) {
+      let key = comma_app_state::picture_key(f)
+      match signals::untracked(fn() { b.model.media_of(key) }) {
+        Some(comma_app_state::MediaState::MediaHere(bs, mime)) => {
+          debug_assert(bs.length() == img_bytes.length() && mime == "image/png", "optimistic bytes & mime match")
+          found_optimistic = true
+        }
+        _ => ()
+      }
+    }
+  }
+  debug_assert(found_optimistic, "outgoing image must render optimistically before upload finishes")
+
+  // Upload completes -> Core media cache is seeded; 0 media mint requests needed when message lands.
+  debug_assert(app.host.respond("POST", attach_route, 201, "{\"path\":\"/uploads/shot.png\",\"name\":\"shot.png\",\"size\":25}"), "upload answered")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let src = comma_protocol::FileSource::GroupFile("g_demo", "", "/uploads/shot.png")
+  debug_assert(app.host.core.media(src) is comma_core::MediaRead::MediaReady(_), "Core media cache seeded on upload")
+  debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/files/media") is None, "0 media mint requests")
+}
+
+test "image perf L2: 48 cached media entries do NOT deadlock loading image #49" {
+  let (r, _home) = attach_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  // Fill wire.media to its 48-entry cap (e.g., avatars / prior conversation images).
+  for i in 0..<48 {
+    let k = "avatar:u" + i.to_string()
+    r.b.wire.media_said(k, comma_app_state::MediaState::MediaHere(Bytes::new(16), "image/png"))
+  }
+  debug_assert(r.b.wire.media.length() == 48, "wire.media is at 48-entry cap")
+
+  // Now simulate a message in the active conversation referencing image #49.
+  let f49 = comma_app_state::ChatFile::{
+    message: "msg_49",
+    index: -1,
+    name: "new_photo.png",
+    mime: "image/png",
+    kind: "image",
+    path: "/uploads/new_photo.png",
+    size: 1024L,
+    local: false,
+    hosted: false,
+  }
+  r.b.wire.files.push(f49)
+  let before_cmds = r.cmds.length()
+  r.b.wire_reads()
+  let k49 = comma_app_state::picture_key(f49)
+  debug_assert(r.b.wire.media_now(k49).is_some(), "image #49 must be requested even when 48 entries cached")
+  debug_assert(r.cmds.length() > before_cmds, "LoadMedia dispatched for image #49")
+}
+
+test "image perf L2: per-key AppModel::media_of isolates reactive subscribers (1 of 48 wakes, 47 untouched)" {
+  let (r, _home) = attach_run()
+  let m = r.b.model
+  let runs : Array[Int] = []
+  let memos : Array[signals::Computed[Int]] = []
+  for i in 0..<48 {
+    runs.push(0)
+    let idx = i
+    let key = "file:/uploads/pic_" + idx.to_string() + ".png"
+    let mm = signals::computed(fn(_prev : Option[Int]) -> Int {
+      runs[idx] = runs[idx] + 1
+      match m.media_of(key) {
+        Some(comma_app_state::MediaState::MediaHere(bs, _)) => bs.length()
+        _ => 0
+      }
+    })
+    let _ = mm.get()
+    memos.push(mm)
+  }
+  // Seed all 48 images.
+  for i in 0..<48 {
+    let key = "file:/uploads/pic_" + i.to_string() + ".png"
+    r.b.fed(comma_app_state::MoreFeed::Media(key, comma_app_state::MediaState::MediaHere(Bytes::new(1024), "image/png")))
+  }
+  for mm in memos {
+    let _ = mm.get()
+  }
+  let before = runs.copy()
+
+  // Update ONLY image #23 with new bytes -> ONLY subscriber #23 may recompute!
+  r.b.fed(comma_app_state::MoreFeed::Media("file:/uploads/pic_23.png", comma_app_state::MediaState::MediaHere(Bytes::new(2048), "image/png")))
+  for mm in memos {
+    let _ = mm.get()
+  }
+  let mut woke = 0
+  for i in 0..<48 {
+    if runs[i] != before[i] {
+      woke = woke + 1
+    }
+  }
+  debug_assert(woke == 1, "expected exactly 1 subscriber woken, got " + woke.to_string())
+  debug_assert(runs[23] == before[23] + 1, "subscriber #23 received the update")
+}
+
+test "image perf P0-1: >48 MB LRU eviction in active conversation does NOT trigger infinite re-download loop" {
+  let (r, _home) = attach_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  // 7 large 8 MB images = 56 MB > 48 MB cache budget.
+  for i in 0..<7 {
+    let f = comma_app_state::ChatFile::{
+      message: "msg_big_" + i.to_string(),
+      index: -1,
+      name: "big_" + i.to_string() + ".png",
+      mime: "image/png",
+      kind: "image",
+      path: "/uploads/big_" + i.to_string() + ".png",
+      size: 8_000_000L,
+      local: false,
+      hosted: false,
+    }
+    r.b.wire.files.push(f)
+  }
+  r.b.wire_reads()
+  let first_pass_cmds = r.cmds.length()
+  // Simulate all 7 images landing in wire.media -> image #0 is evicted by the 48 MB byte budget.
+  for i in 0..<7 {
+    let k = "file:/uploads/big_" + i.to_string() + ".png"
+    r.b.wire.media_said(k, comma_app_state::MediaState::MediaHere(Bytes::new(8_000_000), "image/png"))
+  }
+  debug_assert(r.b.wire.media_now("file:/uploads/big_0.png") is None, "image #0 evicted by 48 MB budget")
+  // Subsequent wire_reads() passes must NOT re-request the evicted image #0.
+  r.b.wire_reads()
+  r.b.wire_reads()
+  debug_assert(r.cmds.length() == first_pass_cmds, "0 re-download commands after LRU byte eviction")
+}
+
+test "image perf P0-2: outgoing_pictures with explicit unknown workspace_id never pollutes active workspace" {
+  let (r, _home) = attach_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  let before = r.cmds.length()
+  r.b.seed_uploaded_image("ws_other_nonexistent", "/uploads/secret.png", "secret.png", Bytes::new(64), mime="image/png", upload_key="up_other")
+  debug_assert(r.cmds.length() == before, "must NOT fall back to active workspace group when explicit workspace_id not found")
+}
+
+test "image perf P0-3: clear_media empties media_cells and media_peek / empty key never allocate cells" {
+  let (r, _home) = attach_run()
+  let m = r.b.model
+  debug_assert(m.media_of("") is None, "empty key returns None")
+  debug_assert(m.media_peek("file:/uploads/never_asked.png") is None, "media_peek returns None")
+  debug_assert(m.more.media_cells.length() == 0, "media_peek and empty key allocate 0 cells")
+  let _ = m.media_of("file:/uploads/a.png")
+  r.b.fed(comma_app_state::MoreFeed::Media("file:/uploads/a.png", comma_app_state::MediaState::MediaHere(Bytes::new(16), "image/png")))
+  debug_assert(m.more.media_cells.length() == 1, "cell created on reactive read")
+  m.more.clear_media()
+  debug_assert(m.more.media_cells.length() == 0, "clear_media drops all keys on SignOut/forget")
+}
+
+test "image perf P1-1: path-uploaded image with no in-memory bytes feeds MediaAsked (never None/failed)" {
+  let (r, _home) = attach_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  let f = comma_app_state::ChatFile::{
+    message: "out_gif",
+    index: -1,
+    name: "anim.gif",
+    mime: "image/gif",
+    kind: "image",
+    path: "upload:up_gif_1",
+    size: 0L,
+    local: false,
+    hosted: false,
+  }
+  r.b.wire.files.push(f)
+  r.b.wire_reads()
+  debug_assert(
+    r.b.model.media_peek("file:upload:up_gif_1") == Some(comma_app_state::MediaState::MediaAsked),
+    "path-uploaded image without bytes shows MediaAsked (uploading), never None/failed",
+  )
+}
+
+test "image perf R2 P0-1: MoreCmd::LoadMedia on thumb:... key dispatches LoadThumbnail" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let mut saw_thumb = false
+  let mut saw_whole = false
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::LoadThumbnail(_)) => saw_thumb = true
+        comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::LoadMedia(_)) => saw_whole = true
+        _ => ()
+      }
+      app.dispatch(c)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  let f = comma_app_state::ChatFile::{
+    message: "msg_st",
+    index: 0,
+    name: "snap.png",
+    mime: "image/png",
+    kind: "image",
+    path: "/uploads/1234567890123456789012-snap.png",
+    size: 1024L,
+    local: false,
+    hosted: true,
+  }
+  let tk = comma_app_state::picture_key(f)
+  debug_assert(comma_app_state::is_thumbnail(tk), "hosted image uses thumb: key")
+  let src = comma_protocol::FileSource::GroupFile("g_demo", "", f.path)
+  saw_thumb = false
+  saw_whole = false
+  b.read_media(tk, src)
+  debug_assert(saw_thumb && !saw_whole, "thumb: key must dispatch LoadThumbnail, never LoadMedia")
+}
+
+test "image perf R2 P1-2 & P1-3: switching conversations in same workspace resets media_auto_asked and newest-first budget prioritizes latest image" {
+  let (r, _home) = attach_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  r.b.act(comma_app_state::AppAction::SelectTask(Some("t-trip")))
+  r.b.wire.media_auto_asked.set("file:/uploads/1234567890123456789012-old.png", true)
+  let scope_a = r.b.wire.media_auto_for
+  // Switch to Home (different conversation in the SAME workspace/group) -> media_auto_asked must reset!
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.wire_reads()
+  debug_assert(r.b.wire.media_auto_for != scope_a, "media_auto_for must track group+conv, not just group")
+  debug_assert(!r.b.wire.media_auto_asked.contains("file:/uploads/1234567890123456789012-old.png"), "media_auto_asked cleared on same-workspace conv switch")
+
+  // Newest-first 36 MB budget: 6 older cached 6 MB images (= 36 MB) must NOT starve a new image at the bottom.
+  for i in 0..<6 {
+    let k = "file:/uploads/123456789012345678901" + i.to_string() + "-old.png"
+    r.b.wire.files.push(comma_app_state::ChatFile::{
+      message: "old_" + i.to_string(),
+      index: -1,
+      name: "old.png",
+      mime: "image/png",
+      kind: "image",
+      path: "/uploads/123456789012345678901" + i.to_string() + "-old.png",
+      size: 6_000_000L,
+      local: false,
+      hosted: false,
+    })
+    r.b.wire.media_said(k, comma_app_state::MediaState::MediaHere(Bytes::new(6_000_000), "image/png"))
+  }
+  let newest_path = "/uploads/9999999999999999999999-newest.png"
+  r.b.wire.files.push(comma_app_state::ChatFile::{
+    message: "newest_msg",
+    index: -1,
+    name: "newest.png",
+    mime: "image/png",
+    kind: "image",
+    path: newest_path,
+    size: 1024L,
+    local: false,
+    hosted: false,
+  })
+  r.b.wire_reads()
+  debug_assert(
+    r.b.wire.media_now("file:" + newest_path).is_some(),
+    "newest image at bottom must be prefetched before older 36 MB images exhaust auto_bytes",
+  )
+}

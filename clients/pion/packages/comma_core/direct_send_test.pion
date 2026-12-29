@@ -140,3 +140,65 @@ test "direct send: a station Task's send the station refuses fails with its word
   h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
   debug_assert(h.core.direct_send_status("qa-s2").0 == 1, "taken: \{h.core.direct_send_status("qa-s2").0}")
 }
+
+test "E1 S-6: Core::direct_send_made_nothing truth table" {
+  // 1. Unknown key -> false.
+  let h0 = nt_home([nt_msg("a1", 1, "agent", "History")])
+  debug_assert(!h0.core.direct_send_made_nothing("k-unknown"), "unknown key must be false")
+
+  // 2. Signed out -> refused at once (signed_out) -> true.
+  h0.cmd(CoreCmd::SignOut)
+  h0.cmd(CoreCmd::SendDirect("home", "hi", "k-signed-out", ""))
+  debug_assert(h0.core.direct_send_status("k-signed-out") == (2, "signed_out"), "signed_out status")
+  debug_assert(h0.core.direct_send_made_nothing("k-signed-out"), "signed_out made nothing")
+
+  // 3. Home unresolved -> refused at once (refused) -> true.
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  h.cmd(CoreCmd::SendDirect("t-nowhere", "hi", "k-unres", ""))
+  debug_assert(h.core.direct_send_status("k-unres") == (2, "refused"), "unresolved status")
+  debug_assert(h.core.direct_send_made_nothing("k-unres"), "unresolved made nothing")
+
+  // 4. Empty words -> refused at once (refused) -> true.
+  h.cmd(CoreCmd::SendDirect("r_1", "   ", "k-empty", ""))
+  debug_assert(h.core.direct_send_status("k-empty") == (2, "refused"), "empty words status")
+  debug_assert(h.core.direct_send_made_nothing("k-empty"), "empty words made nothing")
+
+  // 5. Unavailable conversation (404 / 403) -> refused at once -> true.
+  let hu = fu_host()
+  let _ = cu_open_cold_refused(hu, "c_404", 404, "")
+  hu.cmd(CoreCmd::SendDirect("c_404", "after404", "k-unavail", ""))
+  debug_assert(hu.core.direct_send_status("k-unavail") == (2, "not_found"), "unavailable conv refused not_found")
+  debug_assert(hu.core.direct_send_made_nothing("k-unavail"), "unavailable conv made nothing -> true")
+
+  // 6. In-flight -> false; taken -> false; failed row (503) -> false.
+  let path = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  h.cmd(CoreCmd::SendDirect("r_1", "going", "k-going", ""))
+  debug_assert(h.core.direct_send_status("k-going") == (0, ""), "going status")
+  debug_assert(!h.core.direct_send_made_nothing("k-going"), "going must be false")
+  let crid = rw_crid(h, path)
+  let u2 = nt_msg("u2", 2, "user", "going", more=",\"client_request_id\":\"" + crid + "\"")
+  debug_assert(h.respond("POST", path, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"u2\",\"messages\":[" + u2 + "]}"), "taken")
+  debug_assert(h.core.direct_send_status("k-going").0 == 1, "taken status")
+  debug_assert(!h.core.direct_send_made_nothing("k-going"), "taken must be false")
+
+  h.cmd(CoreCmd::SendDirect("r_1", "will-fail", "k-rowfail", ""))
+  debug_assert(h.respond("POST", path, 503, "{\"error\":{\"code\":\"unavailable\"}}"), "503 row fail")
+  debug_assert(h.core.direct_send_status("k-rowfail").0 == 2, "row failed status")
+  debug_assert(!h.core.direct_send_made_nothing("k-rowfail"), "failed row must be false")
+
+  // 7. Busy (64 in-flight) -> refused at once (busy) -> true.
+  let hb = nt_home([nt_msg("a1", 1, "agent", "History")])
+  for i in 0..<64 {
+    hb.cmd(CoreCmd::SendDirect("r_1", "q\{i}", "kb-\{i}", ""))
+  }
+  hb.cmd(CoreCmd::SendDirect("r_1", "overflow", "k-busy", ""))
+  debug_assert(hb.core.direct_send_status("k-busy") == (2, "busy"), "busy status")
+  debug_assert(hb.core.direct_send_made_nothing("k-busy"), "busy made nothing -> true")
+
+  // 8. In-flight send (has crid) ended by SignOut (d.crid != "" && d.ended == "signed_out") -> false.
+  let hs = nt_home([nt_msg("a1", 1, "agent", "History")])
+  hs.cmd(CoreCmd::SendDirect("r_1", "mid-flight", "k-mid-signout", ""))
+  hs.cmd(CoreCmd::SignOut)
+  debug_assert(hs.core.direct_send_status("k-mid-signout") == (2, "signed_out"), "mid-flight signout status")
+  debug_assert(!hs.core.direct_send_made_nothing("k-mid-signout"), "mid-flight send that made a row must be false even with ended=signed_out")
+}

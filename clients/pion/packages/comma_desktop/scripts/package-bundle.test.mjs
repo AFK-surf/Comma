@@ -1,16 +1,36 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { extractInstalled, tarEntries, zipFiles } from "./delta.mjs";
-import { gunzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
 const checkScript = join(scriptsDir, "check-package-bundle.sh");
 const packageScript = join(scriptsDir, "package.sh");
+
+// (each entry of a .zip or .tar.gz as Python reads it: its name, mode, whether it is a link, and its text)
+function archiveEntries(path) {
+  const read = `
+import json, stat, sys, tarfile, zipfile
+p, out = sys.argv[1], []
+if p.endswith(".zip"):
+    with zipfile.ZipFile(p) as z:
+        for i in z.infolist():
+            if not i.is_dir():
+                m = i.external_attr >> 16
+                out.append(dict(name=i.filename, mode=m, link=stat.S_ISLNK(m), text=z.read(i).decode()))
+else:
+    with tarfile.open(p) as t:
+        for i in t:
+            if not i.isdir():
+                out.append(dict(name=i.name, mode=i.mode, link=i.issym(), text=i.linkname if i.issym() else t.extractfile(i).read().decode()))
+print(json.dumps(out))`;
+  const r = spawnSync("python3", ["-c", read, path], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
 
 function makeWav({ channels = 2, rate = 48000, bits = 16, samples = 16 } = {}) {
   const bytesPerSample = bits / 8;
@@ -124,15 +144,25 @@ function makeLinuxBundle(root, { full = false, includeNotch = false } = {}) {
   return pkg;
 }
 
-function makeWindowsBundle(root, { full = false, omitCuaCompanion = false, exe = "Comma.exe" } = {}) {
+function makeWindowsBundle(
+  root,
+  { full = false, omitCuaCompanion = false, exe = "Comma.exe", channel = "staging", omitQccDriver = false, omitStationPion = false } = {}
+) {
   const pkg = join(root, "Comma-windows-x86_64");
   const res = join(pkg, "resources");
   writeFile(join(pkg, exe), "MZ");
   writeCommonResources(res);
+  if (channel !== "staging") {
+    writeFile(join(res, "build.json"), `{"version":"0.1.1","versionCode":1,"channel":"${channel}","feedBase":""}\n`);
+  }
   if (full) {
     writeFile(join(res, "mesh/target/release/comma-station.exe"), "MZ");
     writeFile(join(res, "node/node.exe"), "MZ");
     writeFile(join(res, "station/main.js"), "export {};\n");
+    if (channel === "staging") {
+      if (!omitQccDriver) writeFile(join(res, "station/comma-qcc-driver.exe"), "MZ");
+      if (!omitStationPion) writeFile(join(res, "station/comma-station-pion.exe"), "MZ");
+    }
     writeFile(join(res, "native/win32/x64/synch.exe"), "MZ");
     writeFile(join(res, "native/win32/x64/cua-driver.exe"), "MZ");
     if (!omitCuaCompanion) {
@@ -146,12 +176,13 @@ function makeWindowsBundle(root, { full = false, omitCuaCompanion = false, exe =
 
 // (an inheriting build laid out as the Electron app was, `layout: "electron"`; or with this package's own layout, or
 // both, as a packing that went wrong would leave it)
-function makeInheritingWindowsBundle(root, { layout = "electron" } = {}) {
+function makeInheritingWindowsBundle(root, { layout = "electron", channel = "staging", omitQccDriver = false, omitStationPion = false } = {}) {
   const pkg = join(root, "Comma-windows-x86_64");
   const res = join(pkg, "resources");
-  writeFile(join(pkg, "comma-staging.exe"), "MZ");
+  writeFile(join(pkg, channel === "prod" ? "comma.exe" : "comma-staging.exe"), "MZ");
+  writeFile(join(pkg, "invar-updater.exe"), "MZ");
   writeCommonResources(res);
-  writeFile(join(res, "build.json"), '{"version":"0.1.1","versionCode":1,"channel":"staging","feedBase":"","identity":"inherit"}\n');
+  writeFile(join(res, "build.json"), `{"version":"0.1.1","versionCode":1,"channel":"${channel}","feedBase":"","identity":"inherit"}\n`);
   writeFile(join(res, "native/win32/x64/synch.exe"), "MZ");
   if (layout === "electron" || layout === "both") {
     const st = join(res, "native/station");
@@ -160,6 +191,10 @@ function makeInheritingWindowsBundle(root, { layout = "electron" } = {}) {
     writeFile(join(st, "node/node.exe"), "MZ");
     writeFile(join(st, "station/comma-runner.exe"), "MZ");
     writeFile(join(st, "station/comma-desktop-screen.exe"), "MZ");
+    if (channel === "staging") {
+      if (!omitQccDriver) writeFile(join(st, "station/comma-qcc-driver.exe"), "MZ");
+      if (!omitStationPion) writeFile(join(st, "station/comma-station-pion.exe"), "MZ");
+    }
     writeFile(join(st, "station/main.js"), "export {};\n");
     writeFile(join(st, "station/mesh.node"), "\x7fELF");
     writeFile(join(st, "station/read/worker.js"), "export {};\n");
@@ -195,6 +230,9 @@ test("check-package-bundle: an inheriting Windows build has each program at the 
       assert.notEqual(r.status, 0, f);
       assert.ok(r.stderr.includes(`resources/native/station/${f} (the Electron app's path)`), r.stderr);
     }
+    const noHelper = makeInheritingWindowsBundle(join(root, "miss-helper"));
+    rmSync(join(noHelper, "invar-updater.exe"));
+    assert.match(runCheck([noHelper, "--arch", "x64"]).stderr, /update helper missing/);
     const noSkills = makeInheritingWindowsBundle(join(root, "miss-skills"));
     rmSync(join(noSkills, "resources/native/station/station/skills"), { recursive: true });
     assert.notEqual(runCheck([noSkills, "--arch", "x64", "--staging-full"]).status, 0);
@@ -298,6 +336,44 @@ test("check-package-bundle: Linux and Windows --staging-full enforce bundled sta
     assert.match(winMissingCuaRes.stderr, /cua-driver-uia\.exe/);
     assert.match(winMissingCuaRes.stderr, /cua-cursor-theme\.exe/);
     assert.match(winMissingCuaRes.stderr, /comma\.brand\.cua-theme/);
+
+    // Staging full requires both comma-qcc-driver.exe and comma-station-pion.exe (own and inherit), exact single copy.
+    const winMissQcc = makeWindowsBundle(join(root, "win-miss-qcc"), { full: true, omitQccDriver: true });
+    assert.match(runCheck([winMissQcc, "--arch", "x64", "--staging-full"]).stderr, /comma-qcc-driver\.exe/);
+    const winMissPion = makeWindowsBundle(join(root, "win-miss-pion"), { full: true, omitStationPion: true });
+    assert.match(runCheck([winMissPion, "--arch", "x64", "--staging-full"]).stderr, /comma-station-pion\.exe/);
+    const inheritMissQcc = makeInheritingWindowsBundle(join(root, "win-inherit-miss-qcc"), { omitQccDriver: true });
+    assert.match(runCheck([inheritMissQcc, "--arch", "x64", "--staging-full"]).stderr, /comma-qcc-driver\.exe/);
+    const inheritMissPion = makeInheritingWindowsBundle(join(root, "win-inherit-miss-pion"), { omitStationPion: true });
+    assert.match(runCheck([inheritMissPion, "--arch", "x64", "--staging-full"]).stderr, /comma-station-pion\.exe/);
+
+    // Staging duplicate under node/native/windows/ must be rejected in both own and inherit layouts.
+    const winDupOwn = makeWindowsBundle(join(root, "win-dup-own"), { full: true });
+    writeFile(join(winDupOwn, "resources/node/native/windows/comma-qcc-driver.exe"), "MZ");
+    assert.match(runCheck([winDupOwn, "--arch", "x64", "--staging-full"]).stderr, /must contain exactly one comma-qcc-driver\.exe/);
+    const winDupInherit = makeInheritingWindowsBundle(join(root, "win-dup-inherit"));
+    writeFile(join(winDupInherit, "resources/native/station/node/native/windows/COMMA-QCC-DRIVER.EXE"), "MZ");
+    assert.match(runCheck([winDupInherit, "--arch", "x64", "--staging-full"]).stderr, /must contain exactly one comma-qcc-driver\.exe/);
+
+    // Prod builds pass without staging-only binaries and fail if either leaks anywhere in tree (including node/native/windows/).
+    const prodOwn = makeWindowsBundle(join(root, "win-prod-own"), { full: true, channel: "prod", exe: "Comma.exe" });
+    assert.equal(runCheck([prodOwn, "--arch", "x64", "--staging-full"]).status, 0);
+    writeFile(join(prodOwn, "resources/node/native/windows/comma-qcc-driver.exe"), "MZ");
+    assert.match(runCheck([prodOwn, "--arch", "x64", "--staging-full"]).stderr, /prod Windows build must not ship.*comma-qcc-driver\.exe/);
+    rmSync(join(prodOwn, "resources/node/native/windows/comma-qcc-driver.exe"));
+    writeFile(join(prodOwn, "resources/bin/tools/COMMA-QCC-DRIVER.EXE"), "MZ");
+    assert.match(runCheck([prodOwn, "--arch", "x64", "--staging-full"]).stderr, /prod Windows build must not ship.*comma-qcc-driver\.exe/);
+    rmSync(join(prodOwn, "resources/bin/tools/COMMA-QCC-DRIVER.EXE"));
+    writeFile(join(prodOwn, "resources/bin/tools/CoMmA-Station-pion.exe"), "MZ");
+    assert.match(runCheck([prodOwn, "--arch", "x64"]).stderr, /prod Windows build must not ship.*comma-station-pion\.exe/);
+
+    const prodInherit = makeInheritingWindowsBundle(join(root, "win-prod-inherit"), { channel: "prod" });
+    assert.equal(runCheck([prodInherit, "--arch", "x64", "--staging-full"]).status, 0);
+    writeFile(join(prodInherit, "resources/native/station/node/native/windows/COMMA-QCC-DRIVER.EXE"), "MZ");
+    assert.match(runCheck([prodInherit, "--arch", "x64", "--staging-full"]).stderr, /prod Windows build must not ship.*comma-qcc-driver\.exe/);
+    rmSync(join(prodInherit, "resources/native/station/node/native/windows/COMMA-QCC-DRIVER.EXE"));
+    writeFile(join(prodInherit, "resources/native/station/station/comma-station-pion.exe"), "MZ");
+    assert.match(runCheck([prodInherit, "--arch", "x64", "--staging-full"]).stderr, /prod Windows build must not ship.*comma-station-pion\.exe/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -558,6 +634,26 @@ function plistJson(path) {
   return JSON.parse(spawnSync("plutil", ["-convert", "json", "-o", "-", path], { encoding: "utf8" }).stdout);
 }
 
+test("package.sh packs no malformed update key, whichever of the two it is", () => {
+  if (process.platform !== "linux" && process.platform !== "darwin") return;
+  const key = Buffer.alloc(32, 7).toString("base64");
+  const root = mkdtempSync(join(tmpdir(), "comma-pkg-keys-"));
+  const out = join(root, "out");
+  const pack = (active, next) => spawnSync("bash", [packageScript, out, "--prebuilt", join(out, "no-such-program")], { encoding: "utf8", env: { ...process.env, COMMA_CHANNEL: "", COMMA_IDENTITY: "", COMMA_UPDATE_PUBLIC_KEY: active, COMMA_UPDATE_NEXT_PUBLIC_KEY: next } });
+  try {
+    for (const [active, next, name] of [["AA==", "", "COMMA_UPDATE_PUBLIC_KEY"], ["AA==", key, "COMMA_UPDATE_PUBLIC_KEY"], [key, "AA==", "COMMA_UPDATE_NEXT_PUBLIC_KEY"], [key, `${key}\n`, "COMMA_UPDATE_NEXT_PUBLIC_KEY"]]) {
+      const r = pack(active, next);
+      assert.equal(r.status, 1, r.stderr);
+      assert.match(r.stderr, new RegExp(`${name} is no Ed25519 public key`));
+    }
+    assert.ok(!existsSync(out), "nothing made");
+    assert.match(pack("", key).stderr, /COMMA_UPDATE_NEXT_PUBLIC_KEY without COMMA_UPDATE_PUBLIC_KEY/);
+    assert.doesNotMatch(pack(key, key).stderr, /public key/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("package.sh --identity: build.json's identity is the program's, an inheriting build makes no installer, both ask in the Electron app's words", () => {
   const root = mkdtempSync(join(tmpdir(), "comma-pkg-identity-"));
   try {
@@ -688,18 +784,132 @@ test("archives keep package contents and modes across build paths, times and fil
     };
     const zip = pack(1, ".zip");
     assert.deepEqual(readFileSync(zip), readFileSync(pack(2, ".zip")));
-    assert.equal(extractInstalled("mac-arm64", zip).old.toString(), "ab{}");
-    assert.equal(extractInstalled("win-x64", zip).old.toString(), "ab{}");
-    const files = zipFiles(readFileSync(zip));
-    assert.ok(files.find((f) => f.name.endsWith("/a")).mode & 0o111);
-    assert.equal(files.find((f) => f.name.endsWith("/link")).mode & 0o170000, 0o120000);
+    const contents = (path) => archiveEntries(path).map((e) => [e.name.slice(e.name.indexOf("/") + 1), e.link, e.text]).sort();
+    const wanted = [["a", false, "a"], ["b", false, "b"], ["link", true, "a"], ["manifest.json", false, "{}"]];
+    assert.deepEqual(contents(zip), wanted);
+    assert.ok(archiveEntries(zip).find((f) => f.name.endsWith("/a")).mode & 0o111);
     const tar = pack(3, ".tar.gz");
     assert.deepEqual(readFileSync(tar), readFileSync(pack(4, ".tar.gz")));
-    assert.equal(extractInstalled("linux-x64", tar).old.toString(), "aba{}");
+    assert.deepEqual(contents(tar), wanted);
     const native = pack(5, ".tar.gz", true);
     assert.deepEqual(readFileSync(native), readFileSync(pack(6, ".tar.gz", true)));
-    const manifest = tarEntries(gunzipSync(readFileSync(native))).find((e) => e.name === "manifest.json");
-    assert.deepEqual(JSON.parse(manifest.data), { key: "abc" });
+    const manifest = archiveEntries(native).find((e) => e.name === "manifest.json");
+    assert.deepEqual(JSON.parse(manifest.text), { key: "abc" });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("archives --mtime is deterministic per build and distinct across builds", () => {
+  const root = mkdtempSync(join(tmpdir(), "comma-archives-mtime-"));
+  const script = join(scriptsDir, "../../../../../systems/station/scripts/package-archive.py");
+  const readFirstLocalDosTimeDate = (buf) => {
+    assert.equal(buf.readUInt32LE(0), 0x04034b50, "zip local file header signature");
+    return { modTime: buf.readUInt16LE(10), modDate: buf.readUInt16LE(12) };
+  };
+  try {
+    const pack = (run, ext, mtime) => {
+      const app = join(root, String(run), "Comma Staging.app");
+      const out = join(root, `${run}${ext}`);
+      for (const name of run % 2 ? ["Contents/Info.plist", "Contents/MacOS/app"] : ["Contents/MacOS/app", "Contents/Info.plist"]) {
+        const path = join(app, name);
+        writeFile(path, name, { exec: name.endsWith("/app") });
+        utimesSync(path, run + 1000, (run + 1) * 100000000);
+      }
+      const args = [script, app, out, ...(mtime === undefined ? [] : ["--mtime", String(mtime)])];
+      const result = spawnSync("python3", args, { encoding: "utf8" });
+      return { result, out };
+    };
+
+    const mtime1152 = 1577836800 + 1152 * 2;
+    const mtime1153 = 1577836800 + 1153 * 2;
+
+    // Reproducible across build paths, filesystem mtimes, and file order for the same --mtime.
+    const z1 = pack(1, ".zip", mtime1152);
+    const z2 = pack(2, ".zip", mtime1152);
+    assert.equal(z1.result.status, 0, z1.result.stderr);
+    assert.equal(z2.result.status, 0, z2.result.stderr);
+    assert.deepEqual(readFileSync(z1.out), readFileSync(z2.out));
+
+    const t1 = pack(3, ".tar.gz", mtime1152);
+    const t2 = pack(4, ".tar.gz", mtime1152);
+    assert.equal(t1.result.status, 0, t1.result.stderr);
+    assert.equal(t2.result.status, 0, t2.result.stderr);
+    assert.deepEqual(readFileSync(t1.out), readFileSync(t2.out));
+
+    // Distinct build codes produce distinct DOS timestamps (never DOS epoch 1980-01-01 = date 0x0021, time 0x0000).
+    const zNext = pack(5, ".zip", mtime1153);
+    assert.equal(zNext.result.status, 0, zNext.result.stderr);
+    const d1152 = readFirstLocalDosTimeDate(readFileSync(z1.out));
+    const d1153 = readFirstLocalDosTimeDate(readFileSync(zNext.out));
+    assert.notDeepEqual(d1152, { modTime: 0, modDate: 0x0021 });
+    assert.notDeepEqual(d1152, d1153);
+
+    if (process.platform === "darwin") {
+      const u1 = join(root, "u1152");
+      const u2 = join(root, "u1153");
+      mkdirSync(u1, { recursive: true });
+      mkdirSync(u2, { recursive: true });
+      assert.equal(spawnSync("ditto", ["-x", "-k", z1.out, u1], { encoding: "utf8" }).status, 0);
+      assert.equal(spawnSync("ditto", ["-x", "-k", zNext.out, u2], { encoding: "utf8" }).status, 0);
+      const st1 = statSync(join(u1, "Comma Staging.app"));
+      const st2 = statSync(join(u2, "Comma Staging.app"));
+      assert.equal(Math.round((st2.mtimeMs - st1.mtimeMs) / 1000), 2);
+    }
+
+    // Invalid / out-of-range --mtime values fail fast.
+    for (const [ext, bad] of [
+      [".zip", "-1"],
+      [".zip", "not-a-number"],
+      [".zip", "0"],
+      [".zip", "5000000000"],
+      [".tar.gz", "5000000000"],
+    ]) {
+      const r = pack(10, ext, bad);
+      assert.notEqual(r.result.status, 0, `expected failure for ${ext} --mtime ${bad}`);
+    }
+
+    // package.sh macOS archive step must pass --mtime "$archive_mtime" derived from code.
+    const pkgSh = readFileSync(packageScript, "utf8");
+    assert.match(pkgSh, /archive_mtime=\$\(\(1577836800 \+ code \* 2\)\)/);
+    assert.match(pkgSh, /python3 "\$archive" "\$app" "\$zip" --mtime "\$archive_mtime"/);
+    assert.match(pkgSh, /python3 "\$archive" "\$app" "\$tgz" --mtime "\$archive_mtime"/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("unified-win-archive.py: what Velopack puts in current\\, its own programs left out, and nothing without the update helper", () => {
+  const root = mkdtempSync(join(tmpdir(), "comma-unified-win-"));
+  try {
+    const pack = (name, files) => {
+      const path = join(root, name);
+      const r = spawnSync("python3", ["-c", "import json,sys,zipfile\nz=zipfile.ZipFile(sys.argv[1],'w')\nfor n,t in json.loads(sys.argv[2]).items(): z.writestr(n,t)\nz.close()", path, JSON.stringify(files)]);
+      assert.equal(r.status, 0, String(r.stderr));
+      return path;
+    };
+    const app = {
+      "surf.comma.desktop.staging.nuspec": "nuspec",
+      "lib/app/comma-staging.exe": "program",
+      "lib/app/comma-staging_ExecutionStub.exe": "stub",
+      "lib/app/Squirrel.exe": "velopack",
+      "lib/app/sq.version": "version",
+      "lib/app/invar-updater.exe": "helper",
+      "lib/app/resources/build.json": "{}",
+    };
+    const out = join(root, "Comma-Staging-109-x64-win.zip");
+    const make = (nupkg) => spawnSync("python3", [join(scriptsDir, "unified-win-archive.py"), nupkg, "comma-staging.exe", out], { encoding: "utf8" });
+    const r = make(pack("full.nupkg", app));
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(
+      Object.fromEntries(archiveEntries(out).map((e) => [e.name, e.text])),
+      { "comma-staging.exe": "program", "invar-updater.exe": "helper", "resources/build.json": "{}", "sq.version": "version" },
+    );
+    const { "lib/app/invar-updater.exe": _, ...without } = app;
+    const refused = make(pack("without.nupkg", without));
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /no invar-updater\.exe/);
+    assert.notEqual(make(pack("unsafe.nupkg", { ...app, "lib/app/../../x": "x" })).status, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

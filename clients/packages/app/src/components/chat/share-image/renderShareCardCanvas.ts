@@ -49,16 +49,24 @@ const PALETTE = {
  * Grid. 440pt page, 40pt margins, four 78pt columns on 16pt gutters. Every
  * left edge on the page sits on a column start.
  */
-const PAGE_WIDTH = 440;
-const MARGIN = 40;
-const CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2; // 360
-const COLUMN = 78;
-const GUTTER = 16;
+export const SHARE_PAGE_WIDTH = 440;
+export const SHARE_MARGIN = 40;
+export const SHARE_CONTENT_WIDTH = SHARE_PAGE_WIDTH - SHARE_MARGIN * 2; // 360
+export const SHARE_COLUMN = 78;
+export const SHARE_GUTTER = 16;
+const PAGE_WIDTH = SHARE_PAGE_WIDTH;
+const MARGIN = SHARE_MARGIN;
+const CONTENT_WIDTH = SHARE_CONTENT_WIDTH;
+const COLUMN = SHARE_COLUMN;
+const GUTTER = SHARE_GUTTER;
 const MIN_PAGE_HEIGHT = 560;
 
-const SANS_STACK =
+export const SHARE_SANS_STACK =
   '"Inter Variable", "Inter", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif';
-const MONO_STACK = '"Geist Mono", "SF Mono", "JetBrains Mono", Menlo, monospace';
+export const SHARE_MONO_STACK =
+  '"Geist Mono", "SF Mono", "JetBrains Mono", Menlo, monospace';
+const SANS_STACK = SHARE_SANS_STACK;
+const MONO_STACK = SHARE_MONO_STACK;
 
 /**
  * Resolves the active client sans-serif font stack from the root element so
@@ -390,7 +398,7 @@ function layoutStyledParagraphs(
   return allLines;
 }
 
-function wrapPlainText(
+export function wrapSharePlainText(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxWidth: number,
@@ -423,7 +431,7 @@ function wrapPlainText(
   return lines.slice(0, maxLines);
 }
 
-function drawTrackedText(
+export function drawShareTrackedText(
   ctx: CanvasRenderingContext2D,
   text: string,
   x: number,
@@ -446,24 +454,28 @@ function drawTrackedText(
   ctx.textAlign = previousAlign;
 }
 
-function drawLockup(
+let cachedLockupPath: Path2D | null = null;
+
+export function drawShareLockup(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
-  height: number
+  height: number,
+  color: string = PALETTE.ink
 ) {
   if (typeof Path2D === "undefined") return;
+  if (!cachedLockupPath) cachedLockupPath = new Path2D(COMMA_LOCKUP.path);
   const scale = height / COMMA_LOCKUP.height;
   ctx.save();
   ctx.translate(x, y);
   ctx.scale(scale, scale);
-  ctx.fillStyle = PALETTE.ink;
+  ctx.fillStyle = color;
   // oxlint-disable-next-line unicorn/no-array-fill-with-reference-type -- CanvasRenderingContext2D.fill(Path2D), not Array.prototype.fill
-  ctx.fill(new Path2D(COMMA_LOCKUP.path));
+  ctx.fill(cachedLockupPath);
   ctx.restore();
 }
 
-function roundedRectPath(
+export function shareRoundedRectPath(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
@@ -485,7 +497,7 @@ function roundedRectPath(
  * transform; hinted small sizes round each advance first and space letters
  * unevenly once scaled ("Andro id").
  */
-function useUnhintedText(ctx: CanvasRenderingContext2D) {
+export function useShareUnhintedText(ctx: CanvasRenderingContext2D) {
   if ("textRendering" in ctx) ctx.textRendering = "geometricPrecision";
   ctx.fontKerning = "normal";
 }
@@ -507,18 +519,27 @@ function chooseBodyType(slice: ShareCardSlice): BodyType {
 }
 
 /** Baseline of the date and folio line, from the top of the page. */
-const HEADER_BASELINE = MARGIN + 8;
-const QR_SIDE = 68;
-const QR_PLATE_PAD = 8;
+export const SHARE_HEADER_BASELINE = MARGIN + 8;
+export const SHARE_QR_SIDE = 68;
+export const SHARE_QR_PLATE_PAD = 8;
 const QR_GAP = 8;
 /** Free space between the body's fade and the footer: no rule, the fade parts them. */
-const FOOTER_GAP = 17;
-const PLATE_WIDTH = QR_PLATE_PAD * 2 + QR_SIDE * 2 + QR_GAP;
-const PLATE_HEIGHT = QR_PLATE_PAD * 2 + QR_SIDE;
+export const SHARE_FOOTER_GAP = 17;
+export const SHARE_PLATE_WIDTH = SHARE_QR_PLATE_PAD * 2 + SHARE_QR_SIDE * 2 + QR_GAP;
+export const SHARE_PLATE_HEIGHT = SHARE_QR_PLATE_PAD * 2 + SHARE_QR_SIDE;
 
-const PLATE_RIGHT = MARGIN + CONTENT_WIDTH;
-const PLATE_X = PLATE_RIGHT - PLATE_WIDTH;
-const FOOTER_CHROME = FOOTER_GAP + PLATE_HEIGHT + MARGIN;
+export const SHARE_PLATE_RIGHT = MARGIN + CONTENT_WIDTH;
+export const SHARE_PLATE_X = SHARE_PLATE_RIGHT - SHARE_PLATE_WIDTH;
+export const SHARE_FOOTER_CHROME = SHARE_FOOTER_GAP + SHARE_PLATE_HEIGHT + MARGIN;
+
+const HEADER_BASELINE = SHARE_HEADER_BASELINE;
+const QR_SIDE = SHARE_QR_SIDE;
+const QR_PLATE_PAD = SHARE_QR_PLATE_PAD;
+const FOOTER_GAP = SHARE_FOOTER_GAP;
+const PLATE_HEIGHT = SHARE_PLATE_HEIGHT;
+const PLATE_RIGHT = SHARE_PLATE_RIGHT;
+const PLATE_X = SHARE_PLATE_X;
+const FOOTER_CHROME = SHARE_FOOTER_CHROME;
 
 /**
  * Vertical gradient of `rgb` from alpha `from` at `top` to `to` at `bottom`
@@ -577,7 +598,7 @@ export function renderShareCardToCanvas(
   const bodyFont = `450 ${type.fontSize}px ${sansStack}`;
 
   // Measure the body before sizing the canvas.
-  useUnhintedText(ctx);
+  useShareUnhintedText(ctx);
   ctx.font = bodyFont;
   const lines = layoutStyledParagraphs(
     ctx,
@@ -610,7 +631,7 @@ export function renderShareCardToCanvas(
 
   ctx.save();
   ctx.scale(scale, scale);
-  useUnhintedText(ctx);
+  useShareUnhintedText(ctx);
   ctx.textAlign = "left";
 
   // Paper.
@@ -625,7 +646,7 @@ export function renderShareCardToCanvas(
   ctx.fillText("comma.surf", MARGIN, headerBaseline);
   ctx.fillStyle = PALETTE.meta;
   ctx.font = `500 9.5px ${MONO_STACK}`;
-  drawTrackedText(
+  drawShareTrackedText(
     ctx,
     options.dateLabel,
     MARGIN + CONTENT_WIDTH,
@@ -701,7 +722,7 @@ export function renderShareCardToCanvas(
   if (title) {
     ctx.fillStyle = PALETTE.ink;
     ctx.font = `500 12px ${sansStack}`;
-    const titleLines = wrapPlainText(ctx, title, brandWidth, 2);
+    const titleLines = wrapSharePlainText(ctx, title, brandWidth, 2);
     let titleBaseline = footerTop + 12;
     for (const titleLine of titleLines) {
       ctx.fillText(titleLine, MARGIN, titleBaseline);
@@ -710,10 +731,10 @@ export function renderShareCardToCanvas(
   }
 
   const lockupHeight = 16;
-  drawLockup(ctx, MARGIN, qr.ios.y + QR_SIDE - lockupHeight, lockupHeight);
+  drawShareLockup(ctx, MARGIN, qr.ios.y + QR_SIDE - lockupHeight, lockupHeight);
 
   // Store codes share one raised plate.
-  roundedRectPath(ctx, PLATE_X, footerTop, PLATE_RIGHT - PLATE_X, PLATE_HEIGHT, 6);
+  shareRoundedRectPath(ctx, PLATE_X, footerTop, PLATE_RIGHT - PLATE_X, PLATE_HEIGHT, 6);
   ctx.fillStyle = PALETTE.plate;
   // oxlint-disable-next-line unicorn/no-array-callback-reference -- CanvasRenderingContext2D.fill(), not Array.prototype.fill
   ctx.fill();

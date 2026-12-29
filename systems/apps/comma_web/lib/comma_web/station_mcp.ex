@@ -99,6 +99,7 @@ defmodule CommaWeb.StationMcp do
   @core_priority ~w(
     im_api.internal.send_message
     im_api.internal.read_conversation
+    im_api.internal.update_conversation
     im_api.internal.task.create
     im_api.internal.task.update
     im_api.internal.task.list
@@ -111,6 +112,7 @@ defmodule CommaWeb.StationMcp do
     im_api.telegram.send_message
     ui.create
     oauth.request_authorization
+    mcp.list
     im.provider_apis_list
     im.connects_list
     fs.read_file
@@ -121,6 +123,7 @@ defmodule CommaWeb.StationMcp do
     web.read_pages
     web.http_request
     knowledge.search
+    memory.search
     knowledge.record
     knowledge.resolve
     loop.quiet
@@ -852,15 +855,26 @@ defmodule CommaWeb.StationMcp do
   defp core_tools(catalog) do
     by_name = Map.new(catalog, &{&1["name"], &1})
     priority = Enum.flat_map(@core_priority, &List.wrap(by_name[&1]))
-    chosen = MapSet.new(priority, & &1["name"])
+    chosen_priority = MapSet.new(priority, & &1["name"])
 
-    listed =
+    visible_entries =
       Enum.filter(catalog, fn entry ->
-        not MapSet.member?(chosen, entry["name"]) and
+        not MapSet.member?(chosen_priority, entry["name"]) and
           entry["prompt_visibility"] in [nil, "manual", "summary"]
       end)
 
-    Enum.take(priority ++ listed, @max_core_tools)
+    visible_by_name = Map.new(visible_entries, &{&1["name"], &1})
+
+    standard_im_read =
+      Enum.flat_map(
+        SalixAgent.ToolDisclosure.standard_im_read_summary_tools(),
+        &List.wrap(visible_by_name[&1])
+      )
+
+    chosen_standard_im = MapSet.new(standard_im_read, & &1["name"])
+    rest = Enum.reject(visible_entries, &MapSet.member?(chosen_standard_im, &1["name"]))
+
+    Enum.take(priority ++ standard_im_read ++ rest, @max_core_tools)
   end
 
   defp mcp_tool(entry) do
@@ -949,7 +963,7 @@ defmodule CommaWeb.StationMcp do
       %{
         "name" => "cft_tool_help",
         "description" =>
-          "The full description and exact JSON input schema of allowed CFT tools, by canonical name (for example im_api.slack.reply_message).",
+          "The full description and exact JSON input schema of allowed CFT tools, by canonical name (for example im_api.slack.pin_message).",
         "inputSchema" => %{
           "type" => "object",
           "properties" => %{
@@ -1050,7 +1064,7 @@ defmodule CommaWeb.StationMcp do
           %{
             "name" => entry["name"],
             "mcp_name" => to_mcp_name(entry["name"]),
-            "summary" => entry["summary"] || first_line(description(entry))
+            "summary" => first_line(entry["summary"] || description(entry))
           }
         end)
     }

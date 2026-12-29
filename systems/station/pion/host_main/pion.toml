@@ -4,15 +4,23 @@ version = "0.1.0"
 
 [dependencies]
 host_runtime = { path = "../host_runtime" }
+host_connects = { path = "../packages/host_connects" }
+station_cli = { path = "../packages/station_cli" }
 net = { workspace = true }
 fs = { workspace = true }
+os = { workspace = true }
 
 [link.linux]
-c_sources = ["native/control.c", "native/host_probe.c"]
+c_sources = ["native/control.c", "native/host_probe.c", "../packages/host_shim/native/station_host.c", "../packages/host_shim/native/host_shell_test_stub.c"]
 
 [link.macos]
-c_sources = ["native/control.c", "native/host_probe.c"]
+c_sources = ["native/control.c", "native/host_probe.c", "../packages/host_shim/native/station_host.c", "../packages/host_shim/native/host_shell_test_stub.c"]
 
 [link.windows]
-c_sources = ["native/control.c", "native/host_probe.c"]
-libs = ["ws2_32", "kernel32", "advapi32"]
+c_sources = [
+  "native/control.c",
+  "native/host_probe.c",
+  "../packages/host_shim/native/station_host.c",
+  "../packages/host_shim/native/host_shell_test_stub.c",
+]
+libs = ["ws2_32", "kernel32", "advapi32", "shell32"]

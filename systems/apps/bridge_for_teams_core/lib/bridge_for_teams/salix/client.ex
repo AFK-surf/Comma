@@ -224,6 +224,12 @@ defmodule BridgeForTeams.Salix.Client do
               group_id :: String.t(),
               attrs()
             ) :: result()
+  @callback create_slack_connect_from_config_token(
+              tenant_id :: String.t(),
+              group_id :: String.t(),
+              attrs()
+            ) :: result()
+  @optional_callbacks create_slack_connect_from_config_token: 3
   @callback update_slack_im_connect(
               tenant_id :: String.t(),
               group_id :: String.t(),
@@ -375,7 +381,13 @@ defmodule BridgeForTeams.Salix.Client do
   # projection. This does not contact Google or create MeetingPlans.
   @callback meeting_calendar_status(params :: attrs()) :: result()
   @callback meeting_preparation(params :: attrs()) :: result()
-  @optional_callbacks meeting_preparation: 1
+  @callback slack_bot_health(params :: attrs()) :: result()
+  @callback slack_public_channels(params :: attrs()) :: result()
+  @callback slack_join_channels(params :: attrs()) :: result()
+  @optional_callbacks meeting_preparation: 1,
+                      slack_bot_health: 1,
+                      slack_public_channels: 1,
+                      slack_join_channels: 1
   @callback disable_im_connect(
               tenant_id :: String.t(),
               group_id :: String.t(),
@@ -1015,6 +1027,9 @@ defmodule BridgeForTeams.Salix.Client do
               {:ok, map()} | {:error, term()}
   @callback end_loop(agent_id :: String.t(), loop_id :: String.t()) ::
               {:ok, map()} | {:error, term()}
+  @callback update_loop_trigger(agent_id :: String.t(), loop_id :: String.t(), attrs()) ::
+              {:ok, map()} | {:error, term()}
+  @optional_callbacks update_loop_trigger: 3
   # Create one definition, create-once (`SalixCluster.Schedules.create/3`).
   # `attrs` carries the definition fields — `agent_id`, `prompt`, exactly one
   # of a positive `interval_minutes` | parseable `cron` (optional IANA
@@ -1265,7 +1280,14 @@ defmodule BridgeForTeams.Salix.Client do
               request_identity :: String.t()
             ) :: {:ok, map()} | {:error, term()}
 
+  @callback slack_activity_status(
+              group_id :: String.t(),
+              connect_id :: String.t() | nil,
+              opts :: keyword()
+            ) :: {:ok, map()} | {:error, term()}
+
   @optional_callbacks group_coverage: 3,
+                      slack_activity_status: 3,
                       get_task_loops: 2,
                       lookup_task_create_request: 2,
                       servable_models: 1,

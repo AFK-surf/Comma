@@ -62,16 +62,17 @@ internal class ModelsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.string.ds
 internal class ModelSelectionPage(ctx: SettingsContext, private val model: ModelsModel, private val task: Boolean) :
     WorkspacePage(ctx, if (task) R.string.ds_models_task_model else R.string.ds_models_router_model, "models.selection", model.scope) {
     private var selection = if (task) model.taskSelection else model.routerSelection
+    private var autoPaid = false
     private val modelRow = SettingsRow(activity, null, activity.getString(R.string.ds_models_model))
     private val effortRow = SettingsRow(activity, null, activity.getString(R.string.ds_models_effort))
     private val accountRow = SettingsRow(activity, null, activity.getString(R.string.ds_models_account))
     private val paid = SwitchRow(activity, activity.getString(R.string.ds_models_allow_paid)) {
+        autoPaid = false
         selection = selection.copy(allowPaid = it)
         render()
     }
     private val modelSection = SettingsSection(activity, activity.getString(R.string.ds_models_model)).add(modelRow).add(effortRow)
     private val accountSection = SettingsSection(activity, activity.getString(R.string.ds_models_account)).add(accountRow).add(paid.row)
-        .footer(activity.getString(R.string.ds_models_allow_paid_footer))
     private val unserved = activity.noteRow(activity.getString(R.string.ds_models_unserved), R.color.token_text_error_primary)
     private val save = activity.inlineButton(activity.getString(R.string.settings_save)) {
         launch { if (model.saveSelection(selection, task)) ctx.back() }
@@ -93,18 +94,29 @@ internal class ModelSelectionPage(ctx: SettingsContext, private val model: Model
         val options = mutableListOf<Pair<String, CharSequence>>("" to activity.getString(R.string.ds_models_default))
         offered.sortedWith(compareBy({ it.vendor }, { it.name })).forEach { options += it.id to listOf(it.vendor, it.name).filter(String::isNotEmpty).joinToString(" · ") }
         selection.model?.takeIf { id -> offered.none { it.id == id } }?.let { options += it to (model.title(selection) ?: it) }
-        modelRow.choices(options, selection.model.orEmpty()) { id -> selection = selection.withModel(id.ifEmpty { null }); render() }
+        modelRow.choices(options, selection.model.orEmpty()) { id ->
+            val (next, auto) = selection.pickModel(id.ifEmpty { null }, model::accountsFor, model::isPaidOnly, autoPaid)
+            selection = next
+            autoPaid = auto
+            render()
+        }
         modelRow.value(model.title(selection) ?: activity.getString(R.string.ds_models_default), chevron = true)
         effortRow.isVisible = option?.efforts?.isNotEmpty() == true
         effortRow.choices(listOf<Pair<String, CharSequence>>("" to activity.getString(R.string.ds_default)) + option?.efforts.orEmpty().map { it to it },
             selection.effort.orEmpty()) { selection = selection.copy(effort = it.ifEmpty { null }); render() }
         val catalog = selection.kind == "catalog"
         accountSection.isVisible = catalog
-        val accounts = model.profiles.filter { option?.serving?.contains(it.string("id")) == true }
+        val accounts = model.accountsFor(selection.model)
         accountRow.choices(listOf<Pair<String, CharSequence>>("" to activity.getString(R.string.ds_models_automatic)) +
             accounts.map { it.string("id").orEmpty() to model.profileName(it) }, selection.profile.orEmpty()) {
-            selection = selection.copy(profile = it.ifEmpty { null }); render()
+            val nextProfile = it.ifEmpty { null }
+            if (nextProfile != null) autoPaid = false
+            selection = selection.copy(profile = nextProfile)
+            render()
         }
+        val showPaid = selection.profile == null
+        paid.row.isVisible = showPaid
+        accountSection.footer(if (showPaid) activity.getString(R.string.ds_models_allow_paid_footer) else null)
         paid.set(selection.allowPaid)
         val noServer = catalog && option?.serving.isNullOrEmpty()
         unserved.isVisible = noServer

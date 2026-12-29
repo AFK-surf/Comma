@@ -4,7 +4,7 @@ defmodule SalixWeb.GroupTriageIntakeGateTest do
   (Jev) dual-question wire protocol over loopback HTTP, single and multi-message
   debounced batch handling, `self_bot`/`other_bot`/`human` speaker roles across
   Slack/Feishu/Lark/Telegram, exclusion of `team_context`/`team_knowledge`,
-  `settlement: "record"` metering, `EventArchive` identity attribution, 12 KiB
+  metering charged to the Group, `EventArchive` identity attribution, 12 KiB
   budget enforcement, and fail-open behavior.
   """
 
@@ -138,7 +138,7 @@ defmodule SalixWeb.GroupTriageIntakeGateTest do
     :ok
   end
 
-  test "silences high-confidence ambient_chatter over real Decide wire with record metering and archive identity" do
+  test "silences high-confidence ambient_chatter over real Decide wire charged to the Group, with archive identity" do
     SystemsRuntime.put_env(
       :salix_agent,
       :gate_jev_response,
@@ -227,7 +227,7 @@ defmodule SalixWeb.GroupTriageIntakeGateTest do
     assert_received {:meter_before, meter}
     assert meter.entrypoint == "group_triage_gate"
     assert meter.actor_type == "system"
-    assert meter.settlement == "record"
+    refute Map.get(meter, :settlement) == "record"
     assert meter.billing_context["billing_account_id"] == "ba_group_triage_host_1"
 
     assert_received {:archived, req_fact}
@@ -767,6 +767,29 @@ defmodule SalixWeb.GroupTriageIntakeGateTest do
                decide_mod: RaisingDecide,
                groups_mod: FakeGroups
              )
+  end
+
+  test "an account that cannot pay ends the batch; a passing model failure does not" do
+    defmodule RefusingDecide do
+      def config, do: {:ok, %{}}
+
+      def group_triage_intake_gate_call(_args, _ctx, _deadline),
+        do: {:error, SystemsRuntime.get_env(:salix_agent, :gate_jev_response)}
+    end
+
+    for {error, verdict} <- [
+          {"billing_unavailable", :billing_unavailable},
+          {"model_failed", :investigate},
+          {"timeout", :investigate}
+        ] do
+      SystemsRuntime.put_env(:salix_agent, :gate_jev_response, error)
+
+      assert verdict ==
+               GroupTriageIntakeGate.evaluate(base_request("slack"), identity("gtb_billing"),
+                 decide_mod: RefusingDecide,
+                 groups_mod: FakeGroups
+               )
+    end
   end
 
   defp base_request(provider) do

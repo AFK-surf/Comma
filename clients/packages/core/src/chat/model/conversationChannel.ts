@@ -225,6 +225,8 @@ export type ChatAssistantDraft = {
   threadRootMessageId?: string | undefined;
   /** The text as the core parsed it so far: what every client draws (`draftMarkdown`). */
   markdown?: ContractChatMessage["markdown"];
+  /** Streaming UI payload(s) attached to the assistant draft (CIR v1 or declarative UI). */
+  ui?: unknown;
 };
 
 export type ChatBoundWorker = {
@@ -235,7 +237,10 @@ export type ChatBoundWorker = {
 
 export type { ChatTaskRun, ChatWorkerSession };
 
-export type CreditExhaustionScope = "team_member_cap" | "team_pool_exhausted";
+export type CreditExhaustionScope =
+  | "team_member_cap"
+  | "team_pool_exhausted"
+  | "org_spend_cap_exceeded";
 
 export type ChatParticipantIssueDetail = {
   source?: string | undefined;
@@ -2289,11 +2294,22 @@ export class ConversationChannel {
               this.activeStreamIncarnation === currentStreamIncarnation &&
               !controller.signal.aborted
             ) {
-              if (this.state.connection !== "live" || this.state.lastBackoffMs !== 0) {
+              if (
+                this.state.connection !== "live" ||
+                this.state.lastBackoffMs !== 0 ||
+                this.state.errorKind !== undefined ||
+                (this.state.syncWarning !== undefined &&
+                  this.state.syncWarning !== "suspect-empty")
+              ) {
                 this.setState({
                   connection: "live",
+                  errorKind: undefined,
                   lastBackoffMs: 0,
                   status: "ready",
+                  syncWarning:
+                    this.state.syncWarning === "suspect-empty"
+                      ? "suspect-empty"
+                      : undefined,
                 });
               }
               this.handleEvent(event, eventName, currentStreamIncarnation);
@@ -2329,6 +2345,7 @@ export class ConversationChannel {
 
         this.setState({
           connection: "live",
+          errorKind: undefined,
           lastBackoffMs: 0,
           status: "ready",
           syncWarning:
@@ -3137,6 +3154,7 @@ export class ConversationChannel {
       ...(draft.thread_root_message_id
         ? { threadRootMessageId: draft.thread_root_message_id }
         : {}),
+      ...(draft.ui !== undefined ? { ui: draft.ui } : {}),
     };
   }
 
@@ -3221,6 +3239,7 @@ export class ConversationChannel {
         sourceMessageIds,
         text: stringValue(raw.text) ?? "",
         threadRootMessageId: stringValue(raw.thread_root_message_id),
+        ...(raw.ui !== undefined ? { ui: raw.ui } : {}),
       }
     );
     if (reduction.presentation !== this.visibleReplyPresentation) {
@@ -6756,7 +6775,8 @@ export function participantIssueDetail(
   const resetAt = numberValue(raw.reset_at);
   const exhaustionScope =
     raw.exhaustion_scope === "team_member_cap" ||
-    raw.exhaustion_scope === "team_pool_exhausted"
+    raw.exhaustion_scope === "team_pool_exhausted" ||
+    raw.exhaustion_scope === "org_spend_cap_exceeded"
       ? raw.exhaustion_scope
       : undefined;
   const workspaceId = stringValue(raw.workspace_id);

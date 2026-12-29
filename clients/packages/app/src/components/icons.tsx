@@ -28,6 +28,7 @@ import {
   ReloadIcon,
   SearchIcon,
   SettingsIcon,
+  SidebarSimpleLeftSquareFilledIcon,
   SidebarSimpleRightSquareFilledIcon,
   SparklesIcon,
   SquareGridCircleIcon,
@@ -66,6 +67,7 @@ export type AppIconName =
   | "reload"
   | "search"
   | "settings"
+  | "sidebar-left-filled"
   | "sidebar-right-filled"
   | "sparkles"
   | "tasks"
@@ -97,6 +99,7 @@ const appIcons: Record<AppIconName, CentralAppIcon> = {
   reload: ReloadIcon,
   search: SearchIcon,
   settings: SettingsIcon,
+  "sidebar-left-filled": SidebarSimpleLeftSquareFilledIcon,
   "sidebar-right-filled": SidebarSimpleRightSquareFilledIcon,
   sparkles: SparklesIcon,
   tasks: ListChecksIcon,

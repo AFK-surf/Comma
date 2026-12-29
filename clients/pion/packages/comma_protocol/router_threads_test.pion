@@ -133,9 +133,9 @@ test "router threads (#8135/#8183): routes, keyset sort, draft thread_root_messa
 
   // DraftPresentation tracks thread_root_message_id across started -> delta -> completed.
   let p0 = reconcile_draft_snapshot(begin_draft_stream(idle_draft_presentation(), 1), 1, None)
-  let p1 = reduce_draft(p0, 1, DraftFrame::{ conversation_id: "c1", delta: None, draft_id: "d1", kind: DraftFrameKind::Started, response_key: "rk1", revision: Some(0L), source_message_ids: ["m1"], text: "Hi", thread_root_message_id: Some("root_1") }).presentation
+  let p1 = reduce_draft(p0, 1, DraftFrame::{ conversation_id: "c1", delta: None, draft_id: "d1", kind: DraftFrameKind::Started, response_key: "rk1", revision: Some(0L), source_message_ids: ["m1"], text: "Hi", thread_root_message_id: Some("root_1") , ui_json: None}).presentation
   debug_assert(p1.active_thread_root == Some("root_1"), "draft carries thread_root_message_id")
-  let p2 = reduce_draft(p1, 1, DraftFrame::{ conversation_id: "c1", delta: Some(" there"), draft_id: "d1", kind: DraftFrameKind::Delta, response_key: "rk1", revision: Some(1L), source_message_ids: ["m1"], text: "Hi there", thread_root_message_id: None }).presentation
+  let p2 = reduce_draft(p1, 1, DraftFrame::{ conversation_id: "c1", delta: Some(" there"), draft_id: "d1", kind: DraftFrameKind::Delta, response_key: "rk1", revision: Some(1L), source_message_ids: ["m1"], text: "Hi there", thread_root_message_id: None , ui_json: None}).presentation
   debug_assert(p2.active_thread_root == Some("root_1"), "delta preserves active_thread_root")
 
   // Keyset sort: last_reply_at DESC, then root_message_id DESC.

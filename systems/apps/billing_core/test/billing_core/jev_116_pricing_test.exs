@@ -8,17 +8,13 @@ defmodule BillingCore.Jev116PricingTest do
     __DIR__
   )
 
-  alias BillingCore.{LLMMetering, Repo, State}
+  alias BillingCore.{Accounts, Credits, LLMMetering, Repo}
   alias BillingCore.Repo.Migrations.SeedJev116Prices, as: Seed
 
   setup do
     unless SystemsRuntime.Proc.whereis(Repo), do: start_supervised!(Repo)
     owner = Ecto.Adapters.SQL.Sandbox.start_owner!(Repo, shared: true)
     on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(owner) end)
-  end
-
-  defmodule Sink do
-    def insert(rows), do: {:ok, length(rows)}
   end
 
   test "jev-1.16 metering charges the introductory input rate until 2027 and output tokens stay free" do
@@ -28,10 +24,60 @@ defmodule BillingCore.Jev116PricingTest do
           {~U[2026-12-31 23:59:59Z], 21_000},
           {~U[2027-01-01 00:00:00Z], 42_000}
         ] do
-      assert {:ok, %{charged_credits: ^expected}, _} = deliver(model, at)
+      fact = fact(model, at)
+      assert :ok = Accounts.ensure_account(fact)
+
+      assert {:ok, %{id: grant_id}} =
+               Credits.issue_grant(%{
+                 repo: Repo,
+                 billing_account_id: fact.billing_account_id,
+                 credits: 100_000,
+                 valid_from: ~U[2026-12-16 00:00:00Z],
+                 expires_at: ~U[2027-02-01 00:00:00Z],
+                 source_type: "test",
+                 source_id: fact.source_key,
+                 source_event_id: fact.source_key,
+                 idempotency_key: fact.source_key
+               })
+
+      balance = 100_000 - expected
+
+      assert {:ok,
+              %{
+                id: ledger_id,
+                status: "charged",
+                charged_credits: ^expected,
+                balance_after: ^balance,
+                pricing_components: [
+                  %{component: :input, quantity: 1_000_000, calculated_credits: input_credits},
+                  %{component: :output, quantity: 100_000, calculated_credits: output_credits}
+                ]
+              }} = deliver(fact)
+
+      assert input_credits == expected
+      assert output_credits == 0
+
+      assert {:ok,
+              %{
+                id: ^ledger_id,
+                status: "charged",
+                charged_credits: ^expected,
+                balance_after: ^balance,
+                idempotent: true
+              }} = deliver(fact)
+
+      assert [[^balance]] =
+               Repo.query!("SELECT remaining_credits FROM credit_grants WHERE id = $1", [
+                 grant_id
+               ]).rows
     end
 
-    assert {:pending, _, _} = deliver("jev-1.16.0", ~U[2026-12-15 23:59:59Z])
+    fact = fact("jev-1.16.0", ~U[2026-12-15 23:59:59Z])
+
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0}} = deliver(fact)
+
+    assert {:ok, %{status: "waived_missing_pricing", charged_credits: 0, idempotent: true}} =
+             deliver(fact)
   end
 
   test "replaying the jev-1.16 seed migration is idempotent" do
@@ -41,31 +87,25 @@ defmodule BillingCore.Jev116PricingTest do
     assert catalog() == before
   end
 
-  defp deliver(model, at) do
-    fact = %{
-      state:
-        State.new(
-          pricing_catalog: Seed.prices(),
-          grants: [
-            %{
-              id: "grant_jev",
-              billing_account_id: "pricing-test",
-              remaining_credits: 100_000,
-              expires_at: ~U[2027-02-01 00:00:00Z]
-            }
-          ]
-        ),
-      typed_sink: Sink,
-      billing_account_id: "pricing-test",
-      source_key: "jev:#{model}:#{DateTime.to_unix(at)}",
+  defp fact(model, at) do
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+
+    %{
+      repo: Repo,
+      typed_sink: false,
+      billing_account_id: "acct_jev_#{uniq}",
+      source_key: "jev:#{uniq}",
+      surface: "comma",
+      product_owner_type: "workspace",
+      product_owner_id: "ws_jev_#{uniq}",
       provider: "typesafe",
       model: model,
       metered_at: at,
       usage: %{"prompt_tokens" => 1_000_000, "completion_tokens" => 100_000}
     }
-
-    LLMMetering.deliver(LLMMetering.usage_row(fact), fact)
   end
+
+  defp deliver(fact), do: LLMMetering.deliver(LLMMetering.usage_row(fact), fact)
 
   defp catalog do
     Repo.query!("""

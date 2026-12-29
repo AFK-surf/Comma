@@ -1,0 +1,90 @@
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn detent_rects_in(t : ui::Tester) -> Array[(Double, Double, Double, Double, Int64)] {
+  let dw = comma_tokens::space_xxs
+  let dh = comma_tokens::space_lg
+  let out : Array[(Double, Double, Double, Double, Int64)] = []
+  for r in t.drawn_rects() {
+    if (r.2 - dw).abs() <= 0.5 && (r.3 - dh).abs() <= 0.5 {
+      out.push(r)
+    }
+  }
+  out
+}
+
+fn detent_test_slider_case(label : String, default_val : Double, init_val : Int) -> ui::Tester {
+  let saved : signals::Signal[Int] = signals::signal(init_val)
+  let preview : signals::Signal[Option[Int]] = signals::signal(None)
+  let shown = fn() -> Double {
+    match preview.get() {
+      Some(p) => p.to_double()
+      None => saved.get().to_double()
+    }
+  }
+  ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill().padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+    let _ = settings_slider_field_node(
+      root,
+      fn() { label },
+      fn() { "Reset" },
+      shown,
+      default_val,
+      fn(x : Double) { preview.set(Some(x.round().to_int())) },
+      fn(x : Double) {
+        preview.set(None)
+        saved.set(x.round().to_int())
+      },
+      key_step=1.0,
+      key_page_step=10.0,
+    )
+  }, w=440.0, h=120.0, theme=ui_theme)
+}
+
+test "settings slider field: mid-track default detent is centered reactively and tracks resize" {
+  let t = detent_test_slider_case("Notch width", 50.0, 25)
+  t.run_shown(50.0)
+  let s = t.get(view::Role::Slider, label="Notch width").rect
+  t.press_at(s.0 + s.2 * 0.25, s.1 + s.3 * 0.5)
+  t.run_shown(300.0)
+  let detents = detent_rects_in(t)
+  debug_assert(detents.length() == 1, "expected 1 detent rect while dragging mid-track default slider, got \{detents.length()}")
+  let d = detents[0]
+  let cx = d.0 + d.2 * 0.5
+  let cy = d.1 + d.3 * 0.5
+  let want_cx = s.0 + s.2 * 0.5
+  let want_cy = s.1 + s.3 * 0.5
+  debug_assert((cx - want_cx).abs() <= 0.5, "expected detent center x near \{want_cx}, got \{cx} (rect x=\{d.0})")
+  debug_assert((cy - want_cy).abs() <= 0.5, "expected detent center y near \{want_cy}, got \{cy} (rect y=\{d.1})")
+
+  // Resizing the viewport must reactively reposition the detent to the new center.
+  t.resize(560.0, 120.0)
+  t.run_shown(50.0)
+  let s2 = t.get(view::Role::Slider, label="Notch width").rect
+  debug_assert(s2.2 > s.2 + 50.0, "expected slider width to grow on resize")
+  let detents2 = detent_rects_in(t)
+  debug_assert(detents2.length() == 1, "expected 1 detent rect after resize, got \{detents2.length()}")
+  let d2 = detents2[0]
+  let cx2 = d2.0 + d2.2 * 0.5
+  let want_cx2 = s2.0 + s2.2 * 0.5
+  debug_assert((cx2 - want_cx2).abs() <= 0.5, "expected detent center x after resize near \{want_cx2}, got \{cx2}")
+
+  t.release(s2.0 + s2.2 * 0.25, s2.1 + s2.3 * 0.5)
+  t.dispose()
+}
+
+test "settings slider field: boundary defaults (0% and 100%) hide detent with no corner artifact" {
+  for pair in [("Transparency", 0.0), ("MaxDefault", 100.0)] {
+    let t = detent_test_slider_case(pair.0, pair.1, 50)
+    t.run_shown(50.0)
+    let s = t.get(view::Role::Slider, label=pair.0).rect
+    t.press_at(s.0 + s.2 * 0.5, s.1 + s.3 * 0.5)
+    t.run_shown(300.0)
+    let detents = detent_rects_in(t)
+    debug_assert(detents.length() == 0, "expected 0 detent rects for boundary default \{pair.0} (\{pair.1}), got \{detents.length()}")
+    t.release(s.0 + s.2 * 0.5, s.1 + s.3 * 0.5)
+    t.dispose()
+  }
+}

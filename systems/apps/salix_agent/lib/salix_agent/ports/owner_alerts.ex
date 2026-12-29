@@ -12,6 +12,13 @@ defmodule SalixAgent.Ports.OwnerAlerts do
       `"status"` (HTTP status or `nil`) and `"quota_exhausted"`.
     * `"reauthorization_required"` — an OAuth connection's refresh was refused.
       `ref` is `"provider/alias"`; facts `"provider"` and `"alias"`.
+    * `"external_message_burst"` — chats with outside members sent more than
+      group triage evaluates at once. `ref` is `"group_triage"`; facts
+      `"deferred"` (batches made to wait), `"shed"` (batches never evaluated),
+      `"limit"` and `"window_seconds"`, all counts. One alert is one batch: the
+      product adds up `"deferred"` and `"shed"`.
+    * `"reply_window_closed"` — a chat provider takes no reply until the person
+      writes again. `ref` is the connect id; fact `"provider"`.
 
   An alert never changes the caller's result: a failing or raising module is
   logged and ignored.

@@ -24,6 +24,8 @@ fn bal_rig(url : String, open_url~ : (String) -> Unit = fn(_) { () }) -> (comma_
     browser_close(w)
   }
   browser_views.clear()
+  browser_pages.clear()
+  browser_popup_reserved.clear()
   let files = BrowserDownloads::new(b, fn() { "/downloads" }, fn(_) { false }, fn(_, _) { () }, None)
   let made : signals::Ref[Option[BrowserView]] = signals::ref_new(None)
   let t = ui::Tester::tree(fn(root : view::View) {
@@ -48,6 +50,17 @@ fn bal_done(t : ui::Tester) -> Unit {
   t.dispose()
 }
 
+// (how many times the host was told to go back in web view `id`)
+fn bal_backs(t : ui::Tester, id : Int) -> Int {
+  let mut n = 0
+  for line in t.views() {
+    if line.starts_with("control \{id} 5 ") {
+      n += 1
+    }
+  }
+  n
+}
+
 // (the app open here and its Workspace: "" none)
 fn bal_open(b : comma_bridge::Bridge) -> String {
   signals::untracked(fn() {
@@ -65,7 +78,7 @@ fn bal_page(v : BrowserView) -> String {
 // Old: the address opened in the tab, a second Comma in the browser. New (main/index.ts `handleAppLink`): the app here.
 test "browser app links: P-529 every web view of the sidebar runs what stops a run address" {
   for platform in [0, 1, 3] {
-    debug_assert(browser_page_preload(platform, agent="n").contains(browser_app_links_preload(platform)), "platform \{platform}")
+    debug_assert(browser_page_preload(platform).contains(browser_app_links_preload(platform)), "platform \{platform}")
   }
 }
 
@@ -77,8 +90,12 @@ test "browser app links: P-529 a run address stopped in the page opens the app h
   t.browser_page_says(id, bal_word("https://evil.example/#/apps/w_2/a_1/run", false))
   t.frame()
   debug_assert(bal_open(b) == "" && outside.is_empty(), "another address opens nothing, here or in the system's browser: " + outside.join(","))
-  // (a frame of the page has links too)
+  // (a frame of the page has links too, followed by a person alone)
   t.browser_page_says(id, bal_word(bal_run, false), main_frame=false)
+  t.browser_page_says(id, bal_word(bal_run, false), main_frame=false, input_age_ms=5001.0)
+  t.frame()
+  debug_assert(bal_open(b) == "", "a frame nobody touched opens nothing: " + bal_open(b))
+  t.browser_page_says(id, bal_word(bal_run, false), main_frame=false, input_age_ms=40.0)
   t.frame()
   debug_assert(bal_open(b) == "w_2/a_1", "the app, in its Workspace: " + bal_open(b))
   debug_assert(bal_page(v) == "https://shop.example/a", "the page stays: " + bal_page(v))
@@ -108,6 +125,7 @@ test "browser app links: P-529 a page that got to a run address by a redirect go
   t.frame()
   debug_assert(bal_open(b) == "", "a frame's own address is not the tab's")
   t.browser_page_says(id, bal_word(bal_run, true))
+  t.frame()
   t.frame()
   debug_assert(bal_page(v) == "https://shop.example/a", "the tab back where it was: " + bal_page(v))
   debug_assert(bal_open(b) == "w_2/a_1", "the app opened here: " + bal_open(b))
@@ -152,7 +170,8 @@ test "browser app links: P-529 the address asked for, once left, is stopped as a
   rig.t.browser_follows(id, other)
   rig.t.browser_page_says(id, bal_word(other, true))
   rig.t.frame()
-  debug_assert(rig.now(tab).url == "https://shop.example/b", "the tab back where it was: " + rig.now(tab).url)
+  // (the app opened is another Workspace's, whose page takes this tab's away in the next frame)
+  debug_assert(bal_backs(rig.t, id) == 1, "the tab gone back to where it was")
   debug_assert(bal_open(rig.b) == "w_2/a_2", "the app opened here: " + bal_open(rig.b))
   rig.done()
 }

@@ -1,0 +1,37 @@
+// Unit tests for unified `sessions.ws` workspace ownership helpers (`ws_owner.pion`).
+
+test "ws_owner: handed/coming/retired prefix helpers and session_ws_belongs_to" {
+  expect(is_handed_ws("handed:ws-1"), "is_handed_ws")
+  expect(!is_handed_ws("ws-1"), "plain not handed")
+  expect(is_coming_ws("coming:ws-1"), "is_coming_ws")
+  expect(is_retired_ws("retired:ws-1"), "is_retired_ws")
+  expect(is_prefixed_ws("handed:ws-1") && is_prefixed_ws("coming:ws-1") && is_prefixed_ws("retired:ws-1"), "is_prefixed_ws")
+  expect(!is_prefixed_ws("ws-1"), "plain not prefixed")
+
+  expect(handed_ws_owner("handed:ws-1") == Some("ws-1"), "handed_ws_owner")
+  expect(handed_ws_owner("handed:") == None, "empty handed owner")
+  expect(handed_ws_owner("handed:*") == None, "wildcard handed owner")
+  expect(handed_ws_owner("handed:coming:ws-1") == None, "nested prefix rejected")
+  expect(handed_ws_owner("ws-1") == None, "non-handed")
+
+  expect(handed_ws_key("ws-1") == Some("handed:ws-1"), "handed_ws_key")
+  expect(handed_ws_key("") == None && handed_ws_key("*") == None && handed_ws_key("handed:ws-1") == None, "invalid handed_ws_key")
+
+  expect(handed_ws_matches(Some("handed:ws-1"), "ws-1"), "handed_ws_matches own")
+  expect(!handed_ws_matches(Some("handed:ws-2"), "ws-1"), "handed_ws_matches other")
+  expect(!handed_ws_matches(Some("coming:ws-1"), "ws-1"), "coming not handed")
+  expect(!handed_ws_matches(None, "ws-1"), "none not handed")
+
+  expect(coming_ws_matches(Some("coming:ws-1"), "ws-1"), "coming_ws_matches own")
+  expect(!coming_ws_matches(Some("coming:ws-2"), "ws-1"), "coming_ws_matches other")
+  expect(!coming_ws_matches(Some("handed:ws-1"), "ws-1"), "handed not coming")
+
+  expect(session_ws_belongs_to(None, "ws-home", "ws-home"), "None belongs to home")
+  expect(!session_ws_belongs_to(None, "ws-home", "ws-other"), "None not other")
+  expect(session_ws_belongs_to(Some("ws-1"), "ws-home", "ws-1"), "exact match")
+  expect(!session_ws_belongs_to(Some("handed:ws-1"), "ws-home", "ws-1"), "handed excluded by default")
+  expect(session_ws_belongs_to(Some("handed:ws-1"), "ws-home", "ws-1", include_handed=true), "handed included when asked")
+  expect(!session_ws_belongs_to(Some("handed:ws-2"), "ws-home", "ws-1", include_handed=true), "handed other excluded")
+  expect(!session_ws_belongs_to(Some("coming:ws-1"), "ws-home", "ws-1", include_handed=true), "coming never matches")
+  expect(!session_ws_belongs_to(Some("retired:ws-1"), "ws-home", "ws-1", include_handed=true), "retired never matches")
+}
